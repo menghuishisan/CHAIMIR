@@ -61,9 +61,14 @@
 - PASS：本地 Windows 全部 11 项源码审查；四套真实 overlay 各自渲染并通过隔离编排替身。12 个正反场景覆盖首次/刷新、精确 Job 身份、初始化/种子/TLS 失败不发应用、非验收/非 test 环境与未知资源拒绝；已接入 CI。Git Bash 原生 jq 管道输出 CRLF，但命令替换实测未保留 CR，未增加兼容分支。
 - NOT_RUN：真实 API discovery、Job、TLS 轮换、应用滚动、托管工作流及浏览器业务。测试不连接集群，不能证明应用或种子可运行。Make 干跑另发现引导镜像锁/版本取值异常，独立核对。
 
+## 引导镜像元数据
+
+- Make 的 Ingress/controller、webhook、gVisor 探针、External Secrets 和快照安装目标按需调用正式镜像锁读取器；操作器版本从 manifest 的 upstream 块读取。删除四处按空格拆分、一个 awk 首条匹配以及独立版本行解析。
+- PASS（本地 GNU Make dry-run）：正式输入中 External Secrets 展开为 2.10.0 和锁定摘要，gVisor 使用正式 chain-tools；Ingress 和快照因缺锁拒绝。隔离锁夹具覆盖五个消费者、冲突摘要、缺项以及无关目标不读取锁，已接入 CI。未拉取镜像或安装组件。
+
 ## 当前任务池
 
 1. 数据库运行验收：接入隔离空库自动门禁，验证私有化管理账号及验收种子正向链；在实际 Pod 中核对目录探针。不要连接现有数据库。
-2. 发布：修复 Make 引导元数据读取；为中间件真实 digest 和远端 ruleset 补齐前置证据。仅在隔离环境验证实际 Job、配置轮换和滚动。
+2. 发布：为中间件、Ingress/webhook 与快照控制器提供真实 digest，为远端 ruleset 补齐前置证据。仅在隔离环境验证实际 Job、配置轮换和滚动。
 3. 契约与状态：核实判题目录、两个提交详情 SDK 候选和检查点 UI 的真实产品路径，继续补齐各域状态/事件及应用和维护 SQL 消费图。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境恢复后分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。

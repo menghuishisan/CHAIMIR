@@ -42,6 +42,7 @@ jobs:
           source "$RUNNER_TEMP/release-test/bin/activate"
           python -m pip install --disable-pip-version-check PyYAML==6.0.3
           bash deploy/tests/release.sh
+      - run: bash deploy/tests/bootstrap-metadata.sh
 
   backend:
     needs: source-contracts

@@ -17,18 +17,20 @@ CILIUM_CLUSTER_SCRIPT := scripts/cilium-cluster.ps1
 DOCKER_RUNTIME_SCRIPT := scripts/docker-runtime.ps1
 DOCKER_RUNTIME_WATCHER_SCRIPT := scripts/docker-runtime-watcher.ps1
 IMAGE_DIGEST_LOCK := ../images/image-digests.lock
-INGRESS_NGINX_DIGEST := $(shell powershell -NoProfile -Command "((Select-String -Path '$(IMAGE_DIGEST_LOCK)' -Pattern '^infra/ingress-nginx ').Line -split '\\s+')[1]")
-INGRESS_WEBHOOK_CERTGEN_DIGEST := $(shell powershell -NoProfile -Command "((Select-String -Path '$(IMAGE_DIGEST_LOCK)' -Pattern '^infra/kube-webhook-certgen ').Line -split '\\s+')[1]")
-GVISOR_CHECK_DIGEST := $(shell powershell -NoProfile -Command "((Select-String -Path '$(IMAGE_DIGEST_LOCK)' -Pattern '^base/chain-tools ').Line -split '\\s+')[1]")
-GVISOR_CHECK_IMAGE := registry.chaimir.io/base/chain-tools@$(GVISOR_CHECK_DIGEST)
+# Resolve only the prerequisites of the requested target, using the supply-chain reader.
+metadata-shell := $(if $(filter Windows_NT,$(OS)),powershell,pwsh)
+read-metadata = $(shell $(metadata-shell) -NoProfile -Command "Import-Module ../images/lib/ImageMetadata.psm1 -ErrorAction Stop; $(1)")
+locked-digest = $(or $(call read-metadata,(Read-ChaimirDigestLock -Path '$(IMAGE_DIGEST_LOCK)' -Required)['$(1)']),$(error $(IMAGE_DIGEST_LOCK): missing or invalid digest for $(1)))
+INGRESS_NGINX_DIGEST = $(call locked-digest,infra/ingress-nginx)
+INGRESS_WEBHOOK_CERTGEN_DIGEST = $(call locked-digest,infra/kube-webhook-certgen)
+GVISOR_CHECK_IMAGE = registry.chaimir.io/base/chain-tools@$(call locked-digest,base/chain-tools)
 TLS_DIR := config/chaimir-tls
 TLS_SECRET := chaimir-tls
 METRICS_SERVER_VERSION := v0.8.1
 POLICY_CONTROLLER_VERSION := 0.10.6
 EXTERNAL_SECRETS_MANIFEST := ../images/infra/external-secrets/manifest.yaml
-EXTERNAL_SECRETS_VERSION := $(shell powershell -NoProfile -Command "(((Select-String -Path '$(EXTERNAL_SECRETS_MANIFEST)' -Pattern '^  version: ').Line -split '\\s+')[2]).TrimStart('v')")
-EXTERNAL_SECRETS_DIGEST := $(shell powershell -NoProfile -Command "((Select-String -Path '$(IMAGE_DIGEST_LOCK)' -Pattern '^infra/external-secrets ').Line -split '\\s+')[1]")
-EXTERNAL_SECRETS_IMAGE := registry.chaimir.io/infra/external-secrets@$(EXTERNAL_SECRETS_DIGEST)
+EXTERNAL_SECRETS_VERSION = $(or $(call read-metadata,(Get-ChaimirYamlValue -Lines (Get-ChaimirYamlBlock -Path '$(EXTERNAL_SECRETS_MANIFEST)' -BlockName upstream) -Key version).TrimStart('v')),$(error $(EXTERNAL_SECRETS_MANIFEST): missing upstream version))
+EXTERNAL_SECRETS_IMAGE = registry.chaimir.io/infra/external-secrets@$(call locked-digest,infra/external-secrets)
 # 多镜像预拉取 DaemonSet 会在一次准入请求中校验完整镜像集合,保持 fail-closed 并给签名层拉取保留足够时间。
 POLICY_CONTROLLER_WEBHOOK_TIMEOUT_SECONDS := 30
 POLICY_CONTROLLER_WEBHOOK_REPLICAS := 2
@@ -143,7 +145,6 @@ existing-workloads-wait: policy-controller-check ## 等待已部署的生产安�
 # ---- External Secrets Operator ----
 .PHONY: external-secrets-up
 external-secrets-up: supply-chain-tools-pull ## 安装固定版本 External Secrets Operator 及其 CRD
-	@test -n "$(EXTERNAL_SECRETS_DIGEST)" || { echo "External Secrets Operator digest 未配置"; exit 1; }
 	docker compose --project-name $(SUPPLY_CHAIN_PROJECT) --env-file $(SUPPLY_CHAIN_CONFIG) -f $(SUPPLY_CHAIN_COMPOSE) run --rm \
 		-e EXTERNAL_SECRETS_RELEASE_IMAGE="$(EXTERNAL_SECRETS_IMAGE)" --entrypoint sh helm -lc 'set -eu; \
 		helm repo add external-secrets https://charts.external-secrets.io --force-update; \
@@ -223,8 +224,6 @@ registry-pull-secret-sync: registry-runtime-dns harbor-projects-ensure ## 同步
 # ---- ingress-nginx ----
 .PHONY: ingress-up
 ingress-up: ## 安装 ingress-nginx 并打 namespace 标签(供 NetworkPolicy 识别)
-	@test -n "$(INGRESS_NGINX_DIGEST)" || { echo "$(IMAGE_DIGEST_LOCK) 缺少 infra/ingress-nginx digest"; exit 1; }
-	@test -n "$(INGRESS_WEBHOOK_CERTGEN_DIGEST)" || { echo "$(IMAGE_DIGEST_LOCK) 缺少 infra/kube-webhook-certgen digest"; exit 1; }
 	@auth_dir="$$(sed -n 's/^SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=//p' "$(SUPPLY_CHAIN_CONFIG)")"; \
 	auth_file="$$auth_dir/config.json"; \
 	test -f "$$auth_file" || { echo "缺少 $$auth_file;请先完成 Harbor robot 凭据校验"; exit 1; }; \
@@ -297,9 +296,7 @@ snapshot-up: ## 安装 CSI VolumeSnapshot CRD 与 snapshot-controller(不安装�
 	@set -euo pipefail; \
 	if [ ! -f "$(SNAPSHOT_CONTROLLER_IMAGE_ENV)" ]; then echo "缺少 $(SNAPSHOT_CONTROLLER_IMAGE_ENV),禁止安装 snapshot-controller" >&2; exit 1; fi; \
 	image=$$(awk -F= '$$1 == "SNAPSHOT_CONTROLLER_IMAGE" { sub(/^[^=]*=/, ""); print; exit }' "$(SNAPSHOT_CONTROLLER_IMAGE_ENV)"); \
-	digest=$$(awk -v image="$(SNAPSHOT_CONTROLLER_LOCK_KEY)" '$$1 == image { print $$2; exit }' "$(IMAGE_DIGEST_LOCK)"); \
-	if [[ ! "$$digest" =~ ^sha256:[0-9a-f]{64}$$ ]]; then echo "正式镜像锁缺少 $(SNAPSHOT_CONTROLLER_LOCK_KEY) digest,禁止安装 snapshot-controller" >&2; exit 1; fi; \
-	expected="registry.chaimir.io/infra/snapshot-controller@$$digest"; \
+	expected="registry.chaimir.io/$(SNAPSHOT_CONTROLLER_LOCK_KEY)@$(call locked-digest,$(SNAPSHOT_CONTROLLER_LOCK_KEY))"; \
 	if [[ "$$image" != "$$expected" ]]; then echo "$(SNAPSHOT_CONTROLLER_IMAGE_ENV) 必须精确匹配 $$expected" >&2; exit 1; fi; \
 	kubectl apply -k components/csi-snapshotter
 	kubectl -n kube-system rollout status deployment/snapshot-controller --timeout=180s
@@ -349,7 +346,6 @@ gvisor-up: ## 在自管 Kind 节点安装固定 gVisor 二进制并注册 contai
 
 .PHONY: gvisor-check
 gvisor-check: ## 校验 RuntimeClass 就绪并起一个 gVisor 测试 Pod 验证内核隔离
-	@test -n "$(GVISOR_CHECK_DIGEST)" || { echo "$(IMAGE_DIGEST_LOCK) 缺少 base/chain-tools digest"; exit 1; }
 	kubectl get runtimeclass gvisor
 	kubectl -n kube-system delete pod gvisor-check --ignore-not-found --wait=true
 	kubectl -n kube-system run gvisor-check --rm -i --restart=Never --image=$(GVISOR_CHECK_IMAGE) \
