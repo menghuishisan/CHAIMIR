@@ -10,9 +10,10 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import type { RuntimeSnapshot, SimPackageDescriptor } from '@chaimir/sim-sdk'
-import { appConfig } from '../../app/config'
 
-/** 播放速度档:倍数越大节奏越快。1 倍是部署配置给出的教学基准节奏。 */
+const STEP_INTERVAL_MS = 1_200
+
+/** 播放速度档:倍数越大节奏越快。1 倍是教学基准节奏。 */
 export interface SimSpeedOption {
   label: string
   multiplier: number
@@ -62,7 +63,7 @@ export function useSimPlayback({ advance, canAdvance, cue, autoPlay = false }: S
     if (!playing || !canAdvance) return
     // cue 不在 effect 体内使用,但必须进依赖:它是「上一步已落地」的信号,变化才排下一步。
     // 这样调度天然自适应慢帧 —— 快照没回来就不会排出下一条命令。
-    const timer = setTimeout(advance, Math.round(appConfig.simStepIntervalMs / multiplier))
+    const timer = setTimeout(advance, Math.round(STEP_INTERVAL_MS / multiplier))
     return () => clearTimeout(timer)
   }, [advance, canAdvance, cue, multiplier, playing])
 

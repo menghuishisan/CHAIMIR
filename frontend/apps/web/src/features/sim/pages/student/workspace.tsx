@@ -22,7 +22,6 @@ import type {
 } from '@chaimir/sim-sdk'
 import type { SimReplay } from '@chaimir/api-client'
 import { api } from '../../../../app/api'
-import { appConfig } from '../../../../app/config'
 import { AppStatusScreen } from '../../../../components/AppStatusScreen'
 import { useAsyncResource } from '../../../../hooks'
 import { errorDiagnostics } from '../../../../utils/userFacingError'
@@ -223,7 +222,6 @@ function SimRuntime({ packageCode, version, sessionId, restore, onExit }: SimRun
       builtinCode: packageCode,
       initParams: restore && !seedChanged ? (restore.init_params as SimInitParams) : {},
       seed,
-      commandTimeoutMs: appConfig.simWorkerCommandTimeoutMs,
       onReady: (readyDescriptor, readySnapshot) => {
         if (!active) return
         setDescriptor(readyDescriptor)

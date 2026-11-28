@@ -11,7 +11,7 @@
 | 内容 → 教学、实验、竞赛业务消费者 → 沙箱、仿真、评测；成绩和通知消费业务事件 | 模板版本与引用归 content；课程/实验/竞赛持有各自业务状态；引擎拥有执行记录 | 待按装配和消费者核对快照、Outbox、事务、重试、取消、补偿和聚合依赖 |
 | `cmd/cron`、服务后台循环、NATS 和 Redis → 业务模块及共享基础设施 | PostgreSQL 持久状态；Redis 用于缓存/租约，消息不是业务真相 | 待核对各任务实际所有者以及缓存失效、交付和重启行为 |
 | Kustomize Job → `cmd/migrate migrate-and-seed` → 嵌入初始 SQL、角色授权和种子；验收种子由独立 Job 调度 | SQL 持有表/RLS；Go 命令持有授权编排；应用和维护角色职责不同；沙箱规则持有探针校验与缺省规则 | 已淘汰角色 SQL 和 shell 入口；隔离空库与 SaaS 初始化通过。私有化、验收种子和实际 Job 尚待验证 |
-| CI → 镜像 Dockerfile → digest lock → Kustomize base/overlay；初始化容器 → 浏览器运行时配置 | 已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 前端部署静态门禁通过；配置样例重复、CI 构建输入与真实业务组合待核对 |
+| CI → 镜像 Dockerfile → digest lock → Kustomize base/overlay；初始化容器 → 浏览器运行时配置 | 已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 前端仅在启动时接收部署形态和工具 origin；源码门禁的独立触发及实际组合仍待核对 |
 
 技术方案索引：Go/pgx/sqlc/PostgreSQL RLS，NATS/Redis，S3 接口，React/Vite/pnpm/Turbo，Kubernetes/Kustomize 与摘要锁定镜像。这里只记录观察到的职责，具体跨域使用逐条由源码与消费者证实。
 
@@ -27,13 +27,21 @@
 
 - 四套 overlay 共用一个摘要锁定的正式初始化 Job；验收种子保持独立调度和 `APP_ENV=test` 限制。核对部署 Job、镜像、CI 和文档调用后，删除独立角色 SQL、shell 与只迁移子命令。没有改变初始 SQL、授权规则或验收数据，不触碰其他环境。
 - 目录导入和运行时注册复用沙箱的探针校验及缺省规则；自检使用同一缺省逻辑。仅序列化显式声明的探针。独立复审指出的旧目录图和目录导入绕过探针校验及默认值问题已修复；最终探针差异复审无新发现。现有沙箱测试增加命名端口、类型及默认值断言。
-- PASS（排除此状态文档的 Git tree `94e08cab1658d648ef7368fffb69a051e1407c36`）：沙箱定向测试、`go test ./... -count=1`、`go vet ./...`、`go build ./cmd/migrate`、源码审查和 staged whitespace 检查。`dev`、`staging`、`prod-saas`、`prod-school` 各渲染一个正式 Job。
+- PASS（排除此状态文档的 Git tree `94e08cab1658d648ef7368fffb69a051e1407c36`）：沙箱定向测试、`go test ./... -count=1`、`go vet ./...`、`go build ./cmd/migrate`、源码审查和 staged whitespace 检查。`acceptance`、`staging`、`prod-saas`、`prod-school` 各渲染一个正式 Job。
 - PASS（隔离 PostgreSQL 16.16 / MinIO）：最终二进制从空 public schema 连跑两次，schema 版本 12、未标脏，两次均同步 41 个仿真包；`evm-foundry` 无探针字段，`evm-history` 为 TCP、端口名 `rpc`、周期 2 秒、失败阈值 30。后者仅注入隔离的合成证明输入，不构成签名、镜像或 Pod 证据。探针缺省规则收口前的空库测试另通过四桶、目录计数、SaaS 首管理员及重复运行保持、应用角色 RLS 及维护角色拒绝路径；该权限与种子代码本批未修改。
 - 未实测：私有化首管理员、验收种子正向流程、镜像启动和实际 Pod 探针；空库验证尚未接入自动门禁。隔离 PostgreSQL、MinIO 已停止。
+
+## 前端配置与同源传输
+
+- Web 启动只接收同源运行时部署形态和独立 HTTPS 工具 origin；HTTP、WebSocket 与文件投放不再接受站点覆盖。保留全局流和模块流的既有路径、路径绑定票据以及会话刷新；超时与播放节奏分别归执行模块，保留正式数值。
+- 同批切换 Web/SDK、沙箱自检、仿真工作台与回放、本地和 CI 镜像构建器；删除前端环境样例、Turbo/Vite/Docker 注入、CI 预检入口，以及集群配置未消费的 Worker 超时和播放节奏键。边界门禁拒绝前端环境注入，传输测试覆盖 HTTP、流路径和文件投放。
+- 独立复审发现并收口两项部署配置及规范残留；既有角色审查未识别 `wsURL`，计入后续契约门禁任务，未算作通过。
+- PASS：无私有配置的冷快照 `2a92b2f4e997edd5638156c936cbceda82f3e6b3` 完成锁文件安装、Turbo 构建、环境哨兵不入产物、完整审查、类型检查和测试（Web 224 项）；另通过前端 lint。最终候选 `7ad6714127967c4abf6bb720de94a142b8f0e277` 仅在该快照上更改工作流、部署配置和仿真文档，已重跑源码审查、暂存差异检查并渲染四套 overlay 确认无退役键。
+- PASS（隔离 Chromium 预览，模拟配置和品牌接口）：缺失、非法配置均呈现错误屏，修复响应后点击「重新加载」进入学校登录，品牌请求使用同源 `/api/v1/tenant/brand`；SaaS 配置亦进入登录。NOT_RUN：真实认证、运行时配置初始化容器、镜像、集群组合和正式浏览器业务操作。
 
 ## 当前任务池
 
 1. 数据库运行验收：接入隔离空库自动门禁，验证私有化管理账号及验收种子正向链；在实际 Pod 中核对目录探针。不要连接现有数据库。
-2. CI/配置：核对全仓门禁对路径变更的触发、前端干净签出的构建输入与 Turbo 缓存摘要、非密配置样例的归属；区分确有必要的生成物和手工副本。
+2. CI/配置：全仓源码门禁与服务镜像重建解耦，不牺牲发布前置验证；核对发布迁移 Job、配置与生成物归属。
 3. 契约与状态：从装配根补齐各域图谱，核实 SDK 同路径、状态/事件以及应用和维护 SQL 的真实消费者；已无消费者和设计决策分别记录。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境恢复后分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。

@@ -129,13 +129,13 @@ export class SandboxApi {
 
   getTerminalWsUrl(instanceId: string, container?: string): string {
     return this.client.wsURL(
-      `/sandbox/sandboxes/${encodePathSegment(instanceId)}/terminal`,
+      `${API_BASE_PATH}/sandbox/sandboxes/${encodePathSegment(instanceId)}/terminal`,
       container ? { container } : undefined
     )
   }
 
   getProgressWsUrl(instanceId: string): string {
-    return this.client.wsURL(`/sandbox/sandboxes/${encodePathSegment(instanceId)}/progress`)
+    return this.client.wsURL(`${API_BASE_PATH}/sandbox/sandboxes/${encodePathSegment(instanceId)}/progress`)
   }
 
   async readFile(instanceId: string, path: string): Promise<SandboxFileReadResponse> {

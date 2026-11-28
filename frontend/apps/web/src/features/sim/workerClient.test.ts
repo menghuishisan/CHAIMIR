@@ -53,7 +53,7 @@ class TestWorker {
 function client(t: TestContext) {
   const original = globalThis.Worker
   globalThis.Worker = TestWorker as unknown as typeof Worker
-  const runtime = new SimWorkerClient({ builtinCode: 'builtin__test', seed: 1, initParams: {}, commandTimeoutMs: 1000 })
+  const runtime = new SimWorkerClient({ builtinCode: 'builtin__test', seed: 1, initParams: {} })
   t.after(() => { runtime.destroy(); globalThis.Worker = original })
   return runtime
 }

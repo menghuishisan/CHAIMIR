@@ -1,10 +1,7 @@
-/** loadRuntimeConfiguration 从同源唯一入口读取配置,超时与失败均显式拒绝应用启动。 */
-export function loadRuntimeConfiguration(): Promise<void> {
-  const timeoutMs = Number(import.meta.env.VITE_API_TIMEOUT_MS)
-  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
-    return Promise.reject(new Error('启动配置读取超时必须为正整数'))
-  }
+const CONFIG_LOAD_TIMEOUT_MS = 30_000
 
+/** 在加载应用路由前读取同源配置；缺失或超时由启动错误屏处理。 */
+export function loadRuntimeConfiguration(): Promise<void> {
   return new Promise((resolve, reject) => {
     const script = document.createElement('script')
     script.src = '/runtime-config.js'
@@ -20,7 +17,7 @@ export function loadRuntimeConfiguration(): Promise<void> {
 
     const timer = window.setTimeout(
       () => finish(new Error('部署配置读取超时')),
-      timeoutMs,
+      CONFIG_LOAD_TIMEOUT_MS,
     )
     script.onload = () => finish()
     script.onerror = () => finish(new Error('部署配置读取失败'))

@@ -5,7 +5,6 @@ import { Badge, Button, useReducedMotion } from '@chaimir/ui'
 import { SimWorkerClient } from '@chaimir/sim-sdk'
 import type { RuntimeSnapshot, SimInitParams, SimPackageDescriptor } from '@chaimir/sim-sdk'
 import type { SimReplay } from '@chaimir/api-client'
-import { appConfig } from '../../../app/config'
 import { AppStatusScreen } from '../../../components/AppStatusScreen'
 import { errorDiagnostics } from '../../../utils/userFacingError'
 import { moveCommand, replayMoves } from '../replayMoves'
@@ -49,7 +48,6 @@ export function SimReplayRuntime({ replay, title, onExit, action }: SimReplayRun
       builtinCode: replay.package_code,
       initParams: replay.init_params as SimInitParams,
       seed: replay.seed,
-      commandTimeoutMs: appConfig.simWorkerCommandTimeoutMs,
       onReady: (readyDescriptor, readySnapshot) => {
         if (!active) return
         setDescriptor(readyDescriptor)

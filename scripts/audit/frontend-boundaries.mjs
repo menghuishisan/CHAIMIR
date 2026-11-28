@@ -51,20 +51,14 @@ function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-for (const frontendBuildPath of ["frontend/.env.example", "frontend/.env"]) {
-  if (frontendBuildPath === "frontend/.env" && !fs.existsSync(path.join(ROOT, frontendBuildPath))) continue;
-  const frontendBuild = parseEnv(read(frontendBuildPath));
-  if (frontendBuild.get("VITE_API_BASE_URL") !== "/api/v1") {
-    failures.push(`${frontendBuildPath}: API 必须使用同源 /api/v1`);
-  }
-  if (frontendBuild.get("VITE_WS_BASE_URL") !== "") {
-    failures.push(`${frontendBuildPath}: WebSocket 默认必须使用同源票据流`);
-  }
-  if (frontendBuild.has("VITE_SANDBOX_TOOL_ORIGIN") || frontendBuild.has("VITE_DEPLOY_MODE")) {
-    failures.push(
-      `${frontendBuildPath}: 部署形态与工具 origin 必须由初始化容器生成 /runtime-config.js,不能写入 Vite 构建环境`,
-    );
-  }
+const viteConfigPath = "frontend/apps/web/vite.config.ts";
+const viteConfig = read(viteConfigPath);
+requireMatch(viteConfigPath, viteConfig, /\benvDir:\s*false\b/, "不得读取客户端环境文件");
+requireMatch(viteConfigPath, viteConfig, /\benvPrefix:\s*\[\s*\]/, "不得暴露客户端环境变量");
+
+const frontendDockerfilePath = "images/service/frontend/Dockerfile";
+if (/^\s*(?:ARG|ENV)\s+VITE_/m.test(read(frontendDockerfilePath))) {
+  failures.push(`${frontendDockerfilePath}: 前端构建不得注入客户端配置`);
 }
 
 const deployConfigPath = "deploy/config/chaimir.env";

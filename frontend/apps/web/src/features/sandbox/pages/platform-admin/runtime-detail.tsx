@@ -50,7 +50,6 @@ import {
   type TableColumn,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
-import { appConfig } from '../../../../app/config'
 import { ResourceState } from '../../../../components/ResourceState'
 import { locationLabel, useAsyncResource, usePageLocation } from '../../../../hooks'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
@@ -116,6 +115,9 @@ export default function PlatformRuntimeDetailPage() {
     <RuntimeDetail key={executionKey} runtimeId={runtimeId} runtime={runtime} images={images} />
   )
 }
+
+const SELFTEST_POLL_INTERVAL_MS = 2_000
+const SELFTEST_POLL_TIMEOUT_MS = 180_000
 
 function RuntimeDetail({
   runtimeId,
@@ -351,7 +353,7 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
         setPrepullStates((current) => ({ ...current, [image.id]: quickStatus }))
       }
 
-      const deadline = Date.now() + appConfig.runtimeSelftestPollTimeoutMs
+      const deadline = Date.now() + SELFTEST_POLL_TIMEOUT_MS
       let lastStatus: SandboxPrepullStatus | undefined = quickStatus
       while (mountedRef.current && Date.now() < deadline) {
         try {
@@ -366,7 +368,7 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
           if (triggerError && !started) throw triggerError
           if (queryError) throw error
           queryError = error
-          await wait(appConfig.runtimeSelftestPollIntervalMs)
+          await wait(SELFTEST_POLL_INTERVAL_MS)
           continue
         }
 
@@ -374,7 +376,7 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
         // 触发尚未落库时GET可能先读到上次终态,不能把它当作本次任务结果。
         if (!started && !triggeredStatus) {
           if (triggerError) throw triggerError
-          await wait(appConfig.runtimeSelftestPollIntervalMs)
+          await wait(SELFTEST_POLL_INTERVAL_MS)
           continue
         }
         setPrepullStates((current) => ({ ...current, [image.id]: lastStatus! }))
@@ -387,7 +389,7 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
           if (triggerError) throw triggerError
           throw new Error('预拉取没有完成,请读取进度后重试。')
         }
-        await wait(appConfig.runtimeSelftestPollIntervalMs)
+        await wait(SELFTEST_POLL_INTERVAL_MS)
       }
 
       if (!mountedRef.current) return
@@ -811,7 +813,7 @@ function useRuntimeSelftest(runtimeId: string, onDone: () => void) {
       })
       if (!mountedRef.current) return
 
-      const deadline = Date.now() + appConfig.runtimeSelftestPollTimeoutMs
+      const deadline = Date.now() + SELFTEST_POLL_TIMEOUT_MS
       let lastResult = quickResult
       while (mountedRef.current && Date.now() < deadline) {
         try {
@@ -824,7 +826,7 @@ function useRuntimeSelftest(runtimeId: string, onDone: () => void) {
           if (triggerError && !started) throw triggerError
           if (queryError) throw error
           queryError = error
-          await wait(appConfig.runtimeSelftestPollIntervalMs)
+          await wait(SELFTEST_POLL_INTERVAL_MS)
           continue
         }
 
@@ -832,7 +834,7 @@ function useRuntimeSelftest(runtimeId: string, onDone: () => void) {
         // POST的迟到完成结果属于本次自检;触发尚未确认时不能采纳GET读到的上次终态。
         if (!started && !triggeredResult) {
           if (triggerError) throw triggerError
-          await wait(appConfig.runtimeSelftestPollIntervalMs)
+          await wait(SELFTEST_POLL_INTERVAL_MS)
           continue
         }
         setResult(lastResult)
@@ -840,7 +842,7 @@ function useRuntimeSelftest(runtimeId: string, onDone: () => void) {
           showSelftestResult(lastResult.selftest_status)
           return
         }
-        await wait(appConfig.runtimeSelftestPollIntervalMs)
+        await wait(SELFTEST_POLL_INTERVAL_MS)
       }
 
       if (!mountedRef.current) return

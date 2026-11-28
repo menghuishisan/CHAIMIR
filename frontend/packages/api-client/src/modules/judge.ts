@@ -1,4 +1,5 @@
 import { ApiClient, encodePathSegment } from '../client'
+import { API_BASE_PATH } from '../constants/http'
 import type { JudgeTaskState } from '../constants/judge'
 import type { PaginatedResponse } from '../types/common'
 import type {
@@ -66,7 +67,7 @@ export class JudgeApi {
    * 获取判题进度 WebSocket URL
    */
   getProgressWsUrl(taskId: string): string {
-    return this.client.wsURL(`/judge/tasks/${encodePathSegment(taskId)}/progress`)
+    return this.client.wsURL(`${API_BASE_PATH}/judge/tasks/${encodePathSegment(taskId)}/progress`)
   }
 
   /**

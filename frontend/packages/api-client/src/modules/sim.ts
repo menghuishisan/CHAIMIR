@@ -1,6 +1,7 @@
 // 仿真包管理、回放与隔离执行客户端。
 
 import { ApiClient, encodePathSegment } from '../client'
+import { API_BASE_PATH } from '../constants/http'
 import type { SimPackageStatus, SimReviewResult } from '../constants/sim'
 import type { PaginatedResponse } from '../types/common'
 import type {
@@ -111,7 +112,7 @@ export class SimApi {
    * 扩展包与重计算仿真经这条流运行:容器算出完整教学帧,浏览器只渲染。
    */
   getStreamWsUrl(sessionId: string): string {
-    return this.client.wsURL(`/sim/sessions/${encodePathSegment(sessionId)}/stream`)
+    return this.client.wsURL(`${API_BASE_PATH}/sim/sessions/${encodePathSegment(sessionId)}/stream`)
   }
 }
 

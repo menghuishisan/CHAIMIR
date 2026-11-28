@@ -337,17 +337,6 @@ function Resolve-ChaimirImageBuildArguments {
     return $arguments
 }
 
-function Get-ChaimirFrontendBuildArguments {
-    param([string]$Path, [string]$DockerfileText)
-    $names = @([regex]::Matches($DockerfileText, '(?m)^ARG (VITE_[A-Z0-9_]+)\s*$') | ForEach-Object { $_.Groups[1].Value })
-    if (-not $names.Count) { throw '前端 Dockerfile 没有声明构建配置参数' }
-    $required = @($names | Where-Object { $_ -ne 'VITE_WS_BASE_URL' })
-    $values = Read-ChaimirEnvFile -Path $Path -RequiredKeys $required
-    $arguments = [ordered]@{}
-    foreach ($name in $names) { $arguments[$name] = [string]$values[$name] }
-    return $arguments
-}
-
 # Get-ChaimirImageBuildWaves 为选中的镜像分批。未选中的依赖从 digest 锁消费。
 function Get-ChaimirImageBuildWaves {
     param([hashtable]$Dependencies)
@@ -477,4 +466,4 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirEnvFile, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirFrontendBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Read-ChaimirDigestLock, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirEnvFile, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Read-ChaimirDigestLock, Write-ChaimirDigestLock

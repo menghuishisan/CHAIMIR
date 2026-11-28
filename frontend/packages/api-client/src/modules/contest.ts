@@ -230,14 +230,14 @@ export class ContestApi {
   /** 获取竞赛授权沙箱终端 WebSocket 地址。 */
   getSandboxTerminalWsUrl(sandboxId: string, container?: string): string {
     return this.client.wsURL(
-      `/contest/sandboxes/${encodePathSegment(sandboxId)}/terminal`,
+      `${API_BASE_PATH}/contest/sandboxes/${encodePathSegment(sandboxId)}/terminal`,
       container ? { container } : undefined
     )
   }
 
   /** 获取竞赛授权沙箱准备进度 WebSocket 地址。 */
   getSandboxProgressWsUrl(sandboxId: string): string {
-    return this.client.wsURL(`/contest/sandboxes/${encodePathSegment(sandboxId)}/progress`)
+    return this.client.wsURL(`${API_BASE_PATH}/contest/sandboxes/${encodePathSegment(sandboxId)}/progress`)
   }
 
   /** 读取竞赛授权沙箱工作区文件。 */

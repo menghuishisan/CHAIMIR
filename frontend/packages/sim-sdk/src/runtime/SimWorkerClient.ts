@@ -10,12 +10,13 @@ import type {
 
 import type { WorkerRequest, WorkerResponse } from './workerProtocol';
 
+const COMMAND_TIMEOUT_MS = 2_000;
+
 export interface SimWorkerClientOptions {
   /** 只装配平台内置包；扩展包在服务端隔离执行。 */
   builtinCode: string;
   initParams: SimInitParams;
   seed: number;
-  commandTimeoutMs: number;
   onReady?: (descriptor: SimPackageDescriptor, snapshot: RuntimeSnapshot) => void;
   onSnapshot?: (snapshot: RuntimeSnapshot, event?: SimEvent) => void;
   onError?: (message: string) => void;
@@ -97,7 +98,7 @@ export class SimWorkerClient {
       const timeoutId = setTimeout(() => {
         this.pending.delete(requestId);
         reject(this.failAll(this.userMessage('仿真运行超时,请刷新后重试')));
-      }, this.options.commandTimeoutMs);
+      }, COMMAND_TIMEOUT_MS);
       this.pending.set(requestId, {
         timeoutId,
         resolve: (response) => {

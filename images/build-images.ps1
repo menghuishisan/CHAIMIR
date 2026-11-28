@@ -351,9 +351,6 @@ foreach ($item in $selected) {
     }
     $buildArguments = Resolve-ChaimirImageBuildArguments -Sources $item.ImageSources -Registry $RegistryEndpoint -DigestLock $digestLockItems
     if ($item.Image -eq "service/frontend") {
-        $frontendEnvPath = Join-Path $repoRoot "frontend\.env"
-        $frontendArguments = Get-ChaimirFrontendBuildArguments -Path $frontendEnvPath -DockerfileText $item.DockerfileText
-        foreach ($key in $frontendArguments.Keys) { $buildArguments[$key] = $frontendArguments[$key] }
         # 将前端源码内容摘要作为构建参数,避免未提交改动被 BuildKit 错误复用旧的源码缓存层。
         $frontendRelativeFiles = @(& git -C $repoRoot ls-files --cached --others --exclude-standard -- "frontend/*")
         if ($LASTEXITCODE -ne 0) {

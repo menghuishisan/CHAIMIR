@@ -102,10 +102,6 @@ runs:
         $dockerfileText = Get-Content -LiteralPath $env:DOCKERFILE -Raw
         $sources = Get-ChaimirImageBuildSources -ManifestPath "./images/$logical/manifest.yaml" -DockerfileText $dockerfileText
         $resolved = Resolve-ChaimirImageBuildArguments -Sources $sources -Registry $env:REGISTRY -DigestLock $lock
-        if ($logical -eq 'service/frontend') {
-            $frontend = Get-ChaimirFrontendBuildArguments -Path ./frontend/.env.example -DockerfileText $dockerfileText
-            foreach ($key in $frontend.Keys) { $resolved[$key] = $frontend[$key] }
-        }
         $lines = @(foreach ($key in $resolved.Keys) { "$key=$($resolved[$key])" })
         $delimiter = [guid]::NewGuid().ToString('N')
         @("args<<$delimiter") + @($lines | Where-Object { $_ }) + @($delimiter) >> $env:GITHUB_OUTPUT

@@ -11,11 +11,9 @@ import {
   API_TRANSPORT_ERROR_MESSAGES,
 } from './constants'
 
+const REQUEST_TIMEOUT_MS = 30_000
+
 export interface ApiConfig {
-  baseURL: string
-  wsBaseURL?: string
-  /** 请求超时毫秒数:由装配层从部署环境变量读入,SDK 不设默认阈值 */
-  timeout: number
   getToken?: () => string | null
   hasRefreshSession?: () => boolean
   onTokensRefreshed?: (tokens: TokenRefreshResponse) => void
@@ -66,14 +64,10 @@ export class ApiClient {
   private refreshPromise: Promise<void> | null = null
 
   constructor(config: ApiConfig) {
-    this.config = {
-      ...config,
-      baseURL: normalizeBaseURL(config.baseURL),
-      wsBaseURL: config.wsBaseURL ? normalizeBaseURL(config.wsBaseURL) : undefined,
-    }
+    this.config = config
     this.client = axios.create({
-      baseURL: this.config.baseURL,
-      timeout: this.config.timeout,
+      baseURL: API_BASE_PATH,
+      timeout: REQUEST_TIMEOUT_MS,
       withCredentials: true,
     })
 
@@ -190,10 +184,10 @@ export class ApiClient {
   private async performTokenRefresh(): Promise<void> {
     const response = await axios
       .post<ApiResponse<TokenRefreshResponse>>(
-        `${this.config.baseURL}/auth/refresh`,
+        `${API_BASE_PATH}/auth/refresh`,
         {},
         {
-          timeout: this.config.timeout,
+          timeout: REQUEST_TIMEOUT_MS,
           withCredentials: true,
           headers: { 'Content-Type': 'application/json', 'X-Chaimir-Refresh': '1' },
         }
@@ -248,39 +242,16 @@ export class ApiClient {
 
   // === URL 构造 ===
 
-  /**
-   * 返回规范化后的 HTTP API 根地址，供 iframe 工具入口等浏览器原生能力使用。
-   */
-  public baseURL(): string {
-    return this.config.baseURL
+  /** 模块流和全局事件均连接当前平台；调用方只声明契约路径。 */
+  public wsURL(path: `/${string}`, query?: Record<string, string | undefined>): string {
+    const { protocol, host } = window.location
+    const scheme = protocol === 'https:' ? 'wss:' : 'ws:'
+    return `${scheme}//${host}${path}${queryString(query)}`
   }
 
-  /**
-   * 基于后端 HTTP 根地址生成同源 WebSocket 入口地址。
-   */
-  public wsURL(path: string, query?: Record<string, string | undefined>): string {
-    const wsBaseURL = toWebSocketBaseURL(this.config.wsBaseURL || this.baseURL())
-    return `${wsBaseURL}${normalizePath(path)}${queryString(query)}`
-  }
-
-  /**
-   * 基于 API 根地址推导同源根路径 WebSocket,用于后端 M10 的 /api/ws。
-   */
-  public rootWsURL(path: string, query?: Record<string, string | undefined>): string {
-    const baseURL = this.config.wsBaseURL || this.baseURL()
-    const apiRoot = API_BASE_PATH
-    const originBase = baseURL.endsWith(apiRoot) ? baseURL.slice(0, -apiRoot.length) : baseURL
-    const wsBaseURL = toWebSocketBaseURL(originBase)
-    return `${wsBaseURL}${normalizePath(path)}${queryString(query)}`
-  }
-
-  /**
-   * 基于后端 HTTP 根地址生成可直接交给浏览器的绝对地址。
-   * 用于 <video src> 这类由浏览器自身发起请求、拿不到 Axios 拦截器的场景;
-   * 鉴权由授权令牌承载(见统一文件服务 mode=stream),不在此拼接对象存储地址。
-   */
-  public absoluteURL(path: string, query?: Record<string, string | undefined>): string {
-    return `${this.baseURL()}${normalizePath(path)}${queryString(query)}`
+  /** 浏览器原生请求使用同源文件投放地址，凭据由投放授权提供。 */
+  public browserPath(path: string, query?: Record<string, string | undefined>): string {
+    return `${API_BASE_PATH}${normalizePath(path)}${queryString(query)}`
   }
 
   /**
@@ -461,13 +432,6 @@ function transformApiError(response: ApiResponse): ApiError {
 }
 
 /**
- * normalizeBaseURL 去掉末尾斜杠,避免 URL 拼接时出现双斜杠。
- */
-function normalizeBaseURL(baseURL: string): string {
-  return baseURL.replace(/\/+$/, '')
-}
-
-/**
  * normalizePath 确保路径以单个斜杠开头。
  */
 function normalizePath(path: string): string {
@@ -490,25 +454,4 @@ function queryString(extra?: Record<string, string | undefined>): string {
   }
   const query = params.toString()
   return query ? `?${query}` : ''
-}
-
-/**
- * toWebSocketBaseURL 把 HTTP API 根地址转换为浏览器可直接连接的 WebSocket 根地址。
- */
-function toWebSocketBaseURL(baseURL: string): string {
-  if (!baseURL && typeof window !== 'undefined') {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${protocol}//${window.location.host}`
-  }
-  if (/^http:\/\//.test(baseURL)) {
-    return baseURL.replace(/^http:/, 'ws:')
-  }
-  if (/^https:\/\//.test(baseURL)) {
-    return baseURL.replace(/^https:/, 'wss:')
-  }
-  if (baseURL.startsWith('/') && typeof window !== 'undefined') {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    return `${protocol}//${window.location.host}${baseURL}`
-  }
-  return baseURL
 }

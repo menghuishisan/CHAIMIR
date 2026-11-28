@@ -155,7 +155,8 @@ function tailwindAppStylesPlugins(): Plugin[] {
 }
 
 export default defineConfig({
-  envDir: path.resolve(__dirname, '../..'),
+  envDir: false,
+  envPrefix: [],
   // Tailwind 插件的 Lightning CSS 优化与 Vite 生产 CSS 处理重复;
   // 关闭前者,保留 Vite 单一 CSS 产物链,避免 Alpine 构建基座重复执行原生优化。
   plugins: [fontAssetsPlugin(), react(), ...tailwindAppStylesPlugins()],

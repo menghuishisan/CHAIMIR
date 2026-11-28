@@ -79,19 +79,10 @@ export function createApi(config: ApiConfig): ChaimirApi {
     sim: new SimApi(client),
     storage,
     transfer: new TransferApi(client, storage),
-    eventWebSocketUrl: () => client.rootWsURL('/api/ws'),
+    eventWebSocketUrl: () => client.wsURL('/api/ws'),
     webSocketTicketProvider: async (url: string) => {
-      const response = await identity.issueWebSocketTicket(webSocketPath(url))
+      const response = await identity.issueWebSocketTicket(new URL(url).pathname)
       return response.ticket
     },
   }
-}
-
-/** webSocketPath 提取后端票据需要绑定的 WebSocket 路径。 */
-function webSocketPath(url: string): string {
-  if (typeof window === 'undefined') {
-    // SSR/非浏览器装配没有可信的页面 origin,拒绝用占位域名猜测相对地址。
-    return new URL(url).pathname
-  }
-  return new URL(url, window.location.href).pathname
 }

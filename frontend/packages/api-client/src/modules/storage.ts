@@ -13,6 +13,6 @@ export class StorageApi {
 
   /** 供图片、音频和视频元素直接读取；凭证由授权令牌和路径受限 Cookie 承载。 */
   streamUrl(token: string): string {
-    return this.client.absoluteURL('/storage/download', { token })
+    return this.client.browserPath('/storage/download', { token })
   }
 }

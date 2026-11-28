@@ -1,13 +1,9 @@
 import { createApi } from '@chaimir/api-client'
 import { expireLoginSession, getStoredAccessToken, persistRefreshedTokens, rememberCurrentEntryPath } from '../utils/authSession'
 import { loginPathForPath } from '../utils/roleRouting'
-import { appConfig } from './config'
 
 // 报障编号由服务端在响应中签发，应用不会自行生成。
 export const api = createApi({
-  baseURL: appConfig.apiBaseURL,
-  wsBaseURL: appConfig.wsBaseURL,
-  timeout: appConfig.apiTimeoutMs,
   getToken: getStoredAccessToken,
   hasRefreshSession: () => true,
   onTokensRefreshed: persistRefreshedTokens,
