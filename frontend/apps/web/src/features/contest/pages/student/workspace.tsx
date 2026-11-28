@@ -40,14 +40,15 @@ import {
   type SandboxWorkspaceHandle,
 } from '../../../sandbox/components/SandboxIdeWorkspace'
 import { useWorkspaceActions } from '../../../sandbox/components/workspace/useWorkspaceActions'
-import { useAsyncResource, usePagedResource, useTicketedWebSocket } from '../../../../hooks'
+import { useAsyncResource, usePagedResource } from '../../../../hooks'
+import { useEventSubscription } from '../../../notify/useEventSubscription'
 import type { AsyncResourceState } from '../../../../hooks/useAsyncResource'
 import { useImmersive } from '../../../../layouts/immersive/context'
 import { ContestCountdown } from '../../components/ContestCountdown'
 import { readString } from '../../jsonReaders'
 import { formatDateTime } from '../../../../utils/formatters'
 import { battleRoleLabel, contestStatusLabel } from '../../../../utils/labels/contest'
-import { errorDiagnostics, userFacingErrorMessage } from '../../../../utils/userFacingError'
+import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { isAutomaticTheoryQuestion, isTheoryAnswerEmpty } from '../../../../utils/theoryAnswers'
 import { CONTEST_LADDER_PREVIEW_SIZE } from '../../queryLimits'
 import { battleEntryRoles, isContestAnswerable, isContestLeaderboardFrozen } from '../../rules'
@@ -173,6 +174,15 @@ function ContestWorkbench({ contest, problems }: ContestWorkbenchProps) {
     () => api.contest.getProblem(contest.id, problemId),
     [contest.id, problemId]
   )
+  const ladder = useAsyncResource(
+    () => api.contest.getLadder(contest.id, { page: 1, size: CONTEST_LADDER_PREVIEW_SIZE }),
+    [contest.id],
+    () => false
+  )
+  const ladderFeed = useEventSubscription(
+    contest.status === ContestStatus.RUNNING ? contest.leaderboard_topic : undefined,
+    ladder.reload
+  )
 
   if (problem.status === 'loading' || (problem.data && problem.data.id !== problemId)) {
     return <AppStatusScreen icon={LoaderCircle} spinning title="正在读取题面" fullScreen={false} />
@@ -198,6 +208,8 @@ function ContestWorkbench({ contest, problems }: ContestWorkbenchProps) {
       problems={problems}
       problem={problem.data}
       onProblemChange={setProblemId}
+      ladder={ladder}
+      ladderFeed={ladderFeed}
     />
   )
 }
@@ -206,6 +218,8 @@ interface ContestWorkbenchSessionProps {
   problems: ContestProblem[]
   problem: ContestProblem
   onProblemChange: (problemId: string) => void
+  ladder: LadderPanelProps['resource']
+  ladderFeed: ReturnType<typeof useEventSubscription>
 }
 
 function ContestWorkbenchSession({
@@ -213,6 +227,8 @@ function ContestWorkbenchSession({
   problems,
   problem,
   onProblemChange,
+  ladder,
+  ladderFeed,
 }: ContestWorkbenchSessionProps) {
   const { title, exit } = useImmersive()
   const navigate = useNavigate()
@@ -253,51 +269,6 @@ function ContestWorkbenchSession({
         : spec.kind === 'theory'
           ? !isTheoryAnswerEmpty(theoryAnswer)
           : false
-
-  const ladder = useAsyncResource(
-    () =>
-      api.contest.getLadder(contest.id, {
-        page: 1,
-        size: CONTEST_LADDER_PREVIEW_SIZE,
-      }),
-    [contest.id],
-    () => false
-  )
-  const [ladderFeed, setLadderFeed] = useState<'waiting' | 'live' | 'invalid'>('waiting')
-
-  // 推送只触发重读，不在浏览器重建排行榜。
-  const ladderSocket = useTicketedWebSocket({
-    url: contest.status === ContestStatus.RUNNING ? api.eventWebSocketUrl() : undefined,
-    onOpen: () => {
-      setLadderFeed('waiting')
-      ladderSocket.send(
-        JSON.stringify({ action: 'subscribe', topics: [contest.leaderboard_topic] })
-      )
-    },
-    onMessage: (data) => {
-      try {
-        const frame: unknown = JSON.parse(data)
-        if (!frame || typeof frame !== 'object' || Array.isArray(frame))
-          throw new Error('榜单推送格式不正确')
-        if ('type' in frame && frame.type === 'subscribed') {
-          if (
-            !('topics' in frame) ||
-            !Array.isArray(frame.topics) ||
-            !frame.topics.includes(contest.leaderboard_topic)
-          ) {
-            throw new Error('榜单订阅确认与请求主题不一致')
-          }
-          setLadderFeed('live')
-          ladder.reload()
-        } else if ('contest_id' in frame && frame.contest_id === contest.id) {
-          ladder.reload()
-        }
-      } catch (cause) {
-        console.error('[contest] 榜单推送读取失败', errorDiagnostics(cause))
-        setLadderFeed('invalid')
-      }
-    },
-  })
 
   const entries = usePagedResource<BattleEntry>(
     (params) =>
@@ -560,14 +531,9 @@ function ContestWorkbenchSession({
           <LadderPanel
             resource={ladder}
             mode={contest.mode}
-            live={ladderSocket.status === 'open' && ladderFeed === 'live'}
-            feedError={
-              ladderFeed === 'invalid'
-                ? '榜单自动更新暂不可用，请重新连接。'
-                : (ladderSocket.error ??
-                  (ladderSocket.status === 'closed' ? '榜单自动更新已断开。' : undefined))
-            }
-            onReconnect={ladderSocket.reconnect}
+            live={ladderFeed.live}
+            feedError={ladderFeed.error}
+            onReconnect={ladderFeed.reconnect}
             frozen={isContestLeaderboardFrozen(contest.status)}
           />
         </div>
@@ -1033,7 +999,7 @@ function LadderPanel({ resource, mode, live, feedError, onReconnect, frozen }: L
           traceId={resource.error?.traceId}
           onRetry={resource.reload}
         />
-      ) : resource.status === 'loading' ? (
+      ) : resource.status === 'loading' && !resource.data ? (
         <p role="status" className="text-xs text-on-dark-sub">
           正在读取榜单...
         </p>

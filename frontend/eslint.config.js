@@ -7,6 +7,22 @@ const globals = require('globals')
 const reactPlugin = require('eslint-plugin-react')
 const reactHooksPlugin = require('eslint-plugin-react-hooks')
 
+const webOwners = [
+  {
+    allowed: ['apps/web/src/features/notify/NotificationInboxProvider.tsx'],
+    properties: ['getUnreadCount', 'markAllAsRead', 'markAsRead', 'deleteNotification'],
+    message: 'Use the notification inbox owner to keep the unread count and message views in sync.',
+  },
+  {
+    allowed: [
+      'apps/web/src/features/notify/useEventSubscription.ts',
+      'apps/web/src/app/transport.test.ts',
+    ],
+    properties: ['eventWebSocketUrl'],
+    message: 'Use useEventSubscription to subscribe to M10 topics.',
+  },
+]
+
 module.exports = [
   {
     ignores: [
@@ -91,17 +107,16 @@ module.exports = [
       ],
     },
   },
-  {
-    files: ['apps/web/src/**/*.{ts,tsx}'],
-    ignores: ['apps/web/src/features/notify/NotificationInboxProvider.tsx'],
+  ...[[], ...webOwners.map(({ allowed }) => allowed)].map((allowed) => ({
+    files: allowed.length ? allowed : ['apps/web/src/**/*.{ts,tsx}'],
+    ...(allowed.length ? {} : { ignores: webOwners.flatMap((owner) => owner.allowed) }),
     rules: {
       'no-restricted-properties': [
         'error',
-        ...['getUnreadCount', 'markAllAsRead', 'markAsRead', 'deleteNotification'].map((property) => ({
-          property,
-          message: 'Use the notification inbox owner to keep the unread count and message views in sync.',
-        })),
+        ...webOwners.filter((owner) => owner.allowed !== allowed).flatMap(({ properties, message }) =>
+          properties.map((property) => ({ property, message }))
+        ),
       ],
     },
-  },
+  })),
 ]

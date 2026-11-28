@@ -55,12 +55,12 @@ import {
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
-import { errorDiagnostics } from '../../../../utils/userFacingError'
 import { AppStatusScreen } from '../../../../components/AppStatusScreen'
 import { SandboxIdeWorkspace } from '../../../sandbox/components/SandboxIdeWorkspace'
 import { useWorkspaceActions } from '../../../sandbox/components/workspace/useWorkspaceActions'
 import { isSandboxReadyForOperation } from '../../../sandbox/rules'
-import { useTicketedWebSocket } from '../../../../hooks'
+import { useAsyncResource } from '../../../../hooks'
+import { useEventSubscription } from '../../../notify/useEventSubscription'
 import { useImmersive } from '../../../../layouts/immersive/context'
 import {
   experimentInstanceStatusLabel,
@@ -240,6 +240,7 @@ function ExperimentWorkbench({
   const { workspaceRef, busy, actionError, setActionError, perform } = useWorkspaceActions()
   const [judgingId, setJudgingId] = useState<string>()
   const sandboxStateRequestRef = useRef(0)
+  const reportRequestRef = useRef(0)
 
   // 三处可选字段各自定住引用:直接写 `instance.stages ?? []` 会每次渲染换一个新数组,
   // 把下面按阶段过滤的 useMemo 变成每帧重算
@@ -250,9 +251,12 @@ function ExperimentWorkbench({
   /** refreshReport 只读取当前学生的安全报告投影,缺少报告不是工作台错误。 */
   const refreshReport = useCallback(async () => {
     if (!experiment.require_report) return
+    const request = ++reportRequestRef.current
     try {
-      setReport(await api.experiment.getStudentReport(instance.instance_id))
+      const current = await api.experiment.getStudentReport(instance.instance_id)
+      if (request === reportRequestRef.current) setReport(current)
     } catch (error) {
+      if (request !== reportRequestRef.current) return
       if (error instanceof ApiError && error.code === EXPERIMENT_REPORT_ERROR_CODES.NOT_FOUND) {
         setReport(undefined)
         return
@@ -263,6 +267,7 @@ function ExperimentWorkbench({
 
   useEffect(() => {
     void refreshReport()
+    return () => { reportRequestRef.current += 1 }
   }, [refreshReport])
 
   // 当前阶段:后端把活跃阶段标成 active;没有分阶段的实验就只有一组资源
@@ -369,41 +374,17 @@ function ExperimentWorkbench({
     [experiment.id, instance.instance_id, navigate]
   )
 
-  // 进度订阅:topic 由实例给出,连的是 M10 统一业务 WS;推送只当刷新信号
-  const [progressTopic, setProgressTopic] = useState<string>()
-  useEffect(() => {
-    let active = true
-    void api.experiment
-      .getProgress(instance.instance_id)
-      .then((progress) => {
-        if (active) setProgressTopic(progress.topic)
-      })
-      .catch((error: unknown) => {
-        // 拿不到 topic 只影响自动刷新,不影响做实验:记日志,界面上用手动刷新兜住
-        console.error('[experiment] 读取进度订阅信息失败', errorDiagnostics(error))
-      })
-    return () => {
-      active = false
-    }
-  }, [instance.instance_id])
-
-  const eventUrl = useMemo(
-    () => (progressTopic ? api.eventWebSocketUrl() : undefined),
-    [progressTopic]
+  const progress = useAsyncResource(
+    () => api.experiment.getProgress(instance.instance_id),
+    [instance.instance_id]
   )
-
-  const socket = useTicketedWebSocket({
-    url: eventUrl,
-    onOpen: () => {
-      if (progressTopic)
-        socket.send(JSON.stringify({ action: 'subscribe', topics: [progressTopic] }))
-    },
-    onMessage: (data) => {
-      // 推送内容只用来判断「是不是该刷新了」,状态一律回实例读
-      if (data.includes('"type":"subscribed"')) return
-      onReload()
-    },
-  })
+  const refreshProgress = useCallback(() => {
+    onReload()
+    void refreshReport()
+  }, [onReload, refreshReport])
+  const progressFeed = useEventSubscription(progress.data?.topic, refreshProgress)
+  const progressError = progressFeed.error ??
+    (progress.status === 'error' ? '实验进度暂时无法自动更新。' : undefined)
 
   function control(action: 'pause' | 'resume' | 'finish') {
     return perform(async () => {
@@ -584,7 +565,7 @@ function ExperimentWorkbench({
                         重新提交报告
                       </MenuItem>
                     ) : null}
-                    <MenuItem icon={RefreshCw} onSelect={onReload}>
+                    <MenuItem icon={RefreshCw} onSelect={refreshProgress}>
                       刷新状态
                     </MenuItem>
                   </MenuContent>
@@ -653,15 +634,18 @@ function ExperimentWorkbench({
                   {experimentInstanceStatusLabel(instance.status)}
                 </Badge>
                 <span className="font-mono tabular-nums">当前得分 {instance.score}</span>
-                {socket.status === 'open' ? <span>进度已连接</span> : null}
+                {progressFeed.live ? <span>进度已连接</span> : null}
               </span>
               {actionError ? (
                 <span className="mt-0.5 text-xs text-on-dark-danger">{actionError}</span>
               ) : null}
-              {socket.error ? (
-                <span className="mt-0.5 text-xs text-on-dark-sub">
-                  {socket.error}进度不会自动刷新,可以手动刷新。
-                </span>
+              {progressError ? (
+                <div role="status" className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-on-dark-sub">
+                  <span>{progressError}</span>
+                  <Button variant="on-dark" size="sm" leftIcon={RefreshCw} onClick={progress.data ? progressFeed.reconnect : progress.reload}>
+                    重新连接
+                  </Button>
+                </div>
               ) : null}
             </div>
             {!resumable && !finished && !canPause && (environmentFailed || environmentPreparing) ? (
@@ -681,8 +665,7 @@ function ExperimentWorkbench({
           onClose={() => setReportOpen(false)}
           onSubmitted={() => {
             setReportOpen(false)
-            void refreshReport()
-            onReload()
+            refreshProgress()
           }}
         />
       ) : null}
