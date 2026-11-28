@@ -10,6 +10,8 @@ import { Outlet, useLocation } from 'react-router'
 import { Menu as MenuIcon } from 'lucide-react'
 import { Drawer, DrawerContent, DrawerTitle, IconButton, cn, useMediaQuery } from '@chaimir/ui'
 import { RouteErrorBoundary } from '../../components/RouteErrorBoundary'
+import { useSession } from '../../components/RoleGuard/session'
+import { NotificationInboxProvider } from '../../features/notify/NotificationInboxProvider'
 import { PageLocationContext, type PageLocationItem } from '../../hooks/pageLocation'
 import type { RoleNavigationConfig } from './navigation'
 import { AppSidebar } from './AppSidebar'
@@ -63,6 +65,7 @@ export interface MainLayoutProps {
  */
 export function MainLayout({ config }: MainLayoutProps) {
   const location = useLocation()
+  const { me } = useSession()
   const isDesktop = useMediaQuery(DESKTOP_QUERY)
 
   const [collapsed, setCollapsed] = useState(readSidebarCollapsed)
@@ -114,7 +117,7 @@ export function MainLayout({ config }: MainLayoutProps) {
   const tasksPath = `${config.pathPrefix}/tasks`
   const profilePath = `${config.pathPrefix}/profile`
 
-  return (
+  const content = (
     <PageLocationContext.Provider value={setDeclared}>
       {/* 外框恰好一屏高、自身不滚动:只有纸面内层(paper-scrollport)滚动,
           页面里的吸顶、吸底元素(保存条、答题卡、阅读目录)以它为准 */}
@@ -193,4 +196,10 @@ export function MainLayout({ config }: MainLayoutProps) {
       </div>
     </PageLocationContext.Provider>
   )
+
+  return config.hasNotificationInbox ? (
+    <NotificationInboxProvider key={`${me.account.tenant_id}:${me.account.id}`}>
+      {content}
+    </NotificationInboxProvider>
+  ) : content
 }

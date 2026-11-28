@@ -23,6 +23,8 @@ export interface PagedResourceOptions {
   pageSize?: number
   /** 把页码写进地址的参数名(通常是 page);不传时页码只在组件内 */
   urlPageKey?: string
+  /** 变化时重读当前页，不改变列表范围或页码。 */
+  refreshKey?: unknown
 }
 
 function sameDependencyList(previous: DependencyList, next: DependencyList): boolean {
@@ -77,7 +79,8 @@ export function usePagedResource<T, R extends PaginatedResponse<T> = PaginatedRe
   const resource = useAsyncResource(
     () => loader({ page, size: pageSize }),
     [page, pageSize, ...deps],
-    (value) => value.total === 0
+    (value) => value.total === 0,
+    options.refreshKey
   )
 
   // 删除记录或手改地址可能使页码越界,此时回到最后一页。

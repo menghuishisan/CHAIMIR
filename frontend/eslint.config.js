@@ -91,4 +91,17 @@ module.exports = [
       ],
     },
   },
+  {
+    files: ['apps/web/src/**/*.{ts,tsx}'],
+    ignores: ['apps/web/src/features/notify/NotificationInboxProvider.tsx'],
+    rules: {
+      'no-restricted-properties': [
+        'error',
+        ...['getUnreadCount', 'markAllAsRead', 'markAsRead', 'deleteNotification'].map((property) => ({
+          property,
+          message: 'Use the notification inbox owner to keep the unread count and message views in sync.',
+        })),
+      ],
+    },
+  },
 ]

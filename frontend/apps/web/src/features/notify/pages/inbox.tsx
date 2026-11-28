@@ -1,6 +1,6 @@
 // 租户用户的消息、公告与提醒设置；与顶栏共享未读刷新。
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { Bell, CheckCheck, Inbox, Lock, Megaphone, Settings2, Trash2 } from 'lucide-react'
 import type { Announcement, Notification, NotificationPreference } from '@chaimir/api-client'
@@ -30,7 +30,7 @@ import {
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../app/api'
-import { invalidateAppResource, subscribeAppResource } from '../../../app/resourceInvalidation'
+import { useNotificationInbox } from '../NotificationInboxProvider'
 import { ResourceError, ResourceState } from '../../../components/ResourceState'
 import { useAsyncResource, usePagedResource, usePageLocation, useUrlState, type PagedResourceState } from '../../../hooks'
 import { facetCount, facetSum } from '../../../utils/facets'
@@ -52,9 +52,8 @@ export default function NotificationInboxPage() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [markingAll, setMarkingAll] = useState(false)
   const [actionError, setActionError] = useState<string>()
-  const unread = useAsyncResource(() => api.notify.getUnreadCount(), [], () => false)
-  useEffect(() => subscribeAppResource('notification-unread', unread.reload), [unread.reload])
-  const unreadCount = unread.data?.unread
+  const { unread, markAllRead: markAllMessagesRead } = useNotificationInbox()
+  const unreadCount = unread.data
   const announcements = usePagedResource<Announcement>((params) => api.notify.getAnnouncements(params), [], {
     urlPageKey: 'notice_page',
   })
@@ -65,15 +64,14 @@ export default function NotificationInboxPage() {
     setMarkingAll(true)
     setActionError(undefined)
     try {
-      await api.notify.markAllAsRead()
+      await markAllMessagesRead()
       toast.success('已全部标记为已读')
-      invalidateAppResource('notification-unread')
     } catch (error) {
       setActionError(userFacingErrorMessage(error, '操作没有完成,请稍后重试。'))
     } finally {
       setMarkingAll(false)
     }
-  }, [markingAll])
+  }, [markAllMessagesRead, markingAll])
 
   return (
     <PageScaffold>
@@ -167,14 +165,14 @@ function dayLabel(value: string, now: Date): string {
  */
 function MessageList({ filter, onFilterChange }: { filter: string; onFilterChange: (value: string) => void }) {
   const navigate = useNavigate()
+  const { markRead, messageRevision, remove } = useNotificationInbox()
   const [expandedId, setExpandedId] = useState<string>()
   const [actionError, setActionError] = useState<string>()
   const notifications = usePagedResource<Notification>(
     (params) => api.notify.getNotifications({ is_read: filter === 'unread' ? false : undefined, ...params }),
     [filter],
-    { urlPageKey: 'page' },
+    { urlPageKey: 'page', refreshKey: messageRevision },
   )
-  useEffect(() => subscribeAppResource('notification-unread', notifications.reload), [notifications.reload])
 
   /** openMessage 标为已读;有站内链接的跳转,没有的就地展开或收起全文 */
   const openMessage = useCallback(
@@ -182,8 +180,7 @@ function MessageList({ filter, onFilterChange }: { filter: string; onFilterChang
       setActionError(undefined)
       if (!item.is_read) {
         try {
-          await api.notify.markAsRead(item.id)
-          invalidateAppResource('notification-unread')
+          await markRead(item.id)
         } catch (error) {
           setActionError(userFacingErrorMessage(error, '标记已读没有成功,请稍后重试。'))
           return
@@ -193,18 +190,17 @@ function MessageList({ filter, onFilterChange }: { filter: string; onFilterChang
       if (link) navigate(link)
       else setExpandedId((current) => (current === item.id ? undefined : item.id))
     },
-    [navigate],
+    [markRead, navigate],
   )
 
   const removeMessage = useCallback(async (item: Notification) => {
     setActionError(undefined)
     try {
-      await api.notify.deleteNotification(item.id)
-      invalidateAppResource('notification-unread')
+      await remove(item.id)
     } catch (error) {
       setActionError(userFacingErrorMessage(error, '删除没有成功,请稍后重试。'))
     }
-  }, [])
+  }, [remove])
 
   // 「全部 / 未读」的数字取列表接口的 facets(套用类型筛选,不套用已读筛选)
   const facets = notifications.status === 'success' || notifications.status === 'empty' ? notifications.data?.facets : undefined

@@ -3,7 +3,7 @@
 // 公告在通知收件箱的公告标签里,不再挤进铃铛。数据全部来自 M10 notify,前端不自建通知存储;
 // 弹出层只在打开时拉取(关闭状态不发请求),点条目就地标记已读并跳转对应链接。
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { Bell } from 'lucide-react'
 import { ApiError, type Notification } from '@chaimir/api-client'
@@ -20,7 +20,7 @@ import {
   toast,
 } from '@chaimir/ui'
 import { api } from '../../app/api'
-import { invalidateAppResource, subscribeAppResource } from '../../app/resourceInvalidation'
+import { useNotificationInbox } from '../../features/notify/NotificationInboxProvider'
 import { useAsyncResource } from '../../hooks'
 import { formatDateTime, formatRelativeOccurrence } from '../../utils/formatters'
 import { safeInternalNavigation } from '../../utils/safeNavigation'
@@ -40,12 +40,8 @@ export interface NotificationBellProps {
  */
 export function NotificationBell({ allPath }: NotificationBellProps) {
   const [open, setOpen] = useState(false)
-  const unread = useAsyncResource(() => api.notify.getUnreadCount(), [], () => false)
-  // 首次读取完成前没有未读数,此时铃铛不带角标
-  const unreadCount = unread.data ? unread.data.unread : 0
-
-  // 通知收件箱标记已读后角标须同步:壳层与页面不在同一渲染树,经资源失效协议通知
-  useEffect(() => subscribeAppResource('notification-unread', unread.reload), [unread.reload])
+  const { unread } = useNotificationInbox()
+  const unreadCount = unread.data ?? 0
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -84,10 +80,13 @@ interface NotificationPanelProps {
  */
 function NotificationPanel({ allPath, unreadCount, onClose }: NotificationPanelProps) {
   const navigate = useNavigate()
+  const { markRead, markAllRead: markAllMessagesRead, messageRevision } = useNotificationInbox()
   const [markingAll, setMarkingAll] = useState(false)
   const recent = useAsyncResource(
     () => api.notify.getNotifications({ page: 1, size: RECENT_SIZE }).then((page) => page.list),
     [],
+    undefined,
+    messageRevision,
   )
   const { reload } = recent
 
@@ -96,9 +95,7 @@ function NotificationPanel({ allPath, unreadCount, onClose }: NotificationPanelP
     async (item: Notification) => {
       if (!item.is_read) {
         try {
-          await api.notify.markAsRead(item.id)
-          // 未读数同时显示在角标与收件箱:只经资源失效协议广播,不再另设回调双轨
-          invalidateAppResource('notification-unread')
+          await markRead(item.id)
         } catch (error) {
           // 标记已读失败不阻断阅读,但记录脱敏诊断字段供排查;未读数下次刷新自然纠正。
           console.error('通知已读状态更新失败', {
@@ -113,22 +110,20 @@ function NotificationPanel({ allPath, unreadCount, onClose }: NotificationPanelP
       onClose()
       navigate(safeInternalNavigation(item.link) ?? allPath)
     },
-    [allPath, navigate, onClose],
+    [allPath, markRead, navigate, onClose],
   )
 
   /** markAllRead 把全部消息标为已读;失败时就近提示,列表保持原样 */
   const markAllRead = useCallback(async () => {
     setMarkingAll(true)
     try {
-      await api.notify.markAllAsRead()
-      invalidateAppResource('notification-unread')
-      reload()
+      await markAllMessagesRead()
     } catch (error) {
       toast.error(userFacingErrorMessage(error, '暂时没能全部标为已读,请稍后重试。'))
     } finally {
       setMarkingAll(false)
     }
-  }, [reload])
+  }, [markAllMessagesRead])
 
   return (
     <div className="flex flex-col">
@@ -145,7 +140,7 @@ function NotificationPanel({ allPath, unreadCount, onClose }: NotificationPanelP
       </div>
 
       <div className="max-h-96 overflow-y-auto">
-        {recent.status === 'loading' ? (
+        {recent.status === 'loading' && !recent.data ? (
           <div className="flex flex-col gap-3 p-4">
             <Skeleton variant="line" lines={4} />
           </div>
@@ -163,11 +158,11 @@ function NotificationPanel({ allPath, unreadCount, onClose }: NotificationPanelP
           </div>
         ) : null}
 
-        {recent.status === 'empty' ? (
+        {recent.data?.length === 0 ? (
           <Empty icon={Bell} title="还没有通知" description="作业、成绩、审核结果等消息会出现在这里。" />
         ) : null}
 
-        {recent.status === 'success' && recent.data ? (
+        {recent.data && recent.data.length > 0 ? (
           <ul className="divide-y divide-line">
             {recent.data.map((item) => (
               <li key={item.id}>

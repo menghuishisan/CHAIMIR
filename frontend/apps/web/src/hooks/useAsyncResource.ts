@@ -32,17 +32,18 @@ function isDefaultEmpty<T>(value: T): boolean {
   return false
 }
 
-/** 同一范围刷新时保留数据；切换范围后只暴露新范围的结果。 */
+/** reload 或 refreshKey 变化时重读同一范围；只有 deps 变化才丢弃旧范围的数据。 */
 export function useAsyncResource<T>(
   loader: () => Promise<T>,
   deps: DependencyList,
-  isEmpty: (value: T) => boolean = isDefaultEmpty
+  isEmpty: (value: T) => boolean = isDefaultEmpty,
+  refreshKey?: unknown
 ): AsyncResourceState<T> {
   const [version, setVersion] = useState(0)
   // 范围由调用方声明；显式刷新不改变数据归属。
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const scopeKey = useMemo(() => ({}), deps)
-  const requestKey = useMemo(() => ({ scopeKey, version }), [scopeKey, version])
+  const requestKey = useMemo(() => ({ scopeKey, version, refreshKey }), [scopeKey, version, refreshKey])
   const [state, setState] = useState<{
     scopeKey: object
     requestKey: object

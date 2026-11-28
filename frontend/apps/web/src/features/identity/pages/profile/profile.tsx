@@ -26,7 +26,6 @@ import {
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
-import { invalidateAppResource } from '../../../../app/resourceInvalidation'
 import { ResourceError } from '../../../../components/ResourceState'
 import { useSession } from '../../../../components/RoleGuard'
 import { useAsyncResource, usePageLocation } from '../../../../hooks'
@@ -294,7 +293,6 @@ function PhoneCard({ onChanged }: { onChanged: () => void }) {
         setSmsCode('')
         toast.success('手机号已更新')
         onChanged()
-        invalidateAppResource('profile')
       } catch (error) {
         setFormError(userFacingErrorMessage(error, '手机号换绑失败,请确认验证码后重试。'))
       } finally {
