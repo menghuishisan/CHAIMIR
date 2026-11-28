@@ -8,6 +8,7 @@ export interface TicketedSocketState {
   status: SocketStatus
   /** 用户向失败文案;技术原因进控制台,不上界面 */
   error?: string
+  closeCode?: number
   /** 向服务端发送文本或原始字节;未连接时返回 false 并给出用户向状态 */
   send: (data: string | ArrayBuffer) => boolean
   /** 重新换票并建连 */
@@ -36,6 +37,7 @@ export function useTicketedWebSocket(options: TicketedSocketOptions): TicketedSo
     connection: typeof connection
     status: SocketStatus
     error?: string
+    closeCode?: number
   }>()
   const socketRef = useRef<WebSocket | undefined>(undefined)
   const activeConnection = useRef<typeof connection | undefined>(undefined)
@@ -84,13 +86,13 @@ export function useTicketedWebSocket(options: TicketedSocketOptions): TicketedSo
         console.error('[ws] 连接出错')
         setState({ connection, status: 'error', error: '实时连接中断。可以重试连接。' })
       }
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         if (!active) return
         if (socketRef.current === socket) socketRef.current = undefined
         setState((current) =>
           current?.connection === connection && current.status === 'error'
-            ? current
-            : { connection, status: 'closed' }
+            ? { ...current, closeCode: event.code }
+            : { connection, status: 'closed', closeCode: event.code }
         )
       }
     }
@@ -141,6 +143,7 @@ export function useTicketedWebSocket(options: TicketedSocketOptions): TicketedSo
     () => ({
       status: url ? (current?.status ?? 'connecting') : 'idle',
       error: url ? current?.error : undefined,
+      closeCode: url ? current?.closeCode : undefined,
       send,
       reconnect,
     }),

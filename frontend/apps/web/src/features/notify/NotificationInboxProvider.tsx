@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useState, type ReactNode } from 'react'
 import { api } from '../../app/api'
 import { useAsyncResource, type AsyncResourceState } from '../../hooks'
+import { useEventSubscription } from './useEventSubscription'
 
 interface NotificationInbox {
   unread: AsyncResourceState<number>
@@ -18,7 +19,7 @@ export function useNotificationInbox(): NotificationInbox {
   return inbox
 }
 
-/** Owns unread state and the refresh of mounted message lists after successful writes. */
+/** Owns unread state and refreshes mounted message lists after writes or personal hints. */
 export function NotificationInboxProvider({ children }: { children: ReactNode }) {
   const unread = useAsyncResource(() => api.notify.getUnreadCount().then(({ unread }) => unread), [])
   const { reload } = unread
@@ -28,6 +29,8 @@ export function NotificationInboxProvider({ children }: { children: ReactNode })
     reload()
     setMessageRevision((current) => current + 1)
   }, [reload])
+
+  useEventSubscription({ kind: 'inbox' }, refreshMessages)
 
   const markRead = useCallback(async (id: string) => {
     await api.notify.markAsRead(id)

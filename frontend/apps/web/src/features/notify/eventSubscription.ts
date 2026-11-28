@@ -1,12 +1,15 @@
-/** Connect a single M10 topic to an HTTP invalidation callback. */
+export type EventSelection = { kind: 'inbox' } | { kind: 'topic'; topic: string }
+
+/** Confirm the selected M10 feed and treat its frames as HTTP invalidations. */
 export function startEventSubscription(
-  topic: string,
+  selection: EventSelection,
   onConfirmed: () => void,
   invalidate: () => void
 ) {
-  let confirmed = false
+  let confirmedTopic: string | undefined
+  const requestedTopic = selection.kind === 'topic' ? selection.topic : undefined
   return {
-    request: JSON.stringify({ action: 'subscribe', topics: [topic] }),
+    request: requestedTopic ? JSON.stringify({ action: 'subscribe', topics: [requestedTopic] }) : undefined,
     receive(data: string) {
       let frame: unknown
       try {
@@ -17,17 +20,30 @@ export function startEventSubscription(
       if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return
 
       if ('type' in frame) {
+        if (confirmedTopic !== undefined) return
         if (
-          !confirmed && frame.type === 'subscribed' &&
-          'topics' in frame && Array.isArray(frame.topics) && frame.topics.includes(topic)
+          requestedTopic && frame.type === 'subscribed' &&
+          'topics' in frame && Array.isArray(frame.topics) && frame.topics.includes(requestedTopic)
         ) {
-          confirmed = true
-          onConfirmed()
-          invalidate()
+          confirmedTopic = requestedTopic
+        } else if (
+          selection.kind === 'inbox' && frame.type === 'ready' &&
+          'inbox_topic' in frame && typeof frame.inbox_topic === 'string' && frame.inbox_topic
+        ) {
+          confirmedTopic = frame.inbox_topic
+        } else {
+          return
         }
-      } else if (confirmed && 'topic' in frame && frame.topic === topic && 'payload' in frame) {
+        onConfirmed()
+        invalidate()
+      } else if (confirmedTopic && 'topic' in frame && frame.topic === confirmedTopic && 'payload' in frame) {
+        if (selection.kind === 'inbox' && !isUnreadHint(frame.payload)) return
         invalidate()
       }
     },
   }
+}
+
+function isUnreadHint(payload: unknown): boolean {
+  return !!payload && typeof payload === 'object' && 'type' in payload && payload.type === 'unread'
 }

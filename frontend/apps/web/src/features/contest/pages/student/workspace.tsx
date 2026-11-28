@@ -180,7 +180,9 @@ function ContestWorkbench({ contest, problems }: ContestWorkbenchProps) {
     () => false
   )
   const ladderFeed = useEventSubscription(
-    contest.status === ContestStatus.RUNNING ? contest.leaderboard_topic : undefined,
+    contest.status === ContestStatus.RUNNING && contest.leaderboard_topic
+      ? { kind: 'topic', topic: contest.leaderboard_topic }
+      : undefined,
     ladder.reload
   )
 

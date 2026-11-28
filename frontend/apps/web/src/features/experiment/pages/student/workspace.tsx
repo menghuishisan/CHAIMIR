@@ -382,7 +382,11 @@ function ExperimentWorkbench({
     onReload()
     void refreshReport()
   }, [onReload, refreshReport])
-  const progressFeed = useEventSubscription(progress.data?.topic, refreshProgress)
+  const progressTopic = progress.data?.topic
+  const progressFeed = useEventSubscription(
+    progressTopic ? { kind: 'topic', topic: progressTopic } : undefined,
+    refreshProgress
+  )
   const progressError = progressFeed.error ??
     (progress.status === 'error' ? '实验进度暂时无法自动更新。' : undefined)
 

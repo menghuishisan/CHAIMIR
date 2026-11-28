@@ -30,7 +30,11 @@ func (s *Service) HandleSubscribe(ctx context.Context, conn *ws.Conn, sessionID 
 	}); err != nil {
 		return apperr.ErrNotifyChannelUnavailable.WithCause(err)
 	}
-	if err := s.hub.Subscribe(conn, personalNotifyTopic(id.TenantID, id.AccountID)); err != nil {
+	inboxTopic := personalNotifyTopic(id.TenantID, id.AccountID)
+	if err := s.hub.Subscribe(conn, inboxTopic); err != nil {
+		return apperr.ErrNotifyChannelUnavailable.WithCause(err)
+	}
+	if err := conn.SendJSON(map[string]string{"type": "ready", "inbox_topic": inboxTopic}); err != nil {
 		return apperr.ErrNotifyChannelUnavailable.WithCause(err)
 	}
 	for {
