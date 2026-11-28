@@ -19,6 +19,9 @@ jobs:
   # main 分支:权威锁变更后一次部署同一批已验证服务 digest。
   deploy-staging:
     if: github.ref == 'refs/heads/main'
+    concurrency:
+      group: deploy-staging
+      queue: max
     runs-on: ubuntu-latest
     environment: staging  # GitHub Environment(可配审批/保护规则)。
     steps:
@@ -27,25 +30,26 @@ jobs:
         shell: pwsh
         run: ./deploy/scripts/check-pg-capacity.ps1
       - name: 配置 kubeconfig(staging)
+        env:
+          CONFIG: ${{ secrets.KUBECONFIG_STAGING }}
         run: |
+          umask 077
           mkdir -p ~/.kube
-          echo "${{ secrets.KUBECONFIG_STAGING }}" > ~/.kube/config
+          printf '%s\n' "$CONFIG" > ~/.kube/config
       - name: 校验 staging 镜像与权威锁一致
         shell: pwsh
         run: |
           ./deploy/scripts/verify-overlay-image-lock.ps1 `
             -OverlayPath ./deploy/overlays/staging
       - name: 应用 staging overlay
-        run: |
-          set -euo pipefail
-          kubectl kustomize ./deploy/overlays/staging | kubectl apply -f -
-          bash ./deploy/scripts/wait-tls-secret.sh chaimir-system chaimir-tls 300
-          kubectl -n chaimir-system rollout status deployment/chaimir-backend --timeout=300s
-          kubectl -n chaimir-system rollout status deployment/chaimir-frontend --timeout=300s
+        run: bash ./deploy/scripts/release.sh ./deploy/overlays/staging
 
   # 打 tag:人工审批后部署 prod-saas。
   deploy-prod-saas:
     if: startsWith(github.ref, 'refs/tags/v')
+    concurrency:
+      group: deploy-prod-saas
+      queue: max
     runs-on: ubuntu-latest
     environment: prod-saas  # 该 Environment 配置必需审批人(人工审批门禁)。
     steps:
@@ -54,9 +58,12 @@ jobs:
         shell: pwsh
         run: ./deploy/scripts/check-pg-capacity.ps1
       - name: 配置 kubeconfig(prod-saas)
+        env:
+          CONFIG: ${{ secrets.KUBECONFIG_PROD_SAAS }}
         run: |
+          umask 077
           mkdir -p ~/.kube
-          echo "${{ secrets.KUBECONFIG_PROD_SAAS }}" > ~/.kube/config
+          printf '%s\n' "$CONFIG" > ~/.kube/config
       - name: 校验 prod-saas 镜像与发布提交权威锁一致
         shell: pwsh
         run: |
@@ -65,9 +72,4 @@ jobs:
       - name: 校验 prod-saas cert-manager 与 ClusterIssuer 前置
         run: bash ./deploy/scripts/check-prod-saas-cert-manager.sh
       - name: 应用 prod-saas overlay
-        run: |
-          set -euo pipefail
-          kubectl kustomize ./deploy/overlays/prod-saas | kubectl apply -f -
-          bash ./deploy/scripts/wait-tls-secret.sh chaimir-system chaimir-tls 300
-          kubectl -n chaimir-system rollout status deployment/chaimir-backend --timeout=600s
-          kubectl -n chaimir-system rollout status deployment/chaimir-frontend --timeout=600s
+        run: bash ./deploy/scripts/release.sh ./deploy/overlays/prod-saas

@@ -97,7 +97,7 @@ cilium-cluster-stop: ## 暂停项目 Kind 节点,保留数据库进程、volume 
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Stop
 
 .PHONY: dev-up
-dev-up: cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up tls secret-source-up apply-acceptance registry-pull-secret-sync middleware-wait acceptance-seed application-wait generated-config-gc cilium-edge-up ## 按统一生产安全基线拉起完整平台和验收夹具
+dev-up: cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up tls secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 按统一生产安全基线拉起完整平台和验收夹具
 	@echo "环境就绪。前端: https://www.chaimir.io (需将 www.chaimir.io 指向 127.0.0.1 并信任 config/chaimir-tls/tls.crt)"
 
 .PHONY: dev-start
@@ -105,7 +105,7 @@ dev-start: cilium-cluster-start context-check existing-workloads-wait ## 快速�
 	@echo "环境已启动。前端: https://www.chaimir.io"
 
 .PHONY: dev-refresh
-dev-refresh: cilium-cluster-start context-check external-secrets-check tls secret-source-up apply-acceptance middleware-wait migration-wait application-wait generated-config-gc ## 刷新应用与迁移,保留已有业务数据和验收进度
+dev-refresh: cilium-cluster-start context-check external-secrets-check tls secret-source-up registry-pull-secret-bootstrap release-acceptance generated-config-gc ## 刷新应用与迁移,保留已有业务数据和验收进度
 	@echo "环境已刷新。前端: https://www.chaimir.io"
 
 .PHONY: dev-stop
@@ -114,6 +114,7 @@ dev-stop: cilium-cluster-stop ## 暂停项目环境但保留数据库进程、vo
 
 .PHONY: dev-down
 dev-down: context-check ## 删除 Cilium 集群中的 Chaimir 业务资源(不删除集群)
+	kubectl -n chaimir-system delete job -l app.kubernetes.io/part-of=chaimir,app.kubernetes.io/component=migration --ignore-not-found=true
 	kubectl kustomize $(OVERLAY) | kubectl delete -f - --ignore-not-found=true
 
 .PHONY: context-check
@@ -202,7 +203,7 @@ registry-pull-secret-bootstrap: context-check ## 在签名准入前创建静态�
 	done
 
 .PHONY: registry-pull-secret-sync
-registry-pull-secret-sync: registry-runtime-dns harbor-projects-ensure apply-acceptance ## 同步唯一 Harbor pull 凭据并刷新签名准入控制器
+registry-pull-secret-sync: registry-runtime-dns harbor-projects-ensure ## 同步唯一 Harbor pull 凭据并刷新签名准入控制器
 	@set -euo pipefail; auth_dir="$$(sed -n 's/^SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=//p' "$(SUPPLY_CHAIN_CONFIG)")"; \
 	auth_file="$$auth_dir/config.json"; \
 	test -f "$$auth_file" || { echo "缺少 $$auth_file;请先完成 Harbor robot 凭据校验"; exit 1; }; \
@@ -401,11 +402,14 @@ supply-chain-secret-check: ## 校验供应链专用密钥文件存在,不注入�
 		exit 1; \
 	else echo "$(SUPPLY_CHAIN_SECRET_FILE) 已存在"; fi
 
-# ---- 应用部署 ----
-.PHONY: apply-acceptance
-apply-acceptance: policy-controller-check registry-pull-secret-bootstrap capacity-check ## 应用 acceptance overlay(命名空间/中间件/应用)
-	kubectl -n chaimir-system delete job chaimir-migrate --ignore-not-found
-	kubectl kustomize $(OVERLAY) | kubectl apply -f -
+# ---- 统一发布事务 ----
+.PHONY: release-acceptance
+release-acceptance: policy-controller-check capacity-check ## 分阶段发布 acceptance;失败初始化不得更新应用工作负载
+	bash scripts/release.sh overlays/acceptance
+
+.PHONY: release-acceptance-seed
+release-acceptance-seed: policy-controller-check capacity-check ## 首次引导完整 acceptance 与业务夹具
+	bash scripts/release.sh overlays/acceptance --seed-acceptance
 
 .PHONY: capacity-check
 capacity-check: ## 校验 HPA 副本上限与 PostgreSQL 连接预算
@@ -428,35 +432,6 @@ tls: ## 使用持久化 HTTPS 证书并写入当前集群的 TLS Secret
 	kubectl --request-timeout=10s -n chaimir-system create secret tls "$(TLS_SECRET)" \
 		--cert="$(TLS_DIR)/tls.crt" --key="$(TLS_DIR)/tls.key" \
 		--dry-run=client -o yaml | kubectl --request-timeout=10s apply -f -
-
-.PHONY: middleware-wait
-middleware-wait: apply-acceptance ## 等待中间件就绪(迁移前置)
-	kubectl -n chaimir-data rollout status statefulset/postgres --timeout=180s
-	kubectl -n chaimir-data rollout status statefulset/redis --timeout=120s
-	kubectl -n chaimir-data rollout status statefulset/nats --timeout=120s
-	kubectl -n chaimir-data rollout status statefulset/rustfs --timeout=120s
-	kubectl -n chaimir-data rollout status statefulset/clamav --timeout=300s
-
-# ---- 数据库迁移(中间件就绪后)----
-.PHONY: migrate
-migrate: ## 确认迁移 + RLS 初始化 +基础 seed Job 已提交
-	@kubectl -n chaimir-system get job chaimir-migrate >/dev/null
-	@echo "migrate Job 已提交(镜像就绪后执行;目录2/3 产出 service/migrate 镜像后生效)"
-
-.PHONY: migration-wait
-migration-wait: migrate ## 等待迁移、应用角色授权与平台内置目录初始化完成
-	kubectl -n chaimir-system wait --for=condition=complete job/chaimir-migrate --timeout=180s
-
-# 业务验收种子只由首次dev-up调用,普通镜像刷新不得覆盖已成功资源。
-.PHONY: acceptance-seed
-acceptance-seed: migration-wait ## 首次引导时执行 canonical 验收业务夹具 seed
-	powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/db/run-acceptance-seed-job.ps1 -Namespace chaimir-system -MigrationJob chaimir-migrate -SeedJob chaimir-seed-acceptance
-
-.PHONY: application-wait
-application-wait: ## 等待应用控制器完成滚动,再允许回收旧哈希配置
-	kubectl -n chaimir-system rollout status deployment/chaimir-backend --timeout=180s
-	kubectl -n chaimir-system rollout status deployment/chaimir-frontend --timeout=180s
-	kubectl -n chaimir-system rollout status deployment/chaimir-sandbox-rbac-provisioner --timeout=180s
 
 .PHONY: generated-config-gc
 generated-config-gc: ## 按当前工作负载引用清理未使用的 Kustomize 哈希 ConfigMap/Secret

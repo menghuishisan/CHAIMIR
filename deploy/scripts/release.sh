@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if (( $# < 1 || $# > 2 )) || [[ $# == 2 && "$2" != --seed-acceptance ]]; then
+  echo "usage: release.sh OVERLAY [--seed-acceptance]" >&2
+  exit 2
+fi
+overlay="$1"
+seed="${2:-}"
+if [[ -n "$seed" && "$(basename "${overlay%/}")" != acceptance ]]; then
+  echo "seed-acceptance requires the acceptance overlay" >&2
+  exit 2
+fi
+scripts_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+context="$(kubectl config current-context)"
+kube() { kubectl --context "$context" "$@"; }
+
+# Decode with the cluster's discovery but without writes. Unknown kinds have
+# no default phase; classify the entire release before mutating the cluster.
+release="$(kubectl kustomize "$overlay" |
+  kube create --dry-run=client --validate=false -f - -o json |
+  jq -ces '
+    def phase:
+      if .kind == "Job" and .apiVersion == "batch/v1"
+        and .metadata.labels["app.kubernetes.io/component"] == "migration" then "migration"
+      elif .kind == "StatefulSet" and .metadata.namespace == "chaimir-data" then "data"
+      elif .metadata.namespace == "chaimir-system" and
+        (.kind | IN("Deployment", "CronJob", "HorizontalPodAutoscaler")) then "app"
+      elif (.kind | IN("Namespace", "ServiceAccount", "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding",
+        "ConfigMap", "Service", "PodDisruptionBudget", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding",
+        "CiliumNetworkPolicy", "ExternalSecret", "SecretStore", "Ingress", "NetworkPolicy", "ClusterImagePolicy")) then "foundation"
+      else error("unclassified release resource: \(.apiVersion)/\(.kind)/\(.metadata.name)") end;
+    reduce .[] as $object ({foundation: [], data: [], migration: [], app: []}; .[$object | phase] += [$object])
+    | if (.migration | length) != 1 or (.app | map(select(.kind == "Deployment")) | length) == 0 or (.foundation | length) == 0
+      then error("expected one initialization Job template, application and prerequisite resources") else . end
+  ')"
+
+template="$(jq -ce '.migration[0] | select(.metadata.namespace == "chaimir-system" and
+  (.spec.template.spec.containers | length) == 1 and .spec.template.spec.containers[0].args == ["migrate-and-seed"] and
+  .spec.activeDeadlineSeconds > 0 and .spec.ttlSecondsAfterFinished > 0)' <<< "$release")"
+if [[ -n "$seed" ]]; then
+  config="$(jq -er '.spec.template.spec.containers[0].envFrom[] | .configMapRef.name // empty' <<< "$template")"
+  jq -e --arg config "$config" 'any(.foundation[]; .kind == "ConfigMap" and .metadata.name == $config
+    and .metadata.namespace == "chaimir-system" and .data.APP_ENV == "test")' <<< "$release" >/dev/null
+fi
+
+manifest() { jq -c "{apiVersion: \"v1\", kind: \"List\", items: ($1)}" <<< "$release"; }
+has_resources() { jq -e "($1) | length > 0" <<< "$release" >/dev/null; }
+
+run_job() {
+  local namespace deadline job
+  namespace="$(jq -er '.metadata.namespace' <<< "$template")"
+  deadline="$(jq -er '.spec.activeDeadlineSeconds' <<< "$template")"
+  job="$(jq -ce --arg command "$1" '
+      (if $command == "seed-acceptance" then "chaimir-seed-acceptance" else .metadata.name end) as $name
+      | .metadata |= (del(.name) | .generateName = ($name + "-") | .labels["app.kubernetes.io/name"] = $name)
+      | .spec.template.metadata.labels["app.kubernetes.io/name"] = $name
+      | .spec.template.spec.containers[0].args = [$command]
+    ' <<< "$template" | kube --request-timeout=30s create -n "$namespace" -f - -o name)"
+  [[ "$job" =~ ^job.batch/[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || { echo "invalid created Job: $job" >&2; return 1; }
+  echo "Waiting for $namespace/$job"
+  kube -n "$namespace" wait --for=condition=Complete "$job" --timeout="$((deadline + 60))s"
+}
+
+manifest '.foundation' | kube --request-timeout=60s apply -f -
+secrets='.foundation | map(select(.kind == "ExternalSecret" or .kind == "SecretStore"))'
+if has_resources "$secrets"; then
+  manifest "$secrets" | kube wait --for=condition=Ready --timeout=180s -f -
+fi
+if has_resources '.data'; then
+  manifest '.data' | kube --request-timeout=60s apply -f -
+  manifest '.data | map(select(.kind == "StatefulSet"))' | kube rollout status --timeout=300s -f -
+fi
+run_job migrate-and-seed
+bash "$scripts_dir/wait-tls-secret.sh" "$context"
+if [[ -n "$seed" ]]; then
+  run_job seed-acceptance
+fi
+manifest '.app' | kube --request-timeout=60s apply -f -
+manifest '.app | map(select(.kind == "Deployment"))' | kube rollout status --timeout=600s -f -

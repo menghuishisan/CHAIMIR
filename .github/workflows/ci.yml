@@ -36,6 +36,12 @@ jobs:
           cache-dependency-path: frontend/pnpm-lock.yaml
       - run: pnpm --dir frontend install --frozen-lockfile
       - run: node scripts/audit/index.mjs
+      - name: Validate release ordering without cluster access
+        run: |
+          python3 -m venv "$RUNNER_TEMP/release-test"
+          source "$RUNNER_TEMP/release-test/bin/activate"
+          python -m pip install --disable-pip-version-check PyYAML==6.0.3
+          bash deploy/tests/release.sh
 
   backend:
     needs: source-contracts

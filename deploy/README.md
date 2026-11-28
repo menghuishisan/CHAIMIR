@@ -53,7 +53,7 @@ ingress-nginx 使用 `charts/ingress-nginx/values.yaml` 保存生产安全基线
 使用 `images/infra/kube-webhook-certgen/manifest.yaml` 固定的上游 digest。部署入口不再
 下载和修改远程静态清单,避免版本、RBAC 与安全上下文漂移。
 
-`chaimir-migrate` Job 调度[正式数据库初始化](../docs/总-部署架构设计.md#十私有化交付清单)；验收业务种子使用独立 Job，不在 chart 或部署脚本内复制初始化逻辑。
+`chaimir-migrate` 是正式数据库初始化模板名，不是固定的集群 Job 名。发布输出本次 Job 的实际名字，可用于排查失败。
 
 ## 环境变量(单一来源)
 
@@ -72,7 +72,7 @@ Kustomize component 同时生成两个命名空间的 ConfigMap:
 
 `make tls` 会在 `config/chaimir-tls/` 持久化生成有效期 825 天的 `www.chaimir.io` 自签证书，并创建统一名称 `chaimir-tls`。证书文件被 `.gitignore` 忽略，不会上传到 GitHub；文件存在且仍有效时，重复启动不会重新生成。浏览器入口统一使用 `https://www.chaimir.io`，需将域名解析到 `127.0.0.1` 并信任 `config/chaimir-tls/tls.crt`；Cookie 不提供 HTTP 降级。
 
-staging 和 prod-saas 部署流水线会在应用资源后等待 `chaimir-system/chaimir-tls`，并校验 Secret 类型为 `kubernetes.io/tls` 且同时包含证书和私钥；缺失或不完整会阻断部署。prod-school 交付前必须由学校运维在同一命名空间预创建同名 TLS Secret，再执行清单应用和 `bash deploy/scripts/wait-tls-secret.sh chaimir-system chaimir-tls 300` 验收。
+统一发布入口在应用 Ingress 后、更新应用工作负载前校验 `chaimir-system/chaimir-tls`。prod-school 交付前必须由学校运维在该命名空间预创建同名 TLS Secret。
 
 - 所有 overlay 都引用 `config/external-secret/` 统一模板,由 External Secrets Operator 同步出 `chaimir-secret`。
 - 包含内置中间件的部署形态同时引用 `config/external-secret-middleware/`,同步 `chaimir-data-secret` 和 `postgres-tls`。
@@ -91,6 +91,8 @@ make secret-source-up
 SaaS 生产的 `chaimir-staging-secret-store`、`chaimir-prod-secret-store` 由基础设施团队连接 KMS/Vault;每个环境的密钥后端保存一个名为 `chaimir` 的结构化对象,对象字段与 `config/secret.env.example` 的键一致。应用、前端构建和部署清单均不保存这些真实值。
 
 ## 统一部署与验收环境
+
+验收由 `make dev-up` 首次引导、`make dev-refresh` 更新。私有化完成集群前置配置、镜像锁和 PostgreSQL 连接预算校验后，在仓库根目录执行 `bash deploy/scripts/release.sh deploy/overlays/prod-school`。发布入口需要 Bash、`kubectl`（内置 Kustomize）、`jq` 和 OpenSSL；使用当前 kubeconfig 的目标 context。不要直接 apply 整套 overlay。
 
 前置:`docker`、`kubectl`(内置 kustomize);可选 `kubeconform`(校验)。Trivy、Cosign、Helm 不要求安装到宿主机,统一通过 `image-supply-chain.compose.yaml` 的容器化工具入口运行。项目脚本下载固定 Kind `v0.32.0` 到被忽略的 `.tmp/tools`,校验官方 SHA256 后执行;不使用宿主机上的未知 Kind 版本。
 
