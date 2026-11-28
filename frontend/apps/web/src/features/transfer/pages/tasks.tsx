@@ -7,7 +7,6 @@
 // 页面不拼接对象存储地址、不自造文件名。任务表不记录进度百分比;失败的技术原因只进日志、不给用户看
 // (错误暴露分层),故进行中用不定量指示、失败写明「尝试 N 次后仍未完成」。
 
-import { useCallback } from 'react'
 import { Download, FileDown, FileUp, ListChecks, LoaderCircle } from 'lucide-react'
 import { TRANSFER_STATUS, type TransferChannel, type TransferTask } from '@chaimir/api-client'
 import { Button, Callout, Icon, PageHeader, PageScaffold, Pagination, SegmentedControl, Skeleton, StatusIndicator } from '@chaimir/ui'
@@ -50,9 +49,7 @@ export default function TransferTasksPage() {
   const list = tasks.data?.list ?? []
   const hasActive = list.some((task) => TRANSFER_ACTIVE_STATUSES.has(task.status))
   // 有进行中的任务且页面可见时每 5 秒重读当前页;全部结束即停
-  const reload = tasks.reload
-  const poll = useCallback(() => reload(), [reload])
-  useVisiblePolling(hasActive, poll, ACTIVE_POLL_MS)
+  useVisiblePolling(hasActive, tasks.refreshInBackground, ACTIVE_POLL_MS)
 
   return (
     <PageScaffold>

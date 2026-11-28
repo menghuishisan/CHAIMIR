@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DependencyList } from 'react'
 import { ApiError } from '@chaimir/api-client'
 import { errorDiagnostics, RESOURCE_LOAD_FAILED_MESSAGE } from '../utils/userFacingError'
+import { startResourceReads } from './resourceReads'
 
 type ResourceStatus = 'loading' | 'success' | 'empty' | 'error'
 
@@ -10,6 +11,8 @@ export interface AsyncResourceState<T> {
   data: T | null
   error: ApiError | null
   reload: () => void
+  /** 后台重读原地更新已显示结果；失败时保留旧数据和展示状态。 */
+  refreshInBackground: () => void
   /** 仅在显式reload时递增,供同范围统计随列表刷新,不随翻页或筛选变化。 */
   refreshVersion: number
 }
@@ -47,29 +50,35 @@ export function useAsyncResource<T>(
     data: T | null
     error: ApiError | null
   }>({ scopeKey, requestKey, status: 'loading', data: null, error: null })
+  const backgroundRequest = useRef<{ key: object; run: () => void } | null>(null)
 
   const reload = useCallback(() => {
     setVersion((current) => current + 1)
   }, [])
+  const refreshInBackground = useCallback(() => {
+    const request = backgroundRequest.current
+    if (request?.key === requestKey) request.run()
+  }, [requestKey])
 
   useEffect(() => {
-    let active = true
-    const load = async () => {
-      try {
-        const data = await loader()
-        if (!active) return
-        setState({ scopeKey, requestKey, status: isEmpty(data) ? 'empty' : 'success', data, error: null })
-      } catch (cause) {
-        if (!active) return
+    const reads = startResourceReads(
+      loader,
+      (data) => setState({ scopeKey, requestKey, status: isEmpty(data) ? 'empty' : 'success', data, error: null }),
+      (cause, mode) => {
+        if (mode === 'background') {
+          console.warn('后台资源重读失败', errorDiagnostics(cause))
+          return
+        }
         if (!(cause instanceof ApiError)) console.error('资源读取失败', errorDiagnostics(cause))
         const error = cause instanceof ApiError ? cause : new ApiError(RESOURCE_LOAD_FAILED_MESSAGE)
         setState({ scopeKey, requestKey, status: 'error', data: null, error })
       }
-    }
-    void load()
+    )
+    backgroundRequest.current = { key: requestKey, run: reads.refresh }
 
     return () => {
-      active = false
+      reads.dispose()
+      backgroundRequest.current = null
     }
     // 请求归属已包含调用方显式声明的依赖和刷新次数。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -81,6 +90,7 @@ export function useAsyncResource<T>(
     data: state.scopeKey === scopeKey ? state.data : null,
     error: current ? state.error : null,
     reload,
+    refreshInBackground,
     refreshVersion: version,
   }
 }

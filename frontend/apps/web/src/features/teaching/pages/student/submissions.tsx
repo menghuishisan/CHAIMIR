@@ -7,9 +7,9 @@
 // 学生只回本人提交),因此刷新后仍能回到自己的结果 —— 不依赖上一次提交响应里的编号(FE-7)。
 // 判题结果只经 M6 提交记录的分数与状态字段呈现:M3 的判题任务详情与进度 WS 属教师能力
 // (judge 用户组守卫为教师/校管),学生侧不连(对齐清单 §6.6)。自动判分进行中时,页面可见期间每 10 秒
-// 静默读一次最新提交,状态变了再刷新列表。
+// 原地更新最新提交,其身份或状态变化时后台刷新当前历史页。
 
-import { useCallback } from 'react'
+import { useEffect, useRef } from 'react'
 import { Link, useParams } from 'react-router'
 import { ClipboardCheck, Lock, MessageSquare, RotateCcw } from 'lucide-react'
 import { SubmissionStatus, type Submission } from '@chaimir/api-client'
@@ -36,7 +36,7 @@ import {
 } from '../../../../hooks'
 import { formatDateTime, formatRelativeOccurrence, formatScore } from '../../../../utils/formatters'
 import { submissionStatusLabel } from '../../../../utils/labels/teaching'
-import { errorDiagnostics, RESOURCE_LOAD_FAILED_MESSAGE } from '../../../../utils/userFacingError'
+import { RESOURCE_LOAD_FAILED_MESSAGE } from '../../../../utils/userFacingError'
 import { submissionStatusTone } from '../../statusPresentation'
 import { submissionWindow } from '../../submissionWindow'
 
@@ -86,33 +86,31 @@ export default function StudentSubmissionsPage() {
     { label: '作业结果' },
   ])
 
-  // 自动判分还在进行:静默读一次,状态变了再刷新两份列表(不闪骨架)
-  const judging = latestSubmission?.status === SubmissionStatus.SUBMITTED
-  const reloadLatest = latest.reload
-  const reloadHistory = submissions.reload
-  const checkJudging = useCallback(() => {
-    if (!latestSubmission) return
-    api.teaching
-      .getSubmissions(assignmentId, { page: 1, size: 1 })
-      .then((page) => {
-        const current = page.list[0]
-        if (
-          current &&
-          (current.id !== latestSubmission.id || current.status !== latestSubmission.status)
-        ) {
-          reloadLatest()
-          reloadHistory()
-        }
-      })
-      .catch((error) => {
-        // 检查失败不打扰阅读:下一轮再读,页面继续显示上一次的结果
-        console.warn('作业判分进度检查失败', {
-          operation: 'teaching.submissions.poll',
-          error: errorDiagnostics(error),
-        })
-      })
-  }, [assignmentId, latestSubmission, reloadHistory, reloadLatest])
-  useVisiblePolling(judging, checkJudging, JUDGING_POLL_MS)
+  useVisiblePolling(
+    latestSubmission?.status === SubmissionStatus.SUBMITTED,
+    latest.refreshInBackground,
+    JUDGING_POLL_MS
+  )
+  const latestId = latestSubmission?.id
+  const latestStatus = latestSubmission?.status
+  const latestReady = latest.status === 'success' || latest.status === 'empty'
+  const previousLatest = useRef<{
+    assignmentId: string
+    id: typeof latestId
+    status: typeof latestStatus
+  } | null>(null)
+  const refreshHistory = submissions.refreshInBackground
+  useEffect(() => {
+    if (!latestReady) return
+    const previous = previousLatest.current
+    previousLatest.current = { assignmentId, id: latestId, status: latestStatus }
+    if (
+      previous?.assignmentId === assignmentId &&
+      (previous.id !== latestId || previous.status !== latestStatus)
+    ) {
+      refreshHistory()
+    }
+  }, [assignmentId, latestId, latestReady, latestStatus, refreshHistory])
 
   const answerHref = `/student/courses/${courseId}/assignments/${assignmentId}`
   const attemptsUsed = latest.data?.total
