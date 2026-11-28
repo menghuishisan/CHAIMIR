@@ -13,13 +13,6 @@ SELECT id, code, name, type, executor_ref, runtime_required, default_timeout_sec
 FROM judger
 ORDER BY created_at DESC, id DESC;
 
--- name: ListCatalogJudgers :many
--- 编排目录只取判题方式的 code/name/type,不出 resource_spec 与执行引用;停用项不进可选集。
-SELECT code, name, type
-FROM judger
-WHERE status = 1
-ORDER BY code;
-
 -- name: UpsertJudger :one
 INSERT INTO judger (id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), now())

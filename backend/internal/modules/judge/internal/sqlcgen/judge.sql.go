@@ -1277,40 +1277,6 @@ func (q *Queries) GetJudgerByID(ctx context.Context, id int64) (Judger, error) {
 	return i, err
 }
 
-const listCatalogJudgers = `-- name: ListCatalogJudgers :many
-SELECT code, name, type
-FROM judger
-WHERE status = 1
-ORDER BY code
-`
-
-type ListCatalogJudgersRow struct {
-	Code string `json:"code"`
-	Name string `json:"name"`
-	Type int16  `json:"type"`
-}
-
-// 编排目录只取判题方式的 code/name/type,不出 resource_spec 与执行引用;停用项不进可选集。
-func (q *Queries) ListCatalogJudgers(ctx context.Context) ([]ListCatalogJudgersRow, error) {
-	rows, err := q.db.Query(ctx, listCatalogJudgers)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []ListCatalogJudgersRow{}
-	for rows.Next() {
-		var i ListCatalogJudgersRow
-		if err := rows.Scan(&i.Code, &i.Name, &i.Type); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listFingerprintsForProblem = `-- name: ListFingerprintsForProblem :many
 SELECT id, tenant_id, source_ref, problem_ref, submitter_id, submitter_tenant_id, code_hash, sim_vector, created_at
 FROM submission_fingerprint

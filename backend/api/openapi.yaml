@@ -221,8 +221,6 @@ paths:
     $ref: './paths/sandbox.yaml#/api/v1/sandbox/sandboxes/{id}/tools/{tool_code}/{proxy_path}'
   /api/v1/sandbox/quota:
     $ref: './paths/sandbox.yaml#/api/v1/sandbox/quota'
-  /api/v1/judge/catalog:
-    $ref: './paths/judge.yaml#/api/v1/judge/catalog'
   /api/v1/judge/judgers:
     $ref: './paths/judge.yaml#/api/v1/judge/judgers'
   /api/v1/judge/judgers/{id}:

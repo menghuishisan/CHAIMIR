@@ -145,28 +145,6 @@ func (s *Service) ListJudgers(ctx context.Context) ([]JudgerDTO, error) {
 	return out, nil
 }
 
-// ListCatalogJudgers 返回可编排的判题方式，不含私有资源和执行引用。
-func (s *Service) ListCatalogJudgers(ctx context.Context) ([]CatalogJudger, error) {
-	var items []CatalogJudger
-	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		var err error
-		items, err = tx.ListCatalogJudgers(ctx)
-		if err != nil {
-			return apperr.ErrJudgerNotFound.WithCause(err)
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	out := items[:0]
-	for _, item := range items {
-		if item.Type != JudgerTypeTheoryQuestion {
-			out = append(out, item)
-		}
-	}
-	return out, nil
-}
-
 // CreateJudger 注册或更新判题器定义。
 func (s *Service) CreateJudger(ctx context.Context, req JudgerRequest) (JudgerDTO, error) {
 	if strings.TrimSpace(req.Code) == contracts.JudgerCodeTheoryQuestion {

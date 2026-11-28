@@ -138,15 +138,6 @@ func judgerDTOFromModel(j Judger) (JudgerDTO, error) {
 	}, nil
 }
 
-// judgerCatalogResponse 把判题方式目录投影转换为 HTTP 稳定字段名。
-func judgerCatalogResponse(items []CatalogJudger) JudgerCatalogResponse {
-	out := JudgerCatalogResponse{Judgers: make([]CatalogJudgerResponse, 0, len(items))}
-	for _, item := range items {
-		out.Judgers = append(out.Judgers, CatalogJudgerResponse(item))
-	}
-	return out
-}
-
 // fingerprintToMatch 转换查重命中为跨模块契约。
 func fingerprintToMatch(fp SubmissionFingerprint, score float64) contracts.FingerprintMatch {
 	return contracts.FingerprintMatch{SourceRef: fp.SourceRef, SubmitterID: fp.SubmitterID, Score: score, CodeHash: fp.CodeHash}

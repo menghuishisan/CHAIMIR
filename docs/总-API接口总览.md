@@ -149,7 +149,6 @@ M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引�
 
 ### M3 评测引擎 `/api/v1/judge`
 - `/judgers`:判题器管理 `[平台管理员]`。
-- `/catalog`:判题器目录 `[教师/学校管理员/平台管理员]` —— 可用判题方式的编码/名称/类型。教师配置检查点只用它,不放开 `/judgers`:`resource_spec` 里的判题镜像版本、受控命令与执行组件属判题私密面。
 - `/tasks`:提交判题(sandbox_mode: fresh/reuse)`[内部]`;`WS /tasks/{id}/progress`;`GET /tasks/{id}`。
 - `/tasks/{id}/rejudge`、`/rejudge/batch`:重判。
 - `/tasks/{id}/manual-score`:人工评分。
