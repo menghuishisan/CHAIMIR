@@ -11,8 +11,23 @@ import (
 	"chaimir/pkg/logging"
 )
 
-// SubmitJudgeTask 创建判题任务、输入快照和提交指纹。
+// SubmitJudgeTask 创建不需要原子绑定的判题任务，重复来源沿用已有任务。
 func (s *Service) SubmitJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest) (contracts.JudgeTaskInfo, error) {
+	if strings.TrimSpace(req.SourceScope) == contracts.JudgeSourceScopeExperiment || strings.HasPrefix(strings.TrimSpace(req.SourceRef), contracts.JudgeSourceScopeExperiment+":") {
+		return contracts.JudgeTaskInfo{}, apperr.ErrJudgeSubmitInvalid
+	}
+	return s.submitJudgeTask(ctx, req, nil)
+}
+
+// SubmitExperimentJudgeTask 将新任务与实验检查点绑定在同一租户事务中提交。
+func (s *Service) SubmitExperimentJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest, bind func(context.Context, contracts.JudgeTaskInfo) error) (contracts.JudgeTaskInfo, error) {
+	if bind == nil || req.TenantID != req.SubmitterTenantID || req.SourceScope != contracts.JudgeSourceScopeExperiment || !strings.HasPrefix(req.SourceRef, contracts.JudgeSourceScopeExperiment+":") {
+		return contracts.JudgeTaskInfo{}, apperr.ErrJudgeSubmitInvalid
+	}
+	return s.submitJudgeTask(ctx, req, bind)
+}
+
+func (s *Service) submitJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest, bind func(context.Context, contracts.JudgeTaskInfo) error) (contracts.JudgeTaskInfo, error) {
 	if err := validateSubmitRequest(req); err != nil {
 		return contracts.JudgeTaskInfo{}, err
 	}
@@ -20,6 +35,9 @@ func (s *Service) SubmitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 	if existing, ok, err := s.findExistingTaskBySourceRef(ctx, req.TenantID, req.SourceRef, problemRef); err != nil {
 		return contracts.JudgeTaskInfo{}, err
 	} else if ok {
+		if bind != nil {
+			return contracts.JudgeTaskInfo{}, apperr.ErrJudgeSubmitInvalid
+		}
 		return contractTaskInfoFromModel(JudgeTaskInfo{Task: existing, Existing: true}), nil
 	}
 	spec, err := s.content.GetJudgeSpec(ctx, req.TenantID, req.ItemCode, req.ItemVersion)
@@ -115,6 +133,9 @@ func (s *Service) SubmitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 		task = created
 		createdNew = task.ID == requestedTaskID
 		if !createdNew {
+			if bind != nil {
+				return apperr.ErrJudgeSubmitInvalid
+			}
 			return nil
 		}
 		if requiresCode {
@@ -124,6 +145,11 @@ func (s *Service) SubmitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 		}
 		if err := s.writeSystemAudit(ctx, task.TenantID, "judge.submit", "judge_task", task.ID, map[string]any{"source_ref": task.SourceRef, "problem_ref": task.ProblemRef, "submitter_id": task.SubmitterID}); err != nil {
 			return err
+		}
+		if bind != nil {
+			if err := bind(ctx, contractTaskInfoFromModel(JudgeTaskInfo{Task: task})); err != nil {
+				return err
+			}
 		}
 		commitAttempted = true
 		return nil

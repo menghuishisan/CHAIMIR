@@ -631,7 +631,7 @@ func validateSourceOwnership(ownership SourceOwnership) error {
 		return apperr.ErrJudgeTaskForbidden
 	}
 	switch scope {
-	case "teaching", "experiment", "contest":
+	case "teaching", contracts.JudgeSourceScopeExperiment, "contest":
 	default:
 		return apperr.ErrJudgeTaskForbidden
 	}

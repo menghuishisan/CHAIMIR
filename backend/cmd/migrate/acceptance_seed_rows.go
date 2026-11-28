@@ -11,11 +11,11 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/modules/contest"
 	"chaimir/internal/modules/experiment"
+	"chaimir/internal/modules/judge"
 	"chaimir/internal/modules/sandbox"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
-	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/crypto"
 
@@ -30,11 +30,32 @@ type acceptanceImageAttestation struct {
 }
 
 const (
+	acceptanceExperimentYear = 2026
 	// 验收仿真会话挂在这个内置场景上,它由 sim.SyncBuiltinPackages 入库,此处只按 code 定位。
 	acceptanceSimPackageCode    = "builtin__runtime-gas-metering"
 	acceptanceSimPackageVersion = "1.0.0"
 	acceptanceBattleItemCode    = "battle-reentrancy-duel"
 )
+
+func acceptanceExperimentRefs() (sourceRef, scopeRef string) {
+	id := acceptanceIDs.ExperimentInstance
+	sourceRef = experiment.InstanceSourceRef(id, acceptanceExperimentYear)
+	return sourceRef, experiment.InstanceScopeRef(sourceRef, id)
+}
+
+type acceptanceExperimentCheckpoint struct {
+	submissionID, taskID, resultID int64
+	id                             string
+	score                          int
+	actual, assertion              string
+}
+
+func acceptanceExperimentCheckpoints() []acceptanceExperimentCheckpoint {
+	return []acceptanceExperimentCheckpoint{
+		{acceptanceIDs.CheckpointResult, acceptanceIDs.ExperimentJudgeTaskA, acceptanceIDs.ExperimentJudgeResultA, "withdraw-guard", 60, "公开测试套件中的存取款断言全部通过", "withdraw balance cannot be drained twice"},
+		{acceptanceIDs.CheckpointResult + 1, acceptanceIDs.ExperimentJudgeTaskB, acceptanceIDs.ExperimentJudgeResultB, "attack-regression", 40, "修复版本的攻击回归断言全部通过", "修复后攻击交易回滚"},
+	}
+}
 
 // acceptanceContestComposition 返回解题赛、攻防赛和漏洞预验证共用的唯一运行时声明。
 // 访问配置由调用方明确传入,镜像版本继续从受控证明清单推导,不维护第二套版本号。
@@ -231,6 +252,7 @@ ON CONFLICT (composition_digest) DO UPDATE SET snapshot=EXCLUDED.snapshot, statu
 
 // seedSandboxRows 写入历史沙箱和工具行,用于沙箱详情、鉴权和历史记录查询。
 func seedSandboxRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) error {
+	sourceRef, scopeRef := acceptanceExperimentRefs()
 	spec := contracts.SandboxCompositionSpec{ID: "sandbox:acceptance:reentrancy-a", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: platformRuntimeImageVersion("evm-foundry")}}, WorkspaceRuntimeInstance: "source-chain", Tools: []contracts.CompositionComponentRef{{Code: "code-server", Selection: "explicit"}}, AccessProfile: contracts.SandboxAccessExperiment}
 	archive, err := acceptanceExperimentArchive()
 	if err != nil {
@@ -259,12 +281,12 @@ INSERT INTO sandbox (
 	keep_alive, snapshot_enabled, code_storage_key, code_hash, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains,
 	snapshot_created_at, snapshot_expire_at, keep_alive_until, expire_at
 ) VALUES (
-		$1,$2,'chaimir-acceptance-sandbox-a','experiment:2026:instance:910000000000006021','experiment:2026:instance:910000000000006021',$10,$3,'experiment',$4,ARRAY[$5]::BIGINT[],$6,$7,
+		$1,$2,'chaimir-acceptance-sandbox-a',$13,$14,$10,$3,'experiment',$4,ARRAY[$5]::BIGINT[],$6,$7,
 		false,false,$11,$12,$8,$9,NULL,'[]'::jsonb,
 	NULL,NULL,NULL,now() + interval '2 hours'
 )
 ON CONFLICT (id) DO UPDATE SET namespace=EXCLUDED.namespace, source_ref=EXCLUDED.source_ref, scope_ref=EXCLUDED.scope_ref, composition_digest=EXCLUDED.composition_digest, composition_snapshot=EXCLUDED.composition_snapshot, access_profile=EXCLUDED.access_profile, owner_account_id=EXCLUDED.owner_account_id, shared_account_ids=EXCLUDED.shared_account_ids, phase=EXCLUDED.phase, status=EXCLUDED.status, keep_alive=EXCLUDED.keep_alive, snapshot_enabled=EXCLUDED.snapshot_enabled, code_storage_key=EXCLUDED.code_storage_key, code_hash=EXCLUDED.code_hash, init_code_ref=EXCLUDED.init_code_ref, init_script_ref=EXCLUDED.init_script_ref, snapshot_ref=EXCLUDED.snapshot_ref, snapshot_domains=EXCLUDED.snapshot_domains, snapshot_created_at=EXCLUDED.snapshot_created_at, snapshot_expire_at=EXCLUDED.snapshot_expire_at, keep_alive_until=EXCLUDED.keep_alive_until, expire_at=EXCLUDED.expire_at, updated_at=now()`,
-		acceptanceIDs.Sandbox, acceptanceIDs.TenantID, compositionSnapshot, acceptanceIDs.StudentA, acceptanceIDs.StudentB, contracts.SandboxPhaseFullyReady, contracts.SandboxStatusDestroyed, refs.InitCodeRef, refs.InitScriptRef, digest, codeKey, codeHash); err != nil {
+		acceptanceIDs.Sandbox, acceptanceIDs.TenantID, compositionSnapshot, acceptanceIDs.StudentA, acceptanceIDs.StudentB, contracts.SandboxPhaseFullyReady, contracts.SandboxStatusDestroyed, refs.InitCodeRef, refs.InitScriptRef, digest, codeKey, codeHash, sourceRef, scopeRef); err != nil {
 		return err
 	}
 	if err := execJSON(ctx, tx, `
@@ -370,29 +392,20 @@ func seedJudgeRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) 
 	if err := seedPublishedComposition(ctx, tx, battleCompositionSnapshot); err != nil {
 		return err
 	}
-	for _, checkpoint := range []struct {
-		taskID       int64
-		resultID     int64
-		checkpointID string
-		score        int
-		maxScore     int
-		actual       string
-	}{
-		{acceptanceIDs.ExperimentJudgeTaskA, acceptanceIDs.ExperimentJudgeResultA, "withdraw-guard", 60, 60, "公开测试套件中的存取款断言全部通过"},
-		{acceptanceIDs.ExperimentJudgeTaskB, acceptanceIDs.ExperimentJudgeResultB, "attack-regression", 40, 40, "修复版本的攻击回归断言全部通过"},
-	} {
-		sourceRef := fmt.Sprintf("experiment:2026:instance:%s:checkpoint:%s", ids.Format(acceptanceIDs.ExperimentInstance), checkpoint.checkpointID)
+	instanceSource, _ := acceptanceExperimentRefs()
+	for _, checkpoint := range acceptanceExperimentCheckpoints() {
+		sourceRef := experiment.JudgeSubmissionSourceRef(instanceSource, checkpoint.submissionID, checkpoint.id)
 		sanitizedRef := refs.ExperimentSanitizedARef
 		if checkpoint.taskID == acceptanceIDs.ExperimentJudgeTaskB {
 			sanitizedRef = refs.ExperimentSanitizedBRef
 		}
 		input, err := jsonb(map[string]any{
 			"item_code": "ctf-reentrancy-vault", "item_version": "1.0.0",
-			"trace_id": "trace-acceptance-experiment-" + checkpoint.checkpointID, "judger_code": "testcase-evm", "judger_type": 1,
+			"trace_id": "trace-acceptance-experiment-" + checkpoint.id, "judger_code": "testcase-evm", "judger_type": 1,
 			"judger_version": judgerImageURL, "suite_ref": refs.JudgeSuiteRef,
 			"sanitized_code_archive_name": "submission.tar", "sanitized_code_archive_ref": sanitizedRef,
 			"code_hash": experimentCodeHash, "composition_snapshot": judgeSnapshot, "exec_target": "sandbox/testcase-evm",
-			"timeout_sec": 60, "max_score": checkpoint.maxScore,
+			"timeout_sec": 60, "max_score": checkpoint.score,
 		})
 		if err != nil {
 			return fmt.Errorf("编码实验检查点判题输入快照失败: %w", err)
@@ -401,16 +414,16 @@ func seedJudgeRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) 
 INSERT INTO judge_task (
     id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope,
     submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode,
-    target_sandbox_ref, priority, status, retry_count, max_retries
+    target_sandbox_ref, priority, status, retry_count, max_retries, created_at
 ) VALUES (
     $1,$2,(SELECT id FROM judger WHERE code='testcase-evm'),$3,$4,$5,'experiment',$2,$6,'ctf-reentrancy-vault:1.0.0',
-		$7,$8,$9,1,NULL,5,$10,0,1
+		$7,$8,$9,1,NULL,5,$10,0,1,make_date($11, 6, 19)
 )
 ON CONFLICT (tenant_id, source_ref, problem_ref) DO UPDATE SET judger_id=EXCLUDED.judger_id, source_owner_id=EXCLUDED.source_owner_id, source_course_id=EXCLUDED.source_course_id, source_scope=EXCLUDED.source_scope, submitter_tenant_id=EXCLUDED.submitter_tenant_id, submitter_id=EXCLUDED.submitter_id, code_storage_key=EXCLUDED.code_storage_key, code_hash=EXCLUDED.code_hash, input_snapshot=EXCLUDED.input_snapshot, sandbox_mode=EXCLUDED.sandbox_mode, target_sandbox_ref=EXCLUDED.target_sandbox_ref, priority=EXCLUDED.priority, status=EXCLUDED.status, retry_count=EXCLUDED.retry_count, max_retries=EXCLUDED.max_retries, updated_at=now()`,
-			checkpoint.taskID, acceptanceIDs.TenantID, sourceRef, acceptanceIDs.TeacherMain, acceptanceIDs.Course, acceptanceIDs.StudentA, refs.InitCodeRef, experimentCodeHash, input, contracts.JudgeTaskStatusDone); err != nil {
+			checkpoint.taskID, acceptanceIDs.TenantID, sourceRef, acceptanceIDs.StudentA, acceptanceIDs.Course, acceptanceIDs.StudentA, refs.InitCodeRef, experimentCodeHash, input, contracts.JudgeTaskStatusDone, acceptanceExperimentYear); err != nil {
 			return err
 		}
-		checkpointDetails, err := jsonb([]contracts.JudgeResultDetail{{Case: checkpoint.checkpointID, Passed: true, ExpectedLabel: "实验检查点通过", Actual: checkpoint.actual}})
+		checkpointDetails, err := jsonb([]contracts.JudgeResultDetail{{Case: checkpoint.id, Passed: true, ExpectedLabel: "实验检查点通过", Actual: checkpoint.actual}})
 		if err != nil {
 			return fmt.Errorf("编码实验检查点判题结果失败: %w", err)
 		}
@@ -418,7 +431,7 @@ ON CONFLICT (tenant_id, source_ref, problem_ref) DO UPDATE SET judger_id=EXCLUDE
 INSERT INTO judge_result (id, task_id, tenant_id, version, passed, score, max_score, details, judge_sandbox_ref, judged_at, is_rejudge)
 		VALUES ($1,$2,$3,1,true,$4,$5,$6,'sandbox:910000000000001021',now(),false)
 ON CONFLICT (tenant_id, task_id, version) DO UPDATE SET passed=EXCLUDED.passed, score=EXCLUDED.score, max_score=EXCLUDED.max_score, details=EXCLUDED.details, judge_sandbox_ref=EXCLUDED.judge_sandbox_ref, judged_at=EXCLUDED.judged_at, is_rejudge=EXCLUDED.is_rejudge`,
-			checkpoint.resultID, checkpoint.taskID, acceptanceIDs.TenantID, checkpoint.score, checkpoint.maxScore, checkpointDetails); err != nil {
+			checkpoint.resultID, checkpoint.taskID, acceptanceIDs.TenantID, checkpoint.score, checkpoint.score, checkpointDetails); err != nil {
 			return err
 		}
 	}
@@ -976,6 +989,7 @@ func acceptanceBattleChainSteps() []map[string]any {
 
 // seedExperimentRows 写入实验定义、分组、实例、检查点和报告。
 func seedExperimentRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs, reportBucket string) error {
+	sourceRef, scopeRef := acceptanceExperimentRefs()
 	groupConfig, err := jsonb(map[string]any{"size": 2, "roles": []string{"leader", "member"}})
 	if err != nil {
 		return fmt.Errorf("编码实验分组配置失败: %w", err)
@@ -1048,32 +1062,23 @@ ON CONFLICT (tenant_id, group_id, student_id) DO UPDATE SET role=EXCLUDED.role`,
 	}
 	if err := execJSON(ctx, tx, `
 	INSERT INTO experiment_instance (id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, score, finished_at)
-		VALUES ($1,$2,$3,$4,$5,'experiment:2026:reentrancy:instance-a','experiment:2026:reentrancy:instance-a',$6,$7,4,128.50,now())
+		VALUES ($1,$2,$3,$4,$5,$8,$9,$6,$7,4,128.50,now())
 	ON CONFLICT (id) DO UPDATE SET experiment_id=EXCLUDED.experiment_id, owner_account_id=EXCLUDED.owner_account_id, group_id=EXCLUDED.group_id, source_ref=EXCLUDED.source_ref, scope_ref=EXCLUDED.scope_ref, sandbox_refs=EXCLUDED.sandbox_refs, sim_session_refs=EXCLUDED.sim_session_refs, status=EXCLUDED.status, score=EXCLUDED.score, finished_at=EXCLUDED.finished_at, last_active_at=now()`,
-		acceptanceIDs.ExperimentInstance, acceptanceIDs.TenantID, acceptanceIDs.Experiment, acceptanceIDs.StudentA, acceptanceIDs.ExperimentGroup, sandboxRefs, simRefs); err != nil {
+		acceptanceIDs.ExperimentInstance, acceptanceIDs.TenantID, acceptanceIDs.Experiment, acceptanceIDs.StudentA, acceptanceIDs.ExperimentGroup, sandboxRefs, simRefs, sourceRef, scopeRef); err != nil {
 		return err
 	}
-	checkpointDetail, err := jsonb(map[string]any{"assertion": "withdraw balance cannot be drained twice", "passed_cases": 8, "total_cases": 8})
-	if err != nil {
-		return fmt.Errorf("编码实验检查点详情失败: %w", err)
-	}
-	if err := execJSON(ctx, tx, `
+	for _, checkpoint := range acceptanceExperimentCheckpoints() {
+		detail, err := jsonb(map[string]any{"assertion": checkpoint.assertion, "passed_cases": 8, "total_cases": 8})
+		if err != nil {
+			return fmt.Errorf("编码实验检查点 %s 详情失败: %w", checkpoint.id, err)
+		}
+		if err := execJSON(ctx, tx, `
 INSERT INTO checkpoint_result (id, tenant_id, instance_id, checkpoint_id, judge_task_ref, passed, score, detail_ref, binding_output)
-VALUES ($1,$2,$3,'withdraw-guard',$5,true,60.00,$6,$4)
+VALUES ($1,$2,$3,$4,$5,true,$6,$7,$8)
 ON CONFLICT (tenant_id, instance_id, checkpoint_id) DO UPDATE SET judge_task_ref=EXCLUDED.judge_task_ref, passed=EXCLUDED.passed, score=EXCLUDED.score, detail_ref=EXCLUDED.detail_ref, binding_output=EXCLUDED.binding_output, judged_at=now()`,
-		acceptanceIDs.CheckpointResult, acceptanceIDs.TenantID, acceptanceIDs.ExperimentInstance, checkpointDetail, ids.Format(acceptanceIDs.ExperimentJudgeTaskA), fmt.Sprintf("judge:%04d:result:%s", timex.Now().Year(), ids.Format(acceptanceIDs.ExperimentJudgeTaskA))); err != nil {
-		return err
-	}
-	checkpointDetailB, err := jsonb(map[string]any{"assertion": "修复后攻击交易回滚", "passed_cases": 8, "total_cases": 8})
-	if err != nil {
-		return fmt.Errorf("编码实验第二检查点详情失败: %w", err)
-	}
-	if err := execJSON(ctx, tx, `
-INSERT INTO checkpoint_result (id, tenant_id, instance_id, checkpoint_id, judge_task_ref, passed, score, detail_ref, binding_output)
-VALUES ($1,$2,$3,'attack-regression',$5,true,40.00,$6,$4)
-ON CONFLICT (tenant_id, instance_id, checkpoint_id) DO UPDATE SET judge_task_ref=EXCLUDED.judge_task_ref, passed=EXCLUDED.passed, score=EXCLUDED.score, detail_ref=EXCLUDED.detail_ref, binding_output=EXCLUDED.binding_output, judged_at=now()`,
-		acceptanceIDs.CheckpointResult+1, acceptanceIDs.TenantID, acceptanceIDs.ExperimentInstance, checkpointDetailB, ids.Format(acceptanceIDs.ExperimentJudgeTaskB), fmt.Sprintf("judge:%04d:result:%s", timex.Now().Year(), ids.Format(acceptanceIDs.ExperimentJudgeTaskB))); err != nil {
-		return err
+			checkpoint.submissionID, acceptanceIDs.TenantID, acceptanceIDs.ExperimentInstance, checkpoint.id, ids.Format(checkpoint.taskID), checkpoint.score, judge.ResultRef(checkpoint.taskID, acceptanceExperimentYear), detail); err != nil {
+			return err
+		}
 	}
 	reportRef, err := acceptanceExperimentReportRef(reportBucket)
 	if err != nil {
@@ -1112,6 +1117,7 @@ ON CONFLICT DO NOTHING`,
 // `@chaimir/sim-sdk` 导出的清单入库(见 cmd/migrate/main.go 的 seed)。验收夹具只按 code
 // 定位已入库的包 —— 在这里再抄一份包清单会与前端标准库漂移(曾漂移出 6 个包与三个错键名)。
 func seedSimRows(ctx context.Context, tx pgx.Tx) error {
+	sourceRef, scopeRef := acceptanceExperimentRefs()
 	var packageID int64
 	if err := tx.QueryRow(ctx, `SELECT id FROM sim_package WHERE code = $1 AND version = $2`,
 		acceptanceSimPackageCode, acceptanceSimPackageVersion).Scan(&packageID); err != nil {
@@ -1123,9 +1129,9 @@ func seedSimRows(ctx context.Context, tx pgx.Tx) error {
 	}
 	if err := execJSON(ctx, tx, `
 	INSERT INTO sim_session (id, tenant_id, package_id, source_ref, scope_ref, owner_account_id, shared_account_ids, seed, init_params, compute, status)
-	VALUES ($1,$2,$3,'sim:2026:gas-metering:session-a','sim:2026:gas-metering:session-a',$4,ARRAY[$5]::BIGINT[],2026061901,$6,1,1)
+	VALUES ($1,$2,$3,$7,$8,$4,ARRAY[$5]::BIGINT[],2026061901,$6,1,1)
 	ON CONFLICT (id) DO UPDATE SET package_id=EXCLUDED.package_id, source_ref=EXCLUDED.source_ref, scope_ref=EXCLUDED.scope_ref, owner_account_id=EXCLUDED.owner_account_id, shared_account_ids=EXCLUDED.shared_account_ids, seed=EXCLUDED.seed, init_params=EXCLUDED.init_params, compute=EXCLUDED.compute, status=EXCLUDED.status, updated_at=now()`,
-		acceptanceIDs.SimSession, acceptanceIDs.TenantID, packageID, acceptanceIDs.StudentA, acceptanceIDs.StudentB, params); err != nil {
+		acceptanceIDs.SimSession, acceptanceIDs.TenantID, packageID, acceptanceIDs.StudentA, acceptanceIDs.StudentB, params, sourceRef, scopeRef); err != nil {
 		return err
 	}
 	payload, err := jsonb(map[string]any{})

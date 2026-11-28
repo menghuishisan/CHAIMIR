@@ -52,6 +52,7 @@
   post:
     tags: [judge]
     summary: 提交判题任务
+    description: 实验检查点使用 M7 判分接口；此入口不接受实验来源类型或实验签名来源。
     operationId: judgeSubmitTask
     x-chaimir-audience: internal
     x-chaimir-internal: true
@@ -89,6 +90,7 @@
                 $ref: "#/components/schemas/SnowflakeID"
               source_scope:
                 type: string
+                enum: [teaching, contest]
               sandbox_mode:
                 type: string
               target_sandbox_ref:

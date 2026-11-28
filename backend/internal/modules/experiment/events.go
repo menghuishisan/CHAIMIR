@@ -78,7 +78,7 @@ func handleJudgeCompletedEvent(svc *Service) eventbus.Handler {
 		if !auth.ValidSourceRef(event.SourceRef) {
 			return apperr.ErrExperimentCheckpointInvalid
 		}
-		if !strings.HasPrefix(strings.TrimSpace(event.SourceRef), "experiment:") {
+		if !strings.HasPrefix(strings.TrimSpace(event.SourceRef), contracts.JudgeSourceScopeExperiment+":") {
 			return nil
 		}
 		return svc.HandleJudgeCompleted(ctx, event)
@@ -95,7 +95,7 @@ func handleJudgeFailedEvent(svc *Service) eventbus.Handler {
 		if !auth.ValidSourceRef(event.SourceRef) {
 			return apperr.ErrExperimentCheckpointInvalid
 		}
-		if !strings.HasPrefix(strings.TrimSpace(event.SourceRef), "experiment:") {
+		if !strings.HasPrefix(strings.TrimSpace(event.SourceRef), contracts.JudgeSourceScopeExperiment+":") {
 			return nil
 		}
 		return svc.HandleJudgeFailed(ctx, event)

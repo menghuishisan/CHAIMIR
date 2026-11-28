@@ -143,7 +143,7 @@ func (s *Service) PrepareExperimentClone(ctx context.Context, req contracts.Expe
 		items = append(items, item)
 	}
 	plan.Save = func(ctx context.Context) error {
-		return s.store.CloneTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
+		return s.store.JoinTenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 			if content.Save != nil {
 				if err := content.Save(ctx); err != nil {
 					return err

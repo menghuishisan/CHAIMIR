@@ -2,11 +2,9 @@ package experiment
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"strings"
-	"time"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
@@ -78,40 +76,35 @@ func (s *Service) JudgeCheckpoint(ctx context.Context, instanceID int64, checkpo
 		sandboxSource = inst.SourceRef
 	}
 	submissionID := s.ids.Generate()
-	sourceRef := strings.Replace(inst.SourceRef, ":instance:", ":judge:", 1) + "-" + ids.Format(submissionID) + "-" + cp.ID
-	task, err := s.judge.SubmitJudgeTask(ctx, contracts.JudgeSubmitRequest{TenantID: inst.TenantID, ItemCode: cp.ItemCode, ItemVersion: cp.ItemVersion, CodeStorageKey: codeKey, CodeHash: codeHash, SubmitterTenantID: id.TenantID, SubmitterID: id.AccountID, SourceRef: sourceRef, SourceOwnerID: inst.OwnerAccountID, SourceCourseID: exp.CourseID, SourceScope: "experiment", SandboxMode: mode, TargetSandboxRef: sandboxID, SandboxSourceRef: sandboxSource, ExtraInput: extra, Priority: 5})
-	if err != nil {
-		return CheckpointDTO{}, apperr.ErrExperimentJudgeUnavailable.WithCause(err)
-	}
-	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		// 与成员调整共用小组锁，避免鉴权通过后、绑定提交前被移除。
-		if inst.GroupID > 0 {
-			if _, err := tx.GetGroupForUpdate(ctx, id.TenantID, inst.GroupID); err != nil {
+	sourceRef := JudgeSubmissionSourceRef(inst.SourceRef, submissionID, cp.ID)
+	reqJudge := contracts.JudgeSubmitRequest{TenantID: inst.TenantID, ItemCode: cp.ItemCode, ItemVersion: cp.ItemVersion, CodeStorageKey: codeKey, CodeHash: codeHash, SubmitterTenantID: id.TenantID, SubmitterID: id.AccountID, SourceRef: sourceRef, SourceOwnerID: inst.OwnerAccountID, SourceCourseID: exp.CourseID, SourceScope: contracts.JudgeSourceScopeExperiment, SandboxMode: mode, TargetSandboxRef: sandboxID, SandboxSourceRef: sandboxSource, ExtraInput: extra, Priority: 5}
+	var bindErr error
+	task, err := s.judge.SubmitExperimentJudgeTask(ctx, reqJudge, func(ctx context.Context, task contracts.JudgeTaskInfo) error {
+		bindErr = s.store.JoinTenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
+			current, err := lockInstanceWithGroup(ctx, tx, inst)
+			if err != nil {
 				return err
 			}
-		}
-		current, err := tx.GetInstanceForUpdate(ctx, id.TenantID, instanceID)
-		if err != nil {
+			if (current.Status != InstanceStatusRunning && current.Status != InstanceStatusPaused) || current.SourceRef != inst.SourceRef || current.ScopeRef != inst.ScopeRef {
+				return apperr.ErrExperimentInstanceStateInvalid
+			}
+			if err := ensureInstanceAccess(ctx, tx, id.AccountID, current); err != nil {
+				return err
+			}
+			result, err = tx.UpsertCheckpoint(ctx, CheckpointResult{ID: submissionID, TenantID: inst.TenantID, InstanceID: inst.ID, CheckpointID: cp.ID, JudgeTaskRef: ids.Format(task.TaskID), BindingOutput: bindingOutput})
+			if err != nil {
+				return err
+			}
+			_, err = tx.TouchInstance(ctx, inst.TenantID, inst.ID)
 			return err
-		}
-		if (current.Status != InstanceStatusRunning && current.Status != InstanceStatusPaused) || current.SourceRef != inst.SourceRef || current.ScopeRef != inst.ScopeRef {
-			return apperr.ErrExperimentInstanceStateInvalid
-		}
-		if err := ensureInstanceAccess(ctx, tx, id.AccountID, current); err != nil {
-			return err
-		}
-		result, err = tx.UpsertCheckpoint(ctx, checkpointWithJudgeTask(CheckpointResult{ID: submissionID, TenantID: inst.TenantID, InstanceID: inst.ID, CheckpointID: cp.ID, JudgeTaskRef: ids.Format(task.TaskID), BindingOutput: bindingOutput}, task, cp.Score))
-		if err != nil {
-			return err
-		}
-		_, err = tx.TouchInstance(ctx, inst.TenantID, inst.ID)
-		return err
+		})
+		return bindErr
 	})
 	if err != nil {
-		// 请求已经取消时仍须有界清理已创建的任务。
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(s.cfg.CleanupTimeoutSeconds)*time.Second)
-		defer cancel()
-		return CheckpointDTO{}, errors.Join(err, s.judge.CancelJudgeTask(cleanupCtx, id.TenantID, task.TaskID))
+		if bindErr == nil {
+			err = apperr.ErrExperimentJudgeUnavailable.WithCause(err)
+		}
+		return CheckpointDTO{}, err
 	}
 	result.JudgeStatus = task.Status
 	s.publishInstanceChanged(ctx, inst.TenantID, inst.ID)
@@ -210,9 +203,9 @@ func (s *Service) recordCheckpointJudgement(ctx context.Context, tenantID, taskI
 				break
 			}
 		}
-		// 先于绑定的事件必须重投；较旧提交的事件可以直接确认。
+		// 任务和绑定共同提交；缺少当前绑定是数据一致性异常。
 		if result.ID < submission.id {
-			return apperr.ErrExperimentCheckpointInvalid.WithCause(fmt.Errorf("checkpoint submission %d not bound yet", submission.id))
+			return apperr.ErrExperimentCheckpointInvalid.WithCause(fmt.Errorf("checkpoint submission %d has no binding for judge task %d", submission.id, taskID))
 		}
 		if result.ID > submission.id {
 			return nil

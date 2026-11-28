@@ -22,7 +22,8 @@ import (
 
 // Store 定义 service 所需的 experiment 持久化事务入口。
 type Store interface {
-	CloneTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
+	// JoinTenantTx 仅借用已存在的普通租户事务。
+	JoinTenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	// TenantTx 在注入 RLS 租户变量后访问 M7 租户表。
 	TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	// PrivilegedTx 在受控后台任务中跨租户扫描 M7 自有表。
@@ -90,13 +91,12 @@ type txStore struct{ q *sqlcgen.Queries }
 // NewStore 创建 experiment 模块持久化入口,仅装配层应调用。
 func NewStore(database *db.DB) Store { return &store{database: database} }
 
-// CloneTx 只借用目标普通事务，防止课程与实验分开提交。
-func (s *store) CloneTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+func (s *store) JoinTenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
 	joined, err := s.database.WithTenantTxIfPresent(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
 		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
 	})
 	if err == nil && !joined {
-		return fmt.Errorf("实验复制缺少目标租户事务")
+		return fmt.Errorf("实验写入缺少同租户事务")
 	}
 	return err
 }

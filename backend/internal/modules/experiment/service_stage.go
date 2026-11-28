@@ -88,7 +88,7 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 	}
 	duplicateActivation := false
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		latest, err := tx.GetInstanceForUpdate(ctx, id.TenantID, instanceID)
+		latest, err := lockInstanceWithGroup(ctx, tx, inst)
 		if err != nil {
 			return err
 		}
@@ -147,19 +147,10 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 	return s.instanceWithCurrentJudgements(ctx, inst, exp, checkpoints)
 }
 
-// reconcileCreatedResourceAuthorizations 在实例引用落库前锁住小组并读取最新成员。
-// 创建阶段先并发建资源,这里是最终一致性的闸门:成员变更与资源引用写入按同一小组行串行,
-// 从而不会把一个已创建但仍带旧成员快照的沙箱或仿真会话写进共享实例。
+// reconcileCreatedResourceAuthorizations 要求调用方已持有小组和实例锁，按当前成员同步授权。
 func (s *Service) reconcileCreatedResourceAuthorizations(ctx context.Context, tx TxStore, inst ExperimentInstance, sandboxes []SandboxRef, sims []SimSessionRef) error {
 	if inst.GroupID <= 0 {
 		return nil
-	}
-	group, err := tx.GetGroupForUpdate(ctx, inst.TenantID, inst.GroupID)
-	if err != nil {
-		return err
-	}
-	if group.ExperimentID != inst.ExperimentID {
-		return apperr.ErrExperimentGroupInvalid
 	}
 	members, err := tx.ListGroupMembers(ctx, inst.TenantID, inst.GroupID)
 	if err != nil {

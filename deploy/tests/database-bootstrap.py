@@ -242,11 +242,17 @@ def verify_database(args, host_env, cfg, psql, mode):
 
         row = sql(f"""
 SET app.tenant_id = '{SCHOOL_ID}';
-SELECT json_build_array(i.id::text, s.id::text, a.id::text, sh.id::text, r.content_ref)
+SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id::text,
+                        a.id::text, sh.id::text, judges.refs, r.content_ref)
   FROM experiment_instance i
+  JOIN experiment e ON (e.tenant_id, e.id) = (i.tenant_id, i.experiment_id)
+ CROSS JOIN LATERAL jsonb_array_elements(i.sandbox_refs) sb(ref)
+  JOIN sandbox b ON b.tenant_id = i.tenant_id AND to_jsonb(b.id::text) = sb.ref->'sandbox_id'
+    AND (b.owner_account_id, b.source_ref, b.scope_ref) = (i.owner_account_id, i.source_ref, i.scope_ref)
  CROSS JOIN LATERAL jsonb_array_elements(i.sim_session_refs) f(ref)
   JOIN sim_session s ON s.tenant_id = i.tenant_id AND s.id::text = f.ref->>'session_id'
     AND jsonb_typeof(f.ref->'session_id') = 'string' AND s.owner_account_id = i.owner_account_id
+    AND (s.source_ref, s.scope_ref) = (i.source_ref, i.scope_ref)
   JOIN sim_package p ON p.id = s.package_id AND p.code = f.ref->>'package_code'
     AND p.version = f.ref->>'version' AND p.author_type = 1 AND p.compute = s.compute
   JOIN sim_action_log a ON (a.tenant_id, a.session_id) = (s.tenant_id, s.id) AND a.event_type = 'advance'
@@ -254,9 +260,27 @@ SELECT json_build_array(i.id::text, s.id::text, a.id::text, sh.id::text, r.conte
     AND sh.created_by = s.owner_account_id AND sh.code = 'GASMETER26' AND sh.expire_at > now()
   JOIN experiment_report r ON (r.tenant_id, r.instance_id) = (i.tenant_id, i.id)
     AND r.student_id = i.owner_account_id
+ CROSS JOIN LATERAL (
+    SELECT json_agg(json_build_array(c.id::text, t.id::text, t.source_ref, j.id::text, c.detail_ref)
+                    ORDER BY c.checkpoint_id) AS refs
+      FROM jsonb_array_elements(e.components->'checkpoints') cp(config)
+      JOIN checkpoint_result c ON c.tenant_id = i.tenant_id AND c.instance_id = i.id
+        AND c.checkpoint_id = cp.config->>'id'
+      JOIN judge_task t ON t.tenant_id = c.tenant_id AND t.id::text = c.judge_task_ref
+        AND t.source_ref = replace(i.source_ref, ':instance:', ':judge:') || '-' || c.id || '-' || c.checkpoint_id
+        AND t.source_scope = 'experiment' AND t.source_owner_id = i.owner_account_id
+        AND t.source_course_id = e.course_id AND t.submitter_tenant_id = i.tenant_id
+        AND t.problem_ref = (cp.config->>'item_code') || ':' || (cp.config->>'item_version')
+        AND t.status = 3 AND c.detail_ref = 'judge:' || extract(year FROM t.created_at)::int || ':result:' || t.id
+      JOIN judge_result j ON (j.tenant_id, j.task_id) = (t.tenant_id, t.id) AND j.version = 1
+        AND j.passed = c.passed AND j.score = c.score
+    HAVING count(*) = 2 AND count(*) = jsonb_array_length(e.components->'checkpoints')
+ ) judges
+ WHERE i.source_ref ~ ('^experiment:[0-9]{{4}}:instance:' || i.id || '$')
+   AND i.scope_ref = i.source_ref || ':scope:' || i.id
 """, application=True)
         row = row.removeprefix("SET").strip()
-        require(row.startswith("["), "experiment instance, simulation package/action/share and report must join")
+        require(row.startswith("["), "experiment instance, sandbox, simulation, judge/checkpoint and report identities must join")
         *ids, ref = json.loads(row)
         bucket_prefix = f"s3://{cfg['OBJECT_STORAGE_BUCKET_REPORT']}/"
         require(ref.startswith(bucket_prefix), "experiment report bucket reference")

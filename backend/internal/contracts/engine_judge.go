@@ -7,6 +7,9 @@ const (
 	// JudgerCodeTheoryQuestion 是 M5 与 M3 共用的内置理论题策略标识。
 	JudgerCodeTheoryQuestion = "theory-question"
 
+	// JudgeSourceScopeExperiment 的任务只能随 M7 检查点绑定提交。
+	JudgeSourceScopeExperiment = "experiment"
+
 	// JudgeSandboxModeFresh 表示使用全新判题沙箱执行。
 	JudgeSandboxModeFresh = "fresh"
 	// JudgeSandboxModeReuse 使用既有沙箱；学生现场只读，私有对局执行锁定程序。
@@ -147,12 +150,12 @@ type FingerprintMatch struct {
 type JudgeService interface {
 	// SubmitJudgeTask 创建判题任务并返回初始任务摘要。JudgerCode 为空时必须使用 M5 锁定题目版本的 judge_config.judger_code,业务模块不得硬编码题目判题器别名。
 	SubmitJudgeTask(ctx context.Context, req JudgeSubmitRequest) (JudgeTaskInfo, error)
+	// SubmitExperimentJudgeTask 仅创建新任务。bind 必须借用当前普通租户事务写入检查点，不执行事务外副作用。
+	SubmitExperimentJudgeTask(ctx context.Context, req JudgeSubmitRequest, bind func(context.Context, JudgeTaskInfo) error) (JudgeTaskInfo, error)
 	// GetJudgeInputRequirements 校验锁定题目的输入要求；执行权限仍以 M2 真实沙箱为准。
 	GetJudgeInputRequirements(ctx context.Context, tenantID int64, itemCode, itemVersion string, input JudgeInputContext) (JudgeInputRequirements, error)
 	// GetJudgeTask 读取任务状态与结果摘要。
 	GetJudgeTask(ctx context.Context, tenantID, taskID int64) (JudgeTaskInfo, error)
-	// CancelJudgeTask 取消仍在排队中的判题任务,供业务流程补偿或撤回使用。
-	CancelJudgeTask(ctx context.Context, tenantID, taskID int64) error
 	// Rejudge 按原输入快照重新判题,用于申诉或判题器修复后的回溯。
 	Rejudge(ctx context.Context, tenantID, taskID int64) (JudgeTaskInfo, error)
 	// RejudgeBySourceRef 按来源标识批量重判任务,供题目修复后的整链路回溯使用。

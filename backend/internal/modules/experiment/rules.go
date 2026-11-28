@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"time"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/auth"
@@ -452,16 +451,22 @@ func validateManualScore(score float64) error {
 	return nil
 }
 
-// sourceRefForInstance 按全局 source_ref 规范生成实验实例来源引用。
-func sourceRefForInstance(id int64, now time.Time) string {
-	return fmt.Sprintf("experiment:%04d:instance:%s", now.Year(), ids.Format(id))
+// InstanceSourceRef 按全局 source_ref 规范生成实验实例来源引用。
+func InstanceSourceRef(id int64, year int) string {
+	return fmt.Sprintf("experiment:%04d:instance:%s", year, ids.Format(id))
 }
 
-// scopeRefForInstanceGeneration 为实验实例的每次资源运行生成独立作用域。
+// InstanceScopeRef 为实验实例的每次资源运行生成独立作用域。
 // source_ref 在整个实例生命周期内稳定,scope_ref 则随暂停后重建递增,避免 M2/M4
 // 资源表的唯一作用域约束阻断恢复,也让每次回收只触及本次实际创建的资源。
-func scopeRefForInstanceGeneration(sourceRef string, generationID int64) string {
+func InstanceScopeRef(sourceRef string, generationID int64) string {
 	return strings.TrimSpace(sourceRef) + ":scope:" + ids.Format(generationID)
+}
+
+// JudgeSubmissionSourceRef 生成一次检查点提交的唯一判题来源。
+// submissionID 必须同时作为 checkpoint_result.id，保证任务来源、结果和检查点绑定可互相校验。
+func JudgeSubmissionSourceRef(instanceSource string, submissionID int64, checkpointID string) string {
+	return strings.Replace(strings.TrimSpace(instanceSource), ":instance:", ":judge:", 1) + "-" + ids.Format(submissionID) + "-" + strings.TrimSpace(checkpointID)
 }
 
 // validExperimentSourceRef 校验事件来源确属 M7 实例。

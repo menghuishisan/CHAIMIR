@@ -84,7 +84,7 @@ func contractResult(task JudgeTask, result *JudgeResult) contracts.JudgeTaskResu
 		Score:     result.Score,
 		MaxScore:  result.MaxScore,
 		Details:   details,
-		ResultRef: resultRef(task),
+		ResultRef: ResultRef(task.ID, task.CreatedAt.Year()),
 		Replay:    result.Replay,
 	}
 }
@@ -112,7 +112,7 @@ func judgeTaskDTOFromModel(info JudgeTaskInfo) JudgeTaskDTO {
 			Version:   info.Result.Version,
 			IsRejudge: info.Result.IsRejudge,
 			Details:   details,
-			ResultRef: resultRef(info.Task),
+			ResultRef: ResultRef(info.Task.ID, info.Task.CreatedAt.Year()),
 		}
 	}
 	return out
@@ -143,7 +143,7 @@ func fingerprintToMatch(fp SubmissionFingerprint, score float64) contracts.Finge
 	return contracts.FingerprintMatch{SourceRef: fp.SourceRef, SubmitterID: fp.SubmitterID, Score: score, CodeHash: fp.CodeHash}
 }
 
-// resultRef 生成面向调用方的判题结果引用,供实验记录关联判题详情。
-func resultRef(task JudgeTask) string {
-	return fmt.Sprintf("judge:%04d:result:%s", task.CreatedAt.Year(), ids.Format(task.ID))
+// ResultRef 标识当前结果所属的判题任务。
+func ResultRef(taskID int64, year int) string {
+	return fmt.Sprintf("judge:%04d:result:%s", year, ids.Format(taskID))
 }

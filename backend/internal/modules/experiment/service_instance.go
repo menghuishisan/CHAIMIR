@@ -70,8 +70,8 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 			}
 		}
 		instanceID := s.ids.Generate()
-		sourceRef := sourceRefForInstance(instanceID, timex.Now())
-		inst, err = tx.CreateInstance(ctx, ExperimentInstance{ID: instanceID, TenantID: id.TenantID, ExperimentID: experimentID, OwnerAccountID: id.AccountID, GroupID: req.GroupID.Int64(), SourceRef: sourceRef, ScopeRef: scopeRefForInstanceGeneration(sourceRef, instanceID)})
+		sourceRef := InstanceSourceRef(instanceID, timex.Now().Year())
+		inst, err = tx.CreateInstance(ctx, ExperimentInstance{ID: instanceID, TenantID: id.TenantID, ExperimentID: experimentID, OwnerAccountID: id.AccountID, GroupID: req.GroupID.Int64(), SourceRef: sourceRef, ScopeRef: InstanceScopeRef(sourceRef, instanceID)})
 		if err != nil {
 			return err
 		}
@@ -106,14 +106,14 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 	}
 	var bound ExperimentInstance
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		current, err := tx.GetInstanceForUpdate(ctx, id.TenantID, inst.ID)
+		current, err := lockInstanceWithGroup(ctx, tx, inst)
 		if err != nil {
 			return err
 		}
 		if current.ScopeRef != inst.ScopeRef || current.Status != InstanceStatusCreating {
 			return apperr.ErrExperimentInstanceStateInvalid
 		}
-		if err := s.reconcileCreatedResourceAuthorizations(ctx, tx, inst, sandboxes, sims); err != nil {
+		if err := s.reconcileCreatedResourceAuthorizations(ctx, tx, current, sandboxes, sims); err != nil {
 			return err
 		}
 		bound, err = tx.UpdateInstanceResources(ctx, id.TenantID, inst.ID, inst.ScopeRef, sandboxes, sims, targetStatus)
@@ -136,6 +136,27 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		return InstanceDTO{}, err
 	}
 	return instanceDTOFromModel(inst, nil, stageDTOs(exp, inst, nil)), nil
+}
+
+// lockInstanceWithGroup 与成员变更共用小组锁；需要两把锁时始终先锁小组。
+func lockInstanceWithGroup(ctx context.Context, tx TxStore, expected ExperimentInstance) (ExperimentInstance, error) {
+	if expected.GroupID > 0 {
+		group, err := tx.GetGroupForUpdate(ctx, expected.TenantID, expected.GroupID)
+		if err != nil {
+			return ExperimentInstance{}, err
+		}
+		if group.ExperimentID != expected.ExperimentID {
+			return ExperimentInstance{}, apperr.ErrExperimentGroupInvalid
+		}
+	}
+	current, err := tx.GetInstanceForUpdate(ctx, expected.TenantID, expected.ID)
+	if err != nil {
+		return ExperimentInstance{}, err
+	}
+	if current.GroupID != expected.GroupID || current.ExperimentID != expected.ExperimentID {
+		return ExperimentInstance{}, apperr.ErrExperimentInstanceStateInvalid
+	}
+	return current, nil
 }
 
 // shouldReconcileReleasedInstance 判断已有实例是否需要根据沙箱实际生命周期重新对账。
@@ -368,7 +389,7 @@ func (s *Service) ResumeInstance(ctx context.Context, instanceID int64) (Instanc
 			}
 			// 资源释放后恢复属于新的运行代次:source_ref 继续代表同一实验实例,
 			// scope_ref 改为新的唯一值,供 M2/M4 精确回收本次重建资源。
-			inst.ScopeRef = scopeRefForInstanceGeneration(inst.SourceRef, s.ids.Generate())
+			inst.ScopeRef = InstanceScopeRef(inst.SourceRef, s.ids.Generate())
 			var exp Experiment
 			if err := s.store.TenantTx(ctx, inst.TenantID, func(ctx context.Context, tx TxStore) error {
 				var err error
@@ -585,7 +606,7 @@ func (s *Service) saveInstanceControl(ctx context.Context, previous, pending Exp
 	}
 	var updated ExperimentInstance
 	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		current, err := tx.GetInstanceForUpdate(ctx, id.TenantID, previous.ID)
+		current, err := lockInstanceWithGroup(ctx, tx, previous)
 		if err != nil {
 			return err
 		}
