@@ -27,8 +27,6 @@ const (
 	SubjectTeachingGradeUpdated = "teaching.grade.updated"
 	// SubjectGradeReviewLockChanged 表示 M11 审核流程锁定态变化,由 M11 发布供 M6 同步写保护投影。
 	SubjectGradeReviewLockChanged = "grade.review.lock_changed"
-	// SubjectIdentitySessionRevoked 表示账号会话被吊销,由 M1 发布供 M10 踢线联动。
-	SubjectIdentitySessionRevoked = "identity.session.revoked"
 	// SubjectContestSandboxSessionsRevoked 表示竞赛授权被撤销,供所有在线后端副本关闭本地会话。
 	SubjectContestSandboxSessionsRevoked = "contest.sandbox.sessions.revoked"
 	// SubjectSandboxSessionsRevoked 表示沙箱成员授权被撤销,供所有在线后端副本关闭本地会话。
@@ -174,17 +172,6 @@ type GradeReviewLockChangedEvent struct {
 	Revision  int64     `json:"revision"`
 	Reason    string    `json:"reason"`
 	ChangedAt time.Time `json:"changed_at"`
-}
-
-// IdentitySessionRevokedEvent 是 M1 吊销会话后供 M10 关闭旧连接的事件载荷。
-type IdentitySessionRevokedEvent struct {
-	TenantID   int64     `json:"tenant_id"`
-	TraceID    string    `json:"trace_id"`
-	AccountID  int64     `json:"account_id"`
-	Scope      string    `json:"scope"`
-	Reason     string    `json:"reason"`
-	RevokedAt  time.Time `json:"revoked_at"`
-	IsPlatform bool      `json:"is_platform"`
 }
 
 // ContestSandboxSessionsRevokedEvent 描述竞赛授权变更后需要关闭的本地会话。

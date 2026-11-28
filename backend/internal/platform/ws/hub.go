@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"chaimir/internal/platform/jsonx"
@@ -45,6 +46,7 @@ type Conn struct {
 	closeErr  error
 	hub       *Hub
 	session   SessionKey
+	guard     atomic.Pointer[func(context.Context) error]
 }
 
 // outboundMessage 在同一发送队列保留负载类型,区分业务文本和原始终端字节。
@@ -59,6 +61,7 @@ type SessionKey struct {
 	TenantID  int64
 	AccountID int64
 	Scope     string
+	LoginID   int64 // Set only when replacement is local to one logical login.
 }
 
 // HubOptions 描述 WebSocket 连接的统一生命周期边界。
@@ -246,6 +249,33 @@ func (c *Conn) BindSession(ctx context.Context, session SessionKey) error {
 		return fmt.Errorf("WebSocket 会话主体非法")
 	}
 	return c.hub.bindSession(ctx, c, session)
+}
+
+// BindAuthorizedSession registers the connection only after checking its live authorization.
+// The same check gates outgoing frames and heartbeats until the connection ends.
+func (c *Conn) BindAuthorizedSession(session SessionKey, check func(context.Context) error) error {
+	if check == nil || !c.guard.CompareAndSwap(nil, &check) {
+		return fmt.Errorf("WebSocket 连接授权检查未正确初始化")
+	}
+	if err := c.checkAuthorization(); err != nil {
+		return err
+	}
+	return c.BindSession(c.ctx, session)
+}
+
+func (c *Conn) checkAuthorization() error {
+	if check := c.guard.Load(); check != nil {
+		ctx, cancel := context.WithTimeout(c.ctx, c.hub.options.WriteTimeout)
+		defer cancel()
+		err := (*check)(ctx)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return errors.Join(err, c.closeWithControl(websocket.ClosePolicyViolation, "session_revoked"))
+		}
+	}
+	return c.ctx.Err()
 }
 
 // Serve 建立固定订阅型连接,由业务回调完成鉴权和初始订阅。
@@ -546,6 +576,10 @@ func (c *Conn) writeLoop() {
 		if c.ctx.Err() != nil {
 			return
 		}
+		if err := c.checkAuthorization(); err != nil {
+			logging.ErrorContext(c.ctx, "WebSocket 写入授权失败", apperr.ErrUnauthorized.WithCause(err).LogString())
+			return
+		}
 		// 每次写入前设置统一写超时,避免慢连接永久占住发送协程。
 		err := c.socket.SetWriteDeadline(time.Now().Add(c.hub.options.WriteTimeout))
 		if err == nil {
@@ -607,6 +641,10 @@ func (c *Conn) pingLoop() {
 	for {
 		select {
 		case <-ticker.C:
+			if err := c.checkAuthorization(); err != nil {
+				logging.ErrorContext(c.ctx, "WebSocket 心跳授权失败", apperr.ErrUnauthorized.WithCause(err).LogString())
+				return
+			}
 			if err := c.writeControl(websocket.PingMessage, []byte("ping")); err != nil {
 				c.close(err)
 				logging.ErrorContext(c.ctx, "WebSocket 心跳写入失败", apperr.ErrInternal.WithCause(errors.Join(err, c.closeErr)).LogString())

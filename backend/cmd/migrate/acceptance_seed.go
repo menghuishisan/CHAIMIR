@@ -1209,8 +1209,8 @@ func seedAcceptanceAuthSession(ctx context.Context, database *db.DB) error {
 	}
 	return database.WithTenantTxID(ctx, acceptanceIDs.TenantID, func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
-INSERT INTO auth_session (id, tenant_id, account_id, refresh_token_hash, device_info, ip, status, expire_at)
-VALUES ($1,$2,$3,$4,'acceptance-seed-revoked','127.0.0.1',2,now() - interval '1 hour')
+INSERT INTO auth_session (id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at)
+VALUES ($1,$2,$3,$1,$4,'acceptance-seed-revoked','127.0.0.1',2,now() - interval '1 hour')
 ON CONFLICT (id) DO UPDATE SET refresh_token_hash=EXCLUDED.refresh_token_hash, device_info=EXCLUDED.device_info, ip=EXCLUDED.ip, status=EXCLUDED.status, expire_at=EXCLUDED.expire_at`,
 			acceptanceIDs.AuthSession, acceptanceIDs.TenantID, acceptanceIDs.StudentA, refreshHash)
 		return err

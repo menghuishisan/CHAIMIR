@@ -143,8 +143,9 @@ func serviceTenantMatches(c *gin.Context, bodyTenantID int64) bool {
 }
 
 func (a notifyAPI) websocket(c *gin.Context) {
+	sessionID := auth.AccessSessionID(c)
 	err := a.svc.hub.ServeInteractive(c.Writer, c.Request, func(conn *ws.Conn) error {
-		return a.svc.HandleSubscribe(conn.Context(), conn)
+		return a.svc.HandleSubscribe(conn.Context(), conn, sessionID)
 	})
 	if err != nil {
 		httpx.Write(c, struct{}{}, apperr.ErrNotifyChannelUnavailable.WithCause(err))

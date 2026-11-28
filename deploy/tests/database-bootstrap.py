@@ -130,6 +130,52 @@ def start_rustfs(args, clean, tmp, host_env, cfg):
     raise RuntimeError(f"RustFS did not become ready\n{details[-3000:]}")
 
 
+def verify_session_schema(sql):
+    sql(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+DO $$
+DECLARE seeded auth_session%ROWTYPE;
+BEGIN
+    SELECT * INTO STRICT seeded FROM auth_session WHERE device_info = 'acceptance-seed-revoked';
+    IF seeded.status <> 2 OR seeded.login_id IS DISTINCT FROM seeded.id THEN
+        RAISE EXCEPTION 'acceptance seed must retain the revoked credential and its login';
+    END IF;
+
+    INSERT INTO auth_session (id, tenant_id, account_id, login_id, refresh_token_hash, status, expire_at)
+    VALUES (1, seeded.tenant_id, seeded.account_id, 1, 'ci-original-credential', 1, now() + interval '1 hour');
+    BEGIN
+        INSERT INTO auth_session (id, tenant_id, account_id, login_id, refresh_token_hash, status, expire_at)
+        VALUES (2, seeded.tenant_id, seeded.account_id, 2, 'ci-duplicate-credential', 1, now() + interval '1 hour');
+        RAISE EXCEPTION 'a second active credential should fail';
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+END $$;
+SAVEPOINT rotation;
+UPDATE auth_session SET status = 2 WHERE id = 1;
+INSERT INTO auth_session (id, tenant_id, account_id, login_id, refresh_token_hash, status, expire_at)
+SELECT 2, tenant_id, account_id, login_id, 'ci-rotated-credential', 1, expire_at FROM auth_session WHERE id = 1;
+DO $$ BEGIN
+    IF (SELECT id FROM auth_session WHERE login_id = 1 AND status = 1) IS DISTINCT FROM 2::bigint THEN
+        RAISE EXCEPTION 'rotation must preserve the logical login with a new credential';
+    END IF;
+END $$;
+ROLLBACK TO SAVEPOINT rotation;
+DO $$ BEGIN
+    IF (SELECT id FROM auth_session WHERE login_id = 1 AND status = 1) IS DISTINCT FROM 1::bigint THEN
+        RAISE EXCEPTION 'failed rotation must retain the original active credential';
+    END IF;
+END $$;
+SET LOCAL app.tenant_id = '1';
+DO $$ BEGIN
+    IF EXISTS (SELECT 1 FROM auth_session WHERE login_id = 1) THEN
+        RAISE EXCEPTION 'credential must not be readable from another tenant';
+    END IF;
+END $$;
+ROLLBACK;
+""", application=True)
+
+
 def verify_database(args, host_env, cfg, psql, mode):
     cfg = {**cfg, "PG_DATABASE": f"bootstrap_{mode}", "DEPLOY_MODE": mode,
            "SCHOOL_TENANT_ID": SCHOOL_ID if mode == "school" else ""}
@@ -222,6 +268,7 @@ SELECT json_build_array(i.id::text, s.id::text, a.id::text, sh.id::text, r.conte
         return ids, ref, body
 
     migrate("seed-acceptance")
+    verify_session_schema(sql)
     seeded = verify_seed()
     grades = f"""
 SET app.tenant_id = '{SCHOOL_ID}';

@@ -580,6 +580,9 @@ func injectAccessIdentity(c *gin.Context, claims *Claims) {
 	c.Set("session_id", claims.SessionID)
 }
 
+// AccessSessionID returns the credential row ID set by access or ticket authentication.
+func AccessSessionID(c *gin.Context) int64 { return c.GetInt64("session_id") }
+
 // injectServiceIdentity 校验内部服务签名并建立租户边界与来源边界。
 func (m *Manager) injectServiceIdentity(c *gin.Context) bool {
 	service := strings.TrimSpace(c.GetHeader(ServiceNameHeader))

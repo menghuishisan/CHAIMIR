@@ -378,7 +378,7 @@ func assembleModules(tasks *background.Runner, router gin.IRouter, cfg *config.C
 	if err != nil {
 		return err
 	}
-	if _, err := RegisterNotifyModule(tasks, NotifyModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Redis: infra.redis, Hub: infra.wsHub, Config: cfg.Notify, EventBus: infra.bus, Auth: infra.auth, Roles: identitySvc, Contests: contestSvc, Experiments: experimentSvc, Audit: auditWriter}); err != nil {
+	if _, err := RegisterNotifyModule(tasks, NotifyModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Redis: infra.redis, Hub: infra.wsHub, Config: cfg.Notify, EventBus: infra.bus, Auth: infra.auth, Roles: identitySvc, Logins: identitySvc, Contests: contestSvc, Experiments: experimentSvc, Audit: auditWriter}); err != nil {
 		return err
 	}
 	gradeSvc, err := RegisterGradeModule(tasks, GradeModuleDeps{CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Router: router, Database: infra.database, IDs: infra.ids, Audit: auditWriter, Teaching: teachingSvc, EventBus: infra.bus, Redis: infra.redis, Storage: infra.storage, FileService: infra.files, Config: cfg.Grade, Auth: infra.auth, Roles: identitySvc})

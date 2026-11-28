@@ -16,12 +16,18 @@ import (
 )
 
 // HandleSubscribe 处理交互式 WebSocket 订阅。
-func (s *Service) HandleSubscribe(ctx context.Context, conn *ws.Conn) error {
+func (s *Service) HandleSubscribe(ctx context.Context, conn *ws.Conn, sessionID int64) error {
 	id, err := currentIdentity(ctx)
 	if err != nil {
 		return err
 	}
-	if err := conn.BindSession(ctx, ws.SessionKey{TenantID: id.TenantID, AccountID: id.AccountID}); err != nil {
+	loginID, err := s.logins.ResolveRealtimeLogin(ctx, id.TenantID, id.AccountID, sessionID)
+	if err != nil {
+		return err
+	}
+	if err := conn.BindAuthorizedSession(ws.SessionKey{TenantID: id.TenantID, AccountID: id.AccountID, LoginID: loginID}, func(ctx context.Context) error {
+		return s.logins.ValidateRealtimeLogin(ctx, id.TenantID, id.AccountID, loginID)
+	}); err != nil {
 		return apperr.ErrNotifyChannelUnavailable.WithCause(err)
 	}
 	if err := s.hub.Subscribe(conn, personalNotifyTopic(id.TenantID, id.AccountID)); err != nil {
@@ -75,11 +81,6 @@ func (s *Service) authorizeTopic(ctx context.Context, id tenant.Identity, topic 
 		return nil
 	}
 	return authorizeTenantTopic(id.TenantID, id.AccountID, topic)
-}
-
-// CloseSession 关闭指定用户实时连接。
-func (s *Service) CloseSession(ctx context.Context, tenantID, accountID int64) error {
-	return s.hub.CloseSession(ws.SessionKey{TenantID: tenantID, AccountID: accountID})
 }
 
 func (s *Service) publishPush(ctx context.Context, tenantID int64, topic string, payload any) error {

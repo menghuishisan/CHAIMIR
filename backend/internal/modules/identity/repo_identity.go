@@ -709,6 +709,7 @@ func (t *txStore) CreateAuthSession(ctx context.Context, input CreateSessionInpu
 		ID:               input.ID,
 		TenantID:         input.TenantID,
 		AccountID:        input.AccountID,
+		LoginID:          input.LoginID,
 		RefreshTokenHash: input.RefreshTokenHash,
 		DeviceInfo:       pgtypex.Text(input.DeviceInfo),
 		Ip:               pgtypex.Text(input.IP),
@@ -733,6 +734,14 @@ func (t *txStore) GetAuthSessionByRefreshHash(ctx context.Context, hash string) 
 // GetAuthSessionByID 按服务端会话 ID 读取租户 Refresh 会话。
 func (t *txStore) GetAuthSessionByID(ctx context.Context, tenantID, sessionID int64) (AuthSession, error) {
 	row, err := t.q.GetAuthSessionByID(ctx, sqlcgen.GetAuthSessionByIDParams{TenantID: tenantID, ID: sessionID})
+	if err != nil {
+		return AuthSession{}, err
+	}
+	return authSessionFromRow(row), nil
+}
+
+func (t *txStore) GetActiveAuthSessionByLogin(ctx context.Context, tenantID, accountID, loginID int64) (AuthSession, error) {
+	row, err := t.q.GetActiveAuthSessionByLogin(ctx, sqlcgen.GetActiveAuthSessionByLoginParams{TenantID: tenantID, AccountID: accountID, LoginID: loginID})
 	if err != nil {
 		return AuthSession{}, err
 	}

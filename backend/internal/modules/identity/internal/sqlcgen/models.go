@@ -56,6 +56,7 @@ type AuthSession struct {
 	ID               int64              `json:"id"`
 	TenantID         int64              `json:"tenant_id"`
 	AccountID        int64              `json:"account_id"`
+	LoginID          int64              `json:"login_id"`
 	RefreshTokenHash string             `json:"refresh_token_hash"`
 	DeviceInfo       pgtype.Text        `json:"device_info"`
 	Ip               pgtype.Text        `json:"ip"`

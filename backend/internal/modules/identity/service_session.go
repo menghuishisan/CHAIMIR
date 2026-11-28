@@ -18,22 +18,45 @@ func (s *Service) ValidateAccessSession(ctx context.Context, id auth.SessionIden
 		}
 		return s.validatePlatformAccessSession(ctx, id)
 	}
-	if !tenantAllowedForDeployment(id.TenantID, s.deploy) {
-		return apperr.ErrIdentitySessionInvalid
-	}
-	return s.validateTenantAccessSession(ctx, id)
+	_, err := s.tenantAccessSession(ctx, id)
+	return err
 }
 
-// validateTenantAccessSession 检查租户会话的归属、状态和有效期。
-func (s *Service) validateTenantAccessSession(ctx context.Context, id auth.SessionIdentity) error {
-	if id.TenantID <= 0 || id.AccountID <= 0 || id.SessionID <= 0 {
+// ResolveRealtimeLogin binds a newly admitted connection to its exact credential row.
+func (s *Service) ResolveRealtimeLogin(ctx context.Context, tenantID, accountID, sessionID int64) (int64, error) {
+	session, err := s.tenantAccessSession(ctx, auth.SessionIdentity{TenantID: tenantID, AccountID: accountID, SessionID: sessionID})
+	return session.LoginID, err
+}
+
+// ValidateRealtimeLogin accepts the current credential only if it belongs to this login.
+func (s *Service) ValidateRealtimeLogin(ctx context.Context, tenantID, accountID, loginID int64) error {
+	if loginID <= 0 {
 		return apperr.ErrIdentitySessionInvalid
+	}
+	_, err := s.readTenantSession(ctx, auth.SessionIdentity{TenantID: tenantID, AccountID: accountID}, func(ctx context.Context, tx TxStore) (AuthSession, error) {
+		return tx.GetActiveAuthSessionByLogin(ctx, tenantID, accountID, loginID)
+	})
+	return err
+}
+
+func (s *Service) tenantAccessSession(ctx context.Context, id auth.SessionIdentity) (AuthSession, error) {
+	if id.SessionID <= 0 {
+		return AuthSession{}, apperr.ErrIdentitySessionInvalid
+	}
+	return s.readTenantSession(ctx, id, func(ctx context.Context, tx TxStore) (AuthSession, error) {
+		return tx.GetAuthSessionByID(ctx, id.TenantID, id.SessionID)
+	})
+}
+
+func (s *Service) readTenantSession(ctx context.Context, id auth.SessionIdentity, load func(context.Context, TxStore) (AuthSession, error)) (AuthSession, error) {
+	if id.TenantID <= 0 || id.AccountID <= 0 || !tenantAllowedForDeployment(id.TenantID, s.deploy) {
+		return AuthSession{}, apperr.ErrIdentitySessionInvalid
 	}
 	var session AuthSession
 	var account Account
 	var tenant Tenant
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		row, err := tx.GetAuthSessionByID(ctx, id.TenantID, id.SessionID)
+		row, err := load(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -51,26 +74,27 @@ func (s *Service) validateTenantAccessSession(ctx context.Context, id auth.Sessi
 		return nil
 	}); err != nil {
 		if isNoRows(err) {
-			return apperr.ErrIdentitySessionInvalid
+			return AuthSession{}, apperr.ErrIdentitySessionInvalid
 		}
-		return apperr.ErrInternal.WithCause(err)
+		return AuthSession{}, apperr.ErrInternal.WithCause(err)
 	}
-	if session.TenantID != id.TenantID || session.AccountID != id.AccountID {
-		return apperr.ErrIdentitySessionInvalid
+	now := timex.Now()
+	if session.TenantID != id.TenantID || session.AccountID != id.AccountID || session.Status != SessionStatusActive || !now.Before(session.ExpireAt) {
+		return AuthSession{}, apperr.ErrIdentitySessionInvalid
 	}
-	if session.Status != SessionStatusActive || !timex.Now().Before(session.ExpireAt) {
-		return apperr.ErrIdentitySessionInvalid
+	if err := EnsureTenantCanLogin(tenant, now); err != nil {
+		return AuthSession{}, err
 	}
-	if err := EnsureTenantCanLogin(tenant, timex.Now()); err != nil {
-		return err
-	}
-	if err := EnsureAccountCanLogin(account, timex.Now()); err != nil {
-		return err
+	if err := EnsureAccountCanLogin(account, now); err != nil {
+		return AuthSession{}, err
 	}
 	if account.MustChangePwd && !passwordChangeAllowed(id) {
-		return apperr.ErrIdentityMustChangePassword
+		return AuthSession{}, apperr.ErrIdentityMustChangePassword
 	}
-	return requireTenantModules(tenant, id.RequiredModules...)
+	if err := requireTenantModules(tenant, id.RequiredModules...); err != nil {
+		return AuthSession{}, err
+	}
+	return session, nil
 }
 
 // validatePlatformAccessSession 检查平台管理员会话的归属、状态和有效期。

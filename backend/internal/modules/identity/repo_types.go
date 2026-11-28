@@ -101,6 +101,7 @@ type CreateSessionInput struct {
 	ID               int64
 	TenantID         int64
 	AccountID        int64
+	LoginID          int64
 	RefreshTokenHash string
 	DeviceInfo       string
 	IP               string

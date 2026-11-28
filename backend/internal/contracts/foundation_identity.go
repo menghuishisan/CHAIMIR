@@ -68,6 +68,12 @@ type IdentityService interface {
 	ListClassStudents(ctx context.Context, tenantID, classID int64, page, size int) ([]AccountInfo, error)
 }
 
+// RealtimeLoginReader is M1's authority for the lifetime of an admitted M10 connection.
+type RealtimeLoginReader interface {
+	ResolveRealtimeLogin(ctx context.Context, tenantID, accountID, sessionID int64) (int64, error)
+	ValidateRealtimeLogin(ctx context.Context, tenantID, accountID, loginID int64) error
+}
+
 // IdentityTenantReadService 是 M1 对 M9 等聚合层开放的租户只读契约。
 type IdentityTenantReadService interface {
 	// ListTenants 读取租户列表,供平台看板聚合使用。

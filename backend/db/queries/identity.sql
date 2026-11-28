@@ -510,22 +510,27 @@ UPDATE auth_session SET status = 2
 WHERE tenant_id = $1 AND account_id = $2 AND id <> $3 AND status = 1;
 
 -- name: CreateAuthSession :one
-INSERT INTO auth_session (id, tenant_id, account_id, refresh_token_hash, device_info, ip, status, expire_at, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
-RETURNING id, tenant_id, account_id, refresh_token_hash, device_info, ip, status, expire_at, created_at;
+INSERT INTO auth_session (id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+RETURNING id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at;
 
 -- name: GetAuthSessionByRefreshHashPrivileged :one
-SELECT id, tenant_id, account_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
+SELECT id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
 FROM auth_session
 WHERE refresh_token_hash = $1;
 
 -- name: GetAuthSessionByID :one
-SELECT id, tenant_id, account_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
+SELECT id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
 FROM auth_session
 WHERE tenant_id = $1 AND id = $2;
 
+-- name: GetActiveAuthSessionByLogin :one
+SELECT id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
+FROM auth_session
+WHERE tenant_id = $1 AND account_id = $2 AND login_id = $3 AND status = 1;
+
 -- name: ListAuthSessionsByAccount :many
-SELECT id, tenant_id, account_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
+SELECT id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
 FROM auth_session
 WHERE tenant_id = $1 AND account_id = $2
 ORDER BY created_at DESC, id DESC;

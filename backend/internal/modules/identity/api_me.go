@@ -85,13 +85,8 @@ func (a meAPI) sessions(c *gin.Context) {
 
 // currentSessionID 读取鉴权中间件写入的服务端会话 ID。
 func currentSessionID(c *gin.Context) (int64, bool) {
-	sessionID, exists := c.Get("session_id")
-	if !exists {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentitySessionContextMissing)
-		return 0, false
-	}
-	id, ok := sessionID.(int64)
-	if !ok || id <= 0 {
+	id := auth.AccessSessionID(c)
+	if id <= 0 {
 		httpx.Write(c, struct{}{}, apperr.ErrIdentitySessionContextMissing)
 		return 0, false
 	}

@@ -24,6 +24,7 @@ type Service struct {
 	hub         *ws.Hub
 	bus         EventBus
 	roles       RoleReader
+	logins      contracts.RealtimeLoginReader
 	contests    contracts.ContestReadService
 	experiments contracts.ExperimentProgressReadService
 	audit       audit.Writer
@@ -57,6 +58,7 @@ type ServiceDeps struct {
 	Hub         *ws.Hub
 	EventBus    EventBus
 	Roles       RoleReader
+	Logins      contracts.RealtimeLoginReader
 	Contests    contracts.ContestReadService
 	Experiments contracts.ExperimentProgressReadService
 	Audit       audit.Writer
@@ -65,13 +67,13 @@ type ServiceDeps struct {
 
 // NewService 构造 M10 服务。
 func NewService(deps ServiceDeps) (*Service, error) {
-	if deps.Store == nil || deps.IDs == nil || deps.Redis == nil || deps.Hub == nil || deps.EventBus == nil || deps.Roles == nil || deps.Contests == nil || deps.Experiments == nil || deps.Audit == nil {
+	if deps.Store == nil || deps.IDs == nil || deps.Redis == nil || deps.Hub == nil || deps.EventBus == nil || deps.Roles == nil || deps.Logins == nil || deps.Contests == nil || deps.Experiments == nil || deps.Audit == nil {
 		return nil, fmt.Errorf("notify service 依赖不完整")
 	}
 	if deps.Config.UnreadTTLHours <= 0 || deps.Config.SendRateWindowSeconds <= 0 || deps.Config.SendRateMax <= 0 {
 		return nil, fmt.Errorf("notify service 配置不完整")
 	}
-	return &Service{store: deps.Store, ids: deps.IDs, redis: deps.Redis, hub: deps.Hub, bus: deps.EventBus, roles: deps.Roles, contests: deps.Contests, experiments: deps.Experiments, audit: deps.Audit, cfg: deps.Config}, nil
+	return &Service{store: deps.Store, ids: deps.IDs, redis: deps.Redis, hub: deps.Hub, bus: deps.EventBus, roles: deps.Roles, logins: deps.Logins, contests: deps.Contests, experiments: deps.Experiments, audit: deps.Audit, cfg: deps.Config}, nil
 }
 
 // currentIdentity 读取通知模块要求的租户用户身份。

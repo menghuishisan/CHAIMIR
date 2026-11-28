@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS auth_session (
     id BIGINT PRIMARY KEY,
     tenant_id BIGINT NOT NULL REFERENCES tenant(id),
     account_id BIGINT NOT NULL,
+    login_id BIGINT NOT NULL CHECK (login_id > 0),
     refresh_token_hash VARCHAR(64) NOT NULL UNIQUE,
     device_info VARCHAR(255),
     ip VARCHAR(64),
@@ -247,6 +248,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_auth_session_tenant_account_status ON auth_session(tenant_id, account_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_session_one_active ON auth_session(tenant_id, account_id) WHERE status = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS uk_department_tenant_name_active ON department(tenant_id, name) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_major_tenant_department ON major(tenant_id, department_id);
 CREATE UNIQUE INDEX IF NOT EXISTS uk_major_tenant_department_name_active ON major(tenant_id, department_id, name) WHERE deleted_at IS NULL;

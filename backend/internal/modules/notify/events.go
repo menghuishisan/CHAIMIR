@@ -23,15 +23,6 @@ func (s *Service) SubscribeEvents() error {
 	}); err != nil {
 		return apperr.ErrNotifyChannelUnavailable.WithCause(err)
 	}
-	if _, err := s.bus.Subscribe(contracts.SubjectIdentitySessionRevoked, "notify-session", func(ctx context.Context, data []byte) error {
-		var evt contracts.IdentitySessionRevokedEvent
-		if err := eventbus.Decode(data, &evt, apperr.ErrNotifySubscribeInvalid); err != nil {
-			return err
-		}
-		return s.CloseSession(ctx, evt.TenantID, evt.AccountID)
-	}); err != nil {
-		return apperr.ErrNotifyChannelUnavailable.WithCause(err)
-	}
 	if _, err := s.bus.Subscribe(contracts.SubjectNotifySendRequested, "notify-send", func(ctx context.Context, data []byte) error {
 		var evt contracts.NotifySendRequestedEvent
 		if err := eventbus.Decode(data, &evt, apperr.ErrNotifyRequestInvalid); err != nil {

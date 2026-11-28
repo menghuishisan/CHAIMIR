@@ -31,6 +31,7 @@ type NotifyModuleDeps struct {
 	EventBus    eventbus.Bus
 	Auth        *auth.Manager
 	Roles       contracts.IdentityService
+	Logins      contracts.RealtimeLoginReader
 	Contests    contracts.ContestReadService
 	Experiments contracts.ExperimentProgressReadService
 	Audit       audit.Writer
@@ -43,7 +44,7 @@ func RegisterNotifyModule(tasks *background.Runner, deps NotifyModuleDeps) (*not
 		return nil, fmt.Errorf("notify requires event bus fanout")
 	}
 	store := notify.NewStore(deps.Database)
-	svc, err := notify.NewService(notify.ServiceDeps{Store: store, IDs: deps.IDs, Redis: deps.Redis, Hub: deps.Hub, EventBus: bus, Roles: deps.Roles, Contests: deps.Contests, Experiments: deps.Experiments, Audit: deps.Audit, Config: deps.Config})
+	svc, err := notify.NewService(notify.ServiceDeps{Store: store, IDs: deps.IDs, Redis: deps.Redis, Hub: deps.Hub, EventBus: bus, Roles: deps.Roles, Logins: deps.Logins, Contests: deps.Contests, Experiments: deps.Experiments, Audit: deps.Audit, Config: deps.Config})
 	if err != nil {
 		return nil, err
 	}

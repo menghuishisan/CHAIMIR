@@ -83,6 +83,7 @@ type TxStore interface {
 	CreateAuthSession(ctx context.Context, input CreateSessionInput) (AuthSession, error)
 	GetAuthSessionByRefreshHash(ctx context.Context, hash string) (AuthSession, error)
 	GetAuthSessionByID(ctx context.Context, tenantID, sessionID int64) (AuthSession, error)
+	GetActiveAuthSessionByLogin(ctx context.Context, tenantID, accountID, loginID int64) (AuthSession, error)
 	ListAuthSessionsByAccount(ctx context.Context, tenantID, accountID int64) ([]AuthSession, error)
 	RevokeAuthSession(ctx context.Context, tenantID, sessionID int64) error
 	CreatePlatformAuthSession(ctx context.Context, input CreatePlatformSessionInput) (PlatformAuthSession, error)

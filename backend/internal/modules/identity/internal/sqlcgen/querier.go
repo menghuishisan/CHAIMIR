@@ -52,6 +52,7 @@ type Querier interface {
 	GetAccountByNo(ctx context.Context, arg GetAccountByNoParams) (GetAccountByNoRow, error)
 	GetAccountByPhoneHash(ctx context.Context, arg GetAccountByPhoneHashParams) (GetAccountByPhoneHashRow, error)
 	GetActivationCodeByHashPrivileged(ctx context.Context, codeHash string) (ActivationCode, error)
+	GetActiveAuthSessionByLogin(ctx context.Context, arg GetActiveAuthSessionByLoginParams) (AuthSession, error)
 	GetAuthSessionByID(ctx context.Context, arg GetAuthSessionByIDParams) (AuthSession, error)
 	GetAuthSessionByRefreshHashPrivileged(ctx context.Context, refreshTokenHash string) (AuthSession, error)
 	GetImportPreview(ctx context.Context, arg GetImportPreviewParams) (ImportPreview, error)

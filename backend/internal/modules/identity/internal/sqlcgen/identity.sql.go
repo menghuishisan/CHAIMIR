@@ -665,15 +665,16 @@ func (q *Queries) CreateAuditLog(ctx context.Context, arg CreateAuditLogParams) 
 }
 
 const createAuthSession = `-- name: CreateAuthSession :one
-INSERT INTO auth_session (id, tenant_id, account_id, refresh_token_hash, device_info, ip, status, expire_at, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
-RETURNING id, tenant_id, account_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
+INSERT INTO auth_session (id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+RETURNING id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
 `
 
 type CreateAuthSessionParams struct {
 	ID               int64              `json:"id"`
 	TenantID         int64              `json:"tenant_id"`
 	AccountID        int64              `json:"account_id"`
+	LoginID          int64              `json:"login_id"`
 	RefreshTokenHash string             `json:"refresh_token_hash"`
 	DeviceInfo       pgtype.Text        `json:"device_info"`
 	Ip               pgtype.Text        `json:"ip"`
@@ -686,6 +687,7 @@ func (q *Queries) CreateAuthSession(ctx context.Context, arg CreateAuthSessionPa
 		arg.ID,
 		arg.TenantID,
 		arg.AccountID,
+		arg.LoginID,
 		arg.RefreshTokenHash,
 		arg.DeviceInfo,
 		arg.Ip,
@@ -697,6 +699,7 @@ func (q *Queries) CreateAuthSession(ctx context.Context, arg CreateAuthSessionPa
 		&i.ID,
 		&i.TenantID,
 		&i.AccountID,
+		&i.LoginID,
 		&i.RefreshTokenHash,
 		&i.DeviceInfo,
 		&i.Ip,
@@ -1409,8 +1412,38 @@ func (q *Queries) GetActivationCodeByHashPrivileged(ctx context.Context, codeHas
 	return i, err
 }
 
+const getActiveAuthSessionByLogin = `-- name: GetActiveAuthSessionByLogin :one
+SELECT id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
+FROM auth_session
+WHERE tenant_id = $1 AND account_id = $2 AND login_id = $3 AND status = 1
+`
+
+type GetActiveAuthSessionByLoginParams struct {
+	TenantID  int64 `json:"tenant_id"`
+	AccountID int64 `json:"account_id"`
+	LoginID   int64 `json:"login_id"`
+}
+
+func (q *Queries) GetActiveAuthSessionByLogin(ctx context.Context, arg GetActiveAuthSessionByLoginParams) (AuthSession, error) {
+	row := q.db.QueryRow(ctx, getActiveAuthSessionByLogin, arg.TenantID, arg.AccountID, arg.LoginID)
+	var i AuthSession
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.AccountID,
+		&i.LoginID,
+		&i.RefreshTokenHash,
+		&i.DeviceInfo,
+		&i.Ip,
+		&i.Status,
+		&i.ExpireAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const getAuthSessionByID = `-- name: GetAuthSessionByID :one
-SELECT id, tenant_id, account_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
+SELECT id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
 FROM auth_session
 WHERE tenant_id = $1 AND id = $2
 `
@@ -1427,6 +1460,7 @@ func (q *Queries) GetAuthSessionByID(ctx context.Context, arg GetAuthSessionByID
 		&i.ID,
 		&i.TenantID,
 		&i.AccountID,
+		&i.LoginID,
 		&i.RefreshTokenHash,
 		&i.DeviceInfo,
 		&i.Ip,
@@ -1438,7 +1472,7 @@ func (q *Queries) GetAuthSessionByID(ctx context.Context, arg GetAuthSessionByID
 }
 
 const getAuthSessionByRefreshHashPrivileged = `-- name: GetAuthSessionByRefreshHashPrivileged :one
-SELECT id, tenant_id, account_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
+SELECT id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
 FROM auth_session
 WHERE refresh_token_hash = $1
 `
@@ -1450,6 +1484,7 @@ func (q *Queries) GetAuthSessionByRefreshHashPrivileged(ctx context.Context, ref
 		&i.ID,
 		&i.TenantID,
 		&i.AccountID,
+		&i.LoginID,
 		&i.RefreshTokenHash,
 		&i.DeviceInfo,
 		&i.Ip,
@@ -1979,7 +2014,7 @@ func (q *Queries) ListAlertRecipients(ctx context.Context, tenantID int64) ([]in
 }
 
 const listAuthSessionsByAccount = `-- name: ListAuthSessionsByAccount :many
-SELECT id, tenant_id, account_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
+SELECT id, tenant_id, account_id, login_id, refresh_token_hash, device_info, ip, status, expire_at, created_at
 FROM auth_session
 WHERE tenant_id = $1 AND account_id = $2
 ORDER BY created_at DESC, id DESC
@@ -2003,6 +2038,7 @@ func (q *Queries) ListAuthSessionsByAccount(ctx context.Context, arg ListAuthSes
 			&i.ID,
 			&i.TenantID,
 			&i.AccountID,
+			&i.LoginID,
 			&i.RefreshTokenHash,
 			&i.DeviceInfo,
 			&i.Ip,

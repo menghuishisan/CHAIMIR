@@ -126,6 +126,7 @@ func authSessionFromRow(row sqlcgen.AuthSession) AuthSession {
 		ID:               row.ID,
 		TenantID:         row.TenantID,
 		AccountID:        row.AccountID,
+		LoginID:          row.LoginID,
 		RefreshTokenHash: row.RefreshTokenHash,
 		DeviceInfo:       pgtypex.TextValue(row.DeviceInfo),
 		IP:               pgtypex.TextValue(row.Ip),

@@ -511,7 +511,7 @@ func (s *Service) issueTenantLoginInTx(ctx context.Context, tx TxStore, account 
 	if err := tx.RevokeAccountSessions(ctx, account.TenantID, account.ID); err != nil {
 		return LoginResponse{}, err
 	}
-	out, err := s.createTenantSession(ctx, tx, account, device, ip)
+	out, err := s.createTenantSession(ctx, tx, account, device, ip, 0)
 	if err != nil {
 		return LoginResponse{}, err
 	}
@@ -528,13 +528,17 @@ func (s *Service) issueTenantLoginInTx(ctx context.Context, tx TxStore, account 
 }
 
 // createTenantSession 为登录与刷新准备同事务提交的租户会话和凭据。
-func (s *Service) createTenantSession(ctx context.Context, tx TxStore, account Account, device, ip string) (LoginResponse, error) {
+func (s *Service) createTenantSession(ctx context.Context, tx TxStore, account Account, device, ip string, loginID int64) (LoginResponse, error) {
 	refresh, hash, err := s.newRefreshToken()
 	if err != nil {
 		return LoginResponse{}, err
 	}
+	sessionID := s.ids.Generate()
+	if loginID == 0 {
+		loginID = sessionID
+	}
 	session, err := tx.CreateAuthSession(ctx, CreateSessionInput{
-		ID: s.ids.Generate(), TenantID: account.TenantID, AccountID: account.ID,
+		ID: sessionID, TenantID: account.TenantID, AccountID: account.ID, LoginID: loginID,
 		RefreshTokenHash: hash, DeviceInfo: device, IP: ip, ExpireAt: s.refreshExpireAt(),
 	})
 	if err != nil {
@@ -620,7 +624,7 @@ func (s *Service) refreshTenantSession(ctx context.Context, old AuthSession, dev
 		if err := EnsureAccountCanLogin(a, timex.Now()); err != nil {
 			return err
 		}
-		out, err = s.createTenantSession(ctx, tx, a, device, ip)
+		out, err = s.createTenantSession(ctx, tx, a, device, ip, current.LoginID)
 		return err
 	}); err != nil {
 		if isNoRows(err) {
