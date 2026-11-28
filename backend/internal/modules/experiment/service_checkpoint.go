@@ -178,16 +178,6 @@ func (s *Service) recordCheckpointJudgement(ctx context.Context, tenantID, taskI
 	if s.judge == nil {
 		return apperr.ErrExperimentJudgeUnavailable
 	}
-	task, err := s.judge.GetJudgeTask(ctx, tenantID, taskID)
-	if err != nil {
-		return apperr.ErrExperimentJudgeUnavailable.WithCause(err)
-	}
-	if task.SourceRef != sourceRef {
-		return apperr.ErrExperimentSourceRefInvalid
-	}
-	if task.Status != status {
-		return nil
-	}
 	shouldPublish := false
 	checkpointChanged := false
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
@@ -197,6 +187,17 @@ func (s *Service) recordCheckpointJudgement(ctx context.Context, tenantID, taskI
 		}
 		if inst.SourceRef != submission.instanceSource {
 			return apperr.ErrExperimentSourceRefInvalid
+		}
+		// A snapshot read before the lock can overwrite a rejudge that settled while waiting.
+		task, err := s.judge.GetJudgeTask(ctx, tenantID, taskID)
+		if err != nil {
+			return apperr.ErrExperimentJudgeUnavailable.WithCause(err)
+		}
+		if task.SourceRef != sourceRef {
+			return apperr.ErrExperimentSourceRefInvalid
+		}
+		if task.Status != status {
+			return nil
 		}
 		results, err := tx.ListCheckpoints(ctx, tenantID, inst.ID)
 		if err != nil {
