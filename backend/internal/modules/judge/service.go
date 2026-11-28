@@ -4,7 +4,6 @@ package judge
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -605,26 +604,24 @@ func (s *Service) storeSanitizedCodeArchive(ctx context.Context, tenantID, taskI
 	err = s.objectStorage.Put(putCtx, bucket, key, bytes.NewReader(data), int64(len(data)), "application/x-tar")
 	cancel()
 	if err != nil {
-		s.discardStoredCodeArchive(ctx, tenantID, taskID, ref, err)
-		return "", apperr.ErrJudgeInputArchiveInvalid.WithCause(err)
+		compensationErr := s.compensateStoredCodeArchive(ctx, ref, err, false)
+		return "", apperr.ErrJudgeInputArchiveInvalid.WithCause(compensationErr)
 	}
 	return ref, nil
 }
 
-// discardStoredCodeArchive 清理未被任务事务引用的提交归档。
-func (s *Service) discardStoredCodeArchive(ctx context.Context, tenantID, taskID int64, objectRef string, cause error) {
-	if strings.TrimSpace(objectRef) == "" {
-		return
-	}
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(s.cfg.InputTimeoutSeconds)*time.Second)
-	defer cancel()
-	ref, err := storage.ParseObjectRef(objectRef)
-	if err == nil {
-		err = s.objectStorage.Delete(cleanupCtx, ref.Bucket, ref.Key)
-	}
-	if err != nil {
-		logging.ErrorContext(cleanupCtx, "judge submission archive cleanup failed", apperr.ErrInternal.WithCause(errors.Join(cause, err)).LogString(), slog.Int64("tenant_id", tenantID), slog.Int64("task_id", taskID))
-	}
+// compensateStoredCodeArchive 仅在确认未提交时删除归档；提交结果不明时保留对象。
+func (s *Service) compensateStoredCodeArchive(ctx context.Context, objectRef string, cause error, commitAttempted bool) error {
+	return storage.CompensateUpload(ctx, time.Duration(s.cfg.InputTimeoutSeconds)*time.Second, cause, commitAttempted, func(cleanupCtx context.Context) error {
+		ref, err := storage.ParseObjectRef(objectRef)
+		if err != nil {
+			return err
+		}
+		if err := s.objectStorage.Delete(cleanupCtx, ref.Bucket, ref.Key); err != nil {
+			return fmt.Errorf("删除本次判题归档失败: %w", err)
+		}
+		return nil
+	})
 }
 
 // validateSourceOwnership 强制来源归属快照采用唯一字段口径,教学来源必须携带课程快照。

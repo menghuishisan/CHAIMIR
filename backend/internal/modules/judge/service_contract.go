@@ -3,6 +3,7 @@ package judge
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -105,6 +106,7 @@ func (s *Service) SubmitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 		task.InputSnapshot.SanitizedCodeArchiveRef = archiveRef
 	}
 	createdNew := false
+	commitAttempted := false
 	if err := s.store.TenantTx(ctx, task.TenantID, func(ctx context.Context, tx TxStore) error {
 		created, err := tx.CreateJudgeTask(ctx, task)
 		if err != nil {
@@ -120,13 +122,24 @@ func (s *Service) SubmitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 				return apperr.ErrFingerprintSimilarityFailed.WithCause(err)
 			}
 		}
-		return s.writeSystemAudit(ctx, task.TenantID, "judge.submit", "judge_task", task.ID, map[string]any{"source_ref": task.SourceRef, "problem_ref": task.ProblemRef, "submitter_id": task.SubmitterID})
+		if err := s.writeSystemAudit(ctx, task.TenantID, "judge.submit", "judge_task", task.ID, map[string]any{"source_ref": task.SourceRef, "problem_ref": task.ProblemRef, "submitter_id": task.SubmitterID}); err != nil {
+			return err
+		}
+		commitAttempted = true
+		return nil
 	}); err != nil {
-		s.discardStoredCodeArchive(ctx, task.TenantID, requestedTaskID, archiveRef, err)
+		if archiveRef != "" {
+			publicErr := apperr.AsAppError(err)
+			err = publicErr.WithCause(s.compensateStoredCodeArchive(ctx, archiveRef, err, commitAttempted))
+		}
 		return contracts.JudgeTaskInfo{}, err
 	}
 	if !createdNew {
-		s.discardStoredCodeArchive(ctx, task.TenantID, requestedTaskID, archiveRef, nil)
+		if archiveRef != "" {
+			if err := s.compensateStoredCodeArchive(ctx, archiveRef, nil, false); err != nil {
+				logging.ErrorContext(ctx, "judge duplicate submission archive cleanup failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", req.TenantID), slog.Int64("task_id", requestedTaskID))
+			}
+		}
 		return contractTaskInfoFromModel(JudgeTaskInfo{Task: task, Existing: true}), nil
 	}
 	s.publishProgress(ctx, task.TenantID, task.ID, task.Status, ProgressStageQueued, "判题任务已提交")
