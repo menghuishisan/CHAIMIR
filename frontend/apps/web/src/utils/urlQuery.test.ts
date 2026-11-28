@@ -34,6 +34,14 @@ test('写回非默认值并且不改动传入的参数对象', () => {
   assert.equal(current.toString(), 'page=2')
 })
 
+test('筛选只重置所属列表的页码，另一个列表保留地址页码', () => {
+  const current = new URLSearchParams('page=4&notice_page=2')
+  const next = writeQuery(current, schema, { status: 'running' }, ['notice_page'])
+  assert.deepEqual(readQuery(next, schema), { status: 'running', q: '' })
+  assert.equal(readPage(next, 'notice_page'), 1)
+  assert.equal(readPage(next, 'page'), 4)
+})
+
 test('页码只接受正整数,其余都回到第一页', () => {
   for (const raw of ['abc', '0', '-2', '2.5', '', '1e3']) {
     assert.equal(readPage(new URLSearchParams(`page=${raw}`), 'page'), 1, raw)

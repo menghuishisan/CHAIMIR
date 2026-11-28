@@ -1,6 +1,6 @@
 // usePagedResource 统一列表分页、URL 页码和筛选切页行为。
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type { DependencyList } from 'react'
 import { useSearchParams } from 'react-router'
 import { PAGINATION_DEFAULT_SIZE, type PaginatedResponse } from '@chaimir/api-client'
@@ -32,16 +32,21 @@ function sameDependencyList(previous: DependencyList, next: DependencyList): boo
   )
 }
 
-function usePageNumber(urlPageKey: string | undefined): readonly [number, (page: number) => void] {
+function usePageNumber(
+  urlPageKey: string | undefined,
+  deps: DependencyList
+): readonly [number, (page: number) => void] {
   const [searchParams, setSearchParams] = useSearchParams()
-  const [localPage, setLocalPage] = useState(1)
-  const urlPage = urlPageKey ? readPage(searchParams, urlPageKey) : 1
+  const [local, setLocal] = useState({ deps, page: 1 })
+  if (!urlPageKey && !sameDependencyList(local.deps, deps)) {
+    setLocal({ deps, page: 1 })
+  }
 
   const setPage = useCallback(
     (next: number) => {
       const page = Number.isSafeInteger(next) && next > 0 ? next : 1
       if (!urlPageKey) {
-        setLocalPage(page)
+        setLocal((current) => ({ ...current, page }))
         return
       }
       setSearchParams(
@@ -57,7 +62,7 @@ function usePageNumber(urlPageKey: string | undefined): readonly [number, (page:
     [setSearchParams, urlPageKey]
   )
 
-  return [urlPageKey ? urlPage : localPage, setPage] as const
+  return [urlPageKey ? readPage(searchParams, urlPageKey) : local.page, setPage] as const
 }
 
 /** 列表页持久化页码到 URL。浮层可使用随筛选重置的本地页码。 */
@@ -67,24 +72,11 @@ export function usePagedResource<T, R extends PaginatedResponse<T> = PaginatedRe
   options: PagedResourceOptions = {}
 ): PagedResourceState<T, R> {
   const pageSize = options.pageSize ?? PAGINATION_DEFAULT_SIZE
-  const [page, setPage] = usePageNumber(options.urlPageKey)
-  const previousDepsRef = useRef<DependencyList>(deps)
-  const resetPage = !sameDependencyList(previousDepsRef.current, deps)
-  const requestPage = resetPage ? 1 : page
-
-  useEffect(() => {
-    if (resetPage && page !== 1) {
-      // 筛选或路由对象变化时先读取第一页,再同步本地页码或 URL,避免短暂请求旧页。
-      setPage(1)
-    }
-    previousDepsRef.current = deps
-    // 依赖列表由调用方显式提供,其值正是资源请求的边界。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, resetPage, setPage, ...deps])
+  const [page, setPage] = usePageNumber(options.urlPageKey, deps)
 
   const resource = useAsyncResource(
-    () => loader({ page: requestPage, size: pageSize }),
-    [requestPage, pageSize, ...deps],
+    () => loader({ page, size: pageSize }),
+    [page, pageSize, ...deps],
     (value) => value.total === 0
   )
 
@@ -93,12 +85,12 @@ export function usePagedResource<T, R extends PaginatedResponse<T> = PaginatedRe
     if (resource.status !== 'success' || !resource.data || resource.data.total <= 0) return
     if (resource.data.list.length > 0) return
     const lastPage = Math.max(1, Math.ceil(resource.data.total / pageSize))
-    if (requestPage > lastPage) setPage(lastPage)
-  }, [pageSize, requestPage, resource.data, resource.status, setPage])
+    if (page > lastPage) setPage(lastPage)
+  }, [page, pageSize, resource.data, resource.status, setPage])
 
   return {
     ...resource,
-    page: requestPage,
+    page,
     pageSize,
     total:
       resource.status === 'success' || resource.status === 'empty'
