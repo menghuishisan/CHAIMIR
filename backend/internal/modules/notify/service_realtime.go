@@ -12,6 +12,7 @@ import (
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/ws"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/logging"
 )
 
 // HandleSubscribe 处理交互式 WebSocket 订阅。
@@ -81,19 +82,29 @@ func (s *Service) CloseSession(ctx context.Context, tenantID, accountID int64) e
 	return s.hub.CloseSession(ws.SessionKey{TenantID: tenantID, AccountID: accountID})
 }
 
-// Push 向统一 WebSocket topic 推送业务实时消息。
-func (s *Service) Push(ctx context.Context, req contracts.NotifyPushRequest) error {
-	if req.TenantID <= 0 || strings.TrimSpace(req.Topic) == "" || !json.Valid(req.Payload) {
-		return apperr.ErrNotifyPushFailed
-	}
-	if err := ValidatePushTopic(req.TenantID, req.Topic); err != nil {
+func (s *Service) publishPush(ctx context.Context, tenantID int64, topic string, payload any) error {
+	data, err := jsonx.AnyBytes(payload, apperr.ErrNotifyPushFailed)
+	if err != nil {
 		return err
 	}
-	data, err := encodePushEnvelope(req.Topic, req.Payload)
-	if err != nil {
-		return apperr.ErrNotifyPushFailed.WithCause(err)
+	return s.bus.Publish(ctx, contracts.SubjectNotifyPushRequested, contracts.NotifyPushRequestedEvent{
+		TenantID: tenantID, TraceID: logging.TraceFromContext(ctx), Topic: topic, Payload: data,
+	})
+}
+
+func (s *Service) deliverPush(evt contracts.NotifyPushRequestedEvent) error {
+	topic := strings.TrimSpace(evt.Topic)
+	if evt.TenantID <= 0 || topic == "" || !json.Valid(evt.Payload) {
+		return apperr.ErrNotifyPushFailed
 	}
-	s.hub.Broadcast(req.Topic, data)
+	if err := ValidatePushTopic(evt.TenantID, topic); err != nil {
+		return err
+	}
+	data, err := encodePushEnvelope(topic, evt.Payload)
+	if err != nil {
+		return err
+	}
+	s.hub.Broadcast(topic, data)
 	return nil
 }
 

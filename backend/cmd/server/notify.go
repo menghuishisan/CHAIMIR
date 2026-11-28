@@ -2,6 +2,7 @@
 package main
 
 import (
+	"fmt"
 	"time"
 
 	"chaimir/internal/contracts"
@@ -37,15 +38,19 @@ type NotifyModuleDeps struct {
 
 // RegisterNotifyModule 构造通知 store/service,注册路由和事件订阅。
 func RegisterNotifyModule(tasks *background.Runner, deps NotifyModuleDeps) (*notify.Service, error) {
+	bus, ok := deps.EventBus.(notify.EventBus)
+	if !ok {
+		return nil, fmt.Errorf("notify requires event bus fanout")
+	}
 	store := notify.NewStore(deps.Database)
-	svc, err := notify.NewService(notify.ServiceDeps{Store: store, IDs: deps.IDs, Redis: deps.Redis, Hub: deps.Hub, Roles: deps.Roles, Contests: deps.Contests, Experiments: deps.Experiments, Audit: deps.Audit, Config: deps.Config})
+	svc, err := notify.NewService(notify.ServiceDeps{Store: store, IDs: deps.IDs, Redis: deps.Redis, Hub: deps.Hub, EventBus: bus, Roles: deps.Roles, Contests: deps.Contests, Experiments: deps.Experiments, Audit: deps.Audit, Config: deps.Config})
 	if err != nil {
 		return nil, err
 	}
 	if err := notify.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles); err != nil {
 		return nil, err
 	}
-	if _, err := notify.SubscribeEvents(deps.EventBus, svc); err != nil {
+	if err := svc.SubscribeEvents(); err != nil {
 		return nil, err
 	}
 	if err := tasks.Start(

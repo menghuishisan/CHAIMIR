@@ -55,6 +55,13 @@ for (const moduleName of expectedDomains) {
     const name = path.basename(file)
     const source = fs.readFileSync(file, 'utf8')
 
+    if (moduleName !== 'notify' && !name.endsWith('_test.go') && /\.Broadcast\s*\(/.test(source)) {
+      violations.push(`${rel}: 业务模块不得绕过 M10 事件契约直接调用 WebSocket Hub.Broadcast`)
+    }
+    if (!name.endsWith('_test.go') && /\.Subscribe\s*\(\s*contracts\.SubjectNotifyPushRequested\s*,/.test(source)) {
+      violations.push(`${rel}: SubjectNotifyPushRequested 必须使用 M10 Fanout 订阅,不得退回持久单队列`)
+    }
+
     for (const match of source.matchAll(/^type ([A-Z][A-Za-z0-9]*DTO)\b/gm)) {
       if (name !== 'dto.go') violations.push(`${rel}: 公共 DTO ${match[1]} 必须放 dto.go`)
     }

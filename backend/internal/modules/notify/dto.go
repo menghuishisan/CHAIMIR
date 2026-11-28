@@ -1,7 +1,6 @@
 package notify
 
 import (
-	"encoding/json"
 	"time"
 
 	"chaimir/internal/platform/ids"
@@ -41,13 +40,6 @@ type SendRequest struct {
 	Receivers []ids.ID          `json:"receivers"`
 	Params    map[string]string `json:"params"`
 	Link      string            `json:"link"`
-}
-
-// PushRequest 是内部实时推送请求。
-type PushRequest struct {
-	TenantID ids.ID          `json:"tenant_id"`
-	Topic    string          `json:"topic"`
-	Payload  json.RawMessage `json:"payload"`
 }
 
 // PreferenceRequest 是通知偏好设置请求。

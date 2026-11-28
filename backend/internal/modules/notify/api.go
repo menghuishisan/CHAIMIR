@@ -34,7 +34,6 @@ func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles cont
 	r.GET("/api/ws", authn.WebSocketMiddleware(), auth.RequireTenantAnyRole(roles, contracts.RoleStudent, contracts.RoleTeacher, contracts.RoleSchoolAdmin), api.websocket)
 	admin.POST("/announcements", api.createAnnouncement)
 	internal.POST("/send", api.send)
-	internal.POST("/push", api.push)
 	return nil
 }
 
@@ -131,17 +130,6 @@ func (a notifyAPI) send(c *gin.Context) {
 		receivers[i] = id.Int64()
 	}
 	httpx.Write(c, struct{}{}, a.svc.Send(c.Request.Context(), contracts.NotifySendRequest{RequestID: req.RequestID, TenantID: req.TenantID.Int64(), Type: req.Type, Receivers: receivers, Params: req.Params, Link: req.Link}))
-}
-
-func (a notifyAPI) push(c *gin.Context) {
-	var req PushRequest
-	if !httpx.BindJSONWithError(c, &req, apperr.ErrNotifySubscribeInvalid) {
-		return
-	}
-	if !serviceTenantMatches(c, req.TenantID.Int64()) {
-		return
-	}
-	httpx.Write(c, struct{}{}, a.svc.Push(c.Request.Context(), contracts.NotifyPushRequest{TenantID: req.TenantID.Int64(), Topic: req.Topic, Payload: req.Payload}))
 }
 
 // serviceTenantMatches 确保内部通知请求正文的租户与已验签服务租户一致。

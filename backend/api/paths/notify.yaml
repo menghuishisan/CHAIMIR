@@ -152,30 +152,3 @@
               link:
                 type: string
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
-/api/v1/notify/internal/push:
-  post:
-    tags: [notify]
-    summary: 推送实时消息到带租户前缀的 topic；异步等价事件为 notify.push.requested
-    operationId: notifyPush
-    x-chaimir-audience: internal
-    x-chaimir-internal: true
-    security: [{ serviceAuth: [] }]
-    requestBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            type: object
-            additionalProperties: false
-            required:
-              - tenant_id
-              - topic
-              - payload
-            properties:
-              tenant_id:
-                $ref: "#/components/schemas/SnowflakeID"
-              topic:
-                type: string
-              payload:
-                description: 任意有效 JSON 负载，原样嵌入 topic 信封。
-    responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }

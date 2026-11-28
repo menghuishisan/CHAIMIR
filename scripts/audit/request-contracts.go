@@ -41,7 +41,6 @@ var mappings = []requestMapping{
 	{module: "judge", name: "RejudgeBatchRequest", operations: []string{"judgeRejudgeBatch"}},
 	{module: "judge", name: "FingerprintSimilarityRequest", operations: []string{"judgeSimilarity"}},
 	{module: "notify", name: "SendRequest", operations: []string{"notifySend"}},
-	{module: "notify", name: "PushRequest", operations: []string{"notifyPush"}},
 	{module: "notify", name: "PreferenceRequest", operations: []string{"notifyUpsertPreference"}},
 	{module: "sim", name: "SubmitPackageRequest", operations: []string{"simSubmitPackage", "simUpdatePackage"}, formFields: []string{"code", "version", "name", "category", "scale_limit", "bundle"}},
 	{module: "sim", name: "RejectReviewRequest", operations: []string{"simRejectReview"}},

@@ -6,8 +6,6 @@ import (
 	"log/slog"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
@@ -48,7 +46,12 @@ func (s *Service) CreateAnnouncement(ctx context.Context, req AnnouncementReques
 	if err != nil {
 		return AnnouncementDTO{}, err
 	}
-	s.broadcastAnnouncement(ctx, out)
+	if tenantID > 0 {
+		payload := map[string]any{"type": "announcement", "announcement_id": out.ID.String(), "scope": out.Scope}
+		if err := s.publishPush(ctx, tenantID, tenantAlertTopic(tenantID), payload); err != nil {
+			logging.ErrorContext(ctx, "公告实时提醒发布失败", err.Error(), slog.Int64("tenant_id", tenantID), slog.Int64("announcement_id", out.ID.Int64()))
+		}
+	}
 	return out, nil
 }
 
@@ -110,19 +113,6 @@ func (s *Service) MarkAnnouncementRead(ctx context.Context, announcementID int64
 		}
 		return tx.MarkAnnouncementRead(ctx, s.ids.Generate(), id.TenantID, announcementID, id.AccountID)
 	})
-}
-
-// broadcastAnnouncement 用租户告警主题提示在线用户刷新公告列表。
-func (s *Service) broadcastAnnouncement(ctx context.Context, ann AnnouncementDTO) {
-	if ann.TenantID <= 0 {
-		return
-	}
-	data, err := jsonx.AnyBytes(map[string]any{"type": "announcement", "announcement_id": ids.Format(ann.ID.Int64()), "scope": ann.Scope}, apperr.ErrNotifyPushFailed)
-	if err != nil {
-		logging.ErrorContext(ctx, "公告实时提醒序列化失败", err.Error(), slog.Int64("tenant_id", ann.TenantID.Int64()), slog.Int64("announcement_id", ann.ID.Int64()))
-		return
-	}
-	s.hub.Broadcast(tenantAlertTopic(ann.TenantID.Int64()), data)
 }
 
 // currentRoleNumbers 读取当前用户角色并转成公告查询所需的数字角色集合。

@@ -615,8 +615,6 @@ paths:
     $ref: './paths/notify.yaml#/api/ws'
   /api/v1/notify/internal/send:
     $ref: './paths/notify.yaml#/api/v1/notify/internal/send'
-  /api/v1/notify/internal/push:
-    $ref: './paths/notify.yaml#/api/v1/notify/internal/push'
   /api/v1/grade-center/level-configs:
     $ref: './paths/grade.yaml#/api/v1/grade-center/level-configs'
   /api/v1/grade-center/level-configs/{id}:

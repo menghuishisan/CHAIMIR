@@ -27,7 +27,7 @@ test('M10 ignores personal, foreign, malformed and non-envelope frames after con
   feed.receive(ack)
   for (const frame of [
     '{', 'null', '[]',
-    JSON.stringify({ type: 'unread', unread: 2 }),
+    JSON.stringify({ topic: 'tenant:10:notify:21', payload: { type: 'unread', unread: 2 } }),
     JSON.stringify({ topic: otherTopic, payload: { contest_id: '55' } }),
     JSON.stringify({ type: 'subscribed', topics: topic }),
     JSON.stringify({ topic }),

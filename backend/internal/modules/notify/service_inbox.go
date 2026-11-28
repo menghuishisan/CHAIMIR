@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
@@ -163,12 +162,7 @@ func (s *Service) refreshUnread(ctx context.Context, tenantID, accountID int64) 
 	if err != nil {
 		return err
 	}
-	data, err := jsonx.AnyBytes(map[string]any{"type": "unread", "unread": unread}, apperr.ErrNotifyInboxQueryInvalid)
-	if err != nil {
-		return err
-	}
-	s.hub.Broadcast(personalNotifyTopic(tenantID, accountID), data)
-	return nil
+	return s.publishPush(ctx, tenantID, personalNotifyTopic(tenantID, accountID), map[string]any{"type": "unread", "unread": unread})
 }
 
 // countUnread 在租户事务中读取用户未读站内信数量。

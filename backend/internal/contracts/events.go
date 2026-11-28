@@ -39,7 +39,7 @@ const (
 	SubjectTenantProvisioned = "identity.tenant.provisioned"
 	// SubjectNotifySendRequested 表示异步站内信投递请求,由业务模块发布并由 M10 消费。
 	SubjectNotifySendRequested = "notify.send.requested"
-	// SubjectNotifyPushRequested 表示异步实时推送请求,由业务模块发布并由 M10 消费。
+	// SubjectNotifyPushRequested delivers online hints to each M10 replica.
 	SubjectNotifyPushRequested = "notify.push.requested"
 )
 

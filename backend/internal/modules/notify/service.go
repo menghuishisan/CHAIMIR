@@ -9,6 +9,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/ws"
 	"chaimir/pkg/apperr"
@@ -21,6 +22,7 @@ type Service struct {
 	ids         snowflake.Generator
 	redis       Cache
 	hub         *ws.Hub
+	bus         EventBus
 	roles       RoleReader
 	contests    contracts.ContestReadService
 	experiments contracts.ExperimentProgressReadService
@@ -41,12 +43,19 @@ type RoleReader interface {
 	HasRole(ctx context.Context, accountID int64, role string) (bool, error)
 }
 
+// EventBus provides durable notification work and per-replica realtime delivery.
+type EventBus interface {
+	eventbus.Bus
+	eventbus.FanoutBus
+}
+
 // ServiceDeps 是 M10 服务装配依赖。
 type ServiceDeps struct {
 	Store       Store
 	IDs         snowflake.Generator
 	Redis       Cache
 	Hub         *ws.Hub
+	EventBus    EventBus
 	Roles       RoleReader
 	Contests    contracts.ContestReadService
 	Experiments contracts.ExperimentProgressReadService
@@ -56,13 +65,13 @@ type ServiceDeps struct {
 
 // NewService 构造 M10 服务。
 func NewService(deps ServiceDeps) (*Service, error) {
-	if deps.Store == nil || deps.IDs == nil || deps.Redis == nil || deps.Hub == nil || deps.Roles == nil || deps.Contests == nil || deps.Experiments == nil || deps.Audit == nil {
+	if deps.Store == nil || deps.IDs == nil || deps.Redis == nil || deps.Hub == nil || deps.EventBus == nil || deps.Roles == nil || deps.Contests == nil || deps.Experiments == nil || deps.Audit == nil {
 		return nil, fmt.Errorf("notify service 依赖不完整")
 	}
 	if deps.Config.UnreadTTLHours <= 0 || deps.Config.SendRateWindowSeconds <= 0 || deps.Config.SendRateMax <= 0 {
 		return nil, fmt.Errorf("notify service 配置不完整")
 	}
-	return &Service{store: deps.Store, ids: deps.IDs, redis: deps.Redis, hub: deps.Hub, roles: deps.Roles, contests: deps.Contests, experiments: deps.Experiments, audit: deps.Audit, cfg: deps.Config}, nil
+	return &Service{store: deps.Store, ids: deps.IDs, redis: deps.Redis, hub: deps.Hub, bus: deps.EventBus, roles: deps.Roles, contests: deps.Contests, experiments: deps.Experiments, audit: deps.Audit, cfg: deps.Config}, nil
 }
 
 // currentIdentity 读取通知模块要求的租户用户身份。

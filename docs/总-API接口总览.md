@@ -206,7 +206,6 @@ M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引�
 
 ### M10 通知与实时推送 `/api/v1/notify`
 - `/internal/send` `[内部]`:统一站内信发送，传递原业务请求编号保证幂等。
-- `/internal/push` `[内部]`:实时推送到带租户前缀的 topic。
 - `WS /api/ws`:统一实时通道(订阅 topic)`[租户用户]`;topic 以 `tenant:{tenant_id}` 为根,平台管理员不订阅。
 - `/inbox/*`、`/preferences`:站内信/偏好 `[租户用户]`;`notification`、`notification_preference` 表 `tenant_id NOT NULL`,平台管理员无收件箱。`GET /preferences` 返回 `notification_template` 全量类型与本人设置的合并结果(`type/enabled/force`),不返回模板正文。
 - `POST /announcements`:发布公告 `[平台管理员/学校管理员]`;`GET /announcements`:公告列表 `[租户用户/平台管理员]`,`facets` 带 `scope`(发布范围)与 `is_read`(本人是否已读),口径为当前身份可见的全部公告;`POST /announcements/{id}/read`:标记已读 `[租户用户]`。
