@@ -6,13 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
-
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
@@ -86,7 +85,7 @@ func (s *Service) RunTenantProvisionOutboxOnce(ctx context.Context) error {
 func (s *Service) publishTenantProvisionOutbox(ctx context.Context, item TenantProvisionOutbox, maxAttempts int32, retryDelay time.Duration) error {
 	eventCtx := logging.WithTrace(ctx, item.TraceID)
 	event := contracts.TenantProvisionedEvent{
-		EventID: strconv.FormatInt(item.ID, 10), TenantID: item.TenantID, TraceID: item.TraceID,
+		EventID: ids.Format(item.ID), TenantID: item.TenantID, TraceID: item.TraceID,
 		DeployMode: item.DeployMode, ProvisionedAt: item.ProvisionedAt,
 	}
 	if err := s.bus.Publish(eventCtx, contracts.SubjectTenantProvisioned, event); err != nil {

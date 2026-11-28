@@ -161,9 +161,15 @@ jobs:
         with:
           go-version: 1.26.6
           cache-dependency-path: backend/go.sum
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+        with:
+          version: 9.1.0
+          run_install: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
       - name: 静态检查(go vet + golangci-lint)
         working-directory: backend
         run: |
@@ -240,7 +246,9 @@ jobs:
             backend/benchmark-comparison.txt
             backend/benchmark-comparison.csv
       - name: 全仓源码契约审查
-        run: node scripts/audit/index.mjs --source-only
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          node scripts/audit/index.mjs --source-only
 
   build-push:
     # 仅 main 推送且测试通过后构建推送(PR 只验证不推送)。

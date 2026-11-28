@@ -22,6 +22,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+func validSchoolType(value int16) bool {
+	return value >= 1 && value <= 4
+}
+
 // CreateApplication 提交学校入驻申请,这是申请流程而非自助注册。
 func (s *Service) CreateApplication(ctx context.Context, req CreateApplicationRequest) (TenantApplication, error) {
 	if err := s.ensurePlatformLayerEnabled(); err != nil {

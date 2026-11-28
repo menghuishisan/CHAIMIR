@@ -51,23 +51,18 @@ function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-for (const relativePath of ["frontend/.env", "frontend/.env.example"]) {
-  const source = read(relativePath);
-  requireMatch(
-    relativePath,
-    source,
-    /^VITE_API_BASE_URL=\/api\/v1\s*$/m,
-    "API 必须使用同源 /api/v1",
-  );
-  requireMatch(
-    relativePath,
-    source,
-    /^VITE_WS_BASE_URL=\s*$/m,
-    "WebSocket 默认必须使用同源票据流",
-  );
-  if (/^VITE_(?:SANDBOX_TOOL_ORIGIN|DEPLOY_MODE)=/m.test(source)) {
+for (const frontendBuildPath of ["frontend/.env.example", "frontend/.env"]) {
+  if (frontendBuildPath === "frontend/.env" && !fs.existsSync(path.join(ROOT, frontendBuildPath))) continue;
+  const frontendBuild = parseEnv(read(frontendBuildPath));
+  if (frontendBuild.get("VITE_API_BASE_URL") !== "/api/v1") {
+    failures.push(`${frontendBuildPath}: API 必须使用同源 /api/v1`);
+  }
+  if (frontendBuild.get("VITE_WS_BASE_URL") !== "") {
+    failures.push(`${frontendBuildPath}: WebSocket 默认必须使用同源票据流`);
+  }
+  if (frontendBuild.has("VITE_SANDBOX_TOOL_ORIGIN") || frontendBuild.has("VITE_DEPLOY_MODE")) {
     failures.push(
-      `${relativePath}: 部署形态与工具 origin 必须由初始化容器生成 /runtime-config.js,不能写入 Vite 构建环境`,
+      `${frontendBuildPath}: 部署形态与工具 origin 必须由初始化容器生成 /runtime-config.js,不能写入 Vite 构建环境`,
     );
   }
 }

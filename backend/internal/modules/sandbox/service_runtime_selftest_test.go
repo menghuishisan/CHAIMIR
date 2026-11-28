@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
@@ -414,15 +416,38 @@ func (s *sandboxAcceptedStore) ClaimSandboxResources(context.Context, int64, int
 	return Sandbox{}, false, nil
 }
 
-func sandboxAcceptedFixture(t *testing.T) (*Service, *sandboxAcceptedStore, *startupEventBus, contracts.SandboxCreateRequest) {
+type sandboxCreationBus struct {
+	eventbus.Bus
+	subjects []string
+}
+
+func (b *sandboxCreationBus) Publish(_ context.Context, subject string, _ any) error {
+	b.subjects = append(b.subjects, subject)
+	return nil
+}
+
+type sandboxCreationAudit struct{ err error }
+
+func (a sandboxCreationAudit) Write(context.Context, audit.Entry) error { return a.err }
+
+type sandboxCreationIdentity struct {
+	contracts.IdentityService
+	accounts []contracts.AccountInfo
+}
+
+func (i sandboxCreationIdentity) BatchGetAccounts(context.Context, int64, []int64) ([]contracts.AccountInfo, error) {
+	return i.accounts, nil
+}
+
+func sandboxAcceptedFixture(t *testing.T) (*Service, *sandboxAcceptedStore, *sandboxCreationBus, contracts.SandboxCreateRequest) {
 	t.Helper()
 	svc, base, _, fixture := platformSelftestFixture(t)
 	svc.cfg.MaxCPU, svc.cfg.MaxMemory, svc.cfg.MaxPods = "100", "100Gi", "100"
 	svc.cfg.DefaultReqCPU, svc.cfg.DefaultReqMemory, svc.cfg.DefaultCPU, svc.cfg.DefaultMemory = "100m", "64Mi", "100m", "64Mi"
 	svc.cfg.ExecTimeoutSeconds = 1
 	store := &sandboxAcceptedStore{platformSelftestStore: base, claims: make(chan bool, 1)}
-	bus := &startupEventBus{}
-	svc.store, svc.audit, svc.bus = store, recycleAuditWriter{}, bus
+	bus := &sandboxCreationBus{}
+	svc.store, svc.audit, svc.bus = store, sandboxCreationAudit{}, bus
 	req := contracts.SandboxCreateRequest{TenantID: 5, OwnerAccountID: 6, CompositionSnapshot: fixture.CompositionSnapshot,
 		SourceRef: "experiment:2026:instance:4", ScopeRef: "experiment:2026:instance:4:run:1"}
 	return svc, store, bus, req
@@ -497,7 +522,7 @@ func TestSandboxCreationDoesNotAcceptFailedTransaction(t *testing.T) {
 			case "event":
 				store.eventErr = failure
 			case "audit":
-				svc.audit = recycleAuditWriter{err: failure}
+				svc.audit = sandboxCreationAudit{err: failure}
 			case "commit":
 				store.commitErr = failure
 			}
@@ -613,7 +638,7 @@ func TestSandboxCreationPreservesInitializationAndCallerInput(t *testing.T) {
 			store.createErr = errors.New("sandbox persistence boundary")
 			svc.cfg.MaxCPU, svc.cfg.MaxMemory, svc.cfg.MaxPods = "100", "100Gi", "100"
 			svc.cfg.DefaultReqCPU, svc.cfg.DefaultReqMemory, svc.cfg.DefaultCPU, svc.cfg.DefaultMemory = "100m", "64Mi", "100m", "64Mi"
-			svc.identity = sandboxIdentityStub{accounts: []contracts.AccountInfo{{AccountID: 7, TenantID: 5}}}
+			svc.identity = sandboxCreationIdentity{accounts: []contracts.AccountInfo{{AccountID: 7, TenantID: 5}}}
 			req := contracts.SandboxCreateRequest{TenantID: 5, OwnerAccountID: 6, AuthorizedAccountIDs: []int64{6, 7, 7},
 				CompositionSnapshot: fixture.CompositionSnapshot, SourceRef: " experiment:2026:instance:4 ",
 				ScopeRef: " experiment:2026:instance:4:run:1 ", InitCodeRef: " s3://code/5/saved.tar ", InitScriptRef: " s3://attachments/5/init.sh "}
