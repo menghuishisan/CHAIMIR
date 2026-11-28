@@ -13,6 +13,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/modules/judge"
 	"chaimir/internal/modules/sandbox"
+	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/workload"
 	"github.com/jackc/pgx/v5"
@@ -42,6 +43,7 @@ type platformRuntimeManifest struct {
 		Workload              struct {
 			Env            []workload.EnvVarSpec    `json:"env"`
 			InitContainers []workload.ComponentSpec `json:"init_containers"`
+			ReadinessProbe *workload.ProbeSpec      `json:"readiness_probe"`
 		} `json:"workload"`
 		InitAssets []sandbox.InitAssetSpec `json:"init_assets"`
 		Native     struct {
@@ -136,13 +138,13 @@ type manifestSecretRequirement struct {
 }
 
 // seedPlatformCatalog 是正式迁移初始化的一部分,与验收业务夹具完全分离。
-func seedPlatformCatalog(ctx context.Context, database *db.DB) error {
+func seedPlatformCatalog(ctx context.Context, database *db.DB, sandboxConfig config.SandboxConfig) error {
 	root, err := platformImagesRoot()
 	if err != nil {
 		return err
 	}
 	if err := database.WithPrivilegedTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		if err := syncPlatformRuntime(ctx, tx, root); err != nil {
+		if err := syncPlatformRuntime(ctx, tx, root, sandboxConfig); err != nil {
 			return err
 		}
 		if err := syncPlatformTools(ctx, tx, root); err != nil {
@@ -241,7 +243,7 @@ func manifestBlockReason(supply map[string]any) string {
 }
 
 // syncPlatformRuntime 同步全部运行时目录。基础镜像/工作负载门禁与原生链动作门禁分离；只有 manifest 明确声明不可部署时才停用。
-func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string) error {
+func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxConfig config.SandboxConfig) error {
 	entries, err := os.ReadDir(filepath.Join(root, "runtime"))
 	if err != nil {
 		return fmt.Errorf("读取运行时目录失败: %w", err)
@@ -285,7 +287,7 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string) error {
 				reason = "平台私有归档能力镜像缺少不可变证明"
 				adapterSpec = map[string]any{"disabled_reason": reason}
 			} else {
-				adapterSpec, err = genericRuntimeAdapterSpec(m, imageURL, workspaceImage, archiveImage)
+				adapterSpec, err = genericRuntimeAdapterSpec(m, imageURL, workspaceImage, archiveImage, sandboxConfig)
 				if err != nil {
 					return fmt.Errorf("生成运行时 %s 适配器失败: %w", m.Name, err)
 				}

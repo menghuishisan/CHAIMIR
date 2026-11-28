@@ -53,8 +53,7 @@ ingress-nginx 使用 `charts/ingress-nginx/values.yaml` 保存生产安全基线
 使用 `images/infra/kube-webhook-certgen/manifest.yaml` 固定的上游 digest。部署入口不再
 下载和修改远程静态清单,避免版本、RBAC 与安全上下文漂移。
 
-数据库初始化脚本不放在 `deploy/charts/`:建库、应用角色、RLS 初始化入口、seed 编排归
-`scripts/db/` 与 `backend/db/migrations/`;本目录只负责通过 `chaimir-migrate` Job 调度执行。
+`chaimir-migrate` Job 调度[正式数据库初始化](../docs/总-部署架构设计.md#十私有化交付清单)；验收业务种子使用独立 Job，不在 chart 或部署脚本内复制初始化逻辑。
 
 ## 环境变量(单一来源)
 

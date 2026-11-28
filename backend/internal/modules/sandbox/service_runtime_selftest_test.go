@@ -21,6 +21,25 @@ import (
 	"chaimir/pkg/logging"
 )
 
+func TestRuntimeProbeDefaultsAndTarget(t *testing.T) {
+	cfg := config.SandboxConfig{ProbeDefaultPeriodSeconds: 3, ProbeDefaultFailureThreshold: 5}
+	component := workload.ComponentSpec{
+		Name:           "runtime",
+		Ports:          []workload.PortSpec{{Name: "rpc", ContainerPort: 8545, ServicePort: 8545, Protocol: "TCP"}},
+		ReadinessProbe: workload.ProbeSpec{Type: " TCP ", Port: " rpc ", PeriodSeconds: 2},
+	}
+	if err := validateRuntimeContainerSpec(&component, cfg, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := component.ReadinessProbe; got.Type != "tcp" || got.Port != "rpc" || got.PeriodSeconds != 2 || got.FailureThreshold != 5 {
+		t.Fatalf("unexpected normalized probe: %+v", got)
+	}
+	component.ReadinessProbe.Port = "missing"
+	if err := validateRuntimeContainerSpec(&component, cfg, true); !errors.Is(err, apperr.ErrSandboxProbeSpecInvalid) {
+		t.Fatalf("undeclared readiness port: got %v", err)
+	}
+}
+
 type selftestPlanStore struct {
 	Store
 	TxStore

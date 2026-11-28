@@ -71,7 +71,7 @@ func main() {
 // run 负责加载配置并按子命令执行部署期编排。
 func run() error {
 	if len(os.Args) != 2 {
-		return fmt.Errorf("用法: migrate [migrate|migrate-and-seed|seed-acceptance]")
+		return fmt.Errorf("用法: migrate [migrate-and-seed|seed-acceptance]")
 	}
 	cfg, err := config.Load()
 	if err != nil {
@@ -80,8 +80,6 @@ func run() error {
 	logging.Setup(cfg.Server.Logging)
 	ctx := context.Background()
 	switch os.Args[1] {
-	case "migrate":
-		return migrateAndGrant(ctx, cfg)
 	case "migrate-and-seed":
 		if err := migrateAndGrant(ctx, cfg); err != nil {
 			return err
@@ -303,7 +301,7 @@ func seed(ctx context.Context, cfg *config.Config) (resultErr error) {
 	if err := seedBuiltinSimPackages(ctx, database, ids); err != nil {
 		return err
 	}
-	if err := seedPlatformCatalog(ctx, database); err != nil {
+	if err := seedPlatformCatalog(ctx, database, cfg.Sandbox); err != nil {
 		return err
 	}
 	store, err := identity.NewStore(database)

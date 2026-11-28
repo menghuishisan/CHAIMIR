@@ -6,13 +6,14 @@ import (
 	"strings"
 
 	"chaimir/internal/modules/sandbox"
+	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/workload"
 )
 
 // genericRuntimeAdapterSpec 从 runtime manifest 生成统一的可执行适配器。
 // 运行时镜像自己提供链能力 helper;平台只声明平台私有工作区 sidecar,
 // 不把教师可选工具或 base/chain-tools 伪装成链适配器。
-func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL, workspaceImageURL, archiveImageURL string) (map[string]any, error) {
+func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL, workspaceImageURL, archiveImageURL string, cfg config.SandboxConfig) (map[string]any, error) {
 	if strings.TrimSpace(runtimeImageURL) == "" || strings.TrimSpace(workspaceImageURL) == "" || strings.TrimSpace(archiveImageURL) == "" {
 		return nil, fmt.Errorf("运行时、工作区和私有归档镜像地址不能为空")
 	}
@@ -23,13 +24,13 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 	if len(selftest) == 0 {
 		return nil, fmt.Errorf("运行时必须声明 selftest.commands")
 	}
-	ports := make([]map[string]any, 0, len(manifest.Ports))
+	ports := make([]workload.PortSpec, 0, len(manifest.Ports))
 	for _, port := range manifest.Ports {
 		if strings.TrimSpace(port.Name) == "" || port.ContainerPort <= 0 {
 			return nil, fmt.Errorf("运行时端口声明无效")
 		}
 		protocol := defaultProtocol(port.Protocol)
-		ports = append(ports, map[string]any{"name": port.Name, "container_port": port.ContainerPort, "service_port": port.ContainerPort, "protocol": protocol})
+		ports = append(ports, workload.PortSpec{Name: port.Name, ContainerPort: port.ContainerPort, ServicePort: port.ContainerPort, Protocol: protocol})
 	}
 	if len(ports) == 0 {
 		return nil, fmt.Errorf("运行时必须声明至少一个端口")
@@ -106,6 +107,25 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 	if len(initAssets) > 0 {
 		infraSidecars = append(infraSidecars, initAssetSidecar)
 	}
+	runtimeContainer := map[string]any{
+		"name": "runtime", "image_url": runtimeImageURL, "ports": ports,
+		"env":                       env,
+		"secret_env":                secretEnv,
+		"resources":                 map[string]any{"requests": map[string]string{"cpu": manifest.Resources.CPURequest, "memory": manifest.Resources.MemoryRequest}, "limits": map[string]string{"cpu": manifest.Resources.CPULimit, "memory": manifest.Resources.MemoryLimit}},
+		"read_only_root_filesystem": manifest.Security.ReadOnlyRootFilesystem,
+		"labels":                    map[string]string{"chaimir.io/student-access": "false"}, "mount_workspace": manifest.Runtime.Native.MountWorkspace,
+		"mount_domains": []string{"runtime-state", "public-assets"}, "writable_mount_domains": []string{"runtime-state", "public-assets"},
+		"prepull_command": selftest,
+	}
+	if probe := manifest.Runtime.Workload.ReadinessProbe; probe != nil {
+		validated := *probe
+		if err := sandbox.NormalizeAndValidateProbe(&validated, ports, cfg); err != nil {
+			return nil, fmt.Errorf("校验运行时 readiness_probe: %w", err)
+		}
+		if validated.Type != "" {
+			runtimeContainer["readiness_probe"] = validated
+		}
+	}
 	return map[string]any{
 		"workspace_dir": "/workspace",
 		"volume_domains": []map[string]any{
@@ -115,17 +135,8 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 			{"name": "judge-private", "mount_path": "/judge-private", "student_access": "none", "persistence": "ephemeral", "snapshot_scope": "never"},
 			{"name": "runtime-tmp", "mount_path": "/tmp", "student_access": "none", "persistence": "ephemeral", "snapshot_scope": "never"},
 		},
-		"runtime_container": map[string]any{
-			"name": "runtime", "image_url": runtimeImageURL, "ports": ports,
-			"env":                       env,
-			"secret_env":                secretEnv,
-			"resources":                 map[string]any{"requests": map[string]string{"cpu": manifest.Resources.CPURequest, "memory": manifest.Resources.MemoryRequest}, "limits": map[string]string{"cpu": manifest.Resources.CPULimit, "memory": manifest.Resources.MemoryLimit}},
-			"read_only_root_filesystem": manifest.Security.ReadOnlyRootFilesystem,
-			"labels":                    map[string]string{"chaimir.io/student-access": "false"}, "mount_workspace": manifest.Runtime.Native.MountWorkspace,
-			"mount_domains": []string{"runtime-state", "public-assets"}, "writable_mount_domains": []string{"runtime-state", "public-assets"},
-			"prepull_command": selftest,
-		},
-		"infra_sidecars": infraSidecars,
+		"runtime_container": runtimeContainer,
+		"infra_sidecars":    infraSidecars,
 		"pods": []map[string]any{
 			{"name": "sandbox", "init_containers": initContainers, "containers": []map[string]any{{"name": "runtime"}}},
 			{"name": "workspace", "containers": []map[string]any{studentShell, initScript}},

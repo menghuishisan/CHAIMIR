@@ -794,11 +794,8 @@ func validateRuntimeContainerSpec(spec *workload.ComponentSpec, cfg config.Sandb
 			return err
 		}
 	}
-	normalizeProbe(&spec.ReadinessProbe, cfg)
-	normalizeProbe(&spec.LivenessProbe, cfg)
-	portNames := declaredPortNames(spec.Ports)
 	for _, probe := range []*workload.ProbeSpec{&spec.ReadinessProbe, &spec.LivenessProbe} {
-		if err := validateProbeSpec(probe, portNames); err != nil {
+		if err := NormalizeAndValidateProbe(probe, spec.Ports, cfg); err != nil {
 			return err
 		}
 	}
@@ -1563,30 +1560,22 @@ func validatePortSpecs(ports []workload.PortSpec) error {
 	return nil
 }
 
-// declaredPortNames 建立端口名索引,供探针和网络规则引用校验。
-func declaredPortNames(ports []workload.PortSpec) map[string]struct{} {
-	out := map[string]struct{}{}
-	for _, port := range ports {
-		out[port.Name] = struct{}{}
-	}
-	return out
-}
-
-// validateProbeSpec 校验探针类型与目标,exec 探针也必须走 argv 且不能以 shell 字符串入口执行。
-func validateProbeSpec(probe *workload.ProbeSpec, portNames map[string]struct{}) error {
-	if probe == nil || strings.TrimSpace(probe.Type) == "" {
+// NormalizeAndValidateProbe 供运行时注册和目录导入共用探针规则。
+func NormalizeAndValidateProbe(probe *workload.ProbeSpec, ports []workload.PortSpec, cfg config.SandboxConfig) error {
+	if probe == nil {
 		return nil
 	}
+	normalizeProbe(probe, cfg)
 	probe.Type = strings.ToLower(strings.TrimSpace(probe.Type))
+	if probe.Type == "" {
+		return nil
+	}
 	probe.Port = strings.TrimSpace(probe.Port)
 	probe.Path = strings.TrimSpace(probe.Path)
 	switch probe.Type {
-	case "tcp":
-		if _, ok := portNames[probe.Port]; !ok {
-			return apperr.ErrSandboxProbeSpecInvalid
-		}
-	case "http":
-		if _, ok := portNames[probe.Port]; !ok || !strings.HasPrefix(probe.Path, "/") {
+	case "tcp", "http":
+		if !slices.ContainsFunc(ports, func(port workload.PortSpec) bool { return port.Name == probe.Port }) ||
+			(probe.Type == "http" && !strings.HasPrefix(probe.Path, "/")) {
 			return apperr.ErrSandboxProbeSpecInvalid
 		}
 	case "exec":

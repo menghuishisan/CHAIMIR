@@ -692,14 +692,8 @@ func (o *K8sOrchestrator) ToolReady(ctx context.Context, sb Sandbox, tool Tool) 
 		if probe.Type == "" {
 			continue
 		}
-		period, threshold := probe.PeriodSeconds, probe.FailureThreshold
-		if period <= 0 {
-			period = o.cfg.ProbeDefaultPeriodSeconds
-		}
-		if threshold <= 0 {
-			threshold = o.cfg.ProbeDefaultFailureThreshold
-		}
-		window = max(window, int64(period)*int64(threshold))
+		normalizeProbe(&probe, o.cfg)
+		window = max(window, int64(probe.PeriodSeconds)*int64(probe.FailureThreshold))
 	}
 	if window <= 0 {
 		return fmt.Errorf("工具启动就绪预算必须大于 0")
