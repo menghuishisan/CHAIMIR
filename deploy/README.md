@@ -236,9 +236,8 @@ make validate    # 渲染 + kubeconform 校验(需安装 kubeconform)
 
 GitHub Actions(`.github/workflows/`)+ 可复用配置(`deploy/ci/`):
 
-- `backend.yml` / `frontend.yml` / `images.yml`:路径触发 → lint+测试 → 构建 →
-  Trivy 扫描(高危阻断)+ CycloneDX SBOM → 推 Harbor并解析 digest → Cosign 镜像签名、SBOM 证明和双重验证。三者共用 `ci/build-scan-sign-push` composite action;backend 独占 backend/migrate/cron,frontend 独占 frontend,通用 images 不重复构建四个服务镜像。缺少 registry/robot/Cosign Secret 时在构建前显式失败。
-- `image-metadata-promotion.yml`:串行消费三条产物流水线的 digest 片段,同步权威 lock、base/component 镜像引用和受控配置引用,再由机器人 PR 自动合并;业务流水线不直接写 `main`。
+- `ci.yml` 先执行全仓源码门禁，再调用 `backend.yml` / `frontend.yml` 按输入验证和构建服务；`images.yml` 独立处理通用镜像。构建、扫描、签名与晋升边界见[部署架构](../docs/总-部署架构设计.md#六cicd)。
+- `image-metadata-promotion.yml` 由成功发布的作业交接明确的产物 ID，同步权威 lock、base/component 镜像引用和受控配置引用，再由机器人 PR 自动合并；晋升条件见[部署架构](../docs/总-部署架构设计.md#六cicd)。
 - `deploy.yml`:`images/image-digests.lock` 合入 `main` 后,从同一权威锁按 digest 自动部署 staging;打 `v*` tag 后从该发布提交的锁按 digest 渲染,经 GitHub Environment 人工审批部署 prod-saas。
 
 README、docs 或普通应用提交不直接创建 staging Deployment。只有已完成扫描、推送、签名、验签并由机器人 PR 晋升的权威锁变更才触发部署;backend、frontend、migrate、cron 必须同时存在有效 digest,不按 SHA tag、版本 tag 或 `latest` 降级。

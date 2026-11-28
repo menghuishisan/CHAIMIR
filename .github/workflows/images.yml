@@ -28,6 +28,7 @@ on:
       - ".github/workflows/images.yml"
       - ".github/workflows/image-build-wave.yml"
       - "deploy/ci/**"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -80,7 +81,7 @@ jobs:
 
   build-wave-0:
     needs: discover
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.discover.outputs.wave_0 != '{"include":[]}'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.discover.outputs.wave_0 != '{"include":[]}'
     uses: ./.github/workflows/image-build-wave.yml
     with:
       matrix: ${{ needs.discover.outputs.wave_0 }}
@@ -93,7 +94,7 @@ jobs:
 
   build-wave-1:
     needs: [discover, build-wave-0]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.discover.outputs.wave_1 != '{"include":[]}'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.discover.outputs.wave_1 != '{"include":[]}'
     uses: ./.github/workflows/image-build-wave.yml
     with:
       matrix: ${{ needs.discover.outputs.wave_1 }}
@@ -107,7 +108,7 @@ jobs:
 
   build-wave-2:
     needs: [discover, build-wave-1]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.discover.outputs.wave_2 != '{"include":[]}'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.discover.outputs.wave_2 != '{"include":[]}'
     uses: ./.github/workflows/image-build-wave.yml
     with:
       matrix: ${{ needs.discover.outputs.wave_2 }}
@@ -122,11 +123,14 @@ jobs:
   merge-digest-batch:
     needs: [discover, build-wave-0, build-wave-1, build-wave-2]
     if: >-
-      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       needs.discover.result == 'success' && needs.build-wave-0.result == 'success' &&
       (needs.build-wave-1.result == 'success' || needs.discover.outputs.wave_1 == '{"include":[]}') &&
       (needs.build-wave-2.result == 'success' || needs.discover.outputs.wave_2 == '{"include":[]}')
     runs-on: ubuntu-latest
+    outputs:
+      digest_artifact_id: ${{ steps.upload-digests.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: 下载镜像 digest 锁片段
@@ -149,9 +153,22 @@ jobs:
               throw 'digest 批次与构建矩阵不一致，拒绝发布片段'
           }
           Write-ChaimirDigestLock -Path ./image-digest-batch/common.lock -Items $items
-      - name: 上传通用镜像 digest 批次
+      - id: upload-digests
+        name: 上传通用镜像 digest 批次
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: image-digest-common-batch
+          name: image-digest-common-batch-${{ github.run_attempt }}
           path: image-digest-batch/common.lock
           if-no-files-found: error
+
+  promote-images:
+    needs: merge-digest-batch
+    if: needs.merge-digest-batch.outputs.digest_artifact_id != ''
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/image-metadata-promotion.yml
+    with:
+      artifact-id: ${{ needs.merge-digest-batch.outputs.digest_artifact_id }}
+    secrets:
+      bot-token: ${{ secrets.IMAGE_METADATA_BOT_TOKEN }}

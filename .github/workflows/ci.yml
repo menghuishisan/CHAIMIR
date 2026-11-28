@@ -1,0 +1,86 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Service image to rebuild from the current main commit
+        required: true
+        type: choice
+        options: [backend, migrate, cron, frontend]
+
+permissions:
+  contents: read
+
+jobs:
+  source-contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: frontend/package.json
+          run_install: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: frontend/package.json
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - run: pnpm --dir frontend install --frozen-lockfile
+      - run: node scripts/audit/index.mjs
+
+  backend:
+    needs: source-contracts
+    if: github.event_name != 'merge_group' && (github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && inputs.rebuild != 'frontend'))
+    uses: ./.github/workflows/backend.yml
+    with:
+      rebuild: ${{ inputs.rebuild || '' }}
+    secrets:
+      HARBOR_REGISTRY: ${{ secrets.HARBOR_REGISTRY }}
+      HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+      HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+      COSIGN_KEY: ${{ secrets.COSIGN_KEY }}
+      COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+
+  frontend:
+    needs: source-contracts
+    if: github.event_name != 'merge_group' && (github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && inputs.rebuild == 'frontend'))
+    uses: ./.github/workflows/frontend.yml
+    secrets:
+      HARBOR_REGISTRY: ${{ secrets.HARBOR_REGISTRY }}
+      HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+      HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+      COSIGN_KEY: ${{ secrets.COSIGN_KEY }}
+      COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+
+  promote-backend:
+    needs: backend
+    if: needs.backend.outputs.digest_artifact_id != ''
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/image-metadata-promotion.yml
+    with:
+      artifact-id: ${{ needs.backend.outputs.digest_artifact_id }}
+    secrets:
+      bot-token: ${{ secrets.IMAGE_METADATA_BOT_TOKEN }}
+
+  promote-frontend:
+    needs: frontend
+    if: needs.frontend.outputs.digest_artifact_id != ''
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/image-metadata-promotion.yml
+    with:
+      artifact-id: ${{ needs.frontend.outputs.digest_artifact_id }}
+    secrets:
+      bot-token: ${{ secrets.IMAGE_METADATA_BOT_TOKEN }}

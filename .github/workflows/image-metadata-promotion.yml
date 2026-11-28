@@ -2,87 +2,101 @@
 name: image-metadata-promotion
 
 on:
-  workflow_run:
-    workflows: [backend, frontend, images]
-    types: [completed]
+  workflow_call:
+    inputs:
+      artifact-id:
+        required: true
+        type: string
+    secrets:
+      bot-token:
+        required: true
 
 permissions:
   actions: read
-  contents: write
-  pull-requests: write
-
-concurrency:
-  group: image-metadata-promotion
-  cancel-in-progress: false
+  contents: read
 
 jobs:
   promote:
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      inputs.artifact-id != ''
+    concurrency:
+      group: image-metadata-promotion
+      queue: max
     runs-on: ubuntu-latest
     env:
-      GH_TOKEN: ${{ secrets.IMAGE_METADATA_BOT_TOKEN }}
       AUTOMATION_BRANCH: automation/image-metadata
+      METADATA_PATHS: |
+        images/image-digests.lock
+        deploy/base/kustomization.yaml
+        deploy/components/middleware/kustomization.yaml
+        backend/.env.example
+        deploy/config/chaimir.env
     steps:
-      - id: artifacts
-        name: 检查触发流水线的 digest 产物
-        shell: bash
-        run: |
-          set -euo pipefail
-          count=$(gh api \
-            "repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}/artifacts" \
-            --jq '[.artifacts[] | select(.expired == false and (.name | startswith("image-digest-")))] | length')
-          if [[ "$count" -gt 0 ]]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.artifacts.outputs.available == 'true'
         with:
           fetch-depth: 0
           ref: main
-          token: ${{ secrets.IMAGE_METADATA_BOT_TOKEN }}
+          token: ${{ secrets.bot-token }}
 
-      - name: 准备串行元数据分支
-        if: steps.artifacts.outputs.available == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git ls-remote --exit-code --heads origin "$AUTOMATION_BRANCH" >/dev/null 2>&1; then
-            open_pr=$(gh pr list --state open --head "$AUTOMATION_BRANCH" --json number --jq '.[0].number // empty')
-            if [[ -n "$open_pr" ]]; then
-              git fetch origin "$AUTOMATION_BRANCH"
-              git checkout -B "$AUTOMATION_BRANCH" "origin/$AUTOMATION_BRANCH"
-              git rebase origin/main
-            else
-              git push origin --delete "$AUTOMATION_BRANCH"
-              git checkout -b "$AUTOMATION_BRANCH" origin/main
-            fi
-          else
-            git checkout -b "$AUTOMATION_BRANCH" origin/main
-          fi
-
-      - name: 下载 digest 片段
-        if: steps.artifacts.outputs.available == 'true'
+      - name: 下载发布作业交接的 digest 批次
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: image-digest-*
-          path: image-digest-artifacts
+          artifact-ids: ${{ inputs.artifact-id }}
+          path: ${{ runner.temp }}/image-digest-artifacts
           merge-multiple: true
-          github-token: ${{ secrets.IMAGE_METADATA_BOT_TOKEN }}
-          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+
+      - id: branch
+        name: 准备串行元数据分支
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.bot-token }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          git show "$GITHUB_SHA:images/image-digests.lock" > "$RUNNER_TEMP/source-image-digests.lock"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          previous_tip=$(git ls-remote --heads origin "refs/heads/$AUTOMATION_BRANCH" | cut -f1)
+          open_pr=$(gh pr list --state open --base main --head "$AUTOMATION_BRANCH" \
+            --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not))[0].number // empty')
+          validate_metadata_branch() {
+            local tip="$1" path
+            local -a paths exclusions=()
+            git fetch origin "refs/heads/$AUTOMATION_BRANCH"
+            [[ "$(git rev-parse FETCH_HEAD)" == "$tip" ]]
+            mapfile -t paths <<< "${METADATA_PATHS%$'\n'}"
+            for path in "${paths[@]}"; do exclusions+=(":(exclude,literal)$path"); done
+            git diff --quiet "origin/main...$tip" -- . "${exclusions[@]}"
+            [[ -z "$(git diff --summary --no-renames "origin/main...$tip")" ]]
+          }
+          if [[ -n "$open_pr" ]]; then
+            [[ -n "$previous_tip" ]]
+            validate_metadata_branch "$previous_tip"
+            git checkout -B "$AUTOMATION_BRANCH" "$previous_tip"
+            git rebase origin/main
+          else
+            if [[ -n "$previous_tip" ]]; then
+              # A stale branch without an open PR is still untrusted; inspect it
+              # before replacing it with the current main tip.
+              validate_metadata_branch "$previous_tip"
+            fi
+            git checkout -B "$AUTOMATION_BRANCH" origin/main
+          fi
+          echo "previous_tip=$previous_tip" >> "$GITHUB_OUTPUT"
+          echo "open_pr=$open_pr" >> "$GITHUB_OUTPUT"
 
       - name: 合并并同步镜像元数据
-        if: steps.artifacts.outputs.available == 'true'
         shell: pwsh
         run: |
-          ./images/sync-image-metadata.ps1 -FragmentsPath ./image-digest-artifacts
+          ./images/sync-image-metadata.ps1 `
+            -FragmentsPath (Join-Path $env:RUNNER_TEMP 'image-digest-artifacts') `
+            -ExpectedDigestLockPath (Join-Path $env:RUNNER_TEMP 'source-image-digests.lock')
 
       - name: 校验四个环境镜像投影
-        if: steps.artifacts.outputs.available == 'true'
         shell: pwsh
         run: |
           @("acceptance", "staging", "prod-saas", "prod-school") | ForEach-Object {
@@ -90,40 +104,55 @@ jobs:
               -OverlayPath "./deploy/overlays/$_"
           }
 
-      - id: changes
-        name: 检查权威文件是否变化
-        if: steps.artifacts.outputs.available == 'true'
+      - id: publish
+        name: 提交并推送自动化分支
         shell: bash
+        env:
+          PREVIOUS_TIP: ${{ steps.branch.outputs.previous_tip }}
         run: |
           set -euo pipefail
-          if git diff --quiet -- images/image-digests.lock deploy/base/kustomization.yaml deploy/components/middleware/kustomization.yaml backend/.env.example deploy/config/chaimir.env; then
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=true" >> "$GITHUB_OUTPUT"
+          mapfile -t paths <<< "${METADATA_PATHS%$'\n'}"
+          git add -- "${paths[@]}"
+          if ! git diff --cached --quiet; then
+            git diff --cached --check
+            git commit -m "chore(images): promote verified image digests"
           fi
-
-      - name: 提交并推送自动化分支
-        if: steps.changes.outputs.present == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          git add images/image-digests.lock deploy/base/kustomization.yaml deploy/components/middleware/kustomization.yaml backend/.env.example deploy/config/chaimir.env
-          git diff --cached --check
-          git commit -m "chore(images): promote verified image digests"
-          git push --force-with-lease origin "$AUTOMATION_BRANCH"
+          if [[ "$(git rev-parse HEAD)" == "$PREVIOUS_TIP" ]] || git diff --quiet origin/main HEAD; then exit 0; fi
+          git push --force-with-lease="refs/heads/$AUTOMATION_BRANCH:$PREVIOUS_TIP" origin "$AUTOMATION_BRANCH"
+          echo 'pushed=true' >> "$GITHUB_OUTPUT"
 
       - name: 创建或更新自动合并 PR
-        if: steps.changes.outputs.present == 'true'
+        if: steps.publish.outputs.pushed == 'true' || steps.branch.outputs.open_pr != ''
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.bot-token }}
+          PUSHED: ${{ steps.publish.outputs.pushed }}
         run: |
           set -euo pipefail
-          pr_number=$(gh pr list --state open --head "$AUTOMATION_BRANCH" --json number --jq '.[0].number // empty')
-          if [[ -z "$pr_number" ]]; then
+          PR_NUMBER=$(gh pr list --state open --base main --head "$AUTOMATION_BRANCH" \
+            --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not))[0].number // empty')
+          if [[ -z "$PR_NUMBER" && "$PUSHED" != true ]]; then
+            exit 0
+          fi
+          if [[ -z "$PR_NUMBER" ]]; then
             pr_url=$(gh pr create \
               --base main \
               --head "$AUTOMATION_BRANCH" \
               --title "chore(images): promote verified image digests" \
               --body "由镜像供应链自动更新已通过 Trivy、CycloneDX SBOM、Harbor、Cosign 镜像签名与 SBOM 证明验证的不可变 digest 及其静态引用。")
-            pr_number="${pr_url##*/}"
+            PR_NUMBER="${pr_url##*/}"
           fi
-          gh pr merge "$pr_number" --auto --squash
+          pr_state=$(gh pr view "$PR_NUMBER" --json baseRefName,headRefName,headRefOid,isCrossRepository)
+          [[ "$(jq -r '.isCrossRepository' <<< "$pr_state")" == false ]]
+          [[ "$(jq -r '.baseRefName' <<< "$pr_state")" == main ]]
+          [[ "$(jq -r '.headRefName' <<< "$pr_state")" == "$AUTOMATION_BRANCH" ]]
+          expected_head=$(git rev-parse HEAD)
+          [[ "$(jq -r '.headRefOid' <<< "$pr_state")" == "$expected_head" ]]
+          # GitHub Actions App ID (GET /apps/github-actions).
+          rules=$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/main" \
+            --jq 'any(.[]; .type == "required_status_checks" and .parameters.strict_required_status_checks_policy == true and any(.parameters.required_status_checks[]?; .context == "source-contracts" and .integration_id == 15368))')
+          if [[ "$rules" != true ]]; then
+            echo '::error::main 的生效 ruleset 未要求在最新分支上通过 source-contracts；保留晋升 PR，不请求自动合并。'
+            exit 1
+          fi
+          gh pr merge "$PR_NUMBER" --auto --squash --match-head-commit "$expected_head"

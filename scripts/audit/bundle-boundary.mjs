@@ -1,4 +1,4 @@
-// 一次性审查脚本:前端打包边界自证(工程目录设计 §4 前端铁律 2)。
+// Web 构建产物的打包边界检查(工程目录设计 §4 前端铁律 2)。
 // 取 dist/assets 里最大的 index-*.js 作为入口包,逐项 grep 四端路径前缀与中文栏目名,
 // 并报告各 <Role>Section-*.js 是否独立成块、该区页面块是否随其加载。
 // 用法:node scripts/audit/bundle-boundary.mjs

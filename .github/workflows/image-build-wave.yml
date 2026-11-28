@@ -72,3 +72,4 @@ jobs:
           name: build-digest-${{ matrix.safe }}
           path: image-digest-artifacts/${{ matrix.safe }}.lock
           if-no-files-found: error
+          overwrite: true

@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$FragmentsPath,
     [string]$DigestLockPath = "",
+    [string]$ExpectedDigestLockPath = "",
     [string[]]$KustomizePaths = @(),
     [string[]]$EnvPaths = @(),
     [string]$SimAdapterEnvKey = "SIM_BACKEND_STDIO_ADAPTERS_JSON",
@@ -350,6 +351,14 @@ foreach ($image in $fragments.Keys) {
 }
 
 $merged = Read-ChaimirDigestLock -Path $DigestLockPath -Required
+if ($ExpectedDigestLockPath) {
+    $expected = Read-ChaimirDigestLock -Path $ExpectedDigestLockPath -Required
+    foreach ($image in $lockFragments.Keys) {
+        if ($merged[$image] -ne $expected[$image] -and $merged[$image] -ne $lockFragments[$image]) {
+            throw "镜像 $image 已在发布后发生变化；拒绝覆盖当前 digest，请从更新后的 main 重新发布。"
+        }
+    }
+}
 # 正式锁只保留当前 catalog 中仍允许部署的镜像,避免旧 manifest 状态与部署引用并存。
 foreach ($image in @($merged.Keys)) {
     if (-not $catalog.ContainsKey($image) -or -not $catalog[$image].Deployable) {
