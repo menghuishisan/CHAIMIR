@@ -823,17 +823,20 @@ ON CONFLICT (tenant_id, course_id, student_id) DO UPDATE SET rating=EXCLUDED.rat
 		acceptanceIDs.CourseReview, acceptanceIDs.TenantID, acceptanceIDs.Course, acceptanceIDs.StudentA); err != nil {
 		return err
 	}
-	if err := execJSON(ctx, tx, `
-DELETE FROM grade_weight
-WHERE tenant_id=$1 AND course_id=$2 AND source_type=1 AND source_ref=$3 AND id<>$4`,
-		acceptanceIDs.TenantID, acceptanceIDs.Course, "910000000000005031", acceptanceIDs.GradeWeight); err != nil {
+	// 上方课程 upsert 已持有行锁；重跑种子不触碰已锁定的成绩。
+	var gradesLocked bool
+	if err := tx.QueryRow(ctx, "SELECT grades_locked FROM course WHERE tenant_id=$1 AND id=$2",
+		acceptanceIDs.TenantID, acceptanceIDs.Course).Scan(&gradesLocked); err != nil {
 		return err
+	}
+	if gradesLocked {
+		return nil
 	}
 	if err := execJSON(ctx, tx, `
 INSERT INTO grade_weight (id, tenant_id, course_id, source_type, source_ref, weight)
 VALUES ($1,$2,$3,1,$4,100.00)
-ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, course_id=EXCLUDED.course_id, source_type=EXCLUDED.source_type, source_ref=EXCLUDED.source_ref, weight=EXCLUDED.weight, updated_at=now()`,
-		acceptanceIDs.GradeWeight, acceptanceIDs.TenantID, acceptanceIDs.Course, "910000000000005031"); err != nil {
+ON CONFLICT (tenant_id, course_id, source_type, source_ref) DO UPDATE SET weight=EXCLUDED.weight, updated_at=now()`,
+		acceptanceIDs.GradeWeight, acceptanceIDs.TenantID, acceptanceIDs.Course, ids.Format(acceptanceIDs.Assignment)); err != nil {
 		return err
 	}
 	return execJSON(ctx, tx, `
@@ -1483,7 +1486,7 @@ WITH event AS (
  RETURNING revision
 )
 UPDATE course SET grades_locked=true, grade_lock_revision=event.revision
-FROM event WHERE course.tenant_id=$2 AND course.id=$4`,
+FROM event WHERE course.tenant_id=$2 AND course.id=$4 AND course.grade_lock_revision < event.revision`,
 		acceptanceIDs.GradeReview+200, acceptanceIDs.TenantID, acceptanceIDs.GradeReview, acceptanceIDs.Course); err != nil {
 		return err
 	}

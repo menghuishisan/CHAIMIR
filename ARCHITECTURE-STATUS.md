@@ -1,6 +1,6 @@
 # 架构治理当前状态
 
-任务状态，不是项目规范。基线：`409d1c7b`；当前在本地 `main` 续接至 `f0c4f09e` 的治理提交。正式规则和验收条件只在 [docs](docs/总-开发规范与要求.md) 维护。未核实的范围不记为通过。
+任务状态，不是项目规范。基线：`409d1c7b`；本文件随本地 `main` 的治理批次提交。正式规则和验收条件只在 [docs](docs/总-开发规范与要求.md) 维护。未核实的范围不记为通过。
 
 ## 入口、依赖和所有权
 
@@ -10,7 +10,7 @@
 | `cmd/server` → 各模块 handler/service/repo → 模块 sqlc；跨域从装配根接入 contracts | 身份、租户、会话归 identity；各模块写本模块表；跨租户例外由数据库角色限制 | 目录和 Go 依赖门禁通过；待逐个核对能力接口、租户上下文、授权写入和日志脱敏 |
 | 内容 → 教学、实验、竞赛业务消费者 → 沙箱、仿真、评测；成绩和通知消费业务事件 | 模板版本与引用归 content；课程/实验/竞赛持有各自业务状态；引擎拥有执行记录 | 待按装配和消费者核对快照、Outbox、事务、重试、取消、补偿和聚合依赖 |
 | `cmd/cron`、服务后台循环、NATS 和 Redis → 业务模块及共享基础设施 | PostgreSQL 持久状态；Redis 用于缓存/租约，消息不是业务真相 | 待核对各任务实际所有者以及缓存失效、交付和重启行为 |
-| Kustomize Job → `cmd/migrate migrate-and-seed` → 嵌入初始 SQL、角色授权和种子；验收种子由独立 Job 调度 | SQL 持有表/RLS；Go 命令持有授权编排；应用和维护角色职责不同；沙箱规则持有探针校验与缺省规则 | 已淘汰角色 SQL 和 shell 入口；隔离空库与 SaaS 初始化通过。私有化、验收种子和实际 Job 尚待验证 |
+| Kustomize Job → `cmd/migrate migrate-and-seed` → 嵌入初始 SQL、角色授权和种子；验收种子由独立 Job 调度 | SQL 持有表/RLS 和锁定成绩写入守卫；Go 命令持有授权编排和验收夹具；沙箱规则持有探针校验与缺省规则 | 已淘汰角色 SQL 和 shell 入口；SaaS、私有化及验收种子的隔离空库测试已通过并接入源码门禁，真实 Job/Pod 尚待验证 |
 | CI 源码审查 → 服务验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；初始化容器 → 浏览器运行时配置 | 已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 前端仅在启动时接收部署形态和工具 origin；独立源码触发和发布交接已在本地核对，远端执行和实际组合尚缺证据 |
 
 技术方案索引：Go/pgx/sqlc/PostgreSQL RLS，NATS/Redis，S3 接口，React/Vite/pnpm/Turbo，Kubernetes/Kustomize 与摘要锁定镜像。这里只记录观察到的职责，具体跨域使用逐条由源码与消费者证实。
@@ -29,7 +29,7 @@
 - 目录导入和运行时注册复用沙箱的探针校验及缺省规则；自检使用同一缺省逻辑。仅序列化显式声明的探针。独立复审指出的旧目录图和目录导入绕过探针校验及默认值问题已修复；最终探针差异复审无新发现。现有沙箱测试增加命名端口、类型及默认值断言。
 - PASS（排除此状态文档的 Git tree `94e08cab1658d648ef7368fffb69a051e1407c36`）：沙箱定向测试、`go test ./... -count=1`、`go vet ./...`、`go build ./cmd/migrate`、源码审查和 staged whitespace 检查。`acceptance`、`staging`、`prod-saas`、`prod-school` 各渲染一个正式 Job。
 - PASS（隔离 PostgreSQL 16.16 / MinIO）：最终二进制从空 public schema 连跑两次，schema 版本 12、未标脏，两次均同步 41 个仿真包；`evm-foundry` 无探针字段，`evm-history` 为 TCP、端口名 `rpc`、周期 2 秒、失败阈值 30。后者仅注入隔离的合成证明输入，不构成签名、镜像或 Pod 证据。探针缺省规则收口前的空库测试另通过四桶、目录计数、SaaS 首管理员及重复运行保持、应用角色 RLS 及维护角色拒绝路径；该权限与种子代码本批未修改。
-- 未实测：私有化首管理员、验收种子正向流程、镜像启动和实际 Pod 探针；空库验证尚未接入自动门禁。隔离 PostgreSQL、MinIO 已停止。
+- 该次 PostgreSQL / MinIO 验证只覆盖正式初始化及目录导入，服务已停止；两种部署模式、验收种子及自动门禁见下方空库批次，实际 Pod 探针仍未实测。
 
 ## 前端配置与同源传输
 
@@ -66,9 +66,16 @@
 - Make 的 Ingress/controller、webhook、gVisor 探针、External Secrets 和快照安装目标按需调用正式镜像锁读取器；操作器版本从 manifest 的 upstream 块读取。删除四处按空格拆分、一个 awk 首条匹配以及独立版本行解析。
 - PASS（本地 GNU Make dry-run）：正式输入中 External Secrets 展开为 2.10.0 和锁定摘要，gVisor 使用正式 chain-tools；Ingress 和快照因缺锁拒绝。隔离锁夹具覆盖五个消费者、冲突摘要、缺项以及无关目标不读取锁，已接入 CI。未拉取镜像或安装组件。
 
+## 空库初始化与验收种子
+
+- 在正式 `seed-acceptance` 消费链修复三处问题：学校 ID 错配退出前已经建桶；验收实例引用的仿真会话、动作与分享缺少合法固定 ID；重跑时既有成绩锁拒绝夹具写入。没有恢复退役的仿真检查点，也没有增加迁移或改变数据库守卫。
+- 同批移动学校 ID 拒绝检查、补齐引用、复用课程行锁保护已锁成绩，删除按旧 ID 清理权重的 SQL。仍使用正式唯一键和锁修订；复审后门禁比较确切修订号和成绩、权重记录快照，拒绝路径以连接监听器确认无依赖访问。
+- PASS：真实 PostgreSQL 16.16（TLS）和原生 RustFS 1.0.0-rc.3 上的两个隔离空库。覆盖 SaaS 和私有化管理员、初始化重跑、三种无副作用拒绝、应用角色租户隔离、实验至仿真及报告对象引用、锁定成绩重跑。隔离服务已退出。干净源码副本的 Go 全量测试、vet 和 migrate 构建通过；正式源码审查、改动工作流的 actionlint 和差异检查通过。
+- `source-contracts` 调用同一黑盒入口，默认以摘要锁定的上游 RustFS 镜像启动临时容器。NOT_RUN：本机 Docker 分支、托管 Actions、项目镜像、真实 Job/Pod、应用组合和浏览器；本机 Linux Docker daemon 不可达。
+
 ## 当前任务池
 
-1. 数据库运行验收：接入隔离空库自动门禁，验证私有化管理账号及验收种子正向链；在实际 Pod 中核对目录探针。不要连接现有数据库。
+1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。
 2. 发布：为中间件、Ingress/webhook 与快照控制器提供真实 digest，为远端 ruleset 补齐前置证据。仅在隔离环境验证实际 Job、配置轮换和滚动。
 3. 契约与状态：核实判题目录、两个提交详情 SDK 候选和检查点 UI 的真实产品路径，继续补齐各域状态/事件及应用和维护 SQL 消费图。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境恢复后分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。

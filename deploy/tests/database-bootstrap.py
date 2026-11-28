@@ -1,0 +1,281 @@
+"""Exercise the real migrate command against disposable PostgreSQL and S3."""
+
+import argparse
+import base64
+import json
+import os
+import secrets
+import select
+import socket
+import subprocess
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.parse import quote
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SCHOOL_ID = "910000000000000001"  # The school deployment must target the acceptance tenant.
+SCHOOL_CODE = "acceptance-chainlab"
+ISOLATION_CODE = "acceptance-isolation"
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def run(*command, env, error=None):
+    result = subprocess.run(command, env=env, capture_output=True, timeout=90,
+                            encoding="utf-8", errors="replace")
+    output = result.stdout.strip()
+    if error is None and result.returncode == 0:
+        return output
+    if error is not None and result.returncode != 0 and error in output + result.stderr:
+        return output
+    raise RuntimeError(f"{command[0]}: unexpected exit {result.returncode}\n{output}\n{result.stderr}")
+
+
+def listen():
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    return listener
+
+
+def unused_port():
+    with listen() as listener:
+        return listener.getsockname()[1]
+
+
+def start_postgres(args, clean, tmp, host_env, password):
+    def pg(tool):
+        return args.pg_bin / (tool + (".exe" if os.name == "nt" else ""))
+
+    data = tmp / "pg"
+    pwfile = tmp / "password"
+    pwfile.write_text(password, encoding="ascii")
+    run(pg("initdb"), "-D", data, "-U", "fixture", "--pwfile", pwfile,
+        "--auth=scram-sha-256", "-E", "UTF8", "--locale=C", env=host_env)
+    pwfile.unlink()
+    key = data / "server.key"
+    run(args.openssl, "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
+        "-subj", "/CN=localhost", "-keyout", key, "-out", data / "server.crt", env=host_env)
+    key.chmod(0o600)
+    port = str(unused_port())
+    def stop():
+        if (data / "postmaster.pid").is_file():
+            run(pg("pg_ctl"), "-D", data, "-m", "fast", "-w", "stop", env=host_env)
+
+    clean.callback(stop)
+    options = f"-h 127.0.0.1 -p {port} -c ssl=on"
+    if os.name != "nt":
+        options += " -c unix_socket_directories="  # Do not create a socket in the host cluster's directory.
+    # On Windows, the detached server can inherit pg_ctl's stdout pipe.
+    with (tmp / "pg_ctl.log").open("wb") as log:
+        result = subprocess.run([pg("pg_ctl"), "-D", data, "-l", tmp / "pg.log", "-o", options, "-w", "start"],
+                                env=host_env, stdout=log, stderr=log, timeout=65)
+    if result.returncode != 0:
+        details = (tmp / "pg.log").read_text(encoding="utf-8", errors="replace")
+        raise RuntimeError(f"PostgreSQL did not start\n{details[-3000:]}")
+    return pg("psql"), port
+
+
+def start_rustfs(args, clean, tmp, host_env, cfg):
+    env = {**host_env, "RUSTFS_ACCESS_KEY": cfg["OBJECT_STORAGE_ACCESS_KEY"],
+           "RUSTFS_SECRET_KEY": cfg["OBJECT_STORAGE_SECRET_KEY"],
+           "RUSTFS_REGION": cfg["OBJECT_STORAGE_REGION"], "RUSTFS_CONSOLE_ENABLE": "false"}
+    if args.rustfs_bin:
+        port = str(unused_port())
+        data = tmp / "s3"
+        data.mkdir()
+        log = clean.enter_context((tmp / "rustfs.log").open("wb"))
+        # Isolate the native binary's working files and bind only to loopback.
+        process = subprocess.Popen([args.rustfs_bin, "server", "--address", f"127.0.0.1:{port}", data],
+                                   env=env, cwd=tmp, stdout=log, stderr=log)
+
+        def stop():
+            process.terminate()
+            process.wait(timeout=15)
+
+        clean.callback(stop)
+    else:
+        docker = ("docker", "--host", "unix:///var/run/docker.sock")
+        dockerfile = ROOT / "images/infra/rustfs/Dockerfile"
+        image, = [line.split()[1] for line in dockerfile.read_text().splitlines() if line.startswith("FROM ")]
+        require("@sha256:" in image, "RustFS upstream image is not pinned by digest")
+        flags = [arg for key in env if key.startswith("RUSTFS_") for arg in ("--env", key)]
+        container = run(*docker, "create", "-p", "127.0.0.1::9000", "--env", "RUSTFS_VOLUMES=/data",
+                        "--env", "RUSTFS_ADDRESS=:9000", *flags, image, env=env)
+        clean.callback(run, *docker, "rm", "--force", "--volumes", container, env=env)
+        run(*docker, "start", container, env=env)
+        port = run(*docker, "port", container, "9000/tcp", env=env).removeprefix("127.0.0.1:")
+        require(port.isdecimal(), "RustFS did not bind to a loopback port")
+    endpoint = f"http://127.0.0.1:{port}"
+    for _ in range(100):
+        if args.rustfs_bin and process.poll() is not None:
+            break
+        health = subprocess.run(["curl", "-qfsS", "--max-time", "1", endpoint + "/health/ready"],
+                                env=host_env, capture_output=True, timeout=3)
+        if health.returncode == 0:
+            return endpoint
+        time.sleep(0.2)
+    if args.rustfs_bin:
+        details = (tmp / "rustfs.log").read_text(encoding="utf-8", errors="replace")
+    else:
+        logs = subprocess.run([*docker, "logs", "--tail", "25", container], env=env, timeout=5,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+        details = logs.stdout
+    raise RuntimeError(f"RustFS did not become ready\n{details[-3000:]}")
+
+
+def verify_database(args, host_env, cfg, psql, mode):
+    cfg = {**cfg, "PG_DATABASE": f"bootstrap_{mode}", "DEPLOY_MODE": mode,
+           "SCHOOL_TENANT_ID": SCHOOL_ID if mode == "school" else ""}
+    for key in ("CODE", "ATTACHMENT", "REPORT", "BACKUP"):
+        cfg[f"OBJECT_STORAGE_BUCKET_{key}"] += f"-{mode}"
+
+    def sql(query, *, database=None, application=False, error=None):
+        username = cfg["PG_USER" if application else "PG_PRIV_USER"]
+        password = cfg["PG_PASSWORD" if application else "PG_PRIV_PASSWORD"]
+        return run(psql, "-XAtw", "-h", cfg["PG_HOST"], "-p", cfg["PG_PORT"], "-U", username,
+                   "-d", database or cfg["PG_DATABASE"], "-v", "ON_ERROR_STOP=1", "-c", query,
+                   env={**host_env, "PGPASSWORD": password, "PGSSLMODE": cfg["PG_SSLMODE"],
+                        "PGCLIENTENCODING": "UTF8"}, error=error)
+
+    def migrate(command, error=None, **overrides):
+        run(args.migrate, command, env={**host_env, **cfg, **overrides}, error=error)
+
+    sql(f"CREATE DATABASE {cfg['PG_DATABASE']}", database="postgres")
+    require(sql("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()") == "t", "PostgreSQL must use TLS")
+    migrate("migrate-and-seed")
+    if mode == "school":
+        require(sql("SELECT id, code, deploy_mode FROM tenant") == f"{SCHOOL_ID}|{SCHOOL_CODE}|2", "school tenant")
+        require(sql("SELECT tenant_id, name, must_change_pwd FROM account") == f"{SCHOOL_ID}|bootstrap|t", "school admin")
+        require(sql("SELECT role FROM account_role ORDER BY role") == "2\n3", "school admin roles")
+        require(sql("SELECT tenant_id FROM tenant_provision_outbox") == SCHOOL_ID, "school provisioning event")
+        require(sql("SELECT tenant_id, action FROM audit_log") == f"{SCHOOL_ID}|tenant.bootstrap", "school bootstrap audit")
+        require(sql("SELECT count(*) FROM platform_admin") == "0", "school mode must not bootstrap a platform admin")
+        snapshot = ("SELECT id, password_hash FROM account WHERE name = 'bootstrap'; "
+                    "SELECT id FROM tenant_provision_outbox; SELECT id FROM audit_log WHERE action = 'tenant.bootstrap'")
+        before = sql(snapshot)
+        migrate("migrate-and-seed", BOOTSTRAP_ADMIN_PASSWORD="New!7" + secrets.token_hex(16))
+        migrate("migrate-and-seed", "初始化学校信息", BOOTSTRAP_SCHOOL_TENANT_CODE="conflicting-school")
+    else:
+        require(sql("SELECT username FROM platform_admin") == "bootstrap", "SaaS platform admin")
+        require(sql("SELECT count(*) FROM tenant") == "0", "SaaS must not bootstrap a school tenant")
+        snapshot = "SELECT id, password_hash FROM platform_admin"
+        before = sql(snapshot)
+        migrate("migrate-and-seed", BOOTSTRAP_PLATFORM_ADMIN_PASSWORD="New!7" + secrets.token_hex(16))
+    require(sql(snapshot) == before, f"{mode}: rerun/conflict changed existing bootstrap state")
+
+    # A listener can detect even a connect attempt without talking to either real dependency.
+    if mode == "school":
+        for field, value, error in (
+            ("APP_ENV", "prod", "seed-acceptance 仅允许 APP_ENV=test"),
+            ("BOOTSTRAP_ADMIN_PASSWORD", "weak", "BOOTSTRAP_ADMIN_PASSWORD 必须配置为符合验收账号密码强度"),
+            ("SCHOOL_TENANT_ID", "7", "SCHOOL_TENANT_ID 必须为验收夹具租户"),
+        ):
+            with listen() as trap:
+                port = str(trap.getsockname()[1])
+                migrate("seed-acceptance", error, **{field: value}, PG_PORT=port,
+                        OBJECT_STORAGE_ENDPOINT=f"http://127.0.0.1:{port}",
+                        PG_STARTUP_TIMEOUT_SECONDS="2", OBJECT_STORAGE_PING_TIMEOUT_SECONDS="2")
+                require(not select.select([trap], [], [], 0)[0], f"{field}: rejected seed accessed a dependency")
+
+    def verify_seed():
+        expected = f"{SCHOOL_CODE}|2" if mode == "school" else f"{SCHOOL_CODE}|1\n{ISOLATION_CODE}|1"
+        require(sql("SELECT code, deploy_mode FROM tenant ORDER BY code") == expected, "acceptance tenant modes")
+        require(sql(f"SET app.tenant_id = '{SCHOOL_ID}'; SELECT count(*) FROM course", application=True)
+                .splitlines()[-1] == "1", "primary tenant course visibility")
+        if mode == "saas":
+            isolation = int(sql(f"SELECT id FROM tenant WHERE code = '{ISOLATION_CODE}'"))
+            require(sql(f"SET app.tenant_id = '{isolation}'; SELECT count(*) FROM course; SELECT count(*) FROM account",
+                        application=True).splitlines()[-2:] == ["0", "2"], "SaaS isolation tenant RLS")
+
+        row = sql(f"""
+SET app.tenant_id = '{SCHOOL_ID}';
+SELECT json_build_array(i.id::text, s.id::text, a.id::text, sh.id::text, r.content_ref)
+  FROM experiment_instance i
+ CROSS JOIN LATERAL jsonb_array_elements(i.sim_session_refs) f(ref)
+  JOIN sim_session s ON s.tenant_id = i.tenant_id AND s.id::text = f.ref->>'session_id'
+    AND jsonb_typeof(f.ref->'session_id') = 'string' AND s.owner_account_id = i.owner_account_id
+  JOIN sim_package p ON p.id = s.package_id AND p.code = f.ref->>'package_code'
+    AND p.version = f.ref->>'version' AND p.author_type = 1 AND p.compute = s.compute
+  JOIN sim_action_log a ON (a.tenant_id, a.session_id) = (s.tenant_id, s.id) AND a.event_type = 'advance'
+  JOIN sim_share sh ON (sh.tenant_id, sh.session_id) = (s.tenant_id, s.id)
+    AND sh.created_by = s.owner_account_id AND sh.code = 'GASMETER26' AND sh.expire_at > now()
+  JOIN experiment_report r ON (r.tenant_id, r.instance_id) = (i.tenant_id, i.id)
+    AND r.student_id = i.owner_account_id
+""", application=True)
+        row = row.removeprefix("SET").strip()
+        require(row.startswith("["), "experiment instance, simulation package/action/share and report must join")
+        *ids, ref = json.loads(row)
+        bucket_prefix = f"s3://{cfg['OBJECT_STORAGE_BUCKET_REPORT']}/"
+        require(ref.startswith(bucket_prefix), "experiment report bucket reference")
+        object_path = quote(ref.removeprefix("s3://"), safe="/")
+        body = run("curl", "-qfsS", "--max-time", "10", "--aws-sigv4", f"aws:amz:{cfg['OBJECT_STORAGE_REGION']}:s3",
+                   "--user", f"{cfg['OBJECT_STORAGE_ACCESS_KEY']}:{cfg['OBJECT_STORAGE_SECRET_KEY']}",
+                   f"{cfg['OBJECT_STORAGE_ENDPOINT']}/{object_path}", env=host_env)
+        require("checks-effects-interactions" in body and body.startswith("# "), "report content at stored reference")
+        return ids, ref, body
+
+    migrate("seed-acceptance")
+    seeded = verify_seed()
+    grades = f"""
+SET app.tenant_id = '{SCHOOL_ID}';
+SELECT grades_locked, grade_lock_revision FROM course;
+SELECT id, auto_total, updated_at FROM course_grade;
+SELECT id, weight, updated_at FROM grade_weight;
+"""
+    before_grades = sql(grades, application=True)
+    rows = before_grades.removeprefix("SET").strip().splitlines()
+    require(len(rows) == 3 and rows[0].startswith("t|") and int(rows[0].split("|")[1]) > 0
+            and "|40.00|" in rows[1] and "|100.00|" in rows[2],
+            "seed must establish the locked course grade and its weight")
+    sql(f"SET app.tenant_id = '{SCHOOL_ID}'; UPDATE course_grade SET auto_total = 99",
+        application=True, error="course grades are locked")
+    migrate("seed-acceptance")
+    require(verify_seed() == seeded, f"{mode}: rerun changed acceptance record IDs or report")
+    require(sql(grades, application=True) == before_grades, f"{mode}: rerun changed lock revision, grades or weights")
+    require(sql(snapshot) == before, f"{mode}: acceptance seed changed bootstrap state")
+    print(f"{mode}: empty database, bootstrap rerun, acceptance relationships and report passed", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("migrate", type=lambda p: Path(p).resolve(strict=True), help="locally built migrate binary")
+    parser.add_argument("--pg-bin", type=Path, required=True, help="directory containing initdb, pg_ctl and psql")
+    parser.add_argument("--openssl", default="openssl", help="OpenSSL executable (default: openssl on PATH)")
+    parser.add_argument("--rustfs-bin", type=lambda p: Path(p).resolve(strict=True),
+                        help="native RustFS binary, otherwise use the pinned upstream image via local Linux Docker")
+    args = parser.parse_args()
+    args.pg_bin = args.pg_bin.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="chaimir-bootstrap-") as temp, ExitStack() as clean:
+        tmp = Path(temp)
+        host_env = {k: v for k, v in os.environ.items() if k.upper() in
+                    {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP"}}
+        host_env.update(HOME=temp, USERPROFILE=temp)
+        config = ROOT / "deploy/config/chaimir.env"
+        cfg = dict(line.split("=", 1) for line in config.read_text(encoding="utf-8-sig").splitlines()
+                   if line.strip() and not line.startswith("#"))
+        for key in ("PG_PRIV_PASSWORD", "PG_PASSWORD", "OBJECT_STORAGE_ACCESS_KEY", "OBJECT_STORAGE_SECRET_KEY",
+                    "SMS_HTTP_TOKEN", "JWT_SIGNING_KEY", "APP_HMAC_KEY", "GRADE_TRANSCRIPT_SIGNING_KEY",
+                    "REDIS_PASSWORD", "NATS_TOKEN"):
+            cfg[key] = secrets.token_hex(16)
+        cfg.update(PG_HOST="127.0.0.1", PG_PRIV_USER="fixture", APP_ENV="test",
+                   BOOTSTRAP_SCHOOL_TENANT_CODE=SCHOOL_CODE, BOOTSTRAP_ADMIN_NAME="bootstrap",
+                   BOOTSTRAP_ADMIN_PHONE="13800000001", BOOTSTRAP_ADMIN_PASSWORD="Sq!7" + secrets.token_hex(16),
+                   BOOTSTRAP_PLATFORM_ADMIN_USERNAME="bootstrap", BOOTSTRAP_PLATFORM_ADMIN_PASSWORD="Sq!7" + secrets.token_hex(16),
+                   SMS_HTTP_ENDPOINT="https://127.0.0.1", SMS_TEMPLATE_LOGIN="fixture",
+                   SMS_TEMPLATE_RESET="fixture", SMS_TEMPLATE_CHANGE_PHONE="fixture",
+                   APP_ENCRYPTION_KEY=base64.b64encode(secrets.token_bytes(32)).decode("ascii"))
+        psql, cfg["PG_PORT"] = start_postgres(args, clean, tmp, host_env, cfg["PG_PRIV_PASSWORD"])
+        cfg["OBJECT_STORAGE_ENDPOINT"] = start_rustfs(args, clean, tmp, host_env, cfg)
+        for mode in ("school", "saas"):
+            verify_database(args, host_env, cfg, psql, mode)
+
+
+if __name__ == "__main__":
+    main()

@@ -43,6 +43,10 @@ jobs:
           python -m pip install --disable-pip-version-check PyYAML==6.0.3
           bash deploy/tests/release.sh
       - run: bash deploy/tests/bootstrap-metadata.sh
+      - name: Run initialization against isolated empty databases
+        run: |
+          go -C backend build -o "$RUNNER_TEMP/migrate" ./cmd/migrate
+          python3 deploy/tests/database-bootstrap.py "$RUNNER_TEMP/migrate" --pg-bin "$(pg_config --bindir)"
 
   backend:
     needs: source-contracts

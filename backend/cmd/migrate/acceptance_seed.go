@@ -157,6 +157,7 @@ var acceptanceIDs = acceptanceSeedIDs{
 	Discussion: 910000000000005044, CourseNotice: 910000000000005045, CourseReview: 910000000000005046, GradeWeight: 910000000000005047, CourseGradeA: 910000000000005048,
 	Experiment: 910000000000006001, ExperimentGroup: 910000000000006011, GroupMemberA: 910000000000006012, GroupMemberB: 910000000000006013,
 	ExperimentInstance: 910000000000006021, CheckpointResult: 910000000000006022, ExperimentReport: 910000000000006023,
+	SimSession: 910000000000007001, SimAction: 910000000000007002, SimShare: 910000000000007004,
 	Contest: 910000000000008001, ContestProblem: 910000000000008002, TeamA: 910000000000008011, TeamAMember: 910000000000008012, SolveSubmission: 910000000000008021,
 	LadderRank: 910000000000008031, ResultSnapshot: 910000000000008032, VulnSource: 910000000000008041, VulnProblem: 910000000000008042,
 	SystemAnnouncement: 910000000000010001, NotificationA: 910000000000010011, PreferenceA: 910000000000010012, AnnouncementReadA: 910000000000010013,
@@ -214,14 +215,6 @@ func seedAcceptance(ctx context.Context, cfg *config.Config) error {
 	tenantDeployMode := identity.DeployModeSaaS
 	if cfg.Deploy.IsSchool() {
 		tenantDeployMode = identity.DeployModeSchool
-		// 私有化形态下「唯一那所学校」由 SCHOOL_TENANT_ID 指定,运行期的免鉴权品牌读取口
-		// (GET /tenant/brand)就按它取租户。夹具租户 id 是固定常量,两者不一致时
-		// 种子会造出一个运行期永远读不到的租户 —— 登录页没有校徽却查不出原因,
-		// 故在这里直接失败,不把配置矛盾留到运行期。
-		if cfg.Deploy.SchoolTenantID != acceptanceIDs.TenantID {
-			return fmt.Errorf("DEPLOY_MODE=school 时 SCHOOL_TENANT_ID 必须为验收夹具租户 %d,当前=%d",
-				acceptanceIDs.TenantID, cfg.Deploy.SchoolTenantID)
-		}
 	}
 	if err := seedAcceptanceTenant(ctx, database, includeIsolationTenant, tenantDeployMode); err != nil {
 		return err
@@ -1047,13 +1040,17 @@ func acceptanceBattleReplayArchive(artifactAHash, artifactBHash string) map[stri
 	}
 }
 
-// ensureAcceptanceSeedAllowed 防止验收夹具被误写入生产库。
+// ensureAcceptanceSeedAllowed 在访问依赖前拒绝不适用的环境和租户配置。
 func ensureAcceptanceSeedAllowed(cfg *config.Config) error {
 	if !config.IsAcceptanceEnvironment(cfg.Server.AppEnv) {
 		return fmt.Errorf("seed-acceptance 仅允许 APP_ENV=test,当前 APP_ENV=%s", cfg.Server.AppEnv)
 	}
 	if err := identity.ValidatePassword(cfg.Bootstrap.AdminPassword); err != nil {
 		return fmt.Errorf("BOOTSTRAP_ADMIN_PASSWORD 必须配置为符合验收账号密码强度的初始密码: %w", err)
+	}
+	if cfg.Deploy.IsSchool() && cfg.Deploy.SchoolTenantID != acceptanceIDs.TenantID {
+		return fmt.Errorf("DEPLOY_MODE=school 时 SCHOOL_TENANT_ID 必须为验收夹具租户 %d,当前=%d",
+			acceptanceIDs.TenantID, cfg.Deploy.SchoolTenantID)
 	}
 	return nil
 }
