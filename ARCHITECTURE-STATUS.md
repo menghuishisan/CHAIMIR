@@ -478,3 +478,9 @@
 - `sim/package-runner` 的真实输入已加入 `.github/workflows/images.yml` 路径触发，前端服务流水线继续负责 Web 镜像。新增审计检查 pnpm 版本来源、Web 构建入口和仿真镜像触发契约。
 - PASS（2026-11-30）：隔离复制的 sim-sdk 构建上下文执行 `pnpm install --offline --frozen-lockfile --filter @chaimir/sim-sdk` 与 `build:container`；前端 `pnpm run build --cache-dir=.turbo`；工程审计、bundle 边界审计、镜像 manifest/Dockerfile 元数据校验及差异检查。未执行 Docker build、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。
 - Web 强制重建的五项任务均成功。Vite 仍报告超过 550 kB 的块，包含 Monaco 编辑器与语言 Worker；零警告门槛待核对。通用镜像流水线沿用整批矩阵，SDK 单独变化同样会调度整批。GitHub 托管作业待验证。
+
+## 身份服务平台姓名与审计读取入口
+
+- `identity.PlatformAccountNames` 与 `identity.QueryAuditLogs` 的已认证账号初始判定统一使用 `tenant.RequireAuthenticatedAccount`，删除两处同义的 `tenant.FromContext` 判定。平台姓名解析继续拒绝系统身份和非平台身份，审计查询继续由服务自身决定全平台、单租户和跨租户错误，未改变事务选择、分页或数据范围。
+- 真实消费者为仿真审核提交者姓名聚合和管理审计服务，接口、仓储查询和权限调用方无需改动。复审确认 `HasRole`、租户读取和其他身份方法仍有不同所有权或错误语义，未机械合并。
+- PASS（2026-11-30）：identity、admin、sim 定向测试与 vet，工程审计和差异检查。未执行后端全库测试、Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。

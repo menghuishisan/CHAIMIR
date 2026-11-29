@@ -71,9 +71,9 @@ func (s *Service) BatchGetAccounts(ctx context.Context, tenantID int64, accountI
 
 // PlatformAccountNames 为已认证的平台管理员解析跨校审核提交者姓名。
 func (s *Service) PlatformAccountNames(ctx context.Context, accountIDs []int64) (map[int64]string, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.AccountID <= 0 {
-		return nil, apperr.ErrUnauthorized
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if !id.IsPlatform || id.IsSystem {
 		return nil, apperr.ErrForbidden
@@ -82,7 +82,7 @@ func (s *Service) PlatformAccountNames(ctx context.Context, accountIDs []int64) 
 		return map[int64]string{}, nil
 	}
 	var names map[int64]string
-	err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
+	err = s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var err error
 		names, err = tx.PlatformAccountNames(ctx, accountIDs)
 		return err
@@ -236,9 +236,9 @@ func (s *Service) TenantStats(ctx context.Context, tenantID int64) (contracts.Id
 
 // QueryAuditLogs 按权限范围查询共享审计日志。
 func (s *Service) QueryAuditLogs(ctx context.Context, query contracts.AuditQuery) (contracts.AuditQueryResult, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.AccountID <= 0 {
-		return contracts.AuditQueryResult{}, apperr.ErrUnauthorized
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	if err != nil {
+		return contracts.AuditQueryResult{}, err
 	}
 	if query.TenantID < 0 || (!id.IsPlatform && (query.TenantID <= 0 || query.TenantID != id.TenantID)) {
 		return contracts.AuditQueryResult{}, apperr.ErrCrossTenant
@@ -258,7 +258,6 @@ func (s *Service) QueryAuditLogs(ctx context.Context, query contracts.AuditQuery
 		facetRows, err = tx.QueryAuditActionFacets(ctx, filter)
 		return err
 	}
-	var err error
 	if allTenants {
 		err = s.store.PlatformTx(ctx, read)
 	} else {
