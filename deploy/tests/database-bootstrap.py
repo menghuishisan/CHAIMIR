@@ -34,7 +34,8 @@ def run(*command, env, error=None):
         return output
     if error is not None and result.returncode != 0 and error in output + result.stderr:
         return output
-    raise RuntimeError(f"{command[0]}: unexpected exit {result.returncode}\n{output}\n{result.stderr}")
+    expected = "expected success" if error is None else f"expected failure containing {error!r}"
+    raise RuntimeError(f"{command[0]}: {expected}, got exit {result.returncode}\n{output}\n{result.stderr}")
 
 
 def listen():
@@ -222,11 +223,24 @@ def verify_database(args, host_env, cfg, psql, mode):
                   "SELECT count(*) >= 0 FROM judge_event_outbox")
     require(allowed.splitlines()[-4:] == ["chaimir_maintenance_judge|t", "t", "t", "t"],
             f"{mode}: M3 maintenance must retain catalog, queue, outbox and audit access")
-    for table in ("judge_result", "submission_fingerprint"):
-        sql(judge_role + f"SELECT 1 FROM {table} LIMIT 1", error=f"permission denied for table {table}")
-        rights = sql(judge_role + f"SELECT has_any_column_privilege('{table}', 'SELECT,INSERT,UPDATE,REFERENCES'), "
-                     f"has_table_privilege('{table}', 'DELETE,TRUNCATE,TRIGGER')")
-        require(rights.splitlines()[-1] == "f|f", f"{mode}: M3 maintenance has privileges on tenant-only {table}")
+    experiment_role = "SET LOCAL ROLE chaimir_maintenance_experiment; "
+    allowed = sql(experiment_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
+                  "WITH claimed AS (UPDATE experiment_instance SET last_active_at = now() WHERE false RETURNING id) "
+                  "SELECT count(*) FROM claimed; "
+                  "WITH claimed AS (UPDATE experiment_event_outbox SET status = 2 WHERE false RETURNING id) "
+                  "SELECT count(*) FROM claimed")
+    require(allowed.splitlines()[-3:] == ["chaimir_maintenance_experiment|f", "0", "0"],
+            f"{mode}: M7 maintenance must only retain instance and outbox access, without audit inserts")
+    for module, tables in (
+        ("judge", ("judge_result", "submission_fingerprint")),
+        ("experiment", ("experiment", "experiment_group", "group_member", "checkpoint_result", "experiment_report")),
+    ):
+        role_sql = f"SET LOCAL ROLE chaimir_maintenance_{module}; "
+        for table in tables:
+            sql(role_sql + f"SELECT 1 FROM {table} LIMIT 1", error=f"permission denied for table {table}")
+            rights = sql(role_sql + f"SELECT has_any_column_privilege('{table}', 'SELECT,INSERT,UPDATE,REFERENCES'), "
+                         f"has_table_privilege('{table}', 'DELETE,TRUNCATE,TRIGGER')")
+            require(rights.splitlines()[-1] == "f|f", f"{mode}: {module} maintenance has privileges on tenant-only {table}")
 
     # A listener can detect even a connect attempt without talking to either real dependency.
     if mode == "school":

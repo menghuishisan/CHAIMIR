@@ -30,8 +30,7 @@ var maintenancePolicies = []MaintenancePolicy{
 		"course_review", "grade_weight", "course_grade", "course_grade_export_request", "teaching_grade_event_outbox", "course_experiment_source", "course_experiment_score",
 	}},
 	{Module: "experiment", Role: "chaimir_maintenance_experiment", Tables: []string{
-		"experiment", "experiment_group", "group_member", "experiment_instance", "checkpoint_result",
-		"experiment_report", "experiment_event_outbox",
+		"experiment_instance", "experiment_event_outbox",
 	}},
 	{Module: "contest", Role: "chaimir_maintenance_contest", WritesAudit: true, Tables: []string{
 		"contest", "contest_problem", "team", "team_member", "solve_submission", "battle_entry", "battle_match",
