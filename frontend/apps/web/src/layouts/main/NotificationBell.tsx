@@ -20,11 +20,12 @@ import {
   toast,
 } from '@chaimir/ui'
 import { api } from '../../app/api'
+import { ResourceError } from '../../components/ResourceState'
 import { useNotificationInbox } from '../../features/notify/NotificationInboxProvider'
 import { useAsyncResource } from '../../hooks'
 import { formatDateTime, formatRelativeOccurrence } from '../../utils/formatters'
 import { safeInternalNavigation } from '../../utils/safeNavigation'
-import { userFacingErrorMessage } from '../../utils/userFacingError'
+import { RESOURCE_LOAD_FAILED_MESSAGE, userFacingErrorMessage } from '../../utils/userFacingError'
 
 /** 弹出层里的消息条数:这里是「最近」摘要,全量在通知收件箱 */
 const RECENT_SIZE = 5
@@ -147,15 +148,12 @@ function NotificationPanel({ allPath, unreadCount, onClose }: NotificationPanelP
         ) : null}
 
         {recent.status === 'error' ? (
-          <div className="flex flex-col items-center gap-3 px-4 py-8 text-center">
-            <p className="text-sm text-ink-sub">暂时无法获取通知,请稍后重试。</p>
-            {recent.error?.traceId ? (
-              <p className="font-mono text-xs text-ink-sub">如需帮助,请提供编号 {recent.error.traceId}</p>
-            ) : null}
-            <Button variant="outline" size="sm" onClick={reload}>
-              重新加载
-            </Button>
-          </div>
+          <ResourceError
+            message={recent.error?.message ?? RESOURCE_LOAD_FAILED_MESSAGE}
+            traceId={recent.error?.traceId}
+            onRetry={reload}
+            surface="popover"
+          />
         ) : null}
 
         {recent.data?.length === 0 ? (

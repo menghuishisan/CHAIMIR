@@ -833,7 +833,7 @@ function LadderSection({ resource, pending }: LadderSectionProps) {
           <p role="status" className="text-xs text-on-dark-sub">正在读取榜单…</p>
         ) : resource.status === 'error' ? (
           <ResourceError
-            onDark
+            surface="immersive"
             message={resource.error?.message ?? '榜单暂时读不到，请重新加载。'}
             traceId={resource.error?.traceId}
             onRetry={resource.reload}

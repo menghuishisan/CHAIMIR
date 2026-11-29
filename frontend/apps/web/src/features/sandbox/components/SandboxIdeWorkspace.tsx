@@ -10,7 +10,7 @@ import { Button, ChainProgress, Tabs, TabsContent, TabsList, TabsTrigger } from 
 import { api } from '../../../app/api'
 import { useTicketedWebSocket } from '../../../hooks/useTicketedWebSocket'
 import { sandboxPhaseLabel } from '../../../utils/labels/sandbox'
-import { userFacingErrorMessage } from '../../../utils/userFacingError'
+import { traceHintText, userFacingErrorMessage } from '../../../utils/userFacingError'
 import { SANDBOX_PHASES, SANDBOX_STATUSES } from '../options'
 import { isSandboxReadyForOperation } from '../rules'
 import { asRecord } from '../dynamicSpec'
@@ -190,7 +190,7 @@ function SandboxIdeWorkspaceSession({
         </p>
         {matchingProgress?.trace_id ? (
           <p className="font-mono text-xs text-on-dark-faint">
-            如需帮助,请提供编号 {matchingProgress.trace_id}
+            {traceHintText(matchingProgress.trace_id)}
           </p>
         ) : null}
         {onRebuild ? (

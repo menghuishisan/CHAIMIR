@@ -28,7 +28,7 @@ import {
   vulnPrevalidateStatusLabel,
   vulnRuntimeModeLabel,
 } from '../../../../utils/labels/contest'
-import { userFacingErrorMessage } from '../../../../utils/userFacingError'
+import { traceHintText, userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { vulnPrevalidateStatusTone } from '../../statusPresentation'
 import { readString } from '../../jsonReaders'
 
@@ -137,7 +137,7 @@ export function VulnPrevalidateModal({ problem, onClose, onDone }: VulnPrevalida
                 <Callout tone="danger" title="验证过程没有跑完">
                   <p>{detailError}</p>
                   {detailTraceId ? (
-                    <p className="mt-1 text-xs">如需帮助,请提供编号 {detailTraceId}</p>
+                    <p className="mt-1 text-xs">{traceHintText(detailTraceId)}</p>
                   ) : null}
                 </Callout>
               ) : null}

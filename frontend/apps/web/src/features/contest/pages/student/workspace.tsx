@@ -440,8 +440,7 @@ function ContestWorkbenchSession({
               />
             ) : ownRecord.status === 'error' ? (
               <span className="text-xs text-on-dark-danger">
-                个人解题进度暂时读不到
-                {ownRecord.error?.traceId ? ` · 报障编号 ${ownRecord.error.traceId}` : ''}
+                {userFacingErrorMessage(ownRecord.error, '个人解题进度暂时读不到')}
               </span>
             ) : undefined
           }
@@ -921,7 +920,7 @@ function BattlePanel({
           <p className="text-xs text-on-dark-sub">正在读取参战历史...</p>
         ) : entryStatus === 'error' ? (
           <ResourceError
-            onDark
+            surface="immersive"
             message={entryError ?? '参战历史暂时读不到,请稍后重试。'}
             traceId={entryTraceId}
             onRetry={onEntryRetry}
@@ -996,7 +995,7 @@ function LadderPanel({ resource, mode, live, feedError, onReconnect, frozen }: L
       </div>
       {resource.status === 'error' ? (
         <ResourceError
-          onDark
+          surface="immersive"
           message={resource.error?.message ?? '榜单暂时无法读取，请重试。'}
           traceId={resource.error?.traceId}
           onRetry={resource.reload}

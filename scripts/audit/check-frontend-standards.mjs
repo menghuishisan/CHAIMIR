@@ -8,6 +8,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+const supportHintOwner = path.join(ROOT, 'frontend/apps/web/src/utils/userFacingError.ts')
 const roots = [
   path.join(ROOT, 'frontend/apps/web/src'),
   path.join(ROOT, 'frontend/packages/ui/src'),
@@ -153,9 +154,13 @@ for (const root of roots) {
     if (file.endsWith(`${path.sep}tokens${path.sep}theme.css`)) continue
     const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/)
     checkLabelsResponsibility(file, lines)
+    const checkSupportHint = file !== supportHintOwner && !/\.test\.[jt]sx?$/.test(file)
     lines.forEach((line, index) => {
       const lineNumber = index + 1
       checkColorVariableReferences(file, line, lineNumber)
+      if (checkSupportHint && /如需帮助\s*[,，]\s*请提供编号/.test(line)) {
+        addViolation(file, lineNumber, '编号提示统一由 Web 的 traceHintText 生成（§6.7）', line)
+      }
       // 规范 §1.2 explicitly permits the auth surface's documented halo; all other radial/conic gradients remain forbidden.
       const isDocumentedAuthHalo = file.endsWith(`${path.sep}tokens${path.sep}base.css`) && lines.slice(Math.max(0, index - 6), index + 1).some((contextLine) => contextLine.includes('.auth-intro-glow'))
       if (!isDocumentedAuthHalo && /radial-gradient|conic-gradient|\bbg-(?:radial|conic)\b/i.test(line)) addViolation(file, lineNumber, '禁止径向/锥形渐变', line)
@@ -311,6 +316,6 @@ if (violations.length > 0) {
   process.exitCode = 1
 } else {
   console.log(
-    '前端规范检查通过:未发现禁用样式、错误颜色令牌或 labels 目录职责越界。',
+    '前端规范检查通过:未发现禁用样式、错误颜色令牌、重复报障提示或 labels 目录职责越界。',
   )
 }

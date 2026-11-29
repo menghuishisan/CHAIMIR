@@ -46,7 +46,7 @@ import {
   contentTypeLabel,
   contentVisibilityLabel,
 } from '../../../../utils/labels/content'
-import { userFacingErrorMessage } from '../../../../utils/userFacingError'
+import { traceHintText, userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { ContentAttachmentsField } from '../../components/ContentAttachmentsField'
 
 /** 正文各字段在 body 里的键,与 M5 架构设计 §2.2 的类型化内容体对应。 */
@@ -142,7 +142,7 @@ export function ContentItemFormModal({
           <DrawerBody>
             {snapshot.error?.traceId ? (
               <p className="font-mono text-xs text-ink-sub">
-                如需帮助,请提供编号 {snapshot.error.traceId}
+                {traceHintText(snapshot.error.traceId)}
               </p>
             ) : null}
           </DrawerBody>

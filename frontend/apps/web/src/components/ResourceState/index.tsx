@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
-import type { LucideIcon } from 'lucide-react'
-import { Button, Empty, Skeleton } from '@chaimir/ui'
+import { RefreshCw, type LucideIcon } from 'lucide-react'
+import { Button, Empty, Skeleton, cn } from '@chaimir/ui'
 import type { AsyncResourceState } from '../../hooks/useAsyncResource'
 import { RESOURCE_LOAD_FAILED_MESSAGE, traceHintText } from '../../utils/userFacingError'
 
@@ -71,29 +71,41 @@ export function ResourceState<T>({
   return <>{resource.data === null ? null : children(resource.data)}</>
 }
 
+const ERROR_SURFACE = {
+  page: { layout: 'gap-3 px-6 py-12', message: 'text-base text-ink' },
+  popover: { layout: 'gap-3 px-4 py-8', message: 'text-sm text-ink-sub' },
+  immersive: { layout: 'gap-2 py-3', message: 'text-sm text-on-dark' },
+}
+
 export interface ResourceErrorProps {
   /** 用户向失败文案 */
   message: string
   /** 后端签发的报障编号;不存在时不显示编号 */
   traceId?: string
   onRetry: () => void
-  /** 沉浸态侧栏使用深色文字和紧凑间距。 */
-  onDark?: boolean
+  surface?: keyof typeof ERROR_SURFACE
 }
 
 /** ResourceError 展示读取失败原因、服务端报障编号和重试入口。 */
-export function ResourceError({ message, traceId, onRetry, onDark = false }: ResourceErrorProps) {
+export function ResourceError({ message, traceId, onRetry, surface = 'page' }: ResourceErrorProps) {
+  const onDark = surface === 'immersive'
+  const style = ERROR_SURFACE[surface]
   return (
     <div
       role="alert"
       aria-live="assertive"
-      className={onDark ? 'flex flex-col items-center gap-2 py-3 text-center' : 'flex flex-col items-center gap-3 px-6 py-12 text-center'}
+      className={cn('flex flex-col items-center text-center', style.layout)}
     >
-      <p className={onDark ? 'text-sm text-on-dark' : 'text-base text-ink'}>{message}</p>
+      <p className={cn('max-w-full break-words', style.message)}>{message}</p>
       {traceId ? (
         <p className={'break-all font-mono text-xs ' + (onDark ? 'text-on-dark-sub' : 'text-ink-sub')}>{traceHintText(traceId)}</p>
       ) : null}
-      <Button variant={onDark ? 'on-dark' : 'outline'} onClick={onRetry}>
+      <Button
+        variant={onDark ? 'on-dark' : 'outline'}
+        size={surface === 'popover' ? 'sm' : undefined}
+        leftIcon={RefreshCw}
+        onClick={onRetry}
+      >
         重新加载
       </Button>
     </div>

@@ -18,11 +18,13 @@ import {
   StatusIndicator,
 } from '@chaimir/ui'
 import { api } from '../../app/api'
+import { ResourceError } from '../../components/ResourceState'
 import { useTaskArtifactDownload } from '../../features/transfer/useTaskArtifactDownload'
 import { useAsyncResource } from '../../hooks'
 import { formatDateTime, formatRelativeOccurrence } from '../../utils/formatters'
 import { transferTaskStatusLabel, transferTaskSubjectLabel } from '../../utils/labels/transfer'
 import { TRANSFER_ACTIVE_STATUSES, transferTaskStatusTone } from '../../utils/transfer'
+import { RESOURCE_LOAD_FAILED_MESSAGE } from '../../utils/userFacingError'
 
 /** 弹出层里的任务条数:这里是「最近」摘要,全量在任务与下载页 */
 const RECENT_SIZE = 5
@@ -90,15 +92,12 @@ export function TaskCenterButton({ tasksPath }: TaskCenterButtonProps) {
             ) : null}
 
             {tasks.status === 'error' ? (
-              <div className="flex flex-col items-center gap-3 px-4 py-8 text-center">
-                <p className="text-sm text-ink-sub">暂时无法获取任务进度,请稍后重试。</p>
-                {tasks.error?.traceId ? (
-                  <p className="font-mono text-xs text-ink-sub">如需帮助,请提供编号 {tasks.error.traceId}</p>
-                ) : null}
-                <Button variant="outline" size="sm" onClick={reload}>
-                  重新加载
-                </Button>
-              </div>
+              <ResourceError
+                message={tasks.error?.message ?? RESOURCE_LOAD_FAILED_MESSAGE}
+                traceId={tasks.error?.traceId}
+                onRetry={reload}
+                surface="popover"
+              />
             ) : null}
 
             {tasks.status === 'empty' ? (
