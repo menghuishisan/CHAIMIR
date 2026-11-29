@@ -24,8 +24,6 @@ sql:
     gen:
       go:
         <<: *go_options
-        # The repository's row converters use JudgeTask and SubmissionFingerprint.
-        omit_unused_structs: false
         out: ../internal/modules/judge/internal/sqlcgen
   - <<: *postgresql
     queries: queries/sim.sql

@@ -4,7 +4,6 @@ package judge
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"strings"
 	"time"
 
@@ -230,7 +229,7 @@ func (s *txStore) CreateJudgeTask(ctx context.Context, task JudgeTask) (JudgeTas
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromCreateRow(row)
+	return taskFromRow(sqlcgen.JudgeTask(row))
 }
 
 // GetJudgeTask 查询任务。
@@ -239,7 +238,7 @@ func (s *txStore) GetJudgeTask(ctx context.Context, tenantID, taskID int64) (Jud
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromDatabaseRow(row)
+	return taskFromRow(row)
 }
 
 // GetJudgeTaskBySourceRef 按来源和题目读取已存在任务,允许实验实例下多个检查点各自幂等。
@@ -248,7 +247,7 @@ func (s *txStore) GetJudgeTaskBySourceRef(ctx context.Context, tenantID int64, s
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromDatabaseRow(row)
+	return taskFromRow(row)
 }
 
 // GetJudgeTaskInfo 查询任务及其结果。
@@ -317,7 +316,7 @@ func (s *txStore) CancelQueuedJudgeTask(ctx context.Context, tenantID, taskID in
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromDatabaseRow(row)
+	return taskFromRow(row)
 }
 
 // ResetJudgeTaskForRejudge 重置任务进入重判队列。
@@ -330,7 +329,7 @@ func (s *txStore) ResetJudgeTaskForRejudge(ctx context.Context, tenantID, taskID
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromDatabaseRow(row)
+	return taskFromRow(row)
 }
 
 // DequeueJudgeTasks 跨租户领取队列任务。
@@ -368,7 +367,7 @@ func (s *txStore) CompleteJudgeTask(ctx context.Context, tenantID, taskID int64,
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromDatabaseRow(row)
+	return taskFromRow(row)
 }
 
 // RetryJudgeTask 标记任务重试入队。
@@ -377,7 +376,7 @@ func (s *txStore) RetryJudgeTask(ctx context.Context, tenantID, taskID int64, re
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromDatabaseRow(row)
+	return taskFromRow(row)
 }
 
 // FailJudgeTask 标记任务失败终态。
@@ -386,7 +385,7 @@ func (s *txStore) FailJudgeTask(ctx context.Context, tenantID, taskID int64, rea
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromDatabaseRow(row)
+	return taskFromRow(row)
 }
 
 // CompleteManualJudgeTask 由人工评分路径在无 worker 租约时完成任务。
@@ -395,7 +394,7 @@ func (s *txStore) CompleteManualJudgeTask(ctx context.Context, tenantID, taskID 
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromDatabaseRow(row)
+	return taskFromRow(row)
 }
 
 // UpsertJudgeResult 保存判题结果。
@@ -516,7 +515,7 @@ func (s *txStore) CreateFingerprint(ctx context.Context, fp SubmissionFingerprin
 	if err != nil {
 		return SubmissionFingerprint{}, err
 	}
-	return fingerprintFromDatabaseRow(row)
+	return fingerprintFromRow(row)
 }
 
 // FindExactFingerprints 查询完全相同提交。
@@ -535,38 +534,4 @@ func (s *txStore) ListFingerprintsForProblem(ctx context.Context, tenantID int64
 		return nil, err
 	}
 	return fingerprintsFromRows(rows)
-}
-
-// tasksFromRows 批量转换任务行。
-func tasksFromRows(rows any) ([]JudgeTask, error) {
-	v := reflect.ValueOf(rows)
-	if v.Kind() != reflect.Slice {
-		return nil, fmt.Errorf("judge task rows must be slice, got %s", v.Kind())
-	}
-	out := make([]JudgeTask, 0, v.Len())
-	for i := 0; i < v.Len(); i++ {
-		item, err := taskFromDatabaseRow(v.Index(i).Interface())
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, nil
-}
-
-// fingerprintsFromRows 批量转换指纹行。
-func fingerprintsFromRows(rows any) ([]SubmissionFingerprint, error) {
-	v := reflect.ValueOf(rows)
-	if v.Kind() != reflect.Slice {
-		return nil, fmt.Errorf("submission fingerprint rows must be slice, got %s", v.Kind())
-	}
-	out := make([]SubmissionFingerprint, 0, v.Len())
-	for i := 0; i < v.Len(); i++ {
-		item, err := fingerprintFromDatabaseRow(v.Index(i).Interface())
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, nil
 }
