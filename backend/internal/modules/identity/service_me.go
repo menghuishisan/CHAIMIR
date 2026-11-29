@@ -17,9 +17,9 @@ import (
 
 // GetMe 读取当前登录账号信息,手机号只返回脱敏展示。
 func (s *Service) GetMe(ctx context.Context) (MeResponse, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok {
-		return MeResponse{}, apperr.ErrUnauthorized
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	if err != nil {
+		return MeResponse{}, err
 	}
 	if id.IsPlatform {
 		return s.getPlatformMe(ctx, id.AccountID)
@@ -53,9 +53,9 @@ func (s *Service) GetMe(ctx context.Context) (MeResponse, error) {
 
 // ChangeMyPassword 校验旧密码后更新为新密码,保留当前会话并吊销其他设备会话。
 func (s *Service) ChangeMyPassword(ctx context.Context, currentSessionID int64, req ChangePasswordRequest) error {
-	id, ok := tenant.FromContext(ctx)
-	if !ok {
-		return apperr.ErrUnauthorized
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	if err != nil {
+		return err
 	}
 	if currentSessionID <= 0 {
 		return apperr.ErrIdentitySessionContextMissing
@@ -164,9 +164,9 @@ func (s *Service) ChangeMyPhone(ctx context.Context, req ChangePhoneRequest) err
 // ListMySessions 读取当前账号的服务端 Refresh 会话,不返回任何令牌明文或哈希;
 // currentSessionID 来自本次请求的访问令牌,据此标出「这台设备」。
 func (s *Service) ListMySessions(ctx context.Context, currentSessionID int64) ([]SessionDTO, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok {
-		return nil, apperr.ErrUnauthorized
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if id.IsPlatform {
 		return s.listPlatformSessions(ctx, id.AccountID, currentSessionID)

@@ -460,9 +460,9 @@ func requireTenantRole(ctx context.Context, s *Service, role string) (tenant.Ide
 
 // requireTenantAnyRole 校验当前租户账号至少具备一个允许角色。
 func requireTenantAnyRole(ctx context.Context, s *Service, roles ...string) (tenant.Identity, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.IsPlatform || id.TenantID <= 0 || id.AccountID <= 0 {
-		return tenant.Identity{}, apperr.ErrUnauthorized
+	id, err := tenant.RequireTenantUser(ctx)
+	if err != nil {
+		return tenant.Identity{}, err
 	}
 	for _, role := range roles {
 		has, err := s.HasRole(ctx, id.AccountID, role)

@@ -458,3 +458,10 @@
 - 管理后台的综合身份、平台专用入口、学校管理员入口和审计分页主体解析统一使用 `tenant.RequireAuthenticatedAccount` 读取已认证账号。平台与学校管理员的权限判定仍由管理模块执行，审计分页仍按当前身份限制主体姓名解析范围。
 - 删除管理模块对 `tenant.FromContext` 的直接读取。缺失账号的 `currentAdminIdentity` 与 `requirePlatform` 继续返回 `ErrUnauthorized`，学校管理员守卫继续返回 `ErrForbidden`。
 - PASS（2026-11-30）：`admin` 定向 `go test`、`go vet`、工程审计、`git diff --check`。未执行 Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。
+
+## 身份模块普通账号入口收口
+
+- 个人中心的 `GetMe`、修改本人密码和本人会话列表统一使用 `tenant.RequireAuthenticatedAccount`，保留平台账号与租户账号共用这些入口的语义。平台路径继续进入平台事务，租户路径继续进入租户事务，改密的当前会话校验、其他会话吊销和审计顺序未改变。
+- 身份模块组织查看入口的 `requireTenantAnyRole` 改用 `tenant.RequireTenantUser`，同步覆盖院系、专业、班级和班级学生列表的真实消费者。平台身份、缺少租户范围或无效账号仍在进入角色检查前被拒绝，角色不足继续返回 `ErrForbidden`。
+- 删除本批涉及的四处重复账号/租户上下文有效性判断，没有新增兼容入口或双轨实现。`requireTenantSession` 仍保留，因为手机号变更需要对平台身份返回 `ErrForbidden` 的专有错误契约。
+- PASS（2026-11-30）：`go test ./internal/modules/identity -count=1`、`go vet ./internal/modules/identity`、`node scripts/audit/index.mjs`、`git diff --check`。未执行 Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。
