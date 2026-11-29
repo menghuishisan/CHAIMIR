@@ -9,7 +9,6 @@ export interface TicketedSocketState {
   status: SocketStatus
   /** 用户向失败文案;技术原因进控制台,不上界面 */
   error?: string
-  closeCode?: number
   /** 向当前连接发送文本或原始字节；未开放时不排队，返回 false。 */
   send: (data: string | ArrayBuffer) => boolean
   /** 重新换票并建连 */
@@ -27,26 +26,27 @@ export interface TicketedSocketOptions {
   onBinaryMessage?: (data: Uint8Array) => void
   /** 连接就绪 */
   onOpen?: () => void
+  /** 当前尝试已结束：原生关闭码；换票或构造失败时无关闭码。主动释放不回调。 */
+  onEnd?: (code?: number) => void
 }
 
 /** 使用绑定到目标路径的短时票据建连。重连时重新签发，卸载时关闭。 */
 export function useTicketedWebSocket(options: TicketedSocketOptions): TicketedSocketState {
-  const { url, scope, onMessage, onBinaryMessage, onOpen } = options
+  const { url, scope, onMessage, onBinaryMessage, onOpen, onEnd } = options
   const [attempt, setAttempt] = useState(0)
   const connection = useMemo(() => ({ url, scope, attempt }), [url, scope, attempt])
   const [state, setState] = useState<{
     connection: typeof connection
     status: SocketStatus
     error?: string
-    closeCode?: number
   }>()
   const transport = useRef<ReturnType<typeof startTicketedWebSocket> | undefined>(undefined)
 
   // 回调更新不应重连，也不应让连接读到尚未提交的渲染。
-  const handlersRef = useRef({ onMessage, onBinaryMessage, onOpen })
+  const handlersRef = useRef({ onMessage, onBinaryMessage, onOpen, onEnd })
   useLayoutEffect(() => {
-    handlersRef.current = { onMessage, onBinaryMessage, onOpen }
-  }, [onMessage, onBinaryMessage, onOpen])
+    handlersRef.current = { onMessage, onBinaryMessage, onOpen, onEnd }
+  }, [onMessage, onBinaryMessage, onOpen, onEnd])
 
   // 提交新资源时先释放旧连接，不能等到本次提交后的被动清理。
   useLayoutEffect(() => {
@@ -69,9 +69,10 @@ export function useTicketedWebSocket(options: TicketedSocketOptions): TicketedSo
           case 'closed':
             setState((previous) =>
               previous?.connection === connection && previous.status === 'error'
-                ? { ...previous, closeCode: event.code }
-                : { connection, status: 'closed', closeCode: event.code }
+                ? previous
+                : { connection, status: 'closed' }
             )
+            handlersRef.current.onEnd?.(event.code)
             break
           case 'connect-failed':
             console.error('[ws] 建立连接失败', errorDiagnostics(event.cause))
@@ -80,6 +81,7 @@ export function useTicketedWebSocket(options: TicketedSocketOptions): TicketedSo
               status: 'error',
               error: userFacingErrorMessage(event.cause, '实时连接未能建立，请稍后重试。'),
             })
+            handlersRef.current.onEnd?.()
             break
         }
       },
@@ -105,7 +107,6 @@ export function useTicketedWebSocket(options: TicketedSocketOptions): TicketedSo
     () => ({
       status: url ? (current?.status ?? 'connecting') : 'idle',
       error: url ? current?.error : undefined,
-      closeCode: url ? current?.closeCode : undefined,
       send,
       reconnect,
     }),
