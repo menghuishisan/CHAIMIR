@@ -240,6 +240,29 @@ ROLLBACK;
     require((SCHOOL_ID if mode == "school" else "-") in provision.splitlines(),
             f"{mode}: identity maintenance must be able to lock and update the provisioning outbox")
 
+    sandbox_role = "SET LOCAL ROLE chaimir_maintenance_sandbox; "
+    for table, operations in (
+        ("runtime", "t|t|t|f"), ("tool", "t|t|t|f"), ("sandbox_composition", "t|t|t|f"),
+        ("runtime_image", "t|t|t|t"), ("sandbox_composition_prepull", "t|t|t|t"),
+        ("sandbox", "t|f|t|f"), ("sandbox_recycle_outbox", "t|f|t|f"),
+        ("tenant_quota", "t|f|f|f"), ("audit_log", "f|t|f|f"),
+    ):
+        rights = sql(sandbox_role + f"SELECT has_any_column_privilege('{table}', 'SELECT'), "
+                     f"has_any_column_privilege('{table}', 'INSERT'), "
+                     f"has_any_column_privilege('{table}', 'UPDATE'), "
+                     f"has_table_privilege('{table}', 'DELETE')")
+        require(rights.splitlines()[-1] == operations, f"{mode}: unexpected sandbox maintenance access to {table}")
+    sql(sandbox_role + "SELECT id FROM sandbox_event", error="permission denied for table sandbox_event")
+    catalog = sql("BEGIN; " + sandbox_role + """
+WITH locked AS (SELECT id FROM runtime ORDER BY id LIMIT 1 FOR UPDATE)
+SELECT 'runtime-locked' FROM locked;
+INSERT INTO audit_log (id, tenant_id, actor_id, actor_role, action, target_type, detail)
+VALUES (1, 0, 0, 1, 'ci.sandbox.catalog', 'runtime', '{}');
+ROLLBACK;
+""")
+    require({"runtime-locked", "INSERT 0 1"} <= set(catalog.splitlines()),
+            f"{mode}: sandbox maintenance must lock the seeded runtime and append platform audit")
+
     judge_role = "SET LOCAL ROLE chaimir_maintenance_judge; "
     allowed = sql(judge_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
                   "SELECT count(*) >= 0 FROM judger; SELECT count(*) >= 0 FROM judge_task; "
@@ -405,6 +428,30 @@ ROLLBACK;
 """)
         require(SCHOOL_ID in inserted.splitlines() and "ci.platform.activation" in inserted.splitlines(),
                 "identity role must create an activation code and append audit in the platform transaction")
+        recycle = sql(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+SET LOCAL ROLE chaimir_app;
+UPDATE sandbox SET status = 2, last_active_at = now() - interval '1 day'
+WHERE namespace = 'chaimir-acceptance-sandbox-a' AND tenant_id = {SCHOOL_ID};
+INSERT INTO sandbox_recycle_outbox (id, tenant_id, sandbox_id, source_ref, scope_ref, reason, trace_id, recycled_at)
+SELECT 1, tenant_id, id, source_ref, scope_ref, 'ci', 'ci-sandbox', now()
+FROM sandbox WHERE namespace = 'chaimir-acceptance-sandbox-a' AND tenant_id = {SCHOOL_ID};
+RESET ROLE;
+{sandbox_role}
+UPDATE sandbox s SET status = 8 FROM tenant_quota q
+WHERE q.tenant_id = s.tenant_id AND s.status = 2 AND s.namespace = 'chaimir-acceptance-sandbox-a'
+  AND s.last_active_at <= now() - make_interval(mins => q.idle_timeout_min)
+RETURNING s.tenant_id, s.status;
+WITH candidate AS (SELECT id FROM sandbox_recycle_outbox WHERE id = 1 AND status = 1 FOR UPDATE SKIP LOCKED)
+UPDATE sandbox_recycle_outbox o SET status = 2, lease_token = 'ci-sandbox', lease_until = now() + interval '1 minute'
+FROM candidate c WHERE o.id = c.id RETURNING o.id, o.status;
+UPDATE sandbox_recycle_outbox SET status = 3, lease_token = '', lease_until = NULL
+WHERE id = 1 AND status = 2 AND lease_token = 'ci-sandbox' AND lease_until > clock_timestamp() RETURNING id, status;
+ROLLBACK;
+""")
+        require({f"{SCHOOL_ID}|8", "1|2", "1|3"} <= set(recycle.splitlines()),
+                "sandbox maintenance must read quota, mark an idle sandbox and claim/complete the tenant outbox row")
         if mode == "saas":
             isolation = int(sql(f"SELECT id FROM tenant WHERE code = '{ISOLATION_CODE}'"))
             require(sql(f"SET app.tenant_id = '{isolation}'; SELECT count(*) FROM course; SELECT count(*) FROM account",

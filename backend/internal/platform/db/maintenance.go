@@ -19,6 +19,7 @@ const (
 	readTable      tableOperations = "SELECT"
 	appendTable    tableOperations = "INSERT"
 	readAppend     tableOperations = "SELECT, INSERT"
+	readUpdate     tableOperations = "SELECT, UPDATE"
 	readWrite      tableOperations = "SELECT, INSERT, UPDATE"
 	readWriteErase tableOperations = "SELECT, INSERT, UPDATE, DELETE"
 )
@@ -36,7 +37,10 @@ var maintenancePolicies = []MaintenancePolicy{
 		{readTable, []string{"auth_session"}},
 	}},
 	{Module: "sandbox", Role: "chaimir_maintenance_sandbox", Grants: []TableGrant{
-		{readWriteErase, []string{"runtime", "runtime_image", "tool", "sandbox_composition", "sandbox_composition_prepull", "sandbox", "sandbox_event", "sandbox_recycle_outbox", "tenant_quota"}},
+		{readWriteErase, []string{"runtime_image", "sandbox_composition_prepull"}},
+		{readWrite, []string{"runtime", "tool", "sandbox_composition"}},
+		{readUpdate, []string{"sandbox", "sandbox_recycle_outbox"}},
+		{readTable, []string{"tenant_quota"}},
 		{appendTable, []string{"audit_log"}},
 	}},
 	{Module: "judge", Role: "chaimir_maintenance_judge", Grants: []TableGrant{
