@@ -351,6 +351,32 @@ ROLLBACK;
             "the historical instance must retain its original experiment and definition")
 
 
+def verify_runtime_attestation_cycle(sql, migrate, cfg):
+    code = "evm-foundry"
+    prefix = cfg["IMAGE_REGISTRY"].rstrip("/") + f"/runtime/{code}@sha256:"
+    proofs = json.loads(cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"])
+    remaining = [proof for proof in proofs if not proof["image_url"].startswith(prefix)]
+    require(len(remaining) < len(proofs), "fixture runtime needs an image attestation")
+    query = f"""
+SELECT json_build_array(r.id::text, r.status, r.selftest_status, r.adapter_spec, i.id::text, i.image_url)
+  FROM runtime r LEFT JOIN runtime_image i ON i.runtime_id = r.id
+ WHERE r.code = '{code}'
+"""
+    runtime_id, status, selftest, adapter, image_id, url = json.loads(sql(query))
+    require((status, selftest) == (2, 1) and image_id and url.startswith(prefix)
+            and adapter["runtime_container"]["image_url"] == url, "initial runtime must await selftest")
+    # Model the result of a successful selftest in the disposable database.
+    sql(f"UPDATE runtime SET status = 1, selftest_status = 2 WHERE code = '{code}'")
+    migrate("migrate-and-seed", PLATFORM_IMAGE_ATTESTATIONS_JSON=json.dumps(remaining, separators=(",", ":")))
+    revoked_id, status, selftest, disabled, revoked_image, revoked_url = json.loads(sql(query))
+    require(revoked_id == runtime_id and (status, selftest) == (2, 1) and disabled.get("disabled_reason")
+            and "runtime_container" not in disabled and revoked_image is None and revoked_url is None,
+            "revoking runtime proof must revoke the executable catalog entry and previous selftest")
+    migrate("migrate-and-seed")
+    require(json.loads(sql(query)) == [runtime_id, 2, 1, adapter, image_id, url],
+            "restored proof must restore catalog identity and require a new selftest")
+
+
 def verify_database(args, host_env, cfg, psql, mode):
     cfg = {**cfg, "PG_DATABASE": f"bootstrap_{mode}", "DEPLOY_MODE": mode,
            "SCHOOL_TENANT_ID": SCHOOL_ID if mode == "school" else ""}
@@ -390,6 +416,8 @@ def verify_database(args, host_env, cfg, psql, mode):
         before = sql(snapshot)
         migrate("migrate-and-seed", BOOTSTRAP_PLATFORM_ADMIN_PASSWORD="New!7" + secrets.token_hex(16))
     require(sql(snapshot) == before, f"{mode}: rerun/conflict changed existing bootstrap state")
+
+    verify_runtime_attestation_cycle(sql, migrate, cfg)
 
     identity_role = "SET LOCAL ROLE chaimir_maintenance_identity; "
     for table in ("account", "account_role", "activation_code", "audit_log", "auth_session"):
