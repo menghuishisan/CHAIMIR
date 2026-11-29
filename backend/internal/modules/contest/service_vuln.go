@@ -31,9 +31,9 @@ import (
 
 // UpsertPlatformVulnSource 创建或更新平台全局漏洞源，不产生租户漏洞题草稿。
 func (s *Service) UpsertPlatformVulnSource(ctx context.Context, req VulnSourceRequest) (VulnSourceDTO, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || !id.IsPlatform || id.AccountID <= 0 {
-		return VulnSourceDTO{}, apperr.ErrUnauthorized
+	id, err := tenant.RequirePlatformAccount(ctx)
+	if err != nil {
+		return VulnSourceDTO{}, err
 	}
 	item, err := vulnSourceFromRequest(req, 0, s.ids.Generate())
 	if err != nil {
@@ -54,9 +54,8 @@ func (s *Service) UpsertPlatformVulnSource(ctx context.Context, req VulnSourceRe
 
 // ListPlatformVulnSources 查询平台全局漏洞源，不返回学校自建配置。
 func (s *Service) ListPlatformVulnSources(ctx context.Context) ([]VulnSourceDTO, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || !id.IsPlatform || id.AccountID <= 0 {
-		return nil, apperr.ErrUnauthorized
+	if _, err := tenant.RequirePlatformAccount(ctx); err != nil {
+		return nil, err
 	}
 	var items []VulnSource
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {

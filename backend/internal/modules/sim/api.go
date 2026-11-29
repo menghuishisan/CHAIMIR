@@ -437,9 +437,9 @@ func readPackageMultipart(c *gin.Context, metadataMaxBytes, bundleMaxBytes int64
 }
 
 func currentPlatformIdentity(c *gin.Context) (tenant.Identity, bool) {
-	id, ok := tenant.FromContext(c.Request.Context())
-	if !ok || !id.IsPlatform || id.AccountID <= 0 {
-		response.Fail(c, apperr.ErrUnauthorized)
+	id, err := tenant.RequirePlatformAccount(c.Request.Context())
+	if err != nil {
+		response.Fail(c, err)
 		return tenant.Identity{}, false
 	}
 	return id, true

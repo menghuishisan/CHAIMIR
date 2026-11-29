@@ -46,6 +46,15 @@ func RequireTenantUser(ctx context.Context) (Identity, error) {
 	return id, nil
 }
 
+// RequirePlatformAccount 返回已验证的平台管理员身份。
+func RequirePlatformAccount(ctx context.Context) (Identity, error) {
+	id, ok := FromContext(ctx)
+	if !ok || !id.IsPlatform || id.AccountID <= 0 {
+		return Identity{}, apperr.ErrUnauthorized
+	}
+	return id, nil
+}
+
 // RequireServiceTenant 返回已验证的内部服务租户边界。
 func RequireServiceTenant(ctx context.Context) (int64, error) {
 	id, ok := FromContext(ctx)

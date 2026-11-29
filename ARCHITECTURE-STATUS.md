@@ -427,6 +427,11 @@
 - 已迁移 `judge`、`sim`、`sandbox`、`content`、`contest`、`experiment`、`teaching`、`notify` 的真实 API 和服务消费者，删除各模块重复的 `currentIdentity`、`currentServiceTenant`、`currentTenantIdentity` 与 `currentServiceTenantID`。平台公告、平台专用接口、沙箱链身份、平台管理员指定租户和重判双语义仍保留在各自真正的业务边界。
 - 复审路由注册、服务装配、测试夹具和跨模块调用后，未发现被删除入口的动态引用。`transfer`、`identity`、`audit` 及少数直接读取上下文的路径仍分别承担跨租户、平台会话或审计角色语义，未做形式合并。
 - PASS：受影响模块定向 `go test`、定向 `go vet`、`go test ./... -count=1`、`go vet ./...`、`node scripts/audit/index.mjs`、`git diff --check`。NOT_RUN：Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收，按当前治理门槛继续后置。
+## 平台身份校验收口
+
+- 平台身份的完整判定集中到 `tenant.RequirePlatformAccount`，要求平台标记和有效账号，同时保留平台身份不属于租户的语义。
+- 仿真平台审核接口和竞赛平台漏洞源接口迁移到该入口，删除各自重复的上下文字段检查。管理后台的 `requirePlatform` 仍保留 `ErrUnauthorized` 与 `ErrForbidden` 的 HTTP 失败区分，未强行合并不同错误契约。
+- PASS：仿真与竞赛定向测试、定向 vet、全库源码审计和 `git diff --check`。NOT_RUN：Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。
 ## 当前任务池
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。
