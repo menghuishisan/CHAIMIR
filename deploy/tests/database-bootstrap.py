@@ -269,6 +269,34 @@ ROLLBACK;
                   "SELECT count(*) >= 0 FROM judge_event_outbox")
     require(allowed.splitlines()[-4:] == ["chaimir_maintenance_judge|t", "t", "t", "t"],
             f"{mode}: M3 maintenance must retain catalog, queue, outbox and audit access")
+    sim_role = "SET LOCAL ROLE chaimir_maintenance_sim; "
+    for table in ("sim_package", "sim_package_review"):
+        sql(sim_role + f"DELETE FROM {table} WHERE false", error=f"permission denied for table {table}")
+    require(sql(sim_role + "SELECT has_any_column_privilege('audit_log', 'SELECT,UPDATE,REFERENCES'), "
+                "has_table_privilege('audit_log', 'DELETE,TRUNCATE,TRIGGER')").splitlines()[-1] == "f|f",
+            f"{mode}: M4 maintenance must not read or modify existing audit records")
+    preview = sql("BEGIN; " + sim_role + """
+INSERT INTO sim_package (id, code, version, name, category, compute, bundle_key, bundle_hash,
+                         entry, backend_adapter, author_type, author_id, status)
+VALUES (1, 'teacher_1__ci', '1.0.0', 'CI fixture', 'other', 2, 'fixture', 'fixture', 'index.js', 'fixture', 2, 1, 2);
+INSERT INTO sim_package_review (id, package_id, submitter_id, result) VALUES (1, 1, 1, 1);
+WITH candidate AS (
+    SELECT r.id FROM sim_package_review r JOIN sim_package p ON p.id = r.package_id
+    WHERE r.id = 1 AND r.result = 1 AND p.status = 2 FOR UPDATE OF r SKIP LOCKED
+)
+UPDATE sim_package_review r SET preview_lease_token = 'ci-preview', preview_attempt_count = r.preview_attempt_count + 1
+FROM candidate c WHERE r.id = c.id RETURNING r.preview_lease_token;
+SELECT id FROM sim_package WHERE id = 1 FOR UPDATE;
+UPDATE sim_package_review SET result = 2 WHERE id = 1 AND result = 1 RETURNING result;
+UPDATE sim_package SET status = 3 WHERE id = 1 AND status = 2 RETURNING status;
+INSERT INTO audit_log (id, tenant_id, actor_id, actor_role, action, target_type, detail)
+VALUES (1, 0, 1, 1, 'sim.package.approve', 'sim_package', '{}');
+ROLLBACK;
+""")
+    require(preview.splitlines()[-9:] == ["ci-preview", "UPDATE 1", "1", "2", "UPDATE 1", "3", "UPDATE 1",
+                                        "INSERT 0 1", "ROLLBACK"],
+            f"{mode}: M4 maintenance must retain submission, locked preview and publication with audit access")
+
     experiment_role = "SET LOCAL ROLE chaimir_maintenance_experiment; "
     allowed = sql(experiment_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
                   "WITH claimed AS (UPDATE experiment_instance SET last_active_at = now() WHERE false RETURNING id) "
@@ -407,7 +435,6 @@ ROLLBACK;
 
     def verify_seed():
         share_code = "GASMETER26"
-        sim_role = "SET LOCAL ROLE chaimir_maintenance_sim; "
         expected = f"{SCHOOL_CODE}|2" if mode == "school" else f"{SCHOOL_CODE}|1\n{ISOLATION_CODE}|1"
         require(sql("SELECT code, deploy_mode FROM tenant ORDER BY code") == expected, "acceptance tenant modes")
         require(sql(f"SET app.tenant_id = '{SCHOOL_ID}'; SELECT count(*) FROM course", application=True)

@@ -85,7 +85,7 @@ func NewStore(database *db.DB) Store {
 	return &store{database: database}
 }
 
-// PlatformTx 在应用连接中访问仿真包和审核表。
+// PlatformTx 以 M4 维护角色操作仿真包和审核记录，并允许同事务追加平台审计。
 func (s *store) PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
 	if s == nil || s.database == nil {
 		return apperr.ErrInternal.WithCause(fmt.Errorf("sim store 未初始化"))
