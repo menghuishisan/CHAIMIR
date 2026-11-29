@@ -109,50 +109,6 @@ func CompilePlatformSandboxComposition(ctx context.Context, store PlatformCatalo
 				return fmt.Errorf("组件 %s 连接拓扑无效: %w", ref.Code, err)
 			}
 		}
-		var closure []contracts.ImageClosureItem
-		closureSeen := map[string]struct{}{}
-		appendClosure := func(category, code string, component workload.ComponentSpec, imageURL, version string) {
-			url := strings.TrimSpace(imageURL)
-			if url == "" {
-				url = strings.TrimSpace(component.ImageURL)
-			}
-			if url == "" {
-				return
-			}
-			item := contracts.ImageClosureItem{Category: category, Code: code, ImageURL: url, Version: strings.TrimSpace(version), PrepullCommand: append([]string(nil), component.PrepullCommand...), PrepullHold: component.PrepullHold}
-			for _, mount := range component.EphemeralMounts {
-				item.EphemeralMounts = append(item.EphemeralMounts, contracts.ImageClosureMount{Name: mount.Name, MountPath: mount.MountPath})
-			}
-			keyBytes, _ := json.Marshal(struct {
-				URL             string
-				Command         []string
-				Hold            bool
-				EphemeralMounts []contracts.ImageClosureMount
-			}{URL: item.ImageURL, Command: item.PrepullCommand, Hold: item.PrepullHold, EphemeralMounts: item.EphemeralMounts})
-			if _, exists := closureSeen[string(keyBytes)]; exists {
-				return
-			}
-			closureSeen[string(keyBytes)] = struct{}{}
-			if item.Version == "" {
-				item.Version = workload.ImageDisplayVersion(url)
-			}
-			closure = append(closure, item)
-		}
-		for _, runtimePlan := range runtimePlans {
-			compiledRuntime := compiledRuntimes[runtimePlan.InstanceCode]
-			appendClosure("runtime", runtimePlan.InstanceCode+"/"+runtimePlan.Runtime.Code, compiledRuntime.RuntimeContainer, runtimePlan.Image.ImageURL, runtimePlan.Image.Version)
-			for _, component := range compiledRuntime.InfraSidecars {
-				appendClosure("runtime", runtimePlan.InstanceCode+"/"+component.Name, component, "", "")
-			}
-			for _, pod := range compiledRuntime.Pods {
-				for _, component := range pod.InitContainers {
-					appendClosure("runtime", runtimePlan.InstanceCode+"/"+pod.Name+"/init/"+component.Name, component, "", "")
-				}
-				for _, component := range pod.Containers {
-					appendClosure("runtime", runtimePlan.InstanceCode+"/"+pod.Name+"/"+component.Name, component, "", "")
-				}
-			}
-		}
 		components := make([]contracts.CompiledComponentSnapshot, 0, len(selected))
 		for _, ref := range selected {
 			tool := compiledTools[ref.Code]
@@ -168,9 +124,6 @@ func CompilePlatformSandboxComposition(ctx context.Context, store PlatformCatalo
 				Kind:         tool.Kind,
 				ResourceSpec: resourceSpec,
 			})
-			for _, component := range tool.ResourceSpec.Components {
-				appendClosure(category, ref.Code, component, "", "")
-			}
 		}
 		compiledSnapshots := make([]contracts.CompiledRuntimeSnapshot, 0, len(runtimePlans))
 		for _, runtimePlan := range runtimePlans {
@@ -185,11 +138,12 @@ func CompilePlatformSandboxComposition(ctx context.Context, store PlatformCatalo
 			Runtimes:        compiledSnapshots,
 			Components:      components,
 			PrivateSidecars: privateSidecars,
-			ImageClosure:    closure,
 		}
-		if err := contracts.AppendPrivateSidecarImageClosure(&snapshot); err != nil {
+		closure, err := imageClosureForSnapshot(snapshot)
+		if err != nil {
 			return err
 		}
+		snapshot.ImageClosure = closure
 		digest, err := contracts.CanonicalSnapshotDigest(snapshot)
 		if err != nil {
 			return err

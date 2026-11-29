@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
@@ -16,7 +15,6 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
-	"chaimir/internal/platform/workload"
 	"chaimir/pkg/crypto"
 
 	"github.com/jackc/pgx/v5"
@@ -94,32 +92,6 @@ func acceptanceCompositionSnapshot(ctx context.Context, tx pgx.Tx, spec contract
 		return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("验收组合至少需要一个运行时")
 	}
 	runtimes := make([]contracts.CompiledRuntimeSnapshot, 0, len(spec.Runtimes))
-	closure := make([]contracts.ImageClosureItem, 0, len(spec.Runtimes))
-	closureSeen := map[string]struct{}{}
-	appendClosure := func(category, code, imageURL, version string, component workload.ComponentSpec) {
-		imageURL = strings.TrimSpace(imageURL)
-		if imageURL == "" {
-			return
-		}
-		item := contracts.ImageClosureItem{Category: category, Code: code, ImageURL: imageURL, Version: strings.TrimSpace(version), PrepullCommand: append([]string(nil), component.PrepullCommand...), PrepullHold: component.PrepullHold}
-		for _, mount := range component.EphemeralMounts {
-			item.EphemeralMounts = append(item.EphemeralMounts, contracts.ImageClosureMount{Name: mount.Name, MountPath: mount.MountPath})
-		}
-		keyBytes, _ := json.Marshal(struct {
-			URL             string
-			Command         []string
-			Hold            bool
-			EphemeralMounts []contracts.ImageClosureMount
-		}{URL: item.ImageURL, Command: item.PrepullCommand, Hold: item.PrepullHold, EphemeralMounts: item.EphemeralMounts})
-		if _, exists := closureSeen[string(keyBytes)]; exists {
-			return
-		}
-		closureSeen[string(keyBytes)] = struct{}{}
-		if item.Version == "" {
-			item.Version = workload.ImageDisplayVersion(item.ImageURL)
-		}
-		closure = append(closure, item)
-	}
 	for _, ref := range spec.Runtimes {
 		var runtime contracts.CompiledRuntimeSnapshot
 		var adapterSpec []byte
@@ -152,15 +124,6 @@ WHERE r.code=$1 AND ri.version=$2`, ref.Code, ref.ImageVersion).Scan(
 			return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("验收运行时组合目录不完整: %s", ref.InstanceCode)
 		}
 		runtimes = append(runtimes, runtime)
-		appendClosure("runtime", ref.InstanceCode+"/"+runtime.Code, runtime.ImageURL, runtime.ImageVersion, adapter.RuntimeContainer)
-		for _, component := range adapter.InfraSidecars {
-			appendClosure("runtime", ref.InstanceCode+"/"+component.Name, component.ImageURL, "", component)
-		}
-		for _, pod := range adapter.Pods {
-			for _, component := range pod.Containers {
-				appendClosure("runtime", ref.InstanceCode+"/"+pod.Name+"/"+component.Name, component.ImageURL, "", component)
-			}
-		}
 	}
 	refs := append(append([]contracts.CompositionComponentRef{}, spec.Infra...), spec.Tools...)
 	components := make([]contracts.CompiledComponentSnapshot, 0, len(refs))
@@ -173,17 +136,13 @@ WHERE r.code=$1 AND ri.version=$2`, ref.Code, ref.ImageVersion).Scan(
 			return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("读取验收组件 %s 失败: %w", ref.Code, err)
 		}
 		components = append(components, contracts.CompiledComponentSnapshot{ComponentID: componentID, Category: category, Code: ref.Code, Kind: kind, ResourceSpec: append([]byte(nil), resourceSpec...)})
-		var resource struct {
-			Components []workload.ComponentSpec `json:"components"`
-		}
-		if err := json.Unmarshal(resourceSpec, &resource); err != nil {
-			return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("解析验收组件 %s 资源规格失败: %w", ref.Code, err)
-		}
-		for _, component := range resource.Components {
-			appendClosure(category, ref.Code, component.ImageURL, "manifest", component)
-		}
 	}
-	snapshot := contracts.SandboxCompositionSnapshot{Spec: spec, Runtimes: runtimes, Components: components, ImageClosure: closure}
+	snapshot := contracts.SandboxCompositionSnapshot{Spec: spec, Runtimes: runtimes, Components: components}
+	closure, err := sandbox.BuildImageClosure(snapshot)
+	if err != nil {
+		return contracts.SandboxCompositionSnapshot{}, err
+	}
+	snapshot.ImageClosure = closure
 	digest, err := contracts.CanonicalSnapshotDigest(snapshot)
 	if err != nil {
 		return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("计算验收完整组合摘要失败: %w", err)
