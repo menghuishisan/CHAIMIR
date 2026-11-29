@@ -188,6 +188,26 @@ ROLLBACK;
 """, application=True)
 
 
+def verify_submission_read(sql):
+    source = (ROOT / "backend/db/queries/teaching.sql").read_text(encoding="utf-8")
+    submission_id = int(sql(f"SET app.tenant_id = '{SCHOOL_ID}'; "
+                            "SELECT id FROM submission ORDER BY id LIMIT 1", application=True).splitlines()[-1])
+
+    def read_only(name, *, error=None):
+        _, marker, remainder = source.partition(f"-- name: {name} :one\n")
+        require(marker, f"missing teaching sqlc query {name}")
+        query, _, _ = remainder.partition("\n-- name:")
+        return sql(f"BEGIN READ ONLY; SET LOCAL app.tenant_id = '{SCHOOL_ID}'; "
+                   f"PREPARE submission_lookup (bigint, bigint) AS {query.strip()} "
+                   f"EXECUTE submission_lookup({SCHOOL_ID}, {submission_id}); ROLLBACK;",
+                   application=True, error=error)
+
+    rows = read_only("ReadSubmission").splitlines()
+    require(any(row.startswith(f"{submission_id}|{SCHOOL_ID}|") for row in rows),
+            "submission feedback must return the committed row in a read-only transaction")
+    read_only("GetSubmission", error="cannot execute SELECT FOR UPDATE in a read-only transaction")
+
+
 def verify_database(args, host_env, cfg, psql, mode):
     cfg = {**cfg, "PG_DATABASE": f"bootstrap_{mode}", "DEPLOY_MODE": mode,
            "SCHOOL_TENANT_ID": SCHOOL_ID if mode == "school" else ""}
@@ -725,6 +745,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
     migrate("seed-acceptance")
     verify_session_schema(sql)
     seeded = verify_seed()
+    verify_submission_read(sql)
     grades = f"""
 SET app.tenant_id = '{SCHOOL_ID}';
 SELECT grades_locked, grade_lock_revision FROM course;

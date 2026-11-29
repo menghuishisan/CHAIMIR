@@ -493,7 +493,7 @@ func (s *Service) GradeSubmission(ctx context.Context, submissionID int64, req G
 
 // ListSubmissions 查询作业提交情况。
 // 授课教师看到该作业全部学生提交(批改视角);课程内学生只看到本人的历次提交
-// (自读视角 —— 学生提交后刷新页面需据此取回 submission_id 再看反馈)。
+// (自读视角，刷新和历史页直接读取列表中的反馈)。
 // 学生编号取自服务端会话,不接受客户端传参;status 传 0 表示不按批改状态过滤。
 func (s *Service) ListSubmissions(ctx context.Context, assignmentID int64, status, isLate int16, page, size int) ([]SubmissionDTO, int64, int, int, pagex.Facets, error) {
 	id, err := currentIdentity(ctx)
@@ -553,9 +553,9 @@ func (s *Service) GetSubmissionForUser(ctx context.Context, submissionID int64) 
 		return SubmissionDTO{}, err
 	}
 	var sub Submission
-	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
+	if err := s.store.TenantReadTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
-		sub, err = tx.GetSubmission(ctx, id.TenantID, submissionID)
+		sub, err = tx.ReadSubmission(ctx, id.TenantID, submissionID)
 		if err != nil {
 			return err
 		}

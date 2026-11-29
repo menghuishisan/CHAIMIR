@@ -77,6 +77,7 @@ type TxStore interface {
 	SummarizeStudentSubmissionsByAssignments(context.Context, int64, int64, []int64) (map[int64]MyAssignmentSubmissionDTO, error)
 	CreateSubmission(context.Context, Submission) (Submission, error)
 	GetSubmission(context.Context, int64, int64) (Submission, error)
+	ReadSubmission(context.Context, int64, int64) (Submission, error)
 	GetSubmissionBySourceRef(context.Context, int64, string) (Submission, error)
 	ListJudgeOutboxBySubmission(context.Context, int64, int64) ([]JudgeOutbox, error)
 	ListSubmissionsByAssignment(context.Context, SubmissionListQuery) ([]Submission, int64, error)

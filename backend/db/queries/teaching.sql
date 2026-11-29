@@ -414,6 +414,10 @@ FROM submission
 WHERE tenant_id = $1 AND id = $2
 FOR UPDATE;
 
+-- name: ReadSubmission :one
+SELECT s.* FROM submission s
+WHERE s.tenant_id = $1 AND s.id = $2;
+
 -- name: GetSubmissionBySourceRef :one
 SELECT s.id, s.tenant_id, s.assignment_id, s.student_id, s.attempt_no, s.content_ref, s.auto_score, s.manual_score, s.final_score, s.comment, s.is_late, s.status, s.submitted_at
 FROM submission s

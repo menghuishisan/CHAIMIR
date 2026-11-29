@@ -156,7 +156,7 @@ func (s *txStore) CreateSubmission(ctx context.Context, sub Submission) (Submiss
 	return submissionFromRow(row)
 }
 
-// GetSubmission 读取提交。
+// GetSubmission 锁定并读取待批改提交。
 func (s *txStore) GetSubmission(ctx context.Context, tenantID, id int64) (Submission, error) {
 	row, err := s.q.GetSubmission(ctx, sqlcgen.GetSubmissionParams{TenantID: tenantID, ID: id})
 	if err != nil {
@@ -165,7 +165,15 @@ func (s *txStore) GetSubmission(ctx context.Context, tenantID, id int64) (Submis
 	return submissionFromRow(row)
 }
 
-// GetSubmissionBySourceRef 按判题来源读取提交。
+func (s *txStore) ReadSubmission(ctx context.Context, tenantID, id int64) (Submission, error) {
+	row, err := s.q.ReadSubmission(ctx, sqlcgen.ReadSubmissionParams{TenantID: tenantID, ID: id})
+	if err != nil {
+		return Submission{}, err
+	}
+	return submissionFromRow(row)
+}
+
+// GetSubmissionBySourceRef 按判题来源锁定并读取提交。
 func (s *txStore) GetSubmissionBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (Submission, error) {
 	row, err := s.q.GetSubmissionBySourceRef(ctx, sqlcgen.GetSubmissionBySourceRefParams{TenantID: tenantID, SourceRef: sourceRef})
 	if err != nil {

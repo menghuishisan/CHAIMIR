@@ -3994,6 +3994,37 @@ func (q *Queries) PublishAssignment(ctx context.Context, arg PublishAssignmentPa
 	return i, err
 }
 
+const readSubmission = `-- name: ReadSubmission :one
+SELECT s.id, s.tenant_id, s.assignment_id, s.student_id, s.attempt_no, s.content_ref, s.auto_score, s.manual_score, s.final_score, s.comment, s.is_late, s.status, s.submitted_at FROM submission s
+WHERE s.tenant_id = $1 AND s.id = $2
+`
+
+type ReadSubmissionParams struct {
+	TenantID int64 `json:"tenant_id"`
+	ID       int64 `json:"id"`
+}
+
+func (q *Queries) ReadSubmission(ctx context.Context, arg ReadSubmissionParams) (Submission, error) {
+	row := q.db.QueryRow(ctx, readSubmission, arg.TenantID, arg.ID)
+	var i Submission
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.AssignmentID,
+		&i.StudentID,
+		&i.AttemptNo,
+		&i.ContentRef,
+		&i.AutoScore,
+		&i.ManualScore,
+		&i.FinalScore,
+		&i.Comment,
+		&i.IsLate,
+		&i.Status,
+		&i.SubmittedAt,
+	)
+	return i, err
+}
+
 const refreshCourseInviteCode = `-- name: RefreshCourseInviteCode :one
 UPDATE course
 SET invite_code = $3, updated_at = now()
