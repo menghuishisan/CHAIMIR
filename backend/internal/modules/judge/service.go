@@ -14,6 +14,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
@@ -315,7 +316,7 @@ func (s *Service) findExistingTaskBySourceRef(ctx context.Context, tenantID int6
 	if err == nil {
 		return existing, true, nil
 	}
-	if s.store.IsNoRows(err) {
+	if db.IsNoRows(err) {
 		return JudgeTask{}, false, nil
 	}
 	return JudgeTask{}, false, apperr.ErrJudgeTaskEnqueueFailed.WithCause(err)

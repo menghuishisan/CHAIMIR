@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
@@ -143,7 +144,7 @@ func (s *Service) persistJudgerExecutionState(ctx context.Context, original Judg
 		}
 		return writeAudit(ctx, out)
 	})
-	if s.store.IsNoRows(err) {
+	if db.IsNoRows(err) {
 		return Judger{}, false, nil
 	}
 	if err != nil {

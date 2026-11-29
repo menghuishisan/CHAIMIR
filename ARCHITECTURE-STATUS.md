@@ -409,6 +409,12 @@
 - 本批核对了内容分类与正文、竞赛对局与漏洞题、实验查找错误映射、成绩事件、身份登录与导入、教学作业与课程生命周期等真实消费者。未改变未找到、冲突、幂等、事务和错误链语义。
 - `experiment.mapLookupError` 仍保留为有业务含义的错误映射入口，并直接调用 `db.IsNoRows`。`contest.CreateContest` 等真实仓储能力保持完整，未因删除浅转发而丢失。
 - 复审未发现旧 `isNoRows` 定义或未限定调用，也未发现重复的 `db.db.IsNoRows` 入口。六个模块定向测试和 `go vet` 通过，`git diff --check` 通过。全库源码审计已复跑。
+## judge 未命中错误契约收口
+
+- `judge.Store` 原先暴露 `IsNoRows`，实际只是仓储对 `internal/platform/db.IsNoRows` 的浅转发。`findExistingTaskBySourceRef` 与 `persistJudgerExecutionState` 已切换到平台唯一判定实现，删除 `Store.IsNoRows` 及 `store.IsNoRows`。
+- 同批迁移测试夹具。判题任务未命中直接使用 `pgx.ErrNoRows`，删除 `rejudgeAtomicStore.IsNoRows` 与理论题目录夹具中无消费者的同名适配方法。判题幂等短路、目录状态持久化、事务回滚、审计和外部归档副作用顺序保持。
+- 复审 `judge` 的服务、仓储、测试夹具和装配调用方后，未发现旧接口、动态适配或重复入口。PASS：`go test ./internal/modules/judge/... -count=1`、`go vet ./internal/modules/judge/...`、`go test ./... -count=1`、`go vet ./...`、`node scripts/audit/index.mjs` 和 `git diff --check`。审计中两条既有 SDK 未发现调用候选提示不影响通过结论，且与本批 judge 改动无关。未执行真实镜像、Docker、Job/Pod 或浏览器组合。
+
 ## 当前任务池
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。

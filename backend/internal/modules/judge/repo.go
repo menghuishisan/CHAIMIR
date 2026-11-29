@@ -24,7 +24,6 @@ type Store interface {
 	PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error
 	TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	PrivilegedTx(ctx context.Context, fn func(context.Context, TxStore) error) error
-	IsNoRows(error) bool
 }
 
 // TxStore 定义单个事务内可调用的 judge 数据访问能力。
@@ -74,11 +73,6 @@ type txStore struct {
 // NewStore 创建 judge 模块持久化入口,仅装配层应调用。
 func NewStore(database *db.DB) Store {
 	return &store{database: database}
-}
-
-// IsNoRows 判断底层查询是否未命中,由 repo 边界封装数据库错误细节。
-func (s *store) IsNoRows(err error) bool {
-	return db.IsNoRows(err)
 }
 
 // PlatformTx 以 M3 维护角色操作平台判题器目录，并允许同事务追加审计。
