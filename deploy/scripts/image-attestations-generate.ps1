@@ -76,12 +76,6 @@ if (-not [string]::IsNullOrWhiteSpace($DigestFragmentsDir)) {
     Remove-ArtifactIfPresent -Path (Join-Path $DigestFragmentsDir "verified-images.lock")
 }
 
-# Read-EnvFile 使用统一严格解析器读取 KEY=VALUE 文件,不输出键值内容。
-function Read-EnvFile {
-    param([string]$Path)
-    return Read-ChaimirEnvFile -Path $Path
-}
-
 # Set-EnvValue 原地更新 env 文件中的单个键;缺失时追加到文件尾部。
 function Set-EnvValue {
     param(

@@ -30,12 +30,6 @@ function Resolve-RepoPath {
     return $resolved
 }
 
-# Read-EnvFile 使用统一严格解析器读取部署配置,不输出其中的敏感值。
-function Read-EnvFile {
-    param([string]$Path)
-    return Read-ChaimirEnvFile -Path $Path
-}
-
 # Get-RequiredConfigValue 统一拒绝缺失或空白的供应链配置。
 function Get-RequiredConfigValue {
     param(
