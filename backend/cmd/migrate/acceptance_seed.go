@@ -1062,7 +1062,7 @@ func ensureAcceptanceSeedAllowed(cfg *config.Config) error {
 // 回落(徽记位显示校名首字、封面用平台纸材质),校徽/封面本身在验收时经上传入口真实产生。
 // 同理 course.cover_ref 也不写(见 acceptance_seed_rows.go 的 course 插入)。
 func seedAcceptanceTenant(ctx context.Context, database *db.DB, includeIsolation bool, deployMode int16) error {
-	return database.WithPrivilegedTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	return database.WithPrivilegedModuleTx(ctx, "identity", func(ctx context.Context, tx pgx.Tx) error {
 		tenants := []struct {
 			id          int64
 			code        string
@@ -1225,7 +1225,7 @@ func acceptanceRoleID(accountID int64, index int) int64 {
 // seedAcceptanceBusiness 写入跨模块验收业务数据。
 func seedAcceptanceBusiness(ctx context.Context, database *db.DB, includeIsolation bool, replayRef, reportBucket string, refs acceptanceMaterialRefs) error {
 	if includeIsolation {
-		if err := database.WithPrivilegedTx(ctx, seedApplicationRows); err != nil {
+		if err := database.WithPrivilegedModuleTx(ctx, "identity", seedApplicationRows); err != nil {
 			return err
 		}
 	}

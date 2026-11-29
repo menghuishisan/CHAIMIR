@@ -117,17 +117,6 @@ func (d *DB) WithPlatformTx(ctx context.Context, module string, fn TxFunc) error
 	})
 }
 
-// WithPrivilegedTx 在特权连接池中开启事务,仅用于受控平台路径或预认证定位。
-func (d *DB) WithPrivilegedTx(ctx context.Context, fn TxFunc) error {
-	if d == nil {
-		return fmt.Errorf("数据库未初始化")
-	}
-	if d.priv == nil {
-		return fmt.Errorf("未配置特权连接(PG_PRIV_USER),无法执行跨租户查询")
-	}
-	return runTx(context.WithValue(ctx, transactionContextKey{}, maintenanceTransaction{}), d.priv, fn)
-}
-
 // WithPrivilegedModuleTx 以数据库维护角色强制模块表边界后执行跨租户事务。
 func (d *DB) WithPrivilegedModuleTx(ctx context.Context, module string, fn TxFunc) error {
 	return d.withRoleTx(ctx, module, fn)

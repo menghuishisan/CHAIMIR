@@ -365,6 +365,10 @@ ROLLBACK;
             isolation = int(sql(f"SELECT id FROM tenant WHERE code = '{ISOLATION_CODE}'"))
             require(sql(f"SET app.tenant_id = '{isolation}'; SELECT count(*) FROM course; SELECT count(*) FROM account",
                         application=True).splitlines()[-2:] == ["0", "2"], "SaaS isolation tenant RLS")
+            require(sql("SELECT status, coalesce(tenant_id, 0) FROM tenant_application ORDER BY status")
+                    == f"1|0\n2|{SCHOOL_ID}\n3|0", "SaaS application fixtures and approved tenant link")
+        else:
+            require(sql("SELECT count(*) FROM tenant_application") == "0", "school must not seed platform applications")
 
         row = sql(f"""
 SET app.tenant_id = '{SCHOOL_ID}';

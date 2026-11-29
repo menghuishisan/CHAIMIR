@@ -143,7 +143,7 @@ func seedPlatformCatalog(ctx context.Context, database *db.DB, sandboxConfig con
 	if err != nil {
 		return err
 	}
-	if err := database.WithPrivilegedTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	if err := database.WithPrivilegedModuleTx(ctx, "sandbox", func(ctx context.Context, tx pgx.Tx) error {
 		if err := syncPlatformRuntime(ctx, tx, root, sandboxConfig); err != nil {
 			return err
 		}
@@ -628,7 +628,7 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string) erro
 		onchainResource.DisabledReason = "判题器等待平台自检"
 	}
 	items = append(items, catalogJudger{id: platformJudgerID("onchain-assert"), code: "onchain-assert", name: "链上状态断言判题器", typ: 2, executorRef: "m3-backend-strategy", runtimeNeeded: true, defaultTimeout: 60, resource: onchainResource})
-	return database.WithPrivilegedTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	return database.WithPrivilegedModuleTx(ctx, "judge", func(ctx context.Context, tx pgx.Tx) error {
 		for _, item := range items {
 			resourceJSON, marshalErr := json.Marshal(item.resource)
 			if marshalErr != nil {
@@ -665,7 +665,7 @@ func platformJudgerManifestForCode(root, code string) (platformJudgerManifest, e
 // platformRuntimeReadyForJudger 判断运行时是否已完成真实平台自检，未通过时不得冻结判题器快照。
 func platformRuntimeReadyForJudger(ctx context.Context, database *db.DB, code string) (bool, error) {
 	var status, selftestStatus int16
-	err := database.WithPrivilegedTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err := database.WithPrivilegedModuleTx(ctx, "sandbox", func(ctx context.Context, tx pgx.Tx) error {
 		return tx.QueryRow(ctx, `SELECT status,selftest_status FROM runtime WHERE code=$1`, strings.TrimSpace(code)).Scan(&status, &selftestStatus)
 	})
 	if err != nil {
