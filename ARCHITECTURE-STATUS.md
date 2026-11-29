@@ -446,3 +446,9 @@
 - 平台和租户身份共用的账号有效性校验收敛到 `tenant.RequireAuthenticatedAccount`。统一文件下载、导入导出中心和通知公告发布改为使用该入口，删除这些路径对 `tenant.FromContext` 的重复读取与账号检查。
 - 保留业务边界：导入导出平台身份仍映射到租户编号 `0`，下载授权仍同时校验租户、账号和平台作用域，通知内部服务请求仍通过 `RequireServiceTenant` 校验系统身份与正文租户一致。没有改动平台鉴权中需要区分未认证与非平台身份的错误语义。
 - PASS（2026-11-30）：受影响模块 `go test`、`go vet`、`node scripts/audit/index.mjs`、`git diff --check`。未执行全库运行、Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。
+
+## 身份模块平台审核守卫收口
+
+- `identity` 的入驻申请审核、申请列表、租户列表、租户详情和租户状态更新共七个服务入口统一使用模块内的 `requirePlatformIdentity`。平台身份缺失或不匹配仍返回 `ErrForbidden`，调用方、事务边界和审计写入顺序保持不变。
+- 未将这组入口替换为平台层的 `RequirePlatformAccount`，因为该共享入口的错误契约是 `ErrUnauthorized`，与身份模块的平台管理服务契约不同。
+- PASS（2026-11-30）：`identity` 定向 `go test`、`go vet`、`git diff --check`。工程审计待本批提交前执行。未执行 Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。

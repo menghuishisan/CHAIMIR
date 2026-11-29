@@ -20,6 +20,14 @@ import (
 	"chaimir/pkg/snowflake"
 )
 
+func requirePlatformIdentity(ctx context.Context) (tenant.Identity, error) {
+	id, ok := tenant.FromContext(ctx)
+	if !ok || !id.IsPlatform {
+		return tenant.Identity{}, apperr.ErrForbidden
+	}
+	return id, nil
+}
+
 func validSchoolType(value int16) bool {
 	return value >= 1 && value <= 4
 }
@@ -69,8 +77,8 @@ func (s *Service) ApproveApplication(ctx context.Context, appID int64, req Revie
 	if err := s.ensurePlatformLayerEnabled(); err != nil {
 		return TenantDTO{}, "", err
 	}
-	id, ok := tenant.FromContext(ctx)
-	if !ok || !id.IsPlatform {
+	id, err := requirePlatformIdentity(ctx)
+	if err != nil {
 		return TenantDTO{}, "", apperr.ErrForbidden
 	}
 	if err := ValidateTenantCode(req.TenantCode); err != nil {
@@ -136,8 +144,8 @@ func (s *Service) RejectApplication(ctx context.Context, appID int64, reason str
 	if err := s.ensurePlatformLayerEnabled(); err != nil {
 		return err
 	}
-	id, ok := tenant.FromContext(ctx)
-	if !ok || !id.IsPlatform {
+	id, err := requirePlatformIdentity(ctx)
+	if err != nil {
 		return apperr.ErrForbidden
 	}
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
@@ -157,8 +165,8 @@ func (s *Service) ListApplicationsByPlatform(ctx context.Context, status int16) 
 	if err := s.ensurePlatformLayerEnabled(); err != nil {
 		return nil, err
 	}
-	id, ok := tenant.FromContext(ctx)
-	if !ok || !id.IsPlatform {
+	_, err := requirePlatformIdentity(ctx)
+	if err != nil {
 		return nil, apperr.ErrForbidden
 	}
 	var out []TenantApplication
@@ -180,8 +188,8 @@ func (s *Service) GetApplicationByPlatform(ctx context.Context, appID int64) (Te
 	if err := s.ensurePlatformLayerEnabled(); err != nil {
 		return TenantApplication{}, err
 	}
-	id, ok := tenant.FromContext(ctx)
-	if !ok || !id.IsPlatform {
+	_, err := requirePlatformIdentity(ctx)
+	if err != nil {
 		return TenantApplication{}, apperr.ErrForbidden
 	}
 	if appID <= 0 {
@@ -205,8 +213,8 @@ func (s *Service) ListTenantsByPlatform(ctx context.Context, status int16, keywo
 	if err := s.ensurePlatformLayerEnabled(); err != nil {
 		return nil, 0, page, size, nil, err
 	}
-	id, ok := tenant.FromContext(ctx)
-	if !ok || !id.IsPlatform {
+	_, err := requirePlatformIdentity(ctx)
+	if err != nil {
 		return nil, 0, page, size, nil, apperr.ErrForbidden
 	}
 	page, size = pagex.Normalize(page, size)
@@ -249,8 +257,8 @@ func (s *Service) GetTenantByPlatform(ctx context.Context, tenantID int64) (Tena
 	if err := s.ensurePlatformLayerEnabled(); err != nil {
 		return TenantDTO{}, err
 	}
-	id, ok := tenant.FromContext(ctx)
-	if !ok || !id.IsPlatform {
+	_, err := requirePlatformIdentity(ctx)
+	if err != nil {
 		return TenantDTO{}, apperr.ErrForbidden
 	}
 	var row Tenant
@@ -275,8 +283,8 @@ func (s *Service) UpdateTenantStatusByPlatform(ctx context.Context, tenantID int
 	if err := s.ensurePlatformLayerEnabled(); err != nil {
 		return TenantDTO{}, err
 	}
-	id, ok := tenant.FromContext(ctx)
-	if !ok || !id.IsPlatform {
+	id, err := requirePlatformIdentity(ctx)
+	if err != nil {
 		return TenantDTO{}, apperr.ErrForbidden
 	}
 	if req.Status != TenantStatusActive && req.Status != TenantStatusDisabled && req.Status != TenantStatusExpired {
