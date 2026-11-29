@@ -25,6 +25,20 @@ jobs:
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
+      - name: Verify SQL generation
+        shell: bash
+        run: |
+          export GOBIN="$RUNNER_TEMP/sqlc-bin"
+          go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0
+          outputs=':(glob)backend/internal/**/internal/sqlcgen/*.go'
+          # Generation overwrites current outputs but leaves retired files in place.
+          git ls-files -z -- "$outputs" | xargs -0 -r rm --
+          "$GOBIN/sqlc" generate -f backend/db/sqlc.yaml
+          changes=$(git status --porcelain=v1 --untracked-files=all -- "$outputs")
+          if [[ -n "$changes" ]]; then
+            printf '%s\n' "$changes" 'SQL generation differs; regenerate and remove retired outputs.' >&2
+            exit 1
+          fi
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: frontend/package.json

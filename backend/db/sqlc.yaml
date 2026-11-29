@@ -1,170 +1,83 @@
 version: "2"
 sql:
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/identity.sql"
+  - <<: &postgresql
+      engine: postgresql
+      schema: migrations
+    queries: queries/identity.sql
     gen:
       go:
-        package: "sqlcgen"
-        out: "../internal/modules/identity/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
-        omit_unused_structs: true
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/sandbox.sql"
+        <<: &go_options
+          package: sqlcgen
+          sql_package: pgx/v5
+          emit_json_tags: true
+          emit_empty_slices: true
+          omit_unused_structs: true
+        out: ../internal/modules/identity/internal/sqlcgen
+  - <<: *postgresql
+    queries: queries/sandbox.sql
     gen:
       go:
-        package: "sqlcgen"
-        out: "../internal/modules/sandbox/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
+        <<: *go_options
+        out: ../internal/modules/sandbox/internal/sqlcgen
+  - <<: *postgresql
+    queries: queries/judge.sql
+    gen:
+      go:
+        <<: *go_options
+        # The repository's row converters use JudgeTask and SubmissionFingerprint.
         omit_unused_structs: false
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/judge.sql"
+        out: ../internal/modules/judge/internal/sqlcgen
+  - <<: *postgresql
+    queries: queries/sim.sql
     gen:
       go:
-        package: "sqlcgen"
-        out: "../internal/modules/judge/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
-        omit_unused_structs: false
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/sim.sql"
+        <<: *go_options
+        out: ../internal/modules/sim/internal/sqlcgen
+  - <<: *postgresql
+    queries: queries/content.sql
     gen:
       go:
-        package: "sqlcgen"
-        out: "../internal/modules/sim/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
-        omit_unused_structs: false
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/content.sql"
+        <<: *go_options
+        out: ../internal/modules/content/internal/sqlcgen
+  - <<: *postgresql
+    queries: queries/teaching.sql
     gen:
       go:
-        package: "sqlcgen"
-        out: "../internal/modules/content/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
-        omit_unused_structs: true
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/teaching.sql"
+        <<: *go_options
+        out: ../internal/modules/teaching/internal/sqlcgen
+  - <<: *postgresql
+    queries: queries/experiment.sql
     gen:
       go:
-        package: "sqlcgen"
-        out: "../internal/modules/teaching/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
-        omit_unused_structs: true
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/experiment.sql"
+        <<: *go_options
+        out: ../internal/modules/experiment/internal/sqlcgen
+  - <<: *postgresql
+    queries: queries/contest.sql
     gen:
       go:
-        package: "sqlcgen"
-        out: "../internal/modules/experiment/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
-        omit_unused_structs: true
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/contest.sql"
+        <<: *go_options
+        out: ../internal/modules/contest/internal/sqlcgen
+  - <<: *postgresql
+    queries: queries/admin.sql
     gen:
       go:
-        package: "sqlcgen"
-        out: "../internal/modules/contest/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
-        omit_unused_structs: false
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/admin.sql"
+        <<: *go_options
+        out: ../internal/modules/admin/internal/sqlcgen
+  - <<: *postgresql
+    queries: queries/notify.sql
     gen:
       go:
-        package: "sqlcgen"
-        out: "../internal/modules/admin/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
-        omit_unused_structs: true
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/notify.sql"
+        <<: *go_options
+        out: ../internal/modules/notify/internal/sqlcgen
+  - <<: *postgresql
+    queries: queries/grade.sql
     gen:
       go:
-        package: "sqlcgen"
-        out: "../internal/modules/notify/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
-        omit_unused_structs: true
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/grade.sql"
+        <<: *go_options
+        out: ../internal/modules/grade/internal/sqlcgen
+  - <<: *postgresql
+    queries: queries/transfer.sql
     gen:
       go:
-        package: "sqlcgen"
-        out: "../internal/modules/grade/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
-        omit_unused_structs: true
-  - engine: "postgresql"
-    schema:
-      - "migrations"
-    queries:
-      - "queries/transfer.sql"
-    gen:
-      go:
-        package: "sqlcgen"
-        out: "../internal/platform/transfer/internal/sqlcgen"
-        sql_package: "pgx/v5"
-        emit_json_tags: true
-        emit_interface: true
-        emit_empty_slices: true
-        omit_unused_structs: true
+        <<: *go_options
+        out: ../internal/platform/transfer/internal/sqlcgen
