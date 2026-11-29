@@ -6,50 +6,74 @@ import (
 	"strings"
 )
 
-// MaintenancePolicy 描述一个模块维护角色及其唯一允许访问的表集合。
+// MaintenancePolicy 描述一个模块维护角色及其允许执行的表操作。
 type MaintenancePolicy struct {
-	Module         string
-	Role           string
-	Tables         []string // SELECT, INSERT, UPDATE, DELETE
-	ReadOnlyTables []string // SELECT
-	WritesAudit    bool
+	Module string
+	Role   string
+	Grants []TableGrant
+}
+
+type tableOperations string
+
+const (
+	readTable      tableOperations = "SELECT"
+	appendTable    tableOperations = "INSERT"
+	readAppend     tableOperations = "SELECT, INSERT"
+	readWrite      tableOperations = "SELECT, INSERT, UPDATE"
+	readWriteErase tableOperations = "SELECT, INSERT, UPDATE, DELETE"
+)
+
+// TableGrant groups tables that have the same SQL operations. Operations are code-defined, never configuration input.
+type TableGrant struct {
+	Operations tableOperations
+	Tables     []string
 }
 
 var maintenancePolicies = []MaintenancePolicy{
-	{Module: "identity", Role: "chaimir_maintenance_identity", Tables: []string{
-		"platform_admin", "platform_auth_session", "tenant", "tenant_provision_outbox", "tenant_application",
-		"department", "major", "class", "account", "account_role", "account_profile", "auth_session",
-		"sms_code", "activation_code", "sso_config", "import_preview", "import_batch", "audit_log",
+	{Module: "identity", Role: "chaimir_maintenance_identity", Grants: []TableGrant{
+		{readWrite, []string{"platform_admin", "platform_auth_session", "tenant", "tenant_provision_outbox", "tenant_application"}},
+		{readAppend, []string{"account", "account_role", "activation_code", "audit_log"}},
+		{readTable, []string{"auth_session"}},
 	}},
-	{Module: "sandbox", Role: "chaimir_maintenance_sandbox", WritesAudit: true, Tables: []string{
-		"runtime", "runtime_image", "tool", "sandbox_composition", "sandbox_composition_prepull", "sandbox", "sandbox_event", "sandbox_recycle_outbox", "tenant_quota",
+	{Module: "sandbox", Role: "chaimir_maintenance_sandbox", Grants: []TableGrant{
+		{readWriteErase, []string{"runtime", "runtime_image", "tool", "sandbox_composition", "sandbox_composition_prepull", "sandbox", "sandbox_event", "sandbox_recycle_outbox", "tenant_quota"}},
+		{appendTable, []string{"audit_log"}},
 	}},
-	{Module: "judge", Role: "chaimir_maintenance_judge", WritesAudit: true, Tables: []string{
-		"judger", "judge_task", "judge_event_outbox",
+	{Module: "judge", Role: "chaimir_maintenance_judge", Grants: []TableGrant{
+		{readWriteErase, []string{"judger", "judge_task", "judge_event_outbox"}},
+		{appendTable, []string{"audit_log"}},
 	}},
-	{Module: "sim", Role: "chaimir_maintenance_sim", WritesAudit: true,
-		Tables: []string{"sim_package", "sim_package_review"}, ReadOnlyTables: []string{"sim_share"}},
-	{Module: "teaching", Role: "chaimir_maintenance_teaching", Tables: []string{
-		"course", "chapter", "lesson", "assignment", "assignment_item",
-		"submission_judge_outbox", "course_grade_export_request", "teaching_grade_event_outbox",
+	{Module: "sim", Role: "chaimir_maintenance_sim", Grants: []TableGrant{
+		{readWriteErase, []string{"sim_package", "sim_package_review"}},
+		{readTable, []string{"sim_share"}},
+		{appendTable, []string{"audit_log"}},
 	}},
-	{Module: "experiment", Role: "chaimir_maintenance_experiment", Tables: []string{
-		"experiment_instance", "experiment_event_outbox",
+	{Module: "teaching", Role: "chaimir_maintenance_teaching", Grants: []TableGrant{
+		{readWriteErase, []string{"course", "chapter", "lesson", "assignment", "assignment_item",
+			"submission_judge_outbox", "course_grade_export_request", "teaching_grade_event_outbox"}},
 	}},
-	{Module: "contest", Role: "chaimir_maintenance_contest", WritesAudit: true, Tables: []string{
-		"contest", "team", "team_member", "solve_submission", "battle_match", "contest_access_grant",
-		"ladder_rank", "cheat_record", "vuln_source",
+	{Module: "experiment", Role: "chaimir_maintenance_experiment", Grants: []TableGrant{
+		{readWriteErase, []string{"experiment_instance", "experiment_event_outbox"}},
 	}},
-	{Module: "notify", Role: "chaimir_maintenance_notify", WritesAudit: true, Tables: []string{
-		"notification", "system_announcement", "announcement_read",
+	{Module: "contest", Role: "chaimir_maintenance_contest", Grants: []TableGrant{
+		{readWriteErase, []string{"contest", "team", "team_member", "solve_submission", "battle_match", "contest_access_grant",
+			"ladder_rank", "cheat_record", "vuln_source"}},
+		{appendTable, []string{"audit_log"}},
 	}},
-	{Module: "grade", Role: "chaimir_maintenance_grade", Tables: []string{
-		"grade_lock_outbox", "academic_warning",
+	{Module: "notify", Role: "chaimir_maintenance_notify", Grants: []TableGrant{
+		{readWriteErase, []string{"notification", "system_announcement", "announcement_read"}},
+		{appendTable, []string{"audit_log"}},
 	}},
-	{Module: "admin", Role: "chaimir_maintenance_admin", WritesAudit: true, Tables: []string{
-		"audit_export_request", "alert_rule", "alert_event", "platform_statistics", "backup_record", "transfer_task",
+	{Module: "grade", Role: "chaimir_maintenance_grade", Grants: []TableGrant{
+		{readWriteErase, []string{"grade_lock_outbox", "academic_warning"}},
 	}},
-	{Module: "transfer", Role: "chaimir_maintenance_transfer", Tables: []string{"transfer_task"}},
+	{Module: "admin", Role: "chaimir_maintenance_admin", Grants: []TableGrant{
+		{readWriteErase, []string{"audit_export_request", "alert_rule", "alert_event", "platform_statistics", "backup_record", "transfer_task"}},
+		{appendTable, []string{"audit_log"}},
+	}},
+	{Module: "transfer", Role: "chaimir_maintenance_transfer", Grants: []TableGrant{
+		{readWriteErase, []string{"transfer_task"}},
+	}},
 }
 
 // MaintenancePolicies 返回模块维护策略副本,供部署期授权与测试共同校验。
@@ -73,7 +97,9 @@ func MaintenancePolicyForModule(module string) (MaintenancePolicy, bool) {
 }
 
 func (p MaintenancePolicy) clone() MaintenancePolicy {
-	p.Tables = slices.Clone(p.Tables)
-	p.ReadOnlyTables = slices.Clone(p.ReadOnlyTables)
+	p.Grants = slices.Clone(p.Grants)
+	for i := range p.Grants {
+		p.Grants[i].Tables = slices.Clone(p.Grants[i].Tables)
+	}
 	return p
 }

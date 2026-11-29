@@ -4,7 +4,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -30,11 +29,9 @@ import (
 
 const appRoleName = "chaimir_app"
 
-// grantMaintenanceRoleSQL 在数据库内安全引用动态标识符,避免部署命令拼接维护角色 DDL。
-const grantMaintenanceRoleSQL = `DO $$
+const prepareMaintenanceRoleSQL = `DO $$
 DECLARE
   maintenance_role text := current_setting('chaimir.migration.maintenance_role');
-  table_name text;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = maintenance_role) THEN
     EXECUTE format('CREATE ROLE %I NOLOGIN BYPASSRLS', maintenance_role);
@@ -45,19 +42,6 @@ BEGIN
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), maintenance_role);
   EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', maintenance_role);
   EXECUTE format('REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM %I', maintenance_role);
-  FOR table_name IN
-    SELECT jsonb_array_elements_text(current_setting('chaimir.migration.maintenance_tables')::jsonb)
-  LOOP
-    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE %I TO %I', table_name, maintenance_role);
-  END LOOP;
-  FOR table_name IN
-    SELECT jsonb_array_elements_text(current_setting('chaimir.migration.maintenance_read_tables')::jsonb)
-  LOOP
-    EXECUTE format('GRANT SELECT ON TABLE %I TO %I', table_name, maintenance_role);
-  END LOOP;
-  IF current_setting('chaimir.migration.maintenance_audit')::boolean THEN
-    EXECUTE format('GRANT INSERT ON TABLE audit_log TO %I', maintenance_role);
-  END IF;
   EXECUTE format('GRANT %I TO %I', maintenance_role, session_user);
 END $$;`
 
@@ -138,23 +122,21 @@ func grantMaintenanceRoles(ctx context.Context, pg config.PostgresConfig) (resul
 		}
 	}()
 	for _, policy := range db.MaintenancePolicies() {
-		tablesJSON, err := json.Marshal(policy.Tables)
-		if err != nil {
-			return fmt.Errorf("编码模块维护角色 %s 表策略失败: %w", policy.Module, err)
-		}
-		readTablesJSON, err := json.Marshal(append([]string{}, policy.ReadOnlyTables...))
-		if err != nil {
-			return fmt.Errorf("编码模块维护角色 %s 只读表策略失败: %w", policy.Module, err)
-		}
-		if _, err := tx.ExecContext(grantCtx, `SELECT
-  set_config('chaimir.migration.maintenance_role', $1, true),
-  set_config('chaimir.migration.maintenance_tables', $2, true),
-  set_config('chaimir.migration.maintenance_read_tables', $3, true),
-  set_config('chaimir.migration.maintenance_audit', $4::boolean::text, true)`, policy.Role, string(tablesJSON), string(readTablesJSON), policy.WritesAudit); err != nil {
+		if _, err := tx.ExecContext(grantCtx, "SELECT set_config('chaimir.migration.maintenance_role', $1, true)", policy.Role); err != nil {
 			return fmt.Errorf("设置模块维护角色 %s 授权参数失败: %w", policy.Module, err)
 		}
-		if _, err := tx.ExecContext(grantCtx, grantMaintenanceRoleSQL); err != nil {
-			return fmt.Errorf("授权模块维护角色 %s 失败: %w", policy.Module, err)
+		if _, err := tx.ExecContext(grantCtx, prepareMaintenanceRoleSQL); err != nil {
+			return fmt.Errorf("准备模块维护角色 %s 失败: %w", policy.Module, err)
+		}
+		for _, grant := range policy.Grants {
+			tables := make([]string, len(grant.Tables))
+			for i, table := range grant.Tables {
+				tables[i] = "public." + quoteIdentifier(table)
+			}
+			stmt := fmt.Sprintf("GRANT %s ON TABLE %s TO %s", grant.Operations, strings.Join(tables, ", "), quoteIdentifier(policy.Role))
+			if _, err := tx.ExecContext(grantCtx, stmt); err != nil {
+				return fmt.Errorf("授予模块维护角色 %s 对 %s 的 %s 权限失败: %w", policy.Module, strings.Join(grant.Tables, ", "), grant.Operations, err)
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {

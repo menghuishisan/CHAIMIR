@@ -217,6 +217,29 @@ def verify_database(args, host_env, cfg, psql, mode):
         migrate("migrate-and-seed", BOOTSTRAP_PLATFORM_ADMIN_PASSWORD="New!7" + secrets.token_hex(16))
     require(sql(snapshot) == before, f"{mode}: rerun/conflict changed existing bootstrap state")
 
+    identity_role = "SET LOCAL ROLE chaimir_maintenance_identity; "
+    for table in ("account", "account_role", "activation_code", "audit_log", "auth_session"):
+        expected_insert = "f" if table == "auth_session" else "t"
+        rights = sql(identity_role + f"SELECT has_table_privilege('{table}', 'SELECT'), "
+                     f"has_table_privilege('{table}', 'INSERT'), "
+                     f"has_any_column_privilege('{table}', 'UPDATE,REFERENCES'), "
+                     f"has_table_privilege('{table}', 'DELETE,TRUNCATE,TRIGGER')")
+        require(rights.splitlines()[-1] == f"t|{expected_insert}|f|f",
+                f"{mode}: unexpected identity platform access to {table}")
+    sql(identity_role + "UPDATE audit_log SET action = 'ci-rewrite' WHERE false",
+        error="permission denied for table audit_log")
+    sql(identity_role + "UPDATE auth_session SET status = 2 WHERE false",
+        error="permission denied for table auth_session")
+    provision = sql("BEGIN; " + identity_role + """
+WITH candidate AS (SELECT id FROM tenant_provision_outbox WHERE status = 1 LIMIT 1 FOR UPDATE SKIP LOCKED),
+claimed AS (UPDATE tenant_provision_outbox o SET status = 2, lease_token = 'ci-provision',
+            lease_until = now() + interval '1 minute' FROM candidate c WHERE o.id = c.id RETURNING o.tenant_id)
+SELECT coalesce(string_agg(tenant_id::text, ','), '-') FROM claimed;
+ROLLBACK;
+""")
+    require((SCHOOL_ID if mode == "school" else "-") in provision.splitlines(),
+            f"{mode}: identity maintenance must be able to lock and update the provisioning outbox")
+
     judge_role = "SET LOCAL ROLE chaimir_maintenance_judge; "
     allowed = sql(judge_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
                   "SELECT count(*) >= 0 FROM judger; SELECT count(*) >= 0 FROM judge_task; "
@@ -323,6 +346,8 @@ ROLLBACK;
                 "has_table_privilege('alert_evaluation', 'UPDATE')", application=True) == "t|t|t",
             f"{mode}: alert evaluation must remain writable in school RLS transactions")
     for module, tables in (
+        ("identity", ("department", "major", "class", "account_profile", "sms_code", "sso_config",
+                      "import_preview", "import_batch")),
         ("judge", ("judge_result", "submission_fingerprint")),
         ("sim", ("sim_session", "sim_action_log")),
         ("experiment", ("experiment", "experiment_group", "group_member", "checkpoint_result", "experiment_report")),
@@ -364,6 +389,22 @@ ROLLBACK;
         require(sql("SELECT code, deploy_mode FROM tenant ORDER BY code") == expected, "acceptance tenant modes")
         require(sql(f"SET app.tenant_id = '{SCHOOL_ID}'; SELECT count(*) FROM course", application=True)
                 .splitlines()[-1] == "1", "primary tenant course visibility")
+        require(sql(identity_role + "SELECT s.tenant_id FROM auth_session s JOIN account a "
+                    "ON a.id = s.account_id AND a.tenant_id = s.tenant_id "
+                    "JOIN tenant t ON t.id = a.tenant_id WHERE s.device_info = 'acceptance-seed-revoked'")
+                .splitlines()[-1] == SCHOOL_ID, "identity role must locate the seeded tenant credential")
+        inserted = sql("BEGIN; " + identity_role + f"""
+INSERT INTO activation_code (id, tenant_id, account_id, code_hash, status, expire_at)
+SELECT 1, tenant_id, account_id, 'ci-platform-activation', 1, now() + interval '1 hour'
+FROM auth_session WHERE device_info = 'acceptance-seed-revoked'
+RETURNING tenant_id;
+INSERT INTO audit_log (id, tenant_id, actor_id, actor_role, action, target_type, detail)
+VALUES (1, {SCHOOL_ID}, 0, 1, 'ci.platform.activation', 'account', '{{}}');
+SELECT action FROM audit_log WHERE id = 1;
+ROLLBACK;
+""")
+        require(SCHOOL_ID in inserted.splitlines() and "ci.platform.activation" in inserted.splitlines(),
+                "identity role must create an activation code and append audit in the platform transaction")
         if mode == "saas":
             isolation = int(sql(f"SELECT id FROM tenant WHERE code = '{ISOLATION_CODE}'"))
             require(sql(f"SET app.tenant_id = '{isolation}'; SELECT count(*) FROM course; SELECT count(*) FROM account",
