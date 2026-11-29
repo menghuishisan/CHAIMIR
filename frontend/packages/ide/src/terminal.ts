@@ -49,18 +49,19 @@ export async function mountTerminal(
     for (let index = 0; index < data.length; index += 1) bytes[index] = data.charCodeAt(index)
     options.onBinary?.(buffer)
   })
+  const resizeSubscription = options.onResize && terminal.onResize(options.onResize)
 
   return {
     write: (data) => terminal.write(data),
     clear: () => terminal.clear(),
     focus: () => terminal.focus(),
     getSize: () => ({ cols: terminal.cols, rows: terminal.rows }),
-    onResize: (listener) => terminal.onResize(listener),
     dispose: () => {
       disposed = true
       observer.disconnect()
       dataSubscription.dispose()
       binarySubscription.dispose()
+      resizeSubscription?.dispose()
       terminal.dispose()
     },
   }

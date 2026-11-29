@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
-import { mountTerminal, type MountedTerminal } from '@chaimir/ide'
+import { mountTerminal, type MountedTerminal, type TerminalDimensions } from '@chaimir/ide'
 import { Button } from '@chaimir/ui'
 import { useTicketedWebSocket } from '../../../../hooks/useTicketedWebSocket'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import type { SandboxWorkspaceApi } from './types'
 
 const encoder = new TextEncoder()
+
+function encodeSize({ cols, rows }: TerminalDimensions) {
+  return JSON.stringify({ Width: cols, Height: rows })
+}
 
 // 透传终端字节流，不在前端分行或解释命令。
 export function TerminalPanel({
@@ -27,7 +31,12 @@ export function TerminalPanel({
   const socket = useTicketedWebSocket({
     url: ready ? url : undefined,
     onBinaryMessage: (data) => terminalRef.current?.write(data),
-    onOpen: () => terminalRef.current?.focus(),
+    onOpen: () => {
+      const terminal = terminalRef.current
+      if (!terminal) return
+      socket.send(encodeSize(terminal.getSize()))
+      terminal.focus()
+    },
   })
   const send = socket.send
 
@@ -43,6 +52,7 @@ export function TerminalPanel({
     void mountTerminal(container, {
       onData: (data) => send(encoder.encode(data).buffer),
       onBinary: (data) => send(data),
+      onResize: (size) => send(encodeSize(size)),
     })
       .then((terminal) => {
         if (disposed) {
@@ -64,17 +74,6 @@ export function TerminalPanel({
       setReady(false)
     }
   }, [mountAttempt, sandboxId, send])
-
-  useEffect(() => {
-    const terminal = terminalRef.current
-    if (!ready || socket.status !== 'open' || !terminal) return
-    const sendSize = ({ cols, rows }: { cols: number; rows: number }) => {
-      send(JSON.stringify({ Width: cols, Height: rows }))
-    }
-    sendSize(terminal.getSize())
-    const subscription = terminal.onResize(sendSize)
-    return () => subscription.dispose()
-  }, [ready, socket.status, send])
 
   return (
     <div className="flex h-full min-h-0 flex-col">

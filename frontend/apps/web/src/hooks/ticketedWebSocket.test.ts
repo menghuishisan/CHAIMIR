@@ -39,8 +39,11 @@ function setup(t: TestContext) {
   return {
     sockets,
     events,
-    start: (issue: (url: string) => Promise<string | null>) => startTicketedWebSocket(url, issue, {
-      onStatus: (event) => events.push(event),
+    start: (issue: (url: string) => Promise<string | null>, onOpen?: () => void) => startTicketedWebSocket(url, issue, {
+      onStatus: (event) => {
+        events.push(event)
+        if (event.type === 'open') onOpen?.()
+      },
       onMessage: (text) => events.push(text),
       onBinaryMessage: (bytes) => events.push([...bytes]),
     }),
@@ -65,7 +68,9 @@ test('a released attempt drops a late ticket or a late ticket error', async (t) 
 test('one ticket opens one socket, preserving the target and ordered text and bytes', async (t) => {
   const { start, events, sockets } = setup(t)
   const requested: string[] = []
-  const attempt = start(async (target) => { requested.push(target); return 'one + ticket' })
+  const attempt = start(async (target) => { requested.push(target); return 'one + ticket' }, () => {
+    assert.equal(attempt.send('size'), true)
+  })
   assert.equal(attempt.send('before-ticket'), false)
   await setImmediate()
   assert.deepEqual(requested, [url])
@@ -83,8 +88,7 @@ test('one ticket opens one socket, preserving the target and ordered text and by
   socket.onmessage?.({ data: 'text' })
   assert.deepEqual(events, [{ type: 'open' }, [0xe4, 0xb8], [0xad], 'text'])
   assert.equal(attempt.send(first), true)
-  assert.equal(attempt.send('size'), true)
-  assert.deepEqual(socket.sent, [first, 'size'])
+  assert.deepEqual(socket.sent, ['size', first])
   attempt.close()
   attempt.close()
   socket.onmessage?.({ data: 'old' })
