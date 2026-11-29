@@ -239,18 +239,28 @@ def verify_database(args, host_env, cfg, psql, mode):
                   "SELECT count(*) FROM claimed")
     require(allowed.splitlines()[-3:] == ["chaimir_maintenance_grade|f", "0", "0"],
             f"{mode}: M11 maintenance must retain lock outbox and warning delivery access, without audit inserts")
+    notify_role = "SET LOCAL ROLE chaimir_maintenance_notify; "
+    allowed = sql(notify_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'), "
+                  "has_table_privilege('system_announcement', 'INSERT'); "
+                  "WITH cleaned AS (UPDATE notification SET deleted_at = now() WHERE false RETURNING id) "
+                  "SELECT count(*) FROM cleaned; "
+                  "SELECT count(*) >= 0 FROM system_announcement a LEFT JOIN announcement_read r "
+                  "ON r.announcement_id = a.id")
+    require(allowed.splitlines()[-3:] == ["chaimir_maintenance_notify|t|t", "0", "t"],
+            f"{mode}: M10 maintenance must retain inbox cleanup, platform announcement and audit access")
     for module, tables in (
         ("judge", ("judge_result", "submission_fingerprint")),
         ("experiment", ("experiment", "experiment_group", "group_member", "checkpoint_result", "experiment_report")),
         ("grade", ("grade_level_config", "semester", "grade_review", "student_semester_grade", "grade_appeal",
                    "grade_update_cursor", "transcript_record")),
+        ("notify", ("notification_template", "notification_preference")),
     ):
         role_sql = f"SET LOCAL ROLE chaimir_maintenance_{module}; "
         for table in tables:
             sql(role_sql + f"SELECT 1 FROM {table} LIMIT 1", error=f"permission denied for table {table}")
             rights = sql(role_sql + f"SELECT has_any_column_privilege('{table}', 'SELECT,INSERT,UPDATE,REFERENCES'), "
                          f"has_table_privilege('{table}', 'DELETE,TRUNCATE,TRIGGER')")
-            require(rights.splitlines()[-1] == "f|f", f"{mode}: {module} maintenance has privileges on tenant-only {table}")
+            require(rights.splitlines()[-1] == "f|f", f"{mode}: {module} maintenance has privileges on non-maintenance {table}")
 
     # A listener can detect even a connect attempt without talking to either real dependency.
     if mode == "school":
