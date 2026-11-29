@@ -17,8 +17,11 @@ import (
 
 // GetMe 读取当前登录账号信息,手机号只返回脱敏展示。
 func (s *Service) GetMe(ctx context.Context) (MeResponse, error) {
-	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	id, err := personalSessionIdentity(ctx)
 	if err != nil {
+		return MeResponse{}, err
+	}
+	if err := validatePersonalAccount(id); err != nil {
 		return MeResponse{}, err
 	}
 	if id.IsPlatform {
@@ -53,18 +56,18 @@ func (s *Service) GetMe(ctx context.Context) (MeResponse, error) {
 
 // ChangeMyPassword 校验旧密码后更新为新密码,保留当前会话并吊销其他设备会话。
 func (s *Service) ChangeMyPassword(ctx context.Context, currentSessionID int64, req ChangePasswordRequest) error {
-	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	id, err := personalSessionIdentity(ctx)
 	if err != nil {
 		return err
 	}
 	if currentSessionID <= 0 {
 		return apperr.ErrIdentitySessionContextMissing
 	}
+	if err := validatePersonalAccount(id); err != nil {
+		return err
+	}
 	if id.IsPlatform {
 		return s.changePlatformPassword(ctx, id.AccountID, currentSessionID, req)
-	}
-	if id.TenantID <= 0 || id.AccountID <= 0 {
-		return apperr.ErrForbidden
 	}
 	if err := ValidatePassword(req.NewPassword); err != nil {
 		return err
@@ -164,15 +167,15 @@ func (s *Service) ChangeMyPhone(ctx context.Context, req ChangePhoneRequest) err
 // ListMySessions 读取当前账号的服务端 Refresh 会话,不返回任何令牌明文或哈希;
 // currentSessionID 来自本次请求的访问令牌,据此标出「这台设备」。
 func (s *Service) ListMySessions(ctx context.Context, currentSessionID int64) ([]SessionDTO, error) {
-	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	id, err := personalSessionIdentity(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := validatePersonalAccount(id); err != nil {
 		return nil, err
 	}
 	if id.IsPlatform {
 		return s.listPlatformSessions(ctx, id.AccountID, currentSessionID)
-	}
-	if id.TenantID <= 0 || id.AccountID <= 0 {
-		return nil, apperr.ErrForbidden
 	}
 	var sessions []AuthSession
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
@@ -194,9 +197,6 @@ func (s *Service) ListMySessions(ctx context.Context, currentSessionID int64) ([
 
 // getPlatformMe 返回平台管理员个人信息,平台账号不属于任何租户。
 func (s *Service) getPlatformMe(ctx context.Context, accountID int64) (MeResponse, error) {
-	if accountID <= 0 {
-		return MeResponse{}, apperr.ErrForbidden
-	}
 	var admin PlatformAdmin
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		row, err := tx.GetPlatformAdminByID(ctx, accountID)
@@ -216,9 +216,6 @@ func (s *Service) getPlatformMe(ctx context.Context, accountID int64) (MeRespons
 
 // changePlatformPassword 校验平台管理员旧密码并保留当前会话、吊销其他会话。
 func (s *Service) changePlatformPassword(ctx context.Context, accountID, currentSessionID int64, req ChangePasswordRequest) error {
-	if accountID <= 0 {
-		return apperr.ErrForbidden
-	}
 	if err := ValidatePassword(req.NewPassword); err != nil {
 		return err
 	}
@@ -269,9 +266,6 @@ func (s *Service) changePlatformPassword(ctx context.Context, accountID, current
 
 // listPlatformSessions 返回平台管理员服务端会话列表,不暴露 Refresh 哈希。
 func (s *Service) listPlatformSessions(ctx context.Context, accountID, currentSessionID int64) ([]SessionDTO, error) {
-	if accountID <= 0 {
-		return nil, apperr.ErrForbidden
-	}
 	var sessions []PlatformAuthSession
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		rows, err := tx.ListPlatformAuthSessionsByAdmin(ctx, accountID)
@@ -305,11 +299,26 @@ func ensurePhoneAvailableInTx(ctx context.Context, tx TxStore, id tenant.Identit
 	return nil
 }
 
-// requireTenantSession 读取当前租户登录身份,拒绝平台身份进入租户个人中心。
-func requireTenantSession(ctx context.Context) (tenant.Identity, error) {
+func validatePersonalAccount(id tenant.Identity) error {
+	if id.AccountID <= 0 || (!id.IsPlatform && id.TenantID <= 0) {
+		return apperr.ErrForbidden
+	}
+	return nil
+}
+
+func personalSessionIdentity(ctx context.Context) (tenant.Identity, error) {
 	id, ok := tenant.FromContext(ctx)
 	if !ok {
 		return tenant.Identity{}, apperr.ErrUnauthorized
+	}
+	return id, nil
+}
+
+// requireTenantSession 读取当前租户登录身份,拒绝平台身份进入租户个人中心。
+func requireTenantSession(ctx context.Context) (tenant.Identity, error) {
+	id, err := personalSessionIdentity(ctx)
+	if err != nil {
+		return tenant.Identity{}, err
 	}
 	if id.IsPlatform || id.TenantID <= 0 || id.AccountID <= 0 {
 		return tenant.Identity{}, apperr.ErrForbidden

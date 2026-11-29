@@ -1,0 +1,394 @@
+// identity session_current_test 验证会话列表标出发起本次请求的会话,其余会话不标。
+package identity
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+
+	"chaimir/internal/platform/auth"
+	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/tenant"
+	"chaimir/pkg/apperr"
+	"chaimir/pkg/crypto"
+)
+
+// TestToSessionDTOMarksOnlyRequestingSession 覆盖租户会话与平台会话两条转换路径。
+func TestToSessionDTOMarksOnlyRequestingSession(t *testing.T) {
+	t.Parallel()
+
+	const current = int64(910000000000000101)
+	const other = int64(910000000000000102)
+
+	if dto := ToSessionDTO(AuthSession{ID: current}, current); !dto.Current {
+		t.Fatalf("租户会话 %d 是本次请求的会话,应标为当前设备", current)
+	}
+	if dto := ToSessionDTO(AuthSession{ID: other}, current); dto.Current {
+		t.Fatalf("租户会话 %d 不是本次请求的会话,不应标为当前设备", other)
+	}
+	if dto := ToPlatformSessionDTO(PlatformAuthSession{ID: current}, current); !dto.Current {
+		t.Fatalf("平台会话 %d 是本次请求的会话,应标为当前设备", current)
+	}
+	if dto := ToPlatformSessionDTO(PlatformAuthSession{ID: other}, current); dto.Current {
+		t.Fatalf("平台会话 %d 不是本次请求的会话,不应标为当前设备", other)
+	}
+}
+
+type loginFlowContextKey struct{}
+
+type loginFlowStore struct {
+	Store
+	account              Account
+	tenant               Tenant
+	sessions             map[int64]AuthSession
+	admin                PlatformAdmin
+	platforms            map[int64]PlatformAuthSession
+	audits               []WriteAuditInput
+	clearErr, auditErr   error
+	createErr, commitErr error
+	sequence             int64
+}
+
+type loginFlowTx struct {
+	TxStore
+	store *loginFlowStore
+}
+
+func (s *loginFlowStore) Generate() int64 {
+	s.sequence++
+	return s.sequence + 100
+}
+
+func (s *loginFlowStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	before := *s
+	s.sessions = make(map[int64]AuthSession, len(before.sessions))
+	for id, session := range before.sessions {
+		s.sessions[id] = session
+	}
+	s.platforms = make(map[int64]PlatformAuthSession, len(before.platforms))
+	for id, session := range before.platforms {
+		s.platforms[id] = session
+	}
+	tx := &loginFlowTx{store: s}
+	err := fn(context.WithValue(ctx, loginFlowContextKey{}, tx), tx)
+	if err == nil {
+		err = s.commitErr
+	}
+	if err != nil {
+		*s = before
+		return err
+	}
+	return nil
+}
+
+func (s *loginFlowStore) PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
+	return s.TenantTx(ctx, 0, fn)
+}
+
+func (s *loginFlowStore) PlatformTxIfPresent(ctx context.Context, fn func(context.Context, TxStore) error) (bool, error) {
+	return s.TenantTxIfPresent(ctx, 0, fn)
+}
+
+func (s *loginFlowStore) TenantTxIfPresent(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) (bool, error) {
+	tx, ok := ctx.Value(loginFlowContextKey{}).(*loginFlowTx)
+	if !ok {
+		return false, nil
+	}
+	return true, fn(ctx, tx)
+}
+
+func (tx *loginFlowTx) GetTenantByID(context.Context, int64) (Tenant, error) {
+	return tx.store.tenant, nil
+}
+func (tx *loginFlowTx) GetAccount(context.Context, int64) (Account, error) {
+	return tx.store.account, nil
+}
+func (tx *loginFlowTx) LockAccount(context.Context, int64, int64) error { return nil }
+func (tx *loginFlowTx) ClearPasswordFailure(context.Context, int64, int64) error {
+	if tx.store.clearErr != nil {
+		return tx.store.clearErr
+	}
+	tx.store.account.PwdFailedCount = 0
+	tx.store.account.LockedUntil = nil
+	return nil
+}
+func (tx *loginFlowTx) RevokeAccountSessions(context.Context, int64, int64) error {
+	for id, session := range tx.store.sessions {
+		session.Status = SessionStatusRevoked
+		tx.store.sessions[id] = session
+	}
+	return nil
+}
+func (tx *loginFlowTx) CreateAuthSession(_ context.Context, in CreateSessionInput) (AuthSession, error) {
+	if tx.store.createErr != nil {
+		return AuthSession{}, tx.store.createErr
+	}
+	session := AuthSession{ID: in.ID, LoginID: in.LoginID, TenantID: in.TenantID, AccountID: in.AccountID, RefreshTokenHash: in.RefreshTokenHash, DeviceInfo: in.DeviceInfo, IP: in.IP, ExpireAt: in.ExpireAt, Status: SessionStatusActive}
+	tx.store.sessions[session.ID] = session
+	return session, nil
+}
+
+func (tx *loginFlowTx) GetAuthSessionByID(_ context.Context, _, id int64) (AuthSession, error) {
+	return tx.store.sessions[id], nil
+}
+
+func (tx *loginFlowTx) RevokeAuthSession(_ context.Context, _, id int64) error {
+	session := tx.store.sessions[id]
+	if session.Status != SessionStatusActive {
+		return apperr.ErrIdentitySessionInvalid
+	}
+	session.Status = SessionStatusRevoked
+	tx.store.sessions[id] = session
+	return nil
+}
+
+func (tx *loginFlowTx) LockPlatformAdmin(context.Context, int64) error { return nil }
+func (tx *loginFlowTx) GetPlatformAdminByID(context.Context, int64) (PlatformAdmin, error) {
+	return tx.store.admin, nil
+}
+func (tx *loginFlowTx) GetPlatformAuthSessionByID(_ context.Context, id int64) (PlatformAuthSession, error) {
+	return tx.store.platforms[id], nil
+}
+func (tx *loginFlowTx) RevokePlatformSessions(context.Context, int64) error {
+	for id, session := range tx.store.platforms {
+		session.Status = SessionStatusRevoked
+		tx.store.platforms[id] = session
+	}
+	return nil
+}
+func (tx *loginFlowTx) RevokePlatformAuthSession(_ context.Context, id int64) error {
+	session := tx.store.platforms[id]
+	if session.Status != SessionStatusActive {
+		return apperr.ErrIdentitySessionInvalid
+	}
+	session.Status = SessionStatusRevoked
+	tx.store.platforms[id] = session
+	return nil
+}
+func (tx *loginFlowTx) CreatePlatformAuthSession(_ context.Context, in CreatePlatformSessionInput) (PlatformAuthSession, error) {
+	if tx.store.createErr != nil {
+		return PlatformAuthSession{}, tx.store.createErr
+	}
+	session := PlatformAuthSession{ID: in.ID, PlatformAdminID: in.PlatformAdminID, RefreshTokenHash: in.RefreshTokenHash, DeviceInfo: in.DeviceInfo, IP: in.IP, ExpireAt: in.ExpireAt, Status: SessionStatusActive}
+	tx.store.platforms[session.ID] = session
+	return session, nil
+}
+func (tx *loginFlowTx) WriteAudit(_ context.Context, in WriteAuditInput) error {
+	if tx.store.auditErr != nil {
+		return tx.store.auditErr
+	}
+	tx.store.audits = append(tx.store.audits, in)
+	return nil
+}
+
+func newLoginFlow(t *testing.T, passwordHash string) (*loginFlowStore, *Service) {
+	t.Helper()
+	cipher, err := crypto.NewCipher(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	phone, err := cipher.Encrypt([]byte("13800138000"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &loginFlowStore{
+		account:   Account{ID: 7, TenantID: 3, Status: AccountStatusActive, PasswordHash: passwordHash, PhoneEnc: phone, PwdFailedCount: 2},
+		tenant:    Tenant{ID: 3, Status: TenantStatusActive},
+		sessions:  map[int64]AuthSession{9: {ID: 9, LoginID: 8, TenantID: 3, AccountID: 7, Status: SessionStatusActive, ExpireAt: time.Now().Add(time.Hour)}},
+		admin:     PlatformAdmin{ID: 7, Status: TenantStatusActive},
+		platforms: map[int64]PlatformAuthSession{9: {ID: 9, PlatformAdminID: 7, Status: SessionStatusActive, ExpireAt: time.Now().Add(time.Hour)}},
+	}
+	cfg := config.AuthConfig{JWTSigningKey: "test-only-signing-key", JWTIssuer: "login-flow", AccessTTLMin: 15, RefreshTTLDay: 7}
+	return store, &Service{store: store, ids: store, cipher: cipher, hmacKey: []byte("test-only-hmac-key"), auth: auth.NewManager(cfg), authCfg: cfg, auditWriter: &AuditWriter{store: store, ids: store}}
+}
+
+func TestRefreshCredentialsAndRollback(t *testing.T) {
+	for _, platform := range []bool{false, true} {
+		kind := "tenant"
+		if platform {
+			kind = "platform"
+		}
+		for _, scenario := range []string{"success", "replay", "replay audit failure", "hash failure", "create failure", "commit failure", "replay commit failure"} {
+			t.Run(kind+"/"+scenario, func(t *testing.T) {
+				store, svc := newLoginFlow(t, "")
+				svc.deploy.Mode = config.DeployModeSaaS
+				store.account.MustChangePwd = true
+				failure := errors.New("storage unavailable")
+				switch scenario {
+				case "hash failure":
+					svc.hmacKey = nil
+				case "create failure":
+					store.createErr = failure
+				case "commit failure":
+					store.commitErr = failure
+				}
+				if scenario == "replay" || scenario == "replay audit failure" || scenario == "replay commit failure" {
+					old := store.sessions[9]
+					old.Status = SessionStatusRevoked
+					store.sessions[9] = old
+					old.ID, old.Status = 10, SessionStatusActive
+					store.sessions[10] = old
+					oldPlatform := store.platforms[9]
+					oldPlatform.Status = SessionStatusRevoked
+					store.platforms[9] = oldPlatform
+					oldPlatform.ID, oldPlatform.Status = 10, SessionStatusActive
+					store.platforms[10] = oldPlatform
+					if scenario == "replay audit failure" {
+						store.auditErr = failure
+					}
+					if scenario == "replay commit failure" {
+						store.commitErr = failure
+					}
+				}
+				beforeSessions, beforePlatforms := store.sessions, store.platforms
+				var out LoginResponse
+				var err error
+				if platform {
+					out, err = svc.refreshPlatformSession(context.Background(), store.platforms[9], "refresh device", "127.0.0.1")
+				} else {
+					out, err = svc.refreshTenantSession(context.Background(), store.sessions[9], "refresh device", "127.0.0.1")
+				}
+				if scenario == "success" {
+					if err != nil {
+						t.Fatal(err)
+					}
+					claims, err := svc.auth.VerifyAccess(out.AccessToken)
+					if err != nil {
+						t.Fatal(err)
+					}
+					refreshHash, err := svc.hashSecret(out.RefreshToken)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var gotHash, device, ip string
+					var active bool
+					if platform {
+						session := store.platforms[claims.SessionID]
+						gotHash, device, ip = session.RefreshTokenHash, session.DeviceInfo, session.IP
+						active = session.Status == SessionStatusActive && store.platforms[9].Status == SessionStatusRevoked
+					} else {
+						session := store.sessions[claims.SessionID]
+						if session.ID == 9 || session.LoginID != beforeSessions[9].LoginID {
+							t.Fatalf("refresh replaced the login instead of just the credential: %+v", session)
+						}
+						gotHash, device, ip = session.RefreshTokenHash, session.DeviceInfo, session.IP
+						active = session.Status == SessionStatusActive && store.sessions[9].Status == SessionStatusRevoked
+					}
+					wantTenant := int64(3)
+					if platform {
+						wantTenant = 0
+					}
+					if !active || gotHash != refreshHash || gotHash == out.RefreshToken || device != "refresh device" || ip != "127.0.0.1" || claims.AccountID != 7 || claims.TenantID != wantTenant || claims.IsPlatform != platform || out.MustChangePwd != !platform {
+						t.Fatal("refresh credentials do not match current authority or persisted session")
+					}
+					return
+				}
+				if err == nil || out.AccessToken != "" || out.RefreshToken != "" {
+					t.Fatalf("failed refresh returned credentials: %v", err)
+				}
+				if scenario == "replay" {
+					if !errors.Is(err, apperr.ErrIdentitySessionInvalid) || len(store.audits) != 1 || store.audits[0].Action != "auth.refresh.replay" {
+						t.Fatalf("replay did not commit rejection and audit: %v", err)
+					}
+					if (platform && store.platforms[10].Status != SessionStatusRevoked) || (!platform && store.sessions[10].Status != SessionStatusRevoked) {
+						t.Fatal("replay left rotated session active")
+					}
+					return
+				}
+				if scenario != "hash failure" && !errors.Is(err, failure) {
+					t.Fatalf("lost storage error: %v", err)
+				}
+				if !reflect.DeepEqual(store.sessions, beforeSessions) || !reflect.DeepEqual(store.platforms, beforePlatforms) || len(store.audits) != 0 {
+					t.Fatal("failed refresh committed rotation or replay revocation")
+				}
+			})
+		}
+	}
+}
+
+func TestPasswordLoginCommitsFailureResetWithSession(t *testing.T) {
+	const password = "Password123"
+	hash, err := crypto.HashPassword(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"success", "clear failure", "audit failure", "display failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			store, svc := newLoginFlow(t, hash)
+			failure := errors.New("storage unavailable")
+			switch scenario {
+			case "clear failure":
+				store.clearErr = failure
+			case "audit failure":
+				store.auditErr = failure
+			case "display failure":
+				store.account.PhoneEnc = []byte("broken ciphertext")
+			}
+			before := store.account
+			out, err := svc.finishPasswordLogin(context.Background(), 3, 7, password, "device", "127.0.0.1")
+			if scenario != "success" {
+				if err == nil || out.AccessToken != "" || out.RefreshToken != "" {
+					t.Fatalf("failed login returned credentials: %v", err)
+				}
+				if scenario != "display failure" && !errors.Is(err, failure) {
+					t.Fatalf("lost storage error: %v", err)
+				}
+				if !reflect.DeepEqual(store.account, before) || len(store.sessions) != 1 || store.sessions[9].Status != SessionStatusActive || len(store.audits) != 0 {
+					t.Fatalf("failed login committed account, session or audit changes: failures=%d sessions=%v audits=%v", store.account.PwdFailedCount, store.sessions, store.audits)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			claims, err := svc.auth.VerifyAccess(out.AccessToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := store.sessions[claims.SessionID]
+			refreshHash, err := svc.hashSecret(out.RefreshToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if claims.AccountID != 7 || claims.TenantID != 3 || session.Status != SessionStatusActive || session.RefreshTokenHash != refreshHash || session.RefreshTokenHash == out.RefreshToken || session.DeviceInfo != "device" || session.IP != "127.0.0.1" {
+				t.Fatal("returned credentials do not match persisted session")
+			}
+			if store.account.PwdFailedCount != 0 || store.sessions[9].Status != SessionStatusRevoked || len(store.audits) != 1 || store.audits[0].Action != "auth.login" {
+				t.Fatal("successful login did not commit failure reset, single-session replacement and audit together")
+			}
+		})
+	}
+}
+
+func TestPersonalSessionRejections(t *testing.T) {
+	svc := &Service{}
+	for _, tc := range []struct {
+		name                      string
+		ctx                       context.Context
+		password, sessions, phone error
+	}{
+		{"missing identity", context.Background(), apperr.ErrUnauthorized, apperr.ErrUnauthorized, apperr.ErrUnauthorized},
+		{"tenant without account", tenant.WithContext(context.Background(), tenant.Identity{TenantID: 7}), apperr.ErrIdentitySessionContextMissing, apperr.ErrForbidden, apperr.ErrForbidden},
+		{"platform without account", tenant.WithContext(context.Background(), tenant.Identity{IsPlatform: true}), apperr.ErrIdentitySessionContextMissing, apperr.ErrForbidden, apperr.ErrForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := svc.GetMe(tc.ctx); err != tc.sessions {
+				t.Errorf("profile: got %v, want %v", err, tc.sessions)
+			}
+			if err := svc.ChangeMyPassword(tc.ctx, 0, ChangePasswordRequest{}); err != tc.password {
+				t.Errorf("change password: got %v, want %v", err, tc.password)
+			}
+			if _, err := svc.ListMySessions(tc.ctx, 3); err != tc.sessions {
+				t.Errorf("sessions: got %v, want %v", err, tc.sessions)
+			}
+			if err := svc.ChangeMyPhone(tc.ctx, ChangePhoneRequest{}); err != tc.phone {
+				t.Errorf("change phone: got %v, want %v", err, tc.phone)
+			}
+			if _, err := svc.resolveSMSSendTenant(tc.ctx, "", SMSSceneChangePhone, 0); err != tc.phone {
+				t.Errorf("send code: got %v, want %v", err, tc.phone)
+			}
+		})
+	}
+}

@@ -12,7 +12,6 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	platformredis "chaimir/internal/platform/redis"
-	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
@@ -167,12 +166,9 @@ func (s *Service) resolveSMSSendTenant(ctx context.Context, phone string, scene 
 		}
 		return tenantID, nil
 	case SMSSceneChangePhone:
-		id, ok := tenant.FromContext(ctx)
-		if !ok {
-			return 0, apperr.ErrUnauthorized
-		}
-		if id.IsPlatform || id.TenantID <= 0 || id.AccountID <= 0 {
-			return 0, apperr.ErrForbidden
+		id, err := requireTenantSession(ctx)
+		if err != nil {
+			return 0, err
 		}
 		if requestedTenantID > 0 && requestedTenantID != id.TenantID {
 			return 0, apperr.ErrForbidden

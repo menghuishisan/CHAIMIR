@@ -459,12 +459,12 @@
 - 删除管理模块对 `tenant.FromContext` 的直接读取。缺失账号的 `currentAdminIdentity` 与 `requirePlatform` 继续返回 `ErrUnauthorized`，学校管理员守卫继续返回 `ErrForbidden`。
 - PASS（2026-11-30）：`admin` 定向 `go test`、`go vet`、工程审计、`git diff --check`。未执行 Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。
 
-## 身份模块普通账号入口收口
+## 身份模块普通账号入口
 
-- 个人中心的 `GetMe`、修改本人密码和本人会话列表统一使用 `tenant.RequireAuthenticatedAccount`，保留平台账号与租户账号共用这些入口的语义。平台路径继续进入平台事务，租户路径继续进入租户事务，改密的当前会话校验、其他会话吊销和审计顺序未改变。
-- 身份模块组织查看入口的 `requireTenantAnyRole` 改用 `tenant.RequireTenantUser`，同步覆盖院系、专业、班级和班级学生列表的真实消费者。平台身份、缺少租户范围或无效账号仍在进入角色检查前被拒绝，角色不足继续返回 `ErrForbidden`。
-- 删除本批涉及的四处重复账号/租户上下文有效性判断，没有新增兼容入口或双轨实现。`requireTenantSession` 仍保留，因为手机号变更需要对平台身份返回 `ErrForbidden` 的专有错误契约。
-- PASS（2026-11-30）：`go test ./internal/modules/identity -count=1`、`go vet ./internal/modules/identity`、`node scripts/audit/index.mjs`、`git diff --check`。未执行 Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。
+- 个人资料、改密和会话列表支持平台及租户账号。缺少身份返回 `ErrUnauthorized`，已提供身份但账号或租户范围无效返回 `ErrForbidden`，在访问存储前拒绝。改密在读取身份后优先检查当前会话编号。换绑手机号的验证码签发与提交共用 `requireTenantSession`，均拒绝平台账号。
+- 组织查看与账号管理从 `tenant.RequireTenantUser` 取得租户用户，再验证服务端角色。
+- 复审复现了通用账号守卫将两个拒绝分支折叠为同一错误的问题。现有 `session_current_test.go` 已纳入 Git，覆盖实际服务入口，缺失身份、账号无效及改密缺少会话编号均经回归验证。仅用该夹具与生产文件编译运行也通过。
+- 身份与成绩包的测试、vet、工程审计和差异检查通过。Docker 与真实业务验收后置。
 
 ## 成绩模块租户用户边界
 
