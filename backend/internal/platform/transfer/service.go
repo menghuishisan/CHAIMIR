@@ -95,7 +95,7 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	return &Service{store: deps.Store, ids: deps.IDs, manager: deps.Manager, files: deps.Files}, nil
 }
 
-// CreateTask 创建并持久化统一导入导出任务。
+// CreateTask 在调用方同作用域的业务事务中持久化导入导出任务。
 func (s *Service) CreateTask(ctx context.Context, req NewTaskRequest) (Task, error) {
 	if req.TaskID == 0 {
 		req.TaskID = s.ids.Generate()

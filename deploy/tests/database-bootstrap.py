@@ -31,8 +31,9 @@ def verify_maintenance_rights(sql, role, mode, module, tables):
         rights = sql(role + f"SELECT has_any_column_privilege('{table}', 'SELECT'), "
                      f"has_any_column_privilege('{table}', 'INSERT'), "
                      f"has_any_column_privilege('{table}', 'UPDATE'), "
-                     f"has_table_privilege('{table}', 'DELETE,TRUNCATE,TRIGGER')")
-        require(rights.splitlines()[-1] == operations,
+                     f"has_table_privilege('{table}', 'DELETE'), "
+                     f"has_table_privilege('{table}', 'TRUNCATE,TRIGGER')")
+        require(rights.splitlines()[-1] == operations + "|f",
                 f"{mode}: unexpected {module} maintenance access to {table}")
 
 
@@ -395,6 +396,15 @@ ROLLBACK;
     require(shared_source.splitlines()[-6:] == ["INSERT 0 1", "CI source", "CI updated source",
                                                "INSERT 0 1", "INSERT 0 1", "ROLLBACK"],
             f"{mode}: M8 must create and edit the shared catalog and append audit in the same transaction")
+    admin_role = "SET LOCAL ROLE chaimir_maintenance_admin; "
+    verify_maintenance_rights(sql, admin_role, mode, "admin", (
+        ("audit_export_request", "t|t|t|t"), ("alert_rule", "t|t|t|f"),
+        ("platform_statistics", "t|t|t|f"), ("alert_event", "t|f|t|f"),
+        ("backup_record", "t|t|f|f"), ("transfer_task", "t|t|f|f"), ("audit_log", "f|t|f|f"),
+    ))
+    verify_maintenance_rights(sql, "SET LOCAL ROLE chaimir_maintenance_transfer; ", mode, "transfer", (
+        ("transfer_task", "t|f|t|f"),
+    ))
     # Platform exports create all three records under M9, then transfer owns the state transition.
     allowed = sql("""
 BEGIN;
@@ -420,6 +430,20 @@ ROLLBACK;
                                     "0", "UPDATE 1", "DELETE 1", "0", "0", "0|0|0", "SET", "running",
                                     "UPDATE 1", "ROLLBACK"],
             f"{mode}: platform export creation or transfer state transition lost database privileges")
+    admin_writes = sql("BEGIN; " + admin_role + """
+INSERT INTO alert_rule (id, scope, name, metric, level) VALUES (1, 1, 'CI rule', 'transfer_failed', 1);
+UPDATE alert_rule SET revision = revision + 1 WHERE id = 1 RETURNING revision;
+INSERT INTO platform_statistics (id, scope, stat_date, metrics) VALUES (1, 1, current_date, '{}');
+INSERT INTO platform_statistics (id, scope, stat_date, metrics) VALUES (2, 1, current_date, '{"ci":1}')
+ON CONFLICT (scope, stat_date) WHERE tenant_id IS NULL DO UPDATE SET metrics = EXCLUDED.metrics
+RETURNING metrics->>'ci';
+INSERT INTO backup_record (id, type, storage_ref, status, started_at, finished_at)
+VALUES (1, 1, '', 2, now(), now()) RETURNING status;
+ROLLBACK;
+""")
+    require(admin_writes.splitlines()[-9:] == ["INSERT 0 1", "2", "UPDATE 1", "INSERT 0 1", "1",
+                                                    "INSERT 0 1", "2", "INSERT 0 1", "ROLLBACK"],
+            f"{mode}: M9 must retain rule revision, statistics upsert and backup append")
     require(sql("SELECT (SELECT count(*) FROM transfer_task WHERE id = 1), "
                 "(SELECT count(*) FROM audit_export_request WHERE transfer_task_id = 1), "
                 "(SELECT count(*) FROM audit_log WHERE id = 1)") == "0|0|0",

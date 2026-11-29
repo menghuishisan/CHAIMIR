@@ -62,14 +62,14 @@ func taskAttemptCounts(task Task) (int32, int32, error) {
 	return attemptCount, maxAttempts, nil
 }
 
-// CreateTask 在租户 RLS 边界内创建导入导出任务。
+// CreateTask 加入业务事务，让任务与请求、审计一起提交。
 func (s *store) CreateTask(ctx context.Context, task Task) (Task, error) {
 	attemptCount, maxAttempts, err := taskAttemptCounts(task)
 	if err != nil {
 		return Task{}, err
 	}
 	var out Task
-	err = s.withTaskTx(ctx, task.TenantID, func(ctx context.Context, tx pgx.Tx) error {
+	joined, err := s.joinTaskTx(ctx, task.TenantID, func(ctx context.Context, tx pgx.Tx) error {
 		row, err := sqlcgen.New(tx).CreateTransferTask(ctx, sqlcgen.CreateTransferTaskParams{
 			ID:                  task.TaskID,
 			TenantID:            task.TenantID,
@@ -101,6 +101,9 @@ func (s *store) CreateTask(ctx context.Context, task Task) (Task, error) {
 	})
 	if err != nil {
 		return Task{}, mapStoreError(err)
+	}
+	if !joined {
+		return Task{}, apperr.ErrTransferTaskInvalid.WithCause(fmt.Errorf("创建传输任务需要业务事务"))
 	}
 	return out, nil
 }
@@ -255,20 +258,24 @@ func (s *store) FailTask(ctx context.Context, task Task, reason string, retryDel
 }
 
 // withTaskTx 复用同数据库、同作用域的普通事务，无外层事务时自行提交。
-func (s *store) withTaskTx(ctx context.Context, tenantID int64, fn func(context.Context, pgx.Tx) error) error {
-	if tenantID < 0 {
-		return apperr.ErrTransferTaskInvalid
-	}
-	if tenantID == 0 {
-		if joined, err := s.db.WithPlatformTxIfPresent(ctx, fn); joined || err != nil {
-			return err
-		}
-		return s.db.WithPlatformTx(ctx, "transfer", fn)
-	}
-	if joined, err := s.db.WithTenantTxIfPresent(ctx, tenantID, fn); joined || err != nil {
+func (s *store) withTaskTx(ctx context.Context, tenantID int64, fn db.TxFunc) error {
+	if joined, err := s.joinTaskTx(ctx, tenantID, fn); joined || err != nil {
 		return err
 	}
+	if tenantID == 0 {
+		return s.db.WithPlatformTx(ctx, "transfer", fn)
+	}
 	return s.db.WithTenantTxID(ctx, tenantID, fn)
+}
+
+func (s *store) joinTaskTx(ctx context.Context, tenantID int64, fn db.TxFunc) (bool, error) {
+	if tenantID < 0 {
+		return false, apperr.ErrTransferTaskInvalid
+	}
+	if tenantID == 0 {
+		return s.db.WithPlatformTxIfPresent(ctx, fn)
+	}
+	return s.db.WithTenantTxIfPresent(ctx, tenantID, fn)
 }
 
 // mapStoreError 将数据库未命中归一为 transfer 领域错误码。

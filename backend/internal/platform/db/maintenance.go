@@ -78,11 +78,14 @@ var maintenancePolicies = []MaintenancePolicy{
 		{readUpdate, []string{"grade_lock_outbox", "academic_warning"}},
 	}},
 	{Module: "admin", Role: "chaimir_maintenance_admin", Grants: []TableGrant{
-		{readWriteErase, []string{"audit_export_request", "alert_rule", "alert_event", "platform_statistics", "backup_record", "transfer_task"}},
+		{readWriteErase, []string{"audit_export_request"}},
+		{readWrite, []string{"alert_rule", "platform_statistics"}},
+		{readUpdate, []string{"alert_event"}},
+		{readAppend, []string{"backup_record", "transfer_task"}},
 		{appendTable, []string{"audit_log"}},
 	}},
 	{Module: "transfer", Role: "chaimir_maintenance_transfer", Grants: []TableGrant{
-		{readWriteErase, []string{"transfer_task"}},
+		{readUpdate, []string{"transfer_task"}},
 	}},
 }
 
