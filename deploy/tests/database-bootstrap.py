@@ -361,6 +361,12 @@ ROLLBACK;
     require(allowed.splitlines()[-9:] == ["chaimir_maintenance_teaching|f"] + ["0"] * 7 + ["0|0"],
             f"{mode}: M6 maintenance must retain source locks and queue access, without audit inserts")
     contest_role = "SET LOCAL ROLE chaimir_maintenance_contest; "
+    verify_maintenance_rights(sql, contest_role, mode, "contest", (
+        ("team", "t|f|f|f"), ("team_member", "t|f|f|f"), ("solve_submission", "t|f|f|f"),
+        ("contest_access_grant", "t|f|f|f"), ("ladder_rank", "t|f|f|f"), ("cheat_record", "t|f|f|f"),
+        ("contest", "t|f|t|f"), ("battle_match", "t|f|t|f"),
+        ("vuln_source", "t|t|t|f"), ("audit_log", "f|t|f|f"),
+    ))
     allowed = sql(contest_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
                   "SELECT count(*) FROM team_member tm JOIN team t ON t.tenant_id = tm.tenant_id AND t.id = tm.team_id "
                   "JOIN contest c ON c.tenant_id = t.tenant_id AND c.id = t.contest_id "
@@ -373,14 +379,22 @@ ROLLBACK;
                   "SELECT count(*) FROM claimed; "
                   "WITH candidates AS (SELECT id FROM contest WHERE false FOR UPDATE SKIP LOCKED), "
                   "claimed AS (UPDATE contest c SET status = 5 FROM candidates x WHERE c.id = x.id RETURNING c.id) "
-                  "SELECT count(*) FROM claimed; "
-                  "SELECT count(*) FROM (SELECT id FROM vuln_source WHERE false FOR UPDATE) AS locked; "
-                  "WITH saved AS (INSERT INTO vuln_source (id, type, name, default_level) "
-                  "SELECT 1, 1, 'fixture', 1 WHERE false ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name "
-                  "WHERE vuln_source.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id RETURNING id) "
-                  "SELECT count(*) FROM saved")
-    require(allowed.splitlines()[-7:] == ["chaimir_maintenance_contest|t", "0", "0|0", "0", "0", "0", "0"],
-            f"{mode}: M8 maintenance must retain contest records, claims and platform catalog with audit access")
+                  "SELECT count(*) FROM claimed")
+    require(allowed.splitlines()[-5:] == ["chaimir_maintenance_contest|t", "0", "0|0", "0", "0"],
+            f"{mode}: M8 maintenance must retain contest records and claims")
+    shared_source = sql("BEGIN; " + contest_role + """
+INSERT INTO vuln_source (id, type, name, default_level) VALUES (1, 1, 'CI source', 1);
+SELECT name FROM vuln_source WHERE tenant_id IS NULL AND id = 1 FOR UPDATE;
+INSERT INTO vuln_source (id, type, name, default_level) VALUES (1, 1, 'CI updated source', 1)
+ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name
+WHERE vuln_source.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id RETURNING name;
+INSERT INTO audit_log (id, actor_id, actor_role, action, target_type, target_id, detail)
+VALUES (1, 1, 1, 'contest.vuln_source.upsert', 'vuln_source', 1, '{}');
+ROLLBACK;
+""")
+    require(shared_source.splitlines()[-6:] == ["INSERT 0 1", "CI source", "CI updated source",
+                                               "INSERT 0 1", "INSERT 0 1", "ROLLBACK"],
+            f"{mode}: M8 must create and edit the shared catalog and append audit in the same transaction")
     # Platform exports create all three records under M9, then transfer owns the state transition.
     allowed = sql("""
 BEGIN;
