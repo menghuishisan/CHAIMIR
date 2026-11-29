@@ -135,15 +135,7 @@ func previewCompositionBindings(catalog compositionCatalog) (CompositionPreviewR
 		}
 	}
 	if out.Complete {
-		spec := catalog.spec
-		spec.Links = out.Links
-		if err := validateCompositionLinks(spec, catalog.selected); err != nil {
-			return CompositionPreviewResponse{}, err
-		}
-		if err := validateCompositionBindings(spec, runtimeCapabilities, catalog.selected, catalog.tools); err != nil {
-			return CompositionPreviewResponse{}, err
-		}
-		if _, _, err := compileCompositionLinks(spec, catalog.runtimeAdapters, catalog.runtimePlans, catalog.selected, catalog.tools); err != nil {
+		if _, _, err := catalog.compileConnections(out.Links); err != nil {
 			return CompositionPreviewResponse{}, err
 		}
 	}

@@ -306,13 +306,14 @@ func TestRuntimeSelftestWritesExecutionAndCleanupResult(t *testing.T) {
 type platformSelftestStore struct {
 	Store
 	*terminalRecheckTx
-	components    map[string]Tool
-	reads         int
-	lookupErr     error
-	createErr     error
-	createInput   CreateSandboxInput
-	createCalls   int
-	prepullStatus int16
+	components     map[string]Tool
+	reads          int
+	lookupErr      error
+	createErr      error
+	createInput    CreateSandboxInput
+	createCalls    int
+	prepullStatus  int16
+	snapshotWrites int
 }
 
 func (s *platformSelftestStore) PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
@@ -825,6 +826,7 @@ func (s networkCompositionStore) ListTools(context.Context) ([]Tool, error) {
 }
 
 func (s networkCompositionStore) UpsertCompositionSnapshot(context.Context, string, []byte) error {
+	s.snapshotWrites++
 	return nil
 }
 
@@ -866,6 +868,53 @@ func TestRuntimeCanCompileAndLoadInfraDependency(t *testing.T) {
 	rules := plan.Runtimes[0].Runtime.AdapterSpec.NetworkRules
 	if len(rules) != 1 || rules[0].From != "chain-sandbox" || rules[0].To != toolComponentPodName("database", "worker") {
 		t.Fatalf("runtime dependency did not retain real Pod targets: %+v", rules)
+	}
+}
+
+func TestCompositionPreviewAndFreezeShareConnectionAdmission(t *testing.T) {
+	for _, tt := range []struct {
+		name, scope, protocol, targetEndpoint string
+		accepted                              bool
+	}{
+		{"valid", "sandbox", "TCP", "rpc", true},
+		{"invalid scope", "public", "TCP", "rpc", false},
+		{"unsupported protocol", "sandbox", "UDP", "rpc", false},
+		{"unknown endpoint", "sandbox", "TCP", "missing", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, store := networkCompositionFixture(t)
+			catalogStore := networkCompositionStore{store}
+			svc.store = catalogStore
+			store.runtime.AdapterSpec.RuntimeContainer.Ports = []workload.PortSpec{{Name: "rpc", ContainerPort: 9000, ServicePort: 8000, Protocol: "TCP"}}
+			spec := contracts.SandboxCompositionSpec{ID: "shared-connection", AccessProfile: contracts.SandboxAccessJudgePrivate, WorkspaceRuntimeInstance: "chain",
+				Runtimes: []contracts.CompositionRuntimeRef{
+					{InstanceCode: "chain", Code: store.runtime.Code, ImageVersion: store.image.Version},
+					{InstanceCode: "peer", Code: store.runtime.Code, ImageVersion: store.image.Version},
+				},
+				Links: []contracts.CompositionLink{{SourceComponent: "chain", SourceEndpoint: "rpc", TargetComponent: "peer", TargetEndpoint: tt.targetEndpoint,
+					Protocol: tt.protocol, AccessScope: tt.scope, ConfigBinding: "env:TARGET"}},
+			}
+			ctx := context.Background()
+			preview, previewErr := svc.PreviewComposition(ctx, CompositionPreviewRequest{
+				Runtimes: spec.Runtimes, WorkspaceRuntimeInstance: spec.WorkspaceRuntimeInstance, Links: spec.Links,
+			})
+			if store.snapshotWrites != 0 {
+				t.Fatalf("preview wrote %d snapshots", store.snapshotWrites)
+			}
+			snapshot, freezeErr := CompilePlatformSandboxComposition(ctx, catalogStore, spec, nil)
+			if !tt.accepted {
+				if previewErr == nil || freezeErr == nil || store.snapshotWrites != 0 {
+					t.Fatalf("rejected connection: preview=%v freeze=%v writes=%d", previewErr, freezeErr, store.snapshotWrites)
+				}
+				return
+			}
+			if previewErr != nil || freezeErr != nil {
+				t.Fatalf("expected accepted connection: preview=%v freeze=%v", previewErr, freezeErr)
+			}
+			if !preview.Complete || !slices.Equal(preview.Links, spec.Links) || !slices.Equal(snapshot.Spec.Links, preview.Links) || snapshot.Digest == "" || store.snapshotWrites != 1 {
+				t.Fatalf("connection not preserved: preview=%+v frozen links=%+v digest=%q writes=%d", preview, snapshot.Spec.Links, snapshot.Digest, store.snapshotWrites)
+			}
+		})
 	}
 }
 

@@ -69,7 +69,7 @@ func CompilePlatformSandboxComposition(ctx context.Context, store Store, spec co
 			return err
 		}
 		spec = catalog.spec
-		runtimePlans, runtimeAdapters := catalog.runtimePlans, catalog.runtimeAdapters
+		runtimePlans := catalog.runtimePlans
 		if err := validateInitChainSteps(spec.InitChainSteps, runtimePlans); err != nil {
 			return err
 		}
@@ -80,13 +80,7 @@ func CompilePlatformSandboxComposition(ctx context.Context, store Store, spec co
 				return fmt.Errorf("组件 %s: %w", ref.Code, err)
 			}
 		}
-		if err := validateCompositionLinks(spec, selected); err != nil {
-			return err
-		}
-		if err := validateCompositionBindings(spec, runtimeCapabilitiesByInstance(runtimePlans), selected, toolByCode); err != nil {
-			return err
-		}
-		compiledRuntimes, compiledTools, err := compileCompositionLinks(spec, runtimeAdapters, runtimePlans, selected, toolByCode)
+		compiledRuntimes, compiledTools, err := catalog.compileConnections(spec.Links)
 		if err != nil {
 			return err
 		}
@@ -794,7 +788,20 @@ func validateCompositionLinks(spec contracts.SandboxCompositionSpec, refs []cont
 	return nil
 }
 
-// compileCompositionLinks 把声明式连接编译成源组件环境变量和最小网络规则。
+// compileConnections 校验并物化当前目录选择的连接; 预览和冻结使用同一准入顺序。
+func (c compositionCatalog) compileConnections(links []contracts.CompositionLink) (map[string]AdapterSpec, map[string]Tool, error) {
+	spec := c.spec
+	spec.Links = links
+	if err := validateCompositionLinks(spec, c.selected); err != nil {
+		return nil, nil, err
+	}
+	if err := validateCompositionBindings(spec, runtimeCapabilitiesByInstance(c.runtimePlans), c.selected, c.tools); err != nil {
+		return nil, nil, err
+	}
+	return compileCompositionLinks(spec, c.runtimeAdapters, c.runtimePlans, c.selected, c.tools)
+}
+
+// compileCompositionLinks 把已校验的连接编译成源组件环境变量和最小网络规则。
 // 连接只允许注入同一沙箱内已声明 Service 的地址,不接受任意 URL、Secret 或外网出口。
 func compileCompositionLinks(spec contracts.SandboxCompositionSpec, runtimes map[string]AdapterSpec, runtimePlans []RuntimePlan, refs []contracts.CompositionComponentRef, tools map[string]Tool) (map[string]AdapterSpec, map[string]Tool, error) {
 	compiledRuntimes := make(map[string]AdapterSpec, len(runtimes))
