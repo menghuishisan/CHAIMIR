@@ -231,9 +231,19 @@ def verify_database(args, host_env, cfg, psql, mode):
                   "SELECT count(*) FROM claimed")
     require(allowed.splitlines()[-3:] == ["chaimir_maintenance_experiment|f", "0", "0"],
             f"{mode}: M7 maintenance must only retain instance and outbox access, without audit inserts")
+    grade_role = "SET LOCAL ROLE chaimir_maintenance_grade; "
+    allowed = sql(grade_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
+                  "WITH claimed AS (UPDATE grade_lock_outbox SET status = 2 WHERE false RETURNING id) "
+                  "SELECT count(*) FROM claimed; "
+                  "WITH claimed AS (UPDATE academic_warning SET notify_status = 2 WHERE false RETURNING id) "
+                  "SELECT count(*) FROM claimed")
+    require(allowed.splitlines()[-3:] == ["chaimir_maintenance_grade|f", "0", "0"],
+            f"{mode}: M11 maintenance must retain lock outbox and warning delivery access, without audit inserts")
     for module, tables in (
         ("judge", ("judge_result", "submission_fingerprint")),
         ("experiment", ("experiment", "experiment_group", "group_member", "checkpoint_result", "experiment_report")),
+        ("grade", ("grade_level_config", "semester", "grade_review", "student_semester_grade", "grade_appeal",
+                   "grade_update_cursor", "transcript_record")),
     ):
         role_sql = f"SET LOCAL ROLE chaimir_maintenance_{module}; "
         for table in tables:

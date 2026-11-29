@@ -40,8 +40,7 @@ var maintenancePolicies = []MaintenancePolicy{
 		"notification", "notification_template", "notification_preference", "system_announcement", "announcement_read",
 	}},
 	{Module: "grade", Role: "chaimir_maintenance_grade", Tables: []string{
-		"grade_level_config", "semester", "grade_review", "grade_lock_outbox", "student_semester_grade",
-		"grade_appeal", "grade_update_cursor", "academic_warning", "transcript_record",
+		"grade_lock_outbox", "academic_warning",
 	}},
 	{Module: "admin", Role: "chaimir_maintenance_admin", WritesAudit: true, Tables: []string{
 		"audit_export_request", "alert_rule", "alert_evaluation", "alert_event", "platform_statistics", "backup_record", "transfer_task",
