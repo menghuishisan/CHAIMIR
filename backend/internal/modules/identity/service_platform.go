@@ -12,6 +12,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
@@ -341,7 +342,7 @@ func Bootstrap(ctx context.Context, store Store, ids snowflake.Generator, deploy
 			}
 			return nil
 		}
-		if !isNoRows(err) {
+		if !db.IsNoRows(err) {
 			return err
 		}
 		// 私有化初始化直接创建学校租户,不经过 SaaS 入驻申请状态机。

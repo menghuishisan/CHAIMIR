@@ -5,6 +5,7 @@ import (
 	"path"
 	"strings"
 
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
@@ -32,7 +33,7 @@ func (s *Service) CloneItem(ctx context.Context, actor auditActorSnapshot, itemI
 		source, err = tx.GetVisibleItemWithBodyByID(ctx, id.TenantID, itemID)
 		return err
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return ItemSnapshotDTO{}, apperr.ErrContentSharedNotFound
 		}
 		return ItemSnapshotDTO{}, apperr.AsAppError(err)

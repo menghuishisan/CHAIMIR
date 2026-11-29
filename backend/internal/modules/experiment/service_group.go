@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/pkg/apperr"
 )
 
@@ -86,7 +87,7 @@ func (s *Service) UpsertGroupMember(ctx context.Context, groupID int64, req Upse
 			return apperr.ErrExperimentGroupFull
 		}
 		activeInstance, instanceErr := tx.GetActiveGroupInstance(ctx, id.TenantID, currentGroup.ExperimentID, groupID)
-		if instanceErr != nil && !isNoRows(instanceErr) {
+		if instanceErr != nil && !db.IsNoRows(instanceErr) {
 			return instanceErr
 		}
 		if _, err := tx.UpsertGroupMember(ctx, GroupMember{ID: s.ids.Generate(), TenantID: id.TenantID, GroupID: groupID, StudentID: req.StudentID.Int64(), Role: req.Role}); err != nil {
@@ -154,7 +155,7 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 			return err
 		}
 		activeInstance, instanceErr := tx.GetActiveGroupInstance(ctx, id.TenantID, currentGroup.ExperimentID, groupID)
-		if instanceErr != nil && !isNoRows(instanceErr) {
+		if instanceErr != nil && !db.IsNoRows(instanceErr) {
 			return instanceErr
 		}
 		if instanceErr == nil {
@@ -306,7 +307,7 @@ func (s *Service) GetGroup(ctx context.Context, groupID int64) (GroupDTO, error)
 			shared = &inst
 			return nil
 		}
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return nil
 		}
 		return err

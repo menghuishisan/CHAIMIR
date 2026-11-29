@@ -121,11 +121,8 @@ func (s *store) PrivilegedTx(ctx context.Context, fn func(context.Context, TxSto
 	})
 }
 
-// isNoRows 统一识别未命中错误,让 service 不直接依赖 pgx。
-func isNoRows(err error) bool { return db.IsNoRows(err) }
-
 func mapLookupError(err error, notFound *apperr.Error) error {
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return notFound.WithCause(err)
 	}
 	return apperr.AsAppError(err)

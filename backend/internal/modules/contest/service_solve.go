@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
@@ -197,7 +198,7 @@ func (s *Service) GetEnv(ctx context.Context, contestID, problemID int64, req En
 		grant, err = tx.GetContestAccessGrantForSubject(ctx, env.OrganizerTenantID, info.SandboxID, env.MemberTenantID, env.MemberAccountID)
 		return err
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			// 首次授权事务失败时仍显示准备入口,由同一POST和幂等键恢复授权。
 			return EnvDTO{}, apperr.ErrNotFound.WithCause(err)
 		}
@@ -522,7 +523,7 @@ func (s *Service) recordSolveJudgement(ctx context.Context, tenantID, taskID int
 	return s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		sub, err := tx.GetSolveSubmissionByJudgeTask(ctx, tenantID, ids.Format(taskID))
 		if err != nil {
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				return apperr.ErrContestSubmissionNotFound
 			}
 			return err
@@ -677,7 +678,7 @@ func (s *Service) pushLeaderboard(ctx context.Context, tenantID, contestID int64
 	return s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		contest, err := tx.GetPendingLeaderboardContest(ctx, tenantID, contestID)
 		if err != nil {
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				return nil
 			}
 			return err

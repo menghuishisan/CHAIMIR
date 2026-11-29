@@ -188,9 +188,6 @@ func (s *store) PrivilegedTx(ctx context.Context, fn func(context.Context, TxSto
 	})
 }
 
-// isNoRows 统一识别未命中错误,让 service 不直接依赖 pgx。
-func isNoRows(err error) bool { return db.IsNoRows(err) }
-
 // CreateContest 创建竞赛草稿。
 func (tx *txStore) CreateContest(ctx context.Context, item Contest) (Contest, error) {
 	row, err := tx.q.CreateContest(ctx, sqlcgen.CreateContestParams{ID: item.ID, TenantID: item.TenantID, OrganizerID: item.OrganizerID, Name: item.Name, Mode: item.Mode, MatchMode: pgtypex.Int2(item.MatchMode), TeamMode: item.TeamMode, SignupStart: timex.Timestamptz(item.SignupStart), SignupEnd: timex.Timestamptz(item.SignupEnd), StartAt: timex.Timestamptz(item.StartAt), EndAt: timex.Timestamptz(item.EndAt), FreezeMinutes: item.FreezeMinutes})
@@ -1204,7 +1201,7 @@ func (tx *txStore) UpdateVulnProblem(ctx context.Context, item VulnProblem) (Vul
 		return VulnProblem{}, err
 	}
 	row, err := tx.q.UpdateVulnProblem(ctx, sqlcgen.UpdateVulnProblemParams{ID: item.ID, TenantID: item.TenantID, SourceID: pgtypex.Int8(item.SourceID), ExternalRef: pgtypex.Text(item.ExternalRef), Title: item.Title, Level: item.Level, RuntimeMode: item.RuntimeMode, DraftBody: body, ExpectedUpdatedAt: timex.RequiredTimestamptz(item.UpdatedAt)})
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return VulnProblem{}, apperr.ErrConflict.WithCause(err)
 	}
 	if db.IsUniqueViolation(err) {

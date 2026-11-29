@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"chaimir/internal/modules/identity/internal/sqlcgen"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/pkg/apperr"
 )
@@ -20,7 +21,7 @@ func (t *txStore) CreateDepartment(ctx context.Context, tenantID, id int64, req 
 		return Department{}, err
 	}
 	row, err := t.q.CreateDepartment(ctx, sqlcgen.CreateDepartmentParams{ID: id, TenantID: tenantID, Name: req.Name, Code: req.Code})
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return Department{}, apperr.ErrIdentityOrgCodeConflict.WithCause(err)
 	}
 	if err != nil {
@@ -60,7 +61,7 @@ func (t *txStore) UpdateDepartment(ctx context.Context, tenantID, id int64, req 
 		return Department{}, apperr.ErrNotFound
 	}
 	row, err := t.q.UpdateDepartment(ctx, sqlcgen.UpdateDepartmentParams{ID: id, TenantID: tenantID, Name: req.Name, Code: req.Code})
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return Department{}, apperr.ErrIdentityOrgCodeConflict.WithCause(err)
 	}
 	if err != nil {

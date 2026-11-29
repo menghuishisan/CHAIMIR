@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
 	"chaimir/pkg/apperr"
 )
@@ -110,7 +111,7 @@ func (s *Service) GetSharedItemFace(ctx context.Context, itemID int64) (ItemSnap
 		item, err = tx.GetVisibleItemWithBodyByID(ctx, id.TenantID, itemID)
 		return err
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return ItemSnapshotDTO{}, apperr.ErrContentSharedNotFound
 		}
 		return ItemSnapshotDTO{}, apperr.AsAppError(err)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	platformredis "chaimir/internal/platform/redis"
@@ -101,7 +102,7 @@ func (s *Service) SendSMS(ctx context.Context, req SendSMSRequest) (sendErr erro
 func (s *Service) verifySMSCodeInTx(ctx context.Context, tx TxStore, tenantID int64, phoneHash string, scene int16, codeHash string) error {
 	row, err := tx.GetLatestSMSCode(ctx, tenantID, phoneHash, scene)
 	if err != nil {
-		if !isNoRows(err) {
+		if !db.IsNoRows(err) {
 			return apperr.ErrInternal.WithCause(err)
 		}
 		return apperr.ErrIdentitySMSInvalid

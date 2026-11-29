@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
 	"chaimir/pkg/apperr"
 )
@@ -83,7 +84,7 @@ func (s *Service) ScanWarnings(ctx context.Context, req WarningScanRequest) (War
 		if req.SemesterID == 0 {
 			semester, err := tx.GetCurrentSemester(ctx)
 			if err != nil {
-				if isNoRows(err) {
+				if db.IsNoRows(err) {
 					return apperr.New(apperr.CodeGradeConfigInvalid, "学校尚未设置当前学期,请先在成绩配置中设置").WithCause(err)
 				}
 				return apperr.ErrGradeConfigInvalid.WithCause(err)

@@ -113,11 +113,6 @@ func (s *store) UsageTx(ctx context.Context, tenantID int64, fn func(context.Con
 	return s.database.WithTenantTxID(ctx, tenantID, run)
 }
 
-// isNoRows 统一识别未命中错误,让 service 不直接依赖 pgx。
-func isNoRows(err error) bool {
-	return db.IsNoRows(err)
-}
-
 // CreateItem 创建内容外壳与正文。
 func (s *txStore) CreateItem(ctx context.Context, item ItemWithBody) (ItemWithBody, error) {
 	if err := s.checkItemCategory(ctx, item.TenantID, item.CategoryID); err != nil {
@@ -129,7 +124,7 @@ func (s *txStore) CreateItem(ctx context.Context, item ItemWithBody) (ItemWithBo
 	}
 	row, err := s.q.CreateContentItem(ctx, sqlcgen.CreateContentItemParams{ID: item.ID, TenantID: item.TenantID, Code: item.Code, Version: item.Version, Type: item.Type, Title: item.Title, CategoryID: pgtypex.Int8(item.CategoryID), Difficulty: item.Difficulty, Tags: item.Tags, KnowledgePoints: item.KnowledgePoints, AuthorID: item.AuthorID, AuthorType: item.AuthorType, Visibility: item.Visibility, Status: item.Status, VersionHash: item.VersionHash})
 	if err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return ItemWithBody{}, apperr.ErrContentVersionConflict.WithCause(err)
 		}
 		return ItemWithBody{}, err
@@ -321,7 +316,7 @@ func (s *txStore) CreateCategory(ctx context.Context, category Category) (Catego
 	}
 	row, err := s.q.CreateContentCategory(ctx, sqlcgen.CreateContentCategoryParams{ID: category.ID, TenantID: category.TenantID, ParentID: pgtypex.Int8(category.ParentID), Name: category.Name, Sort: category.Sort})
 	if err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return Category{}, apperr.ErrContentCategoryInvalid.WithCause(err)
 		}
 		return Category{}, err
@@ -336,7 +331,7 @@ func (s *txStore) UpdateCategory(ctx context.Context, category Category) (Catego
 	}
 	row, err := s.q.UpdateContentCategory(ctx, sqlcgen.UpdateContentCategoryParams{TenantID: category.TenantID, ID: category.ID, ParentID: pgtypex.Int8(category.ParentID), Name: category.Name, Sort: category.Sort})
 	if err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return Category{}, apperr.ErrContentCategoryInvalid.WithCause(err)
 		}
 		return Category{}, err
@@ -351,11 +346,11 @@ func (s *txStore) DeleteCategory(ctx context.Context, tenantID, id int64) (Categ
 	}
 	row, err := s.q.DeleteContentCategory(ctx, sqlcgen.DeleteContentCategoryParams{TenantID: tenantID, ID: id})
 	if err != nil {
-		if !isNoRows(err) {
+		if !db.IsNoRows(err) {
 			return Category{}, err
 		}
 		_, lookupErr := s.q.GetActiveContentCategory(ctx, sqlcgen.GetActiveContentCategoryParams{TenantID: tenantID, ID: id})
-		if isNoRows(lookupErr) {
+		if db.IsNoRows(lookupErr) {
 			return Category{}, apperr.ErrContentCategoryInvalid.WithCause(err)
 		}
 		if lookupErr != nil {
@@ -388,7 +383,7 @@ func (s *txStore) checkItemCategory(ctx context.Context, tenantID, categoryID in
 		return err
 	}
 	_, err := s.q.GetActiveContentCategory(ctx, sqlcgen.GetActiveContentCategoryParams{TenantID: tenantID, ID: categoryID})
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return apperr.ErrContentCategoryInvalid.WithCause(err)
 	}
 	return err

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
@@ -148,7 +149,7 @@ func (s *Service) ListCheatSuspects(ctx context.Context, contestID, problemID in
 func (s *Service) applyBattlePenalty(ctx context.Context, tx TxStore, tenantID, contestID, teamID int64, penalty float64) error {
 	rank, err := tx.GetLadderByTeam(ctx, tenantID, contestID, teamID)
 	if err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			rank = LadderRank{TenantID: tenantID, ContestID: contestID, TeamID: teamID, Score: s.cfg.BattleELOInitialScore}
 		} else {
 			return err

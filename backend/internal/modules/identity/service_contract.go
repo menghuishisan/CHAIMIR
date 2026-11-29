@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
@@ -292,7 +293,7 @@ func mapIdentityLookupError(err error) error {
 	if _, ok := apperr.As(err); ok {
 		return apperr.AsAppError(err)
 	}
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return apperr.ErrNotFound.WithCause(err)
 	}
 	return apperr.ErrInternal.WithCause(err)

@@ -7,6 +7,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
@@ -34,7 +35,7 @@ func (s *Service) GetMe(ctx context.Context) (MeResponse, error) {
 		current, err = tx.GetTenantByID(ctx, id.TenantID)
 		return err
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return MeResponse{}, apperr.ErrIdentitySessionInvalid.WithCause(err)
 		}
 		return MeResponse{}, apperr.ErrInternal.WithCause(err)
@@ -79,7 +80,7 @@ func (s *Service) ChangeMyPassword(ctx context.Context, currentSessionID int64, 
 		// 改密前必须读取服务端账号状态并校验旧密码,不能只依赖当前 access token。
 		session, err := tx.GetAuthSessionByID(ctx, id.TenantID, currentSessionID)
 		if err != nil {
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				return apperr.ErrIdentitySessionInvalid
 			}
 			return err
@@ -205,7 +206,7 @@ func (s *Service) getPlatformMe(ctx context.Context, accountID int64) (MeRespons
 		admin = row
 		return nil
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return MeResponse{}, apperr.ErrIdentitySessionInvalid.WithCause(err)
 		}
 		return MeResponse{}, apperr.ErrInternal.WithCause(err)
@@ -231,7 +232,7 @@ func (s *Service) changePlatformPassword(ctx context.Context, accountID, current
 		}
 		session, err := tx.GetPlatformAuthSessionByID(ctx, currentSessionID)
 		if err != nil {
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				return apperr.ErrIdentitySessionInvalid
 			}
 			return err
@@ -292,7 +293,7 @@ func (s *Service) listPlatformSessions(ctx context.Context, accountID, currentSe
 // ensurePhoneAvailableInTx 确认新手机号未被同租户其他账号占用。
 func ensurePhoneAvailableInTx(ctx context.Context, tx TxStore, id tenant.Identity, phoneHash string) error {
 	account, err := tx.GetAccountByPhoneHash(ctx, id.TenantID, phoneHash)
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return nil
 	}
 	if err != nil {

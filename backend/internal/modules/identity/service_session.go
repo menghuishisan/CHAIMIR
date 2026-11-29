@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"chaimir/internal/platform/auth"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 )
@@ -73,7 +74,7 @@ func (s *Service) readTenantSession(ctx context.Context, id auth.SessionIdentity
 		tenant = tenantRow
 		return nil
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return AuthSession{}, apperr.ErrIdentitySessionInvalid
 		}
 		return AuthSession{}, apperr.ErrInternal.WithCause(err)
@@ -117,7 +118,7 @@ func (s *Service) validatePlatformAccessSession(ctx context.Context, id auth.Ses
 		admin = adminRow
 		return nil
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return apperr.ErrIdentitySessionInvalid
 		}
 		return apperr.ErrInternal.WithCause(err)

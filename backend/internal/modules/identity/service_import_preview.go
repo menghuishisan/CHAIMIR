@@ -6,6 +6,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
@@ -81,7 +82,7 @@ func (s *Service) GetImportPreviewByAdmin(ctx context.Context, previewID int64) 
 		result, err = importPreviewResponse(preview)
 		return err
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return ImportPreviewResponse{}, apperr.ErrIdentityImportPreviewExpired
 		}
 		return ImportPreviewResponse{}, apperr.AsAppError(err)

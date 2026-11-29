@@ -13,6 +13,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/auth"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/timex"
@@ -56,7 +57,7 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 				inst = existing
 				return nil
 			}
-			if !isNoRows(err) {
+			if !db.IsNoRows(err) {
 				return err
 			}
 		} else {
@@ -65,7 +66,7 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 				inst = existing
 				return nil
 			}
-			if !isNoRows(err) {
+			if !db.IsNoRows(err) {
 				return err
 			}
 		}
@@ -713,7 +714,7 @@ func (s *Service) HandleSandboxFailed(ctx context.Context, event contracts.Sandb
 	if err := s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
 		inst, err = tx.GetInstanceBySourceRef(ctx, event.TenantID, event.SourceRef)
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return nil
 		}
 		return err

@@ -9,6 +9,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/auth"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/question"
@@ -81,7 +82,7 @@ func (s *Service) ReplaceUsageRefs(ctx context.Context, tenantID int64, sourceSc
 			}
 			seen[key] = struct{}{}
 			item, err := tx.GetPublishedItemForUsage(ctx, tenantID, ref.ItemCode, ref.ItemVersion)
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				return apperr.ErrContentVersionNotPublished
 			}
 			if err != nil {

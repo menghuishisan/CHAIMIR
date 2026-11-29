@@ -16,6 +16,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/jsonx"
@@ -340,7 +341,7 @@ func (s *Service) applyAccountImportOpeningRules(ctx context.Context, tenantID i
 			}
 			seenNo[no] = rows[i].Line
 			existing, err := tx.GetAccountByNo(ctx, no)
-			if err != nil && !isNoRows(err) {
+			if err != nil && !db.IsNoRows(err) {
 				return err
 			}
 			if err == nil && existing.ID > 0 {

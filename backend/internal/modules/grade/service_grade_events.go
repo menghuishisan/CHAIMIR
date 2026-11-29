@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
@@ -29,7 +30,7 @@ func (s *Service) HandleGradeUpdated(ctx context.Context, evt contracts.Teaching
 		// 待审新报送不改变锁权威,仍按最后一次锁事件关联的审核处理在途申诉。
 		authority, err := tx.GetLatestGradeLockOutboxByCourse(ctx, evt.CourseID)
 		hasAuthority := err == nil
-		if err != nil && !isNoRows(err) {
+		if err != nil && !db.IsNoRows(err) {
 			return err
 		}
 		var review ReviewDTO
@@ -44,7 +45,7 @@ func (s *Service) HandleGradeUpdated(ctx context.Context, evt contracts.Teaching
 			}
 			review, err = tx.GetLatestReviewByCourse(ctx, evt.CourseID)
 		}
-		if isNoRows(err) && !hasAuthority {
+		if db.IsNoRows(err) && !hasAuthority {
 			// 首次报送前不生成审核或申诉状态,正常确认这条成绩事件。
 			return nil
 		}

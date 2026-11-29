@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/logging"
@@ -48,7 +49,7 @@ func (s *Service) RunCourseEndedEventsOnce(ctx context.Context) error {
 		if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
 			var err error
 			event, err = tx.ClaimNextCourseEndedEvent(ctx)
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				return nil
 			}
 			if err != nil {

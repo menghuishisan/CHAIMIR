@@ -9,6 +9,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
@@ -139,7 +140,7 @@ func mapContentReadError(err error) error {
 	if _, ok := apperr.As(err); ok {
 		return err
 	}
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return apperr.ErrContentNotFound
 	}
 	return apperr.AsAppError(err)
@@ -153,7 +154,7 @@ func mapContentMutationError(err error) error {
 	if _, ok := apperr.As(err); ok {
 		return err
 	}
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return apperr.ErrContentStateInvalid
 	}
 	return apperr.AsAppError(err)
@@ -167,7 +168,7 @@ func mapPaperError(err error) error {
 	if _, ok := apperr.As(err); ok {
 		return err
 	}
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return apperr.ErrPaperNotFound
 	}
 	return apperr.AsAppError(err)

@@ -12,6 +12,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
@@ -155,7 +156,7 @@ func mapCourseError(err error) error {
 	if _, ok := apperr.As(err); ok {
 		return err
 	}
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return apperr.ErrTeachingCourseNotFound
 	}
 	return apperr.ErrTeachingCourseInvalid.WithCause(err)
@@ -170,7 +171,7 @@ func mapAssignmentError(err error) error {
 	if errors.Is(err, apperr.ErrContentVersionNotPublished) {
 		return err
 	}
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return apperr.ErrTeachingAssignmentNotFound
 	}
 	return apperr.ErrTeachingAssignmentInvalid.WithCause(err)
@@ -185,7 +186,7 @@ func mapGradeError(err error) error {
 	if _, ok := apperr.As(err); ok {
 		return err
 	}
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return apperr.ErrTeachingGradeLocked
 	}
 	return apperr.ErrTeachingGradeInvalid.WithCause(err)

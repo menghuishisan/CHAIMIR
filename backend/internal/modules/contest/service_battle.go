@@ -13,6 +13,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/background"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
@@ -638,7 +639,7 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 	if err := s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.LockBattleMatchByJudgeTask(ctx, event.TenantID, ids.Format(event.TaskID))
 		if err != nil {
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				return apperr.ErrContestBattleMatchNotFound
 			}
 			return err
@@ -723,7 +724,7 @@ func (s *Service) HandleBattleJudgeFailed(ctx context.Context, event contracts.J
 	if err := s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.LockBattleMatchByJudgeTask(ctx, event.TenantID, ids.Format(event.TaskID))
 		if err != nil {
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				return apperr.ErrContestBattleMatchNotFound
 			}
 			return err
@@ -751,7 +752,7 @@ func (s *Service) HandleBattleJudgeFailed(ctx context.Context, event contracts.J
 func (s *Service) applyBattleRankDelta(ctx context.Context, tx TxStore, tenantID, contestID, teamID int64, delta float64) error {
 	rank, err := tx.GetLadderByTeam(ctx, tenantID, contestID, teamID)
 	if err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			rank = LadderRank{ID: s.ids.Generate(), TenantID: tenantID, ContestID: contestID, TeamID: teamID, Score: s.cfg.BattleELOInitialScore, SolvedCount: 0}
 		} else {
 			return err
@@ -769,7 +770,7 @@ func (s *Service) applyBattleRankDelta(ctx context.Context, tx TxStore, tenantID
 func (s *Service) battleRatingForTeam(ctx context.Context, tx TxStore, tenantID, contestID, teamID int64) (float64, error) {
 	rank, err := tx.GetLadderByTeam(ctx, tenantID, contestID, teamID)
 	if err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return s.cfg.BattleELOInitialScore, nil
 		}
 		return 0, err

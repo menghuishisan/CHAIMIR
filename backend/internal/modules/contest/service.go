@@ -10,6 +10,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
@@ -208,7 +209,7 @@ func (s *Service) ensurePublishedContestReadAccess(ctx context.Context, tx TxSto
 		return nil
 	}
 	if _, err := tx.GetTeamForAccount(ctx, organizerTenantID, contestID, id.TenantID, id.AccountID); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return apperr.ErrContestNotFound
 		}
 		return err

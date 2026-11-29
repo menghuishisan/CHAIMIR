@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
@@ -38,7 +39,7 @@ func (s *Service) CloneCourse(ctx context.Context, courseID int64, req CloneCour
 	sourceMissing := false
 	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		if _, err := tx.GetCourse(ctx, id.TenantID, courseID); err != nil {
-			sourceMissing = isNoRows(err)
+			sourceMissing = db.IsNoRows(err)
 			return err
 		}
 		current, err := tx.GetCloneableCourse(ctx, courseID, id.TenantID)

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/jsonx"
@@ -316,7 +317,7 @@ func (s *Service) GetDraft(ctx context.Context, assignmentID int64) (DraftDTO, e
 			return err
 		}
 		draft, err = tx.GetDraft(ctx, id.TenantID, assignmentID, id.AccountID)
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			draft = SubmissionDraft{TenantID: id.TenantID, AssignmentID: assignmentID, StudentID: id.AccountID, Content: map[string]any{}}
 			return nil
 		}
@@ -420,7 +421,7 @@ func (s *Service) SubmitAssignment(ctx context.Context, assignmentID int64, req 
 				return err
 			}
 		}
-		if err := tx.DeleteDraft(ctx, id.TenantID, assignmentID, id.AccountID); err != nil && !isNoRows(err) {
+		if err := tx.DeleteDraft(ctx, id.TenantID, assignmentID, id.AccountID); err != nil && !db.IsNoRows(err) {
 			return err
 		}
 		out, err = submissionDTO(sub)
@@ -670,7 +671,7 @@ func (s *Service) HandleJudgeCompleted(ctx context.Context, event contracts.Judg
 		}
 		if _, err := tx.MarkJudgeOutboxResult(ctx, event.TenantID, event.SourceRef, event.Score, event.FinishedAt); err != nil {
 			// 完成时间早于已记录结果的过期事件不写入,也不重新结算
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				return nil
 			}
 			return err
@@ -723,7 +724,7 @@ func (s *Service) HandleJudgeFailed(ctx context.Context, event contracts.JudgeFa
 		}
 		if _, err := tx.MarkJudgeOutboxFailedResult(ctx, event.TenantID, event.SourceRef, event.Reason, event.FailedAt); err != nil {
 			// 完成时间早于已记录结果的过期失败事件不覆盖较新的结果
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				return nil
 			}
 			return err

@@ -10,6 +10,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/tenant"
@@ -236,7 +237,7 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken, device, ip str
 	if err == nil {
 		return s.refreshTenantSession(ctx, tenantSession, device, ip)
 	}
-	if !isNoRows(err) {
+	if !db.IsNoRows(err) {
 		return LoginResponse{}, apperr.ErrInternal.WithCause(err)
 	}
 	var platformSession PlatformAuthSession
@@ -249,7 +250,7 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken, device, ip str
 		return nil
 	})
 	if err != nil {
-		if !isNoRows(err) {
+		if !db.IsNoRows(err) {
 			return LoginResponse{}, apperr.ErrInternal.WithCause(err)
 		}
 		return LoginResponse{}, apperr.ErrIdentitySessionInvalid
@@ -313,7 +314,7 @@ func (s *Service) Activate(ctx context.Context, req ActivateRequest) (LoginRespo
 		code = row
 		return nil
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return LoginResponse{}, apperr.ErrIdentityActivationInvalid
 		}
 		return LoginResponse{}, apperr.ErrInternal.WithCause(err)
@@ -627,7 +628,7 @@ func (s *Service) refreshTenantSession(ctx context.Context, old AuthSession, dev
 		out, err = s.createTenantSession(ctx, tx, a, device, ip, current.LoginID)
 		return err
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return LoginResponse{}, apperr.ErrIdentitySessionInvalid
 		}
 		return LoginResponse{}, apperr.AsAppError(err)
@@ -677,7 +678,7 @@ func (s *Service) refreshPlatformSession(ctx context.Context, old PlatformAuthSe
 		out, err = s.createPlatformSession(ctx, tx, admin.ID, device, ip)
 		return err
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return LoginResponse{}, apperr.ErrIdentitySessionInvalid
 		}
 		return LoginResponse{}, apperr.AsAppError(err)

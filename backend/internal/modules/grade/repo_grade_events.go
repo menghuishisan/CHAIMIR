@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"chaimir/internal/modules/grade/internal/sqlcgen"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pgtypex"
 )
 
@@ -16,7 +17,7 @@ func (t *txStore) LockGradeStudentScope(ctx context.Context, tenantID, studentID
 // ApplyGradeEventRevision 仅推进更大的权威成绩修订,重复或迟到事件不重新改变状态。
 func (t *txStore) ApplyGradeEventRevision(ctx context.Context, tenantID, courseID, studentID, revision int64) (bool, error) {
 	_, err := t.q.ApplyGradeEventRevision(ctx, sqlcgen.ApplyGradeEventRevisionParams{TenantID: tenantID, CourseID: courseID, StudentID: studentID, Revision: revision})
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return false, nil
 	}
 	return err == nil, err

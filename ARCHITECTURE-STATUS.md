@@ -403,6 +403,12 @@
 - 本批将 `events.go`、`service.go`、`service_compute.go`、`service_package.go` 和 `service_session.go` 的真实消费者切换到 `db.IsNoRows`，删除 `repo.go` 的包级转发。业务层原有未找到映射、幂等分支和事务行为保留。
 - PASS：sim 包 `go test ./internal/modules/sim/... -count=1`、`go vet ./internal/modules/sim/...`、全库源码门禁和 `git diff --check` 均通过。
 
+## 六个业务模块数据库未命中判定收口
+
+- `content`、`contest`、`experiment`、`grade`、`identity` 和 `teaching` 的服务、仓储及模块内辅助逻辑已全部切换到 `internal/platform/db.IsNoRows`。这六个模块原先各自提供的 `isNoRows` 包级转发已删除，模块内不再通过仓储文件间接暴露平台数据库判定。
+- 本批核对了内容分类与正文、竞赛对局与漏洞题、实验查找错误映射、成绩事件、身份登录与导入、教学作业与课程生命周期等真实消费者。未改变未找到、冲突、幂等、事务和错误链语义。
+- `experiment.mapLookupError` 仍保留为有业务含义的错误映射入口，并直接调用 `db.IsNoRows`。`contest.CreateContest` 等真实仓储能力保持完整，未因删除浅转发而丢失。
+- 复审未发现旧 `isNoRows` 定义或未限定调用，也未发现重复的 `db.db.IsNoRows` 入口。六个模块定向测试和 `go vet` 通过，`git diff --check` 通过。全库源码审计已复跑。
 ## 当前任务池
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。

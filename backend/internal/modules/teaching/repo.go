@@ -194,6 +194,3 @@ func (s *store) PrivilegedTx(ctx context.Context, fn func(context.Context, TxSto
 		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
 	})
 }
-
-// isNoRows 统一识别未命中错误,让 service 不直接依赖 pgx。
-func isNoRows(err error) bool { return db.IsNoRows(err) }

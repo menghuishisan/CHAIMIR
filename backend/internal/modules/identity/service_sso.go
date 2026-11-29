@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/netx"
 	"chaimir/internal/platform/secretmap"
@@ -59,7 +60,7 @@ func (s *Service) UpsertSSOConfig(ctx context.Context, req SSOConfigRequest) (SS
 				if stored, err = jsonx.ObjectMapStrict(current.Config); err != nil {
 					return apperr.ErrIdentitySSOConfigInvalid.WithCause(err)
 				}
-			case !isNoRows(err):
+			case !db.IsNoRows(err):
 				return err
 			}
 		}

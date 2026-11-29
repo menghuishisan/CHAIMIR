@@ -14,6 +14,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/auth"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/netx"
@@ -171,7 +172,7 @@ func (s *Service) SyncVulnSource(ctx context.Context, sourceID int64) ([]VulnPro
 			item.TenantID = id.TenantID
 			item.SourceID = source.ID
 			item, err = tx.UpsertVulnProblem(ctx, item)
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				continue // 非草稿冲突由 SQL 拒绝，不能因来源同步重新打开。
 			}
 			if err != nil {

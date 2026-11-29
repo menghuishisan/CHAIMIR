@@ -5,6 +5,7 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 )
 
 // GetCourse 实现 M6 对 M11 的课程归属只读契约。
@@ -72,7 +73,7 @@ func (s *Service) IsCourseMember(ctx context.Context, tenantID, courseID, studen
 		_, err := tx.GetCourseMember(ctx, tenantID, courseID, studentID)
 		return err
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return false, nil
 		}
 		return false, mapCourseError(err)

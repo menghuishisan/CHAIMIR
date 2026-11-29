@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
@@ -231,7 +232,7 @@ func mapGradeAppealErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return apperr.ErrGradeAppealInvalid.WithCause(err)
 	}
 	return apperr.AsAppError(err)

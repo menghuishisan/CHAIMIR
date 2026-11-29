@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"chaimir/internal/modules/identity/internal/sqlcgen"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
@@ -39,7 +40,7 @@ func (t *txStore) ClaimTenantProvisionOutbox(ctx context.Context, maxAttempts in
 		return TenantProvisionOutbox{}, err
 	}
 	row, err := t.q.ClaimTenantProvisionOutbox(ctx, sqlcgen.ClaimTenantProvisionOutboxParams{LeaseToken: leaseToken, LeaseMs: lease.Milliseconds(), MaxAttempts: maxAttempts})
-	if isNoRows(err) {
+	if db.IsNoRows(err) {
 		return TenantProvisionOutbox{}, nil
 	}
 	if err != nil {

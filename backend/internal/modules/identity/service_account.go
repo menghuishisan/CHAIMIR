@@ -9,6 +9,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
@@ -80,7 +81,7 @@ func (s *Service) GetAccountByAdmin(ctx context.Context, accountID int64) (Accou
 		account, err = tx.GetAccount(ctx, accountID)
 		return err
 	}); err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return AccountDTO{}, apperr.ErrNotFound.WithCause(err)
 		}
 		return AccountDTO{}, apperr.ErrInternal.WithCause(err)

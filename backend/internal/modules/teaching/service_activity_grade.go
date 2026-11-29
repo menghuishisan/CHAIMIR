@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
@@ -367,7 +368,7 @@ func (s *Service) GetMyCourseReview(ctx context.Context, courseID int64) (MyCour
 			return err
 		}
 		review, err := tx.GetReview(ctx, id.TenantID, courseID, id.AccountID)
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return nil
 		}
 		if err != nil {

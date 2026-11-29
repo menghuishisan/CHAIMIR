@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
@@ -32,10 +33,10 @@ func (s *Service) Signup(ctx context.Context, contestID int64, req SignupRequest
 			return err
 		}
 		team, err = tx.GetTeamForAccount(ctx, organizerTenantID, contestID, id.TenantID, id.AccountID)
-		if err != nil && !isNoRows(err) {
+		if err != nil && !db.IsNoRows(err) {
 			return err
 		}
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			name, err := validateTeamName(req.TeamName)
 			if err != nil {
 				return err
@@ -94,7 +95,7 @@ func (s *Service) JoinTeam(ctx context.Context, contestID int64, req JoinTeamReq
 		}
 		if _, err := tx.GetTeamForAccount(ctx, organizerTenantID, contestID, id.TenantID, id.AccountID); err == nil {
 			return apperr.ErrContestTeamInvalid
-		} else if !isNoRows(err) {
+		} else if !db.IsNoRows(err) {
 			return err
 		}
 		team, err = tx.GetTeamByInviteCode(ctx, organizerTenantID, contestID, code)
@@ -183,7 +184,7 @@ func (s *Service) LockTeam(ctx context.Context, teamID int64) (TeamDTO, error) {
 func (s *Service) currentAccountTeam(ctx context.Context, tx TxStore, organizerTenantID, memberTenantID, contestID, accountID int64) (Team, error) {
 	team, err := tx.GetTeamForAccount(ctx, organizerTenantID, contestID, memberTenantID, accountID)
 	if err != nil {
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			return Team{}, apperr.ErrContestTeamNotFound
 		}
 		return Team{}, err
