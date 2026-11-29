@@ -13,7 +13,7 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
   const audit = fileURLToPath(new URL('./sdk-matrix.mjs', import.meta.url))
   const require = createRequire(new URL('../../frontend/package.json', import.meta.url))
   const sdk = 'frontend/packages/api-client/src'
-  const studentPage = 'frontend/apps/web/src/features/demo/pages/student/demo.ts'
+  const studentPage = 'frontend/apps/web/src/features/demo/pages/student/demo.tsx'
   function write(path, content) {
     const target = join(root, path)
     mkdirSync(dirname(target), { recursive: true })
@@ -29,6 +29,10 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
 
   try {
     write('frontend/package.json', '{}')
+    write('frontend/apps/web/tsconfig.json', JSON.stringify({
+      compilerOptions: { moduleResolution: 'bundler', module: 'esnext', jsx: 'preserve', strict: true },
+      include: ['src'],
+    }))
     mkdirSync(join(root, 'frontend/node_modules'))
     symlinkSync(dirname(require.resolve('typescript/package.json')), join(root, 'frontend/node_modules/typescript'), 'junction')
     write(`${sdk}/constants/http.ts`, 'export const API_BASE_PATH = "/api/v1"')
@@ -52,7 +56,7 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
       "private socket(id: string) { return this.client.wsURL(`${base}/sessions/${encodePathSegment(id)}/stream`) }",
       'stream(id: string) { return this.socket(id) }',
       "edit() { return this.client.sendFormData('PATCH', '/packages') }",
-      "file() { return this.client.browserPath('/storage/download') }",
+      "file<T>(value: T) { this.client.browserPath('/storage/download'); return value }",
       'tool(id: string, rest: string) { const p = `${base}/tools/${encodePathSegment(id)}`; const path = `${p}/${normalizeProxyPath(rest)}`; return this.client.browserURLAtOrigin("https://tools.example", path) }',
     ].join('\n')
     function writeModule(body = methods) {
@@ -73,7 +77,13 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
       const payload = { routes: routes.map(([method, path, roles]) => ({ method, path, guards: `RequireTenantAnyRole+[${roles}]` })) }
       write('scripts/audit/route-matrix.mjs', `console.log(JSON.stringify(${JSON.stringify(payload)}))`)
     }
-    write(studentPage, `api.eventWebSocketUrl(); api.demo.stream('1'); api.demo.edit(); api.demo.file(); api.demo.tool('1', '')`)
+    write('frontend/apps/web/src/app/api.ts', `import { createApi } from '../../../../packages/api-client/src/index'
+      import { ApiClient } from '../../../../packages/api-client/src/client'
+      import { DemoApi } from '../../../../packages/api-client/src/modules/demo'
+      export const api = { ...createApi(), demo: new DemoApi(new ApiClient()) }`)
+    const pageImport = "import { api } from '../../../../app/api'"
+    const directCalls = `${pageImport}; api.eventWebSocketUrl(); api.demo.stream('1'); api.demo.edit(); api.demo.file('1'); api.demo.tool('1', '')`
+    write(studentPage, directCalls)
     writeModule()
     writeRoutes()
     run(0, /方法 5 个.*调用 6 条.*检查 5 组/)
@@ -81,6 +91,21 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
     writeRoutes()
     run(1, /\[Student\].*demo\.stream -> GET \/api\/v1\/sessions\/:id\/stream/)
     routes[1][2] = 'Student'
+    routes[2][2] = 'Teacher'
+    writeRoutes()
+    write(studentPage, `${pageImport}
+      declare function Workspace(props: { capability: { stream(id: string): string } }): null
+      const gateway = api.demo
+      const demo = { edit() {} }
+      demo.edit()
+      export const page = <Workspace capability={gateway} />`)
+    run(0, /检查 1 组/)
+    routes[1][2] = 'Teacher'
+    writeRoutes()
+    run(1, /\[Student\].*demo\.stream -> GET \/api\/v1\/sessions\/:id\/stream/)
+    routes[1][2] = 'Student'
+    routes[2][2] = 'Student'
+    write(studentPage, directCalls)
     routes[2][0] = 'POST'
     writeRoutes()
     run(1, /未注册路由 PATCH \/api\/v1\/packages/)

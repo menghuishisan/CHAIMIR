@@ -604,6 +604,7 @@ function ExperimentWorkbench({
             <SandboxIdeWorkspace
               ref={workspaceRef}
               sandboxId={currentSandbox.sandbox_id}
+              workspaceApi={api.sandbox}
               refreshKey={instanceRefreshKey}
               onReadinessChange={handleWorkspaceReadiness}
             />

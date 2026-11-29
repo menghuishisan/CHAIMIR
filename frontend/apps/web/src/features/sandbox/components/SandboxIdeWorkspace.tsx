@@ -7,7 +7,6 @@ import {
   SandboxPhase, SandboxStatus, SandboxToolKind,
 } from '@chaimir/api-client'
 import { Button, ChainProgress, Tabs, TabsContent, TabsList, TabsTrigger } from '@chaimir/ui'
-import { api } from '../../../app/api'
 import { useTicketedWebSocket } from '../../../hooks/useTicketedWebSocket'
 import { sandboxPhaseLabel } from '../../../utils/labels/sandbox'
 import { traceHintText, userFacingErrorMessage } from '../../../utils/userFacingError'
@@ -36,8 +35,7 @@ export interface SandboxIdeWorkspaceProps {
   refreshKey?: number
   /** 当前可操作性变化后回调，业务页面据此关闭提交。 */
   onReadinessChange?: (ready: boolean) => void
-  /** 工作区能力入口。竞赛页面注入 M8 授权网关,实验页面使用 M2 租户内入口。 */
-  workspaceApi?: SandboxWorkspaceApi
+  workspaceApi: SandboxWorkspaceApi
   /** 来源页面提供受控重建入口，工作台不自行创建或重放初始化。 */
   onRebuild?: () => void
   rebuilding?: boolean
@@ -53,11 +51,10 @@ function SandboxIdeWorkspaceSession({
   ref,
   refreshKey = 0,
   onReadinessChange,
-  workspaceApi,
+  workspaceApi: workspace,
   onRebuild,
   rebuilding,
 }: SandboxIdeWorkspaceProps) {
-  const workspace = workspaceApi ?? api.sandbox
   const [instance, setInstance] = useState<SandboxWorkspaceInstance>()
   const [loadError, setLoadError] = useState<string>()
   const [progress, setProgress] = useState<SandboxProgress>()
