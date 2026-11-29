@@ -376,7 +376,7 @@
 ### 验收种子与正式编译的镜像闭包归一
 
 - 本批将正式组合编译和 `cmd/migrate` 验收快照统一到 `sandbox.BuildImageClosure`。入口都从冻结的 runtime、Pod、工具资源和私有判题容器生成闭包，运行时 Pod 初始化容器不再被验收种子遗漏，工具镜像不再写入固定的 `manifest` 版本。
-- 删除 `CompilePlatformSandboxComposition` 与 `acceptanceCompositionSnapshot` 中的两套闭包收集逻辑。目录准入、平台事务和验收种子的原有边界保留，私有判题 sidecar 继续使用 contracts 的既有闭包契约。
+- 删除 `CompilePlatformSandboxComposition` 与 `acceptanceCompositionSnapshot` 中的两套闭包收集逻辑。目录准入、平台事务和验收种子的原有边界保留，私有判题 sidecar 继续使用 contracts 的既有闭包契约。隔离空库进一步证明验收夹具允许目录已同步但真实平台自检尚未完成，因此没有把正式编译器的运行时准入门禁复制到验收种子。
 - 复审发现首次抽取曾把闭包生成和完整摘要校验绑定，导致局部 sidecar 测试前提失效，已收回该接口设计并改为仅投影闭包。`go test ./... -count=1`、定向 vet、migrate 构建、源码门禁以及学校和 SaaS 隔离空库验收均通过。真实 Job/Pod、镜像运行和浏览器业务组合仍未验证。
 
 ## 当前任务池
