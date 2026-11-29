@@ -42,7 +42,7 @@ var maintenancePolicies = []MaintenancePolicy{
 		"grade_lock_outbox", "academic_warning",
 	}},
 	{Module: "admin", Role: "chaimir_maintenance_admin", WritesAudit: true, Tables: []string{
-		"audit_export_request", "alert_rule", "alert_evaluation", "alert_event", "platform_statistics", "backup_record", "transfer_task",
+		"audit_export_request", "alert_rule", "alert_event", "platform_statistics", "backup_record", "transfer_task",
 	}},
 	{Module: "transfer", Role: "chaimir_maintenance_transfer", Tables: []string{"transfer_task"}},
 }

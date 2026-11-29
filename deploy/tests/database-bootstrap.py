@@ -289,6 +289,39 @@ def verify_database(args, host_env, cfg, psql, mode):
                   "SELECT count(*) FROM saved")
     require(allowed.splitlines()[-7:] == ["chaimir_maintenance_contest|t", "0", "0|0", "0", "0", "0", "0"],
             f"{mode}: M8 maintenance must retain contest records, claims and platform catalog with audit access")
+    # Platform exports create all three records under M9, then transfer owns the state transition.
+    allowed = sql("""
+BEGIN;
+SET LOCAL ROLE chaimir_maintenance_admin;
+INSERT INTO transfer_task (id, account_id, channel, subject, status, max_attempts)
+VALUES (1, 1, 'export', 'admin.audit_export', 'pending', 2) RETURNING tenant_id IS NULL;
+INSERT INTO audit_export_request (transfer_task_id, tenant_id, account_id, query_snapshot)
+VALUES (1, 0, 1, '{}');
+INSERT INTO audit_log (id, actor_id, actor_role, action, target_type, detail)
+VALUES (1, 1, 1, 'admin.audit.export', 'audit_log', '{"transfer_task_id":1}');
+UPDATE audit_export_request SET next_check_at = now() WHERE transfer_task_id = 1 RETURNING tenant_id;
+DELETE FROM audit_export_request WHERE transfer_task_id = 1;
+SELECT count(*) FROM (SELECT id FROM alert_event WHERE false FOR UPDATE SKIP LOCKED) AS due;
+WITH claimed AS (UPDATE alert_event SET notify_lease_token = 1 WHERE false RETURNING id)
+SELECT count(*) FROM claimed;
+SELECT (SELECT count(*) FROM alert_rule), (SELECT count(*) FROM platform_statistics), (SELECT count(*) FROM backup_record);
+SET LOCAL ROLE chaimir_maintenance_transfer;
+UPDATE transfer_task SET status = 'running', lease_token = 'probe', lease_until = now() + interval '1 minute'
+WHERE id = 1 AND tenant_id IS NULL AND status = 'pending' RETURNING status;
+ROLLBACK;
+""")
+    require(allowed.splitlines() == ["BEGIN", "SET", "t", "INSERT 0 1", "INSERT 0 1", "INSERT 0 1",
+                                    "0", "UPDATE 1", "DELETE 1", "0", "0", "0|0|0", "SET", "running",
+                                    "UPDATE 1", "ROLLBACK"],
+            f"{mode}: platform export creation or transfer state transition lost database privileges")
+    require(sql("SELECT (SELECT count(*) FROM transfer_task WHERE id = 1), "
+                "(SELECT count(*) FROM audit_export_request WHERE transfer_task_id = 1), "
+                "(SELECT count(*) FROM audit_log WHERE id = 1)") == "0|0|0",
+            f"{mode}: rolling back a platform export must not leave task, request or audit rows")
+    require(sql("SELECT has_table_privilege('alert_evaluation', 'SELECT'), "
+                "has_table_privilege('alert_evaluation', 'INSERT'), "
+                "has_table_privilege('alert_evaluation', 'UPDATE')", application=True) == "t|t|t",
+            f"{mode}: alert evaluation must remain writable in school RLS transactions")
     for module, tables in (
         ("judge", ("judge_result", "submission_fingerprint")),
         ("experiment", ("experiment", "experiment_group", "group_member", "checkpoint_result", "experiment_report")),
@@ -299,6 +332,8 @@ def verify_database(args, host_env, cfg, psql, mode):
                       "announcement", "course_review", "grade_weight", "course_grade", "course_experiment_source",
                       "course_experiment_score")),
         ("contest", ("contest_problem", "battle_entry", "contest_ladder_snapshot", "vuln_problem")),
+        ("admin", ("alert_evaluation",)),
+        ("transfer", ("audit_export_request", "audit_log")),
     ):
         role_sql = f"SET LOCAL ROLE chaimir_maintenance_{module}; "
         for table in tables:
