@@ -52,7 +52,7 @@ func (s *Service) CompilePlatformSandboxComposition(ctx context.Context, spec co
 
 // CompilePlatformSandboxComposition 原子编译并登记包含平台私有 sidecar 的完整快照。
 // 它复用已通过接入自检的运行时目录，不创建沙箱资源。
-func CompilePlatformSandboxComposition(ctx context.Context, store Store, spec contracts.SandboxCompositionSpec, privateSidecars []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
+func CompilePlatformSandboxComposition(ctx context.Context, store PlatformCatalogStore, spec contracts.SandboxCompositionSpec, privateSidecars []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
 	if store == nil {
 		return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxCreateRequestInvalid
 	}

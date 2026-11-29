@@ -19,11 +19,16 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// PlatformCatalogStore 提供组合编译和快照登记共用的平台事务。
+type PlatformCatalogStore interface {
+	PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error
+}
+
 // Store 定义 service 所需的 sandbox 持久化能力,不暴露 sqlc 行类型。
 type Store interface {
+	PlatformCatalogStore
 	CloneTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	AuthorizationTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error, notify func(context.Context) error) error
-	PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error
 	TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	PrivilegedTx(ctx context.Context, fn func(context.Context, TxStore) error) error
 }
