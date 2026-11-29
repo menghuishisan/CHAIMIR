@@ -26,6 +26,16 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def verify_maintenance_rights(sql, role, mode, module, tables):
+    for table, operations in tables:
+        rights = sql(role + f"SELECT has_any_column_privilege('{table}', 'SELECT'), "
+                     f"has_any_column_privilege('{table}', 'INSERT'), "
+                     f"has_any_column_privilege('{table}', 'UPDATE'), "
+                     f"has_table_privilege('{table}', 'DELETE,TRUNCATE,TRIGGER')")
+        require(rights.splitlines()[-1] == operations,
+                f"{mode}: unexpected {module} maintenance access to {table}")
+
+
 def run(*command, env, error=None):
     result = subprocess.run(command, env=env, capture_output=True, timeout=90,
                             encoding="utf-8", errors="replace")
@@ -264,13 +274,10 @@ ROLLBACK;
             f"{mode}: sandbox maintenance must lock the seeded runtime and append platform audit")
 
     judge_role = "SET LOCAL ROLE chaimir_maintenance_judge; "
-    for table, operations in (("judger", "t|t|t|f"), ("judge_task", "t|f|t|f"),
-                              ("judge_event_outbox", "t|t|t|f"), ("audit_log", "f|t|f|f")):
-        rights = sql(judge_role + f"SELECT has_any_column_privilege('{table}', 'SELECT'), "
-                     f"has_any_column_privilege('{table}', 'INSERT'), "
-                     f"has_any_column_privilege('{table}', 'UPDATE'), "
-                     f"has_table_privilege('{table}', 'DELETE,TRUNCATE')")
-        require(rights.splitlines()[-1] == operations, f"{mode}: unexpected judge maintenance access to {table}")
+    verify_maintenance_rights(sql, judge_role, mode, "judge", (
+        ("judger", "t|t|t|f"), ("judge_task", "t|f|t|f"),
+        ("judge_event_outbox", "t|t|t|f"), ("audit_log", "f|t|f|f"),
+    ))
     sim_role = "SET LOCAL ROLE chaimir_maintenance_sim; "
     for table in ("sim_package", "sim_package_review"):
         sql(sim_role + f"DELETE FROM {table} WHERE false", error=f"permission denied for table {table}")
@@ -300,22 +307,15 @@ ROLLBACK;
             f"{mode}: M4 maintenance must retain submission, locked preview and publication with audit access")
 
     experiment_role = "SET LOCAL ROLE chaimir_maintenance_experiment; "
-    for table in ("experiment_instance", "experiment_event_outbox"):
-        rights = sql(experiment_role + f"SELECT has_any_column_privilege('{table}', 'SELECT'), "
-                     f"has_any_column_privilege('{table}', 'INSERT'), "
-                     f"has_any_column_privilege('{table}', 'UPDATE'), "
-                     f"has_table_privilege('{table}', 'DELETE,TRUNCATE')")
-        require(rights.splitlines()[-1] == "t|f|t|f", f"{mode}: unexpected experiment maintenance access to {table}")
+    verify_maintenance_rights(sql, experiment_role, mode, "experiment", (
+        ("experiment_instance", "t|f|t|f"), ("experiment_event_outbox", "t|f|t|f"),
+    ))
     require(sql(experiment_role + "SELECT has_any_column_privilege('audit_log', 'INSERT')").splitlines()[-1] == "f",
             f"{mode}: M7 maintenance must not append audit records")
     grade_role = "SET LOCAL ROLE chaimir_maintenance_grade; "
-    allowed = sql(grade_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
-                  "WITH claimed AS (UPDATE grade_lock_outbox SET status = 2 WHERE false RETURNING id) "
-                  "SELECT count(*) FROM claimed; "
-                  "WITH claimed AS (UPDATE academic_warning SET notify_status = 2 WHERE false RETURNING id) "
-                  "SELECT count(*) FROM claimed")
-    require(allowed.splitlines()[-3:] == ["chaimir_maintenance_grade|f", "0", "0"],
-            f"{mode}: M11 maintenance must retain lock outbox and warning delivery access, without audit inserts")
+    verify_maintenance_rights(sql, grade_role, mode, "grade", (
+        ("grade_lock_outbox", "t|f|t|f"), ("academic_warning", "t|f|t|f"), ("audit_log", "f|f|f|f"),
+    ))
     notify_role = "SET LOCAL ROLE chaimir_maintenance_notify; "
     allowed = sql(notify_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'), "
                   "has_table_privilege('system_announcement', 'INSERT'); "
@@ -537,6 +537,34 @@ ROLLBACK;
                                                           "UPDATE 1", "UPDATE 0", f"{SCHOOL_ID}|4|1",
                                                           "UPDATE 1", "ROLLBACK"],
                 "experiment maintenance must claim the instance and event, reject a stale token and record retryable failure")
+        grade_dispatch = sql(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+SET LOCAL ROLE chaimir_app;
+UPDATE grade_lock_outbox SET status = 1 WHERE reason = 'acceptance_seed';
+RESET ROLE;
+{grade_role}
+WITH due AS (SELECT id FROM grade_lock_outbox WHERE status = 1 FOR UPDATE SKIP LOCKED)
+UPDATE grade_lock_outbox o SET status = 2, retry_count = retry_count + 1,
+    lease_token = 'ci-grade-lock', lease_until = now() + interval '1 minute'
+FROM due WHERE o.id = due.id RETURNING o.tenant_id, o.status, o.retry_count;
+UPDATE grade_lock_outbox SET status = 3, lease_token = '', lease_until = NULL
+WHERE status = 2 AND lease_token = 'ci-grade-lock' AND lease_until > clock_timestamp()
+RETURNING tenant_id, status;
+WITH due AS (SELECT id FROM academic_warning WHERE notify_status = 1 FOR UPDATE SKIP LOCKED)
+UPDATE academic_warning w SET notify_status = 2, notify_attempts = notify_attempts + 1,
+    notify_lease_token = 'ci-grade-warning', notify_lease_until = now() + interval '1 minute'
+FROM due WHERE w.id = due.id RETURNING w.tenant_id, w.notify_status, w.notify_attempts;
+UPDATE academic_warning SET notify_status = 4, notify_lease_token = '', notify_lease_until = NULL,
+    notify_next_attempt_at = now() + interval '1 minute', notify_last_error = 'ci delivery failed'
+WHERE notify_status = 2 AND notify_lease_token = 'ci-grade-warning' AND notify_lease_until > clock_timestamp()
+RETURNING tenant_id, notify_status, notify_next_attempt_at > now();
+ROLLBACK;
+""")
+        require(grade_dispatch.splitlines()[-9:] == [f"{SCHOOL_ID}|2|1", "UPDATE 1", f"{SCHOOL_ID}|3", "UPDATE 1",
+                                                     f"{SCHOOL_ID}|2|1", "UPDATE 1", f"{SCHOOL_ID}|4|t",
+                                                     "UPDATE 1", "ROLLBACK"],
+                "grade maintenance must claim both deliveries, acknowledge the lock and schedule warning retry")
         if mode == "saas":
             isolation = int(sql(f"SELECT id FROM tenant WHERE code = '{ISOLATION_CODE}'"))
             require(sql(f"SET app.tenant_id = '{isolation}'; SELECT count(*) FROM course; SELECT count(*) FROM account",

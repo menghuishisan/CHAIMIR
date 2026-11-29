@@ -70,7 +70,7 @@ var maintenancePolicies = []MaintenancePolicy{
 		{appendTable, []string{"audit_log"}},
 	}},
 	{Module: "grade", Role: "chaimir_maintenance_grade", Grants: []TableGrant{
-		{readWriteErase, []string{"grade_lock_outbox", "academic_warning"}},
+		{readUpdate, []string{"grade_lock_outbox", "academic_warning"}},
 	}},
 	{Module: "admin", Role: "chaimir_maintenance_admin", Grants: []TableGrant{
 		{readWriteErase, []string{"audit_export_request", "alert_rule", "alert_event", "platform_statistics", "backup_record", "transfer_task"}},
