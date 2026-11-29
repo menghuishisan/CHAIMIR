@@ -71,7 +71,7 @@ pnpm build
 pnpm clean:artifacts
 ```
 
-- `pnpm type-check` 是独立的 TypeScript 静态门槛；`pnpm build` 只负责生成 Vite 生产产物。发布或镜像构建前必须先执行并通过 `pnpm type-check`、`pnpm lint`、`pnpm test`，再执行 `pnpm build`，避免在受限镜像构建层重复运行类型检查。
+- `pnpm type-check` 是独立的 TypeScript 静态门槛；`pnpm build` 只负责生成 Vite 生产产物。发布或镜像构建前必须先执行并通过 `pnpm type-check`、`pnpm lint`、`pnpm test`，再执行 `pnpm build`，避免在受限镜像构建层重复运行类型检查。工作区缓存随消费的包源码和共享检查配置失效。
 - `pnpm test`: 用 Node 24 自带的 `node:test` 运行 `apps/web` 与 `packages/ui` 里的 `*.test.ts` 纯逻辑单元测试,不引入测试框架。
 - `clean:artifacts`: 清理 `.turbo` 和 `dist`，不删除依赖。
 - `clean:deps`: 清理根、app 和 package 下的 `node_modules`。

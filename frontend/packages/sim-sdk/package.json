@@ -9,7 +9,6 @@
   },
   "scripts": {
     "dev": "tsc --watch --noEmit",
-    "build": "tsc --noEmit",
     "build:container": "tsc -p tsconfig.container.json",
     "lint": "eslint src",
     "type-check": "tsc --noEmit"

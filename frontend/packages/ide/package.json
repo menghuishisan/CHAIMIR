@@ -9,7 +9,6 @@
   },
   "scripts": {
     "dev": "tsc --watch --noEmit",
-    "build": "tsc --noEmit",
     "lint": "eslint src",
     "type-check": "tsc --noEmit"
   },
