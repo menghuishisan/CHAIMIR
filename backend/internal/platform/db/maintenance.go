@@ -21,7 +21,7 @@ var maintenancePolicies = []MaintenancePolicy{
 		"runtime", "runtime_image", "tool", "sandbox_composition", "sandbox_composition_prepull", "sandbox", "sandbox_event", "sandbox_recycle_outbox", "tenant_quota",
 	}},
 	{Module: "judge", Role: "chaimir_maintenance_judge", WritesAudit: true, Tables: []string{
-		"judger", "judge_task", "judge_result", "judge_event_outbox", "submission_fingerprint",
+		"judger", "judge_task", "judge_event_outbox",
 	}},
 	{Module: "sim", Role: "chaimir_maintenance_sim", WritesAudit: true, Tables: []string{"sim_package", "sim_package_review"}},
 	{Module: "teaching", Role: "chaimir_maintenance_teaching", Tables: []string{

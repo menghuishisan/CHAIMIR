@@ -216,6 +216,18 @@ def verify_database(args, host_env, cfg, psql, mode):
         migrate("migrate-and-seed", BOOTSTRAP_PLATFORM_ADMIN_PASSWORD="New!7" + secrets.token_hex(16))
     require(sql(snapshot) == before, f"{mode}: rerun/conflict changed existing bootstrap state")
 
+    judge_role = "SET LOCAL ROLE chaimir_maintenance_judge; "
+    allowed = sql(judge_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
+                  "SELECT count(*) >= 0 FROM judger; SELECT count(*) >= 0 FROM judge_task; "
+                  "SELECT count(*) >= 0 FROM judge_event_outbox")
+    require(allowed.splitlines()[-4:] == ["chaimir_maintenance_judge|t", "t", "t", "t"],
+            f"{mode}: M3 maintenance must retain catalog, queue, outbox and audit access")
+    for table in ("judge_result", "submission_fingerprint"):
+        sql(judge_role + f"SELECT 1 FROM {table} LIMIT 1", error=f"permission denied for table {table}")
+        rights = sql(judge_role + f"SELECT has_any_column_privilege('{table}', 'SELECT,INSERT,UPDATE,REFERENCES'), "
+                     f"has_table_privilege('{table}', 'DELETE,TRUNCATE,TRIGGER')")
+        require(rights.splitlines()[-1] == "f|f", f"{mode}: M3 maintenance has privileges on tenant-only {table}")
+
     # A listener can detect even a connect attempt without talking to either real dependency.
     if mode == "school":
         for field, value, error in (
