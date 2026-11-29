@@ -31,28 +31,13 @@ func platformCatalogRuntimeID(code string) int64 { return platformStableID("runt
 // platformCatalogRuntimeImageID 按运行时编码派生其镜像版本的稳定编号。
 func platformCatalogRuntimeImageID(code string) int64 { return platformStableID("runtime-image", code) }
 
-// imageVersionFromURL 把不可变 digest 的短前缀作为展示版本,不再维护一份硬编码版本号。
-func imageVersionFromURL(imageURL string) string {
-	imageURL = strings.TrimSpace(imageURL)
-	if at := strings.Index(imageURL, "@sha256:"); at >= 0 {
-		digest := imageURL[at+len("@sha256:"):]
-		if len(digest) > 16 {
-			digest = digest[:16]
-		}
-		if digest != "" {
-			return "sha256-" + digest
-		}
-	}
-	return "unverified"
-}
-
 // platformRuntimeImageVersion 从当前供应链证明推导组合引用版本,避免旧的固定版本号漂移。
 func platformRuntimeImageVersion(sandboxConfig config.SandboxConfig, code string) string {
 	url, proven := sandboxConfig.AttestedImage("runtime/" + strings.TrimSpace(code))
 	if !proven {
 		return "unverified"
 	}
-	return imageVersionFromURL(url)
+	return workload.ImageDisplayVersion(url)
 }
 
 type toolManifest struct {

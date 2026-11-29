@@ -322,7 +322,7 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 		}
 		genesisBaked := m.GenesisBaked
 		// 镜像 digest 更新会改变 version,稳定主键冲突时必须整体更新原记录。
-		if err := execJSON(ctx, tx, `INSERT INTO runtime_image (id,runtime_id,image_url,version,status,genesis_baked) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO UPDATE SET runtime_id=EXCLUDED.runtime_id,image_url=EXCLUDED.image_url,version=EXCLUDED.version,status=EXCLUDED.status,genesis_baked=EXCLUDED.genesis_baked`, imageID, runtimeID, imageURL, imageVersionFromURL(imageURL), imageStatus, genesisBaked); err != nil {
+		if err := execJSON(ctx, tx, `INSERT INTO runtime_image (id,runtime_id,image_url,version,status,genesis_baked) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO UPDATE SET runtime_id=EXCLUDED.runtime_id,image_url=EXCLUDED.image_url,version=EXCLUDED.version,status=EXCLUDED.status,genesis_baked=EXCLUDED.genesis_baked`, imageID, runtimeID, imageURL, workload.ImageDisplayVersion(imageURL), imageStatus, genesisBaked); err != nil {
 			return fmt.Errorf("同步运行时镜像 %s 失败: %w", m.Name, err)
 		}
 	}

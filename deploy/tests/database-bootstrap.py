@@ -365,6 +365,8 @@ SELECT json_build_array(r.id::text, r.status, r.selftest_status, r.adapter_spec,
     runtime_id, status, selftest, adapter, image_id, url = json.loads(sql(query))
     require((status, selftest) == (2, 1) and image_id and url.startswith(prefix)
             and adapter["runtime_container"]["image_url"] == url, "initial runtime must await selftest")
+    require(sql(f"SELECT version FROM runtime_image WHERE id = {int(image_id)}") == "sha256-" + url[len(prefix):][:16],
+            "the catalog display version must come from the first 16 digits of the locked digest")
     # Model the result of a successful selftest in the disposable database.
     sql(f"UPDATE runtime SET status = 1, selftest_status = 2 WHERE code = '{code}'")
     migrate("migrate-and-seed", PLATFORM_IMAGE_ATTESTATIONS_JSON=json.dumps(remaining, separators=(",", ":")))

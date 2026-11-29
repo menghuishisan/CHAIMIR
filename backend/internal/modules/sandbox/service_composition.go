@@ -134,7 +134,7 @@ func CompilePlatformSandboxComposition(ctx context.Context, store PlatformCatalo
 			}
 			closureSeen[string(keyBytes)] = struct{}{}
 			if item.Version == "" {
-				item.Version = immutableImageVersion(url)
+				item.Version = workload.ImageDisplayVersion(url)
 			}
 			closure = append(closure, item)
 		}
@@ -377,24 +377,6 @@ func validateRuntimeIsolation(plans []RuntimePlan) error {
 		}
 	}
 	return nil
-}
-
-// immutableImageVersion derives a stable display version from the locked digest, never from a mutable tag.
-func immutableImageVersion(imageURL string) string {
-	const marker = "@sha256:"
-	imageURL = strings.TrimSpace(imageURL)
-	index := strings.Index(imageURL, marker)
-	if index < 0 {
-		return "unverified"
-	}
-	digest := imageURL[index+len(marker):]
-	if len(digest) > 16 {
-		digest = digest[:16]
-	}
-	if digest == "" {
-		return "unverified"
-	}
-	return "sha256-" + digest
 }
 
 // runtimeCapabilitiesByInstance indexes capability declarations by the stable runtime instance alias.

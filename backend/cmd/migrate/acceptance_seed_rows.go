@@ -116,7 +116,7 @@ func acceptanceCompositionSnapshot(ctx context.Context, tx pgx.Tx, spec contract
 		}
 		closureSeen[string(keyBytes)] = struct{}{}
 		if item.Version == "" {
-			item.Version = imageVersionFromURL(item.ImageURL)
+			item.Version = workload.ImageDisplayVersion(item.ImageURL)
 		}
 		closure = append(closure, item)
 	}

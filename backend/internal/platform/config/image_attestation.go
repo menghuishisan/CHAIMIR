@@ -1,16 +1,16 @@
 package config
 
 import (
-	"regexp"
 	"strings"
+
+	"chaimir/internal/platform/workload"
 )
 
-var imageDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-
 func (p PlatformImageAttestation) admitted(registry string) bool {
-	repo, digest, ok := strings.Cut(p.ImageURL, "@")
-	return ok && registry != "" && strings.HasPrefix(repo, registry+"/") && len(repo) > len(registry)+1 &&
-		digest == p.Digest && imageDigestPattern.MatchString(digest) && p.CosignVerified && strings.EqualFold(p.TrivyStatus, "passed")
+	prefix := registry + "/"
+	digest := workload.ImageDigest(p.ImageURL)
+	return registry != "" && strings.HasPrefix(p.ImageURL, prefix) && !strings.HasPrefix(p.ImageURL, prefix+"@") &&
+		digest != "" && digest == p.Digest && p.CosignVerified && strings.EqualFold(p.TrivyStatus, "passed")
 }
 
 // AttestedDigest 返回当前允许执行的精确镜像摘要。空值表示拒绝。
