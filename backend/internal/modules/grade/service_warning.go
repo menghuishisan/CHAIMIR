@@ -7,12 +7,13 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 )
 
 // ListWarnings 查询学业预警分页列表;status 传 0 表示不按确认状态过滤。
 func (s *Service) ListWarnings(ctx context.Context, studentID int64, status int16, semesterID int64, page, size int) ([]WarningDTO, int64, int, int, pagex.Facets, error) {
-	id, err := requireTenantUser(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return nil, 0, page, size, nil, err
 	}

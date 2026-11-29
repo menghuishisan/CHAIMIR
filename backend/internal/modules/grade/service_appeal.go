@@ -61,7 +61,7 @@ func (s *Service) CreateAppeal(ctx context.Context, req AppealRequest) (AppealDT
 
 // ListAppeals 按服务端角色在分页前限制申诉课程范围,教师不能读取其他教师的申诉。
 func (s *Service) ListAppeals(ctx context.Context, status int16, page, size int) ([]AppealDTO, int64, int, int, pagex.Facets, error) {
-	id, err := requireTenantUser(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return nil, 0, page, size, nil, err
 	}

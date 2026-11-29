@@ -465,3 +465,8 @@
 - 身份模块组织查看入口的 `requireTenantAnyRole` 改用 `tenant.RequireTenantUser`，同步覆盖院系、专业、班级和班级学生列表的真实消费者。平台身份、缺少租户范围或无效账号仍在进入角色检查前被拒绝，角色不足继续返回 `ErrForbidden`。
 - 删除本批涉及的四处重复账号/租户上下文有效性判断，没有新增兼容入口或双轨实现。`requireTenantSession` 仍保留，因为手机号变更需要对平台身份返回 `ErrForbidden` 的专有错误契约。
 - PASS（2026-11-30）：`go test ./internal/modules/identity -count=1`、`go vet ./internal/modules/identity`、`node scripts/audit/index.mjs`、`git diff --check`。未执行 Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。
+
+## 成绩模块租户用户边界
+
+- 成绩角色校验、申诉列表、等级与学期列表、成绩单取件和预警查询共九处直接使用 `tenant.RequireTenantUser`。已删除成绩包内同义判定。复审确认平台标记、租户编号、账号编号及缺少上下文的拒绝条件一致，课程与学生数据范围仍由成绩服务判定。
+- 通过成绩包测试、vet、工程审计与差异检查。运行环境验收后置。

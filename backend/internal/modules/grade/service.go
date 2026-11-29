@@ -122,7 +122,7 @@ func (s *Service) gradeActorRole(ctx context.Context, accountID int64) (int16, e
 }
 
 func (s *Service) requireStudent(ctx context.Context) (tenant.Identity, error) {
-	id, err := requireTenantUser(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return tenant.Identity{}, err
 	}
@@ -145,7 +145,7 @@ func (s *Service) isSchoolAdmin(ctx context.Context, accountID int64) (bool, err
 }
 
 func (s *Service) normalizeStudentOrSchoolAdmin(ctx context.Context, studentID int64) (tenant.Identity, error) {
-	id, err := requireTenantUser(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return tenant.Identity{}, err
 	}
@@ -185,16 +185,8 @@ func (s *Service) normalizeReadableStudent(ctx context.Context, studentID int64)
 	return id, studentID, nil
 }
 
-func requireTenantUser(ctx context.Context) (tenant.Identity, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.TenantID <= 0 || id.AccountID <= 0 || id.IsPlatform {
-		return tenant.Identity{}, apperr.ErrUnauthorized
-	}
-	return id, nil
-}
-
 func (s *Service) requireTeacherAdmin(ctx context.Context) (tenant.Identity, error) {
-	id, err := requireTenantUser(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return tenant.Identity{}, err
 	}
@@ -209,7 +201,7 @@ func (s *Service) requireTeacherAdmin(ctx context.Context) (tenant.Identity, err
 }
 
 func (s *Service) requireSchoolAdmin(ctx context.Context) (tenant.Identity, error) {
-	id, err := requireTenantUser(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return tenant.Identity{}, err
 	}

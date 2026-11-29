@@ -8,6 +8,7 @@ import (
 
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 )
@@ -118,7 +119,7 @@ func (s *Service) GenerateTranscriptBatch(ctx context.Context, req TranscriptBat
 
 // DownloadTranscript 为成绩单对象签发短时下载授权。
 func (s *Service) DownloadTranscript(ctx context.Context, transcriptID int64) (TranscriptDownloadGrantDTO, error) {
-	id, err := requireTenantUser(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return TranscriptDownloadGrantDTO{}, err
 	}

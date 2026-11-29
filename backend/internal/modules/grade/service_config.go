@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 )
@@ -38,7 +39,7 @@ func (s *Service) CreateLevelConfig(ctx context.Context, req LevelConfigRequest)
 
 // ListLevelConfigs 查询等级映射配置。
 func (s *Service) ListLevelConfigs(ctx context.Context) ([]LevelConfigDTO, error) {
-	id, err := requireTenantUser(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +138,7 @@ func (s *Service) CreateSemester(ctx context.Context, req SemesterRequest) (Seme
 
 // ListSemesters 查询学期列表。
 func (s *Service) ListSemesters(ctx context.Context) ([]SemesterDTO, error) {
-	id, err := requireTenantUser(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return nil, err
 	}
