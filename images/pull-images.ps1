@@ -43,21 +43,8 @@ if ($PrintBuildArgs -and $Scope -eq "upstream-pinned") {
     throw "PrintBuildArgs 只能与 Scope=all 或 Scope=built 一起使用"
 }
 
-# Test-DeployableManifest 判断 manifest 是否允许进入拉取、扫描和准入流程。
-function Test-DeployableManifest {
-    param([string]$Path)
-    $supplyChain = Get-ChaimirYamlBlock -Path $Path -BlockName "supply_chain"
-    $deployable = Get-ChaimirYamlValue -Lines $supplyChain -Key "deployable"
-    if ($deployable -ne "false") {
-        return $true
-    }
-    $reason = Get-ChaimirYamlValue -Lines $supplyChain -Key "block_reason"
-    if ([string]::IsNullOrWhiteSpace($reason)) {
-        throw "${Path}: supply_chain.deployable=false 必须声明 block_reason"
-    }
-    Write-Host "Skipping non-deployable image manifest: $Path ($reason)"
-    return $false
-}
+
+
 
 # Read-Components 解析 manifest upstream.components 列表,供多组件上游按 digest 拉取。
 function Read-Components {
@@ -162,24 +149,19 @@ function Add-UpstreamRefs {
 # Add-BuiltRef 将平台构建镜像按正式 digest lock 加入待处理集合。
 function Add-BuiltRef {
     param(
+        [string]$ImageName,
         [string]$ManifestPath,
         [hashtable]$DigestLockItems,
         [System.Collections.Generic.List[object]]$Items,
         [hashtable]$Seen,
         [System.Collections.Generic.List[string]]$Missing
     )
-    $lines = Get-Content $ManifestPath
-    $image = Get-ChaimirTopLevelYamlValue -Lines $lines -Key "image"
-    if ([string]::IsNullOrWhiteSpace($image)) {
-        $Missing.Add(("{0}: image 缺失" -f $ManifestPath))
-        return
-    }
-    $digest = $DigestLockItems[$image]
+    $digest = $DigestLockItems[$ImageName]
     if ([string]::IsNullOrWhiteSpace($digest)) {
-        $Missing.Add(("{0}: 缺少构建产物 digest,请在 image-digests.lock 中声明 {1} 的不可变 digest" -f $ManifestPath, $image))
+        $Missing.Add(("{0}: 缺少构建产物 digest,请在 image-digests.lock 中声明 {1} 的不可变 digest" -f $ManifestPath, $ImageName))
         return
     }
-    Add-ImageRef -Items $Items -Seen $Seen -Ref "$Registry/$image@$digest" -Kind "built" -Manifest $ManifestPath
+    Add-ImageRef -Items $Items -Seen $Seen -Ref "$Registry/$ImageName@$digest" -Kind "built" -Manifest $ManifestPath
 }
 
 # Invoke-CheckedDocker 执行 Docker 命令并在失败时保留完整输出和退出码。
@@ -369,7 +351,7 @@ function Test-LocalImageRef {
 }
 
 $rootPath = (Resolve-Path -LiteralPath $Root).Path
-$manifests = Get-ChildItem -Path $rootPath -Recurse -Filter manifest.yaml | Sort-Object FullName
+$catalog = Get-ChaimirImageCatalog -ImagesRoot $rootPath
 $digestLockItems = Read-ChaimirDigestLock -Path $DigestLock
 if ($PrintBuildArgs) {
     Write-Output (Get-BuildArgRef -DigestLockItems $digestLockItems -ImageName "base/go-builder" -ArgName "GO_BUILDER_IMAGE")
@@ -380,28 +362,27 @@ $items = New-Object System.Collections.Generic.List[object]
 $seen = @{}
 $missing = New-Object System.Collections.Generic.List[string]
 
-foreach ($manifest in $manifests) {
-    if (-not (Test-DeployableManifest -Path $manifest.FullName)) {
+foreach ($entry in ($catalog.Values | Sort-Object Manifest)) {
+    if (-not $entry.Deployable) {
+        Write-Host "Skipping non-deployable image manifest: $($entry.Manifest) ($($entry.BlockReason))"
         continue
     }
-    $sourceType = Get-ChaimirImageSourceType -Path $manifest.FullName
-    $manifestImage = Get-ChaimirTopLevelYamlValue -Lines (Get-Content -LiteralPath $manifest.FullName) -Key "image"
-    if ($Images.Count -gt 0 -and $manifestImage -notin $Images) {
+    if ($Images.Count -gt 0 -and $entry.Image -notin $Images) {
         continue
     }
-    switch ($sourceType) {
+    switch ($entry.SourceType) {
         "upstream-pinned" {
             if ($Scope -in @("all", "upstream-pinned")) {
-                Add-UpstreamRefs -ManifestPath $manifest.FullName -Items $items -Seen $seen -Missing $missing
+                Add-UpstreamRefs -ManifestPath $entry.Manifest -Items $items -Seen $seen -Missing $missing
             }
         }
         { $_ -in @("platform-built", "thin-wrapper", "build-base") } {
             if ($Scope -in @("all", "built")) {
-                Add-BuiltRef -ManifestPath $manifest.FullName -DigestLockItems $digestLockItems -Items $items -Seen $seen -Missing $missing
+                Add-BuiltRef -ImageName $entry.Image -ManifestPath $entry.Manifest -DigestLockItems $digestLockItems -Items $items -Seen $seen -Missing $missing
             }
         }
         default {
-            $missing.Add("$($manifest.FullName): source.type 非法或缺失")
+            $missing.Add("$($entry.Manifest): source.type 非法或缺失")
         }
     }
 }

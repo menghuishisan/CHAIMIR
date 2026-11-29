@@ -379,6 +379,12 @@
 - 删除 `CompilePlatformSandboxComposition` 与 `acceptanceCompositionSnapshot` 中的两套闭包收集逻辑。目录准入、平台事务和验收种子的原有边界保留，私有判题 sidecar 继续使用 contracts 的既有闭包契约。隔离空库进一步证明验收夹具允许目录已同步但真实平台自检尚未完成，因此没有把正式编译器的运行时准入门禁复制到验收种子。
 - 复审发现首次抽取曾把闭包生成和完整摘要校验绑定，导致局部 sidecar 测试前提失效，已收回该接口设计并改为仅投影闭包。实现直接导出给两个消费者，删除纯转发文件 `composition_closure_api.go`。现有测试覆盖目录版本、Pod 初始化容器、同一镜像的不同预拉取命令和后续组件解码失败时丢弃整个结果。`go test ./... -count=1`、三个受影响包的 vet、migrate 构建、11 项源码门禁以及学校和 SaaS 隔离空库复验均通过。镜像、Job/Pod 和浏览器业务组合的运行证据在当前任务池跟踪。
 
+## 镜像拉取入口与 manifest catalog
+
+- `images/lib/ImageMetadata.psm1` 已经拥有镜像 manifest 的逻辑名、来源类型和供应链部署准入解析。`images/pull-images.ps1` 原先再次实现 `deployable` 判断，并重新读取顶层 `image` 与 `source.type`，造成拉取入口与构建、校验、晋升入口维护平行规则。
+- 本批将拉取入口切换为 `Get-ChaimirImageCatalog`，按 catalog 的 `Manifest` 排序保持确定性处理顺序。`Add-BuiltRef` 直接消费 catalog 的逻辑名，仍由拉取脚本自己维护 upstream 单组件和多组件 digest 引用收集，因为那是拉取闭包的专有行为。
+- 删除 `Test-DeployableManifest` 及拉取脚本对顶层镜像字段和来源类型的重复解析。未新增兼容入口，未改变非部署镜像跳过、选择过滤、digest 锁缺失报告和 upstream 组件 digest 校验语义。
+- PASS：`images/pull-images.ps1 -PrintBuildArgs -Registry registry.test -DigestLock images/image-digests.lock` 通过；`images/validate-image-metadata.ps1 -SkipPlatformAttestations -AllowUnpromoted` 通过，校验 78 个 manifest；全库 `node scripts/audit/index.mjs` 通过；`git diff --check` 通过。未执行真实镜像拉取、Docker、Registry、Job/Pod 或浏览器组合，本批不改变运行验收结论。
 ## 当前任务池
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。
