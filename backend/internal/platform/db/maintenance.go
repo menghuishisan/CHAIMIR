@@ -16,12 +16,13 @@ type MaintenancePolicy struct {
 type tableOperations string
 
 const (
-	readTable      tableOperations = "SELECT"
-	appendTable    tableOperations = "INSERT"
-	readAppend     tableOperations = "SELECT, INSERT"
-	readUpdate     tableOperations = "SELECT, UPDATE"
-	readWrite      tableOperations = "SELECT, INSERT, UPDATE"
-	readWriteErase tableOperations = "SELECT, INSERT, UPDATE, DELETE"
+	readTable       tableOperations = "SELECT"
+	appendTable     tableOperations = "INSERT"
+	readAppend      tableOperations = "SELECT, INSERT"
+	readUpdate      tableOperations = "SELECT, UPDATE"
+	readUpdateErase tableOperations = "SELECT, UPDATE, DELETE"
+	readWrite       tableOperations = "SELECT, INSERT, UPDATE"
+	readWriteErase  tableOperations = "SELECT, INSERT, UPDATE, DELETE"
 )
 
 // TableGrant groups tables that have the same SQL operations. Operations are code-defined, never configuration input.
@@ -54,8 +55,9 @@ var maintenancePolicies = []MaintenancePolicy{
 		{appendTable, []string{"audit_log"}},
 	}},
 	{Module: "teaching", Role: "chaimir_maintenance_teaching", Grants: []TableGrant{
-		{readWriteErase, []string{"course", "chapter", "lesson", "assignment", "assignment_item",
-			"submission_judge_outbox", "course_grade_export_request", "teaching_grade_event_outbox"}},
+		{readTable, []string{"chapter", "assignment", "assignment_item"}},
+		{readUpdate, []string{"course", "lesson", "submission_judge_outbox", "teaching_grade_event_outbox"}},
+		{readUpdateErase, []string{"course_grade_export_request"}},
 	}},
 	{Module: "experiment", Role: "chaimir_maintenance_experiment", Grants: []TableGrant{
 		{readUpdate, []string{"experiment_instance", "experiment_event_outbox"}},

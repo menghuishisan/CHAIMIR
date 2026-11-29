@@ -335,6 +335,12 @@ ROLLBACK;
     require(platform_notice.splitlines()[-5:] == ["1", "INSERT 0 1", "INSERT 0 1", "CI notice|f", "ROLLBACK"],
             f"{mode}: M10 must publish and list a platform announcement and append audit in the same transaction")
     teaching_role = "SET LOCAL ROLE chaimir_maintenance_teaching; "
+    verify_maintenance_rights(sql, teaching_role, mode, "teaching", (
+        ("course", "t|f|t|f"), ("chapter", "t|f|f|f"), ("lesson", "t|f|t|f"),
+        ("assignment", "t|f|f|f"), ("assignment_item", "t|f|f|f"),
+        ("submission_judge_outbox", "t|f|t|f"), ("teaching_grade_event_outbox", "t|f|t|f"),
+        ("course_grade_export_request", "t|f|t|t"),
+    ))
     allowed = sql(teaching_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
                   "SELECT count(*) FROM (SELECT id FROM course WHERE false FOR SHARE) AS locked; "
                   "SELECT count(*) FROM (SELECT id FROM lesson WHERE false FOR UPDATE) AS locked; "
@@ -589,6 +595,24 @@ ROLLBACK;
 """)
         require(inbox_retention.splitlines()[-3:] == [f"{SCHOOL_ID}|t", "UPDATE 1", "ROLLBACK"],
                 "notify maintenance must soft-delete only the expired inbox record")
+        teaching_export = sql(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+SET LOCAL ROLE chaimir_app;
+INSERT INTO course_grade_export_request (transfer_task_id, tenant_id, account_id, course_id)
+SELECT 1, tenant_id, teacher_id, id FROM course WHERE deleted_at IS NULL ORDER BY id LIMIT 1;
+RESET ROLE;
+{teaching_role}
+SELECT c.tenant_id FROM course c JOIN course_grade_export_request r ON r.course_id = c.id
+WHERE r.transfer_task_id = 1 FOR SHARE OF c;
+SELECT tenant_id FROM lesson WHERE deleted_at IS NULL ORDER BY id LIMIT 1 FOR UPDATE;
+UPDATE course_grade_export_request SET next_check_at = now() + interval '1 minute'
+WHERE transfer_task_id = 1 RETURNING next_check_at > now();
+DELETE FROM course_grade_export_request WHERE transfer_task_id = 1;
+ROLLBACK;
+""")
+        require(teaching_export.splitlines()[-6:] == [SCHOOL_ID, SCHOOL_ID, "t", "UPDATE 1", "DELETE 1", "ROLLBACK"],
+                "teaching maintenance must lock sources and defer and remove a school-created export request")
         if mode == "saas":
             isolation = int(sql(f"SELECT id FROM tenant WHERE code = '{ISOLATION_CODE}'"))
             require(sql(f"SET app.tenant_id = '{isolation}'; SELECT count(*) FROM course; SELECT count(*) FROM account",
