@@ -452,3 +452,9 @@
 - `identity` 的入驻申请审核、申请列表、租户列表、租户详情和租户状态更新共七个服务入口统一使用模块内的 `requirePlatformIdentity`。平台身份缺失或不匹配仍返回 `ErrForbidden`，调用方、事务边界和审计写入顺序保持不变。
 - 未将这组入口替换为平台层的 `RequirePlatformAccount`，因为该共享入口的错误契约是 `ErrUnauthorized`，与身份模块的平台管理服务契约不同。
 - PASS（2026-11-30）：`identity` 定向 `go test`、`go vet`、`git diff --check`。工程审计待本批提交前执行。未执行 Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。
+
+## 管理后台账号身份读取收口
+
+- 管理后台的综合身份、平台专用入口、学校管理员入口和审计分页主体解析统一使用 `tenant.RequireAuthenticatedAccount` 读取已认证账号。平台与学校管理员的权限判定仍由管理模块执行，审计分页仍按当前身份限制主体姓名解析范围。
+- 删除管理模块对 `tenant.FromContext` 的直接读取。缺失账号的 `currentAdminIdentity` 与 `requirePlatform` 继续返回 `ErrUnauthorized`，学校管理员守卫继续返回 `ErrForbidden`。
+- PASS（2026-11-30）：`admin` 定向 `go test`、`go vet`、工程审计、`git diff --check`。未执行 Docker、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。

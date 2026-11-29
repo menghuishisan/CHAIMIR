@@ -154,9 +154,9 @@ func runAdminRead[T any](ctx context.Context, store Store, tenantID int64, fn fu
 
 // currentAdminIdentity 读取并校验管理后台允许使用的身份。
 func (s *Service) currentAdminIdentity(ctx context.Context) (tenant.Identity, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.AccountID <= 0 {
-		return tenant.Identity{}, apperr.ErrUnauthorized
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	if err != nil {
+		return tenant.Identity{}, err
 	}
 	if id.IsPlatform {
 		return id, nil
@@ -166,9 +166,9 @@ func (s *Service) currentAdminIdentity(ctx context.Context) (tenant.Identity, er
 
 // requirePlatform 校验当前请求来自平台管理员身份。
 func requirePlatform(ctx context.Context) (tenant.Identity, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.AccountID <= 0 {
-		return tenant.Identity{}, apperr.ErrUnauthorized
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	if err != nil {
+		return tenant.Identity{}, err
 	}
 	if !id.IsPlatform {
 		return tenant.Identity{}, apperr.ErrForbidden
@@ -178,8 +178,8 @@ func requirePlatform(ctx context.Context) (tenant.Identity, error) {
 
 // requireTenantAdmin 校验当前请求来自学校管理员身份。
 func (s *Service) requireTenantAdmin(ctx context.Context) (tenant.Identity, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.TenantID <= 0 || id.AccountID <= 0 || id.IsPlatform {
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	if err != nil || id.TenantID <= 0 || id.IsPlatform {
 		return tenant.Identity{}, apperr.ErrForbidden
 	}
 	has, err := s.roles.HasRole(ctx, id.AccountID, contracts.RoleSchoolAdmin)

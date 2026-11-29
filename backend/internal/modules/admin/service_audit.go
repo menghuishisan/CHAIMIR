@@ -36,7 +36,10 @@ func (s *Service) QueryAuditPage(ctx context.Context, query contracts.AuditQuery
 	if err != nil {
 		return contracts.AuditQueryResult{}, nil, err
 	}
-	id, _ := tenant.FromContext(ctx)
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	if err != nil {
+		return contracts.AuditQueryResult{}, nil, err
+	}
 	actors, err := s.auditActors(ctx, id, result.List)
 	if err != nil {
 		return contracts.AuditQueryResult{}, nil, err
