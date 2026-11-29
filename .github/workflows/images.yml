@@ -54,21 +54,35 @@ jobs:
       wave_2: ${{ steps.set.outputs.wave_2 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
       - name: 校验 manifest、Dockerfile 与 digest lock 契约
         shell: pwsh
         run: ./images/validate-image-metadata.ps1 -RepoRoot . -AllowUnpromoted
       - id: set
         name: 生成通用镜像构建矩阵
+        env:
+          DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DIFF_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: pwsh
         run: |
           Import-Module ./images/lib/ImageMetadata.psm1
           $root = (Get-Location).Path
           $catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $root 'images')
           $services = @('service/backend', 'service/frontend', 'service/migrate', 'service/cron')
+          $runnerOnly = $false
+          if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -and $env:DIFF_BASE -cmatch '^[a-f0-9]{40}$' -and $env:DIFF_BASE -notmatch '^0+$') {
+              $range = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { "$env:DIFF_BASE...$env:DIFF_HEAD" } else { "$env:DIFF_BASE..$env:DIFF_HEAD" }
+              # 禁用重命名折叠，以便跨目录移动同时计入原路径和新路径。
+              $changed = @(git diff --no-renames --name-only $range --)
+              if ($LASTEXITCODE -ne 0) { throw '读取镜像输入变更失败' }
+              $runnerOnly = $changed.Count -gt 0 -and -not ($changed -cnotmatch '^frontend/')
+          }
           $items = @{}
           $dependencies = @{}
           foreach ($entry in ($catalog.Values | Sort-Object Image)) {
               if (-not $entry.Deployable -or $entry.SourceType -eq 'upstream-pinned' -or $entry.Image -in $services) { continue }
+              if ($runnerOnly -and $entry.Image -ne 'sim/package-runner') { continue }
               $build = Get-ChaimirYamlBlock -Path $entry.Manifest -BlockName 'build'
               $paths = Resolve-ChaimirImageBuildPaths -RepoRoot $root -ManifestPath $entry.Manifest -ContextValue (Get-ChaimirYamlValue -Lines $build -Key 'context') -DockerfileValue (Get-ChaimirYamlValue -Lines $build -Key 'dockerfile')
               $sources = Get-ChaimirImageBuildSources -ManifestPath $entry.Manifest -DockerfileText (Get-Content -LiteralPath $paths.Dockerfile -Raw)

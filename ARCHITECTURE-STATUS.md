@@ -477,7 +477,7 @@
 - 两个镜像都先复制工作区 manifest 和包级 `package.json` 再安装依赖，源码复制移到依赖安装之后。Web 镜像继续由源码摘要只影响源码构建层，仿真运行器只在安装完成后复制 sim-sdk 源码，减少无关源码改动导致的依赖层失效。
 - `sim/package-runner` 的真实输入已加入 `.github/workflows/images.yml` 路径触发，前端服务流水线继续负责 Web 镜像。新增审计检查 pnpm 版本来源、Web 构建入口和仿真镜像触发契约。
 - PASS（2026-11-30）：隔离复制的 sim-sdk 构建上下文执行 `pnpm install --offline --frozen-lockfile --filter @chaimir/sim-sdk` 与 `build:container`；前端 `pnpm run build --cache-dir=.turbo`；工程审计、bundle 边界审计、镜像 manifest/Dockerfile 元数据校验及差异检查。未执行 Docker build、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。
-- Web 强制重建的五项任务均成功。Vite 仍报告超过 550 kB 的块，包含 Monaco 编辑器与语言 Worker；零警告门槛待核对。通用镜像流水线沿用整批矩阵，SDK 单独变化同样会调度整批。GitHub 托管作业待验证。
+- Web 强制重建的五项任务均成功。Vite 仍报告超过 550 kB 的块，包含 Monaco 编辑器与语言 Worker；零警告门槛待核对。通用镜像流水线对纯前端输入选取 sim/package-runner，其基座从已有 digest 锁读取。混合改动和手动重建保留全批。直接执行 workflow 的矩阵步骤，注入三组事件与变更路径，使用实际镜像目录，分别得到 1、74、74 个目标。镜像静态校验通过；GitHub 托管作业待验证。
 
 ## 身份服务平台姓名与审计读取入口
 
