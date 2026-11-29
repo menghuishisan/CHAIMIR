@@ -470,3 +470,11 @@
 
 - 成绩角色校验、申诉列表、等级与学期列表、成绩单取件和预警查询共九处直接使用 `tenant.RequireTenantUser`。已删除成绩包内同义判定。复审确认平台标记、租户编号、账号编号及缺少上下文的拒绝条件一致，课程与学生数据范围仍由成绩服务判定。
 - 通过成绩包测试、vet、工程审计与差异检查。运行环境验收后置。
+
+## 前端构建与仿真运行器镜像入口
+
+- Web 服务镜像和 `sim/package-runner` 都从 `frontend/package.json` 读取 pnpm 版本，经 `corepack install` 安装工作区声明的包管理器，删除 Dockerfile 内手写的 pnpm 版本。Web 镜像使用 `pnpm run build`，仿真运行器保留 `pnpm --filter @chaimir/sim-sdk build:container`，各自只有一套正式构建入口。
+- 两个镜像都先复制工作区 manifest 和包级 `package.json` 再安装依赖，源码复制移到依赖安装之后。Web 镜像继续由源码摘要只影响源码构建层，仿真运行器只在安装完成后复制 sim-sdk 源码，减少无关源码改动导致的依赖层失效。
+- `sim/package-runner` 的真实输入已加入 `.github/workflows/images.yml` 路径触发，前端服务流水线继续负责 Web 镜像。新增审计检查 pnpm 版本来源、Web 构建入口和仿真镜像触发契约。
+- PASS（2026-11-30）：隔离复制的 sim-sdk 构建上下文执行 `pnpm install --offline --frozen-lockfile --filter @chaimir/sim-sdk` 与 `build:container`；前端 `pnpm run build --cache-dir=.turbo`；工程审计、bundle 边界审计、镜像 manifest/Dockerfile 元数据校验及差异检查。未执行 Docker build、镜像启动、真实服务组合、Job/Pod、数据库运行验收和浏览器业务验收。
+- Web 强制重建的五项任务均成功。Vite 仍报告超过 550 kB 的块，包含 Monaco 编辑器与语言 Worker；零警告门槛待核对。通用镜像流水线沿用整批矩阵，SDK 单独变化同样会调度整批。GitHub 托管作业待验证。

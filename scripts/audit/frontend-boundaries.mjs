@@ -57,7 +57,35 @@ requireMatch(viteConfigPath, viteConfig, /\benvDir:\s*false\b/, "不得读取客
 requireMatch(viteConfigPath, viteConfig, /\benvPrefix:\s*\[\s*\]/, "不得暴露客户端环境变量");
 
 const frontendDockerfilePath = "images/service/frontend/Dockerfile";
-if (/^\s*(?:ARG|ENV)\s+VITE_/m.test(read(frontendDockerfilePath))) {
+const frontendDockerfile = read(frontendDockerfilePath);
+const simDockerfilePath = "images/sim/package-runner/Dockerfile";
+const simDockerfile = read(simDockerfilePath).replaceAll("\r\n", "\n");
+for (const [imagePath, source] of [
+  [frontendDockerfilePath, frontendDockerfile],
+  [simDockerfilePath, simDockerfile],
+]) {
+  if (/\bpnpm@\d/.test(source))
+    failures.push(`${imagePath}: pnpm 版本由 frontend/package.json 声明`);
+}
+requireMatch(frontendDockerfilePath, frontendDockerfile, /\bpnpm (?:run )?build\b/, "Web 镜像必须使用工作区生产构建入口");
+const imageWorkflowPath = ".github/workflows/images.yml";
+const imageWorkflow = read(imageWorkflowPath).replaceAll("\r\n", "\n");
+const simFrontendInputs = new Set();
+for (const [, sources] of simDockerfile.matchAll(/^COPY (frontend\/[^\n]+) \S+$/gm)) {
+  for (const input of sources.trim().split(/\s+/)) {
+    const pattern = fs.statSync(path.join(ROOT, input)).isDirectory() ? `${input}/**` : input;
+    simFrontendInputs.add(pattern);
+  }
+}
+for (const event of ["push", "pull_request"]) {
+  const eventBlock = imageWorkflow.split(`  ${event}:\n`)[1]?.split(/\n  \S/)[0] ?? "";
+  const paths = [...eventBlock.matchAll(/^      - "([^"]+)"$/gm)].map(([, pattern]) => pattern);
+  for (const input of simFrontendInputs) {
+    if (!paths.some((pattern) => pattern === input || (pattern.endsWith("/**") && input.startsWith(pattern.slice(0, -2)))))
+      failures.push(`${imageWorkflowPath}: ${event} 未覆盖 sim/package-runner 输入 ${input}`);
+  }
+}
+if (/^\s*(?:ARG|ENV)\s+VITE_/m.test(frontendDockerfile)) {
   failures.push(`${frontendDockerfilePath}: 前端构建不得注入客户端配置`);
 }
 

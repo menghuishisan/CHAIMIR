@@ -8,32 +8,26 @@ ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
 
-ARG CHAIMIR_FRONTEND_SOURCE_DIGEST=unknown
-ARG TURBO_CONCURRENCY=1
-ARG NODE_MAX_OLD_SPACE_SIZE=2048
-
 USER root
 
 WORKDIR /src/frontend
+COPY frontend/package.json ./
 
 # 使用仓库声明的 pnpm 版本构建唯一 Web 应用,避免 CI 与本地工具链分叉。
 RUN export http_proxy="${HTTP_PROXY}" https_proxy="${HTTPS_PROXY}" no_proxy="${NO_PROXY}" \
     && corepack enable \
     && for attempt in 1 2 3 4 5; do \
-        if corepack prepare pnpm@9.1.0 --activate; then break; fi; \
+        if corepack install; then break; fi; \
         if [ "$attempt" -eq 5 ]; then exit 1; fi; \
         sleep $((attempt * 3)); \
     done
 
-COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml frontend/turbo.json frontend/tsconfig.base.json ./
-COPY frontend/eslint.config.js frontend/.prettierrc.json ./
+COPY frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 COPY frontend/packages/api-client/package.json ./packages/api-client/package.json
 COPY frontend/packages/ide/package.json ./packages/ide/package.json
 COPY frontend/packages/sim-sdk/package.json ./packages/sim-sdk/package.json
 COPY frontend/packages/ui/package.json ./packages/ui/package.json
 COPY frontend/apps/web/package.json ./apps/web/package.json
-# Vite 与 Nginx 共同读取同一份生产安全头配置,构建阶段只复制该真相源供 Vite 解析。
-COPY images/service/frontend/security-headers.conf /src/images/service/frontend/security-headers.conf
 
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     export http_proxy="${HTTP_PROXY}" https_proxy="${HTTPS_PROXY}" no_proxy="${NO_PROXY}" \
@@ -41,14 +35,20 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     && pnpm config set fetch-timeout 60000 \
     && pnpm config set network-concurrency 8 \
     && pnpm install --frozen-lockfile
+COPY frontend/turbo.json frontend/tsconfig.base.json ./
+# Vite 与 Nginx 共同读取同一份生产安全头配置,构建阶段只复制该真相源供 Vite 解析。
+COPY images/service/frontend/security-headers.conf /src/images/service/frontend/security-headers.conf
 COPY frontend/packages ./packages
 COPY frontend/apps ./apps
+ARG CHAIMIR_FRONTEND_SOURCE_DIGEST=unknown
+ARG TURBO_CONCURRENCY=1
+ARG NODE_MAX_OLD_SPACE_SIZE=2048
 ENV TURBO_CONCURRENCY=${TURBO_CONCURRENCY} \
     TURBO_TELEMETRY_DISABLED=1 \
     NODE_OPTIONS=--max-old-space-size=${NODE_MAX_OLD_SPACE_SIZE}
 # 源码摘要只参与真正的源码构建层,避免每次前端改动都使依赖安装层失效。
 RUN --mount=type=cache,target=/src/frontend/.turbo,sharing=locked \
-    test -n "${CHAIMIR_FRONTEND_SOURCE_DIGEST}" && pnpm exec turbo run build --cache-dir=/src/frontend/.turbo && \
+    test -n "${CHAIMIR_FRONTEND_SOURCE_DIGEST}" && pnpm run build --cache-dir=/src/frontend/.turbo && \
     mkdir -p /out && \
     cp -a apps/web/dist/. /out/
 

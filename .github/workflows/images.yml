@@ -17,6 +17,12 @@ on:
       - ".github/workflows/images.yml"
       - ".github/workflows/image-build-wave.yml"
       - "deploy/ci/**"
+      # sim/package-runner 从 sim-sdk 直接编译容器入口,这些文件是其真实构建输入。
+      - "frontend/package.json"
+      - "frontend/pnpm-lock.yaml"
+      - "frontend/pnpm-workspace.yaml"
+      - "frontend/tsconfig.base.json"
+      - "frontend/packages/sim-sdk/**"
   pull_request:
     paths:
       - "images/**"
@@ -28,6 +34,12 @@ on:
       - ".github/workflows/images.yml"
       - ".github/workflows/image-build-wave.yml"
       - "deploy/ci/**"
+      # sim/package-runner 从 sim-sdk 直接编译容器入口,这些文件是其真实构建输入。
+      - "frontend/package.json"
+      - "frontend/pnpm-lock.yaml"
+      - "frontend/pnpm-workspace.yaml"
+      - "frontend/tsconfig.base.json"
+      - "frontend/packages/sim-sdk/**"
   workflow_dispatch:
 
 permissions:
