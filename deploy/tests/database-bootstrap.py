@@ -324,6 +324,7 @@ ROLLBACK;
             f"{mode}: alert evaluation must remain writable in school RLS transactions")
     for module, tables in (
         ("judge", ("judge_result", "submission_fingerprint")),
+        ("sim", ("sim_session", "sim_action_log")),
         ("experiment", ("experiment", "experiment_group", "group_member", "checkpoint_result", "experiment_report")),
         ("grade", ("grade_level_config", "semester", "grade_review", "student_semester_grade", "grade_appeal",
                    "grade_update_cursor", "transcript_record")),
@@ -357,6 +358,8 @@ ROLLBACK;
                 require(not select.select([trap], [], [], 0)[0], f"{field}: rejected seed accessed a dependency")
 
     def verify_seed():
+        share_code = "GASMETER26"
+        sim_role = "SET LOCAL ROLE chaimir_maintenance_sim; "
         expected = f"{SCHOOL_CODE}|2" if mode == "school" else f"{SCHOOL_CODE}|1\n{ISOLATION_CODE}|1"
         require(sql("SELECT code, deploy_mode FROM tenant ORDER BY code") == expected, "acceptance tenant modes")
         require(sql(f"SET app.tenant_id = '{SCHOOL_ID}'; SELECT count(*) FROM course", application=True)
@@ -368,7 +371,18 @@ ROLLBACK;
             require(sql("SELECT status, coalesce(tenant_id, 0) FROM tenant_application ORDER BY status")
                     == f"1|0\n2|{SCHOOL_ID}\n3|0", "SaaS application fixtures and approved tenant link")
         else:
+            isolation = 1
             require(sql("SELECT count(*) FROM tenant_application") == "0", "school must not seed platform applications")
+
+        require(sql(sim_role + f"SELECT tenant_id, status, expire_at > now() FROM sim_share WHERE code = '{share_code}'")
+                .splitlines()[-1] == f"{SCHOOL_ID}|1|t", "M4 maintenance must resolve the seeded share")
+        sql(sim_role + f"UPDATE sim_share SET status = 2 WHERE code = '{share_code}'",
+            error="permission denied for table sim_share")
+        require(sql(sim_role + "SELECT has_any_column_privilege('sim_share', 'INSERT,UPDATE,REFERENCES'), "
+                "has_table_privilege('sim_share', 'DELETE,TRUNCATE,TRIGGER')").splitlines()[-1] == "f|f",
+                "M4 maintenance must not own share mutations")
+        require(sql(f"SET app.tenant_id = '{isolation}'; SELECT count(*) FROM sim_share WHERE code = '{share_code}'",
+                    application=True).splitlines()[-1] == "0", "share must not be readable from another tenant")
 
         row = sql(f"""
 SET app.tenant_id = '{SCHOOL_ID}';
@@ -387,7 +401,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
     AND p.version = f.ref->>'version' AND p.author_type = 1 AND p.compute = s.compute
   JOIN sim_action_log a ON (a.tenant_id, a.session_id) = (s.tenant_id, s.id) AND a.event_type = 'advance'
   JOIN sim_share sh ON (sh.tenant_id, sh.session_id) = (s.tenant_id, s.id)
-    AND sh.created_by = s.owner_account_id AND sh.code = 'GASMETER26' AND sh.expire_at > now()
+    AND sh.created_by = s.owner_account_id AND sh.code = '{share_code}' AND sh.expire_at > now()
   JOIN experiment_report r ON (r.tenant_id, r.instance_id) = (i.tenant_id, i.id)
     AND r.student_id = i.owner_account_id
  CROSS JOIN LATERAL (

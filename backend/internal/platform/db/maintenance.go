@@ -1,14 +1,18 @@
 // db maintenance 文件定义跨租户维护事务的模块角色与表权限单一真相源。
 package db
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // MaintenancePolicy 描述一个模块维护角色及其唯一允许访问的表集合。
 type MaintenancePolicy struct {
-	Module      string
-	Role        string
-	Tables      []string
-	WritesAudit bool
+	Module         string
+	Role           string
+	Tables         []string // SELECT, INSERT, UPDATE, DELETE
+	ReadOnlyTables []string // SELECT
+	WritesAudit    bool
 }
 
 var maintenancePolicies = []MaintenancePolicy{
@@ -23,7 +27,8 @@ var maintenancePolicies = []MaintenancePolicy{
 	{Module: "judge", Role: "chaimir_maintenance_judge", WritesAudit: true, Tables: []string{
 		"judger", "judge_task", "judge_event_outbox",
 	}},
-	{Module: "sim", Role: "chaimir_maintenance_sim", WritesAudit: true, Tables: []string{"sim_package", "sim_package_review"}},
+	{Module: "sim", Role: "chaimir_maintenance_sim", WritesAudit: true,
+		Tables: []string{"sim_package", "sim_package_review"}, ReadOnlyTables: []string{"sim_share"}},
 	{Module: "teaching", Role: "chaimir_maintenance_teaching", Tables: []string{
 		"course", "chapter", "lesson", "assignment", "assignment_item",
 		"submission_judge_outbox", "course_grade_export_request", "teaching_grade_event_outbox",
@@ -51,8 +56,7 @@ var maintenancePolicies = []MaintenancePolicy{
 func MaintenancePolicies() []MaintenancePolicy {
 	out := make([]MaintenancePolicy, len(maintenancePolicies))
 	for index, policy := range maintenancePolicies {
-		out[index] = policy
-		out[index].Tables = append([]string(nil), policy.Tables...)
+		out[index] = policy.clone()
 	}
 	return out
 }
@@ -62,9 +66,14 @@ func MaintenancePolicyForModule(module string) (MaintenancePolicy, bool) {
 	module = strings.TrimSpace(module)
 	for _, policy := range maintenancePolicies {
 		if policy.Module == module {
-			policy.Tables = append([]string(nil), policy.Tables...)
-			return policy, true
+			return policy.clone(), true
 		}
 	}
 	return MaintenancePolicy{}, false
+}
+
+func (p MaintenancePolicy) clone() MaintenancePolicy {
+	p.Tables = slices.Clone(p.Tables)
+	p.ReadOnlyTables = slices.Clone(p.ReadOnlyTables)
+	return p
 }
