@@ -317,14 +317,23 @@ ROLLBACK;
         ("grade_lock_outbox", "t|f|t|f"), ("academic_warning", "t|f|t|f"), ("audit_log", "f|f|f|f"),
     ))
     notify_role = "SET LOCAL ROLE chaimir_maintenance_notify; "
-    allowed = sql(notify_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'), "
-                  "has_table_privilege('system_announcement', 'INSERT'); "
-                  "WITH cleaned AS (UPDATE notification SET deleted_at = now() WHERE false RETURNING id) "
-                  "SELECT count(*) FROM cleaned; "
-                  "SELECT count(*) >= 0 FROM system_announcement a LEFT JOIN announcement_read r "
-                  "ON r.announcement_id = a.id")
-    require(allowed.splitlines()[-3:] == ["chaimir_maintenance_notify|t|t", "0", "t"],
-            f"{mode}: M10 maintenance must retain inbox cleanup, platform announcement and audit access")
+    verify_maintenance_rights(sql, notify_role, mode, "notify", (
+        ("notification", "t|f|t|f"), ("system_announcement", "t|t|f|f"),
+        ("announcement_read", "t|f|f|f"), ("audit_log", "f|t|f|f"),
+    ))
+    platform_notice = sql("BEGIN; " + notify_role + """
+INSERT INTO system_announcement (id, title, content, scope, publisher_id)
+VALUES (1, 'CI notice', 'CI content', 1, 1) RETURNING scope;
+INSERT INTO audit_log (id, tenant_id, actor_id, actor_role, action, target_type, target_id, detail)
+VALUES (1, NULL, 1, 1, 'notify.announcement.publish', 'system_announcement', 1, '{}');
+SELECT a.title, r.id IS NOT NULL
+FROM system_announcement a LEFT JOIN announcement_read r
+ON r.announcement_id = a.id AND r.tenant_id = 0 AND r.account_id = 1
+WHERE a.id = 1 AND a.tenant_id IS NULL;
+ROLLBACK;
+""")
+    require(platform_notice.splitlines()[-5:] == ["1", "INSERT 0 1", "INSERT 0 1", "CI notice|f", "ROLLBACK"],
+            f"{mode}: M10 must publish and list a platform announcement and append audit in the same transaction")
     teaching_role = "SET LOCAL ROLE chaimir_maintenance_teaching; "
     allowed = sql(teaching_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
                   "SELECT count(*) FROM (SELECT id FROM course WHERE false FOR SHARE) AS locked; "
@@ -565,6 +574,21 @@ ROLLBACK;
                                                      f"{SCHOOL_ID}|2|1", "UPDATE 1", f"{SCHOOL_ID}|4|t",
                                                      "UPDATE 1", "ROLLBACK"],
                 "grade maintenance must claim both deliveries, acknowledge the lock and schedule warning retry")
+        inbox_retention = sql(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+SET LOCAL ROLE chaimir_app;
+UPDATE notification SET created_at = now() - interval '2 days'
+WHERE id = (SELECT min(id) FROM notification WHERE deleted_at IS NULL);
+RESET ROLE;
+{notify_role}
+UPDATE notification SET deleted_at = now()
+WHERE deleted_at IS NULL AND created_at < now() - interval '1 day'
+RETURNING tenant_id, deleted_at IS NOT NULL;
+ROLLBACK;
+""")
+        require(inbox_retention.splitlines()[-3:] == [f"{SCHOOL_ID}|t", "UPDATE 1", "ROLLBACK"],
+                "notify maintenance must soft-delete only the expired inbox record")
         if mode == "saas":
             isolation = int(sql(f"SELECT id FROM tenant WHERE code = '{ISOLATION_CODE}'"))
             require(sql(f"SET app.tenant_id = '{isolation}'; SELECT count(*) FROM course; SELECT count(*) FROM account",

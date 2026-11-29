@@ -66,7 +66,9 @@ var maintenancePolicies = []MaintenancePolicy{
 		{appendTable, []string{"audit_log"}},
 	}},
 	{Module: "notify", Role: "chaimir_maintenance_notify", Grants: []TableGrant{
-		{readWriteErase, []string{"notification", "system_announcement", "announcement_read"}},
+		{readUpdate, []string{"notification"}},
+		{readAppend, []string{"system_announcement"}},
+		{readTable, []string{"announcement_read"}},
 		{appendTable, []string{"audit_log"}},
 	}},
 	{Module: "grade", Role: "chaimir_maintenance_grade", Grants: []TableGrant{
