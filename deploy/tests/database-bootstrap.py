@@ -212,6 +212,61 @@ def verify_submission_read(sql):
     read_only("GetSubmission", error="cannot execute SELECT FOR UPDATE in a read-only transaction")
 
 
+def verify_contest_submission_reads(sql):
+    member_tenant, member, nonmember = 91, 92, 93
+    history, contest, problem, team, task = map(int, sql(
+        f"SELECT id, contest_id, problem_id, team_id, judge_task_ref FROM solve_submission "
+        f"WHERE tenant_id = {SCHOOL_ID}"
+    ).split("|"))
+    latest, latest_task = history + 1, task + 1
+    sql(f"""
+BEGIN;
+INSERT INTO tenant (id, code, name, type, status, deploy_mode)
+SELECT {member_tenant}, 'ci-contest-member', 'CI contest member', type, status, deploy_mode
+FROM tenant WHERE id = {SCHOOL_ID};
+INSERT INTO account (id, tenant_id, phone_enc, phone_hash, name, base_identity, status)
+VALUES ({member}, {member_tenant}, decode('00', 'hex'), 'ci-contest-member', 'CI member', 1, 2),
+       ({nonmember}, {member_tenant}, decode('00', 'hex'), 'ci-contest-nonmember', 'CI nonmember', 1, 2);
+INSERT INTO team_member (id, tenant_id, team_id, account_id, member_tenant_id)
+VALUES ({member}, {SCHOOL_ID}, {team}, {member}, {member_tenant});
+INSERT INTO judge_task (id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id,
+                        source_scope, submitter_tenant_id, submitter_id, problem_ref, sandbox_mode, status)
+SELECT {latest_task}, tenant_id, judger_id, 'contest:ci:solve:latest', source_owner_id, source_course_id,
+       source_scope, {member_tenant}, {member}, problem_ref, sandbox_mode, 1
+FROM judge_task WHERE id = {task};
+INSERT INTO solve_submission (id, tenant_id, contest_id, problem_id, team_id, submitter_tenant_id,
+                              submitter_id, source_ref, scope_ref, judge_task_ref, submitted_at)
+SELECT {latest}, tenant_id, contest_id, problem_id, team_id, {member_tenant}, {member},
+       'contest:ci:solve:latest', 'contest:ci:solve:latest', '{latest_task}', submitted_at
+FROM solve_submission WHERE id = {history};
+COMMIT;
+""")
+
+    def lookup(name, tenant, *params, maintenance=False):
+        scope = ("SET LOCAL ROLE chaimir_maintenance_contest;" if maintenance
+                 else f"SET LOCAL app.tenant_id = '{tenant}';")
+        bindings = ", ".join("bigint" for _ in params)
+        values = ", ".join(map(str, params))
+        query = sqlc_one_query("contest", name)
+        rows = sql(f"BEGIN READ ONLY; {scope} PREPARE contest_lookup ({bindings}) AS {query} "
+                   f"EXECUTE contest_lookup({values}); ROLLBACK;", application=not maintenance)
+        return [row.split("|")[0] for row in rows.splitlines() if row.split("|")[0].isdigit()]
+
+    require(lookup("FindSolveSubmissionTenant", None, history, maintenance=True) == [SCHOOL_ID],
+            "M8 locator must locate the organizer tenant for the requested attempt")
+    require(lookup("GetSolveSubmission", SCHOOL_ID, SCHOOL_ID, history) == [str(history)],
+            "M8 history must read the requested attempt, not the newest one")
+    require(lookup("GetLatestSolveSubmission", SCHOOL_ID, SCHOOL_ID, contest, problem, team) == [str(latest)],
+            "M8 latest must pick the newer ID when submission timestamps tie")
+    require(lookup("GetSolveSubmission", member_tenant, SCHOOL_ID, history) == [],
+            "member tenant RLS must not expose organizer submissions directly")
+    require(lookup("GetTeamForAccount", SCHOOL_ID, SCHOOL_ID, contest, member_tenant, member) == [str(team)]
+            and lookup("GetTeamForAccount", SCHOOL_ID, SCHOOL_ID, contest, SCHOOL_ID, member) == [],
+            "M8 team lookup must distinguish member tenant from organizer tenant")
+    require(lookup("GetTeamForAccount", SCHOOL_ID, SCHOOL_ID, contest, member_tenant, nonmember) == [],
+            "another account in the member tenant must not inherit the team")
+
+
 def verify_checkpoint_binding_order(sql):
     fixture = sql(f"SET app.tenant_id = '{SCHOOL_ID}'; "
                   "SELECT instance_id, quote_literal(checkpoint_id), max(id) OVER () "
@@ -853,6 +908,7 @@ SELECT id, weight, updated_at FROM grade_weight;
     require(verify_seed() == seeded, f"{mode}: rerun changed acceptance record IDs or report")
     require(sql(grades, application=True) == before_grades, f"{mode}: rerun changed lock revision, grades or weights")
     require(sql(snapshot) == before, f"{mode}: acceptance seed changed bootstrap state")
+    verify_contest_submission_reads(sql)
     print(f"{mode}: empty database, bootstrap rerun, acceptance relationships and report passed", flush=True)
 
 
