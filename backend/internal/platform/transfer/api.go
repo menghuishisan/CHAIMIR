@@ -87,9 +87,9 @@ func (a transferAPI) downloadGrant(c *gin.Context) {
 
 // 平台身份在导入导出中心只访问租户编号为 0 的任务。
 func currentTenantIdentity(c *gin.Context) (tenant.Identity, bool) {
-	id, ok := tenant.FromContext(c.Request.Context())
-	if !ok || id.AccountID <= 0 {
-		httpx.Write(c, struct{}{}, apperr.ErrUnauthorized)
+	id, err := tenant.RequireAuthenticatedAccount(c.Request.Context())
+	if err != nil {
+		httpx.Write(c, struct{}{}, err)
 		return tenant.Identity{}, false
 	}
 	if id.IsPlatform {

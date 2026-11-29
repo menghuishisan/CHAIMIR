@@ -134,8 +134,8 @@ func (a notifyAPI) send(c *gin.Context) {
 
 // serviceTenantMatches 确保内部通知请求正文的租户与已验签服务租户一致。
 func serviceTenantMatches(c *gin.Context, bodyTenantID int64) bool {
-	id, ok := tenant.FromContext(c.Request.Context())
-	if !ok || !id.IsSystem || id.TenantID <= 0 || bodyTenantID != id.TenantID {
+	tenantID, err := tenant.RequireServiceTenant(c.Request.Context())
+	if err != nil || bodyTenantID != tenantID {
 		httpx.Write(c, struct{}{}, apperr.ErrServiceUnauthorized)
 		return false
 	}

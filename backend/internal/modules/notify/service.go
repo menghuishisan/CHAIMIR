@@ -78,9 +78,9 @@ func NewService(deps ServiceDeps) (*Service, error) {
 
 // currentIdentityAllowPlatform 读取公告发布需要的租户或平台身份。
 func currentIdentityAllowPlatform(ctx context.Context) (tenant.Identity, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.AccountID <= 0 {
-		return tenant.Identity{}, apperr.ErrUnauthorized
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	if err != nil {
+		return tenant.Identity{}, err
 	}
 	if !id.IsPlatform && id.TenantID <= 0 {
 		return tenant.Identity{}, apperr.ErrUnauthorized

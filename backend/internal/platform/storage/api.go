@@ -67,9 +67,9 @@ func (a downloadAPI) download(c *gin.Context) {
 		response.Fail(c, apperr.ErrDownloadGrantInvalid.WithCause(err))
 		return
 	}
-	id, ok := tenant.FromContext(c.Request.Context())
-	if !ok {
-		response.Fail(c, apperr.ErrUnauthorized)
+	id, err := tenant.RequireAuthenticatedAccount(c.Request.Context())
+	if err != nil {
+		response.Fail(c, err)
 		return
 	}
 	if err := authorizeDownloadGrant(grant, id); err != nil {

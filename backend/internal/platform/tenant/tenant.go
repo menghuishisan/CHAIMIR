@@ -28,6 +28,15 @@ func FromContext(ctx context.Context) (Identity, bool) {
 	return id, ok
 }
 
+// RequireAuthenticatedAccount 返回已验证且绑定账号的身份,允许平台和租户身份共用。
+func RequireAuthenticatedAccount(ctx context.Context) (Identity, error) {
+	id, ok := FromContext(ctx)
+	if !ok || id.AccountID <= 0 {
+		return Identity{}, apperr.ErrUnauthorized
+	}
+	return id, nil
+}
+
 // RequireTenantAccount 返回已验证的租户账号身份。
 func RequireTenantAccount(ctx context.Context) (Identity, error) {
 	id, ok := FromContext(ctx)
