@@ -32,8 +32,8 @@ var maintenancePolicies = []MaintenancePolicy{
 		"experiment_instance", "experiment_event_outbox",
 	}},
 	{Module: "contest", Role: "chaimir_maintenance_contest", WritesAudit: true, Tables: []string{
-		"contest", "contest_problem", "team", "team_member", "solve_submission", "battle_entry", "battle_match",
-		"contest_access_grant", "ladder_rank", "contest_ladder_snapshot", "cheat_record", "vuln_source", "vuln_problem",
+		"contest", "team", "team_member", "solve_submission", "battle_match", "contest_access_grant",
+		"ladder_rank", "cheat_record", "vuln_source",
 	}},
 	{Module: "notify", Role: "chaimir_maintenance_notify", WritesAudit: true, Tables: []string{
 		"notification", "system_announcement", "announcement_read",

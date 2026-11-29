@@ -268,6 +268,27 @@ def verify_database(args, host_env, cfg, psql, mode):
                   "SELECT (SELECT count(*) FROM deferred), (SELECT count(*) FROM removed)")
     require(allowed.splitlines()[-9:] == ["chaimir_maintenance_teaching|f"] + ["0"] * 7 + ["0|0"],
             f"{mode}: M6 maintenance must retain source locks and queue access, without audit inserts")
+    contest_role = "SET LOCAL ROLE chaimir_maintenance_contest; "
+    allowed = sql(contest_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
+                  "SELECT count(*) FROM team_member tm JOIN team t ON t.tenant_id = tm.tenant_id AND t.id = tm.team_id "
+                  "JOIN contest c ON c.tenant_id = t.tenant_id AND c.id = t.contest_id "
+                  "LEFT JOIN ladder_rank l ON l.tenant_id = t.tenant_id AND l.contest_id = t.contest_id AND l.team_id = t.id "
+                  "WHERE NOT EXISTS (SELECT 1 FROM cheat_record cr WHERE cr.tenant_id = t.tenant_id "
+                  "AND cr.contest_id = t.contest_id AND cr.team_id = t.id AND cr.action = 3); "
+                  "SELECT (SELECT count(*) FROM contest_access_grant), (SELECT count(*) FROM solve_submission); "
+                  "WITH candidates AS (SELECT id FROM battle_match WHERE false FOR UPDATE SKIP LOCKED), "
+                  "claimed AS (UPDATE battle_match m SET status = 2 FROM candidates x WHERE m.id = x.id RETURNING m.id) "
+                  "SELECT count(*) FROM claimed; "
+                  "WITH candidates AS (SELECT id FROM contest WHERE false FOR UPDATE SKIP LOCKED), "
+                  "claimed AS (UPDATE contest c SET status = 5 FROM candidates x WHERE c.id = x.id RETURNING c.id) "
+                  "SELECT count(*) FROM claimed; "
+                  "SELECT count(*) FROM (SELECT id FROM vuln_source WHERE false FOR UPDATE) AS locked; "
+                  "WITH saved AS (INSERT INTO vuln_source (id, type, name, default_level) "
+                  "SELECT 1, 1, 'fixture', 1 WHERE false ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name "
+                  "WHERE vuln_source.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id RETURNING id) "
+                  "SELECT count(*) FROM saved")
+    require(allowed.splitlines()[-7:] == ["chaimir_maintenance_contest|t", "0", "0|0", "0", "0", "0", "0"],
+            f"{mode}: M8 maintenance must retain contest records, claims and platform catalog with audit access")
     for module, tables in (
         ("judge", ("judge_result", "submission_fingerprint")),
         ("experiment", ("experiment", "experiment_group", "group_member", "checkpoint_result", "experiment_report")),
@@ -277,6 +298,7 @@ def verify_database(args, host_env, cfg, psql, mode):
         ("teaching", ("course_member", "submission", "submission_draft", "lesson_progress", "discussion_post",
                       "announcement", "course_review", "grade_weight", "course_grade", "course_experiment_source",
                       "course_experiment_score")),
+        ("contest", ("contest_problem", "battle_entry", "contest_ladder_snapshot", "vuln_problem")),
     ):
         role_sql = f"SET LOCAL ROLE chaimir_maintenance_{module}; "
         for table in tables:
