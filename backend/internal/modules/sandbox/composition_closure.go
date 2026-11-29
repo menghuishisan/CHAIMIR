@@ -10,9 +10,8 @@ import (
 	"chaimir/internal/platform/workload"
 )
 
-// imageClosureForSnapshot derives the immutable image closure from the frozen workload snapshot.
-// Callers own catalog admission and snapshot digesting.
-func imageClosureForSnapshot(snapshot contracts.SandboxCompositionSnapshot) ([]contracts.ImageClosureItem, error) {
+// BuildImageClosure 从已冻结的工作负载投影镜像闭包。目录准入和快照登记归调用方。
+func BuildImageClosure(snapshot contracts.SandboxCompositionSnapshot) ([]contracts.ImageClosureItem, error) {
 	closure := make([]contracts.ImageClosureItem, 0, len(snapshot.Runtimes)+len(snapshot.Components))
 	seen := map[string]struct{}{}
 	add := func(category, code string, component workload.ComponentSpec, imageURL, version string) {
@@ -70,10 +69,9 @@ func imageClosureForSnapshot(snapshot contracts.SandboxCompositionSnapshot) ([]c
 			add(component.Category, component.Code, item, "", "")
 		}
 	}
-	withClosure := snapshot
-	withClosure.ImageClosure = closure
-	if err := contracts.AppendPrivateSidecarImageClosure(&withClosure); err != nil {
+	snapshot.ImageClosure = closure
+	if err := contracts.AppendPrivateSidecarImageClosure(&snapshot); err != nil {
 		return nil, err
 	}
-	return withClosure.ImageClosure, nil
+	return snapshot.ImageClosure, nil
 }

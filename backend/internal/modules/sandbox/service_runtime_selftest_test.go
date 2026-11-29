@@ -583,6 +583,35 @@ func TestSandboxCreationKeepsExistingState(t *testing.T) {
 	}
 }
 
+func TestBuildImageClosureFromFrozenWorkloads(t *testing.T) {
+	image := "registry.example/test@sha256:" + strings.Repeat("a", 64)
+	snapshot := contracts.SandboxCompositionSnapshot{
+		Runtimes: []contracts.CompiledRuntimeSnapshot{{InstanceCode: "chain", Code: "test", ImageURL: image, ImageVersion: "catalog-version",
+			AdapterSpec: json.RawMessage(`{"pods":[{"name":"node","init_containers":[{"name":"setup","image_url":"init","prepull_command":["check"]}]}]}`)}},
+		Components: []contracts.CompiledComponentSnapshot{{Category: "tool", Code: "editor", ResourceSpec: json.RawMessage(`{"components":[{"image_url":"` + image + `","prepull_command":["editor-check"]}]}`)}},
+	}
+	items, err := BuildImageClosure(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("expected runtime, init container and tool: %+v", items)
+	}
+	if items[0].Version != "catalog-version" {
+		t.Errorf("runtime catalog version: %q", items[0].Version)
+	}
+	if init := items[1]; init.Code != "chain/node/init/setup" || init.ImageURL != "init" || !slices.Equal(init.PrepullCommand, []string{"check"}) {
+		t.Errorf("unexpected init container: %+v", init)
+	}
+	if tool := items[2]; tool.Code != "editor" || tool.Version != "sha256-aaaaaaaaaaaaaaaa" || !slices.Equal(tool.PrepullCommand, []string{"editor-check"}) {
+		t.Errorf("unexpected tool sharing the runtime image: %+v", tool)
+	}
+	snapshot.Components[0].ResourceSpec = json.RawMessage(`{"components":false}`)
+	if items, err := BuildImageClosure(snapshot); err == nil || items != nil {
+		t.Fatalf("invalid workload yielded a partial closure: %+v, %v", items, err)
+	}
+}
+
 func TestPlatformSelftestUsesEveryFrozenComponent(t *testing.T) {
 	for _, mode := range []string{"complete", "disabled", "identity-changed", "image-revoked", "invalid-frozen-spec", "lookup-failure"} {
 		t.Run(mode, func(t *testing.T) {

@@ -139,7 +139,7 @@ func CompilePlatformSandboxComposition(ctx context.Context, store PlatformCatalo
 			Components:      components,
 			PrivateSidecars: privateSidecars,
 		}
-		closure, err := imageClosureForSnapshot(snapshot)
+		closure, err := BuildImageClosure(snapshot)
 		if err != nil {
 			return err
 		}
