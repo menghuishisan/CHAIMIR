@@ -25,6 +25,7 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
     const output = `${result.stdout}\n${result.stderr}`
     assert.equal(result.status, status, output)
     assert.match(output, pattern)
+    return output
   }
 
   try {
@@ -54,7 +55,8 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
       }`)
     const methods = [
       "private socket(id: string) { return this.client.wsURL(`${base}/sessions/${encodePathSegment(id)}/stream`) }",
-      'stream(id: string) { return this.socket(id) }',
+      'stream(id: string) { return this.publicSocket(id) }',
+      'publicSocket(id: string) { return this.socket(id) }',
       "edit() { return this.client.sendFormData('PATCH', '/packages') }",
       "file<T>(value: T) { this.client.browserPath('/storage/download'); return value }",
       'tool(id: string, rest: string) { const p = `${base}/tools/${encodePathSegment(id)}`; const path = `${p}/${normalizeProxyPath(rest)}`; return this.client.browserURLAtOrigin("https://tools.example", path) }',
@@ -86,7 +88,7 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
     write(studentPage, directCalls)
     writeModule()
     writeRoutes()
-    run(0, /方法 5 个.*调用 6 条.*检查 5 组/)
+    run(0, /方法 6 个.*调用 6 条.*检查 5 组/)
     routes[1][2] = 'Teacher'
     writeRoutes()
     run(1, /\[Student\].*demo\.stream -> GET \/api\/v1\/sessions\/:id\/stream/)
@@ -99,7 +101,11 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
       const demo = { edit() {} }
       demo.edit()
       export const page = <Workspace capability={gateway} />`)
-    run(0, /检查 1 组/)
+    write(`${sdk}/modules/other.ts`, 'export class OtherApi { stream() {} }')
+    const usage = run(0, /检查 1 组/)
+    assert.match(usage, /未发现调用候选：other\.stream /)
+    assert.match(usage, /未发现调用候选：demo\.edit /)
+    assert.doesNotMatch(usage, /未发现调用候选：demo\.(stream|publicSocket) /)
     routes[1][2] = 'Teacher'
     writeRoutes()
     run(1, /\[Student\].*demo\.stream -> GET \/api\/v1\/sessions\/:id\/stream/)

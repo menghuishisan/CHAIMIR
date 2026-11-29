@@ -38,29 +38,12 @@ import { SimApi } from './modules/sim'
 import { StorageApi } from './modules/storage'
 import { TransferApi } from './modules/transfer'
 
-export interface ChaimirApi {
-  identity: IdentityApi
-  content: ContentApi
-  teaching: TeachingApi
-  sandbox: SandboxApi
-  judge: JudgeApi
-  experiment: ExperimentApi
-  contest: ContestApi
-  admin: AdminApi
-  notify: NotifyApi
-  grade: GradeApi
-  sim: SimApi
-  /** 统一文件服务:全平台唯一的文件投放出口,业务模块只签发授权 */
-  storage: StorageApi
-  transfer: TransferApi
-  eventWebSocketUrl: () => string
-  webSocketTicketProvider: (url: string) => Promise<string | null>
-}
+export type ChaimirApi = ReturnType<typeof createApi>
 
 /**
  * createApi 使用同一个 ApiClient 实例装配所有前端可调用的后端模块。
  */
-export function createApi(config: ApiConfig): ChaimirApi {
+export function createApi(config: ApiConfig) {
   const client = new ApiClient(config)
   const identity = new IdentityApi(client)
   const storage = new StorageApi(client)
@@ -80,7 +63,7 @@ export function createApi(config: ApiConfig): ChaimirApi {
     storage,
     transfer: new TransferApi(client, storage),
     eventWebSocketUrl: () => client.wsURL('/api/ws'),
-    webSocketTicketProvider: async (url: string) => {
+    webSocketTicketProvider: async (url: string): Promise<string | null> => {
       const response = await identity.issueWebSocketTicket(new URL(url).pathname)
       return response.ticket
     },

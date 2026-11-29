@@ -1,6 +1,6 @@
 // 路由、服务边界和角色检查共用同一份 SDK 请求清单。
 import { execFileSync } from 'node:child_process'
-import { readFileSync, readdirSync } from 'node:fs'
+import { readdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, relative, basename } from 'node:path'
 
@@ -39,7 +39,7 @@ const webConfig = ts.getParsedCommandLineOfConfigFile(join(ROOT, 'frontend/apps/
 if (webConfig.errors.length) {
   throw new Error(webConfig.errors.map((error) => ts.flattenDiagnosticMessageText(error.messageText, '\n')).join('\n'))
 }
-const program = ts.createProgram([ENTRY, ...moduleFiles, ...webConfig.fileNames], webConfig.options)
+const program = ts.createProgram([ENTRY, ...moduleFiles, ...webConfig.fileNames.filter((path) => !/\.(?:test|spec)\.tsx?$/.test(path))], webConfig.options)
 const checker = program.getTypeChecker()
 const source = (path) => program.getSourceFile(path)
 const symbolAt = (node) => {
@@ -215,17 +215,19 @@ if (axios) visit(clientFile, (node) => {
   }
 })
 
-function allRoutes(entry, visited = new Set()) {
-  if (visited.has(entry)) return []
-  visited.add(entry)
-  return [...entry.routes, ...[...entry.calls].flatMap((target) => allRoutes(target, visited))]
+function reachableMethods(entry, visited = new Set()) {
+  if (!visited.has(entry)) {
+    visited.add(entry)
+    for (const target of entry.calls) reachableMethods(target, visited)
+  }
+  return visited
 }
 
 const ROLE_DIRS = new Map(Object.entries({
   student: 'Student', teacher: 'Teacher', 'school-admin': 'SchoolAdmin',
   schoolAdmin: 'SchoolAdmin', platform: 'Platform', 'platform-admin': 'Platform',
 }))
-const calledNames = new Set()
+const usedMethods = new Set()
 const roleRows = new Set()
 
 function admitsRole(guards, role) {
@@ -238,44 +240,45 @@ function admitsRole(guards, role) {
   })
 }
 
-function checkRole(symbol, file, role) {
+function recordUsage(symbol, file, role) {
   for (const root of symbol ? checker.getRootSymbols(symbol) : []) {
-    checkEntryRole(bySymbol.get(root), file, role)
+    recordMethod(bySymbol.get(root), file, role)
   }
 }
 
-function checkEntryRole(entry, file, role) {
+function recordMethod(entry, file, role) {
   if (!entry?.isPublic) return
-  calledNames.add(entry.key.split('.').at(-1))
-  for (const route of allRoutes(entry)) {
-    const request = `${route.method} ${route.path}`
-    const row = `${file}|${entry.key}|${request}`
-    if (roleRows.has(row)) continue
-    roleRows.add(row)
-    if (!admitsRole(route.guards, role)) {
-      errors.push(`[${role}] ${file}: ${entry.key} -> ${request} (${route.guards})`)
+  for (const target of reachableMethods(entry)) {
+    usedMethods.add(target)
+    if (!role) continue
+    for (const route of target.routes) {
+      const request = `${route.method} ${route.path}`
+      const row = `${file}|${entry.key}|${request}`
+      if (roleRows.has(row)) continue
+      roleRows.add(row)
+      if (!admitsRole(route.guards, role)) {
+        errors.push(`[${role}] ${file}: ${entry.key} -> ${request} (${route.guards})`)
+      }
     }
   }
 }
 
-for (const path of [...webConfig.fileNames, ...filesIn(join(ROOT, 'frontend/packages'))]) {
-  if (/\.(?:test|spec)\.tsx?$/.test(path)) continue
-  const file = rel(path)
+for (const ast of program.getSourceFiles()) {
+  const file = rel(ast.fileName)
+  if (ast.isDeclarationFile || file.includes('/node_modules/') || /\.(?:test|spec)\.tsx?$/.test(file)) continue
+  if (!file.startsWith('frontend/apps/web/src/') && !file.startsWith('frontend/packages/')) continue
+  if (file.startsWith('frontend/packages/api-client/')) continue
   const role = file.startsWith('frontend/apps/web/src/') && file.split('/').map((part) => ROLE_DIRS.get(part)).find(Boolean)
-  const ast = source(path) ?? ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true)
   visit(ast, (node) => {
     if (ts.isCallExpression(node)) {
-      const expression = node.expression
-      if (ts.isIdentifier(expression)) calledNames.add(expression.text)
-      if (ts.isPropertyAccessExpression(expression)) calledNames.add(expression.name.text)
-      if (role) checkRole(symbolAt(expression), file, role)
-    } else if (role && ts.isJsxExpression(node) && ts.isJsxAttribute(node.parent) && node.expression) {
+      recordUsage(symbolAt(node.expression), file, role)
+    } else if (ts.isJsxExpression(node) && ts.isJsxAttribute(node.parent) && node.expression) {
       const contract = checker.getContextualType(node.expression)
       if (!contract) return
       const binding = checker.getTypeAtLocation(node.expression)
       // 组件只取得其属性契约暴露的方法，不取得整个 SDK 模块。
       for (const member of contract.getNonNullableType().getProperties()) {
-        checkRole(binding.getProperty(member.name), file, role)
+        recordUsage(binding.getProperty(member.name), file, role)
       }
     }
   })
@@ -284,7 +287,7 @@ for (const path of [...webConfig.fileNames, ...filesIn(join(ROOT, 'frontend/pack
 const published = [...methods.values()].filter((entry) => entry.isPublic)
 console.log(`SDK 公开方法 ${published.length} 个 | 传输调用 ${requests} 条 | 角色检查 ${roleRows.size} 组`)
 for (const entry of published) {
-  if (!calledNames.has(entry.key.split('.').at(-1))) console.log(`未发现调用候选：${entry.key} [${at(entry.node)}]`)
+  if (!usedMethods.has(entry)) console.log(`未发现调用候选：${entry.key} [${at(entry.node)}]`)
 }
 if (errors.length) {
   for (const error of errors) console.error(error)
