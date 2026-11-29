@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
 	"chaimir/pkg/apperr"
@@ -133,7 +134,7 @@ func (s *Service) SubmitPackage(ctx context.Context, tenantID, accountID int64, 
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		if _, err := tx.GetPackageByCodeVersion(ctx, pkg.Code, pkg.Version); err == nil {
 			return apperr.ErrSimPackageVersionConflict
-		} else if !isNoRows(err) {
+		} else if !db.IsNoRows(err) {
 			return apperr.ErrSimPackageInvalid.WithCause(err)
 		}
 		created, err := tx.CreatePackage(ctx, pkg)
@@ -247,7 +248,7 @@ func (s *Service) ensurePackageVersionAvailable(ctx context.Context, code, versi
 	return s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		if _, err := tx.GetPackageByCodeVersion(ctx, code, version); err == nil {
 			return apperr.ErrSimPackageVersionConflict
-		} else if !isNoRows(err) {
+		} else if !db.IsNoRows(err) {
 			return apperr.ErrSimPackageInvalid.WithCause(err)
 		}
 		return nil

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 )
@@ -61,14 +62,14 @@ func (s *Service) ReportAction(ctx context.Context, tenantID, accountID, session
 			}
 			return apperr.ErrSimActionSeqInvalid
 		}
-		if !isNoRows(err) {
+		if !db.IsNoRows(err) {
 			return apperr.ErrSimActionSeqInvalid.WithCause(err)
 		}
 		last, err := tx.GetLastAction(ctx, tenantID, sessionID)
-		if err != nil && !isNoRows(err) {
+		if err != nil && !db.IsNoRows(err) {
 			return apperr.ErrSimActionSeqInvalid.WithCause(err)
 		}
-		if isNoRows(err) {
+		if db.IsNoRows(err) {
 			if req.Seq != 1 {
 				return apperr.ErrSimActionSeqInvalid
 			}
@@ -134,7 +135,7 @@ func (s *Service) ShareSession(ctx context.Context, tenantID, accountID, session
 			if err == nil {
 				return nil
 			}
-			if !isNoRows(err) {
+			if !db.IsNoRows(err) {
 				return apperr.ErrSimShareCodeInvalid.WithCause(err)
 			}
 			lastErr = err

@@ -397,6 +397,12 @@
 - 本批为生成器增加可选的 `--output` 目标文件参数，默认提交路径保持不变。审计器把重新导出的清单写入操作系统临时目录，比较完成后清理临时目录，不再复制、覆盖或恢复工作区产物。正式生成仍只由 `node scripts/codegen/export-sim-builtin-catalog.mjs` 写入唯一提交产物。
 - 失败时审计器只报告导出错误并退出，工作区文件不会进入中间状态。PASS：生成器临时输出路径导出 41 个包、默认产物与源码漂移审计、Node 语法检查、全库源码审计和 `git diff --check` 均通过。
 
+## sim 未命中错误契约收口
+
+- sim 模块的 `repo.go` 通过包级 `isNoRows` 转发 `internal/platform/db.IsNoRows`，服务文件依赖仓储文件提供这个名字。该函数没有 sim 语义，只是平台数据库错误判定的浅转发。
+- 本批将 `events.go`、`service.go`、`service_compute.go`、`service_package.go` 和 `service_session.go` 的真实消费者切换到 `db.IsNoRows`，删除 `repo.go` 的包级转发。业务层原有未找到映射、幂等分支和事务行为保留。
+- PASS：sim 包 `go test ./internal/modules/sim/... -count=1`、`go vet ./internal/modules/sim/...`、全库源码门禁和 `git diff --check` 均通过。
+
 ## 当前任务池
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。

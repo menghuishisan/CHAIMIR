@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/ws"
@@ -226,11 +227,11 @@ func (c *backendValidatedConn) persist(ctx context.Context, event BackendEvent) 
 			return err
 		}
 		last, err := tx.GetLastAction(ctx, c.tenantID, c.session.ID)
-		if err != nil && !isNoRows(err) {
+		if err != nil && !db.IsNoRows(err) {
 			return apperr.ErrSimActionSeqInvalid.WithCause(err)
 		}
 		lastSeq := int32(0)
-		if !isNoRows(err) {
+		if !db.IsNoRows(err) {
 			lastSeq = last.Seq
 		}
 		if lastSeq != c.lastSeq || lastSeq == math.MaxInt32 || atTick < last.AtTick {

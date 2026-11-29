@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/pkg/apperr"
 )
@@ -26,7 +27,7 @@ func RegisterEventSubscriptions(svc *Service) error {
 		var allowed, executing []int64
 		if err := svc.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 			session, err := tx.GetSession(ctx, event.TenantID, event.SessionID)
-			if isNoRows(err) {
+			if db.IsNoRows(err) {
 				return nil
 			}
 			if err != nil {

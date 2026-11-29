@@ -24,11 +24,6 @@ type Store interface {
 	TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 }
 
-// isNoRows 统一识别未命中错误,让 service 不直接依赖 pgx/db 实现细节。
-func isNoRows(err error) bool {
-	return db.IsNoRows(err)
-}
-
 // TxStore 定义单个事务内可调用的 sim 数据访问能力。
 type TxStore interface {
 	GetPackageByCodeVersion(ctx context.Context, code, version string) (Package, error)

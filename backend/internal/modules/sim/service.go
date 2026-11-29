@@ -13,6 +13,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
@@ -369,7 +370,7 @@ func lookupError(err error, notFound, queryFailed *apperr.Error) error {
 	if _, ok := apperr.As(err); ok {
 		return apperr.AsAppError(err)
 	}
-	if isNoRows(err) && notFound != nil {
+	if db.IsNoRows(err) && notFound != nil {
 		return notFound.WithCause(err)
 	}
 	if queryFailed != nil {
