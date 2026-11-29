@@ -372,6 +372,18 @@ SELECT json_build_array(r.id::text, r.status, r.selftest_status, r.adapter_spec,
     require(revoked_id == runtime_id and (status, selftest) == (2, 1) and disabled.get("disabled_reason")
             and "runtime_container" not in disabled and revoked_image is None and revoked_url is None,
             "revoking runtime proof must revoke the executable catalog entry and previous selftest")
+    # A signature and a matching digest field cannot make a truncated digest executable.
+    short = {"image_url": prefix + "abc", "digest": "sha256:abc", "cosign_verified": True, "trivy_status": "passed"}
+    migrate("migrate-and-seed", PLATFORM_IMAGE_ATTESTATIONS_JSON=json.dumps([*remaining, short]))
+    require(json.loads(sql(query)) == [revoked_id, status, selftest, disabled, None, None],
+            "a signed short digest must keep the runtime disabled")
+    adapters = json.loads(cfg["SIM_BACKEND_STDIO_ADAPTERS_JSON"])
+    sim_repo = adapters[0]["image"].split("@", 1)[0]
+    short_sim = {**short, "image_url": sim_repo + "@sha256:abc"}
+    adapters[0]["image"] = short_sim["image_url"]
+    migrate("migrate-and-seed", error="SIM_BACKEND_STDIO_ADAPTERS_JSON 第 0 项 image",
+            SIM_BACKEND_STDIO_ADAPTERS_JSON=json.dumps(adapters),
+            PLATFORM_IMAGE_ATTESTATIONS_JSON=json.dumps([*proofs, short_sim]))
     migrate("migrate-and-seed")
     require(json.loads(sql(query)) == [runtime_id, 2, 1, adapter, image_id, url],
             "restored proof must restore catalog identity and require a new selftest")

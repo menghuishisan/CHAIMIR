@@ -158,7 +158,7 @@ func (s *Service) GetRuntime(ctx context.Context, runtimeID int64) (Runtime, err
 
 // RegisterRuntimeImage 登记运行时镜像版本并校验受控证明清单。
 func (s *Service) RegisterRuntimeImage(ctx context.Context, runtimeID int64, req RuntimeImageRequest) (RuntimeImage, error) {
-	if runtimeID <= 0 || strings.TrimSpace(req.ImageURL) == "" || strings.TrimSpace(req.Version) == "" || !imageAttested(s.cfg, req.ImageURL, req.Digest) {
+	if runtimeID <= 0 || req.Digest == "" || strings.TrimSpace(req.Version) == "" || s.cfg.AttestedDigest(req.ImageURL) != req.Digest {
 		return RuntimeImage{}, apperr.ErrSandboxImageCreateInvalid
 	}
 	var image RuntimeImage
@@ -670,7 +670,7 @@ func (s *Service) prepullRuntimeImage(ctx context.Context, runtimeID, imageID in
 		}
 		imageURLs = prepullImageURLs(prepullSpecs)
 		for _, imageURL := range imageURLs {
-			if !imageAttested(s.cfg, imageURL, digestFromImageURL(imageURL)) {
+			if s.cfg.AttestedDigest(imageURL) == "" {
 				return apperr.ErrSandboxImageAttestationInvalid
 			}
 		}

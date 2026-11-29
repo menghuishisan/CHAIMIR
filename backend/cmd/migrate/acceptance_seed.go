@@ -211,6 +211,12 @@ func seedAcceptance(ctx context.Context, cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
+	materialRefs.FoundryVersion = platformRuntimeImageVersion(cfg.Sandbox, "evm-foundry")
+	judgerURL, proven := cfg.Sandbox.AttestedImage("judger/testcase-evm")
+	if !proven {
+		return fmt.Errorf("缺少 judger/testcase-evm 的镜像证明")
+	}
+	materialRefs.JudgerImageURL = judgerURL
 	includeIsolationTenant := cfg.Deploy.IsSaaS()
 	tenantDeployMode := identity.DeployModeSaaS
 	if cfg.Deploy.IsSchool() {
@@ -275,6 +281,8 @@ func acceptanceEVMGenesisRef() (string, error) {
 
 // acceptanceMaterialRefs 统一管理验收流程实际使用的对象引用,所有引用都由项目对象键规则生成。
 type acceptanceMaterialRefs struct {
+	FoundryVersion          string
+	JudgerImageURL          string
 	InitCodeRef             string
 	InitScriptRef           string
 	JudgeSuiteRef           string

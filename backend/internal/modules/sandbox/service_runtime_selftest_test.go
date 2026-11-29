@@ -76,12 +76,12 @@ func (s *selftestPlanStore) StartRuntimeSelftest(context.Context, int64, []byte)
 func runtimeSelftestConfig(imageURL string) config.SandboxConfig {
 	return config.SandboxConfig{
 		ImageRegistry: "registry.example", SelftestTimeoutSeconds: 1, SelftestRecycleTimeoutSeconds: 1, ReadyTimeoutSeconds: 1,
-		PlatformImageAttestations: []config.PlatformImageAttestation{{ImageURL: imageURL, Digest: digestFromImageURL(imageURL), CosignVerified: true, TrivyStatus: "passed"}},
+		PlatformImageAttestations: []config.PlatformImageAttestation{{ImageURL: imageURL, Digest: strings.SplitN(imageURL, "@", 2)[1], CosignVerified: true, TrivyStatus: "passed"}},
 	}
 }
 
 func TestRuntimeSelftestRechecksCurrentImageAdmission(t *testing.T) {
-	for _, scenario := range []string{"missing-runtime-proof", "unsigned-runtime", "failed-runtime-scan", "revoked-infra", "revoked-init", "revoked-pod-container", "all-admitted"} {
+	for _, scenario := range []string{"missing-runtime-proof", "signed-short-digest", "unsigned-runtime", "failed-runtime-scan", "revoked-infra", "revoked-init", "revoked-pod-container", "all-admitted"} {
 		t.Run(scenario, func(t *testing.T) {
 			svc, base, _ := terminalRecheckFixture(t)
 			svc.cfg = runtimeSelftestConfig(base.image.ImageURL)
@@ -91,6 +91,10 @@ func TestRuntimeSelftestRechecksCurrentImageAdmission(t *testing.T) {
 			switch scenario {
 			case "missing-runtime-proof":
 				svc.cfg.PlatformImageAttestations = nil
+			case "signed-short-digest":
+				base.image.ImageURL = "registry.example/runtime@sha256:abc"
+				svc.cfg.PlatformImageAttestations[0].ImageURL = base.image.ImageURL
+				svc.cfg.PlatformImageAttestations[0].Digest = "sha256:abc"
 			case "unsigned-runtime":
 				svc.cfg.PlatformImageAttestations[0].CosignVerified = false
 			case "failed-runtime-scan":

@@ -201,7 +201,7 @@ func validateToolRequest(req ToolRequest, cfg config.SandboxConfig) (ToolResourc
 		if err := validateToolEphemeralMounts(component.EphemeralMounts); err != nil {
 			return ToolResourceSpec{}, err
 		}
-		if !imageRefAttested(cfg, component.ImageURL) || (req.Kind != SandboxToolKindInfra && component.MountWorkspace == nil) {
+		if cfg.AttestedDigest(component.ImageURL) == "" || (req.Kind != SandboxToolKindInfra && component.MountWorkspace == nil) {
 			return ToolResourceSpec{}, apperr.ErrSandboxToolCreateInvalid
 		}
 		if req.Kind == SandboxToolKindCommand && (len(component.Ports) != 0 || !workload.ValidNonShellCommand(component.Command)) {
@@ -1308,7 +1308,7 @@ func volumePathOverlaps(left, right string) bool {
 
 // validateInfraSidecarImage 校验运行时协同容器镜像命中受控证明清单。
 func validateInfraSidecarImage(spec workload.ComponentSpec, cfg config.SandboxConfig) error {
-	if !imageRefAttested(cfg, spec.ImageURL) {
+	if cfg.AttestedDigest(spec.ImageURL) == "" {
 		return apperr.ErrSandboxSidecarImageInvalid
 	}
 	return nil
@@ -1346,7 +1346,7 @@ func validatePrivateSidecars(items []workload.ComponentSpec, cfg config.SandboxC
 
 // validatePlanImagesCurrentlyAdmitted 在启动或恢复前用当前证明校验已入库镜像引用。
 func validatePlanImagesCurrentlyAdmitted(cfg config.SandboxConfig, runtime Runtime, image RuntimeImage, tools []Tool, privateSidecars []workload.ComponentSpec) error {
-	if !imageRefAttested(cfg, image.ImageURL) {
+	if cfg.AttestedDigest(image.ImageURL) == "" {
 		return apperr.ErrSandboxImageAttestationInvalid
 	}
 	for _, component := range runtime.AdapterSpec.InfraSidecars {
@@ -1371,33 +1371,17 @@ func validatePlanImagesCurrentlyAdmitted(cfg config.SandboxConfig, runtime Runti
 	}
 	for _, tool := range tools {
 		for _, component := range tool.ResourceSpec.Components {
-			if !imageRefAttested(cfg, component.ImageURL) {
+			if cfg.AttestedDigest(component.ImageURL) == "" {
 				return apperr.ErrSandboxImageAttestationInvalid
 			}
 		}
 	}
 	for _, component := range privateSidecars {
-		if !imageRefAttested(cfg, component.ImageURL) {
+		if cfg.AttestedDigest(component.ImageURL) == "" {
 			return apperr.ErrSandboxImageAttestationInvalid
 		}
 	}
 	return nil
-}
-
-// imageRefAttested 判断镜像引用是否是当前配置允许的 Harbor digest 证明。
-func imageRefAttested(cfg config.SandboxConfig, imageURL string) bool {
-	imageURL = strings.TrimSpace(imageURL)
-	digest := digestFromImageURL(imageURL)
-	return imageURL != "" && digest != "" && imageAttested(cfg, imageURL, digest)
-}
-
-// digestFromImageURL 从 image@sha256:... 提取不可变 digest。
-func digestFromImageURL(imageURL string) string {
-	parts := strings.Split(strings.TrimSpace(imageURL), "@")
-	if len(parts) != 2 || !strings.HasPrefix(parts[1], "sha256:") {
-		return ""
-	}
-	return parts[1]
 }
 
 // validateWorkspaceOps 校验文件、归档、私有脚本、开放前清理、自检和终端的受控命令。
@@ -1718,28 +1702,6 @@ func validBuiltinEndpointTemplate(endpoint string) bool {
 		return false
 	}
 	return strings.HasPrefix(endpoint, "/api/v1/sandbox/sandboxes/{sandbox_id}")
-}
-
-// imageAttested 校验镜像 URL 与 digest 命中受控证明清单,请求体不能直接声明扫描结论。
-func imageAttested(cfg config.SandboxConfig, imageURL, digest string) bool {
-	imageURL = strings.TrimSpace(imageURL)
-	digest = strings.TrimSpace(digest)
-	if !imageUnderRegistry(imageURL, cfg.ImageRegistry) || digestFromImageURL(imageURL) != digest {
-		return false
-	}
-	for _, item := range cfg.PlatformImageAttestations {
-		if item.ImageURL == imageURL && item.Digest == digest && item.CosignVerified && strings.EqualFold(item.TrivyStatus, "passed") {
-			return true
-		}
-	}
-	return false
-}
-
-// imageUnderRegistry 校验镜像来自平台配置的私有 Harbor 前缀,避免证明清单误配放行外部镜像。
-func imageUnderRegistry(imageURL, registry string) bool {
-	registry = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(registry, "https://"), "http://"))
-	imageURL = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(imageURL, "https://"), "http://"))
-	return registry != "" && strings.HasPrefix(imageURL, registry+"/")
 }
 
 // shouldMountWorkspace 判定工具组件是否挂载工作区,工具必须显式声明。

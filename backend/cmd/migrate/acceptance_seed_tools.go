@@ -11,6 +11,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/modules/sandbox"
+	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/workload"
 
@@ -46,8 +47,8 @@ func imageVersionFromURL(imageURL string) string {
 }
 
 // platformRuntimeImageVersion 从当前供应链证明推导组合引用版本,避免旧的固定版本号漂移。
-func platformRuntimeImageVersion(code string) string {
-	url, proven := platformProof("runtime/" + strings.TrimSpace(code))
+func platformRuntimeImageVersion(sandboxConfig config.SandboxConfig, code string) string {
+	url, proven := sandboxConfig.AttestedImage("runtime/" + strings.TrimSpace(code))
 	if !proven {
 		return "unverified"
 	}
@@ -256,11 +257,11 @@ func toolStatusFromManifest(manifest toolManifest) int16 {
 }
 
 // toolResourceSpecFromManifest 读取工具显式 WorkloadSpec;未声明时仅为单组件工具生成默认规格。
-func toolResourceSpecFromManifest(manifest toolManifest, imageURL string, kind int16) (map[string]any, error) {
+func toolResourceSpecFromManifest(sandboxConfig config.SandboxConfig, manifest toolManifest, imageURL string, kind int16) (map[string]any, error) {
 	var spec map[string]any
 	if len(manifest.Tool.ResourceSpec) > 0 {
 		var err error
-		spec, err = normalizeExplicitToolResourceSpec(manifest.Tool.ResourceSpec, imageURL, manifest.Selftest, manifest.SecretsRequired)
+		spec, err = normalizeExplicitToolResourceSpec(sandboxConfig, manifest.Tool.ResourceSpec, imageURL, manifest.Selftest, manifest.SecretsRequired)
 		if err != nil {
 			return nil, err
 		}
@@ -448,7 +449,7 @@ func applyManifestCapabilities(spec map[string]any, manifest toolManifest) {
 }
 
 // normalizeExplicitToolResourceSpec 解析组件镜像引用、自检声明和 Secret 绑定。
-func normalizeExplicitToolResourceSpec(input map[string]any, imageURL string, selftest map[string]any, secrets []manifestSecretRequirement) (map[string]any, error) {
+func normalizeExplicitToolResourceSpec(sandboxConfig config.SandboxConfig, input map[string]any, imageURL string, selftest map[string]any, secrets []manifestSecretRequirement) (map[string]any, error) {
 	spec := deepCopyMap(input).(map[string]any)
 	components, ok := spec["components"].([]any)
 	if !ok || len(components) == 0 {
@@ -463,7 +464,7 @@ func normalizeExplicitToolResourceSpec(input map[string]any, imageURL string, se
 		if name == "" {
 			return nil, fmt.Errorf("工作负载组件缺少名称")
 		}
-		if err := resolveManifestComponentImage(component, imageURL, selftest); err != nil {
+		if err := resolveManifestComponentImage(sandboxConfig, component, imageURL, selftest); err != nil {
 			return nil, fmt.Errorf("解析组件 %s 的镜像和自检声明: %w", name, err)
 		}
 	}
@@ -483,7 +484,7 @@ func normalizeExplicitToolResourceSpec(input map[string]any, imageURL string, se
 }
 
 // resolveManifestComponentImage 从占位符指向的镜像清单解析自检；直接引用保留组件显式声明。
-func resolveManifestComponentImage(component map[string]any, imageURL string, selftest map[string]any) error {
+func resolveManifestComponentImage(sandboxConfig config.SandboxConfig, component map[string]any, imageURL string, selftest map[string]any) error {
 	raw := strings.TrimSpace(anyString(component["image_url"]))
 	switch {
 	case raw == "":
@@ -496,10 +497,11 @@ func resolveManifestComponentImage(component map[string]any, imageURL string, se
 		if !ok || category == "" || name == "" || strings.Contains(name, "/") {
 			return fmt.Errorf("镜像占位符无效: %s", raw)
 		}
-		ref, err := verifiedImageURL(image)
-		if err != nil {
-			return err
+		ref, proven := sandboxConfig.AttestedImage(image)
+		if !proven {
+			return fmt.Errorf("缺少 %s 的镜像证明", image)
 		}
+		var err error
 		selftest, err = referencedImageSelftest(image, category, name)
 		if err != nil {
 			return err

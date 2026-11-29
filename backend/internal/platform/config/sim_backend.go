@@ -56,23 +56,6 @@ type SimBackendConfig struct {
 	PreviewMaxAttempts     int
 }
 
-// imageAttestationAllows 确保 M4 只执行供应链证明中已签名且扫描通过的精确 digest 镜像。
-func imageAttestationAllows(items []PlatformImageAttestation, imageURL, registry string) bool {
-	imageURL = strings.TrimSpace(imageURL)
-	registry = strings.Trim(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(registry, "https://"), "http://")), "/")
-	digestIndex := strings.LastIndex(imageURL, "@sha256:")
-	if imageURL == "" || registry == "" || digestIndex <= 0 || !strings.HasPrefix(imageURL, registry+"/") {
-		return false
-	}
-	digest := imageURL[digestIndex+1:]
-	for _, item := range items {
-		if strings.TrimSpace(item.ImageURL) == imageURL && strings.TrimSpace(item.Digest) == digest && item.CosignVerified && strings.EqualFold(strings.TrimSpace(item.TrivyStatus), "passed") {
-			return true
-		}
-	}
-	return false
-}
-
 // readSimBackendAdapters 严格解析部署方登记的 stdio-json 能力目录。
 func readSimBackendAdapters(key string, errs *[]string) []SimBackendAdapterConfig {
 	raw := strings.TrimSpace(os.Getenv(key))
@@ -103,7 +86,7 @@ func simAdapterRegistered(items []SimBackendAdapterConfig, code string) bool {
 }
 
 // validateSimBackendAdapters 在启动边界统一校验能力编号、镜像证明、命令和资源限制。
-func validateSimBackendAdapters(items []SimBackendAdapterConfig, attestations []PlatformImageAttestation, registry string) []string {
+func validateSimBackendAdapters(items []SimBackendAdapterConfig, sandbox SandboxConfig) []string {
 	if len(items) == 0 {
 		return []string{"SIM_BACKEND_STDIO_ADAPTERS_JSON 至少登记一个生产能力"}
 	}
@@ -128,7 +111,7 @@ func validateSimBackendAdapters(items []SimBackendAdapterConfig, attestations []
 		if item.Protocol != "stdio-json" {
 			errs = append(errs, prefix+" protocol 必须为 stdio-json")
 		}
-		if !imageAttestationAllows(attestations, item.Image, registry) {
+		if sandbox.AttestedDigest(item.Image) == "" {
 			errs = append(errs, prefix+" image 必须使用完整 digest 并命中已签名且扫描通过的镜像证明")
 		}
 		errs = append(errs, validateSimBackendCommand(prefix+" idle_command", item.IdleCommand)...)

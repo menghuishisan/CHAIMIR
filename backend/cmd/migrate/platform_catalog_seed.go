@@ -147,17 +147,17 @@ func seedPlatformCatalog(ctx context.Context, database *db.DB, sandboxConfig con
 		if err := syncPlatformRuntime(ctx, tx, root, sandboxConfig); err != nil {
 			return err
 		}
-		if err := syncPlatformTools(ctx, tx, root); err != nil {
+		if err := syncPlatformTools(ctx, tx, root, sandboxConfig); err != nil {
 			return err
 		}
-		if err := syncPlatformInfra(ctx, tx, root); err != nil {
+		if err := syncPlatformInfra(ctx, tx, root, sandboxConfig); err != nil {
 			return err
 		}
 		return invalidatePlatformCompositionPrepull(ctx, tx)
 	}); err != nil {
 		return err
 	}
-	return syncPlatformJudgers(ctx, database, root)
+	return syncPlatformJudgers(ctx, database, root, sandboxConfig)
 }
 
 // platformImagesRoot 从当前工作目录向上定位仓库 images 根目录。
@@ -213,12 +213,6 @@ func readSandboxInfraManifest(path string) (*platformInfraManifest, error) {
 	return &manifest, nil
 }
 
-// platformProof 只接受当前供应链证明解析出的不可变摘要地址。
-func platformProof(image string) (string, bool) {
-	url, err := verifiedImageURL(image)
-	return url, err == nil && strings.Contains(url, "@sha256:")
-}
-
 // manifestDeployable 读取供应链 manifest 的发布门禁。
 func manifestDeployable(supply map[string]any) bool {
 	value, ok := supply["deployable"]
@@ -260,7 +254,7 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 		if m.Category != "runtime" || m.Name != entry.Name() || m.Image != "runtime/"+entry.Name() || m.Runtime.Eco == "" {
 			return fmt.Errorf("运行时 manifest 标识不一致: %s", path)
 		}
-		imageURL, proven := platformProof(m.Image)
+		imageURL, proven := sandboxConfig.AttestedImage(m.Image)
 		status := int16(2)
 		selftestStatus := int16(1)
 		reason := "运行时镜像尚未完成平台自检"
@@ -278,8 +272,8 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 			reason = "运行时镜像缺少当前环境不可变证明"
 			adapterSpec = map[string]any{"disabled_reason": reason}
 		} else {
-			workspaceImage, workspaceProven := platformProof("tool/workspace")
-			archiveImage, archiveProven := platformProof("base/judge-min")
+			workspaceImage, workspaceProven := sandboxConfig.AttestedImage("tool/workspace")
+			archiveImage, archiveProven := sandboxConfig.AttestedImage("base/judge-min")
 			if !workspaceProven {
 				reason = "平台工作区能力镜像缺少不可变证明"
 				adapterSpec = map[string]any{"disabled_reason": reason}
@@ -336,7 +330,7 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 }
 
 // syncPlatformTools 复用已有 manifest 规范化逻辑，证明或契约缺失时明确停用。
-func syncPlatformTools(ctx context.Context, tx pgx.Tx, root string) error {
+func syncPlatformTools(ctx context.Context, tx pgx.Tx, root string, sandboxConfig config.SandboxConfig) error {
 	entries, err := os.ReadDir(filepath.Join(root, "tool"))
 	if err != nil {
 		return fmt.Errorf("读取工具目录失败: %w", err)
@@ -358,10 +352,10 @@ func syncPlatformTools(ctx context.Context, tx pgx.Tx, root string) error {
 			reason = "镜像证明尚未通过平台门禁"
 		}
 		resource := map[string]any{"disabled_reason": reason}
-		if imageURL, proven := platformProof(m.Image); proven && manifestDeployable(m.SupplyChain) {
+		if imageURL, proven := sandboxConfig.AttestedImage(m.Image); proven && manifestDeployable(m.SupplyChain) {
 			kind, kindErr := toolKindFromManifest(m.Tool.Kind)
 			if kindErr == nil {
-				if generated, generateErr := toolResourceSpecFromManifest(m, imageURL, kind); generateErr == nil {
+				if generated, generateErr := toolResourceSpecFromManifest(sandboxConfig, m, imageURL, kind); generateErr == nil {
 					resource, status = generated, toolStatusFromManifest(m)
 				} else {
 					resource = map[string]any{"disabled_reason": "工具工作负载声明不符合当前契约"}
@@ -381,7 +375,7 @@ func syncPlatformTools(ctx context.Context, tx pgx.Tx, root string) error {
 
 // syncPlatformInfra 只将 sandbox 范围的基础设施转换为教师可选的 infra 组件。
 // 其余 scope 属于部署、构建或平台控制面，不进入教师沙箱编排目录。
-func syncPlatformInfra(ctx context.Context, tx pgx.Tx, root string) error {
+func syncPlatformInfra(ctx context.Context, tx pgx.Tx, root string, sandboxConfig config.SandboxConfig) error {
 	entries, err := os.ReadDir(filepath.Join(root, "infra"))
 	if err != nil {
 		return fmt.Errorf("读取基础设施目录失败: %w", err)
@@ -401,7 +395,7 @@ func syncPlatformInfra(ctx context.Context, tx pgx.Tx, root string) error {
 		if manifest.Category != "infra" || manifest.Name != entry.Name() || manifest.Image != "infra/"+entry.Name() {
 			return fmt.Errorf("基础设施 manifest 标识不一致: %s", path)
 		}
-		imageURL, proven := platformProof(manifest.Image)
+		imageURL, proven := sandboxConfig.AttestedImage(manifest.Image)
 		status := int16(2)
 		reason := manifestBlockReason(manifest.SupplyChain)
 		if reason == "" {
@@ -409,7 +403,7 @@ func syncPlatformInfra(ctx context.Context, tx pgx.Tx, root string) error {
 		}
 		resource := map[string]any{"disabled_reason": reason}
 		if proven && manifestDeployable(manifest.SupplyChain) {
-			generated, generateErr := infraResourceSpecFromManifest(*manifest, imageURL)
+			generated, generateErr := infraResourceSpecFromManifest(sandboxConfig, *manifest, imageURL)
 			if generateErr != nil {
 				return fmt.Errorf("基础设施 %s 工作负载声明无效: %w", manifest.Name, generateErr)
 			}
@@ -429,11 +423,11 @@ func syncPlatformInfra(ctx context.Context, tx pgx.Tx, root string) error {
 
 // infraResourceSpecFromManifest 规范化 manifest 明确声明的基础设施 WorkloadSpec。
 // 基础设施启动命令、环境、挂载和探针都属于镜像契约，不能由 seed 隐式合成。
-func infraResourceSpecFromManifest(manifest platformInfraManifest, imageURL string) (map[string]any, error) {
+func infraResourceSpecFromManifest(sandboxConfig config.SandboxConfig, manifest platformInfraManifest, imageURL string) (map[string]any, error) {
 	if len(manifest.Infra.ResourceSpec) == 0 {
 		return nil, fmt.Errorf("基础设施必须声明 infra.resource_spec")
 	}
-	spec, err := normalizeExplicitToolResourceSpec(manifest.Infra.ResourceSpec, imageURL, manifest.Selftest, manifest.SecretsRequired)
+	spec, err := normalizeExplicitToolResourceSpec(sandboxConfig, manifest.Infra.ResourceSpec, imageURL, manifest.Selftest, manifest.SecretsRequired)
 	if err != nil {
 		return nil, err
 	}
@@ -536,7 +530,7 @@ WHERE prepull.status<>1
 }
 
 // syncPlatformJudgers 通过 M2 唯一编译器冻结平台判题器环境，绝不在迁移中手写快照。
-func syncPlatformJudgers(ctx context.Context, database *db.DB, root string) error {
+func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sandboxConfig config.SandboxConfig) error {
 	entries, err := os.ReadDir(filepath.Join(root, "judger"))
 	if err != nil {
 		return fmt.Errorf("读取判题器目录失败: %w", err)
@@ -567,12 +561,12 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string) erro
 			return fmt.Errorf("判题器 manifest 标识不一致: %s", path)
 		}
 		genesisRefs[m.Name] = strings.TrimSpace(m.Judger.GenesisRef)
-		imageURL, proven := platformProof(m.Image)
+		imageURL, proven := sandboxConfig.AttestedImage(m.Image)
 		if !manifestDeployable(m.SupplyChain) {
 			return fmt.Errorf("判题器 %s 已声明不可部署,必须先完成安全替代实现", m.Name)
 		}
 		resource := judge.JudgerResourceSpec{}
-		composition, execution, resourceErr := platformJudgerResourceSpec(m, imageURL)
+		composition, execution, resourceErr := platformJudgerResourceSpec(sandboxConfig, m, imageURL)
 		if resourceErr != nil {
 			return fmt.Errorf("生成判题器 %s 执行契约失败: %w", m.Name, resourceErr)
 		}
@@ -605,7 +599,7 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string) erro
 		resource: judge.JudgerResourceSpec{TimeoutSec: 30},
 	})
 	onchainResource := judge.JudgerResourceSpec{}
-	onchainComposition := contracts.SandboxCompositionSpec{ID: "judge:onchain-assert", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: platformRuntimeImageVersion("evm-foundry")}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
+	onchainComposition := contracts.SandboxCompositionSpec{ID: "judge:onchain-assert", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: platformRuntimeImageVersion(sandboxConfig, "evm-foundry")}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
 	genesisRef := strings.TrimSpace(genesisRefs["testcase-evm"])
 	if genesisRef == "" {
 		return fmt.Errorf("onchain-assert 缺少 testcase-evm manifest 的 genesis_ref")
@@ -675,7 +669,7 @@ func platformRuntimeReadyForJudger(ctx context.Context, database *db.DB, code st
 }
 
 // platformJudgerResourceSpec 把判题器 manifest 转成待编译的组合声明和受控执行策略。
-func platformJudgerResourceSpec(manifest platformJudgerManifest, imageURL string) (contracts.SandboxCompositionSpec, judge.JudgerResourceSpec, error) {
+func platformJudgerResourceSpec(sandboxConfig config.SandboxConfig, manifest platformJudgerManifest, imageURL string) (contracts.SandboxCompositionSpec, judge.JudgerResourceSpec, error) {
 	if strings.TrimSpace(manifest.Judger.Type) == "" {
 		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("manifest 未声明 judger.type")
 	}
@@ -727,7 +721,7 @@ func platformJudgerResourceSpec(manifest platformJudgerManifest, imageURL string
 		EphemeralMounts:        []workload.EphemeralMountSpec{{Name: "judge-workdir", MountPath: "/judge"}, {Name: "judge-tmp", MountPath: "/tmp"}},
 		PrepullCommand:         prepullCommand,
 	}
-	composition := contracts.SandboxCompositionSpec{ID: "judge:" + manifest.Name, Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: runtimeCode, ImageVersion: platformRuntimeImageVersion(runtimeCode)}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
+	composition := contracts.SandboxCompositionSpec{ID: "judge:" + manifest.Name, Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: runtimeCode, ImageVersion: platformRuntimeImageVersion(sandboxConfig, runtimeCode)}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
 	return composition, judge.JudgerResourceSpec{
 		CompositionSnapshot: contracts.SandboxCompositionSnapshot{Spec: composition},
 		GenesisRef:          genesisRef,

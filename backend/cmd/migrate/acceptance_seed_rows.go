@@ -22,13 +22,6 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-type acceptanceImageAttestation struct {
-	ImageURL       string `json:"image_url"`
-	Digest         string `json:"digest"`
-	CosignVerified bool   `json:"cosign_verified"`
-	TrivyStatus    string `json:"trivy_status"`
-}
-
 const (
 	acceptanceExperimentYear = 2026
 	// 验收仿真会话挂在这个内置场景上,它由 sim.SyncBuiltinPackages 入库,此处只按 code 定位。
@@ -65,51 +58,13 @@ func acceptanceContestComposition(refs acceptanceMaterialRefs, id string, profil
 		Runtimes: []contracts.CompositionRuntimeRef{{
 			InstanceCode: "source-chain",
 			Code:         "evm-foundry",
-			ImageVersion: platformRuntimeImageVersion("evm-foundry"),
+			ImageVersion: refs.FoundryVersion,
 		}},
 		WorkspaceRuntimeInstance: "source-chain",
 		AccessProfile:            profile,
 		InitCodeRef:              refs.InitCodeRef,
 		InitScriptRef:            refs.InitScriptRef,
 	}
-}
-
-// verifiedImageURL 从受控平台证明清单选择不可变 digest 地址；验收业务和正式目录共用同一准入口径。
-func verifiedImageURL(image string) (string, error) {
-	registry := strings.TrimRight(osEnv("IMAGE_REGISTRY"), "/")
-	if registry == "" {
-		return "", fmt.Errorf("IMAGE_REGISTRY 未配置")
-	}
-	prefix := registry + "/" + strings.TrimLeft(image, "/") + "@sha256:"
-	raw := strings.TrimSpace(osEnv("PLATFORM_IMAGE_ATTESTATIONS_JSON"))
-	if raw == "" {
-		return "", fmt.Errorf("PLATFORM_IMAGE_ATTESTATIONS_JSON 缺少 %s 的镜像证明", image)
-	}
-	var items []acceptanceImageAttestation
-	if err := json.Unmarshal([]byte(raw), &items); err != nil {
-		return "", fmt.Errorf("PLATFORM_IMAGE_ATTESTATIONS_JSON 解析失败: %w", err)
-	}
-	for _, item := range items {
-		imageURL := strings.TrimSpace(item.ImageURL)
-		digest := acceptanceImageDigest(imageURL)
-		if strings.HasPrefix(imageURL, prefix) &&
-			digest != "" &&
-			digest == strings.TrimSpace(item.Digest) &&
-			item.CosignVerified &&
-			strings.EqualFold(strings.TrimSpace(item.TrivyStatus), "passed") {
-			return imageURL, nil
-		}
-	}
-	return "", fmt.Errorf("PLATFORM_IMAGE_ATTESTATIONS_JSON 未包含通过校验的 %s digest 镜像证明", image)
-}
-
-// acceptanceImageDigest 提取 image@sha256:... 中的不可变 digest。
-func acceptanceImageDigest(imageURL string) string {
-	parts := strings.Split(strings.TrimSpace(imageURL), "@")
-	if len(parts) != 2 || !strings.HasPrefix(parts[1], "sha256:") {
-		return ""
-	}
-	return parts[1]
 }
 
 // seedTenantQuotaRow 写入租户沙箱配额,确保沙箱统计和创建流程使用真实配额表。
@@ -253,7 +208,7 @@ ON CONFLICT (composition_digest) DO UPDATE SET snapshot=EXCLUDED.snapshot, statu
 // seedSandboxRows 写入历史沙箱和工具行,用于沙箱详情、鉴权和历史记录查询。
 func seedSandboxRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) error {
 	sourceRef, scopeRef := acceptanceExperimentRefs()
-	spec := contracts.SandboxCompositionSpec{ID: "sandbox:acceptance:reentrancy-a", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: platformRuntimeImageVersion("evm-foundry")}}, WorkspaceRuntimeInstance: "source-chain", Tools: []contracts.CompositionComponentRef{{Code: "code-server", Selection: "explicit"}}, AccessProfile: contracts.SandboxAccessExperiment}
+	spec := contracts.SandboxCompositionSpec{ID: "sandbox:acceptance:reentrancy-a", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: refs.FoundryVersion}}, WorkspaceRuntimeInstance: "source-chain", Tools: []contracts.CompositionComponentRef{{Code: "code-server", Selection: "explicit"}}, AccessProfile: contracts.SandboxAccessExperiment}
 	archive, err := acceptanceExperimentArchive()
 	if err != nil {
 		return err
@@ -356,10 +311,7 @@ func seedJudgeRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) 
 	if err != nil {
 		return err
 	}
-	judgerImageURL, err := verifiedImageURL("judger/testcase-evm")
-	if err != nil {
-		return err
-	}
+	judgerImageURL := refs.JudgerImageURL
 	contestSubmissionHash, err := acceptanceContestAssetHash(refs.ContestSubmissionRef, refs)
 	if err != nil {
 		return err
@@ -376,12 +328,12 @@ func seedJudgeRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) 
 	if err := tx.QueryRow(ctx, `SELECT version_hash FROM content_item WHERE tenant_id=$1 AND code=$2 AND version=$3`, acceptanceIDs.TenantID, acceptanceBattleItemCode, "1.0.0").Scan(&battleVersionHash); err != nil {
 		return fmt.Errorf("读取攻防赛内容版本摘要失败: %w", err)
 	}
-	judgeComposition := contracts.SandboxCompositionSpec{ID: "judge:acceptance", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: platformRuntimeImageVersion("evm-foundry")}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
+	judgeComposition := contracts.SandboxCompositionSpec{ID: "judge:acceptance", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: refs.FoundryVersion}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
 	judgeSnapshot, err := acceptanceCompositionSnapshot(ctx, tx, judgeComposition)
 	if err != nil {
 		return err
 	}
-	battleComposition := contracts.SandboxCompositionSpec{ID: "judge:acceptance-battle", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: platformRuntimeImageVersion("evm-foundry")}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
+	battleComposition := contracts.SandboxCompositionSpec{ID: "judge:acceptance-battle", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: refs.FoundryVersion}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
 	battleCompositionSnapshot, err := acceptanceCompositionSnapshot(ctx, tx, battleComposition)
 	if err != nil {
 		return err
@@ -649,7 +601,7 @@ ON CONFLICT (tenant_id, paper_id, seq) DO UPDATE SET item_code=EXCLUDED.item_cod
 
 // acceptanceExperimentTemplateBody 构造可由 M7 引用的完整实验模板材料。
 func acceptanceExperimentTemplateBody(refs acceptanceMaterialRefs) map[string]any {
-	composition := acceptanceExperimentTemplateComposition()
+	composition := acceptanceExperimentTemplateComposition(refs.FoundryVersion)
 	return map[string]any{
 		"description":     "使用 Foundry 在受控 EVM runtime 中复现可重入漏洞,完成 checks-effects-interactions 修复并提交实验报告。",
 		"summary":         "使用 Foundry 复现可重入漏洞并完成修复。",
@@ -668,13 +620,13 @@ func acceptanceExperimentTemplateBody(refs acceptanceMaterialRefs) map[string]an
 }
 
 // acceptanceExperimentTemplateComposition 返回实验模板和实例共同使用的最终组合声明。
-func acceptanceExperimentTemplateComposition() contracts.SandboxCompositionSpec {
+func acceptanceExperimentTemplateComposition(foundryVersion string) contracts.SandboxCompositionSpec {
 	return contracts.SandboxCompositionSpec{
 		ID: "lab-foundry",
 		Runtimes: []contracts.CompositionRuntimeRef{{
 			InstanceCode: "source-chain",
 			Code:         "evm-foundry",
-			ImageVersion: platformRuntimeImageVersion("evm-foundry"),
+			ImageVersion: foundryVersion,
 		}},
 		WorkspaceRuntimeInstance: "source-chain",
 		Tools:                    []contracts.CompositionComponentRef{{Code: "code-server", Selection: "explicit"}},
@@ -994,7 +946,7 @@ func seedExperimentRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialR
 	if err != nil {
 		return fmt.Errorf("编码实验分组配置失败: %w", err)
 	}
-	envSpec := acceptanceExperimentTemplateComposition()
+	envSpec := acceptanceExperimentTemplateComposition(refs.FoundryVersion)
 	envComposition, err := acceptanceCompositionSnapshot(ctx, tx, envSpec)
 	if err != nil {
 		return err

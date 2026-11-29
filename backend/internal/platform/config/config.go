@@ -1143,7 +1143,7 @@ func Load() (*Config, error) {
 	if !validKubernetesNamePrefix(c.SimBackend.NamespacePrefix) {
 		errs = append(errs, "SIM_BACKEND_NAMESPACE_PREFIX 必须以 sim- 开头、以连字符结尾且只含小写字母数字或连字符")
 	}
-	errs = append(errs, validateSimBackendAdapters(c.SimBackend.StdioAdapters, c.Sandbox.PlatformImageAttestations, c.Sandbox.ImageRegistry)...)
+	errs = append(errs, validateSimBackendAdapters(c.SimBackend.StdioAdapters, c.Sandbox)...)
 	// 扩展包运行器必须真实登记在能力目录里:它承载全部教师/第三方包,
 	// 缺了就等于扩展接入整条链路不可用,而那必须在启动时暴露,不能等教师提交后才报运行时错误。
 	if !simAdapterRegistered(c.SimBackend.StdioAdapters, c.SimBackend.PackageRunnerAdapterCode) {
