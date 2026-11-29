@@ -19,7 +19,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)))
 const SDK_ROOT = join(REPO_ROOT, 'frontend/packages/sim-sdk')
-const OUTPUT = join(REPO_ROOT, 'backend/internal/modules/sim/builtin_catalog.json')
+const outputArgument = process.argv.findIndex((argument) => argument === '--output')
+const OUTPUT = outputArgument >= 0
+  ? process.argv[outputArgument + 1]
+  : join(REPO_ROOT, 'backend/internal/modules/sim/builtin_catalog.json')
+if (outputArgument >= 0 && !OUTPUT) {
+  throw new Error('--output 必须提供目标文件路径')
+}
 
 /** BUILTIN_CODE_PREFIX 与 sim-sdk 的 BUILTIN_SIM_CODE_PREFIX、后端 builtinSimCodePrefix 同值。 */
 const BUILTIN_CODE_PREFIX = 'builtin__'

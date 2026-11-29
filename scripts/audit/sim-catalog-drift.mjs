@@ -8,34 +8,36 @@
 //
 // 用法:node scripts/audit/sim-catalog-drift.mjs
 import { execFileSync } from 'node:child_process'
-import { readFileSync, writeFileSync, copyFileSync, existsSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
 const ROOT = process.cwd()
 const EXPORTER = join(ROOT, 'scripts/codegen/export-sim-builtin-catalog.mjs')
 const CATALOG = join(ROOT, 'backend/internal/modules/sim/builtin_catalog.json')
-const BACKUP = join(tmpdir(), 'chaimir-builtin-catalog-backup.json')
 
 if (!existsSync(CATALOG)) {
   console.error(`缺少内置仿真包清单产物:${CATALOG}\n请执行 node scripts/codegen/export-sim-builtin-catalog.mjs`)
   process.exit(1)
 }
 
-// 就地重跑导出后比对内容,再恢复原文件:脚本只做校验,不改工作区。
+// 导出到操作系统临时目录后比对,审计过程不触碰工作区产物,可与生成任务并行运行。
 const committed = readFileSync(CATALOG, 'utf8')
-copyFileSync(CATALOG, BACKUP)
+const temporaryDirectory = mkdtempSync(join(tmpdir(), 'chaimir-builtin-catalog-'))
+const regeneratedPath = join(temporaryDirectory, 'builtin_catalog.json')
+let regenerated
 try {
-  execFileSync(process.execPath, [EXPORTER], { cwd: ROOT, encoding: 'utf8' })
+  execFileSync(process.execPath, [EXPORTER, '--output', regeneratedPath], { cwd: ROOT, encoding: 'utf8' })
+  regenerated = readFileSync(regeneratedPath, 'utf8')
 } catch (error) {
-  writeFileSync(CATALOG, committed, 'utf8')
   console.error('内置仿真包清单导出失败:')
   console.error(error.stdout?.trimEnd() ?? '')
   console.error(error.stderr?.trimEnd() ?? error.message)
-  process.exit(1)
+  process.exitCode = 1
+} finally {
+  rmSync(temporaryDirectory, { recursive: true, force: true })
 }
-const regenerated = readFileSync(CATALOG, 'utf8')
-writeFileSync(CATALOG, committed, 'utf8')
+if (!regenerated) process.exit(1)
 
 if (regenerated === committed) {
   const { packages } = JSON.parse(committed)

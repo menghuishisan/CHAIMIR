@@ -391,6 +391,12 @@
 - 本批删除两个无消费者的转发函数及其注释。复审 `deploy/scripts`、`images`、`scripts` 全部 PowerShell 引用后，未发现旧入口、动态调用或构建入口残留。未改变 env 解析、必填键检查、敏感值处理和供应链副作用顺序。
 - 待验证：两个脚本的 PowerShell 语法、全库源码审计和差异检查。
 
+## 仿真清单审计与生成隔离
+
+- `scripts/audit/sim-catalog-drift.mjs` 原先在工作区覆盖 `backend/internal/modules/sim/builtin_catalog.json`，再写回审计开始时的内容。并发生成或其他 Agent 同时更新产物时，这个校验入口可能覆盖新生成结果。
+- 本批为生成器增加可选的 `--output` 目标文件参数，默认提交路径保持不变。审计器把重新导出的清单写入操作系统临时目录，比较完成后清理临时目录，不再复制、覆盖或恢复工作区产物。正式生成仍只由 `node scripts/codegen/export-sim-builtin-catalog.mjs` 写入唯一提交产物。
+- 失败时审计器只报告导出错误并退出，工作区文件不会进入中间状态。PASS：生成器临时输出路径导出 41 个包、默认产物与源码漂移审计、Node 语法检查、全库源码审计和 `git diff --check` 均通过。
+
 ## 当前任务池
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。
