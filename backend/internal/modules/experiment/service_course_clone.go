@@ -10,12 +10,13 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 )
 
 // PrepareExperimentClone 仅供 M6 复制已授权课程，来源读取先于依赖准备与对象复制。
 func (s *Service) PrepareExperimentClone(ctx context.Context, req contracts.ExperimentCloneRequest) (plan contracts.ExperimentClonePlan, err error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return plan, err
 	}

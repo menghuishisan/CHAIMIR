@@ -7,12 +7,13 @@ import (
 
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 )
 
 // ListItems 查询教师侧内容分页。
 func (s *Service) ListItems(ctx context.Context, filter ItemListFilter) ([]ItemDTO, int64, int, int, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -36,7 +37,7 @@ func (s *Service) ListItems(ctx context.Context, filter ItemListFilter) ([]ItemD
 
 // CreateItem 创建教师草稿内容。
 func (s *Service) CreateItem(ctx context.Context, actor auditActorSnapshot, req CreateItemRequest) (ItemSnapshotDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ItemSnapshotDTO{}, err
 	}
@@ -75,7 +76,7 @@ func (s *Service) CreateItem(ctx context.Context, actor auditActorSnapshot, req 
 
 // GetItemFaceForUser 读取题面视角内容,教师侧不返回敏感字段。
 func (s *Service) GetItemFaceForUser(ctx context.Context, code, version string) (ItemSnapshotDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ItemSnapshotDTO{}, err
 	}
@@ -98,7 +99,7 @@ func (s *Service) GetItemFaceForUser(ctx context.Context, code, version string) 
 
 // GetSharedItemFace 按所选 ID 读取仍已发布且共享的题面。
 func (s *Service) GetSharedItemFace(ctx context.Context, itemID int64) (ItemSnapshotDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ItemSnapshotDTO{}, err
 	}
@@ -128,7 +129,7 @@ func (s *Service) GetSharedItemFace(ctx context.Context, itemID int64) (ItemSnap
 
 // GetItemFullForUser 读取教师作者可见的全量内容,学校管理员也不得越过作者边界读取答案。
 func (s *Service) GetItemFullForUser(ctx context.Context, code, version string) (ItemSnapshotDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ItemSnapshotDTO{}, err
 	}
@@ -144,7 +145,7 @@ func (s *Service) GetItemFullForUser(ctx context.Context, code, version string) 
 
 // UpdateDraftItem 编辑草稿内容,已发布版本不可变。
 func (s *Service) UpdateDraftItem(ctx context.Context, actor auditActorSnapshot, itemID int64, req UpdateItemRequest) (ItemSnapshotDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ItemSnapshotDTO{}, err
 	}
@@ -242,7 +243,7 @@ func (s *Service) DeleteItem(ctx context.Context, actor auditActorSnapshot, item
 
 // itemStatusTransition 执行需要作者归属校验的状态流转。
 func (s *Service) itemStatusTransition(ctx context.Context, actor auditActorSnapshot, itemID int64, action string, fn func(context.Context, TxStore, Item) (Item, error)) (ItemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ItemDTO{}, err
 	}
@@ -271,7 +272,7 @@ func (s *Service) itemStatusTransition(ctx context.Context, actor auditActorSnap
 
 // ListVersions 查询本校同 code 的可见版本。
 func (s *Service) ListVersions(ctx context.Context, code string) ([]ItemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +299,7 @@ func (s *Service) ListVersions(ctx context.Context, code string) ([]ItemDTO, err
 
 // CreateNewVersion 从既有版本复制出新草稿。
 func (s *Service) CreateNewVersion(ctx context.Context, actor auditActorSnapshot, code string, req NewVersionRequest) (ItemSnapshotDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ItemSnapshotDTO{}, err
 	}
@@ -362,7 +363,7 @@ func (s *Service) UnshareItem(ctx context.Context, actor auditActorSnapshot, ite
 
 // setItemVisibility 执行共享状态流转。
 func (s *Service) setItemVisibility(ctx context.Context, actor auditActorSnapshot, itemID int64, visibility int16, action string) (ItemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ItemDTO{}, err
 	}
@@ -397,7 +398,7 @@ func (s *Service) setItemVisibility(ctx context.Context, actor auditActorSnapsho
 
 // ListShared 查询跨租户共享库,只返回已发布共享内容摘要。
 func (s *Service) ListShared(ctx context.Context, filter ItemListFilter) ([]ItemDTO, int64, int, int, pagex.Facets, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, nil, err
 	}

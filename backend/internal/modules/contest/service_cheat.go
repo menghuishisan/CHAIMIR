@@ -1,6 +1,7 @@
 package contest
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 	"fmt"
 	"strings"
@@ -15,7 +16,7 @@ import (
 
 // CreateCheatRecord 创建教师确认后的违规处理记录。
 func (s *Service) CreateCheatRecord(ctx context.Context, contestID int64, req CheatRecordRequest) (CheatRecordDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CheatRecordDTO{}, err
 	}
@@ -66,7 +67,7 @@ func (s *Service) CreateCheatRecord(ctx context.Context, contestID int64, req Ch
 
 // ListCheatRecords 查询教师可见的违规处理记录分页。
 func (s *Service) ListCheatRecords(ctx context.Context, contestID int64, page, size int) ([]CheatRecordDTO, int64, int, int, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, page, size, err
 	}
@@ -103,7 +104,7 @@ func (s *Service) ListCheatRecords(ctx context.Context, contestID int64, page, s
 
 // ListCheatSuspects 按 M3 指纹服务读取疑似相似提交线索。
 func (s *Service) ListCheatSuspects(ctx context.Context, contestID, problemID int64, codeHash, excludeSourceRef string, threshold float64) ([]CheatSuspectDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}

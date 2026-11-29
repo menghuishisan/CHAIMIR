@@ -2,6 +2,7 @@
 package experiment
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 	"fmt"
 	"log/slog"
@@ -16,7 +17,7 @@ import (
 
 // ListExperiments 查询当前租户实验定义列表。
 func (s *Service) ListExperiments(ctx context.Context, courseID int64, status int16, keyword string, page, size int) ([]ExperimentDTO, int64, int, int, pagex.Facets, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, nil, err
 	}
@@ -45,7 +46,7 @@ func (s *Service) ListExperiments(ctx context.Context, courseID int64, status in
 
 // GetExperimentForTeacher 读取教师可管理的单个实验定义,避免详情页搬运全量列表。
 func (s *Service) GetExperimentForTeacher(ctx context.Context, experimentID int64) (ExperimentDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ExperimentDTO{}, err
 	}
@@ -67,7 +68,7 @@ func (s *Service) GetExperimentForTeacher(ctx context.Context, experimentID int6
 
 // ListPublishedExperiments 查询学生可发现的已发布实验，并返回最小安全投影。
 func (s *Service) ListPublishedExperiments(ctx context.Context, courseID int64, keyword string, page, size int) ([]StudentExperimentDTO, int64, int, int, map[string]map[string]int64, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, nil, err
 	}
@@ -120,7 +121,7 @@ func (s *Service) ListPublishedExperiments(ctx context.Context, courseID int64, 
 // 与 ListPublishedExperiments 共用同一门槛(已发布)与同一投影函数,只是单条形态:
 // 学生实验详情页需支持深链与刷新,且沉浸式工作台退出后回落到该页,不能依赖列表态。
 func (s *Service) GetPublishedExperimentForStudent(ctx context.Context, experimentID int64) (StudentExperimentDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return StudentExperimentDTO{}, err
 	}
@@ -187,7 +188,7 @@ func (s *Service) studentCheckpointFaces(ctx context.Context, tenantID int64, it
 
 // CreateExperiment 创建服务端持久化的实验编排向导草稿。
 func (s *Service) CreateExperiment(ctx context.Context, req ExperimentRequest) (ExperimentDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ExperimentDTO{}, err
 	}
@@ -218,7 +219,7 @@ func (s *Service) CreateExperiment(ctx context.Context, req ExperimentRequest) (
 
 // UpdateExperiment 保存实验向导草稿当前步骤和组件编排。
 func (s *Service) UpdateExperiment(ctx context.Context, experimentID int64, req ExperimentRequest) (ExperimentDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ExperimentDTO{}, err
 	}
@@ -280,7 +281,7 @@ func (s *Service) UpdateExperiment(ctx context.Context, experimentID int64, req 
 
 // ValidateExperiment 执行发布前校验并返回所有阻断和提醒问题。
 func (s *Service) ValidateExperiment(ctx context.Context, experimentID int64) (ValidationResultDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ValidationResultDTO{}, err
 	}
@@ -300,7 +301,7 @@ func (s *Service) ValidateExperiment(ctx context.Context, experimentID int64) (V
 
 // PublishExperiment 发布实验定义,并登记其 M5 模板和检查点引用。
 func (s *Service) PublishExperiment(ctx context.Context, experimentID int64) (ExperimentDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ExperimentDTO{}, err
 	}
@@ -358,7 +359,7 @@ func (s *Service) PublishExperiment(ctx context.Context, experimentID int64) (Ex
 
 // UnpublishExperiment 下架实验定义,不影响已创建实例和结果。
 func (s *Service) UnpublishExperiment(ctx context.Context, experimentID int64) (ExperimentDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ExperimentDTO{}, err
 	}

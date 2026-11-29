@@ -7,6 +7,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
@@ -99,7 +100,7 @@ func (s *Service) ListAnnouncements(ctx context.Context, page, size int) ([]Anno
 
 // MarkAnnouncementRead 标记公告已读。
 func (s *Service) MarkAnnouncementRead(ctx context.Context, announcementID int64) error {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return err
 	}

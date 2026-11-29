@@ -801,9 +801,8 @@ func (a contestAPI) contestSandboxProgress(c *gin.Context) {
 	if !ok {
 		return
 	}
-	id, err := currentIdentity(c.Request.Context())
-	if err != nil {
-		response.Fail(c, err)
+	id, ok := auth.CurrentTenantIdentity(c)
+	if !ok {
 		return
 	}
 	if a.svc.wsHub == nil {
@@ -833,9 +832,8 @@ func (a contestAPI) contestSandboxTerminal(c *gin.Context) {
 	if !ok {
 		return
 	}
-	id, err := currentIdentity(c.Request.Context())
-	if err != nil {
-		response.Fail(c, err)
+	id, ok := auth.CurrentTenantIdentity(c)
+	if !ok {
 		return
 	}
 	if a.svc.wsHub == nil {

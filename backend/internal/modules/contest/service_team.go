@@ -2,6 +2,7 @@
 package contest
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 	"strings"
 
@@ -15,7 +16,7 @@ const inviteCodeLength = 13
 
 // Signup 创建当前学生在竞赛中的队伍,个人赛和团队赛都以 team 建模。
 func (s *Service) Signup(ctx context.Context, contestID int64, req SignupRequest) (TeamDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return TeamDTO{}, err
 	}
@@ -69,7 +70,7 @@ func (s *Service) Signup(ctx context.Context, contestID int64, req SignupRequest
 
 // JoinTeam 通过邀请码加入团队赛队伍。
 func (s *Service) JoinTeam(ctx context.Context, contestID int64, req JoinTeamRequest) (TeamDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return TeamDTO{}, err
 	}
@@ -121,7 +122,7 @@ func (s *Service) JoinTeam(ctx context.Context, contestID int64, req JoinTeamReq
 
 // GetTeam 读取当前账号可访问的队伍。
 func (s *Service) GetTeam(ctx context.Context, teamID int64) (TeamDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return TeamDTO{}, err
 	}
@@ -145,7 +146,7 @@ func (s *Service) GetTeam(ctx context.Context, teamID int64) (TeamDTO, error) {
 
 // LockTeam 由队长锁定团队名单,锁定后不再允许加入。
 func (s *Service) LockTeam(ctx context.Context, teamID int64) (TeamDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return TeamDTO{}, err
 	}

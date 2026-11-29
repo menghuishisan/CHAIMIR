@@ -76,15 +76,6 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	return &Service{store: deps.Store, ids: deps.IDs, redis: deps.Redis, hub: deps.Hub, bus: deps.EventBus, roles: deps.Roles, logins: deps.Logins, contests: deps.Contests, experiments: deps.Experiments, audit: deps.Audit, cfg: deps.Config}, nil
 }
 
-// currentIdentity 读取通知模块要求的租户用户身份。
-func currentIdentity(ctx context.Context) (tenant.Identity, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.TenantID <= 0 || id.AccountID <= 0 || id.IsPlatform {
-		return tenant.Identity{}, apperr.ErrUnauthorized
-	}
-	return id, nil
-}
-
 // currentIdentityAllowPlatform 读取公告发布需要的租户或平台身份。
 func currentIdentityAllowPlatform(ctx context.Context) (tenant.Identity, error) {
 	id, ok := tenant.FromContext(ctx)

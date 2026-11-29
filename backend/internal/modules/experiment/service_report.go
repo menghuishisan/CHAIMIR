@@ -2,6 +2,7 @@ package experiment
 
 import (
 	"bytes"
+	"chaimir/internal/platform/tenant"
 	"context"
 	"errors"
 	"fmt"
@@ -23,7 +24,7 @@ import (
 // GetStudentReport 读取当前学生在实验实例下的报告批改结果。
 // 访问边界沿用实例成员校验,输出使用不含对象引用的学生专用投影。
 func (s *Service) GetStudentReport(ctx context.Context, instanceID int64) (StudentReportDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return StudentReportDTO{}, err
 	}
@@ -46,7 +47,7 @@ func (s *Service) GetStudentReport(ctx context.Context, instanceID int64) (Stude
 
 // SubmitReport 校验并上传实验报告,对象引用只由服务端生成后写入报告记录。
 func (s *Service) SubmitReport(ctx context.Context, instanceID int64, req ReportUploadRequest) (ReportDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ReportDTO{}, err
 	}
@@ -274,7 +275,7 @@ func validateReportObjectRef(bucket string, tenantID, instanceID, studentID int6
 
 // ListReports 查询某实验下的报告列表;status 传 0 表示不按批改状态过滤。
 func (s *Service) ListReports(ctx context.Context, experimentID int64, status int16, page, size int) ([]ReportDTO, int64, int, int, pagex.Facets, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, nil, err
 	}
@@ -312,7 +313,7 @@ func (s *Service) ListReports(ctx context.Context, experimentID int64, status in
 
 // IssueReportAccess 校验教师管理权限并签发一次性报告文件下载授权。
 func (s *Service) IssueReportAccess(ctx context.Context, reportID int64) (ReportAccessDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ReportAccessDTO{}, err
 	}
@@ -359,7 +360,7 @@ func (s *Service) IssueReportAccess(ctx context.Context, reportID int64) (Report
 
 // GradeReport 批改实验报告并重算对应实例得分。
 func (s *Service) GradeReport(ctx context.Context, reportID int64, req GradeReportRequest) (ReportDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ReportDTO{}, err
 	}

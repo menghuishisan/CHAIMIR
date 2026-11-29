@@ -2,6 +2,7 @@
 package experiment
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 
 	"chaimir/internal/contracts"
@@ -11,7 +12,7 @@ import (
 func (s *Service) GetInstanceScore(ctx context.Context, tenantID, instanceID int64) (contracts.ExperimentScoreSnapshot, error) {
 	if tenantID <= 0 {
 		var err error
-		tenantID, err = currentServiceTenant(ctx)
+		tenantID, err = tenant.RequireServiceTenant(ctx)
 		if err != nil {
 			return contracts.ExperimentScoreSnapshot{}, err
 		}
@@ -32,7 +33,7 @@ func (s *Service) Stats(ctx context.Context, query contracts.ExperimentStatsQuer
 	tenantID := query.TenantID
 	if tenantID <= 0 {
 		var err error
-		tenantID, err = currentServiceTenant(ctx)
+		tenantID, err = tenant.RequireServiceTenant(ctx)
 		if err != nil {
 			return contracts.ExperimentStats{}, err
 		}

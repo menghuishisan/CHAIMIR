@@ -6,12 +6,13 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 )
 
 // PrepareContentClone 只为已授权课程准备自包含版本，不向调用方暴露隐藏正文。
 func (s *Service) PrepareContentClone(ctx context.Context, sourceTenantID int64, refs []contracts.ContentItemRef) (plan contracts.ContentClonePlan, err error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return plan, err
 	}

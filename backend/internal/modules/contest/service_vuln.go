@@ -77,7 +77,7 @@ func (s *Service) ListPlatformVulnSources(ctx context.Context) ([]VulnSourceDTO,
 
 // UpsertVulnSource 创建或更新本租户漏洞源。
 func (s *Service) UpsertVulnSource(ctx context.Context, req VulnSourceRequest) (VulnSourceDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return VulnSourceDTO{}, err
 	}
@@ -120,7 +120,7 @@ func (s *Service) saveVulnSource(ctx context.Context, tx TxStore, item VulnSourc
 
 // ListVulnSources 查询平台预置源和本租户源。
 func (s *Service) ListVulnSources(ctx context.Context) ([]VulnSourceDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +141,7 @@ func (s *Service) ListVulnSources(ctx context.Context) ([]VulnSourceDTO, error) 
 
 // SyncVulnSource 拉取外部漏洞源并写入漏洞题草稿。
 func (s *Service) SyncVulnSource(ctx context.Context, sourceID int64) ([]VulnProblemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +198,7 @@ func (s *Service) SyncVulnSource(ctx context.Context, sourceID int64) ([]VulnPro
 
 // CreateVulnProblem 新建漏洞题草稿，不覆盖已有案例。
 func (s *Service) CreateVulnProblem(ctx context.Context, req VulnProblemRequest) (VulnProblemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return VulnProblemDTO{}, err
 	}
@@ -227,7 +227,7 @@ func (s *Service) CreateVulnProblem(ctx context.Context, req VulnProblemRequest)
 
 // GetVulnProblem 读取当前学校的完整草稿，供恢复编辑和展示验证结果。
 func (s *Service) GetVulnProblem(ctx context.Context, problemID int64) (VulnProblemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return VulnProblemDTO{}, err
 	}
@@ -244,7 +244,7 @@ func (s *Service) GetVulnProblem(ctx context.Context, problemID int64) (VulnProb
 
 // UpdateVulnProblem 只编辑调用方读过的草稿版本，写入与审计同事务提交。
 func (s *Service) UpdateVulnProblem(ctx context.Context, problemID int64, req UpdateVulnProblemRequest) (VulnProblemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return VulnProblemDTO{}, err
 	}
@@ -276,7 +276,7 @@ func (s *Service) UpdateVulnProblem(ctx context.Context, problemID int64, req Up
 
 // ListVulnProblems 查询漏洞题草稿分页列表。
 func (s *Service) ListVulnProblems(ctx context.Context, sourceID int64, status, prevalidateStatus int16, page, size int) ([]VulnProblemDTO, int64, int, int, pagex.Facets, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, page, size, nil, err
 	}
@@ -304,7 +304,7 @@ func (s *Service) ListVulnProblems(ctx context.Context, sourceID int64, status, 
 
 // SetVulnPrevalidate 运行漏洞题正反向预验证并保存结果。
 func (s *Service) SetVulnPrevalidate(ctx context.Context, problemID int64) (VulnProblemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return VulnProblemDTO{}, err
 	}
@@ -353,7 +353,7 @@ func (s *Service) SetVulnPrevalidate(ctx context.Context, problemID int64) (Vuln
 
 // FinalizeVulnProblem 把预验证通过的漏洞题固化到 M5 内容中心。
 func (s *Service) FinalizeVulnProblem(ctx context.Context, problemID int64) (VulnProblemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return VulnProblemDTO{}, err
 	}

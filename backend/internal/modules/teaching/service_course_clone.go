@@ -11,6 +11,7 @@ import (
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 )
 
@@ -28,7 +29,7 @@ type courseClone struct {
 
 // CloneCourse 克隆本人课程或已发布的共享课程为独立私有草稿。
 func (s *Service) CloneCourse(ctx context.Context, courseID int64, req CloneCourseRequest) (CourseDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CourseDTO{}, err
 	}

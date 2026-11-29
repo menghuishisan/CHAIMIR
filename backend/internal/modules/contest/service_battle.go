@@ -2,6 +2,7 @@
 package contest
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 	"errors"
 	"fmt"
@@ -26,7 +27,7 @@ import (
 
 // SubmitBattleEntry 提交对抗赛参战物并为可用对手创建待执行对局。
 func (s *Service) SubmitBattleEntry(ctx context.Context, contestID int64, req BattleEntryRequest) (BattleEntryDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return BattleEntryDTO{}, err
 	}
@@ -148,7 +149,7 @@ func (s *Service) loadBattleEntryContext(ctx context.Context, organizerTenantID,
 // ListBattleEntries 查询当前账号队伍的参战物列表。
 func (s *Service) ListBattleEntries(ctx context.Context, contestID int64, page, size int) ([]BattleEntryDTO, int64, int, int, error) {
 	page, size = pagex.Normalize(page, size)
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, page, size, err
 	}
@@ -178,7 +179,7 @@ func (s *Service) ListBattleEntries(ctx context.Context, contestID int64, page, 
 // ListBattleMatches 返回对局分页：主办学校的组织教师或校管可查整场，其他成员仅查本队。
 // 状态计数使用相同权限范围，不套用 status 筛选。
 func (s *Service) ListBattleMatches(ctx context.Context, contestID int64, status int16, page, size int) ([]BattleMatchDTO, int64, int, int, pagex.Facets, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, page, size, nil, err
 	}
@@ -227,7 +228,7 @@ func (s *Service) ListBattleMatches(ctx context.Context, contestID int64, status
 // 回放状态不复用通用对局分页,避免客户端把单页切片误当成整场历史。
 func (s *Service) GetBattleReplayWindow(ctx context.Context, contestID int64, page, size int) (BattleReplayWindowDTO, error) {
 	page, size = pagex.Normalize(page, size)
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return BattleReplayWindowDTO{}, err
 	}
@@ -281,7 +282,7 @@ func (s *Service) GetBattleReplayWindow(ctx context.Context, contestID int64, pa
 
 // IssueBattleReplayDownloadGrant 为已授权队伍成员签发回放归档的一次性取件授权。
 func (s *Service) IssueBattleReplayDownloadGrant(ctx context.Context, matchID int64) (BattleReplayDownloadGrantDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return BattleReplayDownloadGrantDTO{}, err
 	}

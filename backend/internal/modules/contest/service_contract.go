@@ -2,6 +2,7 @@
 package contest
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 
 	"chaimir/internal/contracts"
@@ -11,7 +12,7 @@ import (
 
 // AuthorizeLeaderboardSubscription 只授予当前队员指定已发布赛事的榜单订阅权。
 func (s *Service) AuthorizeLeaderboardSubscription(ctx context.Context, organizerTenantID, contestID int64) error {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return err
 	}
@@ -38,7 +39,7 @@ func (s *Service) AuthorizeLeaderboardSubscription(ctx context.Context, organize
 func (s *Service) Stats(ctx context.Context, tenantID int64) (contracts.ContestStats, error) {
 	if tenantID <= 0 {
 		var err error
-		tenantID, err = currentServiceTenant(ctx)
+		tenantID, err = tenant.RequireServiceTenant(ctx)
 		if err != nil {
 			return contracts.ContestStats{}, err
 		}
@@ -58,7 +59,7 @@ func (s *Service) Stats(ctx context.Context, tenantID int64) (contracts.ContestS
 func (s *Service) ListStudentAchievements(ctx context.Context, tenantID, studentID int64) ([]contracts.ContestAchievement, error) {
 	if tenantID <= 0 {
 		var err error
-		tenantID, err = currentServiceTenant(ctx)
+		tenantID, err = tenant.RequireServiceTenant(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -80,7 +81,7 @@ func (s *Service) ListStudentAchievements(ctx context.Context, tenantID, student
 
 // ListMyContestRecords 读取当前学生自己的竞赛战绩。
 func (s *Service) ListMyContestRecords(ctx context.Context) ([]ContestRecordDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}

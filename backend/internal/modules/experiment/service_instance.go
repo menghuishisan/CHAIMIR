@@ -2,6 +2,7 @@
 package experiment
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -22,7 +23,7 @@ import (
 
 // CreateInstance 发起实验实例并并发编排 M2 沙箱与 M4 仿真资源。
 func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req CreateInstanceRequest) (InstanceDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return InstanceDTO{}, err
 	}
@@ -226,7 +227,7 @@ func instanceCreationLockKey(tenantID, experimentID, ownerID, groupID int64) int
 
 // GetInstance 读取实验工作台,包含引擎入口和检查点状态。
 func (s *Service) GetInstance(ctx context.Context, instanceID int64) (InstanceDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return InstanceDTO{}, err
 	}
@@ -315,7 +316,7 @@ func instanceCanReconcileSandboxFailure(status int16) bool {
 
 // ListTeacherInstances 查询教师可见的活跃实验实例。
 func (s *Service) ListTeacherInstances(ctx context.Context, status int16, page, size int) ([]InstanceDTO, int64, int, int, pagex.Facets, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, page, size, nil, err
 	}
@@ -355,7 +356,7 @@ func (s *Service) ListTeacherInstances(ctx context.Context, status int16, page, 
 
 // GetProgress 返回统一 M10 进度 topic 元信息。
 func (s *Service) GetProgress(ctx context.Context, instanceID int64) (ProgressDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ProgressDTO{}, err
 	}
@@ -455,7 +456,7 @@ func (s *Service) applySavedWorkspaceArchives(ctx context.Context, exp *Experime
 
 // FinishInstance 完成实验实例,首次固化得分并在后续重试中幂等续跑资源回收。
 func (s *Service) FinishInstance(ctx context.Context, instanceID int64) (InstanceDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return InstanceDTO{}, err
 	}
@@ -567,7 +568,7 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 }
 
 func (s *Service) controlInstance(ctx context.Context, instanceID int64, next int16, beforeSave func(context.Context, *ExperimentInstance) error) (InstanceDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return InstanceDTO{}, err
 	}
@@ -601,7 +602,7 @@ func (s *Service) controlInstance(ctx context.Context, instanceID int64, next in
 
 // saveInstanceControl 拒绝过期操作；新作用域及其资源、状态必须一次提交。
 func (s *Service) saveInstanceControl(ctx context.Context, previous, pending ExperimentInstance, next int16) (ExperimentInstance, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ExperimentInstance{}, err
 	}

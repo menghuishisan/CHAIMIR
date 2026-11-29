@@ -9,12 +9,13 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 )
 
 // JudgeCheckpoint 按当前输入创建独立判题任务，并在实例锁内绑定检查点结果。
 func (s *Service) JudgeCheckpoint(ctx context.Context, instanceID int64, checkpointID string, req JudgeCheckpointRequest) (CheckpointDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CheckpointDTO{}, err
 	}

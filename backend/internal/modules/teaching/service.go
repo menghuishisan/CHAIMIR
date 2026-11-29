@@ -15,7 +15,6 @@ import (
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/storage"
-	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/transfer"
 	"chaimir/internal/platform/upload"
 	"chaimir/pkg/apperr"
@@ -137,15 +136,6 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		return nil, fmt.Errorf("teaching service 缺少课程依赖复制契约")
 	}
 	return &Service{cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, audit: deps.Audit, identity: deps.Identity, content: deps.Content, contentClone: deps.ContentClone, experimentClone: deps.ExperimentClone, sim: deps.Sim, judge: deps.Judge, bus: deps.Bus, transfers: deps.Transfers, storage: objects, files: deps.FileService, cfg: deps.Config, materialMaxBytes: deps.CourseMaterialMaxBytes, coverMaxBytes: deps.CourseCoverMaxBytes, materialScanPolicy: deps.MaterialScanPolicy}, nil
-}
-
-// currentIdentity 读取租户账号身份。
-func currentIdentity(ctx context.Context) (tenant.Identity, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.TenantID <= 0 || id.AccountID <= 0 {
-		return tenant.Identity{}, apperr.ErrUnauthorized
-	}
-	return id, nil
 }
 
 // mapCourseError 将数据库未命中归一为课程不存在。

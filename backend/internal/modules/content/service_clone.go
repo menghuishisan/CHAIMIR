@@ -9,13 +9,14 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
 )
 
 // CloneItem 克隆本租户或共享库内容为独立草稿。
 func (s *Service) CloneItem(ctx context.Context, actor auditActorSnapshot, itemID int64, req CloneItemRequest) (ItemSnapshotDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ItemSnapshotDTO{}, err
 	}

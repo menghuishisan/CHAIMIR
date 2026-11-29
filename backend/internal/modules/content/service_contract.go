@@ -11,6 +11,7 @@ import (
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/jsonx"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/question"
 )
@@ -137,7 +138,7 @@ func (s *Service) GetJudgeSpec(ctx context.Context, tenantID int64, itemCode, it
 
 // SystemImportContent 把预验证后的自包含题目固化到内容中心。
 func (s *Service) SystemImportContent(ctx context.Context, req contracts.ContentSystemImportRequest) (contracts.ContentItemSnapshot, error) {
-	tenantID, err := currentServiceTenant(ctx)
+	tenantID, err := tenant.RequireServiceTenant(ctx)
 	if err != nil {
 		return contracts.ContentItemSnapshot{}, err
 	}
@@ -198,7 +199,7 @@ func (s *Service) SystemImportContent(ctx context.Context, req contracts.Content
 
 // SystemImportContentFromHTTP 适配内部 HTTP 系统建题入口。
 func (s *Service) SystemImportContentFromHTTP(ctx context.Context, req SystemImportRequest) (ItemSnapshotDTO, error) {
-	tenantID, err := currentServiceTenant(ctx)
+	tenantID, err := tenant.RequireServiceTenant(ctx)
 	if err != nil {
 		return ItemSnapshotDTO{}, err
 	}

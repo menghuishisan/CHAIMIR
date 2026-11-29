@@ -9,6 +9,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
@@ -30,7 +31,7 @@ type GradeSourceScore struct {
 
 // ListGradeSources 只向授课教师提供本课程全部有效来源，不依赖公开列表的分页上限。
 func (s *Service) ListGradeSources(ctx context.Context, courseID int64) ([]CourseGradeSource, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}

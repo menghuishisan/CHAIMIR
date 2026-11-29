@@ -11,7 +11,6 @@ import (
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/storage"
-	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/upload"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
@@ -134,24 +133,6 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		return nil, fmt.Errorf("experiment service 缺少课程依赖复制契约")
 	}
 	return &Service{cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, cfg: deps.Config, audit: deps.Audit, roles: deps.Roles, content: deps.Content, contentClone: deps.ContentClone, sandbox: deps.Sandbox, sandboxClone: deps.SandboxClone, judge: deps.Judge, sim: deps.Sim, bus: deps.Bus, storage: deps.Storage, files: deps.FileService, reportMaxBytes: deps.ReportMaxBytes, cloneMaxBytes: deps.CloneMaxBytes, reportScanPolicy: deps.ReportScanPolicy}, nil
-}
-
-// currentIdentity 读取租户账号身份。
-func currentIdentity(ctx context.Context) (tenant.Identity, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.TenantID <= 0 || id.AccountID <= 0 {
-		return tenant.Identity{}, apperr.ErrUnauthorized
-	}
-	return id, nil
-}
-
-// currentServiceTenant 读取内部服务租户边界。
-func currentServiceTenant(ctx context.Context) (int64, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.TenantID <= 0 || !id.IsSystem {
-		return 0, apperr.ErrServiceUnauthorized
-	}
-	return id.TenantID, nil
 }
 
 // isSchoolAdmin 判断当前账号是否具备学校管理员权限,并显式保留角色服务错误链。

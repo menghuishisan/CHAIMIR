@@ -2,6 +2,7 @@
 package contest
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -38,7 +39,7 @@ func contestEnvSourceRefPrefix(year int, problemID, teamID int64) string {
 // resolveContestEnvContext 统一解析竞赛环境的队伍、题目和稳定来源引用。
 // 创建与刷新恢复必须使用同一来源规则,否则页面重开无法定位原有沙箱。
 func (s *Service) resolveContestEnvContext(ctx context.Context, contestID, problemID int64, req EnvRequest) (contestEnvContext, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return contestEnvContext{}, err
 	}
@@ -212,7 +213,7 @@ func (s *Service) GetEnv(ctx context.Context, contestID, problemID int64, req En
 
 // SubmitSolve 提交解题赛答案或当前授权沙箱,并创建 M3 判题任务。
 func (s *Service) SubmitSolve(ctx context.Context, contestID, problemID int64, req SubmitRequest) (SubmissionDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return SubmissionDTO{}, err
 	}
@@ -413,7 +414,7 @@ func (s *Service) validateSolveSubmissionContext(ctx context.Context, tx TxStore
 
 // GetSubmission 读取当前账号队伍可见的解题提交。
 func (s *Service) GetSubmission(ctx context.Context, submissionID int64) (SubmissionDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return SubmissionDTO{}, err
 	}
@@ -447,7 +448,7 @@ func (s *Service) GetSubmission(ctx context.Context, submissionID int64) (Submis
 // GetLatestSubmission 读取当前学生队伍在指定题目下的最近一次提交。
 // 竞赛结束后仍允许参赛队成员查看自己的提交历史,用于刷新与关闭重开后的状态恢复。
 func (s *Service) GetLatestSubmission(ctx context.Context, contestID, problemID int64) (SubmissionDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return SubmissionDTO{}, err
 	}
@@ -561,7 +562,7 @@ func (s *Service) recordSolveJudgement(ctx context.Context, tenantID, taskID int
 
 // ListLadder 按已发布竞赛读取权限返回榜单；封榜和归档阶段只返回对应快照。
 func (s *Service) ListLadder(ctx context.Context, contestID int64, page, size int) ([]LadderDTO, int64, int, int, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}

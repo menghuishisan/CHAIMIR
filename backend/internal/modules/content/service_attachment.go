@@ -3,6 +3,7 @@ package content
 
 import (
 	"bytes"
+	"chaimir/internal/platform/tenant"
 	"context"
 	"errors"
 	"fmt"
@@ -20,7 +21,7 @@ import (
 
 // UploadAttachment 通过统一文件服务校验并写入附件对象,正文只应保存返回的 object_ref。
 func (s *Service) UploadAttachment(ctx context.Context, actor auditActorSnapshot, req UploadAttachmentRequest) (AttachmentUploadDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return AttachmentUploadDTO{}, err
 	}
@@ -64,7 +65,7 @@ func (s *Service) UploadAttachment(ctx context.Context, actor auditActorSnapshot
 
 // IssueAttachmentDownloadGrant 在业务鉴权后为 M5 附件对象签发短时下载授权。
 func (s *Service) IssueAttachmentDownloadGrant(ctx context.Context, actor auditActorSnapshot, itemID int64, objectRef string) (AttachmentDownloadGrantDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return AttachmentDownloadGrantDTO{}, err
 	}

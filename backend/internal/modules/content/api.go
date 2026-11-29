@@ -316,7 +316,7 @@ func (a contentAPI) batchItems(c *gin.Context) {
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrContentQueryInvalid) {
 		return
 	}
-	tenantID, ok := currentServiceTenantID(c)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
@@ -492,14 +492,4 @@ func (a contentAPI) writeActor(c *gin.Context) (auditActorSnapshot, bool) {
 		return auditActorSnapshot{}, false
 	}
 	return actor, true
-}
-
-// currentServiceTenantID 读取内部服务租户边界。
-func currentServiceTenantID(c *gin.Context) (int64, bool) {
-	id, ok := tenant.FromContext(c.Request.Context())
-	if !ok || id.TenantID <= 0 || !id.IsSystem {
-		response.Fail(c, apperr.ErrServiceUnauthorized)
-		return 0, false
-	}
-	return id.TenantID, true
 }

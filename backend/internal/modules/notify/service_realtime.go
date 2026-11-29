@@ -17,7 +17,7 @@ import (
 
 // HandleSubscribe 处理交互式 WebSocket 订阅。
 func (s *Service) HandleSubscribe(ctx context.Context, conn *ws.Conn, sessionID int64) error {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return err
 	}

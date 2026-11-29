@@ -1,6 +1,7 @@
 package experiment
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -14,7 +15,7 @@ import (
 
 // AuthorizeProgressSubscription 复用实例访问边界，不向订阅者返回实例数据。
 func (s *Service) AuthorizeProgressSubscription(ctx context.Context, tenantID, instanceID int64) error {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return err
 	}

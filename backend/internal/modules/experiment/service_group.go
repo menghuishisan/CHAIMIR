@@ -2,6 +2,7 @@
 package experiment
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 	"errors"
 	"strings"
@@ -13,7 +14,7 @@ import (
 
 // CreateGroup 创建实验协作小组。
 func (s *Service) CreateGroup(ctx context.Context, experimentID int64, req CreateGroupRequest) (GroupDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return GroupDTO{}, err
 	}
@@ -51,7 +52,7 @@ func (s *Service) CreateGroup(ctx context.Context, experimentID int64, req Creat
 
 // UpsertGroupMember 添加或调整协作小组成员角色。
 func (s *Service) UpsertGroupMember(ctx context.Context, groupID int64, req UpsertGroupMemberRequest) (GroupDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return GroupDTO{}, err
 	}
@@ -133,7 +134,7 @@ func (s *Service) ensureStudentAccount(ctx context.Context, accountID int64) err
 
 // RemoveGroupMember 在小组行锁下原子更新成员、资源授权与审计。
 func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int64) (GroupDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return GroupDTO{}, err
 	}
@@ -218,7 +219,7 @@ func (s *Service) syncActiveInstanceAuthorizations(ctx context.Context, inst Exp
 // 与 GetGroup 的差别:这里不附带共享实例(编组时实例尚不存在),
 // 且门槛是「能管理该实验」而不是「是本组成员」。
 func (s *Service) ListGroups(ctx context.Context, experimentID int64) ([]GroupDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +279,7 @@ func (s *Service) groupMemberProfiles(ctx context.Context, tenantID int64, group
 
 // GetGroup 读取协作小组成员和角色。
 func (s *Service) GetGroup(ctx context.Context, groupID int64) (GroupDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return GroupDTO{}, err
 	}

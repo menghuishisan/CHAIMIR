@@ -2,6 +2,7 @@ package teaching
 
 import (
 	"bytes"
+	"chaimir/internal/platform/tenant"
 	"context"
 	"errors"
 	"fmt"
@@ -22,7 +23,7 @@ import (
 
 // UploadLessonMaterial 上传材料并只在 lesson.content_ref 中保存对象引用。
 func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req LessonMaterialUploadRequest) (LessonDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return LessonDTO{}, err
 	}
@@ -145,7 +146,7 @@ func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req 
 
 // IssueLessonMaterialAccess 校验课程可读权限并签发视频流式或附件一次性授权。
 func (s *Service) IssueLessonMaterialAccess(ctx context.Context, lessonID int64) (LessonMaterialAccessDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return LessonMaterialAccessDTO{}, err
 	}

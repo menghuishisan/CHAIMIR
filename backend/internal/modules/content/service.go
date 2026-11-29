@@ -13,7 +13,6 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
-	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/upload"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
@@ -85,24 +84,6 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		return nil, fmt.Errorf("content service 缺少附件大小配置")
 	}
 	return &Service{cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, audit: deps.Audit, storage: deps.Storage, codeBucket: deps.Storage.BucketCode(), files: deps.FileService, contentAttachmentMaxBytes: deps.ContentAttachmentMaxBytes, attachmentScanPolicy: deps.AttachmentScanPolicy}, nil
-}
-
-// currentIdentity 读取租户账号身份。
-func currentIdentity(ctx context.Context) (tenant.Identity, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.TenantID <= 0 || id.AccountID <= 0 {
-		return tenant.Identity{}, apperr.ErrUnauthorized
-	}
-	return id, nil
-}
-
-// currentServiceTenant 读取内部服务租户边界。
-func currentServiceTenant(ctx context.Context) (int64, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.TenantID <= 0 || !id.IsSystem {
-		return 0, apperr.ErrServiceUnauthorized
-	}
-	return id.TenantID, nil
 }
 
 func (s *Service) prepareContentBody(body map[string]any, tenantID int64) (map[string]any, error) {

@@ -7,12 +7,13 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 )
 
 // ListPapers 查询试卷分页。
 func (s *Service) ListPapers(ctx context.Context, page, size int) ([]PaperDTO, int64, int, int, map[string]map[string]int64, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, nil, err
 	}
@@ -40,7 +41,7 @@ func (s *Service) ListPapers(ctx context.Context, page, size int) ([]PaperDTO, i
 
 // CreatePaper 创建手动或随机试卷。
 func (s *Service) CreatePaper(ctx context.Context, actor auditActorSnapshot, req CreatePaperRequest) (PaperDetailDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return PaperDetailDTO{}, err
 	}
@@ -79,7 +80,7 @@ func (s *Service) CreatePaper(ctx context.Context, actor auditActorSnapshot, req
 
 // GetPaperDetail 查询试卷详情并展开题面。
 func (s *Service) GetPaperDetail(ctx context.Context, paperID int64) (PaperDetailDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return PaperDetailDTO{}, err
 	}
@@ -103,7 +104,7 @@ func (s *Service) GetPaperDetail(ctx context.Context, paperID int64) (PaperDetai
 
 // RegeneratePaper 按原随机条件重新抽题。
 func (s *Service) RegeneratePaper(ctx context.Context, actor auditActorSnapshot, paperID int64) (PaperDetailDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return PaperDetailDTO{}, err
 	}

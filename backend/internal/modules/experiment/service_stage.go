@@ -2,6 +2,7 @@
 package experiment
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 	"errors"
 	"reflect"
@@ -26,7 +27,7 @@ const (
 
 // ActivateStage 显式激活已满足条件的阶段,阶段资源只允许从该写接口创建。
 func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo int32) (InstanceDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return InstanceDTO{}, err
 	}

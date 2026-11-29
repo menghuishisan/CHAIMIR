@@ -289,7 +289,7 @@ func (a sandboxAPI) createSandbox(c *gin.Context) {
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxCreateRequestInvalid) {
 		return
 	}
-	tenantID, ok := currentServiceTenantID(c)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
@@ -306,7 +306,7 @@ func (a sandboxAPI) getSandbox(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -323,7 +323,7 @@ func (a sandboxAPI) pauseSandbox(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tenantID, ok := currentServiceTenantID(c)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
@@ -339,7 +339,7 @@ func (a sandboxAPI) resumeSandbox(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tenantID, ok := currentServiceTenantID(c)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
@@ -355,7 +355,7 @@ func (a sandboxAPI) destroySandbox(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tenantID, ok := currentServiceTenantID(c)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
@@ -371,7 +371,7 @@ func (a sandboxAPI) recycleByScopeRef(c *gin.Context) {
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxRecycleRequestInvalid) {
 		return
 	}
-	tenantID, ok := currentServiceTenantID(c)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
@@ -387,7 +387,7 @@ func (a sandboxAPI) getFiles(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -405,7 +405,7 @@ func (a sandboxAPI) writeFile(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -427,7 +427,7 @@ func (a sandboxAPI) saveFiles(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -441,7 +441,7 @@ func (a sandboxAPI) progress(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -472,7 +472,7 @@ func (a sandboxAPI) terminal(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -503,7 +503,7 @@ func (a sandboxAPI) toolProxy(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -547,7 +547,7 @@ func (a sandboxAPI) runCommandTool(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -686,25 +686,6 @@ func quotaScopeTenantID(c *gin.Context) (int64, bool) {
 	return httpx.QueryID(c, "tenant_id", true)
 }
 
-// currentTenantIdentity 从服务端鉴权上下文读取租户身份。
-func currentTenantIdentity(c *gin.Context) (tenant.Identity, bool) {
-	id, ok := tenant.FromContext(c.Request.Context())
-	if !ok || id.TenantID <= 0 || id.AccountID <= 0 {
-		response.Fail(c, apperr.ErrUnauthorized)
-		return tenant.Identity{}, false
-	}
-	return id, true
-}
-
-// serviceTenantID 从内部服务签名上下文读取租户边界。
-func serviceTenantID(c *gin.Context) int64 {
-	id, ok := tenant.FromContext(c.Request.Context())
-	if !ok || id.TenantID <= 0 || !id.IsSystem {
-		return 0
-	}
-	return id.TenantID
-}
-
 type chainRequestIdentity struct {
 	TenantID  int64
 	AccountID int64
@@ -731,16 +712,6 @@ func currentChainIdentity(c *gin.Context) (chainRequestIdentity, bool) {
 		return chainRequestIdentity{}, false
 	}
 	return chainRequestIdentity{TenantID: id.TenantID, AccountID: id.AccountID}, true
-}
-
-// currentServiceTenantID 读取内部服务租户边界,缺失时立即返回统一鉴权错误。
-func currentServiceTenantID(c *gin.Context) (int64, bool) {
-	tenantID := serviceTenantID(c)
-	if tenantID <= 0 {
-		response.Fail(c, apperr.ErrServiceUnauthorized)
-		return 0, false
-	}
-	return tenantID, true
 }
 
 // serviceSourceRef 读取服务签名已校验来源,防止调用方伪造请求体来源。

@@ -9,6 +9,7 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
@@ -20,7 +21,7 @@ const inviteCodeLength = 10
 // ListCourses 查询教师或学生课程列表,并补上卡片要显示的事实:
 // 授课教师姓名、选课人数(教师视角)、本人学习进度(学生视角),都按当前页一次聚合。
 func (s *Service) ListCourses(ctx context.Context, filter CourseListFilter) ([]CourseDTO, int64, int, int, pagex.Facets, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, nil, err
 	}
@@ -73,7 +74,7 @@ func (s *Service) ListCourses(ctx context.Context, filter CourseListFilter) ([]C
 
 // ListSharedCourses用当前租户的共享SELECT权限发现课程，不开放来源课程业务详情。
 func (s *Service) ListSharedCourses(ctx context.Context, filter CourseListFilter) ([]SharedCourseDTO, int64, int, int, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -117,7 +118,7 @@ func sharedCourseDTOs(courses []Course, chapters map[int64]int64) []SharedCourse
 
 // CreateCourse 创建课程草稿。
 func (s *Service) CreateCourse(ctx context.Context, req CourseRequest) (CourseDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CourseDTO{}, err
 	}
@@ -166,7 +167,7 @@ func (s *Service) CreateCourse(ctx context.Context, req CourseRequest) (CourseDT
 
 // UpdateCourse 更新课程基础信息。
 func (s *Service) UpdateCourse(ctx context.Context, courseID int64, req CourseRequest) (CourseDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CourseDTO{}, err
 	}
@@ -268,7 +269,7 @@ func (s *Service) UnshareCourse(ctx context.Context, courseID int64) (CourseDTO,
 
 // setCourseVisibility 统一共享状态变更的租户、负责人、发布门禁和审计。
 func (s *Service) setCourseVisibility(ctx context.Context, courseID int64, visibility int16, action string) (CourseDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CourseDTO{}, err
 	}
@@ -301,7 +302,7 @@ func (s *Service) setCourseVisibility(ctx context.Context, courseID int64, visib
 
 // RefreshInviteCode 刷新课程邀请码。
 func (s *Service) RefreshInviteCode(ctx context.Context, courseID int64) (CourseDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CourseDTO{}, err
 	}
@@ -332,7 +333,7 @@ func (s *Service) RefreshInviteCode(ctx context.Context, courseID int64) (Course
 
 // setCourseStatus 校验负责人后更新课程状态。
 func (s *Service) setCourseStatus(ctx context.Context, courseID int64, status int16, action string) (CourseDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CourseDTO{}, err
 	}

@@ -129,6 +129,26 @@ func (m *Manager) AuthenticateAccess(c *gin.Context, requiredModules ...string) 
 	return true
 }
 
+// CurrentTenantIdentity 读取已由认证中间件注入的租户账号身份。
+func CurrentTenantIdentity(c *gin.Context) (tenant.Identity, bool) {
+	id, err := tenant.RequireTenantAccount(c.Request.Context())
+	if err != nil {
+		response.Fail(c, err)
+		return tenant.Identity{}, false
+	}
+	return id, true
+}
+
+// CurrentServiceTenantID 读取已由服务签名中间件注入的租户边界。
+func CurrentServiceTenantID(c *gin.Context) (int64, bool) {
+	tenantID, err := tenant.RequireServiceTenant(c.Request.Context())
+	if err != nil {
+		response.Fail(c, err)
+		return 0, false
+	}
+	return tenantID, true
+}
+
 // WebSocketMiddleware 校验短时 WebSocket 票据并注入租户身份上下文。
 func (m *Manager) WebSocketMiddleware(requiredModules ...string) gin.HandlerFunc {
 	return func(c *gin.Context) {

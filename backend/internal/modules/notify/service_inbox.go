@@ -10,6 +10,7 @@ import (
 
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
@@ -17,7 +18,7 @@ import (
 
 // Inbox 查询当前用户站内信。
 func (s *Service) Inbox(ctx context.Context, isRead *bool, typ string, page, size int) ([]NotificationDTO, int64, pagex.Facets, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -43,7 +44,7 @@ func (s *Service) Inbox(ctx context.Context, isRead *bool, typ string, page, siz
 
 // Unread 查询当前用户未读数。
 func (s *Service) Unread(ctx context.Context) (UnreadDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return UnreadDTO{}, err
 	}
@@ -56,7 +57,7 @@ func (s *Service) Unread(ctx context.Context) (UnreadDTO, error) {
 
 // MarkRead 标记单条站内信已读。
 func (s *Service) MarkRead(ctx context.Context, notificationID int64) (NotificationDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return NotificationDTO{}, err
 	}
@@ -77,7 +78,7 @@ func (s *Service) MarkRead(ctx context.Context, notificationID int64) (Notificat
 
 // MarkAllRead 标记当前用户全部站内信已读。
 func (s *Service) MarkAllRead(ctx context.Context) error {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return err
 	}
@@ -94,7 +95,7 @@ func (s *Service) MarkAllRead(ctx context.Context) error {
 
 // DeleteNotification 删除当前用户站内信。
 func (s *Service) DeleteNotification(ctx context.Context, notificationID int64) (NotificationDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return NotificationDTO{}, err
 	}
@@ -115,7 +116,7 @@ func (s *Service) DeleteNotification(ctx context.Context, notificationID int64) 
 
 // ListPreferences 查询当前用户通知偏好。
 func (s *Service) ListPreferences(ctx context.Context) ([]PreferenceDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +131,7 @@ func (s *Service) ListPreferences(ctx context.Context) ([]PreferenceDTO, error) 
 
 // UpsertPreference 设置当前用户通知偏好。
 func (s *Service) UpsertPreference(ctx context.Context, req PreferenceRequest) (PreferenceDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantUser(ctx)
 	if err != nil {
 		return PreferenceDTO{}, err
 	}

@@ -12,6 +12,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
 	"chaimir/pkg/apperr"
@@ -26,7 +27,7 @@ var coverCanonicalNames = map[string]string{
 
 // UploadCourseCover 校验封面并写入上传教师的暂存位,只返回对象引用,不改课程记录。
 func (s *Service) UploadCourseCover(ctx context.Context, req CourseCoverUploadRequest) (CourseCoverUploadDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CourseCoverUploadDTO{}, err
 	}
@@ -73,7 +74,7 @@ func (s *Service) UploadCourseCover(ctx context.Context, req CourseCoverUploadRe
 // IssueCourseCoverAccess 校验课程可读权限并签发可重复读取的图片流授权。
 // 页面展示不写审计；上传和课程变更才是需要追溯的操作。
 func (s *Service) IssueCourseCoverAccess(ctx context.Context, courseID int64) (CourseCoverAccessDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CourseCoverAccessDTO{}, err
 	}

@@ -7,12 +7,13 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 )
 
 // CreateChapter 创建课程章节。
 func (s *Service) CreateChapter(ctx context.Context, courseID int64, req ChapterRequest) (ChapterDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ChapterDTO{}, err
 	}
@@ -39,7 +40,7 @@ func (s *Service) CreateChapter(ctx context.Context, courseID int64, req Chapter
 
 // UpdateChapter 更新章节。
 func (s *Service) UpdateChapter(ctx context.Context, courseID, chapterID int64, req ChapterRequest) (ChapterDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ChapterDTO{}, err
 	}
@@ -74,7 +75,7 @@ func (s *Service) UpdateChapter(ctx context.Context, courseID, chapterID int64, 
 
 // DeleteChapter 删除章节。
 func (s *Service) DeleteChapter(ctx context.Context, courseID, chapterID int64) error {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return err
 	}
@@ -100,7 +101,7 @@ func (s *Service) DeleteChapter(ctx context.Context, courseID, chapterID int64) 
 
 // CreateLesson 创建课时。
 func (s *Service) CreateLesson(ctx context.Context, chapterID int64, req LessonRequest) (LessonDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return LessonDTO{}, err
 	}
@@ -131,7 +132,7 @@ func (s *Service) CreateLesson(ctx context.Context, chapterID int64, req LessonR
 
 // GetLessonForUser 读取课时内容。
 func (s *Service) GetLessonForUser(ctx context.Context, lessonID int64) (LessonDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return LessonDTO{}, err
 	}
@@ -155,7 +156,7 @@ func (s *Service) GetLessonForUser(ctx context.Context, lessonID int64) (LessonD
 
 // UpdateLesson 更新课时。
 func (s *Service) UpdateLesson(ctx context.Context, chapterID, lessonID int64, req LessonRequest) (LessonDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return LessonDTO{}, err
 	}
@@ -199,7 +200,7 @@ func (s *Service) UpdateLesson(ctx context.Context, chapterID, lessonID int64, r
 
 // DeleteLesson 删除课时。
 func (s *Service) DeleteLesson(ctx context.Context, chapterID, lessonID int64) error {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return err
 	}
@@ -229,7 +230,7 @@ func (s *Service) DeleteLesson(ctx context.Context, chapterID, lessonID int64) e
 
 // JoinCourseByInvite 学生通过邀请码加入课程。
 func (s *Service) JoinCourseByInvite(ctx context.Context, req JoinCourseRequest) (MemberDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return MemberDTO{}, err
 	}
@@ -265,7 +266,7 @@ func (s *Service) JoinCourseByInvite(ctx context.Context, req JoinCourseRequest)
 // 班级到学生的解析走 M1 契约(教师可读组织,但账号目录是学校管理员能力),
 // M6 不查 identity 的表、也不接受客户端回传的学生编号数组。
 func (s *Service) AddCourseMembers(ctx context.Context, courseID int64, req BatchMembersRequest) ([]MemberDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +321,7 @@ func (s *Service) AddCourseMembers(ctx context.Context, courseID int64, req Batc
 
 // ListCourseMembers 查询课程成员。
 func (s *Service) ListCourseMembers(ctx context.Context, courseID int64, page, size int) ([]MemberDTO, int64, int, int, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -369,7 +370,7 @@ func (s *Service) memberProfiles(ctx context.Context, tenantID int64, members []
 
 // RemoveCourseMember 移除课程成员。
 func (s *Service) RemoveCourseMember(ctx context.Context, courseID, studentID int64) error {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return err
 	}
@@ -390,7 +391,7 @@ func (s *Service) RemoveCourseMember(ctx context.Context, courseID, studentID in
 
 // GetCourseOutline 读取课程目录与本人进度。
 func (s *Service) GetCourseOutline(ctx context.Context, courseID int64) (OutlineDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return OutlineDTO{}, err
 	}

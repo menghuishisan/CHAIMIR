@@ -2,6 +2,7 @@
 package contest
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -92,7 +93,7 @@ type contestSandboxAccess struct {
 
 // resolveContestSandboxAccess 以当前登录学生身份读取唯一 grant，并在每次操作前重新校验撤销、到期和能力。
 func (s *Service) resolveContestSandboxAccess(ctx context.Context, sandboxID int64, requiredCapability string) (contestSandboxAccess, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return contestSandboxAccess{}, err
 	}

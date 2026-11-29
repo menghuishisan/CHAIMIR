@@ -14,6 +14,7 @@ import (
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
@@ -23,7 +24,7 @@ import (
 
 // CreateAssignment 创建作业草稿并锁定 M5 题目版本。
 func (s *Service) CreateAssignment(ctx context.Context, courseID int64, req AssignmentRequest) (AssignmentDetailDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return AssignmentDetailDTO{}, err
 	}
@@ -72,7 +73,7 @@ func (s *Service) CreateAssignment(ctx context.Context, courseID int64, req Assi
 
 // UpdateAssignment 更新草稿作业。
 func (s *Service) UpdateAssignment(ctx context.Context, assignmentID int64, req AssignmentRequest) (AssignmentDetailDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return AssignmentDetailDTO{}, err
 	}
@@ -124,7 +125,7 @@ func (s *Service) UpdateAssignment(ctx context.Context, assignmentID int64, req 
 
 // PublishAssignment 发布作业。
 func (s *Service) PublishAssignment(ctx context.Context, assignmentID int64) (AssignmentDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return AssignmentDTO{}, err
 	}
@@ -178,7 +179,7 @@ func (s *Service) PublishAssignment(ctx context.Context, assignmentID int64) (As
 // 而课程大纲只含章节课时。授课教师看到含草稿的全量,课程成员只看到已发布作业。
 func (s *Service) ListCourseAssignments(ctx context.Context, courseID int64, page, size int) ([]AssignmentDTO, int64, int, int, error) {
 	page, size = pagex.Normalize(page, size)
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, page, size, err
 	}
@@ -214,7 +215,7 @@ func (s *Service) ListCourseAssignments(ctx context.Context, courseID int64, pag
 
 // GetAssignmentForStudent 读取作业详情并从 M5 展开题面。
 func (s *Service) GetAssignmentForStudent(ctx context.Context, assignmentID int64) (AssignmentDetailDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return AssignmentDetailDTO{}, err
 	}
@@ -259,7 +260,7 @@ func (s *Service) GetAssignmentForStudent(ctx context.Context, assignmentID int6
 
 // SaveDraft 保存服务端权威作答草稿。
 func (s *Service) SaveDraft(ctx context.Context, assignmentID int64, req DraftRequest) (DraftSaveDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return DraftSaveDTO{}, err
 	}
@@ -300,7 +301,7 @@ func (s *Service) SaveDraft(ctx context.Context, assignmentID int64, req DraftRe
 
 // GetDraft 读取服务端权威作答草稿,不存在时显式返回 exists=false。
 func (s *Service) GetDraft(ctx context.Context, assignmentID int64) (DraftDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return DraftDTO{}, err
 	}
@@ -341,7 +342,7 @@ func ensureAssignmentPublishedForStudent(assignment Assignment) error {
 
 // SubmitAssignment 创建正式提交并写入自动判题 outbox。
 func (s *Service) SubmitAssignment(ctx context.Context, assignmentID int64, req SubmitAssignmentRequest) (SubmissionDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return SubmissionDTO{}, err
 	}
@@ -437,7 +438,7 @@ func (s *Service) SubmitAssignment(ctx context.Context, assignmentID int64, req 
 
 // GradeSubmission 教师批改作业中的简答题。
 func (s *Service) GradeSubmission(ctx context.Context, submissionID int64, req GradeSubmissionRequest) (SubmissionDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return SubmissionDTO{}, err
 	}
@@ -497,7 +498,7 @@ func (s *Service) GradeSubmission(ctx context.Context, submissionID int64, req G
 // (自读视角，刷新和历史页直接读取列表中的反馈)。
 // 学生编号取自服务端会话,不接受客户端传参;status 传 0 表示不按批改状态过滤。
 func (s *Service) ListSubmissions(ctx context.Context, assignmentID int64, status, isLate int16, page, size int) ([]SubmissionDTO, int64, int, int, pagex.Facets, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, nil, err
 	}
@@ -549,7 +550,7 @@ func (s *Service) ListSubmissions(ctx context.Context, assignmentID int64, statu
 
 // GetSubmissionForUser 读取提交反馈。
 func (s *Service) GetSubmissionForUser(ctx context.Context, submissionID int64) (SubmissionDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return SubmissionDTO{}, err
 	}

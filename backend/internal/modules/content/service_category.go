@@ -2,6 +2,7 @@
 package content
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 
 	"chaimir/pkg/apperr"
@@ -9,7 +10,7 @@ import (
 
 // ListCategories 查询当前租户分类树。
 func (s *Service) ListCategories(ctx context.Context) ([]CategoryDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +41,7 @@ func (s *Service) UpdateCategory(ctx context.Context, actor auditActorSnapshot, 
 
 // DeleteCategory 软删分类。
 func (s *Service) DeleteCategory(ctx context.Context, actor auditActorSnapshot, categoryID int64) error {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return err
 	}
@@ -61,7 +62,7 @@ func (s *Service) DeleteCategory(ctx context.Context, actor auditActorSnapshot, 
 
 // saveCategory 创建或更新分类。
 func (s *Service) saveCategory(ctx context.Context, actor auditActorSnapshot, categoryID int64, req CategoryRequest, create bool) (CategoryDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CategoryDTO{}, err
 	}

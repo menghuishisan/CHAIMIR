@@ -2,6 +2,7 @@
 package contest
 
 import (
+	"chaimir/internal/platform/tenant"
 	"context"
 	"errors"
 	"fmt"
@@ -22,7 +23,7 @@ import (
 
 // ListContests 查询当前租户竞赛列表。
 func (s *Service) ListContests(ctx context.Context, status int16, keyword string, page, size int) ([]ContestDTO, int64, int, int, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -46,7 +47,7 @@ func (s *Service) ListContests(ctx context.Context, status int16, keyword string
 
 // GetContestForTeacher 读取教师可管理的单个竞赛定义,包含草稿态配置。
 func (s *Service) GetContestForTeacher(ctx context.Context, contestID int64) (ContestDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ContestDTO{}, err
 	}
@@ -65,7 +66,7 @@ func (s *Service) GetContestForTeacher(ctx context.Context, contestID int64) (Co
 
 // ListStudentContests 返回本校及当前学生已入队的跨校正式赛事，status 为 0 时不过滤状态。
 func (s *Service) ListStudentContests(ctx context.Context, status int16, keyword string, page, size int) ([]ContestDTO, int64, int, int, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -89,7 +90,7 @@ func (s *Service) ListStudentContests(ctx context.Context, status int16, keyword
 
 // GetStudentContest 读取本校或当前成员获准访问的跨校正式赛事，不依赖列表访问记录。
 func (s *Service) GetStudentContest(ctx context.Context, contestID int64) (ContestDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ContestDTO{}, err
 	}
@@ -118,7 +119,7 @@ func (s *Service) GetStudentContest(ctx context.Context, contestID int64) (Conte
 
 // CreateContest 创建竞赛草稿并持久化完整赛程配置。
 func (s *Service) CreateContest(ctx context.Context, req ContestRequest) (ContestDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ContestDTO{}, err
 	}
@@ -142,7 +143,7 @@ func (s *Service) CreateContest(ctx context.Context, req ContestRequest) (Contes
 
 // UpdateContest 更新草稿或报名中的竞赛定义;赛制与参赛形式只在草稿态可改。
 func (s *Service) UpdateContest(ctx context.Context, contestID int64, req ContestRequest) (ContestDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ContestDTO{}, err
 	}
@@ -193,7 +194,7 @@ func contestStructureEditable(current Contest, req ContestRequest) error {
 
 // AddProblem 添加或更新竞赛题目引用,并校验 M5 题面可读取。
 func (s *Service) AddProblem(ctx context.Context, contestID int64, req ProblemRequest) (ProblemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ProblemDTO{}, err
 	}
@@ -267,7 +268,7 @@ func (s *Service) AddProblem(ctx context.Context, contestID int64, req ProblemRe
 
 // ListProblems 展开竞赛题目列表,并按题面视角补充 M5 内容摘要。
 func (s *Service) ListProblems(ctx context.Context, contestID int64) ([]ProblemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +306,7 @@ func (s *Service) ListProblems(ctx context.Context, contestID int64) ([]ProblemD
 // GetProblemForStudent 读取已报名队伍成员可见的完整安全题面。
 // 题目列表只返回摘要;完整题面必须经过队伍成员校验,并再次剥离执行期字段。
 func (s *Service) GetProblemForStudent(ctx context.Context, contestID, problemID int64) (ProblemDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ProblemDTO{}, err
 	}
@@ -411,7 +412,7 @@ func (s *Service) FreezeContest(ctx context.Context, contestID int64) (ContestDT
 
 // ArchiveContest 生成最终榜单快照,归档竞赛并回收竞赛关联沙箱资源。
 func (s *Service) ArchiveContest(ctx context.Context, contestID int64) (ResultSnapshotDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ResultSnapshotDTO{}, err
 	}
@@ -713,7 +714,7 @@ func (s *Service) recycleContestSandboxes(ctx context.Context, tenantID, contest
 
 // GetSnapshot 按赛事管理范围读取最终榜单快照。
 func (s *Service) GetSnapshot(ctx context.Context, contestID int64) (ResultSnapshotDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ResultSnapshotDTO{}, err
 	}
@@ -741,7 +742,7 @@ func (s *Service) GetSnapshot(ctx context.Context, contestID int64) (ResultSnaps
 
 // transitionContest 封装竞赛状态流转、内容引用登记和审计。
 func (s *Service) transitionContest(ctx context.Context, contestID int64, next int16, action string, requireProblems bool) (ContestDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ContestDTO{}, err
 	}

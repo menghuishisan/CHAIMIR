@@ -129,24 +129,6 @@ type replayObjectStore interface {
 	Delete(context.Context, string, string) error
 }
 
-// currentIdentity 读取租户账号身份。
-func currentIdentity(ctx context.Context) (tenant.Identity, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.TenantID <= 0 || id.AccountID <= 0 {
-		return tenant.Identity{}, apperr.ErrUnauthorized
-	}
-	return id, nil
-}
-
-// currentServiceTenant 读取内部服务租户边界。
-func currentServiceTenant(ctx context.Context) (int64, error) {
-	id, ok := tenant.FromContext(ctx)
-	if !ok || id.TenantID <= 0 || !id.IsSystem {
-		return 0, apperr.ErrServiceUnauthorized
-	}
-	return id.TenantID, nil
-}
-
 // resolvePublishedContestTenant 解析已发布竞赛的组织租户,供受控跨校入口使用。
 // 解析结果只用于后续 M8 租户事务,不会改变当前请求身份或把组织租户写入用户会话。
 func (s *Service) resolvePublishedContestTenant(ctx context.Context, contestID int64) (int64, error) {

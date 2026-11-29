@@ -15,6 +15,7 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/tenant"
 
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
@@ -29,7 +30,7 @@ import (
 
 // ReportProgress 上报课时学习进度。
 func (s *Service) ReportProgress(ctx context.Context, lessonID int64, req ProgressRequest) (ProgressDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ProgressDTO{}, err
 	}
@@ -60,7 +61,7 @@ func (s *Service) ReportProgress(ctx context.Context, lessonID int64, req Progre
 
 // CourseProgressStats 统计课程进度。
 func (s *Service) CourseProgressStats(ctx context.Context, courseID int64) (ProgressStatsDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ProgressStatsDTO{}, err
 	}
@@ -103,7 +104,7 @@ func (s *Service) CourseProgressStats(ctx context.Context, courseID int64) (Prog
 
 // MyProgress 查询本人课程进度概览。
 func (s *Service) MyProgress(ctx context.Context, courseID int64) ([]ProgressDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +128,7 @@ func (s *Service) MyProgress(ctx context.Context, courseID int64) ([]ProgressDTO
 
 // CreatePost 创建讨论帖或回复。
 func (s *Service) CreatePost(ctx context.Context, courseID int64, req PostRequest) (PostDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return PostDTO{}, err
 	}
@@ -163,7 +164,7 @@ func (s *Service) CreatePost(ctx context.Context, courseID int64, req PostReques
 
 // ListPosts 查询课程讨论。
 func (s *Service) ListPosts(ctx context.Context, courseID int64, page, size int) ([]PostDTO, int64, int, int, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
@@ -189,7 +190,7 @@ func (s *Service) ListPosts(ctx context.Context, courseID int64, page, size int)
 
 // LikePost 点赞讨论。
 func (s *Service) LikePost(ctx context.Context, postID int64) (PostDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return PostDTO{}, err
 	}
@@ -217,7 +218,7 @@ func (s *Service) PinPost(ctx context.Context, postID int64, pinned bool) (PostD
 
 // DeletePost 删除讨论。
 func (s *Service) DeletePost(ctx context.Context, postID int64) error {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return err
 	}
@@ -240,7 +241,7 @@ func (s *Service) DeletePost(ctx context.Context, postID int64) error {
 
 // teacherPinPost 校验教师后置顶讨论。
 func (s *Service) teacherPinPost(ctx context.Context, postID int64, pinned bool) (PostDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return PostDTO{}, err
 	}
@@ -267,7 +268,7 @@ func (s *Service) teacherPinPost(ctx context.Context, postID int64, pinned bool)
 
 // CreateAnnouncement 创建课程公告。
 func (s *Service) CreateAnnouncement(ctx context.Context, courseID int64, req AnnouncementRequest) (AnnouncementDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return AnnouncementDTO{}, err
 	}
@@ -295,7 +296,7 @@ func (s *Service) CreateAnnouncement(ctx context.Context, courseID int64, req An
 // ListAnnouncements 查询课程公告。
 func (s *Service) ListAnnouncements(ctx context.Context, courseID int64, page, size int) ([]AnnouncementDTO, int64, int, int, error) {
 	page, size = pagex.Normalize(page, size)
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, page, size, err
 	}
@@ -320,7 +321,7 @@ func (s *Service) ListAnnouncements(ctx context.Context, courseID int64, page, s
 
 // PinAnnouncement 设置公告置顶。
 func (s *Service) PinAnnouncement(ctx context.Context, announcementID int64, pinned bool) (AnnouncementDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return AnnouncementDTO{}, err
 	}
@@ -358,7 +359,7 @@ func ensureCourseReviewAccess(ctx context.Context, tx TxStore, tenantID, courseI
 
 // GetMyCourseReview读取当前成员本人已保存的评价,未评价返回明确空值。
 func (s *Service) GetMyCourseReview(ctx context.Context, courseID int64) (MyCourseReviewDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return MyCourseReviewDTO{}, err
 	}
@@ -385,7 +386,7 @@ func (s *Service) GetMyCourseReview(ctx context.Context, courseID int64) (MyCour
 
 // ReviewCourse 创建或更新课程评价。
 func (s *Service) ReviewCourse(ctx context.Context, courseID int64, req ReviewRequest) (ReviewDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ReviewDTO{}, err
 	}
@@ -408,7 +409,7 @@ func (s *Service) ReviewCourse(ctx context.Context, courseID int64, req ReviewRe
 
 // SetGradeWeights 覆盖课程成绩权重。
 func (s *Service) SetGradeWeights(ctx context.Context, courseID int64, req GradeWeightRequest) ([]GradeWeightDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -477,7 +478,7 @@ func validateCourseGradeWeights(ctx context.Context, tx TxStore, tenantID, cours
 
 // ListGradeWeights 查询课程成绩权重。
 func (s *Service) ListGradeWeights(ctx context.Context, courseID int64) ([]GradeWeightDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -501,7 +502,7 @@ func (s *Service) ListGradeWeights(ctx context.Context, courseID int64) ([]Grade
 
 // ComputeCourseGrades 按权重计算全班单课程成绩。
 func (s *Service) ComputeCourseGrades(ctx context.Context, courseID int64) ([]GradeDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -587,7 +588,7 @@ func (s *Service) ComputeCourseGrades(ctx context.Context, courseID int64) ([]Gr
 // ListGrades 查询课程成绩。
 func (s *Service) ListGrades(ctx context.Context, courseID int64, page, size int) ([]GradeDTO, int64, int, int, error) {
 	page, size = pagex.Normalize(page, size)
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, page, size, err
 	}
@@ -619,7 +620,7 @@ func (s *Service) ListGrades(ctx context.Context, courseID int64, page, size int
 
 // OverrideGrade 手动调整单课程成绩。
 func (s *Service) OverrideGrade(ctx context.Context, courseID, studentID int64, req OverrideGradeRequest) (GradeDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return GradeDTO{}, err
 	}
@@ -661,7 +662,7 @@ const gradeExportSubject = "teaching.course_grade_export"
 
 // ExportGrades 创建可重放的课程成绩导出任务，产物由 M6 worker 异步生成。
 func (s *Service) ExportGrades(ctx context.Context, courseID int64) (transfer.TaskDTO, error) {
-	id, err := currentIdentity(ctx)
+	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return transfer.TaskDTO{}, err
 	}

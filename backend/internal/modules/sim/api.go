@@ -111,7 +111,7 @@ func (a simAPI) listPackages(c *gin.Context) {
 	}
 	var authorID int64
 	if mine {
-		current, ok := currentTenantIdentity(c)
+		current, ok := auth.CurrentTenantIdentity(c)
 		if !ok {
 			return
 		}
@@ -127,7 +127,7 @@ func (a simAPI) listPackageVersions(c *gin.Context) {
 }
 
 func (a simAPI) submitPackage(c *gin.Context) {
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -140,7 +140,7 @@ func (a simAPI) submitPackage(c *gin.Context) {
 }
 
 func (a simAPI) updatePackage(c *gin.Context) {
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -157,7 +157,7 @@ func (a simAPI) updatePackage(c *gin.Context) {
 }
 
 func (a simAPI) previewPackage(c *gin.Context) {
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -236,7 +236,7 @@ func (a simAPI) createSession(c *gin.Context) {
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSimSessionInvalid) {
 		return
 	}
-	tenantID, ok := currentServiceTenantID(c)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
@@ -254,7 +254,7 @@ func (a simAPI) reportAction(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -271,7 +271,7 @@ func (a simAPI) getReplay(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -284,7 +284,7 @@ func (a simAPI) destroySession(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tenantID, ok := currentServiceTenantID(c)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
@@ -302,7 +302,7 @@ func (a simAPI) recycleSessions(c *gin.Context) {
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSimSessionInvalid) {
 		return
 	}
-	tenantID, ok := currentServiceTenantID(c)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
@@ -320,7 +320,7 @@ func (a simAPI) shareSession(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -342,7 +342,7 @@ func (a simAPI) streamSession(c *gin.Context) {
 	if !ok {
 		return
 	}
-	current, ok := currentTenantIdentity(c)
+	current, ok := auth.CurrentTenantIdentity(c)
 	if !ok {
 		return
 	}
@@ -436,15 +436,6 @@ func readPackageMultipart(c *gin.Context, metadataMaxBytes, bundleMaxBytes int64
 	return req, bundle, true
 }
 
-func currentTenantIdentity(c *gin.Context) (tenant.Identity, bool) {
-	id, ok := tenant.FromContext(c.Request.Context())
-	if !ok || id.TenantID <= 0 || id.AccountID <= 0 {
-		response.Fail(c, apperr.ErrUnauthorized)
-		return tenant.Identity{}, false
-	}
-	return id, true
-}
-
 func currentPlatformIdentity(c *gin.Context) (tenant.Identity, bool) {
 	id, ok := tenant.FromContext(c.Request.Context())
 	if !ok || !id.IsPlatform || id.AccountID <= 0 {
@@ -452,13 +443,4 @@ func currentPlatformIdentity(c *gin.Context) (tenant.Identity, bool) {
 		return tenant.Identity{}, false
 	}
 	return id, true
-}
-
-func currentServiceTenantID(c *gin.Context) (int64, bool) {
-	id, ok := tenant.FromContext(c.Request.Context())
-	if !ok || id.TenantID <= 0 || !id.IsSystem {
-		response.Fail(c, apperr.ErrServiceUnauthorized)
-		return 0, false
-	}
-	return id.TenantID, true
 }
