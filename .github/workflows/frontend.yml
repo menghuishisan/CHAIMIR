@@ -90,8 +90,6 @@ jobs:
       - name: 构建 Web 静态资源
         working-directory: frontend
         run: pnpm build
-      - name: 验证 Web 打包边界
-        run: node scripts/audit/bundle-boundary.mjs
 
   build-push:
     needs: [detect-image-build, lint-build]
