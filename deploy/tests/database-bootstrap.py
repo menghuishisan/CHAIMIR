@@ -264,11 +264,13 @@ ROLLBACK;
             f"{mode}: sandbox maintenance must lock the seeded runtime and append platform audit")
 
     judge_role = "SET LOCAL ROLE chaimir_maintenance_judge; "
-    allowed = sql(judge_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
-                  "SELECT count(*) >= 0 FROM judger; SELECT count(*) >= 0 FROM judge_task; "
-                  "SELECT count(*) >= 0 FROM judge_event_outbox")
-    require(allowed.splitlines()[-4:] == ["chaimir_maintenance_judge|t", "t", "t", "t"],
-            f"{mode}: M3 maintenance must retain catalog, queue, outbox and audit access")
+    for table, operations in (("judger", "t|t|t|f"), ("judge_task", "t|f|t|f"),
+                              ("judge_event_outbox", "t|t|t|f"), ("audit_log", "f|t|f|f")):
+        rights = sql(judge_role + f"SELECT has_any_column_privilege('{table}', 'SELECT'), "
+                     f"has_any_column_privilege('{table}', 'INSERT'), "
+                     f"has_any_column_privilege('{table}', 'UPDATE'), "
+                     f"has_table_privilege('{table}', 'DELETE,TRUNCATE')")
+        require(rights.splitlines()[-1] == operations, f"{mode}: unexpected judge maintenance access to {table}")
     sim_role = "SET LOCAL ROLE chaimir_maintenance_sim; "
     for table in ("sim_package", "sim_package_review"):
         sql(sim_role + f"DELETE FROM {table} WHERE false", error=f"permission denied for table {table}")
@@ -479,6 +481,28 @@ ROLLBACK;
 """)
         require({f"{SCHOOL_ID}|8", "1|2", "1|3"} <= set(recycle.splitlines()),
                 "sandbox maintenance must read quota, mark an idle sandbox and claim/complete the tenant outbox row")
+        judge_expiry = sql("BEGIN; " + judge_role + """
+UPDATE judge_task SET status = 2, lease_until = now() - interval '1 minute'
+WHERE id = (SELECT min(id) FROM judge_task);
+WITH expired AS (
+    SELECT id FROM judge_task WHERE status = 2 AND lease_until <= now()
+    FOR UPDATE SKIP LOCKED
+), failed AS (
+    UPDATE judge_task t SET status = 4, lease_token = '', lease_until = NULL
+    FROM expired e WHERE t.id = e.id RETURNING t.id, t.tenant_id
+)
+INSERT INTO judge_event_outbox (id, tenant_id, task_id, subject, payload, status)
+SELECT 1, tenant_id, id, 'judge.failed', '{}', 1 FROM failed RETURNING tenant_id, status;
+WITH due AS (SELECT id FROM judge_event_outbox WHERE id = 1 AND status = 1 FOR UPDATE SKIP LOCKED)
+UPDATE judge_event_outbox o SET status = 2, lease_token = 'ci-judge', lease_until = now() + interval '1 minute'
+FROM due WHERE o.id = due.id RETURNING o.tenant_id, o.status;
+UPDATE judge_event_outbox SET status = 3, lease_token = '', lease_until = NULL
+WHERE id = 1 AND status = 2 AND lease_token = 'ci-judge' AND lease_until > clock_timestamp()
+RETURNING tenant_id, status;
+ROLLBACK;
+""")
+        require({f"{SCHOOL_ID}|1", f"{SCHOOL_ID}|2", f"{SCHOOL_ID}|3"} <= set(judge_expiry.splitlines()),
+                "judge maintenance must expire a task, append its event and claim/complete the outbox row")
         if mode == "saas":
             isolation = int(sql(f"SELECT id FROM tenant WHERE code = '{ISOLATION_CODE}'"))
             require(sql(f"SET app.tenant_id = '{isolation}'; SELECT count(*) FROM course; SELECT count(*) FROM account",

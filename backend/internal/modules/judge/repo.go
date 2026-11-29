@@ -81,7 +81,7 @@ func (s *store) IsNoRows(err error) bool {
 	return db.IsNoRows(err)
 }
 
-// PlatformTx 在应用连接中访问 judger 等平台级表。
+// PlatformTx 以 M3 维护角色操作平台判题器目录，并允许同事务追加审计。
 func (s *store) PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
 	if s == nil || s.database == nil {
 		return fmt.Errorf("judge store 未初始化")

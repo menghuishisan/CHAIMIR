@@ -44,7 +44,8 @@ var maintenancePolicies = []MaintenancePolicy{
 		{appendTable, []string{"audit_log"}},
 	}},
 	{Module: "judge", Role: "chaimir_maintenance_judge", Grants: []TableGrant{
-		{readWriteErase, []string{"judger", "judge_task", "judge_event_outbox"}},
+		{readWrite, []string{"judger", "judge_event_outbox"}},
+		{readUpdate, []string{"judge_task"}},
 		{appendTable, []string{"audit_log"}},
 	}},
 	{Module: "sim", Role: "chaimir_maintenance_sim", Grants: []TableGrant{
