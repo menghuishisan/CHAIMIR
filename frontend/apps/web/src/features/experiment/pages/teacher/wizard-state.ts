@@ -11,9 +11,7 @@ import type {
   ComponentConfigRequest,
   EnvComponentRequest,
   Experiment,
-  ExperimentCollabMode,
   ExperimentRequest,
-  GroupConfig,
 } from '@chaimir/api-client'
 import { api } from '../../../../app/api'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
@@ -30,22 +28,7 @@ export const WIZARD_STEPS = [
 /** WIZARD_STEP_COUNT 供进度表达与越界夹取共用同一来源。 */
 export const WIZARD_STEP_COUNT = WIZARD_STEPS.length
 
-/**
- * ExperimentDraft 是向导内的完整草稿形状,与后端 ExperimentRequest 对齐。
- * components 用「声明」而非「读取投影」:服务端算出的组合摘要不能回填成提交字段(§6.3)。
- */
-export interface ExperimentDraft {
-  course_id?: string
-  template_ref: string
-  template_version: string
-  name: string
-  description: string
-  components: ComponentConfigRequest
-  collab_mode: ExperimentCollabMode
-  group_config: GroupConfig
-  require_report: boolean
-  wizard_step: number
-}
+export type ExperimentDraft = ExperimentRequest
 
 /** emptyComponents 给出空组件配置,四类组件都以空数组起步(后端要求字段存在)。 */
 export function emptyComponents(): ComponentConfigRequest {
@@ -81,10 +64,7 @@ export function stageAssignmentError(components: ComponentConfigRequest): string
     : null
 }
 
-/**
- * draftFromExperiment 把服务端实验定义转成向导草稿。
- * 这是「进入向导先拉服务端草稿」的落点:服务端草稿为权威,本地不预填任何内容。
- */
+/** draftFromExperiment 从读取投影还原可提交的编排声明。 */
 export function draftFromExperiment(experiment: Experiment): ExperimentDraft {
   return {
     course_id: experiment.course_id,
@@ -104,6 +84,13 @@ export function draftFromExperiment(experiment: Experiment): ExperimentDraft {
   }
 }
 
+/** 复制编排而不继承课程绑定；在新草稿的基础信息步重新选择课程。 */
+export function newDraftFromExperiment(experiment: Experiment): ExperimentDraft {
+  const draft = draftFromExperiment(experiment)
+  delete draft.course_id
+  return { ...draft, wizard_step: 1 }
+}
+
 /** envRequestFromProjection 剥掉摘要和自动依赖,未编辑环境也只提交显式声明。 */
 function envRequestFromProjection({
   composition_digest: _digest,
@@ -113,22 +100,6 @@ function envRequestFromProjection({
     ...declaration,
     infra: declaration.infra.filter(isExplicitComponent),
     tools: declaration.tools.filter(isExplicitComponent),
-  }
-}
-
-/** toRequest 把草稿转成后端更新请求;course_id 可缺省(不挂课程的独立实验)。 */
-function toRequest(draft: ExperimentDraft): ExperimentRequest {
-  return {
-    course_id: draft.course_id,
-    template_ref: draft.template_ref,
-    template_version: draft.template_version,
-    name: draft.name,
-    description: draft.description,
-    components: draft.components,
-    collab_mode: draft.collab_mode,
-    group_config: draft.group_config,
-    require_report: draft.require_report,
-    wizard_step: draft.wizard_step,
   }
 }
 
@@ -180,7 +151,7 @@ export function useWizardPersistence(
       try {
         // wizard_step 与目标步骤同步落库:服务端记录的就是用户下次进来该看到的那一步
         await api.experiment.updateExperiment(experimentId, {
-          ...toRequest(draft),
+          ...draft,
           wizard_step: nextIndex + 1,
         })
         setSavedAt(new Date())

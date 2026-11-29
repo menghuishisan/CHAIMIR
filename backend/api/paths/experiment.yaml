@@ -14,7 +14,7 @@
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
   post:
     tags: [experiment]
-    summary: 创建实验
+    summary: 创建实验草稿
     operationId: experimentCreateExperiment
     x-chaimir-audience: teacher
     security: [{ bearerAuth: [] }]
@@ -64,7 +64,8 @@
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
   patch:
     tags: [experiment]
-    summary: 编辑实验组件编排
+    summary: 编辑实验草稿
+    description: 仅草稿可编辑；已发布与已下架定义不可改写（71003）。
     operationId: experimentUpdateExperiment
     x-chaimir-audience: teacher
     security: [{ bearerAuth: [] }]
@@ -83,7 +84,7 @@
 /api/v1/experiment/experiments/{id}/publish:
   post:
     tags: [experiment]
-    summary: 发布实验
+    summary: 发布草稿或原样重新发布已下架实验
     operationId: experimentPublishExperiment
     x-chaimir-audience: teacher
     security: [{ bearerAuth: [] }]
@@ -93,6 +94,7 @@
   post:
     tags: [experiment]
     summary: 下架实验
+    description: 下架不改变冻结编排，定义仍只读。
     operationId: experimentUnpublishExperiment
     x-chaimir-audience: teacher
     security: [{ bearerAuth: [] }]

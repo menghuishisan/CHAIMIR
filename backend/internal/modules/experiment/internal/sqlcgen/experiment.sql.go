@@ -2167,7 +2167,7 @@ SET course_id = $3,
     require_report = $11,
     wizard_step = $12,
     updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
-WHERE tenant_id = $1 AND id = $2 AND status IN (1, 3) AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2 AND status = 1 AND deleted_at IS NULL
 RETURNING id, tenant_id, course_id, author_id, template_ref, template_version, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at, deleted_at
 `
 

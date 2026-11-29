@@ -240,6 +240,62 @@ ROLLBACK;
             "current checkpoint must retain the newer task and binding output when its result arrives")
 
 
+def verify_published_experiment_definition(sql):
+    fixture = sql(f"""
+SET app.tenant_id = '{SCHOOL_ID}';
+SELECT i.id, e.id, e.author_id, (SELECT max(id) + 1 FROM experiment)
+FROM experiment_instance i JOIN experiment e ON (e.tenant_id, e.id) = (i.tenant_id, i.experiment_id)
+WHERE e.status = 2 ORDER BY i.id LIMIT 1;
+""", application=True)
+    instance, original, author, draft = fixture.splitlines()[-1].split("|")
+    create = sqlc_one_query("experiment", "CreateExperiment")
+    update = sqlc_one_query("experiment", "UpdateExperiment")
+    unpublish = sqlc_one_query("experiment", "UnpublishExperiment")
+    publish = (sqlc_one_query("experiment", "PublishExperimentIfUnchanged")
+               .replace("sqlc.arg(tenant_id)", "$1").replace("sqlc.arg(id)", "$2")
+               .replace("sqlc.arg(expected_updated_at)", "$3"))
+    empty_components = "'{\"envs\":[],\"sims\":[],\"checkpoints\":[],\"stages\":[]}'"
+    history = f"""
+SELECT jsonb_build_array(i.experiment_id, to_jsonb(e) - 'status' - 'updated_at')
+FROM experiment_instance i JOIN experiment e ON (e.tenant_id, e.id) = (i.tenant_id, i.experiment_id)
+WHERE i.id = {instance};
+"""
+    rows = sql(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+PREPARE create_draft AS {create}
+PREPARE save_draft AS {update}
+PREPARE unpublish_experiment AS {unpublish}
+PREPARE publish_experiment AS {publish}
+{history}
+EXECUTE create_draft({draft}, {SCHOOL_ID}, NULL, {author}, NULL, NULL, 'draft', '', {empty_components}, 1, NULL, false, 1);
+EXECUTE save_draft({SCHOOL_ID}, {draft}, NULL, NULL, NULL, 'ci-saved-draft', '', {empty_components}, 1, NULL, false, 2);
+EXECUTE save_draft({SCHOOL_ID}, {original}, NULL, NULL, NULL, 'ci-edited-published', '', {empty_components}, 1, NULL, false, 2);
+EXECUTE unpublish_experiment({SCHOOL_ID}, {original});
+SELECT 'unpublished', status FROM experiment WHERE id = {original};
+EXECUTE save_draft({SCHOOL_ID}, {original}, NULL, NULL, NULL, 'ci-edited-unpublished', '', {empty_components}, 1, NULL, false, 2);
+DO $$
+DECLARE revision timestamptz;
+BEGIN
+    SELECT updated_at INTO STRICT revision FROM experiment WHERE id = {original};
+    EXECUTE format('EXECUTE publish_experiment({SCHOOL_ID}, {original}, %L)', revision);
+END $$;
+SELECT 'republished', status FROM experiment WHERE id = {original};
+{history}
+ROLLBACK;
+""", application=True).splitlines()
+    require(any(row.startswith(f"{draft}|{SCHOOL_ID}|") and "|ci-saved-draft|" in row for row in rows),
+            "experiment definition must remain editable in draft")
+    for status in ("published", "unpublished"):
+        require(not any(f"|ci-edited-{status}|" in row for row in rows),
+                f"must reject definition edits while {status}")
+    require("unpublished|3" in rows and "republished|2" in rows,
+            "a published experiment must support unpublishing and republishing")
+    snapshots = [row for row in rows if row.startswith("[")]
+    require(len(snapshots) == 2 and snapshots[0] == snapshots[1],
+            "the historical instance must retain its original experiment and definition")
+
+
 def verify_database(args, host_env, cfg, psql, mode):
     cfg = {**cfg, "PG_DATABASE": f"bootstrap_{mode}", "DEPLOY_MODE": mode,
            "SCHOOL_TENANT_ID": SCHOOL_ID if mode == "school" else ""}
@@ -779,6 +835,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
     seeded = verify_seed()
     verify_submission_read(sql)
     verify_checkpoint_binding_order(sql)
+    verify_published_experiment_definition(sql)
     grades = f"""
 SET app.tenant_id = '{SCHOOL_ID}';
 SELECT grades_locked, grade_lock_revision FROM course;

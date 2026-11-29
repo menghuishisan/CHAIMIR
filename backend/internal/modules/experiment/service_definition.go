@@ -226,32 +226,44 @@ func (s *Service) UpdateExperiment(ctx context.Context, experimentID int64, req 
 	if err != nil {
 		return ExperimentDTO{}, err
 	}
-	compiledComponents, err := s.compileEnvironmentComponents(ctx, id.TenantID, req.Components)
-	if err != nil {
-		return ExperimentDTO{}, err
-	}
-	var item Experiment
+	var current Experiment
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		current, err := tx.GetExperiment(ctx, id.TenantID, experimentID)
+		var err error
+		current, err = tx.GetExperiment(ctx, id.TenantID, experimentID)
 		if err != nil {
 			return err
 		}
 		if err := s.ensureTeacherCanManage(ctx, id.AccountID, current); err != nil {
 			return err
 		}
-		if current.Status != ExperimentStatusDraft && current.Status != ExperimentStatusUnpublished {
+		if current.Status != ExperimentStatusDraft {
 			return apperr.ErrExperimentStateInvalid
 		}
-		current.CourseID = req.CourseID.Int64()
-		current.TemplateRef = req.TemplateRef
-		current.TemplateVersion = req.TemplateVersion
-		current.Name = req.Name
-		current.Description = req.Description
-		current.Components = compiledComponents
-		current.CollabMode = req.CollabMode
-		current.GroupConfig = req.GroupConfig
-		current.RequireReport = req.RequireReport
-		current.WizardStep = req.WizardStep
+		return nil
+	}); err != nil {
+		return ExperimentDTO{}, err
+	}
+	compiledComponents, err := s.compileEnvironmentComponents(ctx, id.TenantID, req.Components)
+	if err != nil {
+		return ExperimentDTO{}, err
+	}
+	current.CourseID = req.CourseID.Int64()
+	current.TemplateRef = req.TemplateRef
+	current.TemplateVersion = req.TemplateVersion
+	current.Name = req.Name
+	current.Description = req.Description
+	current.Components = compiledComponents
+	current.CollabMode = req.CollabMode
+	current.GroupConfig = req.GroupConfig
+	current.RequireReport = req.RequireReport
+	current.WizardStep = req.WizardStep
+	var item Experiment
+	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
+		if err := s.ensureTeacherCanManage(ctx, id.AccountID, current); err != nil {
+			return err
+		}
+		// 编译期间可能首次发布；UPDATE 只写仍处于草稿态的定义。
+		var err error
 		item, err = tx.UpdateExperiment(ctx, current)
 		if err != nil {
 			return err

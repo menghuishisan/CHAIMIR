@@ -6,7 +6,7 @@
 
 import { useCallback, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
-import { CircleCheck, ClipboardCheck, LayoutTemplate, MoreVertical, Pencil, Plus, Undo2 } from 'lucide-react'
+import { CircleCheck, ClipboardCheck, Eye, LayoutTemplate, MoreVertical, Pencil, Plus, Undo2 } from 'lucide-react'
 import { ExperimentStatus, PAGINATION_MAX_SIZE, type Experiment, type ValidationResult } from '@chaimir/api-client'
 import {
   Button,
@@ -186,8 +186,11 @@ export default function TeacherExperimentsPage() {
               <IconButton variant="ghost" size="sm" icon={MoreVertical} aria-label={`${experiment.name} 的更多操作`} />
             </MenuTrigger>
             <MenuContent align="end">
-              <MenuItem icon={Pencil} onSelect={() => navigate(`/teacher/experiments/${experiment.id}`)}>
-                打开编排
+              <MenuItem
+                icon={experiment.status === ExperimentStatus.DRAFT ? Pencil : Eye}
+                onSelect={() => navigate(`/teacher/experiments/${experiment.id}`)}
+              >
+                {experiment.status === ExperimentStatus.DRAFT ? '继续编排' : '查看编排'}
               </MenuItem>
               {experiment.status !== ExperimentStatus.PUBLISHED ? (
                 <MenuItem icon={ClipboardCheck} onSelect={() => navigate(`/teacher/experiments/${experiment.id}/reports`)}>
@@ -302,7 +305,9 @@ export default function TeacherExperimentsPage() {
                   </Callout>
                 ) : (
                   <Callout tone="warning" title="有需要处理的问题">
-                    修正后再发布,否则学生进入实验时可能无法准备环境。
+                    {validateResult.experiment.status === ExperimentStatus.DRAFT
+                      ? '修正后再发布,否则学生进入实验时可能无法准备环境。'
+                      : '原编排保持只读。恢复依赖后可重新发布；需要修改编排时可复制为新草稿。'}
                   </Callout>
                 )}
                 <ExperimentValidationIssues issues={validateResult.result.issues} />
@@ -312,7 +317,7 @@ export default function TeacherExperimentsPage() {
           <ModalFooter>
             {validateResult && !validateResult.result.ok ? (
               <Link to={`/teacher/experiments/${validateResult.experiment.id}`} className={buttonVariants({ variant: 'outline' })}>
-                去编排里修改
+                {validateResult.experiment.status === ExperimentStatus.DRAFT ? '去编排里修改' : '查看原编排'}
               </Link>
             ) : (
               <Button variant="outline" onClick={() => setValidateResult(undefined)}>

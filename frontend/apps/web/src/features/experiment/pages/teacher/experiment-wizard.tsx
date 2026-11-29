@@ -9,7 +9,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router'
-import { ArrowLeft, ArrowRight, CircleCheck, LayoutTemplate, Send } from 'lucide-react'
+import { ArrowLeft, ArrowRight, CircleCheck, Copy, LayoutTemplate, Send } from 'lucide-react'
 import {
   ExperimentCollabMode,
   ExperimentStatus,
@@ -56,6 +56,7 @@ import {
   WIZARD_STEP_COUNT,
   draftFromExperiment,
   emptyComponents,
+  newDraftFromExperiment,
   stageAssignmentError,
   useWizardPersistence,
   type ExperimentDraft,
@@ -88,20 +89,16 @@ export default function TeacherExperimentWizardPage() {
   return <WizardLoader experimentId={experimentId} />
 }
 
-/**
- * NewExperimentBootstrap 在服务端创建草稿后跳转到编辑路径。
- * 不在本地攒完整份再一次性创建:那样刷新即丢,违反 FE-7。
- */
-function NewExperimentBootstrap() {
+function useCreateExperimentDraft() {
   const navigate = useNavigate()
   const [error, setError] = useState<string>()
   const [creating, setCreating] = useState(false)
 
-  const createDraft = useCallback(async () => {
+  const createDraft = useCallback(async (draft: ExperimentDraft) => {
     setCreating(true)
     setError(undefined)
     try {
-      const created = await api.experiment.createExperiment(initialDraft())
+      const created = await api.experiment.createExperiment(draft)
       navigate(`/teacher/experiments/${created.id}`, { replace: true })
     } catch (createError) {
       setError(userFacingErrorMessage(createError, '创建实验草稿失败,请稍后重试。'))
@@ -109,6 +106,13 @@ function NewExperimentBootstrap() {
       setCreating(false)
     }
   }, [navigate])
+
+  return { createDraft, creating, error }
+}
+
+/** 先创建服务端草稿，再进入可跨设备续编的编辑页。 */
+function NewExperimentBootstrap() {
+  const { createDraft, creating, error } = useCreateExperimentDraft()
 
   usePageLocation([{ label: '新建实验' }])
 
@@ -124,7 +128,7 @@ function NewExperimentBootstrap() {
           <Callout tone="info" title="编排分四步">
             基础信息 → 环境与仿真 → 实验阶段 → 检查点。全部配置完成后校验并发布。
           </Callout>
-          <Button variant="primary" loading={creating} onClick={() => void createDraft()}>
+          <Button variant="primary" loading={creating} onClick={() => void createDraft(initialDraft())}>
             开始编排
           </Button>
         </div>
@@ -133,17 +137,15 @@ function NewExperimentBootstrap() {
   )
 }
 
-/**
- * WizardLoader 读取服务端草稿后进入向导。
- * 实验定义走单读、课程清单一次取齐(基础信息步要选所属课程),两者并行。
- */
 function WizardLoader({ experimentId }: { experimentId: string }) {
   const view = useAsyncResource(
-    () =>
-      Promise.all([
-        api.experiment.getExperiment(experimentId),
-        collectAllPages((params) => api.teaching.getCourses({ role: 'teacher', ...params }), PAGINATION_MAX_SIZE),
-      ]).then(([experiment, courses]) => ({ experiment, courses })),
+    async () => {
+      const experiment = await api.experiment.getExperiment(experimentId)
+      const courses = experiment.status === ExperimentStatus.DRAFT
+        ? await collectAllPages((params) => api.teaching.getCourses({ role: 'teacher', ...params }), PAGINATION_MAX_SIZE)
+        : []
+      return { experiment, courses }
+    },
     [experimentId],
     () => false
   )
@@ -158,7 +160,9 @@ function WizardLoader({ experimentId }: { experimentId: string }) {
         emptyTitle="实验不存在"
         emptyDescription="这个实验可能已被删除,请回到实验编排查看。"
       >
-        {(data) => <WizardContent experiment={data.experiment} courses={data.courses} />}
+        {({ experiment, courses }) => experiment.status === ExperimentStatus.DRAFT
+          ? <WizardContent key={experiment.id} experiment={experiment} courses={courses} />
+          : <FrozenExperimentView key={experiment.id} experiment={experiment} />}
       </ResourceState>
     </PageScaffold>
   )
@@ -306,12 +310,6 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
       })),
     []
   )
-
-  // 已发布实验的组件快照已经进入学生实例链路,教师只能查看不能再改写。
-  // 下架后重新进入草稿编辑链路,由服务端状态门槛与这里的页面门槛共同约束。
-  if (experiment.status === ExperimentStatus.PUBLISHED) {
-    return <PublishedExperimentView experiment={experiment} />
-  }
 
   return (
     <>
@@ -511,8 +509,8 @@ function WizardSummary({ draft, current, reached, onJump }: WizardSummaryProps) 
   )
 }
 
-/** PublishedExperimentView 展示已发布实验的只读摘要,避免把向导伪装成可编辑页面。 */
-function PublishedExperimentView({ experiment }: { experiment: Experiment }) {
+function FrozenExperimentView({ experiment }: { experiment: Experiment }) {
+  const { createDraft, creating, error } = useCreateExperimentDraft()
   const components = experiment.components
   const checkpointScore = components.checkpoints.reduce((sum, item) => sum + item.score, 0)
 
@@ -520,15 +518,21 @@ function PublishedExperimentView({ experiment }: { experiment: Experiment }) {
     <>
       <PageHeader
         title={experiment.name}
-        description="实验已经发布,当前页面只展示已冻结的配置摘要。"
+        status={<StatusIndicator tone={experimentStatusTone(experiment.status)} label={`${experimentStatusLabel(experiment.status)} · 只读`} />}
         actions={
-          <StatusIndicator tone={experimentStatusTone(experiment.status)} label="已发布 · 只读" />
+          <Button
+            variant="primary"
+            leftIcon={Copy}
+            loading={creating}
+            onClick={() => void createDraft(newDraftFromExperiment(experiment))}
+          >
+            复制为新草稿
+          </Button>
         }
       />
       <PageSection>
-        <Callout tone="info" title="发布后配置已锁定">
-          学生实例使用发布时冻结的环境、题面和判分配置。需要调整时请先下架,完成修改后重新校验发布。
-        </Callout>
+        {error ? <Callout tone="danger">{error}</Callout> : null}
+        <Callout tone="info">已有实例保留原编排；复制的新草稿不关联原课程或课时。</Callout>
       </PageSection>
       <PageSection title="实验说明" description="学生进入实验时看到的说明。">
         <div className="rounded-lg bg-surface p-5 shadow-xs">
