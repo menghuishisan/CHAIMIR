@@ -2,11 +2,11 @@ import { ApiClient, encodePathSegment } from '../client'
 import type { AttachmentResponse } from '../client'
 import type { PaginatedResponse } from '../types/common'
 import type { TransferChannel, TransferStatus } from '../constants/transfer'
-import type { TransferDownloadGrant, TransferTask } from '../types/transfer'
+import type { TransferTask } from '../types/transfer'
 import type { StorageApi } from './storage'
 
 /**
- * TransferApi 封装后端 platform/transfer 统一任务查询和下载授权接口。
+ * TransferApi 提供通用任务查询和产物下载。
  */
 export class TransferApi {
   /**
@@ -38,18 +38,11 @@ export class TransferApi {
   }
 
   /**
-   * downloadGrant 为已完成任务签发短时下载授权。
-   */
-  async downloadGrant(taskId: string): Promise<TransferDownloadGrant> {
-    return this.client.post(`/transfer/tasks/${encodePathSegment(taskId)}/download-grant`)
-  }
-
-  /**
    * downloadArtifact 签发并立即消费一次性授权，返回可由浏览器保存的文件内容。
    * 取件经统一文件服务，文件名取自其响应头(后端已做单段化)，与全站其他下载同一条通道。
    */
   async downloadArtifact(taskId: string): Promise<AttachmentResponse> {
-    const grant = await this.downloadGrant(taskId)
-    return this.storage.consumeGrant(grant.token)
+    const { token } = await this.client.post<{ token: string }>(`/transfer/tasks/${encodePathSegment(taskId)}/download-grant`)
+    return this.storage.consumeGrant(token)
   }
 }

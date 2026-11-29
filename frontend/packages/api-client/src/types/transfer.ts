@@ -18,10 +18,3 @@ export interface TransferTask {
   completed_at?: string
   next_attempt_after?: string
 }
-
-export interface TransferDownloadGrant {
-  token: string
-  /** 只有已生成产物的成功任务才能签发授权。 */
-  task: TransferTask & { artifact_file_name: string; artifact_size: number }
-  expires_at: string
-}
