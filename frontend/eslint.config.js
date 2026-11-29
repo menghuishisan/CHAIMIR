@@ -21,6 +21,16 @@ const webOwners = [
     properties: ['eventWebSocketUrl'],
     message: 'Use useEventSubscription to subscribe to M10 topics.',
   },
+  {
+    allowed: ['apps/web/src/hooks/useTicketedWebSocket.ts'],
+    properties: ['webSocketTicketProvider'],
+    message: 'Use useTicketedWebSocket to manage path-bound tickets and connection lifetime.',
+  },
+  {
+    allowed: [],
+    properties: ['issueWebSocketTicket'],
+    message: 'Use useTicketedWebSocket instead of issuing WebSocket tickets in the app.',
+  },
 ]
 
 module.exports = [
@@ -107,7 +117,7 @@ module.exports = [
       ],
     },
   },
-  ...[[], ...webOwners.map(({ allowed }) => allowed)].map((allowed) => ({
+  ...[[], ...webOwners.flatMap(({ allowed }) => allowed.length ? [allowed] : [])].map((allowed) => ({
     files: allowed.length ? allowed : ['apps/web/src/**/*.{ts,tsx}'],
     ...(allowed.length ? {} : { ignores: webOwners.flatMap((owner) => owner.allowed) }),
     rules: {
@@ -119,4 +129,14 @@ module.exports = [
       ],
     },
   })),
+  {
+    files: ['apps/web/src/**/*.{ts,tsx}'],
+    ignores: ['apps/web/src/hooks/ticketedWebSocket.ts'],
+    rules: {
+      'no-restricted-globals': ['error', {
+        globals: [{ name: 'WebSocket', message: 'Use useTicketedWebSocket.' }],
+        checkGlobalObject: true,
+      }],
+    },
+  },
 ]

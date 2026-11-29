@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../app/api'
 import { errorDiagnostics, userFacingErrorMessage } from '../utils/userFacingError'
+import { startTicketedWebSocket } from './ticketedWebSocket'
 
 export type SocketStatus = 'idle' | 'connecting' | 'open' | 'closed' | 'error'
 
@@ -9,7 +10,7 @@ export interface TicketedSocketState {
   /** 用户向失败文案;技术原因进控制台,不上界面 */
   error?: string
   closeCode?: number
-  /** 向服务端发送文本或原始字节;未连接时返回 false 并给出用户向状态 */
+  /** 向当前连接发送文本或原始字节；未开放时不排队，返回 false。 */
   send: (data: string | ArrayBuffer) => boolean
   /** 重新换票并建连 */
   reconnect: () => void
@@ -39,104 +40,65 @@ export function useTicketedWebSocket(options: TicketedSocketOptions): TicketedSo
     error?: string
     closeCode?: number
   }>()
-  const socketRef = useRef<WebSocket | undefined>(undefined)
-  const activeConnection = useRef<typeof connection | undefined>(undefined)
+  const transport = useRef<ReturnType<typeof startTicketedWebSocket> | undefined>(undefined)
 
   // 回调更新不应重连，也不应让连接读到尚未提交的渲染。
   const handlersRef = useRef({ onMessage, onBinaryMessage, onOpen })
-  useEffect(() => {
+  useLayoutEffect(() => {
     handlersRef.current = { onMessage, onBinaryMessage, onOpen }
   }, [onMessage, onBinaryMessage, onOpen])
 
-  useEffect(() => {
+  // 提交新资源时先释放旧连接，不能等到本次提交后的被动清理。
+  useLayoutEffect(() => {
     const { url } = connection
     if (!url) return
 
-    let active = true
-    activeConnection.current = connection
-
-    const connect = async () => {
-      const address = new URL(url, window.location.href)
-      const ticket = await api.webSocketTicketProvider(address.href)
-      if (!active) return
-      if (!ticket) throw new Error('WebSocket 票据为空')
-
-      address.searchParams.set('ticket', ticket)
-      const socket = new WebSocket(address)
-      socket.binaryType = 'arraybuffer'
-      socketRef.current = socket
-
-      socket.onopen = () => {
-        if (!active) return
-        setState({ connection, status: 'open' })
-        handlersRef.current.onOpen?.()
-      }
-      socket.onmessage = (event: MessageEvent<unknown>) => {
-        if (!active) return
-        if (typeof event.data === 'string') {
-          handlersRef.current.onMessage?.(event.data)
-          return
+    const current = startTicketedWebSocket(url, (address) => api.webSocketTicketProvider(address), {
+      onMessage: (data) => handlersRef.current.onMessage?.(data),
+      onBinaryMessage: (data) => handlersRef.current.onBinaryMessage?.(data),
+      onStatus: (event) => {
+        switch (event.type) {
+          case 'open':
+            setState({ connection, status: 'open' })
+            handlersRef.current.onOpen?.()
+            break
+          case 'interrupted':
+            console.error('[ws] 连接出错')
+            setState({ connection, status: 'error', error: '实时连接中断。可以重试连接。' })
+            break
+          case 'closed':
+            setState((previous) =>
+              previous?.connection === connection && previous.status === 'error'
+                ? { ...previous, closeCode: event.code }
+                : { connection, status: 'closed', closeCode: event.code }
+            )
+            break
+          case 'connect-failed':
+            console.error('[ws] 建立连接失败', errorDiagnostics(event.cause))
+            setState({
+              connection,
+              status: 'error',
+              error: userFacingErrorMessage(event.cause, '实时连接未能建立，请稍后重试。'),
+            })
+            break
         }
-        if (event.data instanceof ArrayBuffer) {
-          handlersRef.current.onBinaryMessage?.(new Uint8Array(event.data))
-        }
-      }
-      socket.onerror = () => {
-        if (!active) return
-        console.error('[ws] 连接出错')
-        setState({ connection, status: 'error', error: '实时连接中断。可以重试连接。' })
-      }
-      socket.onclose = (event) => {
-        if (!active) return
-        if (socketRef.current === socket) socketRef.current = undefined
-        setState((current) =>
-          current?.connection === connection && current.status === 'error'
-            ? { ...current, closeCode: event.code }
-            : { connection, status: 'closed', closeCode: event.code }
-        )
-      }
-    }
-
-    void connect().catch((cause: unknown) => {
-      if (!active) return
-      console.error('[ws] 建立连接失败', errorDiagnostics(cause))
-      setState({
-        connection,
-        status: 'error',
-        error: userFacingErrorMessage(cause, '实时连接未能建立，请稍后重试。'),
-      })
+      },
     })
+    transport.current = current
 
     return () => {
-      active = false
-      activeConnection.current = undefined
-      const socket = socketRef.current
-      socketRef.current = undefined
-      if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
-        socket.close()
-      }
+      transport.current = undefined
+      current.close()
     }
   }, [connection])
 
   // 输入订阅持有稳定函数；连接启停只替换 socket，不重建终端。
-  const send = useCallback((data: string | ArrayBuffer) => {
-    const socket = socketRef.current
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(data)
-      return true
-    }
-    const connection = activeConnection.current
-    if (connection) {
-      setState((current) => ({
-        connection,
-        status: current?.connection === connection ? current.status : 'connecting',
-        error: '实时连接尚未就绪,请稍后重试。',
-      }))
-    }
-    return false
+  const send = useCallback((data: string | ArrayBuffer) => transport.current?.send(data) ?? false, [])
+  const reconnect = useCallback(() => {
+    transport.current?.close()
+    setAttempt((current) => current + 1)
   }, [])
 
-  const reconnect = useCallback(() => setAttempt((current) => current + 1), [])
   const current = state?.connection === connection ? state : undefined
 
   return useMemo(
