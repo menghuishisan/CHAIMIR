@@ -70,9 +70,9 @@ Kustomize component 同时生成两个命名空间的 ConfigMap:
 
 **密钥**统一走 ExternalSecret + SecretStore/KMS。`secret.env.example` 仅列出受控验收账号需要的键名,实际部署值必须先写入环境对应的密钥提供方:
 
-`make tls` 会在 `config/chaimir-tls/` 持久化生成有效期 825 天的 `www.chaimir.io` 自签证书，并创建统一名称 `chaimir-tls`。证书文件被 `.gitignore` 忽略，不会上传到 GitHub；文件存在且仍有效时，重复启动不会重新生成。浏览器入口统一使用 `https://www.chaimir.io`，需将域名解析到 `127.0.0.1` 并信任 `config/chaimir-tls/tls.crt`；Cookie 不提供 HTTP 降级。
+`make tls` 在 `config/chaimir-tls/` 持久保存本地自签证书，并按验收 Ingress 的声明写入 TLS Secret。新生成证书有效期为 825 天；已有证书通过绑定、Harbor 域名、有效期和私钥检查时原样复用。证书和私钥均不纳入 Git。浏览器入口统一使用 `https://www.chaimir.io`，需将域名解析到 `127.0.0.1` 并信任 `config/chaimir-tls/tls.crt`；Cookie 不提供 HTTP 降级。
 
-统一发布入口在应用 Ingress 后、更新应用工作负载前校验 `chaimir-system/chaimir-tls`。prod-school 交付前必须由学校运维在该命名空间预创建同名 TLS Secret。
+prod-school 交付前，学校运维须按所用 overlay 的 Ingress 声明预创建 TLS Secret。发布校验见[部署架构](../docs/总-部署架构设计.md#六cicd)。
 
 - 所有 overlay 都引用 `config/external-secret/` 统一模板,由 External Secrets Operator 同步出 `chaimir-secret`。
 - 包含内置中间件的部署形态同时引用 `config/external-secret-middleware/`,同步 `chaimir-data-secret` 和 `postgres-tls`。

@@ -79,8 +79,14 @@
 
 - 本机用户级技能 `architecture-convergence` 将日常职责判断与整批替换分开；项目规范仍是唯一权威。独立本地 Codex 进程重新发现技能，返回 user / enabled。
 - 本地首次验收、刷新、私有化交付和两个 Actions 环境统一调用 `deploy/scripts/release.sh`。删除固定名迁移等待、独立 PowerShell 播种入口与直接 apply 全套的调用。每次只等 create 返回的 Job；验收种子沿用本次模板并单独创建。TLS 读取同一份 Secret，校验完整 SAN 与私钥。
-- PASS：本地 Windows 全部 11 项源码审查；四套真实 overlay 各自渲染并通过隔离编排替身。12 个正反场景覆盖首次/刷新、精确 Job 身份、初始化/种子/TLS 失败不发应用、非验收/非 test 环境与未知资源拒绝；已接入 CI。Git Bash 原生 jq 管道输出 CRLF，但命令替换实测未保留 CR，未增加兼容分支。
+- PASS：本地 Windows 全部 11 项源码审查；四套真实 overlay 各自渲染并通过隔离编排替身。首批正反场景覆盖首次/刷新、精确 Job 身份、初始化/种子/TLS 失败不发应用、非验收/非 test 环境与未知资源拒绝；已接入 CI。
 - NOT_RUN：真实 API discovery、Job、TLS 轮换、应用滚动、托管工作流及浏览器业务。测试不连接集群，不能证明应用或种子可运行。Make 干跑另发现引导镜像锁/版本取值异常，独立核对。
+
+## 发布与本地 TLS 绑定
+
+- 基线：发布等待和本地证书准备各自维护域名及 Secret，改 overlay 无法同步约束两处。保留 Ingress 作为绑定的所有者，不新增发布配置或兼容路径。四套 overlay 由发布入口读取本次渲染结果；本地首次引导和刷新经 `make tls` 从验收 overlay 取同一绑定，Harbor 额外域名来自镜像供应链配置。两处共用绑定解析和证书校验，移除旧 Secret、域名列表和内联校验。
+- 复审：沿 Make 与 Actions 的实际入口反查。绑定缺失、格式非法、覆盖不足或 Secret 冲突时，两条入口均不写集群。发布各次重试都从同一份 Secret 响应取证书和私钥；校验失败不应用新工作负载。本地已匹配的证书原样复用，新证书通过同一校验后才写入绑定指向的 Secret。
+- PASS：11 项源码门禁、5 个 Bash 脚本语法、Make TLS 干跑和 Git 差异检查。已接入 CI 的发布回归渲染四套真实 overlay，使用受控 kubectl 与 OpenSSL 临时证书验证改名跟随、非法声明零写入、错误 Secret 类型／SAN／私钥／有效期不发应用，以及本地生成、复用和 Harbor 域名覆盖。NOT_RUN：真实 API discovery、Secret 轮换、Job、应用滚动、镜像与真实组合；本机 Docker Linux 引擎不可达，未动现有环境。
 
 ## 引导镜像元数据
 

@@ -38,6 +38,7 @@ release="$(kubectl kustomize "$overlay" |
 template="$(jq -ce '.migration[0] | select(.metadata.namespace == "chaimir-system" and
   (.spec.template.spec.containers | length) == 1 and .spec.template.spec.containers[0].args == ["migrate-and-seed"] and
   .spec.activeDeadlineSeconds > 0 and .spec.ttlSecondsAfterFinished > 0)' <<< "$release")"
+tls_binding="$(jq -ce '.foundation[]' <<< "$release" | jq -cesf "$scripts_dir/ingress-tls-binding.jq")"
 if [[ -n "$seed" ]]; then
   config="$(jq -er '.spec.template.spec.containers[0].envFrom[] | .configMapRef.name // empty' <<< "$template")"
   jq -e --arg config "$config" 'any(.foundation[]; .kind == "ConfigMap" and .metadata.name == $config
@@ -72,7 +73,7 @@ if has_resources '.data'; then
   manifest '.data | map(select(.kind == "StatefulSet"))' | kube rollout status --timeout=300s -f -
 fi
 run_job migrate-and-seed
-bash "$scripts_dir/wait-tls-secret.sh" "$context"
+bash "$scripts_dir/wait-tls-secret.sh" "$context" "$tls_binding"
 if [[ -n "$seed" ]]; then
   run_job seed-acceptance
 fi

@@ -25,7 +25,6 @@ INGRESS_NGINX_DIGEST = $(call locked-digest,infra/ingress-nginx)
 INGRESS_WEBHOOK_CERTGEN_DIGEST = $(call locked-digest,infra/kube-webhook-certgen)
 GVISOR_CHECK_IMAGE = registry.chaimir.io/base/chain-tools@$(call locked-digest,base/chain-tools)
 TLS_DIR := config/chaimir-tls
-TLS_SECRET := chaimir-tls
 METRICS_SERVER_VERSION := v0.8.1
 POLICY_CONTROLLER_VERSION := 0.10.6
 EXTERNAL_SECRETS_MANIFEST := ../images/infra/external-secrets/manifest.yaml
@@ -414,20 +413,8 @@ capacity-check: ## 校验 HPA 副本上限与 PostgreSQL 连接预算
 .PHONY: tls
 tls: ## 使用持久化 HTTPS 证书并写入当前集群的 TLS Secret
 	@set -euo pipefail; \
-	mkdir -p "$(TLS_DIR)"; \
-	command -v openssl >/dev/null 2>&1 || { echo "缺少 openssl,无法验证或生成 HTTPS 证书" >&2; exit 1; }; \
-	if [ -s "$(TLS_DIR)/tls.key" ] && [ -s "$(TLS_DIR)/tls.crt" ] && openssl x509 -in "$(TLS_DIR)/tls.crt" -checkend 86400 -noout >/dev/null 2>&1 && openssl x509 -in "$(TLS_DIR)/tls.crt" -noout -ext subjectAltName | grep -q 'DNS:www.chaimir.io' && openssl x509 -in "$(TLS_DIR)/tls.crt" -noout -ext subjectAltName | grep -q 'DNS:tools.chaimir.io' && openssl x509 -in "$(TLS_DIR)/tls.crt" -noout -ext subjectAltName | grep -q 'DNS:registry.chaimir.io' && test "$$(openssl x509 -in "$(TLS_DIR)/tls.crt" -pubkey -noout | openssl pkey -pubin -outform DER 2>/dev/null | openssl dgst -sha256)" = "$$(openssl pkey -in "$(TLS_DIR)/tls.key" -pubout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | openssl dgst -sha256)"; then \
-		echo "复用现有 canonical TLS 证书"; \
-	else \
-		openssl req -x509 -nodes -newkey rsa:2048 -days 825 \
-			-keyout "$(TLS_DIR)/tls.key" -out "$(TLS_DIR)/tls.crt" \
-			-subj "/CN=www.chaimir.io" \
-			-addext "subjectAltName=DNS:www.chaimir.io,DNS:tools.chaimir.io,DNS:registry.chaimir.io" >/dev/null 2>&1; \
-	fi; \
-	kubectl --request-timeout=10s create namespace chaimir-system --dry-run=client -o yaml | kubectl --request-timeout=10s apply -f -; \
-	kubectl --request-timeout=10s -n chaimir-system create secret tls "$(TLS_SECRET)" \
-		--cert="$(TLS_DIR)/tls.crt" --key="$(TLS_DIR)/tls.key" \
-		--dry-run=client -o yaml | kubectl --request-timeout=10s apply -f -
+	harbor=$$(awk -F= '$$1 == "SUPPLY_CHAIN_REGISTRY_HOST_ALIAS" { sub(/^[^=]*=/, ""); sub(/\r$$/, ""); print; exit }' "$(SUPPLY_CHAIN_CONFIG)"); \
+	bash scripts/prepare-local-tls.sh "$(OVERLAY)" "$(TLS_DIR)" "$$harbor"
 
 .PHONY: generated-config-gc
 generated-config-gc: ## 按当前工作负载引用清理未使用的 Kustomize 哈希 ConfigMap/Secret
