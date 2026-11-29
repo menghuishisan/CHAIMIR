@@ -300,13 +300,14 @@ ROLLBACK;
             f"{mode}: M4 maintenance must retain submission, locked preview and publication with audit access")
 
     experiment_role = "SET LOCAL ROLE chaimir_maintenance_experiment; "
-    allowed = sql(experiment_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
-                  "WITH claimed AS (UPDATE experiment_instance SET last_active_at = now() WHERE false RETURNING id) "
-                  "SELECT count(*) FROM claimed; "
-                  "WITH claimed AS (UPDATE experiment_event_outbox SET status = 2 WHERE false RETURNING id) "
-                  "SELECT count(*) FROM claimed")
-    require(allowed.splitlines()[-3:] == ["chaimir_maintenance_experiment|f", "0", "0"],
-            f"{mode}: M7 maintenance must only retain instance and outbox access, without audit inserts")
+    for table in ("experiment_instance", "experiment_event_outbox"):
+        rights = sql(experiment_role + f"SELECT has_any_column_privilege('{table}', 'SELECT'), "
+                     f"has_any_column_privilege('{table}', 'INSERT'), "
+                     f"has_any_column_privilege('{table}', 'UPDATE'), "
+                     f"has_table_privilege('{table}', 'DELETE,TRUNCATE')")
+        require(rights.splitlines()[-1] == "t|f|t|f", f"{mode}: unexpected experiment maintenance access to {table}")
+    require(sql(experiment_role + "SELECT has_any_column_privilege('audit_log', 'INSERT')").splitlines()[-1] == "f",
+            f"{mode}: M7 maintenance must not append audit records")
     grade_role = "SET LOCAL ROLE chaimir_maintenance_grade; "
     allowed = sql(grade_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
                   "WITH claimed AS (UPDATE grade_lock_outbox SET status = 2 WHERE false RETURNING id) "
@@ -503,6 +504,39 @@ ROLLBACK;
 """)
         require({f"{SCHOOL_ID}|1", f"{SCHOOL_ID}|2", f"{SCHOOL_ID}|3"} <= set(judge_expiry.splitlines()),
                 "judge maintenance must expire a task, append its event and claim/complete the outbox row")
+        experiment_dispatch = sql(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+SET LOCAL ROLE chaimir_app;
+UPDATE experiment_instance SET last_active_at = now() - interval '1 day'
+WHERE id = (SELECT aggregate_id FROM experiment_event_outbox WHERE trace_id = 'trace-acceptance-experiment-score');
+RESET ROLE;
+{experiment_role}
+WITH due AS (
+    SELECT id FROM experiment_instance WHERE status = 4 AND last_active_at < now() - interval '1 hour'
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE experiment_instance i SET last_active_at = now() FROM due WHERE i.id = due.id
+RETURNING i.tenant_id, i.status, i.last_active_at = now();
+WITH due AS (
+    SELECT id FROM experiment_event_outbox WHERE trace_id = 'trace-acceptance-experiment-score' AND status = 1
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE experiment_event_outbox o SET status = 2, retry_count = retry_count + 1,
+    lease_token = 'ci-experiment', lease_until = now() + interval '1 minute'
+FROM due WHERE o.id = due.id RETURNING o.tenant_id, o.status, o.retry_count;
+UPDATE experiment_event_outbox SET status = 3, lease_token = '', lease_until = NULL
+WHERE trace_id = 'trace-acceptance-experiment-score' AND status = 2 AND lease_token = 'stale-token'
+    AND lease_until > clock_timestamp();
+UPDATE experiment_event_outbox SET status = 4, last_error = 'ci publication failed', lease_token = '', lease_until = NULL
+WHERE trace_id = 'trace-acceptance-experiment-score' AND status = 2 AND lease_token = 'ci-experiment'
+    AND lease_until > clock_timestamp() RETURNING tenant_id, status, retry_count;
+ROLLBACK;
+""")
+        require(experiment_dispatch.splitlines()[-8:] == [f"{SCHOOL_ID}|4|t", "UPDATE 1", f"{SCHOOL_ID}|2|1",
+                                                          "UPDATE 1", "UPDATE 0", f"{SCHOOL_ID}|4|1",
+                                                          "UPDATE 1", "ROLLBACK"],
+                "experiment maintenance must claim the instance and event, reject a stale token and record retryable failure")
         if mode == "saas":
             isolation = int(sql(f"SELECT id FROM tenant WHERE code = '{ISOLATION_CODE}'"))
             require(sql(f"SET app.tenant_id = '{isolation}'; SELECT count(*) FROM course; SELECT count(*) FROM account",

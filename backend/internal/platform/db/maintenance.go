@@ -58,7 +58,7 @@ var maintenancePolicies = []MaintenancePolicy{
 			"submission_judge_outbox", "course_grade_export_request", "teaching_grade_event_outbox"}},
 	}},
 	{Module: "experiment", Role: "chaimir_maintenance_experiment", Grants: []TableGrant{
-		{readWriteErase, []string{"experiment_instance", "experiment_event_outbox"}},
+		{readUpdate, []string{"experiment_instance", "experiment_event_outbox"}},
 	}},
 	{Module: "contest", Role: "chaimir_maintenance_contest", Grants: []TableGrant{
 		{readWriteErase, []string{"contest", "team", "team_member", "solve_submission", "battle_match", "contest_access_grant",
