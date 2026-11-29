@@ -25,9 +25,8 @@ var maintenancePolicies = []MaintenancePolicy{
 	}},
 	{Module: "sim", Role: "chaimir_maintenance_sim", WritesAudit: true, Tables: []string{"sim_package", "sim_package_review"}},
 	{Module: "teaching", Role: "chaimir_maintenance_teaching", Tables: []string{
-		"course", "chapter", "lesson", "course_member", "assignment", "assignment_item", "submission",
-		"submission_judge_outbox", "submission_draft", "lesson_progress", "discussion_post", "announcement",
-		"course_review", "grade_weight", "course_grade", "course_grade_export_request", "teaching_grade_event_outbox", "course_experiment_source", "course_experiment_score",
+		"course", "chapter", "lesson", "assignment", "assignment_item",
+		"submission_judge_outbox", "course_grade_export_request", "teaching_grade_event_outbox",
 	}},
 	{Module: "experiment", Role: "chaimir_maintenance_experiment", Tables: []string{
 		"experiment_instance", "experiment_event_outbox",

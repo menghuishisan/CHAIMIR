@@ -248,12 +248,35 @@ def verify_database(args, host_env, cfg, psql, mode):
                   "ON r.announcement_id = a.id")
     require(allowed.splitlines()[-3:] == ["chaimir_maintenance_notify|t|t", "0", "t"],
             f"{mode}: M10 maintenance must retain inbox cleanup, platform announcement and audit access")
+    teaching_role = "SET LOCAL ROLE chaimir_maintenance_teaching; "
+    allowed = sql(teaching_role + "SELECT current_user, has_table_privilege('audit_log', 'INSERT'); "
+                  "SELECT count(*) FROM (SELECT id FROM course WHERE false FOR SHARE) AS locked; "
+                  "SELECT count(*) FROM (SELECT id FROM lesson WHERE false FOR UPDATE) AS locked; "
+                  "SELECT count(*) FROM course c JOIN chapter ch ON ch.tenant_id = c.tenant_id AND ch.course_id = c.id "
+                  "WHERE false; "
+                  "SELECT count(*) FROM assignment a JOIN assignment_item i "
+                  "ON i.tenant_id = a.tenant_id AND i.assignment_id = a.id WHERE false; "
+                  "WITH advanced AS (UPDATE course SET ended_event_pending_at = NULL WHERE false RETURNING id) "
+                  "SELECT count(*) FROM advanced; "
+                  "WITH claimed AS (UPDATE submission_judge_outbox SET status = 2 WHERE false RETURNING id) "
+                  "SELECT count(*) FROM claimed; "
+                  "WITH claimed AS (UPDATE teaching_grade_event_outbox SET status = 2 WHERE false RETURNING id) "
+                  "SELECT count(*) FROM claimed; "
+                  "WITH deferred AS (UPDATE course_grade_export_request SET next_check_at = now() "
+                  "WHERE false RETURNING transfer_task_id), removed AS (DELETE FROM course_grade_export_request "
+                  "WHERE false RETURNING transfer_task_id) "
+                  "SELECT (SELECT count(*) FROM deferred), (SELECT count(*) FROM removed)")
+    require(allowed.splitlines()[-9:] == ["chaimir_maintenance_teaching|f"] + ["0"] * 7 + ["0|0"],
+            f"{mode}: M6 maintenance must retain source locks and queue access, without audit inserts")
     for module, tables in (
         ("judge", ("judge_result", "submission_fingerprint")),
         ("experiment", ("experiment", "experiment_group", "group_member", "checkpoint_result", "experiment_report")),
         ("grade", ("grade_level_config", "semester", "grade_review", "student_semester_grade", "grade_appeal",
                    "grade_update_cursor", "transcript_record")),
         ("notify", ("notification_template", "notification_preference")),
+        ("teaching", ("course_member", "submission", "submission_draft", "lesson_progress", "discussion_post",
+                      "announcement", "course_review", "grade_weight", "course_grade", "course_experiment_source",
+                      "course_experiment_score")),
     ):
         role_sql = f"SET LOCAL ROLE chaimir_maintenance_{module}; "
         for table in tables:
