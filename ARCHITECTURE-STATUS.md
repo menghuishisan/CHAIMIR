@@ -415,6 +415,12 @@
 - 同批迁移测试夹具。判题任务未命中直接使用 `pgx.ErrNoRows`，删除 `rejudgeAtomicStore.IsNoRows` 与理论题目录夹具中无消费者的同名适配方法。判题幂等短路、目录状态持久化、事务回滚、审计和外部归档副作用顺序保持。
 - 复审 `judge` 的服务、仓储、测试夹具和装配调用方后，未发现旧接口、动态适配或重复入口。PASS：`go test ./internal/modules/judge/... -count=1`、`go vet ./internal/modules/judge/...`、`go test ./... -count=1`、`go vet ./...`、`node scripts/audit/index.mjs` 和 `git diff --check`。审计中两条既有 SDK 未发现调用候选提示不影响通过结论，且与本批 judge 改动无关。未执行真实镜像、Docker、Job/Pod 或浏览器组合。
 
+## sandbox 与 identity 直接未命中判定收口
+
+- sandbox 仓储的工作区 revision 冲突、回收任务领取、快照清理领取和资源租约领取，以及运行时镜像预拉取的可复用记录查询，原先直接依赖 `errors.Is(err, pgx.ErrNoRows)`。identity 平台租户读取也绕过了平台判定入口。
+- 本批将六处生产消费者统一切换到 `internal/platform/db.IsNoRows`，保留冲突映射、未领取返回 `false`、预拉取首次创建和租户未找到错误链语义。删除不再独立承担错误判定的导入，保留 sandbox 事务类型所需的 `pgx.Tx` 依赖。
+- 复审生产源码后，除 `internal/platform/db.IsNoRows` 的定义外未发现直接 `pgx.ErrNoRows` 判定。PASS：sandbox 与 identity 定向测试和 vet、`go test ./... -count=1`、`go vet ./...`、`node scripts/audit/index.mjs`、`git diff --check`。未执行真实镜像、Docker、Job/Pod 或浏览器组合。
+
 ## 当前任务池
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。

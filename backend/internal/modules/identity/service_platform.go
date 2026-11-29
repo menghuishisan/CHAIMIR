@@ -3,7 +3,6 @@ package identity
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -19,8 +18,6 @@ import (
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
 	"chaimir/pkg/snowflake"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func validSchoolType(value int16) bool {
@@ -265,7 +262,7 @@ func (s *Service) GetTenantByPlatform(ctx context.Context, tenantID int64) (Tena
 		row = item
 		return nil
 	}); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if db.IsNoRows(err) {
 			return TenantDTO{}, apperr.ErrNotFound.WithCause(err)
 		}
 		return TenantDTO{}, apperr.ErrInternal.WithCause(err)

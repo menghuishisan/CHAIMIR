@@ -4,7 +4,6 @@ package sandbox
 import (
 	"chaimir/internal/contracts"
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -679,7 +678,7 @@ func (s *txStore) GetSandbox(ctx context.Context, tenantID, sandboxID int64) (Sa
 // ClaimSandboxWorkspaceRevision 原子比较并前进工作区 revision,阻止并发学生覆盖彼此修改。
 func (s *txStore) ClaimSandboxWorkspaceRevision(ctx context.Context, tenantID, sandboxID, expectedRevision int64) (int64, error) {
 	row, err := s.q.ClaimSandboxWorkspaceRevision(ctx, sqlcgen.ClaimSandboxWorkspaceRevisionParams{TenantID: tenantID, ID: sandboxID, ExpectedRevision: expectedRevision})
-	if errors.Is(err, pgx.ErrNoRows) {
+	if db.IsNoRows(err) {
 		return 0, apperr.ErrConflict.WithCause(err)
 	}
 	if err != nil {
@@ -775,7 +774,7 @@ func (s *txStore) ClaimSandboxRecycle(ctx context.Context, tenantID, sandboxID i
 		LeaseToken:     leaseToken,
 		LeaseSeconds:   int64(leaseDuration.Seconds()),
 	})
-	if errors.Is(err, pgx.ErrNoRows) {
+	if db.IsNoRows(err) {
 		return Sandbox{}, false, nil
 	}
 	if err != nil {
@@ -794,7 +793,7 @@ func (s *txStore) ClaimExpiredSandboxSnapshotCleanup(ctx context.Context, tenant
 	row, err := s.q.ClaimExpiredSandboxSnapshotCleanup(ctx, sqlcgen.ClaimExpiredSandboxSnapshotCleanupParams{
 		TenantID: tenantID, ID: sandboxID, LeaseToken: leaseToken, LeaseSeconds: int64(leaseDuration.Seconds()),
 	})
-	if errors.Is(err, pgx.ErrNoRows) {
+	if db.IsNoRows(err) {
 		return Sandbox{}, false, nil
 	}
 	if err != nil {
@@ -856,7 +855,7 @@ func (s *txStore) ClaimSandboxResources(ctx context.Context, tenantID, sandboxID
 	row, err := s.q.ClaimSandboxResources(ctx, sqlcgen.ClaimSandboxResourcesParams{
 		TenantID: tenantID, ID: sandboxID, LeaseToken: token, LeaseSeconds: int64(leaseDuration.Seconds()), ExpectedStatus: expectedStatus,
 	})
-	if errors.Is(err, pgx.ErrNoRows) {
+	if db.IsNoRows(err) {
 		return Sandbox{}, false, nil
 	}
 	if err != nil {

@@ -20,8 +20,6 @@ import (
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // RegisterRuntime 注册或更新运行时声明式适配器清单。
@@ -679,7 +677,7 @@ func (s *Service) prepullRuntimeImage(ctx context.Context, runtimeID, imageID in
 		}
 		// 镜像行锁使首次插入也串行；仅复用仍在原始总预算内的同摘要尝试。
 		existing, err := tx.GetCompositionPrepullForUpdate(ctx, imageID, compositionDigest)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if err != nil && !db.IsNoRows(err) {
 			return apperr.ErrSandboxImagePrepullFailed.WithCause(err)
 		}
 		budget := timeDurationSeconds(s.cfg.PrepullTimeoutSeconds) + timeDurationSeconds(s.cfg.ReadyTimeoutSeconds)
