@@ -188,17 +188,21 @@ ROLLBACK;
 """, application=True)
 
 
+def sqlc_one_query(module, name):
+    source = (ROOT / f"backend/db/queries/{module}.sql").read_text(encoding="utf-8")
+    _, marker, remainder = source.partition(f"-- name: {name} :one\n")
+    require(marker, f"missing {module} sqlc query {name}")
+    query, _, _ = remainder.partition("\n-- name:")
+    return query.strip()
+
+
 def verify_submission_read(sql):
-    source = (ROOT / "backend/db/queries/teaching.sql").read_text(encoding="utf-8")
     submission_id = int(sql(f"SET app.tenant_id = '{SCHOOL_ID}'; "
                             "SELECT id FROM submission ORDER BY id LIMIT 1", application=True).splitlines()[-1])
 
     def read_only(name, *, error=None):
-        _, marker, remainder = source.partition(f"-- name: {name} :one\n")
-        require(marker, f"missing teaching sqlc query {name}")
-        query, _, _ = remainder.partition("\n-- name:")
         return sql(f"BEGIN READ ONLY; SET LOCAL app.tenant_id = '{SCHOOL_ID}'; "
-                   f"PREPARE submission_lookup (bigint, bigint) AS {query.strip()} "
+                   f"PREPARE submission_lookup (bigint, bigint) AS {sqlc_one_query('teaching', name)} "
                    f"EXECUTE submission_lookup({SCHOOL_ID}, {submission_id}); ROLLBACK;",
                    application=True, error=error)
 
@@ -206,6 +210,34 @@ def verify_submission_read(sql):
     require(any(row.startswith(f"{submission_id}|{SCHOOL_ID}|") for row in rows),
             "submission feedback must return the committed row in a read-only transaction")
     read_only("GetSubmission", error="cannot execute SELECT FOR UPDATE in a read-only transaction")
+
+
+def verify_checkpoint_binding_order(sql):
+    fixture = sql(f"SET app.tenant_id = '{SCHOOL_ID}'; "
+                  "SELECT instance_id, quote_literal(checkpoint_id), max(id) OVER () "
+                  "FROM checkpoint_result ORDER BY id LIMIT 1", application=True)
+    instance, checkpoint, highest = fixture.splitlines()[-1].split("|")
+    old, new = int(highest) + 1, int(highest) + 2
+    query = sqlc_one_query("experiment", "UpsertCheckpointResult")
+    rows = sql(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+PREPARE bind_checkpoint AS {query}
+EXECUTE bind_checkpoint({new}, {SCHOOL_ID}, {instance}, {checkpoint}, '2', false, '0', NULL, '{{"step": 2}}');
+EXECUTE bind_checkpoint({old}, {SCHOOL_ID}, {instance}, {checkpoint}, '1', false, '0', NULL, '{{"step": 1}}');
+EXECUTE bind_checkpoint({new}, {SCHOOL_ID}, {instance}, {checkpoint}, '2', true, '5', 'result', '{{"step": 2}}');
+SELECT id, judge_task_ref, passed, score, detail_ref, binding_output->>'step' FROM checkpoint_result
+WHERE tenant_id = {SCHOOL_ID} AND instance_id = {instance} AND checkpoint_id = {checkpoint};
+ROLLBACK;
+""", application=True).splitlines()
+    current_prefix = f"{new}|{SCHOOL_ID}|{instance}|"
+    stale_prefix = f"{old}|{SCHOOL_ID}|{instance}|"
+    require(sum(row.startswith(current_prefix) for row in rows) == 2,
+            "checkpoint must accept the newer binding and its result")
+    require(not any(row.startswith(stale_prefix) for row in rows),
+            "checkpoint must return no binding for the older submission")
+    require(f"{new}|2|t|5.00|result|2" in rows,
+            "current checkpoint must retain the newer task and binding output when its result arrives")
 
 
 def verify_database(args, host_env, cfg, psql, mode):
@@ -746,6 +778,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
     verify_session_schema(sql)
     seeded = verify_seed()
     verify_submission_read(sql)
+    verify_checkpoint_binding_order(sql)
     grades = f"""
 SET app.tenant_id = '{SCHOOL_ID}';
 SELECT grades_locked, grade_lock_revision FROM course;
