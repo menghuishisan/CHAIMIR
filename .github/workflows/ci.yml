@@ -40,6 +40,9 @@ jobs:
           entrypoint="$RUNNER_TEMP/chaimir-op-geth-entrypoint"
           CGO_ENABLED=0 go build -o "$entrypoint" entrypoint.go
           bash entrypoint_test.sh "$entrypoint"
+      - name: Verify Fabric process and channel lifecycle without Docker
+        working-directory: images/runtime/fabric
+        run: bash entrypoint_test.sh
       - name: Verify backend CLI rejects unsupported arguments before configuration
         working-directory: backend
         shell: bash

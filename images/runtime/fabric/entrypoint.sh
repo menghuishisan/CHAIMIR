@@ -236,40 +236,91 @@ export CORE_PEER_TLS_CLIENTKEY_FILE="${PEER_TLS_CLIENT_KEY}"
 export CORE_PEER_TLS_SERVERHOSTOVERRIDE=peer0
 export CORE_OPERATIONS_LISTENADDRESS=127.0.0.1:9444
 
+orderer_pid=
+peer_pid=
+channel_pid=
+stop_status=0
+
+cleanup_processes() {
+  local pid
+  trap '' INT TERM
+  for pid in "${channel_pid}" "${peer_pid}" "${orderer_pid}"; do
+    [[ -z "${pid}" ]] || kill -TERM "${pid}" 2>/dev/null || true
+  done
+  wait || true
+}
+trap cleanup_processes EXIT
+# Defer exit until any newly started child has been recorded in $!.
+trap 'stop_status=130' INT
+trap 'stop_status=143' TERM
+
+check_stop() {
+  if (( stop_status != 0 )); then
+    exit "${stop_status}"
+  fi
+}
+
+check_process() {
+  local name=$1
+  local -n pid=$2
+  local status=0
+  if ! kill -0 "${pid}" 2>/dev/null; then
+    wait "${pid}" || status=$?
+    pid=
+    check_stop
+    echo "Fabric ${name} exited unexpectedly: status=${status}; see ${ROOT}/${name}.log" >&2
+    exit "$((status == 0 ? 1 : status))"
+  fi
+}
+
+check_processes() {
+  check_stop
+  check_process orderer orderer_pid
+  check_process peer peer_pid
+}
+
+channel_command() {
+  local log=$1 status=0
+  shift
+  check_processes
+  CORE_PEER_ADDRESS=127.0.0.1:7051 timeout --foreground --kill-after=1s 10s peer channel "$@" >>"${log}" 2>&1 &
+  channel_pid=$!
+  check_stop
+  wait "${channel_pid}" || status=$?
+  check_stop
+  channel_pid=
+  check_processes
+  return "${status}"
+}
+
+prepare_channel() {
+  local attempt block="${ROOT}/channel.block"
+  for ((attempt = 1; attempt <= 30; attempt++)); do
+    if channel_command "${CHANNEL_JOIN_LOG}" getinfo -c "${CHANNEL_NAME}"; then
+      return
+    fi
+    if [[ ! -s "${block}" ]]; then
+      channel_command "${CHANNEL_CREATE_LOG}" create -o 127.0.0.1:7050 -c "${CHANNEL_NAME}" -f "${ROOT}/channel.tx" --outputBlock "${block}" --tls --cafile "${ORDERER_TLS_ROOT_CA}" --clientauth --certfile "${ORDERER_TLS_CLIENT_CERT}" --keyfile "${ORDERER_TLS_CLIENT_KEY}" --ordererTLSHostnameOverride orderer || true
+    fi
+    if [[ -s "${block}" ]] && channel_command "${CHANNEL_JOIN_LOG}" join -b "${block}" &&
+      channel_command "${CHANNEL_JOIN_LOG}" getinfo -c "${CHANNEL_NAME}"; then
+      return
+    fi
+    sleep 1
+  done
+  echo "Fabric peer cannot read channel ${CHANNEL_NAME}; see ${CHANNEL_CREATE_LOG} and ${CHANNEL_JOIN_LOG}" >&2
+  exit 1
+}
+
 orderer >"${ROOT}/orderer.log" 2>&1 &
 orderer_pid=$!
+check_stop
 peer node start >"${ROOT}/peer.log" 2>&1 &
 peer_pid=$!
-cleanup_processes() {
-  local cleanup_status=0
-  for pid in "${peer_pid}" "${orderer_pid}"; do
-    if kill -0 "${pid}" 2>/dev/null; then
-      if ! kill "${pid}" 2>/dev/null; then
-        echo "Fabric 子进程终止失败: pid=${pid}" >&2
-        cleanup_status=1
-      fi
-    fi
-  done
-  return "${cleanup_status}"
-}
-trap cleanup_processes EXIT INT TERM
+prepare_channel
 
-for attempt in $(seq 1 30); do
-  # orderer 就绪后 channel 创建可能立即完成,而 peer 仍在打开账本。
-  # 创建和加入必须处于同一个有界状态机中,只重试尚未就绪的操作。
-  if [[ ! -s "${ROOT}/channel.block" ]]; then
-    if ! CORE_PEER_ADDRESS=127.0.0.1:7051 peer channel create -o 127.0.0.1:7050 -c "${CHANNEL_NAME}" -f "${ROOT}/channel.tx" --outputBlock "${ROOT}/channel.block" --tls --cafile "${ORDERER_TLS_ROOT_CA}" --clientauth --certfile "${ORDERER_TLS_CLIENT_CERT}" --keyfile "${ORDERER_TLS_CLIENT_KEY}" --ordererTLSHostnameOverride orderer >>"${CHANNEL_CREATE_LOG}" 2>&1; then
-      echo "channel create 尚未就绪,将在有界重试中继续" >>"${CHANNEL_CREATE_LOG}"
-    fi
-  fi
-  if [[ -s "${ROOT}/channel.block" ]] && CORE_PEER_ADDRESS=127.0.0.1:7051 peer channel join -b "${ROOT}/channel.block" >>"${CHANNEL_JOIN_LOG}" 2>&1; then
-    break
-  fi
+# wait -n can skip a child that finished before the wait and block on the survivor.
+while true; do
+  check_processes
   sleep 1
 done
-
-if [[ ! -s "${ROOT}/channel.block" ]] || ! kill -0 "${orderer_pid}" 2>/dev/null || ! kill -0 "${peer_pid}" 2>/dev/null; then
-  cat "${CHANNEL_CREATE_LOG}" "${CHANNEL_JOIN_LOG}" "${ROOT}/orderer.log" "${ROOT}/peer.log" >&2
-  exit 1
-fi
-wait "${peer_pid}"
