@@ -150,10 +150,10 @@ function Update-SimAdapterDigests {
 function Update-ImageAttestations {
     param(
         $Document,
+        $AttestationEnv,
         [hashtable]$Digests,
         [hashtable]$VerifiedDigests
     )
-    $attestationEnv = Read-ChaimirAttestationEnv -Document $Document
     $registry = $attestationEnv.Registry
     $source = "$($Document.Path) PLATFORM_IMAGE_ATTESTATIONS_JSON"
     $existing = Read-ChaimirPlatformAttestations -Json $attestationEnv.Proof.Value -Registry $registry -Source $source
@@ -184,7 +184,9 @@ function Update-ImageAttestations {
     Write-ChaimirAttestationProjection -Document $Document -Env $attestationEnv -Json $json
 }
 
-$fragments = Read-ChaimirDigestFragments -Directory $FragmentsPath
+$deployEnv = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\config\chaimir.env")
+$deployProof = Read-ChaimirAttestationEnv -Document $deployEnv
+$fragments = Read-ChaimirDigestFragments -Directory $FragmentsPath -Registry $deployProof.Registry
 $catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
 foreach ($image in $fragments.Keys) {
     if (-not $catalog.ContainsKey($image)) {
@@ -225,14 +227,14 @@ $kustomizations = @(
     (Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\components\middleware\kustomization.yaml"))
 )
 $backendExample = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "backend\.env.example")
-$deployEnv = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\config\chaimir.env")
 $backendEnvPath = Join-Path $RepoRoot "backend\.env"
-$proofEnvs = @($deployEnv)
 $documents = $kustomizations + @($backendExample, $deployEnv)
 if (Test-Path -LiteralPath $backendEnvPath) {
     $backendEnv = Read-ChaimirProjectionDocument -Path $backendEnvPath
-    $proofEnvs += $backendEnv
+    $backendProof = Read-ChaimirAttestationEnv -Document $backendEnv -ExpectedRegistry $deployProof.Registry
     $documents += $backendEnv
+} else {
+    $backendEnv = $null
 }
 
 foreach ($document in $kustomizations) {
@@ -241,8 +243,9 @@ foreach ($document in $kustomizations) {
 foreach ($document in @($backendExample, $deployEnv)) {
     Update-SimAdapterDigests -Document $document -Digests $merged
 }
-foreach ($document in $proofEnvs) {
-    Update-ImageAttestations -Document $document -Digests $merged -VerifiedDigests $fragments
+Update-ImageAttestations -Document $deployEnv -AttestationEnv $deployProof -Digests $merged -VerifiedDigests $fragments
+if ($null -ne $backendEnv) {
+    Update-ImageAttestations -Document $backendEnv -AttestationEnv $backendProof -Digests $merged -VerifiedDigests $fragments
 }
 
 Write-ChaimirDigestLock -Path $lockPath -Items $merged

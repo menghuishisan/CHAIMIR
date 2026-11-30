@@ -12,7 +12,7 @@ inputs:
   tag:
     description: 镜像标签
     required: true
-  candidate-locks:
+  candidate-fragments:
     description: 当前批次上游镜像的 digest 锁片段目录
     required: false
     default: ""
@@ -78,7 +78,7 @@ runs:
       env:
         IMAGE: ${{ inputs.image }}
         REGISTRY: ${{ inputs.registry }}
-        CANDIDATE_LOCKS: ${{ inputs.candidate-locks }}
+        CANDIDATE_FRAGMENTS: ${{ inputs.candidate-fragments }}
         REQUIRED_CANDIDATES: ${{ inputs.required-candidates }}
       run: |
         Import-Module ./images/lib/ImageMetadata.psm1
@@ -89,7 +89,7 @@ runs:
         $logical = $env:IMAGE.Substring($prefix.Length)
         if ($logical -cnotmatch '^[a-z0-9-]+/[a-z0-9-]+$') { throw "无效的逻辑镜像名: $logical" }
         $lock = Read-ChaimirDigestLock -Path ./images/image-digests.lock -Required
-        $candidate = if ($env:CANDIDATE_LOCKS) { Read-ChaimirDigestFragments -Directory $env:CANDIDATE_LOCKS } else { @{} }
+        $candidate = if ($env:CANDIDATE_FRAGMENTS) { Read-ChaimirDigestFragments -Directory $env:CANDIDATE_FRAGMENTS -Registry $env:REGISTRY } else { @{} }
         foreach ($image in ($env:REQUIRED_CANDIDATES -split ' ')) {
             if ($image -and -not $candidate.ContainsKey($image)) { throw "当前构建缺少上游镜像的候选 digest: $image" }
         }
@@ -103,7 +103,6 @@ runs:
         $supplyChain = Read-ChaimirImageSupplyChain -ManifestPath $manifest
         $lines = @(foreach ($key in $resolved.Keys) { "$key=$($resolved[$key])" })
         $delimiter = [guid]::NewGuid().ToString('N')
-        ('logical=' + $logical) >> $env:GITHUB_OUTPUT
         "context=$($paths.Context)", "dockerfile=$($paths.Dockerfile)" >> $env:GITHUB_OUTPUT
         @("args<<$delimiter") + @($lines | Where-Object { $_ }) + @($delimiter) >> $env:GITHUB_OUTPUT
         @("trivy_skip_files<<$delimiter") + $supplyChain.TrivySkipFiles + @($delimiter) >> $env:GITHUB_OUTPUT
@@ -187,7 +186,6 @@ runs:
           echo "无法解析镜像 digest: ${{ inputs.image }}:${{ inputs.tag }}" >&2
           exit 1
         fi
-        echo "digest=$digest" >> "$GITHUB_OUTPUT"
         echo "digest_ref=${{ inputs.image }}@$digest" >> "$GITHUB_OUTPUT"
 
     - name: Cosign 签名并验签(未验证不得晋升)
@@ -217,9 +215,8 @@ runs:
       id: digest-lock
       shell: pwsh
       env:
-        LOGICAL: ${{ steps.image-inputs.outputs.logical }}
-        DIGEST: ${{ steps.digest.outputs.digest }}
+        VERIFIED_REF: ${{ steps.digest.outputs.digest_ref }}
       run: |
         Import-Module ./images/lib/ImageMetadata.psm1
-        $path = Write-ChaimirDigestFragment -Directory 'image-digest-artifacts' -Image $env:LOGICAL -Digest $env:DIGEST
+        $path = Write-ChaimirDigestFragment -Directory 'image-digest-artifacts' -Reference $env:VERIFIED_REF
         Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('path=' + $path) -Encoding utf8

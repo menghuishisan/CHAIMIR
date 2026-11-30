@@ -421,8 +421,8 @@ if ($blockedItems.Count -eq 0 -and $deliverFragments) {
     $staging = Join-Path $target.Parent.FullName ('.digest-' + [guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($staging)
     try {
-        foreach ($item in $items) {
-            Write-ChaimirDigestFragment -Directory $staging -Image $item.Image -Digest $item.Digest | Out-Null
+        foreach ($proof in $attestations) {
+            Write-ChaimirDigestFragment -Directory $staging -Reference $proof.image_url | Out-Null
         }
         [IO.Directory]::Move($staging, $target.FullName)
     } finally {

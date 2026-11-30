@@ -167,12 +167,13 @@ jobs:
       - name: 核对通用镜像 digest 批次
         shell: pwsh
         env:
+          REGISTRY: ${{ secrets.HARBOR_REGISTRY }}
           WAVE_0: ${{ needs.discover.outputs.wave_0 }}
           WAVE_1: ${{ needs.discover.outputs.wave_1 }}
           WAVE_2: ${{ needs.discover.outputs.wave_2 }}
         run: |
           Import-Module ./images/lib/ImageMetadata.psm1
-          $items = Read-ChaimirDigestFragments -Directory ./image-digest-artifacts
+          $items = Read-ChaimirDigestFragments -Directory ./image-digest-artifacts -Registry $env:REGISTRY
           $expected = @(foreach ($wave in @($env:WAVE_0, $env:WAVE_1, $env:WAVE_2)) { (ConvertFrom-Json $wave).include | ForEach-Object { $_.logical } })
           if ($items.Count -ne $expected.Count -or ($expected | Where-Object { -not $items.ContainsKey($_) })) {
               throw 'digest 批次与构建矩阵不一致，拒绝发布片段'

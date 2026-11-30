@@ -1,6 +1,11 @@
 # ImageMetadata 提供镜像 manifest 与 digest 锁的共享读取、校验和写入能力。
 Set-StrictMode -Version Latest
-$script:DigestLockEntryPattern = '\A(?<Image>[a-z0-9-]+/[a-z0-9-]+) (?<Digest>sha256:[0-9a-f]{64})\z'
+$registryHost = '[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]+)?'
+$logicalImage = '(?<Image>[a-z0-9-]+/[a-z0-9-]+)'
+$imageDigest = '(?<Digest>sha256:[0-9a-f]{64})'
+$script:RegistryHostPattern = "\A$registryHost\z"
+$script:ImageReferencePattern = "\A(?<Registry>$registryHost)/$logicalImage@$imageDigest\z"
+$script:DigestLockEntryPattern = "\A$logicalImage $imageDigest\z"
 
 # Get-ChaimirYamlValue 从简单 YAML 行集合读取指定键值。
 function Get-ChaimirYamlValue {
@@ -252,7 +257,7 @@ function Read-ChaimirAttestationEnv {
         $entries[$key] = @{ Index = $i; Value = $Matches.Value }
     }
     $registry = ([string]$entries['IMAGE_REGISTRY'].Value).Trim()
-    if ($registry -cnotmatch '\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]+)?\z') {
+    if ($registry -cnotmatch $script:RegistryHostPattern) {
         throw "$($Document.Path): IMAGE_REGISTRY must be a canonical registry host or host:port"
     }
     if ($ExpectedRegistry -and $registry -cne $ExpectedRegistry) {
@@ -287,10 +292,10 @@ function Read-ChaimirPlatformAttestations {
         throw "$Source must be a JSON array"
     }
     $index = @{}
-    $pattern = '\A' + [regex]::Escape($Registry) + '/(?<Image>[a-z0-9-]+/[a-z0-9-]+)@(?<Digest>sha256:[0-9a-f]{64})\z'
     $fields = 'image_url', 'digest', 'cosign_verified', 'trivy_status'
     foreach ($proof in $records) {
-        if ($proof -isnot [pscustomobject] -or $proof.image_url -isnot [string] -or $proof.image_url -cnotmatch $pattern) {
+        if ($proof -isnot [pscustomobject] -or $proof.image_url -isnot [string] -or
+            $proof.image_url -cnotmatch $script:ImageReferencePattern -or $Matches.Registry -cne $Registry) {
             throw "$Source contains an invalid image reference for registry $Registry"
         }
         $logical = $Matches.Image
@@ -642,34 +647,39 @@ function Assert-ChaimirImageSelection {
     }
 }
 function Read-ChaimirDigestFragments {
-    param([string]$Directory)
+    param([string]$Directory, [string]$Registry)
+    if ($Registry -cnotmatch $script:RegistryHostPattern) { throw 'Digest fragment reader requires a canonical registry' }
     if (-not (Test-Path -LiteralPath $Directory -PathType Container)) {
         throw "缺少 digest 片段目录: $Directory"
     }
-    $files = @(Get-ChildItem -LiteralPath $Directory -Force)
+    $files = @(Get-ChildItem -LiteralPath $Directory -Force -ErrorAction Stop)
     if (-not $files.Count) { throw "digest 目录没有锁片段: $Directory" }
     $items = @{}
     foreach ($file in $files) {
         if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Name.StartsWith('.') -or $file.Extension -cne '.lock') {
             throw "digest 目录包含非片段条目: $($file.Name)"
         }
-        $fragment = Read-ChaimirDigestLock -Path $file.FullName -Required
-        if ($fragment.Count -ne 1) { throw "每个 digest 片段须且只能声明一个镜像: $($file.Name)" }
-        foreach ($image in $fragment.Keys) {
-            if ($items.ContainsKey($image)) { throw "digest 锁片段重复声明 $image" }
-            $items[$image] = $fragment[$image]
+        $lines = @(Get-Content -LiteralPath $file.FullName -ErrorAction Stop)
+        if ($lines.Count -ne 1 -or $lines[0] -cnotmatch $script:ImageReferencePattern) {
+            throw "Expected one verified image reference: $($file.Name)"
         }
+        if ($Matches.Registry -cne $Registry) { throw "Verified registry does not match $Registry`: $($file.Name)" }
+        $image = $Matches.Image
+        if ($items.ContainsKey($image)) { throw "digest 锁片段重复声明 $image" }
+        $items[$image] = $Matches.Digest
     }
     return $items
 }
 
 function Write-ChaimirDigestFragment {
-    param([string]$Directory, [string]$Image, [string]$Digest)
-    $name = $Image.Replace('/', '_') + '.lock'
+    param([string]$Directory, [string]$Reference)
+    $ErrorActionPreference = 'Stop'
+    if ($Reference -cnotmatch $script:ImageReferencePattern) { throw 'Expected a verified image reference' }
+    $name = $Matches.Image.Replace('/', '_') + '.lock'
+    $absoluteDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Directory)
+    [void][IO.Directory]::CreateDirectory($absoluteDirectory)
     $path = Join-Path $Directory $name
-    $items = @{}
-    $items[$Image] = $Digest
-    Write-ChaimirDigestLock -Path $path -Items $items
+    [IO.File]::WriteAllText((Join-Path $absoluteDirectory $name), "$Reference`n", [Text.Encoding]::ASCII)
     return $path
 }
 

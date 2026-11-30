@@ -149,9 +149,12 @@ def image_digest_artifacts():
     module_path = 'images/lib/ImageMetadata.psm1'
     action = yaml.safe_load((root / action_path / 'action.yml').read_text(encoding='utf-8'))
     steps = action['runs']['steps']
+    resolve = next(step for step in steps if step.get('id') == 'image-inputs')
     producer = next(step for step in steps if step.get('id') == 'digest-lock')
     proof = next(step for step in steps if 'cosign verify-attestation ' in step.get('run', ''))
     assert steps.index(producer) > steps.index(proof) and 'if' not in producer
+    assert producer['env']['VERIFIED_REF'] == '${{ steps.digest.outputs.digest_ref }}'
+    assert producer['env']['VERIFIED_REF'] in proof['run']
     assert action['outputs']['digest-lock']['value'] == '${{ steps.digest-lock.outputs.path }}'
     for workflow in ('backend', 'frontend', 'image-build-wave'):
         data = yaml.safe_load((root / '.github/workflows' / f'{workflow}.yml').read_text(encoding='utf-8'))
@@ -172,19 +175,43 @@ def image_digest_artifacts():
         (workspace / module_path).parent.mkdir(parents=True)
         shutil.copyfile(root / module_path, workspace / module_path)
         output = workspace / 'github-output'
-        logical, digest = 'service/cron', 'sha256:' + 'a' * 64
+        reference = 'registry.example.test:5000/service/cron@sha256:' + 'a' * 64
         command = "$ErrorActionPreference = 'Stop'\n" + producer['run']
 
         def produce(value):
             return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace, capture_output=True,
-                                  env=os.environ | {'GITHUB_OUTPUT': str(output), 'LOGICAL': logical, 'DIGEST': value})
+                                  env=os.environ | {'GITHUB_OUTPUT': str(output), 'VERIFIED_REF': value})
 
-        failed = produce(digest.upper())
+        failed = produce(reference.upper())
         assert failed.returncode != 0 and not output.exists() and not list(workspace.glob('**/*.lock')), failed
-        success = produce(digest)
+        success = produce(reference)
         assert success.returncode == 0, success
         key, _, path = output.read_text(encoding='utf-8-sig').strip().partition('=')
-        assert key == 'path' and (workspace / path).read_bytes() == f'{logical} {digest}\n'.encode('ascii')
+        assert key == 'path' and (workspace / path).read_bytes() == f'{reference}\n'.encode('ascii')
+
+        # Run the real dependency resolution step without executing a build.
+        for path in ('deploy/ci/trivy.env', 'images/image-digests.lock', 'images/service/backend/manifest.yaml',
+                     'images/service/backend/Dockerfile'):
+            (workspace / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / path, workspace / path)
+        candidates = workspace / 'build-inputs'
+        candidates.mkdir()
+        candidate = candidates / 'base_go-builder.lock'
+        registry = 'registry.example.test:5000'
+        digest = 'sha256:' + 'e' * 64
+        output = workspace / 'image-input-output'
+        env = os.environ | {'REGISTRY': registry, 'IMAGE': f'{registry}/service/backend', 'GITHUB_OUTPUT': str(output),
+                            'CANDIDATE_FRAGMENTS': str(candidates), 'REQUIRED_CANDIDATES': 'base/go-builder'}
+        command = "$ErrorActionPreference = 'Stop'\n$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\n" + resolve['run']
+        for host in ('foreign.example.test', registry):
+            candidate.write_text(f'{host}/base/go-builder@{digest}\n', encoding='ascii')
+            result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace, capture_output=True, env=env)
+            if host != registry:
+                assert result.returncode != 0 and b'Verified registry' in result.stderr, result
+            else:
+                assert result.returncode == 0, result
+                lines = output.read_text(encoding='utf-8-sig').splitlines()
+                assert f'GO_BUILDER_IMAGE={registry}/base/go-builder@{digest}' in lines, lines
     print('PASS verified image digest artifacts use one writer and reject invalid output')
 
 image_digest_artifacts()
@@ -237,9 +264,15 @@ def check_promotion_fragments():
             return subprocess.run([powershell, '-NoProfile', '-Command', command + options], cwd=repo, capture_output=True,
                                   env=os.environ | {'SYNC': str(sync)})
 
-        first, second, snapshot = (f'{name} sha256:{digit * 64}\n'.encode('ascii') for name, digit in zip(images, 'abc'))
+        def fragment(name, digest, registry='registry.example.test'):
+            return f'{registry}/{name}@{digest}\n'.encode('ascii')
+
+        entries = [(name, f'sha256:{digit * 64}') for name, digit in zip(images, 'abc')]
+        first, second, snapshot = (fragment(name, digest) for name, digest in entries)
         one, two = (fragments / f'{name}.lock' for name in ('one', 'two'))
-        for invalid, marker in (({one: first + second}, b'one.lock'), ({one: first, two: first}, b'service/backend')):
+        for invalid, marker in (({one: first + second}, b'one.lock'), ({one: first, two: first}, b'service/backend'),
+                                ({one: fragment(*entries[0], registry='foreign.example.test')}, b'Verified registry'),
+                                ({one: f'{entries[0][0]} {entries[0][1]}\n'.encode('ascii')}, b'one.lock')):
             for file, contents in invalid.items():
                 file.write_bytes(contents)
             result = promote()
@@ -291,7 +324,7 @@ def check_promotion_fragments():
             assert files_before() == rejected, result
         write_config(original)
         result = promote(' -ExpectedDigestLockPath ./source.lock')
-        assert result.returncode == 0 and lock.read_bytes() == snapshot + first + second, result
+        assert result.returncode == 0 and lock.read_bytes() == ''.join(f'{name} {digest}\n' for name, digest in sorted(entries)).encode('ascii'), result
         assert expected.read_bytes() == b'' and not local_config.exists(), result
         base_bytes = base.read_bytes()
         assert base_bytes.startswith('# miroir v\u00e9rifi\u00e9\n'.encode('utf-8')) and not base_bytes.endswith(b'\n')
@@ -312,12 +345,12 @@ def check_promotion_fragments():
         for verified in (one, two, fragments / 'snapshot.lock'):
             verified.unlink()
         before = files_before()
-        (fragments / 'upstream.lock').write_text('infra/upstream sha256:' + 'e' * 64 + '\n', encoding='ascii')
+        (fragments / 'upstream.lock').write_bytes(fragment('infra/upstream', 'sha256:' + 'e' * 64))
         result = promote()
         assert result.returncode != 0 and b'manifest.upstream.digest' in result.stderr, result
         assert files_before() == before, result
         upstream_digest = 'sha256:' + 'd' * 64
-        (fragments / 'upstream.lock').write_text(f'infra/upstream {upstream_digest}\n', encoding='ascii')
+        (fragments / 'upstream.lock').write_bytes(fragment('infra/upstream', upstream_digest))
         config_text = config_bytes.decode('utf-8-sig').replace('\r\n', '\n')
         records = json.loads(env[key])
         backend_proof = next(item for item in records if '/service/backend@' in item['image_url'])
@@ -332,6 +365,11 @@ def check_promotion_fragments():
             backend_proof[field] = original_value
         backend_proof['trivy_status'] = 'PASSED'
         write_config(config_text.replace(env[key], json.dumps(records)))
+        local_config.write_bytes(proof_env.replace('registry.example.test', 'foreign.example.test').encode('ascii'))
+        rejected = files_before()
+        result = promote()
+        assert result.returncode != 0 and b'IMAGE_REGISTRY' in result.stderr, result
+        assert files_before() == rejected, result
         local_config.write_bytes(proof_env.replace(f'{key}=[]', f'{key}=[{{').encode('ascii'))
         rejected = files_before()
         result = promote()
@@ -418,7 +456,7 @@ def check_wave_handoff():
         fragments = workspace / download['with']['path']
         fragments.mkdir()
         command = "$ErrorActionPreference = 'Stop'\n" + gate['run']
-        env = os.environ | {'WAVE_0': '{"include":[{"logical":"service/backend"}]}',
+        env = os.environ | {'REGISTRY': 'registry.example.test', 'WAVE_0': '{"include":[{"logical":"service/backend"}]}',
                             'WAVE_1': '{"include":[{"logical":"service/frontend"}]}',
                             'WAVE_2': '{"include":[]}'}
 
@@ -426,11 +464,14 @@ def check_wave_handoff():
             return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
                                   capture_output=True, env=env)
 
-        for name, digit in (('backend', 'a'), ('frontend', 'b')):
-            if name == 'frontend':
-                result = run_gate()
-                assert result.returncode != 0, result
-            (fragments / f'service_{name}.lock').write_text(f'service/{name} sha256:{digit * 64}\n', encoding='ascii')
+        (fragments / 'service_backend.lock').write_text(f'registry.example.test/service/backend@sha256:{"a" * 64}\n', encoding='ascii')
+        result = run_gate()
+        assert result.returncode != 0, result
+        frontend = fragments / 'service_frontend.lock'
+        frontend.write_text(f'foreign.example.test/service/frontend@sha256:{"b" * 64}\n', encoding='ascii')
+        result = run_gate()
+        assert result.returncode != 0 and b'Verified registry' in result.stderr, result
+        frontend.write_bytes(frontend.read_bytes().replace(b'foreign.example.test', b'registry.example.test'))
         before = {file.relative_to(workspace): file.read_bytes() for file in workspace.rglob('*.lock')}
         result = run_gate()
         assert result.returncode == 0, result
@@ -501,7 +542,8 @@ function Invoke-ChaimirProcess {
         candidates = repo / 'candidate.lock'
         tool_log = repo / 'calls.log'
         names = ('service/backend', 'service/frontend')
-        expected = {f'{name.replace("/", "_")}.lock': f'{name} {digest}\n'.encode('ascii') for name in names}
+        lock_entries = [f'{name} {digest}\n'.encode('ascii') for name in names]
+        expected = {f'{name.replace("/", "_")}.lock': f'{registry}/{name}@{digest}\n'.encode('ascii') for name in names}
         command = ('& $env:ATTEST -RepoRoot $PWD.Path -ConfigPath ./config.env -SecretPath ./secret.env '
                    '-DigestLock ./candidate.lock -Images @("service/backend", "service/frontend") '
                    '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -ToolMaxAttempts 1 -ToolTimeoutSeconds 17')
@@ -514,11 +556,11 @@ function Invoke-ChaimirProcess {
                                                     'DRIFT_LOCK': '1' if drift else '0',
                                                     'DRIFT_ENV': str(env_drift)})
 
-        candidates.write_bytes(expected['service_backend.lock'])
+        candidates.write_bytes(lock_entries[0])
         result = attest()
         assert result.returncode != 0 and b'service/frontend' in result.stderr, result
         assert not tool_log.exists() and not delivery.exists(), result
-        candidates.write_bytes(b''.join(expected.values()))
+        candidates.write_bytes(b''.join(lock_entries))
         result = attest(fail=True)
         assert result.returncode != 0 and tool_log.exists() and not delivery.exists(), (
             result, (repo / 'proof/image-attestations-blocked.json').read_text(encoding='utf-8'))
@@ -550,12 +592,12 @@ function Invoke-ChaimirProcess {
         assert tool_log.read_bytes() == calls and not upstream_fragments.exists(), result
         result = attest(invocation=upstream_command)
         assert result.returncode == 0, result
-        assert {file.read_text(encoding='ascii') for file in upstream_fragments.iterdir()} == {f'infra/upstream {upstream_digest}\n'}
+        assert {file.read_text(encoding='ascii') for file in upstream_fragments.iterdir()} == {f'{registry}/infra/upstream@{upstream_digest}\n'}
         upstream_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
         assert len(upstream_calls) == 6 and all(line.endswith(f'{registry}/infra/upstream@{upstream_digest}') for line in upstream_calls), upstream_calls
 
         formal_lock = repo / 'images/image-digests.lock'
-        formal_lock.write_bytes(b''.join(expected.values()))
+        formal_lock.write_bytes(b''.join(lock_entries))
         candidates.write_bytes(f'service/backend {upstream_digest}\n'.encode('ascii'))
         backend = repo / 'backend/.env'
         backend.parent.mkdir()
@@ -582,7 +624,8 @@ function Invoke-ChaimirProcess {
         assert tool_log.read_bytes() == calls and not (repo / 'refresh-proof').exists()
 
         result = attest(invocation=f'{base} -DigestFragmentsDir candidate-delivery -DigestLock ./candidate.lock')
-        assert result.returncode == 0 and (repo / 'refresh-proof/candidate-delivery/service_backend.lock').read_bytes() == candidates.read_bytes(), result
+        assert result.returncode == 0, result
+        assert (repo / 'refresh-proof/candidate-delivery/service_backend.lock').read_bytes() == f'{registry}/service/backend@{upstream_digest}\n'.encode('ascii')
         assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, backend_before)
         calls = tool_log.read_bytes()
         for path, contents, options in (
@@ -603,7 +646,7 @@ function Invoke-ChaimirProcess {
         result = attest(drift=True, invocation=f'{base} -RefreshEnv')
         assert result.returncode != 0 and f'service/frontend {upstream_digest}'.encode('ascii') in formal_lock.read_bytes(), result
         assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, backend_before)
-        formal_lock.write_bytes(b''.join(expected.values()))
+        formal_lock.write_bytes(b''.join(lock_entries))
         config_bytes = config.read_bytes()
         result = attest(env_drift=1, invocation=f'{base} -RefreshEnv')
         assert result.returncode != 0 and not backend.exists(), result

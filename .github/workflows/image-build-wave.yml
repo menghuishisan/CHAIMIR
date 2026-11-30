@@ -49,7 +49,7 @@ jobs:
         with:
           image: ${{ secrets.registry }}/${{ matrix.logical }}
           tag: ${{ github.sha }}
-          candidate-locks: ${{ inputs.download-candidates && 'image-input-digests' || '' }}
+          candidate-fragments: ${{ inputs.download-candidates && 'image-input-digests' || '' }}
           required-candidates: ${{ matrix.required_candidates }}
           registry: ${{ secrets.registry }}
           registry-username: ${{ secrets.registry-username }}
