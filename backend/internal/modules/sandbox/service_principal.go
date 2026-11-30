@@ -170,8 +170,7 @@ func (s *Service) ProgressSubscriptionForPrincipal(ctx context.Context, access c
 	if err != nil {
 		return "", contracts.SandboxProgressMessage{}, err
 	}
-	message := progressFromState(sb.Phase, sb.Status, "")
-	return progressTopic(sb.TenantID, sb.ID), contracts.SandboxProgressMessage{Phase: message.Phase, Status: message.Status, Stage: message.Stage, Message: message.Message, TraceID: message.TraceID}, nil
+	return progressTopic(sb.TenantID, sb.ID), progressFromState(sb.Phase, sb.Status, ""), nil
 }
 
 // ToolProxyTargetForPrincipal 返回业务授权主体可代理的 Web 工具内部目标。

@@ -241,12 +241,3 @@ type FileListResponse struct {
 	RelativePath string              `json:"relative_path"`
 	Entries      []FileEntryResponse `json:"entries"`
 }
-
-// ProgressMessage 描述 WebSocket 推送给前端的用户向沙箱进度。
-type ProgressMessage struct {
-	Phase   int16  `json:"phase"`
-	Status  int16  `json:"status"`
-	Stage   string `json:"stage"`
-	Message string `json:"message"`
-	TraceID string `json:"trace_id,omitempty"`
-}

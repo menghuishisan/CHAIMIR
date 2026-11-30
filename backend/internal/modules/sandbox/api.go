@@ -460,7 +460,7 @@ func (a sandboxAPI) progress(c *gin.Context) {
 		if err := a.svc.wsHub.Subscribe(conn, topic); err != nil {
 			return apperr.ErrSandboxToolProxyUnavailable.WithCause(err)
 		}
-		return conn.SendJSON(initial)
+		return conn.SendJSON(ws.TopicMessage[contracts.SandboxProgressMessage]{Topic: topic, Payload: initial})
 	}); err != nil {
 		response.Fail(c, apperr.ErrSandboxToolProxyUnavailable.WithCause(err))
 	}

@@ -338,5 +338,5 @@ func (s *Service) bindProgressConn(ctx context.Context, conn *ws.Conn, tenantID,
 	if err := s.wsHub.Subscribe(conn, topic); err != nil {
 		return apperr.ErrJudgeTaskStateInvalid.WithCause(err)
 	}
-	return conn.SendJSON(initial)
+	return conn.SendJSON(ws.TopicMessage[ProgressMessage]{Topic: topic, Payload: initial})
 }

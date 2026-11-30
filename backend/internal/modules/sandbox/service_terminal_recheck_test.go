@@ -30,6 +30,7 @@ import (
 	"chaimir/pkg/terminal"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 )
 
 type terminalRecheckTx struct {
@@ -162,6 +163,74 @@ func terminalRecheckFixture(t *testing.T) (*Service, *terminalRecheckTx, contrac
 		Principal: contracts.SandboxAccessPrincipal{AuthorizationID: 8, AuthorizationRevision: 1, SubjectTenantID: 9, SubjectAccountID: 10, SourceRef: sb.SourceRef},
 	}
 	return svc, tx, access
+}
+
+func TestSandboxProgressRouteSendsAuthorizedTopicSnapshot(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		accountID int64
+		allowed   bool
+	}{
+		{name: "owner", accountID: 6, allowed: true},
+		{name: "shared account", accountID: 7, allowed: true},
+		{name: "unrelated account", accountID: 8},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			svc, _, _ := terminalRecheckFixture(t)
+			hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{
+				ReadTimeout: time.Minute, WriteTimeout: time.Second, PingInterval: time.Minute, ReadLimit: 1024,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc.wsHub = hub
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Request = c.Request.WithContext(tenant.WithContext(c.Request.Context(), tenant.Identity{
+					TenantID: 5, AccountID: test.accountID,
+				}))
+			})
+			(sandboxAPI{svc: svc}).registerInteractiveSocketRoutes(router.Group("/api/v1/sandbox"))
+			server := httptest.NewServer(router)
+			defer server.Close()
+
+			dialer := websocket.Dialer{HandshakeTimeout: 2 * time.Second}
+			client, _, err := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/api/v1/sandbox/sandboxes/4/progress", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if err := client.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			kind, raw, err := client.ReadMessage()
+			if !test.allowed {
+				if !websocket.IsCloseError(err, websocket.CloseAbnormalClosure) {
+					t.Fatalf("unauthorized progress connection did not close before data: frame=%s err=%v", raw, err)
+				}
+				return
+			}
+			if err != nil || kind != websocket.TextMessage {
+				t.Fatalf("progress frame: kind=%d err=%v", kind, err)
+			}
+			var frame struct {
+				Topic   string `json:"topic"`
+				Payload struct {
+					Phase   int16  `json:"phase"`
+					Status  int16  `json:"status"`
+					Stage   string `json:"stage"`
+					Message string `json:"message"`
+				} `json:"payload"`
+			}
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				t.Fatal(err)
+			}
+			if frame.Topic != "tenant:5:sandbox:4:progress" || frame.Payload.Phase != SandboxPhaseFullyReady ||
+				frame.Payload.Status != SandboxStatusIdle || frame.Payload.Stage == "" || frame.Payload.Message == "" {
+				t.Fatalf("invalid first progress snapshot: %s", raw)
+			}
+		})
+	}
 }
 
 func TestTerminalTargetsDoNotUpdateActivity(t *testing.T) {

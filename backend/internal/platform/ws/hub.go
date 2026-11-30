@@ -56,6 +56,12 @@ type outboundMessage struct {
 	written     chan error
 }
 
+// TopicMessage is the wire envelope for a snapshot or live update on a topic.
+type TopicMessage[T any] struct {
+	Topic   string `json:"topic"`
+	Payload T      `json:"payload"`
+}
+
 // SessionKey 标识一条需要单端互斥的连接主体；Scope 允许同一账号在不同受控资源上独立连接和精确撤销。
 type SessionKey struct {
 	TenantID  int64

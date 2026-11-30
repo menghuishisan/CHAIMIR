@@ -261,7 +261,7 @@ type SandboxTerminalTarget struct {
 	Command   []string `json:"command"`
 }
 
-// SandboxProgressMessage 是受控进度订阅的初始用户向状态。
+// SandboxProgressMessage 是初始快照和后续推送共用的用户向沙箱进度负载。
 type SandboxProgressMessage struct {
 	Phase   int16  `json:"phase"`
 	Status  int16  `json:"status"`

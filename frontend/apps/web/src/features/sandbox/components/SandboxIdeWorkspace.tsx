@@ -4,29 +4,21 @@ import {
   FileCode, FolderOpen, Link2, RefreshCw, SquareTerminal, TriangleAlert, Wrench,
 } from 'lucide-react'
 import {
-  SandboxPhase, SandboxStatus, SandboxToolKind,
+  SandboxStatus, SandboxToolKind,
 } from '@chaimir/api-client'
 import { Button, ChainProgress, Tabs, TabsContent, TabsList, TabsTrigger } from '@chaimir/ui'
 import { useTicketedWebSocket } from '../../../hooks/useTicketedWebSocket'
 import { sandboxPhaseLabel } from '../../../utils/labels/sandbox'
 import { traceHintText, userFacingErrorMessage } from '../../../utils/userFacingError'
-import { SANDBOX_PHASES, SANDBOX_STATUSES } from '../options'
+import { SANDBOX_PHASES } from '../options'
 import { isSandboxReadyForOperation } from '../rules'
-import { asRecord } from '../dynamicSpec'
+import { parseProgress, type SandboxProgress } from '../progress'
 import { FilesPanel } from './workspace/FilesPanel'
 import { TerminalPanel } from './workspace/TerminalPanel'
 import { ChainPanel } from './workspace/ChainPanel'
 import { CommandPanel, WebToolPanel } from './workspace/ToolsPanel'
 import type { SandboxWorkspaceApi, SandboxWorkspaceHandle, SandboxWorkspaceInstance } from './workspace/types'
 export type { SandboxWorkspaceApi, SandboxWorkspaceHandle } from './workspace/types'
-
-interface SandboxProgress {
-  phase: SandboxPhase
-  status: SandboxStatus
-  stage: string
-  message: string
-  trace_id?: string
-}
 
 export interface SandboxIdeWorkspaceProps {
   sandboxId: string
@@ -437,36 +429,4 @@ function SandboxIdeWorkspaceSession({
       </Tabs>
     </div>
   )
-}
-
-// 推送只补充说明；非法或其他阶段的消息不能开放操作。
-function parseProgress(data: string): SandboxProgress | undefined {
-  let raw: unknown
-  try {
-    raw = JSON.parse(data)
-  } catch {
-    console.error('[sandbox] 进度推送不是合法 JSON')
-    return undefined
-  }
-  const record = asRecord(raw)
-  if (!record) return undefined
-  // 统一通道会把业务负载放在 payload 里,直连时就是负载本身
-  const body = asRecord(record.payload) ?? record
-  if (typeof body.stage !== 'string' || typeof body.message !== 'string') return undefined
-  if (!isSandboxPhase(body.phase) || !isSandboxStatus(body.status)) return undefined
-  return {
-    phase: body.phase,
-    status: body.status,
-    stage: body.stage,
-    message: body.message,
-    trace_id: typeof body.trace_id === 'string' ? body.trace_id : undefined,
-  }
-}
-
-function isSandboxPhase(value: unknown): value is SandboxPhase {
-  return typeof value === 'number' && (SANDBOX_PHASES as readonly number[]).includes(value)
-}
-
-function isSandboxStatus(value: unknown): value is SandboxStatus {
-  return typeof value === 'number' && (SANDBOX_STATUSES as readonly number[]).includes(value)
 }

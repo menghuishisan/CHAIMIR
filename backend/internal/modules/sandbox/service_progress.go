@@ -16,10 +16,10 @@ func progressTopic(tenantID, sandboxID int64) string {
 }
 
 // ProgressSubscription 校验沙箱归属并返回进度主题和当前快照。
-func (s *Service) ProgressSubscription(ctx context.Context, tenantID, accountID, sandboxID int64) (string, ProgressMessage, error) {
+func (s *Service) ProgressSubscription(ctx context.Context, tenantID, accountID, sandboxID int64) (string, contracts.SandboxProgressMessage, error) {
 	sb, err := s.sandboxForOwner(ctx, tenantID, accountID, sandboxID)
 	if err != nil {
-		return "", ProgressMessage{}, err
+		return "", contracts.SandboxProgressMessage{}, err
 	}
 	return progressTopic(tenantID, sandboxID), progressFromState(sb.Phase, sb.Status, ""), nil
 }
@@ -37,25 +37,28 @@ func (s *Service) broadcastProgress(ctx context.Context, tenantID, sandboxID int
 	}
 }
 
-func progressFromState(phase, status int16, traceID string) ProgressMessage {
+func progressFromState(phase, status int16, traceID string) contracts.SandboxProgressMessage {
+	message := contracts.SandboxProgressMessage{Phase: phase, Status: status}
 	switch status {
 	case SandboxStatusFailed:
-		return ProgressMessage{Phase: phase, Status: status, Stage: SandboxProgressStageFailed, Message: "实验环境准备失败,请稍后重试", TraceID: traceID}
+		message.Stage, message.Message, message.TraceID = SandboxProgressStageFailed, "实验环境准备失败,请稍后重试", traceID
 	case SandboxStatusPaused:
-		return ProgressMessage{Phase: phase, Status: status, Stage: SandboxProgressStagePaused, Message: "实验环境已暂停，恢复后可继续"}
+		message.Stage, message.Message = SandboxProgressStagePaused, "实验环境已暂停，恢复后可继续"
 	case SandboxStatusDestroyed:
-		return ProgressMessage{Phase: phase, Status: status, Stage: SandboxProgressStageDestroyed, Message: "实验环境已释放"}
+		message.Stage, message.Message = SandboxProgressStageDestroyed, "实验环境已释放"
 	case SandboxStatusRecycling:
-		return ProgressMessage{Phase: phase, Status: status, Stage: SandboxProgressStageRecycling, Message: "实验环境正在释放"}
-	}
-	switch phase {
-	case SandboxPhaseReady:
-		return ProgressMessage{Phase: phase, Status: status, Stage: SandboxProgressStageReady, Message: "节点已就绪,可进入"}
-	case SandboxPhaseInitializing:
-		return ProgressMessage{Phase: phase, Status: status, Stage: SandboxProgressStageInitializing, Message: "实验环境正在初始化"}
-	case SandboxPhaseFullyReady:
-		return ProgressMessage{Phase: phase, Status: status, Stage: SandboxProgressStageReady, Message: "实验环境已就绪"}
+		message.Stage, message.Message = SandboxProgressStageRecycling, "实验环境正在释放"
 	default:
-		return ProgressMessage{Phase: phase, Status: status, Stage: SandboxProgressStageAllocating, Message: "实验环境正在准备"}
+		switch phase {
+		case SandboxPhaseReady:
+			message.Stage, message.Message = SandboxProgressStageReady, "节点已就绪,可进入"
+		case SandboxPhaseInitializing:
+			message.Stage, message.Message = SandboxProgressStageInitializing, "实验环境正在初始化"
+		case SandboxPhaseFullyReady:
+			message.Stage, message.Message = SandboxProgressStageReady, "实验环境已就绪"
+		default:
+			message.Stage, message.Message = SandboxProgressStageAllocating, "实验环境正在准备"
+		}
 	}
+	return message
 }

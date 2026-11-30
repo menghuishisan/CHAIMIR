@@ -105,18 +105,10 @@ func (s *Service) deliverPush(evt contracts.NotifyPushRequestedEvent) error {
 	if err := ValidatePushTopic(evt.TenantID, topic); err != nil {
 		return err
 	}
-	data, err := encodePushEnvelope(topic, evt.Payload)
+	data, err := jsonx.AnyBytes(ws.TopicMessage[json.RawMessage]{Topic: topic, Payload: evt.Payload}, apperr.ErrNotifyPushFailed)
 	if err != nil {
 		return err
 	}
 	s.hub.Broadcast(topic, data)
 	return nil
-}
-
-// encodePushEnvelope 保持业务模块已经序列化的负载字节不变,只补充 M10 统一 topic 信封。
-func encodePushEnvelope(topic string, payload json.RawMessage) ([]byte, error) {
-	return jsonx.AnyBytes(struct {
-		Topic   string          `json:"topic"`
-		Payload json.RawMessage `json:"payload"`
-	}{Topic: topic, Payload: payload}, apperr.ErrNotifyPushFailed)
 }
