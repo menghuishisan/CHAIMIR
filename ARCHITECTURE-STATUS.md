@@ -507,3 +507,8 @@
 
 - 后端在本地执行 `go -C backend test -count=1 ./...`、`go -C backend vet ./...`、`go -C backend build ./...`，三项均通过。
 - 沙箱文件面板是 `mountMonacoEditor` 的实际调用方，打开文件后动态加载 Monaco，按语言按需创建同源 Worker。现有扩展名表还包含 TOML 按 INI 显示的产品行为。生产产物的 JS/TS Worker 为 6,023,473 字节，编辑器模块为 3,331,904 字节。任务 7 持续跟踪编辑器加载体积和功能验证。
+
+## Web 构建工具的类型门禁
+
+- `pnpm type-check` 同时检查浏览器源码与 Vite 配置、分包插件及其测试。删除未被 `tsc --noEmit` 构建的项目引用与 composite 产物设置，工具配置改为明确禁止输出。
+- 2026-11-30 以临时 `tooling/*.ts` 中的 TS2322 错误复现旧命令漏检，新正式命令拒绝该错误；探针清理后工作区五项类型检查通过。Web 检查未命中缓存，共享包四项沿用缓存。
