@@ -119,7 +119,7 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.SMSSender == nil {
 		return nil, fmt.Errorf("identity service 缺少短信发送器")
 	}
-	cipher, err := newPhoneCipher(deps.AuthConfig.EncryptionKey)
+	cipher, err := NewPhoneCipher(deps.AuthConfig.EncryptionKey)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +145,8 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	return s, nil
 }
 
-func newPhoneCipher(encodedKey string) (*crypto.Cipher, error) {
+// NewPhoneCipher decodes the deployment's phone encryption key for runtime and seed consumers.
+func NewPhoneCipher(encodedKey string) (*crypto.Cipher, error) {
 	key, err := base64.StdEncoding.DecodeString(encodedKey)
 	if err != nil {
 		return nil, fmt.Errorf("解析 APP_ENCRYPTION_KEY 失败: %w", err)

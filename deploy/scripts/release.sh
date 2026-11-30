@@ -39,6 +39,8 @@ release="$(kubectl kustomize "$overlay" |
 
 template="$(jq -ce '.migration[0] | select(.metadata.namespace == "chaimir-system" and
   (.spec.template.spec.containers | length) == 1 and .spec.template.spec.containers[0].args == ["migrate-and-seed"] and
+  (.spec.template.spec.containers[0].envFrom // [] | length) == 0 and
+  .spec.template.spec.automountServiceAccountToken == false and
   .spec.activeDeadlineSeconds > 0 and .spec.ttlSecondsAfterFinished > 0)' <<< "$release")"
 tls_binding="$(jq -ce '.foundation[]' <<< "$release" | jq -cesf "$scripts_dir/ingress-tls-binding.jq")"
 secret_plans="$(jq -ce -f "$scripts_dir/release-secret-plan.jq" <<< "$release" 2>/dev/null)" || { echo '不支持的发布密钥映射' >&2; exit 1; }
@@ -49,9 +51,11 @@ release="$(jq -c --arg marker "$release_marker" '
   (.foundation[] | select(.kind == "ExternalSecret") | .spec.target.template.metadata.annotations["chaimir.io/release-sync"]) = $marker
 ' <<< "$release")"
 if [[ -n "$seed" ]]; then
-  config="$(jq -er '.spec.template.spec.containers[0].envFrom[] | .configMapRef.name // empty' <<< "$template")"
-  jq -e --arg config "$config" 'any(.foundation[]; .kind == "ConfigMap" and .metadata.name == $config
-    and .metadata.namespace == "chaimir-system" and .data.APP_ENV == "test")' <<< "$release" >/dev/null
+  env_ref="$(jq -ce '[.spec.template.spec.containers[0].env[] | select(.name == "APP_ENV")]
+    | select(length == 1) | .[0] | select((.value // "") == "") | .valueFrom.configMapKeyRef
+    | select(type == "object" and .name != "" and .name != null and .key != "" and .key != null and .optional != true)' <<< "$template")"
+  jq -e --argjson ref "$env_ref" 'any(.foundation[]; .kind == "ConfigMap" and .metadata.name == $ref.name
+    and .metadata.namespace == "chaimir-system" and .data[$ref.key] == "test")' <<< "$release" >/dev/null
 fi
 
 manifest() { jq -c "{apiVersion: \"v1\", kind: \"List\", items: ($1)}" <<< "$release"; }

@@ -65,19 +65,24 @@ func run() error {
 	if len(os.Args) != 2 {
 		return fmt.Errorf("用法: migrate [migrate-and-seed|seed-acceptance]")
 	}
-	cfg, err := config.Load()
-	if err != nil {
-		return err
-	}
-	logging.Setup(cfg.Server.Logging)
 	ctx := context.Background()
 	switch os.Args[1] {
 	case "migrate-and-seed":
-		if err := migrateAndGrant(ctx, cfg); err != nil {
+		cfg, err := config.LoadInitialization()
+		if err != nil {
+			return err
+		}
+		logging.Setup(cfg.Logging)
+		if err := migrateAndGrant(ctx, cfg.Postgres, cfg.GrantTimeout); err != nil {
 			return err
 		}
 		return seed(ctx, cfg)
 	case "seed-acceptance":
+		cfg, err := config.LoadAcceptanceSeed()
+		if err != nil {
+			return err
+		}
+		logging.Setup(cfg.Logging)
 		return seedAcceptance(ctx, cfg)
 	default:
 		return fmt.Errorf("未知子命令: %s", os.Args[1])
@@ -85,14 +90,14 @@ func run() error {
 }
 
 // migrateAndGrant 执行数据库 schema migration,随后幂等授权应用角色。
-func migrateAndGrant(ctx context.Context, cfg *config.Config) error {
-	if err := runMigrations(ctx, cfg.Postgres); err != nil {
+func migrateAndGrant(ctx context.Context, pg config.PostgresConfig, grantTimeout time.Duration) error {
+	if err := runMigrations(ctx, pg); err != nil {
 		return err
 	}
-	if err := grantApplicationRole(ctx, cfg.Postgres); err != nil {
+	if err := grantApplicationRole(ctx, pg, grantTimeout); err != nil {
 		return err
 	}
-	if err := grantMaintenanceRoles(ctx, cfg.Postgres); err != nil {
+	if err := grantMaintenanceRoles(ctx, pg, grantTimeout); err != nil {
 		return err
 	}
 	slog.Info("database migration and role grant completed")
@@ -100,10 +105,7 @@ func migrateAndGrant(ctx context.Context, cfg *config.Config) error {
 }
 
 // grantMaintenanceRoles 创建不可登录的模块维护角色,并把跨租户权限限制在各模块自有表。
-func grantMaintenanceRoles(ctx context.Context, pg config.PostgresConfig) (resultErr error) {
-	if pg.GrantTimeoutSeconds <= 0 {
-		return fmt.Errorf("PG_GRANT_TIMEOUT_SECONDS 必须大于 0")
-	}
+func grantMaintenanceRoles(ctx context.Context, pg config.PostgresConfig, timeout time.Duration) (resultErr error) {
 	privilegedRole := strings.TrimSpace(pg.PrivUser)
 	if privilegedRole == "" {
 		return fmt.Errorf("模块维护角色授权缺少 PG_PRIV_USER")
@@ -113,7 +115,7 @@ func grantMaintenanceRoles(ctx context.Context, pg config.PostgresConfig) (resul
 		return fmt.Errorf("打开模块维护角色授权连接失败: %w", err)
 	}
 	defer closeSQLDatabase(sqlDB, "关闭模块维护角色授权连接失败", &resultErr)
-	grantCtx, cancel := context.WithTimeout(ctx, time.Duration(pg.GrantTimeoutSeconds)*time.Second)
+	grantCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	tx, err := sqlDB.BeginTx(grantCtx, nil)
 	if err != nil {
@@ -184,19 +186,16 @@ func runMigrations(ctx context.Context, pg config.PostgresConfig) (resultErr err
 }
 
 // grantApplicationRole 幂等创建固定应用角色并授予 public schema 最小表权限。
-func grantApplicationRole(ctx context.Context, pg config.PostgresConfig) (resultErr error) {
+func grantApplicationRole(ctx context.Context, pg config.PostgresConfig, timeout time.Duration) (resultErr error) {
 	if strings.TrimSpace(pg.User) != appRoleName {
 		return fmt.Errorf("PG_USER 必须为固定应用角色 %s,实际=%s", appRoleName, pg.User)
-	}
-	if pg.GrantTimeoutSeconds <= 0 {
-		return fmt.Errorf("PG_GRANT_TIMEOUT_SECONDS 必须大于 0")
 	}
 	sqlDB, err := sql.Open("pgx", postgresURL(pg, pg.PrivUser, pg.PrivPassword))
 	if err != nil {
 		return fmt.Errorf("打开授权数据库连接失败: %w", err)
 	}
 	defer closeSQLDatabase(sqlDB, "关闭授权数据库连接失败", &resultErr)
-	grantCtx, cancel := context.WithTimeout(ctx, time.Duration(pg.GrantTimeoutSeconds)*time.Second)
+	grantCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	tx, err := sqlDB.BeginTx(grantCtx, nil)
 	if err != nil {
@@ -276,20 +275,20 @@ func quoteRolePasswordLiteral(ctx context.Context, tx *sql.Tx, password string) 
 
 // seed 执行依赖业务规则的初始化动作,不在 cmd 中复制模块业务逻辑。
 // 两件事:①把平台内置仿真包标准库入库(平台交付物,与租户无关);②建首个管理员/学校租户。
-func seed(ctx context.Context, cfg *config.Config) (resultErr error) {
+func seed(ctx context.Context, cfg *config.InitializationConfig) error {
 	database, err := db.New(ctx, cfg.Postgres)
 	if err != nil {
 		return err
 	}
 	defer database.Close()
-	objectStore, err := storage.New(ctx, cfg.ObjectStorage.ObjectStorageClientConfig)
+	objectStore, err := storage.New(ctx, cfg.ObjectStorage)
 	if err != nil {
 		return err
 	}
-	if err := objectStore.EnsureBuckets(ctx, cfg.ObjectStorage.CourseCoverStageRetentionDays); err != nil {
+	if err := objectStore.EnsureBuckets(ctx, cfg.CourseCoverStageRetentionDays); err != nil {
 		return err
 	}
-	ids, err := snowflake.NewNode(cfg.Snowflake.NodeID)
+	ids, err := snowflake.NewNode(cfg.NodeID)
 	if err != nil {
 		return err
 	}
@@ -303,7 +302,7 @@ func seed(ctx context.Context, cfg *config.Config) (resultErr error) {
 	if err != nil {
 		return err
 	}
-	return identity.Bootstrap(ctx, store, ids, cfg.Deploy, cfg.Auth, cfg.Bootstrap)
+	return identity.Bootstrap(ctx, store, ids, cfg.Deploy, cfg.IdentityKeys, cfg.Bootstrap)
 }
 
 // seedBuiltinSimPackages 调用 M4 模块入口同步内置仿真包标准库。

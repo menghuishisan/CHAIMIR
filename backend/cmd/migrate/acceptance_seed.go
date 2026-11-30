@@ -5,10 +5,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -191,7 +189,7 @@ type acceptanceAccount struct {
 }
 
 // seedAcceptance 写入受控验收测试所需的真实业务夹具数据。
-func seedAcceptance(ctx context.Context, cfg *config.Config) error {
+func seedAcceptance(ctx context.Context, cfg *config.AcceptanceSeedConfig) error {
 	if err := ensureAcceptanceSeedAllowed(cfg); err != nil {
 		return err
 	}
@@ -200,11 +198,11 @@ func seedAcceptance(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	defer database.Close()
-	objectStore, err := storage.New(ctx, cfg.ObjectStorage.ObjectStorageClientConfig)
+	objectStore, err := storage.New(ctx, cfg.ObjectStorage)
 	if err != nil {
 		return err
 	}
-	if err := objectStore.EnsureBuckets(ctx, cfg.ObjectStorage.CourseCoverStageRetentionDays); err != nil {
+	if err := objectStore.EnsureBuckets(ctx, cfg.CourseCoverStageRetentionDays); err != nil {
 		return err
 	}
 	materialRefs, err := acceptanceMaterialRefsForBucket(cfg.ObjectStorage.BucketCode)
@@ -228,7 +226,7 @@ func seedAcceptance(ctx context.Context, cfg *config.Config) error {
 	if err := seedAcceptanceOrg(ctx, database, includeIsolationTenant); err != nil {
 		return err
 	}
-	if err := seedAcceptanceAccounts(ctx, database, cfg.Bootstrap.AdminPassword, includeIsolationTenant); err != nil {
+	if err := seedAcceptanceAccounts(ctx, database, cfg.AdminPassword, cfg.IdentityKeys, includeIsolationTenant); err != nil {
 		return err
 	}
 	if err := seedAcceptanceExperimentAssets(ctx, objectStore, cfg.ObjectStorage.BucketCode, materialRefs); err != nil {
@@ -1049,11 +1047,11 @@ func acceptanceBattleReplayArchive(artifactAHash, artifactBHash string) map[stri
 }
 
 // ensureAcceptanceSeedAllowed 在访问依赖前拒绝不适用的环境和租户配置。
-func ensureAcceptanceSeedAllowed(cfg *config.Config) error {
-	if !config.IsAcceptanceEnvironment(cfg.Server.AppEnv) {
-		return fmt.Errorf("seed-acceptance 仅允许 APP_ENV=test,当前 APP_ENV=%s", cfg.Server.AppEnv)
+func ensureAcceptanceSeedAllowed(cfg *config.AcceptanceSeedConfig) error {
+	if !config.IsAcceptanceEnvironment(cfg.AppEnv) {
+		return fmt.Errorf("seed-acceptance 仅允许 APP_ENV=test,当前 APP_ENV=%s", cfg.AppEnv)
 	}
-	if err := identity.ValidatePassword(cfg.Bootstrap.AdminPassword); err != nil {
+	if err := identity.ValidatePassword(cfg.AdminPassword); err != nil {
 		return fmt.Errorf("BOOTSTRAP_ADMIN_PASSWORD 必须配置为符合验收账号密码强度的初始密码: %w", err)
 	}
 	if cfg.Deploy.IsSchool() && cfg.Deploy.SchoolTenantID != acceptanceIDs.TenantID {
@@ -1148,7 +1146,12 @@ func seedAcceptanceOrg(ctx context.Context, database *db.DB, includeIsolation bo
 }
 
 // seedAcceptanceAccounts 写入固定验收账号,复用正式密码哈希、手机号加密和数据库档案校验。
-func seedAcceptanceAccounts(ctx context.Context, database *db.DB, initialPassword string, includeIsolation bool) error {
+func seedAcceptanceAccounts(ctx context.Context, database *db.DB, initialPassword string, keys config.IdentityKeys, includeIsolation bool) error {
+	cipher, err := identity.NewPhoneCipher(keys.EncryptionKey)
+	if err != nil {
+		return err
+	}
+	hmacKey := []byte(keys.HMACKey)
 	accounts := []acceptanceAccount{
 		{TenantID: acceptanceIDs.TenantID, ID: acceptanceIDs.SchoolAdmin, Phone: "13900001001", Name: "林明远", No: "T20260001", BaseIdentity: identity.BaseIdentityTeacher, OrgID: acceptanceIDs.DepartmentCS, Title: "教学副院长", Roles: []int16{contracts.RoleNumTeacher, contracts.RoleNumSchoolAdmin}},
 		{TenantID: acceptanceIDs.TenantID, ID: acceptanceIDs.TeacherMain, Phone: "13900001002", Name: "周子衡", No: "T20260002", BaseIdentity: identity.BaseIdentityTeacher, OrgID: acceptanceIDs.DepartmentCS, Title: "副教授", Roles: []int16{contracts.RoleNumTeacher}},
@@ -1164,22 +1167,22 @@ func seedAcceptanceAccounts(ctx context.Context, database *db.DB, initialPasswor
 		)
 	}
 	for _, account := range accounts {
-		if err := ensureAcceptanceAccount(ctx, database, account.TenantID, account, initialPassword); err != nil {
+		if err := ensureAcceptanceAccount(ctx, database, account.TenantID, account, initialPassword, cipher, hmacKey); err != nil {
 			return err
 		}
 	}
-	return seedAcceptanceAuthSession(ctx, database)
+	return seedAcceptanceAuthSession(ctx, database, hmacKey)
 }
 
 // ensureAcceptanceAccount 幂等写入单个账号、角色和组织档案。
-func ensureAcceptanceAccount(ctx context.Context, database *db.DB, tenantID int64, account acceptanceAccount, initialPassword string) error {
+func ensureAcceptanceAccount(ctx context.Context, database *db.DB, tenantID int64, account acceptanceAccount, initialPassword string, cipher *crypto.Cipher, hmacKey []byte) error {
 	if err := identity.ValidatePhone(account.Phone); err != nil {
 		return err
 	}
 	if err := identity.ValidatePassword(initialPassword); err != nil {
 		return err
 	}
-	phoneEnc, phoneHash, err := protectedPhone(account.Phone)
+	phoneEnc, phoneHash, err := crypto.ProtectPhone(cipher, hmacKey, account.Phone)
 	if err != nil {
 		return err
 	}
@@ -1210,8 +1213,8 @@ ON CONFLICT (account_id) DO UPDATE SET no=EXCLUDED.no, org_id=EXCLUDED.org_id, e
 }
 
 // seedAcceptanceAuthSession 写入一条已吊销会话,用于会话列表和非法 Refresh 测试。
-func seedAcceptanceAuthSession(ctx context.Context, database *db.DB) error {
-	refreshHash, err := crypto.HMACHash([]byte(osEnv("APP_HMAC_KEY")), "acceptance-revoked-refresh-token")
+func seedAcceptanceAuthSession(ctx context.Context, database *db.DB, hmacKey []byte) error {
+	refreshHash, err := crypto.HMACHash(hmacKey, "acceptance-revoked-refresh-token")
 	if err != nil {
 		return err
 	}
@@ -1278,26 +1281,6 @@ func seedAcceptanceBusinessRows(ctx context.Context, tx pgx.Tx, refs acceptanceM
 		return err
 	}
 	return seedJudgeRows(ctx, tx, refs)
-}
-
-// protectedPhone 复用生产加密与 HMAC 算法生成手机号持久化字段。
-func protectedPhone(phone string) ([]byte, string, error) {
-	keyRaw := osEnv("APP_ENCRYPTION_KEY")
-	key, err := base64.StdEncoding.DecodeString(keyRaw)
-	if err != nil {
-		return nil, "", fmt.Errorf("解析 APP_ENCRYPTION_KEY 失败: %w", err)
-	}
-	cipher, err := crypto.NewCipher(key)
-	if err != nil {
-		return nil, "", err
-	}
-	// 复用生产同一套加密 + HMAC 组合,种子与 identity 共享唯一实现,避免手机号保护算法漂移。
-	return crypto.ProtectPhone(cipher, []byte(osEnv("APP_HMAC_KEY")), phone)
-}
-
-// osEnv 读取已由 config 校验过的环境变量,便于 seed 内复用密钥。
-func osEnv(key string) string {
-	return strings.TrimSpace(os.Getenv(key))
 }
 
 // upsertAccountRole 幂等写入账号角色。

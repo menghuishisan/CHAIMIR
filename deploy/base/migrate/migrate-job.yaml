@@ -34,11 +34,55 @@ spec:
         - name: migrate
           image: chaimir/migrate:placeholder  # 由 base 的 images 变换锁定 digest。
           args: ["migrate-and-seed"]
-          envFrom:
-            - configMapRef:
-                name: chaimir-config
-            - secretRef:
-                name: chaimir-secret
+          env:
+            - {name: APP_ENV, valueFrom: {configMapKeyRef: {name: chaimir-config, key: APP_ENV}}}
+            - {name: DEPLOY_MODE, valueFrom: {configMapKeyRef: {name: chaimir-config, key: DEPLOY_MODE}}}
+            - {name: SCHOOL_TENANT_ID, valueFrom: {configMapKeyRef: {name: chaimir-config, key: SCHOOL_TENANT_ID}}}
+            - {name: LOG_LEVEL, valueFrom: {configMapKeyRef: {name: chaimir-config, key: LOG_LEVEL}}}
+            - {name: LOG_FORMAT, valueFrom: {configMapKeyRef: {name: chaimir-config, key: LOG_FORMAT}}}
+            - {name: PG_HOST, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_HOST}}}
+            - {name: PG_PORT, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_PORT}}}
+            - {name: PG_DATABASE, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_DATABASE}}}
+            - {name: PG_USER, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_USER}}}
+            - {name: PG_PASSWORD, valueFrom: {secretKeyRef: {name: chaimir-secret, key: PG_PASSWORD}}}
+            - {name: PG_PRIV_USER, valueFrom: {secretKeyRef: {name: chaimir-secret, key: PG_PRIV_USER}}}
+            - {name: PG_PRIV_PASSWORD, valueFrom: {secretKeyRef: {name: chaimir-secret, key: PG_PRIV_PASSWORD}}}
+            - {name: PG_SSLMODE, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_SSLMODE}}}
+            - {name: PG_APP_MAX_CONNS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_APP_MAX_CONNS}}}
+            - {name: PG_APP_MIN_CONNS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_APP_MIN_CONNS}}}
+            - {name: PG_PRIV_MAX_CONNS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_PRIV_MAX_CONNS}}}
+            - {name: PG_PRIV_MIN_CONNS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_PRIV_MIN_CONNS}}}
+            - {name: PG_STARTUP_TIMEOUT_SECONDS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_STARTUP_TIMEOUT_SECONDS}}}
+            - {name: PG_STARTUP_RETRY_INTERVAL_MILLISECONDS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_STARTUP_RETRY_INTERVAL_MILLISECONDS}}}
+            - {name: PG_GRANT_TIMEOUT_SECONDS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_GRANT_TIMEOUT_SECONDS}}}
+            - {name: OBJECT_STORAGE_ENDPOINT, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_ENDPOINT}}}
+            - {name: OBJECT_STORAGE_REGION, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_REGION}}}
+            - {name: OBJECT_STORAGE_ACCESS_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: OBJECT_STORAGE_ACCESS_KEY}}}
+            - {name: OBJECT_STORAGE_SECRET_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: OBJECT_STORAGE_SECRET_KEY}}}
+            - {name: OBJECT_STORAGE_BUCKET_CODE, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_BUCKET_CODE}}}
+            - {name: OBJECT_STORAGE_BUCKET_ATTACHMENT, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_BUCKET_ATTACHMENT}}}
+            - {name: OBJECT_STORAGE_BUCKET_REPORT, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_BUCKET_REPORT}}}
+            - {name: OBJECT_STORAGE_BUCKET_BACKUP, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_BUCKET_BACKUP}}}
+            - {name: OBJECT_STORAGE_PING_TIMEOUT_SECONDS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_PING_TIMEOUT_SECONDS}}}
+            - {name: UPLOAD_COURSE_COVER_STAGE_RETENTION_DAYS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: UPLOAD_COURSE_COVER_STAGE_RETENTION_DAYS}}}
+            - {name: APP_ENCRYPTION_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: APP_ENCRYPTION_KEY}}}
+            - {name: APP_HMAC_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: APP_HMAC_KEY}}}
+            - {name: BOOTSTRAP_SCHOOL_TENANT_CODE, valueFrom: {configMapKeyRef: {name: chaimir-config, key: BOOTSTRAP_SCHOOL_TENANT_CODE}}}
+            - {name: BOOTSTRAP_SCHOOL_NAME, valueFrom: {configMapKeyRef: {name: chaimir-config, key: BOOTSTRAP_SCHOOL_NAME}}}
+            - {name: BOOTSTRAP_SCHOOL_TYPE, valueFrom: {configMapKeyRef: {name: chaimir-config, key: BOOTSTRAP_SCHOOL_TYPE}}}
+            - {name: BOOTSTRAP_ADMIN_PHONE, valueFrom: {secretKeyRef: {name: chaimir-secret, key: BOOTSTRAP_ADMIN_PHONE}}}
+            - {name: BOOTSTRAP_ADMIN_NAME, valueFrom: {secretKeyRef: {name: chaimir-secret, key: BOOTSTRAP_ADMIN_NAME}}}
+            - {name: BOOTSTRAP_ADMIN_PASSWORD, valueFrom: {secretKeyRef: {name: chaimir-secret, key: BOOTSTRAP_ADMIN_PASSWORD}}}
+            - {name: BOOTSTRAP_PLATFORM_ADMIN_USERNAME, valueFrom: {secretKeyRef: {name: chaimir-secret, key: BOOTSTRAP_PLATFORM_ADMIN_USERNAME}}}
+            - {name: BOOTSTRAP_PLATFORM_ADMIN_NAME, valueFrom: {configMapKeyRef: {name: chaimir-config, key: BOOTSTRAP_PLATFORM_ADMIN_NAME}}}
+            - {name: BOOTSTRAP_PLATFORM_ADMIN_PASSWORD, valueFrom: {secretKeyRef: {name: chaimir-secret, key: BOOTSTRAP_PLATFORM_ADMIN_PASSWORD}}}
+            - {name: SNOWFLAKE_NODE_ID, valueFrom: {configMapKeyRef: {name: chaimir-config, key: SNOWFLAKE_NODE_ID}}}
+            - {name: IMAGE_REGISTRY, valueFrom: {configMapKeyRef: {name: chaimir-config, key: IMAGE_REGISTRY}}}
+            - {name: PLATFORM_IMAGE_ATTESTATIONS_JSON, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PLATFORM_IMAGE_ATTESTATIONS_JSON}}}
+            - {name: SANDBOX_PROBE_DEFAULT_PERIOD_SECONDS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: SANDBOX_PROBE_DEFAULT_PERIOD_SECONDS}}}
+            - {name: SANDBOX_PROBE_DEFAULT_FAILURE_THRESHOLD, valueFrom: {configMapKeyRef: {name: chaimir-config, key: SANDBOX_PROBE_DEFAULT_FAILURE_THRESHOLD}}}
+            - {name: SIM_BACKEND_STDIO_ADAPTERS_JSON, valueFrom: {configMapKeyRef: {name: chaimir-config, key: SIM_BACKEND_STDIO_ADAPTERS_JSON}}}
+            - {name: SIM_PACKAGE_RUNNER_ADAPTER_CODE, valueFrom: {configMapKeyRef: {name: chaimir-config, key: SIM_PACKAGE_RUNNER_ADAPTER_CODE}}}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

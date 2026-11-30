@@ -10,6 +10,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import quote
@@ -59,6 +60,83 @@ def listen():
 def unused_port():
     with listen() as listener:
         return listener.getsockname()[1]
+
+
+def verify_job_config(migrate, host_env):
+    import yaml
+
+    expected_secret_keys = {
+        "PG_PASSWORD", "PG_PRIV_USER", "PG_PRIV_PASSWORD", "OBJECT_STORAGE_ACCESS_KEY", "OBJECT_STORAGE_SECRET_KEY",
+        "APP_ENCRYPTION_KEY", "APP_HMAC_KEY", "BOOTSTRAP_ADMIN_PHONE", "BOOTSTRAP_ADMIN_NAME",
+        "BOOTSTRAP_ADMIN_PASSWORD", "BOOTSTRAP_PLATFORM_ADMIN_USERNAME", "BOOTSTRAP_PLATFORM_ADMIN_PASSWORD",
+    }
+    for overlay in ("acceptance", "staging", "prod-saas", "prod-school"):
+        render = subprocess.check_output(["kubectl", "kustomize", ROOT / "deploy/overlays" / overlay],
+                                         env=host_env, encoding="utf-8")
+        objects = [doc for doc in yaml.safe_load_all(render) if doc]
+        job, = (doc for doc in objects if doc["kind"] == "Job" and doc["metadata"]["name"] == "chaimir-migrate")
+        namespace = job["metadata"]["namespace"]
+        pod = job["spec"]["template"]["spec"]
+        container, = pod["containers"]
+        require(pod["automountServiceAccountToken"] is False and not container.get("envFrom"),
+                f"{overlay}: initialization Job must not receive a token or bulk environment")
+        config_maps = {doc["metadata"]["name"]: doc["data"] for doc in objects
+                       if doc["kind"] == "ConfigMap" and doc["metadata"].get("namespace") == namespace}
+        secret_keys = {doc["spec"]["target"]["name"]: {mapping["secretKey"] for mapping in doc["spec"]["data"]}
+                       for doc in objects if doc["kind"] == "ExternalSecret" and doc["metadata"].get("namespace") == namespace}
+        env, projected_secrets = {}, set()
+        for item in container["env"]:
+            name = item["name"]
+            require(name not in env and set(item) == {"name", "valueFrom"}, f"{overlay}: invalid Job env {name}")
+            (source, ref), = item["valueFrom"].items()
+            require(ref["key"] == name and not ref.get("optional"), f"{overlay}: mismatched Job env {name}")
+            if source == "configMapKeyRef":
+                env[name] = config_maps[ref["name"]][name]
+            else:
+                require(source == "secretKeyRef" and name in secret_keys[ref["name"]],
+                        f"{overlay}: unresolved Job secret key {name}")
+                projected_secrets.add(name)
+                env[name] = "Offline!7" + secrets.token_hex(16)
+        require(projected_secrets == expected_secret_keys, f"{overlay}: initialization Job secret scope changed")
+        require(not any(name.startswith(("HTTP_", "REDIS_", "NATS_", "JWT_", "SMS_")) for name in env),
+                f"{overlay}: server-only configuration in initialization Job")
+
+        def probe(command, expected, connects=False, **overrides):
+            with listen() as postgres, listen() as objects:
+                probe_env = {**host_env, **env, "PG_HOST": "127.0.0.1", "PG_PORT": str(postgres.getsockname()[1]),
+                             "PG_STARTUP_TIMEOUT_SECONDS": "1", "PG_STARTUP_RETRY_INTERVAL_MILLISECONDS": "100",
+                             "OBJECT_STORAGE_ENDPOINT": f"http://127.0.0.1:{objects.getsockname()[1]}", **overrides}
+                attempted = False
+                if connects:
+                    # Observe each dial and disconnect without serving the PostgreSQL protocol.
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        result = executor.submit(run, migrate, command, env=probe_env, error=expected)
+                        while not result.done():
+                            if select.select([postgres], [], [], 0.1)[0]:
+                                conn, _ = postgres.accept()
+                                conn.close()
+                                attempted = True
+                        result.result()
+                else:
+                    run(migrate, command, env=probe_env, error=expected)
+                    attempted = bool(select.select([postgres], [], [], 0)[0])
+                require(attempted == connects and not select.select([objects], [], [], 0)[0],
+                        f"{overlay}: unexpected dependency access for {command}: {expected}")
+
+        probe("migrate-and-seed", "等待迁移数据库就绪失败", connects=True, APP_ENV="")
+        adapters = json.loads(env["SIM_BACKEND_STDIO_ADAPTERS_JSON"])
+        adapters[0]["image"] = adapters[0]["image"].split("@", 1)[0] + "@sha256:abc"
+        probe("migrate-and-seed", "SIM_BACKEND_STDIO_ADAPTERS_JSON 第 0 项 image",
+              SIM_BACKEND_STDIO_ADAPTERS_JSON=json.dumps(adapters))
+        probe("migrate-and-seed", "PG_GRANT_TIMEOUT_SECONDS", PG_GRANT_TIMEOUT_SECONDS="0")
+        probe("seed-acceptance", "seed-acceptance 仅允许 APP_ENV=test", APP_ENV="prod")
+        if overlay == "acceptance":
+            probe("seed-acceptance", "BOOTSTRAP_ADMIN_PASSWORD 必须配置为符合验收账号密码强度",
+                  BOOTSTRAP_ADMIN_PASSWORD="weak")
+            probe("seed-acceptance", "SCHOOL_TENANT_ID 必须为验收夹具租户", DEPLOY_MODE="school", SCHOOL_TENANT_ID="7")
+            probe("seed-acceptance", "等待 PostgreSQL 就绪", connects=True,
+                  SIM_BACKEND_STDIO_ADAPTERS_JSON="", PG_GRANT_TIMEOUT_SECONDS="", SNOWFLAKE_NODE_ID="")
+        print(f"PASS {overlay} initialization Job projection and command guards")
 
 
 def start_postgres(args, clean, tmp, host_env, password):
@@ -1028,30 +1106,32 @@ SELECT id, weight, updated_at FROM grade_weight;
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("migrate", type=lambda p: Path(p).resolve(strict=True), help="locally built migrate binary")
-    parser.add_argument("--pg-bin", type=Path, required=True, help="directory containing initdb, pg_ctl and psql")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--config-only", action="store_true", help="verify rendered Job configuration without starting any dependency")
+    mode.add_argument("--pg-bin", type=Path, help="directory containing initdb, pg_ctl and psql")
     parser.add_argument("--openssl", default="openssl", help="OpenSSL executable (default: openssl on PATH)")
     parser.add_argument("--rustfs-bin", type=lambda p: Path(p).resolve(strict=True),
                         help="native RustFS binary, otherwise use the pinned upstream image via local Linux Docker")
     args = parser.parse_args()
-    args.pg_bin = args.pg_bin.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="chaimir-bootstrap-") as temp, ExitStack() as clean:
         tmp = Path(temp)
         host_env = {k: v for k, v in os.environ.items() if k.upper() in
                     {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP"}}
         host_env.update(HOME=temp, USERPROFILE=temp)
+        verify_job_config(args.migrate, host_env)
+        if args.config_only:
+            return
+        args.pg_bin = args.pg_bin.resolve(strict=True)
         config = ROOT / "deploy/config/chaimir.env"
         cfg = dict(line.split("=", 1) for line in config.read_text(encoding="utf-8-sig").splitlines()
                    if line.strip() and not line.startswith("#"))
         for key in ("PG_PRIV_PASSWORD", "PG_PASSWORD", "OBJECT_STORAGE_ACCESS_KEY", "OBJECT_STORAGE_SECRET_KEY",
-                    "SMS_HTTP_TOKEN", "JWT_SIGNING_KEY", "APP_HMAC_KEY", "GRADE_TRANSCRIPT_SIGNING_KEY",
-                    "REDIS_PASSWORD", "NATS_TOKEN"):
+                    "APP_HMAC_KEY"):
             cfg[key] = secrets.token_hex(16)
         cfg.update(PG_HOST="127.0.0.1", PG_PRIV_USER="fixture", APP_ENV="test",
                    BOOTSTRAP_SCHOOL_TENANT_CODE=SCHOOL_CODE, BOOTSTRAP_ADMIN_NAME="bootstrap",
                    BOOTSTRAP_ADMIN_PHONE="13800000001", BOOTSTRAP_ADMIN_PASSWORD="Sq!7" + secrets.token_hex(16),
                    BOOTSTRAP_PLATFORM_ADMIN_USERNAME="bootstrap", BOOTSTRAP_PLATFORM_ADMIN_PASSWORD="Sq!7" + secrets.token_hex(16),
-                   SMS_HTTP_ENDPOINT="https://127.0.0.1", SMS_TEMPLATE_LOGIN="fixture",
-                   SMS_TEMPLATE_RESET="fixture", SMS_TEMPLATE_CHANGE_PHONE="fixture",
                    APP_ENCRYPTION_KEY=base64.b64encode(secrets.token_bytes(32)).decode("ascii"))
         psql, cfg["PG_PORT"] = start_postgres(args, clean, tmp, host_env, cfg["PG_PRIV_PASSWORD"])
         cfg["OBJECT_STORAGE_ENDPOINT"] = start_rustfs(args, clean, tmp, host_env, cfg)

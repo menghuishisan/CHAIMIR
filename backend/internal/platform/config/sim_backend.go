@@ -56,6 +56,16 @@ type SimBackendConfig struct {
 	PreviewMaxAttempts     int
 }
 
+func loadSimAdapters(env requiredEnv, sandbox SandboxConfig) ([]SimBackendAdapterConfig, string) {
+	items := readSimBackendAdapters("SIM_BACKEND_STDIO_ADAPTERS_JSON", env.errs)
+	runner := env.text("SIM_PACKAGE_RUNNER_ADAPTER_CODE")
+	*env.errs = append(*env.errs, validateSimBackendAdapters(items, sandbox)...)
+	if !simAdapterRegistered(items, runner) {
+		*env.errs = append(*env.errs, "SIM_PACKAGE_RUNNER_ADAPTER_CODE 必须是 SIM_BACKEND_STDIO_ADAPTERS_JSON 中已登记的能力编号")
+	}
+	return items, runner
+}
+
 // readSimBackendAdapters 严格解析部署方登记的 stdio-json 能力目录。
 func readSimBackendAdapters(key string, errs *[]string) []SimBackendAdapterConfig {
 	raw := strings.TrimSpace(os.Getenv(key))

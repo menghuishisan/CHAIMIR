@@ -26,7 +26,6 @@ type Config struct {
 	NATS          NATSConfig
 	ObjectStorage ObjectStorageConfig
 	Auth          AuthConfig
-	Bootstrap     BootstrapConfig
 	Identity      IdentityConfig
 	SMS           SMSConfig
 	Upload        UploadConfig
@@ -95,13 +94,31 @@ type ServerConfig struct {
 // PostgresConfig 描述 PostgreSQL 应用池和独立特权池。
 type PostgresConfig struct {
 	PrivilegedPostgresConfig
-	User                string
-	Password            string
-	AppMaxConns         int
-	AppMinConns         int
-	PrivMaxConns        int
-	PrivMinConns        int
-	GrantTimeoutSeconds int
+	User         string
+	Password     string
+	AppMaxConns  int
+	AppMinConns  int
+	PrivMaxConns int
+	PrivMinConns int
+}
+
+func loadPostgres(env requiredEnv) PostgresConfig {
+	cfg := PostgresConfig{
+		PrivilegedPostgresConfig: loadPrivilegedPostgres(env),
+		User:                     env.text("PG_USER"), Password: env.text("PG_PASSWORD"),
+		AppMaxConns: env.integer("PG_APP_MAX_CONNS"), AppMinConns: env.integer("PG_APP_MIN_CONNS"),
+		PrivMaxConns: env.integer("PG_PRIV_MAX_CONNS"), PrivMinConns: env.integer("PG_PRIV_MIN_CONNS"),
+	}
+	if cfg.AppMaxConns <= 0 || cfg.AppMinConns < 0 || cfg.AppMinConns > cfg.AppMaxConns {
+		*env.errs = append(*env.errs, "PG_APP_MAX_CONNS 与 PG_APP_MIN_CONNS 配置无效")
+	}
+	if cfg.PrivMaxConns <= 0 || cfg.PrivMinConns < 0 || cfg.PrivMinConns > cfg.PrivMaxConns {
+		*env.errs = append(*env.errs, "PG_PRIV_MAX_CONNS 与 PG_PRIV_MIN_CONNS 配置无效")
+	}
+	if strings.TrimSpace(cfg.User) == cfg.PrivUser && cfg.PrivUser != "" {
+		*env.errs = append(*env.errs, "PG_PRIV_USER 必须与 PG_USER 不同")
+	}
+	return cfg
 }
 
 // PrivilegedPostgresConfig is shared by the backend and standalone maintenance commands.
@@ -564,28 +581,6 @@ func Load() (*Config, error) {
 		}
 		return n
 	}
-	optInt64 := func(key string) int64 {
-		v := strings.TrimSpace(os.Getenv(key))
-		if v == "" {
-			return 0
-		}
-		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("环境变量 %s 需为 int64,实际=%q", key, v))
-		}
-		return n
-	}
-	optInt16 := func(key string) int16 {
-		v := strings.TrimSpace(os.Getenv(key))
-		if v == "" {
-			return 0
-		}
-		n, err := strconv.ParseInt(v, 10, 16)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("环境变量 %s 需为 int16,实际=%q", key, v))
-		}
-		return int16(n)
-	}
 	reqBool := func(key string) bool {
 		v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
 		switch v {
@@ -599,10 +594,7 @@ func Load() (*Config, error) {
 		}
 	}
 	// 第二步:按配置域分组装载环境变量,保持 deploy/server/db/... 的职责边界清晰。
-	c.Deploy = DeployConfig{
-		Mode:           strings.ToLower(strings.TrimSpace(req("DEPLOY_MODE"))),
-		SchoolTenantID: optInt64("SCHOOL_TENANT_ID"),
-	}
+	c.Deploy = loadDeploy(env)
 	c.Server = ServerConfig{
 		Addr:                           req("HTTP_ADDR"),
 		Port:                           reqInt("HTTP_PORT"),
@@ -627,16 +619,7 @@ func Load() (*Config, error) {
 		WSPingIntervalSeconds:          reqInt("WS_PING_INTERVAL_SECONDS"),
 		WSReadLimitBytes:               reqInt64("WS_READ_LIMIT_BYTES"),
 	}
-	c.Postgres = PostgresConfig{
-		PrivilegedPostgresConfig: loadPrivilegedPostgres(env),
-		User:                     req("PG_USER"),
-		Password:                 req("PG_PASSWORD"),
-		AppMaxConns:              reqInt("PG_APP_MAX_CONNS"),
-		AppMinConns:              reqInt("PG_APP_MIN_CONNS"),
-		PrivMaxConns:             reqInt("PG_PRIV_MAX_CONNS"),
-		PrivMinConns:             reqInt("PG_PRIV_MIN_CONNS"),
-		GrantTimeoutSeconds:      reqInt("PG_GRANT_TIMEOUT_SECONDS"),
-	}
+	c.Postgres = loadPostgres(env)
 	c.Redis = RedisConfig{
 		Host:               req("REDIS_HOST"),
 		Port:               reqInt("REDIS_PORT"),
@@ -670,28 +653,18 @@ func Load() (*Config, error) {
 		ObjectStorageClientConfig:     loadObjectStorageClient(env),
 		DownloadGrantTTLSeconds:       reqInt("STORAGE_DOWNLOAD_GRANT_TTL_SECONDS"),
 		StreamGrantTTLSeconds:         reqInt("STORAGE_STREAM_GRANT_TTL_SECONDS"),
-		CourseCoverStageRetentionDays: reqInt("UPLOAD_COURSE_COVER_STAGE_RETENTION_DAYS"),
+		CourseCoverStageRetentionDays: loadBucketRetention(env),
 	}
+	identityKeys := loadIdentityKeys(env)
 	c.Auth = AuthConfig{
 		JWTSigningKey:             req("JWT_SIGNING_KEY"),
 		AccessTTLMin:              reqInt("JWT_ACCESS_TTL_MIN"),
 		PathTicketTTLSeconds:      reqInt("JWT_PATH_TICKET_TTL_SECONDS"),
 		RefreshTTLDay:             reqInt("JWT_REFRESH_TTL_DAY"),
 		JWTIssuer:                 req("JWT_ISSUER"),
-		EncryptionKey:             req("APP_ENCRYPTION_KEY"),
-		HMACKey:                   req("APP_HMAC_KEY"),
+		EncryptionKey:             identityKeys.EncryptionKey,
+		HMACKey:                   identityKeys.HMACKey,
 		ServiceAuthMaxSkewSeconds: reqInt("SERVICE_AUTH_MAX_SKEW_SECONDS"),
-	}
-	c.Bootstrap = BootstrapConfig{
-		SchoolTenantCode:      os.Getenv("BOOTSTRAP_SCHOOL_TENANT_CODE"),
-		SchoolName:            os.Getenv("BOOTSTRAP_SCHOOL_NAME"),
-		SchoolType:            optInt16("BOOTSTRAP_SCHOOL_TYPE"),
-		AdminPhone:            os.Getenv("BOOTSTRAP_ADMIN_PHONE"),
-		AdminName:             os.Getenv("BOOTSTRAP_ADMIN_NAME"),
-		AdminPassword:         os.Getenv("BOOTSTRAP_ADMIN_PASSWORD"),
-		PlatformAdminUser:     os.Getenv("BOOTSTRAP_PLATFORM_ADMIN_USERNAME"),
-		PlatformAdminName:     os.Getenv("BOOTSTRAP_PLATFORM_ADMIN_NAME"),
-		PlatformAdminPassword: os.Getenv("BOOTSTRAP_PLATFORM_ADMIN_PASSWORD"),
 	}
 	c.Identity = IdentityConfig{
 		ActivationCodeTTLHours:           reqInt("IDENTITY_ACTIVATION_CODE_TTL_HOURS"),
@@ -752,8 +725,6 @@ func Load() (*Config, error) {
 		NamespacePrefix:                req("SIM_BACKEND_NAMESPACE_PREFIX"),
 		PodReadyTimeoutSeconds:         reqInt("SIM_BACKEND_POD_READY_TIMEOUT_SECONDS"),
 		SessionLeaseDurationSeconds:    reqInt("SIM_BACKEND_SESSION_LEASE_DURATION_SECONDS"),
-		StdioAdapters:                  readSimBackendAdapters("SIM_BACKEND_STDIO_ADAPTERS_JSON", &errs),
-		PackageRunnerAdapterCode:       req("SIM_PACKAGE_RUNNER_ADAPTER_CODE"),
 		MaxConcurrentSessionsPerTenant: reqInt("SIM_BACKEND_MAX_CONCURRENT_SESSIONS_PER_TENANT"),
 		PreviewPollIntervalSeconds:     reqInt("SIM_PREVIEW_POLL_INTERVAL_SECONDS"),
 		PreviewBatchSize:               reqInt("SIM_PREVIEW_BATCH_SIZE"),
@@ -839,8 +810,6 @@ func Load() (*Config, error) {
 		SandboxNodeSelector:           getKeyValueMap("SANDBOX_NODE_SELECTOR", &errs),
 		SandboxNodeTolerations:        readSandboxTolerations("SANDBOX_NODE_TOLERATIONS_JSON", &errs),
 		ImagePullSecretNames:          getCSV("SANDBOX_IMAGE_PULL_SECRET_NAMES"),
-		ImageRegistry:                 req("IMAGE_REGISTRY"),
-		PlatformImageAttestations:     readPlatformImageAttestations("PLATFORM_IMAGE_ATTESTATIONS_JSON", &errs),
 		DefaultCPU:                    req("SANDBOX_DEFAULT_CPU"),
 		DefaultMemory:                 req("SANDBOX_DEFAULT_MEMORY"),
 		DefaultReqCPU:                 req("SANDBOX_DEFAULT_REQUEST_CPU"),
@@ -868,8 +837,6 @@ func Load() (*Config, error) {
 		InitArchiveMaxFiles:           reqInt("SANDBOX_INIT_ARCHIVE_MAX_FILES"),
 		InitArchiveMaxUnpackedBytes:   reqInt64("SANDBOX_INIT_ARCHIVE_MAX_UNPACKED_BYTES"),
 		FileSaveDebounceMs:            reqInt("SANDBOX_FILE_SAVE_DEBOUNCE_MS"),
-		ProbeDefaultPeriodSeconds:     reqInt32("SANDBOX_PROBE_DEFAULT_PERIOD_SECONDS"),
-		ProbeDefaultFailureThreshold:  reqInt32("SANDBOX_PROBE_DEFAULT_FAILURE_THRESHOLD"),
 		RecyclePollIntervalSeconds:    reqInt("SANDBOX_RECYCLE_POLL_INTERVAL_SECONDS"),
 		RecycleBatchSize:              reqInt("SANDBOX_RECYCLE_BATCH_SIZE"),
 		RecycleOutboxBatchSize:        reqInt("SANDBOX_RECYCLE_OUTBOX_BATCH_SIZE"),
@@ -914,9 +881,10 @@ func Load() (*Config, error) {
 		PanelsJSON:          req("MONITORING_PANELS_JSON"),
 		AllowedPanelOrigins: getCSV("MONITORING_ALLOWED_PANEL_ORIGINS"),
 	}
-	c.Snowflake = SnowflakeConfig{
-		NodeID: reqInt64("SNOWFLAKE_NODE_ID"),
-	}
+	loadImageProofs(env, &c.Sandbox)
+	loadSandboxProbeDefaults(env, &c.Sandbox)
+	c.SimBackend.StdioAdapters, c.SimBackend.PackageRunnerAdapterCode = loadSimAdapters(env, c.Sandbox)
+	c.Snowflake = SnowflakeConfig{NodeID: loadSnowflakeNode(env)}
 
 	// 第三步:集中执行跨字段约束和安全边界校验,避免运行时才暴露配置问题。
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
@@ -932,21 +900,6 @@ func Load() (*Config, error) {
 	}
 	if c.Redis.Port < 1 || c.Redis.Port > 65535 {
 		errs = append(errs, "REDIS_PORT 必须在 1 到 65535 之间")
-	}
-	if c.Postgres.AppMaxConns <= 0 || c.Postgres.AppMinConns < 0 || c.Postgres.AppMinConns > c.Postgres.AppMaxConns {
-		errs = append(errs, "PG_APP_MAX_CONNS 与 PG_APP_MIN_CONNS 配置无效")
-	}
-	if c.Postgres.PrivMaxConns <= 0 || c.Postgres.PrivMinConns < 0 || c.Postgres.PrivMinConns > c.Postgres.PrivMaxConns {
-		errs = append(errs, "PG_PRIV_MAX_CONNS 与 PG_PRIV_MIN_CONNS 配置无效")
-	}
-	if !c.Deploy.IsSaaS() && !c.Deploy.IsSchool() {
-		errs = append(errs, "DEPLOY_MODE 必须为 saas 或 school")
-	}
-	if c.Deploy.IsSchool() && c.Deploy.SchoolTenantID <= 0 {
-		errs = append(errs, "DEPLOY_MODE=school 时 SCHOOL_TENANT_ID 必须为正整数")
-	}
-	if strings.TrimSpace(c.Postgres.User) == c.Postgres.PrivUser && c.Postgres.PrivUser != "" {
-		errs = append(errs, "PG_PRIV_USER 必须与 PG_USER 不同")
 	}
 	if c.Auth.ServiceAuthMaxSkewSeconds <= 0 {
 		errs = append(errs, "SERVICE_AUTH_MAX_SKEW_SECONDS 必须大于 0")
@@ -1029,9 +982,6 @@ func Load() (*Config, error) {
 	if c.Redis.PingTimeoutSeconds <= 0 {
 		errs = append(errs, "REDIS_PING_TIMEOUT_SECONDS 必须大于 0")
 	}
-	if c.Postgres.GrantTimeoutSeconds <= 0 {
-		errs = append(errs, "PG_GRANT_TIMEOUT_SECONDS 必须大于 0")
-	}
 	if c.NATS.ReconnectWaitSeconds <= 0 {
 		errs = append(errs, "NATS_RECONNECT_WAIT_SECONDS 必须大于 0")
 	}
@@ -1061,9 +1011,6 @@ func Load() (*Config, error) {
 	}
 	if c.ObjectStorage.StreamGrantTTLSeconds <= 0 || c.ObjectStorage.StreamGrantTTLSeconds >= c.ObjectStorage.DownloadGrantTTLSeconds {
 		errs = append(errs, "STORAGE_STREAM_GRANT_TTL_SECONDS 必须大于 0 且小于 STORAGE_DOWNLOAD_GRANT_TTL_SECONDS")
-	}
-	if c.ObjectStorage.CourseCoverStageRetentionDays <= 0 {
-		errs = append(errs, "UPLOAD_COURSE_COVER_STAGE_RETENTION_DAYS 必须大于 0")
 	}
 	if c.Upload.CleanupTimeoutSeconds <= 0 || int64(c.Upload.CleanupTimeoutSeconds) > math.MaxInt64/int64(time.Second) {
 		errs = append(errs, "UPLOAD_CLEANUP_TIMEOUT_SECONDS 必须为有效的正数秒数")
@@ -1109,12 +1056,6 @@ func Load() (*Config, error) {
 	}
 	if !validKubernetesNamePrefix(c.SimBackend.NamespacePrefix) {
 		errs = append(errs, "SIM_BACKEND_NAMESPACE_PREFIX 必须以 sim- 开头、以连字符结尾且只含小写字母数字或连字符")
-	}
-	errs = append(errs, validateSimBackendAdapters(c.SimBackend.StdioAdapters, c.Sandbox)...)
-	// 扩展包运行器必须真实登记在能力目录里:它承载全部教师/第三方包,
-	// 缺了就等于扩展接入整条链路不可用,而那必须在启动时暴露,不能等教师提交后才报运行时错误。
-	if !simAdapterRegistered(c.SimBackend.StdioAdapters, c.SimBackend.PackageRunnerAdapterCode) {
-		errs = append(errs, "SIM_PACKAGE_RUNNER_ADAPTER_CODE 必须是 SIM_BACKEND_STDIO_ADAPTERS_JSON 中已登记的能力编号")
 	}
 	if c.SimBackend.MaxConcurrentSessionsPerTenant <= 0 {
 		errs = append(errs, "SIM_BACKEND_MAX_CONCURRENT_SESSIONS_PER_TENANT 必须大于 0")
@@ -1338,9 +1279,6 @@ func Load() (*Config, error) {
 	if c.Admin.AuditExportWorkerPollMs <= 0 {
 		errs = append(errs, "ADMIN_AUDIT_EXPORT_WORKER_POLL_INTERVAL_MS 必须大于 0")
 	}
-	if c.Snowflake.NodeID < 0 || c.Snowflake.NodeID > 1023 {
-		errs = append(errs, "SNOWFLAKE_NODE_ID 必须在 0 到 1023 之间,且同一部署内每个后端副本必须唯一")
-	}
 	if c.Sandbox.ResourceUsageTimeoutSeconds <= 0 || int64(c.Sandbox.ResourceUsageTimeoutSeconds) > math.MaxInt32 {
 		errs = append(errs, "SANDBOX_RESOURCE_USAGE_TIMEOUT_SECONDS 必须在 1 到 2147483647 之间")
 	}
@@ -1376,12 +1314,6 @@ func Load() (*Config, error) {
 	}
 	if c.Sandbox.FileSaveDebounceMs <= 0 {
 		errs = append(errs, "SANDBOX_FILE_SAVE_DEBOUNCE_MS 必须大于 0")
-	}
-	if c.Sandbox.ProbeDefaultPeriodSeconds <= 0 {
-		errs = append(errs, "SANDBOX_PROBE_DEFAULT_PERIOD_SECONDS 必须大于 0")
-	}
-	if c.Sandbox.ProbeDefaultFailureThreshold <= 0 {
-		errs = append(errs, "SANDBOX_PROBE_DEFAULT_FAILURE_THRESHOLD 必须大于 0")
 	}
 	if c.Sandbox.RecyclePollIntervalSeconds <= 0 {
 		errs = append(errs, "SANDBOX_RECYCLE_POLL_INTERVAL_SECONDS 必须大于 0")

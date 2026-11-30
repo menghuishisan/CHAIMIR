@@ -371,6 +371,16 @@ scenario staging error ''
 [[ ! -s $trace ]]
 cp "$tmp/staging-original" "$tmp/staging"
 jq -c 'if .kind == "ConfigMap" and .data.APP_ENV == "test" then .data.APP_ENV = "prod" else . end' "$tmp/acceptance" > "$tmp/not-test"
+cp "$tmp/acceptance" "$tmp/acceptance-original"
+for mutation in 'del(.env[] | select(.name == "APP_ENV"))' \
+  '.env += [.env[] | select(.name == "APP_ENV")]' \
+  '(.env[] | select(.name == "APP_ENV").valueFrom.configMapKeyRef.key) = "MISSING"' \
+  '.envFrom = [{secretRef:{name:"chaimir-secret"}}]'; do
+  jq -c "if .kind == \"Job\" then .spec.template.spec.containers[0] |= ($mutation) else . end" \
+    "$tmp/acceptance-original" > "$tmp/acceptance"
+  scenario acceptance error '' --seed-acceptance
+  [[ ! -s $trace ]]
+done
 cp "$tmp/not-test" "$tmp/acceptance"
 scenario acceptance error '' --seed-acceptance
 [[ ! -s $trace ]]

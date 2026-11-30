@@ -78,8 +78,9 @@ jobs:
           bash deploy/tests/bootstrap-metadata.sh
       - name: Run initialization against isolated empty databases
         run: |
+          source "$RUNNER_TEMP/release-test/bin/activate"
           go -C backend build -o "$RUNNER_TEMP/migrate" ./cmd/migrate
-          python3 deploy/tests/database-bootstrap.py "$RUNNER_TEMP/migrate" --pg-bin "$(pg_config --bindir)"
+          python deploy/tests/database-bootstrap.py "$RUNNER_TEMP/migrate" --pg-bin "$(pg_config --bindir)"
 
   backend:
     needs: source-contracts

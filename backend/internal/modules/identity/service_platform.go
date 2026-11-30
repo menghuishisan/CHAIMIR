@@ -308,7 +308,7 @@ func (s *Service) UpdateTenantStatusByPlatform(ctx context.Context, tenantID int
 }
 
 // Bootstrap 初始化当前部署的首个管理员，学校资源开通交由在线 outbox worker。
-func Bootstrap(ctx context.Context, store Store, ids snowflake.Generator, deploy config.DeployConfig, authCfg config.AuthConfig, cfg config.BootstrapConfig) error {
+func Bootstrap(ctx context.Context, store Store, ids snowflake.Generator, deploy config.DeployConfig, keys config.IdentityKeys, cfg config.BootstrapConfig) error {
 	if store == nil || ids == nil {
 		return fmt.Errorf("identity bootstrap 缺少 store 或 ID 生成器")
 	}
@@ -329,11 +329,11 @@ func Bootstrap(ctx context.Context, store Store, ids snowflake.Generator, deploy
 	if err != nil {
 		return apperr.ErrInternal.WithCause(err)
 	}
-	cipher, err := newPhoneCipher(authCfg.EncryptionKey)
+	cipher, err := NewPhoneCipher(keys.EncryptionKey)
 	if err != nil {
 		return err
 	}
-	phoneEnc, phoneHash, err := crypto.ProtectPhone(cipher, []byte(authCfg.HMACKey), cfg.AdminPhone)
+	phoneEnc, phoneHash, err := crypto.ProtectPhone(cipher, []byte(keys.HMACKey), cfg.AdminPhone)
 	if err != nil {
 		return err
 	}
