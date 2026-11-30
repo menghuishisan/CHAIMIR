@@ -9,7 +9,6 @@ secret_name="$(jq -ej '.secret' <<< "$binding")"
 hosts_lines="$(jq -bej '.hosts | join("\n")' <<< "$binding")"
 mapfile -t hosts <<< "$hosts_lines"
 scripts_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-timeout_seconds=300
 
 command -v openssl >/dev/null 2>&1 || { echo "缺少 openssl,无法验证 TLS Secret" >&2; exit 2; }
 command -v base64 >/dev/null 2>&1 || { echo "缺少 base64,无法读取 TLS Secret" >&2; exit 2; }
@@ -25,16 +24,22 @@ validate_certificate() {
   bash "$scripts_dir/check-tls-certificate.sh" "$cert_path" "$key_path" "${hosts[@]}"
 }
 
-deadline=$((SECONDS + timeout_seconds))
-while (( SECONDS <= deadline )); do
-  if kubectl --context "$context" --request-timeout=10s -n "$namespace" get secret "$secret_name" -o json > "$tmp_dir/secret" 2>/dev/null; then
-    if validate_certificate; then
+deadline=$((SECONDS + 300))
+while (( (remaining = deadline - SECONDS) > 0 )); do
+  (( remaining <= 10 )) || remaining=10
+  if kubectl --context "$context" --request-timeout="${remaining}s" -n "$namespace" get secret "$secret_name" -o json > "$tmp_dir/secret" 2>/dev/null; then
+    (( SECONDS < deadline )) || break
+    if validate_certificate >/dev/null 2>&1; then
+      (( SECONDS < deadline )) || break
       echo "TLS Secret $namespace/$secret_name 已就绪"
       exit 0
     fi
     echo "TLS Secret $namespace/$secret_name 未通过类型、有效期、SAN 或私钥匹配校验" >&2
   fi
-  sleep 5
+  remaining=$((deadline - SECONDS))
+  (( remaining > 0 )) || break
+  (( remaining <= 5 )) || remaining=5
+  sleep "$remaining"
 done
 
 echo "等待 TLS Secret $namespace/$secret_name 超时" >&2

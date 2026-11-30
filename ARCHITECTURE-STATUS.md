@@ -857,3 +857,9 @@
 - 基线 `a64fcc2e`：旧发布仅以 Job 名称等待 `Complete`，已明确失败的 Job 只能等超时；原离线发布套件通过。保留唯一 Job 模板、生成名称、TTL 和发布次序。比较继续使用成功专用等待、启动两个竞争等待以及用单次读取解释同一对象的终态；选择最后一种，避免竞态与额外进程。正式初始化与 acceptance 种子共用从创建回执固定 UID 的等待，删除旧 `kubectl wait` 入口。
 - 复核：反查本地 Make 和 staging、prod-saas 自动化入口均进入同一脚本；检查缺失或更换身份、删除、API 失败和晚到成功均不进入后续阶段。每次读取用剩余预算且最多 10 秒，`Failed=True` 优先于 `Complete=True`。保留 Job 给 TTL，失败不修改应用工作负载。未运行独立代理复审。
 - PASS：Bash 语法、完整 `deploy/tests/release.sh`（原四个 overlay、发布顺序及失败门禁；新增重试中、换 UID、删除、读取失败、创建回执缺 UID、冲突终态，及正式初始化和验收种子的明确失败），`deploy/tests/bootstrap-metadata.sh`，Git 差异检查。NOT_RUN：真实 API 权限、Job 状态流转、托管 CI、镜像和组合运行。
+
+## 发布 TLS 的就绪截止时间
+
+- 基线 `b39e62e2`：本地 kubectl 替身在 300 秒窗口之后返回通过实际 OpenSSL 校验的证书，旧等待器错误报告就绪。发布仍使用唯一 TLS 等待器，单次读取与轮询间隔不超过剩余预算，读取和验证结束均不得越过同一截止时间。保留渲染后的 Ingress 绑定、证书校验器和 `make tls` 的本地生成与复用，不新增配置或替代路径。
+- 复核：沿 `release.sh` 检查超时退出先于验收种子与应用写入，沿 `prepare-local-tls.sh` 核对共享校验仍被本地入口使用。独立代理复审未执行。
+- PASS：完整 `deploy/tests/release.sh`，包含四个 overlay、迟到合法证书报超时且不发应用、原有证书失败场景和本地 TLS 生成与复用；Bash 语法、11 项工程审计、Git 差异检查。NOT_RUN：真实集群 TLS 重签或轮换、Job、滚动发布、镜像及托管 CI。

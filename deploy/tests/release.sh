@@ -203,6 +203,7 @@ kubectl() {
         wrong-san|expiring) cert=$FAIL ;;
         wrong-key) key=other-key ;;
         wrong-secret-type) type=Opaque ;;
+        tls-late) SECONDS=$((SECONDS + 301)) ;;
       esac
       jq -n --arg type "$type" --arg cert "$(base64 -w0 "$fixture_dir/$cert")" --arg key "$(base64 -w0 "$fixture_dir/$key")" \
         '{type:$type,data:{"tls.crt":$cert,"tls.key":$key}}' ;;
@@ -362,12 +363,16 @@ cp "$tmp/secret-preflight-original" "$tmp/staging"
 scenario acceptance ok '' --seed-acceptance
 check_jobs "$init $seed"
 [[ $(tail -1 "$trace") == rollout:Deployment ]]
-for failure in migrate-and-seed tls wrong-secret-type wrong-san wrong-key expiring seed-acceptance; do
+for failure in migrate-and-seed tls tls-late wrong-secret-type wrong-san wrong-key expiring seed-acceptance; do
   scenario acceptance error "$failure" --seed-acceptance
   no_app
   if [[ $failure == seed-acceptance ]]; then check_jobs "$init $seed"; else check_jobs "$init"; fi
   if [[ $failure == migrate-and-seed || $failure == seed-acceptance ]]; then
     grep -Fq '本次初始化 Job 已失败' "$tmp/output"
+  fi
+  if [[ $failure == tls-late ]]; then
+    grep -Fq '等待 TLS Secret chaimir-system/chaimir-tls 超时' "$tmp/output"
+    if grep -Fq 'TLS Secret chaimir-system/chaimir-tls 已就绪' "$tmp/output"; then exit 1; fi
   fi
 done
 scenario staging error '' --seed-acceptance
