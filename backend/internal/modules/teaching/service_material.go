@@ -77,7 +77,9 @@ func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req 
 		return LessonDTO{}, apperr.ErrTeachingLessonInvalid.WithCause(err)
 	}
 	if err := s.storage.Put(ctx, plan.Bucket, plan.Key, bytes.NewReader(req.Content), plan.Size, plan.ContentType); err != nil {
-		return LessonDTO{}, apperr.ErrTeachingLessonInvalid.WithCause(errors.Join(err, s.discardMaterialObjects(ctx, storage.ObjectRef{Bucket: plan.Bucket, Key: plan.Key})))
+		return LessonDTO{}, apperr.ErrTeachingLessonInvalid.WithCause(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error {
+			return s.discardMaterialObjects(ctx, storage.ObjectRef{Bucket: plan.Bucket, Key: plan.Key})
+		}))
 	}
 
 	var out LessonDTO
@@ -136,7 +138,7 @@ func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req 
 				logging.ErrorContext(ctx, "替换课时材料时无法生成受控材料路径", prefixErr.Error())
 			} else if oldRef.Bucket != s.storage.BucketAttach() || !strings.HasPrefix(oldRef.Key, prefix+"/") {
 				logging.ErrorContext(ctx, "替换课时材料时旧对象不在受控材料路径", "bucket 或 key 不符合当前课时材料边界")
-			} else if deleteErr := s.discardMaterialObjects(ctx, oldRef); deleteErr != nil {
+			} else if deleteErr := storage.CompensateUpload(ctx, s.cleanupTimeout, nil, false, func(ctx context.Context) error { return s.discardMaterialObjects(ctx, oldRef) }); deleteErr != nil {
 				logging.ErrorContext(ctx, "清理已替换课时材料失败", deleteErr.Error())
 			}
 		}
@@ -250,8 +252,6 @@ func (s *Service) copyLessonMaterial(ctx context.Context, source Lesson, target 
 }
 
 func (s *Service) discardMaterialObjects(ctx context.Context, refs ...storage.ObjectRef) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cleanupTimeout)
-	defer cancel()
 	var failures []error
 	for _, ref := range refs {
 		if err := s.storage.Delete(ctx, ref.Bucket, ref.Key); err != nil {

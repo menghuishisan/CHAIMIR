@@ -15,6 +15,7 @@ type ContentItemRef struct {
 }
 
 // ContentClonePlan 隐藏正文，只返回新引用及由 M5 持有的目标保存、对象补偿操作。
+// 准备失败仍返回部分计划且 Save 为空；调用方登记非空 Discard 并统一补偿。Discard 沿用传入 context。
 type ContentClonePlan struct {
 	Refs    map[ContentItemRef]ContentItemRef
 	Save    func(context.Context) error

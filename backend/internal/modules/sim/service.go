@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"strings"
-	"time"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
@@ -333,10 +332,8 @@ func (s *Service) uploadPlannedBundle(ctx context.Context, objectRef string, inp
 	return nil
 }
 
-// discardPackageBundle 仅清理当前租户及包的对象，补偿不受请求取消影响。
+// discardPackageBundle 仅清理当前租户及包的对象，沿用调用方的清理预算。
 func (s *Service) discardPackageBundle(ctx context.Context, tenantID, packageID int64, objectRef string) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(s.upload.CleanupTimeoutSeconds)*time.Second)
-	defer cancel()
 	ref, err := storage.ParseObjectRef(objectRef)
 	if err != nil {
 		return err

@@ -22,6 +22,7 @@ import (
 	"chaimir/internal/platform/eventbus"
 	platformk8s "chaimir/internal/platform/k8s"
 	platformredis "chaimir/internal/platform/redis"
+	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/ws"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
@@ -1302,5 +1303,92 @@ func TestPreviewLeaseLossRetainsExecutionFailure(t *testing.T) {
 	}
 	if len(store.renewed) != 2 || !reflect.DeepEqual(backend.called, []int64{1}) || !reflect.DeepEqual(store.released, []int64{1}) || len(store.merged) != 0 {
 		t.Fatalf("lost lease changed retry or report boundaries: renewed=%v executed=%v released=%v merged=%v", store.renewed, backend.called, store.released, store.merged)
+	}
+}
+
+type cleanupBoundaryStorage struct {
+	objectStorage
+	contexts  []context.Context
+	deleted   []storage.ObjectRef
+	attempted storage.ObjectRef
+	copyErr   error
+	wait      bool
+}
+
+func (s *cleanupBoundaryStorage) BucketCode() string { return "code" }
+func (s *cleanupBoundaryStorage) CopyObject(_ context.Context, _, _, bucket, key string) (int64, error) {
+	s.attempted = storage.ObjectRef{Bucket: bucket, Key: key}
+	return 0, s.copyErr
+}
+func (s *cleanupBoundaryStorage) Delete(ctx context.Context, bucket, key string) error {
+	s.deleted = append(s.deleted, storage.ObjectRef{Bucket: bucket, Key: key})
+	s.contexts = append(s.contexts, ctx)
+	if s.wait {
+		<-ctx.Done()
+	}
+	return ctx.Err()
+}
+func TestUploadCompensationBudgetOwnership(t *testing.T) {
+	cause := errors.New("upload failed")
+	const ref = "s3://code/1/sim/package-bundle/2/3/bundle.zip"
+	t.Run("internal discard honors cancellation", func(t *testing.T) {
+		store := &cleanupBoundaryStorage{}
+		svc := &Service{storage: store, upload: config.UploadConfig{CleanupTimeoutSeconds: 1}}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := svc.discardPackageBundle(ctx, 1, 2, ref); !errors.Is(err, context.Canceled) {
+			t.Fatalf("discard reopened canceled context: %v", err)
+		}
+	})
+	t.Run("serial phases share deadline after request cancellation", func(t *testing.T) {
+		store := &cleanupBoundaryStorage{wait: true}
+		svc := &Service{storage: store, upload: config.UploadConfig{CleanupTimeoutSeconds: 1}}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var boundary context.Context
+		err := storage.CompensateUpload(ctx, 20*time.Millisecond, cause, false, func(ctx context.Context) error {
+			boundary = ctx
+			if ctx.Err() != nil {
+				t.Fatal("request cancellation reached compensation")
+			}
+			return errors.Join(svc.discardPackageBundle(ctx, 1, 2, ref), svc.discardPackageBundle(ctx, 1, 2, ref))
+		})
+		if !errors.Is(err, cause) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("lost errors: %v", err)
+		}
+		if len(store.contexts) != 2 {
+			t.Fatalf("cleanup phases skipped: %d", len(store.contexts))
+		}
+		for _, got := range store.contexts {
+			if got != boundary {
+				t.Error("internal discard replaced shared compensation context")
+			}
+		}
+	})
+	t.Run("unknown commit retains objects", func(t *testing.T) {
+		called := false
+		err := storage.CompensateUpload(context.Background(), time.Second, cause, true, func(context.Context) error { called = true; return nil })
+		if called || !errors.Is(err, cause) {
+			t.Fatalf("unknown commit deleted objects or lost cause: %v", err)
+		}
+	})
+}
+
+func TestUploadCompensationRetainsPartialCopyTarget(t *testing.T) {
+	cause := errors.New("copy metadata unavailable")
+	store := &cleanupBoundaryStorage{copyErr: cause}
+	batch, err := storage.NewCopyBatch(store, "2/sandbox/clone/3", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := storage.ObjectRef{Bucket: "code", Key: "1/sandbox/init/source.tar"}
+	if _, err = batch.Copy(context.Background(), source); !errors.Is(err, cause) {
+		t.Fatalf("copy lost failure: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = storage.CompensateUpload(ctx, time.Second, err, false, batch.Discard)
+	if !errors.Is(err, cause) || len(store.deleted) != 1 || store.deleted[0] != store.attempted || store.deleted[0] == source {
+		t.Fatalf("partial copy cleanup changed ownership: deleted=%v attempted=%v err=%v", store.deleted, store.attempted, err)
 	}
 }

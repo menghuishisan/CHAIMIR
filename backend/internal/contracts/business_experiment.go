@@ -18,6 +18,7 @@ type ExperimentCloneRequest struct {
 }
 
 // ExperimentClonePlan 由 M7 持有目标保存和对象补偿，只向 M6 返回实验编号映射。
+// 准备失败仍返回部分计划且 Save 为空；调用方登记非空 Discard 并统一补偿。Discard 沿用传入 context。
 type ExperimentClonePlan struct {
 	IDs     map[int64]int64
 	Save    func(context.Context) error

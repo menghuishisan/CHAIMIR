@@ -8,6 +8,7 @@ import (
 )
 
 // CompensateUpload 仅在未尝试提交时限时清理本次对象，并保留原错误。
+// 仅由最外层失败或独立旧对象清理入口创建预算；discard 必须沿用传入 context。
 // 提交报错后，查询未命中也无法排除尚未可见的提交，必须保留对象。
 func CompensateUpload(ctx context.Context, timeout time.Duration, cause error, commitAttempted bool, discard func(context.Context) error) error {
 	if commitAttempted {

@@ -49,11 +49,6 @@ func (s *Service) PrepareExperimentClone(ctx context.Context, req contracts.Expe
 		}
 		return errors.Join(errs...)
 	}
-	defer func() {
-		if err != nil {
-			err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, plan.Discard)
-		}
-	}()
 	err = s.store.TenantTx(ctx, req.SourceTenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
 		sources, err = tx.ListCourseExperimentsForClone(ctx, req.SourceTenantID, req.SourceCourseID, req.SourceTeacherID, req.LessonExperimentIDs)
@@ -85,7 +80,6 @@ func (s *Service) PrepareExperimentClone(ctx context.Context, req contracts.Expe
 	if len(refs) > 0 {
 		content, err = s.contentClone.PrepareContentClone(ctx, req.SourceTenantID, refs)
 		if err != nil {
-			content = contracts.ContentClonePlan{}
 			return plan, err
 		}
 	}

@@ -4,7 +4,6 @@ package teaching
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -63,10 +62,14 @@ func (s *Service) UploadCourseCover(ctx context.Context, req CourseCoverUploadRe
 		return CourseCoverUploadDTO{}, apperr.ErrTeachingCourseCoverInvalid.WithCause(err)
 	}
 	if err := s.storage.PutTemporary(ctx, plan.Bucket, plan.Key, bytes.NewReader(req.Content), plan.Size, plan.ContentType); err != nil {
-		return CourseCoverUploadDTO{}, apperr.ErrTeachingCourseCoverInvalid.WithCause(errors.Join(err, s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, 0, plan.ObjectRef)))
+		return CourseCoverUploadDTO{}, apperr.ErrTeachingCourseCoverInvalid.WithCause(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error {
+			return s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, 0, plan.ObjectRef)
+		}))
 	}
 	if err := s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "teaching.course.cover.upload", auditTargetCourse, 0, map[string]any{"file_name": plan.FileName, "size": plan.Size}); err != nil {
-		return CourseCoverUploadDTO{}, errors.Join(err, s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, 0, plan.ObjectRef))
+		return CourseCoverUploadDTO{}, storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error {
+			return s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, 0, plan.ObjectRef)
+		})
 	}
 	return CourseCoverUploadDTO{ObjectRef: plan.ObjectRef, FileName: plan.FileName, Size: plan.Size}, nil
 }
@@ -146,7 +149,9 @@ func (s *Service) promoteCourseCover(ctx context.Context, tenantID, accountID, c
 	}
 	if _, err := s.storage.CopyObject(ctx, ref.Bucket, ref.Key, s.storage.BucketAttach(), targetKey); err != nil {
 		// 复制成功后的元数据读取也可能失败，目标仍须补偿。
-		return "", apperr.ErrTeachingCourseCoverInvalid.WithCause(errors.Join(err, s.discardCourseCoverObject(ctx, tenantID, accountID, courseID, promoted)))
+		return "", apperr.ErrTeachingCourseCoverInvalid.WithCause(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error {
+			return s.discardCourseCoverObject(ctx, tenantID, accountID, courseID, promoted)
+		}))
 	}
 	return promoted, nil
 }
@@ -182,8 +187,6 @@ func coverObjectInPrefix(key, prefix string) bool {
 
 // courseID 为零时只清理本人暂存对象，否则只清理指定课程的正式对象。
 func (s *Service) discardCourseCoverObject(ctx context.Context, tenantID, teacherID, courseID int64, objectRef string) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cleanupTimeout)
-	defer cancel()
 	objectRef = strings.TrimSpace(objectRef)
 	if objectRef == "" {
 		return nil

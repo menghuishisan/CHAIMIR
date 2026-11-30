@@ -139,11 +139,13 @@ func (s *Service) prepareClonedDependencies(ctx context.Context, source Course, 
 	}
 	if len(refs) > 0 {
 		plan, err := s.contentClone.PrepareContentClone(ctx, source.TenantID, refs)
+		if plan.Discard != nil {
+			clone.discardDependencies = append(clone.discardDependencies, plan.Discard)
+		}
 		if err != nil {
 			return err
 		}
 		clone.dependencies = append(clone.dependencies, plan.Save)
-		clone.discardDependencies = append(clone.discardDependencies, plan.Discard)
 		for assignmentID, items := range clone.items {
 			for i := range items {
 				ref, ok := plan.Refs[contracts.ContentItemRef{ItemCode: items[i].ItemCode, ItemVersion: items[i].ItemVersion}]
@@ -177,11 +179,13 @@ func (s *Service) prepareClonedDependencies(ctx context.Context, source Course, 
 		}
 	}
 	plan, err := s.experimentClone.PrepareExperimentClone(ctx, contracts.ExperimentCloneRequest{SourceTenantID: source.TenantID, SourceCourseID: source.ID, SourceTeacherID: source.TeacherID, TargetCourseID: clone.course.ID, LessonExperimentIDs: experimentIDs})
+	if plan.Discard != nil {
+		clone.discardDependencies = append(clone.discardDependencies, plan.Discard)
+	}
 	if err != nil {
 		return err
 	}
 	clone.dependencies = append(clone.dependencies, plan.Save)
-	clone.discardDependencies = append(clone.discardDependencies, plan.Discard)
 	for i := range clone.lessons {
 		lesson := &clone.lessons[i]
 		if lesson.ContentType != LessonContentExperiment {

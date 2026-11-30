@@ -3,6 +3,7 @@ package teaching
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -159,7 +160,9 @@ func (s *Service) CreateCourse(ctx context.Context, req CourseRequest) (CourseDT
 		})
 		return CourseDTO{}, mapCourseError(err)
 	}
-	if err := s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, 0, req.CoverRef); err != nil {
+	if err := storage.CompensateUpload(ctx, s.cleanupTimeout, nil, false, func(ctx context.Context) error {
+		return s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, 0, req.CoverRef)
+	}); err != nil {
 		logging.ErrorContext(ctx, "清理课程封面暂存对象失败", err.Error())
 	}
 	return out, nil
@@ -232,11 +235,12 @@ func (s *Service) UpdateCourse(ctx context.Context, courseID int64, req CourseRe
 	}
 	// 换封面后旧对象没有任何引用者(克隆不继承封面,一个对象只被一门课引用),留着只会堆积。
 	if existing.CoverRef != course.CoverRef {
-		if err := s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, courseID, existing.CoverRef); err != nil {
-			logging.ErrorContext(ctx, "清理已替换课程封面失败", err.Error())
-		}
-		if err := s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, 0, req.CoverRef); err != nil {
-			logging.ErrorContext(ctx, "清理课程封面暂存对象失败", err.Error())
+		if err := storage.CompensateUpload(ctx, s.cleanupTimeout, nil, false, func(ctx context.Context) error {
+			oldErr := s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, courseID, existing.CoverRef)
+			stageErr := s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, 0, req.CoverRef)
+			return errors.Join(oldErr, stageErr)
+		}); err != nil {
+			logging.ErrorContext(ctx, "清理已替换课程封面及暂存对象失败", err.Error())
 		}
 	}
 	return out, nil

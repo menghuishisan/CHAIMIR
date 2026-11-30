@@ -65,7 +65,7 @@ func (s *Service) CloneItem(ctx context.Context, actor auditActorSnapshot, itemI
 	var copied []storage.ObjectRef
 	source.Body, copied, err = s.cloneBodyAttachments(ctx, source.Body, sourceTenantID, id.TenantID, source.ID, source.Code, source.Version)
 	if err != nil {
-		return ItemSnapshotDTO{}, apperr.AsAppError(err)
+		return ItemSnapshotDTO{}, apperr.AsAppError(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error { return s.cleanupAttachments(ctx, copied) }))
 	}
 	source.VersionHash, err = versionHash(source.Item, source.Body, source.SensitiveFields)
 	if err != nil {
@@ -113,16 +113,17 @@ func (s *Service) cloneBodyAttachments(ctx context.Context, body map[string]any,
 			return target, nil
 		}
 		target, object, err := s.copyAttachmentObject(ctx, ref, targetTenantID, targetItemID, targetCode+"-"+targetVersion)
+		if object.Key != "" {
+			copied = append(copied, object)
+		}
 		if err != nil {
 			return "", err
 		}
-		copied = append(copied, object)
 		refs[ref] = target
 		return target, nil
 	})
 	if err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error { return s.cleanupAttachments(ctx, copied) })
-		return nil, nil, apperr.AsAppError(err)
+		return nil, copied, apperr.AsAppError(err)
 	}
 	return cloned, copied, nil
 }
@@ -143,7 +144,7 @@ func (s *Service) copyAttachmentObject(ctx context.Context, ref storage.ObjectRe
 		err = apperr.ErrContentCloneInvalid
 	}
 	if err != nil {
-		return "", storage.ObjectRef{}, apperr.ErrContentCloneInvalid.WithCause(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error { return s.cleanupAttachments(ctx, []storage.ObjectRef{copiedRef}) }))
+		return "", copiedRef, apperr.ErrContentCloneInvalid.WithCause(err)
 	}
 	return newRef, copiedRef, nil
 }

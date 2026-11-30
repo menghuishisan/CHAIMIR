@@ -23,11 +23,6 @@ func (s *Service) PrepareContentClone(ctx context.Context, sourceTenantID int64,
 	var items []ItemWithBody
 	var objects []storage.ObjectRef
 	plan.Discard = func(ctx context.Context) error { return s.cleanupAttachments(ctx, objects) }
-	defer func() {
-		if err != nil {
-			err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, plan.Discard)
-		}
-	}()
 	err = s.store.TenantReadTx(ctx, sourceTenantID, func(ctx context.Context, tx TxStore) error {
 		for _, ref := range refs {
 			if _, ok := plan.Refs[ref]; ok {
@@ -67,10 +62,10 @@ func (s *Service) PrepareContentClone(ctx context.Context, sourceTenantID int64,
 		item := &items[i]
 		var copied []storage.ObjectRef
 		item.Body, copied, err = s.cloneBodyAttachments(ctx, item.Body, sourceTenantID, id.TenantID, item.ID, item.Code, item.Version)
+		objects = append(objects, copied...)
 		if err != nil {
 			return plan, err
 		}
-		objects = append(objects, copied...)
 		item.VersionHash, err = versionHash(item.Item, item.Body, item.SensitiveFields)
 		if err != nil {
 			return plan, err

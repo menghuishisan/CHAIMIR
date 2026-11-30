@@ -55,10 +55,14 @@ func (s *Service) UploadAttachment(ctx context.Context, actor auditActorSnapshot
 		return AttachmentUploadDTO{}, apperr.ErrContentAttachmentInvalid.WithCause(err)
 	}
 	if err := s.storage.Put(ctx, plan.Bucket, plan.Key, bytes.NewReader(req.Content), plan.Size, plan.ContentType); err != nil {
-		return AttachmentUploadDTO{}, apperr.ErrContentAttachmentInvalid.WithCause(errors.Join(err, s.cleanupAttachments(ctx, []storage.ObjectRef{{Bucket: plan.Bucket, Key: plan.Key}})))
+		return AttachmentUploadDTO{}, apperr.ErrContentAttachmentInvalid.WithCause(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error {
+			return s.cleanupAttachments(ctx, []storage.ObjectRef{{Bucket: plan.Bucket, Key: plan.Key}})
+		}))
 	}
 	if err := s.writeAudit(ctx, id.TenantID, actor.accountID, actor.role, "content.attachment.upload", contentAuditTargetItem, 0, map[string]any{"resource_id": resourceID, "file_name": plan.FileName}); err != nil {
-		return AttachmentUploadDTO{}, apperr.AsAppError(errors.Join(err, s.cleanupAttachments(ctx, []storage.ObjectRef{{Bucket: plan.Bucket, Key: plan.Key}})))
+		return AttachmentUploadDTO{}, apperr.AsAppError(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error {
+			return s.cleanupAttachments(ctx, []storage.ObjectRef{{Bucket: plan.Bucket, Key: plan.Key}})
+		}))
 	}
 	return AttachmentUploadDTO{ObjectRef: plan.ObjectRef, FileName: plan.FileName, Size: plan.Size}, nil
 }
@@ -146,8 +150,6 @@ func contentAttachmentObjectResourceID(objectRef string, tenantID int64, expecte
 }
 
 func (s *Service) cleanupAttachments(ctx context.Context, refs []storage.ObjectRef) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cleanupTimeout)
-	defer cancel()
 	var failures []error
 	for _, ref := range refs {
 		if err := s.storage.Delete(ctx, ref.Bucket, ref.Key); err != nil {
