@@ -395,10 +395,6 @@ function Get-ChaimirCanonicalRegistry {
     if ($registry -ne $endpoint -or $registry -ne $imageRegistry -or $registry -ne $externalHost) {
         throw "镜像 Registry、供应链端点、Harbor 外部 URL 必须统一为同一主机"
     }
-    if ($Config.ContainsKey("SUPPLY_CHAIN_REGISTRY_HOST_ALIAS") -and
-        ([string]$Config["SUPPLY_CHAIN_REGISTRY_HOST_ALIAS"]).TrimEnd("/").ToLowerInvariant() -ne $registry) {
-        throw "SUPPLY_CHAIN_REGISTRY_HOST_ALIAS 必须与统一 Registry 一致"
-    }
     return $registry
 }
 

@@ -168,10 +168,6 @@ secret-source-up: external-secrets-check ## 更新受控密钥源并等待同步
 	@test -f "$(SECRET_SOURCE_FILE)" || { echo "缺少受控密钥输入 $(SECRET_SOURCE_FILE)"; exit 1; }
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/configure-secret-source.ps1 -SecretEnvPath "$(SECRET_SOURCE_FILE)"
 
-.PHONY: registry-runtime-dns
-registry-runtime-dns: context-check ## 确认 Cilium 节点已配置 canonical Harbor split-DNS 与 CA
-	@echo "Cilium 节点 canonical Harbor 配置已由集群入口校验"
-
 .PHONY: registry-pull-secret-bootstrap
 registry-pull-secret-bootstrap: context-check ## 在签名准入前创建静态命名空间并同步工作负载 pull 凭据
 	kubectl apply -f base/namespaces/namespaces.yaml
@@ -191,7 +187,7 @@ registry-pull-secret-bootstrap: context-check ## 在签名准入前创建静态�
 	done
 
 .PHONY: registry-pull-secret-sync
-registry-pull-secret-sync: registry-runtime-dns harbor-projects-ensure ## 同步唯一 Harbor pull 凭据并刷新签名准入控制器
+registry-pull-secret-sync: context-check harbor-projects-ensure ## 同步唯一 Harbor pull 凭据并刷新签名准入控制器
 	@set -euo pipefail; auth_dir="$$(sed -n 's/^SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=//p' "$(SUPPLY_CHAIN_CONFIG)")"; \
 	auth_file="$$auth_dir/config.json"; \
 	test -f "$$auth_file" || { echo "缺少 $$auth_file;请先完成 Harbor robot 凭据校验"; exit 1; }; \

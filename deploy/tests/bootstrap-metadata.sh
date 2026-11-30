@@ -84,6 +84,9 @@ if grep -Eq 'RuntimeTls|create secret tls' "$tmp/render"; then echo 'policy cont
 dry_run tls
 grep -Fq 'scripts/cilium-cluster.ps1 -Action RuntimeTls' "$tmp/render"
 [[ $(wc -l < "$tmp/render") -eq 1 ]]
+dry_run registry-pull-secret-sync
+[[ $(sed -n '1p' "$tmp/render") == *'kubectl config current-context'*'kind-chaimir-cilium'* ]]
+grep -Fq 'create secret generic chaimir-harbor-pull' "$tmp/render"
 for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certgen base/chain-tools; do
   printf '%s %s\n' "$image" "$digest" >> "$tmp/lock"
 done
@@ -109,6 +112,13 @@ import yaml
 root = Path.cwd().parent
 powershell = shutil.which('pwsh') or shutil.which('powershell')
 assert powershell, 'PowerShell is required for image metadata tests'
+
+helm = yaml.safe_load((root / 'deploy/image-supply-chain.compose.yaml').read_bytes())['services']['helm']
+assert helm['network_mode'] == 'host', 'Helm must reach the target API through the host network'
+assert 'extra_hosts' not in helm, 'Helm does not own Harbor DNS'
+kubeconfig, = [mount for mount in helm['volumes'] if mount['target'] == helm['environment']['KUBECONFIG']]
+assert kubeconfig['type'] == 'bind' and kubeconfig['read_only'] is True
+assert kubeconfig['source'] == '${SUPPLY_CHAIN_KUBECONFIG_HOST_PATH:-config/supply-chain.kubeconfig}'
 
 snapshot_component = root / 'deploy/components/csi-snapshotter'
 snapshot_manifest = yaml.safe_load((root / 'images/infra/snapshot-controller/manifest.yaml').read_bytes())

@@ -211,14 +211,12 @@ make image-attestations-generate
 `backend/.env`。Cosign 私钥目录固定由 `SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR` 指向,默认是
 `deploy/config/cosign/`;Docker registry 认证目录由 `SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR`
 指向,默认是 `deploy/config/docker-auth/`。这两个目录只保存本地/私有化凭据,已被 Git 忽略,
-不得提交到仓库。Helm 供应链容器使用 `SUPPLY_CHAIN_REGISTRY_HOST_ALIAS` 访问宿主机暴露的
-Harbor 入口,必须与 `SUPPLY_CHAIN_REGISTRY` 的主机名一致;Trivy/Cosign 使用 Docker host 网络
-直接复用同一受控 443 入口,不依赖本机代理或 host-gateway 转发。生产/预发布环境应由
+不得提交到仓库。Trivy/Cosign 使用 Docker host 网络直接复用受控 Harbor 443 入口,
+不依赖本机代理或 host-gateway 转发。Helm 使用宿主网络访问目标 Kubernetes API，不直接拉取 Harbor 工作负载镜像。生产/预发布环境应由
 CI/Harbor/KMS 提供对应密钥和认证配置。
 
-本地供应链和实验测试都直接使用 `https://registry.chaimir.io` 的标准 443 入口；Docker Desktop
-节点启动时由 `make registry-runtime-dns` 使用节点动态解析到的 `host.docker.internal` 网关维护
-split-DNS，节点内不会把宿主机的 `127.0.0.1` hosts 映射当作 registry 地址；日常只打开 Docker
+本地供应链和实验测试都直接使用 `https://registry.chaimir.io` 的标准 443 入口；Cilium `Up` 和 `Start`
+负责[节点与 Pod 的 Harbor 解析](../docs/总-部署架构设计.md#cilium-统一部署与验收基线)，节点内不会把宿主机的 `127.0.0.1` hosts 映射当作 registry 地址；日常只打开 Docker
 Desktop 做其他项目时不会占用额外 Harbor 端口。生产与本地不使用两套 registry 地址。
 
 Trivy 按[镜像与容器设计](../docs/总-镜像与容器设计.md)维护 `ci/trivy.env` 中的扫描锁。Cosign 和 Helm 的镜像摘要仍在 `config/chaimir.env`；Cosign 固定为 2.4.3（与 policy-controller 0.13.1 的 legacy 签名格式契约一致），GitHub 工作流也安装同一版本。升级时核实镜像摘要与命令参数，不使用可变 `latest`。本地、私有化与 CI 使用项目私钥且不上传公共透明日志。
