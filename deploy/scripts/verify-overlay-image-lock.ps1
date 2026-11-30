@@ -56,15 +56,19 @@ while ($null -ne ($line = [Console]::ReadLine())) {
                 throw "overlay 镜像引用无效: $workload/$($container.name): $reference"
             }
             $logicalImage = $Matches[1]
-            if (-not $catalog.ContainsKey($logicalImage) -or -not $catalog[$logicalImage].Deployable) {
+            $entry = $catalog[$logicalImage]
+            if (-not $entry -or -not $entry.Deployable) {
                 throw "overlay 镜像未登记或不可部署: $workload/$($container.name): $logicalImage"
             }
             if ($digests.ContainsKey($logicalImage)) {
-                if ($reference -cne "$registry/$logicalImage@$($digests[$logicalImage])") {
+                $digest = $digests[$logicalImage]
+                if ($entry.Upstream -and $digest -cne $entry.Upstream.Digest) {
+                    throw "overlay 镜像锁与 manifest.upstream.digest 不一致: $workload/$($container.name): $logicalImage"
+                }
+                if ($reference -cne "$registry/$logicalImage@$digest") {
                     throw "overlay 镜像与权威锁不一致: $workload/$($container.name): $logicalImage"
                 }
-            } elseif (-not ($CheckProjection -and $reference.EndsWith(':placeholder') -and
-                            $catalog[$logicalImage].SourceType -in @('platform-built', 'thin-wrapper', 'build-base'))) {
+            } elseif (-not ($CheckProjection -and $reference.EndsWith(':placeholder'))) {
                 throw "overlay 镜像缺少权威 digest: $workload/$($container.name): $logicalImage"
             }
             $seen[$logicalImage] = $true

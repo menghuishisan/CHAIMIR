@@ -304,7 +304,6 @@ function Update-ImageAttestations {
 
 $fragments = Read-ChaimirDigestFragments -Directory $FragmentsPath
 $catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
-$lockFragments = @{}
 foreach ($image in $fragments.Keys) {
     if (-not $catalog.ContainsKey($image)) {
         throw "digest 片段引用未登记镜像: $image"
@@ -312,24 +311,13 @@ foreach ($image in $fragments.Keys) {
     if (-not $catalog[$image].Deployable) {
         throw "digest 片段不能晋升 manifest 已阻断的镜像: $image"
     }
-    if ($catalog[$image].SourceType -in @("platform-built", "thin-wrapper", "build-base")) {
-        $lockFragments[$image] = $fragments[$image]
-        continue
-    }
-    if ($catalog[$image].SourceType -eq "upstream-pinned") {
-        if ($fragments[$image] -cne $catalog[$image].Upstream.Digest) {
-            throw "upstream-pinned 镜像 digest 片段与 manifest.upstream.digest 不一致: $image"
-        }
-        continue
-    }
-    throw "digest 片段不能覆盖不支持的镜像来源类型: $image -> $($catalog[$image].SourceType)"
 }
 
 $merged = Read-ChaimirDigestLock -Path $DigestLockPath -Required
 if ($ExpectedDigestLockPath) {
     $expected = Read-ChaimirDigestLock -Path $ExpectedDigestLockPath -Required
-    foreach ($image in $lockFragments.Keys) {
-        if ($merged[$image] -ne $expected[$image] -and $merged[$image] -ne $lockFragments[$image]) {
+    foreach ($image in $fragments.Keys) {
+        if ($merged[$image] -ne $expected[$image] -and $merged[$image] -ne $fragments[$image]) {
             throw "镜像 $image 已在发布后发生变化；拒绝覆盖当前 digest，请从更新后的 main 重新发布。"
         }
     }
@@ -340,8 +328,14 @@ foreach ($image in @($merged.Keys)) {
         $merged.Remove($image)
     }
 }
-foreach ($image in $lockFragments.Keys) {
-    $merged[$image] = $lockFragments[$image]
+foreach ($image in $fragments.Keys) {
+    $merged[$image] = $fragments[$image]
+}
+foreach ($image in $merged.Keys) {
+    $upstream = $catalog[$image].Upstream
+    if ($upstream -and $merged[$image] -cne $upstream.Digest) {
+        throw "晋升后的 digest 锁与 manifest.upstream.digest 不一致: $image"
+    }
 }
 
 Write-ChaimirDigestLock -Path $DigestLockPath -Items $merged

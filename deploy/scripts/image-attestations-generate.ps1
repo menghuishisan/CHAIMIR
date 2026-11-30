@@ -201,21 +201,29 @@ $toolEnvironment['COSIGN_PRIVATE_KEY_PASSWORD'] = $secret['COSIGN_PRIVATE_KEY_PA
 $toolEnvironment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] = $EvidenceDir
 
 $digestItems = Read-ChaimirDigestLock -Path $DigestLock -Required
-if ($digestItems.Count -eq 0) {
+$selectedImages = if ($Images.Count -gt 0) { $Images } else { $digestItems.Keys }
+if (@($selectedImages).Count -eq 0) {
     throw "digest lock 中没有可证明镜像: $DigestLock"
 }
-foreach ($image in $Images) {
-    if (-not $digestItems.ContainsKey($image)) {
+$catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
+$items = @($selectedImages | Sort-Object | ForEach-Object {
+    $image = $_
+    if (-not $catalog.ContainsKey($image)) { throw "镜像缺少 manifest: $image" }
+    $digest = $digestItems[$image]
+    $upstream = $catalog[$image].Upstream
+    if ($upstream) {
+        if ($digest -and $digest -cne $upstream.Digest) {
+            throw "digest lock 与 manifest.upstream.digest 不一致: $image"
+        }
+        if (-not $digest -and (-not $NoEnvWrite -or -not $DigestFragmentsDir)) {
+            throw "首次证明固定上游镜像须使用 -NoEnvWrite -DigestFragmentsDir: $image"
+        }
+        $digest = $upstream.Digest
+    } elseif (-not $digest) {
         throw "digest lock 缺少已选镜像 ${image}: $DigestLock"
     }
-}
-$items = @($digestItems.Keys | Sort-Object | Where-Object { $Images.Count -eq 0 -or $_ -in $Images } | ForEach-Object {
-    [pscustomobject]@{ Image = $_; Digest = $digestItems[$_] }
+    [pscustomobject]@{ Image = $image; Digest = $digest }
 })
-$catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
-foreach ($item in $items) {
-    if (-not $catalog.ContainsKey($item.Image)) { throw "镜像缺少 manifest: $($item.Image)" }
-}
 
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
 $cosignDirValue = $config["SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"]

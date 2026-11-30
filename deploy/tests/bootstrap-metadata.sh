@@ -195,8 +195,8 @@ def check_promotion_fragments():
         lock = repo / 'formal.lock'
         lock.write_bytes(b'')
         base = repo / 'base.yaml'
-        base.write_text('images:\n' + ''.join(f'  - name: chaimir/{name}\n    newName: registry.example.test/service/{name}\n'
-                                             for name in ('backend', 'frontend')), encoding='utf-8')
+        base.write_text('images:\n' + ''.join(f'  - name: chaimir/{name.removeprefix("service/")}\n    newName: registry.example.test/{name}\n'
+                                             for name in (*images[:2], 'infra/upstream')), encoding='utf-8')
         config = repo / 'config.env'
         original = ('IMAGE_REGISTRY=registry.example.test\n'
                     'PLATFORM_IMAGE_ATTESTATIONS_JSON=[]\n'
@@ -240,15 +240,51 @@ def check_promotion_fragments():
 
         upstream = repo / 'images/infra/upstream/manifest.yaml'
         upstream.parent.mkdir(parents=True)
-        upstream.write_text('image: infra/upstream\nsource:\n  type: upstream-pinned\n'
-                            'supply_chain:\n  deployable: true\nupstream:\n  registry: mirror.example.test\n'
+        upstream.write_text('image: infra/upstream\ncategory: infra\nname: upstream\nsource:\n  type: upstream-pinned\n'
+                            'supply_chain:\n  deployable: true\n  pull_by_digest: true\nupstream:\n  registry: mirror.example.test\n'
                             '  image: testing/image\n  digest: sha256:' + 'd' * 64 + '\n', encoding='ascii')
         before = {file: file.read_bytes() for file in (lock, base, config)}
         (fragments / 'upstream.lock').write_text('infra/upstream sha256:' + 'e' * 64 + '\n', encoding='ascii')
         result = promote()
         assert result.returncode != 0 and b'manifest.upstream.digest' in result.stderr, result
         assert all(file.read_bytes() == contents for file, contents in before.items()), result
-    print('PASS promotion rejects overlapping or upstream-mismatched fragments before writing metadata')
+        upstream_digest = 'sha256:' + 'd' * 64
+        (fragments / 'upstream.lock').write_text(f'infra/upstream {upstream_digest}\n', encoding='ascii')
+        result = promote()
+        assert result.returncode == 0 and f'infra/upstream {upstream_digest}'.encode() in lock.read_bytes(), result
+        projection = next(entry for entry in yaml.safe_load(base.read_bytes())['images'] if entry['name'] == 'chaimir/infra/upstream')
+        assert projection['digest'] == upstream_digest, projection
+        proofs = next(line.split('=', 1)[1] for line in config.read_text(encoding='utf-8').splitlines()
+                      if line.startswith('PLATFORM_IMAGE_ATTESTATIONS_JSON='))
+        proof = {'image_url': f'registry.example.test/infra/upstream@{upstream_digest}', 'digest': upstream_digest,
+                 'cosign_verified': True, 'trivy_status': 'passed'}
+        assert proof in json.loads(proofs), proofs
+
+        # Isolate the upstream from the build manifests to exercise the strict source contract too.
+        source_repo = repo / 'validate-upstream'
+        source_manifest = source_repo / upstream.relative_to(repo)
+        source_manifest.parent.mkdir(parents=True)
+        shutil.copyfile(upstream, source_manifest)
+        source_manifest.with_name('README.md').touch()
+        (source_repo / 'deploy/ci').mkdir(parents=True)
+        shutil.copyfile(root / 'deploy/ci/trivy.env', source_repo / 'deploy/ci/trivy.env')
+        source_lock, source_config = source_repo / 'formal.lock', source_repo / 'config.env'
+        validator = root / 'images/validate-image-metadata.ps1'
+        validation = [powershell, '-NoProfile', '-File', str(validator), '-RepoRoot', str(source_repo),
+                      '-DigestLockPath', str(source_lock), '-DeployConfigPath', str(source_config)]
+        for locked, records, unpromoted, passes in (
+            ('', [], True, True), ('', [], False, False), ('', [proof], True, False),
+            (upstream_digest, [], True, False), (upstream_digest, [proof], False, True),
+            (upstream_digest, [proof | {'digest': 'sha256:' + 'e' * 64}], True, False),
+        ):
+            source_lock.write_text(f'infra/upstream {locked}\n' if locked else '', encoding='ascii')
+            source_config.write_text('IMAGE_REGISTRY=registry.example.test\n'
+                                     f'PLATFORM_IMAGE_ATTESTATIONS_JSON={json.dumps(records)}\n', encoding='ascii')
+            result = subprocess.run(validation + (['-AllowUnpromoted'] if unpromoted else []), capture_output=True)
+            assert (result.returncode == 0) == passes, result
+            if not passes:
+                assert b'infra/upstream' in result.stderr, result
+    print('PASS promotion rejects invalid fragments and projects a verified fixed upstream digest and proof')
 
 check_promotion_fragments()
 
@@ -344,8 +380,8 @@ function Invoke-ChaimirProcess {
                    '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -NoEnvWrite -ToolMaxAttempts 1')
         delivery = repo / 'proof/delivery/fragments'
 
-        def attest(fail=False):
-            return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=repo, capture_output=True,
+        def attest(fail=False, invocation=command):
+            return subprocess.run([powershell, '-NoProfile', '-Command', invocation], cwd=repo, capture_output=True,
                                   env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log),
                                                     'FAIL_VERIFY': '1' if fail else '0'})
 
@@ -366,6 +402,28 @@ function Invoke-ChaimirProcess {
         result = attest()
         assert result.returncode != 0 and tool_log.read_bytes() == calls, result
         assert expected == {file.name: file.read_bytes() for file in delivery.iterdir()}
+
+        upstream = repo / 'images/infra/upstream/manifest.yaml'
+        upstream.parent.mkdir(parents=True)
+        upstream_digest = 'sha256:' + 'b' * 64
+        upstream.write_text('image: infra/upstream\nsource:\n  type: upstream-pinned\n'
+                            'supply_chain:\n  deployable: true\nupstream:\n  registry: mirror.example.test\n'
+                            f'  image: testing/upstream\n  digest: {upstream_digest}\n', encoding='ascii')
+        upstream_command = command.replace('@("service/backend", "service/frontend")', '@("infra/upstream")').replace('proof -', 'upstream-proof -')
+        upstream_fragments = repo / 'upstream-proof/delivery/fragments'
+        candidates.write_text(f'infra/upstream {digest}\n', encoding='ascii')
+        result = attest(invocation=upstream_command)
+        assert result.returncode != 0 and b'manifest.upstream.digest' in result.stderr, result
+        assert tool_log.read_bytes() == calls and not upstream_fragments.exists(), result
+        candidates.write_bytes(b'')
+        result = attest(invocation=upstream_command.replace('-DigestFragmentsDir delivery/fragments ', ''))
+        assert result.returncode != 0 and b'DigestFragmentsDir' in result.stderr, result
+        assert tool_log.read_bytes() == calls and not upstream_fragments.exists(), result
+        result = attest(invocation=upstream_command)
+        assert result.returncode == 0, result
+        assert {file.read_text(encoding='ascii') for file in upstream_fragments.iterdir()} == {f'infra/upstream {upstream_digest}\n'}
+        upstream_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
+        assert len(upstream_calls) == 6 and all(line.endswith(f'{registry}/infra/upstream@{upstream_digest}') for line in upstream_calls), upstream_calls
     print('PASS local attestation publishes only a new, complete verified fragment directory')
 
 check_local_attestation_handoff()
@@ -607,8 +665,8 @@ check_native_process_budget()
 def check_overlay_image_lock(copy):
     overlay = copy / 'deploy/overlays/staging'
     verifier = root / 'deploy/scripts/verify-overlay-image-lock.ps1'
-    def verify(path, *, projection=False, lock=None, edit=None):
-        command = [powershell, '-NoProfile', '-File', str(verifier), '-RepoRoot', str(root), '-OverlayPath', str(path)]
+    def verify(path, *, projection=False, lock=None, edit=None, catalog_root=root):
+        command = [powershell, '-NoProfile', '-File', str(verifier), '-RepoRoot', str(catalog_root), '-OverlayPath', str(path)]
         if projection:
             command.append('-CheckProjection')
         if lock is not None:
@@ -705,6 +763,35 @@ def check_overlay_image_lock(copy):
     result = verify(acceptance, projection=True, lock=fixture_lock)
     assert result.returncode == 0, result
     middle.write_text(original, encoding='utf-8')
+
+    fixture = copy / 'fixed-upstream-catalog'
+    for path in [Path('images/lib/ImageMetadata.psm1'), Path('deploy/config/chaimir.env'),
+                 *(path.relative_to(root) for path in (root / 'images').glob('*/*/manifest.yaml'))]:
+        (fixture / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / path, fixture / path)
+    upstream = fixture / 'images/infra/upstream/manifest.yaml'
+    upstream.parent.mkdir()
+    upstream.write_text('image: infra/upstream\nsource:\n  type: upstream-pinned\n'
+                        'supply_chain:\n  deployable: true\nupstream:\n  registry: mirror.example.test\n'
+                        f'  image: testing/upstream\n  digest: {digest}\n', encoding='ascii')
+
+    def add_upstream(resources):
+        deployment = next(obj for obj in resources if obj['kind'] == 'Deployment')
+        deployment['spec']['template']['spec']['initContainers'] = [
+            {'name': 'upstream', 'image': f'{registry}/infra/upstream{suffix}'}]
+
+    for locked, suffix, expected_release, expected_projection in (
+        ('', ':placeholder', False, True),
+        ('', f'@{digest}', False, False),
+        ('sha256:' + '2' * 64, '@sha256:' + '2' * 64, False, False),
+        (digest, f'@{digest}', True, True),
+    ):
+        fixture_lock.write_text(formal + (f'infra/upstream {locked}\n' if locked else ''), encoding='ascii')
+        for projection, expected in ((False, expected_release), (True, expected_projection)):
+            result = verify(overlay, projection=projection, lock=fixture_lock, edit=add_upstream, catalog_root=fixture)
+            assert (result.returncode == 0) == expected, result
+            if not expected:
+                assert b'infra/upstream' in result.stderr, result
     print('PASS structured overlay image checks reject drift and distinguish projection from release')
 
 names = ('acceptance', 'staging', 'prod-saas', 'prod-school')

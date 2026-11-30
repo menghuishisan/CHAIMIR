@@ -27,23 +27,6 @@ $allowedCategories = @("service", "runtime", "infra", "tool", "judger", "sim", "
 $buildSourceTypes = @("platform-built", "thin-wrapper", "build-base")
 $errors = [System.Collections.Generic.List[string]]::new()
 $deployableImages = @($catalog.Values | Where-Object { $_.Deployable } | ForEach-Object { $_.Image })
-$expectedDigests = @{}
-foreach ($catalogEntry in $catalog.Values) {
-    if (-not $catalogEntry.Deployable) {
-        continue
-    }
-    if ($catalogEntry.Upstream) {
-        $expectedDigests[$catalogEntry.Image] = $catalogEntry.Upstream.Digest
-        if ($lock.ContainsKey($catalogEntry.Image) -and $lock[$catalogEntry.Image] -cne $catalogEntry.Upstream.Digest) {
-            $errors.Add("digest lock 与 manifest.upstream.digest 不一致: $($catalogEntry.Image)")
-        }
-    } elseif ($lock.ContainsKey($catalogEntry.Image)) {
-        $expectedDigests[$catalogEntry.Image] = $lock[$catalogEntry.Image]
-    } elseif (-not $AllowUnpromoted) {
-        $errors.Add("可部署镜像缺少正式 digest 期望值: $($catalogEntry.Image)")
-    }
-}
-
 function Test-DockerfileImmutableSources {
     param(
         [string]$Image,
@@ -471,6 +454,14 @@ foreach ($image in $lock.Keys) {
     }
     elseif (-not $catalog[$image].Deployable) {
         $errors.Add("digest lock 包含不可部署镜像: $image")
+    } elseif ($catalog[$image].Upstream -and $lock[$image] -cne $catalog[$image].Upstream.Digest) {
+        $errors.Add("digest lock 与 manifest.upstream.digest 不一致: $image")
+    }
+}
+$unpromoted = @($deployableImages | Where-Object { -not $lock.ContainsKey($_) })
+if (-not $AllowUnpromoted) {
+    foreach ($image in $unpromoted) {
+        $errors.Add("可部署镜像缺少正式 digest 期望值: $image")
     }
 }
 
@@ -510,8 +501,8 @@ if (-not $SkipPlatformAttestations) {
                 continue
             }
             $seenAttestations[$logical] = $true
-            if (-not $expectedDigests.ContainsKey($logical) -or $expectedDigests[$logical] -ne $digest) {
-                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 与镜像期望 digest 不一致: $logical")
+            if (-not $lock.ContainsKey($logical) -or $lock[$logical] -cne $digest -or [string]$item.digest -cne $digest) {
+                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 与引用或正式 digest lock 不一致: $logical")
             }
             if (-not $catalog.ContainsKey($logical) -or -not $catalog[$logical].Deployable) {
                 $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 包含未登记或已阻断镜像: $logical")
@@ -521,12 +512,10 @@ if (-not $SkipPlatformAttestations) {
             }
         }
 
-        # 准入清单必须覆盖全部可部署 manifest。构建镜像的 digest 来自正式锁，
-        # upstream-pinned 镜像的 digest 来自 manifest.upstream.digest；两类都必须
-        # 有当前环境的扫描、SBOM 和签名证明，不能把“未进入正式锁”误当成免检。
+        # 源码检查允许尚无正式锁的镜像，但不能为它登记环境准入证明。
         foreach ($deployableImage in $deployableImages) {
             if (-not $seenAttestations.ContainsKey($deployableImage)) {
-                if ($AllowUnpromoted -and $catalog[$deployableImage].SourceType -ne "upstream-pinned" -and -not $lock.ContainsKey($deployableImage)) {
+                if ($AllowUnpromoted -and -not $lock.ContainsKey($deployableImage)) {
                     continue
                 }
                 $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 缺少可部署镜像证明: $deployableImage")
@@ -540,9 +529,8 @@ if ($errors.Count -gt 0) {
     exit 1
 }
 
-$unpromoted = @($deployableImages | Where-Object { -not $catalog[$_].Upstream -and -not $lock.ContainsKey($_) })
 if ($unpromoted.Count -gt 0) {
-    Write-Output "Validated $($catalog.Count) manifests; $($unpromoted.Count) built images await digest promotion."
+    Write-Output "Validated $($catalog.Count) manifests; $($unpromoted.Count) images await digest promotion."
 } else {
     Write-Output "Validated $($catalog.Count) manifests and $($lock.Count) immutable digest entries."
 }
