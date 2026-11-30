@@ -43,6 +43,7 @@
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；初始化容器 → 浏览器运行时配置 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；前端只在启动时接收部署形态和工具 origin，远端执行和实际组合尚缺证据 |
 | 服务镜像选择器／通用镜像触发／CI 构建 action／私有化证明 → Trivy 扫描与 SBOM | `deploy/ci/trivy.env` 拥有工具和两项漏洞库摘要；`trivy.yaml` 拥有扫描规则；各镜像 manifest 经 `ImageMetadata` 提供单文件例外和准入元数据 | 修改共享输入触发重建，单独晋升产物不触发通用重建；CI 和私有证明只把例外传给漏洞扫描；私有化证明以锁派生缓存，先清理本轮旧片段，失败不写回配置 |
+| 服务镜像选择／通用矩阵／CI action／本地构建／元数据校验 → `Resolve-ChaimirImageBuildPaths` | 各镜像 manifest 的 `build` 拥有构建上下文和 Dockerfile 路径 | 服务重建跟踪实际 Dockerfile；CI 依赖解析和构建使用同一路径，工作流不再传入路径 |
 
 技术方案索引：Go/pgx/sqlc/PostgreSQL RLS，NATS/Redis，S3 接口，React/Vite/pnpm/Turbo，Kubernetes/Kustomize 与摘要锁定镜像。这里只记录观察到的职责，具体跨域使用逐条由源码与消费者证实。
 
@@ -739,3 +740,10 @@
 - PASS：已接入源码 CI 的服务选择器回归包括默认无例外、单条和多条例外，以及畸形输入拒绝；受控探针执行真实 action 的 PowerShell 输出和 Bash 参数传递，验证有／无例外并只传给漏洞扫描。私有化参数、缓存作用域和失败隔离探针通过；两个探针仅替换外部工具，不是托管 CI 覆盖。
 - PASS：78 个 manifest 源码模式校验（17 个待晋升）、目标工作流 actionlint、PowerShell AST、11 项工程审计和差异检查。全量本机 actionlint 对本批未修改的发布与晋升工作流 `concurrency.queue` 仍报语法错误。
 - NOT_RUN：独立代理复审、托管 CI、真实 Trivy／Cosign／Registry、Docker 与镜像启动、数据库、实际组合和浏览器。
+
+## 镜像构建路径归一
+
+- 基线 `d3393a0f`：服务选择器和专用工作流硬编码 Dockerfile，通用矩阵则另行解读 manifest。保留当前路径语义，由 `ImageMetadata` 统一读取；服务选择器跟踪声明的 Dockerfile，矩阵与 action 从同一文件取依赖，实际构建也使用该文件。同步切换本地构建与元数据校验，删除工作流的四处静态路径和矩阵到 action 的路径字段。未改 Dockerfile、摘要锁或晋升规则。
+- PASS：已有源码 CI 回归验证迁移 Dockerfile、服务目录外单独修改 Dockerfile 和缺 `infra/postgres` 正式摘要时拒绝；78 个 manifest 源码模式校验（17 个待晋升）、五份目标工作流 actionlint、PowerShell AST、11 项工程审计和差异检查通过。
+- PASS（仅本地受控探针）：执行实际矩阵及 composite action 的解析与构建脚本，生成 74 条通用镜像记录；含空格的上下文和 Dockerfile 保持完整构建参数。构建命令为替身，没有启动 Docker，不属于源码 CI 回归。
+- NOT_RUN：独立代理复审、托管 CI、真实构建和扫描、镜像启动、数据库、真实组合和浏览器。

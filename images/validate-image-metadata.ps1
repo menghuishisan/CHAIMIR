@@ -426,10 +426,7 @@ foreach ($entry in $catalog.Values) {
     }
 
     if ($entry.SourceType -in $buildSourceTypes) {
-        $build = Get-ChaimirYamlBlock -Path $entry.Manifest -BlockName "build"
-        $contextValue = Get-ChaimirYamlValue -Lines $build -Key "context"
-        $dockerfileValue = Get-ChaimirYamlValue -Lines $build -Key "dockerfile"
-        $buildPaths = Resolve-ChaimirImageBuildPaths -RepoRoot $RepoRoot -ManifestPath $entry.Manifest -ContextValue $contextValue -DockerfileValue $dockerfileValue
+        $buildPaths = Resolve-ChaimirImageBuildPaths -RepoRoot $RepoRoot -ManifestPath $entry.Manifest
         $contextPath = $buildPaths.Context
         $dockerfilePath = $buildPaths.Dockerfile
         if (-not (Test-Path -LiteralPath $contextPath -PathType Container)) {

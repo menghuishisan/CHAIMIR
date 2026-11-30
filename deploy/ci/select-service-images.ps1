@@ -43,6 +43,7 @@ $sharedChanged = -not $Rebuild -and (Test-Changed -Paths @(
 ))
 
 $selected = @{}
+$root = (Get-Location).Path
 foreach ($service in $services) {
     $logical = "service/$service"
     $directory = "images/$logical"
@@ -51,8 +52,12 @@ foreach ($service in $services) {
         $paths += @('tool', 'infra', 'runtime', 'judger') | ForEach-Object { ":(glob)images/$_/**/manifest.yaml" }
     }
     if ($Rebuild -and $service -cne $Rebuild) { continue }
-    $sources = Get-ChaimirImageBuildSources -ManifestPath "$directory/manifest.yaml" `
-        -DockerfileText (Get-Content -LiteralPath "$directory/Dockerfile" -Raw)
+    $manifest = Join-Path $root "$directory/manifest.yaml"
+    $build = Resolve-ChaimirImageBuildPaths -RepoRoot $root -ManifestPath $manifest
+    $recipe = (Resolve-Path -LiteralPath $build.Dockerfile -Relative).Replace('\', '/') -replace '^\./', ''
+    $paths += ":(literal)$recipe"
+    $sources = Get-ChaimirImageBuildSources -ManifestPath $manifest `
+        -DockerfileText (Get-Content -LiteralPath $build.Dockerfile -Raw)
     $needsBuild = $Rebuild -or $sharedChanged -or (Test-Changed -Paths $paths)
     if (-not $needsBuild -and $previous[$logical] -eq $current[$logical]) {
         $needsBuild = [bool]($sources.Values | Where-Object {

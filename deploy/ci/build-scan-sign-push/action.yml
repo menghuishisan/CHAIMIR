@@ -12,12 +12,6 @@ inputs:
   tag:
     description: 镜像标签
     required: true
-  context:
-    description: 构建上下文目录
-    required: true
-  dockerfile:
-    description: Dockerfile 路径
-    required: true
   candidate-locks:
     description: 当前批次上游镜像的 digest 锁片段目录
     required: false
@@ -84,7 +78,6 @@ runs:
       env:
         IMAGE: ${{ inputs.image }}
         REGISTRY: ${{ inputs.registry }}
-        DOCKERFILE: ${{ inputs.dockerfile }}
         CANDIDATE_LOCKS: ${{ inputs.candidate-locks }}
         REQUIRED_CANDIDATES: ${{ inputs.required-candidates }}
       run: |
@@ -101,13 +94,16 @@ runs:
             if ($image -and -not $candidate.ContainsKey($image)) { throw "当前构建缺少上游镜像的候选 digest: $image" }
         }
         foreach ($image in $candidate.Keys) { $lock[$image] = $candidate[$image] }
-        $dockerfileText = Get-Content -LiteralPath $env:DOCKERFILE -Raw
-        $manifest = "./images/$logical/manifest.yaml"
+        $root = (Get-Location).Path
+        $manifest = Join-Path $root "images/$logical/manifest.yaml"
+        $paths = Resolve-ChaimirImageBuildPaths -RepoRoot $root -ManifestPath $manifest
+        $dockerfileText = Get-Content -LiteralPath $paths.Dockerfile -Raw
         $sources = Get-ChaimirImageBuildSources -ManifestPath $manifest -DockerfileText $dockerfileText
         $resolved = Resolve-ChaimirImageBuildArguments -Sources $sources -Registry $env:REGISTRY -DigestLock $lock
         $supplyChain = Read-ChaimirImageSupplyChain -ManifestPath $manifest
         $lines = @(foreach ($key in $resolved.Keys) { "$key=$($resolved[$key])" })
         $delimiter = [guid]::NewGuid().ToString('N')
+        "context=$($paths.Context)", "dockerfile=$($paths.Dockerfile)" >> $env:GITHUB_OUTPUT
         @("args<<$delimiter") + @($lines | Where-Object { $_ }) + @($delimiter) >> $env:GITHUB_OUTPUT
         @("trivy_skip_files<<$delimiter") + $supplyChain.TrivySkipFiles + @($delimiter) >> $env:GITHUB_OUTPUT
 
@@ -125,6 +121,8 @@ runs:
       shell: bash
       env:
         BUILD_ARGS: ${{ steps.image-inputs.outputs.args }}
+        BUILD_CONTEXT: ${{ steps.image-inputs.outputs.context }}
+        BUILD_DOCKERFILE: ${{ steps.image-inputs.outputs.dockerfile }}
       run: |
         build_args=()
         while IFS= read -r build_arg; do
@@ -134,10 +132,10 @@ runs:
         done <<< "$BUILD_ARGS"
         docker build \
           --pull \
-          -f "${{ inputs.dockerfile }}" \
+          -f "${BUILD_DOCKERFILE:?}" \
           "${build_args[@]}" \
           -t "${{ inputs.image }}:${{ inputs.tag }}" \
-          "${{ inputs.context }}"
+          "${BUILD_CONTEXT:?}"
 
     - name: Trivy 漏洞扫描(高危/严重阻断)
       shell: bash

@@ -299,10 +299,7 @@ foreach ($entry in ($catalog.Values | Sort-Object Image)) {
     if ($Images.Count -gt 0 -and $image -notin $Images) {
         continue
     }
-    $build = Get-ChaimirYamlBlock -Path $entry.Manifest -BlockName "build"
-    $contextValue = Get-ChaimirYamlValue -Lines $build -Key "context"
-    $dockerfileValue = Get-ChaimirYamlValue -Lines $build -Key "dockerfile"
-    $buildPaths = Resolve-ChaimirImageBuildPaths -RepoRoot $repoRoot -ManifestPath $entry.Manifest -ContextValue $contextValue -DockerfileValue $dockerfileValue
+    $buildPaths = Resolve-ChaimirImageBuildPaths -RepoRoot $repoRoot -ManifestPath $entry.Manifest
     $contextPath = $buildPaths.Context
     $dockerfilePath = $buildPaths.Dockerfile
     if (-not (Test-Path -LiteralPath $contextPath)) {

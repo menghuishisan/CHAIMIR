@@ -156,8 +156,6 @@ jobs:
         with:
           image: ${{ secrets.HARBOR_REGISTRY }}/service/backend
           tag: ${{ github.sha }}
-          context: .
-          dockerfile: images/service/backend/Dockerfile
           registry: ${{ secrets.HARBOR_REGISTRY }}
           registry-username: ${{ secrets.HARBOR_USERNAME }}
           registry-password: ${{ secrets.HARBOR_PASSWORD }}
@@ -170,8 +168,6 @@ jobs:
         with:
           image: ${{ secrets.HARBOR_REGISTRY }}/service/migrate
           tag: ${{ github.sha }}
-          context: .
-          dockerfile: images/service/migrate/Dockerfile
           registry: ${{ secrets.HARBOR_REGISTRY }}
           registry-username: ${{ secrets.HARBOR_USERNAME }}
           registry-password: ${{ secrets.HARBOR_PASSWORD }}
@@ -184,8 +180,6 @@ jobs:
         with:
           image: ${{ secrets.HARBOR_REGISTRY }}/service/cron
           tag: ${{ github.sha }}
-          context: .
-          dockerfile: images/service/cron/Dockerfile
           registry: ${{ secrets.HARBOR_REGISTRY }}
           registry-username: ${{ secrets.HARBOR_USERNAME }}
           registry-password: ${{ secrets.HARBOR_PASSWORD }}

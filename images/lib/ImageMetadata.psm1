@@ -436,10 +436,11 @@ function Get-ChaimirImageBuildWaves {
 function Resolve-ChaimirImageBuildPaths {
     param(
         [string]$RepoRoot,
-        [string]$ManifestPath,
-        [string]$ContextValue,
-        [string]$DockerfileValue
+        [string]$ManifestPath
     )
+    $build = Get-ChaimirYamlBlock -Path $ManifestPath -BlockName 'build'
+    $contextValue = Get-ChaimirYamlValue -Lines $build -Key 'context'
+    $dockerfileValue = Get-ChaimirYamlValue -Lines $build -Key 'dockerfile'
     $manifestDir = Split-Path -Parent $ManifestPath
     if ([string]::IsNullOrWhiteSpace($ContextValue)) {
         $ContextValue = "."

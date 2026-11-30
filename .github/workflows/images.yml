@@ -83,15 +83,12 @@ jobs:
           foreach ($entry in ($catalog.Values | Sort-Object Image)) {
               if (-not $entry.Deployable -or $entry.SourceType -eq 'upstream-pinned' -or $entry.Image -in $services) { continue }
               if ($runnerOnly -and $entry.Image -ne 'sim/package-runner') { continue }
-              $build = Get-ChaimirYamlBlock -Path $entry.Manifest -BlockName 'build'
-              $paths = Resolve-ChaimirImageBuildPaths -RepoRoot $root -ManifestPath $entry.Manifest -ContextValue (Get-ChaimirYamlValue -Lines $build -Key 'context') -DockerfileValue (Get-ChaimirYamlValue -Lines $build -Key 'dockerfile')
+              $paths = Resolve-ChaimirImageBuildPaths -RepoRoot $root -ManifestPath $entry.Manifest
               $sources = Get-ChaimirImageBuildSources -ManifestPath $entry.Manifest -DockerfileText (Get-Content -LiteralPath $paths.Dockerfile -Raw)
               $dependencies[$entry.Image] = @($sources.Values | Where-Object { -not $_.Contains('@') })
               $items[$entry.Image] = @{
                   logical = $entry.Image
                   safe = $entry.Image.Replace('/', '-')
-                  context = (Resolve-Path -LiteralPath $paths.Context -Relative).Replace('\', '/')
-                  dockerfile = (Resolve-Path -LiteralPath $paths.Dockerfile -Relative).Replace('\', '/')
               }
           }
           foreach ($image in $items.Keys) {

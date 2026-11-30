@@ -155,6 +155,23 @@ def main():
         scenario('cron recipe change', paths=('images/service/cron/fixture',))
         check('backend', ('cron',))
 
+        scenario('renamed cron Dockerfile')
+        cron_manifest = 'images/service/cron/manifest.yaml'
+        old_recipe = 'images/service/cron/Dockerfile'
+        new_recipe = 'images/release-recipes/cron.Dockerfile'
+        (repo / new_recipe).parent.mkdir()
+        git('mv', old_recipe, new_recipe)
+        write(cron_manifest, (repo / cron_manifest).read_text(encoding='utf-8').replace(old_recipe, new_recipe))
+        commit('select the Dockerfile declared by the manifest')
+        check('backend', ('cron',))
+        renamed_base = git('rev-parse', 'HEAD')
+        write(new_recipe, (repo / new_recipe).read_text(encoding='utf-8') + '\n# New recipe revision\n')
+        commit('change only the declared Dockerfile outside the service directory')
+        check('backend', ('cron',), diff_base=renamed_base)
+        write_lock(**{'infra/postgres': None})
+        commit('selected recipe still requires its PostgreSQL digest')
+        check('backend', rebuild='cron', error='infra/postgres')
+
         scenario('shared scan input', paths=('deploy/ci/trivy.yaml',))
         check('backend', BACKEND)
         check('frontend', ('frontend',))

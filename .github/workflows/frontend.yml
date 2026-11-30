@@ -84,8 +84,6 @@ jobs:
         with:
           image: ${{ secrets.HARBOR_REGISTRY }}/service/frontend
           tag: ${{ github.sha }}
-          context: .
-          dockerfile: images/service/frontend/Dockerfile
           registry: ${{ secrets.HARBOR_REGISTRY }}
           registry-username: ${{ secrets.HARBOR_USERNAME }}
           registry-password: ${{ secrets.HARBOR_PASSWORD }}
