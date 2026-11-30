@@ -256,6 +256,102 @@ function Invoke-ChaimirProcess {
 
 check_local_attestation_handoff()
 
+def check_candidate_build_delivery():
+    with tempfile.TemporaryDirectory(prefix='chaimir-candidate-build-') as directory:
+        repo = Path(directory)
+        (repo / 'images/lib').mkdir(parents=True)
+        script = repo / 'images/build-images.ps1'
+        shutil.copyfile(root / 'images/build-images.ps1', script)
+        module = (root / 'images/lib/ImageMetadata.psm1').read_text(encoding='utf-8')
+        assert module.count('function Invoke-ChaimirDocker {') == 1
+        stub = r'''
+function Invoke-ChaimirDocker {
+    param($Arguments, $TimeoutSeconds)
+    if (($Arguments -join ' ') -notlike '*buildx build*--push*') { throw 'Unexpected Docker operation' }
+    [IO.File]::AppendAllText($env:BUILD_LOG, ($Arguments -join ' ') + "`n")
+    $failed = ($env:BUILD_MODE -eq 'build-fail' -and ($Arguments -join ' ') -like '*/service/backend:*')
+    return @{Code = [int]$failed; Text = ''}
+}
+'''
+        module = module.replace('function Invoke-ChaimirDocker {', 'function Unused-ChaimirDocker {')
+        (repo / 'images/lib/ImageMetadata.psm1').write_text(module.replace('Export-ModuleMember', stub + '\nExport-ModuleMember', 1), encoding='utf-8')
+        for name in ('base/runtime-min', 'service/backend'):
+            path = repo / 'images' / name
+            path.mkdir(parents=True)
+            (path / 'manifest.yaml').write_text(f'image: {name}\nsource:\n  type: platform-built\n'
+                                              'supply_chain:\n  deployable: true\n', encoding='ascii')
+            dockerfile = 'FROM scratch\n' if name.startswith('base/') else 'ARG RUNTIME_IMAGE\nFROM ${RUNTIME_IMAGE}\n'
+            (path / 'Dockerfile').write_text(dockerfile, encoding='ascii')
+        formal = repo / 'images/image-digests.lock'
+        original = ('base/runtime-min sha256:' + 'c' * 64 + '\nservice/frontend sha256:' + 'd' * 64 + '\n').encode('ascii')
+        formal.write_bytes(original)
+        (repo / 'ca.crt').touch()
+        (repo / 'auth').mkdir()
+        (repo / 'auth/config.json').write_text('{}', encoding='ascii')
+        cleanup = r'''
+param($RepoRoot, $Registry, $DigestLockPath, [string[]]$CandidateDigestLockPath, [string[]]$KeepTags, [switch]$Apply)
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'lib/ImageMetadata.psm1') -Force
+$candidate = $CandidateDigestLockPath | Where-Object { $_ -like '*.candidate-*.lock' }
+if (@($candidate).Count -ne 1 -or $CandidateDigestLockPath.Count -ne 3 -or
+    $CandidateDigestLockPath -notcontains $env:EXTRA_CANDIDATE -or -not $Apply -or
+    $KeepTags.Count -ne 2 -or $KeepTags -notcontains 'candidate-probe' -or $KeepTags -notcontains 'candidate-retain') {
+    throw 'Cleanup contract lost'
+}
+$items = Read-ChaimirDigestLock -Path $candidate -Required
+if ($items['service/backend'] -ne ('sha256:' + ('f' * 64))) { throw 'Cleanup did not protect the new candidate' }
+if ($env:BUILD_MODE -eq 'cleanup-fail') { throw 'Controlled cleanup failure' }
+if ($env:BUILD_MODE -eq 'race') { [IO.File]::WriteAllText($env:CANDIDATE_OUTPUT, 'concurrent-owner') }
+'''
+        (repo / 'images/cleanup-local-images.ps1').write_text(cleanup, encoding='utf-8')
+        log = repo / 'build.log'
+        output = repo / 'new, candidates/output.lock'
+        extra_candidate = repo / 'extra, candidate.lock'
+        extra_candidate.write_bytes(original)
+        prefix = r'''
+function curl.exe {
+    param([Parameter(ValueFromRemainingArguments = $true)]$Arguments)
+    $global:LASTEXITCODE = 0
+    $digit = if (($Arguments -join ' ') -like '*/base/runtime-min/*') { 'e' } else { 'f' }
+    return ('Docker-Content-Digest: sha256:' + ($digit * 64))
+}
+'''
+        command = (prefix + '& ./images/build-images.ps1 -Registry registry.example.test -Tag candidate-probe '
+                   '-Images @("base/runtime-min", "service/backend") -MaxAttempts 1 -DockerConfig ./auth '
+                   '-CleanupCandidateDigestLockPaths $env:EXTRA_CANDIDATE -CleanupKeepTags candidate-retain ')
+
+        def build(mode='', extra='-DigestLockOut $env:CANDIDATE_OUTPUT'):
+            return subprocess.run([powershell, '-NoProfile', '-Command', command + extra], cwd=repo, capture_output=True,
+                                  env=os.environ | {'BUILD_MODE': mode, 'BUILD_LOG': str(log),
+                                                    'CANDIDATE_OUTPUT': str(output),
+                                                    'EXTRA_CANDIDATE': str(extra_candidate),
+                                                    'SUPPLY_CHAIN_REGISTRY_CA_HOST_PATH': str(repo / 'ca.crt')})
+
+        for extra in ('', '-DigestLockOut ./images/image-digests.lock', '-DigestLock ./absent.lock -DigestLockOut ./absent.lock'):
+            result = build(extra=extra)
+            assert result.returncode != 0 and not log.exists() and formal.read_bytes() == original, result
+        for mode in ('build-fail', 'cleanup-fail', 'race'):
+            result = build(mode)
+            assert result.returncode != 0 and formal.read_bytes() == original, result
+            assert not list(repo.rglob('.candidate-*.lock')), result
+            if mode == 'race':
+                assert output.read_bytes() == b'concurrent-owner', result
+                output.unlink()
+            else:
+                assert not output.exists(), result
+        result = build()
+        assert result.returncode == 0 and formal.read_bytes() == original, result
+        expected = (f'base/runtime-min sha256:{"e" * 64}\nservice/backend sha256:{"f" * 64}\n'
+                    f'service/frontend sha256:{"d" * 64}\n').encode('ascii')
+        assert output.read_bytes() == expected and not list(repo.rglob('.candidate-*.lock')), result
+        assert f'RUNTIME_IMAGE=registry.example.test/base/runtime-min@sha256:{"e" * 64}' in log.read_text(encoding='ascii')
+        calls = log.read_bytes()
+        result = build()
+        assert result.returncode != 0 and log.read_bytes() == calls and output.read_bytes() == expected, result
+    print('PASS candidate build preserves formal metadata and publishes only after complete build and cleanup')
+
+check_candidate_build_delivery()
+
 def check_overlay_image_lock(copy):
     overlay = copy / 'deploy/overlays/staging'
     verifier = root / 'deploy/scripts/verify-overlay-image-lock.ps1'

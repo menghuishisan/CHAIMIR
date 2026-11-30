@@ -20,10 +20,24 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$rootPath = (Resolve-Path -LiteralPath $Root).Path
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $rootPath '..'))
+$formalDigestLock = Join-Path $repoRoot 'images/image-digests.lock'
+if ([string]::IsNullOrWhiteSpace($DigestLock)) {
+    $DigestLock = Join-Path $rootPath 'image-digests.lock'
+}
+if ([string]::IsNullOrWhiteSpace($DigestLockOut)) {
+    throw "必须通过 -DigestLockOut 指定本次新候选锁"
+}
+$DigestLock = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DigestLock)
+$DigestLockOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DigestLockOut)
+if ($DigestLockOut -in @($DigestLock, $formalDigestLock, (Join-Path $PSScriptRoot 'image-digests.lock')) -or (Test-Path -LiteralPath $DigestLockOut)) {
+    throw "-DigestLockOut 必须是新候选锁路径，不能覆盖依赖锁、正式锁或已有文件: $DigestLockOut"
+}
 
 # 从项目配置加载供应链网络参数,避免构建时遗漏代理导致依赖重复下载。
-$projectConfigPath = Join-Path (Split-Path -Parent $PSScriptRoot) "deploy\config\chaimir.env"
+$deployDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy'
+$projectConfigPath = Join-Path $deployDir 'config/chaimir.env'
 $projectConfig = @{}
 if (Test-Path -LiteralPath $projectConfigPath) {
     foreach ($line in Get-Content -LiteralPath $projectConfigPath) {
@@ -42,7 +56,7 @@ if (Test-Path -LiteralPath $projectConfigPath) {
         $DockerConfig = if ([IO.Path]::IsPathRooted($dockerConfigValue)) {
             $dockerConfigValue
         } else {
-            Join-Path (Join-Path $repoRoot "deploy") $dockerConfigValue
+            Join-Path $deployDir $dockerConfigValue
         }
     }
 }
@@ -56,7 +70,7 @@ if ([string]::IsNullOrWhiteSpace($registryCaHostPath) -and $projectConfig.Contai
     $registryCaHostPath = $projectConfig["SUPPLY_CHAIN_REGISTRY_CA_HOST_PATH"]
 }
 if (-not [string]::IsNullOrWhiteSpace($registryCaHostPath) -and -not [IO.Path]::IsPathRooted($registryCaHostPath)) {
-    $registryCaHostPath = Join-Path (Join-Path $repoRoot "deploy") $registryCaHostPath
+    $registryCaHostPath = Join-Path $deployDir $registryCaHostPath
 }
 if ([string]::IsNullOrWhiteSpace($registryCaHostPath) -or -not (Test-Path -LiteralPath $registryCaHostPath -PathType Leaf)) {
     throw "缺少供应链 Registry canonical CA,拒绝在未校验证书链的情况下构建: $registryCaHostPath"
@@ -81,12 +95,6 @@ if ([string]::IsNullOrWhiteSpace($Registry)) {
 if ([string]::IsNullOrWhiteSpace($RegistryEndpoint)) {
     $RegistryEndpoint = $Registry
 }
-if ([string]::IsNullOrWhiteSpace($DigestLock)) {
-    $DigestLock = Join-Path $Root "image-digests.lock"
-}
-if ([string]::IsNullOrWhiteSpace($DigestLockOut)) {
-    $DigestLockOut = $DigestLock
-}
 if ([string]::IsNullOrWhiteSpace($Tag)) {
     throw "Tag 不能为空;生产候选构建必须显式声明发布标签"
 }
@@ -95,16 +103,6 @@ if ([string]::IsNullOrWhiteSpace($Platform)) {
 }
 if ($MaxAttempts -lt 1) {
     throw "MaxAttempts 必须大于等于 1"
-}
-
-# Invoke-DockerCli 统一注入 Docker registry auth config。
-function Invoke-DockerCli {
-    param([string[]]$Arguments)
-    $baseArguments = @()
-    if (-not [string]::IsNullOrWhiteSpace($DockerConfig)) {
-        $baseArguments += @("--config", $DockerConfig)
-    }
-    & docker @baseArguments @Arguments
 }
 
 function Invoke-DockerCliWithTimeout {
@@ -252,12 +250,6 @@ function Get-RemoteDigestFromRegistryV2 {
     throw "读取刚推送镜像的 Registry digest 失败: $TaggedRef; auth=$authState; $lastResponse"
 }
 
-# Get-RegistryDigest 解析刚推送到 Harbor 的 tag digest。
-function Get-RegistryDigest {
-    param([string]$Ref)
-    return Get-RemoteDigestFromRegistryV2 -TaggedRef $Ref
-}
-
 # Invoke-DockerBuildWithRetry 只重试同一 builder 的完整构建推送,失败不发布本机同名旧镜像。
 function Invoke-DockerBuildWithRetry {
     param(
@@ -284,9 +276,7 @@ function Invoke-DockerBuildWithRetry {
     throw "docker build 失败: $Image, exit=$exitCode"
 }
 
-$rootPath = (Resolve-Path -LiteralPath $Root).Path
-$repoRoot = [System.IO.Path]::GetFullPath((Join-Path $rootPath ".."))
-$digestLockItems = Read-ChaimirDigestLock -Path $DigestLock
+$digestLockItems = Read-ChaimirDigestLock -Path $DigestLock -Required
 $catalog = Get-ChaimirImageCatalog -ImagesRoot $rootPath
 $selected = [System.Collections.Generic.List[object]]::new()
 foreach ($entry in ($catalog.Values | Sort-Object Image)) {
@@ -329,6 +319,10 @@ foreach ($item in $selected) {
     $selectedByImage[$item.Image] = $item
     $dependenciesByImage[$item.Image] = $item.Dependencies
 }
+foreach ($image in $Images) {
+    if (-not $selectedByImage.ContainsKey($image)) { throw "所选镜像不能构建: $image" }
+}
+if ($selected.Count -eq 0) { throw '未找到可构建镜像' }
 $selected = @(foreach ($wave in (Get-ChaimirImageBuildWaves -Dependencies $dependenciesByImage)) {
     foreach ($image in $wave.Images) { $selectedByImage[$image] }
 })
@@ -380,22 +374,24 @@ foreach ($item in $selected) {
     $args += $item.Context
     Write-Host "Building $($item.Image) -> $($item.Ref)"
     Invoke-DockerBuildWithRetry -Arguments $args -Image $item.Image
-    $digestLockItems[$item.Image] = Get-RegistryDigest -Ref $item.Ref
-    Write-ChaimirDigestLock -Path $DigestLockOut -Items $digestLockItems
+    $digestLockItems[$item.Image] = Get-RemoteDigestFromRegistryV2 -TaggedRef $item.Ref
     Write-Host "Locked $($item.Image) $($digestLockItems[$item.Image])"
 }
 
-$formalDigestLock = Join-Path $repoRoot "images\image-digests.lock"
-$cleanupCandidateLocks = @($DigestLock, $DigestLockOut) + @($CleanupCandidateDigestLockPaths) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
-$cleanupKeepTags = @($Tag) + @($CleanupKeepTags) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "cleanup-local-images.ps1") `
-    -RepoRoot $repoRoot `
-    -Registry $Registry `
-    -DigestLockPath $formalDigestLock `
-    -CandidateDigestLockPath ($cleanupCandidateLocks -join ',') `
-    -KeepTags ($cleanupKeepTags -join ',') `
-    -Apply
-if ($LASTEXITCODE -ne 0) {
-    throw "构建成功但项目镜像清理失败,拒绝继续: exit=$LASTEXITCODE"
+$pendingLock = Join-Path ([IO.Path]::GetDirectoryName($DigestLockOut)) ('.candidate-' + [guid]::NewGuid().ToString('N') + '.lock')
+try {
+    Write-ChaimirDigestLock -Path $pendingLock -Items $digestLockItems
+    $cleanupCandidateLocks = @($DigestLock, $pendingLock) + @($CleanupCandidateDigestLockPaths) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+    $cleanupKeepTags = @($Tag) + @($CleanupKeepTags) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+    & (Join-Path $PSScriptRoot 'cleanup-local-images.ps1') `
+        -RepoRoot $repoRoot `
+        -Registry $Registry `
+        -DigestLockPath $formalDigestLock `
+        -CandidateDigestLockPath $cleanupCandidateLocks `
+        -KeepTags $cleanupKeepTags `
+        -Apply
+    [IO.File]::Move($pendingLock, $DigestLockOut)
+} finally {
+    if ([IO.File]::Exists($pendingLock)) { [IO.File]::Delete($pendingLock) }
 }
 Write-Host "Built and pushed $($selected.Count) image(s). registry=$Registry registry_endpoint=$RegistryEndpoint tag=$Tag digestLock=$DigestLockOut"

@@ -31,18 +31,8 @@ try {
 $registryHost = ($Registry -replace "^https?://", "").TrimEnd('/')
 $catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
 $formal = Read-ChaimirDigestLock -Path $DigestLockPath -Required
-# KeepTags 既支持 PowerShell 数组,也接受脚本边界传入的逗号串;统一展开后再比较,避免子进程参数序列化丢失保护标签。
-$KeepTags = @($KeepTags | ForEach-Object {
-    ([string]$_ -split ',') | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-}) | Select-Object -Unique
-$candidateLockPaths = @($CandidateDigestLockPath | ForEach-Object {
-    ([string]$_ -split ',') | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-}) | Select-Object -Unique
 $candidateRefs = [System.Collections.Generic.List[string]]::new()
-foreach ($candidatePath in $candidateLockPaths) {
-    if ([string]::IsNullOrWhiteSpace($candidatePath)) {
-        continue
-    }
+foreach ($candidatePath in $CandidateDigestLockPath) {
     $candidateItems = Read-ChaimirDigestLock -Path $candidatePath -Required
     foreach ($entry in $candidateItems.GetEnumerator()) {
         $candidateRefs.Add("$registryHost/$($entry.Key)@$($entry.Value)")

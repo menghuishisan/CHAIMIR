@@ -19,8 +19,9 @@
 全量构建与离线拉取示例：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File images/build-images.ps1 -Registry registry.chaimir.io -Tag $env:GIT_COMMIT -DigestLock .tmp/backend-functional-test/evidence/candidate-image-digests.lock -DigestLockOut .tmp/backend-functional-test/evidence/candidate-image-digests.lock -Platform linux/amd64
-powershell -NoProfile -ExecutionPolicy Bypass -File images/pull-images.ps1 -Scope all -Registry registry.chaimir.io -DigestLock .tmp/backend-functional-test/evidence/candidate-image-digests.lock
+$candidateLock = ".tmp/images/$([guid]::NewGuid().ToString('N')).lock"
+powershell -NoProfile -ExecutionPolicy Bypass -File images/build-images.ps1 -Registry registry.chaimir.io -Tag $env:GIT_COMMIT -DigestLockOut $candidateLock -Platform linux/amd64
+powershell -NoProfile -ExecutionPolicy Bypass -File images/pull-images.ps1 -Scope all -Registry registry.chaimir.io -DigestLock $candidateLock
 ```
 
 候选构建后继续完成同 digest 的扫描、SBOM、签名、验签、真实组合及回收验证，达到所属发布门禁后晋升。源码迭代按真实依赖确定 `-Images` 集合，采用同一流程；具体门禁和证明权威见[构建规范](../docs/总-镜像与容器设计.md#十二构建规范)。本地开发可复用项目 BuildKit builder；生产构建节点与业务运行节点的隔离要求仍由镜像和部署规范约束。
