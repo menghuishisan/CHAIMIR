@@ -33,6 +33,8 @@ spec:
     spec:
       serviceAccountName: snapshot-controller
       automountServiceAccountToken: true
+      imagePullSecrets:
+        - name: chaimir-harbor-pull
       securityContext:
         runAsNonRoot: true
         seccompProfile:

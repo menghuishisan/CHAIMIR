@@ -97,6 +97,8 @@ snapshot_pod = snapshot_deployment['spec']['template']['spec']
 snapshot_container, = snapshot_pod['containers']
 assert snapshot_container['name'] == 'snapshot-controller'
 assert snapshot_container['image'] == os.environ['CSI_EXPECTED_IMAGE']
+assert snapshot_deployment['metadata']['namespace'] == 'kube-system'
+assert snapshot_pod.get('imagePullSecrets') == [{'name': 'chaimir-harbor-pull'}], 'snapshot-controller must reference the namespace Harbor pull secret'
 assert snapshot_pod['serviceAccountName'] == 'snapshot-controller' and snapshot_pod['automountServiceAccountToken'] is True
 assert snapshot_pod['securityContext']['runAsNonRoot'] is True
 assert snapshot_pod['securityContext']['seccompProfile']['type'] == 'RuntimeDefault'
@@ -133,7 +135,7 @@ expected_snapshot_resources = [item for path in snapshot_component.glob('*.yaml'
 def snapshot_identity(item):
     return item['kind'], item['metadata'].get('namespace'), item['metadata']['name']
 assert sorted(map(snapshot_identity, snapshot_resources)) == sorted(map(snapshot_identity, expected_snapshot_resources))
-print('PASS snapshot-up uses the exact digest and renders only hardened single-volume snapshot resources')
+print('PASS snapshot-up binds the exact digest and Harbor pull secret to the hardened single-volume controller')
 
 def image_digest_artifacts():
     action_path = 'deploy/ci/build-scan-sign-push'
