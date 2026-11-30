@@ -397,7 +397,7 @@
 - `images/lib/ImageMetadata.psm1` 已经拥有镜像 manifest 的逻辑名、来源类型和供应链部署准入解析。`images/pull-images.ps1` 原先再次实现 `deployable` 判断，并重新读取顶层 `image` 与 `source.type`，造成拉取入口与构建、校验、晋升入口维护平行规则。
 - 本批将拉取入口切换为 `Get-ChaimirImageCatalog`，按 catalog 的 `Manifest` 排序保持确定性处理顺序。`Add-BuiltRef` 直接消费 catalog 的逻辑名，仍由拉取脚本自己维护 upstream 单组件和多组件 digest 引用收集，因为那是拉取闭包的专有行为。
 - 删除 `Test-DeployableManifest` 及拉取脚本对顶层镜像字段和来源类型的重复解析。未新增兼容入口，未改变非部署镜像跳过、选择过滤、digest 锁缺失报告和 upstream 组件 digest 校验语义。
-- PASS：当时的构建参数输出检查通过（该旁路已退役）；`images/validate-image-metadata.ps1 -SkipPlatformAttestations -AllowUnpromoted` 通过，校验 78 个 manifest；全库 `node scripts/audit/index.mjs` 和 `git diff --check` 通过。未执行真实镜像拉取、Docker、Registry、Job/Pod 或浏览器组合，本批不改变运行验收结论。
+- PASS：当时的构建参数输出检查和 78 个 manifest 的元数据结构校验通过；当时未校验环境证明。全库 `node scripts/audit/index.mjs` 和 `git diff --check` 通过。未执行真实镜像拉取、Docker、Registry、Job/Pod 或浏览器组合，本批不改变运行验收结论。
 ## 部署脚本环境文件转发清理
 
 - `prepare-harbor-chart.ps1` 与 `image-attestations-generate.ps1` 的 `Read-EnvFile` 只转发到 `Read-ChaimirEnvFile`，且两个脚本的真实调用方已经直接使用共享解析器。带必填值语义的 Chainlink 专用读取器仍保留，不与普通解析器合并。
@@ -1075,3 +1075,9 @@
 - 基线 `e44dca7b`：受控验签以配置的 Registry 生成证明，但后端目标声明另一 Registry 时，重证仍成功退出并覆盖两份环境；Go 运行准入按目标中的 Registry 拒绝这些证明。
 - 将晋升、源码门禁和重证切换到同一证明环境键读取器，删除晋升的键名覆写和重证旧更新器。晋升与重证共用保留文件格式的内存证明投影；重证在预检及最终投影时都核对目标 Registry，最后沿用正式锁复核。从正式 CI、私有化入口和 Go 准入反查写入及拒绝顺序；未另跑独立代理复审。
 - PASS（2026-12-01）：完整引导元数据回归覆盖 Registry 缺失、重复、后端与部署目标不匹配提前拒绝（不运行验签工具、不写环境）、验签期间目标 Registry 漂移不覆盖两份文件，以及原有目标消失、锁漂移、缺键补齐和格式保留。正式跟踪配置门禁、PowerShell AST、Bash 语法、11 项工程审计和 Git 差异检查通过。NOT_RUN：PowerShell 7、托管 CI、真实验签、Docker、数据库、镜像及浏览器；未改正式配置或摘要锁。
+
+## 镜像源码门禁固定正式输入
+
+- 基线 `152babb5`：正式跟踪配置通过；新增回归确认旧入口静默接受未知选项。复查源码 CI、通用镜像 CI、Make、本地文档以及候选片段的构建、验签和晋升调用链：没有正式消费者绕过证明或单独覆写锁、环境路径。
+- 保留两个 CI 消费者的调用形态，将受控回归迁到同一正式目录结构，删除跳过证明的开关及两个路径覆写。参数绑定拒绝未知选项；未晋升模式仍只豁免无正式锁且无证明的镜像。按调用入口、证明读取、错误汇总及退出码复审，未另跑独立代理复审。
+- PASS（2026-12-01，Windows PowerShell 5.1）：完整引导元数据回归，包括已锁镜像缺证明、无锁镜像误登记证明、非法证明、正式环境文件缺失、未知参数拒绝；正式跟踪配置门禁（79 个 manifest，18 项待晋升）、PowerShell AST、Bash 语法、11 项工程审计及 Git 差异检查通过。NOT_RUN：PowerShell 7、托管 CI、Docker、数据库、真实镜像及浏览器；未改正式配置或摘要锁。

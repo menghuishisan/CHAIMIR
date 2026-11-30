@@ -1,9 +1,7 @@
 # 本脚本在无任何私钥的环境中校验镜像 manifest、目录、Dockerfile 与 digest lock 一致性。
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$RepoRoot = "",
-    [string]$DigestLockPath = "",
-    [string]$DeployConfigPath = "",
-    [switch]$SkipPlatformAttestations,
     [switch]$AllowUnpromoted
 )
 
@@ -11,18 +9,14 @@ $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 }
-if ([string]::IsNullOrWhiteSpace($DigestLockPath)) {
-    $DigestLockPath = Join-Path $RepoRoot "images\image-digests.lock"
-}
-if ([string]::IsNullOrWhiteSpace($DeployConfigPath)) {
-    $DeployConfigPath = Join-Path $RepoRoot "deploy\config\chaimir.env"
-}
+$digestLockPath = Join-Path $RepoRoot "images\image-digests.lock"
+$deployConfigPath = Join-Path $RepoRoot "deploy\config\chaimir.env"
 
 Import-Module (Join-Path $PSScriptRoot "lib\ImageMetadata.psm1") -Force
 $null = Read-ChaimirTrivyLock -RepoRoot $RepoRoot
 $imagesRoot = (Resolve-Path (Join-Path $RepoRoot "images")).Path
 $catalog = Get-ChaimirImageCatalog -ImagesRoot $imagesRoot
-$lock = Read-ChaimirDigestLock -Path $DigestLockPath -Required
+$lock = Read-ChaimirDigestLock -Path $digestLockPath -Required
 $allowedCategories = @("service", "runtime", "infra", "tool", "judger", "sim", "sidecar", "init", "base")
 $buildSourceTypes = @("platform-built", "thin-wrapper", "build-base")
 $errors = [System.Collections.Generic.List[string]]::new()
@@ -465,38 +459,31 @@ if (-not $AllowUnpromoted) {
     }
 }
 
-# 候选/正式静态证明不得引用已阻断、已删除或与正式锁不一致的旧 digest。
-# 候选锁在正式构建前可能尚未拥有对应的签名/扫描证明；只有显式传入
-# -SkipPlatformAttestations 时才跳过这一段。正式入口不传该开关，仍强制执行完整门禁。
-if (-not $SkipPlatformAttestations) {
-    $attestations = $null
-    try {
-        $document = Read-ChaimirProjectionDocument -Path (Resolve-Path -LiteralPath $DeployConfigPath).ProviderPath
-        $attestationEnv = Read-ChaimirAttestationEnv -Document $document
-        $attestations = Read-ChaimirPlatformAttestations -Json $attestationEnv.Proof.Value -Registry $attestationEnv.Registry -Source "$DeployConfigPath PLATFORM_IMAGE_ATTESTATIONS_JSON"
-    } catch {
-        $errors.Add("${DeployConfigPath}: $($_.Exception.Message)")
-    }
-    if ($null -ne $attestations) {
-        foreach ($logical in $attestations.Keys) {
-            $item = $attestations[$logical]
-            if (-not $lock.ContainsKey($logical) -or $lock[$logical] -cne $item.Digest) {
-                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 与正式 digest lock 不一致: $logical")
-            }
-            if (-not $catalog.ContainsKey($logical) -or -not $catalog[$logical].Deployable) {
-                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 包含未登记或已阻断镜像: $logical")
-            }
-            if (-not $item.Passed) {
-                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 包含未通过门禁的条目: $logical")
-            }
+$attestations = $null
+try {
+    $document = Read-ChaimirProjectionDocument -Path (Resolve-Path -LiteralPath $deployConfigPath).ProviderPath
+    $attestationEnv = Read-ChaimirAttestationEnv -Document $document
+    $attestations = Read-ChaimirPlatformAttestations -Json $attestationEnv.Proof.Value -Registry $attestationEnv.Registry -Source "$deployConfigPath PLATFORM_IMAGE_ATTESTATIONS_JSON"
+} catch {
+    $errors.Add("${deployConfigPath}: $($_.Exception.Message)")
+}
+if ($null -ne $attestations) {
+    foreach ($logical in $attestations.Keys) {
+        $item = $attestations[$logical]
+        if (-not $lock.ContainsKey($logical) -or $lock[$logical] -cne $item.Digest) {
+            $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 与正式 digest lock 不一致: $logical")
         }
-
-        # 源码检查允许尚无正式锁的镜像，但不能为它登记环境准入证明。
-        foreach ($deployableImage in $deployableImages) {
-            if (-not $attestations.ContainsKey($deployableImage) -and
-                -not ($AllowUnpromoted -and -not $lock.ContainsKey($deployableImage))) {
-                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 缺少可部署镜像证明: $deployableImage")
-            }
+        if (-not $catalog.ContainsKey($logical) -or -not $catalog[$logical].Deployable) {
+            $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 包含未登记或已阻断镜像: $logical")
+        }
+        if (-not $item.Passed) {
+            $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 包含未通过门禁的条目: $logical")
+        }
+    }
+    foreach ($deployableImage in $deployableImages) {
+        if (-not $attestations.ContainsKey($deployableImage) -and
+            -not ($AllowUnpromoted -and -not $lock.ContainsKey($deployableImage))) {
+            $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 缺少可部署镜像证明: $deployableImage")
         }
     }
 }

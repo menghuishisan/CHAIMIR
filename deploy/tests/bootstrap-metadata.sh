@@ -311,10 +311,11 @@ def check_promotion_fragments():
         source_manifest.with_name('README.md').touch()
         (source_repo / 'deploy/ci').mkdir(parents=True)
         shutil.copyfile(root / 'deploy/ci/trivy.env', source_repo / 'deploy/ci/trivy.env')
-        source_lock, source_config = source_repo / 'formal.lock', source_repo / 'config.env'
+        source_lock = source_repo / 'images/image-digests.lock'
+        source_config = source_repo / 'deploy/config/chaimir.env'
+        source_config.parent.mkdir()
         validator = root / 'images/validate-image-metadata.ps1'
-        validation = [powershell, '-NoProfile', '-File', str(validator), '-RepoRoot', str(source_repo),
-                      '-DigestLockPath', str(source_lock), '-DeployConfigPath', str(source_config)]
+        validation = [powershell, '-NoProfile', '-File', str(validator), '-RepoRoot', str(source_repo)]
         for locked, records, unpromoted, passes in (
             ('', [], True, True), ('', [], False, False), ('', [proof], True, False),
             (upstream_digest, [], True, False), (upstream_digest, [proof], False, True),
@@ -331,6 +332,13 @@ def check_promotion_fragments():
             assert (result.returncode == 0) == passes, result
             if not passes:
                 assert b'infra/upstream' in result.stderr, result
+        source_config.unlink()
+        result = subprocess.run(validation + ['-AllowUnpromoted'], capture_output=True)
+        assert result.returncode != 0 and b'chaimir.env' in result.stderr, result
+        source_config.write_text('IMAGE_REGISTRY=registry.example.test\n'
+                                 f'PLATFORM_IMAGE_ATTESTATIONS_JSON={json.dumps([proof])}\n', encoding='ascii')
+        result = subprocess.run(validation + ['-UnknownMetadataOption'], capture_output=True)
+        assert result.returncode != 0 and b'NamedParameterNotFound' in result.stderr, result
     print('PASS promotion rejects invalid fragments and projections before writes and preserves composed output')
 
 check_promotion_fragments()
