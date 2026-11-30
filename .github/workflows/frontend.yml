@@ -1,4 +1,4 @@
-# 前端镜像流水线:lint + 构建 → 镜像构建 → Trivy/SBOM → 推 Harbor → Cosign 签名/证明/验证。
+# 前端镜像流水线:生产依赖审计与 Web 构建 → 镜像构建 → Trivy/SBOM → 推 Harbor → Cosign 签名/证明/验证。
 # 由 ci 在源码门禁通过后调用，按真实镜像输入选择消费者。
 name: frontend
 
@@ -61,7 +61,7 @@ jobs:
           fi
           echo "required=$required" >> "$GITHUB_OUTPUT"
 
-  lint-build:
+  verify-image-build:
     needs: detect-image-build
     if: needs.detect-image-build.outputs.required == 'true'
     runs-on: ubuntu-latest
@@ -79,12 +79,9 @@ jobs:
       - name: 安装依赖
         working-directory: frontend
         run: pnpm install --frozen-lockfile
-      - name: Lint + 类型检查
+      - name: 审计生产依赖
         working-directory: frontend
         run: |
-          pnpm lint
-          pnpm type-check
-          pnpm test
           pnpm audit --prod --json > .tmp-pnpm-audit.json
           node -e "const fs=require('fs'); const p='.tmp-pnpm-audit.json'; const report=JSON.parse(fs.readFileSync(p,'utf8')); const total=report.metadata?.vulnerabilities||{}; if(Object.values(total).some(Number)){ console.error(JSON.stringify(report,null,2)); process.exit(1); } console.log('pnpm audit: no production vulnerabilities.');"
       - name: 构建 Web 静态资源
@@ -92,7 +89,7 @@ jobs:
         run: pnpm build
 
   build-push:
-    needs: [detect-image-build, lint-build]
+    needs: [detect-image-build, verify-image-build]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.detect-image-build.outputs.required == 'true'
     runs-on: ubuntu-latest
     outputs:
