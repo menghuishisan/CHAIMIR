@@ -1,10 +1,10 @@
 // usePagedResource 统一列表分页、URL 页码和筛选切页行为。
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useState } from 'react'
 import type { DependencyList } from 'react'
 import { PAGINATION_DEFAULT_SIZE, type PaginatedResponse } from '@chaimir/api-client'
 import { useAsyncResource, type AsyncResourceState } from './useAsyncResource'
-import { useUrlPage } from './useUrlPage'
+import { useConfirmedPage, useUrlPage } from './useUrlPage'
 
 export interface PagedResourceState<
   T,
@@ -74,22 +74,14 @@ export function usePagedResource<T, R extends PaginatedResponse<T> = PaginatedRe
     options.refreshKey
   )
 
-  // 删除记录或手改地址可能使页码越界,此时回到最后一页。
-  useEffect(() => {
-    if (resource.status !== 'success' || !resource.data || resource.data.total <= 0) return
-    if (resource.data.list.length > 0) return
-    const lastPage = Math.max(1, Math.ceil(resource.data.total / pageSize))
-    if (page > lastPage) setPage(lastPage)
-  }, [page, pageSize, resource.data, resource.status, setPage])
+  const confirmed = resource.status === 'success' || resource.status === 'empty' ? resource.data : null
+  useConfirmedPage(page, setPage, confirmed)
 
   return {
     ...resource,
     page,
-    pageSize,
-    total:
-      resource.status === 'success' || resource.status === 'empty'
-        ? resource.data?.total
-        : undefined,
+    pageSize: confirmed?.size ?? pageSize,
+    total: confirmed?.total,
     setPage,
   }
 }

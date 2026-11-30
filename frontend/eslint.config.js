@@ -144,7 +144,7 @@ module.exports = [
     rules: {
       'no-restricted-imports': ['error', {
         patterns: [{
-          regex: '(?:^|/)utils/urlQuery(?:\\.ts)?$',
+          regex: '(?:^|/)(?:utils/urlQuery|hooks/useUrlPage)(?:\\.ts)?$',
           message: 'Use useUrlState, usePagedResource, or useClientPagination for list URL state.',
         }],
       }],
