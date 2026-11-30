@@ -1,5 +1,6 @@
 # ImageMetadata 提供镜像 manifest 与 digest 锁的共享读取、校验和写入能力。
 Set-StrictMode -Version Latest
+$script:DigestLockEntryPattern = '\A(?<Image>[a-z0-9-]+/[a-z0-9-]+) (?<Digest>sha256:[0-9a-f]{64})\z'
 
 # Get-ChaimirYamlValue 从简单 YAML 行集合读取指定键值。
 function Get-ChaimirYamlValue {
@@ -510,19 +511,17 @@ function Read-ChaimirDigestLock {
         $Lines = Get-Content -LiteralPath $Path
     }
     foreach ($line in $Lines) {
-        $trimmed = $line.Trim()
-        if ($trimmed -eq "" -or $trimmed.StartsWith("#")) {
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.TrimStart().StartsWith('#')) {
             continue
         }
-        if ($trimmed -notmatch "^([^:\s]+/[^:\s]+)\s*[:= ]\s*(sha256:[0-9a-f]{64})$") {
+        if ($line -cnotmatch $script:DigestLockEntryPattern) {
             throw "digest 锁格式非法: $Path -> $line"
         }
-        $image = $Matches[1]
-        $digest = $Matches[2]
-        if ($items.ContainsKey($image) -and $items[$image] -ne $digest) {
-            throw "digest 锁中镜像 $image 存在冲突值"
+        $image = $Matches.Image
+        if ($items.ContainsKey($image)) {
+            throw "digest 锁重复声明镜像 ${image}: $Path"
         }
-        $items[$image] = $digest
+        $items[$image] = $Matches.Digest
     }
     return $items
 }
@@ -533,17 +532,17 @@ function Write-ChaimirDigestLock {
         [string]$Path,
         [hashtable]$Items
     )
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($key in ($Items.Keys | Sort-Object)) {
+        $entry = "$key $($Items[$key])"
+        if ($entry -cnotmatch $script:DigestLockEntryPattern) {
+            throw "拒绝写入非法 digest 锁项: $entry"
+        }
+        $lines.Add($entry)
+    }
     $parent = Split-Path -Parent $Path
     if (-not [string]::IsNullOrWhiteSpace($parent) -and -not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent | Out-Null
-    }
-    $lines = [System.Collections.Generic.List[string]]::new()
-    foreach ($key in ($Items.Keys | Sort-Object)) {
-        $digest = $Items[$key]
-        if ($key -notmatch "^[^:\s]+/[^:\s]+$" -or $digest -notmatch "^sha256:[0-9a-f]{64}$") {
-            throw "拒绝写入非法 digest 锁项: $key $digest"
-        }
-        $lines.Add("$key $digest")
     }
     $contents = [string]::Join("`n", $lines) + "`n"
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())

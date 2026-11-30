@@ -204,6 +204,34 @@ def main():
         check('backend')
         check('frontend')
 
+        digest = 'sha256:' + 'a' * 64
+        entry = f'base/go-builder {digest}'
+        scenario('lock comments and blank lines')
+        write(LOCK, '# Published digests\n\n' + (repo / LOCK).read_text(encoding='utf-8'))
+        commit('add comment and blank line')
+        check('backend')
+        for name, invalid in (
+            ('equals separator', f'base/go-builder={digest}'),
+            ('colon separator', f'base/go-builder:{digest}'),
+            ('tab separator', f'base/go-builder\t{digest}'),
+            ('multiple spaces', f'base/go-builder  {digest}'),
+            ('trailing whitespace', entry + ' '),
+            ('uppercase image', f'BASE/go-builder {digest}'),
+            ('uppercase digest hex', 'base/go-builder sha256:' + 'A' * 64),
+            ('duplicate image', entry + '\n' + entry),
+        ):
+            scenario(f'noncanonical digest lock: {name}')
+            canonical = (repo / LOCK).read_text(encoding='utf-8')
+            assert canonical.count(entry) == 1
+            write(LOCK, canonical.replace(entry, invalid))
+            commit(f'write invalid lock: {name}')
+            check('backend', rebuild='cron', error=LOCK)
+
+        invalid_base = git('rev-parse', 'HEAD')
+        write(LOCK, canonical)
+        commit('restore canonical lock after an invalid base')
+        check('backend', diff_base=invalid_base, error=LOCK)
+
         scenario('Go builder and one consumer promoted', digests={'base/go-builder': 'b', 'service/backend': 'b'})
         check('backend', ('migrate', 'cron'))
         check('frontend')
