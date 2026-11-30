@@ -122,6 +122,8 @@ def main():
             want = {'required': str(bool(expected)).lower()}
             for service in BACKEND if group == 'backend' else ('frontend',):
                 want[f'{service}_required'] = str(service in expected).lower()
+            if group == 'backend' and expected:
+                want['comparison_base'] = git('rev-parse', 'HEAD^1') if rebuild or diff_base in ('', '0' * 40) else diff_base
             assert flags == want, (group, flags, want)
 
         def scenario(name, *, paths=(), digests=None, trivy=None):
@@ -136,9 +138,16 @@ def main():
 
         scenario('root context', paths=('.dockerignore',))
         check('backend', BACKEND)
+        check('backend', BACKEND, diff_base='')
         check('frontend', ('frontend',), diff_base='0' * 40)
         check('backend', ('cron',), rebuild='cron', diff_base='not-used')
         check('frontend', error='Invalid frontend image rebuild', rebuild='cron')
+
+        commit('second commit in one push')
+        check('backend', BACKEND)
+        check('backend', ('cron',), rebuild='cron')
+        check('backend', diff_base='0' * 40)
+        check('backend', error='not a usable commit', diff_base=git('rev-parse', f'{base}^{{tree}}'))
 
         scenario('front source rename out')
         git('mv', 'frontend/source.ts', 'unrelated.ts')
@@ -251,7 +260,7 @@ def main():
         scenario('PostgreSQL missing', paths=('backend/go.mod',), digests={'infra/postgres': None})
         check('backend', error='infra/postgres')
         check('frontend')
-        check('backend', error='Cannot read tree', diff_base='0' * 39 + '1')
+        check('backend', error='not a usable commit', diff_base='0' * 39 + '1')
 
     print('PASS service image selection and fail-closed dependency checks')
 

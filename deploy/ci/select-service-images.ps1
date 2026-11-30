@@ -18,14 +18,17 @@ $services = if ($Group -eq 'frontend') { @('frontend') } else { @('backend', 'mi
 $lockPath = 'images/image-digests.lock'
 $current = Read-ChaimirDigestLock -Path $lockPath -Required
 $previous = @{}
-if ($Rebuild) {
-    if ($Rebuild -cnotin $services) { throw "Invalid $Group image rebuild: $Rebuild" }
-} else {
-    if (-not $Base -or $Base -match '^0+$') {
-        $Base = git rev-parse HEAD^
+if ($Rebuild -and $Rebuild -cnotin $services) { throw "Invalid $Group image rebuild: $Rebuild" }
+if (-not $Rebuild -or $Group -eq 'backend') {
+    if ($Rebuild -or -not $Base -or $Base -ceq ('0' * 40)) {
+        $Base = git rev-parse --verify 'HEAD^1'
         if ($LASTEXITCODE -ne 0) { throw 'Cannot determine the previous commit' }
     }
     if ($Base -cnotmatch '^[0-9a-f]{40}$') { throw "Invalid base commit: $Base" }
+    $baseType = git cat-file -t $Base
+    if ($LASTEXITCODE -ne 0 -or $baseType -cne 'commit') { throw "Base is not a usable commit: $Base" }
+}
+if (-not $Rebuild) {
     $previousLock = git ls-tree --name-only $Base -- $lockPath
     if ($LASTEXITCODE -ne 0) { throw "Cannot read tree for base commit $Base" }
     if ($previousLock) {
@@ -71,6 +74,9 @@ foreach ($service in $services) {
 }
 
 $outputs = @("required=$($selected.Count -gt 0)".ToLowerInvariant())
+if ($Group -eq 'backend' -and $selected.Count -gt 0) {
+    $outputs += "comparison_base=$Base"
+}
 foreach ($service in $services) {
     $outputs += "${service}_required=$($selected.ContainsKey($service))".ToLowerInvariant()
 }

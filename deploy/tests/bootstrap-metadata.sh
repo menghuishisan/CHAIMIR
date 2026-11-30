@@ -249,6 +249,35 @@ docker() {
 
 image_digest_artifacts()
 
+backend_workflow = yaml.safe_load((root / '.github/workflows/backend.yml').read_text(encoding='utf-8'))
+backend_jobs = backend_workflow['jobs']
+detect = backend_jobs['detect-image-build']
+verify = backend_jobs['verify-image-build']
+verify_steps = verify['steps']
+benchmark = next(step for step in verify_steps if step.get('id') == 'benchmark-report')
+upload = next(step for step in verify_steps if step.get('id') == 'upload-benchmark-report')
+gate = next(step for step in verify_steps if step.get('id') == 'benchmark-gate')
+assert detect['outputs']['comparison_base'] == '${{ steps.detect.outputs.comparison_base }}'
+assert verify['needs'] == 'detect-image-build'
+assert benchmark['env']['COMPARISON_BASE'] == '${{ needs.detect-image-build.outputs.comparison_base }}'
+assert 'git worktree add --detach "$benchmark_base" "${COMPARISON_BASE:?}"' in benchmark['run']
+assert '${{ github.event' not in benchmark['run'] and 'git rev-parse' not in benchmark['run']
+assert verify_steps.index(benchmark) < verify_steps.index(upload) < verify_steps.index(gate)
+assert 'if' not in upload and 'continue-on-error' not in gate
+assert upload['with']['if-no-files-found'] == 'error'
+assert upload['with']['path'].splitlines() == [f'backend/benchmark-{name}' for name in
+                                             ('base.txt', 'current.txt', 'comparison.txt', 'comparison.csv')]
+with tempfile.TemporaryDirectory(prefix='chaimir-benchmark-gate-') as directory:
+    cwd = Path(directory)
+    script = cwd / 'benchmark-gate.sh'
+    script.write_bytes(gate['run'].encode('utf-8'))
+    for delta, expected in (('+10.00%', 0), ('+10.01%', 1), ('~', 0)):
+        (cwd / 'benchmark-comparison.csv').write_text(f',sec/op,,,,\nBenchmarkFixture,1,2,3,4,{delta}\n', encoding='utf-8')
+        result = subprocess.run([os.environ['METADATA_TEST_BASH'], '--noprofile', '--norc', script.as_posix()],
+                                cwd=cwd, env=os.environ | backend_workflow['env'], capture_output=True)
+        assert result.returncode == expected, result
+print('PASS backend benchmark consumes the selected commit and uploads before enforcing thresholds')
+
 def check_promotion_fragments():
     sync = root / 'images/sync-image-metadata.ps1'
     with tempfile.TemporaryDirectory(prefix='chaimir-promotion-') as directory:

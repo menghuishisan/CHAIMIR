@@ -36,6 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       required: ${{ steps.detect.outputs.required }}
+      comparison_base: ${{ steps.detect.outputs.comparison_base }}
       backend_required: ${{ steps.detect.outputs.backend_required }}
       migrate_required: ${{ steps.detect.outputs.migrate_required }}
       cron_required: ${{ steps.detect.outputs.cron_required }}
@@ -73,22 +74,16 @@ jobs:
         run: |
           go run github.com/securego/gosec/v2/cmd/gosec@v2.28.0 -nosec=false -severity low -confidence low -exclude-generated ./...
           go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
-      - name: 性能基准回归门禁
+      - name: 生成性能基准报告
+        id: benchmark-report
         working-directory: backend
         shell: bash
+        env:
+          COMPARISON_BASE: ${{ needs.detect-image-build.outputs.comparison_base }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base="${{ github.event.pull_request.base.sha }}"
-          else
-            base="${{ github.event.before }}"
-          fi
-          if [[ -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}"; then
-            base="$(git rev-parse HEAD^)"
-          fi
-
           benchmark_base="$RUNNER_TEMP/chaimir-benchmark-base"
-          git worktree add --detach "$benchmark_base" "$base"
+          git worktree add --detach "$benchmark_base" "${COMPARISON_BASE:?}"
           trap 'git worktree remove --force "$benchmark_base"' EXIT
           for source in \
             pkg/chainassert/chainassert_benchmark_test.go \
@@ -108,7 +103,22 @@ jobs:
           benchstat_version='v0.0.0-20260819171926-ebcb4798430d'
           go run "golang.org/x/perf/cmd/benchstat@$benchstat_version" benchmark-base.txt benchmark-current.txt | tee benchmark-comparison.txt
           go run "golang.org/x/perf/cmd/benchstat@$benchstat_version" -format csv benchmark-base.txt benchmark-current.txt > benchmark-comparison.csv
-
+      - name: 上传性能基准结果
+        id: upload-benchmark-report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: backend-benchmark-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            backend/benchmark-base.txt
+            backend/benchmark-current.txt
+            backend/benchmark-comparison.txt
+            backend/benchmark-comparison.csv
+      - name: 性能基准回归门禁
+        id: benchmark-gate
+        working-directory: backend
+        shell: bash
+        run: |
           awk -F, \
             -v sec_limit="$BENCHMARK_MAX_SEC_OP_REGRESSION_PERCENT" \
             -v bytes_limit="$BENCHMARK_MAX_BYTES_OP_REGRESSION_PERCENT" \
@@ -126,15 +136,6 @@ jobs:
             }
             END { exit failed }
           ' benchmark-comparison.csv
-      - name: 上传性能基准结果
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: backend-benchmark-${{ github.run_attempt }}
-          path: |
-            backend/benchmark-base.txt
-            backend/benchmark-current.txt
-            backend/benchmark-comparison.txt
-            backend/benchmark-comparison.csv
 
   build-push:
     # PR 只验证不推送；手动重建仍须从 main 并通过同一验证。
