@@ -22,12 +22,11 @@ var ErrObjectRefInvalid = errors.New("对象存储引用格式非法")
 
 // Storage 封装 S3 兼容客户端与平台约定桶名。
 type Storage struct {
-	client                 *minio.Client
-	bucketCode             string
-	bucketAttach           string
-	bucketReport           string
-	bucketBackup           string
-	temporaryRetentionDays int
+	client       *minio.Client
+	bucketCode   string
+	bucketAttach string
+	bucketReport string
+	bucketBackup string
 }
 
 const temporaryObjectTag = "chaimir-upload-state"
@@ -47,7 +46,7 @@ type ReadSeekCloser interface {
 }
 
 // New 创建 S3 兼容客户端并执行启动期连通性检查。
-func New(ctx context.Context, cfg config.ObjectStorageConfig) (*Storage, error) {
+func New(ctx context.Context, cfg config.ObjectStorageClientConfig) (*Storage, error) {
 	for _, bucket := range []string{cfg.BucketCode, cfg.BucketAttach, cfg.BucketReport, cfg.BucketBackup} {
 		if !safeObjectRefBucket(bucket) {
 			return nil, fmt.Errorf("对象存储桶名非法: %s", bucket)
@@ -55,9 +54,6 @@ func New(ctx context.Context, cfg config.ObjectStorageConfig) (*Storage, error) 
 	}
 	if cfg.PingTimeoutSeconds <= 0 {
 		return nil, fmt.Errorf("OBJECT_STORAGE_PING_TIMEOUT_SECONDS 必须大于 0")
-	}
-	if cfg.CourseCoverStageRetentionDays <= 0 {
-		return nil, fmt.Errorf("UPLOAD_COURSE_COVER_STAGE_RETENTION_DAYS 必须大于 0")
 	}
 	client, err := minio.New(cfg.Endpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
@@ -73,19 +69,21 @@ func New(ctx context.Context, cfg config.ObjectStorageConfig) (*Storage, error) 
 		return nil, fmt.Errorf("对象存储连通性检查失败: %w", err)
 	}
 	return &Storage{
-		client:                 client,
-		bucketCode:             cfg.BucketCode,
-		bucketAttach:           cfg.BucketAttach,
-		bucketReport:           cfg.BucketReport,
-		bucketBackup:           cfg.BucketBackup,
-		temporaryRetentionDays: cfg.CourseCoverStageRetentionDays,
+		client:       client,
+		bucketCode:   cfg.BucketCode,
+		bucketAttach: cfg.BucketAttach,
+		bucketReport: cfg.BucketReport,
+		bucketBackup: cfg.BucketBackup,
 	}, nil
 }
 
 // EnsureBuckets 幂等确保平台所需桶存在。
-func (s *Storage) EnsureBuckets(ctx context.Context) error {
+func (s *Storage) EnsureBuckets(ctx context.Context, temporaryRetentionDays int) error {
 	if s == nil || s.client == nil {
 		return fmt.Errorf("对象存储客户端未初始化")
+	}
+	if temporaryRetentionDays <= 0 {
+		return fmt.Errorf("临时对象保留天数必须大于 0")
 	}
 	for _, bucket := range []string{s.bucketCode, s.bucketAttach, s.bucketReport, s.bucketBackup} {
 		if !safeObjectRefBucket(bucket) {
@@ -101,9 +99,6 @@ func (s *Storage) EnsureBuckets(ctx context.Context) error {
 			}
 		}
 	}
-	if s.temporaryRetentionDays <= 0 {
-		return fmt.Errorf("临时对象保留天数必须大于 0")
-	}
 	// 仅维护平台自己的标签规则，保留桶上其他规则；不支持生命周期时拒绝启动。
 	current, err := s.client.GetBucketLifecycle(ctx, s.bucketAttach)
 	if err != nil {
@@ -114,7 +109,7 @@ func (s *Storage) EnsureBuckets(ctx context.Context) error {
 	}
 	wanted := lifecycle.Rule{ID: "chaimir-temporary-upload", Status: "Enabled",
 		RuleFilter: lifecycle.Filter{Tag: lifecycle.Tag{Key: temporaryObjectTag, Value: "temporary"}},
-		Expiration: lifecycle.Expiration{Days: lifecycle.ExpirationDays(s.temporaryRetentionDays)}}
+		Expiration: lifecycle.Expiration{Days: lifecycle.ExpirationDays(temporaryRetentionDays)}}
 	for i, rule := range current.Rules {
 		if rule.ID != wanted.ID {
 			continue

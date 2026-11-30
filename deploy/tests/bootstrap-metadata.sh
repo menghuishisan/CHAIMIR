@@ -500,7 +500,8 @@ names = ('acceptance', 'staging', 'prod-saas', 'prod-school')
 def backup_budget(base, overlay):
     result = subprocess.run(['kubectl', 'kustomize', str(base / 'deploy/overlays' / overlay)], capture_output=True, check=True)
     objects = [obj for obj in yaml.safe_load_all(result.stdout) if obj]
-    config = next(obj['data'] for obj in objects if obj['kind'] == 'ConfigMap' and obj['metadata'].get('namespace') == 'chaimir-system' and obj['metadata']['name'].startswith('chaimir-config-'))
+    config_map = next(obj for obj in objects if obj['kind'] == 'ConfigMap' and obj['metadata'].get('namespace') == 'chaimir-system' and obj['metadata']['name'].startswith('chaimir-config-'))
+    config = config_map['data']
     job = next(obj for obj in objects if obj['kind'] == 'CronJob' and obj['metadata']['name'] == 'chaimir-daily-backup')['spec']['jobTemplate']['spec']
     pod = job['template']['spec']
     total, shutdown = int(config['ADMIN_BACKUP_TIMEOUT_SECONDS']), int(config['ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS'])
@@ -510,6 +511,32 @@ def backup_budget(base, overlay):
     assert pod['automountServiceAccountToken'] is False, overlay + ': backup token exposed'
     backup = next(container for container in pod['containers'] if container['name'] == 'backup')
     assert backup['args'] == ['--task=backup'], overlay + ': backup entry changed'
+    assert 'envFrom' not in backup, overlay + ': backup imports entire configuration or secret'
+    sources = {
+        'configMapKeyRef': (config_map['metadata']['name'], {
+            'PG_HOST', 'PG_PORT', 'PG_DATABASE', 'PG_SSLMODE',
+            'PG_STARTUP_TIMEOUT_SECONDS', 'PG_STARTUP_RETRY_INTERVAL_MILLISECONDS',
+            'OBJECT_STORAGE_ENDPOINT', 'OBJECT_STORAGE_REGION', 'OBJECT_STORAGE_BUCKET_CODE',
+            'OBJECT_STORAGE_BUCKET_ATTACHMENT', 'OBJECT_STORAGE_BUCKET_REPORT',
+            'OBJECT_STORAGE_BUCKET_BACKUP', 'OBJECT_STORAGE_PING_TIMEOUT_SECONDS',
+            'LOG_LEVEL', 'LOG_FORMAT', 'CRON_SNOWFLAKE_NODE_ID',
+            'ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES', 'ADMIN_BACKUP_TIMEOUT_SECONDS',
+            'ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS',
+        }),
+        'secretKeyRef': ('chaimir-secret', {
+            'PG_PRIV_USER', 'PG_PRIV_PASSWORD', 'OBJECT_STORAGE_ACCESS_KEY', 'OBJECT_STORAGE_SECRET_KEY',
+        }),
+    }
+    expected = {
+        key: {'name': key, 'valueFrom': {kind: {'name': source, 'key': key}}}
+        for kind, (source, keys) in sources.items() for key in keys
+    }
+    fields = backup['env']
+    assert len(fields) == len(expected) and {item['name']: item for item in fields} == expected, overlay + ': backup environment boundary drift'
+    assert sources['configMapKeyRef'][1] <= config.keys(), overlay + ': backup config keys absent'
+    secret = next(obj['spec'] for obj in objects if obj['kind'] == 'ExternalSecret' and obj['metadata']['name'] == 'chaimir-secret' and obj['metadata'].get('namespace') == 'chaimir-system')
+    assert secret['target']['name'] == sources['secretKeyRef'][0], overlay + ': backup secret target drift'
+    assert sources['secretKeyRef'][1] <= {entry['secretKey'] for entry in secret['data']}, overlay + ': backup secret keys absent'
     return total, shutdown
 
 for name in names:
@@ -530,6 +557,6 @@ with tempfile.TemporaryDirectory(prefix='chaimir-deploy-render-') as directory:
     env.write_text('\n'.join(key + '=' + values[key] if (key := line.partition('=')[0]) in values else line for line in lines) + '\n', encoding='utf-8')
     for name in names:
         assert backup_budget(copy, name) == (71, 9), name + ': changed budget not propagated'
-print('PASS backup budgets, Job grace, token boundary and changed-env propagation across four overlays')
+print('PASS backup budgets, Job grace, environment boundary and changed-env propagation across four overlays')
 PY
 echo 'Bootstrap metadata: valid, conflicting, absent and unrelated inputs passed'

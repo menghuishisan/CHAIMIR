@@ -200,11 +200,11 @@ func seedAcceptance(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	defer database.Close()
-	objectStore, err := storage.New(ctx, cfg.ObjectStorage)
+	objectStore, err := storage.New(ctx, cfg.ObjectStorage.ObjectStorageClientConfig)
 	if err != nil {
 		return err
 	}
-	if err := objectStore.EnsureBuckets(ctx); err != nil {
+	if err := objectStore.EnsureBuckets(ctx, cfg.ObjectStorage.CourseCoverStageRetentionDays); err != nil {
 		return err
 	}
 	materialRefs, err := acceptanceMaterialRefsForBucket(cfg.ObjectStorage.BucketCode)

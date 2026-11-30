@@ -75,19 +75,19 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	cfg, err := config.Load()
+	cfg, err := config.LoadBackup()
 	if err != nil {
 		return err
 	}
-	logging.Setup(cfg.Server.Logging)
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.Admin.BackupTimeoutSeconds-cfg.Admin.BackupShutdownTimeoutSeconds)*time.Second)
+	logging.Setup(cfg.Logging)
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.TimeoutSeconds-cfg.ShutdownTimeoutSeconds)*time.Second)
 	defer cancel()
-	database, err := db.New(ctx, cfg.Postgres)
+	database, err := db.NewMaintenance(ctx, cfg.Postgres)
 	if err != nil {
 		return err
 	}
 	defer database.Close()
-	ids, err := snowflake.NewNode(cfg.Snowflake.CronNodeID)
+	ids, err := snowflake.NewNode(cfg.NodeID)
 	if err != nil {
 		return err
 	}
@@ -99,7 +99,7 @@ func run() error {
 }
 
 // runBackup 执行数据库与对象存储备份,最终把结果写入 M9 backup_record。
-func runBackup(ctx context.Context, cfg *config.Config, ids snowflake.Generator, recorder *admin.BackupRecorder) (resultErr error) {
+func runBackup(ctx context.Context, cfg *config.BackupConfig, ids snowflake.Generator, recorder *admin.BackupRecorder) (resultErr error) {
 	if cfg == nil || ids == nil || recorder == nil {
 		return fmt.Errorf("备份任务依赖不完整")
 	}
@@ -113,7 +113,7 @@ func runBackup(ctx context.Context, cfg *config.Config, ids snowflake.Generator,
 			result.StorageRef = ""
 		}
 		result.FinishedAt = timex.Now()
-		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(cfg.Admin.BackupShutdownTimeoutSeconds)*time.Second/3)
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(cfg.ShutdownTimeoutSeconds)*time.Second/3)
 		defer cancel()
 		if err := errors.Join(recorder.RecordResult(recordCtx, result), recordCtx.Err()); err != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("记录备份结果失败: %w", err))
@@ -202,13 +202,10 @@ func writeBackupManifest(ctx context.Context, objects *storage.Storage, manifest
 }
 
 // dumpPostgres 使用官方 pg_dump 生成可由 pg_restore 恢复的自定义格式数据库备份。
-func dumpPostgres(ctx context.Context, cfg *config.Config, outPath string) error {
+func dumpPostgres(ctx context.Context, cfg *config.BackupConfig, outPath string) error {
 	pgDumpPath, err := exec.LookPath("pg_dump")
 	if err != nil {
 		return fmt.Errorf("查找 pg_dump 失败: %w", err)
-	}
-	if strings.TrimSpace(cfg.Postgres.PrivUser) == "" || cfg.Postgres.PrivPassword == "" {
-		return fmt.Errorf("pg_dump 缺少 PostgreSQL 特权凭据")
 	}
 	args := []string{
 		"--format=custom",
@@ -221,13 +218,13 @@ func dumpPostgres(ctx context.Context, cfg *config.Config, outPath string) error
 		"--file", outPath,
 	}
 	cmd := exec.CommandContext(ctx, pgDumpPath, args...)
-	cmd.WaitDelay = time.Duration(cfg.Admin.BackupShutdownTimeoutSeconds) * time.Second / 3
+	cmd.WaitDelay = time.Duration(cfg.ShutdownTimeoutSeconds) * time.Second / 3
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+cfg.Postgres.PrivPassword, "PGSSLMODE="+cfg.Postgres.SSLMode)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("pg_dump 上下文已取消: %w", err)
 	}
-	stdout := limitio.NewBuffer(cfg.Admin.BackupCommandOutputMaxBytes)
-	stderr := limitio.NewBuffer(cfg.Admin.BackupCommandOutputMaxBytes)
+	stdout := limitio.NewBuffer(cfg.CommandOutputMaxBytes)
+	stderr := limitio.NewBuffer(cfg.CommandOutputMaxBytes)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {

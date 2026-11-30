@@ -94,21 +94,52 @@ type ServerConfig struct {
 
 // PostgresConfig 描述 PostgreSQL 应用池和独立特权池。
 type PostgresConfig struct {
+	PrivilegedPostgresConfig
+	User                string
+	Password            string
+	AppMaxConns         int
+	AppMinConns         int
+	PrivMaxConns        int
+	PrivMinConns        int
+	GrantTimeoutSeconds int
+}
+
+// PrivilegedPostgresConfig is shared by the backend and standalone maintenance commands.
+type PrivilegedPostgresConfig struct {
 	Host                             string
 	Port                             int
 	Database                         string
-	User                             string
-	Password                         string
 	SSLMode                          string
-	AppMaxConns                      int
-	AppMinConns                      int
-	PrivMaxConns                     int
-	PrivMinConns                     int
 	PrivUser                         string
 	PrivPassword                     string
 	StartupTimeoutSeconds            int
 	StartupRetryIntervalMilliseconds int
-	GrantTimeoutSeconds              int
+}
+
+func loadPrivilegedPostgres(env requiredEnv) PrivilegedPostgresConfig {
+	cfg := PrivilegedPostgresConfig{
+		Host:                             env.text("PG_HOST"),
+		Port:                             env.integer("PG_PORT"),
+		Database:                         env.text("PG_DATABASE"),
+		SSLMode:                          env.text("PG_SSLMODE"),
+		PrivUser:                         strings.TrimSpace(env.text("PG_PRIV_USER")),
+		PrivPassword:                     env.text("PG_PRIV_PASSWORD"),
+		StartupTimeoutSeconds:            env.integer("PG_STARTUP_TIMEOUT_SECONDS"),
+		StartupRetryIntervalMilliseconds: env.integer("PG_STARTUP_RETRY_INTERVAL_MILLISECONDS"),
+	}
+	if cfg.Port < 1 || cfg.Port > 65535 {
+		*env.errs = append(*env.errs, "PG_PORT 必须在 1 到 65535 之间")
+	}
+	if cfg.StartupTimeoutSeconds <= 0 {
+		*env.errs = append(*env.errs, "PG_STARTUP_TIMEOUT_SECONDS 必须大于 0")
+	}
+	if cfg.StartupRetryIntervalMilliseconds <= 0 {
+		*env.errs = append(*env.errs, "PG_STARTUP_RETRY_INTERVAL_MILLISECONDS 必须大于 0")
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.SSLMode), "disable") {
+		*env.errs = append(*env.errs, "PG_SSLMODE 不得为 disable")
+	}
+	return cfg
 }
 
 // RedisConfig 描述 Redis 连接和探测超时。
@@ -138,21 +169,48 @@ type NATSConfig struct {
 	StreamReplicas         int
 }
 
-// ObjectStorageConfig 描述 S3 兼容对象存储连接和桶命名。
+// ObjectStorageConfig adds the backend's file service and bucket lifecycle settings.
 type ObjectStorageConfig struct {
-	Endpoint                      string
-	Secure                        bool
-	Region                        string
-	AccessKey                     string
-	SecretKey                     string
-	BucketCode                    string
-	BucketAttach                  string
-	BucketReport                  string
-	BucketBackup                  string
-	PingTimeoutSeconds            int
+	ObjectStorageClientConfig
 	DownloadGrantTTLSeconds       int
 	StreamGrantTTLSeconds         int
 	CourseCoverStageRetentionDays int
+}
+
+type ObjectStorageClientConfig struct {
+	Endpoint           string
+	Secure             bool
+	Region             string
+	AccessKey          string
+	SecretKey          string
+	BucketCode         string
+	BucketAttach       string
+	BucketReport       string
+	BucketBackup       string
+	PingTimeoutSeconds int
+}
+
+func loadObjectStorageClient(env requiredEnv) ObjectStorageClientConfig {
+	endpoint, secure, err := parseObjectStorageEndpoint(env.text("OBJECT_STORAGE_ENDPOINT"))
+	if err != nil {
+		*env.errs = append(*env.errs, err.Error())
+	}
+	cfg := ObjectStorageClientConfig{
+		Endpoint:           endpoint,
+		Secure:             secure,
+		Region:             env.text("OBJECT_STORAGE_REGION"),
+		AccessKey:          env.text("OBJECT_STORAGE_ACCESS_KEY"),
+		SecretKey:          env.text("OBJECT_STORAGE_SECRET_KEY"),
+		BucketCode:         env.text("OBJECT_STORAGE_BUCKET_CODE"),
+		BucketAttach:       env.text("OBJECT_STORAGE_BUCKET_ATTACHMENT"),
+		BucketReport:       env.text("OBJECT_STORAGE_BUCKET_REPORT"),
+		BucketBackup:       env.text("OBJECT_STORAGE_BUCKET_BACKUP"),
+		PingTimeoutSeconds: env.integer("OBJECT_STORAGE_PING_TIMEOUT_SECONDS"),
+	}
+	if cfg.PingTimeoutSeconds <= 0 {
+		*env.errs = append(*env.errs, "OBJECT_STORAGE_PING_TIMEOUT_SECONDS 必须大于 0")
+	}
+	return cfg
 }
 
 // parseObjectStorageEndpoint 解析唯一的 S3 endpoint 契约，scheme 同时决定客户端是否启用 TLS。
@@ -333,9 +391,6 @@ type AdminConfig struct {
 	AlertNotifyLeaseSeconds           int
 	AlertNotifyMaxAttempts            int
 	StatisticsSnapshotIntervalSeconds int
-	BackupCommandOutputMaxBytes       int64
-	BackupTimeoutSeconds              int
-	BackupShutdownTimeoutSeconds      int
 	AuditExportWorkerBatchSize        int
 	AuditExportWorkerPollMs           int
 }
@@ -481,8 +536,7 @@ type MonitoringConfig struct {
 
 // SnowflakeConfig 描述雪花 ID 节点编号。
 type SnowflakeConfig struct {
-	NodeID     int64
-	CronNodeID int64
+	NodeID int64
 }
 
 // Load 从环境变量装载并校验配置;任何必填项缺失或格式错误都统一返回。
@@ -491,21 +545,8 @@ func Load() (*Config, error) {
 	var errs []string
 
 	// 第一步:统一准备必填/可选读取器,把格式错误收敛到一次启动失败里返回。
-	req := func(key string) string {
-		v := os.Getenv(key)
-		if strings.TrimSpace(v) == "" {
-			errs = append(errs, "缺少必填环境变量: "+key)
-		}
-		return v
-	}
-	reqInt := func(key string) int {
-		v := os.Getenv(key)
-		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("环境变量 %s 需为整数,实际=%q", key, v))
-		}
-		return n
-	}
+	env := requiredEnv{&errs}
+	req, reqInt, reqInt64 := env.text, env.integer, env.int64
 	reqInt32 := func(key string) int32 {
 		v := os.Getenv(key)
 		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 32)
@@ -513,14 +554,6 @@ func Load() (*Config, error) {
 			errs = append(errs, fmt.Sprintf("环境变量 %s 需为 int32,实际=%q", key, v))
 		}
 		return int32(n)
-	}
-	reqInt64 := func(key string) int64 {
-		v := os.Getenv(key)
-		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("环境变量 %s 需为 int64,实际=%q", key, v))
-		}
-		return n
 	}
 	reqFloat64 := func(key string) float64 {
 		v := os.Getenv(key)
@@ -595,21 +628,14 @@ func Load() (*Config, error) {
 		WSReadLimitBytes:               reqInt64("WS_READ_LIMIT_BYTES"),
 	}
 	c.Postgres = PostgresConfig{
-		Host:                             req("PG_HOST"),
-		Port:                             reqInt("PG_PORT"),
-		Database:                         req("PG_DATABASE"),
-		User:                             req("PG_USER"),
-		Password:                         req("PG_PASSWORD"),
-		SSLMode:                          req("PG_SSLMODE"),
-		AppMaxConns:                      reqInt("PG_APP_MAX_CONNS"),
-		AppMinConns:                      reqInt("PG_APP_MIN_CONNS"),
-		PrivMaxConns:                     reqInt("PG_PRIV_MAX_CONNS"),
-		PrivMinConns:                     reqInt("PG_PRIV_MIN_CONNS"),
-		PrivUser:                         strings.TrimSpace(req("PG_PRIV_USER")),
-		PrivPassword:                     req("PG_PRIV_PASSWORD"),
-		StartupTimeoutSeconds:            reqInt("PG_STARTUP_TIMEOUT_SECONDS"),
-		StartupRetryIntervalMilliseconds: reqInt("PG_STARTUP_RETRY_INTERVAL_MILLISECONDS"),
-		GrantTimeoutSeconds:              reqInt("PG_GRANT_TIMEOUT_SECONDS"),
+		PrivilegedPostgresConfig: loadPrivilegedPostgres(env),
+		User:                     req("PG_USER"),
+		Password:                 req("PG_PASSWORD"),
+		AppMaxConns:              reqInt("PG_APP_MAX_CONNS"),
+		AppMinConns:              reqInt("PG_APP_MIN_CONNS"),
+		PrivMaxConns:             reqInt("PG_PRIV_MAX_CONNS"),
+		PrivMinConns:             reqInt("PG_PRIV_MIN_CONNS"),
+		GrantTimeoutSeconds:      reqInt("PG_GRANT_TIMEOUT_SECONDS"),
 	}
 	c.Redis = RedisConfig{
 		Host:               req("REDIS_HOST"),
@@ -640,21 +666,8 @@ func Load() (*Config, error) {
 			errs = append(errs, "NATS_STREAM_SUBJECTS 不得包含空主题")
 		}
 	}
-	objectStorageEndpoint, objectStorageSecure, objectStorageEndpointErr := parseObjectStorageEndpoint(req("OBJECT_STORAGE_ENDPOINT"))
-	if objectStorageEndpointErr != nil {
-		errs = append(errs, objectStorageEndpointErr.Error())
-	}
 	c.ObjectStorage = ObjectStorageConfig{
-		Endpoint:                      objectStorageEndpoint,
-		Secure:                        objectStorageSecure,
-		Region:                        req("OBJECT_STORAGE_REGION"),
-		AccessKey:                     req("OBJECT_STORAGE_ACCESS_KEY"),
-		SecretKey:                     req("OBJECT_STORAGE_SECRET_KEY"),
-		BucketCode:                    req("OBJECT_STORAGE_BUCKET_CODE"),
-		BucketAttach:                  req("OBJECT_STORAGE_BUCKET_ATTACHMENT"),
-		BucketReport:                  req("OBJECT_STORAGE_BUCKET_REPORT"),
-		BucketBackup:                  req("OBJECT_STORAGE_BUCKET_BACKUP"),
-		PingTimeoutSeconds:            reqInt("OBJECT_STORAGE_PING_TIMEOUT_SECONDS"),
+		ObjectStorageClientConfig:     loadObjectStorageClient(env),
 		DownloadGrantTTLSeconds:       reqInt("STORAGE_DOWNLOAD_GRANT_TTL_SECONDS"),
 		StreamGrantTTLSeconds:         reqInt("STORAGE_STREAM_GRANT_TTL_SECONDS"),
 		CourseCoverStageRetentionDays: reqInt("UPLOAD_COURSE_COVER_STAGE_RETENTION_DAYS"),
@@ -817,9 +830,6 @@ func Load() (*Config, error) {
 		AlertNotifyLeaseSeconds:           reqInt("ADMIN_ALERT_NOTIFY_LEASE_SECONDS"),
 		AlertNotifyMaxAttempts:            reqInt("ASYNC_OUTBOX_MAX_ATTEMPTS"),
 		StatisticsSnapshotIntervalSeconds: reqInt("ADMIN_STATISTICS_SNAPSHOT_INTERVAL_SECONDS"),
-		BackupCommandOutputMaxBytes:       reqInt64("ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES"),
-		BackupTimeoutSeconds:              reqInt("ADMIN_BACKUP_TIMEOUT_SECONDS"),
-		BackupShutdownTimeoutSeconds:      reqInt("ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS"),
 		AuditExportWorkerBatchSize:        reqInt("ADMIN_AUDIT_EXPORT_WORKER_BATCH_SIZE"),
 		AuditExportWorkerPollMs:           reqInt("ADMIN_AUDIT_EXPORT_WORKER_POLL_INTERVAL_MS"),
 	}
@@ -905,16 +915,12 @@ func Load() (*Config, error) {
 		AllowedPanelOrigins: getCSV("MONITORING_ALLOWED_PANEL_ORIGINS"),
 	}
 	c.Snowflake = SnowflakeConfig{
-		NodeID:     reqInt64("SNOWFLAKE_NODE_ID"),
-		CronNodeID: reqInt64("CRON_SNOWFLAKE_NODE_ID"),
+		NodeID: reqInt64("SNOWFLAKE_NODE_ID"),
 	}
 
 	// 第三步:集中执行跨字段约束和安全边界校验,避免运行时才暴露配置问题。
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		errs = append(errs, "HTTP_PORT 必须在 1 到 65535 之间")
-	}
-	if c.Postgres.Port < 1 || c.Postgres.Port > 65535 {
-		errs = append(errs, "POSTGRES_PORT 必须在 1 到 65535 之间")
 	}
 	if len(c.Monitoring.AllowedPanelOrigins) == 0 {
 		errs = append(errs, "MONITORING_ALLOWED_PANEL_ORIGINS 至少配置一个 HTTPS origin")
@@ -1026,15 +1032,6 @@ func Load() (*Config, error) {
 	if c.Postgres.GrantTimeoutSeconds <= 0 {
 		errs = append(errs, "PG_GRANT_TIMEOUT_SECONDS 必须大于 0")
 	}
-	if c.Postgres.StartupTimeoutSeconds <= 0 {
-		errs = append(errs, "PG_STARTUP_TIMEOUT_SECONDS 必须大于 0")
-	}
-	if c.Postgres.StartupRetryIntervalMilliseconds <= 0 {
-		errs = append(errs, "PG_STARTUP_RETRY_INTERVAL_MILLISECONDS 必须大于 0")
-	}
-	if strings.EqualFold(strings.TrimSpace(c.Postgres.SSLMode), "disable") {
-		errs = append(errs, "PG_SSLMODE 不得为 disable")
-	}
 	if c.NATS.ReconnectWaitSeconds <= 0 {
 		errs = append(errs, "NATS_RECONNECT_WAIT_SECONDS 必须大于 0")
 	}
@@ -1058,9 +1055,6 @@ func Load() (*Config, error) {
 	}
 	if c.NATS.StreamReplicas < 1 || c.NATS.StreamReplicas > 5 {
 		errs = append(errs, "NATS_STREAM_REPLICAS 必须在 1 到 5 之间")
-	}
-	if c.ObjectStorage.PingTimeoutSeconds <= 0 {
-		errs = append(errs, "OBJECT_STORAGE_PING_TIMEOUT_SECONDS 必须大于 0")
 	}
 	if c.ObjectStorage.DownloadGrantTTLSeconds <= 0 {
 		errs = append(errs, "STORAGE_DOWNLOAD_GRANT_TTL_SECONDS 必须大于 0")
@@ -1338,12 +1332,6 @@ func Load() (*Config, error) {
 	if c.Admin.StatisticsSnapshotIntervalSeconds <= 0 {
 		errs = append(errs, "ADMIN_STATISTICS_SNAPSHOT_INTERVAL_SECONDS 必须大于 0")
 	}
-	if c.Admin.BackupCommandOutputMaxBytes <= 0 {
-		errs = append(errs, "ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES 必须大于 0")
-	}
-	if c.Admin.BackupShutdownTimeoutSeconds < 3 || c.Admin.BackupTimeoutSeconds <= c.Admin.BackupShutdownTimeoutSeconds || c.Admin.BackupTimeoutSeconds > math.MaxInt32 {
-		errs = append(errs, "ADMIN_BACKUP_TIMEOUT_SECONDS 必须大于 ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS 且不超过 2147483647，收尾预算必须至少为 3 秒")
-	}
 	if c.Admin.AuditExportWorkerBatchSize <= 0 {
 		errs = append(errs, "ADMIN_AUDIT_EXPORT_WORKER_BATCH_SIZE 必须大于 0")
 	}
@@ -1352,9 +1340,6 @@ func Load() (*Config, error) {
 	}
 	if c.Snowflake.NodeID < 0 || c.Snowflake.NodeID > 1023 {
 		errs = append(errs, "SNOWFLAKE_NODE_ID 必须在 0 到 1023 之间,且同一部署内每个后端副本必须唯一")
-	}
-	if c.Snowflake.CronNodeID < 0 || c.Snowflake.CronNodeID > 1023 {
-		errs = append(errs, "CRON_SNOWFLAKE_NODE_ID 必须在 0 到 1023 之间,且不得与后端服务副本节点号冲突")
 	}
 	if c.Sandbox.ResourceUsageTimeoutSeconds <= 0 || int64(c.Sandbox.ResourceUsageTimeoutSeconds) > math.MaxInt32 {
 		errs = append(errs, "SANDBOX_RESOURCE_USAGE_TIMEOUT_SECONDS 必须在 1 到 2147483647 之间")

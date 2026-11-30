@@ -167,10 +167,10 @@ func newInfrastructure(ctx context.Context, cfg *config.Config) (_ *infrastructu
 	if infra.bus, err = eventbus.New(cfg.NATS); err != nil {
 		return nil, err
 	}
-	if infra.storage, err = storage.New(ctx, cfg.ObjectStorage); err != nil {
+	if infra.storage, err = storage.New(ctx, cfg.ObjectStorage.ObjectStorageClientConfig); err != nil {
 		return nil, err
 	}
-	if err := infra.storage.EnsureBuckets(ctx); err != nil {
+	if err := infra.storage.EnsureBuckets(ctx, cfg.ObjectStorage.CourseCoverStageRetentionDays); err != nil {
 		return nil, err
 	}
 	if infra.files, err = storage.NewServiceFromConfig(cfg.Auth, cfg.ObjectStorage, cfg.Upload); err != nil {

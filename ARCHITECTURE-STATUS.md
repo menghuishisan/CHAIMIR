@@ -810,4 +810,11 @@
 
 - 基线 `1cfd75c5`：`service/cron` 通过共用镜像源解析器消费正式 `infra/postgres`，但又删除了基座已经移除的 `gosu`。删除子镜像重复清理；复用基座的客户端，并在最终非 root 身份下用 `pg_dump --version` 作为构建门禁。不切换客户端、不改 CronJob 的身份、命令或备份产物。
 - PASS：服务镜像选择及缺失依赖拒绝回归、79 个 manifest 校验（18 个待晋升）、11 项工程审计和差异检查。复核 Dockerfile 顺序及 `cmd/cron` 的实际 `pg_dump` 调用；独立代理复审未运行。
-- NOT_RUN：正式锁仍缺 `infra/postgres`，没有启动 BuildKit，也未在成品内执行 `pg_dump` 或验证真实备份。续查：Cron 仍使用全量服务配置及 `envFrom`，按配置、数据库连接、对象存储和发布真实依赖核对可收窄的范围。
+- NOT_RUN：正式锁仍缺 `infra/postgres`，没有启动 BuildKit，也未在成品内执行 `pg_dump` 或验证真实备份。
+
+## Cron 启动配置与连接所有权
+
+- 基线 `fa08f5dc`：备份 Pod 全量注入后端配置与密钥；`cmd/cron` 启动两个连接池，应用池只用于就绪探测。确认 `BackupRecorder.RecordResult` 经 M9 `PlatformTx` 和 `SET LOCAL ROLE` 写入，`pg_dump` 另用特权连接。Cron 改用专属配置和单连接维护池；迁移就绪复用同一维护池构造，服务及种子保留双池。PostgreSQL、对象存储和日志共享字段解析，移除服务对备份独占字段的启动校验。对象存储客户端不再持有桶生命周期参数；三个有初始化职责的入口改在 `EnsureBuckets` 调用时显式提供，Cron 不触碰桶策略。
+- 部署逐键引用 19 项 ConfigMap 配置和四项 Secret，不新增发布密钥或 Kubernetes 权限。不改备份格式、执行和收尾时限、M9 所有权或取消后的写入顺序。
+- PASS：现有 CI 回归在旧清单上明确拒绝 `envFrom`；修正后四个 overlay 的精确引用、实际来源、令牌和预算同时通过，修改预算的传播仍通过。用这四组渲染配置和虚拟密钥执行 44 次本地二进制探针，验证可加载最小环境，以及缺失或非法值在联网前被拒绝。后端全套测试、受影响包 vet、全套构建、Cron Linux/amd64 交叉编译、11 项工程审计及差异检查通过。
+- 复核：反查 M9 写入、迁移就绪探测、服务及种子桶初始化、ExternalSecret 来源和四个 overlay；未运行独立代理复审。NOT_RUN：PostgreSQL 实际连接及角色切换、对象桶复制、镜像内 `pg_dump`、Docker、Job 和浏览器。备份真实组合归当前任务池 2、4；子进程环境是否可与对象存储凭据进一步分离，须核对 `pg_dump` 的正式 TLS 与客户端环境需求。

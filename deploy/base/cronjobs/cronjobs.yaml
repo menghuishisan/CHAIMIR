@@ -49,11 +49,53 @@ spec:
             - name: backup
               image: chaimir/cron:placeholder
               args: ["--task=backup"]
-              envFrom:
-                - configMapRef:
-                    name: chaimir-config
-                - secretRef:
-                    name: chaimir-secret
+              env:
+                - name: PG_HOST
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_HOST}}
+                - name: PG_PORT
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_PORT}}
+                - name: PG_DATABASE
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_DATABASE}}
+                - name: PG_SSLMODE
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_SSLMODE}}
+                - name: PG_STARTUP_TIMEOUT_SECONDS
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_STARTUP_TIMEOUT_SECONDS}}
+                - name: PG_STARTUP_RETRY_INTERVAL_MILLISECONDS
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_STARTUP_RETRY_INTERVAL_MILLISECONDS}}
+                - name: PG_PRIV_USER
+                  valueFrom: {secretKeyRef: {name: chaimir-secret, key: PG_PRIV_USER}}
+                - name: PG_PRIV_PASSWORD
+                  valueFrom: {secretKeyRef: {name: chaimir-secret, key: PG_PRIV_PASSWORD}}
+                - name: OBJECT_STORAGE_ENDPOINT
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_ENDPOINT}}
+                - name: OBJECT_STORAGE_REGION
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_REGION}}
+                - name: OBJECT_STORAGE_BUCKET_CODE
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_BUCKET_CODE}}
+                - name: OBJECT_STORAGE_BUCKET_ATTACHMENT
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_BUCKET_ATTACHMENT}}
+                - name: OBJECT_STORAGE_BUCKET_REPORT
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_BUCKET_REPORT}}
+                - name: OBJECT_STORAGE_BUCKET_BACKUP
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_BUCKET_BACKUP}}
+                - name: OBJECT_STORAGE_PING_TIMEOUT_SECONDS
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_PING_TIMEOUT_SECONDS}}
+                - name: OBJECT_STORAGE_ACCESS_KEY
+                  valueFrom: {secretKeyRef: {name: chaimir-secret, key: OBJECT_STORAGE_ACCESS_KEY}}
+                - name: OBJECT_STORAGE_SECRET_KEY
+                  valueFrom: {secretKeyRef: {name: chaimir-secret, key: OBJECT_STORAGE_SECRET_KEY}}
+                - name: LOG_LEVEL
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: LOG_LEVEL}}
+                - name: LOG_FORMAT
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: LOG_FORMAT}}
+                - name: CRON_SNOWFLAKE_NODE_ID
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: CRON_SNOWFLAKE_NODE_ID}}
+                - name: ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES}}
+                - name: ADMIN_BACKUP_TIMEOUT_SECONDS
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: ADMIN_BACKUP_TIMEOUT_SECONDS}}
+                - name: ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS
+                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS}}
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

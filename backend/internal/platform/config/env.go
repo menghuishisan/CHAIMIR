@@ -4,8 +4,37 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
+
+type requiredEnv struct{ errs *[]string }
+
+func (e requiredEnv) text(key string) string {
+	v := os.Getenv(key)
+	if strings.TrimSpace(v) == "" {
+		*e.errs = append(*e.errs, "缺少必填环境变量: "+key)
+	}
+	return v
+}
+
+func (e requiredEnv) integer(key string) int {
+	v := os.Getenv(key)
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		*e.errs = append(*e.errs, fmt.Sprintf("环境变量 %s 需为整数,实际=%q", key, v))
+	}
+	return n
+}
+
+func (e requiredEnv) int64(key string) int64 {
+	v := os.Getenv(key)
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		*e.errs = append(*e.errs, fmt.Sprintf("环境变量 %s 需为 int64,实际=%q", key, v))
+	}
+	return n
+}
 
 // getCSV 读取逗号分隔配置并清理空白项。
 func getCSV(key string) []string {

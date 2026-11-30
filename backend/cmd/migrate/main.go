@@ -157,7 +157,7 @@ func closeSQLDatabase(sqlDB *sql.DB, message string, resultErr *error) {
 
 // runMigrations 等待 PostgreSQL 就绪后使用 golang-migrate 执行嵌入的版本化 SQL。
 func runMigrations(ctx context.Context, pg config.PostgresConfig) (resultErr error) {
-	if err := db.WaitForPostgres(ctx, pg, pg.PrivUser, pg.PrivPassword); err != nil {
+	if err := db.WaitForPostgres(ctx, pg.PrivilegedPostgresConfig); err != nil {
 		return fmt.Errorf("等待迁移数据库就绪失败: %w", err)
 	}
 	source, err := iofs.New(migrations.FS, ".")
@@ -282,11 +282,11 @@ func seed(ctx context.Context, cfg *config.Config) (resultErr error) {
 		return err
 	}
 	defer database.Close()
-	objectStore, err := storage.New(ctx, cfg.ObjectStorage)
+	objectStore, err := storage.New(ctx, cfg.ObjectStorage.ObjectStorageClientConfig)
 	if err != nil {
 		return err
 	}
-	if err := objectStore.EnsureBuckets(ctx); err != nil {
+	if err := objectStore.EnsureBuckets(ctx, cfg.ObjectStorage.CourseCoverStageRetentionDays); err != nil {
 		return err
 	}
 	ids, err := snowflake.NewNode(cfg.Snowflake.NodeID)
