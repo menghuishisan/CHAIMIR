@@ -41,32 +41,6 @@ if ($AttestationEnvPaths.Count -eq 0) {
     ) | Where-Object { Test-Path -LiteralPath $_ }
 }
 
-function Read-PromotionDocument {
-    param([string]$Path)
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
-    $hasUTF8BOM = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
-    $offset = if ($hasUTF8BOM) { 3 } else { 0 }
-    $encoding = [System.Text.UTF8Encoding]::new($hasUTF8BOM, $true)
-    $text = $encoding.GetString($bytes, $offset, $bytes.Length - $offset)
-    $newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
-    $lines = [System.Collections.Generic.List[string]]::new()
-    $reader = [System.IO.StringReader]::new($text)
-    try {
-        while ($null -ne ($line = $reader.ReadLine())) {
-            $lines.Add($line)
-        }
-    } finally {
-        $reader.Dispose()
-    }
-    return [pscustomobject]@{
-        Path = $Path
-        Encoding = $encoding
-        Newline = $newline
-        HasTrailingNewline = $text.EndsWith("`n")
-        Lines = $lines
-    }
-}
-
 # Get-KustomizeLogicalImage 将部署占位名映射到镜像治理目录的逻辑名。
 function Get-KustomizeLogicalImage {
     param([string]$Name)
@@ -345,7 +319,7 @@ foreach ($path in ($KustomizePaths + $EnvPaths + $AttestationEnvPaths)) {
         throw "投影目标不能与正式摘要锁相同: $path"
     }
     if (-not $documents.ContainsKey($path)) {
-        $documents.Add($path, (Read-PromotionDocument -Path $path))
+        $documents.Add($path, (Read-ChaimirProjectionDocument -Path $path))
     }
 }
 foreach ($kustomizePath in $KustomizePaths) {
@@ -360,11 +334,7 @@ foreach ($envPath in $AttestationEnvPaths) {
 
 Write-ChaimirDigestLock -Path $lockPath -Items $merged
 foreach ($document in $documents.Values) {
-    $contents = [string]::Join($document.Newline, $document.Lines)
-    if ($document.HasTrailingNewline) {
-        $contents += $document.Newline
-    }
-    [System.IO.File]::WriteAllText($document.Path, $contents, $document.Encoding)
+    Write-ChaimirProjectionDocument -Document $document
 }
 
 Write-Host "Promoted $($fragments.Count) verified image digests; authoritative lock contains $($merged.Count) entries."

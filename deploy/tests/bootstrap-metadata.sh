@@ -397,6 +397,10 @@ function Invoke-ChaimirProcess {
         $contents = [IO.File]::ReadAllText($lock).Replace(('service/frontend sha256:' + ('a' * 64)), ('service/frontend sha256:' + ('b' * 64)))
         [IO.File]::WriteAllText($lock, $contents)
     }
+    if ($verifyingFrontend -and $env:DRIFT_ENV -eq '1') {
+        $target = Join-Path $PWD.Path 'backend/.env'
+        [IO.File]::Move($target, "$target.moved")
+    }
     $failed = ($env:FAIL_VERIFY -eq '1' -and $verifyingFrontend)
     return @{Code = [int]$failed; Text = ''}
 }
@@ -423,11 +427,12 @@ function Invoke-ChaimirProcess {
                    '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -ToolMaxAttempts 1 -ToolTimeoutSeconds 17')
         delivery = repo / 'proof/delivery/fragments'
 
-        def attest(fail=False, invocation=command, drift=False):
+        def attest(fail=False, invocation=command, drift=False, env_drift=False):
             return subprocess.run([powershell, '-NoProfile', '-Command', invocation], cwd=repo, capture_output=True,
                                   env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log), 'EXPECTED_CONFIG': str(config),
                                                     'FAIL_VERIFY': '1' if fail else '0',
-                                                    'DRIFT_LOCK': '1' if drift else '0'})
+                                                    'DRIFT_LOCK': '1' if drift else '0',
+                                                    'DRIFT_ENV': '1' if env_drift else '0'})
 
         candidates.write_bytes(expected['service_backend.lock'])
         result = attest()
@@ -506,12 +511,28 @@ function Invoke-ChaimirProcess {
         assert result.returncode != 0 and f'service/frontend {upstream_digest}'.encode('ascii') in formal_lock.read_bytes(), result
         assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, old_proofs)
         formal_lock.write_bytes(b''.join(expected.values()))
+        config_bytes = config.read_bytes()
+        result = attest(env_drift=True, invocation=f'{base} -RefreshEnv')
+        assert result.returncode != 0 and not backend.exists(), result
+        assert config.read_bytes() == config_bytes, 'refresh rewrote deploy config after the backend target disappeared'
+        backend.with_name('.env.moved').rename(backend)
+
+        backend.write_text(old_proofs * 2, encoding='ascii')
+        backend_bytes = backend.read_bytes()
+        result = attest(invocation=f'{base} -RefreshEnv')
+        assert result.returncode != 0 and b'PLATFORM_IMAGE_ATTESTATIONS_JSON' in result.stderr, result
+        assert (config.read_bytes(), backend.read_bytes()) == (config_bytes, backend_bytes)
+
+        backend_header = '# preuve v\u00e9rifi\u00e9e\r\nIMAGE_REGISTRY=' + registry
+        backend.write_bytes(backend_header.encode('utf-8'))
         result = attest(invocation=f'{base} -RefreshEnv')
         assert result.returncode == 0 and b'digest_fragments_dir=' not in result.stdout, result
         proofs = [{"image_url": f'{registry}/{name}@{digest}', "digest": digest,
                    "cosign_verified": True, "trivy_status": "passed"} for name in names]
+        backend_after = backend.read_bytes()
+        assert backend_after.startswith((backend_header + '\r\n').encode('utf-8')) and not backend_after.endswith(b'\n')
         for env_file in (config, backend):
-            entries = [line.split('=', 1)[1] for line in env_file.read_text(encoding='ascii').splitlines()
+            entries = [line.split('=', 1)[1] for line in env_file.read_text(encoding='utf-8').splitlines()
                        if line.startswith('PLATFORM_IMAGE_ATTESTATIONS_JSON=')]
             assert len(entries) == 1 and json.loads(entries[0]) == proofs, entries
     print('PASS local attestation publishes only a new, complete verified fragment directory')

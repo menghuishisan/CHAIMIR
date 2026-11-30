@@ -62,8 +62,8 @@ if ($RefreshEnv) {
     foreach ($envPath in @($DeployEnvPath, $BackendEnvPath)) {
         if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) { throw "缺少 env 文件: $envPath" }
     }
-    $DeployEnvPath = (Resolve-Path -LiteralPath $DeployEnvPath).Path
-    $BackendEnvPath = (Resolve-Path -LiteralPath $BackendEnvPath).Path
+    $DeployEnvPath = (Resolve-Path -LiteralPath $DeployEnvPath).ProviderPath
+    $BackendEnvPath = (Resolve-Path -LiteralPath $BackendEnvPath).ProviderPath
 }
 if ([string]::IsNullOrWhiteSpace($EvidenceDir)) {
     $EvidenceDir = Join-Path $RepoRoot ".tmp\backend-functional-test\evidence"
@@ -92,32 +92,27 @@ if ($deliverFragments) {
     }
 }
 
-# Set-EnvValue 原地更新 env 文件中的单个键;缺失时追加到文件尾部。
-function Set-EnvValue {
+function Update-EnvProof {
     param(
-        [string]$Path,
-        [string]$Key,
-        [string]$Value
+        $Document,
+        [string]$Json
     )
-    if (-not (Test-Path -LiteralPath $Path)) {
-        throw "缺少 env 文件: $Path"
-    }
-    $lines = [System.Collections.Generic.List[string]]::new()
-    foreach ($line in Get-Content -LiteralPath $Path) {
-        $lines.Add($line)
-    }
-    $updated = $false
+    $key = 'PLATFORM_IMAGE_ATTESTATIONS_JSON'
+    $lines = $Document.Lines
+    $index = -1
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -match "^\s*$([regex]::Escape($Key))\s*=") {
-            $lines[$i] = "$Key=$Value"
-            $updated = $true
-            break
+        if ($lines[$i] -match "^\s*$key\s*=") {
+            if ($index -ge 0) {
+                throw "$($Document.Path) 中 $key 重复"
+            }
+            $index = $i
         }
     }
-    if (-not $updated) {
-        $lines.Add("$Key=$Value")
+    if ($index -lt 0) {
+        $lines.Add("$key=$Json")
+    } else {
+        $lines[$index] = "$key=$Json"
     }
-    Write-TextFile -Path $Path -Lines $lines
 }
 
 # Write-TextFile 统一写无 BOM UTF-8,避免 env/JSON 被 PowerShell 5 写入 BOM。
@@ -419,13 +414,19 @@ if ($blockedItems.Count -eq 0) {
         throw "已选镜像的准入证明数量不完整: expected=$($items.Count), actual=$($attestations.Count)"
     }
     if ($RefreshEnv) {
+        $documents = foreach ($path in (@($DeployEnvPath, $BackendEnvPath) | Select-Object -Unique)) {
+            $document = Read-ChaimirProjectionDocument -Path $path
+            Update-EnvProof -Document $document -Json $json
+            $document
+        }
         # 验签可能耗时较长；不得用旧快照覆盖当前正式锁的准入证明。
         $current = Read-ChaimirDigestLock -Path $DigestLock -Required
         if ($current.Count -ne $items.Count -or ($items | Where-Object { $current[$_.Image] -cne $_.Digest })) {
             throw "正式 digest lock 在重证期间发生变化；未回写环境"
         }
-        Set-EnvValue -Path $DeployEnvPath -Key "PLATFORM_IMAGE_ATTESTATIONS_JSON" -Value $json
-        Set-EnvValue -Path $BackendEnvPath -Key "PLATFORM_IMAGE_ATTESTATIONS_JSON" -Value $json
+        foreach ($document in $documents) {
+            Write-ChaimirProjectionDocument -Document $document
+        }
         $summary += @("deploy_env=$DeployEnvPath", "backend_env=$BackendEnvPath")
     }
 }

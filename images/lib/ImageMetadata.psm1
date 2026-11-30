@@ -200,6 +200,42 @@ function Get-ChaimirImageCatalog {
     return $catalog
 }
 
+# 先在内存完成投影，写回时保留 UTF-8 BOM、换行和末尾换行约定。
+function Read-ChaimirProjectionDocument {
+    param([string]$Path)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $hasUTF8BOM = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+    $offset = if ($hasUTF8BOM) { 3 } else { 0 }
+    $encoding = [System.Text.UTF8Encoding]::new($hasUTF8BOM, $true)
+    $text = $encoding.GetString($bytes, $offset, $bytes.Length - $offset)
+    $newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $reader = [System.IO.StringReader]::new($text)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            $lines.Add($line)
+        }
+    } finally {
+        $reader.Dispose()
+    }
+    return [pscustomobject]@{
+        Path = $Path
+        Encoding = $encoding
+        Newline = $newline
+        HasTrailingNewline = $text.EndsWith("`n")
+        Lines = $lines
+    }
+}
+
+function Write-ChaimirProjectionDocument {
+    param($Document)
+    $contents = [string]::Join($Document.Newline, $Document.Lines)
+    if ($Document.HasTrailingNewline) {
+        $contents += $Document.Newline
+    }
+    [System.IO.File]::WriteAllText($Document.Path, $contents, $Document.Encoding)
+}
+
 # Read-ChaimirEnvFile 严格读取项目 KEY=VALUE 配置,拒绝非法行、重复键和必填空值。
 function Read-ChaimirEnvFile {
     param(
@@ -615,4 +651,4 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock
