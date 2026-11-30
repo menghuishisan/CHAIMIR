@@ -51,14 +51,28 @@ case "${0##*/} ${1-} ${2-}" in
     while [[ -d "$TEST_ROOT" && ! -f "$TEST_ROOT/$name.exit" ]]; do "$REAL_SLEEP" 0.05; done
     [[ -d "$TEST_ROOT" ]] && exit "$(< "$TEST_ROOT/$name.exit")"
     ;;
-  'peer channel create')
-    echo create >> "$TEST_ROOT/calls"
+  'peer channel fetch')
+    [[ $3 == 0 && -f "$state/orderer-channel" ]]
     [[ $* == *'--tls --cafile '* && $* == *'--clientauth --certfile '* ]]
-    printf 'block\n' > "$state/channel.block"
+    echo fetch >> "$TEST_ROOT/calls"
+    printf 'block\n' > "$4"
+    ;;
+  'peer channel create')
+    [[ $* == *'--tls --cafile '* && $* == *'--clientauth --certfile '* ]]
+    while [[ $1 != --outputBlock ]]; do shift; done
+    echo create >> "$TEST_ROOT/calls"
+    [[ ! -e "$state/orderer-channel" ]]
+    touch "$state/orderer-channel"
+    if [[ ${INTERRUPT_CREATE:-0} == 1 ]]; then
+      printf 'partial\n' > "$2"
+      exit 37
+    fi
+    printf 'block\n' > "$2"
     ;;
   'peer channel join')
     echo join >> "$TEST_ROOT/calls"
     [[ ${FAIL_JOIN:-0} == 0 ]]
+    [[ $3 == -b && $(< "$4") == block ]]
     touch "$state/joined"
     ;;
   'peer channel getinfo')
@@ -153,10 +167,28 @@ for name in orderer peer; do
   expect_exit 37
 done
 
+rm -- "$root/state/joined" "$root/state/orderer-channel"
+rm -f -- "$root/state/channel.block"
+INTERRUPT_CREATE=1 run
+await "$root/readable"
+[[ $(< "$root/calls") == $'create\nfetch\njoin' ]]
+kill -TERM "$pid"
+expect_exit 143
+
+# A killed container can leave a partial file while the orderer retains its ledger.
+rm -- "$root/state/joined"
+printf 'partial\n' > "$root/state/channel.block"
+run
+await "$root/readable"
+[[ $(< "$root/calls") == $'fetch\njoin' ]]
+kill -TERM "$pid"
+expect_exit 143
+[[ ! -e "$root/state/channel.block" ]]
+
 rm -- "$root/state/joined"
 FAIL_JOIN=1 run
 expect_exit 1
-[[ -s "$root/state/channel.block" && ! -e "$root/readable" ]]
+[[ ! -e "$root/state/channel.block" && ! -e "$root/readable" ]]
 grep -Fq 'cannot read channel chaimir' "$root/output"
 
 STALL_GETINFO=1 run

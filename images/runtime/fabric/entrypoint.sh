@@ -10,7 +10,8 @@ ROOT=/runtime-state/fabric
 CRYPTO_ROOT=${ROOT}/crypto
 CONFIG_ROOT=${ROOT}/config
 LEDGER_ROOT=${ROOT}/ledger
-CHANNEL_CREATE_LOG=${ROOT}/channel-create.log
+CHANNEL_BLOCK=${ROOT}/channel.block
+CHANNEL_ORDERER_LOG=${ROOT}/channel-orderer.log
 CHANNEL_JOIN_LOG=${ROOT}/channel-join.log
 SECURITY_PROFILE=${ROOT}/security-profile
 : "${CHAIMIR_FABRIC_CHANNEL:?CHAIMIR_FABRIC_CHANNEL is required}"
@@ -248,6 +249,7 @@ cleanup_processes() {
     [[ -z "${pid}" ]] || kill -TERM "${pid}" 2>/dev/null || true
   done
   wait || true
+  rm -f -- "${CHANNEL_BLOCK}"
 }
 trap cleanup_processes EXIT
 # Defer exit until any newly started child has been recorded in $!.
@@ -294,21 +296,27 @@ channel_command() {
 }
 
 prepare_channel() {
-  local attempt block="${ROOT}/channel.block"
+  local attempt
+  local -a orderer_args=(
+    -o 127.0.0.1:7050 -c "${CHANNEL_NAME}" --tls --cafile "${ORDERER_TLS_ROOT_CA}"
+    --clientauth --certfile "${ORDERER_TLS_CLIENT_CERT}" --keyfile "${ORDERER_TLS_CLIENT_KEY}"
+    --ordererTLSHostnameOverride orderer
+  )
   for ((attempt = 1; attempt <= 30; attempt++)); do
     if channel_command "${CHANNEL_JOIN_LOG}" getinfo -c "${CHANNEL_NAME}"; then
       return
     fi
-    if [[ ! -s "${block}" ]]; then
-      channel_command "${CHANNEL_CREATE_LOG}" create -o 127.0.0.1:7050 -c "${CHANNEL_NAME}" -f "${ROOT}/channel.tx" --outputBlock "${block}" --tls --cafile "${ORDERER_TLS_ROOT_CA}" --clientauth --certfile "${ORDERER_TLS_CLIENT_CERT}" --keyfile "${ORDERER_TLS_CLIENT_KEY}" --ordererTLSHostnameOverride orderer || true
-    fi
-    if [[ -s "${block}" ]] && channel_command "${CHANNEL_JOIN_LOG}" join -b "${block}" &&
+    # A failed or interrupted command can leave a partial file after the orderer has committed.
+    rm -f -- "${CHANNEL_BLOCK}"
+    if { channel_command "${CHANNEL_ORDERER_LOG}" fetch 0 "${CHANNEL_BLOCK}" "${orderer_args[@]}" ||
+      channel_command "${CHANNEL_ORDERER_LOG}" create -f "${ROOT}/channel.tx" --outputBlock "${CHANNEL_BLOCK}" "${orderer_args[@]}"; } &&
+      [[ -s "${CHANNEL_BLOCK}" ]] && channel_command "${CHANNEL_JOIN_LOG}" join -b "${CHANNEL_BLOCK}" &&
       channel_command "${CHANNEL_JOIN_LOG}" getinfo -c "${CHANNEL_NAME}"; then
       return
     fi
     sleep 1
   done
-  echo "Fabric peer cannot read channel ${CHANNEL_NAME}; see ${CHANNEL_CREATE_LOG} and ${CHANNEL_JOIN_LOG}" >&2
+  echo "Fabric peer cannot read channel ${CHANNEL_NAME}; see ${CHANNEL_ORDERER_LOG} and ${CHANNEL_JOIN_LOG}" >&2
   exit 1
 }
 
@@ -318,6 +326,7 @@ check_stop
 peer node start >"${ROOT}/peer.log" 2>&1 &
 peer_pid=$!
 prepare_channel
+rm -f -- "${CHANNEL_BLOCK}"
 
 # wait -n can skip a child that finished before the wait and block on the survivor.
 while true; do
