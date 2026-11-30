@@ -27,6 +27,7 @@ capabilities:
   - platform-service
   - cron-runner
   - database-backup
+  - object-storage-backup
 ports: []
 security:
   run_as_non_root: true

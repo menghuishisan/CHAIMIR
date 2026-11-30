@@ -35,4 +35,48 @@ dry_run policy-controller-up
 grep -Fq '" apply base/admission/image-signature-policy.yaml' "$tmp/render"
 dry_run existing-workloads-wait
 grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
+# Parse actual rendered objects; Python/PyYAML is shared with release checks.
+python - <<'PY'
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import yaml
+
+root = Path.cwd().parent
+names = ('acceptance', 'staging', 'prod-saas', 'prod-school')
+def backup_budget(base, overlay):
+    result = subprocess.run(['kubectl', 'kustomize', str(base / 'deploy/overlays' / overlay)], capture_output=True, check=True)
+    objects = [obj for obj in yaml.safe_load_all(result.stdout) if obj]
+    config = next(obj['data'] for obj in objects if obj['kind'] == 'ConfigMap' and obj['metadata'].get('namespace') == 'chaimir-system' and obj['metadata']['name'].startswith('chaimir-config-'))
+    job = next(obj for obj in objects if obj['kind'] == 'CronJob' and obj['metadata']['name'] == 'chaimir-daily-backup')['spec']['jobTemplate']['spec']
+    pod = job['template']['spec']
+    total, shutdown = int(config['ADMIN_BACKUP_TIMEOUT_SECONDS']), int(config['ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS'])
+    assert 3 <= shutdown < total <= 2147483647, overlay + ': invalid backup budget'
+    assert type(job['activeDeadlineSeconds']) is int and job['activeDeadlineSeconds'] == total, overlay + ': Job budget drift'
+    assert type(pod['terminationGracePeriodSeconds']) is int and pod['terminationGracePeriodSeconds'] == shutdown, overlay + ': shutdown budget drift'
+    assert pod['automountServiceAccountToken'] is False, overlay + ': backup token exposed'
+    backup = next(container for container in pod['containers'] if container['name'] == 'backup')
+    assert backup['args'] == ['--task=backup'], overlay + ': backup entry changed'
+    return total, shutdown
+
+for name in names:
+    backup_budget(root, name)
+with tempfile.TemporaryDirectory(prefix='chaimir-backup-render-') as directory:
+    copy = Path(directory)
+    tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', 'deploy'], cwd=root).decode('utf-8').split('\0')
+    for relative in filter(None, tracked):
+        source = root / relative
+        if source.is_file():
+            target = copy / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+    env = copy / 'deploy/config/chaimir.env'
+    values = {'ADMIN_BACKUP_TIMEOUT_SECONDS': '71', 'ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS': '9'}
+    lines = env.read_text(encoding='utf-8').splitlines()
+    env.write_text('\n'.join(key + '=' + values[key] if (key := line.partition('=')[0]) in values else line for line in lines) + '\n', encoding='utf-8')
+    for name in names:
+        assert backup_budget(copy, name) == (71, 9), name + ': changed budget not propagated'
+print('PASS backup budgets, Job grace, token boundary and changed-env propagation across four overlays')
+PY
 echo 'Bootstrap metadata: valid, conflicting, absent and unrelated inputs passed'

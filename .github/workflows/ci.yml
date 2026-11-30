@@ -57,7 +57,10 @@ jobs:
           python -m pip install --disable-pip-version-check PyYAML==6.0.3
           bash deploy/tests/release.sh
           python deploy/tests/secret-source.py
-      - run: bash deploy/tests/bootstrap-metadata.sh
+      - name: Validate bootstrap metadata and backup runtime budgets
+        run: |
+          source "$RUNNER_TEMP/release-test/bin/activate"
+          bash deploy/tests/bootstrap-metadata.sh
       - name: Run initialization against isolated empty databases
         run: |
           go -C backend build -o "$RUNNER_TEMP/migrate" ./cmd/migrate

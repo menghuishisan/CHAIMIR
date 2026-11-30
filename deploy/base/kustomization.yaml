@@ -28,7 +28,7 @@ resources:
 components:
   - ../config
 
-# 就绪预算复用后端环境变量源，所有 overlay 由本层生成同一探针策略。
+# 探针和备份预算复用环境变量源，所有 overlay 由本层生成对应运行策略。
 replacements:
   - source:
       kind: ConfigMap
@@ -63,6 +63,29 @@ replacements:
           name: chaimir-backend
         fieldPaths:
           - spec.template.spec.containers.[name=server].readinessProbe.failureThreshold
+
+  - source:
+      kind: ConfigMap
+      name: chaimir-config
+      namespace: chaimir-system
+      fieldPath: data.ADMIN_BACKUP_TIMEOUT_SECONDS
+    targets:
+      - select:
+          kind: CronJob
+          name: chaimir-daily-backup
+        fieldPaths:
+          - spec.jobTemplate.spec.activeDeadlineSeconds
+  - source:
+      kind: ConfigMap
+      name: chaimir-config
+      namespace: chaimir-system
+      fieldPath: data.ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS
+    targets:
+      - select:
+          kind: CronJob
+          name: chaimir-daily-backup
+        fieldPaths:
+          - spec.jobTemplate.spec.template.spec.terminationGracePeriodSeconds
 
 # 密钥真实值(Secret chaimir-secret / chaimir-data-secret)不放 base:
 #   所有形态统一由 ExternalSecret 从环境 SecretStore 同步,provider 由基础设施配置。

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"chaimir/internal/modules/admin"
 	"chaimir/internal/platform/config"
@@ -79,6 +80,8 @@ func run() error {
 		return err
 	}
 	logging.Setup(cfg.Server.Logging)
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.Admin.BackupTimeoutSeconds-cfg.Admin.BackupShutdownTimeoutSeconds)*time.Second)
+	defer cancel()
 	database, err := db.New(ctx, cfg.Postgres)
 	if err != nil {
 		return err
@@ -104,8 +107,15 @@ func runBackup(ctx context.Context, cfg *config.Config, ids snowflake.Generator,
 	result := admin.BackupRecordCreate{Type: admin.BackupTypeFull, Status: admin.BackupStatusFailed, StartedAt: timex.Now()}
 	// 失败结果只依赖数据库，不能要求已故障的对象存储再写标记。
 	defer func() {
+		if resultErr == nil && ctx.Err() != nil {
+			resultErr = ctx.Err()
+			result.Status = admin.BackupStatusFailed
+			result.StorageRef = ""
+		}
 		result.FinishedAt = timex.Now()
-		if err := recorder.RecordResult(ctx, result); err != nil {
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(cfg.Admin.BackupShutdownTimeoutSeconds)*time.Second/3)
+		defer cancel()
+		if err := errors.Join(recorder.RecordResult(recordCtx, result), recordCtx.Err()); err != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("记录备份结果失败: %w", err))
 			return
 		}
@@ -210,14 +220,9 @@ func dumpPostgres(ctx context.Context, cfg *config.Config, outPath string) error
 		"--dbname", cfg.Postgres.Database,
 		"--file", outPath,
 	}
-	cmd := &exec.Cmd{
-		Path: pgDumpPath,
-		Args: append([]string{"pg_dump"}, args...),
-		Env: append(os.Environ(),
-			"PGPASSWORD="+cfg.Postgres.PrivPassword,
-			"PGSSLMODE="+cfg.Postgres.SSLMode,
-		),
-	}
+	cmd := exec.CommandContext(ctx, pgDumpPath, args...)
+	cmd.WaitDelay = time.Duration(cfg.Admin.BackupShutdownTimeoutSeconds) * time.Second / 3
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+cfg.Postgres.PrivPassword, "PGSSLMODE="+cfg.Postgres.SSLMode)
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("pg_dump 上下文已取消: %w", err)
 	}
@@ -228,18 +233,10 @@ func dumpPostgres(ctx context.Context, cfg *config.Config, outPath string) error
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动 pg_dump 失败: %w", err)
 	}
-	finished := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-				slog.Warn("pg_dump 取消失败", slog.String("error", logging.SanitizeError(err.Error())))
-			}
-		case <-finished:
-		}
-	}()
 	err = cmd.Wait()
-	close(finished)
+	if ctx.Err() != nil {
+		err = errors.Join(err, ctx.Err())
+	}
 	out := append(stdout.Bytes(), stderr.Bytes()...)
 	if err != nil {
 		if errors.Is(err, limitio.ErrLimitExceeded) {

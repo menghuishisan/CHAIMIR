@@ -646,3 +646,12 @@
 - 保留 judge/battle 的独立准入识别、sim 独立命名、安全标签、资源归属和 UID/resourceVersion 删除保护。独立只读复审核对真实部署、所有调用方与本地夹具，最终无阻断。
 - PASS（2026-11-30）：config/k8s/sandbox/sim 定向 test、相关包及 provisioner vet、后端全库 build；四个正式 overlay client-only 渲染、11 项工程审计和差异检查。既有 tracked sandbox lifecycle 测试增加七例，固定身份接受，错误账号/命名空间、额外主体、错误角色、外来归属及删除中绑定均拒绝；定向 race 通过。未新建后端测试文件。
 - 两份已有本地忽略夹具同步新签名与配置，未提交；本地定向测试包括这些夹具，不作为纯签出同等覆盖的证明。NOT_RUN：真实 admission、RBAC 预配器/工作负载、数据库、Docker、Job/Pod、浏览器和远端 CI。
+
+## 受控备份的执行与收尾预算
+
+- 沿 cron 镜像、每日 CronJob、官方 pg_dump、S3 复制和 M9 RecordResult 核对：旧任务缺整批期限，取消后记录沿用已取消 context，手写进程取消缺少管道退出预算；镜像声明的 token 禁挂也未在 Job 落实。
+- 比较应用/Job 各写时限与共享配置后，增加备份专属总预算及收尾预算两个权威 env，应用限制初始化和整批执行，子进程等待与独立结果记录各取收尾预算三分之一，余量留给清理退出；Kustomize 从同一源注入 activeDeadlineSeconds 和 terminationGracePeriodSeconds。正式部署文档先原位更新，不复制模板默认值。
+- 使用标准 CommandContext/WaitDelay 删除手写取消 goroutine；保留取消与 Wait 错误链和输出限额/脱敏。取消或迟到 manifest 不得登记成功；结果记录解除执行取消但受独立期限约束，迟到 nil 也失败退出，不重试未知提交。Cron Pod 禁挂 token，镜像能力声明同步实际对象备份职责。
+- 主代理独立复审生命周期，另一代理只读复审新增部署守卫及 CI，无阻断。既有 bootstrap-metadata.sh 增加四正式 overlay 及四修改预算渲染核对；临时副本仅包含 tracked deploy 文件，CI 复用已固定 PyYAML 的验证 venv。完整脚本及 Bash 语法通过。
+- PASS（2026-11-30）：cron/config/admin/storage test、vet、全库 build、Linux/amd64 cron 交叉构建、11 项工程审计和差异检查；13 个备份/原生子进程受控场景及 7 个配置边界由实现代理和主代理分别执行通过。Go overlay 改写五个外部 I/O 调用为替身，原 dumpPostgres 调用受控原生子进程；该补充证据未接 CI，未新建后端测试文件。正式部署预算守卫已接现有 CI 入口。
+- NOT_RUN：真实 PostgreSQL/S3、镜像内 pg_dump、Job 的终止及强杀、全量恢复、Docker、浏览器及远端 CI。数据库不可用、调度耗尽 Job 期限或强杀时不承诺结果可写入；清单只证明完整执行批次，不承诺 DB/S3 同一时点快照。源码治理继续，不据本批启动运行环境。

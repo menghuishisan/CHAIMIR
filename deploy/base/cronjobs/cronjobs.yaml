@@ -27,6 +27,7 @@ spec:
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
+      activeDeadlineSeconds: 0 # 从备份总预算替换；未渲染时拒绝启动。
       ttlSecondsAfterFinished: 3600
       template:
         metadata:
@@ -36,6 +37,8 @@ spec:
         spec:
           restartPolicy: Never
           serviceAccountName: chaimir-cron
+          automountServiceAccountToken: false
+          terminationGracePeriodSeconds: 0 # 从备份收尾预算替换。
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532

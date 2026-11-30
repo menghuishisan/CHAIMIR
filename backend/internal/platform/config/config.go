@@ -334,6 +334,8 @@ type AdminConfig struct {
 	AlertNotifyMaxAttempts            int
 	StatisticsSnapshotIntervalSeconds int
 	BackupCommandOutputMaxBytes       int64
+	BackupTimeoutSeconds              int
+	BackupShutdownTimeoutSeconds      int
 	AuditExportWorkerBatchSize        int
 	AuditExportWorkerPollMs           int
 }
@@ -816,6 +818,8 @@ func Load() (*Config, error) {
 		AlertNotifyMaxAttempts:            reqInt("ASYNC_OUTBOX_MAX_ATTEMPTS"),
 		StatisticsSnapshotIntervalSeconds: reqInt("ADMIN_STATISTICS_SNAPSHOT_INTERVAL_SECONDS"),
 		BackupCommandOutputMaxBytes:       reqInt64("ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES"),
+		BackupTimeoutSeconds:              reqInt("ADMIN_BACKUP_TIMEOUT_SECONDS"),
+		BackupShutdownTimeoutSeconds:      reqInt("ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS"),
 		AuditExportWorkerBatchSize:        reqInt("ADMIN_AUDIT_EXPORT_WORKER_BATCH_SIZE"),
 		AuditExportWorkerPollMs:           reqInt("ADMIN_AUDIT_EXPORT_WORKER_POLL_INTERVAL_MS"),
 	}
@@ -1336,6 +1340,9 @@ func Load() (*Config, error) {
 	}
 	if c.Admin.BackupCommandOutputMaxBytes <= 0 {
 		errs = append(errs, "ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES 必须大于 0")
+	}
+	if c.Admin.BackupShutdownTimeoutSeconds < 3 || c.Admin.BackupTimeoutSeconds <= c.Admin.BackupShutdownTimeoutSeconds || c.Admin.BackupTimeoutSeconds > math.MaxInt32 {
+		errs = append(errs, "ADMIN_BACKUP_TIMEOUT_SECONDS 必须大于 ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS 且不超过 2147483647，收尾预算必须至少为 3 秒")
 	}
 	if c.Admin.AuditExportWorkerBatchSize <= 0 {
 		errs = append(errs, "ADMIN_AUDIT_EXPORT_WORKER_BATCH_SIZE 必须大于 0")
