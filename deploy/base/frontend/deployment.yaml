@@ -24,6 +24,8 @@ spec:
         app.kubernetes.io/component: web
         app.kubernetes.io/part-of: chaimir
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       imagePullSecrets:
         - name: chaimir-harbor-pull
       securityContext:

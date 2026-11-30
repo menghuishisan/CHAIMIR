@@ -42,7 +42,7 @@
 | 安装／恢复 Make、CI 与直接发布 → `check-image-policy.sh` → policy-controller → 受保护工作负载 | 正式策略显式 enforce；控制器持有编译状态，调用方固定本次策略对象身份 | webhook 服务端 dry-run、同 UID/generation/spec、observedGeneration 和 Ready 全部成立才放行；旧 Ready、warn 和并发替换不能通过，真实验签仍待组合验收 |
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
-| CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；ConfigMap 的两个键 → 初始化容器 → Nginx 只读文件 → 浏览器启动 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；四套渲染已验证 Web 配置投影，远端执行和实际组合尚缺证据 |
+| CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；ConfigMap 的两个键 → 初始化容器 → Nginx 只读文件 → 浏览器启动 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；四套渲染已验证 Web 配置投影及关闭令牌自动挂载和 Service links，远端执行和实际组合尚缺证据 |
 | 服务镜像选择器／通用镜像触发／CI 构建 action／私有化证明 → Trivy 扫描与 SBOM | `deploy/ci/trivy.env` 拥有工具和两项漏洞库摘要；`trivy.yaml` 拥有扫描规则；各镜像 manifest 经 `ImageMetadata` 提供单文件例外和准入元数据 | 修改共享输入触发重建，单独晋升产物不触发通用重建；CI 和私有证明只把例外传给漏洞扫描；私有化证明以锁派生缓存，先清理本轮旧片段，失败不写回配置 |
 | 服务镜像选择／通用矩阵／CI action／本地构建／元数据校验 → `Resolve-ChaimirImageBuildPaths` | 各镜像 manifest 的 `build` 拥有构建上下文和 Dockerfile 路径 | 服务重建跟踪实际 Dockerfile；CI 依赖解析和构建使用同一路径，工作流不再传入路径 |
 
@@ -881,3 +881,8 @@
 - 两份 Kustomize ConfigMap 从同一生成器声明取得归属标记。`dev-up` 和 `dev-refresh` 保留滚动后的唯一回收入口，删除五条名称前缀规则和所有 Secret 引用扫描；固定名 Secret 同步链不受影响，也不按旧前缀接管无归属的对象。
 - 反查调用顺序与配置引用：先取两处候选快照，再读控制器、Job 和 Pod 引用；两处均通过保护门槛后才删除。仍依赖同一验收集群串行发布与回收，不声称跨进程并发安全。
 - PASS：旧渲染未满足新增归属断言；修正后四套 overlay 均只有两份正式生成配置带标记。受控回归覆盖保留 init 容器逐键引用、Pod 投影卷和 CronJob 引用，只删无引用候选，以及缺失活跃引用或读取失败时零删除。引导元数据回归、完整发布替身回归 `deploy/tests/release.sh`、11 项工程审计、Bash 与 PowerShell 语法、Git 差异检查通过。NOT_RUN：独立代理复审、真实集群回收、滚动、Docker、组合及浏览器。
+
+## Web Pod 隐式输入
+
+- 从镜像入口和 Ingress 路由反查：Nginx 只提供静态文件，配置写入器只消费两个显式配置键，两者不需要 Kubernetes API 令牌或 Service 环境发现。不新增服务账号、容器或配置对象，在唯一 base Deployment 关闭令牌自动挂载和 Service links。保留镜像拉取凭据、Service、Ingress 及同源配置协议。
+- PASS：新增实际渲染断言先拦下旧清单；修正后四套 overlay 均明确关闭两项默认机制且无手工投影令牌，原有逐键配置和只读卷交接断言继续通过。引导元数据回归、11 项工程审计、Bash 语法和 Git 差异检查通过。NOT_RUN：独立代理复审、托管 CI、真实 Pod、镜像、组合和浏览器。

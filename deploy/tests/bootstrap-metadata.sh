@@ -567,6 +567,10 @@ function kubectl {
 def check_frontend_runtime_config(objects, config_map, overlay):
     deployment = next(obj for obj in objects if obj['kind'] == 'Deployment' and obj['metadata']['name'] == 'chaimir-frontend' and obj['metadata'].get('namespace') == 'chaimir-system')
     pod = deployment['spec']['template']['spec']
+    assert pod.get('automountServiceAccountToken') is False, overlay + ': frontend must not mount a ServiceAccount token'
+    assert pod.get('enableServiceLinks') is False, overlay + ': frontend must not use Service links'
+    assert all('serviceAccountToken' not in source for volume in pod['volumes']
+               for source in volume.get('projected', {}).get('sources', [])), overlay + ': frontend projects an API token'
     init = next(container for container in pod['initContainers'] if container['name'] == 'runtime-config')
     nginx = next(container for container in pod['containers'] if container['name'] == 'nginx')
     assert 'envFrom' not in init, overlay + ': runtime config init imports an entire configuration or secret'
@@ -633,7 +637,7 @@ for name in names:
     check_frontend_runtime_config(objects, config_map, name)
     check_generated_config_owners(objects, name)
     backup_budget(objects, config_map, name)
-print('PASS frontend runtime configuration projection and volume handoff across four overlays')
+print('PASS frontend Pod input boundary and runtime configuration handoff across four overlays')
 check_generated_config_gc()
 with tempfile.TemporaryDirectory(prefix='chaimir-deploy-render-') as directory:
     copy = Path(directory)
