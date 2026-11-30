@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -24,7 +23,6 @@ import (
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
-	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 const appRoleName = "chaimir_app"
@@ -106,11 +104,7 @@ func migrateAndGrant(ctx context.Context, pg config.PostgresConfig, grantTimeout
 
 // grantMaintenanceRoles 创建不可登录的模块维护角色,并把跨租户权限限制在各模块自有表。
 func grantMaintenanceRoles(ctx context.Context, pg config.PostgresConfig, timeout time.Duration) (resultErr error) {
-	privilegedRole := strings.TrimSpace(pg.PrivUser)
-	if privilegedRole == "" {
-		return fmt.Errorf("模块维护角色授权缺少 PG_PRIV_USER")
-	}
-	sqlDB, err := sql.Open("pgx", postgresURL(pg, privilegedRole, pg.PrivPassword))
+	sqlDB, err := db.OpenPrivilegedSQL(pg.PrivilegedPostgresConfig)
 	if err != nil {
 		return fmt.Errorf("打开模块维护角色授权连接失败: %w", err)
 	}
@@ -166,7 +160,7 @@ func runMigrations(ctx context.Context, pg config.PostgresConfig) (resultErr err
 	if err != nil {
 		return fmt.Errorf("创建迁移源失败: %w", err)
 	}
-	sqlDB, err := sql.Open("pgx", postgresURL(pg, pg.PrivUser, pg.PrivPassword))
+	sqlDB, err := db.OpenPrivilegedSQL(pg.PrivilegedPostgresConfig)
 	if err != nil {
 		return fmt.Errorf("打开迁移数据库连接失败: %w", err)
 	}
@@ -190,7 +184,7 @@ func grantApplicationRole(ctx context.Context, pg config.PostgresConfig, timeout
 	if strings.TrimSpace(pg.User) != appRoleName {
 		return fmt.Errorf("PG_USER 必须为固定应用角色 %s,实际=%s", appRoleName, pg.User)
 	}
-	sqlDB, err := sql.Open("pgx", postgresURL(pg, pg.PrivUser, pg.PrivPassword))
+	sqlDB, err := db.OpenPrivilegedSQL(pg.PrivilegedPostgresConfig)
 	if err != nil {
 		return fmt.Errorf("打开授权数据库连接失败: %w", err)
 	}
@@ -317,20 +311,6 @@ func seedBuiltinSimPackages(ctx context.Context, database *db.DB, ids snowflake.
 		slog.Int("upserted", result.Upserted),
 		slog.Int("archived", len(result.Archived)))
 	return nil
-}
-
-// postgresURL 通过结构化字段构造 DSN,避免凭据特殊字符破坏连接串。
-func postgresURL(pg config.PostgresConfig, user, password string) string {
-	dsn := &url.URL{
-		Scheme: "postgres",
-		User:   url.UserPassword(user, password),
-		Host:   fmt.Sprintf("%s:%d", pg.Host, pg.Port),
-		Path:   pg.Database,
-	}
-	q := dsn.Query()
-	q.Set("sslmode", pg.SSLMode)
-	dsn.RawQuery = q.Encode()
-	return dsn.String()
 }
 
 // quoteIdentifier 为 PostgreSQL 标识符执行最小安全引用。

@@ -1130,9 +1130,10 @@ def main():
         config = ROOT / "deploy/config/chaimir.env"
         cfg = dict(line.split("=", 1) for line in config.read_text(encoding="utf-8-sig").splitlines()
                    if line.strip() and not line.startswith("#"))
-        for key in ("PG_PRIV_PASSWORD", "PG_PASSWORD", "OBJECT_STORAGE_ACCESS_KEY", "OBJECT_STORAGE_SECRET_KEY",
-                    "APP_HMAC_KEY"):
+        for key in ("OBJECT_STORAGE_ACCESS_KEY", "OBJECT_STORAGE_SECRET_KEY", "APP_HMAC_KEY"):
             cfg[key] = secrets.token_hex(16)
+        for key in ("PG_PRIV_PASSWORD", "PG_PASSWORD"):
+            cfg[key] = "Fixture!@:/?#%&'\"\\" + secrets.token_hex(16)
         cfg.update(PG_HOST="127.0.0.1", PG_PRIV_USER="fixture", APP_ENV="test",
                    BOOTSTRAP_SCHOOL_TENANT_CODE=SCHOOL_CODE, BOOTSTRAP_ADMIN_NAME="bootstrap",
                    BOOTSTRAP_ADMIN_PHONE="13800000001", BOOTSTRAP_ADMIN_PASSWORD="Sq!7" + secrets.token_hex(16),

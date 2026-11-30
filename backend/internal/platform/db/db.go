@@ -3,6 +3,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // DB 封装应用池和独立特权池。
@@ -30,7 +32,7 @@ type TxFunc func(ctx context.Context, tx pgx.Tx) error
 
 // New 创建独立的应用池和特权池，并在启动阶段检查连通性。
 func New(ctx context.Context, cfg config.PostgresConfig) (*DB, error) {
-	if strings.TrimSpace(cfg.PrivUser) == "" || strings.TrimSpace(cfg.PrivPassword) == "" || strings.TrimSpace(cfg.PrivUser) == strings.TrimSpace(cfg.User) {
+	if !hasPrivilegedCredentials(cfg.PrivilegedPostgresConfig) || strings.TrimSpace(cfg.PrivUser) == strings.TrimSpace(cfg.User) {
 		return nil, fmt.Errorf("必须提供独立的 PostgreSQL 特权角色及密码")
 	}
 	appConfig, err := readyPoolConfig(ctx, cfg.PrivilegedPostgresConfig, cfg.User, cfg.Password, cfg.AppMaxConns, cfg.AppMinConns)
@@ -72,11 +74,27 @@ func WaitForPostgres(ctx context.Context, cfg config.PrivilegedPostgresConfig) e
 	return err
 }
 
+// OpenPrivilegedSQL 为迁移和授权工具创建按需连接的标准库句柄，调用方负责关闭。
+func OpenPrivilegedSQL(cfg config.PrivilegedPostgresConfig) (*sql.DB, error) {
+	if !hasPrivilegedCredentials(cfg) {
+		return nil, fmt.Errorf("必须提供 PostgreSQL 特权角色及密码")
+	}
+	conn, err := pgx.ParseConfig(postgresURL(cfg, cfg.PrivUser, cfg.PrivPassword).String())
+	if err != nil {
+		return nil, err
+	}
+	return stdlib.OpenDB(*conn), nil
+}
+
 func maintenancePoolConfig(ctx context.Context, cfg config.PrivilegedPostgresConfig) (*pgxpool.Config, error) {
-	if strings.TrimSpace(cfg.PrivUser) == "" || strings.TrimSpace(cfg.PrivPassword) == "" {
+	if !hasPrivilegedCredentials(cfg) {
 		return nil, fmt.Errorf("必须提供 PostgreSQL 特权角色及密码")
 	}
 	return readyPoolConfig(ctx, cfg, cfg.PrivUser, cfg.PrivPassword, 1, 0)
+}
+
+func hasPrivilegedCredentials(cfg config.PrivilegedPostgresConfig) bool {
+	return strings.TrimSpace(cfg.PrivUser) != "" && strings.TrimSpace(cfg.PrivPassword) != ""
 }
 
 // IsNoRows 统一识别 pgx 未命中错误,供上层转换为业务错误码。
@@ -218,28 +236,25 @@ func waitUntilReady(ctx context.Context, retryInterval time.Duration, check func
 	return fmt.Errorf("等待 PostgreSQL 就绪失败: %w", errors.Join(lastErr, ctx.Err()))
 }
 
-// buildPoolConfig 通过结构化字段构造连接池配置,避免凭据特殊字符破坏 DSN。
-func buildPoolConfig(cfg config.PrivilegedPostgresConfig, user, password string, maxConns, minConns int) (*pgxpool.Config, error) {
-	dsn := &url.URL{
-		Scheme: "postgres",
-		User:   url.UserPassword(user, password),
-		Host:   fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
-		Path:   cfg.Database,
+func postgresURL(cfg config.PrivilegedPostgresConfig, user, password string) *url.URL {
+	return &url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(user, password),
+		Host:     fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+		Path:     cfg.Database,
+		RawQuery: url.Values{"sslmode": {cfg.SSLMode}}.Encode(),
 	}
-	q := dsn.Query()
-	q.Set("sslmode", cfg.SSLMode)
-	q.Set("pool_max_conns", fmt.Sprintf("%d", maxConns))
-	q.Set("pool_min_conns", fmt.Sprintf("%d", minConns))
-	dsn.RawQuery = q.Encode()
+}
 
-	pc, err := pgxpool.ParseConfig(dsn.String())
-	if err != nil {
-		return nil, err
-	}
+func buildPoolConfig(cfg config.PrivilegedPostgresConfig, user, password string, maxConns, minConns int) (*pgxpool.Config, error) {
 	maxValue, maxOK := intx.Int32(maxConns)
 	minValue, minOK := intx.Int32(minConns)
 	if !maxOK || !minOK || minValue < 0 || maxValue <= 0 || minValue > maxValue {
 		return nil, fmt.Errorf("数据库连接池配置超出 int32 范围或无效")
+	}
+	pc, err := pgxpool.ParseConfig(postgresURL(cfg, user, password).String())
+	if err != nil {
+		return nil, err
 	}
 	pc.MaxConns = maxValue
 	pc.MinConns = minValue
