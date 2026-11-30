@@ -5,9 +5,10 @@ import { AlertStatus, GradeAppealStatus, GradeReviewStatus } from '@chaimir/api-
 import { PageHeader, PageScaffold, Skeleton } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
-import { useAsyncResource, useResourceTotal } from '../../../../hooks'
+import { useAsyncResource } from '../../../../hooks'
 import { DashboardAttention, DashboardGeneratedNote, DashboardKeyFigures } from '../../components/DashboardSections'
 import { StatisticsTrendSection } from '../../components/StatisticsTrendSection'
+import { useDashboardTotal } from '../../useDashboardTotal'
 
 /**
  * SchoolAdminDashboardPage 呈现本校概览、需要处理的事与运营趋势。
@@ -15,19 +16,16 @@ import { StatisticsTrendSection } from '../../components/StatisticsTrendSection'
 export default function SchoolAdminDashboardPage() {
   const dashboard = useAsyncResource(() => api.admin.getSchoolDashboard(), [], () => false)
   // 「需要处理」的数字取各列表的服务端总数(只取一条),与对应页面同一口径
-  const pendingReviews = useResourceTotal(
+  const pendingReviews = useDashboardTotal(
     (params) => api.grade.listReviews({ status: GradeReviewStatus.PENDING, ...params }),
-    [],
     dashboard.refreshVersion,
   )
-  const pendingAppeals = useResourceTotal(
+  const pendingAppeals = useDashboardTotal(
     (params) => api.grade.listAppeals({ status: GradeAppealStatus.PENDING, ...params }),
-    [],
     dashboard.refreshVersion,
   )
-  const pendingAlerts = useResourceTotal(
+  const pendingAlerts = useDashboardTotal(
     (params) => api.admin.listAlertEvents({ status: AlertStatus.PENDING, ...params }),
-    [],
     dashboard.refreshVersion,
   )
 
@@ -58,9 +56,9 @@ export default function SchoolAdminDashboardPage() {
 
       <DashboardAttention
         items={[
-          { key: 'reviews', label: '待审核成绩', count: pendingReviews, to: '/school-admin/approvals?status=pending' },
-          { key: 'appeals', label: '待处理申诉', count: pendingAppeals, to: '/school-admin/appeals' },
-          { key: 'alerts', label: '待处理告警', count: pendingAlerts, to: '/school-admin/system-alerts' },
+          { key: 'reviews', label: '待审核成绩', resource: pendingReviews, to: '/school-admin/approvals?status=pending' },
+          { key: 'appeals', label: '待处理申诉', resource: pendingAppeals, to: '/school-admin/appeals' },
+          { key: 'alerts', label: '待处理告警', resource: pendingAlerts, to: '/school-admin/system-alerts' },
         ]}
       />
 

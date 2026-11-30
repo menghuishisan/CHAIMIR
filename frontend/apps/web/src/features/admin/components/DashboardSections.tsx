@@ -5,6 +5,8 @@ import { Link } from 'react-router'
 import { ChevronRight } from 'lucide-react'
 import type { Dashboard } from '@chaimir/api-client'
 import { cn, Icon, Skeleton } from '@chaimir/ui'
+import { ResourceError } from '../../../components/ResourceState'
+import type { AsyncResourceState } from '../../../hooks/useAsyncResource'
 import { formatDateTime, formatRelativeOccurrence } from '../../../utils/formatters'
 
 interface KeyFigureProps {
@@ -117,17 +119,15 @@ export function DashboardKeyFigures({ dashboard }: { dashboard: Dashboard }) {
   )
 }
 
-/** 「需要处理」的一项:数字(读取中为 undefined)、说法与去处 */
-export interface AttentionItem {
+interface AttentionItem {
   key: string
   label: string
-  count: number | undefined
+  resource: Pick<AsyncResourceState<number>, 'status' | 'data' | 'error' | 'reload'>
   to: string
 }
 
 /**
- * DashboardAttention 「需要处理」一行:每项一个数字,整项是真实链接;数字大于 0 时用警示色,
- * 为 0 时写「没有待处理」;读取中显示占位。
+ * 「需要处理」的业务链接始终可用；失败重试与链接分开。
  */
 export function DashboardAttention({ items }: { items: AttentionItem[] }) {
   return (
@@ -136,27 +136,32 @@ export function DashboardAttention({ items }: { items: AttentionItem[] }) {
         需要处理
       </h2>
       <ul className="card-grid gap-4">
-        {items.map((item) => (
-          <li key={item.key}>
-            <Link
-              to={item.to}
-              className="group flex h-full items-center justify-between gap-3 rounded-lg bg-surface p-4 shadow-xs transition-shadow duration-fast hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-            >
-              <span className="min-w-0">
-                <span className="block text-sm text-ink-sub">{item.label}</span>
-                {item.count === undefined ? (
-                  <Skeleton variant="line" width="half" className="mt-2" />
-                ) : (
-                  <span className={cn('mt-1 block text-stat font-bold tabular-nums', item.count > 0 ? 'text-warning' : 'text-ink')}>
-                    {item.count}
-                  </span>
-                )}
-                {item.count === 0 ? <span className="block text-xs text-ink-sub">没有待处理</span> : null}
-              </span>
-              <Icon icon={ChevronRight} size="sm" className="shrink-0 text-ink-faint group-hover:text-primary" />
-            </Link>
-          </li>
-        ))}
+        {items.map(({ key, label, to, resource }) => {
+          const loading = resource.status === 'loading'
+          const failed = resource.status === 'error'
+          const count = loading || failed ? null : resource.data
+          return (
+            <li key={key} className="rounded-lg bg-surface shadow-xs transition-shadow duration-fast hover:shadow-sm">
+              <Link
+                to={to}
+                className={cn('group flex items-center justify-between gap-3 rounded-lg p-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent', !failed && 'h-full')}
+              >
+                <div className="min-w-0" aria-busy={loading || undefined}>
+                  <span className="block text-sm text-ink-sub">{label}</span>
+                  {loading ? <Skeleton variant="line" width="half" className="mt-2" /> : null}
+                  {count !== null ? (
+                    <span className={cn('mt-1 block text-stat font-bold tabular-nums', count > 0 ? 'text-warning' : 'text-ink')}>
+                      {count}
+                    </span>
+                  ) : null}
+                  {count === 0 ? <span className="block text-xs text-ink-sub">没有待处理</span> : null}
+                </div>
+                <Icon icon={ChevronRight} size="sm" className="shrink-0 text-ink-faint group-hover:text-primary" />
+              </Link>
+              {failed ? <ResourceError resource={resource} surface="compact" /> : null}
+            </li>
+          )
+        })}
       </ul>
     </section>
   )

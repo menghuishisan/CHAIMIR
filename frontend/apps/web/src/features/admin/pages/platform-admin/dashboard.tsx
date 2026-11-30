@@ -5,26 +5,25 @@ import { AlertStatus, RuntimeSelftestStatus } from '@chaimir/api-client'
 import { PageHeader, PageScaffold, Skeleton } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
-import { useAsyncResource, useResourceTotal } from '../../../../hooks'
+import { useAsyncResource } from '../../../../hooks'
 import { DashboardAttention, DashboardGeneratedNote, DashboardKeyFigures } from '../../components/DashboardSections'
 import { StatisticsTrendSection } from '../../components/StatisticsTrendSection'
+import { useDashboardTotal } from '../../useDashboardTotal'
 
 /**
  * PlatformDashboardPage 呈现全平台概览、需要处理的事与运营趋势。
  */
 export default function PlatformDashboardPage() {
   const dashboard = useAsyncResource(() => api.admin.getPlatformDashboard(), [], () => false)
-  const pendingAlerts = useResourceTotal(
+  const pendingAlerts = useDashboardTotal(
     (params) => api.admin.listAlertEvents({ status: AlertStatus.PENDING, ...params }),
-    [],
     dashboard.refreshVersion,
   )
   // 运行时目录不分页，按完整结果统计自检失败数量。
-  const runtimes = useAsyncResource(() => api.sandbox.listRuntimes(), [dashboard.refreshVersion], () => false)
-  const failedRuntimes =
-    runtimes.status === 'success'
-      ? (runtimes.data ?? []).filter((runtime) => runtime.selftest_status === RuntimeSelftestStatus.FAILED).length
-      : undefined
+  const failedRuntimes = useAsyncResource(async () => {
+    const runtimes = await api.sandbox.listRuntimes()
+    return runtimes.filter((runtime) => runtime.selftest_status === RuntimeSelftestStatus.FAILED).length
+  }, [], undefined, dashboard.refreshVersion)
 
   return (
     <PageScaffold>
@@ -56,11 +55,11 @@ export default function PlatformDashboardPage() {
           {
             key: 'applications',
             label: '待审核入驻申请',
-            count: dashboard.status === 'success' ? (dashboard.data?.pending_apply_count ?? 0) : undefined,
+            resource: { ...dashboard, data: dashboard.data?.pending_apply_count ?? null },
             to: '/platform-admin/applications',
           },
-          { key: 'alerts', label: '待处理告警', count: pendingAlerts, to: '/platform-admin/alerts' },
-          { key: 'runtimes', label: '自检未通过的运行时', count: failedRuntimes, to: '/platform-admin/runtimes' },
+          { key: 'alerts', label: '待处理告警', resource: pendingAlerts, to: '/platform-admin/alerts' },
+          { key: 'runtimes', label: '自检未通过的运行时', resource: failedRuntimes, to: '/platform-admin/runtimes' },
         ]}
       />
 
