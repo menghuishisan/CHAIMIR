@@ -631,3 +631,10 @@
 - 比较在调用方添加取消/drain 与使用依赖原生迭代器后，选择 Storage.WalkObjects 封装 ListObjectsIter，内部顺序访问、校验引用、传播错误和取消。cron 同批切换为回调，使用其 context 执行复制；删除旧双通道接口和自建 goroutine。成功复制后才累计，空桶摘要及完整 manifest 的成功门槛保留。正式能力索引先原位更新，没有新增基础设施抽象或兼容入口。
 - 独立只读复审识别初稿仍使用 MinIO channel 的取消缺口；最终改为锁定 v7.2.0 原生迭代器后复审无阻断。PASS（2026-11-30）：五组受控 overlay 及最终定向 race，覆盖顺序/上下文所有权、访问失败立即终止、预取消与访问中取消、非法引用及枚举错误；后端本地全库 test -count=1、vet、build 通过，迭代器替换后 storage/cron test、vet 与全库 build 再次通过。差异检查通过。
 - NOT_RUN：真实 S3 分页、全量备份/恢复、数据库、Docker、Job/Pod 和组合运行。受控回归使用自定义 RoundTripper，不启动服务；.tmp/storage-walk overlay 是临时证据，未接入 CI，未新建后端测试文件。本地测试包含忽略夹具，不能冒充纯签出覆盖。
+
+## SDK 的真实消费范围
+
+- 沿竞赛提交返回/最新结果恢复、教学最新与历史列表/教师批改选中记录、沙箱进度能力注入、任务页及顶栏列表刷新核对实际消费者，删除 contest.getSubmission、teaching.getSubmission、judge.getProgressWsUrl、transfer.getTask 四个闲置封装。同步删除 Judge 的闲置导入和唯一保护该退役方法的 URL 断言，其余传输与下载断言保留。
+- SDK 包入口及工作区依赖、动态能力注入均已复核，没有发现发包流水线或已声明外部消费者；这不是对仓库外任意调用的证明。后端公开能力、OpenAPI 和相关 DTO 保持。正式前端规范原位明确 SDK 以实际消费者为边界。
+- 实施代理与主代理分别复审核对四条消费链和最终 diff，无遗漏消费者。PASS（2026-11-30）：SDK/Web type-check、两项正式 transport Node 测试、SDK/Web lint、最终 11 项工程审计及差异检查。四个无调用候选提示消失；这只证明本批删除完成，不作为全库治理完成依据。
+- 备份遍历最终源码的同一轮工程审计也通过。NOT_RUN：Web 生产重建、真实 HTTP/WS、浏览器和远端 CI；没有启动 Docker、数据库或真实服务。git worktree list 当前只注册 E:/code/Chaimir 的本地 main，没有 C 盘已注册工作树；未据此删除来源未知的 C 盘目录。

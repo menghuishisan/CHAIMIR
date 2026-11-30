@@ -336,13 +336,6 @@ export class ContestApi {
     )
   }
 
-  /**
-   * 获取提交详情。
-   */
-  async getSubmission(submissionId: string): Promise<ContestSubmission> {
-    return this.client.get(`/contest/submissions/${encodePathSegment(submissionId)}`)
-  }
-
   /** 读取当前参赛队伍在题目下最近一次解题提交。 */
   async getLatestSubmission(contestId: string, problemId: string): Promise<ContestSubmission> {
     return this.client.get(

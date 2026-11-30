@@ -17,7 +17,6 @@ test('browser transports keep the platform origin and their distinct contract pa
     assert.equal(api.eventWebSocketUrl(), socketOrigin + '/api/ws')
     assert.equal(api.sandbox.getTerminalWsUrl('s/1', 'node & shell'), socketOrigin + '/api/v1/sandbox/sandboxes/s%2F1/terminal?container=node+%26+shell')
     assert.equal(api.contest.getSandboxProgressWsUrl('s/1'), socketOrigin + '/api/v1/contest/sandboxes/s%2F1/progress')
-    assert.equal(api.judge.getProgressWsUrl('j/1'), socketOrigin + '/api/v1/judge/tasks/j%2F1/progress')
     assert.equal(api.sim.getStreamWsUrl('r/1'), socketOrigin + '/api/v1/sim/sessions/r%2F1/stream')
     assert.equal(api.storage.streamUrl('grant & id'), '/api/v1/storage/download?token=grant+%26+id')
   }

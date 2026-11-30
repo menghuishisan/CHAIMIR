@@ -254,10 +254,6 @@ export class TeachingApi {
     )
   }
 
-  async getSubmission(submissionId: string): Promise<Submission> {
-    return this.client.get(`/teaching/submissions/${encodePathSegment(submissionId)}`)
-  }
-
   async submitAssignment(assignmentId: string, data: SubmitRequest): Promise<Submission> {
     return this.client.post(`/teaching/assignments/${encodePathSegment(assignmentId)}/submit`, data)
   }

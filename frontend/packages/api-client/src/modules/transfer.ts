@@ -31,13 +31,6 @@ export class TransferApi {
   }
 
   /**
-   * getTask 读取当前账号可见的单个导入导出任务。
-   */
-  async getTask(taskId: string): Promise<TransferTask> {
-    return this.client.get(`/transfer/tasks/${encodePathSegment(taskId)}`)
-  }
-
-  /**
    * downloadArtifact 签发并立即消费一次性授权，返回可由浏览器保存的文件内容。
    * 取件经统一文件服务，文件名取自其响应头(后端已做单段化)，与全站其他下载同一条通道。
    */
