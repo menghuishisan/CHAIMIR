@@ -42,6 +42,10 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) != 1 {
+		slog.Error("server: unsupported arguments; use no arguments or --selftest")
+		os.Exit(1)
+	}
 	if err := run(); err != nil {
 		slog.Error("server exited", slog.String("error", logging.SanitizeError(err.Error())))
 		os.Exit(1)

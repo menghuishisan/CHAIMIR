@@ -40,7 +40,6 @@ spec:
       containers:
         - name: server
           image: chaimir/backend:placeholder  # 由 base 的 images 变换锁定 digest。
-          args: ["serve"]  # 控制面 HTTP/WS 主进程,后台任务由 server 内统一 background runner 承载。
           ports:
             - name: http
               containerPort: 8080

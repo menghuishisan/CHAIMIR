@@ -33,6 +33,20 @@ jobs:
       - name: Run backend behavior regressions
         working-directory: backend
         run: go test ./... -race -count=1
+      - name: Verify backend CLI rejects unsupported arguments before configuration
+        working-directory: backend
+        shell: bash
+        run: |
+          server="$RUNNER_TEMP/chaimir-server"
+          go build -o "$server" ./cmd/server
+          env -i "$server" --selftest
+          reject() {
+            local output status=0
+            output=$(env -i "$server" "$@" 2>&1) || status=$?
+            [[ "$status" -eq 1 && "$output" == *'server: unsupported arguments'* ]]
+          }
+          reject serve
+          reject --selftest unexpected
       - name: Verify SQL generation
         shell: bash
         run: |

@@ -606,10 +606,11 @@ def check_frontend_runtime_config(objects, config_map, overlay):
         'subPath': 'runtime-config.js', 'readOnly': True,
     }, overlay + ': generated config must be served from a read-only mount'
 
-def check_backend_secret_projection(objects, config_map, overlay):
+def check_backend_server_inputs(objects, config_map, overlay):
     target = overlay + ': backend server'
     deployment = next(obj for obj in objects if obj['kind'] == 'Deployment' and obj['metadata']['name'] == 'chaimir-backend')
     server = next(item for item in deployment['spec']['template']['spec']['containers'] if item['name'] == 'server')
+    assert 'command' not in server and 'args' not in server, target + ': must use the default no-argument image entrypoint'
     assert server['envFrom'] == [{'configMapRef': {'name': config_map['metadata']['name']}}], target + ': must import only the ConfigMap'
     keys = {
         'PG_PASSWORD', 'PG_PRIV_USER', 'PG_PRIV_PASSWORD', 'REDIS_PASSWORD', 'NATS_TOKEN',
@@ -667,12 +668,12 @@ for name in names:
     objects, config_map = render_overlay(root, name)
     check_frontend_runtime_config(objects, config_map, name)
     check_provisioner_config(objects, config_map, name)
-    check_backend_secret_projection(objects, config_map, name)
+    check_backend_server_inputs(objects, config_map, name)
     check_generated_config_owners(objects, name)
     backup_budget(objects, config_map, name)
 print('PASS frontend Pod input boundary and runtime configuration handoff across four overlays')
 print('PASS RBAC provisioner configuration projection and cluster identity across four overlays')
-print('PASS backend server Secret projection across four overlays')
+print('PASS backend server entrypoint and Secret projection across four overlays')
 check_generated_config_gc()
 with tempfile.TemporaryDirectory(prefix='chaimir-deploy-render-') as directory:
     copy = Path(directory)
