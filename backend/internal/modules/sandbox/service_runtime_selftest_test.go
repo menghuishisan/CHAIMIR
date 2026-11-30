@@ -696,10 +696,11 @@ func TestSandboxCreationPreservesInitializationAndCallerInput(t *testing.T) {
 				CompositionSnapshot: fixture.CompositionSnapshot, SourceRef: " experiment:2026:instance:4 ",
 				ScopeRef: " experiment:2026:instance:4:run:1 ", InitCodeRef: " s3://code/5/saved.tar ", InitScriptRef: " s3://attachments/5/init.sh "}
 			want := store.createErr
-			if scenario == "tampered-digest" {
+			switch scenario {
+			case "tampered-digest":
 				req.CompositionSnapshot.Digest = "sha256:" + strings.Repeat("f", 64)
 				want = apperr.ErrSandboxCreateRequestInvalid
-			} else if scenario == "invalid-lifetime" {
+			case "invalid-lifetime":
 				req.KeepAliveMinutes = 1
 				want = apperr.ErrSandboxCreateRequestInvalid
 			}
@@ -770,9 +771,10 @@ func TestFrozenPlanAdmissionMatchesAcrossEntrypoints(t *testing.T) {
 						Ports: []workload.PortSpec{{Name: "api", ContainerPort: 9000}}}}}
 					if code == "relay" && (mode == "runtime-target" || mode == "tool-target" || mode == "unknown-target") {
 						target, port := "peer-sandbox", workload.NetworkPortRef{Name: "rpc", Port: 8545}
-						if mode == "tool-target" {
+						switch mode {
+						case "tool-target":
 							target, port = toolComponentPodName("indexer", "worker"), workload.NetworkPortRef{Name: "api", Port: 9000}
-						} else if mode == "unknown-target" {
+						case "unknown-target":
 							target = "outside-composition"
 						}
 						spec.NetworkRules = []workload.NetworkRuleSpec{{Name: "relay-provider", From: "worker", To: target, Ports: []workload.NetworkPortRef{port}}}
@@ -785,13 +787,14 @@ func TestFrozenPlanAdmissionMatchesAcrossEntrypoints(t *testing.T) {
 					snapshot.Components = append(snapshot.Components, contracts.CompiledComponentSnapshot{ComponentID: int64(10 + index), Code: code,
 						Category: "tool", Kind: SandboxToolKindCommand, ResourceSpec: raw})
 				}
-				if mode == "image-disabled" {
+				switch mode {
+				case "image-disabled":
 					store.image.Status = RuntimeImageStatusDisabled
-				} else if mode == "tool-disabled" {
+				case "tool-disabled":
 					tool := store.components["relay"]
 					tool.Status = ToolStatusDisabled
 					store.components["relay"] = tool
-				} else if mode == "prepull-pending" {
+				case "prepull-pending":
 					store.prepullStatus = ImagePrepullRunning
 				}
 				if strings.HasPrefix(mode, "private-") {
@@ -1076,9 +1079,10 @@ func TestFrozenToolNetworkPortsResolveBeforePolicy(t *testing.T) {
 				store.runtime.AdapterSpec.RuntimeContainer.Ports = []workload.PortSpec{{Name: "rpc", ContainerPort: 9000, ServicePort: 8000, Protocol: "TCP"}}
 				noWorkspace := false
 				to := "backend"
-				if target == "runtime" {
+				switch target {
+				case "runtime":
 					to = "chain-sandbox"
-				} else if target == "tool" {
+				case "tool":
 					to = toolComponentPodName("database", "backend")
 				}
 				store.components["database"] = Tool{ID: 10, Code: "database", Category: "infra", Kind: SandboxToolKindInfra, Status: ToolStatusAvailable,

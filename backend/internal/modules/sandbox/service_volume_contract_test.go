@@ -446,11 +446,12 @@ func TestSandboxResourceQuotaUsesCompletePodPlan(t *testing.T) {
 				init := workload.ComponentSpec{Name: "seed", Resources: resources}
 				init.Resources.Requests = map[string]string{"cpu": "600m", "memory": "64Mi"}
 				init.Resources.Limits = map[string]string{"cpu": "600m", "memory": "64Mi"}
-				if scenario == "init-cpu" {
+				switch scenario {
+				case "init-cpu":
 					init.Resources.Limits["cpu"] = "2"
-				} else if scenario == "init-memory" {
+				case "init-memory":
 					init.Resources.Requests["memory"], init.Resources.Limits["memory"] = "2Gi", "2Gi"
-				} else {
+				default:
 					wantError = false
 				}
 				plan.Runtimes[0].Runtime.AdapterSpec.Pods[0].InitContainers = []workload.ComponentSpec{init}
@@ -934,7 +935,9 @@ func TestRuntimeResetDoesNotRecreateOtherChains(t *testing.T) {
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/sandbox-123") {
 			ns := namespaceObject("sandbox-123", Sandbox{ID: 123, TenantID: 456})
 			ns.TypeMeta = metav1.TypeMeta{Kind: "Namespace", APIVersion: "v1"}
-			json.NewEncoder(w).Encode(ns)
+			if err := json.NewEncoder(w).Encode(ns); err != nil {
+				t.Error(err)
+			}
 			return
 		}
 		name := filepath.Base(r.URL.Path)
@@ -1029,7 +1032,9 @@ func TestRuntimeResetReplacesOnlyTargetLedgerPVC(t *testing.T) {
 		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/"+plan.Sandbox.Namespace) {
 			ns := namespaceObject(plan.Sandbox.Namespace, plan.Sandbox)
 			ns.TypeMeta = metav1.TypeMeta{Kind: "Namespace", APIVersion: "v1"}
-			json.NewEncoder(w).Encode(ns)
+			if err := json.NewEncoder(w).Encode(ns); err != nil {
+				t.Error(err)
+			}
 			return
 		}
 		name := filepath.Base(r.URL.Path)
@@ -1146,7 +1151,9 @@ func TestRuntimeResetRejectsUnsafeResourcesBeforeDeletion(t *testing.T) {
 				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/"+plan.Sandbox.Namespace) {
 					ns := namespaceObject(plan.Sandbox.Namespace, plan.Sandbox)
 					ns.TypeMeta = metav1.TypeMeta{Kind: "Namespace", APIVersion: "v1"}
-					json.NewEncoder(w).Encode(ns)
+					if err := json.NewEncoder(w).Encode(ns); err != nil {
+						t.Error(err)
+					}
 					return
 				}
 				if r.Method != http.MethodGet {

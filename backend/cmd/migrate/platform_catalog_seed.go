@@ -258,7 +258,7 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 		status := int16(2)
 		selftestStatus := int16(1)
 		reason := "运行时镜像尚未完成平台自检"
-		adapterSpec := map[string]any{"disabled_reason": reason}
+		var adapterSpec map[string]any
 		if !manifestDeployable(m.SupplyChain) {
 			status = 3
 			selftestStatus = 3
@@ -266,20 +266,15 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 			if reason == "" {
 				reason = "镜像 manifest 已声明不可部署"
 			}
-			adapterSpec = map[string]any{"disabled_reason": reason}
 		} else if !proven {
-			status = 2
 			reason = "运行时镜像缺少当前环境不可变证明"
-			adapterSpec = map[string]any{"disabled_reason": reason}
 		} else {
 			workspaceImage, workspaceProven := sandboxConfig.AttestedImage("tool/workspace")
 			archiveImage, archiveProven := sandboxConfig.AttestedImage("base/judge-min")
 			if !workspaceProven {
 				reason = "平台工作区能力镜像缺少不可变证明"
-				adapterSpec = map[string]any{"disabled_reason": reason}
 			} else if !archiveProven {
 				reason = "平台私有归档能力镜像缺少不可变证明"
-				adapterSpec = map[string]any{"disabled_reason": reason}
 			} else {
 				adapterSpec, err = genericRuntimeAdapterSpec(m, imageURL, workspaceImage, archiveImage, sandboxConfig)
 				if err != nil {
@@ -291,6 +286,9 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 					}
 				}
 			}
+		}
+		if adapterSpec == nil {
+			adapterSpec = map[string]any{"disabled_reason": reason}
 		}
 		spec, err := json.Marshal(adapterSpec)
 		if err != nil {

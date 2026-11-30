@@ -48,7 +48,10 @@ END $$;`
 // main 分发数据库迁移、初始化和受控验收数据子命令。
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--selftest" {
-		fmt.Fprintln(os.Stdout, "迁移命令自检通过")
+		if _, err := fmt.Fprintln(os.Stdout, "迁移命令自检通过"); err != nil {
+			slog.Error("write binary selftest result", slog.String("error", logging.SanitizeError(err.Error())))
+			os.Exit(1)
+		}
 		return
 	}
 	if err := run(); err != nil {

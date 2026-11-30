@@ -541,7 +541,7 @@ func bindVulnForkIdentity(spec *contracts.SandboxCompositionSpec, body map[strin
 			return errVulnForkInvalid
 		}
 		for _, ch := range value[2:] {
-			if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
 				return errVulnForkInvalid
 			}
 		}

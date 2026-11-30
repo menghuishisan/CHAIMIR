@@ -36,7 +36,10 @@ import (
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--selftest" {
-		fmt.Fprintln(os.Stdout, "后端服务自检通过")
+		if _, err := fmt.Fprintln(os.Stdout, "后端服务自检通过"); err != nil {
+			slog.Error("write binary selftest result", slog.String("error", logging.SanitizeError(err.Error())))
+			os.Exit(1)
+		}
 		return
 	}
 	if err := run(); err != nil {

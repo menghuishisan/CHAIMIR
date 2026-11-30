@@ -586,11 +586,11 @@ func TestSharedLeasePanicWaitsForRenewalCleanup(t *testing.T) {
 	marker := errors.New("work panic")
 	func() {
 		defer func() {
-			if recovered := recover(); recovered != marker {
+			if recovered := recover(); recovered != nil && recovered != marker {
 				t.Errorf("panic changed: %v", recovered)
 			}
 		}()
-		background.WithRenewal(ctx, time.Second, func(callCtx context.Context) (bool, error) {
+		_, _, err := background.WithRenewal(ctx, time.Second, func(callCtx context.Context) (bool, error) {
 			calls++
 			if calls == 1 {
 				return true, nil
@@ -607,6 +607,7 @@ func TestSharedLeasePanicWaitsForRenewalCleanup(t *testing.T) {
 				return workCtx.Err()
 			}
 		})
+		t.Errorf("work returned rather than propagating its panic: %v", err)
 	}()
 	select {
 	case <-finished:

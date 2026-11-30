@@ -442,7 +442,8 @@ func TestIsolatedEnvironmentAllocationIsSerializedAcrossReplicas(t *testing.T) {
 		resourcesMu.Lock()
 		defer resourcesMu.Unlock()
 		var result any
-		if r.Method == http.MethodGet {
+		switch r.Method {
+		case http.MethodGet:
 			selector, err := labels.Parse(r.URL.Query().Get("labelSelector"))
 			if err != nil {
 				t.Error(err)
@@ -454,7 +455,7 @@ func TestIsolatedEnvironmentAllocationIsSerializedAcrossReplicas(t *testing.T) {
 				}
 			}
 			result = list
-		} else if r.Method == http.MethodPost {
+		case http.MethodPost:
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				t.Error(err)
@@ -466,7 +467,7 @@ func TestIsolatedEnvironmentAllocationIsSerializedAcrossReplicas(t *testing.T) {
 			namespace.UID = types.UID(namespace.Name)
 			resources = append(resources, namespace)
 			result = namespace
-		} else {
+		default:
 			t.Errorf("unexpected capacity request: %s", r.Method)
 			w.WriteHeader(http.StatusInternalServerError)
 			return

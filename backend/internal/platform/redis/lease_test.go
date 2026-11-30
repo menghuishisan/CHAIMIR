@@ -40,7 +40,10 @@ func TestLeaseRejectsLateConfirmation(t *testing.T) {
 				if err == nil && strings.HasPrefix(cmd.Name(), "eval") && confirmations.Add(1) == confirmation {
 					// Redis 已执行成功，响应在传输途中超过确认窗口；此时另一持有者已接管。
 					server.FastForward(ttl * 2)
-					server.Set("execution", "successor-token")
+					if setErr := server.Set("execution", "successor-token"); setErr != nil {
+						t.Errorf("install successor lease: %v", setErr)
+						return setErr
+					}
 					server.SetTTL("execution", time.Second)
 					time.Sleep(ttl * 2)
 				}
@@ -309,7 +312,9 @@ func TestLeaseLossCancelsWorkWithoutDeletingSuccessor(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	server.Set("execution", "successor-token")
+	if err := server.Set("execution", "successor-token"); err != nil {
+		t.Fatal(err)
+	}
 	server.SetTTL("execution", time.Second)
 	select {
 	case err := <-result:
