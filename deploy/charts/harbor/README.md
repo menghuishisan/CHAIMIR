@@ -4,4 +4,6 @@ Harbor is the external supply-chain control plane. It is not a Chaimir runtime i
 
 `bootstrap.lock.json` is the single source of truth for the fixed upstream chart, source commits, runtime base, active chart topology, and admission thresholds. The current topology is deliberately closed: ingress exposure and disabled metrics allow exactly eight runtime containers. The chart preparation path must reject a missing, extra, or tag-only component reference.
 
+For `make harbor-up`, stage `harbor-<locked chart version>.tgz` under `.tmp/harbor-bootstrap/chart/` relative to the repository root. The preparation script selects the version from the lock and verifies the local archive against the locked digest and the signed bootstrap evidence before extracting it. The install does not download the chart, and deployment environment files do not configure its source or version.
+
 The first installation uses an OCI bootstrap bundle that has already passed component Trivy, SBOM, and Cosign bundle verification and has been imported on every target node. Once Harbor is available, normal Chaimir runtime images resume the ordinary Harbor digest-lock admission pipeline. This bootstrap exception does not permit unscanned images, mutable tags, unsigned archives, or a separate local deployment path.

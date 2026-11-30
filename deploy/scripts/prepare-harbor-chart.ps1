@@ -310,6 +310,10 @@ $config = Read-ChaimirEnvFile -Path $ConfigPath -RequiredKeys @(
 $registry = Get-ChaimirCanonicalRegistry -Config $config
 $lockPath = Join-Path $RepoRoot "deploy\charts\harbor\bootstrap.lock.json"
 $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json
+$chartVersion = [string]$lock.chart.version
+if ($chartVersion -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?\z') {
+    throw "Harbor bootstrap.lock.json 的 chart.version 非法: $chartVersion"
+}
 
 if ([string]::IsNullOrWhiteSpace($EvidencePath)) {
     $EvidencePath = Get-RequiredConfigValue -Config $config -Key "SUPPLY_CHAIN_HARBOR_BOOTSTRAP_EVIDENCE_PATH"
@@ -325,15 +329,6 @@ $OutputDirectory = Resolve-RepoPath -BasePath $RepoRoot -Path $OutputDirectory -
 $bootstrapRoot = Join-Path $RepoRoot ".tmp\harbor-bootstrap"
 if (-not $OutputDirectory.StartsWith($bootstrapRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Harbor chart 输出只能位于 $bootstrapRoot"
-}
-
-$chartVersion = Get-RequiredConfigValue -Config $config -Key "SUPPLY_CHAIN_HARBOR_CHART_VERSION"
-if ($chartVersion -ne [string]$lock.chart.version) {
-    throw "SUPPLY_CHAIN_HARBOR_CHART_VERSION 与 bootstrap.lock.json 不一致"
-}
-$chartRepository = Get-RequiredConfigValue -Config $config -Key "SUPPLY_CHAIN_HARBOR_CHART_REPOSITORY"
-if ($chartRepository.TrimEnd("/") -ne ([string]$lock.chart.repository).TrimEnd("/")) {
-    throw "SUPPLY_CHAIN_HARBOR_CHART_REPOSITORY 与 bootstrap.lock.json 不一致"
 }
 
 $cosignImage = Get-RequiredConfigValue -Config $config -Key "SUPPLY_CHAIN_COSIGN_IMAGE"

@@ -43,6 +43,7 @@
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
 | 发布与 Cilium → Ingress 绑定解析 → 本地证书生成或发布就绪检查 → 目标 TLS Secret | Ingress 持有各自域名和 Secret 绑定；Cilium 独占本地证书与验收 Secret 同步，策略控制器只读取 Harbor CA | 引导和恢复覆盖验收、外部入口和 Harbor；独立修复只校验现有证书并同步固定 Kind 验收目标，私钥清单不落盘 |
 | Cilium `Up`／`Start` → Kind 节点与 CoreDNS → Harbor | Cilium 管理节点 DNS、CA、containerd 和 Pod DNS；凭据同步只管理 Secret | Helm 经宿主网络与只读 kubeconfig 访问目标 API，不另写 Harbor 主机别名；集群运行时拉取工作负载镜像 |
+| `harbor-up` → `prepare-harbor-chart.ps1` → Harbor 引导锁与签名证据 → 本地 Chart | 引导锁持有 Chart 来源、版本和归档摘要；签名证据约束本次预置工件 | 按锁选择本地归档，验签且核验摘要后解包；不从环境重新声明 Chart 或在安装时下载 |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；ConfigMap 的两个键 → 初始化容器 → Nginx 只读文件 → 浏览器启动 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；四套渲染已验证 Web 配置投影及关闭令牌自动挂载和 Service links，远端执行和实际组合尚缺证据 |
 | 应用 ConfigMap 的四个键 → `/app/provisioner` → Kubernetes API | 预配器配置加载器定义进程所需输入；部署层持有专用身份与权限边界 | 四套渲染均只注入轮询、日志和 kubeconfig 路径，保留集群 API 凭据；实际 Pod 连接未验证 |
@@ -1164,3 +1165,10 @@
 - 保留 Cilium 的 `Up`／`Start` 作为 Kind 节点与 Pod 解析入口；凭据同步直接依赖原目标集群检查，保留 Harbor 项目和 Secret 操作。反查 Helm 的本地 Harbor 归档与其余上游 Chart，均不经 Harbor 别名拉取 Chart。删除 Compose 别名、环境键与验证分支、空转 Make 目标和未接入的旧 Docker Desktop 脚本。
 - PASS：完整离线发布回归与引导元数据回归，后者覆盖 Helm 宿主网络、只读目标 kubeconfig、凭据同步顺序；PowerShell AST、Bash 语法、11 项工程审计、残留搜索和 Git 差异检查。未单独运行代理复审。
 - NOT_RUN：真实 Helm API 连通性、节点 DNS／信任与 CoreDNS 探测、Docker、数据库、真实组合及浏览器。
+
+## Harbor Chart 锁归属
+
+- 基线 `86fad9ba`：在受控引导夹具里省略版本和仓库键，旧准备入口在任何验签步骤前报缺少 `SUPPLY_CHAIN_HARBOR_CHART_VERSION`。部署并不使用该仓库下载 Chart，Helm 也不消费它。
+- 准备入口按 `bootstrap.lock.json` 的版本选择本地归档，同批删除两个部署键、Compose 仓库投影与手工版本/摘要副本。反查 `harbor-up` 的准备、预置和 Helm 消费路径：留在同一目录交接，不改变本地归档 SHA256、签名证据、组件闭包和节点预置门禁。未单独运行代理复审。
+- PASS：完整引导元数据回归，包含合成锁定版本选择、验签调用边界和同名错摘要拒绝；本机现有归档的 SHA256 对照正式锁通过。PowerShell AST、Bash 语法、11 项工程审计与 Git 差异检查通过。
+- NOT_RUN：真实签名及节点预置、Chart 安装、Docker、数据库、实际组合、浏览器和托管 CI。未修改正式锁、现有归档或私有配置。

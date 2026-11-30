@@ -100,6 +100,7 @@ grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
 export METADATA_TEST_BASH="$BASH"
 if command -v cygpath >/dev/null; then METADATA_TEST_BASH=$(cygpath -am "$BASH"); fi
 python - <<'PY'
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -119,6 +120,81 @@ assert 'extra_hosts' not in helm, 'Helm does not own Harbor DNS'
 kubeconfig, = [mount for mount in helm['volumes'] if mount['target'] == helm['environment']['KUBECONFIG']]
 assert kubeconfig['type'] == 'bind' and kubeconfig['read_only'] is True
 assert kubeconfig['source'] == '${SUPPLY_CHAIN_KUBECONFIG_HOST_PATH:-config/supply-chain.kubeconfig}'
+
+def check_harbor_chart_lock():
+    config = (root / 'deploy/config/chaimir.env').read_text(encoding='utf-8')
+    assert not any(key.startswith('SUPPLY_CHAIN_HARBOR_CHART_')
+                   for key in [*config.splitlines(), *helm['environment']]), 'Chart identity belongs to the lock'
+    with tempfile.TemporaryDirectory(prefix='chaimir-harbor-chart-') as directory:
+        fixture = Path(directory)
+        lock_path = fixture / 'deploy/charts/harbor/bootstrap.lock.json'
+        lock_path.parent.mkdir(parents=True)
+        lock = json.loads((root / 'deploy/charts/harbor/bootstrap.lock.json').read_bytes())
+        lock['chart']['version'] = '99.4.3'
+        lock_path.write_text(json.dumps(lock), encoding='ascii')
+
+        module_path = fixture / 'images/lib/ImageMetadata.psm1'
+        module_path.parent.mkdir(parents=True)
+        source = (root / 'images/lib/ImageMetadata.psm1').read_text(encoding='utf-8-sig')
+        stub = r'''
+function Invoke-ChaimirDocker {
+    param([string[]]$Arguments, [int]$TimeoutSeconds)
+    if ($Arguments -notcontains 'verify-blob' -or $Arguments -notcontains '--private-infrastructure') {
+        throw "Unexpected Docker operation: $Arguments"
+    }
+    return @{ Code = 0; Text = 'controlled blob verification' }
+}
+'''
+        assert source.count('function Invoke-ChaimirDocker {') == 1
+        source = source.replace('function Invoke-ChaimirDocker {', 'function Unused-ChaimirDocker {')
+        module_path.write_text(source.replace('Export-ModuleMember', stub + '\nExport-ModuleMember', 1), encoding='utf-8-sig')
+
+        registry = 'registry.example.test'
+        digest = 'sha256:' + 'a' * 64
+        (fixture / 'harbor.env').write_text(
+            f'SUPPLY_CHAIN_REGISTRY={registry}\nSUPPLY_CHAIN_REGISTRY_ENDPOINT={registry}\n'
+            f'IMAGE_REGISTRY={registry}\nSUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://{registry}\n'
+            f'SUPPLY_CHAIN_COSIGN_IMAGE={registry}/cosign@{digest}\n'
+            'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=cosign\n'
+            'SUPPLY_CHAIN_HARBOR_BOOTSTRAP_EVIDENCE_PATH=evidence/bootstrap.json\n', encoding='ascii')
+        key = fixture / 'deploy/cosign/cosign.pub'
+        key.parent.mkdir()
+        key.touch()
+        evidence = fixture / 'evidence'
+        evidence.mkdir()
+
+        def write_blob(name, data):
+            (evidence / name).write_bytes(data)
+            return {'file': name, 'sha256': 'sha256:' + hashlib.sha256(data).hexdigest()}
+
+        bundle = write_blob('bundle.tar', b'controlled bundle') | {'signature_file': 'bundle.tar.sig'}
+        report = write_blob('trivy.json', b'{"Results":[]}')
+        sbom = write_blob('sbom.json', b'{}')
+        components = [dict(id=item['id'], repository=f"{registry}/{item['image']}", digest=digest,
+                           trivy_high=0, trivy_critical=0, trivy_report=report, sbom=sbom)
+                      for item in lock['topology']['components']]
+        (evidence / 'bootstrap.json').write_text(json.dumps(dict(schema_version=1, bundle=bundle,
+            chart_archive_sha256=lock['chart']['archive_sha256'], components=components)), encoding='ascii')
+        for signature in ('bootstrap.json.sig', 'bundle.tar.sig'):
+            (evidence / signature).touch()
+
+        def prepare():
+            command = "$env:PATH = ''; & $env:PREPARE_CHART -RepoRoot $PWD.Path -ConfigPath harbor.env"
+            return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=fixture,
+                                  env=os.environ | {'PREPARE_CHART': str(root / 'deploy/scripts/prepare-harbor-chart.ps1')},
+                                  capture_output=True, timeout=30)
+
+        output = fixture / '.tmp/harbor-bootstrap/chart'
+        missing = prepare()
+        assert missing.returncode != 0 and b'harbor-99.4.3.tgz' in missing.stderr, missing
+        assert missing.stdout.count(b'controlled blob verification') == 2, missing
+        (output / 'harbor-99.4.3.tgz').write_bytes(b'not the locked archive')
+        mismatch = prepare()
+        assert mismatch.returncode != 0 and lock['chart']['archive_sha256'].encode() in mismatch.stderr, mismatch
+        assert not (output / 'harbor').exists() and not (output / 'bootstrap-images.values.yaml').exists()
+    print('PASS Harbor preparation reads the Chart version from the lock and rejects mismatched local archives')
+
+check_harbor_chart_lock()
 
 snapshot_component = root / 'deploy/components/csi-snapshotter'
 snapshot_manifest = yaml.safe_load((root / 'images/infra/snapshot-controller/manifest.yaml').read_bytes())
