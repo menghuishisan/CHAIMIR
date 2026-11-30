@@ -45,106 +45,11 @@ jobs:
           fetch-depth: 0
       - id: detect
         name: 判断后端服务镜像是否需要重建
-        shell: bash
+        shell: pwsh
         env:
+          DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           REBUILD: ${{ inputs.rebuild }}
-        run: |
-          set -euo pipefail
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base="${{ github.event.pull_request.base.sha }}"
-          else
-            base="${{ github.event.before }}"
-          fi
-          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
-            base="$(git rev-parse HEAD^)"
-          fi
-          changed_paths="$(git diff --name-only "$base" HEAD)"
-          backend_required=false
-          migrate_required=false
-          cron_required=false
-          # 后端流水线独占三个 service 镜像；通用 images 流水线不再重复构建。
-          if printf '%s\n' "$changed_paths" | grep -E '^(backend/|deploy/ci/|images/lib/ImageMetadata\.psm1$)' >/dev/null; then
-            backend_required=true
-            migrate_required=true
-            cron_required=true
-          fi
-          if printf '%s\n' "$changed_paths" | grep -E '^images/service/backend/' >/dev/null; then
-            backend_required=true
-          fi
-          if printf '%s\n' "$changed_paths" | grep -E '^images/service/migrate/' >/dev/null; then
-            migrate_required=true
-          fi
-          if printf '%s\n' "$changed_paths" | grep -E '^images/service/cron/' >/dev/null; then
-            cron_required=true
-          fi
-          # migrate 镜像把平台 manifest 作为运行期目录复制进镜像。
-          if printf '%s\n' "$changed_paths" | grep -E '^images/(tool|infra|runtime|judger)/.+/manifest\.yaml$' >/dev/null; then
-            migrate_required=true
-          fi
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            backend_required=false
-            migrate_required=false
-            cron_required=false
-            case "$REBUILD" in
-              backend) backend_required=true ;;
-              migrate) migrate_required=true ;;
-              cron) cron_required=true ;;
-              *) exit 1 ;;
-            esac
-          fi
-          service_digest_stale() {
-            local service="$1"
-            local previous current
-            previous="$(git show "$base:images/image-digests.lock" 2>/dev/null | awk -v image="$service" '$1 == image { print $2 }')"
-            current="$(awk -v image="$service" '$1 == image { print $2 }' images/image-digests.lock)"
-            [[ ! "$current" =~ ^sha256:[0-9a-f]{64}$ || "$previous" == "$current" ]]
-          }
-          dependencies=(base/go-builder base/runtime-min infra/postgres)
-          for dependency in "${dependencies[@]}"; do
-            previous_digest="$(git show "$base:images/image-digests.lock" 2>/dev/null | awk -v image="$dependency" '$1 == image { print $2 }')"
-            current_digest="$(awk -v image="$dependency" '$1 == image { print $2 }' images/image-digests.lock)"
-            if [[ ! "$current_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              case "$dependency" in
-                base/go-builder|base/runtime-min)
-                  if [[ "$backend_required" == "true" || "$migrate_required" == "true" ]]; then
-                    echo "images/image-digests.lock 缺少有效 $dependency digest" >&2
-                    exit 1
-                  fi
-                  ;;
-                infra/postgres)
-                  if [[ "$cron_required" == "true" ]]; then
-                    echo "images/image-digests.lock 缺少有效 $dependency digest" >&2
-                    exit 1
-                  fi
-                  ;;
-              esac
-              continue
-            fi
-            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$previous_digest" != "$current_digest" ]]; then
-              case "$dependency" in
-                base/go-builder)
-                  if service_digest_stale service/backend; then backend_required=true; fi
-                  if service_digest_stale service/migrate; then migrate_required=true; fi
-                  if service_digest_stale service/cron; then cron_required=true; fi
-                  ;;
-                base/runtime-min)
-                  if service_digest_stale service/backend; then backend_required=true; fi
-                  if service_digest_stale service/migrate; then migrate_required=true; fi
-                  ;;
-                infra/postgres)
-                  if service_digest_stale service/cron; then cron_required=true; fi
-                  ;;
-              esac
-            fi
-          done
-          required=false
-          if [[ "$backend_required" == "true" || "$migrate_required" == "true" || "$cron_required" == "true" ]]; then
-            required=true
-          fi
-          echo "required=$required" >> "$GITHUB_OUTPUT"
-          echo "backend_required=$backend_required" >> "$GITHUB_OUTPUT"
-          echo "migrate_required=$migrate_required" >> "$GITHUB_OUTPUT"
-          echo "cron_required=$cron_required" >> "$GITHUB_OUTPUT"
+        run: ./deploy/ci/select-service-images.ps1 -Group backend -Base $env:DIFF_BASE -Rebuild $env:REBUILD
 
   verify-image-build:
     needs: detect-image-build

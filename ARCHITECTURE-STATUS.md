@@ -41,7 +41,7 @@
 | 安装／恢复 Make、CI 与直接发布 → `check-image-policy.sh` → policy-controller → 受保护工作负载 | 正式策略显式 enforce；控制器持有编译状态，调用方固定本次策略对象身份 | webhook 服务端 dry-run、同 UID/generation/spec、observedGeneration 和 Ready 全部成立才放行；旧 Ready、warn 和并发替换不能通过，真实验签仍待组合验收 |
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
-| CI 源码审查 → 服务验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；初始化容器 → 浏览器运行时配置 | 已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 前端仅在启动时接收部署形态和工具 origin；独立源码触发和发布交接已在本地核对，远端执行和实际组合尚缺证据 |
+| CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；初始化容器 → 浏览器运行时配置 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；前端只在启动时接收部署形态和工具 origin，远端执行和实际组合尚缺证据 |
 
 技术方案索引：Go/pgx/sqlc/PostgreSQL RLS，NATS/Redis，S3 接口，React/Vite/pnpm/Turbo，Kubernetes/Kustomize 与摘要锁定镜像。这里只记录观察到的职责，具体跨域使用逐条由源码与消费者证实。
 
@@ -442,7 +442,7 @@
 ## 当前任务池
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。
-2. 发布：为中间件、Ingress/webhook 与快照控制器提供真实 digest，为远端 ruleset 补齐前置证据。仅在隔离环境验证实际 Job、配置轮换和滚动。
+2. 发布：为中间件、Ingress/webhook 与快照控制器提供真实 digest，为远端 ruleset 补齐前置证据。当前 Git 锁缺 `infra/postgres`，`service/cron` 重建需等上游正式构建及晋升；不以旧产物或外部引用绕过。继续核对共享扫描配置与重建触发、前端镜像缓存输入。仅在隔离环境验证实际 Job、配置轮换和滚动。
 3. 契约与状态：M7 定义冻结、复制、重新发布和检查点绑定乱序已有空库门禁，M8 跨校历史读取已有 SQL 门禁和直调服务证据；真实 HTTP、M2 编译、并发提交、Worker 与消息链仍须在组合验收举证。
    M7 失败对账已统一按当前沙箱 ID 归属过滤同作用域并发创建的未绑定资源；现有生命周期与检查点测试纳入版本管理，纯源码副本验证通过；真实阶段激活、事件总线及引擎组合仍未验收。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境恢复后分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。
@@ -701,3 +701,10 @@
 - 已有 `source-contracts` 在同一次锁定依赖安装后执行三项前端检查，删除镜像作业里的重复步骤。前端镜像流程仍负责生产依赖审计与 Web 构建，发布继续依赖这两个检查。
 - PASS：用 pnpm 9.1.0 对 Git 源码副本执行离线冻结安装、五个包的 lint 与类型检查、274 个行为测试。当前工作区 Web 构建通过，Monaco 体积警告仍在任务池。两份工作流经 actionlint，并比对新旧 YAML 确认命令唯一、合并队列可达、发布条件与依赖门禁成立。
 - NOT_RUN：独立代理复审、GitHub 托管工作流、生产依赖在线审计、镜像启动、真实组合和浏览器。
+
+## 服务镜像输入判定收敛
+
+- 基线 `94742e1c`：用真实 Git 夹具执行旧流水线步骤，四个根上下文消费者漏判 `.dockerignore`；手动重建 Cron 时，即使 Go builder 缺失仍返回允许。按 Dockerfile、构建 action、镜像清单解析器和发布作业反查归属，确认路径比较须保留重命名前的输入。
+- 前后端流水线切换到共享选择器，删除原内联判定和手工基座列表。构建基座直接由构建 action 的同一解析器读取，选择器在输出任何结果前校验所有已选镜像的依赖。保留手动重建选择、产物晋升防回环、迁移目录输入和两组产物交接；不更改镜像内容、扫描规则或发布权限。
+- PASS：真实 Git 回归（根上下文、跨目录重命名、按服务和基座选取、仅产物晋升、手动选择、缺项与非法基线），已接入 `source-contracts`；`actionlint`、新旧工作流消费和发布条件结构比对、11 项工程审计及差异检查。复核当前锁：手动 Cron 重建确因 `infra/postgres` 未晋升被阻断。
+- NOT_RUN：独立代理复审、GitHub 托管执行、Docker/镜像、数据库、真实组合和浏览器。回归中的占位摘要仅用于独立临时 Git 仓库，未写入正式配置。

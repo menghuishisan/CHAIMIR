@@ -1,0 +1,140 @@
+"""Black-box the CI selector with real Git commits and production image metadata."""
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SELECTOR = 'deploy/ci/select-service-images.ps1'
+LOCK = 'images/image-digests.lock'
+BACKEND = ('backend', 'migrate', 'cron')
+SERVICES = (*BACKEND, 'frontend')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--powershell', default='pwsh')
+    args = parser.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix='chaimir-service-images-') as directory:
+        repo = Path(directory)
+        lock = {name: 'a' for name in (
+            'base/go-builder', 'base/runtime-min', 'base/node-builder', 'infra/postgres',
+            *(f'service/{service}' for service in SERVICES),
+        )}
+
+        def git(*cmd):
+            return subprocess.run(['git', *cmd], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+        def write(path, value='fixture\n'):
+            dest = repo / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(value, encoding='utf-8')
+
+        def write_lock(**changes):
+            write(LOCK, ''.join(f'{key} sha256:{value * 64}\n' for key, value in (lock | changes).items() if value))
+
+        def commit(name):
+            git('add', '-A')
+            git('commit', '--quiet', '--allow-empty', '-m', name)
+
+        git('init', '--quiet')
+        git('config', 'user.email', 'fixture@example.invalid')
+        git('config', 'user.name', 'Service Image Fixture')
+        for path in (SELECTOR, 'images/lib/ImageMetadata.psm1', *(
+            f'images/service/{service}/{name}' for service in SERVICES for name in ('Dockerfile', 'manifest.yaml')
+        )):
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / path, repo / path)
+        write_lock()
+        write('frontend/source.ts')
+        write('images/runtime/example/manifest.yaml')
+        commit('base')
+        base = git('rev-parse', 'HEAD')
+
+        def check(group, expected=(), *, rebuild='', error=None, diff_base=base):
+            output = repo / '.git' / 'selector-output'
+            output.write_text('', encoding='utf-8')
+            # Include the native exit-code propagation appended by GitHub Actions' pwsh runner.
+            script = f'./{SELECTOR} -Group $env:GROUP -Base $env:DIFF_BASE -Rebuild $env:REBUILD; exit $LASTEXITCODE'
+            result = subprocess.run([args.powershell, '-NoProfile', '-Command', script], cwd=repo,
+                                    env=os.environ | {'GITHUB_OUTPUT': str(output), 'GROUP': group,
+                                                      'DIFF_BASE': diff_base, 'REBUILD': rebuild}, capture_output=True)
+            lines = output.read_text(encoding='utf-8-sig').splitlines()
+            if error:
+                assert result.returncode != 0 and error.encode() in result.stderr and not lines, (group, result, lines)
+                return
+            assert result.returncode == 0, result.stderr.decode(errors='replace')
+            flags = dict(line.split('=', 1) for line in lines)
+            want = {'required': str(bool(expected)).lower()}
+            for service in BACKEND if group == 'backend' else ('frontend',):
+                want[f'{service}_required'] = str(service in expected).lower()
+            assert flags == want, (group, flags, want)
+
+        def scenario(name, *, paths=(), digests=None):
+            git('switch', '--quiet', '--detach', base)
+            for path in paths:
+                write(path)
+            if digests is not None:
+                write_lock(**digests)
+            commit(name)
+
+        scenario('root context', paths=('.dockerignore',))
+        check('backend', BACKEND)
+        check('frontend', ('frontend',), diff_base='0' * 40)
+        check('backend', ('cron',), rebuild='cron', diff_base='not-used')
+        check('frontend', error='Invalid frontend image rebuild', rebuild='cron')
+
+        scenario('front source rename out')
+        git('mv', 'frontend/source.ts', 'unrelated.ts')
+        commit('rename front input')
+        check('frontend', ('frontend',))
+        check('backend')
+
+        scenario('migrate catalog rename out')
+        git('mv', 'images/runtime/example/manifest.yaml', 'manifest.yaml')
+        commit('rename catalog input')
+        check('backend', ('migrate',))
+        check('frontend')
+
+        scenario('cron recipe change', paths=('images/service/cron/fixture',))
+        check('backend', ('cron',))
+
+        scenario('shared scan input', paths=('deploy/ci/trivy.yaml',))
+        check('backend', BACKEND)
+        check('frontend', ('frontend',))
+
+        scenario('promotion only', digests={'service/backend': 'b', 'service/frontend': 'b'})
+        check('backend')
+        check('frontend')
+
+        scenario('Go builder and one consumer promoted', digests={'base/go-builder': 'b', 'service/backend': 'b'})
+        check('backend', ('migrate', 'cron'))
+        check('frontend')
+
+        scenario('runtime and node builders promoted', digests={'base/runtime-min': 'b', 'base/node-builder': 'b'})
+        check('backend', ('backend', 'migrate'))
+        check('frontend', ('frontend',))
+
+        scenario('PostgreSQL promoted', digests={'infra/postgres': 'b'})
+        check('backend', ('cron',))
+        check('frontend')
+
+        scenario('Go builder missing', digests={'base/go-builder': None})
+        check('backend', rebuild='cron', error='base/go-builder')
+        check('frontend')
+
+        scenario('PostgreSQL missing', paths=('backend/go.mod',), digests={'infra/postgres': None})
+        check('backend', error='infra/postgres')
+        check('frontend')
+        check('backend', error='Cannot read tree', diff_base='0' * 39 + '1')
+
+    print('PASS service image selection and fail-closed dependency checks')
+
+
+if __name__ == '__main__':
+    main()

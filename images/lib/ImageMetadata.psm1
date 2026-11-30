@@ -417,16 +417,20 @@ function Read-ChaimirDigestFragments {
 function Read-ChaimirDigestLock {
     param(
         [string]$Path,
-        [switch]$Required
+        [switch]$Required,
+        [string[]]$Lines
     )
     $items = @{}
-    if (-not (Test-Path -LiteralPath $Path)) {
-        if ($Required) {
-            throw "缺少 digest 锁: $Path"
+    if (-not $PSBoundParameters.ContainsKey('Lines')) {
+        if (-not (Test-Path -LiteralPath $Path)) {
+            if ($Required) {
+                throw "缺少 digest 锁: $Path"
+            }
+            return $items
         }
-        return $items
+        $Lines = Get-Content -LiteralPath $Path
     }
-    foreach ($line in Get-Content -LiteralPath $Path) {
+    foreach ($line in $Lines) {
         $trimmed = $line.Trim()
         if ($trimmed -eq "" -or $trimmed.StartsWith("#")) {
             continue

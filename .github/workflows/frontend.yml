@@ -33,33 +33,11 @@ jobs:
           fetch-depth: 0
       - id: detect
         name: 判断前端服务镜像是否需要重建
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            base="${{ github.event.pull_request.base.sha }}"
-          else
-            base="${{ github.event.before }}"
-          fi
-          if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
-            base="$(git rev-parse HEAD^)"
-          fi
-          source_changed=false
-          changed_paths="$(git diff --name-only "$base" HEAD)"
-          if grep -Eq '^(frontend/|images/service/frontend/|deploy/ci/|images/lib/ImageMetadata\.psm1$)' <<< "$changed_paths"; then
-            source_changed=true
-          fi
-          previous_digest="$(git show "$base:images/image-digests.lock" 2>/dev/null | awk '$1 == "base/node-builder" { print $2 }')"
-          current_digest="$(awk '$1 == "base/node-builder" { print $2 }' images/image-digests.lock)"
-          if [[ -z "$current_digest" ]]; then
-            echo "images/image-digests.lock 缺少 base/node-builder" >&2
-            exit 1
-          fi
-          required=false
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$source_changed" == "true" || "$previous_digest" != "$current_digest" ]]; then
-            required=true
-          fi
-          echo "required=$required" >> "$GITHUB_OUTPUT"
+        shell: pwsh
+        env:
+          DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          REBUILD: ${{ github.event_name == 'workflow_dispatch' && 'frontend' || '' }}
+        run: ./deploy/ci/select-service-images.ps1 -Group frontend -Base $env:DIFF_BASE -Rebuild $env:REBUILD
 
   verify-image-build:
     needs: detect-image-build

@@ -1,0 +1,71 @@
+param(
+    [Parameter(Mandatory)][ValidateSet('backend', 'frontend')][string]$Group,
+    [string]$Base,
+    [string]$Rebuild
+)
+
+$ErrorActionPreference = 'Stop'
+Import-Module ./images/lib/ImageMetadata.psm1
+
+function Test-Changed([string[]]$Paths) {
+    $pathsChanged = @(git diff --name-only --no-renames $Base HEAD -- @Paths)
+    if ($LASTEXITCODE -ne 0) { throw "Cannot compare service image inputs against $Base" }
+    return $pathsChanged.Count -gt 0
+}
+
+$services = if ($Group -eq 'frontend') { @('frontend') } else { @('backend', 'migrate', 'cron') }
+$lockPath = 'images/image-digests.lock'
+$current = Read-ChaimirDigestLock -Path $lockPath -Required
+$previous = @{}
+if ($Rebuild) {
+    if ($Rebuild -cnotin $services) { throw "Invalid $Group image rebuild: $Rebuild" }
+} else {
+    if (-not $Base -or $Base -match '^0+$') {
+        $Base = git rev-parse HEAD^
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot determine the previous commit' }
+    }
+    if ($Base -cnotmatch '^[0-9a-f]{40}$') { throw "Invalid base commit: $Base" }
+    $previousLock = git ls-tree --name-only $Base -- $lockPath
+    if ($LASTEXITCODE -ne 0) { throw "Cannot read tree for base commit $Base" }
+    if ($previousLock) {
+        $revision = "${Base}:$lockPath"
+        $lines = @(git show $revision)
+        if ($LASTEXITCODE -ne 0) { throw "Cannot read $revision" }
+        $previous = Read-ChaimirDigestLock -Path $revision -Lines $lines
+    }
+}
+
+$sourceDir = if ($Group -eq 'frontend') { 'frontend/' } else { 'backend/' }
+$sharedChanged = -not $Rebuild -and (Test-Changed -Paths @(
+    $sourceDir, '.dockerignore', 'deploy/ci/build-scan-sign-push/', 'deploy/ci/trivy.yaml',
+    'images/lib/ImageMetadata.psm1'
+))
+
+$selected = @{}
+foreach ($service in $services) {
+    $logical = "service/$service"
+    $directory = "images/$logical"
+    $paths = @("$directory/")
+    if ($service -eq 'migrate') {
+        $paths += @('tool', 'infra', 'runtime', 'judger') | ForEach-Object { ":(glob)images/$_/**/manifest.yaml" }
+    }
+    if ($Rebuild -and $service -cne $Rebuild) { continue }
+    $sources = Get-ChaimirImageBuildSources -ManifestPath "$directory/manifest.yaml" `
+        -DockerfileText (Get-Content -LiteralPath "$directory/Dockerfile" -Raw)
+    $needsBuild = $Rebuild -or $sharedChanged -or (Test-Changed -Paths $paths)
+    if (-not $needsBuild -and $previous[$logical] -eq $current[$logical]) {
+        $needsBuild = [bool]($sources.Values | Where-Object {
+            -not $_.Contains('@') -and $previous[$_] -ne $current[$_]
+        })
+    }
+    if ($needsBuild) {
+        $null = Resolve-ChaimirImageBuildArguments -Sources $sources -Registry 'unused.invalid' -DigestLock $current
+        $selected[$service] = $true
+    }
+}
+
+$outputs = @("required=$($selected.Count -gt 0)".ToLowerInvariant())
+foreach ($service in $services) {
+    $outputs += "${service}_required=$($selected.ContainsKey($service))".ToLowerInvariant()
+}
+Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value $outputs -Encoding utf8
