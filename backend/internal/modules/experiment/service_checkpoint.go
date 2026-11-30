@@ -144,11 +144,12 @@ func (s *Service) currentCheckpointResults(ctx context.Context, inst ExperimentI
 func checkpointWithJudgeTask(result CheckpointResult, task contracts.JudgeTaskInfo, maxScore float64) CheckpointResult {
 	result.JudgeStatus = task.Status
 	result.Passed, result.Score, result.DetailRef = false, 0, ""
-	if task.Status == contracts.JudgeTaskStatusDone {
+	switch task.Status {
+	case contracts.JudgeTaskStatusDone:
 		result.Passed = task.Result.Passed
 		result.Score = scaledCheckpointScore(maxScore, task.Result.Score, task.Result.MaxScore)
 		result.DetailRef = task.Result.ResultRef
-	} else if task.Status == contracts.JudgeTaskStatusFailed {
+	case contracts.JudgeTaskStatusFailed:
 		result.DetailRef = "judge_failed"
 	}
 	return result

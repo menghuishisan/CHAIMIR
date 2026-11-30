@@ -1,0 +1,1635 @@
+// service_instance_test 验证当前判分、阶段编排与实例结算边界。
+package experiment
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"chaimir/internal/contracts"
+	"chaimir/internal/platform/audit"
+	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/tenant"
+	"chaimir/pkg/apperr"
+	"chaimir/pkg/logging"
+	"chaimir/pkg/snowflake"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type stageCreationProbe struct {
+	mu        sync.Mutex
+	sandboxes []contracts.SandboxCreateRequest
+	sims      []contracts.SimCreateSessionRequest
+	entered   chan string
+	release   chan struct{}
+	failAt    string
+	failure   error
+}
+
+type stageCreationSandbox struct {
+	contracts.SandboxService
+	probe *stageCreationProbe
+}
+
+func (s stageCreationSandbox) CreateSandbox(ctx context.Context, req contracts.SandboxCreateRequest) (contracts.SandboxInfo, error) {
+	s.probe.mu.Lock()
+	s.probe.sandboxes = append(s.probe.sandboxes, req)
+	s.probe.mu.Unlock()
+	code := req.CompositionSnapshot.Spec.ID
+	s.probe.entered <- code
+	<-s.probe.release
+	if code == s.probe.failAt {
+		return contracts.SandboxInfo{}, s.probe.failure
+	}
+	if err := ctx.Err(); err != nil {
+		return contracts.SandboxInfo{}, err
+	}
+	id := int64(91)
+	if code == "env-b" {
+		id++
+	}
+	return contracts.SandboxInfo{SandboxID: id, SourceRef: req.SourceRef, RuntimeCode: "evm", Status: contracts.SandboxStatusCreating}, nil
+}
+
+type stageCreationSim struct {
+	contracts.SimService
+	probe *stageCreationProbe
+}
+
+func (s stageCreationSim) CreateSession(ctx context.Context, req contracts.SimCreateSessionRequest) (contracts.SimSessionInfo, error) {
+	s.probe.mu.Lock()
+	s.probe.sims = append(s.probe.sims, req)
+	s.probe.mu.Unlock()
+	s.probe.entered <- req.PackageCode
+	<-s.probe.release
+	if req.PackageCode == s.probe.failAt {
+		return contracts.SimSessionInfo{}, s.probe.failure
+	}
+	if err := ctx.Err(); err != nil {
+		return contracts.SimSessionInfo{}, err
+	}
+	id := int64(81)
+	if req.PackageCode == "sim-b" {
+		id++
+	}
+	return contracts.SimSessionInfo{SessionID: id, SourceRef: req.SourceRef, PackageCode: req.PackageCode, Version: req.Version}, nil
+}
+
+func TestStageCreationWaitsForAllResourcesAndRetainsPartialSuccess(t *testing.T) {
+	for _, scenario := range []string{"success", "env-a", "sim-a", "sandbox unavailable", "simulation unavailable"} {
+		t.Run(scenario, func(t *testing.T) {
+			store, svc, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+			store.inst.GroupID = 3
+			store.members = []GroupMember{{StudentID: 7}, {StudentID: 8}}
+			probe := &stageCreationProbe{entered: make(chan string, 4), release: make(chan struct{}), failAt: scenario, failure: errors.New("engine creation failed")}
+			svc.sandbox, svc.sim = stageCreationSandbox{probe: probe}, stageCreationSim{probe: probe}
+			wantCalls := 4
+			switch scenario {
+			case "sandbox unavailable":
+				svc.sandbox, wantCalls = nil, 2
+			case "simulation unavailable":
+				svc.sim, wantCalls = nil, 2
+			}
+			envs := []EnvComponent{
+				{ID: "env-a", CompositionSnapshot: contracts.SandboxCompositionSnapshot{Spec: contracts.SandboxCompositionSpec{ID: "env-a"}}, InitCodeRef: "saved-code", InitScriptRef: "init-script"},
+				{ID: "env-b", CompositionSnapshot: contracts.SandboxCompositionSnapshot{Spec: contracts.SandboxCompositionSpec{ID: "env-b"}}, KeepAlive: true, KeepAliveMinutes: 10},
+			}
+			sims := []SimComponent{{ID: "sim-a", PackageCode: "sim-a", Version: "1", Seed: 4}, {ID: "sim-b", PackageCode: "sim-b", Version: "2", Seed: 5}}
+			type outcome struct {
+				sandboxes []SandboxRef
+				sims      []SimSessionRef
+				err       error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				sandboxes, simRefs, err := svc.createEngineResourcesForStage(ctx, store.inst, 2, envs, sims)
+				done <- outcome{sandboxes, simRefs, err}
+			}()
+			for range wantCalls {
+				select {
+				case <-probe.entered:
+				case <-time.After(time.Second):
+					close(probe.release)
+					<-done
+					t.Fatal("resource creation did not start concurrently")
+				}
+			}
+			select {
+			case got := <-done:
+				close(probe.release)
+				t.Fatalf("returned before resource creation finished: %+v", got)
+			default:
+			}
+			close(probe.release)
+			got := <-done
+			wantErr := probe.failure
+			wantSandbox, wantSim := 2, 2
+			switch scenario {
+			case "success":
+				wantErr = nil
+			case "env-a":
+				wantSandbox--
+			case "sim-a":
+				wantSim--
+			case "sandbox unavailable":
+				wantErr, wantSandbox = apperr.ErrExperimentSandboxUnavailable, 0
+			case "simulation unavailable":
+				wantErr, wantSim = apperr.ErrExperimentSimUnavailable, 0
+			}
+			if !errors.Is(got.err, wantErr) || len(got.sandboxes) != wantSandbox || len(got.sims) != wantSim {
+				t.Fatalf("lost partial resources or original error: %+v, want sandboxes=%d sims=%d error=%v", got, wantSandbox, wantSim, wantErr)
+			}
+			for _, ref := range got.sandboxes {
+				if ref.Stage != 2 || ref.SandboxID == 0 || ref.ComponentID == scenario || ref.RuntimeCode != "evm" {
+					t.Fatalf("sandbox reference changed: %+v", ref)
+				}
+			}
+			for _, ref := range got.sims {
+				if ref.Stage != 2 || ref.SessionID == 0 || ref.ComponentID == scenario {
+					t.Fatalf("simulation reference changed: %+v", ref)
+				}
+			}
+			for _, req := range probe.sandboxes {
+				if req.TenantID != store.inst.TenantID || req.OwnerAccountID != store.inst.OwnerAccountID || req.SourceRef != store.inst.SourceRef ||
+					req.ScopeRef != store.inst.ScopeRef || !reflect.DeepEqual(req.AuthorizedAccountIDs, []int64{7, 8}) ||
+					(req.CompositionSnapshot.Spec.ID == "env-a" && (req.InitCodeRef != "saved-code" || req.InitScriptRef != "init-script")) ||
+					(req.CompositionSnapshot.Spec.ID == "env-b" && (!req.KeepAlive || req.KeepAliveMinutes != 10)) {
+					t.Fatalf("sandbox creation request changed: %+v", req)
+				}
+			}
+			for _, req := range probe.sims {
+				if req.TenantID != store.inst.TenantID || req.OwnerAccountID != store.inst.OwnerAccountID || req.SourceRef != store.inst.SourceRef ||
+					req.ScopeRef != store.inst.ScopeRef || !reflect.DeepEqual(req.AuthorizedAccountIDs, []int64{7, 8}) || req.Version == "" || req.Seed == 0 {
+					t.Fatalf("simulation creation request changed: %+v", req)
+				}
+			}
+		})
+	}
+}
+
+func TestStageRequiresCurrentCompletedCheckpoint(t *testing.T) {
+	for _, status := range []int16{1, 2, 3, 4, 5} {
+		for _, minimum := range []float64{0, 20} {
+			t.Run(fmt.Sprintf("status_%d/minimum_%.0f", status, minimum), func(t *testing.T) {
+				store, service, ctx := newCheckpointLifecycle(t, status)
+				store.exp.Components.Stages[0].UnlockCondition.MinScore = minimum
+				wantAvailable := status == contracts.JudgeTaskStatusDone && minimum == 0
+				view, err := service.GetInstance(ctx, 21)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (view.Stages[0].Status == stageStatusAvailable) != wantAvailable {
+					t.Errorf("stage view used an incomplete judgement: %+v", view.Stages)
+				}
+				_, err = service.ActivateStage(ctx, 21, 2)
+				engine := service.sandbox.(*checkpointLifecycleSandbox)
+				if wantAvailable {
+					if err != nil || engine.created != 1 || store.resourceWrites != 1 {
+						t.Fatalf("completed checkpoint did not activate: %v, engine=%+v, writes=%d", err, engine, store.resourceWrites)
+					}
+				} else if !errors.Is(err, apperr.ErrExperimentInstanceStateInvalid) || engine.created != 0 || store.resourceWrites != 0 {
+					t.Fatalf("stale result activated a stage: error=%v, creates=%d, writes=%d", err, engine.created, store.resourceWrites)
+				}
+				if store.results[0].Score != 40 {
+					t.Fatal("stage projection wrote cached judgement")
+				}
+			})
+		}
+	}
+}
+
+func TestStageStopsWhenCurrentJudgementCannotBeRead(t *testing.T) {
+	store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+	want := errors.New("judge read failed")
+	service.judge.(*checkpointInputJudge).getErr = want
+	_, err := service.ActivateStage(ctx, 21, 2)
+	if !errors.Is(err, want) || service.sandbox.(*checkpointLifecycleSandbox).created != 0 || store.resourceWrites != 0 {
+		t.Fatalf("judge read failure allowed engine creation: %v", err)
+	}
+}
+
+func TestPausedStageMustResumeBeforeCreatingResources(t *testing.T) {
+	store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+	store.inst.Status = InstanceStatusPaused
+	_, err := service.ActivateStage(ctx, 21, 2)
+	if !errors.Is(err, apperr.ErrExperimentInstanceStateInvalid) || store.inst.Status != InstanceStatusPaused || service.sandbox.(*checkpointLifecycleSandbox).created != 0 || store.resourceWrites != 0 {
+		t.Fatalf("paused activation created resources or resumed the instance: error=%v, instance=%+v", err, store.inst)
+	}
+}
+
+func TestPausedActiveStageKeepsInstancePaused(t *testing.T) {
+	store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+	store.inst.Status = InstanceStatusPaused
+	store.inst.SandboxRefs = []SandboxRef{{ComponentID: "next-env", SandboxID: 83, Stage: 2}}
+	got, err := service.ActivateStage(ctx, 21, 2)
+	if err != nil || got.Status != InstanceStatusPaused || store.inst.Status != InstanceStatusPaused || service.sandbox.(*checkpointLifecycleSandbox).created != 0 || store.resourceWrites != 0 {
+		t.Fatalf("reading an active paused stage changed lifecycle: error=%v, response=%+v, stored=%+v", err, got, store.inst)
+	}
+}
+
+func TestStageRechecksBeforeBindingResources(t *testing.T) {
+	for _, change := range []string{"queued", "failed", "cancelled", "new submission", "new run", "paused", "judge read failed", "binding score changed"} {
+		t.Run(change, func(t *testing.T) {
+			store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+			engine := service.sandbox.(*checkpointLifecycleSandbox)
+			if change == "binding score changed" {
+				store.exp.Components.Sims = []SimComponent{{ID: "next-sim"}}
+				store.exp.Components.Stages[0].Components.Sims = []string{"next-sim"}
+				store.exp.Components.Stages[0].ParamBindings = []ParamBinding{{TargetComponent: "next-sim", TargetParam: "previous_score", SourceType: "checkpoint", SourceRef: "attempted", SourcePath: "score"}}
+				service.sim = &checkpointLifecycleSim{}
+			}
+			wantErr := error(apperr.ErrExperimentInstanceStateInvalid)
+			engine.onCreate = func() {
+				judge := service.judge.(*checkpointInputJudge)
+				task := judge.tasks[31]
+				switch change {
+				case "queued":
+					task.Status = contracts.JudgeTaskStatusQueued
+				case "failed":
+					task.Status = contracts.JudgeTaskStatusFailed
+				case "cancelled":
+					task.Status = contracts.JudgeTaskStatusCanceled
+				case "new submission":
+					store.results[0].ID, store.results[0].JudgeTaskRef = 102, "32"
+					judge.tasks[32] = contracts.JudgeTaskInfo{TaskID: 32, TenantID: 5, Status: contracts.JudgeTaskStatusQueued}
+				case "new run":
+					store.inst.ScopeRef = "new-run"
+				case "paused":
+					store.inst.Status = InstanceStatusPaused
+				case "judge read failed":
+					wantErr = errors.New("current judge unavailable")
+					judge.getErr = wantErr
+				case "binding score changed":
+					task.Result.Score = 75
+				}
+				judge.tasks[31] = task
+			}
+			_, err := service.ActivateStage(ctx, 21, 2)
+			if !errors.Is(err, wantErr) || engine.created != 1 || engine.destroyed != 1 || store.resourceWrites != 0 {
+				t.Fatalf("changed prerequisite attached stale resources: error=%v, engine=%+v, writes=%d", err, engine, store.resourceWrites)
+			}
+			if sim, ok := service.sim.(*checkpointLifecycleSim); ok && (sim.destroyed != 1 || sim.params["previous_score"] != float64(10)) {
+				t.Fatalf("stale bound simulation not compensated: %+v", sim)
+			}
+		})
+	}
+}
+
+func TestFinishSynchronizesCurrentCheckpointBeforeScoring(t *testing.T) {
+	for _, status := range []int16{1, 2, 3, 4, 5} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			store, service, ctx := newCheckpointLifecycle(t, status)
+			got, err := service.FinishInstance(ctx, 21)
+			if status == contracts.JudgeTaskStatusQueued || status == contracts.JudgeTaskStatusRunning {
+				if !errors.Is(err, apperr.ErrExperimentJudgePending) || store.scoreReads != 0 || len(store.outbox) != 0 || store.results[0].Score != 40 {
+					t.Fatalf("unfinished judgement was settled: error=%v, store=%+v", err, store)
+				}
+				return
+			}
+			want := float64(5)
+			if status == contracts.JudgeTaskStatusDone {
+				want += 10
+			}
+			if err != nil || got.Score != want || store.scoreReads != 1 || store.inst.Status != InstanceStatusRecycled || len(store.outbox) != 1 {
+				t.Fatalf("finish used cached score: error=%v, got=%+v, events=%d", err, got, len(store.outbox))
+			}
+			var scored contracts.ExperimentScoredEvent
+			if err := json.Unmarshal(store.outbox[0].Payload, &scored); err != nil {
+				t.Fatal(err)
+			}
+			if scored.Score != want || store.results[0].ID != 101 || store.results[0].BindingOutput["height"] != 8 {
+				t.Fatalf("settled result lost submission or event score: result=%+v, event=%+v", store.results, scored)
+			}
+			service.judge.(*checkpointInputJudge).getErr = errors.New("not needed on retry")
+			if _, err := service.FinishInstance(ctx, 21); err != nil || store.scoreReads != 1 || len(store.outbox) != 1 {
+				t.Fatalf("finish retry recalculated settled score: %v", err)
+			}
+		})
+	}
+}
+
+func TestFinishStopsWhenCurrentJudgementCannotBeRead(t *testing.T) {
+	store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+	want := errors.New("judge read failed")
+	service.judge.(*checkpointInputJudge).getErr = want
+	_, err := service.FinishInstance(ctx, 21)
+	if !errors.Is(err, want) || store.scoreReads != 0 || len(store.outbox) != 0 || store.inst.Status != InstanceStatusRunning {
+		t.Fatalf("finish ignored judge read failure: %v", err)
+	}
+}
+
+func TestReportGradeUsesCurrentCheckpointResults(t *testing.T) {
+	for _, instanceStatus := range []int16{InstanceStatusFinished, InstanceStatusRecycled} {
+		for _, judgeStatus := range []int16{1, 2, 3, 4, 5} {
+			t.Run(fmt.Sprintf("instance_%d/judge_%d", instanceStatus, judgeStatus), func(t *testing.T) {
+				store, service, ctx := newReportGradeLifecycle(t, judgeStatus)
+				store.inst.Status = instanceStatus
+				score := float64(20)
+				got, err := service.GradeReport(ctx, 51, GradeReportRequest{ManualScore: &score, SubmittedAt: store.report.SubmittedAt})
+				if judgeStatus == contracts.JudgeTaskStatusQueued || judgeStatus == contracts.JudgeTaskStatusRunning {
+					if !errors.Is(err, apperr.ErrExperimentJudgePending) || store.report.Status != ReportStatusSubmitted || store.scoreReads != 0 || len(store.outbox) != 0 {
+						t.Fatalf("grade settled pending judgement: error=%v, report=%+v, score=%v, events=%d", err, store.report, store.inst.Score, len(store.outbox))
+					}
+					return
+				}
+				want := score
+				if judgeStatus == contracts.JudgeTaskStatusDone {
+					want += 10
+				}
+				if err != nil || got.ManualScore == nil || *got.ManualScore != score || store.inst.Score != want || len(store.outbox) != 1 {
+					t.Fatalf("grade used cached checkpoint: error=%v, report=%+v, score=%v want=%v, events=%d", err, got, store.inst.Score, want, len(store.outbox))
+				}
+				var event contracts.ExperimentScoredEvent
+				if err := json.Unmarshal(store.outbox[0].Payload, &event); err != nil || event.Score != want {
+					t.Fatalf("grade event=%+v, error=%v", event, err)
+				}
+				if _, err := service.GradeReport(ctx, 51, GradeReportRequest{ManualScore: &score, SubmittedAt: store.report.SubmittedAt}); err != nil || len(store.outbox) != 1 {
+					t.Fatalf("unchanged grade emitted duplicate event: %v, events=%d", err, len(store.outbox))
+				}
+			})
+		}
+	}
+}
+
+func TestReportGradeRollsBackIncompleteSettlement(t *testing.T) {
+	for _, failure := range []string{"judge read", "checkpoint read", "checkpoint write", "score read", "event write"} {
+		t.Run(failure, func(t *testing.T) {
+			store, service, ctx := newReportGradeLifecycle(t, contracts.JudgeTaskStatusDone)
+			want := errors.New("injected " + failure)
+			store.failureAt, store.failure = failure, want
+			if failure == "judge read" {
+				service.judge.(*checkpointInputJudge).getErr = want
+			}
+			score := float64(20)
+			_, err := service.GradeReport(ctx, 51, GradeReportRequest{ManualScore: &score, SubmittedAt: store.report.SubmittedAt})
+			if !errors.Is(err, want) || store.report.Status != ReportStatusSubmitted || store.results[0].Score != 40 || store.inst.Score != 0 || len(store.outbox) != 0 {
+				t.Fatalf("incomplete grade committed: error=%v, report=%+v, checkpoint=%+v, score=%v, events=%d", err, store.report, store.results[0], store.inst.Score, len(store.outbox))
+			}
+		})
+	}
+}
+
+func TestActiveReportGradeDoesNotSettleInstance(t *testing.T) {
+	store, service, ctx := newReportGradeLifecycle(t, contracts.JudgeTaskStatusRunning)
+	store.inst.Status = InstanceStatusRunning
+	service.judge = nil
+	score := float64(0)
+	got, err := service.GradeReport(ctx, 51, GradeReportRequest{ManualScore: &score, SubmittedAt: store.report.SubmittedAt})
+	if err != nil || got.Status != ReportStatusGraded || got.ManualScore == nil || *got.ManualScore != 0 || store.scoreReads != 0 || len(store.outbox) != 0 {
+		t.Fatalf("active report grade incorrectly settled: report=%+v, error=%v", got, err)
+	}
+}
+
+type reportGradeStore struct {
+	*checkpointLifecycleStore
+	report ExperimentReport
+}
+
+func newReportGradeLifecycle(t *testing.T, judgeStatus int16) (*reportGradeStore, *Service, context.Context) {
+	t.Helper()
+	base, service, ctx := newCheckpointLifecycle(t, judgeStatus)
+	store := &reportGradeStore{checkpointLifecycleStore: base, report: ExperimentReport{ID: 51, TenantID: 5, InstanceID: 21, StudentID: 7, Status: ReportStatusSubmitted, SubmittedAt: time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)}}
+	store.inst.Status, store.exp.AuthorID = InstanceStatusFinished, 7
+	service.store, service.roles = store, reportGradeIdentity{}
+	return store, service, ctx
+}
+
+func (s *reportGradeStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	previous := s.report
+	err := s.checkpointLifecycleStore.TenantTx(ctx, tenantID, func(ctx context.Context, _ TxStore) error { return fn(ctx, s) })
+	if err != nil {
+		s.report = previous
+	}
+	return err
+}
+
+func (s *reportGradeStore) GetReport(context.Context, int64, int64) (ExperimentReport, error) {
+	return s.report, nil
+}
+
+func (s *reportGradeStore) GradeReport(_ context.Context, _, _ int64, score float64, comment string) (ExperimentReport, error) {
+	if !s.inTx || !s.locked {
+		s.t.Fatal("report grade outside instance lock")
+	}
+	s.report.Status, s.report.ManualScore, s.report.Comment = ReportStatusGraded, score, comment
+	return s.report, nil
+}
+
+func (s *reportGradeStore) SumScores(ctx context.Context, tenantID, instanceID int64) (float64, error) {
+	score, err := s.checkpointLifecycleStore.SumScores(ctx, tenantID, instanceID)
+	return score - 5 + s.report.ManualScore, err
+}
+
+func (s *reportGradeStore) UpdateInstanceScoreIfChanged(_ context.Context, _, _ int64, score float64) (ExperimentInstance, bool, error) {
+	changed := s.inst.Score != score
+	s.inst.Score = score
+	return s.inst, changed, nil
+}
+
+type reportGradeIdentity struct{ contracts.IdentityService }
+
+func (reportGradeIdentity) HasRole(context.Context, int64, string) (bool, error) { return false, nil }
+
+func (reportGradeIdentity) BatchGetAccounts(context.Context, int64, []int64) ([]contracts.AccountInfo, error) {
+	return []contracts.AccountInfo{{AccountID: 7, Name: "学生"}}, nil
+}
+
+func TestFinishRollsBackIncompleteSettlement(t *testing.T) {
+	for _, failure := range []string{"checkpoint read", "checkpoint write", "score read", "event write", "later pending task", "invalid task status", "missing judge", "invalid task reference"} {
+		t.Run(failure, func(t *testing.T) {
+			store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+			wantErr := errors.New("injected " + failure)
+			store.failureAt, store.failure = failure, wantErr
+			judge := service.judge.(*checkpointInputJudge)
+			switch failure {
+			case "later pending task":
+				store.exp.Components.Checkpoints = append(store.exp.Components.Checkpoints, CheckpointComponent{ID: "later", Score: 10})
+				store.results = append(store.results, CheckpointResult{ID: 102, TenantID: 5, InstanceID: 21, CheckpointID: "later", JudgeTaskRef: "32"})
+				judge.tasks[32] = contracts.JudgeTaskInfo{TaskID: 32, TenantID: 5, Status: contracts.JudgeTaskStatusQueued}
+				wantErr = apperr.ErrExperimentJudgePending
+			case "invalid task status":
+				judge.tasks[31] = contracts.JudgeTaskInfo{TaskID: 31, TenantID: 5, Status: 0}
+				wantErr = apperr.ErrExperimentCheckpointInvalid
+			case "missing judge":
+				service.judge = nil
+				wantErr = apperr.ErrExperimentJudgeUnavailable
+			case "invalid task reference":
+				store.results[0].JudgeTaskRef = "invalid"
+				wantErr = apperr.ErrExperimentCheckpointInvalid
+			}
+			_, err := service.FinishInstance(ctx, 21)
+			if !errors.Is(err, wantErr) || store.inst.Status != InstanceStatusRunning || store.results[0].Score != 40 || len(store.outbox) != 0 {
+				t.Fatalf("incomplete settlement was committed: error=%v, result=%+v, status=%d, events=%d", err, store.results, store.inst.Status, len(store.outbox))
+			}
+		})
+	}
+}
+
+func TestSandboxFailureRequiresCurrentResourceOwnership(t *testing.T) {
+	for _, change := range []string{"current sandbox", "another stage", "unbound loser", "before binding", "old scope"} {
+		t.Run(change, func(t *testing.T) {
+			store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+			store.inst.ScopeRef = store.inst.SourceRef + ":scope:101"
+			store.inst.SandboxRefs = []SandboxRef{{SandboxID: 81}}
+			event := contracts.SandboxFailedEvent{TenantID: 5, SandboxID: 81, SourceRef: store.inst.SourceRef, ScopeRef: store.inst.ScopeRef}
+			wantRecycles := 0
+			switch change {
+			case "current sandbox":
+				wantRecycles = 1
+			case "another stage":
+				store.inst.SandboxRefs = append(store.inst.SandboxRefs, SandboxRef{SandboxID: 82, Stage: 2})
+				wantRecycles = 1
+			case "unbound loser":
+				event.SandboxID = 82
+			case "before binding":
+				store.inst.Status = InstanceStatusCreating
+				store.inst.SandboxRefs = nil
+			case "old scope":
+				event.ScopeRef = store.inst.SourceRef + ":scope:202"
+			}
+			before := store.inst
+			engine := &sandboxFailureLifecycle{store: store, before: before, onRecycle: func() {}}
+			service.sandbox = engine
+			if err := service.HandleSandboxFailed(ctx, event); err != nil {
+				t.Fatal(err)
+			}
+			want := before
+			if wantRecycles != 0 {
+				want.Status = InstanceStatusError
+			}
+			if engine.recycles != wantRecycles || store.statusWrites != wantRecycles || !reflect.DeepEqual(store.inst, want) {
+				t.Fatalf("failure ownership: recycles=%d writes=%d instance=%+v; want recycles/writes=%d instance=%+v", engine.recycles, store.statusWrites, store.inst, wantRecycles, want)
+			}
+		})
+	}
+}
+
+func TestSandboxFailureCannotOverwriteNewerInstanceState(t *testing.T) {
+	for _, entry := range []string{"read", "event"} {
+		for _, change := range []string{"same run", "new stage", "replaced sandbox", "new run", "finished", "recycled", "released", "lock read failed", "status write failed"} {
+			t.Run(entry+"/"+change, func(t *testing.T) {
+				store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+				store.inst.ScopeRef = store.inst.SourceRef + ":scope:101"
+				store.inst.SandboxRefs = []SandboxRef{{SandboxID: 81}}
+				expected := store.inst
+				engine := &sandboxFailureLifecycle{store: store, before: expected}
+				service.sandbox = engine
+				var wantErr error
+				engine.onRecycle = func() {
+					switch change {
+					case "new stage":
+						store.inst.SandboxRefs = append(store.inst.SandboxRefs, SandboxRef{SandboxID: 82, Stage: 2})
+					case "replaced sandbox":
+						store.inst.SandboxRefs = []SandboxRef{{SandboxID: 82}}
+					case "new run":
+						store.inst.ScopeRef = store.inst.SourceRef + ":scope:202"
+						store.inst.SandboxRefs = []SandboxRef{{SandboxID: 82}}
+					case "finished":
+						store.inst.Status = InstanceStatusFinished
+					case "recycled":
+						store.inst.Status = InstanceStatusRecycled
+					case "released":
+						store.inst.Status = InstanceStatusReleased
+					case "lock read failed", "status write failed":
+						wantErr = errors.New(change)
+						store.failureAt, store.failure = change, wantErr
+					}
+				}
+				var err error
+				if entry == "read" {
+					_, err = service.GetInstance(ctx, 21)
+				} else {
+					err = service.HandleSandboxFailed(ctx, contracts.SandboxFailedEvent{TenantID: 5, SandboxID: 81, SourceRef: expected.SourceRef, ScopeRef: expected.ScopeRef})
+				}
+				if !errors.Is(err, wantErr) || engine.recycles != 1 {
+					t.Fatalf("failure entry error=%v, expected=%v, recycles=%d", err, wantErr, engine.recycles)
+				}
+				wantStatus, wantWrites := InstanceStatusRunning, 0
+				switch change {
+				case "same run", "new stage":
+					wantStatus, wantWrites = InstanceStatusError, 1
+				case "finished":
+					wantStatus = InstanceStatusFinished
+				case "recycled":
+					wantStatus = InstanceStatusRecycled
+				case "released":
+					wantStatus = InstanceStatusReleased
+				}
+				if store.inst.Status != wantStatus || store.statusWrites != wantWrites {
+					t.Fatalf("stale failure changed current instance: status=%d, writes=%d; want status=%d, writes=%d", store.inst.Status, store.statusWrites, wantStatus, wantWrites)
+				}
+				if change == "new run" && (store.inst.ScopeRef != expected.SourceRef+":scope:202" || store.inst.SandboxRefs[0].SandboxID != 82) {
+					t.Fatal("failure handling replaced the new environment")
+				}
+			})
+		}
+	}
+}
+
+func TestInstanceControlRechecksAfterEngineAction(t *testing.T) {
+	for _, action := range []string{"pause", "resume"} {
+		for _, change := range []string{"same run", "new run", "new stage", "new simulation", "finished", "recycled", "released", "error", "lock read failed", "status write failed", "engine failed"} {
+			t.Run(action+"/"+change, func(t *testing.T) {
+				store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+				if action == "resume" {
+					store.inst.Status = InstanceStatusPaused
+				}
+				store.inst.SandboxRefs = []SandboxRef{{SandboxID: 81}}
+				engine := &instanceControlSandbox{store: store}
+				service.sandbox = engine
+				wantErr := error(apperr.ErrExperimentInstanceStateInvalid)
+				engine.onAction = func() {
+					switch change {
+					case "same run":
+						wantErr = nil
+					case "new run":
+						store.inst.ScopeRef = "run-two"
+						store.inst.SandboxRefs = []SandboxRef{{SandboxID: 82}}
+					case "new stage":
+						store.inst.SandboxRefs = append(store.inst.SandboxRefs, SandboxRef{SandboxID: 82})
+					case "new simulation":
+						store.inst.SimSessionRefs = []SimSessionRef{{SessionID: 83}}
+					case "finished":
+						store.inst.Status = InstanceStatusFinished
+					case "recycled":
+						store.inst.Status = InstanceStatusRecycled
+					case "released":
+						store.inst.Status = InstanceStatusReleased
+					case "error":
+						store.inst.Status = InstanceStatusError
+					default:
+						wantErr = errors.New(change)
+						if change == "engine failed" {
+							engine.failure = wantErr
+						} else {
+							store.failureAt, store.failure = change, wantErr
+						}
+					}
+					engine.after = store.inst
+				}
+				var err error
+				if action == "pause" {
+					_, err = service.PauseInstance(ctx, 21)
+				} else {
+					_, err = service.ResumeInstance(ctx, 21)
+				}
+				if !errors.Is(err, wantErr) || engine.actions != 1 {
+					t.Fatalf("control error=%v, want=%v, actions=%d", err, wantErr, engine.actions)
+				}
+				wantWrites := 0
+				if change == "same run" {
+					wantWrites = 1
+					if action == "pause" {
+						engine.after.Status = InstanceStatusPaused
+					} else {
+						engine.after.Status = InstanceStatusRunning
+					}
+				}
+				if store.statusWrites != wantWrites || !reflect.DeepEqual(store.inst, engine.after) {
+					t.Fatalf("stale control overwrote current state: instance=%+v, want=%+v, writes=%d", store.inst, engine.after, store.statusWrites)
+				}
+			})
+		}
+	}
+}
+
+func TestResumeBindsNewResourcesOnce(t *testing.T) {
+	for _, original := range []int16{InstanceStatusReleased, InstanceStatusError} {
+		for _, change := range []string{"same run", "new run", "finished", "recycled", "lock read failed", "resource write failed", "cleanup failed"} {
+			t.Run(fmt.Sprintf("status_%d/%s", original, change), func(t *testing.T) {
+				store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+				store.inst.Status = original
+				store.exp.Components.Stages = nil
+				engine := &instanceControlSandbox{store: store}
+				service.sandbox = engine
+				wantErr := error(apperr.ErrExperimentInstanceStateInvalid)
+				engine.onAction = func() {
+					switch change {
+					case "same run":
+						wantErr = nil
+					case "new run", "cleanup failed":
+						store.inst.ScopeRef = "run-two"
+						store.inst.Status = InstanceStatusRunning
+						store.inst.SandboxRefs = []SandboxRef{{SandboxID: 82}}
+						if change == "cleanup failed" {
+							engine.recycleErr = errors.New("cleanup failed")
+						}
+					case "finished":
+						store.inst.Status = InstanceStatusFinished
+					case "recycled":
+						store.inst.Status = InstanceStatusRecycled
+					default:
+						wantErr = errors.New(change)
+						store.failureAt, store.failure = change, wantErr
+					}
+					engine.after = store.inst
+				}
+				got, err := service.ResumeInstance(ctx, 21)
+				if !errors.Is(err, wantErr) || (engine.recycleErr != nil && !errors.Is(err, engine.recycleErr)) || engine.actions != 1 {
+					t.Fatalf("resume error=%v, want=%v, actions=%d", err, wantErr, engine.actions)
+				}
+				if change == "same run" {
+					if store.resourceWrites != 1 || store.statusWrites != 0 || engine.recycles != 0 || got.Status != InstanceStatusRunning || store.inst.ScopeRef != engine.created.ScopeRef || len(got.Sandboxes) != 1 || got.Sandboxes[0].SandboxID != 91 {
+						t.Fatalf("rebuild was not committed once with current refs: got=%+v, resources=%d, statuses=%d, recycles=%d", got, store.resourceWrites, store.statusWrites, engine.recycles)
+					}
+				} else if store.resourceWrites != 0 || store.statusWrites != 0 || engine.recycles != 1 || !reflect.DeepEqual(store.inst, engine.after) {
+					t.Fatalf("stale rebuild replaced state or leaked its resources: instance=%+v, resources=%d, statuses=%d, recycles=%d", store.inst, store.resourceWrites, store.statusWrites, engine.recycles)
+				}
+			})
+		}
+	}
+}
+
+func TestResumeRejectsCreatingInstance(t *testing.T) {
+	store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+	store.inst.Status = InstanceStatusCreating
+	_, err := service.ResumeInstance(ctx, 21)
+	if !errors.Is(err, apperr.ErrExperimentInstanceStateInvalid) || store.statusWrites != 0 || store.resourceWrites != 0 {
+		t.Fatalf("resume promoted incomplete creation: %v, instance=%+v", err, store.inst)
+	}
+}
+
+func TestCreateRechecksBeforeBindingResources(t *testing.T) {
+	for _, change := range []string{"same run", "new run", "error", "recycled", "lock read failed", "resource write failed"} {
+		t.Run(change, func(t *testing.T) {
+			store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+			store.exp.Status, store.exp.CollabMode, store.exp.Components.Stages = ExperimentStatusPublished, CollabModeSolo, nil
+			engine := &instanceControlSandbox{store: store, initial: true}
+			service.sandbox = engine
+			wantErr := error(apperr.ErrExperimentInstanceStateInvalid)
+			engine.onAction = func() {
+				switch change {
+				case "same run":
+					wantErr = nil
+				case "new run":
+					store.inst.ScopeRef = "run-two"
+					store.inst.SandboxRefs = []SandboxRef{{SandboxID: 82}}
+				case "error":
+					store.inst.Status = InstanceStatusError
+				case "recycled":
+					store.inst.Status = InstanceStatusRecycled
+				default:
+					wantErr = errors.New(change)
+					store.failureAt, store.failure = change, wantErr
+				}
+				engine.after = store.inst
+			}
+			got, err := service.CreateInstance(ctx, 9, CreateInstanceRequest{})
+			if !errors.Is(err, wantErr) || engine.actions != 1 {
+				t.Fatalf("create error=%v, want=%v, actions=%d", err, wantErr, engine.actions)
+			}
+			if change == "same run" {
+				if store.resourceWrites != 1 || len(got.Sandboxes) != 1 || got.Sandboxes[0].SandboxID != 91 {
+					t.Fatalf("created resources missing: %+v", got)
+				}
+			} else if store.resourceWrites != 0 || engine.destroyed != 1 || !reflect.DeepEqual(store.inst, engine.after) {
+				t.Fatalf("creation replaced newer state or lost cleanup: state=%+v, resources=%d, destroyed=%d", store.inst, store.resourceWrites, engine.destroyed)
+			}
+		})
+	}
+}
+
+func TestResumeRetainsUnrecycledPartialResources(t *testing.T) {
+	for _, change := range []string{"same run", "new run", "resource write failed", "cleanup succeeds"} {
+		t.Run(change, func(t *testing.T) {
+			store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+			store.inst.Status = InstanceStatusReleased
+			store.exp.Components.Envs = append(store.exp.Components.Envs, EnvComponent{ID: "broken", InitCodeRef: "broken"})
+			store.exp.Components.Stages = []StageConfig{{Stage: 1, Components: StageComponents{Envs: []string{"next-env"}}}, {Stage: 2, Components: StageComponents{Envs: []string{"broken"}}}}
+			engine := &instanceControlSandbox{store: store, createErr: errors.New("component failed"), recycleErr: errors.New("cleanup failed")}
+			service.sandbox = engine
+			engine.onAction = func() {
+				switch change {
+				case "new run":
+					store.inst.ScopeRef, store.inst.Status = "run-two", InstanceStatusRunning
+				case "resource write failed":
+					store.failureAt, store.failure = change, errors.New(change)
+				case "cleanup succeeds":
+					engine.recycleErr = nil
+				}
+				engine.after = store.inst
+			}
+			_, err := service.ResumeInstance(ctx, 21)
+			if !errors.Is(err, engine.createErr) || (engine.recycleErr != nil && !errors.Is(err, engine.recycleErr)) || engine.recycles != 1 {
+				t.Fatalf("partial rebuild lost failure or cleanup: error=%v, recycles=%d", err, engine.recycles)
+			}
+			if change == "same run" {
+				if store.inst.Status != InstanceStatusError || store.inst.ScopeRef != engine.created.ScopeRef || len(store.inst.SandboxRefs) != 1 || store.inst.SandboxRefs[0].SandboxID != 91 || store.resourceWrites != 1 || store.statusWrites != 0 {
+					t.Fatalf("partial resources not retained for retry: %+v", store.inst)
+				}
+			} else if store.resourceWrites != 0 || store.statusWrites != 0 || !reflect.DeepEqual(store.inst, engine.after) {
+				t.Fatalf("failed partial cleanup changed current instance: %+v", store.inst)
+			}
+			if change == "new run" && !errors.Is(err, apperr.ErrExperimentInstanceStateInvalid) || change == "resource write failed" && !errors.Is(err, store.failure) {
+				t.Fatalf("partial cleanup lost persistence conflict: %v", err)
+			}
+		})
+	}
+}
+
+func TestResumeRechecksSharedInstanceAuthorization(t *testing.T) {
+	for _, change := range []string{"same members", "removed caller", "added member", "authorization failed"} {
+		t.Run(change, func(t *testing.T) {
+			store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+			store.inst.Status, store.inst.OwnerAccountID, store.inst.GroupID = InstanceStatusReleased, 8, 11
+			store.members = []GroupMember{{StudentID: 7}, {StudentID: 8}}
+			store.exp.Components.Stages = nil
+			engine := &instanceControlSandbox{store: store}
+			service.sandbox = engine
+			var wantErr error
+			engine.onAction = func() {
+				switch change {
+				case "removed caller":
+					store.members = store.members[1:]
+					wantErr = apperr.ErrExperimentInstanceAccessDenied
+				case "added member":
+					store.members = append(store.members, GroupMember{StudentID: 9})
+				case "authorization failed":
+					wantErr = errors.New("authorization failed")
+					engine.authorizationErr = wantErr
+				}
+			}
+			_, err := service.ResumeInstance(ctx, 21)
+			if !errors.Is(err, wantErr) || !reflect.DeepEqual(engine.created.AuthorizedAccountIDs, []int64{7, 8}) {
+				t.Fatalf("rebuild used invalid initial authorization: error=%v, accounts=%v", err, engine.created.AuthorizedAccountIDs)
+			}
+			if wantErr != nil {
+				if engine.recycles != 1 || store.resourceWrites != 0 || store.inst.Status != InstanceStatusReleased {
+					t.Fatalf("unauthorized resources attached: %+v", store.inst)
+				}
+			} else if store.resourceWrites != 1 || !reflect.DeepEqual(engine.authorized, groupMemberAccountIDs(store.members)) {
+				t.Fatalf("shared instance retained stale authorization: %v", engine.authorized)
+			}
+		})
+	}
+}
+
+func TestInstanceRecycleRechecksCurrentResources(t *testing.T) {
+	for _, entry := range []string{"worker", "course", "finish", "event"} {
+		changes := []string{"same run", "new run", "new stage", "new simulation", "released", "finished", "already recycled", "lock read failed", "status write failed", "engine failed"}
+		if entry == "finish" || entry == "event" {
+			changes = []string{"same run", "score changed", "already recycled", "lock read failed", "status write failed", "engine failed"}
+		}
+		for _, change := range changes {
+			t.Run(entry+"/"+change, func(t *testing.T) {
+				store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+				store.inst.SandboxRefs = []SandboxRef{{SandboxID: 81}}
+				if entry == "finish" || entry == "event" {
+					store.inst.Status = InstanceStatusFinished
+				}
+				service.cfg.RecycleBatchSize = 1
+				engine := &instanceRecycleSandbox{store: store, before: store.inst}
+				service.sandbox = engine
+				var wantErr error
+				engine.onRecycle = func() {
+					switch change {
+					case "new run":
+						store.inst.ScopeRef, store.inst.Status = "run-two", InstanceStatusRunning
+						store.inst.SandboxRefs = []SandboxRef{{SandboxID: 82}}
+						wantErr = apperr.ErrExperimentInstanceStateInvalid
+					case "new stage":
+						store.inst.SandboxRefs = append(store.inst.SandboxRefs, SandboxRef{SandboxID: 82})
+						wantErr = apperr.ErrExperimentInstanceStateInvalid
+					case "new simulation":
+						store.inst.SimSessionRefs = []SimSessionRef{{SessionID: 83}}
+						wantErr = apperr.ErrExperimentInstanceStateInvalid
+					case "released":
+						store.inst.Status = InstanceStatusReleased
+						wantErr = apperr.ErrExperimentInstanceStateInvalid
+					case "finished":
+						store.inst.Status, store.inst.Score = InstanceStatusFinished, 33
+						wantErr = apperr.ErrExperimentInstanceStateInvalid
+					case "score changed":
+						store.inst.Score = 33
+					case "already recycled":
+						store.inst.Status = InstanceStatusRecycled
+					case "lock read failed", "status write failed":
+						wantErr = errors.New(change)
+						store.failureAt, store.failure = change, wantErr
+					case "engine failed":
+						wantErr = errors.New(change)
+						engine.failure = wantErr
+					}
+					engine.after = store.inst
+				}
+				var err error
+				switch entry {
+				case "worker":
+					err = service.RunRecycleOnce(ctx)
+				case "course":
+					err = service.HandleCourseEnded(ctx, contracts.TeachingCourseEndedEvent{TenantID: 5, CourseID: 3})
+				case "finish":
+					_, err = service.FinishInstance(ctx, 21)
+				case "event":
+					err = service.HandleSandboxRecycled(ctx, contracts.SandboxRecycledEvent{TenantID: 5, SandboxID: 81, SourceRef: store.inst.SourceRef})
+				}
+				if !errors.Is(err, wantErr) || engine.recycles != 1 {
+					t.Fatalf("recycle error=%v, want=%v, recycles=%d", err, wantErr, engine.recycles)
+				}
+				wantWrites := 0
+				if change == "same run" || change == "score changed" {
+					wantWrites, engine.after.Status = 1, InstanceStatusRecycled
+				}
+				if store.statusWrites != wantWrites || !reflect.DeepEqual(store.inst, engine.after) {
+					t.Fatalf("recycle overwrote newer resources or state: state=%+v, want=%+v, writes=%d", store.inst, engine.after, store.statusWrites)
+				}
+			})
+		}
+	}
+}
+
+func TestResumeReleasesPreviousSimulationBeforeRebuild(t *testing.T) {
+	for _, oldStatus := range []int16{InstanceStatusReleased, InstanceStatusError} {
+		for _, failRecycle := range []bool{false, true} {
+			t.Run(fmt.Sprintf("status_%d/fail_%t", oldStatus, failRecycle), func(t *testing.T) {
+				store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+				store.inst.Status = oldStatus
+				store.inst.SimSessionRefs = []SimSessionRef{{SessionID: 81}}
+				store.exp.Components = ComponentConfig{Sims: []SimComponent{{ID: "sim"}}}
+				sim := &instanceRecoverySim{old: store.inst}
+				if failRecycle {
+					sim.recycleErr = errors.New("old session could not be archived")
+				}
+				service.sandbox, service.sim = nil, sim
+				got, err := service.ResumeInstance(ctx, 21)
+				if !errors.Is(err, sim.recycleErr) || sim.recycles != 1 {
+					t.Fatalf("old session cleanup failed: error=%v, recycles=%d", err, sim.recycles)
+				}
+				if failRecycle {
+					if sim.creates != 0 || store.resourceWrites != 0 || !reflect.DeepEqual(store.inst, sim.old) {
+						t.Fatalf("failed cleanup allowed new session: %+v", store.inst)
+					}
+				} else if sim.creates != 1 || got.Status != InstanceStatusRunning || len(got.Sims) != 1 || got.Sims[0].SessionID != 91 {
+					t.Fatalf("simulation-only recovery did not bind a new session: %+v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestFinishAttemptsBothEngineCleanups(t *testing.T) {
+	store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+	store.inst.Status = InstanceStatusFinished
+	store.inst.SandboxRefs = []SandboxRef{{SandboxID: 81}}
+	store.inst.SimSessionRefs = []SimSessionRef{{SessionID: 82}}
+	sandbox := &instanceRecycleSandbox{store: store, before: store.inst, onRecycle: func() {}, failure: errors.New("sandbox cleanup failed")}
+	sim := &instanceRecoverySim{old: store.inst, recycleErr: errors.New("simulation cleanup failed")}
+	service.sandbox, service.sim = sandbox, sim
+	_, err := service.FinishInstance(ctx, 21)
+	if !errors.Is(err, sandbox.failure) || !errors.Is(err, sim.recycleErr) || sandbox.recycles != 1 || sim.recycles != 1 || store.statusWrites != 0 {
+		t.Fatalf("finish lost an engine cleanup: error=%v, sandbox=%d, sim=%d, writes=%d", err, sandbox.recycles, sim.recycles, store.statusWrites)
+	}
+}
+
+func TestStageCompensationAttemptsBothEngines(t *testing.T) {
+	for _, failedEngine := range []string{"sandbox", "simulation", "both", "missing sandbox", "missing simulation"} {
+		t.Run(failedEngine, func(t *testing.T) {
+			store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+			sandboxErr, simErr := errors.New("sandbox destroy failed"), errors.New("simulation destroy failed")
+			engine := &instanceControlSandbox{store: store, created: contracts.SandboxCreateRequest{SourceRef: store.inst.SourceRef}}
+			sim := &instanceDestroySim{sourceRef: store.inst.SourceRef}
+			if failedEngine == "sandbox" || failedEngine == "both" {
+				engine.recycleErr = sandboxErr
+			}
+			if failedEngine == "simulation" || failedEngine == "both" {
+				sim.destroyErr = simErr
+			}
+			service.sandbox, service.sim = engine, sim
+			if failedEngine == "missing sandbox" {
+				service.sandbox = nil
+				sandboxErr = apperr.ErrExperimentSandboxUnavailable
+			}
+			if failedEngine == "missing simulation" {
+				service.sim = nil
+				simErr = apperr.ErrExperimentSimUnavailable
+			}
+			err := service.destroyCreatedStageResources(ctx, store.inst, []SandboxRef{{SandboxID: 91}}, []SimSessionRef{{SessionID: 82}})
+			wantSandbox, wantSim := 1, 1
+			if failedEngine == "missing sandbox" {
+				wantSandbox = 0
+			}
+			if failedEngine == "missing simulation" {
+				wantSim = 0
+			}
+			if err == nil || engine.destroyed != wantSandbox || sim.destroyed != wantSim {
+				t.Fatalf("compensation stopped before both engines: error=%v, sandbox=%d, simulation=%d", err, engine.destroyed, sim.destroyed)
+			}
+			if failedEngine == "sandbox" || failedEngine == "both" || failedEngine == "missing sandbox" {
+				if !errors.Is(err, sandboxErr) {
+					t.Fatalf("sandbox error missing: %v", err)
+				}
+			}
+			if failedEngine == "simulation" || failedEngine == "both" || failedEngine == "missing simulation" {
+				if !errors.Is(err, simErr) {
+					t.Fatalf("simulation error missing: %v", err)
+				}
+			}
+		})
+	}
+}
+
+type stageCleanupSandbox struct {
+	contracts.SandboxService
+	destroy func(context.Context, contracts.SandboxControlRequest) error
+	recycle func(context.Context, contracts.SandboxRecycleRequest) error
+}
+
+func (s stageCleanupSandbox) DestroySandbox(ctx context.Context, req contracts.SandboxControlRequest) error {
+	return s.destroy(ctx, req)
+}
+
+func (s stageCleanupSandbox) RecycleByScopeRef(ctx context.Context, req contracts.SandboxRecycleRequest) error {
+	return s.recycle(ctx, req)
+}
+
+type stageCleanupSim struct {
+	contracts.SimService
+	destroy func(context.Context, contracts.SimDestroySessionRequest) error
+	recycle func(context.Context, contracts.SimRecycleRequest) error
+}
+
+func (s stageCleanupSim) DestroySession(ctx context.Context, req contracts.SimDestroySessionRequest) error {
+	return s.destroy(ctx, req)
+}
+
+func (s stageCleanupSim) RecycleByScopeRef(ctx context.Context, req contracts.SimRecycleRequest) error {
+	return s.recycle(ctx, req)
+}
+
+func TestExperimentCleanupSurvivesRequestCancellation(t *testing.T) {
+	cleanupErr := errors.New("sandbox cleanup failed")
+	for _, scopeCleanup := range []bool{false, true} {
+		for _, tc := range []struct {
+			name                     string
+			cancelled, expired, wait bool
+			failure                  error
+		}{
+			{name: "active request"},
+			{name: "cancelled request", cancelled: true},
+			{name: "expired request", expired: true},
+			{name: "cancelled request and cleanup failure", cancelled: true, failure: cleanupErr},
+			{name: "cleanup deadline", cancelled: true, wait: true, failure: context.DeadlineExceeded},
+		} {
+			t.Run(fmt.Sprintf("scope_%t/%s", scopeCleanup, tc.name), func(t *testing.T) {
+				store, svc, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+				svc.cfg.CleanupTimeoutSeconds = 1
+				if tc.expired {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+					defer cancel()
+				} else if tc.cancelled {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithCancel(ctx)
+					cancel()
+				}
+				check := func(cleanupCtx context.Context, tenantID int64, sourceRef string) {
+					t.Helper()
+					deadline, bounded := cleanupCtx.Deadline()
+					if !bounded || time.Until(deadline) > time.Second {
+						t.Fatal("cleanup requires its own shared deadline")
+					}
+					id, ok := tenant.FromContext(cleanupCtx)
+					if !ok || id.TenantID != 5 || id.AccountID != 7 || logging.TraceFromContext(cleanupCtx) != "r51-checkpoint" || tenantID != 5 || sourceRef != store.inst.SourceRef || store.inTx {
+						t.Fatal("cleanup lost identity, trace or scope, or held a transaction")
+					}
+				}
+				sandboxCalls, simCalls := 0, 0
+				var done <-chan struct{}
+				sandbox := stageCleanupSandbox{destroy: func(cleanupCtx context.Context, req contracts.SandboxControlRequest) error {
+					sandboxCalls++
+					if cleanupCtx.Err() != nil || req.SandboxID != 91 {
+						t.Fatalf("request cancellation prevented cleanup or targeted another sandbox: %v", cleanupCtx.Err())
+					}
+					check(cleanupCtx, req.TenantID, req.SourceRef)
+					done = cleanupCtx.Done()
+					if tc.wait {
+						<-done
+						return cleanupCtx.Err()
+					}
+					return tc.failure
+				}}
+				sim := stageCleanupSim{destroy: func(cleanupCtx context.Context, req contracts.SimDestroySessionRequest) error {
+					simCalls++
+					check(cleanupCtx, req.TenantID, req.SourceRef)
+					if req.SessionID != 82 || cleanupCtx.Done() != done || (!tc.wait && cleanupCtx.Err() != nil) {
+						t.Fatal("simulation cleanup changed deadline, scope or inherited cancellation")
+					}
+					return cleanupCtx.Err()
+				}}
+				sandbox.recycle = func(cleanupCtx context.Context, req contracts.SandboxRecycleRequest) error {
+					if req.ScopeRef != store.inst.ScopeRef || req.Reason != "rollback" {
+						t.Fatal("sandbox cleanup lost its run scope or reason")
+					}
+					return sandbox.destroy(cleanupCtx, contracts.SandboxControlRequest{TenantID: req.TenantID, SourceRef: req.SourceRef, SandboxID: 91})
+				}
+				sim.recycle = func(cleanupCtx context.Context, req contracts.SimRecycleRequest) error {
+					if req.ScopeRef != store.inst.ScopeRef || req.Reason != "rollback" {
+						t.Fatal("simulation cleanup lost its run scope or reason")
+					}
+					return sim.destroy(cleanupCtx, contracts.SimDestroySessionRequest{TenantID: req.TenantID, SourceRef: req.SourceRef, SessionID: 82})
+				}
+				svc.sandbox, svc.sim = sandbox, sim
+				var err error
+				if scopeCleanup {
+					store.inst.SandboxRefs = []SandboxRef{{SandboxID: 91}}
+					store.inst.SimSessionRefs = []SimSessionRef{{SessionID: 82}}
+					err = svc.recycleEngines(ctx, store.inst, "rollback")
+				} else {
+					err = svc.destroyCreatedStageResources(ctx, store.inst, []SandboxRef{{SandboxID: 91}}, []SimSessionRef{{SessionID: 82}})
+				}
+				if !errors.Is(err, tc.failure) || sandboxCalls != 1 || simCalls != 1 {
+					t.Fatalf("cleanup lost error or skipped an engine: error=%v sandbox=%d simulation=%d", err, sandboxCalls, simCalls)
+				}
+				select {
+				case <-done:
+				default:
+					t.Fatal("cleanup deadline was not released on return")
+				}
+			})
+		}
+	}
+}
+
+type instanceRecoverySim struct {
+	contracts.SimService
+	old               ExperimentInstance
+	recycles, creates int
+	recycleErr        error
+}
+
+func (s *instanceRecoverySim) RecycleByScopeRef(_ context.Context, req contracts.SimRecycleRequest) error {
+	if req.TenantID != s.old.TenantID || req.SourceRef != s.old.SourceRef || req.ScopeRef != s.old.ScopeRef {
+		return errors.New("simulation cleanup used wrong scope")
+	}
+	s.recycles++
+	return s.recycleErr
+}
+
+func (s *instanceRecoverySim) CreateSession(_ context.Context, req contracts.SimCreateSessionRequest) (contracts.SimSessionInfo, error) {
+	if s.recycles != 1 || s.recycleErr != nil || req.TenantID != s.old.TenantID || req.SourceRef != s.old.SourceRef || req.ScopeRef == s.old.ScopeRef {
+		return contracts.SimSessionInfo{}, errors.New("new simulation created before old session cleanup or in the wrong scope")
+	}
+	s.creates++
+	return contracts.SimSessionInfo{SessionID: 91, TenantID: req.TenantID, SourceRef: req.SourceRef}, nil
+}
+
+type instanceDestroySim struct {
+	contracts.SimService
+	sourceRef  string
+	destroyed  int
+	destroyErr error
+}
+
+func (s *instanceDestroySim) DestroySession(_ context.Context, req contracts.SimDestroySessionRequest) error {
+	if req.TenantID != 5 || req.SourceRef != s.sourceRef || req.SessionID != 82 {
+		return errors.New("simulation destroy used wrong scope")
+	}
+	s.destroyed++
+	return s.destroyErr
+}
+
+type instanceRecycleSandbox struct {
+	contracts.SandboxService
+	store     *checkpointLifecycleStore
+	before    ExperimentInstance
+	after     ExperimentInstance
+	onRecycle func()
+	recycles  int
+	failure   error
+}
+
+func (*instanceRecycleSandbox) GetSandbox(_ context.Context, tenantID, sandboxID int64) (contracts.SandboxInfo, error) {
+	return contracts.SandboxInfo{TenantID: tenantID, SandboxID: sandboxID, Status: contracts.SandboxStatusDestroyed}, nil
+}
+
+func (s *instanceRecycleSandbox) RecycleByScopeRef(_ context.Context, req contracts.SandboxRecycleRequest) error {
+	if s.store.inTx || req.TenantID != s.before.TenantID || req.SourceRef != s.before.SourceRef || req.ScopeRef != s.before.ScopeRef {
+		return errors.New("recycle used wrong scope or held transaction")
+	}
+	s.recycles++
+	s.onRecycle()
+	return s.failure
+}
+
+type instanceControlSandbox struct {
+	contracts.SandboxService
+	store            *checkpointLifecycleStore
+	onAction         func()
+	after            ExperimentInstance
+	created          contracts.SandboxCreateRequest
+	actions          int
+	recycles         int
+	failure          error
+	recycleErr       error
+	createErr        error
+	initial          bool
+	destroyed        int
+	authorized       []int64
+	authorizationErr error
+}
+
+func (s *instanceControlSandbox) PauseSandbox(_ context.Context, req contracts.SandboxControlRequest) error {
+	if s.store.inTx || req.TenantID != 5 || req.SandboxID != 81 || req.SourceRef != s.store.inst.SourceRef {
+		return errors.New("control used wrong scope or held transaction")
+	}
+	s.actions++
+	s.onAction()
+	return s.failure
+}
+
+func (s *instanceControlSandbox) ResumeSandbox(ctx context.Context, req contracts.SandboxControlRequest) error {
+	return s.PauseSandbox(ctx, req)
+}
+
+func (s *instanceControlSandbox) CreateSandbox(_ context.Context, req contracts.SandboxCreateRequest) (contracts.SandboxInfo, error) {
+	if s.store.inTx || req.TenantID != 5 || req.SourceRef != s.store.inst.SourceRef || (!s.initial && req.ScopeRef == s.store.inst.ScopeRef) {
+		return contracts.SandboxInfo{}, errors.New("rebuild used old scope or held transaction")
+	}
+	if req.InitCodeRef == "broken" {
+		return contracts.SandboxInfo{}, s.createErr
+	}
+	s.created = req
+	s.actions++
+	s.onAction()
+	return contracts.SandboxInfo{SandboxID: 91, TenantID: req.TenantID, SourceRef: req.SourceRef, ScopeRef: req.ScopeRef}, nil
+}
+
+func (s *instanceControlSandbox) RecycleByScopeRef(_ context.Context, req contracts.SandboxRecycleRequest) error {
+	if s.store.inTx || req.TenantID != 5 || req.SourceRef != s.created.SourceRef || req.ScopeRef != s.created.ScopeRef {
+		return errors.New("cleanup targeted another run or held transaction")
+	}
+	s.recycles++
+	return s.recycleErr
+}
+
+func (s *instanceControlSandbox) DestroySandbox(_ context.Context, req contracts.SandboxControlRequest) error {
+	if s.store.inTx || req.TenantID != 5 || req.SourceRef != s.created.SourceRef || req.SandboxID != 91 {
+		return errors.New("destroy targeted another resource or held transaction")
+	}
+	s.destroyed++
+	return s.recycleErr
+}
+
+func (*instanceControlSandbox) GetSandbox(_ context.Context, tenantID, sandboxID int64) (contracts.SandboxInfo, error) {
+	return contracts.SandboxInfo{TenantID: tenantID, SandboxID: sandboxID, Status: contracts.SandboxStatusReady}, nil
+}
+
+func (s *instanceControlSandbox) UpdateSandboxAuthorizedAccounts(_ context.Context, req contracts.SandboxAuthorizedAccountsRequest) error {
+	if !s.store.inTx || !s.store.locked || req.TenantID != 5 || req.SourceRef != s.created.SourceRef || req.SandboxID != 91 {
+		return errors.New("authorization update outside binding lock or scope")
+	}
+	s.authorized = append([]int64(nil), req.AuthorizedAccountIDs...)
+	return s.authorizationErr
+}
+
+type sandboxFailureLifecycle struct {
+	contracts.SandboxService
+	store     *checkpointLifecycleStore
+	before    ExperimentInstance
+	onRecycle func()
+	recycles  int
+}
+
+func (s *sandboxFailureLifecycle) GetSandbox(_ context.Context, tenantID, sandboxID int64) (contracts.SandboxInfo, error) {
+	if tenantID != s.before.TenantID || sandboxID != 81 {
+		return contracts.SandboxInfo{}, errors.New("failure read changed sandbox scope")
+	}
+	return contracts.SandboxInfo{SandboxID: sandboxID, TenantID: tenantID, Status: contracts.SandboxStatusFailed}, nil
+}
+
+func (s *sandboxFailureLifecycle) RecycleByScopeRef(_ context.Context, req contracts.SandboxRecycleRequest) error {
+	if s.store.inTx || req.TenantID != s.before.TenantID || req.SourceRef != s.before.SourceRef || req.ScopeRef != s.before.ScopeRef {
+		return errors.New("failure cleanup targeted another run or ran in transaction")
+	}
+	s.recycles++
+	s.onRecycle()
+	return nil
+}
+
+type checkpointLifecycleStore struct {
+	checkpointViewStore
+	t              *testing.T
+	inst           ExperimentInstance
+	exp            Experiment
+	inTx           bool
+	locked         bool
+	resourceWrites int
+	statusWrites   int
+	scoreReads     int
+	outbox         []ExperimentEventOutbox
+	failureAt      string
+	failure        error
+	members        []GroupMember
+}
+
+func newCheckpointLifecycle(t *testing.T, status int16) (*checkpointLifecycleStore, *Service, context.Context) {
+	t.Helper()
+	store := &checkpointLifecycleStore{
+		t:    t,
+		inst: ExperimentInstance{ID: 21, TenantID: 5, OwnerAccountID: 7, ExperimentID: 9, SourceRef: "experiment:2026:instance:21", ScopeRef: "run-one", Status: InstanceStatusRunning},
+		exp: Experiment{ID: 9, TenantID: 5, Components: ComponentConfig{
+			Envs:        []EnvComponent{{ID: "next-env"}},
+			Checkpoints: []CheckpointComponent{{ID: "attempted", Score: 40}},
+			Stages:      []StageConfig{{Stage: 2, Components: StageComponents{Envs: []string{"next-env"}}, UnlockCondition: &UnlockCondition{Type: "checkpoint", CheckpointID: "attempted"}}},
+		}},
+	}
+	store.results = []CheckpointResult{{ID: 101, TenantID: 5, InstanceID: 21, CheckpointID: "attempted", JudgeTaskRef: "31", Passed: true, Score: 40, BindingOutput: map[string]any{"height": 8}}}
+	generator, err := snowflake.NewNode(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	judge := &checkpointInputJudge{tasks: map[int64]contracts.JudgeTaskInfo{31: {TaskID: 31, TenantID: 5, Status: status, Result: contracts.JudgeTaskResult{Passed: true, Score: 25, MaxScore: 100}}}}
+	service := &Service{store: store, judge: judge, sandbox: &checkpointLifecycleSandbox{store: store}, audit: checkpointLifecycleAudit{}, ids: generator, cfg: config.ExperimentConfig{CleanupTimeoutSeconds: 1, EventOutboxBatchSize: 1, EventOutboxMaxAttempts: 1}}
+	ctx := logging.WithTrace(tenant.WithContext(context.Background(), tenant.Identity{TenantID: 5, AccountID: 7}), "r51-checkpoint")
+	return store, service, ctx
+}
+
+func (s *checkpointLifecycleStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	if s.inTx || tenantID != 5 {
+		s.t.Fatalf("invalid experiment transaction: nested=%v, tenant=%d", s.inTx, tenantID)
+	}
+	s.inTx, s.locked = true, false
+	previous, results, eventCount := s.inst, append([]CheckpointResult(nil), s.results...), len(s.outbox)
+	defer func() { s.inTx, s.locked = false, false }()
+	if err := fn(ctx, s); err != nil {
+		s.inst, s.results, s.outbox = previous, results, s.outbox[:eventCount]
+		return err
+	}
+	return nil
+}
+
+func (s *checkpointLifecycleStore) GetInstance(context.Context, int64, int64) (ExperimentInstance, error) {
+	return s.inst, nil
+}
+
+func (*checkpointLifecycleStore) LockInstanceCreation(context.Context, int64) error { return nil }
+
+func (*checkpointLifecycleStore) GetActiveOwnerInstance(context.Context, int64, int64, int64) (ExperimentInstance, error) {
+	return ExperimentInstance{}, pgx.ErrNoRows
+}
+
+func (s *checkpointLifecycleStore) CreateInstance(_ context.Context, inst ExperimentInstance) (ExperimentInstance, error) {
+	inst.Status = InstanceStatusCreating
+	s.inst = inst
+	return inst, nil
+}
+
+func (s *checkpointLifecycleStore) GetInstanceForUpdate(context.Context, int64, int64) (ExperimentInstance, error) {
+	if s.failureAt == "lock read failed" {
+		return ExperimentInstance{}, s.failure
+	}
+	s.locked = true
+	return s.inst, nil
+}
+
+func (s *checkpointLifecycleStore) GetInstanceBySourceRef(_ context.Context, tenantID int64, sourceRef string) (ExperimentInstance, error) {
+	if tenantID != s.inst.TenantID || sourceRef != s.inst.SourceRef {
+		return ExperimentInstance{}, errors.New("failure event changed instance scope")
+	}
+	return s.inst, nil
+}
+
+func (s *checkpointLifecycleStore) ListGroupMembers(context.Context, int64, int64) ([]GroupMember, error) {
+	return append([]GroupMember(nil), s.members...), nil
+}
+
+func (s *checkpointLifecycleStore) GetGroupForUpdate(context.Context, int64, int64) (ExperimentGroup, error) {
+	return ExperimentGroup{ID: s.inst.GroupID, TenantID: s.inst.TenantID, ExperimentID: s.inst.ExperimentID}, nil
+}
+
+func (s *checkpointLifecycleStore) GetExperiment(context.Context, int64, int64) (Experiment, error) {
+	return s.exp, nil
+}
+
+func (s *checkpointLifecycleStore) ListCheckpoints(context.Context, int64, int64) ([]CheckpointResult, error) {
+	if s.failureAt == "checkpoint read" {
+		return nil, s.failure
+	}
+	return s.results, nil
+}
+
+func (s *checkpointLifecycleStore) UpdateInstanceResources(_ context.Context, _, _ int64, scope string, sandboxes []SandboxRef, sims []SimSessionRef, status int16) (ExperimentInstance, error) {
+	if s.failureAt == "resource write failed" {
+		return ExperimentInstance{}, s.failure
+	}
+	s.resourceWrites++
+	s.inst.ScopeRef, s.inst.SandboxRefs, s.inst.SimSessionRefs, s.inst.Status = scope, sandboxes, sims, status
+	return s.inst, nil
+}
+
+func (s *checkpointLifecycleStore) UpsertCheckpoint(_ context.Context, result CheckpointResult) (CheckpointResult, error) {
+	if !s.locked || result.TenantID != 5 || result.InstanceID != 21 {
+		s.t.Fatal("checkpoint write outside instance lock or scope")
+	}
+	if s.failureAt == "checkpoint write" {
+		return CheckpointResult{}, s.failure
+	}
+	for index, previous := range s.results {
+		if previous.CheckpointID == result.CheckpointID {
+			s.results[index] = result
+			return result, nil
+		}
+	}
+	return CheckpointResult{}, errors.New("checkpoint not found")
+}
+
+func (s *checkpointLifecycleStore) SumScores(context.Context, int64, int64) (float64, error) {
+	s.scoreReads++
+	if s.failureAt == "score read" {
+		return 0, s.failure
+	}
+	score := float64(5) // 已批改报告仍由现有汇总契约计入。
+	for _, result := range s.results {
+		score += result.Score
+	}
+	return score, nil
+}
+
+func (s *checkpointLifecycleStore) FinishInstance(_ context.Context, _, _ int64, score float64) (ExperimentInstance, error) {
+	s.inst.Status, s.inst.Score = InstanceStatusFinished, score
+	return s.inst, nil
+}
+
+func (s *checkpointLifecycleStore) SetInstanceStatus(_ context.Context, _, _ int64, status int16) (ExperimentInstance, error) {
+	if s.failureAt == "status write failed" {
+		return ExperimentInstance{}, s.failure
+	}
+	s.statusWrites++
+	s.inst.Status = status
+	return s.inst, nil
+}
+
+func (*checkpointLifecycleStore) HasPendingInstanceReports(context.Context, int64, int64) (bool, error) {
+	return false, nil
+}
+
+func (s *checkpointLifecycleStore) CreateExperimentEventOutbox(_ context.Context, event ExperimentEventOutbox) (ExperimentEventOutbox, error) {
+	if !s.locked {
+		s.t.Fatal("score event outside instance lock")
+	}
+	if s.failureAt == "event write" {
+		return ExperimentEventOutbox{}, s.failure
+	}
+	s.outbox = append(s.outbox, event)
+	return event, nil
+}
+
+func (s *checkpointLifecycleStore) PrivilegedTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
+	if s.inTx {
+		s.t.Fatal("outbox drain before score commit")
+	}
+	return fn(ctx, s)
+}
+
+func (*checkpointLifecycleStore) ClaimPendingExperimentEventOutbox(context.Context, int32, int32, time.Time, time.Time) ([]ExperimentEventOutbox, error) {
+	return nil, nil // 本夹具只验证事务载荷，不模拟消息投递。
+}
+
+func (s *checkpointLifecycleStore) ClaimRecyclableInstances(context.Context, int, int, int32) ([]ExperimentInstance, error) {
+	return []ExperimentInstance{s.inst}, nil
+}
+
+func (s *checkpointLifecycleStore) ListLiveInstancesByCourse(context.Context, int64, int64) ([]ExperimentInstance, error) {
+	return []ExperimentInstance{s.inst}, nil
+}
+
+type checkpointLifecycleSandbox struct {
+	contracts.SandboxService
+	store              *checkpointLifecycleStore
+	created, destroyed int
+	onCreate           func()
+}
+
+func (s *checkpointLifecycleSandbox) CreateSandbox(_ context.Context, req contracts.SandboxCreateRequest) (contracts.SandboxInfo, error) {
+	if s.store.inTx || req.TenantID != 5 || req.SourceRef != s.store.inst.SourceRef || req.ScopeRef != "run-one" {
+		return contracts.SandboxInfo{}, errors.New("stage creation used wrong transaction or scope")
+	}
+	s.created++
+	if s.onCreate != nil {
+		s.onCreate()
+	}
+	return contracts.SandboxInfo{SandboxID: 81, TenantID: req.TenantID, SourceRef: req.SourceRef, ScopeRef: req.ScopeRef}, nil
+}
+
+func (s *checkpointLifecycleSandbox) DestroySandbox(_ context.Context, req contracts.SandboxControlRequest) error {
+	if s.store.inTx || req.TenantID != 5 || req.SandboxID != 81 || req.SourceRef != s.store.inst.SourceRef {
+		return errors.New("stage compensation used wrong transaction or scope")
+	}
+	s.destroyed++
+	return nil
+}
+
+type checkpointLifecycleAudit struct{}
+
+func (checkpointLifecycleAudit) Write(context.Context, audit.Entry) error { return nil }
+
+type checkpointLifecycleSim struct {
+	contracts.SimService
+	params    map[string]any
+	destroyed int
+}
+
+func (s *checkpointLifecycleSim) CreateSession(_ context.Context, req contracts.SimCreateSessionRequest) (contracts.SimSessionInfo, error) {
+	s.params = req.InitParams
+	return contracts.SimSessionInfo{SessionID: 82, TenantID: req.TenantID, SourceRef: req.SourceRef}, nil
+}
+
+func (s *checkpointLifecycleSim) DestroySession(context.Context, contracts.SimDestroySessionRequest) error {
+	s.destroyed++
+	return nil
+}
+
+func TestGetInstanceProjectsCurrentJudgeStatus(t *testing.T) {
+	for _, status := range []int16{contracts.JudgeTaskStatusQueued, contracts.JudgeTaskStatusRunning, contracts.JudgeTaskStatusDone, contracts.JudgeTaskStatusFailed, contracts.JudgeTaskStatusCanceled} {
+		t.Run(map[int16]string{1: "queued", 2: "judging", 3: "done", 4: "failed", 5: "cancelled"}[status], func(t *testing.T) {
+			store := &checkpointViewStore{results: []CheckpointResult{{CheckpointID: "attempted", JudgeTaskRef: "31", Passed: true, Score: 40}}}
+			judge := &checkpointInputJudge{tasks: map[int64]contracts.JudgeTaskInfo{31: {TaskID: 31, TenantID: 5, Status: status, Result: contracts.JudgeTaskResult{Passed: true, Score: 50, MaxScore: 100}}}}
+			ctx := tenant.WithContext(context.Background(), tenant.Identity{TenantID: 5, AccountID: 7})
+			got, err := (&Service{store: store, judge: judge}).GetInstance(ctx, 21)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := json.Marshal(got.Checkpoints[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("CHECKPOINT_VIEW %d %s", status, encoded)
+			var wire map[string]any
+			if err := json.Unmarshal(encoded, &wire); err != nil {
+				t.Fatal(err)
+			}
+			wantScore := float64(0)
+			if status == contracts.JudgeTaskStatusDone {
+				wantScore = 20
+			}
+			if wire["judge_status"] != float64(status) || got.Checkpoints[0].Score != wantScore || got.Checkpoints[0].Passed != (status == contracts.JudgeTaskStatusDone) {
+				t.Fatalf("current task status=%d, view=%s", status, encoded)
+			}
+			if store.results[0].Score != 40 {
+				t.Fatal("read projection mutated stored result")
+			}
+		})
+	}
+}
+
+func TestGetInstanceDoesNotInventStatusWhenJudgeReadFails(t *testing.T) {
+	want := errors.New("judge status unavailable")
+	store := &checkpointViewStore{results: []CheckpointResult{{CheckpointID: "attempted", JudgeTaskRef: "31", Passed: true, Score: 40}}}
+	ctx := tenant.WithContext(context.Background(), tenant.Identity{TenantID: 5, AccountID: 7})
+	got, err := (&Service{store: store, judge: &checkpointInputJudge{getErr: want}}).GetInstance(ctx, 21)
+	if !errors.Is(err, want) || len(got.Checkpoints) != 0 {
+		t.Fatalf("read failure=%v, view=%+v", err, got)
+	}
+}
+
+type checkpointViewStore struct {
+	Store
+	TxStore
+	results []CheckpointResult
+}
+
+func (s *checkpointViewStore) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
+	return fn(ctx, s)
+}
+
+func (s *checkpointViewStore) GetInstance(context.Context, int64, int64) (ExperimentInstance, error) {
+	return ExperimentInstance{ID: 21, TenantID: 5, OwnerAccountID: 7, ExperimentID: 9, Status: InstanceStatusRunning, SandboxRefs: []SandboxRef{}, SimSessionRefs: []SimSessionRef{}}, nil
+}
+
+func (s *checkpointViewStore) GetExperiment(context.Context, int64, int64) (Experiment, error) {
+	return Experiment{ID: 9, Components: ComponentConfig{Checkpoints: []CheckpointComponent{{ID: "unjudged", Score: 60}, {ID: "attempted", Score: 40}}}}, nil
+}
+
+func (s *checkpointViewStore) ListCheckpoints(context.Context, int64, int64) ([]CheckpointResult, error) {
+	return s.results, nil
+}
+
+func (s *checkpointViewStore) TouchInstance(ctx context.Context, tenantID, instanceID int64) (ExperimentInstance, error) {
+	return s.GetInstance(ctx, tenantID, instanceID)
+}
+
+// GetInstance 只能返回真实判分记录；检查点定义已由实验题面单独提供。
+func TestGetInstanceDoesNotInventCheckpointResults(t *testing.T) {
+	ctx := tenant.WithContext(context.Background(), tenant.Identity{TenantID: 5, AccountID: 7})
+	tests := []struct {
+		name    string
+		results []CheckpointResult
+	}{
+		{name: "fresh"},
+		{name: "one attempted", results: []CheckpointResult{{CheckpointID: "attempted", JudgeTaskRef: "31", Passed: false, Score: 10, BindingOutput: map[string]any{"height": float64(8)}}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &checkpointViewStore{results: tt.results}
+			judge := &checkpointInputJudge{tasks: map[int64]contracts.JudgeTaskInfo{31: {TaskID: 31, TenantID: 5, Status: contracts.JudgeTaskStatusDone, Result: contracts.JudgeTaskResult{Score: 25, MaxScore: 100}}}}
+			got, err := (&Service{store: store, judge: judge}).GetInstance(ctx, 21)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("WORKBENCH_INSTANCE %s", raw)
+			for i := range tt.results {
+				tt.results[i].JudgeStatus = contracts.JudgeTaskStatusDone
+			}
+			want := instanceDTOFromModel(ExperimentInstance{}, tt.results).Checkpoints
+			if !reflect.DeepEqual(got.Checkpoints, want) {
+				t.Fatalf("checkpoint results = %+v; want actual records %+v", got.Checkpoints, want)
+			}
+		})
+	}
+}
+
+// TestShouldReconcileReleasedInstance 只允许活跃和暂停实例参与沙箱回收对账。
+func TestShouldReconcileReleasedInstance(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int16
+		want   bool
+	}{
+		{name: "running", status: InstanceStatusRunning, want: true},
+		{name: "paused", status: InstanceStatusPaused, want: true},
+		{name: "creating", status: InstanceStatusCreating, want: false},
+		{name: "released", status: InstanceStatusReleased, want: false},
+		{name: "error", status: InstanceStatusError, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := shouldReconcileReleasedInstance(tt.status); got != tt.want {
+				t.Fatalf("shouldReconcileReleasedInstance(%d) = %v, want %v", tt.status, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestInstanceCanReconcileSandboxFailure 只允许仍可能持有引擎资源的状态进入失败对账。
+func TestInstanceCanReconcileSandboxFailure(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int16
+		want   bool
+	}{
+		{name: "creating", status: InstanceStatusCreating, want: true},
+		{name: "running", status: InstanceStatusRunning, want: true},
+		{name: "paused", status: InstanceStatusPaused, want: true},
+		{name: "error", status: InstanceStatusError, want: true},
+		{name: "finished", status: InstanceStatusFinished, want: false},
+		{name: "recycled", status: InstanceStatusRecycled, want: false},
+		{name: "released", status: InstanceStatusReleased, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := instanceCanReconcileSandboxFailure(tt.status); got != tt.want {
+				t.Fatalf("instanceCanReconcileSandboxFailure(%d) = %v, want %v", tt.status, got, tt.want)
+			}
+		})
+	}
+}

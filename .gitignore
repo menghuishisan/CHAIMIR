@@ -35,6 +35,8 @@ coverage.*
 # 独立回归与性能门禁随源码版本化，其余历史测试保留为本地审查材料。
 backend/**/*_test.go
 !backend/internal/modules/identity/session_current_test.go
+!backend/internal/modules/experiment/service_instance_test.go
+!backend/internal/modules/experiment/service_checkpoint_test.go
 !backend/internal/modules/sandbox/service_terminal_recheck_test.go
 !backend/internal/modules/sandbox/service_volume_contract_test.go
 !backend/internal/modules/sandbox/service_lifecycle_test.go
