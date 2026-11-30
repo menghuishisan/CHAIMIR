@@ -37,6 +37,7 @@ dry_run existing-workloads-wait
 grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
 # Parse actual rendered objects; Python/PyYAML is shared with release checks.
 python - <<'PY'
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -44,6 +45,54 @@ import tempfile
 import yaml
 
 root = Path.cwd().parent
+
+def image_digest_artifacts():
+    action_path = 'deploy/ci/build-scan-sign-push'
+    module_path = 'images/lib/ImageMetadata.psm1'
+    action = yaml.safe_load((root / action_path / 'action.yml').read_text(encoding='utf-8'))
+    steps = action['runs']['steps']
+    producer = next(step for step in steps if step.get('id') == 'digest-lock')
+    proof = next(step for step in steps if 'cosign verify-attestation ' in step.get('run', ''))
+    assert steps.index(producer) > steps.index(proof) and 'if' not in producer
+    assert action['outputs']['digest-lock']['value'] == '${{ steps.digest-lock.outputs.path }}'
+    for workflow in ('backend', 'frontend', 'image-build-wave'):
+        data = yaml.safe_load((root / '.github/workflows' / f'{workflow}.yml').read_text(encoding='utf-8'))
+        for job in data['jobs'].values():
+            steps = job.get('steps', [])
+            builds = [step for step in steps if step.get('uses') == './' + action_path]
+            if not builds:
+                continue
+            uploads = [step for step in steps if step.get('uses', '').startswith('actions/upload-artifact@')]
+            expected = ['${{ steps.' + step['id'] + '.outputs.digest-lock }}' for step in builds]
+            assert len(uploads) == 1 and uploads[0]['with']['path'].splitlines() == expected, workflow
+            break
+        else:
+            raise AssertionError(f'{workflow}: missing shared image build action')
+
+    shell = shutil.which('pwsh') or shutil.which('powershell')
+    assert shell, 'PowerShell is required for the image digest artifact test'
+    with tempfile.TemporaryDirectory(prefix='chaimir-digest-artifact-') as directory:
+        workspace = Path(directory)
+        (workspace / module_path).parent.mkdir(parents=True)
+        shutil.copyfile(root / module_path, workspace / module_path)
+        output = workspace / 'github-output'
+        logical, digest = 'service/cron', 'sha256:' + 'a' * 64
+        command = "$ErrorActionPreference = 'Stop'\n" + producer['run']
+
+        def produce(value):
+            return subprocess.run([shell, '-NoProfile', '-Command', command], cwd=workspace, capture_output=True,
+                                  env=os.environ | {'GITHUB_OUTPUT': str(output), 'LOGICAL': logical, 'DIGEST': value})
+
+        failed = produce(digest.upper())
+        assert failed.returncode != 0 and not output.exists() and not list(workspace.glob('**/*.lock')), failed
+        success = produce(digest)
+        assert success.returncode == 0, success
+        key, _, path = output.read_text(encoding='utf-8-sig').strip().partition('=')
+        assert key == 'path' and (workspace / path).read_bytes() == f'{logical} {digest}\n'.encode('ascii')
+    print('PASS verified image digest artifacts use one writer and reject invalid output')
+
+image_digest_artifacts()
+
 names = ('acceptance', 'staging', 'prod-saas', 'prod-school')
 def backup_budget(base, overlay):
     result = subprocess.run(['kubectl', 'kustomize', str(base / 'deploy/overlays' / overlay)], capture_output=True, check=True)

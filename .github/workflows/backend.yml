@@ -185,24 +185,13 @@ jobs:
           registry-password: ${{ secrets.HARBOR_PASSWORD }}
           cosign-key: ${{ secrets.COSIGN_KEY }}
           cosign-password: ${{ secrets.COSIGN_PASSWORD }}
-      - name: 写入后端服务 digest 片段
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p image-digest-artifacts
-          if [[ "${{ needs.detect-image-build.outputs.backend_required }}" == "true" ]]; then
-            printf '%s %s\n' 'service/backend' '${{ steps.backend-image.outputs.digest }}' > image-digest-artifacts/service-backend.lock
-          fi
-          if [[ "${{ needs.detect-image-build.outputs.migrate_required }}" == "true" ]]; then
-            printf '%s %s\n' 'service/migrate' '${{ steps.migrate-image.outputs.digest }}' > image-digest-artifacts/service-migrate.lock
-          fi
-          if [[ "${{ needs.detect-image-build.outputs.cron_required }}" == "true" ]]; then
-            printf '%s %s\n' 'service/cron' '${{ steps.cron-image.outputs.digest }}' > image-digest-artifacts/service-cron.lock
-          fi
       - id: upload-digests
         name: 上传后端服务 digest 片段
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: image-digest-backend-services-${{ github.run_attempt }}
-          path: image-digest-artifacts/*.lock
+          path: |
+            ${{ steps.backend-image.outputs.digest-lock }}
+            ${{ steps.migrate-image.outputs.digest-lock }}
+            ${{ steps.cron-image.outputs.digest-lock }}
           if-no-files-found: error

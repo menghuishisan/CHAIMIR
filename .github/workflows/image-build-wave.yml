@@ -56,18 +56,10 @@ jobs:
           registry-password: ${{ secrets.registry-password }}
           cosign-key: ${{ secrets.cosign-key }}
           cosign-password: ${{ secrets.cosign-password }}
-      - name: 写入镜像 digest 片段
-        env:
-          IMAGE: ${{ matrix.logical }}
-          SAFE_NAME: ${{ matrix.safe }}
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          mkdir -p image-digest-artifacts
-          printf '%s %s\n' "$IMAGE" "$DIGEST" > "image-digest-artifacts/$SAFE_NAME.lock"
       - name: 上传镜像 digest 片段
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-digest-${{ matrix.safe }}
-          path: image-digest-artifacts/${{ matrix.safe }}.lock
+          path: ${{ steps.build.outputs.digest-lock }}
           if-no-files-found: error
           overwrite: true

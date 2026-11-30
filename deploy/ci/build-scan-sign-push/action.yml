@@ -37,9 +37,9 @@ inputs:
     required: true
 
 outputs:
-  digest:
-    description: 推送到 Harbor 后解析出的不可变镜像 digest
-    value: ${{ steps.digest.outputs.digest }}
+  digest-lock:
+    description: 已验证的单镜像 digest 锁片段路径
+    value: ${{ steps.digest-lock.outputs.path }}
 
 runs:
   using: composite
@@ -103,6 +103,7 @@ runs:
         $supplyChain = Read-ChaimirImageSupplyChain -ManifestPath $manifest
         $lines = @(foreach ($key in $resolved.Keys) { "$key=$($resolved[$key])" })
         $delimiter = [guid]::NewGuid().ToString('N')
+        ('logical=' + $logical) >> $env:GITHUB_OUTPUT
         "context=$($paths.Context)", "dockerfile=$($paths.Dockerfile)" >> $env:GITHUB_OUTPUT
         @("args<<$delimiter") + @($lines | Where-Object { $_ }) + @($delimiter) >> $env:GITHUB_OUTPUT
         @("trivy_skip_files<<$delimiter") + $supplyChain.TrivySkipFiles + @($delimiter) >> $env:GITHUB_OUTPUT
@@ -211,3 +212,17 @@ runs:
           "${{ steps.digest.outputs.digest_ref }}"
         cosign verify-attestation --private-infrastructure --key "$public_key_file" --type cyclonedx \
           "${{ steps.digest.outputs.digest_ref }}"
+
+    - name: 写入已验证的镜像 digest 片段
+      id: digest-lock
+      shell: pwsh
+      env:
+        LOGICAL: ${{ steps.image-inputs.outputs.logical }}
+        DIGEST: ${{ steps.digest.outputs.digest }}
+      run: |
+        Import-Module ./images/lib/ImageMetadata.psm1
+        $items = @{}
+        $items[$env:LOGICAL] = $env:DIGEST
+        $path = 'image-digest-artifacts/' + $env:LOGICAL.Replace('/', '-') + '.lock'
+        Write-ChaimirDigestLock -Path $path -Items $items
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('path=' + $path) -Encoding utf8

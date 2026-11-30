@@ -89,16 +89,10 @@ jobs:
           registry-password: ${{ secrets.HARBOR_PASSWORD }}
           cosign-key: ${{ secrets.COSIGN_KEY }}
           cosign-password: ${{ secrets.COSIGN_PASSWORD }}
-      - name: 写入前端服务 digest 片段
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p image-digest-artifacts
-          printf '%s %s\n' 'service/frontend' '${{ steps.frontend-image.outputs.digest }}' > image-digest-artifacts/service-frontend.lock
       - id: upload-digests
         name: 上传前端服务 digest 片段
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: image-digest-frontend-service-${{ github.run_attempt }}
-          path: image-digest-artifacts/service-frontend.lock
+          path: ${{ steps.frontend-image.outputs.digest-lock }}
           if-no-files-found: error
