@@ -11,22 +11,29 @@ export function roleBundleBoundary(): Plugin {
     },
     generateBundle(_, bundle) {
       const chunks = new Map(Object.values(bundle).filter(chunk => chunk.type === 'chunk').map(chunk => [chunk.fileName, chunk]))
-      const pending = [...chunks.values()].filter(chunk => chunk.isEntry)
+      const roleName = (name: string) => name.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase()
+      const pending = [...chunks.values()].filter(chunk => chunk.isEntry).map(chunk => ({ chunk, role: '' }))
       const visited = new Set<string>()
       while (pending.length) {
-        const chunk = pending.pop()!
-        if (visited.has(chunk.fileName)) continue
-        visited.add(chunk.fileName)
+        const { chunk, role } = pending.pop()!
+        const key = `${role}:${chunk.fileName}`
+        if (visited.has(key)) continue
+        visited.add(key)
         for (const id of chunk.moduleIds) {
           if (!id.startsWith(src)) continue
           const local = id.slice(src.length)
-          if (local.startsWith('routes/sections/') || /^features\/[^/]+\/pages\/(student|teacher|school-admin|platform-admin)\//.test(local)) {
-            this.error(`公共入口加载了角色模块 ${local} (${chunk.fileName})`)
+          const section = /^routes\/sections\/(.+?)(?:Section|Navigation|ImmersiveRoutes)\.tsx?$/.exec(local)
+          const page = /^features\/[^/]+\/pages\/(student|teacher|school-admin|platform-admin)\//.exec(local)
+          const owner = section ? roleName(section[1]) : page?.[1]
+          if ((owner && owner !== role) || (!role && local.startsWith('routes/sections/'))) {
+            this.error(role
+              ? `${role} 跨角色加载 ${local} (${chunk.fileName})`
+              : `公共入口加载了角色模块 ${local} (${chunk.fileName})`)
           }
         }
         for (const name of chunk.imports) {
           const target = chunks.get(name)
-          if (target) pending.push(target)
+          if (target) pending.push({ chunk: target, role })
         }
         for (const name of chunk.dynamicImports) {
           const target = chunks.get(name)
@@ -42,8 +49,14 @@ export function roleBundleBoundary(): Plugin {
             importer === src + 'routes/roleRoutes.tsx' &&
             id.startsWith(src + 'routes/sections/') && id.endsWith('Section.tsx'),
           )
-          if (guarded) continue
-          pending.push(target)
+          if (guarded) {
+            for (const { id } of edges) {
+              const section = path.basename(id, '.tsx').replace(/Section$/, '')
+              pending.push({ chunk: target, role: roleName(section) })
+            }
+          } else {
+            pending.push({ chunk: target, role })
+          }
         }
       }
     },
