@@ -1,11 +1,10 @@
-// Package redis 提供缓存、会话和限频使用的 Redis 操作。
+// Package redis 提供限频、配额和分布式租约使用的 Redis 操作。
 package redis
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"chaimir/internal/platform/config"
@@ -121,56 +120,6 @@ func (c *Client) ReserveQuota(ctx context.Context, key, token string, limit int,
 func (c *Client) RefundQuota(ctx context.Context, key, token string) error {
 	if err := c.rdb.SRem(ctx, key, token).Err(); err != nil {
 		return fmt.Errorf("退还 Redis 限额失败: %w", err)
-	}
-	return nil
-}
-
-// GetInt64 读取整数缓存值,并显式区分缓存缺失与 Redis 错误。
-func (c *Client) GetInt64(ctx context.Context, key string) (int64, bool, error) {
-	if c == nil || c.rdb == nil {
-		return 0, false, fmt.Errorf("redis 客户端未初始化")
-	}
-	if key == "" {
-		return 0, false, fmt.Errorf("redis Get 参数非法")
-	}
-	raw, err := c.rdb.Get(ctx, key).Result()
-	if errors.Is(err, goredis.Nil) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, fmt.Errorf("redis Get 失败: %w", err)
-	}
-	value, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return 0, false, fmt.Errorf("redis 缓存值不是 int64: %w", err)
-	}
-	return value, true, nil
-}
-
-// SetInt64 写入整数缓存值并设置过期时间。
-func (c *Client) SetInt64(ctx context.Context, key string, value int64, ttl time.Duration) error {
-	if c == nil || c.rdb == nil {
-		return fmt.Errorf("redis 客户端未初始化")
-	}
-	if key == "" || ttl <= 0 {
-		return fmt.Errorf("redis Set 参数非法")
-	}
-	if err := c.rdb.Set(ctx, key, strconv.FormatInt(value, 10), ttl).Err(); err != nil {
-		return fmt.Errorf("redis Set 失败: %w", err)
-	}
-	return nil
-}
-
-// Delete 删除缓存键,用于权威状态变更后主动失效。
-func (c *Client) Delete(ctx context.Context, key string) error {
-	if c == nil || c.rdb == nil {
-		return fmt.Errorf("redis 客户端未初始化")
-	}
-	if key == "" {
-		return fmt.Errorf("redis Del 参数非法")
-	}
-	if err := c.rdb.Del(ctx, key).Err(); err != nil {
-		return fmt.Errorf("redis Del 失败: %w", err)
 	}
 	return nil
 }

@@ -20,7 +20,7 @@ import (
 type Service struct {
 	store       Store
 	ids         snowflake.Generator
-	redis       Cache
+	redis       RateLimiter
 	hub         *ws.Hub
 	bus         EventBus
 	roles       RoleReader
@@ -31,11 +31,8 @@ type Service struct {
 	cfg         config.NotifyConfig
 }
 
-// Cache 定义 M10 使用的 Redis 缓存和限频能力。
-type Cache interface {
-	GetInt64(ctx context.Context, key string) (int64, bool, error)
-	SetInt64(ctx context.Context, key string, value int64, ttl time.Duration) error
-	Delete(ctx context.Context, key string) error
+// RateLimiter 定义 M10 发送窗口使用的原子计数能力。
+type RateLimiter interface {
 	IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error)
 }
 
@@ -54,7 +51,7 @@ type EventBus interface {
 type ServiceDeps struct {
 	Store       Store
 	IDs         snowflake.Generator
-	Redis       Cache
+	Redis       RateLimiter
 	Hub         *ws.Hub
 	EventBus    EventBus
 	Roles       RoleReader
@@ -70,7 +67,7 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.Store == nil || deps.IDs == nil || deps.Redis == nil || deps.Hub == nil || deps.EventBus == nil || deps.Roles == nil || deps.Logins == nil || deps.Contests == nil || deps.Experiments == nil || deps.Audit == nil {
 		return nil, fmt.Errorf("notify service 依赖不完整")
 	}
-	if deps.Config.UnreadTTLHours <= 0 || deps.Config.SendRateWindowSeconds <= 0 || deps.Config.SendRateMax <= 0 {
+	if deps.Config.SendRateWindowSeconds <= 0 || deps.Config.SendRateMax <= 0 {
 		return nil, fmt.Errorf("notify service 配置不完整")
 	}
 	return &Service{store: deps.Store, ids: deps.IDs, redis: deps.Redis, hub: deps.Hub, bus: deps.EventBus, roles: deps.Roles, logins: deps.Logins, contests: deps.Contests, experiments: deps.Experiments, audit: deps.Audit, cfg: deps.Config}, nil

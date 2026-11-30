@@ -281,7 +281,6 @@ type ContestConfig struct {
 type NotifyConfig struct {
 	EventRetryMax          int
 	EventRetryDelayMs      int
-	UnreadTTLHours         int
 	SendRateWindowSeconds  int
 	SendRateMax            int
 	RetentionDays          int
@@ -791,7 +790,6 @@ func Load() (*Config, error) {
 	c.Notify = NotifyConfig{
 		EventRetryMax:          reqInt("NOTIFY_EVENT_RETRY_MAX"),
 		EventRetryDelayMs:      reqInt("NOTIFY_EVENT_RETRY_DELAY_MS"),
-		UnreadTTLHours:         reqInt("NOTIFY_UNREAD_TTL_HOURS"),
 		SendRateWindowSeconds:  reqInt("NOTIFY_SEND_RATE_WINDOW_SECONDS"),
 		SendRateMax:            reqInt("NOTIFY_SEND_RATE_MAX"),
 		RetentionDays:          reqInt("NOTIFY_RETENTION_DAYS"),
@@ -1221,9 +1219,6 @@ func Load() (*Config, error) {
 	}
 	if c.Notify.EventRetryDelayMs <= 0 {
 		errs = append(errs, "NOTIFY_EVENT_RETRY_DELAY_MS 必须大于 0")
-	}
-	if c.Notify.UnreadTTLHours <= 0 {
-		errs = append(errs, "NOTIFY_UNREAD_TTL_HOURS 必须大于 0")
 	}
 	if c.Notify.SendRateWindowSeconds <= 0 {
 		errs = append(errs, "NOTIFY_SEND_RATE_WINDOW_SECONDS 必须大于 0")

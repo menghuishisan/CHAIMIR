@@ -1,14 +1,12 @@
-// 管理本人消息、偏好和未读缓存。
+// 管理本人消息、偏好和当前未读数。
 package notify
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
-	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
@@ -156,9 +154,6 @@ func (s *Service) UpsertPreference(ctx context.Context, req PreferenceRequest) (
 
 // refreshUnread 重算未读数并通过统一实时通道推送给用户。
 func (s *Service) refreshUnread(ctx context.Context, tenantID, accountID int64) error {
-	if err := s.redis.Delete(ctx, unreadKey(tenantID, accountID)); err != nil {
-		return err
-	}
 	unread, err := s.countUnread(ctx, tenantID, accountID)
 	if err != nil {
 		return err
@@ -168,12 +163,6 @@ func (s *Service) refreshUnread(ctx context.Context, tenantID, accountID int64) 
 
 // countUnread 在租户事务中读取用户未读站内信数量。
 func (s *Service) countUnread(ctx context.Context, tenantID, accountID int64) (int64, error) {
-	key := unreadKey(tenantID, accountID)
-	if unread, ok, err := s.redis.GetInt64(ctx, key); err != nil {
-		return 0, err
-	} else if ok {
-		return unread, nil
-	}
 	var unread int64
 	err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
@@ -183,15 +172,7 @@ func (s *Service) countUnread(ctx context.Context, tenantID, accountID int64) (i
 	if err != nil {
 		return 0, err
 	}
-	if err := s.redis.SetInt64(ctx, key, unread, time.Duration(s.cfg.UnreadTTLHours)*time.Hour); err != nil {
-		return 0, err
-	}
 	return unread, nil
-}
-
-// unreadKey 生成 M10 未读缓存键。
-func unreadKey(tenantID, accountID int64) string {
-	return fmt.Sprintf("tenant:%s:unread:%s", ids.Format(tenantID), ids.Format(accountID))
 }
 
 // RunCleanupOnce 执行一次站内信过期清理任务。
