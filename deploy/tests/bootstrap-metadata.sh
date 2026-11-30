@@ -79,6 +79,18 @@ if grep -q -- '--for=condition=Ready clusterimagepolicy/' "$tmp/render"; then ex
 dry_run policy-controller-up
 [[ $(grep -c 'check-image-policy.sh' "$tmp/render") == 1 ]]
 grep -Fq '" apply base/admission/image-signature-policy.yaml' "$tmp/render"
+grep -Fq -- '--from-file=ca-bundle.crt=config/chaimir-tls/tls.crt' "$tmp/render"
+if grep -Eq 'RuntimeTls|create secret tls' "$tmp/render"; then echo 'policy controller owns application TLS' >&2; exit 1; fi
+dry_run tls
+grep -Fq 'scripts/cilium-cluster.ps1 -Action RuntimeTls' "$tmp/render"
+[[ $(wc -l < "$tmp/render") -eq 1 ]]
+for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certgen base/chain-tools; do
+  printf '%s %s\n' "$image" "$digest" >> "$tmp/lock"
+done
+dry_run dev-up dev-refresh || { cat "$tmp/render" >&2; exit 1; }
+grep -Fq 'scripts/cilium-cluster.ps1 -Action Up' "$tmp/render"
+grep -Fq 'scripts/cilium-cluster.ps1 -Action Start' "$tmp/render"
+if grep -Eq 'RuntimeTls|create secret tls' "$tmp/render"; then echo 'local workflow repeats TLS sync' >&2; exit 1; fi
 dry_run existing-workloads-wait
 grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
 # Parse actual rendered objects; Python/PyYAML is shared with release checks.
@@ -1138,7 +1150,7 @@ $ErrorActionPreference = 'Stop'
 $sourceRoot = Join-Path $Repository 'deploy/scripts'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $sourceRoot 'cilium-cluster.ps1'), [ref]$null, [ref]$null)
-foreach ($name in 'Read-CiliumTlsBinding', 'Ensure-CanonicalTls', 'Sync-CanonicalTlsSecret') {
+foreach ($name in 'Read-CiliumTlsBinding', 'Invoke-CanonicalTlsTool', 'Sync-CanonicalTlsSecret') {
     $definition = $ast.Find({ param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $false)
@@ -1173,7 +1185,7 @@ function Invoke-Native([string]$FilePath, [string[]]$Arguments) {
     if ($FilePath -cne 'docker') { throw 'Unexpected native process' }
     $Arguments
 }
-$actual = Ensure-CanonicalTls -Hosts @($registryHost, $edge.hosts[0], $runtime.hosts[1])
+$actual = Invoke-CanonicalTlsTool -Hosts @($registryHost, $edge.hosts[0], $runtime.hosts[1])
 $expected = @(
     'run', '--rm', '--pull', 'never', '--network', 'none', '--entrypoint', 'bash',
     '--mount', "type=bind,source=$(Split-Path -Parent $registryCAPath),target=/out",
@@ -1229,6 +1241,90 @@ if (-not $rejected -or $script:writes.Count -ne 0) { throw 'Applied partial outp
                             env={**os.environ, 'KUBECONFIG': str(fixture / 'no-kubeconfig')})
     assert result.returncode == 0, result
     print('PASS Cilium TLS resolves real bindings, uses the locked offline generator and syncs without secret files')
+
+    # Exercise the production action with only synthetic local material and no cluster or Docker.
+    for rel in (
+        'deploy/scripts/cilium-cluster.ps1', 'deploy/scripts/ingress-tls-binding.jq',
+        'deploy/scripts/lib/CiliumEndpointState.psm1',
+        'deploy/clusters/cilium-kind/external-edge-gateway.yaml', 'deploy/config/chaimir.env',
+        'images/lib/ImageMetadata.psm1', 'images/image-digests.lock',
+    ):
+        target = fixture / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / rel, target)
+    tls_dir = fixture / 'deploy/config/chaimir-tls'
+    tls_dir.mkdir()
+    for name in ('tls.crt', 'tls.key'):
+        (tls_dir / name).write_bytes(b'fixture')
+    harness.write_text(r'''
+param([string]$Repository)
+$ErrorActionPreference = 'Stop'
+$realKubectl = (Get-Command kubectl -CommandType Application).Source
+if ($realKubectl -is [array]) { $realKubectl = $realKubectl[0] }
+$certDirectory = Join-Path $PSScriptRoot 'deploy/config/chaimir-tls'
+$scriptPath = Join-Path $PSScriptRoot 'deploy/scripts/cilium-cluster.ps1'
+$probe = @{ failCheck = $false; checkCount = 0; writes = @() }
+function docker {
+    if (($args[0..8] -join ' ') -cne 'run --rm --pull never --network none --entrypoint bash --mount' -or
+        $args[9] -cne "type=bind,source=$certDirectory,target=/out,readonly" -or
+        $args[10] -cne '--mount' -or $args[11] -cnotlike 'type=bind,source=*,target=/scripts,readonly' -or
+        $args[12] -cnotmatch '^registry\.chaimir\.io/base/chain-tools@sha256:[0-9a-f]{64}$' -or
+        ($args[13..18] -join ' ') -cne '/scripts/check-tls-certificate.sh /out/tls.crt /out/tls.key registry.chaimir.io tools.chaimir.io www.chaimir.io' -or
+        $args.Count -ne 19) { throw 'Unsafe TLS tool invocation' }
+    $probe.checkCount++
+    $global:LASTEXITCODE = [int]$probe.failCheck
+}
+function kubectl {
+    if ($args[0] -ceq 'kustomize' -and (Split-Path -Leaf $args[1]) -ceq 'acceptance') {
+        & $realKubectl kustomize (Join-Path $Repository 'deploy/overlays/acceptance')
+        return
+    }
+    if (($args -join ' ') -ceq 'patch --local -f - --type merge -p {} -o json') {
+        $input | & $realKubectl @args
+        return
+    }
+    if (($args[0..2] -join ' ') -cne '--context kind-chaimir-cilium --request-timeout=30s' -or
+        $probe.checkCount -ne 1 -or $probe.failCheck) { throw "Unexpected kubectl invocation: $($args -join ' ')" }
+    $global:LASTEXITCODE = 0
+    switch -CaseSensitive ($args[3]) {
+        'create' {
+            if (($args[4..8] -join ' ') -cne 'namespace chaimir-system --dry-run=client -o yaml') { throw 'Wrong destination namespace' }
+            'namespace-render'
+        }
+        '-n' {
+            if (($args[4..8] -join ' ') -cne 'chaimir-system create secret tls chaimir-tls') { throw 'Wrong destination Secret' }
+            'secret-render'
+        }
+        'apply' {
+            if (($args[4..5] -join ' ') -cne '-f -') { throw 'Expected apply over stdin' }
+            $probe.writes += @($input) -join "`n"
+        }
+        default { throw 'Unexpected kubectl operation' }
+    }
+}
+& $scriptPath -Action RuntimeTls
+if (($probe.writes -join '|') -cne 'namespace-render|secret-render') { throw 'Missing fixed-target sync' }
+$probe.writes = @()
+$probe.checkCount = 0
+$rejected = $false
+try { & $scriptPath -Action RuntimeTls -ClusterName 'other' } catch [System.Management.Automation.ParameterBindingException] {
+    $rejected = $true
+}
+if (-not $rejected -or $probe.checkCount -ne 0 -or $probe.writes.Count -ne 0) {
+    throw 'Runtime TLS accepted a different Kind cluster'
+}
+$probe.failCheck = $true
+$rejected = $false
+try { & $scriptPath -Action RuntimeTls } catch { $rejected = $_.Exception.Message.Contains('make dev-start') }
+if (-not $rejected -or $probe.checkCount -ne 1 -or $probe.writes.Count -ne 0) {
+    throw 'Failed certificate check did not stop before cluster contact'
+}
+''', encoding='utf-8')
+    result = subprocess.run([powershell, '-NoProfile', '-File', str(harness), str(root)], capture_output=True,
+                            env={**os.environ, 'KUBECONFIG': str(fixture / 'no-kubeconfig')})
+    assert result.returncode == 0, result
+    assert all((tls_dir / name).read_bytes() == b'fixture' for name in ('tls.crt', 'tls.key'))
+    print('PASS standalone Cilium TLS repair uses the fixed target and never rotates the shared certificate')
 
 names = ('acceptance', 'staging', 'prod-saas', 'prod-school')
 def render_overlay(base, overlay):

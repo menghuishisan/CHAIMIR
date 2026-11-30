@@ -41,7 +41,7 @@
 | Kustomize Job → `cmd/migrate migrate-and-seed` → 嵌入初始 SQL、角色授权和种子；验收种子由独立 Job 调度 | SQL 持有表/RLS 和锁定成绩写入守卫；Go 命令持有授权编排和验收夹具；沙箱规则持有探针校验与缺省规则 | 已淘汰角色 SQL 和 shell 入口；SaaS、私有化及验收种子的隔离空库测试已通过并接入源码门禁，真实 Job/Pod 尚待验证 |
 | 安装／恢复 Make、CI 与直接发布 → `check-image-policy.sh` → policy-controller → 受保护工作负载 | 正式策略显式 enforce；控制器持有编译状态，调用方固定本次策略对象身份 | webhook 服务端 dry-run、同 UID/generation/spec、observedGeneration 和 Ready 全部成立才放行；旧 Ready、warn 和并发替换不能通过，真实验签仍待组合验收 |
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
-| 发布与 Cilium → Ingress 绑定解析 → 本地证书生成或发布就绪检查 → 目标 TLS Secret | Ingress 持有各自域名和 Secret 绑定；Cilium 使用同一份证书覆盖验收、外部入口和 Harbor | 本地解析不接触集群，生成与发布共用证书校验；Cilium 以显式 context 写入目标，私钥清单不落盘 |
+| 发布与 Cilium → Ingress 绑定解析 → 本地证书生成或发布就绪检查 → 目标 TLS Secret | Ingress 持有各自域名和 Secret 绑定；Cilium 独占本地证书与验收 Secret 同步，策略控制器只读取 Harbor CA | 引导和恢复覆盖验收、外部入口和 Harbor；独立修复只校验现有证书并同步固定 Kind 验收目标，私钥清单不落盘 |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；ConfigMap 的两个键 → 初始化容器 → Nginx 只读文件 → 浏览器启动 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；四套渲染已验证 Web 配置投影及关闭令牌自动挂载和 Service links，远端执行和实际组合尚缺证据 |
 | 应用 ConfigMap 的四个键 → `/app/provisioner` → Kubernetes API | 预配器配置加载器定义进程所需输入；部署层持有专用身份与权限边界 | 四套渲染均只注入轮询、日志和 kubeconfig 路径，保留集群 API 凭据；实际 Pod 连接未验证 |
@@ -864,8 +864,8 @@
 
 ## 发布 TLS 的就绪截止时间
 
-- 基线 `b39e62e2`：本地 kubectl 替身在 300 秒窗口之后返回通过实际 OpenSSL 校验的证书，旧等待器错误报告就绪。发布仍使用唯一 TLS 等待器，单次读取与轮询间隔不超过剩余预算，读取和验证结束均不得越过同一截止时间。保留渲染后的 Ingress 绑定、证书校验器和 `make tls` 的本地生成与复用，不新增配置或替代路径。
-- 复核：沿 `release.sh` 检查超时退出先于验收种子与应用写入，沿 `prepare-local-tls.sh` 核对共享校验仍被本地入口使用。独立代理复审未执行。
+- 基线 `b39e62e2`：本地 kubectl 替身在 300 秒窗口之后返回通过实际 OpenSSL 校验的证书，旧等待器错误报告就绪。发布仍使用唯一 TLS 等待器，单次读取与轮询间隔不超过剩余预算，读取和验证结束均不得越过同一截止时间。保留渲染后的 Ingress 绑定和共享证书校验器，不新增配置或替代路径。
+- 复核：沿 `release.sh` 检查超时退出先于验收种子与应用写入，并核对本地证书入口仍复用同一校验器。独立代理复审未执行。
 - PASS：完整 `deploy/tests/release.sh`，包含四个 overlay、迟到合法证书报超时且不发应用、原有证书失败场景和本地 TLS 生成与复用；Bash 语法、11 项工程审计、Git 差异检查。NOT_RUN：真实集群 TLS 重签或轮换、Job、滚动发布、镜像及托管 CI。
 
 ## Web 字体产物与静态缓存
@@ -1149,3 +1149,10 @@
 - 本地入口共用生成与校验；Cilium 的 `Up`、`Start`、`HarborTls` 根据验收与外部入口的真实 Ingress 和供应链 Registry 取得证书域名。`Edge` 按自身 Ingress 绑定同步；Cilium 直接经标准输入写 TLS Secret，渲染失败不提交残缺清单。发布沿用已有就绪入口及 300 秒截止时间，不将叶证书校验误作公共信任链验证。
 - PASS：完整离线发布回归（四套 overlay，真实 OpenSSL，尚未生效、DER、加密私钥、首次生成和复用场景），Windows PowerShell 5.1 引导元数据回归（空 kubeconfig 的真实离线绑定、覆盖不足拒绝、锁定镜像参数、固定目标、标准输入传递、部分输出不提交）、Bash 语法、PowerShell AST、11 项工程审计及 Git 差异检查。按入口、绑定、证书检查及写入顺序反查，未另跑独立代理。
 - NOT_RUN：真实镜像挂载、Kubernetes 写入、实际签发与轮换、托管 CI、数据库、真实组合及浏览器验收。
+
+## 本地验收 TLS 编排
+
+- 基线 `44bc849f`：`make tls` 另走 Bash 证书编排并写当前 context，`dev-up`、`dev-refresh` 和策略控制器重复触发本已由 Cilium `Up`、`Start` 管理的验收 TLS 同步。
+- `make tls` 改为委托 Cilium 的固定目标修复入口；先离线解析验收绑定，再用锁定工具镜像和只读证书挂载检查现有材料，最后同步 Secret。删除旧 Bash 编排、重复依赖和可替换集群参数。策略控制器仍消费非空 Harbor CA；发布检查、外部入口及节点信任的职责不变。
+- PASS：完整 `deploy/tests/release.sh` 与 `deploy/tests/bootstrap-metadata.sh`、Bash 语法、PowerShell AST、11 项工程审计与 Git 差异检查。按消费者、集群选择和首次写入顺序反查；受控回归验证替代集群名和证书不合格均在集群写入前拒绝，修复入口不轮换证书。未单独运行代理复审。
+- NOT_RUN：真实证书挂载与 TLS Secret 同步、策略控制器、Docker、真实集群和浏览器验收。

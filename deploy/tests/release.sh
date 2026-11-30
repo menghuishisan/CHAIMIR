@@ -89,10 +89,6 @@ openssl x509 -in "$tmp/future-cert" -checkend 86400 -noout >/dev/null
 kubectl() {
   if [[ $1 == config && $2 == current-context ]]; then printf 'test-release\n'; return; fi
   if [[ $1 == kustomize ]]; then cat "$fixture_dir/${2##*/}"; return; fi
-  if [[ $1 == patch && $2 == --local ]]; then
-    if [[ $4 == - ]]; then cat; else command kubectl "$@"; fi
-    return
-  fi
   [[ $1 == --context && $2 == test-release ]] || { echo 'wrong context' >&2; return 1; }
   shift 2
   local namespace='' request_timeout=''
@@ -139,13 +135,6 @@ kubectl() {
       [[ $FAIL != policy-dryrun ]] || { echo SECRET_MARKER >&2; return 1; }
       # Server defaulting need not return the generation from the real apply.
       jq -c '.items[] | .metadata.generation=7 | .spec.mode="enforce"' ;;
-    'create namespace')
-      [[ $3 == "$expected_tls_namespace" && $4 == --dry-run=client ]] || return 1
-      printf '{"items":[{"kind":"Namespace"}]}\n' ;;
-    'create secret')
-      [[ $namespace == "$expected_tls_namespace" && $3 == tls && $4 == "$expected_tls_secret" && $7 == --dry-run=client ]] || return 1
-      bash deploy/scripts/check-tls-certificate.sh "${5#--cert=}" "${6#--key=}" "$expected_local_host" www.chaimir.io tools.chaimir.io "$harbor" || return 1
-      printf '{"items":[{"kind":"Secret"}]}\n' ;;
     'apply -f')
       local objects
       objects=$(cat)
@@ -514,22 +503,21 @@ check_jobs "$init"
 scenario staging error ''
 [[ $(grep -c '^tls:release-tls$' "$trace") == 1 ]]
 no_app
-export harbor=registry-test.invalid expected_local_host=www.chaimir.io.invalid
+local_hosts=(www.chaimir.io.invalid www.chaimir.io tools.chaimir.io registry-test.invalid)
 for pass in generate reuse future-cert; do
   if [[ $pass == future-cert ]]; then
     cp "$tmp/future-cert" "$tmp/tls.crt"
     cp "$tmp/key" "$tmp/tls.key"
   fi
-  : > "$trace"
-  bash deploy/scripts/prepare-local-tls.sh deploy/overlays/staging "$tmp" "$harbor"
-  [[ $(paste -sd ' ' "$trace") == 'apply:Namespace apply:Secret' ]]
+  bash deploy/scripts/ensure-local-tls-certificate.sh "$tmp" "${local_hosts[@]}"
+  bash deploy/scripts/check-tls-certificate.sh "$tmp/tls.crt" "$tmp/tls.key" "${local_hosts[@]}"
   if [[ $pass == reuse ]]; then
     cmp "$tmp/tls.crt" "$tmp/generated.crt"
   else
     if cmp -s "$tmp/tls.crt" "$tmp/future-cert"; then echo 'future certificate was reused' >&2; exit 1; fi
     cp "$tmp/tls.crt" "$tmp/generated.crt"
   fi
-  echo "PASS local TLS $pass (rendered namespace, Secret and SANs plus Harbor)"
+  echo "PASS local TLS $pass (matches all required SANs and private key)"
 done
 jq -c 'if .kind == "Ingress" and .metadata.name == "chaimir-public-deny" then
   .spec.tls[0].secretName = "other-tls" else . end' "$tmp/staging-original" > "$tmp/staging"
@@ -538,10 +526,6 @@ scenario staging error ''
 jq -c 'if .kind == "Ingress" then .spec.tls[0].hosts |= .[1:] else . end' "$tmp/staging-original" > "$tmp/staging"
 scenario staging error ''
 [[ ! -s $trace ]]
-if bash deploy/scripts/prepare-local-tls.sh deploy/overlays/staging "$tmp" "$harbor"; then exit 1; fi
-[[ ! -s $trace ]]
-cmp "$tmp/tls.crt" "$tmp/generated.crt"
-echo 'PASS local TLS rejects invalid binding before certificate generation or cluster writes'
 jq -c 'select(.kind != "Ingress")' "$tmp/staging-original" > "$tmp/staging"
 scenario staging error ''
 [[ ! -s $trace ]]

@@ -95,7 +95,7 @@ cilium-cluster-stop: ## 暂停项目 Kind 节点,保留数据库进程、volume 
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Stop
 
 .PHONY: dev-up
-dev-up: cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up tls secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 按统一生产安全基线拉起完整平台和验收夹具
+dev-up: cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 按统一生产安全基线拉起完整平台和验收夹具
 	@echo "环境就绪。前端: https://www.chaimir.io (需将 www.chaimir.io 指向 127.0.0.1 并信任 config/chaimir-tls/tls.crt)"
 
 .PHONY: dev-start
@@ -103,7 +103,7 @@ dev-start: cilium-cluster-start context-check existing-workloads-wait ## 快速�
 	@echo "环境已启动。前端: https://www.chaimir.io"
 
 .PHONY: dev-refresh
-dev-refresh: cilium-cluster-start context-check external-secrets-check tls secret-source-up registry-pull-secret-bootstrap release-acceptance generated-config-gc ## 刷新应用与迁移,保留已有业务数据和验收进度
+dev-refresh: cilium-cluster-start context-check external-secrets-check secret-source-up registry-pull-secret-bootstrap release-acceptance generated-config-gc ## 刷新应用与迁移,保留已有业务数据和验收进度
 	@echo "环境已刷新。前端: https://www.chaimir.io"
 
 .PHONY: dev-stop
@@ -340,9 +340,9 @@ gvisor-check: ## 校验 RuntimeClass 就绪并起一个 gVisor 测试 Pod 验证
 
 # ---- Sigstore policy-controller ----
 .PHONY: policy-controller-up
-policy-controller-up: supply-chain-tools-pull tls ## 安装 Sigstore policy-controller CRD/controller 并注入 Cosign 公钥
+policy-controller-up: supply-chain-tools-pull ## 安装 Sigstore policy-controller CRD/controller 并注入 Cosign 公钥
 	@test -f config/cosign/cosign.pub || { echo "缺少 config/cosign/cosign.pub。请先用供应链流程生成 Cosign 公私钥,私钥不得提交。"; exit 1; }
-	@test -f $(TLS_DIR)/tls.crt || { echo "缺少 $(TLS_DIR)/tls.crt。请先执行 make tls 生成 canonical TLS 证书。"; exit 1; }
+	@test -s "$(TLS_DIR)/tls.crt" || { echo "缺少 Harbor CA $(TLS_DIR)/tls.crt。请先完成 Cilium 引导或恢复。"; exit 1; }
 	kubectl get namespace cosign-system >/dev/null 2>&1 || kubectl create namespace cosign-system
 	kubectl -n cosign-system create secret generic cosign-public-key --from-file=cosign.pub=config/cosign/cosign.pub --dry-run=client -o yaml | kubectl apply -f -
 	kubectl -n cosign-system create configmap chaimir-registry-ca --from-file=ca-bundle.crt=$(TLS_DIR)/tls.crt --dry-run=client -o yaml | kubectl apply -f -
@@ -391,10 +391,8 @@ capacity-check: ## 校验 HPA 副本上限与 PostgreSQL 连接预算
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-pg-capacity.ps1
 
 .PHONY: tls
-tls: ## 使用持久化 HTTPS 证书并写入当前集群的 TLS Secret
-	@set -euo pipefail; \
-	harbor=$$(awk -F= '$$1 == "SUPPLY_CHAIN_REGISTRY_HOST_ALIAS" { sub(/^[^=]*=/, ""); sub(/\r$$/, ""); print; exit }' "$(SUPPLY_CHAIN_CONFIG)"); \
-	bash scripts/prepare-local-tls.sh "$(OVERLAY)" "$(TLS_DIR)" "$$harbor"
+tls: ## 校验现有 HTTPS 证书并补写固定验收集群的 TLS Secret
+	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action RuntimeTls
 
 .PHONY: generated-config-gc
 generated-config-gc: ## 按当前工作负载引用清理未使用的生成 ConfigMap

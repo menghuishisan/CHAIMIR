@@ -1,8 +1,8 @@
 # 本文件负责创建无默认 CNI 的 Kind 集群、安装正式 Cilium、执行网络数据面验收并维护外部 HTTPS 入口。
+[CmdletBinding()]
 param(
-    [ValidateSet("Up", "Start", "Check", "Edge", "HarborTls", "Stop", "Down")]
+    [ValidateSet("Up", "Start", "Check", "Edge", "HarborTls", "RuntimeTls", "Stop", "Down")]
     [string]$Action = "Up",
-    [string]$ClusterName = "chaimir-cilium",
     [string]$DependencyContext = "docker-desktop"
 )
 
@@ -13,6 +13,7 @@ $kindSha256 = "0bcb2d1cfedc1912d664014db716937e8a0e843e91c6807b4db2025dbc8989fa"
 $kindDownloadUrl = "https://github.com/kubernetes-sigs/kind/releases/download/$kindVersion/kind-windows-amd64"
 $nodeImage = "kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5"
 $ciliumChart = "oci://quay.io/cilium/charts/cilium@sha256:906ce40d35daad838d12add8a5ba7033e767767f51799a93c7eace2cec9cdc05"
+$ClusterName = "chaimir-cilium"
 $runtimeContext = "kind-$ClusterName"
 $imagePullSecret = "chaimir-harbor-pull"
 
@@ -86,16 +87,27 @@ function Read-CiliumTlsBinding([string[]]$Manifest) {
     return ($binding | ConvertFrom-Json)
 }
 
-function Ensure-CanonicalTls([string[]]$Hosts) {
+function Invoke-CanonicalTlsTool([string[]]$Hosts, [switch]$CheckOnly) {
     $tlsDirectory = Split-Path -Parent $registryCAPath
-    New-Item -ItemType Directory -Force -Path $tlsDirectory | Out-Null
     $digest = Get-LockedDigest -LogicalImage 'base/chain-tools'
+    $mount = "type=bind,source=$tlsDirectory,target=/out"
+    if ($CheckOnly) {
+        if (-not (Test-Path -LiteralPath $registryCAPath -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $registryKeyPath -PathType Leaf)) {
+            throw '缺少本地 TLS 证书或私钥'
+        }
+        $mount += ',readonly'
+        $tool = @('/scripts/check-tls-certificate.sh', '/out/tls.crt', '/out/tls.key')
+    } else {
+        New-Item -ItemType Directory -Force -Path $tlsDirectory | Out-Null
+        $tool = @('/scripts/ensure-local-tls-certificate.sh', '/out')
+    }
     $arguments = @(
         'run', '--rm', '--pull', 'never', '--network', 'none', '--entrypoint', 'bash',
-        '--mount', "type=bind,source=$tlsDirectory,target=/out",
+        '--mount', $mount,
         '--mount', "type=bind,source=$PSScriptRoot,target=/scripts,readonly",
-        "$registryHost/base/chain-tools@$digest", '/scripts/ensure-local-tls-certificate.sh', '/out'
-    ) + $Hosts
+        "$registryHost/base/chain-tools@$digest"
+    ) + $tool + $Hosts
     Invoke-Native -FilePath 'docker' -Arguments $arguments
 }
 
@@ -1463,17 +1475,26 @@ $projectConfig = Read-ChaimirEnvFile -Path $composeEnvPath -RequiredKeys @(
 $registryHost = Get-ChaimirCanonicalRegistry -Config $projectConfig
 $digestItems = Read-ChaimirDigestLock -Path $digestLockPath -Required
 
-if ($Action -in @('Up', 'Start', 'HarborTls', 'Edge')) {
+if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls', 'Edge')) {
     $edgeTls = Read-CiliumTlsBinding -Manifest (Get-Content -LiteralPath $edgeManifestPath -Encoding UTF8)
 }
-if ($Action -in @('Up', 'Start', 'HarborTls')) {
+if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls')) {
     $rendered = Invoke-Native -FilePath 'kubectl' -Arguments @('kustomize', (Join-Path $deployRoot 'overlays/acceptance'))
     $runtimeTls = Read-CiliumTlsBinding -Manifest $rendered
     $tlsHosts = @((@($runtimeTls.hosts) + @($edgeTls.hosts) + $registryHost) | Sort-Object -Unique)
     if ($Action -in @('Up', 'Start')) {
         & (Join-Path $PSScriptRoot 'docker-runtime-watcher.ps1') -Action Resume
     }
-    Ensure-CanonicalTls -Hosts $tlsHosts
+    if ($Action -eq 'RuntimeTls') {
+        try {
+            Invoke-CanonicalTlsTool -Hosts $tlsHosts -CheckOnly
+        } catch {
+            throw "无法校验现有 TLS 证书。请确认锁定的链工具镜像可用；证书缺失或失效时使用 make dev-up 或 make dev-start。$($_.Exception.Message)"
+        }
+        Sync-CanonicalTlsSecret -Context $runtimeContext -Namespace $runtimeTls.namespace -Name $runtimeTls.secret -CreateNamespace
+        return
+    }
+    Invoke-CanonicalTlsTool -Hosts $tlsHosts
 }
 Assert-RequiredFiles
 switch ($Action) {

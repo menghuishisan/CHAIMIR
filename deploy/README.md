@@ -70,7 +70,7 @@ Kustomize component 同时生成两个命名空间的 ConfigMap:
 
 **密钥**统一走 ExternalSecret + SecretStore/KMS。`secret.env.example` 仅列出受控验收账号需要的键名,实际部署值必须先写入环境对应的密钥提供方:
 
-`make tls` 使用 Bash、OpenSSL 和 GNU Coreutils，在 `config/chaimir-tls/` 持久保存本地自签证书，并按验收 Ingress 的声明写入 TLS Secret。Cilium 引导复用同一份证书；生成和复用条件见[部署发布契约](../docs/总-部署架构设计.md#六cicd)。证书和私钥均不纳入 Git。浏览器入口统一使用 `https://www.chaimir.io`，需将域名解析到 `127.0.0.1` 并信任 `config/chaimir-tls/tls.crt`；Cookie 不提供 HTTP 降级。
+Cilium 引导在 `config/chaimir-tls/` 维护本地自签证书，并同步验收 TLS Secret。只有需要单独补写 Secret 时才执行 `make tls`；它校验证书后写入固定的 `kind-chaimir-cilium`，不依赖当前 context，不生成新证书。证书缺失或不可用时请执行 `make dev-up`（首次引导）或 `make dev-start`（恢复已有集群）。证书和私钥均不纳入 Git，生成和同步条件见[部署发布契约](../docs/总-部署架构设计.md#六cicd)。浏览器入口统一使用 `https://www.chaimir.io`，需将域名解析到 `127.0.0.1` 并信任 `config/chaimir-tls/tls.crt`；Cookie 不提供 HTTP 降级。
 
 prod-school 交付前，学校运维须按所用 overlay 的 Ingress 声明预创建 TLS Secret。发布校验见[部署架构](../docs/总-部署架构设计.md#六cicd)。
 
@@ -265,5 +265,5 @@ README、docs 或普通应用提交不直接创建 staging Deployment。只有�
 - metrics-server:暴露 `metrics.k8s.io`,供 M2 沙箱资源用量读取真实 CPU/内存指标。
 - CSI snapshotter:提供 `VolumeSnapshot` CRD 与 snapshot-controller;生产还必须接入支持快照的 CSI
   存储驱动并创建 `VolumeSnapshotClass`。
-- Sigstore policy-controller:执行平台镜像 Cosign 签名门禁。应用包含 `ClusterImagePolicy`,因此部署平台 overlay 前必须先运行 `make policy-controller-up`,由容器化 Helm 安装 CRD/controller 并把本地 `config/cosign/cosign.pub` 注入 `cosign-system/cosign-public-key` Secret。`policy-controller-up` 将准入 webhook 超时固定为 30 秒、保持 `failurePolicy=Fail`,并使用两个副本和 200m/500m CPU 请求/上限,覆盖一次性校验运行时、工具和基础设施镜像的预拉取请求。
-- Ingress Controller 与证书签发器：基础设施团队先安装并维护 `prod-saas` 引用的 Ingress Controller 与外置 cert-manager；实际引用以 overlay 渲染为准，发布身份须可读取这些集群前置资源。CI 和手工发布共用[发布前置检查](../docs/总-部署架构设计.md#六cicd)，无需单独执行检查脚本。`acceptance` 使用项目受控的 `make tls`；`prod-school` 使用学校运维预置的 `kubernetes.io/tls` Secret，两者均不依赖 cert-manager。
+- Sigstore policy-controller:执行平台镜像 Cosign 签名门禁。应用包含 `ClusterImagePolicy`,因此部署平台 overlay 前必须先运行 `make policy-controller-up`,由容器化 Helm 安装 CRD/controller 并把本地 `config/cosign/cosign.pub` 注入 `cosign-system/cosign-public-key` Secret。该目标消费 Cilium 引导已准备的 Harbor CA，不写验收 TLS Secret。它将准入 webhook 超时固定为 30 秒、保持 `failurePolicy=Fail`,并使用两个副本和 200m/500m CPU 请求/上限,覆盖一次性校验运行时、工具和基础设施镜像的预拉取请求。
+- Ingress Controller 与证书签发器：基础设施团队先安装并维护 `prod-saas` 引用的 Ingress Controller 与外置 cert-manager；实际引用以 overlay 渲染为准，发布身份须可读取这些集群前置资源。CI 和手工发布共用[发布前置检查](../docs/总-部署架构设计.md#六cicd)，无需单独执行检查脚本。`acceptance` 由 Cilium 引导同步证书；`prod-school` 使用学校运维预置的 `kubernetes.io/tls` Secret，两者均不依赖 cert-manager。
