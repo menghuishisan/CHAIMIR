@@ -610,13 +610,7 @@ func (s *Service) archiveContest(ctx context.Context, item ContestArchiveClaim, 
 		return LadderSnapshot{}, err
 	}
 	leaseDuration := time.Duration(s.cfg.AutoArchiveLeaseDurationMs) * time.Millisecond
-	err := s.store.TenantTx(ctx, item.TenantID, func(ctx context.Context, tx TxStore) error {
-		return renewContestArchiveLease(ctx, tx, item, leaseDuration)
-	})
-	if err != nil {
-		return LadderSnapshot{}, err
-	}
-	_, err = background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
+	_, _, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
 		err := s.store.TenantTx(ctx, item.TenantID, func(ctx context.Context, tx TxStore) error {
 			return renewContestArchiveLease(ctx, tx, item, leaseDuration)
 		})

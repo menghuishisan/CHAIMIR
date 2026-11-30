@@ -51,12 +51,38 @@ func (r *Runner) Start(tasks ...Task) error {
 // Wait 等待所有回调及其清理结束；调用者须先取消上下文。
 func (r *Runner) Wait() { r.tasks.Wait() }
 
-// WithRenewal 在已确认的租约内执行 run；leaseDuration 至少 1 秒。
-// 续租 I/O 以当前确认窗口为截止时间；成功后按请求开始时间计算下个窗口。
-// 续租失败取消工作并返回 leaseLost。所有退出路径均取消并等待续租结束，
-// 停止后的续租结果不算丢失租约；并发错误保留完整错误链，续租错误优先。
-func WithRenewal(ctx context.Context, leaseDuration time.Duration, renew func(context.Context) (bool, error), run func(context.Context) error) (leaseLost bool, resultErr error) {
-	leaseUntil := time.Now().Add(leaseDuration)
+// WithRenewal 统一首次确认、执行和续租；租约时长至少 1 秒。
+// started 区分未获得执行权和已运行的回调；leaseLost 只标记执行期间丢租。
+// 所有确认窗口从请求开始计算，迟到成功不能启动或延长工作。
+// 执行退出时取消并等待续租结束，保留原始错误链及异常传播。
+func WithRenewal(ctx context.Context, leaseDuration time.Duration, renew func(context.Context) (bool, error), run func(context.Context) error) (started, leaseLost bool, resultErr error) {
+	if ctx == nil || renew == nil || run == nil || leaseDuration < time.Second {
+		return false, false, fmt.Errorf("续租执行缺少上下文、回调或有效租约时长")
+	}
+	confirm := func(ctx context.Context, until time.Time) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if !time.Now().Before(until) {
+			return false, context.DeadlineExceeded
+		}
+		callCtx, cancel := context.WithDeadline(ctx, until)
+		defer cancel()
+		renewed, err := renew(callCtx)
+		if err == nil {
+			err = callCtx.Err()
+		}
+		if err == nil && !time.Now().Before(until) {
+			err = context.DeadlineExceeded
+		}
+		return renewed, err
+	}
+	confirmedAt := time.Now()
+	leaseUntil := confirmedAt.Add(leaseDuration)
+	renewed, err := confirm(ctx, leaseUntil)
+	if err != nil || !renewed {
+		return false, false, err
+	}
 	workCtx, cancelWork := context.WithCancel(ctx)
 	renewCtx, cancelRenew := context.WithCancel(ctx)
 	stop := make(chan struct{})
@@ -64,23 +90,19 @@ func WithRenewal(ctx context.Context, leaseDuration time.Duration, renew func(co
 	var renewalErr error
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(min(leaseDuration/3, 30*time.Second))
-		defer ticker.Stop()
+		interval := min(leaseDuration/3, 30*time.Second)
+		timer := time.NewTimer(max(time.Until(confirmedAt.Add(interval)), 0))
+		defer timer.Stop()
 		for {
 			select {
 			case <-renewCtx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				if renewCtx.Err() != nil {
 					return
 				}
-				started := time.Now()
-				callCtx, cancel := context.WithDeadline(renewCtx, leaseUntil)
-				renewed, err := renew(callCtx)
-				if err == nil {
-					err = callCtx.Err()
-				}
-				cancel()
+				requestedAt := time.Now()
+				renewed, err := confirm(renewCtx, leaseUntil)
 				select {
 				case <-stop:
 					return
@@ -89,7 +111,8 @@ func WithRenewal(ctx context.Context, leaseDuration time.Duration, renew func(co
 				default:
 				}
 				if err == nil && renewed {
-					leaseUntil = started.Add(leaseDuration)
+					leaseUntil = requestedAt.Add(leaseDuration)
+					timer.Reset(max(time.Until(requestedAt.Add(interval)), 0))
 					continue
 				}
 				if err == nil {
@@ -113,7 +136,7 @@ func WithRenewal(ctx context.Context, leaseDuration time.Duration, renew func(co
 			resultErr = ctx.Err()
 		}
 	}()
-	return false, run(workCtx)
+	return true, false, run(workCtx)
 }
 
 func run(ctx context.Context, task Task) {

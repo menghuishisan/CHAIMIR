@@ -93,16 +93,14 @@ func (s *Service) processTask(ctx context.Context, task JudgeTask) error {
 	if leaseDuration < 3*time.Second {
 		return apperr.ErrJudgeTaskPersistFailed
 	}
-	renewed, err := s.renewJudgeTaskLease(ctx, task, leaseDuration)
-	if err != nil {
-		return apperr.ErrJudgeTaskPersistFailed.WithCause(err)
-	}
-	if !renewed {
+	result, started, leaseLost, err := s.executeTaskWithLease(ctx, task, leaseDuration)
+	if !started {
+		if err != nil {
+			return apperr.ErrJudgeTaskPersistFailed.WithCause(err)
+		}
 		slog.Default().LogAttrs(ctx, slog.LevelWarn, "judge task lease lost before execution", logging.AttrsFromContext(ctx, slog.Int64("tenant_id", task.TenantID), slog.Int64("task_id", task.ID))...)
 		return nil
 	}
-	s.publishProgress(ctx, task.TenantID, task.ID, JudgeTaskStatusJudging, ProgressStageJudging, "判题任务正在执行")
-	result, leaseLost, err := s.executeTaskWithLease(ctx, task, leaseDuration)
 	if leaseLost {
 		slog.Default().LogAttrs(ctx, slog.LevelWarn, "judge task lease lost during execution", logging.AttrsFromContext(ctx, slog.Int64("tenant_id", task.TenantID), slog.Int64("task_id", task.ID))...)
 		return nil
@@ -114,11 +112,12 @@ func (s *Service) processTask(ctx context.Context, task JudgeTask) error {
 }
 
 // executeTaskWithLease 在执行期间续租，返回前等待续租退出。
-func (s *Service) executeTaskWithLease(ctx context.Context, task JudgeTask, leaseDuration time.Duration) (JudgeExecutionResult, bool, error) {
+func (s *Service) executeTaskWithLease(ctx context.Context, task JudgeTask, leaseDuration time.Duration) (JudgeExecutionResult, bool, bool, error) {
 	var result JudgeExecutionResult
-	lost, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
+	started, lost, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
 		return s.renewJudgeTaskLease(ctx, task, leaseDuration)
 	}, func(ctx context.Context) error {
+		s.publishProgress(ctx, task.TenantID, task.ID, JudgeTaskStatusJudging, ProgressStageJudging, "判题任务正在执行")
 		var err error
 		result, err = s.executeTask(ctx, task)
 		return err
@@ -126,7 +125,7 @@ func (s *Service) executeTaskWithLease(ctx context.Context, task JudgeTask, leas
 	if lost {
 		logging.ErrorContext(ctx, "judge task lease renewal failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", task.TenantID), slog.Int64("task_id", task.ID))
 	}
-	return result, lost, err
+	return result, started, lost, err
 }
 
 // renewJudgeTaskLease 仅允许当前持有者延长仍有效的判题任务租约。

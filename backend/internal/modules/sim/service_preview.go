@@ -70,18 +70,14 @@ func (s *Service) RunPackagePreviewOnce(ctx context.Context) error {
 
 // previewPackageWithLease 确认租约后执行预览，返回前等待续租退出。
 func (s *Service) previewPackageWithLease(ctx context.Context, pkg Package, leaseDuration time.Duration) error {
-	renewed, err := s.renewPreviewLease(ctx, pkg, leaseDuration)
-	if err != nil {
-		return apperr.ErrSimReviewStateInvalid.WithCause(err)
-	}
-	if !renewed {
-		return nil
-	}
-	_, err = background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
+	started, _, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
 		return s.renewPreviewLease(ctx, pkg, leaseDuration)
 	}, func(ctx context.Context) error {
 		return s.previewPackageOnce(ctx, pkg)
 	})
+	if !started && err != nil {
+		return apperr.ErrSimReviewStateInvalid.WithCause(err)
+	}
 	return err
 }
 

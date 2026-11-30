@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/background"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/workload"
@@ -461,5 +462,151 @@ func TestOutboxBatchPreservesEveryFailure(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+func TestSharedLeaseConfirmationPrecedesWork(t *testing.T) {
+	storeErr := errors.New("confirmation storage failed")
+	for _, mode := range []string{"unavailable", "storage-error", "canceled", "late-success", "success"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if mode == "canceled" {
+				cancel()
+			}
+			calls, ran := 0, false
+			started, lost, err := background.WithRenewal(ctx, time.Second, func(callCtx context.Context) (bool, error) {
+				calls++
+				if _, ok := callCtx.Deadline(); !ok {
+					t.Error("confirmation has no deadline")
+				}
+				switch mode {
+				case "unavailable":
+					return false, nil
+				case "storage-error":
+					return false, storeErr
+				case "late-success":
+					time.Sleep(1050 * time.Millisecond)
+				}
+				return true, nil
+			}, func(context.Context) error { ran = true; return nil })
+			if lost || started != (mode == "success") || ran != started {
+				t.Fatalf("wrong phase: started=%v lost=%v ran=%v err=%v", started, lost, ran, err)
+			}
+			switch mode {
+			case "storage-error":
+				if !errors.Is(err, storeErr) {
+					t.Fatal(err)
+				}
+			case "canceled":
+				if !errors.Is(err, context.Canceled) || calls != 0 {
+					t.Fatalf("canceled confirmation: calls=%d err=%v", calls, err)
+				}
+			case "late-success":
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+			default:
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestSharedLeaseSlowConfirmationKeepsOriginalWindow(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	calls := 0
+	firstRequest := time.Now()
+	workErr := errors.New("work cleanup failed")
+	started, lost, err := background.WithRenewal(ctx, time.Second, func(callCtx context.Context) (bool, error) {
+		calls++
+		if calls == 1 {
+			firstRequest = time.Now()
+			time.Sleep(450 * time.Millisecond)
+			return true, nil
+		}
+		deadline, ok := callCtx.Deadline()
+		if !ok || deadline.Sub(firstRequest.Add(time.Second)) > 50*time.Millisecond {
+			t.Errorf("confirmation response extended execution window: %v", deadline)
+		}
+		if elapsed := time.Since(firstRequest); elapsed > 700*time.Millisecond {
+			t.Errorf("first heartbeat scheduled from response: %v", elapsed)
+		}
+		<-callCtx.Done()
+		return true, nil
+	}, func(workCtx context.Context) error {
+		<-workCtx.Done()
+		return errors.Join(workCtx.Err(), workErr)
+	})
+	if !started || !lost || calls != 2 || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, workErr) {
+		t.Fatalf("wrong lost-lease result: started=%v lost=%v calls=%d err=%v", started, lost, calls, err)
+	}
+}
+
+func TestSharedLeaseCancellationDuringConfirmation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ran := false
+	started, lost, err := background.WithRenewal(ctx, time.Second, func(callCtx context.Context) (bool, error) {
+		cancel()
+		<-callCtx.Done()
+		return true, nil
+	}, func(context.Context) error { ran = true; return nil })
+	if started || lost || ran || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled confirmation ran work: started=%v lost=%v ran=%v err=%v", started, lost, ran, err)
+	}
+}
+
+func TestSharedLeaseRenewedThenLost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	calls := 0
+	workErr := errors.New("work cleanup")
+	started, lost, err := background.WithRenewal(ctx, time.Second, func(context.Context) (bool, error) {
+		calls++
+		return calls < 3, nil
+	}, func(workCtx context.Context) error { <-workCtx.Done(); return workErr })
+	if !started || !lost || calls != 3 || !errors.Is(err, workErr) {
+		t.Fatalf("renewal sequence lost outcome: started=%v lost=%v calls=%d err=%v", started, lost, calls, err)
+	}
+}
+
+func TestSharedLeasePanicWaitsForRenewalCleanup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	renewing, finished := make(chan struct{}), make(chan struct{})
+	calls := 0
+	marker := errors.New("work panic")
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != marker {
+				t.Errorf("panic changed: %v", recovered)
+			}
+		}()
+		background.WithRenewal(ctx, time.Second, func(callCtx context.Context) (bool, error) {
+			calls++
+			if calls == 1 {
+				return true, nil
+			}
+			close(renewing)
+			<-callCtx.Done()
+			close(finished)
+			return true, nil
+		}, func(workCtx context.Context) error {
+			select {
+			case <-renewing:
+				panic(marker)
+			case <-workCtx.Done():
+				return workCtx.Err()
+			}
+		})
+	}()
+	select {
+	case <-finished:
+	default:
+		t.Fatal("panic escaped before renewal cleanup")
 	}
 }

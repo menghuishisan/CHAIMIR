@@ -463,19 +463,18 @@ func (s *Service) executeBattleMatch(ctx context.Context, match BattleMatch) err
 	if leaseDuration < 3*time.Second {
 		return apperr.ErrContestBattleMatchFailed
 	}
-	renewed, err := s.renewBattleMatchStartLease(ctx, match, leaseDuration)
-	if err != nil {
-		return apperr.ErrContestBattleMatchFailed.WithCause(err)
-	}
-	if !renewed {
-		slog.Default().LogAttrs(ctx, slog.LevelWarn, "battle match start lease lost before execution", logging.AttrsFromContext(ctx, slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID))...)
-		return nil
-	}
-	lost, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
+	started, lost, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
 		return s.renewBattleMatchStartLease(ctx, match, leaseDuration)
 	}, func(ctx context.Context) error {
 		return s.executeBattleMatchWithLease(ctx, match)
 	})
+	if !started {
+		if err != nil {
+			return apperr.ErrContestBattleMatchFailed.WithCause(err)
+		}
+		slog.Default().LogAttrs(ctx, slog.LevelWarn, "battle match start lease lost before execution", logging.AttrsFromContext(ctx, slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID))...)
+		return nil
+	}
 	if lost {
 		logging.ErrorContext(ctx, "battle match start lease renewal failed", err.Error(), slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID))
 		return nil

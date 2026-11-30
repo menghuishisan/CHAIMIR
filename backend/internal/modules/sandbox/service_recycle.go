@@ -389,10 +389,13 @@ func (s *Service) lockRecycle(ctx context.Context, sb Sandbox) (Sandbox, bool, e
 
 func (s *Service) withResourceLease(ctx context.Context, sb Sandbox, run func(context.Context) error) error {
 	leaseDuration := s.resourceLeaseDuration()
-	_, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
+	started, _, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
 		err := s.renewSandboxResourceLease(ctx, sb, leaseDuration)
 		return err == nil, err
 	}, run)
+	if !started && err == nil {
+		return errSandboxResourceLeaseLost
+	}
 	return err
 }
 

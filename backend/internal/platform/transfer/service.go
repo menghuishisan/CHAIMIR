@@ -165,17 +165,15 @@ func (s *Service) RunWithLease(ctx context.Context, task Task, run func(context.
 	if leaseDuration < 3*time.Second {
 		return apperr.ErrTransferTaskInvalid
 	}
-	renewed, err := s.renewTaskLease(ctx, task, leaseDuration)
-	if err != nil {
-		return fmt.Errorf("确认导入导出任务租约失败: %w", err)
-	}
-	if !renewed {
-		return fmt.Errorf("导入导出任务租约已失效")
-	}
-
-	lost, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
+	started, lost, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
 		return s.renewTaskLease(ctx, task, leaseDuration)
 	}, run)
+	if !started {
+		if err != nil {
+			return fmt.Errorf("确认导入导出任务租约失败: %w", err)
+		}
+		return fmt.Errorf("导入导出任务租约已失效")
+	}
 	if lost {
 		return fmt.Errorf("续租导入导出任务失败: %w", err)
 	}
