@@ -7,6 +7,8 @@ import os
 import secrets
 import select
 import socket
+import ssl
+import struct
 import subprocess
 import tempfile
 import time
@@ -62,7 +64,100 @@ def unused_port():
         return listener.getsockname()[1]
 
 
-def verify_job_config(migrate, host_env):
+def stalled_migration_lock(postgres, tls):
+    """Serve readiness and metadata only; the version-table lock never completes."""
+    def packet(kind, data=b""):
+        return kind + struct.pack("!I", len(data) + 4) + data
+
+    ready = packet(b"Z", b"I")
+    row = packet(b"T", b"\0\1value\0" + struct.pack("!IhIhih", 0, 0, 25, -1, -1, 0))
+    postgres.settimeout(5)
+    for readiness in (True, False):
+        with ExitStack() as stack:
+            peer = stack.enter_context(postgres.accept()[0])
+            peer.settimeout(5)
+            with peer.makefile("rb") as startup:
+                require(startup.read(8) == struct.pack("!II", 8, 80877103), "expected PG SSLRequest")
+            peer.sendall(b"S")
+            conn = stack.enter_context(tls.wrap_socket(peer, server_side=True))
+            wire = stack.enter_context(conn.makefile("rb"))
+            wire.read(struct.unpack("!I", wire.read(4))[0] - 4)
+            conn.sendall(packet(b"R", b"\0" * 4) + packet(b"K", struct.pack("!II", 123, 456)) + ready)
+            lock_budget = None
+            sql = b""
+            while kind := wire.read(1):
+                body = wire.read(struct.unpack("!I", wire.read(4))[0] - 4)
+                if kind == b"Q":
+                    sql = body.rstrip(b"\0")
+                    if sql == b"-- ping":
+                        conn.sendall(packet(b"I") + ready)
+                    elif sql.startswith(b"SET lock_timeout = "):
+                        lock_budget = sql
+                        conn.sendall(packet(b"C", b"SET\0") + ready)
+                    else:
+                        raise RuntimeError(f"unexpected simple query: {sql!r}")
+                elif kind == b"P":
+                    sql = body.split(b"\0", 2)[1]
+                    conn.sendall(packet(b"1"))
+                elif kind == b"D":
+                    parameters = b"\0\1" + struct.pack("!I", 25) if b"pg_advisory_lock" in sql else b"\0\0"
+                    conn.sendall(packet(b"t", parameters) + row)
+                elif kind == b"B":
+                    conn.sendall(packet(b"2"))
+                elif kind == b"E":
+                    if b"pg_advisory_lock" in sql:
+                        # Drain Sync and wait for the peer to disconnect without a response.
+                        try:
+                            wire.read()
+                        except ConnectionResetError:
+                            pass
+                        return lock_budget
+                    values = {b"SELECT CURRENT_DATABASE()": b"fixture", b"SELECT CURRENT_SCHEMA()": b"public"}
+                    value = values[sql]
+                    conn.sendall(packet(b"D", b"\0\1" + struct.pack("!I", len(value)) + value)
+                                 + packet(b"C", b"SELECT 1\0"))
+                elif kind == b"S":
+                    conn.sendall(ready)
+                elif kind == b"X":
+                    break
+                else:
+                    raise RuntimeError(f"unexpected PostgreSQL frame: {kind!r}")
+            require(readiness, "migration disconnected before attempting the version-table lock")
+    raise RuntimeError("migration did not attempt the version-table lock")
+
+
+def verify_migration_deadline(migrate, env, tls):
+    def observe_cancellation(postgres):
+        budget = stalled_migration_lock(postgres, tls)
+        with postgres.accept()[0] as peer, peer.makefile("rb") as cancel:
+            peer.settimeout(5)
+            require(cancel.read(16) == struct.pack("!IIII", 16, 80877102, 123, 456),
+                    "expected PostgreSQL CancelRequest, not a new session")
+        return budget
+
+    with listen() as postgres, listen() as objects, ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(observe_cancellation, postgres)
+        try:
+            run(migrate, "migrate-and-seed",
+                env={**env, "PG_HOST": "127.0.0.1", "PG_PORT": str(postgres.getsockname()[1]),
+                     "PG_SSLMODE": "require", "PG_MIGRATION_TIMEOUT_SECONDS": "1",
+                     "OBJECT_STORAGE_ENDPOINT": f"http://127.0.0.1:{objects.getsockname()[1]}"},
+                error="数据库迁移已取消: context deadline exceeded", timeout=4)
+        finally:
+            budget = result.result()
+        require(budget and not select.select([postgres, objects], [], [], 0)[0],
+                "migration must configure a lock budget and must not proceed to authorization or seeds")
+
+
+def fixture_tls(openssl, directory, host_env):
+    key, cert = directory / "server.key", directory / "server.crt"
+    run(openssl, "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
+        "-subj", "/CN=localhost", "-keyout", key, "-out", cert, env=host_env)
+    key.chmod(0o600)
+    return cert, key
+
+
+def verify_job_config(migrate, host_env, tls):
     import yaml
 
     expected_secret_keys = {
@@ -132,13 +227,16 @@ def verify_job_config(migrate, host_env):
         probe("migrate-and-seed", "SIM_BACKEND_STDIO_ADAPTERS_JSON 第 0 项 image",
               SIM_BACKEND_STDIO_ADAPTERS_JSON=json.dumps(adapters))
         probe("migrate-and-seed", "PG_GRANT_TIMEOUT_SECONDS", PG_GRANT_TIMEOUT_SECONDS="0")
+        probe("migrate-and-seed", "PG_MIGRATION_TIMEOUT_SECONDS", PG_MIGRATION_TIMEOUT_SECONDS="0")
         probe("seed-acceptance", "seed-acceptance 仅允许 APP_ENV=test", APP_ENV="prod")
         if overlay == "acceptance":
+            verify_migration_deadline(migrate, {**host_env, **env}, tls)
             probe("seed-acceptance", "BOOTSTRAP_ADMIN_PASSWORD 必须配置为符合验收账号密码强度",
                   BOOTSTRAP_ADMIN_PASSWORD="weak")
             probe("seed-acceptance", "SCHOOL_TENANT_ID 必须为验收夹具租户", DEPLOY_MODE="school", SCHOOL_TENANT_ID="7")
             probe("seed-acceptance", "等待 PostgreSQL 就绪失败", postgres_behavior="disconnect",
-                  SIM_BACKEND_STDIO_ADAPTERS_JSON="", PG_GRANT_TIMEOUT_SECONDS="", SNOWFLAKE_NODE_ID="")
+                  SIM_BACKEND_STDIO_ADAPTERS_JSON="", PG_GRANT_TIMEOUT_SECONDS="",
+                  PG_MIGRATION_TIMEOUT_SECONDS="", SNOWFLAKE_NODE_ID="")
             probe("seed-acceptance", "等待 PostgreSQL 就绪失败", postgres_behavior="stall",
                   PG_SSLMODE="require", PG_APP_MIN_CONNS="1", PG_APP_MAX_CONNS="2")
         print(f"PASS {overlay} initialization Job projection and command guards")
@@ -154,10 +252,7 @@ def start_postgres(args, clean, tmp, host_env, password):
     run(pg("initdb"), "-D", data, "-U", "fixture", "--pwfile", pwfile,
         "--auth=scram-sha-256", "-E", "UTF8", "--locale=C", env=host_env)
     pwfile.unlink()
-    key = data / "server.key"
-    run(args.openssl, "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
-        "-subj", "/CN=localhost", "-keyout", key, "-out", data / "server.crt", env=host_env)
-    key.chmod(0o600)
+    fixture_tls(args.openssl, data, host_env)
     port = str(unused_port())
     def stop():
         if (data / "postmaster.pid").is_file():
@@ -1123,7 +1218,9 @@ def main():
         host_env = {k: v for k, v in os.environ.items() if k.upper() in
                     {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP"}}
         host_env.update(HOME=temp, USERPROFILE=temp)
-        verify_job_config(args.migrate, host_env)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(*fixture_tls(args.openssl, tmp, host_env))
+        verify_job_config(args.migrate, host_env, tls)
         if args.config_only:
             return
         args.pg_bin = args.pg_bin.resolve(strict=True)

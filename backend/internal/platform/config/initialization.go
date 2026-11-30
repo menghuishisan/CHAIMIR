@@ -28,9 +28,10 @@ type seedSettings struct {
 
 type InitializationConfig struct {
 	seedSettings
-	Bootstrap    BootstrapConfig
-	GrantTimeout time.Duration
-	NodeID       int64
+	Bootstrap        BootstrapConfig
+	MigrationTimeout time.Duration
+	GrantTimeout     time.Duration
+	NodeID           int64
 }
 
 type AcceptanceSeedConfig struct {
@@ -50,11 +51,8 @@ func LoadInitialization() (*InitializationConfig, error) {
 		cfg.IdentityKeys = loadIdentityKeys(env)
 	}
 	cfg.Bootstrap = loadBootstrap(env, cfg.Deploy)
-	seconds := env.integer("PG_GRANT_TIMEOUT_SECONDS")
-	if seconds <= 0 || int64(seconds) > math.MaxInt64/int64(time.Second) {
-		errs = append(errs, "PG_GRANT_TIMEOUT_SECONDS 必须为有效的正数秒数")
-	}
-	cfg.GrantTimeout = time.Duration(seconds) * time.Second
+	cfg.MigrationTimeout = loadInitializationTimeout(env, "PG_MIGRATION_TIMEOUT_SECONDS")
+	cfg.GrantTimeout = loadInitializationTimeout(env, "PG_GRANT_TIMEOUT_SECONDS")
 	loadSandboxProbeDefaults(env, &cfg.Sandbox)
 	// Validate the deployment's executable adapter catalog before any database change.
 	loadSimAdapters(env, cfg.Sandbox)
@@ -62,6 +60,15 @@ func LoadInitialization() (*InitializationConfig, error) {
 		return nil, fmt.Errorf("初始化配置加载失败:\n  - %s", strings.Join(errs, "\n  - "))
 	}
 	return cfg, nil
+}
+
+func loadInitializationTimeout(env requiredEnv, name string) time.Duration {
+	seconds := env.integer(name)
+	if seconds <= 0 || int64(seconds) > math.MaxInt64/int64(time.Second) {
+		*env.errs = append(*env.errs, name+" 必须为有效的正数秒数")
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func LoadAcceptanceSeed() (*AcceptanceSeedConfig, error) {

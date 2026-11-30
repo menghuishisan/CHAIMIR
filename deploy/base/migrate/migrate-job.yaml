@@ -54,6 +54,7 @@ spec:
             - {name: PG_PRIV_MIN_CONNS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_PRIV_MIN_CONNS}}}
             - {name: PG_STARTUP_TIMEOUT_SECONDS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_STARTUP_TIMEOUT_SECONDS}}}
             - {name: PG_STARTUP_RETRY_INTERVAL_MILLISECONDS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_STARTUP_RETRY_INTERVAL_MILLISECONDS}}}
+            - {name: PG_MIGRATION_TIMEOUT_SECONDS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_MIGRATION_TIMEOUT_SECONDS}}}
             - {name: PG_GRANT_TIMEOUT_SECONDS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PG_GRANT_TIMEOUT_SECONDS}}}
             - {name: OBJECT_STORAGE_ENDPOINT, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_ENDPOINT}}}
             - {name: OBJECT_STORAGE_REGION, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_REGION}}}

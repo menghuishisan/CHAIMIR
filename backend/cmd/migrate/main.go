@@ -3,12 +3,16 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"chaimir/db/migrations"
@@ -23,6 +27,8 @@ import (
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 const appRoleName = "chaimir_app"
@@ -63,7 +69,8 @@ func run() error {
 	if len(os.Args) != 2 {
 		return fmt.Errorf("用法: migrate [migrate-and-seed|seed-acceptance]")
 	}
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	switch os.Args[1] {
 	case "migrate-and-seed":
 		cfg, err := config.LoadInitialization()
@@ -71,7 +78,7 @@ func run() error {
 			return err
 		}
 		logging.Setup(cfg.Logging)
-		if err := migrateAndGrant(ctx, cfg.Postgres, cfg.GrantTimeout); err != nil {
+		if err := migrateAndGrant(ctx, cfg.Postgres, cfg.MigrationTimeout, cfg.GrantTimeout); err != nil {
 			return err
 		}
 		return seed(ctx, cfg)
@@ -88,8 +95,8 @@ func run() error {
 }
 
 // migrateAndGrant 执行数据库 schema migration,随后幂等授权应用角色。
-func migrateAndGrant(ctx context.Context, pg config.PostgresConfig, grantTimeout time.Duration) error {
-	if err := runMigrations(ctx, pg); err != nil {
+func migrateAndGrant(ctx context.Context, pg config.PostgresConfig, migrationTimeout, grantTimeout time.Duration) error {
+	if err := runMigrations(ctx, pg, migrationTimeout); err != nil {
 		return err
 	}
 	if err := grantApplicationRole(ctx, pg, grantTimeout); err != nil {
@@ -152,20 +159,77 @@ func closeSQLDatabase(sqlDB *sql.DB, message string, resultErr *error) {
 }
 
 // runMigrations 等待 PostgreSQL 就绪后使用 golang-migrate 执行嵌入的版本化 SQL。
-func runMigrations(ctx context.Context, pg config.PostgresConfig) (resultErr error) {
+func runMigrations(ctx context.Context, pg config.PostgresConfig, timeout time.Duration) (resultErr error) {
 	if err := db.WaitForPostgres(ctx, pg.PrivilegedPostgresConfig); err != nil {
 		return fmt.Errorf("等待迁移数据库就绪失败: %w", err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	defer func() {
+		if err := ctx.Err(); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("数据库迁移已取消: %w", err))
+		}
+	}()
 	source, err := iofs.New(migrations.FS, ".")
 	if err != nil {
 		return fmt.Errorf("创建迁移源失败: %w", err)
 	}
+	defer func() { resultErr = errors.Join(resultErr, source.Close()) }()
 	sqlDB, err := db.OpenPrivilegedSQL(pg.PrivilegedPostgresConfig)
 	if err != nil {
 		return fmt.Errorf("打开迁移数据库连接失败: %w", err)
 	}
 	defer closeSQLDatabase(sqlDB, "关闭迁移数据库连接失败", &resultErr)
-	driver, err := postgres.WithInstance(sqlDB, &postgres.Config{})
+	sqlDB.SetMaxIdleConns(0)
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("建立迁移会话失败: %w", err)
+	}
+	var migrationConn *pgconn.PgConn
+	defer func() {
+		if err := conn.Close(); err != nil && !errors.Is(err, sql.ErrConnDone) {
+			resultErr = errors.Join(resultErr, fmt.Errorf("关闭迁移会话失败: %w", err))
+		}
+		if migrationConn != nil {
+			// pgx may still be sending PostgreSQL's out-of-band cancellation request.
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-migrationConn.CleanupDone():
+			case <-timer.C:
+				resultErr = errors.Join(resultErr, errors.New("等待迁移会话清理超时"))
+			}
+		}
+	}()
+	var transport net.Conn
+	if err := conn.Raw(func(raw any) error {
+		pgConn, ok := raw.(*stdlib.Conn)
+		if !ok {
+			return fmt.Errorf("迁移会话必须使用 pgx 驱动")
+		}
+		migrationConn = pgConn.Conn().PgConn()
+		transport = migrationConn.Conn()
+		if secured, ok := transport.(*tls.Conn); ok {
+			transport = secured.NetConn()
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("取得迁移会话失败: %w", err)
+	}
+	// The driver uses background contexts, even for version-table setup. Abort the
+	// exclusive socket before sql.Conn.Close can wait on an in-flight lock request.
+	interrupt := func() { _ = transport.Close() }
+	stopInterrupt := context.AfterFunc(ctx, interrupt)
+	defer func() {
+		if stopInterrupt() && errors.Is(resultErr, migrate.ErrLockTimeout) {
+			interrupt()
+		}
+	}()
+	lockTimeout := fmt.Sprintf("SET lock_timeout = '%dms'", migrate.DefaultLockTimeout.Milliseconds())
+	if _, err := conn.ExecContext(ctx, lockTimeout); err != nil {
+		return fmt.Errorf("设置迁移锁等待预算失败: %w", err)
+	}
+	driver, err := postgres.WithConnection(ctx, conn, &postgres.Config{})
 	if err != nil {
 		return fmt.Errorf("创建迁移 driver 失败: %w", err)
 	}
