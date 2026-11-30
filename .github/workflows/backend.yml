@@ -1,4 +1,4 @@
-# 后端镜像流水线:lint + 单测 → 构建 → Trivy/SBOM → 推 Harbor → Cosign 签名/证明/验证。
+# 后端镜像流水线:静态检查、安全扫描和性能回归 → 构建 → Trivy/SBOM → 推 Harbor → Cosign 签名/证明/验证。
 # 由 ci 在源码门禁通过后调用，按真实镜像输入选择消费者。
 name: backend
 
@@ -146,7 +146,7 @@ jobs:
           echo "migrate_required=$migrate_required" >> "$GITHUB_OUTPUT"
           echo "cron_required=$cron_required" >> "$GITHUB_OUTPUT"
 
-  lint-test:
+  verify-image-build:
     needs: detect-image-build
     if: needs.detect-image-build.outputs.required == 'true'
     runs-on: ubuntu-latest
@@ -168,9 +168,6 @@ jobs:
         run: |
           go run github.com/securego/gosec/v2/cmd/gosec@v2.28.0 -nosec=false -severity low -confidence low -exclude-generated ./...
           go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
-      - name: 后端构建与仓库内测试
-        working-directory: backend
-        run: go test ./... -race -count=1
       - name: 性能基准回归门禁
         working-directory: backend
         shell: bash
@@ -236,7 +233,7 @@ jobs:
 
   build-push:
     # PR 只验证不推送；手动重建仍须从 main 并通过同一验证。
-    needs: [detect-image-build, lint-test]
+    needs: [detect-image-build, verify-image-build]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.detect-image-build.outputs.required == 'true'
     runs-on: ubuntu-latest
     outputs:

@@ -25,6 +25,9 @@ jobs:
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
+      - name: Run backend behavior regressions
+        working-directory: backend
+        run: go test ./... -race -count=1
       - name: Verify SQL generation
         shell: bash
         run: |
