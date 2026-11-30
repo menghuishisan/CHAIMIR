@@ -1,4 +1,4 @@
-"""Black-box the CI selector with real Git commits and production image metadata."""
+"""Verify CI image selection and its shared scan inputs without Docker."""
 
 import argparse
 import os
@@ -15,6 +15,46 @@ TRIVY_LOCK = 'deploy/ci/trivy.env'
 TRIVY_KEYS = ('SUPPLY_CHAIN_TRIVY_IMAGE', 'SUPPLY_CHAIN_TRIVY_DB_REPOSITORY', 'SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY')
 BACKEND = ('backend', 'migrate', 'cron')
 SERVICES = (*BACKEND, 'frontend')
+
+
+def check_scan_exceptions(powershell, repo):
+    manifest = repo / 'scan-manifest.yaml'
+    command = ('$ErrorActionPreference = "Stop"; Import-Module ./images/lib/ImageMetadata.psm1; '
+               '(Read-ChaimirImageSupplyChain -ManifestPath scan-manifest.yaml).TrivySkipFiles')
+    file = '/usr/lib/example/package.json'
+    files = f'  trivy_skip_files:\n    - {file}\n'
+    reason = '  trivy_skip_reason: "Individual package metadata is not executable"\n'
+    for name, block, expected in (
+        ('default scan', '  trivy_required: true\n', []),
+        ('valid exception', files + reason, [file]),
+        ('multiple paths', reason + files + '    - /second/file\n', [file, '/second/file']),
+        ('blank reason', files + '  trivy_skip_reason: " "\n', None),
+        ('escaped reason', files + '  trivy_skip_reason: "\\n"\n', None),
+        ('missing reason', files, None),
+        ('missing files', reason, None),
+        ('empty list', '  trivy_skip_files:\n' + reason, None),
+        ('glob', files.replace('package.json', '*.json') + reason, None),
+        ('relative path', files.replace(file, 'example/package.json') + reason, None),
+        ('parent segment', files.replace('/example/', '/../') + reason, None),
+        ('duplicate path', files + f'    - {file}\n' + reason, None),
+        ('duplicate reason', files + reason * 2, None),
+        ('quoted key', files.replace('trivy_skip_files', '"trivy_skip_files"'), None),
+        ('nested key', '  scan:\n' + ''.join('  ' + line for line in files.splitlines(keepends=True)), None),
+        ('inline block', f'{{trivy_skip_files: [{file}], trivy_skip_reason: "Reason"}}\n', None),
+        ('duplicate block', reason + files + 'name: example\nsupply_chain:\n' + reason + files, None),
+    ):
+        manifest.write_text(('supply_chain: ' if name == 'inline block' else 'supply_chain:\n') + block, encoding='utf-8')
+        result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=repo, capture_output=True)
+        if expected is None:
+            assert result.returncode != 0 and not result.stdout, (name, result)
+        else:
+            assert result.returncode == 0 and result.stdout.decode().splitlines() == expected, (name, result)
+    manifest.write_text('name: example\n', encoding='utf-8')
+    result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=repo, capture_output=True)
+    assert result.returncode != 0 and not result.stdout, result
+    manifest.unlink()
+    result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=repo, capture_output=True)
+    assert result.returncode != 0 and not result.stdout, result
 
 
 def main():
@@ -52,6 +92,7 @@ def main():
         )):
             (repo / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, repo / path)
+        check_scan_exceptions(args.powershell, repo)
         write_lock()
         trivy_inputs = {key: f'example.invalid/{index}@sha256:' + 'a' * 64 for index, key in enumerate(TRIVY_KEYS)}
 

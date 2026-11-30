@@ -42,7 +42,7 @@
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；初始化容器 → 浏览器运行时配置 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；前端只在启动时接收部署形态和工具 origin，远端执行和实际组合尚缺证据 |
-| 服务镜像选择器／通用镜像触发／CI 构建 action／私有化证明 → Trivy 扫描与 SBOM | `deploy/ci/trivy.env` 拥有工具和两项漏洞库摘要，`trivy.yaml` 拥有扫描规则；发布配置只保有产物和准入证明 | 修改共享输入触发重建，单独晋升产物不触发通用重建；私有化证明以锁派生缓存，先清理本轮旧片段，失败不写回配置 |
+| 服务镜像选择器／通用镜像触发／CI 构建 action／私有化证明 → Trivy 扫描与 SBOM | `deploy/ci/trivy.env` 拥有工具和两项漏洞库摘要；`trivy.yaml` 拥有扫描规则；各镜像 manifest 经 `ImageMetadata` 提供单文件例外和准入元数据 | 修改共享输入触发重建，单独晋升产物不触发通用重建；CI 和私有证明只把例外传给漏洞扫描；私有化证明以锁派生缓存，先清理本轮旧片段，失败不写回配置 |
 
 技术方案索引：Go/pgx/sqlc/PostgreSQL RLS，NATS/Redis，S3 接口，React/Vite/pnpm/Turbo，Kubernetes/Kustomize 与摘要锁定镜像。这里只记录观察到的职责，具体跨域使用逐条由源码与消费者证实。
 
@@ -443,7 +443,7 @@
 ## 当前任务池
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。
-2. 发布：为中间件、Ingress/webhook 与快照控制器提供真实 digest，为远端 ruleset 补齐前置证据。当前 Git 锁缺 `infra/postgres`，`service/cron` 重建需等上游正式构建及晋升；不以旧产物或外部引用绕过。Trivy 摘要锁及关联重建触发已收敛；继续核对 CI 与私有化的扫描例外解析是否一致。前端缓存职责已收敛，Linux BuildKit 层命中及镜像验证待运行阶段。仅在隔离环境验证实际 Job、配置轮换和滚动。
+2. 发布：为中间件、Ingress/webhook 与快照控制器提供真实 digest，为远端 ruleset 补齐前置证据。当前 Git 锁缺 `infra/postgres`，`service/cron` 重建需等上游正式构建及晋升；不以旧产物或外部引用绕过。Trivy 摘要锁、重建触发与单文件例外的读取均已收敛，扫描与证明仍待真实工具验证。前端缓存职责已收敛，Linux BuildKit 层命中及镜像验证待运行阶段。仅在隔离环境验证实际 Job、配置轮换和滚动。
 3. 契约与状态：M7 定义冻结、复制、重新发布和检查点绑定乱序已有空库门禁，M8 跨校历史读取已有 SQL 门禁和直调服务证据；真实 HTTP、M2 编译、并发提交、Worker 与消息链仍须在组合验收举证。
    M7 失败对账已统一按当前沙箱 ID 归属过滤同作用域并发创建的未绑定资源；现有生命周期与检查点测试纳入版本管理，纯源码副本验证通过；真实阶段激活、事件总线及引擎组合仍未验收。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境恢复后分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。
@@ -731,3 +731,11 @@
 - PASS：真实 Git 回归覆盖输入变化、非法或缺失锁、仅晋升变更以及手动选取；已挂入既有 `source-contracts`。受控私有证明探针只替换外部工具边界：含空格的配置参数、宿主锁覆盖隔离、扫描与 SBOM 使用同一缓存作用域、每项锁变化使缓存隔离，缺锁或扫描失败不得复用旧候选片段或写回正式配置。该探针不是 CI 覆盖。
 - PASS：相关 workflow 的 actionlint、PowerShell AST 检查、Make 预检与干跑、Compose 静态渲染、11 项工程审计、差异检查。源码模式校验 78 个 manifest，17 项待晋升；严格模式仍因这 17 项缺正式锁和证明而失败。
 - NOT_RUN：独立代理复审、GitHub 托管 CI、真实 Trivy／Cosign／Registry、Docker 与镜像启动、数据库、实际组合和浏览器。
+
+## Trivy 单文件例外读取收敛
+
+- 基线 `f0b1e90c`：CI 的两段 `awk` 与私有化 PowerShell 对空白理由判断不同。收敛后用同一模块解析 `supply_chain`：CI 构建 action、镜像 catalog、布局校验和私有化证明共用结果，删除 `awk`、私有化的两个二次映射和元数据门禁的再次读取。现有 `tool/code-server` 例外的路径、理由和范围不变。
+- 反向复核发现非块式声明和转义空理由可被此前的拟议实现跳过或接受；先限定正式 manifest 格式，再让解析器拒绝缺失／重复块、非标准字段、空理由和非精确路径。缺少选中镜像的 manifest 时，不调用私有化工具。
+- PASS：已接入源码 CI 的服务选择器回归包括默认无例外、单条和多条例外，以及畸形输入拒绝；受控探针执行真实 action 的 PowerShell 输出和 Bash 参数传递，验证有／无例外并只传给漏洞扫描。私有化参数、缓存作用域和失败隔离探针通过；两个探针仅替换外部工具，不是托管 CI 覆盖。
+- PASS：78 个 manifest 源码模式校验（17 个待晋升）、目标工作流 actionlint、PowerShell AST、11 项工程审计和差异检查。全量本机 actionlint 对本批未修改的发布与晋升工作流 `concurrency.queue` 仍报语法错误。
+- NOT_RUN：独立代理复审、托管 CI、真实 Trivy／Cosign／Registry、Docker 与镜像启动、数据库、实际组合和浏览器。

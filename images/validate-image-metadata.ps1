@@ -412,8 +412,7 @@ foreach ($entry in $catalog.Values) {
     if ($contents -match '(?m)^local_dev:\s*$') {
         $errors.Add("manifest 不得包含专用 local_dev 配置,生产契约必须唯一: $relative")
     }
-    $supplyChainLines = Get-ChaimirYamlBlock -Path $entry.Manifest -BlockName "supply_chain"
-    if ((Get-ChaimirYamlValue -Lines $supplyChainLines -Key "pull_by_digest") -ne "true") {
+    if (-not $entry.PullByDigest) {
         $errors.Add("supply_chain.pull_by_digest 必须为 true: $relative")
     }
     $manifestCategory = Get-ChaimirTopLevelYamlValue -Lines $lines -Key "category"

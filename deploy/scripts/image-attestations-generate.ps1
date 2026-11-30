@@ -126,55 +126,6 @@ function Resolve-DeployPath {
     return (Join-Path (Join-Path $RepoRoot "deploy") $Value)
 }
 
-# Read-ManifestAdmissionMap 返回镜像层声明的准入阻断清单;阻断镜像不会进入沙箱证明。
-function Read-ManifestAdmissionMap {
-    param([string]$ImagesRoot)
-    $blocked = @{}
-    foreach ($entry in (Get-ChaimirImageCatalog -ImagesRoot $ImagesRoot).Values) {
-        if (-not $entry.Deployable) {
-            $blocked[$entry.Image] = [pscustomobject]@{ Image = $entry.Image; Reason = $entry.BlockReason; Manifest = $entry.Manifest }
-        }
-    }
-    return $blocked
-}
-
-# Read-ManifestTrivySkipMap 返回经 manifest 明确说明的 Trivy 单文件排除。
-function Read-ManifestTrivySkipMap {
-    param([string]$ImagesRoot)
-    $items = @{}
-    foreach ($manifest in Get-ChildItem -Path $ImagesRoot -Recurse -Filter manifest.yaml) {
-        $lines = Get-Content -LiteralPath $manifest.FullName
-        $image = Get-ChaimirTopLevelYamlValue -Lines $lines -Key "image"
-        if ([string]::IsNullOrWhiteSpace($image)) {
-            continue
-        }
-        $supplyChain = Get-ChaimirYamlBlock -Path $manifest.FullName -BlockName "supply_chain"
-        $reason = Get-ChaimirYamlValue -Lines $supplyChain -Key "trivy_skip_reason"
-        $skipFiles = [System.Collections.Generic.List[string]]::new()
-        $insideSkipFiles = $false
-        foreach ($line in $supplyChain) {
-            if ($line -match "^\s+trivy_skip_files:\s*$") {
-                $insideSkipFiles = $true
-                continue
-            }
-            if ($insideSkipFiles -and $line -match "^\s+-\s*(.+?)\s*$") {
-                $skipFiles.Add($Matches[1].Trim().Trim('"').Trim("'"))
-                continue
-            }
-            if ($insideSkipFiles -and $line -match "^\s+[A-Za-z_][A-Za-z0-9_]*:\s*") {
-                $insideSkipFiles = $false
-            }
-        }
-        if ($skipFiles.Count -gt 0) {
-            if ([string]::IsNullOrWhiteSpace($reason)) {
-                throw "$image 声明了 trivy_skip_files 但缺少 trivy_skip_reason"
-            }
-            $items[$image] = ,$skipFiles.ToArray()
-        }
-    }
-    return $items
-}
-
 # Get-TrivyHighCriticalCounts 从同一次镜像扫描产出的 JSON 中汇总门禁严重度。
 # 原始报告会作为证据保留，汇总仅用于让 blocked 条目可直接定位。
 function Get-TrivyHighCriticalCounts {
@@ -251,6 +202,21 @@ foreach ($toolImageKey in @("SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_HELM_IMAG
 $toolEnvironment['COSIGN_PRIVATE_KEY_PASSWORD'] = $secret['COSIGN_PRIVATE_KEY_PASSWORD']
 $toolEnvironment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] = $EvidenceDir
 
+$digestItems = Read-ChaimirDigestLock -Path $DigestLock -Required
+if ($digestItems.Count -eq 0) {
+    throw "digest lock 中没有可证明镜像: $DigestLock"
+}
+$items = @($digestItems.Keys | Sort-Object | Where-Object { $Images.Count -eq 0 -or $_ -in $Images } | ForEach-Object {
+    [pscustomobject]@{ Image = $_; Digest = $digestItems[$_] }
+})
+if ($items.Count -eq 0) {
+    throw "-Images 未匹配 digest lock 中的任何镜像: $($Images -join ', ')"
+}
+$catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
+foreach ($item in $items) {
+    if (-not $catalog.ContainsKey($item.Image)) { throw "镜像缺少 manifest: $($item.Image)" }
+}
+
 $cosignDirValue = $config["SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"]
 if ([string]::IsNullOrWhiteSpace($cosignDirValue)) {
     $cosignDirValue = "config/cosign"
@@ -287,30 +253,18 @@ $summaryPath = Join-Path $EvidenceDir "image-attestations-summary.txt"
 Remove-ArtifactIfPresent -Path $scanLog
 Remove-ArtifactIfPresent -Path $signLog
 
-$digestItems = Read-ChaimirDigestLock -Path $DigestLock -Required
-if ($digestItems.Count -eq 0) {
-    throw "digest lock 中没有可证明镜像: $DigestLock"
-}
-$items = @($digestItems.Keys | Sort-Object | Where-Object { $Images.Count -eq 0 -or $_ -in $Images } | ForEach-Object {
-    [pscustomobject]@{ Image = $_; Digest = $digestItems[$_] }
-})
-if ($Images.Count -gt 0 -and $items.Count -eq 0) {
-    throw "-Images 未匹配 digest lock 中的任何镜像: $($Images -join ', ')"
-}
-$blockedByManifest = Read-ManifestAdmissionMap -ImagesRoot (Join-Path $RepoRoot "images")
-$trivySkipByManifest = Read-ManifestTrivySkipMap -ImagesRoot (Join-Path $RepoRoot "images")
 $blockedItems = [System.Collections.Generic.List[object]]::new()
 $attestations = [System.Collections.Generic.List[object]]::new()
 foreach ($item in $items) {
-    if ($blockedByManifest.ContainsKey($item.Image)) {
-        $blocked = $blockedByManifest[$item.Image]
+    $entry = $catalog[$item.Image]
+    if (-not $entry.Deployable) {
         $blockedItems.Add([pscustomobject]@{
             image    = $item.Image
             digest   = $item.Digest
-            reason   = $blocked.Reason
-            manifest = $blocked.Manifest
+            reason   = $entry.BlockReason
+            manifest = $entry.Manifest
         })
-        Write-Host "Blocking attestation $($item.Image)@$($item.Digest): $($blocked.Reason)"
+        Write-Host "Blocking attestation $($item.Image)@$($item.Digest): $($entry.BlockReason)"
         continue
     }
     $toolRef = "$registryEndpoint/$($item.Image)@$($item.Digest)"
@@ -324,10 +278,8 @@ foreach ($item in $items) {
             "image", "--config", "/workspace/deploy/ci/trivy.yaml",
             "--format", "json", "--output", $trivyContainerPath
         )
-        if ($trivySkipByManifest.ContainsKey($item.Image)) {
-            foreach ($skipFile in @($trivySkipByManifest[$item.Image])) {
-                $trivyArgs += @("--skip-files", $skipFile)
-            }
+        foreach ($skipFile in $entry.TrivySkipFiles) {
+            $trivyArgs += @("--skip-files", $skipFile)
         }
         $trivyArgs += $toolRef
         Invoke-ComposeTool -Tool "trivy" -ToolArgs $trivyArgs -Context "Trivy 扫描 $canonicalRef" *>> $scanLog

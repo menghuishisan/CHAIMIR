@@ -102,11 +102,14 @@ runs:
         }
         foreach ($image in $candidate.Keys) { $lock[$image] = $candidate[$image] }
         $dockerfileText = Get-Content -LiteralPath $env:DOCKERFILE -Raw
-        $sources = Get-ChaimirImageBuildSources -ManifestPath "./images/$logical/manifest.yaml" -DockerfileText $dockerfileText
+        $manifest = "./images/$logical/manifest.yaml"
+        $sources = Get-ChaimirImageBuildSources -ManifestPath $manifest -DockerfileText $dockerfileText
         $resolved = Resolve-ChaimirImageBuildArguments -Sources $sources -Registry $env:REGISTRY -DigestLock $lock
+        $supplyChain = Read-ChaimirImageSupplyChain -ManifestPath $manifest
         $lines = @(foreach ($key in $resolved.Keys) { "$key=$($resolved[$key])" })
         $delimiter = [guid]::NewGuid().ToString('N')
         @("args<<$delimiter") + @($lines | Where-Object { $_ }) + @($delimiter) >> $env:GITHUB_OUTPUT
+        @("trivy_skip_files<<$delimiter") + $supplyChain.TrivySkipFiles + @($delimiter) >> $env:GITHUB_OUTPUT
 
     - name: 登录 Harbor
       shell: bash
@@ -142,44 +145,16 @@ runs:
         TRIVY_IMAGE: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_IMAGE }}
         TRIVY_DB_REPOSITORY: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_DB_REPOSITORY }}
         TRIVY_JAVA_DB_REPOSITORY: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY }}
+        TRIVY_SKIP_FILES: ${{ steps.image-inputs.outputs.trivy_skip_files }}
       run: |
         set -euo pipefail
 
-        logical="${{ inputs.image }}"
-        logical="${logical#${{ inputs.registry }}/}"
-        manifest="images/${logical}/manifest.yaml"
         skip_args=()
-        if [ -f "$manifest" ]; then
-          skip_reason="$(awk '
-            /^supply_chain:[[:space:]]*$/ { inside=1; next }
-            inside && /^[A-Za-z_][A-Za-z0-9_]*:[[:space:]]*/ { inside=0 }
-            inside && /^[[:space:]]+trivy_skip_reason:[[:space:]]*/ {
-              sub("^[[:space:]]+trivy_skip_reason:[[:space:]]*", "");
-              gsub(/^["'\''"]|["'\''"]$/, "");
-              print;
-              exit;
-            }
-          ' "$manifest")"
-          mapfile -t skip_files < <(awk '
-            /^supply_chain:[[:space:]]*$/ { sc=1; next }
-            sc && /^[A-Za-z_][A-Za-z0-9_]*:[[:space:]]*/ { sc=0; sf=0 }
-            sc && /^[[:space:]]+trivy_skip_files:[[:space:]]*$/ { sf=1; next }
-            sf && /^[[:space:]]+-[[:space:]]*/ {
-              sub("^[[:space:]]+-[[:space:]]*", "");
-              gsub(/^["'\''"]|["'\''"]$/, "");
-              print;
-              next;
-            }
-            sf && /^[[:space:]]+[A-Za-z_][A-Za-z0-9_]*:[[:space:]]*/ { sf=0 }
-          ' "$manifest")
-          if [ "${#skip_files[@]}" -gt 0 ] && [ -z "$skip_reason" ]; then
-            echo "$manifest 声明 trivy_skip_files 但缺少 trivy_skip_reason" >&2
-            exit 1
-          fi
-          for skip_file in "${skip_files[@]}"; do
+        while IFS= read -r skip_file; do
+          if [ -n "$skip_file" ]; then
             skip_args+=(--skip-files "$skip_file")
-          done
-        fi
+          fi
+        done <<< "$TRIVY_SKIP_FILES"
 
         docker run --rm \
           -v /var/run/docker.sock:/var/run/docker.sock \

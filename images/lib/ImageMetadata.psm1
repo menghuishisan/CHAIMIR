@@ -60,6 +60,68 @@ function Get-ChaimirImageSourceType {
     return Get-ChaimirYamlValue -Lines $source -Key "type"
 }
 
+function Read-ChaimirImageSupplyChain {
+    param([Parameter(Mandatory = $true)][string]$ManifestPath)
+
+    $files = [System.Collections.Generic.List[string]]::new()
+    $fields = @{}
+    $seenBlock = $inside = $false
+    $insideFiles = $false
+    foreach ($line in (Get-Content -LiteralPath $ManifestPath -Encoding UTF8 -ErrorAction Stop)) {
+        if ($line -match '^\s*(?:#.*)?$') { continue }
+        if ($line -cmatch '^(?:supply_chain|"supply_chain"|''supply_chain'')[ \t]*:') {
+            if ($seenBlock -or $line -cnotmatch '^supply_chain:[ \t]*$') {
+                throw "${ManifestPath}: expected exactly one plain supply_chain block"
+            }
+            $seenBlock = $inside = $true
+            continue
+        }
+        if ($line -match '^\S') { $inside = $false }
+        if (-not $inside) { continue }
+
+        if ($line -cmatch '^  ([a-z_]+):(.*)$') {
+            $key = $Matches[1]
+            $value = $Matches[2].Trim()
+            if ($fields.ContainsKey($key)) { throw "${ManifestPath}: duplicate supply_chain field $key" }
+            $fields[$key] = $value
+            $insideFiles = $key -ceq 'trivy_skip_files'
+            if ($insideFiles -and $value) { throw "${ManifestPath}: trivy_skip_files must be a block list" }
+            if ($key -ceq 'trivy_skip_reason' -and (
+                $value -cnotmatch '^(?:"[^"\\]+"|''[^''\\]+'')$' -or
+                [string]::IsNullOrWhiteSpace($value.Substring(1, $value.Length - 2))
+            )) {
+                throw "${ManifestPath}: trivy_skip_reason must be one nonempty quoted line without escapes"
+            }
+            continue
+        }
+        if (-not $insideFiles) { throw "${ManifestPath}: expected a plain supply_chain field" }
+        if ($line -cnotmatch '^    - ((?:/[A-Za-z0-9._+@-]+)+)\s*$') {
+            throw "${ManifestPath}: trivy_skip_files requires literal absolute file paths"
+        }
+        $file = $Matches[1]
+        if ($file -match '/\.\.?(?:/|$)' -or $files.Contains($file)) {
+            throw "${ManifestPath}: invalid or duplicate Trivy file exception: $file"
+        }
+        $files.Add($file)
+    }
+    if (-not $seenBlock) { throw "${ManifestPath}: missing supply_chain block" }
+    $hasReason = $fields.ContainsKey('trivy_skip_reason')
+    if (($fields.ContainsKey('trivy_skip_files') -or $hasReason) -and (-not $hasReason -or $files.Count -eq 0)) {
+        throw "${ManifestPath}: trivy_skip_files and trivy_skip_reason must both be present and nonempty"
+    }
+    $deployable = ([string]$fields['deployable']).Trim('"').Trim("'") -ne 'false'
+    $blockReason = ([string]$fields['block_reason']).Trim('"').Trim("'")
+    if (-not $deployable -and [string]::IsNullOrWhiteSpace($blockReason)) {
+        throw "${ManifestPath}: supply_chain.deployable=false requires block_reason"
+    }
+    return [pscustomobject]@{
+        Deployable     = $deployable
+        BlockReason    = $blockReason
+        PullByDigest   = ([string]$fields['pull_by_digest']).Trim('"').Trim("'") -eq 'true'
+        TrivySkipFiles = $files.ToArray()
+    }
+}
+
 # Get-ChaimirImageCatalog 读取全部 manifest,统一返回逻辑名、来源类型与部署准入状态。
 function Get-ChaimirImageCatalog {
     param([string]$ImagesRoot)
@@ -80,19 +142,15 @@ function Get-ChaimirImageCatalog {
         if ($sourceType -notin @("platform-built", "thin-wrapper", "build-base", "upstream-pinned")) {
             throw "$($manifest.FullName): source.type 非法或缺失"
         }
-        $supplyChain = Get-ChaimirYamlBlock -Path $manifest.FullName -BlockName "supply_chain"
-        $deployableValue = Get-ChaimirYamlValue -Lines $supplyChain -Key "deployable"
-        $deployable = $deployableValue -ne "false"
-        $blockReason = Get-ChaimirYamlValue -Lines $supplyChain -Key "block_reason"
-        if (-not $deployable -and [string]::IsNullOrWhiteSpace($blockReason)) {
-            throw "$($manifest.FullName): supply_chain.deployable=false 必须声明 block_reason"
-        }
+        $supplyChain = Read-ChaimirImageSupplyChain -ManifestPath $manifest.FullName
         $catalog[$image] = [pscustomobject]@{
-            Image       = $image
-            Manifest    = $manifest.FullName
-            SourceType  = $sourceType
-            Deployable  = $deployable
-            BlockReason = $blockReason
+            Image          = $image
+            Manifest       = $manifest.FullName
+            SourceType     = $sourceType
+            Deployable     = $supplyChain.Deployable
+            BlockReason    = $supplyChain.BlockReason
+            PullByDigest   = $supplyChain.PullByDigest
+            TrivySkipFiles = $supplyChain.TrivySkipFiles
         }
     }
     return $catalog
@@ -490,4 +548,4 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Read-ChaimirDigestLock, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Read-ChaimirDigestLock, Write-ChaimirDigestLock
