@@ -304,16 +304,20 @@ function Invoke-ChaimirProcess {
         $timedOut = -not $processExited -or -not [Threading.Tasks.Task]::WaitAll($streams, $remaining)
         if ($timedOut -and -not $process.HasExited) {
             try {
-                $termination = [Diagnostics.ProcessStartInfo]::new()
-                $termination.FileName = 'taskkill.exe'
-                $termination.Arguments = "/PID $($process.Id) /T /F"
-                $termination.UseShellExecute = $false
-                $termination.CreateNoWindow = $true
-                $terminator = [Diagnostics.Process]::Start($termination)
-                try {
-                    if (-not $terminator.WaitForExit(5000)) { throw 'taskkill未在5秒内结束' }
-                    if ($terminator.ExitCode -ne 0 -and -not $process.HasExited) { throw "taskkill退出码$($terminator.ExitCode)" }
-                } finally { $terminator.Dispose() }
+                if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+                    $termination = [Diagnostics.ProcessStartInfo]::new()
+                    $termination.FileName = 'taskkill.exe'
+                    $termination.Arguments = "/PID $($process.Id) /T /F"
+                    $termination.UseShellExecute = $false
+                    $termination.CreateNoWindow = $true
+                    $terminator = [Diagnostics.Process]::Start($termination)
+                    try {
+                        if (-not $terminator.WaitForExit(5000)) { throw 'taskkill未在5秒内结束' }
+                        if ($terminator.ExitCode -ne 0 -and -not $process.HasExited) { throw "taskkill退出码$($terminator.ExitCode)" }
+                    } finally { $terminator.Dispose() }
+                } else {
+                    $process.Kill($true)
+                }
             } catch {
                 Write-Warning ("原生工具超时后的进程树终止失败: {0}" -f $_.Exception.Message)
             }
@@ -342,7 +346,8 @@ function Invoke-ChaimirDocker {
         [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Arguments,
         [int]$TimeoutSeconds = 300
     )
-    return Invoke-ChaimirProcess -FilePath 'docker.exe' -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
+    $docker = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'docker.exe' } else { 'docker' }
+    return Invoke-ChaimirProcess -FilePath $docker -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
 }
 
 # Get-ChaimirInternalImageBuildArguments 返回内部构建镜像参数到逻辑镜像名的唯一映射。

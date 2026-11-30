@@ -82,6 +82,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import yaml
 
@@ -454,28 +455,31 @@ function curl.exe {
 
 check_candidate_build_delivery()
 
-def check_pull_selection():
+def check_pull_selection_and_retry():
     with tempfile.TemporaryDirectory(prefix='chaimir-pull-selection-') as directory:
         fixture = Path(directory)
-        script = fixture / 'pull-images.ps1'
-        shutil.copytree(root / 'images/lib', fixture / 'lib')
-        source = (root / 'images/pull-images.ps1').read_text(encoding='utf-8')
-        # Intercept both command execution forms; this test never uses native Docker.
-        assert source.count('function Invoke-DockerPullCli {') == 1
-        source = source.replace('function Invoke-DockerPullCli {', 'function Unused-DockerPullCli {')
-        prefix = r'''
-function docker {
-    [IO.File]::AppendAllText($env:PULL_LOG, ($args -join ' ') + "`n")
-    if (($args -join ' ') -notlike 'image ls --digests *') { throw 'Unexpected Docker operation' }
-    $global:LASTEXITCODE = 0
-}
-function Invoke-DockerPullCli {
+        shutil.copyfile(root / 'images/pull-images.ps1', fixture / 'pull-images.ps1')
+        (fixture / 'lib').mkdir()
+        module = (root / 'images/lib/ImageMetadata.psm1').read_text(encoding='utf-8')
+        assert module.count('function Invoke-ChaimirDocker {') == 1
+        stub = r'''
+function Invoke-ChaimirDocker {
     param([string[]]$Arguments, [int]$TimeoutSeconds)
-    [IO.File]::AppendAllText($env:PULL_LOG, ($Arguments -join ' ') + "`n")
-    return @{ExitCode = 0; Output = ''}
+    $index = if (Test-Path -LiteralPath $env:PULL_LOG) { [IO.File]::ReadAllLines($env:PULL_LOG).Length } else { 0 }
+    $actual = ConvertTo-Json -InputObject $Arguments -Compress
+    [IO.File]::AppendAllText($env:PULL_LOG, $actual + "`n")
+    $steps = (ConvertFrom-Json -InputObject $env:PULL_STEPS).steps
+    if ($index -ge $steps.Count) { throw "Unexpected Docker operation: $actual" }
+    $step = $steps[$index]
+    if ($actual -cne (ConvertTo-Json -InputObject $step.args -Compress) -or $TimeoutSeconds -ne 7) {
+        throw "Unexpected Docker arguments or timeout: $actual ($TimeoutSeconds)"
+    }
+    return $step.result
 }
 '''
-        script.write_text(source, encoding='utf-8')
+        module = module.replace('function Invoke-ChaimirDocker {', 'function Unused-ChaimirDocker {')
+        (fixture / 'lib/ImageMetadata.psm1').write_text(module.replace('Export-ModuleMember', stub + '\nExport-ModuleMember', 1),
+                                                       encoding='utf-8')
         for name, block in [('service/backend', ''), ('service/frontend', ''),
                             ('infra/blocked', '  block_reason: controlled fixture\n')]:
             manifest = fixture / name / 'manifest.yaml'
@@ -487,12 +491,25 @@ function Invoke-DockerPullCli {
         (fixture / 'candidate.lock').write_text(f'service/backend {digest}\n', encoding='ascii')
         log = fixture / 'docker.log'
 
-        def pull(scope, *names):
+        def pull(scope, *names, steps=()):
+            log.unlink(missing_ok=True)
             selection = '-Images @(' + ','.join(map(json.dumps, names)) + ')' if names else ''
-            command = prefix + ('& ./pull-images.ps1 -Registry registry.example.test -DockerConfig "" '
-                                f'-Scope {scope} -DigestLock ./candidate.lock {selection}')
-            return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=fixture,
-                                  env=os.environ | {'PULL_LOG': str(log)}, capture_output=True)
+            command = ("$env:PATH = ''; & ./pull-images.ps1 -Registry registry.example.test -DockerConfig 'test auth' "
+                       f'-Scope {scope} -DigestLock ./candidate.lock -DockerTimeoutSeconds 7 -RetryDelaySeconds 0 {selection}')
+            result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=fixture,
+                                    env=os.environ | {'PULL_LOG': str(log), 'PULL_STEPS': json.dumps({'steps': steps})},
+                                    capture_output=True, timeout=20)
+            if steps:
+                assert log.exists(), result
+                assert [json.loads(line) for line in log.read_text(encoding='ascii').splitlines()] == [s['args'] for s in steps], result
+            return result
+
+        def step(*args, code=0, stdout='', text='', timed_out=False):
+            return {'args': ['--config', 'test auth', *args],
+                    'result': {'Code': code, 'Stdout': stdout, 'Text': text, 'TimedOut': timed_out}}
+
+        def listing(**result):
+            return step('image', 'ls', '--digests', '--no-trunc', '--format', '{{.Repository}}|{{.Digest}}', **result)
 
         for scope, rejected in [('built', 'infra/typo'), ('upstream-pinned', 'service/backend'),
                                 ('all', 'infra/blocked'), ('all', 'Service/Backend'),
@@ -503,11 +520,23 @@ function Invoke-DockerPullCli {
         assert result.returncode != 0 and b'infra/typo' in result.stderr and not log.exists(), result
         result = pull('upstream-pinned')
         assert result.returncode == 0 and b'Prepared 0 image references' in result.stdout and not log.exists(), result
-        result = pull('built', 'service/backend')
+        backend = f'registry.example.test/service/backend@{digest}'
+        result = pull('built', 'service/backend', steps=(listing(), step('pull', backend)))
         assert result.returncode == 0 and b'pulled=1' in result.stdout, result
-        listed, pulled = log.read_text(encoding='ascii').splitlines()
-        assert listed.startswith('image ls --digests ') and pulled == f'pull registry.example.test/service/backend@{digest}'
-        log.unlink()
+        result = pull('built', 'service/backend', steps=(listing(code=124, timed_out=True),))
+        assert result.returncode != 0 and b'exit=124' in result.stderr, result
+        local_ref = f'registry.example.test/service/backend|{digest}'
+        result = pull('built', 'service/backend', steps=(listing(stdout=local_ref),))
+        assert result.returncode == 0 and b'existing=1 pulled=0' in result.stdout, result
+        result = pull('built', 'service/backend', steps=(
+            listing(text=local_ref),
+            step('pull', backend, code=124, text='manifest unknown', timed_out=True),
+            step('image', 'rm', backend, code=124, timed_out=True),
+            step('pull', backend, code=1, text='502 Bad Gateway'),
+            step('image', 'rm', backend),
+            step('pull', backend),
+        ))
+        assert result.returncode == 0 and b'pulled=1' in result.stdout, result
         manifest = fixture / 'infra/upstream/manifest.yaml'
         manifest.parent.mkdir(parents=True)
         manifest.write_text('image: infra/upstream\nsource:\n  type: upstream-pinned\n'
@@ -515,13 +544,43 @@ function Invoke-DockerPullCli {
                             f'  registry: upstream.example.test\n  image: testing/image\n  digest: {digest}\n', encoding='ascii')
         result = pull('built', 'infra/upstream')
         assert result.returncode != 0 and b'infra/upstream' in result.stderr and not log.exists(), result
-        result = pull('upstream-pinned', 'infra/upstream')
+        upstream = f'upstream.example.test/testing/image@{digest}'
+        result = pull('upstream-pinned', 'infra/upstream', steps=(listing(), step('pull', upstream)))
         assert result.returncode == 0 and b'pulled=1' in result.stdout, result
-        listed, pulled = log.read_text(encoding='ascii').splitlines()
-        assert listed.startswith('image ls --digests ') and pulled == f'pull upstream.example.test/testing/image@{digest}'
-    print('PASS explicit pull selection fails before Docker and valid selections use the candidate digest')
+        result = pull('all', 'infra/upstream', 'service/backend', steps=(
+            listing(), step('pull', upstream, code=1, text='manifest unknown'),
+            step('image', 'rm', upstream), step('pull', backend),
+        ))
+        assert result.returncode != 0 and upstream.encode('ascii') in result.stderr and backend.encode('ascii') not in result.stderr, result
+    print('PASS digest pull validates selection before Docker, uses one bounded CLI, and isolates retries by reference')
 
-check_pull_selection()
+check_pull_selection_and_retry()
+
+def check_native_process_budget():
+    command = r'''
+$ErrorActionPreference = 'Stop'
+Import-Module $env:PROCESS_MODULE -Force
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$result = Invoke-ChaimirProcess -FilePath $env:PROCESS_PYTHON -Arguments @('-c', $env:PROCESS_CODE) -TimeoutSeconds 1
+@{result=$result; elapsed=$clock.ElapsedMilliseconds} | ConvertTo-Json -Compress
+'''
+
+    def invoke(code):
+        result = subprocess.run([powershell, '-NoProfile', '-Command', command], capture_output=True, timeout=15,
+                                env=os.environ | {'PROCESS_MODULE': str(root / 'images/lib/ImageMetadata.psm1'),
+                                                  'PROCESS_PYTHON': sys.executable, 'PROCESS_CODE': code})
+        assert result.returncode == 0, result
+        return json.loads(result.stdout)
+
+    normal = invoke("import sys; print('stdout'); print('stderr', file=sys.stderr); sys.exit(37)")['result']
+    assert normal['Code'] == 37 and not normal['TimedOut'] and normal['Stdout'].strip() == 'stdout' and normal['Stderr'].strip() == 'stderr', normal
+    running = invoke('import time; time.sleep(20)')
+    assert running['result']['Code'] == 124 and running['result']['TimedOut'], running
+    held_pipe = invoke("import sys, subprocess; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], stdout=sys.stdout, stderr=sys.stderr)")
+    assert held_pipe['result']['Code'] == 124 and held_pipe['result']['TimedOut'] and held_pipe['elapsed'] < 5000, held_pipe
+    print('PASS native process preserves exit code and output, and times out when a child keeps output pipes open')
+
+check_native_process_budget()
 
 def check_overlay_image_lock(copy):
     overlay = copy / 'deploy/overlays/staging'

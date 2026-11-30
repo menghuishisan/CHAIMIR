@@ -9,7 +9,8 @@ param(
     [string[]]$Images = @(),
     [int]$MaxAttempts = 3,
     [int]$RetryDelaySeconds = 5,
-    [int]$PullTimeoutSeconds = 120
+    [ValidateRange(1, 2147483)]
+    [int]$DockerTimeoutSeconds = 120
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,9 +34,6 @@ if ($MaxAttempts -lt 1) {
 }
 if ($RetryDelaySeconds -lt 0) {
     throw "RetryDelaySeconds 不能小于 0"
-}
-if ($PullTimeoutSeconds -lt 1) {
-    throw "PullTimeoutSeconds 必须大于等于 1"
 }
 # Read-Components 解析 manifest upstream.components 列表,供多组件上游按 digest 拉取。
 function Read-Components {
@@ -147,72 +145,19 @@ function Invoke-DockerCli {
     if (-not [string]::IsNullOrWhiteSpace($DockerConfig)) {
         $baseArguments += @("--config", $DockerConfig)
     }
-    & docker @baseArguments @Arguments
-}
-
-# Invoke-DockerPullCli 为网络拉取设置有界超时，避免 Harbor/代理无响应时卡住整个闭包。
-# 超时只作为本次尝试失败返回，调用方仍会按 MaxAttempts 重试并继续收集其他镜像。
-function Invoke-DockerPullCli {
-    param(
-        [string[]]$Arguments,
-        [int]$TimeoutSeconds
-    )
-    $baseArguments = @()
-    if (-not [string]::IsNullOrWhiteSpace($DockerConfig)) {
-        $baseArguments += @('--config', $DockerConfig)
-    }
-    $allArguments = @($baseArguments + $Arguments)
-    $psi = [Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = 'docker'
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.Arguments = (($allArguments | ForEach-Object {
-        '"' + ([string]$_).Replace('\', '\\').Replace('"', '\"') + '"'
-    }) -join ' ')
-    $process = [Diagnostics.Process]::new()
-    $process.StartInfo = $psi
-    [void]$process.Start()
-    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-    $stderrTask = $process.StandardError.ReadToEndAsync()
-    if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-        try {
-            if (-not $process.HasExited) {
-                $process.Kill()
-            }
-            if (-not $process.WaitForExit(5000)) {
-                throw "镜像拉取进程在终止宽限期内仍未退出"
-            }
-        } catch {
-            throw "镜像拉取超时后的进程清理失败: $($_.Exception.Message)"
-        }
-        return [pscustomobject]@{ ExitCode = 124; Output = '镜像拉取超过有界时限' }
-    }
-    return [pscustomobject]@{
-        ExitCode = $process.ExitCode
-        Output = ($stdoutTask.GetAwaiter().GetResult() + "`n" + $stderrTask.GetAwaiter().GetResult()).Trim()
-    }
+    Invoke-ChaimirDocker -Arguments ($baseArguments + $Arguments) -TimeoutSeconds $DockerTimeoutSeconds
 }
 
 # Get-LocalImageRefSet 一次性读取本地不可变引用,避免为每个镜像重复启动 Docker CLI。
 function Get-LocalImageRefSet {
-    $previousErrorActionPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $output = Invoke-DockerCli -Arguments @("image", "ls", "--digests", "--no-trunc", "--format", "{{.Repository}}|{{.Digest}}") 2>&1
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousErrorActionPreference
-    }
-    if ($exitCode -ne 0) {
-        foreach ($line in $output) {
-            Write-Warning $line
-        }
-        throw "读取本地镜像 digest 集合失败, exit=$exitCode"
+    $result = Invoke-DockerCli -Arguments @('image', 'ls', '--digests', '--no-trunc', '--format', '{{.Repository}}|{{.Digest}}')
+    if ($result.Code -ne 0) {
+        if ($result.Text) { Write-Warning $result.Text }
+        throw "读取本地镜像 digest 集合失败, exit=$($result.Code)"
     }
 
     $refs = @{}
-    foreach ($line in $output) {
+    foreach ($line in ($result.Stdout -split "`r?`n")) {
         $parts = ([string]$line).Split("|", 2)
         if ($parts.Count -ne 2) {
             continue
@@ -239,46 +184,20 @@ function Invoke-DockerPullWithRetry {
     param([object]$Item)
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         Write-Host "Pulling [$attempt/$MaxAttempts] $($Item.Ref)"
-        $hadImageBeforePull = Test-LocalImageRef -Ref $Item.Ref
-        $previousErrorActionPreference = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $pullResult = Invoke-DockerPullCli -Arguments @('pull', $Item.Ref) -TimeoutSeconds $PullTimeoutSeconds
-            $pullOutput = @($pullResult.Output -split "`r?`n")
-            $pullExitCode = $pullResult.ExitCode
-        } finally {
-            $ErrorActionPreference = $previousErrorActionPreference
-        }
-        if ($pullExitCode -eq 0) {
-            foreach ($line in $pullOutput) {
-                Write-Host $line
-            }
-            $script:LocalImageRefs[$Item.Ref] = $true
+        $result = Invoke-DockerCli -Arguments @('pull', $Item.Ref)
+        if ($result.Code -eq 0) {
+            if ($result.Text) { Write-Host $result.Text }
             return $true
         }
 
-        foreach ($line in $pullOutput) {
-            Write-Warning $line
-        }
-        Write-Warning "镜像拉取失败: $($Item.Ref), attempt=$attempt, exit=$pullExitCode"
+        if ($result.Text) { Write-Warning $result.Text }
+        Write-Warning "镜像拉取失败: $($Item.Ref), attempt=$attempt, exit=$($result.Code)"
         # 远端明确返回 manifest 不存在时属于确定性清单错误，不重复消耗网络重试窗口；
         # 其余 502、TLS、超时等暂态错误继续按 MaxAttempts 重试。
-        $pullFailureText = ($pullOutput -join " ")
-        $deterministicMissing = $pullFailureText -match '(?i)(manifest unknown|not found|name unknown|repository does not exist)'
-        if (-not $hadImageBeforePull) {
-            $previousErrorActionPreference = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            try {
-                Invoke-DockerCli -Arguments @("image", "rm", $Item.Ref) 1>$null 2>$null
-                $cleanupExitCode = $LASTEXITCODE
-            } finally {
-                $ErrorActionPreference = $previousErrorActionPreference
-            }
-            if ($cleanupExitCode -ne 0) {
-                Write-Warning "清理失败镜像引用未完成: $($Item.Ref), exit=$cleanupExitCode"
-            }
-        } elseif ($hadImageBeforePull) {
-            Write-Warning "保留本地已有 digest 镜像: $($Item.Ref)"
+        $deterministicMissing = -not $result.TimedOut -and $result.Text -match '(?i)(manifest unknown|not found|name unknown|repository does not exist)'
+        $cleanup = Invoke-DockerCli -Arguments @('image', 'rm', $Item.Ref)
+        if ($cleanup.Code -ne 0) {
+            Write-Warning "清理失败镜像引用未完成: $($Item.Ref), exit=$($cleanup.Code)"
         }
         if ($deterministicMissing) {
             Write-Warning "远端未找到精确 digest，停止该镜像重试并继续收集其他镜像: $($Item.Ref)"
@@ -289,15 +208,6 @@ function Invoke-DockerPullWithRetry {
         }
     }
     return $false
-}
-
-# Test-LocalImageRef 根据本地 digest 快照判断引用是否已存在,不触发网络拉取。
-function Test-LocalImageRef {
-    param([string]$Ref)
-    if ($null -eq $script:LocalImageRefs) {
-        $script:LocalImageRefs = Get-LocalImageRefSet
-    }
-    return $script:LocalImageRefs.ContainsKey($Ref)
 }
 
 $rootPath = (Resolve-Path -LiteralPath $Root).Path
@@ -339,13 +249,13 @@ if ($missing.Count -gt 0) {
 }
 
 if ($items.Count -gt 0) {
-    $script:LocalImageRefs = Get-LocalImageRefSet
+    $localImageRefs = Get-LocalImageRefSet
 }
 $failures = New-Object System.Collections.Generic.List[string]
 $existingCount = 0
 $pulledCount = 0
 foreach ($item in $items) {
-    if (Test-LocalImageRef -Ref $item.Ref) {
+    if ($localImageRefs.ContainsKey($item.Ref)) {
         Write-Host "Skipping existing image $($item.Ref)"
         $existingCount++
         continue
