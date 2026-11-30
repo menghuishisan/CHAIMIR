@@ -805,3 +805,9 @@
 - 基线 `db3c3edd`：Harbor 引导将 `infra` 建为私有项目，`make snapshot-up` 渲染出的控制器 Pod 却未引用拉取 Secret。现显式绑定 `kube-system/chaimir-harbor-pull`；复用 Kind 引导的现有同步，SaaS 和私有化由目标集群基础设施运维预置并轮换。保留专用 ServiceAccount、RBAC 和唯一安装入口，不增设凭据来源、自动创建、默认身份修改或缓存回退。
 - PASS：现有源码 CI 回归通过真实 Make 入口验证渲染出的 Pod 命名空间、唯一凭据引用和精确摘要；新增断言在旧清单上失败，修正后整套回归通过。11 项工程审计及差异检查通过。
 - 复核：沿 Harbor 项目权限、Kind 凭据同步、正式/私有化发布入口和快照渲染反查凭据归属；独立代理复审未运行。NOT_RUN：真实 Harbor 冷拉取、集群安装和卷快照、Docker、数据库及浏览器。
+
+## Cron 镜像的 PostgreSQL 客户端边界
+
+- 基线 `1cfd75c5`：`service/cron` 通过共用镜像源解析器消费正式 `infra/postgres`，但又删除了基座已经移除的 `gosu`。删除子镜像重复清理；复用基座的客户端，并在最终非 root 身份下用 `pg_dump --version` 作为构建门禁。不切换客户端、不改 CronJob 的身份、命令或备份产物。
+- PASS：服务镜像选择及缺失依赖拒绝回归、79 个 manifest 校验（18 个待晋升）、11 项工程审计和差异检查。复核 Dockerfile 顺序及 `cmd/cron` 的实际 `pg_dump` 调用；独立代理复审未运行。
+- NOT_RUN：正式锁仍缺 `infra/postgres`，没有启动 BuildKit，也未在成品内执行 `pg_dump` 或验证真实备份。续查：Cron 仍使用全量服务配置及 `envFrom`，按配置、数据库连接、对象存储和发布真实依赖核对可收窄的范围。

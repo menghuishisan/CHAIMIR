@@ -21,8 +21,7 @@ LABEL org.opencontainers.image.title="service/cron"
 LABEL org.opencontainers.image.description="Chaimir controlled cron task image"
 
 USER root
-RUN rm -f /usr/local/bin/gosu \
-    && addgroup -S -g 65532 nonroot \
+RUN addgroup -S -g 65532 nonroot \
     && adduser -S -u 65532 -G nonroot -h /nonexistent -s /sbin/nologin nonroot
 
 WORKDIR /app
@@ -30,4 +29,5 @@ COPY --from=builder /out/cron /app/cron
 
 USER 65532:65532
 ENV HOME=/nonexistent
+RUN pg_dump --version
 ENTRYPOINT ["/app/cron"]
