@@ -350,32 +350,6 @@ foreach ($item in $selected) {
         $args += "--no-cache"
     }
     $buildArguments = Resolve-ChaimirImageBuildArguments -Sources $item.ImageSources -Registry $RegistryEndpoint -DigestLock $digestLockItems
-    if ($item.Image -eq "service/frontend") {
-        # 将前端源码内容摘要作为构建参数,避免未提交改动被 BuildKit 错误复用旧的源码缓存层。
-        $frontendRelativeFiles = @(& git -C $repoRoot ls-files --cached --others --exclude-standard -- "frontend/*")
-        if ($LASTEXITCODE -ne 0) {
-            throw "读取前端源码清单失败"
-        }
-        $frontendFingerprintLines = @(
-            $frontendRelativeFiles |
-                Sort-Object |
-                ForEach-Object {
-                    $relativePath = $_ -replace '/', '\\'
-                    $absolutePath = Join-Path $repoRoot $relativePath
-                    if (-not (Test-Path -LiteralPath $absolutePath -PathType Leaf)) {
-                        throw "前端源码文件不存在: $relativePath"
-                    }
-                    "$relativePath|$((Get-FileHash -LiteralPath $absolutePath -Algorithm SHA256).Hash)"
-                }
-        )
-        $frontendFingerprintBytes = [System.Text.Encoding]::UTF8.GetBytes(($frontendFingerprintLines -join "`n"))
-        $frontendHasher = [System.Security.Cryptography.SHA256]::Create()
-        try {
-            $buildArguments["CHAIMIR_FRONTEND_SOURCE_DIGEST"] = ([BitConverter]::ToString($frontendHasher.ComputeHash($frontendFingerprintBytes)).Replace('-', '')).ToLowerInvariant()
-        } finally {
-            $frontendHasher.Dispose()
-        }
-    }
     if ($item.DockerfileText -match "(?m)^\s*ARG\s+GO_MODULE_PROXY\b" -and -not [string]::IsNullOrWhiteSpace($env:GO_MODULE_PROXY)) {
         $buildArguments["GO_MODULE_PROXY"] = $env:GO_MODULE_PROXY
     }

@@ -36,10 +36,6 @@
     "node": ">=24.0.0 <25.0.0",
     "pnpm": ">=9.0.0"
   },
-  "dependencies": {
-    "@chaimir/api-client": "workspace:*",
-    "@chaimir/ui": "workspace:*"
-  },
   "pnpm": {
     "overrides": {
       "brace-expansion@<1.1.18": "1.1.18",

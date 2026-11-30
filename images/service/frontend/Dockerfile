@@ -36,19 +36,15 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
     && pnpm config set network-concurrency 8 \
     && pnpm install --frozen-lockfile
 COPY frontend/turbo.json frontend/tsconfig.base.json ./
-# Vite 与 Nginx 共同读取同一份生产安全头配置,构建阶段只复制该真相源供 Vite 解析。
-COPY images/service/frontend/security-headers.conf /src/images/service/frontend/security-headers.conf
 COPY frontend/packages ./packages
 COPY frontend/apps ./apps
-ARG CHAIMIR_FRONTEND_SOURCE_DIGEST=unknown
 ARG TURBO_CONCURRENCY=1
 ARG NODE_MAX_OLD_SPACE_SIZE=2048
 ENV TURBO_CONCURRENCY=${TURBO_CONCURRENCY} \
     TURBO_TELEMETRY_DISABLED=1 \
     NODE_OPTIONS=--max-old-space-size=${NODE_MAX_OLD_SPACE_SIZE}
-# 源码摘要只参与真正的源码构建层,避免每次前端改动都使依赖安装层失效。
 RUN --mount=type=cache,target=/src/frontend/.turbo,sharing=locked \
-    test -n "${CHAIMIR_FRONTEND_SOURCE_DIGEST}" && pnpm run build --cache-dir=/src/frontend/.turbo && \
+    pnpm run build --cache-dir=/src/frontend/.turbo && \
     mkdir -p /out && \
     cp -a apps/web/dist/. /out/
 

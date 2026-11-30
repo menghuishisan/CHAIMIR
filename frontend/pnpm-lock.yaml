@@ -11,13 +11,6 @@ overrides:
 importers:
 
   .:
-    dependencies:
-      '@chaimir/api-client':
-        specifier: workspace:*
-        version: link:packages/api-client
-      '@chaimir/ui':
-        specifier: workspace:*
-        version: link:packages/ui
     devDependencies:
       '@eslint/js':
         specifier: ^9.39.5
