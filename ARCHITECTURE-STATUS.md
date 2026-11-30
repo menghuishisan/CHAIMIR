@@ -624,3 +624,10 @@
 - 独立只读复审核对动态装配、镜像和本地夹具，无阻断。另核对三项 Readiness 配置：它们由 Kustomize 注入 kubelet，并在后端校验摘流预算，属于真实共享契约，保留。
 - PASS（2026-11-30）：config/sandbox/notify 定向 test -count=1 与 vet、后端全库 build、四个正式 overlay 的 client-only 渲染、11 项工程审计及差异检查。类型删除与构建约束退役字段再次被使用；未增加无价值的旧键黑名单。
 - NOT_RUN：Docker、数据库、镜像运行、真实服务、Job/Pod、浏览器和远端 CI。已有本地忽略夹具的通过不代表纯签出 CI 覆盖；全库源码治理仍未闭合，运行验收继续后置。
+
+## 备份对象遍历与生产者生命周期
+
+- 唯一真实消费者为 cron 的 mirrorObjectBuckets。旧 ListObjects 在存储层另建 goroutine 和双通道，复制/键构造失败时调用方提前返回，生产者仍可能等待接收；单纯 cancel 也不能保证锁定 MinIO 通道实现退出，其取消分支仍可能发送最终错误。
+- 比较在调用方添加取消/drain 与使用依赖原生迭代器后，选择 Storage.WalkObjects 封装 ListObjectsIter，内部顺序访问、校验引用、传播错误和取消。cron 同批切换为回调，使用其 context 执行复制；删除旧双通道接口和自建 goroutine。成功复制后才累计，空桶摘要及完整 manifest 的成功门槛保留。正式能力索引先原位更新，没有新增基础设施抽象或兼容入口。
+- 独立只读复审识别初稿仍使用 MinIO channel 的取消缺口；最终改为锁定 v7.2.0 原生迭代器后复审无阻断。PASS（2026-11-30）：五组受控 overlay 及最终定向 race，覆盖顺序/上下文所有权、访问失败立即终止、预取消与访问中取消、非法引用及枚举错误；后端本地全库 test -count=1、vet、build 通过，迭代器替换后 storage/cron test、vet 与全库 build 再次通过。差异检查通过。
+- NOT_RUN：真实 S3 分页、全量备份/恢复、数据库、Docker、Job/Pod 和组合运行。受控回归使用自定义 RoundTripper，不启动服务；.tmp/storage-walk overlay 是临时证据，未接入 CI，未新建后端测试文件。本地测试包含忽略夹具，不能冒充纯签出覆盖。

@@ -223,40 +223,41 @@ func (s *Storage) Delete(ctx context.Context, bucket, key string) error {
 	return nil
 }
 
-// ListObjects 流式枚举指定 bucket 下的安全对象摘要,供受控后台任务生成备份清单。
-func (s *Storage) ListObjects(ctx context.Context, bucket, prefix string) (<-chan ObjectInfo, <-chan error, error) {
+// WalkObjects 顺序访问指定 bucket 下的安全对象摘要，供受控后台任务生成备份清单。
+// visit 返回错误时立即终止并取消底层枚举；回调须响应传入的 context。
+func (s *Storage) WalkObjects(ctx context.Context, bucket, prefix string, visit func(context.Context, ObjectInfo) error) error {
 	if s == nil || s.client == nil {
-		return nil, nil, fmt.Errorf("对象存储客户端未初始化")
+		return fmt.Errorf("对象存储客户端未初始化")
 	}
-	if !safeObjectRefBucket(bucket) {
-		return nil, nil, ErrObjectRefInvalid
+	if visit == nil {
+		return fmt.Errorf("对象遍历缺少访问回调")
 	}
-	if prefix != "" && !safeObjectRefKey(strings.TrimSuffix(prefix, "/")) {
-		return nil, nil, ErrObjectRefInvalid
+	if !safeObjectRefBucket(bucket) || (prefix != "" && !safeObjectRefKey(strings.TrimSuffix(prefix, "/"))) {
+		return ErrObjectRefInvalid
 	}
-	out := make(chan ObjectInfo)
-	errs := make(chan error, 1)
-	go func() {
-		defer close(out)
-		defer close(errs)
-		for obj := range s.client.ListObjects(ctx, bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
-			if obj.Err != nil {
-				errs <- fmt.Errorf("枚举对象 %s 失败: %w", bucket, obj.Err)
-				return
-			}
-			if obj.Key == "" || !safeObjectRefKey(obj.Key) {
-				errs <- ErrObjectRefInvalid
-				return
-			}
-			select {
-			case out <- ObjectInfo{Bucket: bucket, Key: obj.Key, Size: obj.Size}:
-			case <-ctx.Done():
-				errs <- fmt.Errorf("枚举对象被取消: %w", ctx.Err())
-				return
-			}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("枚举对象被取消: %w", err)
+	}
+	for obj := range s.client.ListObjectsIter(ctx, bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("枚举对象被取消: %w", err)
 		}
-	}()
-	return out, errs, nil
+		if obj.Err != nil {
+			return fmt.Errorf("枚举对象 %s 失败: %w", bucket, obj.Err)
+		}
+		if obj.Key == "" || !safeObjectRefKey(obj.Key) {
+			return ErrObjectRefInvalid
+		}
+		if err := visit(ctx, ObjectInfo{Bucket: bucket, Key: obj.Key, Size: obj.Size}); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("枚举对象被取消: %w", err)
+	}
+	return nil
 }
 
 // CopyObject 在服务端生成持久副本并返回真实大小；源对象的生命周期标签不继承到副本。

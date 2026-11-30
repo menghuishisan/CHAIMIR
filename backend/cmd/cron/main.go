@@ -281,19 +281,15 @@ func mirrorObjectBuckets(ctx context.Context, objects *storage.Storage, batch st
 	var total int64
 	summaries := make([]backupManifestBucket, 0, len(buckets))
 	for _, bucket := range buckets {
-		items, errs, err := objects.ListObjects(ctx, bucket, "")
-		if err != nil {
-			return 0, nil, err
-		}
 		summary := backupManifestBucket{SourceBucket: bucket}
-		for item := range items {
+		if err := objects.WalkObjects(ctx, bucket, "", func(ctx context.Context, item storage.ObjectInfo) error {
 			dstKey, err := backupObjectKey(batch, item.Bucket, item.Key)
 			if err != nil {
-				return 0, nil, err
+				return err
 			}
 			size, err := objects.CopyObject(ctx, item.Bucket, item.Key, objects.BucketBackup(), dstKey)
 			if err != nil {
-				return 0, nil, err
+				return err
 			}
 			total += size
 			summary.ObjectCount++
@@ -301,14 +297,12 @@ func mirrorObjectBuckets(ctx context.Context, objects *storage.Storage, batch st
 			if summary.DestPrefix == "" {
 				summary.DestPrefix, err = backupObjectPrefix(batch, item.Bucket)
 				if err != nil {
-					return 0, nil, err
+					return err
 				}
 			}
-		}
-		for err := range errs {
-			if err != nil {
-				return 0, nil, err
-			}
+			return nil
+		}); err != nil {
+			return 0, nil, err
 		}
 		if summary.DestPrefix == "" {
 			prefix, err := backupObjectPrefix(batch, bucket)
