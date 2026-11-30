@@ -1,5 +1,5 @@
 // 实验与竞赛共用的沙箱状态装配；面板管理各自的输入与外部资源。
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react'
 import {
   FileCode, FolderOpen, Link2, RefreshCw, SquareTerminal, TriangleAlert, Wrench,
 } from 'lucide-react'
@@ -12,7 +12,7 @@ import { useVisiblePolling } from '../../../hooks/useVisiblePolling'
 import { sandboxPhaseLabel } from '../../../utils/labels/sandbox'
 import { traceHintText, userFacingErrorMessage } from '../../../utils/userFacingError'
 import { SANDBOX_PHASES } from '../options'
-import { isSandboxReadyForOperation } from '../rules'
+import { isSandboxReadyForOperation, sandboxAvailability, type SandboxAvailability } from '../rules'
 import { parseProgress, sandboxDetailPollingDelay, type SandboxProgress } from '../progress'
 import { FilesPanel } from './workspace/FilesPanel'
 import { TerminalPanel } from './workspace/TerminalPanel'
@@ -26,8 +26,8 @@ export interface SandboxIdeWorkspaceProps {
   ref?: Ref<SandboxWorkspaceHandle>
   /** 上层业务页面重读实例摘要后递增,用于让工作台同步重读沙箱详情。 */
   refreshKey?: number
-  /** 当前可操作性变化后回调，业务页面据此关闭提交。 */
-  onReadinessChange?: (ready: boolean) => void
+  /** 当前授权详情的可操作性与失败投影。 */
+  onAvailabilityChange?: (sandboxId: string, availability: SandboxAvailability) => void
   workspaceApi: SandboxWorkspaceApi
   /** 来源页面提供受控重建入口，工作台不自行创建或重放初始化。 */
   onRebuild?: () => void
@@ -43,7 +43,7 @@ function SandboxIdeWorkspaceSession({
   sandboxId,
   ref,
   refreshKey = 0,
-  onReadinessChange,
+  onAvailabilityChange,
   workspaceApi: workspace,
   onRebuild,
   rebuilding,
@@ -53,7 +53,6 @@ function SandboxIdeWorkspaceSession({
   const [progress, setProgress] = useState<SandboxProgress>()
   // 同一沙箱已访问面板保留挂载,切标签不丢编辑、终端或嵌入工具状态。
   const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set())
-  const lastReadinessRef = useRef<boolean | undefined>(undefined)
   const instanceRequestRef = useRef(0)
   const filesRef = useRef<SandboxWorkspaceHandle>(null)
   useImperativeHandle(ref, () => ({
@@ -81,12 +80,11 @@ function SandboxIdeWorkspaceSession({
     }
   }, [loadInstance, refreshKey])
 
-  const ready = loadError === undefined && isSandboxReadyForOperation(instance)
-  useEffect(() => {
-    if (!onReadinessChange || lastReadinessRef.current === ready) return
-    lastReadinessRef.current = ready
-    void onReadinessChange(ready)
-  }, [onReadinessChange, ready])
+  const availability = sandboxAvailability(instance, loadError !== undefined)
+  const ready = availability === 'ready'
+  useLayoutEffect(() => {
+    onAvailabilityChange?.(sandboxId, availability)
+  }, [onAvailabilityChange, sandboxId, availability])
 
   // 持续订阅生命周期变化,就绪后回收或暂停也必须及时关闭工作面。
   // 已回收的沙箱是终态,不能把旧 phase 当成“正在释放”继续展示,也不应再建立进度连接。

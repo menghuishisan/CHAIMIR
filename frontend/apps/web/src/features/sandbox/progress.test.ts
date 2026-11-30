@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { SandboxPhase, SandboxStatus, SandboxToolKind, SandboxToolStatus } from '@chaimir/api-client'
 import { parseProgress, sandboxDetailPollingDelay } from './progress'
+import { sandboxAvailability } from './rules'
 
 const topic = 'tenant:10:sandbox:21:progress'
 const snapshot = {
@@ -55,4 +56,14 @@ test('ready sandboxes without dynamic tools still recheck details at a lower cad
     assert.equal(sandboxDetailPollingDelay({ ...ready, status }, false), undefined)
     assert.equal(sandboxDetailPollingDelay({ ...ready, status }, true), undefined)
   }
+})
+
+test('availability does not carry a previously confirmed ready state through failure or stop', () => {
+  const ready = { phase: SandboxPhase.READY, status: SandboxStatus.RUNNING }
+  assert.equal(sandboxAvailability(), 'preparing')
+  assert.equal(sandboxAvailability(ready), 'ready')
+  assert.equal(sandboxAvailability(ready, true), 'unavailable')
+  assert.equal(sandboxAvailability({ ...ready, status: SandboxStatus.FAILED }), 'failed')
+  assert.equal(sandboxAvailability({ ...ready, status: SandboxStatus.PAUSED }), 'stopped')
+  assert.equal(sandboxAvailability({ ...ready, status: SandboxStatus.DESTROYED }), 'stopped')
 })

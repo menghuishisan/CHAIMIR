@@ -40,6 +40,7 @@ import {
   type SandboxWorkspaceHandle,
 } from '../../../sandbox/components/SandboxIdeWorkspace'
 import { useWorkspaceActions } from '../../../sandbox/components/workspace/useWorkspaceActions'
+import type { SandboxAvailability } from '../../../sandbox/rules'
 import { useAsyncResource, usePagedResource, type PagedResourceState } from '../../../../hooks'
 import { useEventSubscription } from '../../../notify/useEventSubscription'
 import type { AsyncResourceState } from '../../../../hooks/useAsyncResource'
@@ -236,8 +237,23 @@ function ContestWorkbenchSession({
   const navigate = useNavigate()
   const spec = problemSpec(problem)
 
-  const [sandboxId, setSandboxId] = useState<string>()
-  const [sandboxReady, setSandboxReady] = useState(false)
+  const [environment, setEnvironment] = useState<{
+    id: string
+    refreshKey: number
+    availability?: SandboxAvailability
+  }>()
+  const sandboxId = environment?.id
+  const sandboxReady = environment?.availability === 'ready'
+  const acceptEnvironment = useCallback((id: string) => {
+    setEnvironment((current) => current?.id === id
+      ? { ...current, refreshKey: current.refreshKey + 1 }
+      : { id, refreshKey: 0 })
+  }, [])
+  const onAvailabilityChange = useCallback((id: string, availability: SandboxAvailability) => {
+    setEnvironment((current) => current?.id === id && current.availability !== availability
+      ? { ...current, availability }
+      : current)
+  }, [])
   const [answer, setAnswer] = useState('')
   const [theoryAnswer, setTheoryAnswer] = useState<TheoryAnswer>()
   const [role, setRole] = useState<BattleRole | undefined>(() =>
@@ -287,14 +303,13 @@ function ContestWorkbenchSession({
     try {
       const env = await api.contest.getEnv(contest.id, problem.id, envRequestRef)
       if (request !== environmentRequestRef.current) return
-      setSandboxId(env.sandbox_id)
-      setSandboxReady(false)
+      acceptEnvironment(env.sandbox_id)
     } catch (error) {
       if (request !== environmentRequestRef.current) return
       if (error instanceof ApiError && error.code === API_ERROR_CODES.RESOURCE_NOT_FOUND) return
       setActionError(userFacingErrorMessage(error, '实操环境状态暂时读不到,请稍后重试。'))
     }
-  }, [contest.id, envRequestRef, problem.id, setActionError, spec.hasEnvironment])
+  }, [acceptEnvironment, contest.id, envRequestRef, problem.id, setActionError, spec.hasEnvironment])
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
@@ -313,8 +328,7 @@ function ContestWorkbenchSession({
         request_ref: envRequestRef,
       })
       if (request !== environmentRequestRef.current) return
-      setSandboxId(env.sandbox_id)
-      setSandboxReady(false)
+      acceptEnvironment(env.sandbox_id)
       toast.success('实操环境已开始准备')
     })
   }
@@ -495,6 +509,7 @@ function ContestWorkbenchSession({
           workspaceRef={workspaceRef}
           spec={spec}
           sandboxId={sandboxId}
+          sandboxRefreshKey={environment?.refreshKey}
           busy={busy}
           answerable={answerable}
           answer={answer}
@@ -502,7 +517,7 @@ function ContestWorkbenchSession({
           theoryAnswer={theoryAnswer}
           onTheoryAnswerChange={setTheoryAnswer}
           onCreateEnv={() => void createEnv()}
-          onReadinessChange={setSandboxReady}
+          onAvailabilityChange={onAvailabilityChange}
         />
       }
       right={
@@ -681,6 +696,7 @@ interface ProblemStageProps {
   workspaceRef: React.Ref<SandboxWorkspaceHandle>
   spec: ProblemSpec
   sandboxId?: string
+  sandboxRefreshKey?: number
   busy: boolean
   answerable: boolean
   answer: string
@@ -688,13 +704,14 @@ interface ProblemStageProps {
   theoryAnswer: TheoryAnswer | undefined
   onTheoryAnswerChange: (value: TheoryAnswer) => void
   onCreateEnv: () => void
-  onReadinessChange: (ready: boolean) => void
+  onAvailabilityChange: NonNullable<React.ComponentProps<typeof SandboxIdeWorkspace>['onAvailabilityChange']>
 }
 
 function ProblemStage({
   workspaceRef,
   spec,
   sandboxId,
+  sandboxRefreshKey,
   busy,
   answerable,
   answer,
@@ -702,7 +719,7 @@ function ProblemStage({
   theoryAnswer,
   onTheoryAnswerChange,
   onCreateEnv,
-  onReadinessChange,
+  onAvailabilityChange,
 }: ProblemStageProps) {
   if (spec.kind === 'undeclared') {
     return (
@@ -758,7 +775,8 @@ function ProblemStage({
               ref={workspaceRef}
               sandboxId={sandboxId}
               workspaceApi={contestWorkspaceApi}
-              onReadinessChange={onReadinessChange}
+              refreshKey={sandboxRefreshKey}
+              onAvailabilityChange={onAvailabilityChange}
               onRebuild={onCreateEnv}
               rebuilding={busy}
             />

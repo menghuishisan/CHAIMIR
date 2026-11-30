@@ -22,10 +22,7 @@ import {
   ExperimentInstanceStatus,
   EXPERIMENT_REPORT_ERROR_CODES,
   ExperimentReportStatus,
-  SandboxPhase,
-  SandboxStatus,
   type ExperimentInstance,
-  type SandboxInstance,
   type StudentReportDTO,
   type SandboxRef,
   type SimSessionRef,
@@ -58,7 +55,7 @@ import { api } from '../../../../app/api'
 import { AppStatusScreen } from '../../../../components/AppStatusScreen'
 import { SandboxIdeWorkspace } from '../../../sandbox/components/SandboxIdeWorkspace'
 import { useWorkspaceActions } from '../../../sandbox/components/workspace/useWorkspaceActions'
-import { isSandboxReadyForOperation } from '../../../sandbox/rules'
+import { useExperimentSandboxAvailability } from '../../sandboxAvailability'
 import { useAsyncResource } from '../../../../hooks'
 import { useEventSubscription } from '../../../notify/useEventSubscription'
 import { useImmersive } from '../../../../layouts/immersive/context'
@@ -230,16 +227,8 @@ function ExperimentWorkbench({
   const [activeSandboxId, setActiveSandboxId] = useState<string>()
   const [reportOpen, setReportOpen] = useState(false)
   const [report, setReport] = useState<StudentReportDTO>()
-  const [sandboxStates, setSandboxStates] = useState<
-    Record<string, { instance?: SandboxInstance; error?: string }>
-  >({})
-  const [workspaceReadiness, setWorkspaceReadiness] = useState<{
-    sandboxId: string
-    ready: boolean
-  }>()
   const { workspaceRef, busy, actionError, setActionError, perform } = useWorkspaceActions()
   const [judgingId, setJudgingId] = useState<string>()
-  const sandboxStateRequestRef = useRef(0)
   const reportRequestRef = useRef(0)
 
   // 三处可选字段各自定住引用:直接写 `instance.stages ?? []` 会每次渲染换一个新数组,
@@ -266,6 +255,7 @@ function ExperimentWorkbench({
   }, [experiment.require_report, instance.instance_id, setActionError])
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- report state updates follow the external request
     void refreshReport()
     return () => { reportRequestRef.current += 1 }
   }, [refreshReport])
@@ -291,71 +281,18 @@ function ExperimentWorkbench({
     [activeSandboxId, sandboxes]
   )
   const currentSandboxId = currentSandbox?.sandbox_id
-
-  /** refreshSandboxStates 读取实例全部 M2 沙箱的实时状态,供生命周期操作门禁使用。 */
-  const refreshSandboxStates = useCallback(async (refs: SandboxRef[]) => {
-    const request = ++sandboxStateRequestRef.current
-    let pending = false
-    await Promise.all(
-      refs.map(async (ref) => {
-        try {
-          const liveInstance = await api.sandbox.getInstance(ref.sandbox_id)
-          if (request !== sandboxStateRequestRef.current) return
-          setSandboxStates((current) => ({
-            ...current,
-            [ref.sandbox_id]: { instance: liveInstance },
-          }))
-          const phaseReady =
-            liveInstance.phase === SandboxPhase.READY ||
-            liveInstance.phase === SandboxPhase.FULLY_READY
-          const terminal =
-            liveInstance.status === SandboxStatus.FAILED ||
-            liveInstance.status === SandboxStatus.DESTROYED
-          pending ||= !phaseReady && !terminal
-        } catch (error) {
-          if (request !== sandboxStateRequestRef.current) return
-          pending = true
-          setSandboxStates((current) => ({
-            ...current,
-            [ref.sandbox_id]: {
-              error: userFacingErrorMessage(error, '实验环境状态暂时读不到。'),
-            },
-          }))
-        }
-      })
-    )
-    return pending
-  }, [])
-
-  useEffect(() => {
-    if (
-      (instance.status !== ExperimentInstanceStatus.RUNNING &&
-        instance.status !== ExperimentInstanceStatus.PAUSED) ||
-      instance.sandboxes.length === 0
-    ) {
-      return
-    }
-    let disposed = false
-    let timer: number | undefined
-    const refreshUntilSettled = async () => {
-      const pending = await refreshSandboxStates(instance.sandboxes)
-      if (!disposed && pending) {
-        timer = window.setTimeout(() => void refreshUntilSettled(), 3000)
-      }
-    }
-    void refreshUntilSettled()
-    return () => {
-      disposed = true
-      sandboxStateRequestRef.current += 1
-      if (timer !== undefined) window.clearTimeout(timer)
-    }
-  }, [instance.sandboxes, instance.status, refreshSandboxStates])
-
-  const handleWorkspaceReadiness = useCallback(
-    (ready: boolean) => {
-      setWorkspaceReadiness(currentSandboxId ? { sandboxId: currentSandboxId, ready } : undefined)
-    },
-    [currentSandboxId]
+  const running = instance.status === ExperimentInstanceStatus.RUNNING
+  const paused = instance.status === ExperimentInstanceStatus.PAUSED
+  const released = instance.status === ExperimentInstanceStatus.RELEASED
+  const failed = instance.status === ExperimentInstanceStatus.ERROR
+  const recycled = instance.status === ExperimentInstanceStatus.RECYCLED
+  const sandboxGates = useExperimentSandboxAvailability(
+    instance.sandboxes.map((sandbox) => sandbox.sandbox_id),
+    sandboxes.map((sandbox) => sandbox.sandbox_id),
+    released || failed || recycled ? undefined : currentSandboxId,
+    running || paused,
+    instanceRefreshKey,
+    api.sandbox,
   )
 
   /** openSimulation 打开实例已经授权的仿真会话,退出后回到当前实验实例。 */
@@ -422,40 +359,10 @@ function ExperimentWorkbench({
     })
   }
 
-  const paused = instance.status === ExperimentInstanceStatus.PAUSED
-  const released = instance.status === ExperimentInstanceStatus.RELEASED
-  const failed = instance.status === ExperimentInstanceStatus.ERROR
   const resumable = paused || released || failed
-  const finished =
-    instance.status === ExperimentInstanceStatus.FINISHED ||
-    instance.status === ExperimentInstanceStatus.RECYCLED
-  const recycled = instance.status === ExperimentInstanceStatus.RECYCLED
-  const currentWorkspaceReady =
-    !currentSandboxId ||
-    (workspaceReadiness?.sandboxId === currentSandboxId && workspaceReadiness.ready)
-  const environmentPreparing = instance.sandboxes.some(
-    (sandbox) => !isSandboxReadyForOperation(sandboxStates[sandbox.sandbox_id]?.instance)
-  )
-  const environmentFailed = instance.sandboxes.some(
-    (sandbox) =>
-      sandboxStates[sandbox.sandbox_id]?.instance?.status === SandboxStatus.FAILED ||
-      sandboxStates[sandbox.sandbox_id]?.error !== undefined
-  )
-  const canPause =
-    !busy &&
-    instance.status === ExperimentInstanceStatus.RUNNING &&
-    currentWorkspaceReady &&
-    instance.sandboxes.every((sandbox) =>
-      isSandboxReadyForOperation(sandboxStates[sandbox.sandbox_id]?.instance)
-    )
-  const canJudge =
-    !busy &&
-    (instance.status === ExperimentInstanceStatus.RUNNING ||
-      instance.status === ExperimentInstanceStatus.PAUSED) &&
-    currentWorkspaceReady &&
-    sandboxes.every((sandbox) =>
-      isSandboxReadyForOperation(sandboxStates[sandbox.sandbox_id]?.instance)
-    )
+  const finished = instance.status === ExperimentInstanceStatus.FINISHED || recycled
+  const canPause = !busy && running && sandboxGates.allReady
+  const canJudge = !busy && (running || paused) && sandboxGates.stageReady
 
   const mintedCount = results.filter((result) => result.passed).length
   const judging = { judgingId, judge }
@@ -606,7 +513,7 @@ function ExperimentWorkbench({
               sandboxId={currentSandbox.sandbox_id}
               workspaceApi={api.sandbox}
               refreshKey={instanceRefreshKey}
-              onReadinessChange={handleWorkspaceReadiness}
+              onAvailabilityChange={sandboxGates.onAvailabilityChange}
             />
           ) : (
             <NoEnvironmentStage sims={sims} />
@@ -653,9 +560,9 @@ function ExperimentWorkbench({
                 </div>
               ) : null}
             </div>
-            {!resumable && !finished && !canPause && (environmentFailed || environmentPreparing) ? (
+            {!resumable && !finished && !canPause && !sandboxGates.allReady ? (
               <span className="max-w-xs text-right text-xs text-on-dark-sub">
-                {environmentFailed
+                {sandboxGates.hasFailure
                   ? '环境状态异常或暂时读不到,请在右上角「更多操作」里刷新状态后重试。'
                   : '环境准备好后才能判分或暂停。'}
               </span>
