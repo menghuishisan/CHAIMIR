@@ -501,11 +501,7 @@ function ContestLadder({ contestId, mode, myTeamId }: { contestId: string; mode:
   if (ladder.status === 'error') {
     return (
       <div className="rounded-lg bg-surface shadow-xs">
-        <ResourceError
-          message={ladder.error?.message ?? '榜单暂时读取不到'}
-          traceId={ladder.error?.traceId}
-          onRetry={ladder.reload}
-        />
+        <ResourceError resource={ladder} />
       </div>
     )
   }

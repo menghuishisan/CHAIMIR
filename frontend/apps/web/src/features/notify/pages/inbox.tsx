@@ -103,11 +103,7 @@ export default function NotificationInboxPage() {
         ) : null}
 
         {unread.status === 'error' ? (
-          <ResourceError
-            message={unread.error?.message ?? '未读消息数暂时读取不到'}
-            traceId={unread.error?.traceId}
-            onRetry={unread.reload}
-          />
+          <ResourceError resource={unread} />
         ) : null}
 
         <Tabs value={query.tab} onValueChange={(value) => setQuery({ tab: value })}>
@@ -235,11 +231,7 @@ function MessageList({ filter, onFilterChange }: { filter: string; onFilterChang
       {actionError ? <Callout tone="danger">{actionError}</Callout> : null}
 
       {notifications.status === 'error' ? (
-        <ResourceError
-          message={notifications.error?.message ?? '消息暂时读取不到'}
-          traceId={notifications.error?.traceId}
-          onRetry={notifications.reload}
-        />
+        <ResourceError resource={notifications} />
       ) : notifications.status === 'loading' && !notifications.data ? (
         <div aria-busy="true" className="rounded-lg bg-surface p-4 shadow-xs">
           <Skeleton variant="line" lines={6} />

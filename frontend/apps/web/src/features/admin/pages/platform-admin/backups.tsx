@@ -22,7 +22,6 @@ import {
 import { segmentCounts } from '../../../../utils/facets'
 import { formatDateTimeSeconds, formatDuration, formatFileSize } from '../../../../utils/formatters'
 import { backupStatusLabel, backupTypeLabel } from '../../../../utils/labels/admin'
-import { RESOURCE_LOAD_FAILED_MESSAGE } from '../../../../utils/userFacingError'
 import { backupFreshness } from '../../backupFreshness'
 import { backupStatusTone } from '../../statusPresentation'
 
@@ -174,11 +173,7 @@ function LatestBackupLine({
     return <Skeleton variant="line" width="half" className="mb-4" />
   if (resource.status === 'error') {
     return (
-      <ResourceError
-        message={resource.error?.message ?? RESOURCE_LOAD_FAILED_MESSAGE}
-        traceId={resource.error?.traceId}
-        onRetry={resource.reload}
-      />
+      <ResourceError resource={resource} />
     )
   }
   const latest = resource.data?.list[0]

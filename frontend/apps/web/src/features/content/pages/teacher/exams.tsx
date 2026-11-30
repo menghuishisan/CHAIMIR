@@ -111,11 +111,7 @@ export default function TeacherExamsPage() {
       />
 
       {papers.status === 'error' ? (
-        <ResourceError
-          message={papers.error?.message ?? '试卷暂时读取不到'}
-          traceId={papers.error?.traceId}
-          onRetry={papers.reload}
-        />
+        <ResourceError resource={papers} />
       ) : papers.status === 'empty' ? (
         <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
           <Icon icon={FileText} size="lg" className="text-ink-faint" />

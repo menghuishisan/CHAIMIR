@@ -122,11 +122,7 @@ export default function TeacherSimulationsPage() {
       </div>
 
       {packages.status === 'error' ? (
-        <ResourceError
-          message={packages.error?.message ?? '场景暂时读取不到'}
-          traceId={packages.error?.traceId}
-          onRetry={packages.reload}
-        />
+        <ResourceError resource={packages} />
       ) : packages.status === 'empty' ? (
         <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
           <Icon icon={Network} size="lg" className="text-ink-faint" />

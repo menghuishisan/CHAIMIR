@@ -74,19 +74,11 @@ export default function StudentAlertsPage() {
         ) : null}
 
         {acknowledged.status === 'error' ? (
-          <ResourceError
-            message={acknowledged.error?.message ?? '已确认的预警暂时读取不到'}
-            traceId={acknowledged.error?.traceId}
-            onRetry={acknowledged.reload}
-          />
+          <ResourceError resource={acknowledged} />
         ) : null}
 
         {pending.status === 'error' ? (
-          <ResourceError
-            message={pending.error?.message ?? '预警暂时读取不到'}
-            traceId={pending.error?.traceId}
-            onRetry={pending.reload}
-          />
+          <ResourceError resource={pending} />
         ) : loading ? (
           <div aria-busy="true" className="flex flex-col gap-4">
             <Skeleton variant="block" />

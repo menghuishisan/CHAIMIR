@@ -35,7 +35,6 @@ import {
 } from '../../../../hooks'
 import { formatDateTime, formatRelativeOccurrence, formatScore } from '../../../../utils/formatters'
 import { submissionStatusLabel } from '../../../../utils/labels/teaching'
-import { RESOURCE_LOAD_FAILED_MESSAGE } from '../../../../utils/userFacingError'
 import { submissionStatusTone } from '../../statusPresentation'
 import { submissionWindow } from '../../submissionWindow'
 import { submissionResultsNeedRefresh } from '../../submissionResults'
@@ -153,11 +152,7 @@ export default function StudentSubmissionsPage() {
         </div>
       ) : latest.status === 'error' ? (
         <div className="mb-8 rounded-lg bg-surface shadow-xs">
-          <ResourceError
-            message={latest.error?.message ?? RESOURCE_LOAD_FAILED_MESSAGE}
-            traceId={latest.error?.traceId}
-            onRetry={latest.reload}
-          />
+          <ResourceError resource={latest} />
         </div>
       ) : latestSubmission ? (
         <LatestSubmissionCard

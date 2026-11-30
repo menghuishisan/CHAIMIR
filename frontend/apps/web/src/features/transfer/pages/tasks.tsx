@@ -75,11 +75,7 @@ export default function TransferTasksPage() {
         ) : null}
 
         {tasks.status === 'error' ? (
-          <ResourceError
-            message={tasks.error?.message ?? '任务暂时读取不到'}
-            traceId={tasks.error?.traceId}
-            onRetry={tasks.reload}
-          />
+          <ResourceError resource={tasks} />
         ) : tasks.status === 'loading' && !tasks.data ? (
           <div aria-busy="true" className="rounded-lg bg-surface p-4 shadow-xs">
             <Skeleton variant="line" lines={5} />

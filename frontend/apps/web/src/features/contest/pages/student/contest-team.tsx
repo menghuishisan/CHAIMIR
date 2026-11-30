@@ -46,11 +46,7 @@ export function ContestTeamCard({ teamId, onChanged }: ContestTeamCardProps) {
           <Skeleton variant="line" lines={2} />
         </div>
       ) : team.status === 'error' || team.data === null ? (
-        <ResourceError
-          message={team.error?.message ?? '队伍信息暂时读取不到'}
-          traceId={team.error?.traceId}
-          onRetry={team.reload}
-        />
+        <ResourceError resource={team} />
       ) : (
         <TeamDetail
           team={team.data}

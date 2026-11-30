@@ -178,11 +178,7 @@ export default function TeacherContestsPage() {
       </div>
 
       {contests.status === 'error' ? (
-        <ResourceError
-          message={contests.error?.message ?? '赛事暂时读取不到'}
-          traceId={contests.error?.traceId}
-          onRetry={contests.reload}
-        />
+        <ResourceError resource={contests} />
       ) : loaded && pageItems.length === 0 ? (
         <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
           <Icon icon={Trophy} size="lg" className="text-ink-faint" />

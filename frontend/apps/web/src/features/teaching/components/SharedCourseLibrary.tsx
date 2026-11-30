@@ -57,11 +57,7 @@ export function SharedCourseLibrary({ keyword, onSearch }: SharedCourseLibraryPr
       </div>
 
       {shared.status === 'error' ? (
-        <ResourceError
-          message={shared.error?.message ?? '共享课程暂时读取不到'}
-          traceId={shared.error?.traceId}
-          onRetry={shared.reload}
-        />
+        <ResourceError resource={shared} />
       ) : shared.status === 'empty' ? (
         <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
           <Icon icon={Share2} size="lg" className="text-ink-faint" />

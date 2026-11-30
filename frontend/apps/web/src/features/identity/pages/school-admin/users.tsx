@@ -390,11 +390,7 @@ export default function SchoolAdminUsersPage() {
       ) : null}
 
       {accounts.status === 'error' ? (
-        <ResourceError
-          message={accounts.error?.message ?? '账号暂时读取不到'}
-          traceId={accounts.error?.traceId}
-          onRetry={accounts.reload}
-        />
+        <ResourceError resource={accounts} />
       ) : accounts.status === 'empty' ? (
         <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
           <Icon icon={Users} size="lg" className="text-ink-faint" />

@@ -32,6 +32,7 @@ import {
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
+import { ResourceError } from '../../../../components/ResourceState'
 import { useAsyncResource } from '../../../../hooks'
 import { CompositionDeclarationFields } from '../../../sandbox/components/CompositionDeclarationFields'
 import {
@@ -46,7 +47,7 @@ import {
   contentTypeLabel,
   contentVisibilityLabel,
 } from '../../../../utils/labels/content'
-import { traceHintText, userFacingErrorMessage } from '../../../../utils/userFacingError'
+import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { ContentAttachmentsField } from '../../components/ContentAttachmentsField'
 
 /** 正文各字段在 body 里的键,与 M5 架构设计 §2.2 的类型化内容体对应。 */
@@ -134,24 +135,16 @@ export function ContentItemFormModal({
   if (editing && snapshot.status === 'error') {
     return (
       <Drawer open onOpenChange={(open) => !open && onClose()}>
-        <DrawerContent size="wide">
+        <DrawerContent size="wide" aria-describedby={undefined}>
           <DrawerHeader>
             <DrawerTitle>暂时打不开这道题</DrawerTitle>
-            <DrawerDescription>{snapshot.error?.message}</DrawerDescription>
           </DrawerHeader>
           <DrawerBody>
-            {snapshot.error?.traceId ? (
-              <p className="font-mono text-xs text-ink-sub">
-                {traceHintText(snapshot.error.traceId)}
-              </p>
-            ) : null}
+            <ResourceError resource={snapshot} surface="compact" />
           </DrawerBody>
           <DrawerFooter>
             <Button variant="outline" onClick={onClose}>
               关闭
-            </Button>
-            <Button variant="primary" onClick={snapshot.reload}>
-              重新加载
             </Button>
           </DrawerFooter>
         </DrawerContent>

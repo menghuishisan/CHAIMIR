@@ -42,7 +42,7 @@ export function AccountImportBatches() {
       {batches.status === 'loading' ? (
         <Skeleton variant="line" lines={3} />
       ) : batches.status === 'error' ? (
-        <ResourceError message={batches.error?.message ?? '导入记录暂时读取不到'} traceId={batches.error?.traceId} onRetry={batches.reload} />
+        <ResourceError resource={batches} />
       ) : (batches.data ?? []).length === 0 ? (
         <p className="text-sm text-ink-sub">还没有导入记录。每次导入的结果会记录在这里。</p>
       ) : (

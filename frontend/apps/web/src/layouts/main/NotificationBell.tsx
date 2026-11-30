@@ -25,7 +25,7 @@ import { useNotificationInbox } from '../../features/notify/NotificationInboxPro
 import { useAsyncResource } from '../../hooks'
 import { formatDateTime, formatRelativeOccurrence } from '../../utils/formatters'
 import { safeInternalNavigation } from '../../utils/safeNavigation'
-import { RESOURCE_LOAD_FAILED_MESSAGE, userFacingErrorMessage } from '../../utils/userFacingError'
+import { userFacingErrorMessage } from '../../utils/userFacingError'
 
 /** 弹出层里的消息条数:这里是「最近」摘要,全量在通知收件箱 */
 const RECENT_SIZE = 5
@@ -89,7 +89,6 @@ function NotificationPanel({ allPath, unreadCount, onClose }: NotificationPanelP
     undefined,
     messageRevision,
   )
-  const { reload } = recent
 
   /** openNotification 标记已读后跳转;没有链接的通知去收件箱阅读全文 */
   const openNotification = useCallback(
@@ -148,12 +147,7 @@ function NotificationPanel({ allPath, unreadCount, onClose }: NotificationPanelP
         ) : null}
 
         {recent.status === 'error' ? (
-          <ResourceError
-            message={recent.error?.message ?? RESOURCE_LOAD_FAILED_MESSAGE}
-            traceId={recent.error?.traceId}
-            onRetry={reload}
-            surface="popover"
-          />
+          <ResourceError resource={recent} surface="compact" />
         ) : null}
 
         {recent.data?.length === 0 ? (

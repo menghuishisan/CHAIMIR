@@ -101,11 +101,7 @@ export default function StudentRecordsPage() {
       <PageHeader title="竞赛战绩" />
 
       {records.status === 'error' ? (
-        <ResourceError
-          message={records.error?.message ?? '战绩暂时读取不到'}
-          traceId={records.error?.traceId}
-          onRetry={records.reload}
-        />
+        <ResourceError resource={records} />
       ) : records.status === 'loading' ? (
         <div aria-busy="true" className="flex flex-col gap-4">
           <Skeleton variant="stat" />

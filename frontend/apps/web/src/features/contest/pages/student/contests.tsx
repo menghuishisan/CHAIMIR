@@ -120,11 +120,7 @@ export default function StudentContestsPage() {
       </div>
 
       {view.status === 'error' ? (
-        <ResourceError
-          message={view.error?.message ?? '赛事暂时读取不到'}
-          traceId={view.error?.traceId}
-          onRetry={view.reload}
-        />
+        <ResourceError resource={view} />
       ) : !loaded ? (
         <ul className="card-grid gap-4" aria-busy="true" aria-label="正在读取赛事">
           {Array.from({ length: 3 }, (_, index) => (

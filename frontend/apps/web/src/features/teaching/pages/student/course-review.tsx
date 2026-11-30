@@ -65,11 +65,7 @@ function CourseReview({ courseId }: { courseId: string }) {
         {review.status === 'loading' ? (
           <Skeleton variant="line" lines={3} />
         ) : review.status === 'error' ? (
-          <ResourceError
-            message={review.error?.message ?? '评价暂时读不到'}
-            traceId={review.error?.traceId}
-            onRetry={review.reload}
-          />
+          <ResourceError resource={review} />
         ) : saved && !editing ? (
           <SavedReview review={saved} />
         ) : (

@@ -36,7 +36,7 @@ import {
   type TableColumn,
 } from '@chaimir/ui'
 import { api } from '../../../app/api'
-import { ResourceState } from '../../../components/ResourceState'
+import { ResourceError, ResourceState } from '../../../components/ResourceState'
 import { useAsyncResource, usePagedResource } from '../../../hooks'
 import { useFormValidation } from '../../../hooks/useFormValidation'
 import { formatScore, formatShortDateTime } from '../../../utils/formatters'
@@ -373,10 +373,7 @@ function WeightFormModal({ courseId, current, onClose, onSaved }: WeightFormModa
         <ModalBody className="flex flex-col gap-4">
           {sources.status === 'loading' ? <Skeleton variant="line" lines={1} /> : null}
           {sources.status === 'error' ? (
-            <Callout tone="danger">
-              {sources.error?.message ?? '成绩来源暂时无法读取，请稍后重试。'}
-              <Button variant="outline" size="sm" onClick={sources.reload}>重新读取</Button>
-            </Callout>
+            <ResourceError resource={sources} surface="compact" />
           ) : null}
           {sources.status === 'empty' ? <Callout tone="info">课程还没有可计分的已发布作业或实验。</Callout> : null}
           {rows.map((row, index) => (

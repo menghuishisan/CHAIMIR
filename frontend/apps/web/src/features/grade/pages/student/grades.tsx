@@ -192,11 +192,7 @@ export default function StudentGradesPage() {
         </div>
 
         {grades.status === 'error' ? (
-          <ResourceError
-            message={grades.error?.message ?? '成绩暂时读取不到'}
-            traceId={grades.error?.traceId}
-            onRetry={grades.reload}
-          />
+          <ResourceError resource={grades} />
         ) : (summary?.list.length ?? 0) === 0 && grades.status !== 'loading' ? (
           <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
             <Icon icon={GraduationCap} size="lg" className="text-ink-faint" />

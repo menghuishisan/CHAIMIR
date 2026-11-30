@@ -48,13 +48,7 @@ export function ResourceState<T>({
   }
 
   if (resource.status === 'error') {
-    return (
-      <ResourceError
-        message={resource.error?.message ?? RESOURCE_LOAD_FAILED_MESSAGE}
-        traceId={resource.error?.traceId}
-        onRetry={resource.reload}
-      />
-    )
+    return <ResourceError resource={resource} />
   }
 
   if (resource.status === 'empty') {
@@ -73,38 +67,35 @@ export function ResourceState<T>({
 
 const ERROR_SURFACE = {
   page: { layout: 'gap-3 px-6 py-12', message: 'text-base text-ink' },
-  popover: { layout: 'gap-3 px-4 py-8', message: 'text-sm text-ink-sub' },
+  compact: { layout: 'gap-3 px-4 py-8', message: 'text-sm text-ink-sub' },
   immersive: { layout: 'gap-2 py-3', message: 'text-sm text-on-dark' },
 }
 
-export interface ResourceErrorProps {
-  /** 用户向失败文案 */
-  message: string
-  /** 后端签发的报障编号;不存在时不显示编号 */
-  traceId?: string
-  onRetry: () => void
+interface ResourceErrorProps {
+  resource: Pick<AsyncResourceState<unknown>, 'error' | 'reload'>
   surface?: keyof typeof ERROR_SURFACE
 }
 
 /** ResourceError 展示读取失败原因、服务端报障编号和重试入口。 */
-export function ResourceError({ message, traceId, onRetry, surface = 'page' }: ResourceErrorProps) {
+export function ResourceError({ resource: { error, reload }, surface = 'page' }: ResourceErrorProps) {
   const onDark = surface === 'immersive'
   const style = ERROR_SURFACE[surface]
+  const traceId = error?.traceId
   return (
     <div
       role="alert"
       aria-live="assertive"
       className={cn('flex flex-col items-center text-center', style.layout)}
     >
-      <p className={cn('max-w-full break-words', style.message)}>{message}</p>
+      <p className={cn('max-w-full break-words', style.message)}>{error?.message ?? RESOURCE_LOAD_FAILED_MESSAGE}</p>
       {traceId ? (
         <p className={'break-all font-mono text-xs ' + (onDark ? 'text-on-dark-sub' : 'text-ink-sub')}>{traceHintText(traceId)}</p>
       ) : null}
       <Button
         variant={onDark ? 'on-dark' : 'outline'}
-        size={surface === 'popover' ? 'sm' : undefined}
+        size={surface === 'compact' ? 'sm' : undefined}
         leftIcon={RefreshCw}
-        onClick={onRetry}
+        onClick={reload}
       >
         重新加载
       </Button>

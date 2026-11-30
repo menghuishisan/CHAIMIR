@@ -301,11 +301,7 @@ export default function TeacherQuestionsPage() {
           </div>
 
           {items.status === 'error' ? (
-            <ResourceError
-              message={items.error?.message ?? '题目暂时读取不到'}
-              traceId={items.error?.traceId}
-              onRetry={items.reload}
-            />
+            <ResourceError resource={items} />
           ) : items.status === 'empty' ? (
             <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
               <Database aria-hidden className="size-8 text-ink-faint" />

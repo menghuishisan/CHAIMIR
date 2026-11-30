@@ -438,11 +438,7 @@ function SourceList({ sources, onAdd, onEdit, onSynced }: SourceListProps) {
           <Skeleton variant="line" lines={4} />
         </div>
       ) : sources.status === 'error' ? (
-        <ResourceError
-          message={sources.error?.message ?? '来源暂时读取不到'}
-          traceId={sources.error?.traceId}
-          onRetry={sources.reload}
-        />
+        <ResourceError resource={sources} />
       ) : (sources.data ?? []).length === 0 ? (
         <div className="flex flex-col items-start gap-2 py-2">
           <p className="flex items-center gap-2 text-sm text-ink-sub">

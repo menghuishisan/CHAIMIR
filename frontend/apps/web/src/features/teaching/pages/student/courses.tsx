@@ -140,11 +140,7 @@ export default function StudentCoursesPage() {
       </div>
 
       {courses.status === 'error' ? (
-        <ResourceError
-          message={courses.error?.message ?? '课程暂时读取不到'}
-          traceId={courses.error?.traceId}
-          onRetry={courses.reload}
-        />
+        <ResourceError resource={courses} />
       ) : courses.status === 'empty' ? (
         filtered && status !== undefined ? (
           <EmptyFiltered

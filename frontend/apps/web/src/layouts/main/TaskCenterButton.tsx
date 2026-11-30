@@ -24,7 +24,6 @@ import { useAsyncResource } from '../../hooks'
 import { formatDateTime, formatRelativeOccurrence } from '../../utils/formatters'
 import { transferTaskStatusLabel, transferTaskSubjectLabel } from '../../utils/labels/transfer'
 import { TRANSFER_ACTIVE_STATUSES, transferTaskStatusTone } from '../../utils/transfer'
-import { RESOURCE_LOAD_FAILED_MESSAGE } from '../../utils/userFacingError'
 
 /** 弹出层里的任务条数:这里是「最近」摘要,全量在任务与下载页 */
 const RECENT_SIZE = 5
@@ -92,12 +91,7 @@ export function TaskCenterButton({ tasksPath }: TaskCenterButtonProps) {
             ) : null}
 
             {tasks.status === 'error' ? (
-              <ResourceError
-                message={tasks.error?.message ?? RESOURCE_LOAD_FAILED_MESSAGE}
-                traceId={tasks.error?.traceId}
-                onRetry={reload}
-                surface="popover"
-              />
+              <ResourceError resource={tasks} surface="compact" />
             ) : null}
 
             {tasks.status === 'empty' ? (

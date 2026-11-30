@@ -390,11 +390,7 @@ function SessionsSection() {
         看到不认识的设备,请立即修改密码 —— 改密后其他设备上的登录会全部失效。
       </p>
       {sessions.status === 'error' ? (
-        <ResourceError
-          message={sessions.error?.message ?? '登录记录暂时读取不到'}
-          traceId={sessions.error?.traceId}
-          onRetry={sessions.reload}
-        />
+        <ResourceError resource={sessions} />
       ) : sessions.status === 'loading' ? (
         <div aria-busy="true" className="rounded-lg bg-surface p-4 shadow-xs">
           <Skeleton variant="line" lines={4} />

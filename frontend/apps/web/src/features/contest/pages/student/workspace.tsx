@@ -40,7 +40,7 @@ import {
   type SandboxWorkspaceHandle,
 } from '../../../sandbox/components/SandboxIdeWorkspace'
 import { useWorkspaceActions } from '../../../sandbox/components/workspace/useWorkspaceActions'
-import { useAsyncResource, usePagedResource } from '../../../../hooks'
+import { useAsyncResource, usePagedResource, type PagedResourceState } from '../../../../hooks'
 import { useEventSubscription } from '../../../notify/useEventSubscription'
 import type { AsyncResourceState } from '../../../../hooks/useAsyncResource'
 import { useImmersive } from '../../../../layouts/immersive/context'
@@ -513,15 +513,7 @@ function ContestWorkbenchSession({
               role={role}
               allowedRoles={allowedBattleRoles}
               onRoleChange={setRole}
-              entries={entries.data?.list ?? []}
-              entryStatus={entries.status}
-              entryError={entries.error?.message}
-              entryTraceId={entries.error?.traceId}
-              onEntryRetry={entries.reload}
-              entryPage={entries.page}
-              entryPageSize={entries.pageSize}
-              entryTotal={entries.total}
-              onEntryPageChange={entries.setPage}
+              entries={entries}
               onOpenReplay={() =>
                 void perform(() => navigate(`/student/contests/${contest.id}/replay`), true)
               }
@@ -861,15 +853,7 @@ interface BattlePanelProps {
   role?: BattleRole
   allowedRoles: BattleRole[]
   onRoleChange: (role: BattleRole) => void
-  entries: BattleEntry[]
-  entryStatus: 'loading' | 'success' | 'empty' | 'error'
-  entryError?: string
-  entryTraceId?: string
-  onEntryRetry: () => void
-  entryPage: number
-  entryPageSize: number
-  entryTotal: number | undefined
-  onEntryPageChange: (page: number) => void
+  entries: PagedResourceState<BattleEntry>
   onOpenReplay: () => void
 }
 
@@ -881,14 +865,6 @@ function BattlePanel({
   allowedRoles,
   onRoleChange,
   entries,
-  entryStatus,
-  entryError,
-  entryTraceId,
-  onEntryRetry,
-  entryPage,
-  entryPageSize,
-  entryTotal,
-  onEntryPageChange,
   onOpenReplay,
 }: BattlePanelProps) {
   return (
@@ -916,21 +892,16 @@ function BattlePanel({
 
       <div className="flex flex-col gap-2">
         <span className="text-xs text-on-dark-sub">参战历史</span>
-        {entryStatus === 'loading' ? (
+        {entries.status === 'loading' ? (
           <p className="text-xs text-on-dark-sub">正在读取参战历史...</p>
-        ) : entryStatus === 'error' ? (
-          <ResourceError
-            surface="immersive"
-            message={entryError ?? '参战历史暂时读不到,请稍后重试。'}
-            traceId={entryTraceId}
-            onRetry={onEntryRetry}
-          />
-        ) : entryStatus === 'empty' ? (
+        ) : entries.status === 'error' ? (
+          <ResourceError resource={entries} surface="immersive" />
+        ) : entries.status === 'empty' ? (
           <p className="text-xs text-on-dark-sub">还没有提交过参战物。</p>
         ) : (
           <>
             <ul className="flex flex-col gap-1">
-              {entries.map((entry) => (
+              {entries.data?.list.map((entry) => (
                 <li
                   key={entry.id}
                   className="flex items-center justify-between gap-2 rounded-md border border-dark-line bg-dark-surface px-2 py-1.5"
@@ -947,10 +918,10 @@ function BattlePanel({
               ))}
             </ul>
             <Pagination
-              page={entryPage}
-              pageSize={entryPageSize}
-              total={entryTotal}
-              onPageChange={onEntryPageChange}
+              page={entries.page}
+              pageSize={entries.pageSize}
+              total={entries.total}
+              onPageChange={entries.setPage}
             />
           </>
         )}
@@ -994,12 +965,7 @@ function LadderPanel({ resource, mode, live, feedError, onReconnect, frozen }: L
         ) : null}
       </div>
       {resource.status === 'error' ? (
-        <ResourceError
-          surface="immersive"
-          message={resource.error?.message ?? '榜单暂时无法读取，请重试。'}
-          traceId={resource.error?.traceId}
-          onRetry={resource.reload}
-        />
+        <ResourceError resource={resource} surface="immersive" />
       ) : resource.status === 'loading' && !resource.data ? (
         <p role="status" className="text-xs text-on-dark-sub">
           正在读取榜单...

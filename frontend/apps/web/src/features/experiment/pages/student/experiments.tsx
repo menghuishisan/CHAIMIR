@@ -130,11 +130,7 @@ export default function StudentExperimentsPage() {
       ) : null}
 
       {experiments.status === 'error' ? (
-        <ResourceError
-          message={experiments.error?.message ?? '实验暂时读取不到'}
-          traceId={experiments.error?.traceId}
-          onRetry={experiments.reload}
-        />
+        <ResourceError resource={experiments} />
       ) : experiments.status === 'empty' ? (
         <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
           <Icon icon={FlaskConical} size="lg" className="text-ink-faint" />

@@ -21,11 +21,7 @@ export function ExperimentGroupCard({ groupId }: { groupId: string }) {
           <Skeleton variant="line" lines={2} />
         </div>
       ) : group.status === 'error' || group.data === null ? (
-        <ResourceError
-          message={group.error?.message ?? '小组信息暂时读取不到'}
-          traceId={group.error?.traceId}
-          onRetry={group.reload}
-        />
+        <ResourceError resource={group} />
       ) : (
         <GroupMembers group={group.data} />
       )}

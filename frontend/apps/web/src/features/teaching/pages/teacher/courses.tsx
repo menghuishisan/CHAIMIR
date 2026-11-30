@@ -225,11 +225,7 @@ export default function TeacherCoursesPage() {
       ) : null}
 
       {courses.status === 'error' ? (
-        <ResourceError
-          message={courses.error?.message ?? '课程暂时读取不到'}
-          traceId={courses.error?.traceId}
-          onRetry={courses.reload}
-        />
+        <ResourceError resource={courses} />
       ) : courses.status === 'loading' && list.length === 0 ? (
         <ul className="card-grid gap-4" aria-busy="true" aria-label="正在读取课程">
           {Array.from({ length: 3 }, (_, index) => (

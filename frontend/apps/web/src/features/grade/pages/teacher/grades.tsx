@@ -88,10 +88,10 @@ function ReportWorkspace() {
   const selected = visibleCourses.find((course) => course.id === selectedId)
 
   if (courses.status === 'error') {
-    return <ResourceError message={courses.error?.message ?? '课程暂时读取不到'} traceId={courses.error?.traceId} onRetry={courses.reload} />
+    return <ResourceError resource={courses} />
   }
   if (semesters.status === 'error') {
-    return <ResourceError message={semesters.error?.message ?? '学期暂时读取不到'} traceId={semesters.error?.traceId} onRetry={semesters.reload} />
+    return <ResourceError resource={semesters} />
   }
 
   return (
@@ -115,7 +115,7 @@ function ReportWorkspace() {
               <Skeleton variant="line" lines={4} />
             </div>
           ) : reviews.status === 'error' ? (
-            <ResourceError message={reviews.error?.message ?? '报送状态暂时读不到'} traceId={reviews.error?.traceId} onRetry={reviews.reload} />
+            <ResourceError resource={reviews} />
           ) : visibleCourses.length === 0 ? (
             <p className="px-4 py-8 text-center text-sm text-ink-sub">这个学期没有你的课程。</p>
           ) : (
@@ -278,9 +278,9 @@ function ReviewHistoryOnly() {
     <div className="flex max-w-3xl flex-col gap-4">
       <Callout tone="info">学校暂未开放课程教学,可以查看已有的报送记录;开放后可以维护课程成绩并报送。</Callout>
       {reviews.status === 'error' ? (
-        <ResourceError message={reviews.error?.message ?? '报送记录暂时读取不到'} traceId={reviews.error?.traceId} onRetry={reviews.reload} />
+        <ResourceError resource={reviews} />
       ) : semesters.status === 'error' ? (
-        <ResourceError message={semesters.error?.message ?? '学期暂时读取不到'} traceId={semesters.error?.traceId} onRetry={semesters.reload} />
+        <ResourceError resource={semesters} />
       ) : reviews.status === 'loading' || semesters.status === 'loading' ? (
         <Skeleton variant="line" lines={4} />
       ) : (reviews.data ?? []).length === 0 ? (

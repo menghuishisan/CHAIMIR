@@ -328,11 +328,7 @@ function AppealDetailPane({
       </div>
 
       {currentGrade.status === 'error' ? (
-        <ResourceError
-          message={currentGrade.error?.message ?? '暂时读不到当前成绩,请重试。'}
-          traceId={currentGrade.error?.traceId}
-          onRetry={currentGrade.reload}
-        />
+        <ResourceError resource={currentGrade} />
       ) : <p className="text-sm text-ink-sub">
         该课当前成绩:{' '}
         {currentGrade.status === 'loading' ? (
