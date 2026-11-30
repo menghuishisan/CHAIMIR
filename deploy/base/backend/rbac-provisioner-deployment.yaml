@@ -32,9 +32,27 @@ spec:
         - name: provisioner
           image: chaimir/backend:placeholder
           command: ["/app/provisioner"]
-          envFrom:
-            - configMapRef:
-                name: chaimir-config
+          env:
+            - name: SANDBOX_RBAC_PROVISIONER_POLL_INTERVAL_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: chaimir-config
+                  key: SANDBOX_RBAC_PROVISIONER_POLL_INTERVAL_SECONDS
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: chaimir-config
+                  key: LOG_LEVEL
+            - name: LOG_FORMAT
+              valueFrom:
+                configMapKeyRef:
+                  name: chaimir-config
+                  key: LOG_FORMAT
+            - name: KUBECONFIG_PATH
+              valueFrom:
+                configMapKeyRef:
+                  name: chaimir-config
+                  key: KUBECONFIG_PATH
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -564,6 +564,27 @@ function kubectl {
             assert result.returncode != 0 and not deleted and b'unexpected kubectl' not in result.stderr, outcome
     print('PASS local generated ConfigMap collection preserves live references and refuses incomplete discovery')
 
+def check_config_projection(container, config_map, keys, target):
+    assert 'envFrom' not in container, target + ': imports an entire configuration or secret'
+    expected = {
+        key: {'name': key, 'valueFrom': {'configMapKeyRef': {'name': config_map['metadata']['name'], 'key': key}}}
+        for key in keys
+    }
+    fields = container.get('env', [])
+    assert len(fields) == len(expected) and {item['name']: item for item in fields} == expected, target + ': configuration projection drift'
+    assert keys <= config_map['data'].keys(), target + ': projected config keys absent'
+
+def check_provisioner_config(objects, config_map, overlay):
+    name = 'chaimir-sandbox-rbac-provisioner'
+    deployment = next(obj for obj in objects if obj['kind'] == 'Deployment' and obj['metadata']['name'] == name and obj['metadata'].get('namespace') == 'chaimir-system')
+    pod = deployment['spec']['template']['spec']
+    container = next(item for item in pod['containers'] if item['name'] == 'provisioner')
+    assert pod['serviceAccountName'] == name and pod['automountServiceAccountToken'] is True, overlay + ': provisioner cluster identity drift'
+    assert container['command'] == ['/app/provisioner'], overlay + ': provisioner entry changed'
+    check_config_projection(container, config_map, {
+        'SANDBOX_RBAC_PROVISIONER_POLL_INTERVAL_SECONDS', 'LOG_LEVEL', 'LOG_FORMAT', 'KUBECONFIG_PATH',
+    }, overlay + ': RBAC provisioner')
+
 def check_frontend_runtime_config(objects, config_map, overlay):
     deployment = next(obj for obj in objects if obj['kind'] == 'Deployment' and obj['metadata']['name'] == 'chaimir-frontend' and obj['metadata'].get('namespace') == 'chaimir-system')
     pod = deployment['spec']['template']['spec']
@@ -573,15 +594,7 @@ def check_frontend_runtime_config(objects, config_map, overlay):
                for source in volume.get('projected', {}).get('sources', [])), overlay + ': frontend projects an API token'
     init = next(container for container in pod['initContainers'] if container['name'] == 'runtime-config')
     nginx = next(container for container in pod['containers'] if container['name'] == 'nginx')
-    assert 'envFrom' not in init, overlay + ': runtime config init imports an entire configuration or secret'
-    keys = {'DEPLOY_MODE', 'SANDBOX_TOOL_ORIGIN'}
-    expected = {
-        key: {'name': key, 'valueFrom': {'configMapKeyRef': {'name': config_map['metadata']['name'], 'key': key}}}
-        for key in keys
-    }
-    fields = init['env']
-    assert len(fields) == len(expected) and {item['name']: item for item in fields} == expected, overlay + ': frontend environment boundary drift'
-    assert keys <= config_map['data'].keys(), overlay + ': frontend config keys absent'
+    check_config_projection(init, config_map, {'DEPLOY_MODE', 'SANDBOX_TOOL_ORIGIN'}, overlay + ': frontend init')
     assert init['image'] == nginx['image'] and init['command'] == ['/usr/local/bin/chaimir-runtime-config'], overlay + ': frontend config writer entry changed'
     volume = 'frontend-runtime-config'
     assert any(item == {'name': volume, 'emptyDir': {}} for item in pod['volumes']), overlay + ': config volume changed'
@@ -635,9 +648,11 @@ def backup_budget(objects, config_map, overlay):
 for name in names:
     objects, config_map = render_overlay(root, name)
     check_frontend_runtime_config(objects, config_map, name)
+    check_provisioner_config(objects, config_map, name)
     check_generated_config_owners(objects, name)
     backup_budget(objects, config_map, name)
 print('PASS frontend Pod input boundary and runtime configuration handoff across four overlays')
+print('PASS RBAC provisioner configuration projection and cluster identity across four overlays')
 check_generated_config_gc()
 with tempfile.TemporaryDirectory(prefix='chaimir-deploy-render-') as directory:
     copy = Path(directory)

@@ -43,6 +43,7 @@
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；ConfigMap 的两个键 → 初始化容器 → Nginx 只读文件 → 浏览器启动 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；四套渲染已验证 Web 配置投影及关闭令牌自动挂载和 Service links，远端执行和实际组合尚缺证据 |
+| 应用 ConfigMap 的四个键 → `/app/provisioner` → Kubernetes API | 预配器配置加载器定义进程所需输入；部署层持有专用身份与权限边界 | 四套渲染均只注入轮询、日志和 kubeconfig 路径，保留集群 API 凭据；实际 Pod 连接未验证 |
 | 服务镜像选择器／通用镜像触发／CI 构建 action／私有化证明 → Trivy 扫描与 SBOM | `deploy/ci/trivy.env` 拥有工具和两项漏洞库摘要；`trivy.yaml` 拥有扫描规则；各镜像 manifest 经 `ImageMetadata` 提供单文件例外和准入元数据 | 修改共享输入触发重建，单独晋升产物不触发通用重建；CI 和私有证明只把例外传给漏洞扫描；私有化证明以锁派生缓存，先清理本轮旧片段，失败不写回配置 |
 | 服务镜像选择／通用矩阵／CI action／本地构建／元数据校验 → `Resolve-ChaimirImageBuildPaths` | 各镜像 manifest 的 `build` 拥有构建上下文和 Dockerfile 路径 | 服务重建跟踪实际 Dockerfile；CI 依赖解析和构建使用同一路径，工作流不再传入路径 |
 
@@ -886,3 +887,8 @@
 
 - 从镜像入口和 Ingress 路由反查：Nginx 只提供静态文件，配置写入器只消费两个显式配置键，两者不需要 Kubernetes API 令牌或 Service 环境发现。不新增服务账号、容器或配置对象，在唯一 base Deployment 关闭令牌自动挂载和 Service links。保留镜像拉取凭据、Service、Ingress 及同源配置协议。
 - PASS：新增实际渲染断言先拦下旧清单；修正后四套 overlay 均明确关闭两项默认机制且无手工投影令牌，原有逐键配置和只读卷交接断言继续通过。引导元数据回归、11 项工程审计、Bash 语法和 Git 差异检查通过。NOT_RUN：独立代理复审、托管 CI、真实 Pod、镜像、组合和浏览器。
+
+## 预配器配置投影
+
+- 反查 backend 镜像的 `/app/provisioner`、独立配置加载器和 client-go 装配，保留轮询间隔、两项日志设置、可选 kubeconfig、专用 ServiceAccount 和已有权限；移除清单中的整表导入，应用 ConfigMap 仍是唯一来源，不新增配置对象。
+- PASS：旧清单因整表导入被新增断言拦下。四套 overlay 复用 Web 的逐键投影检查，核对预配器只得到四个正式键且仍以专用身份运行；引导元数据回归、11 项工程审计、Bash 语法和 Git 差异检查通过。NOT_RUN：独立代理复审、托管 CI、真实 Pod 和 RoleBinding 协调。
