@@ -8,6 +8,7 @@ on:
   push:
     branches: [main]
     paths:
+      - ".dockerignore"
       - "images/**"
       - "!images/image-digests.lock"
       - "!images/service/backend/**"
@@ -25,6 +26,7 @@ on:
       - "frontend/packages/sim-sdk/**"
   pull_request:
     paths:
+      - ".dockerignore"
       - "images/**"
       - "!images/image-digests.lock"
       - "!images/service/backend/**"
