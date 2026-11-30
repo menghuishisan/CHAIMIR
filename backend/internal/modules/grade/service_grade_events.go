@@ -108,8 +108,6 @@ func (s *Service) HandleGradeUpdated(ctx context.Context, evt contracts.Teaching
 	if err != nil {
 		return apperr.ErrGradeAggregationFailed.WithCause(err)
 	}
-	s.invalidateGradeAggregateCache(ctx, evt.TenantID, evt.StudentID)
-	s.invalidateCourseAggregateCache(ctx, evt.TenantID, evt.CourseID)
 	s.drainLockOutboxBestEffort(ctx)
 	return nil
 }

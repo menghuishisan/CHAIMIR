@@ -9,7 +9,7 @@ import (
 	"chaimir/pkg/apperr"
 )
 
-// ListGradePublications 读取 M11 当前发布范围，包括解锁修订以隔离旧缓存。
+// ListGradePublications 读取 M11 最新锁事件关联的课程发布范围。
 func (t *txStore) ListGradePublications(ctx context.Context) ([]gradePublication, error) {
 	rows, err := t.q.ListGradePublications(ctx)
 	if err != nil {
@@ -17,7 +17,7 @@ func (t *txStore) ListGradePublications(ctx context.Context) ([]gradePublication
 	}
 	out := make([]gradePublication, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, gradePublication{CourseID: row.CourseID, SemesterID: row.SemesterID, Revision: row.Revision, Published: row.Published})
+		out = append(out, gradePublication{CourseID: row.CourseID, SemesterID: row.SemesterID, Published: row.Published})
 	}
 	return out, nil
 }

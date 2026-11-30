@@ -29,13 +29,6 @@ type fileService interface {
 	IssueDownloadGrant(req storage.IssueDownloadGrantRequest) (string, storage.DownloadGrant, error)
 }
 
-// aggregateCache 是 M11 GPA 聚合缓存所需的最小基础层 Redis 能力。
-type aggregateCache interface {
-	GetBytes(ctx context.Context, key string) ([]byte, bool, error)
-	SetBytes(ctx context.Context, key string, value []byte, ttl time.Duration) error
-	Delete(ctx context.Context, key string) error
-}
-
 // Service 承载 M11 成绩中心业务编排。
 type Service struct {
 	cleanupTimeout time.Duration
@@ -45,7 +38,6 @@ type Service struct {
 	roles          roleReader
 	teaching       contracts.TeachingReadService
 	bus            eventbus.Bus
-	cache          aggregateCache
 	storage        objectStorage
 	files          fileService
 	cfg            config.GradeConfig
@@ -60,7 +52,6 @@ type ServiceDeps struct {
 	Roles          roleReader
 	Teaching       contracts.TeachingReadService
 	Bus            eventbus.Bus
-	Cache          aggregateCache
 	Storage        objectStorage
 	FileService    fileService
 	Config         config.GradeConfig
@@ -80,13 +71,10 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.FileService == nil {
 		return nil, fmt.Errorf("grade service 统一文件服务依赖不完整")
 	}
-	if deps.Cache == nil {
-		return nil, fmt.Errorf("grade service 缓存依赖不完整")
-	}
-	if deps.Config.AppealWindowDays <= 0 || deps.Config.GradeAggregateCacheTTLSeconds <= 0 || strings.TrimSpace(deps.Config.TranscriptSigningKey) == "" || deps.Config.TranscriptMaxBytes <= 0 || deps.Config.LockOutboxBatchSize <= 0 || deps.Config.LockOutboxStaleMs <= 0 {
+	if deps.Config.AppealWindowDays <= 0 || strings.TrimSpace(deps.Config.TranscriptSigningKey) == "" || deps.Config.TranscriptMaxBytes <= 0 || deps.Config.LockOutboxBatchSize <= 0 || deps.Config.LockOutboxStaleMs <= 0 {
 		return nil, fmt.Errorf("grade service 配置不完整")
 	}
-	return &Service{cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, audit: deps.Audit, roles: deps.Roles, teaching: deps.Teaching, bus: deps.Bus, cache: deps.Cache, storage: deps.Storage, files: deps.FileService, cfg: deps.Config}, nil
+	return &Service{cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, audit: deps.Audit, roles: deps.Roles, teaching: deps.Teaching, bus: deps.Bus, storage: deps.Storage, files: deps.FileService, cfg: deps.Config}, nil
 }
 
 func (s *Service) canReadStudent(ctx context.Context, accountID int64) (bool, error) {

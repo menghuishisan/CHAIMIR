@@ -320,14 +320,13 @@ type ExperimentConfig struct {
 
 // GradeConfig 描述成绩中心申诉和成绩单签名边界。
 type GradeConfig struct {
-	AppealWindowDays              int
-	GradeAggregateCacheTTLSeconds int
-	TranscriptSigningKey          string
-	TranscriptMaxBytes            int64
-	LockOutboxBatchSize           int
-	LockOutboxPollMs              int
-	LockOutboxStaleMs             int
-	LockOutboxMaxAttempts         int
+	AppealWindowDays      int
+	TranscriptSigningKey  string
+	TranscriptMaxBytes    int64
+	LockOutboxBatchSize   int
+	LockOutboxPollMs      int
+	LockOutboxStaleMs     int
+	LockOutboxMaxAttempts int
 }
 
 // AdminConfig 描述管理后台统计快照与受控备份任务边界。
@@ -825,14 +824,13 @@ func Load() (*Config, error) {
 		EventOutboxMaxAttempts:     reqInt("ASYNC_OUTBOX_MAX_ATTEMPTS"),
 	}
 	c.Grade = GradeConfig{
-		AppealWindowDays:              reqInt("GRADE_APPEAL_WINDOW_DAYS"),
-		GradeAggregateCacheTTLSeconds: reqInt("GRADE_AGGREGATE_CACHE_TTL_SECONDS"),
-		TranscriptSigningKey:          req("GRADE_TRANSCRIPT_SIGNING_KEY"),
-		TranscriptMaxBytes:            reqInt64("GRADE_TRANSCRIPT_MAX_BYTES"),
-		LockOutboxBatchSize:           reqInt("GRADE_LOCK_OUTBOX_BATCH_SIZE"),
-		LockOutboxPollMs:              reqInt("GRADE_LOCK_OUTBOX_POLL_INTERVAL_MS"),
-		LockOutboxStaleMs:             reqInt("GRADE_LOCK_OUTBOX_STALE_INTERVAL_MS"),
-		LockOutboxMaxAttempts:         reqInt("ASYNC_OUTBOX_MAX_ATTEMPTS"),
+		AppealWindowDays:      reqInt("GRADE_APPEAL_WINDOW_DAYS"),
+		TranscriptSigningKey:  req("GRADE_TRANSCRIPT_SIGNING_KEY"),
+		TranscriptMaxBytes:    reqInt64("GRADE_TRANSCRIPT_MAX_BYTES"),
+		LockOutboxBatchSize:   reqInt("GRADE_LOCK_OUTBOX_BATCH_SIZE"),
+		LockOutboxPollMs:      reqInt("GRADE_LOCK_OUTBOX_POLL_INTERVAL_MS"),
+		LockOutboxStaleMs:     reqInt("GRADE_LOCK_OUTBOX_STALE_INTERVAL_MS"),
+		LockOutboxMaxAttempts: reqInt("ASYNC_OUTBOX_MAX_ATTEMPTS"),
 	}
 	c.Admin = AdminConfig{
 		AlertPollSeconds:                  reqInt("ADMIN_ALERT_POLL_INTERVAL_SECONDS"),
@@ -1307,9 +1305,6 @@ func Load() (*Config, error) {
 	}
 	if c.Grade.AppealWindowDays <= 0 {
 		errs = append(errs, "GRADE_APPEAL_WINDOW_DAYS 必须大于 0")
-	}
-	if c.Grade.GradeAggregateCacheTTLSeconds <= 0 {
-		errs = append(errs, "GRADE_AGGREGATE_CACHE_TTL_SECONDS 必须大于 0")
 	}
 	if c.Grade.TranscriptMaxBytes <= 0 {
 		errs = append(errs, "GRADE_TRANSCRIPT_MAX_BYTES 必须大于 0")

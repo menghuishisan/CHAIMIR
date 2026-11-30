@@ -31,7 +31,6 @@ type CourseGradeInput struct {
 type gradePublication struct {
 	CourseID   int64
 	SemesterID int64
-	Revision   int64
 	Published  bool
 }
 

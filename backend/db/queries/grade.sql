@@ -78,7 +78,7 @@ FROM grade_lock_outbox WHERE course_id = $1 ORDER BY revision DESC LIMIT 1;
 SELECT EXISTS (SELECT 1 FROM grade_appeal WHERE course_id = $1 AND status = 2)::boolean;
 
 -- name: ListGradePublications :many
-SELECT o.course_id, COALESCE(r.semester_id, 0)::bigint AS semester_id, o.revision,
+SELECT o.course_id, COALESCE(r.semester_id, 0)::bigint AS semester_id,
        COALESCE(o.locked AND r.status = 2 AND r.is_locked, false)::boolean AS published
 FROM (SELECT DISTINCT ON (course_id) tenant_id, course_id, review_id, revision, locked
       FROM grade_lock_outbox ORDER BY course_id, revision DESC) o

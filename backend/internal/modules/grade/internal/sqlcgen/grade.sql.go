@@ -1224,7 +1224,7 @@ func (q *Queries) ListGradeAppeals(ctx context.Context, arg ListGradeAppealsPara
 }
 
 const listGradePublications = `-- name: ListGradePublications :many
-SELECT o.course_id, COALESCE(r.semester_id, 0)::bigint AS semester_id, o.revision,
+SELECT o.course_id, COALESCE(r.semester_id, 0)::bigint AS semester_id,
        COALESCE(o.locked AND r.status = 2 AND r.is_locked, false)::boolean AS published
 FROM (SELECT DISTINCT ON (course_id) tenant_id, course_id, review_id, revision, locked
       FROM grade_lock_outbox ORDER BY course_id, revision DESC) o
@@ -1235,7 +1235,6 @@ ORDER BY o.course_id
 type ListGradePublicationsRow struct {
 	CourseID   int64 `json:"course_id"`
 	SemesterID int64 `json:"semester_id"`
-	Revision   int64 `json:"revision"`
 	Published  bool  `json:"published"`
 }
 
@@ -1248,12 +1247,7 @@ func (q *Queries) ListGradePublications(ctx context.Context) ([]ListGradePublica
 	items := []ListGradePublicationsRow{}
 	for rows.Next() {
 		var i ListGradePublicationsRow
-		if err := rows.Scan(
-			&i.CourseID,
-			&i.SemesterID,
-			&i.Revision,
-			&i.Published,
-		); err != nil {
+		if err := rows.Scan(&i.CourseID, &i.SemesterID, &i.Published); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

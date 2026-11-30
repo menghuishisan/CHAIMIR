@@ -55,7 +55,6 @@ func (s *Service) CreateAppeal(ctx context.Context, req AppealRequest) (AppealDT
 	if err != nil {
 		return AppealDTO{}, mapGradeAppealErr(err)
 	}
-	s.invalidateGradeAggregateCache(ctx, id.TenantID, id.AccountID)
 	return out, nil
 }
 
@@ -194,9 +193,6 @@ func (s *Service) decideAppeal(ctx context.Context, appealID int64, status int16
 	}
 	if status == AppealStatusAccepted {
 		s.drainLockOutboxBestEffort(ctx)
-		s.invalidateCourseAggregateCache(ctx, id.TenantID, out.CourseID.Int64())
-	} else {
-		s.invalidateGradeAggregateCache(ctx, id.TenantID, out.StudentID.Int64())
 	}
 	return out, nil
 }

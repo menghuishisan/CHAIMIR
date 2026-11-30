@@ -156,7 +156,6 @@ func (s *Service) ApproveReview(ctx context.Context, reviewID int64, req ReviewD
 		return ReviewDTO{}, mapGradeReviewErr(err)
 	}
 	s.drainLockOutboxBestEffort(ctx)
-	s.invalidateCourseAggregateCache(ctx, id.TenantID, out.CourseID.Int64())
 	return out, nil
 }
 
@@ -194,9 +193,6 @@ func (s *Service) RejectReview(ctx context.Context, reviewID int64, req ReviewDe
 	})
 	if err != nil {
 		return ReviewDTO{}, mapGradeReviewErr(err)
-	}
-	if out.SemesterID > 0 {
-		s.invalidateCourseAggregateCache(ctx, id.TenantID, out.CourseID.Int64())
 	}
 	return out, nil
 }
@@ -236,9 +232,6 @@ func (s *Service) UnlockReview(ctx context.Context, reviewID int64, req ReviewDe
 		return ReviewDTO{}, mapGradeReviewErr(err)
 	}
 	s.drainLockOutboxBestEffort(ctx)
-	if out.SemesterID > 0 {
-		s.invalidateCourseAggregateCache(ctx, id.TenantID, out.CourseID.Int64())
-	}
 	return out, nil
 }
 

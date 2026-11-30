@@ -76,7 +76,6 @@ func (s *Service) RecomputeStudentGrade(ctx context.Context, studentID int64, re
 	if err != nil {
 		return GradeSummaryDTO{}, apperr.ErrGradeAggregationFailed.WithCause(err)
 	}
-	s.invalidateGradeAggregateCache(ctx, id.TenantID, studentID)
 	s.drainLockOutboxBestEffort(ctx)
 	return out, nil
 }
@@ -121,7 +120,6 @@ func (s *Service) recomputeStudentWarnings(ctx context.Context, tenantID, studen
 	if err != nil {
 		return 0, err
 	}
-	s.invalidateGradeAggregateCache(ctx, tenantID, studentID)
 	s.drainLockOutboxBestEffort(ctx)
 	return created, nil
 }
@@ -143,7 +141,7 @@ func (s *Service) recomputeStudentWarningsTx(ctx context.Context, tx TxStore, te
 	if err != nil {
 		return 0, apperr.ErrGradeAggregationFailed.WithCause(err)
 	}
-	published, _ := publicationScope(publications)
+	published := publishedCourseSemesters(publications)
 	var cfg LevelConfigDTO
 	var mapping []LevelRule
 	bySemester := make(map[int64][]CourseGradeInput)

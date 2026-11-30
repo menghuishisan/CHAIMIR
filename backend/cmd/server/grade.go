@@ -12,7 +12,6 @@ import (
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
-	"chaimir/internal/platform/redis"
 	"chaimir/internal/platform/storage"
 	"chaimir/pkg/snowflake"
 
@@ -28,7 +27,6 @@ type GradeModuleDeps struct {
 	Audit          audit.Writer
 	Teaching       contracts.TeachingReadService
 	EventBus       eventbus.Bus
-	Redis          *redis.Client
 	Storage        *storage.Storage
 	FileService    storage.Service
 	Config         config.GradeConfig
@@ -47,7 +45,6 @@ func RegisterGradeModule(tasks *background.Runner, deps GradeModuleDeps) (*grade
 		Roles:          deps.Roles,
 		Teaching:       deps.Teaching,
 		Bus:            deps.EventBus,
-		Cache:          deps.Redis,
 		Storage:        deps.Storage,
 		FileService:    deps.FileService,
 		Config:         deps.Config,

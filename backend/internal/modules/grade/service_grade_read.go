@@ -3,35 +3,22 @@ package grade
 
 import (
 	"context"
-	"encoding/binary"
-	"sort"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
-	pkgcrypto "chaimir/pkg/crypto"
 )
 
-// publicationScope 对完整发布集合取摘要，避免较早修订晚提交时命中旧范围。
-func publicationScope(rows []gradePublication) (map[int64]int64, string) {
+func publishedCourseSemesters(rows []gradePublication) map[int64]int64 {
 	published := make(map[int64]int64, len(rows))
-	ordered := append([]gradePublication(nil), rows...)
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i].CourseID < ordered[j].CourseID })
-	var scope []byte
-	for _, row := range ordered {
-		scope = binary.AppendVarint(scope, row.CourseID)
-		scope = binary.AppendVarint(scope, row.SemesterID)
-		scope = binary.AppendVarint(scope, row.Revision)
+	for _, row := range rows {
 		if row.Published {
-			scope = append(scope, 1)
 			published[row.CourseID] = row.SemesterID
-		} else {
-			scope = append(scope, 0)
 		}
 	}
-	return published, pkgcrypto.SHA256Hex(scope)
+	return published
 }
 
 // walkPublishedGrades 先筛发布范围再交给调用方，不按 M6 页码切公开页面。
@@ -59,12 +46,9 @@ func (s *Service) walkPublishedGrades(ctx context.Context, tenantID, studentID i
 	}
 }
 
-// readStudentGrades 的 size=0 仅供成绩单完整读取，并跳过摘要缓存。
+// readStudentGrades 的 size=0 仅供成绩单完整读取。
 func (s *Service) readStudentGrades(ctx context.Context, tenantID, studentID, semesterID int64, page, size int) (StudentGradePageDTO, error) {
 	out := StudentGradePageDTO{StudentID: ids.ID(studentID), SemesterID: ids.ID(semesterID), Page: page, Size: size, List: make([]CourseGradeInput, 0)}
-	aggregate := StudentGradeAggregateDTO{ComputedAt: timex.Now()}
-	var cacheKey string
-	var cacheHit bool
 	err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		if semesterID > 0 {
 			semesters, err := tx.ListSemesters(ctx)
@@ -83,39 +67,29 @@ func (s *Service) readStudentGrades(ctx context.Context, tenantID, studentID, se
 		if err != nil {
 			return apperr.ErrGradeAggregationFailed.WithCause(err)
 		}
-		published, fingerprint := publicationScope(publications)
-		cacheKey = s.gradeAggregateCacheKey(tenantID, studentID, semesterID, fingerprint)
-		if size > 0 {
-			if cached, ok := s.readGradeAggregateCache(ctx, cacheKey); ok {
-				aggregate, cacheHit = cached, true
-			}
-		}
+		published := publishedCourseSemesters(publications)
 		var mapping []LevelRule
 		var current, cumulative gpaTotals
 		err = s.walkPublishedGrades(ctx, tenantID, studentID, published, func(row contracts.TeachingCourseGrade, rowSemesterID int64) error {
 			inScope := semesterID == 0 || rowSemesterID == semesterID
-			if !cacheHit {
-				if mapping == nil {
-					cfg, err := tx.GetDefaultLevelConfig(ctx)
-					if err != nil {
-						return apperr.ErrGradeConfigInvalid.WithCause(err)
-					}
-					if err := validateGPAMapping(cfg.Mapping); err != nil {
-						return err
-					}
-					mapping = orderedMapping(cfg.Mapping)
+			if mapping == nil {
+				cfg, err := tx.GetDefaultLevelConfig(ctx)
+				if err != nil {
+					return apperr.ErrGradeConfigInvalid.WithCause(err)
 				}
-				input := CourseGradeInput{FinalTotal: row.FinalTotal, Credits: row.Credits}
-				if err := cumulative.add(input, mapping); err != nil {
+				if err := validateGPAMapping(cfg.Mapping); err != nil {
 					return err
 				}
-				if inScope {
-					if err := current.add(input, mapping); err != nil {
-						return err
-					}
-				}
+				mapping = orderedMapping(cfg.Mapping)
+			}
+			input := CourseGradeInput{FinalTotal: row.FinalTotal, Credits: row.Credits}
+			if err := cumulative.add(input, mapping); err != nil {
+				return err
 			}
 			if inScope {
+				if err := current.add(input, mapping); err != nil {
+					return err
+				}
 				index := out.Total
 				out.Total++
 				if size == 0 || (index >= int64(page-1)*int64(size) && len(out.List) < size) {
@@ -127,17 +101,11 @@ func (s *Service) readStudentGrades(ctx context.Context, tenantID, studentID, se
 		if err != nil {
 			return err
 		}
-		if !cacheHit {
-			aggregate = StudentGradeAggregateDTO{StudentID: out.StudentID, SemesterID: out.SemesterID, GPA: current.gpa(), TotalCredits: current.credits, CumulativeGPA: cumulative.gpa(), Total: out.Total, ComputedAt: timex.Now()}
-		}
+		out.GPA, out.TotalCredits, out.CumulativeGPA, out.ComputedAt = current.gpa(), current.credits, cumulative.gpa(), timex.Now()
 		return nil
 	})
 	if err != nil {
 		return StudentGradePageDTO{}, apperr.ErrGradeAggregationFailed.WithCause(err)
 	}
-	if size > 0 && !cacheHit {
-		s.writeGradeAggregateCache(ctx, cacheKey, aggregate)
-	}
-	out.GPA, out.TotalCredits, out.CumulativeGPA, out.ComputedAt = aggregate.GPA, aggregate.TotalCredits, aggregate.CumulativeGPA, aggregate.ComputedAt
 	return out, nil
 }
