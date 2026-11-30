@@ -375,6 +375,71 @@ def sqlc_query(module, name):
     return query.strip()
 
 
+def verify_inbox_unread(sql, maintenance_role):
+    first_id = 9223000000000001000
+    receiver = first_id + 100
+    foreign_tenant = first_id + 200
+    count_query = sqlc_query("notify", "CountUnreadNotifications").removesuffix(";")
+
+    def count(label, account=receiver):
+        query = count_query.replace("$1", str(account))
+        return f"SELECT 'inbox:{label}|' || count FROM ({query}) AS unread;"
+
+    output = sql(f"""
+BEGIN;
+INSERT INTO notification (id, tenant_id, receiver_id, type, title, content, created_at)
+VALUES ({first_id},     {SCHOOL_ID}, {receiver},     'ci', 'read one', 'body', now()),
+       ({first_id + 1}, {SCHOOL_ID}, {receiver},     'ci', 'delete',   'body', now()),
+       ({first_id + 2}, {SCHOOL_ID}, {receiver},     'ci', 'expire',   'body', now() - interval '2 days'),
+       ({first_id + 3}, {SCHOOL_ID}, {receiver},     'ci', 'read all', 'body', now()),
+       ({first_id + 4}, {SCHOOL_ID}, {receiver + 1}, 'ci', 'peer',     'body', now()),
+       ({first_id + 5}, {foreign_tenant}, {receiver}, 'ci', 'foreign', 'body', now());
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+SET LOCAL ROLE chaimir_app;
+PREPARE inbox_read_one AS {sqlc_query("notify", "MarkNotificationRead")}
+PREPARE inbox_delete AS {sqlc_query("notify", "DeleteNotification")}
+PREPARE inbox_read_all AS {sqlc_query("notify", "MarkAllNotificationsRead")}
+{count("initial")}
+EXECUTE inbox_read_one({first_id + 4}, {receiver});
+EXECUTE inbox_delete({first_id + 5}, {receiver});
+EXECUTE inbox_read_one({first_id}, {receiver});
+SELECT 'inbox:read-row|' || count(*) FROM notification
+WHERE id = {first_id} AND is_read AND read_at IS NOT NULL AND deleted_at IS NULL;
+{count("read-one")}
+EXECUTE inbox_delete({first_id + 1}, {receiver});
+SELECT 'inbox:deleted-row|' || count(*) FROM notification
+WHERE id = {first_id + 1} AND deleted_at IS NOT NULL;
+{count("deleted")}
+RESET ROLE;
+SET LOCAL app.tenant_id = '';
+{maintenance_role}
+PREPARE inbox_expire AS {sqlc_query("notify", "DeleteExpiredNotifications")}
+EXECUTE inbox_expire(now() - interval '1 day');
+SELECT 'inbox:expired-row|' || count(*) FROM notification
+WHERE id = {first_id + 2} AND deleted_at IS NOT NULL;
+SELECT 'inbox:recent-live|' || count(*) FROM notification
+WHERE id BETWEEN {first_id} AND {first_id + 5} AND deleted_at IS NULL;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+SET LOCAL ROLE chaimir_app;
+{count("expired")}
+EXECUTE inbox_read_all({receiver});
+SELECT 'inbox:read-all-row|' || count(*) FROM notification
+WHERE id = {first_id + 3} AND is_read AND read_at IS NOT NULL AND deleted_at IS NULL;
+{count("read-all")}
+{count("peer", receiver + 1)}
+SET LOCAL app.tenant_id = '{foreign_tenant}';
+{count("foreign")}
+ROLLBACK;
+""").splitlines()
+    observed = [line for line in output if line.startswith("inbox:")]
+    require(observed == [
+        "inbox:initial|4", "inbox:read-row|1", "inbox:read-one|3",
+        "inbox:deleted-row|1", "inbox:deleted|2", "inbox:expired-row|1",
+        "inbox:recent-live|4", "inbox:expired|1",
+        "inbox:read-all-row|1", "inbox:read-all|0", "inbox:peer|1", "inbox:foreign|1",
+    ], f"M10 unexpected inbox mutations or unread counts: {observed}")
+
+
 def verify_announcement_visibility(sql):
     first_id = 9223000000000000001
     publisher = 9223000000000000101
@@ -1071,21 +1136,6 @@ ROLLBACK;
                                                      f"{SCHOOL_ID}|2|1", "UPDATE 1", f"{SCHOOL_ID}|4|t",
                                                      "UPDATE 1", "ROLLBACK"],
                 "grade maintenance must claim both deliveries, acknowledge the lock and schedule warning retry")
-        inbox_retention = sql(f"""
-BEGIN;
-SET LOCAL app.tenant_id = '{SCHOOL_ID}';
-SET LOCAL ROLE chaimir_app;
-UPDATE notification SET created_at = now() - interval '2 days'
-WHERE id = (SELECT min(id) FROM notification WHERE deleted_at IS NULL);
-RESET ROLE;
-{notify_role}
-UPDATE notification SET deleted_at = now()
-WHERE deleted_at IS NULL AND created_at < now() - interval '1 day'
-RETURNING tenant_id, deleted_at IS NOT NULL;
-ROLLBACK;
-""")
-        require(inbox_retention.splitlines()[-3:] == [f"{SCHOOL_ID}|t", "UPDATE 1", "ROLLBACK"],
-                "notify maintenance must soft-delete only the expired inbox record")
         teaching_export = sql(f"""
 BEGIN;
 SET LOCAL app.tenant_id = '{SCHOOL_ID}';
@@ -1178,6 +1228,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
     migrate("seed-acceptance")
     verify_session_schema(sql)
     seeded = verify_seed()
+    verify_inbox_unread(sql, notify_role)
     verify_submission_read(sql)
     verify_announcement_visibility(sql)
     verify_checkpoint_binding_order(sql)
