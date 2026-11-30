@@ -6,10 +6,9 @@
 // 提交编号从 GET /teaching/assignments/{id}/submissions 取回(该路由师生同用按身份分视角,
 // 学生只回本人提交),因此刷新后仍能回到自己的结果 —— 不依赖上一次提交响应里的编号(FE-7)。
 // 判题结果只经 M6 提交记录的分数与状态字段呈现:M3 的判题任务详情与进度 WS 属教师能力
-// (judge 用户组守卫为教师/校管),学生侧不连(对齐清单 §6.6)。自动判分进行中时,页面可见期间每 10 秒
-// 原地更新最新提交,其身份或状态变化时后台刷新当前历史页。
+// (judge 用户组守卫为教师/校管),学生侧不连(对齐清单 §6.6)。判分中或结果未同步时,页面可见期间每 10 秒
+// 原地更新最新提交与当前历史页,两者一致且判分完成后停止。
 
-import { useEffect, useRef } from 'react'
 import { Link, useParams } from 'react-router'
 import { ClipboardCheck, Lock, MessageSquare, RotateCcw } from 'lucide-react'
 import { SubmissionStatus, type Submission } from '@chaimir/api-client'
@@ -39,8 +38,9 @@ import { submissionStatusLabel } from '../../../../utils/labels/teaching'
 import { RESOURCE_LOAD_FAILED_MESSAGE } from '../../../../utils/userFacingError'
 import { submissionStatusTone } from '../../statusPresentation'
 import { submissionWindow } from '../../submissionWindow'
+import { submissionResultsNeedRefresh } from '../../submissionResults'
 
-/** 自动判分进行中时的静默检查间隔 */
+/** 判分与结果同步的静默检查间隔 */
 const JUDGING_POLL_MS = 10_000
 
 /**
@@ -87,30 +87,13 @@ export default function StudentSubmissionsPage() {
   ])
 
   useVisiblePolling(
-    latestSubmission?.status === SubmissionStatus.SUBMITTED,
-    latest.refreshInBackground,
+    submissionResultsNeedRefresh(latest.data, submissions.data),
+    () => {
+      latest.refreshInBackground()
+      submissions.refreshInBackground()
+    },
     JUDGING_POLL_MS
   )
-  const latestId = latestSubmission?.id
-  const latestStatus = latestSubmission?.status
-  const latestReady = latest.status === 'success' || latest.status === 'empty'
-  const previousLatest = useRef<{
-    assignmentId: string
-    id: typeof latestId
-    status: typeof latestStatus
-  } | null>(null)
-  const refreshHistory = submissions.refreshInBackground
-  useEffect(() => {
-    if (!latestReady) return
-    const previous = previousLatest.current
-    previousLatest.current = { assignmentId, id: latestId, status: latestStatus }
-    if (
-      previous?.assignmentId === assignmentId &&
-      (previous.id !== latestId || previous.status !== latestStatus)
-    ) {
-      refreshHistory()
-    }
-  }, [assignmentId, latestId, latestReady, latestStatus, refreshHistory])
 
   const answerHref = `/student/courses/${courseId}/assignments/${assignmentId}`
   const attemptsUsed = latest.data?.total
