@@ -56,3 +56,10 @@ export function readPage(params: URLSearchParams, key: string): number {
   const page = Number(raw)
   return Number.isSafeInteger(page) ? page : 1
 }
+
+export function writePage(params: URLSearchParams, key: string, page: number): URLSearchParams {
+  const next = new URLSearchParams(params)
+  if (Number.isSafeInteger(page) && page > 1) next.set(key, String(page))
+  else next.delete(key)
+  return next
+}

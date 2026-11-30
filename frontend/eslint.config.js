@@ -139,4 +139,15 @@ module.exports = [
       }],
     },
   },
+  {
+    files: ['apps/web/src/features/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [{
+          regex: '(?:^|/)utils/urlQuery(?:\\.ts)?$',
+          message: 'Use useUrlState, usePagedResource, or useClientPagination for list URL state.',
+        }],
+      }],
+    },
+  },
 ]

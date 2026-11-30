@@ -1,7 +1,7 @@
 // 学生赛事按参赛状态跨页排序；赛事与本人参赛记录必须一起读完，不能把读取失败当作未报名。
 
 import { useMemo } from 'react'
-import { Link, useSearchParams } from 'react-router'
+import { Link } from 'react-router'
 import { Swords, Users } from 'lucide-react'
 import { ContestStatus, TeamMode, type Contest } from '@chaimir/api-client'
 import {
@@ -19,9 +19,8 @@ import {
 import { api } from '../../../../app/api'
 import { ResourceError } from '../../../../components/ResourceState'
 import { SearchBox } from '../../../../components/SearchBox'
-import { useAsyncResource, useUrlState } from '../../../../hooks'
+import { useAsyncResource, useClientPagination, useUrlState } from '../../../../hooks'
 import { collectAllPages } from '../../../../utils/allPages'
-import { readPage } from '../../../../utils/urlQuery'
 import { CONTEST_STATUS_OPTIONS, contestModeLabel, contestStatusLabel, teamModeLabel } from '../../../../utils/labels/contest'
 import { sortStudentContests } from '../../contestOrder'
 import { contestTimeHint } from '../../contestTimeline'
@@ -46,8 +45,6 @@ const CONTESTS_QUERY = {
  */
 export default function StudentContestsPage() {
   const [query, setQuery] = useUrlState(CONTESTS_QUERY)
-  const [searchParams, setSearchParams] = useSearchParams()
-  const page = readPage(searchParams, 'page')
 
   const view = useAsyncResource(
     async () => {
@@ -80,22 +77,8 @@ export default function StudentContestsPage() {
     )
     return sortStudentContests(list, view.data.joined)
   }, [view.data, query.status])
-  const currentPage = Math.min(page, Math.max(1, Math.ceil(visible.length / PAGE_SIZE)))
-  const pageItems = visible.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE)
-
-  /** setPage 把页码写进地址(替换历史记录,第 1 页不写) */
-  const setPage = (next: number) =>
-    setSearchParams(
-      (previous) => {
-        const params = new URLSearchParams(previous)
-        if (next === 1) params.delete('page')
-        else params.set('page', String(next))
-        return params
-      },
-      { replace: true },
-    )
-
   const loaded = view.status === 'success' || view.status === 'empty'
+  const { page, pageItems, setPage, total } = useClientPagination(loaded ? visible : null, PAGE_SIZE)
   const filtered = query.status !== 'all' || query.q !== ''
 
   return (
@@ -153,7 +136,7 @@ export default function StudentContestsPage() {
             ))}
           </ul>
           <div className="mt-6">
-            <Pagination page={currentPage} pageSize={PAGE_SIZE} total={visible.length} onPageChange={setPage} />
+            <Pagination page={page} pageSize={PAGE_SIZE} total={total} onPageChange={setPage} />
           </div>
         </>
       )}

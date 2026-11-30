@@ -2,10 +2,9 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import type { DependencyList } from 'react'
-import { useSearchParams } from 'react-router'
 import { PAGINATION_DEFAULT_SIZE, type PaginatedResponse } from '@chaimir/api-client'
-import { readPage } from '../utils/urlQuery'
 import { useAsyncResource, type AsyncResourceState } from './useAsyncResource'
+import { useUrlPage } from './useUrlPage'
 
 export interface PagedResourceState<
   T,
@@ -38,7 +37,7 @@ function usePageNumber(
   urlPageKey: string | undefined,
   deps: DependencyList
 ): readonly [number, (page: number) => void] {
-  const [searchParams, setSearchParams] = useSearchParams()
+  const [urlPage, setUrlPage] = useUrlPage(urlPageKey)
   const [local, setLocal] = useState({ deps, page: 1 })
   if (!urlPageKey && !sameDependencyList(local.deps, deps)) {
     setLocal({ deps, page: 1 })
@@ -46,25 +45,17 @@ function usePageNumber(
 
   const setPage = useCallback(
     (next: number) => {
-      const page = Number.isSafeInteger(next) && next > 0 ? next : 1
-      if (!urlPageKey) {
-        setLocal((current) => ({ ...current, page }))
+      if (urlPageKey) {
+        setUrlPage(next)
         return
       }
-      setSearchParams(
-        (previous) => {
-          const params = new URLSearchParams(previous)
-          if (page === 1) params.delete(urlPageKey)
-          else params.set(urlPageKey, String(page))
-          return params
-        },
-        { replace: true }
-      )
+      const page = Number.isSafeInteger(next) && next > 0 ? next : 1
+      setLocal((current) => ({ ...current, page }))
     },
-    [setSearchParams, urlPageKey]
+    [setUrlPage, urlPageKey]
   )
 
-  return [urlPageKey ? readPage(searchParams, urlPageKey) : local.page, setPage] as const
+  return [urlPageKey ? urlPage : local.page, setPage] as const
 }
 
 /** 列表页持久化页码到 URL。浮层可使用随筛选重置的本地页码。 */

@@ -6,7 +6,6 @@
 // 一门课 30–200 人,故按页取完后在前端按姓名或学号筛选、分页。
 
 import { useCallback, useMemo, useState } from 'react'
-import { useSearchParams } from 'react-router'
 import { UserMinus, UserPlus, Users } from 'lucide-react'
 import { PAGINATION_DEFAULT_SIZE, type Class, type CourseMember } from '@chaimir/api-client'
 import {
@@ -33,10 +32,9 @@ import {
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
-import { useAsyncResource, useUrlState } from '../../../../hooks'
+import { useAsyncResource, useClientPagination, useUrlState } from '../../../../hooks'
 import { SearchBox } from '../../../../components/SearchBox'
 import { collectAllPages } from '../../../../utils/allPages'
-import { readPage } from '../../../../utils/urlQuery'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { formatShortDateTime } from '../../../../utils/formatters'
 import { joinModeLabel } from '../../../../utils/labels/teaching'
@@ -61,8 +59,6 @@ export function CourseMembers({ courseId }: CourseMembersProps) {
   const [actionError, setActionError] = useState<string>()
 
   const [query, setQuery] = useUrlState(MEMBERS_QUERY)
-  const [searchParams, setSearchParams] = useSearchParams()
-  const page = readPage(searchParams, 'page')
   const members = useAsyncResource<CourseMember[]>(
     () => collectAllPages((params) => api.teaching.listMembers(courseId, params)),
     [courseId],
@@ -78,18 +74,11 @@ export function CourseMembers({ courseId }: CourseMembersProps) {
       ),
     [keyword, members.data],
   )
-  const pageItems = filtered.slice((page - 1) * PAGINATION_DEFAULT_SIZE, page * PAGINATION_DEFAULT_SIZE)
-  /** setPage 把成员表页码写进地址(替换历史记录) */
-  const setPage = (next: number) =>
-    setSearchParams(
-      (previous) => {
-        const params = new URLSearchParams(previous)
-        if (next === 1) params.delete('page')
-        else params.set('page', String(next))
-        return params
-      },
-      { replace: true },
-    )
+  const loaded = members.status === 'success' || members.status === 'empty'
+  const { page, pageItems, setPage, total } = useClientPagination(
+    loaded ? filtered : null,
+    PAGINATION_DEFAULT_SIZE,
+  )
 
   const removeMember = useCallback(async () => {
     if (!removeTarget) return
@@ -175,7 +164,7 @@ export function CourseMembers({ courseId }: CourseMembersProps) {
             <Pagination
               page={page}
               pageSize={PAGINATION_DEFAULT_SIZE}
-              total={members.data ? filtered.length : undefined}
+              total={total}
               onPageChange={setPage}
             />
           }

@@ -1,7 +1,7 @@
 // urlQuery.test.ts 验证地址参数读写:不认识的值回到默认值、写回时去掉默认值并清掉页码、页码只接受正整数。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readPage, readQuery, writeQuery } from './urlQuery.ts'
+import { readPage, readQuery, writePage, writeQuery } from './urlQuery.ts'
 
 const schema = {
   status: { defaultValue: 'all', allowed: ['all', 'running', 'ended'] },
@@ -50,4 +50,14 @@ test('页码只接受正整数,其余都回到第一页', () => {
   assert.equal(readPage(new URLSearchParams('page=3'), 'page'), 3)
   assert.equal(readPage(new URLSearchParams('page=9007199254740993'), 'page'), 1)
   assert.equal(readPage(new URLSearchParams(`page=${'9'.repeat(400)}`), 'page'), 1)
+})
+
+test('page writes preserve filters and other lists without mutating the address', () => {
+  const current = new URLSearchParams('tab=members&q=alex&page=4&notice_page=2')
+  const next = writePage(current, 'page', 3)
+  assert.equal(next.toString(), 'tab=members&q=alex&page=3&notice_page=2')
+  assert.equal(current.get('page'), '4')
+  for (const page of [1, 0, 2.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(writePage(next, 'page', page).toString(), 'tab=members&q=alex&notice_page=2')
+  }
 })

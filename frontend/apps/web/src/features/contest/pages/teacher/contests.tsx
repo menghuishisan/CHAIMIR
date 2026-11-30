@@ -1,7 +1,7 @@
 // 教师赛事列表只展示本人可管理的赛事，完整读取后按正式状态筛选并跨页排序。
 
 import { useMemo, useState } from 'react'
-import { Link, useNavigate, useSearchParams } from 'react-router'
+import { Link, useNavigate } from 'react-router'
 import { Bug, Plus, Trophy } from 'lucide-react'
 import { ContestStatus, type Contest } from '@chaimir/api-client'
 import {
@@ -21,11 +21,10 @@ import { api } from '../../../../app/api'
 import { useSession } from '../../../../components/RoleGuard/session'
 import { ResourceError } from '../../../../components/ResourceState'
 import { SearchBox } from '../../../../components/SearchBox'
-import { useAsyncResource, useUrlState } from '../../../../hooks'
+import { useAsyncResource, useClientPagination, useUrlState } from '../../../../hooks'
 import { collectAllPages } from '../../../../utils/allPages'
 import { formatDateTime } from '../../../../utils/formatters'
 import { CONTEST_STATUS_OPTIONS, contestModeLabel, contestStatusLabel, teamModeLabel } from '../../../../utils/labels/contest'
-import { readPage } from '../../../../utils/urlQuery'
 import { ContestFormModal } from '../../components/ContestFormModal'
 import { ContestNextStepButton } from '../../components/ContestNextStep'
 import { sortTeacherContests } from '../../contestOrder'
@@ -54,8 +53,6 @@ export default function TeacherContestsPage() {
   const navigate = useNavigate()
   const { me } = useSession()
   const [query, setQuery] = useUrlState(CONTESTS_QUERY)
-  const [searchParams, setSearchParams] = useSearchParams()
-  const page = readPage(searchParams, 'page')
   const [createOpen, setCreateOpen] = useState(false)
 
   const contests = useAsyncResource(
@@ -90,24 +87,8 @@ export default function TeacherContestsPage() {
       ),
     [manageable, query.status],
   )
-  // 手改地址或数据变少后页码可能越界:显示最后一页,不显示空列表
-  const lastPage = Math.max(1, Math.ceil(visible.length / PAGE_SIZE))
-  const currentPage = Math.min(page, lastPage)
-  const pageItems = visible.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE)
-
-  /** setPage 把页码写进地址(替换历史记录,第 1 页不写) */
-  const setPage = (next: number) =>
-    setSearchParams(
-      (previous) => {
-        const params = new URLSearchParams(previous)
-        if (next === 1) params.delete('page')
-        else params.set('page', String(next))
-        return params
-      },
-      { replace: true },
-    )
-
   const loaded = contests.status === 'success' || contests.status === 'empty'
+  const { page, pageItems, setPage, total } = useClientPagination(loaded ? visible : null, PAGE_SIZE)
   const filtered = query.status !== 'all' || query.q !== ''
 
   const columns: TableColumn<Contest>[] = [
@@ -216,7 +197,7 @@ export default function TeacherContestsPage() {
           />
           {loaded ? (
             <div className="mt-4">
-              <Pagination page={currentPage} pageSize={PAGE_SIZE} total={visible.length} onPageChange={setPage} />
+              <Pagination page={page} pageSize={PAGE_SIZE} total={total} onPageChange={setPage} />
             </div>
           ) : null}
         </>
