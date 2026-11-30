@@ -397,7 +397,7 @@ tls: ## 使用持久化 HTTPS 证书并写入当前集群的 TLS Secret
 	bash scripts/prepare-local-tls.sh "$(OVERLAY)" "$(TLS_DIR)" "$$harbor"
 
 .PHONY: generated-config-gc
-generated-config-gc: ## 按当前工作负载引用清理未使用的 Kustomize 哈希 ConfigMap/Secret
+generated-config-gc: ## 按当前工作负载引用清理未使用的生成 ConfigMap
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/generated-config-gc.ps1 -Context kind-chaimir-cilium
 
 # ---- 镜像供应链工具与 Harbor(可选,本地/私有化私有仓)----

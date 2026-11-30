@@ -503,6 +503,67 @@ def render_overlay(base, overlay):
     config_map = next(obj for obj in objects if obj['kind'] == 'ConfigMap' and obj['metadata'].get('namespace') == 'chaimir-system' and obj['metadata']['name'].startswith('chaimir-config-'))
     return objects, config_map
 
+def check_generated_config_owners(objects, overlay):
+    owned = {(obj['kind'], obj['metadata'].get('namespace'), obj['metadata']['name']) for obj in objects
+             if obj['metadata'].get('labels', {}).get('chaimir.io/generated-config') == 'true'}
+    expected = {('chaimir-system', 'chaimir-config-'), ('chaimir-data', 'chaimir-data-config-')}
+    assert len(owned) == len(expected) and all(
+        sum(kind == 'ConfigMap' and ns == namespace and name.startswith(prefix)
+            for kind, ns, name in owned) == 1 for namespace, prefix in expected
+    ), overlay + ': generated ConfigMap ownership drift'
+
+def check_generated_config_gc():
+    system = {'namespace': 'chaimir-system'}
+    deployment = {'kind': 'Deployment', 'metadata': system, 'spec': {'template': {'spec': {
+        'initContainers': [{'env': [{'valueFrom': {'configMapKeyRef': {'name': 'chaimir-config-live'}}}]}],
+    }}}}
+    pod = {'kind': 'Pod', 'metadata': system, 'spec': {'volumes': [
+        {'projected': {'sources': [{'configMap': {'name': 'chaimir-config-pod'}}]}},
+    ]}}
+    cron = {'kind': 'CronJob', 'metadata': {'namespace': 'chaimir-data'}, 'spec': {'jobTemplate': {
+        'spec': {'template': {'spec': {'containers': [
+            {'envFrom': [{'configMapRef': {'name': 'chaimir-data-config-live'}}]},
+        ]}}},
+    }}}
+    # Shadow kubectl in the same PowerShell process; every unmatched invocation fails closed.
+    command = r'''
+$ErrorActionPreference = 'Stop'
+function kubectl {
+    if ($args[0] -cne '--context' -or $args[1] -cne 'fixture') { throw 'unexpected cluster' }
+    $query = $args[3..($args.Count - 1)] -join ' '
+    $global:LASTEXITCODE = 0
+    switch -CaseSensitive ($query) {
+        '-n chaimir-system get configmap -l chaimir.io/generated-config=true -o json' {
+            # The fake API applies the label selector; unmanaged objects never enter the result.
+            '{"items":[{"metadata":{"name":"chaimir-config-live"}},{"metadata":{"name":"chaimir-config-pod"}},{"metadata":{"name":"chaimir-config-retired"}}]}'
+        }
+        '-n chaimir-data get configmap -l chaimir.io/generated-config=true -o json' {
+            '{"items":[{"metadata":{"name":"chaimir-data-config-live"}},{"metadata":{"name":"chaimir-data-config-retired"}}]}'
+        }
+        'get deployment,statefulset,daemonset,job,cronjob,pod -A -o json' {
+            if ($env:GC_SCENARIO -eq 'read-error') { $global:LASTEXITCODE = 1; break }
+            $env:GC_WORKLOADS
+        }
+        '-n chaimir-system delete configmap chaimir-config-retired --wait=true --timeout=120s' { 'deleted:system' }
+        '-n chaimir-data delete configmap chaimir-data-config-retired --wait=true --timeout=120s' { 'deleted:data' }
+        default { throw "unexpected kubectl arguments: $query" }
+    }
+}
+& $env:GC_SCRIPT -Context fixture
+'''
+    for scenario in ('success', 'missing-data', 'read-error'):
+        workloads = [deployment, pod, cron] if scenario == 'success' else [deployment, pod]
+        result = subprocess.run([powershell, '-NoProfile', '-Command', command], capture_output=True,
+                                env=os.environ | {'GC_SCENARIO': scenario, 'GC_WORKLOADS': json.dumps({'items': workloads}),
+                                                  'GC_SCRIPT': str(root / 'deploy/scripts/generated-config-gc.ps1')})
+        deleted = [line for line in result.stdout.splitlines() if line.startswith(b'deleted:')]
+        outcome = (scenario, result.returncode, result.stdout, result.stderr)
+        if scenario == 'success':
+            assert result.returncode == 0 and sorted(deleted) == [b'deleted:data', b'deleted:system'], outcome
+        else:
+            assert result.returncode != 0 and not deleted and b'unexpected kubectl' not in result.stderr, outcome
+    print('PASS local generated ConfigMap collection preserves live references and refuses incomplete discovery')
+
 def check_frontend_runtime_config(objects, config_map, overlay):
     deployment = next(obj for obj in objects if obj['kind'] == 'Deployment' and obj['metadata']['name'] == 'chaimir-frontend' and obj['metadata'].get('namespace') == 'chaimir-system')
     pod = deployment['spec']['template']['spec']
@@ -570,8 +631,10 @@ def backup_budget(objects, config_map, overlay):
 for name in names:
     objects, config_map = render_overlay(root, name)
     check_frontend_runtime_config(objects, config_map, name)
+    check_generated_config_owners(objects, name)
     backup_budget(objects, config_map, name)
 print('PASS frontend runtime configuration projection and volume handoff across four overlays')
+check_generated_config_gc()
 with tempfile.TemporaryDirectory(prefix='chaimir-deploy-render-') as directory:
     copy = Path(directory)
     tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', 'deploy'], cwd=root).decode('utf-8').split('\0')
