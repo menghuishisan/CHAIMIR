@@ -81,13 +81,14 @@ jobs:
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
       - run: pnpm --dir frontend install --frozen-lockfile
-      - name: Verify frontend lint, types and behavior
+      - name: Verify frontend lint, types, behavior and production build
         working-directory: frontend
         shell: bash
         run: |
           pnpm lint
           pnpm type-check
           pnpm test
+          pnpm build
       - run: node scripts/audit/index.mjs
       - name: Validate release and secret synchronization without cluster access
         run: |
