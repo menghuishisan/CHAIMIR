@@ -45,6 +45,8 @@ import tempfile
 import yaml
 
 root = Path.cwd().parent
+powershell = shutil.which('pwsh') or shutil.which('powershell')
+assert powershell, 'PowerShell is required for image metadata tests'
 
 def image_digest_artifacts():
     action_path = 'deploy/ci/build-scan-sign-push'
@@ -69,8 +71,6 @@ def image_digest_artifacts():
         else:
             raise AssertionError(f'{workflow}: missing shared image build action')
 
-    shell = shutil.which('pwsh') or shutil.which('powershell')
-    assert shell, 'PowerShell is required for the image digest artifact test'
     with tempfile.TemporaryDirectory(prefix='chaimir-digest-artifact-') as directory:
         workspace = Path(directory)
         (workspace / module_path).parent.mkdir(parents=True)
@@ -80,7 +80,7 @@ def image_digest_artifacts():
         command = "$ErrorActionPreference = 'Stop'\n" + producer['run']
 
         def produce(value):
-            return subprocess.run([shell, '-NoProfile', '-Command', command], cwd=workspace, capture_output=True,
+            return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace, capture_output=True,
                                   env=os.environ | {'GITHUB_OUTPUT': str(output), 'LOGICAL': logical, 'DIGEST': value})
 
         failed = produce(digest.upper())
@@ -92,6 +92,48 @@ def image_digest_artifacts():
     print('PASS verified image digest artifacts use one writer and reject invalid output')
 
 image_digest_artifacts()
+
+def check_overlay_image_lock(copy):
+    overlay = copy / 'deploy/overlays/staging'
+    verifier = root / 'deploy/scripts/verify-overlay-image-lock.ps1'
+    command = [powershell, '-NoProfile', '-File', str(verifier), '-RepoRoot', str(root), '-OverlayPath', str(overlay)]
+    result = subprocess.run(command, capture_output=True)
+    assert result.returncode == 0, result
+
+    base = copy / 'deploy/base/kustomization.yaml'
+    original = base.read_text(encoding='utf-8')
+    backend = next(image for image in yaml.safe_load(original)['images'] if image['name'] == 'chaimir/backend')
+    canonical_digest = backend['digest']
+    repository = backend['newName']
+    registry, logical_image = repository.split('/', 1)
+    assert registry != registry.upper()
+    altered_repository = f'{registry.upper()}/{logical_image}'
+
+    def assert_rejected():
+        result = subprocess.run(command, capture_output=True)
+        assert result.returncode != 0 and b'service/backend' in result.stderr, result
+
+    for altered in (
+        original.replace(canonical_digest, 'sha256:' + canonical_digest.removeprefix('sha256:').upper()),
+        original.replace(repository, altered_repository),
+    ):
+        assert altered != original
+        base.write_text(altered, encoding='utf-8')
+        assert_rejected()
+    base.write_text(original, encoding='utf-8')
+
+    # One workload keeps the canonical reference while the provisioner renders a variant.
+    provisioner = copy / 'deploy/base/backend/rbac-provisioner-deployment.yaml'
+    original = provisioner.read_text(encoding='utf-8')
+    placeholder = f"{backend['name']}:placeholder"
+    assert placeholder in original
+    provisioner.write_text(original.replace(placeholder, f'{altered_repository}@{canonical_digest}'), encoding='utf-8')
+    images = subprocess.check_output(['kubectl', 'kustomize', str(overlay)], text=True)
+    assert f'image: {repository}@{canonical_digest}' in images
+    assert f'image: {altered_repository}@{canonical_digest}' in images
+    assert_rejected()
+    provisioner.write_text(original, encoding='utf-8')
+    print('PASS rendered service image comparison is case-sensitive')
 
 names = ('acceptance', 'staging', 'prod-saas', 'prod-school')
 def backup_budget(base, overlay):
@@ -111,7 +153,7 @@ def backup_budget(base, overlay):
 
 for name in names:
     backup_budget(root, name)
-with tempfile.TemporaryDirectory(prefix='chaimir-backup-render-') as directory:
+with tempfile.TemporaryDirectory(prefix='chaimir-deploy-render-') as directory:
     copy = Path(directory)
     tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', 'deploy'], cwd=root).decode('utf-8').split('\0')
     for relative in filter(None, tracked):
@@ -120,6 +162,7 @@ with tempfile.TemporaryDirectory(prefix='chaimir-backup-render-') as directory:
             target = copy / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
+    check_overlay_image_lock(copy)
     env = copy / 'deploy/config/chaimir.env'
     values = {'ADMIN_BACKUP_TIMEOUT_SECONDS': '71', 'ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS': '9'}
     lines = env.read_text(encoding='utf-8').splitlines()

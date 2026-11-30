@@ -25,19 +25,6 @@ if (Get-Content -LiteralPath $overlayKustomization | Where-Object { $_ -match "^
 Import-Module (Join-Path $RepoRoot "images\lib\ImageMetadata.psm1") -Force
 $digests = Read-ChaimirDigestLock -Path $DigestLockPath -Required
 
-# Resolve-LockedDigest 保证部署集合中的每个服务都有合法不可变 digest。
-function Resolve-LockedDigest {
-    param([string]$LogicalImage)
-    if (-not $digests.ContainsKey($LogicalImage)) {
-        throw "权威镜像锁缺少 $LogicalImage"
-    }
-    $digest = [string]$digests[$LogicalImage]
-    if ($digest -notmatch "^sha256:[0-9a-f]{64}$") {
-        throw "权威镜像锁中的 $LogicalImage digest 非法"
-    }
-    return $digest
-}
-
 $config = Read-ChaimirEnvFile -Path (Join-Path $RepoRoot "deploy\config\chaimir.env") -RequiredKeys @(
     "SUPPLY_CHAIN_REGISTRY", "SUPPLY_CHAIN_REGISTRY_ENDPOINT", "SUPPLY_CHAIN_HARBOR_EXTERNAL_URL", "IMAGE_REGISTRY"
 )
@@ -45,7 +32,10 @@ $registry = Get-ChaimirCanonicalRegistry -Config $config
 $services = @("service/backend", "service/frontend", "service/migrate", "service/cron")
 $expected = @{}
 foreach ($logicalImage in $services) {
-    $expected[$logicalImage] = "$registry/$logicalImage@$(Resolve-LockedDigest -LogicalImage $logicalImage)"
+    if (-not $digests.ContainsKey($logicalImage)) {
+        throw "权威镜像锁缺少 $logicalImage"
+    }
+    $expected[$logicalImage] = "$registry/$logicalImage@$($digests[$logicalImage])"
 }
 
 # 直接渲染仓库静态 overlay,禁止用临时清单或宽松加载限制改变资源来源。
@@ -65,14 +55,15 @@ if ($renderedImages.Count -eq 0) {
 
 foreach ($logicalImage in $services) {
     $expectedReference = $expected[$logicalImage]
-    if ($expectedReference -notin $renderedImages) {
+    if ($expectedReference -cnotin $renderedImages) {
         throw "overlay 镜像与权威锁不一致: $logicalImage"
     }
 }
 foreach ($reference in $renderedImages) {
+    # 识别大小写变体后也必须拒绝，不因正确引用同时存在而跳过。
     if ($reference -match "^$([regex]::Escape($registry))/service/([^@:\s]+)(?:[@:].*)?$") {
         $logicalImage = "service/$($Matches[1])"
-        if (-not $expected.ContainsKey($logicalImage) -or $reference -ne $expected[$logicalImage]) {
+        if (-not $expected.ContainsKey($logicalImage) -or $reference -cne $expected[$logicalImage]) {
             throw "overlay 存在未锁定或不一致的平台服务镜像: $logicalImage"
         }
     }
