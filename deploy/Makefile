@@ -36,10 +36,6 @@ POLICY_CONTROLLER_WEBHOOK_TIMEOUT_SECONDS := 30
 POLICY_CONTROLLER_WEBHOOK_REPLICAS := 2
 POLICY_CONTROLLER_WEBHOOK_CPU_REQUEST := 200m
 POLICY_CONTROLLER_WEBHOOK_CPU_LIMIT := 500m
-# CSI snapshotter 只安装 VolumeSnapshot CRD 与 snapshot-controller;
-# controller 镜像必须来自正式 digest lock,缺少 lock 条目时禁止渲染/安装。
-SNAPSHOT_CONTROLLER_LOCK_KEY := infra/snapshot-controller
-SNAPSHOT_CONTROLLER_IMAGE_ENV := components/csi-snapshotter/snapshot-controller-image.env
 # gVisor 节点运行时使用对象版本与 SHA512 双重固定,禁止跟随 latest 内容漂移。
 GVISOR_RUNSC_URL := https://storage.googleapis.com/gvisor/releases/release/20260817.0/x86_64/runsc?generation=1787184197271930
 GVISOR_RUNSC_SHA512 := 84936438d583ec976800f464e75a83e1515f0890b451b9b4db219c4472b54ca9b106a6772ee683f1e64cce2128871d7637b14d800591f8451b8137f6c39fb2ef
@@ -285,11 +281,10 @@ metrics-up: metrics-apply ## 安装官方 metrics-server(生产/标准集群路�
 .PHONY: snapshot-up
 snapshot-up: ## 安装 CSI VolumeSnapshot CRD 与 snapshot-controller(不安装具体存储驱动)
 	@set -euo pipefail; \
-	if [ ! -f "$(SNAPSHOT_CONTROLLER_IMAGE_ENV)" ]; then echo "缺少 $(SNAPSHOT_CONTROLLER_IMAGE_ENV),禁止安装 snapshot-controller" >&2; exit 1; fi; \
-	image=$$(awk -F= '$$1 == "SNAPSHOT_CONTROLLER_IMAGE" { sub(/^[^=]*=/, ""); print; exit }' "$(SNAPSHOT_CONTROLLER_IMAGE_ENV)"); \
-	expected="registry.chaimir.io/$(SNAPSHOT_CONTROLLER_LOCK_KEY)@$(call locked-digest,$(SNAPSHOT_CONTROLLER_LOCK_KEY))"; \
-	if [[ "$$image" != "$$expected" ]]; then echo "$(SNAPSHOT_CONTROLLER_IMAGE_ENV) 必须精确匹配 $$expected" >&2; exit 1; fi; \
-	kubectl apply -k components/csi-snapshotter
+	prerequisites=$$(kubectl kustomize components/csi-snapshotter); \
+	controller=$$(kubectl set image --local -f components/csi-snapshotter/snapshot-controller-deployment.yaml \
+		snapshot-controller=registry.chaimir.io/infra/snapshot-controller@$(call locked-digest,infra/snapshot-controller) -o yaml); \
+	printf '%s\n---\n%s\n' "$$prerequisites" "$$controller" | kubectl apply -f -; \
 	kubectl -n kube-system rollout status deployment/snapshot-controller --timeout=180s
 
 .PHONY: snapshot-check

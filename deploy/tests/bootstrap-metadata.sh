@@ -2,7 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp/lock" "$tmp/render"; rmdir -- "$tmp"' EXIT
+trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/snapshot.yaml" "$tmp/kubeconfig"; rmdir -- "$tmp/bin" "$tmp"' EXIT
+mkdir "$tmp/bin"
 # Make may launch native Windows PowerShell: use a path it can open as well.
 lock="$tmp/lock"
 if command -v cygpath >/dev/null; then lock=$(cygpath -am "$lock"); fi
@@ -21,8 +22,47 @@ grep -Eq 'external-secrets/external-secrets --version "[0-9]+\.[0-9]+\.[0-9]+[^"
 printf 'base/chain-tools sha256:%064d\n' 2 >> "$tmp/lock"
 if dry_run gvisor-check; then echo 'conflicting image lock accepted' >&2; exit 1; fi
 grep -Fq 'missing or invalid digest for base/chain-tools' "$tmp/render"
+SNAPSHOT_REAL_KUBECTL=$(command -v kubectl)
+CSI_RENDERED="$tmp/snapshot.yaml"
+isolated_kubeconfig="$tmp/kubeconfig"
+printf 'apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n' > "$isolated_kubeconfig"
+if command -v cygpath >/dev/null; then
+  CSI_RENDERED=$(cygpath -am "$CSI_RENDERED")
+  isolated_kubeconfig=$(cygpath -am "$isolated_kubeconfig")
+fi
+export SNAPSHOT_REAL_KUBECTL CSI_RENDERED
+cat > "$tmp/bin/kubectl" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  'kustomize components/csi-snapshotter') exec "$SNAPSHOT_REAL_KUBECTL" "$@" ;;
+  'set image --local -f components/csi-snapshotter/snapshot-controller-deployment.yaml '*)
+    if [[ ${SNAPSHOT_RENDER_FAIL:-} == 1 ]]; then exit 42; fi
+    exec "$SNAPSHOT_REAL_KUBECTL" "$@" ;;
+  'apply -f -') cat > "$CSI_RENDERED" ;;
+  '-n kube-system rollout status deployment/snapshot-controller --timeout=180s') test -s "$CSI_RENDERED" ;;
+  *) printf 'Unexpected snapshot kubectl call: %s\n' "$*" >&2; exit 1 ;;
+esac
+SH
+chmod +x "$tmp/bin/kubectl"
+run_snapshot() (
+  unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
+  PATH="$tmp/bin:$PATH" KUBECONFIG="$isolated_kubeconfig" make "IMAGE_DIGEST_LOCK=$lock" snapshot-up > "$tmp/render" 2>&1
+)
 : > "$tmp/lock"
-if dry_run snapshot-up; then echo 'absent snapshot image accepted' >&2; exit 1; fi
+if run_snapshot; then echo 'absent snapshot image accepted' >&2; exit 1; fi
+grep -Fq 'missing or invalid digest for infra/snapshot-controller' "$tmp/render"
+[[ ! -e "$CSI_RENDERED" ]]
+printf 'infra/snapshot-controller %s\n' "$digest" "$digest" > "$tmp/lock"
+if run_snapshot; then echo 'duplicate snapshot image accepted' >&2; exit 1; fi
+grep -Fq 'missing or invalid digest for infra/snapshot-controller' "$tmp/render"
+[[ ! -e "$CSI_RENDERED" ]]
+printf 'infra/snapshot-controller %s\n' "$digest" > "$tmp/lock"
+if SNAPSHOT_RENDER_FAIL=1 run_snapshot; then echo 'snapshot renderer failure accepted' >&2; exit 1; fi
+grep -Fq 'Error 42' "$tmp/render"
+[[ ! -e "$CSI_RENDERED" ]]
+run_snapshot || { cat "$tmp/render" >&2; exit 1; }
+export CSI_EXPECTED_IMAGE="registry.chaimir.io/infra/snapshot-controller@$digest"
 dry_run release-acceptance-seed
 grep -Fq 'bash scripts/release.sh overlays/acceptance --seed-acceptance' "$tmp/render"
 if grep -q 'check-image-policy.sh' "$tmp/render"; then echo 'release has duplicate policy gate' >&2; exit 1; fi
@@ -47,6 +87,20 @@ import yaml
 root = Path.cwd().parent
 powershell = shutil.which('pwsh') or shutil.which('powershell')
 assert powershell, 'PowerShell is required for image metadata tests'
+
+snapshot_component = root / 'deploy/components/csi-snapshotter'
+snapshot_resources = [item for item in yaml.safe_load_all(Path(os.environ['CSI_RENDERED']).read_bytes()) if item]
+snapshot_deployment = next(item for item in snapshot_resources if item['kind'] == 'Deployment')
+snapshot_container, = snapshot_deployment['spec']['template']['spec']['containers']
+assert snapshot_container['name'] == 'snapshot-controller'
+assert snapshot_container['image'] == os.environ['CSI_EXPECTED_IMAGE']
+assert snapshot_deployment['spec']['template']['spec']['serviceAccountName'] == 'snapshot-controller'
+expected_snapshot_resources = [item for path in snapshot_component.glob('*.yaml') if path.name != 'kustomization.yaml'
+                               for item in yaml.safe_load_all(path.read_bytes()) if item]
+def snapshot_identity(item):
+    return item['kind'], item['metadata'].get('namespace'), item['metadata']['name']
+assert sorted(map(snapshot_identity, snapshot_resources)) == sorted(map(snapshot_identity, expected_snapshot_resources))
+print('PASS snapshot-up derives the exact controller digest from the lock and rejects before apply')
 
 def image_digest_artifacts():
     action_path = 'deploy/ci/build-scan-sign-push'

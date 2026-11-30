@@ -151,10 +151,8 @@ make cilium-cluster-down     # 删除项目 Kind 集群,不删除外部 Harbor
 禁止在 `docker-desktop` 内删除 Kindnet 后直接安装 Cilium,也禁止 CNI chaining。Cilium Chart 固定为 `1.20.1@sha256:906ce40d35daad838d12add8a5ba7033e767767f51799a93c7eace2cec9cdc05`,agent/operator/Envoy 必须引用 `images/image-digests.lock` 的正式 Harbor digest,策略模式固定为 `always`。
 
 M2 快照能力分为两层:通用 `VolumeSnapshot` CRD/snapshot-controller 与具体 CSI 存储驱动。
-本仓库提供 `make snapshot-up` 安装 CSI snapshotter 集群组件; controller 必须先由正式供应链
-写入 `images/image-digests.lock` 的 `infra/snapshot-controller` digest，并生成
-`components/csi-snapshotter/snapshot-controller-image.env`，否则清单不能渲染且安装会 fail-closed。仓库不使用
-上游普通 tag。安装后提供 `make snapshot-check`
+本仓库提供 `make snapshot-up` 安装 CSI snapshotter 集群组件，直接使用正式锁中的控制器镜像摘要，
+前置条件见[部署架构设计](../docs/总-部署架构设计.md)。安装后提供 `make snapshot-check`
 检查 CRD、`VolumeSnapshotClass` 与 `StorageClass` 是否存在。真正能创建快照还必须由集群安装
 支持快照的 CSI 驱动,并在 `SANDBOX_STORAGE_CLASS_NAME`、`SANDBOX_VOLUME_SNAPSHOT_CLASS_NAME`
 中填写真实类名。`rancher.io/local-path`、普通 Docker volume 或演示用 hostpath CSI 不作为生产
