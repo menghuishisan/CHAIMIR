@@ -1,7 +1,7 @@
 # API 接口总览
 
 > 汇总 11 模块 API 的 Base 路径、错误码段与全局规范。详细接口见各模块"接口设计"文档。
-> 最后更新:2026-11-27
+> 最后更新:2026-11-30
 
 **本文结构**
 - 一、API 规范:基础路径/响应信封/ID 契约/鉴权/接口分类/错误码段/跨模块调用约定
@@ -46,7 +46,7 @@
 - 登录前定位租户:`X-Tenant-Code`(学校短码)。
 - Access 15min,Refresh 7d 轮转;单端登录。
 - 浏览器原生 WebSocket 不能设置 `Authorization` 头时,前端先通过 `POST /api/v1/auth/ws-ticket` 使用当前登录态为目标 WS path 换取短时路径绑定票据,再以 `?ticket=<ws_ticket>` 建连;后端校验票据路径和服务端会话,不得在普通 WS URL 中携带 access token。
-- OpenAPI 的必填 `ticket` 查询参数只登记在实际 WebSocket 入口；普通判题查询和仿真审核使用登录态，不要求 WebSocket 票据。
+- 挂载 `WebSocketMiddleware` 的路由在 OpenAPI 中仅声明 `wsTicketAuth`，并引用统一的 `WebSocketTicketQuery` 必填参数；实际注册与公开契约由工程审计核对，不另维护协议标记。普通判题查询和仿真审核使用登录态，不要求 WebSocket 票据。
 - iframe/Web 工具入口不能设置 `Authorization` 头时,前端先通过 `POST /api/v1/auth/browser-ticket` 为工具代理路径前缀换取短时票据,再以 `?ticket=<browser_ticket>` 首次进入;后端校验票据、服务端会话与路径前缀后重新签发 access token,写入路径受限 HttpOnly Cookie 并清除 query。access token 不得出现在 URL,票据和平台 Cookie 均不得透传给工具容器。
 
 ### 4. 接口分类

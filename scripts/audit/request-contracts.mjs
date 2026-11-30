@@ -3,8 +3,15 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 try {
+  const root = fileURLToPath(new URL('../..', import.meta.url))
+  const { webSocketRoutes } = JSON.parse(execFileSync(process.execPath, ['scripts/audit/route-matrix.mjs', '--json'], {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 8 * 1024 * 1024,
+  }))
   process.stdout.write(execFileSync('go', ['run', '../scripts/audit/request-contracts.go'], {
     cwd: fileURLToPath(new URL('../../backend', import.meta.url)),
+    input: JSON.stringify(webSocketRoutes),
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
   }))

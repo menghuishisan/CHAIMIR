@@ -2,6 +2,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -58,11 +59,14 @@ var mappings = []requestMapping{
 }
 
 type audit struct {
-	root       string
-	components map[string]any
-	types      map[string]*ast.StructType
-	errors     []string
+	root            string
+	components      map[string]any
+	webSocketRoutes map[string]bool
+	types           map[string]*ast.StructType
+	errors          []string
 }
+
+const webSocketTicketRef = "#/components/parameters/WebSocketTicketQuery"
 
 func object(value any) map[string]any {
 	result, _ := value.(map[string]any)
@@ -104,6 +108,54 @@ func (a *audit) readYAML(path string) (map[string]any, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return result, nil
+}
+
+func (a *audit) checkTicketScheme() {
+	parameter := a.resolve(map[string]any{"$ref": webSocketTicketRef})
+	scheme := object(object(a.components["securitySchemes"])["wsTicketAuth"])
+	if parameter["name"] != "ticket" || parameter["in"] != "query" || parameter["required"] != true ||
+		object(parameter["schema"])["type"] != "string" || scheme["type"] != "apiKey" ||
+		scheme["name"] != parameter["name"] || scheme["in"] != parameter["in"] {
+		a.fail("WebSocketTicketQuery and wsTicketAuth must describe the same required string query ticket")
+	}
+}
+
+func (a *audit) checkRouteTicket(key, name string, op map[string]any) {
+	ws := a.webSocketRoutes[key]
+	delete(a.webSocketRoutes, key)
+	parameters, _ := op["parameters"].([]any)
+	ticketRefs, queryTickets, requiredTickets := 0, 0, 0
+	for _, parameter := range parameters {
+		if object(parameter)["$ref"] == webSocketTicketRef {
+			ticketRefs++
+		}
+		p := a.resolve(parameter)
+		if p["name"] == "ticket" && p["in"] == "query" {
+			queryTickets++
+			if p["required"] == true {
+				requiredTickets++
+			}
+		}
+	}
+	security, _ := op["security"].([]any)
+	wsAuth := false
+	for _, item := range security {
+		if _, ok := object(item)["wsTicketAuth"]; ok {
+			wsAuth = true
+		}
+	}
+	if ws {
+		onlyTicketAuth := len(security) == 1 && wsAuth && len(object(security[0])) == 1
+		if onlyTicketAuth {
+			scopes, ok := object(security[0])["wsTicketAuth"].([]any)
+			onlyTicketAuth = ok && len(scopes) == 0
+		}
+		if !onlyTicketAuth || ticketRefs != 1 || queryTickets != 1 {
+			a.fail("%s (%s): WebSocketMiddleware requires only wsTicketAuth and one WebSocketTicketQuery reference", key, name)
+		}
+	} else if wsAuth || ticketRefs != 0 || requiredTickets != 0 && name != "identityCASCallback" {
+		a.fail("%s (%s): WebSocket ticket declared without WebSocketMiddleware", key, name)
+	}
 }
 
 func jsonFields(body *ast.StructType) map[string]ast.Expr {
@@ -237,8 +289,8 @@ func (a *audit) run() error {
 		if err != nil {
 			return err
 		}
-		for _, value := range paths {
-			for _, value := range object(value) {
+		for path, value := range paths {
+			for method, value := range object(value) {
 				op := object(value)
 				name, _ := op["operationId"].(string)
 				if name == "" {
@@ -248,27 +300,14 @@ func (a *audit) run() error {
 					a.fail("duplicate operationId %s", name)
 				}
 				operations[name] = op
-				ws, _ := op["x-chaimir-websocket"].(bool)
-				ticket, wsAuth := false, false
-				parameters, _ := op["parameters"].([]any)
-				for _, parameter := range parameters {
-					p := a.resolve(parameter)
-					if p["name"] == "ticket" && p["in"] == "query" && p["required"] == true {
-						ticket = true
-					}
-				}
-				security, _ := op["security"].([]any)
-				for _, item := range security {
-					if _, ok := object(item)["wsTicketAuth"]; ok {
-						wsAuth = true
-					}
-				}
-				if ws && (!ticket || !wsAuth) || !ws && (wsAuth || ticket && name != "identityCASCallback") {
-					a.fail("%s: WebSocket ticket/security declared on wrong operation", name)
-				}
+				a.checkRouteTicket(strings.ToUpper(method)+" "+path, name, op)
 			}
 		}
 	}
+	for key := range a.webSocketRoutes {
+		a.fail("%s: WebSocketMiddleware route has no matching OpenAPI operationId", key)
+	}
+	a.checkTicketScheme()
 	for _, mapping := range mappings {
 		key := mapping.module + ":" + mapping.name
 		body := a.types[key]
@@ -354,7 +393,15 @@ func (a *audit) run() error {
 func main() {
 	root := flag.String("root", "..", "repository root")
 	flag.Parse()
-	a := audit{root: *root, types: map[string]*ast.StructType{}}
+	var routes []string
+	if err := json.NewDecoder(os.Stdin).Decode(&routes); err != nil || len(routes) == 0 {
+		fmt.Fprintln(os.Stderr, "missing WebSocket routes from route-matrix:", err)
+		os.Exit(1)
+	}
+	a := audit{root: *root, webSocketRoutes: make(map[string]bool, len(routes)), types: map[string]*ast.StructType{}}
+	for _, route := range routes {
+		a.webSocketRoutes[route] = true
+	}
 	if err := a.run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

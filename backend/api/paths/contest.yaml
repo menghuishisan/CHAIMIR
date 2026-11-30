@@ -306,9 +306,8 @@
     summary: 订阅竞赛沙箱准备进度
     operationId: contestSandboxProgress
     x-chaimir-audience: student
-    x-chaimir-protocol: websocket
-    security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }]
+    security: [{ wsTicketAuth: [] }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/WebSocketTicketQuery" }]
     responses: { "101": { description: WebSocket upgrade }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/contest/sandboxes/{id}/terminal:
   get:
@@ -316,9 +315,8 @@
     summary: 连接竞赛沙箱终端
     operationId: contestSandboxTerminal
     x-chaimir-audience: student
-    x-chaimir-protocol: websocket
-    security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }]
+    security: [{ wsTicketAuth: [] }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }, { name: container, in: query, schema: { type: string } }, { $ref: "#/components/parameters/WebSocketTicketQuery" }]
     responses: { "101": { description: WebSocket upgrade }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/contest/sandboxes/{id}/files:
   get:

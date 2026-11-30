@@ -38,4 +38,4 @@
 - 公共响应体、鉴权、通用参数和通用请求体只放根文件 `components`。
 - 模块私有 schema 只有在字段已经由文档或 DTO 明确时才允许补充;文档未明确的请求体继续引用公共 `ObjectBody`,避免伪造字段。
 - 已核对调用链的请求按实际边界登记：JSON 正文逐字段声明，上传使用 multipart 表单，查询与持久化导出记录不得冒充 JSON 请求。已明确的正文不继续使用通用对象掩盖必填字段、字符串 ID、显式 false 或服务身份来源。
-- `scripts/audit/request-contracts.go` 使用 Go AST 和真实 YAML 解析核对已映射请求及所有 WebSocket 票据位置，经统一审查入口执行；字段类型、上传字段或入口改变时同步更新对应契约映射。
+- `scripts/audit/request-contracts.go` 使用 Go AST 和 YAML 解析核对已映射的请求字段，并复用路由审计的实际守卫链核对 WebSocket 票据契约。修改 WebSocket 路由时更新 OpenAPI，不另维护操作名单。

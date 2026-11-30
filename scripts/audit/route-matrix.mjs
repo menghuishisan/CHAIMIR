@@ -254,7 +254,9 @@ for (const route of routes) {
 const duplicates = [...byRegistration].filter(([, entries]) => entries.length > 1)
 
 if (AS_JSON) {
-  console.log(JSON.stringify({ routes, yamlOps, onlyBackend, onlyYaml, yamlNotIndexed, indexedNotYaml }, null, 0))
+  const webSocketRoutes = routes.filter((route) => route.guards.split('+').includes('WebSocketMiddleware'))
+    .map(({ method, path }) => `${method} ${norm(path)}`)
+  console.log(JSON.stringify({ routes, webSocketRoutes, yamlOps, onlyBackend, onlyYaml, yamlNotIndexed, indexedNotYaml }, null, 0))
 } else {
   console.log('=== 统计 ===')
   console.log(`后端注册 ${backendSet.size} 条 | paths/*.yaml ${yamlSet.size} 条 | openapi.yaml 索引 ${indexedPaths.size} 路径`)
