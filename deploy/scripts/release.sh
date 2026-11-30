@@ -13,6 +13,7 @@ if [[ -n "$seed" && "$(basename "${overlay%/}")" != acceptance ]]; then
 fi
 scripts_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 context="$(kubectl config current-context)"
+[[ -n "$context" ]] || { echo '无法确定发布 context' >&2; exit 1; }
 kube() { kubectl --context "$context" "$@"; }
 
 # Decode with the cluster's discovery but without writes. Unknown kinds have
@@ -39,6 +40,13 @@ template="$(jq -ce '.migration[0] | select(.metadata.namespace == "chaimir-syste
   (.spec.template.spec.containers | length) == 1 and .spec.template.spec.containers[0].args == ["migrate-and-seed"] and
   .spec.activeDeadlineSeconds > 0 and .spec.ttlSecondsAfterFinished > 0)' <<< "$release")"
 tls_binding="$(jq -ce '.foundation[]' <<< "$release" | jq -cesf "$scripts_dir/ingress-tls-binding.jq")"
+secret_plans="$(jq -ce -f "$scripts_dir/release-secret-plan.jq" <<< "$release" 2>/dev/null)" || { echo '不支持的发布密钥映射' >&2; exit 1; }
+release_marker="$(openssl rand -hex 16)"
+release="$(jq -c --arg marker "$release_marker" '
+  (.foundation[] | select(.kind == "ExternalSecret" and .spec.target.template == null)) |=
+    (.spec.target.template.metadata = {labels: (.metadata.labels // {}), annotations: (.metadata.annotations // {})}) |
+  (.foundation[] | select(.kind == "ExternalSecret") | .spec.target.template.metadata.annotations["chaimir.io/release-sync"]) = $marker
+' <<< "$release")"
 if [[ -n "$seed" ]]; then
   config="$(jq -er '.spec.template.spec.containers[0].envFrom[] | .configMapRef.name // empty' <<< "$template")"
   jq -e --arg config "$config" 'any(.foundation[]; .kind == "ConfigMap" and .metadata.name == $config
@@ -63,11 +71,11 @@ run_job() {
   kube -n "$namespace" wait --for=condition=Complete "$job" --timeout="$((deadline + 60))s"
 }
 
-manifest '.foundation' | kube --request-timeout=60s apply -f -
-secrets='.foundation | map(select(.kind == "ExternalSecret" or .kind == "SecretStore"))'
-if has_resources "$secrets"; then
-  manifest "$secrets" | kube wait --for=condition=Ready --timeout=180s -f -
-fi
+applied="$(manifest '.foundation' | kube --request-timeout=60s apply -f - -o json 2>/dev/null |
+  jq -cs '[.[] | (if .kind == "List" then .items[] else . end) | select(.kind == "ExternalSecret")]' 2>/dev/null)" || {
+  echo '应用发布基础资源失败' >&2; exit 1;
+}
+bash "$scripts_dir/wait-release-secrets.sh" "$context" "$secret_plans" "$applied" "$release_marker"
 if has_resources '.data'; then
   manifest '.data' | kube --request-timeout=60s apply -f -
   manifest '.data | map(select(.kind == "StatefulSet"))' | kube rollout status --timeout=300s -f -

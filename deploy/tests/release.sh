@@ -7,6 +7,20 @@ trap 'rm -f -- "$tmp"/*; rmdir -- "$tmp"' EXIT
 export KUBECONFIG="$tmp/empty-config" trace="$tmp/trace" fixture_dir="$tmp"
 export expected_tls_namespace=chaimir-system expected_tls_secret=chaimir-tls tls_cert=cert
 printf 'apiVersion: v1\nkind: Config\n' > "$KUBECONFIG"
+python - <<'PY'
+import json, os, re, subprocess
+from pathlib import Path
+script = Path('deploy/scripts/wait-release-secrets.sh').read_text(encoding='utf-8')
+projection = re.search(r"^projection='(.*)'$", script, re.M).group(1)
+result = subprocess.run(['kubectl', '--kubeconfig=' + os.environ['KUBECONFIG'],
+    '--server=https://127.0.0.1:1', '--token=offline', 'create', 'secret', 'generic',
+    'projection-probe', '--dry-run=client', '--type=Opaque', '--from-literal=probe=SECRET_MARKER',
+    '-o', 'go-template=' + projection], capture_output=True, text=True, check=True)
+value = json.loads(result.stdout)
+assert value['keys'] == ['', 'probe'] and value['type'] == 'Opaque'
+assert 'SECRET_MARKER' not in result.stdout
+print('PASS real kubectl offline metadata/key projection')
+PY
 for env in acceptance staging prod-saas prod-school; do
   kubectl kustomize "deploy/overlays/$env" | python -c 'import json,sys,yaml; [print(json.dumps(x)) for x in yaml.safe_load_all(sys.stdin.buffer) if x]' > "$tmp/$env"
 done
@@ -36,10 +50,57 @@ kubectl() {
       [[ $namespace == "$expected_tls_namespace" && $3 == tls && $4 == "$expected_tls_secret" && $7 == --dry-run=client ]] || return 1
       bash deploy/scripts/check-tls-certificate.sh "${5#--cert=}" "${6#--key=}" "$expected_local_host" tools.chaimir.io "$harbor" || return 1
       printf '{"items":[{"kind":"Secret"}]}\n' ;;
-    'apply -f'|'rollout status'|'wait --for=condition=Ready')
+    'apply -f')
+      local objects
+      objects=$(cat)
+      jq -er '.items | map(.kind) | unique | ("apply:" + join(","))' <<< "$objects" | tr -d '\r' >> "$trace"
+      if [[ ${*: -2} == '-o json' ]]; then
+        jq -c '.items[] | if .kind == "ExternalSecret" then
+          .metadata.uid = ("uid-" + .metadata.namespace + "-" + .metadata.name) |
+          .metadata.generation = 1 | .metadata.resourceVersion = "1" |
+          .status = {refreshTime:"2026-01-01T00:00:00Z",conditions:[{type:"Ready",status:"True"}]} else . end' <<< "$objects" > "$fixture_dir/applied"
+        if [[ $FAIL == secret-list ]]; then jq -sc '{apiVersion:"v1",kind:"List",items:.}' "$fixture_dir/applied"; else cat "$fixture_dir/applied"; fi
+      fi ;;
+    'annotate externalsecret')
+      [[ $FAIL != secret-native ]] || { echo 'SECRET_MARKER' >&2; return 1; }
+      if [[ $FAIL == secret-rv-recover && ! -f "$fixture_dir/conflict" ]]; then
+        : > "$fixture_dir/conflict"; return 1
+      fi
+      [[ $5 == --overwrite && $6 == --resource-version=* ]] || return 1
+      printf '%s' "${4#force-sync=}" > "$fixture_dir/token-$namespace-$3"
+      printf 'sync:%s\n' "$3" >> "$trace" ;;
+    'get externalsecret')
+      local token reads=0 changed=false first=''
+      token=$(cat "$fixture_dir/token-$namespace-$3" 2>/dev/null || true)
+      if [[ -f "$fixture_dir/reads-$namespace-$3" ]]; then reads=$(cat "$fixture_dir/reads-$namespace-$3"); fi
+      if [[ -f "$fixture_dir/cross-change" ]]; then
+        first=$(jq -sr '[.[] | select(.kind == "ExternalSecret")][0] | .metadata.namespace + "/" + .metadata.name' "$fixture_dir/applied")
+        if [[ $namespace/$3 == "$first" ]]; then changed=true; fi
+      fi
+      if [[ $FAIL == secret-invalid ]]; then echo 'not-json-SECRET_MARKER'; return; fi
+      jq -c --arg ns "$namespace" --arg n "$3" --arg token "$token" --arg fail "$FAIL" --argjson reads "$reads" --argjson changed "$changed" '
+        select(.kind == "ExternalSecret" and .metadata.namespace == $ns and .metadata.name == $n) |
+        if $token != "" then .metadata.annotations["force-sync"]=$token else . end |
+        if $fail == "secret-rv-recover" then .metadata.resourceVersion="2" else . end |
+        if $fail == "secret-concurrent" then .metadata.generation=2 else . end |
+        if $fail == "secret-trigger" then .metadata.annotations["force-sync"]="other" else . end |
+        if $fail != "secret-stale" and $fail != "secret-same-second" and
+          ($fail != "secret-same-recover" or ($token | endswith("-0") | not)) and
+          ($fail != "secret-old-multiround" or $reads >= 3) then .status.refreshTime="2026-01-01T00:00:01Z" else . end |
+        if $fail == "secret-not-ready" then .status.conditions[0].status="False" else . end |
+        if $changed and $fail == "secret-cross-token" then .metadata.annotations["force-sync"]="other" else . end |
+        if $changed and $fail == "secret-cross-spec" then .spec.refreshInterval="1s" else . end
+      ' "$fixture_dir/applied" ;;
+    'get SecretStore'|'get ClusterSecretStore')
+      if [[ $FAIL == secret-late ]]; then : > "$fixture_dir/late-query"; command sleep 4; fi
+      jq -nc --arg fail "$FAIL" '{metadata:{},status:{conditions:[{type:"Ready",status:(if $fail == "secret-store" then "False" else "True" end)}]}}' ;;
+    'rollout status'|'wait --for=condition=Ready')
       jq -er --arg op "$1" '.items | map(.kind) | unique | ($op + ":" + join(","))' | tr -d '\r' >> "$trace" ;;
     'create -n')
       [[ $3 == chaimir-system ]] || { printf 'invalid namespace: %q\n' "$3" >&2; return 1; }
+      if [[ $FAIL == secret-old-multiround ]]; then
+        [[ $(cat "$fixture_dir/reads-chaimir-system-chaimir-secret") -ge 3 && $(grep -c '^sync:' "$trace") == 2 ]] || return 1
+      fi
       local name cmd
       cat > "$fixture_dir/job"
       name=$(jq -ej 'select(.kind == "Job" and .metadata.name == null and .metadata.namespace == "chaimir-system") | .metadata.generateName' "$fixture_dir/job") || return 1
@@ -56,6 +117,25 @@ kubectl() {
       printf 'wait:%s\n' "$(cat "$fixture_dir/cmd")" >> "$trace"
       [[ $FAIL != "$(cat "$fixture_dir/cmd")" ]] ;;
     'get secret')
+      if [[ ${*: -1} == go-template=* ]]; then
+        local reads=0 first=''
+        if [[ -f "$fixture_dir/reads-$namespace-$3" ]]; then reads=$(cat "$fixture_dir/reads-$namespace-$3"); fi
+        reads=$((reads + 1)); printf '%s' "$reads" > "$fixture_dir/reads-$namespace-$3"
+        if [[ $FAIL == secret-cross-token || $FAIL == secret-cross-spec ]]; then
+          first=$(jq -sr '[.[] | select(.kind == "ExternalSecret")][0] | .metadata.namespace + "/" + .spec.target.name' "$fixture_dir/applied")
+          if [[ $namespace/$3 != "$first" && -f "$fixture_dir/reads-${first/\//-}" ]]; then : > "$fixture_dir/cross-change"; fi
+        fi
+        if [[ $FAIL == secret-missing-recover && $reads == 1 ]]; then return; fi
+        jq -c --arg ns "$namespace" --arg n "$3" --arg fail "$FAIL" '
+          select(.kind == "ExternalSecret" and .metadata.namespace == $ns and .spec.target.name == $n) |
+          {metadata:{uid:"target-uid",deletionTimestamp:($fail == "secret-deleting"),marker:(if $fail == "secret-marker" then "old" else .spec.target.template.metadata.annotations["chaimir.io/release-sync"] end),
+            ownerReferences:[{kind:"ExternalSecret",controller:true,uid:(if $fail == "secret-owner" then "other" else .metadata.uid end)}]},
+           type:(if $fail == "secret-type" then "wrong" else (.spec.target.template.type // "Opaque") end),
+           keys:([""] + [.spec.data[].secretKey] + (if $fail == "secret-extra" then ["RETIRED"] else [] end))}
+        ' "$fixture_dir/applied" | jq -c --arg fail "$FAIL" --argjson reads "$reads" '
+          if $fail == "secret-delayed-recover" and $reads == 1 then .metadata.marker="old" else . end'
+        return
+      fi
       [[ $namespace == "$expected_tls_namespace" ]] || return 1
       printf 'tls:%s\n' "$3" >> "$trace"
       [[ $FAIL != tls ]] || return 1
@@ -71,7 +151,10 @@ kubectl() {
     *) echo "unexpected kubectl: $*" >&2; return 1 ;;
   esac
 }
-sleep() { echo 'test stopped TLS polling' >&2; return 1; }
+sleep() {
+  if [[ $FAIL == secret-same-recover || $FAIL == secret-old-multiround || $FAIL == secret-delayed-recover || $FAIL == secret-missing-recover ]]; then command sleep 2; return; fi
+  echo 'test stopped polling' >&2; return 1
+}
 export -f kubectl sleep
 
 scenario() {
@@ -79,8 +162,13 @@ scenario() {
   export FAIL=$3
   shift 3
   : > "$trace"
+  rm -f -- "$fixture_dir"/token-*
+  rm -f -- "$fixture_dir"/reads-*
+  rm -f -- "$fixture_dir/conflict"
+  rm -f -- "$fixture_dir/cross-change" "$fixture_dir/late-query"
   bash deploy/scripts/release.sh "deploy/overlays/$overlay" "$@" > "$tmp/output" 2>&1 || result=error
   if [[ $result != "$expected" ]]; then cat "$tmp/output" >&2; exit 1; fi
+  if grep -q SECRET_MARKER "$tmp/output"; then cat "$tmp/output" >&2; exit 1; fi
   echo "PASS $overlay ${*:-refresh} (expected $expected${FAIL:+ at $FAIL})"
 }
 check_jobs() {
@@ -96,6 +184,66 @@ for env in acceptance staging prod-saas prod-school; do
   check_jobs "$init"
   [[ $(tail -1 "$trace") == rollout:Deployment ]]
 done
+for recovery in secret-same-recover secret-old-multiround secret-delayed-recover secret-missing-recover secret-list secret-rv-recover; do
+  scenario staging ok "$recovery"
+  check_jobs "$init"
+  if [[ $recovery == secret-same-recover || $recovery == secret-old-multiround ]]; then
+    [[ $(grep -c '^sync:' "$trace") == 2 ]]
+  else
+    [[ $(grep -c '^sync:' "$trace") == 1 ]]
+  fi
+done
+for failure in secret-cross-token secret-cross-spec; do
+  scenario acceptance error "$failure"
+  [[ -f "$fixture_dir/cross-change" ]]
+  no_app
+  if grep -Eq '^(create:|apply:.*StatefulSet)' "$trace"; then cat "$trace" >&2; exit 1; fi
+done
+# The injection must preserve the two ESO metadata modes, including a custom type.
+cp "$tmp/staging" "$tmp/metadata-original"
+jq -c 'if .kind == "ExternalSecret" then del(.spec.target.template) |
+  .metadata.labels["test-inherited"]="keep" | .metadata.annotations["test-inherited"]="keep" else . end' "$tmp/metadata-original" > "$tmp/staging"
+scenario staging ok ''
+jq -se 'any(.[]; .kind == "ExternalSecret" and
+  .spec.target.template.metadata.labels["test-inherited"] == "keep" and
+  .spec.target.template.metadata.annotations["test-inherited"] == "keep" and
+  (.spec.target.template.metadata.annotations["chaimir.io/release-sync"] | test("^[a-f0-9]{32}$")))' "$fixture_dir/applied" >/dev/null
+jq -c 'if .kind == "ExternalSecret" then .metadata.labels["test-inherited"]="ignore" |
+  .spec.target.template={type:"example.com/custom",metadata:{labels:{"test-custom":"keep"},annotations:{"test-custom":"keep"}}} else . end' "$tmp/metadata-original" > "$tmp/staging"
+scenario staging ok ''
+jq -se 'any(.[]; .kind == "ExternalSecret" and .spec.target.template.type == "example.com/custom" and
+  .spec.target.template.metadata.labels["test-custom"] == "keep" and
+  .spec.target.template.metadata.labels["test-inherited"] == null and
+  .spec.target.template.metadata.annotations["test-custom"] == "keep" and
+  (.spec.target.template.metadata.annotations["chaimir.io/release-sync"] | test("^[a-f0-9]{32}$")))' "$fixture_dir/applied" >/dev/null
+cp "$tmp/metadata-original" "$tmp/staging"
+echo 'PASS inherited and explicit template metadata/type preserved'
+for failure in secret-stale secret-same-second secret-owner secret-type secret-marker secret-extra secret-deleting secret-concurrent secret-trigger secret-not-ready secret-store secret-native secret-invalid; do
+  scenario staging error "$failure"
+  no_app
+  if grep -Eq '^(create:|apply:.*StatefulSet)' "$trace"; then cat "$trace" >&2; exit 1; fi
+done
+# Exercise the deadline in the production waiter, rather than replacing its clock.
+# The previous successful apply fixture is independent of the helper's timeout.
+scenario staging ok ''
+plans=$(jq -sc '{foundation:.}' "$tmp/staging" | jq -c -f deploy/scripts/release-secret-plan.jq)
+applied=$(jq -sc '[.[] | select(.kind == "ExternalSecret")]' "$fixture_dir/applied")
+marker=$(jq -r '.[0].spec.target.template.metadata.annotations["chaimir.io/release-sync"]' <<< "$applied")
+rm -f -- "$fixture_dir"/token-*
+export FAIL=secret-late
+if bash deploy/scripts/wait-release-secrets.sh test-release "$plans" "$applied" "$marker" 3 > "$tmp/output" 2>&1; then
+  echo 'late matching response was accepted' >&2; exit 1
+fi
+[[ -f "$fixture_dir/late-query" ]]
+if grep -q '本次发布密钥映射已协调' "$tmp/output"; then exit 1; fi
+echo 'PASS late matching response cannot pass deadline'
+cp "$tmp/staging" "$tmp/secret-preflight-original"
+for mutation in '.spec.refreshPolicy="CreatedOnce"' '.spec.refreshInterval="0s"' '.spec.dataFrom=[{extract:{key:"x"}}]' '.spec.target.creationPolicy="Merge"'; do
+  jq -c "if .kind == \"ExternalSecret\" then $mutation else . end" "$tmp/secret-preflight-original" > "$tmp/staging"
+  scenario staging error ''
+  [[ ! -s $trace ]]
+done
+cp "$tmp/secret-preflight-original" "$tmp/staging"
 scenario acceptance ok '' --seed-acceptance
 check_jobs "$init $seed"
 [[ $(tail -1 "$trace") == rollout:Deployment ]]
