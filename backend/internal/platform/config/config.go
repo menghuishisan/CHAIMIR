@@ -279,8 +279,6 @@ type ContestConfig struct {
 
 // NotifyConfig 描述通知事件消费和限频边界。
 type NotifyConfig struct {
-	EventRetryMax          int
-	EventRetryDelayMs      int
 	SendRateWindowSeconds  int
 	SendRateMax            int
 	RetentionDays          int
@@ -788,8 +786,6 @@ func Load() (*Config, error) {
 		BattleELOKFactor:                 reqFloat64("CONTEST_BATTLE_ELO_K_FACTOR"),
 	}
 	c.Notify = NotifyConfig{
-		EventRetryMax:          reqInt("NOTIFY_EVENT_RETRY_MAX"),
-		EventRetryDelayMs:      reqInt("NOTIFY_EVENT_RETRY_DELAY_MS"),
 		SendRateWindowSeconds:  reqInt("NOTIFY_SEND_RATE_WINDOW_SECONDS"),
 		SendRateMax:            reqInt("NOTIFY_SEND_RATE_MAX"),
 		RetentionDays:          reqInt("NOTIFY_RETENTION_DAYS"),
@@ -1213,12 +1209,6 @@ func Load() (*Config, error) {
 	}
 	if c.Contest.BattleELOKFactor <= 0 {
 		errs = append(errs, "CONTEST_BATTLE_ELO_K_FACTOR 必须大于 0")
-	}
-	if c.Notify.EventRetryMax <= 0 {
-		errs = append(errs, "NOTIFY_EVENT_RETRY_MAX 必须大于 0")
-	}
-	if c.Notify.EventRetryDelayMs <= 0 {
-		errs = append(errs, "NOTIFY_EVENT_RETRY_DELAY_MS 必须大于 0")
 	}
 	if c.Notify.SendRateWindowSeconds <= 0 {
 		errs = append(errs, "NOTIFY_SEND_RATE_WINDOW_SECONDS 必须大于 0")
