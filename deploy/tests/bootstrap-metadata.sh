@@ -457,8 +457,22 @@ check_candidate_build_delivery()
 def check_overlay_image_lock(copy):
     overlay = copy / 'deploy/overlays/staging'
     verifier = root / 'deploy/scripts/verify-overlay-image-lock.ps1'
-    command = [powershell, '-NoProfile', '-File', str(verifier), '-RepoRoot', str(root), '-OverlayPath', str(overlay)]
-    result = subprocess.run(command, capture_output=True)
+    def verify(path, *, projection=False, lock=None, edit=None):
+        command = [powershell, '-NoProfile', '-File', str(verifier), '-RepoRoot', str(root), '-OverlayPath', str(path)]
+        if projection:
+            command.append('-CheckProjection')
+        if lock is not None:
+            command.extend(('-DigestLockPath', str(lock)))
+        rendered = subprocess.check_output(['kubectl', 'kustomize', str(path)])
+        resources = [obj for obj in yaml.safe_load_all(rendered) if obj]
+        if edit is not None:
+            edit(resources)
+        return subprocess.run(command, input=''.join(json.dumps(obj) + '\n' for obj in resources).encode(), capture_output=True)
+
+    for name in ('acceptance', 'staging', 'prod-saas', 'prod-school'):
+        result = verify(copy / 'deploy/overlays' / name, projection=True)
+        assert result.returncode == 0, result
+    result = verify(overlay)
     assert result.returncode == 0, result
 
     base = copy / 'deploy/base/kustomization.yaml'
@@ -471,7 +485,7 @@ def check_overlay_image_lock(copy):
     altered_repository = f'{registry.upper()}/{logical_image}'
 
     def assert_rejected():
-        result = subprocess.run(command, capture_output=True)
+        result = verify(overlay)
         assert result.returncode != 0 and b'service/backend' in result.stderr, result
 
     for altered in (
@@ -494,7 +508,54 @@ def check_overlay_image_lock(copy):
     assert f'image: {altered_repository}@{canonical_digest}' in images
     assert_rejected()
     provisioner.write_text(original, encoding='utf-8')
-    print('PASS rendered service image comparison is case-sensitive')
+
+    def add_init(resources):
+        cron = next(obj for obj in resources if obj['kind'] == 'CronJob')
+        cron['spec']['jobTemplate']['spec']['template']['spec']['initContainers'] = [
+            {'name': 'wrong-repository', 'image': 'somewhere.invalid/infra/redis:latest'}]
+
+    result = verify(overlay, edit=add_init)
+    assert result.returncode != 0 and b'wrong-repository' in result.stderr, result
+
+    def add_unregistered(resources):
+        deployment = next(obj for obj in resources if obj['kind'] == 'Deployment')
+        deployment['spec']['template']['spec']['ephemeralContainers'] = [
+            {'name': 'unregistered', 'image': f'{registry}/infra/unregistered@sha256:' + '1' * 64}]
+
+    formal = (root / 'images/image-digests.lock').read_text(encoding='utf-8')
+    fixture_lock = copy / 'projection.lock'
+    fixture_lock.write_text(formal + 'infra/unregistered sha256:' + '1' * 64 + '\n', encoding='ascii')
+    for projection in (False, True):
+        result = verify(overlay, projection=projection, lock=fixture_lock, edit=add_unregistered)
+        assert result.returncode != 0 and b'infra/unregistered' in result.stderr, result
+
+    middle = copy / 'deploy/components/middleware/kustomization.yaml'
+    original = middle.read_text(encoding='utf-8')
+    data = yaml.safe_load(original)
+    acceptance = copy / 'deploy/overlays/acceptance'
+    clamav = next(img for img in data['images'] if img['name'] == 'chaimir/infra/clamav')
+    other = ''.join(line + '\n' for line in formal.splitlines() if not line.startswith('infra/clamav '))
+    clamav.pop('digest', None)
+    middle.write_text(yaml.safe_dump(data), encoding='utf-8')
+    fixture_lock.write_text(other, encoding='ascii')
+    result = verify(acceptance, projection=True, lock=fixture_lock)
+    assert result.returncode == 0, result
+    result = verify(acceptance, lock=fixture_lock)
+    assert result.returncode != 0 and b'infra/clamav' in result.stderr, result
+    digest = 'sha256:' + '1' * 64
+    fixture_lock.write_text(other + f'infra/clamav {digest}\n', encoding='ascii')
+    result = verify(acceptance, projection=True, lock=fixture_lock)
+    assert result.returncode != 0 and b'infra/clamav' in result.stderr, result
+    clamav['digest'] = 'sha256:' + '2' * 64
+    middle.write_text(yaml.safe_dump(data), encoding='utf-8')
+    result = verify(acceptance, projection=True, lock=fixture_lock)
+    assert result.returncode != 0 and b'infra/clamav' in result.stderr, result
+    clamav['digest'] = digest
+    middle.write_text(yaml.safe_dump(data), encoding='utf-8')
+    result = verify(acceptance, projection=True, lock=fixture_lock)
+    assert result.returncode == 0, result
+    middle.write_text(original, encoding='utf-8')
+    print('PASS structured overlay image checks reject drift and distinguish projection from release')
 
 names = ('acceptance', 'staging', 'prod-saas', 'prod-school')
 def render_overlay(base, overlay):

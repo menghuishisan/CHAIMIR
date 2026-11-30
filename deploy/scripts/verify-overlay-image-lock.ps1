@@ -1,9 +1,10 @@
-# 本脚本校验静态 Kustomize overlay 的平台服务镜像与权威 digest 锁完全一致。
+# 读取本次发布或晋升已解码的资源（每行一个 JSON 对象），校验容器镜像。
 param(
     [string]$RepoRoot = "",
     [Parameter(Mandatory = $true)]
     [string]$OverlayPath,
-    [string]$DigestLockPath = ""
+    [string]$DigestLockPath = "",
+    [switch]$CheckProjection
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,7 +19,7 @@ $overlayKustomization = Join-Path $resolvedOverlayPath "kustomization.yaml"
 if (-not (Test-Path -LiteralPath $overlayKustomization)) {
     throw "缺少 overlay kustomization.yaml: $resolvedOverlayPath"
 }
-if (Get-Content -LiteralPath $overlayKustomization | Where-Object { $_ -match "^images:\s*$" }) {
+if (Get-Content -LiteralPath $overlayKustomization | Where-Object { $_ -match "^images\s*:" }) {
     throw "overlay 不得声明 images,镜像引用必须归 base 或资源所属 component"
 }
 
@@ -30,45 +31,49 @@ $config = Read-ChaimirEnvFile -Path (Join-Path $RepoRoot "deploy\config\chaimir.
 )
 $registry = Get-ChaimirCanonicalRegistry -Config $config
 $services = @("service/backend", "service/frontend", "service/migrate", "service/cron")
-$expected = @{}
-foreach ($logicalImage in $services) {
-    if (-not $digests.ContainsKey($logicalImage)) {
-        throw "权威镜像锁缺少 $logicalImage"
-    }
-    $expected[$logicalImage] = "$registry/$logicalImage@$($digests[$logicalImage])"
-}
+$catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
 
-# 直接渲染仓库静态 overlay,禁止用临时清单或宽松加载限制改变资源来源。
-$rendered = @(& kubectl kustomize $resolvedOverlayPath 2>&1)
-if ($LASTEXITCODE -ne 0) {
-    throw "Kustomize overlay 渲染失败: $resolvedOverlayPath"
-}
-$renderedImages = [System.Collections.Generic.List[string]]::new()
-foreach ($line in $rendered) {
-    if ([string]$line -match '^\s*image:\s*[''"]?([^''"#\s]+)') {
-        $renderedImages.Add($Matches[1])
+$seen = @{}
+$referencePattern = "^$([regex]::Escape($registry))/([a-z0-9-]+/[a-z0-9._-]+)(?:@sha256:[0-9a-f]{64}|:placeholder)$"
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+while ($null -ne ($line = [Console]::ReadLine())) {
+    $resource = ConvertFrom-Json -InputObject $line
+    if ($resource.kind -cin @('Deployment', 'StatefulSet', 'Job')) {
+        $podSpec = $resource.spec.template.spec
+    } elseif ($resource.kind -ceq 'CronJob') {
+        $podSpec = $resource.spec.jobTemplate.spec.template.spec
+    } else {
+        continue
     }
-}
-if ($renderedImages.Count -eq 0) {
-    throw "overlay 未渲染出任何镜像"
-}
-
-foreach ($logicalImage in $services) {
-    $expectedReference = $expected[$logicalImage]
-    if ($expectedReference -cnotin $renderedImages) {
-        throw "overlay 镜像与权威锁不一致: $logicalImage"
+    $workload = "$($resource.kind)/$($resource.metadata.name)"
+    if (-not $podSpec.containers) {
+        throw "overlay 工作负载缺少容器: $workload"
     }
-}
-foreach ($reference in $renderedImages) {
-    # 识别大小写变体后也必须拒绝，不因正确引用同时存在而跳过。
-    if ($reference -match "^$([regex]::Escape($registry))/service/([^@:\s]+)(?:[@:].*)?$") {
-        $logicalImage = "service/$($Matches[1])"
-        if (-not $expected.ContainsKey($logicalImage) -or $reference -cne $expected[$logicalImage]) {
-            throw "overlay 存在未锁定或不一致的平台服务镜像: $logicalImage"
+    foreach ($field in @('containers', 'initContainers', 'ephemeralContainers')) {
+        foreach ($container in $podSpec.$field) {
+            $reference = [string]$container.image
+            if ($reference -cnotmatch $referencePattern) {
+                throw "overlay 镜像引用无效: $workload/$($container.name): $reference"
+            }
+            $logicalImage = $Matches[1]
+            if (-not $catalog.ContainsKey($logicalImage) -or -not $catalog[$logicalImage].Deployable) {
+                throw "overlay 镜像未登记或不可部署: $workload/$($container.name): $logicalImage"
+            }
+            if ($digests.ContainsKey($logicalImage)) {
+                if ($reference -cne "$registry/$logicalImage@$($digests[$logicalImage])") {
+                    throw "overlay 镜像与权威锁不一致: $workload/$($container.name): $logicalImage"
+                }
+            } elseif (-not ($CheckProjection -and $reference.EndsWith(':placeholder') -and
+                            $catalog[$logicalImage].SourceType -in @('platform-built', 'thin-wrapper', 'build-base'))) {
+                throw "overlay 镜像缺少权威 digest: $workload/$($container.name): $logicalImage"
+            }
+            $seen[$logicalImage] = $true
         }
     }
-    if ($reference -match "(?:^|:)placeholder$") {
-        throw "overlay 仍包含 placeholder 镜像"
+}
+foreach ($logicalImage in $services) {
+    if (-not $seen.ContainsKey($logicalImage)) {
+        throw "overlay 缺少平台服务镜像: $logicalImage"
     }
 }
 

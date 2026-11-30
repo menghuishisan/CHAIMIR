@@ -97,12 +97,17 @@ jobs:
             -ExpectedDigestLockPath (Join-Path $env:RUNNER_TEMP 'source-image-digests.lock')
 
       - name: 校验四个环境镜像投影
-        shell: pwsh
+        shell: bash
         run: |
-          @("acceptance", "staging", "prod-saas", "prod-school") | ForEach-Object {
-            ./deploy/scripts/verify-overlay-image-lock.ps1 `
-              -OverlayPath "./deploy/overlays/$_"
-          }
+          python3 -m venv "$RUNNER_TEMP/image-projection"
+          source "$RUNNER_TEMP/image-projection/bin/activate"
+          python -m pip install --disable-pip-version-check -r deploy/requirements-render.txt
+          for env in acceptance staging prod-saas prod-school; do
+            overlay="deploy/overlays/$env"
+            kubectl kustomize "$overlay" |
+              python -c 'import json,sys,yaml; [print(json.dumps(x)) for x in yaml.safe_load_all(sys.stdin.buffer) if x]' |
+              pwsh -NoProfile -File deploy/scripts/verify-overlay-image-lock.ps1 -OverlayPath "$overlay" -CheckProjection
+          done
 
       - id: publish
         name: 提交并推送自动化分支

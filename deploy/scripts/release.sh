@@ -37,6 +37,9 @@ release="$(kubectl kustomize "$overlay" |
       then error("expected one initialization Job template, application and prerequisite resources") else . end
   ')"
 
+if command -v pwsh >/dev/null; then powershell=pwsh; else powershell=powershell; fi
+jq -c '.[][]' <<< "$release" | "$powershell" -NoProfile -File "$scripts_dir/verify-overlay-image-lock.ps1" -OverlayPath "$overlay" >/dev/null
+
 template="$(jq -ce '.migration[0] | select(.metadata.namespace == "chaimir-system" and
   (.spec.template.spec.containers | length) == 1 and .spec.template.spec.containers[0].args == ["migrate-and-seed"] and
   (.spec.template.spec.containers[0].envFrom // [] | length) == 0 and

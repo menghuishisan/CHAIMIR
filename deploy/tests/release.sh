@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from any directory with kubectl, jq, OpenSSL and Python/PyYAML on PATH.
+# Run with kubectl, jq, OpenSSL, PowerShell and Python/PyYAML on PATH.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
@@ -21,9 +21,29 @@ assert value['keys'] == ['', 'probe'] and value['type'] == 'Opaque'
 assert 'SECRET_MARKER' not in result.stdout
 print('PASS real kubectl offline metadata/key projection')
 PY
-for env in acceptance staging prod-saas prod-school; do
-  kubectl kustomize "deploy/overlays/$env" | python -c 'import json,sys,yaml; [print(json.dumps(x)) for x in yaml.safe_load_all(sys.stdin.buffer) if x]' > "$tmp/$env"
+cp images/image-digests.lock "$tmp/image-lock"
+for middleware in clamav nats postgres redis rustfs; do
+  if ! grep -q "^infra/$middleware " "$tmp/image-lock"; then
+    printf 'infra/%s sha256:%064d\n' "$middleware" 1 >> "$tmp/image-lock"
+  fi
 done
+for env in acceptance staging prod-saas prod-school; do
+  kubectl kustomize "deploy/overlays/$env" | python -c 'import json,sys,yaml; [print(json.dumps(x)) for x in yaml.safe_load_all(sys.stdin.buffer) if x]' |
+    jq -c --rawfile lock "$tmp/image-lock" '
+      ($lock | split("\n") | map(capture("^(?<key>infra/[^ ]+) (?<value>sha256:[0-9a-f]{64})$")) | from_entries) as $digests
+      | walk(if type == "object" and (.image? | type == "string") then
+          .image |= (if test("/infra/[^/]+:placeholder$") then
+            capture("^(?<registry>[^/]+)/(?<image>infra/[^:]+):placeholder$") |
+            .registry + "/" + .image + "@" + $digests[.image]
+          else . end)
+        else . end)' > "$tmp/$env"
+done
+export fixture_image_lock="$tmp/image-lock"
+if command -v cygpath >/dev/null; then fixture_image_lock=$(cygpath -am "$fixture_image_lock"); fi
+real_powershell=$(command -v pwsh || command -v powershell)
+export real_powershell
+pwsh() { "$real_powershell" "$@" -DigestLockPath "$fixture_image_lock"; }
+export -f pwsh
 MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj /CN=release-test \
   -addext 'subjectAltName=DNS:www.chaimir.io,DNS:tools.chaimir.io' -keyout "$tmp/key" -out "$tmp/cert" 2>/dev/null
 MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -key "$tmp/key" -days 3 -subj /CN=release-test \
@@ -240,6 +260,13 @@ check_jobs() {
 no_app() { if grep -Eq '^apply:.*(Deployment|CronJob|HorizontalPodAutoscaler)' "$trace"; then cat "$trace" >&2; exit 1; fi; }
 init='create:migrate-and-seed wait:migrate-and-seed'
 seed='create:seed-acceptance wait:seed-acceptance'
+cp "$tmp/acceptance" "$tmp/images-original"
+jq -c 'if .kind == "StatefulSet" and .metadata.name == "clamav" then
+  .spec.template.spec.containers[0].image |= sub("@sha256:.*"; ":placeholder") else . end' "$tmp/images-original" > "$tmp/acceptance"
+scenario acceptance error ''
+[[ ! -s $trace ]]
+grep -Fq 'StatefulSet/clamav/clamav: infra/clamav' "$tmp/output" || { cat "$tmp/output" >&2; exit 1; }
+cp "$tmp/images-original" "$tmp/acceptance"
 for env in acceptance staging prod-saas prod-school; do
   scenario "$env" ok ''
   check_jobs "$init"

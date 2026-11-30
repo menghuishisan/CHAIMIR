@@ -94,7 +94,7 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/release-test"
           source "$RUNNER_TEMP/release-test/bin/activate"
-          python -m pip install --disable-pip-version-check PyYAML==6.0.3
+          python -m pip install --disable-pip-version-check -r deploy/requirements-render.txt
           bash deploy/tests/release.sh
           python deploy/tests/secret-source.py
       - name: Validate bootstrap metadata and backup runtime budgets

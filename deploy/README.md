@@ -94,7 +94,7 @@ SaaS 生产的 `chaimir-staging-secret-store`、`chaimir-prod-secret-store` 由�
 
 ## 统一部署与验收环境
 
-验收由 `make dev-up` 首次引导、`make dev-refresh` 更新。私有化完成集群前置配置、镜像锁和 PostgreSQL 连接预算校验后，在仓库根目录执行 `bash deploy/scripts/release.sh deploy/overlays/prod-school`。发布入口需要 Bash、`kubectl`（内置 Kustomize）、`jq` 和 OpenSSL；使用当前 kubeconfig 的目标 context。不要直接 apply 整套 overlay。
+验收由 `make dev-up` 首次引导、`make dev-refresh` 更新。私有化完成集群前置配置和 PostgreSQL 连接预算校验后，在仓库根目录执行 `bash deploy/scripts/release.sh deploy/overlays/prod-school`。发布入口需要 Bash、`kubectl`（内置 Kustomize）、`jq`、OpenSSL 和 PowerShell；使用当前 kubeconfig 的目标 context，并在写入前校验本次资源的全部容器镜像与权威锁一致。不要直接 apply 整套 overlay。
 
 前置:`docker`、`kubectl`(内置 kustomize);可选 `kubeconform`(校验)。Trivy、Cosign、Helm 不要求安装到宿主机,统一通过 `image-supply-chain.compose.yaml` 的容器化工具入口运行。项目脚本下载固定 Kind `v0.32.0` 到被忽略的 `.tmp/tools`,校验官方 SHA256 后执行;不使用宿主机上的未知 Kind 版本。
 
