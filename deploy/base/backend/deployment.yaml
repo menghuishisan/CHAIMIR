@@ -47,8 +47,19 @@ spec:
           envFrom:
             - configMapRef:
                 name: chaimir-config
-            - secretRef:
-                name: chaimir-secret
+          env:
+            - {name: PG_PASSWORD, valueFrom: {secretKeyRef: {name: chaimir-secret, key: PG_PASSWORD}}}
+            - {name: PG_PRIV_USER, valueFrom: {secretKeyRef: {name: chaimir-secret, key: PG_PRIV_USER}}}
+            - {name: PG_PRIV_PASSWORD, valueFrom: {secretKeyRef: {name: chaimir-secret, key: PG_PRIV_PASSWORD}}}
+            - {name: REDIS_PASSWORD, valueFrom: {secretKeyRef: {name: chaimir-secret, key: REDIS_PASSWORD}}}
+            - {name: NATS_TOKEN, valueFrom: {secretKeyRef: {name: chaimir-secret, key: NATS_TOKEN}}}
+            - {name: OBJECT_STORAGE_ACCESS_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: OBJECT_STORAGE_ACCESS_KEY}}}
+            - {name: OBJECT_STORAGE_SECRET_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: OBJECT_STORAGE_SECRET_KEY}}}
+            - {name: JWT_SIGNING_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: JWT_SIGNING_KEY}}}
+            - {name: APP_ENCRYPTION_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: APP_ENCRYPTION_KEY}}}
+            - {name: APP_HMAC_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: APP_HMAC_KEY}}}
+            - {name: SMS_HTTP_TOKEN, valueFrom: {secretKeyRef: {name: chaimir-secret, key: SMS_HTTP_TOKEN}}}
+            - {name: GRADE_TRANSCRIPT_SIGNING_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: GRADE_TRANSCRIPT_SIGNING_KEY}}}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

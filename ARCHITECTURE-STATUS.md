@@ -44,6 +44,7 @@
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；ConfigMap 的两个键 → 初始化容器 → Nginx 只读文件 → 浏览器启动 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；四套渲染已验证 Web 配置投影及关闭令牌自动挂载和 Service links，远端执行和实际组合尚缺证据 |
 | 应用 ConfigMap 的四个键 → `/app/provisioner` → Kubernetes API | 预配器配置加载器定义进程所需输入；部署层持有专用身份与权限边界 | 四套渲染均只注入轮询、日志和 kubeconfig 路径，保留集群 API 凭据；实际 Pod 连接未验证 |
+| 应用 ConfigMap 与 ExternalSecret 逐键投影 → `/app/server`；按组合声明同步 Secret 键 → 动态沙箱 | 在线服务加载器定义运行输入；SecretStore 管密钥值，部署层定义进程投影，沙箱编排器负责按组合分发 | 四套渲染验证在线进程只注入所需密钥；真实 Pod 注入、轮换及沙箱同步尚待组合验收 |
 | 服务镜像选择器／通用镜像触发／CI 构建 action／私有化证明 → Trivy 扫描与 SBOM | `deploy/ci/trivy.env` 拥有工具和两项漏洞库摘要；`trivy.yaml` 拥有扫描规则；各镜像 manifest 经 `ImageMetadata` 提供单文件例外和准入元数据 | 修改共享输入触发重建，单独晋升产物不触发通用重建；CI 和私有证明只把例外传给漏洞扫描；私有化证明以锁派生缓存，先清理本轮旧片段，失败不写回配置 |
 | 服务镜像选择／通用矩阵／CI action／本地构建／元数据校验 → `Resolve-ChaimirImageBuildPaths` | 各镜像 manifest 的 `build` 拥有构建上下文和 Dockerfile 路径 | 服务重建跟踪实际 Dockerfile；CI 依赖解析和构建使用同一路径，工作流不再传入路径 |
 
@@ -454,7 +455,7 @@
 6. Web 工具流：公共票据传输、M10 恢复、M2 终端连接首帧、M4 仿真流首帧与命令确认，以及工具 iframe 关闭重开与就绪恢复已通过受控验证；实际服务交互归组合验收。
 7. 前端构建门禁：Monaco 官方装配已复核并保留，分块体积警告尚未闭合。
 9. 后台租约：共享首次确认与六处消费者已收敛，迟到确认不得启动工作；五组跟踪测试和纯跟踪源码副本全库测试通过。真实 Worker、数据库锁等待和外部副作用恢复仍归组合验收。
-8. 密钥同步：源轮换按本次输入完整核对，正式发布按本次映射协调与目标 metadata 核对，两类职责各有唯一入口，无集群回归通过；实际 ESO、集群轮换与运行中消费者恢复仍未验收，归组合阶段。
+8. 密钥同步：源轮换按本次输入完整核对，正式发布按本次映射协调与目标 metadata 核对，两类职责各有唯一入口，无集群回归通过；在线后端逐键投影已通过四套渲染，实际 ESO、集群轮换、Pod 注入与运行中消费者恢复仍归组合验收。
 
 ## 允许平台身份的账号上下文读取收口
 
@@ -892,3 +893,9 @@
 
 - 反查 backend 镜像的 `/app/provisioner`、独立配置加载器和 client-go 装配，保留轮询间隔、两项日志设置、可选 kubeconfig、专用 ServiceAccount 和已有权限；移除清单中的整表导入，应用 ConfigMap 仍是唯一来源，不新增配置对象。
 - PASS：旧清单因整表导入被新增断言拦下。四套 overlay 复用 Web 的逐键投影检查，核对预配器只得到四个正式键且仍以专用身份运行；引导元数据回归、11 项工程审计、Bash 语法和 Git 差异检查通过。NOT_RUN：独立代理复审、托管 CI、真实 Pod 和 RoleBinding 协调。
+
+## 在线后端密钥投影
+
+- 从 `service/backend` 入口追到 `server` 装配及配置加载器，核对了 ExternalSecret 中每个键的 Go 读取方。在线 Deployment 改为投影 12 个所需密钥，删除整表密钥注入；初始化用户、TLS 与工具密钥仍由各自的消费者使用。保留同源非密 ConfigMap，避免为在线服务手工维护整表非密键副本；不拆共享 Secret 或改变动态沙箱同步身份。
+- 反查四套 overlay、初始化 Job、CronJob 和沙箱按声明分发路径，确认未改 ESO、RBAC、密钥值或轮换顺序。逐键引用要求映射存在，继承发布前已有的完整键集核对，不改变应用对密钥值的校验。
+- PASS：改前引导回归通过；新增断言先在旧清单拒绝整表密钥注入，替换后通过四套实际渲染、引导元数据回归、11 项工程审计、Bash 语法和 Git 差异检查。NOT_RUN：独立代理复审、托管 CI、ESO、真实 Pod 注入、镜像启动、实际组合和浏览器。

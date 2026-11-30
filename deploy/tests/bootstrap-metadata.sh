@@ -606,6 +606,24 @@ def check_frontend_runtime_config(objects, config_map, overlay):
         'subPath': 'runtime-config.js', 'readOnly': True,
     }, overlay + ': generated config must be served from a read-only mount'
 
+def check_backend_secret_projection(objects, config_map, overlay):
+    target = overlay + ': backend server'
+    deployment = next(obj for obj in objects if obj['kind'] == 'Deployment' and obj['metadata']['name'] == 'chaimir-backend')
+    server = next(item for item in deployment['spec']['template']['spec']['containers'] if item['name'] == 'server')
+    assert server['envFrom'] == [{'configMapRef': {'name': config_map['metadata']['name']}}], target + ': must import only the ConfigMap'
+    keys = {
+        'PG_PASSWORD', 'PG_PRIV_USER', 'PG_PRIV_PASSWORD', 'REDIS_PASSWORD', 'NATS_TOKEN',
+        'OBJECT_STORAGE_ACCESS_KEY', 'OBJECT_STORAGE_SECRET_KEY', 'JWT_SIGNING_KEY',
+        'APP_ENCRYPTION_KEY', 'APP_HMAC_KEY', 'SMS_HTTP_TOKEN', 'GRADE_TRANSCRIPT_SIGNING_KEY',
+    }
+    secret = next(obj['spec'] for obj in objects if obj['kind'] == 'ExternalSecret'
+                  and obj['metadata']['name'] == 'chaimir-secret' and obj['metadata'].get('namespace') == 'chaimir-system')
+    assert secret['target']['name'] == 'chaimir-secret', target + ': managed Secret target changed'
+    assert keys <= {entry['secretKey'] for entry in secret['data']}, target + ': projected Secret keys absent'
+    expected = {key: {'name': key, 'valueFrom': {'secretKeyRef': {'name': 'chaimir-secret', 'key': key}}} for key in keys}
+    fields = server.get('env', [])
+    assert len(fields) == len(expected) and {item['name']: item for item in fields} == expected, target + ': Secret projection drift'
+
 def backup_budget(objects, config_map, overlay):
     config = config_map['data']
     job = next(obj for obj in objects if obj['kind'] == 'CronJob' and obj['metadata']['name'] == 'chaimir-daily-backup')['spec']['jobTemplate']['spec']
@@ -649,10 +667,12 @@ for name in names:
     objects, config_map = render_overlay(root, name)
     check_frontend_runtime_config(objects, config_map, name)
     check_provisioner_config(objects, config_map, name)
+    check_backend_secret_projection(objects, config_map, name)
     check_generated_config_owners(objects, name)
     backup_budget(objects, config_map, name)
 print('PASS frontend Pod input boundary and runtime configuration handoff across four overlays')
 print('PASS RBAC provisioner configuration projection and cluster identity across four overlays')
+print('PASS backend server Secret projection across four overlays')
 check_generated_config_gc()
 with tempfile.TemporaryDirectory(prefix='chaimir-deploy-render-') as directory:
     copy = Path(directory)
