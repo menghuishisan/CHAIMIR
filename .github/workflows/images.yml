@@ -164,7 +164,7 @@ jobs:
           pattern: build-digest-*
           path: image-digest-artifacts
           merge-multiple: true
-      - name: 合并通用镜像 digest 批次
+      - name: 核对通用镜像 digest 批次
         shell: pwsh
         env:
           WAVE_0: ${{ needs.discover.outputs.wave_0 }}
@@ -177,13 +177,12 @@ jobs:
           if ($items.Count -ne $expected.Count -or ($expected | Where-Object { -not $items.ContainsKey($_) })) {
               throw 'digest 批次与构建矩阵不一致，拒绝发布片段'
           }
-          Write-ChaimirDigestLock -Path ./image-digest-batch/common.lock -Items $items
       - id: upload-digests
         name: 上传通用镜像 digest 批次
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: image-digest-common-batch-${{ github.run_attempt }}
-          path: image-digest-batch/common.lock
+          path: image-digest-artifacts/
           if-no-files-found: error
 
   promote-images:

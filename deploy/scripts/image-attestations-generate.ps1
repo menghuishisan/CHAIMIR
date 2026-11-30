@@ -55,8 +55,6 @@ $EvidenceDir = if ([System.IO.Path]::IsPathRooted($EvidenceDir)) {
 } else {
     [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $EvidenceDir))
 }
-New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
-
 # Remove-ArtifactIfPresent 只清理本轮明确命名的旧产物；删除失败必须阻断证明流程。
 function Remove-ArtifactIfPresent {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -71,9 +69,9 @@ if (-not [string]::IsNullOrWhiteSpace($DigestFragmentsDir)) {
     } else {
         [System.IO.Path]::GetFullPath((Join-Path $EvidenceDir $DigestFragmentsDir))
     }
-    New-Item -ItemType Directory -Force -Path $DigestFragmentsDir | Out-Null
-    # 每轮只允许当前证明结果晋升,避免复用同一证据目录时误读上一轮片段。
-    Remove-ArtifactIfPresent -Path (Join-Path $DigestFragmentsDir "verified-images.lock")
+    if (Test-Path -LiteralPath $DigestFragmentsDir) {
+        throw "digest 片段交付目录必须是新路径: $DigestFragmentsDir"
+    }
 }
 
 # Set-EnvValue 原地更新 env 文件中的单个键;缺失时追加到文件尾部。
@@ -206,17 +204,20 @@ $digestItems = Read-ChaimirDigestLock -Path $DigestLock -Required
 if ($digestItems.Count -eq 0) {
     throw "digest lock 中没有可证明镜像: $DigestLock"
 }
+foreach ($image in $Images) {
+    if (-not $digestItems.ContainsKey($image)) {
+        throw "digest lock 缺少已选镜像 ${image}: $DigestLock"
+    }
+}
 $items = @($digestItems.Keys | Sort-Object | Where-Object { $Images.Count -eq 0 -or $_ -in $Images } | ForEach-Object {
     [pscustomobject]@{ Image = $_; Digest = $digestItems[$_] }
 })
-if ($items.Count -eq 0) {
-    throw "-Images 未匹配 digest lock 中的任何镜像: $($Images -join ', ')"
-}
 $catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
 foreach ($item in $items) {
     if (-not $catalog.ContainsKey($item.Image)) { throw "镜像缺少 manifest: $($item.Image)" }
 }
 
+New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
 $cosignDirValue = $config["SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"]
 if ([string]::IsNullOrWhiteSpace($cosignDirValue)) {
     $cosignDirValue = "config/cosign"
@@ -401,17 +402,22 @@ if ($blockedItems.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($DigestFrag
     if ($attestations.Count -ne $items.Count) {
         throw "已选镜像的准入证明数量不完整: expected=$($items.Count), actual=$($attestations.Count)"
     }
-    New-Item -ItemType Directory -Force -Path $DigestFragmentsDir | Out-Null
-    $fragmentPath = Join-Path $DigestFragmentsDir "verified-images.lock"
-    $fragmentLines = @($attestations | Sort-Object image_url | ForEach-Object {
-        $imageUrl = [string]$_.image_url
-        if ($imageUrl -notmatch "^$([regex]::Escape($registry))/([^@]+)@(sha256:[0-9a-f]{64})$") {
-            throw "准入证明包含非 canonical registry 引用: $imageUrl"
+    # 在同一父目录写齐，再无覆盖地交付；晋升入口不会读到半批片段。
+    $target = [IO.DirectoryInfo]::new($DigestFragmentsDir)
+    $staging = Join-Path $target.Parent.FullName ('.digest-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($staging)
+    try {
+        foreach ($item in $items) {
+            Write-ChaimirDigestFragment -Directory $staging -Image $item.Image -Digest $item.Digest | Out-Null
         }
-        "$($Matches[1]) $($Matches[2])"
-    })
-    Write-TextFile -Path $fragmentPath -Lines $fragmentLines
-    $summary += "digest_fragment=$fragmentPath"
+        [IO.Directory]::Move($staging, $target.FullName)
+    } finally {
+        if ([IO.Directory]::Exists($staging)) {
+            foreach ($file in [IO.Directory]::EnumerateFiles($staging)) { [IO.File]::Delete($file) }
+            [IO.Directory]::Delete($staging)
+        }
+    }
+    $summary += "digest_fragments_dir=$($target.FullName)"
 }
 Write-TextFile -Path $summaryPath -Lines $summary
 Write-Output ($summary -join "`n")

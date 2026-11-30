@@ -93,6 +93,169 @@ def image_digest_artifacts():
 
 image_digest_artifacts()
 
+def check_promotion_fragments():
+    sync = root / 'images/sync-image-metadata.ps1'
+    with tempfile.TemporaryDirectory(prefix='chaimir-promotion-') as directory:
+        repo = Path(directory)
+        images = ('service/backend', 'service/frontend')
+        for image in images:
+            manifest = Path('images') / image / 'manifest.yaml'
+            (repo / manifest).parent.mkdir(parents=True)
+            shutil.copyfile(root / manifest, repo / manifest)
+        lock = repo / 'formal.lock'
+        lock.write_bytes(b'')
+        base = repo / 'base.yaml'
+        base.write_text('images:\n' + ''.join(f'  - name: chaimir/{name}\n    newName: registry.example.test/service/{name}\n'
+                                             for name in ('backend', 'frontend')), encoding='utf-8')
+        config = repo / 'config.env'
+        original = ('IMAGE_REGISTRY=registry.example.test\n'
+                    'PLATFORM_IMAGE_ATTESTATIONS_JSON=[]\n'
+                    'SIM_BACKEND_STDIO_ADAPTERS_JSON=[{"image":"registry.example.test/service/backend@sha256:' + '0' * 64 + '"}]\n')
+        config.write_text(original, encoding='utf-8')
+        before = {file: file.read_bytes() for file in (lock, base, config)}
+        fragments = repo / 'fragments'
+        fragments.mkdir()
+        command = ('& $env:SYNC -RepoRoot $PWD.Path -FragmentsPath ./fragments -DigestLockPath ./formal.lock '
+                   '-KustomizePaths ./base.yaml -EnvPaths ./config.env -AttestationEnvPaths ./config.env')
+
+        def promote():
+            return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=repo, capture_output=True,
+                                  env=os.environ | {'SYNC': str(sync)})
+
+        first, second = (f'{name} sha256:{digit * 64}\n'.encode('ascii') for name, digit in zip(images, ('a', 'b')))
+        one, two = (fragments / f'{name}.lock' for name in ('one', 'two'))
+        for invalid, marker in (({one: first + second}, b'one.lock'), ({one: first, two: first}, b'service/backend')):
+            for file, contents in invalid.items():
+                file.write_bytes(contents)
+            result = promote()
+            assert result.returncode != 0 and marker in result.stderr, result
+            assert all(file.read_bytes() == contents for file, contents in before.items()), result
+            for file in invalid:
+                file.unlink()
+
+        one.write_bytes(first)
+        nested = fragments / 'nested'
+        nested.mkdir()
+        (nested / two.name).write_bytes(second)
+        result = promote()
+        assert result.returncode != 0 and b'nested' in result.stderr, result
+        assert all(file.read_bytes() == contents for file, contents in before.items()), result
+        (nested / two.name).unlink()
+        nested.rmdir()
+        two.write_bytes(second)
+        result = promote()
+        assert result.returncode == 0 and lock.read_bytes() == first + second, result
+        assert all(f'sha256:{digit * 64}' in base.read_text(encoding='utf-8') for digit in ('a', 'b'))
+    print('PASS promotion accepts only disjoint single-image fragments before writing metadata')
+
+check_promotion_fragments()
+
+def check_wave_handoff():
+    workflow = yaml.safe_load((root / '.github/workflows/images.yml').read_text(encoding='utf-8'))
+    steps = workflow['jobs']['merge-digest-batch']['steps']
+    download = next(step for step in steps if step.get('uses', '').startswith('actions/download-artifact@'))
+    upload = next(step for step in steps if step.get('id') == 'upload-digests')
+    gate = next(step for step in steps if 'WAVE_0' in step.get('env', {}))
+    assert steps.index(download) < steps.index(gate) < steps.index(upload)
+    assert 'if' not in gate and upload['with']['path'].rstrip('/') == download['with']['path']
+    with tempfile.TemporaryDirectory(prefix='chaimir-digest-wave-') as directory:
+        workspace = Path(directory)
+        module = Path('images/lib/ImageMetadata.psm1')
+        (workspace / module).parent.mkdir(parents=True)
+        shutil.copyfile(root / module, workspace / module)
+        fragments = workspace / download['with']['path']
+        fragments.mkdir()
+        command = "$ErrorActionPreference = 'Stop'\n" + gate['run']
+        env = os.environ | {'WAVE_0': '{"include":[{"logical":"service/backend"}]}',
+                            'WAVE_1': '{"include":[{"logical":"service/frontend"}]}',
+                            'WAVE_2': '{"include":[]}'}
+
+        def run_gate():
+            return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
+                                  capture_output=True, env=env)
+
+        for name, digit in (('backend', 'a'), ('frontend', 'b')):
+            if name == 'frontend':
+                result = run_gate()
+                assert result.returncode != 0, result
+            (fragments / f'service_{name}.lock').write_text(f'service/{name} sha256:{digit * 64}\n', encoding='ascii')
+        before = {file.relative_to(workspace): file.read_bytes() for file in workspace.rglob('*.lock')}
+        result = run_gate()
+        assert result.returncode == 0, result
+        assert before == {file.relative_to(workspace): file.read_bytes() for file in workspace.rglob('*.lock')}
+    print('PASS common image wave checks the matrix and hands off the original fragments')
+
+check_wave_handoff()
+
+def check_local_attestation_handoff():
+    script = root / 'deploy/scripts/image-attestations-generate.ps1'
+    with tempfile.TemporaryDirectory(prefix='chaimir-local-proof-') as directory:
+        repo = Path(directory)
+        for path in ('images/service/backend/manifest.yaml', 'images/service/frontend/manifest.yaml', 'deploy/ci/trivy.env'):
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / path, repo / path)
+        module = Path('images/lib/ImageMetadata.psm1')
+        (repo / module).parent.mkdir()
+        source = (root / module).read_text(encoding='utf-8')
+        # Replace only the external process boundary in the disposable module. No Docker executable is invoked.
+        assert source.count('function Invoke-ChaimirProcess {') == 1
+        stub = r'''
+function Invoke-ChaimirProcess {
+    param($FilePath, $Arguments, $TimeoutSeconds, $WorkingDirectory, $Environment)
+    if ($FilePath -ne 'docker.exe') { throw "Unexpected subprocess: $FilePath" }
+    [IO.File]::AppendAllText($env:TOOL_LOG, ($Arguments -join ' ') + "`n")
+    $failed = ($env:FAIL_VERIFY -eq '1' -and 'verify-attestation' -in $Arguments -and $Arguments[-1] -like '*/service/frontend@*')
+    return @{Code = [int]$failed; Text = ''}
+}
+'''
+        source = source.replace('function Invoke-ChaimirProcess {', 'function Unused-ChaimirProcess {')
+        (repo / module).write_text(source.replace('Export-ModuleMember', stub + '\nExport-ModuleMember', 1), encoding='utf-8')
+        (repo / 'deploy/config/cosign').mkdir(parents=True)
+        for name in ('cosign.key', 'cosign.pub'):
+            (repo / 'deploy/config/cosign' / name).touch()
+        registry = 'registry.example.test'
+        digest = 'sha256:' + 'a' * 64
+        config = repo / 'config.env'
+        config.write_text(f'IMAGE_REGISTRY={registry}\nSUPPLY_CHAIN_REGISTRY={registry}\n'
+                          f'SUPPLY_CHAIN_REGISTRY_ENDPOINT={registry}\nSUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://{registry}\n'
+                          f'SUPPLY_CHAIN_COSIGN_IMAGE={registry}/cosign@{digest}\n'
+                          f'SUPPLY_CHAIN_HELM_IMAGE={registry}/helm@{digest}\n', encoding='ascii')
+        (repo / 'secret.env').write_text('COSIGN_PRIVATE_KEY_PASSWORD=fixture\n', encoding='ascii')
+        candidates = repo / 'candidate.lock'
+        tool_log = repo / 'calls.log'
+        names = ('service/backend', 'service/frontend')
+        expected = {f'{name.replace("/", "_")}.lock': f'{name} {digest}\n'.encode('ascii') for name in names}
+        command = ('& $env:ATTEST -RepoRoot $PWD.Path -ConfigPath ./config.env -SecretPath ./secret.env '
+                   '-DigestLock ./candidate.lock -Images @("service/backend", "service/frontend") '
+                   '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -NoEnvWrite -ToolMaxAttempts 1')
+        delivery = repo / 'proof/delivery/fragments'
+
+        def attest(fail=False):
+            return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=repo, capture_output=True,
+                                  env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log),
+                                                    'FAIL_VERIFY': '1' if fail else '0'})
+
+        candidates.write_bytes(expected['service_backend.lock'])
+        result = attest()
+        assert result.returncode != 0 and b'service/frontend' in result.stderr, result
+        assert not tool_log.exists() and not delivery.exists(), result
+        candidates.write_bytes(b''.join(expected.values()))
+        result = attest(fail=True)
+        assert result.returncode != 0 and tool_log.exists() and not delivery.exists(), (
+            result, (repo / 'proof/image-attestations-blocked.json').read_text(encoding='utf-8'))
+        calls = tool_log.read_text(encoding='ascii')
+        assert calls.count(' verify-attestation ') == 2, calls
+        result = attest()
+        assert result.returncode == 0 and b'digest_fragments_dir=' in result.stdout, result
+        assert expected == {file.name: file.read_bytes() for file in delivery.iterdir()}
+        calls = tool_log.read_bytes()
+        result = attest()
+        assert result.returncode != 0 and tool_log.read_bytes() == calls, result
+        assert expected == {file.name: file.read_bytes() for file in delivery.iterdir()}
+    print('PASS local attestation publishes only a new, complete verified fragment directory')
+
+check_local_attestation_handoff()
+
 def check_overlay_image_lock(copy):
     overlay = copy / 'deploy/overlays/staging'
     verifier = root / 'deploy/scripts/verify-overlay-image-lock.ps1'

@@ -173,7 +173,7 @@ M2 快照能力分为两层:通用 `VolumeSnapshot` CRD/snapshot-controller 与�
 - 只改 `images/service/backend/**`、`images/service/migrate/**` 或 `images/service/cron/**` 时,只更新对应服务。
 - 共享构建基座 digest 变化时,按 Dockerfile 的真实 `FROM` 依赖扩展受影响集合;未受影响镜像继续使用正式锁中的原 digest。
 
-选定集合必须使用 `images/build-images.ps1 -Images @('service/backend', 'service/migrate')` 生成候选锁,再用 `images/pull-images.ps1 -Images @('service/backend', 'service/migrate')` 按候选锁回拉。候选集合必须通过 `deploy/scripts/image-attestations-generate.ps1 -Images @('service/backend', 'service/migrate') -NoEnvWrite -DigestFragmentsDir <证据目录>\\fragments`;脚本只有在选定集合全部验证成功时才写出 `verified-images.lock`。把该片段交给 `images/sync-image-metadata.ps1` 后,才更新正式 `images/image-digests.lock`、`deploy/base` 与资源所属 component 的镜像引用、`deploy/config/chaimir.env` 和存在时的环境 `backend/.env` 准入证明。禁止把候选锁直接复制成正式锁,也禁止用 tag、手工 digest、`kubectl set image` 或临时本地镜像绕过流程。最后仍执行 `make dev-refresh`;该命令只会因 digest 变化滚动更新对应工作负载,未变更服务继续使用原镜像。
+同一组 `-Images`（例如 `@('service/backend', 'service/migrate')`）依次传给构建、回拉和验签。构建 `images/build-images.ps1` 用 `-DigestLockOut <本次候选锁>` 写候选结果；回拉 `images/pull-images.ps1` 和验签 `deploy/scripts/image-attestations-generate.ps1` 都用 `-DigestLock <本次候选锁>`。验签另传 `-NoEnvWrite -DigestFragmentsDir <本次新目录>`（可用绝对路径，相对路径以证据目录为基准）。成功后将输出的 `digest_fragments_dir` 传给 `images/sync-image-metadata.ps1 -FragmentsPath`，更新正式锁、所属 Kustomize 引用和静态准入证明。片段契约和禁用的旁路见[镜像构建规范](../docs/总-镜像与容器设计.md#十二构建规范)。最后仍执行 `make dev-refresh`；只有 digest 变化的工作负载才滚动更新。
 
 ## Harbor 与供应链工具
 

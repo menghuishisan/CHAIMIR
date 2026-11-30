@@ -479,10 +479,16 @@ function Assert-ChaimirImageSelection {
 }
 function Read-ChaimirDigestFragments {
     param([string]$Directory)
-    $files = @(Get-ChildItem -LiteralPath $Directory -Filter '*.lock' -File)
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) {
+        throw "缺少 digest 片段目录: $Directory"
+    }
+    $files = @(Get-ChildItem -LiteralPath $Directory -Force)
     if (-not $files.Count) { throw "digest 目录没有锁片段: $Directory" }
     $items = @{}
     foreach ($file in $files) {
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Name.StartsWith('.') -or $file.Extension -cne '.lock') {
+            throw "digest 目录包含非片段条目: $($file.Name)"
+        }
         $fragment = Read-ChaimirDigestLock -Path $file.FullName -Required
         if ($fragment.Count -ne 1) { throw "每个 digest 片段须且只能声明一个镜像: $($file.Name)" }
         foreach ($image in $fragment.Keys) {
@@ -491,6 +497,16 @@ function Read-ChaimirDigestFragments {
         }
     }
     return $items
+}
+
+function Write-ChaimirDigestFragment {
+    param([string]$Directory, [string]$Image, [string]$Digest)
+    $name = $Image.Replace('/', '_') + '.lock'
+    $path = Join-Path $Directory $name
+    $items = @{}
+    $items[$Image] = $Digest
+    Write-ChaimirDigestLock -Path $path -Items $items
+    return $path
 }
 
 # Read-ChaimirDigestLock 读取并严格校验 logical-image sha256:digest 锁。
@@ -548,4 +564,4 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Read-ChaimirDigestLock, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock

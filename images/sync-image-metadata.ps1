@@ -41,29 +41,6 @@ if ($AttestationEnvPaths.Count -eq 0) {
     ) | Where-Object { Test-Path -LiteralPath $_ }
 }
 
-# Read-VerifiedFragments 读取当前流水线产出的锁片段,同一镜像出现不同 digest 时拒绝晋升。
-function Read-VerifiedFragments {
-    param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) {
-        throw "缺少镜像 digest 片段目录: $Path"
-    }
-    $files = @(Get-ChildItem -LiteralPath $Path -Recurse -File -Filter "*.lock" | Sort-Object FullName)
-    if ($files.Count -eq 0) {
-        throw "镜像 digest 片段目录为空: $Path"
-    }
-    $items = @{}
-    foreach ($file in $files) {
-        $fragment = Read-ChaimirDigestLock -Path $file.FullName -Required
-        foreach ($image in $fragment.Keys) {
-            if ($items.ContainsKey($image) -and $items[$image] -ne $fragment[$image]) {
-                throw "不同流水线为镜像 $image 产出了冲突 digest"
-            }
-            $items[$image] = $fragment[$image]
-        }
-    }
-    return $items
-}
-
 # Write-TextLinesPreservingEncoding 保留目标文件的 UTF-8 BOM、换行符和末尾换行约定。
 function Write-TextLinesPreservingEncoding {
     param(
@@ -325,7 +302,7 @@ function Update-ImageAttestations {
     Write-TextLinesPreservingEncoding -Path $Path -Lines $lines
 }
 
-$fragments = Read-VerifiedFragments -Path $FragmentsPath
+$fragments = Read-ChaimirDigestFragments -Directory $FragmentsPath
 $catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
 $lockFragments = @{}
 foreach ($image in $fragments.Keys) {

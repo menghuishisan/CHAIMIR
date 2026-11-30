@@ -221,8 +221,5 @@ runs:
         DIGEST: ${{ steps.digest.outputs.digest }}
       run: |
         Import-Module ./images/lib/ImageMetadata.psm1
-        $items = @{}
-        $items[$env:LOGICAL] = $env:DIGEST
-        $path = 'image-digest-artifacts/' + $env:LOGICAL.Replace('/', '-') + '.lock'
-        Write-ChaimirDigestLock -Path $path -Items $items
+        $path = Write-ChaimirDigestFragment -Directory 'image-digest-artifacts' -Image $env:LOGICAL -Digest $env:DIGEST
         Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('path=' + $path) -Encoding utf8
