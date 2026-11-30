@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react'
 import { RefreshCw, Save } from 'lucide-react'
 import type { SandboxFileEntry } from '@chaimir/api-client'
 import { mountMonacoEditor, type MountedEditor } from '@chaimir/ide'
@@ -91,16 +91,19 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
     [sandboxId, workspaceApi]
   )
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     activeRef.current = available
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- reads the external directory when access is available
-    if (available) void listDirectory('.')
     return () => {
       activeRef.current = false
       // 切换或失去可操作性后，旧请求不能继续保存或覆盖编辑。
       directoryRequestRef.current += 1
       fileRequestRef.current += 1
     }
+  }, [available, listDirectory])
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- reads the external directory when access is available
+    if (available) void listDirectory('.')
   }, [available, listDirectory])
 
   async function openFile(relativePath: string, discardChanges = false) {

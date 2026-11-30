@@ -55,9 +55,6 @@ function SandboxIdeWorkspaceSession({
   const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set())
   const instanceRequestRef = useRef(0)
   const filesRef = useRef<SandboxWorkspaceHandle>(null)
-  useImperativeHandle(ref, () => ({
-    save: (archive) => filesRef.current?.save(archive) ?? Promise.resolve(true),
-  }), [])
 
   const loadInstance = useCallback(async () => {
     const request = ++instanceRequestRef.current
@@ -82,6 +79,10 @@ function SandboxIdeWorkspaceSession({
 
   const availability = sandboxAvailability(instance, loadError !== undefined)
   const ready = availability === 'ready'
+  useImperativeHandle(ref, () => ({
+    save: (archive) => filesRef.current?.save(archive) ?? Promise.resolve(true),
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- availability changes retire pending saves even when the sandbox ID stays the same
+  }), [availability])
   useLayoutEffect(() => {
     onAvailabilityChange?.(sandboxId, availability)
   }, [onAvailabilityChange, sandboxId, availability])
