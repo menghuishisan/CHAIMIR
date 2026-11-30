@@ -41,23 +41,30 @@ if ($AttestationEnvPaths.Count -eq 0) {
     ) | Where-Object { Test-Path -LiteralPath $_ }
 }
 
-# Write-TextLinesPreservingEncoding 保留目标文件的 UTF-8 BOM、换行符和末尾换行约定。
-function Write-TextLinesPreservingEncoding {
-    param(
-        [string]$Path,
-        [System.Collections.Generic.List[string]]$Lines
-    )
+function Read-PromotionDocument {
+    param([string]$Path)
     $bytes = [System.IO.File]::ReadAllBytes($Path)
     $hasUTF8BOM = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
     $offset = if ($hasUTF8BOM) { 3 } else { 0 }
-    $text = [System.Text.Encoding]::UTF8.GetString($bytes, $offset, $bytes.Length - $offset)
+    $encoding = [System.Text.UTF8Encoding]::new($hasUTF8BOM, $true)
+    $text = $encoding.GetString($bytes, $offset, $bytes.Length - $offset)
     $newline = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
-    $hasTrailingNewline = $text.EndsWith("`n")
-    $contents = [string]::Join($newline, $Lines)
-    if ($hasTrailingNewline) {
-        $contents += $newline
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $reader = [System.IO.StringReader]::new($text)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            $lines.Add($line)
+        }
+    } finally {
+        $reader.Dispose()
     }
-    [System.IO.File]::WriteAllText($Path, $contents, [System.Text.UTF8Encoding]::new($hasUTF8BOM))
+    return [pscustomobject]@{
+        Path = $Path
+        Encoding = $encoding
+        Newline = $newline
+        HasTrailingNewline = $text.EndsWith("`n")
+        Lines = $lines
+    }
 }
 
 # Get-KustomizeLogicalImage 将部署占位名映射到镜像治理目录的逻辑名。
@@ -76,13 +83,10 @@ function Get-KustomizeLogicalImage {
 # Update-KustomizeDigests 更新资源所属 Kustomize 层的 images 条目,overlay 不复制 digest。
 function Update-KustomizeDigests {
     param(
-        [string]$Path,
+        $Document,
         [hashtable]$Digests
     )
-    if (-not (Test-Path -LiteralPath $Path)) {
-        throw "缺少 Kustomize 文件: $Path"
-    }
-    $source = @(Get-Content -LiteralPath $Path)
+    $source = $Document.Lines
     $output = [System.Collections.Generic.List[string]]::new()
     $index = 0
     while ($index -lt $source.Count) {
@@ -128,7 +132,7 @@ function Update-KustomizeDigests {
                 $block.Insert($newNameIndex + 1, $digestLine)
             }
             else {
-                throw "$Path 中镜像 $logical 缺少 newName"
+                throw "$($Document.Path) 中镜像 $logical 缺少 newName"
             }
         }
 
@@ -137,23 +141,18 @@ function Update-KustomizeDigests {
         }
         $index = $end
     }
-    Write-TextLinesPreservingEncoding -Path $Path -Lines $output
+    $Document.Lines = $output
 }
 
 # Update-SimAdapterDigests 解析 env 中的 JSON 能力目录并替换已晋升镜像的 digest。
 function Update-SimAdapterDigests {
     param(
-        [string]$Path,
+        $Document,
         [string]$Key,
         [hashtable]$Digests
     )
-    if (-not (Test-Path -LiteralPath $Path)) {
-        throw "缺少配置文件: $Path"
-    }
-    $lines = [System.Collections.Generic.List[string]]::new()
-    foreach ($line in Get-Content -LiteralPath $Path) {
-        $lines.Add($line)
-    }
+    $path = $Document.Path
+    $lines = $Document.Lines
     $matched = $false
     for ($index = 0; $index -lt $lines.Count; $index++) {
         if ($lines[$index] -notmatch "^$([regex]::Escape($Key))=(.*)$") {
@@ -196,25 +195,19 @@ function Update-SimAdapterDigests {
     if (-not $matched) {
         throw "$Path 缺少 $Key"
     }
-    Write-TextLinesPreservingEncoding -Path $Path -Lines $lines
 }
 
 # Update-ImageAttestations 只用已验证片段更新证明,并清除已离开权威锁的旧项。
 function Update-ImageAttestations {
     param(
-        [string]$Path,
+        $Document,
         [string]$Key,
         [string]$RegistryKey,
         [hashtable]$Digests,
         [hashtable]$VerifiedDigests
     )
-    if (-not (Test-Path -LiteralPath $Path)) {
-        throw "缺少配置文件: $Path"
-    }
-    $lines = [System.Collections.Generic.List[string]]::new()
-    foreach ($line in Get-Content -LiteralPath $Path) {
-        $lines.Add($line)
-    }
+    $path = $Document.Path
+    $lines = $Document.Lines
     $keyIndex = -1
     $registry = ""
     for ($index = 0; $index -lt $lines.Count; $index++) {
@@ -299,7 +292,6 @@ function Update-ImageAttestations {
     # 显式转换为数组再序列化，确保单项和多项结果都保持 JSON 数组。
     $json = ConvertTo-Json -InputObject ([array]$attestations) -Compress -Depth 8
     $lines[$keyIndex] = "$Key=$json"
-    Write-TextLinesPreservingEncoding -Path $Path -Lines $lines
 }
 
 $fragments = Read-ChaimirDigestFragments -Directory $FragmentsPath
@@ -338,15 +330,41 @@ foreach ($image in $merged.Keys) {
     }
 }
 
-Write-ChaimirDigestLock -Path $DigestLockPath -Items $merged
+$pathComparer = if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
+    [System.StringComparer]::OrdinalIgnoreCase
+} else {
+    [System.StringComparer]::Ordinal
+}
+$documents = [System.Collections.Generic.Dictionary[string, object]]::new($pathComparer)
+$lockPath = (Resolve-Path -LiteralPath $DigestLockPath).ProviderPath
+$KustomizePaths = @(foreach ($path in $KustomizePaths) { (Resolve-Path -LiteralPath $path).ProviderPath })
+$EnvPaths = @(foreach ($path in $EnvPaths) { (Resolve-Path -LiteralPath $path).ProviderPath })
+$AttestationEnvPaths = @(foreach ($path in $AttestationEnvPaths) { (Resolve-Path -LiteralPath $path).ProviderPath })
+foreach ($path in ($KustomizePaths + $EnvPaths + $AttestationEnvPaths)) {
+    if ($pathComparer.Equals($path, $lockPath)) {
+        throw "投影目标不能与正式摘要锁相同: $path"
+    }
+    if (-not $documents.ContainsKey($path)) {
+        $documents.Add($path, (Read-PromotionDocument -Path $path))
+    }
+}
 foreach ($kustomizePath in $KustomizePaths) {
-    Update-KustomizeDigests -Path $kustomizePath -Digests $merged
+    Update-KustomizeDigests -Document $documents[$kustomizePath] -Digests $merged
 }
 foreach ($envPath in $EnvPaths) {
-    Update-SimAdapterDigests -Path $envPath -Key $SimAdapterEnvKey -Digests $merged
+    Update-SimAdapterDigests -Document $documents[$envPath] -Key $SimAdapterEnvKey -Digests $merged
 }
 foreach ($envPath in $AttestationEnvPaths) {
-    Update-ImageAttestations -Path $envPath -Key $AttestationEnvKey -RegistryKey $RegistryEnvKey -Digests $merged -VerifiedDigests $fragments
+    Update-ImageAttestations -Document $documents[$envPath] -Key $AttestationEnvKey -RegistryKey $RegistryEnvKey -Digests $merged -VerifiedDigests $fragments
+}
+
+Write-ChaimirDigestLock -Path $lockPath -Items $merged
+foreach ($document in $documents.Values) {
+    $contents = [string]::Join($document.Newline, $document.Lines)
+    if ($document.HasTrailingNewline) {
+        $contents += $document.Newline
+    }
+    [System.IO.File]::WriteAllText($document.Path, $contents, $document.Encoding)
 }
 
 Write-Host "Promoted $($fragments.Count) verified image digests; authoritative lock contains $($merged.Count) entries."

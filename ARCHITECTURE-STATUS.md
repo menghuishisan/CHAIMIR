@@ -1050,3 +1050,9 @@
 - 基线 `46dd3dab`：`make -n OS=Linux image-attestations-generate` 仍输出 Windows `powershell`；验签 Compose 直接选 `docker.exe`，绕过已经负责宿主可执行文件选择的 `Invoke-ChaimirDocker`。
 - 私有化 Make 目标复用现有宿主 PowerShell 选择，仓库根目录由脚本位置解析，不再从 Bash `pwd` 传给 PowerShell。候选与私有化共用的 Compose 调用迁至现有有界 Docker 入口，保留 Compose 参数、单次预算、重试、工作目录和作用域环境；反查构建、拉取及 Windows Desktop 专用脚本，未改变原有各自调用契约。未另跑独立代理复审。
 - PASS（2026-12-01）：完整引导元数据回归的 Windows/Linux Make dry-run、Windows 受控 Compose 命令及工作目录/预算/扫描锁/密钥透传、原生进程与既有构建回拉回归；PowerShell AST、Bash 语法、11 项工程审计和 Git 差异检查通过。NOT_RUN：Linux PowerShell 原生进程、真实 Docker/Harbor/镜像、托管 CI、真实依赖组合及浏览器。
+
+## 镜像摘要晋升写入边界
+
+- 基线 `af562c50`：有效的新片段遇到缺失的准入证明键时，晋升失败前已改动正式锁、Kustomize 和共享 env。现有引导回归在旧实现上复现三个文件的字节变化。
+- 本地文档入口与 CI 保留同一晋升器。先计算全部投影；同一文件的相对和绝对路径共用文档，仿真与证明变换叠加后才统一写入。删除各投影直接读写磁盘的路径，正式锁仍由共享摘要写入器负责。从真实调用方、拒绝分支和写入点重读差异；未另跑独立代理复审。写入阶段 I/O 失败不是跨文件事务。
+- PASS（2026-12-01）：完整引导元数据回归，包括缺键、重复键、非法 JSON 和非法证明拒绝时字节不变、两项投影共存、UTF-8、BOM、CRLF 及无末尾换行保留；PowerShell AST、Bash 语法、11 项工程审计、Git 差异检查通过。NOT_RUN：托管 CI、真实 Docker、Harbor、数据库、部署和浏览器；未改真实锁或配置。
