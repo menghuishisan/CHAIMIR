@@ -7,7 +7,6 @@ param(
     [string]$DockerConfig = $env:DOCKER_CONFIG,
     [string]$DigestLock = "",
     [string[]]$Images = @(),
-    [switch]$PrintBuildArgs,
     [int]$MaxAttempts = 3,
     [int]$RetryDelaySeconds = 5,
     [int]$PullTimeoutSeconds = 120
@@ -16,7 +15,6 @@ param(
 $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "lib\ImageMetadata.psm1") -Force
 Assert-ChaimirImageSelection -Images $Images
-
 
 if ([string]::IsNullOrWhiteSpace($Registry)) {
     $Registry = $env:SUPPLY_CHAIN_REGISTRY
@@ -39,13 +37,6 @@ if ($RetryDelaySeconds -lt 0) {
 if ($PullTimeoutSeconds -lt 1) {
     throw "PullTimeoutSeconds 必须大于等于 1"
 }
-if ($PrintBuildArgs -and $Scope -eq "upstream-pinned") {
-    throw "PrintBuildArgs 只能与 Scope=all 或 Scope=built 一起使用"
-}
-
-
-
-
 # Read-Components 解析 manifest upstream.components 列表,供多组件上游按 digest 拉取。
 function Read-Components {
     param([string[]]$Upstream)
@@ -77,34 +68,19 @@ function Read-Components {
     return $components
 }
 
-# Get-BuildArgRef 从正式锁生成内部基础镜像的不可变构建参数。
-function Get-BuildArgRef {
-    param(
-        [hashtable]$DigestLockItems,
-        [string]$ImageName,
-        [string]$ArgName
-    )
-    $digest = $DigestLockItems[$ImageName]
-    if ([string]::IsNullOrWhiteSpace($digest)) {
-        throw "无法生成 $ArgName, digest 锁缺少 $ImageName"
-    }
-    return "$ArgName=$Registry/$ImageName@$digest"
-}
-
 # Add-ImageRef 将去重后的镜像引用加入待处理集合。
 function Add-ImageRef {
     param(
         [System.Collections.Generic.List[object]]$Items,
         [hashtable]$Seen,
         [string]$Ref,
-        [string]$Kind,
         [string]$Manifest
     )
     if ($Seen.ContainsKey($Ref)) {
         return
     }
     $Seen[$Ref] = $true
-    $Items.Add([pscustomobject]@{ Ref = $Ref; Kind = $Kind; Manifest = $Manifest })
+    $Items.Add([pscustomobject]@{ Ref = $Ref; Manifest = $Manifest })
 }
 
 # Add-UpstreamRefs 收集单一或多组件上游的不可变镜像引用并记录缺失项。
@@ -134,7 +110,7 @@ function Add-UpstreamRefs {
             if ([string]::IsNullOrWhiteSpace($componentRegistry)) {
                 $componentRegistry = "docker.io"
             }
-            Add-ImageRef -Items $Items -Seen $Seen -Ref "$componentRegistry/$($component.image)@$($component.digest)" -Kind "upstream-pinned" -Manifest $ManifestPath
+            Add-ImageRef -Items $Items -Seen $Seen -Ref "$componentRegistry/$($component.image)@$($component.digest)" -Manifest $ManifestPath
         }
         return
     }
@@ -143,7 +119,7 @@ function Add-UpstreamRefs {
         $Missing.Add(("{0}: upstream registry/image/digest 缺失" -f $ManifestPath))
         return
     }
-    Add-ImageRef -Items $Items -Seen $Seen -Ref "$registry/$image@$digest" -Kind "upstream-pinned" -Manifest $ManifestPath
+    Add-ImageRef -Items $Items -Seen $Seen -Ref "$registry/$image@$digest" -Manifest $ManifestPath
 }
 
 # Add-BuiltRef 将平台构建镜像按正式 digest lock 加入待处理集合。
@@ -161,33 +137,7 @@ function Add-BuiltRef {
         $Missing.Add(("{0}: 缺少构建产物 digest,请在 image-digests.lock 中声明 {1} 的不可变 digest" -f $ManifestPath, $ImageName))
         return
     }
-    Add-ImageRef -Items $Items -Seen $Seen -Ref "$Registry/$ImageName@$digest" -Kind "built" -Manifest $ManifestPath
-}
-
-# Invoke-CheckedDocker 执行 Docker 命令并在失败时保留完整输出和退出码。
-function Invoke-CheckedDocker {
-    param(
-        [string[]]$Arguments,
-        [string]$Context
-    )
-    $previousErrorActionPreference = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $output = Invoke-DockerCli -Arguments $Arguments 2>&1
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previousErrorActionPreference
-    }
-    if ($exitCode -ne 0) {
-        foreach ($line in $output) {
-            Write-Warning $line
-        }
-        throw "$Context 失败, exit=$exitCode"
-    }
-    foreach ($line in $output) {
-        Write-Host $line
-    }
-    return ,$output
+    Add-ImageRef -Items $Items -Seen $Seen -Ref "$Registry/$ImageName@$digest" -Manifest $ManifestPath
 }
 
 # Invoke-DockerCli 统一注入可选 Docker 凭据目录后调用 Docker CLI。
@@ -352,38 +302,34 @@ function Test-LocalImageRef {
 
 $rootPath = (Resolve-Path -LiteralPath $Root).Path
 $catalog = Get-ChaimirImageCatalog -ImagesRoot $rootPath
-$digestLockItems = Read-ChaimirDigestLock -Path $DigestLock
-if ($PrintBuildArgs) {
-    Write-Output (Get-BuildArgRef -DigestLockItems $digestLockItems -ImageName "base/go-builder" -ArgName "GO_BUILDER_IMAGE")
-    Write-Output (Get-BuildArgRef -DigestLockItems $digestLockItems -ImageName "base/judge-min" -ArgName "JUDGE_MIN_IMAGE")
-    exit 0
+$selected = @($catalog.Values | Where-Object {
+    $entryScope = if ($_.SourceType -eq 'upstream-pinned') { 'upstream-pinned' } else { 'built' }
+    $_.Deployable -and ($Images.Count -eq 0 -or $_.Image -cin $Images) -and
+        ($Scope -eq 'all' -or $Scope -eq $entryScope)
+} | Sort-Object Manifest)
+$selectedNames = $selected.Image
+foreach ($image in $Images) {
+    if ($image -cnotin $selectedNames) {
+        if (-not $catalog.ContainsKey($image) -or $catalog[$image].Image -cne $image) {
+            throw "所选镜像未登记: $image"
+        }
+        if (-not $catalog[$image].Deployable) {
+            throw "所选镜像不可部署: $image ($($catalog[$image].BlockReason))"
+        }
+        throw "所选镜像不属于 ${Scope} 范围: $image"
+    }
 }
+
+$digestLockItems = Read-ChaimirDigestLock -Path $DigestLock
 $items = New-Object System.Collections.Generic.List[object]
 $seen = @{}
 $missing = New-Object System.Collections.Generic.List[string]
 
-foreach ($entry in ($catalog.Values | Sort-Object Manifest)) {
-    if (-not $entry.Deployable) {
-        Write-Host "Skipping non-deployable image manifest: $($entry.Manifest) ($($entry.BlockReason))"
-        continue
-    }
-    if ($Images.Count -gt 0 -and $entry.Image -notin $Images) {
-        continue
-    }
-    switch ($entry.SourceType) {
-        "upstream-pinned" {
-            if ($Scope -in @("all", "upstream-pinned")) {
-                Add-UpstreamRefs -ManifestPath $entry.Manifest -Items $items -Seen $seen -Missing $missing
-            }
-        }
-        { $_ -in @("platform-built", "thin-wrapper", "build-base") } {
-            if ($Scope -in @("all", "built")) {
-                Add-BuiltRef -ImageName $entry.Image -ManifestPath $entry.Manifest -DigestLockItems $digestLockItems -Items $items -Seen $seen -Missing $missing
-            }
-        }
-        default {
-            $missing.Add("$($entry.Manifest): source.type 非法或缺失")
-        }
+foreach ($entry in $selected) {
+    if ($entry.SourceType -eq 'upstream-pinned') {
+        Add-UpstreamRefs -ManifestPath $entry.Manifest -Items $items -Seen $seen -Missing $missing
+    } else {
+        Add-BuiltRef -ImageName $entry.Image -ManifestPath $entry.Manifest -DigestLockItems $digestLockItems -Items $items -Seen $seen -Missing $missing
     }
 }
 
@@ -392,7 +338,9 @@ if ($missing.Count -gt 0) {
     exit 1
 }
 
-$script:LocalImageRefs = Get-LocalImageRefSet
+if ($items.Count -gt 0) {
+    $script:LocalImageRefs = Get-LocalImageRefSet
+}
 $failures = New-Object System.Collections.Generic.List[string]
 $existingCount = 0
 $pulledCount = 0

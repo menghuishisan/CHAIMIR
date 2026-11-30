@@ -396,7 +396,7 @@
 - `images/lib/ImageMetadata.psm1` 已经拥有镜像 manifest 的逻辑名、来源类型和供应链部署准入解析。`images/pull-images.ps1` 原先再次实现 `deployable` 判断，并重新读取顶层 `image` 与 `source.type`，造成拉取入口与构建、校验、晋升入口维护平行规则。
 - 本批将拉取入口切换为 `Get-ChaimirImageCatalog`，按 catalog 的 `Manifest` 排序保持确定性处理顺序。`Add-BuiltRef` 直接消费 catalog 的逻辑名，仍由拉取脚本自己维护 upstream 单组件和多组件 digest 引用收集，因为那是拉取闭包的专有行为。
 - 删除 `Test-DeployableManifest` 及拉取脚本对顶层镜像字段和来源类型的重复解析。未新增兼容入口，未改变非部署镜像跳过、选择过滤、digest 锁缺失报告和 upstream 组件 digest 校验语义。
-- PASS：`images/pull-images.ps1 -PrintBuildArgs -Registry registry.test -DigestLock images/image-digests.lock` 通过；`images/validate-image-metadata.ps1 -SkipPlatformAttestations -AllowUnpromoted` 通过，校验 78 个 manifest；全库 `node scripts/audit/index.mjs` 通过；`git diff --check` 通过。未执行真实镜像拉取、Docker、Registry、Job/Pod 或浏览器组合，本批不改变运行验收结论。
+- PASS：当时的构建参数输出检查通过（该旁路已退役）；`images/validate-image-metadata.ps1 -SkipPlatformAttestations -AllowUnpromoted` 通过，校验 78 个 manifest；全库 `node scripts/audit/index.mjs` 和 `git diff --check` 通过。未执行真实镜像拉取、Docker、Registry、Job/Pod 或浏览器组合，本批不改变运行验收结论。
 ## 部署脚本环境文件转发清理
 
 - `prepare-harbor-chart.ps1` 与 `image-attestations-generate.ps1` 的 `Read-EnvFile` 只转发到 `Read-ChaimirEnvFile`，且两个脚本的真实调用方已经直接使用共享解析器。带必填值语义的 Chainlink 专用读取器仍保留，不与普通解析器合并。
@@ -1015,3 +1015,8 @@
 - 基线 `50f71a95`：只有 staging 和 prod-saas 的工作流单独验锁，本地验收及学校发布不经过该检查；逐行扫描无法可靠识别容器列表。晋升若使用正式发布的占位限制，未参与本批的镜像会阻断合法增量晋升。
 - 正式发布直接检查 `release.sh` 已分类、即将提交的同一资源集，覆盖四类工作负载和普通、初始化、临时容器；未登记、不可部署、缺锁或与锁不符均在写集群前拒绝。删除两次独立渲染和文本镜像扫描；晋升共用检查器，仅对已登记且可部署、尚未入锁的构建镜像允许明确的占位。反向核对 Make、学校、两个托管发布入口与唯一晋升入口，签名准入和部署触发未改。未另跑独立代理复审。
 - PASS（2026-12-01）：四套真实静态渲染、大小写变体、三类容器、锁中有摘要但目录未登记、占位与摘要不一致、整套发布替身回归（含拒绝时零集群写入）、11 项工程审查和 Git 差异检查。`actionlint` 对既存 `concurrency.queue` 不识别，该行未改。NOT_RUN：托管晋升与发布、真实 Kubernetes、Docker、空库、组合和浏览器。
+
+## 镜像回拉的显式选择
+
+- 基线 `eac07245`：拼写错误和超出范围的显式选择均报成功且实际准备零项。回拉现按唯一 manifest catalog 校验整组选择，构建镜像读锁，上游固定镜像仍读 manifest；在任何 Docker 操作前拒绝无效选择和缺摘要。空的隐式范围不读取 Docker。核对显示构建参数输出没有现行消费者，删去该旁路及未使用的执行包装，构建参数仍归共享解析器。未另跑独立代理复审。
+- PASS（2026-12-01）：完整引导元数据回归；未知、不可部署、范围不符、非规范大小写、缺摘要、部分有效选择均在 Docker 前拒绝，空范围不调用 Docker，构建镜像和固定上游的替身命令均精确使用摘要。PowerShell AST、Bash 语法、11 项工程审查和 Git 差异检查通过。NOT_RUN：真实拉取、Harbor、Docker、镜像运行及组合。

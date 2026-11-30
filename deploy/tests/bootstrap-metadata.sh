@@ -454,6 +454,75 @@ function curl.exe {
 
 check_candidate_build_delivery()
 
+def check_pull_selection():
+    with tempfile.TemporaryDirectory(prefix='chaimir-pull-selection-') as directory:
+        fixture = Path(directory)
+        script = fixture / 'pull-images.ps1'
+        shutil.copytree(root / 'images/lib', fixture / 'lib')
+        source = (root / 'images/pull-images.ps1').read_text(encoding='utf-8')
+        # Intercept both command execution forms; this test never uses native Docker.
+        assert source.count('function Invoke-DockerPullCli {') == 1
+        source = source.replace('function Invoke-DockerPullCli {', 'function Unused-DockerPullCli {')
+        prefix = r'''
+function docker {
+    [IO.File]::AppendAllText($env:PULL_LOG, ($args -join ' ') + "`n")
+    if (($args -join ' ') -notlike 'image ls --digests *') { throw 'Unexpected Docker operation' }
+    $global:LASTEXITCODE = 0
+}
+function Invoke-DockerPullCli {
+    param([string[]]$Arguments, [int]$TimeoutSeconds)
+    [IO.File]::AppendAllText($env:PULL_LOG, ($Arguments -join ' ') + "`n")
+    return @{ExitCode = 0; Output = ''}
+}
+'''
+        script.write_text(source, encoding='utf-8')
+        for name, block in [('service/backend', ''), ('service/frontend', ''),
+                            ('infra/blocked', '  block_reason: controlled fixture\n')]:
+            manifest = fixture / name / 'manifest.yaml'
+            manifest.parent.mkdir(parents=True)
+            deployable = 'false' if block else 'true'
+            manifest.write_text(f'image: {name}\nsource:\n  type: platform-built\nsupply_chain:\n'
+                                f'  deployable: {deployable}\n{block}', encoding='ascii')
+        digest = 'sha256:' + 'a' * 64
+        (fixture / 'candidate.lock').write_text(f'service/backend {digest}\n', encoding='ascii')
+        log = fixture / 'docker.log'
+
+        def pull(scope, *names):
+            selection = '-Images @(' + ','.join(map(json.dumps, names)) + ')' if names else ''
+            command = prefix + ('& ./pull-images.ps1 -Registry registry.example.test -DockerConfig "" '
+                                f'-Scope {scope} -DigestLock ./candidate.lock {selection}')
+            return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=fixture,
+                                  env=os.environ | {'PULL_LOG': str(log)}, capture_output=True)
+
+        for scope, rejected in [('built', 'infra/typo'), ('upstream-pinned', 'service/backend'),
+                                ('all', 'infra/blocked'), ('all', 'Service/Backend'),
+                                ('all', 'service/frontend')]:
+            result = pull(scope, rejected)
+            assert result.returncode != 0 and rejected.encode('ascii') in result.stderr and not log.exists(), result
+        result = pull('built', 'service/backend', 'infra/typo')
+        assert result.returncode != 0 and b'infra/typo' in result.stderr and not log.exists(), result
+        result = pull('upstream-pinned')
+        assert result.returncode == 0 and b'Prepared 0 image references' in result.stdout and not log.exists(), result
+        result = pull('built', 'service/backend')
+        assert result.returncode == 0 and b'pulled=1' in result.stdout, result
+        listed, pulled = log.read_text(encoding='ascii').splitlines()
+        assert listed.startswith('image ls --digests ') and pulled == f'pull registry.example.test/service/backend@{digest}'
+        log.unlink()
+        manifest = fixture / 'infra/upstream/manifest.yaml'
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('image: infra/upstream\nsource:\n  type: upstream-pinned\n'
+                            'supply_chain:\n  deployable: true\nupstream:\n'
+                            f'  registry: upstream.example.test\n  image: testing/image\n  digest: {digest}\n', encoding='ascii')
+        result = pull('built', 'infra/upstream')
+        assert result.returncode != 0 and b'infra/upstream' in result.stderr and not log.exists(), result
+        result = pull('upstream-pinned', 'infra/upstream')
+        assert result.returncode == 0 and b'pulled=1' in result.stdout, result
+        listed, pulled = log.read_text(encoding='ascii').splitlines()
+        assert listed.startswith('image ls --digests ') and pulled == f'pull upstream.example.test/testing/image@{digest}'
+    print('PASS explicit pull selection fails before Docker and valid selections use the candidate digest')
+
+check_pull_selection()
+
 def check_overlay_image_lock(copy):
     overlay = copy / 'deploy/overlays/staging'
     verifier = root / 'deploy/scripts/verify-overlay-image-lock.ps1'
