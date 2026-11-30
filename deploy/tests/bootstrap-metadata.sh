@@ -1129,6 +1129,107 @@ def check_overlay_image_lock(copy):
         assert result.returncode != 0 and b'image-digests.lock' in result.stderr, result
     print('PASS structured overlay image checks reject drift and distinguish projection from release')
 
+with tempfile.TemporaryDirectory(prefix='cilium-tls-') as directory:
+    fixture = Path(directory)
+    harness = fixture / 'test.ps1'
+    harness.write_text(r'''
+param([string]$Repository)
+$ErrorActionPreference = 'Stop'
+$sourceRoot = Join-Path $Repository 'deploy/scripts'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $sourceRoot 'cilium-cluster.ps1'), [ref]$null, [ref]$null)
+foreach ($name in 'Read-CiliumTlsBinding', 'Ensure-CanonicalTls', 'Sync-CanonicalTlsSecret') {
+    $definition = $ast.Find({ param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $false)
+    . ([scriptblock]::Create($definition.Extent.Text.Replace('$PSScriptRoot', '$sourceRoot')))
+}
+$edgeManifest = Get-Content -Encoding UTF8 -LiteralPath (Join-Path $Repository 'deploy/clusters/cilium-kind/external-edge-gateway.yaml')
+$render = & kubectl kustomize (Join-Path $Repository 'deploy/overlays/acceptance')
+if ($LASTEXITCODE -ne 0) { throw 'Acceptance overlay did not render' }
+$edge = Read-CiliumTlsBinding -Manifest $edgeManifest
+$runtime = Read-CiliumTlsBinding -Manifest $render
+if ($edge.namespace -cne 'chaimir-edge' -or $edge.secret -cne 'chaimir-edge-tls' -or
+    $runtime.namespace -cne 'chaimir-system' -or $runtime.secret -cne 'chaimir-tls' -or
+    ($edge.hosts -join ',') -cne 'tools.chaimir.io,www.chaimir.io' -or
+    ($runtime.hosts -join ',') -cne 'tools.chaimir.io,www.chaimir.io') { throw 'Unexpected Ingress binding' }
+
+$rejected = $false
+try {
+    Read-CiliumTlsBinding -Manifest ($edgeManifest -creplace '^( +)- www\.chaimir\.io$', '$1- wrong.invalid') | Out-Null
+} catch {
+    $rejected = $true
+}
+if (-not $rejected) { throw 'Accepted an Ingress rule not covered by TLS' }
+
+$registryCAPath = Join-Path $PSScriptRoot 'staged/tls.crt'
+$registryHost = 'registry-test.invalid'
+$digest = 'sha256:' + ('a' * 64)
+function Get-LockedDigest([string]$LogicalImage) {
+    if ($LogicalImage -cne 'base/chain-tools') { throw 'Unexpected logical image' }
+    $digest
+}
+function Invoke-Native([string]$FilePath, [string[]]$Arguments) {
+    if ($FilePath -cne 'docker') { throw 'Unexpected native process' }
+    $Arguments
+}
+$actual = Ensure-CanonicalTls -Hosts @($registryHost, $edge.hosts[0], $runtime.hosts[1])
+$expected = @(
+    'run', '--rm', '--pull', 'never', '--network', 'none', '--entrypoint', 'bash',
+    '--mount', "type=bind,source=$(Split-Path -Parent $registryCAPath),target=/out",
+    '--mount', "type=bind,source=$sourceRoot,target=/scripts,readonly",
+    "$registryHost/base/chain-tools@$digest", '/scripts/ensure-local-tls-certificate.sh', '/out',
+    'registry-test.invalid', 'tools.chaimir.io', 'www.chaimir.io'
+)
+if (($actual -join "`n") -cne ($expected -join "`n")) { throw 'Local TLS generation boundary drift' }
+
+$registryKeyPath = Join-Path $PSScriptRoot 'staged/tls.key'
+$tmpRoot = Join-Path $PSScriptRoot 'must-not-exist'
+$script:writes = @()
+$script:failRender = $false
+function kubectl {
+    if ($args[0] -cne '--context' -or $args[1] -cne 'target-only' -or $args[2] -cne '--request-timeout=30s') {
+        throw 'Unexpected context or request budget'
+    }
+    $global:LASTEXITCODE = 0
+    switch -CaseSensitive ($args[3]) {
+        'create' {
+            if (($args[4..8] -join ' ') -cne 'namespace chaimir-edge --dry-run=client -o yaml') { throw 'Unexpected namespace' }
+            'Namespace: chaimir-edge'
+        }
+        '-n' {
+            if (($args[4..7] -join ' ') -cne 'chaimir-edge create secret tls' -or $args[8] -cne 'chaimir-edge-tls' -or
+                $args[9] -cne "--cert=$registryCAPath" -or $args[10] -cne "--key=$registryKeyPath" -or
+                ($args[11..13] -join ' ') -cne '--dry-run=client -o yaml') { throw 'Unexpected Secret input' }
+            if ($script:failRender) { $global:LASTEXITCODE = 1 }
+            'Secret: fixture-key-data'
+        }
+        'apply' {
+            if (($args[4..5] -join ' ') -cne '-f -') { throw 'Expected apply over stdin' }
+            $script:writes += @($input) -join "`n"
+        }
+        default { throw 'Unexpected kubectl operation' }
+    }
+}
+Sync-CanonicalTlsSecret -Context 'target-only' -Namespace $edge.namespace -Name $edge.secret -CreateNamespace
+if (($script:writes -join '|') -cne 'Namespace: chaimir-edge|Secret: fixture-key-data' -or (Test-Path -LiteralPath $tmpRoot)) {
+    throw 'TLS Secret was not sent directly to the fixed target'
+}
+$script:writes = @()
+$script:failRender = $true
+$rejected = $false
+try {
+    Sync-CanonicalTlsSecret -Context 'target-only' -Namespace $edge.namespace -Name $edge.secret
+} catch {
+    $rejected = $true
+}
+if (-not $rejected -or $script:writes.Count -ne 0) { throw 'Applied partial output after failed Secret render' }
+''', encoding='utf-8')
+    result = subprocess.run([powershell, '-NoProfile', '-File', str(harness), str(root)], capture_output=True,
+                            env={**os.environ, 'KUBECONFIG': str(fixture / 'no-kubeconfig')})
+    assert result.returncode == 0, result
+    print('PASS Cilium TLS resolves real bindings, uses the locked offline generator and syncs without secret files')
+
 names = ('acceptance', 'staging', 'prod-saas', 'prod-school')
 def render_overlay(base, overlay):
     result = subprocess.run(['kubectl', 'kustomize', str(base / 'deploy/overlays' / overlay)], capture_output=True, check=True)

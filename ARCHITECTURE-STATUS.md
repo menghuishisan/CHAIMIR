@@ -41,6 +41,7 @@
 | Kustomize Job → `cmd/migrate migrate-and-seed` → 嵌入初始 SQL、角色授权和种子；验收种子由独立 Job 调度 | SQL 持有表/RLS 和锁定成绩写入守卫；Go 命令持有授权编排和验收夹具；沙箱规则持有探针校验与缺省规则 | 已淘汰角色 SQL 和 shell 入口；SaaS、私有化及验收种子的隔离空库测试已通过并接入源码门禁，真实 Job/Pod 尚待验证 |
 | 安装／恢复 Make、CI 与直接发布 → `check-image-policy.sh` → policy-controller → 受保护工作负载 | 正式策略显式 enforce；控制器持有编译状态，调用方固定本次策略对象身份 | webhook 服务端 dry-run、同 UID/generation/spec、observedGeneration 和 Ready 全部成立才放行；旧 Ready、warn 和并发替换不能通过，真实验签仍待组合验收 |
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
+| 发布与 Cilium → Ingress 绑定解析 → 本地证书生成或发布就绪检查 → 目标 TLS Secret | Ingress 持有各自域名和 Secret 绑定；Cilium 使用同一份证书覆盖验收、外部入口和 Harbor | 本地解析不接触集群，生成与发布共用证书校验；Cilium 以显式 context 写入目标，私钥清单不落盘 |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；ConfigMap 的两个键 → 初始化容器 → Nginx 只读文件 → 浏览器启动 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；四套渲染已验证 Web 配置投影及关闭令牌自动挂载和 Service links，远端执行和实际组合尚缺证据 |
 | 应用 ConfigMap 的四个键 → `/app/provisioner` → Kubernetes API | 预配器配置加载器定义进程所需输入；部署层持有专用身份与权限边界 | 四套渲染均只注入轮询、日志和 kubeconfig 路径，保留集群 API 凭据；实际 Pod 连接未验证 |
@@ -1141,3 +1142,10 @@
 - 基线 `e5ed1ca5`：手工发布不会执行 Actions 独有的 cert-manager 前置检查，受控测试在签发器不可读时仍进入签名、Job 和 TLS 阶段。旧检查还固定读取一个名字，并从三次响应和错误的顶层字段拼接 ClusterIssuer 状态。
 - 否决保留 CI 门禁或复制一遍手工门禁；统一由 `release.sh` 在第一次写入前，按本次渲染的唯一签发引用和已固定的 context 检查外部组件。单份对象必须报告唯一、属于当前 generation 的 `Ready=True`。删除旧脚本及 Actions 单独调用，保留签名、密钥、初始化和实际 TLS Secret 的阶段顺序。
 - PASS（2026-12-01）：完整离线发布回归退出 0，覆盖四套 overlay、签发引用变化、状态冲突/陈旧、组件和 IngressClass 失败零写入、迟到密钥响应；引导元数据、Bash 语法、11 项工程审计、旧入口残留和 Git 差异检查通过。已按发布入口到首次写入反查；未另跑独立代理。NOT_RUN：外置 cert-manager 的实际安装、真实签发、集群和托管工作流。
+
+## 本地 TLS 绑定与证书材料
+
+- 基线 `6927f1c3`：Cilium 内嵌另一份证书生成器及 SAN 子串校验；真实 OpenSSL 复现旧检查接受尚未生效的证书和空口令加密 DER 私钥。
+- 本地入口共用生成与校验；Cilium 的 `Up`、`Start`、`HarborTls` 根据验收与外部入口的真实 Ingress 和供应链 Registry 取得证书域名。`Edge` 按自身 Ingress 绑定同步；Cilium 直接经标准输入写 TLS Secret，渲染失败不提交残缺清单。发布沿用已有就绪入口及 300 秒截止时间，不将叶证书校验误作公共信任链验证。
+- PASS：完整离线发布回归（四套 overlay，真实 OpenSSL，尚未生效、DER、加密私钥、首次生成和复用场景），Windows PowerShell 5.1 引导元数据回归（空 kubeconfig 的真实离线绑定、覆盖不足拒绝、锁定镜像参数、固定目标、标准输入传递、部分输出不提交）、Bash 语法、PowerShell AST、11 项工程审计及 Git 差异检查。按入口、绑定、证书检查及写入顺序反查，未另跑独立代理。
+- NOT_RUN：真实镜像挂载、Kubernetes 写入、实际签发与轮换、托管 CI、数据库、真实组合及浏览器验收。

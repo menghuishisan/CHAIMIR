@@ -53,11 +53,46 @@ MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -key "$tmp/key" -days 3 -subj /CN=r
 MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -key "$tmp/key" -days 1 -subj /CN=release-test \
   -addext 'subjectAltName=DNS:www.chaimir.io,DNS:tools.chaimir.io' -out "$tmp/expiring" 2>/dev/null
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$tmp/other-key"
+openssl pkcs8 -topk8 -in "$tmp/key" -passout pass: -out "$tmp/encrypted-key"
+openssl pkcs8 -topk8 -in "$tmp/key" -passout pass: -outform DER -out "$tmp/encrypted-der-key"
+openssl x509 -in "$tmp/cert" -outform DER -out "$tmp/der-cert"
+if bash deploy/scripts/check-tls-certificate.sh "$tmp/cert" "$tmp/encrypted-der-key" www.chaimir.io 2>/dev/null ||
+   bash deploy/scripts/check-tls-certificate.sh "$tmp/der-cert" "$tmp/key" www.chaimir.io 2>/dev/null; then
+  echo 'accepted non-PEM TLS material' >&2
+  exit 1
+fi
+(
+  cd "$tmp"
+  : > ca-index
+  printf '01\n' > ca-serial
+  cat > ca-config <<'EOF'
+[ca]
+default_ca = fixture
+[fixture]
+database = ca-index
+serial = ca-serial
+new_certs_dir = .
+default_md = sha256
+policy = subject
+[subject]
+commonName = supplied
+[extensions]
+subjectAltName = DNS:www.chaimir.io,DNS:tools.chaimir.io,DNS:www.chaimir.io.invalid,DNS:registry-test.invalid
+EOF
+  MSYS2_ARG_CONV_EXCL='/CN=' openssl req -new -key key -subj /CN=release-test -out request
+  openssl ca -batch -notext -selfsign -config ca-config -extensions extensions -keyfile key -in request -out future-cert \
+    -startdate "$(date -u -d '2 days' +%y%m%d%H%M%SZ)" -enddate "$(date -u -d '4 days' +%y%m%d%H%M%SZ)" 2>/dev/null
+)
+openssl x509 -in "$tmp/future-cert" -checkend 86400 -noout >/dev/null
 
 # Real render above; all discovery, reads and writes below terminate in this double.
 kubectl() {
   if [[ $1 == config && $2 == current-context ]]; then printf 'test-release\n'; return; fi
   if [[ $1 == kustomize ]]; then cat "$fixture_dir/${2##*/}"; return; fi
+  if [[ $1 == patch && $2 == --local ]]; then
+    if [[ $4 == - ]]; then cat; else command kubectl "$@"; fi
+    return
+  fi
   [[ $1 == --context && $2 == test-release ]] || { echo 'wrong context' >&2; return 1; }
   shift 2
   local namespace='' request_timeout=''
@@ -109,7 +144,7 @@ kubectl() {
       printf '{"items":[{"kind":"Namespace"}]}\n' ;;
     'create secret')
       [[ $namespace == "$expected_tls_namespace" && $3 == tls && $4 == "$expected_tls_secret" && $7 == --dry-run=client ]] || return 1
-      bash deploy/scripts/check-tls-certificate.sh "${5#--cert=}" "${6#--key=}" "$expected_local_host" tools.chaimir.io "$harbor" || return 1
+      bash deploy/scripts/check-tls-certificate.sh "${5#--cert=}" "${6#--key=}" "$expected_local_host" www.chaimir.io tools.chaimir.io "$harbor" || return 1
       printf '{"items":[{"kind":"Secret"}]}\n' ;;
     'apply -f')
       local objects
@@ -256,8 +291,9 @@ kubectl() {
       [[ $3 == "$expected_tls_secret" && $4 == -o && $5 == json ]] || return 1
       local cert=$tls_cert key=key type=kubernetes.io/tls
       case "$FAIL" in
-        wrong-san|expiring) cert=$FAIL ;;
+        wrong-san|expiring|future-cert) cert=$FAIL ;;
         wrong-key) key=other-key ;;
+        encrypted-key) key=$FAIL ;;
         wrong-secret-type) type=Opaque ;;
         tls-late) SECONDS=$((SECONDS + 301)) ;;
       esac
@@ -452,7 +488,7 @@ cp "$tmp/secret-preflight-original" "$tmp/staging"
 scenario acceptance ok '' --seed-acceptance
 check_jobs "$init $seed"
 [[ $(tail -1 "$trace") == rollout:Deployment ]]
-for failure in migrate-and-seed tls tls-late wrong-secret-type wrong-san wrong-key expiring seed-acceptance; do
+for failure in migrate-and-seed tls tls-late wrong-secret-type wrong-san wrong-key expiring future-cert encrypted-key seed-acceptance; do
   scenario acceptance error "$failure" --seed-acceptance
   no_app
   if [[ $failure == seed-acceptance ]]; then check_jobs "$init $seed"; else check_jobs "$init"; fi
@@ -479,11 +515,20 @@ scenario staging error ''
 [[ $(grep -c '^tls:release-tls$' "$trace") == 1 ]]
 no_app
 export harbor=registry-test.invalid expected_local_host=www.chaimir.io.invalid
-for pass in generate reuse; do
+for pass in generate reuse future-cert; do
+  if [[ $pass == future-cert ]]; then
+    cp "$tmp/future-cert" "$tmp/tls.crt"
+    cp "$tmp/key" "$tmp/tls.key"
+  fi
   : > "$trace"
   bash deploy/scripts/prepare-local-tls.sh deploy/overlays/staging "$tmp" "$harbor"
   [[ $(paste -sd ' ' "$trace") == 'apply:Namespace apply:Secret' ]]
-  if [[ $pass == generate ]]; then cp "$tmp/tls.crt" "$tmp/generated.crt"; else cmp "$tmp/tls.crt" "$tmp/generated.crt"; fi
+  if [[ $pass == reuse ]]; then
+    cmp "$tmp/tls.crt" "$tmp/generated.crt"
+  else
+    if cmp -s "$tmp/tls.crt" "$tmp/future-cert"; then echo 'future certificate was reused' >&2; exit 1; fi
+    cp "$tmp/tls.crt" "$tmp/generated.crt"
+  fi
   echo "PASS local TLS $pass (rendered namespace, Secret and SANs plus Harbor)"
 done
 jq -c 'if .kind == "Ingress" and .metadata.name == "chaimir-public-deny" then

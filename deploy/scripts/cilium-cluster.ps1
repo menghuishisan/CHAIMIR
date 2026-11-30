@@ -76,44 +76,27 @@ function Get-LockedDigest {
     return $digest
 }
 
-# Ensure-CanonicalTls 使用正式锁定的链工具检查并轮换 canonical 证书,不依赖宿主机工具或临时镜像。
-function Ensure-CanonicalTls {
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $registryCAPath) | Out-Null
-    New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
-    $chainToolsDigest = Get-LockedDigest -LogicalImage "base/chain-tools"
-    $chainToolsImage = "$registryHost/base/chain-tools@$chainToolsDigest"
+function Read-CiliumTlsBinding([string[]]$Manifest) {
+    # Empty local patch decodes YAML without discovery before the runtime cluster exists.
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $objects = $Manifest | kubectl patch --local -f - --type merge -p '{}' -o json
+    if ($LASTEXITCODE -ne 0) { throw '解析本地 Ingress 清单失败' }
+    $binding = $objects | jq -cesf (Join-Path $PSScriptRoot 'ingress-tls-binding.jq')
+    if ($LASTEXITCODE -ne 0) { throw '校验本地 Ingress TLS 绑定失败' }
+    return ($binding | ConvertFrom-Json)
+}
+
+function Ensure-CanonicalTls([string[]]$Hosts) {
     $tlsDirectory = Split-Path -Parent $registryCAPath
-    $certificateScript = @'
-set -eu
-if [ -s /out/tls.key ] && [ -s /out/tls.crt ] \
-  && openssl x509 -in /out/tls.crt -checkend 86400 -noout \
-  && openssl x509 -in /out/tls.crt -noout -ext subjectAltName | grep -q 'DNS:www.chaimir.io' \
-  && openssl x509 -in /out/tls.crt -noout -ext subjectAltName | grep -q 'DNS:tools.chaimir.io' \
-  && openssl x509 -in /out/tls.crt -noout -ext subjectAltName | grep -Fq "DNS:$1" \
-  && test "$(openssl x509 -in /out/tls.crt -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256)" = "$(openssl pkey -in /out/tls.key -pubout | openssl pkey -pubin -outform DER | openssl dgst -sha256)"; then
-  exit 0
-fi
-umask 077
-openssl req -x509 -nodes -newkey rsa:2048 -days 825 \
-  -keyout /out/tls.key -out /out/tls.crt \
-  -subj '/CN=www.chaimir.io' \
-  -addext "subjectAltName=DNS:www.chaimir.io,DNS:tools.chaimir.io,DNS:$1" >/dev/null 2>&1
-# Docker Desktop bind mount 使用 Windows ACL;该挂载不支持 chmod,否则成功轮换会被误判失败。
-'@
-    $scriptPath = Join-Path $tmpRoot "ensure-canonical-tls.sh"
-    Write-Utf8NoBom -Path $scriptPath -Content $certificateScript
-    try {
-        Invoke-Native -FilePath "docker" -Arguments @(
-            "run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "sh",
-            "--mount", "type=bind,source=$tlsDirectory,target=/out",
-             "--mount", "type=bind,source=$tmpRoot,target=/work,readonly", $chainToolsImage,
-             "/work/ensure-canonical-tls.sh", $registryHost
-        )
-    } finally {
-        if (Test-Path -LiteralPath $scriptPath) {
-            Remove-Item -LiteralPath $scriptPath -Force
-        }
-    }
+    New-Item -ItemType Directory -Force -Path $tlsDirectory | Out-Null
+    $digest = Get-LockedDigest -LogicalImage 'base/chain-tools'
+    $arguments = @(
+        'run', '--rm', '--pull', 'never', '--network', 'none', '--entrypoint', 'bash',
+        '--mount', "type=bind,source=$tlsDirectory,target=/out",
+        '--mount', "type=bind,source=$PSScriptRoot,target=/scripts,readonly",
+        "$registryHost/base/chain-tools@$digest", '/scripts/ensure-local-tls-certificate.sh', '/out'
+    ) + $Hosts
+    Invoke-Native -FilePath 'docker' -Arguments $arguments
 }
 
 # Sync-CanonicalTlsSecret 将同一份 canonical 证书写入显式目标 Secret,不产生第二份证书材料。
@@ -125,24 +108,23 @@ function Sync-CanonicalTlsSecret {
         [switch]$CreateNamespace
     )
 
-    New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $kubeArgs = @('--context', $Context, '--request-timeout=30s')
     if ($CreateNamespace) {
-        $namespaceYaml = & kubectl --context $Context --request-timeout=30s create namespace $Namespace --dry-run=client -o yaml
+        $namespaceYaml = & kubectl @kubeArgs create namespace $Namespace --dry-run=client -o yaml
         if ($LASTEXITCODE -ne 0) {
             throw "生成 TLS 目标 namespace YAML 失败: $Context/$Namespace"
         }
-        $namespacePath = Join-Path $tmpRoot "$($Context)-$Namespace-namespace.yaml"
-        Write-Utf8NoBom -Path $namespacePath -Content ($namespaceYaml -join "`n")
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $Context, "apply", "-f", $namespacePath)
+        $namespaceYaml | kubectl @kubeArgs apply -f -
+        if ($LASTEXITCODE -ne 0) { throw "写入 TLS 目标 namespace 失败: $Context/$Namespace" }
     }
 
-    $secretYaml = & kubectl --context $Context --request-timeout=30s -n $Namespace create secret tls $Name --cert=$registryCAPath --key=$registryKeyPath --dry-run=client -o yaml
+    $secretYaml = & kubectl @kubeArgs -n $Namespace create secret tls $Name --cert=$registryCAPath --key=$registryKeyPath --dry-run=client -o yaml
     if ($LASTEXITCODE -ne 0) {
         throw "生成 canonical TLS Secret YAML 失败: $Context/$Namespace/$Name"
     }
-    $secretPath = Join-Path $tmpRoot "$($Context)-$Namespace-$Name-tls.yaml"
-    Write-Utf8NoBom -Path $secretPath -Content ($secretYaml -join "`n")
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $Context, "apply", "-f", $secretPath)
+    $secretYaml | kubectl @kubeArgs apply -f -
+    if ($LASTEXITCODE -ne 0) { throw "写入 canonical TLS Secret 失败: $Context/$Namespace/$Name" }
 }
 
 # Get-Kind 确保使用项目固定并经过 SHA256 校验的 Kind 二进制。
@@ -1403,13 +1385,7 @@ function Configure-ExternalEdge {
     }
 
     Invoke-Native -FilePath "kubectl" -Arguments @("--context", $DependencyContext, "apply", "-f", $edgeManifestPath)
-    $edgeSecretYaml = & kubectl --context $DependencyContext --request-timeout=30s -n chaimir-edge create secret tls chaimir-edge-tls --cert=$registryCAPath --key=$registryKeyPath --dry-run=client -o yaml
-    if ($LASTEXITCODE -ne 0) {
-        throw "生成外部入口 TLS Secret 失败"
-    }
-    $edgeSecretPath = Join-Path $tmpRoot "edge-tls-secret.yaml"
-    Write-Utf8NoBom -Path $edgeSecretPath -Content ($edgeSecretYaml -join "`n")
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $DependencyContext, "apply", "-f", $edgeSecretPath)
+    Sync-CanonicalTlsSecret -Context $DependencyContext -Namespace $edgeTls.namespace -Name $edgeTls.secret
 
     $endpointSlice = @{
         apiVersion = "discovery.k8s.io/v1"
@@ -1487,9 +1463,17 @@ $projectConfig = Read-ChaimirEnvFile -Path $composeEnvPath -RequiredKeys @(
 $registryHost = Get-ChaimirCanonicalRegistry -Config $projectConfig
 $digestItems = Read-ChaimirDigestLock -Path $digestLockPath -Required
 
-if ($Action -in @("Up", "Start")) {
-    & (Join-Path $PSScriptRoot 'docker-runtime-watcher.ps1') -Action Resume
-    Ensure-CanonicalTls
+if ($Action -in @('Up', 'Start', 'HarborTls', 'Edge')) {
+    $edgeTls = Read-CiliumTlsBinding -Manifest (Get-Content -LiteralPath $edgeManifestPath -Encoding UTF8)
+}
+if ($Action -in @('Up', 'Start', 'HarborTls')) {
+    $rendered = Invoke-Native -FilePath 'kubectl' -Arguments @('kustomize', (Join-Path $deployRoot 'overlays/acceptance'))
+    $runtimeTls = Read-CiliumTlsBinding -Manifest $rendered
+    $tlsHosts = @((@($runtimeTls.hosts) + @($edgeTls.hosts) + $registryHost) | Sort-Object -Unique)
+    if ($Action -in @('Up', 'Start')) {
+        & (Join-Path $PSScriptRoot 'docker-runtime-watcher.ps1') -Action Resume
+    }
+    Ensure-CanonicalTls -Hosts $tlsHosts
 }
 Assert-RequiredFiles
 switch ($Action) {
@@ -1500,7 +1484,7 @@ switch ($Action) {
         Configure-RegistryOnNodes
         Approve-KubeletServingCertificates
         Sync-CanonicalTlsSecret -Context $DependencyContext -Namespace "harbor" -Name "harbor-tls" -CreateNamespace
-        Sync-CanonicalTlsSecret -Context $runtimeContext -Namespace "chaimir-system" -Name "chaimir-tls" -CreateNamespace
+        Sync-CanonicalTlsSecret -Context $runtimeContext -Namespace $runtimeTls.namespace -Name $runtimeTls.secret -CreateNamespace
         Assert-DependencyRegistry
         Install-Cilium
         Configure-RegistryPodDns
@@ -1515,7 +1499,7 @@ switch ($Action) {
         Approve-KubeletServingCertificates
         Wait-CiliumComponents -TimeoutSeconds 300
         Sync-CanonicalTlsSecret -Context $DependencyContext -Namespace "harbor" -Name "harbor-tls" -CreateNamespace
-        Sync-CanonicalTlsSecret -Context $runtimeContext -Namespace "chaimir-system" -Name "chaimir-tls" -CreateNamespace
+        Sync-CanonicalTlsSecret -Context $runtimeContext -Namespace $runtimeTls.namespace -Name $runtimeTls.secret -CreateNamespace
         Assert-DependencyRegistry
         Configure-RegistryPodDns
         Assert-CiliumState
@@ -1533,7 +1517,6 @@ switch ($Action) {
     }
     "HarborTls" {
         # Harbor 首次安装前必须先同步 canonical 证书，避免 chart 引用不存在的 harbor-tls Secret。
-        Ensure-CanonicalTls
         Sync-ContainerKubeconfigs
         Sync-CanonicalTlsSecret -Context $DependencyContext -Namespace "harbor" -Name "harbor-tls" -CreateNamespace
     }
