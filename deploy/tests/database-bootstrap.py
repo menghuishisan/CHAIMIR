@@ -38,8 +38,8 @@ def verify_maintenance_rights(sql, role, mode, module, tables):
                 f"{mode}: unexpected {module} maintenance access to {table}")
 
 
-def run(*command, env, error=None):
-    result = subprocess.run(command, env=env, capture_output=True, timeout=90,
+def run(*command, env, error=None, timeout=90):
+    result = subprocess.run(command, env=env, capture_output=True, timeout=timeout,
                             encoding="utf-8", errors="replace")
     output = result.stdout.strip()
     if error is None and result.returncode == 0:
@@ -101,29 +101,32 @@ def verify_job_config(migrate, host_env):
         require(not any(name.startswith(("HTTP_", "REDIS_", "NATS_", "JWT_", "SMS_")) for name in env),
                 f"{overlay}: server-only configuration in initialization Job")
 
-        def probe(command, expected, connects=False, **overrides):
+        def probe(command, expected, *, postgres_behavior=None, **overrides):
             with listen() as postgres, listen() as objects:
                 probe_env = {**host_env, **env, "PG_HOST": "127.0.0.1", "PG_PORT": str(postgres.getsockname()[1]),
                              "PG_STARTUP_TIMEOUT_SECONDS": "1", "PG_STARTUP_RETRY_INTERVAL_MILLISECONDS": "100",
                              "OBJECT_STORAGE_ENDPOINT": f"http://127.0.0.1:{objects.getsockname()[1]}", **overrides}
                 attempted = False
-                if connects:
-                    # Observe each dial and disconnect without serving the PostgreSQL protocol.
-                    with ThreadPoolExecutor(max_workers=1) as executor:
-                        result = executor.submit(run, migrate, command, env=probe_env, error=expected)
+                if postgres_behavior:
+                    # Neither behavior serves PostgreSQL; a held connection stalls the handshake.
+                    with ExitStack() as dials, ThreadPoolExecutor(max_workers=1) as executor:
+                        result = executor.submit(run, migrate, command, env=probe_env, error=expected, timeout=4)
                         while not result.done():
                             if select.select([postgres], [], [], 0.1)[0]:
                                 conn, _ = postgres.accept()
-                                conn.close()
+                                if postgres_behavior == "stall":
+                                    dials.enter_context(conn)
+                                else:
+                                    conn.close()
                                 attempted = True
                         result.result()
                 else:
                     run(migrate, command, env=probe_env, error=expected)
                     attempted = bool(select.select([postgres], [], [], 0)[0])
-                require(attempted == connects and not select.select([objects], [], [], 0)[0],
+                require(attempted == bool(postgres_behavior) and not select.select([objects], [], [], 0)[0],
                         f"{overlay}: unexpected dependency access for {command}: {expected}")
 
-        probe("migrate-and-seed", "等待迁移数据库就绪失败", connects=True, APP_ENV="")
+        probe("migrate-and-seed", "等待迁移数据库就绪失败", postgres_behavior="disconnect", APP_ENV="")
         adapters = json.loads(env["SIM_BACKEND_STDIO_ADAPTERS_JSON"])
         adapters[0]["image"] = adapters[0]["image"].split("@", 1)[0] + "@sha256:abc"
         probe("migrate-and-seed", "SIM_BACKEND_STDIO_ADAPTERS_JSON 第 0 项 image",
@@ -134,8 +137,10 @@ def verify_job_config(migrate, host_env):
             probe("seed-acceptance", "BOOTSTRAP_ADMIN_PASSWORD 必须配置为符合验收账号密码强度",
                   BOOTSTRAP_ADMIN_PASSWORD="weak")
             probe("seed-acceptance", "SCHOOL_TENANT_ID 必须为验收夹具租户", DEPLOY_MODE="school", SCHOOL_TENANT_ID="7")
-            probe("seed-acceptance", "等待 PostgreSQL 就绪", connects=True,
+            probe("seed-acceptance", "等待 PostgreSQL 就绪失败", postgres_behavior="disconnect",
                   SIM_BACKEND_STDIO_ADAPTERS_JSON="", PG_GRANT_TIMEOUT_SECONDS="", SNOWFLAKE_NODE_ID="")
+            probe("seed-acceptance", "等待 PostgreSQL 就绪失败", postgres_behavior="stall",
+                  PG_SSLMODE="require", PG_APP_MIN_CONNS="1", PG_APP_MAX_CONNS="2")
         print(f"PASS {overlay} initialization Job projection and command guards")
 
 

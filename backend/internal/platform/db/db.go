@@ -33,11 +33,19 @@ func New(ctx context.Context, cfg config.PostgresConfig) (*DB, error) {
 	if strings.TrimSpace(cfg.PrivUser) == "" || strings.TrimSpace(cfg.PrivPassword) == "" || strings.TrimSpace(cfg.PrivUser) == strings.TrimSpace(cfg.User) {
 		return nil, fmt.Errorf("必须提供独立的 PostgreSQL 特权角色及密码")
 	}
-	app, err := openPool(ctx, cfg.PrivilegedPostgresConfig, cfg.User, cfg.Password, cfg.AppMaxConns, cfg.AppMinConns)
+	appConfig, err := readyPoolConfig(ctx, cfg.PrivilegedPostgresConfig, cfg.User, cfg.Password, cfg.AppMaxConns, cfg.AppMinConns)
+	if err != nil {
+		return nil, fmt.Errorf("检查 app 数据库连接失败: %w", err)
+	}
+	privConfig, err := readyPoolConfig(ctx, cfg.PrivilegedPostgresConfig, cfg.PrivUser, cfg.PrivPassword, cfg.PrivMaxConns, cfg.PrivMinConns)
+	if err != nil {
+		return nil, fmt.Errorf("检查 priv 数据库连接失败: %w", err)
+	}
+	app, err := pgxpool.NewWithConfig(ctx, appConfig)
 	if err != nil {
 		return nil, fmt.Errorf("创建 app 连接池失败: %w", err)
 	}
-	priv, err := openPool(ctx, cfg.PrivilegedPostgresConfig, cfg.PrivUser, cfg.PrivPassword, cfg.PrivMaxConns, cfg.PrivMinConns)
+	priv, err := pgxpool.NewWithConfig(ctx, privConfig)
 	if err != nil {
 		app.Close()
 		return nil, fmt.Errorf("创建 priv 连接池失败: %w", err)
@@ -47,10 +55,11 @@ func New(ctx context.Context, cfg config.PostgresConfig) (*DB, error) {
 
 // NewMaintenance 创建独立运维命令使用的单连接维护池，不创建租户连接池。
 func NewMaintenance(ctx context.Context, cfg config.PrivilegedPostgresConfig) (*DB, error) {
-	if strings.TrimSpace(cfg.PrivUser) == "" || strings.TrimSpace(cfg.PrivPassword) == "" {
-		return nil, fmt.Errorf("必须提供 PostgreSQL 特权角色及密码")
+	pc, err := maintenancePoolConfig(ctx, cfg)
+	if err != nil {
+		return nil, err
 	}
-	pool, err := openPool(ctx, cfg, cfg.PrivUser, cfg.PrivPassword, 1, 0)
+	pool, err := pgxpool.NewWithConfig(ctx, pc)
 	if err != nil {
 		return nil, fmt.Errorf("创建运维连接池失败: %w", err)
 	}
@@ -59,12 +68,15 @@ func NewMaintenance(ctx context.Context, cfg config.PrivilegedPostgresConfig) (*
 
 // WaitForPostgres 使用单连接执行有界就绪等待,避免迁移启动阶段占用应用连接预算。
 func WaitForPostgres(ctx context.Context, cfg config.PrivilegedPostgresConfig) error {
-	database, err := NewMaintenance(ctx, cfg)
-	if err != nil {
-		return err
+	_, err := maintenancePoolConfig(ctx, cfg)
+	return err
+}
+
+func maintenancePoolConfig(ctx context.Context, cfg config.PrivilegedPostgresConfig) (*pgxpool.Config, error) {
+	if strings.TrimSpace(cfg.PrivUser) == "" || strings.TrimSpace(cfg.PrivPassword) == "" {
+		return nil, fmt.Errorf("必须提供 PostgreSQL 特权角色及密码")
 	}
-	database.Close()
-	return nil
+	return readyPoolConfig(ctx, cfg, cfg.PrivUser, cfg.PrivPassword, 1, 0)
 }
 
 // IsNoRows 统一识别 pgx 未命中错误,供上层转换为业务错误码。
@@ -153,23 +165,24 @@ func (d *DB) withRoleTx(ctx context.Context, module string, fn TxFunc) error {
 	})
 }
 
-// openPool 构造连接池并在配置时限内等待 PostgreSQL 就绪。
-func openPool(ctx context.Context, cfg config.PrivilegedPostgresConfig, user, password string, maxConns, minConns int) (*pgxpool.Pool, error) {
+func readyPoolConfig(ctx context.Context, cfg config.PrivilegedPostgresConfig, user, password string, maxConns, minConns int) (*pgxpool.Config, error) {
 	pc, err := buildPoolConfig(cfg, user, password, maxConns, minConns)
 	if err != nil {
 		return nil, fmt.Errorf("解析连接配置失败: %w", err)
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, pc)
-	if err != nil {
-		return nil, err
-	}
 	startupCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.StartupTimeoutSeconds)*time.Second)
 	defer cancel()
-	if err := waitUntilReady(startupCtx, time.Duration(cfg.StartupRetryIntervalMilliseconds)*time.Millisecond, pool.Ping); err != nil {
-		pool.Close()
+	// 池的预热连接不受 Ping 截止时间约束，失败时 Close 仍会等待预热结束。
+	if err := waitUntilReady(startupCtx, time.Duration(cfg.StartupRetryIntervalMilliseconds)*time.Millisecond, func(ctx context.Context) error {
+		conn, err := pgx.ConnectConfig(ctx, pc.ConnConfig)
+		if err != nil {
+			return err
+		}
+		return errors.Join(conn.Ping(ctx), conn.Close(ctx))
+	}); err != nil {
 		return nil, fmt.Errorf("连通性检查失败: %w", err)
 	}
-	return pool, nil
+	return pc, nil
 }
 
 // waitUntilReady 重试依赖探测直到成功或调用方配置的启动时限结束。
@@ -181,22 +194,28 @@ func waitUntilReady(ctx context.Context, retryInterval time.Duration, check func
 		return fmt.Errorf("数据库就绪检查函数不能为空")
 	}
 	var lastErr error
-	for {
-		if err := check(ctx); err == nil {
+	for ctx.Err() == nil {
+		err := check(ctx)
+		ctxErr := ctx.Err()
+		if err == nil && ctxErr == nil {
 			return nil
-		} else if lastErr == nil || ctx.Err() == nil || !errors.Is(err, ctx.Err()) {
+		}
+		if err != nil && (lastErr == nil || ctxErr == nil || !errors.Is(err, ctxErr)) {
 			// 启动截止触发的取消错误不覆盖此前独立探测错误,便于排查实际连接失败。
 			lastErr = err
+		}
+		if ctxErr != nil {
+			break
 		}
 
 		timer := time.NewTimer(retryInterval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return fmt.Errorf("等待 PostgreSQL 就绪失败: %w", errors.Join(lastErr, ctx.Err()))
 		case <-timer.C:
 		}
 	}
+	return fmt.Errorf("等待 PostgreSQL 就绪失败: %w", errors.Join(lastErr, ctx.Err()))
 }
 
 // buildPoolConfig 通过结构化字段构造连接池配置,避免凭据特殊字符破坏 DSN。
