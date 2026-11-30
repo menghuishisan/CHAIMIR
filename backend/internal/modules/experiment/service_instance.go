@@ -279,13 +279,13 @@ func (s *Service) reconcileSandboxFailure(ctx context.Context, inst ExperimentIn
 		if err := s.recycleEngines(ctx, inst, "sandbox_startup_failed"); err != nil {
 			return ExperimentInstance{}, err
 		}
-		return s.markSandboxFailure(ctx, inst)
+		return s.markSandboxFailure(ctx, inst, ref.SandboxID.Int64())
 	}
 	return inst, nil
 }
 
-// markSandboxFailure 只把补偿回收的同代实例推进错误态，保留期间重建或完成的状态。
-func (s *Service) markSandboxFailure(ctx context.Context, inst ExperimentInstance) (ExperimentInstance, error) {
+// markSandboxFailure 只推进仍引用失败沙箱的同代实例，保留期间重建或完成的状态。
+func (s *Service) markSandboxFailure(ctx context.Context, inst ExperimentInstance, sandboxID int64) (ExperimentInstance, error) {
 	var updated ExperimentInstance
 	changed := false
 	if err := s.store.TenantTx(ctx, inst.TenantID, func(ctx context.Context, tx TxStore) error {
@@ -294,7 +294,7 @@ func (s *Service) markSandboxFailure(ctx context.Context, inst ExperimentInstanc
 			return err
 		}
 		updated = current
-		if current.ScopeRef != inst.ScopeRef || !instanceCanReconcileSandboxFailure(current.Status) {
+		if current.ScopeRef != inst.ScopeRef || !instanceCanReconcileSandboxFailure(current.Status) || !instanceOwnsSandbox(current, sandboxID) {
 			return nil
 		}
 		updated, err = tx.SetInstanceStatus(ctx, inst.TenantID, inst.ID, InstanceStatusError)
@@ -312,6 +312,10 @@ func (s *Service) markSandboxFailure(ctx context.Context, inst ExperimentInstanc
 // instanceCanReconcileSandboxFailure 列出仍可能持有启动资源的实例状态。
 func instanceCanReconcileSandboxFailure(status int16) bool {
 	return status == InstanceStatusCreating || status == InstanceStatusRunning || status == InstanceStatusPaused || status == InstanceStatusError
+}
+
+func instanceOwnsSandbox(inst ExperimentInstance, sandboxID int64) bool {
+	return slices.ContainsFunc(inst.SandboxRefs, func(ref SandboxRef) bool { return ref.SandboxID.Int64() == sandboxID })
 }
 
 // ListTeacherInstances 查询教师可见的活跃实验实例。
@@ -722,13 +726,13 @@ func (s *Service) HandleSandboxFailed(ctx context.Context, event contracts.Sandb
 	}); err != nil {
 		return err
 	}
-	if inst.ID == 0 || inst.ScopeRef != event.ScopeRef || !instanceCanReconcileSandboxFailure(inst.Status) {
+	if inst.ID == 0 || inst.ScopeRef != event.ScopeRef || !instanceCanReconcileSandboxFailure(inst.Status) || !instanceOwnsSandbox(inst, event.SandboxID) {
 		return nil
 	}
 	if err := s.recycleEngines(ctx, inst, "sandbox_startup_failed"); err != nil {
 		return err
 	}
-	_, err := s.markSandboxFailure(ctx, inst)
+	_, err := s.markSandboxFailure(ctx, inst, event.SandboxID)
 	return err
 }
 
@@ -767,14 +771,7 @@ func (s *Service) HandleSandboxRecycled(ctx context.Context, event contracts.San
 			return err
 		}
 		// source_ref 跨重建保持稳定,只有当前引用的沙箱回收事件才能推进本代实例。
-		belongs := false
-		for _, ref := range inst.SandboxRefs {
-			if ref.SandboxID.Int64() == event.SandboxID {
-				belongs = true
-				break
-			}
-		}
-		if !belongs {
+		if !instanceOwnsSandbox(inst, event.SandboxID) {
 			return nil
 		}
 		if inst.Status == InstanceStatusRunning || inst.Status == InstanceStatusPaused || inst.Status == InstanceStatusCreating {
