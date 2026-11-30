@@ -433,7 +433,8 @@ harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经�
 	SUPPLY_CHAIN_HARBOR_EXTERNAL_URL="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_EXTERNAL_URL=//p' $(SUPPLY_CHAIN_CONFIG))" \
 	HARBOR_ADMIN_PASSWORD="$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
 	HARBOR_DATABASE_PASSWORD="$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
-		$(SUPPLY_CHAIN_COMPOSE) run --rm --entrypoint sh helm -lc 'helm upgrade --install --server-side=true --force-conflicts "$$SUPPLY_CHAIN_HARBOR_RELEASE_NAME" /workspace/.tmp/harbor-bootstrap/chart/harbor --namespace "$$SUPPLY_CHAIN_HARBOR_NAMESPACE" --create-namespace -f "/workspace/$$SUPPLY_CHAIN_HARBOR_VALUES_PATH" -f /workspace/.tmp/harbor-bootstrap/chart/bootstrap-images.values.yaml --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" --set-string harborAdminPassword="$$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$$HARBOR_DATABASE_PASSWORD"'
+		$(SUPPLY_CHAIN_COMPOSE) run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD \
+			--entrypoint sh helm -lc 'helm upgrade --install --server-side=true --force-conflicts "$$SUPPLY_CHAIN_HARBOR_RELEASE_NAME" /workspace/.tmp/harbor-bootstrap/chart/harbor --namespace "$$SUPPLY_CHAIN_HARBOR_NAMESPACE" --create-namespace -f "/workspace/$$SUPPLY_CHAIN_HARBOR_VALUES_PATH" -f /workspace/.tmp/harbor-bootstrap/chart/bootstrap-images.values.yaml --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" --set-string harborAdminPassword="$$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$$HARBOR_DATABASE_PASSWORD"'
 
 .PHONY: harbor-projects-ensure
 harbor-projects-ensure: supply-chain-secret-check ## 按镜像分类创建 Harbor project 和供应链 robot

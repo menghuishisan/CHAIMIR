@@ -87,6 +87,12 @@ grep -Fq 'scripts/cilium-cluster.ps1 -Action RuntimeTls' "$tmp/render"
 dry_run registry-pull-secret-sync
 [[ $(sed -n '1p' "$tmp/render") == *'kubectl config current-context'*'kind-chaimir-cilium'* ]]
 grep -Fq 'create secret generic chaimir-harbor-pull' "$tmp/render"
+dry_run supply-chain-tools-check
+grep -Fq 'run --rm helm version' "$tmp/render"
+if grep -Eq 'HARBOR_(ADMIN|DATABASE)_PASSWORD' "$tmp/render"; then echo 'tool check receives Harbor passwords' >&2; exit 1; fi
+dry_run harbor-up
+grep -Fq 'run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD' "$tmp/render"
+grep -Fq -- '--set-string harborAdminPassword="$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$HARBOR_DATABASE_PASSWORD"' "$tmp/render"
 for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certgen base/chain-tools; do
   printf '%s %s\n' "$image" "$digest" >> "$tmp/lock"
 done
@@ -117,6 +123,7 @@ assert powershell, 'PowerShell is required for image metadata tests'
 helm = yaml.safe_load((root / 'deploy/image-supply-chain.compose.yaml').read_bytes())['services']['helm']
 assert helm['network_mode'] == 'host', 'Helm must reach the target API through the host network'
 assert 'extra_hosts' not in helm, 'Helm does not own Harbor DNS'
+assert not {'HARBOR_ADMIN_PASSWORD', 'HARBOR_DATABASE_PASSWORD'} & helm['environment'].keys(), 'Only harbor-up may pass Harbor passwords'
 kubeconfig, = [mount for mount in helm['volumes'] if mount['target'] == helm['environment']['KUBECONFIG']]
 assert kubeconfig['type'] == 'bind' and kubeconfig['read_only'] is True
 assert kubeconfig['source'] == '${SUPPLY_CHAIN_KUBECONFIG_HOST_PATH:-config/supply-chain.kubeconfig}'
