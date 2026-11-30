@@ -1,0 +1,71 @@
+schema_version: 1
+category: infra
+name: snapshot-controller
+image: infra/snapshot-controller
+labels:
+  app.kubernetes.io/name: snapshot-controller
+  app.kubernetes.io/component: csi-snapshot-controller
+  app.kubernetes.io/part-of: chaimir
+  chaimir.io/category: infra
+  chaimir.io/image: infra/snapshot-controller
+  chaimir.io/data-driven: "false"
+  chaimir.io/student-access: "false"
+  chaimir.io/sensitivity: storage-control-plane
+  chaimir.io/scope: cluster
+  chaimir.io/source: thin-wrapper
+description: Kubernetes CSI 单卷快照协调器，不包含存储驱动。
+source:
+  type: thin-wrapper
+upstream:
+  source_repository: https://github.com/kubernetes-csi/external-snapshotter
+  version: v8.5.0
+  builder_digest: sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
+  runtime_digest: sha256:b7bb25d9f7c31d2bdd1982feb4dafcaf137703c7075dbe2febb41c24212b946f
+  reuse_policy: fixed-source-rebuild
+  license: Apache-2.0
+private_delivery:
+  offline_bundle: true
+  import_project: infra
+build:
+  context: images/infra/snapshot-controller
+  dockerfile: Dockerfile
+data_driven: false
+capabilities:
+  - csi-volume-snapshot-reconciliation
+env_keys:
+  config: []
+  secret: []
+secrets_required: []
+ports: []
+security:
+  run_as_non_root: true
+  read_only_root_filesystem: true
+  allow_privilege_escalation: false
+  privileged: false
+  host_network: false
+  automount_service_account_token: true
+  drop_capabilities:
+    - ALL
+  network_policy: trusted-control-plane
+security_exceptions:
+  - field: automount_service_account_token
+    reason: 以专用 RBAC 访问 Kubernetes API 协调单卷快照和选主租约。
+student_access:
+  enabled: false
+data_volumes: []
+backup:
+  required: false
+  mode: declarative-config-only
+network:
+  expose: internal
+selftest:
+  commands:
+    - name: version
+      command:
+        - /snapshot-controller
+        - --version
+supply_chain:
+  sbom: true
+  trivy_required: true
+  cosign_required: true
+  pull_by_digest: true

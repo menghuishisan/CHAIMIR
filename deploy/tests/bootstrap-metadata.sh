@@ -77,6 +77,7 @@ dry_run existing-workloads-wait
 grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
 # Parse actual rendered objects; Python/PyYAML is shared with release checks.
 python - <<'PY'
+import json
 import os
 from pathlib import Path
 import shutil
@@ -89,18 +90,50 @@ powershell = shutil.which('pwsh') or shutil.which('powershell')
 assert powershell, 'PowerShell is required for image metadata tests'
 
 snapshot_component = root / 'deploy/components/csi-snapshotter'
+snapshot_manifest = yaml.safe_load((root / 'images/infra/snapshot-controller/manifest.yaml').read_bytes())
 snapshot_resources = [item for item in yaml.safe_load_all(Path(os.environ['CSI_RENDERED']).read_bytes()) if item]
 snapshot_deployment = next(item for item in snapshot_resources if item['kind'] == 'Deployment')
-snapshot_container, = snapshot_deployment['spec']['template']['spec']['containers']
+snapshot_pod = snapshot_deployment['spec']['template']['spec']
+snapshot_container, = snapshot_pod['containers']
 assert snapshot_container['name'] == 'snapshot-controller'
 assert snapshot_container['image'] == os.environ['CSI_EXPECTED_IMAGE']
-assert snapshot_deployment['spec']['template']['spec']['serviceAccountName'] == 'snapshot-controller'
+assert snapshot_pod['serviceAccountName'] == 'snapshot-controller' and snapshot_pod['automountServiceAccountToken'] is True
+assert snapshot_pod['securityContext']['runAsNonRoot'] is True
+assert snapshot_pod['securityContext']['seccompProfile']['type'] == 'RuntimeDefault'
+snapshot_security = snapshot_container['securityContext']
+assert snapshot_security['allowPrivilegeEscalation'] is False and snapshot_security['readOnlyRootFilesystem'] is True
+assert snapshot_security['capabilities']['drop'] == ['ALL'] and not snapshot_security.get('privileged', False)
+assert not snapshot_pod.get('hostNetwork', False)
+declared_security = snapshot_manifest['security']
+assert declared_security['automount_service_account_token'] is snapshot_pod['automountServiceAccountToken']
+assert declared_security['run_as_non_root'] is snapshot_pod['securityContext']['runAsNonRoot']
+assert declared_security['allow_privilege_escalation'] is snapshot_security['allowPrivilegeEscalation']
+assert declared_security['read_only_root_filesystem'] is snapshot_security['readOnlyRootFilesystem']
+assert declared_security['drop_capabilities'] == snapshot_security['capabilities']['drop']
+assert declared_security['privileged'] is snapshot_security.get('privileged', False)
+assert declared_security['host_network'] is snapshot_pod.get('hostNetwork', False)
+snapshot_args = dict(arg.split('=', 1) for arg in snapshot_container['args'])
+assert snapshot_args['--leader-election'] == snapshot_args['--prevent-volume-mode-conversion'] == 'true'
+assert snapshot_args['--feature-gates'] == 'CSIVolumeGroupSnapshot=false'
+assert snapshot_args['--enable-distributed-snapshotting'] == 'false'
+snapshot_crds = {item['metadata']['name'] for item in snapshot_resources if item['kind'] == 'CustomResourceDefinition'}
+assert snapshot_crds == {f'{name}.snapshot.storage.k8s.io' for name in ('volumesnapshots', 'volumesnapshotcontents', 'volumesnapshotclasses')}
+for item in snapshot_resources:
+    if item['kind'] not in ('ClusterRole', 'Role'):
+        continue
+    permitted = {'': {'persistentvolumes', 'persistentvolumeclaims', 'events'},
+                 'snapshot.storage.k8s.io': {'volumesnapshotclasses', 'volumesnapshotcontents', 'volumesnapshotcontents/status',
+                                            'volumesnapshots', 'volumesnapshots/status'}} if item['kind'] == 'ClusterRole' else {
+                     'coordination.k8s.io': {'leases'}}
+    for rule in item['rules']:
+        for group in rule['apiGroups']:
+            assert set(rule['resources']) <= permitted[group] and '*' not in rule['verbs'], rule
 expected_snapshot_resources = [item for path in snapshot_component.glob('*.yaml') if path.name != 'kustomization.yaml'
                                for item in yaml.safe_load_all(path.read_bytes()) if item]
 def snapshot_identity(item):
     return item['kind'], item['metadata'].get('namespace'), item['metadata']['name']
 assert sorted(map(snapshot_identity, snapshot_resources)) == sorted(map(snapshot_identity, expected_snapshot_resources))
-print('PASS snapshot-up derives the exact controller digest from the lock and rejects before apply')
+print('PASS snapshot-up uses the exact digest and renders only hardened single-volume snapshot resources')
 
 def image_digest_artifacts():
     action_path = 'deploy/ci/build-scan-sign-push'
@@ -151,7 +184,7 @@ def check_promotion_fragments():
     sync = root / 'images/sync-image-metadata.ps1'
     with tempfile.TemporaryDirectory(prefix='chaimir-promotion-') as directory:
         repo = Path(directory)
-        images = ('service/backend', 'service/frontend')
+        images = ('service/backend', 'service/frontend', 'infra/snapshot-controller')
         for image in images:
             manifest = Path('images') / image / 'manifest.yaml'
             (repo / manifest).parent.mkdir(parents=True)
@@ -176,7 +209,7 @@ def check_promotion_fragments():
             return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=repo, capture_output=True,
                                   env=os.environ | {'SYNC': str(sync)})
 
-        first, second = (f'{name} sha256:{digit * 64}\n'.encode('ascii') for name, digit in zip(images, ('a', 'b')))
+        first, second, snapshot = (f'{name} sha256:{digit * 64}\n'.encode('ascii') for name, digit in zip(images, 'abc'))
         one, two = (fragments / f'{name}.lock' for name in ('one', 'two'))
         for invalid, marker in (({one: first + second}, b'one.lock'), ({one: first, two: first}, b'service/backend')):
             for file, contents in invalid.items():
@@ -197,8 +230,9 @@ def check_promotion_fragments():
         (nested / two.name).unlink()
         nested.rmdir()
         two.write_bytes(second)
+        (fragments / 'snapshot.lock').write_bytes(snapshot)
         result = promote()
-        assert result.returncode == 0 and lock.read_bytes() == first + second, result
+        assert result.returncode == 0 and lock.read_bytes() == snapshot + first + second, result
         assert all(f'sha256:{digit * 64}' in base.read_text(encoding='utf-8') for digit in ('a', 'b'))
     print('PASS promotion accepts only disjoint single-image fragments before writing metadata')
 
@@ -206,6 +240,18 @@ check_promotion_fragments()
 
 def check_wave_handoff():
     workflow = yaml.safe_load((root / '.github/workflows/images.yml').read_text(encoding='utf-8'))
+    discover = next(step for step in workflow['jobs']['discover']['steps'] if step.get('id') == 'set')
+    with tempfile.TemporaryDirectory(prefix='chaimir-image-matrix-') as directory:
+        output = Path(directory) / 'output'
+        command = "$ErrorActionPreference = 'Stop'\n$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\n" + discover['run']
+        result = subprocess.run([powershell, '-NoProfile', '-Command', command],
+                                cwd=root, capture_output=True, env=os.environ | {
+                                    'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_OUTPUT': str(output)})
+        assert result.returncode == 0, result
+        entries = [entry for line in output.read_text(encoding='utf-8-sig').splitlines()
+                   for entry in json.loads(line.split('=', 1)[1])['include']]
+        snapshot_entry, = (entry for entry in entries if entry['logical'] == 'infra/snapshot-controller')
+        assert not snapshot_entry['required_candidates'], snapshot_entry
     steps = workflow['jobs']['merge-digest-batch']['steps']
     download = next(step for step in steps if step.get('uses', '').startswith('actions/download-artifact@'))
     upload = next(step for step in steps if step.get('id') == 'upload-digests')
@@ -237,7 +283,7 @@ def check_wave_handoff():
         result = run_gate()
         assert result.returncode == 0, result
         assert before == {file.relative_to(workspace): file.read_bytes() for file in workspace.rglob('*.lock')}
-    print('PASS common image wave checks the matrix and hands off the original fragments')
+    print('PASS common image matrix includes the snapshot controller and waves hand off the original fragments')
 
 check_wave_handoff()
 
