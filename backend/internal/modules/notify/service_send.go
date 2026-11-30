@@ -66,8 +66,8 @@ func (s *Service) Send(ctx context.Context, req contracts.NotifySendRequest) err
 		return err
 	}
 	for _, receiverID := range delivered {
-		if err := s.refreshUnread(ctx, input.TenantID, receiverID); err != nil {
-			logging.ErrorContext(ctx, "刷新通知未读数失败", err.Error(), slog.Int64("tenant_id", input.TenantID), slog.Int64("receiver_id", receiverID))
+		if err := s.publishUnreadHint(ctx, input.TenantID, receiverID); err != nil {
+			logging.ErrorContext(ctx, "发布通知刷新提示失败", err.Error(), slog.Int64("tenant_id", input.TenantID), slog.Int64("receiver_id", receiverID))
 		}
 	}
 	return nil

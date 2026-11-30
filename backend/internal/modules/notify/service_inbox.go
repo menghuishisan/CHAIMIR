@@ -68,8 +68,8 @@ func (s *Service) MarkRead(ctx context.Context, notificationID int64) (Notificat
 	if err != nil {
 		return NotificationDTO{}, apperr.ErrNotifyInboxNotFound.WithCause(err)
 	}
-	if err := s.refreshUnread(ctx, id.TenantID, id.AccountID); err != nil {
-		logging.ErrorContext(ctx, "刷新通知未读数失败", err.Error(), slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
+	if err := s.publishUnreadHint(ctx, id.TenantID, id.AccountID); err != nil {
+		logging.ErrorContext(ctx, "发布通知刷新提示失败", err.Error(), slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
 	}
 	return out, nil
 }
@@ -85,8 +85,8 @@ func (s *Service) MarkAllRead(ctx context.Context) error {
 	}); err != nil {
 		return apperr.ErrNotifyInboxQueryInvalid.WithCause(err)
 	}
-	if err := s.refreshUnread(ctx, id.TenantID, id.AccountID); err != nil {
-		logging.ErrorContext(ctx, "刷新通知未读数失败", err.Error(), slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
+	if err := s.publishUnreadHint(ctx, id.TenantID, id.AccountID); err != nil {
+		logging.ErrorContext(ctx, "发布通知刷新提示失败", err.Error(), slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
 	}
 	return nil
 }
@@ -106,8 +106,8 @@ func (s *Service) DeleteNotification(ctx context.Context, notificationID int64) 
 	if err != nil {
 		return NotificationDTO{}, apperr.ErrNotifyInboxNotFound.WithCause(err)
 	}
-	if err := s.refreshUnread(ctx, id.TenantID, id.AccountID); err != nil {
-		logging.ErrorContext(ctx, "刷新通知未读数失败", err.Error(), slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
+	if err := s.publishUnreadHint(ctx, id.TenantID, id.AccountID); err != nil {
+		logging.ErrorContext(ctx, "发布通知刷新提示失败", err.Error(), slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
 	}
 	return out, nil
 }
@@ -152,13 +152,9 @@ func (s *Service) UpsertPreference(ctx context.Context, req PreferenceRequest) (
 	return out, err
 }
 
-// refreshUnread 重算未读数并通过统一实时通道推送给用户。
-func (s *Service) refreshUnread(ctx context.Context, tenantID, accountID int64) error {
-	unread, err := s.countUnread(ctx, tenantID, accountID)
-	if err != nil {
-		return err
-	}
-	return s.publishPush(ctx, tenantID, personalNotifyTopic(tenantID, accountID), map[string]any{"type": "unread", "unread": unread})
+// publishUnreadHint 只通知客户端重读权威 HTTP 资源，不附带派生计数。
+func (s *Service) publishUnreadHint(ctx context.Context, tenantID, accountID int64) error {
+	return s.publishPush(ctx, tenantID, personalNotifyTopic(tenantID, accountID), map[string]string{"type": "unread"})
 }
 
 // countUnread 在租户事务中读取用户未读站内信数量。

@@ -55,7 +55,7 @@ test('M10 ignores personal, foreign, malformed and non-envelope frames after con
   feed.receive(ack)
   for (const frame of [
     '{', 'null', '[]',
-    JSON.stringify({ topic: 'tenant:10:notify:21', payload: { type: 'unread', unread: 2 } }),
+    JSON.stringify({ topic: 'tenant:10:notify:21', payload: { type: 'unread' } }),
     JSON.stringify({ topic: otherTopic, payload: { contest_id: '55' } }),
     JSON.stringify({ type: 'subscribed', topics: topic }),
     JSON.stringify({ topic }),
@@ -80,7 +80,7 @@ test('inbox waits for the server-owned personal topic and never applies pushed c
   const calls: unknown[][] = []
   const feed = setup(t, { kind: 'inbox' })
   const receive = (frame: string) => feed.receive(frame, (...args: unknown[]) => { calls.push(args) })
-  const hint = JSON.stringify({ topic: inboxTopic, payload: { type: 'unread', unread: 999 } })
+  const hint = JSON.stringify({ topic: inboxTopic, payload: { type: 'unread' } })
   assert.equal(feed.open(), undefined)
   receive(hint)
   receive(ack)
