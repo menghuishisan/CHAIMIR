@@ -36,14 +36,22 @@ interface FilesPanelProps {
   available: boolean
 }
 
+type FileSelection = Readonly<{ path: string }>
+
+interface FileDraft {
+  selection: FileSelection
+  content: string
+  revision: number
+}
+
 // 按需读取单层目录，避免大工程递归请求整棵树。
 export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPanelProps) {
   const [path, setPath] = useState('.')
   const [entries, setEntries] = useState<SandboxFileEntry[]>([])
   const [directoryLoading, setDirectoryLoading] = useState(true)
   const [directoryError, setDirectoryError] = useState<string>()
-  const [openPath, setOpenPath] = useState<string>()
-  const [fileReadVersion, setFileReadVersion] = useState(0)
+  const [selection, setSelection] = useState<FileSelection>()
+  const openPath = selection?.path
   const [dirty, setDirty] = useState(false)
   const [busy, setBusy] = useState(false)
   const [confirmReload, setConfirmReload] = useState(false)
@@ -59,10 +67,7 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
   const busyRef = useRef(false)
   const dirtyRef = useRef(false)
   const editVersionRef = useRef(0)
-  // 编辑版本只属于实际读入或写入的内容,不能由详情轮询或归档保存推进。
-  const fileRevisionRef = useRef(0)
-  // 编辑内容放进 ref:Monaco 的 onChange 回调在装配时固定,不能依赖闭包里的 state
-  const contentRef = useRef('')
+  const draftRef = useRef<FileDraft>(undefined)
 
   // 事件门禁同步更新，不等待 React 渲染。
   const markDirty = useCallback((value: boolean) => {
@@ -123,11 +128,10 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
         return
       }
       const nextContent = decodeUtf8Base64(file.content_base64)
-      contentRef.current = nextContent
-      fileRevisionRef.current = file.workspace_revision
-      setOpenPath(file.relative_path)
+      const nextSelection = { path: file.relative_path }
+      draftRef.current = { selection: nextSelection, content: nextContent, revision: file.workspace_revision }
+      setSelection(nextSelection)
       markDirty(false)
-      setFileReadVersion((version) => version + 1)
     } catch (error) {
       if (request !== fileRequestRef.current) return
       setPanelError(
@@ -136,34 +140,36 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
     }
   }
 
-  // 每次成功读取都重建编辑器,同路径重读也必须显示本次内容与语言。
-  useEffect(() => {
+  // Dispose during the commit so the previous editor cannot outlive its displayed selection.
+  useLayoutEffect(() => {
     const host = editorHost.current
-    if (!host || openPath === undefined) return
+    const draft = draftRef.current
+    if (!host || !draft || draft.selection !== selection) return
     let disposed = false
     let mounted: MountedEditor | undefined
+    const ownsDraft = () => !disposed && draftRef.current === draft
     setEditorError(undefined)
 
     void mountMonacoEditor(host, {
-      value: contentRef.current,
-      language: languageFor(openPath),
+      value: draft.content,
+      language: languageFor(draft.selection.path),
       readOnly: !editable,
       onChange: (value) => {
-        if (disposed) return
-        contentRef.current = value
+        if (!ownsDraft()) return
+        draft.content = value
         editVersionRef.current += 1
         markDirty(true)
       },
     })
       .then((editor) => {
-        if (disposed) {
+        if (!ownsDraft()) {
           editor.dispose()
           return
         }
         mounted = editor
       })
       .catch((error) => {
-        if (!disposed) {
+        if (ownsDraft()) {
           setEditorError(
             userFacingErrorMessage(error, '编辑器没有加载成功,请检查网络后重新加载页面。')
           )
@@ -174,7 +180,7 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
       disposed = true
       mounted?.dispose()
     }
-  }, [editable, fileReadVersion, markDirty, openPath])
+  }, [editable, markDirty, selection])
 
   // 禁用时仍登记快捷键，拦下浏览器的「另存网页」。
   useWorkbenchShortcuts([
@@ -198,15 +204,16 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
     setBusy(true)
     setPanelError(undefined)
     try {
-      if (openPath && dirtyRef.current) {
+      const draft = draftRef.current
+      if (draft && dirtyRef.current) {
         const savedEditVersion = editVersionRef.current
         const written = await workspaceApi.writeFile(sandboxId, {
-          relative_path: openPath,
-          content_base64: encodeUtf8Base64(contentRef.current),
-          expected_revision: fileRevisionRef.current,
+          relative_path: draft.selection.path,
+          content_base64: encodeUtf8Base64(draft.content),
+          expected_revision: draft.revision,
         })
         if (!isCurrent()) return false
-        fileRevisionRef.current = written.workspace_revision
+        draft.revision = written.workspace_revision
         markDirty(editVersionRef.current !== savedEditVersion)
       }
       if (dirtyRef.current) {
