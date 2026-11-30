@@ -1044,3 +1044,9 @@
 - 基线 `f6b39f60`：替身回归复现 `-DigestLock` 将尚未晋升的摘要同时写入部署和后端环境，`-Images` 部分验签也能用单条结果覆盖两份完整证明。
 - 保留一个扫描、签名与验签流程。候选文档入口改为显式交付 `-DigestFragmentsDir`，只由晋升器更新正式工件；私有化 Make 入口显式 `-RefreshEnv`，只消费正式锁全量，全部通过后重读锁再写两份环境。删除默认回写、`-NoEnvWrite` 及首次固定上游的单独输出判断。按正式调用方及拒绝顺序复核；未另跑独立代理复审。
 - PASS（2026-12-01）：完整引导元数据回归覆盖冲突输出、候选覆盖、部分选择和环境缺失提前拒绝，候选成功不回写，验签失败与重证期间正式锁漂移不回写，全量成功才替换两份证明。Make dry-run、PowerShell AST、Bash 语法、11 项工程审计和 Git 差异检查通过。NOT_RUN：真实 Harbor/Trivy/Cosign、托管 CI、Docker、数据库、镜像、组合及浏览器；未修改真实环境的锁与证明。
+
+## 本地镜像证明确认宿主执行边界
+
+- 基线 `46dd3dab`：`make -n OS=Linux image-attestations-generate` 仍输出 Windows `powershell`；验签 Compose 直接选 `docker.exe`，绕过已经负责宿主可执行文件选择的 `Invoke-ChaimirDocker`。
+- 私有化 Make 目标复用现有宿主 PowerShell 选择，仓库根目录由脚本位置解析，不再从 Bash `pwd` 传给 PowerShell。候选与私有化共用的 Compose 调用迁至现有有界 Docker 入口，保留 Compose 参数、单次预算、重试、工作目录和作用域环境；反查构建、拉取及 Windows Desktop 专用脚本，未改变原有各自调用契约。未另跑独立代理复审。
+- PASS（2026-12-01）：完整引导元数据回归的 Windows/Linux Make dry-run、Windows 受控 Compose 命令及工作目录/预算/扫描锁/密钥透传、原生进程与既有构建回拉回归；PowerShell AST、Bash 语法、11 项工程审计和 Git 差异检查通过。NOT_RUN：Linux PowerShell 原生进程、真实 Docker/Harbor/镜像、托管 CI、真实依赖组合及浏览器。

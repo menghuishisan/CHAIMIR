@@ -183,7 +183,7 @@ function Invoke-ComposeTool {
         "-f", "image-supply-chain.compose.yaml", "run", "--rm", $Tool
     ) + $ToolArgs
     for ($attempt = 1; $attempt -le $ToolMaxAttempts; $attempt++) {
-        $result = Invoke-ChaimirProcess -FilePath 'docker.exe' -Arguments $composeArgs `
+        $result = Invoke-ChaimirDocker -Arguments $composeArgs `
             -TimeoutSeconds $ToolTimeoutSeconds -WorkingDirectory (Join-Path $RepoRoot 'deploy') -Environment $toolEnvironment
         if ($result.Text) { Write-Output $result.Text }
         if ($result.Code -eq 0) { return }

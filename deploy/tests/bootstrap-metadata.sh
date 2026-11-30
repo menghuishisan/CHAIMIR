@@ -12,6 +12,12 @@ for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certg
   printf '%s %s\n' "$image" "$digest" >> "$tmp/lock"
 done
 dry_run() { make -n "IMAGE_DIGEST_LOCK=$lock" "$@" > "$tmp/render" 2>&1; }
+for host in Windows_NT Linux; do
+  expected_shell=pwsh
+  if [[ $host == Windows_NT ]]; then expected_shell=powershell; fi
+  dry_run "OS=$host" image-attestations-generate
+  grep -Eq "^$expected_shell -NoProfile .* -File scripts/image-attestations-generate\.ps1 .* -RefreshEnv " "$tmp/render"
+done
 dry_run external-secrets-up ingress-up gvisor-check snapshot-up || { cat "$tmp/render" >&2; exit 1; }
 for image in infra/external-secrets base/chain-tools infra/snapshot-controller; do
   grep -Fq "$image@$digest" "$tmp/render"
@@ -352,7 +358,17 @@ def check_local_attestation_handoff():
         stub = r'''
 function Invoke-ChaimirProcess {
     param($FilePath, $Arguments, $TimeoutSeconds, $WorkingDirectory, $Environment)
-    if ($FilePath -ne 'docker.exe') { throw "Unexpected subprocess: $FilePath" }
+    $expectedDocker = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'docker.exe' } else { 'docker' }
+    if ($FilePath -cne $expectedDocker) { throw "Unexpected subprocess: $FilePath" }
+    if ($TimeoutSeconds -ne 17 -or $Arguments[0] -ne 'compose' -or $Arguments[4] -ne $env:EXPECTED_CONFIG -or
+        $WorkingDirectory -ne (Join-Path $PWD.Path 'deploy')) { throw 'Compose invocation lost its config, timeout, or working directory' }
+    $scannerLock = Read-ChaimirTrivyLock -RepoRoot $PWD.Path
+    foreach ($key in $scannerLock.Keys) {
+        if ($Environment[$key] -cne $scannerLock[$key]) { throw "Missing locked scanner input: $key" }
+    }
+    if ($Environment['COSIGN_PRIVATE_KEY_PASSWORD'] -cne 'fixture' -or
+        $Environment['SUPPLY_CHAIN_TRIVY_CACHE_SCOPE'] -cnotmatch '^[0-9a-f]{64}$' -or
+        -not [IO.Path]::IsPathRooted($Environment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'])) { throw 'Compose invocation lost its scoped environment' }
     [IO.File]::AppendAllText($env:TOOL_LOG, ($Arguments -join ' ') + "`n")
     $verifyingFrontend = ('verify-attestation' -in $Arguments -and $Arguments[-1] -like '*/service/frontend@*')
     if ($verifyingFrontend -and $env:DRIFT_LOCK -eq '1') {
@@ -383,12 +399,12 @@ function Invoke-ChaimirProcess {
         expected = {f'{name.replace("/", "_")}.lock': f'{name} {digest}\n'.encode('ascii') for name in names}
         command = ('& $env:ATTEST -RepoRoot $PWD.Path -ConfigPath ./config.env -SecretPath ./secret.env '
                    '-DigestLock ./candidate.lock -Images @("service/backend", "service/frontend") '
-                   '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -ToolMaxAttempts 1')
+                   '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -ToolMaxAttempts 1 -ToolTimeoutSeconds 17')
         delivery = repo / 'proof/delivery/fragments'
 
         def attest(fail=False, invocation=command, drift=False):
             return subprocess.run([powershell, '-NoProfile', '-Command', invocation], cwd=repo, capture_output=True,
-                                  env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log),
+                                  env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log), 'EXPECTED_CONFIG': str(config),
                                                     'FAIL_VERIFY': '1' if fail else '0',
                                                     'DRIFT_LOCK': '1' if drift else '0'})
 
@@ -440,7 +456,7 @@ function Invoke-ChaimirProcess {
         old_proofs = 'PLATFORM_IMAGE_ATTESTATIONS_JSON=[{"fixture":"old"}]\n'
         config_before = config.read_text(encoding='ascii') + old_proofs
         base = ('& $env:ATTEST -RepoRoot $PWD.Path -ConfigPath ./config.env -SecretPath ./secret.env '
-                '-EvidenceDir refresh-proof -ToolMaxAttempts 1')
+                '-EvidenceDir refresh-proof -ToolMaxAttempts 1 -ToolTimeoutSeconds 17')
         calls = tool_log.read_bytes()
         invalid_modes = ('', '-DigestLock ./candidate.lock', '-Images @("service/backend")',
                          '-RefreshEnv -DigestLock ./candidate.lock', '-RefreshEnv -Images @("service/backend")',

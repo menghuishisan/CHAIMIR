@@ -207,7 +207,7 @@ cd deploy
 make image-attestations-generate
 ```
 
-该目标以 `-RefreshEnv` 运行，通过容器化 Trivy/Cosign 扫描、生成 CycloneDX SBOM、签名镜像、签署 SBOM 证明并分别验证正式锁中的全部镜像，再把
+该目标在 Windows 使用 `powershell`，在其他宿主使用 `pwsh`，以 `-RefreshEnv` 运行。通过容器化 Trivy/Cosign 扫描、生成 CycloneDX SBOM、签名镜像、签署 SBOM 证明并分别验证正式锁中的全部镜像，再把
 `PLATFORM_IMAGE_ATTESTATIONS_JSON` 同步回写到 `deploy/config/chaimir.env` 与
 `backend/.env`。Cosign 私钥目录固定由 `SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR` 指向,默认是
 `deploy/config/cosign/`;Docker registry 认证目录由 `SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR`

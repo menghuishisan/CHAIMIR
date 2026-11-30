@@ -387,10 +387,13 @@ function Invoke-ChaimirProcess {
 function Invoke-ChaimirDocker {
     param(
         [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Arguments,
-        [int]$TimeoutSeconds = 300
+        [int]$TimeoutSeconds = 300,
+        [string]$WorkingDirectory,
+        [hashtable]$Environment = @{}
     )
     $docker = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'docker.exe' } else { 'docker' }
-    return Invoke-ChaimirProcess -FilePath $docker -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
+    return Invoke-ChaimirProcess -FilePath $docker -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds `
+        -WorkingDirectory $WorkingDirectory -Environment $Environment
 }
 
 # Get-ChaimirInternalImageBuildArguments 返回内部构建镜像参数到逻辑镜像名的唯一映射。
