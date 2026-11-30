@@ -1,43 +1,20 @@
 # 本脚本合并已验证镜像 digest 片段,并同步仓库内唯一的静态镜像引用。
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$RepoRoot = "",
     [Parameter(Mandatory = $true)]
     [string]$FragmentsPath,
-    [string]$DigestLockPath = "",
-    [string]$ExpectedDigestLockPath = "",
-    [string[]]$KustomizePaths = @(),
-    [string[]]$EnvPaths = @(),
-    [string]$SimAdapterEnvKey = "SIM_BACKEND_STDIO_ADAPTERS_JSON",
-    [string[]]$AttestationEnvPaths = @()
+    [string]$ExpectedDigestLockPath = ""
 )
 
 $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
-    $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+    $RepoRoot = Join-Path $PSScriptRoot ".."
 }
+$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).ProviderPath
 Import-Module (Join-Path $PSScriptRoot "lib\ImageMetadata.psm1") -Force
 
-if ([string]::IsNullOrWhiteSpace($DigestLockPath)) {
-    $DigestLockPath = Join-Path $RepoRoot "images\image-digests.lock"
-}
-if ($KustomizePaths.Count -eq 0) {
-    $KustomizePaths = @(
-        (Join-Path $RepoRoot "deploy\base\kustomization.yaml"),
-        (Join-Path $RepoRoot "deploy\components\middleware\kustomization.yaml")
-    )
-}
-if ($EnvPaths.Count -eq 0) {
-    $EnvPaths = @(
-        (Join-Path $RepoRoot "backend\.env.example"),
-        (Join-Path $RepoRoot "deploy\config\chaimir.env")
-    )
-}
-if ($AttestationEnvPaths.Count -eq 0) {
-    $AttestationEnvPaths = @(
-        (Join-Path $RepoRoot "deploy\config\chaimir.env"),
-        (Join-Path $RepoRoot "backend\.env")
-    ) | Where-Object { Test-Path -LiteralPath $_ }
-}
+$lockPath = Join-Path $RepoRoot "images\image-digests.lock"
 
 # Get-KustomizeLogicalImage 将部署占位名映射到镜像治理目录的逻辑名。
 function Get-KustomizeLogicalImage {
@@ -120,9 +97,9 @@ function Update-KustomizeDigests {
 function Update-SimAdapterDigests {
     param(
         $Document,
-        [string]$Key,
         [hashtable]$Digests
     )
+    $key = 'SIM_BACKEND_STDIO_ADAPTERS_JSON'
     $path = $Document.Path
     $lines = $Document.Lines
     $matched = $false
@@ -218,7 +195,7 @@ foreach ($image in $fragments.Keys) {
     }
 }
 
-$merged = Read-ChaimirDigestLock -Path $DigestLockPath -Required
+$merged = Read-ChaimirDigestLock -Path $lockPath -Required
 if ($ExpectedDigestLockPath) {
     $expected = Read-ChaimirDigestLock -Path $ExpectedDigestLockPath -Required
     foreach ($image in $fragments.Keys) {
@@ -243,36 +220,33 @@ foreach ($image in $merged.Keys) {
     }
 }
 
-$pathComparer = if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
-    [System.StringComparer]::OrdinalIgnoreCase
-} else {
-    [System.StringComparer]::Ordinal
+$kustomizations = @(
+    (Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\base\kustomization.yaml"))
+    (Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\components\middleware\kustomization.yaml"))
+)
+$backendExample = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "backend\.env.example")
+$deployEnv = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\config\chaimir.env")
+$backendEnvPath = Join-Path $RepoRoot "backend\.env"
+$proofEnvs = @($deployEnv)
+$documents = $kustomizations + @($backendExample, $deployEnv)
+if (Test-Path -LiteralPath $backendEnvPath) {
+    $backendEnv = Read-ChaimirProjectionDocument -Path $backendEnvPath
+    $proofEnvs += $backendEnv
+    $documents += $backendEnv
 }
-$documents = [System.Collections.Generic.Dictionary[string, object]]::new($pathComparer)
-$lockPath = (Resolve-Path -LiteralPath $DigestLockPath).ProviderPath
-$KustomizePaths = @(foreach ($path in $KustomizePaths) { (Resolve-Path -LiteralPath $path).ProviderPath })
-$EnvPaths = @(foreach ($path in $EnvPaths) { (Resolve-Path -LiteralPath $path).ProviderPath })
-$AttestationEnvPaths = @(foreach ($path in $AttestationEnvPaths) { (Resolve-Path -LiteralPath $path).ProviderPath })
-foreach ($path in ($KustomizePaths + $EnvPaths + $AttestationEnvPaths)) {
-    if ($pathComparer.Equals($path, $lockPath)) {
-        throw "投影目标不能与正式摘要锁相同: $path"
-    }
-    if (-not $documents.ContainsKey($path)) {
-        $documents.Add($path, (Read-ChaimirProjectionDocument -Path $path))
-    }
+
+foreach ($document in $kustomizations) {
+    Update-KustomizeDigests -Document $document -Digests $merged
 }
-foreach ($kustomizePath in $KustomizePaths) {
-    Update-KustomizeDigests -Document $documents[$kustomizePath] -Digests $merged
+foreach ($document in @($backendExample, $deployEnv)) {
+    Update-SimAdapterDigests -Document $document -Digests $merged
 }
-foreach ($envPath in $EnvPaths) {
-    Update-SimAdapterDigests -Document $documents[$envPath] -Key $SimAdapterEnvKey -Digests $merged
-}
-foreach ($envPath in $AttestationEnvPaths) {
-    Update-ImageAttestations -Document $documents[$envPath] -Digests $merged -VerifiedDigests $fragments
+foreach ($document in $proofEnvs) {
+    Update-ImageAttestations -Document $document -Digests $merged -VerifiedDigests $fragments
 }
 
 Write-ChaimirDigestLock -Path $lockPath -Items $merged
-foreach ($document in $documents.Values) {
+foreach ($document in $documents) {
     Write-ChaimirProjectionDocument -Document $document
 }
 

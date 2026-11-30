@@ -198,28 +198,43 @@ def check_promotion_fragments():
             manifest = Path('images') / image / 'manifest.yaml'
             (repo / manifest).parent.mkdir(parents=True)
             shutil.copyfile(root / manifest, repo / manifest)
-        lock = repo / 'formal.lock'
+        lock = repo / 'images/image-digests.lock'
         lock.write_bytes(b'')
-        base = repo / 'base.yaml'
-        base.write_bytes(('# miroir v\u00e9rifi\u00e9\nimages:\n' + ''.join(
-            f'  - name: chaimir/{name.removeprefix("service/")}\n    newName: registry.example.test/{name}\n'
-            for name in (*images[:2], 'infra/upstream'))).rstrip('\n').encode('utf-8'))
-        config = repo / 'config.env'
-        original = ('IMAGE_REGISTRY=registry.example.test\n'
-                    'PLATFORM_IMAGE_ATTESTATIONS_JSON=[]\n'
-                    'SIM_BACKEND_STDIO_ADAPTERS_JSON=[{"image":"registry.example.test/service/backend@sha256:' + '0' * 64 + '"}]\n')
+        base = repo / 'deploy/base/kustomization.yaml'
+        middleware = repo / 'deploy/components/middleware/kustomization.yaml'
+        for path, names in ((base, images[:2]), (middleware, ('infra/upstream',))):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(('# miroir v\u00e9rifi\u00e9\nimages:\n' + ''.join(
+                f'  - name: chaimir/{name.removeprefix("service/")}\n    newName: registry.example.test/{name}\n'
+                for name in names)).rstrip('\n').encode('utf-8'))
+        config = repo / 'deploy/config/chaimir.env'
+        config.parent.mkdir()
+        example = repo / 'backend/.env.example'
+        example.parent.mkdir()
+        local_config = repo / 'backend/.env'
+        adapter = 'SIM_BACKEND_STDIO_ADAPTERS_JSON'
+        adapters = f'{adapter}=[{{"image":"registry.example.test/service/backend@sha256:{"0" * 64}"}}]\n'
+        key = 'PLATFORM_IMAGE_ATTESTATIONS_JSON'
+        proof_env = f'IMAGE_REGISTRY=registry.example.test\n{key}=[]\n'
+        original = proof_env + adapters
+        example.write_bytes(f'{key}=[]\n{adapters}'.encode('ascii'))
+
         def write_config(text):
             config.write_bytes(text.replace('\n', '\r\n').encode('utf-8-sig'))
 
+        required = (lock, base, middleware, example, config)
+
+        def files_before():
+            return {file: file.read_bytes() if file.exists() else None for file in (*required, local_config)}
+
         write_config(original)
-        before = {file: file.read_bytes() for file in (lock, base, config)}
+        before = files_before()
         fragments = repo / 'fragments'
         fragments.mkdir()
-        command = ('& $env:SYNC -RepoRoot $PWD.Path -FragmentsPath ./fragments -DigestLockPath ./formal.lock '
-                   '-KustomizePaths ./base.yaml -EnvPaths ./config.env -AttestationEnvPaths (Join-Path $PWD.Path config.env)')
+        command = '& $env:SYNC -RepoRoot $PWD.Path -FragmentsPath ./fragments'
 
-        def promote():
-            return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=repo, capture_output=True,
+        def promote(options=''):
+            return subprocess.run([powershell, '-NoProfile', '-Command', command + options], cwd=repo, capture_output=True,
                                   env=os.environ | {'SYNC': str(sync)})
 
         first, second, snapshot = (f'{name} sha256:{digit * 64}\n'.encode('ascii') for name, digit in zip(images, 'abc'))
@@ -229,7 +244,7 @@ def check_promotion_fragments():
                 file.write_bytes(contents)
             result = promote()
             assert result.returncode != 0 and marker in result.stderr, result
-            assert all(file.read_bytes() == contents for file, contents in before.items()), result
+            assert files_before() == before, result
             for file in invalid:
                 file.unlink()
 
@@ -239,30 +254,54 @@ def check_promotion_fragments():
         (nested / two.name).write_bytes(second)
         result = promote()
         assert result.returncode != 0 and b'nested' in result.stderr, result
-        assert all(file.read_bytes() == contents for file, contents in before.items()), result
+        assert files_before() == before, result
         (nested / two.name).unlink()
         nested.rmdir()
         two.write_bytes(second)
         (fragments / 'snapshot.lock').write_bytes(snapshot)
-        key = 'PLATFORM_IMAGE_ATTESTATIONS_JSON'
+        for missing in required:
+            missing.unlink()
+            rejected = files_before()
+            result = promote()
+            assert result.returncode != 0 and missing.name.encode('ascii') in result.stderr, (missing, result)
+            assert files_before() == rejected, result
+            missing.write_bytes(before[missing])
+        example.write_bytes(b'\xff')
+        rejected = files_before()
+        result = promote()
+        assert result.returncode != 0 and b'GetString' in result.stderr, result
+        assert files_before() == rejected, result
+        example.write_bytes(before[example])
+        for option in ('DigestLockPath', 'KustomizePaths', 'EnvPaths', 'AttestationEnvPaths', 'SimAdapterEnvKey'):
+            result = promote(f' -{option} ignored')
+            assert result.returncode != 0 and b'NamedParameterNotFound' in result.stderr, (option, result)
+            assert files_before() == before, result
+        expected = repo / 'source.lock'
+        expected.write_bytes(f'service/backend sha256:{"f" * 64}\n'.encode('ascii'))
+        result = promote(' -ExpectedDigestLockPath ./source.lock')
+        assert result.returncode != 0 and b'service/backend' in result.stderr, result
+        assert files_before() == before, result
+        expected.write_bytes(before[lock])
         for invalid_proof, marker in (('', key), (f'{key}=[]\n{key}=[]\n', key),
                                       (f'{key}=["foreign/image"]\n', key), (f'{key}=[{{\n', 'ConvertFrom-Json')):
             write_config(original.replace(f'{key}=[]\n', invalid_proof))
-            rejected = {file: file.read_bytes() for file in (lock, base, config)}
+            rejected = files_before()
             result = promote()
             assert result.returncode != 0 and marker.encode('ascii') in result.stderr, result
-            changed = [file.name for file, contents in rejected.items() if file.read_bytes() != contents]
-            assert not changed, f'promotion changed {changed} after rejecting a proof projection'
+            assert files_before() == rejected, result
         write_config(original)
-        result = promote()
+        result = promote(' -ExpectedDigestLockPath ./source.lock')
         assert result.returncode == 0 and lock.read_bytes() == snapshot + first + second, result
+        assert expected.read_bytes() == b'' and not local_config.exists(), result
         base_bytes = base.read_bytes()
         assert base_bytes.startswith('# miroir v\u00e9rifi\u00e9\n'.encode('utf-8')) and not base_bytes.endswith(b'\n')
         assert all(f'sha256:{digit * 64}'.encode('ascii') in base_bytes for digit in ('a', 'b'))
         config_bytes = config.read_bytes()
         assert config_bytes.startswith(b'\xef\xbb\xbf') and config_bytes.count(b'\r\n') == config_bytes.count(b'\n') == 3
         env = dict(line.split('=', 1) for line in config_bytes.decode('utf-8-sig').splitlines())
-        assert json.loads(env['SIM_BACKEND_STDIO_ADAPTERS_JSON'])[0]['image'].endswith('sha256:' + 'a' * 64)
+        assert json.loads(env[adapter])[0]['image'].endswith('sha256:' + 'a' * 64)
+        example_env = dict(line.split('=', 1) for line in example.read_text(encoding='utf-8').splitlines())
+        assert example_env == {key: '[]', adapter: env[adapter]}, example_env
         assert len(json.loads(env[key])) == 3
 
         upstream = repo / 'images/infra/upstream/manifest.yaml'
@@ -272,11 +311,11 @@ def check_promotion_fragments():
                             '  image: testing/image\n  digest: sha256:' + 'd' * 64 + '\n', encoding='ascii')
         for verified in (one, two, fragments / 'snapshot.lock'):
             verified.unlink()
-        before = {file: file.read_bytes() for file in (lock, base, config)}
+        before = files_before()
         (fragments / 'upstream.lock').write_text('infra/upstream sha256:' + 'e' * 64 + '\n', encoding='ascii')
         result = promote()
         assert result.returncode != 0 and b'manifest.upstream.digest' in result.stderr, result
-        assert all(file.read_bytes() == contents for file, contents in before.items()), result
+        assert files_before() == before, result
         upstream_digest = 'sha256:' + 'd' * 64
         (fragments / 'upstream.lock').write_text(f'infra/upstream {upstream_digest}\n', encoding='ascii')
         config_text = config_bytes.decode('utf-8-sig').replace('\r\n', '\n')
@@ -286,22 +325,30 @@ def check_promotion_fragments():
             original_value = backend_proof[field]
             backend_proof[field] = invalid
             write_config(config_text.replace(env[key], json.dumps(records)))
-            rejected = {file: file.read_bytes() for file in (lock, base, config)}
+            rejected = files_before()
             result = promote()
             assert result.returncode != 0 and b'service/backend' in result.stderr, (field, result)
-            assert all(file.read_bytes() == contents for file, contents in rejected.items()), result
+            assert files_before() == rejected, result
             backend_proof[field] = original_value
         backend_proof['trivy_status'] = 'PASSED'
         write_config(config_text.replace(env[key], json.dumps(records)))
+        local_config.write_bytes(proof_env.replace(f'{key}=[]', f'{key}=[{{').encode('ascii'))
+        rejected = files_before()
+        result = promote()
+        assert result.returncode != 0 and b'ConvertFrom-Json' in result.stderr, result
+        assert files_before() == rejected, result
+        local_config.write_bytes((proof_env + adapters).encode('ascii'))
         result = promote()
         assert result.returncode == 0 and f'infra/upstream {upstream_digest}'.encode() in lock.read_bytes(), result
-        projection = next(entry for entry in yaml.safe_load(base.read_bytes())['images'] if entry['name'] == 'chaimir/infra/upstream')
+        projection, = yaml.safe_load(middleware.read_bytes())['images']
         assert projection['digest'] == upstream_digest, projection
         proofs = next(line.split('=', 1)[1] for line in config.read_text(encoding='utf-8-sig').splitlines()
                       if line.startswith('PLATFORM_IMAGE_ATTESTATIONS_JSON='))
         proof = {'image_url': f'registry.example.test/infra/upstream@{upstream_digest}', 'digest': upstream_digest,
                  'cosign_verified': True, 'trivy_status': 'passed'}
         assert json.loads(proofs) == sorted([*records, proof], key=lambda item: item['image_url']), proofs
+        local_env = dict(line.split('=', 1) for line in local_config.read_text(encoding='ascii').splitlines())
+        assert json.loads(local_env[key]) == [proof] and local_env[adapter] == adapters.strip().split('=', 1)[1], local_env
 
         # Isolate the upstream from the build manifests to exercise the strict source contract too.
         source_repo = repo / 'validate-upstream'

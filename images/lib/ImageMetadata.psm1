@@ -203,6 +203,7 @@ function Get-ChaimirImageCatalog {
 # 先在内存完成投影，写回时保留 UTF-8 BOM、换行和末尾换行约定。
 function Read-ChaimirProjectionDocument {
     param([string]$Path)
+    $ErrorActionPreference = 'Stop'
     $bytes = [System.IO.File]::ReadAllBytes($Path)
     $hasUTF8BOM = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
     $offset = if ($hasUTF8BOM) { 3 } else { 0 }
@@ -229,6 +230,7 @@ function Read-ChaimirProjectionDocument {
 
 function Write-ChaimirProjectionDocument {
     param($Document)
+    $ErrorActionPreference = 'Stop'
     $contents = [string]::Join($Document.Newline, $Document.Lines)
     if ($Document.HasTrailingNewline) {
         $contents += $Document.Newline
