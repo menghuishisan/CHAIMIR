@@ -11,6 +11,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 SELECTOR = 'deploy/ci/select-service-images.ps1'
 LOCK = 'images/image-digests.lock'
+TRIVY_LOCK = 'deploy/ci/trivy.env'
+TRIVY_KEYS = ('SUPPLY_CHAIN_TRIVY_IMAGE', 'SUPPLY_CHAIN_TRIVY_DB_REPOSITORY', 'SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY')
 BACKEND = ('backend', 'migrate', 'cron')
 SERVICES = (*BACKEND, 'frontend')
 
@@ -51,6 +53,12 @@ def main():
             (repo / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, repo / path)
         write_lock()
+        trivy_inputs = {key: f'example.invalid/{index}@sha256:' + 'a' * 64 for index, key in enumerate(TRIVY_KEYS)}
+
+        def write_trivy_lock(inputs):
+            write(TRIVY_LOCK, ''.join(f'{key}={value}\n' for key, value in inputs.items()))
+
+        write_trivy_lock(trivy_inputs)
         write('frontend/source.ts')
         write('images/runtime/example/manifest.yaml')
         commit('base')
@@ -75,12 +83,14 @@ def main():
                 want[f'{service}_required'] = str(service in expected).lower()
             assert flags == want, (group, flags, want)
 
-        def scenario(name, *, paths=(), digests=None):
+        def scenario(name, *, paths=(), digests=None, trivy=None):
             git('switch', '--quiet', '--detach', base)
             for path in paths:
                 write(path)
             if digests is not None:
                 write_lock(**digests)
+            if trivy is not None:
+                write_trivy_lock(trivy)
             commit(name)
 
         scenario('root context', paths=('.dockerignore',))
@@ -107,6 +117,30 @@ def main():
         scenario('shared scan input', paths=('deploy/ci/trivy.yaml',))
         check('backend', BACKEND)
         check('frontend', ('frontend',))
+
+        for key in TRIVY_KEYS:
+            scenario(f'{key} changed', trivy=trivy_inputs | {key: trivy_inputs[key][:-1] + 'b'})
+            check('backend', BACKEND)
+            check('frontend', ('frontend',))
+            check('backend', ('cron',), rebuild='cron')
+
+            scenario(f'{key} missing', trivy={k: v for k, v in trivy_inputs.items() if k != key})
+            check('backend', error=key)
+            check('frontend', rebuild='frontend', error=key)
+
+            scenario(f'{key} not pinned', trivy=trivy_inputs | {key: 'example.invalid/image:latest'})
+            check('frontend', error=key)
+
+        scenario('Trivy lock removed')
+        git('rm', '--', TRIVY_LOCK)
+        commit('remove scanner lock')
+        check('backend', error='trivy.env')
+
+        scenario('deployment proof and unrelated settings only')
+        write('deploy/config/chaimir.env', 'PLATFORM_IMAGE_ATTESTATIONS_JSON=[{}]\nGO_MODULE_PROXY=direct\n')
+        commit('update environment configuration only')
+        check('backend')
+        check('frontend')
 
         scenario('promotion only', digests={'service/backend': 'b', 'service/frontend': 'b'})
         check('backend')

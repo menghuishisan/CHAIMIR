@@ -133,6 +133,22 @@ function Read-ChaimirEnvFile {
     return $values
 }
 
+function Read-ChaimirTrivyLock {
+    param([Parameter(Mandatory = $true)][string]$RepoRoot)
+
+    $path = Join-Path $RepoRoot 'deploy/ci/trivy.env'
+    $keys = @('SUPPLY_CHAIN_TRIVY_IMAGE', 'SUPPLY_CHAIN_TRIVY_DB_REPOSITORY', 'SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY')
+    $lock = Read-ChaimirEnvFile -Path $path -RequiredKeys $keys
+    if ($lock.Count -ne $keys.Count) { throw "Unexpected keys in $path" }
+    foreach ($key in $keys) {
+        if ($lock.Keys -cnotcontains $key) { throw "${path}: expected exact key $key" }
+        if ($lock[$key] -cnotmatch '^[a-z0-9._/-]+(?::[0-9]+/[a-z0-9._/-]+)?@sha256:[0-9a-f]{64}$') {
+            throw "${path}: $key must be an immutable image@sha256 reference"
+        }
+    }
+    return $lock
+}
+
 # Get-ChaimirCanonicalRegistry 校验镜像、供应链端点和 Harbor 外部 URL 为同一 HTTPS 入口。
 function Get-ChaimirCanonicalRegistry {
     param([Parameter(Mandatory = $true)][hashtable]$Config)
@@ -198,7 +214,8 @@ function Invoke-ChaimirProcess {
         [Parameter(Mandatory = $true)][AllowEmptyString()][string[]]$Arguments,
         [int]$TimeoutSeconds = 300,
         [string]$WorkingDirectory,
-        [Text.Encoding]$OutputEncoding = [Text.Encoding]::UTF8
+        [Text.Encoding]$OutputEncoding = [Text.Encoding]::UTF8,
+        [hashtable]$Environment = @{}
     )
     if ($TimeoutSeconds -lt 1 -or $TimeoutSeconds -gt 2147483) { throw "原生工具超时必须为1..2147483秒" }
     $process = [Diagnostics.Process]::new()
@@ -207,6 +224,9 @@ function Invoke-ChaimirProcess {
     if ($WorkingDirectory) { $process.StartInfo.WorkingDirectory = $WorkingDirectory }
     $process.StartInfo.Arguments = (($Arguments | ForEach-Object { ConvertTo-ChaimirProcessArgument ([string]$_) }) -join " ")
     $process.StartInfo.UseShellExecute = $false
+    foreach ($key in $Environment.Keys) {
+        $process.StartInfo.EnvironmentVariables[$key] = [string]$Environment[$key]
+    }
     $process.StartInfo.CreateNoWindow = $true
     $process.StartInfo.RedirectStandardOutput = $true
     $process.StartInfo.RedirectStandardError = $true
@@ -470,4 +490,4 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirEnvFile, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Read-ChaimirDigestLock, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Read-ChaimirDigestLock, Write-ChaimirDigestLock

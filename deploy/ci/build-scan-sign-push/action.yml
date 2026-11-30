@@ -89,6 +89,8 @@ runs:
         REQUIRED_CANDIDATES: ${{ inputs.required-candidates }}
       run: |
         Import-Module ./images/lib/ImageMetadata.psm1
+        $trivyLock = Read-ChaimirTrivyLock -RepoRoot .
+        foreach ($key in $trivyLock.Keys) { "$key=$($trivyLock[$key])" >> $env:GITHUB_OUTPUT }
         $prefix = "$env:REGISTRY/"
         if (-not $env:IMAGE.StartsWith($prefix, [StringComparison]::Ordinal)) { throw '镜像必须发布到配置的 Harbor' }
         $logical = $env:IMAGE.Substring($prefix.Length)
@@ -136,30 +138,12 @@ runs:
 
     - name: Trivy 漏洞扫描(高危/严重阻断)
       shell: bash
+      env:
+        TRIVY_IMAGE: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_IMAGE }}
+        TRIVY_DB_REPOSITORY: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_DB_REPOSITORY }}
+        TRIVY_JAVA_DB_REPOSITORY: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY }}
       run: |
         set -euo pipefail
-
-        trivy_image="$(awk -F= '$1 == "SUPPLY_CHAIN_TRIVY_IMAGE" { print $2 }' deploy/config/chaimir.env)"
-        if [[ ! "$trivy_image" =~ @sha256:[0-9a-f]{64}$ ]]; then
-          echo "deploy/config/chaimir.env 缺少 digest 固定的 SUPPLY_CHAIN_TRIVY_IMAGE" >&2
-          exit 1
-        fi
-
-        read_config_value() {
-          local key="$1"
-          awk -F= -v key="$key" '$1 == key { sub(/^[^=]*=/, ""); print; exit }' deploy/config/chaimir.env
-        }
-        trivy_db_repository="$(read_config_value SUPPLY_CHAIN_TRIVY_DB_REPOSITORY)"
-        trivy_java_db_repository="$(read_config_value SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY)"
-        digest_reference='^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$'
-        if [[ ! "$trivy_db_repository" =~ $digest_reference ]]; then
-          echo "deploy/config/chaimir.env 的 SUPPLY_CHAIN_TRIVY_DB_REPOSITORY 必须是 image@sha256:<64 hex>" >&2
-          exit 1
-        fi
-        if [[ ! "$trivy_java_db_repository" =~ $digest_reference ]]; then
-          echo "deploy/config/chaimir.env 的 SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY 必须是 image@sha256:<64 hex>" >&2
-          exit 1
-        fi
 
         logical="${{ inputs.image }}"
         logical="${logical#${{ inputs.registry }}/}"
@@ -200,9 +184,8 @@ runs:
         docker run --rm \
           -v /var/run/docker.sock:/var/run/docker.sock \
           -v "$GITHUB_WORKSPACE:/workspace:ro" \
-          -e "TRIVY_DB_REPOSITORY=$trivy_db_repository" \
-          -e "TRIVY_JAVA_DB_REPOSITORY=$trivy_java_db_repository" \
-          "$trivy_image" image \
+          -e TRIVY_DB_REPOSITORY -e TRIVY_JAVA_DB_REPOSITORY \
+          "${TRIVY_IMAGE:?}" image \
             --config /workspace/deploy/ci/trivy.yaml \
             --format table \
             "${skip_args[@]}" \
@@ -211,9 +194,8 @@ runs:
         docker run --rm \
           -v /var/run/docker.sock:/var/run/docker.sock \
           -v "$RUNNER_TEMP:/output" \
-          -e "TRIVY_DB_REPOSITORY=$trivy_db_repository" \
-          -e "TRIVY_JAVA_DB_REPOSITORY=$trivy_java_db_repository" \
-          "$trivy_image" image \
+          -e TRIVY_DB_REPOSITORY -e TRIVY_JAVA_DB_REPOSITORY \
+          "${TRIVY_IMAGE:?}" image \
             --format cyclonedx \
             --output /output/chaimir-image-sbom.cdx.json \
             "${{ inputs.image }}:${{ inputs.tag }}"

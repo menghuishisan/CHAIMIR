@@ -17,6 +17,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 Import-Module (Join-Path $RepoRoot "images\lib\ImageMetadata.psm1") -Force
 Assert-ChaimirImageSelection -Images $Images
 
@@ -55,7 +56,6 @@ $EvidenceDir = if ([System.IO.Path]::IsPathRooted($EvidenceDir)) {
     [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $EvidenceDir))
 }
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
-$script:evidenceHostDir = $EvidenceDir
 
 # Remove-ArtifactIfPresent 只清理本轮明确命名的旧产物；删除失败必须阻断证明流程。
 function Remove-ArtifactIfPresent {
@@ -204,11 +204,6 @@ function Get-TrivyHighCriticalCounts {
     return [pscustomobject]@{ High = $high; Critical = $critical }
 }
 
-function Invoke-DockerProcess {
-    param([string[]]$Arguments, [int]$TimeoutSeconds)
-    Invoke-ChaimirProcess -FilePath 'docker.exe' -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds -WorkingDirectory (Join-Path $RepoRoot 'deploy')
-}
-
 # Invoke-ComposeTool 通过统一 Docker Compose 入口运行 Trivy/Cosign。
 function Invoke-ComposeTool {
     param(
@@ -216,68 +211,45 @@ function Invoke-ComposeTool {
         [string[]]$ToolArgs,
         [string]$Context
     )
-    Push-Location (Join-Path $RepoRoot "deploy")
-    try {
-        $args = @(
-            "compose",
-            "--project-name", "chaimir-supply-chain",
-            "--env-file", "config/chaimir.env",
-            "-f", "image-supply-chain.compose.yaml",
-            "run", "--rm", $Tool
-        ) + $ToolArgs
-        $previousCosignPassword = $env:COSIGN_PRIVATE_KEY_PASSWORD
-        $previousEvidenceHostDir = $env:SUPPLY_CHAIN_EVIDENCE_HOST_DIR
-        $previousErrorActionPreference = $ErrorActionPreference
-        try {
-            $env:COSIGN_PRIVATE_KEY_PASSWORD = $script:cosignPrivateKeyPassword
-            $env:SUPPLY_CHAIN_EVIDENCE_HOST_DIR = $script:evidenceHostDir
-            $ErrorActionPreference = "Continue"
-            for ($attempt = 1; $attempt -le $ToolMaxAttempts; $attempt++) {
-                $result = Invoke-DockerProcess -Arguments $args -TimeoutSeconds $ToolTimeoutSeconds
-                if ($result.Text) { Write-Output $result.Text }
-                $exitCode = $result.Code
-                if ($exitCode -eq 0) {
-                    return
-                }
-                if ($attempt -lt $ToolMaxAttempts) {
-                    Write-Warning "$Context 失败, exit=$exitCode, 将在 $ToolRetryDelaySeconds 秒后重试 ($attempt/$ToolMaxAttempts)"
-                    if ($ToolRetryDelaySeconds -gt 0) {
-                        Start-Sleep -Seconds $ToolRetryDelaySeconds
-                    }
-                } else {
-                    throw "$Context 失败, exit=$exitCode"
-                }
-            }
-        } finally {
-            $ErrorActionPreference = $previousErrorActionPreference
-            $env:COSIGN_PRIVATE_KEY_PASSWORD = $previousCosignPassword
-            $env:SUPPLY_CHAIN_EVIDENCE_HOST_DIR = $previousEvidenceHostDir
-        }
-    } finally {
-        Pop-Location
+    $composeArgs = @(
+        "compose", "--project-name", "chaimir-supply-chain", "--env-file", $ConfigPath,
+        "-f", "image-supply-chain.compose.yaml", "run", "--rm", $Tool
+    ) + $ToolArgs
+    for ($attempt = 1; $attempt -le $ToolMaxAttempts; $attempt++) {
+        $result = Invoke-ChaimirProcess -FilePath 'docker.exe' -Arguments $composeArgs `
+            -TimeoutSeconds $ToolTimeoutSeconds -WorkingDirectory (Join-Path $RepoRoot 'deploy') -Environment $toolEnvironment
+        if ($result.Text) { Write-Output $result.Text }
+        if ($result.Code -eq 0) { return }
+        if ($attempt -eq $ToolMaxAttempts) { throw "$Context 失败, exit=$($result.Code)" }
+        Write-Warning "$Context 失败, exit=$($result.Code), 将在 $ToolRetryDelaySeconds 秒后重试 ($attempt/$ToolMaxAttempts)"
+        if ($ToolRetryDelaySeconds -gt 0) { Start-Sleep -Seconds $ToolRetryDelaySeconds }
     }
 }
 
+$ConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
+$toolEnvironment = Read-ChaimirTrivyLock -RepoRoot $RepoRoot
+# Trivy decides freshness by time and schema, not the locked DB reference.
+$lockValues = ($toolEnvironment.Keys | Sort-Object | ForEach-Object { "$_=$($toolEnvironment[$_])" }) -join "`n"
+$hasher = [Security.Cryptography.SHA256]::Create()
+try {
+    $cacheScope = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($lockValues))).Replace('-', '').ToLowerInvariant()
+} finally { $hasher.Dispose() }
+$toolEnvironment['SUPPLY_CHAIN_TRIVY_CACHE_SCOPE'] = $cacheScope
 $config = Read-ChaimirEnvFile -Path $ConfigPath -RequiredKeys @(
     "SUPPLY_CHAIN_REGISTRY", "SUPPLY_CHAIN_REGISTRY_ENDPOINT", "SUPPLY_CHAIN_HARBOR_EXTERNAL_URL", "IMAGE_REGISTRY",
-    "SUPPLY_CHAIN_TRIVY_IMAGE", "SUPPLY_CHAIN_TRIVY_DB_REPOSITORY", "SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY",
     "SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_HELM_IMAGE"
 )
 $secret = Read-ChaimirEnvFile -Path $SecretPath -RequiredKeys @("COSIGN_PRIVATE_KEY_PASSWORD")
 $registry = Get-ChaimirCanonicalRegistry -Config $config
 # registryEndpoint 与规范 Registry 使用同一主机,禁止把端口转发或另一套地址写入证明结果。
 $registryEndpoint = $registry
-foreach ($toolImageKey in @("SUPPLY_CHAIN_TRIVY_IMAGE", "SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_HELM_IMAGE")) {
+foreach ($toolImageKey in @("SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_HELM_IMAGE")) {
     if ([string]$config[$toolImageKey] -notmatch '^[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}$') {
         throw "$toolImageKey 必须使用不可变 image@sha256 引用"
     }
 }
-foreach ($trivyDatabaseKey in @("SUPPLY_CHAIN_TRIVY_DB_REPOSITORY", "SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY")) {
-    if ([string]$config[$trivyDatabaseKey] -notmatch '^[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}$') {
-        throw "$trivyDatabaseKey 必须使用不可变 image@sha256 引用"
-    }
-}
-$script:cosignPrivateKeyPassword = [string]$secret["COSIGN_PRIVATE_KEY_PASSWORD"]
+$toolEnvironment['COSIGN_PRIVATE_KEY_PASSWORD'] = $secret['COSIGN_PRIVATE_KEY_PASSWORD']
+$toolEnvironment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] = $EvidenceDir
 
 $cosignDirValue = $config["SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"]
 if ([string]::IsNullOrWhiteSpace($cosignDirValue)) {

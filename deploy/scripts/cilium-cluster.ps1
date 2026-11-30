@@ -30,6 +30,7 @@ $registryKeyPath = Join-Path $deployRoot "config\chaimir-tls\tls.key"
 $dockerConfigPath = Join-Path $deployRoot "config\docker-auth\config.json"
 $composePath = Join-Path $deployRoot "image-supply-chain.compose.yaml"
 $composeEnvPath = Join-Path $deployRoot "config\chaimir.env"
+$trivyLockPath = Join-Path $deployRoot "ci\trivy.env"
 $runtimeKubeconfigPath = Join-Path $deployRoot "config\supply-chain.kubeconfig"
 $dependencyKubeconfigPath = Join-Path $deployRoot "config\harbor.kubeconfig"
 $tmpRoot = Join-Path $repoRoot ".tmp\cilium-cluster"
@@ -172,7 +173,7 @@ function Get-Kind {
 
 # Assert-RequiredFiles 在改变集群前确认镜像认证、TLS 与固定配置完整。
 function Assert-RequiredFiles {
-    foreach ($path in @($kindConfigPath, $ciliumValuesPath, $trustedPolicyPath, $healthPolicyPath, $ingressPolicyPath, $edgeManifestPath, $digestLockPath, $registryCAPath, $registryKeyPath, $dockerConfigPath, $composePath, $composeEnvPath)) {
+    foreach ($path in @($kindConfigPath, $ciliumValuesPath, $trustedPolicyPath, $healthPolicyPath, $ingressPolicyPath, $edgeManifestPath, $digestLockPath, $registryCAPath, $registryKeyPath, $dockerConfigPath, $composePath, $composeEnvPath, $trivyLockPath)) {
         if (-not (Test-Path -LiteralPath $path)) {
             throw "缺少 Cilium 集群前置文件: $path"
         }
@@ -801,7 +802,8 @@ function Install-Cilium {
         Push-Location $deployRoot
         try {
             Invoke-Native -FilePath "docker" -Arguments @(
-                "compose", "--project-name", "chaimir-supply-chain", "--env-file", $composeEnvPath, "-f", $composePath,
+                "compose", "--project-name", "chaimir-supply-chain", "--env-file", $composeEnvPath,
+                "--env-file", $trivyLockPath, "-f", $composePath,
                 "run", "--rm", "helm", "upgrade", "--install", "cilium", $ciliumChart,
                 "--namespace", "kube-system", "--values", "/workspace/deploy/charts/cilium/values.yaml",
                 "--set-string", "image.override=$registryHost/infra/cilium@$agentDigest",

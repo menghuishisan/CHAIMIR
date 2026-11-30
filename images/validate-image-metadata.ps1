@@ -19,6 +19,7 @@ if ([string]::IsNullOrWhiteSpace($DeployConfigPath)) {
 }
 
 Import-Module (Join-Path $PSScriptRoot "lib\ImageMetadata.psm1") -Force
+$null = Read-ChaimirTrivyLock -RepoRoot $RepoRoot
 $imagesRoot = (Resolve-Path (Join-Path $RepoRoot "images")).Path
 $catalog = Get-ChaimirImageCatalog -ImagesRoot $imagesRoot
 $lock = Read-ChaimirDigestLock -Path $DigestLockPath -Required

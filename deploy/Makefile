@@ -11,8 +11,9 @@ SECRET_SOURCE_FILE := config/secret.env
 SUPPLY_CHAIN_CONFIG := config/chaimir.env
 SUPPLY_CHAIN_SECRET_FILE := config/supply-chain.secret.env
 SUPPLY_CHAIN_SECRET_EXAMPLE := config/supply-chain.secret.env.example
-SUPPLY_CHAIN_COMPOSE := image-supply-chain.compose.yaml
-SUPPLY_CHAIN_PROJECT := chaimir-supply-chain
+SUPPLY_CHAIN_COMPOSE := docker compose --project-name chaimir-supply-chain --env-file "$(SUPPLY_CHAIN_CONFIG)" --env-file ci/trivy.env -f image-supply-chain.compose.yaml
+# Compose gives the inherited shell precedence over --env-file; scanner locks are not overrides.
+unexport SUPPLY_CHAIN_TRIVY_IMAGE SUPPLY_CHAIN_TRIVY_DB_REPOSITORY SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY
 CILIUM_CLUSTER_SCRIPT := scripts/cilium-cluster.ps1
 DOCKER_RUNTIME_SCRIPT := scripts/docker-runtime.ps1
 DOCKER_RUNTIME_WATCHER_SCRIPT := scripts/docker-runtime-watcher.ps1
@@ -144,7 +145,7 @@ existing-workloads-wait: policy-controller-check ## 等待已部署的生产安�
 # ---- External Secrets Operator ----
 .PHONY: external-secrets-up
 external-secrets-up: supply-chain-tools-pull ## 安装固定版本 External Secrets Operator 及其 CRD
-	docker compose --project-name $(SUPPLY_CHAIN_PROJECT) --env-file $(SUPPLY_CHAIN_CONFIG) -f $(SUPPLY_CHAIN_COMPOSE) run --rm \
+	$(SUPPLY_CHAIN_COMPOSE) run --rm \
 		-e EXTERNAL_SECRETS_RELEASE_IMAGE="$(EXTERNAL_SECRETS_IMAGE)" --entrypoint sh helm -lc 'set -eu; \
 		helm repo add external-secrets https://charts.external-secrets.io --force-update; \
 		helm repo update; \
@@ -227,7 +228,7 @@ ingress-up: ## 安装 ingress-nginx 并打 namespace 标签(供 NetworkPolicy �
 		--from-file=.dockerconfigjson="$$auth_file" \
 		--type=kubernetes.io/dockerconfigjson \
 		--dry-run=client -o yaml | kubectl apply -f -
-	docker compose --project-name $(SUPPLY_CHAIN_PROJECT) --env-file $(SUPPLY_CHAIN_CONFIG) -f $(SUPPLY_CHAIN_COMPOSE) run --rm \
+	$(SUPPLY_CHAIN_COMPOSE) run --rm \
 		-e INGRESS_NGINX_DIGEST=$(INGRESS_NGINX_DIGEST) \
 		-e INGRESS_WEBHOOK_CERTGEN_DIGEST=$(INGRESS_WEBHOOK_CERTGEN_DIGEST) --entrypoint sh helm -lc 'set -eu; \
 		helm repo add ingress-nginx "$$SUPPLY_CHAIN_INGRESS_NGINX_CHART_REPOSITORY" --force-update; \
@@ -352,7 +353,7 @@ policy-controller-up: supply-chain-tools-pull tls ## 安装 Sigstore policy-cont
 	kubectl -n cosign-system create configmap chaimir-registry-ca --from-file=ca-bundle.crt=$(TLS_DIR)/tls.crt --dry-run=client -o yaml | kubectl apply -f -
 	# webhook 控制器会维护 CA 与 namespaceSelector;Helm 4 必须使用客户端三方补丁,避免 SSA 字段所有权冲突。
 	# 平台仅用配置公钥验签,通过官方参数去除公共 keyless TUF 启动依赖。
-	docker compose --project-name $(SUPPLY_CHAIN_PROJECT) --env-file $(SUPPLY_CHAIN_CONFIG) -f $(SUPPLY_CHAIN_COMPOSE) run --rm --entrypoint sh helm -lc 'set -u; \
+	$(SUPPLY_CHAIN_COMPOSE) run --rm --entrypoint sh helm -lc 'set -u; \
 		for attempt in 1 2 3; do \
 			if helm repo add sigstore https://sigstore.github.io/helm-charts --force-update \
 				&& helm repo update \
@@ -406,20 +407,14 @@ generated-config-gc: ## 按当前工作负载引用清理未使用的 Kustomize 
 
 # ---- 镜像供应链工具与 Harbor(可选,本地/私有化私有仓)----
 .PHONY: supply-chain-image-input-check
-supply-chain-image-input-check: ## 校验 Trivy 漏洞数据库均为显式不可变 digest 引用
-	@set -euo pipefail; \
-	for key in SUPPLY_CHAIN_TRIVY_DB_REPOSITORY SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY; do \
-		value=$$(awk -F= -v key="$$key" '$$1 == key { sub(/^[^=]*=/, ""); print; exit }' "$(SUPPLY_CHAIN_CONFIG)"); \
-		if [[ ! "$$value" =~ ^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$$ ]]; then \
-			echo "$(SUPPLY_CHAIN_CONFIG) 的 $$key 必须是 image@sha256:<64 hex>,禁止普通 tag 或缺失" >&2; exit 1; \
-		fi; \
-	done
+supply-chain-image-input-check: ## 校验 Trivy 和两项漏洞库的不可变摘要锁
+	@$(metadata-shell) -NoProfile -Command 'Import-Module ../images/lib/ImageMetadata.psm1 -ErrorAction Stop; Read-ChaimirTrivyLock -RepoRoot .. | Out-Null'
 
 .PHONY: supply-chain-tools-pull
 supply-chain-tools-pull: supply-chain-image-input-check ## 拉取容器化 Trivy/Cosign/Helm 工具镜像
 	@set -e; \
 	for attempt in 1 2 3; do \
-		docker compose --project-name $(SUPPLY_CHAIN_PROJECT) --env-file $(SUPPLY_CHAIN_CONFIG) -f $(SUPPLY_CHAIN_COMPOSE) pull --policy missing trivy cosign helm && exit 0; \
+		$(SUPPLY_CHAIN_COMPOSE) pull --policy missing trivy cosign helm && exit 0; \
 		if [ $$attempt -eq 3 ]; then echo "固定摘要工具镜像拉取失败,已完成 3 次尝试。"; exit 1; fi; \
 		echo "工具镜像拉取失败,5 秒后进行第 $$((attempt + 1)) 次尝试..."; \
 		sleep 5; \
@@ -427,9 +422,9 @@ supply-chain-tools-pull: supply-chain-image-input-check ## 拉取容器化 Trivy
 
 .PHONY: supply-chain-tools-check
 supply-chain-tools-check: supply-chain-image-input-check ## 通过 Docker 容器检查 Trivy/Cosign/Helm 可执行
-	docker compose --project-name $(SUPPLY_CHAIN_PROJECT) --env-file $(SUPPLY_CHAIN_CONFIG) -f $(SUPPLY_CHAIN_COMPOSE) run --rm trivy --version
-	docker compose --project-name $(SUPPLY_CHAIN_PROJECT) --env-file $(SUPPLY_CHAIN_CONFIG) -f $(SUPPLY_CHAIN_COMPOSE) run --rm cosign version
-	docker compose --project-name $(SUPPLY_CHAIN_PROJECT) --env-file $(SUPPLY_CHAIN_CONFIG) -f $(SUPPLY_CHAIN_COMPOSE) run --rm helm version
+	$(SUPPLY_CHAIN_COMPOSE) run --rm trivy --version
+	$(SUPPLY_CHAIN_COMPOSE) run --rm cosign version
+	$(SUPPLY_CHAIN_COMPOSE) run --rm helm version
 
 .PHONY: harbor-up
 harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经容器化 Helm 安装固定 Harbor chart
@@ -449,7 +444,7 @@ harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经�
 	SUPPLY_CHAIN_HARBOR_EXTERNAL_URL="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_EXTERNAL_URL=//p' $(SUPPLY_CHAIN_CONFIG))" \
 	HARBOR_ADMIN_PASSWORD="$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
 	HARBOR_DATABASE_PASSWORD="$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
-		docker compose --project-name $(SUPPLY_CHAIN_PROJECT) --env-file $(SUPPLY_CHAIN_CONFIG) -f $(SUPPLY_CHAIN_COMPOSE) run --rm --entrypoint sh helm -lc 'helm upgrade --install --server-side=true --force-conflicts "$$SUPPLY_CHAIN_HARBOR_RELEASE_NAME" /workspace/.tmp/harbor-bootstrap/chart/harbor --namespace "$$SUPPLY_CHAIN_HARBOR_NAMESPACE" --create-namespace -f "/workspace/$$SUPPLY_CHAIN_HARBOR_VALUES_PATH" -f /workspace/.tmp/harbor-bootstrap/chart/bootstrap-images.values.yaml --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" --set-string harborAdminPassword="$$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$$HARBOR_DATABASE_PASSWORD"'
+		$(SUPPLY_CHAIN_COMPOSE) run --rm --entrypoint sh helm -lc 'helm upgrade --install --server-side=true --force-conflicts "$$SUPPLY_CHAIN_HARBOR_RELEASE_NAME" /workspace/.tmp/harbor-bootstrap/chart/harbor --namespace "$$SUPPLY_CHAIN_HARBOR_NAMESPACE" --create-namespace -f "/workspace/$$SUPPLY_CHAIN_HARBOR_VALUES_PATH" -f /workspace/.tmp/harbor-bootstrap/chart/bootstrap-images.values.yaml --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" --set-string harborAdminPassword="$$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$$HARBOR_DATABASE_PASSWORD"'
 
 .PHONY: harbor-projects-ensure
 harbor-projects-ensure: supply-chain-secret-check ## 按镜像分类创建 Harbor project 和供应链 robot
@@ -457,7 +452,7 @@ harbor-projects-ensure: supply-chain-secret-check ## 按镜像分类创建 Harbo
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/harbor-projects-ensure.ps1 -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -SecretPath "$(SUPPLY_CHAIN_SECRET_FILE)"
 
 .PHONY: image-attestations-generate
-image-attestations-generate: supply-chain-secret-check supply-chain-image-input-check ## 扫描/签名/验签镜像并回写 deploy 与 backend env 的沙箱准入证明
+image-attestations-generate: supply-chain-secret-check ## 扫描/签名/验签镜像并回写 deploy 与 backend env 的沙箱准入证明
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/image-attestations-generate.ps1 -RepoRoot "$$(cd .. && pwd)" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -SecretPath "$(SUPPLY_CHAIN_SECRET_FILE)" -GenerateKeyIfMissing
 
 # ---- 校验(无需集群)----

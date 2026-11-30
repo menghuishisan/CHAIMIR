@@ -6,6 +6,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Import-Module ./images/lib/ImageMetadata.psm1
+$null = Read-ChaimirTrivyLock -RepoRoot .
 
 function Test-Changed([string[]]$Paths) {
     $pathsChanged = @(git diff --name-only --no-renames $Base HEAD -- @Paths)
@@ -37,7 +38,7 @@ if ($Rebuild) {
 
 $sourceDir = if ($Group -eq 'frontend') { 'frontend/' } else { 'backend/' }
 $sharedChanged = -not $Rebuild -and (Test-Changed -Paths @(
-    $sourceDir, '.dockerignore', 'deploy/ci/build-scan-sign-push/', 'deploy/ci/trivy.yaml',
+    $sourceDir, '.dockerignore', 'deploy/ci/build-scan-sign-push/', 'deploy/ci/trivy.yaml', 'deploy/ci/trivy.env',
     'images/lib/ImageMetadata.psm1'
 ))
 
