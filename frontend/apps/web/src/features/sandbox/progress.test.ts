@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { SandboxPhase, SandboxStatus } from '@chaimir/api-client'
-import { parseProgress } from './progress'
+import { SandboxPhase, SandboxStatus, SandboxToolKind, SandboxToolStatus } from '@chaimir/api-client'
+import { parseProgress, sandboxDetailPollingDelay } from './progress'
 
 const topic = 'tenant:10:sandbox:21:progress'
 const snapshot = {
@@ -37,5 +37,22 @@ test('sandbox progress rejects bare frames and invalid payloads', () => {
     { topic, payload: { ...snapshot, stage: undefined } },
   ]) {
     assert.equal(parseProgress(JSON.stringify(frame)), undefined)
+  }
+})
+
+test('ready sandboxes without dynamic tools still recheck details at a lower cadence', () => {
+  const ready = { phase: SandboxPhase.READY, status: SandboxStatus.RUNNING, tool_access: [] }
+  const settlingDelay = sandboxDetailPollingDelay(undefined, false)
+  const readyDelay = sandboxDetailPollingDelay(ready, false)
+  assert.ok(settlingDelay !== undefined && readyDelay !== undefined && readyDelay > settlingDelay)
+  assert.equal(sandboxDetailPollingDelay(ready, true), settlingDelay)
+  assert.equal(sandboxDetailPollingDelay({ ...ready, status: SandboxStatus.PAUSED }, false), settlingDelay)
+  for (const kind of [SandboxToolKind.WEB_EMBED, SandboxToolKind.COMMAND]) {
+    const tool_access = [{ kind, status: SandboxToolStatus.READY, tool_code: 'tool', endpoint: '' }]
+    assert.equal(sandboxDetailPollingDelay({ ...ready, tool_access }, false), settlingDelay)
+  }
+  for (const status of [SandboxStatus.FAILED, SandboxStatus.DESTROYED]) {
+    assert.equal(sandboxDetailPollingDelay({ ...ready, status }, false), undefined)
+    assert.equal(sandboxDetailPollingDelay({ ...ready, status }, true), undefined)
   }
 })

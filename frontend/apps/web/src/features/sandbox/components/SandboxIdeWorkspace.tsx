@@ -8,11 +8,12 @@ import {
 } from '@chaimir/api-client'
 import { Button, ChainProgress, Tabs, TabsContent, TabsList, TabsTrigger } from '@chaimir/ui'
 import { useTicketedWebSocket } from '../../../hooks/useTicketedWebSocket'
+import { useVisiblePolling } from '../../../hooks/useVisiblePolling'
 import { sandboxPhaseLabel } from '../../../utils/labels/sandbox'
 import { traceHintText, userFacingErrorMessage } from '../../../utils/userFacingError'
 import { SANDBOX_PHASES } from '../options'
 import { isSandboxReadyForOperation } from '../rules'
-import { parseProgress, type SandboxProgress } from '../progress'
+import { parseProgress, sandboxDetailPollingDelay, type SandboxProgress } from '../progress'
 import { FilesPanel } from './workspace/FilesPanel'
 import { TerminalPanel } from './workspace/TerminalPanel'
 import { ChainPanel } from './workspace/ChainPanel'
@@ -89,8 +90,8 @@ function SandboxIdeWorkspaceSession({
 
   // 持续订阅生命周期变化,就绪后回收或暂停也必须及时关闭工作面。
   // 已回收的沙箱是终态,不能把旧 phase 当成“正在释放”继续展示,也不应再建立进度连接。
-  const terminal =
-    instance?.status === SandboxStatus.DESTROYED || instance?.status === SandboxStatus.FAILED
+  const pollDelay = sandboxDetailPollingDelay(instance, loadError !== undefined)
+  const terminal = pollDelay === undefined
   // 当前实例阶段是服务端权威状态;进度 WebSocket 只补充同一阶段的说明,不能提前开放工作面。
   const notReady = instance !== undefined && !terminal && !isSandboxReadyForOperation(instance)
   // 进度消息只补充服务端当前 phase/status 的说明,旧消息不能覆盖失败或终态文案。
@@ -106,6 +107,7 @@ function SandboxIdeWorkspaceSession({
   const progressSocket = useTicketedWebSocket({
     url: progressUrl,
     onOpen: () => void loadInstance(),
+    onEnd: () => void loadInstance(),
     onMessage: (data) => {
       const message = parseProgress(data)
       if (!message) return
@@ -116,33 +118,8 @@ function SandboxIdeWorkspaceSession({
   })
 
   const toolAccess = instance?.tool_access ?? []
-  const hasDynamicTools = toolAccess.some(
-    (tool) => tool.kind === SandboxToolKind.WEB_EMBED || tool.kind === SandboxToolKind.COMMAND
-  )
-
-  // 工具就绪可能回退,工作台存续期间持续读取实时状态,不把一次Ready永久当成可访问。
-  const shouldPoll =
-    !terminal &&
-    (notReady ||
-      hasDynamicTools ||
-      loadError !== undefined ||
-      progressSocket.status === 'error' ||
-      progressSocket.status === 'closed')
-  useEffect(() => {
-    if (!shouldPoll) return
-    let disposed = false
-    let timer: number | undefined
-    const poll = async () => {
-      await loadInstance()
-      if (disposed) return
-      timer = window.setTimeout(() => void poll(), 3000)
-    }
-    timer = window.setTimeout(() => void poll(), 3000)
-    return () => {
-      disposed = true
-      if (timer !== undefined) window.clearTimeout(timer)
-    }
-  }, [loadInstance, shouldPoll])
+  // 推送可能丢失；连接已打开和一次就绪均不能代替当前授权详情。
+  useVisiblePolling(!terminal, loadInstance, pollDelay ?? 0)
 
   if (loadError && !instance) {
     return (

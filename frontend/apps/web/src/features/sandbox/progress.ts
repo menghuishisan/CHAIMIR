@@ -1,6 +1,22 @@
-import type { SandboxPhase, SandboxStatus } from '@chaimir/api-client'
+import { SandboxStatus, SandboxToolKind, type SandboxInstance, type SandboxPhase } from '@chaimir/api-client'
 import { asRecord } from './dynamicSpec'
 import { SANDBOX_PHASES, SANDBOX_STATUSES } from './options'
+import { isSandboxReadyForOperation } from './rules'
+
+const SETTLING_DETAIL_POLL_MS = 3000
+const READY_DETAIL_POLL_MS = 15_000
+
+export function sandboxDetailPollingDelay(
+  instance: Pick<SandboxInstance, 'phase' | 'status' | 'tool_access'> | undefined,
+  readFailed: boolean,
+): number | undefined {
+  if (instance?.status === SandboxStatus.FAILED || instance?.status === SandboxStatus.DESTROYED) return undefined
+  if (readFailed || !instance || !isSandboxReadyForOperation(instance)) return SETTLING_DETAIL_POLL_MS
+  const hasDynamicTools = instance.tool_access.some(
+    (tool) => tool.kind === SandboxToolKind.WEB_EMBED || tool.kind === SandboxToolKind.COMMAND
+  )
+  return hasDynamicTools ? SETTLING_DETAIL_POLL_MS : READY_DETAIL_POLL_MS
+}
 
 export interface SandboxProgress {
   phase: SandboxPhase
