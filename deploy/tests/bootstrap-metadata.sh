@@ -421,6 +421,11 @@ function Invoke-ChaimirProcess {
         $target = Join-Path $PWD.Path 'backend/.env'
         [IO.File]::Move($target, "$target.moved")
     }
+    if ($verifyingFrontend -and $env:DRIFT_ENV -eq '2') {
+        $target = Join-Path $PWD.Path 'backend/.env'
+        $contents = [IO.File]::ReadAllText($target) -creplace '(?m)^IMAGE_REGISTRY=.*$', 'IMAGE_REGISTRY=foreign.example.test'
+        [IO.File]::WriteAllText($target, $contents)
+    }
     $failed = ($env:FAIL_VERIFY -eq '1' -and $verifyingFrontend)
     return @{Code = [int]$failed; Text = ''}
 }
@@ -447,12 +452,12 @@ function Invoke-ChaimirProcess {
                    '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -ToolMaxAttempts 1 -ToolTimeoutSeconds 17')
         delivery = repo / 'proof/delivery/fragments'
 
-        def attest(fail=False, invocation=command, drift=False, env_drift=False):
+        def attest(fail=False, invocation=command, drift=False, env_drift=0):
             return subprocess.run([powershell, '-NoProfile', '-Command', invocation], cwd=repo, capture_output=True,
                                   env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log), 'EXPECTED_CONFIG': str(config),
                                                     'FAIL_VERIFY': '1' if fail else '0',
                                                     'DRIFT_LOCK': '1' if drift else '0',
-                                                    'DRIFT_ENV': '1' if env_drift else '0'})
+                                                    'DRIFT_ENV': str(env_drift)})
 
         candidates.write_bytes(expected['service_backend.lock'])
         result = attest()
@@ -500,6 +505,7 @@ function Invoke-ChaimirProcess {
         backend = repo / 'backend/.env'
         backend.parent.mkdir()
         old_proofs = 'PLATFORM_IMAGE_ATTESTATIONS_JSON=[{"fixture":"old"}]\n'
+        backend_before = f'IMAGE_REGISTRY={registry}\n' + old_proofs
         config_before = config.read_text(encoding='ascii') + old_proofs
         base = ('& $env:ATTEST -RepoRoot $PWD.Path -ConfigPath ./config.env -SecretPath ./secret.env '
                 '-EvidenceDir refresh-proof -ToolMaxAttempts 1 -ToolTimeoutSeconds 17')
@@ -512,32 +518,48 @@ function Invoke-ChaimirProcess {
         bypasses = []
         for options in invalid_modes:
             config.write_text(config_before, encoding='ascii')
-            backend.write_text(old_proofs, encoding='ascii')
+            backend.write_text(backend_before, encoding='ascii')
             result = attest(invocation=f'{base} {options}')
             deploy_after, backend_after = config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')
-            if result.returncode == 0 or (deploy_after, backend_after) != (config_before, old_proofs):
+            if result.returncode == 0 or (deploy_after, backend_after) != (config_before, backend_before):
                 bypasses.append((options, result.returncode, deploy_after.splitlines()[-1], backend_after.strip()))
         assert not bypasses, bypasses
         assert tool_log.read_bytes() == calls and not (repo / 'refresh-proof').exists()
 
         result = attest(invocation=f'{base} -DigestFragmentsDir candidate-delivery -DigestLock ./candidate.lock')
         assert result.returncode == 0 and (repo / 'refresh-proof/candidate-delivery/service_backend.lock').read_bytes() == candidates.read_bytes(), result
-        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, old_proofs)
+        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, backend_before)
         calls = tool_log.read_bytes()
+        for path, contents, options in (
+            (backend, backend_before.replace(registry, 'foreign.example.test'), ''),
+            (backend, old_proofs, ''),
+            (backend, f'IMAGE_REGISTRY={registry}\n' + backend_before, ''),
+            (repo / 'foreign.env', 'IMAGE_REGISTRY=foreign.example.test\n' + old_proofs, '-DeployEnvPath ./foreign.env'),
+        ):
+            path.write_text(contents, encoding='ascii')
+            before = {file: file.read_bytes() for file in (path, config, backend)}
+            result = attest(invocation=f'{base} -RefreshEnv {options}')
+            assert result.returncode != 0 and b'IMAGE_REGISTRY' in result.stderr, result
+            assert tool_log.read_bytes() == calls and all(file.read_bytes() == data for file, data in before.items()), result
+            backend.write_text(backend_before, encoding='ascii')
         result = attest(fail=True, invocation=f'{base} -RefreshEnv')
         assert result.returncode != 0 and tool_log.read_bytes().count(b' verify-attestation ') == calls.count(b' verify-attestation ') + 2, result
-        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, old_proofs)
+        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, backend_before)
         result = attest(drift=True, invocation=f'{base} -RefreshEnv')
         assert result.returncode != 0 and f'service/frontend {upstream_digest}'.encode('ascii') in formal_lock.read_bytes(), result
-        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, old_proofs)
+        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, backend_before)
         formal_lock.write_bytes(b''.join(expected.values()))
         config_bytes = config.read_bytes()
-        result = attest(env_drift=True, invocation=f'{base} -RefreshEnv')
+        result = attest(env_drift=1, invocation=f'{base} -RefreshEnv')
         assert result.returncode != 0 and not backend.exists(), result
         assert config.read_bytes() == config_bytes, 'refresh rewrote deploy config after the backend target disappeared'
         backend.with_name('.env.moved').rename(backend)
+        result = attest(env_drift=2, invocation=f'{base} -RefreshEnv')
+        assert result.returncode != 0 and b'IMAGE_REGISTRY' in result.stderr, result
+        assert config.read_bytes() == config_bytes
+        assert backend.read_text(encoding='ascii') == backend_before.replace(registry, 'foreign.example.test')
 
-        backend.write_text(old_proofs * 2, encoding='ascii')
+        backend.write_text(backend_before + old_proofs, encoding='ascii')
         backend_bytes = backend.read_bytes()
         result = attest(invocation=f'{base} -RefreshEnv')
         assert result.returncode != 0 and b'PLATFORM_IMAGE_ATTESTATIONS_JSON' in result.stderr, result

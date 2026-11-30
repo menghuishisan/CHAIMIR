@@ -8,9 +8,7 @@ param(
     [string[]]$KustomizePaths = @(),
     [string[]]$EnvPaths = @(),
     [string]$SimAdapterEnvKey = "SIM_BACKEND_STDIO_ADAPTERS_JSON",
-    [string[]]$AttestationEnvPaths = @(),
-    [string]$AttestationEnvKey = "PLATFORM_IMAGE_ATTESTATIONS_JSON",
-    [string]$RegistryEnvKey = "IMAGE_REGISTRY"
+    [string[]]$AttestationEnvPaths = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -175,34 +173,13 @@ function Update-SimAdapterDigests {
 function Update-ImageAttestations {
     param(
         $Document,
-        [string]$Key,
-        [string]$RegistryKey,
         [hashtable]$Digests,
         [hashtable]$VerifiedDigests
     )
-    $path = $Document.Path
-    $lines = $Document.Lines
-    $keyIndex = -1
-    $registry = $null
-    for ($index = 0; $index -lt $lines.Count; $index++) {
-        if ($lines[$index] -match "^$([regex]::Escape($Key))=(.*)$") {
-            if ($keyIndex -ge 0) {
-                throw "$Path 中 $Key 重复"
-            }
-            $keyIndex = $index
-            $jsonValue = $Matches[1]
-        }
-        if ($lines[$index] -match "^$([regex]::Escape($RegistryKey))=(.*)$") {
-            if ($null -ne $registry) {
-                throw "$Path 中 $RegistryKey 重复"
-            }
-            $registry = $Matches[1].Trim().TrimEnd("/")
-        }
-    }
-    if ($keyIndex -lt 0) {
-        throw "$Path 缺少 $Key"
-    }
-    $existing = Read-ChaimirPlatformAttestations -Json $jsonValue -Registry $registry -Source "$Path $Key"
+    $attestationEnv = Read-ChaimirAttestationEnv -Document $Document
+    $registry = $attestationEnv.Registry
+    $source = "$($Document.Path) PLATFORM_IMAGE_ATTESTATIONS_JSON"
+    $existing = Read-ChaimirPlatformAttestations -Json $attestationEnv.Proof.Value -Registry $registry -Source $source
     $byLogical = @{}
     foreach ($logical in $existing.Keys) {
         $item = $existing[$logical]
@@ -210,7 +187,7 @@ function Update-ImageAttestations {
             continue
         }
         if (-not $item.Passed) {
-            throw "$Path $Key cannot retain an unverified proof for $logical"
+            throw "$source cannot retain an unverified proof for $logical"
         }
         $byLogical[$logical] = $item.Proof
     }
@@ -227,7 +204,7 @@ function Update-ImageAttestations {
     $attestations = @($byLogical.Values | Sort-Object image_url)
     # 显式转换为数组再序列化，确保单项和多项结果都保持 JSON 数组。
     $json = ConvertTo-Json -InputObject ([array]$attestations) -Compress -Depth 8
-    $lines[$keyIndex] = "$Key=$json"
+    Write-ChaimirAttestationProjection -Document $Document -Env $attestationEnv -Json $json
 }
 
 $fragments = Read-ChaimirDigestFragments -Directory $FragmentsPath
@@ -291,7 +268,7 @@ foreach ($envPath in $EnvPaths) {
     Update-SimAdapterDigests -Document $documents[$envPath] -Key $SimAdapterEnvKey -Digests $merged
 }
 foreach ($envPath in $AttestationEnvPaths) {
-    Update-ImageAttestations -Document $documents[$envPath] -Key $AttestationEnvKey -RegistryKey $RegistryEnvKey -Digests $merged -VerifiedDigests $fragments
+    Update-ImageAttestations -Document $documents[$envPath] -Digests $merged -VerifiedDigests $fragments
 }
 
 Write-ChaimirDigestLock -Path $lockPath -Items $merged

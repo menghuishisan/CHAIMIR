@@ -236,11 +236,45 @@ function Write-ChaimirProjectionDocument {
     [System.IO.File]::WriteAllText($Document.Path, $contents, $Document.Encoding)
 }
 
+function Read-ChaimirAttestationEnv {
+    param($Document, [switch]$AllowMissingProof, [string]$ExpectedRegistry)
+    $entries = @{}
+    for ($i = 0; $i -lt $Document.Lines.Count; $i++) {
+        if ($Document.Lines[$i] -notmatch '^\s*(?<Key>IMAGE_REGISTRY|PLATFORM_IMAGE_ATTESTATIONS_JSON)\s*=(?<Value>.*)$') {
+            continue
+        }
+        $key = $Matches.Key
+        if ($key -cnotin @('IMAGE_REGISTRY', 'PLATFORM_IMAGE_ATTESTATIONS_JSON') -or $entries.ContainsKey($key)) {
+            throw "$($Document.Path): noncanonical or duplicate key $key"
+        }
+        $entries[$key] = @{ Index = $i; Value = $Matches.Value }
+    }
+    $registry = ([string]$entries['IMAGE_REGISTRY'].Value).Trim()
+    if ($registry -cnotmatch '\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]+)?\z') {
+        throw "$($Document.Path): IMAGE_REGISTRY must be a canonical registry host or host:port"
+    }
+    if ($ExpectedRegistry -and $registry -cne $ExpectedRegistry) {
+        throw "$($Document.Path): IMAGE_REGISTRY does not match the verified registry $ExpectedRegistry"
+    }
+    $proof = $entries['PLATFORM_IMAGE_ATTESTATIONS_JSON']
+    if ($null -eq $proof -and -not $AllowMissingProof) {
+        throw "$($Document.Path): missing PLATFORM_IMAGE_ATTESTATIONS_JSON"
+    }
+    return @{ Registry = $registry; Proof = $proof }
+}
+
+function Write-ChaimirAttestationProjection {
+    param($Document, $Env, [string]$Json)
+    $line = "PLATFORM_IMAGE_ATTESTATIONS_JSON=$Json"
+    if ($null -eq $Env.Proof) {
+        $Document.Lines.Add($line)
+    } else {
+        $Document.Lines[$Env.Proof.Index] = $line
+    }
+}
+
 function Read-ChaimirPlatformAttestations {
     param([string]$Json, [string]$Registry, [string]$Source)
-    if ($Registry -cnotmatch '\A[^\s/:]+(?::[0-9]+)?\z') {
-        throw "$Source requires IMAGE_REGISTRY to be a registry host or host:port"
-    }
     # Windows PowerShell returns the array intact; pwsh requires -NoEnumerate.
     if ($PSVersionTable.PSEdition -eq 'Desktop') {
         $records = ConvertFrom-Json -InputObject $Json
@@ -692,4 +726,4 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock

@@ -64,6 +64,7 @@ if ($RefreshEnv) {
     }
     $DeployEnvPath = (Resolve-Path -LiteralPath $DeployEnvPath).ProviderPath
     $BackendEnvPath = (Resolve-Path -LiteralPath $BackendEnvPath).ProviderPath
+    $refreshPaths = @($DeployEnvPath, $BackendEnvPath) | Select-Object -Unique
 }
 if ([string]::IsNullOrWhiteSpace($EvidenceDir)) {
     $EvidenceDir = Join-Path $RepoRoot ".tmp\backend-functional-test\evidence"
@@ -89,29 +90,6 @@ if ($deliverFragments) {
     }
     if (Test-Path -LiteralPath $DigestFragmentsDir) {
         throw "digest 片段交付目录必须是新路径: $DigestFragmentsDir"
-    }
-}
-
-function Update-EnvProof {
-    param(
-        $Document,
-        [string]$Json
-    )
-    $key = 'PLATFORM_IMAGE_ATTESTATIONS_JSON'
-    $lines = $Document.Lines
-    $index = -1
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -match "^\s*$key\s*=") {
-            if ($index -ge 0) {
-                throw "$($Document.Path) 中 $key 重复"
-            }
-            $index = $i
-        }
-    }
-    if ($index -lt 0) {
-        $lines.Add("$key=$Json")
-    } else {
-        $lines[$index] = "$key=$Json"
     }
 }
 
@@ -203,6 +181,12 @@ $config = Read-ChaimirEnvFile -Path $ConfigPath -RequiredKeys @(
 )
 $secret = Read-ChaimirEnvFile -Path $SecretPath -RequiredKeys @("COSIGN_PRIVATE_KEY_PASSWORD")
 $registry = Get-ChaimirCanonicalRegistry -Config $config
+if ($RefreshEnv) {
+    foreach ($path in $refreshPaths) {
+        $document = Read-ChaimirProjectionDocument -Path $path
+        $null = Read-ChaimirAttestationEnv -Document $document -ExpectedRegistry $registry -AllowMissingProof
+    }
+}
 # registryEndpoint 与规范 Registry 使用同一主机,禁止把端口转发或另一套地址写入证明结果。
 $registryEndpoint = $registry
 foreach ($toolImageKey in @("SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_HELM_IMAGE")) {
@@ -414,9 +398,10 @@ if ($blockedItems.Count -eq 0) {
         throw "已选镜像的准入证明数量不完整: expected=$($items.Count), actual=$($attestations.Count)"
     }
     if ($RefreshEnv) {
-        $documents = foreach ($path in (@($DeployEnvPath, $BackendEnvPath) | Select-Object -Unique)) {
+        $documents = foreach ($path in $refreshPaths) {
             $document = Read-ChaimirProjectionDocument -Path $path
-            Update-EnvProof -Document $document -Json $json
+            $attestationEnv = Read-ChaimirAttestationEnv -Document $document -ExpectedRegistry $registry -AllowMissingProof
+            Write-ChaimirAttestationProjection -Document $document -Env $attestationEnv -Json $json
             $document
         }
         # 验签可能耗时较长；不得用旧快照覆盖当前正式锁的准入证明。
