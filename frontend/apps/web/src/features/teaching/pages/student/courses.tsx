@@ -28,7 +28,7 @@ import {
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceError } from '../../../../components/ResourceState'
-import { usePagedResource, useResourceTotal, useUrlState } from '../../../../hooks'
+import { usePagedResource, useUrlState } from '../../../../hooks'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { segmentCounts } from '../../../../utils/facets'
 import { formatDateRange } from '../../../../utils/formatters'
@@ -36,6 +36,7 @@ import { courseStatusLabel, courseTypeLabel } from '../../../../utils/labels/tea
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { courseTypeCover } from '../../coursePresentation'
 import { courseStatusTone } from '../../statusPresentation'
+import { loadStudentCourses, type StudentCoursePage } from '../../studentCourses'
 
 const STATUS_SEGMENTS = [
   { value: String(CourseStatus.RUNNING), label: '进行中' },
@@ -44,7 +45,6 @@ const STATUS_SEGMENTS = [
   { value: 'all', label: '全部' },
 ] as const
 
-/** 地址参数:status 不传时由页面按「有进行中的课就看进行中,否则看全部」决定 */
 const COURSES_QUERY = {
   status: { defaultValue: '', allowed: ['', ...STATUS_SEGMENTS.map((item) => item.value)] },
 } as const
@@ -53,32 +53,28 @@ const PAGE_SIZE = 24
 
 export default function StudentCoursesPage() {
   const [query, setQuery] = useUrlState(COURSES_QUERY)
+  const [defaultStatus, setDefaultStatus] = useState<string>()
   const [joinOpen, setJoinOpen] = useState(false)
   const [pendingHighlight, setPendingHighlight] = useState<ReadonlySet<string> | null>(null)
   const [highlightRefreshVersion, setHighlightRefreshVersion] = useState<number | null>(null)
 
-  // 默认分段:有进行中的课就看进行中,否则看全部(设计 §7.2);用服务端全量计数判断
-  const runningCount = useResourceTotal(
-    (params) =>
-      api.teaching.getCourses({ role: 'student', status: CourseStatus.RUNNING, ...params }),
-    [],
-    0
-  )
-  const defaultStatus =
-    runningCount === undefined ? undefined : runningCount > 0 ? String(CourseStatus.RUNNING) : 'all'
+  // Resolving the implicit status also loads its page, so it does not invalidate that request.
   const status = query.status || defaultStatus
-
-  const courses = usePagedResource<Course>(
-    (params) =>
-      api.teaching.getCourses({
-        role: 'student',
-        status: status && status !== 'all' ? (Number(status) as CourseStatus) : undefined,
-        ...params,
-      }),
-    [status ?? 'pending'],
+  const courses = usePagedResource<Course, StudentCoursePage>(
+    (params) => loadStudentCourses((request) => api.teaching.getCourses(request), status, params),
+    [query.status],
     { pageSize: PAGE_SIZE, urlPageKey: 'page' }
   )
   const { data: coursesData, reload, refreshVersion } = courses
+  if (!status && coursesData) {
+    setDefaultStatus(coursesData.selectedStatus)
+  }
+
+  const hasJoinedPage =
+    query.status === 'all' &&
+    courses.page === 1 &&
+    refreshVersion === highlightRefreshVersion &&
+    (courses.status === 'success' || courses.status === 'empty')
 
   /** 加入成功:加入接口不返回课程编号,无法直接跳转;刷新列表并短暂高亮新出现的课程 */
   const handleJoined = useCallback(() => {
@@ -90,20 +86,13 @@ export default function StudentCoursesPage() {
     reload()
   }, [coursesData?.list, refreshVersion, reload, setQuery])
   useEffect(() => {
-    if (
-      !pendingHighlight ||
-      highlightRefreshVersion === null ||
-      refreshVersion !== highlightRefreshVersion ||
-      (courses.status !== 'success' && courses.status !== 'empty')
-    ) {
-      return
-    }
+    if (!hasJoinedPage || !pendingHighlight) return
     const resetTimer = window.setTimeout(() => {
       setPendingHighlight(null)
       setHighlightRefreshVersion(null)
     }, 2400)
     return () => window.clearTimeout(resetTimer)
-  }, [coursesData, courses.status, highlightRefreshVersion, pendingHighlight, refreshVersion])
+  }, [hasJoinedPage, pendingHighlight])
 
   // 分段计数取列表接口的 facets(不套用状态筛选);读取中或失败时不显示数字
   const facets =
@@ -157,7 +146,7 @@ export default function StudentCoursesPage() {
               <li key={course.id}>
                 <CourseCard
                   course={course}
-                  highlighted={pendingHighlight !== null && !pendingHighlight.has(course.id)}
+                  highlighted={hasJoinedPage && pendingHighlight !== null && !pendingHighlight.has(course.id)}
                 />
               </li>
             ))}
