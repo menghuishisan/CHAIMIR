@@ -188,12 +188,82 @@ ROLLBACK;
 """, application=True)
 
 
-def sqlc_one_query(module, name):
+def sqlc_query(module, name):
     source = (ROOT / f"backend/db/queries/{module}.sql").read_text(encoding="utf-8")
-    _, marker, remainder = source.partition(f"-- name: {name} :one\n")
+    _, marker, remainder = source.partition(f"-- name: {name} :")
     require(marker, f"missing {module} sqlc query {name}")
+    _, _, remainder = remainder.partition("\n")
     query, _, _ = remainder.partition("\n-- name:")
     return query.strip()
+
+
+def verify_announcement_visibility(sql):
+    first_id = 9223000000000000001
+    publisher = 9223000000000000101
+    # This verifier runs only in the disposable bootstrap database; rollback
+    # restores the acceptance rows after each independent role scenario.
+    fixtures = f"""
+BEGIN;
+DELETE FROM announcement_read;
+DELETE FROM system_announcement;
+INSERT INTO system_announcement (id, tenant_id, title, content, scope, target_roles, publisher_id, expire_at)
+VALUES ({first_id}, {SCHOOL_ID}, 'CI targeted', 'body', 3, ARRAY[3]::smallint[], {publisher}, NULL),
+       ({first_id + 1}, {SCHOOL_ID}, 'CI expired', 'body', 3, ARRAY[3]::smallint[], {publisher}, now() - interval '1 second'),
+       ({first_id + 2}, 9223000000000000201, 'CI foreign', 'body', 3, ARRAY[3]::smallint[], {publisher}, NULL);
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+SET LOCAL ROLE chaimir_app;
+"""
+    cases = (
+        ("publisher outside target role", publisher, 2, first_id, True),
+        ("target role", publisher + 1, 3, first_id, True),
+        ("unrelated account", publisher + 2, 4, first_id, False),
+        ("expired publisher", publisher, 2, first_id + 1, False),
+        ("foreign publisher", publisher, 3, first_id + 2, False),
+    )
+    for label, account, role, announcement, visible in cases:
+        def query(name):
+            source = sqlc_query("notify", name).removesuffix(";")
+            replacements = {
+                "sqlc.arg(role_numbers)": f"ARRAY[{role}]",
+                "sqlc.arg(account_id)": str(account),
+                "sqlc.arg(page_limit)": "100", "sqlc.arg(page_offset)": "0",
+                "$1": SCHOOL_ID, "$2": str(account), "$3": str(announcement),
+            }
+            for token, value in replacements.items():
+                source = source.replace(token, value)
+            return source
+
+        # All four production reads must agree under the real application role.
+        checks = []
+        for name in ("ListAnnouncements", "GetVisibleAnnouncement"):
+            checks.append(f"SELECT '{name}:' || EXISTS(SELECT 1 FROM ({query(name)}) AS visible WHERE id = {announcement});")
+        count = query("CountAnnouncements")
+        facet = query("CountVisibleAnnouncementFacets")
+        checks.append(f"SELECT 'count:' || count FROM ({count}) AS total;")
+        checks.append(f"SELECT 'facet:' || COALESCE(sum(count),0) FROM ({facet}) AS facets;")
+        if visible:
+            mark = (sqlc_query("notify", "MarkAnnouncementRead")
+                    .replace("$1", str(first_id + 10)).replace("$2", SCHOOL_ID)
+                    .replace("$3", str(announcement)).replace("$4", str(account)))
+            checks.extend((mark, mark,
+                           f"SELECT 'read-count:' || count(*) FROM announcement_read WHERE announcement_id={announcement} AND account_id={account};",
+                           f"SELECT 'read-state:' || is_read FROM ({query('GetVisibleAnnouncement')}) AS visible;",
+                           f"SELECT 'list-read-state:' || is_read FROM ({query('ListAnnouncements')}) AS visible WHERE id={announcement};",
+                           f"SELECT 'read-facet:' || COALESCE(sum(count) FILTER (WHERE is_read),0) FROM ({facet}) AS facets;"))
+        output = sql(fixtures + "\n".join(checks) + "\nROLLBACK;").splitlines()
+        expected = "true" if visible else "false"
+        require(f"ListAnnouncements:{expected}" in output and f"GetVisibleAnnouncement:{expected}" in output,
+                f"M10 {label}: list and read authorization must agree")
+        if visible:
+            require("read-count:1" in output and "read-state:true" in output
+                    and "list-read-state:true" in output and "read-facet:1" in output,
+                    f"M10 {label}: marking twice must persist one read state visible to the same caller")
+        # The list as a whole always contains exactly the one live in-scope
+        # fixture for publisher/target role, regardless of which ID was probed.
+        total = 1 if account == publisher or role == 3 else 0
+        require(f"count:{total}" in output and f"facet:{total}" in output,
+                f"M10 {label}: total and facets must use the list visibility boundary")
+    print("M10 publisher/role/expiry/tenant announcement visibility passed", flush=True)
 
 
 def verify_submission_read(sql):
@@ -202,7 +272,7 @@ def verify_submission_read(sql):
 
     def read_only(name, *, error=None):
         return sql(f"BEGIN READ ONLY; SET LOCAL app.tenant_id = '{SCHOOL_ID}'; "
-                   f"PREPARE submission_lookup (bigint, bigint) AS {sqlc_one_query('teaching', name)} "
+                   f"PREPARE submission_lookup (bigint, bigint) AS {sqlc_query('teaching', name)} "
                    f"EXECUTE submission_lookup({SCHOOL_ID}, {submission_id}); ROLLBACK;",
                    application=True, error=error)
 
@@ -247,7 +317,7 @@ COMMIT;
                  else f"SET LOCAL app.tenant_id = '{tenant}';")
         bindings = ", ".join("bigint" for _ in params)
         values = ", ".join(map(str, params))
-        query = sqlc_one_query("contest", name)
+        query = sqlc_query("contest", name)
         rows = sql(f"BEGIN READ ONLY; {scope} PREPARE contest_lookup ({bindings}) AS {query} "
                    f"EXECUTE contest_lookup({values}); ROLLBACK;", application=not maintenance)
         return [row.split("|")[0] for row in rows.splitlines() if row.split("|")[0].isdigit()]
@@ -273,7 +343,7 @@ def verify_checkpoint_binding_order(sql):
                   "FROM checkpoint_result ORDER BY id LIMIT 1", application=True)
     instance, checkpoint, highest = fixture.splitlines()[-1].split("|")
     old, new = int(highest) + 1, int(highest) + 2
-    query = sqlc_one_query("experiment", "UpsertCheckpointResult")
+    query = sqlc_query("experiment", "UpsertCheckpointResult")
     rows = sql(f"""
 BEGIN;
 SET LOCAL app.tenant_id = '{SCHOOL_ID}';
@@ -303,10 +373,10 @@ FROM experiment_instance i JOIN experiment e ON (e.tenant_id, e.id) = (i.tenant_
 WHERE e.status = 2 ORDER BY i.id LIMIT 1;
 """, application=True)
     instance, original, author, draft = fixture.splitlines()[-1].split("|")
-    create = sqlc_one_query("experiment", "CreateExperiment")
-    update = sqlc_one_query("experiment", "UpdateExperiment")
-    unpublish = sqlc_one_query("experiment", "UnpublishExperiment")
-    publish = (sqlc_one_query("experiment", "PublishExperimentIfUnchanged")
+    create = sqlc_query("experiment", "CreateExperiment")
+    update = sqlc_query("experiment", "UpdateExperiment")
+    unpublish = sqlc_query("experiment", "UnpublishExperiment")
+    publish = (sqlc_query("experiment", "PublishExperimentIfUnchanged")
                .replace("sqlc.arg(tenant_id)", "$1").replace("sqlc.arg(id)", "$2")
                .replace("sqlc.arg(expected_updated_at)", "$3"))
     empty_components = "'{\"envs\":[],\"sims\":[],\"checkpoints\":[],\"stages\":[]}'"
@@ -931,6 +1001,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
     verify_session_schema(sql)
     seeded = verify_seed()
     verify_submission_read(sql)
+    verify_announcement_visibility(sql)
     verify_checkpoint_binding_order(sql)
     verify_published_experiment_definition(sql)
     grades = f"""

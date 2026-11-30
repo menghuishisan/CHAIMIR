@@ -321,7 +321,7 @@ LEFT JOIN announcement_read r ON r.announcement_id = a.id AND r.tenant_id = $1 A
 WHERE a.id = $3
   AND (a.tenant_id IS NULL OR a.tenant_id = $1)
   AND (a.expire_at IS NULL OR a.expire_at > now())
-  AND (a.scope <> 3 OR a.target_roles && $4::smallint[])
+  AND (a.scope <> 3 OR a.target_roles && $4::smallint[] OR a.publisher_id = $2)
 `
 
 type GetVisibleAnnouncementParams struct {
