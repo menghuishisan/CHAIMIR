@@ -497,10 +497,38 @@ def check_overlay_image_lock(copy):
     print('PASS rendered service image comparison is case-sensitive')
 
 names = ('acceptance', 'staging', 'prod-saas', 'prod-school')
-def backup_budget(base, overlay):
+def render_overlay(base, overlay):
     result = subprocess.run(['kubectl', 'kustomize', str(base / 'deploy/overlays' / overlay)], capture_output=True, check=True)
     objects = [obj for obj in yaml.safe_load_all(result.stdout) if obj]
     config_map = next(obj for obj in objects if obj['kind'] == 'ConfigMap' and obj['metadata'].get('namespace') == 'chaimir-system' and obj['metadata']['name'].startswith('chaimir-config-'))
+    return objects, config_map
+
+def check_frontend_runtime_config(objects, config_map, overlay):
+    deployment = next(obj for obj in objects if obj['kind'] == 'Deployment' and obj['metadata']['name'] == 'chaimir-frontend' and obj['metadata'].get('namespace') == 'chaimir-system')
+    pod = deployment['spec']['template']['spec']
+    init = next(container for container in pod['initContainers'] if container['name'] == 'runtime-config')
+    nginx = next(container for container in pod['containers'] if container['name'] == 'nginx')
+    assert 'envFrom' not in init, overlay + ': runtime config init imports an entire configuration or secret'
+    keys = {'DEPLOY_MODE', 'SANDBOX_TOOL_ORIGIN'}
+    expected = {
+        key: {'name': key, 'valueFrom': {'configMapKeyRef': {'name': config_map['metadata']['name'], 'key': key}}}
+        for key in keys
+    }
+    fields = init['env']
+    assert len(fields) == len(expected) and {item['name']: item for item in fields} == expected, overlay + ': frontend environment boundary drift'
+    assert keys <= config_map['data'].keys(), overlay + ': frontend config keys absent'
+    assert init['image'] == nginx['image'] and init['command'] == ['/usr/local/bin/chaimir-runtime-config'], overlay + ': frontend config writer entry changed'
+    volume = 'frontend-runtime-config'
+    assert any(item == {'name': volume, 'emptyDir': {}} for item in pod['volumes']), overlay + ': config volume changed'
+    writer = next(item for item in init['volumeMounts'] if item['name'] == volume)
+    reader = next(item for item in nginx['volumeMounts'] if item['name'] == volume)
+    assert writer == {'name': volume, 'mountPath': '/runtime-config'}, overlay + ': config writer mount changed'
+    assert reader == {
+        'name': volume, 'mountPath': '/usr/share/nginx/html/runtime-config.js',
+        'subPath': 'runtime-config.js', 'readOnly': True,
+    }, overlay + ': generated config must be served from a read-only mount'
+
+def backup_budget(objects, config_map, overlay):
     config = config_map['data']
     job = next(obj for obj in objects if obj['kind'] == 'CronJob' and obj['metadata']['name'] == 'chaimir-daily-backup')['spec']['jobTemplate']['spec']
     pod = job['template']['spec']
@@ -540,7 +568,10 @@ def backup_budget(base, overlay):
     return total, shutdown
 
 for name in names:
-    backup_budget(root, name)
+    objects, config_map = render_overlay(root, name)
+    check_frontend_runtime_config(objects, config_map, name)
+    backup_budget(objects, config_map, name)
+print('PASS frontend runtime configuration projection and volume handoff across four overlays')
 with tempfile.TemporaryDirectory(prefix='chaimir-deploy-render-') as directory:
     copy = Path(directory)
     tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', 'deploy'], cwd=root).decode('utf-8').split('\0')
@@ -556,7 +587,8 @@ with tempfile.TemporaryDirectory(prefix='chaimir-deploy-render-') as directory:
     lines = env.read_text(encoding='utf-8').splitlines()
     env.write_text('\n'.join(key + '=' + values[key] if (key := line.partition('=')[0]) in values else line for line in lines) + '\n', encoding='utf-8')
     for name in names:
-        assert backup_budget(copy, name) == (71, 9), name + ': changed budget not propagated'
+        objects, config_map = render_overlay(copy, name)
+        assert backup_budget(objects, config_map, name) == (71, 9), name + ': changed budget not propagated'
 print('PASS backup budgets, Job grace, environment boundary and changed-env propagation across four overlays')
 PY
 echo 'Bootstrap metadata: valid, conflicting, absent and unrelated inputs passed'

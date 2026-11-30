@@ -116,25 +116,6 @@ for (const [pattern, message] of [
 ])
   requireMatch(runtimeScriptPath, runtimeScript, pattern, message);
 
-const frontendDeploymentPath = "deploy/base/frontend/deployment.yaml";
-const frontendDeployment = read(frontendDeploymentPath);
-for (const [pattern, message] of [
-  [
-    /- name: runtime-config[\s\S]*command: \["\/usr\/local\/bin\/chaimir-runtime-config"\]/,
-    "必须由前端镜像初始化容器生成运行时配置",
-  ],
-  [/envFrom:[\s\S]*name: chaimir-config/, "初始化容器必须读取统一 ConfigMap"],
-  [
-    /mountPath: \/usr\/share\/nginx\/html\/runtime-config\.js[\s\S]*subPath: runtime-config\.js/,
-    "Nginx 必须挂载初始化结果",
-  ],
-  [
-    /- name: frontend-runtime-config\s*\n\s*emptyDir: \{\}/,
-    "运行时配置必须使用 Pod 内临时卷交接",
-  ],
-])
-  requireMatch(frontendDeploymentPath, frontendDeployment, pattern, message);
-
 for (const name of ["acceptance", "staging", "prod-saas", "prod-school"]) {
   const stalePath = path.join(
     ROOT,
@@ -289,6 +270,6 @@ if (failures.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `前端部署边界检查通过:公共入口 ${PUBLIC_HOST},工具 origin ${TOOL_ORIGIN},初始化容器、base 与四个 overlay 契约一致。`,
+    `前端部署源文件检查通过:公共入口 ${PUBLIC_HOST},工具 origin ${TOOL_ORIGIN}。`,
   );
 }

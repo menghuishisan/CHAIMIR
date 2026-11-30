@@ -36,9 +36,17 @@ spec:
         - name: runtime-config
           image: chaimir/frontend:placeholder
           command: ["/usr/local/bin/chaimir-runtime-config"]
-          envFrom:
-            - configMapRef:
-                name: chaimir-config
+          env:
+            - name: DEPLOY_MODE
+              valueFrom:
+                configMapKeyRef:
+                  name: chaimir-config
+                  key: DEPLOY_MODE
+            - name: SANDBOX_TOOL_ORIGIN
+              valueFrom:
+                configMapKeyRef:
+                  name: chaimir-config
+                  key: SANDBOX_TOOL_ORIGIN
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

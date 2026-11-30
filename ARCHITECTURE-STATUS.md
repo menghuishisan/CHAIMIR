@@ -42,7 +42,7 @@
 | 安装／恢复 Make、CI 与直接发布 → `check-image-policy.sh` → policy-controller → 受保护工作负载 | 正式策略显式 enforce；控制器持有编译状态，调用方固定本次策略对象身份 | webhook 服务端 dry-run、同 UID/generation/spec、observedGeneration 和 Ready 全部成立才放行；旧 Ready、warn 和并发替换不能通过，真实验签仍待组合验收 |
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
-| CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；初始化容器 → 浏览器运行时配置 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；前端只在启动时接收部署形态和工具 origin，远端执行和实际组合尚缺证据 |
+| CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；ConfigMap 的两个键 → 初始化容器 → Nginx 只读文件 → 浏览器启动 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；四套渲染已验证 Web 配置投影，远端执行和实际组合尚缺证据 |
 | 服务镜像选择器／通用镜像触发／CI 构建 action／私有化证明 → Trivy 扫描与 SBOM | `deploy/ci/trivy.env` 拥有工具和两项漏洞库摘要；`trivy.yaml` 拥有扫描规则；各镜像 manifest 经 `ImageMetadata` 提供单文件例外和准入元数据 | 修改共享输入触发重建，单独晋升产物不触发通用重建；CI 和私有证明只把例外传给漏洞扫描；私有化证明以锁派生缓存，先清理本轮旧片段，失败不写回配置 |
 | 服务镜像选择／通用矩阵／CI action／本地构建／元数据校验 → `Resolve-ChaimirImageBuildPaths` | 各镜像 manifest 的 `build` 拥有构建上下文和 Dockerfile 路径 | 服务重建跟踪实际 Dockerfile；CI 依赖解析和构建使用同一路径，工作流不再传入路径 |
 
@@ -869,3 +869,9 @@
 - 基线 `c1f720db`：实际生产 HTML 从固定 `/fonts/` URL 加载字体，Nginx 却为该路径声明一年不可变缓存。重新验证默认 CSS 导入会让打包器重新处理字体分片的职责取舍：保留现有离线复制方式，按字体整体指纹发布，避免改写上游 CSS 或恢复分片解析。Web 构建从 UI 声明的依赖解析 CSS，生成 HTML 链接和同目录字体分片；原 `/fonts/` 路径、独立 Nginx 缓存项及仅含注释的 `tokens/fonts.css` 同批删除。保留字体栈、样式内容、分片及同源加载。
 - 复核：沿工作区构建、镜像的 `/out` 拷贝与 Nginx `/assets/` 核对；开发中间件只匹配已配置的样式及字体分片，生产路径必须有指纹。独立代理复审未执行。
 - PASS：前端 lint、类型检查和工作区测试；构建回归覆盖同内容 URL 稳定、只改 CSS 或分片均更换 URL。无缓存生产构建中，三份 CSS 的 291 个引用均解析到同一版本目录的产物，无旧 `/fonts/` 输出。11 项工程审计及 Git 差异检查通过。Monaco 分块警告仍存在，阈值未改。NOT_RUN：Nginx 镜像启动、浏览器缓存命中、跨版本副本并存时取件及托管 CI。
+
+## Web 运行配置投影
+
+- 保留唯一非密配置来源与现有初始化脚本，仅把 `DEPLOY_MODE`、`SANDBOX_TOOL_ORIGIN` 显式投影给 `runtime-config`。不拆第二个 ConfigMap，不改脚本输出、Pod 临时卷、Nginx 同源路径或浏览器加载协议。
+- 反查镜像入口、Nginx、浏览器启动及四套 overlay；删除整表导入和检查 Deployment 的源码正则，改在现有 CI 脚本验证实际渲染的逐键引用、同一前端镜像和读写卷交接。清理 Nginx 对旧 ConfigMap 挂载方式的注释。
+- PASS：原始引导回归通过；新增契约在旧清单上明确因整表导入而失败，切换后四套渲染、引导回归、Bash 语法、11 项工程审计及 Git 差异检查通过。NOT_RUN：独立代理复审、托管 CI、镜像启动、Pod 初始化、真实组合及浏览器。
