@@ -917,3 +917,8 @@
 - 同一入口负责两个必要节点，按已登记的 PID 检测退出并回收兄弟进程及正在运行的通道命令。没有增设通用进程监督器；仅用 `wait -n` 会跳过在等待前已结束的子进程。移除只等待 peer 和只凭区块文件放行的逻辑，首次启动及重启都以 `peer channel getinfo` 能读取目标通道为准。保留原有初始化材料、创建及加入契约。
 - PASS：旧入口在 `orderer` 启动后退出的回归中未结束；新版在 Git Bash 上通过显式命令、首次初始化、重启不重复加入、任一守护进程早退、运行中 `orderer` 非零退出及 `peer` 零码退出、通道加入失败、运行中及初始化中 `SIGTERM`、无子进程遗留。Bash 语法、镜像元数据、11 项工程审计与 Git 差异检查通过。正式回归已接入源码 CI。
 - NOT_RUN：独立代理复审未执行；本机 WSL 报 `Wsl/Service/WSAETIMEDOUT`，未在目标 Linux Bash 上执行。真实 Fabric 账本读写、容器停止与持久化、组合及托管 CI 归任务池 2、4。
+
+## Aptos 镜像唯一启动入口
+
+- 反查镜像构建上下文、Dockerfile 多阶段复制、manifest 自检及 `run-local-testnet` 的引用。最终 `scratch` 镜像不会复制旧 `entrypoint.sh`，也没有 Shell；生产入口和默认参数已由 Dockerfile 定义。删除无消费者的脚本及重复参数，保留官方 CLI、现有默认参数、运行时目录和独立版本自检。未新增入口或配置。
+- PASS：Dockerfile 与 manifest 对基线无差异，工程审计、镜像元数据与 Git 差异检查均通过。NOT_RUN：镜像重建、节点启动和真实应用组合；独立代理复审未执行。

@@ -4,4 +4,4 @@
 
 ## 镜像职责
 
-Aptos Move 单节点教学网络运行时镜像。
+Aptos Move 单节点教学网络运行时镜像。最终镜像无 Shell，直接执行官方 Aptos CLI；默认网络启动参数只在 [Dockerfile](Dockerfile) 定义。版本自检直接调用 CLI，不启动网络。
