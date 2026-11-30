@@ -447,8 +447,8 @@ harbor-projects-ensure: supply-chain-secret-check ## 按镜像分类创建 Harbo
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/harbor-projects-ensure.ps1 -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -SecretPath "$(SUPPLY_CHAIN_SECRET_FILE)"
 
 .PHONY: image-attestations-generate
-image-attestations-generate: supply-chain-secret-check ## 扫描/签名/验签镜像并回写 deploy 与 backend env 的沙箱准入证明
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/image-attestations-generate.ps1 -RepoRoot "$$(cd .. && pwd)" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -SecretPath "$(SUPPLY_CHAIN_SECRET_FILE)" -GenerateKeyIfMissing
+image-attestations-generate: supply-chain-secret-check ## 私有化全量重证正式锁并回写 deploy 与 backend env 的沙箱准入证明
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/image-attestations-generate.ps1 -RepoRoot "$$(cd .. && pwd)" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -SecretPath "$(SUPPLY_CHAIN_SECRET_FILE)" -RefreshEnv -GenerateKeyIfMissing
 
 # ---- 校验(无需集群)----
 .PHONY: render

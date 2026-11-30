@@ -1,4 +1,5 @@
 # image-attestations-generate 执行候选/私有化镜像扫描、签名、验证并生成后端沙箱准入证明。
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
     [string]$ConfigPath = "",
@@ -10,13 +11,23 @@ param(
     [string]$EvidenceDir = "",
     [string]$DigestFragmentsDir = "",
     [switch]$GenerateKeyIfMissing,
-    [switch]$NoEnvWrite,
+    [switch]$RefreshEnv,
     [int]$ToolMaxAttempts = 3,
     [int]$ToolRetryDelaySeconds = 5,
     [int]$ToolTimeoutSeconds = 1800
 )
 
 $ErrorActionPreference = "Stop"
+$deliverFragments = -not [string]::IsNullOrWhiteSpace($DigestFragmentsDir)
+if ($RefreshEnv.IsPresent -eq $deliverFragments) {
+    throw "必须且只能指定 -DigestFragmentsDir 或 -RefreshEnv"
+}
+if ($RefreshEnv -and ($PSBoundParameters.ContainsKey('DigestLock') -or $PSBoundParameters.ContainsKey('Images'))) {
+    throw "-RefreshEnv 只允许按正式 digest lock 全量重证；-DigestLock 和 -Images 仅用于片段交付"
+}
+if ($deliverFragments -and ($PSBoundParameters.ContainsKey('DeployEnvPath') -or $PSBoundParameters.ContainsKey('BackendEnvPath'))) {
+    throw "-DeployEnvPath 和 -BackendEnvPath 仅用于 -RefreshEnv"
+}
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 Import-Module (Join-Path $RepoRoot "images\lib\ImageMetadata.psm1") -Force
 Assert-ChaimirImageSelection -Images $Images
@@ -41,11 +52,18 @@ if ([string]::IsNullOrWhiteSpace($SecretPath)) {
 if ([string]::IsNullOrWhiteSpace($DigestLock)) {
     $DigestLock = Join-Path $RepoRoot "images\image-digests.lock"
 }
-if ([string]::IsNullOrWhiteSpace($BackendEnvPath)) {
-    $BackendEnvPath = Join-Path $RepoRoot "backend\.env"
-}
-if ([string]::IsNullOrWhiteSpace($DeployEnvPath)) {
-    $DeployEnvPath = $ConfigPath
+if ($RefreshEnv) {
+    if ([string]::IsNullOrWhiteSpace($BackendEnvPath)) {
+        $BackendEnvPath = Join-Path $RepoRoot "backend\.env"
+    }
+    if ([string]::IsNullOrWhiteSpace($DeployEnvPath)) {
+        $DeployEnvPath = $ConfigPath
+    }
+    foreach ($envPath in @($DeployEnvPath, $BackendEnvPath)) {
+        if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) { throw "缺少 env 文件: $envPath" }
+    }
+    $DeployEnvPath = (Resolve-Path -LiteralPath $DeployEnvPath).Path
+    $BackendEnvPath = (Resolve-Path -LiteralPath $BackendEnvPath).Path
 }
 if ([string]::IsNullOrWhiteSpace($EvidenceDir)) {
     $EvidenceDir = Join-Path $RepoRoot ".tmp\backend-functional-test\evidence"
@@ -63,7 +81,7 @@ function Remove-ArtifactIfPresent {
     }
 }
 
-if (-not [string]::IsNullOrWhiteSpace($DigestFragmentsDir)) {
+if ($deliverFragments) {
     $DigestFragmentsDir = if ([System.IO.Path]::IsPathRooted($DigestFragmentsDir)) {
         [System.IO.Path]::GetFullPath($DigestFragmentsDir)
     } else {
@@ -214,9 +232,6 @@ $items = @($selectedImages | Sort-Object | ForEach-Object {
     if ($upstream) {
         if ($digest -and $digest -cne $upstream.Digest) {
             throw "digest lock 与 manifest.upstream.digest 不一致: $image"
-        }
-        if (-not $digest -and (-not $NoEnvWrite -or -not $DigestFragmentsDir)) {
-            throw "首次证明固定上游镜像须使用 -NoEnvWrite -DigestFragmentsDir: $image"
         }
         $digest = $upstream.Digest
     } elseif (-not $digest) {
@@ -386,11 +401,6 @@ Write-TextFile -Path $jsonPath -Lines @($json)
 $blockedPath = Join-Path $EvidenceDir "image-attestations-blocked.json"
 $blockedJson = $blockedItems | ConvertTo-Json -Compress -Depth 5
 Write-TextFile -Path $blockedPath -Lines @($blockedJson)
-if (-not $NoEnvWrite -and $blockedItems.Count -eq 0) {
-    Set-EnvValue -Path $DeployEnvPath -Key "PLATFORM_IMAGE_ATTESTATIONS_JSON" -Value $json
-    Set-EnvValue -Path $BackendEnvPath -Key "PLATFORM_IMAGE_ATTESTATIONS_JSON" -Value $json
-}
-
 $summary = @(
     "attested_count=$($attestations.Count)",
     "blocked_count=$($blockedItems.Count)",
@@ -399,17 +409,27 @@ $summary = @(
     "digest_lock=$DigestLock",
     "json=$jsonPath",
     "blocked_json=$blockedPath",
-    "deploy_env=$DeployEnvPath",
-    "backend_env=$BackendEnvPath",
     "scan_log=$scanLog",
     "sign_log=$signLog",
     "sbom_dir=$sbomDir",
     "trivy_dir=$trivyDir"
 )
-if ($blockedItems.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($DigestFragmentsDir)) {
+if ($blockedItems.Count -eq 0) {
     if ($attestations.Count -ne $items.Count) {
         throw "已选镜像的准入证明数量不完整: expected=$($items.Count), actual=$($attestations.Count)"
     }
+    if ($RefreshEnv) {
+        # 验签可能耗时较长；不得用旧快照覆盖当前正式锁的准入证明。
+        $current = Read-ChaimirDigestLock -Path $DigestLock -Required
+        if ($current.Count -ne $items.Count -or ($items | Where-Object { $current[$_.Image] -cne $_.Digest })) {
+            throw "正式 digest lock 在重证期间发生变化；未回写环境"
+        }
+        Set-EnvValue -Path $DeployEnvPath -Key "PLATFORM_IMAGE_ATTESTATIONS_JSON" -Value $json
+        Set-EnvValue -Path $BackendEnvPath -Key "PLATFORM_IMAGE_ATTESTATIONS_JSON" -Value $json
+        $summary += @("deploy_env=$DeployEnvPath", "backend_env=$BackendEnvPath")
+    }
+}
+if ($blockedItems.Count -eq 0 -and $deliverFragments) {
     # 在同一父目录写齐，再无覆盖地交付；晋升入口不会读到半批片段。
     $target = [IO.DirectoryInfo]::new($DigestFragmentsDir)
     $staging = Join-Path $target.Parent.FullName ('.digest-' + [guid]::NewGuid().ToString('N'))

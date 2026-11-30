@@ -171,7 +171,7 @@ M2 快照能力分为两层:通用 `VolumeSnapshot` CRD/snapshot-controller 与�
 - 只改 `images/service/backend/**`、`images/service/migrate/**` 或 `images/service/cron/**` 时,只更新对应服务。
 - 共享构建基座 digest 变化时,按 Dockerfile 的真实 `FROM` 依赖扩展受影响集合;未受影响镜像继续使用正式锁中的原 digest。
 
-同一组 `-Images`（例如 `@('service/backend', 'service/migrate')`）依次传给构建、回拉和验签。构建 `images/build-images.ps1` 用 `-DigestLockOut <本次候选锁>` 写候选结果；回拉 `images/pull-images.ps1` 和验签 `deploy/scripts/image-attestations-generate.ps1` 都用 `-DigestLock <本次候选锁>`。验签另传 `-NoEnvWrite -DigestFragmentsDir <本次新目录>`（可用绝对路径，相对路径以证据目录为基准）。成功后将输出的 `digest_fragments_dir` 传给 `images/sync-image-metadata.ps1 -FragmentsPath`，更新正式锁、所属 Kustomize 引用和静态准入证明。片段契约和禁用的旁路见[镜像构建规范](../docs/总-镜像与容器设计.md#十二构建规范)。最后仍执行 `make dev-refresh`；只有 digest 变化的工作负载才滚动更新。
+同一组 `-Images`（例如 `@('service/backend', 'service/migrate')`）依次传给构建、回拉和验签。构建 `images/build-images.ps1` 用 `-DigestLockOut <本次候选锁>` 写候选结果；回拉 `images/pull-images.ps1` 和验签 `deploy/scripts/image-attestations-generate.ps1` 都用 `-DigestLock <本次候选锁>`。验签另传 `-DigestFragmentsDir <本次新目录>`（可用绝对路径，相对路径以证据目录为基准）。成功后将输出的 `digest_fragments_dir` 传给 `images/sync-image-metadata.ps1 -FragmentsPath`，更新正式锁、所属 Kustomize 引用和静态准入证明。片段契约和禁用的旁路见[镜像构建规范](../docs/总-镜像与容器设计.md#十二构建规范)。最后仍执行 `make dev-refresh`；只有 digest 变化的工作负载才滚动更新。
 
 ## Harbor 与供应链工具
 
@@ -200,14 +200,14 @@ Docker/Kubernetes 重启变化。`SUPPLY_CHAIN_HARBOR_EXTERNAL_URL`、`SUPPLY_CH
 
 该目标通过 `deploy/scripts/harbor-projects-ensure.ps1` 运行,避免把 PowerShell 逻辑塞进 Makefile 字符串里。首次创建 robot 时,Harbor 只返回一次 token;脚本会把 `HARBOR_ROBOT_USERNAME` 和 `HARBOR_ROBOT_PASSWORD` 回写到被忽略的 `deploy/config/supply-chain.secret.env`,不得提交。
 
-镜像完成构建、推送和 digest 锁生成后,使用统一供应链入口生成沙箱准入证明:
+私有化环境需要为已晋升镜像全量重证时，使用统一供应链入口:
 
 ```bash
 cd deploy
 make image-attestations-generate
 ```
 
-该目标会通过容器化 Trivy/Cosign 扫描、生成 CycloneDX SBOM、签名镜像、签署 SBOM 证明并分别验证 digest 锁中的镜像,再把
+该目标以 `-RefreshEnv` 运行，通过容器化 Trivy/Cosign 扫描、生成 CycloneDX SBOM、签名镜像、签署 SBOM 证明并分别验证正式锁中的全部镜像，再把
 `PLATFORM_IMAGE_ATTESTATIONS_JSON` 同步回写到 `deploy/config/chaimir.env` 与
 `backend/.env`。Cosign 私钥目录固定由 `SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR` 指向,默认是
 `deploy/config/cosign/`;Docker registry 认证目录由 `SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR`

@@ -354,7 +354,13 @@ function Invoke-ChaimirProcess {
     param($FilePath, $Arguments, $TimeoutSeconds, $WorkingDirectory, $Environment)
     if ($FilePath -ne 'docker.exe') { throw "Unexpected subprocess: $FilePath" }
     [IO.File]::AppendAllText($env:TOOL_LOG, ($Arguments -join ' ') + "`n")
-    $failed = ($env:FAIL_VERIFY -eq '1' -and 'verify-attestation' -in $Arguments -and $Arguments[-1] -like '*/service/frontend@*')
+    $verifyingFrontend = ('verify-attestation' -in $Arguments -and $Arguments[-1] -like '*/service/frontend@*')
+    if ($verifyingFrontend -and $env:DRIFT_LOCK -eq '1') {
+        $lock = Join-Path (Split-Path $WorkingDirectory -Parent) 'images/image-digests.lock'
+        $contents = [IO.File]::ReadAllText($lock).Replace(('service/frontend sha256:' + ('a' * 64)), ('service/frontend sha256:' + ('b' * 64)))
+        [IO.File]::WriteAllText($lock, $contents)
+    }
+    $failed = ($env:FAIL_VERIFY -eq '1' -and $verifyingFrontend)
     return @{Code = [int]$failed; Text = ''}
 }
 '''
@@ -377,13 +383,14 @@ function Invoke-ChaimirProcess {
         expected = {f'{name.replace("/", "_")}.lock': f'{name} {digest}\n'.encode('ascii') for name in names}
         command = ('& $env:ATTEST -RepoRoot $PWD.Path -ConfigPath ./config.env -SecretPath ./secret.env '
                    '-DigestLock ./candidate.lock -Images @("service/backend", "service/frontend") '
-                   '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -NoEnvWrite -ToolMaxAttempts 1')
+                   '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -ToolMaxAttempts 1')
         delivery = repo / 'proof/delivery/fragments'
 
-        def attest(fail=False, invocation=command):
+        def attest(fail=False, invocation=command, drift=False):
             return subprocess.run([powershell, '-NoProfile', '-Command', invocation], cwd=repo, capture_output=True,
                                   env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log),
-                                                    'FAIL_VERIFY': '1' if fail else '0'})
+                                                    'FAIL_VERIFY': '1' if fail else '0',
+                                                    'DRIFT_LOCK': '1' if drift else '0'})
 
         candidates.write_bytes(expected['service_backend.lock'])
         result = attest()
@@ -424,7 +431,54 @@ function Invoke-ChaimirProcess {
         assert {file.read_text(encoding='ascii') for file in upstream_fragments.iterdir()} == {f'infra/upstream {upstream_digest}\n'}
         upstream_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
         assert len(upstream_calls) == 6 and all(line.endswith(f'{registry}/infra/upstream@{upstream_digest}') for line in upstream_calls), upstream_calls
+
+        formal_lock = repo / 'images/image-digests.lock'
+        formal_lock.write_bytes(b''.join(expected.values()))
+        candidates.write_bytes(f'service/backend {upstream_digest}\n'.encode('ascii'))
+        backend = repo / 'backend/.env'
+        backend.parent.mkdir()
+        old_proofs = 'PLATFORM_IMAGE_ATTESTATIONS_JSON=[{"fixture":"old"}]\n'
+        config_before = config.read_text(encoding='ascii') + old_proofs
+        base = ('& $env:ATTEST -RepoRoot $PWD.Path -ConfigPath ./config.env -SecretPath ./secret.env '
+                '-EvidenceDir refresh-proof -ToolMaxAttempts 1')
+        calls = tool_log.read_bytes()
+        invalid_modes = ('', '-DigestLock ./candidate.lock', '-Images @("service/backend")',
+                         '-RefreshEnv -DigestLock ./candidate.lock', '-RefreshEnv -Images @("service/backend")',
+                         '-RefreshEnv -DigestFragmentsDir another-delivery', '-NoEnvWrite',
+                         '-DigestFragmentsDir another-delivery -DeployEnvPath ./config.env',
+                         '-RefreshEnv -BackendEnvPath ./missing.env')
+        bypasses = []
+        for options in invalid_modes:
+            config.write_text(config_before, encoding='ascii')
+            backend.write_text(old_proofs, encoding='ascii')
+            result = attest(invocation=f'{base} {options}')
+            deploy_after, backend_after = config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')
+            if result.returncode == 0 or (deploy_after, backend_after) != (config_before, old_proofs):
+                bypasses.append((options, result.returncode, deploy_after.splitlines()[-1], backend_after.strip()))
+        assert not bypasses, bypasses
+        assert tool_log.read_bytes() == calls and not (repo / 'refresh-proof').exists()
+
+        result = attest(invocation=f'{base} -DigestFragmentsDir candidate-delivery -DigestLock ./candidate.lock')
+        assert result.returncode == 0 and (repo / 'refresh-proof/candidate-delivery/service_backend.lock').read_bytes() == candidates.read_bytes(), result
+        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, old_proofs)
+        calls = tool_log.read_bytes()
+        result = attest(fail=True, invocation=f'{base} -RefreshEnv')
+        assert result.returncode != 0 and tool_log.read_bytes().count(b' verify-attestation ') == calls.count(b' verify-attestation ') + 2, result
+        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, old_proofs)
+        result = attest(drift=True, invocation=f'{base} -RefreshEnv')
+        assert result.returncode != 0 and f'service/frontend {upstream_digest}'.encode('ascii') in formal_lock.read_bytes(), result
+        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, old_proofs)
+        formal_lock.write_bytes(b''.join(expected.values()))
+        result = attest(invocation=f'{base} -RefreshEnv')
+        assert result.returncode == 0 and b'digest_fragments_dir=' not in result.stdout, result
+        proofs = [{"image_url": f'{registry}/{name}@{digest}', "digest": digest,
+                   "cosign_verified": True, "trivy_status": "passed"} for name in names]
+        for env_file in (config, backend):
+            entries = [line.split('=', 1)[1] for line in env_file.read_text(encoding='ascii').splitlines()
+                       if line.startswith('PLATFORM_IMAGE_ATTESTATIONS_JSON=')]
+            assert len(entries) == 1 and json.loads(entries[0]) == proofs, entries
     print('PASS local attestation publishes only a new, complete verified fragment directory')
+    print('PASS local env refresh rejects candidate and partial inputs and writes only full verified proofs')
 
 check_local_attestation_handoff()
 
