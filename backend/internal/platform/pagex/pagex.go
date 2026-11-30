@@ -3,15 +3,10 @@ package pagex
 
 import "math"
 
-const (
-	defaultPage = 1
-	defaultSize = 20
-	maxSize     = 100
-	// maxPage 保证任意规范化 page/size 计算出的 SQL int32 offset 不会溢出。
-	maxPage = math.MaxInt32 / maxSize
-)
+// maxPage 保证任意规范化 page/size 计算出的 SQL int32 offset 不会溢出。
+const maxPage = math.MaxInt32 / maxSize
 
-// Normalize 将分页参数归一为平台统一规则:默认第一页、默认 20 条、最多 100 条。
+// Normalize 按公开分页契约补默认值并限制 SQL 分页范围。
 func Normalize(page, size int) (int, int) {
 	if page <= 0 {
 		page = defaultPage

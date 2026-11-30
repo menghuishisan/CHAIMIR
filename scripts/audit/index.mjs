@@ -8,7 +8,7 @@
 //   sdk-matrix.test       SDK 源码守卫的正向场景和拒绝路径
 //   contract-enums        后端公开枚举 ↔ api-client 数值、类型是否完全一致
 //   request-contracts     已映射 HTTP 请求字段、媒体类型与 WebSocket 票据位置
-//   pagination-contract   后端分页默认值/上限 ↔ api-client 常量是否一致
+//   pagination-contract   OpenAPI 分页常量生成物是否漂移
 //   sim-catalog-drift     后端内置仿真包清单产物 ↔ 前端 sim-sdk 源码是否一致
 //   sim-runtime-protocol  SDK 类型 ↔ JSON Schema 与预编译校验器是否一致
 //   check-frontend-standards 前端实现是否符合设计令牌、组件和无障碍规范
@@ -30,7 +30,7 @@ const CHECKS = [
   { name: "sdk-matrix.test", title: "SDK 路由守卫回归" },
   { name: "contract-enums", title: "后端公开枚举 ↔ api-client 契约一致性" },
   { name: "request-contracts", title: "HTTP 请求边界与 WebSocket 票据契约" },
-  { name: "pagination-contract", title: "后端分页契约 ↔ api-client 常量一致性" },
+  { name: "pagination-contract", title: "OpenAPI 分页常量生成物一致性", command: "go", cwd: join(ROOT, "backend"), args: ["run", "../scripts/codegen/pagination-contract.go", "--check"] },
   { name: "sim-catalog-drift", title: "内置仿真包清单 ↔ sim-sdk 源码一致性" },
   { name: "sim-runtime-protocol", title: "仿真运行契约与生成校验器一致性", script: join(ROOT, "scripts/codegen/sim-runtime-protocol.mjs"), args: ["--check"] },
   { name: "check-frontend-standards", title: "前端设计规范门禁" },
@@ -47,10 +47,10 @@ for (const check of CHECKS) {
   );
   try {
     const out = execFileSync(
-      process.execPath,
-      [check.script ?? join(ROOT, "scripts/audit", `${check.name}.mjs`), ...(check.args ?? [])],
+      check.command ?? process.execPath,
+      check.command ? check.args : [check.script ?? join(ROOT, "scripts/audit", `${check.name}.mjs`), ...(check.args ?? [])],
       {
-        cwd: ROOT,
+        cwd: check.cwd ?? ROOT,
         encoding: "utf8",
         maxBuffer: 64 * 1024 * 1024,
       },
