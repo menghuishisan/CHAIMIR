@@ -317,9 +317,7 @@ foreach ($image in $fragments.Keys) {
         continue
     }
     if ($catalog[$image].SourceType -eq "upstream-pinned") {
-        $upstream = Get-ChaimirYamlBlock -Path $catalog[$image].Manifest -BlockName "upstream"
-        $expectedDigest = Get-ChaimirYamlValue -Lines $upstream -Key "digest"
-        if ($expectedDigest -notmatch '^sha256:[0-9a-f]{64}$' -or $fragments[$image] -ne $expectedDigest) {
+        if ($fragments[$image] -cne $catalog[$image].Upstream.Digest) {
             throw "upstream-pinned 镜像 digest 片段与 manifest.upstream.digest 不一致: $image"
         }
         continue

@@ -123,6 +123,45 @@ function Read-ChaimirImageSupplyChain {
     }
 }
 
+function Read-ChaimirPinnedUpstream {
+    param([string]$ManifestPath, [string[]]$Lines)
+
+    $fields = @{}
+    $seen = $inside = $false
+    foreach ($line in $Lines) {
+        if ($line -cmatch '^(?:upstream|"upstream"|''upstream'')[ \t]*:') {
+            if ($seen -or $line -cnotmatch '^upstream:[ \t]*$') {
+                throw "${ManifestPath}: expected exactly one plain upstream block"
+            }
+            $seen = $inside = $true
+            continue
+        }
+        if ($line -match '^[^\s#]') { $inside = $false }
+        if (-not $inside -or $line -cnotmatch '^  (registry|image|digest):[ \t]*(.*)$') { continue }
+        $key = $Matches[1]
+        $value = $Matches[2].Trim()
+        if ($fields.ContainsKey($key)) { throw "${ManifestPath}: duplicate upstream.$key" }
+        if ($value -cmatch '^(?:"([^"\\]+)"|''([^''\\]+)'')$') {
+            $value = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+        }
+        $fields[$key] = $value
+    }
+    $registry = $fields['registry']
+    $image = $fields['image']
+    $digest = $fields['digest']
+    $pathPart = '[a-z0-9]+(?:(?:\.|_{1,2}|-+)[a-z0-9]+)*'
+    $hostLabel = '[a-z0-9](?:[a-z0-9-]*[a-z0-9])?'
+    if ($registry -cnotmatch "\A$hostLabel(?:\.$hostLabel)*(?::[0-9]+)?\z" -or
+        ($registry -cne 'localhost' -and $registry -notmatch '[.:]') -or
+        $image -cnotmatch "\A$pathPart(?:/$pathPart)*\z" -or $digest -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
+        throw "${ManifestPath}: upstream requires direct registry, untagged image and lowercase sha256 digest"
+    }
+    return [pscustomobject]@{
+        Digest    = $digest
+        Reference = "$registry/$image@$digest"
+    }
+}
+
 # Get-ChaimirImageCatalog 读取全部 manifest,统一返回逻辑名、来源类型与部署准入状态。
 function Get-ChaimirImageCatalog {
     param([string]$ImagesRoot)
@@ -144,6 +183,9 @@ function Get-ChaimirImageCatalog {
             throw "$($manifest.FullName): source.type 非法或缺失"
         }
         $supplyChain = Read-ChaimirImageSupplyChain -ManifestPath $manifest.FullName
+        $upstream = if ($sourceType -eq 'upstream-pinned') {
+            Read-ChaimirPinnedUpstream -ManifestPath $manifest.FullName -Lines $lines
+        }
         $catalog[$image] = [pscustomobject]@{
             Image          = $image
             Manifest       = $manifest.FullName
@@ -152,6 +194,7 @@ function Get-ChaimirImageCatalog {
             BlockReason    = $supplyChain.BlockReason
             PullByDigest   = $supplyChain.PullByDigest
             TrivySkipFiles = $supplyChain.TrivySkipFiles
+            Upstream       = $upstream
         }
     }
     return $catalog

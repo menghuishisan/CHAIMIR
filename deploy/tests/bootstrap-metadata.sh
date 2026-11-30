@@ -237,7 +237,18 @@ def check_promotion_fragments():
         result = promote()
         assert result.returncode == 0 and lock.read_bytes() == snapshot + first + second, result
         assert all(f'sha256:{digit * 64}' in base.read_text(encoding='utf-8') for digit in ('a', 'b'))
-    print('PASS promotion accepts only disjoint single-image fragments before writing metadata')
+
+        upstream = repo / 'images/infra/upstream/manifest.yaml'
+        upstream.parent.mkdir(parents=True)
+        upstream.write_text('image: infra/upstream\nsource:\n  type: upstream-pinned\n'
+                            'supply_chain:\n  deployable: true\nupstream:\n  registry: mirror.example.test\n'
+                            '  image: testing/image\n  digest: sha256:' + 'd' * 64 + '\n', encoding='ascii')
+        before = {file: file.read_bytes() for file in (lock, base, config)}
+        (fragments / 'upstream.lock').write_text('infra/upstream sha256:' + 'e' * 64 + '\n', encoding='ascii')
+        result = promote()
+        assert result.returncode != 0 and b'manifest.upstream.digest' in result.stderr, result
+        assert all(file.read_bytes() == contents for file, contents in before.items()), result
+    print('PASS promotion rejects overlapping or upstream-mismatched fragments before writing metadata')
 
 check_promotion_fragments()
 
@@ -539,9 +550,20 @@ function Invoke-ChaimirDocker {
         assert result.returncode == 0 and b'pulled=1' in result.stdout, result
         manifest = fixture / 'infra/upstream/manifest.yaml'
         manifest.parent.mkdir(parents=True)
-        manifest.write_text('image: infra/upstream\nsource:\n  type: upstream-pinned\n'
-                            'supply_chain:\n  deployable: true\nupstream:\n'
-                            f'  registry: upstream.example.test\n  image: testing/image\n  digest: {digest}\n', encoding='ascii')
+        upstream_header = ('image: infra/upstream\nsource:\n  type: upstream-pinned\n'
+                           'supply_chain:\n  deployable: true\nupstream:\n')
+        upstream_identity = f'  registry: upstream.example.test\n  image: testing/image\n  digest: {digest}\n'
+        components = ('  components:\n    - image: unrelated/image\n'
+                      f'      registry: other.example.test\n      digest: {digest}\n')
+        for invalid in (upstream_identity.replace(digest, 'sha256:bad'), upstream_identity.replace(digest, digest.upper()),
+                        upstream_identity.replace('testing/image', 'testing/image:latest'), components,
+                        upstream_identity.replace('testing/image', 'testing/../image'),
+                        upstream_identity.replace('upstream.example.test', 'ambiguous'),
+                        upstream_identity + '  digest: sha256:' + 'b' * 64 + '\n'):
+            manifest.write_text(upstream_header + invalid, encoding='ascii')
+            result = pull('all', 'service/backend', 'infra/upstream')
+            assert result.returncode != 0 and b'upstream' in result.stderr and not log.exists(), result
+        manifest.write_text(upstream_header + components + upstream_identity, encoding='ascii')
         result = pull('built', 'infra/upstream')
         assert result.returncode != 0 and b'infra/upstream' in result.stderr and not log.exists(), result
         upstream = f'upstream.example.test/testing/image@{digest}'

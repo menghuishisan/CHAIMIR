@@ -32,15 +32,14 @@ foreach ($catalogEntry in $catalog.Values) {
     if (-not $catalogEntry.Deployable) {
         continue
     }
-    if ($lock.ContainsKey($catalogEntry.Image)) {
+    if ($catalogEntry.Upstream) {
+        $expectedDigests[$catalogEntry.Image] = $catalogEntry.Upstream.Digest
+        if ($lock.ContainsKey($catalogEntry.Image) -and $lock[$catalogEntry.Image] -cne $catalogEntry.Upstream.Digest) {
+            $errors.Add("digest lock 与 manifest.upstream.digest 不一致: $($catalogEntry.Image)")
+        }
+    } elseif ($lock.ContainsKey($catalogEntry.Image)) {
         $expectedDigests[$catalogEntry.Image] = $lock[$catalogEntry.Image]
-        continue
-    }
-    $upstream = Get-ChaimirYamlBlock -Path $catalogEntry.Manifest -BlockName "upstream"
-    $upstreamDigest = Get-ChaimirYamlValue -Lines $upstream -Key "digest"
-    if ($catalogEntry.SourceType -eq "upstream-pinned" -and $upstreamDigest -match '^sha256:[0-9a-f]{64}$') {
-        $expectedDigests[$catalogEntry.Image] = $upstreamDigest
-    } elseif (-not $AllowUnpromoted -or $catalogEntry.SourceType -eq "upstream-pinned") {
+    } elseif (-not $AllowUnpromoted) {
         $errors.Add("可部署镜像缺少正式 digest 期望值: $($catalogEntry.Image)")
     }
 }
@@ -541,7 +540,7 @@ if ($errors.Count -gt 0) {
     exit 1
 }
 
-$unpromoted = @($deployableImages | Where-Object { -not $lock.ContainsKey($_) })
+$unpromoted = @($deployableImages | Where-Object { -not $catalog[$_].Upstream -and -not $lock.ContainsKey($_) })
 if ($unpromoted.Count -gt 0) {
     Write-Output "Validated $($catalog.Count) manifests; $($unpromoted.Count) built images await digest promotion."
 } else {

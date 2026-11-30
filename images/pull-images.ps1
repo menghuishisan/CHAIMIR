@@ -35,36 +35,6 @@ if ($MaxAttempts -lt 1) {
 if ($RetryDelaySeconds -lt 0) {
     throw "RetryDelaySeconds 不能小于 0"
 }
-# Read-Components 解析 manifest upstream.components 列表,供多组件上游按 digest 拉取。
-function Read-Components {
-    param([string[]]$Upstream)
-    $components = @()
-    $current = $null
-    foreach ($line in $Upstream) {
-        if ($line -match "^\s*-\s+image:\s*(.+?)\s*$") {
-            if ($current) {
-                $components += $current
-            }
-            $current = [ordered]@{ image = $Matches[1].Trim().Trim('"').Trim("'") }
-            continue
-        }
-        if ($current -and $line -match "^\s+registry:\s*(.+?)\s*$") {
-            $current.registry = $Matches[1].Trim().Trim('"').Trim("'")
-            continue
-        }
-        if ($current -and $line -match "^\s+version:\s*(.+?)\s*$") {
-            $current.version = $Matches[1].Trim().Trim('"').Trim("'")
-            continue
-        }
-        if ($current -and $line -match "^\s+digest:\s*(sha256:[0-9a-f]{64})\s*$") {
-            $current.digest = $Matches[1]
-        }
-    }
-    if ($current) {
-        $components += $current
-    }
-    return $components
-}
 
 # Add-ImageRef 将去重后的镜像引用加入待处理集合。
 function Add-ImageRef {
@@ -79,45 +49,6 @@ function Add-ImageRef {
     }
     $Seen[$Ref] = $true
     $Items.Add([pscustomobject]@{ Ref = $Ref; Manifest = $Manifest })
-}
-
-# Add-UpstreamRefs 收集单一或多组件上游的不可变镜像引用并记录缺失项。
-function Add-UpstreamRefs {
-    param(
-        [string]$ManifestPath,
-        [System.Collections.Generic.List[object]]$Items,
-        [hashtable]$Seen,
-        [System.Collections.Generic.List[string]]$Missing
-    )
-    $upstream = Get-ChaimirYamlBlock -Path $ManifestPath -BlockName "upstream"
-    $registry = Get-ChaimirYamlValue -Lines $upstream -Key "registry"
-    $image = Get-ChaimirYamlValue -Lines $upstream -Key "image"
-    $digest = Get-ChaimirYamlValue -Lines $upstream -Key "digest"
-    $components = Read-Components -Upstream $upstream
-
-    if ($components.Count -gt 0) {
-        foreach ($component in $components) {
-            if (-not $component.digest) {
-                $Missing.Add(("{0}: component {1}:{2} 缺少 digest" -f $ManifestPath, $component.image, $component.version))
-                continue
-            }
-            $componentRegistry = $component.registry
-            if ([string]::IsNullOrWhiteSpace($componentRegistry)) {
-                $componentRegistry = $registry
-            }
-            if ([string]::IsNullOrWhiteSpace($componentRegistry)) {
-                $componentRegistry = "docker.io"
-            }
-            Add-ImageRef -Items $Items -Seen $Seen -Ref "$componentRegistry/$($component.image)@$($component.digest)" -Manifest $ManifestPath
-        }
-        return
-    }
-
-    if ([string]::IsNullOrWhiteSpace($registry) -or [string]::IsNullOrWhiteSpace($image) -or [string]::IsNullOrWhiteSpace($digest)) {
-        $Missing.Add(("{0}: upstream registry/image/digest 缺失" -f $ManifestPath))
-        return
-    }
-    Add-ImageRef -Items $Items -Seen $Seen -Ref "$registry/$image@$digest" -Manifest $ManifestPath
 }
 
 # Add-BuiltRef 将平台构建镜像按正式 digest lock 加入待处理集合。
@@ -237,7 +168,7 @@ $missing = New-Object System.Collections.Generic.List[string]
 
 foreach ($entry in $selected) {
     if ($entry.SourceType -eq 'upstream-pinned') {
-        Add-UpstreamRefs -ManifestPath $entry.Manifest -Items $items -Seen $seen -Missing $missing
+        Add-ImageRef -Items $items -Seen $seen -Ref $entry.Upstream.Reference -Manifest $entry.Manifest
     } else {
         Add-BuiltRef -ImageName $entry.Image -ManifestPath $entry.Manifest -DigestLockItems $digestLockItems -Items $items -Seen $seen -Missing $missing
     }
