@@ -364,22 +364,15 @@ policy-controller-up: supply-chain-tools-pull tls ## 安装 Sigstore policy-cont
 			sleep 5; \
 		done'
 	kubectl wait --for=condition=Established crd/clusterimagepolicies.policy.sigstore.dev --timeout=120s
-	$(MAKE) policy-controller-webhook-check
-	kubectl apply -f base/admission/image-signature-policy.yaml
-	$(MAKE) policy-controller-check
+	bash scripts/check-image-policy.sh "$$(kubectl config current-context)" apply base/admission/image-signature-policy.yaml
 
 .PHONY: policy-controller-webhook-check
 policy-controller-webhook-check: ## 等待控制器滚动、自动证书轮换及策略创建/更新准入可用
-	kubectl -n cosign-system rollout status deployment/policy-controller-webhook --timeout=180s
-	@for attempt in $$(seq 1 24); do \
-		if kubectl --request-timeout=5s apply --dry-run=server -f base/admission/image-signature-policy.yaml >/dev/null; then exit 0; fi; \
-		if [ $$attempt -eq 24 ]; then echo "签名准入策略 API 尚未就绪,请检查控制器证书与转换日志。"; exit 1; fi; \
-		sleep 5; \
-	done
+	bash scripts/check-image-policy.sh "$$(kubectl config current-context)" webhook base/admission/image-signature-policy.yaml
 
 .PHONY: policy-controller-check
-policy-controller-check: policy-controller-webhook-check ## 在修改应用资源前确认公钥签名准入控制器与策略均已就绪
-	kubectl wait --for=condition=Ready clusterimagepolicy/chaimir-require-signed-images --timeout=120s
+policy-controller-check: ## 在修改应用资源前确认公钥签名准入控制器与策略均已就绪
+	bash scripts/check-image-policy.sh "$$(kubectl config current-context)" check base/admission/image-signature-policy.yaml
 
 .PHONY: supply-chain-secret-check
 supply-chain-secret-check: ## 校验供应链专用密钥文件存在,不注入应用 Pod
@@ -390,11 +383,11 @@ supply-chain-secret-check: ## 校验供应链专用密钥文件存在,不注入�
 
 # ---- 统一发布事务 ----
 .PHONY: release-acceptance
-release-acceptance: policy-controller-check capacity-check ## 分阶段发布 acceptance;失败初始化不得更新应用工作负载
+release-acceptance: capacity-check ## 分阶段发布 acceptance;失败初始化不得更新应用工作负载
 	bash scripts/release.sh overlays/acceptance
 
 .PHONY: release-acceptance-seed
-release-acceptance-seed: policy-controller-check capacity-check ## 首次引导完整 acceptance 与业务夹具
+release-acceptance-seed: capacity-check ## 首次引导完整 acceptance 与业务夹具
 	bash scripts/release.sh overlays/acceptance --seed-acceptance
 
 .PHONY: capacity-check

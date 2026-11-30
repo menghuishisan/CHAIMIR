@@ -37,6 +37,7 @@
 | M7 检查点触发 → M3 任务与 M7 绑定同事务 → M3 终态 Outbox → M7 实例锁内投影 → M6 课程成绩 / M10 站内通知；提交后提示 → Web 实验工作台 | M3 持有任务执行状态；M7 持有当前任务绑定、检查点计分、报告与实例得分修订；M6 持有课程成绩投影；M10 持有站内通知；Web 通过授权 HTTP 读结果 | 小组操作需要两把行锁时先小组后实例；完成、重判回写和报告批改串行修改 M7 得分；得分事件可重投，工作台刷新提示不参与结算 |
 | `cmd/cron`、服务后台循环、NATS 和 Redis → 业务模块及共享基础设施 | PostgreSQL 持久状态；Redis 用于短信/通知限频、配额和分布式租约，消息不是业务真相 | M10/M11 派生缓存已删除；其余任务继续按实际所有者核对交付和重启行为 |
 | Kustomize Job → `cmd/migrate migrate-and-seed` → 嵌入初始 SQL、角色授权和种子；验收种子由独立 Job 调度 | SQL 持有表/RLS 和锁定成绩写入守卫；Go 命令持有授权编排和验收夹具；沙箱规则持有探针校验与缺省规则 | 已淘汰角色 SQL 和 shell 入口；SaaS、私有化及验收种子的隔离空库测试已通过并接入源码门禁，真实 Job/Pod 尚待验证 |
+| 安装／恢复 Make、CI 与直接发布 → `check-image-policy.sh` → policy-controller → 受保护工作负载 | 正式策略显式 enforce；控制器持有编译状态，调用方固定本次策略对象身份 | webhook 服务端 dry-run、同 UID/generation/spec、observedGeneration 和 Ready 全部成立才放行；旧 Ready、warn 和并发替换不能通过，真实验签仍待组合验收 |
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 服务验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；初始化容器 → 浏览器运行时配置 | 已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 前端仅在启动时接收部署形态和工具 origin；独立源码触发和发布交接已在本地核对，远端执行和实际组合尚缺证据 |
@@ -446,6 +447,7 @@
 5. 数据库授权：现有模块维护角色和共享 transfer 已完成表与操作级收口，空库门禁覆盖；真实 Worker 与应用事务的组合证据归任务 1、3、4。
 6. Web 工具流：公共票据传输、M10 恢复、M2 终端连接首帧、M4 仿真流首帧与命令确认，以及工具 iframe 关闭重开与就绪恢复已通过受控验证；实际服务交互归组合验收。
 7. 前端构建门禁：Monaco 官方装配已复核并保留，分块体积警告尚未闭合。
+9. 后台租约：已在忽略目录 overlay 复现 transfer 首次确认耗时超过租约后仍启动工作；待沿六处共享续租消费者治理并验证，不能以现有定向测试通过视为闭合。
 8. 密钥同步：源轮换按本次输入完整核对，正式发布按本次映射协调与目标 metadata 核对，两类职责各有唯一入口，无集群回归通过；实际 ESO、集群轮换与运行中消费者恢复仍未验收，归组合阶段。
 
 ## 允许平台身份的账号上下文读取收口
@@ -581,3 +583,11 @@
 - 将发送、单条/全部已读和删除共四个消费者切换到 `publishUnreadHint`，保持主题、事件总线和信封，只发送 `{type: unread}`。删除提示前 COUNT 与计数负载；未读计数只由授权 HTTP 入口读取，提交后提示仍为 best-effort，不引入重试或新状态。同步正式协议/流程图和前端两处夹具；本地已有多副本夹具同步预期负载，保留分发断言。
 - 独立只读复审未发现消费者遗漏或失败语义退化。PASS（2026-11-30）：3 项受控 overlay（包括查询错误不阻断纯提示）、通知包测试和 vet、后端全库 build、前端正式 Node 测试入口运行 8 项订阅回归。初次通知测试因既有本地夹具仍断言计数而失败，更新到现行协议后通过；初次误用不存在的 Vitest 命令未运行，改用 package.json 声明的 Node/tsx 入口后通过。11 项工程审计及差异检查均通过。
 - NOT_RUN：Docker、数据库/镜像运行、真实消息组合、浏览器业务和远端 CI。此前两批行为 overlay 仍为临时证据，正式后端行为回归未接入纯签出 CI，保留为防回归缺口，不以类型检查替代。
+
+## 发布签名策略与当前协调边界
+
+- 安装、恢复、Make、CI 和私有化直接发布共用 `check-image-policy.sh`；删除 Make 中独立 rollout/dry-run/Ready 等待与发布前重复预检。发布将本次渲染的策略单独应用并等待，策略不再随 foundation 重复提交；后续密钥、中间件、初始化 Job 和应用均在门禁之后。
+- 正式策略显式 `mode: enforce`，避免 apply 保留未受管理的 live warn。check 拒绝 warn；apply 收敛到 enforce。固定 context 和共享有界窗口，对 API 默认化后的 spec、apply 对象 UID/generation、未删除、顶层 observedGeneration 和 Ready 同时核对，多策略成功前再复核。
+- 独立只读复审查明锁定 controller 0.13.1 的状态契约，并识别 warn 默认化/三方合并缺口，已同批收口。Ready 只证明当前策略编译，不代表所有 webhook 缓存原子同步或真实镜像验签通过。
+- PASS（2026-11-30）：最终冻结源码的完整 `deploy/tests/release.sh` 退出 0，覆盖共享三模式、无既有策略的 webhook、warn 拒绝与恢复、旧 generation、身份与 spec 并发变化、多策略最终复核、实际慢响应触达后的超时拒绝，以及原有密钥/TLS/Job 场景。首次运行暴露 Windows jq 输出 CR 导致 check 名称不匹配，已在名称读取边界清理；运行中修改脚本造成的旧一轮失败已废弃，未计为成功。独立复审无新增阻断。
+- bootstrap-metadata、Bash 语法、11 项工程审计和差异检查通过。transfer/background/storage/admin/teaching 定向 Go test 与 vet 通过，仅为当前本地源码证据；其忽略历史夹具不等于纯签出 CI 覆盖。未启动 Docker、数据库、集群、真实服务或浏览器。

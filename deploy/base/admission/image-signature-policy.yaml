@@ -9,6 +9,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: chaimir
 spec:
+  mode: enforce
   images:
     # canonical registry 下的全部分类镜像统一强制验签,避免运行时、工具或基础设施镜像落在策略之外。
     - glob: "registry.chaimir.io/**"

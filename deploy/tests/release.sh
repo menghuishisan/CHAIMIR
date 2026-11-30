@@ -43,6 +43,11 @@ kubectl() {
   if [[ $1 == -n ]]; then namespace=$2; shift 2; fi
   case "$1 $2" in
     'create --dry-run=client') cat ;;
+    'apply --dry-run=server')
+      printf 'policy:dryrun\n' >> "$trace"
+      [[ $FAIL != policy-dryrun ]] || { echo SECRET_MARKER >&2; return 1; }
+      # Server defaulting need not return the generation from the real apply.
+      jq -c '.items[] | .metadata.generation=7 | .spec.mode="enforce"' ;;
     'create namespace')
       [[ $3 == "$expected_tls_namespace" && $4 == --dry-run=client ]] || return 1
       printf '{"items":[{"kind":"Namespace"}]}\n' ;;
@@ -54,6 +59,13 @@ kubectl() {
       local objects
       objects=$(cat)
       jq -er '.items | map(.kind) | unique | ("apply:" + join(","))' <<< "$objects" | tr -d '\r' >> "$trace"
+      if jq -e 'any(.items[]; .kind == "ClusterImagePolicy")' <<< "$objects" >/dev/null; then
+        [[ $FAIL != policy-apply ]] || { echo SECRET_MARKER >&2; return 1; }
+        jq -c '.items[] | .spec.mode="enforce" | .metadata.uid=("uid-" + .metadata.name) |
+          .metadata.generation=2 | .status={observedGeneration:1,conditions:[{type:"Ready",status:"True"}]}' <<< "$objects" > "$fixture_dir/policies"
+        if [[ $FAIL == policy-list ]]; then jq -sc '{apiVersion:"v1",kind:"List",items:.}' "$fixture_dir/policies"; else cat "$fixture_dir/policies"; fi
+        return
+      fi
       if [[ ${*: -2} == '-o json' ]]; then
         jq -c '.items[] | if .kind == "ExternalSecret" then
           .metadata.uid = ("uid-" + .metadata.namespace + "-" + .metadata.name) |
@@ -94,7 +106,30 @@ kubectl() {
     'get SecretStore'|'get ClusterSecretStore')
       if [[ $FAIL == secret-late ]]; then : > "$fixture_dir/late-query"; command sleep 4; fi
       jq -nc --arg fail "$FAIL" '{metadata:{},status:{conditions:[{type:"Ready",status:(if $fail == "secret-store" then "False" else "True" end)}]}}' ;;
+    'get clusterimagepolicy')
+      local reads=0
+      if [[ -f "$fixture_dir/policy-reads-$3" ]]; then reads=$(cat "$fixture_dir/policy-reads-$3"); fi
+      reads=$((reads + 1)); printf '%s' "$reads" > "$fixture_dir/policy-reads-$3"
+      printf 'policy:get:%s\n' "$3" >> "$trace"
+      [[ $FAIL != policy-native ]] || { echo SECRET_MARKER >&2; return 1; }
+      if [[ $FAIL == policy-late ]]; then : > "$fixture_dir/policy-late-query"; command sleep 9; fi
+      jq -c --arg name "$3" --arg fail "$FAIL" --argjson reads "$reads" '
+        select(.metadata.name == $name) |
+        if $fail != "policy-old" and ($fail != "policy-recover" or $reads >= 3) then .status.observedGeneration=2 else . end |
+        if $fail == "policy-missing-observed" then del(.status.observedGeneration) else . end |
+        if $fail == "policy-false" then .status.conditions[0].status="False" else . end |
+        if $fail == "policy-uid" then .metadata.uid="other" else . end |
+        if $fail == "policy-generation" then .metadata.generation=3 else . end |
+        if $fail == "policy-spec" or ($fail == "policy-cross" and $reads >= 2 and $name == "chaimir-require-signed-images") then .spec.mode="warn" else . end |
+        if $fail == "policy-deleting" then .metadata.deletionTimestamp="2026-11-30T00:00:00Z" else . end
+      ' "$fixture_dir/policies" ;;
     'rollout status'|'wait --for=condition=Ready')
+      if [[ ${3:-} == deployment/policy-controller-webhook ]]; then
+        [[ $namespace == cosign-system ]] || return 1
+        printf 'policy:webhook\n' >> "$trace"
+        [[ $FAIL != policy-rollout ]] || { echo SECRET_MARKER >&2; return 1; }
+        return
+      fi
       jq -er --arg op "$1" '.items | map(.kind) | unique | ($op + ":" + join(","))' | tr -d '\r' >> "$trace" ;;
     'create -n')
       [[ $3 == chaimir-system ]] || { printf 'invalid namespace: %q\n' "$3" >&2; return 1; }
@@ -152,6 +187,7 @@ kubectl() {
   esac
 }
 sleep() {
+  if [[ $FAIL == policy-recover ]]; then return; fi
   if [[ $FAIL == secret-same-recover || $FAIL == secret-old-multiround || $FAIL == secret-delayed-recover || $FAIL == secret-missing-recover ]]; then command sleep 2; return; fi
   echo 'test stopped polling' >&2; return 1
 }
@@ -164,6 +200,7 @@ scenario() {
   : > "$trace"
   rm -f -- "$fixture_dir"/token-*
   rm -f -- "$fixture_dir"/reads-*
+  rm -f -- "$fixture_dir"/policy-reads-*
   rm -f -- "$fixture_dir/conflict"
   rm -f -- "$fixture_dir/cross-change" "$fixture_dir/late-query"
   bash deploy/scripts/release.sh "deploy/overlays/$overlay" "$@" > "$tmp/output" 2>&1 || result=error
@@ -183,7 +220,48 @@ for env in acceptance staging prod-saas prod-school; do
   scenario "$env" ok ''
   check_jobs "$init"
   [[ $(tail -1 "$trace") == rollout:Deployment ]]
+  [[ $(head -3 "$trace" | paste -sd ' ' -) == 'policy:webhook policy:dryrun apply:ClusterImagePolicy' ]]
+  [[ $(grep -c '^apply:.*ClusterImagePolicy' "$trace") == 1 ]]
 done
+for recovery in policy-recover policy-list; do
+  scenario staging ok "$recovery"
+  check_jobs "$init"
+done
+for failure in policy-rollout policy-dryrun policy-apply policy-native policy-old policy-missing-observed policy-false policy-uid policy-generation policy-spec policy-deleting; do
+  scenario staging error "$failure"
+  if grep -Eq '^(create:|apply:.*(ExternalSecret|StatefulSet|Deployment))' "$trace"; then cat "$trace" >&2; exit 1; fi
+done
+# Exercise all shared modes without release: initial webhook check needs no live policy.
+jq -sc '{apiVersion:"v1",kind:"List",items:[.[] | select(.kind == "ClusterImagePolicy")]}' "$tmp/staging" > "$tmp/policy-input"
+export FAIL=''
+: > "$trace"
+rm -f -- "$fixture_dir/policies"
+bash deploy/scripts/check-image-policy.sh test-release webhook "$tmp/policy-input"
+[[ $(paste -sd ' ' "$trace") == 'policy:webhook policy:dryrun' ]]
+[[ ! -f "$fixture_dir/policies" ]]
+bash deploy/scripts/check-image-policy.sh test-release apply "$tmp/policy-input"
+bash deploy/scripts/check-image-policy.sh test-release check "$tmp/policy-input"
+jq -c '.spec.mode="warn"' "$fixture_dir/policies" > "$tmp/warn-policy"
+cp "$tmp/warn-policy" "$fixture_dir/policies"
+if bash deploy/scripts/check-image-policy.sh test-release check "$tmp/policy-input" > "$tmp/output" 2>&1; then
+  echo 'warn policy accepted by recovery check' >&2; exit 1
+fi
+bash deploy/scripts/check-image-policy.sh test-release apply "$tmp/policy-input"
+jq -se 'all(.[]; .spec.mode == "enforce")' "$fixture_dir/policies" >/dev/null
+# The second complete round must detect first-policy mutation in a multi-policy set.
+cp "$tmp/staging" "$tmp/policy-original"
+jq -c '., (select(.kind == "ClusterImagePolicy") | .metadata.name="zz-second-policy")' "$tmp/policy-original" > "$tmp/staging"
+scenario staging error policy-cross
+[[ $(grep -c '^policy:get:' "$trace") -ge 3 ]]
+if grep -Eq '^(create:|apply:.*ExternalSecret)' "$trace"; then cat "$trace" >&2; exit 1; fi
+cp "$tmp/policy-original" "$tmp/staging"
+export FAIL=policy-late
+if bash deploy/scripts/check-image-policy.sh test-release apply "$tmp/policy-input" 8 > "$tmp/output" 2>&1; then
+  echo 'late policy success accepted' >&2; exit 1
+fi
+[[ -f "$fixture_dir/policy-late-query" ]]
+if grep -q '当前签名准入策略已就绪' "$tmp/output"; then exit 1; fi
+echo 'PASS shared policy modes, current generation, final recheck and deadline'
 for recovery in secret-same-recover secret-old-multiround secret-delayed-recover secret-missing-recover secret-list secret-rv-recover; do
   scenario staging ok "$recovery"
   check_jobs "$init"

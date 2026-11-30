@@ -27,12 +27,13 @@ release="$(kubectl kustomize "$overlay" |
       elif .kind == "StatefulSet" and .metadata.namespace == "chaimir-data" then "data"
       elif .metadata.namespace == "chaimir-system" and
         (.kind | IN("Deployment", "CronJob", "HorizontalPodAutoscaler")) then "app"
+      elif .kind == "ClusterImagePolicy" and .apiVersion == "policy.sigstore.dev/v1beta1" then "policy"
       elif (.kind | IN("Namespace", "ServiceAccount", "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding",
         "ConfigMap", "Service", "PodDisruptionBudget", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding",
-        "CiliumNetworkPolicy", "ExternalSecret", "SecretStore", "Ingress", "NetworkPolicy", "ClusterImagePolicy")) then "foundation"
+        "CiliumNetworkPolicy", "ExternalSecret", "SecretStore", "Ingress", "NetworkPolicy")) then "foundation"
       else error("unclassified release resource: \(.apiVersion)/\(.kind)/\(.metadata.name)") end;
-    reduce .[] as $object ({foundation: [], data: [], migration: [], app: []}; .[$object | phase] += [$object])
-    | if (.migration | length) != 1 or (.app | map(select(.kind == "Deployment")) | length) == 0 or (.foundation | length) == 0
+    reduce .[] as $object ({policy: [], foundation: [], data: [], migration: [], app: []}; .[$object | phase] += [$object])
+    | if (.policy | length) == 0 or (.migration | length) != 1 or (.app | map(select(.kind == "Deployment")) | length) == 0 or (.foundation | length) == 0
       then error("expected one initialization Job template, application and prerequisite resources") else . end
   ')"
 
@@ -71,6 +72,7 @@ run_job() {
   kube -n "$namespace" wait --for=condition=Complete "$job" --timeout="$((deadline + 60))s"
 }
 
+manifest '.policy' | bash "$scripts_dir/check-image-policy.sh" "$context" apply -
 applied="$(manifest '.foundation' | kube --request-timeout=60s apply -f - -o json 2>/dev/null |
   jq -cs '[.[] | (if .kind == "List" then .items[] else . end) | select(.kind == "ExternalSecret")]' 2>/dev/null)" || {
   echo '应用发布基础资源失败' >&2; exit 1;

@@ -90,7 +90,7 @@ make secret-source-up
 
 SaaS 生产的 `chaimir-staging-secret-store`、`chaimir-prod-secret-store` 由基础设施团队连接 KMS/Vault;每个环境的密钥后端保存一个名为 `chaimir` 的结构化对象,对象字段与 `config/secret.env.example` 的键一致。应用、前端构建和部署清单均不保存这些真实值。
 
-正式发布统一经 `scripts/release.sh`，等待本次映射协调及目标可消费后再启动后续阶段；详细完成条件、支持配置与独占窗口见[部署发布契约](../docs/总-部署架构设计.md#六cicd)。
+正式发布统一经 `scripts/release.sh`，通过共享签名策略门禁、等待本次密钥映射协调及目标可消费后再启动后续阶段；详细完成条件、支持配置与独占窗口见[部署发布契约](../docs/总-部署架构设计.md#六cicd)。
 
 ## 统一部署与验收环境
 

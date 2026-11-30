@@ -24,4 +24,15 @@ grep -Fq 'missing or invalid digest for base/chain-tools' "$tmp/render"
 : > "$tmp/lock"
 if dry_run snapshot-up; then echo 'absent snapshot image accepted' >&2; exit 1; fi
 dry_run release-acceptance-seed
+grep -Fq 'bash scripts/release.sh overlays/acceptance --seed-acceptance' "$tmp/render"
+if grep -q 'check-image-policy.sh' "$tmp/render"; then echo 'release has duplicate policy gate' >&2; exit 1; fi
+dry_run policy-controller-webhook-check policy-controller-check
+grep -Fq '" webhook base/admission/image-signature-policy.yaml' "$tmp/render"
+grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
+if grep -q -- '--for=condition=Ready clusterimagepolicy/' "$tmp/render"; then exit 1; fi
+dry_run policy-controller-up
+[[ $(grep -c 'check-image-policy.sh' "$tmp/render") == 1 ]]
+grep -Fq '" apply base/admission/image-signature-policy.yaml' "$tmp/render"
+dry_run existing-workloads-wait
+grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
 echo 'Bootstrap metadata: valid, conflicting, absent and unrelated inputs passed'
