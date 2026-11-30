@@ -94,6 +94,7 @@ dry_run harbor-up
 grep -Fq 'scripts/initialize-harbor-bootstrap.ps1 ' "$tmp/render"
 grep -Fq 'run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD' "$tmp/render"
 grep -Fq -- '--set-string harborAdminPassword="$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$HARBOR_DATABASE_PASSWORD"' "$tmp/render"
+export HARBOR_INSTALL_RECIPE="$(sed -n '/^set -eu;/,$p' "$tmp/render")"
 for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certgen base/chain-tools; do
   printf '%s %s\n' "$image" "$digest" >> "$tmp/lock"
 done
@@ -224,19 +225,27 @@ function Invoke-ChaimirDocker {
                     NODE_OPERATIONS=str(operations), REF=f'{registry}/harbor-core@{digest}') | env,
                 capture_output=True, timeout=30)
 
-        output = fixture / '.tmp/harbor-bootstrap/chart'
-        bootstrap = "$env:PATH = ''; & $env:BOOTSTRAP_SCRIPT -RepoRoot $PWD.Path -ConfigPath harbor.env"
+        output = fixture / '.tmp/harbor-bootstrap/helm.12345678'
+        output.mkdir(parents=True)
+        archive = output.parent / 'chart/harbor-99.4.3.tgz'
+        archive.parent.mkdir()
+        bootstrap = "$env:PATH = ''; & $env:BOOTSTRAP_SCRIPT -RepoRoot $PWD.Path -ConfigPath harbor.env -OutputDirectory .tmp/harbor-bootstrap/helm.12345678"
         missing = run(bootstrap, SWAP_EVIDENCE='1')
         assert missing.returncode != 0 and b'harbor-99.4.3.tgz' in missing.stderr, missing
         assert missing.stdout.count(b'controlled blob verification') == 2, missing
         assert evidence_path.read_text(encoding='ascii') == '{}'
         assert not list(output.glob('evidence-*'))
         evidence_path.write_text(signed_evidence, encoding='ascii')
-        (output / 'harbor-99.4.3.tgz').write_bytes(b'not the locked archive')
+        archive.write_bytes(b'not the locked archive')
         mismatch = run(bootstrap)
         assert mismatch.returncode != 0 and lock['chart']['archive_sha256'].encode() in mismatch.stderr, mismatch
         assert not (output / 'harbor').exists() and not (output / 'bootstrap-images.values.yaml').exists()
         assert not operations.exists()
+        existing = output / 'owner.txt'
+        existing.write_bytes(b'prior invocation')
+        refused = run(bootstrap)
+        assert refused.returncode != 0 and b'controlled blob verification' not in refused.stdout, refused
+        assert existing.read_bytes() == b'prior invocation'
 
         preload = r'''
 $ErrorActionPreference = 'Stop'
@@ -261,6 +270,51 @@ Import-HarborBootstrapBundle -RepoRoot $PWD.Path -KubeconfigHostPath harbor.kube
     print('PASS Harbor bootstrap binds locked Chart and node preload to verified evidence, and rejects a corrupt node archive before import')
 
 check_harbor_bootstrap()
+
+def check_harbor_install_workspace():
+    prelude = r'''
+powershell() {
+  test "${*: -2:1}" = -OutputDirectory
+  local work="${*: -1}"
+  printf '%s\n' "${work##*/}"
+  printf '%s' "$FIXTURE_RUN" > "$work/verified"
+  [[ $FIXTURE_RUN != fail ]]
+}
+docker() {
+  local work="../.tmp/harbor-bootstrap/$HARBOR_BOOTSTRAP_RUN"
+  test "$(<"$work/verified")" = "$FIXTURE_RUN"
+  [[ "${*: -1}" == *'"$work/harbor"'*'"$work/bootstrap-images.values.yaml"'* ]]
+  printf 'helm=%s\n' "$HARBOR_BOOTSTRAP_RUN"
+}
+'''
+    with tempfile.TemporaryDirectory(prefix='chaimir-harbor-install-') as directory:
+        fixture = Path(directory)
+        config = fixture / 'deploy/config'
+        config.mkdir(parents=True)
+        (config / 'chaimir.env').write_text('SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=harbor.kubeconfig\n', encoding='ascii')
+        (config / 'supply-chain.secret.env').touch()
+        stage = fixture / '.tmp/harbor-bootstrap/chart'
+        stage.mkdir(parents=True)
+        (stage / 'harbor.tgz').write_bytes(b'staged archive')
+        args = [os.environ['METADATA_TEST_BASH'], '-c', prelude + '\n' + os.environ['HARBOR_INSTALL_RECIPE']]
+        def launch(run):
+            return subprocess.Popen(args, cwd=config.parent, env=os.environ | {'FIXTURE_RUN': run},
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        runs = [launch(run) for run in ('first', 'second', 'fail')]
+        results = [process.communicate(timeout=15) for process in runs]
+        names = []
+        for process, (out, err) in zip(runs[:2], results[:2]):
+            assert process.returncode == 0, (out, err)
+            name, helm_name = out.splitlines()
+            assert helm_name == b'helm=' + name, out
+            names.append(name)
+        assert len(set(names)) == 2
+        assert runs[2].returncode != 0 and b'helm=' not in results[2][0], results[2]
+        assert sorted(path.name for path in stage.parent.iterdir()) == ['chart']
+        assert (stage / 'harbor.tgz').read_bytes() == b'staged archive'
+    print('PASS Harbor Helm receives only this invocation workspace, which is removed on both success and failure')
+
+check_harbor_install_workspace()
 
 snapshot_component = root / 'deploy/components/csi-snapshotter'
 snapshot_manifest = yaml.safe_load((root / 'images/infra/snapshot-controller/manifest.yaml').read_bytes())

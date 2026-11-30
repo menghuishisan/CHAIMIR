@@ -3,7 +3,7 @@ param(
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
     [string]$ConfigPath = "",
     [string]$EvidencePath = "",
-    [string]$OutputDirectory = "",
+    [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [int]$DockerTimeoutSeconds = 300
 )
 
@@ -461,13 +461,11 @@ $EvidencePath = Resolve-RepoPath -BasePath $RepoRoot -Path $EvidencePath -Descri
 $evidenceDirectory = Split-Path -Parent $EvidencePath
 $evidenceSignaturePath = "$EvidencePath.sig"
 
-if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
-    $OutputDirectory = Join-Path $RepoRoot ".tmp\harbor-bootstrap\chart"
-}
 $OutputDirectory = Resolve-RepoPath -BasePath $RepoRoot -Path $OutputDirectory -Description "Harbor chart 输出目录"
 $bootstrapRoot = Join-Path $RepoRoot ".tmp\harbor-bootstrap"
-if (-not $OutputDirectory.StartsWith($bootstrapRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "Harbor chart 输出只能位于 $bootstrapRoot"
+if ((Split-Path -Parent $OutputDirectory) -ne $bootstrapRoot -or (Split-Path -Leaf $OutputDirectory) -cnotmatch '\Ahelm\.[a-zA-Z0-9]{8}\z' -or
+    -not (Test-Path -LiteralPath $OutputDirectory -PathType Container) -or (Get-ChildItem -LiteralPath $OutputDirectory -Force | Select-Object -First 1)) {
+    throw "Harbor chart 输出必须是 $bootstrapRoot 下本次安装创建的空目录"
 }
 
 $cosignImage = Get-RequiredConfigValue -Config $config -Key "SUPPLY_CHAIN_COSIGN_IMAGE"
@@ -552,18 +550,16 @@ foreach ($expected in $expectedComponents) {
     Add-ImageValues -Lines $generatedValues -DeclaredPaths $declaredPaths -ValuesPath ([string]$expected.values_path) -Repository $repository -Digest $digest
 }
 
-$archivePath = Join-Path $OutputDirectory "harbor-$chartVersion.tgz"
+$archiveDirectory = Join-Path $bootstrapRoot "chart"
+$archivePath = Join-Path $archiveDirectory "harbor-$chartVersion.tgz"
 # Harbor 是供应链启动根；安装阶段只接受已由签名 bootstrap 证据约束的本地固定归档，
 # 禁止在恢复或部署时从公网重新下载 chart，避免引入未审计的传输输入。
 Assert-Sha256 -Path $archivePath -Expected ([string]$lock.chart.archive_sha256) -Description "Harbor chart 归档"
 $chartDirectory = Join-Path $OutputDirectory "harbor"
-if (Test-Path -LiteralPath $chartDirectory) {
-    Remove-Item -LiteralPath $chartDirectory -Recurse -Force
-}
 try {
-    # Windows bsdtar treats a drive-letter path as a remote archive; extract from the output directory.
-    Push-Location $OutputDirectory
-    & tar -xzf (Split-Path -Leaf $archivePath)
+    # Windows bsdtar treats a drive-letter archive path as remote.
+    Push-Location $archiveDirectory
+    & tar -xzf (Split-Path -Leaf $archivePath) -C $OutputDirectory
     if ($LASTEXITCODE -ne 0) {
         throw "解压 Harbor chart 失败"
     }

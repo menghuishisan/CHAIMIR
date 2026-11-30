@@ -423,17 +423,24 @@ harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经�
 	@test -n "$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" || { echo "请先在 $(SUPPLY_CHAIN_CONFIG) 填写 SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH"; exit 1; }
 	@test -n "$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_ADMIN_PASSWORD"; exit 1; }
 	@test -n "$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_DATABASE_PASSWORD"; exit 1; }
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/initialize-harbor-bootstrap.ps1 -RepoRoot "$$(cd .. && pwd)" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)"
-	# Harbor release 字段若被历史 kubectl-patch 占用，必须由容器化 Helm 的 SSA 收回，禁止手工 patch 或资源替换。
-	SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" \
+	@set -eu; \
+		repo=$$(cd .. && pwd -P); \
+		base="$$repo/.tmp/harbor-bootstrap"; mkdir -p -- "$$base"; \
+		test "$$(cd "$$base" && pwd -P)" = "$$base"; \
+		work=$$(mktemp -d "$$base/helm.XXXXXXXX"); \
+		[[ "$${work%/*}" = "$$base" && "$${work##*/}" =~ ^helm\.[a-zA-Z0-9]{8}$$ ]]; \
+		trap 'rm -rf -- "$$work"' EXIT; \
+		powershell -NoProfile -ExecutionPolicy Bypass -File scripts/initialize-harbor-bootstrap.ps1 -RepoRoot "$$repo" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -OutputDirectory "$$work"; \
+		SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" \
 	SUPPLY_CHAIN_HARBOR_RELEASE_NAME="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_RELEASE_NAME=//p' $(SUPPLY_CHAIN_CONFIG))" \
 	SUPPLY_CHAIN_HARBOR_NAMESPACE="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_NAMESPACE=//p' $(SUPPLY_CHAIN_CONFIG))" \
 	SUPPLY_CHAIN_HARBOR_VALUES_PATH="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_VALUES_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" \
 	SUPPLY_CHAIN_HARBOR_EXTERNAL_URL="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_EXTERNAL_URL=//p' $(SUPPLY_CHAIN_CONFIG))" \
 	HARBOR_ADMIN_PASSWORD="$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
 	HARBOR_DATABASE_PASSWORD="$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
-		$(SUPPLY_CHAIN_COMPOSE) run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD \
-			--entrypoint sh helm -lc 'helm upgrade --install --server-side=true --force-conflicts "$$SUPPLY_CHAIN_HARBOR_RELEASE_NAME" /workspace/.tmp/harbor-bootstrap/chart/harbor --namespace "$$SUPPLY_CHAIN_HARBOR_NAMESPACE" --create-namespace -f "/workspace/$$SUPPLY_CHAIN_HARBOR_VALUES_PATH" -f /workspace/.tmp/harbor-bootstrap/chart/bootstrap-images.values.yaml --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" --set-string harborAdminPassword="$$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$$HARBOR_DATABASE_PASSWORD"'
+		HARBOR_BOOTSTRAP_RUN="$${work##*/}" \
+		$(SUPPLY_CHAIN_COMPOSE) run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD --env HARBOR_BOOTSTRAP_RUN \
+			--entrypoint sh helm -lc 'set -eu; work="/workspace/.tmp/harbor-bootstrap/$$HARBOR_BOOTSTRAP_RUN"; helm upgrade --install --server-side=true --force-conflicts "$$SUPPLY_CHAIN_HARBOR_RELEASE_NAME" "$$work/harbor" --namespace "$$SUPPLY_CHAIN_HARBOR_NAMESPACE" --create-namespace -f "/workspace/$$SUPPLY_CHAIN_HARBOR_VALUES_PATH" -f "$$work/bootstrap-images.values.yaml" --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" --set-string harborAdminPassword="$$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$$HARBOR_DATABASE_PASSWORD"'
 
 .PHONY: harbor-projects-ensure
 harbor-projects-ensure: supply-chain-secret-check ## 按镜像分类创建 Harbor project 和供应链 robot

@@ -43,7 +43,7 @@
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
 | 发布与 Cilium → Ingress 绑定解析 → 本地证书生成或发布就绪检查 → 目标 TLS Secret | Ingress 持有各自域名和 Secret 绑定；Cilium 独占本地证书与验收 Secret 同步，策略控制器只读取 Harbor CA | 引导和恢复覆盖验收、外部入口和 Harbor；独立修复只校验现有证书并同步固定 Kind 验收目标，私钥清单不落盘 |
 | Cilium `Up`／`Start` → Kind 节点与 CoreDNS → Harbor | Cilium 管理节点 DNS、CA、containerd 和 Pod DNS；凭据同步只管理 Secret | Helm 经宿主网络与只读 kubeconfig 访问目标 API，不另写 Harbor 主机别名；集群运行时拉取工作负载镜像 |
-| `harbor-up` → 单次 Harbor 引导 → 本地 Chart 与节点预置 → Helm | 引导锁持有 Chart 身份；同一份验签证据持有本次组件与 OCI 摘要 | 按锁选择本地归档、验证后解包；在节点验证实际接收的包后导入，并确认 CRI 正式引用后才运行 Helm |
+| `harbor-up` → 单次 Harbor 引导 → 本地 Chart 与节点预置 → Helm | 引导锁持有 Chart 身份；同一份验签证据持有本次组件与 OCI 摘要 | 本轮专用目录交付 Chart 与 values；在节点验证实际接收的包后导入，并确认 CRI 正式引用后才运行 Helm |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；ConfigMap 的两个键 → 初始化容器 → Nginx 只读文件 → 浏览器启动 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；四套渲染已验证 Web 配置投影及关闭令牌自动挂载和 Service links，远端执行和实际组合尚缺证据 |
 | 应用 ConfigMap 的四个键 → `/app/provisioner` → Kubernetes API | 预配器配置加载器定义进程所需输入；部署层持有专用身份与权限边界 | 四套渲染均只注入轮询、日志和 kubeconfig 路径，保留集群 API 凭据；实际 Pod 连接未验证 |
@@ -454,7 +454,7 @@
 2. 发布：四套环境共用正式发布镜像检查；晋升仅校验投影，不授予运行资格。`acceptance`、`prod-school` 中间件仍缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs` 正式摘要；`service/cron` 重建亦需等待 `infra/postgres` 正式构建和晋升，不以旧产物或外部引用绕过。Ingress/webhook 和快照控制器仍需正式摘要，托管 ruleset、真实扫描与证明待验证。`814d7502` 的 `deploy/tests/release.sh` 完整离线回归退出 0（空 kubeconfig、客户端渲染和替身），不算真实发布。前端缓存职责已收敛，Linux BuildKit 层命中、实际 Job、配置轮换和滚动待隔离环境验证。
 3. 契约与状态：M7 定义冻结、复制、重新发布和检查点绑定乱序已有空库门禁，M8 跨校历史读取已有 SQL 门禁和直调服务证据；真实 HTTP、M2 编译、并发提交、Worker 与消息链仍须在组合验收举证。
    M7 失败对账已统一按当前沙箱 ID 归属过滤同作用域并发创建的未绑定资源；现有生命周期与检查点测试纳入版本管理，纯源码副本验证通过；真实阶段激活、事件总线及引擎组合仍未验收。
-4. 真实运行：在项目隔离的 Docker/Kubernetes 环境恢复后分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。Harbor 单次引导已收敛验签证据；本地 Chart 输出与 Helm 的跨进程交接仍需隔离并发调用。
+4. 真实运行：在项目隔离的 Docker/Kubernetes 环境恢复后分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。Harbor 已离线验证单次证据与 Helm 本地工件交接；真实节点预置及 Helm 安装仍待单独验收。
 5. 数据库授权：现有模块维护角色和共享 transfer 已完成表与操作级收口，空库门禁覆盖。M10 收件箱空库门禁已改走生产查询，尚待本次候选版本的 PostgreSQL 实跑；Go 服务提交后提示和 NATS 分发另归真实组合验收。
 6. Web 工具流：公共票据传输、M10 恢复、M2 终端连接首帧、M4 仿真流首帧与命令确认，以及工具 iframe 关闭重开与就绪恢复已通过受控验证；M7/M8 工作台采用授权详情可见补读，M7 多沙箱门禁已删除对打开沙箱的父级重复读取。同一沙箱的可操作性变化会在界面提交中使旧文件请求和保存门禁失效；采纳新读取时旧编辑器立即失去草稿修改权。待浏览器实测切换、同路径重读、漏报恢复、编辑与保存交错、请求负载及实际服务交互。
 7. 前端构建门禁：首屏、普通分块、编辑器懒加载及独立 Worker 产物预算在生产构建内检查。已纳入 PR、main 和合并队列的必需源码门禁；本地无缓存构建通过，托管 CI 尚待验证。真实浏览器加载及编辑能力归任务 4、6。
@@ -1185,3 +1185,10 @@
 - `harbor-up` 改调唯一引导脚本；在单次调用内验签并解析私有临时快照，节点预置消费已核对的组件和摘要而不重读证据。保留本地包摘要和签名校验，并在每个节点将实际收到的归档与该摘要比较后才导入。删除两个旧入口和预置内部重复的配置、证据路径、摘要解析。复核 Make 失败传播和临时工件清理；未另跑独立代理复审。
 - PASS：完整引导元数据回归，包含验签时替换原件、锁定版本、归档不匹配、节点收到坏包时拒绝导入、节点成功时正式引用可见及清理顺序；PowerShell AST、Bash 语法、11 项工程审计与 Git 差异检查通过。
 - NOT_RUN：真实 Cosign、节点传输和 containerd、Helm、Docker、数据库、服务组合、浏览器和托管 CI。并发 Helm 读取共享 Chart 目录仍待单独收敛。
+
+## Harbor 安装工件按调用隔离
+
+- 基线 `0f6aac65`：引导和 Helm 经共享解包目录交付，后一次引导会删除前一次的 Chart，并覆写 values。仅隔离已生成的本地工件，不改变归档暂存位置、锁、节点导入语义、发布名或目标集群。
+- `harbor-up` 创建并校验本次专用目录；引导拒绝复用非空目录，Helm 只接收本次相同目录的 Chart 和 values；同一个 shell 在退出时清理该目录。删除对共享解包目录的递归替换。按真实 Make、PowerShell 与 Compose 消费链复核失败顺序；未另跑独立代理复审。
+- PASS：完整引导元数据回归，包含并行替身调用隔离、引导失败不进 Helm、正常退出清理和暂存输入原样保留；11 项工程审计、PowerShell AST、Bash 语法和 Git 差异检查通过。
+- NOT_RUN：真实 Helm、Docker、节点预置、同一集群并发写入、数据库、服务组合及浏览器。并行替身不是集群并发发布承诺。
