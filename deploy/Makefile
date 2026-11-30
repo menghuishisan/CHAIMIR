@@ -423,8 +423,7 @@ harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经�
 	@test -n "$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" || { echo "请先在 $(SUPPLY_CHAIN_CONFIG) 填写 SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH"; exit 1; }
 	@test -n "$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_ADMIN_PASSWORD"; exit 1; }
 	@test -n "$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_DATABASE_PASSWORD"; exit 1; }
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-harbor-chart.ps1 -RepoRoot "$$(cd .. && pwd)" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)"
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/preload-harbor-bootstrap.ps1 -RepoRoot "$$(cd .. && pwd)" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)"
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/initialize-harbor-bootstrap.ps1 -RepoRoot "$$(cd .. && pwd)" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)"
 	# Harbor release 字段若被历史 kubectl-patch 占用，必须由容器化 Helm 的 SSA 收回，禁止手工 patch 或资源替换。
 	SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" \
 	SUPPLY_CHAIN_HARBOR_RELEASE_NAME="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_RELEASE_NAME=//p' $(SUPPLY_CHAIN_CONFIG))" \

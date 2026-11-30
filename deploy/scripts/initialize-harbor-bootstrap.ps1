@@ -1,4 +1,4 @@
-# prepare-harbor-chart 校验并解包受控 Harbor chart，再从已签名的引导证据生成仅含 digest 的 values。
+# initialize-harbor-bootstrap 使用同一份验签证据生成 Chart values，并在 Helm 安装前预置节点。
 param(
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
     [string]$ConfigPath = "",
@@ -89,8 +89,8 @@ function Invoke-CosignVerifyBlob {
         [string]$SignaturePath,
         [string]$Description
     )
-    $signatureName = [System.IO.Path]::GetFileName($SignaturePath)
-    $blobName = [System.IO.Path]::GetFileName($BlobPath)
+    $signatureName = $SignaturePath.Substring($EvidenceDirectory.Length + 1).Replace('\', '/')
+    $blobName = $BlobPath.Substring($EvidenceDirectory.Length + 1).Replace('\', '/')
     $arguments = @(
         "run", "--rm",
         "-v", "$EvidenceDirectory`:/evidence:ro",
@@ -297,6 +297,144 @@ function Patch-HarborChart {
     [System.IO.File]::WriteAllText($databasePath, $databaseText, [System.Text.UTF8Encoding]::new($false))
 }
 
+function Invoke-DockerBounded {
+    param([string[]]$Arguments, [int]$TimeoutSeconds)
+    $result = Invoke-ChaimirDocker -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
+    if ($result.Code -ne 0) { throw "Docker CLI 失败（exit=$($result.Code)）: $($result.Text)" }
+    return $result.Text
+}
+
+# Restart-ContainerdAndAssertCanonicalIdentity 刷新 CRI 对 OCI 导入记录的缓存，拒绝旧 import 别名作为运行时身份。
+function Restart-ContainerdAndAssertCanonicalIdentity {
+    param(
+        [string]$Node,
+        [string[]]$ExpectedRefs,
+        [int]$TimeoutSeconds
+    )
+    [void](Invoke-DockerBounded -Arguments @("exec", $Node, "systemctl", "restart", "containerd") -TimeoutSeconds $TimeoutSeconds)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $lastReason = "containerd 尚未返回 canonical 镜像身份"
+    do {
+        try {
+            $active = Invoke-DockerBounded -Arguments @("exec", $Node, "systemctl", "is-active", "containerd") -TimeoutSeconds 30
+            if ($active.Trim() -ne "active") {
+                $lastReason = "containerd 状态不是 active: $active"
+            }
+            else {
+                $valid = $true
+                foreach ($expectedRef in $ExpectedRefs) {
+                    $image = (Invoke-DockerBounded -Arguments @("exec", $Node, "crictl", "inspecti", $expectedRef) -TimeoutSeconds 30 | ConvertFrom-Json).status
+                    $repoDigests = @($image.repoDigests)
+                    $repoTags = @($image.repoTags)
+                    if ($repoDigests -notcontains $expectedRef -or $repoTags.Count -ne 0) {
+                        $valid = $false
+                        $lastReason = "CRI 镜像身份未闭合: node=$Node image=$expectedRef repoDigests=$($repoDigests -join ',') repoTags=$($repoTags -join ',')"
+                        break
+                    }
+                }
+                if ($valid) {
+                    return
+                }
+            }
+        }
+        catch {
+            $lastReason = $_.Exception.Message
+        }
+        Start-Sleep -Seconds 2
+    } while ((Get-Date) -lt $deadline)
+    throw "Harbor 节点 CRI canonical 身份刷新超时: node=$Node reason=$lastReason"
+}
+
+function Import-HarborBootstrapBundle {
+    param(
+        [string]$RepoRoot,
+        [string]$KubeconfigHostPath,
+        [string]$BundlePath,
+        [string]$BundleDigest,
+        [object[]]$VerifiedComponents,
+        [int]$DockerTimeoutSeconds
+    )
+
+    $kubeconfigPath = Join-Path (Join-Path $RepoRoot "deploy") $KubeconfigHostPath
+    $kubeconfigPath = [System.IO.Path]::GetFullPath($kubeconfigPath)
+    if (-not (Test-Path -LiteralPath $kubeconfigPath -PathType Leaf)) {
+        throw "缺少 Harbor kubeconfig: $kubeconfigPath"
+    }
+    $nodesRaw = & kubectl.exe --kubeconfig $kubeconfigPath get nodes -o json
+    if ($LASTEXITCODE -ne 0) {
+        throw "无法读取 Harbor 目标节点，拒绝跳过节点预置"
+    }
+    $nodes = @((($nodesRaw -join "`n") | ConvertFrom-Json).items | ForEach-Object { [string]$_.metadata.name } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($nodes.Count -eq 0) {
+        throw "Harbor 目标节点为空，拒绝跳过节点预置"
+    }
+
+    $expectedRefs = @($VerifiedComponents | ForEach-Object { "$($_.repository)@$($_.digest)" })
+    $nodeBundlePath = "/var/lib/chaimir/harbor-bootstrap-$([Guid]::NewGuid().ToString('N')).oci.tar"
+    foreach ($node in $nodes) {
+        $nodeInfo = Invoke-DockerBounded -Arguments @("inspect", "--format", "{{ index .Config.Labels `"io.x-k8s.kind.cluster`" }}|{{ .State.Running }}", $node) -TimeoutSeconds $DockerTimeoutSeconds
+        if ($nodeInfo.Trim() -ne "desktop|true") {
+            throw "Harbor 节点容器身份或状态非法: node=$node actual=$nodeInfo"
+        }
+        try {
+            [void](Invoke-DockerBounded -Arguments @("exec", $node, "mkdir", "-p", "/var/lib/chaimir") -TimeoutSeconds 60)
+            [void](Invoke-DockerBounded -Arguments @("cp", $BundlePath, "${node}:$nodeBundlePath") -TimeoutSeconds $DockerTimeoutSeconds)
+            $received = Invoke-DockerBounded -Arguments @("exec", $node, "sha256sum", $nodeBundlePath) -TimeoutSeconds $DockerTimeoutSeconds
+            if ("sha256:$(($received.Trim() -split '\s+', 2)[0])" -cne $BundleDigest) {
+                throw "Harbor 节点 OCI 引导包摘要不匹配: node=$node"
+            }
+            [void](Invoke-DockerBounded -Arguments @("exec", $node, "ctr", "-n", "k8s.io", "images", "import", "--digests", "--all-platforms", $nodeBundlePath) -TimeoutSeconds $DockerTimeoutSeconds)
+            $availableRefs = @((Invoke-DockerBounded -Arguments @("exec", $node, "ctr", "-n", "k8s.io", "images", "list", "-q") -TimeoutSeconds $DockerTimeoutSeconds) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            $temporaryPrefix = $null
+            foreach ($component in $VerifiedComponents) {
+                $componentID = [string]$component.id
+                $sourceRefs = @($availableRefs | Where-Object { $_ -match "^(import-[0-9]{4}-[0-9]{2}-[0-9]{2}):$([regex]::Escape($componentID))$" })
+                if ($sourceRefs.Count -ne 1) {
+                    throw "Harbor OCI 引导包组件来源不唯一: node=$node component=$componentID actual=$($sourceRefs -join ',')"
+                }
+                $sourceRef = $sourceRefs[0]
+                $prefix = ($sourceRef -split ":", 2)[0]
+                if ($null -eq $temporaryPrefix) {
+                    $temporaryPrefix = $prefix
+                }
+                elseif ($temporaryPrefix -ne $prefix) {
+                    throw "Harbor OCI 引导包组件未使用同一受控导入前缀: node=$node expected=$temporaryPrefix actual=$prefix"
+                }
+                $canonicalRef = "$($component.repository)@$($component.digest)"
+                [void](Invoke-DockerBounded -Arguments @("exec", $node, "ctr", "-n", "k8s.io", "images", "tag", $sourceRef, $canonicalRef) -TimeoutSeconds $DockerTimeoutSeconds)
+            }
+            if ([string]::IsNullOrWhiteSpace($temporaryPrefix)) {
+                throw "Harbor OCI 引导包未提供可清理的受控导入前缀: node=$node"
+            }
+            $availableRefs = @((Invoke-DockerBounded -Arguments @("exec", $node, "ctr", "-n", "k8s.io", "images", "list", "-q") -TimeoutSeconds $DockerTimeoutSeconds) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            foreach ($expectedRef in $expectedRefs) {
+                if ($availableRefs -notcontains $expectedRef) {
+                    throw "Harbor 节点缺少已预置组件: node=$node image=$expectedRef"
+                }
+            }
+            $temporaryRefs = @($availableRefs | Where-Object { $_ -match "^$([regex]::Escape($temporaryPrefix))(:|@)" })
+            if ($temporaryRefs.Count -eq 0) {
+                throw "Harbor OCI 引导临时引用缺失，拒绝跳过清理: node=$node prefix=$temporaryPrefix"
+            }
+            foreach ($temporaryRef in $temporaryRefs) {
+                [void](Invoke-DockerBounded -Arguments @("exec", $node, "ctr", "-n", "k8s.io", "images", "rm", $temporaryRef) -TimeoutSeconds $DockerTimeoutSeconds)
+            }
+            $availableRefs = @((Invoke-DockerBounded -Arguments @("exec", $node, "ctr", "-n", "k8s.io", "images", "list", "-q") -TimeoutSeconds $DockerTimeoutSeconds) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            foreach ($expectedRef in $expectedRefs) {
+                if ($availableRefs -notcontains $expectedRef) {
+                    throw "清理引导临时引用后丢失 Harbor 组件: node=$node image=$expectedRef"
+                }
+            }
+            Restart-ContainerdAndAssertCanonicalIdentity -Node $node -ExpectedRefs $expectedRefs -TimeoutSeconds $DockerTimeoutSeconds
+            Write-Output "preloaded_node=$node components=$($expectedRefs.Count)"
+        }
+        finally {
+            try { [void](Invoke-DockerBounded -Arguments @("exec", $node, "rm", "-f", $nodeBundlePath) -TimeoutSeconds 60) } catch { Write-Warning "清理节点引导包失败: node=$node error=$($_.Exception.Message)" }
+            try { [void](Invoke-DockerBounded -Arguments @("exec", $node, "rmdir", "/var/lib/chaimir") -TimeoutSeconds 60) } catch { Write-Warning "清理节点引导目录失败: node=$node error=$($_.Exception.Message)" }
+        }
+    }
+}
+
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 Import-Module (Join-Path $RepoRoot "images\\lib\\ImageMetadata.psm1") -Force
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
@@ -305,7 +443,8 @@ if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
 $ConfigPath = [System.IO.Path]::GetFullPath($ConfigPath)
 $config = Read-ChaimirEnvFile -Path $ConfigPath -RequiredKeys @(
     "SUPPLY_CHAIN_REGISTRY", "SUPPLY_CHAIN_REGISTRY_ENDPOINT", "SUPPLY_CHAIN_HARBOR_EXTERNAL_URL", "IMAGE_REGISTRY",
-    "SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"
+    "SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR",
+    "SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH"
 )
 $registry = Get-ChaimirCanonicalRegistry -Config $config
 $lockPath = Join-Path $RepoRoot "deploy\charts\harbor\bootstrap.lock.json"
@@ -342,9 +481,22 @@ if (-not (Test-Path -LiteralPath (Join-Path $cosignDirectory "cosign.pub") -Path
 if (-not (Test-Path -LiteralPath $EvidencePath -PathType Leaf) -or -not (Test-Path -LiteralPath $evidenceSignaturePath -PathType Leaf)) {
     throw "缺少 Harbor bootstrap 证据或签名: $EvidencePath"
 }
-Invoke-CosignVerifyBlob -CosignImage $cosignImage -EvidenceDirectory $evidenceDirectory -CosignDirectory $cosignDirectory -BlobPath $EvidencePath -SignaturePath $evidenceSignaturePath -Description "Harbor bootstrap 证据"
-
-$evidence = Get-Content -LiteralPath $EvidencePath -Raw | ConvertFrom-Json
+# Bind the bytes PowerShell parses to the private copy seen by Cosign.
+$snapshotDirectory = Join-Path $OutputDirectory "evidence-$([Guid]::NewGuid().ToString('N'))"
+$snapshotPath = Join-Path $snapshotDirectory "bootstrap.json"
+$snapshotSignaturePath = "$snapshotPath.sig"
+[void][System.IO.Directory]::CreateDirectory($snapshotDirectory)
+try {
+    [System.IO.File]::WriteAllBytes($snapshotPath, [System.IO.File]::ReadAllBytes($EvidencePath))
+    [System.IO.File]::WriteAllBytes($snapshotSignaturePath, [System.IO.File]::ReadAllBytes($evidenceSignaturePath))
+    Invoke-CosignVerifyBlob -CosignImage $cosignImage -EvidenceDirectory $snapshotDirectory -CosignDirectory $cosignDirectory -BlobPath $snapshotPath -SignaturePath $snapshotSignaturePath -Description "Harbor bootstrap 证据"
+    $evidence = Get-Content -LiteralPath $snapshotPath -Raw | ConvertFrom-Json
+}
+finally {
+    [System.IO.File]::Delete($snapshotSignaturePath)
+    [System.IO.File]::Delete($snapshotPath)
+    [System.IO.Directory]::Delete($snapshotDirectory)
+}
 if ([int]$evidence.schema_version -ne 1 -or [string]$evidence.chart_archive_sha256 -ne [string]$lock.chart.archive_sha256) {
     throw "Harbor bootstrap 证据版本或 chart 摘要不匹配"
 }
@@ -355,7 +507,7 @@ Invoke-CosignVerifyBlob -CosignImage $cosignImage -EvidenceDirectory $evidenceDi
 
 $expectedComponents = @($lock.topology.components)
 $evidenceComponents = @($evidence.components)
-if ($evidenceComponents.Count -ne $expectedComponents.Count) {
+if ($expectedComponents.Count -eq 0 -or $evidenceComponents.Count -ne $expectedComponents.Count) {
     throw "Harbor bootstrap 组件数量不完整: expected=$($expectedComponents.Count) actual=$($evidenceComponents.Count)"
 }
 $evidenceByID = @{}
@@ -369,7 +521,7 @@ foreach ($component in $evidenceComponents) {
 
 $generatedValues = [System.Collections.Generic.List[string]]::new()
 $declaredPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-$generatedValues.Add("# 由 prepare-harbor-chart.ps1 从已签名 bootstrap 证据生成，禁止手工编辑。")
+$generatedValues.Add("# 由 initialize-harbor-bootstrap.ps1 从已签名 bootstrap 证据生成，禁止手工编辑。")
 $generatedValues.Add("imagePullPolicy: IfNotPresent")
 $generatedValues.Add("expose:")
 $generatedValues.Add("  type: ingress")
@@ -377,14 +529,14 @@ $generatedValues.Add("metrics:")
 $generatedValues.Add("  enabled: false")
 foreach ($expected in $expectedComponents) {
     $id = [string]$expected.id
-    if (-not $evidenceByID.ContainsKey($id)) {
+    if ($id -cnotmatch '\A[a-z0-9-]+\z' -or -not $evidenceByID.ContainsKey($id)) {
         throw "Harbor bootstrap 证据缺少组件: $id"
     }
     $actual = $evidenceByID[$id]
     $repository = [string]$actual.repository
     $digest = [string]$actual.digest
     $expectedRepository = "$registry/$([string]$expected.image)"
-    if ($repository -ne $expectedRepository -or $digest -notmatch "^sha256:[0-9a-f]{64}$") {
+    if ([string]$actual.id -cne $id -or $repository -cne $expectedRepository -or $digest -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
         throw "Harbor bootstrap 组件引用非法: $id"
     }
     if ([int]$actual.trivy_high -ne 0 -or [int]$actual.trivy_critical -ne 0) {
@@ -400,7 +552,6 @@ foreach ($expected in $expectedComponents) {
     Add-ImageValues -Lines $generatedValues -DeclaredPaths $declaredPaths -ValuesPath ([string]$expected.values_path) -Repository $repository -Digest $digest
 }
 
-New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $archivePath = Join-Path $OutputDirectory "harbor-$chartVersion.tgz"
 # Harbor 是供应链启动根；安装阶段只接受已由签名 bootstrap 证据约束的本地固定归档，
 # 禁止在恢复或部署时从公网重新下载 chart，避免引入未审计的传输输入。
@@ -429,3 +580,7 @@ $generatedValuesPath = Join-Path $OutputDirectory "bootstrap-images.values.yaml"
 
 Write-Output "chart_directory=$chartDirectory"
 Write-Output "generated_values=$generatedValuesPath"
+
+Import-HarborBootstrapBundle -RepoRoot $RepoRoot -KubeconfigHostPath $config["SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH"] `
+    -BundlePath $bundlePath -BundleDigest ([string]$evidence.bundle.sha256) -VerifiedComponents $evidenceComponents `
+    -DockerTimeoutSeconds $DockerTimeoutSeconds

@@ -91,6 +91,7 @@ dry_run supply-chain-tools-check
 grep -Fq 'run --rm helm version' "$tmp/render"
 if grep -Eq 'HARBOR_(ADMIN|DATABASE)_PASSWORD' "$tmp/render"; then echo 'tool check receives Harbor passwords' >&2; exit 1; fi
 dry_run harbor-up
+grep -Fq 'scripts/initialize-harbor-bootstrap.ps1 ' "$tmp/render"
 grep -Fq 'run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD' "$tmp/render"
 grep -Fq -- '--set-string harborAdminPassword="$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$HARBOR_DATABASE_PASSWORD"' "$tmp/render"
 for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certgen base/chain-tools; do
@@ -128,7 +129,7 @@ kubeconfig, = [mount for mount in helm['volumes'] if mount['target'] == helm['en
 assert kubeconfig['type'] == 'bind' and kubeconfig['read_only'] is True
 assert kubeconfig['source'] == '${SUPPLY_CHAIN_KUBECONFIG_HOST_PATH:-config/supply-chain.kubeconfig}'
 
-def check_harbor_chart_lock():
+def check_harbor_bootstrap():
     config = (root / 'deploy/config/chaimir.env').read_text(encoding='utf-8')
     assert not any(key.startswith('SUPPLY_CHAIN_HARBOR_CHART_')
                    for key in [*config.splitlines(), *helm['environment']]), 'Chart identity belongs to the lock'
@@ -146,10 +147,35 @@ def check_harbor_chart_lock():
         stub = r'''
 function Invoke-ChaimirDocker {
     param([string[]]$Arguments, [int]$TimeoutSeconds)
-    if ($Arguments -notcontains 'verify-blob' -or $Arguments -notcontains '--private-infrastructure') {
-        throw "Unexpected Docker operation: $Arguments"
+    if ($Arguments -contains 'verify-blob' -and $Arguments -contains '--private-infrastructure') {
+        if ($Arguments[-1] -eq '/evidence/bootstrap.json') {
+            $mount = $Arguments | Where-Object { $_ -like '*:/evidence:ro' }
+            $snapshot = Join-Path ($mount -replace ':/evidence:ro$') 'bootstrap.json'
+            if ((Get-Content -Raw -LiteralPath $snapshot) -cne $env:SIGNED_EVIDENCE) {
+                throw 'Cosign did not receive the expected evidence snapshot'
+            }
+            if ($env:SWAP_EVIDENCE -eq '1') {
+                [IO.File]::WriteAllText((Join-Path $PWD.Path 'evidence/bootstrap.json'), '{}')
+            }
+        }
+        elseif ($Arguments[-1] -ne '/evidence/oci/bundle.tar' -or $Arguments[-2] -ne '/evidence/bundle.tar.sig') {
+            throw "Unexpected signed bundle paths: $Arguments"
+        }
+        return @{ Code = 0; Text = 'controlled blob verification' }
     }
-    return @{ Code = 0; Text = 'controlled blob verification' }
+    [IO.File]::AppendAllText($env:NODE_OPERATIONS, ($Arguments -join ' ') + "`n")
+    $text = switch -Regex ($Arguments -join ' ') {
+        '^inspect ' { 'desktop|true'; break }
+        '^exec harbor-node sha256sum ' { "$env:NODE_HASH  $($Arguments[-1])"; break }
+        ' ctr .* images list -q$' { if (-not $env:REMOVED) { 'import-2026-12-01:core' }; if ($env:TAGGED) { $env:REF }; break }
+        ' ctr .* images tag ' { $env:TAGGED = '1'; break }
+        ' ctr .* images rm ' { $env:REMOVED = '1'; break }
+        ' systemctl is-active containerd$' { 'active'; break }
+        ' crictl inspecti ' { @{status = @{repoDigests = @($env:REF); repoTags = @()}} | ConvertTo-Json -Compress; break }
+        '^(cp |exec harbor-node (mkdir |rm |rmdir |ctr .* images import |systemctl restart ))' { ''; break }
+        default { throw "Unexpected Docker operation: $Arguments" }
+    }
+    return @{ Code = 0; Text = ($text -join "`n") }
 }
 '''
         assert source.count('function Invoke-ChaimirDocker {') == 1
@@ -163,45 +189,78 @@ function Invoke-ChaimirDocker {
             f'IMAGE_REGISTRY={registry}\nSUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://{registry}\n'
             f'SUPPLY_CHAIN_COSIGN_IMAGE={registry}/cosign@{digest}\n'
             'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=cosign\n'
+            'SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=harbor.kubeconfig\n'
             'SUPPLY_CHAIN_HARBOR_BOOTSTRAP_EVIDENCE_PATH=evidence/bootstrap.json\n', encoding='ascii')
         key = fixture / 'deploy/cosign/cosign.pub'
         key.parent.mkdir()
         key.touch()
         evidence = fixture / 'evidence'
         evidence.mkdir()
+        (evidence / 'oci').mkdir()
+        (fixture / 'deploy/harbor.kubeconfig').touch()
 
         def write_blob(name, data):
             (evidence / name).write_bytes(data)
             return {'file': name, 'sha256': 'sha256:' + hashlib.sha256(data).hexdigest()}
 
-        bundle = write_blob('bundle.tar', b'controlled bundle') | {'signature_file': 'bundle.tar.sig'}
+        bundle = write_blob('oci/bundle.tar', b'controlled bundle') | {'signature_file': 'bundle.tar.sig'}
         report = write_blob('trivy.json', b'{"Results":[]}')
         sbom = write_blob('sbom.json', b'{}')
         components = [dict(id=item['id'], repository=f"{registry}/{item['image']}", digest=digest,
                            trivy_high=0, trivy_critical=0, trivy_report=report, sbom=sbom)
                       for item in lock['topology']['components']]
-        (evidence / 'bootstrap.json').write_text(json.dumps(dict(schema_version=1, bundle=bundle,
-            chart_archive_sha256=lock['chart']['archive_sha256'], components=components)), encoding='ascii')
+        signed_evidence = json.dumps(dict(schema_version=1, bundle=bundle,
+            chart_archive_sha256=lock['chart']['archive_sha256'], components=components))
+        evidence_path = evidence / 'bootstrap.json'
+        evidence_path.write_text(signed_evidence, encoding='ascii')
         for signature in ('bootstrap.json.sig', 'bundle.tar.sig'):
             (evidence / signature).touch()
 
-        def prepare():
-            command = "$env:PATH = ''; & $env:PREPARE_CHART -RepoRoot $PWD.Path -ConfigPath harbor.env"
+        script = root / 'deploy/scripts/initialize-harbor-bootstrap.ps1'
+        operations = fixture / 'operations.txt'
+        def run(command, **env):
             return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=fixture,
-                                  env=os.environ | {'PREPARE_CHART': str(root / 'deploy/scripts/prepare-harbor-chart.ps1')},
-                                  capture_output=True, timeout=30)
+                env=os.environ | dict(BOOTSTRAP_SCRIPT=str(script), SIGNED_EVIDENCE=signed_evidence,
+                    NODE_OPERATIONS=str(operations), REF=f'{registry}/harbor-core@{digest}') | env,
+                capture_output=True, timeout=30)
 
         output = fixture / '.tmp/harbor-bootstrap/chart'
-        missing = prepare()
+        bootstrap = "$env:PATH = ''; & $env:BOOTSTRAP_SCRIPT -RepoRoot $PWD.Path -ConfigPath harbor.env"
+        missing = run(bootstrap, SWAP_EVIDENCE='1')
         assert missing.returncode != 0 and b'harbor-99.4.3.tgz' in missing.stderr, missing
         assert missing.stdout.count(b'controlled blob verification') == 2, missing
+        assert evidence_path.read_text(encoding='ascii') == '{}'
+        assert not list(output.glob('evidence-*'))
+        evidence_path.write_text(signed_evidence, encoding='ascii')
         (output / 'harbor-99.4.3.tgz').write_bytes(b'not the locked archive')
-        mismatch = prepare()
+        mismatch = run(bootstrap)
         assert mismatch.returncode != 0 and lock['chart']['archive_sha256'].encode() in mismatch.stderr, mismatch
         assert not (output / 'harbor').exists() and not (output / 'bootstrap-images.values.yaml').exists()
-    print('PASS Harbor preparation reads the Chart version from the lock and rejects mismatched local archives')
+        assert not operations.exists()
 
-check_harbor_chart_lock()
+        preload = r'''
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PWD.Path 'images/lib/ImageMetadata.psm1')
+function kubectl.exe { $global:LASTEXITCODE = 0; '{"items":[{"metadata":{"name":"harbor-node"}}]}' }
+$tree = [System.Management.Automation.Language.Parser]::ParseFile($env:BOOTSTRAP_SCRIPT, [ref]$null, [ref]$null)
+foreach ($definition in $tree.FindAll({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst]}, $false)) {
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+Import-HarborBootstrapBundle -RepoRoot $PWD.Path -KubeconfigHostPath harbor.kubeconfig -BundlePath evidence/oci/bundle.tar `
+    -BundleDigest ('sha256:' + $env:EXPECTED_HASH) -VerifiedComponents @(@{id = 'core'; repository = 'registry.example.test/harbor-core'; digest = 'sha256:' + 'a' * 64}) -DockerTimeoutSeconds 10
+'''
+        expected = bundle['sha256'].split(':')[1]
+        corrupt = run(preload, EXPECTED_HASH=expected, NODE_HASH='0' * 64)
+        assert corrupt.returncode != 0 and b'sha256sum' in operations.read_bytes(), corrupt
+        assert b'images import' not in operations.read_bytes() and b'rm -f' in operations.read_bytes(), corrupt
+        operations.unlink()
+        correct = run(preload, EXPECTED_HASH=expected, NODE_HASH=expected)
+        assert correct.returncode == 0 and b'preloaded_node=harbor-node components=1' in correct.stdout, correct
+        log = operations.read_bytes()
+        assert log.index(b'sha256sum') < log.index(b'images import') < log.index(b'crictl inspecti') < log.index(b'rm -f')
+    print('PASS Harbor bootstrap binds locked Chart and node preload to verified evidence, and rejects a corrupt node archive before import')
+
+check_harbor_bootstrap()
 
 snapshot_component = root / 'deploy/components/csi-snapshotter'
 snapshot_manifest = yaml.safe_load((root / 'images/infra/snapshot-controller/manifest.yaml').read_bytes())
