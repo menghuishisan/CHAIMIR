@@ -35,6 +35,7 @@
 | M7 检查点触发 → M3 任务与 M7 绑定同事务 → M3 终态 Outbox → M7 实例锁内投影 → M6 课程成绩 / M10 站内通知；提交后提示 → Web 实验工作台 | M3 持有任务执行状态；M7 持有当前任务绑定、检查点计分、报告与实例得分修订；M6 持有课程成绩投影；M10 持有站内通知；Web 通过授权 HTTP 读结果 | 小组操作需要两把行锁时先小组后实例；完成、重判回写和报告批改串行修改 M7 得分；得分事件可重投，工作台刷新提示不参与结算 |
 | `cmd/cron`、服务后台循环、NATS 和 Redis → 业务模块及共享基础设施 | PostgreSQL 持久状态；Redis 用于缓存/租约，消息不是业务真相 | 待核对各任务实际所有者以及缓存失效、交付和重启行为 |
 | Kustomize Job → `cmd/migrate migrate-and-seed` → 嵌入初始 SQL、角色授权和种子；验收种子由独立 Job 调度 | SQL 持有表/RLS 和锁定成绩写入守卫；Go 命令持有授权编排和验收夹具；沙箱规则持有探针校验与缺省规则 | 已淘汰角色 SQL 和 shell 入口；SaaS、私有化及验收种子的隔离空库测试已通过并接入源码门禁，真实 Job/Pod 尚待验证 |
+| 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 服务验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；初始化容器 → 浏览器运行时配置 | 已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 前端仅在启动时接收部署形态和工具 origin；独立源码触发和发布交接已在本地核对，远端执行和实际组合尚缺证据 |
 
 技术方案索引：Go/pgx/sqlc/PostgreSQL RLS，NATS/Redis，S3 接口，React/Vite/pnpm/Turbo，Kubernetes/Kustomize 与摘要锁定镜像。这里只记录观察到的职责，具体跨域使用逐条由源码与消费者证实。
@@ -442,7 +443,7 @@
 5. 数据库授权：现有模块维护角色和共享 transfer 已完成表与操作级收口，空库门禁覆盖；真实 Worker 与应用事务的组合证据归任务 1、3、4。
 6. Web 工具流：公共票据传输、M10 恢复、M2 终端连接首帧、M4 仿真流首帧与命令确认，以及工具 iframe 关闭重开与就绪恢复已通过受控验证；实际服务交互归组合验收。
 7. 前端构建门禁：Monaco 官方装配已复核并保留，分块体积警告尚未闭合。
-8. 密钥同步：`secret-source-up` 更新源 Secret 后仅等待既有 Ready=True，不能证明目标已包含本次输入；继续核对并收口更新、主动同步与完成条件，验证旧 Ready、延迟和失败。尚未运行集群验证。
+8. 密钥同步：源更新、主动同步及目标完整数据核对已统一到正式脚本，无集群回归通过；实际集群同步、凭据轮换和运行中消费者恢复仍未验收，归组合阶段。
 
 ## 允许平台身份的账号上下文读取收口
 
@@ -535,3 +536,11 @@
 - 生产构建已通过；第一次扩大检查时暴露合法共享重入的误拒，按实际模块导入边修正后重建成功。Monaco 分块告警仍存在，未降低门槛或改动语言功能。
 
 - 2026-11-30 Web 正式类型门禁、tooling ESLint、实际 Vite 生产构建、分包回归、11 项工程审计及差异检查通过。真实角色登录、代码下载行为和浏览器操作仍未验收。
+
+## 受控密钥源同步的完成条件
+
+- `make secret-source-up` 的更新、映射应用、主动同步和完成核对统一进入既有 `configure-secret-source.ps1`；删除 Makefile 中重复的九条编排命令和密钥临时文件路径。目标字段从正式 Kustomize 映射及本次输入推导，没有新增手工字段副本。运维拥有源输入，ESO 拥有目标写入，应用只消费目标。
+- 固定 kubectl context，显式 UTF-8 编码，通过 stdin 提交源；等待 SecretStore 后给 ExternalSecret 触发同步。只有 Ready、owner UID、Secret 类型及完整字段和值都匹配且源未并发变化才成功；超时包括迟到成功响应，错误不包含凭据或其编码值。
+- 独立只读复审已核对最新脚本与 UTF-8 夹具，此前发现的 Store 请求预算、截止时间和中文输入问题均已修正，最终无已确认阻断项。复审未代替运行验证。
+- PASS（2026-11-30）：`python deploy/tests/secret-source.py` 共 11 项（正常与幂等、旧 Ready、延迟及缺失目标、所有权/类型/额外字段、源并发变化、迟到响应、脱敏异常、未知映射和中文编码）；`bash deploy/tests/release.sh`、`bash deploy/tests/bootstrap-metadata.sh`；11 项工程审计与差异检查。测试离线渲染真实配置，Kubernetes 读写由隔离子进程替身拦截，没有接触集群。此前 PowerShell AST 与 Make dry-run 已通过。
+- NOT_RUN：GitHub 托管 CI、真实集群同步和凭据轮换、Docker、镜像启动、真实服务组合、Job/Pod、数据库和浏览器业务验收。上述运行证据继续后置，未宣布全库治理完成。

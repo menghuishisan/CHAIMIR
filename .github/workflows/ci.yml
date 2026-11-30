@@ -50,12 +50,13 @@ jobs:
           cache-dependency-path: frontend/pnpm-lock.yaml
       - run: pnpm --dir frontend install --frozen-lockfile
       - run: node scripts/audit/index.mjs
-      - name: Validate release ordering without cluster access
+      - name: Validate release and secret synchronization without cluster access
         run: |
           python3 -m venv "$RUNNER_TEMP/release-test"
           source "$RUNNER_TEMP/release-test/bin/activate"
           python -m pip install --disable-pip-version-check PyYAML==6.0.3
           bash deploy/tests/release.sh
+          python deploy/tests/secret-source.py
       - run: bash deploy/tests/bootstrap-metadata.sh
       - name: Run initialization against isolated empty databases
         run: |

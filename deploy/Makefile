@@ -169,16 +169,7 @@ external-secrets-check: ## 校验 External Secrets Operator、Webhook 和 CRD �
 .PHONY: secret-source-up
 secret-source-up: external-secrets-check ## 更新受控密钥源并等待同步链路可用
 	@test -f "$(SECRET_SOURCE_FILE)" || { echo "缺少受控密钥输入 $(SECRET_SOURCE_FILE)"; exit 1; }
-	kubectl apply -f base/namespaces/namespaces.yaml
-	kubectl apply -k config/kubernetes-secret-store
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/configure-secret-source.ps1 -SecretEnvPath "$(SECRET_SOURCE_FILE)"
-	kubectl -n chaimir-system wait --for=condition=Ready secretstore/chaimir-external-secret-store --timeout=120s
-	kubectl -n chaimir-data wait --for=condition=Ready secretstore/chaimir-external-secret-store --timeout=120s
-	kubectl apply -k config/external-secret
-	kubectl apply -k config/external-secret-middleware
-	kubectl -n chaimir-system wait --for=condition=Ready externalsecret/chaimir-secret --timeout=120s
-	kubectl -n chaimir-data wait --for=condition=Ready externalsecret/chaimir-data-secret --timeout=120s
-	kubectl -n chaimir-data wait --for=condition=Ready externalsecret/postgres-tls --timeout=120s
 
 .PHONY: registry-runtime-dns
 registry-runtime-dns: context-check ## 确认 Cilium 节点已配置 canonical Harbor split-DNS 与 CA

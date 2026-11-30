@@ -86,7 +86,7 @@ make tls
 make secret-source-up
 ```
 
-`secret-source-up` 会校验必填键、拒绝模板占位值,把输入写入独立命名空间的唯一源 Secret,随后等待 `SecretStore` 与三个 `ExternalSecret` 全部 `Ready=True`;命令输出不包含敏感值。后续轮换仍修改同一受控输入并再次执行 `make secret-source-up`,不得手工修改 `chaimir-system/chaimir-secret` 或 `chaimir-data/chaimir-data-secret`。
+`secret-source-up` 由 `configure-secret-source.ps1` 校验必填键、拒绝模板占位值，在同一已固定的 kubectl context 内更新唯一源 Secret、应用正式 SecretStore 与 ExternalSecret 映射并主动触发同步。只有各 ExternalSecret 就绪、所拥有的目标 Secret 类型与完整字段匹配本次输入，且源内容未被并发修改时才成功；等待有超时，错误不输出密钥或其编码值。目标字段从正式映射推导，不手工维护第二份字段清单。后续轮换仍修改同一受控输入并再次执行 `make secret-source-up`,不得手工修改 `chaimir-system/chaimir-secret` 或 `chaimir-data/chaimir-data-secret`。
 
 SaaS 生产的 `chaimir-staging-secret-store`、`chaimir-prod-secret-store` 由基础设施团队连接 KMS/Vault;每个环境的密钥后端保存一个名为 `chaimir` 的结构化对象,对象字段与 `config/secret.env.example` 的键一致。应用、前端构建和部署清单均不保存这些真实值。
 
