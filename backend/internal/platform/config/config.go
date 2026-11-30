@@ -341,7 +341,6 @@ type AdminConfig struct {
 // SandboxConfig 描述 K8s 沙箱编排与镜像证明边界。
 type SandboxConfig struct {
 	KubeconfigPath            string
-	NSPrefixStudent           string
 	PrepullNamespace          string
 	SandboxNodeSelector       map[string]string
 	SandboxNodeTolerations    []SandboxToleration
@@ -403,23 +402,14 @@ type SandboxConfig struct {
 
 // SandboxRBACProvisionerConfig 是独立动态命名空间 RBAC 预配器的最小配置。
 type SandboxRBACProvisionerConfig struct {
-	KubeconfigPath          string
-	PollIntervalSeconds     int
-	Logging                 logging.Settings
-	ServiceAccountNamespace string
-	ServiceAccountName      string
+	KubeconfigPath      string
+	PollIntervalSeconds int
+	Logging             logging.Settings
 }
 
 // LoadSandboxRBACProvisioner 只读取预配器所需配置,避免独立控制器获取数据库和业务密钥。
 func LoadSandboxRBACProvisioner() (SandboxRBACProvisionerConfig, error) {
 	var errs []string
-	required := func(key string) string {
-		value := strings.TrimSpace(os.Getenv(key))
-		if value == "" {
-			errs = append(errs, "缺少必填环境变量: "+key)
-		}
-		return value
-	}
 	intervalRaw := strings.TrimSpace(os.Getenv("SANDBOX_RBAC_PROVISIONER_POLL_INTERVAL_SECONDS"))
 	interval, err := strconv.Atoi(intervalRaw)
 	if err != nil || interval <= 0 {
@@ -427,11 +417,9 @@ func LoadSandboxRBACProvisioner() (SandboxRBACProvisionerConfig, error) {
 	}
 	logSettings := loadLogging(&errs)
 	cfg := SandboxRBACProvisionerConfig{
-		KubeconfigPath:          strings.TrimSpace(os.Getenv("KUBECONFIG_PATH")),
-		PollIntervalSeconds:     interval,
-		Logging:                 logSettings,
-		ServiceAccountNamespace: required("SANDBOX_RBAC_BACKEND_SERVICE_ACCOUNT_NAMESPACE"),
-		ServiceAccountName:      required("SANDBOX_RBAC_BACKEND_SERVICE_ACCOUNT_NAME"),
+		KubeconfigPath:      strings.TrimSpace(os.Getenv("KUBECONFIG_PATH")),
+		PollIntervalSeconds: interval,
+		Logging:             logSettings,
 	}
 	if len(errs) > 0 {
 		return SandboxRBACProvisionerConfig{}, fmt.Errorf("加载沙箱 RBAC 预配器配置失败: %s", strings.Join(errs, "; "))
@@ -833,7 +821,6 @@ func Load() (*Config, error) {
 	}
 	c.Sandbox = SandboxConfig{
 		KubeconfigPath:                os.Getenv("KUBECONFIG_PATH"),
-		NSPrefixStudent:               req("SANDBOX_NS_PREFIX_STUDENT"),
 		PrepullNamespace:              req("SANDBOX_PREPULL_NAMESPACE"),
 		SandboxNodeSelector:           getKeyValueMap("SANDBOX_NODE_SELECTOR", &errs),
 		SandboxNodeTolerations:        readSandboxTolerations("SANDBOX_NODE_TOLERATIONS_JSON", &errs),

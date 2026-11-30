@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
@@ -39,7 +40,7 @@ func (s *Service) RunPlatformSelftest(ctx context.Context, req contracts.Sandbox
 	sb := Sandbox{
 		ID:             selftestID,
 		TenantID:       0,
-		Namespace:      namespaceFor("sbx-selftest", selftestID),
+		Namespace:      "sbx-selftest-" + ids.Format(selftestID),
 		Phase:          SandboxPhaseAllocating,
 		Status:         SandboxStatusCreating,
 		OwnerAccountID: 0,

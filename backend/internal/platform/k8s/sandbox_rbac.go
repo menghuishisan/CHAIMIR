@@ -36,23 +36,19 @@ const (
 
 // SandboxRBACProvisioner 监听平台拥有的动态命名空间并维护其命名空间级 RoleBinding。
 type SandboxRBACProvisioner struct {
-	client                    kubernetes.Interface
-	backendServiceAccountNS   string
-	backendServiceAccountName string
-	resyncPeriod              time.Duration
+	client       kubernetes.Interface
+	resyncPeriod time.Duration
 }
 
 // NewSandboxRBACProvisioner 构造隔离命名空间 RBAC 控制器。
-func NewSandboxRBACProvisioner(client kubernetes.Interface, serviceAccountNamespace, serviceAccountName string, resyncPeriod time.Duration) (*SandboxRBACProvisioner, error) {
+func NewSandboxRBACProvisioner(client kubernetes.Interface, resyncPeriod time.Duration) (*SandboxRBACProvisioner, error) {
 	if client == nil {
 		return nil, fmt.Errorf("RBAC 预配器缺少 Kubernetes 客户端")
 	}
-	serviceAccountNamespace = strings.TrimSpace(serviceAccountNamespace)
-	serviceAccountName = strings.TrimSpace(serviceAccountName)
-	if serviceAccountNamespace == "" || serviceAccountName == "" || resyncPeriod <= 0 {
+	if resyncPeriod <= 0 {
 		return nil, fmt.Errorf("RBAC 预配器配置非法")
 	}
-	return &SandboxRBACProvisioner{client: client, backendServiceAccountNS: serviceAccountNamespace, backendServiceAccountName: serviceAccountName, resyncPeriod: resyncPeriod}, nil
+	return &SandboxRBACProvisioner{client: client, resyncPeriod: resyncPeriod}, nil
 }
 
 // Run 启动基于 informer 的声明式修复循环,直到上下文取消。
@@ -131,7 +127,7 @@ func (p *SandboxRBACProvisioner) reconcileNamespace(ctx context.Context, namespa
 	desiredBinding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: SandboxBackendRoleBindingName, Namespace: namespace, Labels: sandboxResourceLabels(namespace)},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: SandboxBackendClusterRoleName},
-		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: p.backendServiceAccountNS, Name: p.backendServiceAccountName}},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: SandboxBackendServiceAccountNamespace, Name: SandboxBackendServiceAccountName}},
 	}
 	existingBinding, err := bindings.Get(ctx, SandboxBackendRoleBindingName, metav1.GetOptions{})
 	created := false
@@ -166,15 +162,15 @@ func (p *SandboxRBACProvisioner) reconcileNamespace(ctx context.Context, namespa
 	if err := VerifyManagedResource(existingBinding, desiredBinding); err != nil {
 		return err
 	}
-	if !roleBindingMatches(existingBinding, p.backendServiceAccountNS, p.backendServiceAccountName) {
+	if !roleBindingMatches(existingBinding) {
 		return fmt.Errorf("RoleBinding %s 的实际授权与配置不一致", desiredBinding.Name)
 	}
 	return nil
 }
 
 // WaitForSandboxBackendRBAC 在创建沙箱资源前等待固定命名空间绑定就绪。
-func WaitForSandboxBackendRBAC(ctx context.Context, client kubernetes.Interface, namespace, serviceAccountNamespace, serviceAccountName string, timeout, poll time.Duration) error {
-	if client == nil || strings.TrimSpace(namespace) == "" || strings.TrimSpace(serviceAccountNamespace) == "" || strings.TrimSpace(serviceAccountName) == "" || timeout <= 0 || poll <= 0 {
+func WaitForSandboxBackendRBAC(ctx context.Context, client kubernetes.Interface, namespace string, timeout, poll time.Duration) error {
+	if client == nil || strings.TrimSpace(namespace) == "" || timeout <= 0 || poll <= 0 {
 		return fmt.Errorf("等待动态命名空间 RBAC 的参数非法")
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -184,7 +180,7 @@ func WaitForSandboxBackendRBAC(ctx context.Context, client kubernetes.Interface,
 	desired := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: SandboxBackendRoleBindingName, Namespace: namespace, Labels: sandboxResourceLabels(namespace)}}
 	for {
 		binding, err := client.RbacV1().RoleBindings(namespace).Get(waitCtx, SandboxBackendRoleBindingName, metav1.GetOptions{})
-		if err == nil && VerifyManagedResource(binding, desired) == nil && roleBindingMatches(binding, serviceAccountNamespace, serviceAccountName) {
+		if err == nil && VerifyManagedResource(binding, desired) == nil && roleBindingMatches(binding) {
 			return nil
 		}
 		if err != nil && !apierrors.IsNotFound(err) {
@@ -215,11 +211,11 @@ func sandboxResourceLabels(namespace string) map[string]string {
 	return map[string]string{"app.kubernetes.io/part-of": "chaimir", "chaimir.io/managed-by": sandboxManagedByLabel, "chaimir.io/namespace": namespace}
 }
 
-// roleBindingMatches 校验绑定只指向固定 ClusterRole 和指定后端 ServiceAccount。
-func roleBindingMatches(binding *rbacv1.RoleBinding, namespace, name string) bool {
+// roleBindingMatches 校验绑定只指向固定 ClusterRole 和固定后端 ServiceAccount。
+func roleBindingMatches(binding *rbacv1.RoleBinding) bool {
 	if binding == nil || binding.RoleRef.Kind != "ClusterRole" || binding.RoleRef.Name != SandboxBackendClusterRoleName || binding.RoleRef.APIGroup != rbacv1.GroupName || len(binding.Subjects) != 1 {
 		return false
 	}
 	subject := binding.Subjects[0]
-	return subject.Kind == "ServiceAccount" && subject.APIGroup == "" && subject.Namespace == namespace && subject.Name == name
+	return subject.Kind == "ServiceAccount" && subject.APIGroup == "" && subject.Namespace == SandboxBackendServiceAccountNamespace && subject.Name == SandboxBackendServiceAccountName
 }

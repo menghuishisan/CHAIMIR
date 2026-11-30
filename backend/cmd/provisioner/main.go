@@ -35,10 +35,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	provisioner, err := platformk8s.NewSandboxRBACProvisioner(client.Clientset(), cfg.ServiceAccountNamespace, cfg.ServiceAccountName, time.Duration(cfg.PollIntervalSeconds)*time.Second)
+	provisioner, err := platformk8s.NewSandboxRBACProvisioner(client.Clientset(), time.Duration(cfg.PollIntervalSeconds)*time.Second)
 	if err != nil {
 		return err
 	}
-	slog.Info("sandbox RBAC provisioner started", slog.String("service_account", cfg.ServiceAccountNamespace+"/"+cfg.ServiceAccountName))
+	slog.Info("sandbox RBAC provisioner started", slog.String("service_account", platformk8s.SandboxBackendServiceAccountNamespace+"/"+platformk8s.SandboxBackendServiceAccountName))
 	return provisioner.Run(ctx)
 }

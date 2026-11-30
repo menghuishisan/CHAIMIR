@@ -15,9 +15,13 @@ import (
 	"chaimir/internal/platform/background"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
+	platformk8s "chaimir/internal/platform/k8s"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 type retainedResumeTx struct {
@@ -608,5 +612,41 @@ func TestSharedLeasePanicWaitsForRenewalCleanup(t *testing.T) {
 	case <-finished:
 	default:
 		t.Fatal("panic escaped before renewal cleanup")
+	}
+}
+
+func TestSandboxWaitRequiresCanonicalBackendBinding(t *testing.T) {
+	for _, scenario := range []string{"canonical", "other-account", "other-namespace", "extra-subject", "other-role", "foreign-owner", "deleting"} {
+		t.Run(scenario, func(t *testing.T) {
+			binding := &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: platformk8s.SandboxBackendRoleBindingName, Namespace: "sbx-1", UID: "binding-1", Labels: map[string]string{"app.kubernetes.io/part-of": "chaimir", "chaimir.io/managed-by": "chaimir-backend", "chaimir.io/namespace": "sbx-1"}},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: platformk8s.SandboxBackendClusterRoleName},
+				Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: platformk8s.SandboxBackendServiceAccountNamespace, Name: platformk8s.SandboxBackendServiceAccountName}},
+			}
+			switch scenario {
+			case "other-account":
+				binding.Subjects[0].Name = "other"
+			case "other-namespace":
+				binding.Subjects[0].Namespace = "other"
+			case "extra-subject":
+				binding.Subjects = append(binding.Subjects, binding.Subjects[0])
+			case "other-role":
+				binding.RoleRef.Name = "cluster-admin"
+			case "foreign-owner":
+				binding.Labels["chaimir.io/managed-by"] = "other"
+			case "deleting":
+				now := metav1.Now()
+				binding.DeletionTimestamp = &now
+			}
+			client := fake.NewSimpleClientset(binding)
+			err := platformk8s.WaitForSandboxBackendRBAC(context.Background(), client, "sbx-1", 30*time.Millisecond, time.Millisecond)
+			if scenario == "canonical" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("unsafe binding accepted or wrong error: %v", err)
+			}
+		})
 	}
 }

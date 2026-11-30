@@ -744,7 +744,7 @@ func (s *Service) createSandboxRecord(ctx context.Context, tx TxStore, req contr
 	return tx.CreateSandbox(ctx, CreateSandboxInput{
 		ID:                  id,
 		TenantID:            req.TenantID,
-		Namespace:           namespaceFor(s.cfg.NSPrefixStudent, id),
+		Namespace:           "sbx-" + ids.Format(id),
 		SourceRef:           req.SourceRef,
 		ScopeRef:            req.ScopeRef,
 		CompositionDigest:   req.CompositionSnapshot.Digest,
@@ -926,9 +926,4 @@ func admittedRuntimeSnapshot(ctx context.Context, tx TxStore, frozenRuntime Runt
 // shouldLoadLiveResourceUsage 判断当前状态是否存在稳定计算资源,避免创建/回收阶段把 metrics 暂无数据当成业务失败。
 func shouldLoadLiveResourceUsage(sb Sandbox) bool {
 	return sb.Status == SandboxStatusReady || sb.Status == SandboxStatusRunning || sb.Status == SandboxStatusPaused || sb.Status == SandboxStatusIdle
-}
-
-// namespaceFor 根据配置前缀和沙箱 ID 生成动态命名空间。
-func namespaceFor(prefix string, id int64) string {
-	return strings.Trim(prefix, "-") + "-" + ids.Format(id)
 }

@@ -421,7 +421,7 @@ func (a *StdioJSONAdapter) prepareSession(ctx context.Context, session SessionWi
 	}); err != nil {
 		return fmt.Errorf("创建后端仿真会话命名空间失败: %w", err)
 	}
-	if err := platformk8s.WaitForSandboxBackendRBAC(ctx, a.k8s.Clientset(), namespace, platformk8s.SandboxBackendServiceAccountNamespace, platformk8s.SandboxBackendServiceAccountName, time.Duration(a.cfg.PodReadyTimeoutSeconds)*time.Second, time.Duration(a.sandbox.ReadyPollIntervalSeconds)*time.Second); err != nil {
+	if err := platformk8s.WaitForSandboxBackendRBAC(ctx, a.k8s.Clientset(), namespace, time.Duration(a.cfg.PodReadyTimeoutSeconds)*time.Second, time.Duration(a.sandbox.ReadyPollIntervalSeconds)*time.Second); err != nil {
 		return err
 	}
 	if err := a.k8s.SyncImagePullSecrets(ctx, a.sandbox.ControlNamespace, namespace, "sim", a.sandbox.ImagePullSecretNames); err != nil {

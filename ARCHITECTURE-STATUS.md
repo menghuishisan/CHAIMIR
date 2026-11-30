@@ -638,3 +638,11 @@
 - SDK 包入口及工作区依赖、动态能力注入均已复核，没有发现发包流水线或已声明外部消费者；这不是对仓库外任意调用的证明。后端公开能力、OpenAPI 和相关 DTO 保持。正式前端规范原位明确 SDK 以实际消费者为边界。
 - 实施代理与主代理分别复审核对四条消费链和最终 diff，无遗漏消费者。PASS（2026-11-30）：SDK/Web type-check、两项正式 transport Node 测试、SDK/Web lint、最终 11 项工程审计及差异检查。四个无调用候选提示消失；这只证明本批删除完成，不作为全库治理完成依据。
 - 备份遍历最终源码的同一轮工程审计也通过。NOT_RUN：Web 生产重建、真实 HTTP/WS、浏览器和远端 CI；没有启动 Docker、数据库或真实服务。git worktree list 当前只注册 E:/code/Chaimir 的本地 main，没有 C 盘已注册工作树；未据此删除来源未知的 C 盘目录。
+
+## 动态命名空间的固定身份契约
+
+- 正式 Deployment 和准入固定后端身份为 chaimir-system/chaimir-backend，普通沙箱固定 sbx-{id}；旧非空配置允许其他身份/前缀通过启动，随后被准入拒绝或无法获得预配授权。选择删除无效可调性，未放宽安全策略或新增启动映射。
+- 原位更新部署和 M2 安全文档。删除预配器身份字段、环境读取、闭包、构造参数和实例状态；创建/修复/匹配/等待使用既有固定常量，cmd、sandbox、sim 消费者同批切换。删除 NSPrefixStudent 及环境键；普通沙箱和两类自检直接表达固定命名，删除通用前缀帮助器。两份正式 env 与本地忽略 env 精确同步。
+- 保留 judge/battle 的独立准入识别、sim 独立命名、安全标签、资源归属和 UID/resourceVersion 删除保护。独立只读复审核对真实部署、所有调用方与本地夹具，最终无阻断。
+- PASS（2026-11-30）：config/k8s/sandbox/sim 定向 test、相关包及 provisioner vet、后端全库 build；四个正式 overlay client-only 渲染、11 项工程审计和差异检查。既有 tracked sandbox lifecycle 测试增加七例，固定身份接受，错误账号/命名空间、额外主体、错误角色、外来归属及删除中绑定均拒绝；定向 race 通过。未新建后端测试文件。
+- 两份已有本地忽略夹具同步新签名与配置，未提交；本地定向测试包括这些夹具，不作为纯签出同等覆盖的证明。NOT_RUN：真实 admission、RBAC 预配器/工作负载、数据库、Docker、Job/Pod、浏览器和远端 CI。

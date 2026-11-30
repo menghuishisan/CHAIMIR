@@ -290,7 +290,7 @@ func (s *Service) RunRuntimeSelftest(ctx context.Context, runtimeID int64) (Runt
 	sb := Sandbox{
 		ID:             selftestID,
 		TenantID:       0,
-		Namespace:      namespaceFor("sbx-selftest", selftestID),
+		Namespace:      "sbx-selftest-" + ids.Format(selftestID),
 		Phase:          SandboxPhaseAllocating,
 		Status:         SandboxStatusCreating,
 		OwnerAccountID: 0,

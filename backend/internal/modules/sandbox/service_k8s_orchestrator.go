@@ -84,7 +84,7 @@ func (o *K8sOrchestrator) CreateSandboxResources(ctx context.Context, plan Creat
 	if err := createOrVerifyNamespace(ctx, cs, ns); err != nil {
 		return fmt.Errorf("创建沙箱 Namespace 失败: %w", err)
 	}
-	if err := platformk8s.WaitForSandboxBackendRBAC(ctx, cs, plan.Sandbox.Namespace, platformk8s.SandboxBackendServiceAccountNamespace, platformk8s.SandboxBackendServiceAccountName, time.Duration(o.cfg.ReadyTimeoutSeconds)*time.Second, time.Duration(o.cfg.ReadyPollIntervalSeconds)*time.Second); err != nil {
+	if err := platformk8s.WaitForSandboxBackendRBAC(ctx, cs, plan.Sandbox.Namespace, time.Duration(o.cfg.ReadyTimeoutSeconds)*time.Second, time.Duration(o.cfg.ReadyPollIntervalSeconds)*time.Second); err != nil {
 		return err
 	}
 	if err := o.ensureImagePullSecrets(ctx, plan.Sandbox.Namespace); err != nil {
