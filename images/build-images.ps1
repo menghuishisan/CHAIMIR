@@ -113,160 +113,33 @@ function Invoke-DockerCliWithTimeout {
     Invoke-ChaimirDocker -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
 }
 
-# Get-DockerConfigBasicAuth 从 Docker config.json 读取 registry basic auth。
-function Get-DockerConfigBasicAuth {
-    param([string]$RegistryHost)
-    $effectiveDockerConfig = $DockerConfig
-    if ([string]::IsNullOrWhiteSpace($effectiveDockerConfig)) {
-        $effectiveDockerConfig = Join-Path $env:USERPROFILE ".docker"
-    }
-    $configPath = Join-Path $effectiveDockerConfig "config.json"
-    if (-not (Test-Path -LiteralPath $configPath)) {
-        return $null
-    }
-    $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
-    if ($config.auths) {
-        foreach ($property in $config.auths.PSObject.Properties) {
-            $name = $property.Name
-            if ($name -eq $RegistryHost -or $name -eq "http://$RegistryHost" -or $name -eq "https://$RegistryHost") {
-                $auth = $property.Value.auth
-                if (-not [string]::IsNullOrWhiteSpace($auth)) {
-                    return $auth
-                }
-            }
-        }
-    }
-
-    # Docker Desktop 默认把凭据交给 credential helper,不能只读取 config.json.auths。
-    $helperName = ""
-    if ($config.credHelpers) {
-        foreach ($property in $config.credHelpers.PSObject.Properties) {
-            $name = $property.Name
-            if ($name -eq $RegistryHost -or $name -eq "http://$RegistryHost" -or $name -eq "https://$RegistryHost") {
-                $helperName = [string]$property.Value
-                break
-            }
-        }
-    }
-    if ([string]::IsNullOrWhiteSpace($helperName)) {
-        $helperName = [string]$config.credsStore
-    }
-    if ([string]::IsNullOrWhiteSpace($helperName)) {
-        return $null
-    }
-    $helper = Get-Command "docker-credential-$helperName" -ErrorAction SilentlyContinue
-    if (-not $helper) {
-        return $null
-    }
-    $savedErrorActionPreference = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = "SilentlyContinue"
-        $credentialOutput = @($RegistryHost | & $helper.Source get 2>$null)
-        $credentialExitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $savedErrorActionPreference
-    }
-    if ($credentialExitCode -ne 0 -or $credentialOutput.Count -eq 0) {
-        return $null
-    }
-    try {
-        $credential = ($credentialOutput -join "`n") | ConvertFrom-Json
-    } catch {
-        return $null
-    }
-    $username = [string]$credential.Username
-    $secret = [string]$credential.Secret
-    if ([string]::IsNullOrWhiteSpace($username) -or [string]::IsNullOrWhiteSpace($secret)) {
-        return $null
-    }
-    return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$username`:$secret"))
-}
-
-# Get-RemoteDigestFromRegistryV2 使用 canonical CA 从 Registry manifest header 读取不可变 digest。
-function Get-RemoteDigestFromRegistryV2 {
-    param([string]$TaggedRef)
-    if ($TaggedRef -notmatch "^([^/]+)/(.+):([^/:]+)$") {
-        throw "待解析镜像引用必须是 registry/repository:tag: $TaggedRef"
-    }
-    $registryHost = $Matches[1]
-    $repository = $Matches[2]
-    $tag = $Matches[3]
-    $scheme = "https"
-    $registryEndpointForRequest = $RegistryEndpoint
-    if ([string]::IsNullOrWhiteSpace($registryEndpointForRequest)) {
-        $registryEndpointForRequest = $registryHost
-    }
-    if ($registryEndpointForRequest -match "^https?://") {
-        $registryBaseUri = $registryEndpointForRequest.TrimEnd('/')
-    } else {
-        $registryBaseUri = "$scheme`://$($registryEndpointForRequest.TrimEnd('/'))"
-    }
-    $headers = @{
-        Accept = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
-    }
-    $basicAuth = Get-DockerConfigBasicAuth -RegistryHost $registryHost
-    $basicCredential = ""
-    if (-not [string]::IsNullOrWhiteSpace($basicAuth)) {
-        try { $basicCredential = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($basicAuth)) } catch { throw "供应链 Registry Docker 凭据不是合法 Basic auth 编码" }
-        if ($basicCredential -notmatch '^[^:]+:.+$') { throw "供应链 Registry Docker 凭据格式无效" }
-    }
-    $curlArguments = @(
-        "--silent", "--show-error", "--head", "--connect-timeout", "10", "--max-time", "30",
-        "--cacert", $registryCaHostPath,
-        "--header", "Accept: $($headers["Accept"])"
-    )
-    if (-not [string]::IsNullOrWhiteSpace($basicCredential)) { $curlArguments += @("--user", $basicCredential) }
-    $curlArguments += "$registryBaseUri/v2/$repository/manifests/$tag"
-    $lastResponse = ""
-    $bearerToken = ""
-    for ($attempt = 1; $attempt -le 6; $attempt++) {
-        $savedCurlPreference = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = "Continue"
-            $responseLines = @(& curl.exe @curlArguments 2>&1)
-            $curlExitCode = $LASTEXITCODE
-        } finally { $ErrorActionPreference = $savedCurlPreference }
-        $headerText = ($responseLines | ForEach-Object { [string]$_ }) -join "`n"
-        $digestMatch = [regex]::Match($headerText, '(?im)^Docker-Content-Digest:\s*(sha256:[0-9a-f]{64})\s*$')
-        if ($curlExitCode -eq 0 -and $digestMatch.Success) { return $digestMatch.Groups[1].Value }
-        if ([string]::IsNullOrWhiteSpace($bearerToken)) {
-            $authMatch = [regex]::Match($headerText, '(?im)WWW-Authenticate:\s*Bearer\s+realm="([^"]+)"[^\r\n]*service="([^"]+)"[^\r\n]*scope="([^"]+)"')
-            if ($authMatch.Success) {
-                $tokenUri = $authMatch.Groups[1].Value + "?service=" + [uri]::EscapeDataString($authMatch.Groups[2].Value) + "&scope=" + [uri]::EscapeDataString($authMatch.Groups[3].Value)
-                $tokenOutput = @(& curl.exe --silent --show-error --connect-timeout 10 --max-time 30 --cacert $registryCaHostPath $tokenUri 2>&1)
-                $tokenExitCode = $LASTEXITCODE
-                if ($tokenExitCode -ne 0) { throw "供应链 Registry Bearer token 获取失败: $($tokenOutput -join ' ')" }
-                try { $tokenPayload = ($tokenOutput -join "`n") | ConvertFrom-Json } catch { throw "供应链 Registry Bearer token 响应不是合法 JSON" }
-                $bearerToken = if (-not [string]::IsNullOrWhiteSpace([string]$tokenPayload.token)) { [string]$tokenPayload.token } else { [string]$tokenPayload.access_token }
-                if ([string]::IsNullOrWhiteSpace($bearerToken)) { throw "供应链 Registry Bearer token 响应缺少 token" }
-                $curlArguments += @("--header", "Authorization: Bearer $bearerToken")
-                continue
-            }
-        }
-        $lastResponse = (($responseLines | ForEach-Object { [string]$_ }) -join " ").Trim()
-        if ($attempt -lt 6) { Start-Sleep -Seconds 2 }
-    }
-    $authState = if (-not [string]::IsNullOrWhiteSpace($basicCredential)) { "present" } else { "missing" }
-    throw "读取刚推送镜像的 Registry digest 失败: $TaggedRef; auth=$authState; $lastResponse"
-}
-
 # Invoke-DockerBuildWithRetry 只重试同一 builder 的完整构建推送,失败不发布本机同名旧镜像。
 function Invoke-DockerBuildWithRetry {
     param(
         [string[]]$Arguments,
-        [string]$Image
+        [string]$Image,
+        [string]$Context
     )
     $exitCode = 1
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         Write-Host "Docker build attempt [$attempt/$MaxAttempts] $Image"
-        # 远端 builder 的导出日志不证明本机 tag 属于本次构建,只接受本次命令成功退出。
-        $buildResult = Invoke-DockerCliWithTimeout -Arguments $Arguments -TimeoutSeconds $BuildTimeoutSeconds
-        $buildExitCode = $buildResult.Code
-        if (-not [string]::IsNullOrWhiteSpace($buildResult.Text)) { Write-Host $buildResult.Text }
-        if ($buildExitCode -eq 0) {
-            return
+        $metadataPath = Join-Path ([IO.Path]::GetTempPath()) ('chaimir-build-' + [guid]::NewGuid().ToString('N') + '.json')
+        try {
+            $buildArgs = $Arguments + @('--metadata-file', $metadataPath, $Context)
+            $buildResult = Invoke-DockerCliWithTimeout -Arguments $buildArgs -TimeoutSeconds $BuildTimeoutSeconds
+            if (-not [string]::IsNullOrWhiteSpace($buildResult.Text)) { Write-Host $buildResult.Text }
+            if ($buildResult.Code -eq 0) {
+                $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
+                $digest = $metadata.'containerimage.digest'
+                if ($digest -isnot [string] -or $digest -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
+                    throw "构建推送元数据缺少有效摘要: $Image"
+                }
+                return $digest
+            }
+            $exitCode = $buildResult.Code
+        } finally {
+            [IO.File]::Delete($metadataPath)
         }
-        $exitCode = $buildExitCode
         Write-Warning "docker build 失败: $Image, attempt=$attempt, exit=$exitCode"
 
         if ($attempt -lt $MaxAttempts -and $RetryDelaySeconds -gt 0) {
@@ -371,10 +244,8 @@ foreach ($item in $selected) {
     if (-not [string]::IsNullOrWhiteSpace($BuildNetwork)) {
         $args += @("--network", $BuildNetwork)
     }
-    $args += $item.Context
     Write-Host "Building $($item.Image) -> $($item.Ref)"
-    Invoke-DockerBuildWithRetry -Arguments $args -Image $item.Image
-    $digestLockItems[$item.Image] = Get-RemoteDigestFromRegistryV2 -TaggedRef $item.Ref
+    $digestLockItems[$item.Image] = Invoke-DockerBuildWithRetry -Arguments $args -Image $item.Image -Context $item.Context
     Write-Host "Locked $($item.Image) $($digestLockItems[$item.Image])"
 }
 

@@ -1,6 +1,6 @@
 # 可复用 composite action:构建 → Trivy 扫描(高危阻断)→ SBOM → 推 Harbor → Cosign 签名/证明/验证。
 # 依据 docs/总-部署架构设计.md §六 + docs/总-镜像与容器设计.md §九:
-#   多阶段构建 → Trivy 漏洞扫描(高危阻断)→ 推 Harbor并解析 digest → Cosign 签名与验签。
+#   多阶段构建 → Trivy 漏洞扫描(高危阻断)→ 推 Harbor并取得本次摘要 → Cosign 签名与验签。
 # 全平台镜像流水线统一调用此 action(CLAUDE.md §4:同类问题统一一种方案)。
 name: build-scan-sign-push
 description: 构建镜像、Trivy 扫描与 SBOM、推送 Harbor、Cosign 签名和证明验证
@@ -159,6 +159,7 @@ runs:
           -v "$GITHUB_WORKSPACE:/workspace:ro" \
           -e TRIVY_DB_REPOSITORY -e TRIVY_JAVA_DB_REPOSITORY \
           "${TRIVY_IMAGE:?}" image \
+            --image-src docker \
             --config /workspace/deploy/ci/trivy.yaml \
             --format table \
             "${skip_args[@]}" \
@@ -169,24 +170,39 @@ runs:
           -v "$RUNNER_TEMP:/output" \
           -e TRIVY_DB_REPOSITORY -e TRIVY_JAVA_DB_REPOSITORY \
           "${TRIVY_IMAGE:?}" image \
+            --image-src docker \
             --format cyclonedx \
             --output /output/chaimir-image-sbom.cdx.json \
             "${{ inputs.image }}:${{ inputs.tag }}"
 
-    - name: 推送镜像到 Harbor
-      shell: bash
-      run: docker push "${{ inputs.image }}:${{ inputs.tag }}"
-
-    - name: 解析推送后的不可变 digest
+    - name: 推送镜像并取得本次推送的不可变 digest
       id: digest
       shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAG: ${{ inputs.tag }}
       run: |
-        digest=$(docker buildx imagetools inspect "${{ inputs.image }}:${{ inputs.tag }}" --format '{{.Manifest.Digest}}')
-        if [ -z "$digest" ] || [ "$digest" = "<no value>" ]; then
-          echo "无法解析镜像 digest: ${{ inputs.image }}:${{ inputs.tag }}" >&2
+        set -euo pipefail
+        push_status=0
+        receipt=$(docker push "$IMAGE:$TAG") || push_status=$?
+        printf '%s\n' "$receipt"
+        if ((push_status != 0)); then exit "$push_status"; fi
+        digest=
+        pattern='^digest: (sha256:[a-f0-9]{64}) size: [0-9]+$'
+        while IFS= read -r line; do
+          if [[ $line == "$TAG: "* ]] && [[ ${line#"$TAG: "} =~ $pattern ]]; then
+            if [[ -n $digest ]]; then
+              echo "推送报告包含多个摘要: $IMAGE:$TAG" >&2
+              exit 1
+            fi
+            digest=${BASH_REMATCH[1]}
+          fi
+        done <<< "$receipt"
+        if [[ -z $digest ]]; then
+          echo "推送报告缺少有效摘要: $IMAGE:$TAG" >&2
           exit 1
         fi
-        echo "digest_ref=${{ inputs.image }}@$digest" >> "$GITHUB_OUTPUT"
+        printf 'digest_ref=%s@%s\n' "$IMAGE" "$digest" >> "$GITHUB_OUTPUT"
 
     - name: Cosign 签名并验签(未验证不得晋升)
       shell: bash

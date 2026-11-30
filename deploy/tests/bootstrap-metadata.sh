@@ -82,6 +82,8 @@ grep -Fq '" apply base/admission/image-signature-policy.yaml' "$tmp/render"
 dry_run existing-workloads-wait
 grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
 # Parse actual rendered objects; Python/PyYAML is shared with release checks.
+export METADATA_TEST_BASH="$BASH"
+if command -v cygpath >/dev/null; then METADATA_TEST_BASH=$(cygpath -am "$BASH"); fi
 python - <<'PY'
 import json
 import os
@@ -150,8 +152,12 @@ def image_digest_artifacts():
     action = yaml.safe_load((root / action_path / 'action.yml').read_text(encoding='utf-8'))
     steps = action['runs']['steps']
     resolve = next(step for step in steps if step.get('id') == 'image-inputs')
+    push = next(step for step in steps if step.get('id') == 'digest')
+    scan = next(step for step in steps if '--format cyclonedx' in step.get('run', ''))
     producer = next(step for step in steps if step.get('id') == 'digest-lock')
     proof = next(step for step in steps if 'cosign verify-attestation ' in step.get('run', ''))
+    assert steps.index(scan) < steps.index(push) < steps.index(proof)
+    assert scan['run'].count('--image-src docker') == 2
     assert steps.index(producer) > steps.index(proof) and 'if' not in producer
     assert producer['env']['VERIFIED_REF'] == '${{ steps.digest.outputs.digest_ref }}'
     assert producer['env']['VERIFIED_REF'] in proof['run']
@@ -213,6 +219,33 @@ def image_digest_artifacts():
                 lines = output.read_text(encoding='utf-8-sig').splitlines()
                 assert f'GO_BUILDER_IMAGE={registry}/base/go-builder@{digest}' in lines, lines
     print('PASS verified image digest artifacts use one writer and reject invalid output')
+
+    tag = 'candidate-test'
+    image = 'registry.example.test/service/backend'
+    digest = 'sha256:' + 'a' * 64
+    receipt = f'{tag}: digest: {digest} size: 1234'
+    command = r'''
+docker() {
+    [[ $# == 2 && $1 == push && $2 == "$IMAGE:$TAG" ]] || return 99
+    printf '%s\n' 'The push refers to repository [registry.example.test/service/backend]' "$RECEIPT"
+    return "$PUSH_STATUS"
+}
+''' + push['run']
+    with tempfile.TemporaryDirectory(prefix='chaimir-push-receipt-') as directory:
+        output = Path(directory) / 'github-output'
+        script = Path(directory) / 'push-test.sh'
+        script.write_bytes(command.encode('utf-8'))
+        for status, report in ((0, ''), (0, receipt.upper()), (0, 'other-' + receipt),
+                               (0, f'{receipt}\n{receipt}'), (3, receipt), (0, receipt)):
+            env = os.environ | {'IMAGE': image, 'TAG': tag, 'RECEIPT': report, 'PUSH_STATUS': str(status),
+                                'GITHUB_OUTPUT': str(output)}
+            result = subprocess.run([os.environ['METADATA_TEST_BASH'], '--noprofile', '--norc', script.as_posix()],
+                                    cwd=directory, env=env, capture_output=True)
+            if status == 0 and report == receipt:
+                assert result.returncode == 0 and output.read_text().splitlines() == [f'digest_ref={image}@{digest}'], result
+            else:
+                assert result.returncode != 0 and not output.exists(), result
+    print('PASS CI push binds signature input to one successful push result')
 
 image_digest_artifacts()
 
@@ -693,7 +726,22 @@ function Invoke-ChaimirDocker {
     param($Arguments, $TimeoutSeconds)
     if (($Arguments -join ' ') -notlike '*buildx build*--push*') { throw 'Unexpected Docker operation' }
     [IO.File]::AppendAllText($env:BUILD_LOG, ($Arguments -join ' ') + "`n")
-    $failed = ($env:BUILD_MODE -eq 'build-fail' -and ($Arguments -join ' ') -like '*/service/backend:*')
+    $metadataIndex = [array]::IndexOf($Arguments, '--metadata-file')
+    if ($metadataIndex -ne ($Arguments.Length - 3)) { throw 'Missing Buildx metadata file before context' }
+    $metadata = $Arguments[$metadataIndex + 1]
+    if (Test-Path -LiteralPath $metadata) { throw 'Build attempt reused metadata' }
+    $backend = ($Arguments -join ' ') -like '*/service/backend:*'
+    $digit = if ($backend) { 'f' } else { 'e' }
+    $firstAttempt = $backend -and -not (Test-Path -LiteralPath $env:RETRY_MARKER)
+    $failed = $backend -and ($env:BUILD_MODE -eq 'build-fail' -or ($env:BUILD_MODE -eq 'retry-no-metadata' -and $firstAttempt))
+    $mode = if ($backend) { $env:BUILD_MODE } else { '' }
+    if ($mode -eq 'retry-no-metadata' -and $firstAttempt) { [IO.File]::WriteAllText($env:RETRY_MARKER, $metadata) }
+    if ($mode -eq 'bad-metadata') { $digit = 'F' }
+    if ($mode -eq 'retry-no-metadata' -and -not $firstAttempt) {
+        if ([IO.File]::ReadAllText($env:RETRY_MARKER) -eq $metadata) { throw 'Build retry reused metadata path' }
+    } elseif ($mode -ne 'missing-metadata') {
+        [IO.File]::WriteAllText($metadata, ('{"containerimage.digest":"sha256:' + ($digit * 64) + '"}'))
+    }
     return @{Code = [int]$failed; Text = ''}
 }
 '''
@@ -731,22 +779,24 @@ if ($env:BUILD_MODE -eq 'race') { [IO.File]::WriteAllText($env:CANDIDATE_OUTPUT,
         log = repo / 'build.log'
         output = repo / 'new, candidates/output.lock'
         extra_candidate = repo / 'extra, candidate.lock'
+        build_temp = repo / 'temp files'
+        build_temp.mkdir()
         extra_candidate.write_bytes(original)
         prefix = r'''
 function curl.exe {
-    param([Parameter(ValueFromRemainingArguments = $true)]$Arguments)
-    $global:LASTEXITCODE = 0
-    $digit = if (($Arguments -join ' ') -like '*/base/runtime-min/*') { 'e' } else { 'f' }
-    return ('Docker-Content-Digest: sha256:' + ($digit * 64))
+    throw 'Build must not resolve a mutable tag after pushing'
 }
 '''
         command = (prefix + '& ./images/build-images.ps1 -Registry registry.example.test -Tag candidate-probe '
-                   '-Images @("base/runtime-min", "service/backend") -MaxAttempts 1 -DockerConfig ./auth '
+                   '-Images @("base/runtime-min", "service/backend") -RetryDelaySeconds 0 -DockerConfig ./auth '
                    '-CleanupCandidateDigestLockPaths $env:EXTRA_CANDIDATE -CleanupKeepTags candidate-retain ')
 
         def build(mode='', extra='-DigestLockOut $env:CANDIDATE_OUTPUT'):
-            return subprocess.run([powershell, '-NoProfile', '-Command', command + extra], cwd=repo, capture_output=True,
+            attempts = 2 if mode == 'retry-no-metadata' else 1
+            return subprocess.run([powershell, '-NoProfile', '-Command', f'{command} -MaxAttempts {attempts} {extra}'], cwd=repo, capture_output=True,
                                   env=os.environ | {'BUILD_MODE': mode, 'BUILD_LOG': str(log),
+                                                    'TMPDIR': str(build_temp), 'TMP': str(build_temp), 'TEMP': str(build_temp),
+                                                    'RETRY_MARKER': str(repo / 'retry-attempt'),
                                                     'CANDIDATE_OUTPUT': str(output),
                                                     'EXTRA_CANDIDATE': str(extra_candidate),
                                                     'SUPPLY_CHAIN_REGISTRY_CA_HOST_PATH': str(repo / 'ca.crt')})
@@ -754,10 +804,11 @@ function curl.exe {
         for extra in ('', '-DigestLockOut ./images/image-digests.lock', '-DigestLock ./absent.lock -DigestLockOut ./absent.lock'):
             result = build(extra=extra)
             assert result.returncode != 0 and not log.exists() and formal.read_bytes() == original, result
-        for mode in ('build-fail', 'cleanup-fail', 'race'):
+        for mode in ('build-fail', 'missing-metadata', 'bad-metadata', 'retry-no-metadata', 'cleanup-fail', 'race'):
             result = build(mode)
             assert result.returncode != 0 and formal.read_bytes() == original, result
             assert not list(repo.rglob('.candidate-*.lock')), result
+            assert not list(build_temp.glob('chaimir-build-*.json')), result
             if mode == 'race':
                 assert output.read_bytes() == b'concurrent-owner', result
                 output.unlink()
@@ -768,6 +819,7 @@ function curl.exe {
         expected = (f'base/runtime-min sha256:{"e" * 64}\nservice/backend sha256:{"f" * 64}\n'
                     f'service/frontend sha256:{"d" * 64}\n').encode('ascii')
         assert output.read_bytes() == expected and not list(repo.rglob('.candidate-*.lock')), result
+        assert not list(build_temp.glob('chaimir-build-*.json')), result
         assert f'RUNTIME_IMAGE=registry.example.test/base/runtime-min@sha256:{"e" * 64}' in log.read_text(encoding='ascii')
         calls = log.read_bytes()
         result = build()
