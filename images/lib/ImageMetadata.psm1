@@ -236,6 +236,47 @@ function Write-ChaimirProjectionDocument {
     [System.IO.File]::WriteAllText($Document.Path, $contents, $Document.Encoding)
 }
 
+function Read-ChaimirPlatformAttestations {
+    param([string]$Json, [string]$Registry, [string]$Source)
+    if ($Registry -cnotmatch '\A[^\s/:]+(?::[0-9]+)?\z') {
+        throw "$Source requires IMAGE_REGISTRY to be a registry host or host:port"
+    }
+    # Windows PowerShell returns the array intact; pwsh requires -NoEnumerate.
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $records = ConvertFrom-Json -InputObject $Json
+    } else {
+        $records = ConvertFrom-Json -InputObject $Json -NoEnumerate
+    }
+    if ($records -isnot [array]) {
+        throw "$Source must be a JSON array"
+    }
+    $index = @{}
+    $pattern = '\A' + [regex]::Escape($Registry) + '/(?<Image>[a-z0-9-]+/[a-z0-9-]+)@(?<Digest>sha256:[0-9a-f]{64})\z'
+    $fields = 'image_url', 'digest', 'cosign_verified', 'trivy_status'
+    foreach ($proof in $records) {
+        if ($proof -isnot [pscustomobject] -or $proof.image_url -isnot [string] -or $proof.image_url -cnotmatch $pattern) {
+            throw "$Source contains an invalid image reference for registry $Registry"
+        }
+        $logical = $Matches.Image
+        $digest = $Matches.Digest
+        if ($index.ContainsKey($logical)) {
+            throw "$Source contains duplicate proofs for $logical"
+        }
+        $names = @($proof.PSObject.Properties.Name)
+        if ($names.Count -ne $fields.Count -or ($names | Where-Object { $_ -cnotin $fields })) {
+            throw "$Source contains invalid proof fields for $logical"
+        }
+        $index[$logical] = [pscustomobject]@{
+            Digest = $digest
+            Passed = ($proof.digest -is [string] -and $proof.digest -ceq $digest -and
+                $proof.cosign_verified -is [bool] -and $proof.cosign_verified -and
+                $proof.trivy_status -is [string] -and $proof.trivy_status -ieq 'passed')
+            Proof = $proof
+        }
+    }
+    return $index
+}
+
 # Read-ChaimirEnvFile 严格读取项目 KEY=VALUE 配置,拒绝非法行、重复键和必填空值。
 function Read-ChaimirEnvFile {
     param(
@@ -651,4 +692,4 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock

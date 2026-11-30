@@ -183,7 +183,7 @@ function Update-ImageAttestations {
     $path = $Document.Path
     $lines = $Document.Lines
     $keyIndex = -1
-    $registry = ""
+    $registry = $null
     for ($index = 0; $index -lt $lines.Count; $index++) {
         if ($lines[$index] -match "^$([regex]::Escape($Key))=(.*)$") {
             if ($keyIndex -ge 0) {
@@ -192,68 +192,30 @@ function Update-ImageAttestations {
             $keyIndex = $index
             $jsonValue = $Matches[1]
         }
-        if ($lines[$index] -match "^$([regex]::Escape($RegistryKey))=(.+)$") {
+        if ($lines[$index] -match "^$([regex]::Escape($RegistryKey))=(.*)$") {
+            if ($null -ne $registry) {
+                throw "$Path 中 $RegistryKey 重复"
+            }
             $registry = $Matches[1].Trim().TrimEnd("/")
         }
     }
     if ($keyIndex -lt 0) {
         throw "$Path 缺少 $Key"
     }
-    if ([string]::IsNullOrWhiteSpace($registry) -or $registry.Contains("://") -or $registry.Contains("/")) {
-        throw "$Path 中 $RegistryKey 必须是 registry host 或 host:port"
-    }
-
+    $existing = Read-ChaimirPlatformAttestations -Json $jsonValue -Registry $registry -Source "$Path $Key"
     $byLogical = @{}
-    $parsedAttestations = ConvertFrom-Json -InputObject $jsonValue
-    # Windows PowerShell 5.1 的 JSON 数组包装对象必须先解包,否则 foreach 只会看到空 image_url。
-    if ($parsedAttestations.PSObject.Properties.Name -contains "value" -and $parsedAttestations.PSObject.Properties.Name -contains "Count") {
-        $parsedAttestations = @($parsedAttestations.value)
-    } else {
-        $parsedAttestations = @($parsedAttestations)
-    }
-    foreach ($item in $parsedAttestations) {
-        $imageURL = [string]$item.image_url
-        $canonicalPrefix = "^$([regex]::Escape($registry))/"
-        if ($imageURL -notmatch "$canonicalPrefix([^/]+/[^/@]+)@(sha256:[0-9a-f]{64})$") {
-            throw "$Path 中 $Key 必须使用 canonical registry $registry"
-        }
-        $prefix = "$registry/"
-        $logical = $Matches[1]
-        $digest = $Matches[2]
-        if ($byLogical.ContainsKey($logical)) {
-            throw "$Path 中 $Key 重复登记 $logical"
-        }
-        # 未选镜像的既有证明必须保留，但只能保留仍在权威锁中且 digest 未漂移的通过项。
-        # 本轮已验证片段优先覆盖同一逻辑镜像，避免旧证明遮蔽新 digest。
-        if (-not $Digests.ContainsKey($logical) -or $Digests[$logical] -ne $digest) {
+    foreach ($logical in $existing.Keys) {
+        $item = $existing[$logical]
+        if ($VerifiedDigests.ContainsKey($logical) -or $Digests[$logical] -cne $item.Digest) {
             continue
         }
-        if ($VerifiedDigests.ContainsKey($logical)) {
-            $digest = $VerifiedDigests[$logical]
-            $byLogical[$logical] = [pscustomobject][ordered]@{
-                image_url       = "$prefix$logical@$digest"
-                digest          = $digest
-                cosign_verified = $true
-                trivy_status    = "passed"
-            }
-            continue
-        } elseif (-not [bool]$item.cosign_verified -or -not [string]::Equals(([string]$item.trivy_status), "passed", [System.StringComparison]::OrdinalIgnoreCase)) {
-            continue
+        if (-not $item.Passed) {
+            throw "$Path $Key cannot retain an unverified proof for $logical"
         }
-        # Runtime config accepts only the four attestation contract fields;
-        # evidence paths remain in the evidence directory, never in env JSON.
-        $byLogical[$logical] = [pscustomobject][ordered]@{
-            image_url       = "$prefix$logical@$digest"
-            digest          = $digest
-            cosign_verified = $true
-            trivy_status    = "passed"
-        }
+        $byLogical[$logical] = $item.Proof
     }
 
     foreach ($logical in $VerifiedDigests.Keys) {
-        if ($byLogical.ContainsKey($logical)) {
-            continue
-        }
         $digest = $VerifiedDigests[$logical]
         $byLogical[$logical] = [pscustomobject][ordered]@{
             image_url       = "$registry/$logical@$digest"

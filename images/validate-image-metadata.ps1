@@ -473,52 +473,39 @@ if (-not $SkipPlatformAttestations) {
     $registryLine = Get-Content -LiteralPath $DeployConfigPath | Where-Object { $_ -match "^IMAGE_REGISTRY=" }
     if (@($attestationLine).Count -ne 1) {
         $errors.Add("$DeployConfigPath 必须且只能声明一次 PLATFORM_IMAGE_ATTESTATIONS_JSON")
-    } else {
-        if (@($registryLine).Count -ne 1) {
-            $errors.Add("$DeployConfigPath 必须且只能声明一次 IMAGE_REGISTRY")
-            $attestationRegistry = ""
-        } else {
-            $registryText = [string]$registryLine
-            $attestationRegistry = $registryText.Substring($registryText.IndexOf("=") + 1).Trim().TrimEnd("/")
-            if ($attestationRegistry -notmatch "^[^/:]+(?::[0-9]+)?$") {
-                $errors.Add("$DeployConfigPath 中 IMAGE_REGISTRY 必须是 registry host 或 host:port")
-            }
+    }
+    if (@($registryLine).Count -ne 1) {
+        $errors.Add("$DeployConfigPath 必须且只能声明一次 IMAGE_REGISTRY")
+    }
+    if (@($attestationLine).Count -eq 1 -and @($registryLine).Count -eq 1) {
+        $attestationRegistry = ($registryLine -split '=', 2)[1].Trim().TrimEnd('/')
+        $attestationJSON = ($attestationLine -split '=', 2)[1]
+        $attestations = $null
+        try {
+            $attestations = Read-ChaimirPlatformAttestations -Json $attestationJSON -Registry $attestationRegistry -Source "$DeployConfigPath PLATFORM_IMAGE_ATTESTATIONS_JSON"
+        } catch {
+            $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON: $($_.Exception.Message)")
         }
-        $attestationJSON = $attestationLine.Substring($attestationLine.IndexOf("=") + 1)
-        $seenAttestations = @{}
-        $parsedAttestations = ConvertFrom-Json -InputObject $attestationJSON
-        foreach ($item in $parsedAttestations) {
-            $imageURL = [string]$item.image_url
-            $canonicalPrefix = if ([string]::IsNullOrWhiteSpace($attestationRegistry)) { "^$" } else { "^$([regex]::Escape($attestationRegistry))/" }
-            if ($imageURL -notmatch "$canonicalPrefix([^/]+/[^/@]+)@(sha256:[0-9a-f]{64})$") {
-                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 包含非法镜像引用")
-                continue
-            }
-            $logical = $Matches[1]
-            $digest = $Matches[2]
-            if ($seenAttestations.ContainsKey($logical)) {
-                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 重复登记: $logical")
-                continue
-            }
-            $seenAttestations[$logical] = $true
-            if (-not $lock.ContainsKey($logical) -or $lock[$logical] -cne $digest -or [string]$item.digest -cne $digest) {
-                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 与引用或正式 digest lock 不一致: $logical")
-            }
-            if (-not $catalog.ContainsKey($logical) -or -not $catalog[$logical].Deployable) {
-                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 包含未登记或已阻断镜像: $logical")
-            }
-            if (-not ([bool]$item.cosign_verified) -or -not [string]::Equals(([string]$item.trivy_status), "passed", [System.StringComparison]::OrdinalIgnoreCase)) {
-                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 包含未通过门禁的条目: $logical")
-            }
-        }
-
-        # 源码检查允许尚无正式锁的镜像，但不能为它登记环境准入证明。
-        foreach ($deployableImage in $deployableImages) {
-            if (-not $seenAttestations.ContainsKey($deployableImage)) {
-                if ($AllowUnpromoted -and -not $lock.ContainsKey($deployableImage)) {
-                    continue
+        if ($null -ne $attestations) {
+            foreach ($logical in $attestations.Keys) {
+                $item = $attestations[$logical]
+                if (-not $lock.ContainsKey($logical) -or $lock[$logical] -cne $item.Digest) {
+                    $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 与正式 digest lock 不一致: $logical")
                 }
-                $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 缺少可部署镜像证明: $deployableImage")
+                if (-not $catalog.ContainsKey($logical) -or -not $catalog[$logical].Deployable) {
+                    $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 包含未登记或已阻断镜像: $logical")
+                }
+                if (-not $item.Passed) {
+                    $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 包含未通过门禁的条目: $logical")
+                }
+            }
+
+            # 源码检查允许尚无正式锁的镜像，但不能为它登记环境准入证明。
+            foreach ($deployableImage in $deployableImages) {
+                if (-not $attestations.ContainsKey($deployableImage) -and
+                    -not ($AllowUnpromoted -and -not $lock.ContainsKey($deployableImage))) {
+                    $errors.Add("PLATFORM_IMAGE_ATTESTATIONS_JSON 缺少可部署镜像证明: $deployableImage")
+                }
             }
         }
     }

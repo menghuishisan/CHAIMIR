@@ -270,6 +270,8 @@ def check_promotion_fragments():
         upstream.write_text('image: infra/upstream\ncategory: infra\nname: upstream\nsource:\n  type: upstream-pinned\n'
                             'supply_chain:\n  deployable: true\n  pull_by_digest: true\nupstream:\n  registry: mirror.example.test\n'
                             '  image: testing/image\n  digest: sha256:' + 'd' * 64 + '\n', encoding='ascii')
+        for verified in (one, two, fragments / 'snapshot.lock'):
+            verified.unlink()
         before = {file: file.read_bytes() for file in (lock, base, config)}
         (fragments / 'upstream.lock').write_text('infra/upstream sha256:' + 'e' * 64 + '\n', encoding='ascii')
         result = promote()
@@ -277,6 +279,20 @@ def check_promotion_fragments():
         assert all(file.read_bytes() == contents for file, contents in before.items()), result
         upstream_digest = 'sha256:' + 'd' * 64
         (fragments / 'upstream.lock').write_text(f'infra/upstream {upstream_digest}\n', encoding='ascii')
+        config_text = config_bytes.decode('utf-8-sig').replace('\r\n', '\n')
+        records = json.loads(env[key])
+        backend_proof = next(item for item in records if '/service/backend@' in item['image_url'])
+        for field, invalid in (('cosign_verified', 'false'), ('digest', 'sha256:' + 'e' * 64)):
+            original_value = backend_proof[field]
+            backend_proof[field] = invalid
+            write_config(config_text.replace(env[key], json.dumps(records)))
+            rejected = {file: file.read_bytes() for file in (lock, base, config)}
+            result = promote()
+            assert result.returncode != 0 and b'service/backend' in result.stderr, (field, result)
+            assert all(file.read_bytes() == contents for file, contents in rejected.items()), result
+            backend_proof[field] = original_value
+        backend_proof['trivy_status'] = 'PASSED'
+        write_config(config_text.replace(env[key], json.dumps(records)))
         result = promote()
         assert result.returncode == 0 and f'infra/upstream {upstream_digest}'.encode() in lock.read_bytes(), result
         projection = next(entry for entry in yaml.safe_load(base.read_bytes())['images'] if entry['name'] == 'chaimir/infra/upstream')
@@ -285,7 +301,7 @@ def check_promotion_fragments():
                       if line.startswith('PLATFORM_IMAGE_ATTESTATIONS_JSON='))
         proof = {'image_url': f'registry.example.test/infra/upstream@{upstream_digest}', 'digest': upstream_digest,
                  'cosign_verified': True, 'trivy_status': 'passed'}
-        assert proof in json.loads(proofs), proofs
+        assert json.loads(proofs) == sorted([*records, proof], key=lambda item: item['image_url']), proofs
 
         # Isolate the upstream from the build manifests to exercise the strict source contract too.
         source_repo = repo / 'validate-upstream'
@@ -303,6 +319,10 @@ def check_promotion_fragments():
             ('', [], True, True), ('', [], False, False), ('', [proof], True, False),
             (upstream_digest, [], True, False), (upstream_digest, [proof], False, True),
             (upstream_digest, [proof | {'digest': 'sha256:' + 'e' * 64}], True, False),
+            (upstream_digest, [proof | {'cosign_verified': 'false'}], True, False),
+            (upstream_digest, [proof | {'cosign_verified': 1}], True, False),
+            (upstream_digest, [proof | {'trivy_status': 'failed'}], True, False),
+            (upstream_digest, [proof, proof], True, False),
         ):
             source_lock.write_text(f'infra/upstream {locked}\n' if locked else '', encoding='ascii')
             source_config.write_text('IMAGE_REGISTRY=registry.example.test\n'
