@@ -21,7 +21,6 @@ import {
 import {
   ExperimentCollabMode,
   ExperimentReportStatus,
-  PAGINATION_MAX_SIZE,
   type Class,
   type ClassStudent,
   type Experiment,
@@ -528,7 +527,7 @@ function GroupsSection({ experiment }: { experiment: Experiment }) {
   const members = useAsyncResource(
     () =>
       experiment.course_id
-        ? collectAllPages((params) => api.teaching.listMembers(experiment.course_id as string, params), PAGINATION_MAX_SIZE)
+        ? collectAllPages((params) => api.teaching.listMembers(experiment.course_id as string, params))
         : Promise.resolve([]),
     [experiment.course_id],
     () => false,
@@ -845,7 +844,7 @@ function AddMemberModal({ group, roles, onClose, onSaved }: AddMemberModalProps)
   const classes = useAsyncResource(() => api.identity.listClasses(), [], (value) => value.length === 0)
 
   /**
-   * 班内学生一次取齐(PAGINATION_MAX_SIZE)。
+   * 班内学生跨页取齐。
    * 不给下拉配翻页控件:那等于让教师先翻页才能选到人,而下拉本身就该是可滚动的完整名单;
    * 浮层里也不出现分页 —— 需要分页说明它其实是一页(规范 §6.5.5 A)。
    */
@@ -853,7 +852,7 @@ function AddMemberModal({ group, roles, onClose, onSaved }: AddMemberModalProps)
     () =>
       classId === ''
         ? Promise.resolve([] as ClassStudent[])
-        : collectAllPages((params) => api.identity.listClassStudents(classId, params), PAGINATION_MAX_SIZE),
+        : collectAllPages((params) => api.identity.listClassStudents(classId, params)),
     [classId],
     (value) => value.length === 0,
   )

@@ -5,7 +5,6 @@ import {
   CheatType,
   ContestMode,
   ContestStatus,
-  PAGINATION_MAX_SIZE,
   type CheatRecord,
   type CheatSuspect,
   type Contest,
@@ -441,7 +440,7 @@ function CheatRecordModal({ contest, sourceRef, onClose, onSaved }: CheatRecordM
   const [submitting, setSubmitting] = useState(false)
 
   const ladder = useAsyncResource(
-    () => collectAllPages((params) => api.contest.getLadder(contest.id, params), PAGINATION_MAX_SIZE),
+    () => collectAllPages((params) => api.contest.getLadder(contest.id, params)),
     [contest.id],
     (value) => value.length === 0
   )

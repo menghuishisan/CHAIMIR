@@ -2,7 +2,6 @@
 
 import { useMemo } from 'react'
 import {
-  PAGINATION_MAX_SIZE,
   type AuditLogEntry,
   type Tenant,
 } from '@chaimir/api-client'
@@ -45,7 +44,7 @@ const TARGET_OPTIONS: readonly AuditTargetOption[] = TARGET_TYPES.map((value) =>
 /** PlatformAuditPage 全平台审计:按动作、对象、时间筛选,每条标出所属学校 */
 export default function PlatformAuditPage() {
   const tenants = useAsyncResource<Tenant[]>(
-    () => collectAllPages((params) => api.identity.getTenants(params), PAGINATION_MAX_SIZE),
+    () => collectAllPages((params) => api.identity.getTenants(params)),
     [],
     () => false
   )

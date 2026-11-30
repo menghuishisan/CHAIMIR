@@ -13,7 +13,6 @@ import { ArrowLeft, ArrowRight, CircleCheck, Copy, LayoutTemplate, Send } from '
 import {
   ExperimentCollabMode,
   ExperimentStatus,
-  PAGINATION_MAX_SIZE,
   type Course,
   type Experiment,
   type ValidationResult,
@@ -142,7 +141,7 @@ function WizardLoader({ experimentId }: { experimentId: string }) {
     async () => {
       const experiment = await api.experiment.getExperiment(experimentId)
       const courses = experiment.status === ExperimentStatus.DRAFT
-        ? await collectAllPages((params) => api.teaching.getCourses({ role: 'teacher', ...params }), PAGINATION_MAX_SIZE)
+        ? await collectAllPages((params) => api.teaching.getCourses({ role: 'teacher', ...params }))
         : []
       return { experiment, courses }
     },

@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { FlaskConical, Play, Users } from 'lucide-react'
-import { ExperimentCollabMode, PAGINATION_MAX_SIZE, type StudentExperiment } from '@chaimir/api-client'
+import { ExperimentCollabMode, type StudentExperiment } from '@chaimir/api-client'
 import {
   Badge,
   Button,
@@ -52,7 +52,7 @@ export default function StudentExperimentsPage() {
     { urlPageKey: 'page' },
   )
   const courses = useAsyncResource(
-    () => collectAllPages((params) => api.teaching.getCourses({ role: 'student', ...params }), PAGINATION_MAX_SIZE),
+    () => collectAllPages((params) => api.teaching.getCourses({ role: 'student', ...params })),
     [],
     () => false,
   )

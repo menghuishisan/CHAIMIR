@@ -3,7 +3,7 @@
 import { useMemo } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { Swords, Users } from 'lucide-react'
-import { ContestStatus, PAGINATION_MAX_SIZE, TeamMode, type Contest } from '@chaimir/api-client'
+import { ContestStatus, TeamMode, type Contest } from '@chaimir/api-client'
 import {
   Badge,
   Button,
@@ -54,7 +54,6 @@ export default function StudentContestsPage() {
       const [contests, records] = await Promise.all([
         collectAllPages(
           (params) => api.contest.getStudentContests({ ...params, keyword: query.q || undefined }),
-          PAGINATION_MAX_SIZE,
         ),
         api.contest.getMyContestRecords(),
       ])

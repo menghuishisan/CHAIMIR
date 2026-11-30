@@ -4,7 +4,6 @@ import { useCallback, useState, type ReactNode } from 'react'
 import { ChevronLeft, CircleCheck, CircleX, RefreshCw, Scale } from 'lucide-react'
 import {
   GradeAppealStatus,
-  PAGINATION_MAX_SIZE,
   type GradeAppeal,
   type Semester,
 } from '@chaimir/api-client'
@@ -274,7 +273,7 @@ function AppealDetailPane({
   // 当前课程成绩经 M6 读取，教师不读取学生的跨课程学业记录。
   const currentGrade = useAsyncResource(
     () =>
-      collectAllPages((params) => api.teaching.listGrades(appeal.course_id, params), PAGINATION_MAX_SIZE).then(
+      collectAllPages((params) => api.teaching.listGrades(appeal.course_id, params)).then(
         (list) => list.find((grade) => grade.student_id === appeal.student_id) ?? null,
       ),
     [appeal.course_id, appeal.student_id],

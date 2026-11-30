@@ -10,7 +10,6 @@ import {
   ContestStatus,
   ExperimentInstanceStatus,
   JUDGE_TASK_STATE,
-  PAGINATION_MAX_SIZE,
   type BattleMatch,
   type Contest,
   type Experiment,
@@ -203,7 +202,7 @@ function MonitoringBoard({ experimentsEnabled, contestsEnabled }: MonitoringBoar
       contestsEnabled
         ? Promise.all(
             [ContestStatus.RUNNING, ContestStatus.FROZEN].map((status) =>
-              collectAllPages((params) => api.contest.getContests({ status, ...params }), PAGINATION_MAX_SIZE),
+              collectAllPages((params) => api.contest.getContests({ status, ...params })),
             ),
           ).then((lists) => lists.flat().filter((contest) => contest.mode === ContestMode.BATTLE))
         : Promise.resolve([]),
@@ -362,7 +361,7 @@ function useInstanceLabels(enabled: boolean): InstanceLabels {
   const experiments = useAsyncResource<Experiment[]>(
     () =>
       enabled
-        ? collectAllPages((params) => api.experiment.getExperiments(params), PAGINATION_MAX_SIZE)
+        ? collectAllPages((params) => api.experiment.getExperiments(params))
         : Promise.resolve([]),
     [enabled],
     () => false,

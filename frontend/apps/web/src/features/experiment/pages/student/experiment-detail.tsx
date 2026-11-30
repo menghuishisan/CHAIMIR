@@ -4,7 +4,6 @@ import { Boxes, FlaskConical, Play, Radar, Users } from 'lucide-react'
 import {
   ExperimentCollabMode,
   JUDGE_SANDBOX_MODE,
-  PAGINATION_MAX_SIZE,
   type StudentCheckpointConfig,
   type StudentExperiment,
   type StudentStageConfig,
@@ -66,7 +65,7 @@ function ExperimentDetailContent({ experiment }: { experiment: StudentExperiment
   const [actionError, setActionError] = useState<string>()
 
   const courses = useAsyncResource(
-    () => collectAllPages((params) => api.teaching.getCourses({ role: 'student', ...params }), PAGINATION_MAX_SIZE),
+    () => collectAllPages((params) => api.teaching.getCourses({ role: 'student', ...params })),
     [],
     () => false,
   )

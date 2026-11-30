@@ -7,7 +7,7 @@
 import { useCallback, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { CircleCheck, ClipboardCheck, Eye, LayoutTemplate, MoreVertical, Pencil, Plus, Undo2 } from 'lucide-react'
-import { ExperimentStatus, PAGINATION_MAX_SIZE, type Experiment, type ValidationResult } from '@chaimir/api-client'
+import { ExperimentStatus, type Experiment, type ValidationResult } from '@chaimir/api-client'
 import {
   Button,
   buttonVariants,
@@ -82,7 +82,7 @@ export default function TeacherExperimentsPage() {
     { urlPageKey: 'page' },
   )
   // 所属课程名:用教师自己的课程列表解析(一页取完)
-  const courses = useAsyncResource(() => collectAllPages((params) => api.teaching.getCourses({ role: 'teacher', ...params }), PAGINATION_MAX_SIZE), [], () => false)
+  const courses = useAsyncResource(() => collectAllPages((params) => api.teaching.getCourses({ role: 'teacher', ...params })), [], () => false)
   const courseName = useMemo(() => new Map((courses.data ?? []).map((course) => [course.id, course.name])), [courses.data])
 
   /** validateExperiment 发布前校验:把问题列清楚,而不是让发布直接失败。 */

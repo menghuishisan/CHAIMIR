@@ -4,7 +4,6 @@
 
 import { useEffect, useRef, useState } from 'react'
 import {
-  PAGINATION_MAX_SIZE,
   type ImportPreviewResponse,
   type ImportPreviewSummary,
 } from '@chaimir/api-client'
@@ -26,8 +25,7 @@ export function ImportPreviewRecovery({ target, disabled, onRestore }: ImportPre
   const previews = useAsyncResource<ImportPreviewSummary[]>(
     () =>
       collectAllPages(
-        (params) => api.identity.listImportPreviews({ ...params, type: target }),
-        PAGINATION_MAX_SIZE
+        (params) => api.identity.listImportPreviews({ ...params, type: target })
       ),
     [target],
     (list) => list.length === 0

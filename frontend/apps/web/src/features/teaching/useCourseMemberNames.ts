@@ -5,7 +5,7 @@
 // 解析不到(已退课)的显示「已退课学生」,不显示编号;读取中由调用方显示占位,失败时显示「姓名暂时读不到」。
 
 import { useCallback, useMemo } from 'react'
-import { PAGINATION_MAX_SIZE, type CourseMember } from '@chaimir/api-client'
+import { type CourseMember } from '@chaimir/api-client'
 import { api } from '../../app/api'
 import { useAsyncResource } from '../../hooks'
 import { collectAllPages } from '../../utils/allPages'
@@ -28,7 +28,7 @@ export function useCourseMemberNames(courseIds: readonly (string | undefined)[])
         ? Promise.all(
             key
               .split(',')
-              .map((courseId) => collectAllPages((params) => api.teaching.listMembers(courseId, params), PAGINATION_MAX_SIZE)),
+              .map((courseId) => collectAllPages((params) => api.teaching.listMembers(courseId, params))),
           ).then((lists) => lists.flat())
         : Promise.resolve([]),
     [key],

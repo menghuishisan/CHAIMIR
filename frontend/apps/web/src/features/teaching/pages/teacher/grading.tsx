@@ -14,7 +14,6 @@ import { useSearchParams } from 'react-router'
 import { CheckCheck, ChevronLeft, ClipboardCheck, RefreshCw, RotateCcw } from 'lucide-react'
 import {
   BOOL_FILTER,
-  PAGINATION_MAX_SIZE,
   SubmissionStatus,
   TENANT_MODULE,
   type AssignmentDetail,
@@ -134,7 +133,7 @@ function viewFilter(view: string): { status?: SubmissionStatus; is_late?: typeof
 
 /**
  * SubmissionsQueue 是批改的审阅队列:左队列 + 右详情与评分表单。
- * 两个下拉都一次取齐(PAGINATION_MAX_SIZE):下拉本身就该是可滚动的完整清单。
+ * 两个下拉都读取完整集合:下拉本身就该是可滚动的完整清单。
  * 作业详情(题面与所属课程)在队列层读一次,不随切换提交重复读取。
  */
 function SubmissionsQueue() {
@@ -156,14 +155,14 @@ function SubmissionsQueue() {
   const names = useCourseMemberNames([courseId])
 
   const courses = useAsyncResource(
-    () => collectAllPages((params) => api.teaching.getCourses({ role: 'teacher', ...params }), PAGINATION_MAX_SIZE),
+    () => collectAllPages((params) => api.teaching.getCourses({ role: 'teacher', ...params })),
     [],
     () => false
   )
   const assignments = useAsyncResource(
     () =>
       courseId
-        ? collectAllPages((params) => api.teaching.listCourseAssignments(courseId, params), PAGINATION_MAX_SIZE)
+        ? collectAllPages((params) => api.teaching.listCourseAssignments(courseId, params))
         : Promise.resolve(null),
     [courseId],
     () => false

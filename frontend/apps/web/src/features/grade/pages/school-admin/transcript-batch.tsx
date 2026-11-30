@@ -11,7 +11,6 @@ import { Download, FileText, GraduationCap, Users } from 'lucide-react'
 import {
   AccountStatus,
   BaseIdentity,
-  PAGINATION_MAX_SIZE,
   TranscriptScope,
   type Account,
   type Class,
@@ -76,7 +75,6 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
         ? collectAllPages(
             (params) =>
               api.identity.getAccounts({ role: BaseIdentity.STUDENT, class_id: classId, status: AccountStatus.ACTIVE, ...params }),
-            PAGINATION_MAX_SIZE,
           ).then((list) => ({ list }))
         : Promise.resolve({ list: [] as Account[] }),
     [classId],

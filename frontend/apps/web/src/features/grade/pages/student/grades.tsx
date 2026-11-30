@@ -4,7 +4,6 @@ import { useCallback, useMemo, useState } from 'react'
 import { Download, GraduationCap, MessageSquareWarning } from 'lucide-react'
 import {
   PAGINATION_DEFAULT_SIZE,
-  PAGINATION_MAX_SIZE,
   TranscriptScope,
   GradeAppealStatus,
   type CourseGrade,
@@ -91,13 +90,13 @@ export default function StudentGradesPage() {
   )
   // 课程名与等级映射:读不到时课程列显示通用名、等级与绩点列显示「—」,不影响分数
   const courses = useAsyncResource(
-    () => collectAllPages((params) => api.teaching.getCourses({ role: 'student', ...params }), PAGINATION_MAX_SIZE),
+    () => collectAllPages((params) => api.teaching.getCourses({ role: 'student', ...params })),
     [],
     () => false,
   )
   const levels = useAsyncResource(() => api.grade.listLevelConfigs(), [], () => false)
   // 本人申诉:按课程取最近一条;读不到时成绩照常显示,只是不显示申诉状态
-  const appeals = useAsyncResource(() => collectAllPages((params) => api.grade.listAppeals(params), PAGINATION_MAX_SIZE), [], () => false)
+  const appeals = useAsyncResource(() => collectAllPages((params) => api.grade.listAppeals(params)), [], () => false)
   const latestAppeal = useMemo(() => latestAppealByCourse(appeals.data ?? []), [appeals.data])
   const courseName = useMemo(
     () => new Map((courses.data ?? []).map((course) => [course.id, course.name])),

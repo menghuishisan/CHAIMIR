@@ -8,7 +8,7 @@
 import { useCallback, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { UserMinus, UserPlus, Users } from 'lucide-react'
-import { PAGINATION_DEFAULT_SIZE, PAGINATION_MAX_SIZE, type Class, type CourseMember } from '@chaimir/api-client'
+import { PAGINATION_DEFAULT_SIZE, type Class, type CourseMember } from '@chaimir/api-client'
 import {
   Badge,
   Button,
@@ -64,7 +64,7 @@ export function CourseMembers({ courseId }: CourseMembersProps) {
   const [searchParams, setSearchParams] = useSearchParams()
   const page = readPage(searchParams, 'page')
   const members = useAsyncResource<CourseMember[]>(
-    () => collectAllPages((params) => api.teaching.listMembers(courseId, params), PAGINATION_MAX_SIZE),
+    () => collectAllPages((params) => api.teaching.listMembers(courseId, params)),
     [courseId],
   )
   const keyword = query.q.trim().toLowerCase()

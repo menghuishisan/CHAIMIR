@@ -2,7 +2,7 @@
 
 import { useCallback, useMemo, useState } from 'react'
 import { Send } from 'lucide-react'
-import { GradeReviewStatus, PAGINATION_MAX_SIZE, TENANT_MODULE, type Course, type GradeReview, type Semester } from '@chaimir/api-client'
+import { GradeReviewStatus, TENANT_MODULE, type Course, type GradeReview, type Semester } from '@chaimir/api-client'
 import {
   Button,
   Callout,
@@ -52,13 +52,13 @@ export default function TeacherGradesPage() {
 function ReportWorkspace() {
   const [query, setQuery] = useUrlState(GRADES_QUERY)
   const courses = useAsyncResource(
-    () => collectAllPages((params) => api.teaching.getCourses({ role: 'teacher', ...params }), PAGINATION_MAX_SIZE),
+    () => collectAllPages((params) => api.teaching.getCourses({ role: 'teacher', ...params })),
     [],
     () => false,
   )
   const semesters = useAsyncResource(() => api.grade.listSemesters(), [], () => false)
   const reviews = useAsyncResource(
-    () => collectAllPages((params) => api.grade.listOwnReviews(params), PAGINATION_MAX_SIZE),
+    () => collectAllPages((params) => api.grade.listOwnReviews(params)),
     [],
     () => false,
   )
@@ -266,7 +266,7 @@ function SelectedCourse({
  */
 function ReviewHistoryOnly() {
   const reviews = useAsyncResource(
-    () => collectAllPages((params) => api.grade.listOwnReviews(params), PAGINATION_MAX_SIZE),
+    () => collectAllPages((params) => api.grade.listOwnReviews(params)),
     [],
   )
   const semesters = useAsyncResource(() => api.grade.listSemesters(), [], () => false)

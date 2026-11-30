@@ -3,7 +3,7 @@
 import { useMemo, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router'
 import { Bug, Plus, Trophy } from 'lucide-react'
-import { ContestStatus, PAGINATION_MAX_SIZE, type Contest } from '@chaimir/api-client'
+import { ContestStatus, type Contest } from '@chaimir/api-client'
 import {
   Button,
   buttonVariants,
@@ -62,7 +62,6 @@ export default function TeacherContestsPage() {
     () =>
       collectAllPages(
         (params) => api.contest.getContests({ keyword: query.q || undefined, ...params }),
-        PAGINATION_MAX_SIZE,
       ),
     [query.q],
     () => false,
