@@ -827,12 +827,17 @@ check_native_process_budget()
 def check_overlay_image_lock(copy):
     overlay = copy / 'deploy/overlays/staging'
     verifier = root / 'deploy/scripts/verify-overlay-image-lock.ps1'
-    def verify(path, *, projection=False, lock=None, edit=None, catalog_root=root):
-        command = [powershell, '-NoProfile', '-File', str(verifier), '-RepoRoot', str(catalog_root), '-OverlayPath', str(path)]
+    for path in [Path('images/lib/ImageMetadata.psm1'), Path('images/image-digests.lock'),
+                 *(path.relative_to(root) for path in (root / 'images').glob('*/*/manifest.yaml'))]:
+        (copy / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / path, copy / path)
+    fixture_lock = copy / 'images/image-digests.lock'
+    formal = fixture_lock.read_text(encoding='utf-8')
+
+    def verify(path, *, projection=False, edit=None):
+        command = [powershell, '-NoProfile', '-File', str(verifier), '-RepoRoot', str(copy), '-OverlayPath', str(path)]
         if projection:
             command.append('-CheckProjection')
-        if lock is not None:
-            command.extend(('-DigestLockPath', str(lock)))
         rendered = subprocess.check_output(['kubectl', 'kustomize', str(path)])
         resources = [obj for obj in yaml.safe_load_all(rendered) if obj]
         if edit is not None:
@@ -892,11 +897,9 @@ def check_overlay_image_lock(copy):
         deployment['spec']['template']['spec']['ephemeralContainers'] = [
             {'name': 'unregistered', 'image': f'{registry}/infra/unregistered@sha256:' + '1' * 64}]
 
-    formal = (root / 'images/image-digests.lock').read_text(encoding='utf-8')
-    fixture_lock = copy / 'projection.lock'
     fixture_lock.write_text(formal + 'infra/unregistered sha256:' + '1' * 64 + '\n', encoding='ascii')
     for projection in (False, True):
-        result = verify(overlay, projection=projection, lock=fixture_lock, edit=add_unregistered)
+        result = verify(overlay, projection=projection, edit=add_unregistered)
         assert result.returncode != 0 and b'infra/unregistered' in result.stderr, result
 
     middle = copy / 'deploy/components/middleware/kustomization.yaml'
@@ -908,30 +911,25 @@ def check_overlay_image_lock(copy):
     clamav.pop('digest', None)
     middle.write_text(yaml.safe_dump(data), encoding='utf-8')
     fixture_lock.write_text(other, encoding='ascii')
-    result = verify(acceptance, projection=True, lock=fixture_lock)
+    result = verify(acceptance, projection=True)
     assert result.returncode == 0, result
-    result = verify(acceptance, lock=fixture_lock)
+    result = verify(acceptance)
     assert result.returncode != 0 and b'infra/clamav' in result.stderr, result
     digest = 'sha256:' + '1' * 64
     fixture_lock.write_text(other + f'infra/clamav {digest}\n', encoding='ascii')
-    result = verify(acceptance, projection=True, lock=fixture_lock)
+    result = verify(acceptance, projection=True)
     assert result.returncode != 0 and b'infra/clamav' in result.stderr, result
     clamav['digest'] = 'sha256:' + '2' * 64
     middle.write_text(yaml.safe_dump(data), encoding='utf-8')
-    result = verify(acceptance, projection=True, lock=fixture_lock)
+    result = verify(acceptance, projection=True)
     assert result.returncode != 0 and b'infra/clamav' in result.stderr, result
     clamav['digest'] = digest
     middle.write_text(yaml.safe_dump(data), encoding='utf-8')
-    result = verify(acceptance, projection=True, lock=fixture_lock)
+    result = verify(acceptance, projection=True)
     assert result.returncode == 0, result
     middle.write_text(original, encoding='utf-8')
 
-    fixture = copy / 'fixed-upstream-catalog'
-    for path in [Path('images/lib/ImageMetadata.psm1'), Path('deploy/config/chaimir.env'),
-                 *(path.relative_to(root) for path in (root / 'images').glob('*/*/manifest.yaml'))]:
-        (fixture / path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(root / path, fixture / path)
-    upstream = fixture / 'images/infra/upstream/manifest.yaml'
+    upstream = copy / 'images/infra/upstream/manifest.yaml'
     upstream.parent.mkdir()
     upstream.write_text('image: infra/upstream\nsource:\n  type: upstream-pinned\n'
                         'supply_chain:\n  deployable: true\nupstream:\n  registry: mirror.example.test\n'
@@ -950,10 +948,14 @@ def check_overlay_image_lock(copy):
     ):
         fixture_lock.write_text(formal + (f'infra/upstream {locked}\n' if locked else ''), encoding='ascii')
         for projection, expected in ((False, expected_release), (True, expected_projection)):
-            result = verify(overlay, projection=projection, lock=fixture_lock, edit=add_upstream, catalog_root=fixture)
+            result = verify(overlay, projection=projection, edit=add_upstream)
             assert (result.returncode == 0) == expected, result
             if not expected:
                 assert b'infra/upstream' in result.stderr, result
+    fixture_lock.unlink()
+    for projection in (False, True):
+        result = verify(overlay, projection=projection)
+        assert result.returncode != 0 and b'image-digests.lock' in result.stderr, result
     print('PASS structured overlay image checks reject drift and distinguish projection from release')
 
 names = ('acceptance', 'staging', 'prod-saas', 'prod-school')

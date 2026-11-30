@@ -1,18 +1,15 @@
 # 读取本次发布或晋升已解码的资源（每行一个 JSON 对象），校验容器镜像。
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$RepoRoot = "",
     [Parameter(Mandatory = $true)]
     [string]$OverlayPath,
-    [string]$DigestLockPath = "",
     [switch]$CheckProjection
 )
 
 $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-}
-if ([string]::IsNullOrWhiteSpace($DigestLockPath)) {
-    $DigestLockPath = Join-Path $RepoRoot "images\image-digests.lock"
 }
 $resolvedOverlayPath = (Resolve-Path -LiteralPath $OverlayPath).Path
 $overlayKustomization = Join-Path $resolvedOverlayPath "kustomization.yaml"
@@ -24,7 +21,7 @@ if (Get-Content -LiteralPath $overlayKustomization | Where-Object { $_ -match "^
 }
 
 Import-Module (Join-Path $RepoRoot "images\lib\ImageMetadata.psm1") -Force
-$digests = Read-ChaimirDigestLock -Path $DigestLockPath -Required
+$digests = Read-ChaimirDigestLock -Path (Join-Path $RepoRoot "images\image-digests.lock") -Required
 
 $config = Read-ChaimirEnvFile -Path (Join-Path $RepoRoot "deploy\config\chaimir.env") -RequiredKeys @(
     "SUPPLY_CHAIN_REGISTRY", "SUPPLY_CHAIN_REGISTRY_ENDPOINT", "SUPPLY_CHAIN_HARBOR_EXTERNAL_URL", "IMAGE_REGISTRY"

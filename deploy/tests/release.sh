@@ -3,7 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp"/*; rmdir -- "$tmp"' EXIT
+tmp=$(cd -- "$tmp" && pwd -P)
+mkdir "$tmp/repo"
+repo=$(cd -- "$tmp/repo" && pwd -P)
+[[ "$repo" == "$tmp/repo" ]]
+trap 'rm -r -- "$repo"; rm -f -- "$tmp"/*; rmdir -- "$tmp"' EXIT
 export KUBECONFIG="$tmp/empty-config" trace="$tmp/trace" fixture_dir="$tmp"
 export expected_tls_namespace=chaimir-system expected_tls_secret=chaimir-tls tls_cert=cert
 printf 'apiVersion: v1\nkind: Config\n' > "$KUBECONFIG"
@@ -21,15 +25,18 @@ assert value['keys'] == ['', 'probe'] and value['type'] == 'Opaque'
 assert 'SECRET_MARKER' not in result.stdout
 print('PASS real kubectl offline metadata/key projection')
 PY
-cp images/image-digests.lock "$tmp/image-lock"
+git ls-files -z -- deploy/scripts 'deploy/overlays/*/kustomization.yaml' deploy/config/chaimir.env \
+  images/lib/ImageMetadata.psm1 'images/*/*/manifest.yaml' images/image-digests.lock |
+  tar -cf - --null -T - | tar -xf - -C "$repo"
+lock="$repo/images/image-digests.lock"
 for middleware in clamav nats postgres redis rustfs; do
-  if ! grep -q "^infra/$middleware " "$tmp/image-lock"; then
-    printf 'infra/%s sha256:%064d\n' "$middleware" 1 >> "$tmp/image-lock"
+  if ! grep -q "^infra/$middleware " "$lock"; then
+    printf 'infra/%s sha256:%064d\n' "$middleware" 1 >> "$lock"
   fi
 done
 for env in acceptance staging prod-saas prod-school; do
   kubectl kustomize "deploy/overlays/$env" | python -c 'import json,sys,yaml; [print(json.dumps(x)) for x in yaml.safe_load_all(sys.stdin.buffer) if x]' |
-    jq -c --rawfile lock "$tmp/image-lock" '
+    jq -c --rawfile lock "$lock" '
       ($lock | split("\n") | map(capture("^(?<key>infra/[^ ]+) (?<value>sha256:[0-9a-f]{64})$")) | from_entries) as $digests
       | walk(if type == "object" and (.image? | type == "string") then
           .image |= (if test("/infra/[^/]+:placeholder$") then
@@ -38,12 +45,6 @@ for env in acceptance staging prod-saas prod-school; do
           else . end)
         else . end)' > "$tmp/$env"
 done
-export fixture_image_lock="$tmp/image-lock"
-if command -v cygpath >/dev/null; then fixture_image_lock=$(cygpath -am "$fixture_image_lock"); fi
-real_powershell=$(command -v pwsh || command -v powershell)
-export real_powershell
-pwsh() { "$real_powershell" "$@" -DigestLockPath "$fixture_image_lock"; }
-export -f pwsh
 MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -nodes -days 3 -subj /CN=release-test \
   -addext 'subjectAltName=DNS:www.chaimir.io,DNS:tools.chaimir.io' -keyout "$tmp/key" -out "$tmp/cert" 2>/dev/null
 MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -key "$tmp/key" -days 3 -subj /CN=release-test \
@@ -247,7 +248,7 @@ scenario() {
   rm -f -- "$fixture_dir"/policy-reads-*
   rm -f -- "$fixture_dir/conflict"
   rm -f -- "$fixture_dir/cross-change" "$fixture_dir/late-query"
-  bash deploy/scripts/release.sh "deploy/overlays/$overlay" "$@" > "$tmp/output" 2>&1 || result=error
+  (cd -- "$repo" && bash deploy/scripts/release.sh "deploy/overlays/$overlay" "$@") > "$tmp/output" 2>&1 || result=error
   if [[ $result != "$expected" ]]; then cat "$tmp/output" >&2; exit 1; fi
   if grep -q SECRET_MARKER "$tmp/output"; then cat "$tmp/output" >&2; exit 1; fi
   echo "PASS $overlay ${*:-refresh} (expected $expected${FAIL:+ at $FAIL})"
