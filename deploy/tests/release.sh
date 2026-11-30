@@ -38,8 +38,8 @@ kubectl() {
   if [[ $1 == kustomize ]]; then cat "$fixture_dir/${2##*/}"; return; fi
   [[ $1 == --context && $2 == test-release ]] || { echo 'wrong context' >&2; return 1; }
   shift 2
-  if [[ $1 == --request-timeout=* ]]; then shift; fi
-  local namespace=''
+  local namespace='' request_timeout=''
+  if [[ $1 == --request-timeout=* ]]; then request_timeout=${1#*=}; shift; fi
   if [[ $1 == -n ]]; then namespace=$2; shift 2; fi
   case "$1 $2" in
     'create --dry-run=client') cat ;;
@@ -136,21 +136,44 @@ kubectl() {
       if [[ $FAIL == secret-old-multiround ]]; then
         [[ $(cat "$fixture_dir/reads-chaimir-system-chaimir-secret") -ge 3 && $(grep -c '^sync:' "$trace") == 2 ]] || return 1
       fi
-      local name cmd
+      [[ ${*: -2} == '-o json' && $request_timeout == 30s ]] || return 1
+      local name cmd uid
       cat > "$fixture_dir/job"
       name=$(jq -ej 'select(.kind == "Job" and .metadata.name == null and .metadata.namespace == "chaimir-system") | .metadata.generateName' "$fixture_dir/job") || return 1
       cmd=$(jq -ej '.spec.template.spec.containers[0].args | select(length == 1) | first' "$fixture_dir/job") || return 1
-      jq -ej '.spec.activeDeadlineSeconds + 60' "$fixture_dir/job" > "$fixture_dir/timeout" || return 1
       printf '%s' "$cmd" > "$fixture_dir/cmd"
       printf 'create:%s\n' "$cmd" >> "$trace"
-      printf 'job.batch/%s%s' "$name" "$RANDOM" > "$fixture_dir/created"
-      cat "$fixture_dir/created"
+      name+=$RANDOM
+      uid="uid-$name"
+      jq -ce --arg name "$name" --arg uid "$uid" '
+        .metadata.name = $name | .metadata.uid = $uid
+      ' "$fixture_dir/job" > "$fixture_dir/created" || return 1
+      if [[ $FAIL == job-no-uid ]]; then jq -c 'del(.metadata.uid)' "$fixture_dir/created"; else cat "$fixture_dir/created"; fi
       ;;
-    'wait --for=condition=Complete')
-      [[ $namespace == chaimir-system ]] || return 1
-      [[ $3 == "$(cat "$fixture_dir/created")" && $4 == "--timeout=$(cat "$fixture_dir/timeout")s" ]] || return 1
-      printf 'wait:%s\n' "$(cat "$fixture_dir/cmd")" >> "$trace"
-      [[ $FAIL != "$(cat "$fixture_dir/cmd")" ]] ;;
+    'get job.batch/'*)
+      [[ $namespace == chaimir-system && $3 == -o && $4 == json && $request_timeout =~ ^([1-9]|10)s$ ]] || return 1
+      [[ $2 == "job.batch/$(jq -er '.metadata.name' "$fixture_dir/created" | tr -d '\r')" ]] || return 1
+      local cmd state=complete
+      cmd=$(cat "$fixture_dir/cmd")
+      if [[ $FAIL == job-pending && ! -f "$fixture_dir/reads-job" ]]; then
+        : > "$fixture_dir/reads-job"
+        state=pending
+      elif [[ $FAIL == "$cmd" ]]; then
+        state=failed
+      fi
+      printf 'wait:%s\n' "$cmd" >> "$trace"
+      [[ $FAIL != job-read-error ]] || { echo SECRET_MARKER >&2; return 1; }
+      jq -ce --arg state "$state" --arg failure "$FAIL" '
+        .status.conditions = (if $state == "pending" then
+          [{type:"Failed",status:"False"},{type:"SuccessCriteriaMet",status:"True"}]
+          elif $state == "failed" then [{type:"Failed",status:"True",message:"SECRET_MARKER"}]
+          else [{type:"Complete",status:"True"}] end)
+        | .status.failed = 1
+        | if $failure == "job-replaced" then .metadata.uid = "other-uid"
+          elif $failure == "job-deleting" then .metadata.deletionTimestamp = "2026-01-01T00:00:00Z"
+          elif $failure == "job-conflicting" then .status.conditions += [{type:"Failed",status:"True"}]
+          else . end
+      ' "$fixture_dir/created" ;;
     'get secret')
       if [[ ${*: -1} == go-template=* ]]; then
         local reads=0 first=''
@@ -187,7 +210,7 @@ kubectl() {
   esac
 }
 sleep() {
-  if [[ $FAIL == policy-recover ]]; then return; fi
+  if [[ $FAIL == policy-recover || $FAIL == job-pending ]]; then return; fi
   if [[ $FAIL == secret-same-recover || $FAIL == secret-old-multiround || $FAIL == secret-delayed-recover || $FAIL == secret-missing-recover ]]; then command sleep 2; return; fi
   echo 'test stopped polling' >&2; return 1
 }
@@ -222,6 +245,20 @@ for env in acceptance staging prod-saas prod-school; do
   [[ $(tail -1 "$trace") == rollout:Deployment ]]
   [[ $(head -3 "$trace" | paste -sd ' ' -) == 'policy:webhook policy:dryrun apply:ClusterImagePolicy' ]]
   [[ $(grep -c '^apply:.*ClusterImagePolicy' "$trace") == 1 ]]
+done
+scenario staging ok job-pending
+check_jobs "$init wait:migrate-and-seed"
+for failure in job-replaced job-deleting job-read-error job-no-uid job-conflicting; do
+  scenario acceptance error "$failure" --seed-acceptance
+  no_app
+  if [[ $failure == job-no-uid ]]; then check_jobs 'create:migrate-and-seed'; else check_jobs "$init"; fi
+  if grep -q '^tls:' "$trace"; then cat "$trace" >&2; exit 1; fi
+  case "$failure" in
+    job-replaced|job-deleting) grep -Fq '本次初始化 Job 已删除或身份失效' "$tmp/output" ;;
+    job-read-error) grep -Fq '无法读取本次初始化 Job' "$tmp/output" ;;
+    job-no-uid) grep -Fq '无法确认本次初始化 Job 身份或时限' "$tmp/output" ;;
+    job-conflicting) grep -Fq '本次初始化 Job 已失败' "$tmp/output" ;;
+  esac
 done
 for recovery in policy-recover policy-list; do
   scenario staging ok "$recovery"
@@ -329,6 +366,9 @@ for failure in migrate-and-seed tls wrong-secret-type wrong-san wrong-key expiri
   scenario acceptance error "$failure" --seed-acceptance
   no_app
   if [[ $failure == seed-acceptance ]]; then check_jobs "$init $seed"; else check_jobs "$init"; fi
+  if [[ $failure == migrate-and-seed || $failure == seed-acceptance ]]; then
+    grep -Fq '本次初始化 Job 已失败' "$tmp/output"
+  fi
 done
 scenario staging error '' --seed-acceptance
 [[ ! -s $trace ]]

@@ -62,18 +62,47 @@ manifest() { jq -c "{apiVersion: \"v1\", kind: \"List\", items: ($1)}" <<< "$rel
 has_resources() { jq -e "($1) | length > 0" <<< "$release" >/dev/null; }
 
 run_job() {
-  local namespace deadline job
+  local namespace created identity name uid duration job deadline remaining observed state
   namespace="$(jq -er '.metadata.namespace' <<< "$template")"
-  deadline="$(jq -er '.spec.activeDeadlineSeconds' <<< "$template")"
-  job="$(jq -ce --arg command "$1" '
+  created="$(jq -ce --arg command "$1" '
       (if $command == "seed-acceptance" then "chaimir-seed-acceptance" else .metadata.name end) as $name
       | .metadata |= (del(.name) | .generateName = ($name + "-") | .labels["app.kubernetes.io/name"] = $name)
       | .spec.template.metadata.labels["app.kubernetes.io/name"] = $name
       | .spec.template.spec.containers[0].args = [$command]
-    ' <<< "$template" | kube --request-timeout=30s create -n "$namespace" -f - -o name)"
-  [[ "$job" =~ ^job.batch/[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || { echo "invalid created Job: $job" >&2; return 1; }
+    ' <<< "$template" | kube --request-timeout=30s create -n "$namespace" -f - -o json)"
+  identity="$(jq -er --arg ns "$namespace" '
+    select(.apiVersion == "batch/v1" and .kind == "Job" and .metadata.namespace == $ns)
+    | select((.metadata.uid | type == "string" and length > 0) and
+        (.spec.activeDeadlineSeconds | type == "number" and . > 0 and . == floor))
+    | [.metadata.name, .metadata.uid, .spec.activeDeadlineSeconds] | @tsv
+  ' <<< "$created")" || { echo "无法确认本次初始化 Job 身份或时限: $1" >&2; return 1; }
+  IFS=$'\t' read -r name uid duration <<< "$identity"
+  [[ "$name" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ && "$duration" =~ ^[1-9][0-9]{0,14}$ ]] || {
+    echo "本次初始化 Job 名称或时限无效: $1" >&2; return 1;
+  }
+  job="job.batch/$name"
+  deadline=$(( SECONDS + duration + 60 ))
   echo "Waiting for $namespace/$job"
-  kube -n "$namespace" wait --for=condition=Complete "$job" --timeout="$((deadline + 60))s"
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    (( remaining <= 10 )) || remaining=10
+    observed="$(kube --request-timeout="${remaining}s" -n "$namespace" get "$job" -o json 2>/dev/null)" || {
+      echo "无法读取本次初始化 Job: $namespace/$job" >&2; return 1;
+    }
+    state="$(jq -er --arg ns "$namespace" --arg name "$name" --arg uid "$uid" '
+      select(.apiVersion == "batch/v1" and .kind == "Job" and .metadata.namespace == $ns
+        and .metadata.name == $name and .metadata.uid == $uid and .metadata.deletionTimestamp == null)
+      | [.status.conditions[]? | select(.status == "True") | .type]
+      | if index("Failed") != null then "failed" elif index("Complete") != null then "complete" else "pending" end
+    ' <<< "$observed")" || { echo "本次初始化 Job 已删除或身份失效: $namespace/$job" >&2; return 1; }
+    (( SECONDS < deadline )) || break
+    case "$state" in
+      failed) echo "本次初始化 Job 已失败: $namespace/$job" >&2; return 1 ;;
+      complete) return 0 ;;
+    esac
+    sleep 1 || return 1
+  done
+  echo "等待本次初始化 Job 超时: $namespace/$job" >&2
+  return 1
 }
 
 manifest '.policy' | bash "$scripts_dir/check-image-policy.sh" "$context" apply -

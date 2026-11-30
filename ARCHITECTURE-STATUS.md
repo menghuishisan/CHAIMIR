@@ -851,3 +851,9 @@
 - 消费者：`migrate-and-seed`、初始化配置、四个 overlay 的共用 Job 模板与本地环境模板统一切换；验收种子仍不读取 schema 或授权预算。就绪、迁移、授权和 Job 外层生命周期保持独立。
 - PASS：同一 TLS 回环夹具下，旧二进制到达版本表锁后超出 4 秒硬上限；新二进制使用 1 秒 schema 预算，在硬上限内返回截止错误，夹具观察到原连接关闭及带匹配会话信息的 CancelRequest，未启动授权或对象访问。回归纳入现有 `database-bootstrap.py`；Windows 重建后首次并行检查中，既有验收种子就绪探针触及 4 秒硬上限，单独重跑四个 overlay 的离线配置检查均通过。全量 Go 测试与构建、Linux/amd64 迁移命令交叉构建、定向 vet、11 项工程审计和差异检查通过。
 - 复核：单独核对固定版本驱动的构造期和 `Up` 锁路径、`database/sql` 连接归还顺序、pgx 的异步取消和实际 Job 配置来源；未运行独立代理复审。NOT_RUN：真实 PostgreSQL 竞争时的远端锁释放、空库、镜像、Job/Pod、托管 CI、服务组合和浏览器。
+
+## 发布初始化 Job 的终态判定
+
+- 基线 `a64fcc2e`：旧发布仅以 Job 名称等待 `Complete`，已明确失败的 Job 只能等超时；原离线发布套件通过。保留唯一 Job 模板、生成名称、TTL 和发布次序。比较继续使用成功专用等待、启动两个竞争等待以及用单次读取解释同一对象的终态；选择最后一种，避免竞态与额外进程。正式初始化与 acceptance 种子共用从创建回执固定 UID 的等待，删除旧 `kubectl wait` 入口。
+- 复核：反查本地 Make 和 staging、prod-saas 自动化入口均进入同一脚本；检查缺失或更换身份、删除、API 失败和晚到成功均不进入后续阶段。每次读取用剩余预算且最多 10 秒，`Failed=True` 优先于 `Complete=True`。保留 Job 给 TTL，失败不修改应用工作负载。未运行独立代理复审。
+- PASS：Bash 语法、完整 `deploy/tests/release.sh`（原四个 overlay、发布顺序及失败门禁；新增重试中、换 UID、删除、读取失败、创建回执缺 UID、冲突终态，及正式初始化和验收种子的明确失败），`deploy/tests/bootstrap-metadata.sh`，Git 差异检查。NOT_RUN：真实 API 权限、Job 状态流转、托管 CI、镜像和组合运行。
