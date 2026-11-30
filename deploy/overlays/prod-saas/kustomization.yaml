@@ -29,8 +29,7 @@ replicas:
     count: 3
 
 patches:
-  # 外部生产基础设施必须预先安装并验证 cert-manager 与 ClusterIssuer/chaimir-prod-issuer；
-  # 该控制器不属于 Chaimir images 目录，本 overlay 只声明 Ingress 的签发契约。
+  # 发布入口根据渲染后的 Ingress 检查外部证书签发依赖。
   - target:
       kind: Ingress
       name: chaimir

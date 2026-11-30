@@ -10,6 +10,7 @@ repo=$(cd -- "$tmp/repo" && pwd -P)
 trap 'rm -r -- "$repo"; rm -f -- "$tmp"/*; rmdir -- "$tmp"' EXIT
 export KUBECONFIG="$tmp/empty-config" trace="$tmp/trace" fixture_dir="$tmp"
 export expected_tls_namespace=chaimir-system expected_tls_secret=chaimir-tls tls_cert=cert
+export expected_issuer=chaimir-prod-issuer expected_ingress_class=nginx
 printf 'apiVersion: v1\nkind: Config\n' > "$KUBECONFIG"
 python - <<'PY'
 import json, os, re, subprocess
@@ -64,6 +65,40 @@ kubectl() {
   if [[ $1 == -n ]]; then namespace=$2; shift 2; fi
   case "$1 $2" in
     'create --dry-run=client') cat ;;
+    'get namespace'|'get ingressclass.networking.k8s.io'|'get crd')
+      [[ $request_timeout =~ ^([1-9]|10)s$ ]] || return 1
+      case $2 in
+        namespace) [[ $3 == cert-manager && $# == 3 ]] ;;
+        ingressclass.networking.k8s.io)
+          [[ $3 == "$expected_ingress_class" && $# == 3 && $FAIL != issuer-ingress-class ]] ;;
+        crd) [[ $* == 'get crd clusterissuers.cert-manager.io certificates.cert-manager.io certificaterequests.cert-manager.io' ]] ;;
+      esac ;;
+    'wait --for=condition=Available')
+      [[ $namespace == cert-manager && $request_timeout =~ ^([1-9]|10)s$ && $4 =~ ^--timeout=[1-9][0-9]*s$ &&
+        $3 =~ ^deployment/(cert-manager|cert-manager-cainjector|cert-manager-webhook)$ && $FAIL != issuer-controller-unavailable ]] ;;
+    'get deployment.apps/'*)
+      [[ $namespace == cert-manager && $request_timeout =~ ^([1-9]|10)s$ && $3 == -o && $4 == json ]] || return 1
+      [[ $2 =~ ^deployment.apps/(cert-manager|cert-manager-cainjector|cert-manager-webhook)$ ]] || return 1
+      jq -cn --arg name "${2#*/}" --arg fail "$FAIL" '
+        ("image@sha256:" + ("a" * 64)) as $digest |
+        {apiVersion:"apps/v1",kind:"Deployment",metadata:{name:$name,namespace:"cert-manager",generation:2},
+          status:{observedGeneration:2,conditions:[{type:"Available",status:"True"}]},
+          spec:{template:{spec:{containers:[{image:$digest}]}}}} |
+        if $fail == "issuer-controller-image" then .spec.template.spec.initContainers = [{image:"image:tag"}]
+        elif $fail == "issuer-controller-stale" then .status.observedGeneration = 1 else . end' ;;
+    'get clusterissuers.v1.cert-manager.io')
+      [[ $namespace == '' && $request_timeout =~ ^([1-9]|10)s$ && $3 == "$expected_issuer" && $4 == -o && $5 == json ]] || return 1
+      printf 'issuer:%s\n' "$3" >> "$trace"
+      [[ $FAIL != issuer-read ]] || { echo SECRET_MARKER >&2; return 1; }
+      jq -cn --arg issuer "$3" --arg fail "$FAIL" '
+        {apiVersion:"cert-manager.io/v1",kind:"ClusterIssuer",metadata:{name:$issuer,generation:2},
+          status:{conditions:[{type:"Ready",status:"True",observedGeneration:2}]}} |
+        if $fail == "issuer-stale" then .status.conditions[0].observedGeneration = 1 | .status.observedGeneration = 2
+        elif $fail == "issuer-missing-generation" then del(.status.conditions[0].observedGeneration)
+        elif $fail == "issuer-not-ready" then .status.conditions[0].status = "False"
+        elif $fail == "issuer-conflicting-status" then .status.conditions += [{type:"Ready",status:"False",observedGeneration:2}]
+        elif $fail == "issuer-deleting" then .metadata.deletionTimestamp = "2026-01-01T00:00:00Z"
+        else . end' ;;
     'apply --dry-run=server')
       printf 'policy:dryrun\n' >> "$trace"
       [[ $FAIL != policy-dryrun ]] || { echo SECRET_MARKER >&2; return 1; }
@@ -125,7 +160,7 @@ kubectl() {
         if $changed and $fail == "secret-cross-spec" then .spec.refreshInterval="1s" else . end
       ' "$fixture_dir/applied" ;;
     'get SecretStore'|'get ClusterSecretStore')
-      if [[ $FAIL == secret-late ]]; then : > "$fixture_dir/late-query"; command sleep 4; fi
+      if [[ $FAIL == secret-late ]]; then : > "$fixture_dir/late-query"; command sleep 13; fi
       jq -nc --arg fail "$FAIL" '{metadata:{},status:{conditions:[{type:"Ready",status:(if $fail == "secret-store" then "False" else "True" end)}]}}' ;;
     'get clusterimagepolicy')
       local reads=0
@@ -268,11 +303,37 @@ scenario acceptance error ''
 [[ ! -s $trace ]]
 grep -Fq 'StatefulSet/clamav/clamav: infra/clamav' "$tmp/output" || { cat "$tmp/output" >&2; exit 1; }
 cp "$tmp/images-original" "$tmp/acceptance"
+for failure in issuer-read issuer-stale issuer-missing-generation issuer-not-ready issuer-conflicting-status issuer-deleting \
+  issuer-ingress-class issuer-controller-unavailable issuer-controller-image issuer-controller-stale; do
+  scenario prod-saas error "$failure"
+  if grep -Eq '^(apply:|create:|policy:)' "$trace"; then cat "$trace" >&2; exit 1; fi
+  case "$failure" in
+    issuer-ingress-class|issuer-controller-*) [[ ! -s $trace ]] ;;
+    *) [[ $(cat "$trace") == "issuer:$expected_issuer" ]] ;;
+  esac
+  grep -Fq 'prod-saas 证书前置检查失败:' "$tmp/output"
+done
+cp "$tmp/prod-saas" "$tmp/prod-saas-original"
+for mutation in 'del(.metadata.annotations["cert-manager.io/cluster-issuer"])' \
+  '.metadata.annotations["cert-manager.io/issuer"]="conflicting"' '.spec.ingressClassName="--invalid"'; do
+  jq -c "if .kind == \"Ingress\" then $mutation else . end" "$tmp/prod-saas-original" > "$tmp/prod-saas"
+  scenario prod-saas error ''
+  [[ ! -s $trace ]]
+  grep -Fq '渲染结果必须声明唯一有效的 ClusterIssuer 和 IngressClass 引用' "$tmp/output"
+done
+jq -c 'if .kind == "Ingress" and .metadata.annotations["cert-manager.io/cluster-issuer"] then
+  .metadata.annotations["cert-manager.io/cluster-issuer"] = "release-issuer" | .spec.ingressClassName = "release-ingress"
+  else . end' "$tmp/prod-saas-original" > "$tmp/prod-saas"
+expected_issuer=release-issuer expected_ingress_class=release-ingress scenario prod-saas ok ''
+[[ $(head -1 "$trace") == issuer:release-issuer && $(grep -c '^issuer:' "$trace") == 1 ]]
+cp "$tmp/prod-saas-original" "$tmp/prod-saas"
 for env in acceptance staging prod-saas prod-school; do
   scenario "$env" ok ''
   check_jobs "$init"
   [[ $(tail -1 "$trace") == rollout:Deployment ]]
-  [[ $(head -3 "$trace" | paste -sd ' ' -) == 'policy:webhook policy:dryrun apply:ClusterImagePolicy' ]]
+  expected_start='policy:webhook policy:dryrun apply:ClusterImagePolicy'
+  if [[ $env == prod-saas ]]; then expected_start="issuer:$expected_issuer $expected_start"; fi
+  [[ $(head -n "$(wc -w <<< "$expected_start")" "$trace" | paste -sd ' ' -) == "$expected_start" ]]
   [[ $(grep -c '^apply:.*ClusterImagePolicy' "$trace") == 1 ]]
 done
 scenario staging ok job-pending
@@ -375,10 +436,10 @@ applied=$(jq -sc '[.[] | select(.kind == "ExternalSecret")]' "$fixture_dir/appli
 marker=$(jq -r '.[0].spec.target.template.metadata.annotations["chaimir.io/release-sync"]' <<< "$applied")
 rm -f -- "$fixture_dir"/token-*
 export FAIL=secret-late
-if bash deploy/scripts/wait-release-secrets.sh test-release "$plans" "$applied" "$marker" 3 > "$tmp/output" 2>&1; then
+if bash deploy/scripts/wait-release-secrets.sh test-release "$plans" "$applied" "$marker" 12 > "$tmp/output" 2>&1; then
   echo 'late matching response was accepted' >&2; exit 1
 fi
-[[ -f "$fixture_dir/late-query" ]]
+[[ -f "$fixture_dir/late-query" ]] || { echo 'deadline test never reached the delayed lookup' >&2; cat "$tmp/output" >&2; exit 1; }
 if grep -q '本次发布密钥映射已协调' "$tmp/output"; then exit 1; fi
 echo 'PASS late matching response cannot pass deadline'
 cp "$tmp/staging" "$tmp/secret-preflight-original"

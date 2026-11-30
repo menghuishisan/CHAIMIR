@@ -3,7 +3,7 @@
 Chaimir 区块链「教学·实验·竞赛」平台的部署清单。双形态:SaaS 公网多租户 + 学校私有化。
 编排用 **Kustomize**(base + overlays),依据 `docs/总-部署架构设计.md` 与 `docs/总-镜像与容器设计.md`。
 
-> 更新：2026-11-27。应用镜像由正式供应链晋升到 `images/image-digests.lock`，同步至 `base/` 或资源所属 component；overlay 继承引用。缺少已验证 digest 时阻断部署。
+> 更新：2026-12-01。应用镜像由正式供应链晋升到 `images/image-digests.lock`，同步至 `base/` 或资源所属 component；overlay 继承引用。缺少已验证 digest 时阻断部署。
 
 ## 目录结构
 
@@ -267,11 +267,4 @@ README、docs 或普通应用提交不直接创建 staging Deployment。只有�
 - CSI snapshotter:提供 `VolumeSnapshot` CRD 与 snapshot-controller;生产还必须接入支持快照的 CSI
   存储驱动并创建 `VolumeSnapshotClass`。
 - Sigstore policy-controller:执行平台镜像 Cosign 签名门禁。应用包含 `ClusterImagePolicy`,因此部署平台 overlay 前必须先运行 `make policy-controller-up`,由容器化 Helm 安装 CRD/controller 并把本地 `config/cosign/cosign.pub` 注入 `cosign-system/cosign-public-key` Secret。`policy-controller-up` 将准入 webhook 超时固定为 30 秒、保持 `failurePolicy=Fail`,并使用两个副本和 200m/500m CPU 请求/上限,覆盖一次性校验运行时、工具和基础设施镜像的预拉取请求。
-- Ingress Controller 与证书签发器:执行 Ingress HTTPS 与证书引用。`prod-saas` 当前
-  overlay 通过 `cert-manager.io/cluster-issuer: chaimir-prod-issuer` 声明外部 cert-manager
-  契约；基础设施团队必须在应用 overlay 前，以自身的固定版本、digest、签名和供应链流程
-  安装 cert-manager，并确认 `ClusterIssuer/chaimir-prod-issuer` 为 `Ready=True`。仓库不把
-  cert-manager 伪装成 Chaimir 业务镜像，也不在 overlay 中内置未锁定的控制器。若该外部
-  签发链路不存在，`prod-saas` 必须阻断，不能仅创建 Ingress 或用过期/不匹配的
-  `chaimir-tls` Secret 冒充就绪。`acceptance` 使用项目受控 `make tls`，`prod-school`
-  使用学校运维预置的同名 `kubernetes.io/tls` Secret；两者均不依赖 cert-manager。
+- Ingress Controller 与证书签发器：基础设施团队先安装并维护 `prod-saas` 引用的 Ingress Controller 与外置 cert-manager；实际引用以 overlay 渲染为准，发布身份须可读取这些集群前置资源。CI 和手工发布共用[发布前置检查](../docs/总-部署架构设计.md#六cicd)，无需单独执行检查脚本。`acceptance` 使用项目受控的 `make tls`；`prod-school` 使用学校运维预置的 `kubernetes.io/tls` Secret，两者均不依赖 cert-manager。

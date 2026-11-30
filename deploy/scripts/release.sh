@@ -7,7 +7,8 @@ if (( $# < 1 || $# > 2 )) || [[ $# == 2 && "$2" != --seed-acceptance ]]; then
 fi
 overlay="$1"
 seed="${2:-}"
-if [[ -n "$seed" && "$(basename "${overlay%/}")" != acceptance ]]; then
+overlay_name="$(cd -- "$overlay" && basename "$(pwd -P)")"
+if [[ -n "$seed" && "$overlay_name" != acceptance ]]; then
   echo "seed-acceptance requires the acceptance overlay" >&2
   exit 2
 fi
@@ -108,6 +109,9 @@ run_job() {
   return 1
 }
 
+if [[ $overlay_name == prod-saas ]]; then
+  jq -c '.foundation' <<< "$release" | bash "$scripts_dir/check-release-cert-manager.sh" "$context"
+fi
 manifest '.policy' | bash "$scripts_dir/check-image-policy.sh" "$context" apply -
 applied="$(manifest '.foundation' | kube --request-timeout=60s apply -f - -o json 2>/dev/null |
   jq -cs '[.[] | (if .kind == "List" then .items[] else . end) | select(.kind == "ExternalSecret")]' 2>/dev/null)" || {
