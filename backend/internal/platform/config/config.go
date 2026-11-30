@@ -70,7 +70,6 @@ func (d DeployConfig) IsSaaS() bool {
 type ServerConfig struct {
 	Addr                           string
 	Port                           int
-	WSPath                         string
 	WSAllowedOrigins               []string
 	TrustedProxies                 []string
 	Logging                        logging.Settings
@@ -343,15 +342,12 @@ type AdminConfig struct {
 type SandboxConfig struct {
 	KubeconfigPath            string
 	NSPrefixStudent           string
-	NSPrefixJudge             string
-	NSPrefixBattle            string
 	PrepullNamespace          string
 	SandboxNodeSelector       map[string]string
 	SandboxNodeTolerations    []SandboxToleration
 	ImagePullSecretNames      []string
 	ImageRegistry             string
 	PlatformImageAttestations []PlatformImageAttestation
-	CollectorAllowedPrefixes  []string
 	DefaultCPU                string
 	DefaultMemory             string
 	DefaultReqCPU             string
@@ -365,7 +361,6 @@ type SandboxConfig struct {
 	// RuntimeClass 是不可信沙箱 Pod 强制使用的隔离运行时(gVisor runsc 等)对应的 K8s RuntimeClass 名称,必填,缺失即启动失败。
 	RuntimeClass                  string
 	PrepullTimeoutSeconds         int
-	PrepullHoldSeconds            int
 	ReadyTimeoutSeconds           int
 	ResourceUsageTimeoutSeconds   int
 	PrepullPollIntervalSeconds    int
@@ -588,7 +583,6 @@ func Load() (*Config, error) {
 	c.Server = ServerConfig{
 		Addr:                           req("HTTP_ADDR"),
 		Port:                           reqInt("HTTP_PORT"),
-		WSPath:                         req("WS_PATH"),
 		WSAllowedOrigins:               getCSV("WS_ALLOWED_ORIGINS"),
 		TrustedProxies:                 getCSV("HTTP_TRUSTED_PROXIES"),
 		Logging:                        loadLogging(&errs),
@@ -840,15 +834,12 @@ func Load() (*Config, error) {
 	c.Sandbox = SandboxConfig{
 		KubeconfigPath:                os.Getenv("KUBECONFIG_PATH"),
 		NSPrefixStudent:               req("SANDBOX_NS_PREFIX_STUDENT"),
-		NSPrefixJudge:                 req("SANDBOX_NS_PREFIX_JUDGE"),
-		NSPrefixBattle:                req("SANDBOX_NS_PREFIX_BATTLE"),
 		PrepullNamespace:              req("SANDBOX_PREPULL_NAMESPACE"),
 		SandboxNodeSelector:           getKeyValueMap("SANDBOX_NODE_SELECTOR", &errs),
 		SandboxNodeTolerations:        readSandboxTolerations("SANDBOX_NODE_TOLERATIONS_JSON", &errs),
 		ImagePullSecretNames:          getCSV("SANDBOX_IMAGE_PULL_SECRET_NAMES"),
 		ImageRegistry:                 req("IMAGE_REGISTRY"),
 		PlatformImageAttestations:     readPlatformImageAttestations("PLATFORM_IMAGE_ATTESTATIONS_JSON", &errs),
-		CollectorAllowedPrefixes:      getCSV("CHAIMIR_COLLECTOR_ALLOWED_PREFIXES"),
 		DefaultCPU:                    req("SANDBOX_DEFAULT_CPU"),
 		DefaultMemory:                 req("SANDBOX_DEFAULT_MEMORY"),
 		DefaultReqCPU:                 req("SANDBOX_DEFAULT_REQUEST_CPU"),
@@ -861,7 +852,6 @@ func Load() (*Config, error) {
 		VolumeSnapshotClassName:       os.Getenv("SANDBOX_VOLUME_SNAPSHOT_CLASS_NAME"),
 		RuntimeClass:                  req("SANDBOX_RUNTIME_CLASS"),
 		PrepullTimeoutSeconds:         reqInt("SANDBOX_PREPULL_TIMEOUT_SECONDS"),
-		PrepullHoldSeconds:            reqInt("SANDBOX_PREPULL_HOLD_SECONDS"),
 		ReadyTimeoutSeconds:           reqInt("SANDBOX_READY_TIMEOUT_SECONDS"),
 		ResourceUsageTimeoutSeconds:   reqInt("SANDBOX_RESOURCE_USAGE_TIMEOUT_SECONDS"),
 		PrepullPollIntervalSeconds:    reqInt("SANDBOX_PREPULL_POLL_INTERVAL_SECONDS"),
@@ -1378,9 +1368,6 @@ func Load() (*Config, error) {
 	if c.Sandbox.PrepullTimeoutSeconds <= 0 {
 		errs = append(errs, "SANDBOX_PREPULL_TIMEOUT_SECONDS 必须大于 0")
 	}
-	if c.Sandbox.PrepullHoldSeconds <= 0 {
-		errs = append(errs, "SANDBOX_PREPULL_HOLD_SECONDS 必须大于 0")
-	}
 	if c.Sandbox.ReadyTimeoutSeconds <= 0 {
 		errs = append(errs, "SANDBOX_READY_TIMEOUT_SECONDS 必须大于 0")
 	}
@@ -1459,11 +1446,6 @@ func Load() (*Config, error) {
 		}
 		if strings.TrimSpace(toleration.Effect) != "" && toleration.Effect != "NoSchedule" && toleration.Effect != "PreferNoSchedule" && toleration.Effect != "NoExecute" {
 			errs = append(errs, fmt.Sprintf("SANDBOX_NODE_TOLERATIONS_JSON 第 %d 项 effect 非法", i))
-		}
-	}
-	for _, prefix := range c.Sandbox.CollectorAllowedPrefixes {
-		if !strings.HasPrefix(prefix, "http://") && !strings.HasPrefix(prefix, "https://") {
-			errs = append(errs, fmt.Sprintf("CHAIMIR_COLLECTOR_ALLOWED_PREFIXES 包含非法前缀: %s", prefix))
 		}
 	}
 	if len(c.Identity.SSOAllowedServiceOrigins) == 0 {

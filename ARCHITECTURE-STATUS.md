@@ -616,3 +616,11 @@
 - 删除 NotifyConfig 两个字段、Load 读取和启动校验、正式两份 env 的键及注释；本地忽略 backend/.env 同步删除精确旧键，其他配置值未作业务修改。M10 业务流程原位指向 NATS 重试配置，没有新增映射、回退、第二套重试或退役键黑名单。
 - 独立只读复审核对装配、真实消息消费者、脚本、镜像、部署与相关本地夹具，未发现遗漏消费者。类型删除由编译约束，原重试和 DLQ 行为不改。
 - PASS（2026-11-30）：config/eventbus/notify 定向 test 与 vet、后端全库 build、四个正式 overlay 本地渲染、11 项工程审计及差异检查。未新建后端测试文件，现有本地夹具不等于纯签出运行覆盖；没有启动后端、Docker、数据库、Job/Pod 或浏览器。
+
+## 后端配置与实际运行所有权
+
+- 沿 M10 注册路由及 SDK 路径绑定票据、M3/M8 创建沙箱至 M2 命名空间分配、预拉取 DaemonSet、组件 Env 注入与 Collector Python 入口核对。删除五个仅被读取而不控制行为的字段：WSPath、NSPrefixJudge、NSPrefixBattle、CollectorAllowedPrefixes、PrepullHoldSeconds，以及读取/校验和两份全局 env 对应键；本地忽略 backend/.env 精确同步，未改其他业务值。
+- 固定 WebSocket 路径继续归公开契约；所有沙箱继续由 M2 分配命名空间，模板注释同步实际职责。预拉取保持容器仍由 DaemonSet 生命周期管理。Collector 的镜像变量、组件配置和 URL 限制以及 namespace RBAC 保持，未把后端死字段误当安全规则删除。正式 M10 接口及镜像文档原位更新。
+- 独立只读复审核对动态装配、镜像和本地夹具，无阻断。另核对三项 Readiness 配置：它们由 Kustomize 注入 kubelet，并在后端校验摘流预算，属于真实共享契约，保留。
+- PASS（2026-11-30）：config/sandbox/notify 定向 test -count=1 与 vet、后端全库 build、四个正式 overlay 的 client-only 渲染、11 项工程审计及差异检查。类型删除与构建约束退役字段再次被使用；未增加无价值的旧键黑名单。
+- NOT_RUN：Docker、数据库、镜像运行、真实服务、Job/Pod、浏览器和远端 CI。已有本地忽略夹具的通过不代表纯签出 CI 覆盖；全库源码治理仍未闭合，运行验收继续后置。
