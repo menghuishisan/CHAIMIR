@@ -211,15 +211,20 @@ func dumpPostgres(ctx context.Context, cfg *config.BackupConfig, outPath string)
 		"--format=custom",
 		"--no-owner",
 		"--no-privileges",
-		"--host", cfg.Postgres.Host,
-		"--port", fmt.Sprint(cfg.Postgres.Port),
-		"--username", cfg.Postgres.PrivUser,
-		"--dbname", cfg.Postgres.Database,
+		"--no-password",
 		"--file", outPath,
 	}
 	cmd := exec.CommandContext(ctx, pgDumpPath, args...)
 	cmd.WaitDelay = time.Duration(cfg.ShutdownTimeoutSeconds) * time.Second / 3
-	cmd.Env = append(os.Environ(), "PGPASSWORD="+cfg.Postgres.PrivPassword, "PGSSLMODE="+cfg.Postgres.SSLMode)
+	// The backup process also holds object storage credentials; libpq only needs these fields.
+	cmd.Env = []string{
+		"PGHOST=" + cfg.Postgres.Host,
+		"PGPORT=" + fmt.Sprint(cfg.Postgres.Port),
+		"PGUSER=" + cfg.Postgres.PrivUser,
+		"PGDATABASE=" + cfg.Postgres.Database,
+		"PGPASSWORD=" + cfg.Postgres.PrivPassword,
+		"PGSSLMODE=" + cfg.Postgres.SSLMode,
+	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("pg_dump 上下文已取消: %w", err)
 	}
