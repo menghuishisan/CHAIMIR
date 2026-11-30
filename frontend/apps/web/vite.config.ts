@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite'
 import type { Plugin } from 'vite'
 import { fontAssetsPlugin } from './tooling/fontAssets'
+import { webJavaScriptBudget, workerJavaScriptBudget } from './tooling/javascriptBudget'
 import { roleBundleBoundary } from './tooling/roleBundleBoundary'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
@@ -58,12 +59,12 @@ export default defineConfig(({ isPreview }) => ({
   envPrefix: [],
   // Tailwind 插件的 Lightning CSS 优化与 Vite 生产 CSS 处理重复;
   // 关闭前者,保留 Vite 单一 CSS 产物链,避免 Alpine 构建基座重复执行原生优化。
-  plugins: [roleBundleBoundary(), fontAssetsPlugin(fonts), react(), ...tailwindAppStylesPlugins()],
+  plugins: [roleBundleBoundary(), webJavaScriptBudget(path.resolve(__dirname, '../../packages/ide/src')), fontAssetsPlugin(fonts), react(), ...tailwindAppStylesPlugins()],
+  worker: { plugins: () => [workerJavaScriptBudget()] },
   ...(isPreview && { preview: { headers: readFrontendSecurityHeaders() } }),
   // 路径别名不设:tsconfig 未声明对应 paths,只在 Vite 侧配别名会让 tsc 与打包解析结果不一致;
   // 全站统一用相对路径导入,单一解析规则。
   build: {
-    chunkSizeWarningLimit: 550,
     // Docker 构建阶段会统一生成 gzip 静态资源;Vite 再逐文件计算压缩体积只增加构建耗时,
     // 不改变产物内容或运行期压缩策略。
     reportCompressedSize: false,
