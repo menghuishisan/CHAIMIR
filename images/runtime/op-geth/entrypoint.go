@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func main() {
@@ -29,6 +30,10 @@ func main() {
 	if info, err := os.Stat(genesis); err != nil || info.IsDir() {
 		fail("OP_GETH_GENESIS_PATH must point to a mounted genesis file")
 	}
+	geth, err := exec.LookPath("geth")
+	if err != nil {
+		fail("find geth: " + err.Error())
+	}
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		fail("create OP Geth data directory: " + err.Error())
 	}
@@ -39,7 +44,11 @@ func main() {
 	}
 	marker := filepath.Join(dataDir, "chaimir-genesis-initialized")
 	if _, err := os.Stat(marker); os.IsNotExist(err) {
-		run("geth", "init", "--state.scheme", "hash", "--datadir", dataDir, genesis)
+		init := exec.Command(geth, "init", "--state.scheme", "hash", "--datadir", dataDir, genesis)
+		init.Stdout, init.Stderr = os.Stdout, os.Stderr
+		if err := init.Run(); err != nil {
+			fail("geth init failed: " + err.Error())
+		}
 		if err := os.WriteFile(marker, []byte(genesisHash+"\n"), 0600); err != nil {
 			fail("write OP Geth initialization marker: " + err.Error())
 		}
@@ -56,7 +65,10 @@ func main() {
 	}
 	// 受控链没有外部同步对等端,必须用完整执行模式接收 Beacon 通过 Engine API 提交的受控 payload。
 	// The Graph 等索引器会按事件所在区块执行历史 eth_call,因此执行层必须保留历史状态。
-	run("geth", "--syncmode", "full", "--gcmode", "archive", "--state.scheme", "hash", "--datadir", dataDir, "--http", "--http.addr", "0.0.0.0", "--http.port", strconv.Itoa(rpcPort), "--http.api", "eth,net,web3,debug,txpool", "--http.vhosts", "*", "--authrpc.addr", "0.0.0.0", "--authrpc.port", strconv.Itoa(enginePort), "--authrpc.vhosts", "*", "--authrpc.jwtsecret", jwtPath)
+	args := []string{"geth", "--syncmode", "full", "--gcmode", "archive", "--state.scheme", "hash", "--datadir", dataDir, "--http", "--http.addr", "0.0.0.0", "--http.port", strconv.Itoa(rpcPort), "--http.api", "eth,net,web3,debug,txpool", "--http.vhosts", "*", "--authrpc.addr", "0.0.0.0", "--authrpc.port", strconv.Itoa(enginePort), "--authrpc.vhosts", "*", "--authrpc.jwtsecret", jwtPath}
+	if err := syscall.Exec(geth, args, os.Environ()); err != nil {
+		fail("start geth: " + err.Error())
+	}
 }
 
 func required(name string) string {
@@ -99,15 +111,6 @@ func hashGenesis(path string) string {
 	}
 	hash := sha256.Sum256(contents)
 	return hex.EncodeToString(hash[:])
-}
-
-func run(name string, args ...string) {
-	command := exec.Command(name, args...)
-	command.Stdout = os.Stdout
-	command.Stderr = os.Stderr
-	if err := command.Run(); err != nil {
-		fail(fmt.Sprintf("%s failed: %v", name, err))
-	}
 }
 
 func fail(message string) {

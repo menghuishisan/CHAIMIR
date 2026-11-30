@@ -1,6 +1,6 @@
 # runtime/op-geth
 
-> 更新：2026-11-27。机器字段以本目录 [manifest](manifest.yaml) 为准；构建、供应链、通用隔离和验收遵循[镜像规范](../../../docs/总-镜像与容器设计.md)。
+> 更新：2026-11-30。机器字段以本目录 [manifest](manifest.yaml) 为准；构建、供应链、通用隔离和验收遵循[镜像规范](../../../docs/总-镜像与容器设计.md)。
 
 ## 镜像职责
 
@@ -24,3 +24,4 @@ Optimism OP Labs 官方 OP Geth 源码重建执行层镜像，并内置平台受
 ## 持久化与隔离边界
 
 - 持久化目录：`/runtime-state/op-geth`。当 Beacon finalized checkpoint 引用已生成的 L1 execution head 时，组合初始化还必须从同一受控归档恢复 `l1-execution-state.tar`；该归档只包含 execution 数据库和 genesis 一致性标记，不包含 JWT 或账户私钥。
+- 入口在成功初始化或核对现有创世标记后，将当前进程交给 Geth。执行层由 Geth 直接接收容器停止信号，并返回自身退出状态；初始化失败时不写入完成标记，不启动执行服务。
