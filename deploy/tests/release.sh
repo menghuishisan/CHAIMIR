@@ -378,8 +378,13 @@ kubectl() {
         wrong-secret-type) type=Opaque ;;
         tls-late) SECONDS=$((SECONDS + 301)) ;;
       esac
-      jq -n --arg type "$type" --arg cert "$(base64 -w0 "$fixture_dir/$cert")" --arg key "$(base64 -w0 "$fixture_dir/$key")" \
-        '{type:$type,data:{"tls.crt":$cert,"tls.key":$key}}' ;;
+      jq -n --arg ns "$namespace" --arg name "$3" --arg fail "$FAIL" --arg type "$type" \
+        --arg cert "$(base64 -w0 "$fixture_dir/$cert")" --arg key "$(base64 -w0 "$fixture_dir/$key")" '
+        {apiVersion:"v1",kind:"Secret",metadata:{namespace:$ns,name:$name},
+         type:$type,data:{"tls.crt":$cert,"tls.key":$key}}
+        | if $fail == "tls-deleting" then .metadata.deletionTimestamp = "2026-01-01T00:00:00Z"
+          elif $fail == "wrong-tls-namespace" then .metadata.namespace = "unrelated"
+          else . end' ;;
     *) echo "unexpected kubectl: $*" >&2; return 1 ;;
   esac
 }
@@ -639,7 +644,7 @@ cp "$tmp/secret-preflight-original" "$tmp/staging"
 scenario acceptance ok '' --seed-acceptance
 check_jobs "$init $seed"
 [[ $(tail -1 "$trace") == rollout:Deployment ]]
-for failure in migrate-and-seed tls tls-late wrong-secret-type wrong-san wrong-key expiring future-cert encrypted-key seed-acceptance; do
+for failure in migrate-and-seed tls tls-late tls-deleting wrong-tls-namespace wrong-secret-type wrong-san wrong-key expiring future-cert encrypted-key seed-acceptance; do
   scenario acceptance error "$failure" --seed-acceptance
   no_app
   if [[ $failure == seed-acceptance ]]; then check_jobs "$init $seed"; else check_jobs "$init"; fi
@@ -649,6 +654,10 @@ for failure in migrate-and-seed tls tls-late wrong-secret-type wrong-san wrong-k
   if [[ $failure == tls-late ]]; then
     grep -Fq '等待 TLS Secret chaimir-system/chaimir-tls 超时' "$tmp/output"
     if grep -Fq 'TLS Secret chaimir-system/chaimir-tls 已就绪' "$tmp/output"; then exit 1; fi
+  fi
+  if [[ $failure == tls-deleting || $failure == wrong-tls-namespace ]]; then
+    grep -Fxq 'tls:chaimir-tls' "$trace"
+    grep -Fq '未通过对象身份、状态或证书材料校验' "$tmp/output"
   fi
 done
 scenario staging error '' --seed-acceptance

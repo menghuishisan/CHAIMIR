@@ -19,7 +19,11 @@ trap 'rm -f -- "$tmp_dir/secret" "$tmp_dir/tls.crt" "$tmp_dir/tls.key"; rmdir --
 validate_certificate() {
   local cert_path="$tmp_dir/tls.crt"
   local key_path="$tmp_dir/tls.key"
-  jq -ej 'select(.type == "kubernetes.io/tls") | .data["tls.crt"] | strings' "$tmp_dir/secret" | base64 --decode > "$cert_path" || return 1
+  jq -ej --arg namespace "$namespace" --arg name "$secret_name" '
+    select(.apiVersion == "v1" and .kind == "Secret" and .type == "kubernetes.io/tls" and
+      .metadata.namespace == $namespace and .metadata.name == $name and .metadata.deletionTimestamp == null)
+    | .data["tls.crt"] | strings
+  ' "$tmp_dir/secret" | base64 --decode > "$cert_path" || return 1
   jq -ej '.data["tls.key"] | strings' "$tmp_dir/secret" | base64 --decode > "$key_path" || return 1
   bash "$scripts_dir/check-tls-certificate.sh" "$cert_path" "$key_path" "${hosts[@]}"
 }
@@ -34,7 +38,7 @@ while (( (remaining = deadline - SECONDS) > 0 )); do
       echo "TLS Secret $namespace/$secret_name 已就绪"
       exit 0
     fi
-    echo "TLS Secret $namespace/$secret_name 未通过类型、有效期、SAN 或私钥匹配校验" >&2
+    echo "TLS Secret $namespace/$secret_name 未通过对象身份、状态或证书材料校验" >&2
   fi
   remaining=$((deadline - SECONDS))
   (( remaining > 0 )) || break

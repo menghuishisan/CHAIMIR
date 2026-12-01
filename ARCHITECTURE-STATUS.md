@@ -42,7 +42,7 @@
 | 安装／恢复 Make、CI 与直接发布 → `check-image-policy.sh` → policy-controller → 受保护工作负载 | 正式策略显式 enforce；控制器持有编译状态，调用方固定本次策略对象身份 | webhook 服务端 dry-run、同 UID/generation/spec、observedGeneration 和 Ready 全部成立才放行；旧 Ready、warn 和并发替换不能通过，真实验签仍待组合验收 |
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
 | 正式发布入口 → `release.sh` → 本次渲染的 Deployment、目标 HPA 与实际引用的 ConfigMap | 发布拥有声明预算校验；后端进程配置拥有连接池值，数据库实际容量由运维确认 | 四套环境共用写入前门禁；实际数据库与滚动期间负载另验 |
-| 发布与 Cilium → Ingress 绑定解析 → 本地证书生成或发布就绪检查 → 目标 TLS Secret | Ingress 持有各自域名和 Secret 绑定；Cilium 独占本地证书与验收 Secret 同步，策略控制器只读取 Harbor CA | 引导和恢复覆盖验收、外部入口和 Harbor；独立修复只校验现有证书并同步固定 Kind 验收目标，私钥清单不落盘 |
+| 发布与 Cilium → Ingress 绑定解析 → 本地证书生成或发布就绪检查 → 目标 TLS Secret | Ingress 持有各自域名和 Secret 绑定；Cilium 独占本地证书与验收 Secret 同步，策略控制器只读取 Harbor CA | Make 与托管发布经 `release.sh` 共用 TLS 等待；同次读取拒绝错目标或正在删除的 Secret，撤掉仅校验证书材料就放行的路径，共用证书检查保持不变。本地引导与恢复仍覆盖验收、外部入口和 Harbor |
 | Cilium `Up`／`Start` → Kind 节点与 CoreDNS → Harbor | Cilium 管理节点 DNS、CA、containerd 和 Pod DNS；凭据同步只管理 Secret | Helm 经宿主网络与只读 kubeconfig 访问目标 API，不另写 Harbor 主机别名；集群运行时拉取工作负载镜像 |
 | Make 引导／同步／Ingress 与 Cilium 引导／恢复／网络验收 → `HarborPullSecret` → 指定集群和命名空间 | 配置指向 Harbor robot 凭据文件；共享模块只负责静态 Secret 投影 | 阶段保留自身命名空间集合和就绪门禁；Ingress 全链使用同一份运行集群 kubeconfig，后端仍独立持有动态命名空间投影 |
 | `dev-up` 或直接 `metrics-up` → 服务端 TLS Secret → Metrics Server Deployment 与 APIService → M2 指标读取 | TLS Secret 持有证书和 CA；Deployment 挂载证书，APIService 使用同一次 Secret 结果中的 CA；kubelet 服务证书仍由集群 CA 签发 | 仅确认缺失才创建；查询失败、材料不全和创建冲突不进入组件应用；恢复入口只等已有 Deployment，不重装插件 |
@@ -74,7 +74,7 @@
 
 | 层次 | 实测和范围 | 不能据此认定 |
 | --- | --- | --- |
-| 工程门禁与受控测试 | `dfd6d348` 完整 `deploy/tests/release.sh`、Bash 语法、11 项工程审计及差异检查通过；替身核对阶段超时、迟到响应、固定诊断和副作用顺序。`32c096f6` 完整 `deploy/tests/bootstrap-metadata.sh` 通过 | 本次发布接入的真实 Kubernetes API、签名准入和 ESO 负载 |
+| 工程门禁与受控测试 | 当前 `deploy/tests/release.sh` 完整退出 0；TLS 删除中和错命名空间均确认读到目标、给出固定拒绝诊断，只运行初始化 Job，不创建验收种子或应用新工作负载。Bash 语法、11 项工程审计及差异检查通过。`32c096f6` 完整 `deploy/tests/bootstrap-metadata.sh` 通过 | 真实 Kubernetes API、签名准入、ESO 负载和证书轮换 |
 | 后端测试与构建 | M1 配置装配：identity/config 测试、含 `cmd/server` 的定向 vet、全量 `go build ./...`、11 项工程审计和差异检查通过。`ce8ffbb7` 纯跟踪源码的 M7 回归、`c0cdc7d4` 纯源码全库 race 通过；后端 race 已纳入 `source-contracts` | 当前全库候选在托管 CI 的运行结论或 M1 真实依赖启动；临时 overlay 不是检出或 CI 覆盖 |
 | Web 测试与构建 | `50f71a95` 本地 lint、类型、测试及无缓存生产构建通过。`0291d872` 为 JavaScript 生产预算提供正式门禁，构建已进入 PR、main 与合并队列共用的 `source-contracts` | 当前运行环境的实际加载性能、完整浏览器业务及远端队列规则 |
 | 隔离空库 | `8380fd36` 有 PostgreSQL/TLS 和 RustFS 的学校、SaaS 空库及验收种子重跑证据；角色边界、M7 绑定和 M8 历史读取有各自的后续隔离证据。现行 `deploy/tests/database-bootstrap.py` 由 `source-contracts` 调用 | 当前候选端到端空库重跑。`fe7bca8b` 的 M10 生产查询门禁只完成离线验证，未在 PostgreSQL 实跑 |
@@ -82,7 +82,7 @@
 
 ## 当前任务池与恢复条件
 
-1. **源码边界盘点。** 从 `cmd/server`、后台注册和跨模块装配反向核对尚未逐项举证的 API/事件、授权上下文、聚合依赖、日志脱敏及失败恢复。只按真实消费者收敛共同根因；尚无证据确认全库不存在其余偏离。继续保持当前一次租约确认、一次对象补偿以及 M7 当前资源归属的已验证行为。
+1. **源码边界盘点。** M6、M7、M8、M11 的事件注册返回订阅句柄，装配调用者全部丢弃，真实生命周期由 `ManagedBus` 持有。下一批核对单订阅停止的测试断言与全部正式消费者，收窄注册边界，保持广播与持久消费语义。继续从 `cmd/server`、后台注册和跨模块装配反查授权、聚合依赖、日志脱敏与失败恢复；尚无证据确认全库不存在其余偏离。
 2. **正式镜像缺项。** `acceptance`、`prod-school` 缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs`；`service/cron` 的正式重建依赖 PostgreSQL 摘要。Cilium 缺 `infra/cilium`、`infra/cilium-operator`、`infra/cilium-envoy`；Ingress 缺 `infra/ingress-nginx`、`infra/kube-webhook-certgen`；独立快照安装缺 `infra/snapshot-controller`。恢复条件是按正式构建/固定上游、扫描、验签和晋升流程获得对应锁项；不沿用旧产物或放宽预检。仅恢复已部署环境的 `dev-start` 不消费待发布锁。
 3. **数据库与异步行为。** 在隔离空库重跑当前候选，执行 M10 生产查询门禁；另验迁移锁竞争及取消释放、角色权限、课程和实验判题乱序与并发，以及实际 NATS、租约、对象补偿、备份与恢复。源代码直调、SQL 证据和真实进程组合分别记账。
 4. **镜像与真实发布。** 源码治理闭合后，使用项目隔离环境，验证实际 BuildKit 层复用、Docker 镜像启动、本次 Job/Pod、Harbor/Kind/Cilium 引导与恢复、集群准入与拉取、证书和密钥轮换、真实服务组合。托管 Actions 工件交接、合并树规则和必要检查另取实际证据；不操作已有环境。
