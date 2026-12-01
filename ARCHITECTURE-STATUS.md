@@ -456,7 +456,7 @@
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。迁移会话取消已通过 TLS 回环回归；真实锁竞争、取消后的锁释放和后续空库初始化仍待验证。
 2. 发布：四套环境共用正式发布镜像检查；晋升仅校验投影，不授予运行资格。`acceptance`、`prod-school` 中间件仍缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs` 正式摘要；`service/cron` 重建亦需等待 `infra/postgres` 正式构建和晋升，不以旧产物或外部引用绕过。Cilium 尚缺 `infra/cilium`、`infra/cilium-operator`、`infra/cilium-envoy`，Ingress 尚缺 `infra/ingress-nginx`、`infra/kube-webhook-certgen`，独立快照安装尚缺 `infra/snapshot-controller` 正式摘要。托管 ruleset、真实扫描与证明待验证。`814d7502` 的 `deploy/tests/release.sh` 完整离线回归退出 0（空 kubeconfig、客户端渲染和替身），不算真实发布。前端缓存职责已收敛，Linux BuildKit 层命中、实际 Job、配置轮换和滚动待隔离环境验证。
    本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装已移除替代锁和摘要覆盖。Cilium、Ingress 和 External Secrets 的安装输入各有唯一解析入口；容器化供应链工具已统一消费仓库固定锁。首次引导、独立安装和仅恢复的边界有离线门禁，实际组件安装仍归组合验收。托管构建的候选摘要仅覆盖矩阵选中的直接依赖，SBOM 按每次 action 调用独立交接，Cosign 安装由一个共享 action 锁定；托管工件下载、真实 Trivy 和 Cosign 运行仍待验收。服务与通用镜像选择、托管晋升已共用 Dockerfile 仓库输入判定；覆盖构建矩阵、依赖闭包、源码漂移与开放 PR 重放，真实托管重建与晋升仍待验证。
-   托管晋升的分支白名单和提交使用目标 `main` 的同一个正式路径集合，托管同步不读取本机配置。合并时的 `source-contracts` 尚未独立证明候选与最终合并树的构建输入一致；更新机器人分支时的来源校验和「分支必须为最新」不能作为这项独立证据。
+   托管晋升的分支白名单和提交使用目标 `main` 的同一个正式路径集合，托管同步不读取本机配置。`source-contracts` 已在本地 Git 图验证 PR 和合并队列的最终检出树与候选来源；仍待验证托管 checkout、队列事件、必需检查及机器人分支写入保护的实际组合。
 3. 契约与状态：M7 定义冻结、复制、重新发布和检查点绑定乱序已有空库门禁，M8 跨校历史读取已有 SQL 门禁和直调服务证据；真实 HTTP、M2 编译、并发提交、Worker 与消息链仍须在组合验收举证。
    M7 失败对账已统一按当前沙箱 ID 归属过滤同作用域并发创建的未绑定资源；现有生命周期与检查点测试纳入版本管理，纯源码副本验证通过；真实阶段激活、事件总线及引擎组合仍未验收。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。Harbor 单次证据交接、Helm 安装工件、本地供应链工具输入及交错重证的本地文件隔离已通过离线检查。Kind 生命周期的项目 kubeconfig 隔离已通过替身回归；真实创建、恢复、清理、Helm 回环 TLS、节点预置、挂载、签名和扫描仍待验收。
@@ -1450,7 +1450,7 @@
 - 反向复核了可信检出顺序、待合并分支差异校验、已暂存及未暂存混入的拒绝、无变更零提交和本机配置隔离；未运行独立代理复审。正式摘要锁、签名流程和真实部署均未改动。
 
 - PASS（2026-12-02）：完整 deploy/tests/bootstrap-metadata.sh 退出 0，覆盖实际工作流路径导出、提交边界、入站与保留候选、真实 Git rebase 及四套 overlay；11 项工程审计、79 个 manifest 校验（18 项待晋升）、PowerShell AST、Bash 语法及 Git 差异检查通过。
-- NOT_RUN：托管 Actions、远端规则、Docker／BuildKit、Harbor、镜像启动、空库、Job／Pod、真实组合及浏览器。合并时的候选来源独立证明仍在任务池。
+- NOT_RUN：托管 Actions、远端规则、Docker／BuildKit、Harbor、镜像启动、空库、Job／Pod、真实组合及浏览器。
 
 ## 内部构建基座唯一来源
 
@@ -1458,3 +1458,9 @@
 - 反向复核本地构建、共享 CI action、镜像选择、晋升与元数据校验；未执行独立代理复审。旧实现接受被恢复的无效字段并写出构建参数；新回归确认拒绝且不写输出，并从真实 CI 步骤确认两张镜像采用候选 Registry 和摘要。
 - PASS（2026-12-02）：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0；镜像输入工具的 `go test ./... -count=1` 与 `go vet ./...`、11 项工程审计、79 个 manifest 校验（18 项待晋升）、PowerShell AST、Bash 语法及 Git 差异检查通过。
 - NOT_RUN：托管 Actions、真实 Docker／BuildKit、Harbor、镜像启动、空库、Job／Pod、真实组合及浏览器。正式锁与发布身份未改动。
+
+## 最终合并树的镜像候选来源
+
+- 基线 `10d9639d`：机器人写入前验证构建来源，但 `source-contracts` 未对实际合并树执行候选核对；旧工作流未通过新增回归。采用受保护机器人分支及 Git 提交图定位尚未发布的候选，不另存来源锁。晋升同步器和合并门禁复用同一候选校验，合并入口比较最终检出树和机器人提交的构建定义、复制输入、直接基座与 Registry；分支名由同一模块提供。正式锁没有新增摘要或摘要变更时不读取该分支，退役由原有元数据门禁处理。
+- 反向复核了事件基线、分支缺失和同步器拒绝时的写入顺序；未执行独立代理复审。完整 `deploy/tests/bootstrap-metadata.sh` 退出 0，覆盖合法 PR 和合并组、跨仓拒绝、源码／基座／Registry 漂移、摘要重放、缺分支及无摘要变化。镜像输入工具测试和 vet、服务镜像选择回归、11 项工程审计、79 个 manifest（18 项待晋升）、PowerShell AST、Bash 语法和差异检查通过；actionlint 仅忽略旧版不识别的既有 `concurrency.queue`，未启用 shellcheck／pyflakes。
+- NOT_RUN：实际托管 checkout、合并队列和分支规则，Docker／BuildKit、Harbor、镜像启动、空库、Job／Pod、真实组合及浏览器。没有变更远端规则、正式锁或运行环境。

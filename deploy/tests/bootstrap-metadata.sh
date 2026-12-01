@@ -1831,7 +1831,7 @@ def check_hosted_promotion_source():
         put('.dockerignore', 'backend/ignored/\n')
         parser = 'images/lib/ImageMetadata.psm1'
         action = 'deploy/ci/build-scan-sign-push/action.yml'
-        for name in (parser, action):
+        for name in (parser, action, 'images/lib/ImagePromotionSource.psm1'):
             (repo / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(root / name, repo / name)
         shutil.copytree(root / 'deploy/ci/image-inputs', repo / 'deploy/ci/image-inputs')
@@ -1877,9 +1877,13 @@ def check_hosted_promotion_source():
         result = subprocess.run([powershell, '-NoProfile', '-Command', paths_step['run']], cwd=repo,
                                 capture_output=True, env=os.environ | {'GITHUB_OUTPUT': str(output)})
         assert result.returncode == 0, result
-        header, *paths, end = output.read_text(encoding='utf-8').splitlines()
+        header, *paths, end, branch_output = output.read_text(encoding='utf-8').splitlines()
         assert header == 'paths<<PROMOTION_PATHS' and end == 'PROMOTION_PATHS', output.read_bytes()
         assert sorted(paths) == sorted(path.relative_to(repo).as_posix() for path in documents[:-1]), paths
+        key, branch = branch_output.split('=', 1)
+        assert key == 'branch' and branch
+        for step in (branch_step, publish_step, steps[-1]):
+            assert step['env']['AUTOMATION_BRANCH'] == '${{ steps.promotion-paths.outputs.branch }}', step
 
         publish_script = put('publish.sh', publish_step['run'])
         def publish():
@@ -1983,6 +1987,72 @@ def check_hosted_promotion_source():
         git('add', *metadata_paths)
         git('commit', '-qm', 'pending service')
         pending = git('rev-parse', 'HEAD')
+
+        source_gate = yaml.safe_load((root / '.github/workflows/ci.yml').read_text(encoding='utf-8'))['jobs']['source-contracts']['steps']
+        merge_gate = next((step for step in source_gate if step.get('id') == 'image-promotion-source'), None)
+        assert merge_gate is not None, 'Source contracts never compare pending image inputs with the merge tree'
+        checkout = next(step for step in source_gate if step.get('uses', '').startswith('actions/checkout@'))
+        assert checkout['with']['fetch-depth'] == 0
+        assert merge_gate['if'] == "github.event_name == 'pull_request' || github.event_name == 'merge_group'"
+        git('update-ref', f'refs/remotes/origin/{branch}', pending)
+
+        def check_merge(event_name='merge_group', base_commit=target, head=pending, reject=None, same_repo=True):
+            merge_head = git('rev-parse', 'HEAD')
+            payload = ({'merge_group': {'base_sha': base_commit, 'head_sha': merge_head}} if event_name == 'merge_group' else
+                       {'pull_request': {'head': {'sha': head, 'repo': {'id': 23 if same_repo else 24}},
+                                         'base': {'repo': {'id': 23}}}})
+            event = put('event.json', json.dumps(payload))
+            before = snapshot()
+            result = subprocess.run([powershell, '-NoProfile', '-Command', merge_gate['run']], cwd=repo,
+                capture_output=True, env=os.environ | {'GITHUB_EVENT_PATH': str(event),
+                    'GITHUB_EVENT_NAME': event_name, 'GITHUB_SHA': merge_head})
+            if reject:
+                assert result.returncode != 0 and reject.encode() in result.stderr, result
+            else:
+                assert result.returncode == 0, result
+            assert snapshot() == before, result
+
+        git('switch', '--detach', target)
+        git('merge', '--no-ff', '--no-edit', pending)
+        check_merge('pull_request')
+        check_merge('pull_request', same_repo=False, reject=backend)
+        check_merge()
+        git('update-ref', '-d', f'refs/remotes/origin/{branch}')
+        check_merge(reject=branch)
+        git('switch', '--detach', target)
+        check_merge()  # Source-only changes do not depend on the automation branch.
+        git('update-ref', f'refs/remotes/origin/{branch}', pending)
+
+        git('switch', '--detach', pending)
+        put('deploy/config/chaimir.env', config.read_text(encoding='utf-8').replace('registry.example.test', 'other.example.test'))
+        git('add', 'deploy/config/chaimir.env')
+        git('commit', '-qm', 'queued registry change')
+        check_merge(reject='IMAGE_REGISTRY')
+
+        git('switch', '--detach', target)
+        put('backend/source.txt', 'queued source change\n')
+        git('add', 'backend/source.txt')
+        git('commit', '-qm', 'independent source PR')
+        check_merge()
+        git('merge', '--no-ff', '--no-edit', pending)
+        check_merge(reject='backend/source.txt')
+
+        git('switch', '--detach', target)
+        lock.write_bytes(lock_entries(source_entries | {builder: 'e'}).encode('ascii'))
+        new_base = commit_lock('direct base changed before queue')
+        lock.write_bytes(lock_entries(source_entries | {backend: 'd', builder: 'e'}).encode('ascii'))
+        commit_lock('combined queue preserved new direct base')
+        check_merge(base_commit=new_base, reject=builder)
+
+        git('switch', '--detach', target)
+        lock.write_bytes(lock_entries(source_entries | {backend: '9'}).encode('ascii'))
+        replacement = commit_lock('different service digest already published')
+        lock.write_bytes(lock_entries(source_entries | {backend: 'd'}).encode('ascii'))
+        commit_lock('replay pending digest after replacement')
+        check_merge(base_commit=replacement, reject=backend)
+        print('PASS source contracts require an unchanged trusted image candidate on the final merge tree')
+
+        git('switch', '--detach', pending)
         backend_fragment = repo / 'fragments/backend.lock'
         backend_fragment.unlink()
         candidate = put('fragments/base.lock', f'registry.example.test/{builder}@{digest("e")}\n')

@@ -26,87 +26,6 @@ Import-Module $metadataModule -Force
 $promotionPaths = Get-ChaimirImagePromotionPaths
 $lockPath = Join-Path $RepoRoot $promotionPaths.DigestLock
 
-function Read-PromotionGitValue {
-    param([string[]]$Arguments)
-    $result = Invoke-ChaimirProcess -FilePath 'git' -Arguments $Arguments -WorkingDirectory $RepoRoot -TimeoutSeconds 30
-    if ($result.Code -ne 0) {
-        throw "无法核对晋升提交 ($($Arguments -join ' ')): $($result.Text)"
-    }
-    return $result.Stdout
-}
-
-function Assert-PromotionBuildFile {
-    param([string]$Commit, [string]$Path, [string]$SourcePath)
-    $sourceBlob = (Read-PromotionGitValue -Arguments @('rev-parse', '--verify', "${Commit}:$SourcePath")).Trim()
-    $targetBlob = (Read-PromotionGitValue -Arguments @('hash-object', '--no-filters', '--', $Path)).Trim()
-    if ($sourceBlob -cne $targetBlob) {
-        throw "构建定义与晋升依据 $Commit 不一致: $SourcePath；请从更新后的 main 重新发布。"
-    }
-}
-
-function Read-PromotionLock {
-    param([string]$Commit)
-    $revision = "${Commit}:$($promotionPaths.DigestLock)"
-    Read-ChaimirDigestLock -Path $revision -Lines ((Read-PromotionGitValue -Arguments @('show', $revision)) -split '\r?\n')
-}
-
-function Assert-PromotionCandidates {
-    param([hashtable]$Catalog, [string[]]$Images, [string]$Commit, [hashtable]$BuildDigests, [hashtable]$Proposed)
-
-    $manifests = @{}
-    foreach ($image in $Images) {
-        if (-not $Catalog[$image].Upstream) { $manifests[$image] = $Catalog[$image].Manifest }
-    }
-    $changes = Get-ChaimirImageInputChanges -RepoRoot $RepoRoot -FromCommit $Commit -Manifests $manifests
-    foreach ($image in $Images) {
-        $entry = $Catalog[$image]
-        if ($entry.Upstream) {
-            Assert-PromotionBuildFile -Commit $Commit -Path $entry.Manifest -SourcePath "images/$image/manifest.yaml"
-            continue
-        }
-        if ($changes.ContainsKey($image)) { throw "镜像 $image 的构建输入与晋升依据 $Commit 不一致: $($changes[$image])；请从更新后的 main 重新发布。" }
-        $paths = Resolve-ChaimirImageBuildPaths -RepoRoot $RepoRoot -ManifestPath $entry.Manifest
-        $sources = Get-ChaimirImageBuildSources -ManifestPath $entry.Manifest -DockerfileText (Get-Content -LiteralPath $paths.Dockerfile -Raw)
-        foreach ($base in $sources.Values) {
-            if ($base.Contains('@')) { continue }
-            if (-not $Catalog.ContainsKey($base) -or -not $Catalog[$base].Deployable) {
-                throw "镜像 $image 的直接基座未登记或已退役: $base"
-            }
-            if (-not $BuildDigests.ContainsKey($base) -or $Proposed[$base] -cne $BuildDigests[$base]) {
-                throw "镜像 $image 的直接基座 $base 缺少有效摘要或与晋升依据 $Commit 不一致；请先处理现有晋升 PR，再从更新后的 main 重新发布。"
-            }
-        }
-    }
-}
-
-function Assert-HostedPromotionSource {
-    param([hashtable]$Catalog, [hashtable]$Fragments, [hashtable]$Current, [hashtable]$Proposed)
-
-    $source = Read-PromotionLock -Commit $SourceCommit
-    $target = Read-PromotionLock -Commit $TargetCommit
-    $pending = if ($PendingCommit) { Read-PromotionLock -Commit $PendingCommit }
-    foreach ($image in $Fragments.Keys) {
-        if ($Current[$image] -cne $source[$image] -and $Current[$image] -cne $Fragments[$image]) {
-            throw "镜像 $image 已在发布后发生变化；拒绝覆盖当前 digest，请从更新后的 main 重新发布。"
-        }
-        # 同批上游由构建波次注入，并接受与其他候选相同的自身冲突检查。
-        $source[$image] = $Fragments[$image]
-    }
-    $retained = @(
-        foreach ($image in $Current.Keys) {
-            if ($Current[$image] -ceq $target[$image] -or -not $Proposed.ContainsKey($image)) { continue }
-            if (-not $PendingCommit -or $Current[$image] -cne $pending[$image]) {
-                throw "镜像 $image 的待合并摘要与重放前 PR head 不一致。"
-            }
-            if (-not $Fragments.ContainsKey($image)) { $image }
-        }
-    )
-    Assert-PromotionCandidates -Catalog $Catalog -Images @($Fragments.Keys) -Commit $SourceCommit -BuildDigests $source -Proposed $Proposed
-    if ($retained.Count) {
-        Assert-PromotionCandidates -Catalog $Catalog -Images $retained -Commit $PendingCommit -BuildDigests $pending -Proposed $Proposed
-    }
-}
-
 # Get-KustomizeLogicalImage 将部署占位名映射到镜像治理目录的逻辑名。
 function Get-KustomizeLogicalImage {
     param([string]$Name)
@@ -301,7 +220,9 @@ Invoke-ChaimirImageMetadataWrite -RepoRoot $RepoRoot -Operation {
         $merged[$image] = $fragments[$image]
     }
     if ($SourceCommit) {
-        Assert-HostedPromotionSource -Catalog $catalog -Fragments $fragments -Current $current -Proposed $merged
+        Import-Module (Join-Path $PSScriptRoot 'lib/ImagePromotionSource.psm1')
+        Assert-ChaimirHostedPromotionSource -RepoRoot $RepoRoot -Catalog $catalog -Fragments $fragments `
+            -Current $current -Proposed $merged -SourceCommit $SourceCommit -TargetCommit $TargetCommit -PendingCommit $PendingCommit
     }
     foreach ($image in $merged.Keys) {
         $upstream = $catalog[$image].Upstream

@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
       - name: Verify image metadata and deployment attestations without Docker
         shell: pwsh
         run: ./images/validate-image-metadata.ps1 -RepoRoot . -AllowUnpromoted
@@ -30,6 +32,15 @@ jobs:
           cache-dependency-path: |
             backend/go.sum
             deploy/ci/image-inputs/go.sum
+      - id: image-promotion-source
+        name: Verify promoted image inputs on the merge tree
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module ./images/lib/ImagePromotionSource.psm1
+          Assert-ChaimirImagePromotionMerge -RepoRoot (Get-Location).Path -EventName $env:GITHUB_EVENT_NAME `
+            -EventFile $env:GITHUB_EVENT_PATH -HeadCommit $env:GITHUB_SHA
       - name: Verify service image selection without Docker
         run: |
           go -C deploy/ci/image-inputs test ./...

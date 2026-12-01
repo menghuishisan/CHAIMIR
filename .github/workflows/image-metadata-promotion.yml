@@ -25,8 +25,6 @@ jobs:
       group: image-metadata-promotion
       queue: max
     runs-on: ubuntu-latest
-    env:
-      AUTOMATION_BRANCH: automation/image-metadata
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -40,8 +38,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Import-Module ./images/lib/ImageMetadata.psm1
+          Import-Module ./images/lib/ImagePromotionSource.psm1
           $paths = Get-ChaimirImagePromotionPaths
-          $lines = @('paths<<PROMOTION_PATHS') + @($paths.Values | ForEach-Object { $_ }) + @('PROMOTION_PATHS')
+          $lines = @('paths<<PROMOTION_PATHS') + @($paths.Values | ForEach-Object { $_ }) +
+            @('PROMOTION_PATHS', "branch=$(Get-ChaimirImagePromotionBranch)")
           [IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]$lines)
 
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
@@ -63,6 +63,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.bot-token }}
+          AUTOMATION_BRANCH: ${{ steps.promotion-paths.outputs.branch }}
           METADATA_PATHS: ${{ steps.promotion-paths.outputs.paths }}
         run: |
           set -euo pipefail
@@ -131,6 +132,7 @@ jobs:
         env:
           PREVIOUS_TIP: ${{ steps.branch.outputs.previous_tip }}
           TARGET_COMMIT: ${{ steps.branch.outputs.target_commit }}
+          AUTOMATION_BRANCH: ${{ steps.promotion-paths.outputs.branch }}
           METADATA_PATHS: ${{ steps.promotion-paths.outputs.paths }}
         run: |
           set -euo pipefail
@@ -151,6 +153,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.bot-token }}
+          AUTOMATION_BRANCH: ${{ steps.promotion-paths.outputs.branch }}
           PUSHED: ${{ steps.publish.outputs.pushed }}
         run: |
           set -euo pipefail
