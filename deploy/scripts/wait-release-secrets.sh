@@ -10,10 +10,10 @@ fail() { echo '发布密钥协调失败或超时' >&2; exit 1; }
 deadline=$((SECONDS + timeout))
 budget() { (( SECONDS < deadline )) || fail; }
 kube() {
-  budget
   local remaining=$((deadline - SECONDS))
+  (( remaining > 0 )) || fail
   (( remaining <= 10 )) || remaining=10
-  kubectl --context "$context" --request-timeout="${remaining}s" "$@" 2>/dev/null || fail
+  kubectl --context "$context" --request-timeout="${remaining}s" "$@" 2>/dev/null
 }
 # Project only metadata, type and key names at the API client: encoded values
 # never enter the shell. Empty key is a delimiter and is not a valid Secret key.
@@ -25,13 +25,11 @@ tokens='{}'
 retried='{}'
 retry_after=$((SECONDS + 2))
 trigger() {
-  local external=$1 name=$2 namespace=$3 token=$4 rv current retry remaining
+  local external=$1 name=$2 namespace=$3 token=$4 rv current retry
   for retry in 1 2 3; do
-    budget
     rv=$(jq -er '.metadata.resourceVersion | strings | select(length > 0)' <<< "$external") || fail
-    remaining=$((deadline - SECONDS)); (( remaining <= 10 )) || remaining=10
-    if kubectl --context "$context" --request-timeout="${remaining}s" -n "$namespace" annotate externalsecret "$name" \
-        "force-sync=$token" --overwrite --resource-version="$rv" >/dev/null 2>&1; then return; fi
+    if kube -n "$namespace" annotate externalsecret "$name" \
+        "force-sync=$token" --overwrite --resource-version="$rv" >/dev/null; then return; fi
     current=$(kube -n "$namespace" get externalsecret "$name" -o json) || fail
     # Status-only writes may advance resourceVersion. Retry without accepting
     # changed mapping identity/spec or another publisher's force-sync token.

@@ -26,6 +26,41 @@ assert value['keys'] == ['', 'probe'] and value['type'] == 'Opaque'
 assert 'SECRET_MARKER' not in result.stdout
 print('PASS real kubectl offline metadata/key projection')
 PY
+# Advance the clock at the request boundary, without relying on scheduler timing.
+(
+  export budget_trace="$tmp/secret-budget-trace"
+  external='{"metadata":{"name":"sync","namespace":"target","uid":"one","generation":1,"resourceVersion":"5"},"spec":{}}'
+  export external
+  kubectl() {
+    printf '%s\n' "$*" >> "$budget_trace"
+    [[ $* == *'get externalsecret sync -o json' ]] || return 1
+    printf '%s\n' "$external"
+  }
+  export -f kubectl
+  cat > "$tmp/secret-budget-clock" <<'BASH'
+set -T
+expire_request_budget() {
+  case "$budget_case:$1" in
+    'read:local remaining=$((deadline - SECONDS))'|write:rv=*) SECONDS=$deadline ;;
+  esac
+}
+trap 'expire_request_budget "$BASH_COMMAND"' DEBUG
+BASH
+  for budget_case in read write; do
+    : > "$budget_trace"
+    if BASH_ENV="$tmp/secret-budget-clock" budget_case="$budget_case" bash deploy/scripts/wait-release-secrets.sh \
+        test-release '[{"name":"sync","namespace":"target"}]' "[$external]" fixture 10 > "$tmp/output" 2>&1; then
+      echo 'expired secret request was accepted' >&2; exit 1
+    fi
+    grep -Fq '发布密钥协调失败或超时' "$tmp/output"
+    case "$budget_case" in
+      read) [[ ! -s $budget_trace ]] ;;
+      write) grep -Exq -- '--context test-release --request-timeout=([1-9]|10)s -n target get externalsecret sync -o json' "$budget_trace" &&
+        [[ $(wc -l < "$budget_trace") -eq 1 ]] ;;
+    esac || { cat "$budget_trace" >&2; exit 1; }
+  done
+  echo 'PASS secret reads and force-sync writes do not start without remaining budget'
+)
 git ls-files -z -- deploy/scripts 'deploy/overlays/*/kustomization.yaml' deploy/config/chaimir.env \
   images/lib/ImageMetadata.psm1 'images/*/*/manifest.yaml' images/image-digests.lock |
   tar -cf - --null -T - | tar -xf - -C "$repo"
