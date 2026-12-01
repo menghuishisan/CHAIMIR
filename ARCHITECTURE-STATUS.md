@@ -52,7 +52,7 @@
 | 应用 ConfigMap 的四个键 → `/app/provisioner` → Kubernetes API | 预配器配置加载器定义进程所需输入；部署层持有专用身份与权限边界 | 四套渲染均只注入轮询、日志和 kubeconfig 路径，保留集群 API 凭据；实际 Pod 连接未验证 |
 | 应用 ConfigMap 与 ExternalSecret 逐键投影 → `/app/server`；按组合声明同步 Secret 键 → 动态沙箱 | 在线服务加载器定义运行输入；SecretStore 管密钥值，部署层定义进程投影，沙箱编排器负责按组合分发 | 四套渲染验证在线进程只注入所需密钥；真实 Pod 注入、轮换及沙箱同步尚待组合验收 |
 | 服务镜像选择器／通用镜像触发／CI 构建 action／私有化证明 → Trivy 扫描与 SBOM | `deploy/ci/trivy.env` 拥有工具和两项漏洞库摘要；`trivy.yaml` 拥有扫描规则；各镜像 manifest 经 `ImageMetadata` 提供单文件例外和准入元数据 | 修改共享输入触发重建，单独晋升产物不触发通用重建；CI 和私有证明只把例外传给漏洞扫描；私有化证明以锁派生缓存，先清理本轮旧片段，失败不写回配置 |
-| 服务镜像选择／托管晋升 → `Get-ChaimirImageInputChanges` → `deploy/ci/image-inputs`；构建入口 → `Resolve-ChaimirImageBuildPaths` | manifest 的 `build` 拥有上下文与 Dockerfile；Dockerfile 及有效忽略文件拥有仓库输入；正式锁拥有内部基座摘要 | 服务选择与入站、保留候选共用输入判定；通用矩阵仍负责自身构建集合与依赖波次，CI 和本地构建使用同一路径解析 |
+| 服务与通用镜像选择／托管晋升 → `Get-ChaimirImageInputChanges` → `deploy/ci/image-inputs`；构建入口 → `Resolve-ChaimirImageBuildPaths` | manifest 的 `build` 拥有上下文与 Dockerfile；Dockerfile 及有效忽略文件拥有仓库输入；正式锁拥有内部基座摘要 | 通用选择按真实输入及内部依赖计算构建集合和连续波次；服务选择、通用选择、入站与保留候选共用输入判定，CI 和本地构建使用同一路径解析 |
 | CI／本地片段 → 晋升 → 静态准入证明 → 源码门禁；启动配置 → 平台目录、沙箱与隔离仿真 | 验签流程交付验证过的 Registry 和不可变引用；正式锁持有摘要，`ImageMetadata` 持有片段和证明解析；Go 配置决定运行时精确地址准入 | 消费者核对自身目标 Registry；晋升只为本批同 Registry 的验签摘要生成证明，未选且仍匹配正式锁的通过项保留原值；真实验签和运行另验 |
 
 技术方案索引：Go/pgx/sqlc/PostgreSQL RLS，NATS/Redis，S3 接口，React/Vite/pnpm/Turbo，Kubernetes/Kustomize 与摘要锁定镜像。这里只记录观察到的职责，具体跨域使用逐条由源码与消费者证实。
@@ -455,7 +455,7 @@
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。迁移会话取消已通过 TLS 回环回归；真实锁竞争、取消后的锁释放和后续空库初始化仍待验证。
 2. 发布：四套环境共用正式发布镜像检查；晋升仅校验投影，不授予运行资格。`acceptance`、`prod-school` 中间件仍缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs` 正式摘要；`service/cron` 重建亦需等待 `infra/postgres` 正式构建和晋升，不以旧产物或外部引用绕过。Cilium 尚缺 `infra/cilium`、`infra/cilium-operator`、`infra/cilium-envoy`，Ingress 尚缺 `infra/ingress-nginx`、`infra/kube-webhook-certgen`，独立快照安装尚缺 `infra/snapshot-controller` 正式摘要。托管 ruleset、真实扫描与证明待验证。`814d7502` 的 `deploy/tests/release.sh` 完整离线回归退出 0（空 kubeconfig、客户端渲染和替身），不算真实发布。前端缓存职责已收敛，Linux BuildKit 层命中、实际 Job、配置轮换和滚动待隔离环境验证。
-   本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装已移除替代锁和摘要覆盖。Cilium、Ingress 和 External Secrets 的安装输入各有唯一解析入口；容器化供应链工具已统一消费仓库固定锁。首次引导、独立安装和仅恢复的边界有离线门禁，实际组件安装仍归组合验收。托管构建的候选摘要仅覆盖矩阵选中的直接依赖，SBOM 按每次 action 调用独立交接，Cosign 安装由一个共享 action 锁定；托管工件下载、真实 Trivy 和 Cosign 运行仍待验收。服务镜像选择与托管晋升已共用 Dockerfile 仓库输入判定，已覆盖同批基座重建、源码漂移与开放 PR 重放；真实托管重建与晋升仍待验证。
+   本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装已移除替代锁和摘要覆盖。Cilium、Ingress 和 External Secrets 的安装输入各有唯一解析入口；容器化供应链工具已统一消费仓库固定锁。首次引导、独立安装和仅恢复的边界有离线门禁，实际组件安装仍归组合验收。托管构建的候选摘要仅覆盖矩阵选中的直接依赖，SBOM 按每次 action 调用独立交接，Cosign 安装由一个共享 action 锁定；托管工件下载、真实 Trivy 和 Cosign 运行仍待验收。服务与通用镜像选择、托管晋升已共用 Dockerfile 仓库输入判定；覆盖构建矩阵、依赖闭包、源码漂移与开放 PR 重放，真实托管重建与晋升仍待验证。
 3. 契约与状态：M7 定义冻结、复制、重新发布和检查点绑定乱序已有空库门禁，M8 跨校历史读取已有 SQL 门禁和直调服务证据；真实 HTTP、M2 编译、并发提交、Worker 与消息链仍须在组合验收举证。
    M7 失败对账已统一按当前沙箱 ID 归属过滤同作用域并发创建的未绑定资源；现有生命周期与检查点测试纳入版本管理，纯源码副本验证通过；真实阶段激活、事件总线及引擎组合仍未验收。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。Harbor 单次证据交接、Helm 安装工件、本地供应链工具输入及交错重证的本地文件隔离已通过离线检查。Kind 生命周期的项目 kubeconfig 隔离已通过替身回归；真实创建、恢复、清理、Helm 回环 TLS、节点预置、挂载、签名和扫描仍待验收。
@@ -1435,3 +1435,10 @@
 - 取舍：复用 Docker 官方解析库，避免再维护一套指令／忽略语法；不尝试证明任意 Dockerfile 的精确文件依赖，不分析 RUN 对复制目录的后续裁剪。反向复审实际构建 action、三路晋升入口、写入顺序、专用忽略文件优先级、变量、挂载、跨阶段复制及符号链接作用域；未执行独立代理复审。
 - PASS（本地 Windows）：工具 `go test ./... -count=1` 与 `go vet ./...`、全仓 Dockerfile 解析、服务选择回归、完整 `deploy/tests/bootstrap-metadata.sh`、11 项工程审计、79 个 manifest 校验（18 项待晋升）、PowerShell AST、Bash 语法、Git 差异检查。工作流 actionlint 仅排除旧版本不识别的既有 `concurrency.queue` 诊断，未启用 shellcheck／pyflakes。晋升回归覆盖已复制源码的工作树漂移、main 改动及开放 PR rebase；入站与保留候选被拒绝时，锁和全部投影保持原字节；被忽略或未复制文件不阻断。
 - NOT_RUN：真实 Docker／BuildKit 构建、Harbor、托管 GitHub Actions、真实镜像启动、数据库、Job／Pod、服务组合及浏览器。没有启动或修改现有运行环境；上述运行验收仍归当前任务池。
+
+## 通用镜像构建集合与依赖波次
+
+- 基线 `b3c44a11`：以旧工作流的真实发现步骤验证，只改 `sim-sdk` 源码和根 `README.md` 会选择所有通用镜像；同样变更在新流程只选 `sim/package-runner`。沿用上一批的 Dockerfile 输入判定，在实际构建上计算内部消费者闭包，不再按仓库目录猜测输入。
+- 通用 `images` 的推送、PR 和手动发现已切换到同一选择器。删除两份触发路径表、`runnerOnly` 分支和前端审计对仿真运行器 Dockerfile 的正则复读。PR 使用共同祖先且不发布；空批次不晋升，连续波次只要求选中的直接基座，其他基座沿用正式摘要锁。四张服务镜像继续由专用流程负责，验签和晋升边界不变。
+- 反向复核了三类事件、空波次、候选覆盖、批次完整性与晋升交接。未执行独立代理复审。完整 `deploy/tests/bootstrap-metadata.sh` 退出 0；受控回归覆盖非预列路径、新增、删除、改名、晋升投影、手动全量、无效基线、PR 分叉及三级依赖。输入工具测试与 vet、11 项工程审计、79 个 manifest 校验（18 项待晋升）、PowerShell AST、Bash 语法和工作流 actionlint 通过。
+- NOT_RUN：真实 Docker／BuildKit、托管 Actions 执行、Harbor、镜像运行、数据库、Job／Pod、组合与浏览器业务验收。

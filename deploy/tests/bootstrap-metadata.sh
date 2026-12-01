@@ -1326,7 +1326,7 @@ def image_digest_artifacts():
     image_workflow = yaml.safe_load((root / '.github/workflows/images.yml').read_text(encoding='utf-8'))
     triggers = image_workflow.get('on', image_workflow.get(True))
     for event in ('push', 'pull_request'):
-        assert 'deploy/ci/**' in triggers[event]['paths'], event
+        assert not (triggers[event] or {}).get('paths') and not (triggers[event] or {}).get('paths-ignore'), event
     print('PASS publishing jobs install the shared pinned signer once before image builds')
 
     with tempfile.TemporaryDirectory(prefix='chaimir-digest-artifact-') as directory:
@@ -1965,6 +1965,152 @@ def check_hosted_promotion_source():
         print('PASS hosted promotion protects pending candidates against later batches and main replays')
 
 check_hosted_promotion_source()
+
+def check_common_image_selection():
+    workflow = yaml.safe_load((root / '.github/workflows/images.yml').read_text(encoding='utf-8'))
+    jobs = workflow['jobs']
+    steps = jobs['discover']['steps']
+    discover = next(step for step in steps if step.get('id') == 'set')
+    checkout = next(step for step in steps if step.get('uses', '').startswith('actions/checkout@'))
+    assert checkout['with']['ref'] == '${{ github.event.pull_request.head.sha || github.sha }}'
+    assert checkout['with']['fetch-depth'] == 0 and checkout['with']['persist-credentials'] is False
+    empty = json.dumps({'include': []}, separators=(',', ':'))
+    for index in range(3):
+        gate = jobs[f'build-wave-{index}']['if']
+        assert "github.ref == 'refs/heads/main'" in gate and "github.event_name == 'push'" in gate, gate
+        assert f"needs.discover.outputs.wave_{index} != '{empty}'" in gate, gate
+        assert "github.event_name == 'workflow_dispatch'" in gate and 'pull_request' not in gate, gate
+    assert "needs.build-wave-0.result == 'success'" in jobs['merge-digest-batch']['if']
+    with tempfile.TemporaryDirectory(prefix='chaimir-common-selection-') as directory:
+        repo = Path(directory) / 'source'
+        repo.mkdir()
+        output = Path(directory) / 'output'
+        names = subprocess.check_output(['git', 'ls-files', '-z', '--', 'images', 'deploy/ci/image-inputs',
+                                         '.dockerignore', '.github/workflows/images.yml',
+                                         '.github/workflows/image-build-wave.yml'], cwd=root).decode().split('\0')
+        selector = 'deploy/ci/select-common-images.ps1'
+        if selector not in names:
+            names.append(selector)
+        for name in filter(None, names):
+            if name.startswith('images/') and not (name.endswith('/manifest.yaml') or name.endswith('/Dockerfile')
+                                                      or name == 'images/lib/ImageMetadata.psm1'):
+                continue
+            target = repo / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / name, target)
+        for name in ('frontend/packages/sim-sdk/src/case.ts', 'frontend/packages/sim-sdk/package.json',
+                     'frontend/apps/web/src/case.ts', 'backend/cmd/backend/case.go', 'README.md'):
+            target = repo / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('initial\n', encoding='utf-8')
+
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=repo, stderr=subprocess.STDOUT).decode().strip()
+
+        git('init', '-q')
+        git('config', 'user.email', 'fixture@example.test')
+        git('config', 'user.name', 'Image selection fixture')
+        git('config', 'core.autocrlf', 'false')
+        git('add', '.')
+        git('commit', '-qm', 'selection baseline')
+        initial = git('rev-parse', 'HEAD')
+        command = "$ErrorActionPreference = 'Stop'\n$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\n" + discover['run']
+
+        def select(expected=None, *, base=None, event='push', reject=False):
+            output.unlink(missing_ok=True)
+            result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=repo, capture_output=True,
+                                    env=os.environ | {'GITHUB_EVENT_NAME': event, 'GITHUB_OUTPUT': str(output),
+                                                      'DIFF_BASE': base or git('rev-parse', 'HEAD^')})
+            if reject:
+                assert result.returncode != 0 and not output.exists(), result
+                return
+            assert result.returncode == 0, result
+            waves = [json.loads(line.split('=', 1)[1])['include']
+                     for line in output.read_text(encoding='utf-8-sig').splitlines()]
+            assert len(waves) == 3, waves
+            entries = {entry['logical']: (index, entry) for index, wave in enumerate(waves) for entry in wave}
+            if expected is not None:
+                assert set(entries) == set(expected), (expected, list(entries), result.stderr.decode(errors='replace'))
+            occupied = [index for index, wave in enumerate(waves) if wave]
+            assert occupied == list(range(len(occupied))), waves
+            for image, (index, entry) in entries.items():
+                assert entry['safe'] == image.replace('/', '-'), entry
+                for dependency in entry['required_candidates'].split():
+                    assert dependency in entries and entries[dependency][0] < index, (image, dependency, waves)
+            return entries
+
+        def change(files):
+            previous = git('rev-parse', 'HEAD')
+            for name, content in files.items():
+                target = repo / name
+                if content is None:
+                    target.unlink()
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding='utf-8')
+            git('add', '-A')
+            git('commit', '-qm', 'selection case')
+            return previous
+
+        base = change({'frontend/packages/sim-sdk/src/case.ts': 'changed\n', 'README.md': 'documentation\n'})
+        runner = select({'sim/package-runner'}, base=base)
+        assert not runner['sim/package-runner'][1]['required_candidates'], runner
+        base = change({'frontend/apps/web/src/case.ts': 'unrelated web\n'})
+        select(set(), base=base)
+        base = change({'README.md': 'only documentation\n'})
+        select(set(), base=base)
+        base = change({'backend/cmd/backend/case.go': 'service only\n'})
+        select(set(), base=base)
+        base = change({'images/image-digests.lock': 'promoted digest\n', 'backend/.env.example': 'projection\n',
+                       'deploy/config/chaimir.env': 'projection\n', 'deploy/base/kustomization.yaml': 'projection\n'})
+        select(set(), base=base)
+        base = change({'frontend/packages/sim-sdk/src/case.ts': None, 'tools/moved.ts': 'changed\n'})
+        select({'sim/package-runner'}, base=base)
+        base = change({'frontend/packages/sim-sdk/package.json': None})
+        select({'sim/package-runner'}, base=base)
+        dockerfile = 'images/sim/package-runner/Dockerfile'
+        base = change({dockerfile: (repo / dockerfile).read_text(encoding='utf-8') + '\nCOPY extra/sim-input.json /opt/input.json\n',
+                       'extra/sim-input.json': '{}\n'})
+        select({'sim/package-runner'}, base=base)
+        base = change({'extra/sim-input.json': '{"new":true}\n'})
+        select({'sim/package-runner'}, base=base)
+        builder = 'images/base/node-builder/Dockerfile'
+        base = change({builder: (repo / builder).read_text(encoding='utf-8') + '\nLABEL fixture=changed\n'})
+        selected = select({'base/node-builder', 'sim/package-runner', 'infra/prometheus', 'tool/blockscout'}, base=base)
+        assert selected['sim/package-runner'][1]['required_candidates'] == 'base/node-builder', selected
+        go_builder = 'images/base/go-builder/Dockerfile'
+        base = change({go_builder: (repo / go_builder).read_text(encoding='utf-8') + '\nLABEL fixture=changed\n'})
+        selected = select(base=base)
+        assert selected['base/go-builder'][0] == 0 and selected['infra/cilium-builder'][0] == 1, selected
+        assert selected['infra/cilium'][0] == 2 and selected['infra/cilium-operator'][0] == 2, selected
+        assert set(selected['infra/cilium'][1]['required_candidates'].split()) == {
+            'infra/cilium-builder', 'infra/cilium-runtime'}, selected
+        assert 'infra/cilium-envoy' not in selected and 'service/backend' not in selected, selected
+        base = change({'deploy/ci/setup-image-signing/action.yml': 'shared signing change\n'})
+        shared = select(base=base)
+        full = select(base=initial, event='workflow_dispatch')
+        assert shared.keys() == full.keys() and len(full) > 10, (shared, full)
+        assert not any(name.startswith('service/') for name in full), full
+        assert 'infra/snapshot-controller' in full, full
+        assert select(base='0' * 40).keys() == full.keys()
+        for path in (selector, '.github/workflows/images.yml', '.github/workflows/image-build-wave.yml'):
+            base = change({path: (repo / path).read_text(encoding='utf-8') + '\n# orchestration input\n'})
+            assert select(base=base).keys() == full.keys(), path
+        select(base='a' * 40, reject=True)
+        select(base='invalid', reject=True)
+        select(set(), base=git('rev-parse', 'HEAD'))
+
+        # PR head and target both advance: unrelated target changes must not enter the selection.
+        fork = git('rev-parse', 'HEAD')
+        git('checkout', '-qb', 'fixture-target')
+        change({builder: (repo / builder).read_text(encoding='utf-8') + '\nLABEL target=changed\n'})
+        target = git('rev-parse', 'HEAD')
+        git('checkout', '--detach', fork)
+        change({'extra/sim-input.json': '{"pr":true}\n'})
+        select({'sim/package-runner'}, base=target, event='pull_request')
+    print('PASS common selection uses actual inputs, downstream closure, contiguous waves, empty batches and PR ancestry')
+
+check_common_image_selection()
 
 def check_wave_handoff():
     workflow = yaml.safe_load((root / '.github/workflows/images.yml').read_text(encoding='utf-8'))

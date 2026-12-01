@@ -68,23 +68,6 @@ for (const [imagePath, source] of [
     failures.push(`${imagePath}: pnpm 版本由 frontend/package.json 声明`);
 }
 requireMatch(frontendDockerfilePath, frontendDockerfile, /\bpnpm (?:run )?build\b/, "Web 镜像必须使用工作区生产构建入口");
-const imageWorkflowPath = ".github/workflows/images.yml";
-const imageWorkflow = read(imageWorkflowPath).replaceAll("\r\n", "\n");
-const simBuildInputs = new Set([".dockerignore"]);
-for (const [, sources] of simDockerfile.matchAll(/^COPY (frontend\/[^\n]+) \S+$/gm)) {
-  for (const input of sources.trim().split(/\s+/)) {
-    const pattern = fs.statSync(path.join(ROOT, input)).isDirectory() ? `${input}/**` : input;
-    simBuildInputs.add(pattern);
-  }
-}
-for (const event of ["push", "pull_request"]) {
-  const eventBlock = imageWorkflow.split(`  ${event}:\n`)[1]?.split(/\n  \S/)[0] ?? "";
-  const paths = [...eventBlock.matchAll(/^      - "([^"]+)"$/gm)].map(([, pattern]) => pattern);
-  for (const input of simBuildInputs) {
-    if (!paths.some((pattern) => pattern === input || (pattern.endsWith("/**") && input.startsWith(pattern.slice(0, -2)))))
-      failures.push(`${imageWorkflowPath}: ${event} 未覆盖 sim/package-runner 输入 ${input}`);
-  }
-}
 if (/^\s*(?:ARG|ENV)\s+VITE_/m.test(frontendDockerfile)) {
   failures.push(`${frontendDockerfilePath}: 前端构建不得注入客户端配置`);
 }
