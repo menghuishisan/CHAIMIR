@@ -317,11 +317,14 @@ policy-controller-up: supply-chain-tools-pull ## 安装 Sigstore policy-controll
 	@set -euo pipefail; \
 		key_dir="$$($(call metadata-command,(Read-ChaimirEnvFile -Path '$(SUPPLY_CHAIN_CONFIG)' -RequiredKeys 'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR')['SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR']))"; \
 		public_key="$${key_dir%$$'\r'}/cosign.pub"; \
-		test -f "$$public_key" || { echo "缺少 $$public_key。请先用供应链流程生成 Cosign 公私钥,私钥不得提交。"; exit 1; }; \
+		test -s "$$public_key" || { echo "缺少 $$public_key。请先用供应链流程生成 Cosign 公私钥,私钥不得提交。"; exit 1; }; \
 		test -s "$(TLS_DIR)/tls.crt" || { echo "缺少 Harbor CA $(TLS_DIR)/tls.crt。请先完成 Cilium 引导或恢复。"; exit 1; }; \
-		kubectl get namespace cosign-system >/dev/null 2>&1 || kubectl create namespace cosign-system; \
-		kubectl -n cosign-system create secret generic cosign-public-key --from-file="cosign.pub=$$public_key" --dry-run=client -o yaml | kubectl apply -f -
-	kubectl -n cosign-system create configmap chaimir-registry-ca --from-file=ca-bundle.crt=$(TLS_DIR)/tls.crt --dry-run=client -o yaml | kubectl apply -f -
+		key_manifest=$$(kubectl -n cosign-system create secret generic cosign-public-key --from-file="cosign.pub=$$public_key" --dry-run=client -o yaml); \
+		ca_manifest=$$(kubectl -n cosign-system create configmap chaimir-registry-ca --from-file=ca-bundle.crt=$(TLS_DIR)/tls.crt --dry-run=client -o yaml); \
+		test -n "$$key_manifest" && test -n "$$ca_manifest" || { echo '准入信任对象渲染为空' >&2; exit 1; }; \
+		namespace=$$(kubectl get namespace cosign-system --ignore-not-found=true -o name); \
+		if [ -z "$$namespace" ]; then kubectl create namespace cosign-system; fi; \
+		printf '%s\n---\n%s\n' "$$key_manifest" "$$ca_manifest" | kubectl apply -f -
 	# webhook 控制器会维护 CA 与 namespaceSelector;Helm 4 必须使用客户端三方补丁,避免 SSA 字段所有权冲突。
 	# 平台仅用配置公钥验签,通过官方参数去除公共 keyless TUF 启动依赖。
 	$(SUPPLY_CHAIN_COMPOSE) run --rm --entrypoint sh helm -lc 'set -u; \

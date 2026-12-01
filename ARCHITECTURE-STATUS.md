@@ -1258,3 +1258,10 @@
 - 改用同一份凭据路径解析和提交实现，删除 Bash Secret 管道、Cilium 硬编码凭据路径及临时 Secret 文件。保留各阶段的目标、预拉取管理标签、Ingress 命名空间标签和 webhook 等待。Ingress 拒绝错误 context 与缺失凭据，固定 Namespace、Secret、Helm 和就绪检查使用同一个 Cilium kubeconfig。反查了 Make 与 Cilium 的真实入口、外部 Harbor Helm 的独立目标及后端动态命名空间凭据边界；未单独运行代理复审。
 - PASS：Windows PowerShell 5.1 完整 `deploy/tests/bootstrap-metadata.sh`（Make 的成功顺序、错误 context 和缺凭据零写入、渲染部分输出／打标／应用失败不继续；Cilium 缺失与已有 Ingress Namespace、查询失败、部分渲染失败和不落盘）。以合成凭据及隔离 kubeconfig 使用真实 `kubectl` 离线验证客户端渲染与预拉取本地打标。PowerShell AST、Bash 语法、11 项工程审计和 Git 差异检查通过。
 - NOT_RUN：PowerShell 7、托管 CI、真实 Harbor 凭据、Kubernetes 写入与准入、Ingress Helm 安装、Docker、真实组合及浏览器。未修改本机私有配置、正式镜像锁或真实环境。
+
+## 签名准入信任对象提交
+
+- 基线 `73bc78eb`：真实 `policy-controller-up` 的信任材料配方中，替身公钥渲染输出部分结果再退出 43，仍观察到 `apply`。旧命名空间查询也把任意错误当作缺失。
+- 保留 `policy-controller-up` 为唯一安装入口。配置公钥和 Cilium 已准备的 Harbor CA 都非空且渲染成功后，才检查命名空间并一次提交两份清单；提交失败停止 Helm 和后续策略应用，不承诺跨对象回滚。删除两条直通渲染管道，保留公钥签名、Harbor CA 与共享策略就绪门禁的职责。复核了 `dev-up`、独立安装入口及策略消费的公钥引用；未单独运行代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh`、Bash 语法、11 项工程审计及 Git 差异检查。覆盖只读取配置公钥、两份清单各自输出后失败、查询输出后失败、已有与缺失命名空间和成功单次提交。
+- NOT_RUN：真实 Helm、Kubernetes 写入与准入控制器、工作负载签名验收、Docker、浏览器和托管 CI。

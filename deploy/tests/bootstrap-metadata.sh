@@ -174,7 +174,7 @@ dry_run policy-controller-up
 grep -Fq '" apply base/admission/image-signature-policy.yaml' "$tmp/render"
 grep -Fq -- '--from-file=ca-bundle.crt=config/chaimir-tls/tls.crt' "$tmp/render"
 if grep -Eq 'RuntimeTls|create secret tls' "$tmp/render"; then echo 'policy controller owns application TLS' >&2; exit 1; fi
-export POLICY_KEY_RECIPE="$(sed -n '/key_dir=/,/create secret generic cosign-public-key/p' "$tmp/render")"
+export POLICY_KEY_RECIPE="$(sed -n '/key_dir=/,/^[[:blank:]]*# webhook /{ /^[[:blank:]]*# webhook /!p; }' "$tmp/render")"
 dry_run tls
 grep -Fq 'scripts/cilium-cluster.ps1 -Action RuntimeTls' "$tmp/render"
 [[ $(wc -l < "$tmp/render") -eq 1 ]]
@@ -389,11 +389,19 @@ def check_policy_public_key():
 set -euo pipefail
 kubectl() {
   case "$*" in
-    'get namespace cosign-system') ;;
+    'get namespace cosign-system --ignore-not-found=true -o name')
+      if [[ ${TRUST_FAILURE:-} == probe ]]; then printf 'namespace/cosign-system\n'; return 45; fi
+      if [[ ${TRUST_FAILURE:-} != missing-namespace ]]; then printf 'namespace/cosign-system\n'; fi ;;
+    'create namespace cosign-system') printf 'create\n' >> "$TRUST_TRACE" ;;
     '-n cosign-system create secret generic cosign-public-key '*)
       [[ $# == 10 && $7 == '--from-file=cosign.pub=keys with space/cosign.pub' ]]
-      cat 'keys with space/cosign.pub' ;;
-    'apply -f -') cat ;;
+      cat 'keys with space/cosign.pub'
+      if [[ ${TRUST_FAILURE:-} == key ]]; then return 43; fi ;;
+    '-n cosign-system create configmap chaimir-registry-ca '*)
+      [[ $# == 9 && $6 == '--from-file=ca-bundle.crt=config/chaimir-tls/tls.crt' ]]
+      cat config/chaimir-tls/tls.crt
+      if [[ ${TRUST_FAILURE:-} == ca ]]; then return 44; fi ;;
+    'apply -f -') printf 'write\n' >> "$TRUST_TRACE"; cat ;;
     *) return 42 ;;
   esac
 }
@@ -416,12 +424,21 @@ kubectl() {
         expected.parent.mkdir()
         config.write_text('SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=keys with space\n', encoding='ascii')
         args = [os.environ['METADATA_TEST_BASH'], '-c', prelude + '\n' + os.environ['POLICY_KEY_RECIPE']]
-        missing = subprocess.run(args, cwd=deploy, capture_output=True, timeout=15)
-        assert missing.returncode != 0 and b'keys with space/cosign.pub' in missing.stdout, missing
+        trace = deploy / 'trust-writes'
+        env = {**os.environ, 'TRUST_TRACE': 'trust-writes'}
+        missing = subprocess.run(args, cwd=deploy, env=env, capture_output=True, timeout=15)
+        assert missing.returncode != 0 and b'keys with space/cosign.pub' in missing.stdout and not trace.exists(), missing
         expected.write_text('configured public key', encoding='ascii')
-        result = subprocess.run(args, cwd=deploy, capture_output=True, timeout=15)
-        assert result.returncode == 0 and result.stdout == b'configured public key', result
-    print('PASS local admission uses only the configured Cosign public key and never falls back')
+        for failure, code in [('key', 43), ('ca', 44), ('probe', 45)]:
+            result = subprocess.run(args, cwd=deploy, env={**env, 'TRUST_FAILURE': failure}, capture_output=True, timeout=15)
+            assert result.returncode == code and not trace.exists(), (failure, result)
+        result = subprocess.run(args, cwd=deploy, env=env, capture_output=True, timeout=15)
+        assert result.returncode == 0 and result.stdout == b'configured public key\n---\nfixture CA\n', result
+        assert trace.read_text(encoding='ascii').splitlines() == ['write']
+        trace.unlink()
+        result = subprocess.run(args, cwd=deploy, env={**env, 'TRUST_FAILURE': 'missing-namespace'}, capture_output=True, timeout=15)
+        assert result.returncode == 0 and trace.read_text(encoding='ascii').splitlines() == ['create', 'write'], result
+    print('PASS local admission renders both configured trust objects before writing either')
 
 check_policy_public_key()
 
