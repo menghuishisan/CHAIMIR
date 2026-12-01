@@ -1,17 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+repo=$(cd .. && pwd -P)
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/bin/kubectl.cmd" "$tmp/snapshot.yaml" "$tmp/kubeconfig" "$tmp/dangling-kubeconfig" "$tmp/ingress-kubeconfig" "$tmp/school kubeconfig" "$tmp/cosign.pub" "$tmp/tls.crt" "$tmp/component-trace" "$tmp/component.env" "$tmp/recovery-trace" "$tmp/metrics-trace" "$tmp/pull-trace" "$tmp/pull.env" "$tmp/config.json" "$tmp/cilium-pull.ps1"; rmdir -- "$tmp/bin" "$tmp"' EXIT
+fixture="$tmp/repository"
+cleanup() {
+  if [[ -d $fixture && ! -L $fixture && $(cd -- "$fixture" && pwd -P) == "$(cd -- "$tmp" && pwd -P)/repository" ]]; then
+    find "$fixture" -depth -delete
+  fi
+  rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/bin/kubectl.cmd" "$tmp/snapshot.yaml" "$tmp/kubeconfig" "$tmp/dangling-kubeconfig" "$tmp/ingress-kubeconfig" "$tmp/school kubeconfig" "$tmp/cosign.pub" "$tmp/tls.crt" "$tmp/component-trace" "$tmp/component.env" "$tmp/recovery-trace" "$tmp/metrics-trace" "$tmp/pull-trace" "$tmp/pull.env" "$tmp/config.json" "$tmp/cilium-pull.ps1"
+  rmdir -- "$tmp/bin" "$tmp"
+}
+trap cleanup EXIT
 mkdir "$tmp/bin"
-# Make may launch native Windows PowerShell: use a path it can open as well.
-lock="$tmp/lock"
-if command -v cygpath >/dev/null; then lock=$(cygpath -am "$lock"); fi
+mkdir "$fixture"
+(
+  cd "$repo"
+  git ls-files -z -- deploy images/lib/ImageMetadata.psm1 images/infra/external-secrets/manifest.yaml |
+    xargs -0 cp --parents -t "$fixture" --
+)
+cd "$fixture/deploy"
+lock="$fixture/images/image-digests.lock"
 digest="sha256:$(printf '%064d' 1)"
 for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certgen base/chain-tools infra/snapshot-controller; do
-  printf '%s %s\n' "$image" "$digest" >> "$tmp/lock"
+  printf '%s %s\n' "$image" "$digest" >> "$lock"
 done
-dry_run() { make -n "IMAGE_DIGEST_LOCK=$lock" "$@" > "$tmp/render" 2>&1; }
+dry_run() { make -n "$@" > "$tmp/render" 2>&1; }
 (
   kubectl() {
     [[ $# == 2 && $1 == kustomize && $2 == overlays/* ]] || return 99
@@ -52,7 +66,11 @@ for host in Windows_NT Linux; do
   dry_run "OS=$host" image-attestations-generate
   grep -Eq "^$expected_shell -NoProfile .* -File scripts/image-attestations-generate\.ps1 .* -RefreshEnv " "$tmp/render"
 done
-dry_run external-secrets-up ingress-up gvisor-check snapshot-up || { cat "$tmp/render" >&2; exit 1; }
+dry_run external-secrets-up ingress-up gvisor-check metrics-up snapshot-up \
+  INGRESS_NGINX_DIGEST=fixture-image INGRESS_WEBHOOK_CERTGEN_DIGEST=fixture-image \
+  EXTERNAL_SECRETS_IMAGE=fixture-image EXTERNAL_SECRETS_VERSION=fixture-image GVISOR_CHECK_IMAGE=fixture-image \
+  chain-tools-image=fixture-image external-secrets-version=fixture-image locked-image=fixture-image || { cat "$tmp/render" >&2; exit 1; }
+if grep -Fq 'fixture-image' "$tmp/render"; then echo 'component recipe accepts an alternate image input' >&2; exit 1; fi
 for image in infra/external-secrets base/chain-tools infra/snapshot-controller; do
   grep -Fq "$image@$digest" "$tmp/render"
 done
@@ -64,9 +82,16 @@ grep -Fq -- '--namespace ingress-nginx' "$tmp/render"
 if grep -Fq -- '--namespace ingress-nginx --create-namespace' "$tmp/render"; then exit 1; fi
 grep -Fq -- '-f /workspace/deploy/charts/ingress-nginx/values.yaml' "$tmp/render"
 grep -Eq 'external-secrets/external-secrets --version "[0-9]+\.[0-9]+\.[0-9]+[^"]*"' "$tmp/render"
-printf 'base/chain-tools sha256:%064d\n' 2 >> "$tmp/lock"
-if dry_run gvisor-check; then echo 'conflicting image lock accepted' >&2; exit 1; fi
+cp "$lock" "$tmp/lock"
+alternate_lock="$tmp/lock"
+if command -v cygpath >/dev/null; then alternate_lock=$(cygpath -am "$alternate_lock"); fi
+printf 'base/chain-tools sha256:%064d\n' 2 >> "$lock"
+if dry_run gvisor-check "IMAGE_DIGEST_LOCK=$alternate_lock" "image-digest-lock=$alternate_lock"; then
+  echo 'conflicting image lock accepted' >&2
+  exit 1
+fi
 grep -Fq 'missing or invalid digest for base/chain-tools' "$tmp/render"
+echo 'PASS component recipes reject alternate Make image and lock inputs'
 SNAPSHOT_REAL_KUBECTL=$(command -v kubectl)
 CSI_RENDERED="$tmp/snapshot.yaml"
 isolated_kubeconfig="$tmp/kubeconfig"
@@ -310,17 +335,17 @@ SH
 chmod +x "$tmp/bin/kubectl"
 run_snapshot() (
   unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
-  PATH="$tmp/bin:$PATH" KUBECONFIG="$isolated_kubeconfig" make "IMAGE_DIGEST_LOCK=$lock" snapshot-up > "$tmp/render" 2>&1
+  PATH="$tmp/bin:$PATH" KUBECONFIG="$isolated_kubeconfig" make snapshot-up > "$tmp/render" 2>&1
 )
-: > "$tmp/lock"
+: > "$lock"
 if run_snapshot; then echo 'absent snapshot image accepted' >&2; exit 1; fi
 grep -Fq 'missing or invalid digest for infra/snapshot-controller' "$tmp/render"
 [[ ! -e "$CSI_RENDERED" ]]
-printf 'infra/snapshot-controller %s\n' "$digest" "$digest" > "$tmp/lock"
+printf 'infra/snapshot-controller %s\n' "$digest" "$digest" > "$lock"
 if run_snapshot; then echo 'duplicate snapshot image accepted' >&2; exit 1; fi
 grep -Fq 'missing or invalid digest for infra/snapshot-controller' "$tmp/render"
 [[ ! -e "$CSI_RENDERED" ]]
-printf 'infra/snapshot-controller %s\n' "$digest" > "$tmp/lock"
+printf 'infra/snapshot-controller %s\n' "$digest" > "$lock"
 if SNAPSHOT_RENDER_FAIL=1 run_snapshot; then echo 'snapshot renderer failure accepted' >&2; exit 1; fi
 grep -Fq 'Error 42' "$tmp/render"
 [[ ! -e "$CSI_RENDERED" ]]
@@ -409,7 +434,7 @@ grep -Fq -- '--namespace harbor -f /workspace/deploy/charts/harbor/values.yaml' 
 grep -Fq -- '--set-string harborAdminPassword="$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$HARBOR_DATABASE_PASSWORD"' "$tmp/render"
 export HARBOR_INSTALL_RECIPE="$(sed -n '/^set -eu;/,$p' "$tmp/render")"
 for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certgen base/chain-tools; do
-  printf '%s %s\n' "$image" "$digest" >> "$tmp/lock"
+  printf '%s %s\n' "$image" "$digest" >> "$lock"
 done
 (
   unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT KUBERNETES_MASTER
@@ -434,7 +459,7 @@ done
       explicit=("component-kubeconfig=$school_kubeconfig")
     fi
     GVISOR_CASE=$scenario make '.SHELLFLAGS=--noprofile -c' "runtime-kubeconfig=$runtime_file" \
-      "IMAGE_DIGEST_LOCK=$lock" "${explicit[@]}" "$target" > "$tmp/render" 2>&1 || status=$?
+      "${explicit[@]}" "$target" > "$tmp/render" 2>&1 || status=$?
     if [[ $(tr -d '\r' < "$tmp/render" | sed -n 's/^gvisor-step://p' | paste -sd ' ' -) != "$expected" ]] ||
        { [[ $code == 0 ]] && { [[ $status != 0 ]] || { [[ $target == gvisor-check ]] && ! grep -Fq 'gVisor 隔离生效' "$tmp/render"; }; }; } ||
        { [[ $code != 0 ]] && { [[ $status == 0 ]] || ! grep -Fq "Error $code" "$tmp/render" || grep -Fxq 'gVisor 隔离生效' "$tmp/render"; }; }; then
@@ -588,7 +613,7 @@ run_metrics() (
     esac
   )
   export -f docker kubectl
-  make '.SHELLFLAGS=--noprofile -c' "IMAGE_DIGEST_LOCK=$lock" metrics-up > "$tmp/render" 2>&1
+  make '.SHELLFLAGS=--noprofile -c' metrics-up > "$tmp/render" 2>&1
 )
 check_metrics() {
   local scenario=$1 code=$2 trace=$3
@@ -661,7 +686,7 @@ printf 'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=%s\n' "$pull_dir" > "$tmp/component.env
       export COMPONENT_CASE COMPONENT_CONFIG COMPONENT_CONTEXT
       : > "$COMPONENT_TRACE"
       status=success
-      make -j2 -o supply-chain-tools-pull '.SHELLFLAGS=--noprofile -c' "IMAGE_DIGEST_LOCK=$lock" \
+      make -j2 -o supply-chain-tools-pull '.SHELLFLAGS=--noprofile -c' \
         "runtime-kubeconfig=$local_config" "SUPPLY_CHAIN_CONFIG=$pull_dir/component.env" \
         "TLS_DIR=$pull_dir" SUPPLY_CHAIN_COMPOSE=fake_component_helm "${alternate[@]}" "$target" > "$tmp/render" 2>&1 || status=failure
       if [[ $status != "$expected_status" || $(paste -sd ' ' "$COMPONENT_TRACE") != "$expected" ]]; then
@@ -691,7 +716,7 @@ run_pull_projection() (
     printf 'helm\n' >> "$PULL_TRACE"
   }
   export -f fake_helm
-  make -j2 -o harbor-projects-ensure '.SHELLFLAGS=--noprofile -c' "IMAGE_DIGEST_LOCK=$lock" \
+  make -j2 -o harbor-projects-ensure '.SHELLFLAGS=--noprofile -c' \
     "SUPPLY_CHAIN_CONFIG=$pull_dir/pull.env" "runtime-kubeconfig=$PULL_INGRESS_CONFIG" SUPPLY_CHAIN_COMPOSE=fake_helm "$2" > "$tmp/render" 2>&1
 )
 run_ingress() { run_pull_projection "$1" ingress-up; }
@@ -774,6 +799,7 @@ echo 'PASS Cilium repairs only missing namespaces and stops before submitting fa
 # Parse actual rendered objects; Python/PyYAML is shared with release checks.
 export METADATA_TEST_BASH="$BASH"
 if command -v cygpath >/dev/null; then METADATA_TEST_BASH=$(cygpath -am "$BASH"); fi
+cd "$repo/deploy"
 python - <<'PY'
 import hashlib
 import json

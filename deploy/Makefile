@@ -16,12 +16,12 @@ unexport SUPPLY_CHAIN_TRIVY_IMAGE SUPPLY_CHAIN_TRIVY_DB_REPOSITORY SUPPLY_CHAIN_
 CILIUM_CLUSTER_SCRIPT := scripts/cilium-cluster.ps1
 DOCKER_RUNTIME_SCRIPT := scripts/docker-runtime.ps1
 DOCKER_RUNTIME_WATCHER_SCRIPT := scripts/docker-runtime-watcher.ps1
-IMAGE_DIGEST_LOCK := ../images/image-digests.lock
+override image-digest-lock := ../images/image-digests.lock
 override acceptance-overlay := overlays/acceptance
 # Resolve only the prerequisites of the requested target, using the supply-chain reader.
-metadata-shell := $(if $(filter Windows_NT,$(OS)),powershell,pwsh)
-metadata-command = $(metadata-shell) -NoProfile -Command "Import-Module ../images/lib/ImageMetadata.psm1 -ErrorAction Stop; $(1)"
-read-metadata = $(shell $(call metadata-command,$(1)))
+override metadata-shell := $(if $(filter Windows_NT,$(OS)),powershell,pwsh)
+override metadata-command = $(metadata-shell) -NoProfile -Command "Import-Module ../images/lib/ImageMetadata.psm1 -ErrorAction Stop; $(1)"
+override read-metadata = $(shell $(call metadata-command,$(1)))
 comma := ,
 runtime-context := kind-chaimir-cilium
 runtime-kubeconfig := config/supply-chain.kubeconfig
@@ -41,15 +41,12 @@ check-kubeconfig = set -eu; file="$(1)"; \
 		echo "$$file 的当前 context 必须为 $(runtime-context)" >&2; exit 1; \
 	fi
 sync-harbor-pull = $(metadata-shell) -NoProfile -Command "& { Import-Module ./scripts/lib/HarborPullSecret.psm1 -ErrorAction Stop; Sync-HarborPullSecrets -CredentialPath (Get-HarborPullConfigPath -ConfigPath '$(SUPPLY_CHAIN_CONFIG)') -Context '$(runtime-context)' -KubeconfigPath '$(runtime-kubeconfig)' -Namespaces $(1) $(2) }"
-locked-digest = $(or $(call read-metadata,(Read-ChaimirDigestLock -Path '$(IMAGE_DIGEST_LOCK)' -Required)['$(1)']),$(error $(IMAGE_DIGEST_LOCK): missing or invalid digest for $(1)))
-INGRESS_NGINX_DIGEST = $(call locked-digest,infra/ingress-nginx)
-INGRESS_WEBHOOK_CERTGEN_DIGEST = $(call locked-digest,infra/kube-webhook-certgen)
-GVISOR_CHECK_IMAGE = registry.chaimir.io/base/chain-tools@$(call locked-digest,base/chain-tools)
+override locked-digest = $(or $(call read-metadata,(Read-ChaimirDigestLock -Path '$(image-digest-lock)' -Required)['$(1)']),$(error $(image-digest-lock): missing or invalid digest for $(1)))
+override locked-image = registry.chaimir.io/$(1)@$(call locked-digest,$(1))
+override chain-tools-image = $(call locked-image,base/chain-tools)
 TLS_DIR := config/chaimir-tls
 POLICY_CONTROLLER_VERSION := 0.10.6
-EXTERNAL_SECRETS_MANIFEST := ../images/infra/external-secrets/manifest.yaml
-EXTERNAL_SECRETS_VERSION = $(or $(call read-metadata,(Get-ChaimirYamlValue -Lines (Get-ChaimirYamlBlock -Path '$(EXTERNAL_SECRETS_MANIFEST)' -BlockName upstream) -Key version).TrimStart('v')),$(error $(EXTERNAL_SECRETS_MANIFEST): missing upstream version))
-EXTERNAL_SECRETS_IMAGE = registry.chaimir.io/infra/external-secrets@$(call locked-digest,infra/external-secrets)
+override external-secrets-version = $(or $(call read-metadata,(Get-ChaimirYamlValue -Lines (Get-ChaimirYamlBlock -Path '../images/infra/external-secrets/manifest.yaml' -BlockName upstream) -Key version).TrimStart('v')),$(error External Secrets manifest: missing upstream version))
 # 多镜像预拉取 DaemonSet 会在一次准入请求中校验完整镜像集合,保持 fail-closed 并给签名层拉取保留足够时间。
 POLICY_CONTROLLER_WEBHOOK_TIMEOUT_SECONDS := 30
 POLICY_CONTROLLER_WEBHOOK_REPLICAS := 2
@@ -176,10 +173,10 @@ component-kubeconfig-check:
 .PHONY: external-secrets-up
 external-secrets-up: component-kubeconfig-check supply-chain-tools-pull ## 安装固定版本 External Secrets Operator 及其 CRD
 	$(call helm-install,$(component-kubeconfig)) \
-		-e EXTERNAL_SECRETS_RELEASE_IMAGE="$(EXTERNAL_SECRETS_IMAGE)" --entrypoint sh helm -lc 'set -eu; \
+		-e EXTERNAL_SECRETS_RELEASE_IMAGE="$(call locked-image,infra/external-secrets)" --entrypoint sh helm -lc 'set -eu; \
 		helm repo add external-secrets https://charts.external-secrets.io --force-update; \
 		helm repo update; \
-		helm upgrade --install external-secrets external-secrets/external-secrets --version "$(EXTERNAL_SECRETS_VERSION)" \
+		helm upgrade --install external-secrets external-secrets/external-secrets --version "$(external-secrets-version)" \
 			--namespace external-secrets --create-namespace --rollback-on-failure --timeout 10m \
 			--set installCRDs=true --set replicaCount=2 --set podDisruptionBudget.enabled=true \
 			--set webhook.replicaCount=2 --set webhook.podDisruptionBudget.enabled=true \
@@ -222,8 +219,8 @@ registry-pull-secret-sync: context-check harbor-projects-ensure ## 同步唯一 
 ingress-up: context-check ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
 	$(call sync-harbor-pull,'ingress-nginx',-NamespaceManifestPath 'charts/ingress-nginx/namespace.yaml')
 	$(call helm-install,$(runtime-kubeconfig)) \
-		-e INGRESS_NGINX_DIGEST=$(INGRESS_NGINX_DIGEST) \
-		-e INGRESS_WEBHOOK_CERTGEN_DIGEST=$(INGRESS_WEBHOOK_CERTGEN_DIGEST) --entrypoint sh helm -lc 'set -eu; \
+		-e INGRESS_NGINX_DIGEST=$(call locked-digest,infra/ingress-nginx) \
+		-e INGRESS_WEBHOOK_CERTGEN_DIGEST=$(call locked-digest,infra/kube-webhook-certgen) --entrypoint sh helm -lc 'set -eu; \
 		helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update; \
 		helm repo update; \
 		helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx --version 4.15.1 \
@@ -252,7 +249,7 @@ metrics-up: ## 安装官方 metrics-server(生产/标准集群路径,不放宽 k
 	if [ -z "$$ca_bundle" ]; then \
 		tmp=$$(mktemp -d); \
 		trap 'rm -f -- "$$tmp"/{ca.key,ca.crt,ca.srl,tls.key,tls.csr,tls.cnf,tls.crt}; rmdir -- "$$tmp"' EXIT; \
-		docker run --rm --pull never --network none --entrypoint sh --mount "type=bind,source=$$tmp,target=/out" $(GVISOR_CHECK_IMAGE) -ec ' \
+		docker run --rm --pull never --network none --entrypoint sh --mount "type=bind,source=$$tmp,target=/out" $(chain-tools-image) -ec ' \
 			openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 30 -subj "/CN=Chaimir metrics-server CA" -keyout /out/ca.key -out /out/ca.crt >/dev/null 2>&1; \
 			openssl req -newkey rsa:3072 -nodes -subj "/CN=metrics-server.kube-system.svc" -keyout /out/tls.key -out /out/tls.csr >/dev/null 2>&1; \
 			printf "%s\\n" "[v3_req]" "subjectAltName=DNS:metrics-server,DNS:metrics-server.kube-system,DNS:metrics-server.kube-system.svc,DNS:metrics-server.kube-system.svc.cluster.local" "extendedKeyUsage=serverAuth" > /out/tls.cnf; \
@@ -273,7 +270,7 @@ snapshot-up: ## 安装 CSI VolumeSnapshot CRD 与 snapshot-controller(不安装�
 	@set -euo pipefail; \
 	prerequisites=$$(kubectl kustomize components/csi-snapshotter); \
 	controller=$$(kubectl set image --local -f components/csi-snapshotter/snapshot-controller-deployment.yaml \
-		snapshot-controller=registry.chaimir.io/infra/snapshot-controller@$(call locked-digest,infra/snapshot-controller) -o yaml); \
+		snapshot-controller=$(call locked-image,infra/snapshot-controller) -o yaml); \
 	printf '%s\n---\n%s\n' "$$prerequisites" "$$controller" | kubectl apply -f -; \
 	kubectl -n kube-system rollout status deployment/snapshot-controller --timeout=180s
 
@@ -324,7 +321,7 @@ gvisor-up: runtime-kubeconfig-check ## 在自管 Kind 节点安装固定 gVisor 
 gvisor-check: component-kubeconfig-check ## 校验 RuntimeClass 就绪并起一个 gVisor 测试 Pod 验证内核隔离
 	$(with-component-kubeconfig) kubectl get runtimeclass gvisor
 	$(with-component-kubeconfig) kubectl -n kube-system delete pod gvisor-check --ignore-not-found --wait=true
-	@output=$$($(with-component-kubeconfig) kubectl -n kube-system run gvisor-check --rm -i --restart=Never --image=$(GVISOR_CHECK_IMAGE) \
+	@output=$$($(with-component-kubeconfig) kubectl -n kube-system run gvisor-check --rm -i --restart=Never --image=$(chain-tools-image) \
 		--overrides='{"spec":{"runtimeClassName":"gvisor","imagePullSecrets":[{"name":"chaimir-harbor-pull"}]}}' -- dmesg) || { \
 		status=$$?; printf '%s\n' "$$output" >&2; exit "$$status"; \
 	}; \
