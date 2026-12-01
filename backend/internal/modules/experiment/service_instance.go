@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/logging"
 )
 
 // CreateInstance 发起实验实例并并发编排 M2 沙箱与 M4 仿真资源。
@@ -121,6 +123,9 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		bound, err = tx.UpdateInstanceResources(ctx, id.TenantID, inst.ID, inst.ScopeRef, sandboxes, sims, targetStatus)
 		return err
 	}); err != nil {
+		if bound.ID == inst.ID && retainUnconfirmedBinding(ctx, inst, err) {
+			return InstanceDTO{}, errors.Join(createErr, err)
+		}
 		if createErr == nil {
 			if cleanupErr := s.destroyCreatedStageResources(ctx, inst, sandboxes, sims); cleanupErr != nil {
 				return InstanceDTO{}, apperr.ErrExperimentRecycleFailed.WithCause(errors.Join(err, cleanupErr))
@@ -138,6 +143,14 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		return InstanceDTO{}, err
 	}
 	return instanceDTOFromModel(inst, nil, stageDTOs(exp, inst, nil)), nil
+}
+
+func retainUnconfirmedBinding(ctx context.Context, inst ExperimentInstance, err error) bool {
+	if !errors.Is(err, db.ErrCommitOutcomeUnknown) {
+		return false
+	}
+	logging.ErrorContext(ctx, "experiment resource binding outcome unknown", err, slog.Int64("tenant_id", inst.TenantID), slog.Int64("instance_id", inst.ID), slog.String("scope_ref", inst.ScopeRef))
+	return true
 }
 
 // lockInstanceWithGroup 与成员变更共用小组锁；需要两把锁时始终先锁小组。
@@ -596,6 +609,9 @@ func (s *Service) controlInstance(ctx context.Context, instanceID int64, next in
 	updated, err := s.saveInstanceControl(ctx, previous, inst, next)
 	if err != nil {
 		if inst.ScopeRef != previous.ScopeRef {
+			if updated.ID == inst.ID && retainUnconfirmedBinding(ctx, inst, err) {
+				return InstanceDTO{}, err
+			}
 			err = errors.Join(err, s.recycleEngines(ctx, inst, "resume_persist_failed"))
 		}
 		return InstanceDTO{}, err

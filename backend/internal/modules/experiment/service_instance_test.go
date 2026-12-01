@@ -17,6 +17,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
@@ -80,6 +81,7 @@ type eventOutboxFailureProbe struct {
 	TxStore
 	eventbus.Bus
 	publishErr error
+	published  int
 	markErr    error
 	item       ExperimentEventOutbox
 	reason     string
@@ -90,6 +92,7 @@ func (p *eventOutboxFailureProbe) PrivilegedTx(ctx context.Context, fn func(cont
 }
 
 func (p *eventOutboxFailureProbe) Publish(context.Context, string, any) error {
+	p.published++
 	return p.publishErr
 }
 
@@ -833,6 +836,95 @@ func TestCreateRechecksBeforeBindingResources(t *testing.T) {
 	}
 }
 
+func TestResourceBindingCommitOutcome(t *testing.T) {
+	for _, entry := range []string{"create", "stage", "resume"} {
+		for _, outcome := range []string{"confirmed", "write failure", "uncertain write error", "rolled back", "unknown committed", "unknown not committed"} {
+			t.Run(entry+"/"+outcome, func(t *testing.T) {
+				store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+				store.exp.Components.Sims = []SimComponent{{ID: "next-sim"}}
+				store.exp.Components.Stages[0].Components.Sims = []string{"next-sim"}
+				sim := &checkpointLifecycleSim{store: store}
+				service.sim = sim
+				root := errors.New("binding failed")
+				if outcome != "confirmed" {
+					store.failureAt, store.failure = outcome, root
+				}
+				if strings.HasPrefix(outcome, "unknown") || outcome == "uncertain write error" {
+					store.failure = errors.Join(db.ErrCommitOutcomeUnknown, root)
+				}
+				pub := &eventOutboxFailureProbe{}
+				service.bus = pub
+				engine := &instanceControlSandbox{store: store, initial: entry == "create", onAction: func() {}}
+				stage := service.sandbox.(*checkpointLifecycleSandbox)
+				var err error
+				switch entry {
+				case "create":
+					store.exp.Status, store.exp.CollabMode, store.exp.Components.Stages = ExperimentStatusPublished, CollabModeSolo, nil
+					service.sandbox = engine
+					_, err = service.CreateInstance(ctx, 9, CreateInstanceRequest{})
+				case "stage":
+					store.inst.SandboxRefs = []SandboxRef{{SandboxID: 79, Stage: 1}}
+					_, err = service.ActivateStage(ctx, 21, 2)
+				case "resume":
+					store.inst.Status, store.exp.Components.Stages = InstanceStatusReleased, nil
+					service.sandbox = engine
+					_, err = service.ResumeInstance(ctx, 21)
+				}
+				if !errors.Is(err, store.failure) || (err == nil) != (outcome == "confirmed") {
+					t.Fatalf("binding error=%v, want=%v", err, store.failure)
+				}
+				wantDestroyed, wantRecycled, wantPublished := 0, 0, 0
+				if outcome == "write failure" || outcome == "uncertain write error" || outcome == "rolled back" {
+					if entry == "resume" {
+						wantRecycled = 1
+					} else {
+						wantDestroyed = 1
+					}
+				}
+				if outcome == "confirmed" {
+					wantPublished = 1
+				}
+				if engine.destroyed+stage.destroyed != wantDestroyed || engine.recycles != wantRecycled || pub.published != wantPublished || store.statusWrites != 0 {
+					t.Fatalf("destroy=%d recycle=%d publish=%d status writes=%d", engine.destroyed+stage.destroyed, engine.recycles, pub.published, store.statusWrites)
+				}
+				if sim.destroyed != wantDestroyed || sim.recycles != wantRecycled {
+					t.Fatalf("simulation cleanup: destroy=%d recycle=%d, want=%d/%d", sim.destroyed, sim.recycles, wantDestroyed, wantRecycled)
+				}
+				candidate := int64(91)
+				if entry == "stage" {
+					candidate = 81
+					if !slices.ContainsFunc(store.inst.SandboxRefs, func(ref SandboxRef) bool { return ref.SandboxID.Int64() == 79 }) {
+						t.Fatal("lost existing stage resource")
+					}
+				}
+				bound := slices.ContainsFunc(store.inst.SandboxRefs, func(ref SandboxRef) bool { return ref.SandboxID.Int64() == candidate })
+				if bound != (outcome == "confirmed" || outcome == "unknown committed") {
+					t.Fatalf("unexpected binding: %+v", store.inst)
+				}
+				if (len(store.inst.SimSessionRefs) != 0) != bound {
+					t.Fatalf("simulation binding differs from sandbox binding: %+v", store.inst)
+				}
+			})
+		}
+	}
+}
+
+func TestStageBindingCommitUncertaintyDoesNotProtectDuplicateResources(t *testing.T) {
+	store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+	engine := service.sandbox.(*checkpointLifecycleSandbox)
+	pub := &eventOutboxFailureProbe{}
+	service.bus = pub
+	winner := SandboxRef{SandboxID: 79, Stage: 2}
+	engine.onCreate = func() {
+		store.inst.SandboxRefs = []SandboxRef{winner}
+		store.failureAt, store.failure = "duplicate commit unknown", errors.Join(db.ErrCommitOutcomeUnknown, context.DeadlineExceeded)
+	}
+	_, err := service.ActivateStage(ctx, 21, 2)
+	if !errors.Is(err, context.DeadlineExceeded) || engine.destroyed != 1 || store.resourceWrites != 0 || pub.published != 0 || !reflect.DeepEqual(store.inst.SandboxRefs, []SandboxRef{winner}) {
+		t.Fatalf("duplicate candidate or winning binding changed: error=%v, destroyed=%d, writes=%d, publishes=%d, refs=%+v", err, engine.destroyed, store.resourceWrites, pub.published, store.inst.SandboxRefs)
+	}
+}
+
 func TestResumeRetainsUnrecycledPartialResources(t *testing.T) {
 	for _, change := range []string{"same run", "new run", "resource write failed", "cleanup succeeds"} {
 		t.Run(change, func(t *testing.T) {
@@ -1497,12 +1589,24 @@ func (s *checkpointLifecycleStore) TenantTx(ctx context.Context, tenantID int64,
 	}
 	s.inTx, s.locked = true, false
 	previous, results, eventCount := s.inst, append([]CheckpointResult(nil), s.results...), len(s.outbox)
+	writes := s.resourceWrites
 	defer func() { s.inTx, s.locked = false, false }()
-	if err := fn(ctx, s); err != nil {
-		s.inst, s.results, s.outbox = previous, results, s.outbox[:eventCount]
-		return err
+	err := fn(ctx, s)
+	if err == nil && s.locked && s.failureAt == "duplicate commit unknown" {
+		err = s.failure
 	}
-	return nil
+	if err == nil && s.resourceWrites != writes {
+		switch s.failureAt {
+		case "unknown committed":
+			return s.failure
+		case "rolled back", "unknown not committed":
+			err = s.failure
+		}
+	}
+	if err != nil {
+		s.inst, s.results, s.outbox = previous, results, s.outbox[:eventCount]
+	}
+	return err
 }
 
 func (s *checkpointLifecycleStore) GetInstance(context.Context, int64, int64) (ExperimentInstance, error) {
@@ -1556,7 +1660,7 @@ func (s *checkpointLifecycleStore) ListCheckpoints(context.Context, int64, int64
 }
 
 func (s *checkpointLifecycleStore) UpdateInstanceResources(_ context.Context, _, _ int64, scope string, sandboxes []SandboxRef, sims []SimSessionRef, status int16) (ExperimentInstance, error) {
-	if s.failureAt == "resource write failed" {
+	if s.failureAt == "resource write failed" || s.failureAt == "write failure" || s.failureAt == "uncertain write error" {
 		return ExperimentInstance{}, s.failure
 	}
 	s.resourceWrites++
@@ -1672,17 +1776,31 @@ func (checkpointLifecycleAudit) Write(context.Context, audit.Entry) error { retu
 
 type checkpointLifecycleSim struct {
 	contracts.SimService
-	params    map[string]any
-	destroyed int
+	params              map[string]any
+	destroyed, recycles int
+	store               *checkpointLifecycleStore
+	created             contracts.SimCreateSessionRequest
 }
 
 func (s *checkpointLifecycleSim) CreateSession(_ context.Context, req contracts.SimCreateSessionRequest) (contracts.SimSessionInfo, error) {
 	s.params = req.InitParams
+	s.created = req
 	return contracts.SimSessionInfo{SessionID: 82, TenantID: req.TenantID, SourceRef: req.SourceRef}, nil
 }
 
-func (s *checkpointLifecycleSim) DestroySession(context.Context, contracts.SimDestroySessionRequest) error {
+func (s *checkpointLifecycleSim) DestroySession(_ context.Context, req contracts.SimDestroySessionRequest) error {
+	if s.store != nil && (s.store.inTx || req.TenantID != s.created.TenantID || req.SourceRef != s.created.SourceRef || req.SessionID != 82) {
+		return errors.New("simulation compensation changed resource identity or held transaction")
+	}
 	s.destroyed++
+	return nil
+}
+
+func (s *checkpointLifecycleSim) RecycleByScopeRef(_ context.Context, req contracts.SimRecycleRequest) error {
+	if s.store == nil || s.store.inTx || req.TenantID != s.created.TenantID || req.SourceRef != s.created.SourceRef || req.ScopeRef != s.created.ScopeRef {
+		return errors.New("simulation compensation changed generation or held transaction")
+	}
+	s.recycles++
 	return nil
 }
 

@@ -88,6 +88,7 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 		return InstanceDTO{}, err
 	}
 	duplicateActivation := false
+	var bound ExperimentInstance
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		latest, err := lockInstanceWithGroup(ctx, tx, inst)
 		if err != nil {
@@ -100,7 +101,7 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 			return apperr.ErrExperimentInstanceStateInvalid
 		}
 		if stageResourcesCreated(latest, stage.Stage) {
-			inst = latest
+			bound = latest
 			duplicateActivation = true
 			return nil
 		}
@@ -124,9 +125,12 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 		}
 		latest.SandboxRefs = append(latest.SandboxRefs, sandboxes...)
 		latest.SimSessionRefs = append(latest.SimSessionRefs, simRefs...)
-		inst, err = tx.UpdateInstanceResources(ctx, id.TenantID, latest.ID, latest.ScopeRef, latest.SandboxRefs, latest.SimSessionRefs, InstanceStatusRunning)
+		bound, err = tx.UpdateInstanceResources(ctx, id.TenantID, latest.ID, latest.ScopeRef, latest.SandboxRefs, latest.SimSessionRefs, InstanceStatusRunning)
 		return err
 	}); err != nil {
+		if !duplicateActivation && bound.ID == inst.ID && retainUnconfirmedBinding(ctx, inst, err) {
+			return InstanceDTO{}, err
+		}
 		if cleanupErr := s.destroyCreatedStageResources(ctx, inst, sandboxes, simRefs); cleanupErr != nil {
 			return InstanceDTO{}, apperr.ErrExperimentRecycleFailed.WithCause(errors.Join(err, cleanupErr))
 		}
@@ -137,8 +141,9 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 			return InstanceDTO{}, cleanupErr
 		}
 	} else {
-		s.publishInstanceChanged(ctx, inst.TenantID, inst.ID)
+		s.publishInstanceChanged(ctx, bound.TenantID, bound.ID)
 	}
+	inst = bound
 	if err := s.store.TenantTx(ctx, inst.TenantID, func(ctx context.Context, tx TxStore) error {
 		checkpoints, err = tx.ListCheckpoints(ctx, inst.TenantID, inst.ID)
 		return err

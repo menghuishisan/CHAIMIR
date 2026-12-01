@@ -30,6 +30,9 @@ type DB struct {
 // TxFunc 是在事务内执行的函数签名。
 type TxFunc func(ctx context.Context, tx pgx.Tx) error
 
+// ErrCommitOutcomeUnknown marks a failed commit that may already have taken effect.
+var ErrCommitOutcomeUnknown = errors.New("数据库提交结果不明")
+
 // New 创建独立的应用池和特权池，并在启动阶段检查连通性。
 func New(ctx context.Context, cfg config.PostgresConfig) (*DB, error) {
 	if !hasPrivilegedCredentials(cfg.PrivilegedPostgresConfig) || strings.TrimSpace(cfg.PrivUser) == strings.TrimSpace(cfg.User) {
@@ -286,7 +289,14 @@ func runTx(ctx context.Context, pool *pgxpool.Pool, fn TxFunc) error {
 		}
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("提交事务前已取消: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
+		// Commit may lose its acknowledgement after the server has committed.
+		if !errors.Is(err, pgx.ErrTxCommitRollback) {
+			return fmt.Errorf("提交事务失败: %w: %w", ErrCommitOutcomeUnknown, err)
+		}
 		return fmt.Errorf("提交事务失败: %w", err)
 	}
 	return nil
