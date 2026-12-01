@@ -58,7 +58,6 @@ jobs:
         run: |
           set -euo pipefail
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-          git show "$GITHUB_SHA:images/image-digests.lock" > "$RUNNER_TEMP/source-image-digests.lock"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           previous_tip=$(git ls-remote --heads origin "refs/heads/$AUTOMATION_BRANCH" | cut -f1)
@@ -97,7 +96,7 @@ jobs:
         run: |
           ./images/sync-image-metadata.ps1 `
             -FragmentsPath $env:FRAGMENTS_PATH `
-            -ExpectedDigestLockPath (Join-Path $env:RUNNER_TEMP 'source-image-digests.lock')
+            -SourceCommit $env:GITHUB_SHA
 
       - name: 校验四个环境镜像投影
         shell: bash

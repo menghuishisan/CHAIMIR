@@ -1650,16 +1650,10 @@ def check_promotion_fragments():
         assert result.returncode != 0 and b'GetString' in result.stderr, result
         assert files_before() == rejected, result
         example.write_bytes(before[example])
-        for option in ('DigestLockPath', 'KustomizePaths', 'EnvPaths', 'AttestationEnvPaths', 'SimAdapterEnvKey'):
+        for option in ('DigestLockPath', 'KustomizePaths', 'EnvPaths', 'AttestationEnvPaths', 'SimAdapterEnvKey', 'ExpectedDigestLockPath'):
             result = promote(f' -{option} ignored')
             assert result.returncode != 0 and b'NamedParameterNotFound' in result.stderr, (option, result)
             assert files_before() == before, result
-        expected = repo / 'source.lock'
-        expected.write_bytes(f'service/backend sha256:{"f" * 64}\n'.encode('ascii'))
-        result = promote(' -ExpectedDigestLockPath ./source.lock')
-        assert result.returncode != 0 and b'service/backend' in result.stderr, result
-        assert files_before() == before, result
-        expected.write_bytes(before[lock])
         for invalid_proof, marker in (('', key), (f'{key}=[]\n{key}=[]\n', key),
                                       (f'{key}=["foreign/image"]\n', key), (f'{key}=[{{\n', 'ConvertFrom-Json')):
             write_config(original.replace(f'{key}=[]\n', invalid_proof))
@@ -1668,9 +1662,9 @@ def check_promotion_fragments():
             assert result.returncode != 0 and marker.encode('ascii') in result.stderr, result
             assert files_before() == rejected, result
         write_config(original)
-        result = promote(' -ExpectedDigestLockPath ./source.lock')
+        result = promote()
         assert result.returncode == 0 and lock.read_bytes() == ''.join(f'{name} {digest}\n' for name, digest in sorted(entries)).encode('ascii'), result
-        assert expected.read_bytes() == b'' and not local_config.exists(), result
+        assert not local_config.exists(), result
         base_bytes = base.read_bytes()
         assert base_bytes.startswith('# miroir v\u00e9rifi\u00e9\n'.encode('utf-8')) and not base_bytes.endswith(b'\n')
         assert all(f'sha256:{digit * 64}'.encode('ascii') in base_bytes for digit in ('a', 'b'))
@@ -1774,6 +1768,122 @@ def check_promotion_fragments():
 
 check_promotion_fragments()
 
+def check_hosted_promotion_source():
+    with tempfile.TemporaryDirectory(prefix='chaimir-promotion-source-') as directory:
+        repo = Path(directory)
+
+        def put(name, text):
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text.encode('utf-8'))
+            return path
+
+        def git(*args):
+            result = subprocess.run(['git', *args], cwd=repo, capture_output=True, check=True)
+            return result.stdout.decode().strip()
+
+        def digest(digit):
+            return 'sha256:' + digit * 64
+
+        def lock_entries(entries):
+            return ''.join(f'{name} {digest(digit)}\n' for name, digit in entries.items())
+
+        backend, builder, runtime, unrelated = 'service/backend', 'base/go-builder', 'base/runtime-min', 'base/chain-tools'
+        source_entries = {backend: 'a', builder: 'b', runtime: 'c', unrelated: 'f'}
+        for name in source_entries:
+            put(f'images/{name}/manifest.yaml', f'image: {name}\nsource:\n  type: platform-built\n'
+                'supply_chain:\n  deployable: true\n  pull_by_digest: true\n')
+            put(f'images/{name}/Dockerfile', 'ARG GO_BUILDER_IMAGE\nARG RUNTIME_IMAGE\nFROM ${GO_BUILDER_IMAGE}\n'
+                if name == backend else 'FROM scratch\n')
+        parser = 'images/lib/ImageMetadata.psm1'
+        action = 'deploy/ci/build-scan-sign-push/action.yml'
+        for name in (parser, action):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / name, repo / name)
+        sync = repo / 'images/sync-image-metadata.ps1'
+        shutil.copyfile(root / 'images/sync-image-metadata.ps1', sync)
+        lock = put('images/image-digests.lock', lock_entries(source_entries))
+        base = put('deploy/base/kustomization.yaml', 'images: []\n')
+        middleware = put('deploy/components/middleware/kustomization.yaml', 'images: []\n')
+        adapters = f'SIM_BACKEND_STDIO_ADAPTERS_JSON=[{{"image":"registry.example.test/{backend}@{digest("a")}"}}]\n'
+        example = put('backend/.env.example', adapters)
+        config = put('deploy/config/chaimir.env', 'IMAGE_REGISTRY=registry.example.test\n'
+                     'PLATFORM_IMAGE_ATTESTATIONS_JSON=[]\n' + adapters)
+        documents = (lock, base, middleware, example, config, repo / 'backend/.env')
+
+        def snapshot():
+            return {path: path.read_bytes() if path.exists() else None for path in documents}
+
+        git('init', '-q')
+        git('add', '.')
+        git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'source')
+        source = git('rev-parse', 'HEAD')
+        original = snapshot()
+        put('fragments/backend.lock', f'registry.example.test/{backend}@{digest("d")}\n')
+
+        def reset(overrides=None):
+            for path, contents in original.items():
+                if contents is not None:
+                    path.write_bytes(contents)
+            lock.write_bytes(lock_entries(source_entries | (overrides or {})).encode('ascii'))
+
+        def promote(reject=None, source_commit=source):
+            before = snapshot()
+            result = subprocess.run([powershell, '-NoProfile', '-Command',
+                '& $env:SYNC -RepoRoot $PWD.Path -FragmentsPath ./fragments -SourceCommit $env:SOURCE_COMMIT'],
+                cwd=repo, capture_output=True, env=os.environ | {'SOURCE_COMMIT': source_commit,
+                    'SYNC': str(sync)})
+            if reject:
+                assert result.returncode != 0 and reject.encode() in result.stderr, result
+                assert snapshot() == before, result
+            else:
+                assert result.returncode == 0 and f'{backend} {digest("d")}'.encode() in lock.read_bytes(), result
+
+        reset({builder: 'e'})
+        promote(reject=builder)
+        reset()
+        promote()
+        # Replaying an already promoted candidate is allowed.
+        promote()
+        reset({unrelated: 'e'})
+        promote()
+        assert f'{unrelated} {digest("e")}'.encode() in lock.read_bytes()
+        reset({builder: 'e'})
+        candidate = put('fragments/base.lock', f'registry.example.test/{builder}@{digest("e")}\n')
+        promote()
+        assert f'{builder} {digest("e")}'.encode() in lock.read_bytes()
+        reset({builder: '9'})
+        promote(reject=builder)
+        candidate.unlink()
+        reset({backend: 'e'})
+        promote(reject=backend)
+        reset()
+        lock.write_bytes(lock_entries({backend: 'a', runtime: 'c'}).encode('ascii'))
+        promote(reject=builder)
+        git('add', 'images/image-digests.lock')
+        git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'missing base')
+        missing_source = git('rev-parse', 'HEAD')
+        promote(reject=builder, source_commit=missing_source)
+        reset()
+        promote(reject=builder, source_commit=missing_source)
+        reset()
+        for name in (f'images/{backend}/manifest.yaml', f'images/{backend}/Dockerfile', parser, action):
+            path = repo / name
+            contents = path.read_bytes()
+            path.write_bytes(contents + b'\n# drift\n')
+            promote(reject=name)
+            path.write_bytes(contents)
+        manifest = repo / f'images/{builder}/manifest.yaml'
+        contents = manifest.read_text(encoding='ascii')
+        manifest.unlink()
+        promote(reject=builder)
+        put(f'images/{builder}/manifest.yaml', contents.replace('deployable: true', 'deployable: false') +
+            '  block_reason: retired\n')
+        promote(reject=builder)
+        print('PASS hosted promotion checks source definitions and direct base digests before writes')
+
+check_hosted_promotion_source()
+
 def check_wave_handoff():
     workflow = yaml.safe_load((root / '.github/workflows/images.yml').read_text(encoding='utf-8'))
     wave = yaml.safe_load((root / '.github/workflows/image-build-wave.yml').read_text(encoding='utf-8'))
@@ -1819,6 +1929,9 @@ def check_wave_handoff():
     assert promotion_download['with']['path'].startswith('${{ runner.temp }}/')
     assert sync['env']['FRAGMENTS_PATH'] == '${{ steps.' + promotion_download['id'] + '.outputs.download-path }}'
     assert '-FragmentsPath $env:FRAGMENTS_PATH' in sync['run']
+    assert '-SourceCommit $env:GITHUB_SHA' in sync['run']
+    branch = next(step for step in promotion_steps if step.get('id') == 'branch')
+    assert 'git merge-base --is-ancestor "$GITHUB_SHA" origin/main' in branch['run']
     with tempfile.TemporaryDirectory(prefix='chaimir-digest-wave-') as directory:
         workspace = Path(directory) / 'source'
         module = Path('images/lib/ImageMetadata.psm1')

@@ -4,7 +4,8 @@ param(
     [string]$RepoRoot = "",
     [Parameter(Mandatory = $true)]
     [string]$FragmentsPath,
-    [string]$ExpectedDigestLockPath = ""
+    [ValidatePattern('\A(?-i:[0-9a-f]{40})\z')]
+    [string]$SourceCommit
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,9 +13,69 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
     $RepoRoot = Join-Path $PSScriptRoot ".."
 }
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).ProviderPath
-Import-Module (Join-Path $PSScriptRoot "lib\ImageMetadata.psm1") -Force
+$metadataModule = Join-Path $PSScriptRoot "lib\ImageMetadata.psm1"
+Import-Module $metadataModule -Force
 
 $lockPath = Join-Path $RepoRoot "images\image-digests.lock"
+
+function Read-PromotionGitValue {
+    param([string[]]$Arguments)
+    $result = Invoke-ChaimirProcess -FilePath 'git' -Arguments $Arguments -WorkingDirectory $RepoRoot -TimeoutSeconds 30
+    if ($result.Code -ne 0) {
+        throw "无法核对发布提交 $SourceCommit ($($Arguments -join ' ')): $($result.Text)"
+    }
+    return $result.Stdout
+}
+
+function Assert-PromotionBuildFile {
+    param([string]$Path, [string]$SourcePath)
+    $sourceBlob = (Read-PromotionGitValue -Arguments @('rev-parse', '--verify', "${SourceCommit}:$SourcePath")).Trim()
+    $targetBlob = (Read-PromotionGitValue -Arguments @('hash-object', '--no-filters', '--', $Path)).Trim()
+    if ($sourceBlob -cne $targetBlob) {
+        throw "发布后构建定义已变化: $SourcePath；请从更新后的 main 重新发布。"
+    }
+}
+
+function Assert-HostedPromotionSource {
+    param([hashtable]$Catalog, [hashtable]$Fragments, [hashtable]$Current)
+
+    $sourceLock = "${SourceCommit}:images/image-digests.lock"
+    $expected = Read-ChaimirDigestLock -Path $sourceLock -Lines ((Read-PromotionGitValue -Arguments @('show', $sourceLock)) -split '\r?\n')
+    $built = @($Fragments.Keys | Where-Object { -not $Catalog[$_].Upstream })
+    if ($built.Count) {
+        $action = 'deploy/ci/build-scan-sign-push/action.yml'
+        Assert-PromotionBuildFile -Path $metadataModule -SourcePath 'images/lib/ImageMetadata.psm1'
+        Assert-PromotionBuildFile -Path (Join-Path $RepoRoot $action) -SourcePath $action
+    }
+    foreach ($image in $Fragments.Keys) {
+        if ($Current[$image] -cne $expected[$image] -and $Current[$image] -cne $Fragments[$image]) {
+            throw "镜像 $image 已在发布后发生变化；拒绝覆盖当前 digest，请从更新后的 main 重新发布。"
+        }
+        $entry = $Catalog[$image]
+        $manifest = "images/$image/manifest.yaml"
+        Assert-PromotionBuildFile -Path $entry.Manifest -SourcePath $manifest
+        if ($entry.Upstream) { continue }
+        $paths = Resolve-ChaimirImageBuildPaths -RepoRoot $RepoRoot -ManifestPath $entry.Manifest
+        $prefix = $RepoRoot.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
+        if (-not $paths.Dockerfile.StartsWith($prefix, [StringComparison]::Ordinal)) {
+            throw "镜像 $image 的 Dockerfile 不在发布仓库内"
+        }
+        $dockerfile = $paths.Dockerfile.Substring($prefix.Length).Replace('\', '/')
+        Assert-PromotionBuildFile -Path $paths.Dockerfile -SourcePath $dockerfile
+        $sources = Get-ChaimirImageBuildSources -ManifestPath $entry.Manifest -DockerfileText (Get-Content -LiteralPath $paths.Dockerfile -Raw)
+        foreach ($base in $sources.Values) {
+            if ($base.Contains('@')) { continue }
+            if (-not $Catalog.ContainsKey($base) -or -not $Catalog[$base].Deployable) {
+                throw "镜像 $image 的直接基座未登记或已退役: $base"
+            }
+            # 同批上游由构建波次注入，并接受与其他候选相同的自身冲突检查。
+            if ($Fragments.ContainsKey($base)) { continue }
+            if (-not $expected.ContainsKey($base) -or $Current[$base] -cne $expected[$base]) {
+                throw "镜像 $image 的直接基座 $base 缺少有效摘要或已变化；请从更新后的 main 重新发布。"
+            }
+        }
+    }
+}
 
 # Get-KustomizeLogicalImage 将部署占位名映射到镜像治理目录的逻辑名。
 function Get-KustomizeLogicalImage {
@@ -199,13 +260,8 @@ Invoke-ChaimirImageMetadataWrite -RepoRoot $RepoRoot -Operation {
     }
 
     $merged = Read-ChaimirDigestLock -Path $lockPath -Required
-    if ($ExpectedDigestLockPath) {
-        $expected = Read-ChaimirDigestLock -Path $ExpectedDigestLockPath -Required
-        foreach ($image in $fragments.Keys) {
-            if ($merged[$image] -ne $expected[$image] -and $merged[$image] -ne $fragments[$image]) {
-                throw "镜像 $image 已在发布后发生变化；拒绝覆盖当前 digest，请从更新后的 main 重新发布。"
-            }
-        }
+    if ($SourceCommit) {
+        Assert-HostedPromotionSource -Catalog $catalog -Fragments $fragments -Current $merged
     }
     # 正式锁只保留当前 catalog 中仍允许部署的镜像,避免旧 manifest 状态与部署引用并存。
     foreach ($image in @($merged.Keys)) {
