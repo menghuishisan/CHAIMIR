@@ -56,6 +56,7 @@
   post:
     tags: [sandbox]
     summary: 触发运行时接入自检
+    description: 本次终态、审计已写回且事件已发布时返回本次结果，通过与未通过以 selftest_status 区分；认领、写回或发布失败返回接口错误。
     operationId: sandboxRunRuntimeSelftest
     x-chaimir-audience: platform-admin
     security: [{ bearerAuth: [] }]

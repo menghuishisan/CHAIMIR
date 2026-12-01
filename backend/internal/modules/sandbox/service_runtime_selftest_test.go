@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -15,10 +17,13 @@ import (
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
+
+	"github.com/gin-gonic/gin"
 )
 
 func TestRuntimeProbeDefaultsAndTarget(t *testing.T) {
@@ -129,8 +134,7 @@ func TestRuntimeSelftestRechecksCurrentImageAdmission(t *testing.T) {
 
 func (s *selftestPlanStore) FinishRuntimeSelftest(_ context.Context, _ int64, _ string, status, runtimeStatus int16, detail []byte) (Runtime, error) {
 	s.status, s.runtimeStatus, s.detail = status, runtimeStatus, detail
-	// 终点在条件写回；此夹具不代表审计、通知或数据库已验收。
-	return Runtime{}, s.finishErr
+	return Runtime{SelftestStatus: status, Status: runtimeStatus, SelftestDetail: detail}, s.finishErr
 }
 
 type selftestPlanOrchestrator struct {
@@ -307,6 +311,118 @@ func TestRuntimeSelftestWritesExecutionAndCleanupResult(t *testing.T) {
 	}
 }
 
+func TestRuntimeSelftestChecksNativeSpecBeforeCreatingResources(t *testing.T) {
+	for _, scenario := range []string{"unregistered", "missing-query", "missing-deploy", "valid"} {
+		t.Run(scenario, func(t *testing.T) {
+			svc, base, _ := terminalRecheckFixture(t)
+			runtime := base.runtime
+			runtime.AdapterLevel, runtime.PluginRef = RuntimeAdapterLevelPlugin, "test-capability"
+			runtime.AdapterSpec.RuntimeContainer.PrepullCommand = []string{"toolchain"}
+			runtime.AdapterSpec.WorkspaceOps.Selftest = []string{"workspace"}
+			runtime.AdapterSpec.Selftest = map[string]any{
+				"query_target": "chain-id", "deploy_payload": map[string]any{"name": "example"},
+				"tx_payload": map[string]any{"method": "example"},
+			}
+			store := &selftestPlanStore{runtime: runtime, image: base.image}
+			o := &selftestPlanOrchestrator{}
+			capability := &runtimeSelftestCapability{}
+			bus := &sandboxCreationBus{}
+			svc.store, svc.orchestrator, svc.bus, svc.audit = store, o, bus, sandboxCreationAudit{}
+			svc.cfg = runtimeSelftestConfig(base.image.ImageURL)
+			svc.cfg.ReadyPollIntervalSeconds, svc.cfg.ChainRPCTimeoutSeconds = 1, 1
+			if scenario != "unregistered" {
+				svc.capabilities = chainCapabilityRegistry{
+					{level: RuntimeAdapterLevelPlugin, ref: runtime.PluginRef}: func(Orchestrator) chainCapabilityHandler { return capability },
+				}
+			}
+			switch scenario {
+			case "missing-query":
+				delete(runtime.AdapterSpec.Selftest, "query_target")
+			case "missing-deploy":
+				delete(runtime.AdapterSpec.Selftest, "deploy_payload")
+			}
+			ctx := tenant.WithContext(logging.WithTrace(context.Background(), "selftest-trace"), tenant.Identity{IsPlatform: true, AccountID: 10})
+			result, err := svc.RunRuntimeSelftest(ctx, runtime.ID)
+			if scenario == "valid" {
+				want := []string{"query:chain-id", "deploy", "tx", "query:chain-id", "reset", "query:chain-id"}
+				if err != nil || !o.cleaned || result.SelftestStatus != RuntimeSelftestPassed || !slices.Equal(capability.calls, want) {
+					t.Fatalf("valid native selftest: result=%+v clean=%v calls=%v err=%v", result, o.cleaned, capability.calls, err)
+				}
+			} else {
+				if o.plan.Sandbox.ID != 0 || o.cleaned || len(capability.calls) != 0 {
+					t.Errorf("invalid native spec touched resources: sandbox=%d cleanup=%v capability=%v", o.plan.Sandbox.ID, o.cleaned, capability.calls)
+				}
+				if err != nil || result.SelftestStatus != RuntimeSelftestFailed || result.RuntimeStatus != RuntimeStatusOnboarding || result.Detail.Stage != "capability" || result.Detail.TraceID != "selftest-trace" {
+					t.Errorf("did not return persisted failure: result=%+v err=%v", result, err)
+				}
+			}
+			if !store.started || store.status != result.SelftestStatus || !slices.Equal(bus.subjects, []string{contracts.SubjectSandboxRuntimeSelftestCompleted}) {
+				t.Fatalf("selftest lost attempt or completion: started=%v stored=%d subjects=%v", store.started, store.status, bus.subjects)
+			}
+		})
+	}
+}
+
+type runtimeSelftestCapability struct{ resetCapability }
+
+func (c *runtimeSelftestCapability) Deploy(context.Context, Sandbox, Runtime, map[string]any) (map[string]any, error) {
+	c.calls = append(c.calls, "deploy")
+	return nil, nil
+}
+
+func (c *runtimeSelftestCapability) SendTx(context.Context, Sandbox, Runtime, map[string]any) (map[string]any, error) {
+	c.calls = append(c.calls, "tx")
+	return nil, nil
+}
+
+func TestRuntimeSelftestHTTPResultRequiresWritebackAndPublish(t *testing.T) {
+	for _, scenario := range []string{"completed-failure", "writeback-failure", "audit-failure", "publish-failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			svc, base, _ := terminalRecheckFixture(t)
+			base.runtime.AdapterLevel, base.runtime.PluginRef = RuntimeAdapterLevelPlugin, "unregistered"
+			store := &selftestPlanStore{runtime: base.runtime, image: base.image}
+			bus := &sandboxCreationBus{}
+			audit := sandboxCreationAudit{}
+			switch scenario {
+			case "writeback-failure":
+				store.finishErr = errors.New("superseded attempt")
+			case "audit-failure":
+				audit.err = errors.New("audit unavailable")
+			case "publish-failure":
+				bus.err = errors.New("publish unavailable")
+			}
+			svc.store, svc.bus, svc.audit = store, bus, audit
+			svc.cfg = runtimeSelftestConfig(base.image.ImageURL)
+			router := gin.New()
+			router.POST("/runtimes/:id/selftest", (sandboxAPI{svc: svc}).runRuntimeSelftest)
+			request := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/runtimes/%d/selftest", base.runtime.ID), nil)
+			ctx := tenant.WithContext(logging.WithTrace(request.Context(), "selftest-trace"), tenant.Identity{IsPlatform: true, AccountID: 10})
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request.WithContext(ctx))
+			var envelope struct {
+				Code string                   `json:"code"`
+				Data *RuntimeSelftestResponse `json:"data"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if scenario != "completed-failure" {
+				wantPublications := 0
+				if scenario == "publish-failure" {
+					wantPublications = 1
+				}
+				if envelope.Code != apperr.ErrSandboxSelftestFailed.UserCode() || envelope.Data != nil || len(bus.subjects) != wantPublications {
+					t.Fatalf("incomplete operation exposed a terminal result: HTTP %d payload=%s emitted=%v", recorder.Code, recorder.Body, bus.subjects)
+				}
+				return
+			}
+			if recorder.Code != http.StatusOK || envelope.Code != apperr.CodeOK || envelope.Data == nil || envelope.Data.SelftestStatus != RuntimeSelftestFailed || envelope.Data.Detail.Stage != "capability" || envelope.Data.Detail.TraceID != "selftest-trace" || strings.Contains(recorder.Body.String(), "attempt_id") {
+				t.Fatalf("invalid public selftest result: HTTP %d payload=%s", recorder.Code, recorder.Body)
+			}
+		})
+	}
+}
+
 type platformSelftestStore struct {
 	Store
 	*terminalRecheckTx
@@ -443,11 +559,12 @@ func (s *sandboxAcceptedStore) ClaimSandboxResources(context.Context, int64, int
 type sandboxCreationBus struct {
 	eventbus.Bus
 	subjects []string
+	err      error
 }
 
 func (b *sandboxCreationBus) Publish(_ context.Context, subject string, _ any) error {
 	b.subjects = append(b.subjects, subject)
-	return nil
+	return b.err
 }
 
 type sandboxCreationAudit struct{ err error }

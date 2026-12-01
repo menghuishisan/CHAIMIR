@@ -57,7 +57,7 @@ export class SandboxApi {
     return this.client.patch(`/sandbox/runtimes/${encodePathSegment(runtimeId)}`, data)
   }
 
-  /** 长任务由 getRuntimeSelftest 观察，离页不取消服务端执行。 */
+  /** 等待本次自检终态；getRuntimeSelftest 只读取目录当前记录。 */
   async runRuntimeSelftest(runtimeId: string): Promise<SandboxRuntimeSelftestStatus> {
     return this.client.postWithoutClientTimeout(`/sandbox/runtimes/${encodePathSegment(runtimeId)}/selftest`)
   }

@@ -116,8 +116,8 @@ export default function PlatformRuntimeDetailPage() {
   )
 }
 
-const SELFTEST_POLL_INTERVAL_MS = 2_000
-const SELFTEST_POLL_TIMEOUT_MS = 180_000
+const PREPULL_POLL_INTERVAL_MS = 2_000
+const PREPULL_POLL_TIMEOUT_MS = 180_000
 
 function RuntimeDetail({
   runtimeId,
@@ -353,7 +353,7 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
         setPrepullStates((current) => ({ ...current, [image.id]: quickStatus }))
       }
 
-      const deadline = Date.now() + SELFTEST_POLL_TIMEOUT_MS
+      const deadline = Date.now() + PREPULL_POLL_TIMEOUT_MS
       let lastStatus: SandboxPrepullStatus | undefined = quickStatus
       while (mountedRef.current && Date.now() < deadline) {
         try {
@@ -368,7 +368,7 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
           if (triggerError && !started) throw triggerError
           if (queryError) throw error
           queryError = error
-          await wait(SELFTEST_POLL_INTERVAL_MS)
+          await wait(PREPULL_POLL_INTERVAL_MS)
           continue
         }
 
@@ -376,7 +376,7 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
         // 触发尚未落库时GET可能先读到上次终态,不能把它当作本次任务结果。
         if (!started && !triggeredStatus) {
           if (triggerError) throw triggerError
-          await wait(SELFTEST_POLL_INTERVAL_MS)
+          await wait(PREPULL_POLL_INTERVAL_MS)
           continue
         }
         setPrepullStates((current) => ({ ...current, [image.id]: lastStatus! }))
@@ -389,7 +389,7 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
           if (triggerError) throw triggerError
           throw new Error('预拉取没有完成,请读取进度后重试。')
         }
-        await wait(SELFTEST_POLL_INTERVAL_MS)
+        await wait(PREPULL_POLL_INTERVAL_MS)
       }
 
       if (!mountedRef.current) return
@@ -795,64 +795,11 @@ function useRuntimeSelftest(runtimeId: string, onDone: () => void) {
     actionInFlightRef.current = true
     setWorking(true)
     setActionError(undefined)
-    let started = false
-    let triggerError: unknown
-    let queryError: unknown
     try {
-      let triggeredResult: SandboxRuntimeSelftestStatus | undefined
-      const triggerPromise = api.sandbox.runRuntimeSelftest(runtimeId).then((status) => {
-        triggeredResult = status
-        return status
-      })
-      const quickResult = await Promise.race<SandboxRuntimeSelftestStatus | undefined>([
-        triggerPromise,
-        wait(500).then(() => undefined),
-      ])
-      triggerPromise.catch((error) => {
-        triggerError = error
-      })
+      const status = await api.sandbox.runRuntimeSelftest(runtimeId)
       if (!mountedRef.current) return
-
-      const deadline = Date.now() + SELFTEST_POLL_TIMEOUT_MS
-      let lastResult = quickResult
-      while (mountedRef.current && Date.now() < deadline) {
-        try {
-          const queriedResult = triggeredResult ?? (await api.sandbox.getRuntimeSelftest(runtimeId))
-          if (!mountedRef.current) return
-          lastResult = triggeredResult ?? queriedResult
-          queryError = undefined
-        } catch (error) {
-          if (!mountedRef.current) return
-          if (triggerError && !started) throw triggerError
-          if (queryError) throw error
-          queryError = error
-          await wait(SELFTEST_POLL_INTERVAL_MS)
-          continue
-        }
-
-        if (lastResult.detail.result === 'running') started = true
-        // POST的迟到完成结果属于本次自检;触发尚未确认时不能采纳GET读到的上次终态。
-        if (!started && !triggeredResult) {
-          if (triggerError) throw triggerError
-          await wait(SELFTEST_POLL_INTERVAL_MS)
-          continue
-        }
-        setResult(lastResult)
-        if (lastResult.selftest_status !== RuntimeSelftestStatus.PENDING) {
-          showSelftestResult(lastResult.selftest_status)
-          return
-        }
-        await wait(SELFTEST_POLL_INTERVAL_MS)
-      }
-
-      if (!mountedRef.current) return
-      if (queryError) throw queryError
-      if (started) {
-        toast.info('自检仍在进行,请稍后读取结果。')
-        return
-      }
-      if (triggerError) throw triggerError
-      toast.info('暂未读到本次自检结果,请稍后读取结果。')
+      setResult(status)
+      showSelftestResult(status.selftest_status)
     } catch (error) {
       if (mountedRef.current) {
         setActionError(userFacingErrorMessage(error, '暂时无法确认自检结果,请稍后读取结果。'))

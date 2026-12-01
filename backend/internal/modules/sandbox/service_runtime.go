@@ -317,13 +317,29 @@ func (s *Service) RunRuntimeSelftest(ctx context.Context, runtimeID int64) (Runt
 		}
 		return nil
 	}
-	err = runStage("prepare", "", 0, func() error {
-		archives, err := s.prepareRuntimeInitArchives(operationCtx, sb, plan.Runtimes)
-		if err != nil {
-			return err
-		}
-		return s.orchestrator.CreateSandboxResources(operationCtx, plan, archives)
-	})
+	var native runtimeCapabilitySelftest
+	if runtime.AdapterLevel >= RuntimeAdapterLevelStandard {
+		err = runStage("capability", "", 0, func() error {
+			var prepareErr error
+			native, prepareErr = s.capabilities.prepareSelftest(runtime)
+			return prepareErr
+		})
+	}
+	resourcesRequested := false
+	if err == nil {
+		err = runStage("prepare", "", 0, func() error {
+			archives, err := s.prepareRuntimeInitArchives(operationCtx, sb, plan.Runtimes)
+			if err != nil {
+				return err
+			}
+			if err := operationCtx.Err(); err != nil {
+				return err
+			}
+			// Create may leave partial resources even when it returns an error.
+			resourcesRequested = true
+			return s.orchestrator.CreateSandboxResources(operationCtx, plan, archives)
+		})
+	}
 	if err == nil {
 		// 私有执行目标必须真实支持清理命令,不能用旧工作区镜像的普通自检代替。
 		err = runStage("workspace", workspaceExecTarget(runtime), 0, func() error { return s.cleanWorkspaceBeforeAccess(operationCtx, sb, runtime) })
@@ -344,25 +360,27 @@ func (s *Service) RunRuntimeSelftest(ctx context.Context, runtimeID int64) (Runt
 			return execErr
 		})
 	}
-	if err == nil {
-		err = runStage("capability", runtimeExecTarget(runtime), 0, func() error { return s.runRuntimeCapabilitySelftest(operationCtx, plan) })
+	if err == nil && native.factory != nil {
+		err = runStage("capability", runtimeExecTarget(runtime), 0, func() error {
+			return s.runRuntimeCapabilitySelftest(operationCtx, plan, native)
+		})
 	}
 	operationCancel()
-	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), timeDurationSeconds(s.cfg.SelftestRecycleTimeoutSeconds))
-	defer cleanupCancel()
-	cleanupStarted := time.Now()
-	cleanupErr := s.orchestrator.DestroySandboxResources(cleanupCtx, sb)
-	if cleanupErr == nil {
-		cleanupErr = cleanupCtx.Err()
-	}
-	logPlatformSelftestStage(cleanupCtx, "cleanup", cleanupStarted, cleanupErr)
-	if cleanupErr != nil {
-		// 资源回收是自检完成条件,不能只记日志后把未清理的尝试标为通过。
-		logging.ErrorContext(cleanupCtx, "sandbox selftest cleanup failed", apperr.ErrSandboxSelftestFailed.WithCause(cleanupErr).LogString(), slog.Int64("tenant_id", 0), slog.Int64("runtime_id", runtimeID), slog.Int64("sandbox_id", sb.ID), slog.String("namespace", sb.Namespace))
-		if err == nil {
-			failureStage = "recycle"
+	if resourcesRequested {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), timeDurationSeconds(s.cfg.SelftestRecycleTimeoutSeconds))
+		cleanupStarted := time.Now()
+		cleanupErr := s.orchestrator.DestroySandboxResources(cleanupCtx, sb)
+		if cleanupErr == nil {
+			cleanupErr = cleanupCtx.Err()
 		}
-		err = errors.Join(err, fmt.Errorf("回收运行时自检资源失败: %w", cleanupErr))
+		logPlatformSelftestStage(cleanupCtx, "cleanup", cleanupStarted, cleanupErr)
+		if cleanupErr != nil {
+			if err == nil {
+				failureStage = "recycle"
+			}
+			err = errors.Join(err, fmt.Errorf("回收运行时自检资源失败: %w", cleanupErr))
+		}
+		cleanupCancel()
 	}
 	status, runtimeStatus := RuntimeSelftestPassed, RuntimeStatusAvailable
 	persistCtx, persistCancel := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
@@ -419,11 +437,7 @@ func (s *Service) RunRuntimeSelftest(ctx context.Context, runtimeID int64) (Runt
 	if detailErr != nil {
 		return RuntimeSelftestResponse{}, apperr.ErrSandboxSelftestFailed.WithCause(errors.Join(err, detailErr))
 	}
-	resp := RuntimeSelftestResponse{RuntimeID: ids.ID(runtimeID), SelftestStatus: updated.SelftestStatus, RuntimeStatus: updated.Status, Detail: publicDetail}
-	if err != nil {
-		return resp, apperr.ErrSandboxSelftestFailed.WithCause(err)
-	}
-	return resp, nil
+	return RuntimeSelftestResponse{RuntimeID: ids.ID(runtimeID), SelftestStatus: updated.SelftestStatus, RuntimeStatus: updated.Status, Detail: publicDetail}, nil
 }
 
 // runtimeSelftestCommands 返回运行时目录声明的完整接入自检顺序。
@@ -484,38 +498,47 @@ func runtimeSelftestPublicDetail(raw json.RawMessage) (RuntimeSelftestDetail, er
 	}, nil
 }
 
-// runRuntimeCapabilitySelftest 验证原生部署、可选交易、查询及重置后的能力恢复。
-func (s *Service) runRuntimeCapabilitySelftest(ctx context.Context, plan CreateSandboxPlan) error {
-	sb, runtime := plan.Sandbox, workspaceRuntimeForPlan(plan)
-	if runtime.AdapterLevel < RuntimeAdapterLevelStandard {
-		return nil
-	}
-	cap, err := s.resolveCapability(runtime)
+type runtimeCapabilitySelftest struct {
+	factory chainCapabilityFactory
+	target  string
+	deploy  map[string]any
+	tx      map[string]any
+}
+
+func (r chainCapabilityRegistry) prepareSelftest(runtime Runtime) (runtimeCapabilitySelftest, error) {
+	factory, err := r.lookup(runtime)
 	if err != nil {
-		return err
+		return runtimeCapabilitySelftest{}, err
 	}
 	target, err := runtimeReadinessQueryTarget(runtime)
 	if err != nil {
-		return err
+		return runtimeCapabilitySelftest{}, err
 	}
+	deploy, _ := runtime.AdapterSpec.Selftest["deploy_payload"].(map[string]any)
+	if len(deploy) == 0 {
+		return runtimeCapabilitySelftest{}, apperr.ErrSandboxSelftestSpecInvalid
+	}
+	tx, _ := runtime.AdapterSpec.Selftest["tx_payload"].(map[string]any)
+	return runtimeCapabilitySelftest{factory: factory, target: target, deploy: deploy, tx: tx}, nil
+}
+
+func (s *Service) runRuntimeCapabilitySelftest(ctx context.Context, plan CreateSandboxPlan, selftest runtimeCapabilitySelftest) error {
+	sb, runtime := plan.Sandbox, workspaceRuntimeForPlan(plan)
+	cap := selftest.factory(s.orchestrator)
 	// Kubernetes Ready 只表示容器探针通过，不能替代运行时声明的原生能力。
 	// 先以无副作用的 query_target 确认节点可服务，再执行会改变链状态的 deploy/tx。
-	if err := s.waitRuntimeCapabilityReady(ctx, cap, sb, runtime, target); err != nil {
+	if err := s.waitRuntimeCapabilityReady(ctx, cap, sb, runtime, selftest.target); err != nil {
 		return err
 	}
-	payload, ok := runtime.AdapterSpec.Selftest["deploy_payload"].(map[string]any)
-	if !ok || len(payload) == 0 {
-		return apperr.ErrSandboxSelftestSpecInvalid
-	}
-	if _, err := cap.Deploy(ctx, sb, runtime, payload); err != nil {
+	if _, err := cap.Deploy(ctx, sb, runtime, selftest.deploy); err != nil {
 		return err
 	}
-	if txPayload, ok := runtime.AdapterSpec.Selftest["tx_payload"].(map[string]any); ok && len(txPayload) > 0 {
-		if _, err := cap.SendTx(ctx, sb, runtime, txPayload); err != nil {
+	if len(selftest.tx) > 0 {
+		if _, err := cap.SendTx(ctx, sb, runtime, selftest.tx); err != nil {
 			return err
 		}
 	}
-	if _, err := cap.Query(ctx, sb, runtime, target); err != nil {
+	if _, err := cap.Query(ctx, sb, runtime, selftest.target); err != nil {
 		return err
 	}
 	return s.resetRuntimeForPlan(ctx, plan, plan.WorkspaceRuntimeInstance, cap)
