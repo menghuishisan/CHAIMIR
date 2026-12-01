@@ -142,7 +142,8 @@ function Invoke-ComposeTool {
         [string]$Tool,
         [string[]]$ToolArgs,
         [string]$Context,
-        [string]$PredicateFile
+        [string]$PredicateFile,
+        [string]$TrivyOutput
     )
     $composeArgs = @(
         "compose", "--project-name", "chaimir-supply-chain", "--env-file", $ConfigPath,
@@ -166,14 +167,32 @@ function Invoke-ComposeTool {
             $composeArgs += @('--volume', "${PredicateFile}:/predicate.json:ro")
         }
     }
-    $composeArgs += @($Tool) + $ToolArgs
+    $composeArgs += $Tool
     for ($attempt = 1; $attempt -le $ToolMaxAttempts; $attempt++) {
-        $result = Invoke-ChaimirDocker -Arguments $composeArgs `
+        $argsForAttempt = $composeArgs
+        if ($TrivyOutput) {
+            $directory, $name = $TrivyOutput.Split('/')
+            $attemptOutput = "$directory/.attempt-$attempt-$name"
+            $attemptPath = Join-Path $runDirectory $attemptOutput
+            $argsForAttempt += @($ToolArgs[0], '--output', "/evidence/$attemptOutput") + $ToolArgs[1..($ToolArgs.Length - 1)]
+        } else {
+            $argsForAttempt += $ToolArgs
+        }
+        $result = Invoke-ChaimirDocker -Arguments $argsForAttempt `
             -TimeoutSeconds $ToolTimeoutSeconds -WorkingDirectory (Join-Path $RepoRoot 'deploy') -Environment $environment
         if ($result.Text) { Write-Output $result.Text }
-        if ($result.Code -eq 0) { return }
-        if ($attempt -eq $ToolMaxAttempts) { throw "$Context 失败, exit=$($result.Code)" }
-        Write-Warning "$Context 失败, exit=$($result.Code), 将在 $ToolRetryDelaySeconds 秒后重试 ($attempt/$ToolMaxAttempts)"
+        $failure = if ($result.Code -ne 0) { "exit=$($result.Code)" } else { '' }
+        if ($TrivyOutput) {
+            $file = [IO.FileInfo]::new($attemptPath)
+            $hasOutput = $file.Exists -and $file.Length -gt 0
+            if (-not $failure -and -not $hasOutput) { $failure = "Trivy 未生成非空产物: $attemptPath" }
+            if ($hasOutput -and (-not $failure -or $attempt -eq $ToolMaxAttempts)) {
+                [IO.File]::Move($attemptPath, (Join-Path $runDirectory $TrivyOutput))
+            }
+        }
+        if (-not $failure) { return }
+        if ($attempt -eq $ToolMaxAttempts) { throw "$Context 失败, $failure" }
+        Write-Warning "$Context 失败, $failure, 将在 $ToolRetryDelaySeconds 秒后重试 ($attempt/$ToolMaxAttempts)"
         if ($ToolRetryDelaySeconds -gt 0) { Start-Sleep -Seconds $ToolRetryDelaySeconds }
     }
 }
@@ -281,18 +300,17 @@ foreach ($item in $items) {
     $artifactName = $item.Image.Replace("/", "_")
     $trivyName = "$artifactName.json"
     $trivyPath = Join-Path $trivyDir $trivyName
-    $trivyContainerPath = "/evidence/trivy/$trivyName"
     Write-Host "Attesting $canonicalRef via $registryEndpoint"
     try {
         $trivyArgs = @(
             "image", "--image-src", "remote", "--config", "/trivy.yaml",
-            "--format", "json", "--output", $trivyContainerPath
+            "--format", "json"
         )
         foreach ($skipFile in $entry.TrivySkipFiles) {
             $trivyArgs += @("--skip-files", $skipFile)
         }
         $trivyArgs += $toolRef
-        Invoke-ComposeTool -Tool "trivy" -ToolArgs $trivyArgs -Context "Trivy 扫描 $canonicalRef" *>> $scanLog
+        Invoke-ComposeTool -Tool "trivy" -ToolArgs $trivyArgs -Context "Trivy 扫描 $canonicalRef" -TrivyOutput "trivy/$trivyName" *>> $scanLog
     } catch {
         $counts = Get-TrivyHighCriticalCounts -Path $trivyPath
         $countDetail = if ($counts.High -ge 0 -and $counts.Critical -ge 0) {
@@ -313,10 +331,9 @@ foreach ($item in $items) {
     $sbomName = "$artifactName.cdx.json"
     $sbomFile = Join-Path $sbomDir $sbomName
     try {
-        $sbomArgs = @("image", "--image-src", "remote", "--format", "cyclonedx", "--output", "/evidence/sbom/$sbomName")
+        $sbomArgs = @("image", "--image-src", "remote", "--format", "cyclonedx")
         $sbomArgs += $toolRef
-        Invoke-ComposeTool -Tool "trivy" -ToolArgs $sbomArgs -Context "生成 SBOM $canonicalRef" *>> $scanLog
-        if (-not (Test-Path -LiteralPath $sbomFile -PathType Leaf)) { throw "Trivy 未生成 SBOM: $sbomFile" }
+        Invoke-ComposeTool -Tool "trivy" -ToolArgs $sbomArgs -Context "生成 SBOM $canonicalRef" -TrivyOutput "sbom/$sbomName" *>> $scanLog
     } catch {
         $blockedItems.Add([pscustomobject]@{
             image    = $item.Image

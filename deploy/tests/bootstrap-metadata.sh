@@ -881,16 +881,31 @@ function Invoke-ChaimirProcess {
     $operation = $Arguments[$toolIndex + 1]
     $options = ($Arguments[9..($toolIndex - 1)] -join '|')
     $password = $false
+    $failed = $false
     if ($tool -ceq 'trivy') {
         if ($toolIndex -ne 9 -or $operation -cne 'image') { throw 'Unexpected Trivy invocation' }
         $sourceIndex = [Array]::IndexOf($Arguments, '--image-src')
         if ($sourceIndex -lt 0 -or $Arguments[$sourceIndex + 1] -cne 'remote') { throw 'Trivy must scan the remote registry digest' }
         $output = $Arguments[[Array]::IndexOf($Arguments, '--output') + 1]
+        $hostOutput = Join-Path $Environment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] $output.Substring(10)
         if ($output -clike '/evidence/sbom/*.cdx.json') {
-            if ($env:OMIT_SBOM -ne '1') {
-                [IO.File]::WriteAllText((Join-Path $Environment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] $output.Substring(10)), $Arguments[-1])
+            $attemptMarker = Join-Path (Split-Path -Parent $hostOutput) '.first-attempt'
+            if ($env:SBOM_MODE -ceq 'failed-attempt' -and -not [IO.File]::Exists($attemptMarker)) {
+                [IO.File]::WriteAllText($attemptMarker, '')
+                [IO.File]::WriteAllText($hostOutput, $Arguments[-1])
+                $failed = $true
+            } elseif ($env:SBOM_MODE -ceq 'write') {
+                [IO.File]::WriteAllText($hostOutput, $Arguments[-1])
             }
-        } elseif ($Arguments[[Array]::IndexOf($Arguments, '--config') + 1] -cne '/trivy.yaml') { throw 'Trivy must use the canonical configuration' }
+        } else {
+            if ($Arguments[[Array]::IndexOf($Arguments, '--config') + 1] -cne '/trivy.yaml') { throw 'Trivy must use the canonical configuration' }
+            if ($env:EMPTY_SCAN_REPORT -eq '1') { [IO.File]::WriteAllText($hostOutput, '') }
+            elseif ($env:FAIL_SCAN_REPORT -eq '1') {
+                [IO.File]::WriteAllText($hostOutput, '{"Results":[{"Vulnerabilities":[{"Severity":"HIGH"}]}]}')
+                $failed = $true
+            }
+            else { [IO.File]::WriteAllText($hostOutput, '{}') }
+        }
     } elseif ($tool -ceq 'cosign') {
         $keyDir = $env:EXPECTED_KEY_DIR
         $mount = switch -CaseSensitive -Regex ($operation) {
@@ -947,7 +962,7 @@ function Invoke-ChaimirProcess {
         $contents = [IO.File]::ReadAllText($target) -creplace '(?m)^IMAGE_REGISTRY=.*$', 'IMAGE_REGISTRY=foreign.example.test'
         [IO.File]::WriteAllText($target, $contents)
     }
-    $failed = ($env:FAIL_VERIFY -eq '1' -and $verifyingFrontend)
+    $failed = $failed -or ($env:FAIL_VERIFY -eq '1' -and $verifyingFrontend)
     return @{Code = [int]$failed; Text = ''}
 }
 '''
@@ -976,14 +991,17 @@ function Invoke-ChaimirProcess {
                    '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -ToolMaxAttempts 1 -ToolTimeoutSeconds 17')
         delivery = repo / 'proof/delivery/fragments'
 
-        def start_attestation(fail=False, invocation=command, drift=False, env_drift=0, key_path=key_dir, omit_sbom=False, sign_gate=''):
+        def start_attestation(fail=False, invocation=command, drift=False, env_drift=0, key_path=key_dir,
+                              sbom_mode='write', sign_gate='', empty_scan_report=False, fail_scan_report=False):
             return subprocess.Popen([powershell, '-NoProfile', '-Command', invocation], cwd=repo,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log), 'EXPECTED_CONFIG': str(config),
                                                       'EXPECTED_KEY_DIR': str(key_path), 'EXPECTED_COSIGN_IMAGE': f'{registry}/cosign@{digest}',
                                                       'SUPPLY_CHAIN_COSIGN_IMAGE': 'ignored.example.test/cosign:mutable',
                                                       'ATTESTATION_SIGN_GATE': sign_gate,
-                                                      'OMIT_SBOM': '1' if omit_sbom else '0',
+                                                      'SBOM_MODE': sbom_mode,
+                                                      'EMPTY_SCAN_REPORT': '1' if empty_scan_report else '0',
+                                                      'FAIL_SCAN_REPORT': '1' if fail_scan_report else '0',
                                                       'FAIL_VERIFY': '1' if fail else '0',
                                                       'DRIFT_LOCK': '1' if drift else '0',
                                                       'DRIFT_ENV': str(env_drift)})
@@ -1077,12 +1095,32 @@ function Invoke-ChaimirProcess {
         stale_sbom = repo / 'upstream-proof/sbom/infra_upstream.cdx.json'
         stale_sbom.parent.mkdir(parents=True)
         stale_sbom.write_bytes(b'old SBOM')
-        result = attest(invocation=upstream_command, omit_sbom=True)
+        result = attest(invocation=upstream_command, sbom_mode='omit')
         assert result.returncode != 0 and not upstream_fragments.exists(), result
         assert stale_sbom.read_bytes() == b'old SBOM'
         assert not (evidence_path(result, 'sbom_dir') / stale_sbom.name).exists()
         omitted_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
         assert len(omitted_calls) == 2 and all(' trivy image ' in line for line in omitted_calls), omitted_calls
+        calls = tool_log.read_bytes()
+        retry = upstream_command.replace('-ToolMaxAttempts 1', '-ToolMaxAttempts 2 -ToolRetryDelaySeconds 0')
+        result = attest(invocation=retry, sbom_mode='failed-attempt')
+        assert result.returncode != 0 and not upstream_fragments.exists(), result
+        retry_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
+        assert len(retry_calls) == 3 and all(' trivy image ' in line for line in retry_calls), retry_calls
+        calls = tool_log.read_bytes()
+        result = attest(invocation=upstream_command, empty_scan_report=True)
+        assert result.returncode != 0 and not upstream_fragments.exists(), result
+        empty_report_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
+        assert len(empty_report_calls) == 1 and ' trivy image ' in empty_report_calls[0], empty_report_calls
+        calls = tool_log.read_bytes()
+        result = attest(invocation=upstream_command, fail_scan_report=True)
+        assert result.returncode != 0 and not upstream_fragments.exists(), result
+        blocked = json.loads(evidence_path(result, 'blocked_json').read_bytes())
+        assert 'HIGH=1, CRITICAL=0' in blocked['reason'], blocked
+        report = Path(blocked['trivy_report'])
+        assert json.loads(report.read_bytes())['Results'][0]['Vulnerabilities'][0]['Severity'] == 'HIGH'
+        failed_report_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
+        assert len(failed_report_calls) == 1 and ' trivy image ' in failed_report_calls[0], failed_report_calls
         calls = tool_log.read_bytes()
         result = attest(invocation=upstream_command)
         assert result.returncode == 0, result

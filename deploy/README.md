@@ -174,6 +174,8 @@ M2 快照能力分为两层:通用 `VolumeSnapshot` CRD/snapshot-controller 与�
 
 `-EvidenceDir` 指定证据根目录。每次重证在其中创建独立的运行目录，Trivy 只写入本次目录，Cosign 只读本次生成的 SBOM。日志、报告和汇总以输出路径为准；不会覆盖其他调用的本地证据。候选片段仍交付到显式指定的 `-DigestFragmentsDir`，不从证据文件推断发布资格。
 
+Trivy 每次尝试使用独立的输出路径；只有本次成功退出且生成非空报告或 SBOM 才继续。失败尝试的产物仅用于诊断，不能满足后续尝试的产物检查。
+
 ## Harbor 与供应链工具
 
 Harbor 是供应链启动根，不是平台的 `images/` 运行期镜像。按 [Harbor 引导说明](charts/harbor/README.md)暂存锁定的 Chart 归档和已签名的 OCI 引导包；组件与运行门禁见[镜像与容器设计](../docs/总-镜像与容器设计.md#harbor-供应链引导组件)。Helm 本身不安装到宿主机。先在 `config/chaimir.env` 填写 `SUPPLY_CHAIN_KUBECONFIG_HOST_PATH`,复制 `config/supply-chain.secret.env.example` 为 `config/supply-chain.secret.env` 并填写 Harbor 管理员密码、robot 凭据和 Cosign 私钥口令,再执行:
