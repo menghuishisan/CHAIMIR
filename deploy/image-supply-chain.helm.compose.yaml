@@ -1,0 +1,11 @@
+services:
+  helm:
+    environment:
+      KUBECONFIG: /kubeconfig
+    volumes:
+      - type: bind
+        source: ${SUPPLY_CHAIN_KUBECONFIG_HOST_PATH:?Helm installation requires an explicit kubeconfig file}
+        target: /kubeconfig
+        read_only: true
+        bind:
+          create_host_path: false

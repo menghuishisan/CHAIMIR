@@ -31,6 +31,7 @@ $digestLockPath = Join-Path $repoRoot "images\image-digests.lock"
 $registryCAPath = Join-Path $deployRoot "config\chaimir-tls\tls.crt"
 $registryKeyPath = Join-Path $deployRoot "config\chaimir-tls\tls.key"
 $composePath = Join-Path $deployRoot "image-supply-chain.compose.yaml"
+$helmComposePath = Join-Path $deployRoot "image-supply-chain.helm.compose.yaml"
 $composeEnvPath = Join-Path $deployRoot "config\chaimir.env"
 $trivyLockPath = Join-Path $deployRoot "ci\trivy.env"
 $runtimeKubeconfigPath = Join-Path $deployRoot "config\supply-chain.kubeconfig"
@@ -765,7 +766,7 @@ function Install-Cilium {
         try {
             Invoke-Native -FilePath "docker" -Arguments @(
                 "compose", "--project-name", "chaimir-supply-chain", "--env-file", $composeEnvPath,
-                "--env-file", $trivyLockPath, "-f", $composePath,
+                "--env-file", $trivyLockPath, "-f", $composePath, "-f", $helmComposePath,
                 "run", "--rm", "helm", "upgrade", "--install", "cilium", $ciliumChart,
                 "--namespace", "kube-system", "--values", "/workspace/deploy/charts/cilium/values.yaml",
                 "--set-string", "image.override=$registryHost/infra/cilium@$agentDigest",

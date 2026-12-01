@@ -74,7 +74,6 @@ services:
     # 使用同步 kubeconfig 中的 127.0.0.1:<port>，避免 bridge 网络访问 host.docker.internal 超时。
     network_mode: host
     environment:
-      KUBECONFIG: /kubeconfig
       HELM_PLUGINS: /workspace/deploy/helm-plugins
       HTTP_PROXY: ${SUPPLY_CHAIN_HTTP_PROXY:-}
       HTTPS_PROXY: ${SUPPLY_CHAIN_HTTPS_PROXY:-}
@@ -101,11 +100,6 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      - type: bind
-        source: ${SUPPLY_CHAIN_KUBECONFIG_HOST_PATH:-config/supply-chain.kubeconfig}
-        target: /kubeconfig
-        read_only: true
-
 volumes:
   trivy-cache:
     name: ${SUPPLY_CHAIN_TRIVY_CACHE_VOLUME:-chaimir-supply-chain-trivy-cache}

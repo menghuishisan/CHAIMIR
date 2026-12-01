@@ -189,7 +189,8 @@ make harbor-up
 make harbor-projects-ensure
 ```
 
-容器化 Helm 不读取宿主机隐含的当前 context。`make cilium-cluster-up` 会把平台运行集群写入被忽略的
+`make supply-chain-tools-check` 不需要集群配置。容器化 Helm 安装只挂载调用指定的 kubeconfig。
+`make cilium-cluster-up` 会把平台运行集群写入被忽略的
 `config/supply-chain.kubeconfig`，供本地验收发布、Ingress、External Secrets 和签名准入安装使用。
 `make harbor-up` 使用独立的[本次安装配置](../docs/总-部署架构设计.md#cilium-统一部署与验收基线)，不修改平台运行文件。
 

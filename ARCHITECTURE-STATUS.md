@@ -1320,3 +1320,9 @@
 - 基线 `dfe738d9`：从真实 `HarborTls` 分支和隔离 kubeconfig 复现，宿主只有 `docker-desktop` 时，Harbor 安装先导出尚不存在的 Kind context，形成首次引导的循环前置条件。
 - `harbor-up` 单次安装导出一个明确选择依赖目标且内嵌证书的文件，TLS、节点预置和 Helm 共用；只有 TLS 同步创建 Harbor Namespace。Chart 与 kubeconfig 分开交付并随调用清理。删除固定 Harbor 文件、旧配置键和双集群导出，平台 `Up`／`Start` 只生成运行文件，`Check`／`Edge` 不再生成。反查三个目标消费者、归档验签、节点导入校验和失败清理；未单独运行独立代理复审。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh`（真实 kubectl 离线 flatten，覆盖仅依赖 context、内嵌 CA、宿主文件不变、安装目标传递、并行工件隔离和失败短路）和 `deploy/tests/release.sh` 均退出 0；工程审计、PowerShell AST、Bash 语法及 Git 差异检查通过。NOT_RUN：真实 Harbor 安装、节点导入、Docker、数据库、真实组合、浏览器及托管 CI。
+
+## Helm 集群挂载的调用边界
+
+- 基线 `89cc4946`：真实 Compose 离线解析显示基础 Helm 服务总是绑定平台 kubeconfig，包括只查版本的入口，且未禁止创建缺失宿主路径。
+- 基础服务删除集群环境和挂载；Cilium、Ingress、ESO、签名准入及 Harbor 安装显式使用同一份安装覆盖，要求提供只读文件并禁止创建宿主路径。复核五个安装入口的目标选择，以及版本检查、镜像拉取和证明不加载该覆盖；未另跑独立代理复审。
+- PASS：真实 Compose 离线解析（基础服务忽略继承的集群参数、缺少安装输入时拒绝、正常及空格路径挂载）、完整 `deploy/tests/bootstrap-metadata.sh`（退出 0）、工程审计、PowerShell AST、Bash 语法及 Git 差异检查。NOT_RUN：Docker 容器、真实 Helm 安装、数据库、真实组合、浏览器及托管 CI。

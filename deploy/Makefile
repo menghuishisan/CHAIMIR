@@ -28,7 +28,7 @@ with-runtime-kubeconfig := KUBECONFIG="$(runtime-kubeconfig)"
 runtime-file-kubectl := $(with-runtime-kubeconfig) kubectl --context $(runtime-context)
 component-kubeconfig ?= $(runtime-kubeconfig)
 with-component-kubeconfig = KUBECONFIG="$(component-kubeconfig)"
-component-helm = SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$(component-kubeconfig)" $(SUPPLY_CHAIN_COMPOSE)
+helm-install = SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$(1)" $(SUPPLY_CHAIN_COMPOSE) -f image-supply-chain.helm.compose.yaml run --rm
 check-kubeconfig = set -eu; file="$(1)"; \
 	if ! test -f "$$file" || ! test -r "$$file" || \
 		! target=$$(KUBECONFIG="$$file" kubectl config view --minify -o 'jsonpath={.current-context}{"\n"}{.clusters[0].cluster.server}') || \
@@ -170,7 +170,7 @@ component-kubeconfig-check:
 .NOTPARALLEL: external-secrets-up policy-controller-up
 .PHONY: external-secrets-up
 external-secrets-up: component-kubeconfig-check supply-chain-tools-pull ## 安装固定版本 External Secrets Operator 及其 CRD
-	$(component-helm) run --rm \
+	$(call helm-install,$(component-kubeconfig)) \
 		-e EXTERNAL_SECRETS_RELEASE_IMAGE="$(EXTERNAL_SECRETS_IMAGE)" --entrypoint sh helm -lc 'set -eu; \
 		helm repo add external-secrets https://charts.external-secrets.io --force-update; \
 		helm repo update; \
@@ -216,7 +216,7 @@ registry-pull-secret-sync: context-check harbor-projects-ensure ## 同步唯一 
 .PHONY: ingress-up
 ingress-up: context-check ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
 	$(call sync-harbor-pull,'ingress-nginx',-NamespaceManifestPath 'charts/ingress-nginx/namespace.yaml')
-	SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$(runtime-kubeconfig)" $(SUPPLY_CHAIN_COMPOSE) run --rm \
+	$(call helm-install,$(runtime-kubeconfig)) \
 		-e INGRESS_NGINX_DIGEST=$(INGRESS_NGINX_DIGEST) \
 		-e INGRESS_WEBHOOK_CERTGEN_DIGEST=$(INGRESS_WEBHOOK_CERTGEN_DIGEST) --entrypoint sh helm -lc 'set -eu; \
 		helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update; \
@@ -341,7 +341,7 @@ policy-controller-up: component-kubeconfig-check supply-chain-tools-pull ## 安�
 		printf '%s\n---\n%s\n' "$$key_manifest" "$$ca_manifest" | kubectl apply -f -
 	# webhook 控制器会维护 CA 与 namespaceSelector;Helm 4 必须使用客户端三方补丁,避免 SSA 字段所有权冲突。
 	# 平台仅用配置公钥验签,通过官方参数去除公共 keyless TUF 启动依赖。
-	$(component-helm) run --rm --entrypoint sh helm -lc 'set -u; \
+	$(call helm-install,$(component-kubeconfig)) --entrypoint sh helm -lc 'set -u; \
 		for attempt in 1 2 3; do \
 			if helm repo add sigstore https://sigstore.github.io/helm-charts --force-update \
 				&& helm repo update \
@@ -427,12 +427,11 @@ harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经�
 		kubeconfig="$$host_work/harbor.kubeconfig"; \
 		powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action HarborTls -HarborKubeconfigPath "$$kubeconfig"; \
 		powershell -NoProfile -ExecutionPolicy Bypass -File scripts/initialize-harbor-bootstrap.ps1 -RepoRoot "$$repo" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -KubeconfigPath "$$kubeconfig" -OutputDirectory "$$host_work/chart"; \
-		SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$$kubeconfig" \
 		SUPPLY_CHAIN_HARBOR_EXTERNAL_URL="$$external_url" \
 		HARBOR_ADMIN_PASSWORD="$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
 		HARBOR_DATABASE_PASSWORD="$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
 		MSYS2_ARG_CONV_EXCL='*' \
-		$(SUPPLY_CHAIN_COMPOSE) run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD --volume "$$host_work/chart:/bootstrap:ro" \
+		$(call helm-install,$$kubeconfig) --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD --volume "$$host_work/chart:/bootstrap:ro" \
 			--env SUPPLY_CHAIN_HARBOR_EXTERNAL_URL --entrypoint sh helm -lc 'set -eu; \
 			helm upgrade --install --server-side=true --force-conflicts harbor /bootstrap/harbor \
 				--namespace harbor -f /workspace/deploy/charts/harbor/values.yaml \

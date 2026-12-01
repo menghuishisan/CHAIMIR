@@ -357,7 +357,10 @@ grep -Fq 'KUBECONFIG="config/supply-chain.kubeconfig" kubectl --context kind-cha
 grep -Fq -- "-Namespaces 'cosign-system','chaimir-system','chaimir-data','chaimir-prepull'" "$tmp/render"
 dry_run supply-chain-tools-check
 grep -Fq 'run --rm helm version' "$tmp/render"
-if grep -Eq 'HARBOR_(ADMIN|DATABASE)_PASSWORD' "$tmp/render"; then echo 'tool check receives Harbor passwords' >&2; exit 1; fi
+if grep -Eq 'HARBOR_(ADMIN|DATABASE)_PASSWORD|image-supply-chain\.helm\.compose\.yaml|SUPPLY_CHAIN_KUBECONFIG_HOST_PATH' "$tmp/render"; then
+  echo 'tool check receives install inputs' >&2
+  exit 1
+fi
 dry_run harbor-up
 grep -Fq 'scripts/initialize-harbor-bootstrap.ps1 ' "$tmp/render"
 grep -Fq 'run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD' "$tmp/render"
@@ -542,7 +545,8 @@ printf 'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=%s\n' "$pull_dir" > "$tmp/component.env
   export PATH="$tmp/bin:$PATH" COMPONENT_TRACE="$pull_dir/component-trace"
   export KUBECONFIG="$pull_dir/unrelated" SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$pull_dir/wrong-helm-target"
   fake_component_helm() {
-    [[ $SUPPLY_CHAIN_KUBECONFIG_HOST_PATH == "$COMPONENT_CONFIG" && $1 == run ]] || return 98
+    [[ $SUPPLY_CHAIN_KUBECONFIG_HOST_PATH == "$COMPONENT_CONFIG" &&
+       $1 == -f && $2 == image-supply-chain.helm.compose.yaml && $3 == run ]] || return 98
     echo helm >> "$COMPONENT_TRACE"
     if [[ $COMPONENT_CASE == helm-error ]]; then return 45; fi
   }
@@ -596,6 +600,7 @@ run_pull_projection() (
     printf 'SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=%s/missing\n' "$pull_dir" > "$tmp/pull.env"
   fi
   fake_helm() {
+    [[ $1 == -f && $2 == image-supply-chain.helm.compose.yaml && $3 == run ]] || return 98
     if [[ $SUPPLY_CHAIN_KUBECONFIG_HOST_PATH != "$PULL_INGRESS_CONFIG" ]]; then
       printf 'Unexpected Helm kubeconfig: got %q, expected %q\n' "$SUPPLY_CHAIN_KUBECONFIG_HOST_PATH" "$PULL_INGRESS_CONFIG" >&2
       return 1
@@ -740,15 +745,21 @@ for service in services.values():
     assert not any(mount['target'] in ('/workspace', '/var/run/docker.sock') or mount.get('source') in ('.', '..', './', '../')
                    for mount in service.get('volumes', [])), 'Do not project the repository or Docker socket'
 assert {mount['target'] for mount in services['cosign']['volumes']} == {'/docker-config', '/registry-ca/ca.crt'}
-assert {mount['target']: mount['source'] for mount in helm['volumes'] if mount['target'].startswith('/workspace/')} == {
+assert {mount['target']: mount['source'] for mount in helm['volumes']} == {
     '/workspace/deploy/charts': './charts', '/workspace/deploy/helm-plugins': './helm-plugins',
     '/workspace/deploy/scripts/external-secrets-post-renderer.sh': './scripts/external-secrets-post-renderer.sh',
 }
 scanner_config, = [mount for mount in services['trivy']['volumes'] if mount['target'] == '/trivy.yaml']
 assert scanner_config['source'] == './ci/trivy.yaml' and scanner_config['read_only'] is True
-kubeconfig, = [mount for mount in helm['volumes'] if mount['target'] == helm['environment']['KUBECONFIG']]
+assert 'KUBECONFIG' not in helm['environment']
+install = yaml.safe_load((root / 'deploy/image-supply-chain.helm.compose.yaml').read_bytes())['services']
+assert set(install) == {'helm'}
+assert install['helm']['environment'] == {'KUBECONFIG': '/kubeconfig'}
+kubeconfig, = install['helm']['volumes']
+assert kubeconfig['target'] == install['helm']['environment']['KUBECONFIG']
 assert kubeconfig['type'] == 'bind' and kubeconfig['read_only'] is True
-assert kubeconfig['source'] == '${SUPPLY_CHAIN_KUBECONFIG_HOST_PATH:-config/supply-chain.kubeconfig}'
+assert kubeconfig['bind']['create_host_path'] is False
+assert kubeconfig['source'].startswith('${SUPPLY_CHAIN_KUBECONFIG_HOST_PATH:?')
 
 def check_policy_public_key():
     prelude = r'''
@@ -983,6 +994,7 @@ powershell() {
 }
 docker() {
   local mount work
+  [[ $* == *'-f image-supply-chain.compose.yaml -f image-supply-chain.helm.compose.yaml run --rm '* ]]
   while [[ $1 != --volume ]]; do shift; done
   mount=$2
   [[ $mount == */chart:/bootstrap:ro ]]
@@ -2379,6 +2391,11 @@ if ($null -ne $dependencyDelete) { throw 'Cilium must not delete resources in th
 $install = $ast.Find({ param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Install-Cilium'
 }, $false)
+if ($install.Extent.Text -notmatch '"-f", \$composePath, "-f", \$helmComposePath,' -or
+    $ast.Extent.Text -notmatch '\$helmComposePath\s*=.*"image-supply-chain\.helm\.compose\.yaml"' -or
+    $install.Extent.Text -notmatch 'SetEnvironmentVariable\("SUPPLY_CHAIN_KUBECONFIG_HOST_PATH", \$runtimeKubeconfigPath, "Process"\)') {
+    throw 'Cilium Helm install must load the explicit runtime kubeconfig mount'
+}
 $policyApply = $install.FindAll({ param($node)
     $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-Native'
 }, $true) | ForEach-Object {
