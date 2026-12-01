@@ -1330,30 +1330,39 @@ def image_digest_artifacts():
     print('PASS publishing jobs install the shared pinned signer once before image builds')
 
     with tempfile.TemporaryDirectory(prefix='chaimir-digest-artifact-') as directory:
-        workspace = Path(directory)
+        workspace = Path(directory) / 'source'
+        runner_temp = Path(directory) / 'runner temp'
+        runner_temp.mkdir()
         (workspace / module_path).parent.mkdir(parents=True)
         shutil.copyfile(root / module_path, workspace / module_path)
-        output = workspace / 'github-output'
+        output = runner_temp / 'github-output'
         reference = 'registry.example.test:5000/service/cron@sha256:' + 'a' * 64
         command = "$ErrorActionPreference = 'Stop'\n" + producer['run']
 
-        def produce(value):
+        def produce(value, temp=str(runner_temp)):
             return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace, capture_output=True,
-                                  env=os.environ | {'GITHUB_OUTPUT': str(output), 'VERIFIED_REF': value})
+                                  env=os.environ | {'GITHUB_OUTPUT': str(output), 'VERIFIED_REF': value, 'RUNNER_TEMP': temp})
 
-        failed = produce(reference.upper())
-        assert failed.returncode != 0 and not output.exists() and not list(workspace.glob('**/*.lock')), failed
-        success = produce(reference)
-        assert success.returncode == 0, success
-        key, _, path = output.read_text(encoding='utf-8-sig').strip().partition('=')
-        assert key == 'path' and (workspace / path).read_bytes() == f'{reference}\n'.encode('ascii')
+        for failed in (produce(reference.upper()), produce(reference, temp='')):
+            assert failed.returncode != 0 and not output.exists() and not list(Path(directory).rglob('*.lock')), failed
+        outputs = set()
+        for verified_ref in (reference, reference.replace('/cron@', '/backend@')):
+            success = produce(verified_ref)
+            assert success.returncode == 0, success
+            key, _, value = output.read_text(encoding='utf-8-sig').splitlines()[-1].partition('=')
+            path = Path(value)
+            assert key == 'path' and path.is_absolute() and runner_temp in path.parents, value
+            assert path.read_bytes() == f'{verified_ref}\n'.encode('ascii')
+            outputs.add(path)
+        assert len(outputs) == 2 and outputs == set(runner_temp.rglob('*.lock'))
+        assert not list(workspace.rglob('*.lock'))
 
         # Run the real dependency resolution step without executing a build.
         for path in ('deploy/ci/trivy.env', 'images/image-digests.lock', 'images/service/backend/manifest.yaml',
                      'images/service/backend/Dockerfile'):
             (workspace / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(root / path, workspace / path)
-        candidates = workspace / 'build-inputs'
+        candidates = runner_temp / 'build-inputs'
         candidates.mkdir()
         candidate = candidates / 'base_go-builder.lock'
         registry = 'registry.example.test:5000'
@@ -1775,6 +1784,7 @@ def check_wave_handoff():
     wave_build = next(step for step in wave_steps if step.get('id') == 'build')
     assert wave_steps.index(wave_download) < wave_steps.index(wave_build)
     assert wave_download['if'] == "matrix.required_candidates != ''"
+    assert wave_download['with']['path'].startswith('${{ runner.temp }}/')
     assert wave_build['with']['candidate-fragments'] == '${{ steps.' + wave_download['id'] + '.outputs.download-path }}'
     assert wave_build['with']['required-candidates'] == '${{ matrix.required_candidates }}'
     for index in range(3):
@@ -1798,18 +1808,28 @@ def check_wave_handoff():
     upload = next(step for step in steps if step.get('id') == 'upload-digests')
     gate = next(step for step in steps if 'WAVE_0' in step.get('env', {}))
     assert steps.index(download) < steps.index(gate) < steps.index(upload)
-    assert 'if' not in gate and upload['with']['path'].rstrip('/') == download['with']['path']
+    downloaded_path = '${{ steps.' + download['id'] + '.outputs.download-path }}'
+    assert download['with']['path'].startswith('${{ runner.temp }}/')
+    assert 'if' not in gate and gate['env']['FRAGMENTS_PATH'] == upload['with']['path'] == downloaded_path
+    promotion = yaml.safe_load((root / '.github/workflows/image-metadata-promotion.yml').read_text(encoding='utf-8'))
+    promotion_steps = promotion['jobs']['promote']['steps']
+    promotion_download = next(step for step in promotion_steps if step.get('uses', '').startswith('actions/download-artifact@'))
+    sync = next(step for step in promotion_steps if './images/sync-image-metadata.ps1' in step.get('run', ''))
+    assert promotion_steps.index(promotion_download) < promotion_steps.index(sync)
+    assert promotion_download['with']['path'].startswith('${{ runner.temp }}/')
+    assert sync['env']['FRAGMENTS_PATH'] == '${{ steps.' + promotion_download['id'] + '.outputs.download-path }}'
+    assert '-FragmentsPath $env:FRAGMENTS_PATH' in sync['run']
     with tempfile.TemporaryDirectory(prefix='chaimir-digest-wave-') as directory:
-        workspace = Path(directory)
+        workspace = Path(directory) / 'source'
         module = Path('images/lib/ImageMetadata.psm1')
         (workspace / module).parent.mkdir(parents=True)
         shutil.copyfile(root / module, workspace / module)
-        fragments = workspace / download['with']['path']
+        fragments = Path(directory) / 'downloaded batch'
         fragments.mkdir()
         command = "$ErrorActionPreference = 'Stop'\n" + gate['run']
         env = os.environ | {'REGISTRY': 'registry.example.test', 'WAVE_0': '{"include":[{"logical":"service/backend"}]}',
                             'WAVE_1': '{"include":[{"logical":"service/frontend"}]}',
-                            'WAVE_2': '{"include":[]}'}
+                            'WAVE_2': '{"include":[]}', 'FRAGMENTS_PATH': str(fragments)}
 
         def run_gate():
             return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
@@ -1823,11 +1843,12 @@ def check_wave_handoff():
         result = run_gate()
         assert result.returncode != 0 and b'Verified registry' in result.stderr, result
         frontend.write_bytes(frontend.read_bytes().replace(b'foreign.example.test', b'registry.example.test'))
-        before = {file.relative_to(workspace): file.read_bytes() for file in workspace.rglob('*.lock')}
+        before = {file.name: file.read_bytes() for file in fragments.iterdir()}
         result = run_gate()
         assert result.returncode == 0, result
-        assert before == {file.relative_to(workspace): file.read_bytes() for file in workspace.rglob('*.lock')}
-    print('PASS common image matrix includes the snapshot controller and waves hand off the original fragments')
+        assert before == {file.name: file.read_bytes() for file in fragments.iterdir()}
+        assert not list(workspace.rglob('*.lock'))
+    print('PASS common image matrix includes the snapshot controller and waves hand off the original fragments outside source')
 
 check_wave_handoff()
 

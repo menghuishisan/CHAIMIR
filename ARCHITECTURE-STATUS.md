@@ -1398,3 +1398,9 @@
 - 基线 `b0711772`：执行实际解析步骤时，只声明 `base/go-builder` 为必需候选，把 `base/runtime-min` 的额外片段放入同一目录，旧步骤仍让后者覆盖了正式锁。用矩阵每项的必需候选清单决定是否下载和覆盖哪些锁项，删除独立的波次下载开关和全目录覆盖；下载步骤直接交付实际路径。共享 action 对照本次 Dockerfile 和 manifest 的直接构建依赖，缺失候选或声明无关依赖均在登录前失败；未选中的依赖继续使用正式锁。
 - 反向核对三次波次调用、四张服务镜像的无候选路径、共享解析不输出失败结果，以及聚合片段校验和签名门禁未变。未运行独立代理复审。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0，覆盖额外候选不覆盖、必需目录或片段缺失及无关依赖拒绝、无候选不读片段、实际矩阵与下载路径交接。四个关联工作流 `actionlint`、11 项工程审计、Bash 语法、镜像元数据校验（79 个 manifest、18 项待晋升）及 Git 差异检查通过。NOT_RUN：托管工件下载、真实 Docker、Harbor、空库、真实组合与浏览器。
+
+## 托管摘要工件与源码构建上下文
+
+- 基线 `d35d570a`：提取并执行共享构建 action 的真实摘要写入步骤，确认验签后的片段落在 checkout；通用波次也向 checkout 下载候选片段。根构建上下文不应包含这些交接工件。
+- 共享 action 改在 runner 临时目录写片段，三个后端服务、前端服务及通用镜像上传继续使用 action 输出；波次构建、通用批次校验与上传、元数据晋升都使用下载步骤实际返回的路径，删除 checkout 内目录和消费者对目录的重复推导。复查校验与上传顺序及服务消费者；未另运行独立代理复审。签名、片段格式、正式摘要锁和授权未变。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh` 和 `service-image-selection.py` 回归，覆盖真实写入和聚合校验步骤、缺临时目录或非法引用拒绝、带空格路径、同一作业连续写两个片段及三路下载交接。五个相关工作流 `actionlint`（旧版工具不识别的既有 `concurrency.queue` 除外）、11 项工程审计、Bash 语法、镜像元数据校验（79 个 manifest、18 项待晋升）与 Git 差异检查通过。严格离线镜像门禁：`staging` 和 `prod-saas` 通过，`acceptance` 和 `prod-school` 因正式锁缺 `infra/clamav` 拒绝。NOT_RUN：托管 Actions、真实 Docker、Harbor、数据库、真实组合与浏览器。

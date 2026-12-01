@@ -254,5 +254,7 @@ runs:
         VERIFIED_REF: ${{ steps.digest.outputs.digest_ref }}
       run: |
         Import-Module ./images/lib/ImageMetadata.psm1
-        $path = Write-ChaimirDigestFragment -Directory 'image-digest-artifacts' -Reference $env:VERIFIED_REF
+        if (-not $env:RUNNER_TEMP) { throw '缺少 runner 临时目录' }
+        $directory = Join-Path $env:RUNNER_TEMP 'image-digest-artifacts'
+        $path = Write-ChaimirDigestFragment -Directory $directory -Reference $env:VERIFIED_REF
         Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value ('path=' + $path) -Encoding utf8
