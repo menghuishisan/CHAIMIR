@@ -29,8 +29,6 @@ upstream:
   source_sha256: e59bc214c9c424b927c6c5ea97c594802d756d83dad92c5e7feafea4ba043614
   tempo_source_archive: https://codeload.github.com/grafana/tempo/tar.gz/refs/tags/v2.10.3
   tempo_source_sha256: f4f95d0f9cb035789645503185670be311c29fd3ea3d3443c302936f6b8993f7
-  builder_image: registry.chaimir.io/base/go-builder
-  builder_digest: sha256:46d92c9696e24102dd211235153b05362a58a9f3d2068a5384f8dde7c1bccfac
   sanitize_image: alpine:3.24.1
   sanitize_digest: sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
   runtime_image: gcr.io/distroless/base-nossl-debian13

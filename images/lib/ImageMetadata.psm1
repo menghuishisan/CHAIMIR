@@ -612,6 +612,14 @@ function Get-ChaimirImageBuildSources {
     if ($externalArg -and ($internal.Contains($externalArg) -or -not $sources.Contains($externalArg))) {
         throw "${ManifestPath}: upstream.build_base_arg 必须指向已声明的外部镜像参数"
     }
+    $builderImage = Get-ChaimirYamlValue -Lines $upstream -Key 'builder_image'
+    if ($builderImage) {
+        foreach ($source in $sources.Values) {
+            if (-not $source.Contains('@') -and ($builderImage -ceq $source -or $builderImage.EndsWith("/$source", [StringComparison]::Ordinal))) {
+                throw "${ManifestPath}: upstream.builder_image 不得重复声明内部基座 $source"
+            }
+        }
+    }
     return $sources
 }
 
@@ -665,6 +673,11 @@ function Resolve-ChaimirImageBuildPaths {
         [string]$ManifestPath
     )
     $build = Get-ChaimirYamlBlock -Path $ManifestPath -BlockName 'build'
+    foreach ($line in $build) {
+        if ($line -notmatch '^\s*(?:#.*)?$' -and $line -cnotmatch '^  (?:context|dockerfile):[ \t]+\S') {
+            throw "${ManifestPath}: build 只允许 context 和 dockerfile: $($line.Trim())"
+        }
+    }
     $contextValue = Get-ChaimirYamlValue -Lines $build -Key 'context'
     $dockerfileValue = Get-ChaimirYamlValue -Lines $build -Key 'dockerfile'
     $manifestDir = Split-Path -Parent $ManifestPath

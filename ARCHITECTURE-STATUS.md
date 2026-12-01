@@ -1451,3 +1451,10 @@
 
 - PASS（2026-12-02）：完整 deploy/tests/bootstrap-metadata.sh 退出 0，覆盖实际工作流路径导出、提交边界、入站与保留候选、真实 Git rebase 及四套 overlay；11 项工程审计、79 个 manifest 校验（18 项待晋升）、PowerShell AST、Bash 语法及 Git 差异检查通过。
 - NOT_RUN：托管 Actions、远端规则、Docker／BuildKit、Harbor、镜像启动、空库、Job／Pod、真实组合及浏览器。合并时的候选来源独立证明仍在任务池。
+
+## 内部构建基座唯一来源
+
+- 基线 `bd0a06a9`：`op-geth` 和 Grafana 已从共享解析器取得 `GO_BUILDER_IMAGE`，其 manifest 中固定的 builder 引用不参与实际注入；`op-geth` 的 `build.args` 同样无人读取。两张镜像删除这些重复定义，Dockerfile 声明依赖，正式锁或本批验证片段提供摘要，外部固定构建器仍由其 manifest 登记。共享路径及来源解析在输出构建参数前拒绝 `build.args` 和内部构建器的重复声明。
+- 反向复核本地构建、共享 CI action、镜像选择、晋升与元数据校验；未执行独立代理复审。旧实现接受被恢复的无效字段并写出构建参数；新回归确认拒绝且不写输出，并从真实 CI 步骤确认两张镜像采用候选 Registry 和摘要。
+- PASS（2026-12-02）：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0；镜像输入工具的 `go test ./... -count=1` 与 `go vet ./...`、11 项工程审计、79 个 manifest 校验（18 项待晋升）、PowerShell AST、Bash 语法及 Git 差异检查通过。
+- NOT_RUN：托管 Actions、真实 Docker／BuildKit、Harbor、镜像启动、空库、Job／Pod、真实组合及浏览器。正式锁与发布身份未改动。

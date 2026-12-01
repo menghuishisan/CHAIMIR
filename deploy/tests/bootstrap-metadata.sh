@@ -1409,6 +1409,35 @@ def image_digest_artifacts():
                                 capture_output=True, env=env | {'REQUIRED_CANDIDATES': '', 'CANDIDATE_FRAGMENTS': str(unrelated)})
         assert result.returncode == 0, result
         assert f'RUNTIME_IMAGE={registry}/base/runtime-min@{published_runtime}' in output.read_text(encoding='utf-8-sig').splitlines()
+
+        candidate.write_text(f'{registry}/base/go-builder@{digest}\n', encoding='ascii')
+        for image in ('runtime/op-geth', 'infra/grafana'):
+            for filename in ('manifest.yaml', 'Dockerfile'):
+                path = workspace / 'images' / image / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(root / 'images' / image / filename, path)
+            output.unlink(missing_ok=True)
+            result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
+                                    capture_output=True, env=env | {'LOGICAL_IMAGE': image})
+            assert result.returncode == 0, result
+            lines = output.read_text(encoding='utf-8-sig').splitlines()
+            assert f'GO_BUILDER_IMAGE={registry}/base/go-builder@{digest}' in lines, lines
+
+        manifest = workspace / 'images/runtime/op-geth/manifest.yaml'
+        clean = manifest.read_text(encoding='utf-8')
+        bogus_digest = 'sha256:' + 'b' * 64
+        for invalid, marker in (
+            (clean.replace('  dockerfile: Dockerfile\n', '  dockerfile: Dockerfile\n  args:\n'
+                           f'    GO_BUILDER_IMAGE: another.test/base/go-builder@{bogus_digest}\n'), b'args:'),
+            (clean.replace('upstream:\n', 'upstream:\n  builder_image: another.test/base/go-builder\n'
+                           f'  builder_digest: {bogus_digest}\n'), b'upstream.builder_image'),
+        ):
+            assert invalid != clean
+            manifest.write_text(invalid, encoding='utf-8')
+            output.unlink(missing_ok=True)
+            result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
+                                    capture_output=True, env=env | {'LOGICAL_IMAGE': 'runtime/op-geth'})
+            assert result.returncode != 0 and marker in result.stderr and not output.exists(), result
     print('PASS verified image fragments use one writer and only selected dependencies override the published lock')
 
     tag = 'candidate-test'
