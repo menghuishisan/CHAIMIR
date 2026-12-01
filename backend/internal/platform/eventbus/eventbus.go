@@ -28,7 +28,7 @@ type Bus interface {
 	// Publish 等待broker持久接收确认,不代表业务handler已完成。
 	Publish(ctx context.Context, subject string, payload any) error
 	// Subscribe 以主题和稳定队列标识注册持久订阅。
-	Subscribe(subject, queue string, handler Handler) (Subscription, error)
+	Subscribe(subject, queue string, handler Handler) error
 }
 
 // ManagedBus 由组合根管理消费、业务收尾与连接的关闭顺序。
@@ -45,77 +45,39 @@ type FanoutBus interface {
 	// PublishFanout 等待 JetStream 持久接收控制信号。
 	PublishFanout(ctx context.Context, subject string, payload any) error
 	// SubscribeFanout 为当前进程建立独立的临时消费,各进程都收到新信号。
-	SubscribeFanout(subject string, handler Handler) (Subscription, error)
+	SubscribeFanout(subject string, handler Handler) error
 }
 
 // Handler 处理一条事件消息。
 type Handler func(ctx context.Context, data []byte) error
 
-// Subscription 表示一个可取消的订阅。
-type Subscription interface {
-	// Unsubscribe 取消订阅。
-	Unsubscribe() error
-}
-
 type natsBus struct {
-	conn      *nats.Conn
-	js        jetstream.JetStream
-	cfg       deliveryConfig
-	ctx       context.Context
-	cancel    context.CancelFunc
-	mu        sync.Mutex
-	stopping  bool
-	subs      []Subscription
-	stopOnce  sync.Once
-	stopErr   error
-	closeOnce sync.Once
-	closeErr  error
+	conn          *nats.Conn
+	js            jetstream.JetStream
+	cfg           deliveryConfig
+	ctx           context.Context
+	cancel        context.CancelFunc
+	mu            sync.Mutex
+	stopping      bool
+	consumerStops []func() error
+	stopOnce      sync.Once
+	stopErr       error
+	closeOnce     sync.Once
+	closeErr      error
 }
 
-// durableSubscription 仅停止当前进程消费,保留broker端durable与确认进度。
-type durableSubscription struct {
-	consume jetstream.ConsumeContext
-	done    <-chan struct{}
-	cancel  context.CancelFunc
-	once    sync.Once
-}
-
-type fanoutSubscription struct {
-	consume      jetstream.ConsumeContext
-	done         <-chan struct{}
-	cancel       context.CancelFunc
-	js           jetstream.JetStream
-	stream       string
-	consumerName string
-	timeout      time.Duration
-	once         sync.Once
-	err          error
-}
-
-// Unsubscribe 停止本地投递并删除临时消费。
-func (s *fanoutSubscription) Unsubscribe() error {
-	s.once.Do(func() {
-		s.cancel()
-		s.consume.Stop()
-		<-s.done
-		ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
-		defer cancel()
-		s.err = s.js.DeleteConsumer(ctx, s.stream, s.consumerName)
-		if errors.Is(s.err, jetstream.ErrConsumerNotFound) {
-			s.err = nil
+// trackConsumer 在注册锁内登记；只有 StopConsumers 执行这些收尾操作。
+func (b *natsBus) trackConsumer(consume jetstream.ConsumeContext, cancel context.CancelFunc, cleanup func() error) {
+	done := consume.Closed()
+	b.consumerStops = append(b.consumerStops, func() error {
+		cancel()
+		consume.Stop()
+		<-done
+		if cleanup != nil {
+			return cleanup()
 		}
+		return nil
 	})
-	return s.err
-}
-
-// Unsubscribe 取消本地处理,不删除consumer或尚未确认的事件。
-func (s *durableSubscription) Unsubscribe() error {
-	s.once.Do(func() {
-		s.cancel()
-		s.consume.Stop()
-		<-s.done
-	})
-	return nil
 }
 
 // New 连接NATS并建立唯一持久流;不可用或配置冲突时启动失败。
@@ -193,25 +155,25 @@ func (b *natsBus) PublishFanout(ctx context.Context, subject string, payload any
 }
 
 // Subscribe 使用主题和队列的稳定摘要创建durable,从保留事件最早处恢复。
-func (b *natsBus) Subscribe(subject, queue string, handler Handler) (Subscription, error) {
+func (b *natsBus) Subscribe(subject, queue string, handler Handler) error {
 	if b == nil || b.js == nil {
-		return nil, fmt.Errorf("事件总线未初始化")
+		return fmt.Errorf("事件总线未初始化")
 	}
 	subject = strings.TrimSpace(subject)
 	queue = strings.TrimSpace(queue)
 	if !concreteSubject(subject) {
-		return nil, fmt.Errorf("事件主题非法")
+		return fmt.Errorf("事件主题非法")
 	}
 	if queue == "" {
-		return nil, fmt.Errorf("持久事件订阅必须提供稳定队列标识")
+		return fmt.Errorf("持久事件订阅必须提供稳定队列标识")
 	}
 	if handler == nil {
-		return nil, fmt.Errorf("事件处理器不能为空")
+		return fmt.Errorf("事件处理器不能为空")
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.stopping {
-		return nil, fmt.Errorf("事件总线已停止接收订阅")
+		return fmt.Errorf("事件总线已停止接收订阅")
 	}
 	name := durableName(subject, queue)
 	requestCtx, requestCancel := b.requestContext(b.ctx)
@@ -221,7 +183,7 @@ func (b *natsBus) Subscribe(subject, queue string, handler Handler) (Subscriptio
 	})
 	requestCancel()
 	if err != nil {
-		return nil, fmt.Errorf("建立持久订阅 %s/%s 失败: %w", subject, queue, err)
+		return fmt.Errorf("建立持久订阅 %s/%s 失败: %w", subject, queue, err)
 	}
 	subCtx, cancel := context.WithCancel(b.ctx)
 	consume, err := consumer.Consume(func(msg jetstream.Msg) { b.handleMessage(subCtx, subject, queue, msg, handler) }, jetstream.PullMaxMessages(1),
@@ -230,29 +192,28 @@ func (b *natsBus) Subscribe(subject, queue string, handler Handler) (Subscriptio
 		}))
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("订阅持久事件 %s/%s 失败: %w", subject, queue, err)
+		return fmt.Errorf("订阅持久事件 %s/%s 失败: %w", subject, queue, err)
 	}
-	sub := &durableSubscription{consume: consume, done: consume.Closed(), cancel: cancel}
-	b.subs = append(b.subs, sub)
-	return sub, nil
+	b.trackConsumer(consume, cancel, nil)
+	return nil
 }
 
 // SubscribeFanout 为当前进程建立独立临时消费,确保所有在线进程都收到信号。
-func (b *natsBus) SubscribeFanout(subject string, handler Handler) (Subscription, error) {
+func (b *natsBus) SubscribeFanout(subject string, handler Handler) error {
 	if b == nil || b.js == nil {
-		return nil, fmt.Errorf("事件总线未初始化")
+		return fmt.Errorf("事件总线未初始化")
 	}
 	subject = strings.TrimSpace(subject)
 	if !concreteSubject(subject) {
-		return nil, fmt.Errorf("广播主题非法")
+		return fmt.Errorf("广播主题非法")
 	}
 	if handler == nil {
-		return nil, fmt.Errorf("广播处理器不能为空")
+		return fmt.Errorf("广播处理器不能为空")
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.stopping {
-		return nil, fmt.Errorf("事件总线已停止接收订阅")
+		return fmt.Errorf("事件总线已停止接收订阅")
 	}
 	requestCtx, requestCancel := b.requestContext(b.ctx)
 	consumer, err := b.js.CreateConsumer(requestCtx, b.cfg.stream, jetstream.ConsumerConfig{
@@ -261,11 +222,11 @@ func (b *natsBus) SubscribeFanout(subject string, handler Handler) (Subscription
 	})
 	requestCancel()
 	if err != nil {
-		return nil, fmt.Errorf("建立广播消费 %s 失败: %w", subject, err)
+		return fmt.Errorf("建立广播消费 %s 失败: %w", subject, err)
 	}
 	info := consumer.CachedInfo()
 	if info == nil || info.Name == "" {
-		return nil, fmt.Errorf("广播消费 %s 缺少服务端名称", subject)
+		return fmt.Errorf("广播消费 %s 缺少服务端名称", subject)
 	}
 	subCtx, cancel := context.WithCancel(b.ctx)
 	consume, err := consumer.Consume(func(msg jetstream.Msg) {
@@ -275,21 +236,25 @@ func (b *natsBus) SubscribeFanout(subject string, handler Handler) (Subscription
 	}))
 	if err != nil {
 		cancel()
-		requestCtx, requestCancel := b.requestContext(context.Background())
-		deleteErr := b.js.DeleteConsumer(requestCtx, b.cfg.stream, info.Name)
-		requestCancel()
-		failures := []error{fmt.Errorf("订阅广播事件 %s 失败: %w", subject, err)}
-		if deleteErr != nil && !errors.Is(deleteErr, jetstream.ErrConsumerNotFound) {
-			failures = append(failures, fmt.Errorf("删除未使用的广播消费失败: %w", deleteErr))
+		startErr := fmt.Errorf("订阅广播事件 %s 失败: %w", subject, err)
+		if deleteErr := b.deleteFanoutConsumer(info.Name); deleteErr != nil {
+			return errors.Join(startErr, fmt.Errorf("删除未使用的广播消费失败: %w", deleteErr))
 		}
-		return nil, errors.Join(failures...)
+		return startErr
 	}
-	wrapped := &fanoutSubscription{
-		consume: consume, done: consume.Closed(), cancel: cancel, js: b.js, stream: b.cfg.stream,
-		consumerName: info.Name, timeout: b.cfg.requestTimeout,
+	name := info.Name
+	b.trackConsumer(consume, cancel, func() error { return b.deleteFanoutConsumer(name) })
+	return nil
+}
+
+func (b *natsBus) deleteFanoutConsumer(name string) error {
+	ctx, cancel := b.requestContext(context.Background())
+	defer cancel()
+	err := b.js.DeleteConsumer(ctx, b.cfg.stream, name)
+	if errors.Is(err, jetstream.ErrConsumerNotFound) {
+		return nil
 	}
-	b.subs = append(b.subs, wrapped)
-	return wrapped, nil
+	return err
 }
 
 // StopConsumers 取消并等待全部处理器，连接保持可发布以完成业务收尾。
@@ -300,13 +265,15 @@ func (b *natsBus) StopConsumers() {
 	b.stopOnce.Do(func() {
 		b.mu.Lock()
 		b.stopping = true
+		stops := b.consumerStops
+		b.consumerStops = nil
 		b.mu.Unlock()
 		b.cancel()
 		var tasks sync.WaitGroup
-		failures := make([]error, len(b.subs))
-		for i, sub := range b.subs {
+		failures := make([]error, len(stops))
+		for i, stop := range stops {
 			tasks.Go(func() {
-				if err := sub.Unsubscribe(); err != nil {
+				if err := stop(); err != nil {
 					failures[i] = fmt.Errorf("停止事件订阅失败: %w", err)
 				}
 			})

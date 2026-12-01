@@ -15,30 +15,28 @@ import (
 const experimentEventQueue = "experiment-workers"
 
 // SubscribeEvents 注册实验模块需要消费的跨模块事件。
-func SubscribeEvents(bus eventbus.Bus, svc *Service) ([]eventbus.Subscription, error) {
+func SubscribeEvents(bus eventbus.Bus, svc *Service) error {
 	if bus == nil {
-		return nil, apperr.ErrEventBusMissing
+		return apperr.ErrEventBusMissing
 	}
 	if svc == nil {
-		return nil, apperr.ErrEventServiceMissing
+		return apperr.ErrEventServiceMissing
 	}
-	subs := make([]eventbus.Subscription, 0, 5)
-	if err := subscribeExperimentEvent(bus, &subs, contracts.SubjectJudgeCompleted, handleJudgeCompletedEvent(svc)); err != nil {
-		return nil, err
+	for _, event := range []struct {
+		subject string
+		handle  eventbus.Handler
+	}{
+		{contracts.SubjectJudgeCompleted, handleJudgeCompletedEvent(svc)},
+		{contracts.SubjectJudgeFailed, handleJudgeFailedEvent(svc)},
+		{contracts.SubjectSandboxRecycled, handleSandboxRecycledEvent(svc)},
+		{contracts.SubjectSandboxFailed, handleSandboxFailedEvent(svc)},
+		{contracts.SubjectTeachingCourseEnded, handleCourseEndedEvent(svc)},
+	} {
+		if err := bus.Subscribe(event.subject, experimentEventQueue, event.handle); err != nil {
+			return fmt.Errorf("订阅 experiment 事件 %s 失败: %w", event.subject, err)
+		}
 	}
-	if err := subscribeExperimentEvent(bus, &subs, contracts.SubjectJudgeFailed, handleJudgeFailedEvent(svc)); err != nil {
-		return nil, err
-	}
-	if err := subscribeExperimentEvent(bus, &subs, contracts.SubjectSandboxRecycled, handleSandboxRecycledEvent(svc)); err != nil {
-		return nil, err
-	}
-	if err := subscribeExperimentEvent(bus, &subs, contracts.SubjectSandboxFailed, handleSandboxFailedEvent(svc)); err != nil {
-		return nil, err
-	}
-	if err := subscribeExperimentEvent(bus, &subs, contracts.SubjectTeachingCourseEnded, handleCourseEndedEvent(svc)); err != nil {
-		return nil, err
-	}
-	return subs, nil
+	return nil
 }
 
 // handleSandboxFailedEvent 解码 M2 启动或个性化初始化失败事件。
@@ -56,16 +54,6 @@ func handleSandboxFailedEvent(svc *Service) eventbus.Handler {
 		}
 		return svc.HandleSandboxFailed(ctx, event)
 	}
-}
-
-// subscribeExperimentEvent 注册单个主题并保留订阅句柄。
-func subscribeExperimentEvent(bus eventbus.Bus, subs *[]eventbus.Subscription, subject string, handler eventbus.Handler) error {
-	sub, err := bus.Subscribe(subject, experimentEventQueue, handler)
-	if err != nil {
-		return fmt.Errorf("订阅 experiment 事件 %s 失败: %w", subject, err)
-	}
-	*subs = append(*subs, sub)
-	return nil
 }
 
 // handleJudgeCompletedEvent 解码 M3 判题完成事件。

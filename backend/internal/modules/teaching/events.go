@@ -15,30 +15,28 @@ import (
 const teachingEventQueue = "teaching-workers"
 
 // SubscribeEvents 注册教学模块需要消费的跨模块事件。
-func SubscribeEvents(bus eventbus.Bus, svc *Service) ([]eventbus.Subscription, error) {
+func SubscribeEvents(bus eventbus.Bus, svc *Service) error {
 	if bus == nil {
-		return nil, apperr.ErrEventBusMissing
+		return apperr.ErrEventBusMissing
 	}
 	if svc == nil {
-		return nil, apperr.ErrEventServiceMissing
+		return apperr.ErrEventServiceMissing
 	}
-	subs := make([]eventbus.Subscription, 0, 5)
-	if err := subscribeTeachingEvent(bus, &subs, contracts.SubjectExperimentCourseSourceChanged, handleExperimentSourceChangedEvent(svc)); err != nil {
-		return nil, err
+	for _, event := range []struct {
+		subject string
+		handle  eventbus.Handler
+	}{
+		{contracts.SubjectExperimentCourseSourceChanged, handleExperimentSourceChangedEvent(svc)},
+		{contracts.SubjectExperimentScored, handleExperimentScoredEvent(svc)},
+		{contracts.SubjectJudgeCompleted, handleJudgeCompletedEvent(svc)},
+		{contracts.SubjectJudgeFailed, handleJudgeFailedEvent(svc)},
+		{contracts.SubjectGradeReviewLockChanged, handleGradeLockChangedEvent(svc)},
+	} {
+		if err := bus.Subscribe(event.subject, teachingEventQueue, event.handle); err != nil {
+			return fmt.Errorf("订阅 teaching 事件 %s 失败: %w", event.subject, err)
+		}
 	}
-	if err := subscribeTeachingEvent(bus, &subs, contracts.SubjectExperimentScored, handleExperimentScoredEvent(svc)); err != nil {
-		return nil, err
-	}
-	if err := subscribeTeachingEvent(bus, &subs, contracts.SubjectJudgeCompleted, handleJudgeCompletedEvent(svc)); err != nil {
-		return nil, err
-	}
-	if err := subscribeTeachingEvent(bus, &subs, contracts.SubjectJudgeFailed, handleJudgeFailedEvent(svc)); err != nil {
-		return nil, err
-	}
-	if err := subscribeTeachingEvent(bus, &subs, contracts.SubjectGradeReviewLockChanged, handleGradeLockChangedEvent(svc)); err != nil {
-		return nil, err
-	}
-	return subs, nil
+	return nil
 }
 
 // handleExperimentSourceChangedEvent 解码 M7 的课程来源快照。
@@ -61,16 +59,6 @@ func handleExperimentScoredEvent(svc *Service) eventbus.Handler {
 		}
 		return svc.HandleExperimentScored(ctx, event)
 	}
-}
-
-// subscribeTeachingEvent 注册单个主题并保留订阅句柄。
-func subscribeTeachingEvent(bus eventbus.Bus, subs *[]eventbus.Subscription, subject string, handler eventbus.Handler) error {
-	sub, err := bus.Subscribe(subject, teachingEventQueue, handler)
-	if err != nil {
-		return fmt.Errorf("订阅 teaching 事件 %s 失败: %w", subject, err)
-	}
-	*subs = append(*subs, sub)
-	return nil
 }
 
 // handleJudgeCompletedEvent 解码 M3 判题完成事件。

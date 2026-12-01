@@ -16,7 +16,7 @@ func RegisterEventSubscriptions(svc *Service) error {
 	if svc == nil || svc.bus == nil || svc.wsHub == nil {
 		return apperr.ErrEventBusMissing
 	}
-	_, err := svc.bus.SubscribeFanout(contracts.SubjectSimSessionChanged, func(ctx context.Context, data []byte) error {
+	err := svc.bus.SubscribeFanout(contracts.SubjectSimSessionChanged, func(ctx context.Context, data []byte) error {
 		var event contracts.SimSessionChangedEvent
 		if err := eventbus.Decode(data, &event, apperr.ErrSimSessionInvalid); err != nil {
 			return err

@@ -14,7 +14,7 @@ import (
 
 // SubscribeEvents registers M10 consumers, which the managed bus closes on shutdown.
 func (s *Service) SubscribeEvents() error {
-	if _, err := s.bus.SubscribeFanout(contracts.SubjectNotifyPushRequested, func(_ context.Context, data []byte) error {
+	if err := s.bus.SubscribeFanout(contracts.SubjectNotifyPushRequested, func(_ context.Context, data []byte) error {
 		var evt contracts.NotifyPushRequestedEvent
 		if err := eventbus.Decode(data, &evt, apperr.ErrNotifySubscribeInvalid); err != nil {
 			return err
@@ -23,7 +23,7 @@ func (s *Service) SubscribeEvents() error {
 	}); err != nil {
 		return apperr.ErrNotifyChannelUnavailable.WithCause(err)
 	}
-	if _, err := s.bus.Subscribe(contracts.SubjectNotifySendRequested, "notify-send", func(ctx context.Context, data []byte) error {
+	if err := s.bus.Subscribe(contracts.SubjectNotifySendRequested, "notify-send", func(ctx context.Context, data []byte) error {
 		var evt contracts.NotifySendRequestedEvent
 		if err := eventbus.Decode(data, &evt, apperr.ErrNotifyRequestInvalid); err != nil {
 			return err
@@ -32,7 +32,7 @@ func (s *Service) SubscribeEvents() error {
 	}); err != nil {
 		return apperr.ErrNotifyChannelUnavailable.WithCause(err)
 	}
-	if _, err := s.bus.Subscribe(contracts.SubjectExperimentScored, "notify-experiment-score", func(ctx context.Context, data []byte) error {
+	if err := s.bus.Subscribe(contracts.SubjectExperimentScored, "notify-experiment-score", func(ctx context.Context, data []byte) error {
 		var evt contracts.ExperimentScoredEvent
 		if err := eventbus.Decode(data, &evt, apperr.ErrNotifyRequestInvalid); err != nil {
 			return err

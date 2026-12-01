@@ -537,16 +537,16 @@ type terminalFanoutBus struct {
 }
 
 func (b *terminalFanoutBus) Publish(context.Context, string, any) error { return nil }
-func (b *terminalFanoutBus) Subscribe(string, string, eventbus.Handler) (eventbus.Subscription, error) {
-	return nil, nil
+func (b *terminalFanoutBus) Subscribe(string, string, eventbus.Handler) error {
+	return nil
 }
 func (b *terminalFanoutBus) Close() error { return nil }
 func (b *terminalFanoutBus) PublishFanout(ctx context.Context, subject string, event any) error {
 	b.event, b.subject, b.ctxErr = event, subject, ctx.Err()
 	return b.err
 }
-func (b *terminalFanoutBus) SubscribeFanout(string, eventbus.Handler) (eventbus.Subscription, error) {
-	return nil, nil
+func (b *terminalFanoutBus) SubscribeFanout(string, eventbus.Handler) error {
+	return nil
 }
 
 func TestSandboxRevocationBroadcastSurvivesRequestCancellation(t *testing.T) {

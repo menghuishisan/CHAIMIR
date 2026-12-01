@@ -10,11 +10,11 @@ import (
 )
 
 // SubscribeEvents 注册 M11 事件订阅。
-func SubscribeEvents(bus eventbus.Bus, svc *Service) ([]eventbus.Subscription, error) {
+func SubscribeEvents(bus eventbus.Bus, svc *Service) error {
 	if bus == nil || svc == nil {
-		return nil, apperr.ErrGradeAggregationFailed
+		return apperr.ErrGradeAggregationFailed
 	}
-	sub, err := bus.Subscribe(contracts.SubjectTeachingGradeUpdated, "grade-center", func(ctx context.Context, data []byte) error {
+	err := bus.Subscribe(contracts.SubjectTeachingGradeUpdated, "grade-center", func(ctx context.Context, data []byte) error {
 		var evt contracts.TeachingGradeUpdatedEvent
 		if err := eventbus.Decode(data, &evt, apperr.ErrGradeAggregationFailed); err != nil {
 			return err
@@ -22,7 +22,7 @@ func SubscribeEvents(bus eventbus.Bus, svc *Service) ([]eventbus.Subscription, e
 		return svc.HandleGradeUpdated(ctx, evt)
 	})
 	if err != nil {
-		return nil, apperr.ErrGradeAggregationFailed.WithCause(err)
+		return apperr.ErrGradeAggregationFailed.WithCause(err)
 	}
-	return []eventbus.Subscription{sub}, nil
+	return nil
 }

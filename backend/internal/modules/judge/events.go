@@ -15,7 +15,7 @@ func RegisterEventSubscriptions(bus eventbus.Bus, svc *Service) error {
 	if bus == nil || svc == nil {
 		return fmt.Errorf("judge event subscriptions require initialized bus and service")
 	}
-	_, err := bus.Subscribe(contracts.SubjectSandboxRuntimeSelftestCompleted, "judge-runtime-catalog", func(ctx context.Context, data []byte) error {
+	err := bus.Subscribe(contracts.SubjectSandboxRuntimeSelftestCompleted, "judge-runtime-catalog", func(ctx context.Context, data []byte) error {
 		var event contracts.SandboxRuntimeSelftestCompletedEvent
 		if err := eventbus.Decode(data, &event, apperr.ErrJudgeSpecUnavailable); err != nil {
 			return err

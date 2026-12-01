@@ -72,7 +72,7 @@ func RegisterTeachingModule(tasks *background.Runner, deps TeachingModuleDeps) (
 	if err := teaching.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles); err != nil {
 		return nil, err
 	}
-	if _, err := teaching.SubscribeEvents(deps.EventBus, svc); err != nil {
+	if err := teaching.SubscribeEvents(deps.EventBus, svc); err != nil {
 		return nil, err
 	}
 	if err := tasks.Start(

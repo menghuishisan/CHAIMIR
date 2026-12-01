@@ -37,6 +37,7 @@
 | 教师编排页 → M7 定义与发布状态 → M2 编译；历史实例用 `experiment_id` 读取定义 | M7 持有编排、冻结边界和发布修订；M2 持有编译快照；浏览器只编辑草稿或将显式声明提交为新草稿 | 教师列表和深页已切换；下架和重新发布不修改定义，较晚到达的保存由生产 SQL 拒绝；M6 课程克隆仍创建独立草稿 |
 | M7 检查点触发 → M3 任务与 M7 绑定同事务 → M3 终态 Outbox → M7 实例锁内投影 → M6 课程成绩 / M10 站内通知；提交后提示 → Web 实验工作台 | M3 持有任务执行状态；M7 持有当前任务绑定、检查点计分、报告与实例得分修订；M6 持有课程成绩投影；M10 持有站内通知；Web 通过授权 HTTP 读结果 | 小组操作需要两把行锁时先小组后实例；完成、重判回写和报告批改串行修改 M7 得分；得分事件可重投，工作台刷新提示不参与结算 |
 | `cmd/cron`、服务后台循环、NATS 和 Redis → 业务模块及共享基础设施 | PostgreSQL 持久状态；Redis 用于短信/通知限频、配额和分布式租约，消息不是业务真相 | M10/M11 派生缓存已删除；其余任务继续按实际所有者核对交付和重启行为 |
+| `cmd/server` → M2/M3/M4/M6/M7/M8/M10/M11 事件注册 → `eventbus` → JetStream | 模块持有主题、队列和处理器；`ManagedBus` 持有全部消费的关闭责任 | 只返回注册错误；删除模块句柄切片、总线单订阅停止入口及两套本地停止实现。复核了主题与队列、注册顺序、启动失败回收、持久进度保留及临时消费删除顺序；职责门禁限制关闭入口 |
 | 备份 CronJob → `cmd/cron` → `pg_dump`、对象存储客户端及 M9 结果记录 | Cron 持有备份执行与对象存储凭据；`pg_dump` 只消费 PostgreSQL 连接配置；M9 拥有结果写入 | Pod 按需注入，子进程不继承 Cron 环境；镜像内 TLS、实际复制和结果事务尚未实测 |
 | Kustomize Job → `cmd/migrate migrate-and-seed` → 嵌入初始 SQL、角色授权和种子；验收种子由独立 Job 调度 | SQL 持有表/RLS 和锁定成绩写入守卫；Go 命令持有授权编排和验收夹具；沙箱规则持有探针校验与缺省规则 | 已淘汰角色 SQL 和 shell 入口；SaaS、私有化及验收种子的隔离空库测试已通过并接入源码门禁，真实 Job/Pod 尚待验证 |
 | 安装／恢复 Make、CI 与直接发布 → `check-image-policy.sh` → policy-controller → 受保护工作负载 | 正式策略显式 enforce；控制器持有编译状态，调用方固定本次策略对象身份 | webhook 服务端 dry-run、同 UID/generation/spec、observedGeneration 和 Ready 全部成立才放行；旧 Ready、warn 和并发替换不能通过，真实验签仍待组合验收 |
@@ -75,14 +76,14 @@
 | 层次 | 实测和范围 | 不能据此认定 |
 | --- | --- | --- |
 | 工程门禁与受控测试 | 当前 `deploy/tests/release.sh` 完整退出 0；TLS 删除中和错命名空间均确认读到目标、给出固定拒绝诊断，只运行初始化 Job，不创建验收种子或应用新工作负载。Bash 语法、11 项工程审计及差异检查通过。`32c096f6` 完整 `deploy/tests/bootstrap-metadata.sh` 通过 | 真实 Kubernetes API、签名准入、ESO 负载和证书轮换 |
-| 后端测试与构建 | M1 配置装配：identity/config 测试、含 `cmd/server` 的定向 vet、全量 `go build ./...`、11 项工程审计和差异检查通过。`ce8ffbb7` 纯跟踪源码的 M7 回归、`c0cdc7d4` 纯源码全库 race 通过；后端 race 已纳入 `source-contracts` | 当前全库候选在托管 CI 的运行结论或 M1 真实依赖启动；临时 overlay 不是检出或 CI 覆盖 |
+| 后端测试与构建 | 事件注册收敛：本地 `go test ./...` 显式跳过五个嵌入 NATS 用例后通过；跟踪的 M7 注册顺序、稳定队列、首错短路和错误链回归及其 race 通过。定向 vet、全量 Go 构建、11 项工程审计及差异检查通过。后端 race 由 `source-contracts` 执行 | 变更后的真实 JetStream、跨副本广播、停止等待及持久进度仍待实测；本机忽略夹具不算检出或 CI 覆盖 |
 | Web 测试与构建 | `50f71a95` 本地 lint、类型、测试及无缓存生产构建通过。`0291d872` 为 JavaScript 生产预算提供正式门禁，构建已进入 PR、main 与合并队列共用的 `source-contracts` | 当前运行环境的实际加载性能、完整浏览器业务及远端队列规则 |
 | 隔离空库 | `8380fd36` 有 PostgreSQL/TLS 和 RustFS 的学校、SaaS 空库及验收种子重跑证据；角色边界、M7 绑定和 M8 历史读取有各自的后续隔离证据。现行 `deploy/tests/database-bootstrap.py` 由 `source-contracts` 调用 | 当前候选端到端空库重跑。`fe7bca8b` 的 M10 生产查询门禁只完成离线验证，未在 PostgreSQL 实跑 |
 | 镜像、真实组合及浏览器 | 当前源码治理阶段 `NOT_RUN`；客户端渲染和历史受控浏览器替身按各自范围记录，不算正式验收 | 隔离项目镜像构建及启动、真实 Job/Pod、组合、镜像签名与扫描、正式浏览器业务 |
 
 ## 当前任务池与恢复条件
 
-1. **源码边界盘点。** M6、M7、M8、M11 的事件注册返回订阅句柄，装配调用者全部丢弃，真实生命周期由 `ManagedBus` 持有。下一批核对单订阅停止的测试断言与全部正式消费者，收窄注册边界，保持广播与持久消费语义。继续从 `cmd/server`、后台注册和跨模块装配反查授权、聚合依赖、日志脱敏与失败恢复；尚无证据确认全库不存在其余偏离。
+1. **源码边界盘点。** 继续从 `cmd/server`、后台注册和跨模块装配反查授权上下文、聚合依赖、日志脱敏与失败恢复；尚无证据确认全库不存在其余偏离。
 2. **正式镜像缺项。** `acceptance`、`prod-school` 缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs`；`service/cron` 的正式重建依赖 PostgreSQL 摘要。Cilium 缺 `infra/cilium`、`infra/cilium-operator`、`infra/cilium-envoy`；Ingress 缺 `infra/ingress-nginx`、`infra/kube-webhook-certgen`；独立快照安装缺 `infra/snapshot-controller`。恢复条件是按正式构建/固定上游、扫描、验签和晋升流程获得对应锁项；不沿用旧产物或放宽预检。仅恢复已部署环境的 `dev-start` 不消费待发布锁。
 3. **数据库与异步行为。** 在隔离空库重跑当前候选，执行 M10 生产查询门禁；另验迁移锁竞争及取消释放、角色权限、课程和实验判题乱序与并发，以及实际 NATS、租约、对象补偿、备份与恢复。源代码直调、SQL 证据和真实进程组合分别记账。
 4. **镜像与真实发布。** 源码治理闭合后，使用项目隔离环境，验证实际 BuildKit 层复用、Docker 镜像启动、本次 Job/Pod、Harbor/Kind/Cilium 引导与恢复、集群准入与拉取、证书和密钥轮换、真实服务组合。托管 Actions 工件交接、合并树规则和必要检查另取实际证据；不操作已有环境。

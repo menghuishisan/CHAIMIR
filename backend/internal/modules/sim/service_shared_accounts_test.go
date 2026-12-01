@@ -229,9 +229,9 @@ type simControlBus struct {
 }
 
 func (*simControlBus) PublishFanout(context.Context, string, any) error { return nil }
-func (b *simControlBus) SubscribeFanout(_ string, handler eventbus.Handler) (eventbus.Subscription, error) {
+func (b *simControlBus) SubscribeFanout(_ string, handler eventbus.Handler) error {
 	b.handlers = append(b.handlers, handler)
-	return nil, nil
+	return nil
 }
 
 func (simTestAudit) Write(context.Context, audit.Entry) error { return nil }

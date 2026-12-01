@@ -81,7 +81,7 @@ func RegisterContestModule(tasks *background.Runner, deps ContestModuleDeps) (*c
 	if err := contest.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles); err != nil {
 		return nil, err
 	}
-	if _, err := contest.SubscribeEvents(deps.EventBus, svc); err != nil {
+	if err := contest.SubscribeEvents(deps.EventBus, svc); err != nil {
 		return nil, err
 	}
 	// 赛事状态推进与自动归档共用轮询间隔。

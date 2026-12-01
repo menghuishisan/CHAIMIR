@@ -69,7 +69,7 @@ func RegisterExperimentModule(tasks *background.Runner, deps ExperimentModuleDep
 	if err := experiment.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles); err != nil {
 		return nil, err
 	}
-	if _, err := experiment.SubscribeEvents(deps.EventBus, svc); err != nil {
+	if err := experiment.SubscribeEvents(deps.EventBus, svc); err != nil {
 		return nil, err
 	}
 	if err := tasks.Start(

@@ -15,7 +15,7 @@ func RegisterEventSubscriptions(bus eventbus.Bus, svc *Service) error {
 	if bus == nil || svc == nil || svc.wsHub == nil {
 		return fmt.Errorf("sandbox event subscriptions require initialized bus and service")
 	}
-	_, err := bus.Subscribe(contracts.SubjectTenantProvisioned, "sandbox-tenant-provision", func(ctx context.Context, data []byte) error {
+	err := bus.Subscribe(contracts.SubjectTenantProvisioned, "sandbox-tenant-provision", func(ctx context.Context, data []byte) error {
 		var event contracts.TenantProvisionedEvent
 		if err := eventbus.Decode(data, &event, apperr.ErrSandboxQuotaInvalid); err != nil {
 			return err
@@ -29,7 +29,7 @@ func RegisterEventSubscriptions(bus eventbus.Bus, svc *Service) error {
 	if !ok {
 		return apperr.ErrEventBusMissing
 	}
-	if _, err := fanout.SubscribeFanout(contracts.SubjectSandboxSessionsRevoked, handleSandboxSessionsRevoked(svc.wsHub)); err != nil {
+	if err := fanout.SubscribeFanout(contracts.SubjectSandboxSessionsRevoked, handleSandboxSessionsRevoked(svc.wsHub)); err != nil {
 		return fmt.Errorf("sandbox subscribe session revocation: %w", err)
 	}
 	return nil

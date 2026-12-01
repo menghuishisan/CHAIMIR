@@ -55,7 +55,7 @@ func RegisterGradeModule(tasks *background.Runner, deps GradeModuleDeps) (*grade
 	if err := grade.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles); err != nil {
 		return nil, err
 	}
-	if _, err := grade.SubscribeEvents(deps.EventBus, svc); err != nil {
+	if err := grade.SubscribeEvents(deps.EventBus, svc); err != nil {
 		return nil, err
 	}
 	if err := tasks.Start(

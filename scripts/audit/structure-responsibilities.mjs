@@ -115,6 +115,13 @@ for (const file of collectFiles(path.join(ROOT, 'backend'), new Set(['.go']))) {
   if (rel.startsWith('backend/cmd/server/') && rel !== 'backend/cmd/server/main.go' && /\bconfig\s*\.\s*Config\b/.test(source)) {
     violations.push(`${rel}: 模块装配只接收所用配置，不接收完整 config.Config`)
   }
+  if (
+    rel !== 'backend/cmd/server/main.go' &&
+    !rel.startsWith('backend/internal/platform/eventbus/') &&
+    /\.\s*(?:ManagedBus\b|StopConsumers\s*\()/.test(source)
+  ) {
+    violations.push(`${rel}: 事件消费生命周期只由组合根管理，业务模块只注册与发布`)
+  }
   if (/\.Format\(time\.RFC3339\)/.test(source) || /time\.Now\(\)\.UTC\(\)/.test(source)) {
     violations.push(`${rel}: UTC/RFC3339 边界必须复用 timex`)
   }

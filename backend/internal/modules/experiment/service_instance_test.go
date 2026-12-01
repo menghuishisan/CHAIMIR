@@ -14,6 +14,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
@@ -21,6 +22,55 @@ import (
 
 	"github.com/jackc/pgx/v5"
 )
+
+func TestEventRegistrationKeepsOrderAndStopsOnFailure(t *testing.T) {
+	subjects := []string{
+		contracts.SubjectJudgeCompleted,
+		contracts.SubjectJudgeFailed,
+		contracts.SubjectSandboxRecycled,
+		contracts.SubjectSandboxFailed,
+		contracts.SubjectTeachingCourseEnded,
+	}
+	cause := errors.New("registration failed")
+	for _, tc := range []struct {
+		name   string
+		failAt int
+		want   []string
+	}{
+		{"all registered", 0, subjects},
+		{"first failure stops registration", 2, subjects[:2]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var registered []string
+			bus := eventRegistrationProbe{subscribe: func(subject, queue string, handler eventbus.Handler) error {
+				if queue != "experiment-workers" || handler == nil {
+					t.Fatalf("invalid registration: subject=%q queue=%q handler missing=%v", subject, queue, handler == nil)
+				}
+				registered = append(registered, subject)
+				if len(registered) == tc.failAt {
+					return cause
+				}
+				return nil
+			}}
+			err := SubscribeEvents(bus, &Service{})
+			if (tc.failAt == 0 && err != nil) || (tc.failAt != 0 && !errors.Is(err, cause)) {
+				t.Fatalf("SubscribeEvents() = %v, injected failure at %d", err, tc.failAt)
+			}
+			if !reflect.DeepEqual(registered, tc.want) {
+				t.Fatalf("registration order = %v, want %v", registered, tc.want)
+			}
+		})
+	}
+}
+
+type eventRegistrationProbe struct {
+	eventbus.Bus
+	subscribe func(string, string, eventbus.Handler) error
+}
+
+func (b eventRegistrationProbe) Subscribe(subject, queue string, handler eventbus.Handler) error {
+	return b.subscribe(subject, queue, handler)
+}
 
 type stageCreationProbe struct {
 	mu        sync.Mutex

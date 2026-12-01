@@ -14,34 +14,27 @@ import (
 const contestEventQueue = "contest-workers"
 
 // SubscribeEvents 注册竞赛模块需要消费的跨模块事件。
-func SubscribeEvents(bus eventbus.Bus, svc *Service) ([]eventbus.Subscription, error) {
+func SubscribeEvents(bus eventbus.Bus, svc *Service) error {
 	if bus == nil {
-		return nil, apperr.ErrEventBusMissing
+		return apperr.ErrEventBusMissing
 	}
 	if svc == nil {
-		return nil, apperr.ErrEventServiceMissing
+		return apperr.ErrEventServiceMissing
 	}
 	fanout, ok := bus.(eventbus.FanoutBus)
 	if !ok {
-		return nil, apperr.ErrEventBusMissing
+		return apperr.ErrEventBusMissing
 	}
-	subs := make([]eventbus.Subscription, 0, 3)
-	sub, err := bus.Subscribe(contracts.SubjectJudgeCompleted, contestEventQueue, handleJudgeCompletedEvent(svc))
-	if err != nil {
-		return nil, apperr.ErrContestEventSubscribeFailed.WithCause(err)
+	if err := bus.Subscribe(contracts.SubjectJudgeCompleted, contestEventQueue, handleJudgeCompletedEvent(svc)); err != nil {
+		return apperr.ErrContestEventSubscribeFailed.WithCause(err)
 	}
-	subs = append(subs, sub)
-	sub, err = bus.Subscribe(contracts.SubjectJudgeFailed, contestEventQueue, handleJudgeFailedEvent(svc))
-	if err != nil {
-		return nil, apperr.ErrContestEventSubscribeFailed.WithCause(err)
+	if err := bus.Subscribe(contracts.SubjectJudgeFailed, contestEventQueue, handleJudgeFailedEvent(svc)); err != nil {
+		return apperr.ErrContestEventSubscribeFailed.WithCause(err)
 	}
-	subs = append(subs, sub)
-	sub, err = fanout.SubscribeFanout(contracts.SubjectContestSandboxSessionsRevoked, handleContestSandboxSessionsRevoked(svc))
-	if err != nil {
-		return nil, apperr.ErrContestEventSubscribeFailed.WithCause(err)
+	if err := fanout.SubscribeFanout(contracts.SubjectContestSandboxSessionsRevoked, handleContestSandboxSessionsRevoked(svc)); err != nil {
+		return apperr.ErrContestEventSubscribeFailed.WithCause(err)
 	}
-	subs = append(subs, sub)
-	return subs, nil
+	return nil
 }
 
 // handleContestSandboxSessionsRevoked 关闭当前副本上绑定到撤销授权的连接。
