@@ -12,6 +12,40 @@ for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certg
   printf '%s %s\n' "$image" "$digest" >> "$tmp/lock"
 done
 dry_run() { make -n "IMAGE_DIGEST_LOCK=$lock" "$@" > "$tmp/render" 2>&1; }
+(
+  kubectl() {
+    [[ $# == 2 && $1 == kustomize && $2 == overlays/* ]] || return 99
+    printf 'render:%s\n' "${2#overlays/}" >&2
+    printf 'manifest:%s\n' "${2#overlays/}"
+    if [[ $2 == overlays/staging && $VALIDATE_CASE == render-error ]]; then return 42; fi
+  }
+  kubeconform() {
+    [[ $* == '-strict -ignore-missing-schemas -summary' ]] || return 99
+    local manifest
+    IFS= read -r manifest && [[ $manifest == manifest:* ]] || return 99
+    printf 'validate:%s\n' "${manifest#manifest:}" >&2
+    if [[ $manifest == manifest:staging && $VALIDATE_CASE == schema-error ]]; then return 43; fi
+  }
+  export -f kubectl kubeconform
+  verify_trace() {
+    local scenario=$1 goal=$2 expected=$3 status=0
+    VALIDATE_CASE=$scenario make "$goal" > "$tmp/render" 2>&1 || status=$?
+    if [[ $status == 0 && $scenario != success || $status != 0 && $scenario == success ||
+          $(tr -d '\r' < "$tmp/render" | sed -n '/^\(render\|validate\):/p' | paste -sd ' ' -) != "$expected" ]]; then
+      cat "$tmp/render" >&2
+      return 1
+    fi
+  }
+  verify_trace success render 'render:acceptance render:staging render:prod-saas render:prod-school'
+  verify_trace success validate 'render:acceptance validate:acceptance render:staging validate:staging render:prod-saas validate:prod-saas render:prod-school validate:prod-school'
+  verify_trace render-error render 'render:acceptance render:staging'
+  grep -Fq 'Error 42' "$tmp/render"
+  verify_trace render-error validate 'render:acceptance validate:acceptance render:staging'
+  grep -Fq 'Error 42' "$tmp/render"
+  verify_trace schema-error validate 'render:acceptance validate:acceptance render:staging validate:staging'
+  grep -Fq 'Error 43' "$tmp/render"
+  echo 'PASS overlay checks render once and stop at the first renderer or schema failure'
+)
 for host in Windows_NT Linux; do
   expected_shell=pwsh
   if [[ $host == Windows_NT ]]; then expected_shell=powershell; fi

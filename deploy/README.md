@@ -223,12 +223,14 @@ Trivy 按[镜像与容器设计](../docs/总-镜像与容器设计.md)维护 `ci
 
 ## 校验(无需集群)
 
+在 Bash 中进入 `deploy/` 执行；Windows 从 PowerShell 调用原生 Make 时，须显式将 `SHELL` 指向本机的 Git Bash 可执行文件。
+
 ```bash
 make render      # 渲染四个 overlay,检查 kustomize 构建
 make validate    # 渲染 + kubeconform 校验(需安装 kubeconform)
 ```
 
-或单独渲染:`kubectl kustomize overlays/acceptance`。所有 overlay 必须在默认加载限制下通过。
+两条命令都对每个正式 overlay 只渲染一次，任一环境失败即停止；`validate` 仅校验本次完整渲染成功的输出。也可单独渲染：`kubectl kustomize overlays/acceptance`。所有 overlay 必须在默认加载限制下通过。
 
 ## CI/CD
 

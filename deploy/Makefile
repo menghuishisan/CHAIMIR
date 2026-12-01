@@ -419,16 +419,17 @@ image-attestations-generate: supply-chain-secret-check ## 私有化全量重证�
 	$(metadata-shell) -NoProfile -ExecutionPolicy Bypass -File scripts/image-attestations-generate.ps1 -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -SecretPath "$(SUPPLY_CHAIN_SECRET_FILE)" -RefreshEnv -GenerateKeyIfMissing
 
 # ---- 校验(无需集群)----
-.PHONY: render
+.PHONY: render validate
 render: ## 渲染 overlay(检查 kustomize 构建)
-	@for env in acceptance staging prod-saas prod-school; do \
-		echo "=== overlays/$$env ==="; \
-		kubectl kustomize overlays/$$env > /dev/null && echo "OK" || exit 1; \
-	done
-
-.PHONY: validate
-validate: render ## 用 kubeconform 校验渲染产物(需安装 kubeconform)
-	@for env in acceptance staging prod-saas prod-school; do \
-		echo "=== validate overlays/$$env ==="; \
-		kubectl kustomize overlays/$$env | kubeconform -strict -ignore-missing-schemas -summary; \
+validate: ## 用 kubeconform 校验渲染产物(需安装 kubeconform)
+render validate:
+	@set -eo pipefail; \
+	for env in acceptance staging prod-saas prod-school; do \
+		echo "=== $@ overlays/$$env ==="; \
+		rendered="$$(kubectl kustomize "overlays/$$env")"; \
+		if [[ "$@" == validate ]]; then \
+			printf '%s\n' "$$rendered" | kubeconform -strict -ignore-missing-schemas -summary; \
+		else \
+			echo "OK"; \
+		fi; \
 	done

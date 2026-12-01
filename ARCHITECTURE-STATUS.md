@@ -1286,3 +1286,8 @@
 - 基线 `7fe58938`：原完整发布回归退出 0。原独立 PowerShell 检查器默认读取 prod-saas HPA，Make 验收和两个工作流都单独调用；手工运行 `release.sh` 则不检查。保留独立前置会继续重复读取声明且可被入口绕过，改由唯一发布入口直接校验本次已渲染、分类的资源。
 - 本地首次验收、刷新、staging、prod-saas 和私有化同时走新门禁。删除 `check-pg-capacity.ps1`、Make `capacity-check` 及 CI 独立步骤。按 Deployment 的 `server` 实际绑定取池预算，只计目标 HPA；复核错误在集群写入前返回、预算运算上界、镜像检查与后续阶段顺序。未单独运行代理复审。
 - PASS：最终完整 `deploy/tests/release.sh` 退出 0；四套正常渲染及 20 个声明变体，失败断言集群替身无调用。Bash 语法、两个验收 Make 目标干跑、全库工程审计、退役入口核对及 Git 差异检查通过。NOT_RUN：数据库实际连接限制、滚动负载、真实发布和托管 CI。
+
+## 离线 Overlay 校验
+
+- 基线 `7fe58938`：实际 Make 目标以替身复现 staging 校验失败，或第二次渲染输出残片后失败，均被后续成功掩盖。保留渲染与 schema 校验两个入口，共用一次逐套渲染；只有渲染完全成功才交给校验器。删除 `validate` 对 `render` 的二次渲染依赖，任一失败即停止。
+- 复核 `render`、`validate`、文档直接渲染、既有 CI 回归入口与独立发布入口的职责，未改动后者。未单独运行代理复审。PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0（含五个实际 Make 目标替身场景）；Git Bash 下真实 `make -C deploy render` 四套通过；Bash 语法、全库工程审计与 Git 差异检查通过。NOT_RUN：真实 `kubeconform` schema 校验与托管 CI。
