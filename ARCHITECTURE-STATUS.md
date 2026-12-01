@@ -1151,6 +1151,8 @@
 - 基线 `e5ed1ca5`：手工发布不会执行 Actions 独有的 cert-manager 前置检查，受控测试在签发器不可读时仍进入签名、Job 和 TLS 阶段。旧检查还固定读取一个名字，并从三次响应和错误的顶层字段拼接 ClusterIssuer 状态。
 - 否决保留 CI 门禁或复制一遍手工门禁；统一由 `release.sh` 在第一次写入前，按本次渲染的唯一签发引用和已固定的 context 检查外部组件。单份对象必须报告唯一、属于当前 generation 的 `Ready=True`。删除旧脚本及 Actions 单独调用，保留签名、密钥、初始化和实际 TLS Secret 的阶段顺序。
 - PASS（2026-12-01）：完整离线发布回归退出 0，覆盖四套 overlay、签发引用变化、状态冲突/陈旧、组件和 IngressClass 失败零写入、迟到密钥响应；引导元数据、Bash 语法、11 项工程审计、旧入口残留和 Git 差异检查通过。已按发布入口到首次写入反查；未另跑独立代理。NOT_RUN：外置 cert-manager 的实际安装、真实签发、集群和托管工作流。
+- 基线 `906dc7da`：签发前置和 Secret 等待各自解析同一组 Ingress。共享绑定现在一次投影命名空间、Secret 和域名；仅正式 `prod-saas` 同时要求由唯一 Ingress 投影 ClusterIssuer 和该 Ingress 的 class。发布的两个阶段消费同一结果，Cilium 本地入口选择不要求签发器的投影；删除 cert-manager 前置脚本内重复的清单、DNS 和注解解析。反查了全部调用方、首次集群写入顺序及原检查预算；未另跑独立代理复审。
+- PASS（2026-12-02）：`deploy/tests/release.sh` 和 `deploy/tests/bootstrap-metadata.sh` 完整退出 0。覆盖四套离线渲染、`prod-saas` 唯一签发投影、重复或冲突注解在零集群调用时拒绝、未就绪签发器按既有门禁阻断，以及本地 TLS 绑定和证书复用。Bash 语法、PowerShell AST、11 项工程审计及差异检查通过。NOT_RUN：外置 cert-manager、真实签发与 Secret 轮换、托管 CI、集群组合和浏览器。
 
 ## 本地 TLS 绑定与证书材料
 

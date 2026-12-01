@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Read the foundation of this release from stdin; never render it again.
+# Check the issuer and class from the validated Ingress TLS binding.
 set -euo pipefail
 context="${1:?missing release context}"
+binding="${2:?missing Ingress TLS binding}"
+issuer="$(jq -ej '.clusterIssuer' <<< "$binding")"
+ingress_class="$(jq -ej '.ingressClass' <<< "$binding")"
 namespace=cert-manager
 deadline=$((SECONDS + 300))
 
@@ -13,21 +16,6 @@ kube() {
   (( remaining <= 10 )) || remaining=10
   kubectl --context "$context" --request-timeout="${remaining}s" "$@" 2>/dev/null
 }
-
-binding=$(jq -ers '
-  def dns_name:
-    type == "string" and length <= 253 and
-    test("\\A[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\\z");
-  [ .[] | .[] | select(.kind == "Ingress") ]
-  | select(all(.[]; (.metadata.annotations // {}) | keys |
-      all(.[]; . != "cert-manager.io/issuer" and . != "cert-manager.io/issuer-kind" and
-        . != "cert-manager.io/issuer-group" and . != "kubernetes.io/tls-acme")))
-  | map(select((.metadata.annotations // {}) | has("cert-manager.io/cluster-issuer")))
-  | select(length == 1) | .[0]
-  | [.metadata.annotations["cert-manager.io/cluster-issuer"], .spec.ingressClassName]
-  | select(all(.[]; dns_name)) | @tsv
-' 2>/dev/null | tr -d '\r') || fail '渲染结果必须声明唯一有效的 ClusterIssuer 和 IngressClass 引用'
-IFS=$'\t' read -r issuer ingress_class <<< "$binding"
 
 kube get namespace "$namespace" >/dev/null || fail '无法读取 cert-manager 命名空间'
 kube get ingressclass.networking.k8s.io "$ingress_class" >/dev/null || fail "无法读取 IngressClass/$ingress_class"

@@ -379,6 +379,17 @@ for failure in issuer-read issuer-stale issuer-missing-generation issuer-not-rea
   esac
   grep -Fq 'prod-saas 证书前置检查失败:' "$tmp/output"
 done
+binding_filter="$repo/deploy/scripts/ingress-tls-binding.jq"
+for env in acceptance staging prod-saas prod-school; do
+  jq -ces --argjson requireClusterIssuer false -f "$binding_filter" "$tmp/$env" |
+    jq -e 'keys == ["hosts", "namespace", "secret"] and (.hosts | length > 0)' >/dev/null
+done
+jq -ces --argjson requireClusterIssuer true -f "$binding_filter" "$tmp/prod-saas" |
+  jq -e --arg issuer "$expected_issuer" --arg class "$expected_ingress_class" '
+    .clusterIssuer == $issuer and .ingressClass == $class and
+    .namespace == "chaimir-system" and .secret == "chaimir-tls" and
+    .hosts == ["tools.chaimir.io", "www.chaimir.io"]' >/dev/null
+echo 'PASS rendered TLS binding projects one Secret and selects an issuer only for external issuance'
 cp "$tmp/prod-saas" "$tmp/prod-saas-original"
 for mutation in 'del(.metadata.annotations["cert-manager.io/cluster-issuer"])' \
   '.metadata.annotations["cert-manager.io/issuer"]="conflicting"' '.spec.ingressClassName="--invalid"'; do
@@ -387,6 +398,18 @@ for mutation in 'del(.metadata.annotations["cert-manager.io/cluster-issuer"])' \
   [[ ! -s $trace ]]
   grep -Fq '渲染结果必须声明唯一有效的 ClusterIssuer 和 IngressClass 引用' "$tmp/output"
 done
+jq -c 'if .kind == "Ingress" then
+  .metadata.annotations["cert-manager.io/cluster-issuer"] = "duplicate-issuer" else . end' \
+  "$tmp/prod-saas-original" > "$tmp/prod-saas"
+scenario prod-saas error ''
+[[ ! -s $trace ]]
+grep -Fq '渲染结果必须声明唯一有效的 ClusterIssuer 和 IngressClass 引用' "$tmp/output"
+jq -c 'if .kind == "Ingress" and (.metadata.annotations["cert-manager.io/cluster-issuer"] | not) then
+  .metadata.annotations["cert-manager.io/issuer"] = "other-issuer" else . end' \
+  "$tmp/prod-saas-original" > "$tmp/prod-saas"
+scenario prod-saas error ''
+[[ ! -s $trace ]]
+grep -Fq '渲染结果必须声明唯一有效的 ClusterIssuer 和 IngressClass 引用' "$tmp/output"
 jq -c 'if .kind == "Ingress" and .metadata.annotations["cert-manager.io/cluster-issuer"] then
   .metadata.annotations["cert-manager.io/cluster-issuer"] = "release-issuer" | .spec.ingressClassName = "release-ingress"
   else . end' "$tmp/prod-saas-original" > "$tmp/prod-saas"

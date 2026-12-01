@@ -47,7 +47,10 @@ template="$(jq -ce '.migration[0] | select(.metadata.namespace == "chaimir-syste
   (.spec.template.spec.containers[0].envFrom // [] | length) == 0 and
   .spec.template.spec.automountServiceAccountToken == false and
   .spec.activeDeadlineSeconds > 0 and .spec.ttlSecondsAfterFinished > 0)' <<< "$release")"
-tls_binding="$(jq -ce '.foundation[]' <<< "$release" | jq -cesf "$scripts_dir/ingress-tls-binding.jq")"
+require_cluster_issuer=false
+if [[ $overlay_name == prod-saas ]]; then require_cluster_issuer=true; fi
+tls_binding="$(jq -ce '.foundation[]' <<< "$release" |
+  jq -ces --argjson requireClusterIssuer "$require_cluster_issuer" -f "$scripts_dir/ingress-tls-binding.jq")"
 secret_plans="$(jq -ce -f "$scripts_dir/release-secret-plan.jq" <<< "$release" 2>/dev/null)" || { echo '不支持的发布密钥映射' >&2; exit 1; }
 release_marker="$(openssl rand -hex 16)"
 release="$(jq -c --arg marker "$release_marker" '
@@ -110,8 +113,8 @@ run_job() {
   return 1
 }
 
-if [[ $overlay_name == prod-saas ]]; then
-  jq -c '.foundation' <<< "$release" | bash "$scripts_dir/check-release-cert-manager.sh" "$context"
+if [[ $require_cluster_issuer == true ]]; then
+  bash "$scripts_dir/check-release-cert-manager.sh" "$context" "$tls_binding"
 fi
 manifest '.policy' | bash "$scripts_dir/check-image-policy.sh" "$context" apply -
 applied="$(manifest '.foundation' | kube --request-timeout=60s apply -f - -o json 2>/dev/null |

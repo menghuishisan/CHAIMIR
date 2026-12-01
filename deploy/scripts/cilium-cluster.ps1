@@ -79,7 +79,7 @@ function Read-CiliumTlsBinding([string[]]$Manifest) {
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
     $objects = $Manifest | kubectl patch --local -f - --type merge -p '{}' -o json
     if ($LASTEXITCODE -ne 0) { throw '解析本地 Ingress 清单失败' }
-    $binding = $objects | jq -cesf (Join-Path $PSScriptRoot 'ingress-tls-binding.jq')
+    $binding = $objects | jq -ces --argjson requireClusterIssuer false -f (Join-Path $PSScriptRoot 'ingress-tls-binding.jq')
     if ($LASTEXITCODE -ne 0) { throw '校验本地 Ingress TLS 绑定失败' }
     return ($binding | ConvertFrom-Json)
 }

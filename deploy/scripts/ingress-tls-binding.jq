@@ -3,8 +3,20 @@ def namespace_name:
   type == "string" and length <= 63 and test("\\A\(dns_label)\\z");
 def dns_subdomain:
   type == "string" and length <= 253 and test("\\A\(dns_label)(\\.\(dns_label))*\\z");
+def issuer_binding:
+  if all(.[]; (.metadata.annotations // {}) | keys |
+      all(.[]; IN("cert-manager.io/issuer", "cert-manager.io/issuer-kind",
+        "cert-manager.io/issuer-group", "kubernetes.io/tls-acme") | not))
+  then map(select((.metadata.annotations // {}) | has("cert-manager.io/cluster-issuer")))
+    | if length == 1 then .[0] | {
+        clusterIssuer: .metadata.annotations["cert-manager.io/cluster-issuer"],
+        ingressClass: .spec.ingressClassName
+      } | select(all(.[]; dns_subdomain)) else empty end
+  else empty end
+  // error("渲染结果必须声明唯一有效的 ClusterIssuer 和 IngressClass 引用");
 
-[.[] | select(.kind == "Ingress") | . as $ingress
+map(select(.kind == "Ingress")) as $ingresses
+| [$ingresses[] | . as $ingress
   | [.spec.rules[]?.host] as $rules
   | [.spec.tls[]?] as $tls
   | if (.apiVersion != "networking.k8s.io/v1" or (.metadata.namespace | namespace_name | not) or
@@ -18,3 +30,4 @@ def dns_subdomain:
 | group_by([.namespace, .secret])
 | if length != 1 then error("expected one shared Ingress TLS Secret")
   else .[0] | {namespace: .[0].namespace, secret: .[0].secret, hosts: (map(.hosts[]) | unique)} end
+| if $requireClusterIssuer then . + ($ingresses | issuer_binding) else . end
