@@ -177,7 +177,7 @@ function Assert-RequiredFiles {
     Invoke-Native -FilePath "kubectl" -Arguments @("version", "--client")
 }
 
-# Assert-DependencyRegistry 确认迁移期外部 Harbor 可用;该集群不会继续承载 Chaimir 业务。
+# Assert-DependencyRegistry 确认外部 Harbor 的工作负载和 canonical HTTPS 入口可用。
 function Assert-DependencyRegistry {
     Invoke-Native -FilePath "kubectl" -Arguments @("--context", $DependencyContext, "-n", "harbor", "rollout", "status", "deployment/harbor-core", "--timeout=120s")
     Invoke-Native -FilePath "kubectl" -Arguments @("--context", $DependencyContext, "-n", "harbor", "rollout", "status", "deployment/harbor-registry", "--timeout=120s")
@@ -205,40 +205,6 @@ function Assert-DependencyRegistry {
         }
         Start-Sleep -Seconds 2
     } while ($true)
-}
-
-# Remove-LegacyWorkloads 删除旧 Kindnet 集群中的平台测试资源,只保留 Harbor 与外部入口。
-function Remove-LegacyWorkloads {
-    foreach ($resourceType in @("validatingwebhookconfiguration", "mutatingwebhookconfiguration")) {
-        $legacyWebhooks = @(& kubectl --context $DependencyContext --request-timeout=30s get $resourceType -l app.kubernetes.io/instance=policy-controller -o name)
-        if ($LASTEXITCODE -ne 0) {
-            throw "读取旧签名准入 webhook 失败: resource=$resourceType"
-        }
-        if ($legacyWebhooks.Count -gt 0) {
-            Invoke-Native -FilePath "kubectl" -Arguments (@("--context", $DependencyContext, "delete", $resourceType) + $legacyWebhooks)
-        }
-    }
-    $clusterImagePolicyResource = @(& kubectl --context $DependencyContext --request-timeout=30s api-resources --verbs=list --namespaced=false -o name | Where-Object { $_ -eq "clusterimagepolicies" })
-    if ($LASTEXITCODE -ne 0) {
-        throw "读取旧签名准入策略资源类型失败"
-    }
-    if ($clusterImagePolicyResource.Count -gt 0) {
-        $legacyPolicies = @(& kubectl --context $DependencyContext --request-timeout=30s get clusterimagepolicies -o name)
-        if ($LASTEXITCODE -ne 0) {
-            throw "读取旧签名准入策略失败"
-        }
-        if ($legacyPolicies.Count -gt 0) {
-            Invoke-Native -FilePath "kubectl" -Arguments (@("--context", $DependencyContext, "delete", "clusterimagepolicies") + $legacyPolicies)
-        }
-    }
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $DependencyContext, "delete", "validatingadmissionpolicybinding", "-l", "app.kubernetes.io/part-of=chaimir", "--ignore-not-found=true")
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $DependencyContext, "delete", "validatingadmissionpolicy", "-l", "app.kubernetes.io/part-of=chaimir", "--ignore-not-found=true")
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $DependencyContext, "delete", "namespace", "chaimir-system", "chaimir-data", "chaimir-prepull", "cosign-system", "monitoring", "--ignore-not-found=true", "--wait=true", "--timeout=300s")
-
-    $remaining = @(& kubectl --context $DependencyContext --request-timeout=30s get namespace chaimir-system chaimir-data chaimir-prepull cosign-system monitoring --ignore-not-found -o name)
-    if ($LASTEXITCODE -ne 0 -or $remaining.Count -gt 0) {
-        throw "旧 Kindnet 集群仍残留 Chaimir 业务资源: $($remaining -join ',')"
-    }
 }
 
 # Resume-ClusterNodes 固定 Kind 节点的 Docker 重启策略,并恢复仍存在但已停止的节点。
@@ -1503,7 +1469,6 @@ if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls')) {
 Assert-RequiredFiles
 switch ($Action) {
     "Up" {
-        Remove-LegacyWorkloads
         Ensure-Cluster
         Sync-ContainerKubeconfigs
         Configure-RegistryOnNodes

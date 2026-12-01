@@ -2346,6 +2346,18 @@ $ErrorActionPreference = 'Stop'
 $sourceRoot = Join-Path $Repository 'deploy/scripts'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $sourceRoot 'cilium-cluster.ps1'), [ref]$null, [ref]$null)
+$dependencyDelete = $ast.Find({ param($node)
+    if ($node -isnot [System.Management.Automation.Language.CommandAst]) { return $false }
+    $target = $node.Find({ param($part)
+        $part -is [System.Management.Automation.Language.VariableExpressionAst] -and
+        $part.VariablePath.UserPath -eq 'DependencyContext'
+    }, $true)
+    $verb = $node.Find({ param($part)
+        $part -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $part.Value -eq 'delete'
+    }, $true)
+    $null -ne $target -and $null -ne $verb
+}, $true)
+if ($null -ne $dependencyDelete) { throw 'Cilium must not delete resources in the dependency cluster' }
 $install = $ast.Find({ param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Install-Cilium'
 }, $false)
@@ -2447,7 +2459,7 @@ if (-not $rejected -or $script:writes.Count -ne 0) { throw 'Applied partial outp
     result = subprocess.run([powershell, '-NoProfile', '-File', str(harness), str(root)], capture_output=True,
                             env={**os.environ, 'KUBECONFIG': str(fixture / 'no-kubeconfig')})
     assert result.returncode == 0, result
-    print('PASS Cilium TLS resolves real bindings, uses the locked offline generator and syncs without secret files')
+    print('PASS Cilium preserves the dependency cluster and syncs TLS from real bindings without secret files')
 
     # Exercise the production action with only synthetic local material and no cluster or Docker.
     for rel in (

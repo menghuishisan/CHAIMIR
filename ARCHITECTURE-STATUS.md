@@ -1308,3 +1308,9 @@
 - 基线 `be5bb138`：用该提交的真实 Make 配方和 Kubernetes 替身复现 `context-check` 接受同名外部 context，继续访问错误目标。逐一修改零散命令仍会让子 Make、PowerShell 和 Helm 各选目标；本地流程改为投影 Cilium 生成的同一运行 kubeconfig，不将其提前传给 Cilium 和 Harbor 引导。
 - 迁移节点检查、恢复的签名准入与 ESO 子 Make、工作负载等待、Registry 两阶段、Ingress、生成配置回收，以及首次引导的 Metrics、gVisor 和密钥同步。学校独立运维入口仍由操作者选择目标。删除隐含宿主文件的运行命令、GC 重复默认 context 和刷新入口的重复 ESO 检查。反向核对独立组件入口、Harbor 前置和本地恢复失败链；未单独运行代理复审。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh` 和 `deploy/tests/release.sh` 均退出 0。引导回归覆盖同名异源隔离、恢复失败短路、刷新对 ESO/密钥/GC 的投影、独立学校操作及 Registry 目标绑定。Bash 语法、GC PowerShell AST、工程审计及 Git 差异检查通过。NOT_RUN：真实集群、Docker、数据库、真实组合、浏览器及托管 CI。
+
+## Cilium 引导的外部依赖边界
+
+- 基线 `1b77fa0f`：用替身进入真实 `Up` 分支，在创建平台 Kind 集群前捕获到对外部集群命名空间和准入对象的删除命令，其中包含与 Chaimir 无关的准入策略。未执行真实删除。
+- 删除外部清理实现和调用，不接管旧环境的资源清理。保留 Harbor 就绪检查、TLS、外部 HTTPS 入口及显式销毁本地 Kind 的独立操作；反查了剩余依赖 context 消费者，未执行独立代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0；同一 AST 守卫拒绝基线；工程审计、PowerShell AST、Bash 语法和 Git 差异检查通过。NOT_RUN：真实集群、Docker、数据库、真实组合、浏览器及托管 CI。

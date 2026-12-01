@@ -106,7 +106,7 @@ Sigstore policy-controller 的 webhook 控制器会在运行期维护 CA 与 `na
 
 签名准入启用后,部署入口先应用静态 namespace,再把唯一 Harbor robot `dockerconfigjson` 以固定名称 `chaimir-harbor-pull` 同步到 `chaimir-system`、`chaimir-data` 与 `chaimir-prepull`,最后才提交受保护工作负载。policy-controller 的 `signaturePullSecrets` 从工作负载所在 namespace 读取该 Secret;不得把凭据同步放到工作负载创建之后。`chaimir-prepull` 中的目标凭据由部署生成时同时写入 `app=chaimir`、`module=sandbox`、`chaimir.io/managed-by=chaimir-backend`、`chaimir.io/purpose=image-pull`，与后端轮换使用同一归属契约；缺少归属的同名 Secret 不由后端接管。
 
-所有运行位置执行同一套生产 Cilium 安全基线。`kind-chaimir-cilium` 从无默认 CNI 状态创建并运行完整平台、数据中间件、gVisor 和动态沙箱;不得让 `docker-desktop` 的 Kindnet 集群继续运行 Chaimir 业务。迁移期间该旧集群只提供外部 Harbor,项目脚本会删除其中的旧 Chaimir 测试命名空间。工作区直跑后端或前端不作为平台启动方式。若 Kind 节点继承的宿主代理指向回环地址,集群引导只在节点 containerd 服务层把代理主机改写为 `host.docker.internal`,避免把节点自身误当成宿主;同时由 CoreDNS 将 canonical Harbor 域名解析到同一宿主网关并通过临时 Pod 实测。Kubernetes 业务清单、镜像 digest 和安全策略不因此改变。
+所有运行位置执行同一套生产 Cilium 安全基线。`kind-chaimir-cilium` 从无默认 CNI 状态创建并运行完整平台、数据中间件、gVisor 和动态沙箱；`docker-desktop` 在本地流程中只承载外部 Harbor 和 HTTPS 入口，依赖集群边界见[部署架构](../docs/总-部署架构设计.md#cilium-统一部署与验收基线)。工作区直跑后端或前端不作为平台启动方式。若 Kind 节点继承的宿主代理指向回环地址,集群引导只在节点 containerd 服务层把代理主机改写为 `host.docker.internal`,避免把节点自身误当成宿主;同时由 CoreDNS 将 canonical Harbor 域名解析到同一宿主网关并通过临时 Pod 实测。Kubernetes 业务清单、镜像 digest 和安全策略不因此改变。
 
 短信验证码仍走后端唯一的 HTTP 网关发送链路。`acceptance` 的 `APP_ENV=test` 只用于开启受控验收 seed 与集群内短信夹具这两类测试边界,不改变 Cilium、gVisor、TLS、镜像签名、NetworkPolicy 或应用资源等生产安全基线。短信夹具把 `SMS_HTTP_ENDPOINT_SCOPE` 设为 `cluster`,并限制到 `10.96.0.0/12` Service CIDR;正式交付使用 `APP_ENV=prod` 与 `public` 外部网关。该夹具由 `scripts/e2e/start-sms-gateway.ps1` 临时创建并按标签清理,不是项目运行时镜像,也不改变业务发送流程。
 
@@ -192,7 +192,7 @@ make harbor-projects-ensure
 容器化 Helm 不读取宿主机隐含的当前 context。`make cilium-cluster-up` 会把平台运行集群写入被忽略的
 `config/supply-chain.kubeconfig`,供本地验收发布、Ingress、External Secrets 和签名准入安装使用;外部 Harbor
 依赖集群写入 `config/harbor.kubeconfig`,只由 `make harbor-up` 显式使用。两个文件按职责分离,
-不得把旧依赖集群 kubeconfig 继续当作平台运行集群入口。
+不得把依赖集群 kubeconfig 当作平台运行集群入口。
 
 Docker Desktop 本地没有固定入口 IP 时,不要把 Ingress 的 `172.18.x.x` 写入配置或 hosts;该地址会随
 Docker/Kubernetes 重启变化。`SUPPLY_CHAIN_HARBOR_EXTERNAL_URL`、`SUPPLY_CHAIN_REGISTRY` 与
