@@ -281,10 +281,9 @@ snapshot-check: ## 检查集群是否具备 M2 快照前置能力(CRD/controller
 
 # ---- gVisor 隔离运行时(沙箱强制) ----
 .PHONY: gvisor-up
-gvisor-up: ## 在自管 Kind 节点安装固定 gVisor 二进制并注册 containerd 运行时
+gvisor-up: runtime-kubeconfig-check ## 在自管 Kind 节点安装固定 gVisor 二进制并注册 containerd 运行时
 	@set -euo pipefail; \
-	$(if $(local-component-target),export $(local-component-target);) \
-	nodes=$$(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); \
+	nodes=$$($(runtime-file-kubectl) get nodes -o jsonpath='{.items[*].metadata.name}'); \
 	needs_install=0; \
 	for node in $$nodes; do \
 		if ! docker exec $$node bash -c "printf '%s  /usr/local/bin/runsc\n%s  /usr/local/bin/containerd-shim-runsc-v1\n' '$(GVISOR_RUNSC_SHA512)' '$(GVISOR_SHIM_SHA512)' | sha512sum -c - >/dev/null && grep -q 'containerd.runtimes.runsc' /etc/containerd/config.toml"; then \
@@ -312,19 +311,21 @@ gvisor-up: ## 在自管 Kind 节点安装固定 gVisor 二进制并注册 contai
 			docker exec $$node bash -c 'set -e; chmod +x /usr/local/bin/runsc /usr/local/bin/containerd-shim-runsc-v1; grep -q "containerd.runtimes.runsc" /etc/containerd/config.toml || printf "\n        [plugins.\"io.containerd.grpc.v1.cri\".containerd.runtimes.runsc]\n          runtime_type = \"io.containerd.runsc.v1\"\n" >> /etc/containerd/config.toml; systemctl restart containerd'; \
 		done; \
 	fi; \
-	kubectl wait --for=condition=Ready nodes --all --timeout=180s; \
-	kubectl apply -k components/gvisor; \
+	$(runtime-file-kubectl) wait --for=condition=Ready nodes --all --timeout=180s; \
+	$(runtime-file-kubectl) apply -k components/gvisor; \
 	echo "gVisor 节点运行时安装完成,运行 make gvisor-check 验证。"
 
 .PHONY: gvisor-check
-gvisor-check: ## 校验 RuntimeClass 就绪并起一个 gVisor 测试 Pod 验证内核隔离
-	$(local-component-target) kubectl get runtimeclass gvisor
-	$(local-component-target) kubectl -n kube-system delete pod gvisor-check --ignore-not-found --wait=true
-	@output=$$($(local-component-target) kubectl -n kube-system run gvisor-check --rm -i --restart=Never --image=$(GVISOR_CHECK_IMAGE) \
+gvisor-check: component-kubeconfig-check ## 校验 RuntimeClass 就绪并起一个 gVisor 测试 Pod 验证内核隔离
+	$(with-component-kubeconfig) kubectl get runtimeclass gvisor
+	$(with-component-kubeconfig) kubectl -n kube-system delete pod gvisor-check --ignore-not-found --wait=true
+	@output=$$($(with-component-kubeconfig) kubectl -n kube-system run gvisor-check --rm -i --restart=Never --image=$(GVISOR_CHECK_IMAGE) \
 		--overrides='{"spec":{"runtimeClassName":"gvisor","imagePullSecrets":[{"name":"chaimir-harbor-pull"}]}}' -- dmesg) || { \
 		status=$$?; printf '%s\n' "$$output" >&2; exit "$$status"; \
 	}; \
-	grep -i gvisor <<< "$$output" || { echo "未检测到 gVisor,请确认节点已装 runsc" >&2; exit 1; }; \
+	grep -E '^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]+Starting gVisor\.\.\.[[:space:]]*$$' <<< "$$output" || { \
+		echo "未检测到 gVisor 内核启动标识,请确认节点已装 runsc" >&2; exit 1; \
+	}; \
 	echo "gVisor 隔离生效"
 
 # ---- Sigstore policy-controller ----

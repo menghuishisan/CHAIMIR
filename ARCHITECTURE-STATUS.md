@@ -1338,3 +1338,9 @@
 - 基线 `04fe6106`：让真实 Make 配方的 `kubectl` 替身输出 `Starting gVisor` 后以 42 退出，旧配方仍打印成功，Make 退出 0。
 - `gvisor-check` 保留同一 RuntimeClass、固定镜像、拉取凭据、前置清理及 Pod 自清理参数，改为先检查命令退出状态，再判断输出标识。删除以 `grep` 覆盖 Pod 错误的管道。反查显式入口、`dev-up` 与现有 CI 的调用；未运行独立代理复审。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0，覆盖正常探针、缺失标识、输出标识但命令失败、RuntimeClass 查询失败和前置清理失败；Bash 语法、11 项工程审计和 Git 差异检查通过。NOT_RUN：真实 Pod、Docker、数据库、组合、浏览器及托管 CI。
+
+## gVisor 独立入口的目标与内核消息
+
+- 基线 `73d43738`：真实 Make 配方的替身拒绝继承宿主配置，独立 `gvisor-check` 未读取项目文件即失败。安装入口同样未绑定目标；Kind 不再切换宿主 context 后，独立安装与探针须自行明确目标。
+- `gvisor-up` 复用项目目标校验及运行命令；`gvisor-check` 复用组件目标校验，默认项目文件，其他集群显式指定 `component-kubeconfig`。删除这两个消费者对父 Make 临时环境的依赖。标识匹配限定为带时间戳的内核启动消息，避免将 Pod 自清理消息中的名称当作标识；安装、探针、安全前置与正式镜像规则均保留。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0，覆盖宿主配置隔离、带空格的外部配置、目标缺失、错误 context 写前拒绝、安装不接受外部组件目标、安装就绪顺序及 Pod 清理消息不构成通过；Bash 语法、11 项工程审计和 Git 差异检查通过。按 Make 依赖、所有命令和首次引导反查，未运行独立代理复审。NOT_RUN：真实节点安装、Pod、Docker、数据库、组合、浏览器和托管 CI。

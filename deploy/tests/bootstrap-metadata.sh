@@ -71,12 +71,15 @@ SNAPSHOT_REAL_KUBECTL=$(command -v kubectl)
 CSI_RENDERED="$tmp/snapshot.yaml"
 isolated_kubeconfig="$tmp/kubeconfig"
 dangling_kubeconfig="$tmp/dangling-kubeconfig"
+school_kubeconfig="$tmp/school kubeconfig"
 printf 'apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n' > "$isolated_kubeconfig"
+cp "$isolated_kubeconfig" "$school_kubeconfig"
 printf 'apiVersion: v1\nkind: Config\ncurrent-context: kind-chaimir-cilium\ncontexts: []\n' > "$dangling_kubeconfig"
 if command -v cygpath >/dev/null; then
   CSI_RENDERED=$(cygpath -am "$CSI_RENDERED")
   isolated_kubeconfig=$(cygpath -am "$isolated_kubeconfig")
   dangling_kubeconfig=$(cygpath -am "$dangling_kubeconfig")
+  school_kubeconfig=$(cygpath -am "$school_kubeconfig")
 fi
 # The old context-name check succeeds even when the selected entry does not exist.
 [[ $(KUBECONFIG="$dangling_kubeconfig" kubectl config current-context) == kind-chaimir-cilium ]]
@@ -106,7 +109,20 @@ set -euo pipefail
 policy_fixture='{"apiVersion":"policy.sigstore.dev/v1beta1","kind":"ClusterImagePolicy","metadata":{"name":"fixture-policy","uid":"fixture","generation":1},"spec":{"mode":"enforce"},"status":{"observedGeneration":1,"conditions":[{"type":"Ready","status":"True"}]}}'
 if [[ -n ${GVISOR_CASE:-} ]]; then
   [[ $KUBECONFIG == "$GVISOR_CONFIG" ]] || exit 99
+  if [[ ${1:-} == --context ]]; then
+    [[ $2 == kind-chaimir-cilium && $GVISOR_CASE == install ]] || exit 99
+    shift 2
+  fi
   case "$*" in
+    'config view --minify -o jsonpath='*)
+      echo 'gvisor-step:context' >&2
+      printf '%s\nhttps://fixture.invalid\n' "$GVISOR_CONTEXT" ;;
+    "get nodes -o jsonpath={.items[*].metadata.name}")
+      [[ $GVISOR_CASE == install ]] || exit 99
+      echo 'gvisor-step:nodes' >&2
+      printf 'fixture-node\n' ;;
+    'wait --for=condition=Ready nodes --all --timeout=180s') echo 'gvisor-step:wait' >&2 ;;
+    'apply -k components/gvisor') echo 'gvisor-step:apply' >&2 ;;
     'get runtimeclass gvisor')
       echo 'gvisor-step:runtimeclass' >&2
       if [[ $GVISOR_CASE == runtimeclass-error ]]; then exit 43; fi ;;
@@ -118,7 +134,8 @@ if [[ -n ${GVISOR_CASE:-} ]]; then
          $9 == '--overrides={"spec":{"runtimeClassName":"gvisor","imagePullSecrets":[{"name":"chaimir-harbor-pull"}]}}' &&
          ${10} == -- && ${11} == dmesg ]] || exit 99
       echo 'gvisor-step:probe' >&2
-      if [[ $GVISOR_CASE == no-marker ]]; then printf '%s\n' 'unrecognized kernel'; else printf '%s\n' 'Starting gVisor'; fi
+      if [[ $GVISOR_CASE == no-marker ]]; then printf '%s\n' 'unrecognized kernel'; else printf '%s\n' '[    0.000000] Starting gVisor...'; fi
+      printf '%s\n' 'pod "gvisor-check" deleted'
       if [[ $GVISOR_CASE == probe-error ]]; then exit 42; fi ;;
     *) exit 99 ;;
   esac
@@ -396,33 +413,53 @@ for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certg
 done
 (
   unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT KUBERNETES_MASTER
-  export PATH="$tmp/bin:$PATH" KUBECONFIG="$isolated_kubeconfig"
-  export GVISOR_CONFIG="$isolated_kubeconfig" GVISOR_IMAGE="registry.chaimir.io/base/chain-tools@$digest"
+  export PATH="$tmp/bin:$PATH" KUBECONFIG="$tmp/unrelated" GVISOR_IMAGE="registry.chaimir.io/base/chain-tools@$digest"
   [[ $(command -v kubectl) == "$tmp/bin/kubectl" ]]
+  docker() {
+    echo 'gvisor-step:node-runtime' >&2
+    [[ $# == 5 && $1 == exec && $2 == fixture-node && $3 == bash && $4 == -c && $5 == *'sha512sum -c -'* ]] || exit 99
+  }
+  export -f docker
   check_gvisor() {
-    local scenario=$1 code=$2 expected=$3 status=0
-    GVISOR_CASE=$scenario make '.SHELLFLAGS=--noprofile -c' "local-component-target=KUBECONFIG=\"$GVISOR_CONFIG\"" \
-      "IMAGE_DIGEST_LOCK=$lock" gvisor-check > "$tmp/render" 2>&1 || status=$?
+    local scenario=$1 code=$2 expected=$3 status=0 target=gvisor-check runtime_file="$isolated_kubeconfig"
+    local -a explicit=()
+    export GVISOR_CONTEXT=kind-chaimir-cilium GVISOR_CONFIG="$isolated_kubeconfig"
+    case "$scenario" in
+      school) GVISOR_CONTEXT=school; GVISOR_CONFIG="$school_kubeconfig"; explicit=("component-kubeconfig=$GVISOR_CONFIG") ;;
+      wrong-context|install-wrong-context) GVISOR_CONTEXT=school ;;
+      missing) runtime_file="$tmp/absent" ;;
+    esac
+    if [[ $scenario == install* ]]; then
+      target=gvisor-up
+      explicit=("component-kubeconfig=$school_kubeconfig")
+    fi
+    GVISOR_CASE=$scenario make '.SHELLFLAGS=--noprofile -c' "runtime-kubeconfig=$runtime_file" \
+      "IMAGE_DIGEST_LOCK=$lock" "${explicit[@]}" "$target" > "$tmp/render" 2>&1 || status=$?
     if [[ $(tr -d '\r' < "$tmp/render" | sed -n 's/^gvisor-step://p' | paste -sd ' ' -) != "$expected" ]] ||
-       { [[ $code == 0 ]] && { [[ $status != 0 ]] || ! grep -Fq 'gVisor 隔离生效' "$tmp/render"; }; } ||
+       { [[ $code == 0 ]] && { [[ $status != 0 ]] || { [[ $target == gvisor-check ]] && ! grep -Fq 'gVisor 隔离生效' "$tmp/render"; }; }; } ||
        { [[ $code != 0 ]] && { [[ $status == 0 ]] || ! grep -Fq "Error $code" "$tmp/render" || grep -Fxq 'gVisor 隔离生效' "$tmp/render"; }; }; then
       printf 'Unexpected gVisor probe result: %s (make exit %s)\n' "$scenario" "$status" >&2
       cat "$tmp/render" >&2
       return 1
     fi
   }
-  check_gvisor success 0 'runtimeclass delete probe'
-  check_gvisor no-marker 1 'runtimeclass delete probe'
-  check_gvisor probe-error 42 'runtimeclass delete probe'
-  check_gvisor runtimeclass-error 43 'runtimeclass'
-  check_gvisor delete-error 44 'runtimeclass delete'
-  echo 'PASS gVisor probe requires both a successful Pod command and the kernel marker'
+  check_gvisor success 0 'context runtimeclass delete probe'
+  check_gvisor school 0 'context runtimeclass delete probe'
+  check_gvisor no-marker 1 'context runtimeclass delete probe'
+  check_gvisor probe-error 42 'context runtimeclass delete probe'
+  check_gvisor runtimeclass-error 43 'context runtimeclass'
+  check_gvisor delete-error 44 'context runtimeclass delete'
+  check_gvisor wrong-context 1 'context'
+  check_gvisor missing 1 ''
+  check_gvisor install 0 'context nodes node-runtime wait apply'
+  check_gvisor install-wrong-context 1 'context'
+  echo 'PASS gVisor uses an explicit target and requires both a successful Pod command and the kernel marker'
 )
 dry_run "component-kubeconfig=$isolated_kubeconfig" dev-up dev-refresh || { cat "$tmp/render" >&2; exit 1; }
 grep -Fq 'scripts/cilium-cluster.ps1 -Action Up' "$tmp/render"
 grep -Fq 'scripts/cilium-cluster.ps1 -Action Start' "$tmp/render"
 [[ $(grep -Fc 'SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="config/supply-chain.kubeconfig"' "$tmp/render") -eq 3 ]]
-[[ $(grep -c 'export KUBECONFIG="config/supply-chain.kubeconfig"' "$tmp/render") -eq 3 ]]
+[[ $(grep -c 'export KUBECONFIG="config/supply-chain.kubeconfig"' "$tmp/render") -eq 2 ]]
 grep -Fq 'KUBECONFIG="config/supply-chain.kubeconfig" kubectl -n kube-system run gvisor-check' "$tmp/render"
 grep -Fq 'KUBECONFIG="config/supply-chain.kubeconfig" kubectl top nodes' "$tmp/render"
 if grep -E 'KUBECONFIG=.*(cilium-cluster.ps1|harbor-projects-ensure.ps1)' "$tmp/render"; then
@@ -584,7 +621,6 @@ fi
 printf 'SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=%s\n' "$pull_dir" > "$tmp/pull.env"
 printf '{}\n' > "$tmp/config.json"
 cp "$isolated_kubeconfig" "$tmp/ingress-kubeconfig"
-cp "$isolated_kubeconfig" "$tmp/school kubeconfig"
 printf 'fixture\n' > "$tmp/cosign.pub"
 printf 'fixture\n' > "$tmp/tls.crt"
 printf 'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=%s\n' "$pull_dir" > "$tmp/component.env"
@@ -609,7 +645,7 @@ printf 'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=%s\n' "$pull_dir" > "$tmp/component.env
         missing) local_config="$pull_dir/absent"; COMPONENT_CONFIG="$local_config"; expected=''; expected_status=failure ;;
         invalid|serverless|wrong-local) expected=context; expected_status=failure ;;
         school)
-          COMPONENT_CONFIG="$pull_dir/school kubeconfig"; COMPONENT_CONTEXT=school
+          COMPONENT_CONFIG="$school_kubeconfig"; COMPONENT_CONTEXT=school
           alternate=("component-kubeconfig=$COMPONENT_CONFIG") ;;
         helm-error) expected_status=failure ;;
       esac
