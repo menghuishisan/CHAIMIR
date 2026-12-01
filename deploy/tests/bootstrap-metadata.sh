@@ -27,6 +27,50 @@ for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certg
 done
 dry_run() { make -n "$@" > "$tmp/render" 2>&1; }
 (
+  tool_lock=config/supply-chain-tools.env
+  scanner_lock=ci/trivy.env
+  for lock_file in "$tool_lock" "$scanner_lock"; do
+    while IFS='=' read -r key value; do
+      [[ $key == SUPPLY_CHAIN_* ]] || continue
+      export "EXPECTED_$key=${value%$'\r'}" "$key=ignored.example.test/mutable:environment"
+    done < "$lock_file"
+  done
+  docker() {
+    [[ $1 == compose && $8 == run && $9 == --rm ]] || return 97
+    local key expected
+    for key in SUPPLY_CHAIN_HELM_IMAGE SUPPLY_CHAIN_COSIGN_IMAGE SUPPLY_CHAIN_TRIVY_IMAGE \
+        SUPPLY_CHAIN_TRIVY_DB_REPOSITORY SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY; do
+      expected="EXPECTED_$key"
+      [[ ${!key} == "${!expected}" ]] || return 98
+    done
+    printf 'tool:%s\n' "${10}"
+  }
+  export -f docker
+  run_tools() {
+    make '.SHELLFLAGS=--noprofile -c' supply-chain-tools-check \
+      SUPPLY_CHAIN_HELM_IMAGE=ignored.example.test/helm:command-line \
+      SUPPLY_CHAIN_TRIVY_IMAGE=ignored.example.test/trivy:command-line \
+      compose-tool-env=ignored SUPPLY_CHAIN_COMPOSE=false > "$tmp/render" 2>&1
+  }
+  run_tools || { cat "$tmp/render" >&2; exit 1; }
+  [[ $(tr -d '\r' < "$tmp/render" | sed -n '/^tool:/p' | paste -sd ' ' -) == 'tool:trivy tool:cosign tool:helm' ]]
+  for lock_file in "$tool_lock" "$scanner_lock"; do
+    mv -- "$lock_file" "$lock_file.saved"
+    for invalid in missing mutable; do
+      if [[ $invalid == mutable ]]; then
+        sed 's/@sha256:[a-f0-9]\{64\}/:mutable/g' "$lock_file.saved" > "$lock_file"
+      fi
+      if run_tools || grep -q '^tool:' "$tmp/render"; then
+        cat "$tmp/render" >&2
+        exit 1
+      fi
+      grep -Fq "${lock_file##*/}" "$tmp/render"
+    done
+    mv -f -- "$lock_file.saved" "$lock_file"
+  done
+  echo 'PASS Make uses only repository tool locks and rejects bad input before Compose'
+)
+(
   kubectl() {
     [[ $# == 2 && $1 == kustomize && $2 == overlays/* ]] || return 99
     printf 'render:%s\n' "${2#overlays/}" >&2
@@ -663,13 +707,13 @@ printf 'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=%s\n' "$pull_dir" > "$tmp/component.env
 (
   export PATH="$tmp/bin:$PATH" COMPONENT_TRACE="$pull_dir/component-trace"
   export KUBECONFIG="$pull_dir/unrelated" SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$pull_dir/wrong-helm-target"
-  fake_component_helm() {
+  docker() {
     [[ $SUPPLY_CHAIN_KUBECONFIG_HOST_PATH == "$COMPONENT_CONFIG" &&
-       $1 == -f && $2 == image-supply-chain.helm.compose.yaml && $3 == run ]] || return 98
+       $1 == compose && $8 == -f && $9 == image-supply-chain.helm.compose.yaml && ${10} == run ]] || return 98
     echo helm >> "$COMPONENT_TRACE"
     if [[ $COMPONENT_CASE == helm-error ]]; then return 45; fi
   }
-  export -f fake_component_helm
+  export -f docker
   for target in external-secrets-up policy-controller-up; do
     for COMPONENT_CASE in missing invalid serverless wrong-local local school helm-error; do
       expected_status=success
@@ -699,7 +743,7 @@ printf 'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=%s\n' "$pull_dir" > "$tmp/component.env
       status=success
       make -j2 -o supply-chain-tools-pull '.SHELLFLAGS=--noprofile -c' \
         "runtime-kubeconfig=$local_config" "SUPPLY_CHAIN_CONFIG=$pull_dir/component.env" \
-        "TLS_DIR=$pull_dir" SUPPLY_CHAIN_COMPOSE=fake_component_helm "${alternate[@]}" "$target" > "$tmp/render" 2>&1 || status=failure
+        "TLS_DIR=$pull_dir" helm-install=false "${alternate[@]}" "$target" > "$tmp/render" 2>&1 || status=failure
       if [[ $status != "$expected_status" || $(paste -sd ' ' "$COMPONENT_TRACE") != "$expected" ]]; then
         printf '%s/%s: got %s and trace %s; expected %s and %s\n' "$target" "$COMPONENT_CASE" "$status" "$(paste -sd ' ' "$COMPONENT_TRACE")" "$expected_status" "$expected" >&2
         cat "$tmp/render" >&2
@@ -718,17 +762,17 @@ run_pull_projection() (
   if [[ $PULL_CASE == missing-credential ]]; then
     printf 'SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=%s/missing\n' "$pull_dir" > "$tmp/pull.env"
   fi
-  fake_helm() {
-    [[ $1 == -f && $2 == image-supply-chain.helm.compose.yaml && $3 == run ]] || return 98
+  docker() {
+    [[ $1 == compose && $8 == -f && $9 == image-supply-chain.helm.compose.yaml && ${10} == run ]] || return 98
     if [[ $SUPPLY_CHAIN_KUBECONFIG_HOST_PATH != "$PULL_INGRESS_CONFIG" ]]; then
       printf 'Unexpected Helm kubeconfig: got %q, expected %q\n' "$SUPPLY_CHAIN_KUBECONFIG_HOST_PATH" "$PULL_INGRESS_CONFIG" >&2
       return 1
     fi
     printf 'helm\n' >> "$PULL_TRACE"
   }
-  export -f fake_helm
+  export -f docker
   make -j2 -o harbor-projects-ensure '.SHELLFLAGS=--noprofile -c' \
-    "SUPPLY_CHAIN_CONFIG=$pull_dir/pull.env" "runtime-kubeconfig=$PULL_INGRESS_CONFIG" SUPPLY_CHAIN_COMPOSE=fake_helm "$2" > "$tmp/render" 2>&1
+    "SUPPLY_CHAIN_CONFIG=$pull_dir/pull.env" "runtime-kubeconfig=$PULL_INGRESS_CONFIG" "$2" > "$tmp/render" 2>&1
 )
 run_ingress() { run_pull_projection "$1" ingress-up; }
 for projection in ingress-up registry-pull-secret-bootstrap registry-pull-secret-sync; do
@@ -1005,9 +1049,13 @@ function Invoke-ChaimirDocker {
         (fixture / 'harbor.env').write_text(
             f'SUPPLY_CHAIN_REGISTRY={registry}\nSUPPLY_CHAIN_REGISTRY_ENDPOINT={registry}\n'
             f'IMAGE_REGISTRY={registry}\nSUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://{registry}\n'
-            f'SUPPLY_CHAIN_COSIGN_IMAGE={registry}/cosign@{digest}\n'
+            'SUPPLY_CHAIN_COSIGN_IMAGE=ignored.example.test/cosign:config\n'
             'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=cosign\n'
             'SUPPLY_CHAIN_HARBOR_BOOTSTRAP_EVIDENCE_PATH=evidence/bootstrap.json\n', encoding='ascii')
+        tool_lock = fixture / 'deploy/config/supply-chain-tools.env'
+        tool_lock.parent.mkdir()
+        tool_lock.write_text(f'SUPPLY_CHAIN_COSIGN_IMAGE={registry}/cosign@{digest}\n'
+                             f'SUPPLY_CHAIN_HELM_IMAGE={registry}/helm@{digest}\n', encoding='ascii')
         key = fixture / 'deploy/cosign/cosign.pub'
         key.parent.mkdir()
         key.touch()
@@ -1039,6 +1087,7 @@ function Invoke-ChaimirDocker {
             return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=fixture,
                 env=os.environ | dict(BOOTSTRAP_SCRIPT=str(script), SIGNED_EVIDENCE=signed_evidence,
                     EXPECTED_PUBLIC_KEY=str(key), EXPECTED_COSIGN_IMAGE=f'{registry}/cosign@{digest}',
+                    SUPPLY_CHAIN_COSIGN_IMAGE='ignored.example.test/cosign:environment',
                     NODE_OPERATIONS=str(operations), REF=f'{registry}/harbor-core@{digest}') | env,
                 capture_output=True, timeout=30)
 
@@ -1535,6 +1584,7 @@ def check_promotion_fragments():
         source_lock = source_repo / 'images/image-digests.lock'
         source_config = source_repo / 'deploy/config/chaimir.env'
         source_config.parent.mkdir()
+        shutil.copyfile(root / 'deploy/config/supply-chain-tools.env', source_config.with_name('supply-chain-tools.env'))
         validator = root / 'images/validate-image-metadata.ps1'
         validation = [powershell, '-NoProfile', '-File', str(validator), '-RepoRoot', str(source_repo)]
         for locked, records, unpromoted, passes in (
@@ -1620,7 +1670,8 @@ def check_local_attestation_handoff():
     script = root / 'deploy/scripts/image-attestations-generate.ps1'
     with tempfile.TemporaryDirectory(prefix='chaimir-local-proof-') as directory:
         repo = Path(directory)
-        for path in ('images/service/backend/manifest.yaml', 'images/service/frontend/manifest.yaml', 'deploy/ci/trivy.env'):
+        for path in ('images/service/backend/manifest.yaml', 'images/service/frontend/manifest.yaml',
+                     'deploy/ci/trivy.env', 'deploy/config/supply-chain-tools.env'):
             (repo / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(root / path, repo / path)
         module = Path('images/lib/ImageMetadata.psm1')
@@ -1640,6 +1691,7 @@ function Invoke-ChaimirProcess {
         if ($Environment[$key] -cne $scannerLock[$key]) { throw "Missing locked scanner input: $key" }
     }
     if ($Environment['SUPPLY_CHAIN_COSIGN_IMAGE'] -cne $env:EXPECTED_COSIGN_IMAGE -or
+        $Environment['SUPPLY_CHAIN_HELM_IMAGE'] -cne $env:EXPECTED_HELM_IMAGE -or
         $Environment.ContainsKey('COSIGN_PRIVATE_KEY_PASSWORD') -or
         $Environment['SUPPLY_CHAIN_TRIVY_CACHE_SCOPE'] -cnotmatch '^[0-9a-f]{64}$' -or
         -not [IO.Path]::IsPathRooted($Environment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'])) { throw 'Compose invocation lost its scoped environment' }
@@ -1775,11 +1827,14 @@ function Invoke-ChaimirProcess {
             (key_dir / name).write_bytes(b'fixture key')
         registry = 'registry.example.test'
         digest = 'sha256:' + 'a' * 64
+        (repo / 'deploy/config/supply-chain-tools.env').write_text(
+            f'SUPPLY_CHAIN_COSIGN_IMAGE={registry}/cosign@{digest}\n'
+            f'SUPPLY_CHAIN_HELM_IMAGE={registry}/helm@{digest}\n', encoding='ascii')
         config = repo / 'config.env'
         config.write_text(f'IMAGE_REGISTRY={registry}\nSUPPLY_CHAIN_REGISTRY={registry}\n'
                           f'SUPPLY_CHAIN_REGISTRY_ENDPOINT={registry}\nSUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://{registry}\n'
-                          f'SUPPLY_CHAIN_COSIGN_IMAGE={registry}/cosign@{digest}\n'
-                          f'SUPPLY_CHAIN_HELM_IMAGE={registry}/helm@{digest}\n'
+                          'SUPPLY_CHAIN_COSIGN_IMAGE=ignored.example.test/cosign:config\n'
+                          'SUPPLY_CHAIN_HELM_IMAGE=ignored.example.test/helm:config\n'
                           'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=config/local cosign\n', encoding='ascii')
         (repo / 'secret.env').write_text('COSIGN_PRIVATE_KEY_PASSWORD=fixture\n', encoding='ascii')
         candidates = repo / 'candidate.lock'
@@ -1799,7 +1854,9 @@ function Invoke-ChaimirProcess {
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log), 'EXPECTED_CONFIG': str(config),
                                                       'EXPECTED_KEY_DIR': str(key_path), 'EXPECTED_COSIGN_IMAGE': f'{registry}/cosign@{digest}',
+                                                      'EXPECTED_HELM_IMAGE': f'{registry}/helm@{digest}',
                                                       'SUPPLY_CHAIN_COSIGN_IMAGE': 'ignored.example.test/cosign:mutable',
+                                                      'SUPPLY_CHAIN_HELM_IMAGE': 'ignored.example.test/helm:mutable',
                                                       'ATTESTATION_SIGN_GATE': sign_gate,
                                                       'ATTESTATION_WRITE_GATE': str(projection_gate),
                                                       'KEYGEN_MODE': keygen_mode, 'KEYGEN_GATE': str(keygen_gate),
@@ -2370,19 +2427,21 @@ def check_local_startup_preflight(copy, fixture_lock, formal):
     config = deploy / 'unrelated-kubeconfig'
     config.write_text('invalid local kubeconfig\n', encoding='ascii')
     env = {**os.environ, 'KUBECONFIG': str(config)}
+    tools = deploy / 'fixture-bin'
+    tools.mkdir()
+    docker = tools / 'docker'
+    docker.write_text('#!/usr/bin/env bash\necho fixture-runtime-invoked >&2\nexit 42\n', encoding='ascii')
+    docker.chmod(0o755)
+    env['PATH'] = str(tools) + os.pathsep + env['PATH']
     if os.name != 'nt' and not shutil.which('powershell'):
         # Host lifecycle recipes use Windows PowerShell; CI runs their sentinel under pwsh.
-        tools = deploy / 'fixture-bin'
-        tools.mkdir()
         (tools / 'powershell').symlink_to(powershell)
-        env['PATH'] = str(tools) + os.pathsep + env['PATH']
 
     def run(target):
         # Either route to the Docker precondition stops in a subprocess fixture.
         result = subprocess.run(['make', '-j4', 'DOCKER_RUNTIME_SCRIPT=stop-before-runtime.ps1',
                                  'CILIUM_CLUSTER_SCRIPT=stop-before-runtime.ps1',
                                  'runtime-file-kubectl=bash stop-before-runtime.sh',
-                                 'SUPPLY_CHAIN_COMPOSE=bash stop-before-runtime.sh',
                                  'acceptance-overlay=overlays/staging', target],
                                 cwd=deploy, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert result.returncode != 0, (target, result)
@@ -2640,18 +2699,56 @@ if ($null -ne $dependencyDelete) { throw 'Cilium must not delete resources in th
 $install = $ast.Find({ param($node)
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Install-Cilium'
 }, $false)
-if ($install.Extent.Text -notmatch '"-f", \$composePath, "-f", \$helmComposePath,' -or
-    $ast.Extent.Text -notmatch '\$helmComposePath\s*=.*"image-supply-chain\.helm\.compose\.yaml"' -or
-    $install.Extent.Text -notmatch 'SetEnvironmentVariable\("SUPPLY_CHAIN_KUBECONFIG_HOST_PATH", \$runtimeKubeconfigPath, "Process"\)') {
-    throw 'Cilium Helm install must load the explicit runtime kubeconfig mount'
-}
-$policyApply = $install.FindAll({ param($node)
-    $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-Native'
-}, $true) | ForEach-Object {
-    if ($_.Extent.Text -match '"apply", "-f", \$(ingressNamespacePath|trustedPolicyPath|ingressPolicyPath)\b') { $Matches[1] }
-}
-if (($policyApply -join ' ') -notmatch '^ingressNamespacePath trustedPolicyPath\b.*\bingressPolicyPath$') {
-    throw 'Cilium must apply the shared Ingress namespace before either of its policies'
+& {
+    . ([scriptblock]::Create($install.Extent.Text))
+    Import-Module (Join-Path $Repository 'images/lib/ImageMetadata.psm1')
+    $deployRoot = Join-Path $Repository 'deploy'
+    $composePath = Join-Path $deployRoot 'image-supply-chain.compose.yaml'
+    $helmComposePath = Join-Path $deployRoot 'image-supply-chain.helm.compose.yaml'
+    $composeEnvPath = Join-Path $deployRoot 'config/chaimir.env'
+    $runtimeKubeconfigPath = 'fixture runtime kubeconfig'
+    $runtimeKubectlArgs = @('--kubeconfig', $runtimeKubeconfigPath, '--context', 'kind-chaimir-cilium')
+    $composeToolImages = Read-ChaimirComposeToolLocks -RepoRoot $Repository
+    $ingressNamespacePath = 'ingress-namespace'
+    $trustedPolicyPath = 'trusted-policy'
+    $healthPolicyPath = 'health-policy'
+    $ingressPolicyPath = 'ingress-policy'
+    $ciliumChart = 'fixture/chart'
+    $ciliumImages = @{ Agent = 'agent'; Operator = 'operator'; Envoy = 'envoy' }
+    $imagePullSecret = 'pull-secret'
+    $ClusterName = 'chaimir-cilium'
+    $installProbe = @{ trace = @(); code = 0 }
+    function Invoke-Native($FilePath, $Arguments) {
+        if ($FilePath -cne 'kubectl' -or ($Arguments[0..6] -join '|') -cne
+            (($runtimeKubectlArgs + @('apply', '-f', $Arguments[-1])) -join '|')) { throw 'Wrong apply target' }
+        $installProbe.trace += $Arguments[-1]
+    }
+    function Invoke-ChaimirDocker($WorkingDirectory, $Environment, $TimeoutSeconds, $Arguments) {
+        $prefix = @('compose', '--project-name', 'chaimir-supply-chain', '--env-file', $composeEnvPath,
+                    '-f', $composePath, '-f', $helmComposePath, 'run', '--rm', 'helm', 'upgrade', '--install', 'cilium', $ciliumChart)
+        if (($Arguments[0..($prefix.Count - 1)] -join '|') -cne ($prefix -join '|') -or
+            $WorkingDirectory -cne $deployRoot -or $TimeoutSeconds -le 0 -or
+            $Environment['SUPPLY_CHAIN_KUBECONFIG_HOST_PATH'] -cne $runtimeKubeconfigPath -or
+            $env:SUPPLY_CHAIN_KUBECONFIG_HOST_PATH -cne 'unrelated host target') { throw 'Wrong Helm execution context' }
+        foreach ($key in $composeToolImages.Keys) {
+            if ($Environment[$key] -cne $composeToolImages[$key]) { throw "Missing locked image: $key" }
+        }
+        $installProbe.trace += 'helm'
+        return @{ Code = $installProbe.code; Text = 'fixture output' }
+    }
+    function Wait-CiliumComponents($TimeoutSeconds) { $installProbe.trace += 'wait' }
+    $env:SUPPLY_CHAIN_KUBECONFIG_HOST_PATH = 'unrelated host target'
+    $null = Install-Cilium
+    if (($installProbe.trace -join ' ') -cne 'ingress-namespace trusted-policy helm wait health-policy trusted-policy ingress-policy') {
+        throw 'Wrong Cilium write or readiness order'
+    }
+    $installProbe.trace = @()
+    $installProbe.code = 124
+    $failure = ''
+    try { $null = Install-Cilium } catch { $failure = $_.Exception.Message }
+    if ($failure -cnotmatch 'exit=124' -or ($installProbe.trace -join ' ') -cne 'ingress-namespace trusted-policy helm') {
+        throw 'Helm failure must stop Cilium before readiness or subsequent writes'
+    }
 }
 foreach ($name in 'Read-CiliumTlsBinding', 'Invoke-CanonicalTlsTool', 'Sync-CanonicalTlsSecret') {
     $definition = $ast.Find({ param($node)
@@ -2898,6 +2995,8 @@ with tempfile.TemporaryDirectory(prefix='cilium-tls-actions-') as directory:
         'deploy/scripts/cilium-cluster.ps1', 'deploy/scripts/ingress-tls-binding.jq',
         'deploy/scripts/lib/CiliumEndpointState.psm1', 'deploy/scripts/lib/HarborPullSecret.psm1',
         'deploy/clusters/cilium-kind/external-edge-gateway.yaml', 'deploy/config/chaimir.env',
+        'deploy/config/supply-chain-tools.env', 'deploy/ci/trivy.env',
+        'deploy/image-supply-chain.compose.yaml', 'deploy/image-supply-chain.helm.compose.yaml',
         'images/lib/ImageMetadata.psm1', 'images/image-digests.lock',
     ):
         target = fixture / rel
@@ -3004,6 +3103,24 @@ foreach ($missing in $required) {
 }
 @($required | ForEach-Object { "$_ $digest" }) | Set-Content -LiteralPath $lock -Encoding Ascii
 Assert-ActionStops -Action Up -Expected 'runtime-step:Ensure'
+foreach ($relativePath in @('deploy/config/supply-chain-tools.env', 'deploy/ci/trivy.env',
+                            'deploy/image-supply-chain.helm.compose.yaml', 'deploy/image-supply-chain.compose.yaml')) {
+    $path = Join-Path $PSScriptRoot $relativePath
+    $original = [IO.File]::ReadAllBytes($path)
+    Move-Item -LiteralPath $path -Destination "$path.saved"
+    try {
+        Assert-ActionStops -Action Up -Expected (Split-Path -Leaf $path)
+        Assert-ActionStops -Action Start -Expected 'watcher-step:Resume'
+        if ($path.EndsWith('.env')) {
+            $mutable = [Text.Encoding]::ASCII.GetString($original) -creplace '@sha256:[a-f0-9]{64}', ':mutable'
+            [IO.File]::WriteAllText($path, $mutable)
+            Assert-ActionStops -Action Up -Expected (Split-Path -Leaf $path)
+        }
+    } finally {
+        [IO.File]::WriteAllBytes($path, $original)
+        Remove-Item -LiteralPath "$path.saved"
+    }
+}
 @(($cilium + 'base/chain-tools') | ForEach-Object { "$_ $digest" }) |
     Set-Content -LiteralPath $lock -Encoding Ascii
 Assert-ActionStops -Action Start -Expected 'watcher-step:Resume'

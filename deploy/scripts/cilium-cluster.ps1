@@ -33,7 +33,6 @@ $registryKeyPath = Join-Path $deployRoot "config\chaimir-tls\tls.key"
 $composePath = Join-Path $deployRoot "image-supply-chain.compose.yaml"
 $helmComposePath = Join-Path $deployRoot "image-supply-chain.helm.compose.yaml"
 $composeEnvPath = Join-Path $deployRoot "config\chaimir.env"
-$trivyLockPath = Join-Path $deployRoot "ci\trivy.env"
 $runtimeKubeconfigPath = Join-Path $deployRoot "config\supply-chain.kubeconfig"
 $runtimeKubectlArgs = @('--kubeconfig', $runtimeKubeconfigPath, '--context', $runtimeContext)
 $tmpRoot = Join-Path $repoRoot ".tmp\cilium-cluster"
@@ -166,7 +165,7 @@ function Get-Kind {
 
 # Assert-RequiredFiles 在改变集群前确认镜像认证、TLS 与固定配置完整。
 function Assert-RequiredFiles {
-    foreach ($path in @($kindConfigPath, $ciliumValuesPath, $trustedPolicyPath, $healthPolicyPath, $ingressNamespacePath, $ingressPolicyPath, $edgeManifestPath, $digestLockPath, $registryCAPath, $registryKeyPath, $composePath, $composeEnvPath, $trivyLockPath)) {
+    foreach ($path in @($kindConfigPath, $ciliumValuesPath, $trustedPolicyPath, $healthPolicyPath, $ingressNamespacePath, $ingressPolicyPath, $edgeManifestPath, $digestLockPath, $registryCAPath, $registryKeyPath, $composeEnvPath)) {
         if (-not (Test-Path -LiteralPath $path)) {
             throw "缺少 Cilium 集群前置文件: $path"
         }
@@ -751,28 +750,20 @@ function Wait-CiliumComponents {
 function Install-Cilium {
     Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $ingressNamespacePath))
     Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $trustedPolicyPath))
-    $oldKubeconfig = [Environment]::GetEnvironmentVariable("SUPPLY_CHAIN_KUBECONFIG_HOST_PATH", "Process")
-    [Environment]::SetEnvironmentVariable("SUPPLY_CHAIN_KUBECONFIG_HOST_PATH", $runtimeKubeconfigPath, "Process")
-    try {
-        Push-Location $deployRoot
-        try {
-            Invoke-Native -FilePath "docker" -Arguments @(
-                "compose", "--project-name", "chaimir-supply-chain", "--env-file", $composeEnvPath,
-                "--env-file", $trivyLockPath, "-f", $composePath, "-f", $helmComposePath,
-                "run", "--rm", "helm", "upgrade", "--install", "cilium", $ciliumChart,
-                "--namespace", "kube-system", "--values", "/workspace/deploy/charts/cilium/values.yaml",
-                "--set-string", "image.override=$($ciliumImages.Agent)",
-                "--set-string", "operator.image.override=$($ciliumImages.Operator)",
-                "--set-string", "envoy.image.override=$($ciliumImages.Envoy)",
-                "--set", "imagePullSecrets[0].name=$imagePullSecret",
-                "--set-string", "cluster.name=$ClusterName", "--set", "cluster.id=1"
-            )
-        } finally {
-            Pop-Location
-        }
-    } finally {
-        [Environment]::SetEnvironmentVariable("SUPPLY_CHAIN_KUBECONFIG_HOST_PATH", $oldKubeconfig, "Process")
-    }
+    $environment = $composeToolImages + @{ SUPPLY_CHAIN_KUBECONFIG_HOST_PATH = $runtimeKubeconfigPath }
+    $result = Invoke-ChaimirDocker -WorkingDirectory $deployRoot -Environment $environment -TimeoutSeconds 900 -Arguments @(
+        "compose", "--project-name", "chaimir-supply-chain", "--env-file", $composeEnvPath,
+        "-f", $composePath, "-f", $helmComposePath,
+        "run", "--rm", "helm", "upgrade", "--install", "cilium", $ciliumChart,
+        "--namespace", "kube-system", "--values", "/workspace/deploy/charts/cilium/values.yaml",
+        "--set-string", "image.override=$($ciliumImages.Agent)",
+        "--set-string", "operator.image.override=$($ciliumImages.Operator)",
+        "--set-string", "envoy.image.override=$($ciliumImages.Envoy)",
+        "--set", "imagePullSecrets[0].name=$imagePullSecret",
+        "--set-string", "cluster.name=$ClusterName", "--set", "cluster.id=1"
+    )
+    if ($result.Text) { Write-Output $result.Text }
+    if ($result.Code -ne 0) { throw "Cilium Helm 安装失败 (exit=$($result.Code))" }
 
     Wait-CiliumComponents -TimeoutSeconds 600
     Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $healthPolicyPath))
@@ -1452,6 +1443,12 @@ if ($Action -in @('Up', 'Check')) {
 }
 if ($Action -in @('Up', 'Start', 'Check')) {
     $dockerConfigPath = Get-HarborPullConfigPath -ConfigPath $composeEnvPath
+}
+if ($Action -eq 'Up') {
+    $composeToolImages = Read-ChaimirComposeToolLocks -RepoRoot $repoRoot
+    foreach ($path in @($composePath, $helmComposePath)) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少 Helm Compose 工件: $path" }
+    }
 }
 
 if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls', 'Edge')) {

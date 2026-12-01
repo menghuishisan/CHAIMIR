@@ -441,7 +441,7 @@ if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
 $ConfigPath = [System.IO.Path]::GetFullPath($ConfigPath)
 $config = Read-ChaimirEnvFile -Path $ConfigPath -RequiredKeys @(
     "SUPPLY_CHAIN_REGISTRY", "SUPPLY_CHAIN_REGISTRY_ENDPOINT", "SUPPLY_CHAIN_HARBOR_EXTERNAL_URL", "IMAGE_REGISTRY",
-    "SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"
+    "SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"
 )
 $registry = Get-ChaimirCanonicalRegistry -Config $config
 $lockPath = Join-Path $RepoRoot "deploy\charts\harbor\bootstrap.lock.json"
@@ -465,10 +465,7 @@ if ((Split-Path -Parent $OutputDirectory) -ne $bootstrapRoot -or (Split-Path -Le
     throw "Harbor chart 输出必须是 $bootstrapRoot 下本次安装创建的空目录"
 }
 
-$cosignImage = Get-RequiredConfigValue -Config $config -Key "SUPPLY_CHAIN_COSIGN_IMAGE"
-if ($cosignImage -notmatch "^[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}$") {
-    throw "SUPPLY_CHAIN_COSIGN_IMAGE 必须固定 digest"
-}
+$cosignImage = (Read-ChaimirDeploymentToolLock -RepoRoot $RepoRoot)['SUPPLY_CHAIN_COSIGN_IMAGE']
 $cosignDirectory = Resolve-RepoPath -BasePath (Join-Path $RepoRoot "deploy") -Path (Get-RequiredConfigValue -Config $config -Key "SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR") -Description "Cosign 密钥目录"
 $cosignPublicKey = Join-Path $cosignDirectory "cosign.pub"
 if (-not (Test-Path -LiteralPath $cosignPublicKey -PathType Leaf)) {

@@ -223,7 +223,7 @@ CI/Harbor/KMS 提供对应密钥和认证配置。
 负责[节点与 Pod 的 Harbor 解析](../docs/总-部署架构设计.md#cilium-统一部署与验收基线)，节点内不会把宿主机的 `127.0.0.1` hosts 映射当作 registry 地址；日常只打开 Docker
 Desktop 做其他项目时不会占用额外 Harbor 端口。生产与本地不使用两套 registry 地址。
 
-Trivy 按[镜像与容器设计](../docs/总-镜像与容器设计.md)维护 `ci/trivy.env` 中的扫描锁。Cosign 和 Helm 的镜像摘要仍在 `config/chaimir.env`；Cosign 固定为 2.4.3（与 policy-controller 0.13.1 的 legacy 签名格式契约一致），GitHub 工作流也安装同一版本。升级时核实镜像摘要与命令参数，不使用可变 `latest`。本地、私有化与 CI 使用项目私钥且不上传公共透明日志。
+Trivy、Cosign 和 Helm 的工具锁见[镜像与容器设计](../docs/总-镜像与容器设计.md)。升级时核实镜像摘要与命令参数，不使用可变 `latest`。本地、私有化与 CI 使用项目私钥且不上传公共透明日志。
 
 
 ## 校验(无需集群)

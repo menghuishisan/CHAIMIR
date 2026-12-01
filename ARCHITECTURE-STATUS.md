@@ -455,7 +455,7 @@
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。迁移会话取消已通过 TLS 回环回归；真实锁竞争、取消后的锁释放和后续空库初始化仍待验证。
 2. 发布：四套环境共用正式发布镜像检查；晋升仅校验投影，不授予运行资格。`acceptance`、`prod-school` 中间件仍缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs` 正式摘要；`service/cron` 重建亦需等待 `infra/postgres` 正式构建和晋升，不以旧产物或外部引用绕过。Cilium 尚缺 `infra/cilium`、`infra/cilium-operator`、`infra/cilium-envoy`，Ingress 尚缺 `infra/ingress-nginx`、`infra/kube-webhook-certgen`，独立快照安装尚缺 `infra/snapshot-controller` 正式摘要。托管 ruleset、真实扫描与证明待验证。`814d7502` 的 `deploy/tests/release.sh` 完整离线回归退出 0（空 kubeconfig、客户端渲染和替身），不算真实发布。前端缓存职责已收敛，Linux BuildKit 层命中、实际 Job、配置轮换和滚动待隔离环境验证。
-   本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装已移除替代锁和摘要覆盖。Cilium、Ingress 和 External Secrets 的安装输入各有唯一解析入口，已验证首次引导和独立安装的离线拒绝顺序。容器化 Helm 和 Cosign 的 Compose 进程环境仍需收敛。
+   本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装已移除替代锁和摘要覆盖。Cilium、Ingress 和 External Secrets 的安装输入各有唯一解析入口；容器化供应链工具已统一消费仓库固定锁。首次引导、独立安装和仅恢复的边界有离线门禁，实际组件安装仍归组合验收。
 3. 契约与状态：M7 定义冻结、复制、重新发布和检查点绑定乱序已有空库门禁，M8 跨校历史读取已有 SQL 门禁和直调服务证据；真实 HTTP、M2 编译、并发提交、Worker 与消息链仍须在组合验收举证。
    M7 失败对账已统一按当前沙箱 ID 归属过滤同作用域并发创建的未绑定资源；现有生命周期与检查点测试纳入版本管理，纯源码副本验证通过；真实阶段激活、事件总线及引擎组合仍未验收。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。Harbor 单次证据交接、Helm 安装工件、本地供应链工具输入及交错重证的本地文件隔离已通过离线检查。Kind 生命周期的项目 kubeconfig 隔离已通过替身回归；真实创建、恢复、清理、Helm 回环 TLS、节点预置、挂载、签名和扫描仍待验收。
@@ -1370,3 +1370,9 @@
 - 基线 `675ff4d9` 中，分别移除 Ingress、准入 webhook、External Secrets 摘要或 ESO 版本，首次引导与对应的独立安装共八个入口场景均先到达运行时替身。
 - 两个安装配方使用同次预检解析的正式值。`dev-up` 在 Cilium 前共用预检，`dev-start` 和 `dev-refresh` 不消费安装输入。Ingress 删除与 Chart values 重复的四个仓库及 tag 覆盖。External Secrets 只接受 manifest 内的固定正式版本。对照 Make 入口、Chart values、部署契约和现有 CI 进行反向复核。独立代理复审未运行。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0，包含并行 Make 下的无副作用失败、恢复隔离和替代变量断言。纯跟踪后端源码 `go test ./...`、`go vet ./...`、`go build ./...`，工作区前端 lint、类型检查、测试和生产构建，Bash 语法、11 项工程审计、镜像元数据校验（18 项待晋升）及 Git 差异检查通过。待实测真实组件安装、Docker、数据库、服务组合、浏览器和托管 CI。
+
+## 容器化供应链工具锁
+
+- 基线 `37d618a7`：真实 Make 配方向 Docker 替身传入宿主同名 Helm/Cosign 镜像值。把引用从部署运行配置迁到专用锁，仅继续使用一份 Trivy 及漏洞库锁；两个锁共用严格解析器。Make 工具与组件、Cilium 首次安装、Harbor Bootstrap 和私有化重证已切换，删除运行配置选取工具和各脚本自己的摘要校验。现有托管扫描选择不依赖本地安装工具锁；Trivy 缓存仍只由扫描锁决定。
+- 反向复核 Make 并行前置、Cilium 有界 Compose 子进程和现有 kubeconfig、Harbor 公钥挂载、重证以及 `dev-start` / `dev-refresh` 的隔离边界。未另跑独立代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh`、完整 `deploy/tests/release.sh` 及定向启动预检退出 0；元数据回归覆盖宿主及 Make 输入覆写、缺失/可变锁、Cilium 与 Helm 的副作用顺序、Harbor 和重证；四套 overlay 渲染。PowerShell AST、Bash 语法、11 项工程审计、正式元数据校验（79 个 manifest、18 项待晋升）及 Git 差异检查通过。NOT_RUN：Docker 容器、真实 Helm、Harbor、Cosign、Trivy、数据库、真实组合、浏览器与托管 CI。

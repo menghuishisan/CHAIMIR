@@ -10,9 +10,7 @@ SECRET_SOURCE_FILE := config/secret.env
 SUPPLY_CHAIN_CONFIG := config/chaimir.env
 SUPPLY_CHAIN_SECRET_FILE := config/supply-chain.secret.env
 SUPPLY_CHAIN_SECRET_EXAMPLE := config/supply-chain.secret.env.example
-SUPPLY_CHAIN_COMPOSE := docker compose --project-name chaimir-supply-chain --env-file "$(SUPPLY_CHAIN_CONFIG)" --env-file ci/trivy.env -f image-supply-chain.compose.yaml
-# Compose gives the inherited shell precedence over --env-file; scanner locks are not overrides.
-unexport SUPPLY_CHAIN_TRIVY_IMAGE SUPPLY_CHAIN_TRIVY_DB_REPOSITORY SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY
+override SUPPLY_CHAIN_COMPOSE = $(compose-tool-env) docker compose --project-name chaimir-supply-chain --env-file "$(SUPPLY_CHAIN_CONFIG)" -f image-supply-chain.compose.yaml
 CILIUM_CLUSTER_SCRIPT := scripts/cilium-cluster.ps1
 DOCKER_RUNTIME_SCRIPT := scripts/docker-runtime.ps1
 DOCKER_RUNTIME_WATCHER_SCRIPT := scripts/docker-runtime-watcher.ps1
@@ -29,7 +27,7 @@ with-runtime-kubeconfig := KUBECONFIG="$(runtime-kubeconfig)"
 runtime-file-kubectl := $(with-runtime-kubeconfig) kubectl --context $(runtime-context)
 component-kubeconfig ?= $(runtime-kubeconfig)
 with-component-kubeconfig = KUBECONFIG="$(component-kubeconfig)"
-helm-install = SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$(1)" $(SUPPLY_CHAIN_COMPOSE) -f image-supply-chain.helm.compose.yaml run --rm
+override helm-install = SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$(1)" $(SUPPLY_CHAIN_COMPOSE) -f image-supply-chain.helm.compose.yaml run --rm
 check-kubeconfig = set -eu; file="$(1)"; \
 	if ! test -f "$$file" || ! test -r "$$file" || \
 		! target=$$(KUBECONFIG="$$file" kubectl config view --minify -o 'jsonpath={.current-context}{"\n"}{.clusters[0].cluster.server}') || \
@@ -176,7 +174,7 @@ external-secrets-install-inputs:
 
 .NOTPARALLEL: external-secrets-up policy-controller-up
 .PHONY: external-secrets-up
-external-secrets-up: external-secrets-install-inputs component-kubeconfig-check supply-chain-tools-pull ## 安装固定版本 External Secrets Operator 及其 CRD
+external-secrets-up: external-secrets-install-inputs supply-chain-image-input-check component-kubeconfig-check supply-chain-tools-pull ## 安装固定版本 External Secrets Operator 及其 CRD
 	$(call helm-install,$(component-kubeconfig)) \
 		-e EXTERNAL_SECRETS_RELEASE_IMAGE="$(external-secrets-release-image)" --entrypoint sh helm -lc 'set -eu; \
 		helm repo add external-secrets https://charts.external-secrets.io --force-update; \
@@ -227,7 +225,7 @@ ingress-install-inputs:
 
 .NOTPARALLEL: ingress-up
 .PHONY: ingress-up
-ingress-up: ingress-install-inputs context-check ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
+ingress-up: ingress-install-inputs supply-chain-image-input-check context-check ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
 	$(call sync-harbor-pull,'ingress-nginx',-NamespaceManifestPath 'charts/ingress-nginx/namespace.yaml')
 	$(call helm-install,$(runtime-kubeconfig)) \
 		-e INGRESS_NGINX_DIGEST=$(ingress-controller-digest) \
@@ -339,7 +337,7 @@ gvisor-check: component-kubeconfig-check ## 校验 RuntimeClass 就绪并起一�
 
 # ---- Sigstore policy-controller ----
 .PHONY: policy-controller-up
-policy-controller-up: component-kubeconfig-check supply-chain-tools-pull ## 安装 Sigstore policy-controller CRD/controller 并注入 Cosign 公钥
+policy-controller-up: supply-chain-image-input-check component-kubeconfig-check supply-chain-tools-pull ## 安装 Sigstore policy-controller CRD/controller 并注入 Cosign 公钥
 	@set -euo pipefail; \
 		export $(with-component-kubeconfig); \
 		key_dir="$$($(call metadata-command,(Read-ChaimirEnvFile -Path '$(SUPPLY_CHAIN_CONFIG)' -RequiredKeys 'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR')['SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR']))"; \
@@ -402,8 +400,8 @@ generated-config-gc: runtime-kubeconfig-check ## 按本地工作负载引用清�
 
 # ---- 镜像供应链工具与 Harbor(可选,本地/私有化私有仓)----
 .PHONY: supply-chain-image-input-check
-supply-chain-image-input-check: ## 校验 Trivy 和两项漏洞库的不可变摘要锁
-	@$(metadata-shell) -NoProfile -Command 'Import-Module ../images/lib/ImageMetadata.psm1 -ErrorAction Stop; Read-ChaimirTrivyLock -RepoRoot .. | Out-Null'
+supply-chain-image-input-check: ## 校验并解析容器化供应链工具的不可变摘要锁
+	$(eval override compose-tool-env := $(or $(call read-metadata,(Read-ChaimirComposeToolLocks -RepoRoot ..).GetEnumerator() | Sort-Object Key | ForEach-Object { '{0}={1}' -f \$$_.Key$(comma)\$$_.Value }),$(error invalid supply-chain tool locks)))
 
 .PHONY: supply-chain-tools-pull
 supply-chain-tools-pull: supply-chain-image-input-check ## 拉取容器化 Trivy/Cosign/Helm 工具镜像
@@ -422,7 +420,8 @@ supply-chain-tools-check: supply-chain-image-input-check ## 通过 Docker 容器
 	$(SUPPLY_CHAIN_COMPOSE) run --rm helm version
 
 .PHONY: harbor-up
-harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经容器化 Helm 安装固定 Harbor chart
+.NOTPARALLEL: harbor-up
+harbor-up: supply-chain-image-input-check supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经容器化 Helm 安装固定 Harbor chart
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ensure-harbor-database-password.ps1 -SecretPath "$(SUPPLY_CHAIN_SECRET_FILE)"
 	@test -n "$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_ADMIN_PASSWORD"; exit 1; }
 	@test -n "$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_DATABASE_PASSWORD"; exit 1; }

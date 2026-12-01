@@ -209,17 +209,18 @@ function Test-CosignKeyPair {
 }
 
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
-$toolEnvironment = Read-ChaimirTrivyLock -RepoRoot $RepoRoot
+$scannerLock = Read-ChaimirTrivyLock -RepoRoot $RepoRoot
 # Trivy decides freshness by time and schema, not the locked DB reference.
-$lockValues = ($toolEnvironment.Keys | Sort-Object | ForEach-Object { "$_=$($toolEnvironment[$_])" }) -join "`n"
+$lockValues = ($scannerLock.Keys | Sort-Object | ForEach-Object { "$_=$($scannerLock[$_])" }) -join "`n"
 $hasher = [Security.Cryptography.SHA256]::Create()
 try {
     $cacheScope = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($lockValues))).Replace('-', '').ToLowerInvariant()
 } finally { $hasher.Dispose() }
+$toolEnvironment = $scannerLock + (Read-ChaimirDeploymentToolLock -RepoRoot $RepoRoot)
 $toolEnvironment['SUPPLY_CHAIN_TRIVY_CACHE_SCOPE'] = $cacheScope
 $config = Read-ChaimirEnvFile -Path $ConfigPath -RequiredKeys @(
     "SUPPLY_CHAIN_REGISTRY", "SUPPLY_CHAIN_REGISTRY_ENDPOINT", "SUPPLY_CHAIN_HARBOR_EXTERNAL_URL", "IMAGE_REGISTRY",
-    "SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_HELM_IMAGE", "SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"
+    "SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"
 )
 $secret = Read-ChaimirEnvFile -Path $SecretPath -RequiredKeys @("COSIGN_PRIVATE_KEY_PASSWORD")
 $registry = Get-ChaimirCanonicalRegistry -Config $config
@@ -231,13 +232,6 @@ if ($RefreshEnv) {
 }
 # registryEndpoint 与规范 Registry 使用同一主机,禁止把端口转发或另一套地址写入证明结果。
 $registryEndpoint = $registry
-foreach ($toolImageKey in @("SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_HELM_IMAGE")) {
-    if ([string]$config[$toolImageKey] -notmatch '^[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}$') {
-        throw "$toolImageKey 必须使用不可变 image@sha256 引用"
-    }
-}
-$toolEnvironment['SUPPLY_CHAIN_COSIGN_IMAGE'] = $config['SUPPLY_CHAIN_COSIGN_IMAGE']
-
 $digestItems = Read-ChaimirDigestLock -Path $DigestLock -Required
 $selectedImages = if ($Images.Count -gt 0) { $Images } else { $digestItems.Keys }
 if (@($selectedImages).Count -eq 0) {

@@ -378,9 +378,29 @@ function Read-ChaimirEnvFile {
 function Read-ChaimirTrivyLock {
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
 
-    $path = Join-Path $RepoRoot 'deploy/ci/trivy.env'
-    $keys = @('SUPPLY_CHAIN_TRIVY_IMAGE', 'SUPPLY_CHAIN_TRIVY_DB_REPOSITORY', 'SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY')
-    $lock = Read-ChaimirEnvFile -Path $path -RequiredKeys $keys
+    return Read-ChaimirToolImageLock -Path (Join-Path $RepoRoot 'deploy/ci/trivy.env') -Keys @(
+        'SUPPLY_CHAIN_TRIVY_IMAGE', 'SUPPLY_CHAIN_TRIVY_DB_REPOSITORY', 'SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY'
+    )
+}
+
+function Read-ChaimirDeploymentToolLock {
+    param([Parameter(Mandatory = $true)][string]$RepoRoot)
+
+    return Read-ChaimirToolImageLock -Path (Join-Path $RepoRoot 'deploy/config/supply-chain-tools.env') -Keys @(
+        'SUPPLY_CHAIN_COSIGN_IMAGE', 'SUPPLY_CHAIN_HELM_IMAGE'
+    )
+}
+
+function Read-ChaimirComposeToolLocks {
+    param([Parameter(Mandatory = $true)][string]$RepoRoot)
+
+    return (Read-ChaimirDeploymentToolLock -RepoRoot $RepoRoot) + (Read-ChaimirTrivyLock -RepoRoot $RepoRoot)
+}
+
+function Read-ChaimirToolImageLock {
+    param([string]$Path, [string[]]$Keys)
+
+    $lock = Read-ChaimirEnvFile -Path $Path -RequiredKeys $Keys
     if ($lock.Count -ne $keys.Count) { throw "Unexpected keys in $path" }
     foreach ($key in $keys) {
         if ($lock.Keys -cnotcontains $key) { throw "${path}: expected exact key $key" }
@@ -756,4 +776,4 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Invoke-ChaimirImageMetadataWrite, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Invoke-ChaimirImageMetadataWrite, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Read-ChaimirDeploymentToolLock, Read-ChaimirComposeToolLocks, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock
