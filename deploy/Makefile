@@ -87,7 +87,7 @@ docker-runtime-watcher-check: ## 单次执行 Docker 恢复 watcher 探测并按
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(DOCKER_RUNTIME_WATCHER_SCRIPT) -Action RunOnce
 
 .PHONY: cilium-cluster-up
-cilium-cluster-up: docker-runtime-ready ## 创建或修复无默认 CNI 集群,安装并验收生产基线 Cilium
+cilium-cluster-up: ## 创建或修复无默认 CNI 集群,安装并验收生产基线 Cilium
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Up
 
 .PHONY: cilium-cluster-start

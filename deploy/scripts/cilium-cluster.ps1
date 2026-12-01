@@ -66,18 +66,13 @@ function Write-Utf8NoBom {
     [System.IO.File]::WriteAllText($Path, $Content, $encoding)
 }
 
-# Get-LockedDigest 从权威镜像锁读取唯一 digest,禁止在 Cilium values 中复制第二份真相源。
-function Get-LockedDigest {
+function Get-LockedImage {
     param([Parameter(Mandatory = $true)][string]$LogicalImage)
 
     if (-not $digestItems.ContainsKey($LogicalImage)) {
         throw "权威镜像锁缺少 $LogicalImage"
     }
-    $digest = [string]$digestItems[$LogicalImage]
-    if ($digest -notmatch '^sha256:[0-9a-f]{64}$') {
-        throw "权威镜像锁中的 $LogicalImage digest 非法"
-    }
-    return $digest
+    return "$registryHost/$LogicalImage@$($digestItems[$LogicalImage])"
 }
 
 function Read-CiliumTlsBinding([string[]]$Manifest) {
@@ -92,7 +87,6 @@ function Read-CiliumTlsBinding([string[]]$Manifest) {
 
 function Invoke-CanonicalTlsTool([string[]]$Hosts, [switch]$CheckOnly) {
     $tlsDirectory = Split-Path -Parent $registryCAPath
-    $digest = Get-LockedDigest -LogicalImage 'base/chain-tools'
     $mount = "type=bind,source=$tlsDirectory,target=/out"
     if ($CheckOnly) {
         if (-not (Test-Path -LiteralPath $registryCAPath -PathType Leaf) -or
@@ -109,7 +103,7 @@ function Invoke-CanonicalTlsTool([string[]]$Hosts, [switch]$CheckOnly) {
         'run', '--rm', '--pull', 'never', '--network', 'none', '--entrypoint', 'bash',
         '--mount', $mount,
         '--mount', "type=bind,source=$PSScriptRoot,target=/scripts,readonly",
-        "$registryHost/base/chain-tools@$digest"
+        $chainToolsImage
     ) + $tool + $Hosts
     Invoke-Native -FilePath 'docker' -Arguments $arguments
 }
@@ -682,7 +676,6 @@ function Configure-RegistryPodDns {
     Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "rollout", "status", "deployment/coredns", "--timeout=180s"))
 
     $checkPod = "chaimir-registry-dns-check"
-    $checkDigest = Get-LockedDigest -LogicalImage "base/chain-tools"
     $checkPodPath = Join-Path $tmpRoot "registry-dns-check.json"
     $checkPodManifest = [ordered]@{
         apiVersion = "v1"
@@ -695,7 +688,7 @@ function Configure-RegistryPodDns {
             securityContext = @{ runAsNonRoot = $true; seccompProfile = @{ type = "RuntimeDefault" } }
             containers = @([ordered]@{
                 name = "dns-check"
-                image = "$registryHost/base/chain-tools@$checkDigest"
+                image = $chainToolsImage
                 imagePullPolicy = "IfNotPresent"
                 command = @("sh", "-c", "getent ahostsv4 $registryHost")
                 resources = @{ requests = @{ cpu = "10m"; memory = "16Mi" }; limits = @{ cpu = "100m"; memory = "64Mi" } }
@@ -756,10 +749,6 @@ function Wait-CiliumComponents {
 
 # Install-Cilium 使用固定 OCI Chart digest 和权威镜像锁安装 Cilium,随后等待数据面就绪。
 function Install-Cilium {
-    $agentDigest = Get-LockedDigest -LogicalImage "infra/cilium"
-    $operatorDigest = Get-LockedDigest -LogicalImage "infra/cilium-operator"
-    $envoyDigest = Get-LockedDigest -LogicalImage "infra/cilium-envoy"
-
     Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $ingressNamespacePath))
     Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $trustedPolicyPath))
     $oldKubeconfig = [Environment]::GetEnvironmentVariable("SUPPLY_CHAIN_KUBECONFIG_HOST_PATH", "Process")
@@ -772,9 +761,9 @@ function Install-Cilium {
                 "--env-file", $trivyLockPath, "-f", $composePath, "-f", $helmComposePath,
                 "run", "--rm", "helm", "upgrade", "--install", "cilium", $ciliumChart,
                 "--namespace", "kube-system", "--values", "/workspace/deploy/charts/cilium/values.yaml",
-                "--set-string", "image.override=$registryHost/infra/cilium@$agentDigest",
-                "--set-string", "operator.image.override=$registryHost/infra/cilium-operator@$operatorDigest",
-                "--set-string", "envoy.image.override=$registryHost/infra/cilium-envoy@$envoyDigest",
+                "--set-string", "image.override=$($ciliumImages.Agent)",
+                "--set-string", "operator.image.override=$($ciliumImages.Operator)",
+                "--set-string", "envoy.image.override=$($ciliumImages.Envoy)",
                 "--set", "imagePullSecrets[0].name=$imagePullSecret",
                 "--set-string", "cluster.name=$ClusterName", "--set", "cluster.id=1"
             )
@@ -994,13 +983,10 @@ function Assert-CiliumState {
         throw "Cilium 策略配置不符合基线: enable-policy=$($config.data.'enable-policy') cni-exclusive=$($config.data.'cni-exclusive')"
     }
 
-    $expectedAgent = "$registryHost/infra/cilium@$(Get-LockedDigest -LogicalImage 'infra/cilium')"
-    $expectedOperator = "$registryHost/infra/cilium-operator@$(Get-LockedDigest -LogicalImage 'infra/cilium-operator')"
-    $expectedEnvoy = "$registryHost/infra/cilium-envoy@$(Get-LockedDigest -LogicalImage 'infra/cilium-envoy')"
     $actualAgent = ($agent.spec.template.spec.containers | Where-Object { $_.name -eq "cilium-agent" }).image
     $actualOperator = ($operator.spec.template.spec.containers | Where-Object { $_.name -eq "cilium-operator" }).image
     $actualEnvoy = ($envoy.spec.template.spec.containers | Where-Object { $_.name -eq "cilium-envoy" }).image
-    if ($actualAgent -ne $expectedAgent -or $actualOperator -ne $expectedOperator -or $actualEnvoy -ne $expectedEnvoy) {
+    if ($actualAgent -ne $ciliumImages.Agent -or $actualOperator -ne $ciliumImages.Operator -or $actualEnvoy -ne $ciliumImages.Envoy) {
         throw "Cilium 运行镜像与权威锁不一致"
     }
 
@@ -1023,8 +1009,6 @@ function Assert-CiliumState {
 # Invoke-NetworkPolicySmoke 通过真实 Pod 流量验证 ingress/egress 默认拒绝与精确放行。
 function Invoke-NetworkPolicySmoke {
     $namespaces = @("cilium-smoke-server", "cilium-smoke-allowed", "cilium-smoke-denied", "cilium-smoke-egress")
-    $serverImage = "$registryHost/service/frontend@$(Get-LockedDigest -LogicalImage 'service/frontend')"
-    $clientImage = "$registryHost/base/chain-tools@$(Get-LockedDigest -LogicalImage 'base/chain-tools')"
     $resourcePath = Join-Path $tmpRoot "network-policy-smoke.yaml"
     $egressAllowPath = Join-Path $tmpRoot "network-policy-egress-allow.yaml"
     $smokeError = $null
@@ -1161,7 +1145,7 @@ spec:
       type: RuntimeDefault
   containers:
     - name: server
-      image: $serverImage
+      image: $networkSmokeServerImage
       readinessProbe:
         httpGet:
           path: /
@@ -1202,7 +1186,7 @@ spec:
       type: RuntimeDefault
   containers:
     - name: client
-      image: $clientImage
+      image: $chainToolsImage
       command: [/bin/busybox, sleep, "3600"]
       securityContext:
         allowPrivilegeEscalation: false
@@ -1226,7 +1210,7 @@ spec:
       type: RuntimeDefault
   containers:
     - name: client
-      image: $clientImage
+      image: $chainToolsImage
       command: [/bin/busybox, sleep, "3600"]
       securityContext:
         allowPrivilegeEscalation: false
@@ -1250,7 +1234,7 @@ spec:
       type: RuntimeDefault
   containers:
     - name: client
-      image: $clientImage
+      image: $chainToolsImage
       command: [/bin/busybox, sleep, "3600"]
       securityContext:
         allowPrivilegeEscalation: false
@@ -1453,6 +1437,19 @@ $projectConfig = Read-ChaimirEnvFile -Path $composeEnvPath -RequiredKeys @(
 )
 $registryHost = Get-ChaimirCanonicalRegistry -Config $projectConfig
 $digestItems = Read-ChaimirDigestLock -Path $digestLockPath -Required
+if ($Action -in @('Up', 'Start', 'Check', 'Edge')) {
+    $ciliumImages = @{
+        Agent = Get-LockedImage 'infra/cilium'
+        Operator = Get-LockedImage 'infra/cilium-operator'
+        Envoy = Get-LockedImage 'infra/cilium-envoy'
+    }
+}
+if ($Action -in @('Up', 'Start', 'Check', 'HarborTls', 'RuntimeTls')) {
+    $chainToolsImage = Get-LockedImage 'base/chain-tools'
+}
+if ($Action -in @('Up', 'Check')) {
+    $networkSmokeServerImage = Get-LockedImage 'service/frontend'
+}
 if ($Action -in @('Up', 'Start', 'Check')) {
     $dockerConfigPath = Get-HarborPullConfigPath -ConfigPath $composeEnvPath
 }
@@ -1464,6 +1461,9 @@ if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls')) {
     $rendered = Invoke-Native -FilePath 'kubectl' -Arguments @('kustomize', (Join-Path $deployRoot 'overlays/acceptance'))
     $runtimeTls = Read-CiliumTlsBinding -Manifest $rendered
     $tlsHosts = @((@($runtimeTls.hosts) + @($edgeTls.hosts) + $registryHost) | Sort-Object -Unique)
+    if ($Action -eq 'Up') {
+        & (Join-Path $PSScriptRoot 'docker-runtime.ps1') -Action Ensure
+    }
     if ($Action -in @('Up', 'Start')) {
         & (Join-Path $PSScriptRoot 'docker-runtime-watcher.ps1') -Action Resume
     }

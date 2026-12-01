@@ -494,6 +494,12 @@ fi
 if grep -Fq "$isolated_kubeconfig" "$tmp/render"; then echo 'dev-up accepted a foreign component kubeconfig' >&2; exit 1; fi
 if grep -Eq 'RuntimeTls|create secret tls' "$tmp/render"; then echo 'local workflow repeats TLS sync' >&2; exit 1; fi
 # Lifecycle entry points are checked without invoking a cluster command.
+dry_run cilium-cluster-up
+grep -Fq 'scripts/cilium-cluster.ps1 -Action Up' "$tmp/render"
+if grep -Fq 'scripts/docker-runtime.ps1' "$tmp/render"; then
+  echo 'Make starts Docker outside the Cilium startup preflight' >&2
+  exit 1
+fi
 dry_run dev-stop
 grep -Fq 'scripts/cilium-cluster.ps1 -Action Stop' "$tmp/render"
 if grep -Eq 'kubectl|delete| -Action Down' "$tmp/render"; then echo 'non-destructive stop reaches a cluster deletion path' >&2; exit 1; fi
@@ -2623,10 +2629,7 @@ if (-not $rejected) { throw 'Accepted an Ingress rule not covered by TLS' }
 $registryCAPath = Join-Path $PSScriptRoot 'staged/tls.crt'
 $registryHost = 'registry-test.invalid'
 $digest = 'sha256:' + ('a' * 64)
-function Get-LockedDigest([string]$LogicalImage) {
-    if ($LogicalImage -cne 'base/chain-tools') { throw 'Unexpected logical image' }
-    $digest
-}
+$chainToolsImage = "$registryHost/base/chain-tools@$digest"
 function Invoke-Native([string]$FilePath, [string[]]$Arguments) {
     if ($FilePath -cne 'docker') { throw 'Unexpected native process' }
     $Arguments
@@ -2853,6 +2856,12 @@ with tempfile.TemporaryDirectory(prefix='cilium-tls-actions-') as directory:
     tls_dir.mkdir()
     for name in ('tls.crt', 'tls.key'):
         (tls_dir / name).write_bytes(b'fixture')
+    auth = fixture / 'deploy/config/docker-auth'
+    auth.mkdir()
+    (auth / 'config.json').write_text('{}', encoding='ascii')
+    for script, marker in [('docker-runtime.ps1', 'runtime-step'), ('docker-runtime-watcher.ps1', 'watcher-step')]:
+        (fixture / 'deploy/scripts' / script).write_text(
+            f"param([string]$Action)\nthrow ('{marker}:' + $Action)\n", encoding='ascii')
     harness.write_text(r'''
 param([string]$Repository)
 $ErrorActionPreference = 'Stop'
@@ -2862,6 +2871,13 @@ $certDirectory = Join-Path $PSScriptRoot 'deploy/config/chaimir-tls'
 $scriptPath = Join-Path $PSScriptRoot 'deploy/scripts/cilium-cluster.ps1'
 $runtimePath = Join-Path $PSScriptRoot 'deploy/config/supply-chain.kubeconfig'
 $probe = @{ failCheck = $false; checkCount = 0; writes = @(); harborPath = ''; exports = 0 }
+function Assert-ActionStops([string]$Action, [string]$Expected) {
+    $failure = ''
+    try { & $scriptPath -Action $Action } catch { $failure = $_.Exception.Message }
+    if (-not $failure.Contains($Expected) -or $probe.checkCount -ne 0 -or $probe.writes.Count -ne 0) {
+        throw "Unexpected ${Action} stop: $failure"
+    }
+}
 function docker {
     $harbor = $probe.harborPath -ne ''
     $expectedMount = "type=bind,source=$certDirectory,target=/out"
@@ -2925,6 +2941,23 @@ function kubectl {
         default { throw 'Unexpected kubectl operation' }
     }
 }
+$lock = Join-Path $PSScriptRoot 'images/image-digests.lock'
+$originalLock = [IO.File]::ReadAllBytes($lock)
+$digest = 'sha256:' + ('a' * 64)
+$cilium = @('infra/cilium', 'infra/cilium-operator', 'infra/cilium-envoy')
+$required = @($cilium + 'base/chain-tools' + 'service/frontend')
+foreach ($missing in $required) {
+    @($required | Where-Object { $_ -cne $missing } | ForEach-Object { "$_ $digest" }) |
+        Set-Content -LiteralPath $lock -Encoding Ascii
+    Assert-ActionStops -Action Up -Expected $missing
+}
+@($required | ForEach-Object { "$_ $digest" }) | Set-Content -LiteralPath $lock -Encoding Ascii
+Assert-ActionStops -Action Up -Expected 'runtime-step:Ensure'
+@(($cilium + 'base/chain-tools') | ForEach-Object { "$_ $digest" }) |
+    Set-Content -LiteralPath $lock -Encoding Ascii
+Assert-ActionStops -Action Start -Expected 'watcher-step:Resume'
+Assert-ActionStops -Action Check -Expected 'service/frontend'
+[IO.File]::WriteAllBytes($lock, $originalLock)
 & $scriptPath -Action RuntimeTls
 if (($probe.writes -join '|') -cne 'namespace-render|secret-render') { throw 'Missing fixed-target sync' }
 $probe.writes = @()
@@ -2976,7 +3009,7 @@ if (-not $rejected -or $probe.exports -ne 1 -or $probe.checkCount -ne 1 -or $pro
                             env={**os.environ, 'KUBECONFIG': str(fixture / 'no-kubeconfig')})
     assert result.returncode == 0, result
     assert all((tls_dir / name).read_bytes() == b'fixture' for name in ('tls.crt', 'tls.key'))
-    print('PASS runtime TLS repair is check-only and Harbor TLS uses only its flattened Docker Desktop target without Kind')
+    print('PASS Cilium rejects missing action images before runtime, and TLS actions use only their selected targets')
 
 names = ('acceptance', 'staging', 'prod-saas', 'prod-school')
 def render_overlay(base, overlay):

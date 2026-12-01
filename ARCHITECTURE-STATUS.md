@@ -454,8 +454,8 @@
 ## 当前任务池
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。迁移会话取消已通过 TLS 回环回归；真实锁竞争、取消后的锁释放和后续空库初始化仍待验证。
-2. 发布：四套环境共用正式发布镜像检查；晋升仅校验投影，不授予运行资格。`acceptance`、`prod-school` 中间件仍缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs` 正式摘要；`service/cron` 重建亦需等待 `infra/postgres` 正式构建和晋升，不以旧产物或外部引用绕过。Ingress/webhook 和快照控制器仍需正式摘要，托管 ruleset、真实扫描与证明待验证。`814d7502` 的 `deploy/tests/release.sh` 完整离线回归退出 0（空 kubeconfig、客户端渲染和替身），不算真实发布。前端缓存职责已收敛，Linux BuildKit 层命中、实际 Job、配置轮换和滚动待隔离环境验证。
-   本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装入口的独立镜像输入另行核对。
+2. 发布：四套环境共用正式发布镜像检查；晋升仅校验投影，不授予运行资格。`acceptance`、`prod-school` 中间件仍缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs` 正式摘要；`service/cron` 重建亦需等待 `infra/postgres` 正式构建和晋升，不以旧产物或外部引用绕过。Cilium 尚缺 `infra/cilium`、`infra/cilium-operator`、`infra/cilium-envoy`，Ingress 尚缺 `infra/ingress-nginx`、`infra/kube-webhook-certgen`，独立快照安装尚缺 `infra/snapshot-controller` 正式摘要。托管 ruleset、真实扫描与证明待验证。`814d7502` 的 `deploy/tests/release.sh` 完整离线回归退出 0（空 kubeconfig、客户端渲染和替身），不算真实发布。前端缓存职责已收敛，Linux BuildKit 层命中、实际 Job、配置轮换和滚动待隔离环境验证。
+   本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装已移除替代锁和摘要覆盖。独立 `cilium-cluster-up` 与 `dev-up` 共用 Cilium 动作级镜像前置；`dev-up` 的独立 Ingress 和 External Secrets 安装输入仍需核对端到端失败顺序。
 3. 契约与状态：M7 定义冻结、复制、重新发布和检查点绑定乱序已有空库门禁，M8 跨校历史读取已有 SQL 门禁和直调服务证据；真实 HTTP、M2 编译、并发提交、Worker 与消息链仍须在组合验收举证。
    M7 失败对账已统一按当前沙箱 ID 归属过滤同作用域并发创建的未绑定资源；现有生命周期与检查点测试纳入版本管理，纯源码副本验证通过；真实阶段激活、事件总线及引擎组合仍未验收。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。Harbor 单次证据交接、Helm 安装工件、本地供应链工具输入及交错重证的本地文件隔离已通过离线检查。Kind 生命周期的项目 kubeconfig 隔离已通过替身回归；真实创建、恢复、清理、Helm 回环 TLS、节点预置、挂载、签名和扫描仍待验收。
@@ -1352,3 +1352,15 @@
 - 本地预检和晋升共用渲染与解码入口，只有完整解码成功才调用镜像校验器；晋升移除内联解码。正式发布保留对本次实际待提交资源的严格校验，三条路径共用从当前仓库读取正式锁的校验器，删除未使用的仓库根参数。按两个 Make 入口、晋升入口和正式发布脚本反向复核；未执行独立代理复审。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh` 和 `deploy/tests/release.sh` 均退出 0；缺锁、投影漂移和渲染失败不触及 Docker 替身，合法投影先核对再进入生命周期，恢复入口不依赖待发布镜像。实际四套 overlay 投影检查和 staging 严格检查通过；本地 acceptance 严格检查按预期拒绝缺失的 `infra/clamav`。Bash 语法、PowerShell AST、11 项工程审计和 Git 差异检查通过。
 - NOT_RUN：托管晋升、真实 Docker、数据库、集群写入、真实组合及浏览器。正式镜像锁、私有配置和实际环境未改动。
+
+## 组件安装的正式镜像输入
+
+- 基线 `66fe0909`：真实 `make -n` 允许用命令行替换 Ingress 摘要、External Secrets 镜像及版本、gVisor 与 Metrics 的工具镜像；测试也通过生产配方读取替代锁。
+- Ingress、External Secrets、快照控制器、gVisor 和 Metrics 统一从同一仓库的正式锁解析。删除替代 Make 输入；External Secrets Chart 版本从镜像 manifest 派生。反查 Make 配方、首次引导消费者、Helm 内部变量与现有 CI；未运行独立代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0；隔离仓库夹具覆盖正常、缺失、冲突、渲染失败及替代变量无效，并保留既有安装顺序断言。Bash 语法、11 项工程审计和 Git 差异检查通过。NOT_RUN：真实组件安装、Docker、数据库、浏览器和托管 CI。
+
+## Cilium 动作的镜像前置
+
+- 基线 `85292cf1`：隔离副本缺少 `infra/cilium` 时，生产 `Up` 已进入 watcher 恢复替身；旧 Make 入口还在调用脚本前执行 Docker 就绪。
+- Cilium 安装与运行检查共用一次解析的三项正式引用；TLS 与 DNS 及探针客户端共用链工具引用。`Up` 同时核对网络探针前端引用，完成镜像与本地绑定检查后才确认 Docker 就绪。删除 Make 对 `Up` 的提前恢复和消费者晚期各自查锁；`Start` 不新增网络验收依赖。反查独立 Make、`dev-up`、其他动作及 watcher，未运行独立代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0、定向生命周期与 TLS 回归、真实 `make -n cilium-cluster-up` 顺序断言、PowerShell AST、Bash 语法、11 项工程审计和 Git 差异检查。NOT_RUN：Docker 启动、真实 Cilium 安装、数据库、服务组合、浏览器和托管 CI。
