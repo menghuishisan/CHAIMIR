@@ -143,7 +143,8 @@ function Invoke-ComposeTool {
         [string[]]$ToolArgs,
         [string]$Context,
         [string]$PredicateFile,
-        [string]$TrivyOutput
+        [string]$TrivyOutput,
+        [string]$KeyGenerationDirectory
     )
     $composeArgs = @(
         "compose", "--project-name", "chaimir-supply-chain", "--env-file", $ConfigPath,
@@ -152,7 +153,7 @@ function Invoke-ComposeTool {
     $environment = $toolEnvironment
     if ($Tool -ceq 'cosign') {
         $mount, $needsPassword = switch -CaseSensitive -Regex ($ToolArgs[0]) {
-            '^generate-key-pair$' { "${cosignDir}:/cosign"; $true }
+            '^generate-key-pair$' { "${KeyGenerationDirectory}:/cosign"; $true }
             '^(sign|attest)$'     { "${cosignKey}:/cosign/cosign.key:ro"; $true }
             '^(verify|verify-attestation)$' { "${cosignPub}:/cosign/cosign.pub:ro"; $false }
             default { throw "Unsupported Cosign operation: $($ToolArgs[0])" }
@@ -168,7 +169,8 @@ function Invoke-ComposeTool {
         }
     }
     $composeArgs += $Tool
-    for ($attempt = 1; $attempt -le $ToolMaxAttempts; $attempt++) {
+    $maxAttempts = if ($KeyGenerationDirectory) { 1 } else { $ToolMaxAttempts }
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         $argsForAttempt = $composeArgs
         if ($TrivyOutput) {
             $directory, $name = $TrivyOutput.Split('/')
@@ -186,15 +188,24 @@ function Invoke-ComposeTool {
             $file = [IO.FileInfo]::new($attemptPath)
             $hasOutput = $file.Exists -and $file.Length -gt 0
             if (-not $failure -and -not $hasOutput) { $failure = "Trivy 未生成非空产物: $attemptPath" }
-            if ($hasOutput -and (-not $failure -or $attempt -eq $ToolMaxAttempts)) {
+            if ($hasOutput -and (-not $failure -or $attempt -eq $maxAttempts)) {
                 [IO.File]::Move($attemptPath, (Join-Path $runDirectory $TrivyOutput))
             }
         }
         if (-not $failure) { return }
-        if ($attempt -eq $ToolMaxAttempts) { throw "$Context 失败, $failure" }
-        Write-Warning "$Context 失败, $failure, 将在 $ToolRetryDelaySeconds 秒后重试 ($attempt/$ToolMaxAttempts)"
+        if ($attempt -eq $maxAttempts) { throw "$Context 失败, $failure" }
+        Write-Warning "$Context 失败, $failure, 将在 $ToolRetryDelaySeconds 秒后重试 ($attempt/$maxAttempts)"
         if ($ToolRetryDelaySeconds -gt 0) { Start-Sleep -Seconds $ToolRetryDelaySeconds }
     }
+}
+
+function Test-CosignKeyPair {
+    param([string]$Directory)
+    foreach ($name in 'cosign.key', 'cosign.pub') {
+        $file = [IO.FileInfo]::new((Join-Path $Directory $name))
+        if (-not $file.Exists -or $file.Length -le 0) { return $false }
+    }
+    return $true
 }
 
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
@@ -256,12 +267,29 @@ $toolEnvironment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] = $runDirectory
 $cosignDir = Resolve-DeployPath -Value $config["SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"]
 $cosignKey = Join-Path $cosignDir "cosign.key"
 $cosignPub = Join-Path $cosignDir "cosign.pub"
-if ((-not (Test-Path -LiteralPath $cosignKey -PathType Leaf)) -or (-not (Test-Path -LiteralPath $cosignPub -PathType Leaf))) {
+if (-not (Test-CosignKeyPair -Directory $cosignDir)) {
+    if (Test-Path -LiteralPath $cosignDir) {
+        throw "Cosign 密钥目录已存在但不含完整的非空密钥对，未修改: $cosignDir"
+    }
     if (-not $GenerateKeyIfMissing) {
         throw "缺少 Cosign 私钥或公钥: $cosignDir; 如需首次初始化请加 -GenerateKeyIfMissing"
     }
-    New-Item -ItemType Directory -Force -Path $cosignDir | Out-Null
-    Invoke-ComposeTool -Tool "cosign" -ToolArgs @("generate-key-pair", "--output-key-prefix", "/cosign/cosign") -Context "生成 Cosign 密钥"
+    $target = [IO.DirectoryInfo]::new($cosignDir)
+    $staging = Join-Path $target.Parent.FullName ('.cosign-keygen-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($staging)
+    try {
+        Invoke-ComposeTool -Tool 'cosign' -ToolArgs @('generate-key-pair', '--output-key-prefix', '/cosign/cosign') `
+            -Context '生成 Cosign 密钥' -KeyGenerationDirectory $staging
+        if (-not (Test-CosignKeyPair -Directory $staging)) {
+            throw 'Cosign 未生成完整的非空密钥对，未发布密钥目录'
+        }
+        [IO.Directory]::Move($staging, $target.FullName)
+    } finally {
+        if ([IO.Directory]::Exists($staging)) {
+            foreach ($file in [IO.Directory]::EnumerateFiles($staging)) { [IO.File]::Delete($file) }
+            [IO.Directory]::Delete($staging)
+        }
+    }
 }
 
 $dockerConfigDir = $config["SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR"]

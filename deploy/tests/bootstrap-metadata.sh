@@ -908,8 +908,18 @@ function Invoke-ChaimirProcess {
         }
     } elseif ($tool -ceq 'cosign') {
         $keyDir = $env:EXPECTED_KEY_DIR
+        $generationDirectory = $null
         $mount = switch -CaseSensitive -Regex ($operation) {
-            '^generate-key-pair$' { $password = $true; "${keyDir}:/cosign" }
+            '^generate-key-pair$' {
+                $password = $true
+                $volume = $Arguments[[Array]::IndexOf($Arguments, '--volume') + 1]
+                if (-not $volume.EndsWith(':/cosign')) { throw 'Wrong Cosign generation mount' }
+                $generationDirectory = $volume.Substring(0, $volume.Length - ':/cosign'.Length)
+                if ($generationDirectory -cne $keyDir -and
+                    ((Split-Path -Parent $generationDirectory) -cne (Split-Path -Parent $keyDir) -or
+                    (Split-Path -Leaf $generationDirectory) -cnotlike '.cosign-keygen-*')) { throw 'Wrong Cosign generation directory' }
+                $volume
+            }
             '^(sign|attest)$' { $password = $true; "$(Join-Path $keyDir 'cosign.key'):/cosign/cosign.key:ro" }
             '^(verify|verify-attestation)$' { "$(Join-Path $keyDir 'cosign.pub'):/cosign/cosign.pub:ro" }
             default { throw "Unexpected Cosign operation: $operation" }
@@ -942,9 +952,20 @@ function Invoke-ChaimirProcess {
         if (($Arguments[($toolIndex + 2)..($Arguments.Length - 1)] -join '|') -cne '--output-key-prefix|/cosign/cosign') {
             throw 'Cosign key generation lost its output path'
         }
-        foreach ($name in 'cosign.key', 'cosign.pub') {
-            [IO.File]::WriteAllText((Join-Path $env:EXPECTED_KEY_DIR $name), 'fixture key')
+        $value = if ($env:KEYGEN_GATE) { 'first key' } else { 'fixture key' }
+        [IO.File]::WriteAllText((Join-Path $generationDirectory 'cosign.key'), $value)
+        if ($env:KEYGEN_GATE) {
+            [IO.File]::WriteAllText("$env:KEYGEN_GATE.ready", '')
+            $deadline = [DateTime]::UtcNow.AddSeconds(20)
+            while (-not [IO.File]::Exists("$env:KEYGEN_GATE.go")) {
+                if ([DateTime]::UtcNow -ge $deadline) { throw 'Timed out waiting for interleaved Cosign key generation' }
+                Start-Sleep -Milliseconds 25
+            }
         }
+        if ($env:KEYGEN_MODE -ceq 'complete') {
+            [IO.File]::WriteAllText((Join-Path $generationDirectory 'cosign.pub'), $value)
+        }
+        $failed = $env:KEYGEN_MODE -ceq 'fail'
     }
     [IO.File]::AppendAllText($env:TOOL_LOG, ($Arguments -join ' ') + "`n")
     $verifyingFrontend = ('verify-attestation' -in $Arguments -and $Arguments[-1] -like '*/service/frontend@*')
@@ -984,7 +1005,7 @@ function Invoke-ChaimirProcess {
         key_dir = repo / 'deploy/config/local cosign'
         key_dir.mkdir(parents=True)
         for name in ('cosign.key', 'cosign.pub'):
-            (key_dir / name).touch()
+            (key_dir / name).write_bytes(b'fixture key')
         registry = 'registry.example.test'
         digest = 'sha256:' + 'a' * 64
         config = repo / 'config.env'
@@ -1006,7 +1027,7 @@ function Invoke-ChaimirProcess {
 
         def start_attestation(fail=False, invocation=command, drift=False, env_drift=0, key_path=key_dir,
                               sbom_mode='write', sign_gate='', empty_scan_report=False, fail_scan_report=False,
-                              projection_gate=''):
+                              projection_gate='', keygen_mode='complete', keygen_gate=''):
             return subprocess.Popen([powershell, '-NoProfile', '-Command', invocation], cwd=repo,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log), 'EXPECTED_CONFIG': str(config),
@@ -1014,6 +1035,7 @@ function Invoke-ChaimirProcess {
                                                       'SUPPLY_CHAIN_COSIGN_IMAGE': 'ignored.example.test/cosign:mutable',
                                                       'ATTESTATION_SIGN_GATE': sign_gate,
                                                       'ATTESTATION_WRITE_GATE': str(projection_gate),
+                                                      'KEYGEN_MODE': keygen_mode, 'KEYGEN_GATE': str(keygen_gate),
                                                       'SBOM_MODE': sbom_mode,
                                                       'EMPTY_SCAN_REPORT': '1' if empty_scan_report else '0',
                                                       'FAIL_SCAN_REPORT': '1' if fail_scan_report else '0',
@@ -1081,13 +1103,48 @@ function Invoke-ChaimirProcess {
         result = attest(invocation=generate_command, key_path=new_keys)
         assert result.returncode != 0 and b'-GenerateKeyIfMissing' in result.stderr, result
         assert tool_log.read_bytes() == calls and not new_keys.exists(), result
-        result = attest(invocation=generate_command + ' -GenerateKeyIfMissing', key_path=new_keys)
-        assert result.returncode == 0, result
+        generate_command += ' -GenerateKeyIfMissing'
+        for mode in ('fail', 'incomplete'):
+            retrying = generate_command.replace('-ToolMaxAttempts 1', '-ToolMaxAttempts 2 -ToolRetryDelaySeconds 0')
+            result = attest(invocation=retrying, key_path=new_keys, keygen_mode=mode)
+            assert result.returncode != 0 and not new_keys.exists(), (mode, result, list(new_keys.glob('*')))
+            new_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
+            assert len(new_calls) == 1 and ' cosign generate-key-pair ' in new_calls[0], new_calls
+            assert not list(new_keys.parent.glob('.cosign-keygen-*'))
+            calls = tool_log.read_bytes()
+
+        new_keys.mkdir()
+        half_key = new_keys / 'cosign.key'
+        half_key.write_bytes(b'preserve this file')
+        result = attest(invocation=generate_command, key_path=new_keys)
+        assert result.returncode != 0 and half_key.read_bytes() == b'preserve this file', result
+        assert not (new_keys / 'cosign.pub').exists() and tool_log.read_bytes() == calls
+        half_key.unlink()
+        new_keys.rmdir()
+
+        gate = repo / 'keygen'
+        other = generate_command.replace('delivery/fragments', 'delivery/other-fragments')
+        with start_attestation(invocation=other, key_path=new_keys, keygen_gate=gate) as first:
+            try:
+                deadline = time.monotonic() + 8
+                while not gate.with_suffix('.ready').exists() and first.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.025)
+                assert gate.with_suffix('.ready').exists(), 'first key generation did not reach the private write'
+                assert not new_keys.exists(), 'staged private key became visible at the formal location'
+                result = attest(invocation=generate_command, key_path=new_keys)
+                assert result.returncode == 0, result
+            finally:
+                gate.with_suffix('.go').touch()
+            stdout, stderr = first.communicate(timeout=10)
+            assert first.returncode != 0, (stdout, stderr)
         for name in ('cosign.key', 'cosign.pub'):
             assert (new_keys / name).read_text(encoding='ascii') == 'fixture key'
         generated_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
-        assert len(generated_calls) == 13 and ' cosign generate-key-pair ' in generated_calls[0], generated_calls
-        assert all(' generate-key-pair ' not in line for line in generated_calls[1:]), generated_calls
+        assert len(generated_calls) == 14 and ' cosign generate-key-pair ' in generated_calls[0], generated_calls
+        assert ' cosign generate-key-pair ' in generated_calls[-1], generated_calls
+        assert all(' generate-key-pair ' not in line for line in generated_calls[1:-1]), generated_calls
+        assert not (repo / 'fresh-proof/delivery/other-fragments').exists()
+        assert not list(new_keys.parent.glob('.cosign-keygen-*'))
         config.write_text(original_config, encoding='ascii')
         calls = tool_log.read_bytes()
 

@@ -212,7 +212,7 @@ make image-attestations-generate
 
 该目标在 Windows 使用 `powershell`，在其他宿主使用 `pwsh`，以 `-RefreshEnv` 运行。通过容器化 Trivy/Cosign 扫描、生成 CycloneDX SBOM、签名镜像、签署 SBOM 证明并分别验证正式锁中的全部镜像，再把
 `PLATFORM_IMAGE_ATTESTATIONS_JSON` 同步回写到 `deploy/config/chaimir.env` 与
-`backend/.env`。`SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR` 是私有化重证、Harbor 引导和本地准入控制器共同使用的密钥目录。签名和证明只读挂载私钥并传入口令，只有显式生成密钥时才可写挂载密钥目录。重证验签和 Harbor 引导验签只读挂载公钥，不注入口令；`make policy-controller-up` 只将该目录中的公钥交给集群。通用 Compose 工具不挂载仓库根目录，不接收 Cosign 密钥或口令。重证的 Trivy 从 Harbor 按 digest 扫描，不连接宿主 Docker socket；证明签署只读挂载本次 SBOM。Helm 只读挂载部署工件和目标 kubeconfig，Harbor 安装额外挂载本次验证后的引导目录。Docker registry 认证目录由 `SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR`
+`backend/.env`。`SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR` 是私有化重证、Harbor 引导和本地准入控制器共同使用的密钥目录。首次初始化要求目标目录尚不存在；`-GenerateKeyIfMissing` 只在同一父目录下的独立临时目录生成一次，成功退出且生成两个非空密钥文件后无覆盖发布。并发调用中只有一个能发布，已有完整密钥对直接复用；已有不完整目录必须人工核对并恢复，不自动覆盖。签名和证明只读挂载私钥并传入口令。重证验签和 Harbor 引导验签只读挂载公钥，不注入口令；`make policy-controller-up` 只将该目录中的公钥交给集群。通用 Compose 工具不挂载仓库根目录，不接收 Cosign 密钥或口令。重证的 Trivy 从 Harbor 按 digest 扫描，不连接宿主 Docker socket；证明签署只读挂载本次 SBOM。Helm 只读挂载部署工件和目标 kubeconfig，Harbor 安装额外挂载本次验证后的引导目录。Docker registry 认证目录由 `SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR`
 指向,默认是 `deploy/config/docker-auth/`。这两个目录只保存本地/私有化凭据,已被 Git 忽略,
 不得提交到仓库。Trivy/Cosign 使用 Docker host 网络直接复用受控 Harbor 443 入口,
 不依赖本机代理或 host-gateway 转发。Helm 使用宿主网络访问目标 Kubernetes API，不直接拉取 Harbor 工作负载镜像。生产/预发布环境应由

@@ -10,6 +10,7 @@
 kubeconfig
 *.pem
 *.key
+.cosign-keygen-*/
 !**/*.example
 deploy/config/cosign/
 deploy/config/docker-auth/
