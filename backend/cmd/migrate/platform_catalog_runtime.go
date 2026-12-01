@@ -243,10 +243,9 @@ func capabilityCommandSet(helper, target, resetStrategy string, actions map[stri
 	return out
 }
 
-// runtimeCapabilityImpl 只为声明真实 native helper 的 L2/L3 runtime 选择内置执行器。
-// L1 runtime 仅提供基础节点能力，不能因为目录初始化而被强行纳入原生动作自检。
+// runtimeCapabilityImpl 只为声明真实 native helper 的 L2 runtime 选择内置执行器。
 func runtimeCapabilityImpl(manifest platformRuntimeManifest) string {
-	if manifest.Runtime.AdapterLevel < sandbox.RuntimeAdapterLevelStandard {
+	if manifest.Runtime.AdapterLevel != sandbox.RuntimeAdapterLevelStandard {
 		return ""
 	}
 	if strings.TrimSpace(manifest.Runtime.Native.Helper) == "" {

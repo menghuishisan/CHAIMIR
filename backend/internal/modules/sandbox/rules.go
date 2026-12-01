@@ -163,10 +163,14 @@ func validateRuntimeRequest(req RuntimeRequest, cfg config.SandboxConfig) (Adapt
 	if err := normalizeAndValidateAdapterSpec(&spec, cfg); err != nil {
 		return AdapterSpec{}, err
 	}
-	if req.AdapterLevel >= RuntimeAdapterLevelStandard {
-		key := runtimeCapabilityKey(req.AdapterLevel, req.CapabilityImpl, req.PluginRef)
-		if (req.AdapterLevel == RuntimeAdapterLevelPlugin && key == "") ||
-			((key == "" || key == BuiltinExecCapability) && !hasCapabilityCommands(spec.CapabilityCommands)) {
+	key := runtimeCapabilityKey(req.AdapterLevel, req.CapabilityImpl, req.PluginRef)
+	switch key.level {
+	case RuntimeAdapterLevelStandard:
+		if (key.ref == "" || key.ref == BuiltinExecCapability) && !hasCapabilityCommands(spec.CapabilityCommands) {
+			return AdapterSpec{}, apperr.ErrSandboxCapabilityUnavailable
+		}
+	case RuntimeAdapterLevelPlugin:
+		if key.ref == "" {
 			return AdapterSpec{}, apperr.ErrSandboxCapabilityUnavailable
 		}
 	}

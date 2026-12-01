@@ -629,7 +629,7 @@ func TestInvalidExecTargetDoesNotUpdateActivity(t *testing.T) {
 }
 
 type resetCapability struct {
-	ChainCapability
+	chainCapabilityHandler
 	calls     []string
 	deadlines []time.Time
 	resetErr  error
@@ -1025,7 +1025,7 @@ func TestPluginResetUsesRegisteredCapability(t *testing.T) {
 		t.Fatal(err)
 	}
 	cap := &resetCapability{}
-	s.capabilities = map[string]ChainCapability{"registered-plugin": cap}
+	s.capabilities = map[chainCapabilityKey]chainCapabilityHandler{{level: RuntimeAdapterLevelPlugin, ref: "registered-plugin"}: cap}
 	s.cfg = config.SandboxConfig{ReadyTimeoutSeconds: 2, ReadyPollIntervalSeconds: 1, ChainRPCTimeoutSeconds: 1}
 	if err := s.ChainReset(context.Background(), contracts.SandboxChainResetRequest{
 		TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef, RuntimeInstance: "chain",
@@ -1034,6 +1034,43 @@ func TestPluginResetUsesRegisteredCapability(t *testing.T) {
 	}
 	if !slices.Equal(cap.calls, []string{"reset", "query:chain-id"}) {
 		t.Fatalf("plugin reset skipped native verification: %v", cap.calls)
+	}
+}
+
+func TestChainCapabilityResolutionAndProjectionUseSelectedLevel(t *testing.T) {
+	builtin, plugin := execChainCapability{}, &resetCapability{}
+	s := &Service{capabilities: map[chainCapabilityKey]chainCapabilityHandler{
+		{level: RuntimeAdapterLevelStandard, ref: BuiltinExecCapability}: builtin,
+		{level: RuntimeAdapterLevelPlugin, ref: "registered-plugin"}:     plugin,
+	}}
+	for _, tt := range []struct {
+		name       string
+		runtime    Runtime
+		capability chainCapabilityHandler
+		operations []string
+	}{
+		{name: "L1 cannot resolve L2", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelHosted, CapabilityImpl: BuiltinExecCapability}},
+		{name: "L3 cannot resolve L2", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelPlugin, PluginRef: BuiltinExecCapability}},
+		{name: "L2 cannot resolve L3", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelStandard, CapabilityImpl: "registered-plugin"}},
+		{name: "L2 projects only declared operations", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelStandard, CapabilityImpl: BuiltinExecCapability,
+			AdapterSpec: AdapterSpec{CapabilityCommands: CapabilityCommandSet{Query: CapabilityCommandSpec{Command: []string{"native-query"}}}}},
+			capability: builtin, operations: []string{ChainOperationQuery}},
+		{name: "L3 uses the registered plugin without commands", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelPlugin, PluginRef: "registered-plugin"},
+			capability: plugin, operations: []string{ChainOperationDeploy, ChainOperationTransaction, ChainOperationQuery}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			capability, err := s.resolveCapability(tt.runtime)
+			var wantError error
+			if tt.capability == nil {
+				wantError = apperr.ErrSandboxCapabilityUnavailable
+			}
+			if capability != tt.capability || !errors.Is(err, wantError) {
+				t.Errorf("resolved capability: got %T, err=%v; want %T, err=%v", capability, err, tt.capability, wantError)
+			}
+			if ops := s.runtimeChainOperations(tt.runtime); !slices.Equal(ops, tt.operations) {
+				t.Errorf("projected operations: got %v, want %v", ops, tt.operations)
+			}
+		})
 	}
 }
 

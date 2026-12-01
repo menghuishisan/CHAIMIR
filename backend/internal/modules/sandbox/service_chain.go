@@ -241,8 +241,8 @@ func (s *Service) ChainQueryForOwner(ctx context.Context, tenantID, accountID, s
 	return out, err
 }
 
-// chainCapability 查询沙箱运行时并解析 L2 能力实现器。
-func (s *Service) chainCapability(ctx context.Context, tx TxStore, tenantID, sandboxID int64, sourceRef, runtimeInstance string) (Sandbox, Runtime, ChainCapability, error) {
+// chainCapability 查询沙箱运行时并解析链能力实现器。
+func (s *Service) chainCapability(ctx context.Context, tx TxStore, tenantID, sandboxID int64, sourceRef, runtimeInstance string) (Sandbox, Runtime, chainCapabilityHandler, error) {
 	sb, err := tx.GetSandbox(ctx, tenantID, sandboxID)
 	if err != nil {
 		return Sandbox{}, Runtime{}, nil, apperr.ErrSandboxNotFound.WithCause(err)
@@ -264,8 +264,8 @@ func (s *Service) chainCapability(ctx context.Context, tx TxStore, tenantID, san
 	return sb, runtime, cap, nil
 }
 
-// chainCapabilityForOwner 查询用户自己的沙箱运行时并解析 L2 能力实现器。
-func (s *Service) chainCapabilityForOwner(ctx context.Context, tx TxStore, tenantID, accountID, sandboxID int64, runtimeInstance string) (Sandbox, Runtime, ChainCapability, error) {
+// chainCapabilityForOwner 查询用户自己的沙箱运行时并解析链能力实现器。
+func (s *Service) chainCapabilityForOwner(ctx context.Context, tx TxStore, tenantID, accountID, sandboxID int64, runtimeInstance string) (Sandbox, Runtime, chainCapabilityHandler, error) {
 	sb, err := tx.GetSandbox(ctx, tenantID, sandboxID)
 	if err != nil {
 		return Sandbox{}, Runtime{}, nil, apperr.ErrSandboxNotFound.WithCause(err)
@@ -304,24 +304,76 @@ func markSandboxExecutionActiveTx(ctx context.Context, tx TxStore, sb Sandbox) e
 	return nil
 }
 
+// sandboxCapabilitiesFromSnapshot 按工作区归属和命名实例投影能力，不合并不同实例的执行入口。
+func (s *Service) sandboxCapabilitiesFromSnapshot(snapshot contracts.SandboxCompositionSnapshot, tools []SandboxTool) (contracts.SandboxCapabilities, error) {
+	workspace, _, err := runtimeSnapshotForInstance(snapshot, snapshot.Spec.WorkspaceRuntimeInstance)
+	if err != nil {
+		return contracts.SandboxCapabilities{}, err
+	}
+	ops := workspace.AdapterSpec.WorkspaceOps
+	out := contracts.SandboxCapabilities{
+		FileWorkspace:   len(ops.ReadFile) > 0 && len(ops.WriteFile) > 0 && len(ops.ListFiles) > 0 && len(ops.PackTar) > 0,
+		Terminal:        len(ops.Terminal) > 0,
+		ChainOperations: map[string][]string{},
+	}
+	for _, tool := range tools {
+		if tool.Kind == SandboxToolKindCommand {
+			out.CommandTools = true
+			break
+		}
+	}
+	for _, frozen := range snapshot.Runtimes {
+		runtime, _, err := runtimeSnapshotForInstance(snapshot, frozen.InstanceCode)
+		if err != nil {
+			return contracts.SandboxCapabilities{}, err
+		}
+		if operations := s.runtimeChainOperations(runtime); len(operations) > 0 {
+			out.ChainOperations[frozen.InstanceCode] = operations
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) runtimeChainOperations(runtime Runtime) []string {
+	if _, err := s.resolveCapability(runtime); err != nil {
+		return nil
+	}
+	var out []string
+	for _, action := range []string{ChainOperationDeploy, ChainOperationTransaction, ChainOperationQuery} {
+		if ensureRuntimeAction(runtime, action) == nil {
+			out = append(out, action)
+		}
+	}
+	return out
+}
+
 // resolveCapability 只从服务端注册表解析 L2/L3 能力,禁止按 plugin_ref 动态加载任意代码。
-func (s *Service) resolveCapability(runtime Runtime) (ChainCapability, error) {
+func (s *Service) resolveCapability(runtime Runtime) (chainCapabilityHandler, error) {
 	key := runtimeCapabilityKey(runtime.AdapterLevel, runtime.CapabilityImpl, runtime.PluginRef)
-	if key == "" {
+	if key.ref == "" {
 		return nil, apperr.ErrSandboxCapabilityUnavailable
 	}
-	cap, ok := s.capabilities[key]
-	if !ok || cap == nil {
+	cap := s.capabilities[key]
+	if cap == nil {
 		return nil, apperr.ErrSandboxCapabilityUnavailable
 	}
 	return cap, nil
 }
 
-func runtimeCapabilityKey(level int16, implementation, plugin string) string {
-	if level == RuntimeAdapterLevelPlugin {
-		return strings.TrimSpace(plugin)
+type chainCapabilityKey struct {
+	level int16
+	ref   string
+}
+
+func runtimeCapabilityKey(level int16, implementation, plugin string) chainCapabilityKey {
+	switch level {
+	case RuntimeAdapterLevelStandard:
+		return chainCapabilityKey{level: level, ref: strings.TrimSpace(implementation)}
+	case RuntimeAdapterLevelPlugin:
+		return chainCapabilityKey{level: level, ref: strings.TrimSpace(plugin)}
+	default:
+		return chainCapabilityKey{}
 	}
-	return strings.TrimSpace(implementation)
 }
 
 // ensureRuntimeAction enforces the runtime's declared native action boundary before invoking a capability.

@@ -22,18 +22,17 @@ import (
 
 // SandboxModuleDeps 是 M2 装配所需的依赖。
 type SandboxModuleDeps struct {
-	Router       gin.IRouter
-	Database     *db.DB
-	IDs          snowflake.Generator
-	Config       config.SandboxConfig
-	Storage      *storage.Storage
-	K8s          *platformk8s.Client
-	Audit        audit.Writer
-	EventBus     eventbus.Bus
-	WSHub        *ws.Hub
-	Auth         *auth.Manager
-	Roles        contracts.IdentityService
-	Capabilities map[string]sandbox.ChainCapability
+	Router   gin.IRouter
+	Database *db.DB
+	IDs      snowflake.Generator
+	Config   config.SandboxConfig
+	Storage  *storage.Storage
+	K8s      *platformk8s.Client
+	Audit    audit.Writer
+	EventBus eventbus.Bus
+	WSHub    *ws.Hub
+	Auth     *auth.Manager
+	Roles    contracts.IdentityService
 }
 
 // RegisterSandboxModule 构造沙箱 store/service/orchestrator,注册路由与后台回收任务。
@@ -50,7 +49,6 @@ func RegisterSandboxModule(tasks *background.Runner, deps SandboxModuleDeps) (*s
 		Identity:     deps.Roles,
 		EventBus:     deps.EventBus,
 		WSHub:        deps.WSHub,
-		Capabilities: deps.Capabilities,
 	})
 	if err != nil {
 		return nil, err

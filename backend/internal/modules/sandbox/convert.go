@@ -91,55 +91,6 @@ func sandboxResponseFromInfo(info contracts.SandboxInfo) SandboxResponse {
 	}
 }
 
-// runtimeChainOperations 只暴露该实例已声明且有注册实现的链操作。
-func runtimeChainOperations(runtime Runtime, registered map[string]ChainCapability) []string {
-	out := []string{}
-	key := runtimeCapabilityKey(runtime.AdapterLevel, runtime.CapabilityImpl, runtime.PluginRef)
-	if registered[key] == nil {
-		return out
-	}
-	if runtime.AdapterLevel == RuntimeAdapterLevelPlugin || len(runtime.AdapterSpec.CapabilityCommands.Deploy.Command) > 0 {
-		out = append(out, ChainOperationDeploy)
-	}
-	if runtime.AdapterLevel == RuntimeAdapterLevelPlugin || len(runtime.AdapterSpec.CapabilityCommands.Tx.Command) > 0 {
-		out = append(out, ChainOperationTransaction)
-	}
-	if runtime.AdapterLevel == RuntimeAdapterLevelPlugin || len(runtime.AdapterSpec.CapabilityCommands.Query.Command) > 0 {
-		out = append(out, ChainOperationQuery)
-	}
-	return out
-}
-
-// sandboxCapabilitiesFromSnapshot 按工作区归属和命名实例投影能力，不合并不同实例的执行入口。
-func sandboxCapabilitiesFromSnapshot(snapshot contracts.SandboxCompositionSnapshot, tools []SandboxTool, registered map[string]ChainCapability) (contracts.SandboxCapabilities, error) {
-	workspace, _, err := runtimeSnapshotForInstance(snapshot, snapshot.Spec.WorkspaceRuntimeInstance)
-	if err != nil {
-		return contracts.SandboxCapabilities{}, err
-	}
-	ops := workspace.AdapterSpec.WorkspaceOps
-	out := contracts.SandboxCapabilities{
-		FileWorkspace:   len(ops.ReadFile) > 0 && len(ops.WriteFile) > 0 && len(ops.ListFiles) > 0 && len(ops.PackTar) > 0,
-		Terminal:        len(ops.Terminal) > 0,
-		ChainOperations: map[string][]string{},
-	}
-	for _, tool := range tools {
-		if tool.Kind == SandboxToolKindCommand {
-			out.CommandTools = true
-			break
-		}
-	}
-	for _, frozen := range snapshot.Runtimes {
-		runtime, _, err := runtimeSnapshotForInstance(snapshot, frozen.InstanceCode)
-		if err != nil {
-			return contracts.SandboxCapabilities{}, err
-		}
-		if operations := runtimeChainOperations(runtime, registered); len(operations) > 0 {
-			out.ChainOperations[frozen.InstanceCode] = operations
-		}
-	}
-	return out, nil
-}
-
 // runtimeResponseFromModel 将运行时内部模型转换为 HTTP 稳定字段名。
 // adapter_spec 只在边界序列化为原始 JSON，避免把可执行 workload 模型泄露到公开 DTO。
 func runtimeResponseFromModel(item Runtime) (RuntimeResponse, error) {

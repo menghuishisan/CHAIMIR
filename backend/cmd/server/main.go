@@ -15,7 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"chaimir/internal/modules/sandbox"
 	"chaimir/internal/modules/sim"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/background"
@@ -345,18 +344,17 @@ func assembleModules(tasks *background.Runner, router gin.IRouter, cfg *config.C
 		return err
 	}
 	sandboxSvc, err := RegisterSandboxModule(tasks, SandboxModuleDeps{
-		Router:       router,
-		Database:     infra.database,
-		IDs:          infra.ids,
-		Config:       cfg.Sandbox,
-		Storage:      infra.storage,
-		K8s:          infra.k8s,
-		Audit:        auditWriter,
-		EventBus:     infra.bus,
-		WSHub:        infra.wsHub,
-		Auth:         infra.auth,
-		Roles:        identitySvc,
-		Capabilities: map[string]sandbox.ChainCapability{},
+		Router:   router,
+		Database: infra.database,
+		IDs:      infra.ids,
+		Config:   cfg.Sandbox,
+		Storage:  infra.storage,
+		K8s:      infra.k8s,
+		Audit:    auditWriter,
+		EventBus: infra.bus,
+		WSHub:    infra.wsHub,
+		Auth:     infra.auth,
+		Roles:    identitySvc,
 	})
 	if err != nil {
 		return err

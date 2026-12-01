@@ -487,7 +487,7 @@ func runtimeSelftestPublicDetail(raw json.RawMessage) (RuntimeSelftestDetail, er
 // runRuntimeCapabilitySelftest 验证原生部署、可选交易、查询及重置后的能力恢复。
 func (s *Service) runRuntimeCapabilitySelftest(ctx context.Context, plan CreateSandboxPlan) error {
 	sb, runtime := plan.Sandbox, workspaceRuntimeForPlan(plan)
-	if runtime.AdapterLevel < RuntimeAdapterLevelStandard && strings.TrimSpace(runtime.CapabilityImpl) == "" && strings.TrimSpace(runtime.PluginRef) == "" {
+	if runtime.AdapterLevel < RuntimeAdapterLevelStandard {
 		return nil
 	}
 	cap, err := s.resolveCapability(runtime)
@@ -523,7 +523,7 @@ func (s *Service) runRuntimeCapabilitySelftest(ctx context.Context, plan CreateS
 
 // waitRuntimeCapabilityReady 在既有 Pod 就绪窗口内等待声明的只读查询能力，
 // 避免容器已启动但节点仍在导入账户、账本或 RPC 初始化时提前执行 deploy。
-func (s *Service) waitRuntimeCapabilityReady(ctx context.Context, cap ChainCapability, sb Sandbox, runtime Runtime, target string) error {
+func (s *Service) waitRuntimeCapabilityReady(ctx context.Context, cap chainCapabilityHandler, sb Sandbox, runtime Runtime, target string) error {
 	if s.cfg.ReadyTimeoutSeconds <= 0 || s.cfg.ReadyPollIntervalSeconds <= 0 || s.cfg.ChainRPCTimeoutSeconds <= 0 {
 		return apperr.ErrSandboxSelftestRecycleConfigInvalid
 	}
@@ -554,7 +554,7 @@ func (s *Service) waitRuntimeCapabilityReady(ctx context.Context, cap ChainCapab
 	}
 }
 
-func (s *Service) resetRuntimeForPlan(ctx context.Context, plan CreateSandboxPlan, instance string, cap ChainCapability) error {
+func (s *Service) resetRuntimeForPlan(ctx context.Context, plan CreateSandboxPlan, instance string, cap chainCapabilityHandler) error {
 	selected, ok := plan.RuntimeInstance(instance)
 	if !ok {
 		return apperr.ErrSandboxContractRequestInvalid
@@ -1173,7 +1173,8 @@ func (s *Service) UpsertQuota(ctx context.Context, quota TenantQuota) (TenantQuo
 
 // applyBuiltinCapabilityDefault 为声明式 L2 命令运行时补齐内置能力实现键,避免 capability_impl 与清单重复配置。
 func applyBuiltinCapabilityDefault(req *RuntimeRequest, spec AdapterSpec) {
-	if req == nil || runtimeCapabilityKey(req.AdapterLevel, req.CapabilityImpl, req.PluginRef) != "" {
+	key := runtimeCapabilityKey(req.AdapterLevel, req.CapabilityImpl, req.PluginRef)
+	if key.level != RuntimeAdapterLevelStandard || key.ref != "" {
 		return
 	}
 	if hasCapabilityCommands(spec.CapabilityCommands) {

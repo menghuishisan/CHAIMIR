@@ -77,8 +77,7 @@ type PrepullResult struct {
 	Detail       []byte
 }
 
-// ChainCapability 定义运行时 L2 链能力实现器。
-type ChainCapability interface {
+type chainCapabilityHandler interface {
 	Deploy(ctx context.Context, sb Sandbox, runtime Runtime, payload map[string]any) (map[string]any, error)
 	SendTx(ctx context.Context, sb Sandbox, runtime Runtime, payload map[string]any) (map[string]any, error)
 	Query(ctx context.Context, sb Sandbox, runtime Runtime, target string) (map[string]any, error)
@@ -106,7 +105,7 @@ type Service struct {
 	identity      contracts.IdentityService
 	bus           eventbus.Bus
 	wsHub         *ws.Hub
-	capabilities  map[string]ChainCapability
+	capabilities  map[chainCapabilityKey]chainCapabilityHandler
 	asyncMu       sync.Mutex
 	saveTimers    map[int64]*time.Timer
 	asyncTasks    sync.WaitGroup
@@ -132,7 +131,6 @@ type ServiceDeps struct {
 	Identity     contracts.IdentityService
 	EventBus     eventbus.Bus
 	WSHub        *ws.Hub
-	Capabilities map[string]ChainCapability
 }
 
 // NewService 构造 sandbox 服务,不接收数据库连接,由装配层传入 Store。
@@ -158,11 +156,6 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.EventBus == nil {
 		return nil, fmt.Errorf("sandbox service 缺少事件总线")
 	}
-	capabilities := map[string]ChainCapability{}
-	for key, capability := range deps.Capabilities {
-		capabilities[key] = capability
-	}
-	capabilities[BuiltinExecCapability] = execChainCapability{orchestrator: deps.Orchestrator}
 	return &Service{
 		store:         deps.Store,
 		ids:           deps.IDs,
@@ -173,8 +166,10 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		identity:      deps.Identity,
 		bus:           deps.EventBus,
 		wsHub:         deps.WSHub,
-		capabilities:  capabilities,
-		saveTimers:    map[int64]*time.Timer{},
+		capabilities: map[chainCapabilityKey]chainCapabilityHandler{
+			{level: RuntimeAdapterLevelStandard, ref: BuiltinExecCapability}: execChainCapability{orchestrator: deps.Orchestrator},
+		},
+		saveTimers: map[int64]*time.Timer{},
 	}, nil
 }
 
@@ -813,7 +808,7 @@ func (s *Service) sandboxInfo(ctx context.Context, sb Sandbox) (contracts.Sandbo
 		return contracts.SandboxInfo{}, err
 	}
 	out := sandboxInfoFromModel(sb, snapshot, runtime, image, tools)
-	out.Capabilities, err = sandboxCapabilitiesFromSnapshot(snapshot, tools, s.capabilities)
+	out.Capabilities, err = s.sandboxCapabilitiesFromSnapshot(snapshot, tools)
 	if err != nil {
 		return contracts.SandboxInfo{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
 	}
