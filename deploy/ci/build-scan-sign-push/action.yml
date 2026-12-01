@@ -10,7 +10,7 @@ inputs:
     description: 逻辑镜像名(category/name)
     required: true
   candidate-fragments:
-    description: 当前批次上游镜像的 digest 锁片段目录
+    description: 仅在存在必需候选依赖时读取的 digest 片段目录
     required: false
     default: ""
   required-candidates:
@@ -76,16 +76,21 @@ runs:
         $target = Resolve-ChaimirCIPublishTarget -Registry $env:REGISTRY -LogicalImage $env:LOGICAL_IMAGE -Commit $env:GITHUB_SHA
         $trivyLock = Read-ChaimirTrivyLock -RepoRoot .
         $lock = Read-ChaimirDigestLock -Path ./images/image-digests.lock -Required
-        $candidate = if ($env:CANDIDATE_FRAGMENTS) { Read-ChaimirDigestFragments -Directory $env:CANDIDATE_FRAGMENTS -Registry $env:REGISTRY } else { @{} }
-        foreach ($image in ($env:REQUIRED_CANDIDATES -split ' ')) {
-            if ($image -and -not $candidate.ContainsKey($image)) { throw "当前构建缺少上游镜像的候选 digest: $image" }
-        }
-        foreach ($image in $candidate.Keys) { $lock[$image] = $candidate[$image] }
         $root = (Get-Location).Path
         $manifest = Join-Path $root "images/$env:LOGICAL_IMAGE/manifest.yaml"
         $paths = Resolve-ChaimirImageBuildPaths -RepoRoot $root -ManifestPath $manifest
         $dockerfileText = Get-Content -LiteralPath $paths.Dockerfile -Raw
         $sources = Get-ChaimirImageBuildSources -ManifestPath $manifest -DockerfileText $dockerfileText
+        $required = @($env:REQUIRED_CANDIDATES -split ' ' | Where-Object { $_ })
+        if ($required.Count) {
+            if (-not $env:CANDIDATE_FRAGMENTS) { throw '当前构建缺少候选 digest 片段目录' }
+            $candidate = Read-ChaimirDigestFragments -Directory $env:CANDIDATE_FRAGMENTS -Registry $env:REGISTRY
+            foreach ($image in $required) {
+                if ($image -cnotin $sources.Values) { throw "候选镜像不是当前构建的直接依赖: $image" }
+                if (-not $candidate.ContainsKey($image)) { throw "当前构建缺少上游镜像的候选 digest: $image" }
+                $lock[$image] = $candidate[$image]
+            }
+        }
         $resolved = Resolve-ChaimirImageBuildArguments -Sources $sources -Registry $env:REGISTRY -DigestLock $lock
         $supplyChain = Read-ChaimirImageSupplyChain -ManifestPath $manifest
         $lines = @(foreach ($key in $resolved.Keys) { "$key=$($resolved[$key])" })

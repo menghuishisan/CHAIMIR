@@ -1358,6 +1358,10 @@ def image_digest_artifacts():
         candidate = candidates / 'base_go-builder.lock'
         registry = 'registry.example.test:5000'
         digest = 'sha256:' + 'e' * 64
+        unused_candidate = candidates / 'base_runtime-min.lock'
+        unused_candidate.write_text(f'{registry}/base/runtime-min@sha256:{"b" * 64}\n', encoding='ascii')
+        published_runtime = next(line.split()[1] for line in (workspace / 'images/image-digests.lock').read_text().splitlines()
+                                 if line.startswith('base/runtime-min '))
         output = workspace / 'image-input-output'
         commit = 'a' * 40
         env = os.environ | {'REGISTRY': registry, 'LOGICAL_IMAGE': 'service/backend', 'GITHUB_SHA': commit,
@@ -1379,8 +1383,24 @@ def image_digest_artifacts():
                 assert result.returncode == 0, result
                 lines = output.read_text(encoding='utf-8-sig').splitlines()
                 assert f'GO_BUILDER_IMAGE={registry}/base/go-builder@{digest}' in lines, lines
+                assert f'RUNTIME_IMAGE={registry}/base/runtime-min@{published_runtime}' in lines, lines
                 assert [line for line in lines if line.startswith('target=')] == [f'target={registry}/service/backend:{commit}']
-    print('PASS verified image digest artifacts use one writer and reject invalid output')
+        output.unlink()
+        unrelated = candidates / 'infra_redis.lock'
+        unrelated.write_text(f'{registry}/infra/redis@{digest}\n', encoding='ascii')
+        for invalid in ({'CANDIDATE_FRAGMENTS': ''}, {'REQUIRED_CANDIDATES': 'infra/redis'}):
+            result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
+                                    capture_output=True, env=env | invalid)
+            assert result.returncode != 0 and not output.exists(), result
+        candidate.unlink()
+        result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
+                                capture_output=True, env=env)
+        assert result.returncode != 0 and not output.exists(), result
+        result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
+                                capture_output=True, env=env | {'REQUIRED_CANDIDATES': '', 'CANDIDATE_FRAGMENTS': str(unrelated)})
+        assert result.returncode == 0, result
+        assert f'RUNTIME_IMAGE={registry}/base/runtime-min@{published_runtime}' in output.read_text(encoding='utf-8-sig').splitlines()
+    print('PASS verified image fragments use one writer and only selected dependencies override the published lock')
 
     tag = 'candidate-test'
     image = 'registry.example.test:5000/service/backend'
@@ -1747,6 +1767,18 @@ check_promotion_fragments()
 
 def check_wave_handoff():
     workflow = yaml.safe_load((root / '.github/workflows/images.yml').read_text(encoding='utf-8'))
+    wave = yaml.safe_load((root / '.github/workflows/image-build-wave.yml').read_text(encoding='utf-8'))
+    call = wave.get('on', wave.get(True))['workflow_call']
+    assert set(call['inputs']) == {'matrix'}, call['inputs']
+    wave_steps = wave['jobs']['build']['steps']
+    wave_download = next(step for step in wave_steps if step.get('uses', '').startswith('actions/download-artifact@'))
+    wave_build = next(step for step in wave_steps if step.get('id') == 'build')
+    assert wave_steps.index(wave_download) < wave_steps.index(wave_build)
+    assert wave_download['if'] == "matrix.required_candidates != ''"
+    assert wave_build['with']['candidate-fragments'] == '${{ steps.' + wave_download['id'] + '.outputs.download-path }}'
+    assert wave_build['with']['required-candidates'] == '${{ matrix.required_candidates }}'
+    for index in range(3):
+        assert set(workflow['jobs'][f'build-wave-{index}']['with']) == {'matrix'}
     discover = next(step for step in workflow['jobs']['discover']['steps'] if step.get('id') == 'set')
     with tempfile.TemporaryDirectory(prefix='chaimir-image-matrix-') as directory:
         output = Path(directory) / 'output'
@@ -1759,6 +1791,8 @@ def check_wave_handoff():
                    for entry in json.loads(line.split('=', 1)[1])['include']]
         snapshot_entry, = (entry for entry in entries if entry['logical'] == 'infra/snapshot-controller')
         assert not snapshot_entry['required_candidates'], snapshot_entry
+        runner_entry, = (entry for entry in entries if entry['logical'] == 'sim/package-runner')
+        assert 'base/node-builder' in runner_entry['required_candidates'].split(), runner_entry
     steps = workflow['jobs']['merge-digest-batch']['steps']
     download = next(step for step in steps if step.get('uses', '').startswith('actions/download-artifact@'))
     upload = next(step for step in steps if step.get('id') == 'upload-digests')
