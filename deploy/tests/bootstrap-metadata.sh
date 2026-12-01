@@ -1285,11 +1285,17 @@ def image_digest_artifacts():
     action = yaml.safe_load((root / action_path / 'action.yml').read_text(encoding='utf-8'))
     steps = action['runs']['steps']
     resolve = next(step for step in steps if step.get('id') == 'image-inputs')
+    login = next(step for step in steps if 'docker login ' in step.get('run', ''))
+    build = next(step for step in steps if 'docker build ' in step.get('run', ''))
     push = next(step for step in steps if step.get('id') == 'digest')
     scan = next(step for step in steps if '--format cyclonedx' in step.get('run', ''))
     producer = next(step for step in steps if step.get('id') == 'digest-lock')
     proof = next(step for step in steps if 'cosign verify-attestation ' in step.get('run', ''))
     cleanup = next(step for step in steps if step.get('id') == 'cleanup-sbom')
+    assert steps.index(resolve) < steps.index(login) < steps.index(build) < steps.index(scan)
+    assert not {'image', 'tag'} & action['inputs'].keys()
+    assert all(step['env']['IMAGE_TARGET'] == '${{ steps.image-inputs.outputs.target }}' for step in (build, scan, push))
+    assert all('${{' not in step['run'] for step in (build, scan, push, proof))
     assert steps.index(scan) < steps.index(push) < steps.index(proof) < steps.index(cleanup) < steps.index(producer)
     assert all('if' not in step and 'continue-on-error' not in step for step in (scan, push, proof, producer))
     assert scan['run'].count('--image-src docker') == 2
@@ -1297,7 +1303,7 @@ def image_digest_artifacts():
     assert proof['env']['SBOM_PATH'] == cleanup['env']['SBOM_PATH'] == sbom_output
     assert cleanup['if'] == '${{ always() }}'
     assert producer['env']['VERIFIED_REF'] == '${{ steps.digest.outputs.digest_ref }}'
-    assert producer['env']['VERIFIED_REF'] in proof['run']
+    assert producer['env']['VERIFIED_REF'] == proof['env']['DIGEST_REF']
     assert action['outputs']['digest-lock']['value'] == '${{ steps.digest-lock.outputs.path }}'
     for workflow in ('backend', 'frontend', 'image-build-wave'):
         data = yaml.safe_load((root / '.github/workflows' / f'{workflow}.yml').read_text(encoding='utf-8'))
@@ -1306,6 +1312,7 @@ def image_digest_artifacts():
             builds = [step for step in steps if step.get('uses') == './' + action_path]
             if not builds:
                 continue
+            assert all('logical-image' in step['with'] and not {'image', 'tag'} & step['with'].keys() for step in builds)
             setups = [step for step in steps if step.get('uses') == './' + signing_path]
             assert len(setups) == 1 and steps.index(setups[0]) < min(map(steps.index, builds)), workflow
             assert 'if' not in setups[0] and 'continue-on-error' not in setups[0], workflow
@@ -1352,28 +1359,37 @@ def image_digest_artifacts():
         registry = 'registry.example.test:5000'
         digest = 'sha256:' + 'e' * 64
         output = workspace / 'image-input-output'
-        env = os.environ | {'REGISTRY': registry, 'IMAGE': f'{registry}/service/backend', 'GITHUB_OUTPUT': str(output),
-                            'CANDIDATE_FRAGMENTS': str(candidates), 'REQUIRED_CANDIDATES': 'base/go-builder'}
+        commit = 'a' * 40
+        env = os.environ | {'REGISTRY': registry, 'LOGICAL_IMAGE': 'service/backend', 'GITHUB_SHA': commit,
+                            'GITHUB_OUTPUT': str(output), 'CANDIDATE_FRAGMENTS': str(candidates),
+                            'REQUIRED_CANDIDATES': 'base/go-builder'}
         command = "$ErrorActionPreference = 'Stop'\n$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'\n" + resolve['run']
+        for invalid in ({'REGISTRY': registry.upper()}, {'REGISTRY': f'{registry}/other'},
+                        {'LOGICAL_IMAGE': f'{registry}/service/backend'}, {'LOGICAL_IMAGE': 'service/backend:old'},
+                        {'GITHUB_SHA': 'not-a-commit'}):
+            result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
+                                    capture_output=True, env=env | invalid)
+            assert result.returncode != 0 and not output.exists(), result
         for host in ('foreign.example.test', registry):
             candidate.write_text(f'{host}/base/go-builder@{digest}\n', encoding='ascii')
             result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace, capture_output=True, env=env)
             if host != registry:
-                assert result.returncode != 0 and b'Verified registry' in result.stderr, result
+                assert result.returncode != 0 and b'Verified registry' in result.stderr and not output.exists(), result
             else:
                 assert result.returncode == 0, result
                 lines = output.read_text(encoding='utf-8-sig').splitlines()
                 assert f'GO_BUILDER_IMAGE={registry}/base/go-builder@{digest}' in lines, lines
+                assert [line for line in lines if line.startswith('target=')] == [f'target={registry}/service/backend:{commit}']
     print('PASS verified image digest artifacts use one writer and reject invalid output')
 
     tag = 'candidate-test'
-    image = 'registry.example.test/service/backend'
+    image = 'registry.example.test:5000/service/backend'
     digest = 'sha256:' + 'a' * 64
     receipt = f'{tag}: digest: {digest} size: 1234'
     command = r'''
 docker() {
-    [[ $# == 2 && $1 == push && $2 == "$IMAGE:$TAG" ]] || return 99
-    printf '%s\n' 'The push refers to repository [registry.example.test/service/backend]' "$RECEIPT"
+    [[ $# == 2 && $1 == push && $2 == "$IMAGE_TARGET" ]] || return 99
+    printf '%s\n' 'The push refers to repository [registry.example.test:5000/service/backend]' "$RECEIPT"
     return "$PUSH_STATUS"
 }
 ''' + push['run']
@@ -1383,7 +1399,7 @@ docker() {
         script.write_bytes(command.encode('utf-8'))
         for status, report in ((0, ''), (0, receipt.upper()), (0, 'other-' + receipt),
                                (0, f'{receipt}\n{receipt}'), (3, receipt), (0, receipt)):
-            env = os.environ | {'IMAGE': image, 'TAG': tag, 'RECEIPT': report, 'PUSH_STATUS': str(status),
+            env = os.environ | {'IMAGE_TARGET': f'{image}:{tag}', 'RECEIPT': report, 'PUSH_STATUS': str(status),
                                 'GITHUB_OUTPUT': str(output)}
             result = subprocess.run([os.environ['METADATA_TEST_BASH'], '--noprofile', '--norc', script.as_posix()],
                                     cwd=directory, env=env, capture_output=True)
@@ -1447,12 +1463,11 @@ cosign() {
         base_env = {'GITHUB_OUTPUT': output.as_posix(), 'RUNNER_TEMP': runner_temp.as_posix(),
                     'GITHUB_WORKSPACE': workspace.as_posix(), 'TRIVY_IMAGE': 'fixture-scanner',
                     'TRIVY_SKIP_FILES': '', 'TAG': tag, 'TABLE_STATUS': '0'}
-        scan_body = scan['run'].replace('${{ inputs.image }}:${{ inputs.tag }}', '$IMAGE:$TAG')
-
         def run_scan(name, outcome, table_status='0'):
             output.unlink(missing_ok=True)
-            env = base_env | {'IMAGE': name, 'SBOM_RESULT': outcome, 'TABLE_STATUS': table_status}
-            return run_step(workspace, env, scan_stub + scan_body)
+            env = base_env | {'IMAGE': name, 'IMAGE_TARGET': f'{name}:{tag}',
+                              'SBOM_RESULT': outcome, 'TABLE_STATUS': table_status}
+            return run_step(workspace, env, scan_stub + scan['run'])
 
         def get_sbom(name):
             result = run_scan(name, 'success')
@@ -1475,8 +1490,7 @@ cosign() {
         assert current.parent != first.parent
         env = base_env | {'IMAGE': cron_image, 'SBOM_PATH': current.as_posix(), 'DIGEST_REF': cron_image + '@' + digest,
                           'COSIGN_PRIVATE_KEY': 'fixture-key', 'PROOF_USED': proof_used.as_posix()}
-        proof_body = proof['run'].replace('${{ steps.digest.outputs.digest_ref }}', '$DIGEST_REF')
-        result = run_step(workspace, env, proof_stub + proof_body)
+        result = run_step(workspace, env, proof_stub + proof['run'])
         assert result.returncode == 0 and proof_used.read_text() == current.as_posix(), result
         for path in (current.as_posix(), '', first.as_posix()):
             result = run_step(workspace, {'SBOM_PATH': path}, cleanup['run'])

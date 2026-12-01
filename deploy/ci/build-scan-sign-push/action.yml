@@ -6,11 +6,8 @@ name: build-scan-sign-push
 description: 构建镜像、Trivy 扫描与 SBOM、推送 Harbor、Cosign 签名和证明验证
 
 inputs:
-  image:
-    description: 镜像完整名(含 registry/project/name,不含 tag)
-    required: true
-  tag:
-    description: 镜像标签
+  logical-image:
+    description: 逻辑镜像名(category/name)
     required: true
   candidate-fragments:
     description: 当前批次上游镜像的 digest 锁片段目录
@@ -47,7 +44,6 @@ runs:
     - name: 校验镜像供应链输入
       shell: bash
       env:
-        INPUT_REGISTRY: ${{ inputs.registry }}
         INPUT_REGISTRY_USERNAME: ${{ inputs.registry-username }}
         INPUT_REGISTRY_PASSWORD: ${{ inputs.registry-password }}
         INPUT_COSIGN_KEY: ${{ inputs.cosign-key }}
@@ -55,7 +51,6 @@ runs:
       run: |
         set -euo pipefail
         required=(
-          INPUT_REGISTRY
           INPUT_REGISTRY_USERNAME
           INPUT_REGISTRY_PASSWORD
           INPUT_COSIGN_KEY
@@ -67,27 +62,19 @@ runs:
             exit 1
           fi
         done
-        if [[ ! "$INPUT_REGISTRY" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
-          echo "::error title=Harbor 地址非法::HARBOR_REGISTRY 只能填写 host 或 host:port,不能包含协议、路径或空白"
-          exit 1
-        fi
 
     - id: image-inputs
       name: 解析不可变镜像构建参数
       shell: pwsh
       env:
-        IMAGE: ${{ inputs.image }}
+        LOGICAL_IMAGE: ${{ inputs.logical-image }}
         REGISTRY: ${{ inputs.registry }}
         CANDIDATE_FRAGMENTS: ${{ inputs.candidate-fragments }}
         REQUIRED_CANDIDATES: ${{ inputs.required-candidates }}
       run: |
         Import-Module ./images/lib/ImageMetadata.psm1
+        $target = Resolve-ChaimirCIPublishTarget -Registry $env:REGISTRY -LogicalImage $env:LOGICAL_IMAGE -Commit $env:GITHUB_SHA
         $trivyLock = Read-ChaimirTrivyLock -RepoRoot .
-        foreach ($key in $trivyLock.Keys) { "$key=$($trivyLock[$key])" >> $env:GITHUB_OUTPUT }
-        $prefix = "$env:REGISTRY/"
-        if (-not $env:IMAGE.StartsWith($prefix, [StringComparison]::Ordinal)) { throw '镜像必须发布到配置的 Harbor' }
-        $logical = $env:IMAGE.Substring($prefix.Length)
-        if ($logical -cnotmatch '^[a-z0-9-]+/[a-z0-9-]+$') { throw "无效的逻辑镜像名: $logical" }
         $lock = Read-ChaimirDigestLock -Path ./images/image-digests.lock -Required
         $candidate = if ($env:CANDIDATE_FRAGMENTS) { Read-ChaimirDigestFragments -Directory $env:CANDIDATE_FRAGMENTS -Registry $env:REGISTRY } else { @{} }
         foreach ($image in ($env:REQUIRED_CANDIDATES -split ' ')) {
@@ -95,7 +82,7 @@ runs:
         }
         foreach ($image in $candidate.Keys) { $lock[$image] = $candidate[$image] }
         $root = (Get-Location).Path
-        $manifest = Join-Path $root "images/$logical/manifest.yaml"
+        $manifest = Join-Path $root "images/$env:LOGICAL_IMAGE/manifest.yaml"
         $paths = Resolve-ChaimirImageBuildPaths -RepoRoot $root -ManifestPath $manifest
         $dockerfileText = Get-Content -LiteralPath $paths.Dockerfile -Raw
         $sources = Get-ChaimirImageBuildSources -ManifestPath $manifest -DockerfileText $dockerfileText
@@ -103,7 +90,8 @@ runs:
         $supplyChain = Read-ChaimirImageSupplyChain -ManifestPath $manifest
         $lines = @(foreach ($key in $resolved.Keys) { "$key=$($resolved[$key])" })
         $delimiter = [guid]::NewGuid().ToString('N')
-        "context=$($paths.Context)", "dockerfile=$($paths.Dockerfile)" >> $env:GITHUB_OUTPUT
+        foreach ($key in $trivyLock.Keys) { "$key=$($trivyLock[$key])" >> $env:GITHUB_OUTPUT }
+        "target=$target", "context=$($paths.Context)", "dockerfile=$($paths.Dockerfile)" >> $env:GITHUB_OUTPUT
         @("args<<$delimiter") + @($lines | Where-Object { $_ }) + @($delimiter) >> $env:GITHUB_OUTPUT
         @("trivy_skip_files<<$delimiter") + $supplyChain.TrivySkipFiles + @($delimiter) >> $env:GITHUB_OUTPUT
 
@@ -120,6 +108,7 @@ runs:
     - name: 多阶段构建镜像
       shell: bash
       env:
+        IMAGE_TARGET: ${{ steps.image-inputs.outputs.target }}
         BUILD_ARGS: ${{ steps.image-inputs.outputs.args }}
         BUILD_CONTEXT: ${{ steps.image-inputs.outputs.context }}
         BUILD_DOCKERFILE: ${{ steps.image-inputs.outputs.dockerfile }}
@@ -134,13 +123,14 @@ runs:
           --pull \
           -f "${BUILD_DOCKERFILE:?}" \
           "${build_args[@]}" \
-          -t "${{ inputs.image }}:${{ inputs.tag }}" \
+          -t "${IMAGE_TARGET:?}" \
           "${BUILD_CONTEXT:?}"
 
     - id: scan
       name: Trivy 漏洞扫描(高危/严重阻断)并生成 SBOM
       shell: bash
       env:
+        IMAGE_TARGET: ${{ steps.image-inputs.outputs.target }}
         TRIVY_IMAGE: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_IMAGE }}
         TRIVY_DB_REPOSITORY: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_DB_REPOSITORY }}
         TRIVY_JAVA_DB_REPOSITORY: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY }}
@@ -164,7 +154,7 @@ runs:
             --config /workspace/deploy/ci/trivy.yaml \
             --format table \
             "${skip_args[@]}" \
-            "${{ inputs.image }}:${{ inputs.tag }}"
+            "${IMAGE_TARGET:?}"
 
         sbom_dir=$(mktemp -d "${RUNNER_TEMP:?}/chaimir-sbom.XXXXXXXX")
         sbom_path="$sbom_dir/image.cdx.json"
@@ -177,7 +167,7 @@ runs:
             --image-src docker \
             --format cyclonedx \
             --output "/output/${sbom_path##*/}" \
-            "${{ inputs.image }}:${{ inputs.tag }}"
+            "${IMAGE_TARGET:?}"
         if [[ ! -f $sbom_path || ! -s $sbom_path || -L $sbom_path ]]; then
           echo '::error title=镜像 SBOM 缺失::Trivy 未生成本次的非空 SBOM 文件'
           exit 1
@@ -189,34 +179,35 @@ runs:
       id: digest
       shell: bash
       env:
-        IMAGE: ${{ inputs.image }}
-        TAG: ${{ inputs.tag }}
+        IMAGE_TARGET: ${{ steps.image-inputs.outputs.target }}
       run: |
         set -euo pipefail
+        tag=${IMAGE_TARGET##*:}
         push_status=0
-        receipt=$(docker push "$IMAGE:$TAG") || push_status=$?
+        receipt=$(docker push "${IMAGE_TARGET:?}") || push_status=$?
         printf '%s\n' "$receipt"
         if ((push_status != 0)); then exit "$push_status"; fi
         digest=
         pattern='^digest: (sha256:[a-f0-9]{64}) size: [0-9]+$'
         while IFS= read -r line; do
-          if [[ $line == "$TAG: "* ]] && [[ ${line#"$TAG: "} =~ $pattern ]]; then
+          if [[ $line == "$tag: "* ]] && [[ ${line#"$tag: "} =~ $pattern ]]; then
             if [[ -n $digest ]]; then
-              echo "推送报告包含多个摘要: $IMAGE:$TAG" >&2
+              echo "推送报告包含多个摘要: $IMAGE_TARGET" >&2
               exit 1
             fi
             digest=${BASH_REMATCH[1]}
           fi
         done <<< "$receipt"
         if [[ -z $digest ]]; then
-          echo "推送报告缺少有效摘要: $IMAGE:$TAG" >&2
+          echo "推送报告缺少有效摘要: $IMAGE_TARGET" >&2
           exit 1
         fi
-        printf 'digest_ref=%s@%s\n' "$IMAGE" "$digest" >> "$GITHUB_OUTPUT"
+        printf 'digest_ref=%s@%s\n' "${IMAGE_TARGET%:*}" "$digest" >> "$GITHUB_OUTPUT"
 
     - name: Cosign 签名并验签(未验证不得晋升)
       shell: bash
       env:
+        DIGEST_REF: ${{ steps.digest.outputs.digest_ref }}
         COSIGN_PASSWORD: ${{ inputs.cosign-password }}
         COSIGN_PRIVATE_KEY: ${{ inputs.cosign-key }}
         SBOM_PATH: ${{ steps.scan.outputs.sbom_path }}
@@ -228,15 +219,15 @@ runs:
         printf '%s\n' "$COSIGN_PRIVATE_KEY" > "$key_file"
         cosign public-key --key "$key_file" > "$public_key_file"
         cosign sign --yes --key "$key_file" --tlog-upload=false \
-          "${{ steps.digest.outputs.digest_ref }}"
+          "${DIGEST_REF:?}"
         cosign verify --private-infrastructure --key "$public_key_file" \
-          "${{ steps.digest.outputs.digest_ref }}"
+          "${DIGEST_REF:?}"
         cosign attest --yes --key "$key_file" --type cyclonedx \
           --predicate "${SBOM_PATH:?}" \
           --tlog-upload=false \
-          "${{ steps.digest.outputs.digest_ref }}"
+          "${DIGEST_REF:?}"
         cosign verify-attestation --private-infrastructure --key "$public_key_file" --type cyclonedx \
-          "${{ steps.digest.outputs.digest_ref }}"
+          "${DIGEST_REF:?}"
 
     - name: 清理本次扫描的临时 SBOM
       id: cleanup-sbom

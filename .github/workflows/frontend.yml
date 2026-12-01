@@ -76,8 +76,7 @@ jobs:
         id: frontend-image
         uses: ./deploy/ci/build-scan-sign-push
         with:
-          image: ${{ secrets.HARBOR_REGISTRY }}/service/frontend
-          tag: ${{ github.sha }}
+          logical-image: service/frontend
           registry: ${{ secrets.HARBOR_REGISTRY }}
           registry-username: ${{ secrets.HARBOR_USERNAME }}
           registry-password: ${{ secrets.HARBOR_PASSWORD }}

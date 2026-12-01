@@ -4,6 +4,7 @@ $registryHost = '[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]+)?'
 $logicalImage = '(?<Image>[a-z0-9-]+/[a-z0-9-]+)'
 $imageDigest = '(?<Digest>sha256:[0-9a-f]{64})'
 $script:RegistryHostPattern = "\A$registryHost\z"
+$script:LogicalImagePattern = "\A$logicalImage\z"
 $script:ImageReferencePattern = "\A(?<Registry>$registryHost)/$logicalImage@$imageDigest\z"
 $script:DigestLockEntryPattern = "\A$logicalImage $imageDigest\z"
 
@@ -605,6 +606,14 @@ function Get-ChaimirImageBuildSources {
     return $sources
 }
 
+function Resolve-ChaimirCIPublishTarget {
+    param([string]$Registry, [string]$LogicalImage, [string]$Commit)
+    if ($Registry -cnotmatch $script:RegistryHostPattern) { throw '发布 Registry 必须是规范的 host 或 host:port' }
+    if ($LogicalImage -cnotmatch $script:LogicalImagePattern) { throw "无效的逻辑镜像名: $LogicalImage" }
+    if ($Commit -cnotmatch '\A[0-9a-f]{40}\z') { throw '发布标签必须来自本次提交 SHA' }
+    return "$Registry/${LogicalImage}:$Commit"
+}
+
 function Resolve-ChaimirImageBuildArguments {
     param([System.Collections.IDictionary]$Sources, [string]$Registry, [hashtable]$DigestLock)
     $arguments = [ordered]@{}
@@ -776,4 +785,4 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Invoke-ChaimirImageMetadataWrite, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Read-ChaimirDeploymentToolLock, Read-ChaimirComposeToolLocks, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Invoke-ChaimirImageMetadataWrite, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Read-ChaimirDeploymentToolLock, Read-ChaimirComposeToolLocks, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirCIPublishTarget, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock

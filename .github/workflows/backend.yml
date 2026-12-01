@@ -152,8 +152,7 @@ jobs:
         if: needs.detect-image-build.outputs.backend_required == 'true'
         uses: ./deploy/ci/build-scan-sign-push
         with:
-          image: ${{ secrets.HARBOR_REGISTRY }}/service/backend
-          tag: ${{ github.sha }}
+          logical-image: service/backend
           registry: ${{ secrets.HARBOR_REGISTRY }}
           registry-username: ${{ secrets.HARBOR_USERNAME }}
           registry-password: ${{ secrets.HARBOR_PASSWORD }}
@@ -164,8 +163,7 @@ jobs:
         if: needs.detect-image-build.outputs.migrate_required == 'true'
         uses: ./deploy/ci/build-scan-sign-push
         with:
-          image: ${{ secrets.HARBOR_REGISTRY }}/service/migrate
-          tag: ${{ github.sha }}
+          logical-image: service/migrate
           registry: ${{ secrets.HARBOR_REGISTRY }}
           registry-username: ${{ secrets.HARBOR_USERNAME }}
           registry-password: ${{ secrets.HARBOR_PASSWORD }}
@@ -176,8 +174,7 @@ jobs:
         if: needs.detect-image-build.outputs.cron_required == 'true'
         uses: ./deploy/ci/build-scan-sign-push
         with:
-          image: ${{ secrets.HARBOR_REGISTRY }}/service/cron
-          tag: ${{ github.sha }}
+          logical-image: service/cron
           registry: ${{ secrets.HARBOR_REGISTRY }}
           registry-username: ${{ secrets.HARBOR_USERNAME }}
           registry-password: ${{ secrets.HARBOR_PASSWORD }}

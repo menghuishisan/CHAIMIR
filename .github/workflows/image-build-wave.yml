@@ -44,8 +44,7 @@ jobs:
         id: build
         uses: ./deploy/ci/build-scan-sign-push
         with:
-          image: ${{ secrets.registry }}/${{ matrix.logical }}
-          tag: ${{ github.sha }}
+          logical-image: ${{ matrix.logical }}
           candidate-fragments: ${{ inputs.download-candidates && 'image-input-digests' || '' }}
           required-candidates: ${{ matrix.required_candidates }}
           registry: ${{ secrets.registry }}
