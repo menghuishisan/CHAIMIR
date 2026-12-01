@@ -184,73 +184,75 @@ function Update-ImageAttestations {
     Write-ChaimirAttestationProjection -Document $Document -Env $attestationEnv -Json $json
 }
 
-$deployEnv = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\config\chaimir.env")
-$deployProof = Read-ChaimirAttestationEnv -Document $deployEnv
-$fragments = Read-ChaimirDigestFragments -Directory $FragmentsPath -Registry $deployProof.Registry
-$catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
-foreach ($image in $fragments.Keys) {
-    if (-not $catalog.ContainsKey($image)) {
-        throw "digest 片段引用未登记镜像: $image"
-    }
-    if (-not $catalog[$image].Deployable) {
-        throw "digest 片段不能晋升 manifest 已阻断的镜像: $image"
-    }
-}
-
-$merged = Read-ChaimirDigestLock -Path $lockPath -Required
-if ($ExpectedDigestLockPath) {
-    $expected = Read-ChaimirDigestLock -Path $ExpectedDigestLockPath -Required
+Invoke-ChaimirImageMetadataWrite -RepoRoot $RepoRoot -Operation {
+    $deployEnv = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\config\chaimir.env")
+    $deployProof = Read-ChaimirAttestationEnv -Document $deployEnv
+    $fragments = Read-ChaimirDigestFragments -Directory $FragmentsPath -Registry $deployProof.Registry
+    $catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
     foreach ($image in $fragments.Keys) {
-        if ($merged[$image] -ne $expected[$image] -and $merged[$image] -ne $fragments[$image]) {
-            throw "镜像 $image 已在发布后发生变化；拒绝覆盖当前 digest，请从更新后的 main 重新发布。"
+        if (-not $catalog.ContainsKey($image)) {
+            throw "digest 片段引用未登记镜像: $image"
+        }
+        if (-not $catalog[$image].Deployable) {
+            throw "digest 片段不能晋升 manifest 已阻断的镜像: $image"
         }
     }
-}
-# 正式锁只保留当前 catalog 中仍允许部署的镜像,避免旧 manifest 状态与部署引用并存。
-foreach ($image in @($merged.Keys)) {
-    if (-not $catalog.ContainsKey($image) -or -not $catalog[$image].Deployable) {
-        $merged.Remove($image)
+
+    $merged = Read-ChaimirDigestLock -Path $lockPath -Required
+    if ($ExpectedDigestLockPath) {
+        $expected = Read-ChaimirDigestLock -Path $ExpectedDigestLockPath -Required
+        foreach ($image in $fragments.Keys) {
+            if ($merged[$image] -ne $expected[$image] -and $merged[$image] -ne $fragments[$image]) {
+                throw "镜像 $image 已在发布后发生变化；拒绝覆盖当前 digest，请从更新后的 main 重新发布。"
+            }
+        }
     }
-}
-foreach ($image in $fragments.Keys) {
-    $merged[$image] = $fragments[$image]
-}
-foreach ($image in $merged.Keys) {
-    $upstream = $catalog[$image].Upstream
-    if ($upstream -and $merged[$image] -cne $upstream.Digest) {
-        throw "晋升后的 digest 锁与 manifest.upstream.digest 不一致: $image"
+    # 正式锁只保留当前 catalog 中仍允许部署的镜像,避免旧 manifest 状态与部署引用并存。
+    foreach ($image in @($merged.Keys)) {
+        if (-not $catalog.ContainsKey($image) -or -not $catalog[$image].Deployable) {
+            $merged.Remove($image)
+        }
     }
-}
+    foreach ($image in $fragments.Keys) {
+        $merged[$image] = $fragments[$image]
+    }
+    foreach ($image in $merged.Keys) {
+        $upstream = $catalog[$image].Upstream
+        if ($upstream -and $merged[$image] -cne $upstream.Digest) {
+            throw "晋升后的 digest 锁与 manifest.upstream.digest 不一致: $image"
+        }
+    }
 
-$kustomizations = @(
-    (Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\base\kustomization.yaml"))
-    (Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\components\middleware\kustomization.yaml"))
-)
-$backendExample = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "backend\.env.example")
-$backendEnvPath = Join-Path $RepoRoot "backend\.env"
-$documents = $kustomizations + @($backendExample, $deployEnv)
-if (Test-Path -LiteralPath $backendEnvPath) {
-    $backendEnv = Read-ChaimirProjectionDocument -Path $backendEnvPath
-    $backendProof = Read-ChaimirAttestationEnv -Document $backendEnv -ExpectedRegistry $deployProof.Registry
-    $documents += $backendEnv
-} else {
-    $backendEnv = $null
-}
+    $kustomizations = @(
+        (Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\base\kustomization.yaml"))
+        (Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\components\middleware\kustomization.yaml"))
+    )
+    $backendExample = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "backend\.env.example")
+    $backendEnvPath = Join-Path $RepoRoot "backend\.env"
+    $documents = $kustomizations + @($backendExample, $deployEnv)
+    if (Test-Path -LiteralPath $backendEnvPath) {
+        $backendEnv = Read-ChaimirProjectionDocument -Path $backendEnvPath
+        $backendProof = Read-ChaimirAttestationEnv -Document $backendEnv -ExpectedRegistry $deployProof.Registry
+        $documents += $backendEnv
+    } else {
+        $backendEnv = $null
+    }
 
-foreach ($document in $kustomizations) {
-    Update-KustomizeDigests -Document $document -Digests $merged
-}
-foreach ($document in @($backendExample, $deployEnv)) {
-    Update-SimAdapterDigests -Document $document -Digests $merged
-}
-Update-ImageAttestations -Document $deployEnv -AttestationEnv $deployProof -Digests $merged -VerifiedDigests $fragments
-if ($null -ne $backendEnv) {
-    Update-ImageAttestations -Document $backendEnv -AttestationEnv $backendProof -Digests $merged -VerifiedDigests $fragments
-}
+    foreach ($document in $kustomizations) {
+        Update-KustomizeDigests -Document $document -Digests $merged
+    }
+    foreach ($document in @($backendExample, $deployEnv)) {
+        Update-SimAdapterDigests -Document $document -Digests $merged
+    }
+    Update-ImageAttestations -Document $deployEnv -AttestationEnv $deployProof -Digests $merged -VerifiedDigests $fragments
+    if ($null -ne $backendEnv) {
+        Update-ImageAttestations -Document $backendEnv -AttestationEnv $backendProof -Digests $merged -VerifiedDigests $fragments
+    }
 
-Write-ChaimirDigestLock -Path $lockPath -Items $merged
-foreach ($document in $documents) {
-    Write-ChaimirProjectionDocument -Document $document
-}
+    Write-ChaimirDigestLock -Path $lockPath -Items $merged
+    foreach ($document in $documents) {
+        Write-ChaimirProjectionDocument -Document $document
+    }
 
-Write-Host "Promoted $($fragments.Count) verified image digests; authoritative lock contains $($merged.Count) entries."
+    Write-Host "Promoted $($fragments.Count) verified image digests; authoritative lock contains $($merged.Count) entries."
+}

@@ -205,6 +205,28 @@ function Get-ChaimirImageCatalog {
     return $catalog
 }
 
+function Invoke-ChaimirImageMetadataWrite {
+    param([string]$RepoRoot, [scriptblock]$Operation)
+    $ErrorActionPreference = 'Stop'
+
+    $directory = [IO.Directory]::CreateDirectory((Join-Path $RepoRoot '.tmp'))
+    $path = Join-Path $directory.FullName 'image-metadata.write.lock'
+    try {
+        $lease = [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    } catch [IO.IOException] {
+        throw [IO.IOException]::new("Cannot acquire image metadata write lease: $path. Wait for the active write to finish before retrying.", $_.Exception)
+    }
+    # Keep the lock file: removing it could let Unix writers lock different inodes.
+    try {
+        & $Operation
+    } catch {
+        # Preserve a terminating failure across the module's scriptblock boundary.
+        throw
+    } finally {
+        $lease.Dispose()
+    }
+}
+
 # 先在内存完成投影，写回时保留 UTF-8 BOM、换行和末尾换行约定。
 function Read-ChaimirProjectionDocument {
     param([string]$Path)
@@ -734,4 +756,4 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Invoke-ChaimirImageMetadataWrite, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock

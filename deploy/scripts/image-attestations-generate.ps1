@@ -424,19 +424,21 @@ if ($blockedItems.Count -eq 0) {
         throw "已选镜像的准入证明数量不完整: expected=$($items.Count), actual=$($attestations.Count)"
     }
     if ($RefreshEnv) {
-        $documents = foreach ($path in $refreshPaths) {
-            $document = Read-ChaimirProjectionDocument -Path $path
-            $attestationEnv = Read-ChaimirAttestationEnv -Document $document -ExpectedRegistry $registry -AllowMissingProof
-            Write-ChaimirAttestationProjection -Document $document -Env $attestationEnv -Json $json
-            $document
-        }
-        # 验签可能耗时较长；不得用旧快照覆盖当前正式锁的准入证明。
-        $current = Read-ChaimirDigestLock -Path $DigestLock -Required
-        if ($current.Count -ne $items.Count -or ($items | Where-Object { $current[$_.Image] -cne $_.Digest })) {
-            throw "正式 digest lock 在重证期间发生变化；未回写环境"
-        }
-        foreach ($document in $documents) {
-            Write-ChaimirProjectionDocument -Document $document
+        Invoke-ChaimirImageMetadataWrite -RepoRoot $RepoRoot -Operation {
+            # 验签在锁外；复核与写回之间不得插入晋升。
+            $current = Read-ChaimirDigestLock -Path $DigestLock -Required
+            if ($current.Count -ne $items.Count -or ($items | Where-Object { $current[$_.Image] -cne $_.Digest })) {
+                throw "正式 digest lock 在重证期间发生变化；未回写环境"
+            }
+            $documents = foreach ($path in $refreshPaths) {
+                $document = Read-ChaimirProjectionDocument -Path $path
+                $attestationEnv = Read-ChaimirAttestationEnv -Document $document -ExpectedRegistry $registry -AllowMissingProof
+                Write-ChaimirAttestationProjection -Document $document -Env $attestationEnv -Json $json
+                $document
+            }
+            foreach ($document in $documents) {
+                Write-ChaimirProjectionDocument -Document $document
+            }
         }
         $summary += @("deploy_env=$DeployEnvPath", "backend_env=$BackendEnvPath")
     }

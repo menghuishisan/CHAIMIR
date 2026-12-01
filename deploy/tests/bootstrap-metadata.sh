@@ -967,6 +967,19 @@ function Invoke-ChaimirProcess {
 }
 '''
         source = source.replace('function Invoke-ChaimirProcess {', 'function Unused-ChaimirProcess {')
+        write_gate = r'''
+    if ($env:ATTESTATION_WRITE_GATE -and -not [IO.File]::Exists("$env:ATTESTATION_WRITE_GATE.ready")) {
+        [IO.File]::WriteAllText("$env:ATTESTATION_WRITE_GATE.ready", '')
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while (-not [IO.File]::Exists("$env:ATTESTATION_WRITE_GATE.go")) {
+            if ($watch.Elapsed.TotalSeconds -ge 20) { throw 'Timed out waiting at attestation projection write' }
+            Start-Sleep -Milliseconds 25
+        }
+    }
+'''
+        writer = "function Write-ChaimirProjectionDocument {\n    param($Document)"
+        assert source.count(writer) == 1
+        source = source.replace(writer, writer + write_gate, 1)
         (repo / module).write_text(source.replace('Export-ModuleMember', stub + '\nExport-ModuleMember', 1), encoding='utf-8')
         key_dir = repo / 'deploy/config/local cosign'
         key_dir.mkdir(parents=True)
@@ -992,13 +1005,15 @@ function Invoke-ChaimirProcess {
         delivery = repo / 'proof/delivery/fragments'
 
         def start_attestation(fail=False, invocation=command, drift=False, env_drift=0, key_path=key_dir,
-                              sbom_mode='write', sign_gate='', empty_scan_report=False, fail_scan_report=False):
+                              sbom_mode='write', sign_gate='', empty_scan_report=False, fail_scan_report=False,
+                              projection_gate=''):
             return subprocess.Popen([powershell, '-NoProfile', '-Command', invocation], cwd=repo,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log), 'EXPECTED_CONFIG': str(config),
                                                       'EXPECTED_KEY_DIR': str(key_path), 'EXPECTED_COSIGN_IMAGE': f'{registry}/cosign@{digest}',
                                                       'SUPPLY_CHAIN_COSIGN_IMAGE': 'ignored.example.test/cosign:mutable',
                                                       'ATTESTATION_SIGN_GATE': sign_gate,
+                                                      'ATTESTATION_WRITE_GATE': str(projection_gate),
                                                       'SBOM_MODE': sbom_mode,
                                                       'EMPTY_SCAN_REPORT': '1' if empty_scan_report else '0',
                                                       'FAIL_SCAN_REPORT': '1' if fail_scan_report else '0',
@@ -1207,9 +1222,60 @@ function Invoke-ChaimirProcess {
             entries = [line.split('=', 1)[1] for line in env_file.read_text(encoding='utf-8').splitlines()
                        if line.startswith('PLATFORM_IMAGE_ATTESTATIONS_JSON=')]
             assert len(entries) == 1 and json.loads(entries[0]) == proofs, entries
+
+        # Pause refresh after its final digest check, but before either projection write.
+        deployed_config = repo / 'deploy/config/chaimir.env'
+        adapters = f'SIM_BACKEND_STDIO_ADAPTERS_JSON=[{{"image":"{registry}/service/backend@{digest}"}}]\n'
+        deployed_config.write_bytes(config.read_bytes() + adapters.encode('ascii'))
+        example = repo / 'backend/.env.example'
+        example.write_text(adapters, encoding='ascii')
+        projections = tuple(repo / path for path in ('deploy/base/kustomization.yaml', 'deploy/components/middleware/kustomization.yaml'))
+        for path in projections:
+            path.parent.mkdir(parents=True)
+            path.write_text('images: []\n', encoding='ascii')
+        fragments = repo / 'concurrent-fragments'
+        fragments.mkdir()
+        (fragments / 'service_frontend.lock').write_text(f'{registry}/service/frontend@{upstream_digest}\n', encoding='ascii')
+
+        def promote_concurrently():
+            return subprocess.run([powershell, '-NoProfile', '-Command',
+                                   '& $env:SYNC -RepoRoot $PWD.Path -FragmentsPath ./concurrent-fragments'],
+                                  cwd=repo, capture_output=True, timeout=12,
+                                  env=os.environ | {'SYNC': str(root / 'images/sync-image-metadata.ps1')})
+
+        def frontend_proof(path):
+            value = next(line.split('=', 1)[1] for line in path.read_text(encoding='utf-8').splitlines()
+                         if line.startswith('PLATFORM_IMAGE_ATTESTATIONS_JSON='))
+            return next(item['digest'] for item in json.loads(value) if '/service/frontend@' in item['image_url'])
+
+        gate = repo / 'projection'
+        refresh = f'{base} -RefreshEnv -DeployEnvPath ./deploy/config/chaimir.env'
+        files = (formal_lock, deployed_config, backend, example, *projections)
+        before = {file: file.read_bytes() for file in files}
+        with start_attestation(invocation=refresh, projection_gate=gate) as process:
+            try:
+                deadline = time.monotonic() + 8
+                while not gate.with_suffix('.ready').exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.025)
+                assert gate.with_suffix('.ready').exists(), 'refresh did not reach projection write'
+                concurrent = promote_concurrently()
+                after = {file: file.read_bytes() for file in files}
+            finally:
+                gate.with_suffix('.go').touch()
+            stdout, stderr = process.communicate(timeout=10)
+            assert process.returncode == 0, (stdout, stderr)
+        assert concurrent.returncode != 0 and b'image metadata write lease' in concurrent.stderr, (
+            concurrent, formal_lock.read_text(encoding='ascii'), frontend_proof(deployed_config), frontend_proof(backend))
+        assert before == after, 'refused promotion must not change any formal file'
+        assert all(frontend_proof(path) == digest for path in (deployed_config, backend))
+        result = promote_concurrently()
+        assert result.returncode == 0, result
+        assert f'service/frontend {upstream_digest}' in formal_lock.read_text(encoding='ascii')
+        assert all(frontend_proof(path) == upstream_digest for path in (deployed_config, backend))
     print('PASS local attestation publishes only a new, complete verified fragment directory')
     print('PASS Cosign key generation, signing and verification receive only their operation inputs')
     print('PASS local env refresh rejects candidate and partial inputs and writes only full verified proofs')
+    print('PASS formal env refresh and digest promotion cannot interleave writes in one checkout')
 
 check_local_attestation_handoff()
 
