@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/snapshot.yaml" "$tmp/kubeconfig"; rmdir -- "$tmp/bin" "$tmp"' EXIT
+trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/snapshot.yaml" "$tmp/kubeconfig" "$tmp/recovery-trace"; rmdir -- "$tmp/bin" "$tmp"' EXIT
 mkdir "$tmp/bin"
 # Make may launch native Windows PowerShell: use a path it can open as well.
 lock="$tmp/lock"
@@ -43,6 +43,22 @@ export SNAPSHOT_REAL_KUBECTL CSI_RENDERED
 cat > "$tmp/bin/kubectl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n ${RECOVERY_TRACE:-} ]]; then
+  case "$*" in
+    '-n chaimir-prepull get daemonset -o name')
+      printf 'discover\n' >> "$RECOVERY_TRACE"
+      if [[ $RECOVERY_CASE != empty ]]; then printf '%s\n' daemonset.apps/first daemonset.apps/second; fi
+      if [[ $RECOVERY_CASE == discovery-error ]]; then exit 42; fi ;;
+    '-n chaimir-prepull rollout status daemonset.apps/'*)
+      [[ $# == 6 && $6 == --timeout=900s ]]
+      printf '%s\n' "$5" >> "$RECOVERY_TRACE"
+      if [[ $RECOVERY_CASE == rollout-error ]]; then exit 43; fi ;;
+    '-n chaimir-system get deployment/chaimir-backend deployment/chaimir-frontend deployment/chaimir-sandbox-rbac-provisioner'|'get runtimeclass gvisor') ;;
+    '-n '*\ rollout\ status\ *--timeout=*) [[ $2 != chaimir-prepull ]] ;;
+    *) printf 'Unexpected recovery kubectl call: %s\n' "$*" >&2; exit 1 ;;
+  esac
+  exit 0
+fi
 case "$*" in
   'kustomize components/csi-snapshotter') exec "$SNAPSHOT_REAL_KUBECTL" "$@" ;;
   'set image --local -f components/csi-snapshotter/snapshot-controller-deployment.yaml '*)
@@ -110,6 +126,27 @@ grep -Fq 'scripts/cilium-cluster.ps1 -Action Start' "$tmp/render"
 if grep -Eq 'RuntimeTls|create secret tls' "$tmp/render"; then echo 'local workflow repeats TLS sync' >&2; exit 1; fi
 dry_run existing-workloads-wait
 grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
+run_recovery() (
+  unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
+  export RECOVERY_CASE="$1" RECOVERY_TRACE="$tmp/recovery-trace" KUBECONFIG="$isolated_kubeconfig"
+  export PATH="$tmp/bin:$PATH"
+  : > "$RECOVERY_TRACE"
+  function curl.exe { printf 'https\n' >> "$RECOVERY_TRACE"; }
+  export -f curl.exe
+  # The policy and ESO gates are covered separately. Exercise the actual wait recipe.
+  make -o policy-controller-check MAKE=true '.SHELLFLAGS=--noprofile -c' existing-workloads-wait > "$tmp/render" 2>&1
+)
+if run_recovery discovery-error; then echo 'failed DaemonSet discovery accepted' >&2; exit 1; fi
+grep -Fq 'Error 42' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+[[ $(cat "$tmp/recovery-trace") == discover ]]
+if run_recovery rollout-error; then echo 'failed DaemonSet rollout accepted' >&2; exit 1; fi
+grep -Fq 'Error 43' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/recovery-trace") == 'discover daemonset.apps/first' ]]
+run_recovery empty || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/recovery-trace") == 'discover https' ]]
+run_recovery multiple || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/recovery-trace") == 'discover daemonset.apps/first daemonset.apps/second https' ]]
+echo 'PASS recovery requires successful DaemonSet discovery and rollout before HTTPS'
 # Parse actual rendered objects; Python/PyYAML is shared with release checks.
 export METADATA_TEST_BASH="$BASH"
 if command -v cygpath >/dev/null; then METADATA_TEST_BASH=$(cygpath -am "$BASH"); fi

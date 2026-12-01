@@ -136,7 +136,11 @@ existing-workloads-wait: policy-controller-check ## 等待已部署的生产安�
 	kubectl -n chaimir-system rollout status deployment/chaimir-backend --timeout=180s
 	kubectl -n chaimir-system rollout status deployment/chaimir-frontend --timeout=180s
 	kubectl -n chaimir-system rollout status deployment/chaimir-sandbox-rbac-provisioner --timeout=180s
-	@for daemonset in $$(kubectl -n chaimir-prepull get daemonset -o name); do kubectl -n chaimir-prepull rollout status $$daemonset --timeout=900s || exit 1; done
+	@daemonsets=$$(kubectl -n chaimir-prepull get daemonset -o name) || exit; \
+	while IFS= read -r daemonset; do \
+		[ -n "$$daemonset" ] || continue; \
+		kubectl -n chaimir-prepull rollout status "$$daemonset" --timeout=900s || exit; \
+	done <<< "$$daemonsets"
 	@curl.exe --fail --silent --show-error --cacert "$(TLS_DIR)/tls.crt" https://www.chaimir.io/healthz >/dev/null
 
 # ---- External Secrets Operator ----

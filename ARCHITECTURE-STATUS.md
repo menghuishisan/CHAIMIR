@@ -1235,3 +1235,10 @@
 - 首次生成仅挂载本次独立临时目录，成功退出并确认两个密钥文件非空后，作为目录无覆盖发布。退役直接写正式目录和在同一密钥目录自动重试的路径；已有完整密钥对仍使用原地址，已有不完整目录保留待人工核对。核对重证、Harbor 及 `policy-controller-up` 的读取边界，未单独运行独立代理复审。
 - PASS：Windows PowerShell 5.1 完整 `deploy/tests/bootstrap-metadata.sh`。替身覆盖写半套后失败、成功退出但不完整、保留已有半套、交错生成单一赢家、竞争失败不签名也不交付片段、临时目录清理和密钥权限投影边界。PowerShell AST、Bash 语法、Git 忽略规则、11 项工程审计和 Git 差异检查通过。
 - NOT_RUN：真实 Cosign 生成与签名、容器挂载、本地文件权限和 Linux／PowerShell 7 并发发布；未使用现有密钥或修改私有配置。内容匹配和口令正确性仍由实际签名与验签判断。
+
+## 本地恢复的 DaemonSet 查询与等待
+
+- 基线 `68c88247`：在真实 `existing-workloads-wait` 配方中，替身查询输出部分 DaemonSet 列表后以 42 退出，旧循环仍消费输出并报告成功。`dev-start` 是此等待目标的正式消费者。
+- 删除循环内的未检查查询；由该目标先取得成功的列表，再逐项等待，最后才检查 HTTPS。复核了入口依赖、命名空间、原有等待顺序及 `900s` 时限；未另跑独立代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh`、Bash 语法、11 项工程审计及 Git 差异检查。已接入 CI 的离线回归核对失败查询（含部分输出）不触发滚动等待、任一滚动失败不检查 HTTPS，以及成功空列表、多项等待与 HTTPS 的顺序。
+- NOT_RUN：真实集群恢复、DaemonSet 滚动、HTTPS、Docker 和浏览器。另行尝试的完整 `deploy/tests/release.sh` 未取得通过结果，不计入本批证据。
