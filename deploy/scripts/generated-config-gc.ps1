@@ -21,9 +21,6 @@ function Add-PodSpecReferences {
         [string]$Namespace,
         [object]$PodSpec
     )
-    if ($null -eq $PodSpec) {
-        return
-    }
     foreach ($container in @($PodSpec.initContainers) + @($PodSpec.containers) + @($PodSpec.ephemeralContainers)) {
         foreach ($source in @($container.envFrom)) {
             Add-Reference -References $References -Namespace $Namespace -Name $source.configMapRef.name
@@ -40,22 +37,45 @@ function Add-PodSpecReferences {
     }
 }
 
-# Get-CurrentReferences 汇总当前控制器模板和真实 Pod 的配置引用,避免删除滚动中的旧版本。
-function Get-CurrentReferences {
-    $raw = & kubectl --context $Context --request-timeout=30s get 'deployment,statefulset,daemonset,job,cronjob,pod' -A -o json
+function Get-ConfigMapReferences {
+    param([string[]]$Namespaces)
+
+    $raw = & kubectl --context $Context --request-timeout=30s get 'deployment,statefulset,daemonset,job,cronjob,pod,replicaset,controllerrevision' -A -o json
     if ($LASTEXITCODE -ne 0) {
-        throw "读取工作负载配置引用失败"
+        throw "读取工作负载及修订的配置引用失败"
     }
-    $references = [System.Collections.Generic.HashSet[string]]::new()
-    foreach ($item in ($raw | ConvertFrom-Json).items) {
+    $snapshot = $raw | ConvertFrom-Json
+    if ($snapshot.items -isnot [array]) {
+        throw "工作负载及修订列表不完整，拒绝清理"
+    }
+    $references = @{
+        Active = [System.Collections.Generic.HashSet[string]]::new()
+        Retained = [System.Collections.Generic.HashSet[string]]::new()
+    }
+    foreach ($item in $snapshot.items) {
+        $namespace = $item.metadata.namespace
+        if ($namespace -cnotin $Namespaces) { continue }
+        $referenceSet = 'Active'
         $podSpec = switch ($item.kind) {
             "CronJob" { $item.spec.jobTemplate.spec.template.spec }
             "Pod" { $item.spec }
+            "ReplicaSet" {
+                $referenceSet = 'Retained'
+                $item.spec.template.spec
+            }
+            "ControllerRevision" {
+                # Built-in controllers save the replacement Pod template in the revision patch.
+                $referenceSet = 'Retained'
+                $item.data.spec.template.spec
+            }
             default { $item.spec.template.spec }
         }
-        Add-PodSpecReferences -References $references -Namespace $item.metadata.namespace -PodSpec $podSpec
+        if (-not $podSpec.containers) {
+            throw "$($item.kind) $namespace/$($item.metadata.name) 缺少可识别的 Pod 模板，拒绝清理"
+        }
+        Add-PodSpecReferences -References $references[$referenceSet] -Namespace $namespace -PodSpec $podSpec
     }
-    return ,$references
+    return $references
 }
 
 $namespaces = @('chaimir-system', 'chaimir-data')
@@ -70,16 +90,16 @@ foreach ($namespace in $namespaces) {
 }
 
 # Validate both namespaces before deleting anything. A later-created config is not in the candidate snapshot.
-$references = Get-CurrentReferences
+$references = Get-ConfigMapReferences -Namespaces $namespaces
 foreach ($namespace in $namespaces) {
     if ($candidates[$namespace].Count -gt 0 -and
-        -not ($candidates[$namespace] | Where-Object { $references.Contains("$namespace/$_") })) {
+        -not ($candidates[$namespace] | Where-Object { $references.Active.Contains("$namespace/$_") })) {
         throw "$namespace 未找到生成配置的当前引用，拒绝清理"
     }
 }
 foreach ($namespace in $namespaces) {
     foreach ($name in $candidates[$namespace]) {
-        if ($references.Contains("$namespace/$name")) { continue }
+        if ($references.Active.Contains("$namespace/$name") -or $references.Retained.Contains("$namespace/$name")) { continue }
         & kubectl --context $Context --request-timeout=30s -n $namespace delete configmap $name --wait=true --timeout=120s
         if ($LASTEXITCODE -ne 0) {
             throw "删除未引用配置 $namespace/$name 失败"

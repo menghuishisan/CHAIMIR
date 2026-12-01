@@ -885,8 +885,9 @@
 ## 本地生成配置回收
 
 - 两份 Kustomize ConfigMap 从同一生成器声明取得归属标记。`dev-up` 和 `dev-refresh` 保留滚动后的唯一回收入口，删除五条名称前缀规则和所有 Secret 引用扫描；固定名 Secret 同步链不受影响，也不按旧前缀接管无归属的对象。
-- 反查调用顺序与配置引用：先取两处候选快照，再读控制器、Job 和 Pod 引用；两处均通过保护门槛后才删除。仍依赖同一验收集群串行发布与回收，不声称跨进程并发安全。
-- PASS：旧渲染未满足新增归属断言；修正后四套 overlay 均只有两份正式生成配置带标记。受控回归覆盖保留 init 容器逐键引用、Pod 投影卷和 CronJob 引用，只删无引用候选，以及缺失活跃引用或读取失败时零删除。引导元数据回归、完整发布替身回归 `deploy/tests/release.sh`、11 项工程审计、Bash 与 PowerShell 语法、Git 差异检查通过。NOT_RUN：独立代理复审、真实集群回收、滚动、Docker、组合及浏览器。
+- 基线 `a91fa601`：回收只读当前控制器、Job 和 Pod；离线复现仍由零副本 ReplicaSet、StatefulSet 和 DaemonSet 修订引用的三个配置被删。选择读取 Kubernetes 已有模板和修订，不额外设保留窗口或保存引用副本。两种引用共用现有 PodSpec 扫描器；修订只能保护对象，不能替代当前活跃引用门槛。
+- 复核 `dev-up`、`dev-refresh` 串行入口、候选标签与两命名空间先校验再删除，以及现有源码 CI 回归入口。无法读取列表或识别相关 Pod 模板时零删除；修订一旦消失且未被其他对象引用，下次可回收。发布、回滚与回收仍须在同一验收集群串行，不承诺跨进程并发安全。
+- PASS：Windows PowerShell 5.1 完整 `deploy/tests/bootstrap-metadata.sh` 和定向回归。覆盖零副本及无所有者修订保留、修订到期、仅有历史引用、列表和模板无法识别及查询失败；同时保留对 init 容器逐键引用、Pod 投影卷、CronJob 引用和四套 overlay 配置所有权的检查。`make -C deploy -n generated-config-gc`、11 项工程审计、Bash 与 PowerShell 语法及差异检查通过。NOT_RUN：独立代理复审、真实集群回收及回滚、Docker、组合及浏览器。
 
 ## Web Pod 隐式输入
 

@@ -1927,9 +1927,10 @@ def check_generated_config_owners(objects, overlay):
 def check_generated_config_gc():
     system = {'namespace': 'chaimir-system'}
     deployment = {'kind': 'Deployment', 'metadata': system, 'spec': {'template': {'spec': {
+        'containers': [{'name': 'server'}],
         'initContainers': [{'env': [{'valueFrom': {'configMapKeyRef': {'name': 'chaimir-config-live'}}}]}],
     }}}}
-    pod = {'kind': 'Pod', 'metadata': system, 'spec': {'volumes': [
+    pod = {'kind': 'Pod', 'metadata': system, 'spec': {'containers': [{'name': 'server'}], 'volumes': [
         {'projected': {'sources': [{'configMap': {'name': 'chaimir-config-pod'}}]}},
     ]}}
     cron = {'kind': 'CronJob', 'metadata': {'namespace': 'chaimir-data'}, 'spec': {'jobTemplate': {
@@ -1937,6 +1938,21 @@ def check_generated_config_gc():
             {'envFrom': [{'configMapRef': {'name': 'chaimir-data-config-live'}}]},
         ]}}},
     }}}
+    replica = {'kind': 'ReplicaSet', 'metadata': system, 'spec': {'replicas': 0, 'template': {'spec': {
+        'containers': [{'envFrom': [{'configMapRef': {'name': 'chaimir-config-replica'}}]}],
+    }}}}
+
+    def revision(namespace, owner, config, *, orphaned=False):
+        owners = [] if orphaned else [{'apiVersion': 'apps/v1', 'kind': owner, 'controller': True}]
+        return {'kind': 'ControllerRevision', 'metadata': {'namespace': namespace, 'name': owner.lower() + '-old',
+                'ownerReferences': owners},
+                'data': {'spec': {'template': {'$patch': 'replace', 'spec': {
+                    'containers': [{'envFrom': [{'configMapRef': {'name': config}}]}],
+                }}}}}
+
+    history = [replica, revision('chaimir-data', 'StatefulSet', 'chaimir-data-config-revision'),
+               revision('chaimir-system', 'DaemonSet', 'chaimir-config-revision', orphaned=True)]
+    malformed = {**history[1], 'data': {}}
     # Shadow kubectl in the same PowerShell process; every unmatched invocation fails closed.
     command = r'''
 $ErrorActionPreference = 'Stop'
@@ -1947,34 +1963,43 @@ function kubectl {
     switch -CaseSensitive ($query) {
         '-n chaimir-system get configmap -l chaimir.io/generated-config=true -o json' {
             # The fake API applies the label selector; unmanaged objects never enter the result.
-            '{"items":[{"metadata":{"name":"chaimir-config-live"}},{"metadata":{"name":"chaimir-config-pod"}},{"metadata":{"name":"chaimir-config-retired"}}]}'
+            '{"items":[{"metadata":{"name":"chaimir-config-live"}},{"metadata":{"name":"chaimir-config-pod"}},{"metadata":{"name":"chaimir-config-replica"}},{"metadata":{"name":"chaimir-config-revision"}},{"metadata":{"name":"chaimir-config-retired"}}]}'
         }
         '-n chaimir-data get configmap -l chaimir.io/generated-config=true -o json' {
-            '{"items":[{"metadata":{"name":"chaimir-data-config-live"}},{"metadata":{"name":"chaimir-data-config-retired"}}]}'
+            '{"items":[{"metadata":{"name":"chaimir-data-config-live"}},{"metadata":{"name":"chaimir-data-config-revision"}},{"metadata":{"name":"chaimir-data-config-retired"}}]}'
         }
-        'get deployment,statefulset,daemonset,job,cronjob,pod -A -o json' {
+        'get deployment,statefulset,daemonset,job,cronjob,pod,replicaset,controllerrevision -A -o json' {
             if ($env:GC_SCENARIO -eq 'read-error') { $global:LASTEXITCODE = 1; break }
             $env:GC_WORKLOADS
         }
-        '-n chaimir-system delete configmap chaimir-config-retired --wait=true --timeout=120s' { 'deleted:system' }
-        '-n chaimir-data delete configmap chaimir-data-config-retired --wait=true --timeout=120s' { 'deleted:data' }
+        { $_ -cmatch '^-n chaimir-(system|data) delete configmap (chaimir-[a-z-]+) --wait=true --timeout=120s$' } {
+            "deleted:$($query.Split(' ')[4])"
+        }
         default { throw "unexpected kubectl arguments: $query" }
     }
 }
 & $env:GC_SCRIPT -Context fixture
 '''
-    for scenario in ('success', 'missing-data', 'read-error'):
-        workloads = [deployment, pod, cron] if scenario == 'success' else [deployment, pod]
+    for scenario in ('success', 'expired-history', 'missing-data', 'bad-revision', 'bad-list', 'read-error'):
+        active = [deployment, pod, cron] if scenario != 'missing-data' else [deployment, pod]
+        retained = [] if scenario == 'expired-history' else [malformed] if scenario == 'bad-revision' else history
+        snapshot = {} if scenario == 'bad-list' else {'items': active + retained}
         result = subprocess.run([powershell, '-NoProfile', '-Command', command], capture_output=True,
-                                env=os.environ | {'GC_SCENARIO': scenario, 'GC_WORKLOADS': json.dumps({'items': workloads}),
+                                env=os.environ | {'GC_SCENARIO': scenario, 'GC_WORKLOADS': json.dumps(snapshot),
                                                   'GC_SCRIPT': str(root / 'deploy/scripts/generated-config-gc.ps1')})
         deleted = [line for line in result.stdout.splitlines() if line.startswith(b'deleted:')]
         outcome = (scenario, result.returncode, result.stdout, result.stderr)
-        if scenario == 'success':
-            assert result.returncode == 0 and sorted(deleted) == [b'deleted:data', b'deleted:system'], outcome
+        if scenario in ('success', 'expired-history'):
+            expected = [b'deleted:chaimir-config-retired', b'deleted:chaimir-data-config-retired']
+            if scenario == 'expired-history':
+                expected += [b'deleted:chaimir-config-replica', b'deleted:chaimir-config-revision', b'deleted:chaimir-data-config-revision']
+            assert result.returncode == 0 and sorted(deleted) == sorted(expected), outcome
         else:
             assert result.returncode != 0 and not deleted and b'unexpected kubectl' not in result.stderr, outcome
-    print('PASS local generated ConfigMap collection preserves live references and refuses incomplete discovery')
+            rejection = {'missing-data': b'chaimir-data', 'bad-revision': b'ControllerRevision chaimir-data/statefulset-old',
+                         'bad-list': '列表不完整'.encode(), 'read-error': '读取工作负载及修订'.encode()}
+            assert rejection[scenario] in result.stderr, outcome
+    print('PASS local generated ConfigMap collection preserves live and revision references and refuses incomplete discovery')
 
 def check_config_projection(container, config_map, keys, target):
     assert 'envFrom' not in container, target + ': imports an entire configuration or secret'
