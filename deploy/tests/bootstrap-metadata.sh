@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/bin/kubectl.cmd" "$tmp/snapshot.yaml" "$tmp/kubeconfig" "$tmp/ingress-kubeconfig" "$tmp/recovery-trace" "$tmp/metrics-trace" "$tmp/pull-trace" "$tmp/pull.env" "$tmp/config.json" "$tmp/cilium-pull.ps1"; rmdir -- "$tmp/bin" "$tmp"' EXIT
+trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/bin/kubectl.cmd" "$tmp/snapshot.yaml" "$tmp/kubeconfig" "$tmp/dangling-kubeconfig" "$tmp/ingress-kubeconfig" "$tmp/school kubeconfig" "$tmp/cosign.pub" "$tmp/tls.crt" "$tmp/component-trace" "$tmp/component.env" "$tmp/recovery-trace" "$tmp/metrics-trace" "$tmp/pull-trace" "$tmp/pull.env" "$tmp/config.json" "$tmp/cilium-pull.ps1"; rmdir -- "$tmp/bin" "$tmp"' EXIT
 mkdir "$tmp/bin"
 # Make may launch native Windows PowerShell: use a path it can open as well.
 lock="$tmp/lock"
@@ -70,15 +70,76 @@ grep -Fq 'missing or invalid digest for base/chain-tools' "$tmp/render"
 SNAPSHOT_REAL_KUBECTL=$(command -v kubectl)
 CSI_RENDERED="$tmp/snapshot.yaml"
 isolated_kubeconfig="$tmp/kubeconfig"
+dangling_kubeconfig="$tmp/dangling-kubeconfig"
 printf 'apiVersion: v1\nkind: Config\nclusters: []\ncontexts: []\nusers: []\n' > "$isolated_kubeconfig"
+printf 'apiVersion: v1\nkind: Config\ncurrent-context: kind-chaimir-cilium\ncontexts: []\n' > "$dangling_kubeconfig"
 if command -v cygpath >/dev/null; then
   CSI_RENDERED=$(cygpath -am "$CSI_RENDERED")
   isolated_kubeconfig=$(cygpath -am "$isolated_kubeconfig")
+  dangling_kubeconfig=$(cygpath -am "$dangling_kubeconfig")
 fi
+# The old context-name check succeeds even when the selected entry does not exist.
+[[ $(KUBECONFIG="$dangling_kubeconfig" kubectl config current-context) == kind-chaimir-cilium ]]
+if make "runtime-kubeconfig=$dangling_kubeconfig" runtime-kubeconfig-check > "$tmp/render" 2>&1; then
+  echo 'kubeconfig with a dangling current context was accepted' >&2
+  exit 1
+fi
+grep -Fq "$dangling_kubeconfig" "$tmp/render"
+cat > "$dangling_kubeconfig" <<'YAML'
+apiVersion: v1
+kind: Config
+current-context: kind-chaimir-cilium
+contexts:
+- name: kind-chaimir-cilium
+  context:
+    cluster: fixture
+clusters:
+- name: fixture
+  cluster:
+    server: https://fixture.invalid
+YAML
+make "runtime-kubeconfig=$dangling_kubeconfig" runtime-kubeconfig-check > "$tmp/render" 2>&1 || { cat "$tmp/render" >&2; exit 1; }
 export SNAPSHOT_REAL_KUBECTL CSI_RENDERED
 cat > "$tmp/bin/kubectl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n ${COMPONENT_TRACE:-} ]]; then
+  if [[ $KUBECONFIG != "$COMPONENT_CONFIG" ]]; then
+    echo 'unexpected host kubeconfig' >&2
+    exit 99
+  fi
+  case "$*" in
+    'config current-context') echo context >> "$COMPONENT_TRACE"; echo "$COMPONENT_CONTEXT" ;;
+    'config view --minify -o jsonpath='*)
+      echo context >> "$COMPONENT_TRACE"
+      case "$COMPONENT_CASE" in
+        invalid) exit 42 ;;
+        serverless) echo "$COMPONENT_CONTEXT" ;;
+        wrong-local) printf 'school\nhttps://fixture.invalid' ;;
+        *) printf '%s\nhttps://fixture.invalid' "$COMPONENT_CONTEXT" ;;
+      esac ;;
+    '-n external-secrets rollout status deployment/'*' --timeout=300s') echo rollout >> "$COMPONENT_TRACE" ;;
+    'get crd externalsecrets.external-secrets.io secretstores.external-secrets.io') echo crd >> "$COMPONENT_TRACE" ;;
+    '-n cosign-system create secret generic cosign-public-key '*) echo key >> "$COMPONENT_TRACE"; echo 'fixture key' ;;
+    '-n cosign-system create configmap chaimir-registry-ca '*) echo ca >> "$COMPONENT_TRACE"; echo 'fixture CA' ;;
+    'get namespace cosign-system --ignore-not-found=true -o name') echo namespace >> "$COMPONENT_TRACE"; echo namespace/cosign-system ;;
+    'apply -f -') cat >/dev/null; echo trust >> "$COMPONENT_TRACE" ;;
+    'wait --for=condition=Established crd/clusterimagepolicies.policy.sigstore.dev --timeout=120s') echo wait >> "$COMPONENT_TRACE" ;;
+    "--context $COMPONENT_CONTEXT --request-timeout="*)
+      shift 3
+      case "$*" in
+        'create --dry-run=client --validate=false -f - -o json') cat >/dev/null; echo decode >> "$COMPONENT_TRACE" ;;
+        '-n cosign-system rollout status deployment/policy-controller-webhook --timeout='*) echo rollout >> "$COMPONENT_TRACE"; exit 0 ;;
+        'apply --dry-run=server -f - -o json') cat >/dev/null; echo dry-run >> "$COMPONENT_TRACE" ;;
+        'apply -f - -o json') cat >/dev/null; echo policy >> "$COMPONENT_TRACE" ;;
+        'get clusterimagepolicy fixture-policy -o json') echo ready >> "$COMPONENT_TRACE" ;;
+        *) exit 99 ;;
+      esac
+      printf '%s\n' '{"apiVersion":"policy.sigstore.dev/v1beta1","kind":"ClusterImagePolicy","metadata":{"name":"fixture-policy","uid":"fixture","generation":1},"spec":{"mode":"enforce"},"status":{"observedGeneration":1,"conditions":[{"type":"Ready","status":"True"}]}}' ;;
+    *) printf 'Unexpected component kubectl call: %s\n' "$*" >&2; exit 99 ;;
+  esac
+  exit 0
+fi
 if [[ -n ${PULL_TRACE:-} ]]; then
   pinned=false
   scoped=false
@@ -88,15 +149,16 @@ if [[ -n ${PULL_TRACE:-} ]]; then
     pinned=true
     if [[ ${1:-} == --request-timeout=30s ]]; then shift; scoped=true; fi
   fi
-  if [[ $* != 'config current-context' ]]; then [[ $pinned == true ]]; fi
+  if [[ $* != 'config current-context' && $* != 'config view --minify -o jsonpath='* ]]; then [[ $pinned == true ]]; fi
   case "$*" in
-    'config current-context')
+    'config current-context'|'config view --minify -o jsonpath='*)
       if [[ $PULL_CASE == wrong-host-context && $KUBECONFIG != "$PULL_INGRESS_CONFIG" ||
             $PULL_CASE == wrong-ingress-context && $KUBECONFIG == "$PULL_INGRESS_CONFIG" ]]; then
         printf 'other-context\n'
       else
         printf 'kind-chaimir-cilium\n'
-      fi ;;
+      fi
+      if [[ $2 == view ]]; then printf 'https://fixture.invalid\n'; fi ;;
     'get nodes') ;;
     'apply -f base/namespaces/namespaces.yaml') printf 'static-namespaces\n' >> "$PULL_TRACE" ;;
     'create namespace external-secrets --dry-run=client -o yaml') printf 'namespace external-secrets\n' ;;
@@ -203,13 +265,14 @@ if grep -q 'check-image-policy.sh' "$tmp/render"; then echo 'release has duplica
   kubectl() {
     [[ $KUBECONFIG == "$ACCEPTANCE_CONFIG" ]] || { echo 'Unexpected kubeconfig' >&2; return 99; }
     case "$*" in
-      'config current-context')
+      'config current-context'|'config view --minify -o jsonpath='*)
         echo context >&2
         case "$ACCEPTANCE_CASE" in
           wrong-context) echo unrelated-context ;;
           missing-config) return 42 ;;
           *) echo kind-chaimir-cilium ;;
-        esac ;;
+        esac
+        if [[ $2 == view ]]; then printf 'https://fixture.invalid\n'; fi ;;
       'kustomize overlays/acceptance') echo render >&2 ;;
       '--context kind-chaimir-cilium create --dry-run=client --validate=false -f - -o json')
         cat >/dev/null
@@ -232,7 +295,11 @@ if grep -q 'check-image-policy.sh' "$tmp/render"; then echo 'release has duplica
         expected=$'context\ncontext\nrender\ndecode'
       else
         expected=context
-        grep -Fq 'kind-chaimir-cilium' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+        if [[ $ACCEPTANCE_CASE == wrong-context ]]; then
+          grep -Fq 'kind-chaimir-cilium' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+        else
+          grep -Fq "$ACCEPTANCE_CONFIG" "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+        fi
       fi
       trace=$(grep -E '^(context|render|decode)$' "$tmp/render" || true)
       if [[ $trace != "$expected" ]] || grep -q '^Unexpected kubectl\|^Unexpected kubeconfig' "$tmp/render"; then
@@ -273,9 +340,11 @@ export HARBOR_INSTALL_RECIPE="$(sed -n '/^set -eu;/,$p' "$tmp/render")"
 for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certgen base/chain-tools; do
   printf '%s %s\n' "$image" "$digest" >> "$tmp/lock"
 done
-dry_run dev-up dev-refresh || { cat "$tmp/render" >&2; exit 1; }
+dry_run "component-kubeconfig=$isolated_kubeconfig" dev-up dev-refresh || { cat "$tmp/render" >&2; exit 1; }
 grep -Fq 'scripts/cilium-cluster.ps1 -Action Up' "$tmp/render"
 grep -Fq 'scripts/cilium-cluster.ps1 -Action Start' "$tmp/render"
+[[ $(grep -Fc 'SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="config/supply-chain.kubeconfig"' "$tmp/render") -eq 3 ]]
+if grep -Fq "$isolated_kubeconfig" "$tmp/render"; then echo 'dev-up accepted a foreign component kubeconfig' >&2; exit 1; fi
 if grep -Eq 'RuntimeTls|create secret tls' "$tmp/render"; then echo 'local workflow repeats TLS sync' >&2; exit 1; fi
 # Lifecycle entry points are checked without invoking a cluster command.
 dry_run dev-stop
@@ -401,6 +470,58 @@ fi
 printf 'SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=%s\n' "$pull_dir" > "$tmp/pull.env"
 printf '{}\n' > "$tmp/config.json"
 cp "$isolated_kubeconfig" "$tmp/ingress-kubeconfig"
+cp "$isolated_kubeconfig" "$tmp/school kubeconfig"
+printf 'fixture\n' > "$tmp/cosign.pub"
+printf 'fixture\n' > "$tmp/tls.crt"
+printf 'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=%s\n' "$pull_dir" > "$tmp/component.env"
+(
+  export PATH="$tmp/bin:$PATH" COMPONENT_TRACE="$pull_dir/component-trace"
+  export KUBECONFIG="$pull_dir/unrelated" SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$pull_dir/wrong-helm-target"
+  fake_component_helm() {
+    [[ $SUPPLY_CHAIN_KUBECONFIG_HOST_PATH == "$COMPONENT_CONFIG" && $1 == run ]] || return 98
+    echo helm >> "$COMPONENT_TRACE"
+    if [[ $COMPONENT_CASE == helm-error ]]; then return 45; fi
+  }
+  export -f fake_component_helm
+  for target in external-secrets-up policy-controller-up; do
+    for COMPONENT_CASE in missing invalid serverless wrong-local local school helm-error; do
+      expected_status=success
+      COMPONENT_CONFIG="$isolated_kubeconfig"
+      COMPONENT_CONTEXT=kind-chaimir-cilium
+      local_config="$isolated_kubeconfig"
+      alternate=()
+      case "$COMPONENT_CASE" in
+        missing) local_config="$pull_dir/absent"; COMPONENT_CONFIG="$local_config"; expected=''; expected_status=failure ;;
+        invalid|serverless|wrong-local) expected=context; expected_status=failure ;;
+        school)
+          COMPONENT_CONFIG="$pull_dir/school kubeconfig"; COMPONENT_CONTEXT=school
+          alternate=("component-kubeconfig=$COMPONENT_CONFIG") ;;
+        helm-error) expected_status=failure ;;
+      esac
+      if [[ $COMPONENT_CASE == local || $COMPONENT_CASE == school || $COMPONENT_CASE == helm-error ]]; then
+        if [[ $target == external-secrets-up ]]; then
+          expected='context helm'
+          if [[ $expected_status == success ]]; then expected+=' rollout rollout rollout crd'; fi
+        else
+          expected='context key ca namespace trust helm'
+          if [[ $expected_status == success ]]; then expected+=' wait context decode rollout dry-run policy ready ready'; fi
+        fi
+      fi
+      export COMPONENT_CASE COMPONENT_CONFIG COMPONENT_CONTEXT
+      : > "$COMPONENT_TRACE"
+      status=success
+      make -j2 -o supply-chain-tools-pull '.SHELLFLAGS=--noprofile -c' "IMAGE_DIGEST_LOCK=$lock" \
+        "runtime-kubeconfig=$local_config" "SUPPLY_CHAIN_CONFIG=$pull_dir/component.env" \
+        "TLS_DIR=$pull_dir" SUPPLY_CHAIN_COMPOSE=fake_component_helm "${alternate[@]}" "$target" > "$tmp/render" 2>&1 || status=failure
+      if [[ $status != "$expected_status" || $(paste -sd ' ' "$COMPONENT_TRACE") != "$expected" ]]; then
+        printf '%s/%s: got %s and trace %s; expected %s and %s\n' "$target" "$COMPONENT_CASE" "$status" "$(paste -sd ' ' "$COMPONENT_TRACE")" "$expected_status" "$expected" >&2
+        cat "$tmp/render" >&2
+        exit 1
+      fi
+    done
+  done
+  echo 'PASS both component installations use one explicit kubeconfig from preflight through readiness'
+)
 run_pull_projection() (
   unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
   export PULL_CASE="$1" PULL_TRACE="$pull_dir/pull-trace" PULL_CREDENTIAL="$pull_dir/config.json" KUBECONFIG="$isolated_kubeconfig"

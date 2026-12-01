@@ -74,12 +74,15 @@ prod-school 交付前，学校运维须按所用 overlay 的 Ingress 声明预�
 - 包含内置中间件的部署形态同时引用 `config/external-secret-middleware/`,同步 `chaimir-data-secret` 和 `postgres-tls`。
   各目标命名空间的 `SecretStore` 由运维以 Kubernetes Secret/KMS/Vault 管理方式创建,仓库不硬编码第三方端点或凭据。
 
-私有化和验收使用同一 Kubernetes Provider 契约。首次安装固定版本 Operator 后,运维在被忽略的 `config/secret.env` 填写全部真实值,准备 PostgreSQL 受信任证书和私钥,执行:
+私有化和验收使用同一 Kubernetes Provider 契约。运维在被忽略的 `config/secret.env` 填写全部真实值，并准备 PostgreSQL 受信任证书和私钥。本地首次引导由 `make dev-up` 安装固定版本 Operator 并同步密钥。学校私有化则在校方 kubeconfig 上执行：
 
 ```bash
-make external-secrets-up
+export KUBECONFIG=/path/to/school.kubeconfig
+make external-secrets-up component-kubeconfig="$KUBECONFIG"
 make secret-source-up
 ```
+
+如需安装签名准入，也为 `policy-controller-up` 显式传入同一个 `component-kubeconfig`，并使用同一 `KUBECONFIG` 执行正式发布。集群选择规则见[部署发布契约](../docs/总-部署架构设计.md#六cicd)。
 
 `secret-source-up` 由 `configure-secret-source.ps1` 校验必填键、拒绝模板占位值，在同一已固定的 kubectl context 内更新唯一源 Secret、应用正式 SecretStore 与 ExternalSecret 映射并主动触发同步。只有各 ExternalSecret 就绪、所拥有的目标 Secret 类型与完整字段匹配本次输入，且源内容未被并发修改时才成功；等待有超时，错误不输出密钥或其编码值。目标字段从正式映射推导，不手工维护第二份字段清单。后续轮换仍修改同一受控输入并再次执行 `make secret-source-up`,不得手工修改 `chaimir-system/chaimir-secret` 或 `chaimir-data/chaimir-data-secret`。
 
@@ -176,7 +179,7 @@ Trivy 每次尝试使用独立的输出路径；只有本次成功退出且生�
 
 ## Harbor 与供应链工具
 
-Harbor 是供应链启动根，不是平台的 `images/` 运行期镜像。按 [Harbor 引导说明](charts/harbor/README.md)暂存锁定的 Chart 归档和已签名的 OCI 引导包；组件与运行门禁见[镜像与容器设计](../docs/总-镜像与容器设计.md#harbor-供应链引导组件)。Helm 本身不安装到宿主机。先在 `config/chaimir.env` 填写 `SUPPLY_CHAIN_KUBECONFIG_HOST_PATH`,复制 `config/supply-chain.secret.env.example` 为 `config/supply-chain.secret.env` 并填写 Harbor 管理员密码、robot 凭据和 Cosign 私钥口令,再执行:
+Harbor 是供应链启动根，不是平台的 `images/` 运行期镜像。按 [Harbor 引导说明](charts/harbor/README.md)暂存锁定的 Chart 归档和已签名的 OCI 引导包；组件与运行门禁见[镜像与容器设计](../docs/总-镜像与容器设计.md#harbor-供应链引导组件)。Helm 本身不安装到宿主机。在 `config/chaimir.env` 确认 `SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH` 指向 Harbor 依赖集群的配置；不要使用平台运行集群的配置。复制 `config/supply-chain.secret.env.example` 为 `config/supply-chain.secret.env` 并填写 Harbor 管理员密码、robot 凭据和 Cosign 私钥口令，再执行:
 
 ```bash
 cd deploy
@@ -187,7 +190,7 @@ make harbor-projects-ensure
 ```
 
 容器化 Helm 不读取宿主机隐含的当前 context。`make cilium-cluster-up` 会把平台运行集群写入被忽略的
-`config/supply-chain.kubeconfig`,供 ingress-nginx、policy-controller 等运行组件使用;外部 Harbor
+`config/supply-chain.kubeconfig`,供本地验收发布、Ingress、External Secrets 和签名准入安装使用;外部 Harbor
 依赖集群写入 `config/harbor.kubeconfig`,只由 `make harbor-up` 显式使用。两个文件按职责分离,
 不得把旧依赖集群 kubeconfig 继续当作平台运行集群入口。
 

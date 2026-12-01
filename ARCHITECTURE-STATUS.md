@@ -1296,3 +1296,9 @@
 
 - 基线 `d00fc93a`：两条实际 Make 验收发布入口都把调用者的无关 kubeconfig 传给 `release.sh`。统一复用 Cilium 生成的运行集群文件及 Ingress 已有的 context 门禁；去掉 Ingress 专属检查与本地发布对宿主默认目标的依赖，不改变托管及私有化直接发布。
 - 反查首次引导、日常刷新、Ingress、发布脚本及 Cilium 的回环地址投影，未执行独立代理复审。PASS：完整 `deploy/tests/bootstrap-metadata.sh`（两目标均覆盖错误 context、不可用配置、同一配置进入发布只读解析及解析失败后无写入），Bash 语法、全库工程审计及 Git 差异检查。NOT_RUN：实际集群写入、Docker、数据库、真实组合、浏览器及托管 CI。
+
+## 组件安装目标与就绪检查
+
+- 基线 `711c8617`：External Secrets 安装的容器化 Helm 和宿主就绪检查读取不同配置；签名控制器也分别解析宿主和容器的集群目标。仅修正 Helm 默认值仍允许两端各选一次，改为安装入口选定一个文件，离线检查 context 及 API 地址，原样传递给准备、Helm 与安装后检查。实际旧 context 查询接受了名称存在但条目缺失的夹具。
+- 本地 `dev-up` 固定 Cilium 运行文件，学校组件安装显式传入单个配置文件；直接发布和独立检查继续采用运维配置。删除部署环境中重复的 Helm 挂载默认值，修正 Harbor 文档指向单独的依赖集群键。反向核对了 Ingress 和本地验收发布复用的预检、Cilium 与 Harbor 的独立挂载、Helm 无集群版本检查；未执行独立代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0。原生 `kubectl` 离线验证有效配置及悬空 context，两条实际 Make 安装入口以替身覆盖缺文件、非法配置、缺 API 地址、错误 context、本地与学校成功、Helm 失败，以及 `dev-up` 覆盖调用者配置的干跑。Bash 语法、全库工程审计及 Git 差异检查通过。NOT_RUN：真实 Helm 和 Kubernetes、Docker、数据库、浏览器及托管 CI。

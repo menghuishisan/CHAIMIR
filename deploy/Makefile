@@ -27,6 +27,19 @@ runtime-kubectl := kubectl --context $(runtime-context)
 runtime-kubeconfig := config/supply-chain.kubeconfig
 with-runtime-kubeconfig := KUBECONFIG="$(runtime-kubeconfig)"
 runtime-file-kubectl := $(with-runtime-kubeconfig) $(runtime-kubectl)
+component-kubeconfig ?= $(runtime-kubeconfig)
+with-component-kubeconfig = KUBECONFIG="$(component-kubeconfig)"
+component-helm = SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$(component-kubeconfig)" $(SUPPLY_CHAIN_COMPOSE)
+check-kubeconfig = set -eu; file="$(1)"; \
+	if ! test -f "$$file" || ! test -r "$$file" || \
+		! target=$$(KUBECONFIG="$$file" kubectl config view --minify -o 'jsonpath={.current-context}{"\n"}{.clusters[0].cluster.server}') || \
+		[[ "$$target" != ?*$$'\n'?* ]]; then \
+		echo "$$file 必须是包含当前 context 和 API 地址的可读 kubeconfig" >&2; exit 1; \
+	fi; \
+	current=$${target%%$$'\n'*}; \
+	if test "$$file" = "$(runtime-kubeconfig)" && test "$$current" != "$(runtime-context)"; then \
+		echo "$$file 的当前 context 必须为 $(runtime-context)" >&2; exit 1; \
+	fi
 sync-harbor-pull = $(metadata-shell) -NoProfile -Command "& { Import-Module ./scripts/lib/HarborPullSecret.psm1 -ErrorAction Stop; Sync-HarborPullSecrets -CredentialPath (Get-HarborPullConfigPath -ConfigPath '$(SUPPLY_CHAIN_CONFIG)') -Context '$(runtime-context)' -Namespaces $(1) $(2) }"
 locked-digest = $(or $(call read-metadata,(Read-ChaimirDigestLock -Path '$(IMAGE_DIGEST_LOCK)' -Required)['$(1)']),$(error $(IMAGE_DIGEST_LOCK): missing or invalid digest for $(1)))
 INGRESS_NGINX_DIGEST = $(call locked-digest,infra/ingress-nginx)
@@ -101,6 +114,7 @@ cilium-cluster-stop: ## 暂停项目 Kind 节点,保留数据库进程、volume 
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Stop
 
 .PHONY: dev-up
+dev-up: override component-kubeconfig = $(runtime-kubeconfig)
 dev-up: cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 按统一生产安全基线拉起完整平台和验收夹具
 	@echo "环境就绪。前端: https://www.chaimir.io (需将 www.chaimir.io 指向 127.0.0.1 并信任 config/chaimir-tls/tls.crt)"
 
@@ -123,7 +137,7 @@ context-check: ## 显示并校验当前 Kubernetes context
 
 .PHONY: runtime-kubeconfig-check
 runtime-kubeconfig-check:
-	@current=$$($(with-runtime-kubeconfig) kubectl config current-context) && test "$$current" = "$(runtime-context)" || { echo "$(runtime-kubeconfig) 必须由 Cilium 生成且当前 context 为 $(runtime-context)" >&2; exit 1; }
+	@$(call check-kubeconfig,$(runtime-kubeconfig))
 
 .PHONY: existing-workloads-wait
 existing-workloads-wait: policy-controller-check ## 等待已部署的生产安全组件与平台工作负载恢复,不修改资源
@@ -148,9 +162,14 @@ existing-workloads-wait: policy-controller-check ## 等待已部署的生产安�
 	@curl.exe --fail --silent --show-error --cacert "$(TLS_DIR)/tls.crt" https://www.chaimir.io/healthz >/dev/null
 
 # ---- External Secrets Operator ----
+.PHONY: component-kubeconfig-check
+component-kubeconfig-check:
+	@$(call check-kubeconfig,$(component-kubeconfig))
+
+.NOTPARALLEL: external-secrets-up policy-controller-up
 .PHONY: external-secrets-up
-external-secrets-up: supply-chain-tools-pull ## 安装固定版本 External Secrets Operator 及其 CRD
-	$(SUPPLY_CHAIN_COMPOSE) run --rm \
+external-secrets-up: component-kubeconfig-check supply-chain-tools-pull ## 安装固定版本 External Secrets Operator 及其 CRD
+	$(component-helm) run --rm \
 		-e EXTERNAL_SECRETS_RELEASE_IMAGE="$(EXTERNAL_SECRETS_IMAGE)" --entrypoint sh helm -lc 'set -eu; \
 		helm repo add external-secrets https://charts.external-secrets.io --force-update; \
 		helm repo update; \
@@ -163,7 +182,7 @@ external-secrets-up: supply-chain-tools-pull ## 安装固定版本 External Secr
 			--set webhook.imagePullSecrets[0].name=chaimir-harbor-pull \
 			--set certController.imagePullSecrets[0].name=chaimir-harbor-pull \
 		--post-renderer chaimir-external-secrets-digest --wait'
-	$(MAKE) external-secrets-check
+	$(MAKE) external-secrets-check KUBECONFIG="$(component-kubeconfig)"
 
 .PHONY: external-secrets-check
 external-secrets-check: ## 校验 External Secrets Operator、Webhook 和 CRD 已就绪
@@ -302,8 +321,9 @@ gvisor-check: ## 校验 RuntimeClass 就绪并起一个 gVisor 测试 Pod 验证
 
 # ---- Sigstore policy-controller ----
 .PHONY: policy-controller-up
-policy-controller-up: supply-chain-tools-pull ## 安装 Sigstore policy-controller CRD/controller 并注入 Cosign 公钥
+policy-controller-up: component-kubeconfig-check supply-chain-tools-pull ## 安装 Sigstore policy-controller CRD/controller 并注入 Cosign 公钥
 	@set -euo pipefail; \
+		export $(with-component-kubeconfig); \
 		key_dir="$$($(call metadata-command,(Read-ChaimirEnvFile -Path '$(SUPPLY_CHAIN_CONFIG)' -RequiredKeys 'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR')['SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR']))"; \
 		public_key="$${key_dir%$$'\r'}/cosign.pub"; \
 		test -s "$$public_key" || { echo "缺少 $$public_key。请先用供应链流程生成 Cosign 公私钥,私钥不得提交。"; exit 1; }; \
@@ -316,7 +336,7 @@ policy-controller-up: supply-chain-tools-pull ## 安装 Sigstore policy-controll
 		printf '%s\n---\n%s\n' "$$key_manifest" "$$ca_manifest" | kubectl apply -f -
 	# webhook 控制器会维护 CA 与 namespaceSelector;Helm 4 必须使用客户端三方补丁,避免 SSA 字段所有权冲突。
 	# 平台仅用配置公钥验签,通过官方参数去除公共 keyless TUF 启动依赖。
-	$(SUPPLY_CHAIN_COMPOSE) run --rm --entrypoint sh helm -lc 'set -u; \
+	$(component-helm) run --rm --entrypoint sh helm -lc 'set -u; \
 		for attempt in 1 2 3; do \
 			if helm repo add sigstore https://sigstore.github.io/helm-charts --force-update \
 				&& helm repo update \
@@ -327,8 +347,8 @@ policy-controller-up: supply-chain-tools-pull ## 安装 Sigstore policy-controll
 			echo "固定 policy-controller Chart 拉取或安装失败,5 秒后进行第 $$((attempt + 1)) 次尝试..."; \
 			sleep 5; \
 		done'
-	kubectl wait --for=condition=Established crd/clusterimagepolicies.policy.sigstore.dev --timeout=120s
-	bash scripts/check-image-policy.sh "$$(kubectl config current-context)" apply base/admission/image-signature-policy.yaml
+	$(with-component-kubeconfig) kubectl wait --for=condition=Established crd/clusterimagepolicies.policy.sigstore.dev --timeout=120s
+	$(with-component-kubeconfig) bash -eu -c 'context=$$(kubectl config current-context); exec bash scripts/check-image-policy.sh "$$context" apply base/admission/image-signature-policy.yaml'
 
 .PHONY: policy-controller-webhook-check
 policy-controller-webhook-check: ## 等待控制器滚动、自动证书轮换及策略创建/更新准入可用
