@@ -2830,6 +2830,83 @@ function Invoke-ChaimirProcess {
 
 check_local_attestation_handoff()
 
+with tempfile.TemporaryDirectory(prefix='chaimir-locked-references-') as directory:
+    repo = Path(directory)
+    script = repo / 'deploy/scripts/generate-controlled-event-material.ps1'
+    asset = script.parent / 'assets/chaimir-transfer-token.sol'
+    asset.parent.mkdir(parents=True)
+    shutil.copyfile(root / script.relative_to(repo), script)
+    shutil.copyfile(root / asset.relative_to(repo), asset)
+    config = repo / 'deploy/config/chaimir.env'
+    config.parent.mkdir()
+    config.write_text('SUPPLY_CHAIN_REGISTRY=registry.test.invalid\n'
+                      'SUPPLY_CHAIN_REGISTRY_ENDPOINT=registry.test.invalid\n'
+                      'SUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://registry.test.invalid\n'
+                      'IMAGE_REGISTRY=registry.test.invalid\n', encoding='ascii')
+    module_path = repo / 'images/lib/ImageMetadata.psm1'
+    module_path.parent.mkdir(parents=True)
+    module = (root / module_path.relative_to(repo)).read_text(encoding='utf-8-sig')
+    assert module.count('function Invoke-ChaimirDocker {') == 1
+    stub = r'''
+function Invoke-ChaimirDocker([string[]]$Arguments) {
+    [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'docker.trace'), ($Arguments -join ' '))
+    throw 'Docker fixture stop'
+}
+'''
+    module = module.replace('function Invoke-ChaimirDocker {', 'function Unused-ChaimirDocker {')
+    module_path.write_text(module.replace('Export-ModuleMember', stub + '\nExport-ModuleMember', 1), encoding='utf-8-sig')
+    harness = repo / 'test.ps1'
+    harness.write_text(r'''
+$ErrorActionPreference = 'Stop'
+$modulePath = Join-Path $PSScriptRoot 'images/lib/ImageMetadata.psm1'
+$scriptPath = Join-Path $PSScriptRoot 'deploy/scripts/generate-controlled-event-material.ps1'
+$lockPath = Join-Path $PSScriptRoot 'candidate.lock'
+$trace = Join-Path $PSScriptRoot 'images/lib/docker.trace'
+$output = Join-Path $PSScriptRoot 'material.json'
+$runtime = 'runtime/evm-foundry'
+$tools = 'base/chain-tools'
+$digest = 'sha256:' + ('a1' * 32)
+$helperDigest = 'sha256:' + ('b2' * 32)
+$full = @("$runtime $digest", "$tools $helperDigest")
+Import-Module $modulePath -Force
+Set-Content -LiteralPath $lockPath -Encoding Ascii -Value $full
+$lock = Read-ChaimirDigestLock -Path $lockPath -Required
+if ((Resolve-ChaimirLockedImageReference $lock 'registry.test.invalid' $runtime) -cne "registry.test.invalid/$runtime@$digest") {
+    throw 'Locked reference did not preserve the registry, name and exact digest'
+}
+
+function Assert-Rejected([string[]]$Lines, [string]$Runtime, [string]$Message) {
+    Set-Content -LiteralPath $lockPath -Encoding Ascii -Value $Lines
+    try {
+        & $scriptPath -DigestLockPath $lockPath -ExistingNetwork fixture-net -OutputPath $output -RuntimeImage $Runtime
+        throw 'Expected lock rejection'
+    } catch {
+        if (-not $_.Exception.Message.Contains($Message)) { throw }
+    }
+    if ((Test-Path -LiteralPath $trace) -or (Test-Path -LiteralPath $output)) {
+        throw 'Invalid image input reached a runtime call or wrote material'
+    }
+}
+Assert-Rejected @("$tools $helperDigest") $runtime '镜像锁缺少 runtime/evm-foundry'
+Assert-Rejected @("$runtime $digest") $runtime '镜像锁缺少 base/chain-tools'
+Assert-Rejected $full 'runtime/EVM-foundry' '非法镜像逻辑名: runtime/EVM-foundry'
+Assert-Rejected @("$runtime sha256:abc", "$tools $helperDigest") $runtime 'digest 锁格式非法'
+
+Set-Content -LiteralPath $lockPath -Encoding Ascii -Value $full
+try {
+    & $scriptPath -DigestLockPath $lockPath -ExistingNetwork fixture-net -OutputPath $output -RuntimeImage $runtime
+    throw 'Expected first runtime call'
+} catch {
+    if ($_.Exception.Message -cne 'Docker fixture stop') { throw }
+}
+if ([IO.File]::ReadAllText($trace) -cne 'network inspect fixture-net' -or (Test-Path -LiteralPath $output)) {
+    throw 'A complete lock did not reach the existing-network preflight first'
+}
+''', encoding='utf-8-sig')
+    result = subprocess.run([powershell, '-NoProfile', '-File', str(harness)], capture_output=True, timeout=30)
+    assert result.returncode == 0, result
+    print('PASS locked references preserve exact digests and event material rejects invalid locks before Docker')
+
 def check_candidate_build_delivery():
     with tempfile.TemporaryDirectory(prefix='chaimir-candidate-build-') as directory:
         repo = Path(directory)

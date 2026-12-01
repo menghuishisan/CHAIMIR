@@ -64,12 +64,6 @@ function Get-Or-DownloadTo([string]$Path, [string]$Url, [string]$Expected, [stri
     return $Path
 }
 
-function Get-LockedImageRef([hashtable]$Lock, [string]$Registry, [string]$Image) {
-    $digest = $Lock[$Image]
-    if ($digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "候选锁缺少合法 digest: $Image" }
-    return "$Registry/$Image@$digest"
-}
-
 function Read-PlatformSecret([string]$Name) {
     $path = Join-Path $repoRoot "deploy\config\secret.env"
     $values = Read-ChaimirEnvFile -Path $path -RequiredKeys @($Name)
@@ -107,12 +101,12 @@ $config = Read-ChaimirEnvFile -Path (Join-Path $repoRoot "deploy\config\chaimir.
 )
 $registry = Get-ChaimirCanonicalRegistry -Config $config
 $lock = Read-ChaimirDigestLock -Path (Resolve-Path -LiteralPath $DigestLockPath).Path -Required
-$beaconRef = Get-LockedImageRef $lock $registry "infra/ethereum-beacon"
-$gethRef = Get-LockedImageRef $lock $registry "runtime/op-geth"
-$opNodeRef = Get-LockedImageRef $lock $registry "infra/op-stack"
-$toolsRef = Get-LockedImageRef $lock $registry "base/chain-tools"
-$goBuilderRef = Get-LockedImageRef $lock $registry "base/go-builder"
-$foundryRef = Get-LockedImageRef $lock $registry "runtime/evm-foundry"
+$beaconRef = Resolve-ChaimirLockedImageReference $lock $registry "infra/ethereum-beacon"
+$gethRef = Resolve-ChaimirLockedImageReference $lock $registry "runtime/op-geth"
+$opNodeRef = Resolve-ChaimirLockedImageReference $lock $registry "infra/op-stack"
+$toolsRef = Resolve-ChaimirLockedImageReference $lock $registry "base/chain-tools"
+$goBuilderRef = Resolve-ChaimirLockedImageReference $lock $registry "base/go-builder"
+$foundryRef = Resolve-ChaimirLockedImageReference $lock $registry "runtime/evm-foundry"
 $jwt = Read-PlatformSecret "OP_GETH_JWT_SECRET"
 $deployerKey = Read-PlatformSecret "CHAIMIR_EVM_DEPLOYER_PRIVATE_KEY"
 $deployerAddressResult = Invoke-ChaimirDocker @("run","--rm","--pull","never","--entrypoint","cast",$foundryRef,"wallet","address","--private-key",$deployerKey)

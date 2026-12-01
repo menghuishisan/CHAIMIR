@@ -13,12 +13,6 @@ $ProgressPreference = "SilentlyContinue"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Import-Module (Join-Path $repoRoot "images\lib\ImageMetadata.psm1") -Force
 
-function Get-LockedRef([hashtable]$Lock, [string]$Registry, [string]$Image) {
-    $digest = $Lock[$Image]
-    if ($digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "候选锁缺少合法 digest: $Image" }
-    return "$Registry/$Image@$digest"
-}
-
 function Read-PlatformSecret([string]$Name) {
     $path = Join-Path $repoRoot "deploy\config\secret.env"
     $values = Read-ChaimirEnvFile -Path $path -RequiredKeys @($Name)
@@ -49,11 +43,11 @@ $config = Read-ChaimirEnvFile -Path (Join-Path $repoRoot "deploy\config\chaimir.
 )
 $registry = Get-ChaimirCanonicalRegistry -Config $config
 $lock = Read-ChaimirDigestLock -Path (Resolve-Path -LiteralPath $DigestLockPath).Path -Required
-$beaconRef = Get-LockedRef $lock $registry "infra/ethereum-beacon"
-$gethRef = Get-LockedRef $lock $registry "runtime/op-geth"
-$toolsRef = Get-LockedRef $lock $registry "base/chain-tools"
-$goBuilderRef = Get-LockedRef $lock $registry "base/go-builder"
-$foundryRef = Get-LockedRef $lock $registry "runtime/evm-foundry"
+$beaconRef = Resolve-ChaimirLockedImageReference $lock $registry "infra/ethereum-beacon"
+$gethRef = Resolve-ChaimirLockedImageReference $lock $registry "runtime/op-geth"
+$toolsRef = Resolve-ChaimirLockedImageReference $lock $registry "base/chain-tools"
+$goBuilderRef = Resolve-ChaimirLockedImageReference $lock $registry "base/go-builder"
+$foundryRef = Resolve-ChaimirLockedImageReference $lock $registry "runtime/evm-foundry"
 $jwt = Read-PlatformSecret "OP_GETH_JWT_SECRET"
 $mnemonic = Read-PlatformSecret "CHAIMIR_EVM_DEPLOYER_MNEMONIC"
 $deployerKey = Read-PlatformSecret "CHAIMIR_EVM_DEPLOYER_PRIVATE_KEY"

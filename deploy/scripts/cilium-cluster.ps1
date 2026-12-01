@@ -65,15 +65,6 @@ function Write-Utf8NoBom {
     [System.IO.File]::WriteAllText($Path, $Content, $encoding)
 }
 
-function Get-LockedImage {
-    param([Parameter(Mandatory = $true)][string]$LogicalImage)
-
-    if (-not $digestItems.ContainsKey($LogicalImage)) {
-        throw "权威镜像锁缺少 $LogicalImage"
-    }
-    return "$registryHost/$LogicalImage@$($digestItems[$LogicalImage])"
-}
-
 function Read-CiliumTlsBinding([string[]]$Manifest) {
     # Empty local patch decodes YAML without discovery before the runtime cluster exists.
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -1430,16 +1421,16 @@ $registryHost = Get-ChaimirCanonicalRegistry -Config $projectConfig
 $digestItems = Read-ChaimirDigestLock -Path $digestLockPath -Required
 if ($Action -in @('Up', 'Start', 'Check', 'Edge')) {
     $ciliumImages = @{
-        Agent = Get-LockedImage 'infra/cilium'
-        Operator = Get-LockedImage 'infra/cilium-operator'
-        Envoy = Get-LockedImage 'infra/cilium-envoy'
+        Agent = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'infra/cilium'
+        Operator = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'infra/cilium-operator'
+        Envoy = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'infra/cilium-envoy'
     }
 }
 if ($Action -in @('Up', 'Start', 'Check', 'HarborTls', 'RuntimeTls')) {
-    $chainToolsImage = Get-LockedImage 'base/chain-tools'
+    $chainToolsImage = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'base/chain-tools'
 }
 if ($Action -in @('Up', 'Check')) {
-    $networkSmokeServerImage = Get-LockedImage 'service/frontend'
+    $networkSmokeServerImage = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'service/frontend'
 }
 if ($Action -in @('Up', 'Start', 'Check')) {
     $dockerConfigPath = Get-HarborPullConfigPath -ConfigPath $composeEnvPath

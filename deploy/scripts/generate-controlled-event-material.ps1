@@ -30,15 +30,10 @@ function Invoke-ControlledRpc([string]$Method, [object[]]$Params) {
 }
 
 $lock = Read-ChaimirDigestLock -Path (Resolve-Path -LiteralPath $DigestLockPath).Path -Required
-$digest = $lock[$RuntimeImage]
-if ($digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "事件材料生成缺少 runtime digest: $RuntimeImage" }
-$runtimeRef = "$registry/$RuntimeImage@$digest"
-$foundryDigest = $lock['runtime/evm-foundry']
-if ($foundryDigest -notmatch '^sha256:[0-9a-f]{64}$') { throw "事件材料生成缺少受控 Foundry 工具 digest" }
-$foundryRef = "$registry/runtime/evm-foundry@$foundryDigest"
-$toolsDigest = $lock['base/chain-tools']
-if ($toolsDigest -notmatch '^sha256:[0-9a-f]{64}$') { throw "事件材料生成缺少受控 chain-tools digest" }
-$toolsRef = "$registry/base/chain-tools@$toolsDigest"
+# The caller supplies an existing network; the lock only declares the material's runtime digest.
+$null = Resolve-ChaimirLockedImageReference $lock $registry $RuntimeImage
+$foundryRef = Resolve-ChaimirLockedImageReference $lock $registry 'runtime/evm-foundry'
+$toolsRef = Resolve-ChaimirLockedImageReference $lock $registry 'base/chain-tools'
 if ($RpcHost -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]*$') { throw "JSON-RPC 主机名不合法: $RpcHost" }
 $sourcePath = (Resolve-Path (Join-Path $repoRoot "deploy\scripts\assets\chaimir-transfer-token.sol")).Path
 $sourceDir = Split-Path -Parent $sourcePath
@@ -101,7 +96,7 @@ $material = [ordered]@{
     contract_address = $address
     event_name = "Transfer(address,address,uint256)"
     event_topic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
-    runtime_digest = $digest
+    runtime_digest = $lock[$RuntimeImage]
     source_sha256 = $sourceHash
 }
 $materialJson = ($material | ConvertTo-Json -Depth 4) + [Environment]::NewLine

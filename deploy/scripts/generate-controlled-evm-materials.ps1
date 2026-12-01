@@ -28,12 +28,6 @@ function Read-PlatformSecrets {
     return $values
 }
 
-function Get-LockedImageRef([hashtable]$Lock, [string]$Image) {
-    $digest = $Lock[$Image]
-    if ($digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "候选 digest 锁缺少合法条目: $Image" }
-    return "$registry/$Image@$digest"
-}
-
 function Get-ArtifactBytecode([string]$ContractName) {
     $artifactRoot = Join-Path $aaRoot 'out'
     if (-not (Test-Path -LiteralPath $artifactRoot -PathType Container)) { throw "Foundry 编译产物目录缺失: $artifactRoot" }
@@ -97,10 +91,10 @@ $config = Read-ChaimirEnvFile -Path (Join-Path $repoRoot "deploy\config\chaimir.
 )
 $registry = Get-ChaimirCanonicalRegistry -Config $config
 $secrets = Read-PlatformSecrets
-$runtimeRef = Get-LockedImageRef $lock $RuntimeImage
-$foundryRef = Get-LockedImageRef $lock "runtime/evm-foundry"
-$toolsRef = Get-LockedImageRef $lock "base/chain-tools"
-$judgeRef = Get-LockedImageRef $lock "base/judge-min"
+$runtimeRef = Resolve-ChaimirLockedImageReference $lock $registry $RuntimeImage
+$foundryRef = Resolve-ChaimirLockedImageReference $lock $registry "runtime/evm-foundry"
+$toolsRef = Resolve-ChaimirLockedImageReference $lock $registry "base/chain-tools"
+$judgeRef = Resolve-ChaimirLockedImageReference $lock $registry "base/judge-min"
 if ($RpcHost -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]*$') { throw "JSON-RPC 主机名不合法: $RpcHost" }
 $controlledOpStackMaterial = $null
 if ($RuntimeImage -eq "runtime/op-geth") {

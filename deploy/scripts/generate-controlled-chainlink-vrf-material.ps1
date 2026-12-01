@@ -45,12 +45,6 @@ function Read-PlatformConfig {
     return $values
 }
 
-function Get-ImageRef([hashtable]$Lock, [string]$Registry, [string]$Image) {
-    $digest = $Lock[$Image]
-    if ($digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "候选锁缺少合法 digest: $Image" }
-    return "$Registry/$Image@$digest"
-}
-
 function Wait-Running([string]$Name, [int]$Seconds = 180) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     while ([DateTime]::UtcNow -lt $deadline) {
@@ -96,13 +90,13 @@ $postgres = $network + '-postgres'
 $postgresTLSVolume = $network + '-postgres-tls'
 $runtime = $network + '-runtime-node'
 $chainlink = $network + '-chainlink-node'
-$runtimeRef = Get-ImageRef $lock $registry $RuntimeImage
-$chainlinkRef = Get-ImageRef $lock $registry 'infra/chainlink-node'
-$postgresRef = Get-ImageRef $lock $registry 'infra/postgres'
-$toolsRef = Get-ImageRef $lock $registry 'base/chain-tools'
-$foundryRef = Get-ImageRef $lock $registry 'runtime/evm-foundry'
-$judgeRef = Get-ImageRef $lock $registry 'base/judge-min'
-$builderRef = Get-ImageRef $lock $registry 'base/go-builder'
+$runtimeRef = Resolve-ChaimirLockedImageReference $lock $registry $RuntimeImage
+$chainlinkRef = Resolve-ChaimirLockedImageReference $lock $registry 'infra/chainlink-node'
+$postgresRef = Resolve-ChaimirLockedImageReference $lock $registry 'infra/postgres'
+$toolsRef = Resolve-ChaimirLockedImageReference $lock $registry 'base/chain-tools'
+$foundryRef = Resolve-ChaimirLockedImageReference $lock $registry 'runtime/evm-foundry'
+$judgeRef = Resolve-ChaimirLockedImageReference $lock $registry 'base/judge-min'
+$builderRef = Resolve-ChaimirLockedImageReference $lock $registry 'base/go-builder'
 $deployerKey = $secrets['CHAIMIR_EVM_DEPLOYER_PRIVATE_KEY']
 $chainID = 0
 $postgresCertificate = Join-Path $repoRoot 'deploy\config\chaimir-tls\postgres.crt'
