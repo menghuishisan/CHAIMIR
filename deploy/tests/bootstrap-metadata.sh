@@ -104,6 +104,26 @@ cat > "$tmp/bin/kubectl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 policy_fixture='{"apiVersion":"policy.sigstore.dev/v1beta1","kind":"ClusterImagePolicy","metadata":{"name":"fixture-policy","uid":"fixture","generation":1},"spec":{"mode":"enforce"},"status":{"observedGeneration":1,"conditions":[{"type":"Ready","status":"True"}]}}'
+if [[ -n ${GVISOR_CASE:-} ]]; then
+  [[ $KUBECONFIG == "$GVISOR_CONFIG" ]] || exit 99
+  case "$*" in
+    'get runtimeclass gvisor')
+      echo 'gvisor-step:runtimeclass' >&2
+      if [[ $GVISOR_CASE == runtimeclass-error ]]; then exit 43; fi ;;
+    '-n kube-system delete pod gvisor-check --ignore-not-found --wait=true')
+      echo 'gvisor-step:delete' >&2
+      if [[ $GVISOR_CASE == delete-error ]]; then exit 44; fi ;;
+    '-n kube-system run gvisor-check --rm -i --restart=Never --image='*)
+      [[ $# == 11 && $8 == "--image=$GVISOR_IMAGE" &&
+         $9 == '--overrides={"spec":{"runtimeClassName":"gvisor","imagePullSecrets":[{"name":"chaimir-harbor-pull"}]}}' &&
+         ${10} == -- && ${11} == dmesg ]] || exit 99
+      echo 'gvisor-step:probe' >&2
+      if [[ $GVISOR_CASE == no-marker ]]; then printf '%s\n' 'unrecognized kernel'; else printf '%s\n' 'Starting gVisor'; fi
+      if [[ $GVISOR_CASE == probe-error ]]; then exit 42; fi ;;
+    *) exit 99 ;;
+  esac
+  exit 0
+fi
 if [[ -n ${COMPONENT_TRACE:-} ]]; then
   if [[ $KUBECONFIG != "$COMPONENT_CONFIG" ]]; then
     echo 'unexpected host kubeconfig' >&2
@@ -374,6 +394,30 @@ export HARBOR_INSTALL_RECIPE="$(sed -n '/^set -eu;/,$p' "$tmp/render")"
 for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certgen base/chain-tools; do
   printf '%s %s\n' "$image" "$digest" >> "$tmp/lock"
 done
+(
+  unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT KUBERNETES_MASTER
+  export PATH="$tmp/bin:$PATH" KUBECONFIG="$isolated_kubeconfig"
+  export GVISOR_CONFIG="$isolated_kubeconfig" GVISOR_IMAGE="registry.chaimir.io/base/chain-tools@$digest"
+  [[ $(command -v kubectl) == "$tmp/bin/kubectl" ]]
+  check_gvisor() {
+    local scenario=$1 code=$2 expected=$3 status=0
+    GVISOR_CASE=$scenario make '.SHELLFLAGS=--noprofile -c' "local-component-target=KUBECONFIG=\"$GVISOR_CONFIG\"" \
+      "IMAGE_DIGEST_LOCK=$lock" gvisor-check > "$tmp/render" 2>&1 || status=$?
+    if [[ $(tr -d '\r' < "$tmp/render" | sed -n 's/^gvisor-step://p' | paste -sd ' ' -) != "$expected" ]] ||
+       { [[ $code == 0 ]] && { [[ $status != 0 ]] || ! grep -Fq 'gVisor 隔离生效' "$tmp/render"; }; } ||
+       { [[ $code != 0 ]] && { [[ $status == 0 ]] || ! grep -Fq "Error $code" "$tmp/render" || grep -Fxq 'gVisor 隔离生效' "$tmp/render"; }; }; then
+      printf 'Unexpected gVisor probe result: %s (make exit %s)\n' "$scenario" "$status" >&2
+      cat "$tmp/render" >&2
+      return 1
+    fi
+  }
+  check_gvisor success 0 'runtimeclass delete probe'
+  check_gvisor no-marker 1 'runtimeclass delete probe'
+  check_gvisor probe-error 42 'runtimeclass delete probe'
+  check_gvisor runtimeclass-error 43 'runtimeclass'
+  check_gvisor delete-error 44 'runtimeclass delete'
+  echo 'PASS gVisor probe requires both a successful Pod command and the kernel marker'
+)
 dry_run "component-kubeconfig=$isolated_kubeconfig" dev-up dev-refresh || { cat "$tmp/render" >&2; exit 1; }
 grep -Fq 'scripts/cilium-cluster.ps1 -Action Up' "$tmp/render"
 grep -Fq 'scripts/cilium-cluster.ps1 -Action Start' "$tmp/render"

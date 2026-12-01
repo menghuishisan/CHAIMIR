@@ -20,7 +20,7 @@ make gvisor-check
 
 ## 资源限制与验收
 
-隔离验收核对实际 RuntimeClass、节点 handler 和 Pod 内 gVisor 标识。`make gvisor-check` 的隔离探针不代表资源防滥用已通过。
+隔离验收核对实际 RuntimeClass、节点 handler 和 Pod 内 gVisor 标识。`make gvisor-check` 先检查 RuntimeClass 并清理同名探针 Pod；只有测试 Pod 的 `dmesg` 命令成功退出且输出包含 gVisor 标识才报告通过。命令失败时，即使已输出标识也判失败。隔离探针不代表资源防滥用已通过。
 
 每个沙箱节点须用 kubelet 原生 `podPidsLimit` 设置 Pod 进程上限并配置节点 PID 预留；使用运行时支持的原生 rlimit 约束文件描述符。明确记录实际配置值，在真实 gVisor Pod 中验证进程/线程与 fd 耗尽受限、节点保留可用性、非法出网被拒及测试资源回收。配置存在和内核隔离标识不能代替超限行为验证。
 

@@ -1332,3 +1332,9 @@
 - 基线 `85e329a9`：本地 Kind 创建、恢复导出和销毁未指定项目文件，且显式切换宿主当前 context。唯一运行文件由 Kind 直接写入；恢复先启动节点再导出，销毁清理项目文件中的本地条目，API 绑定 IPv4 回环。移除切换宿主 context 和运行文件的二次导出。
 - Cilium、watcher、运行 TLS 和 Harbor 拉取凭据均显式使用项目文件；外部 Harbor 和 Edge 仍用依赖 context，Harbor 安装投影只服务本次安装。按入口反查运行与外部依赖调用、忽略规则及 TLS 工具参数，未单独运行代理复审。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0，覆盖首次、恢复、销毁、失败短路、宿主同名 context、watcher 目标和 TLS 分流；工程审计、PowerShell AST、Bash 语法和 Git 差异检查通过。NOT_RUN：真实 Kind、节点恢复、Helm 回环 TLS、Docker、数据库、服务组合、浏览器和托管 CI。
+
+## gVisor 探针的成功判定
+
+- 基线 `04fe6106`：让真实 Make 配方的 `kubectl` 替身输出 `Starting gVisor` 后以 42 退出，旧配方仍打印成功，Make 退出 0。
+- `gvisor-check` 保留同一 RuntimeClass、固定镜像、拉取凭据、前置清理及 Pod 自清理参数，改为先检查命令退出状态，再判断输出标识。删除以 `grep` 覆盖 Pod 错误的管道。反查显式入口、`dev-up` 与现有 CI 的调用；未运行独立代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0，覆盖正常探针、缺失标识、输出标识但命令失败、RuntimeClass 查询失败和前置清理失败；Bash 语法、11 项工程审计和 Git 差异检查通过。NOT_RUN：真实 Pod、Docker、数据库、组合、浏览器及托管 CI。

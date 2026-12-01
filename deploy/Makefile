@@ -320,9 +320,12 @@ gvisor-up: ## 在自管 Kind 节点安装固定 gVisor 二进制并注册 contai
 gvisor-check: ## 校验 RuntimeClass 就绪并起一个 gVisor 测试 Pod 验证内核隔离
 	$(local-component-target) kubectl get runtimeclass gvisor
 	$(local-component-target) kubectl -n kube-system delete pod gvisor-check --ignore-not-found --wait=true
-	$(local-component-target) kubectl -n kube-system run gvisor-check --rm -i --restart=Never --image=$(GVISOR_CHECK_IMAGE) \
-		--overrides='{"spec":{"runtimeClassName":"gvisor","imagePullSecrets":[{"name":"chaimir-harbor-pull"}]}}' -- dmesg | grep -i gvisor \
-		&& echo "gVisor 隔离生效" || { echo "未检测到 gVisor,请确认节点已装 runsc"; exit 1; }
+	@output=$$($(local-component-target) kubectl -n kube-system run gvisor-check --rm -i --restart=Never --image=$(GVISOR_CHECK_IMAGE) \
+		--overrides='{"spec":{"runtimeClassName":"gvisor","imagePullSecrets":[{"name":"chaimir-harbor-pull"}]}}' -- dmesg) || { \
+		status=$$?; printf '%s\n' "$$output" >&2; exit "$$status"; \
+	}; \
+	grep -i gvisor <<< "$$output" || { echo "未检测到 gVisor,请确认节点已装 runsc" >&2; exit 1; }; \
+	echo "gVisor 隔离生效"
 
 # ---- Sigstore policy-controller ----
 .PHONY: policy-controller-up
