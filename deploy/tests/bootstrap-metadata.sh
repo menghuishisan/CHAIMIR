@@ -1792,15 +1792,20 @@ def check_hosted_promotion_source():
         backend, builder, runtime, unrelated = 'service/backend', 'base/go-builder', 'base/runtime-min', 'base/chain-tools'
         source_entries = {backend: 'a', builder: 'b', runtime: 'c', unrelated: 'f'}
         for name in source_entries:
+            build = 'build:\n  context: ../../..\n  dockerfile: images/service/backend/Dockerfile\n' if name == backend else ''
             put(f'images/{name}/manifest.yaml', f'image: {name}\nsource:\n  type: platform-built\n'
-                'supply_chain:\n  deployable: true\n  pull_by_digest: true\n')
+                'supply_chain:\n  deployable: true\n  pull_by_digest: true\n' + build)
             put(f'images/{name}/Dockerfile', 'ARG GO_BUILDER_IMAGE\nARG RUNTIME_IMAGE\nFROM ${GO_BUILDER_IMAGE}\n'
+                'COPY backend/source.txt /app/source.txt\n'
                 if name == backend else 'FROM scratch\n')
+        put('backend/source.txt', 'release source\n')
+        put('.dockerignore', 'backend/ignored/\n')
         parser = 'images/lib/ImageMetadata.psm1'
         action = 'deploy/ci/build-scan-sign-push/action.yml'
         for name in (parser, action):
             (repo / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(root / name, repo / name)
+        shutil.copytree(root / 'deploy/ci/image-inputs', repo / 'deploy/ci/image-inputs')
         sync = repo / 'images/sync-image-metadata.ps1'
         shutil.copyfile(root / 'images/sync-image-metadata.ps1', sync)
         lock = put('images/image-digests.lock', lock_entries(source_entries))
@@ -1863,6 +1868,12 @@ def check_hosted_promotion_source():
         promote()
         # Replaying an already promoted candidate is allowed.
         promote()
+        put('backend/ignored/local.txt', 'not in context\n')
+        put('backend/unrelated.txt', 'not copied\n')
+        promote()
+        backend_source = put('backend/source.txt', 'working tree drift\n')
+        promote(reject='backend/source.txt')
+        backend_source.write_bytes(b'release source\n')
         reset({unrelated: 'e'})
         promote()
         assert f'{unrelated} {digest("e")}'.encode() in lock.read_bytes()
@@ -1921,11 +1932,23 @@ def check_hosted_promotion_source():
         backend_fragment.unlink()
 
         git('switch', '--detach', target)
+        put('backend/source.txt', 'main source change\n')
+        git('add', 'backend/source.txt')
+        git('commit', '-qm', 'main changed only the copied source')
+        new_target = git('rev-parse', 'HEAD')
+        put('fragments/backend.lock', f'registry.example.test/{backend}@{digest("d")}\n')
+        promote(reject='backend/source.txt', target_commit=new_target)
+        backend_fragment.unlink()
+        git('switch', '--detach', pending)
+        git('rebase', new_target)
+        put('fragments/unrelated.lock', f'registry.example.test/{unrelated}@{digest("1")}\n')
+        promote(reject='backend/source.txt', target_commit=new_target, pending_commit=pending)
+
+        git('switch', '--detach', target)
         lock.write_bytes(lock_entries(source_entries | {builder: 'e'}).encode('ascii'))
         new_target = commit_lock('main changed direct base')
         git('switch', '--detach', pending)
         git('rebase', new_target)
-        put('fragments/unrelated.lock', f'registry.example.test/{unrelated}@{digest("1")}\n')
         promote(reject=builder, target_commit=new_target, pending_commit=pending)
 
         git('switch', '--detach', target)

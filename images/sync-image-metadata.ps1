@@ -52,23 +52,19 @@ function Read-PromotionLock {
 function Assert-PromotionCandidates {
     param([hashtable]$Catalog, [string[]]$Images, [string]$Commit, [hashtable]$BuildDigests, [hashtable]$Proposed)
 
-    if ($Images | Where-Object { -not $Catalog[$_].Upstream } | Select-Object -First 1) {
-        $action = 'deploy/ci/build-scan-sign-push/action.yml'
-        Assert-PromotionBuildFile -Commit $Commit -Path $metadataModule -SourcePath 'images/lib/ImageMetadata.psm1'
-        Assert-PromotionBuildFile -Commit $Commit -Path (Join-Path $RepoRoot $action) -SourcePath $action
+    $manifests = @{}
+    foreach ($image in $Images) {
+        if (-not $Catalog[$image].Upstream) { $manifests[$image] = $Catalog[$image].Manifest }
     }
+    $changes = Get-ChaimirImageInputChanges -RepoRoot $RepoRoot -FromCommit $Commit -Manifests $manifests
     foreach ($image in $Images) {
         $entry = $Catalog[$image]
-        $manifest = "images/$image/manifest.yaml"
-        Assert-PromotionBuildFile -Commit $Commit -Path $entry.Manifest -SourcePath $manifest
-        if ($entry.Upstream) { continue }
-        $paths = Resolve-ChaimirImageBuildPaths -RepoRoot $RepoRoot -ManifestPath $entry.Manifest
-        $prefix = $RepoRoot.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
-        if (-not $paths.Dockerfile.StartsWith($prefix, [StringComparison]::Ordinal)) {
-            throw "镜像 $image 的 Dockerfile 不在发布仓库内"
+        if ($entry.Upstream) {
+            Assert-PromotionBuildFile -Commit $Commit -Path $entry.Manifest -SourcePath "images/$image/manifest.yaml"
+            continue
         }
-        $dockerfile = $paths.Dockerfile.Substring($prefix.Length).Replace('\', '/')
-        Assert-PromotionBuildFile -Commit $Commit -Path $paths.Dockerfile -SourcePath $dockerfile
+        if ($changes.ContainsKey($image)) { throw "镜像 $image 的构建输入与晋升依据 $Commit 不一致: $($changes[$image])；请从更新后的 main 重新发布。" }
+        $paths = Resolve-ChaimirImageBuildPaths -RepoRoot $RepoRoot -ManifestPath $entry.Manifest
         $sources = Get-ChaimirImageBuildSources -ManifestPath $entry.Manifest -DockerfileText (Get-Content -LiteralPath $paths.Dockerfile -Raw)
         foreach ($base in $sources.Values) {
             if ($base.Contains('@')) { continue }

@@ -8,12 +8,6 @@ $ErrorActionPreference = 'Stop'
 Import-Module ./images/lib/ImageMetadata.psm1
 $null = Read-ChaimirTrivyLock -RepoRoot .
 
-function Test-Changed([string[]]$Paths) {
-    $pathsChanged = @(git diff --name-only --no-renames $Base HEAD -- @Paths)
-    if ($LASTEXITCODE -ne 0) { throw "Cannot compare service image inputs against $Base" }
-    return $pathsChanged.Count -gt 0
-}
-
 $services = if ($Group -eq 'frontend') { @('frontend') } else { @('backend', 'migrate', 'cron') }
 $lockPath = 'images/image-digests.lock'
 $current = Read-ChaimirDigestLock -Path $lockPath -Required
@@ -39,30 +33,22 @@ if (-not $Rebuild) {
     }
 }
 
-$sourceDir = if ($Group -eq 'frontend') { 'frontend/' } else { 'backend/' }
-$sharedChanged = -not $Rebuild -and (Test-Changed -Paths @(
-    $sourceDir, '.dockerignore', 'deploy/ci/build-scan-sign-push/', 'deploy/ci/setup-image-signing/',
-    'deploy/ci/trivy.yaml', 'deploy/ci/trivy.env',
-    'images/lib/ImageMetadata.psm1'
-))
-
 $selected = @{}
 $root = (Get-Location).Path
+$manifests = @{}
 foreach ($service in $services) {
-    $logical = "service/$service"
-    $directory = "images/$logical"
-    $paths = @("$directory/")
-    if ($service -eq 'migrate') {
-        $paths += @('tool', 'infra', 'runtime', 'judger') | ForEach-Object { ":(glob)images/$_/**/manifest.yaml" }
-    }
+    $manifests[$service] = Join-Path $root "images/service/$service/manifest.yaml"
+}
+if (-not $Rebuild) {
+    $changes = Get-ChaimirImageInputChanges -RepoRoot $root -FromCommit $Base -Manifests $manifests
+}
+foreach ($service in $services) {
     if ($Rebuild -and $service -cne $Rebuild) { continue }
-    $manifest = Join-Path $root "$directory/manifest.yaml"
+    $manifest = $manifests[$service]
     $build = Resolve-ChaimirImageBuildPaths -RepoRoot $root -ManifestPath $manifest
-    $recipe = (Resolve-Path -LiteralPath $build.Dockerfile -Relative).Replace('\', '/') -replace '^\./', ''
-    $paths += ":(literal)$recipe"
     $sources = Get-ChaimirImageBuildSources -ManifestPath $manifest `
         -DockerfileText (Get-Content -LiteralPath $build.Dockerfile -Raw)
-    $needsBuild = $Rebuild -or $sharedChanged -or (Test-Changed -Paths $paths)
+    $needsBuild = $Rebuild -or $changes.ContainsKey($service)
     if (-not $needsBuild) {
         $needsBuild = [bool]($sources.Values | Where-Object {
             -not $_.Contains('@') -and $previous[$_] -ne $current[$_]

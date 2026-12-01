@@ -87,11 +87,12 @@ def main():
         git('init', '--quiet')
         git('config', 'user.email', 'fixture@example.invalid')
         git('config', 'user.name', 'Service Image Fixture')
-        for path in (SELECTOR, 'images/lib/ImageMetadata.psm1', *(
+        for path in (SELECTOR, '.dockerignore', 'images/lib/ImageMetadata.psm1', *(
             f'images/service/{service}/{name}' for service in SERVICES for name in ('Dockerfile', 'manifest.yaml')
         )):
             (repo / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, repo / path)
+        shutil.copytree(ROOT / 'deploy/ci/image-inputs', repo / 'deploy/ci/image-inputs')
         check_scan_exceptions(args.powershell, repo)
         write_lock()
         trivy_inputs = {key: f'example.invalid/{index}@sha256:' + 'a' * 64 for index, key in enumerate(TRIVY_KEYS)}
@@ -100,7 +101,7 @@ def main():
             write(TRIVY_LOCK, ''.join(f'{key}={value}\n' for key, value in inputs.items()))
 
         write_trivy_lock(trivy_inputs)
-        write('frontend/source.ts')
+        write('frontend/apps/web/source.ts')
         write('images/runtime/example/manifest.yaml')
         commit('base')
         base = git('rev-parse', 'HEAD')
@@ -150,7 +151,7 @@ def main():
         check('backend', error='not a usable commit', diff_base=git('rev-parse', f'{base}^{{tree}}'))
 
         scenario('front source rename out')
-        git('mv', 'frontend/source.ts', 'unrelated.ts')
+        git('mv', 'frontend/apps/web/source.ts', 'unrelated.ts')
         commit('rename front input')
         check('frontend', ('frontend',))
         check('backend')
@@ -161,8 +162,27 @@ def main():
         check('backend', ('migrate',))
         check('frontend')
 
-        scenario('cron recipe change', paths=('images/service/cron/fixture',))
+        scenario('cron recipe change')
+        cron_recipe = 'images/service/cron/Dockerfile'
+        write(cron_recipe, (repo / cron_recipe).read_text(encoding='utf-8') + '\n# revised recipe\n')
+        commit('revise cron recipe')
         check('backend', ('cron',))
+
+        scenario('unrelated source and ignored projection', paths=(
+            'frontend/source.ts', 'images/service/cron/fixture', 'backend/.env.example', 'backend/vendor/fixture',
+        ))
+        check('backend')
+        check('frontend')
+
+        scenario('specific ignore file')
+        write(cron_recipe + '.dockerignore', 'backend/**\n')
+        commit('use specific ignore file')
+        check('backend', ('cron',))
+        specific_base = git('rev-parse', 'HEAD')
+        write('.dockerignore', 'new-root-rule\n')
+        write('backend/a.go')
+        commit('change root ignore and excluded source')
+        check('backend', ('backend', 'migrate'), diff_base=specific_base)
 
         scenario('renamed cron Dockerfile')
         cron_manifest = 'images/service/cron/manifest.yaml'

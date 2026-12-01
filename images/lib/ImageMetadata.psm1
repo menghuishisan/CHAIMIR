@@ -681,6 +681,29 @@ function Resolve-ChaimirImageBuildPaths {
     }
 }
 
+function Get-ChaimirImageInputChanges {
+    param([string]$RepoRoot, [string]$FromCommit, [hashtable]$Manifests)
+    $changes = @{}
+    if (-not $Manifests.Count) { return $changes }
+    $tool = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../deploy/ci/image-inputs'))
+    $names = @($Manifests.Keys | Sort-Object)
+    $arguments = @('run', '-mod=readonly', '.', $RepoRoot, $FromCommit) + @(
+        foreach ($name in $names) {
+            $manifest = $Manifests[$name]
+            $build = Resolve-ChaimirImageBuildPaths -RepoRoot $RepoRoot -ManifestPath $manifest
+            $build.Context, $build.Dockerfile, $manifest
+        }
+    )
+    $result = Invoke-ChaimirProcess -FilePath 'go' -WorkingDirectory $tool -TimeoutSeconds 180 -Arguments $arguments
+    if ($result.Code -ne 0) { throw "Cannot compare image inputs against ${FromCommit}: $($result.Text)" }
+    $paths = @(ConvertFrom-Json -InputObject $result.Stdout | ForEach-Object { $_ })
+    if ($paths.Count -ne $names.Count) { throw 'Image input comparison returned an incomplete result' }
+    for ($i = 0; $i -lt $names.Count; $i++) {
+        if ($paths[$i]) { $changes[$names[$i]] = $paths[$i] }
+    }
+    return $changes
+}
+
 # Assert-ChaimirImageSelection enforces the single image-selection contract for build, pull, and admission scripts.
 function Assert-ChaimirImageSelection {
     param([string[]]$Images)
@@ -786,3 +809,4 @@ function Write-ChaimirDigestLock {
 }
 
 Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Invoke-ChaimirImageMetadataWrite, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Read-ChaimirDeploymentToolLock, Read-ChaimirComposeToolLocks, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirCIPublishTarget, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirImageInputChanges

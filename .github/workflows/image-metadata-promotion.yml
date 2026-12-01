@@ -40,6 +40,10 @@ jobs:
           ref: main
           token: ${{ secrets.bot-token }}
 
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: deploy/ci/image-inputs/go.mod
+          cache-dependency-path: deploy/ci/image-inputs/go.sum
       - id: fragments
         name: 下载发布作业交接的 digest 批次
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

@@ -24,12 +24,17 @@ jobs:
       - name: Verify image metadata and deployment attestations without Docker
         shell: pwsh
         run: ./images/validate-image-metadata.ps1 -RepoRoot . -AllowUnpromoted
-      - name: Verify service image selection without Docker
-        run: python3 deploy/tests/service-image-selection.py
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: backend/go.mod
-          cache-dependency-path: backend/go.sum
+          cache-dependency-path: |
+            backend/go.sum
+            deploy/ci/image-inputs/go.sum
+      - name: Verify service image selection without Docker
+        run: |
+          go -C deploy/ci/image-inputs test ./...
+          go -C deploy/ci/image-inputs vet ./...
+          python3 deploy/tests/service-image-selection.py
       - name: Run backend behavior regressions
         working-directory: backend
         run: go test ./... -race -count=1
