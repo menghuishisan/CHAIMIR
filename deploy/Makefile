@@ -6,7 +6,6 @@
 # 注:本仓库用 kubectl 内置 kustomize(kubectl kustomize / kubectl apply -k)。
 
 SHELL := /bin/bash
-OVERLAY := overlays/acceptance
 SECRET_SOURCE_FILE := config/secret.env
 SUPPLY_CHAIN_CONFIG := config/chaimir.env
 SUPPLY_CHAIN_SECRET_FILE := config/supply-chain.secret.env
@@ -93,7 +92,7 @@ cilium-edge-up: docker-runtime-ready ## 将外部 canonical HTTPS 入口连接�
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Edge
 
 .PHONY: cilium-cluster-down
-cilium-cluster-down: ## 删除项目 Kind 集群,不删除外部 Harbor
+cilium-cluster-down: ## 销毁项目 Kind 集群及其内部数据,不删除外部 Harbor
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Down
 
 .PHONY: cilium-cluster-stop
@@ -115,11 +114,6 @@ dev-refresh: cilium-cluster-start context-check external-secrets-check secret-so
 .PHONY: dev-stop
 dev-stop: cilium-cluster-stop ## 暂停项目环境但保留数据库进程、volume 与镜像缓存
 	@echo "环境已停止。下次执行 make dev-start 恢复。"
-
-.PHONY: dev-down
-dev-down: context-check ## 删除 Cilium 集群中的 Chaimir 业务资源(不删除集群)
-	kubectl -n chaimir-system delete job -l app.kubernetes.io/part-of=chaimir,app.kubernetes.io/component=migration --ignore-not-found=true
-	kubectl kustomize $(OVERLAY) | kubectl delete -f - --ignore-not-found=true
 
 .PHONY: context-check
 context-check: ## 显示并校验当前 Kubernetes context

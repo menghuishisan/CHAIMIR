@@ -463,7 +463,7 @@
 9. 后台租约：共享首次确认与六处消费者已收敛，迟到确认不得启动工作；五组跟踪测试和纯跟踪源码副本全库测试通过。真实 Worker、数据库锁等待和外部副作用恢复仍归组合验收。
 8. 密钥同步：源轮换按本次输入完整核对，正式发布按本次映射协调与目标 metadata 核对，两类职责各有唯一入口，无集群回归通过；在线后端逐键投影已通过四套渲染，实际 ESO、集群轮换、Pod 注入与运行中消费者恢复仍归组合验收。
    Harbor 拉取凭据投影的 Make 与 Cilium 消费者已收敛，离线门禁覆盖集群目标、阶段命名空间、预拉取标签及失败顺序；真实集群准入、Secret 轮换和工作负载拉取仍归组合验收。
-10. 部署生命周期：离线渲染确认未列入日常入口的 `dev-down` 会把 `chaimir-data`、`chaimir-secrets` 等 Namespace 交给删除操作，而帮助文本只写删除业务资源。需核对独立卸载能力是否仍有真实需求及其数据保留边界。未执行任何删除。
+10. 发布连接预算：Make 的验收发布和部署工作流均调用默认读取 prod-saas HPA 的检查器，直接调用正式发布脚本则不执行检查。需要按本次发布投影收口，在任何写入前核对后端实际副本和连接池上限。
 
 ## 允许平台身份的账号上下文读取收口
 
@@ -1274,3 +1274,9 @@
 - `dev-up` 和手工安装共用 `metrics-up`。已存在的 Secret 一次读取三项非空约束并提取 CA，只有确认缺失才生成并创建；组件应用和 CA 绑定成功后才检查 rollout 与指标。删除 `metrics-tls`、`metrics-apply`、旧渲染管道和未消费的 `METRICS_SERVER_VERSION`，不加证书轮换策略。复核 `dev-start` 的只读等待、组件挂载、APIService 校验和 M2 指标不可用语义；未单独运行代理复审。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh`，含 12 个新场景、真实 `kubectl` 客户端 dry-run 模板和组件 TLS 约束；`kubectl kustomize` 指标组件、Bash 语法、11 项工程审计、退役入口残留搜索及 Git 差异检查。
 - NOT_RUN：实际证书生成和信任链、Kubernetes 写入、`kubectl top` 真实指标、Docker、数据库、组合、浏览器和托管 CI。未改正式镜像锁。
+
+## 本地验收环境停机与销毁
+
+- 基线 `f5956974`：`make -n dev-down` 会先按标签删除迁移 Job，再将整个验收 overlay 交给删除。离线渲染核实其中包括承载中间件与持久卷的 `chaimir-data`、承载受控密钥源的 `chaimir-secrets`。仓库中的 Make 依赖、文档、自动化和日常操作均不消费该部分卸载入口。
+- 删除 `dev-down`、两条删除配方及其专属 `OVERLAY` 变量，不新增卸载实现。保数据停机继续由 `dev-stop` 调用 Cilium `Stop`；显式销毁继续由 `cilium-cluster-down` 调用 `Down`。反查了 watcher Suspend、节点暂停、按项目集群名删除以及验收发布仍使用同一 `release.sh` 的调用关系；未单独运行代理复审。
+- PASS：现有 CI 入口 `deploy/tests/bootstrap-metadata.sh` 离线覆盖停机、显式销毁与退役目标不可调用。Bash 语法、11 项工程审计、残留入口核对及 Git 差异检查通过。NOT_RUN：实际集群停机或销毁、Docker、数据库及浏览器；未删除 Kubernetes 或 Docker 资源。

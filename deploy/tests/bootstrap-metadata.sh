@@ -198,6 +198,16 @@ dry_run dev-up dev-refresh || { cat "$tmp/render" >&2; exit 1; }
 grep -Fq 'scripts/cilium-cluster.ps1 -Action Up' "$tmp/render"
 grep -Fq 'scripts/cilium-cluster.ps1 -Action Start' "$tmp/render"
 if grep -Eq 'RuntimeTls|create secret tls' "$tmp/render"; then echo 'local workflow repeats TLS sync' >&2; exit 1; fi
+# Lifecycle entry points are checked without invoking a cluster command.
+dry_run dev-stop
+grep -Fq 'scripts/cilium-cluster.ps1 -Action Stop' "$tmp/render"
+if grep -Eq 'kubectl|delete| -Action Down' "$tmp/render"; then echo 'non-destructive stop reaches a cluster deletion path' >&2; exit 1; fi
+dry_run cilium-cluster-down
+grep -Fq 'scripts/cilium-cluster.ps1 -Action Down' "$tmp/render"
+if grep -Eq 'kubectl| -Action Stop' "$tmp/render"; then echo 'cluster destruction attempts partial removal or pause' >&2; exit 1; fi
+if dry_run dev-down; then echo 'partial acceptance overlay uninstall is still callable' >&2; exit 1; fi
+grep -Fq 'No rule to make target' "$tmp/render"
+echo 'PASS local lifecycle separates non-destructive stop from explicit cluster destruction'
 dry_run existing-workloads-wait
 grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
 run_recovery() (

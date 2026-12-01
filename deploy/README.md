@@ -140,7 +140,7 @@ make cilium-cluster-up       # 创建/修复无默认 CNI 集群并安装生产�
 make cilium-cluster-start    # 恢复现有集群、动态网络地址和外部 HTTPS 入口
 make cilium-cluster-check    # 校验 Cilium 状态与真实 NetworkPolicy 阻断/放行
 make cilium-cluster-stop     # 暂停项目 Kind 节点并保留进程、数据与镜像缓存
-make cilium-cluster-down     # 删除项目 Kind 集群,不删除外部 Harbor
+make cilium-cluster-down     # 仅用于显式销毁，见部署规范中的数据边界
 ```
 
 禁止在 `docker-desktop` 内删除 Kindnet 后直接安装 Cilium,也禁止 CNI chaining。Cilium Chart 固定为 `1.20.1@sha256:906ce40d35daad838d12add8a5ba7033e767767f51799a93c7eace2cec9cdc05`,agent/operator/Envoy 必须引用 `images/image-digests.lock` 的正式 Harbor digest,策略模式固定为 `always`。
