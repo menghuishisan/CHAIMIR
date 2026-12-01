@@ -5,10 +5,17 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$FragmentsPath,
     [ValidatePattern('\A(?-i:[0-9a-f]{40})\z')]
-    [string]$SourceCommit
+    [string]$SourceCommit,
+    [ValidatePattern('\A(?-i:[0-9a-f]{40})\z')]
+    [string]$TargetCommit,
+    [ValidatePattern('\A(?-i:[0-9a-f]{40})\z')]
+    [string]$PendingCommit
 )
 
 $ErrorActionPreference = "Stop"
+if (($SourceCommit -and -not $TargetCommit) -or (-not $SourceCommit -and ($TargetCommit -or $PendingCommit))) {
+    throw '托管晋升必须同时指定 SourceCommit 和 TargetCommit，且仅托管晋升可以指定 PendingCommit。'
+}
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
     $RepoRoot = Join-Path $PSScriptRoot ".."
 }
@@ -22,38 +29,38 @@ function Read-PromotionGitValue {
     param([string[]]$Arguments)
     $result = Invoke-ChaimirProcess -FilePath 'git' -Arguments $Arguments -WorkingDirectory $RepoRoot -TimeoutSeconds 30
     if ($result.Code -ne 0) {
-        throw "无法核对发布提交 $SourceCommit ($($Arguments -join ' ')): $($result.Text)"
+        throw "无法核对晋升提交 ($($Arguments -join ' ')): $($result.Text)"
     }
     return $result.Stdout
 }
 
 function Assert-PromotionBuildFile {
-    param([string]$Path, [string]$SourcePath)
-    $sourceBlob = (Read-PromotionGitValue -Arguments @('rev-parse', '--verify', "${SourceCommit}:$SourcePath")).Trim()
+    param([string]$Commit, [string]$Path, [string]$SourcePath)
+    $sourceBlob = (Read-PromotionGitValue -Arguments @('rev-parse', '--verify', "${Commit}:$SourcePath")).Trim()
     $targetBlob = (Read-PromotionGitValue -Arguments @('hash-object', '--no-filters', '--', $Path)).Trim()
     if ($sourceBlob -cne $targetBlob) {
-        throw "发布后构建定义已变化: $SourcePath；请从更新后的 main 重新发布。"
+        throw "构建定义与晋升依据 $Commit 不一致: $SourcePath；请从更新后的 main 重新发布。"
     }
 }
 
-function Assert-HostedPromotionSource {
-    param([hashtable]$Catalog, [hashtable]$Fragments, [hashtable]$Current)
+function Read-PromotionLock {
+    param([string]$Commit)
+    $revision = "${Commit}:images/image-digests.lock"
+    Read-ChaimirDigestLock -Path $revision -Lines ((Read-PromotionGitValue -Arguments @('show', $revision)) -split '\r?\n')
+}
 
-    $sourceLock = "${SourceCommit}:images/image-digests.lock"
-    $expected = Read-ChaimirDigestLock -Path $sourceLock -Lines ((Read-PromotionGitValue -Arguments @('show', $sourceLock)) -split '\r?\n')
-    $built = @($Fragments.Keys | Where-Object { -not $Catalog[$_].Upstream })
-    if ($built.Count) {
+function Assert-PromotionCandidates {
+    param([hashtable]$Catalog, [string[]]$Images, [string]$Commit, [hashtable]$BuildDigests, [hashtable]$Proposed)
+
+    if ($Images | Where-Object { -not $Catalog[$_].Upstream } | Select-Object -First 1) {
         $action = 'deploy/ci/build-scan-sign-push/action.yml'
-        Assert-PromotionBuildFile -Path $metadataModule -SourcePath 'images/lib/ImageMetadata.psm1'
-        Assert-PromotionBuildFile -Path (Join-Path $RepoRoot $action) -SourcePath $action
+        Assert-PromotionBuildFile -Commit $Commit -Path $metadataModule -SourcePath 'images/lib/ImageMetadata.psm1'
+        Assert-PromotionBuildFile -Commit $Commit -Path (Join-Path $RepoRoot $action) -SourcePath $action
     }
-    foreach ($image in $Fragments.Keys) {
-        if ($Current[$image] -cne $expected[$image] -and $Current[$image] -cne $Fragments[$image]) {
-            throw "镜像 $image 已在发布后发生变化；拒绝覆盖当前 digest，请从更新后的 main 重新发布。"
-        }
+    foreach ($image in $Images) {
         $entry = $Catalog[$image]
         $manifest = "images/$image/manifest.yaml"
-        Assert-PromotionBuildFile -Path $entry.Manifest -SourcePath $manifest
+        Assert-PromotionBuildFile -Commit $Commit -Path $entry.Manifest -SourcePath $manifest
         if ($entry.Upstream) { continue }
         $paths = Resolve-ChaimirImageBuildPaths -RepoRoot $RepoRoot -ManifestPath $entry.Manifest
         $prefix = $RepoRoot.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
@@ -61,19 +68,45 @@ function Assert-HostedPromotionSource {
             throw "镜像 $image 的 Dockerfile 不在发布仓库内"
         }
         $dockerfile = $paths.Dockerfile.Substring($prefix.Length).Replace('\', '/')
-        Assert-PromotionBuildFile -Path $paths.Dockerfile -SourcePath $dockerfile
+        Assert-PromotionBuildFile -Commit $Commit -Path $paths.Dockerfile -SourcePath $dockerfile
         $sources = Get-ChaimirImageBuildSources -ManifestPath $entry.Manifest -DockerfileText (Get-Content -LiteralPath $paths.Dockerfile -Raw)
         foreach ($base in $sources.Values) {
             if ($base.Contains('@')) { continue }
             if (-not $Catalog.ContainsKey($base) -or -not $Catalog[$base].Deployable) {
                 throw "镜像 $image 的直接基座未登记或已退役: $base"
             }
-            # 同批上游由构建波次注入，并接受与其他候选相同的自身冲突检查。
-            if ($Fragments.ContainsKey($base)) { continue }
-            if (-not $expected.ContainsKey($base) -or $Current[$base] -cne $expected[$base]) {
-                throw "镜像 $image 的直接基座 $base 缺少有效摘要或已变化；请从更新后的 main 重新发布。"
+            if (-not $BuildDigests.ContainsKey($base) -or $Proposed[$base] -cne $BuildDigests[$base]) {
+                throw "镜像 $image 的直接基座 $base 缺少有效摘要或与晋升依据 $Commit 不一致；请先处理现有晋升 PR，再从更新后的 main 重新发布。"
             }
         }
+    }
+}
+
+function Assert-HostedPromotionSource {
+    param([hashtable]$Catalog, [hashtable]$Fragments, [hashtable]$Current, [hashtable]$Proposed)
+
+    $source = Read-PromotionLock -Commit $SourceCommit
+    $target = Read-PromotionLock -Commit $TargetCommit
+    $pending = if ($PendingCommit) { Read-PromotionLock -Commit $PendingCommit }
+    foreach ($image in $Fragments.Keys) {
+        if ($Current[$image] -cne $source[$image] -and $Current[$image] -cne $Fragments[$image]) {
+            throw "镜像 $image 已在发布后发生变化；拒绝覆盖当前 digest，请从更新后的 main 重新发布。"
+        }
+        # 同批上游由构建波次注入，并接受与其他候选相同的自身冲突检查。
+        $source[$image] = $Fragments[$image]
+    }
+    $retained = @(
+        foreach ($image in $Current.Keys) {
+            if ($Current[$image] -ceq $target[$image] -or -not $Proposed.ContainsKey($image)) { continue }
+            if (-not $PendingCommit -or $Current[$image] -cne $pending[$image]) {
+                throw "镜像 $image 的待合并摘要与重放前 PR head 不一致。"
+            }
+            if (-not $Fragments.ContainsKey($image)) { $image }
+        }
+    )
+    Assert-PromotionCandidates -Catalog $Catalog -Images @($Fragments.Keys) -Commit $SourceCommit -BuildDigests $source -Proposed $Proposed
+    if ($retained.Count) {
+        Assert-PromotionCandidates -Catalog $Catalog -Images $retained -Commit $PendingCommit -BuildDigests $pending -Proposed $Proposed
     }
 }
 
@@ -259,10 +292,8 @@ Invoke-ChaimirImageMetadataWrite -RepoRoot $RepoRoot -Operation {
         }
     }
 
-    $merged = Read-ChaimirDigestLock -Path $lockPath -Required
-    if ($SourceCommit) {
-        Assert-HostedPromotionSource -Catalog $catalog -Fragments $fragments -Current $merged
-    }
+    $current = Read-ChaimirDigestLock -Path $lockPath -Required
+    $merged = $current.Clone()
     # 正式锁只保留当前 catalog 中仍允许部署的镜像,避免旧 manifest 状态与部署引用并存。
     foreach ($image in @($merged.Keys)) {
         if (-not $catalog.ContainsKey($image) -or -not $catalog[$image].Deployable) {
@@ -271,6 +302,9 @@ Invoke-ChaimirImageMetadataWrite -RepoRoot $RepoRoot -Operation {
     }
     foreach ($image in $fragments.Keys) {
         $merged[$image] = $fragments[$image]
+    }
+    if ($SourceCommit) {
+        Assert-HostedPromotionSource -Catalog $catalog -Fragments $fragments -Current $current -Proposed $merged
     }
     foreach ($image in $merged.Keys) {
         $upstream = $catalog[$image].Upstream

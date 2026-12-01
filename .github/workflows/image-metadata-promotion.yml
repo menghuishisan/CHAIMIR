@@ -57,7 +57,8 @@ jobs:
           GH_TOKEN: ${{ secrets.bot-token }}
         run: |
           set -euo pipefail
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          target_commit=$(git rev-parse origin/main)
+          git merge-base --is-ancestor "$GITHUB_SHA" "$target_commit"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           previous_tip=$(git ls-remote --heads origin "refs/heads/$AUTOMATION_BRANCH" | cut -f1)
@@ -70,33 +71,40 @@ jobs:
             [[ "$(git rev-parse FETCH_HEAD)" == "$tip" ]]
             mapfile -t paths <<< "${METADATA_PATHS%$'\n'}"
             for path in "${paths[@]}"; do exclusions+=(":(exclude,literal)$path"); done
-            git diff --quiet "origin/main...$tip" -- . "${exclusions[@]}"
-            [[ -z "$(git diff --summary --no-renames "origin/main...$tip")" ]]
+            git diff --quiet "$target_commit...$tip" -- . "${exclusions[@]}"
+            [[ -z "$(git diff --summary --no-renames "$target_commit...$tip")" ]]
           }
           if [[ -n "$open_pr" ]]; then
             [[ -n "$previous_tip" ]]
             validate_metadata_branch "$previous_tip"
             git checkout -B "$AUTOMATION_BRANCH" "$previous_tip"
-            git rebase origin/main
+            git rebase "$target_commit"
+            echo "pending_commit=$previous_tip" >> "$GITHUB_OUTPUT"
           else
             if [[ -n "$previous_tip" ]]; then
               # A stale branch without an open PR is still untrusted; inspect it
               # before replacing it with the current main tip.
               validate_metadata_branch "$previous_tip"
             fi
-            git checkout -B "$AUTOMATION_BRANCH" origin/main
+            git checkout -B "$AUTOMATION_BRANCH" "$target_commit"
           fi
           echo "previous_tip=$previous_tip" >> "$GITHUB_OUTPUT"
           echo "open_pr=$open_pr" >> "$GITHUB_OUTPUT"
+          echo "target_commit=$target_commit" >> "$GITHUB_OUTPUT"
 
       - name: 合并并同步镜像元数据
         shell: pwsh
         env:
           FRAGMENTS_PATH: ${{ steps.fragments.outputs.download-path }}
+          TARGET_COMMIT: ${{ steps.branch.outputs.target_commit }}
+          PENDING_COMMIT: ${{ steps.branch.outputs.pending_commit }}
         run: |
+          $pending = @{}
+          if ($env:PENDING_COMMIT) { $pending.PendingCommit = $env:PENDING_COMMIT }
           ./images/sync-image-metadata.ps1 `
             -FragmentsPath $env:FRAGMENTS_PATH `
-            -SourceCommit $env:GITHUB_SHA
+            -SourceCommit $env:GITHUB_SHA `
+            -TargetCommit $env:TARGET_COMMIT @pending
 
       - name: 校验四个环境镜像投影
         shell: bash
@@ -113,6 +121,7 @@ jobs:
         shell: bash
         env:
           PREVIOUS_TIP: ${{ steps.branch.outputs.previous_tip }}
+          TARGET_COMMIT: ${{ steps.branch.outputs.target_commit }}
         run: |
           set -euo pipefail
           mapfile -t paths <<< "${METADATA_PATHS%$'\n'}"
@@ -121,7 +130,7 @@ jobs:
             git diff --cached --check
             git commit -m "chore(images): promote verified image digests"
           fi
-          if [[ "$(git rev-parse HEAD)" == "$PREVIOUS_TIP" ]] || git diff --quiet origin/main HEAD; then exit 0; fi
+          if [[ "$(git rev-parse HEAD)" == "$PREVIOUS_TIP" ]] || git diff --quiet "$TARGET_COMMIT" HEAD; then exit 0; fi
           git push --force-with-lease="refs/heads/$AUTOMATION_BRANCH:$PREVIOUS_TIP" origin "$AUTOMATION_BRANCH"
           echo 'pushed=true' >> "$GITHUB_OUTPUT"
 

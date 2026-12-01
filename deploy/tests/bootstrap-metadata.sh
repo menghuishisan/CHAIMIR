@@ -1779,14 +1779,15 @@ def check_hosted_promotion_source():
             return path
 
         def git(*args):
-            result = subprocess.run(['git', *args], cwd=repo, capture_output=True, check=True)
+            result = subprocess.run(['git', *args], cwd=repo, capture_output=True)
+            assert result.returncode == 0, (args, result.stdout, result.stderr)
             return result.stdout.decode().strip()
 
         def digest(digit):
             return 'sha256:' + digit * 64
 
         def lock_entries(entries):
-            return ''.join(f'{name} {digest(digit)}\n' for name, digit in entries.items())
+            return ''.join(f'{name} {digest(entries[name])}\n' for name in sorted(entries))
 
         backend, builder, runtime, unrelated = 'service/backend', 'base/go-builder', 'base/runtime-min', 'base/chain-tools'
         source_entries = {backend: 'a', builder: 'b', runtime: 'c', unrelated: 'f'}
@@ -1815,8 +1816,11 @@ def check_hosted_promotion_source():
             return {path: path.read_bytes() if path.exists() else None for path in documents}
 
         git('init', '-q')
+        git('config', 'core.autocrlf', 'false')
+        git('config', 'user.name', 'fixture')
+        git('config', 'user.email', 'fixture@example.test')
         git('add', '.')
-        git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'source')
+        git('commit', '-qm', 'source')
         source = git('rev-parse', 'HEAD')
         original = snapshot()
         put('fragments/backend.lock', f'registry.example.test/{backend}@{digest("d")}\n')
@@ -1827,17 +1831,31 @@ def check_hosted_promotion_source():
                     path.write_bytes(contents)
             lock.write_bytes(lock_entries(source_entries | (overrides or {})).encode('ascii'))
 
-        def promote(reject=None, source_commit=source):
+        workflow = yaml.safe_load((root / '.github/workflows/image-metadata-promotion.yml').read_text(encoding='utf-8'))
+        sync_step = next(step for step in workflow['jobs']['promote']['steps']
+                         if './images/sync-image-metadata.ps1' in step.get('run', ''))
+        command = "$ErrorActionPreference = 'Stop'\n" + sync_step['run']
+
+        def commit_lock(message):
+            git('add', 'images/image-digests.lock')
+            if git('diff', '--cached', '--name-only'):
+                git('commit', '-qm', message)
+            return git('rev-parse', 'HEAD')
+
+        def promote(reject=None, source_commit=source, target_commit=None, pending_commit='', expected=None):
+            if target_commit is None:
+                target_commit = commit_lock('target lock')
             before = snapshot()
-            result = subprocess.run([powershell, '-NoProfile', '-Command',
-                '& $env:SYNC -RepoRoot $PWD.Path -FragmentsPath ./fragments -SourceCommit $env:SOURCE_COMMIT'],
-                cwd=repo, capture_output=True, env=os.environ | {'SOURCE_COMMIT': source_commit,
-                    'SYNC': str(sync)})
+            result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=repo,
+                capture_output=True, env=os.environ | {'GITHUB_SHA': source_commit, 'TARGET_COMMIT': target_commit,
+                    'PENDING_COMMIT': pending_commit, 'FRAGMENTS_PATH': str(repo / 'fragments')})
             if reject:
                 assert result.returncode != 0 and reject.encode() in result.stderr, result
                 assert snapshot() == before, result
             else:
-                assert result.returncode == 0 and f'{backend} {digest("d")}'.encode() in lock.read_bytes(), result
+                assert result.returncode == 0, result
+                for image, digit in (expected or {backend: 'd'}).items():
+                    assert f'{image} {digest(digit)}'.encode() in lock.read_bytes(), result
 
         reset({builder: 'e'})
         promote(reject=builder)
@@ -1860,9 +1878,7 @@ def check_hosted_promotion_source():
         reset()
         lock.write_bytes(lock_entries({backend: 'a', runtime: 'c'}).encode('ascii'))
         promote(reject=builder)
-        git('add', 'images/image-digests.lock')
-        git('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'missing base')
-        missing_source = git('rev-parse', 'HEAD')
+        missing_source = commit_lock('missing base')
         promote(reject=builder, source_commit=missing_source)
         reset()
         promote(reject=builder, source_commit=missing_source)
@@ -1881,6 +1897,49 @@ def check_hosted_promotion_source():
             '  block_reason: retired\n')
         promote(reject=builder)
         print('PASS hosted promotion checks source definitions and direct base digests before writes')
+
+        put(f'images/{builder}/manifest.yaml', contents)
+        reset()
+        target = commit_lock('main before promotion')
+        promote(target_commit=target)
+        metadata_paths = [path.relative_to(repo).as_posix() for path in documents if path.exists()]
+        git('add', *metadata_paths)
+        git('commit', '-qm', 'pending service')
+        pending = git('rev-parse', 'HEAD')
+        backend_fragment = repo / 'fragments/backend.lock'
+        backend_fragment.unlink()
+        candidate = put('fragments/base.lock', f'registry.example.test/{builder}@{digest("e")}\n')
+        promote(reject=builder, target_commit=target, pending_commit=pending)
+        promote(reject=backend, target_commit=target)  # A pending digest without a verified head cannot pass.
+        promote(reject='TargetCommit', target_commit='')
+
+        put('fragments/backend.lock', f'registry.example.test/{backend}@{digest("d")}\n')
+        promote(target_commit=target, pending_commit=pending, expected={backend: 'd', builder: 'e'})
+        git('add', *metadata_paths)
+        git('commit', '-qm', 'valid replacement batch')
+        candidate.unlink()
+        backend_fragment.unlink()
+
+        git('switch', '--detach', target)
+        lock.write_bytes(lock_entries(source_entries | {builder: 'e'}).encode('ascii'))
+        new_target = commit_lock('main changed direct base')
+        git('switch', '--detach', pending)
+        git('rebase', new_target)
+        put('fragments/unrelated.lock', f'registry.example.test/{unrelated}@{digest("1")}\n')
+        promote(reject=builder, target_commit=new_target, pending_commit=pending)
+
+        git('switch', '--detach', target)
+        (repo / f'images/{backend}/Dockerfile').write_bytes(b'ARG GO_BUILDER_IMAGE\nFROM ${GO_BUILDER_IMAGE}\n')
+        git('add', f'images/{backend}/Dockerfile')
+        git('commit', '-qm', 'main changed pending build definition')
+        new_target = git('rev-parse', 'HEAD')
+        git('switch', '--detach', pending)
+        git('rebase', new_target)
+        promote(reject=f'images/{backend}/Dockerfile', target_commit=new_target, pending_commit=pending)
+
+        git('switch', '--detach', pending)
+        promote(target_commit=target, pending_commit=pending, expected={backend: 'd', unrelated: '1'})
+        print('PASS hosted promotion protects pending candidates against later batches and main replays')
 
 check_hosted_promotion_source()
 
@@ -1930,8 +1989,15 @@ def check_wave_handoff():
     assert sync['env']['FRAGMENTS_PATH'] == '${{ steps.' + promotion_download['id'] + '.outputs.download-path }}'
     assert '-FragmentsPath $env:FRAGMENTS_PATH' in sync['run']
     assert '-SourceCommit $env:GITHUB_SHA' in sync['run']
+    assert '-TargetCommit $env:TARGET_COMMIT @pending' in sync['run']
+    assert sync['env']['TARGET_COMMIT'] == '${{ steps.branch.outputs.target_commit }}'
+    assert sync['env']['PENDING_COMMIT'] == '${{ steps.branch.outputs.pending_commit }}'
     branch = next(step for step in promotion_steps if step.get('id') == 'branch')
-    assert 'git merge-base --is-ancestor "$GITHUB_SHA" origin/main' in branch['run']
+    assert 'target_commit=$(git rev-parse origin/main)' in branch['run']
+    assert 'git merge-base --is-ancestor "$GITHUB_SHA" "$target_commit"' in branch['run']
+    assert 'git rebase "$target_commit"' in branch['run']
+    assert 'echo "pending_commit=$previous_tip"' in branch['run']
+    assert 'echo "target_commit=$target_commit"' in branch['run']
     with tempfile.TemporaryDirectory(prefix='chaimir-digest-wave-') as directory:
         workspace = Path(directory) / 'source'
         module = Path('images/lib/ImageMetadata.psm1')
