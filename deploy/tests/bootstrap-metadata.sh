@@ -24,6 +24,9 @@ for image in infra/external-secrets base/chain-tools infra/snapshot-controller; 
 done
 grep -Fq "INGRESS_NGINX_DIGEST=$digest" "$tmp/render"
 grep -Fq "INGRESS_WEBHOOK_CERTGEN_DIGEST=$digest" "$tmp/render"
+grep -Eq 'helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx --version [0-9]+\.[0-9]+\.[0-9]+' "$tmp/render"
+grep -Fq -- '--namespace ingress-nginx --create-namespace' "$tmp/render"
+grep -Fq -- '-f /workspace/deploy/charts/ingress-nginx/values.yaml' "$tmp/render"
 grep -Eq 'external-secrets/external-secrets --version "[0-9]+\.[0-9]+\.[0-9]+[^"]*"' "$tmp/render"
 printf 'base/chain-tools sha256:%064d\n' 2 >> "$tmp/lock"
 if dry_run gvisor-check; then echo 'conflicting image lock accepted' >&2; exit 1; fi
@@ -93,6 +96,8 @@ if grep -Eq 'HARBOR_(ADMIN|DATABASE)_PASSWORD' "$tmp/render"; then echo 'tool ch
 dry_run harbor-up
 grep -Fq 'scripts/initialize-harbor-bootstrap.ps1 ' "$tmp/render"
 grep -Fq 'run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD' "$tmp/render"
+grep -Fq -- '--env SUPPLY_CHAIN_HARBOR_EXTERNAL_URL --entrypoint sh helm' "$tmp/render"
+grep -Fq -- '--namespace harbor --create-namespace -f /workspace/deploy/charts/harbor/values.yaml' "$tmp/render"
 grep -Fq -- '--set-string harborAdminPassword="$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$HARBOR_DATABASE_PASSWORD"' "$tmp/render"
 export HARBOR_INSTALL_RECIPE="$(sed -n '/^set -eu;/,$p' "$tmp/render")"
 for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certgen base/chain-tools; do
@@ -122,10 +127,13 @@ root = Path.cwd().parent
 powershell = shutil.which('pwsh') or shutil.which('powershell')
 assert powershell, 'PowerShell is required for image metadata tests'
 
-helm = yaml.safe_load((root / 'deploy/image-supply-chain.compose.yaml').read_bytes())['services']['helm']
+services = yaml.safe_load((root / 'deploy/image-supply-chain.compose.yaml').read_bytes())['services']
+helm = services['helm']
 assert helm['network_mode'] == 'host', 'Helm must reach the target API through the host network'
 assert 'extra_hosts' not in helm, 'Helm does not own Harbor DNS'
-assert not {'HARBOR_ADMIN_PASSWORD', 'HARBOR_DATABASE_PASSWORD'} & helm['environment'].keys(), 'Only harbor-up may pass Harbor passwords'
+for service in services.values():
+    assert not any(key.startswith(('HARBOR_', 'SUPPLY_CHAIN_HARBOR_', 'SUPPLY_CHAIN_INGRESS_NGINX_'))
+                   for key in service.get('environment', {})), 'Chart inputs belong to the install invocation'
 kubeconfig, = [mount for mount in helm['volumes'] if mount['target'] == helm['environment']['KUBECONFIG']]
 assert kubeconfig['type'] == 'bind' and kubeconfig['read_only'] is True
 assert kubeconfig['source'] == '${SUPPLY_CHAIN_KUBECONFIG_HOST_PATH:-config/supply-chain.kubeconfig}'
@@ -283,6 +291,9 @@ powershell() {
 docker() {
   local work="../.tmp/harbor-bootstrap/$HARBOR_BOOTSTRAP_RUN"
   test "$(<"$work/verified")" = "$FIXTURE_RUN"
+  [[ $SUPPLY_CHAIN_KUBECONFIG_HOST_PATH == harbor.kubeconfig ]]
+  [[ $SUPPLY_CHAIN_HARBOR_EXTERNAL_URL == https://registry.example.test ]]
+  [[ $HARBOR_ADMIN_PASSWORD == 'admin fixture' && $HARBOR_DATABASE_PASSWORD == 'db fixture' ]]
   [[ "${*: -1}" == *'"$work/harbor"'*'"$work/bootstrap-images.values.yaml"'* ]]
   printf 'helm=%s\n' "$HARBOR_BOOTSTRAP_RUN"
 }
@@ -291,14 +302,21 @@ docker() {
         fixture = Path(directory)
         config = fixture / 'deploy/config'
         config.mkdir(parents=True)
-        (config / 'chaimir.env').write_text('SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=harbor.kubeconfig\n', encoding='ascii')
-        (config / 'supply-chain.secret.env').touch()
+        harbor_kubeconfig = 'SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=harbor.kubeconfig\n'
+        (config / 'chaimir.env').write_text(harbor_kubeconfig +
+                                          'SUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://registry.example.test\n', encoding='ascii')
+        (config / 'supply-chain.secret.env').write_text('HARBOR_ADMIN_PASSWORD=admin fixture\n'
+                                                       'HARBOR_DATABASE_PASSWORD=db fixture\n', encoding='ascii')
         stage = fixture / '.tmp/harbor-bootstrap/chart'
         stage.mkdir(parents=True)
         (stage / 'harbor.tgz').write_bytes(b'staged archive')
         args = [os.environ['METADATA_TEST_BASH'], '-c', prelude + '\n' + os.environ['HARBOR_INSTALL_RECIPE']]
         def launch(run):
-            return subprocess.Popen(args, cwd=config.parent, env=os.environ | {'FIXTURE_RUN': run},
+            return subprocess.Popen(args, cwd=config.parent, env=os.environ | {
+                'FIXTURE_RUN': run,
+                'SUPPLY_CHAIN_KUBECONFIG_HOST_PATH': 'runtime.kubeconfig',
+                'SUPPLY_CHAIN_HARBOR_EXTERNAL_URL': 'https://ambient.example.test',
+            },
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         runs = [launch(run) for run in ('first', 'second', 'fail')]
         results = [process.communicate(timeout=15) for process in runs]
@@ -310,9 +328,13 @@ docker() {
             names.append(name)
         assert len(set(names)) == 2
         assert runs[2].returncode != 0 and b'helm=' not in results[2][0], results[2]
+        (config / 'chaimir.env').write_text(harbor_kubeconfig, encoding='ascii')
+        missing_url = launch('missing-url')
+        out, err = missing_url.communicate(timeout=15)
+        assert missing_url.returncode != 0 and not out and b'SUPPLY_CHAIN_HARBOR_EXTERNAL_URL is required' in err, (out, err)
         assert sorted(path.name for path in stage.parent.iterdir()) == ['chart']
         assert (stage / 'harbor.tgz').read_bytes() == b'staged archive'
-    print('PASS Harbor Helm receives only this invocation workspace, which is removed on both success and failure')
+    print('PASS Harbor Helm receives only this invocation workspace and install inputs; missing URL stops before bootstrap')
 
 check_harbor_install_workspace()
 

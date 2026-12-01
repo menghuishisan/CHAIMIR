@@ -205,6 +205,7 @@ registry-pull-secret-sync: context-check harbor-projects-ensure ## 同步唯一 
 	kubectl -n cosign-system rollout status deployment/policy-controller-webhook --timeout=180s
 
 # ---- ingress-nginx ----
+# The pinned Chart and controller image must stay in the same controller version family.
 .PHONY: ingress-up
 ingress-up: ## 安装 ingress-nginx 并打 namespace 标签(供 NetworkPolicy 识别)
 	@auth_dir="$$(sed -n 's/^SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=//p' "$(SUPPLY_CHAIN_CONFIG)")"; \
@@ -223,13 +224,12 @@ ingress-up: ## 安装 ingress-nginx 并打 namespace 标签(供 NetworkPolicy �
 	$(SUPPLY_CHAIN_COMPOSE) run --rm \
 		-e INGRESS_NGINX_DIGEST=$(INGRESS_NGINX_DIGEST) \
 		-e INGRESS_WEBHOOK_CERTGEN_DIGEST=$(INGRESS_WEBHOOK_CERTGEN_DIGEST) --entrypoint sh helm -lc 'set -eu; \
-		helm repo add ingress-nginx "$$SUPPLY_CHAIN_INGRESS_NGINX_CHART_REPOSITORY" --force-update; \
+		helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update; \
 		helm repo update; \
-		helm upgrade --install "$$SUPPLY_CHAIN_INGRESS_NGINX_RELEASE_NAME" ingress-nginx/ingress-nginx \
-			--version "$$SUPPLY_CHAIN_INGRESS_NGINX_CHART_VERSION" \
-			--namespace "$$SUPPLY_CHAIN_INGRESS_NGINX_NAMESPACE" --create-namespace \
+		helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx --version 4.15.1 \
+			--namespace ingress-nginx --create-namespace \
 			--server-side=false \
-			-f "/workspace/$$SUPPLY_CHAIN_INGRESS_NGINX_VALUES_PATH" \
+			-f /workspace/deploy/charts/ingress-nginx/values.yaml \
 			--set-string controller.image.tag=v1.15.1 \
 			--set-string controller.image.digest="$$INGRESS_NGINX_DIGEST" \
 			--set-string controller.admissionWebhooks.patch.image.registry=registry.chaimir.io \
@@ -419,11 +419,12 @@ supply-chain-tools-check: supply-chain-image-input-check ## 通过 Docker 容器
 harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经容器化 Helm 安装固定 Harbor chart
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ensure-harbor-database-password.ps1 -SecretPath "$(SUPPLY_CHAIN_SECRET_FILE)"
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cilium-cluster.ps1 -Action HarborTls
-	@test -n "$$(sed -n 's/^SUPPLY_CHAIN_KUBECONFIG_HOST_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" || { echo "请先在 $(SUPPLY_CHAIN_CONFIG) 填写 SUPPLY_CHAIN_KUBECONFIG_HOST_PATH"; exit 1; }
 	@test -n "$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" || { echo "请先在 $(SUPPLY_CHAIN_CONFIG) 填写 SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH"; exit 1; }
 	@test -n "$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_ADMIN_PASSWORD"; exit 1; }
 	@test -n "$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_DATABASE_PASSWORD"; exit 1; }
 	@set -eu; \
+		external_url=$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_EXTERNAL_URL=//p' "$(SUPPLY_CHAIN_CONFIG)"); \
+		: "$${external_url:?SUPPLY_CHAIN_HARBOR_EXTERNAL_URL is required}"; \
 		repo=$$(cd .. && pwd -P); \
 		base="$$repo/.tmp/harbor-bootstrap"; mkdir -p -- "$$base"; \
 		test "$$(cd "$$base" && pwd -P)" = "$$base"; \
@@ -432,15 +433,17 @@ harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经�
 		trap 'rm -rf -- "$$work"' EXIT; \
 		powershell -NoProfile -ExecutionPolicy Bypass -File scripts/initialize-harbor-bootstrap.ps1 -RepoRoot "$$repo" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -OutputDirectory "$$work"; \
 		SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" \
-	SUPPLY_CHAIN_HARBOR_RELEASE_NAME="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_RELEASE_NAME=//p' $(SUPPLY_CHAIN_CONFIG))" \
-	SUPPLY_CHAIN_HARBOR_NAMESPACE="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_NAMESPACE=//p' $(SUPPLY_CHAIN_CONFIG))" \
-	SUPPLY_CHAIN_HARBOR_VALUES_PATH="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_VALUES_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" \
-	SUPPLY_CHAIN_HARBOR_EXTERNAL_URL="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_EXTERNAL_URL=//p' $(SUPPLY_CHAIN_CONFIG))" \
-	HARBOR_ADMIN_PASSWORD="$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
-	HARBOR_DATABASE_PASSWORD="$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
+		SUPPLY_CHAIN_HARBOR_EXTERNAL_URL="$$external_url" \
+		HARBOR_ADMIN_PASSWORD="$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
+		HARBOR_DATABASE_PASSWORD="$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
 		HARBOR_BOOTSTRAP_RUN="$${work##*/}" \
 		$(SUPPLY_CHAIN_COMPOSE) run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD --env HARBOR_BOOTSTRAP_RUN \
-			--entrypoint sh helm -lc 'set -eu; work="/workspace/.tmp/harbor-bootstrap/$$HARBOR_BOOTSTRAP_RUN"; helm upgrade --install --server-side=true --force-conflicts "$$SUPPLY_CHAIN_HARBOR_RELEASE_NAME" "$$work/harbor" --namespace "$$SUPPLY_CHAIN_HARBOR_NAMESPACE" --create-namespace -f "/workspace/$$SUPPLY_CHAIN_HARBOR_VALUES_PATH" -f "$$work/bootstrap-images.values.yaml" --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" --set-string harborAdminPassword="$$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$$HARBOR_DATABASE_PASSWORD"'
+			--env SUPPLY_CHAIN_HARBOR_EXTERNAL_URL --entrypoint sh helm -lc 'set -eu; \
+			work="/workspace/.tmp/harbor-bootstrap/$$HARBOR_BOOTSTRAP_RUN"; \
+			helm upgrade --install --server-side=true --force-conflicts harbor "$$work/harbor" \
+				--namespace harbor --create-namespace -f /workspace/deploy/charts/harbor/values.yaml \
+				-f "$$work/bootstrap-images.values.yaml" --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" \
+				--set-string harborAdminPassword="$$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$$HARBOR_DATABASE_PASSWORD"'
 
 .PHONY: harbor-projects-ensure
 harbor-projects-ensure: supply-chain-secret-check ## 按镜像分类创建 Harbor project 和供应链 robot
