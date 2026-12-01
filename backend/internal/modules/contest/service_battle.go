@@ -360,7 +360,7 @@ func (s *Service) authorizedBattleReplay(ctx context.Context, organizerTenantID,
 func (s *Service) RunMatchmakerOnce(ctx context.Context) error {
 	failures := s.reconcileBattleMatches(ctx)
 	if failures != nil {
-		logging.ErrorContext(ctx, "battle match terminal reconciliation failed", apperr.AsAppError(failures).LogString())
+		logging.ErrorContext(ctx, "battle match terminal reconciliation failed", apperr.AsAppError(failures))
 	}
 	maxAttempts, ok := intx.Int32(s.cfg.MatchmakerMaxAttempts)
 	if !ok || maxAttempts <= 0 {
@@ -388,13 +388,13 @@ func (s *Service) RunMatchmakerOnce(ctx context.Context) error {
 	for _, match := range exhausted {
 		if err := s.finalizeBattleMatch(ctx, match); err != nil {
 			wrapped := apperr.ErrContestSandboxUnavailable.WithCause(err)
-			logging.ErrorContext(ctx, "battle match exhausted resource cleanup failed", wrapped.LogString(), slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID))
+			logging.ErrorContext(ctx, "battle match exhausted resource cleanup failed", wrapped, slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID))
 			failures = errors.Join(failures, wrapped)
 		}
 	}
 	for _, match := range matches {
 		if err := s.executeBattleMatch(ctx, match); err != nil {
-			logging.ErrorContext(ctx, "battle match start failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID))
+			logging.ErrorContext(ctx, "battle match start failed", apperr.AsAppError(err), slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID))
 			failures = errors.Join(failures, err)
 		}
 	}
@@ -421,7 +421,7 @@ func (s *Service) reconcileBattleMatches(ctx context.Context) error {
 		for _, match := range matches {
 			afterID = match.ID
 			if err := s.reconcileBattleMatch(ctx, match); err != nil {
-				logging.ErrorContext(ctx, "battle match terminal reconciliation item failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID), slog.String("judge_task_ref", match.JudgeTaskRef))
+				logging.ErrorContext(ctx, "battle match terminal reconciliation item failed", apperr.AsAppError(err), slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID), slog.String("judge_task_ref", match.JudgeTaskRef))
 				failures = errors.Join(failures, err)
 			}
 		}
@@ -476,7 +476,7 @@ func (s *Service) executeBattleMatch(ctx context.Context, match BattleMatch) err
 		return nil
 	}
 	if lost {
-		logging.ErrorContext(ctx, "battle match start lease renewal failed", err.Error(), slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID))
+		logging.ErrorContext(ctx, "battle match start lease renewal failed", err, slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID))
 		return nil
 	}
 	return err
@@ -744,7 +744,7 @@ func (s *Service) HandleBattleJudgeFailed(ctx context.Context, event contracts.J
 	}); err != nil {
 		return err
 	}
-	logging.ErrorContext(ctx, "battle match judge failed", event.Reason, slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID), slog.Int64("judge_task_id", event.TaskID))
+	logging.ErrorContext(ctx, "battle match judge failed", errors.New(event.Reason), slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID), slog.Int64("judge_task_id", event.TaskID))
 	return s.finalizeBattleMatch(ctx, match)
 }
 

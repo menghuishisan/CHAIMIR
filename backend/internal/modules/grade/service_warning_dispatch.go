@@ -71,7 +71,7 @@ func (s *Service) publishWarningNotification(ctx context.Context, item WarningNo
 		})
 	}
 	markErr := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		count, markErr := tx.MarkGradeWarningNotificationFailed(ctx, item.TenantID, item.ID, item.LeaseToken, textx.TruncateRunes(logging.SanitizeError(apperr.ErrGradeEventPublishFailed.WithCause(err).LogString()), 255), timex.Now().Add(time.Duration(s.cfg.LockOutboxStaleMs)*time.Millisecond))
+		count, markErr := tx.MarkGradeWarningNotificationFailed(ctx, item.TenantID, item.ID, item.LeaseToken, textx.TruncateRunes(logging.ErrorText(apperr.ErrGradeEventPublishFailed.WithCause(err)), 255), timex.Now().Add(time.Duration(s.cfg.LockOutboxStaleMs)*time.Millisecond))
 		if markErr != nil {
 			return markErr
 		}

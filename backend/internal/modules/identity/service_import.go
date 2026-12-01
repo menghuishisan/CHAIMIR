@@ -266,7 +266,7 @@ func (s *Service) CommitAccountImport(ctx context.Context, req ImportCommitReque
 				if idx := row.Line - 2; idx >= 0 && idx < len(rows) {
 					rows[idx].Error = "账号写入失败,请检查是否与现有账号冲突"
 				}
-				logging.ErrorContext(ctx, "账号导入行写入失败", rowErr.Error(), slog.Int64("tenant_id", id.TenantID), slog.Int("line", row.Line))
+				logging.ErrorContext(ctx, "账号导入行写入失败", rowErr, slog.Int64("tenant_id", id.TenantID), slog.Int("line", row.Line))
 				continue
 			}
 			if activation != nil {

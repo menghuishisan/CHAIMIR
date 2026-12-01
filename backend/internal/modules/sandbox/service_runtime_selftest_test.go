@@ -1,10 +1,12 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -383,13 +385,29 @@ func TestRuntimeSelftestHTTPResultRequiresWritebackAndPublish(t *testing.T) {
 			store := &selftestPlanStore{runtime: base.runtime, image: base.image}
 			bus := &sandboxCreationBus{}
 			audit := sandboxCreationAudit{}
+			var logs bytes.Buffer
 			switch scenario {
 			case "writeback-failure":
 				store.finishErr = errors.New("superseded attempt")
 			case "audit-failure":
 				audit.err = errors.New("audit unavailable")
 			case "publish-failure":
-				bus.err = errors.New("publish unavailable")
+				bus.err = fmt.Errorf("publish unavailable: %w", errors.Join(
+					errors.New("token=fixture-credential"),
+					errors.New(`retry: authorization='Bearer fixture quoted'`),
+					errors.New("driver: postgres://user:fixture-token=hidden@localhost/db; password:\nfixture-next-line"),
+					errors.New(`{"url":"https://example.test:443","password":"fixture-alpha@fixture-suffix"}`),
+					errors.New(`{"password":"http://u:fixture-part","note":"X@host"}`),
+					errors.New(`password='fixture-first'fixture-sibling'fixture spaced'`),
+					errors.New(`dsn: postgres://user:fixture,punctuation;and'quote@localhost/db`),
+					errors.New(`dsn: 'postgres://u,name:fixture-valid',token=fixture-embedded@localhost/db'`),
+					errors.New(`url='https://example.test:443','token'='fixture-shell@fixture-neighbor/fixture-shell-path'`),
+					errors.New(`url=https://example.test:443,token=fixture-bare@fixture-bare-tail/fixture-bare-path`),
+					errors.New("stderr\x00 bytes=\xff"),
+				))
+				previous := slog.Default()
+				slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+				t.Cleanup(func() { slog.SetDefault(previous) })
 			}
 			svc.store, svc.bus, svc.audit = store, bus, audit
 			svc.cfg = runtimeSelftestConfig(base.image.ImageURL)
@@ -400,8 +418,9 @@ func TestRuntimeSelftestHTTPResultRequiresWritebackAndPublish(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			router.ServeHTTP(recorder, request.WithContext(ctx))
 			var envelope struct {
-				Code string                   `json:"code"`
-				Data *RuntimeSelftestResponse `json:"data"`
+				Code    string                   `json:"code"`
+				Message string                   `json:"message"`
+				Data    *RuntimeSelftestResponse `json:"data"`
 			}
 			if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
 				t.Fatal(err)
@@ -410,8 +429,42 @@ func TestRuntimeSelftestHTTPResultRequiresWritebackAndPublish(t *testing.T) {
 				wantPublications := 0
 				if scenario == "publish-failure" {
 					wantPublications = 1
+					var diagnostic string
+					for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte{'\n'}) {
+						var record struct {
+							Message string `json:"msg"`
+							Error   string `json:"error"`
+						}
+						if err := json.Unmarshal(line, &record); err != nil {
+							t.Fatal(err)
+						}
+						if record.Message == "request failed" {
+							diagnostic = record.Error
+						}
+					}
+					for _, want := range []string{
+						"publish unavailable: token=***", "retry: authorization='***'", "driver: postgres://user:***@localhost/db; password:\n***",
+						`{"url":"https://example.test:443","password":"***"}`, `{"password":"***","note":"X@host"}`, "password=***",
+						`dsn: postgres://user:***@localhost/db`, `dsn: 'postgres://u,name:***`, `url='https://example.test:***`, `url=https://example.test:***`,
+						`stderr\x00 bytes=` + "\uFFFD",
+					} {
+						if !strings.Contains(diagnostic, want) {
+							t.Errorf("operator log lost redacted cause %q: %s", want, diagnostic)
+						}
+					}
+					if strings.ContainsRune(diagnostic, 0) {
+						t.Error("operator diagnostic contains a NUL byte")
+					}
+					for _, secret := range []string{
+						"fixture-credential", "fixture quoted", "fixture-token=hidden", "fixture-next-line", "fixture-alpha", "fixture-suffix", "fixture-part",
+						"fixture-first", "fixture-sibling", "fixture spaced", "fixture,punctuation", "and'quote", "fixture-shell", "fixture-neighbor", "fixture-bare", "fixture-valid", "fixture-embedded",
+					} {
+						if strings.Contains(logs.String(), secret) || strings.Contains(recorder.Body.String(), secret) {
+							t.Error("publish credential escaped redaction")
+						}
+					}
 				}
-				if envelope.Code != apperr.ErrSandboxSelftestFailed.UserCode() || envelope.Data != nil || len(bus.subjects) != wantPublications {
+				if envelope.Code != apperr.ErrSandboxSelftestFailed.UserCode() || envelope.Message != apperr.ErrSandboxSelftestFailed.UserMessage() || envelope.Data != nil || len(bus.subjects) != wantPublications {
 					t.Fatalf("incomplete operation exposed a terminal result: HTTP %d payload=%s emitted=%v", recorder.Code, recorder.Body, bus.subjects)
 				}
 				return

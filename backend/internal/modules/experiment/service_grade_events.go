@@ -17,6 +17,7 @@ import (
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
+	"chaimir/pkg/textx"
 )
 
 // experimentMaximumScore 由真实检查点和应交报告计算满分；协作实例按实际成员报告数量汇总。
@@ -122,7 +123,7 @@ func (s *Service) publishExperimentEvent(ctx context.Context, item ExperimentEve
 	}
 	if publishErr != nil {
 		markErr := s.store.PrivilegedTx(eventCtx, func(ctx context.Context, tx TxStore) error {
-			_, err := tx.MarkExperimentEventOutboxFailed(ctx, item.TenantID, item.ID, logging.SanitizeError(publishErr.Error()), item.LeaseToken)
+			_, err := tx.MarkExperimentEventOutboxFailed(ctx, item.TenantID, item.ID, textx.TruncateRunes(logging.ErrorText(publishErr), 255), item.LeaseToken)
 			return err
 		})
 		return apperr.ErrExperimentEventFailed.WithCause(errors.Join(publishErr, markErr))
@@ -136,6 +137,6 @@ func (s *Service) publishExperimentEvent(ctx context.Context, item ExperimentEve
 // drainExperimentEventOutboxBestEffort 在请求提交后尽快投递，失败保留给同一后台worker重试。
 func (s *Service) drainExperimentEventOutboxBestEffort(ctx context.Context) {
 	if err := s.RunExperimentEventOutboxOnce(ctx); err != nil {
-		logging.ErrorContext(ctx, "experiment event outbox drain failed", apperr.AsAppError(err).LogString())
+		logging.ErrorContext(ctx, "experiment event outbox drain failed", apperr.AsAppError(err))
 	}
 }

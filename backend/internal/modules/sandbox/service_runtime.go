@@ -406,7 +406,7 @@ func (s *Service) RunRuntimeSelftest(ctx context.Context, runtimeID int64) (Runt
 		if err != nil {
 			status, runtimeStatus = RuntimeSelftestFailed, RuntimeStatusOnboarding
 			detail.Result, detail.Stage, detail.TraceID = "failed", failureStage, logging.TraceFromContext(ctx)
-			logging.ErrorContext(ctx, "sandbox runtime selftest failed", apperr.ErrSandboxSelftestFailed.WithCause(err).LogString(), slog.Int64("tenant_id", 0))
+			logging.ErrorContext(ctx, "sandbox runtime selftest failed", apperr.ErrSandboxSelftestFailed.WithCause(err), slog.Int64("tenant_id", 0))
 		}
 		rawDetail, encodeErr := jsonBytes(detail)
 		if encodeErr != nil {
@@ -757,7 +757,7 @@ func (s *Service) prepullRuntimeImage(ctx context.Context, runtimeID, imageID in
 	status := ImagePrepullSucceeded
 	if err != nil {
 		status = ImagePrepullFailed
-		logging.ErrorContext(operationCtx, "sandbox image prepull failed", logging.SanitizeError(err.Error()), slog.Int64("tenant_id", 0), slog.Int64("runtime_id", runtimeID), slog.Int64("image_id", imageID), slog.String("daemonset", result.DaemonSet), slog.String("attempt_id", attemptID))
+		logging.ErrorContext(operationCtx, "sandbox image prepull failed", err, slog.Int64("tenant_id", 0), slog.Int64("runtime_id", runtimeID), slog.Int64("image_id", imageID), slog.String("daemonset", result.DaemonSet), slog.String("attempt_id", attemptID))
 	}
 	// 执行超时也必须能回写失败；持久化仍受该尝试的原始总截止时间约束。
 	persistCtx, persistCancel := context.WithDeadline(context.WithoutCancel(ctx), attempt.StartedAt.Add(timeDurationSeconds(s.cfg.PrepullTimeoutSeconds)+timeDurationSeconds(s.cfg.ReadyTimeoutSeconds)))
@@ -775,7 +775,7 @@ func (s *Service) prepullRuntimeImage(ctx context.Context, runtimeID, imageID in
 		if _, admissionErr := s.loadSnapshotPlan(ctx, tx, snapshot, false); admissionErr != nil {
 			err = errors.Join(err, admissionErr)
 			status = ImagePrepullFailed
-			logging.ErrorContext(ctx, "sandbox composition admission revoked during prepull", apperr.ErrSandboxImagePrepullFailed.WithCause(admissionErr).LogString(), slog.Int64("runtime_id", runtimeID), slog.Int64("image_id", imageID), slog.String("composition_digest", compositionDigest))
+			logging.ErrorContext(ctx, "sandbox composition admission revoked during prepull", apperr.ErrSandboxImagePrepullFailed.WithCause(admissionErr), slog.Int64("runtime_id", runtimeID), slog.Int64("image_id", imageID), slog.String("composition_digest", compositionDigest))
 		}
 		stage := "succeeded"
 		if err != nil {

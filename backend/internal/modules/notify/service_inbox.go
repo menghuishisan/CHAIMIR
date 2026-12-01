@@ -69,7 +69,7 @@ func (s *Service) MarkRead(ctx context.Context, notificationID int64) (Notificat
 		return NotificationDTO{}, apperr.ErrNotifyInboxNotFound.WithCause(err)
 	}
 	if err := s.publishUnreadHint(ctx, id.TenantID, id.AccountID); err != nil {
-		logging.ErrorContext(ctx, "发布通知刷新提示失败", err.Error(), slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
+		logging.ErrorContext(ctx, "发布通知刷新提示失败", err, slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
 	}
 	return out, nil
 }
@@ -86,7 +86,7 @@ func (s *Service) MarkAllRead(ctx context.Context) error {
 		return apperr.ErrNotifyInboxQueryInvalid.WithCause(err)
 	}
 	if err := s.publishUnreadHint(ctx, id.TenantID, id.AccountID); err != nil {
-		logging.ErrorContext(ctx, "发布通知刷新提示失败", err.Error(), slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
+		logging.ErrorContext(ctx, "发布通知刷新提示失败", err, slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
 	}
 	return nil
 }
@@ -107,7 +107,7 @@ func (s *Service) DeleteNotification(ctx context.Context, notificationID int64) 
 		return NotificationDTO{}, apperr.ErrNotifyInboxNotFound.WithCause(err)
 	}
 	if err := s.publishUnreadHint(ctx, id.TenantID, id.AccountID); err != nil {
-		logging.ErrorContext(ctx, "发布通知刷新提示失败", err.Error(), slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
+		logging.ErrorContext(ctx, "发布通知刷新提示失败", err, slog.Int64("tenant_id", id.TenantID), slog.Int64("account_id", id.AccountID))
 	}
 	return out, nil
 }

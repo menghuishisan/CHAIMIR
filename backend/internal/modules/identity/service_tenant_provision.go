@@ -69,13 +69,13 @@ func (s *Service) RunTenantProvisionOutboxOnce(ctx context.Context) error {
 			break
 		}
 		if item.Status == tenantProvisionOutboxExhausted {
-			logging.ErrorContext(logging.WithTrace(ctx, item.TraceID), "tenant provision outbox exhausted", item.LastError,
+			logging.ErrorContext(logging.WithTrace(ctx, item.TraceID), "tenant provision outbox exhausted", errors.New(item.LastError),
 				slog.Int64("tenant_id", item.TenantID), slog.Int64("outbox_id", item.ID))
 			continue
 		}
 		if err := s.publishTenantProvisionOutbox(ctx, item, maxAttempts, lease); err != nil {
 			failures = append(failures, err)
-			logging.ErrorContext(ctx, "tenant provision outbox publish failed", err.Error(), slog.Int64("tenant_id", item.TenantID), slog.Int64("outbox_id", item.ID))
+			logging.ErrorContext(ctx, "tenant provision outbox publish failed", err, slog.Int64("tenant_id", item.TenantID), slog.Int64("outbox_id", item.ID))
 		}
 	}
 	return errors.Join(failures...)
@@ -101,7 +101,7 @@ func (s *Service) publishTenantProvisionOutbox(ctx context.Context, item TenantP
 
 // recordTenantProvisionFailure 持久化发布失败原因，记录失败本身也必须可定位。
 func (s *Service) recordTenantProvisionFailure(ctx context.Context, item TenantProvisionOutbox, cause error, maxAttempts int32, retryDelay time.Duration) error {
-	detail := textx.TruncateRunes(logging.SanitizeError(cause.Error()), tenantProvisionFailureDetailLimit)
+	detail := textx.TruncateRunes(logging.ErrorText(cause), tenantProvisionFailureDetailLimit)
 	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
 		return tx.MarkTenantProvisionOutboxFailed(ctx, item.ID, detail, item.LeaseToken, maxAttempts, retryDelay)
 	}); err != nil {
@@ -113,6 +113,6 @@ func (s *Service) recordTenantProvisionFailure(ctx context.Context, item TenantP
 // drainTenantProvisionOutboxBestEffort 在租户事务提交后立即尝试发布，失败由后台任务继续重试。
 func (s *Service) drainTenantProvisionOutboxBestEffort(ctx context.Context) {
 	if err := s.RunTenantProvisionOutboxOnce(ctx); err != nil {
-		logging.ErrorContext(ctx, "tenant provision outbox immediate drain failed", err.Error())
+		logging.ErrorContext(ctx, "tenant provision outbox immediate drain failed", err)
 	}
 }

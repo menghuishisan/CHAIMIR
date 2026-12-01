@@ -238,7 +238,7 @@ func (s *Service) ManualScore(ctx context.Context, tenantID, taskID, scorerID in
 	}
 	s.publishProgress(ctx, tenantID, taskID, JudgeTaskStatusDone, ProgressStageDone, "判题任务已完成")
 	if err := s.publishPendingOutbox(ctx); err != nil {
-		logging.ErrorContext(ctx, "judge manual score outbox drain failed", apperr.AsAppError(err).LogString())
+		logging.ErrorContext(ctx, "judge manual score outbox drain failed", apperr.AsAppError(err))
 	}
 	return judgeTaskDTOFromModel(info), nil
 }

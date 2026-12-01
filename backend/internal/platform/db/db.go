@@ -276,7 +276,7 @@ func runTx(ctx context.Context, pool *pgxpool.Pool, fn TxFunc) error {
 	// 回调可能被上层恢复或退出 goroutine，仍须归还连接；保留原有 panic。
 	defer func() {
 		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
-			logging.ErrorContext(ctx, "transaction exit rollback failed", err.Error())
+			logging.ErrorContext(ctx, "transaction exit rollback failed", err)
 		}
 	}()
 

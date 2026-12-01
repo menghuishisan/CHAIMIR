@@ -104,7 +104,7 @@ func (p *SandboxRBACProvisioner) processNext(ctx context.Context, queue workqueu
 		return true
 	}
 	if err != nil {
-		slog.Error("sandbox RBAC namespace reconcile failed", slog.String("namespace", item), slog.String("error", logging.SanitizeError(err.Error())))
+		logging.ErrorContext(ctx, "sandbox RBAC namespace reconcile failed", err, slog.String("namespace", item))
 		queue.AddRateLimited(item)
 		return true
 	}
@@ -113,7 +113,7 @@ func (p *SandboxRBACProvisioner) processNext(ctx context.Context, queue workqueu
 		return true
 	}
 	if err := p.reconcileNamespace(ctx, ns.Name); err != nil {
-		slog.Error("sandbox RBAC namespace reconcile failed", slog.String("namespace", item), slog.String("error", logging.SanitizeError(err.Error())))
+		logging.ErrorContext(ctx, "sandbox RBAC namespace reconcile failed", err, slog.String("namespace", item))
 		queue.AddRateLimited(item)
 		return true
 	}

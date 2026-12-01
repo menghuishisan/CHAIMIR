@@ -153,7 +153,7 @@ func (s *Service) cleanupAttachments(ctx context.Context, refs []storage.ObjectR
 	var failures []error
 	for _, ref := range refs {
 		if err := s.storage.Delete(ctx, ref.Bucket, ref.Key); err != nil {
-			logging.ErrorContext(ctx, "清理题库附件失败", err.Error(), slog.String("bucket", ref.Bucket), slog.String("key", ref.Key))
+			logging.ErrorContext(ctx, "清理题库附件失败", err, slog.String("bucket", ref.Bucket), slog.String("key", ref.Key))
 			failures = append(failures, err)
 		}
 	}

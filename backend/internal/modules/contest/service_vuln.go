@@ -508,7 +508,7 @@ func (s *Service) fetchVulnCases(ctx context.Context, source VulnSource) ([]Vuln
 func (s *Service) runVulnPrevalidation(ctx context.Context, tenantID, accountID int64, problem VulnProblem, snapshot contracts.SandboxCompositionSnapshot) (int16, map[string]any) {
 	detail := map[string]any{"positive": map[string]any{}, "negative": map[string]any{}}
 	if err := s.sandbox.PrepareCompositions(ctx, []string{snapshot.Digest}); err != nil {
-		logging.ErrorContext(ctx, "vulnerability prevalidation composition preparation failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", tenantID), slog.Int64("problem_id", problem.ID))
+		logging.ErrorContext(ctx, "vulnerability prevalidation composition preparation failed", apperr.AsAppError(err), slog.Int64("tenant_id", tenantID), slog.Int64("problem_id", problem.ID))
 		detail["error"] = safeDetailError(err)
 		detail["trace_id"] = logging.TraceFromContext(ctx)
 		return VulnPrevalidateFailed, detail
@@ -516,7 +516,7 @@ func (s *Service) runVulnPrevalidation(ctx context.Context, tenantID, accountID 
 	positive, err := s.runVulnValidationCase(ctx, tenantID, accountID, problem, snapshot, "positive", true)
 	detail["positive"] = positive
 	if err != nil {
-		logging.ErrorContext(ctx, "vulnerability prevalidation failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", tenantID), slog.Int64("problem_id", problem.ID), slog.String("phase", "positive"))
+		logging.ErrorContext(ctx, "vulnerability prevalidation failed", apperr.AsAppError(err), slog.Int64("tenant_id", tenantID), slog.Int64("problem_id", problem.ID), slog.String("phase", "positive"))
 		detail["error"] = safeDetailError(err)
 		detail["trace_id"] = logging.TraceFromContext(ctx)
 		return VulnPrevalidateFailed, detail
@@ -524,7 +524,7 @@ func (s *Service) runVulnPrevalidation(ctx context.Context, tenantID, accountID 
 	negative, err := s.runVulnValidationCase(ctx, tenantID, accountID, problem, snapshot, "negative", false)
 	detail["negative"] = negative
 	if err != nil {
-		logging.ErrorContext(ctx, "vulnerability prevalidation failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", tenantID), slog.Int64("problem_id", problem.ID), slog.String("phase", "negative"))
+		logging.ErrorContext(ctx, "vulnerability prevalidation failed", apperr.AsAppError(err), slog.Int64("tenant_id", tenantID), slog.Int64("problem_id", problem.ID), slog.String("phase", "negative"))
 		detail["error"] = safeDetailError(err)
 		detail["trace_id"] = logging.TraceFromContext(ctx)
 		return VulnPrevalidateFailed, detail

@@ -163,7 +163,7 @@ func (s *Service) CreateCourse(ctx context.Context, req CourseRequest) (CourseDT
 	if err := storage.CompensateUpload(ctx, s.cleanupTimeout, nil, false, func(ctx context.Context) error {
 		return s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, 0, req.CoverRef)
 	}); err != nil {
-		logging.ErrorContext(ctx, "清理课程封面暂存对象失败", err.Error())
+		logging.ErrorContext(ctx, "清理课程封面暂存对象失败", err)
 	}
 	return out, nil
 }
@@ -240,7 +240,7 @@ func (s *Service) UpdateCourse(ctx context.Context, courseID int64, req CourseRe
 			stageErr := s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, 0, req.CoverRef)
 			return errors.Join(oldErr, stageErr)
 		}); err != nil {
-			logging.ErrorContext(ctx, "清理已替换课程封面及暂存对象失败", err.Error())
+			logging.ErrorContext(ctx, "清理已替换课程封面及暂存对象失败", err)
 		}
 	}
 	return out, nil

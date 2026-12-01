@@ -880,7 +880,7 @@ func (a contestAPI) contestSandboxToolProxy(c *gin.Context) {
 	proxy.ServeHTTP(c.Writer, c.Request)
 	if err := a.svc.ObserveContestSandboxToolAccess(c.Request.Context(), access); err != nil {
 		// 代理响应已经结束,观察失败只进日志,不再向响应追加错误信封。
-		logging.ErrorContext(c.Request.Context(), "contest sandbox tool access observation failed", apperr.AsAppError(err).LogString(),
+		logging.ErrorContext(c.Request.Context(), "contest sandbox tool access observation failed", apperr.AsAppError(err),
 			slog.Int64("tenant_id", access.TenantID), slog.Int64("sandbox_id", sandboxID), slog.String("tool_code", c.Param("tool_code")))
 	}
 }

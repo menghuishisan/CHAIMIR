@@ -50,7 +50,7 @@ func (s *Service) CreateAnnouncement(ctx context.Context, req AnnouncementReques
 	if tenantID > 0 {
 		payload := map[string]any{"type": "announcement", "announcement_id": out.ID.String(), "scope": out.Scope}
 		if err := s.publishPush(ctx, tenantID, tenantAlertTopic(tenantID), payload); err != nil {
-			logging.ErrorContext(ctx, "公告实时提醒发布失败", err.Error(), slog.Int64("tenant_id", tenantID), slog.Int64("announcement_id", out.ID.Int64()))
+			logging.ErrorContext(ctx, "公告实时提醒发布失败", err, slog.Int64("tenant_id", tenantID), slog.Int64("announcement_id", out.ID.Int64()))
 		}
 	}
 	return out, nil

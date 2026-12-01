@@ -58,7 +58,7 @@ func (b *natsBus) handleMessage(ctx context.Context, subject, queue string, msg 
 	invalidMetadata := eventErr != nil
 	meta, err := msg.Metadata()
 	if err != nil {
-		logging.ErrorContext(eventCtx, "读取持久事件投递信息失败", err.Error(), slog.String("subject", subject), slog.String("queue", queue))
+		logging.ErrorContext(eventCtx, "读取持久事件投递信息失败", err, slog.String("subject", subject), slog.String("queue", queue))
 		b.retryDelivery(eventCtx, subject, queue, msg)
 		return
 	}
@@ -81,14 +81,14 @@ func (b *natsBus) handleMessage(ctx context.Context, subject, queue string, msg 
 		return
 	}
 	if eventErr != nil {
-		logging.ErrorContext(eventCtx, "持久事件处理失败", eventErr.Error(), slog.String("subject", subject),
+		logging.ErrorContext(eventCtx, "持久事件处理失败", eventErr, slog.String("subject", subject),
 			slog.String("queue", queue), slog.Uint64("attempt_count", meta.NumDelivered), slog.Uint64("stream_sequence", meta.Sequence.Stream))
 		if !invalidMetadata && meta.NumDelivered < uint64(b.cfg.retryMax) {
 			b.retryDelivery(eventCtx, subject, queue, msg)
 			return
 		}
 		if err := b.publishDeadLetter(eventCtx, subject, queue, msg.Data(), meta, eventErr); err != nil {
-			logging.ErrorContext(eventCtx, "持久死信写入失败,保留原事件", err.Error(), slog.String("subject", subject), slog.String("queue", queue))
+			logging.ErrorContext(eventCtx, "持久死信写入失败,保留原事件", err, slog.String("subject", subject), slog.String("queue", queue))
 			b.retryDelivery(eventCtx, subject, queue, msg)
 			return
 		}
@@ -97,14 +97,14 @@ func (b *natsBus) handleMessage(ctx context.Context, subject, queue string, msg 
 	ackCtx, cancel := b.requestContext(eventCtx)
 	defer cancel()
 	if err := msg.DoubleAck(ackCtx); err != nil {
-		logging.ErrorContext(eventCtx, "持久事件消费确认失败", err.Error(), slog.String("subject", subject), slog.String("queue", queue))
+		logging.ErrorContext(eventCtx, "持久事件消费确认失败", err, slog.String("subject", subject), slog.String("queue", queue))
 	}
 }
 
 // retryDelivery 将失败消息交回broker延迟重投,不在内存中循环重试。
 func (b *natsBus) retryDelivery(ctx context.Context, subject, queue string, msg jetstream.Msg) {
 	if err := msg.NakWithDelay(b.cfg.retryDelay); err != nil {
-		logging.ErrorContext(ctx, "持久事件重投请求失败", err.Error(), slog.String("subject", subject), slog.String("queue", queue))
+		logging.ErrorContext(ctx, "持久事件重投请求失败", err, slog.String("subject", subject), slog.String("queue", queue))
 	}
 }
 
@@ -122,7 +122,7 @@ func invokeHandler(ctx context.Context, data []byte, handler Handler) (err error
 func (b *natsBus) publishDeadLetter(ctx context.Context, subject, queue string, data []byte, meta *jetstream.MsgMetadata, lastErr error) error {
 	payload, err := json.Marshal(deadLetterMessage{
 		OriginalSubject: subject, Queue: queue, Stream: meta.Stream, Consumer: meta.Consumer, StreamSequence: meta.Sequence.Stream,
-		Payload: data, LastError: logging.SanitizeError(lastErr.Error()), AttemptCount: meta.NumDelivered,
+		Payload: data, LastError: logging.ErrorText(lastErr), AttemptCount: meta.NumDelivered,
 		OccurredAt: timex.RFC3339OrEmpty(timex.Now()),
 	})
 	if err != nil {

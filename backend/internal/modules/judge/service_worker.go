@@ -80,7 +80,7 @@ func (s *Service) RunWorkerOnce(ctx context.Context) error {
 	}
 	for _, task := range tasks {
 		if err := s.processTask(ctx, task); err != nil {
-			logging.ErrorContext(ctx, "judge task processing failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", task.TenantID), slog.Int64("task_id", task.ID))
+			logging.ErrorContext(ctx, "judge task processing failed", apperr.AsAppError(err), slog.Int64("tenant_id", task.TenantID), slog.Int64("task_id", task.ID))
 			failures = errors.Join(failures, err)
 		}
 	}
@@ -123,7 +123,7 @@ func (s *Service) executeTaskWithLease(ctx context.Context, task JudgeTask, leas
 		return err
 	})
 	if lost {
-		logging.ErrorContext(ctx, "judge task lease renewal failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", task.TenantID), slog.Int64("task_id", task.ID))
+		logging.ErrorContext(ctx, "judge task lease renewal failed", apperr.AsAppError(err), slog.Int64("tenant_id", task.TenantID), slog.Int64("task_id", task.ID))
 	}
 	return result, started, lost, err
 }
@@ -540,7 +540,7 @@ func (s *Service) completeTask(ctx context.Context, task JudgeTask, result Judge
 
 // retryOrFail 按任务快照中的重试上限回队列或写失败终态事件。
 func (s *Service) retryOrFail(ctx context.Context, task JudgeTask, cause error) error {
-	logging.ErrorContext(ctx, "judge execution failed", apperr.AsAppError(cause).LogString(), slog.Int64("tenant_id", task.TenantID), slog.Int64("task_id", task.ID), slog.String("trace_id", task.InputSnapshot.TraceID))
+	logging.ErrorContext(ctx, "judge execution failed", apperr.AsAppError(cause), slog.Int64("tenant_id", task.TenantID), slog.Int64("task_id", task.ID), slog.String("trace_id", task.InputSnapshot.TraceID))
 	reason := safeFailureReason(cause)
 	if task.RetryCount < task.MaxRetries {
 		var retry JudgeTask
@@ -621,10 +621,10 @@ func (s *Service) publishPendingOutbox(ctx context.Context) error {
 
 // recordOutboxPublishFailure 记录发布失败状态,失败标记本身也必须进入结构化日志。
 func (s *Service) recordOutboxPublishFailure(ctx context.Context, item JudgeEventOutbox, cause error) error {
-	logging.ErrorContext(ctx, "judge outbox publish failed", apperr.AsAppError(cause).LogString(), slog.Int64("tenant_id", item.TenantID), slog.Int64("task_id", item.TaskID), slog.Int64("outbox_id", item.ID), slog.String("subject", item.Subject))
+	logging.ErrorContext(ctx, "judge outbox publish failed", apperr.AsAppError(cause), slog.Int64("tenant_id", item.TenantID), slog.Int64("task_id", item.TaskID), slog.Int64("outbox_id", item.ID), slog.String("subject", item.Subject))
 	markErr := s.markOutboxFailed(ctx, item, cause)
 	if markErr != nil {
-		logging.ErrorContext(ctx, "judge outbox failure mark failed", apperr.AsAppError(markErr).LogString(), slog.Int64("tenant_id", item.TenantID), slog.Int64("task_id", item.TaskID), slog.Int64("outbox_id", item.ID), slog.String("subject", item.Subject))
+		logging.ErrorContext(ctx, "judge outbox failure mark failed", apperr.AsAppError(markErr), slog.Int64("tenant_id", item.TenantID), slog.Int64("task_id", item.TaskID), slog.Int64("outbox_id", item.ID), slog.String("subject", item.Subject))
 	}
 	return apperr.ErrJudgeEventPublishFailed.WithCause(errors.Join(cause, markErr))
 }
@@ -685,7 +685,7 @@ func (s *Service) executeJudgerSelftest(ctx context.Context, j Judger) error {
 		Commands:            commands,
 		TimeoutSec:          timeoutForSnapshot(j),
 	}); err != nil {
-		logging.ErrorContext(ctx, "judge platform selftest failed", apperr.AsAppError(err).LogString(), slog.String("judger_code", j.Code))
+		logging.ErrorContext(ctx, "judge platform selftest failed", apperr.AsAppError(err), slog.String("judger_code", j.Code))
 		return apperr.ErrJudgerSelftestFailed.WithCause(err)
 	}
 	return nil
@@ -774,7 +774,7 @@ func (s *Service) destroyJudgeSandbox(ctx context.Context, task JudgeTask, sandb
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(s.cfg.InputTimeoutSeconds)*time.Second)
 	defer cancel()
 	if err := s.sandbox.DestroySandbox(cleanupCtx, contracts.SandboxControlRequest{TenantID: task.TenantID, SandboxID: sandboxID, SourceRef: task.SourceRef}); err != nil {
-		logging.ErrorContext(cleanupCtx, "judge sandbox destroy failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", task.TenantID), slog.Int64("task_id", task.ID), slog.Int64("sandbox_id", sandboxID))
+		logging.ErrorContext(cleanupCtx, "judge sandbox destroy failed", apperr.AsAppError(err), slog.Int64("tenant_id", task.TenantID), slog.Int64("task_id", task.ID), slog.Int64("sandbox_id", sandboxID))
 	}
 }
 

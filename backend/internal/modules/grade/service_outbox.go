@@ -114,7 +114,7 @@ func (s *Service) markLockOutboxPublished(ctx context.Context, item GradeLockOut
 // recordLockOutboxFailure 记录锁定事件投递失败并保留脱敏原因供后台重试。
 func (s *Service) recordLockOutboxFailure(ctx context.Context, item GradeLockOutbox, cause error) error {
 	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		reason := textx.TruncateRunes(logging.SanitizeError(apperr.AsAppError(cause).LogString()), 255)
+		reason := textx.TruncateRunes(logging.ErrorText(apperr.AsAppError(cause)), 255)
 		_, err := tx.MarkGradeLockOutboxFailed(ctx, item.TenantID, item.ID, reason, item.LeaseToken)
 		return err
 	})
@@ -123,6 +123,6 @@ func (s *Service) recordLockOutboxFailure(ctx context.Context, item GradeLockOut
 // drainLockOutboxBestEffort 在请求提交后尽快投递,失败只记录日志并交给后台任务补偿。
 func (s *Service) drainLockOutboxBestEffort(ctx context.Context) {
 	if err := s.RunOutboxesOnce(ctx); err != nil {
-		logging.ErrorContext(ctx, "grade lock outbox drain failed", apperr.AsAppError(err).LogString())
+		logging.ErrorContext(ctx, "grade lock outbox drain failed", apperr.AsAppError(err))
 	}
 }

@@ -53,13 +53,13 @@ END $$;`
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--selftest" {
 		if _, err := fmt.Fprintln(os.Stdout, "迁移命令自检通过"); err != nil {
-			slog.Error("write binary selftest result", slog.String("error", logging.SanitizeError(err.Error())))
+			logging.ErrorContext(context.Background(), "write binary selftest result", err)
 			os.Exit(1)
 		}
 		return
 	}
 	if err := run(); err != nil {
-		slog.Error("migrate command failed", slog.String("error", logging.SanitizeError(err.Error())))
+		logging.ErrorContext(context.Background(), "migrate command failed", err)
 		os.Exit(1)
 	}
 }

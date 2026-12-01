@@ -303,14 +303,14 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, subscribe func(c *Co
 	conn := h.newConn(r.Context(), socket)
 	if err := conn.initializeReadLifecycle(); err != nil {
 		conn.close(err)
-		logging.ErrorContext(r.Context(), "WebSocket 读生命周期初始化失败", apperr.ErrInternal.WithCause(errors.Join(err, conn.closeErr)).LogString())
+		logging.ErrorContext(r.Context(), "WebSocket 读生命周期初始化失败", apperr.ErrInternal.WithCause(errors.Join(err, conn.closeErr)))
 		return nil
 	}
 	// 第一步:升级成功后立即建立发送队列和订阅容器,避免业务回调期间并发写 socket。
 	if err := subscribe(conn); err != nil {
 		// 回调可能已经登记会话或订阅,初始化失败不能留下指向已关闭连接的索引。
 		conn.close(err)
-		logging.ErrorContext(r.Context(), "WebSocket 订阅初始化失败", apperr.ErrInternal.WithCause(errors.Join(err, conn.closeErr)).LogString())
+		logging.ErrorContext(r.Context(), "WebSocket 订阅初始化失败", apperr.ErrInternal.WithCause(errors.Join(err, conn.closeErr)))
 		return nil
 	}
 	// 第二步:写循环负责服务端推送;读循环只用于感知客户端断开并触发清理。
@@ -341,7 +341,7 @@ func (h *Hub) ServeInteractive(w http.ResponseWriter, r *http.Request, handle fu
 	conn := h.newConn(r.Context(), socket)
 	if err := conn.initializeReadLifecycle(); err != nil {
 		conn.close(err)
-		logging.ErrorContext(r.Context(), "WebSocket 交互读生命周期初始化失败", apperr.ErrInternal.WithCause(errors.Join(err, conn.closeErr)).LogString())
+		logging.ErrorContext(r.Context(), "WebSocket 交互读生命周期初始化失败", apperr.ErrInternal.WithCause(errors.Join(err, conn.closeErr)))
 		return nil
 	}
 	go conn.writeLoop()
@@ -385,7 +385,7 @@ func (c *Conn) close(cause error) {
 		c.closeErr = c.socket.Close()
 		c.hub.Unsubscribe(c)
 		if c.closeErr != nil {
-			logging.ErrorContext(c.ctx, "WebSocket 连接关闭失败", apperr.ErrInternal.WithCause(c.closeErr).LogString())
+			logging.ErrorContext(c.ctx, "WebSocket 连接关闭失败", apperr.ErrInternal.WithCause(c.closeErr))
 		}
 	})
 }
@@ -407,7 +407,7 @@ func logConnectionError(r *http.Request, message string, err error) {
 	if expectedConnectionEnd(err) {
 		return
 	}
-	logging.ErrorContext(r.Context(), message, apperr.ErrInternal.WithCause(err).LogString())
+	logging.ErrorContext(r.Context(), message, apperr.ErrInternal.WithCause(err))
 }
 
 // expectedConnectionEnd 只在全部原因均为正常断开时忽略日志,不掩盖同组协议或执行失败。
@@ -583,7 +583,7 @@ func (c *Conn) writeLoop() {
 			return
 		}
 		if err := c.checkAuthorization(); err != nil {
-			logging.ErrorContext(c.ctx, "WebSocket 写入授权失败", apperr.ErrUnauthorized.WithCause(err).LogString())
+			logging.ErrorContext(c.ctx, "WebSocket 写入授权失败", apperr.ErrUnauthorized.WithCause(err))
 			return
 		}
 		// 每次写入前设置统一写超时,避免慢连接永久占住发送协程。
@@ -596,7 +596,7 @@ func (c *Conn) writeLoop() {
 		}
 		if err != nil {
 			c.close(err)
-			logging.ErrorContext(c.ctx, "WebSocket 消息写入失败", apperr.ErrInternal.WithCause(errors.Join(err, c.closeErr)).LogString())
+			logging.ErrorContext(c.ctx, "WebSocket 消息写入失败", apperr.ErrInternal.WithCause(errors.Join(err, c.closeErr)))
 			return
 		}
 	}
@@ -648,12 +648,12 @@ func (c *Conn) pingLoop() {
 		select {
 		case <-ticker.C:
 			if err := c.checkAuthorization(); err != nil {
-				logging.ErrorContext(c.ctx, "WebSocket 心跳授权失败", apperr.ErrUnauthorized.WithCause(err).LogString())
+				logging.ErrorContext(c.ctx, "WebSocket 心跳授权失败", apperr.ErrUnauthorized.WithCause(err))
 				return
 			}
 			if err := c.writeControl(websocket.PingMessage, []byte("ping")); err != nil {
 				c.close(err)
-				logging.ErrorContext(c.ctx, "WebSocket 心跳写入失败", apperr.ErrInternal.WithCause(errors.Join(err, c.closeErr)).LogString())
+				logging.ErrorContext(c.ctx, "WebSocket 心跳写入失败", apperr.ErrInternal.WithCause(errors.Join(err, c.closeErr)))
 				return
 			}
 		case <-c.done:
@@ -681,7 +681,7 @@ func (h *Hub) bindSession(ctx context.Context, conn *Conn, session SessionKey) e
 
 	if previous != nil && previous != conn {
 		if err := previous.closeWithControl(websocket.ClosePolicyViolation, "session_replaced"); err != nil {
-			logging.ErrorContext(ctx, "WebSocket 旧连接清理失败,新连接已登记", err.Error(),
+			logging.ErrorContext(ctx, "WebSocket 旧连接清理失败,新连接已登记", err,
 				slog.Int64("tenant_id", session.TenantID), slog.Int64("account_id", session.AccountID), slog.String("scope", session.Scope))
 		}
 	}

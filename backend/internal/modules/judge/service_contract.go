@@ -163,7 +163,7 @@ func (s *Service) submitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 	if !createdNew {
 		if archiveRef != "" {
 			if err := s.compensateStoredCodeArchive(ctx, archiveRef, nil, false); err != nil {
-				logging.ErrorContext(ctx, "judge duplicate submission archive cleanup failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", req.TenantID), slog.Int64("task_id", requestedTaskID))
+				logging.ErrorContext(ctx, "judge duplicate submission archive cleanup failed", apperr.AsAppError(err), slog.Int64("tenant_id", req.TenantID), slog.Int64("task_id", requestedTaskID))
 			}
 		}
 		return contractTaskInfoFromModel(JudgeTaskInfo{Task: task, Existing: true}), nil

@@ -83,7 +83,7 @@ func OKPageWithFacets(c *gin.Context, list any, total int64, page, size int, fac
 // Fail 写出错误响应,并按错误分层规则记录内部原因。
 func Fail(c *gin.Context, err error) {
 	ae := apperr.AsAppError(err)
-	logging.ErrorContext(c.Request.Context(), "request failed", ae.LogString(), slog.String("error_code", ae.UserCode()))
+	logging.ErrorContext(c.Request.Context(), "request failed", ae, slog.String("error_code", ae.UserCode()))
 	c.JSON(http.StatusOK, Envelope{Code: ae.UserCode(), Message: ae.UserMessage(), TraceID: logging.TraceFromContext(c.Request.Context())})
 }
 

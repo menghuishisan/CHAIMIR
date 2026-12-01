@@ -28,12 +28,12 @@ func (s *Service) ProgressSubscription(ctx context.Context, tenantID, accountID,
 func (s *Service) broadcastProgress(ctx context.Context, tenantID, sandboxID int64, phase, status int16, traceID string) {
 	payload, err := jsonx.AnyBytes(progressFromState(phase, status, traceID), apperr.ErrInternal)
 	if err != nil {
-		logging.ErrorContext(ctx, "sandbox progress marshal failed", err.Error(), slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
+		logging.ErrorContext(ctx, "sandbox progress marshal failed", err, slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
 		return
 	}
 	evt := contracts.NotifyPushRequestedEvent{TenantID: tenantID, TraceID: traceID, Topic: progressTopic(tenantID, sandboxID), Payload: payload}
 	if err := s.bus.Publish(ctx, contracts.SubjectNotifyPushRequested, evt); err != nil {
-		logging.ErrorContext(ctx, "sandbox progress publish failed", err.Error(), slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
+		logging.ErrorContext(ctx, "sandbox progress publish failed", err, slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
 	}
 }
 

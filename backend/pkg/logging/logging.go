@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"chaimir/pkg/apperr"
 	"chaimir/pkg/privacy"
 )
 
@@ -111,9 +112,9 @@ func AttrsFromContext(ctx context.Context, extra ...slog.Attr) []slog.Attr {
 }
 
 // ErrorContext 写统一错误日志:上下文字段来自 context,错误链先脱敏再落盘。
-func ErrorContext(ctx context.Context, msg string, err string, attrs ...slog.Attr) {
+func ErrorContext(ctx context.Context, msg string, err error, attrs ...slog.Attr) {
 	all := AttrsFromContext(ctx, attrs...)
-	all = append(all, slog.String("error", SanitizeError(err)))
+	all = append(all, slog.String("error", ErrorText(err)))
 	slog.Default().LogAttrs(ctx, slog.LevelError, msg, all...)
 }
 
@@ -123,35 +124,138 @@ func CloseContext(ctx context.Context, msg string, closer errorCloser, attrs ...
 		return
 	}
 	if err := closer.Close(); err != nil {
-		ErrorContext(ctx, msg, err.Error(), attrs...)
+		ErrorContext(ctx, msg, err, attrs...)
 	}
 }
 
+// ErrorText returns the redacted cause chain for operator diagnostics only.
+func ErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := SanitizeError(errorChain(err))
+	// Private diagnostics also go into PostgreSQL text and JSONB columns.
+	return strings.ReplaceAll(strings.ToValidUTF8(text, "\uFFFD"), "\x00", `\x00`)
+}
+
+func errorChain(err error) string {
+	outer := err.Error()
+	switch wrapped := err.(type) {
+	case *apperr.Error:
+		// Application error messages intentionally omit the internal cause.
+		if cause := wrapped.Unwrap(); cause != nil {
+			return outer + ": " + errorChain(cause)
+		}
+	case interface{ Unwrap() []error }:
+		var messages, causes []string
+		for _, cause := range wrapped.Unwrap() {
+			if cause != nil {
+				messages = append(messages, cause.Error())
+				causes = append(causes, errorChain(cause))
+			}
+		}
+		if len(causes) > 0 {
+			details := strings.Join(causes, "\n")
+			if outer == strings.Join(messages, "\n") {
+				return details
+			}
+			return outer + ": " + details
+		}
+	case interface{ Unwrap() error }:
+		if cause := wrapped.Unwrap(); cause != nil {
+			details := errorChain(cause)
+			if message := cause.Error(); message != "" && strings.Contains(outer, message) {
+				return strings.Replace(outer, message, details, 1)
+			}
+			return outer + ": " + details
+		}
+	}
+	return outer
+}
+
+const (
+	assignmentKey         = `([a-z][a-z0-9_-]*)`
+	quotedAssignmentValue = `"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'`
+)
+
 var (
-	credentialAssignmentPattern = regexp.MustCompile(`(?i)("?([a-z][a-z0-9_-]*)"?\s*[=:]\s*)("(?:[^"\\\r\n]|\\[^\r\n])*"|(?:(?:bearer|basic)\s+)?[^,\s;]+)`)
-	connectionSecretPattern     = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^:\s/@]*:)([^@/\s]+)(@)`)
+	assignmentKeyPattern = regexp.MustCompile(`(?i)["']?` + assignmentKey + `["']?\s*[=:]\s*`)
+	// Shell values may concatenate quoted and bare fragments without a separator.
+	assignmentValuePattern  = regexp.MustCompile(`(?i)^(?:(` + quotedAssignmentValue + `)|(?:(?:bearer|basic)\s+)?(?:[^"',;\s]+|["']))(?:` + quotedAssignmentValue + `|[^"',;\s}\]]+|["'])*`)
+	connectionSecretPattern = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^:\s/@?#"\\<>{}\[\]]*:([^@/?#\s"\\<>{}\[\]]+)@`)
+	connectionFieldPattern  = regexp.MustCompile(`(?i)[,;]'?` + assignmentKey + `'?[=:]`)
 )
 
 var phonePattern = regexp.MustCompile(`\b1[3-9]\d{9}\b`)
 
 // SanitizeError 对日志错误文本做强制脱敏,覆盖 key/value、JSON 和常见连接串凭据形态。
 func SanitizeError(raw string) string {
-	masked := credentialAssignmentPattern.ReplaceAllStringFunc(raw, redactCredentialAssignment)
-	masked = connectionSecretPattern.ReplaceAllString(masked, `${1}***${3}`)
+	masked := redactConnectionSecrets(raw)
+	masked = redactCredentialAssignments(masked)
 	return phonePattern.ReplaceAllStringFunc(masked, privacy.MaskPhone)
 }
 
-// redactCredentialAssignment 使用 privacy 的统一凭据字段口径替换错误文本中的 key/value 值。
-func redactCredentialAssignment(assignment string) string {
-	parts := credentialAssignmentPattern.FindStringSubmatch(assignment)
-	if len(parts) != 4 || !privacy.IsCredentialKey(parts[2]) {
-		return assignment
+func redactConnectionSecrets(raw string) string {
+	matches := connectionSecretPattern.FindAllStringSubmatchIndex(raw, -1)
+	if len(matches) == 0 {
+		return raw
 	}
-	value := "***"
-	if strings.HasPrefix(parts[3], `"`) {
-		value = `"***"`
+	var out strings.Builder
+	end := 0
+	for _, match := range matches {
+		start, stop := match[2], match[3]
+		if start >= end {
+			out.WriteString(raw[end:start])
+			out.WriteString("***")
+		}
+		end = max(end, stop)
+		// A comma or semicolon can belong to URI userinfo or start a separate
+		// credential assignment. Cover both interpretations where they overlap.
+		password := raw[start:stop]
+		for _, field := range connectionFieldPattern.FindAllStringSubmatchIndex(password, -1) {
+			if privacy.IsCredentialKey(password[field[2]:field[3]]) {
+				valueStart := start + field[1]
+				if value := assignmentValuePattern.FindStringIndex(raw[valueStart:]); value != nil {
+					end = max(end, valueStart+value[1])
+				}
+			}
+		}
 	}
-	return parts[1] + value
+	out.WriteString(raw[end:])
+	return out.String()
+}
+
+func redactCredentialAssignments(raw string) string {
+	var out strings.Builder
+	end := 0
+	// Only consume a value after identifying a credential key. A plain
+	// diagnostic label may immediately precede a credential assignment.
+	for _, key := range assignmentKeyPattern.FindAllStringSubmatchIndex(raw, -1) {
+		if key[0] < end || !privacy.IsCredentialKey(raw[key[2]:key[3]]) {
+			continue
+		}
+		start := key[1]
+		value := assignmentValuePattern.FindStringSubmatchIndex(raw[start:])
+		if value == nil {
+			continue
+		}
+		out.WriteString(raw[end:start])
+		quote := raw[start]
+		quoted := value[2] == 0 && value[3] == value[1]
+		if quoted {
+			out.WriteByte(quote)
+		}
+		out.WriteString("***")
+		if quoted {
+			out.WriteByte(quote)
+		}
+		end = start + value[1]
+	}
+	if end == 0 {
+		return raw
+	}
+	out.WriteString(raw[end:])
+	return out.String()
 }
 
 // redactAttr 在 handler 输出前按字段名兜底脱敏,避免非字符串结构化字段绕过字符串规则。
@@ -165,7 +269,7 @@ func redactAttr(_ []string, attr slog.Attr) slog.Attr {
 		attr.Value = slog.StringValue(SanitizeError(attr.Value.String()))
 	case slog.KindAny:
 		if err, ok := attr.Value.Any().(error); ok {
-			attr.Value = slog.StringValue(SanitizeError(err.Error()))
+			attr.Value = slog.StringValue(ErrorText(err))
 		}
 	}
 	return attr

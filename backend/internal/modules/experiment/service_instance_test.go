@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
@@ -70,6 +72,51 @@ type eventRegistrationProbe struct {
 
 func (b eventRegistrationProbe) Subscribe(subject, queue string, handler eventbus.Handler) error {
 	return b.subscribe(subject, queue, handler)
+}
+
+type eventOutboxFailureProbe struct {
+	Store
+	TxStore
+	eventbus.Bus
+	publishErr error
+	markErr    error
+	item       ExperimentEventOutbox
+	reason     string
+}
+
+func (p *eventOutboxFailureProbe) PrivilegedTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
+	return fn(ctx, p)
+}
+
+func (p *eventOutboxFailureProbe) Publish(context.Context, string, any) error {
+	return p.publishErr
+}
+
+func (p *eventOutboxFailureProbe) MarkExperimentEventOutboxFailed(ctx context.Context, tenantID, id int64, reason, lease string) (ExperimentEventOutbox, error) {
+	p.item = ExperimentEventOutbox{TenantID: tenantID, ID: id, LeaseToken: lease, TraceID: logging.TraceFromContext(ctx)}
+	p.reason = reason
+	return ExperimentEventOutbox{}, p.markErr
+}
+
+func TestExperimentOutboxFailureRecordsRedactedReasonWithinColumn(t *testing.T) {
+	root := errors.New("broker declined credential=fixture-secret; detail\x00\xff " + strings.Repeat("拒", 300))
+	markErr := errors.New("outbox acknowledgement failed")
+	probe := &eventOutboxFailureProbe{publishErr: apperr.ErrExperimentEventFailed.WithCause(root), markErr: markErr}
+	svc := &Service{store: probe, bus: probe}
+	item := ExperimentEventOutbox{
+		TenantID: 11, ID: 12, LeaseToken: "outbox-lease", TraceID: "outbox-trace",
+		Subject: contracts.SubjectExperimentScored, Payload: []byte(`{}`),
+	}
+	err := svc.publishExperimentEvent(context.Background(), item)
+	if !errors.Is(err, root) || !errors.Is(err, markErr) {
+		t.Fatalf("publish failure lost a cause: %v", err)
+	}
+	if probe.item.TenantID != item.TenantID || probe.item.ID != item.ID || probe.item.LeaseToken != item.LeaseToken || probe.item.TraceID != item.TraceID {
+		t.Fatalf("writeback changed outbox ownership: %+v", probe.item)
+	}
+	if !utf8.ValidString(probe.reason) || utf8.RuneCountInString(probe.reason) != 255 || !strings.Contains(probe.reason, `broker declined credential=***; detail\x00`+"\uFFFD") || strings.ContainsRune(probe.reason, 0) || strings.Contains(probe.reason, "fixture-secret") {
+		t.Errorf("writeback reason was not redacted and bounded with the root cause intact: %q", probe.reason)
+	}
 }
 
 type stageCreationProbe struct {

@@ -57,7 +57,7 @@ func (s *Service) reconcileJudgerCatalog(ctx context.Context, runtimeCode string
 			continue
 		}
 		if err := s.reconcileJudger(ctx, item, composition, ok); err != nil {
-			logging.ErrorContext(ctx, "judge catalog reconciliation failed", apperr.AsAppError(err).LogString(),
+			logging.ErrorContext(ctx, "judge catalog reconciliation failed", apperr.AsAppError(err),
 				slog.Int64("tenant_id", 0), slog.Int64("judger_id", item.ID), slog.String("judger_code", item.Code))
 			failures = append(failures, fmt.Errorf("判题器 %s 目录恢复失败: %w", item.Code, err))
 		}

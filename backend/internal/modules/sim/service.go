@@ -229,7 +229,7 @@ func (s *Service) loadBundleForExecution(ctx context.Context, session SessionWit
 	}
 	defer func() {
 		if closeErr := reader.Close(); closeErr != nil {
-			logging.ErrorContext(ctx, "关闭仿真包对象读取器失败", closeErr.Error(), slog.String("object_key", ref.Key))
+			logging.ErrorContext(ctx, "关闭仿真包对象读取器失败", closeErr, slog.String("object_key", ref.Key))
 		}
 	}()
 	data, sizeResult, err := upload.ReadBounded(reader, s.upload.SimBundleMaxBytes)

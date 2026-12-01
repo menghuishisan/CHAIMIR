@@ -17,7 +17,7 @@ import (
 // main 只负责装配预配器并把启动/运行错误显式返回到容器退出码。
 func main() {
 	if err := run(); err != nil {
-		slog.Error("sandbox RBAC provisioner exited", slog.String("error", logging.SanitizeError(err.Error())))
+		logging.ErrorContext(context.Background(), "sandbox RBAC provisioner exited", err)
 		os.Exit(1)
 	}
 }

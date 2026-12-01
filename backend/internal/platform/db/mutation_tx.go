@@ -44,7 +44,7 @@ func notifyTenantCommit(ctx context.Context, tenantID int64, notifications []fun
 	ctx = notificationContext(ctx)
 	for _, notify := range notifications {
 		if err := notify(ctx); err != nil {
-			logging.ErrorContext(ctx, "tenant transaction committed but notification failed", err.Error(), slog.Int64("tenant_id", tenantID))
+			logging.ErrorContext(ctx, "tenant transaction committed but notification failed", err, slog.Int64("tenant_id", tenantID))
 		}
 	}
 }

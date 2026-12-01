@@ -61,7 +61,7 @@ type backupManifestBucket struct {
 // main 解析任务名并把执行失败显式转为非零退出码。
 func main() {
 	if err := run(); err != nil {
-		slog.Error("cron exited", slog.String("error", logging.SanitizeError(err.Error())))
+		logging.ErrorContext(context.Background(), "cron exited", err)
 		os.Exit(1)
 	}
 }
@@ -133,7 +133,7 @@ func runBackup(ctx context.Context, cfg *config.BackupConfig, ids snowflake.Gene
 	}
 	defer func() {
 		if err := os.RemoveAll(workDir); err != nil {
-			slog.Warn("backup workdir cleanup failed", slog.String("error", logging.SanitizeError(err.Error())), slog.String("path", workDir))
+			slog.Warn("backup workdir cleanup failed", slog.String("error", logging.ErrorText(err)), slog.String("path", workDir))
 		}
 	}()
 
@@ -257,7 +257,7 @@ func uploadFile(ctx context.Context, objects *storage.Storage, bucket, key, path
 	}
 	defer func() {
 		if err := f.Close(); err != nil {
-			slog.Warn("backup file close failed", slog.String("error", logging.SanitizeError(err.Error())), slog.String("path", path))
+			slog.Warn("backup file close failed", slog.String("error", logging.ErrorText(err)), slog.String("path", path))
 		}
 	}()
 	stat, err := f.Stat()

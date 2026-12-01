@@ -237,7 +237,7 @@ func (s *Service) UpdatePackage(ctx context.Context, tenantID, accountID, packag
 	}
 	if oldBundle != "" && oldBundle != stored.ObjectRef {
 		if err := storage.CompensateUpload(ctx, time.Duration(s.upload.CleanupTimeoutSeconds)*time.Second, nil, false, func(ctx context.Context) error { return s.discardPackageBundle(ctx, tenantID, packageID, oldBundle) }); err != nil {
-			logging.ErrorContext(ctx, "清理已替换仿真包对象失败", err.Error(), slog.Int64("tenant_id", tenantID), slog.Int64("package_id", packageID))
+			logging.ErrorContext(ctx, "清理已替换仿真包对象失败", err, slog.Int64("tenant_id", tenantID), slog.Int64("package_id", packageID))
 		}
 	}
 	return out, nil

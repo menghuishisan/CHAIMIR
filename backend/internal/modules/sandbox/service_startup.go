@@ -26,7 +26,7 @@ func (s *Service) scheduleSandboxStart(ctx context.Context, tenantID, sandboxID 
 		var err error
 		defer func() { s.finishAsync(err) }()
 		if err = s.startSandbox(traceCtx, tenantID, sandboxID); err != nil {
-			logging.ErrorContext(traceCtx, "sandbox startup failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
+			logging.ErrorContext(traceCtx, "sandbox startup failed", apperr.AsAppError(err), slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
 		}
 	}()
 }
@@ -233,7 +233,7 @@ func (s *Service) markStartupFailed(ctx context.Context, sb Sandbox, stage strin
 			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 		}
 		broadcastPhase = current.Phase
-		detail, err := jsonBytes(map[string]any{"status": SandboxStatusFailed, "stage": stage, "error": logging.SanitizeError(cause.Error())})
+		detail, err := jsonBytes(map[string]any{"status": SandboxStatusFailed, "stage": stage, "error": logging.ErrorText(cause)})
 		if err != nil {
 			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 		}
@@ -243,7 +243,7 @@ func (s *Service) markStartupFailed(ctx context.Context, sb Sandbox, stage strin
 		shouldBroadcast = true
 		return nil
 	}); err != nil {
-		logging.ErrorContext(persistCtx, "sandbox startup failure mark failed", apperr.AsAppError(errors.Join(cause, err)).LogString(), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID), slog.String("stage", stage))
+		logging.ErrorContext(persistCtx, "sandbox startup failure mark failed", apperr.AsAppError(errors.Join(cause, err)), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID), slog.String("stage", stage))
 		return err
 	}
 	if !shouldBroadcast {
@@ -259,8 +259,8 @@ func (s *Service) markStartupFailed(ctx context.Context, sb Sandbox, stage strin
 		FailedAt:  timex.Now(),
 	})
 	if err != nil {
-		logging.ErrorContext(persistCtx, "sandbox failure event publish failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID), slog.String("source_ref", sb.SourceRef), slog.String("scope_ref", sb.ScopeRef))
+		logging.ErrorContext(persistCtx, "sandbox failure event publish failed", apperr.AsAppError(err), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID), slog.String("source_ref", sb.SourceRef), slog.String("scope_ref", sb.ScopeRef))
 	}
-	logging.ErrorContext(persistCtx, "sandbox startup failed", apperr.AsAppError(cause).LogString(), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID), slog.String("stage", stage))
+	logging.ErrorContext(persistCtx, "sandbox startup failed", apperr.AsAppError(cause), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID), slog.String("stage", stage))
 	return err
 }

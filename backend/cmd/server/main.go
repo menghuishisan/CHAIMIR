@@ -36,7 +36,7 @@ import (
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--selftest" {
 		if _, err := fmt.Fprintln(os.Stdout, "后端服务自检通过"); err != nil {
-			slog.Error("write binary selftest result", slog.String("error", logging.SanitizeError(err.Error())))
+			logging.ErrorContext(context.Background(), "write binary selftest result", err)
 			os.Exit(1)
 		}
 		return
@@ -46,7 +46,7 @@ func main() {
 		os.Exit(1)
 	}
 	if err := run(); err != nil {
-		slog.Error("server exited", slog.String("error", logging.SanitizeError(err.Error())))
+		logging.ErrorContext(context.Background(), "server exited", err)
 		os.Exit(1)
 	}
 }
@@ -298,7 +298,7 @@ func readinessProbe(cfg *config.Config, infra *infrastructure) gin.HandlerFunc {
 				slog.Duration("duration", time.Since(dependencyStarted)), slog.Bool("ready", err == nil)))
 			if err != nil {
 				logging.ErrorContext(c.Request.Context(), "readiness probe failed",
-					fmt.Errorf("依赖 %s 不可用: %w", dependency.name, err).Error(),
+					fmt.Errorf("依赖 %s 不可用: %w", dependency.name, err),
 					slog.String("dependency", dependency.name),
 					slog.Duration("duration", time.Since(started)),
 					slog.Attr{Key: "checks", Value: slog.GroupValue(results...)})

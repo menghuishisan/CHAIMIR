@@ -155,10 +155,10 @@ func runOnce(ctx context.Context, task Task) {
 	)
 	defer func() {
 		if v := recover(); v != nil {
-			logging.ErrorContext(ctx, "background task panic", fmt.Sprintf("%v\n%s", v, debug.Stack()))
+			logging.ErrorContext(ctx, "background task panic", fmt.Errorf("%v\n%s", v, debug.Stack()))
 		}
 	}()
 	if err := task.Run(ctx); err != nil {
-		logging.ErrorContext(ctx, "background task failed", apperr.AsAppError(err).LogString())
+		logging.ErrorContext(ctx, "background task failed", apperr.AsAppError(err))
 	}
 }

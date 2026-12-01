@@ -62,7 +62,7 @@ func (s *Service) RunAlertsOnce(ctx context.Context) error {
 					continue
 				}
 				if err := s.evaluateTenantAlerts(ctx, tenant.TenantID, rules); err != nil {
-					logging.ErrorContext(ctx, "admin alert evaluation failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", tenant.TenantID))
+					logging.ErrorContext(ctx, "admin alert evaluation failed", apperr.AsAppError(err), slog.Int64("tenant_id", tenant.TenantID))
 					result = errors.Join(result, err)
 				}
 			}
@@ -127,7 +127,7 @@ func (s *Service) RunAlertNotificationsOnce(ctx context.Context) error {
 	var result error
 	for _, item := range items {
 		if err := s.publishAlertNotification(ctx, item); err != nil {
-			logging.ErrorContext(logging.WithTrace(ctx, item.TraceID), "admin alert delivery failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", item.TenantID), slog.Int64("alert_id", item.ID))
+			logging.ErrorContext(logging.WithTrace(ctx, item.TraceID), "admin alert delivery failed", apperr.AsAppError(err), slog.Int64("tenant_id", item.TenantID), slog.Int64("alert_id", item.ID))
 			result = errors.Join(result, err)
 		}
 	}
@@ -146,7 +146,7 @@ func (s *Service) publishAlertNotification(ctx context.Context, item AlertNotifi
 	}
 	reason := ""
 	if sendErr != nil {
-		reason = textx.TruncateRunes(logging.SanitizeError(apperr.AsAppError(sendErr).LogString()), 255)
+		reason = textx.TruncateRunes(logging.ErrorText(apperr.AsAppError(sendErr)), 255)
 	}
 	markErr := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
 		return tx.FinishAlertNotification(ctx, item.ID, item.LeaseToken, sendErr == nil, reason)
@@ -290,7 +290,7 @@ func (s *Service) HandleAlertEvent(ctx context.Context, eventID int64, req Alert
 		// 状态推送在提交后发送，发布失败记日志；站内信另由事件原记录持久重试。
 		payload, marshalErr := json.Marshal(AlertEventPushDTO{EventID: out.ID, RuleID: out.RuleID, Level: out.Level, Status: out.Status, HandlerID: out.HandlerID})
 		if marshalErr != nil {
-			logging.ErrorContext(ctx, "admin alert notify serialization failed", marshalErr.Error(), slog.Int64("tenant_id", out.TenantID.Int64()), slog.Int64("alert_event_id", out.ID.Int64()))
+			logging.ErrorContext(ctx, "admin alert notify serialization failed", marshalErr, slog.Int64("tenant_id", out.TenantID.Int64()), slog.Int64("alert_event_id", out.ID.Int64()))
 		} else {
 			evt := contracts.NotifyPushRequestedEvent{
 				TenantID: out.TenantID.Int64(),
@@ -299,7 +299,7 @@ func (s *Service) HandleAlertEvent(ctx context.Context, eventID int64, req Alert
 				Payload:  payload,
 			}
 			if pubErr := s.bus.Publish(ctx, contracts.SubjectNotifyPushRequested, evt); pubErr != nil {
-				logging.ErrorContext(ctx, "admin alert notify publish failed", pubErr.Error(), slog.Int64("tenant_id", out.TenantID.Int64()), slog.Int64("alert_event_id", out.ID.Int64()))
+				logging.ErrorContext(ctx, "admin alert notify publish failed", pubErr, slog.Int64("tenant_id", out.TenantID.Int64()), slog.Int64("alert_event_id", out.ID.Int64()))
 			}
 		}
 	}

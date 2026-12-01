@@ -439,7 +439,7 @@ func (s *Service) validateExperimentComponents(ctx context.Context, item Experim
 	if s.sim != nil {
 		for _, sim := range item.Components.Sims {
 			if err := s.sim.ValidatePackage(ctx, item.TenantID, sim.PackageCode, sim.Version); err != nil {
-				logging.ErrorContext(ctx, "experiment simulation validation failed", apperr.AsAppError(err).LogString(), slog.Int64("experiment_id", item.ID), slog.String("component_id", sim.ID))
+				logging.ErrorContext(ctx, "experiment simulation validation failed", apperr.AsAppError(err), slog.Int64("experiment_id", item.ID), slog.String("component_id", sim.ID))
 				add(ValidationLevelError, fmt.Sprintf("仿真 %s 引用的场景版本暂时无法运行", sim.ID))
 			}
 		}
@@ -461,7 +461,7 @@ func (s *Service) validateExperimentComponents(ctx context.Context, item Experim
 		}
 		if s.judge != nil {
 			if _, err := s.judge.GetJudgeInputRequirements(ctx, item.TenantID, cp.ItemCode, cp.ItemVersion, contracts.JudgeInputContext{SandboxMode: sandboxModeForCheckpoint(cp), AccessProfile: contracts.SandboxAccessExperiment}); err != nil {
-				logging.ErrorContext(ctx, "experiment checkpoint validation failed", apperr.AsAppError(err).LogString(), slog.Int64("experiment_id", item.ID), slog.String("checkpoint_id", cp.ID))
+				logging.ErrorContext(ctx, "experiment checkpoint validation failed", apperr.AsAppError(err), slog.Int64("experiment_id", item.ID), slog.String("checkpoint_id", cp.ID))
 				add(ValidationLevelError, fmt.Sprintf("检查点 %s 的判分配置暂时无法使用", cp.ID))
 			}
 		}

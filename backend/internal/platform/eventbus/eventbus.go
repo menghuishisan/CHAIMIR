@@ -188,7 +188,7 @@ func (b *natsBus) Subscribe(subject, queue string, handler Handler) error {
 	subCtx, cancel := context.WithCancel(b.ctx)
 	consume, err := consumer.Consume(func(msg jetstream.Msg) { b.handleMessage(subCtx, subject, queue, msg, handler) }, jetstream.PullMaxMessages(1),
 		jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
-			logging.ErrorContext(subCtx, "持久事件消费连接异常", err.Error(), slog.String("subject", subject), slog.String("queue", queue))
+			logging.ErrorContext(subCtx, "持久事件消费连接异常", err, slog.String("subject", subject), slog.String("queue", queue))
 		}))
 	if err != nil {
 		cancel()
@@ -232,7 +232,7 @@ func (b *natsBus) SubscribeFanout(subject string, handler Handler) error {
 	consume, err := consumer.Consume(func(msg jetstream.Msg) {
 		b.handleMessage(subCtx, subject, "fanout", msg, handler)
 	}, jetstream.PullMaxMessages(1), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
-		logging.ErrorContext(subCtx, "广播消费连接异常", err.Error(), slog.String("subject", subject))
+		logging.ErrorContext(subCtx, "广播消费连接异常", err, slog.String("subject", subject))
 	}))
 	if err != nil {
 		cancel()

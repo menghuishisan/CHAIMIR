@@ -4,7 +4,6 @@ package apperr
 import (
 	"errors"
 	"fmt"
-	"strings"
 )
 
 // Error 是跨 HTTP/API 边界传递的应用错误。
@@ -25,53 +24,6 @@ func (e *Error) Error() string {
 		return ""
 	}
 	return fmt.Sprintf("[%s] %s", e.code, e.message)
-}
-
-// LogString 返回包含底层原因链的排障字符串,只能用于结构化日志和运维可见链路。
-func (e *Error) LogString() string {
-	if e == nil {
-		return ""
-	}
-	if e.cause != nil {
-		return fmt.Sprintf("[%s] %s: %s", e.code, e.message, logCauseString(e.cause))
-	}
-	return e.Error()
-}
-
-// logCauseString 递归展开应用错误链,让后台日志保留到数据库或中间件根因。
-// 用户向 Error() 仍只返回稳定码和文案,避免内部原因穿透 API 响应。
-func logCauseString(err error) string {
-	if err == nil {
-		return ""
-	}
-	if appErr, ok := err.(*Error); ok {
-		return appErr.LogString()
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		var causes []string
-		var messages []string
-		for _, cause := range joined.Unwrap() {
-			if cause != nil {
-				causes = append(causes, logCauseString(cause))
-				messages = append(messages, cause.Error())
-			}
-		}
-		// 多个%w的自定义包装还可能含操作说明，不能按纯errors.Join丢掉外层文本。
-		if err.Error() != strings.Join(messages, "\n") {
-			return err.Error() + ": " + strings.Join(causes, "\n")
-		}
-		return strings.Join(causes, "\n")
-	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		if cause := wrapped.Unwrap(); cause != nil {
-			// fmt.Errorf的包装说明包含原因的Error文本，仅展开该片段而保留操作上下文。
-			if message := cause.Error(); message != "" && strings.Contains(err.Error(), message) {
-				return strings.Replace(err.Error(), message, logCauseString(cause), 1)
-			}
-			return err.Error() + ": " + logCauseString(cause)
-		}
-	}
-	return err.Error()
 }
 
 // UserCode 返回稳定错误码,供前端按码做跳转、重试或提示策略。

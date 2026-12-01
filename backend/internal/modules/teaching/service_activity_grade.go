@@ -24,6 +24,7 @@ import (
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
+	"chaimir/pkg/textx"
 
 	"github.com/xuri/excelize/v2"
 )
@@ -963,7 +964,7 @@ func (s *Service) RunTeachingGradeEventOutboxOnce(ctx context.Context) error {
 	var failures error
 	for _, item := range items {
 		if err := s.publishGradeEventOutboxItem(ctx, item); err != nil {
-			logging.ErrorContext(ctx, "teaching grade outbox publish failed", err.Error(), slog.Int64("tenant_id", item.TenantID), slog.Int64("course_id", item.CourseID), slog.Int64("student_id", item.StudentID), slog.Int64("outbox_id", item.ID))
+			logging.ErrorContext(ctx, "teaching grade outbox publish failed", err, slog.Int64("tenant_id", item.TenantID), slog.Int64("course_id", item.CourseID), slog.Int64("student_id", item.StudentID), slog.Int64("outbox_id", item.ID))
 			failures = errors.Join(failures, err)
 		}
 	}
@@ -998,7 +999,7 @@ func (s *Service) markTeachingGradeEventOutboxPublished(ctx context.Context, ite
 // recordTeachingGradeEventOutboxFailure 记录成绩事件发布失败并等待后台重试。
 func (s *Service) recordTeachingGradeEventOutboxFailure(ctx context.Context, item TeachingGradeEventOutbox, cause error) error {
 	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		_, err := tx.MarkTeachingGradeEventOutboxFailed(ctx, item.TenantID, item.ID, logging.SanitizeError(cause.Error()), item.LeaseToken)
+		_, err := tx.MarkTeachingGradeEventOutboxFailed(ctx, item.TenantID, item.ID, textx.TruncateRunes(logging.ErrorText(cause), 255), item.LeaseToken)
 		return err
 	})
 }
@@ -1006,6 +1007,6 @@ func (s *Service) recordTeachingGradeEventOutboxFailure(ctx context.Context, ite
 // drainTeachingGradeEventOutboxBestEffort 在请求提交后尽快投递,失败交给后台任务补偿。
 func (s *Service) drainTeachingGradeEventOutboxBestEffort(ctx context.Context) {
 	if err := s.RunTeachingGradeEventOutboxOnce(ctx); err != nil {
-		logging.ErrorContext(ctx, "teaching grade event outbox drain failed", err.Error())
+		logging.ErrorContext(ctx, "teaching grade event outbox drain failed", err)
 	}
 }

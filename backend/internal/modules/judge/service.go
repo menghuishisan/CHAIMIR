@@ -242,7 +242,7 @@ func (s *Service) RunJudgerSelftest(ctx context.Context, id int64) (JudgerDTO, e
 	}
 	j.ResourceSpec.DisabledReason = ""
 	if executionErr != nil {
-		logging.ErrorContext(ctx, "judger selftest failed", apperr.AsAppError(executionErr).LogString(),
+		logging.ErrorContext(ctx, "judger selftest failed", apperr.AsAppError(executionErr),
 			slog.Int64("tenant_id", 0), slog.Int64("judger_id", j.ID), slog.String("judger_code", j.Code))
 		status = JudgerSelftestFailed
 		judgerStatus = JudgerStatusDisabled
@@ -704,12 +704,12 @@ func (s *Service) getTaskInfo(ctx context.Context, tenantID, taskID int64) (Judg
 func (s *Service) publishProgress(ctx context.Context, tenantID, taskID int64, status int16, stage, message string) {
 	payload, err := jsonx.AnyBytes(ProgressMessage{TaskID: ids.ID(taskID), Status: statusText(status), Stage: stage, Message: message}, apperr.ErrInternal)
 	if err != nil {
-		logging.ErrorContext(ctx, "judge progress serialization failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", tenantID), slog.Int64("task_id", taskID), slog.String("stage", stage))
+		logging.ErrorContext(ctx, "judge progress serialization failed", apperr.AsAppError(err), slog.Int64("tenant_id", tenantID), slog.Int64("task_id", taskID), slog.String("stage", stage))
 		return
 	}
 	evt := contracts.NotifyPushRequestedEvent{TenantID: tenantID, TraceID: logging.TraceFromContext(ctx), Topic: judgeProgressTopic(tenantID, taskID), Payload: payload}
 	if err := s.bus.Publish(ctx, contracts.SubjectNotifyPushRequested, evt); err != nil {
-		logging.ErrorContext(ctx, "judge progress publish failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", tenantID), slog.Int64("task_id", taskID), slog.String("stage", stage))
+		logging.ErrorContext(ctx, "judge progress publish failed", apperr.AsAppError(err), slog.Int64("tenant_id", tenantID), slog.Int64("task_id", taskID), slog.String("stage", stage))
 	}
 }
 

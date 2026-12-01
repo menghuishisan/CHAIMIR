@@ -131,15 +131,15 @@ func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req 
 	if previousObjectRef != "" && previousObjectRef != plan.ObjectRef {
 		oldRef, parseErr := storage.ParseObjectRef(previousObjectRef)
 		if parseErr != nil {
-			logging.ErrorContext(ctx, "替换课时材料时旧对象引用无效", parseErr.Error())
+			logging.ErrorContext(ctx, "替换课时材料时旧对象引用无效", parseErr)
 		} else {
 			prefix, prefixErr := storage.ObjectKey(id.TenantID, teachingModuleName, lessonMaterialResourceType, ids.Format(lessonID))
 			if prefixErr != nil {
-				logging.ErrorContext(ctx, "替换课时材料时无法生成受控材料路径", prefixErr.Error())
+				logging.ErrorContext(ctx, "替换课时材料时无法生成受控材料路径", prefixErr)
 			} else if oldRef.Bucket != s.storage.BucketAttach() || !strings.HasPrefix(oldRef.Key, prefix+"/") {
-				logging.ErrorContext(ctx, "替换课时材料时旧对象不在受控材料路径", "bucket 或 key 不符合当前课时材料边界")
+				logging.ErrorContext(ctx, "替换课时材料时旧对象不在受控材料路径", errors.New("bucket 或 key 不符合当前课时材料边界"))
 			} else if deleteErr := storage.CompensateUpload(ctx, s.cleanupTimeout, nil, false, func(ctx context.Context) error { return s.discardMaterialObjects(ctx, oldRef) }); deleteErr != nil {
-				logging.ErrorContext(ctx, "清理已替换课时材料失败", deleteErr.Error())
+				logging.ErrorContext(ctx, "清理已替换课时材料失败", deleteErr)
 			}
 		}
 	}
@@ -255,7 +255,7 @@ func (s *Service) discardMaterialObjects(ctx context.Context, refs ...storage.Ob
 	var failures []error
 	for _, ref := range refs {
 		if err := s.storage.Delete(ctx, ref.Bucket, ref.Key); err != nil {
-			logging.ErrorContext(ctx, "清理教学材料失败", err.Error(), slog.String("bucket", ref.Bucket), slog.String("key", ref.Key))
+			logging.ErrorContext(ctx, "清理教学材料失败", err, slog.String("bucket", ref.Bucket), slog.String("key", ref.Key))
 			failures = append(failures, err)
 		}
 	}

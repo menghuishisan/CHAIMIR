@@ -108,7 +108,7 @@ func logPlatformSelftestStage(ctx context.Context, stage string, started time.Ti
 		attrs = append(attrs, slog.Duration("remaining", time.Until(deadline)))
 	}
 	if err != nil {
-		logging.ErrorContext(ctx, "platform sandbox selftest stage failed", apperr.ErrSandboxSelftestFailed.WithCause(err).LogString(), attrs...)
+		logging.ErrorContext(ctx, "platform sandbox selftest stage failed", apperr.ErrSandboxSelftestFailed.WithCause(err), attrs...)
 		return
 	}
 	slog.Default().LogAttrs(ctx, slog.LevelInfo, "platform sandbox selftest stage completed", logging.AttrsFromContext(ctx, attrs...)...)

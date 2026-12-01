@@ -464,7 +464,7 @@ func (s *Service) CommitOrgImportByAdmin(ctx context.Context, req ImportCommitRe
 				if idx := row.Line - 2; idx >= 0 && idx < len(rows) {
 					rows[idx].Error = "组织写入失败,请检查是否与现有组织冲突"
 				}
-				logging.ErrorContext(ctx, "组织导入行写入失败", rowErr.Error(), slog.Int64("tenant_id", id.TenantID), slog.Int("line", row.Line), slog.String("kind", row.Kind))
+				logging.ErrorContext(ctx, "组织导入行写入失败", rowErr, slog.Int64("tenant_id", id.TenantID), slog.Int("line", row.Line), slog.String("kind", row.Kind))
 				continue
 			}
 			success++

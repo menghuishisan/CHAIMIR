@@ -624,9 +624,9 @@ func (s *Service) scheduleDebouncedSave(ctx context.Context, tenantID, sandboxID
 func (s *Service) recordDebouncedSaveFailure(ctx context.Context, tenantID, sandboxID int64, cause error) error {
 	ctx, cancel := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
 	defer cancel()
-	logging.ErrorContext(ctx, "sandbox debounced file save failed", apperr.AsAppError(cause).LogString(), slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
+	logging.ErrorContext(ctx, "sandbox debounced file save failed", apperr.AsAppError(cause), slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		detail, err := jsonBytes(map[string]any{"stage": "debounced_file_save", "error": logging.SanitizeError(cause.Error())})
+		detail, err := jsonBytes(map[string]any{"stage": "debounced_file_save", "error": logging.ErrorText(cause)})
 		if err != nil {
 			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 		}
@@ -635,7 +635,7 @@ func (s *Service) recordDebouncedSaveFailure(ctx context.Context, tenantID, sand
 		}
 		return nil
 	}); err != nil {
-		logging.ErrorContext(ctx, "sandbox debounced file save event failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
+		logging.ErrorContext(ctx, "sandbox debounced file save event failed", apperr.AsAppError(err), slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
 		return err
 	}
 	return nil

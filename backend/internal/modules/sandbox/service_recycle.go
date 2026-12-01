@@ -15,6 +15,7 @@ import (
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
+	"chaimir/pkg/textx"
 )
 
 var errSandboxResourceLeaseLost = errors.New("sandbox resource lease lost")
@@ -36,7 +37,7 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 		return errors.Join(append(failures, err)...)
 	}
 	if err := s.cleanupExpiredRuntimeSelftests(ctx); err != nil {
-		logging.ErrorContext(ctx, "expired runtime selftest cleanup failed", err.Error())
+		logging.ErrorContext(ctx, "expired runtime selftest cleanup failed", err)
 		failures = append(failures, err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -62,7 +63,7 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 			return errors.Join(append(failures, err)...)
 		}
 		if err := s.recycleOne(ctx, candidate, "scheduled"); err != nil {
-			logging.ErrorContext(ctx, "sandbox scheduled recycle failed", err.Error(), slog.Int64("tenant_id", candidate.TenantID), slog.Int64("sandbox_id", candidate.ID))
+			logging.ErrorContext(ctx, "sandbox scheduled recycle failed", err, slog.Int64("tenant_id", candidate.TenantID), slog.Int64("sandbox_id", candidate.ID))
 			failures = append(failures, err)
 		}
 	}
@@ -85,7 +86,7 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 			return errors.Join(append(failures, err)...)
 		}
 		if err := s.cleanupExpiredSnapshot(ctx, snapshot); err != nil {
-			logging.ErrorContext(ctx, "sandbox snapshot cleanup failed", err.Error(), slog.Int64("tenant_id", snapshot.TenantID), slog.Int64("sandbox_id", snapshot.ID), slog.String("namespace", snapshot.Namespace))
+			logging.ErrorContext(ctx, "sandbox snapshot cleanup failed", err, slog.Int64("tenant_id", snapshot.TenantID), slog.Int64("sandbox_id", snapshot.ID), slog.String("namespace", snapshot.Namespace))
 			failures = append(failures, err)
 		}
 	}
@@ -311,7 +312,7 @@ func (s *Service) RunSandboxRecycleOutboxOnce(ctx context.Context) error {
 	var failures error
 	for _, item := range items {
 		if err := s.publishSandboxRecycleOutboxItem(ctx, item); err != nil {
-			logging.ErrorContext(ctx, "sandbox recycle outbox publish failed", err.Error(), slog.Int64("tenant_id", item.TenantID), slog.Int64("sandbox_id", item.SandboxID), slog.Int64("outbox_id", item.ID))
+			logging.ErrorContext(ctx, "sandbox recycle outbox publish failed", err, slog.Int64("tenant_id", item.TenantID), slog.Int64("sandbox_id", item.SandboxID), slog.Int64("outbox_id", item.ID))
 			failures = errors.Join(failures, err)
 		}
 	}
@@ -340,14 +341,14 @@ func (s *Service) markSandboxRecycleOutboxPublished(ctx context.Context, item Sa
 
 func (s *Service) recordSandboxRecycleOutboxFailure(ctx context.Context, item SandboxRecycleOutbox, cause error) error {
 	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		_, err := tx.MarkSandboxRecycleOutboxFailed(ctx, item.TenantID, item.ID, logging.SanitizeError(cause.Error()), item.LeaseToken)
+		_, err := tx.MarkSandboxRecycleOutboxFailed(ctx, item.TenantID, item.ID, textx.TruncateRunes(logging.ErrorText(cause), 255), item.LeaseToken)
 		return err
 	})
 }
 
 func (s *Service) drainSandboxRecycleOutboxBestEffort(ctx context.Context) {
 	if err := s.RunSandboxRecycleOutboxOnce(ctx); err != nil {
-		logging.ErrorContext(ctx, "sandbox recycle outbox drain failed", err.Error())
+		logging.ErrorContext(ctx, "sandbox recycle outbox drain failed", err)
 	}
 }
 
@@ -426,9 +427,9 @@ func (s *Service) markCleanupFailed(ctx context.Context, sb Sandbox, cause error
 	if sb.Status == SandboxStatusDestroyed {
 		stage = "snapshot_cleanup"
 	}
-	detail, err := jsonBytes(map[string]any{"stage": stage, "error": logging.SanitizeError(cause.Error())})
+	detail, err := jsonBytes(map[string]any{"stage": stage, "error": logging.ErrorText(cause)})
 	if err != nil {
-		logging.ErrorContext(ctx, "sandbox recycle failure detail encode failed", err.Error(), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID))
+		logging.ErrorContext(ctx, "sandbox recycle failure detail encode failed", err, slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID))
 		return err
 	}
 	persistCtx, cancel := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
@@ -443,7 +444,7 @@ func (s *Service) markCleanupFailed(ctx context.Context, sb Sandbox, cause error
 		return tx.CreateSandboxEvent(ctx, s.ids.Generate(), sb.TenantID, sb.ID, EventTypeError, detail)
 	})
 	if err != nil {
-		logging.ErrorContext(persistCtx, "sandbox recycle failure mark failed", apperr.AsAppError(err).LogString(), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID))
+		logging.ErrorContext(persistCtx, "sandbox recycle failure mark failed", apperr.AsAppError(err), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID))
 		return err
 	}
 	if !released {

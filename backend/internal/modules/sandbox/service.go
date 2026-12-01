@@ -819,7 +819,7 @@ func (s *Service) sandboxInfo(ctx context.Context, sb Sandbox) (contracts.Sandbo
 		cancel()
 		if err != nil {
 			// 用量属于独立观测结果，未知明确为 null，不覆盖生命周期或伪装成零。
-			logging.ErrorContext(ctx, "sandbox resource usage unavailable", apperr.ErrSandboxResourceUsageFailed.WithCause(err).LogString(), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID))
+			logging.ErrorContext(ctx, "sandbox resource usage unavailable", apperr.ErrSandboxResourceUsageFailed.WithCause(err), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID))
 		} else {
 			out.ResourceUsage = &usage
 		}

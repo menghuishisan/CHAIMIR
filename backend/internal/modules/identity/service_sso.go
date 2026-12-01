@@ -281,7 +281,7 @@ func (s *Service) validateLDAPCredentials(ctx context.Context, cfg SSOConfig, us
 	// 直接打断底层读写，避免等待 LDAP 请求或关闭过程才能响应取消。
 	stop := context.AfterFunc(ctx, func() {
 		if err := socket.SetDeadline(time.Now()); err != nil {
-			logging.ErrorContext(ctx, "取消 LDAP 连接失败", err.Error())
+			logging.ErrorContext(ctx, "取消 LDAP 连接失败", err)
 		}
 	})
 	defer stop()

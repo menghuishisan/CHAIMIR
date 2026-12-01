@@ -166,7 +166,7 @@ func (s *Service) queueFailedPause(ctx context.Context, expected Sandbox, cause 
 		if !released {
 			return errSandboxResourceLeaseLost
 		}
-		detail, err := jsonBytes(map[string]any{"stage": "pause", "error": logging.SanitizeError(cause.Error())})
+		detail, err := jsonBytes(map[string]any{"stage": "pause", "error": logging.ErrorText(cause)})
 		if err != nil {
 			return err
 		}

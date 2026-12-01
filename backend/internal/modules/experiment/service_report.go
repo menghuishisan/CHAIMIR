@@ -215,16 +215,16 @@ func (s *Service) deletePreviousReportObject(ctx context.Context, tenantID, inst
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cleanupTimeout)
 	defer cancel()
 	if err := validateReportObjectRef(s.storage.BucketReport(), tenantID, instanceID, studentID, raw); err != nil {
-		logging.ErrorContext(ctx, "旧实验报告引用不在受控路径,跳过清理", apperr.AsAppError(err).LogString())
+		logging.ErrorContext(ctx, "旧实验报告引用不在受控路径,跳过清理", apperr.AsAppError(err))
 		return
 	}
 	ref, err := storage.ParseObjectRef(raw)
 	if err != nil {
-		logging.ErrorContext(ctx, "解析旧实验报告引用失败", err.Error())
+		logging.ErrorContext(ctx, "解析旧实验报告引用失败", err)
 		return
 	}
 	if err := s.storage.Delete(ctx, ref.Bucket, ref.Key); err != nil {
-		logging.ErrorContext(ctx, "清理已替换实验报告失败", err.Error())
+		logging.ErrorContext(ctx, "清理已替换实验报告失败", err)
 	}
 }
 

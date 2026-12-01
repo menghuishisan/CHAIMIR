@@ -155,7 +155,7 @@ func (s *Service) tenantDTOWithLogo(ctx context.Context, tenantID int64, row Ten
 	}
 	image, err := s.readTenantLogoImage(ctx, tenantID, row.LogoRef)
 	if err != nil {
-		logging.ErrorContext(ctx, "读取学校校徽失败", err.Error())
+		logging.ErrorContext(ctx, "读取学校校徽失败", err)
 		return out, nil
 	}
 	out.LogoImage = image
@@ -190,7 +190,7 @@ func (s *Service) GetTenantBrand(ctx context.Context) (TenantBrandDTO, error) {
 	image, err := s.readTenantLogoImage(ctx, tenantID, row.LogoRef)
 	if err != nil {
 		// 校徽读不出来不该让登录页整体失败:名称已经够登录页表达身份,徽记位回落首字块。
-		logging.ErrorContext(ctx, "读取学校校徽失败", err.Error())
+		logging.ErrorContext(ctx, "读取学校校徽失败", err)
 		return TenantBrandDTO{DisplayName: name}, nil
 	}
 	return TenantBrandDTO{DisplayName: name, LogoImage: image}, nil
@@ -253,10 +253,10 @@ func (s *Service) discardReplacedTenantLogo(ctx context.Context, tenantID int64,
 	defer cancel()
 	ref, err := s.tenantLogoObject(tenantID, previous)
 	if err != nil {
-		logging.ErrorContext(ctx, "替换校徽时旧对象引用不在受控前缀", err.Error())
+		logging.ErrorContext(ctx, "替换校徽时旧对象引用不在受控前缀", err)
 		return
 	}
 	if err := s.objects.Delete(ctx, ref.Bucket, ref.Key); err != nil {
-		logging.ErrorContext(ctx, "清理已替换校徽失败", err.Error())
+		logging.ErrorContext(ctx, "清理已替换校徽失败", err)
 	}
 }
