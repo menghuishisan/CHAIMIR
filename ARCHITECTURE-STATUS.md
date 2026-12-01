@@ -44,6 +44,7 @@
 | 发布与 Cilium → Ingress 绑定解析 → 本地证书生成或发布就绪检查 → 目标 TLS Secret | Ingress 持有各自域名和 Secret 绑定；Cilium 独占本地证书与验收 Secret 同步，策略控制器只读取 Harbor CA | 引导和恢复覆盖验收、外部入口和 Harbor；独立修复只校验现有证书并同步固定 Kind 验收目标，私钥清单不落盘 |
 | Cilium `Up`／`Start` → Kind 节点与 CoreDNS → Harbor | Cilium 管理节点 DNS、CA、containerd 和 Pod DNS；凭据同步只管理 Secret | Helm 经宿主网络与只读 kubeconfig 访问目标 API，不另写 Harbor 主机别名；集群运行时拉取工作负载镜像 |
 | Make 引导／同步／Ingress 与 Cilium 引导／恢复／网络验收 → `HarborPullSecret` → 指定集群和命名空间 | 配置指向 Harbor robot 凭据文件；共享模块只负责静态 Secret 投影 | 阶段保留自身命名空间集合和就绪门禁；Ingress 全链使用同一份运行集群 kubeconfig，后端仍独立持有动态命名空间投影 |
+| `dev-up` 或直接 `metrics-up` → 服务端 TLS Secret → Metrics Server Deployment 与 APIService → M2 指标读取 | TLS Secret 持有证书和 CA；Deployment 挂载证书，APIService 使用同一次 Secret 结果中的 CA；kubelet 服务证书仍由集群 CA 签发 | 仅确认缺失才创建；查询失败、材料不全和创建冲突不进入组件应用；恢复入口只等已有 Deployment，不重装插件 |
 | `harbor-up` → 单次 Harbor 引导 → 本地 Chart 与节点预置 → Helm | 引导锁持有 Chart 身份；同一份验签证据持有本次组件与 OCI 摘要 | 本轮专用目录交付 Chart 与 values；在节点验证实际接收的包后导入，并确认 CRI 正式引用后才运行 Helm |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；ConfigMap 的两个键 → 初始化容器 → Nginx 只读文件 → 浏览器启动 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；四套渲染已验证 Web 配置投影及关闭令牌自动挂载和 Service links，远端执行和实际组合尚缺证据 |
@@ -462,6 +463,7 @@
 9. 后台租约：共享首次确认与六处消费者已收敛，迟到确认不得启动工作；五组跟踪测试和纯跟踪源码副本全库测试通过。真实 Worker、数据库锁等待和外部副作用恢复仍归组合验收。
 8. 密钥同步：源轮换按本次输入完整核对，正式发布按本次映射协调与目标 metadata 核对，两类职责各有唯一入口，无集群回归通过；在线后端逐键投影已通过四套渲染，实际 ESO、集群轮换、Pod 注入与运行中消费者恢复仍归组合验收。
    Harbor 拉取凭据投影的 Make 与 Cilium 消费者已收敛，离线门禁覆盖集群目标、阶段命名空间、预拉取标签及失败顺序；真实集群准入、Secret 轮换和工作负载拉取仍归组合验收。
+10. 部署生命周期：离线渲染确认未列入日常入口的 `dev-down` 会把 `chaimir-data`、`chaimir-secrets` 等 Namespace 交给删除操作，而帮助文本只写删除业务资源。需核对独立卸载能力是否仍有真实需求及其数据保留边界。未执行任何删除。
 
 ## 允许平台身份的账号上下文读取收口
 
@@ -1265,3 +1267,10 @@
 - 保留 `policy-controller-up` 为唯一安装入口。配置公钥和 Cilium 已准备的 Harbor CA 都非空且渲染成功后，才检查命名空间并一次提交两份清单；提交失败停止 Helm 和后续策略应用，不承诺跨对象回滚。删除两条直通渲染管道，保留公钥签名、Harbor CA 与共享策略就绪门禁的职责。复核了 `dev-up`、独立安装入口及策略消费的公钥引用；未单独运行代理复审。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh`、Bash 语法、11 项工程审计及 Git 差异检查。覆盖只读取配置公钥、两份清单各自输出后失败、查询输出后失败、已有与缺失命名空间和成功单次提交。
 - NOT_RUN：真实 Helm、Kubernetes 写入与准入控制器、工作负载签名验收、Docker、浏览器和托管 CI。
+
+## Metrics Server TLS 安装
+
+- 基线 `6d7af23f`：真实 Make 配方以替身执行，Secret 查询退出 42 后仍调用证书生成；客户端渲染在输出残片后退出 43，残片仍传入 `kubectl apply`。保留两级 Make 目标并加错误检查仍需要重复查询和提交管道；改用 Kubernetes 的单对象创建，创建冲突即停止，不更新已有证书。
+- `dev-up` 和手工安装共用 `metrics-up`。已存在的 Secret 一次读取三项非空约束并提取 CA，只有确认缺失才生成并创建；组件应用和 CA 绑定成功后才检查 rollout 与指标。删除 `metrics-tls`、`metrics-apply`、旧渲染管道和未消费的 `METRICS_SERVER_VERSION`，不加证书轮换策略。复核 `dev-start` 的只读等待、组件挂载、APIService 校验和 M2 指标不可用语义；未单独运行代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh`，含 12 个新场景、真实 `kubectl` 客户端 dry-run 模板和组件 TLS 约束；`kubectl kustomize` 指标组件、Bash 语法、11 项工程审计、退役入口残留搜索及 Git 差异检查。
+- NOT_RUN：实际证书生成和信任链、Kubernetes 写入、`kubectl top` 真实指标、Docker、数据库、组合、浏览器和托管 CI。未改正式镜像锁。

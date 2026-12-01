@@ -33,7 +33,6 @@ INGRESS_NGINX_DIGEST = $(call locked-digest,infra/ingress-nginx)
 INGRESS_WEBHOOK_CERTGEN_DIGEST = $(call locked-digest,infra/kube-webhook-certgen)
 GVISOR_CHECK_IMAGE = registry.chaimir.io/base/chain-tools@$(call locked-digest,base/chain-tools)
 TLS_DIR := config/chaimir-tls
-METRICS_SERVER_VERSION := v0.8.1
 POLICY_CONTROLLER_VERSION := 0.10.6
 EXTERNAL_SECRETS_MANIFEST := ../images/infra/external-secrets/manifest.yaml
 EXTERNAL_SECRETS_VERSION = $(or $(call read-metadata,(Get-ChaimirYamlValue -Lines (Get-ChaimirYamlBlock -Path '$(EXTERNAL_SECRETS_MANIFEST)' -BlockName upstream) -Key version).TrimStart('v')),$(error $(EXTERNAL_SECRETS_MANIFEST): missing upstream version))
@@ -218,34 +217,26 @@ ingress-up: context-check ## 应用受控命名空间和拉取凭据后安装 in
 	$(ingress-kubectl) -n ingress-nginx get deployment,service,ingressclass
 
 # ---- metrics-server ----
-.PHONY: metrics-tls metrics-apply
-metrics-tls: ## 准备 metrics-server 的受控服务端证书与 CA
+# 查询无输出表示 Secret 不存在；模板用 ! 区分已存在但数据不全。
+.PHONY: metrics-up
+metrics-up: ## 安装官方 metrics-server(生产/标准集群路径,不放宽 kubelet TLS)
 	@set -euo pipefail; \
-	if kubectl -n kube-system get secret metrics-server-tls >/dev/null 2>&1; then \
-		test -n "$$(kubectl -n kube-system get secret metrics-server-tls -o jsonpath='{.data.tls\.crt}')" || { echo "metrics-server-tls 缺少 tls.crt" >&2; exit 1; }; \
-		test -n "$$(kubectl -n kube-system get secret metrics-server-tls -o jsonpath='{.data.tls\.key}')" || { echo "metrics-server-tls 缺少 tls.key" >&2; exit 1; }; \
-		test -n "$$(kubectl -n kube-system get secret metrics-server-tls -o jsonpath='{.data.ca\.crt}')" || { echo "metrics-server-tls 缺少 ca.crt" >&2; exit 1; }; \
-	else \
+	serving_ca='{{with .data}}{{if and (index . "tls.crt") (index . "tls.key") (index . "ca.crt")}}{{index . "ca.crt"}}{{else}}!{{end}}{{else}}!{{end}}'; \
+	ca_bundle=$$(kubectl -n kube-system get secret metrics-server-tls --ignore-not-found -o "go-template=$$serving_ca"); \
+	if [ -z "$$ca_bundle" ]; then \
 		tmp=$$(mktemp -d); \
-		trap 'rm -rf "$$tmp"' EXIT; \
+		trap 'rm -f -- "$$tmp"/{ca.key,ca.crt,ca.srl,tls.key,tls.csr,tls.cnf,tls.crt}; rmdir -- "$$tmp"' EXIT; \
 		docker run --rm --pull never --network none --entrypoint sh --mount "type=bind,source=$$tmp,target=/out" $(GVISOR_CHECK_IMAGE) -ec ' \
 			openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 30 -subj "/CN=Chaimir metrics-server CA" -keyout /out/ca.key -out /out/ca.crt >/dev/null 2>&1; \
 			openssl req -newkey rsa:3072 -nodes -subj "/CN=metrics-server.kube-system.svc" -keyout /out/tls.key -out /out/tls.csr >/dev/null 2>&1; \
 			printf "%s\\n" "[v3_req]" "subjectAltName=DNS:metrics-server,DNS:metrics-server.kube-system,DNS:metrics-server.kube-system.svc,DNS:metrics-server.kube-system.svc.cluster.local" "extendedKeyUsage=serverAuth" > /out/tls.cnf; \
 			openssl x509 -req -sha256 -days 30 -in /out/tls.csr -CA /out/ca.crt -CAkey /out/ca.key -CAcreateserial -out /out/tls.crt -extfile /out/tls.cnf -extensions v3_req >/dev/null 2>&1; \
 		'; \
-		kubectl -n kube-system create secret generic metrics-server-tls --from-file=tls.crt="$$tmp/tls.crt" --from-file=tls.key="$$tmp/tls.key" --from-file=ca.crt="$$tmp/ca.crt" --dry-run=client -o yaml | kubectl apply -f -; \
-	fi
-
-metrics-apply: metrics-tls ## 应用项目固定的 metrics-server 清单并绑定 CA
-	kubectl apply -k components/metrics-server
-	@set -euo pipefail; \
-	ca_bundle=$$(kubectl -n kube-system get secret metrics-server-tls -o jsonpath='{.data.ca\.crt}'); \
-	test -n "$$ca_bundle" || { echo "metrics-server-tls 的 CA 为空" >&2; exit 1; }; \
+		ca_bundle=$$(kubectl -n kube-system create secret generic metrics-server-tls --from-file=tls.crt="$$tmp/tls.crt" --from-file=tls.key="$$tmp/tls.key" --from-file=ca.crt="$$tmp/ca.crt" -o "go-template=$$serving_ca"); \
+	fi; \
+	case "$$ca_bundle" in ''|'!') echo "metrics-server-tls 缺少 tls.crt、tls.key 或 ca.crt" >&2; exit 1;; esac; \
+	kubectl apply -k components/metrics-server; \
 	kubectl patch apiservice v1beta1.metrics.k8s.io --type merge -p "{\"spec\":{\"caBundle\":\"$$ca_bundle\"}}"
-
-.PHONY: metrics-up
-metrics-up: metrics-apply ## 安装官方 metrics-server(生产/标准集群路径,不放宽 kubelet TLS)
 	# 首次按摘要拉取固定上游镜像可能接近三分钟,为镜像拉取和 readiness 保留完整窗口。
 	kubectl -n kube-system rollout status deployment/metrics-server --timeout=300s
 	kubectl top nodes

@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/bin/kubectl.cmd" "$tmp/snapshot.yaml" "$tmp/kubeconfig" "$tmp/ingress-kubeconfig" "$tmp/recovery-trace" "$tmp/pull-trace" "$tmp/pull.env" "$tmp/config.json" "$tmp/cilium-pull.ps1"; rmdir -- "$tmp/bin" "$tmp"' EXIT
+trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/bin/kubectl.cmd" "$tmp/snapshot.yaml" "$tmp/kubeconfig" "$tmp/ingress-kubeconfig" "$tmp/recovery-trace" "$tmp/metrics-trace" "$tmp/pull-trace" "$tmp/pull.env" "$tmp/config.json" "$tmp/cilium-pull.ps1"; rmdir -- "$tmp/bin" "$tmp"' EXIT
 mkdir "$tmp/bin"
 # Make may launch native Windows PowerShell: use a path it can open as well.
 lock="$tmp/lock"
@@ -221,6 +221,88 @@ run_recovery empty || { cat "$tmp/render" >&2; exit 1; }
 run_recovery multiple || { cat "$tmp/render" >&2; exit 1; }
 [[ $(paste -sd ' ' "$tmp/recovery-trace") == 'discover daemonset.apps/first daemonset.apps/second https' ]]
 echo 'PASS recovery requires successful DaemonSet discovery and rollout before HTTPS'
+
+run_metrics() (
+  unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
+  export METRICS_CASE="$1" METRICS_TRACE="$tmp/metrics-trace" KUBECONFIG="$isolated_kubeconfig" METRICS_IMAGE="registry.chaimir.io/base/chain-tools@$digest"
+  : > "$METRICS_TRACE"
+  docker() (
+    printf 'generate\n' >> "$METRICS_TRACE"
+    [[ $1 == run && $3 == --pull && $4 == never && $5 == --network && $6 == none && $9 == --mount && ${11} == "$METRICS_IMAGE" ]] || exit 98
+    if [[ $METRICS_CASE == generate-error ]]; then exit 43; fi
+    local path=${10#type=bind,source=}
+    path=${path%,target=/out}
+    printf 'fixture' > "$path/tls.crt"
+    printf 'fixture' > "$path/tls.key"
+    printf 'fixture CA' > "$path/ca.crt"
+  )
+  kubectl() (
+    local key
+    local -a inputs=()
+    case "$*" in
+      '-n kube-system get secret metrics-server-tls --ignore-not-found -o go-template='*)
+        printf 'probe\n' >> "$METRICS_TRACE"
+        case "$METRICS_CASE" in
+          probe-error) printf 'Zml4dHVyZSBDQQ=='; exit 42 ;;
+          create|generate-error|create-conflict) exit 0 ;;
+        esac
+        for key in tls.crt tls.key ca.crt; do
+          if [[ $METRICS_CASE != "missing-$key" && $METRICS_CASE != empty-secret ]]; then
+            if [[ $key == ca.crt ]]; then inputs+=(--from-literal='ca.crt=fixture CA');
+            else inputs+=("--from-literal=$key=fixture"); fi
+          fi
+        done
+        "$SNAPSHOT_REAL_KUBECTL" -n kube-system create secret generic metrics-server-tls --dry-run=client "${inputs[@]}" -o "$8" ;;
+      '-n kube-system create secret generic metrics-server-tls '*)
+        printf 'create\n' >> "$METRICS_TRACE"
+        [[ $# == 11 && ${10} == -o && ${11} == go-template=* ]] || exit 98
+        local i=7 path
+        for key in tls.crt tls.key ca.crt; do
+          path=${!i}
+          [[ $path == "--from-file=$key="*"/$key" && -s ${path#--from-file=*=} ]] || exit 98
+          i=$((i + 1))
+        done
+        if [[ $METRICS_CASE == create-conflict ]]; then printf 'Zml4dHVyZSBDQQ=='; exit 44; fi
+        "$SNAPSHOT_REAL_KUBECTL" -n kube-system create secret generic metrics-server-tls --dry-run=client \
+          --from-literal=tls.crt=fixture --from-literal=tls.key=fixture --from-literal='ca.crt=fixture CA' -o "${11}" ;;
+      'apply -k components/metrics-server')
+        printf 'apply\n' >> "$METRICS_TRACE"
+        if [[ $METRICS_CASE == apply-error ]]; then exit 45; fi ;;
+      'patch apiservice v1beta1.metrics.k8s.io --type merge -p {"spec":{"caBundle":"Zml4dHVyZSBDQQ=="}}')
+        printf 'bind-ca\n' >> "$METRICS_TRACE"
+        if [[ $METRICS_CASE == bind-error ]]; then exit 46; fi ;;
+      '-n kube-system rollout status deployment/metrics-server --timeout=300s')
+        printf 'rollout\n' >> "$METRICS_TRACE"
+        if [[ $METRICS_CASE == rollout-error ]]; then exit 47; fi ;;
+      'top nodes') printf 'top\n' >> "$METRICS_TRACE" ;;
+      *) printf 'Unexpected metrics kubectl call: %s\n' "$*" >&2; exit 99 ;;
+    esac
+  )
+  export -f docker kubectl
+  make '.SHELLFLAGS=--noprofile -c' "IMAGE_DIGEST_LOCK=$lock" metrics-up > "$tmp/render" 2>&1
+)
+check_metrics() {
+  local scenario=$1 code=$2 trace=$3
+  if run_metrics "$scenario"; then
+    [[ $code == 0 ]] || { echo "Metrics fixture unexpectedly passed: $scenario" >&2; exit 1; }
+  elif [[ $code == 0 ]] || ! grep -Eq "Error $code$" "$tmp/render"; then
+    cat "$tmp/render" >&2
+    exit 1
+  fi
+  [[ $(paste -sd ' ' "$tmp/metrics-trace") == "$trace" ]] || { cat "$tmp/metrics-trace" >&2; exit 1; }
+}
+check_metrics reuse 0 'probe apply bind-ca rollout top'
+check_metrics create 0 'probe generate create apply bind-ca rollout top'
+check_metrics probe-error 42 'probe'
+for part in tls.crt tls.key ca.crt; do check_metrics "missing-$part" 1 'probe'; done
+check_metrics empty-secret 1 'probe'
+check_metrics generate-error 43 'probe generate'
+check_metrics create-conflict 44 'probe generate create'
+check_metrics apply-error 45 'probe apply'
+check_metrics bind-error 46 'probe apply bind-ca'
+check_metrics rollout-error 47 'probe apply bind-ca rollout'
+echo 'PASS metrics installs only with a complete Secret and stops at each failed step'
+
 pull_dir="$tmp"
 if command -v cygpath >/dev/null; then
   pull_dir=$(cygpath -am "$tmp")
@@ -343,6 +425,17 @@ import yaml
 root = Path.cwd().parent
 powershell = shutil.which('pwsh') or shutil.which('powershell')
 assert powershell, 'PowerShell is required for image metadata tests'
+
+metrics = {obj['kind']: obj for obj in yaml.safe_load_all((root / 'deploy/components/metrics-server/metrics-server.yaml').read_bytes())}
+metrics_pod = metrics['Deployment']['spec']['template']['spec']
+metrics_container, = metrics_pod['containers']
+assert '--kubelet-insecure-tls' not in {arg.split('=', 1)[0] for arg in metrics_container['args']}
+assert {'--tls-cert-file=/tls/tls.crt', '--tls-private-key-file=/tls/tls.key'} <= set(metrics_container['args'])
+tls_mount, = [mount for mount in metrics_container['volumeMounts'] if mount['mountPath'] == '/tls']
+assert tls_mount['readOnly'] is True
+tls_volume, = [volume for volume in metrics_pod['volumes'] if volume['name'] == tls_mount['name']]
+assert tls_volume['secret']['secretName'] == 'metrics-server-tls'
+assert not metrics['APIService']['spec'].get('insecureSkipTLSVerify', False)
 
 ingress_ns = yaml.safe_load((root / 'deploy/charts/ingress-nginx/namespace.yaml').read_bytes())
 assert ingress_ns['apiVersion'] == 'v1' and ingress_ns['kind'] == 'Namespace'
