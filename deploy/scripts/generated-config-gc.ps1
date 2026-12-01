@@ -1,5 +1,5 @@
 param(
-    [string]$Context = "kind-chaimir-cilium"
+    [Parameter(Mandatory)][string]$Context
 )
 
 $ErrorActionPreference = "Stop"

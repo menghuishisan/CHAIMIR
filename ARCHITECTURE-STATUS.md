@@ -1301,4 +1301,10 @@
 
 - 基线 `711c8617`：External Secrets 安装的容器化 Helm 和宿主就绪检查读取不同配置；签名控制器也分别解析宿主和容器的集群目标。仅修正 Helm 默认值仍允许两端各选一次，改为安装入口选定一个文件，离线检查 context 及 API 地址，原样传递给准备、Helm 与安装后检查。实际旧 context 查询接受了名称存在但条目缺失的夹具。
 - 本地 `dev-up` 固定 Cilium 运行文件，学校组件安装显式传入单个配置文件；直接发布和独立检查继续采用运维配置。删除部署环境中重复的 Helm 挂载默认值，修正 Harbor 文档指向单独的依赖集群键。反向核对了 Ingress 和本地验收发布复用的预检、Cilium 与 Harbor 的独立挂载、Helm 无集群版本检查；未执行独立代理复审。
-- PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0。原生 `kubectl` 离线验证有效配置及悬空 context，两条实际 Make 安装入口以替身覆盖缺文件、非法配置、缺 API 地址、错误 context、本地与学校成功、Helm 失败，以及 `dev-up` 覆盖调用者配置的干跑。Bash 语法、全库工程审计及 Git 差异检查通过。NOT_RUN：真实 Helm 和 Kubernetes、Docker、数据库、浏览器及托管 CI。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh` 和 `deploy/tests/release.sh` 均退出 0。原生 `kubectl` 离线验证有效配置及悬空 context，两条实际 Make 安装入口以替身覆盖缺文件、非法配置、缺 API 地址、错误 context、本地与学校成功、Helm 失败，以及 `dev-up` 覆盖调用者配置的干跑。Bash 语法、全库工程审计及 Git 差异检查通过。NOT_RUN：真实 Helm 和 Kubernetes、Docker、数据库、浏览器及托管 CI。
+
+## 本地生命周期的集群归属
+
+- 基线 `be5bb138`：用该提交的真实 Make 配方和 Kubernetes 替身复现 `context-check` 接受同名外部 context，继续访问错误目标。逐一修改零散命令仍会让子 Make、PowerShell 和 Helm 各选目标；本地流程改为投影 Cilium 生成的同一运行 kubeconfig，不将其提前传给 Cilium 和 Harbor 引导。
+- 迁移节点检查、恢复的签名准入与 ESO 子 Make、工作负载等待、Registry 两阶段、Ingress、生成配置回收，以及首次引导的 Metrics、gVisor 和密钥同步。学校独立运维入口仍由操作者选择目标。删除隐含宿主文件的运行命令、GC 重复默认 context 和刷新入口的重复 ESO 检查。反向核对独立组件入口、Harbor 前置和本地恢复失败链；未单独运行代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh` 和 `deploy/tests/release.sh` 均退出 0。引导回归覆盖同名异源隔离、恢复失败短路、刷新对 ESO/密钥/GC 的投影、独立学校操作及 Registry 目标绑定。Bash 语法、GC PowerShell AST、工程审计及 Git 差异检查通过。NOT_RUN：真实集群、Docker、数据库、真实组合、浏览器及托管 CI。

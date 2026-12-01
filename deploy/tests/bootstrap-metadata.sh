@@ -103,6 +103,7 @@ export SNAPSHOT_REAL_KUBECTL CSI_RENDERED
 cat > "$tmp/bin/kubectl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+policy_fixture='{"apiVersion":"policy.sigstore.dev/v1beta1","kind":"ClusterImagePolicy","metadata":{"name":"fixture-policy","uid":"fixture","generation":1},"spec":{"mode":"enforce"},"status":{"observedGeneration":1,"conditions":[{"type":"Ready","status":"True"}]}}'
 if [[ -n ${COMPONENT_TRACE:-} ]]; then
   if [[ $KUBECONFIG != "$COMPONENT_CONFIG" ]]; then
     echo 'unexpected host kubeconfig' >&2
@@ -135,12 +136,16 @@ if [[ -n ${COMPONENT_TRACE:-} ]]; then
         'get clusterimagepolicy fixture-policy -o json') echo ready >> "$COMPONENT_TRACE" ;;
         *) exit 99 ;;
       esac
-      printf '%s\n' '{"apiVersion":"policy.sigstore.dev/v1beta1","kind":"ClusterImagePolicy","metadata":{"name":"fixture-policy","uid":"fixture","generation":1},"spec":{"mode":"enforce"},"status":{"observedGeneration":1,"conditions":[{"type":"Ready","status":"True"}]}}' ;;
+      printf '%s\n' "$policy_fixture" ;;
     *) printf 'Unexpected component kubectl call: %s\n' "$*" >&2; exit 99 ;;
   esac
   exit 0
 fi
 if [[ -n ${PULL_TRACE:-} ]]; then
+  if [[ $PULL_CASE != cilium-* && $KUBECONFIG != "$PULL_INGRESS_CONFIG" ]]; then
+    printf 'Unexpected runtime pull projection kubeconfig: %s\n' "$KUBECONFIG" >&2
+    exit 99
+  fi
   pinned=false
   scoped=false
   if [[ ${1:-} == --context ]]; then
@@ -152,8 +157,7 @@ if [[ -n ${PULL_TRACE:-} ]]; then
   if [[ $* != 'config current-context' && $* != 'config view --minify -o jsonpath='* ]]; then [[ $pinned == true ]]; fi
   case "$*" in
     'config current-context'|'config view --minify -o jsonpath='*)
-      if [[ $PULL_CASE == wrong-host-context && $KUBECONFIG != "$PULL_INGRESS_CONFIG" ||
-            $PULL_CASE == wrong-ingress-context && $KUBECONFIG == "$PULL_INGRESS_CONFIG" ]]; then
+      if [[ $PULL_CASE == wrong-runtime-context ]]; then
         printf 'other-context\n'
       else
         printf 'kind-chaimir-cilium\n'
@@ -214,7 +218,31 @@ if [[ -n ${PULL_TRACE:-} ]]; then
   exit 0
 fi
 if [[ -n ${RECOVERY_TRACE:-} ]]; then
+  [[ $KUBECONFIG == "$RECOVERY_CONFIG" ]] || { echo 'unexpected recovery kubeconfig' >&2; exit 99; }
   case "$*" in
+    'config view --minify -o jsonpath='*)
+      echo preflight >> "$RECOVERY_TRACE"
+      if [[ $RECOVERY_CASE == wrong-context ]]; then printf 'school\nhttps://fixture.invalid\n'; else printf 'kind-chaimir-cilium\nhttps://fixture.invalid\n'; fi
+      exit 0 ;;
+    'config current-context') echo kind-chaimir-cilium; exit 0 ;;
+    '--context kind-chaimir-cilium --request-timeout='*)
+      shift 3
+      case "$*" in
+        'create --dry-run=client --validate=false -f - -o json') cat >/dev/null; echo policy >> "$RECOVERY_TRACE" ;;
+        '-n cosign-system rollout status deployment/policy-controller-webhook --timeout='*) exit 0 ;;
+        'apply --dry-run=server -f - -o json') cat >/dev/null ;;
+        'get clusterimagepolicy fixture-policy -o json') ;;
+        *) exit 99 ;;
+      esac
+      printf '%s\n' "$policy_fixture"
+      exit 0 ;;
+    '-n external-secrets rollout status deployment/'*' --timeout=300s') exit 0 ;;
+    'get crd externalsecrets.external-secrets.io secretstores.external-secrets.io') echo eso >> "$RECOVERY_TRACE"; exit 0 ;;
+  esac
+  [[ ${1:-} == --context && $2 == kind-chaimir-cilium ]] || exit 99
+  shift 2
+  case "$*" in
+    'get nodes') echo nodes >> "$RECOVERY_TRACE" ;;
     '-n chaimir-prepull get daemonset -o name')
       printf 'discover\n' >> "$RECOVERY_TRACE"
       if [[ $RECOVERY_CASE != empty ]]; then printf '%s\n' daemonset.apps/first daemonset.apps/second; fi
@@ -325,7 +353,7 @@ dry_run tls
 grep -Fq 'scripts/cilium-cluster.ps1 -Action RuntimeTls' "$tmp/render"
 [[ $(wc -l < "$tmp/render") -eq 1 ]]
 dry_run registry-pull-secret-sync
-[[ $(sed -n '1p' "$tmp/render") == *'kubectl config current-context'*'kind-chaimir-cilium'* ]]
+grep -Fq 'KUBECONFIG="config/supply-chain.kubeconfig" kubectl --context kind-chaimir-cilium get nodes' "$tmp/render"
 grep -Fq -- "-Namespaces 'cosign-system','chaimir-system','chaimir-data','chaimir-prepull'" "$tmp/render"
 dry_run supply-chain-tools-check
 grep -Fq 'run --rm helm version' "$tmp/render"
@@ -344,6 +372,13 @@ dry_run "component-kubeconfig=$isolated_kubeconfig" dev-up dev-refresh || { cat 
 grep -Fq 'scripts/cilium-cluster.ps1 -Action Up' "$tmp/render"
 grep -Fq 'scripts/cilium-cluster.ps1 -Action Start' "$tmp/render"
 [[ $(grep -Fc 'SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="config/supply-chain.kubeconfig"' "$tmp/render") -eq 3 ]]
+[[ $(grep -c 'export KUBECONFIG="config/supply-chain.kubeconfig"' "$tmp/render") -eq 3 ]]
+grep -Fq 'KUBECONFIG="config/supply-chain.kubeconfig" kubectl -n kube-system run gvisor-check' "$tmp/render"
+grep -Fq 'KUBECONFIG="config/supply-chain.kubeconfig" kubectl top nodes' "$tmp/render"
+if grep -E 'KUBECONFIG=.*(cilium-cluster.ps1|harbor-projects-ensure.ps1)' "$tmp/render"; then
+  echo 'runtime kubeconfig leaked into bootstrap or Harbor preparation' >&2
+  exit 1
+fi
 if grep -Fq "$isolated_kubeconfig" "$tmp/render"; then echo 'dev-up accepted a foreign component kubeconfig' >&2; exit 1; fi
 if grep -Eq 'RuntimeTls|create secret tls' "$tmp/render"; then echo 'local workflow repeats TLS sync' >&2; exit 1; fi
 # Lifecycle entry points are checked without invoking a cluster command.
@@ -356,29 +391,58 @@ if grep -Eq 'kubectl| -Action Stop' "$tmp/render"; then echo 'cluster destructio
 if dry_run dev-down; then echo 'partial acceptance overlay uninstall is still callable' >&2; exit 1; fi
 grep -Fq 'No rule to make target' "$tmp/render"
 echo 'PASS local lifecycle separates non-destructive stop from explicit cluster destruction'
-dry_run existing-workloads-wait
-grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
 run_recovery() (
   unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
-  export RECOVERY_CASE="$1" RECOVERY_TRACE="$tmp/recovery-trace" KUBECONFIG="$isolated_kubeconfig"
+  export RECOVERY_CASE="$1" RECOVERY_TRACE="$tmp/recovery-trace" RECOVERY_CONFIG="$dangling_kubeconfig"
   export PATH="$tmp/bin:$PATH"
   : > "$RECOVERY_TRACE"
   function curl.exe { printf 'https\n' >> "$RECOVERY_TRACE"; }
   export -f curl.exe
-  # The policy and ESO gates are covered separately. Exercise the actual wait recipe.
-  make -o policy-controller-check MAKE=true '.SHELLFLAGS=--noprofile -c' existing-workloads-wait > "$tmp/render" 2>&1
+  make -o cilium-cluster-start '.SHELLFLAGS=--noprofile -c' "KUBECONFIG=$isolated_kubeconfig" \
+    "runtime-kubeconfig=$RECOVERY_CONFIG" dev-start > "$tmp/render" 2>&1
 )
+if run_recovery wrong-context; then echo 'wrong runtime kubeconfig accepted by dev-start' >&2; exit 1; fi
+[[ $(cat "$tmp/recovery-trace") == preflight ]]
+recovery_prefix='preflight nodes policy eso discover'
 if run_recovery discovery-error; then echo 'failed DaemonSet discovery accepted' >&2; exit 1; fi
 grep -Fq 'Error 42' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
-[[ $(cat "$tmp/recovery-trace") == discover ]]
+[[ $(paste -sd ' ' "$tmp/recovery-trace") == "$recovery_prefix" ]]
 if run_recovery rollout-error; then echo 'failed DaemonSet rollout accepted' >&2; exit 1; fi
 grep -Fq 'Error 43' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
-[[ $(paste -sd ' ' "$tmp/recovery-trace") == 'discover daemonset.apps/first' ]]
+[[ $(paste -sd ' ' "$tmp/recovery-trace") == "$recovery_prefix daemonset.apps/first" ]]
 run_recovery empty || { cat "$tmp/render" >&2; exit 1; }
-[[ $(paste -sd ' ' "$tmp/recovery-trace") == 'discover https' ]]
+[[ $(paste -sd ' ' "$tmp/recovery-trace") == "$recovery_prefix https" ]]
 run_recovery multiple || { cat "$tmp/render" >&2; exit 1; }
-[[ $(paste -sd ' ' "$tmp/recovery-trace") == 'discover daemonset.apps/first daemonset.apps/second https' ]]
-echo 'PASS recovery requires successful DaemonSet discovery and rollout before HTTPS'
+[[ $(paste -sd ' ' "$tmp/recovery-trace") == "$recovery_prefix daemonset.apps/first daemonset.apps/second https" ]]
+echo 'PASS recovery fixes every cluster check to the runtime kubeconfig and waits for DaemonSets before HTTPS'
+
+run_local_config_updates() (
+  unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
+  export RECOVERY_CONFIG="$1" RECOVERY_CASE="$2" RECOVERY_TRACE="$tmp/recovery-trace" PATH="$tmp/bin:$PATH"
+  export SECRET_FIXTURE="$isolated_kubeconfig"
+  : > "$RECOVERY_TRACE"
+  powershell() {
+    [[ $KUBECONFIG == "$RECOVERY_CONFIG" && $# == 7 && $1 == -NoProfile && $4 == -File ]] || return 99
+    case "$5 $6 $7" in
+      "scripts/configure-secret-source.ps1 -SecretEnvPath $SECRET_FIXTURE") echo source >> "$RECOVERY_TRACE" ;;
+      'scripts/generated-config-gc.ps1 -Context kind-chaimir-cilium') echo gc >> "$RECOVERY_TRACE" ;;
+      *) return 99 ;;
+    esac
+  }
+  export -f powershell
+  make -o cilium-cluster-start -o registry-pull-secret-bootstrap -o release-acceptance '.SHELLFLAGS=--noprofile -c' \
+    "KUBECONFIG=$isolated_kubeconfig" "runtime-kubeconfig=$dangling_kubeconfig" "SECRET_SOURCE_FILE=$isolated_kubeconfig" \
+    "$3" > "$tmp/render" 2>&1
+)
+run_local_config_updates "$dangling_kubeconfig" success dev-refresh || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/recovery-trace") == 'preflight nodes eso source gc' ]]
+if run_local_config_updates "$dangling_kubeconfig" wrong-context generated-config-gc; then
+  echo 'wrong runtime context accepted by generated-config-gc' >&2; exit 1
+fi
+[[ $(cat "$tmp/recovery-trace") == preflight ]]
+run_local_config_updates "$isolated_kubeconfig" success secret-source-up || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/recovery-trace") == 'eso source' ]]
+echo 'PASS local refresh pins its ESO check, secret sync and GC; standalone school secret sync follows the operator'
 
 run_metrics() (
   unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
@@ -539,16 +603,15 @@ run_pull_projection() (
     printf 'helm\n' >> "$PULL_TRACE"
   }
   export -f fake_helm
-  make -o harbor-projects-ensure '.SHELLFLAGS=--noprofile -c' "IMAGE_DIGEST_LOCK=$lock" \
+  make -j2 -o harbor-projects-ensure '.SHELLFLAGS=--noprofile -c' "IMAGE_DIGEST_LOCK=$lock" \
     "SUPPLY_CHAIN_CONFIG=$pull_dir/pull.env" "runtime-kubeconfig=$PULL_INGRESS_CONFIG" SUPPLY_CHAIN_COMPOSE=fake_helm "$2" > "$tmp/render" 2>&1
 )
 run_ingress() { run_pull_projection "$1" ingress-up; }
 for projection in ingress-up registry-pull-secret-bootstrap registry-pull-secret-sync; do
-  if run_pull_projection wrong-host-context "$projection"; then echo "wrong host context accepted by $projection" >&2; exit 1; fi
+  if run_pull_projection wrong-runtime-context "$projection"; then echo "wrong runtime context accepted by $projection" >&2; exit 1; fi
+  grep -Fq 'kind-chaimir-cilium' "$tmp/render"
   [[ ! -s $tmp/pull-trace ]]
 done
-if run_ingress wrong-ingress-context; then echo 'wrong Ingress kubeconfig context accepted' >&2; exit 1; fi
-[[ ! -s $tmp/pull-trace ]]
 if run_ingress missing-credential; then echo 'missing Ingress credential accepted' >&2; exit 1; fi
 grep -Fq 'Harbor pull credential file is missing' "$tmp/render"
 [[ ! -s $tmp/pull-trace ]]

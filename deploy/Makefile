@@ -23,10 +23,9 @@ metadata-command = $(metadata-shell) -NoProfile -Command "Import-Module ../image
 read-metadata = $(shell $(call metadata-command,$(1)))
 comma := ,
 runtime-context := kind-chaimir-cilium
-runtime-kubectl := kubectl --context $(runtime-context)
 runtime-kubeconfig := config/supply-chain.kubeconfig
 with-runtime-kubeconfig := KUBECONFIG="$(runtime-kubeconfig)"
-runtime-file-kubectl := $(with-runtime-kubeconfig) $(runtime-kubectl)
+runtime-file-kubectl := $(with-runtime-kubeconfig) kubectl --context $(runtime-context)
 component-kubeconfig ?= $(runtime-kubeconfig)
 with-component-kubeconfig = KUBECONFIG="$(component-kubeconfig)"
 component-helm = SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$(component-kubeconfig)" $(SUPPLY_CHAIN_COMPOSE)
@@ -40,7 +39,7 @@ check-kubeconfig = set -eu; file="$(1)"; \
 	if test "$$file" = "$(runtime-kubeconfig)" && test "$$current" != "$(runtime-context)"; then \
 		echo "$$file 的当前 context 必须为 $(runtime-context)" >&2; exit 1; \
 	fi
-sync-harbor-pull = $(metadata-shell) -NoProfile -Command "& { Import-Module ./scripts/lib/HarborPullSecret.psm1 -ErrorAction Stop; Sync-HarborPullSecrets -CredentialPath (Get-HarborPullConfigPath -ConfigPath '$(SUPPLY_CHAIN_CONFIG)') -Context '$(runtime-context)' -Namespaces $(1) $(2) }"
+sync-harbor-pull = $(with-runtime-kubeconfig) $(metadata-shell) -NoProfile -Command "& { Import-Module ./scripts/lib/HarborPullSecret.psm1 -ErrorAction Stop; Sync-HarborPullSecrets -CredentialPath (Get-HarborPullConfigPath -ConfigPath '$(SUPPLY_CHAIN_CONFIG)') -Context '$(runtime-context)' -Namespaces $(1) $(2) }"
 locked-digest = $(or $(call read-metadata,(Read-ChaimirDigestLock -Path '$(IMAGE_DIGEST_LOCK)' -Required)['$(1)']),$(error $(IMAGE_DIGEST_LOCK): missing or invalid digest for $(1)))
 INGRESS_NGINX_DIGEST = $(call locked-digest,infra/ingress-nginx)
 INGRESS_WEBHOOK_CERTGEN_DIGEST = $(call locked-digest,infra/kube-webhook-certgen)
@@ -114,6 +113,8 @@ cilium-cluster-stop: ## 暂停项目 Kind 节点,保留数据库进程、volume 
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Stop
 
 .PHONY: dev-up
+# Applied only by shared component recipes, not exported to Cilium or Harbor bootstrap.
+dev-up dev-refresh: override local-component-target := $(with-runtime-kubeconfig)
 dev-up: override component-kubeconfig = $(runtime-kubeconfig)
 dev-up: cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 按统一生产安全基线拉起完整平台和验收夹具
 	@echo "环境就绪。前端: https://www.chaimir.io (需将 www.chaimir.io 指向 127.0.0.1 并信任 config/chaimir-tls/tls.crt)"
@@ -123,7 +124,7 @@ dev-start: cilium-cluster-start context-check existing-workloads-wait ## 快速�
 	@echo "环境已启动。前端: https://www.chaimir.io"
 
 .PHONY: dev-refresh
-dev-refresh: cilium-cluster-start context-check external-secrets-check secret-source-up registry-pull-secret-bootstrap release-acceptance generated-config-gc ## 刷新应用与迁移,保留已有业务数据和验收进度
+dev-refresh: cilium-cluster-start context-check secret-source-up registry-pull-secret-bootstrap release-acceptance generated-config-gc ## 刷新应用与迁移,保留已有业务数据和验收进度
 	@echo "环境已刷新。前端: https://www.chaimir.io"
 
 .PHONY: dev-stop
@@ -131,33 +132,33 @@ dev-stop: cilium-cluster-stop ## 暂停项目环境但保留数据库进程、vo
 	@echo "环境已停止。下次执行 make dev-start 恢复。"
 
 .PHONY: context-check
-context-check: ## 显示并校验当前 Kubernetes context
-	@current=$$(kubectl config current-context) && test "$$current" = "$(runtime-context)" || { echo "当前 context 必须是 $(runtime-context)"; exit 1; }
-	$(runtime-kubectl) get nodes
+context-check: runtime-kubeconfig-check ## 校验本地运行集群并显示节点
+	$(runtime-file-kubectl) get nodes
 
 .PHONY: runtime-kubeconfig-check
 runtime-kubeconfig-check:
 	@$(call check-kubeconfig,$(runtime-kubeconfig))
 
 .PHONY: existing-workloads-wait
-existing-workloads-wait: policy-controller-check ## 等待已部署的生产安全组件与平台工作负载恢复,不修改资源
-	@kubectl -n chaimir-system get deployment/chaimir-backend deployment/chaimir-frontend deployment/chaimir-sandbox-rbac-provisioner >/dev/null 2>&1 || { echo "平台工作负载尚未完成首次部署;请执行 make dev-up"; exit 1; }
-	$(MAKE) external-secrets-check
-	kubectl -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s
-	kubectl -n kube-system rollout status deployment/metrics-server --timeout=180s
-	kubectl get runtimeclass gvisor
-	kubectl -n chaimir-data rollout status statefulset/postgres --timeout=180s
-	kubectl -n chaimir-data rollout status statefulset/redis --timeout=120s
-	kubectl -n chaimir-data rollout status statefulset/nats --timeout=120s
-	kubectl -n chaimir-data rollout status statefulset/rustfs --timeout=120s
-	kubectl -n chaimir-data rollout status statefulset/clamav --timeout=300s
-	kubectl -n chaimir-system rollout status deployment/chaimir-backend --timeout=180s
-	kubectl -n chaimir-system rollout status deployment/chaimir-frontend --timeout=180s
-	kubectl -n chaimir-system rollout status deployment/chaimir-sandbox-rbac-provisioner --timeout=180s
-	@daemonsets=$$(kubectl -n chaimir-prepull get daemonset -o name) || exit; \
+existing-workloads-wait: runtime-kubeconfig-check ## 等待本地生产安全组件与平台工作负载恢复,不修改资源
+	$(MAKE) policy-controller-check $(with-runtime-kubeconfig)
+	@$(runtime-file-kubectl) -n chaimir-system get deployment/chaimir-backend deployment/chaimir-frontend deployment/chaimir-sandbox-rbac-provisioner >/dev/null 2>&1 || { echo "平台工作负载尚未完成首次部署;请执行 make dev-up"; exit 1; }
+	$(MAKE) external-secrets-check $(with-runtime-kubeconfig)
+	$(runtime-file-kubectl) -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s
+	$(runtime-file-kubectl) -n kube-system rollout status deployment/metrics-server --timeout=180s
+	$(runtime-file-kubectl) get runtimeclass gvisor
+	$(runtime-file-kubectl) -n chaimir-data rollout status statefulset/postgres --timeout=180s
+	$(runtime-file-kubectl) -n chaimir-data rollout status statefulset/redis --timeout=120s
+	$(runtime-file-kubectl) -n chaimir-data rollout status statefulset/nats --timeout=120s
+	$(runtime-file-kubectl) -n chaimir-data rollout status statefulset/rustfs --timeout=120s
+	$(runtime-file-kubectl) -n chaimir-data rollout status statefulset/clamav --timeout=300s
+	$(runtime-file-kubectl) -n chaimir-system rollout status deployment/chaimir-backend --timeout=180s
+	$(runtime-file-kubectl) -n chaimir-system rollout status deployment/chaimir-frontend --timeout=180s
+	$(runtime-file-kubectl) -n chaimir-system rollout status deployment/chaimir-sandbox-rbac-provisioner --timeout=180s
+	@daemonsets=$$($(runtime-file-kubectl) -n chaimir-prepull get daemonset -o name) || exit; \
 	while IFS= read -r daemonset; do \
 		[ -n "$$daemonset" ] || continue; \
-		kubectl -n chaimir-prepull rollout status "$$daemonset" --timeout=900s || exit; \
+		$(runtime-file-kubectl) -n chaimir-prepull rollout status "$$daemonset" --timeout=900s || exit; \
 	done <<< "$$daemonsets"
 	@curl.exe --fail --silent --show-error --cacert "$(TLS_DIR)/tls.crt" https://www.chaimir.io/healthz >/dev/null
 
@@ -192,27 +193,29 @@ external-secrets-check: ## 校验 External Secrets Operator、Webhook 和 CRD �
 	kubectl get crd externalsecrets.external-secrets.io secretstores.external-secrets.io
 
 .PHONY: secret-source-up
-secret-source-up: external-secrets-check ## 更新受控密钥源并等待同步链路可用
+secret-source-up: ## 更新受控密钥源并等待同步链路可用
+	$(MAKE) external-secrets-check $(local-component-target)
 	@test -f "$(SECRET_SOURCE_FILE)" || { echo "缺少受控密钥输入 $(SECRET_SOURCE_FILE)"; exit 1; }
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/configure-secret-source.ps1 -SecretEnvPath "$(SECRET_SOURCE_FILE)"
+	$(local-component-target) powershell -NoProfile -ExecutionPolicy Bypass -File scripts/configure-secret-source.ps1 -SecretEnvPath "$(SECRET_SOURCE_FILE)"
 
 .PHONY: registry-pull-secret-bootstrap
 registry-pull-secret-bootstrap: context-check ## 在签名准入前创建静态命名空间并同步工作负载 pull 凭据
-	$(runtime-kubectl) apply -f base/namespaces/namespaces.yaml
-	@set -eu; manifest=$$($(runtime-kubectl) create namespace external-secrets --dry-run=client -o yaml); printf '%s\n' "$$manifest" | $(runtime-kubectl) apply -f -
+	$(runtime-file-kubectl) apply -f base/namespaces/namespaces.yaml
+	@set -eu; manifest=$$($(runtime-file-kubectl) create namespace external-secrets --dry-run=client -o yaml); printf '%s\n' "$$manifest" | $(runtime-file-kubectl) apply -f -
 	$(call sync-harbor-pull,'external-secrets'$(comma)'chaimir-system'$(comma)'chaimir-data'$(comma)'chaimir-prepull')
 
 .PHONY: registry-pull-secret-sync
+.NOTPARALLEL: registry-pull-secret-sync
 registry-pull-secret-sync: context-check harbor-projects-ensure ## 同步唯一 Harbor pull 凭据并刷新签名准入控制器
 	$(call sync-harbor-pull,'cosign-system'$(comma)'chaimir-system'$(comma)'chaimir-data'$(comma)'chaimir-prepull')
-	$(runtime-kubectl) -n cosign-system rollout restart deployment/policy-controller-webhook
-	$(runtime-kubectl) -n cosign-system rollout status deployment/policy-controller-webhook --timeout=180s
+	$(runtime-file-kubectl) -n cosign-system rollout restart deployment/policy-controller-webhook
+	$(runtime-file-kubectl) -n cosign-system rollout status deployment/policy-controller-webhook --timeout=180s
 
 # ---- ingress-nginx ----
 # The pinned Chart and controller image must stay in the same controller version family.
 .PHONY: ingress-up
-ingress-up: context-check runtime-kubeconfig-check ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
-	$(with-runtime-kubeconfig) $(call sync-harbor-pull,'ingress-nginx',-NamespaceManifestPath 'charts/ingress-nginx/namespace.yaml')
+ingress-up: context-check ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
+	$(call sync-harbor-pull,'ingress-nginx',-NamespaceManifestPath 'charts/ingress-nginx/namespace.yaml')
 	SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$(runtime-kubeconfig)" $(SUPPLY_CHAIN_COMPOSE) run --rm \
 		-e INGRESS_NGINX_DIGEST=$(INGRESS_NGINX_DIGEST) \
 		-e INGRESS_WEBHOOK_CERTGEN_DIGEST=$(INGRESS_WEBHOOK_CERTGEN_DIGEST) --entrypoint sh helm -lc 'set -eu; \
@@ -238,6 +241,7 @@ ingress-up: context-check runtime-kubeconfig-check ## 应用受控命名空间�
 .PHONY: metrics-up
 metrics-up: ## 安装官方 metrics-server(生产/标准集群路径,不放宽 kubelet TLS)
 	@set -euo pipefail; \
+	$(if $(local-component-target),export $(local-component-target);) \
 	serving_ca='{{with .data}}{{if and (index . "tls.crt") (index . "tls.key") (index . "ca.crt")}}{{index . "ca.crt"}}{{else}}!{{end}}{{else}}!{{end}}'; \
 	ca_bundle=$$(kubectl -n kube-system get secret metrics-server-tls --ignore-not-found -o "go-template=$$serving_ca"); \
 	if [ -z "$$ca_bundle" ]; then \
@@ -255,8 +259,8 @@ metrics-up: ## 安装官方 metrics-server(生产/标准集群路径,不放宽 k
 	kubectl apply -k components/metrics-server; \
 	kubectl patch apiservice v1beta1.metrics.k8s.io --type merge -p "{\"spec\":{\"caBundle\":\"$$ca_bundle\"}}"
 	# 首次按摘要拉取固定上游镜像可能接近三分钟,为镜像拉取和 readiness 保留完整窗口。
-	kubectl -n kube-system rollout status deployment/metrics-server --timeout=300s
-	kubectl top nodes
+	$(local-component-target) kubectl -n kube-system rollout status deployment/metrics-server --timeout=300s
+	$(local-component-target) kubectl top nodes
 
 # ---- CSI VolumeSnapshot ----
 .PHONY: snapshot-up
@@ -279,6 +283,7 @@ snapshot-check: ## 检查集群是否具备 M2 快照前置能力(CRD/controller
 .PHONY: gvisor-up
 gvisor-up: ## 在自管 Kind 节点安装固定 gVisor 二进制并注册 containerd 运行时
 	@set -euo pipefail; \
+	$(if $(local-component-target),export $(local-component-target);) \
 	nodes=$$(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); \
 	needs_install=0; \
 	for node in $$nodes; do \
@@ -313,9 +318,9 @@ gvisor-up: ## 在自管 Kind 节点安装固定 gVisor 二进制并注册 contai
 
 .PHONY: gvisor-check
 gvisor-check: ## 校验 RuntimeClass 就绪并起一个 gVisor 测试 Pod 验证内核隔离
-	kubectl get runtimeclass gvisor
-	kubectl -n kube-system delete pod gvisor-check --ignore-not-found --wait=true
-	kubectl -n kube-system run gvisor-check --rm -i --restart=Never --image=$(GVISOR_CHECK_IMAGE) \
+	$(local-component-target) kubectl get runtimeclass gvisor
+	$(local-component-target) kubectl -n kube-system delete pod gvisor-check --ignore-not-found --wait=true
+	$(local-component-target) kubectl -n kube-system run gvisor-check --rm -i --restart=Never --image=$(GVISOR_CHECK_IMAGE) \
 		--overrides='{"spec":{"runtimeClassName":"gvisor","imagePullSecrets":[{"name":"chaimir-harbor-pull"}]}}' -- dmesg | grep -i gvisor \
 		&& echo "gVisor 隔离生效" || { echo "未检测到 gVisor,请确认节点已装 runsc"; exit 1; }
 
@@ -379,8 +384,8 @@ tls: ## 校验现有 HTTPS 证书并补写固定验收集群的 TLS Secret
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action RuntimeTls
 
 .PHONY: generated-config-gc
-generated-config-gc: ## 按当前工作负载引用清理未使用的生成 ConfigMap
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/generated-config-gc.ps1 -Context kind-chaimir-cilium
+generated-config-gc: runtime-kubeconfig-check ## 按本地工作负载引用清理未使用的生成 ConfigMap
+	$(with-runtime-kubeconfig) powershell -NoProfile -ExecutionPolicy Bypass -File scripts/generated-config-gc.ps1 -Context $(runtime-context)
 
 # ---- 镜像供应链工具与 Harbor(可选,本地/私有化私有仓)----
 .PHONY: supply-chain-image-input-check
