@@ -122,6 +122,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import yaml
 
 root = Path.cwd().parent
@@ -902,13 +903,21 @@ function Invoke-ChaimirProcess {
         if ($password) { $expectedOptions += '|--env|COSIGN_PASSWORD' }
         if ($operation -ceq 'attest') {
             $ref = $Arguments[-1]
-            $name = ($ref.Substring($ref.IndexOf('/') + 1).Split('@')[0]).Replace('/', '-')
+            $name = ($ref.Substring($ref.IndexOf('/') + 1).Split('@')[0]).Replace('/', '_')
             $predicate = Join-Path $Environment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] "sbom/$name.cdx.json"
             $expectedOptions += "|--volume|${predicate}:/predicate.json:ro"
             if ($Arguments[[Array]::IndexOf($Arguments, '--predicate') + 1] -cne '/predicate.json' -or
                 [IO.File]::ReadAllText($predicate) -cne $ref) { throw 'Cosign must sign the SBOM produced for this digest' }
         }
         if ($options -cne $expectedOptions) { throw "Wrong Cosign options for ${operation}: $options" }
+        if ($operation -ceq 'sign' -and $env:ATTESTATION_SIGN_GATE) {
+            [IO.File]::WriteAllText("$env:ATTESTATION_SIGN_GATE.ready", '')
+            $deadline = [DateTime]::UtcNow.AddSeconds(45)
+            while (-not [IO.File]::Exists("$env:ATTESTATION_SIGN_GATE.go")) {
+                if ([DateTime]::UtcNow -ge $deadline) { throw 'Timed out waiting for the interleaved attestation' }
+                Start-Sleep -Milliseconds 25
+            }
+        }
     } else { throw 'Unexpected Compose tool' }
     if ($password) {
         if ($Environment['COSIGN_PASSWORD'] -cne 'fixture') { throw 'Cosign did not receive the configured signing password' }
@@ -967,15 +976,26 @@ function Invoke-ChaimirProcess {
                    '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -ToolMaxAttempts 1 -ToolTimeoutSeconds 17')
         delivery = repo / 'proof/delivery/fragments'
 
-        def attest(fail=False, invocation=command, drift=False, env_drift=0, key_path=key_dir, omit_sbom=False):
-            return subprocess.run([powershell, '-NoProfile', '-Command', invocation], cwd=repo, capture_output=True,
-                                  env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log), 'EXPECTED_CONFIG': str(config),
-                                                    'EXPECTED_KEY_DIR': str(key_path), 'EXPECTED_COSIGN_IMAGE': f'{registry}/cosign@{digest}',
-                                                    'SUPPLY_CHAIN_COSIGN_IMAGE': 'ignored.example.test/cosign:mutable',
-                                                    'OMIT_SBOM': '1' if omit_sbom else '0',
-                                                    'FAIL_VERIFY': '1' if fail else '0',
-                                                    'DRIFT_LOCK': '1' if drift else '0',
-                                                    'DRIFT_ENV': str(env_drift)})
+        def start_attestation(fail=False, invocation=command, drift=False, env_drift=0, key_path=key_dir, omit_sbom=False, sign_gate=''):
+            return subprocess.Popen([powershell, '-NoProfile', '-Command', invocation], cwd=repo,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log), 'EXPECTED_CONFIG': str(config),
+                                                      'EXPECTED_KEY_DIR': str(key_path), 'EXPECTED_COSIGN_IMAGE': f'{registry}/cosign@{digest}',
+                                                      'SUPPLY_CHAIN_COSIGN_IMAGE': 'ignored.example.test/cosign:mutable',
+                                                      'ATTESTATION_SIGN_GATE': sign_gate,
+                                                      'OMIT_SBOM': '1' if omit_sbom else '0',
+                                                      'FAIL_VERIFY': '1' if fail else '0',
+                                                      'DRIFT_LOCK': '1' if drift else '0',
+                                                      'DRIFT_ENV': str(env_drift)})
+
+        def attest(**options):
+            with start_attestation(**options) as process:
+                stdout, stderr = process.communicate()
+                return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+
+        def evidence_path(result, name):
+            prefix = name + '='
+            return Path(next(line[len(prefix):] for line in result.stdout.decode('utf-8').splitlines() if line.startswith(prefix)))
 
         candidates.write_bytes(lock_entries[0])
         result = attest()
@@ -983,8 +1003,8 @@ function Invoke-ChaimirProcess {
         assert not tool_log.exists() and not delivery.exists(), result
         candidates.write_bytes(b''.join(lock_entries))
         result = attest(fail=True)
-        assert result.returncode != 0 and tool_log.exists() and not delivery.exists(), (
-            result, (repo / 'proof/image-attestations-blocked.json').read_text(encoding='utf-8'))
+        assert result.returncode != 0 and tool_log.exists() and not delivery.exists(), result
+        assert evidence_path(result, 'blocked_json').is_file(), result
         calls = tool_log.read_text(encoding='ascii')
         assert calls.count(' verify-attestation ') == 2, calls
         result = attest()
@@ -994,6 +1014,32 @@ function Invoke-ChaimirProcess {
         result = attest()
         assert result.returncode != 0 and tool_log.read_bytes() == calls, result
         assert expected == {file.name: file.read_bytes() for file in delivery.iterdir()}
+
+        other_digest = 'sha256:' + 'c' * 64
+        (repo / 'other.lock').write_text(f'service/backend {other_digest}\n', encoding='ascii')
+        outer = command.replace('@("service/backend", "service/frontend")', '@("service/backend")').replace('delivery/fragments', 'outer')
+        inner = outer.replace('./candidate.lock', './other.lock').replace('-DigestFragmentsDir outer', '-DigestFragmentsDir inner')
+        gate = repo / 'sign'
+        with start_attestation(invocation=outer, sign_gate=str(gate)) as process:
+            try:
+                deadline = time.monotonic() + 20
+                while not gate.with_suffix('.ready').exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.025)
+                assert gate.with_suffix('.ready').exists(), 'First attestation did not reach signing'
+                second = attest(invocation=inner)
+                assert second.returncode == 0, second
+            finally:
+                gate.with_suffix('.go').touch()
+            stdout, stderr = process.communicate()
+            result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+        assert result.returncode == 0, (result, evidence_path(result, 'blocked_json').read_text(encoding='utf-8'))
+        assert evidence_path(result, 'summary').parent != evidence_path(second, 'summary').parent
+        for run, execution, expected_digest in (('outer', result, digest), ('inner', second, other_digest)):
+            ref = f'{registry}/service/backend@{expected_digest}'
+            assert (repo / f'proof/{run}/service_backend.lock').read_text(encoding='ascii') == ref + '\n'
+            assert (evidence_path(execution, 'sbom_dir') / 'service_backend.cdx.json').read_text(encoding='ascii') == ref
+            assert json.loads(evidence_path(execution, 'json').read_bytes())[0]['image_url'] == ref
+        calls = tool_log.read_bytes()
 
         original_config = config.read_text(encoding='ascii')
         new_keys = key_dir.with_name('new cosign')
@@ -1028,11 +1074,13 @@ function Invoke-ChaimirProcess {
         result = attest(invocation=upstream_command.replace('-DigestFragmentsDir delivery/fragments ', ''))
         assert result.returncode != 0 and b'DigestFragmentsDir' in result.stderr, result
         assert tool_log.read_bytes() == calls and not upstream_fragments.exists(), result
-        stale_sbom = repo / 'upstream-proof/sbom/infra-upstream.cdx.json'
+        stale_sbom = repo / 'upstream-proof/sbom/infra_upstream.cdx.json'
         stale_sbom.parent.mkdir(parents=True)
         stale_sbom.write_bytes(b'old SBOM')
         result = attest(invocation=upstream_command, omit_sbom=True)
-        assert result.returncode != 0 and not upstream_fragments.exists() and not stale_sbom.exists(), result
+        assert result.returncode != 0 and not upstream_fragments.exists(), result
+        assert stale_sbom.read_bytes() == b'old SBOM'
+        assert not (evidence_path(result, 'sbom_dir') / stale_sbom.name).exists()
         omitted_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
         assert len(omitted_calls) == 2 and all(' trivy image ' in line for line in omitted_calls), omitted_calls
         calls = tool_log.read_bytes()

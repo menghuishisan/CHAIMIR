@@ -172,6 +172,8 @@ M2 快照能力分为两层:通用 `VolumeSnapshot` CRD/snapshot-controller 与�
 
 同一组 `-Images`（例如 `@('service/backend', 'service/migrate')`）依次传给构建、回拉和验签。构建 `images/build-images.ps1` 用 `-DigestLockOut <本次候选锁>` 写候选结果；回拉 `images/pull-images.ps1` 和验签 `deploy/scripts/image-attestations-generate.ps1` 都用 `-DigestLock <本次候选锁>`。验签另传 `-DigestFragmentsDir <本次新目录>`（可用绝对路径，相对路径以证据目录为基准）。成功后将输出的 `digest_fragments_dir` 传给 `images/sync-image-metadata.ps1 -FragmentsPath`，更新正式锁、所属 Kustomize 引用和静态准入证明。片段契约和禁用的旁路见[镜像构建规范](../docs/总-镜像与容器设计.md#十二构建规范)。最后仍执行 `make dev-refresh`；只有 digest 变化的工作负载才滚动更新。
 
+`-EvidenceDir` 指定证据根目录。每次重证在其中创建独立的运行目录，Trivy 只写入本次目录，Cosign 只读本次生成的 SBOM。日志、报告和汇总以输出路径为准；不会覆盖其他调用的本地证据。候选片段仍交付到显式指定的 `-DigestFragmentsDir`，不从证据文件推断发布资格。
+
 ## Harbor 与供应链工具
 
 Harbor 是供应链启动根，不是平台的 `images/` 运行期镜像。按 [Harbor 引导说明](charts/harbor/README.md)暂存锁定的 Chart 归档和已签名的 OCI 引导包；组件与运行门禁见[镜像与容器设计](../docs/总-镜像与容器设计.md#harbor-供应链引导组件)。Helm 本身不安装到宿主机。先在 `config/chaimir.env` 填写 `SUPPLY_CHAIN_KUBECONFIG_HOST_PATH`,复制 `config/supply-chain.secret.env.example` 为 `config/supply-chain.secret.env` 并填写 Harbor 管理员密码、robot 凭据和 Cosign 私钥口令,再执行:

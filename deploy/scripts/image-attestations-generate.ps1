@@ -74,14 +74,6 @@ $EvidenceDir = if ([System.IO.Path]::IsPathRooted($EvidenceDir)) {
 } else {
     [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $EvidenceDir))
 }
-# Remove-ArtifactIfPresent 只清理本轮明确命名的旧产物；删除失败必须阻断证明流程。
-function Remove-ArtifactIfPresent {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
-    }
-}
-
 if ($deliverFragments) {
     $DigestFragmentsDir = if ([System.IO.Path]::IsPathRooted($DigestFragmentsDir)) {
         [System.IO.Path]::GetFullPath($DigestFragmentsDir)
@@ -215,7 +207,6 @@ foreach ($toolImageKey in @("SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_HELM_IMAG
     }
 }
 $toolEnvironment['SUPPLY_CHAIN_COSIGN_IMAGE'] = $config['SUPPLY_CHAIN_COSIGN_IMAGE']
-$toolEnvironment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] = $EvidenceDir
 
 $digestItems = Read-ChaimirDigestLock -Path $DigestLock -Required
 $selectedImages = if ($Images.Count -gt 0) { $Images } else { $digestItems.Keys }
@@ -240,6 +231,9 @@ $items = @($selectedImages | Sort-Object | ForEach-Object {
 })
 
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
+$runDirectory = Join-Path $EvidenceDir ('attestation-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $runDirectory | Out-Null
+$toolEnvironment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] = $runDirectory
 $cosignDir = Resolve-DeployPath -Value $config["SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"]
 $cosignKey = Join-Path $cosignDir "cosign.key"
 $cosignPub = Join-Path $cosignDir "cosign.pub"
@@ -259,16 +253,14 @@ if (-not [string]::IsNullOrWhiteSpace($dockerConfigDir)) {
     }
 }
 
-$scanLog = Join-Path $EvidenceDir "image-attestations-trivy.log"
-$signLog = Join-Path $EvidenceDir "image-attestations-cosign.log"
-$sbomDir = Join-Path $EvidenceDir "sbom"
-$trivyDir = Join-Path $EvidenceDir "trivy"
+$scanLog = Join-Path $runDirectory "image-attestations-trivy.log"
+$signLog = Join-Path $runDirectory "image-attestations-cosign.log"
+$sbomDir = Join-Path $runDirectory "sbom"
+$trivyDir = Join-Path $runDirectory "trivy"
 New-Item -ItemType Directory -Force -Path $sbomDir | Out-Null
 New-Item -ItemType Directory -Force -Path $trivyDir | Out-Null
-$jsonPath = Join-Path $EvidenceDir "platform-image-attestations.json"
-$summaryPath = Join-Path $EvidenceDir "image-attestations-summary.txt"
-Remove-ArtifactIfPresent -Path $scanLog
-Remove-ArtifactIfPresent -Path $signLog
+$jsonPath = Join-Path $runDirectory "platform-image-attestations.json"
+$summaryPath = Join-Path $runDirectory "image-attestations-summary.txt"
 
 $blockedItems = [System.Collections.Generic.List[object]]::new()
 $attestations = [System.Collections.Generic.List[object]]::new()
@@ -286,7 +278,8 @@ foreach ($item in $items) {
     }
     $toolRef = "$registryEndpoint/$($item.Image)@$($item.Digest)"
     $canonicalRef = "$registry/$($item.Image)@$($item.Digest)"
-    $trivyName = $item.Image.Replace("/", "-") + ".json"
+    $artifactName = $item.Image.Replace("/", "_")
+    $trivyName = "$artifactName.json"
     $trivyPath = Join-Path $trivyDir $trivyName
     $trivyContainerPath = "/evidence/trivy/$trivyName"
     Write-Host "Attesting $canonicalRef via $registryEndpoint"
@@ -317,10 +310,9 @@ foreach ($item in $items) {
         Write-Warning "Blocking attestation ${canonicalRef}: Trivy 扫描未通过"
         continue
     }
-    $sbomName = $item.Image.Replace("/", "-") + ".cdx.json"
+    $sbomName = "$artifactName.cdx.json"
     $sbomFile = Join-Path $sbomDir $sbomName
     try {
-        Remove-ArtifactIfPresent -Path $sbomFile
         $sbomArgs = @("image", "--image-src", "remote", "--format", "cyclonedx", "--output", "/evidence/sbom/$sbomName")
         $sbomArgs += $toolRef
         Invoke-ComposeTool -Tool "trivy" -ToolArgs $sbomArgs -Context "生成 SBOM $canonicalRef" *>> $scanLog
@@ -393,7 +385,7 @@ $json = if ($attestations.Count -eq 0) {
     ConvertTo-Json -InputObject ([array]$attestations) -Compress -Depth 5
 }
 Write-TextFile -Path $jsonPath -Lines @($json)
-$blockedPath = Join-Path $EvidenceDir "image-attestations-blocked.json"
+$blockedPath = Join-Path $runDirectory "image-attestations-blocked.json"
 $blockedJson = $blockedItems | ConvertTo-Json -Compress -Depth 5
 Write-TextFile -Path $blockedPath -Lines @($blockedJson)
 $summary = @(
@@ -404,6 +396,7 @@ $summary = @(
     "digest_lock=$DigestLock",
     "json=$jsonPath",
     "blocked_json=$blockedPath",
+    "summary=$summaryPath",
     "scan_log=$scanLog",
     "sign_log=$signLog",
     "sbom_dir=$sbomDir",
