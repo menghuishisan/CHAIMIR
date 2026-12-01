@@ -61,6 +61,63 @@ BASH
   done
   echo 'PASS secret reads and force-sync writes do not start without remaining budget'
 )
+(
+  export budget_trace="$tmp/policy-budget-trace"
+  export dry_seen="$tmp/policy-budget-dry-run"
+  policy='{"apiVersion":"policy.sigstore.dev/v1beta1","kind":"ClusterImagePolicy","metadata":{"name":"signed","uid":"one","generation":1},"spec":{"mode":"enforce"},"status":{"observedGeneration":1,"conditions":[{"type":"Ready","status":"True"}]}}'
+  export policy
+  kubectl() {
+    printf '%s\n' "$*" >> "$budget_trace"
+    case "$*" in
+      *'apply --dry-run=server '*)
+        : > "$dry_seen"
+        [[ $budget_case != retry ]] || { echo SECRET_MARKER >&2; return 1; }
+        cat ;;
+      *'create --dry-run=client '*|*'apply -f - '*) cat ;;
+      *'rollout status deployment/policy-controller-webhook '*) return 0 ;;
+      *'get clusterimagepolicy signed '*) printf '%s\n' "$policy" ;;
+      *) return 1 ;;
+    esac
+  }
+  sleep() {
+    printf 'sleep %s\n' "$*" >> "$budget_trace"
+    SECONDS=$dry_deadline
+  }
+  export -f kubectl sleep
+  # Adjust only the stage clock, leaving plenty of the overall budget unused.
+  cat > "$tmp/policy-budget-clock" <<'BASH'
+set -T
+advance_policy_clock() {
+  [[ -v dry_deadline ]] || return 0
+  if [[ $BASHPID == $$ && ( $budget_case == expired || ( $budget_case == late && -f $dry_seen ) ) ]]; then
+    SECONDS=$dry_deadline
+  elif [[ ( $budget_case != expired && $1 == local\ cap=* && ! -f $dry_seen ) ||
+          ( $budget_case == retry && $1 == 'remaining=$((dry_deadline - SECONDS))' && $SECONDS -lt $dry_deadline ) ]]; then
+    SECONDS=$((dry_deadline - 2))
+  fi
+  return 0
+}
+trap 'advance_policy_clock "$BASH_COMMAND"' DEBUG
+BASH
+  for budget_case in expired late retry; do
+    : > "$budget_trace"
+    rm -f -- "$dry_seen"
+    if BASH_ENV="$tmp/policy-budget-clock" budget_case="$budget_case" bash deploy/scripts/check-image-policy.sh \
+        test-release apply - 240 <<< "$policy" > "$tmp/output" 2>&1; then
+      echo "out-of-budget policy dry-run was accepted ($budget_case)" >&2
+      cat "$budget_trace" >&2; exit 1
+    fi
+    [[ $(< "$tmp/output") == '签名准入策略检查失败或超时' ]] || { cat "$tmp/output" >&2; exit 1; }
+    case "$budget_case" in
+      expired) [[ $(wc -l < "$budget_trace") -eq 2 ]] ;;
+      late) [[ $(wc -l < "$budget_trace") -eq 3 ]] &&
+        grep -Fxq -- '--context test-release --request-timeout=2s apply --dry-run=server -f - -o json' "$budget_trace" ;;
+      retry) [[ $(wc -l < "$budget_trace") -eq 4 ]] &&
+        grep -Fxq 'sleep 2' "$budget_trace" ;;
+    esac || { cat "$budget_trace" >&2; exit 1; }
+  done
+  echo 'PASS shared policy dry-run bounds requests, retries and result acceptance by its stage deadline'
+)
 git ls-files -z -- deploy/scripts 'deploy/overlays/*/kustomization.yaml' deploy/config/chaimir.env \
   images/lib/ImageMetadata.psm1 'images/*/*/manifest.yaml' images/image-digests.lock |
   tar -cf - --null -T - | tar -xf - -C "$repo"

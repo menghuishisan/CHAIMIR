@@ -12,9 +12,8 @@ fail() { echo '签名准入策略检查失败或超时' >&2; exit 1; }
 deadline=$((SECONDS + timeout))
 budget() { (( SECONDS < deadline )) || fail; }
 kube() {
-  budget
-  local cap=$1 remaining=$((deadline - SECONDS)); shift
-  (( remaining > 0 )) || fail
+  local cap=$1 remaining=$(($2 - SECONDS)); shift 2
+  (( remaining > 0 )) || return 1
   (( remaining <= cap )) || remaining=$cap
   kubectl --context "$context" --request-timeout="${remaining}s" "$@" 2>/dev/null
 }
@@ -25,27 +24,31 @@ normalize='[.[] | (if .kind == "List" then .items[] else . end)] |
     (.metadata.namespace // "") == "" and (.spec | type) == "object" and .spec.mode == "enforce") and
     (map(.metadata.name) | unique | length) == length then . else error("invalid policy input") end'
 # Decode and validate all input before any mutation (dry-run is read-only).
-decoded=$(kube 10 create --dry-run=client --validate=false -f - -o json <<< "$manifest" |
+decoded=$(kube 10 "$deadline" create --dry-run=client --validate=false -f - -o json <<< "$manifest" |
   jq -cs "$normalize" 2>/dev/null) || fail
 budget
 remaining=$((deadline - SECONDS)); (( remaining <= 180 )) || remaining=180
-kube "$((remaining + 10))" -n cosign-system rollout status deployment/policy-controller-webhook --timeout="${remaining}s" >/dev/null || fail
+kube "$((remaining + 10))" "$deadline" -n cosign-system rollout status deployment/policy-controller-webhook --timeout="${remaining}s" >/dev/null || fail
 budget
 dry_deadline=$((SECONDS + 120)); (( dry_deadline <= deadline )) || dry_deadline=$deadline
 while :; do
-  budget
-  if effective=$(kube 5 apply --dry-run=server -f - -o json <<< "$manifest" | jq -cs "$normalize" 2>/dev/null); then break; fi
-  (( SECONDS < dry_deadline )) || fail
-  sleep 5 || fail
+  if effective=$(kube 5 "$dry_deadline" apply --dry-run=server -f - -o json <<< "$manifest" | jq -cs "$normalize" 2>/dev/null); then
+    (( SECONDS < dry_deadline )) || fail
+    break
+  fi
+  remaining=$((dry_deadline - SECONDS))
+  (( remaining > 0 )) || fail
+  (( remaining <= 5 )) || remaining=5
+  sleep "$remaining" || fail
 done
 budget
 if [[ $mode == webhook ]]; then echo '签名准入 webhook 已就绪'; exit 0; fi
 if [[ $mode == apply ]]; then
-  baseline=$(kube 30 apply -f - -o json <<< "$manifest" | jq -cs "$normalize" 2>/dev/null) || fail
+  baseline=$(kube 30 "$deadline" apply -f - -o json <<< "$manifest" | jq -cs "$normalize" 2>/dev/null) || fail
 else
   baseline='[]'
   while IFS= read -r name; do
-    current=$(kube 10 get clusterimagepolicy "$name" -o json) || fail
+    current=$(kube 10 "$deadline" get clusterimagepolicy "$name" -o json) || fail
     baseline=$(jq -c --argjson current "$current" '. + [$current]' <<< "$baseline" 2>/dev/null) || fail
   done < <(jq -r '.[].metadata.name' <<< "$effective" | tr -d '\r')
 fi
@@ -65,7 +68,7 @@ while :; do
   for ((i=0; i<$(jq 'length' <<< "$baseline"); i++)); do
     expected=$(jq -c ".[$i]" <<< "$baseline")
     name=$(jq -r '.metadata.name' <<< "$expected")
-    current=$(kube 10 get clusterimagepolicy "$name" -o json) || fail
+    current=$(kube 10 "$deadline" get clusterimagepolicy "$name" -o json) || fail
     jq -e --argjson b "$expected" '
       .metadata.uid == $b.metadata.uid and .metadata.generation == $b.metadata.generation and
       .spec == $b.spec and .metadata.deletionTimestamp == null
