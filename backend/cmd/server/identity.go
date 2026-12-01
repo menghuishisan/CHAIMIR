@@ -19,15 +19,19 @@ import (
 
 // IdentityModuleDeps 汇总组合根装配 M1 需要的基础设施。
 type IdentityModuleDeps struct {
-	Router      gin.IRouter
-	Database    *db.DB
-	Auth        *auth.Manager
-	Redis       *redis.Client
-	IDs         snowflake.Generator
-	Config      config.Config
-	Storage     *storage.Storage
-	FileService storage.Service
-	EventBus    eventbus.Bus
+	Router         gin.IRouter
+	Database       *db.DB
+	Auth           *auth.Manager
+	Redis          *redis.Client
+	IDs            snowflake.Generator
+	IdentityConfig config.IdentityConfig
+	AuthConfig     config.AuthConfig
+	SMSConfig      config.SMSConfig
+	UploadConfig   config.UploadConfig
+	DeployConfig   config.DeployConfig
+	Storage        *storage.Storage
+	FileService    storage.Service
+	EventBus       eventbus.Bus
 }
 
 // RegisterIdentityModule 构造身份模块 store/service 并注册 HTTP 路由。
@@ -36,7 +40,7 @@ func RegisterIdentityModule(deps IdentityModuleDeps) (*identity.Service, error) 
 	if err != nil {
 		return nil, err
 	}
-	smsSender, err := identity.NewSMSSender(deps.Config.SMS)
+	smsSender, err := identity.NewSMSSender(deps.SMSConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -45,13 +49,13 @@ func RegisterIdentityModule(deps IdentityModuleDeps) (*identity.Service, error) 
 		Auth:           deps.Auth,
 		Redis:          deps.Redis,
 		IDs:            deps.IDs,
-		AuthConfig:     deps.Config.Auth,
-		IdentityConfig: deps.Config.Identity,
-		UploadConfig:   deps.Config.Upload,
+		AuthConfig:     deps.AuthConfig,
+		IdentityConfig: deps.IdentityConfig,
+		UploadConfig:   deps.UploadConfig,
 		Scanner:        deps.FileService.Scanner,
 		Objects:        deps.Storage,
 		FileService:    deps.FileService,
-		DeployConfig:   deps.Config.Deploy,
+		DeployConfig:   deps.DeployConfig,
 		SMSSender:      smsSender,
 		EventBus:       deps.EventBus,
 	})

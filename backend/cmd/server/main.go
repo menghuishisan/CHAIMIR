@@ -315,15 +315,19 @@ func readinessProbe(cfg *config.Config, infra *infrastructure) gin.HandlerFunc {
 // assembleModules 按地基、引擎、业务、聚合顺序装配 11 个模块和基础层路由。
 func assembleModules(tasks *background.Runner, router gin.IRouter, cfg *config.Config, infra *infrastructure) error {
 	identitySvc, err := RegisterIdentityModule(IdentityModuleDeps{
-		Router:      router,
-		Database:    infra.database,
-		Auth:        infra.auth,
-		Redis:       infra.redis,
-		IDs:         infra.ids,
-		Config:      *cfg,
-		Storage:     infra.storage,
-		FileService: infra.files,
-		EventBus:    infra.bus,
+		Router:         router,
+		Database:       infra.database,
+		Auth:           infra.auth,
+		Redis:          infra.redis,
+		IDs:            infra.ids,
+		IdentityConfig: cfg.Identity,
+		AuthConfig:     cfg.Auth,
+		SMSConfig:      cfg.SMS,
+		UploadConfig:   cfg.Upload,
+		DeployConfig:   cfg.Deploy,
+		Storage:        infra.storage,
+		FileService:    infra.files,
+		EventBus:       infra.bus,
 	})
 	if err != nil {
 		return err
