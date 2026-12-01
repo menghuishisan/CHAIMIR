@@ -142,10 +142,14 @@ if [[ -n ${COMPONENT_TRACE:-} ]]; then
   exit 0
 fi
 if [[ -n ${PULL_TRACE:-} ]]; then
-  if [[ $PULL_CASE != cilium-* && $KUBECONFIG != "$PULL_INGRESS_CONFIG" ]]; then
-    printf 'Unexpected runtime pull projection kubeconfig: %s\n' "$KUBECONFIG" >&2
-    exit 99
+  explicit=false
+  if [[ ${1:-} == --kubeconfig ]]; then
+    [[ $2 == "$PULL_INGRESS_CONFIG" ]]
+    explicit=true
+    shift 2
   fi
+  if [[ $PULL_CASE == cilium-* ]]; then [[ $explicit == true ]]
+  elif [[ $explicit == false ]]; then [[ $KUBECONFIG == "$PULL_INGRESS_CONFIG" ]]; fi
   pinned=false
   scoped=false
   if [[ ${1:-} == --context ]]; then
@@ -167,31 +171,30 @@ if [[ -n ${PULL_TRACE:-} ]]; then
     'apply -f base/namespaces/namespaces.yaml') printf 'static-namespaces\n' >> "$PULL_TRACE" ;;
     'create namespace external-secrets --dry-run=client -o yaml') printf 'namespace external-secrets\n' ;;
     'get namespace '*\ --ignore-not-found=true\ -o\ name)
-      [[ $scoped == true ]]
+      [[ $scoped == true && $explicit == true ]]
       printf 'probe-%s\n' "$3" >> "$PULL_TRACE"
       if [[ $PULL_CASE == cilium-probe-error ]]; then printf 'namespace/%s\n' "$3"; exit 48; fi
       if [[ $3 != ingress-nginx || $PULL_CASE == cilium-existing ]]; then printf 'namespace/%s\n' "$3"; fi ;;
     'apply -f '*ingress-nginx*namespace.yaml)
-      [[ $scoped == true ]]
+      [[ $scoped == true && $explicit == true ]]
       if [[ $PULL_CASE == cilium-* ]]; then
         [[ $3 == *charts*ingress-nginx*namespace.yaml && -f $3 ]]
       else
-        [[ $KUBECONFIG == "$PULL_INGRESS_CONFIG" && $3 == charts/ingress-nginx/namespace.yaml ]]
+        [[ $3 == charts/ingress-nginx/namespace.yaml ]]
       fi
       printf 'namespace\n' >> "$PULL_TRACE"
       if [[ $PULL_CASE == namespace-error ]]; then exit 44; fi ;;
     '-n '*\ create\ secret\ generic\ chaimir-harbor-pull\ *)
       source_file=${7#--from-file=.dockerconfigjson=}
       if command -v cygpath >/dev/null; then source_file=$(cygpath -am "$source_file"); fi
-      [[ $scoped == true && $# == 11 && $7 == --from-file=.dockerconfigjson=* && $source_file == "$PULL_CREDENTIAL" &&
+      [[ $scoped == true && $explicit == true && $# == 11 && $7 == --from-file=.dockerconfigjson=* && $source_file == "$PULL_CREDENTIAL" &&
          $8 == --type=kubernetes.io/dockerconfigjson && $9 == --dry-run=client && ${10} == -o && ${11} == yaml ]]
-      if [[ $2 == ingress-nginx && $PULL_CASE != cilium-* ]]; then [[ $KUBECONFIG == "$PULL_INGRESS_CONFIG" ]]; fi
       printf 'render-%s\n' "$2" >> "$PULL_TRACE"
       printf 'secret %s\n' "$2"
       if [[ $PULL_CASE == secret-render-error || $PULL_CASE == cilium-render-error && $2 == ingress-nginx ]]; then exit 45; fi ;;
     'label --local -f - app=chaimir module=sandbox chaimir.io/managed-by=chaimir-backend chaimir.io/purpose=image-pull -o yaml')
       manifest=$(tr -d '\r')
-      [[ $scoped == true && ${manifest#$'\xef\xbb\xbf'} == 'secret chaimir-prepull' ]]
+      [[ $scoped == true && $explicit == true && ${manifest#$'\xef\xbb\xbf'} == 'secret chaimir-prepull' ]]
       printf 'label-prepull\n' >> "$PULL_TRACE"
       printf 'secret chaimir-prepull-labelled\n'
       if [[ $PULL_CASE == label-error ]]; then exit 47; fi ;;
@@ -201,7 +204,7 @@ if [[ -n ${PULL_TRACE:-} ]]; then
       target=${target%$'\r'}
       if [[ $scoped == true ]]; then
         [[ $kind == secret ]] || { printf 'Unexpected Secret manifest kind: %q\n' "$kind" >&2; exit 1; }
-        if [[ $target == ingress-nginx && $PULL_CASE != cilium-* ]]; then [[ $KUBECONFIG == "$PULL_INGRESS_CONFIG" ]]; fi
+        [[ $explicit == true ]]
       else
         [[ $kind == namespace ]]
       fi
@@ -659,6 +662,8 @@ foreach ($name in 'Invoke-Native', 'Sync-RegistryPullSecrets') {
 Import-Module (Resolve-Path 'scripts/lib/HarborPullSecret.psm1').Path -ErrorAction Stop
 function Wait-KubernetesApi {}
 $runtimeContext = 'kind-chaimir-cilium'
+$runtimeKubeconfigPath = "$Fixture/ingress-kubeconfig"
+$runtimeKubectlArgs = @('--kubeconfig', $runtimeKubeconfigPath, '--context', $runtimeContext)
 $ingressNamespacePath = (Resolve-Path 'charts/ingress-nginx/namespace.yaml').Path
 $dockerConfigPath = Get-HarborPullConfigPath -ConfigPath (Join-Path $Fixture 'pull.env')
 $tmpRoot = Join-Path $Fixture 'must-not-exist'
@@ -669,6 +674,7 @@ PS
 run_cilium_pull() (
   unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
   export PULL_CASE="$1" PULL_TRACE="$pull_dir/pull-trace" PULL_CREDENTIAL="$pull_dir/config.json" KUBECONFIG="$isolated_kubeconfig"
+  export PULL_INGRESS_CONFIG="$pull_dir/ingress-kubeconfig"
   export PATH="$tmp/bin:$PATH"
   : > "$PULL_TRACE"
   local_ps=pwsh
@@ -2496,6 +2502,157 @@ if (-not $rejected -or $script:writes.Count -ne 0) { throw 'Applied partial outp
     assert result.returncode == 0, result
     print('PASS Cilium preserves the dependency cluster and syncs TLS from real bindings without secret files')
 
+with tempfile.TemporaryDirectory(prefix='kind-kubeconfig-') as directory:
+    fixture = Path(directory)
+    harness = fixture / 'test.ps1'
+    harness.write_text(r'''
+param([string]$Repository)
+$ErrorActionPreference = 'Stop'
+$deployRoot = $PSScriptRoot
+$kindConfigPath = Join-Path $Repository 'deploy/clusters/cilium-kind/kind.yaml'
+$nodeImage = 'fixture-node'
+$source = Join-Path $deployRoot 'unrelated kubeconfig'
+New-Item -ItemType Directory -Path (Join-Path $deployRoot 'config') | Out-Null
+$env:KUBECONFIG = $source
+@'
+apiVersion: v1
+kind: Config
+current-context: kind-chaimir-cilium
+contexts:
+- name: kind-chaimir-cilium
+  context: {cluster: foreign}
+clusters:
+- name: foreign
+  cluster: {server: 'https://unrelated.invalid'}
+'@ | Set-Content -LiteralPath $source -Encoding Ascii
+$sourceHash = (Get-FileHash -LiteralPath $source).Hash
+
+# Load production definitions without running the live lifecycle or watcher.
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $Repository 'deploy/scripts/cilium-cluster.ps1'), [ref]$null, [ref]$null)
+foreach ($statement in $ast.EndBlock.Statements) {
+    if (($statement -is [Management.Automation.Language.AssignmentStatementAst] -and
+         $statement.Left.VariablePath.UserPath -in @('ClusterName','runtimeContext','runtimeKubeconfigPath','runtimeKubectlArgs')) -or
+        ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
+         $statement.Name -in @('Ensure-Cluster','Invoke-Native','Wait-KubernetesApi','Remove-Cluster'))) {
+        . ([scriptblock]::Create($statement.Extent.Text))
+    }
+}
+$projectFile = Join-Path $deployRoot 'config/supply-chain.kubeconfig'
+$probe = @{ Trace = @(); Existing = $false; Fail = '' }
+function Get-Kind { 'Invoke-KindFixture' }
+function Resume-ClusterNodes { $probe.Trace += 'resume' }
+function Invoke-KindFixture {
+    $global:LASTEXITCODE = 0
+    if (($args -join ' ') -ceq 'get clusters') {
+        $probe.Trace += 'list'
+        if ($probe.Existing) { 'chaimir-cilium' }
+        return
+    }
+    $operation = $args[0]
+    $probe.Trace += $operation
+    $resource = if ($operation -ceq 'export') { 'kubeconfig' } else { 'cluster' }
+    $expected = @($operation, $resource, '--name', 'chaimir-cilium')
+    if ($operation -ceq 'create') { $expected += @('--config', $kindConfigPath, '--image', $nodeImage) }
+    $expected += @('--kubeconfig', $projectFile)
+    if (($args -join '|') -cne ($expected -join '|')) { throw 'Kind must target only the project kubeconfig' }
+    if ($operation -ceq $probe.Fail) { $global:LASTEXITCODE = 41; return }
+    switch ($operation) {
+        'create' { 'created' | Set-Content -LiteralPath $projectFile }
+        'export' { 'refreshed' | Set-Content -LiteralPath $projectFile }
+        'delete' { 'cleared' | Set-Content -LiteralPath $projectFile }
+        default { throw 'Unknown Kind operation' }
+    }
+}
+function kubectl {
+    if (($args -join '|') -cne (@('--kubeconfig', $projectFile, '--context', 'kind-chaimir-cilium',
+        '--request-timeout=30s', 'get', '--raw=/readyz') -join '|') -or -not (Test-Path -LiteralPath $projectFile)) {
+        throw "Kubernetes readiness did not use the initialized project file: $($args -join ' ')"
+    }
+    $probe.Trace += 'ready'
+    $global:LASTEXITCODE = 0
+}
+function Assert-Trace([string]$Expected) {
+    if (($probe.Trace -join ' ') -cne $Expected -or $env:KUBECONFIG -cne $source -or
+        (Get-FileHash -LiteralPath $source).Hash -cne $sourceHash) { throw "Unexpected lifecycle: $($probe.Trace)" }
+    $probe.Trace = @()
+}
+foreach ($failure in 'create','missing','export','delete') {
+    $probe.Existing = $failure -in @('export','delete')
+    $probe.Fail = $failure
+    $failed = $false
+    try {
+        if ($failure -eq 'delete') { Remove-Cluster }
+        else { Ensure-Cluster -RequireExisting:($failure -eq 'missing') }
+    } catch {
+        $failed = if ($failure -eq 'missing') { $_.Exception.Message.Contains('make dev-up') }
+                  else { $_.Exception.Message.Contains('(41)') }
+    }
+    if (-not $failed) { throw "Failure did not stop the lifecycle: $failure" }
+    switch ($failure) {
+        'create' { Assert-Trace 'list create' }
+        'missing' { Assert-Trace 'list' }
+        'export' { Assert-Trace 'list resume export' }
+        'delete' { Assert-Trace 'delete' }
+    }
+}
+$probe.Existing = $false
+$probe.Fail = ''
+Ensure-Cluster
+Assert-Trace 'list create resume ready'
+if ((Get-Content -LiteralPath $projectFile) -cne 'created') { throw 'Creation did not publish project config' }
+$probe.Existing = $true
+Ensure-Cluster -RequireExisting
+Assert-Trace 'list resume export ready'
+if ((Get-Content -LiteralPath $projectFile) -cne 'refreshed') { throw 'Recovery did not refresh project config' }
+
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $Repository 'deploy/scripts/docker-runtime-watcher.ps1'), [ref]$null, [ref]$null)
+foreach ($statement in $ast.EndBlock.Statements) {
+    if (($statement -is [Management.Automation.Language.AssignmentStatementAst] -and
+         $statement.Left.VariablePath.UserPath -in @('clusterContext','runtimeKubeconfigPath','dependencyContext',
+             'edgeNamespace','edgeEndpointSlice','controlPlaneContainer')) -or
+        ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and
+         $statement.Name -in @('Read-ClusterJson','Test-ExternalEdgeReady'))) {
+        . ([scriptblock]::Create($statement.Extent.Text))
+    }
+}
+function Invoke-ChaimirProcess([string]$FilePath, [string[]]$Arguments, [int]$TimeoutSeconds) {
+    if ($TimeoutSeconds -ne 30) { throw 'Watcher probe must be bounded' }
+    $stdout = switch -CaseSensitive ($FilePath) {
+        'docker.exe' { '172.16.1.1' }
+        'kubectl.exe' {
+            if ($Arguments[0] -ceq '--kubeconfig') {
+                if (($Arguments -join '|') -cne (@('--kubeconfig', $projectFile, '--context', 'kind-chaimir-cilium',
+                    '--request-timeout=30s', 'get', 'nodes', '-o', 'json') -join '|')) { throw 'Watcher runtime target changed' }
+                $probe.Trace += 'runtime'
+                '{"items":["fixture"]}'
+            } else {
+                if ($Arguments[0] -cne '--context' -or $Arguments[1] -cne 'docker-desktop' -or
+                    $Arguments[5] -cne 'endpointslice' -or $env:KUBECONFIG -cne $source) { throw 'Watcher edge target changed' }
+                $probe.Trace += 'dependency'
+                '172.16.1.1 true 30443'
+            }
+        }
+        default { throw 'Unexpected watcher probe' }
+    }
+    @{ TimedOut = $false; Code = 0; Stdout = $stdout; Stderr = '' }
+}
+if ((Read-ClusterJson -Arguments @('get','nodes')).items[0] -cne 'fixture' -or -not (Test-ExternalEdgeReady)) {
+    throw 'Watcher did not read both present targets'
+}
+Assert-Trace 'runtime dependency'
+Remove-Cluster
+Assert-Trace 'delete'
+if ((Get-Content -LiteralPath $projectFile) -cne 'cleared') { throw 'Teardown did not clear project credentials' }
+''', encoding='utf-8')
+    result = subprocess.run([powershell, '-NoProfile', '-File', str(harness), str(root)], capture_output=True)
+    assert result.returncode == 0, result
+    print('PASS Kind lifecycle and watcher use the project config without changing the caller config')
+
+with tempfile.TemporaryDirectory(prefix='cilium-tls-actions-') as directory:
+    fixture = Path(directory)
+    harness = fixture / 'test.ps1'
     # Exercise the production action with only synthetic local material and no cluster or Docker.
     for rel in (
         'deploy/scripts/cilium-cluster.ps1', 'deploy/scripts/ingress-tls-binding.jq',
@@ -2517,6 +2674,7 @@ $realKubectl = (Get-Command kubectl -CommandType Application).Source
 if ($realKubectl -is [array]) { $realKubectl = $realKubectl[0] }
 $certDirectory = Join-Path $PSScriptRoot 'deploy/config/chaimir-tls'
 $scriptPath = Join-Path $PSScriptRoot 'deploy/scripts/cilium-cluster.ps1'
+$runtimePath = Join-Path $PSScriptRoot 'deploy/config/supply-chain.kubeconfig'
 $probe = @{ failCheck = $false; checkCount = 0; writes = @(); harborPath = ''; exports = 0 }
 function docker {
     $harbor = $probe.harborPath -ne ''
@@ -2553,13 +2711,15 @@ function kubectl {
     $context = 'kind-chaimir-cilium'
     $namespace = 'chaimir-system'
     $secret = 'chaimir-tls'
+    $targetFile = $runtimePath
     if ($probe.harborPath -ne '') {
-        if ($args[0] -cne '--kubeconfig' -or $args[1] -cne $probe.harborPath) { throw 'Harbor must use its invocation kubeconfig' }
-        $args = $args[2..($args.Count - 1)]
+        $targetFile = $probe.harborPath
         $context = 'docker-desktop'
         $namespace = 'harbor'
         $secret = 'harbor-tls'
     }
+    if ($args[0] -cne '--kubeconfig' -or $args[1] -cne $targetFile) { throw 'TLS sync must use its selected kubeconfig' }
+    $args = $args[2..($args.Count - 1)]
     if (($args[0..2] -join ' ') -cne "--context $context --request-timeout=30s" -or
         $probe.checkCount -ne 1 -or $probe.failCheck) { throw "Unexpected kubectl invocation: $($args -join ' ')" }
     $global:LASTEXITCODE = 0

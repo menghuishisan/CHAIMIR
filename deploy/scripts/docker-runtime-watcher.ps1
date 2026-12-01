@@ -14,6 +14,7 @@ $logPath = Join-Path $stateRoot "watcher.log"
 $suspendPath = Join-Path $stateRoot 'watcher.suspended'
 $taskName = "Chaimir.DockerRuntimeWatcher"
 $clusterContext = "kind-chaimir-cilium"
+$runtimeKubeconfigPath = Join-Path $deployRoot 'config/supply-chain.kubeconfig'
 $dependencyContext = "docker-desktop"
 $edgeNamespace = "chaimir-edge"
 $edgeEndpointSlice = "chaimir-cilium-ingress"
@@ -103,7 +104,7 @@ function Test-ExternalEdgeReady {
 function Read-ClusterJson {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
     $result = Invoke-ChaimirProcess -FilePath "kubectl.exe" -Arguments (
-        @("--context", $clusterContext, "--request-timeout=30s") + $Arguments + @("-o", "json")
+        @("--kubeconfig", $runtimeKubeconfigPath, "--context", $clusterContext, "--request-timeout=30s") + $Arguments + @("-o", "json")
     ) -TimeoutSeconds 30
     if ($result.TimedOut) { throw "kubectl 探测超时: $($Arguments -join ' ')" }
     if ($result.Code -ne 0) { throw "kubectl 探测失败(exit=$($result.Code)): $($result.Stderr.Trim())" }

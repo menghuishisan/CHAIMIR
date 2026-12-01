@@ -35,6 +35,7 @@ $helmComposePath = Join-Path $deployRoot "image-supply-chain.helm.compose.yaml"
 $composeEnvPath = Join-Path $deployRoot "config\chaimir.env"
 $trivyLockPath = Join-Path $deployRoot "ci\trivy.env"
 $runtimeKubeconfigPath = Join-Path $deployRoot "config\supply-chain.kubeconfig"
+$runtimeKubectlArgs = @('--kubeconfig', $runtimeKubeconfigPath, '--context', $runtimeContext)
 $tmpRoot = Join-Path $repoRoot ".tmp\cilium-cluster"
 $kindPath = Join-Path $repoRoot ".tmp\tools\kind\$kindVersion\kind.exe"
 Import-Module (Join-Path $repoRoot "images\lib\ImageMetadata.psm1") -Force
@@ -245,15 +246,17 @@ function Ensure-Cluster {
     if ($LASTEXITCODE -ne 0) {
         throw "读取 Kind 集群失败"
     }
-    if ($clusters -notcontains $ClusterName) {
+    $existing = $clusters -contains $ClusterName
+    if (-not $existing) {
         if ($RequireExisting) {
             throw "Kind 集群 $ClusterName 不存在;请先执行 make dev-up 完成首次引导"
         }
-        Invoke-Native -FilePath $kind -Arguments @("create", "cluster", "--name", $ClusterName, "--config", $kindConfigPath, "--image", $nodeImage)
+        Invoke-Native -FilePath $kind -Arguments @("create", "cluster", "--name", $ClusterName, "--config", $kindConfigPath, "--image", $nodeImage, "--kubeconfig", $runtimeKubeconfigPath)
     }
     Resume-ClusterNodes
-    Invoke-Native -FilePath $kind -Arguments @("export", "kubeconfig", "--name", $ClusterName)
-    Invoke-Native -FilePath "kubectl" -Arguments @("config", "use-context", $runtimeContext)
+    if ($existing) {
+        Invoke-Native -FilePath $kind -Arguments @("export", "kubeconfig", "--name", $ClusterName, "--kubeconfig", $runtimeKubeconfigPath)
+    }
     Wait-KubernetesApi
 }
 
@@ -263,7 +266,7 @@ function Wait-KubernetesApi {
     do {
         $previousErrorActionPreference = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        & kubectl --context $runtimeContext --request-timeout=30s get --raw=/readyz 2>$null | Out-Null
+        & kubectl @runtimeKubectlArgs --request-timeout=30s get --raw=/readyz 2>$null | Out-Null
         $readyExitCode = $LASTEXITCODE
         $ErrorActionPreference = $previousErrorActionPreference
         if ($readyExitCode -eq 0) {
@@ -291,7 +294,7 @@ function Approve-KubeletServingCertificates {
     $staleCsrNames = [System.Collections.Generic.List[string]]::new()
     $nodeIPs = @{}
     foreach ($node in $nodes) {
-        $nodeRaw = & kubectl --context $runtimeContext --request-timeout=30s get node $node -o json
+        $nodeRaw = & kubectl @runtimeKubectlArgs --request-timeout=30s get node $node -o json
         if ($LASTEXITCODE -ne 0) {
             throw "读取 $node 失败"
         }
@@ -305,7 +308,7 @@ function Approve-KubeletServingCertificates {
 
     $deadline = (Get-Date).AddSeconds(180)
     do {
-        $csrRaw = & kubectl --context $runtimeContext --request-timeout=30s get certificatesigningrequests -o json
+        $csrRaw = & kubectl @runtimeKubectlArgs --request-timeout=30s get certificatesigningrequests -o json
         if ($LASTEXITCODE -ne 0) {
             throw "读取 kubelet 服务证书请求失败"
         }
@@ -357,7 +360,7 @@ function Approve-KubeletServingCertificates {
                 $allIpv4 -and -not $canonicalSan
 
             if ($canonicalSan) {
-                Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "certificate", "approve", $csr.metadata.name)
+                Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("certificate", "approve", $csr.metadata.name))
                 continue
             }
             if ($staleSan) {
@@ -373,7 +376,7 @@ function Approve-KubeletServingCertificates {
             # 分批传递已核验的名称,避免积压证书请求超过 Windows 原生命令行长度。
             for ($csrOffset = 0; $csrOffset -lt $staleCsrNames.Count; $csrOffset += 20) {
                 $csrLast = [Math]::Min($csrOffset + 19, $staleCsrNames.Count - 1)
-                $deleteArgs = @("--context", $runtimeContext, "delete", "certificatesigningrequests") + @($staleCsrNames[$csrOffset..$csrLast]) + @("--ignore-not-found=true")
+                $deleteArgs = $runtimeKubectlArgs + @("delete", "certificatesigningrequests") + @($staleCsrNames[$csrOffset..$csrLast]) + @("--ignore-not-found=true")
                 Invoke-Native -FilePath "kubectl" -Arguments $deleteArgs
             }
             $staleCsrNames.Clear()
@@ -548,7 +551,7 @@ function Sync-RegistryPullSecrets {
     Wait-KubernetesApi
     foreach ($namespace in @("kube-system", "ingress-nginx", "cosign-system")) {
         # 使用 kubectl 原生忽略 NotFound,按资源输出判断是否需要创建,避免 Windows PowerShell 的原生 stderr/退出码差异。
-        $namespaceResource = @(& kubectl --context $runtimeContext --request-timeout=30s get namespace $namespace --ignore-not-found=true -o name)
+        $namespaceResource = @(& kubectl @runtimeKubectlArgs --request-timeout=30s get namespace $namespace --ignore-not-found=true -o name)
         if ($LASTEXITCODE -ne 0) {
             throw "探测 namespace $namespace 失败"
         }
@@ -557,10 +560,10 @@ function Sync-RegistryPullSecrets {
             if ($namespace -eq 'ingress-nginx') {
                 $projection.NamespaceManifestPath = $ingressNamespacePath
             } else {
-                Invoke-Native -FilePath 'kubectl' -Arguments @('--context', $runtimeContext, 'create', 'namespace', $namespace)
+                Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('create', 'namespace', $namespace))
             }
         }
-        Sync-HarborPullSecrets -CredentialPath $dockerConfigPath -Context $runtimeContext -Namespaces $namespace @projection
+        Sync-HarborPullSecrets -CredentialPath $dockerConfigPath -Context $runtimeContext -KubeconfigPath $runtimeKubeconfigPath -Namespaces $namespace @projection
     }
 }
 
@@ -645,7 +648,7 @@ function Configure-RegistryPodDns {
         throw "Pod DNS 收到非法宿主机网关: $gateway"
     }
 
-    $corefile = (& kubectl --context $runtimeContext --request-timeout=30s -n kube-system get configmap coredns -o 'jsonpath={.data.Corefile}') -join "`n"
+    $corefile = (& kubectl @runtimeKubectlArgs --request-timeout=30s -n kube-system get configmap coredns -o 'jsonpath={.data.Corefile}') -join "`n"
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($corefile)) {
         throw "读取 CoreDNS Corefile 失败"
     }
@@ -673,10 +676,10 @@ function Configure-RegistryPodDns {
         $patch = @{ data = @{ Corefile = $updatedCorefile } } | ConvertTo-Json -Compress
         $coreDnsPatchPath = Join-Path $tmpRoot "coredns-registry-patch.json"
         Write-Utf8NoBom -Path $coreDnsPatchPath -Content $patch
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", "kube-system", "patch", "configmap", "coredns", "--type=merge", "--patch-file", $coreDnsPatchPath)
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", "kube-system", "rollout", "restart", "deployment/coredns")
+        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "patch", "configmap", "coredns", "--type=merge", "--patch-file", $coreDnsPatchPath))
+        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "rollout", "restart", "deployment/coredns"))
     }
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", "kube-system", "rollout", "status", "deployment/coredns", "--timeout=180s")
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "rollout", "status", "deployment/coredns", "--timeout=180s"))
 
     $checkPod = "chaimir-registry-dns-check"
     $checkDigest = Get-LockedDigest -LogicalImage "base/chain-tools"
@@ -701,21 +704,21 @@ function Configure-RegistryPodDns {
         }
     }
     Write-Utf8NoBom -Path $checkPodPath -Content ($checkPodManifest | ConvertTo-Json -Depth 20)
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", "kube-system", "delete", "pod", $checkPod, "--ignore-not-found=true", "--wait=true")
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "delete", "pod", $checkPod, "--ignore-not-found=true", "--wait=true"))
     try {
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "apply", "-f", $checkPodPath)
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", "kube-system", "wait", "--for=jsonpath={.status.phase}=Succeeded", "pod/$checkPod", "--timeout=120s")
-        $dnsOutput = @(& kubectl --context $runtimeContext --request-timeout=30s -n kube-system logs $checkPod)
+        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $checkPodPath))
+        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "wait", "--for=jsonpath={.status.phase}=Succeeded", "pod/$checkPod", "--timeout=120s"))
+        $dnsOutput = @(& kubectl @runtimeKubectlArgs --request-timeout=30s -n kube-system logs $checkPod)
         if ($LASTEXITCODE -ne 0 -or -not ($dnsOutput | Where-Object { $_ -match "^$([Regex]::Escape($gateway))\s" })) {
             throw "Pod 内 $registryHost 未解析到宿主机网关 $gateway"
         }
     } finally {
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", "kube-system", "delete", "pod", $checkPod, "--ignore-not-found=true", "--wait=true")
+        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "delete", "pod", $checkPod, "--ignore-not-found=true", "--wait=true"))
     }
 }
 
-# Write-ContainerKubeconfig 为容器化 Helm 生成指定集群的独立 kubeconfig,避免工具误用宿主机当前 context。
-function Write-ContainerKubeconfig {
+# Write-HarborKubeconfig 为本次 Harbor 安装导出独立的依赖集群认证材料。
+function Write-HarborKubeconfig {
     param(
         [Parameter(Mandatory = $true)][string]$Context,
         [Parameter(Mandatory = $true)][string]$Path
@@ -744,10 +747,10 @@ function Wait-CiliumComponents {
     param([int]$TimeoutSeconds = 600)
 
     Repair-StaleCiliumEndpoints
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", "kube-system", "rollout", "status", "daemonset/cilium", "--timeout=${TimeoutSeconds}s")
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", "kube-system", "rollout", "status", "daemonset/cilium-envoy", "--timeout=${TimeoutSeconds}s")
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", "kube-system", "rollout", "status", "deployment/cilium-operator", "--timeout=${TimeoutSeconds}s")
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "wait", "--for=condition=Ready", "nodes", "--all", "--timeout=${TimeoutSeconds}s")
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "rollout", "status", "daemonset/cilium", "--timeout=${TimeoutSeconds}s"))
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "rollout", "status", "daemonset/cilium-envoy", "--timeout=${TimeoutSeconds}s"))
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "rollout", "status", "deployment/cilium-operator", "--timeout=${TimeoutSeconds}s"))
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("wait", "--for=condition=Ready", "nodes", "--all", "--timeout=${TimeoutSeconds}s"))
     Wait-CiliumEndpoints -TimeoutSeconds $TimeoutSeconds
 }
 
@@ -757,8 +760,8 @@ function Install-Cilium {
     $operatorDigest = Get-LockedDigest -LogicalImage "infra/cilium-operator"
     $envoyDigest = Get-LockedDigest -LogicalImage "infra/cilium-envoy"
 
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "apply", "-f", $ingressNamespacePath)
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "apply", "-f", $trustedPolicyPath)
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $ingressNamespacePath))
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $trustedPolicyPath))
     $oldKubeconfig = [Environment]::GetEnvironmentVariable("SUPPLY_CHAIN_KUBECONFIG_HOST_PATH", "Process")
     [Environment]::SetEnvironmentVariable("SUPPLY_CHAIN_KUBECONFIG_HOST_PATH", $runtimeKubeconfigPath, "Process")
     try {
@@ -783,22 +786,22 @@ function Install-Cilium {
     }
 
     Wait-CiliumComponents -TimeoutSeconds 600
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "apply", "-f", $healthPolicyPath)
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "apply", "-f", $trustedPolicyPath)
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "apply", "-f", $ingressPolicyPath)
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $healthPolicyPath))
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $trustedPolicyPath))
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $ingressPolicyPath))
 }
 
 # Get-ClusterCiliumEndpointState 读取当前集群快照并复用监护的唯一 CEP 判定。
 function Get-ClusterCiliumEndpointState {
-    $nodesRaw = (& kubectl --context $runtimeContext --request-timeout=30s get nodes -o json) -join "`n"
+    $nodesRaw = (& kubectl @runtimeKubectlArgs --request-timeout=30s get nodes -o json) -join "`n"
     if ($LASTEXITCODE -ne 0) {
         throw "读取 Node 列表失败,无法核对当前节点地址"
     }
-    $podsRaw = (& kubectl --context $runtimeContext --request-timeout=30s get pods --all-namespaces -o json) -join "`n"
+    $podsRaw = (& kubectl @runtimeKubectlArgs --request-timeout=30s get pods --all-namespaces -o json) -join "`n"
     if ($LASTEXITCODE -ne 0) {
         throw "读取 Pod 列表失败,无法核对 CiliumEndpoint 节点归属"
     }
-    $endpointsRaw = (& kubectl --context $runtimeContext --request-timeout=30s get ciliumendpoints --all-namespaces -o json) -join "`n"
+    $endpointsRaw = (& kubectl @runtimeKubectlArgs --request-timeout=30s get ciliumendpoints --all-namespaces -o json) -join "`n"
     if ($LASTEXITCODE -ne 0) {
         throw "读取 CiliumEndpoint 列表失败"
     }
@@ -819,9 +822,9 @@ function Repair-StaleCiliumEndpoints {
 
     foreach ($group in ($staleEndpoints | Group-Object { $_.metadata.namespace })) {
         $arguments = @(
-            "--context", $runtimeContext, "-n", $group.Name, "delete", "ciliumendpoint", "--wait=true"
+            "-n", $group.Name, "delete", "ciliumendpoint", "--wait=true"
         ) + @($group.Group | ForEach-Object { $_.metadata.name })
-        Invoke-Native -FilePath "kubectl" -Arguments $arguments
+        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + $arguments)
     }
 
     $targetKeys = @($staleEndpoints | ForEach-Object { "$($_.metadata.namespace)/$($_.metadata.name)" })
@@ -887,7 +890,7 @@ function Remove-DisallowedNodeImages {
 function Get-CiliumHealthTargets {
     param([string[]]$Nodes)
 
-    $ciliumNodesRaw = (& kubectl --context $runtimeContext --request-timeout=30s get ciliumnodes -o json) -join "`n"
+    $ciliumNodesRaw = (& kubectl @runtimeKubectlArgs --request-timeout=30s get ciliumnodes -o json) -join "`n"
     if ($LASTEXITCODE -ne 0) {
         throw "读取 CiliumNode 列表失败"
     }
@@ -974,19 +977,19 @@ function Assert-CiliumState {
         throw "Cilium 集群不存在"
     }
 
-    $kindnet = @(& kubectl --context $runtimeContext --request-timeout=30s -n kube-system get daemonset kindnet --ignore-not-found -o name)
+    $kindnet = @(& kubectl @runtimeKubectlArgs --request-timeout=30s -n kube-system get daemonset kindnet --ignore-not-found -o name)
     if ($LASTEXITCODE -ne 0 -or $kindnet.Count -gt 0) {
         throw "运行集群仍存在 Kindnet"
     }
 
-    $agent = (& kubectl --context $runtimeContext --request-timeout=30s -n kube-system get daemonset cilium -o json) | ConvertFrom-Json
-    $envoy = (& kubectl --context $runtimeContext --request-timeout=30s -n kube-system get daemonset cilium-envoy -o json) | ConvertFrom-Json
-    $operator = (& kubectl --context $runtimeContext --request-timeout=30s -n kube-system get deployment cilium-operator -o json) | ConvertFrom-Json
+    $agent = (& kubectl @runtimeKubectlArgs --request-timeout=30s -n kube-system get daemonset cilium -o json) | ConvertFrom-Json
+    $envoy = (& kubectl @runtimeKubectlArgs --request-timeout=30s -n kube-system get daemonset cilium-envoy -o json) | ConvertFrom-Json
+    $operator = (& kubectl @runtimeKubectlArgs --request-timeout=30s -n kube-system get deployment cilium-operator -o json) | ConvertFrom-Json
     if ($agent.status.numberReady -ne $nodes.Count -or $envoy.status.numberReady -ne $nodes.Count -or $operator.status.availableReplicas -lt 1) {
         throw "Cilium 组件未覆盖全部节点: nodes=$($nodes.Count) agent=$($agent.status.numberReady) envoy=$($envoy.status.numberReady) operator=$($operator.status.availableReplicas)"
     }
 
-    $config = (& kubectl --context $runtimeContext --request-timeout=30s -n kube-system get configmap cilium-config -o json) | ConvertFrom-Json
+    $config = (& kubectl @runtimeKubectlArgs --request-timeout=30s -n kube-system get configmap cilium-config -o json) | ConvertFrom-Json
     if ($config.data.'enable-policy' -ne "always" -or $config.data.'cni-exclusive' -ne "true") {
         throw "Cilium 策略配置不符合基线: enable-policy=$($config.data.'enable-policy') cni-exclusive=$($config.data.'cni-exclusive')"
     }
@@ -1012,7 +1015,7 @@ function Assert-CiliumState {
         }
     }
 
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", "kube-system", "exec", "daemonset/cilium", "-c", "cilium-agent", "--", "cilium-dbg", "status", "--brief")
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "exec", "daemonset/cilium", "-c", "cilium-agent", "--", "cilium-dbg", "status", "--brief"))
     Wait-CiliumHealth -Nodes $nodes
     Wait-CiliumEndpoints
 }
@@ -1030,17 +1033,17 @@ function Invoke-NetworkPolicySmoke {
 
     try {
         foreach ($namespace in $namespaces) {
-            & kubectl --context $runtimeContext --request-timeout=30s delete namespace $namespace --ignore-not-found=true --wait=true --timeout=120s | Out-Null
+            & kubectl @runtimeKubectlArgs --request-timeout=30s delete namespace $namespace --ignore-not-found=true --wait=true --timeout=120s | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 throw "清理旧 NetworkPolicy 测试命名空间失败: $namespace"
             }
-            Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "create", "namespace", $namespace)
-            Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "label", "namespace", $namespace, "pod-security.kubernetes.io/enforce=restricted", "pod-security.kubernetes.io/audit=restricted", "pod-security.kubernetes.io/warn=restricted", "--overwrite")
-            Sync-HarborPullSecrets -CredentialPath $dockerConfigPath -Context $runtimeContext -Namespaces $namespace
+            Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("create", "namespace", $namespace))
+            Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("label", "namespace", $namespace, "pod-security.kubernetes.io/enforce=restricted", "pod-security.kubernetes.io/audit=restricted", "pod-security.kubernetes.io/warn=restricted", "--overwrite"))
+            Sync-HarborPullSecrets -CredentialPath $dockerConfigPath -Context $runtimeContext -KubeconfigPath $runtimeKubeconfigPath -Namespaces $namespace
         }
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "label", "namespace", "cilium-smoke-allowed", "chaimir.io/network-smoke=allowed", "--overwrite")
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "label", "namespace", "cilium-smoke-denied", "chaimir.io/network-smoke=denied", "--overwrite")
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "label", "namespace", "cilium-smoke-egress", "chaimir.io/network-smoke=egress", "--overwrite")
+        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("label", "namespace", "cilium-smoke-allowed", "chaimir.io/network-smoke=allowed", "--overwrite"))
+        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("label", "namespace", "cilium-smoke-denied", "chaimir.io/network-smoke=denied", "--overwrite"))
+        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("label", "namespace", "cilium-smoke-egress", "chaimir.io/network-smoke=egress", "--overwrite"))
 
         $resources = @"
 apiVersion: networking.k8s.io/v1
@@ -1256,28 +1259,28 @@ spec:
           drop: [ALL]
 "@
         Write-Utf8NoBom -Path $resourcePath -Content $resources
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "apply", "-f", $resourcePath)
+        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $resourcePath))
         foreach ($namespace in $namespaces) {
-            Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", $namespace, "wait", "--for=condition=Ready", "pod", "--all", "--timeout=300s")
+            Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", $namespace, "wait", "--for=condition=Ready", "pod", "--all", "--timeout=300s"))
         }
-        $serverIP = (& kubectl --context $runtimeContext --request-timeout=30s -n cilium-smoke-server get service server -o jsonpath='{.spec.clusterIP}').Trim()
+        $serverIP = (& kubectl @runtimeKubectlArgs --request-timeout=30s -n cilium-smoke-server get service server -o jsonpath='{.spec.clusterIP}').Trim()
         if ($LASTEXITCODE -ne 0 -or $serverIP -notmatch '^([0-9]{1,3}\.){3}[0-9]{1,3}$') {
             throw "读取 NetworkPolicy 测试 Service IP 失败"
         }
 
-        & kubectl --context $runtimeContext --request-timeout=30s -n cilium-smoke-allowed exec client -- curl --connect-timeout 5 --max-time 5 -fsS "http://${serverIP}:8080/" | Out-Null
+        & kubectl @runtimeKubectlArgs --request-timeout=30s -n cilium-smoke-allowed exec client -- curl --connect-timeout 5 --max-time 5 -fsS "http://${serverIP}:8080/" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "显式 ingress/egress 放行未生效"
         }
         $previousErrorActionPreference = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        $deniedIngressResult = @(& kubectl --context $runtimeContext --request-timeout=30s -n cilium-smoke-denied exec client -- curl --connect-timeout 3 --max-time 3 -fsS "http://${serverIP}:8080/" 2>$null)
+        $deniedIngressResult = @(& kubectl @runtimeKubectlArgs --request-timeout=30s -n cilium-smoke-denied exec client -- curl --connect-timeout 3 --max-time 3 -fsS "http://${serverIP}:8080/" 2>$null)
         $deniedIngressExitCode = $LASTEXITCODE
         if ($deniedIngressExitCode -eq 0) {
             $ErrorActionPreference = $previousErrorActionPreference
             throw "未授权命名空间绕过了 ingress deny-all"
         }
-        $deniedEgressResult = @(& kubectl --context $runtimeContext --request-timeout=30s -n cilium-smoke-egress exec client -- curl --connect-timeout 3 --max-time 3 -fsS "http://${serverIP}:8080/" 2>$null)
+        $deniedEgressResult = @(& kubectl @runtimeKubectlArgs --request-timeout=30s -n cilium-smoke-egress exec client -- curl --connect-timeout 3 --max-time 3 -fsS "http://${serverIP}:8080/" 2>$null)
         $deniedEgressExitCode = $LASTEXITCODE
         $ErrorActionPreference = $previousErrorActionPreference
         if ($deniedEgressExitCode -eq 0) {
@@ -1308,9 +1311,9 @@ spec:
           port: 8080
 "@
         Write-Utf8NoBom -Path $egressAllowPath -Content $egressAllow
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "apply", "-f", $egressAllowPath)
+        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $egressAllowPath))
         Start-Sleep -Seconds 3
-        & kubectl --context $runtimeContext --request-timeout=30s -n cilium-smoke-egress exec client -- curl --connect-timeout 5 --max-time 5 -fsS "http://${serverIP}:8080/" | Out-Null
+        & kubectl @runtimeKubectlArgs --request-timeout=30s -n cilium-smoke-egress exec client -- curl --connect-timeout 5 --max-time 5 -fsS "http://${serverIP}:8080/" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "显式 egress 放行未生效"
         }
@@ -1319,7 +1322,7 @@ spec:
         $smokeError = $_
     } finally {
         foreach ($namespace in $namespaces) {
-            & kubectl --context $runtimeContext --request-timeout=30s delete namespace $namespace --ignore-not-found=true --wait=true --timeout=180s | Out-Null
+            & kubectl @runtimeKubectlArgs --request-timeout=30s delete namespace $namespace --ignore-not-found=true --wait=true --timeout=180s | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 $cleanupFailures += $namespace
             }
@@ -1344,11 +1347,11 @@ function Configure-ExternalEdge {
     Write-Utf8NoBom -Path $servicePatchPath -Content @'
 {"spec":{"type":"NodePort","externalTrafficPolicy":"Cluster","ports":[{"name":"http","port":80,"protocol":"TCP","targetPort":"http","nodePort":30080},{"name":"https","port":443,"protocol":"TCP","targetPort":"https","nodePort":30443}]}}
 '@
-    Invoke-Native -FilePath "kubectl" -Arguments @(
-        "--context", $runtimeContext, "-n", "ingress-nginx", "patch", "service", "ingress-nginx-controller", "--type=merge",
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @(
+        "-n", "ingress-nginx", "patch", "service", "ingress-nginx-controller", "--type=merge",
         "--patch-file", $servicePatchPath
-    )
-    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", "ingress-nginx", "rollout", "status", "deployment/ingress-nginx-controller", "--timeout=180s")
+    ))
+    Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "ingress-nginx", "rollout", "status", "deployment/ingress-nginx-controller", "--timeout=180s"))
 
     $controlPlane = "$ClusterName-control-plane"
     $networkJson = (& docker inspect $controlPlane --format '{{json .NetworkSettings.Networks}}' 2>$null).Trim()
@@ -1388,7 +1391,7 @@ function Configure-ExternalEdge {
 # Remove-Cluster 只删除项目管理的 Kind 集群,外部 Harbor 不在删除范围内。
 function Remove-Cluster {
     $kind = Get-Kind
-    Invoke-Native -FilePath $kind -Arguments @("delete", "cluster", "--name", $ClusterName)
+    Invoke-Native -FilePath $kind -Arguments @("delete", "cluster", "--name", $ClusterName, "--kubeconfig", $runtimeKubeconfigPath)
 }
 
 # Stop-ClusterNodes 暂停项目 Kind 节点,保留数据库进程、volume 和 containerd 镜像缓存。
@@ -1442,7 +1445,7 @@ if ($Action -eq 'HarborTls') {
     if ([string]::IsNullOrWhiteSpace($HarborKubeconfigPath) -or (Test-Path -LiteralPath $HarborKubeconfigPath)) {
         throw 'HarborTls 需要本次安装的全新 kubeconfig 路径'
     }
-    Write-ContainerKubeconfig -Context $DependencyContext -Path $HarborKubeconfigPath
+    Write-HarborKubeconfig -Context $DependencyContext -Path $HarborKubeconfigPath
 }
 
 $projectConfig = Read-ChaimirEnvFile -Path $composeEnvPath -RequiredKeys @(
@@ -1470,7 +1473,7 @@ if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls')) {
         } catch {
             throw "无法校验现有 TLS 证书。请确认锁定的链工具镜像可用；证书缺失或失效时使用 make dev-up 或 make dev-start。$($_.Exception.Message)"
         }
-        Sync-CanonicalTlsSecret -Context $runtimeContext -Namespace $runtimeTls.namespace -Name $runtimeTls.secret -CreateNamespace
+        Sync-CanonicalTlsSecret -Context $runtimeContext -KubeconfigPath $runtimeKubeconfigPath -Namespace $runtimeTls.namespace -Name $runtimeTls.secret -CreateNamespace
         return
     }
     Invoke-CanonicalTlsTool -Hosts $tlsHosts
@@ -1483,11 +1486,10 @@ Assert-RequiredFiles
 switch ($Action) {
     "Up" {
         Ensure-Cluster
-        Write-ContainerKubeconfig -Context $runtimeContext -Path $runtimeKubeconfigPath
         Configure-RegistryOnNodes
         Approve-KubeletServingCertificates
         Sync-CanonicalTlsSecret -Context $DependencyContext -Namespace "harbor" -Name "harbor-tls" -CreateNamespace
-        Sync-CanonicalTlsSecret -Context $runtimeContext -Namespace $runtimeTls.namespace -Name $runtimeTls.secret -CreateNamespace
+        Sync-CanonicalTlsSecret -Context $runtimeContext -KubeconfigPath $runtimeKubeconfigPath -Namespace $runtimeTls.namespace -Name $runtimeTls.secret -CreateNamespace
         Assert-DependencyRegistry
         Install-Cilium
         Configure-RegistryPodDns
@@ -1497,12 +1499,11 @@ switch ($Action) {
     }
     "Start" {
         Ensure-Cluster -RequireExisting
-        Write-ContainerKubeconfig -Context $runtimeContext -Path $runtimeKubeconfigPath
         Restore-RegistryOnNodes
         Approve-KubeletServingCertificates
         Wait-CiliumComponents -TimeoutSeconds 300
         Sync-CanonicalTlsSecret -Context $DependencyContext -Namespace "harbor" -Name "harbor-tls" -CreateNamespace
-        Sync-CanonicalTlsSecret -Context $runtimeContext -Namespace $runtimeTls.namespace -Name $runtimeTls.secret -CreateNamespace
+        Sync-CanonicalTlsSecret -Context $runtimeContext -KubeconfigPath $runtimeKubeconfigPath -Namespace $runtimeTls.namespace -Name $runtimeTls.secret -CreateNamespace
         Assert-DependencyRegistry
         Configure-RegistryPodDns
         Assert-CiliumState

@@ -114,7 +114,7 @@ Sigstore policy-controller 的 webhook 控制器会在运行期维护 CA 与 `na
 
 ```bash
 kubectl --context docker-desktop -n harbor get pods
-kubectl --context kind-chaimir-cilium get nodes
+kubectl --kubeconfig config/supply-chain.kubeconfig --context kind-chaimir-cilium get nodes
 ```
 
 完整启动使用唯一入口:
@@ -190,8 +190,8 @@ make harbor-projects-ensure
 ```
 
 `make supply-chain-tools-check` 不需要集群配置。容器化 Helm 安装只挂载调用指定的 kubeconfig。
-`make cilium-cluster-up` 会把平台运行集群写入被忽略的
-`config/supply-chain.kubeconfig`，供本地验收发布、Ingress、External Secrets 和签名准入安装使用。
+`make cilium-cluster-up` 和 `make cilium-cluster-start` 在被忽略的
+`config/supply-chain.kubeconfig` 维护平台运行集群连接，不切换宿主的当前 context。
 `make harbor-up` 使用独立的[本次安装配置](../docs/总-部署架构设计.md#cilium-统一部署与验收基线)，不修改平台运行文件。
 
 Docker Desktop 本地没有固定入口 IP 时,不要把 Ingress 的 `172.18.x.x` 写入配置或 hosts;该地址会随

@@ -39,7 +39,7 @@ check-kubeconfig = set -eu; file="$(1)"; \
 	if test "$$file" = "$(runtime-kubeconfig)" && test "$$current" != "$(runtime-context)"; then \
 		echo "$$file 的当前 context 必须为 $(runtime-context)" >&2; exit 1; \
 	fi
-sync-harbor-pull = $(with-runtime-kubeconfig) $(metadata-shell) -NoProfile -Command "& { Import-Module ./scripts/lib/HarborPullSecret.psm1 -ErrorAction Stop; Sync-HarborPullSecrets -CredentialPath (Get-HarborPullConfigPath -ConfigPath '$(SUPPLY_CHAIN_CONFIG)') -Context '$(runtime-context)' -Namespaces $(1) $(2) }"
+sync-harbor-pull = $(metadata-shell) -NoProfile -Command "& { Import-Module ./scripts/lib/HarborPullSecret.psm1 -ErrorAction Stop; Sync-HarborPullSecrets -CredentialPath (Get-HarborPullConfigPath -ConfigPath '$(SUPPLY_CHAIN_CONFIG)') -Context '$(runtime-context)' -KubeconfigPath '$(runtime-kubeconfig)' -Namespaces $(1) $(2) }"
 locked-digest = $(or $(call read-metadata,(Read-ChaimirDigestLock -Path '$(IMAGE_DIGEST_LOCK)' -Required)['$(1)']),$(error $(IMAGE_DIGEST_LOCK): missing or invalid digest for $(1)))
 INGRESS_NGINX_DIGEST = $(call locked-digest,infra/ingress-nginx)
 INGRESS_WEBHOOK_CERTGEN_DIGEST = $(call locked-digest,infra/kube-webhook-certgen)

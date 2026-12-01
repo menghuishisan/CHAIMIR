@@ -21,12 +21,13 @@ function Sync-HarborPullSecrets {
     param(
         [Parameter(Mandatory)][string]$CredentialPath,
         [Parameter(Mandatory)][string]$Context,
+        [Parameter(Mandatory)][string]$KubeconfigPath,
         [Parameter(Mandatory)][string[]]$Namespaces,
         [string]$NamespaceManifestPath
     )
 
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
-    $kubeArgs = @('--context', $Context, '--request-timeout=30s')
+    $kubeArgs = @('--kubeconfig', $KubeconfigPath, '--context', $Context, '--request-timeout=30s')
     if ($NamespaceManifestPath) {
         & kubectl @kubeArgs apply -f $NamespaceManifestPath
         if ($LASTEXITCODE -ne 0) { throw "Could not apply Namespace manifest $NamespaceManifestPath for $Context" }
