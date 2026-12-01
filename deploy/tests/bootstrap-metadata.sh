@@ -362,7 +362,7 @@ dry_run harbor-up
 grep -Fq 'scripts/initialize-harbor-bootstrap.ps1 ' "$tmp/render"
 grep -Fq 'run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD' "$tmp/render"
 grep -Fq -- '--env SUPPLY_CHAIN_HARBOR_EXTERNAL_URL --entrypoint sh helm' "$tmp/render"
-grep -Fq -- '--namespace harbor --create-namespace -f /workspace/deploy/charts/harbor/values.yaml' "$tmp/render"
+grep -Fq -- '--namespace harbor -f /workspace/deploy/charts/harbor/values.yaml' "$tmp/render"
 grep -Fq -- '--set-string harborAdminPassword="$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$HARBOR_DATABASE_PASSWORD"' "$tmp/render"
 export HARBOR_INSTALL_RECIPE="$(sed -n '/^set -eu;/,$p' "$tmp/render")"
 for image in infra/external-secrets infra/ingress-nginx infra/kube-webhook-certgen base/chain-tools; do
@@ -873,7 +873,6 @@ function Invoke-ChaimirDocker {
             f'IMAGE_REGISTRY={registry}\nSUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://{registry}\n'
             f'SUPPLY_CHAIN_COSIGN_IMAGE={registry}/cosign@{digest}\n'
             'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=cosign\n'
-            'SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=harbor.kubeconfig\n'
             'SUPPLY_CHAIN_HARBOR_BOOTSTRAP_EVIDENCE_PATH=evidence/bootstrap.json\n', encoding='ascii')
         key = fixture / 'deploy/cosign/cosign.pub'
         key.parent.mkdir()
@@ -881,7 +880,7 @@ function Invoke-ChaimirDocker {
         evidence = fixture / 'evidence'
         evidence.mkdir()
         (evidence / 'oci').mkdir()
-        (fixture / 'deploy/harbor.kubeconfig').touch()
+        (fixture / 'harbor.kubeconfig').touch()
 
         def write_blob(name, data):
             (evidence / name).write_bytes(data)
@@ -913,7 +912,7 @@ function Invoke-ChaimirDocker {
         output.mkdir(parents=True)
         archive = output.parent / 'chart/harbor-99.4.3.tgz'
         archive.parent.mkdir()
-        bootstrap = "$env:PATH = ''; & $env:BOOTSTRAP_SCRIPT -RepoRoot $PWD.Path -ConfigPath harbor.env -OutputDirectory .tmp/harbor-bootstrap/helm.12345678"
+        bootstrap = "$env:PATH = ''; & $env:BOOTSTRAP_SCRIPT -RepoRoot $PWD.Path -ConfigPath harbor.env -KubeconfigPath (Join-Path $PWD.Path harbor.kubeconfig) -OutputDirectory .tmp/harbor-bootstrap/helm.12345678"
         missing = run(bootstrap, SWAP_EVIDENCE='1')
         assert missing.returncode != 0 and b'harbor-99.4.3.tgz' in missing.stderr, missing
         assert missing.stdout.count(b'controlled blob verification') == 2, missing
@@ -934,12 +933,16 @@ function Invoke-ChaimirDocker {
         preload = r'''
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PWD.Path 'images/lib/ImageMetadata.psm1')
-function kubectl.exe { $global:LASTEXITCODE = 0; '{"items":[{"metadata":{"name":"harbor-node"}}]}' }
+function kubectl.exe {
+    if ($args[0] -cne '--kubeconfig' -or $args[1] -cne (Join-Path $PWD.Path 'harbor.kubeconfig')) { throw 'Wrong preload target' }
+    $global:LASTEXITCODE = 0
+    '{"items":[{"metadata":{"name":"harbor-node"}}]}'
+}
 $tree = [System.Management.Automation.Language.Parser]::ParseFile($env:BOOTSTRAP_SCRIPT, [ref]$null, [ref]$null)
 foreach ($definition in $tree.FindAll({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst]}, $false)) {
     . ([scriptblock]::Create($definition.Extent.Text))
 }
-Import-HarborBootstrapBundle -RepoRoot $PWD.Path -KubeconfigHostPath harbor.kubeconfig -BundlePath evidence/oci/bundle.tar `
+Import-HarborBootstrapBundle -KubeconfigPath (Join-Path $PWD.Path harbor.kubeconfig) -BundlePath evidence/oci/bundle.tar `
     -BundleDigest ('sha256:' + $env:EXPECTED_HASH) -VerifiedComponents @(@{id = 'core'; repository = 'registry.example.test/harbor-core'; digest = 'sha256:' + 'a' * 64}) -DockerTimeoutSeconds 10
 '''
         expected = bundle['sha256'].split(':')[1]
@@ -958,24 +961,40 @@ check_harbor_bootstrap()
 def check_harbor_install_workspace():
     prelude = r'''
 powershell() {
+  local kubeconfig
+  if [[ $* == *'-Action HarborTls -HarborKubeconfigPath '* ]]; then
+    kubeconfig="${*: -1}"
+    [[ $kubeconfig == */harbor.kubeconfig && ! -e $kubeconfig ]]
+    printf '%s' "$FIXTURE_RUN" > "$kubeconfig"
+    [[ $FIXTURE_RUN != fail-tls ]]
+    return
+  fi
+  test "${*: -4:1}" = -KubeconfigPath
+  kubeconfig="${*: -3:1}"
   test "${*: -2:1}" = -OutputDirectory
-  local work="${*: -1}"
+  local output="${*: -1}" work
+  work=${output%/chart}
+  [[ $output == "$work/chart" && $kubeconfig == "$work/harbor.kubeconfig" ]]
+  test "$(<"$kubeconfig")" = "$FIXTURE_RUN"
+  [[ -z $(ls -A -- "$output") ]]
   printf '%s\n' "${work##*/}"
-  printf '%s' "$FIXTURE_RUN" > "$work/verified"
+  printf '%s' "$FIXTURE_RUN" > "$output/verified"
   [[ $FIXTURE_RUN != fail ]]
 }
 docker() {
   local mount work
   while [[ $1 != --volume ]]; do shift; done
   mount=$2
-  [[ $mount == *:/bootstrap:ro && $mount != */chart:/bootstrap:ro ]]
-  work=${mount%:/bootstrap:ro}
+  [[ $mount == */chart:/bootstrap:ro ]]
+  work=${mount%/chart:/bootstrap:ro}
   [[ ${work##*/} =~ ^helm\.[a-zA-Z0-9]{8}$ ]]
-  test "$(<"$work/verified")" = "$FIXTURE_RUN"
-  [[ $SUPPLY_CHAIN_KUBECONFIG_HOST_PATH == harbor.kubeconfig ]]
+  test "$(<"$work/chart/verified")" = "$FIXTURE_RUN"
+  [[ $SUPPLY_CHAIN_KUBECONFIG_HOST_PATH == "$work/harbor.kubeconfig" ]]
+  test "$(<"$SUPPLY_CHAIN_KUBECONFIG_HOST_PATH")" = "$FIXTURE_RUN"
   [[ $SUPPLY_CHAIN_HARBOR_EXTERNAL_URL == https://registry.example.test ]]
   [[ $HARBOR_ADMIN_PASSWORD == 'admin fixture' && $HARBOR_DATABASE_PASSWORD == 'db fixture' ]]
   [[ "${*: -1}" == *'/bootstrap/harbor'*'/bootstrap/bootstrap-images.values.yaml'* ]]
+  [[ "${*: -1}" != *--create-namespace* ]]
   printf 'helm=%s\n' "${work##*/}"
 }
 '''
@@ -983,9 +1002,7 @@ docker() {
         fixture = Path(directory)
         config = fixture / 'deploy/config'
         config.mkdir(parents=True)
-        harbor_kubeconfig = 'SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=harbor.kubeconfig\n'
-        (config / 'chaimir.env').write_text(harbor_kubeconfig +
-                                          'SUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://registry.example.test\n', encoding='ascii')
+        (config / 'chaimir.env').write_text('SUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://registry.example.test\n', encoding='ascii')
         (config / 'supply-chain.secret.env').write_text('HARBOR_ADMIN_PASSWORD=admin fixture\n'
                                                        'HARBOR_DATABASE_PASSWORD=db fixture\n', encoding='ascii')
         stage = fixture / '.tmp/harbor-bootstrap/chart'
@@ -999,7 +1016,7 @@ docker() {
                 'SUPPLY_CHAIN_HARBOR_EXTERNAL_URL': 'https://ambient.example.test',
             },
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        runs = [launch(run) for run in ('first', 'second', 'fail')]
+        runs = [launch(run) for run in ('first', 'second', 'fail', 'fail-tls')]
         results = [process.communicate(timeout=15) for process in runs]
         names = []
         for process, (out, err) in zip(runs[:2], results[:2]):
@@ -1009,13 +1026,14 @@ docker() {
             names.append(name)
         assert len(set(names)) == 2
         assert runs[2].returncode != 0 and b'helm=' not in results[2][0], results[2]
-        (config / 'chaimir.env').write_text(harbor_kubeconfig, encoding='ascii')
+        assert runs[3].returncode != 0 and not results[3][0], results[3]
+        (config / 'chaimir.env').write_text('', encoding='ascii')
         missing_url = launch('missing-url')
         out, err = missing_url.communicate(timeout=15)
         assert missing_url.returncode != 0 and not out and b'SUPPLY_CHAIN_HARBOR_EXTERNAL_URL is required' in err, (out, err)
         assert sorted(path.name for path in stage.parent.iterdir()) == ['chart']
         assert (stage / 'harbor.tgz').read_bytes() == b'staged archive'
-    print('PASS Harbor Helm receives only this invocation workspace and install inputs; missing URL stops before bootstrap')
+    print('PASS Harbor TLS, preload and Helm share one invocation target; failures stop and clean up')
 
 check_harbor_install_workspace()
 
@@ -2482,14 +2500,22 @@ $realKubectl = (Get-Command kubectl -CommandType Application).Source
 if ($realKubectl -is [array]) { $realKubectl = $realKubectl[0] }
 $certDirectory = Join-Path $PSScriptRoot 'deploy/config/chaimir-tls'
 $scriptPath = Join-Path $PSScriptRoot 'deploy/scripts/cilium-cluster.ps1'
-$probe = @{ failCheck = $false; checkCount = 0; writes = @() }
+$probe = @{ failCheck = $false; checkCount = 0; writes = @(); harborPath = ''; exports = 0 }
 function docker {
+    $harbor = $probe.harborPath -ne ''
+    $expectedMount = "type=bind,source=$certDirectory,target=/out"
+    $expectedTool = '/scripts/ensure-local-tls-certificate.sh /out'
+    if (-not $harbor) {
+        $expectedMount += ',readonly'
+        $expectedTool = '/scripts/check-tls-certificate.sh /out/tls.crt /out/tls.key'
+    }
     if (($args[0..8] -join ' ') -cne 'run --rm --pull never --network none --entrypoint bash --mount' -or
-        $args[9] -cne "type=bind,source=$certDirectory,target=/out,readonly" -or
+        $args[9] -cne $expectedMount -or
         $args[10] -cne '--mount' -or $args[11] -cnotlike 'type=bind,source=*,target=/scripts,readonly' -or
         $args[12] -cnotmatch '^registry\.chaimir\.io/base/chain-tools@sha256:[0-9a-f]{64}$' -or
-        ($args[13..18] -join ' ') -cne '/scripts/check-tls-certificate.sh /out/tls.crt /out/tls.key registry.chaimir.io tools.chaimir.io www.chaimir.io' -or
-        $args.Count -ne 19) { throw 'Unsafe TLS tool invocation' }
+        ($args[13..($args.Count - 1)] -join ' ') -cne "$expectedTool registry.chaimir.io tools.chaimir.io www.chaimir.io") {
+        throw 'Unsafe TLS tool invocation'
+    }
     $probe.checkCount++
     $global:LASTEXITCODE = [int]$probe.failCheck
 }
@@ -2502,16 +2528,31 @@ function kubectl {
         $input | & $realKubectl @args
         return
     }
-    if (($args[0..2] -join ' ') -cne '--context kind-chaimir-cilium --request-timeout=30s' -or
+    if ($probe.harborPath -ne '' -and ($args -join ' ') -ceq '--request-timeout=30s config view --raw --flatten --minify --context docker-desktop -o json') {
+        $probe.exports++
+        & $realKubectl @args
+        return
+    }
+    $context = 'kind-chaimir-cilium'
+    $namespace = 'chaimir-system'
+    $secret = 'chaimir-tls'
+    if ($probe.harborPath -ne '') {
+        if ($args[0] -cne '--kubeconfig' -or $args[1] -cne $probe.harborPath) { throw 'Harbor must use its invocation kubeconfig' }
+        $args = $args[2..($args.Count - 1)]
+        $context = 'docker-desktop'
+        $namespace = 'harbor'
+        $secret = 'harbor-tls'
+    }
+    if (($args[0..2] -join ' ') -cne "--context $context --request-timeout=30s" -or
         $probe.checkCount -ne 1 -or $probe.failCheck) { throw "Unexpected kubectl invocation: $($args -join ' ')" }
     $global:LASTEXITCODE = 0
     switch -CaseSensitive ($args[3]) {
         'create' {
-            if (($args[4..8] -join ' ') -cne 'namespace chaimir-system --dry-run=client -o yaml') { throw 'Wrong destination namespace' }
+            if (($args[4..8] -join ' ') -cne "namespace $namespace --dry-run=client -o yaml") { throw 'Wrong destination namespace' }
             'namespace-render'
         }
         '-n' {
-            if (($args[4..8] -join ' ') -cne 'chaimir-system create secret tls chaimir-tls') { throw 'Wrong destination Secret' }
+            if (($args[4..8] -join ' ') -cne "$namespace create secret tls $secret") { throw 'Wrong destination Secret' }
             'secret-render'
         }
         'apply' {
@@ -2538,12 +2579,41 @@ try { & $scriptPath -Action RuntimeTls } catch { $rejected = $_.Exception.Messag
 if (-not $rejected -or $probe.checkCount -ne 1 -or $probe.writes.Count -ne 0) {
     throw 'Failed certificate check did not stop before cluster contact'
 }
+$source = Join-Path $PSScriptRoot 'source.kubeconfig'
+@{
+    apiVersion = 'v1'; kind = 'Config'; 'current-context' = 'unrelated'
+    contexts = @(@{name = 'docker-desktop'; context = @{cluster = 'desktop'; user = 'fixture'}},
+                 @{name = 'unrelated'; context = @{cluster = 'unrelated'}})
+    clusters = @(@{name = 'desktop'; cluster = @{server = 'https://kubernetes.docker.internal:6443'; 'certificate-authority' = 'deploy/config/chaimir-tls/tls.crt'}},
+                 @{name = 'unrelated'; cluster = @{server = 'https://unrelated.invalid'}})
+    users = @(@{name = 'fixture'; user = @{token = 'fixture-token'}})
+} | ConvertTo-Json -Depth 8 | Set-Content -Encoding Ascii -LiteralPath $source
+$env:KUBECONFIG = $source
+$sourceHash = (Get-FileHash -LiteralPath $source).Hash
+$probe.checkCount = 0
+$probe.failCheck = $false
+$probe.harborPath = Join-Path $PSScriptRoot 'invocation.kubeconfig'
+& $scriptPath -Action HarborTls -HarborKubeconfigPath $probe.harborPath
+$export = Get-Content -LiteralPath $probe.harborPath -Raw | ConvertFrom-Json
+if ($probe.exports -ne 1 -or ($probe.writes -join '|') -cne 'namespace-render|secret-render' -or
+    $export.'current-context' -cne 'docker-desktop' -or $export.clusters[0].cluster.server -cne 'https://127.0.0.1:6443' -or
+    $export.clusters[0].cluster.'tls-server-name' -cne 'localhost' -or
+    $export.clusters[0].cluster.'certificate-authority-data' -cne 'Zml4dHVyZQ==' -or
+    (Get-FileHash -LiteralPath $source).Hash -cne $sourceHash -or
+    (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'deploy/config/supply-chain.kubeconfig'))) {
+    throw 'Harbor is not independent of the platform Kind cluster'
+}
+$rejected = $false
+try { & $scriptPath -Action HarborTls -HarborKubeconfigPath $probe.harborPath } catch { $rejected = $true }
+if (-not $rejected -or $probe.exports -ne 1 -or $probe.checkCount -ne 1 -or $probe.writes.Count -ne 2) {
+    throw 'Harbor accepted a reused invocation file'
+}
 ''', encoding='utf-8')
     result = subprocess.run([powershell, '-NoProfile', '-File', str(harness), str(root)], capture_output=True,
                             env={**os.environ, 'KUBECONFIG': str(fixture / 'no-kubeconfig')})
     assert result.returncode == 0, result
     assert all((tls_dir / name).read_bytes() == b'fixture' for name in ('tls.crt', 'tls.key'))
-    print('PASS standalone Cilium TLS repair uses the fixed target and never rotates the shared certificate')
+    print('PASS runtime TLS repair is check-only and Harbor TLS uses only its flattened Docker Desktop target without Kind')
 
 names = ('acceptance', 'staging', 'prod-saas', 'prod-school')
 def render_overlay(base, overlay):

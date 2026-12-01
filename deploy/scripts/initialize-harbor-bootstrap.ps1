@@ -3,6 +3,7 @@ param(
     [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path,
     [string]$ConfigPath = "",
     [string]$EvidencePath = "",
+    [Parameter(Mandatory = $true)][string]$KubeconfigPath,
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [int]$DockerTimeoutSeconds = 300
 )
@@ -347,16 +348,13 @@ function Restart-ContainerdAndAssertCanonicalIdentity {
 
 function Import-HarborBootstrapBundle {
     param(
-        [string]$RepoRoot,
-        [string]$KubeconfigHostPath,
+        [string]$KubeconfigPath,
         [string]$BundlePath,
         [string]$BundleDigest,
         [object[]]$VerifiedComponents,
         [int]$DockerTimeoutSeconds
     )
 
-    $kubeconfigPath = Join-Path (Join-Path $RepoRoot "deploy") $KubeconfigHostPath
-    $kubeconfigPath = [System.IO.Path]::GetFullPath($kubeconfigPath)
     if (-not (Test-Path -LiteralPath $kubeconfigPath -PathType Leaf)) {
         throw "缺少 Harbor kubeconfig: $kubeconfigPath"
     }
@@ -443,8 +441,7 @@ if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
 $ConfigPath = [System.IO.Path]::GetFullPath($ConfigPath)
 $config = Read-ChaimirEnvFile -Path $ConfigPath -RequiredKeys @(
     "SUPPLY_CHAIN_REGISTRY", "SUPPLY_CHAIN_REGISTRY_ENDPOINT", "SUPPLY_CHAIN_HARBOR_EXTERNAL_URL", "IMAGE_REGISTRY",
-    "SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR",
-    "SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH"
+    "SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"
 )
 $registry = Get-ChaimirCanonicalRegistry -Config $config
 $lockPath = Join-Path $RepoRoot "deploy\charts\harbor\bootstrap.lock.json"
@@ -578,6 +575,6 @@ $generatedValuesPath = Join-Path $OutputDirectory "bootstrap-images.values.yaml"
 Write-Output "chart_directory=$chartDirectory"
 Write-Output "generated_values=$generatedValuesPath"
 
-Import-HarborBootstrapBundle -RepoRoot $RepoRoot -KubeconfigHostPath $config["SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH"] `
+Import-HarborBootstrapBundle -KubeconfigPath $KubeconfigPath `
     -BundlePath $bundlePath -BundleDigest ([string]$evidence.bundle.sha256) -VerifiedComponents $evidenceComponents `
     -DockerTimeoutSeconds $DockerTimeoutSeconds

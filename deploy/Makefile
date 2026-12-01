@@ -411,8 +411,6 @@ supply-chain-tools-check: supply-chain-image-input-check ## 通过 Docker 容器
 .PHONY: harbor-up
 harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经容器化 Helm 安装固定 Harbor chart
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ensure-harbor-database-password.ps1 -SecretPath "$(SUPPLY_CHAIN_SECRET_FILE)"
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/cilium-cluster.ps1 -Action HarborTls
-	@test -n "$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" || { echo "请先在 $(SUPPLY_CHAIN_CONFIG) 填写 SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH"; exit 1; }
 	@test -n "$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_ADMIN_PASSWORD"; exit 1; }
 	@test -n "$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_DATABASE_PASSWORD"; exit 1; }
 	@set -eu; \
@@ -424,17 +422,20 @@ harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经�
 		work=$$(mktemp -d "$$base/helm.XXXXXXXX"); \
 		[[ "$${work%/*}" = "$$base" && "$${work##*/}" =~ ^helm\.[a-zA-Z0-9]{8}$$ ]]; \
 		trap 'rm -rf -- "$$work"' EXIT; \
-		powershell -NoProfile -ExecutionPolicy Bypass -File scripts/initialize-harbor-bootstrap.ps1 -RepoRoot "$$repo" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -OutputDirectory "$$work"; \
-		mount_dir="$$work"; if command -v cygpath >/dev/null; then mount_dir=$$(cygpath -am "$$work"); fi; \
-		SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" \
+		mkdir -- "$$work/chart"; \
+		host_work="$$work"; if command -v cygpath >/dev/null; then host_work=$$(cygpath -am "$$work"); fi; \
+		kubeconfig="$$host_work/harbor.kubeconfig"; \
+		powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action HarborTls -HarborKubeconfigPath "$$kubeconfig"; \
+		powershell -NoProfile -ExecutionPolicy Bypass -File scripts/initialize-harbor-bootstrap.ps1 -RepoRoot "$$repo" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -KubeconfigPath "$$kubeconfig" -OutputDirectory "$$host_work/chart"; \
+		SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$$kubeconfig" \
 		SUPPLY_CHAIN_HARBOR_EXTERNAL_URL="$$external_url" \
 		HARBOR_ADMIN_PASSWORD="$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
 		HARBOR_DATABASE_PASSWORD="$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
 		MSYS2_ARG_CONV_EXCL='*' \
-		$(SUPPLY_CHAIN_COMPOSE) run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD --volume "$$mount_dir:/bootstrap:ro" \
+		$(SUPPLY_CHAIN_COMPOSE) run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD --volume "$$host_work/chart:/bootstrap:ro" \
 			--env SUPPLY_CHAIN_HARBOR_EXTERNAL_URL --entrypoint sh helm -lc 'set -eu; \
 			helm upgrade --install --server-side=true --force-conflicts harbor /bootstrap/harbor \
-				--namespace harbor --create-namespace -f /workspace/deploy/charts/harbor/values.yaml \
+				--namespace harbor -f /workspace/deploy/charts/harbor/values.yaml \
 				-f /bootstrap/bootstrap-images.values.yaml --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" \
 				--set-string harborAdminPassword="$$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$$HARBOR_DATABASE_PASSWORD"'
 

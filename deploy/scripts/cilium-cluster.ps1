@@ -3,7 +3,8 @@
 param(
     [ValidateSet("Up", "Start", "Check", "Edge", "HarborTls", "RuntimeTls", "Stop", "Down")]
     [string]$Action = "Up",
-    [string]$DependencyContext = "docker-desktop"
+    [string]$DependencyContext = "docker-desktop",
+    [string]$HarborKubeconfigPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,7 +34,6 @@ $composePath = Join-Path $deployRoot "image-supply-chain.compose.yaml"
 $composeEnvPath = Join-Path $deployRoot "config\chaimir.env"
 $trivyLockPath = Join-Path $deployRoot "ci\trivy.env"
 $runtimeKubeconfigPath = Join-Path $deployRoot "config\supply-chain.kubeconfig"
-$dependencyKubeconfigPath = Join-Path $deployRoot "config\harbor.kubeconfig"
 $tmpRoot = Join-Path $repoRoot ".tmp\cilium-cluster"
 $kindPath = Join-Path $repoRoot ".tmp\tools\kind\$kindVersion\kind.exe"
 Import-Module (Join-Path $repoRoot "images\lib\ImageMetadata.psm1") -Force
@@ -118,11 +118,13 @@ function Sync-CanonicalTlsSecret {
         [Parameter(Mandatory = $true)][string]$Context,
         [Parameter(Mandatory = $true)][string]$Namespace,
         [Parameter(Mandatory = $true)][string]$Name,
+        [string]$KubeconfigPath,
         [switch]$CreateNamespace
     )
 
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
     $kubeArgs = @('--context', $Context, '--request-timeout=30s')
+    if ($KubeconfigPath) { $kubeArgs = @('--kubeconfig', $KubeconfigPath) + $kubeArgs }
     if ($CreateNamespace) {
         $namespaceYaml = & kubectl @kubeArgs create namespace $Namespace --dry-run=client -o yaml
         if ($LASTEXITCODE -ne 0) {
@@ -718,23 +720,22 @@ function Write-ContainerKubeconfig {
         [Parameter(Mandatory = $true)][string]$Path
     )
 
-    $raw = & kubectl --request-timeout=30s config view --raw --minify --context $Context -o json
+    $raw = & kubectl --request-timeout=30s config view --raw --flatten --minify --context $Context -o json
     if ($LASTEXITCODE -ne 0) {
         throw "读取 $Context kubeconfig 失败"
     }
     $config = $raw | ConvertFrom-Json
-    $server = [Uri]$config.clusters[0].cluster.server
+    $server = $null
+    if ($config.'current-context' -cne $Context -or $config.clusters.Count -ne 1 -or
+        -not [Uri]::TryCreate([string]$config.clusters[0].cluster.server, [UriKind]::Absolute, [ref]$server) -or
+        $server.Scheme -ne 'https') {
+        throw "$Context kubeconfig 必须选择单个 HTTPS API 目标"
+    }
     # Helm 服务固定使用 Docker Desktop host network，因此 Kubernetes API 必须走宿主机回环地址；
     # bridge 网络下的 host.docker.internal 无法访问 Docker Desktop 仅监听回环的 API 端口。
     $config.clusters[0].cluster.server = "https://127.0.0.1:$($server.Port)"
     $config.clusters[0].cluster | Add-Member -NotePropertyName "tls-server-name" -NotePropertyValue "localhost" -Force
     Write-Utf8NoBom -Path $Path -Content ($config | ConvertTo-Json -Depth 100)
-}
-
-# Sync-ContainerKubeconfigs 固定运行集群与外部 Harbor 依赖的 Helm 目标,两者不得复用同一个隐含 context。
-function Sync-ContainerKubeconfigs {
-    Write-ContainerKubeconfig -Context $runtimeContext -Path $runtimeKubeconfigPath
-    Write-ContainerKubeconfig -Context $DependencyContext -Path $dependencyKubeconfigPath
 }
 
 # Wait-CiliumComponents 先恢复派生端点再等待组件状态,避免准入网络与 kubelet 状态更新互相等待。
@@ -1436,6 +1437,13 @@ if ($Action -eq "Stop") {
     return
 }
 
+if ($Action -eq 'HarborTls') {
+    if ([string]::IsNullOrWhiteSpace($HarborKubeconfigPath) -or (Test-Path -LiteralPath $HarborKubeconfigPath)) {
+        throw 'HarborTls 需要本次安装的全新 kubeconfig 路径'
+    }
+    Write-ContainerKubeconfig -Context $DependencyContext -Path $HarborKubeconfigPath
+}
+
 $projectConfig = Read-ChaimirEnvFile -Path $composeEnvPath -RequiredKeys @(
     "SUPPLY_CHAIN_REGISTRY", "SUPPLY_CHAIN_REGISTRY_ENDPOINT", "SUPPLY_CHAIN_HARBOR_EXTERNAL_URL", "IMAGE_REGISTRY"
 )
@@ -1465,12 +1473,16 @@ if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls')) {
         return
     }
     Invoke-CanonicalTlsTool -Hosts $tlsHosts
+    if ($Action -eq 'HarborTls') {
+        Sync-CanonicalTlsSecret -Context $DependencyContext -KubeconfigPath $HarborKubeconfigPath -Namespace 'harbor' -Name 'harbor-tls' -CreateNamespace
+        return
+    }
 }
 Assert-RequiredFiles
 switch ($Action) {
     "Up" {
         Ensure-Cluster
-        Sync-ContainerKubeconfigs
+        Write-ContainerKubeconfig -Context $runtimeContext -Path $runtimeKubeconfigPath
         Configure-RegistryOnNodes
         Approve-KubeletServingCertificates
         Sync-CanonicalTlsSecret -Context $DependencyContext -Namespace "harbor" -Name "harbor-tls" -CreateNamespace
@@ -1484,7 +1496,7 @@ switch ($Action) {
     }
     "Start" {
         Ensure-Cluster -RequireExisting
-        Sync-ContainerKubeconfigs
+        Write-ContainerKubeconfig -Context $runtimeContext -Path $runtimeKubeconfigPath
         Restore-RegistryOnNodes
         Approve-KubeletServingCertificates
         Wait-CiliumComponents -TimeoutSeconds 300
@@ -1496,19 +1508,12 @@ switch ($Action) {
         Configure-ExternalEdge
     }
     "Check" {
-        Sync-ContainerKubeconfigs
         Assert-CiliumState
         Invoke-NetworkPolicySmoke
     }
     "Edge" {
-        Sync-ContainerKubeconfigs
         Assert-CiliumState
         Configure-ExternalEdge
-    }
-    "HarborTls" {
-        # Harbor 首次安装前必须先同步 canonical 证书，避免 chart 引用不存在的 harbor-tls Secret。
-        Sync-ContainerKubeconfigs
-        Sync-CanonicalTlsSecret -Context $DependencyContext -Namespace "harbor" -Name "harbor-tls" -CreateNamespace
     }
 }
 } finally {

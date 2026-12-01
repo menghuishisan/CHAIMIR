@@ -179,7 +179,7 @@ Trivy 每次尝试使用独立的输出路径；只有本次成功退出且生�
 
 ## Harbor 与供应链工具
 
-Harbor 是供应链启动根，不是平台的 `images/` 运行期镜像。按 [Harbor 引导说明](charts/harbor/README.md)暂存锁定的 Chart 归档和已签名的 OCI 引导包；组件与运行门禁见[镜像与容器设计](../docs/总-镜像与容器设计.md#harbor-供应链引导组件)。Helm 本身不安装到宿主机。在 `config/chaimir.env` 确认 `SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH` 指向 Harbor 依赖集群的配置；不要使用平台运行集群的配置。复制 `config/supply-chain.secret.env.example` 为 `config/supply-chain.secret.env` 并填写 Harbor 管理员密码、robot 凭据和 Cosign 私钥口令，再执行:
+Harbor 是供应链启动根，不是平台的 `images/` 运行期镜像。按 [Harbor 引导说明](charts/harbor/README.md)暂存锁定的 Chart 归档和已签名的 OCI 引导包；组件与运行门禁见[镜像与容器设计](../docs/总-镜像与容器设计.md#harbor-供应链引导组件)。Helm 本身不安装到宿主机。先确认宿主 kubeconfig 中已有 `docker-desktop` context；此时无需创建平台 Kind。复制 `config/supply-chain.secret.env.example` 为 `config/supply-chain.secret.env` 并填写 Harbor 管理员密码、robot 凭据和 Cosign 私钥口令，再执行:
 
 ```bash
 cd deploy
@@ -190,9 +190,8 @@ make harbor-projects-ensure
 ```
 
 容器化 Helm 不读取宿主机隐含的当前 context。`make cilium-cluster-up` 会把平台运行集群写入被忽略的
-`config/supply-chain.kubeconfig`,供本地验收发布、Ingress、External Secrets 和签名准入安装使用;外部 Harbor
-依赖集群写入 `config/harbor.kubeconfig`,只由 `make harbor-up` 显式使用。两个文件按职责分离,
-不得把依赖集群 kubeconfig 当作平台运行集群入口。
+`config/supply-chain.kubeconfig`，供本地验收发布、Ingress、External Secrets 和签名准入安装使用。
+`make harbor-up` 使用独立的[本次安装配置](../docs/总-部署架构设计.md#cilium-统一部署与验收基线)，不修改平台运行文件。
 
 Docker Desktop 本地没有固定入口 IP 时,不要把 Ingress 的 `172.18.x.x` 写入配置或 hosts;该地址会随
 Docker/Kubernetes 重启变化。`SUPPLY_CHAIN_HARBOR_EXTERNAL_URL`、`SUPPLY_CHAIN_REGISTRY` 与

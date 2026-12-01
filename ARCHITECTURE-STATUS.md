@@ -1314,3 +1314,9 @@
 - 基线 `1b77fa0f`：用替身进入真实 `Up` 分支，在创建平台 Kind 集群前捕获到对外部集群命名空间和准入对象的删除命令，其中包含与 Chaimir 无关的准入策略。未执行真实删除。
 - 删除外部清理实现和调用，不接管旧环境的资源清理。保留 Harbor 就绪检查、TLS、外部 HTTPS 入口及显式销毁本地 Kind 的独立操作；反查了剩余依赖 context 消费者，未执行独立代理复审。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0；同一 AST 守卫拒绝基线；工程审计、PowerShell AST、Bash 语法和 Git 差异检查通过。NOT_RUN：真实集群、Docker、数据库、真实组合、浏览器及托管 CI。
+
+## Harbor 首次引导的目标所有权
+
+- 基线 `dfe738d9`：从真实 `HarborTls` 分支和隔离 kubeconfig 复现，宿主只有 `docker-desktop` 时，Harbor 安装先导出尚不存在的 Kind context，形成首次引导的循环前置条件。
+- `harbor-up` 单次安装导出一个明确选择依赖目标且内嵌证书的文件，TLS、节点预置和 Helm 共用；只有 TLS 同步创建 Harbor Namespace。Chart 与 kubeconfig 分开交付并随调用清理。删除固定 Harbor 文件、旧配置键和双集群导出，平台 `Up`／`Start` 只生成运行文件，`Check`／`Edge` 不再生成。反查三个目标消费者、归档验签、节点导入校验和失败清理；未单独运行独立代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh`（真实 kubectl 离线 flatten，覆盖仅依赖 context、内嵌 CA、宿主文件不变、安装目标传递、并行工件隔离和失败短路）和 `deploy/tests/release.sh` 均退出 0；工程审计、PowerShell AST、Bash 语法及 Git 差异检查通过。NOT_RUN：真实 Harbor 安装、节点导入、Docker、数据库、真实组合、浏览器及托管 CI。
