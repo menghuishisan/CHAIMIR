@@ -63,7 +63,7 @@ foreach ($service in $services) {
     $sources = Get-ChaimirImageBuildSources -ManifestPath $manifest `
         -DockerfileText (Get-Content -LiteralPath $build.Dockerfile -Raw)
     $needsBuild = $Rebuild -or $sharedChanged -or (Test-Changed -Paths $paths)
-    if (-not $needsBuild -and $previous[$logical] -eq $current[$logical]) {
+    if (-not $needsBuild) {
         $needsBuild = [bool]($sources.Values | Where-Object {
             -not $_.Contains('@') -and $previous[$_] -ne $current[$_]
         })

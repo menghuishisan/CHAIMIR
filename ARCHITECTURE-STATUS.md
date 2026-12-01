@@ -455,7 +455,7 @@
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。迁移会话取消已通过 TLS 回环回归；真实锁竞争、取消后的锁释放和后续空库初始化仍待验证。
 2. 发布：四套环境共用正式发布镜像检查；晋升仅校验投影，不授予运行资格。`acceptance`、`prod-school` 中间件仍缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs` 正式摘要；`service/cron` 重建亦需等待 `infra/postgres` 正式构建和晋升，不以旧产物或外部引用绕过。Cilium 尚缺 `infra/cilium`、`infra/cilium-operator`、`infra/cilium-envoy`，Ingress 尚缺 `infra/ingress-nginx`、`infra/kube-webhook-certgen`，独立快照安装尚缺 `infra/snapshot-controller` 正式摘要。托管 ruleset、真实扫描与证明待验证。`814d7502` 的 `deploy/tests/release.sh` 完整离线回归退出 0（空 kubeconfig、客户端渲染和替身），不算真实发布。前端缓存职责已收敛，Linux BuildKit 层命中、实际 Job、配置轮换和滚动待隔离环境验证。
-   本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装已移除替代锁和摘要覆盖。Cilium、Ingress 和 External Secrets 的安装输入各有唯一解析入口；容器化供应链工具已统一消费仓库固定锁。首次引导、独立安装和仅恢复的边界有离线门禁，实际组件安装仍归组合验收。托管构建的候选摘要仅覆盖矩阵选中的直接依赖，SBOM 按每次 action 调用独立交接，Cosign 安装由一个共享 action 锁定；托管工件下载、真实 Trivy 和 Cosign 运行仍待验收。
+   本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装已移除替代锁和摘要覆盖。Cilium、Ingress 和 External Secrets 的安装输入各有唯一解析入口；容器化供应链工具已统一消费仓库固定锁。首次引导、独立安装和仅恢复的边界有离线门禁，实际组件安装仍归组合验收。托管构建的候选摘要仅覆盖矩阵选中的直接依赖，SBOM 按每次 action 调用独立交接，Cosign 安装由一个共享 action 锁定；托管工件下载、真实 Trivy 和 Cosign 运行仍待验收。服务镜像同批晋升的重建选择已由离线门禁覆盖，真实托管重建与晋升仍待验证。
 3. 契约与状态：M7 定义冻结、复制、重新发布和检查点绑定乱序已有空库门禁，M8 跨校历史读取已有 SQL 门禁和直调服务证据；真实 HTTP、M2 编译、并发提交、Worker 与消息链仍须在组合验收举证。
    M7 失败对账已统一按当前沙箱 ID 归属过滤同作用域并发创建的未绑定资源；现有生命周期与检查点测试纳入版本管理，纯源码副本验证通过；真实阶段激活、事件总线及引擎组合仍未验收。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。Harbor 单次证据交接、Helm 安装工件、本地供应链工具输入及交错重证的本地文件隔离已通过离线检查。Kind 生命周期的项目 kubeconfig 隔离已通过替身回归；真实创建、恢复、清理、Helm 回环 TLS、节点预置、挂载、签名和扫描仍待验收。
@@ -1404,3 +1404,9 @@
 - 基线 `d35d570a`：提取并执行共享构建 action 的真实摘要写入步骤，确认验签后的片段落在 checkout；通用波次也向 checkout 下载候选片段。根构建上下文不应包含这些交接工件。
 - 共享 action 改在 runner 临时目录写片段，三个后端服务、前端服务及通用镜像上传继续使用 action 输出；波次构建、通用批次校验与上传、元数据晋升都使用下载步骤实际返回的路径，删除 checkout 内目录和消费者对目录的重复推导。复查校验与上传顺序及服务消费者；未另运行独立代理复审。签名、片段格式、正式摘要锁和授权未变。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh` 和 `service-image-selection.py` 回归，覆盖真实写入和聚合校验步骤、缺临时目录或非法引用拒绝、带空格路径、同一作业连续写两个片段及三路下载交接。五个相关工作流 `actionlint`（旧版工具不识别的既有 `concurrency.queue` 除外）、11 项工程审计、Bash 语法、镜像元数据校验（79 个 manifest、18 项待晋升）与 Git 差异检查通过。严格离线镜像门禁：`staging` 和 `prod-saas` 通过，`acceptance` 和 `prod-school` 因正式锁缺 `infra/clamav` 拒绝。NOT_RUN：托管 Actions、真实 Docker、Harbor、数据库、真实组合与浏览器。
+
+## 基座与服务同批晋升时的重建选择
+
+- 基线 `b5228fe6`：发布作业从启动提交读取正式摘要锁，晋升可将不同批次累加到同一个开放 PR。两项摘要一起提交不能证明服务构建已使用新基座。使用现有 CI 夹具复现 Go 基座与 `service/backend` 同批变更：旧选择器给出 `backend_required=false`，只选中了 `migrate` 和 `cron`。
+- 删除按服务自身摘要跳过直接基座比较的特判。反向复核后端和前端 `detect-image-build`、共享选择器，以及实际 Dockerfile 的基座解析。保留同一输出契约、正式锁和已选镜像的全基座校验；不引入构建来源协议或第二套选择逻辑。
+- PASS：`service-image-selection.py`（由 `source-contracts` 执行）覆盖前后端同批变更、后续仅晋升前端输出不回环、删除 PostgreSQL 摘要时即使同批晋升 cron 也拒绝，以及无关服务和手动重建。11 项工程审计、PowerShell AST 和 Git 差异检查通过。NOT_RUN：独立代理复审、托管 Actions、真实镜像构建、Docker 和运行验收。

@@ -246,8 +246,18 @@ def main():
         check('backend', diff_base=invalid_base, error=LOCK)
 
         scenario('Go builder and one consumer promoted', digests={'base/go-builder': 'b', 'service/backend': 'b'})
-        check('backend', ('migrate', 'cron'))
+        check('backend', BACKEND)
         check('frontend')
+
+        scenario('Node builder and frontend promoted', digests={'base/node-builder': 'b', 'service/frontend': 'b'})
+        check('backend')
+        check('frontend', ('frontend',))
+
+        builder_promotion = git('rev-parse', 'HEAD')
+        write_lock(**{'base/node-builder': 'b', 'service/frontend': 'c'})
+        commit('promote the rebuilt frontend without changing its base')
+        check('backend', diff_base=builder_promotion)
+        check('frontend', diff_base=builder_promotion)
 
         scenario('runtime and node builders promoted', digests={'base/runtime-min': 'b', 'base/node-builder': 'b'})
         check('backend', ('backend', 'migrate'))
@@ -259,6 +269,10 @@ def main():
 
         scenario('Go builder missing', digests={'base/go-builder': None})
         check('backend', rebuild='cron', error='base/go-builder')
+        check('frontend')
+
+        scenario('PostgreSQL removed while cron digest promoted', digests={'infra/postgres': None, 'service/cron': 'b'})
+        check('backend', error='infra/postgres')
         check('frontend')
 
         scenario('PostgreSQL missing', paths=('backend/go.mod',), digests={'infra/postgres': None})
