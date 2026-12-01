@@ -22,6 +22,12 @@ IMAGE_DIGEST_LOCK := ../images/image-digests.lock
 metadata-shell := $(if $(filter Windows_NT,$(OS)),powershell,pwsh)
 metadata-command = $(metadata-shell) -NoProfile -Command "Import-Module ../images/lib/ImageMetadata.psm1 -ErrorAction Stop; $(1)"
 read-metadata = $(shell $(call metadata-command,$(1)))
+comma := ,
+runtime-context := kind-chaimir-cilium
+runtime-kubectl := kubectl --context $(runtime-context)
+ingress-kubeconfig := config/supply-chain.kubeconfig
+ingress-kubectl := KUBECONFIG="$(ingress-kubeconfig)" $(runtime-kubectl)
+sync-harbor-pull = $(metadata-shell) -NoProfile -Command "& { Import-Module ./scripts/lib/HarborPullSecret.psm1 -ErrorAction Stop; Sync-HarborPullSecrets -CredentialPath (Get-HarborPullConfigPath -ConfigPath '$(SUPPLY_CHAIN_CONFIG)') -Context '$(runtime-context)' -Namespaces $(1) $(2) }"
 locked-digest = $(or $(call read-metadata,(Read-ChaimirDigestLock -Path '$(IMAGE_DIGEST_LOCK)' -Required)['$(1)']),$(error $(IMAGE_DIGEST_LOCK): missing or invalid digest for $(1)))
 INGRESS_NGINX_DIGEST = $(call locked-digest,infra/ingress-nginx)
 INGRESS_WEBHOOK_CERTGEN_DIGEST = $(call locked-digest,infra/kube-webhook-certgen)
@@ -118,8 +124,8 @@ dev-down: context-check ## 删除 Cilium 集群中的 Chaimir 业务资源(不�
 
 .PHONY: context-check
 context-check: ## 显示并校验当前 Kubernetes context
-	@test "$$(kubectl config current-context)" = "kind-chaimir-cilium" || { echo "当前 context 必须是 kind-chaimir-cilium"; exit 1; }
-	kubectl get nodes
+	@current=$$(kubectl config current-context) && test "$$current" = "$(runtime-context)" || { echo "当前 context 必须是 $(runtime-context)"; exit 1; }
+	$(runtime-kubectl) get nodes
 
 .PHONY: existing-workloads-wait
 existing-workloads-wait: policy-controller-check ## 等待已部署的生产安全组件与平台工作负载恢复,不修改资源
@@ -175,60 +181,29 @@ secret-source-up: external-secrets-check ## 更新受控密钥源并等待同步
 
 .PHONY: registry-pull-secret-bootstrap
 registry-pull-secret-bootstrap: context-check ## 在签名准入前创建静态命名空间并同步工作负载 pull 凭据
-	kubectl apply -f base/namespaces/namespaces.yaml
-	kubectl create namespace external-secrets --dry-run=client -o yaml | kubectl apply -f -
-	@set -euo pipefail; auth_dir="$$(sed -n 's/^SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=//p' "$(SUPPLY_CHAIN_CONFIG)")"; \
-	auth_file="$$auth_dir/config.json"; \
-	test -f "$$auth_file" || { echo "缺少 $$auth_file;请先完成 Harbor robot 凭据校验"; exit 1; }; \
-	for namespace in external-secrets chaimir-system chaimir-data chaimir-prepull; do \
-		kubectl -n $$namespace create secret generic chaimir-harbor-pull \
-			--from-file=.dockerconfigjson="$$auth_file" \
-			--type=kubernetes.io/dockerconfigjson \
-			--dry-run=client -o yaml | { \
-				if [ "$$namespace" = chaimir-prepull ]; then \
-					kubectl label --local -f - app=chaimir module=sandbox chaimir.io/managed-by=chaimir-backend chaimir.io/purpose=image-pull -o yaml; \
-				else cat; fi; \
-			} | kubectl apply -f -; \
-	done
+	$(runtime-kubectl) apply -f base/namespaces/namespaces.yaml
+	@set -eu; manifest=$$($(runtime-kubectl) create namespace external-secrets --dry-run=client -o yaml); printf '%s\n' "$$manifest" | $(runtime-kubectl) apply -f -
+	$(call sync-harbor-pull,'external-secrets'$(comma)'chaimir-system'$(comma)'chaimir-data'$(comma)'chaimir-prepull')
 
 .PHONY: registry-pull-secret-sync
 registry-pull-secret-sync: context-check harbor-projects-ensure ## 同步唯一 Harbor pull 凭据并刷新签名准入控制器
-	@set -euo pipefail; auth_dir="$$(sed -n 's/^SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=//p' "$(SUPPLY_CHAIN_CONFIG)")"; \
-	auth_file="$$auth_dir/config.json"; \
-	test -f "$$auth_file" || { echo "缺少 $$auth_file;请先完成 Harbor robot 凭据校验"; exit 1; }; \
-	for namespace in cosign-system chaimir-system chaimir-data chaimir-prepull; do \
-		kubectl -n $$namespace create secret generic chaimir-harbor-pull \
-			--from-file=.dockerconfigjson="$$auth_file" \
-			--type=kubernetes.io/dockerconfigjson \
-			--dry-run=client -o yaml | { \
-				if [ "$$namespace" = chaimir-prepull ]; then \
-					kubectl label --local -f - app=chaimir module=sandbox chaimir.io/managed-by=chaimir-backend chaimir.io/purpose=image-pull -o yaml; \
-				else cat; fi; \
-			} | kubectl apply -f -; \
-	done
-	kubectl -n cosign-system rollout restart deployment/policy-controller-webhook
-	kubectl -n cosign-system rollout status deployment/policy-controller-webhook --timeout=180s
+	$(call sync-harbor-pull,'cosign-system'$(comma)'chaimir-system'$(comma)'chaimir-data'$(comma)'chaimir-prepull')
+	$(runtime-kubectl) -n cosign-system rollout restart deployment/policy-controller-webhook
+	$(runtime-kubectl) -n cosign-system rollout status deployment/policy-controller-webhook --timeout=180s
 
 # ---- ingress-nginx ----
 # The pinned Chart and controller image must stay in the same controller version family.
 .PHONY: ingress-up
-ingress-up: ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
-	@set -euo pipefail; \
-	auth_dir="$$(sed -n 's/^SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=//p' "$(SUPPLY_CHAIN_CONFIG)")"; \
-	auth_file="$$auth_dir/config.json"; \
-	test -f "$$auth_file" || { echo "缺少 $$auth_file;请先完成 Harbor robot 凭据校验"; exit 1; }; \
-	kubectl apply -f charts/ingress-nginx/namespace.yaml; \
-	pull_secret=$$(kubectl -n ingress-nginx create secret generic chaimir-harbor-pull \
-		--from-file=.dockerconfigjson="$$auth_file" \
-		--type=kubernetes.io/dockerconfigjson \
-		--dry-run=client -o yaml); \
-	printf '%s\n' "$$pull_secret" | kubectl apply -f -
-	$(SUPPLY_CHAIN_COMPOSE) run --rm \
+ingress-up: context-check ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
+	@current=$$(KUBECONFIG="$(ingress-kubeconfig)" kubectl config current-context) && test "$$current" = "$(runtime-context)" || { echo "$(ingress-kubeconfig) 必须由 Cilium 生成且当前 context 为 $(runtime-context)"; exit 1; }
+	KUBECONFIG="$(ingress-kubeconfig)" $(call sync-harbor-pull,'ingress-nginx',-NamespaceManifestPath 'charts/ingress-nginx/namespace.yaml')
+	SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$(ingress-kubeconfig)" $(SUPPLY_CHAIN_COMPOSE) run --rm \
 		-e INGRESS_NGINX_DIGEST=$(INGRESS_NGINX_DIGEST) \
 		-e INGRESS_WEBHOOK_CERTGEN_DIGEST=$(INGRESS_WEBHOOK_CERTGEN_DIGEST) --entrypoint sh helm -lc 'set -eu; \
 		helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update; \
 		helm repo update; \
 		helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx --version 4.15.1 \
+			--kube-context $(runtime-context) \
 			--namespace ingress-nginx \
 			--server-side=false \
 			-f /workspace/deploy/charts/ingress-nginx/values.yaml \
@@ -239,8 +214,8 @@ ingress-up: ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
 			--set-string controller.admissionWebhooks.patch.image.tag=v1.6.9 \
 			--set-string controller.admissionWebhooks.patch.image.digest="$$INGRESS_WEBHOOK_CERTGEN_DIGEST" \
 			--rollback-on-failure --wait --timeout 5m'
-	kubectl -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s
-	kubectl -n ingress-nginx get deployment,service,ingressclass
+	$(ingress-kubectl) -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s
+	$(ingress-kubectl) -n ingress-nginx get deployment,service,ingressclass
 
 # ---- metrics-server ----
 .PHONY: metrics-tls metrics-apply

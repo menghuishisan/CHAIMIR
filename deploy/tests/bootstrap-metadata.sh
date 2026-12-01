@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/snapshot.yaml" "$tmp/kubeconfig" "$tmp/recovery-trace" "$tmp/ingress-trace" "$tmp/ingress.env" "$tmp/config.json"; rmdir -- "$tmp/bin" "$tmp"' EXIT
+trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/bin/kubectl.cmd" "$tmp/snapshot.yaml" "$tmp/kubeconfig" "$tmp/ingress-kubeconfig" "$tmp/recovery-trace" "$tmp/pull-trace" "$tmp/pull.env" "$tmp/config.json" "$tmp/cilium-pull.ps1"; rmdir -- "$tmp/bin" "$tmp"' EXIT
 mkdir "$tmp/bin"
 # Make may launch native Windows PowerShell: use a path it can open as well.
 lock="$tmp/lock"
@@ -25,6 +25,7 @@ done
 grep -Fq "INGRESS_NGINX_DIGEST=$digest" "$tmp/render"
 grep -Fq "INGRESS_WEBHOOK_CERTGEN_DIGEST=$digest" "$tmp/render"
 grep -Eq 'helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx --version [0-9]+\.[0-9]+\.[0-9]+' "$tmp/render"
+grep -Fq -- '--kube-context kind-chaimir-cilium' "$tmp/render"
 grep -Fq -- '--namespace ingress-nginx' "$tmp/render"
 if grep -Fq -- '--namespace ingress-nginx --create-namespace' "$tmp/render"; then exit 1; fi
 grep -Fq -- '-f /workspace/deploy/charts/ingress-nginx/values.yaml' "$tmp/render"
@@ -44,22 +45,75 @@ export SNAPSHOT_REAL_KUBECTL CSI_RENDERED
 cat > "$tmp/bin/kubectl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ -n ${INGRESS_TRACE:-} ]]; then
+if [[ -n ${PULL_TRACE:-} ]]; then
+  pinned=false
+  scoped=false
+  if [[ ${1:-} == --context ]]; then
+    [[ $2 == kind-chaimir-cilium ]]
+    shift 2
+    pinned=true
+    if [[ ${1:-} == --request-timeout=30s ]]; then shift; scoped=true; fi
+  fi
+  if [[ $* != 'config current-context' ]]; then [[ $pinned == true ]]; fi
   case "$*" in
-    'apply -f charts/ingress-nginx/namespace.yaml')
-      printf 'namespace\n' >> "$INGRESS_TRACE"
-      if [[ $INGRESS_CASE == namespace-error ]]; then exit 44; fi ;;
-    '-n ingress-nginx create secret generic chaimir-harbor-pull '*)
-      printf 'render-secret\n' >> "$INGRESS_TRACE"
-      printf 'fixture secret\n'
-      if [[ $INGRESS_CASE == secret-render-error ]]; then exit 45; fi ;;
+    'config current-context')
+      if [[ $PULL_CASE == wrong-host-context && $KUBECONFIG != "$PULL_INGRESS_CONFIG" ||
+            $PULL_CASE == wrong-ingress-context && $KUBECONFIG == "$PULL_INGRESS_CONFIG" ]]; then
+        printf 'other-context\n'
+      else
+        printf 'kind-chaimir-cilium\n'
+      fi ;;
+    'get nodes') ;;
+    'apply -f base/namespaces/namespaces.yaml') printf 'static-namespaces\n' >> "$PULL_TRACE" ;;
+    'create namespace external-secrets --dry-run=client -o yaml') printf 'namespace external-secrets\n' ;;
+    'get namespace '*\ --ignore-not-found=true\ -o\ name)
+      [[ $scoped == true ]]
+      printf 'probe-%s\n' "$3" >> "$PULL_TRACE"
+      if [[ $PULL_CASE == cilium-probe-error ]]; then printf 'namespace/%s\n' "$3"; exit 48; fi
+      if [[ $3 != ingress-nginx || $PULL_CASE == cilium-existing ]]; then printf 'namespace/%s\n' "$3"; fi ;;
+    'apply -f '*ingress-nginx*namespace.yaml)
+      [[ $scoped == true ]]
+      if [[ $PULL_CASE == cilium-* ]]; then
+        [[ $3 == *charts*ingress-nginx*namespace.yaml && -f $3 ]]
+      else
+        [[ $KUBECONFIG == "$PULL_INGRESS_CONFIG" && $3 == charts/ingress-nginx/namespace.yaml ]]
+      fi
+      printf 'namespace\n' >> "$PULL_TRACE"
+      if [[ $PULL_CASE == namespace-error ]]; then exit 44; fi ;;
+    '-n '*\ create\ secret\ generic\ chaimir-harbor-pull\ *)
+      source_file=${7#--from-file=.dockerconfigjson=}
+      if command -v cygpath >/dev/null; then source_file=$(cygpath -am "$source_file"); fi
+      [[ $scoped == true && $# == 11 && $7 == --from-file=.dockerconfigjson=* && $source_file == "$PULL_CREDENTIAL" &&
+         $8 == --type=kubernetes.io/dockerconfigjson && $9 == --dry-run=client && ${10} == -o && ${11} == yaml ]]
+      if [[ $2 == ingress-nginx && $PULL_CASE != cilium-* ]]; then [[ $KUBECONFIG == "$PULL_INGRESS_CONFIG" ]]; fi
+      printf 'render-%s\n' "$2" >> "$PULL_TRACE"
+      printf 'secret %s\n' "$2"
+      if [[ $PULL_CASE == secret-render-error || $PULL_CASE == cilium-render-error && $2 == ingress-nginx ]]; then exit 45; fi ;;
+    'label --local -f - app=chaimir module=sandbox chaimir.io/managed-by=chaimir-backend chaimir.io/purpose=image-pull -o yaml')
+      manifest=$(tr -d '\r')
+      [[ $scoped == true && ${manifest#$'\xef\xbb\xbf'} == 'secret chaimir-prepull' ]]
+      printf 'label-prepull\n' >> "$PULL_TRACE"
+      printf 'secret chaimir-prepull-labelled\n'
+      if [[ $PULL_CASE == label-error ]]; then exit 47; fi ;;
     'apply -f -')
-      [[ $(cat) == 'fixture secret' ]]
-      printf 'apply-secret\n' >> "$INGRESS_TRACE"
-      if [[ $INGRESS_CASE == secret-apply-error ]]; then exit 46; fi ;;
-    '-n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s') printf 'rollout\n' >> "$INGRESS_TRACE" ;;
-    '-n ingress-nginx get deployment,service,ingressclass') printf 'get\n' >> "$INGRESS_TRACE" ;;
-    *) printf 'Unexpected ingress kubectl call: %s\n' "$*" >&2; exit 1 ;;
+      read -r kind target
+      kind=${kind#$'\xef\xbb\xbf'}
+      target=${target%$'\r'}
+      if [[ $scoped == true ]]; then
+        [[ $kind == secret ]] || { printf 'Unexpected Secret manifest kind: %q\n' "$kind" >&2; exit 1; }
+        if [[ $target == ingress-nginx && $PULL_CASE != cilium-* ]]; then [[ $KUBECONFIG == "$PULL_INGRESS_CONFIG" ]]; fi
+      else
+        [[ $kind == namespace ]]
+      fi
+      printf 'apply-%s\n' "$target" >> "$PULL_TRACE"
+      if [[ $scoped == true && $PULL_CASE == secret-apply-error ]]; then exit 46; fi ;;
+    '-n cosign-system rollout restart deployment/policy-controller-webhook') printf 'webhook-restart\n' >> "$PULL_TRACE" ;;
+    '-n cosign-system rollout status deployment/policy-controller-webhook --timeout=180s') printf 'webhook-wait\n' >> "$PULL_TRACE" ;;
+    '-n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s')
+      [[ $KUBECONFIG == "$PULL_INGRESS_CONFIG" ]]; printf 'rollout\n' >> "$PULL_TRACE" ;;
+    '-n ingress-nginx get deployment,service,ingressclass')
+      [[ $KUBECONFIG == "$PULL_INGRESS_CONFIG" ]]; printf 'get\n' >> "$PULL_TRACE" ;;
+    *) printf 'Unexpected pull projection kubectl call: %s\n' "$*" >&2; exit 1 ;;
   esac
   exit 0
 fi
@@ -126,7 +180,7 @@ grep -Fq 'scripts/cilium-cluster.ps1 -Action RuntimeTls' "$tmp/render"
 [[ $(wc -l < "$tmp/render") -eq 1 ]]
 dry_run registry-pull-secret-sync
 [[ $(sed -n '1p' "$tmp/render") == *'kubectl config current-context'*'kind-chaimir-cilium'* ]]
-grep -Fq 'create secret generic chaimir-harbor-pull' "$tmp/render"
+grep -Fq -- "-Namespaces 'cosign-system','chaimir-system','chaimir-data','chaimir-prepull'" "$tmp/render"
 dry_run supply-chain-tools-check
 grep -Fq 'run --rm helm version' "$tmp/render"
 if grep -Eq 'HARBOR_(ADMIN|DATABASE)_PASSWORD' "$tmp/render"; then echo 'tool check receives Harbor passwords' >&2; exit 1; fi
@@ -167,30 +221,110 @@ run_recovery empty || { cat "$tmp/render" >&2; exit 1; }
 run_recovery multiple || { cat "$tmp/render" >&2; exit 1; }
 [[ $(paste -sd ' ' "$tmp/recovery-trace") == 'discover daemonset.apps/first daemonset.apps/second https' ]]
 echo 'PASS recovery requires successful DaemonSet discovery and rollout before HTTPS'
-printf 'SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=%s\n' "$tmp" > "$tmp/ingress.env"
+pull_dir="$tmp"
+if command -v cygpath >/dev/null; then
+  pull_dir=$(cygpath -am "$tmp")
+  # Windows PowerShell resolves a native launcher, not the Bash shebang stub.
+  printf '@echo off\r\n"%s" "%s/bin/kubectl" %%*\r\nexit /b %%ERRORLEVEL%%\r\n' "$(cygpath -am "$BASH")" "$pull_dir" > "$tmp/bin/kubectl.cmd"
+fi
+printf 'SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=%s\n' "$pull_dir" > "$tmp/pull.env"
 printf '{}\n' > "$tmp/config.json"
-run_ingress() (
+cp "$isolated_kubeconfig" "$tmp/ingress-kubeconfig"
+run_pull_projection() (
   unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
-  export INGRESS_CASE="$1" INGRESS_TRACE="$tmp/ingress-trace" KUBECONFIG="$isolated_kubeconfig"
+  export PULL_CASE="$1" PULL_TRACE="$pull_dir/pull-trace" PULL_CREDENTIAL="$pull_dir/config.json" KUBECONFIG="$isolated_kubeconfig"
+  export PULL_INGRESS_CONFIG="$pull_dir/ingress-kubeconfig" SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$pull_dir/not-the-ingress-config"
   export PATH="$tmp/bin:$PATH"
-  : > "$INGRESS_TRACE"
-  fake_helm() { printf 'helm\n' >> "$INGRESS_TRACE"; }
+  : > "$PULL_TRACE"
+  if [[ $PULL_CASE == missing-credential ]]; then
+    printf 'SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=%s/missing\n' "$pull_dir" > "$tmp/pull.env"
+  fi
+  fake_helm() {
+    if [[ $SUPPLY_CHAIN_KUBECONFIG_HOST_PATH != "$PULL_INGRESS_CONFIG" ]]; then
+      printf 'Unexpected Helm kubeconfig: got %q, expected %q\n' "$SUPPLY_CHAIN_KUBECONFIG_HOST_PATH" "$PULL_INGRESS_CONFIG" >&2
+      return 1
+    fi
+    printf 'helm\n' >> "$PULL_TRACE"
+  }
   export -f fake_helm
-  make '.SHELLFLAGS=--noprofile -c' "IMAGE_DIGEST_LOCK=$lock" \
-    "SUPPLY_CHAIN_CONFIG=$tmp/ingress.env" SUPPLY_CHAIN_COMPOSE=fake_helm ingress-up > "$tmp/render" 2>&1
+  make -o harbor-projects-ensure '.SHELLFLAGS=--noprofile -c' "IMAGE_DIGEST_LOCK=$lock" \
+    "SUPPLY_CHAIN_CONFIG=$pull_dir/pull.env" "ingress-kubeconfig=$PULL_INGRESS_CONFIG" SUPPLY_CHAIN_COMPOSE=fake_helm "$2" > "$tmp/render" 2>&1
 )
+run_ingress() { run_pull_projection "$1" ingress-up; }
+for projection in ingress-up registry-pull-secret-bootstrap registry-pull-secret-sync; do
+  if run_pull_projection wrong-host-context "$projection"; then echo "wrong host context accepted by $projection" >&2; exit 1; fi
+  [[ ! -s $tmp/pull-trace ]]
+done
+if run_ingress wrong-ingress-context; then echo 'wrong Ingress kubeconfig context accepted' >&2; exit 1; fi
+[[ ! -s $tmp/pull-trace ]]
+if run_ingress missing-credential; then echo 'missing Ingress credential accepted' >&2; exit 1; fi
+grep -Fq 'Harbor pull credential file is missing' "$tmp/render"
+[[ ! -s $tmp/pull-trace ]]
+printf 'SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=%s\n' "$pull_dir" > "$tmp/pull.env"
 if run_ingress namespace-error; then echo 'failed Ingress namespace preparation accepted' >&2; exit 1; fi
-grep -Fq 'Error 44' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
-[[ $(cat "$tmp/ingress-trace") == namespace ]]
+grep -Fq 'Could not apply Namespace manifest' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+[[ $(cat "$tmp/pull-trace") == namespace ]]
 if run_ingress secret-render-error; then echo 'failed Ingress secret render accepted' >&2; exit 1; fi
-grep -Fq 'Error 45' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
-[[ $(paste -sd ' ' "$tmp/ingress-trace") == 'namespace render-secret' ]]
-if run_ingress secret-apply-error; then echo 'failed Ingress secret apply accepted' >&2; exit 1; fi
-grep -Fq 'Error 46' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
-[[ $(paste -sd ' ' "$tmp/ingress-trace") == 'namespace render-secret apply-secret' ]]
+grep -Fq 'Could not render Harbor pull Secret' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/pull-trace") == 'namespace render-ingress-nginx' ]]
+if run_ingress secret-apply-error; then cat "$tmp/render" "$tmp/pull-trace" >&2; echo 'failed Ingress secret apply accepted' >&2; exit 1; fi
+grep -Fq 'Could not apply Harbor pull Secret' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/pull-trace") == 'namespace render-ingress-nginx apply-ingress-nginx' ]] || { cat "$tmp/render" >&2; exit 1; }
 run_ingress success || { cat "$tmp/render" >&2; exit 1; }
-[[ $(paste -sd ' ' "$tmp/ingress-trace") == 'namespace render-secret apply-secret helm rollout get' ]]
-echo 'PASS Ingress prepares its managed namespace and pull secret before Helm'
+[[ $(paste -sd ' ' "$tmp/pull-trace") == 'namespace render-ingress-nginx apply-ingress-nginx helm rollout get' ]]
+echo 'PASS Ingress rejects invalid inputs before writes and uses the same kubeconfig for namespace, Secret, Helm and rollout'
+run_pull_projection success registry-pull-secret-bootstrap || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/pull-trace") == 'static-namespaces apply-external-secrets render-external-secrets apply-external-secrets render-chaimir-system apply-chaimir-system render-chaimir-data apply-chaimir-data render-chaimir-prepull label-prepull apply-chaimir-prepull-labelled' ]]
+run_pull_projection success registry-pull-secret-sync || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/pull-trace") == 'render-cosign-system apply-cosign-system render-chaimir-system apply-chaimir-system render-chaimir-data apply-chaimir-data render-chaimir-prepull label-prepull apply-chaimir-prepull-labelled webhook-restart webhook-wait' ]]
+if run_pull_projection secret-render-error registry-pull-secret-sync; then echo 'failed Secret render accepted' >&2; exit 1; fi
+[[ $(paste -sd ' ' "$tmp/pull-trace") == 'render-cosign-system' ]]
+if run_pull_projection secret-apply-error registry-pull-secret-sync; then echo 'failed Secret apply accepted' >&2; exit 1; fi
+[[ $(paste -sd ' ' "$tmp/pull-trace") == 'render-cosign-system apply-cosign-system' ]]
+if run_pull_projection label-error registry-pull-secret-sync; then echo 'failed Secret label accepted' >&2; exit 1; fi
+grep -Fq 'Could not label Harbor pull Secret' "$tmp/render"
+[[ $(paste -sd ' ' "$tmp/pull-trace") == 'render-cosign-system apply-cosign-system render-chaimir-system apply-chaimir-system render-chaimir-data apply-chaimir-data render-chaimir-prepull label-prepull' ]]
+echo 'PASS Harbor pull projection preserves stage targets and stops on render, label or apply failure'
+cat > "$tmp/cilium-pull.ps1" <<'PS'
+param([string]$Fixture)
+$ErrorActionPreference = 'Stop'
+$source = (Resolve-Path 'scripts/cilium-cluster.ps1').Path
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($source, [ref]$null, [ref]$null)
+foreach ($name in 'Invoke-Native', 'Sync-RegistryPullSecrets') {
+    $definition = $ast.Find({ param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $false)
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+Import-Module (Resolve-Path 'scripts/lib/HarborPullSecret.psm1').Path -ErrorAction Stop
+function Wait-KubernetesApi {}
+$runtimeContext = 'kind-chaimir-cilium'
+$ingressNamespacePath = (Resolve-Path 'charts/ingress-nginx/namespace.yaml').Path
+$dockerConfigPath = Get-HarborPullConfigPath -ConfigPath (Join-Path $Fixture 'pull.env')
+$tmpRoot = Join-Path $Fixture 'must-not-exist'
+try { Sync-RegistryPullSecrets } finally {
+    if (Test-Path -LiteralPath $tmpRoot) { throw 'Cilium wrote a pull Secret file' }
+}
+PS
+run_cilium_pull() (
+  unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
+  export PULL_CASE="$1" PULL_TRACE="$pull_dir/pull-trace" PULL_CREDENTIAL="$pull_dir/config.json" KUBECONFIG="$isolated_kubeconfig"
+  export PATH="$tmp/bin:$PATH"
+  : > "$PULL_TRACE"
+  local_ps=pwsh
+  if [[ ${OS:-} == Windows_NT ]]; then local_ps=powershell; fi
+  "$local_ps" -NoProfile -File "$pull_dir/cilium-pull.ps1" "$pull_dir" > "$tmp/render" 2>&1
+)
+run_cilium_pull cilium-missing || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/pull-trace") == 'probe-kube-system render-kube-system apply-kube-system probe-ingress-nginx namespace render-ingress-nginx apply-ingress-nginx probe-cosign-system render-cosign-system apply-cosign-system' ]]
+run_cilium_pull cilium-existing || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/pull-trace") == 'probe-kube-system render-kube-system apply-kube-system probe-ingress-nginx render-ingress-nginx apply-ingress-nginx probe-cosign-system render-cosign-system apply-cosign-system' ]]
+if run_cilium_pull cilium-probe-error; then echo 'failed Cilium namespace probe accepted' >&2; exit 1; fi
+[[ $(cat "$tmp/pull-trace") == probe-kube-system ]]
+if run_cilium_pull cilium-render-error; then echo 'failed Cilium Secret render accepted' >&2; exit 1; fi
+grep -Fq 'Could not render Harbor pull Secret' "$tmp/render"
+[[ $(paste -sd ' ' "$tmp/pull-trace") == 'probe-kube-system render-kube-system apply-kube-system probe-ingress-nginx namespace render-ingress-nginx' ]]
+echo 'PASS Cilium repairs only missing namespaces and stops before submitting failed renders without storing Secret files'
 # Parse actual rendered objects; Python/PyYAML is shared with release checks.
 export METADATA_TEST_BASH="$BASH"
 if command -v cygpath >/dev/null; then METADATA_TEST_BASH=$(cygpath -am "$BASH"); fi
@@ -1935,7 +2069,7 @@ if (-not $rejected -or $script:writes.Count -ne 0) { throw 'Applied partial outp
     # Exercise the production action with only synthetic local material and no cluster or Docker.
     for rel in (
         'deploy/scripts/cilium-cluster.ps1', 'deploy/scripts/ingress-tls-binding.jq',
-        'deploy/scripts/lib/CiliumEndpointState.psm1',
+        'deploy/scripts/lib/CiliumEndpointState.psm1', 'deploy/scripts/lib/HarborPullSecret.psm1',
         'deploy/clusters/cilium-kind/external-edge-gateway.yaml', 'deploy/config/chaimir.env',
         'images/lib/ImageMetadata.psm1', 'images/image-digests.lock',
     ):

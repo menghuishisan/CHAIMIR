@@ -43,6 +43,7 @@
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
 | 发布与 Cilium → Ingress 绑定解析 → 本地证书生成或发布就绪检查 → 目标 TLS Secret | Ingress 持有各自域名和 Secret 绑定；Cilium 独占本地证书与验收 Secret 同步，策略控制器只读取 Harbor CA | 引导和恢复覆盖验收、外部入口和 Harbor；独立修复只校验现有证书并同步固定 Kind 验收目标，私钥清单不落盘 |
 | Cilium `Up`／`Start` → Kind 节点与 CoreDNS → Harbor | Cilium 管理节点 DNS、CA、containerd 和 Pod DNS；凭据同步只管理 Secret | Helm 经宿主网络与只读 kubeconfig 访问目标 API，不另写 Harbor 主机别名；集群运行时拉取工作负载镜像 |
+| Make 引导／同步／Ingress 与 Cilium 引导／恢复／网络验收 → `HarborPullSecret` → 指定集群和命名空间 | 配置指向 Harbor robot 凭据文件；共享模块只负责静态 Secret 投影 | 阶段保留自身命名空间集合和就绪门禁；Ingress 全链使用同一份运行集群 kubeconfig，后端仍独立持有动态命名空间投影 |
 | `harbor-up` → 单次 Harbor 引导 → 本地 Chart 与节点预置 → Helm | 引导锁持有 Chart 身份；同一份验签证据持有本次组件与 OCI 摘要 | 本轮专用目录交付 Chart 与 values；在节点验证实际接收的包后导入，并确认 CRI 正式引用后才运行 Helm |
 | 运维受控输入 → `configure-secret-source.ps1` → Kubernetes 源 Secret → ESO → 目标 Secret | 运维只写源；正式 ExternalSecret 映射定义目标字段；ESO 拥有目标写入 | 固定 context，主动同步并核对所有权、类型、完整字段和值及源内容稳定性；旧 Ready 不能独立放行 |
 | CI 源码审查 → 共享服务镜像输入判定 → 独立验证/构建 → 产物 ID → 机器人 PR 更新 digest lock → Kustomize base/overlay；ConfigMap 的两个键 → 初始化容器 → Nginx 只读文件 → 浏览器启动 | Dockerfile 与共用解析器拥有镜像依赖，已发布镜像身份归 digest lock；集群非密配置归 `deploy/config/chaimir.env`；密钥归 SecretStore | 源码门禁与镜像触发独立，前后端选择器已归一；四套渲染已验证 Web 配置投影及关闭令牌自动挂载和 Service links，远端执行和实际组合尚缺证据 |
@@ -460,7 +461,7 @@
 7. 前端构建门禁：首屏、普通分块、编辑器懒加载及独立 Worker 产物预算在生产构建内检查。已纳入 PR、main 和合并队列的必需源码门禁；本地无缓存构建通过，托管 CI 尚待验证。真实浏览器加载及编辑能力归任务 4、6。
 9. 后台租约：共享首次确认与六处消费者已收敛，迟到确认不得启动工作；五组跟踪测试和纯跟踪源码副本全库测试通过。真实 Worker、数据库锁等待和外部副作用恢复仍归组合验收。
 8. 密钥同步：源轮换按本次输入完整核对，正式发布按本次映射协调与目标 metadata 核对，两类职责各有唯一入口，无集群回归通过；在线后端逐键投影已通过四套渲染，实际 ESO、集群轮换、Pod 注入与运行中消费者恢复仍归组合验收。
-   部署 Makefile 的 Harbor 拉取凭据仍在首次引导、同步和 Ingress 安装中独立生成；继续核对阶段所需的命名空间与预拉取标签，归并相同的生成和应用行为，保留各阶段前置条件。
+   Harbor 拉取凭据投影的 Make 与 Cilium 消费者已收敛，离线门禁覆盖集群目标、阶段命名空间、预拉取标签及失败顺序；真实集群准入、Secret 轮换和工作负载拉取仍归组合验收。
 
 ## 允许平台身份的账号上下文读取收口
 
@@ -1250,3 +1251,10 @@
 - 两份 Cilium 清单内的 Ingress Namespace、Make 的创建和打标命令、Helm 的自动创建一同退役。`ingress-up` 和 Cilium 首次引导改为共用 `deploy/charts/ingress-nginx/namespace.yaml`；Cilium 在首次应用可信策略之前应用 Namespace。Ingress 安装只有在 Namespace、凭据渲染和凭据应用依次成功后才调用 Helm。复核了两个真实入口、两种网络策略和原有 Pod Security 标签；未另跑独立代理复审。
 - PASS：最终版本的完整 `deploy/tests/bootstrap-metadata.sh`、PowerShell AST 与策略顺序、Bash 语法、11 项工程审计和 Git 差异检查。门禁验证三类前置失败不调用 Helm、失败输出不进入 Secret 应用、现行策略不重复声明 Namespace，以及成功时的调用顺序。
 - NOT_RUN：真实 Cilium、Namespace 准入、拉取凭据、Ingress Helm 安装、Docker、托管 CI 和浏览器。未使用真实拉取凭据、未修改环境或镜像锁。
+
+## Harbor 拉取凭据投影
+
+- 基线 `f1e63fa5`：真实同步 Make 配方的替身渲染先输出内容再退出 45，旧管道仍调用 `kubectl apply`；同一职责也由首次引导、Ingress、Cilium 和网络验收分开实现。Ingress 单独运行时，宿主 `kubectl` 和容器化 Helm 也没有共同的集群目标检查。
+- 改用同一份凭据路径解析和提交实现，删除 Bash Secret 管道、Cilium 硬编码凭据路径及临时 Secret 文件。保留各阶段的目标、预拉取管理标签、Ingress 命名空间标签和 webhook 等待。Ingress 拒绝错误 context 与缺失凭据，固定 Namespace、Secret、Helm 和就绪检查使用同一个 Cilium kubeconfig。反查了 Make 与 Cilium 的真实入口、外部 Harbor Helm 的独立目标及后端动态命名空间凭据边界；未单独运行代理复审。
+- PASS：Windows PowerShell 5.1 完整 `deploy/tests/bootstrap-metadata.sh`（Make 的成功顺序、错误 context 和缺凭据零写入、渲染部分输出／打标／应用失败不继续；Cilium 缺失与已有 Ingress Namespace、查询失败、部分渲染失败和不落盘）。以合成凭据及隔离 kubeconfig 使用真实 `kubectl` 离线验证客户端渲染与预拉取本地打标。PowerShell AST、Bash 语法、11 项工程审计和 Git 差异检查通过。
+- NOT_RUN：PowerShell 7、托管 CI、真实 Harbor 凭据、Kubernetes 写入与准入、Ingress Helm 安装、Docker、真实组合及浏览器。未修改本机私有配置、正式镜像锁或真实环境。

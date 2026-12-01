@@ -29,7 +29,6 @@ $edgeManifestPath = Join-Path $deployRoot "clusters\cilium-kind\external-edge-ga
 $digestLockPath = Join-Path $repoRoot "images\image-digests.lock"
 $registryCAPath = Join-Path $deployRoot "config\chaimir-tls\tls.crt"
 $registryKeyPath = Join-Path $deployRoot "config\chaimir-tls\tls.key"
-$dockerConfigPath = Join-Path $deployRoot "config\docker-auth\config.json"
 $composePath = Join-Path $deployRoot "image-supply-chain.compose.yaml"
 $composeEnvPath = Join-Path $deployRoot "config\chaimir.env"
 $trivyLockPath = Join-Path $deployRoot "ci\trivy.env"
@@ -39,6 +38,7 @@ $tmpRoot = Join-Path $repoRoot ".tmp\cilium-cluster"
 $kindPath = Join-Path $repoRoot ".tmp\tools\kind\$kindVersion\kind.exe"
 Import-Module (Join-Path $repoRoot "images\lib\ImageMetadata.psm1") -Force
 Import-Module (Join-Path $PSScriptRoot "lib\CiliumEndpointState.psm1") -Force
+Import-Module (Join-Path $PSScriptRoot "lib\HarborPullSecret.psm1")
 
 # Invoke-Native 执行外部命令并把非零退出码转换为明确错误。
 function Invoke-Native {
@@ -168,7 +168,7 @@ function Get-Kind {
 
 # Assert-RequiredFiles 在改变集群前确认镜像认证、TLS 与固定配置完整。
 function Assert-RequiredFiles {
-    foreach ($path in @($kindConfigPath, $ciliumValuesPath, $trustedPolicyPath, $healthPolicyPath, $ingressNamespacePath, $ingressPolicyPath, $edgeManifestPath, $digestLockPath, $registryCAPath, $registryKeyPath, $dockerConfigPath, $composePath, $composeEnvPath, $trivyLockPath)) {
+    foreach ($path in @($kindConfigPath, $ciliumValuesPath, $trustedPolicyPath, $healthPolicyPath, $ingressNamespacePath, $ingressPolicyPath, $edgeManifestPath, $digestLockPath, $registryCAPath, $registryKeyPath, $composePath, $composeEnvPath, $trivyLockPath)) {
         if (-not (Test-Path -LiteralPath $path)) {
             throw "缺少 Cilium 集群前置文件: $path"
         }
@@ -583,16 +583,15 @@ function Sync-RegistryPullSecrets {
         if ($LASTEXITCODE -ne 0) {
             throw "探测 namespace $namespace 失败"
         }
+        $projection = @{}
         if ($namespaceResource.Count -eq 0) {
-            Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "create", "namespace", $namespace)
+            if ($namespace -eq 'ingress-nginx') {
+                $projection.NamespaceManifestPath = $ingressNamespacePath
+            } else {
+                Invoke-Native -FilePath 'kubectl' -Arguments @('--context', $runtimeContext, 'create', 'namespace', $namespace)
+            }
         }
-        $pullSecretYaml = & kubectl --context $runtimeContext --request-timeout=30s -n $namespace create secret generic $imagePullSecret --from-file=".dockerconfigjson=$dockerConfigPath" --type=kubernetes.io/dockerconfigjson --dry-run=client -o yaml
-        if ($LASTEXITCODE -ne 0) {
-            throw "生成 $namespace Harbor 拉取凭据失败"
-        }
-        $secretPath = Join-Path $tmpRoot "${namespace}-pull-secret.yaml"
-        Write-Utf8NoBom -Path $secretPath -Content ($pullSecretYaml -join "`n")
-        Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "apply", "-f", $secretPath)
+        Sync-HarborPullSecrets -CredentialPath $dockerConfigPath -Context $runtimeContext -Namespaces $namespace @projection
     }
 }
 
@@ -1069,7 +1068,7 @@ function Invoke-NetworkPolicySmoke {
             }
             Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "create", "namespace", $namespace)
             Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "label", "namespace", $namespace, "pod-security.kubernetes.io/enforce=restricted", "pod-security.kubernetes.io/audit=restricted", "pod-security.kubernetes.io/warn=restricted", "--overwrite")
-            Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "-n", $namespace, "create", "secret", "generic", $imagePullSecret, "--from-file=.dockerconfigjson=$dockerConfigPath", "--type=kubernetes.io/dockerconfigjson")
+            Sync-HarborPullSecrets -CredentialPath $dockerConfigPath -Context $runtimeContext -Namespaces $namespace
         }
         Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "label", "namespace", "cilium-smoke-allowed", "chaimir.io/network-smoke=allowed", "--overwrite")
         Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "label", "namespace", "cilium-smoke-denied", "chaimir.io/network-smoke=denied", "--overwrite")
@@ -1476,6 +1475,9 @@ $projectConfig = Read-ChaimirEnvFile -Path $composeEnvPath -RequiredKeys @(
 )
 $registryHost = Get-ChaimirCanonicalRegistry -Config $projectConfig
 $digestItems = Read-ChaimirDigestLock -Path $digestLockPath -Required
+if ($Action -in @('Up', 'Start', 'Check')) {
+    $dockerConfigPath = Get-HarborPullConfigPath -ConfigPath $composeEnvPath
+}
 
 if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls', 'Edge')) {
     $edgeTls = Read-CiliumTlsBinding -Manifest (Get-Content -LiteralPath $edgeManifestPath -Encoding UTF8)
