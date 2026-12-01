@@ -860,6 +860,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -1272,6 +1273,15 @@ print('PASS snapshot-up binds the exact digest and Harbor pull secret to the har
 def image_digest_artifacts():
     action_path = 'deploy/ci/build-scan-sign-push'
     module_path = 'images/lib/ImageMetadata.psm1'
+    signing_path = 'deploy/ci/setup-image-signing'
+    signing = yaml.safe_load((root / signing_path / 'action.yml').read_text(encoding='utf-8'))
+    assert signing['runs']['using'] == 'composite'
+    installers = signing['runs']['steps']
+    assert len(installers) == 1
+    installer = installers[0]
+    assert re.fullmatch(r'sigstore/cosign-installer@[a-f0-9]{40}', installer['uses'])
+    assert re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', installer['with']['cosign-release'])
+    assert 'if' not in installer and 'continue-on-error' not in installer
     action = yaml.safe_load((root / action_path / 'action.yml').read_text(encoding='utf-8'))
     steps = action['runs']['steps']
     resolve = next(step for step in steps if step.get('id') == 'image-inputs')
@@ -1296,12 +1306,21 @@ def image_digest_artifacts():
             builds = [step for step in steps if step.get('uses') == './' + action_path]
             if not builds:
                 continue
+            setups = [step for step in steps if step.get('uses') == './' + signing_path]
+            assert len(setups) == 1 and steps.index(setups[0]) < min(map(steps.index, builds)), workflow
+            assert 'if' not in setups[0] and 'continue-on-error' not in setups[0], workflow
+            assert not any(step.get('uses', '').startswith('sigstore/cosign-installer@') for step in steps), workflow
             uploads = [step for step in steps if step.get('uses', '').startswith('actions/upload-artifact@')]
             expected = ['${{ steps.' + step['id'] + '.outputs.digest-lock }}' for step in builds]
             assert len(uploads) == 1 and uploads[0]['with']['path'].splitlines() == expected, workflow
             break
         else:
             raise AssertionError(f'{workflow}: missing shared image build action')
+    image_workflow = yaml.safe_load((root / '.github/workflows/images.yml').read_text(encoding='utf-8'))
+    triggers = image_workflow.get('on', image_workflow.get(True))
+    for event in ('push', 'pull_request'):
+        assert 'deploy/ci/**' in triggers[event]['paths'], event
+    print('PASS publishing jobs install the shared pinned signer once before image builds')
 
     with tempfile.TemporaryDirectory(prefix='chaimir-digest-artifact-') as directory:
         workspace = Path(directory)

@@ -1,4 +1,4 @@
-"""Verify CI image selection and its shared scan inputs without Docker."""
+"""Verify CI image selection and its shared supply-chain inputs without Docker."""
 
 import argparse
 import os
@@ -182,6 +182,10 @@ def main():
         check('backend', rebuild='cron', error='infra/postgres')
 
         scenario('shared scan input', paths=('deploy/ci/trivy.yaml',))
+        check('backend', BACKEND)
+        check('frontend', ('frontend',))
+
+        scenario('shared signing setup', paths=('deploy/ci/setup-image-signing/action.yml',))
         check('backend', BACKEND)
         check('frontend', ('frontend',))
 

@@ -41,7 +41,8 @@ if (-not $Rebuild) {
 
 $sourceDir = if ($Group -eq 'frontend') { 'frontend/' } else { 'backend/' }
 $sharedChanged = -not $Rebuild -and (Test-Changed -Paths @(
-    $sourceDir, '.dockerignore', 'deploy/ci/build-scan-sign-push/', 'deploy/ci/trivy.yaml', 'deploy/ci/trivy.env',
+    $sourceDir, '.dockerignore', 'deploy/ci/build-scan-sign-push/', 'deploy/ci/setup-image-signing/',
+    'deploy/ci/trivy.yaml', 'deploy/ci/trivy.env',
     'images/lib/ImageMetadata.psm1'
 ))
 

@@ -71,10 +71,7 @@ jobs:
       digest_artifact_id: ${{ steps.upload-digests.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: 安装 Cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
-        with:
-          cosign-release: v2.4.3
+      - uses: ./deploy/ci/setup-image-signing
       - name: 构建+扫描+签名+推送(frontend)
         id: frontend-image
         uses: ./deploy/ci/build-scan-sign-push
