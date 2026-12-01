@@ -16,19 +16,24 @@ import (
 	"chaimir/pkg/logging"
 )
 
-// validateInitChainSteps 在编译时拒绝无效动作和运行时无法执行的初始化。
-func validateInitChainSteps(steps []contracts.CompositionChainStep, runtimes []RuntimePlan) error {
-	plan := CreateSandboxPlan{Runtimes: runtimes}
-	for i, step := range steps {
+type preparedInitChainStep struct {
+	step    contracts.CompositionChainStep
+	runtime Runtime
+	factory chainCapabilityFactory
+}
+
+func (r chainCapabilityRegistry) prepareInitChainSteps(plan CreateSandboxPlan) ([]preparedInitChainStep, error) {
+	prepared := make([]preparedInitChainStep, 0, len(plan.InitChainSteps))
+	for i, step := range plan.InitChainSteps {
 		selected, ok := plan.RuntimeInstance(step.RuntimeInstance)
 		if !ok || step.RuntimeInstance != selected.InstanceCode {
-			return fmt.Errorf("链初始化步骤 %d 引用无效运行时: %w", i+1, apperr.ErrSandboxCreateRequestInvalid)
+			return nil, fmt.Errorf("链初始化步骤 %d 引用无效运行时: %w", i+1, apperr.ErrSandboxCreateRequestInvalid)
 		}
 		var action string
 		switch step.Op {
 		case "deploy", "tx":
 			if len(step.Payload) == 0 || step.Target != "" {
-				return apperr.ErrSandboxCreateRequestInvalid
+				return nil, apperr.ErrSandboxCreateRequestInvalid
 			}
 			action = ChainOperationDeploy
 			if step.Op == "tx" {
@@ -36,44 +41,48 @@ func validateInitChainSteps(steps []contracts.CompositionChainStep, runtimes []R
 			}
 		case "query":
 			if strings.TrimSpace(step.Target) == "" || len(step.Payload) > 0 {
-				return apperr.ErrSandboxCreateRequestInvalid
+				return nil, apperr.ErrSandboxCreateRequestInvalid
 			}
 			action = ChainOperationQuery
 		case "reset":
 			commands := selected.Runtime.AdapterSpec.CapabilityCommands
 			if len(step.Payload) > 0 || step.Target != "" ||
 				(selected.Runtime.AdapterLevel != RuntimeAdapterLevelPlugin && commands.ResetStrategy != "recreate_runtime" && len(commands.Reset.Command) == 0) {
-				return apperr.ErrSandboxCreateRequestInvalid
+				return nil, apperr.ErrSandboxCreateRequestInvalid
 			}
-			continue
+			// Reset always verifies readiness through the chain's query capability.
+			action = ChainOperationQuery
+			if _, err := runtimeReadinessQueryTarget(selected.Runtime); err != nil {
+				return nil, fmt.Errorf("链初始化步骤 %d 无有效重置校验目标: %w", i+1, err)
+			}
 		default:
-			return apperr.ErrSandboxCreateRequestInvalid
+			return nil, apperr.ErrSandboxCreateRequestInvalid
 		}
 		if err := ensureRuntimeAction(selected.Runtime, action); err != nil {
-			return fmt.Errorf("链初始化步骤 %d 无可用能力: %w", i+1, err)
+			return nil, fmt.Errorf("链初始化步骤 %d 无可用能力: %w", i+1, err)
 		}
+		factory, err := r.lookup(selected.Runtime)
+		if err != nil {
+			return nil, fmt.Errorf("链初始化步骤 %d 无可用能力: %w", i+1, err)
+		}
+		prepared = append(prepared, preparedInitChainStep{step: step, runtime: selected.Runtime, factory: factory})
 	}
-	return nil
+	return prepared, nil
 }
 
-// initializeChains 仅在启动资源租约内执行，不能调用面向用户的就绪门禁入口。
-func (s *Service) initializeChains(ctx context.Context, plan CreateSandboxPlan) error {
-	if err := validateInitChainSteps(plan.InitChainSteps, plan.Runtimes); err != nil {
-		return err
-	}
-	for i, step := range plan.InitChainSteps {
-		selected, _ := plan.RuntimeInstance(step.RuntimeInstance)
-		capability, err := s.resolveCapability(selected.Runtime)
-		if err != nil {
-			return err
-		}
+// executeInitChainSteps 仅在启动资源租约内执行，不能调用面向用户的就绪门禁入口。
+func (s *Service) executeInitChainSteps(ctx context.Context, plan CreateSandboxPlan, prepared []preparedInitChainStep) error {
+	for i, p := range prepared {
+		step, runtime := p.step, p.runtime
+		capability := p.factory(s.orchestrator)
+		var err error
 		switch step.Op {
 		case "deploy":
-			_, err = capability.Deploy(ctx, plan.Sandbox, selected.Runtime, step.Payload)
+			_, err = capability.Deploy(ctx, plan.Sandbox, runtime, step.Payload)
 		case "tx":
-			_, err = capability.SendTx(ctx, plan.Sandbox, selected.Runtime, step.Payload)
+			_, err = capability.SendTx(ctx, plan.Sandbox, runtime, step.Payload)
 		case "query":
-			_, err = capability.Query(ctx, plan.Sandbox, selected.Runtime, step.Target)
+			_, err = capability.Query(ctx, plan.Sandbox, runtime, step.Target)
 		case "reset":
 			err = s.resetRuntimeForPlan(ctx, plan, step.RuntimeInstance, capability)
 		}

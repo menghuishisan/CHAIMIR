@@ -63,9 +63,14 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 	}
 	plan = prepared
 	needsInitialization := sandboxNeedsInitialization(plan)
+	var chainSteps []preparedInitChainStep
 	var archives []RuntimeInitArchive
 	if needsInitialization {
-		var err error
+		chainSteps, err = s.capabilities.prepareInitChainSteps(plan)
+		if err != nil {
+			stage = "init"
+			return err
+		}
 		archives, err = s.prepareRuntimeInitArchives(ctx, plan.Sandbox, plan.Runtimes)
 		if err != nil {
 			return err
@@ -116,7 +121,7 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 			}
 		}
 		bootstrapPlan.Sandbox = plan.Sandbox
-		if err := s.initializeChains(ctx, bootstrapPlan); err != nil {
+		if err := s.executeInitChainSteps(ctx, bootstrapPlan, chainSteps); err != nil {
 			return err
 		}
 		if err := s.orchestrator.CreateSandboxResources(ctx, plan, nil); err != nil {

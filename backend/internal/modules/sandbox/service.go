@@ -105,7 +105,7 @@ type Service struct {
 	identity      contracts.IdentityService
 	bus           eventbus.Bus
 	wsHub         *ws.Hub
-	capabilities  map[chainCapabilityKey]chainCapabilityHandler
+	capabilities  chainCapabilityRegistry
 	asyncMu       sync.Mutex
 	saveTimers    map[int64]*time.Timer
 	asyncTasks    sync.WaitGroup
@@ -166,10 +166,8 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		identity:      deps.Identity,
 		bus:           deps.EventBus,
 		wsHub:         deps.WSHub,
-		capabilities: map[chainCapabilityKey]chainCapabilityHandler{
-			{level: RuntimeAdapterLevelStandard, ref: BuiltinExecCapability}: execChainCapability{orchestrator: deps.Orchestrator},
-		},
-		saveTimers: map[int64]*time.Timer{},
+		capabilities:  builtInChainCapabilities(),
+		saveTimers:    map[int64]*time.Timer{},
 	}, nil
 }
 
@@ -429,6 +427,9 @@ func (s *Service) infoBySourceRef(ctx context.Context, tenantID int64, sourceRef
 func (s *Service) resolveSandboxCreateDependencies(ctx context.Context, tx TxStore, input contracts.SandboxCreateRequest, enforceLiveCapacity bool) (resolvedSandboxCreateDependencies, error) {
 	plan, err := s.loadSnapshotPlan(ctx, tx, input.CompositionSnapshot, true)
 	if err != nil {
+		return resolvedSandboxCreateDependencies{}, err
+	}
+	if _, err := s.capabilities.prepareInitChainSteps(plan); err != nil {
 		return resolvedSandboxCreateDependencies{}, err
 	}
 	if err := tx.EnsureTenantQuota(ctx, s.defaultTenantQuota(input.TenantID)); err != nil {

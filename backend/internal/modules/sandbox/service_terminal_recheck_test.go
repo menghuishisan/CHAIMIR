@@ -1025,7 +1025,7 @@ func TestPluginResetUsesRegisteredCapability(t *testing.T) {
 		t.Fatal(err)
 	}
 	cap := &resetCapability{}
-	s.capabilities = map[chainCapabilityKey]chainCapabilityHandler{{level: RuntimeAdapterLevelPlugin, ref: "registered-plugin"}: cap}
+	s.capabilities = chainCapabilityRegistry{{level: RuntimeAdapterLevelPlugin, ref: "registered-plugin"}: func(Orchestrator) chainCapabilityHandler { return cap }}
 	s.cfg = config.SandboxConfig{ReadyTimeoutSeconds: 2, ReadyPollIntervalSeconds: 1, ChainRPCTimeoutSeconds: 1}
 	if err := s.ChainReset(context.Background(), contracts.SandboxChainResetRequest{
 		TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef, RuntimeInstance: "chain",
@@ -1039,10 +1039,8 @@ func TestPluginResetUsesRegisteredCapability(t *testing.T) {
 
 func TestChainCapabilityResolutionAndProjectionUseSelectedLevel(t *testing.T) {
 	builtin, plugin := execChainCapability{}, &resetCapability{}
-	s := &Service{capabilities: map[chainCapabilityKey]chainCapabilityHandler{
-		{level: RuntimeAdapterLevelStandard, ref: BuiltinExecCapability}: builtin,
-		{level: RuntimeAdapterLevelPlugin, ref: "registered-plugin"}:     plugin,
-	}}
+	s := &Service{capabilities: builtInChainCapabilities()}
+	s.capabilities[chainCapabilityKey{level: RuntimeAdapterLevelPlugin, ref: "registered-plugin"}] = func(Orchestrator) chainCapabilityHandler { return plugin }
 	for _, tt := range []struct {
 		name       string
 		runtime    Runtime
@@ -1071,6 +1069,40 @@ func TestChainCapabilityResolutionAndProjectionUseSelectedLevel(t *testing.T) {
 				t.Errorf("projected operations: got %v, want %v", ops, tt.operations)
 			}
 		})
+	}
+}
+
+func TestInitChainStepsPrepareWholeSequenceBeforeExecution(t *testing.T) {
+	const plugin = "fixture"
+	cap := &resetCapability{}
+	s := &Service{capabilities: chainCapabilityRegistry{
+		{level: RuntimeAdapterLevelPlugin, ref: plugin}: func(Orchestrator) chainCapabilityHandler { return cap },
+	}, cfg: config.SandboxConfig{ReadyTimeoutSeconds: 2, ReadyPollIntervalSeconds: 1, ChainRPCTimeoutSeconds: 1}}
+	plan := CreateSandboxPlan{
+		Runtimes: []RuntimePlan{
+			{InstanceCode: "primary", Runtime: Runtime{AdapterLevel: RuntimeAdapterLevelPlugin, PluginRef: plugin}},
+			{InstanceCode: "peer", Runtime: Runtime{AdapterLevel: RuntimeAdapterLevelPlugin, PluginRef: "missing"}},
+		},
+		InitChainSteps: []contracts.CompositionChainStep{
+			{RuntimeInstance: "primary", Op: "query", Target: "first"},
+			{RuntimeInstance: "peer", Op: "query", Target: "second"},
+		},
+	}
+	if steps, err := s.capabilities.prepareInitChainSteps(plan); !errors.Is(err, apperr.ErrSandboxCapabilityUnavailable) || len(steps) != 0 || len(cap.calls) != 0 {
+		t.Fatalf("later missing capability left partial work: steps=%d calls=%v err=%v", len(steps), cap.calls, err)
+	}
+	plan.Runtimes[1].Runtime.PluginRef = plugin
+	plan.InitChainSteps[1] = contracts.CompositionChainStep{RuntimeInstance: "peer", Op: "reset"}
+	if steps, err := s.capabilities.prepareInitChainSteps(plan); !errors.Is(err, apperr.ErrSandboxSelftestSpecInvalid) || len(steps) != 0 {
+		t.Fatalf("reset without a verification query: steps=%d err=%v", len(steps), err)
+	}
+	plan.Runtimes[1].Runtime.AdapterSpec.Selftest = map[string]any{"query_target": "second"}
+	steps, err := s.capabilities.prepareInitChainSteps(plan)
+	if err != nil || len(cap.calls) != 0 {
+		t.Fatalf("valid preparation must be side-effect free: calls=%v err=%v", cap.calls, err)
+	}
+	if err := s.executeInitChainSteps(context.Background(), plan, steps); err != nil || !slices.Equal(cap.calls, []string{"query:first", "reset", "query:second"}) {
+		t.Fatalf("execution order or reset verification changed: calls=%v err=%v", cap.calls, err)
 	}
 }
 

@@ -494,13 +494,13 @@ func (s *Service) runRuntimeCapabilitySelftest(ctx context.Context, plan CreateS
 	if err != nil {
 		return err
 	}
-	target, ok := runtime.AdapterSpec.Selftest["query_target"].(string)
-	if !ok || strings.TrimSpace(target) == "" {
-		return apperr.ErrSandboxSelftestSpecInvalid
+	target, err := runtimeReadinessQueryTarget(runtime)
+	if err != nil {
+		return err
 	}
 	// Kubernetes Ready 只表示容器探针通过，不能替代运行时声明的原生能力。
 	// 先以无副作用的 query_target 确认节点可服务，再执行会改变链状态的 deploy/tx。
-	if err := s.waitRuntimeCapabilityReady(ctx, cap, sb, runtime, strings.TrimSpace(target)); err != nil {
+	if err := s.waitRuntimeCapabilityReady(ctx, cap, sb, runtime, target); err != nil {
 		return err
 	}
 	payload, ok := runtime.AdapterSpec.Selftest["deploy_payload"].(map[string]any)
@@ -515,7 +515,7 @@ func (s *Service) runRuntimeCapabilitySelftest(ctx context.Context, plan CreateS
 			return err
 		}
 	}
-	if _, err := cap.Query(ctx, sb, runtime, strings.TrimSpace(target)); err != nil {
+	if _, err := cap.Query(ctx, sb, runtime, target); err != nil {
 		return err
 	}
 	return s.resetRuntimeForPlan(ctx, plan, plan.WorkspaceRuntimeInstance, cap)
@@ -554,15 +554,23 @@ func (s *Service) waitRuntimeCapabilityReady(ctx context.Context, cap chainCapab
 	}
 }
 
+func runtimeReadinessQueryTarget(runtime Runtime) (string, error) {
+	target, _ := runtime.AdapterSpec.Selftest["query_target"].(string)
+	if target = strings.TrimSpace(target); target == "" {
+		return "", apperr.ErrSandboxSelftestSpecInvalid
+	}
+	return target, nil
+}
+
 func (s *Service) resetRuntimeForPlan(ctx context.Context, plan CreateSandboxPlan, instance string, cap chainCapabilityHandler) error {
 	selected, ok := plan.RuntimeInstance(instance)
 	if !ok {
 		return apperr.ErrSandboxContractRequestInvalid
 	}
 	runtime := selected.Runtime
-	target, ok := runtime.AdapterSpec.Selftest["query_target"].(string)
-	if !ok || strings.TrimSpace(target) == "" {
-		return apperr.ErrSandboxSelftestSpecInvalid
+	target, err := runtimeReadinessQueryTarget(runtime)
+	if err != nil {
+		return err
 	}
 	if s.cfg.ReadyTimeoutSeconds <= 0 || s.cfg.ReadyPollIntervalSeconds <= 0 || s.cfg.ChainRPCTimeoutSeconds <= 0 {
 		return apperr.ErrSandboxSelftestRecycleConfigInvalid
@@ -583,7 +591,7 @@ func (s *Service) resetRuntimeForPlan(ctx context.Context, plan CreateSandboxPla
 	} else if err := cap.Reset(ctx, plan.Sandbox, runtime); err != nil {
 		return err
 	}
-	return s.waitRuntimeCapabilityReady(ctx, cap, plan.Sandbox, runtime, strings.TrimSpace(target))
+	return s.waitRuntimeCapabilityReady(ctx, cap, plan.Sandbox, runtime, target)
 }
 
 // GetRuntimeSelftest 查询运行时接入即测结果。

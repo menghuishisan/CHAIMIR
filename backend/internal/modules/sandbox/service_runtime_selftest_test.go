@@ -875,6 +875,123 @@ func networkCompositionFixture(t *testing.T) (*Service, *platformSelftestStore) 
 	return svc, store
 }
 
+func TestCompositionFreezeRequiresRegisteredInitCapability(t *testing.T) {
+	svc, store := networkCompositionFixture(t)
+	catalog := networkCompositionStore{store}
+	svc.store = catalog
+	store.runtime.AdapterLevel = RuntimeAdapterLevelPlugin
+	store.runtime.PluginRef = "unregistered"
+	spec := contracts.SandboxCompositionSpec{
+		ID: "chain-init", AccessProfile: contracts.SandboxAccessJudgePrivate, WorkspaceRuntimeInstance: "chain",
+		Runtimes:       []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: store.runtime.Code, ImageVersion: store.image.Version}},
+		InitChainSteps: []contracts.CompositionChainStep{{RuntimeInstance: "chain", Op: "query", Target: "chain-id"}},
+	}
+	for _, compile := range []struct {
+		name string
+		run  func(context.Context) error
+	}{
+		{"tenant", func(ctx context.Context) error { _, err := svc.CompileSandboxComposition(ctx, 5, spec); return err }},
+		{"platform", func(ctx context.Context) error {
+			_, err := svc.CompilePlatformSandboxComposition(ctx, spec, nil)
+			return err
+		}},
+		{"catalog seed", func(ctx context.Context) error {
+			_, err := CompilePlatformSandboxComposition(ctx, catalog, spec, nil)
+			return err
+		}},
+	} {
+		t.Run(compile.name, func(t *testing.T) {
+			store.snapshotWrites = 0
+			if err := compile.run(context.Background()); !errors.Is(err, apperr.ErrSandboxCapabilityUnavailable) || store.snapshotWrites != 0 {
+				t.Fatalf("missing capability: err=%v snapshot writes=%d", err, store.snapshotWrites)
+			}
+			svc.capabilities = builtInChainCapabilities()
+			if compile.name != "catalog seed" {
+				svc.capabilities[chainCapabilityKey{level: RuntimeAdapterLevelPlugin, ref: "unregistered"}] = func(Orchestrator) chainCapabilityHandler {
+					t.Fatal("compilation must not construct an execution handler")
+					return nil
+				}
+				if err := compile.run(context.Background()); err != nil || store.snapshotWrites != 1 {
+					t.Fatalf("registered plugin: err=%v writes=%d", err, store.snapshotWrites)
+				}
+			}
+			store.snapshotWrites = 0
+			svc.capabilities = builtInChainCapabilities()
+			store.runtime.AdapterLevel, store.runtime.PluginRef, store.runtime.CapabilityImpl = RuntimeAdapterLevelStandard, "", BuiltinExecCapability
+			store.runtime.AdapterSpec.CapabilityCommands.Query = CapabilityCommandSpec{Command: []string{"native-query"}}
+			if err := compile.run(context.Background()); err != nil || store.snapshotWrites != 1 {
+				t.Fatalf("built-in capability: err=%v writes=%d", err, store.snapshotWrites)
+			}
+			store.runtime.AdapterLevel, store.runtime.PluginRef = RuntimeAdapterLevelPlugin, "unregistered"
+		})
+	}
+}
+
+type initStartupStore struct{ *platformSelftestStore }
+
+func (s initStartupStore) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
+	return fn(ctx, s)
+}
+
+func (s initStartupStore) ClaimSandboxResources(context.Context, int64, int64, int16, time.Duration) (Sandbox, bool, error) {
+	return s.sandbox, true, nil
+}
+
+func (s initStartupStore) GetSandboxForUpdate(context.Context, int64, int64) (Sandbox, error) {
+	return s.sandbox, nil
+}
+
+func TestFrozenInitCapabilityRejectedBeforeSideEffects(t *testing.T) {
+	for _, entry := range []string{"template", "create", "first start", "paused restore", "snapshot restore"} {
+		t.Run(entry, func(t *testing.T) {
+			svc, store, orchestrator, req := platformSelftestFixture(t)
+			svc.store = initStartupStore{store}
+			svc.cfg.ExecTimeoutSeconds = 1
+			svc.cfg.MaxCPU, svc.cfg.MaxMemory, svc.cfg.MaxPods = "100", "100Gi", "100"
+			svc.cfg.DefaultReqCPU, svc.cfg.DefaultReqMemory, svc.cfg.DefaultCPU, svc.cfg.DefaultMemory = "100m", "64Mi", "100m", "64Mi"
+			store.createErr = errors.New("unexpected sandbox record creation")
+			orchestrator.stop = errors.New("resource creation boundary")
+			snapshot := req.CompositionSnapshot
+			snapshot.Runtimes[0].AdapterLevel = RuntimeAdapterLevelPlugin
+			snapshot.Runtimes[0].PluginRef, store.runtime.PluginRef = "unregistered", "unregistered"
+			snapshot.Spec.InitChainSteps = []contracts.CompositionChainStep{{RuntimeInstance: "chain", Op: "query", Target: "chain-id"}}
+			snapshot.Digest = platformSnapshotDigest(t, snapshot)
+			create := contracts.SandboxCreateRequest{TenantID: 5, OwnerAccountID: 6,
+				SourceRef: "experiment:2026:instance:4", ScopeRef: "experiment:2026:instance:4:run:1", CompositionSnapshot: snapshot}
+			ctx := context.Background()
+			var err error
+			switch entry {
+			case "template":
+				err = svc.ValidateSandboxTemplate(ctx, create)
+			case "create":
+				_, err = svc.CreateSandbox(ctx, create)
+			default:
+				store.sandbox.CompositionDigest = snapshot.Digest
+				store.sandbox.Status, store.sandbox.Phase = SandboxStatusCreating, SandboxPhaseAllocating
+				store.sandbox.CompositionSnapshot, err = json.Marshal(snapshot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if entry == "paused restore" {
+					store.sandbox.Phase = SandboxPhaseFullyReady
+				} else if entry == "snapshot restore" {
+					store.sandbox.SnapshotRef = "retained-snapshot"
+				}
+				err = svc.startSandbox(ctx, store.sandbox.TenantID, store.sandbox.ID)
+			}
+			if strings.HasSuffix(entry, "restore") {
+				if !errors.Is(err, orchestrator.stop) || orchestrator.plan.DeferTools {
+					t.Fatalf("restore must reach allocation without initializing: err=%v defer tools=%v", err, orchestrator.plan.DeferTools)
+				}
+				return
+			}
+			if !errors.Is(err, apperr.ErrSandboxCapabilityUnavailable) || store.createCalls != 0 || orchestrator.plan.Sandbox.ID != 0 {
+				t.Fatalf("missing capability: err=%v sandbox writes=%d resource sandbox=%d", err, store.createCalls, orchestrator.plan.Sandbox.ID)
+			}
+		})
+	}
+}
+
 func TestRuntimeCanCompileAndLoadInfraDependency(t *testing.T) {
 	svc, store := networkCompositionFixture(t)
 	store.runtime.AdapterSpec.RuntimeContainer.Ports = []workload.PortSpec{{Name: "rpc", ContainerPort: 8545, ServicePort: 8545, Protocol: "TCP"}}

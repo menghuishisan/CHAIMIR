@@ -42,17 +42,21 @@ func (s *Service) CompileSandboxComposition(ctx context.Context, tenantID int64,
 			return contracts.SandboxCompositionSnapshot{}, err
 		}
 	}
-	return CompilePlatformSandboxComposition(ctx, s.store, spec, nil)
+	return compileCompositionSnapshot(ctx, s.store, s.capabilities, spec, nil)
 }
 
 // CompilePlatformSandboxComposition 供平台治理面冻结判题器等全局组合，不借用任意租户身份。
 func (s *Service) CompilePlatformSandboxComposition(ctx context.Context, spec contracts.SandboxCompositionSpec, privateSidecars []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
-	return CompilePlatformSandboxComposition(ctx, s.store, spec, privateSidecars)
+	return compileCompositionSnapshot(ctx, s.store, s.capabilities, spec, privateSidecars)
 }
 
 // CompilePlatformSandboxComposition 原子编译并登记包含平台私有 sidecar 的完整快照。
-// 它复用已通过接入自检的运行时目录，不创建沙箱资源。
+// 供目录初始化复用 M2 的内置能力，无需装配执行资源。
 func CompilePlatformSandboxComposition(ctx context.Context, store PlatformCatalogStore, spec contracts.SandboxCompositionSpec, privateSidecars []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
+	return compileCompositionSnapshot(ctx, store, builtInChainCapabilities(), spec, privateSidecars)
+}
+
+func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore, capabilities chainCapabilityRegistry, spec contracts.SandboxCompositionSpec, privateSidecars []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
 	if store == nil {
 		return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxCreateRequestInvalid
 	}
@@ -70,7 +74,7 @@ func CompilePlatformSandboxComposition(ctx context.Context, store PlatformCatalo
 		}
 		spec = catalog.spec
 		runtimePlans := catalog.runtimePlans
-		if err := validateInitChainSteps(spec.InitChainSteps, runtimePlans); err != nil {
+		if _, err := capabilities.prepareInitChainSteps(CreateSandboxPlan{Runtimes: runtimePlans, InitChainSteps: spec.InitChainSteps}); err != nil {
 			return err
 		}
 		selected, toolByCode := catalog.selected, catalog.tools

@@ -335,7 +335,7 @@ func (s *Service) sandboxCapabilitiesFromSnapshot(snapshot contracts.SandboxComp
 }
 
 func (s *Service) runtimeChainOperations(runtime Runtime) []string {
-	if _, err := s.resolveCapability(runtime); err != nil {
+	if _, err := s.capabilities.lookup(runtime); err != nil {
 		return nil
 	}
 	var out []string
@@ -349,15 +349,33 @@ func (s *Service) runtimeChainOperations(runtime Runtime) []string {
 
 // resolveCapability 只从服务端注册表解析 L2/L3 能力,禁止按 plugin_ref 动态加载任意代码。
 func (s *Service) resolveCapability(runtime Runtime) (chainCapabilityHandler, error) {
+	factory, err := s.capabilities.lookup(runtime)
+	if err != nil {
+		return nil, err
+	}
+	return factory(s.orchestrator), nil
+}
+
+// Factories let catalog compilation check registration without constructing execution handlers.
+type chainCapabilityFactory func(Orchestrator) chainCapabilityHandler
+
+type chainCapabilityRegistry map[chainCapabilityKey]chainCapabilityFactory
+
+func builtInChainCapabilities() chainCapabilityRegistry {
+	return chainCapabilityRegistry{
+		{level: RuntimeAdapterLevelStandard, ref: BuiltinExecCapability}: func(orchestrator Orchestrator) chainCapabilityHandler {
+			return execChainCapability{orchestrator: orchestrator}
+		},
+	}
+}
+
+func (r chainCapabilityRegistry) lookup(runtime Runtime) (chainCapabilityFactory, error) {
 	key := runtimeCapabilityKey(runtime.AdapterLevel, runtime.CapabilityImpl, runtime.PluginRef)
-	if key.ref == "" {
+	factory := r[key]
+	if key.ref == "" || factory == nil {
 		return nil, apperr.ErrSandboxCapabilityUnavailable
 	}
-	cap := s.capabilities[key]
-	if cap == nil {
-		return nil, apperr.ErrSandboxCapabilityUnavailable
-	}
-	return cap, nil
+	return factory, nil
 }
 
 type chainCapabilityKey struct {
