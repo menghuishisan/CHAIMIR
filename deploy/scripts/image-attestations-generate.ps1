@@ -149,15 +149,35 @@ function Invoke-ComposeTool {
     param(
         [string]$Tool,
         [string[]]$ToolArgs,
-        [string]$Context
+        [string]$Context,
+        [string]$PredicateFile
     )
     $composeArgs = @(
         "compose", "--project-name", "chaimir-supply-chain", "--env-file", $ConfigPath,
-        "-f", "image-supply-chain.compose.yaml", "run", "--rm", $Tool
-    ) + $ToolArgs
+        "-f", "image-supply-chain.compose.yaml", "run", "--rm"
+    )
+    $environment = $toolEnvironment
+    if ($Tool -ceq 'cosign') {
+        $mount, $needsPassword = switch -CaseSensitive -Regex ($ToolArgs[0]) {
+            '^generate-key-pair$' { "${cosignDir}:/cosign"; $true }
+            '^(sign|attest)$'     { "${cosignKey}:/cosign/cosign.key:ro"; $true }
+            '^(verify|verify-attestation)$' { "${cosignPub}:/cosign/cosign.pub:ro"; $false }
+            default { throw "Unsupported Cosign operation: $($ToolArgs[0])" }
+        }
+        $composeArgs += @('--volume', $mount)
+        if ($needsPassword) {
+            $environment = $toolEnvironment.Clone()
+            $environment['COSIGN_PASSWORD'] = $secret['COSIGN_PRIVATE_KEY_PASSWORD']
+            $composeArgs += @('--env', 'COSIGN_PASSWORD')
+        }
+        if ($ToolArgs[0] -ceq 'attest') {
+            $composeArgs += @('--volume', "${PredicateFile}:/predicate.json:ro")
+        }
+    }
+    $composeArgs += @($Tool) + $ToolArgs
     for ($attempt = 1; $attempt -le $ToolMaxAttempts; $attempt++) {
         $result = Invoke-ChaimirDocker -Arguments $composeArgs `
-            -TimeoutSeconds $ToolTimeoutSeconds -WorkingDirectory (Join-Path $RepoRoot 'deploy') -Environment $toolEnvironment
+            -TimeoutSeconds $ToolTimeoutSeconds -WorkingDirectory (Join-Path $RepoRoot 'deploy') -Environment $environment
         if ($result.Text) { Write-Output $result.Text }
         if ($result.Code -eq 0) { return }
         if ($attempt -eq $ToolMaxAttempts) { throw "$Context 失败, exit=$($result.Code)" }
@@ -177,7 +197,7 @@ try {
 $toolEnvironment['SUPPLY_CHAIN_TRIVY_CACHE_SCOPE'] = $cacheScope
 $config = Read-ChaimirEnvFile -Path $ConfigPath -RequiredKeys @(
     "SUPPLY_CHAIN_REGISTRY", "SUPPLY_CHAIN_REGISTRY_ENDPOINT", "SUPPLY_CHAIN_HARBOR_EXTERNAL_URL", "IMAGE_REGISTRY",
-    "SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_HELM_IMAGE"
+    "SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_HELM_IMAGE", "SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"
 )
 $secret = Read-ChaimirEnvFile -Path $SecretPath -RequiredKeys @("COSIGN_PRIVATE_KEY_PASSWORD")
 $registry = Get-ChaimirCanonicalRegistry -Config $config
@@ -194,7 +214,7 @@ foreach ($toolImageKey in @("SUPPLY_CHAIN_COSIGN_IMAGE", "SUPPLY_CHAIN_HELM_IMAG
         throw "$toolImageKey 必须使用不可变 image@sha256 引用"
     }
 }
-$toolEnvironment['COSIGN_PRIVATE_KEY_PASSWORD'] = $secret['COSIGN_PRIVATE_KEY_PASSWORD']
+$toolEnvironment['SUPPLY_CHAIN_COSIGN_IMAGE'] = $config['SUPPLY_CHAIN_COSIGN_IMAGE']
 $toolEnvironment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] = $EvidenceDir
 
 $digestItems = Read-ChaimirDigestLock -Path $DigestLock -Required
@@ -220,20 +240,14 @@ $items = @($selectedImages | Sort-Object | ForEach-Object {
 })
 
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
-$cosignDirValue = $config["SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"]
-if ([string]::IsNullOrWhiteSpace($cosignDirValue)) {
-    $cosignDirValue = "config/cosign"
-}
-$cosignDir = Resolve-DeployPath -Value $cosignDirValue
-if (-not (Test-Path -LiteralPath $cosignDir)) {
-    New-Item -ItemType Directory -Force -Path $cosignDir | Out-Null
-}
+$cosignDir = Resolve-DeployPath -Value $config["SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR"]
 $cosignKey = Join-Path $cosignDir "cosign.key"
 $cosignPub = Join-Path $cosignDir "cosign.pub"
-if ((-not (Test-Path -LiteralPath $cosignKey)) -or (-not (Test-Path -LiteralPath $cosignPub))) {
+if ((-not (Test-Path -LiteralPath $cosignKey -PathType Leaf)) -or (-not (Test-Path -LiteralPath $cosignPub -PathType Leaf))) {
     if (-not $GenerateKeyIfMissing) {
         throw "缺少 Cosign 私钥或公钥: $cosignDir; 如需首次初始化请加 -GenerateKeyIfMissing"
     }
+    New-Item -ItemType Directory -Force -Path $cosignDir | Out-Null
     Invoke-ComposeTool -Tool "cosign" -ToolArgs @("generate-key-pair", "--output-key-prefix", "/cosign/cosign") -Context "生成 Cosign 密钥"
 }
 
@@ -278,7 +292,7 @@ foreach ($item in $items) {
     Write-Host "Attesting $canonicalRef via $registryEndpoint"
     try {
         $trivyArgs = @(
-            "image", "--config", "/workspace/deploy/ci/trivy.yaml",
+            "image", "--image-src", "remote", "--config", "/trivy.yaml",
             "--format", "json", "--output", $trivyContainerPath
         )
         foreach ($skipFile in $entry.TrivySkipFiles) {
@@ -304,11 +318,13 @@ foreach ($item in $items) {
         continue
     }
     $sbomName = $item.Image.Replace("/", "-") + ".cdx.json"
-    $sbomContainerPath = "/evidence/sbom/$sbomName"
+    $sbomFile = Join-Path $sbomDir $sbomName
     try {
-        $sbomArgs = @("image", "--format", "cyclonedx", "--output", $sbomContainerPath)
+        Remove-ArtifactIfPresent -Path $sbomFile
+        $sbomArgs = @("image", "--image-src", "remote", "--format", "cyclonedx", "--output", "/evidence/sbom/$sbomName")
         $sbomArgs += $toolRef
         Invoke-ComposeTool -Tool "trivy" -ToolArgs $sbomArgs -Context "生成 SBOM $canonicalRef" *>> $scanLog
+        if (-not (Test-Path -LiteralPath $sbomFile -PathType Leaf)) { throw "Trivy 未生成 SBOM: $sbomFile" }
     } catch {
         $blockedItems.Add([pscustomobject]@{
             image    = $item.Image
@@ -328,10 +344,10 @@ foreach ($item in $items) {
 
         $cosignAttestArgs = @(
             "attest", "--yes", "--key", "/cosign/cosign.key", "--type", "cyclonedx",
-            "--predicate", $sbomContainerPath, "--tlog-upload=false"
+            "--predicate", "/predicate.json", "--tlog-upload=false"
         )
         $cosignAttestArgs += $toolRef
-        Invoke-ComposeTool -Tool "cosign" -ToolArgs $cosignAttestArgs -Context "Cosign SBOM 证明 $canonicalRef" *>> $signLog
+        Invoke-ComposeTool -Tool "cosign" -ToolArgs $cosignAttestArgs -Context "Cosign SBOM 证明 $canonicalRef" -PredicateFile $sbomFile *>> $signLog
     } catch {
         $blockedItems.Add([pscustomobject]@{
             image    = $item.Image

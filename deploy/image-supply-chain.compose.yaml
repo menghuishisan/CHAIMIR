@@ -22,12 +22,11 @@ services:
       TRIVY_CACHE_DIR: /var/cache/chaimir-trivy/${SUPPLY_CHAIN_TRIVY_CACHE_SCOPE:-tools}
     volumes:
       - type: bind
-        source: ${SUPPLY_CHAIN_REPO_HOST_PATH:?SUPPLY_CHAIN_REPO_HOST_PATH is required}
-        target: /workspace
+        source: ./ci/trivy.yaml
+        target: /trivy.yaml
         read_only: true
-      - type: bind
-        source: ${SUPPLY_CHAIN_DOCKER_SOCKET:-/var/run/docker.sock}
-        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
       - type: bind
         source: ${SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR:-config/docker-auth}
         target: /docker-config
@@ -48,11 +47,9 @@ services:
   cosign:
     image: ${SUPPLY_CHAIN_COSIGN_IMAGE:?SUPPLY_CHAIN_COSIGN_IMAGE is required}
     entrypoint: ["cosign"]
-    working_dir: /workspace
     # Docker Desktop 的 host 网络直接复用受控 Harbor 443 入口，避免 host-gateway 转发握手抖动。
     network_mode: host
     environment:
-      COSIGN_PASSWORD: ${COSIGN_PRIVATE_KEY_PASSWORD:-}
       DOCKER_CONFIG: /docker-config
       SSL_CERT_FILE: /registry-ca/ca.crt
       HTTP_PROXY: ${SUPPLY_CHAIN_HTTP_PROXY:-}
@@ -63,13 +60,6 @@ services:
       no_proxy: ${SUPPLY_CHAIN_NO_PROXY:-}
     volumes:
       - type: bind
-        source: ${SUPPLY_CHAIN_REPO_HOST_PATH:?SUPPLY_CHAIN_REPO_HOST_PATH is required}
-        target: /workspace
-        read_only: true
-      - type: bind
-        source: ${SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR:?SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR is required}
-        target: /cosign
-      - type: bind
         source: ${SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR:-config/docker-auth}
         target: /docker-config
         read_only: true
@@ -77,17 +67,9 @@ services:
         source: ${SUPPLY_CHAIN_REGISTRY_CA_HOST_PATH:?SUPPLY_CHAIN_REGISTRY_CA_HOST_PATH is required}
         target: /registry-ca/ca.crt
         read_only: true
-      - type: bind
-        source: ${SUPPLY_CHAIN_EVIDENCE_HOST_DIR:-../.tmp/image-supply-chain/evidence}
-        target: /evidence
-        read_only: true
-        bind:
-          create_host_path: true
-
   helm:
     image: ${SUPPLY_CHAIN_HELM_IMAGE:?SUPPLY_CHAIN_HELM_IMAGE is required}
     entrypoint: ["helm"]
-    working_dir: /workspace
     # Docker Desktop Kubernetes API 仅绑定宿主机回环地址；host network 让容器化 Helm
     # 使用同步 kubeconfig 中的 127.0.0.1:<port>，避免 bridge 网络访问 host.docker.internal 超时。
     network_mode: host
@@ -102,9 +84,23 @@ services:
       no_proxy: ${SUPPLY_CHAIN_NO_PROXY:-}
     volumes:
       - type: bind
-        source: ${SUPPLY_CHAIN_REPO_HOST_PATH:?SUPPLY_CHAIN_REPO_HOST_PATH is required}
-        target: /workspace
+        source: ./charts
+        target: /workspace/deploy/charts
         read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./helm-plugins
+        target: /workspace/deploy/helm-plugins
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./scripts/external-secrets-post-renderer.sh
+        target: /workspace/deploy/scripts/external-secrets-post-renderer.sh
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ${SUPPLY_CHAIN_KUBECONFIG_HOST_PATH:-config/supply-chain.kubeconfig}
         target: /kubeconfig

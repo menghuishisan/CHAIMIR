@@ -20,7 +20,8 @@ DOCKER_RUNTIME_WATCHER_SCRIPT := scripts/docker-runtime-watcher.ps1
 IMAGE_DIGEST_LOCK := ../images/image-digests.lock
 # Resolve only the prerequisites of the requested target, using the supply-chain reader.
 metadata-shell := $(if $(filter Windows_NT,$(OS)),powershell,pwsh)
-read-metadata = $(shell $(metadata-shell) -NoProfile -Command "Import-Module ../images/lib/ImageMetadata.psm1 -ErrorAction Stop; $(1)")
+metadata-command = $(metadata-shell) -NoProfile -Command "Import-Module ../images/lib/ImageMetadata.psm1 -ErrorAction Stop; $(1)"
+read-metadata = $(shell $(call metadata-command,$(1)))
 locked-digest = $(or $(call read-metadata,(Read-ChaimirDigestLock -Path '$(IMAGE_DIGEST_LOCK)' -Required)['$(1)']),$(error $(IMAGE_DIGEST_LOCK): missing or invalid digest for $(1)))
 INGRESS_NGINX_DIGEST = $(call locked-digest,infra/ingress-nginx)
 INGRESS_WEBHOOK_CERTGEN_DIGEST = $(call locked-digest,infra/kube-webhook-certgen)
@@ -337,10 +338,13 @@ gvisor-check: ## 校验 RuntimeClass 就绪并起一个 gVisor 测试 Pod 验证
 # ---- Sigstore policy-controller ----
 .PHONY: policy-controller-up
 policy-controller-up: supply-chain-tools-pull ## 安装 Sigstore policy-controller CRD/controller 并注入 Cosign 公钥
-	@test -f config/cosign/cosign.pub || { echo "缺少 config/cosign/cosign.pub。请先用供应链流程生成 Cosign 公私钥,私钥不得提交。"; exit 1; }
-	@test -s "$(TLS_DIR)/tls.crt" || { echo "缺少 Harbor CA $(TLS_DIR)/tls.crt。请先完成 Cilium 引导或恢复。"; exit 1; }
-	kubectl get namespace cosign-system >/dev/null 2>&1 || kubectl create namespace cosign-system
-	kubectl -n cosign-system create secret generic cosign-public-key --from-file=cosign.pub=config/cosign/cosign.pub --dry-run=client -o yaml | kubectl apply -f -
+	@set -euo pipefail; \
+		key_dir="$$($(call metadata-command,(Read-ChaimirEnvFile -Path '$(SUPPLY_CHAIN_CONFIG)' -RequiredKeys 'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR')['SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR']))"; \
+		public_key="$${key_dir%$$'\r'}/cosign.pub"; \
+		test -f "$$public_key" || { echo "缺少 $$public_key。请先用供应链流程生成 Cosign 公私钥,私钥不得提交。"; exit 1; }; \
+		test -s "$(TLS_DIR)/tls.crt" || { echo "缺少 Harbor CA $(TLS_DIR)/tls.crt。请先完成 Cilium 引导或恢复。"; exit 1; }; \
+		kubectl get namespace cosign-system >/dev/null 2>&1 || kubectl create namespace cosign-system; \
+		kubectl -n cosign-system create secret generic cosign-public-key --from-file="cosign.pub=$$public_key" --dry-run=client -o yaml | kubectl apply -f -
 	kubectl -n cosign-system create configmap chaimir-registry-ca --from-file=ca-bundle.crt=$(TLS_DIR)/tls.crt --dry-run=client -o yaml | kubectl apply -f -
 	# webhook 控制器会维护 CA 与 namespaceSelector;Helm 4 必须使用客户端三方补丁,避免 SSA 字段所有权冲突。
 	# 平台仅用配置公钥验签,通过官方参数去除公共 keyless TUF 启动依赖。
@@ -432,17 +436,17 @@ harbor-up: supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经�
 		[[ "$${work%/*}" = "$$base" && "$${work##*/}" =~ ^helm\.[a-zA-Z0-9]{8}$$ ]]; \
 		trap 'rm -rf -- "$$work"' EXIT; \
 		powershell -NoProfile -ExecutionPolicy Bypass -File scripts/initialize-harbor-bootstrap.ps1 -RepoRoot "$$repo" -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -OutputDirectory "$$work"; \
+		mount_dir="$$work"; if command -v cygpath >/dev/null; then mount_dir=$$(cygpath -am "$$work"); fi; \
 		SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$$(sed -n 's/^SUPPLY_CHAIN_HARBOR_KUBECONFIG_HOST_PATH=//p' $(SUPPLY_CHAIN_CONFIG))" \
 		SUPPLY_CHAIN_HARBOR_EXTERNAL_URL="$$external_url" \
 		HARBOR_ADMIN_PASSWORD="$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
 		HARBOR_DATABASE_PASSWORD="$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" \
-		HARBOR_BOOTSTRAP_RUN="$${work##*/}" \
-		$(SUPPLY_CHAIN_COMPOSE) run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD --env HARBOR_BOOTSTRAP_RUN \
+		MSYS2_ARG_CONV_EXCL='*' \
+		$(SUPPLY_CHAIN_COMPOSE) run --rm --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD --volume "$$mount_dir:/bootstrap:ro" \
 			--env SUPPLY_CHAIN_HARBOR_EXTERNAL_URL --entrypoint sh helm -lc 'set -eu; \
-			work="/workspace/.tmp/harbor-bootstrap/$$HARBOR_BOOTSTRAP_RUN"; \
-			helm upgrade --install --server-side=true --force-conflicts harbor "$$work/harbor" \
+			helm upgrade --install --server-side=true --force-conflicts harbor /bootstrap/harbor \
 				--namespace harbor --create-namespace -f /workspace/deploy/charts/harbor/values.yaml \
-				-f "$$work/bootstrap-images.values.yaml" --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" \
+				-f /bootstrap/bootstrap-images.values.yaml --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" \
 				--set-string harborAdminPassword="$$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$$HARBOR_DATABASE_PASSWORD"'
 
 .PHONY: harbor-projects-ensure

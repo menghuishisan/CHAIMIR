@@ -84,6 +84,7 @@ dry_run policy-controller-up
 grep -Fq '" apply base/admission/image-signature-policy.yaml' "$tmp/render"
 grep -Fq -- '--from-file=ca-bundle.crt=config/chaimir-tls/tls.crt' "$tmp/render"
 if grep -Eq 'RuntimeTls|create secret tls' "$tmp/render"; then echo 'policy controller owns application TLS' >&2; exit 1; fi
+export POLICY_KEY_RECIPE="$(sed -n '/key_dir=/,/create secret generic cosign-public-key/p' "$tmp/render")"
 dry_run tls
 grep -Fq 'scripts/cilium-cluster.ps1 -Action RuntimeTls' "$tmp/render"
 [[ $(wc -l < "$tmp/render") -eq 1 ]]
@@ -134,9 +135,63 @@ assert 'extra_hosts' not in helm, 'Helm does not own Harbor DNS'
 for service in services.values():
     assert not any(key.startswith(('HARBOR_', 'SUPPLY_CHAIN_HARBOR_', 'SUPPLY_CHAIN_INGRESS_NGINX_'))
                    for key in service.get('environment', {})), 'Chart inputs belong to the install invocation'
+    assert not any('COSIGN_PASSWORD' in key or 'COSIGN_PRIVATE_KEY_PASSWORD' in str(value)
+                   for key, value in service.get('environment', {}).items()), 'Cosign credentials belong to the signing invocation'
+    assert not any(mount['target'].startswith('/cosign') or 'COSIGN_KEY_HOST_DIR' in str(mount.get('source', ''))
+                   for mount in service.get('volumes', [])), 'Cosign keys belong to individual operations'
+    assert not any(mount['target'] in ('/workspace', '/var/run/docker.sock') or mount.get('source') in ('.', '..', './', '../')
+                   for mount in service.get('volumes', [])), 'Do not project the repository or Docker socket'
+assert {mount['target'] for mount in services['cosign']['volumes']} == {'/docker-config', '/registry-ca/ca.crt'}
+assert {mount['target']: mount['source'] for mount in helm['volumes'] if mount['target'].startswith('/workspace/')} == {
+    '/workspace/deploy/charts': './charts', '/workspace/deploy/helm-plugins': './helm-plugins',
+    '/workspace/deploy/scripts/external-secrets-post-renderer.sh': './scripts/external-secrets-post-renderer.sh',
+}
+scanner_config, = [mount for mount in services['trivy']['volumes'] if mount['target'] == '/trivy.yaml']
+assert scanner_config['source'] == './ci/trivy.yaml' and scanner_config['read_only'] is True
 kubeconfig, = [mount for mount in helm['volumes'] if mount['target'] == helm['environment']['KUBECONFIG']]
 assert kubeconfig['type'] == 'bind' and kubeconfig['read_only'] is True
 assert kubeconfig['source'] == '${SUPPLY_CHAIN_KUBECONFIG_HOST_PATH:-config/supply-chain.kubeconfig}'
+
+def check_policy_public_key():
+    prelude = r'''
+set -euo pipefail
+kubectl() {
+  case "$*" in
+    'get namespace cosign-system') ;;
+    '-n cosign-system create secret generic cosign-public-key '*)
+      [[ $# == 10 && $7 == '--from-file=cosign.pub=keys with space/cosign.pub' ]]
+      cat 'keys with space/cosign.pub' ;;
+    'apply -f -') cat ;;
+    *) return 42 ;;
+  esac
+}
+'''
+    with tempfile.TemporaryDirectory(prefix='chaimir-policy-key-') as directory:
+        fixture = Path(directory)
+        deploy = fixture / 'deploy'
+        config = deploy / 'config/chaimir.env'
+        config.parent.mkdir(parents=True)
+        ca = config.parent / 'chaimir-tls/tls.crt'
+        ca.parent.mkdir()
+        ca.write_text('fixture CA', encoding='ascii')
+        module = fixture / 'images/lib/ImageMetadata.psm1'
+        module.parent.mkdir(parents=True)
+        shutil.copyfile(root / 'images/lib/ImageMetadata.psm1', module)
+        default = config.parent / 'cosign/cosign.pub'
+        default.parent.mkdir()
+        default.write_text('unconfigured public key', encoding='ascii')
+        expected = deploy / 'keys with space/cosign.pub'
+        expected.parent.mkdir()
+        config.write_text('SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=keys with space\n', encoding='ascii')
+        args = [os.environ['METADATA_TEST_BASH'], '-c', prelude + '\n' + os.environ['POLICY_KEY_RECIPE']]
+        missing = subprocess.run(args, cwd=deploy, capture_output=True, timeout=15)
+        assert missing.returncode != 0 and b'keys with space/cosign.pub' in missing.stdout, missing
+        expected.write_text('configured public key', encoding='ascii')
+        result = subprocess.run(args, cwd=deploy, capture_output=True, timeout=15)
+        assert result.returncode == 0 and result.stdout == b'configured public key', result
+    print('PASS local admission uses only the configured Cosign public key and never falls back')
+
+check_policy_public_key()
 
 def check_harbor_bootstrap():
     config = (root / 'deploy/config/chaimir.env').read_text(encoding='utf-8')
@@ -157,6 +212,11 @@ def check_harbor_bootstrap():
 function Invoke-ChaimirDocker {
     param([string[]]$Arguments, [int]$TimeoutSeconds)
     if ($Arguments -contains 'verify-blob' -and $Arguments -contains '--private-infrastructure') {
+        $keyMount = @($Arguments | Where-Object { $_ -match ':/cosign(?:/|:|$)' })
+        if ($keyMount.Count -ne 1 -or $keyMount[0] -cne "${env:EXPECTED_PUBLIC_KEY}:/cosign/cosign.pub:ro" -or
+            $Arguments -cnotcontains $env:EXPECTED_COSIGN_IMAGE -or ($Arguments -join ' ') -match 'PASSWORD|(?:^| )(-e|--env)(?: |[=])') {
+            throw 'Harbor bootstrap must use the locked Cosign image with only a read-only public key'
+        }
         if ($Arguments[-1] -eq '/evidence/bootstrap.json') {
             $mount = $Arguments | Where-Object { $_ -like '*:/evidence:ro' }
             $snapshot = Join-Path ($mount -replace ':/evidence:ro$') 'bootstrap.json'
@@ -230,6 +290,7 @@ function Invoke-ChaimirDocker {
         def run(command, **env):
             return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=fixture,
                 env=os.environ | dict(BOOTSTRAP_SCRIPT=str(script), SIGNED_EVIDENCE=signed_evidence,
+                    EXPECTED_PUBLIC_KEY=str(key), EXPECTED_COSIGN_IMAGE=f'{registry}/cosign@{digest}',
                     NODE_OPERATIONS=str(operations), REF=f'{registry}/harbor-core@{digest}') | env,
                 capture_output=True, timeout=30)
 
@@ -289,13 +350,18 @@ powershell() {
   [[ $FIXTURE_RUN != fail ]]
 }
 docker() {
-  local work="../.tmp/harbor-bootstrap/$HARBOR_BOOTSTRAP_RUN"
+  local mount work
+  while [[ $1 != --volume ]]; do shift; done
+  mount=$2
+  [[ $mount == *:/bootstrap:ro && $mount != */chart:/bootstrap:ro ]]
+  work=${mount%:/bootstrap:ro}
+  [[ ${work##*/} =~ ^helm\.[a-zA-Z0-9]{8}$ ]]
   test "$(<"$work/verified")" = "$FIXTURE_RUN"
   [[ $SUPPLY_CHAIN_KUBECONFIG_HOST_PATH == harbor.kubeconfig ]]
   [[ $SUPPLY_CHAIN_HARBOR_EXTERNAL_URL == https://registry.example.test ]]
   [[ $HARBOR_ADMIN_PASSWORD == 'admin fixture' && $HARBOR_DATABASE_PASSWORD == 'db fixture' ]]
-  [[ "${*: -1}" == *'"$work/harbor"'*'"$work/bootstrap-images.values.yaml"'* ]]
-  printf 'helm=%s\n' "$HARBOR_BOOTSTRAP_RUN"
+  [[ "${*: -1}" == *'/bootstrap/harbor'*'/bootstrap/bootstrap-images.values.yaml'* ]]
+  printf 'helm=%s\n' "${work##*/}"
 }
 '''
     with tempfile.TemporaryDirectory(prefix='chaimir-harbor-install-') as directory:
@@ -805,9 +871,57 @@ function Invoke-ChaimirProcess {
     foreach ($key in $scannerLock.Keys) {
         if ($Environment[$key] -cne $scannerLock[$key]) { throw "Missing locked scanner input: $key" }
     }
-    if ($Environment['COSIGN_PRIVATE_KEY_PASSWORD'] -cne 'fixture' -or
+    if ($Environment['SUPPLY_CHAIN_COSIGN_IMAGE'] -cne $env:EXPECTED_COSIGN_IMAGE -or
+        $Environment.ContainsKey('COSIGN_PRIVATE_KEY_PASSWORD') -or
         $Environment['SUPPLY_CHAIN_TRIVY_CACHE_SCOPE'] -cnotmatch '^[0-9a-f]{64}$' -or
         -not [IO.Path]::IsPathRooted($Environment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'])) { throw 'Compose invocation lost its scoped environment' }
+    $toolIndex = if ($Arguments[9] -ceq 'trivy') { 9 } else { [Array]::IndexOf($Arguments, 'cosign') }
+    $tool = $Arguments[$toolIndex]
+    $operation = $Arguments[$toolIndex + 1]
+    $options = ($Arguments[9..($toolIndex - 1)] -join '|')
+    $password = $false
+    if ($tool -ceq 'trivy') {
+        if ($toolIndex -ne 9 -or $operation -cne 'image') { throw 'Unexpected Trivy invocation' }
+        $sourceIndex = [Array]::IndexOf($Arguments, '--image-src')
+        if ($sourceIndex -lt 0 -or $Arguments[$sourceIndex + 1] -cne 'remote') { throw 'Trivy must scan the remote registry digest' }
+        $output = $Arguments[[Array]::IndexOf($Arguments, '--output') + 1]
+        if ($output -clike '/evidence/sbom/*.cdx.json') {
+            if ($env:OMIT_SBOM -ne '1') {
+                [IO.File]::WriteAllText((Join-Path $Environment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] $output.Substring(10)), $Arguments[-1])
+            }
+        } elseif ($Arguments[[Array]::IndexOf($Arguments, '--config') + 1] -cne '/trivy.yaml') { throw 'Trivy must use the canonical configuration' }
+    } elseif ($tool -ceq 'cosign') {
+        $keyDir = $env:EXPECTED_KEY_DIR
+        $mount = switch -CaseSensitive -Regex ($operation) {
+            '^generate-key-pair$' { $password = $true; "${keyDir}:/cosign" }
+            '^(sign|attest)$' { $password = $true; "$(Join-Path $keyDir 'cosign.key'):/cosign/cosign.key:ro" }
+            '^(verify|verify-attestation)$' { "$(Join-Path $keyDir 'cosign.pub'):/cosign/cosign.pub:ro" }
+            default { throw "Unexpected Cosign operation: $operation" }
+        }
+        $expectedOptions = "--volume|$mount"
+        if ($password) { $expectedOptions += '|--env|COSIGN_PASSWORD' }
+        if ($operation -ceq 'attest') {
+            $ref = $Arguments[-1]
+            $name = ($ref.Substring($ref.IndexOf('/') + 1).Split('@')[0]).Replace('/', '-')
+            $predicate = Join-Path $Environment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'] "sbom/$name.cdx.json"
+            $expectedOptions += "|--volume|${predicate}:/predicate.json:ro"
+            if ($Arguments[[Array]::IndexOf($Arguments, '--predicate') + 1] -cne '/predicate.json' -or
+                [IO.File]::ReadAllText($predicate) -cne $ref) { throw 'Cosign must sign the SBOM produced for this digest' }
+        }
+        if ($options -cne $expectedOptions) { throw "Wrong Cosign options for ${operation}: $options" }
+    } else { throw 'Unexpected Compose tool' }
+    if ($password) {
+        if ($Environment['COSIGN_PASSWORD'] -cne 'fixture') { throw 'Cosign did not receive the configured signing password' }
+    } elseif ($Environment.ContainsKey('COSIGN_PASSWORD')) { throw "Unexpected password projection for $tool $operation" }
+    if ($Arguments -ccontains 'fixture' -or $Arguments -ccontains 'COSIGN_PASSWORD=fixture') { throw 'Cosign password leaked to arguments' }
+    if ($tool -ceq 'cosign' -and $operation -ceq 'generate-key-pair') {
+        if (($Arguments[($toolIndex + 2)..($Arguments.Length - 1)] -join '|') -cne '--output-key-prefix|/cosign/cosign') {
+            throw 'Cosign key generation lost its output path'
+        }
+        foreach ($name in 'cosign.key', 'cosign.pub') {
+            [IO.File]::WriteAllText((Join-Path $env:EXPECTED_KEY_DIR $name), 'fixture key')
+        }
+    }
     [IO.File]::AppendAllText($env:TOOL_LOG, ($Arguments -join ' ') + "`n")
     $verifyingFrontend = ('verify-attestation' -in $Arguments -and $Arguments[-1] -like '*/service/frontend@*')
     if ($verifyingFrontend -and $env:DRIFT_LOCK -eq '1') {
@@ -830,16 +944,18 @@ function Invoke-ChaimirProcess {
 '''
         source = source.replace('function Invoke-ChaimirProcess {', 'function Unused-ChaimirProcess {')
         (repo / module).write_text(source.replace('Export-ModuleMember', stub + '\nExport-ModuleMember', 1), encoding='utf-8')
-        (repo / 'deploy/config/cosign').mkdir(parents=True)
+        key_dir = repo / 'deploy/config/local cosign'
+        key_dir.mkdir(parents=True)
         for name in ('cosign.key', 'cosign.pub'):
-            (repo / 'deploy/config/cosign' / name).touch()
+            (key_dir / name).touch()
         registry = 'registry.example.test'
         digest = 'sha256:' + 'a' * 64
         config = repo / 'config.env'
         config.write_text(f'IMAGE_REGISTRY={registry}\nSUPPLY_CHAIN_REGISTRY={registry}\n'
                           f'SUPPLY_CHAIN_REGISTRY_ENDPOINT={registry}\nSUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://{registry}\n'
                           f'SUPPLY_CHAIN_COSIGN_IMAGE={registry}/cosign@{digest}\n'
-                          f'SUPPLY_CHAIN_HELM_IMAGE={registry}/helm@{digest}\n', encoding='ascii')
+                          f'SUPPLY_CHAIN_HELM_IMAGE={registry}/helm@{digest}\n'
+                          'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=config/local cosign\n', encoding='ascii')
         (repo / 'secret.env').write_text('COSIGN_PRIVATE_KEY_PASSWORD=fixture\n', encoding='ascii')
         candidates = repo / 'candidate.lock'
         tool_log = repo / 'calls.log'
@@ -851,9 +967,12 @@ function Invoke-ChaimirProcess {
                    '-EvidenceDir proof -DigestFragmentsDir delivery/fragments -ToolMaxAttempts 1 -ToolTimeoutSeconds 17')
         delivery = repo / 'proof/delivery/fragments'
 
-        def attest(fail=False, invocation=command, drift=False, env_drift=0):
+        def attest(fail=False, invocation=command, drift=False, env_drift=0, key_path=key_dir, omit_sbom=False):
             return subprocess.run([powershell, '-NoProfile', '-Command', invocation], cwd=repo, capture_output=True,
                                   env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log), 'EXPECTED_CONFIG': str(config),
+                                                    'EXPECTED_KEY_DIR': str(key_path), 'EXPECTED_COSIGN_IMAGE': f'{registry}/cosign@{digest}',
+                                                    'SUPPLY_CHAIN_COSIGN_IMAGE': 'ignored.example.test/cosign:mutable',
+                                                    'OMIT_SBOM': '1' if omit_sbom else '0',
                                                     'FAIL_VERIFY': '1' if fail else '0',
                                                     'DRIFT_LOCK': '1' if drift else '0',
                                                     'DRIFT_ENV': str(env_drift)})
@@ -876,6 +995,23 @@ function Invoke-ChaimirProcess {
         assert result.returncode != 0 and tool_log.read_bytes() == calls, result
         assert expected == {file.name: file.read_bytes() for file in delivery.iterdir()}
 
+        original_config = config.read_text(encoding='ascii')
+        new_keys = key_dir.with_name('new cosign')
+        config.write_text(original_config.replace('=config/local cosign', '=config/new cosign'), encoding='ascii')
+        generate_command = command.replace('-EvidenceDir proof ', '-EvidenceDir fresh-proof ')
+        result = attest(invocation=generate_command, key_path=new_keys)
+        assert result.returncode != 0 and b'-GenerateKeyIfMissing' in result.stderr, result
+        assert tool_log.read_bytes() == calls and not new_keys.exists(), result
+        result = attest(invocation=generate_command + ' -GenerateKeyIfMissing', key_path=new_keys)
+        assert result.returncode == 0, result
+        for name in ('cosign.key', 'cosign.pub'):
+            assert (new_keys / name).read_text(encoding='ascii') == 'fixture key'
+        generated_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
+        assert len(generated_calls) == 13 and ' cosign generate-key-pair ' in generated_calls[0], generated_calls
+        assert all(' generate-key-pair ' not in line for line in generated_calls[1:]), generated_calls
+        config.write_text(original_config, encoding='ascii')
+        calls = tool_log.read_bytes()
+
         upstream = repo / 'images/infra/upstream/manifest.yaml'
         upstream.parent.mkdir(parents=True)
         upstream_digest = 'sha256:' + 'b' * 64
@@ -892,6 +1028,14 @@ function Invoke-ChaimirProcess {
         result = attest(invocation=upstream_command.replace('-DigestFragmentsDir delivery/fragments ', ''))
         assert result.returncode != 0 and b'DigestFragmentsDir' in result.stderr, result
         assert tool_log.read_bytes() == calls and not upstream_fragments.exists(), result
+        stale_sbom = repo / 'upstream-proof/sbom/infra-upstream.cdx.json'
+        stale_sbom.parent.mkdir(parents=True)
+        stale_sbom.write_bytes(b'old SBOM')
+        result = attest(invocation=upstream_command, omit_sbom=True)
+        assert result.returncode != 0 and not upstream_fragments.exists() and not stale_sbom.exists(), result
+        omitted_calls = tool_log.read_bytes()[len(calls):].decode('ascii').splitlines()
+        assert len(omitted_calls) == 2 and all(' trivy image ' in line for line in omitted_calls), omitted_calls
+        calls = tool_log.read_bytes()
         result = attest(invocation=upstream_command)
         assert result.returncode == 0, result
         assert {file.read_text(encoding='ascii') for file in upstream_fragments.iterdir()} == {f'{registry}/infra/upstream@{upstream_digest}\n'}
@@ -978,6 +1122,7 @@ function Invoke-ChaimirProcess {
                        if line.startswith('PLATFORM_IMAGE_ATTESTATIONS_JSON=')]
             assert len(entries) == 1 and json.loads(entries[0]) == proofs, entries
     print('PASS local attestation publishes only a new, complete verified fragment directory')
+    print('PASS Cosign key generation, signing and verification receive only their operation inputs')
     print('PASS local env refresh rejects candidate and partial inputs and writes only full verified proofs')
 
 check_local_attestation_handoff()

@@ -84,7 +84,7 @@ function Invoke-CosignVerifyBlob {
     param(
         [string]$CosignImage,
         [string]$EvidenceDirectory,
-        [string]$CosignDirectory,
+        [string]$CosignPublicKey,
         [string]$BlobPath,
         [string]$SignaturePath,
         [string]$Description
@@ -94,7 +94,7 @@ function Invoke-CosignVerifyBlob {
     $arguments = @(
         "run", "--rm",
         "-v", "$EvidenceDirectory`:/evidence:ro",
-        "-v", "$CosignDirectory`:/cosign:ro",
+        "-v", "${CosignPublicKey}:/cosign/cosign.pub:ro",
         "--entrypoint", "cosign",
         $CosignImage,
         "verify-blob", "--private-infrastructure", "--key", "/cosign/cosign.pub",
@@ -473,8 +473,9 @@ if ($cosignImage -notmatch "^[A-Za-z0-9._/-]+@sha256:[0-9a-f]{64}$") {
     throw "SUPPLY_CHAIN_COSIGN_IMAGE 必须固定 digest"
 }
 $cosignDirectory = Resolve-RepoPath -BasePath (Join-Path $RepoRoot "deploy") -Path (Get-RequiredConfigValue -Config $config -Key "SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR") -Description "Cosign 密钥目录"
-if (-not (Test-Path -LiteralPath (Join-Path $cosignDirectory "cosign.pub") -PathType Leaf)) {
-    throw "缺少 Harbor bootstrap 验签公钥: $cosignDirectory\cosign.pub"
+$cosignPublicKey = Join-Path $cosignDirectory "cosign.pub"
+if (-not (Test-Path -LiteralPath $cosignPublicKey -PathType Leaf)) {
+    throw "缺少 Harbor bootstrap 验签公钥: $cosignPublicKey"
 }
 if (-not (Test-Path -LiteralPath $EvidencePath -PathType Leaf) -or -not (Test-Path -LiteralPath $evidenceSignaturePath -PathType Leaf)) {
     throw "缺少 Harbor bootstrap 证据或签名: $EvidencePath"
@@ -487,7 +488,7 @@ $snapshotSignaturePath = "$snapshotPath.sig"
 try {
     [System.IO.File]::WriteAllBytes($snapshotPath, [System.IO.File]::ReadAllBytes($EvidencePath))
     [System.IO.File]::WriteAllBytes($snapshotSignaturePath, [System.IO.File]::ReadAllBytes($evidenceSignaturePath))
-    Invoke-CosignVerifyBlob -CosignImage $cosignImage -EvidenceDirectory $snapshotDirectory -CosignDirectory $cosignDirectory -BlobPath $snapshotPath -SignaturePath $snapshotSignaturePath -Description "Harbor bootstrap 证据"
+    Invoke-CosignVerifyBlob -CosignImage $cosignImage -EvidenceDirectory $snapshotDirectory -CosignPublicKey $cosignPublicKey -BlobPath $snapshotPath -SignaturePath $snapshotSignaturePath -Description "Harbor bootstrap 证据"
     $evidence = Get-Content -LiteralPath $snapshotPath -Raw | ConvertFrom-Json
 }
 finally {
@@ -501,7 +502,7 @@ if ([int]$evidence.schema_version -ne 1 -or [string]$evidence.chart_archive_sha2
 $bundlePath = Resolve-EvidenceFile -EvidenceDirectory $evidenceDirectory -RelativePath ([string]$evidence.bundle.file) -Description "Harbor OCI 引导包"
 $bundleSignaturePath = Resolve-EvidenceFile -EvidenceDirectory $evidenceDirectory -RelativePath ([string]$evidence.bundle.signature_file) -Description "Harbor OCI 引导包签名"
 Assert-Sha256 -Path $bundlePath -Expected ([string]$evidence.bundle.sha256) -Description "Harbor OCI 引导包"
-Invoke-CosignVerifyBlob -CosignImage $cosignImage -EvidenceDirectory $evidenceDirectory -CosignDirectory $cosignDirectory -BlobPath $bundlePath -SignaturePath $bundleSignaturePath -Description "Harbor OCI 引导包"
+Invoke-CosignVerifyBlob -CosignImage $cosignImage -EvidenceDirectory $evidenceDirectory -CosignPublicKey $cosignPublicKey -BlobPath $bundlePath -SignaturePath $bundleSignaturePath -Description "Harbor OCI 引导包"
 
 $expectedComponents = @($lock.topology.components)
 $evidenceComponents = @($evidence.components)
