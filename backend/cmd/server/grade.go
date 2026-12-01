@@ -35,7 +35,7 @@ type GradeModuleDeps struct {
 }
 
 // RegisterGradeModule 构造成绩中心 store/service,注册路由、事件订阅和 outbox worker。
-func RegisterGradeModule(tasks *background.Runner, deps GradeModuleDeps) (*grade.Service, error) {
+func RegisterGradeModule(addTasks func(...background.Task), deps GradeModuleDeps) (*grade.Service, error) {
 	store := grade.NewStore(deps.Database)
 	svc, err := grade.NewService(grade.ServiceDeps{
 		CleanupTimeout: deps.CleanupTimeout,
@@ -58,14 +58,12 @@ func RegisterGradeModule(tasks *background.Runner, deps GradeModuleDeps) (*grade
 	if err := grade.SubscribeEvents(deps.EventBus, svc); err != nil {
 		return nil, err
 	}
-	if err := tasks.Start(
+	addTasks(
 		background.Task{
 			Name:     "grade.outbox",
 			Interval: time.Duration(deps.Config.LockOutboxPollMs) * time.Millisecond,
 			Run:      svc.RunOutboxesOnce,
 		},
-	); err != nil {
-		return nil, err
-	}
+	)
 	return svc, nil
 }

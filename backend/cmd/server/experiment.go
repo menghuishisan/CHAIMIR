@@ -41,7 +41,7 @@ type ExperimentModuleDeps struct {
 }
 
 // RegisterExperimentModule 构造实验 store/service,注册路由、事件和生命周期后台任务。
-func RegisterExperimentModule(tasks *background.Runner, deps ExperimentModuleDeps) (*experiment.Service, error) {
+func RegisterExperimentModule(addTasks func(...background.Task), deps ExperimentModuleDeps) (*experiment.Service, error) {
 	store := experiment.NewStore(deps.Database)
 	svc, err := experiment.NewService(experiment.ServiceDeps{
 		CleanupTimeout:   time.Duration(deps.Upload.CleanupTimeoutSeconds) * time.Second,
@@ -72,7 +72,7 @@ func RegisterExperimentModule(tasks *background.Runner, deps ExperimentModuleDep
 	if err := experiment.SubscribeEvents(deps.EventBus, svc); err != nil {
 		return nil, err
 	}
-	if err := tasks.Start(
+	addTasks(
 		background.Task{
 			Name:     "experiment.event_outbox",
 			Interval: time.Duration(deps.Config.EventOutboxPollMs) * time.Millisecond,
@@ -83,8 +83,6 @@ func RegisterExperimentModule(tasks *background.Runner, deps ExperimentModuleDep
 			Interval: time.Duration(deps.Config.RecyclePollIntervalSeconds) * time.Second,
 			Run:      svc.RunRecycleOnce,
 		},
-	); err != nil {
-		return nil, err
-	}
+	)
 	return svc, nil
 }

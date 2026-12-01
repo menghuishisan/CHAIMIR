@@ -38,7 +38,7 @@ type NotifyModuleDeps struct {
 }
 
 // RegisterNotifyModule 构造通知 store/service,注册路由和事件订阅。
-func RegisterNotifyModule(tasks *background.Runner, deps NotifyModuleDeps) (*notify.Service, error) {
+func RegisterNotifyModule(addTasks func(...background.Task), deps NotifyModuleDeps) (*notify.Service, error) {
 	bus, ok := deps.EventBus.(notify.EventBus)
 	if !ok {
 		return nil, fmt.Errorf("notify requires event bus fanout")
@@ -54,14 +54,12 @@ func RegisterNotifyModule(tasks *background.Runner, deps NotifyModuleDeps) (*not
 	if err := svc.SubscribeEvents(); err != nil {
 		return nil, err
 	}
-	if err := tasks.Start(
+	addTasks(
 		background.Task{
 			Name:     "notify.cleanup",
 			Interval: time.Duration(deps.Config.CleanupIntervalSeconds) * time.Second,
 			Run:      svc.RunCleanupOnce,
 		},
-	); err != nil {
-		return nil, err
-	}
+	)
 	return svc, nil
 }

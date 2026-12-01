@@ -36,7 +36,7 @@ type SandboxModuleDeps struct {
 }
 
 // RegisterSandboxModule 构造沙箱 store/service/orchestrator,注册路由与后台回收任务。
-func RegisterSandboxModule(tasks *background.Runner, deps SandboxModuleDeps) (*sandbox.Service, error) {
+func RegisterSandboxModule(addTasks func(...background.Task), deps SandboxModuleDeps) (*sandbox.Service, error) {
 	store := sandbox.NewStore(deps.Database)
 	orchestrator := sandbox.NewK8sOrchestrator(deps.K8s, deps.Config)
 	svc, err := sandbox.NewService(sandbox.ServiceDeps{
@@ -59,7 +59,7 @@ func RegisterSandboxModule(tasks *background.Runner, deps SandboxModuleDeps) (*s
 	if err := sandbox.RegisterEventSubscriptions(deps.EventBus, svc); err != nil {
 		return nil, err
 	}
-	if err := tasks.Start(
+	addTasks(
 		background.Task{
 			Name:     "sandbox.recycle",
 			Interval: time.Duration(deps.Config.RecyclePollIntervalSeconds) * time.Second,
@@ -70,8 +70,6 @@ func RegisterSandboxModule(tasks *background.Runner, deps SandboxModuleDeps) (*s
 			Interval: time.Duration(deps.Config.RecycleOutboxPollMs) * time.Millisecond,
 			Run:      svc.RunSandboxRecycleOutboxOnce,
 		},
-	); err != nil {
-		return nil, err
-	}
+	)
 	return svc, nil
 }

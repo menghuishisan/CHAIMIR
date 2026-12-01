@@ -23,33 +23,25 @@ type Task struct {
 	Run      func(context.Context) error
 }
 
-// Runner 汇总服务实例的后台任务，由组合根取消上下文后等待退出。
-type Runner struct {
-	ctx   context.Context
-	tasks sync.WaitGroup
-}
-
-// New 创建共享同一取消上下文的任务运行器。
-func New(ctx context.Context) *Runner { return &Runner{ctx: ctx} }
-
-// Start 校验整批任务后启动；所有注册须在取消和 Wait 之前完成。
-func (r *Runner) Start(tasks ...Task) error {
-	if r.ctx == nil {
-		return fmt.Errorf("后台任务缺少 context")
+// Start 校验整组任务后启动；调用方先取消 ctx，再等待全部回调退出。
+func Start(ctx context.Context, tasks ...Task) (wait func(), err error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("后台任务缺少 context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	for _, task := range tasks {
 		if task.Name == "" || task.Run == nil || task.Interval <= 0 {
-			return fmt.Errorf("后台任务 %q 缺少名称、回调或有效间隔", task.Name)
+			return nil, fmt.Errorf("后台任务 %q 缺少名称、回调或有效间隔", task.Name)
 		}
 	}
+	var running sync.WaitGroup
 	for _, task := range tasks {
-		r.tasks.Go(func() { run(r.ctx, task) })
+		running.Go(func() { run(ctx, task) })
 	}
-	return nil
+	return running.Wait, nil
 }
-
-// Wait 等待所有回调及其清理结束；调用者须先取消上下文。
-func (r *Runner) Wait() { r.tasks.Wait() }
 
 // WithRenewal 统一首次确认、执行和续租；租约时长至少 1 秒。
 // started 区分未获得执行权和已运行的回调；leaseLost 只标记执行期间丢租。

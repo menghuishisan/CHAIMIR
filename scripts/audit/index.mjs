@@ -3,6 +3,7 @@
 //
 // 每项检查覆盖一类契约:
 //   structure-responsibilities 后端文件职责、模块边界和前端目录职责是否符合工程规范
+//   background-startup    周期任务只能在服务组合根装配成功后启动
 //   route-matrix          后端注册路由 ↔ openapi 契约是否四方一致、有无同 handler 双轨
 //   sdk-matrix            SDK 请求、后端注册和角色调用是否相容
 //   sdk-matrix.test       SDK 源码守卫的正向场景和拒绝路径
@@ -25,6 +26,7 @@ if (process.argv.length !== 2) {
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const CHECKS = [
   { name: "structure-responsibilities", title: "前后端工程目录与文件职责" },
+  { name: "background-startup", title: "周期任务启动边界", command: "go", cwd: ROOT, args: ["run", "scripts/audit/background-startup.go"] },
   { name: "route-matrix", title: "后端路由 ↔ openapi 契约一致性" },
   { name: "sdk-matrix", title: "SDK 请求 ↔ 路由与角色守卫相容性" },
   { name: "sdk-matrix.test", title: "SDK 路由守卫回归" },

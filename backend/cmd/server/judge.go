@@ -36,8 +36,8 @@ type JudgeModuleDeps struct {
 	Roles    contracts.IdentityService
 }
 
-// RegisterJudgeModule 构造评测 store/service,注册路由并启动队列 worker。
-func RegisterJudgeModule(tasks *background.Runner, deps JudgeModuleDeps) (*judge.Service, error) {
+// RegisterJudgeModule 装配评测服务、路由、订阅与周期任务声明。
+func RegisterJudgeModule(addTasks func(...background.Task), deps JudgeModuleDeps) (*judge.Service, error) {
 	store := judge.NewStore(deps.Database)
 	svc, err := judge.NewService(judge.ServiceDeps{
 		Store:    store,
@@ -61,7 +61,7 @@ func RegisterJudgeModule(tasks *background.Runner, deps JudgeModuleDeps) (*judge
 	if err := judge.RegisterEventSubscriptions(deps.EventBus, svc); err != nil {
 		return nil, err
 	}
-	if err := tasks.Start(
+	addTasks(
 		background.Task{
 			Name:     "judge.worker",
 			Interval: time.Duration(deps.Config.QueuePollIntervalMs) * time.Millisecond,
@@ -71,8 +71,6 @@ func RegisterJudgeModule(tasks *background.Runner, deps JudgeModuleDeps) (*judge
 			Name: "judge.catalog", Interval: time.Duration(deps.Config.CatalogReconcileIntervalMs) * time.Millisecond,
 			Run: svc.ReconcileJudgerCatalogOnce,
 		},
-	); err != nil {
-		return nil, err
-	}
+	)
 	return svc, nil
 }

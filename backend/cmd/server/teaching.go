@@ -44,7 +44,7 @@ type TeachingModuleDeps struct {
 }
 
 // RegisterTeachingModule 构造教学 store/service,注册路由、事件和 outbox worker。
-func RegisterTeachingModule(tasks *background.Runner, deps TeachingModuleDeps) (*teaching.Service, error) {
+func RegisterTeachingModule(addTasks func(...background.Task), deps TeachingModuleDeps) (*teaching.Service, error) {
 	store := teaching.NewStore(deps.Database)
 	svc, err := teaching.NewService(teaching.ServiceDeps{
 		CleanupTimeout:         time.Duration(deps.Upload.CleanupTimeoutSeconds) * time.Second,
@@ -75,7 +75,7 @@ func RegisterTeachingModule(tasks *background.Runner, deps TeachingModuleDeps) (
 	if err := teaching.SubscribeEvents(deps.EventBus, svc); err != nil {
 		return nil, err
 	}
-	if err := tasks.Start(
+	addTasks(
 		background.Task{
 			Name:     "teaching.judge_outbox",
 			Interval: time.Duration(deps.Config.JudgeOutboxPollIntervalMs) * time.Millisecond,
@@ -100,8 +100,6 @@ func RegisterTeachingModule(tasks *background.Runner, deps TeachingModuleDeps) (
 			Interval: time.Duration(deps.Config.GradeExportWorkerPollMs) * time.Millisecond,
 			Run:      svc.RunGradeExportOnce,
 		},
-	); err != nil {
-		return nil, err
-	}
+	)
 	return svc, nil
 }

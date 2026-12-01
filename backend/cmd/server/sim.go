@@ -37,8 +37,8 @@ type SimModuleDeps struct {
 	BackendAdapters sim.BackendRegistry
 }
 
-// RegisterSimModule 构造仿真 store/service、注册 HTTP/WS 路由并启动隔离预览任务。
-func RegisterSimModule(tasks *background.Runner, deps SimModuleDeps) (*sim.Service, error) {
+// RegisterSimModule 装配仿真服务、路由、订阅与隔离预览任务声明。
+func RegisterSimModule(addTasks func(...background.Task), deps SimModuleDeps) (*sim.Service, error) {
 	store := sim.NewStore(deps.Database)
 	fanout, ok := deps.EventBus.(eventbus.FanoutBus)
 	if !ok {
@@ -67,14 +67,12 @@ func RegisterSimModule(tasks *background.Runner, deps SimModuleDeps) (*sim.Servi
 		return nil, err
 	}
 	// 隔离预览产生扩展包上架所需的确定性检查和 Worker 预览。
-	if err := tasks.Start(
+	addTasks(
 		background.Task{
 			Name:     "sim.package_preview",
 			Interval: time.Duration(deps.SimBackend.PreviewPollIntervalSeconds) * time.Second,
 			Run:      svc.RunPackagePreviewOnce,
 		},
-	); err != nil {
-		return nil, err
-	}
+	)
 	return svc, nil
 }

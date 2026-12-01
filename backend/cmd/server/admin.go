@@ -46,7 +46,7 @@ type AdminModuleDeps struct {
 }
 
 // RegisterAdminModule 构造管理后台 store/service 并注册 HTTP 路由。
-func RegisterAdminModule(tasks *background.Runner, deps AdminModuleDeps) (*admin.Service, error) {
+func RegisterAdminModule(addTasks func(...background.Task), deps AdminModuleDeps) (*admin.Service, error) {
 	store := admin.NewStore(deps.Database)
 	svc, err := admin.NewService(admin.ServiceDeps{
 		CleanupTimeout: deps.CleanupTimeout,
@@ -77,7 +77,7 @@ func RegisterAdminModule(tasks *background.Runner, deps AdminModuleDeps) (*admin
 	if err := admin.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles); err != nil {
 		return nil, err
 	}
-	if err := tasks.Start(
+	addTasks(
 		background.Task{Name: "admin.alerts", Interval: time.Duration(deps.Config.AlertPollSeconds) * time.Second, Run: svc.RunAlertsOnce},
 		background.Task{
 			Name:     "admin.statistics_snapshot",
@@ -89,8 +89,6 @@ func RegisterAdminModule(tasks *background.Runner, deps AdminModuleDeps) (*admin
 			Interval: time.Duration(deps.Config.AuditExportWorkerPollMs) * time.Millisecond,
 			Run:      svc.RunAuditExportOnce,
 		},
-	); err != nil {
-		return nil, err
-	}
+	)
 	return svc, nil
 }

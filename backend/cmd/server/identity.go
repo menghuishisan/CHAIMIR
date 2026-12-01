@@ -34,8 +34,8 @@ type IdentityModuleDeps struct {
 	EventBus       eventbus.Bus
 }
 
-// RegisterIdentityModule 构造身份模块 store/service 并注册 HTTP 路由。
-func RegisterIdentityModule(deps IdentityModuleDeps) (*identity.Service, error) {
+// RegisterIdentityModule 构造身份模块 store/service，注册 HTTP 路由并声明开通任务。
+func RegisterIdentityModule(addTasks func(...background.Task), deps IdentityModuleDeps) (*identity.Service, error) {
 	store, err := identity.NewStore(deps.Database)
 	if err != nil {
 		return nil, err
@@ -65,14 +65,10 @@ func RegisterIdentityModule(deps IdentityModuleDeps) (*identity.Service, error) 
 	if err := identity.RegisterRoutes(deps.Router, svc, deps.Auth); err != nil {
 		return nil, err
 	}
-	return svc, nil
-}
-
-// StartIdentityBackgroundTasks 在 M2 注册租户开通事件订阅后启动 outbox。
-func StartIdentityBackgroundTasks(tasks *background.Runner, cfg config.IdentityConfig, svc *identity.Service) error {
-	return tasks.Start(background.Task{
+	addTasks(background.Task{
 		Name:     "identity.tenant_provision_outbox",
-		Interval: time.Duration(cfg.TenantProvisionOutboxPollMs) * time.Millisecond,
+		Interval: time.Duration(deps.IdentityConfig.TenantProvisionOutboxPollMs) * time.Millisecond,
 		Run:      svc.RunTenantProvisionOutboxOnce,
 	})
+	return svc, nil
 }

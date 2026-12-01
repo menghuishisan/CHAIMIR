@@ -46,7 +46,7 @@ type ContestModuleDeps struct {
 }
 
 // RegisterContestModule 构造竞赛 store/service,注册路由、事件和撮合后台任务。
-func RegisterContestModule(tasks *background.Runner, deps ContestModuleDeps) (*contest.Service, error) {
+func RegisterContestModule(addTasks func(...background.Task), deps ContestModuleDeps) (*contest.Service, error) {
 	store := contest.NewStore(deps.Database)
 	key, err := base64.StdEncoding.DecodeString(deps.AuthConfig.EncryptionKey)
 	if err != nil {
@@ -85,7 +85,7 @@ func RegisterContestModule(tasks *background.Runner, deps ContestModuleDeps) (*c
 		return nil, err
 	}
 	// 赛事状态推进与自动归档共用轮询间隔。
-	if err := tasks.Start(
+	addTasks(
 		background.Task{
 			Name:     "contest.leaderboard",
 			Interval: time.Duration(deps.Config.MatchmakerPollIntervalSeconds) * time.Second,
@@ -108,8 +108,6 @@ func RegisterContestModule(tasks *background.Runner, deps ContestModuleDeps) (*c
 				return svc.AdvanceContestStatusesOnce(ctx, time.Now())
 			},
 		},
-	); err != nil {
-		return nil, err
-	}
+	)
 	return svc, nil
 }

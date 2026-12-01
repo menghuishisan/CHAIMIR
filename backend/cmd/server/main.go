@@ -66,7 +66,7 @@ func run() (err error) {
 	if err != nil {
 		return err
 	}
-	tasks := background.New(ctx)
+	var waitTasks func()
 	var server *http.Server
 	var requests *httpx.DrainingHandler
 	defer func() {
@@ -80,7 +80,9 @@ func run() (err error) {
 			}
 			requests.Drain()
 		}
-		tasks.Wait()
+		if waitTasks != nil {
+			waitTasks()
+		}
 		err = errors.Join(err, infra.close())
 	}()
 
@@ -88,7 +90,12 @@ func run() (err error) {
 	if err := router.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
 		return fmt.Errorf("HTTP trusted proxies 配置非法: %w", err)
 	}
-	if err := assembleModules(tasks, router.Group(""), cfg, infra); err != nil {
+	tasks, err := assembleModules(router.Group(""), cfg, infra)
+	if err != nil {
+		return err
+	}
+	waitTasks, err = background.Start(ctx, tasks...)
+	if err != nil {
 		return err
 	}
 
@@ -312,8 +319,10 @@ func readinessProbe(cfg *config.Config, infra *infrastructure) gin.HandlerFunc {
 }
 
 // assembleModules 按地基、引擎、业务、聚合顺序装配 11 个模块和基础层路由。
-func assembleModules(tasks *background.Runner, router gin.IRouter, cfg *config.Config, infra *infrastructure) error {
-	identitySvc, err := RegisterIdentityModule(IdentityModuleDeps{
+func assembleModules(router gin.IRouter, cfg *config.Config, infra *infrastructure) ([]background.Task, error) {
+	var tasks []background.Task
+	addTasks := func(declared ...background.Task) { tasks = append(tasks, declared...) }
+	identitySvc, err := RegisterIdentityModule(addTasks, IdentityModuleDeps{
 		Router:         router,
 		Database:       infra.database,
 		Auth:           infra.auth,
@@ -329,21 +338,21 @@ func assembleModules(tasks *background.Runner, router gin.IRouter, cfg *config.C
 		EventBus:       infra.bus,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	auditWriter := identitySvc.AuditWriter()
 	transferSvc, err := RegisterTransfer(TransferDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Transfer, FileService: infra.files, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := storage.RegisterDownloadRoutes(router, infra.storage, infra.redis, infra.files, infra.auth); err != nil {
-		return err
+		return nil, err
 	}
 	contentSvc, err := RegisterContentModule(ContentModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Upload: cfg.Upload, FileService: infra.files, Storage: infra.storage, Audit: auditWriter, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	sandboxSvc, err := RegisterSandboxModule(tasks, SandboxModuleDeps{
+	sandboxSvc, err := RegisterSandboxModule(addTasks, SandboxModuleDeps{
 		Router:   router,
 		Database: infra.database,
 		IDs:      infra.ids,
@@ -357,47 +366,44 @@ func assembleModules(tasks *background.Runner, router gin.IRouter, cfg *config.C
 		Roles:    identitySvc,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	infra.sandbox = sandboxSvc
-	if err := StartIdentityBackgroundTasks(tasks, cfg.Identity, identitySvc); err != nil {
-		return err
-	}
-	judgeSvc, err := RegisterJudgeModule(tasks, JudgeModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Judge, AuthCfg: cfg.Auth, Storage: infra.storage, Sandbox: sandboxSvc, Content: contentSvc, Audit: auditWriter, EventBus: infra.bus, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc})
+	judgeSvc, err := RegisterJudgeModule(addTasks, JudgeModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Judge, AuthCfg: cfg.Auth, Storage: infra.storage, Sandbox: sandboxSvc, Content: contentSvc, Audit: auditWriter, EventBus: infra.bus, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	stdioJSONAdapters, err := sim.NewStdioJSONBackendRegistry(infra.k8s, cfg.SimBackend, cfg.Sandbox, infra.redis)
 	if err != nil {
-		return fmt.Errorf("装配 M4 stdio-json 后端计算能力失败: %w", err)
+		return nil, fmt.Errorf("装配 M4 stdio-json 后端计算能力失败: %w", err)
 	}
-	simSvc, err := RegisterSimModule(tasks, SimModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Upload: cfg.Upload, FileService: infra.files, SimBackend: cfg.SimBackend, Storage: infra.storage, Audit: auditWriter, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc, EventBus: infra.bus, BackendAdapters: stdioJSONAdapters})
+	simSvc, err := RegisterSimModule(addTasks, SimModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Upload: cfg.Upload, FileService: infra.files, SimBackend: cfg.SimBackend, Storage: infra.storage, Audit: auditWriter, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc, EventBus: infra.bus, BackendAdapters: stdioJSONAdapters})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	experimentSvc, err := RegisterExperimentModule(tasks, ExperimentModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Experiment, Content: contentSvc, ContentClone: contentSvc, Sandbox: sandboxSvc, SandboxClone: sandboxSvc, Judge: judgeSvc, Sim: simSvc, Audit: auditWriter, EventBus: infra.bus, Storage: infra.storage, Upload: cfg.Upload, FileService: infra.files, Auth: infra.auth, Roles: identitySvc})
+	experimentSvc, err := RegisterExperimentModule(addTasks, ExperimentModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Experiment, Content: contentSvc, ContentClone: contentSvc, Sandbox: sandboxSvc, SandboxClone: sandboxSvc, Judge: judgeSvc, Sim: simSvc, Audit: auditWriter, EventBus: infra.bus, Storage: infra.storage, Upload: cfg.Upload, FileService: infra.files, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	teachingSvc, err := RegisterTeachingModule(tasks, TeachingModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Teaching, Upload: cfg.Upload, FileService: infra.files, Content: contentSvc, ContentClone: contentSvc, ExperimentClone: experimentSvc, Sim: simSvc, Judge: judgeSvc, Transfer: transferSvc, Storage: infra.storage, Audit: auditWriter, EventBus: infra.bus, Auth: infra.auth, Roles: identitySvc})
+	teachingSvc, err := RegisterTeachingModule(addTasks, TeachingModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Teaching, Upload: cfg.Upload, FileService: infra.files, Content: contentSvc, ContentClone: contentSvc, ExperimentClone: experimentSvc, Sim: simSvc, Judge: judgeSvc, Transfer: transferSvc, Storage: infra.storage, Audit: auditWriter, EventBus: infra.bus, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	contestSvc, err := RegisterContestModule(tasks, ContestModuleDeps{CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Contest, AuthConfig: cfg.Auth, FileService: infra.files, Storage: infra.storage, Content: contentSvc, ContentImport: contentSvc, Sandbox: sandboxSvc, Judge: judgeSvc, Fingerprint: judgeSvc, Audit: auditWriter, EventBus: infra.bus, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc})
+	contestSvc, err := RegisterContestModule(addTasks, ContestModuleDeps{CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Contest, AuthConfig: cfg.Auth, FileService: infra.files, Storage: infra.storage, Content: contentSvc, ContentImport: contentSvc, Sandbox: sandboxSvc, Judge: judgeSvc, Fingerprint: judgeSvc, Audit: auditWriter, EventBus: infra.bus, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := RegisterNotifyModule(tasks, NotifyModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Redis: infra.redis, Hub: infra.wsHub, Config: cfg.Notify, EventBus: infra.bus, Auth: infra.auth, Roles: identitySvc, Logins: identitySvc, Contests: contestSvc, Experiments: experimentSvc, Audit: auditWriter}); err != nil {
-		return err
+	if _, err := RegisterNotifyModule(addTasks, NotifyModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Redis: infra.redis, Hub: infra.wsHub, Config: cfg.Notify, EventBus: infra.bus, Auth: infra.auth, Roles: identitySvc, Logins: identitySvc, Contests: contestSvc, Experiments: experimentSvc, Audit: auditWriter}); err != nil {
+		return nil, err
 	}
-	gradeSvc, err := RegisterGradeModule(tasks, GradeModuleDeps{CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Router: router, Database: infra.database, IDs: infra.ids, Audit: auditWriter, Teaching: teachingSvc, EventBus: infra.bus, Storage: infra.storage, FileService: infra.files, Config: cfg.Grade, Auth: infra.auth, Roles: identitySvc})
+	gradeSvc, err := RegisterGradeModule(addTasks, GradeModuleDeps{CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Router: router, Database: infra.database, IDs: infra.ids, Audit: auditWriter, Teaching: teachingSvc, EventBus: infra.bus, Storage: infra.storage, FileService: infra.files, Config: cfg.Grade, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := RegisterAdminModule(tasks, AdminModuleDeps{CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Metrics: []contracts.AlertMetricReader{identitySvc, sandboxSvc, judgeSvc, transferSvc, gradeSvc}, Recipients: identitySvc, Router: router, Database: infra.database, IDs: infra.ids, Audit: auditWriter, Identity: identitySvc, Stats: identitySvc, AuditRead: identitySvc, Teaching: teachingSvc, Sandbox: sandboxSvc, Experiment: experimentSvc, Contest: contestSvc, EventBus: infra.bus, Monitoring: cfg.Monitoring, Config: cfg.Admin, FileService: infra.files, Transfer: transferSvc, Storage: infra.storage, Auth: infra.auth, Roles: identitySvc}); err != nil {
-		return err
+	if _, err := RegisterAdminModule(addTasks, AdminModuleDeps{CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Metrics: []contracts.AlertMetricReader{identitySvc, sandboxSvc, judgeSvc, transferSvc, gradeSvc}, Recipients: identitySvc, Router: router, Database: infra.database, IDs: infra.ids, Audit: auditWriter, Identity: identitySvc, Stats: identitySvc, AuditRead: identitySvc, Teaching: teachingSvc, Sandbox: sandboxSvc, Experiment: experimentSvc, Contest: contestSvc, EventBus: infra.bus, Monitoring: cfg.Monitoring, Config: cfg.Admin, FileService: infra.files, Transfer: transferSvc, Storage: infra.storage, Auth: infra.auth, Roles: identitySvc}); err != nil {
+		return nil, err
 	}
-	return nil
+	return tasks, nil
 }
 
 // ginMode 把部署环境映射为 Gin 运行模式。
