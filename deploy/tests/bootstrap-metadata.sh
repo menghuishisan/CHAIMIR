@@ -69,6 +69,7 @@ done
 dry_run external-secrets-up ingress-up gvisor-check metrics-up snapshot-up \
   INGRESS_NGINX_DIGEST=fixture-image INGRESS_WEBHOOK_CERTGEN_DIGEST=fixture-image \
   EXTERNAL_SECRETS_IMAGE=fixture-image EXTERNAL_SECRETS_VERSION=fixture-image GVISOR_CHECK_IMAGE=fixture-image \
+  external-secrets-release-image=fixture-image ingress-controller-digest=fixture-image ingress-webhook-digest=fixture-image \
   chain-tools-image=fixture-image external-secrets-version=fixture-image locked-image=fixture-image || { cat "$tmp/render" >&2; exit 1; }
 if grep -Fq 'fixture-image' "$tmp/render"; then echo 'component recipe accepts an alternate image input' >&2; exit 1; fi
 for image in infra/external-secrets base/chain-tools infra/snapshot-controller; do
@@ -81,6 +82,10 @@ grep -Fq -- '--kube-context kind-chaimir-cilium' "$tmp/render"
 grep -Fq -- '--namespace ingress-nginx' "$tmp/render"
 if grep -Fq -- '--namespace ingress-nginx --create-namespace' "$tmp/render"; then exit 1; fi
 grep -Fq -- '-f /workspace/deploy/charts/ingress-nginx/values.yaml' "$tmp/render"
+if grep -Eq -- '--set-string controller\.(image|admissionWebhooks\.patch\.image)\.(registry|image|tag)=' "$tmp/render"; then
+  echo 'Ingress recipe overrides image metadata defined by chart values' >&2
+  exit 1
+fi
 grep -Eq 'external-secrets/external-secrets --version "[0-9]+\.[0-9]+\.[0-9]+[^"]*"' "$tmp/render"
 cp "$lock" "$tmp/lock"
 alternate_lock="$tmp/lock"
@@ -2351,10 +2356,17 @@ $result = Invoke-ChaimirProcess -FilePath $env:PROCESS_PYTHON -Arguments @('-c',
 
 check_native_process_budget()
 
-def check_local_acceptance_preflight(copy, fixture_lock, formal):
+def check_local_startup_preflight(copy, fixture_lock, formal):
     deploy = copy / 'deploy'
     sentinel = deploy / 'stop-before-runtime.ps1'
     sentinel.write_text("[Console]::Error.WriteLine('fixture-runtime-invoked')\nexit 42\n", encoding='ascii')
+    (deploy / 'stop-before-runtime.sh').write_text("echo fixture-runtime-invoked >&2\nexit 42\n", encoding='ascii')
+    (deploy / 'config/supply-chain.kubeconfig').write_text(yaml.safe_dump({
+        'apiVersion': 'v1', 'kind': 'Config', 'current-context': 'kind-chaimir-cilium',
+        'contexts': [{'name': 'kind-chaimir-cilium', 'context': {'cluster': 'fixture', 'user': 'fixture'}}],
+        'clusters': [{'name': 'fixture', 'cluster': {'server': 'https://127.0.0.1:1'}}],
+        'users': [{'name': 'fixture', 'user': {}}],
+    }), encoding='utf-8')
     config = deploy / 'unrelated-kubeconfig'
     config.write_text('invalid local kubeconfig\n', encoding='ascii')
     env = {**os.environ, 'KUBECONFIG': str(config)}
@@ -2369,6 +2381,8 @@ def check_local_acceptance_preflight(copy, fixture_lock, formal):
         # Either route to the Docker precondition stops in a subprocess fixture.
         result = subprocess.run(['make', '-j4', 'DOCKER_RUNTIME_SCRIPT=stop-before-runtime.ps1',
                                  'CILIUM_CLUSTER_SCRIPT=stop-before-runtime.ps1',
+                                 'runtime-file-kubectl=bash stop-before-runtime.sh',
+                                 'SUPPLY_CHAIN_COMPOSE=bash stop-before-runtime.sh',
                                  'acceptance-overlay=overlays/staging', target],
                                 cwd=deploy, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert result.returncode != 0, (target, result)
@@ -2388,6 +2402,16 @@ def check_local_acceptance_preflight(copy, fixture_lock, formal):
 
     def write_lock(items):
         fixture_lock.write_text(''.join(f'{name} {digest}\n' for name, digest in items.items()), encoding='ascii')
+
+    components = {
+        'infra/ingress-nginx': 'ingress-up',
+        'infra/kube-webhook-certgen': 'ingress-up',
+        'infra/external-secrets': 'external-secrets-up',
+    }
+    for image in components:
+        digests.setdefault(image, 'sha256:' + '2' * 64)
+    eso_manifest = copy / 'images/infra/external-secrets/manifest.yaml'
+    original_eso = eso_manifest.read_text(encoding='utf-8')
 
     try:
         canonical = clamav.pop('digest')
@@ -2419,11 +2443,38 @@ def check_local_acceptance_preflight(copy, fixture_lock, formal):
             verified = output.find(b'Overlay image lock verified:')
             runtime = output.find(b'fixture-runtime-invoked')
             assert 0 <= verified < runtime, (target, output)
+
+        failures = []
+        for image, standalone in components.items():
+            write_lock({name: value for name, value in digests.items() if name != image})
+            for target in ('dev-up', standalone):
+                output = run(target)
+                if image.encode('ascii') not in output or b'fixture-runtime-invoked' in output:
+                    failures.append((image, target, output))
+        write_lock({name: value for name, value in digests.items() if name not in components})
+        assert b'fixture-runtime-invoked' in run('dev-start')
+        assert b'fixture-runtime-invoked' in run('dev-refresh')
+
+        write_lock(digests)
+        for target in ('ingress-up', 'external-secrets-up'):
+            assert b'fixture-runtime-invoked' in run(target)
+        manifest = yaml.safe_load(original_eso)
+        del manifest['upstream']['version']
+        for version in (None, 'v2.*'):
+            if version is not None:
+                manifest['upstream']['version'] = version
+            eso_manifest.write_text(yaml.safe_dump(manifest), encoding='utf-8')
+            for target in ('dev-up', 'external-secrets-up'):
+                output = run(target)
+                if b'External Secrets manifest: missing or invalid upstream version' not in output or b'fixture-runtime-invoked' in output:
+                    failures.append((version, target, output))
+        assert not failures, failures
     finally:
+        eso_manifest.write_text(original_eso, encoding='utf-8')
         middle.write_text(original_middle, encoding='utf-8')
         overlay.write_text(original_overlay, encoding='utf-8')
         fixture_lock.write_text(formal, encoding='utf-8')
-    print('PASS local acceptance checks the actual overlay before starting or restoring Docker')
+    print('PASS local startup validates the actual overlay and installation inputs before runtime side effects')
 
 
 def check_overlay_image_lock(copy):
@@ -2435,7 +2486,7 @@ def check_overlay_image_lock(copy):
         shutil.copyfile(root / path, copy / path)
     fixture_lock = copy / 'images/image-digests.lock'
     formal = fixture_lock.read_text(encoding='utf-8')
-    check_local_acceptance_preflight(copy, fixture_lock, formal)
+    check_local_startup_preflight(copy, fixture_lock, formal)
 
     def verify(path, *, projection=False, edit=None):
         if edit is None:

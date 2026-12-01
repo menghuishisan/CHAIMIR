@@ -46,7 +46,6 @@ override locked-image = registry.chaimir.io/$(1)@$(call locked-digest,$(1))
 override chain-tools-image = $(call locked-image,base/chain-tools)
 TLS_DIR := config/chaimir-tls
 POLICY_CONTROLLER_VERSION := 0.10.6
-override external-secrets-version = $(or $(call read-metadata,(Get-ChaimirYamlValue -Lines (Get-ChaimirYamlBlock -Path '../images/infra/external-secrets/manifest.yaml' -BlockName upstream) -Key version).TrimStart('v')),$(error External Secrets manifest: missing upstream version))
 # 多镜像预拉取 DaemonSet 会在一次准入请求中校验完整镜像集合,保持 fail-closed 并给签名层拉取保留足够时间。
 POLICY_CONTROLLER_WEBHOOK_TIMEOUT_SECONDS := 30
 POLICY_CONTROLLER_WEBHOOK_REPLICAS := 2
@@ -114,7 +113,7 @@ cilium-cluster-stop: ## 暂停项目 Kind 节点,保留数据库进程、volume 
 # Applied only by shared component recipes, not exported to Cilium or Harbor bootstrap.
 dev-up dev-refresh: override local-component-target := $(with-runtime-kubeconfig)
 dev-up: override component-kubeconfig = $(runtime-kubeconfig)
-dev-up: acceptance-image-preflight cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 按统一生产安全基线拉起完整平台和验收夹具
+dev-up: acceptance-image-preflight ingress-install-inputs external-secrets-install-inputs cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 按统一生产安全基线拉起完整平台和验收夹具
 	@echo "环境就绪。前端: https://www.chaimir.io (需将 www.chaimir.io 指向 127.0.0.1 并信任 config/chaimir-tls/tls.crt)"
 
 .PHONY: dev-start
@@ -169,11 +168,17 @@ existing-workloads-wait: runtime-kubeconfig-check ## 等待本地生产安全组
 component-kubeconfig-check:
 	@$(call check-kubeconfig,$(component-kubeconfig))
 
+# Resolve once in the shared prerequisite; recipes consume only values checked in this make invocation.
+.PHONY: external-secrets-install-inputs
+external-secrets-install-inputs:
+	$(eval override external-secrets-release-image := $(call locked-image,infra/external-secrets))
+	$(eval override external-secrets-version := $(or $(call read-metadata,[regex]::Match((Get-ChaimirYamlValue -Lines (Get-ChaimirYamlBlock -Path '../images/infra/external-secrets/manifest.yaml' -BlockName upstream) -Key version),'\Av([0-9]+\.[0-9]+\.[0-9]+)\z').Groups[1].Value),$(error External Secrets manifest: missing or invalid upstream version)))
+
 .NOTPARALLEL: external-secrets-up policy-controller-up
 .PHONY: external-secrets-up
-external-secrets-up: component-kubeconfig-check supply-chain-tools-pull ## 安装固定版本 External Secrets Operator 及其 CRD
+external-secrets-up: external-secrets-install-inputs component-kubeconfig-check supply-chain-tools-pull ## 安装固定版本 External Secrets Operator 及其 CRD
 	$(call helm-install,$(component-kubeconfig)) \
-		-e EXTERNAL_SECRETS_RELEASE_IMAGE="$(call locked-image,infra/external-secrets)" --entrypoint sh helm -lc 'set -eu; \
+		-e EXTERNAL_SECRETS_RELEASE_IMAGE="$(external-secrets-release-image)" --entrypoint sh helm -lc 'set -eu; \
 		helm repo add external-secrets https://charts.external-secrets.io --force-update; \
 		helm repo update; \
 		helm upgrade --install external-secrets external-secrets/external-secrets --version "$(external-secrets-version)" \
@@ -215,12 +220,18 @@ registry-pull-secret-sync: context-check harbor-projects-ensure ## 同步唯一 
 
 # ---- ingress-nginx ----
 # The pinned Chart and controller image must stay in the same controller version family.
+.PHONY: ingress-install-inputs
+ingress-install-inputs:
+	$(eval override ingress-controller-digest := $(call locked-digest,infra/ingress-nginx))
+	$(eval override ingress-webhook-digest := $(call locked-digest,infra/kube-webhook-certgen))
+
+.NOTPARALLEL: ingress-up
 .PHONY: ingress-up
-ingress-up: context-check ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
+ingress-up: ingress-install-inputs context-check ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
 	$(call sync-harbor-pull,'ingress-nginx',-NamespaceManifestPath 'charts/ingress-nginx/namespace.yaml')
 	$(call helm-install,$(runtime-kubeconfig)) \
-		-e INGRESS_NGINX_DIGEST=$(call locked-digest,infra/ingress-nginx) \
-		-e INGRESS_WEBHOOK_CERTGEN_DIGEST=$(call locked-digest,infra/kube-webhook-certgen) --entrypoint sh helm -lc 'set -eu; \
+		-e INGRESS_NGINX_DIGEST=$(ingress-controller-digest) \
+		-e INGRESS_WEBHOOK_CERTGEN_DIGEST=$(ingress-webhook-digest) --entrypoint sh helm -lc 'set -eu; \
 		helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update; \
 		helm repo update; \
 		helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx --version 4.15.1 \
@@ -228,11 +239,7 @@ ingress-up: context-check ## 应用受控命名空间和拉取凭据后安装 in
 			--namespace ingress-nginx \
 			--server-side=false \
 			-f /workspace/deploy/charts/ingress-nginx/values.yaml \
-			--set-string controller.image.tag=v1.15.1 \
 			--set-string controller.image.digest="$$INGRESS_NGINX_DIGEST" \
-			--set-string controller.admissionWebhooks.patch.image.registry=registry.chaimir.io \
-			--set-string controller.admissionWebhooks.patch.image.image=infra/kube-webhook-certgen \
-			--set-string controller.admissionWebhooks.patch.image.tag=v1.6.9 \
 			--set-string controller.admissionWebhooks.patch.image.digest="$$INGRESS_WEBHOOK_CERTGEN_DIGEST" \
 			--rollback-on-failure --wait --timeout 5m'
 	$(runtime-file-kubectl) -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s
