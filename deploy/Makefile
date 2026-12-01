@@ -17,6 +17,7 @@ CILIUM_CLUSTER_SCRIPT := scripts/cilium-cluster.ps1
 DOCKER_RUNTIME_SCRIPT := scripts/docker-runtime.ps1
 DOCKER_RUNTIME_WATCHER_SCRIPT := scripts/docker-runtime-watcher.ps1
 IMAGE_DIGEST_LOCK := ../images/image-digests.lock
+override acceptance-overlay := overlays/acceptance
 # Resolve only the prerequisites of the requested target, using the supply-chain reader.
 metadata-shell := $(if $(filter Windows_NT,$(OS)),powershell,pwsh)
 metadata-command = $(metadata-shell) -NoProfile -Command "Import-Module ../images/lib/ImageMetadata.psm1 -ErrorAction Stop; $(1)"
@@ -116,7 +117,7 @@ cilium-cluster-stop: ## 暂停项目 Kind 节点,保留数据库进程、volume 
 # Applied only by shared component recipes, not exported to Cilium or Harbor bootstrap.
 dev-up dev-refresh: override local-component-target := $(with-runtime-kubeconfig)
 dev-up: override component-kubeconfig = $(runtime-kubeconfig)
-dev-up: cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 按统一生产安全基线拉起完整平台和验收夹具
+dev-up: acceptance-image-preflight cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 按统一生产安全基线拉起完整平台和验收夹具
 	@echo "环境就绪。前端: https://www.chaimir.io (需将 www.chaimir.io 指向 127.0.0.1 并信任 config/chaimir-tls/tls.crt)"
 
 .PHONY: dev-start
@@ -124,8 +125,12 @@ dev-start: cilium-cluster-start context-check existing-workloads-wait ## 快速�
 	@echo "环境已启动。前端: https://www.chaimir.io"
 
 .PHONY: dev-refresh
-dev-refresh: cilium-cluster-start context-check secret-source-up registry-pull-secret-bootstrap release-acceptance generated-config-gc ## 刷新应用与迁移,保留已有业务数据和验收进度
+dev-refresh: acceptance-image-preflight cilium-cluster-start context-check secret-source-up registry-pull-secret-bootstrap release-acceptance generated-config-gc ## 刷新应用与迁移,保留已有业务数据和验收进度
 	@echo "环境已刷新。前端: https://www.chaimir.io"
+
+.PHONY: acceptance-image-preflight
+acceptance-image-preflight:
+	bash scripts/check-rendered-overlay-images.sh $(acceptance-overlay)
 
 .PHONY: dev-stop
 dev-stop: cilium-cluster-stop ## 暂停项目环境但保留数据库进程、volume 与镜像缓存
@@ -377,11 +382,11 @@ supply-chain-secret-check: ## 校验供应链专用密钥文件存在,不注入�
 # ---- 统一发布事务 ----
 .PHONY: release-acceptance
 release-acceptance: runtime-kubeconfig-check ## 分阶段发布 acceptance;失败初始化不得更新应用工作负载
-	$(with-runtime-kubeconfig) bash scripts/release.sh overlays/acceptance
+	$(with-runtime-kubeconfig) bash scripts/release.sh $(acceptance-overlay)
 
 .PHONY: release-acceptance-seed
 release-acceptance-seed: runtime-kubeconfig-check ## 首次引导完整 acceptance 与业务夹具
-	$(with-runtime-kubeconfig) bash scripts/release.sh overlays/acceptance --seed-acceptance
+	$(with-runtime-kubeconfig) bash scripts/release.sh $(acceptance-overlay) --seed-acceptance
 
 .PHONY: tls
 tls: ## 校验现有 HTTPS 证书并补写固定验收集群的 TLS Secret

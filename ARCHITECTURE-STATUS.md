@@ -455,6 +455,7 @@
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。迁移会话取消已通过 TLS 回环回归；真实锁竞争、取消后的锁释放和后续空库初始化仍待验证。
 2. 发布：四套环境共用正式发布镜像检查；晋升仅校验投影，不授予运行资格。`acceptance`、`prod-school` 中间件仍缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs` 正式摘要；`service/cron` 重建亦需等待 `infra/postgres` 正式构建和晋升，不以旧产物或外部引用绕过。Ingress/webhook 和快照控制器仍需正式摘要，托管 ruleset、真实扫描与证明待验证。`814d7502` 的 `deploy/tests/release.sh` 完整离线回归退出 0（空 kubeconfig、客户端渲染和替身），不算真实发布。前端缓存职责已收敛，Linux BuildKit 层命中、实际 Job、配置轮换和滚动待隔离环境验证。
+   本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装入口的独立镜像输入另行核对。
 3. 契约与状态：M7 定义冻结、复制、重新发布和检查点绑定乱序已有空库门禁，M8 跨校历史读取已有 SQL 门禁和直调服务证据；真实 HTTP、M2 编译、并发提交、Worker 与消息链仍须在组合验收举证。
    M7 失败对账已统一按当前沙箱 ID 归属过滤同作用域并发创建的未绑定资源；现有生命周期与检查点测试纳入版本管理，纯源码副本验证通过；真实阶段激活、事件总线及引擎组合仍未验收。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。Harbor 单次证据交接、Helm 安装工件、本地供应链工具输入及交错重证的本地文件隔离已通过离线检查。Kind 生命周期的项目 kubeconfig 隔离已通过替身回归；真实创建、恢复、清理、Helm 回环 TLS、节点预置、挂载、签名和扫描仍待验收。
@@ -1344,3 +1345,10 @@
 - 基线 `73d43738`：真实 Make 配方的替身拒绝继承宿主配置，独立 `gvisor-check` 未读取项目文件即失败。安装入口同样未绑定目标；Kind 不再切换宿主 context 后，独立安装与探针须自行明确目标。
 - `gvisor-up` 复用项目目标校验及运行命令；`gvisor-check` 复用组件目标校验，默认项目文件，其他集群显式指定 `component-kubeconfig`。删除这两个消费者对父 Make 临时环境的依赖。标识匹配限定为带时间戳的内核启动消息，避免将 Pod 自清理消息中的名称当作标识；安装、探针、安全前置与正式镜像规则均保留。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0，覆盖宿主配置隔离、带空格的外部配置、目标缺失、错误 context 写前拒绝、安装不接受外部组件目标、安装就绪顺序及 Pod 清理消息不构成通过；Bash 语法、11 项工程审计和 Git 差异检查通过。按 Make 依赖、所有命令和首次引导反查，未运行独立代理复审。NOT_RUN：真实节点安装、Pod、Docker、数据库、组合、浏览器和托管 CI。
+
+## 本地发布镜像预检
+
+- 基线 `b0829bbf`：在隔离副本中，正式 acceptance 摘要缺失时，旧 `dev-up` 仍到达 Docker 前置替身。`dev-up` 和 `dev-refresh` 改为先离线核对 acceptance；两个实际发布配方和预检绑定同一固定 overlay。`dev-start` 仍允许只恢复已部署资源。
+- 本地预检和晋升共用渲染与解码入口，只有完整解码成功才调用镜像校验器；晋升移除内联解码。正式发布保留对本次实际待提交资源的严格校验，三条路径共用从当前仓库读取正式锁的校验器，删除未使用的仓库根参数。按两个 Make 入口、晋升入口和正式发布脚本反向复核；未执行独立代理复审。
+- PASS：完整 `deploy/tests/bootstrap-metadata.sh` 和 `deploy/tests/release.sh` 均退出 0；缺锁、投影漂移和渲染失败不触及 Docker 替身，合法投影先核对再进入生命周期，恢复入口不依赖待发布镜像。实际四套 overlay 投影检查和 staging 严格检查通过；本地 acceptance 严格检查按预期拒绝缺失的 `infra/clamav`。Bash 语法、PowerShell AST、11 项工程审计和 Git 差异检查通过。
+- NOT_RUN：托管晋升、真实 Docker、数据库、集群写入、真实组合及浏览器。正式镜像锁、私有配置和实际环境未改动。

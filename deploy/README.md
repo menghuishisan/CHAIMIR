@@ -96,7 +96,7 @@ SaaS 生产的 `chaimir-staging-secret-store`、`chaimir-prod-secret-store` 由�
 
 本地生命周期在 Cilium 引导或恢复后按[部署发布契约](../docs/总-部署架构设计.md#六cicd)固定运行集群。直接发布不使用本地 Make 入口的默认目标。
 
-本地 Cilium 引导需要 `docker`、`kubectl`（内置 Kustomize）、`jq` 和 Windows PowerShell；可选 `kubeconform`（校验）。Trivy、Cosign、Helm 不要求安装到宿主机，统一通过 `image-supply-chain.compose.yaml` 的容器化工具入口运行。项目脚本下载固定 Kind `v0.32.0` 到被忽略的 `.tmp/tools`，校验官方 SHA256 后执行；不使用宿主机上的未知 Kind 版本。
+本地 Cilium 引导需要 `docker`、`kubectl`（内置 Kustomize）、`jq` 和 Windows PowerShell；可选 `kubeconform`（校验）。`dev-up` 和 `dev-refresh` 还需要 PATH 中的 Python 3，在所用虚拟环境中执行 `python -m pip install -r requirements-render.txt` 安装离线预检依赖。Trivy、Cosign、Helm 不要求安装到宿主机，统一通过 `image-supply-chain.compose.yaml` 的容器化工具入口运行。项目脚本下载固定 Kind `v0.32.0` 到被忽略的 `.tmp/tools`，校验官方 SHA256 后执行；不使用宿主机上的未知 Kind 版本。
 
 Sigstore policy-controller 的 webhook 控制器会在运行期维护 CA 与 `namespaceSelector` 排除条件。容器化 Helm 4 安装该 chart 时固定使用客户端三方补丁模式,避免 Server-Side Apply 与控制器对同一 webhook 字段争夺所有权;这不改变 chart 声明的 `policy.sigstore.dev/include=true`、`failurePolicy=Fail` 或超时配置。canonical Harbor 使用受控 CA 时,部署入口把同一 CA 写入 `cosign-system/chaimir-registry-ca` ConfigMap,并通过 chart 原生 `webhook.registryCaBundle` 只读挂载;不得使用跳过 TLS 校验参数。
 

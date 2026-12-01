@@ -1,16 +1,13 @@
 # 读取本次发布或晋升已解码的资源（每行一个 JSON 对象），校验容器镜像。
 [CmdletBinding(PositionalBinding = $false)]
 param(
-    [string]$RepoRoot = "",
     [Parameter(Mandatory = $true)]
     [string]$OverlayPath,
     [switch]$CheckProjection
 )
 
 $ErrorActionPreference = "Stop"
-if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
-    $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-}
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $resolvedOverlayPath = (Resolve-Path -LiteralPath $OverlayPath).Path
 $overlayKustomization = Join-Path $resolvedOverlayPath "kustomization.yaml"
 if (-not (Test-Path -LiteralPath $overlayKustomization)) {

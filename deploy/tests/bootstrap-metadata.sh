@@ -517,7 +517,7 @@ run_local_config_updates() (
     esac
   }
   export -f powershell
-  make -o cilium-cluster-start -o registry-pull-secret-bootstrap -o release-acceptance '.SHELLFLAGS=--noprofile -c' \
+  make -o acceptance-image-preflight -o cilium-cluster-start -o registry-pull-secret-bootstrap -o release-acceptance '.SHELLFLAGS=--noprofile -c' \
     "KUBECONFIG=$isolated_kubeconfig" "runtime-kubeconfig=$dangling_kubeconfig" "SECRET_SOURCE_FILE=$isolated_kubeconfig" \
     "$3" > "$tmp/render" 2>&1
 )
@@ -2319,24 +2319,104 @@ $result = Invoke-ChaimirProcess -FilePath $env:PROCESS_PYTHON -Arguments @('-c',
 
 check_native_process_budget()
 
+def check_local_acceptance_preflight(copy, fixture_lock, formal):
+    deploy = copy / 'deploy'
+    sentinel = deploy / 'stop-before-runtime.ps1'
+    sentinel.write_text("[Console]::Error.WriteLine('fixture-runtime-invoked')\nexit 42\n", encoding='ascii')
+    config = deploy / 'unrelated-kubeconfig'
+    config.write_text('invalid local kubeconfig\n', encoding='ascii')
+    env = {**os.environ, 'KUBECONFIG': str(config)}
+    if os.name != 'nt' and not shutil.which('powershell'):
+        # Host lifecycle recipes use Windows PowerShell; CI runs their sentinel under pwsh.
+        tools = deploy / 'fixture-bin'
+        tools.mkdir()
+        (tools / 'powershell').symlink_to(powershell)
+        env['PATH'] = str(tools) + os.pathsep + env['PATH']
+
+    def run(target):
+        # Either route to the Docker precondition stops in a subprocess fixture.
+        result = subprocess.run(['make', '-j4', 'DOCKER_RUNTIME_SCRIPT=stop-before-runtime.ps1',
+                                 'CILIUM_CLUSTER_SCRIPT=stop-before-runtime.ps1',
+                                 'acceptance-overlay=overlays/staging', target],
+                                cwd=deploy, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert result.returncode != 0, (target, result)
+        return result.stdout
+
+    middle = deploy / 'components/middleware/kustomization.yaml'
+    original_middle = middle.read_text(encoding='utf-8')
+    overlay = deploy / 'overlays/acceptance/kustomization.yaml'
+    original_overlay = overlay.read_text(encoding='utf-8')
+    data = yaml.safe_load(original_middle)
+    digests = dict(line.split() for line in formal.splitlines() if line and not line.startswith('#'))
+    for image in data['images']:
+        logical = image['newName'].split('/', 1)[1]
+        digests.setdefault(logical, 'sha256:' + '1' * 64)
+        image['digest'] = digests[logical]
+    clamav = next(image for image in data['images'] if image['name'] == 'chaimir/infra/clamav')
+
+    def write_lock(items):
+        fixture_lock.write_text(''.join(f'{name} {digest}\n' for name, digest in items.items()), encoding='ascii')
+
+    try:
+        canonical = clamav.pop('digest')
+        middle.write_text(yaml.safe_dump(data), encoding='utf-8')
+        write_lock({name: value for name, value in digests.items() if name != 'infra/clamav'})
+        for target in ('dev-up', 'dev-refresh'):
+            output = run(target)
+            assert b'infra/clamav' in output and b'fixture-runtime-invoked' not in output, (target, output)
+        assert b'fixture-runtime-invoked' in run('dev-start')
+
+        write_lock(digests)
+        clamav['digest'] = 'sha256:' + 'f' * 64
+        middle.write_text(yaml.safe_dump(data), encoding='utf-8')
+        for target in ('dev-up', 'dev-refresh'):
+            output = run(target)
+            assert b'infra/clamav' in output and b'fixture-runtime-invoked' not in output, (target, output)
+
+        clamav['digest'] = canonical
+        middle.write_text(yaml.safe_dump(data), encoding='utf-8')
+        overlay.write_text(original_overlay + '\ninvalid-yaml: [\n', encoding='utf-8')
+        for target in ('dev-up', 'dev-refresh'):
+            output = run(target)
+            assert b'invalid Kustomization' in output and b'verify-overlay-image-lock.ps1' not in output, (target, output)
+            assert b'fixture-runtime-invoked' not in output, (target, output)
+
+        overlay.write_text(original_overlay, encoding='utf-8')
+        for target in ('dev-up', 'dev-refresh'):
+            output = run(target)
+            verified = output.find(b'Overlay image lock verified:')
+            runtime = output.find(b'fixture-runtime-invoked')
+            assert 0 <= verified < runtime, (target, output)
+    finally:
+        middle.write_text(original_middle, encoding='utf-8')
+        overlay.write_text(original_overlay, encoding='utf-8')
+        fixture_lock.write_text(formal, encoding='utf-8')
+    print('PASS local acceptance checks the actual overlay before starting or restoring Docker')
+
+
 def check_overlay_image_lock(copy):
     overlay = copy / 'deploy/overlays/staging'
-    verifier = root / 'deploy/scripts/verify-overlay-image-lock.ps1'
+    verifier = copy / 'deploy/scripts/verify-overlay-image-lock.ps1'
     for path in [Path('images/lib/ImageMetadata.psm1'), Path('images/image-digests.lock'),
                  *(path.relative_to(root) for path in (root / 'images').glob('*/*/manifest.yaml'))]:
         (copy / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / path, copy / path)
     fixture_lock = copy / 'images/image-digests.lock'
     formal = fixture_lock.read_text(encoding='utf-8')
+    check_local_acceptance_preflight(copy, fixture_lock, formal)
 
     def verify(path, *, projection=False, edit=None):
-        command = [powershell, '-NoProfile', '-File', str(verifier), '-RepoRoot', str(copy), '-OverlayPath', str(path)]
+        if edit is None:
+            command = [os.environ['METADATA_TEST_BASH'], 'scripts/check-rendered-overlay-images.sh', path.relative_to(copy / 'deploy').as_posix()]
+            if projection:
+                command.append('--check-projection')
+            return subprocess.run(command, cwd=copy / 'deploy', capture_output=True)
+        command = [powershell, '-NoProfile', '-File', str(verifier), '-OverlayPath', str(path)]
         if projection:
             command.append('-CheckProjection')
         rendered = subprocess.check_output(['kubectl', 'kustomize', str(path)])
         resources = [obj for obj in yaml.safe_load_all(rendered) if obj]
-        if edit is not None:
-            edit(resources)
+        edit(resources)
         return subprocess.run(command, input=''.join(json.dumps(obj) + '\n' for obj in resources).encode(), capture_output=True)
 
     for name in ('acceptance', 'staging', 'prod-saas', 'prod-school'):
