@@ -206,6 +206,15 @@ function Get-ChaimirImageCatalog {
     return $catalog
 }
 
+function Get-ChaimirImagePromotionPaths {
+    [ordered]@{
+        DigestLock = 'images/image-digests.lock'
+        Kustomizations = @('deploy/base/kustomization.yaml', 'deploy/components/middleware/kustomization.yaml')
+        BackendExample = 'backend/.env.example'
+        DeployEnv = 'deploy/config/chaimir.env'
+    }
+}
+
 function Invoke-ChaimirImageMetadataWrite {
     param([string]$RepoRoot, [scriptblock]$Operation)
     $ErrorActionPreference = 'Stop'
@@ -809,4 +818,4 @@ function Write-ChaimirDigestLock {
 }
 
 Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Invoke-ChaimirImageMetadataWrite, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Read-ChaimirDeploymentToolLock, Read-ChaimirComposeToolLocks, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirCIPublishTarget, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Write-ChaimirDigestLock
-Export-ModuleMember -Function Get-ChaimirImageInputChanges
+Export-ModuleMember -Function Get-ChaimirImageInputChanges, Get-ChaimirImagePromotionPaths

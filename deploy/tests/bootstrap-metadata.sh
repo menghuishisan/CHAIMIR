@@ -1837,8 +1837,40 @@ def check_hosted_promotion_source():
             lock.write_bytes(lock_entries(source_entries | (overrides or {})).encode('ascii'))
 
         workflow = yaml.safe_load((root / '.github/workflows/image-metadata-promotion.yml').read_text(encoding='utf-8'))
-        sync_step = next(step for step in workflow['jobs']['promote']['steps']
-                         if './images/sync-image-metadata.ps1' in step.get('run', ''))
+        steps = workflow['jobs']['promote']['steps']
+        paths_step, branch_step, publish_step = (next(step for step in steps if step.get('id') == step_id)
+                                                for step_id in ('promotion-paths', 'branch', 'publish'))
+        checkout = next(step for step in steps if step.get('uses', '').startswith('actions/checkout@'))
+        assert checkout['with']['ref'] == 'main' and steps.index(checkout) < steps.index(paths_step) < steps.index(branch_step)
+        for step in (branch_step, publish_step):
+            assert step['env']['METADATA_PATHS'] == '${{ steps.promotion-paths.outputs.paths }}', step
+        output = repo / 'github-output'
+        result = subprocess.run([powershell, '-NoProfile', '-Command', paths_step['run']], cwd=repo,
+                                capture_output=True, env=os.environ | {'GITHUB_OUTPUT': str(output)})
+        assert result.returncode == 0, result
+        header, *paths, end = output.read_text(encoding='utf-8').splitlines()
+        assert header == 'paths<<PROMOTION_PATHS' and end == 'PROMOTION_PATHS', output.read_bytes()
+        assert sorted(paths) == sorted(path.relative_to(repo).as_posix() for path in documents[:-1]), paths
+
+        publish_script = put('publish.sh', publish_step['run'])
+        def publish():
+            return subprocess.run([os.environ['METADATA_TEST_BASH'], '--noprofile', '--norc', publish_script.as_posix()],
+                                  cwd=repo, capture_output=True, env=os.environ | {'METADATA_PATHS': '\n'.join(paths),
+                                      'PREVIOUS_TIP': source, 'TARGET_COMMIT': source, 'GITHUB_OUTPUT': output.as_posix()})
+
+        unchanged = publish()
+        assert unchanged.returncode == 0 and git('rev-parse', 'HEAD') == source, unchanged
+        outside = put('backend/source.txt', 'outside promotion paths\n')
+        rejected = publish()
+        assert rejected.returncode != 0 and git('rev-parse', 'HEAD') == source, rejected
+        git('add', outside.relative_to(repo).as_posix())
+        rejected = publish()
+        assert rejected.returncode != 0 and git('rev-parse', 'HEAD') == source, rejected
+        put('backend/source.txt', 'release source\n')
+        git('add', outside.relative_to(repo).as_posix())
+        print('PASS hosted promotion shares the trusted path output and rejects unrelated tracked changes')
+
+        sync_step = next(step for step in steps if './images/sync-image-metadata.ps1' in step.get('run', ''))
         command = "$ErrorActionPreference = 'Stop'\n" + sync_step['run']
 
         def commit_lock(message):
@@ -1868,6 +1900,11 @@ def check_hosted_promotion_source():
         promote()
         # Replaying an already promoted candidate is allowed.
         promote()
+        local_env = put('backend/.env', 'local workspace file, not a hosted promotion input\n')
+        local_contents = local_env.read_bytes()
+        promote()
+        assert local_env.read_bytes() == local_contents
+        local_env.unlink()
         put('backend/ignored/local.txt', 'not in context\n')
         put('backend/unrelated.txt', 'not copied\n')
         promote()
@@ -2162,7 +2199,7 @@ def check_wave_handoff():
     assert sync['env']['TARGET_COMMIT'] == '${{ steps.branch.outputs.target_commit }}'
     assert sync['env']['PENDING_COMMIT'] == '${{ steps.branch.outputs.pending_commit }}'
     branch = next(step for step in promotion_steps if step.get('id') == 'branch')
-    assert 'target_commit=$(git rev-parse origin/main)' in branch['run']
+    assert 'target_commit=$(git rev-parse HEAD)' in branch['run']
     assert 'git merge-base --is-ancestor "$GITHUB_SHA" "$target_commit"' in branch['run']
     assert 'git rebase "$target_commit"' in branch['run']
     assert 'echo "pending_commit=$previous_tip"' in branch['run']

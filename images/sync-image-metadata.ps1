@@ -23,7 +23,8 @@ $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).ProviderPath
 $metadataModule = Join-Path $PSScriptRoot "lib\ImageMetadata.psm1"
 Import-Module $metadataModule -Force
 
-$lockPath = Join-Path $RepoRoot "images\image-digests.lock"
+$promotionPaths = Get-ChaimirImagePromotionPaths
+$lockPath = Join-Path $RepoRoot $promotionPaths.DigestLock
 
 function Read-PromotionGitValue {
     param([string[]]$Arguments)
@@ -45,7 +46,7 @@ function Assert-PromotionBuildFile {
 
 function Read-PromotionLock {
     param([string]$Commit)
-    $revision = "${Commit}:images/image-digests.lock"
+    $revision = "${Commit}:$($promotionPaths.DigestLock)"
     Read-ChaimirDigestLock -Path $revision -Lines ((Read-PromotionGitValue -Arguments @('show', $revision)) -split '\r?\n')
 }
 
@@ -275,7 +276,7 @@ function Update-ImageAttestations {
 }
 
 Invoke-ChaimirImageMetadataWrite -RepoRoot $RepoRoot -Operation {
-    $deployEnv = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\config\chaimir.env")
+    $deployEnv = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot $promotionPaths.DeployEnv)
     $deployProof = Read-ChaimirAttestationEnv -Document $deployEnv
     $fragments = Read-ChaimirDigestFragments -Directory $FragmentsPath -Registry $deployProof.Registry
     $catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
@@ -310,13 +311,14 @@ Invoke-ChaimirImageMetadataWrite -RepoRoot $RepoRoot -Operation {
     }
 
     $kustomizations = @(
-        (Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\base\kustomization.yaml"))
-        (Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "deploy\components\middleware\kustomization.yaml"))
+        foreach ($path in $promotionPaths.Kustomizations) {
+            Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot $path)
+        }
     )
-    $backendExample = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot "backend\.env.example")
-    $backendEnvPath = Join-Path $RepoRoot "backend\.env"
+    $backendExample = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot $promotionPaths.BackendExample)
+    $backendEnvPath = Join-Path $RepoRoot 'backend/.env'
     $documents = $kustomizations + @($backendExample, $deployEnv)
-    if (Test-Path -LiteralPath $backendEnvPath) {
+    if (-not $SourceCommit -and (Test-Path -LiteralPath $backendEnvPath)) {
         $backendEnv = Read-ChaimirProjectionDocument -Path $backendEnvPath
         $backendProof = Read-ChaimirAttestationEnv -Document $backendEnv -ExpectedRegistry $deployProof.Registry
         $documents += $backendEnv
