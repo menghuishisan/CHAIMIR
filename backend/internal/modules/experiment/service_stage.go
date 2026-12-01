@@ -119,7 +119,7 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 		if !stageUnlocked(stage, current) || !reflect.DeepEqual(sims, currentSims) {
 			return apperr.ErrExperimentInstanceStateInvalid
 		}
-		if err := s.reconcileCreatedResourceAuthorizations(ctx, tx, latest, sandboxes, simRefs); err != nil {
+		if err := s.syncResourceAuthorizations(ctx, tx, latest, sandboxes, simRefs); err != nil {
 			return err
 		}
 		latest.SandboxRefs = append(latest.SandboxRefs, sandboxes...)
@@ -148,8 +148,8 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 	return s.instanceWithCurrentJudgements(ctx, inst, exp, checkpoints)
 }
 
-// reconcileCreatedResourceAuthorizations 要求调用方已持有小组和实例锁，按当前成员同步授权。
-func (s *Service) reconcileCreatedResourceAuthorizations(ctx context.Context, tx TxStore, inst ExperimentInstance, sandboxes []SandboxRef, sims []SimSessionRef) error {
+// syncResourceAuthorizations 要求调用方已持有小组锁，在同一事务按当前成员替换目标资源授权。
+func (s *Service) syncResourceAuthorizations(ctx context.Context, tx TxStore, inst ExperimentInstance, sandboxes []SandboxRef, sims []SimSessionRef) error {
 	if inst.GroupID <= 0 {
 		return nil
 	}

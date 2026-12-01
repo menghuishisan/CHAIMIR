@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -868,6 +869,109 @@ func TestResumeRetainsUnrecycledPartialResources(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRemoveGroupMemberSynchronizesResourcesAtomically(t *testing.T) {
+	for _, failed := range []string{"", "sandbox:81", "sandbox:82", "sim:91", "sim:92"} {
+		t.Run("failure="+failed, func(t *testing.T) {
+			store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+			store.exp.AuthorID = 7
+			store.inst.GroupID, store.inst.OwnerAccountID = 11, 8
+			store.members = []GroupMember{{StudentID: 8}, {StudentID: 9}}
+			store.inst.SandboxRefs = []SandboxRef{{SandboxID: 81}, {SandboxID: 82}}
+			store.inst.SimSessionRefs = []SimSessionRef{{SessionID: 91}, {SessionID: 92}}
+			probe := &resourceAuthorizationProbe{t: t, store: store, failed: failed, failure: errors.New("authorization unavailable")}
+			service.store = &memberRemovalStore{checkpointLifecycleStore: store}
+			service.roles = reportGradeIdentity{}
+			service.sandbox = &resourceAuthorizationSandbox{probe: probe}
+			service.sim = &resourceAuthorizationSim{probe: probe}
+			_, err := service.RemoveGroupMember(ctx, 11, 9)
+			want := []string{"sandbox:81", "sandbox:82", "sim:91", "sim:92"}
+			wantMembers := []int64{8}
+			if failed != "" {
+				want = want[:slices.Index(want, failed)+1]
+				wantMembers = append(wantMembers, 9)
+				if !errors.Is(err, probe.failure) {
+					t.Fatalf("lost authorization failure: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if got := groupMemberAccountIDs(store.members); !slices.Equal(got, wantMembers) || !slices.Equal(probe.calls, want) {
+				t.Fatalf("unexpected authorization writes or member state: got %v/%v, want %v/%v", probe.calls, got, want, wantMembers)
+			}
+		})
+	}
+}
+
+type memberRemovalStore struct{ *checkpointLifecycleStore }
+
+func (s *memberRemovalStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	before := slices.Clone(s.members)
+	return s.checkpointLifecycleStore.TenantTx(ctx, tenantID, func(ctx context.Context, _ TxStore) error {
+		err := fn(ctx, s)
+		if err != nil {
+			s.members = before
+		}
+		return err
+	})
+}
+
+func (s *memberRemovalStore) GetGroupForUpdate(ctx context.Context, tenantID, groupID int64) (ExperimentGroup, error) {
+	s.locked = true
+	return s.GetGroup(ctx, tenantID, groupID)
+}
+
+func (s *memberRemovalStore) GetGroup(_ context.Context, tenantID, groupID int64) (ExperimentGroup, error) {
+	return ExperimentGroup{ID: groupID, TenantID: tenantID, ExperimentID: s.exp.ID, Members: slices.Clone(s.members)}, nil
+}
+
+func (s *memberRemovalStore) GetActiveGroupInstance(context.Context, int64, int64, int64) (ExperimentInstance, error) {
+	return s.inst, nil
+}
+
+func (s *memberRemovalStore) DeleteGroupMember(_ context.Context, _, _, studentID int64) error {
+	s.members = slices.DeleteFunc(s.members, func(member GroupMember) bool { return member.StudentID == studentID })
+	return nil
+}
+
+type resourceAuthorizationProbe struct {
+	t       *testing.T
+	store   *checkpointLifecycleStore
+	failed  string
+	failure error
+	calls   []string
+}
+
+func (p *resourceAuthorizationProbe) update(kind string, tenantID, resourceID int64, sourceRef string, accounts []int64) error {
+	p.t.Helper()
+	if !p.store.inTx || !p.store.locked || tenantID != p.store.inst.TenantID || sourceRef != p.store.inst.SourceRef || !slices.Equal(accounts, []int64{8}) {
+		p.t.Fatalf("authorization escaped transaction or current ownership: tenant=%d source=%s accounts=%v", tenantID, sourceRef, accounts)
+	}
+	call := fmt.Sprintf("%s:%d", kind, resourceID)
+	p.calls = append(p.calls, call)
+	if call == p.failed {
+		return p.failure
+	}
+	return nil
+}
+
+type resourceAuthorizationSandbox struct {
+	contracts.SandboxService
+	probe *resourceAuthorizationProbe
+}
+
+func (s *resourceAuthorizationSandbox) UpdateSandboxAuthorizedAccounts(_ context.Context, req contracts.SandboxAuthorizedAccountsRequest) error {
+	return s.probe.update("sandbox", req.TenantID, req.SandboxID, req.SourceRef, req.AuthorizedAccountIDs)
+}
+
+type resourceAuthorizationSim struct {
+	contracts.SimService
+	probe *resourceAuthorizationProbe
+}
+
+func (s *resourceAuthorizationSim) UpdateSessionAuthorizedAccounts(_ context.Context, req contracts.SimAuthorizedAccountsRequest) error {
+	return s.probe.update("sim", req.TenantID, req.SessionID, req.SourceRef, req.AuthorizedAccountIDs)
 }
 
 func TestResumeRechecksSharedInstanceAuthorization(t *testing.T) {

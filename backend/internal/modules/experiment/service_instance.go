@@ -115,7 +115,7 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		if current.ScopeRef != inst.ScopeRef || current.Status != InstanceStatusCreating {
 			return apperr.ErrExperimentInstanceStateInvalid
 		}
-		if err := s.reconcileCreatedResourceAuthorizations(ctx, tx, current, sandboxes, sims); err != nil {
+		if err := s.syncResourceAuthorizations(ctx, tx, current, sandboxes, sims); err != nil {
 			return err
 		}
 		bound, err = tx.UpdateInstanceResources(ctx, id.TenantID, inst.ID, inst.ScopeRef, sandboxes, sims, targetStatus)
@@ -623,7 +623,7 @@ func (s *Service) saveInstanceControl(ctx context.Context, previous, pending Exp
 			return err
 		}
 		if pending.ScopeRef != previous.ScopeRef {
-			if err := s.reconcileCreatedResourceAuthorizations(ctx, tx, current, pending.SandboxRefs, pending.SimSessionRefs); err != nil {
+			if err := s.syncResourceAuthorizations(ctx, tx, current, pending.SandboxRefs, pending.SimSessionRefs); err != nil {
 				return err
 			}
 			updated, err = tx.UpdateInstanceResources(ctx, id.TenantID, current.ID, pending.ScopeRef, pending.SandboxRefs, pending.SimSessionRefs, next)

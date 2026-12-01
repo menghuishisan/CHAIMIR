@@ -89,13 +89,14 @@
 | M2 运行时接入自检 | 旧代码上的回归确认缺注册、缺查询目标或缺部署样例均先申请资源。现有跟踪用例覆盖提前拒绝、正常原生动作顺序、部分创建后回收、未通过结果的 HTTP 信封及写回／审计／发布故障边界。定向 race 和 vet、串行全量 Go 构建及后端测试（显式跳过同五个嵌入 NATS 用例）、受影响文件 lint、Web 类型检查及 293 个测试、生产构建、11 项工程审计和差异检查通过 | 真实 Kubernetes、PostgreSQL 写回竞争、JetStream 交付、长请求经过真实入口和浏览器操作未实测 |
 | 周期任务装配 | 旧实现 overlay 复现早期任务已执行而后续声明仍失败；新实现 overlay race 五轮及本机既有生命周期夹具 race 三轮通过。独立时序复审核对 21 项声明、订阅先后、取消及依赖关闭，未发现本批阻断问题；规范复审指出同文件过宽放行，已替换为 AST 门禁。门禁 11 个样例通过，接受正式入口、注释和 Unicode 别名，拒绝错位或重复启动、缺错误短路、替换任务集合、额外函数引用及点导入。全量后端测试（显式跳过同五个嵌入 NATS 用例）、全量 vet/build、12 项审计及差异检查通过 | overlay、门禁探针和忽略夹具不是 CI 行为覆盖；CI 执行启动权静态门禁。真实 Outbox/数据库竞争、JetStream 交付、进程信号与 HTTP 监听失败未实测 |
 | 运维错误与脱敏 | 跟踪用例先复现凭据重叠和 NUL 问题，修正后 HTTP 自检与 M7 发件箱定向 race 通过。独立复审核对连接串定界、持久化可见性与列界，已复核修复，无剩余阻断。受跟踪源码副本的 `go test -p 1 ./... -count=1` 显式跳过 `TestEventBusClosesSubscriptionsTogether`、`TestEventShutdownWaitsForHandlers`、`TestFanoutDeliversToEveryOnlineSubscriber`、`TestRealtimePushReachesEveryReplica`、`TestSessionChangesCloseStreamsAcrossReplicasUsingCurrentState` 后通过；本地全量 vet/build、12 项工程审计、旧符号搜索及差异检查通过 | 本机暂停夹具只作辅助，不算 CI 覆盖；实际 PostgreSQL JSONB/Outbox 写入、JetStream 死信与跨副本、正式进程日志及浏览器未运行 |
+| M7 共享资源授权 | 成员新增、改角色和移除，以及首次、阶段和恢复资源绑定，共用小组锁内的 M2/M4 授权替换；删除重复分发和旧两阶段文档。保留数据库的事务所有权与提交后撤权，不引入独立授权流水。旧源码用替身复现首错后仍写入后续资源，跟踪回归从移除成员入口覆盖当前账号集合、两引擎写入次序和失败后成员回滚。独立复审未发现锁序、事务归属或消费者阻断。M7/M2/M4 测试（跳过仿真跨副本 NATS 用例）、M7 定向 race、三模块 vet、全量 Go 构建、12 项审计及差异检查通过 | PostgreSQL 原子提交、提交后跨副本撤权及真实业务未运行 |
 | Web 测试与构建 | `50f71a95` 本地 lint、类型、测试及无缓存生产构建通过。`0291d872` 为 JavaScript 生产预算提供正式门禁，构建已进入 PR、main 与合并队列共用的 `source-contracts` | 当前运行环境的实际加载性能、完整浏览器业务及远端队列规则 |
 | 隔离空库 | `8380fd36` 有 PostgreSQL/TLS 和 RustFS 的学校、SaaS 空库及验收种子重跑证据；角色边界、M7 绑定和 M8 历史读取有各自的后续隔离证据。现行 `deploy/tests/database-bootstrap.py` 由 `source-contracts` 调用 | 当前候选端到端空库重跑。`fe7bca8b` 的 M10 生产查询门禁只完成离线验证，未在 PostgreSQL 实跑 |
 | 镜像、真实组合及浏览器 | 当前源码治理阶段 `NOT_RUN`；客户端渲染和历史受控浏览器替身按各自范围记录，不算正式验收 | 隔离项目镜像构建及启动、真实 Job/Pod、组合、镜像签名与扫描、正式浏览器业务 |
 
 ## 当前任务池与恢复条件
 
-1. **源码边界盘点。** M2 初始化预检、自检、周期任务装配与运维错误链源码批次已闭合。继续沿业务聚合依赖、授权写入、重试与补偿核对状态权威、拒绝顺序与失败出口。事件订阅仍按总线契约立即接收已积压消息；周期任务启动屏障不能证明整个启动过程没有副作用。HTTP 绑定失败仍走现有取消及等待收尾路径；全库未闭合。
+1. **源码边界盘点。** M2 初始化预检、自检、周期任务装配、运维错误链和 M7 共享授权分发源码批次已闭合。下一候选是 M7 首次绑定、阶段绑定和恢复重建在提交结果不明时的资源补偿；继续沿业务聚合、重试与补偿核对状态权威和失败出口。事件订阅仍按总线契约立即接收已积压消息；周期任务启动屏障不能证明整个启动过程没有副作用。HTTP 绑定失败仍走现有取消及等待收尾路径；全库未闭合。
 2. **正式镜像缺项。** `acceptance`、`prod-school` 缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs`；`service/cron` 的正式重建依赖 PostgreSQL 摘要。Cilium 缺 `infra/cilium`、`infra/cilium-operator`、`infra/cilium-envoy`；Ingress 缺 `infra/ingress-nginx`、`infra/kube-webhook-certgen`；独立快照安装缺 `infra/snapshot-controller`。恢复条件是按正式构建/固定上游、扫描、验签和晋升流程获得对应锁项；不沿用旧产物或放宽预检。仅恢复已部署环境的 `dev-start` 不消费待发布锁。
 3. **数据库与异步行为。** 在隔离空库重跑当前候选，执行 M10 生产查询门禁；另验迁移锁竞争及取消释放、角色权限、课程和实验判题乱序与并发，以及实际 NATS、租约、对象补偿、备份与恢复。源代码直调、SQL 证据和真实进程组合分别记账。
 4. **镜像与真实发布。** 源码治理闭合后，使用项目隔离环境，验证实际 BuildKit 层复用、Docker 镜像启动、本次 Job/Pod、Harbor/Kind/Cilium 引导与恢复、集群准入与拉取、证书和密钥轮换、真实服务组合。托管 Actions 工件交接、合并树规则和必要检查另取实际证据；不操作已有环境。

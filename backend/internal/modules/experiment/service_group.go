@@ -4,7 +4,6 @@ package experiment
 import (
 	"chaimir/internal/platform/tenant"
 	"context"
-	"errors"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -98,13 +97,8 @@ func (s *Service) UpsertGroupMember(ctx context.Context, groupID int64, req Upse
 		if err != nil {
 			return err
 		}
-		members, err = tx.ListGroupMembers(ctx, id.TenantID, groupID)
-		if err != nil {
-			return err
-		}
-		memberIDs := groupMemberAccountIDs(members)
 		if instanceErr == nil {
-			if err := s.syncActiveInstanceAuthorizations(ctx, activeInstance, memberIDs); err != nil {
+			if err := s.syncResourceAuthorizations(ctx, tx, activeInstance, activeInstance.SandboxRefs, activeInstance.SimSessionRefs); err != nil {
 				return err
 			}
 		}
@@ -172,11 +166,7 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 			return err
 		}
 		if instanceErr == nil {
-			members, err := tx.ListGroupMembers(ctx, id.TenantID, groupID)
-			if err != nil {
-				return err
-			}
-			if err := s.syncActiveInstanceAuthorizations(ctx, activeInstance, groupMemberAccountIDs(members)); err != nil {
+			if err := s.syncResourceAuthorizations(ctx, tx, activeInstance, activeInstance.SandboxRefs, activeInstance.SimSessionRefs); err != nil {
 				return err
 			}
 		}
@@ -189,30 +179,6 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 		return GroupDTO{}, err
 	}
 	return groupDTOFromModel(group, profiles), nil
-}
-
-// syncActiveInstanceAuthorizations 在当前租户事务内更新全部引擎授权，失败由持有者整体回滚。
-func (s *Service) syncActiveInstanceAuthorizations(ctx context.Context, inst ExperimentInstance, accountIDs []int64) error {
-	var syncErrs []error
-	for _, ref := range inst.SandboxRefs {
-		if s.sandbox == nil {
-			syncErrs = append(syncErrs, apperr.ErrExperimentSandboxUnavailable)
-			continue
-		}
-		if err := s.sandbox.UpdateSandboxAuthorizedAccounts(ctx, contracts.SandboxAuthorizedAccountsRequest{TenantID: inst.TenantID, SandboxID: ref.SandboxID.Int64(), SourceRef: inst.SourceRef, AuthorizedAccountIDs: accountIDs}); err != nil {
-			syncErrs = append(syncErrs, apperr.ErrExperimentSandboxUnavailable.WithCause(err))
-		}
-	}
-	for _, ref := range inst.SimSessionRefs {
-		if s.sim == nil {
-			syncErrs = append(syncErrs, apperr.ErrExperimentSimUnavailable)
-			continue
-		}
-		if err := s.sim.UpdateSessionAuthorizedAccounts(ctx, contracts.SimAuthorizedAccountsRequest{TenantID: inst.TenantID, SessionID: ref.SessionID.Int64(), SourceRef: inst.SourceRef, AuthorizedAccountIDs: accountIDs}); err != nil {
-			syncErrs = append(syncErrs, apperr.ErrExperimentSimUnavailable.WithCause(err))
-		}
-	}
-	return errors.Join(syncErrs...)
 }
 
 // ListGroups 按实验列出全部协作小组,供教师编组视角使用。
