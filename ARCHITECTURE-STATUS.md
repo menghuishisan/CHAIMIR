@@ -460,6 +460,7 @@
 7. 前端构建门禁：首屏、普通分块、编辑器懒加载及独立 Worker 产物预算在生产构建内检查。已纳入 PR、main 和合并队列的必需源码门禁；本地无缓存构建通过，托管 CI 尚待验证。真实浏览器加载及编辑能力归任务 4、6。
 9. 后台租约：共享首次确认与六处消费者已收敛，迟到确认不得启动工作；五组跟踪测试和纯跟踪源码副本全库测试通过。真实 Worker、数据库锁等待和外部副作用恢复仍归组合验收。
 8. 密钥同步：源轮换按本次输入完整核对，正式发布按本次映射协调与目标 metadata 核对，两类职责各有唯一入口，无集群回归通过；在线后端逐键投影已通过四套渲染，实际 ESO、集群轮换、Pod 注入与运行中消费者恢复仍归组合验收。
+   部署 Makefile 的 Harbor 拉取凭据仍在首次引导、同步和 Ingress 安装中独立生成；继续核对阶段所需的命名空间与预拉取标签，归并相同的生成和应用行为，保留各阶段前置条件。
 
 ## 允许平台身份的账号上下文读取收口
 
@@ -1242,3 +1243,10 @@
 - 删除循环内的未检查查询；由该目标先取得成功的列表，再逐项等待，最后才检查 HTTPS。复核了入口依赖、命名空间、原有等待顺序及 `900s` 时限；未另跑独立代理复审。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh`、Bash 语法、11 项工程审计及 Git 差异检查。已接入 CI 的离线回归核对失败查询（含部分输出）不触发滚动等待、任一滚动失败不检查 HTTPS，以及成功空列表、多项等待与 HTTPS 的顺序。
 - NOT_RUN：真实集群恢复、DaemonSet 滚动、HTTPS、Docker 和浏览器。另行尝试的完整 `deploy/tests/release.sh` 未取得通过结果，不计入本批证据。
+
+## Ingress 命名空间与安装前置
+
+- 基线 `d628ed11`：命名空间打标命令失败，真实 `ingress-up` 配方仍继续提交拉取凭据、调用 Helm 并报告成功。仅加退出检查仍会保留命名空间的重复定义及先创建再打标的窗口。
+- 两份 Cilium 清单内的 Ingress Namespace、Make 的创建和打标命令、Helm 的自动创建一同退役。`ingress-up` 和 Cilium 首次引导改为共用 `deploy/charts/ingress-nginx/namespace.yaml`；Cilium 在首次应用可信策略之前应用 Namespace。Ingress 安装只有在 Namespace、凭据渲染和凭据应用依次成功后才调用 Helm。复核了两个真实入口、两种网络策略和原有 Pod Security 标签；未另跑独立代理复审。
+- PASS：最终版本的完整 `deploy/tests/bootstrap-metadata.sh`、PowerShell AST 与策略顺序、Bash 语法、11 项工程审计和 Git 差异检查。门禁验证三类前置失败不调用 Helm、失败输出不进入 Secret 应用、现行策略不重复声明 Namespace，以及成功时的调用顺序。
+- NOT_RUN：真实 Cilium、Namespace 准入、拉取凭据、Ingress Helm 安装、Docker、托管 CI 和浏览器。未使用真实拉取凭据、未修改环境或镜像锁。

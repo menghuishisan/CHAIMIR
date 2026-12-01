@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/snapshot.yaml" "$tmp/kubeconfig" "$tmp/recovery-trace"; rmdir -- "$tmp/bin" "$tmp"' EXIT
+trap 'rm -f -- "$tmp/lock" "$tmp/render" "$tmp/bin/kubectl" "$tmp/snapshot.yaml" "$tmp/kubeconfig" "$tmp/recovery-trace" "$tmp/ingress-trace" "$tmp/ingress.env" "$tmp/config.json"; rmdir -- "$tmp/bin" "$tmp"' EXIT
 mkdir "$tmp/bin"
 # Make may launch native Windows PowerShell: use a path it can open as well.
 lock="$tmp/lock"
@@ -25,7 +25,8 @@ done
 grep -Fq "INGRESS_NGINX_DIGEST=$digest" "$tmp/render"
 grep -Fq "INGRESS_WEBHOOK_CERTGEN_DIGEST=$digest" "$tmp/render"
 grep -Eq 'helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx --version [0-9]+\.[0-9]+\.[0-9]+' "$tmp/render"
-grep -Fq -- '--namespace ingress-nginx --create-namespace' "$tmp/render"
+grep -Fq -- '--namespace ingress-nginx' "$tmp/render"
+if grep -Fq -- '--namespace ingress-nginx --create-namespace' "$tmp/render"; then exit 1; fi
 grep -Fq -- '-f /workspace/deploy/charts/ingress-nginx/values.yaml' "$tmp/render"
 grep -Eq 'external-secrets/external-secrets --version "[0-9]+\.[0-9]+\.[0-9]+[^"]*"' "$tmp/render"
 printf 'base/chain-tools sha256:%064d\n' 2 >> "$tmp/lock"
@@ -43,6 +44,25 @@ export SNAPSHOT_REAL_KUBECTL CSI_RENDERED
 cat > "$tmp/bin/kubectl" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n ${INGRESS_TRACE:-} ]]; then
+  case "$*" in
+    'apply -f charts/ingress-nginx/namespace.yaml')
+      printf 'namespace\n' >> "$INGRESS_TRACE"
+      if [[ $INGRESS_CASE == namespace-error ]]; then exit 44; fi ;;
+    '-n ingress-nginx create secret generic chaimir-harbor-pull '*)
+      printf 'render-secret\n' >> "$INGRESS_TRACE"
+      printf 'fixture secret\n'
+      if [[ $INGRESS_CASE == secret-render-error ]]; then exit 45; fi ;;
+    'apply -f -')
+      [[ $(cat) == 'fixture secret' ]]
+      printf 'apply-secret\n' >> "$INGRESS_TRACE"
+      if [[ $INGRESS_CASE == secret-apply-error ]]; then exit 46; fi ;;
+    '-n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s') printf 'rollout\n' >> "$INGRESS_TRACE" ;;
+    '-n ingress-nginx get deployment,service,ingressclass') printf 'get\n' >> "$INGRESS_TRACE" ;;
+    *) printf 'Unexpected ingress kubectl call: %s\n' "$*" >&2; exit 1 ;;
+  esac
+  exit 0
+fi
 if [[ -n ${RECOVERY_TRACE:-} ]]; then
   case "$*" in
     '-n chaimir-prepull get daemonset -o name')
@@ -147,6 +167,30 @@ run_recovery empty || { cat "$tmp/render" >&2; exit 1; }
 run_recovery multiple || { cat "$tmp/render" >&2; exit 1; }
 [[ $(paste -sd ' ' "$tmp/recovery-trace") == 'discover daemonset.apps/first daemonset.apps/second https' ]]
 echo 'PASS recovery requires successful DaemonSet discovery and rollout before HTTPS'
+printf 'SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=%s\n' "$tmp" > "$tmp/ingress.env"
+printf '{}\n' > "$tmp/config.json"
+run_ingress() (
+  unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
+  export INGRESS_CASE="$1" INGRESS_TRACE="$tmp/ingress-trace" KUBECONFIG="$isolated_kubeconfig"
+  export PATH="$tmp/bin:$PATH"
+  : > "$INGRESS_TRACE"
+  fake_helm() { printf 'helm\n' >> "$INGRESS_TRACE"; }
+  export -f fake_helm
+  make '.SHELLFLAGS=--noprofile -c' "IMAGE_DIGEST_LOCK=$lock" \
+    "SUPPLY_CHAIN_CONFIG=$tmp/ingress.env" SUPPLY_CHAIN_COMPOSE=fake_helm ingress-up > "$tmp/render" 2>&1
+)
+if run_ingress namespace-error; then echo 'failed Ingress namespace preparation accepted' >&2; exit 1; fi
+grep -Fq 'Error 44' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+[[ $(cat "$tmp/ingress-trace") == namespace ]]
+if run_ingress secret-render-error; then echo 'failed Ingress secret render accepted' >&2; exit 1; fi
+grep -Fq 'Error 45' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/ingress-trace") == 'namespace render-secret' ]]
+if run_ingress secret-apply-error; then echo 'failed Ingress secret apply accepted' >&2; exit 1; fi
+grep -Fq 'Error 46' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/ingress-trace") == 'namespace render-secret apply-secret' ]]
+run_ingress success || { cat "$tmp/render" >&2; exit 1; }
+[[ $(paste -sd ' ' "$tmp/ingress-trace") == 'namespace render-secret apply-secret helm rollout get' ]]
+echo 'PASS Ingress prepares its managed namespace and pull secret before Helm'
 # Parse actual rendered objects; Python/PyYAML is shared with release checks.
 export METADATA_TEST_BASH="$BASH"
 if command -v cygpath >/dev/null; then METADATA_TEST_BASH=$(cygpath -am "$BASH"); fi
@@ -165,6 +209,22 @@ import yaml
 root = Path.cwd().parent
 powershell = shutil.which('pwsh') or shutil.which('powershell')
 assert powershell, 'PowerShell is required for image metadata tests'
+
+ingress_ns = yaml.safe_load((root / 'deploy/charts/ingress-nginx/namespace.yaml').read_bytes())
+assert ingress_ns['apiVersion'] == 'v1' and ingress_ns['kind'] == 'Namespace'
+assert ingress_ns['metadata']['name'] == 'ingress-nginx'
+assert ingress_ns['metadata']['labels'] == {
+    'app.kubernetes.io/name': 'ingress-nginx',
+    'app.kubernetes.io/part-of': 'chaimir-trusted-control-plane',
+    **{f'pod-security.kubernetes.io/{mode}': 'restricted' for mode in ('enforce', 'audit', 'warn')},
+}
+ingress_policy = yaml.safe_load((root / 'deploy/components/cilium/ingress-control-plane-network-policy.yaml').read_bytes())
+assert ingress_policy['kind'] == 'CiliumNetworkPolicy'
+assert ingress_policy['metadata']['namespace'] == ingress_ns['metadata']['name']
+trusted = list(yaml.safe_load_all((root / 'deploy/components/cilium/trusted-control-plane-network-policies.yaml').read_bytes()))
+trusted_ingress = [obj['kind'] for obj in trusted if obj and (
+    obj['metadata'].get('namespace') == 'ingress-nginx' or obj['metadata']['name'] == 'ingress-nginx')]
+assert trusted_ingress == ['NetworkPolicy'], 'Trusted control plane must not also declare the Ingress namespace'
 
 services = yaml.safe_load((root / 'deploy/image-supply-chain.compose.yaml').read_bytes())['services']
 helm = services['helm']
@@ -1769,6 +1829,17 @@ $ErrorActionPreference = 'Stop'
 $sourceRoot = Join-Path $Repository 'deploy/scripts'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $sourceRoot 'cilium-cluster.ps1'), [ref]$null, [ref]$null)
+$install = $ast.Find({ param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Install-Cilium'
+}, $false)
+$policyApply = $install.FindAll({ param($node)
+    $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-Native'
+}, $true) | ForEach-Object {
+    if ($_.Extent.Text -match '"apply", "-f", \$(ingressNamespacePath|trustedPolicyPath|ingressPolicyPath)\b') { $Matches[1] }
+}
+if (($policyApply -join ' ') -notmatch '^ingressNamespacePath trustedPolicyPath\b.*\bingressPolicyPath$') {
+    throw 'Cilium must apply the shared Ingress namespace before either of its policies'
+}
 foreach ($name in 'Read-CiliumTlsBinding', 'Invoke-CanonicalTlsTool', 'Sync-CanonicalTlsSecret') {
     $definition = $ast.Find({ param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name

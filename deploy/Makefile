@@ -212,27 +212,24 @@ registry-pull-secret-sync: context-check harbor-projects-ensure ## 同步唯一 
 # ---- ingress-nginx ----
 # The pinned Chart and controller image must stay in the same controller version family.
 .PHONY: ingress-up
-ingress-up: ## 安装 ingress-nginx 并打 namespace 标签(供 NetworkPolicy 识别)
-	@auth_dir="$$(sed -n 's/^SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=//p' "$(SUPPLY_CHAIN_CONFIG)")"; \
+ingress-up: ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
+	@set -euo pipefail; \
+	auth_dir="$$(sed -n 's/^SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR=//p' "$(SUPPLY_CHAIN_CONFIG)")"; \
 	auth_file="$$auth_dir/config.json"; \
 	test -f "$$auth_file" || { echo "缺少 $$auth_file;请先完成 Harbor robot 凭据校验"; exit 1; }; \
-	kubectl create namespace ingress-nginx --dry-run=client -o yaml | kubectl apply -f -; \
-	kubectl label namespace ingress-nginx app.kubernetes.io/name=ingress-nginx \
-		app.kubernetes.io/part-of=chaimir-trusted-control-plane \
-		pod-security.kubernetes.io/enforce=restricted \
-		pod-security.kubernetes.io/audit=restricted \
-		pod-security.kubernetes.io/warn=restricted --overwrite; \
-	kubectl -n ingress-nginx create secret generic chaimir-harbor-pull \
+	kubectl apply -f charts/ingress-nginx/namespace.yaml; \
+	pull_secret=$$(kubectl -n ingress-nginx create secret generic chaimir-harbor-pull \
 		--from-file=.dockerconfigjson="$$auth_file" \
 		--type=kubernetes.io/dockerconfigjson \
-		--dry-run=client -o yaml | kubectl apply -f -
+		--dry-run=client -o yaml); \
+	printf '%s\n' "$$pull_secret" | kubectl apply -f -
 	$(SUPPLY_CHAIN_COMPOSE) run --rm \
 		-e INGRESS_NGINX_DIGEST=$(INGRESS_NGINX_DIGEST) \
 		-e INGRESS_WEBHOOK_CERTGEN_DIGEST=$(INGRESS_WEBHOOK_CERTGEN_DIGEST) --entrypoint sh helm -lc 'set -eu; \
 		helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update; \
 		helm repo update; \
 		helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx --version 4.15.1 \
-			--namespace ingress-nginx --create-namespace \
+			--namespace ingress-nginx \
 			--server-side=false \
 			-f /workspace/deploy/charts/ingress-nginx/values.yaml \
 			--set-string controller.image.tag=v1.15.1 \

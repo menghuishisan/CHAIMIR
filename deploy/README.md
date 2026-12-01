@@ -47,11 +47,7 @@ Chaimir 平台自身的 Kubernetes 资源统一维护在 `base/` + `overlays/` +
 
 `deploy/charts/` 保存第三方 Kubernetes 组件的固定官方 chart 配置、必要补丁和安装说明；该目录不得放 Chaimir 平台自身模板。
 
-ingress-nginx 使用 `charts/ingress-nginx/values.yaml` 保存生产安全基线,由容器化 Helm
-按 `config/chaimir.env` 中固定的官方 chart 版本安装。控制器镜像 digest 只能从
-`images/image-digests.lock` 注入,chart 与控制器保持同一 1.15 版本代;admission 证书工具
-使用 `images/infra/kube-webhook-certgen/manifest.yaml` 固定的上游 digest。部署入口不再
-下载和修改远程静态清单,避免版本、RBAC 与安全上下文漂移。
+ingress-nginx 通过 `make ingress-up` 安装。环境准备、Chart 与镜像绑定见[部署规范](../docs/总-部署架构设计.md#cilium-统一部署与验收基线)；组件配置见 [Namespace](charts/ingress-nginx/namespace.yaml) 和 [Chart values](charts/ingress-nginx/values.yaml)。
 
 `chaimir-migrate` 是正式数据库初始化模板名，不是固定的集群 Job 名。发布输出本次 Job 的实际名字，可用于排查失败。
 

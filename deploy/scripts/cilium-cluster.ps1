@@ -23,6 +23,7 @@ $kindConfigPath = Join-Path $deployRoot "clusters\cilium-kind\kind.yaml"
 $ciliumValuesPath = Join-Path $deployRoot "charts\cilium\values.yaml"
 $trustedPolicyPath = Join-Path $deployRoot "components\cilium\trusted-control-plane-network-policies.yaml"
 $healthPolicyPath = Join-Path $deployRoot "components\cilium\health-network-policy.yaml"
+$ingressNamespacePath = Join-Path $deployRoot "charts\ingress-nginx\namespace.yaml"
 $ingressPolicyPath = Join-Path $deployRoot "components\cilium\ingress-control-plane-network-policy.yaml"
 $edgeManifestPath = Join-Path $deployRoot "clusters\cilium-kind\external-edge-gateway.yaml"
 $digestLockPath = Join-Path $repoRoot "images\image-digests.lock"
@@ -167,7 +168,7 @@ function Get-Kind {
 
 # Assert-RequiredFiles 在改变集群前确认镜像认证、TLS 与固定配置完整。
 function Assert-RequiredFiles {
-    foreach ($path in @($kindConfigPath, $ciliumValuesPath, $trustedPolicyPath, $healthPolicyPath, $ingressPolicyPath, $edgeManifestPath, $digestLockPath, $registryCAPath, $registryKeyPath, $dockerConfigPath, $composePath, $composeEnvPath, $trivyLockPath)) {
+    foreach ($path in @($kindConfigPath, $ciliumValuesPath, $trustedPolicyPath, $healthPolicyPath, $ingressNamespacePath, $ingressPolicyPath, $edgeManifestPath, $digestLockPath, $registryCAPath, $registryKeyPath, $dockerConfigPath, $composePath, $composeEnvPath, $trivyLockPath)) {
         if (-not (Test-Path -LiteralPath $path)) {
             throw "缺少 Cilium 集群前置文件: $path"
         }
@@ -789,6 +790,7 @@ function Install-Cilium {
     $operatorDigest = Get-LockedDigest -LogicalImage "infra/cilium-operator"
     $envoyDigest = Get-LockedDigest -LogicalImage "infra/cilium-envoy"
 
+    Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "apply", "-f", $ingressNamespacePath)
     Invoke-Native -FilePath "kubectl" -Arguments @("--context", $runtimeContext, "apply", "-f", $trustedPolicyPath)
     $oldKubeconfig = [Environment]::GetEnvironmentVariable("SUPPLY_CHAIN_KUBECONFIG_HOST_PATH", "Process")
     [Environment]::SetEnvironmentVariable("SUPPLY_CHAIN_KUBECONFIG_HOST_PATH", $runtimeKubeconfigPath, "Process")
