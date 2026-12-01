@@ -137,7 +137,8 @@ runs:
           -t "${{ inputs.image }}:${{ inputs.tag }}" \
           "${BUILD_CONTEXT:?}"
 
-    - name: Trivy 漏洞扫描(高危/严重阻断)
+    - id: scan
+      name: Trivy 漏洞扫描(高危/严重阻断)并生成 SBOM
       shell: bash
       env:
         TRIVY_IMAGE: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_IMAGE }}
@@ -165,15 +166,24 @@ runs:
             "${skip_args[@]}" \
             "${{ inputs.image }}:${{ inputs.tag }}"
 
+        sbom_dir=$(mktemp -d "${RUNNER_TEMP:?}/chaimir-sbom.XXXXXXXX")
+        sbom_path="$sbom_dir/image.cdx.json"
+        trap 'rm -f -- "$sbom_path"; rmdir -- "$sbom_dir"' EXIT
         docker run --rm \
           -v /var/run/docker.sock:/var/run/docker.sock \
-          -v "$RUNNER_TEMP:/output" \
+          -v "$sbom_dir:/output" \
           -e TRIVY_DB_REPOSITORY -e TRIVY_JAVA_DB_REPOSITORY \
           "${TRIVY_IMAGE:?}" image \
             --image-src docker \
             --format cyclonedx \
-            --output /output/chaimir-image-sbom.cdx.json \
+            --output "/output/${sbom_path##*/}" \
             "${{ inputs.image }}:${{ inputs.tag }}"
+        if [[ ! -f $sbom_path || ! -s $sbom_path || -L $sbom_path ]]; then
+          echo '::error title=镜像 SBOM 缺失::Trivy 未生成本次的非空 SBOM 文件'
+          exit 1
+        fi
+        printf 'sbom_path=%s\n' "$sbom_path" >> "${GITHUB_OUTPUT:?}"
+        trap - EXIT
 
     - name: 推送镜像并取得本次推送的不可变 digest
       id: digest
@@ -209,6 +219,7 @@ runs:
       env:
         COSIGN_PASSWORD: ${{ inputs.cosign-password }}
         COSIGN_PRIVATE_KEY: ${{ inputs.cosign-key }}
+        SBOM_PATH: ${{ steps.scan.outputs.sbom_path }}
       run: |
         set -euo pipefail
         key_file=$(mktemp)
@@ -221,11 +232,24 @@ runs:
         cosign verify --private-infrastructure --key "$public_key_file" \
           "${{ steps.digest.outputs.digest_ref }}"
         cosign attest --yes --key "$key_file" --type cyclonedx \
-          --predicate "$RUNNER_TEMP/chaimir-image-sbom.cdx.json" \
+          --predicate "${SBOM_PATH:?}" \
           --tlog-upload=false \
           "${{ steps.digest.outputs.digest_ref }}"
         cosign verify-attestation --private-infrastructure --key "$public_key_file" --type cyclonedx \
           "${{ steps.digest.outputs.digest_ref }}"
+
+    - name: 清理本次扫描的临时 SBOM
+      id: cleanup-sbom
+      if: ${{ always() }}
+      shell: bash
+      env:
+        SBOM_PATH: ${{ steps.scan.outputs.sbom_path }}
+      run: |
+        set -euo pipefail
+        if [[ -n $SBOM_PATH ]]; then
+          rm -f -- "$SBOM_PATH"
+          rmdir -- "${SBOM_PATH%/*}"
+        fi
 
     - name: 写入已验证的镜像 digest 片段
       id: digest-lock

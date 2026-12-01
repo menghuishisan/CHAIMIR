@@ -1279,9 +1279,13 @@ def image_digest_artifacts():
     scan = next(step for step in steps if '--format cyclonedx' in step.get('run', ''))
     producer = next(step for step in steps if step.get('id') == 'digest-lock')
     proof = next(step for step in steps if 'cosign verify-attestation ' in step.get('run', ''))
-    assert steps.index(scan) < steps.index(push) < steps.index(proof)
+    cleanup = next(step for step in steps if step.get('id') == 'cleanup-sbom')
+    assert steps.index(scan) < steps.index(push) < steps.index(proof) < steps.index(cleanup) < steps.index(producer)
+    assert all('if' not in step and 'continue-on-error' not in step for step in (scan, push, proof, producer))
     assert scan['run'].count('--image-src docker') == 2
-    assert steps.index(producer) > steps.index(proof) and 'if' not in producer
+    sbom_output = '${{ steps.' + scan['id'] + '.outputs.sbom_path }}'
+    assert proof['env']['SBOM_PATH'] == cleanup['env']['SBOM_PATH'] == sbom_output
+    assert cleanup['if'] == '${{ always() }}'
     assert producer['env']['VERIFIED_REF'] == '${{ steps.digest.outputs.digest_ref }}'
     assert producer['env']['VERIFIED_REF'] in proof['run']
     assert action['outputs']['digest-lock']['value'] == '${{ steps.digest-lock.outputs.path }}'
@@ -1369,6 +1373,100 @@ docker() {
             else:
                 assert result.returncode != 0 and not output.exists(), result
     print('PASS CI push binds signature input to one successful push result')
+
+    def run_step(workspace, env, body):
+        script = workspace / 'step.sh'
+        script.write_bytes(body.encode('utf-8'))
+        return subprocess.run([os.environ['METADATA_TEST_BASH'], '--noprofile', '--norc', script.as_posix()],
+                              cwd=workspace, env=os.environ | env, capture_output=True)
+
+    scan_stub = r"""
+docker() {
+    local mount= output= format=
+    [[ $1 == run && $2 == --rm && ${!#} == "$IMAGE:$TAG" ]] || return 99
+    while (($#)); do
+        case $1 in
+            -v) if [[ $2 == *:/output ]]; then mount=${2%:/output}; fi; shift ;;
+            --output) output=$2; shift ;;
+            --format) format=$2; shift ;;
+        esac
+        shift
+    done
+    if [[ $format == table ]]; then return "$TABLE_STATUS"; fi
+    [[ $format == cyclonedx && -d $mount && $mount != "$RUNNER_TEMP" && $output == /output/* ]] || return 98
+    case $SBOM_RESULT in
+        missing) return 0 ;;
+        empty) : > "$mount/${output#/output/}" ;;
+        failed|success) printf '%s' "$IMAGE" > "$mount/${output#/output/}" ;;
+        *) return 97 ;;
+    esac
+    if [[ $SBOM_RESULT == failed ]]; then return 3; fi
+}
+"""
+    proof_stub = r"""
+cosign() {
+    case $1 in
+        public-key) printf 'fixture public key\n' ;;
+        sign|verify|verify-attestation) [[ ${!#} == "$DIGEST_REF" ]] ;;
+        attest)
+            [[ ${!#} == "$DIGEST_REF" ]] || return 99
+            while [[ $# -gt 1 && $1 != --predicate ]]; do shift; done
+            [[ $1 == --predicate && $2 == "$SBOM_PATH" && $(<"$2") == "$IMAGE" ]] || return 98
+            printf '%s' "$2" > "$PROOF_USED"
+            ;;
+        *) return 97 ;;
+    esac
+}
+"""
+    with tempfile.TemporaryDirectory(prefix='chaimir-ci-sbom-') as directory:
+        workspace = Path(directory)
+        runner_temp = workspace / 'runner temp'
+        runner_temp.mkdir()
+        stale = runner_temp / 'chaimir-image-sbom.cdx.json'
+        stale.write_bytes(b'previous image SBOM')
+        output, proof_used = (workspace / name for name in ('github-output', 'proof-used'))
+        base_env = {'GITHUB_OUTPUT': output.as_posix(), 'RUNNER_TEMP': runner_temp.as_posix(),
+                    'GITHUB_WORKSPACE': workspace.as_posix(), 'TRIVY_IMAGE': 'fixture-scanner',
+                    'TRIVY_SKIP_FILES': '', 'TAG': tag, 'TABLE_STATUS': '0'}
+        scan_body = scan['run'].replace('${{ inputs.image }}:${{ inputs.tag }}', '$IMAGE:$TAG')
+
+        def run_scan(name, outcome, table_status='0'):
+            output.unlink(missing_ok=True)
+            env = base_env | {'IMAGE': name, 'SBOM_RESULT': outcome, 'TABLE_STATUS': table_status}
+            return run_step(workspace, env, scan_stub + scan_body)
+
+        def get_sbom(name):
+            result = run_scan(name, 'success')
+            assert result.returncode == 0, result
+            key, _, value = output.read_text(encoding='utf-8').strip().partition('=')
+            path = Path(value)
+            assert key == 'sbom_path' and path.parent.parent == runner_temp and path.read_text() == name, (key, path)
+            return path
+
+        first = get_sbom(image)
+        for outcome, table_status, expected in (('success', '5', 5), ('failed', '0', 3),
+                                                 ('missing', '0', 1), ('empty', '0', 1)):
+            result = run_scan('registry.example.test/service/migrate', outcome, table_status)
+            assert result.returncode == expected and not output.exists(), result
+            assert set(runner_temp.iterdir()) == {stale, first.parent}
+            assert first.read_text() == image and stale.read_bytes() == b'previous image SBOM'
+
+        cron_image = 'registry.example.test/service/cron'
+        current = get_sbom(cron_image)
+        assert current.parent != first.parent
+        env = base_env | {'IMAGE': cron_image, 'SBOM_PATH': current.as_posix(), 'DIGEST_REF': cron_image + '@' + digest,
+                          'COSIGN_PRIVATE_KEY': 'fixture-key', 'PROOF_USED': proof_used.as_posix()}
+        proof_body = proof['run'].replace('${{ steps.digest.outputs.digest_ref }}', '$DIGEST_REF')
+        result = run_step(workspace, env, proof_stub + proof_body)
+        assert result.returncode == 0 and proof_used.read_text() == current.as_posix(), result
+        for path in (current.as_posix(), '', first.as_posix()):
+            result = run_step(workspace, {'SBOM_PATH': path}, cleanup['run'])
+            assert result.returncode == 0, result
+            assert not current.parent.exists() and stale.read_bytes() == b'previous image SBOM'
+            if path != first.as_posix():
+                assert first.read_text() == image
+        assert set(runner_temp.iterdir()) == {stale}
+    print('PASS CI signs only its current SBOM and cleans only artifacts owned by the invocation')
 
 image_digest_artifacts()
 

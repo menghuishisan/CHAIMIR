@@ -455,7 +455,7 @@
 
 1. 数据库运行验收：在隔离 Docker 与实际 Job/Pod 中验证初始化镜像及目录探针。源码构建的空库验证已接入，不连接现有数据库。迁移会话取消已通过 TLS 回环回归；真实锁竞争、取消后的锁释放和后续空库初始化仍待验证。
 2. 发布：四套环境共用正式发布镜像检查；晋升仅校验投影，不授予运行资格。`acceptance`、`prod-school` 中间件仍缺 `infra/clamav`、`infra/nats`、`infra/postgres`、`infra/redis`、`infra/rustfs` 正式摘要；`service/cron` 重建亦需等待 `infra/postgres` 正式构建和晋升，不以旧产物或外部引用绕过。Cilium 尚缺 `infra/cilium`、`infra/cilium-operator`、`infra/cilium-envoy`，Ingress 尚缺 `infra/ingress-nginx`、`infra/kube-webhook-certgen`，独立快照安装尚缺 `infra/snapshot-controller` 正式摘要。托管 ruleset、真实扫描与证明待验证。`814d7502` 的 `deploy/tests/release.sh` 完整离线回归退出 0（空 kubeconfig、客户端渲染和替身），不算真实发布。前端缓存职责已收敛，Linux BuildKit 层命中、实际 Job、配置轮换和滚动待隔离环境验证。
-   本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装已移除替代锁和摘要覆盖。Cilium、Ingress 和 External Secrets 的安装输入各有唯一解析入口；容器化供应链工具已统一消费仓库固定锁。首次引导、独立安装和仅恢复的边界有离线门禁，实际组件安装仍归组合验收。
+   本地 `dev-up` 和 `dev-refresh` 已在运行时操作前严格检查待发布的 acceptance overlay；`dev-start` 只恢复已部署资源，不受待发布锁影响。组件安装已移除替代锁和摘要覆盖。Cilium、Ingress 和 External Secrets 的安装输入各有唯一解析入口；容器化供应链工具已统一消费仓库固定锁。首次引导、独立安装和仅恢复的边界有离线门禁，实际组件安装仍归组合验收。托管镜像证明的 SBOM 已按每次 action 调用独立交接；真实 Trivy 和 Cosign 运行仍待验收。
 3. 契约与状态：M7 定义冻结、复制、重新发布和检查点绑定乱序已有空库门禁，M8 跨校历史读取已有 SQL 门禁和直调服务证据；真实 HTTP、M2 编译、并发提交、Worker 与消息链仍须在组合验收举证。
    M7 失败对账已统一按当前沙箱 ID 归属过滤同作用域并发创建的未绑定资源；现有生命周期与检查点测试纳入版本管理，纯源码副本验证通过；真实阶段激活、事件总线及引擎组合仍未验收。
 4. 真实运行：在项目隔离的 Docker/Kubernetes 环境分别验证镜像、组合与浏览器；平台验收未完成，不重置现有环境。Harbor 单次证据交接、Helm 安装工件、本地供应链工具输入及交错重证的本地文件隔离已通过离线检查。Kind 生命周期的项目 kubeconfig 隔离已通过替身回归；真实创建、恢复、清理、Helm 回环 TLS、节点预置、挂载、签名和扫描仍待验收。
@@ -1376,3 +1376,9 @@
 - 基线 `37d618a7`：真实 Make 配方向 Docker 替身传入宿主同名 Helm/Cosign 镜像值。把引用从部署运行配置迁到专用锁，仅继续使用一份 Trivy 及漏洞库锁；两个锁共用严格解析器。Make 工具与组件、Cilium 首次安装、Harbor Bootstrap 和私有化重证已切换，删除运行配置选取工具和各脚本自己的摘要校验。现有托管扫描选择不依赖本地安装工具锁；Trivy 缓存仍只由扫描锁决定。
 - 反向复核 Make 并行前置、Cilium 有界 Compose 子进程和现有 kubeconfig、Harbor 公钥挂载、重证以及 `dev-start` / `dev-refresh` 的隔离边界。未另跑独立代理复审。
 - PASS：完整 `deploy/tests/bootstrap-metadata.sh`、完整 `deploy/tests/release.sh` 及定向启动预检退出 0；元数据回归覆盖宿主及 Make 输入覆写、缺失/可变锁、Cilium 与 Helm 的副作用顺序、Harbor 和重证；四套 overlay 渲染。PowerShell AST、Bash 语法、11 项工程审计、正式元数据校验（79 个 manifest、18 项待晋升）及 Git 差异检查通过。NOT_RUN：Docker 容器、真实 Helm、Harbor、Cosign、Trivy、数据库、真实组合、浏览器与托管 CI。
+
+## CI 镜像 SBOM 的调用级所有权
+
+- 基线 `2cd90d3c`：用 Docker 替身执行真实扫描步骤，两次扫描成功退出但未写文件时仍接受上次 SBOM，Cosign 指向共享旧路径。先清空或按镜像名命名仍会共享状态；改由每次扫描分配独占目录，工具成功且生成非空普通文件后才交付本次路径。删除共享固定路径和扫描器对整个临时根目录的写挂载。
+- 后端三张服务镜像、前端和通用镜像波次经原共享 action 切换。推送仍在扫描及 SBOM 完成之后，Cosign 仍只对本次推送摘要签名、验证签名及证明；失败清理未交付文件，成功交付后的清理仅使用本次路径。确认片段不会在以上环节失败后写出。反查了三路调用、摘要交付及失败条件，未运行独立代理复审。
+- PASS：定向回归及完整 `deploy/tests/bootstrap-metadata.sh`，覆盖漏洞扫描拒绝、写后失败、缺失、空文件、同 job 两次交接及只清理各自产物；11 项工程审计、Bash 语法、Git 差异检查通过。NOT_RUN：真实 Docker、Trivy、Cosign、Harbor、托管 Actions、空库、真实组合和浏览器。
