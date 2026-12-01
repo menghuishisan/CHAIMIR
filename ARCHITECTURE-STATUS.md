@@ -41,6 +41,7 @@
 | Kustomize Job → `cmd/migrate migrate-and-seed` → 嵌入初始 SQL、角色授权和种子；验收种子由独立 Job 调度 | SQL 持有表/RLS 和锁定成绩写入守卫；Go 命令持有授权编排和验收夹具；沙箱规则持有探针校验与缺省规则 | 已淘汰角色 SQL 和 shell 入口；SaaS、私有化及验收种子的隔离空库测试已通过并接入源码门禁，真实 Job/Pod 尚待验证 |
 | 安装／恢复 Make、CI 与直接发布 → `check-image-policy.sh` → policy-controller → 受保护工作负载 | 正式策略显式 enforce；控制器持有编译状态，调用方固定本次策略对象身份 | webhook 服务端 dry-run、同 UID/generation/spec、observedGeneration 和 Ready 全部成立才放行；旧 Ready、warn 和并发替换不能通过，真实验签仍待组合验收 |
 | 发布 Make／CI → `release.sh` → 正式 ExternalSecret 映射 → ESO 目标 → 中间件／初始化 Job／应用 | 发布只拥有本次映射标记与编排；ESO 持有目标数据，远端密钥值仍由源管理 | apply 返回对象为基线；标记、新 refreshTime、Ready 和目标所有权/类型/完整字段集合同时成立才进入后续阶段；不读取远端值 |
+| 正式发布入口 → `release.sh` → 本次渲染的 Deployment、目标 HPA 与实际引用的 ConfigMap | 发布拥有声明预算校验；后端进程配置拥有连接池值，数据库实际容量由运维确认 | 四套环境共用写入前门禁；实际数据库与滚动期间负载另验 |
 | 发布与 Cilium → Ingress 绑定解析 → 本地证书生成或发布就绪检查 → 目标 TLS Secret | Ingress 持有各自域名和 Secret 绑定；Cilium 独占本地证书与验收 Secret 同步，策略控制器只读取 Harbor CA | 引导和恢复覆盖验收、外部入口和 Harbor；独立修复只校验现有证书并同步固定 Kind 验收目标，私钥清单不落盘 |
 | Cilium `Up`／`Start` → Kind 节点与 CoreDNS → Harbor | Cilium 管理节点 DNS、CA、containerd 和 Pod DNS；凭据同步只管理 Secret | Helm 经宿主网络与只读 kubeconfig 访问目标 API，不另写 Harbor 主机别名；集群运行时拉取工作负载镜像 |
 | Make 引导／同步／Ingress 与 Cilium 引导／恢复／网络验收 → `HarborPullSecret` → 指定集群和命名空间 | 配置指向 Harbor robot 凭据文件；共享模块只负责静态 Secret 投影 | 阶段保留自身命名空间集合和就绪门禁；Ingress 全链使用同一份运行集群 kubeconfig，后端仍独立持有动态命名空间投影 |
@@ -463,7 +464,6 @@
 9. 后台租约：共享首次确认与六处消费者已收敛，迟到确认不得启动工作；五组跟踪测试和纯跟踪源码副本全库测试通过。真实 Worker、数据库锁等待和外部副作用恢复仍归组合验收。
 8. 密钥同步：源轮换按本次输入完整核对，正式发布按本次映射协调与目标 metadata 核对，两类职责各有唯一入口，无集群回归通过；在线后端逐键投影已通过四套渲染，实际 ESO、集群轮换、Pod 注入与运行中消费者恢复仍归组合验收。
    Harbor 拉取凭据投影的 Make 与 Cilium 消费者已收敛，离线门禁覆盖集群目标、阶段命名空间、预拉取标签及失败顺序；真实集群准入、Secret 轮换和工作负载拉取仍归组合验收。
-10. 发布连接预算：Make 的验收发布和部署工作流均调用默认读取 prod-saas HPA 的检查器，直接调用正式发布脚本则不执行检查。需要按本次发布投影收口，在任何写入前核对后端实际副本和连接池上限。
 
 ## 允许平台身份的账号上下文读取收口
 
@@ -1280,3 +1280,9 @@
 - 基线 `f5956974`：`make -n dev-down` 会先按标签删除迁移 Job，再将整个验收 overlay 交给删除。离线渲染核实其中包括承载中间件与持久卷的 `chaimir-data`、承载受控密钥源的 `chaimir-secrets`。仓库中的 Make 依赖、文档、自动化和日常操作均不消费该部分卸载入口。
 - 删除 `dev-down`、两条删除配方及其专属 `OVERLAY` 变量，不新增卸载实现。保数据停机继续由 `dev-stop` 调用 Cilium `Stop`；显式销毁继续由 `cilium-cluster-down` 调用 `Down`。反查了 watcher Suspend、节点暂停、按项目集群名删除以及验收发布仍使用同一 `release.sh` 的调用关系；未单独运行代理复审。
 - PASS：现有 CI 入口 `deploy/tests/bootstrap-metadata.sh` 离线覆盖停机、显式销毁与退役目标不可调用。Bash 语法、11 项工程审计、残留入口核对及 Git 差异检查通过。NOT_RUN：实际集群停机或销毁、Docker、数据库及浏览器；未删除 Kubernetes 或 Docker 资源。
+
+## 正式发布连接预算
+
+- 基线 `7fe58938`：原完整发布回归退出 0。原独立 PowerShell 检查器默认读取 prod-saas HPA，Make 验收和两个工作流都单独调用；手工运行 `release.sh` 则不检查。保留独立前置会继续重复读取声明且可被入口绕过，改由唯一发布入口直接校验本次已渲染、分类的资源。
+- 本地首次验收、刷新、staging、prod-saas 和私有化同时走新门禁。删除 `check-pg-capacity.ps1`、Make `capacity-check` 及 CI 独立步骤。按 Deployment 的 `server` 实际绑定取池预算，只计目标 HPA；复核错误在集群写入前返回、预算运算上界、镜像检查与后续阶段顺序。未单独运行代理复审。
+- PASS：最终完整 `deploy/tests/release.sh` 退出 0；四套正常渲染及 20 个声明变体，失败断言集群替身无调用。Bash 语法、两个验收 Make 目标干跑、全库工程审计、退役入口核对及 Git 差异检查通过。NOT_RUN：数据库实际连接限制、滚动负载、真实发布和托管 CI。

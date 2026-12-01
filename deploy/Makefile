@@ -343,16 +343,12 @@ supply-chain-secret-check: ## 校验供应链专用密钥文件存在,不注入�
 
 # ---- 统一发布事务 ----
 .PHONY: release-acceptance
-release-acceptance: capacity-check ## 分阶段发布 acceptance;失败初始化不得更新应用工作负载
+release-acceptance: ## 分阶段发布 acceptance;失败初始化不得更新应用工作负载
 	bash scripts/release.sh overlays/acceptance
 
 .PHONY: release-acceptance-seed
-release-acceptance-seed: capacity-check ## 首次引导完整 acceptance 与业务夹具
+release-acceptance-seed: ## 首次引导完整 acceptance 与业务夹具
 	bash scripts/release.sh overlays/acceptance --seed-acceptance
-
-.PHONY: capacity-check
-capacity-check: ## 校验 HPA 副本上限与 PostgreSQL 连接预算
-	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-pg-capacity.ps1
 
 .PHONY: tls
 tls: ## 校验现有 HTTPS 证书并补写固定验收集群的 TLS Secret

@@ -26,9 +26,6 @@ jobs:
     environment: staging  # GitHub Environment(可配审批/保护规则)。
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: 校验 PostgreSQL 连接预算
-        shell: pwsh
-        run: ./deploy/scripts/check-pg-capacity.ps1
       - name: 配置 kubeconfig(staging)
         env:
           CONFIG: ${{ secrets.KUBECONFIG_STAGING }}
@@ -49,9 +46,6 @@ jobs:
     environment: prod-saas  # 该 Environment 配置必需审批人(人工审批门禁)。
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: 校验 PostgreSQL 连接预算
-        shell: pwsh
-        run: ./deploy/scripts/check-pg-capacity.ps1
       - name: 配置 kubeconfig(prod-saas)
         env:
           CONFIG: ${{ secrets.KUBECONFIG_PROD_SAAS }}

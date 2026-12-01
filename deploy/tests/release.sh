@@ -328,6 +328,47 @@ scenario acceptance error ''
 [[ ! -s $trace ]]
 grep -Fq 'StatefulSet/clamav/clamav: infra/clamav' "$tmp/output" || { cat "$tmp/output" >&2; exit 1; }
 cp "$tmp/images-original" "$tmp/acceptance"
+
+# Exercise the actual release gate with mutations of the four rendered overlays.
+budget_mutation() {
+  local env=$1 mutation=$2 expected=$3 message=$4
+  cp "$tmp/$env" "$tmp/budget-original"
+  jq -cs "
+    def backend: .[] | select(.kind == \"Deployment\" and .metadata.name == \"chaimir-backend\");
+    def server: backend | .spec.template.spec.containers[] | select(.name == \"server\");
+    def hpa: .[] | select(.kind == \"HorizontalPodAutoscaler\" and .spec.scaleTargetRef.name == \"chaimir-backend\");
+    def backend_config:
+      (server | .envFrom[0].configMapRef.name) as \$ref |
+      .[] | select(.kind == \"ConfigMap\" and .metadata.name == \$ref and .metadata.namespace == \"chaimir-system\");
+    ($mutation) | .[]
+  " "$tmp/budget-original" > "$tmp/$env"
+  scenario "$env" "$expected" ''
+  grep -Fq "$message" "$tmp/output" || { cat "$tmp/output" >&2; exit 1; }
+  if [[ $expected == error ]]; then [[ ! -s $trace ]] || { cat "$trace" >&2; exit 1; }; fi
+  cp "$tmp/budget-original" "$tmp/$env"
+}
+over_budget='PostgreSQL connection budget exceeded:'
+budget_mutation acceptance '(backend | .spec.replicas) = 24' error "$over_budget replicas=24,"
+budget_mutation staging '(backend_config | .data.PG_DATABASE_MAX_CONNECTIONS) = "35"' error "$over_budget replicas=2,"
+budget_mutation prod-saas '(hpa | .spec.maxReplicas) = 24' error "$over_budget replicas=24,"
+budget_mutation prod-saas '(backend | .spec.replicas) = 24' error "$over_budget replicas=24,"
+budget_mutation prod-school '(backend_config | .data.PG_PRIV_MAX_CONNS) = "69"' error "$over_budget replicas=1,"
+budget_mutation prod-school '(backend_config | .data.PG_DATABASE_MAX_CONNECTIONS) = "33"' ok 'replicas=1, total=33/33'
+budget_mutation prod-saas 'hpa |= (.spec.scaleTargetRef.name = "other-deployment" | .spec.maxReplicas = 999)' ok 'replicas=3, total=39/100'
+budget_mutation prod-saas '. + [hpa | .metadata.name = "duplicate-autoscaler"]' error 'expected exactly one HPA targeting the backend Deployment'
+budget_mutation acceptance 'del(backend | .spec.replicas)' error 'invalid integer: backend Deployment replicas'
+budget_mutation acceptance '(server | .envFrom[0].configMapRef.name) = "missing"' error 'expected exactly one referenced backend ConfigMap'
+budget_mutation acceptance '. + [backend_config]' error 'expected exactly one referenced backend ConfigMap'
+budget_mutation acceptance '(server | .envFrom) += [{secretRef: {name: "other"}}]' error 'expected exactly one backend envFrom source'
+budget_mutation acceptance '(server | .envFrom[0].prefix) = "OTHER_"' error 'expected a required, unprefixed backend ConfigMap reference'
+budget_mutation acceptance '(server | .envFrom[0].configMapRef.optional) = true' error 'expected a required, unprefixed backend ConfigMap reference'
+budget_mutation acceptance '(server | .env) += [{name: "PG_APP_MAX_CONNS", value: "1"}]' error 'backend env overrides PostgreSQL budget: PG_APP_MAX_CONNS'
+budget_mutation acceptance 'del(backend_config | .data.PG_RESERVED_CONNECTIONS)' error 'invalid integer: PG_RESERVED_CONNECTIONS'
+budget_mutation acceptance '(backend_config | .data.PG_CONNECTION_SAFETY_MARGIN) = "10\n"' error 'invalid integer: PG_CONNECTION_SAFETY_MARGIN'
+budget_mutation acceptance '(backend_config | .data.PG_APP_MAX_CONNS) = "2147483648"' error 'invalid integer: PG_APP_MAX_CONNS'
+budget_mutation acceptance '(backend_config | .data) |= (.PG_APP_MAX_CONNS = "0" | .PG_PRIV_MAX_CONNS = "0")' error 'invalid integer: PG_APP_MAX_CONNS'
+budget_mutation acceptance '(backend | .spec.replicas) = 2147483647 | (backend_config | .data.PG_APP_MAX_CONNS) = "2147483647"' error "$over_budget replicas=2147483647,"
+
 for failure in issuer-read issuer-stale issuer-missing-generation issuer-not-ready issuer-conflicting-status issuer-deleting \
   issuer-ingress-class issuer-controller-unavailable issuer-controller-image issuer-controller-stale; do
   scenario prod-saas error "$failure"
@@ -354,6 +395,12 @@ expected_issuer=release-issuer expected_ingress_class=release-ingress scenario p
 cp "$tmp/prod-saas-original" "$tmp/prod-saas"
 for env in acceptance staging prod-saas prod-school; do
   scenario "$env" ok ''
+  case "$env" in
+    acceptance|prod-school) budget_summary='replicas=1, total=33/100' ;;
+    staging) budget_summary='replicas=2, total=36/100' ;;
+    prod-saas) budget_summary='replicas=20, total=90/100' ;;
+  esac
+  grep -Fq "PostgreSQL connection budget: $budget_summary" "$tmp/output"
   check_jobs "$init"
   [[ $(tail -1 "$trace") == rollout:Deployment ]]
   expected_start='policy:webhook policy:dryrun apply:ClusterImagePolicy'
