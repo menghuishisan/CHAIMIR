@@ -1291,3 +1291,8 @@
 
 - 基线 `7fe58938`：实际 Make 目标以替身复现 staging 校验失败，或第二次渲染输出残片后失败，均被后续成功掩盖。保留渲染与 schema 校验两个入口，共用一次逐套渲染；只有渲染完全成功才交给校验器。删除 `validate` 对 `render` 的二次渲染依赖，任一失败即停止。
 - 复核 `render`、`validate`、文档直接渲染、既有 CI 回归入口与独立发布入口的职责，未改动后者。未单独运行代理复审。PASS：完整 `deploy/tests/bootstrap-metadata.sh` 退出 0（含五个实际 Make 目标替身场景）；Git Bash 下真实 `make -C deploy render` 四套通过；Bash 语法、全库工程审计与 Git 差异检查通过。NOT_RUN：真实 `kubeconform` schema 校验与托管 CI。
+
+## 本地验收发布的集群归属
+
+- 基线 `d00fc93a`：两条实际 Make 验收发布入口都把调用者的无关 kubeconfig 传给 `release.sh`。统一复用 Cilium 生成的运行集群文件及 Ingress 已有的 context 门禁；去掉 Ingress 专属检查与本地发布对宿主默认目标的依赖，不改变托管及私有化直接发布。
+- 反查首次引导、日常刷新、Ingress、发布脚本及 Cilium 的回环地址投影，未执行独立代理复审。PASS：完整 `deploy/tests/bootstrap-metadata.sh`（两目标均覆盖错误 context、不可用配置、同一配置进入发布只读解析及解析失败后无写入），Bash 语法、全库工程审计及 Git 差异检查。NOT_RUN：实际集群写入、Docker、数据库、真实组合、浏览器及托管 CI。

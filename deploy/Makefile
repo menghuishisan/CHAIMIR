@@ -24,8 +24,9 @@ read-metadata = $(shell $(call metadata-command,$(1)))
 comma := ,
 runtime-context := kind-chaimir-cilium
 runtime-kubectl := kubectl --context $(runtime-context)
-ingress-kubeconfig := config/supply-chain.kubeconfig
-ingress-kubectl := KUBECONFIG="$(ingress-kubeconfig)" $(runtime-kubectl)
+runtime-kubeconfig := config/supply-chain.kubeconfig
+with-runtime-kubeconfig := KUBECONFIG="$(runtime-kubeconfig)"
+runtime-file-kubectl := $(with-runtime-kubeconfig) $(runtime-kubectl)
 sync-harbor-pull = $(metadata-shell) -NoProfile -Command "& { Import-Module ./scripts/lib/HarborPullSecret.psm1 -ErrorAction Stop; Sync-HarborPullSecrets -CredentialPath (Get-HarborPullConfigPath -ConfigPath '$(SUPPLY_CHAIN_CONFIG)') -Context '$(runtime-context)' -Namespaces $(1) $(2) }"
 locked-digest = $(or $(call read-metadata,(Read-ChaimirDigestLock -Path '$(IMAGE_DIGEST_LOCK)' -Required)['$(1)']),$(error $(IMAGE_DIGEST_LOCK): missing or invalid digest for $(1)))
 INGRESS_NGINX_DIGEST = $(call locked-digest,infra/ingress-nginx)
@@ -120,6 +121,10 @@ context-check: ## 显示并校验当前 Kubernetes context
 	@current=$$(kubectl config current-context) && test "$$current" = "$(runtime-context)" || { echo "当前 context 必须是 $(runtime-context)"; exit 1; }
 	$(runtime-kubectl) get nodes
 
+.PHONY: runtime-kubeconfig-check
+runtime-kubeconfig-check:
+	@current=$$($(with-runtime-kubeconfig) kubectl config current-context) && test "$$current" = "$(runtime-context)" || { echo "$(runtime-kubeconfig) 必须由 Cilium 生成且当前 context 为 $(runtime-context)" >&2; exit 1; }
+
 .PHONY: existing-workloads-wait
 existing-workloads-wait: policy-controller-check ## 等待已部署的生产安全组件与平台工作负载恢复,不修改资源
 	@kubectl -n chaimir-system get deployment/chaimir-backend deployment/chaimir-frontend deployment/chaimir-sandbox-rbac-provisioner >/dev/null 2>&1 || { echo "平台工作负载尚未完成首次部署;请执行 make dev-up"; exit 1; }
@@ -187,10 +192,9 @@ registry-pull-secret-sync: context-check harbor-projects-ensure ## 同步唯一 
 # ---- ingress-nginx ----
 # The pinned Chart and controller image must stay in the same controller version family.
 .PHONY: ingress-up
-ingress-up: context-check ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
-	@current=$$(KUBECONFIG="$(ingress-kubeconfig)" kubectl config current-context) && test "$$current" = "$(runtime-context)" || { echo "$(ingress-kubeconfig) 必须由 Cilium 生成且当前 context 为 $(runtime-context)"; exit 1; }
-	KUBECONFIG="$(ingress-kubeconfig)" $(call sync-harbor-pull,'ingress-nginx',-NamespaceManifestPath 'charts/ingress-nginx/namespace.yaml')
-	SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$(ingress-kubeconfig)" $(SUPPLY_CHAIN_COMPOSE) run --rm \
+ingress-up: context-check runtime-kubeconfig-check ## 应用受控命名空间和拉取凭据后安装 ingress-nginx
+	$(with-runtime-kubeconfig) $(call sync-harbor-pull,'ingress-nginx',-NamespaceManifestPath 'charts/ingress-nginx/namespace.yaml')
+	SUPPLY_CHAIN_KUBECONFIG_HOST_PATH="$(runtime-kubeconfig)" $(SUPPLY_CHAIN_COMPOSE) run --rm \
 		-e INGRESS_NGINX_DIGEST=$(INGRESS_NGINX_DIGEST) \
 		-e INGRESS_WEBHOOK_CERTGEN_DIGEST=$(INGRESS_WEBHOOK_CERTGEN_DIGEST) --entrypoint sh helm -lc 'set -eu; \
 		helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx --force-update; \
@@ -207,8 +211,8 @@ ingress-up: context-check ## 应用受控命名空间和拉取凭据后安装 in
 			--set-string controller.admissionWebhooks.patch.image.tag=v1.6.9 \
 			--set-string controller.admissionWebhooks.patch.image.digest="$$INGRESS_WEBHOOK_CERTGEN_DIGEST" \
 			--rollback-on-failure --wait --timeout 5m'
-	$(ingress-kubectl) -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s
-	$(ingress-kubectl) -n ingress-nginx get deployment,service,ingressclass
+	$(runtime-file-kubectl) -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s
+	$(runtime-file-kubectl) -n ingress-nginx get deployment,service,ingressclass
 
 # ---- metrics-server ----
 # 查询无输出表示 Secret 不存在；模板用 ! 区分已存在但数据不全。
@@ -343,12 +347,12 @@ supply-chain-secret-check: ## 校验供应链专用密钥文件存在,不注入�
 
 # ---- 统一发布事务 ----
 .PHONY: release-acceptance
-release-acceptance: ## 分阶段发布 acceptance;失败初始化不得更新应用工作负载
-	bash scripts/release.sh overlays/acceptance
+release-acceptance: runtime-kubeconfig-check ## 分阶段发布 acceptance;失败初始化不得更新应用工作负载
+	$(with-runtime-kubeconfig) bash scripts/release.sh overlays/acceptance
 
 .PHONY: release-acceptance-seed
-release-acceptance-seed: ## 首次引导完整 acceptance 与业务夹具
-	bash scripts/release.sh overlays/acceptance --seed-acceptance
+release-acceptance-seed: runtime-kubeconfig-check ## 首次引导完整 acceptance 与业务夹具
+	$(with-runtime-kubeconfig) bash scripts/release.sh overlays/acceptance --seed-acceptance
 
 .PHONY: tls
 tls: ## 校验现有 HTTPS 证书并补写固定验收集群的 TLS Secret

@@ -91,6 +91,8 @@ SaaS 生产的 `chaimir-staging-secret-store`、`chaimir-prod-secret-store` 由�
 
 验收由 `make dev-up` 首次引导、`make dev-refresh` 更新。私有化完成集群前置配置后，在仓库根目录执行 `bash deploy/scripts/release.sh deploy/overlays/prod-school`。发布入口需要 Bash、GNU Coreutils、`kubectl`（内置 Kustomize）、`jq`、OpenSSL 和 PowerShell；使用当前 kubeconfig 的目标 context，并在写入前校验本次渲染的 PostgreSQL 连接预算与全部容器镜像。不要直接 apply 整套 overlay。
 
+本地 `release-acceptance` 和 `release-acceptance-seed` 的目标按[部署发布契约](../docs/总-部署架构设计.md#六cicd)固定；与 Ingress 安装复用 Cilium 生成的运行集群 kubeconfig。直接发布不使用本地 Make 入口的默认目标。
+
 本地 Cilium 引导需要 `docker`、`kubectl`（内置 Kustomize）、`jq` 和 Windows PowerShell；可选 `kubeconform`（校验）。Trivy、Cosign、Helm 不要求安装到宿主机，统一通过 `image-supply-chain.compose.yaml` 的容器化工具入口运行。项目脚本下载固定 Kind `v0.32.0` 到被忽略的 `.tmp/tools`，校验官方 SHA256 后执行；不使用宿主机上的未知 Kind 版本。
 
 Sigstore policy-controller 的 webhook 控制器会在运行期维护 CA 与 `namespaceSelector` 排除条件。容器化 Helm 4 安装该 chart 时固定使用客户端三方补丁模式,避免 Server-Side Apply 与控制器对同一 webhook 字段争夺所有权;这不改变 chart 声明的 `policy.sigstore.dev/include=true`、`failurePolicy=Fail` 或超时配置。canonical Harbor 使用受控 CA 时,部署入口把同一 CA 写入 `cosign-system/chaimir-registry-ca` ConfigMap,并通过 chart 原生 `webhook.registryCaBundle` 只读挂载;不得使用跳过 TLS 校验参数。

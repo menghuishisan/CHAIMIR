@@ -197,8 +197,53 @@ grep -Fq 'Error 42' "$tmp/render"
 run_snapshot || { cat "$tmp/render" >&2; exit 1; }
 export CSI_EXPECTED_IMAGE="registry.chaimir.io/infra/snapshot-controller@$digest"
 dry_run release-acceptance-seed
-grep -Fq 'bash scripts/release.sh overlays/acceptance --seed-acceptance' "$tmp/render"
+grep -Fq 'KUBECONFIG="config/supply-chain.kubeconfig" bash scripts/release.sh overlays/acceptance --seed-acceptance' "$tmp/render"
 if grep -q 'check-image-policy.sh' "$tmp/render"; then echo 'release has duplicate policy gate' >&2; exit 1; fi
+(
+  kubectl() {
+    [[ $KUBECONFIG == "$ACCEPTANCE_CONFIG" ]] || { echo 'Unexpected kubeconfig' >&2; return 99; }
+    case "$*" in
+      'config current-context')
+        echo context >&2
+        case "$ACCEPTANCE_CASE" in
+          wrong-context) echo unrelated-context ;;
+          missing-config) return 42 ;;
+          *) echo kind-chaimir-cilium ;;
+        esac ;;
+      'kustomize overlays/acceptance') echo render >&2 ;;
+      '--context kind-chaimir-cilium create --dry-run=client --validate=false -f - -o json')
+        cat >/dev/null
+        echo decode >&2
+        return 43 ;;
+      *) echo "Unexpected kubectl arguments: $*" >&2; return 99 ;;
+    esac
+  }
+  export -f kubectl
+  export ACCEPTANCE_CONFIG="$isolated_kubeconfig" KUBECONFIG="$tmp/unrelated-kubeconfig"
+  for target in release-acceptance release-acceptance-seed; do
+    for ACCEPTANCE_CASE in wrong-context missing-config start-release; do
+      export ACCEPTANCE_CASE
+      if make "runtime-kubeconfig=$ACCEPTANCE_CONFIG" "$target" > "$tmp/render" 2>&1; then
+        echo "$target/$ACCEPTANCE_CASE: expected release to stop before cluster writes" >&2
+        cat "$tmp/render" >&2
+        exit 1
+      fi
+      if [[ $ACCEPTANCE_CASE == start-release ]]; then
+        expected=$'context\ncontext\nrender\ndecode'
+      else
+        expected=context
+        grep -Fq 'kind-chaimir-cilium' "$tmp/render" || { cat "$tmp/render" >&2; exit 1; }
+      fi
+      trace=$(grep -E '^(context|render|decode)$' "$tmp/render" || true)
+      if [[ $trace != "$expected" ]] || grep -q '^Unexpected kubectl\|^Unexpected kubeconfig' "$tmp/render"; then
+        echo "$target/$ACCEPTANCE_CASE: unexpected Kubernetes call trace" >&2
+        cat "$tmp/render" >&2
+        exit 1
+      fi
+    done
+  done
+  echo 'PASS both local acceptance targets ignore the caller kubeconfig and reject an unavailable or incorrect runtime context'
+)
 dry_run policy-controller-webhook-check policy-controller-check
 grep -Fq '" webhook base/admission/image-signature-policy.yaml' "$tmp/render"
 grep -Fq '" check base/admission/image-signature-policy.yaml' "$tmp/render"
@@ -374,7 +419,7 @@ run_pull_projection() (
   }
   export -f fake_helm
   make -o harbor-projects-ensure '.SHELLFLAGS=--noprofile -c' "IMAGE_DIGEST_LOCK=$lock" \
-    "SUPPLY_CHAIN_CONFIG=$pull_dir/pull.env" "ingress-kubeconfig=$PULL_INGRESS_CONFIG" SUPPLY_CHAIN_COMPOSE=fake_helm "$2" > "$tmp/render" 2>&1
+    "SUPPLY_CHAIN_CONFIG=$pull_dir/pull.env" "runtime-kubeconfig=$PULL_INGRESS_CONFIG" SUPPLY_CHAIN_COMPOSE=fake_helm "$2" > "$tmp/render" 2>&1
 )
 run_ingress() { run_pull_projection "$1" ingress-up; }
 for projection in ingress-up registry-pull-secret-bootstrap registry-pull-secret-sync; do
