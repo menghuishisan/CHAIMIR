@@ -65,6 +65,7 @@ type SimAuthorizedAccountsRequest struct {
 	SessionID            int64   `json:"session_id"`
 	SourceRef            string  `json:"source_ref"`
 	AuthorizedAccountIDs []int64 `json:"authorized_account_ids,omitempty"`
+	RestrictOnly         bool    `json:"restrict_only"` // 与现有授权取交集，不补授权。
 }
 
 // SimRecycleRequest 是按生命周期作用域回收仿真会话的内部请求。

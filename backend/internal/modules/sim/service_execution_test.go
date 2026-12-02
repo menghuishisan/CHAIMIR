@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"chaimir/internal/contracts"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
 	platformk8s "chaimir/internal/platform/k8s"
@@ -930,6 +931,67 @@ type simSignalStore struct {
 	TxStore
 	mu      sync.RWMutex
 	session Session
+}
+
+func TestArchivedSessionAuthorizationCanOnlyShrink(t *testing.T) {
+	const source = "experiment:2026:instance:21"
+	store := &archivedAuthorizationProbe{session: Session{
+		ID: 91, TenantID: 7, OwnerAccountID: 11, SourceRef: source,
+		SharedAccountIDs: []int64{12}, Status: SessionArchived,
+	}}
+	service := &Service{store: store, bus: store}
+	req := contracts.SimAuthorizedAccountsRequest{TenantID: 7, SessionID: 91, SourceRef: source, AuthorizedAccountIDs: []int64{13}}
+	if err := service.UpdateSessionAuthorizedAccounts(context.Background(), req); !errors.Is(err, apperr.ErrSimSessionStateInvalid) || store.published != 0 || !sessionAccountAuthorized(store.session, 12) {
+		t.Fatalf("archived grant was not rejected: err=%v session=%+v hints=%d", err, store.session, store.published)
+	}
+	req.RestrictOnly = true
+	if err := service.UpdateSessionAuthorizedAccounts(context.Background(), req); err != nil || len(store.session.SharedAccountIDs) != 0 || !sessionAccountAuthorized(store.session, 11) || store.published != 1 {
+		t.Fatalf("archived revoke did not preserve owner and remove only existing shares: err=%v session=%+v hints=%d", err, store.session, store.published)
+	}
+}
+
+type archivedAuthorizationProbe struct {
+	Store
+	TxStore
+	eventbus.FanoutBus
+	session   Session
+	locked    bool
+	published int
+}
+
+func (s *archivedAuthorizationProbe) AuthorizationTx(ctx context.Context, _ int64, write func(context.Context, TxStore) error, notify func(context.Context) error) error {
+	err := write(ctx, s)
+	s.locked = false
+	if err != nil {
+		return err
+	}
+	return notify(ctx)
+}
+
+func (s *archivedAuthorizationProbe) LockSessionActions(context.Context, int64, int64) error {
+	s.locked = true
+	return nil
+}
+
+func (s *archivedAuthorizationProbe) GetSession(context.Context, int64, int64) (Session, error) {
+	return s.session, nil
+}
+
+func (s *archivedAuthorizationProbe) UpdateSessionAuthorizedAccounts(_ context.Context, tenantID, sessionID int64, source string, accounts []int64) (Session, error) {
+	if !s.locked || s.session.TenantID != tenantID || s.session.ID != sessionID || s.session.SourceRef != source {
+		return Session{}, errors.New("authorization write escaped session ownership or lock")
+	}
+	s.session.SharedAccountIDs = accounts
+	return s.session, nil
+}
+
+func (s *archivedAuthorizationProbe) PublishFanout(_ context.Context, subject string, payload any) error {
+	want := contracts.SimSessionChangedEvent{TenantID: s.session.TenantID, SessionID: s.session.ID}
+	if s.locked || subject != contracts.SubjectSimSessionChanged || payload != want {
+		return errors.New("authorization hint escaped commit or session ownership")
+	}
+	s.published++
+	return nil
 }
 
 func (s *simSignalStore) TenantTx(ctx context.Context, _ int64, run func(context.Context, TxStore) error) error {

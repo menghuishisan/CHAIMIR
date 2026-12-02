@@ -509,7 +509,7 @@ func (s *platformSelftestStore) CountActiveSandboxes(context.Context, int64) (in
 	return 0, nil
 }
 
-func (s *platformSelftestStore) GetCompositionPrepullForUpdate(context.Context, int64, string) (CompositionPrepull, error) {
+func (s *platformSelftestStore) GetCompositionPrepullForShare(context.Context, int64, string) (CompositionPrepull, error) {
 	if s.prepullStatus != 0 {
 		return CompositionPrepull{Status: s.prepullStatus}, nil
 	}
@@ -732,6 +732,115 @@ func TestSandboxCreationDoesNotAcceptFailedTransaction(t *testing.T) {
 			info, err := svc.CreateSandbox(context.Background(), req)
 			if !errors.Is(err, failure) || info.SandboxID != 0 || store.committed || store.reads != 0 || len(bus.subjects) != 0 {
 				t.Fatalf("failed transaction was accepted: info=%+v err=%v committed=%v", info, err, store.committed)
+			}
+		})
+	}
+}
+
+type boundSandboxCreationStore struct {
+	*sandboxAcceptedStore
+	inTx          bool
+	notifications []func(context.Context) error
+}
+
+func (s *boundSandboxCreationStore) BindCreationTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error, notify func(context.Context) error) error {
+	if !s.inTx || tenantID != 5 {
+		return errors.New("bound creation requires the caller transaction")
+	}
+	if err := fn(ctx, s); err != nil {
+		return err
+	}
+	s.notifications = append(s.notifications, notify)
+	return nil
+}
+
+func TestBoundSandboxCreationCommitsWithCallerBeforeStartup(t *testing.T) {
+	for _, outcome := range []string{"commit", "rollback", "record", "event", "audit", "outside transaction"} {
+		t.Run(outcome, func(t *testing.T) {
+			svc, base, bus, req := sandboxAcceptedFixture(t)
+			store := &boundSandboxCreationStore{sandboxAcceptedStore: base}
+			svc.store = store
+			failure := errors.New("adopting transaction failed")
+			create, err := svc.PrepareBoundSandbox(context.Background(), req)
+			if err != nil || create == nil || store.created.ID != 0 || store.createCalls != 0 || len(bus.subjects) != 0 {
+				t.Fatalf("preflight caused effects: %v / %+v", err, store.created)
+			}
+			switch outcome {
+			case "record":
+				store.createErr = failure
+			case "event":
+				store.eventErr = failure
+			case "audit":
+				svc.audit = sandboxCreationAudit{err: failure}
+			}
+			store.inTx = outcome != "outside transaction"
+			info, err := create(context.Background(), nil)
+			wantErr := outcome != "commit" && outcome != "rollback"
+			if (err != nil) != wantErr || (wantErr && outcome != "outside transaction" && !errors.Is(err, failure)) {
+				t.Fatalf("registration error=%v outcome=%s", err, outcome)
+			}
+			if store.committed || len(bus.subjects) != 0 {
+				t.Fatal("registration started resources before caller commit")
+			}
+			select {
+			case <-store.claims:
+				t.Fatal("startup ran before caller commit")
+			default:
+			}
+			if wantErr {
+				if len(store.notifications) != 0 {
+					t.Fatal("failed registration queued startup")
+				}
+				if outcome == "outside transaction" && store.createCalls != 0 {
+					t.Fatal("standalone registration wrote a sandbox")
+				}
+				return
+			}
+			if info.SandboxID == 0 || info.SandboxID != store.created.ID || len(store.notifications) != 1 {
+				t.Fatalf("registration lost its accepted identity: %+v", info)
+			}
+			store.inTx = false
+			if outcome == "rollback" {
+				store.created = Sandbox{}
+				store.notifications = nil
+				if store.committed || len(bus.subjects) != 0 {
+					t.Fatal("rolled back registration was started")
+				}
+				return
+			}
+			store.committed = true
+			if err := store.notifications[0](context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case committed := <-store.claims:
+				if !committed {
+					t.Fatal("startup preceded commit")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("committed bound sandbox was not scheduled")
+			}
+		})
+	}
+}
+
+func TestBoundSandboxPreparationRejectsInvalidOwnershipAndSnapshot(t *testing.T) {
+	for _, invalid := range []string{"digest", "snapshot", "preauthorized", "singleton"} {
+		t.Run(invalid, func(t *testing.T) {
+			svc, store, _, req := sandboxAcceptedFixture(t)
+			switch invalid {
+			case "digest":
+				req.CompositionSnapshot.Digest = "incorrect"
+			case "snapshot":
+				req.CompositionSnapshot.Spec.ID = ""
+			case "preauthorized":
+				req.AuthorizedAccountIDs = []int64{8}
+			case "singleton":
+				req.ScopeRef = req.SourceRef
+			}
+			create, err := svc.PrepareBoundSandbox(context.Background(), req)
+			if err == nil || create != nil || store.createCalls != 0 {
+				t.Fatalf("invalid preparation accepted: %v", err)
 			}
 		})
 	}

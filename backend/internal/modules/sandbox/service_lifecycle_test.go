@@ -176,7 +176,7 @@ func TestToolWorkloadsReceiveDeclaredNetworkLinks(t *testing.T) {
 	}
 }
 
-func (tx *retainedResumeTx) GetCompositionPrepullForUpdate(context.Context, int64, string) (CompositionPrepull, error) {
+func (tx *retainedResumeTx) GetCompositionPrepullForShare(context.Context, int64, string) (CompositionPrepull, error) {
 	return CompositionPrepull{Status: ImagePrepullSucceeded}, nil
 }
 
@@ -625,6 +625,7 @@ type scopeRecycleStore struct {
 	cancelOnClaim      context.CancelFunc
 	reads, queues      int
 	claims             int
+	queueIDs           []int64
 }
 
 func (s *scopeRecycleStore) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
@@ -639,8 +640,9 @@ func (s *scopeRecycleStore) ListSandboxesByScopeRef(context.Context, int64, stri
 	return s.remaining, s.confirmErr
 }
 
-func (s *scopeRecycleStore) QueueSandboxRecycle(context.Context, int64, int64, int16) (bool, error) {
+func (s *scopeRecycleStore) QueueSandboxRecycle(_ context.Context, _, id int64, _ int16) (bool, error) {
 	s.queues++
+	s.queueIDs = append(s.queueIDs, id)
 	return true, nil
 }
 
@@ -693,7 +695,7 @@ func TestRecycleByScopeRetainsFailuresWithoutSkippingOtherItems(t *testing.T) {
 		t.Run(fmt.Sprint(cancel), func(t *testing.T) {
 			ctx, cancelCtx := context.WithCancel(context.Background())
 			defer cancelCtx()
-			store := &scopeRecycleStore{initial: []Sandbox{first, second}, claimErrors: map[int64]error{1: firstErr, 2: secondErr}, confirmErr: confirmationErr}
+			store := &scopeRecycleStore{initial: []Sandbox{second, first}, claimErrors: map[int64]error{1: firstErr, 2: secondErr}, confirmErr: confirmationErr}
 			wantCauses, wantClaims, wantReads := []error{firstErr, secondErr, confirmationErr}, 2, 2
 			if cancel {
 				store.cancelOnClaim = cancelCtx
@@ -708,6 +710,9 @@ func TestRecycleByScopeRetainsFailuresWithoutSkippingOtherItems(t *testing.T) {
 			}
 			if store.queues != 2 || store.claims != wantClaims || store.reads != wantReads {
 				t.Fatalf("recycle queue=%d claims=%d reads=%d, want queue=2 claims=%d reads=%d", store.queues, store.claims, store.reads, wantClaims, wantReads)
+			}
+			if !slices.Equal(store.queueIDs, []int64{1, 2}) {
+				t.Fatalf("scope recycle locked sandboxes out of ID order: %v", store.queueIDs)
 			}
 		})
 	}

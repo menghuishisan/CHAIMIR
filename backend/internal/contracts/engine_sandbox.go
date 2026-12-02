@@ -356,6 +356,7 @@ type SandboxAuthorizedAccountsRequest struct {
 	SandboxID            int64   `json:"sandbox_id"`
 	SourceRef            string  `json:"source_ref"`
 	AuthorizedAccountIDs []int64 `json:"authorized_account_ids"`
+	RestrictOnly         bool    `json:"restrict_only"` // 与现有授权取交集，不补授权。
 }
 
 // SandboxChainDeployRequest 是统一链部署能力的内部请求。
@@ -412,6 +413,10 @@ type SandboxReadService interface {
 	Stats(ctx context.Context, tenantID int64) (SandboxQuotaStats, error)
 }
 
+// PreparedSandboxCreation registers a new sandbox with the binding's current shared accounts.
+// It requires the caller's same-database, same-tenant transaction.
+type PreparedSandboxCreation func(context.Context, []int64) (SandboxInfo, error)
+
 // SandboxService 是 M2 沙箱引擎对 M3/M7/M8/M9 暴露的标准能力契约。
 type SandboxService interface {
 	SandboxReadService
@@ -425,6 +430,8 @@ type SandboxService interface {
 	ValidateSandboxTemplate(ctx context.Context, req SandboxCreateRequest) error
 	// CreateSandbox 提交后返回受理快照并异步启动。contest-battle 每次独立创建；其余 source_ref=scope_ref 请求复用已有沙箱。
 	CreateSandbox(ctx context.Context, req SandboxCreateRequest) (SandboxInfo, error)
+	// PrepareBoundSandbox performs non-transactional preflight without granting access or recording a sandbox.
+	PrepareBoundSandbox(ctx context.Context, req SandboxCreateRequest) (PreparedSandboxCreation, error)
 	// GetSandbox 查询单个沙箱当前状态与工具接入信息。
 	GetSandbox(ctx context.Context, tenantID, sandboxID int64) (SandboxInfo, error)
 	// GetSandboxBySourceRef 按业务稳定来源引用读取仍未销毁的沙箱,供竞赛/实验页面恢复服务端状态。

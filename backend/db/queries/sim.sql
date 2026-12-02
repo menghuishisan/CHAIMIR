@@ -311,10 +311,18 @@ WHERE tenant_id = $1 AND id = $2 AND source_ref = $4
 RETURNING id, tenant_id, package_id, source_ref, scope_ref, owner_account_id, shared_account_ids, seed, init_params, compute, status, created_at, updated_at;
 
 -- name: ArchiveSimSessionsByScopeRef :many
-UPDATE sim_session
+WITH locked AS MATERIALIZED (
+    SELECT candidate.id AS session_id
+    FROM sim_session AS candidate
+    WHERE candidate.tenant_id = $1 AND candidate.scope_ref = $2 AND candidate.source_ref = $3
+    ORDER BY candidate.id
+    FOR UPDATE OF candidate
+)
+UPDATE sim_session AS target
 SET status = 2, updated_at = now()
-WHERE tenant_id = $1 AND scope_ref = $2 AND source_ref = $3
-RETURNING id, tenant_id, package_id, source_ref, scope_ref, owner_account_id, shared_account_ids, seed, init_params, compute, status, created_at, updated_at;
+FROM locked
+WHERE target.tenant_id = $1 AND target.id = locked.session_id
+RETURNING target.id, target.tenant_id, target.package_id, target.source_ref, target.scope_ref, target.owner_account_id, target.shared_account_ids, target.seed, target.init_params, target.compute, target.status, target.created_at, target.updated_at;
 
 -- name: GetLastSimAction :one
 SELECT id, tenant_id, session_id, seq, at_tick, event_type, payload, created_at

@@ -28,6 +28,7 @@ type Store interface {
 	PlatformCatalogStore
 	CloneTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	AuthorizationTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error, notify func(context.Context) error) error
+	BindCreationTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error, notify func(context.Context) error) error
 	TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	PrivilegedTx(ctx context.Context, fn func(context.Context, TxStore) error) error
 }
@@ -53,6 +54,7 @@ type TxStore interface {
 	GetCompositionSnapshot(ctx context.Context, compositionDigest string) ([]byte, error)
 	UpsertCompositionSnapshot(ctx context.Context, compositionDigest string, snapshot []byte) error
 	GetCompositionPrepullForUpdate(ctx context.Context, runtimeImageID int64, compositionDigest string) (CompositionPrepull, error)
+	GetCompositionPrepullForShare(ctx context.Context, runtimeImageID int64, compositionDigest string) (CompositionPrepull, error)
 	StartCompositionPrepull(ctx context.Context, id, runtimeImageID int64, compositionDigest, attemptID string, imageClosure, detail []byte) (CompositionPrepull, error)
 	UpdateCompositionPrepull(ctx context.Context, runtimeImageID int64, compositionDigest, attemptID string, status int16, daemonsetName string, desiredNodes, readyNodes int32, detail []byte) (CompositionPrepull, error)
 	InvalidateCompositionPrepullByRuntime(ctx context.Context, runtimeID int64, detail []byte) error
@@ -183,6 +185,19 @@ func (s *store) AuthorizationTx(ctx context.Context, tenantID int64, fn func(con
 	return s.database.WithTenantMutationTxID(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
 		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
 	}, notify)
+}
+
+func (s *store) BindCreationTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error, notify func(context.Context) error) error {
+	if s == nil || s.database == nil {
+		return fmt.Errorf("sandbox store 未初始化")
+	}
+	joined, err := s.database.JoinTenantMutationTx(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
+		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
+	}, notify)
+	if err == nil && !joined {
+		return fmt.Errorf("绑定沙箱需要调用方的同租户事务")
+	}
+	return err
 }
 
 // PrivilegedTx 用于后台回收扫描本模块租户表候选,不得作为普通业务路径使用。
@@ -406,6 +421,14 @@ func (s *txStore) UpsertCompositionSnapshot(ctx context.Context, compositionDige
 // GetCompositionPrepullForUpdate 锁定某个组合摘要的预拉取证明。
 func (s *txStore) GetCompositionPrepullForUpdate(ctx context.Context, runtimeImageID int64, compositionDigest string) (CompositionPrepull, error) {
 	row, err := s.q.GetCompositionPrepullForUpdate(ctx, sqlcgen.GetCompositionPrepullForUpdateParams{RuntimeImageID: runtimeImageID, CompositionDigest: compositionDigest})
+	if err != nil {
+		return CompositionPrepull{}, err
+	}
+	return compositionPrepullFromRow(row), nil
+}
+
+func (s *txStore) GetCompositionPrepullForShare(ctx context.Context, runtimeImageID int64, compositionDigest string) (CompositionPrepull, error) {
+	row, err := s.q.GetCompositionPrepullForShare(ctx, sqlcgen.GetCompositionPrepullForShareParams{RuntimeImageID: runtimeImageID, CompositionDigest: compositionDigest})
 	if err != nil {
 		return CompositionPrepull{}, err
 	}

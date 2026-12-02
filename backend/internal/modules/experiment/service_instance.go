@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -20,10 +19,9 @@ import (
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
-	"chaimir/pkg/logging"
 )
 
-// CreateInstance 在事务外准备沙箱，再原子登记仿真会话及全部资源引用。
+// CreateInstance 在事务外预检，再原子登记引擎资源及其引用。
 func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req CreateInstanceRequest) (InstanceDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
@@ -61,9 +59,18 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		existing, err := tx.GetEntryInstance(ctx, id.TenantID, experimentID, id.AccountID, req.GroupID.Int64())
 		if err == nil {
 			switch existing.Status {
-			case InstanceStatusCreating, InstanceStatusRunning, InstanceStatusPaused, InstanceStatusError, InstanceStatusReleased:
+			case InstanceStatusCreating, InstanceStatusRunning, InstanceStatusPaused, InstanceStatusReleased:
 				inst = existing
 				return nil
+			case InstanceStatusError:
+				owns, err := instanceOwnerStillInGroup(ctx, tx, existing)
+				if err != nil {
+					return err
+				}
+				if owns {
+					inst = existing
+					return nil
+				}
 			}
 		} else if !db.IsNoRows(err) {
 			return err
@@ -90,13 +97,9 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		}
 		return s.GetInstance(ctx, inst.ID)
 	}
-	sandboxes, pendingSims, createErr := s.prepareInitialResources(createCtx, exp, inst)
+	pending, createErr := s.prepareInitialResources(createCtx, exp, inst)
 	if createErr != nil {
-		cleanupErr := s.destroyCreatedSandboxes(ctx, inst, sandboxes)
-		if cleanupErr == nil {
-			sandboxes = nil
-		}
-		return InstanceDTO{}, errors.Join(createErr, cleanupErr, s.failInstanceCreation(ctx, inst, sandboxes))
+		return InstanceDTO{}, errors.Join(createErr, s.failInstanceCreation(ctx, inst))
 	}
 	var bound ExperimentInstance
 	if err := s.store.TenantTx(createCtx, id.TenantID, func(ctx context.Context, tx TxStore) error {
@@ -107,21 +110,17 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		if current.ScopeRef != inst.ScopeRef || current.Status != InstanceStatusCreating {
 			return apperr.ErrExperimentInstanceStateInvalid
 		}
-		sims, err := s.bindEngineResources(ctx, tx, current, sandboxes, pendingSims)
+		sandboxes, sims, err := s.bindEngineResources(ctx, tx, current, pending)
 		if err != nil {
 			return err
 		}
 		bound, err = tx.UpdateInstanceResources(ctx, id.TenantID, inst.ID, inst.ScopeRef, sandboxes, sims, InstanceStatusRunning)
 		return err
 	}); err != nil {
-		if bound.ID == inst.ID && retainUnconfirmedBinding(ctx, inst, err) {
+		if bound.ID == inst.ID && errors.Is(err, db.ErrCommitOutcomeUnknown) {
 			return InstanceDTO{}, err
 		}
-		cleanupErr := s.destroyCreatedSandboxes(ctx, inst, sandboxes)
-		if cleanupErr == nil {
-			sandboxes = nil
-		}
-		return InstanceDTO{}, errors.Join(err, cleanupErr, s.failInstanceCreation(ctx, inst, sandboxes))
+		return InstanceDTO{}, errors.Join(err, s.failInstanceCreation(ctx, inst))
 	}
 	inst = bound
 	s.publishInstanceChanged(ctx, inst.TenantID, inst.ID)
@@ -132,7 +131,7 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 	return instanceDTOFromModel(inst, nil, stageDTOs(exp, inst, nil)), nil
 }
 
-func (s *Service) failInstanceCreation(ctx context.Context, inst ExperimentInstance, sandboxes []SandboxRef) error {
+func (s *Service) failInstanceCreation(ctx context.Context, inst ExperimentInstance) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(s.cfg.CleanupTimeoutSeconds)*time.Second)
 	defer cancel()
 	changed := false
@@ -144,11 +143,7 @@ func (s *Service) failInstanceCreation(ctx context.Context, inst ExperimentInsta
 		if current.ScopeRef != inst.ScopeRef || current.Status != InstanceStatusCreating {
 			return nil
 		}
-		if len(sandboxes) == 0 {
-			_, err = tx.SetInstanceStatus(ctx, inst.TenantID, inst.ID, InstanceStatusError)
-		} else {
-			_, err = tx.UpdateInstanceResources(ctx, inst.TenantID, inst.ID, inst.ScopeRef, sandboxes, nil, InstanceStatusError)
-		}
+		_, err = tx.SetInstanceStatus(ctx, inst.TenantID, inst.ID, InstanceStatusError)
 		changed = err == nil
 		return err
 	})
@@ -156,14 +151,6 @@ func (s *Service) failInstanceCreation(ctx context.Context, inst ExperimentInsta
 		s.publishInstanceChanged(ctx, inst.TenantID, inst.ID)
 	}
 	return err
-}
-
-func retainUnconfirmedBinding(ctx context.Context, inst ExperimentInstance, err error) bool {
-	if !errors.Is(err, db.ErrCommitOutcomeUnknown) {
-		return false
-	}
-	logging.ErrorContext(ctx, "experiment resource binding outcome unknown", err, slog.Int64("tenant_id", inst.TenantID), slog.Int64("instance_id", inst.ID), slog.String("scope_ref", inst.ScopeRef))
-	return true
 }
 
 // lockInstanceWithGroup 与成员变更共用小组锁；需要两把锁时始终先锁小组。
@@ -291,7 +278,7 @@ func (s *Service) GetInstance(ctx context.Context, instanceID int64) (InstanceDT
 // reconcileSandboxFailure 按 M2 权威状态对账实例启动或个性化初始化失败。
 // 事件用于及时推进状态,读取路径负责覆盖事件投递与业务引用落库之间的短暂时间差。
 func (s *Service) reconcileSandboxFailure(ctx context.Context, inst ExperimentInstance) (ExperimentInstance, error) {
-	if !instanceCanReconcileSandboxFailure(inst.Status) || len(inst.SandboxRefs) == 0 || s.sandbox == nil {
+	if inst.Status == InstanceStatusError || !instanceCanReconcileSandboxFailure(inst.Status) || len(inst.SandboxRefs) == 0 || s.sandbox == nil {
 		return inst, nil
 	}
 	for _, ref := range inst.SandboxRefs {
@@ -302,18 +289,15 @@ func (s *Service) reconcileSandboxFailure(ctx context.Context, inst ExperimentIn
 		if info.Status != contracts.SandboxStatusFailed {
 			continue
 		}
-		if err := s.recycleEngines(ctx, inst, "sandbox_startup_failed"); err != nil {
-			return ExperimentInstance{}, err
-		}
-		return s.markSandboxFailure(ctx, inst, ref.SandboxID.Int64())
+		return s.closeAndRecycleSandboxFailure(ctx, inst, ref.SandboxID.Int64())
 	}
 	return inst, nil
 }
 
-// markSandboxFailure 只推进仍引用失败沙箱的同代实例，保留期间重建或完成的状态。
-func (s *Service) markSandboxFailure(ctx context.Context, inst ExperimentInstance, sandboxID int64) (ExperimentInstance, error) {
+// closeAndRecycleSandboxFailure 在共享实例锁内关闭本代追加，再按锁定时的完整引用回收。
+func (s *Service) closeAndRecycleSandboxFailure(ctx context.Context, inst ExperimentInstance, sandboxID int64) (ExperimentInstance, error) {
 	var updated ExperimentInstance
-	changed := false
+	var closing, changed bool
 	if err := s.store.TenantTx(ctx, inst.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.GetInstanceForUpdate(ctx, inst.TenantID, inst.ID)
 		if err != nil {
@@ -323,16 +307,22 @@ func (s *Service) markSandboxFailure(ctx context.Context, inst ExperimentInstanc
 		if current.ScopeRef != inst.ScopeRef || !instanceCanReconcileSandboxFailure(current.Status) || !instanceOwnsSandbox(current, sandboxID) {
 			return nil
 		}
-		updated, err = tx.SetInstanceStatus(ctx, inst.TenantID, inst.ID, InstanceStatusError)
-		changed = err == nil && current.Status != updated.Status
+		closing = true
+		if current.Status != InstanceStatusError {
+			updated, err = tx.SetInstanceStatus(ctx, inst.TenantID, inst.ID, InstanceStatusError)
+			changed = err == nil
+		}
 		return err
 	}); err != nil {
 		return ExperimentInstance{}, err
 	}
+	if !closing {
+		return updated, nil
+	}
 	if changed {
 		s.publishInstanceChanged(ctx, updated.TenantID, updated.ID)
 	}
-	return updated, nil
+	return updated, s.recycleEngines(ctx, updated, "sandbox_startup_failed")
 }
 
 // instanceCanReconcileSandboxFailure 列出仍可能持有启动资源的实例状态。
@@ -398,26 +388,25 @@ func (s *Service) GetProgress(ctx context.Context, instanceID int64) (ProgressDT
 
 // PauseInstance 暂停实验实例并通知 M2 暂停已有沙箱。
 func (s *Service) PauseInstance(ctx context.Context, instanceID int64) (InstanceDTO, error) {
-	return s.controlInstance(ctx, instanceID, InstanceStatusPaused, func(ctx context.Context, inst *ExperimentInstance) ([]pendingSimSession, error) {
+	return s.controlInstance(ctx, instanceID, InstanceStatusPaused, func(ctx context.Context, inst *ExperimentInstance) (pendingEngineResources, error) {
 		if s.sandbox == nil && len(inst.SandboxRefs) > 0 {
-			return nil, apperr.ErrExperimentSandboxUnavailable
+			return pendingEngineResources{}, apperr.ErrExperimentSandboxUnavailable
 		}
 		for _, ref := range inst.SandboxRefs {
 			if err := s.sandbox.PauseSandbox(ctx, contracts.SandboxControlRequest{TenantID: inst.TenantID, SandboxID: ref.SandboxID.Int64(), SourceRef: inst.SourceRef}); err != nil {
-				return nil, apperr.ErrExperimentSandboxUnavailable.WithCause(err)
+				return pendingEngineResources{}, apperr.ErrExperimentSandboxUnavailable.WithCause(err)
 			}
 		}
-		return nil, nil
+		return pendingEngineResources{}, nil
 	})
 }
 
 // ResumeInstance 恢复暂停实例;环境已释放时按 source_ref 重建引擎资源。
 func (s *Service) ResumeInstance(ctx context.Context, instanceID int64) (InstanceDTO, error) {
-	return s.controlInstance(ctx, instanceID, InstanceStatusRunning, func(ctx context.Context, inst *ExperimentInstance) ([]pendingSimSession, error) {
+	return s.controlInstance(ctx, instanceID, InstanceStatusRunning, func(ctx context.Context, inst *ExperimentInstance) (pendingEngineResources, error) {
 		if inst.Status == InstanceStatusReleased || inst.Status == InstanceStatusError {
-			previous := *inst
 			if err := s.recycleEngines(ctx, *inst, "resume_recovery"); err != nil {
-				return nil, err
+				return pendingEngineResources{}, err
 			}
 			// 资源释放后恢复属于新的运行代次:source_ref 继续代表同一实验实例,
 			// scope_ref 改为新的唯一值,供 M2/M4 精确回收本次重建资源。
@@ -428,34 +417,22 @@ func (s *Service) ResumeInstance(ctx context.Context, instanceID int64) (Instanc
 				exp, err = tx.GetExperiment(ctx, inst.TenantID, inst.ExperimentID)
 				return err
 			}); err != nil {
-				return nil, err
+				return pendingEngineResources{}, err
 			}
 			if err := s.applySavedWorkspaceArchives(ctx, &exp, *inst); err != nil {
-				return nil, err
+				return pendingEngineResources{}, err
 			}
-			var err error
-			var pending []pendingSimSession
-			inst.SandboxRefs, pending, err = s.prepareInitialResources(ctx, exp, *inst)
-			inst.SimSessionRefs = nil
-			if err != nil {
-				if recycleErr := s.recycleEngines(ctx, *inst, "resume_failed"); recycleErr != nil {
-					_, statusErr := s.saveInstanceControl(ctx, previous, *inst, InstanceStatusError, nil)
-					return nil, errors.Join(err, recycleErr, statusErr)
-				}
-				inst.SandboxRefs, inst.SimSessionRefs = nil, nil
-				return nil, err
-			}
-			return pending, nil
+			return s.prepareInitialResources(ctx, exp, *inst)
 		}
 		if s.sandbox == nil && len(inst.SandboxRefs) > 0 {
-			return nil, apperr.ErrExperimentSandboxUnavailable
+			return pendingEngineResources{}, apperr.ErrExperimentSandboxUnavailable
 		}
 		for _, ref := range inst.SandboxRefs {
 			if err := s.sandbox.ResumeSandbox(ctx, contracts.SandboxControlRequest{TenantID: inst.TenantID, SandboxID: ref.SandboxID.Int64(), SourceRef: inst.SourceRef}); err != nil {
-				return nil, apperr.ErrExperimentResumeFailed.WithCause(err)
+				return pendingEngineResources{}, apperr.ErrExperimentResumeFailed.WithCause(err)
 			}
 		}
-		return nil, nil
+		return pendingEngineResources{}, nil
 	})
 }
 
@@ -607,7 +584,7 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 	return s.recycleInstances(ctx, items, "lifecycle_recycle")
 }
 
-func (s *Service) controlInstance(ctx context.Context, instanceID int64, next int16, beforeSave func(context.Context, *ExperimentInstance) ([]pendingSimSession, error)) (InstanceDTO, error) {
+func (s *Service) controlInstance(ctx context.Context, instanceID int64, next int16, beforeSave func(context.Context, *ExperimentInstance) (pendingEngineResources, error)) (InstanceDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return InstanceDTO{}, err
@@ -621,6 +598,14 @@ func (s *Service) controlInstance(ctx context.Context, instanceID int64, next in
 		if err := ensureInstanceAccess(ctx, tx, id.AccountID, inst); err != nil {
 			return err
 		}
+		if next == InstanceStatusRunning && inst.Status == InstanceStatusError && inst.GroupID > 0 {
+			if _, err := tx.GetGroupForUpdate(ctx, inst.TenantID, inst.GroupID); err != nil {
+				return err
+			}
+			if err := ensureCurrentGroupFailure(ctx, tx, inst); err != nil {
+				return err
+			}
+		}
 		return validateInstanceTransition(inst.Status, next)
 	}); err != nil {
 		return InstanceDTO{}, err
@@ -632,12 +617,6 @@ func (s *Service) controlInstance(ctx context.Context, instanceID int64, next in
 	}
 	updated, err := s.saveInstanceControl(ctx, previous, inst, next, pending)
 	if err != nil {
-		if inst.ScopeRef != previous.ScopeRef {
-			if updated.ID == inst.ID && retainUnconfirmedBinding(ctx, inst, err) {
-				return InstanceDTO{}, err
-			}
-			err = errors.Join(err, s.recycleEngines(ctx, inst, "resume_persist_failed"))
-		}
 		return InstanceDTO{}, err
 	}
 	s.publishInstanceChanged(ctx, updated.TenantID, updated.ID)
@@ -645,7 +624,7 @@ func (s *Service) controlInstance(ctx context.Context, instanceID int64, next in
 }
 
 // saveInstanceControl 拒绝过期操作；新作用域及其资源、状态必须一次提交。
-func (s *Service) saveInstanceControl(ctx context.Context, previous, pending ExperimentInstance, next int16, sessions []pendingSimSession) (ExperimentInstance, error) {
+func (s *Service) saveInstanceControl(ctx context.Context, previous, pending ExperimentInstance, next int16, resources pendingEngineResources) (ExperimentInstance, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ExperimentInstance{}, err
@@ -663,13 +642,20 @@ func (s *Service) saveInstanceControl(ctx context.Context, previous, pending Exp
 			return err
 		}
 		if pending.ScopeRef != previous.ScopeRef {
-			binding := pending
-			binding.GroupID = current.GroupID
-			pending.SimSessionRefs, err = s.bindEngineResources(ctx, tx, binding, pending.SandboxRefs, sessions)
+			if current.Status == InstanceStatusError && current.GroupID > 0 {
+				if err := ensureCurrentGroupFailure(ctx, tx, current); err != nil {
+					return err
+				}
+			}
+			binding := current
+			binding.ScopeRef = pending.ScopeRef
+			sandboxes, sims, err := s.bindEngineResources(ctx, tx, binding, resources)
 			if err != nil {
 				return err
 			}
-			updated, err = tx.UpdateInstanceResources(ctx, id.TenantID, current.ID, pending.ScopeRef, pending.SandboxRefs, pending.SimSessionRefs, next)
+			var writeErr error
+			updated, writeErr = tx.UpdateInstanceResources(ctx, id.TenantID, current.ID, binding.ScopeRef, sandboxes, sims, next)
+			return writeErr
 		} else {
 			updated, err = tx.SetInstanceStatus(ctx, id.TenantID, current.ID, next)
 		}
@@ -753,7 +739,7 @@ func (s *Service) recycleEngines(ctx context.Context, inst ExperimentInstance, r
 	return nil
 }
 
-// HandleSandboxFailed 消费 M2 启动或个性化初始化失败事件,先补偿作用域资源再写实例错误态。
+// HandleSandboxFailed 消费 M2 启动或个性化初始化失败事件。
 func (s *Service) HandleSandboxFailed(ctx context.Context, event contracts.SandboxFailedEvent) error {
 	if event.TenantID <= 0 || event.SandboxID <= 0 || !validExperimentSourceRef(event.SourceRef) || !auth.ValidScopeRef(event.ScopeRef) {
 		return apperr.ErrExperimentSourceRefInvalid
@@ -772,11 +758,38 @@ func (s *Service) HandleSandboxFailed(ctx context.Context, event contracts.Sandb
 	if inst.ID == 0 || inst.ScopeRef != event.ScopeRef || !instanceCanReconcileSandboxFailure(inst.Status) || !instanceOwnsSandbox(inst, event.SandboxID) {
 		return nil
 	}
-	if err := s.recycleEngines(ctx, inst, "sandbox_startup_failed"); err != nil {
+	_, err := s.closeAndRecycleSandboxFailure(ctx, inst, event.SandboxID)
+	return err
+}
+
+func instanceOwnerStillInGroup(ctx context.Context, tx TxStore, inst ExperimentInstance) (bool, error) {
+	if inst.GroupID == 0 {
+		return true, nil
+	}
+	members, err := tx.ListGroupMembers(ctx, inst.TenantID, inst.GroupID)
+	return canAccessInstance(inst.OwnerAccountID, inst, members), err
+}
+
+// ensureCurrentGroupFailure requires the group lock, shared with entry and removal.
+func ensureCurrentGroupFailure(ctx context.Context, tx TxStore, inst ExperimentInstance) error {
+	current, err := tx.GetEntryInstance(ctx, inst.TenantID, inst.ExperimentID, 0, inst.GroupID)
+	if db.IsNoRows(err) {
+		return apperr.ErrExperimentInstanceStateInvalid
+	}
+	if err != nil {
 		return err
 	}
-	_, err := s.markSandboxFailure(ctx, inst, event.SandboxID)
-	return err
+	if current.ID != inst.ID || current.Status != InstanceStatusError || !sameInstanceResources(current, inst) {
+		return apperr.ErrExperimentInstanceStateInvalid
+	}
+	owns, err := instanceOwnerStillInGroup(ctx, tx, current)
+	if err != nil {
+		return err
+	}
+	if !owns {
+		return apperr.ErrExperimentInstanceAccessDenied
+	}
+	return nil
 }
 
 // ensureInstanceAccess 校验当前账号对实例拥有者或小组成员身份。

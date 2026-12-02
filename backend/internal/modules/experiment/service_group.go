@@ -98,7 +98,7 @@ func (s *Service) UpsertGroupMember(ctx context.Context, groupID int64, req Upse
 			return err
 		}
 		if instanceErr == nil {
-			if err := s.syncResourceAuthorizations(ctx, tx, activeInstance, activeInstance.SandboxRefs, activeInstance.SimSessionRefs); err != nil {
+			if err := s.syncResourceAuthorizations(ctx, tx, activeInstance, false); err != nil {
 				return err
 			}
 		}
@@ -149,12 +149,17 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 		if err := s.ensureTeacherCanManage(ctx, id.AccountID, exp); err != nil {
 			return err
 		}
-		activeInstance, instanceErr := tx.GetActiveGroupInstance(ctx, id.TenantID, currentGroup.ExperimentID, groupID)
-		if instanceErr != nil && !db.IsNoRows(instanceErr) {
-			return instanceErr
+		currentInstance, err := tx.GetEntryInstance(ctx, id.TenantID, currentGroup.ExperimentID, 0, groupID)
+		if err != nil && !db.IsNoRows(err) {
+			return err
 		}
-		if instanceErr == nil {
-			if activeInstance.OwnerAccountID == studentID {
+		syncRecoverable := false
+		if err == nil {
+			switch currentInstance.Status {
+			case InstanceStatusCreating, InstanceStatusRunning, InstanceStatusPaused, InstanceStatusReleased, InstanceStatusError:
+				syncRecoverable = true
+			}
+			if currentInstance.OwnerAccountID == studentID && syncRecoverable {
 				return apperr.ErrExperimentGroupOwnerLocked
 			}
 		}
@@ -165,8 +170,8 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 		if err != nil {
 			return err
 		}
-		if instanceErr == nil {
-			if err := s.syncResourceAuthorizations(ctx, tx, activeInstance, activeInstance.SandboxRefs, activeInstance.SimSessionRefs); err != nil {
+		if syncRecoverable {
+			if err := s.syncResourceAuthorizations(ctx, tx, currentInstance, true); err != nil {
 				return err
 			}
 		}

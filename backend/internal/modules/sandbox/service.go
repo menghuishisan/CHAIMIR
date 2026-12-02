@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -277,33 +278,9 @@ func (s *Service) CreateSandbox(ctx context.Context, req contracts.SandboxCreate
 				return nil
 			}
 		}
-		resolved, err := s.resolveSandboxCreateDependencies(ctx, tx, input, true)
-		if err != nil {
-			return err
-		}
-		if err := requireCompositionPrepull(ctx, tx, resolved.Plan.Runtimes, input.CompositionSnapshot.Digest); err != nil {
-			return err
-		}
-		sb, err := s.createSandboxRecord(ctx, tx, input, sharedAccountIDs, resolved.Quota)
-		if err != nil {
-			return err
-		}
-		detail, err := jsonBytes(map[string]any{
-			"runtime_instances": runtimePlanAuditCodes(resolved.Plan.Runtimes),
-			"source_ref":        input.SourceRef,
-		})
-		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), input.TenantID, sb.ID, EventTypeCreate, detail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		created = sb
-		accepted, err = s.sandboxInfo(ctx, sb)
-		if err != nil {
-			return err
-		}
-		return s.writeSystemAudit(ctx, input.TenantID, "sandbox.create", "sandbox", sb.ID, map[string]any{"source_ref": input.SourceRef})
+		var err error
+		created, accepted, err = s.acceptSandbox(ctx, tx, input, sharedAccountIDs)
+		return err
 	}); err != nil {
 		if idempotentSource && errors.Is(err, apperr.ErrConflict) {
 			return s.singletonSandboxInfo(ctx, input.TenantID, input.ScopeRef)
@@ -313,9 +290,77 @@ func (s *Service) CreateSandbox(ctx context.Context, req contracts.SandboxCreate
 	if existingID > 0 {
 		return s.GetSandbox(ctx, input.TenantID, existingID)
 	}
-	s.scheduleSandboxStart(ctx, created.TenantID, created.ID)
-	s.broadcastProgress(ctx, input.TenantID, created.ID, SandboxPhaseAllocating, SandboxStatusCreating, logging.TraceFromContext(ctx))
+	s.startAcceptedSandbox(ctx, created)
 	return accepted, nil
+}
+
+// PrepareBoundSandbox defers all persistent effects to the adopting transaction.
+func (s *Service) PrepareBoundSandbox(ctx context.Context, req contracts.SandboxCreateRequest) (contracts.PreparedSandboxCreation, error) {
+	digest, err := contracts.CanonicalSnapshotDigest(req.CompositionSnapshot)
+	if err != nil || req.CompositionSnapshot.Digest != digest {
+		return nil, apperr.ErrSandboxCreateRequestInvalid
+	}
+	input := normalizeSandboxCreateRequest(req)
+	if err := validateCreateRequest(input); err != nil {
+		return nil, err
+	}
+	if len(input.AuthorizedAccountIDs) != 0 || isSingletonSandboxSource(input.SourceRef, input.ScopeRef, input.CompositionSnapshot.Spec.AccessProfile) {
+		return nil, apperr.ErrSandboxCreateRequestInvalid
+	}
+	if err := s.validateSnapshotCapability(ctx, input.SnapshotEnabled); err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, accounts []int64) (contracts.SandboxInfo, error) {
+		shared, err := normalizeSandboxSharedAccountIDs(input.OwnerAccountID, accounts)
+		if err != nil {
+			return contracts.SandboxInfo{}, err
+		}
+		var created Sandbox
+		var accepted contracts.SandboxInfo
+		err = s.store.BindCreationTx(ctx, input.TenantID, func(ctx context.Context, tx TxStore) error {
+			if err := s.validateSandboxSharedAccounts(ctx, input.TenantID, shared); err != nil {
+				return err
+			}
+			var err error
+			created, accepted, err = s.acceptSandbox(ctx, tx, input, shared)
+			return err
+		}, func(ctx context.Context) error {
+			s.startAcceptedSandbox(ctx, created)
+			return nil
+		})
+		return accepted, err
+	}, nil
+}
+
+func (s *Service) acceptSandbox(ctx context.Context, tx TxStore, input contracts.SandboxCreateRequest, shared []int64) (Sandbox, contracts.SandboxInfo, error) {
+	resolved, err := s.resolveSandboxCreateDependencies(ctx, tx, input, true)
+	if err != nil {
+		return Sandbox{}, contracts.SandboxInfo{}, err
+	}
+	if err := requireCompositionPrepull(ctx, tx, resolved.Plan.Runtimes, input.CompositionSnapshot.Digest); err != nil {
+		return Sandbox{}, contracts.SandboxInfo{}, err
+	}
+	sb, err := s.createSandboxRecord(ctx, tx, input, shared, resolved.Quota)
+	if err != nil {
+		return Sandbox{}, contracts.SandboxInfo{}, err
+	}
+	detail, err := jsonBytes(map[string]any{"runtime_instances": runtimePlanAuditCodes(resolved.Plan.Runtimes), "source_ref": input.SourceRef})
+	if err != nil {
+		return Sandbox{}, contracts.SandboxInfo{}, apperr.ErrSandboxStatePersistFailed.WithCause(err)
+	}
+	if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), input.TenantID, sb.ID, EventTypeCreate, detail); err != nil {
+		return Sandbox{}, contracts.SandboxInfo{}, apperr.ErrSandboxStatePersistFailed.WithCause(err)
+	}
+	accepted, err := s.sandboxInfo(ctx, sb)
+	if err != nil {
+		return Sandbox{}, contracts.SandboxInfo{}, err
+	}
+	return sb, accepted, s.writeSystemAudit(ctx, input.TenantID, "sandbox.create", "sandbox", sb.ID, map[string]any{"source_ref": input.SourceRef})
+}
+
+func (s *Service) startAcceptedSandbox(ctx context.Context, created Sandbox) {
+	s.scheduleSandboxStart(ctx, created.TenantID, created.ID)
+	s.broadcastProgress(ctx, created.TenantID, created.ID, SandboxPhaseAllocating, SandboxStatusCreating, logging.TraceFromContext(ctx))
 }
 
 // validateSandboxSharedAccounts 确认共享账号真实存在且全部属于目标租户,弥补数组字段无法声明逐元素外键的限制。
@@ -360,6 +405,9 @@ func (s *Service) UpdateSandboxAuthorizedAccounts(ctx context.Context, req contr
 		accountIDs, err := normalizeSandboxSharedAccountIDs(sb.OwnerAccountID, req.AuthorizedAccountIDs)
 		if err != nil {
 			return err
+		}
+		if req.RestrictOnly {
+			accountIDs = slices.DeleteFunc(accountIDs, func(id int64) bool { return !slices.Contains(sb.SharedAccountIDs, id) })
 		}
 		if err := s.validateSandboxSharedAccounts(ctx, req.TenantID, accountIDs); err != nil {
 			return err
@@ -457,7 +505,7 @@ func (s *Service) resolveSandboxCreateDependencies(ctx context.Context, tx TxSto
 
 func requireCompositionPrepull(ctx context.Context, tx TxStore, runtimes []RuntimePlan, digest string) error {
 	for _, runtime := range runtimes {
-		prepull, err := tx.GetCompositionPrepullForUpdate(ctx, runtime.Image.ID, digest)
+		prepull, err := tx.GetCompositionPrepullForShare(ctx, runtime.Image.ID, digest)
 		if err != nil {
 			return apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("读取创建组合预拉取证明失败: runtime_id=%d image_id=%d composition_digest=%s: %w", runtime.Runtime.ID, runtime.Image.ID, digest, err))
 		}

@@ -4,6 +4,7 @@ package sim
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -172,14 +173,17 @@ func (s *Service) UpdateSessionAuthorizedAccounts(ctx context.Context, req contr
 		if session.SourceRef != req.SourceRef {
 			return apperr.ErrServiceUnauthorized
 		}
-		if session.Status != SessionAvailable {
+		if session.Status != SessionAvailable && !(req.RestrictOnly && session.Status == SessionArchived) {
 			return apperr.ErrSimSessionStateInvalid
-		}
-		if err := s.validateSessionSharedAccounts(ctx, req.TenantID, req.AuthorizedAccountIDs); err != nil {
-			return err
 		}
 		accountIDs, err := normalizeSessionSharedAccountIDs(session.OwnerAccountID, req.AuthorizedAccountIDs)
 		if err != nil {
+			return err
+		}
+		if req.RestrictOnly {
+			accountIDs = slices.DeleteFunc(accountIDs, func(id int64) bool { return !slices.Contains(session.SharedAccountIDs, id) })
+		}
+		if err := s.validateSessionSharedAccounts(ctx, req.TenantID, accountIDs); err != nil {
 			return err
 		}
 		_, err = tx.UpdateSessionAuthorizedAccounts(ctx, req.TenantID, req.SessionID, req.SourceRef, accountIDs)

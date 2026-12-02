@@ -2122,7 +2122,7 @@ func (q *Queries) SumReportScores(ctx context.Context, arg SumReportScoresParams
 
 const touchExperimentInstance = `-- name: TouchExperimentInstance :one
 UPDATE experiment_instance
-SET last_active_at = now()
+SET last_active_at = CASE WHEN status = 6 THEN last_active_at ELSE now() END
 WHERE tenant_id = $1 AND id = $2
 RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
 `

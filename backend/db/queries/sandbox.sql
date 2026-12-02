@@ -130,6 +130,13 @@ FROM sandbox_composition_prepull
 WHERE runtime_image_id = $1 AND composition_digest = $2
 FOR UPDATE;
 
+-- name: GetCompositionPrepullForShare :one
+SELECT id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
+       desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
+FROM sandbox_composition_prepull
+WHERE runtime_image_id = $1 AND composition_digest = $2
+FOR SHARE;
+
 -- name: StartCompositionPrepull :one
 INSERT INTO sandbox_composition_prepull (
     id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,

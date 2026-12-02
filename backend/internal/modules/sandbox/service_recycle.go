@@ -1,10 +1,12 @@
 package sandbox
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -482,6 +484,8 @@ func (s *Service) RecycleByScopeRef(ctx context.Context, req contracts.SandboxRe
 		if err := scan(ctx, tx); err != nil {
 			return err
 		}
+		// Match the row lock order used by shared-account transactions.
+		slices.SortFunc(items, func(a, b Sandbox) int { return cmp.Compare(a.ID, b.ID) })
 		for _, item := range items {
 			if item.Status != SandboxStatusRecycling {
 				if err := validateStateTransition(item.Status, SandboxStatusRecycling); err != nil {

@@ -104,7 +104,7 @@
   post:
     tags: [experiment]
     summary: 发起实验实例
-    description: 优先返回活跃实例；否则返回最近一次可恢复的失败实例，或新建实例。
+    description: 优先返回活跃实例；否则仅当最近一次实例为失败且仍可恢复时返回原实例，其余情况新建。
     operationId: experimentCreateInstance
     x-chaimir-audience: student
     security: [{ bearerAuth: [] }]

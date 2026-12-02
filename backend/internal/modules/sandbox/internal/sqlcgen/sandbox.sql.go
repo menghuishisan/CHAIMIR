@@ -827,6 +827,41 @@ func (q *Queries) FinishRuntimeSelftest(ctx context.Context, arg FinishRuntimeSe
 	return i, err
 }
 
+const getCompositionPrepullForShare = `-- name: GetCompositionPrepullForShare :one
+SELECT id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
+       desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
+FROM sandbox_composition_prepull
+WHERE runtime_image_id = $1 AND composition_digest = $2
+FOR SHARE
+`
+
+type GetCompositionPrepullForShareParams struct {
+	RuntimeImageID    int64  `json:"runtime_image_id"`
+	CompositionDigest string `json:"composition_digest"`
+}
+
+func (q *Queries) GetCompositionPrepullForShare(ctx context.Context, arg GetCompositionPrepullForShareParams) (SandboxCompositionPrepull, error) {
+	row := q.db.QueryRow(ctx, getCompositionPrepullForShare, arg.RuntimeImageID, arg.CompositionDigest)
+	var i SandboxCompositionPrepull
+	err := row.Scan(
+		&i.ID,
+		&i.RuntimeImageID,
+		&i.CompositionDigest,
+		&i.Status,
+		&i.AttemptID,
+		&i.DaemonsetName,
+		&i.ImageClosure,
+		&i.DesiredNodes,
+		&i.ReadyNodes,
+		&i.Detail,
+		&i.StartedAt,
+		&i.CompletedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getCompositionPrepullForUpdate = `-- name: GetCompositionPrepullForUpdate :one
 SELECT id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
        desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
