@@ -90,7 +90,7 @@ type TxStore interface {
 	CompleteExpiredSandboxSnapshotCleanup(ctx context.Context, tenantID, sandboxID int64, leaseToken string) (bool, error)
 	StartRetainedSandbox(ctx context.Context, tenantID, sandboxID int64) (bool, error)
 	QueueSandboxRecycle(ctx context.Context, tenantID, sandboxID int64, expectedStatus int16) (bool, error)
-	MarkIdleSandboxes(ctx context.Context) ([]Sandbox, error)
+	MarkIdleSandboxes(ctx context.Context) error
 	ListSnapshotCleanupCandidates(ctx context.Context, limit int32) ([]Sandbox, error)
 	UpdateSandboxPhaseStatus(ctx context.Context, tenantID, sandboxID int64, phase, status int16) (Sandbox, error)
 	MarkSandboxActive(ctx context.Context, tenantID, sandboxID int64) (Sandbox, error)
@@ -897,12 +897,8 @@ func (s *txStore) QueueSandboxRecycle(ctx context.Context, tenantID, sandboxID i
 }
 
 // MarkIdleSandboxes 将超时的运行中沙箱标记为空闲。
-func (s *txStore) MarkIdleSandboxes(ctx context.Context) ([]Sandbox, error) {
-	rows, err := s.q.MarkIdleSandboxes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return sandboxRows(rows)
+func (s *txStore) MarkIdleSandboxes(ctx context.Context) error {
+	return s.q.MarkIdleSandboxes(ctx)
 }
 
 // ListSnapshotCleanupCandidates 查询快照保留到期候选。

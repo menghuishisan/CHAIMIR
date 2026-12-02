@@ -1947,69 +1947,28 @@ func (q *Queries) LockSandboxChain(ctx context.Context, dollar_1 int64) error {
 	return err
 }
 
-const markIdleSandboxes = `-- name: MarkIdleSandboxes :many
-UPDATE sandbox s
+const markIdleSandboxes = `-- name: MarkIdleSandboxes :exec
+WITH candidates AS MATERIALIZED (
+    SELECT s.id
+    FROM sandbox AS s
+    JOIN tenant_quota AS tq ON tq.tenant_id = s.tenant_id
+    WHERE s.status = 2
+      AND s.keep_alive = false
+      AND s.phase IN (2, 4)
+      AND (s.resource_lease_until IS NULL OR s.resource_lease_until <= now())
+      AND s.last_active_at <= now() - make_interval(mins => tq.idle_timeout_min)
+    ORDER BY s.id
+    FOR NO KEY UPDATE OF s SKIP LOCKED
+)
+UPDATE sandbox AS target
 SET status = 8, updated_at = now()
-FROM tenant_quota tq
-WHERE tq.tenant_id = s.tenant_id
-  AND s.status = 2
-  AND s.keep_alive = false
-  AND s.phase IN (2, 4)
-  AND (s.resource_lease_until IS NULL OR s.resource_lease_until <= now())
-  AND s.last_active_at <= now() - make_interval(mins => tq.idle_timeout_min)
-RETURNING s.id, s.tenant_id, s.namespace, s.source_ref, s.scope_ref, s.composition_digest, s.composition_snapshot, s.access_profile, s.owner_account_id, s.shared_account_ids, s.phase, s.status, s.keep_alive, s.snapshot_enabled, s.code_storage_key, s.code_hash, s.recycle_saved, s.workspace_revision, s.init_code_ref, s.init_script_ref, s.snapshot_ref, s.snapshot_domains, s.snapshot_created_at, s.snapshot_expire_at, s.keep_alive_until, s.last_active_at, s.expire_at, s.resource_lease_token, s.resource_lease_until, s.created_at, s.updated_at
+FROM candidates
+WHERE target.id = candidates.id
 `
 
-func (q *Queries) MarkIdleSandboxes(ctx context.Context) ([]Sandbox, error) {
-	rows, err := q.db.Query(ctx, markIdleSandboxes)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []Sandbox{}
-	for rows.Next() {
-		var i Sandbox
-		if err := rows.Scan(
-			&i.ID,
-			&i.TenantID,
-			&i.Namespace,
-			&i.SourceRef,
-			&i.ScopeRef,
-			&i.CompositionDigest,
-			&i.CompositionSnapshot,
-			&i.AccessProfile,
-			&i.OwnerAccountID,
-			&i.SharedAccountIds,
-			&i.Phase,
-			&i.Status,
-			&i.KeepAlive,
-			&i.SnapshotEnabled,
-			&i.CodeStorageKey,
-			&i.CodeHash,
-			&i.RecycleSaved,
-			&i.WorkspaceRevision,
-			&i.InitCodeRef,
-			&i.InitScriptRef,
-			&i.SnapshotRef,
-			&i.SnapshotDomains,
-			&i.SnapshotCreatedAt,
-			&i.SnapshotExpireAt,
-			&i.KeepAliveUntil,
-			&i.LastActiveAt,
-			&i.ExpireAt,
-			&i.ResourceLeaseToken,
-			&i.ResourceLeaseUntil,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+func (q *Queries) MarkIdleSandboxes(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, markIdleSandboxes)
+	return err
 }
 
 const markSandboxActive = `-- name: MarkSandboxActive :one

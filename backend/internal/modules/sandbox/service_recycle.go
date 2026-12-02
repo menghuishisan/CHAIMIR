@@ -49,7 +49,7 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 	readyDeadline := timex.Now().Add(-time.Duration(s.cfg.ReadyIdleTimeoutSeconds) * time.Second)
 	var candidates []Sandbox
 	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		if _, err := tx.MarkIdleSandboxes(ctx); err != nil {
+		if err := tx.MarkIdleSandboxes(ctx); err != nil {
 			return apperr.ErrSandboxRecycleScanFailed.WithCause(err)
 		}
 		var err error

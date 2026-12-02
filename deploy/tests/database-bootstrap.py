@@ -439,6 +439,60 @@ def sqlc_query(module, name):
     return query.strip()
 
 
+def verify_sandbox_idle_lock_skip(sql, connection, maintenance_role):
+    command, env = connection
+    first_id = 9223000000000004200
+    second_id = first_id + 1
+    ids = f"{first_id}, {second_id}"
+    mark_idle = sqlc_query("sandbox", "MarkIdleSandboxes")
+    sql(f"""
+INSERT INTO sandbox (id, tenant_id, namespace, source_ref, scope_ref, composition_digest,
+                     composition_snapshot, access_profile, owner_account_id, phase, status,
+                     code_storage_key, last_active_at, expire_at)
+SELECT fixture.id, s.tenant_id, 'ci-idle-lock-' || fixture.id, 'ci-idle-lock-' || fixture.id,
+       'ci-idle-lock-' || fixture.id, s.composition_digest, s.composition_snapshot,
+       s.access_profile, s.owner_account_id, 4, 2, '', now() - interval '1 day', now() + interval '1 hour'
+FROM sandbox s CROSS JOIN (VALUES ({first_id}), ({second_id})) AS fixture(id)
+WHERE s.namespace = 'chaimir-acceptance-sandbox-a';
+""")
+
+    def scan():
+        rows = sql(f"""
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+{maintenance_role}
+{mark_idle}
+SELECT id, status FROM sandbox WHERE id IN ({ids}) ORDER BY id;
+ROLLBACK;
+""").splitlines()
+        return [row for row in rows if row.startswith((f"{first_id}|", f"{second_id}|"))]
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor, subprocess.Popen(
+            [*command, "-q"], env=env, text=True, encoding="utf-8", stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        ) as locker:
+            try:
+                locker.stdin.write(f"BEGIN; SET LOCAL statement_timeout = '5s'; {maintenance_role}\n"
+                                   f"SELECT id FROM sandbox WHERE id = {first_id} FOR UPDATE;\n")
+                locker.stdin.flush()
+                locked = executor.submit(locker.stdout.readline).result(timeout=10).strip()
+                require(locked == str(first_id), f"expected sandbox row lock, got {locked!r}")
+                require(scan() == [f"{first_id}|2", f"{second_id}|8"],
+                        "idle scan must skip only the locked eligible sandbox")
+                locker.stdin.write("ROLLBACK;\n")
+                locker.stdin.close()
+                require(locker.wait(timeout=5) == 0, "sandbox lock session must exit cleanly")
+            finally:
+                if locker.poll() is None:
+                    locker.kill()
+                    locker.wait(timeout=5)
+        require(scan() == [f"{first_id}|8", f"{second_id}|8"],
+                "next idle scan must process the previously locked sandbox")
+    finally:
+        sql(f"DELETE FROM sandbox WHERE id IN ({ids})")
+
+
 def verify_sandbox_start_recovery(sql, maintenance_role):
     first_id = 9223000000000004000
 
@@ -928,13 +982,17 @@ def verify_database(args, host_env, cfg, psql, mode):
     for key in ("CODE", "ATTACHMENT", "REPORT", "BACKUP"):
         cfg[f"OBJECT_STORAGE_BUCKET_{key}"] += f"-{mode}"
 
-    def sql(query, *, database=None, application=False, error=None):
+    def sql_connection(*, database=None, application=False):
         username = cfg["PG_USER" if application else "PG_PRIV_USER"]
         password = cfg["PG_PASSWORD" if application else "PG_PRIV_PASSWORD"]
-        return run(psql, "-XAtw", "-h", cfg["PG_HOST"], "-p", cfg["PG_PORT"], "-U", username,
-                   "-d", database or cfg["PG_DATABASE"], "-v", "ON_ERROR_STOP=1", "-c", query,
-                   env={**host_env, "PGPASSWORD": password, "PGSSLMODE": cfg["PG_SSLMODE"],
-                        "PGCLIENTENCODING": "UTF8"}, error=error)
+        command = (psql, "-XAtw", "-h", cfg["PG_HOST"], "-p", cfg["PG_PORT"], "-U", username,
+                   "-d", database or cfg["PG_DATABASE"], "-v", "ON_ERROR_STOP=1")
+        env = {**host_env, "PGPASSWORD": password, "PGSSLMODE": cfg["PG_SSLMODE"], "PGCLIENTENCODING": "UTF8"}
+        return command, env
+
+    def sql(query, *, database=None, application=False, error=None):
+        command, env = sql_connection(database=database, application=application)
+        return run(*command, "-c", query, env=env, error=error)
 
     def migrate(command, error=None, **overrides):
         run(args.migrate, command, env={**host_env, **cfg, **overrides}, error=error)
@@ -1258,10 +1316,9 @@ SELECT 1, tenant_id, id, source_ref, scope_ref, 'ci', 'ci-sandbox', now()
 FROM sandbox WHERE namespace = 'chaimir-acceptance-sandbox-a' AND tenant_id = {SCHOOL_ID};
 RESET ROLE;
 {sandbox_role}
-UPDATE sandbox s SET status = 8 FROM tenant_quota q
-WHERE q.tenant_id = s.tenant_id AND s.status = 2 AND s.namespace = 'chaimir-acceptance-sandbox-a'
-  AND s.last_active_at <= now() - make_interval(mins => q.idle_timeout_min)
-RETURNING s.tenant_id, s.status;
+{sqlc_query('sandbox', 'MarkIdleSandboxes')}
+SELECT tenant_id, status FROM sandbox
+WHERE namespace = 'chaimir-acceptance-sandbox-a' AND tenant_id = {SCHOOL_ID};
 WITH candidate AS (SELECT id FROM sandbox_recycle_outbox WHERE id = 1 AND status = 1 FOR UPDATE SKIP LOCKED)
 UPDATE sandbox_recycle_outbox o SET status = 2, lease_token = 'ci-sandbox', lease_until = now() + interval '1 minute'
 FROM candidate c WHERE o.id = c.id RETURNING o.id, o.status;
@@ -1447,6 +1504,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
     verify_session_schema(sql)
     verify_sandbox_creation_identity(sql)
     verify_sandbox_start_recovery(sql, sandbox_role)
+    verify_sandbox_idle_lock_skip(sql, sql_connection(), sandbox_role)
     seeded = verify_seed()
     verify_inbox_unread(sql, notify_role)
     verify_submission_read(sql)

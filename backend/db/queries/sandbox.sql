@@ -433,17 +433,23 @@ WHERE tenant_id = sqlc.arg(tenant_id)
   AND status = sqlc.arg(expected_status)::smallint
   AND status <> 5;
 
--- name: MarkIdleSandboxes :many
-UPDATE sandbox s
+-- name: MarkIdleSandboxes :exec
+WITH candidates AS MATERIALIZED (
+    SELECT s.id
+    FROM sandbox AS s
+    JOIN tenant_quota AS tq ON tq.tenant_id = s.tenant_id
+    WHERE s.status = 2
+      AND s.keep_alive = false
+      AND s.phase IN (2, 4)
+      AND (s.resource_lease_until IS NULL OR s.resource_lease_until <= now())
+      AND s.last_active_at <= now() - make_interval(mins => tq.idle_timeout_min)
+    ORDER BY s.id
+    FOR NO KEY UPDATE OF s SKIP LOCKED
+)
+UPDATE sandbox AS target
 SET status = 8, updated_at = now()
-FROM tenant_quota tq
-WHERE tq.tenant_id = s.tenant_id
-  AND s.status = 2
-  AND s.keep_alive = false
-  AND s.phase IN (2, 4)
-  AND (s.resource_lease_until IS NULL OR s.resource_lease_until <= now())
-  AND s.last_active_at <= now() - make_interval(mins => tq.idle_timeout_min)
-RETURNING s.*;
+FROM candidates
+WHERE target.id = candidates.id;
 
 -- name: ListSnapshotCleanupCandidates :many
 SELECT *
