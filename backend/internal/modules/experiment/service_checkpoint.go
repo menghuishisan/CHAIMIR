@@ -231,7 +231,7 @@ func (s *Service) recordCheckpointJudgement(ctx context.Context, tenantID, taskI
 			return err
 		}
 		checkpointChanged = true
-		if inst.Status != InstanceStatusFinished && inst.Status != InstanceStatusRecycled {
+		if !inst.isSettled() {
 			return nil
 		}
 		score, err := tx.SumScores(ctx, tenantID, inst.ID)

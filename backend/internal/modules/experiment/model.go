@@ -155,6 +155,10 @@ type ExperimentInstance struct {
 	LastActiveAt   time.Time
 }
 
+func (inst ExperimentInstance) isSettled() bool {
+	return !inst.FinishedAt.IsZero()
+}
+
 // SandboxRef 保存 M7 对 M2 沙箱资源的稳定引用和工具接入摘要。
 type SandboxRef struct {
 	ComponentID string           `json:"component_id"`

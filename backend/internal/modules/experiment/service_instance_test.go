@@ -360,14 +360,62 @@ func TestReportGradeRollsBackIncompleteSettlement(t *testing.T) {
 	}
 }
 
-func TestActiveReportGradeDoesNotSettleInstance(t *testing.T) {
-	store, service, ctx := newReportGradeLifecycle(t, contracts.JudgeTaskStatusRunning)
-	store.inst.Status = InstanceStatusRunning
-	service.judge = nil
+func TestUnsettledReportGradePreservesDetailWithoutCourseScore(t *testing.T) {
+	for _, status := range []int16{InstanceStatusRunning, InstanceStatusRecycling, InstanceStatusRecycled} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			store, service, ctx := newReportGradeLifecycle(t, contracts.JudgeTaskStatusRunning)
+			store.inst.Status, store.inst.FinishedAt = status, time.Time{}
+			score := float64(20)
+			got, err := service.GradeReport(ctx, 51, GradeReportRequest{ManualScore: &score, SubmittedAt: store.report.SubmittedAt})
+			if err != nil || got.Status != ReportStatusGraded || got.ManualScore == nil || *got.ManualScore != score || store.scoreReads != 0 || len(store.outbox) != 0 {
+				t.Fatalf("report grade incorrectly settled a recycled or unfinished instance: report=%+v, error=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestSettledReportGradePublishesPendingChangeWithSameScore(t *testing.T) {
+	store, service, ctx := newReportGradeLifecycle(t, contracts.JudgeTaskStatusDone)
+	store.inst.Score = 10
 	score := float64(0)
-	got, err := service.GradeReport(ctx, 51, GradeReportRequest{ManualScore: &score, SubmittedAt: store.report.SubmittedAt})
-	if err != nil || got.Status != ReportStatusGraded || got.ManualScore == nil || *got.ManualScore != 0 || store.scoreReads != 0 || len(store.outbox) != 0 {
-		t.Fatalf("active report grade incorrectly settled: report=%+v, error=%v", got, err)
+	for range 2 {
+		if _, err := service.GradeReport(ctx, 51, GradeReportRequest{ManualScore: &score, SubmittedAt: store.report.SubmittedAt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(store.outbox) != 1 || store.inst.Score != 10 {
+		t.Fatalf("pending change lost or duplicated: score=%v events=%d", store.inst.Score, len(store.outbox))
+	}
+	var event contracts.ExperimentScoredEvent
+	if err := json.Unmarshal(store.outbox[0].Payload, &event); err != nil || event.Pending || event.Score != 10 {
+		t.Fatalf("grade did not clear pending on unchanged score: event=%+v err=%v", event, err)
+	}
+}
+
+func TestRecycledCheckpointResultUsesSettlementMarker(t *testing.T) {
+	for _, settled := range []bool{false, true} {
+		t.Run(fmt.Sprint(settled), func(t *testing.T) {
+			store, service, ctx := newReportGradeLifecycle(t, contracts.JudgeTaskStatusDone)
+			store.inst.Status = InstanceStatusRecycled
+			wantEvents := 1
+			if !settled {
+				store.inst.FinishedAt = time.Time{}
+				wantEvents = 0
+			}
+			const source = "experiment:2026:judge:21-101-attempted"
+			judge := service.judge.(*checkpointInputJudge)
+			task := judge.tasks[31]
+			task.SourceRef = source
+			judge.tasks[31] = task
+			for range 2 {
+				if err := service.HandleJudgeCompleted(ctx, contracts.JudgeCompletedEvent{TenantID: 5, TaskID: 31, SourceRef: source}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if store.results[0].Score != 10 || len(store.outbox) != wantEvents || store.scoreReads != wantEvents*2 {
+				t.Fatalf("checkpoint detail and settlement diverged: result=%+v score reads=%d events=%d", store.results[0], store.scoreReads, len(store.outbox))
+			}
+		})
 	}
 }
 
@@ -380,9 +428,11 @@ func TestReportUploadCompensationFollowsRegistrationOutcome(t *testing.T) {
 		name                                     string
 		writeErr, commitErr, cleanupErr, wantErr error
 		cancelBeforeCommit, committed            bool
+		settled                                  bool
 		wantDeleted                              string
 	}{
 		{name: "confirmed", committed: true, wantDeleted: previous},
+		{name: "settled unchanged score", settled: true, committed: true, wantDeleted: previous},
 		{name: "write failed", writeErr: writeErr, wantErr: writeErr, wantDeleted: candidate},
 		{name: "canceled before commit", cancelBeforeCommit: true, wantErr: context.Canceled, wantDeleted: candidate},
 		{name: "explicit rollback", commitErr: pgx.ErrTxCommitRollback, wantErr: pgx.ErrTxCommitRollback, wantDeleted: candidate},
@@ -392,7 +442,11 @@ func TestReportUploadCompensationFollowsRegistrationOutcome(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base, service, ctx := newReportGradeLifecycle(t, contracts.JudgeTaskStatusDone)
-			base.inst.Status = InstanceStatusRunning
+			if tc.settled {
+				base.inst.Score, base.report.Status = 40, ReportStatusGraded
+			} else {
+				base.inst.Status, base.inst.FinishedAt = InstanceStatusRunning, time.Time{}
+			}
 			base.report.ContentRef = "s3://report/" + previous
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
@@ -420,6 +474,15 @@ func TestReportUploadCompensationFollowsRegistrationOutcome(t *testing.T) {
 			}
 			if store.report.ContentRef != wantRef {
 				t.Fatalf("registered reference = %s, want %s", store.report.ContentRef, wantRef)
+			}
+			if tc.settled {
+				if len(store.outbox) != 1 || store.inst.Score != 40 {
+					t.Fatalf("resubmission lost or duplicated the revision: score=%v events=%d", store.inst.Score, len(store.outbox))
+				}
+				var event contracts.ExperimentScoredEvent
+				if err := json.Unmarshal(store.outbox[0].Payload, &event); err != nil || !event.Pending || event.Score != 40 {
+					t.Fatalf("resubmission did not restore pending: event=%+v err=%v", event, err)
+				}
 			}
 		})
 	}
@@ -515,6 +578,7 @@ func newReportGradeLifecycle(t *testing.T, judgeStatus int16) (*reportGradeStore
 	base, service, ctx := newCheckpointLifecycle(t, judgeStatus)
 	store := &reportGradeStore{checkpointLifecycleStore: base, report: ExperimentReport{ID: 51, TenantID: 5, InstanceID: 21, StudentID: 7, Status: ReportStatusSubmitted, SubmittedAt: time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)}}
 	store.inst.Status, store.exp.AuthorID = InstanceStatusFinished, 7
+	store.inst.FinishedAt = store.report.SubmittedAt.Add(time.Minute)
 	service.store, service.roles = store, reportGradeIdentity{}
 	return store, service, ctx
 }
@@ -545,10 +609,16 @@ func (s *reportGradeStore) SumScores(ctx context.Context, tenantID, instanceID i
 	return score - 5 + s.report.ManualScore, err
 }
 
+func (s *reportGradeStore) HasPendingInstanceReports(context.Context, int64, int64) (bool, error) {
+	return s.report.Status == ReportStatusSubmitted, nil
+}
+
 func (s *reportGradeStore) UpdateInstanceScoreIfChanged(_ context.Context, _, _ int64, score float64) (ExperimentInstance, bool, error) {
-	changed := s.inst.Score != score
+	if s.inst.Score == score {
+		return ExperimentInstance{}, false, nil
+	}
 	s.inst.Score = score
-	return s.inst, changed, nil
+	return s.inst, true, nil
 }
 
 type reportGradeIdentity struct{ contracts.IdentityService }
@@ -2251,6 +2321,7 @@ func (s *checkpointLifecycleStore) SumScores(context.Context, int64, int64) (flo
 
 func (s *checkpointLifecycleStore) FinishInstance(_ context.Context, _, _ int64, score float64) (ExperimentInstance, error) {
 	s.inst.Status, s.inst.Score = InstanceStatusFinished, score
+	s.inst.FinishedAt = time.Now()
 	return s.inst, nil
 }
 

@@ -51,7 +51,7 @@ func (s *Service) enqueueExperimentSourceEvent(ctx context.Context, tx TxStore, 
 // enqueueExperimentEventOutbox 在实例锁内固化本次原始得分、课程和实际成员，SQL生成递增得分修订。
 func (s *Service) enqueueExperimentEventOutbox(ctx context.Context, tx TxStore, inst ExperimentInstance) error {
 	traceID := strings.TrimSpace(logging.TraceFromContext(ctx))
-	if inst.TenantID <= 0 || inst.ExperimentID <= 0 || inst.ID <= 0 || inst.OwnerAccountID <= 0 || traceID == "" {
+	if !inst.isSettled() || inst.TenantID <= 0 || inst.ExperimentID <= 0 || inst.ID <= 0 || inst.OwnerAccountID <= 0 || traceID == "" {
 		return apperr.ErrExperimentEventFailed
 	}
 	exp, err := tx.GetExperiment(ctx, inst.TenantID, inst.ExperimentID)

@@ -115,14 +115,17 @@ func (s *Service) SubmitReport(ctx context.Context, instanceID int64, req Report
 		if err != nil {
 			return err
 		}
-		if inst.Status == InstanceStatusFinished {
+		if inst.isSettled() {
 			score, err := tx.SumScores(ctx, id.TenantID, instanceID)
 			if err != nil {
 				return err
 			}
-			inst, _, err = tx.UpdateInstanceScoreIfChanged(ctx, id.TenantID, instanceID, score)
+			updated, changed, err := tx.UpdateInstanceScoreIfChanged(ctx, id.TenantID, instanceID, score)
 			if err != nil {
 				return err
+			}
+			if changed {
+				inst = updated
 			}
 			if err := s.enqueueExperimentEventOutbox(ctx, tx, inst); err != nil {
 				return err
@@ -401,7 +404,7 @@ func (s *Service) GradeReport(ctx context.Context, reportID int64, req GradeRepo
 		if err != nil {
 			return err
 		}
-		if inst.Status == InstanceStatusFinished || inst.Status == InstanceStatusRecycled {
+		if inst.isSettled() {
 			if err := s.syncTerminalCheckpointResults(ctx, tx, inst, exp); err != nil {
 				return err
 			}
@@ -409,10 +412,12 @@ func (s *Service) GradeReport(ctx context.Context, reportID int64, req GradeRepo
 			if err != nil {
 				return err
 			}
-			var changed bool
-			inst, changed, err = tx.UpdateInstanceScoreIfChanged(ctx, id.TenantID, inst.ID, score)
+			updated, changed, err := tx.UpdateInstanceScoreIfChanged(ctx, id.TenantID, inst.ID, score)
 			if err != nil {
 				return err
+			}
+			if changed {
+				inst = updated
 			}
 			shouldPublish = changed || current.Status != ReportStatusGraded
 			if shouldPublish {
