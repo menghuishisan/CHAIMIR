@@ -423,7 +423,7 @@ type SandboxService interface {
 	PrepareCompositions(ctx context.Context, compositionDigests []string) error
 	// ValidateSandboxTemplate 校验业务模块保存/发布的沙箱模板能解析到可调度运行时、镜像和工具,但不创建资源。
 	ValidateSandboxTemplate(ctx context.Context, req SandboxCreateRequest) error
-	// CreateSandbox 提交创建事务后返回含编号与冻结能力的受理快照，启动异步推进；重复请求返回已有沙箱当前状态。
+	// CreateSandbox 提交后返回受理快照并异步启动。contest-battle 每次独立创建；其余 source_ref=scope_ref 请求复用已有沙箱。
 	CreateSandbox(ctx context.Context, req SandboxCreateRequest) (SandboxInfo, error)
 	// GetSandbox 查询单个沙箱当前状态与工具接入信息。
 	GetSandbox(ctx context.Context, tenantID, sandboxID int64) (SandboxInfo, error)

@@ -560,13 +560,15 @@ func platformSnapshotDigest(t *testing.T, snapshot contracts.SandboxCompositionS
 
 type sandboxAcceptedStore struct {
 	*platformSelftestStore
-	created   Sandbox
-	existing  []Sandbox
-	committed bool
-	commitErr error
-	readErr   error
-	reads     int
-	claims    chan bool
+	created    Sandbox
+	existing   []Sandbox
+	concurrent []Sandbox
+	committed  bool
+	commitErr  error
+	readErr    error
+	reads      int
+	readID     int64
+	claims     chan bool
 }
 
 func (s *sandboxAcceptedStore) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
@@ -586,6 +588,9 @@ func (s *sandboxAcceptedStore) CreateSandbox(ctx context.Context, input CreateSa
 	if _, err := s.platformSelftestStore.CreateSandbox(ctx, input); err != nil {
 		return Sandbox{}, err
 	}
+	if s.concurrent != nil {
+		return Sandbox{}, apperr.ErrConflict
+	}
 	s.created = Sandbox{
 		ID: input.ID, TenantID: input.TenantID, Namespace: input.Namespace,
 		SourceRef: input.SourceRef, ScopeRef: input.ScopeRef, OwnerAccountID: input.OwnerAccountID,
@@ -595,12 +600,16 @@ func (s *sandboxAcceptedStore) CreateSandbox(ctx context.Context, input CreateSa
 	return s.created, nil
 }
 
-func (s *sandboxAcceptedStore) GetSandbox(context.Context, int64, int64) (Sandbox, error) {
+func (s *sandboxAcceptedStore) GetSandbox(_ context.Context, _, sandboxID int64) (Sandbox, error) {
 	s.reads++
+	s.readID = sandboxID
 	return s.sandbox, s.readErr
 }
 
 func (s *sandboxAcceptedStore) ListSandboxesByScopeRef(context.Context, int64, string) ([]Sandbox, error) {
+	if s.createCalls > 0 && s.concurrent != nil {
+		return s.concurrent, nil
+	}
 	return s.existing, nil
 }
 
@@ -733,6 +742,7 @@ func TestSandboxCreationKeepsExistingState(t *testing.T) {
 		t.Run(fmt.Sprintf("read-fails=%v", readFails), func(t *testing.T) {
 			svc, store, bus, req := sandboxAcceptedFixture(t)
 			req.ScopeRef = req.SourceRef
+			store.sandbox.SourceRef, store.sandbox.ScopeRef = req.SourceRef, req.ScopeRef
 			store.sandbox.Status = SandboxStatusFailed
 			store.existing = []Sandbox{store.sandbox}
 			if readFails {
@@ -748,6 +758,87 @@ func TestSandboxCreationKeepsExistingState(t *testing.T) {
 			}
 			if store.createCalls != 0 || store.reads != 1 || len(bus.subjects) != 0 {
 				t.Fatal("idempotent request created or scheduled another sandbox")
+			}
+		})
+	}
+}
+
+func TestSandboxCreationReusesOnlyItsSingleton(t *testing.T) {
+	for _, profile := range []contracts.SandboxAccessProfile{contracts.SandboxAccessExperiment, contracts.SandboxAccessContestSolve,
+		contracts.SandboxAccessVulnerabilityPrevalidate, contracts.SandboxAccessJudgePrivate} {
+		for _, snapshotEnabled := range []bool{false, true} {
+			for _, conflict := range []bool{false, true} {
+				if conflict && snapshotEnabled {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s/snapshot=%v/conflict=%v", profile, snapshotEnabled, conflict), func(t *testing.T) {
+					svc, store, _, req := sandboxAcceptedFixture(t)
+					req.ScopeRef, req.SnapshotEnabled = req.SourceRef, snapshotEnabled
+					req.CompositionSnapshot.Spec.AccessProfile = profile
+					digest, err := contracts.CanonicalSnapshotDigest(req.CompositionSnapshot)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req.CompositionSnapshot.Digest = digest
+					store.sandbox.SourceRef, store.sandbox.ScopeRef = req.SourceRef, req.ScopeRef
+					store.sandbox.AccessProfile, store.sandbox.Status = string(profile), SandboxStatusFailed
+					component := store.sandbox
+					component.ID, component.SourceRef = 10, req.SourceRef+":component"
+					battle := store.sandbox
+					battle.ID, battle.AccessProfile = 11, string(contracts.SandboxAccessContestBattle)
+					store.existing = []Sandbox{component, battle, store.sandbox}
+					if conflict {
+						store.concurrent, store.existing = store.existing, nil
+					}
+					info, err := svc.CreateSandbox(context.Background(), req)
+					if err != nil || info.SandboxID != store.sandbox.ID || store.readID != store.sandbox.ID {
+						t.Fatalf("singleton lookup adopted an unrelated sandbox: info=%+v err=%v", info, err)
+					}
+					expectedCreates := 0
+					if conflict {
+						expectedCreates = 1
+					}
+					if store.createCalls != expectedCreates {
+						t.Fatalf("unexpected creates=%d", store.createCalls)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestBattleSandboxCreationDoesNotReuseEarlierAttempt(t *testing.T) {
+	for _, sameScope := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same-scope=%v", sameScope), func(t *testing.T) {
+			svc, store, _, req := sandboxAcceptedFixture(t)
+			req.SourceRef = "contest:2026:battle:17"
+			req.ScopeRef = req.SourceRef
+			if !sameScope {
+				req.ScopeRef += ":run:1"
+			}
+			req.CompositionSnapshot.Spec.AccessProfile = contracts.SandboxAccessContestBattle
+			digest, err := contracts.CanonicalSnapshotDigest(req.CompositionSnapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.CompositionSnapshot.Digest = digest
+			store.sandbox.SourceRef, store.sandbox.ScopeRef = req.SourceRef, req.ScopeRef
+			store.sandbox.Status = SandboxStatusFailed
+			store.existing = []Sandbox{store.sandbox}
+			info, err := svc.CreateSandbox(context.Background(), req)
+			if err != nil || store.createCalls != 1 || store.reads != 0 || info.SandboxID == store.sandbox.ID {
+				t.Fatalf("battle attempt reused earlier environment: info=%+v err=%v creates=%d reads=%d", info, err, store.createCalls, store.reads)
+			}
+			if store.created.SourceRef != req.SourceRef || store.created.ScopeRef != req.ScopeRef {
+				t.Fatalf("attempt escaped shared ownership and cleanup scope: %+v", store.created)
+			}
+			select {
+			case committed := <-store.claims:
+				if !committed {
+					t.Fatal("startup scheduled before commit")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("fresh battle attempt was not scheduled")
 			}
 		})
 	}

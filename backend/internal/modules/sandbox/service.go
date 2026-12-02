@@ -246,18 +246,18 @@ func (s *Service) CreateSandbox(ctx context.Context, req contracts.SandboxCreate
 	if err := s.validateSandboxSharedAccounts(ctx, input.TenantID, sharedAccountIDs); err != nil {
 		return contracts.SandboxInfo{}, err
 	}
-	idempotentSource := isBattleMatchSourceRef(input.SourceRef) || input.SourceRef == input.ScopeRef
+	idempotentSource := isSingletonSandboxSource(input.SourceRef, input.ScopeRef, input.CompositionSnapshot.Spec.AccessProfile)
 	if input.SnapshotEnabled && idempotentSource {
-		var items []Sandbox
+		var existingID int64
 		if err := s.store.TenantTx(ctx, input.TenantID, func(ctx context.Context, tx TxStore) error {
 			var err error
-			items, err = tx.ListSandboxesByScopeRef(ctx, input.TenantID, input.ScopeRef)
+			existingID, err = findSingletonSandboxID(ctx, tx, input.TenantID, input.ScopeRef)
 			return err
 		}); err != nil {
 			return contracts.SandboxInfo{}, apperr.ErrSandboxCreateFailed.WithCause(err)
 		}
-		if len(items) > 0 {
-			return s.GetSandbox(ctx, input.TenantID, items[0].ID)
+		if existingID > 0 {
+			return s.GetSandbox(ctx, input.TenantID, existingID)
 		}
 	}
 	if err := s.validateSnapshotCapability(ctx, input.SnapshotEnabled); err != nil {
@@ -268,12 +268,12 @@ func (s *Service) CreateSandbox(ctx context.Context, req contracts.SandboxCreate
 	var existingID int64
 	if err := s.store.TenantTx(ctx, input.TenantID, func(ctx context.Context, tx TxStore) error {
 		if idempotentSource {
-			items, err := tx.ListSandboxesByScopeRef(ctx, input.TenantID, input.ScopeRef)
+			var err error
+			existingID, err = findSingletonSandboxID(ctx, tx, input.TenantID, input.ScopeRef)
 			if err != nil {
 				return apperr.ErrSandboxCreateFailed.WithCause(err)
 			}
-			if len(items) > 0 {
-				existingID = items[0].ID
+			if existingID > 0 {
 				return nil
 			}
 		}
@@ -306,7 +306,7 @@ func (s *Service) CreateSandbox(ctx context.Context, req contracts.SandboxCreate
 		return s.writeSystemAudit(ctx, input.TenantID, "sandbox.create", "sandbox", sb.ID, map[string]any{"source_ref": input.SourceRef})
 	}); err != nil {
 		if idempotentSource && errors.Is(err, apperr.ErrConflict) {
-			return s.infoBySourceRef(ctx, input.TenantID, input.SourceRef)
+			return s.singletonSandboxInfo(ctx, input.TenantID, input.ScopeRef)
 		}
 		return contracts.SandboxInfo{}, err
 	}
@@ -392,35 +392,37 @@ func (s *Service) UpdateSandboxAuthorizedAccounts(ctx context.Context, req contr
 	})
 }
 
-// isBattleMatchSourceRef 识别 M8 单场对局的稳定来源键,其余来源不施加单例限制。
-func isBattleMatchSourceRef(sourceRef string) bool {
-	parts := strings.Split(strings.TrimSpace(sourceRef), ":")
-	if len(parts) != 4 || parts[0] != "contest" || len(parts[1]) != 4 || parts[2] != "battle" {
-		return false
-	}
-	for _, ch := range parts[1] {
-		if ch < '0' || ch > '9' {
-			return false
-		}
-	}
-	_, ok := ids.Parse(parts[3])
-	return ok
+func isSingletonSandboxSource(sourceRef, scopeRef string, profile contracts.SandboxAccessProfile) bool {
+	return sourceRef == scopeRef && profile != contracts.SandboxAccessContestBattle
 }
 
-// infoBySourceRef 处理稳定来源键的并发创建竞争,返回已经创建的沙箱。
-func (s *Service) infoBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (contracts.SandboxInfo, error) {
-	var items []Sandbox
+func findSingletonSandboxID(ctx context.Context, tx TxStore, tenantID int64, scopeRef string) (int64, error) {
+	items, err := tx.ListSandboxesByScopeRef(ctx, tenantID, scopeRef)
+	if err != nil {
+		return 0, err
+	}
+	for _, item := range items {
+		if isSingletonSandboxSource(item.SourceRef, scopeRef, contracts.SandboxAccessProfile(item.AccessProfile)) {
+			return item.ID, nil
+		}
+	}
+	return 0, nil
+}
+
+// singletonSandboxInfo 在创建冲突后沿同一单例身份重读已提交的沙箱。
+func (s *Service) singletonSandboxInfo(ctx context.Context, tenantID int64, scopeRef string) (contracts.SandboxInfo, error) {
+	var existingID int64
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
-		items, err = tx.ListSandboxesBySourceRef(ctx, tenantID, sourceRef)
+		existingID, err = findSingletonSandboxID(ctx, tx, tenantID, scopeRef)
 		return err
 	}); err != nil {
 		return contracts.SandboxInfo{}, apperr.ErrSandboxCreateFailed.WithCause(err)
 	}
-	if len(items) != 1 {
+	if existingID == 0 {
 		return contracts.SandboxInfo{}, apperr.ErrSandboxCreateFailed
 	}
-	return s.GetSandbox(ctx, tenantID, items[0].ID)
+	return s.GetSandbox(ctx, tenantID, existingID)
 }
 
 // resolveSandboxCreateDependencies 用同一套规则服务发布前校验和真实创建,避免 M7 与 M2 对运行时/工具可用性判断分叉。

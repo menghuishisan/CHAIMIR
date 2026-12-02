@@ -366,6 +366,70 @@ ROLLBACK;
 """, application=True)
 
 
+def verify_sandbox_creation_identity(sql):
+    sql(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+DO $$
+DECLARE
+    seeded sandbox%ROWTYPE;
+    profile text;
+    fixture_key text;
+    next_id bigint := 1;
+BEGIN
+    SELECT * INTO STRICT seeded FROM sandbox WHERE namespace = 'chaimir-acceptance-sandbox-a';
+    FOREACH profile IN ARRAY ARRAY['contest-battle', 'experiment', 'contest-solve',
+                                   'vulnerability-prevalidate', 'judge-private'] LOOP
+        fixture_key := CASE WHEN profile = 'contest-battle' THEN 'contest:2026:battle:17'
+                            ELSE 'ci-create-' || profile END;
+        INSERT INTO sandbox (id, tenant_id, namespace, source_ref, scope_ref, composition_digest,
+                             composition_snapshot, access_profile, owner_account_id, phase, status,
+                             code_storage_key, expire_at)
+        VALUES (next_id, seeded.tenant_id, 'ci-create-' || next_id, fixture_key, fixture_key,
+                seeded.composition_digest, seeded.composition_snapshot, profile,
+                seeded.owner_account_id, 1, 1, '', now() + interval '1 hour');
+        BEGIN
+            INSERT INTO sandbox (id, tenant_id, namespace, source_ref, scope_ref, composition_digest,
+                                 composition_snapshot, access_profile, owner_account_id, phase, status,
+                                 code_storage_key, expire_at)
+            SELECT next_id + 1, tenant_id, 'ci-create-' || (next_id + 1), source_ref, scope_ref,
+                   composition_digest, composition_snapshot, access_profile, owner_account_id,
+                   phase, status, code_storage_key, expire_at FROM sandbox WHERE id = next_id;
+            IF profile <> 'contest-battle' THEN
+                RAISE EXCEPTION 'active singleton duplicated for %', profile;
+            END IF;
+        EXCEPTION WHEN unique_violation THEN
+            IF profile = 'contest-battle' THEN
+                RAISE EXCEPTION 'battle startup attempts must have independent sandboxes';
+            END IF;
+        END;
+        IF profile = 'contest-battle' AND
+           (SELECT count(*) FROM sandbox WHERE scope_ref = fixture_key AND status <> 5) <> 2 THEN
+            RAISE EXCEPTION 'scope cleanup must discover both battle startup attempts';
+        END IF;
+        IF profile <> 'contest-battle' THEN
+            UPDATE sandbox SET status = 5 WHERE id = next_id;
+            INSERT INTO sandbox (id, tenant_id, namespace, source_ref, scope_ref, composition_digest,
+                                 composition_snapshot, access_profile, owner_account_id, phase, status,
+                                 code_storage_key, expire_at)
+            SELECT next_id + 1, tenant_id, 'ci-create-' || (next_id + 1), source_ref, scope_ref,
+                   composition_digest, composition_snapshot, access_profile, owner_account_id,
+                   1, 1, code_storage_key, expire_at FROM sandbox WHERE id = next_id;
+        END IF;
+        INSERT INTO sandbox (id, tenant_id, namespace, source_ref, scope_ref, composition_digest,
+                             composition_snapshot, access_profile, owner_account_id, phase, status,
+                             code_storage_key, expire_at)
+        SELECT next_id + attempt, tenant_id, 'ci-create-' || (next_id + attempt), source_ref,
+               scope_ref || ':component', composition_digest, composition_snapshot, access_profile,
+               owner_account_id, 1, 1, code_storage_key, expire_at
+        FROM sandbox CROSS JOIN generate_series(2, 3) AS attempt WHERE id = next_id;
+        next_id := next_id + 4;
+    END LOOP;
+END $$;
+ROLLBACK;
+""", application=True)
+
+
 def sqlc_query(module, name):
     source = (ROOT / f"backend/db/queries/{module}.sql").read_text(encoding="utf-8")
     _, marker, remainder = source.partition(f"-- name: {name} :")
@@ -1227,6 +1291,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
 
     migrate("seed-acceptance")
     verify_session_schema(sql)
+    verify_sandbox_creation_identity(sql)
     seeded = verify_seed()
     verify_inbox_unread(sql, notify_role)
     verify_submission_read(sql)

@@ -162,15 +162,10 @@ CREATE INDEX IF NOT EXISTS idx_sandbox_tenant_owner ON sandbox(tenant_id, owner_
 CREATE INDEX IF NOT EXISTS idx_sandbox_last_active ON sandbox(last_active_at);
 CREATE INDEX IF NOT EXISTS idx_sandbox_source_ref ON sandbox(tenant_id, source_ref);
 CREATE INDEX IF NOT EXISTS idx_sandbox_scope_ref ON sandbox(tenant_id, scope_ref);
--- M8 对局来源是单场对局的稳定生命周期键;同一场未销毁对局不得重复创建沙箱。
--- 其他业务来源(例如多组件实验)允许拥有多个沙箱,故只对 battle 来源施加局部唯一约束。
-CREATE UNIQUE INDEX IF NOT EXISTS uk_sandbox_battle_source_active
-ON sandbox(tenant_id, source_ref)
-WHERE source_ref LIKE 'contest:____:battle:%' AND status <> 5;
--- 稳定单例来源(解题环境和漏洞预验证)在同一作用域内只能保留一个未销毁沙箱。
+-- 稳定单例请求保持幂等；私有对局每次启动独立执行，共用范围仅用于统一回收。
 CREATE UNIQUE INDEX IF NOT EXISTS uk_sandbox_same_scope_source_active
 ON sandbox(tenant_id, source_ref, scope_ref)
-WHERE source_ref = scope_ref AND status <> 5;
+WHERE source_ref = scope_ref AND access_profile <> 'contest-battle' AND status <> 5;
 CREATE INDEX IF NOT EXISTS idx_sandbox_snapshot_cleanup ON sandbox(snapshot_expire_at, resource_lease_until) WHERE status = 5 AND snapshot_expire_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_sandbox_resource_lease ON sandbox(resource_lease_until, updated_at) WHERE status = 4;
 CREATE INDEX IF NOT EXISTS idx_sandbox_event_tenant_sandbox_created ON sandbox_event(tenant_id, sandbox_id, created_at DESC);
