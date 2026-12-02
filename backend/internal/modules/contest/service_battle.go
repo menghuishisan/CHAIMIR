@@ -630,13 +630,13 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 	if task.Status != contracts.JudgeTaskStatusDone {
 		return apperr.ErrContestBattleMatchFailed
 	}
-	replayRef, alreadyFinished, err := s.prepareBattleReplay(ctx, event.TenantID, event.TaskID, task.Result, event.SourceRef)
+	candidateRef, err := s.prepareBattleReplay(ctx, event.TenantID, event.TaskID, task.Result, event.SourceRef)
 	if err != nil {
 		return err
 	}
 	var match BattleMatch
-	replayCommitAttempted := false
-	if err := s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
+	adopted := false
+	err = s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.LockBattleMatchByJudgeTask(ctx, event.TenantID, ids.Format(event.TaskID))
 		if err != nil {
 			if db.IsNoRows(err) {
@@ -651,7 +651,7 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 			match = current
 			return nil
 		}
-		if current.Status != BattleMatchStatusRunning {
+		if current.Status != BattleMatchStatusRunning || candidateRef == "" {
 			return apperr.ErrContestBattleMatchFailed
 		}
 		problem, err := tx.GetContestProblem(ctx, event.TenantID, current.ProblemID)
@@ -681,7 +681,7 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 		deltaA, deltaB := battleScoreDelta(result, ratingA, ratingB, s.cfg.BattleELOKFactor)
 		current.Result = result
 		current.ScoreDelta = &BattleScoreDelta{TeamAID: a.TeamID, TeamBID: b.TeamID, RatingABefore: ratingA, RatingBBefore: ratingB, RatingAAfter: ratingA + deltaA, RatingBAfter: ratingB + deltaB, DeltaA: deltaA, DeltaB: deltaB, KFactor: s.cfg.BattleELOKFactor, Result: result}
-		current.ReplayRef = replayRef
+		current.ReplayRef = candidateRef
 		match, err = tx.FinishBattleMatch(ctx, current)
 		if err != nil {
 			return err
@@ -695,22 +695,17 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 		if err := tx.RefreshContestRanks(ctx, event.TenantID, current.ContestID); err != nil {
 			return err
 		}
-		replayCommitAttempted = true
+		adopted = true
 		return nil
-	}); err != nil {
-		if !alreadyFinished {
-			err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, replayCommitAttempted, func(ctx context.Context) error {
-				return s.deleteBattleReplay(ctx, replayRef)
-			})
-		}
-		return err
+	})
+	if candidateRef != "" && (!adopted || err != nil) {
+		uncertain := adopted && errors.Is(err, db.ErrCommitOutcomeUnknown)
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, uncertain, func(ctx context.Context) error {
+			return s.deleteBattleReplay(ctx, candidateRef)
+		})
 	}
-	if !replayCommitAttempted && !alreadyFinished {
-		if err := storage.CompensateUpload(ctx, s.cleanupTimeout, nil, false, func(ctx context.Context) error {
-			return s.deleteBattleReplay(ctx, replayRef)
-		}); err != nil {
-			return fmt.Errorf("重复结算清理回放对象失败: %w", err)
-		}
+	if err != nil {
+		return err
 	}
 	return s.finalizeBattleMatch(ctx, match)
 }

@@ -50,8 +50,8 @@ type battleReplayEntryState struct {
 	ArtifactHash string `json:"artifact_hash"`
 }
 
-// prepareBattleReplay 校验 M3 已生成完整轨迹并把回放写入统一对象存储。
-func (s *Service) prepareBattleReplay(ctx context.Context, tenantID, taskID int64, result contracts.JudgeTaskResult, sourceRef string) (string, bool, error) {
+// prepareBattleReplay 只返回本次上传的候选引用；已结算时返回空引用，既有归档不进入补偿。
+func (s *Service) prepareBattleReplay(ctx context.Context, tenantID, taskID int64, result contracts.JudgeTaskResult, sourceRef string) (string, error) {
 	var match BattleMatch
 	var problem ContestProblem
 	var entryA, entryB BattleEntry
@@ -81,13 +81,13 @@ func (s *Service) prepareBattleReplay(ctx context.Context, tenantID, taskID int6
 		entryB, err = tx.GetBattleEntry(ctx, tenantID, match.EntryBID)
 		return err
 	}); err != nil {
-		return "", false, err
+		return "", err
 	}
 	if match.Status == BattleMatchStatusDone && strings.TrimSpace(match.ReplayRef) != "" {
-		return match.ReplayRef, true, nil
+		return "", nil
 	}
 	if len(result.Replay.Actions) == 0 {
-		return "", false, apperr.ErrContestReplayUnavailable
+		return "", apperr.ErrContestReplayUnavailable
 	}
 	archive := battleReplayArchive{
 		Version:   battleReplayArchiveVersion,
@@ -113,23 +113,23 @@ func (s *Service) prepareBattleReplay(ctx context.Context, tenantID, taskID int6
 	}
 	raw, err := json.Marshal(archive)
 	if err != nil {
-		return "", false, apperr.ErrContestReplayUnavailable.WithCause(err)
+		return "", apperr.ErrContestReplayUnavailable.WithCause(err)
 	}
 	archiveID := ids.Format(s.ids.Generate())
 	key, err := storage.ObjectKey(tenantID, "contest", "replay", ids.Format(match.ID), ids.Format(taskID)+"-"+archiveID+".json")
 	if err != nil {
-		return "", false, apperr.ErrContestReplayUnavailable.WithCause(err)
+		return "", apperr.ErrContestReplayUnavailable.WithCause(err)
 	}
 	objectRef, err := storage.ObjectRefString(s.replayBucket, key)
 	if err != nil {
-		return "", false, apperr.ErrContestReplayUnavailable.WithCause(err)
+		return "", apperr.ErrContestReplayUnavailable.WithCause(err)
 	}
 	if err := s.replayStore.Put(ctx, s.replayBucket, key, bytes.NewReader(raw), int64(len(raw)), "application/json"); err != nil {
-		return "", false, apperr.ErrContestReplayUnavailable.WithCause(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error {
+		return "", apperr.ErrContestReplayUnavailable.WithCause(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error {
 			return s.deleteBattleReplay(ctx, objectRef)
 		}))
 	}
-	return objectRef, false, nil
+	return objectRef, nil
 }
 
 // deleteBattleReplay 只接收本次生成且已确认可清理的对象引用。

@@ -5,14 +5,17 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/db"
+	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/snowflake"
 	"chaimir/pkg/terminal"
 
 	"github.com/jackc/pgx/v5"
@@ -265,6 +268,184 @@ func TestContestTerminalRechecksGrantAfterSessionBinding(t *testing.T) {
 				}
 			} else if err == nil || sandbox.calls != 0 {
 				t.Fatalf("stale grant reached M2: err=%v calls=%d", err, sandbox.calls)
+			}
+		})
+	}
+}
+
+type replaySettlementStore struct {
+	Store
+	TxStore
+	current, staged                 BattleMatch
+	txs, rankWrites                 int
+	settleErr, rankErr, deliveryErr error
+	commit, concurrentWinner        bool
+	cancel                          context.CancelFunc
+}
+
+func (s *replaySettlementStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	if tenantID != s.current.TenantID {
+		return errors.New("wrong organizer tenant")
+	}
+	s.txs++
+	if s.txs == 2 && s.concurrentWinner {
+		s.current.Status = BattleMatchStatusDone
+		s.current.ReplayRef = "s3://replays/winner.json"
+	}
+	if err := fn(ctx, s); err != nil || s.txs != 2 {
+		return err
+	}
+	if s.cancel != nil {
+		s.cancel()
+		return ctx.Err()
+	}
+	if s.commit {
+		s.current = s.staged
+	}
+	return s.settleErr
+}
+func (s *replaySettlementStore) LockBattleMatchByJudgeTask(_ context.Context, tenantID int64, task string) (BattleMatch, error) {
+	if tenantID != s.current.TenantID || task != s.current.JudgeTaskRef {
+		return BattleMatch{}, errors.New("wrong task identity")
+	}
+	return s.current, nil
+}
+func (*replaySettlementStore) GetContestProblem(context.Context, int64, int64) (ContestProblem, error) {
+	return ContestProblem{BattleRule: BattleRuleAttackDefense}, nil
+}
+func (*replaySettlementStore) GetBattleEntry(_ context.Context, _ int64, id int64) (BattleEntry, error) {
+	role := BattleRoleAttack
+	if id == 22 {
+		role = BattleRoleDefense
+	}
+	return BattleEntry{TeamID: id, Role: role}, nil
+}
+func (*replaySettlementStore) GetLadderByTeam(context.Context, int64, int64, int64) (LadderRank, error) {
+	return LadderRank{Score: 1000}, nil
+}
+func (s *replaySettlementStore) FinishBattleMatch(_ context.Context, match BattleMatch) (BattleMatch, error) {
+	match.Status = BattleMatchStatusDone
+	s.staged = match
+	return match, nil
+}
+func (s *replaySettlementStore) UpsertLadder(_ context.Context, rank LadderRank) (LadderRank, error) {
+	s.rankWrites++
+	return rank, s.rankErr
+}
+func (*replaySettlementStore) RefreshContestRanks(context.Context, int64, int64) error { return nil }
+func (s *replaySettlementStore) ClaimBattleMatchFinalization(context.Context, int64, int64, string, time.Time) (bool, error) {
+	return false, s.deliveryErr
+}
+
+type replaySettlementJudge struct {
+	contracts.JudgeService
+	task contracts.JudgeTaskInfo
+}
+
+func (j replaySettlementJudge) GetJudgeTask(context.Context, int64, int64) (contracts.JudgeTaskInfo, error) {
+	return j.task, nil
+}
+
+type replayTraceKey struct{}
+type replaySettlementObjects struct {
+	uploaded, deleted []string
+	putErr, deleteErr error
+	cleanupContextOK  bool
+}
+
+func (s *replaySettlementObjects) Put(_ context.Context, bucket, key string, body io.Reader, size int64, _ string) error {
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) != size {
+		return errors.New("incorrect archive size")
+	}
+	ref, err := storage.ObjectRefString(bucket, key)
+	if err != nil {
+		return err
+	}
+	s.uploaded = append(s.uploaded, ref)
+	return s.putErr
+}
+func (s *replaySettlementObjects) Delete(ctx context.Context, bucket, key string) error {
+	ref, err := storage.ObjectRefString(bucket, key)
+	if err != nil {
+		return err
+	}
+	_, bounded := ctx.Deadline()
+	s.cleanupContextOK = bounded && ctx.Err() == nil && ctx.Value(replayTraceKey{}) == "trace"
+	s.deleted = append(s.deleted, ref)
+	return s.deleteErr
+}
+func TestBattleReplaySettlementOwnsCandidate(t *testing.T) {
+	rollback, upload, cleanup, delivery := errors.New("rollback"), errors.New("upload interrupted"), errors.New("delete failed"), errors.New("delivery failed")
+	for _, tc := range []struct {
+		name                                                          string
+		settleErr, rankErr, uploadErr, cleanupErr, deliveryErr        error
+		commit, concurrentWinner, alreadyFinished, cancel, wantDelete bool
+	}{
+		{name: "confirmed adoption", commit: true},
+		{name: "explicit rollback", settleErr: pgx.ErrTxCommitRollback, wantDelete: true},
+		{name: "cancel before commit", cancel: true, wantDelete: true},
+		{name: "unknown committed", settleErr: db.ErrCommitOutcomeUnknown, commit: true},
+		{name: "unknown uncommitted", settleErr: db.ErrCommitOutcomeUnknown},
+		{name: "winner adopted other candidate", concurrentWinner: true, wantDelete: true},
+		{name: "winner with unrelated unknown commit", concurrentWinner: true, settleErr: db.ErrCommitOutcomeUnknown, wantDelete: true},
+		{name: "already registered", alreadyFinished: true},
+		{name: "already registered recheck failed", alreadyFinished: true, settleErr: rollback},
+		{name: "rank failure rolls back replay", rankErr: rollback, wantDelete: true},
+		{name: "compensation failure keeps both errors", settleErr: rollback, cleanupErr: cleanup, wantDelete: true},
+		{name: "delivery failure preserves committed replay", commit: true, deliveryErr: delivery},
+		{name: "upload failure", uploadErr: upload, wantDelete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), replayTraceKey{}, "trace"))
+			defer cancel()
+			const sourceRef = "contest:2026:battle:17"
+			match := BattleMatch{ID: 17, TenantID: 5, ContestID: 2026, ProblemID: 3, EntryAID: 21, EntryBID: 22, SourceRef: sourceRef, JudgeTaskRef: "41", ScopeRef: sourceRef, Status: BattleMatchStatusRunning}
+			if tc.alreadyFinished {
+				match.Status, match.ReplayRef = BattleMatchStatusDone, "s3://replays/registered.json"
+			}
+			store := &replaySettlementStore{current: match, settleErr: tc.settleErr, rankErr: tc.rankErr, commit: tc.commit, concurrentWinner: tc.concurrentWinner, deliveryErr: tc.deliveryErr}
+			if tc.cancel {
+				store.cancel = cancel
+			}
+			objects := &replaySettlementObjects{putErr: tc.uploadErr, deleteErr: tc.cleanupErr}
+			generator, err := snowflake.NewNode(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			judge := replaySettlementJudge{task: contracts.JudgeTaskInfo{SourceRef: sourceRef, Status: contracts.JudgeTaskStatusDone, Result: contracts.JudgeTaskResult{Passed: true, Replay: contracts.JudgeReplayTrace{Actions: []contracts.JudgeReplayAction{{Seq: 1, Op: "send"}}}}}}
+			svc := &Service{store: store, ids: generator, judge: judge, replayStore: objects, replayBucket: "replays", cleanupTimeout: time.Second, cfg: config.ContestConfig{BattleELOKFactor: 32, BattleELOInitialScore: 1000, MatchmakerLeaseDurationMs: 1000}}
+			err = svc.HandleBattleJudgeCompleted(ctx, contracts.JudgeCompletedEvent{TenantID: 5, TaskID: 41, SourceRef: sourceRef})
+			causes := []error{tc.settleErr, tc.rankErr, tc.uploadErr, tc.cleanupErr, tc.deliveryErr}
+			if tc.cancel {
+				causes = append(causes, context.Canceled)
+			}
+			if wantErr := errors.Join(causes...); (err != nil) != (wantErr != nil) {
+				t.Fatalf("err=%v, want %v", err, wantErr)
+			}
+			for _, cause := range causes {
+				if cause != nil && !errors.Is(err, cause) {
+					t.Errorf("lost cause %v in %v", cause, err)
+				}
+			}
+			if tc.alreadyFinished && len(objects.uploaded) != 0 || !tc.alreadyFinished && len(objects.uploaded) != 1 {
+				t.Fatalf("unexpected uploads: %v", objects.uploaded)
+			}
+			if tc.wantDelete {
+				if !slices.Equal(objects.deleted, objects.uploaded) || !objects.cleanupContextOK {
+					t.Fatalf("cleanup must delete only the candidate with live bounded context: %+v", objects)
+				}
+			} else if len(objects.deleted) != 0 {
+				t.Fatalf("unexpected deletes: %v", objects.deleted)
+			}
+			if tc.commit && (store.current.Status != BattleMatchStatusDone || store.current.ReplayRef != objects.uploaded[0] || store.rankWrites != 2) {
+				t.Fatalf("committed replay or standings lost: %+v", store)
+			}
+			if (tc.concurrentWinner || tc.alreadyFinished) && store.rankWrites != 0 {
+				t.Fatal("duplicate settlement changed standings")
 			}
 		})
 	}
