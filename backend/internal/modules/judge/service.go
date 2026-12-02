@@ -611,9 +611,8 @@ func (s *Service) storeSanitizedCodeArchive(ctx context.Context, tenantID, taskI
 	return ref, nil
 }
 
-// compensateStoredCodeArchive 仅在确认未提交时删除归档；提交结果不明时保留对象。
-func (s *Service) compensateStoredCodeArchive(ctx context.Context, objectRef string, cause error, commitAttempted bool) error {
-	return storage.CompensateUpload(ctx, time.Duration(s.cfg.InputTimeoutSeconds)*time.Second, cause, commitAttempted, func(cleanupCtx context.Context) error {
+func (s *Service) compensateStoredCodeArchive(ctx context.Context, objectRef string, cause error, registrationUncertain bool) error {
+	return storage.CompensateUpload(ctx, time.Duration(s.cfg.InputTimeoutSeconds)*time.Second, cause, registrationUncertain, func(cleanupCtx context.Context) error {
 		ref, err := storage.ParseObjectRef(objectRef)
 		if err != nil {
 			return err

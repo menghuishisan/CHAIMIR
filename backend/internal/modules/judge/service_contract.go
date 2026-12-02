@@ -2,11 +2,13 @@ package judge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
@@ -128,16 +130,14 @@ func (s *Service) submitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 		task.InputSnapshot.SanitizedCodeArchiveName = "submission.tar"
 		task.InputSnapshot.SanitizedCodeArchiveRef = archiveRef
 	}
-	createdNew := false
-	commitAttempted := false
+	adopted := false
 	if err := s.store.TenantTx(ctx, task.TenantID, func(ctx context.Context, tx TxStore) error {
 		created, err := tx.CreateJudgeTask(ctx, task)
 		if err != nil {
 			return apperr.ErrJudgeTaskEnqueueFailed.WithCause(err)
 		}
 		task = created
-		createdNew = task.ID == requestedTaskID
-		if !createdNew {
+		if task.ID != requestedTaskID {
 			if bind != nil {
 				return apperr.ErrJudgeSubmitInvalid
 			}
@@ -156,16 +156,16 @@ func (s *Service) submitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 				return err
 			}
 		}
-		commitAttempted = true
+		adopted = true
 		return nil
 	}); err != nil {
 		if archiveRef != "" {
 			publicErr := apperr.AsAppError(err)
-			err = publicErr.WithCause(s.compensateStoredCodeArchive(ctx, archiveRef, err, commitAttempted))
+			err = publicErr.WithCause(s.compensateStoredCodeArchive(ctx, archiveRef, err, adopted && errors.Is(err, db.ErrCommitOutcomeUnknown)))
 		}
 		return contracts.JudgeTaskInfo{}, err
 	}
-	if !createdNew {
+	if !adopted {
 		if archiveRef != "" {
 			if err := s.compensateStoredCodeArchive(ctx, archiveRef, nil, false); err != nil {
 				logging.ErrorContext(ctx, "judge duplicate submission archive cleanup failed", apperr.AsAppError(err), slog.Int64("tenant_id", req.TenantID), slog.Int64("task_id", requestedTaskID))
