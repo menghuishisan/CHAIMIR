@@ -2,7 +2,6 @@
 package admin
 
 import (
-	"bytes"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -14,7 +13,6 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
-	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/transfer"
@@ -97,33 +95,9 @@ func (s *Service) runAuditExportRequest(ctx context.Context, req AuditExportRequ
 	if err != nil {
 		return errors.Join(err, s.deferAuditExportRequest(ctx, req, timex.Now().Add(time.Duration(s.cfg.AuditExportWorkerPollMs)*time.Millisecond)))
 	}
-	var data []byte
-	var plan storage.UploadPlan
-	commitAttempted := false
-	err = s.transfers.RunWithLease(ctx, task, func(workCtx context.Context) error {
-		var err error
-		data, err = s.buildAuditExportCSV(workCtx, req)
-		if err != nil {
-			return err
-		}
-		artifactFileName, err := transfer.LeaseArtifactFileName(task.FileName, task.LeaseToken)
-		if err != nil {
-			return err
-		}
-		plan, err = s.files.PlanUpload(workCtx, storage.PlanUploadRequest{TenantID: req.TenantID, AccountID: req.AccountID, AllowPlatformScope: req.TenantID == 0, Module: "transfer", ResourceType: string(transfer.ChannelExport), ResourceID: ids.Format(task.TaskID), FileName: artifactFileName, ContentType: task.ContentType, ExpectedBucket: s.storage.BucketReport(), AllowedFileName: true, Content: data})
-		if err != nil {
-			return err
-		}
-		return s.storage.Put(workCtx, plan.Bucket, plan.Key, bytes.NewReader(data), int64(len(data)), task.ContentType)
-	})
-	if err == nil {
-		commitAttempted = true
-		_, err = s.transfers.CompleteTask(ctx, task, transfer.CompleteTaskRequest{ObjectRef: plan.ObjectRef, Size: int64(len(data))})
-	}
-	if err != nil {
-		if plan.Key != "" {
-			err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, commitAttempted, func(ctx context.Context) error { return s.storage.Delete(ctx, plan.Bucket, plan.Key) })
-		}
+	if err := s.transfers.RunExport(ctx, task, func(ctx context.Context) ([]byte, error) {
+		return s.buildAuditExportCSV(ctx, req)
+	}); err != nil {
 		return s.failAuditExportRequest(ctx, req, task, err)
 	}
 	return s.deleteAuditExportRequest(ctx, req)

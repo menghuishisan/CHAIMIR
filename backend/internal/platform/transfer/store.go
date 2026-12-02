@@ -26,7 +26,7 @@ type Store interface {
 	ListTasks(ctx context.Context, query ListTasksQuery) ([]Task, int64, pagex.FacetGroup, error)
 	ClaimTask(ctx context.Context, tenantID, taskID int64, leaseToken string, leaseDuration time.Duration) (Task, error)
 	RenewTaskLease(ctx context.Context, tenantID, taskID int64, leaseToken string, leaseDuration time.Duration) (bool, error)
-	CompleteTask(ctx context.Context, task Task, artifact Artifact) (Task, error)
+	completeTask(ctx context.Context, task Task, artifact Artifact) (Task, error)
 	FailTask(ctx context.Context, task Task, reason string, retryDelay time.Duration) (Task, error)
 }
 
@@ -216,10 +216,10 @@ func (s *store) RenewTaskLease(ctx context.Context, tenantID, taskID int64, leas
 	return renewed, mapStoreError(err)
 }
 
-// CompleteTask 仅允许持有有效租约的 worker 提交产物。
-func (s *store) CompleteTask(ctx context.Context, task Task, artifact Artifact) (Task, error) {
+// completeTask 独立提交，只有本次事务的结果能决定候选产物的保留或清理。
+func (s *store) completeTask(ctx context.Context, task Task, artifact Artifact) (Task, error) {
 	var out Task
-	err := s.withTaskTx(ctx, task.TenantID, func(ctx context.Context, tx pgx.Tx) error {
+	err := s.ownTaskTx(ctx, task.TenantID, func(ctx context.Context, tx pgx.Tx) error {
 		row, err := sqlcgen.New(tx).CompleteTransferTask(ctx, sqlcgen.CompleteTransferTaskParams{
 			TenantID: task.TenantID, ID: task.TaskID, LeaseToken: task.LeaseToken,
 			ArtifactRef: artifact.ObjectRef, ArtifactSize: artifact.Size,
@@ -262,6 +262,10 @@ func (s *store) withTaskTx(ctx context.Context, tenantID int64, fn db.TxFunc) er
 	if joined, err := s.joinTaskTx(ctx, tenantID, fn); joined || err != nil {
 		return err
 	}
+	return s.ownTaskTx(ctx, tenantID, fn)
+}
+
+func (s *store) ownTaskTx(ctx context.Context, tenantID int64, fn db.TxFunc) error {
 	if tenantID == 0 {
 		return s.db.WithPlatformTx(ctx, "transfer", fn)
 	}

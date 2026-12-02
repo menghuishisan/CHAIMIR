@@ -1,18 +1,22 @@
 package transfer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/background"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
+	"chaimir/internal/platform/upload"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
 
@@ -24,22 +28,33 @@ var ErrTaskNotClaimable = errors.New("导入导出任务当前不可领取")
 
 // Service 是统一导入导出中心对模块和 HTTP 层暴露的生产服务。
 type Service struct {
-	store   Store
-	ids     snowflake.Generator
-	manager Manager
-	files   downloadGrantIssuer
+	store          Store
+	ids            snowflake.Generator
+	manager        Manager
+	files          fileService
+	objects        exportObjects
+	cleanupTimeout time.Duration
 }
 
-type downloadGrantIssuer interface {
+type fileService interface {
+	PlanUpload(context.Context, storage.PlanUploadRequest) (storage.UploadPlan, error)
 	IssueDownloadGrant(storage.IssueDownloadGrantRequest) (string, storage.DownloadGrant, error)
+}
+
+type exportObjects interface {
+	BucketReport() string
+	Put(context.Context, string, string, io.Reader, int64, string) error
+	Delete(context.Context, string, string) error
 }
 
 // ServiceDeps 描述统一导入导出中心服务的装配依赖。
 type ServiceDeps struct {
-	Store   Store
-	IDs     snowflake.Generator
-	Manager Manager
-	Files   downloadGrantIssuer
+	Store          Store
+	IDs            snowflake.Generator
+	Manager        Manager
+	Files          fileService
+	Storage        exportObjects
+	CleanupTimeout time.Duration
 }
 
 // TaskListQuery 描述 HTTP/API 查询任务列表的条件。
@@ -89,10 +104,10 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if err := deps.Manager.validateConfig(); err != nil {
 		return nil, err
 	}
-	if deps.Files == nil {
-		return nil, fmt.Errorf("transfer service 缺少统一文件服务")
+	if deps.Files == nil || deps.Storage == nil || deps.CleanupTimeout <= 0 {
+		return nil, fmt.Errorf("transfer service 缺少文件服务、对象存储或有效的清理超时")
 	}
-	return &Service{store: deps.Store, ids: deps.IDs, manager: deps.Manager, files: deps.Files}, nil
+	return &Service{store: deps.Store, ids: deps.IDs, manager: deps.Manager, files: deps.Files, objects: deps.Storage, cleanupTimeout: deps.CleanupTimeout}, nil
 }
 
 // CreateTask 在调用方同作用域的业务事务中持久化导入导出任务。
@@ -156,8 +171,7 @@ func (s *Service) ClaimTask(ctx context.Context, tenantID, taskID int64) (Task, 
 	return s.store.ClaimTask(ctx, tenantID, taskID, uuid.NewString(), s.manager.Config.LeaseDuration)
 }
 
-// RunWithLease 在模块 worker 处理长任务期间续租,失去租约时取消执行上下文。
-func (s *Service) RunWithLease(ctx context.Context, task Task, run func(context.Context) error) error {
+func (s *Service) runWithLease(ctx context.Context, task Task, run func(context.Context) error) error {
 	if task.TenantID < 0 || task.TaskID <= 0 || task.Status != StatusRunning || strings.TrimSpace(task.LeaseToken) == "" || run == nil {
 		return apperr.ErrTransferTaskInvalid
 	}
@@ -166,7 +180,7 @@ func (s *Service) RunWithLease(ctx context.Context, task Task, run func(context.
 		return apperr.ErrTransferTaskInvalid
 	}
 	started, lost, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
-		return s.renewTaskLease(ctx, task, leaseDuration)
+		return s.store.RenewTaskLease(ctx, task.TenantID, task.TaskID, task.LeaseToken, leaseDuration)
 	}, run)
 	if !started {
 		if err != nil {
@@ -180,21 +194,49 @@ func (s *Service) RunWithLease(ctx context.Context, task Task, run func(context.
 	return err
 }
 
-// renewTaskLease 延长仍有效且由当前任务 token 持有的租约。
-func (s *Service) renewTaskLease(ctx context.Context, task Task, leaseDuration time.Duration) (bool, error) {
-	return s.store.RenewTaskLease(ctx, task.TenantID, task.TaskID, task.LeaseToken, leaseDuration)
-}
-
-// CompleteTask 完成已由当前租约领取的任务并登记统一文件服务对象引用。
-func (s *Service) CompleteTask(ctx context.Context, task Task, req CompleteTaskRequest) (Task, error) {
-	if task.TenantID < 0 || task.TaskID <= 0 || task.Status != StatusRunning || strings.TrimSpace(task.LeaseToken) == "" {
-		return Task{}, apperr.ErrTransferTaskInvalid
+// RunExport 为已领取的导出任务生成、上传并登记本次租约的唯一产物。
+// build 只生成报表；业务 worker 在外层调度请求和记录失败，不重试本次租约的登记。
+func (s *Service) RunExport(ctx context.Context, task Task, build func(context.Context) ([]byte, error)) error {
+	if task.AccountID <= 0 || task.Channel != ChannelExport || build == nil {
+		return apperr.ErrTransferTaskInvalid
 	}
-	ref := strings.TrimSpace(req.ObjectRef)
-	if ref == "" || req.Size <= 0 {
-		return Task{}, apperr.ErrTransferTaskInvalid
+	var plan storage.UploadPlan
+	err := s.runWithLease(ctx, task, func(workCtx context.Context) error {
+		data, err := build(workCtx)
+		if err != nil {
+			return err
+		}
+		name, err := leaseArtifactFileName(task.FileName, task.LeaseToken)
+		if err != nil {
+			return err
+		}
+		req := storage.PlanUploadRequest{
+			TenantID: task.TenantID, AccountID: task.AccountID, AllowPlatformScope: task.TenantID == 0,
+			Module: "transfer", ResourceType: string(ChannelExport), ResourceID: ids.Format(task.TaskID),
+			FileName: name, ContentType: task.ContentType, ExpectedBucket: s.objects.BucketReport(), AllowedFileName: true, Content: data,
+		}
+		if task.ContentType == upload.XLSXContentType {
+			req.KindValidator = func(name, contentType string, data []byte) bool {
+				return upload.CSVOrXLSXKind(name, contentType, data) == upload.KindXLSX
+			}
+		}
+		plan, err = s.files.PlanUpload(workCtx, req)
+		if err != nil {
+			return err
+		}
+		return s.objects.Put(workCtx, plan.Bucket, plan.Key, bytes.NewReader(data), plan.Size, plan.ContentType)
+	})
+	registrationUncertain := false
+	if err == nil {
+		_, err = s.store.completeTask(ctx, task, Artifact{ObjectRef: plan.ObjectRef, Size: plan.Size, ContentType: task.ContentType, FileName: task.FileName})
+		registrationUncertain = errors.Is(err, db.ErrCommitOutcomeUnknown)
 	}
-	return s.store.CompleteTask(ctx, task, Artifact{ObjectRef: ref, Size: req.Size, ContentType: task.ContentType, FileName: task.FileName})
+	if err == nil || plan.Key == "" {
+		return err
+	}
+	return storage.CompensateUpload(ctx, s.cleanupTimeout, err, registrationUncertain, func(ctx context.Context) error {
+		return s.objects.Delete(ctx, plan.Bucket, plan.Key)
+	})
 }
 
 // FailTask 按统一重试策略记录当前租约内的任务失败。

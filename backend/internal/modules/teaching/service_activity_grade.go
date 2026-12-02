@@ -17,7 +17,6 @@ import (
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
 
-	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/transfer"
 	"chaimir/internal/platform/upload"
@@ -735,35 +734,9 @@ func (s *Service) runGradeExportRequest(ctx context.Context, req CourseGradeExpo
 	if err != nil {
 		return errors.Join(err, s.deferGradeExportRequest(ctx, req, timex.Now().Add(time.Duration(s.cfg.GradeExportWorkerPollMs)*time.Millisecond)))
 	}
-	var data []byte
-	var plan storage.UploadPlan
-	commitAttempted := false
-	err = s.transfers.RunWithLease(ctx, task, func(workCtx context.Context) error {
-		var err error
-		data, err = s.buildGradeExportXLSX(workCtx, req)
-		if err != nil {
-			return err
-		}
-		artifactFileName, err := transfer.LeaseArtifactFileName(task.FileName, task.LeaseToken)
-		if err != nil {
-			return err
-		}
-		plan, err = s.files.PlanUpload(workCtx, storage.PlanUploadRequest{TenantID: req.TenantID, AccountID: req.AccountID, Module: "transfer", ResourceType: string(transfer.ChannelExport), ResourceID: ids.Format(task.TaskID), FileName: artifactFileName, ContentType: upload.XLSXContentType, ExpectedBucket: s.storage.BucketReport(), AllowedFileName: true, Content: data, KindValidator: func(fileName, contentType string, content []byte) bool {
-			return upload.CSVOrXLSXKind(fileName, contentType, content) == upload.KindXLSX
-		}})
-		if err != nil {
-			return err
-		}
-		return s.storage.Put(workCtx, plan.Bucket, plan.Key, bytes.NewReader(data), int64(len(data)), upload.XLSXContentType)
-	})
-	if err == nil {
-		commitAttempted = true
-		_, err = s.transfers.CompleteTask(ctx, task, transfer.CompleteTaskRequest{ObjectRef: plan.ObjectRef, Size: int64(len(data))})
-	}
-	if err != nil {
-		if plan.Key != "" {
-			err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, commitAttempted, func(ctx context.Context) error { return s.storage.Delete(ctx, plan.Bucket, plan.Key) })
-		}
+	if err := s.transfers.RunExport(ctx, task, func(ctx context.Context) ([]byte, error) {
+		return s.buildGradeExportXLSX(ctx, req)
+	}); err != nil {
 		return s.failGradeExportRequest(ctx, req, task, err)
 	}
 	return s.deleteGradeExportRequest(ctx, req)

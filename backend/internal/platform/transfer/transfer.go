@@ -12,9 +12,9 @@ import (
 	"chaimir/internal/platform/timex"
 )
 
-// LeaseArtifactFileName 为每次任务租约生成稳定且不暴露租约值的内部产物文件名。
+// leaseArtifactFileName 为每次任务租约生成稳定且不暴露租约值的内部产物文件名。
 // 任务资源前缀仍保持 taskID,因此下载授权契约不变;租约摘要避免过期 worker 与新 worker 竞写同一对象。
-func LeaseArtifactFileName(fileName, leaseToken string) (string, error) {
+func leaseArtifactFileName(fileName, leaseToken string) (string, error) {
 	fileName = strings.TrimSpace(fileName)
 	leaseToken = strings.TrimSpace(leaseToken)
 	if fileName == "" || fileName == "." || fileName == ".." || strings.Contains(fileName, "/") || strings.Contains(fileName, "\\") || filepath.Base(fileName) != fileName || leaseToken == "" {
@@ -103,12 +103,6 @@ type NewTaskRequest struct {
 	Subject     string
 	FileName    string
 	ContentType string
-}
-
-// CompleteTaskRequest 描述任务成功完成后需要登记的产物信息。
-type CompleteTaskRequest struct {
-	ObjectRef string
-	Size      int64
 }
 
 // NewTask 创建统一 pending 任务快照,为后续模块化执行器提供同一状态机起点。

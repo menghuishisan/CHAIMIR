@@ -341,7 +341,7 @@ func assembleModules(router gin.IRouter, cfg *config.Config, infra *infrastructu
 		return nil, err
 	}
 	auditWriter := identitySvc.AuditWriter()
-	transferSvc, err := RegisterTransfer(TransferDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Transfer, FileService: infra.files, Auth: infra.auth, Roles: identitySvc})
+	transferSvc, err := RegisterTransfer(TransferDeps{CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Storage: infra.storage, Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Transfer, FileService: infra.files, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
 		return nil, err
 	}
@@ -400,7 +400,7 @@ func assembleModules(router gin.IRouter, cfg *config.Config, infra *infrastructu
 	if err != nil {
 		return nil, err
 	}
-	if _, err := RegisterAdminModule(addTasks, AdminModuleDeps{CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Metrics: []contracts.AlertMetricReader{identitySvc, sandboxSvc, judgeSvc, transferSvc, gradeSvc}, Recipients: identitySvc, Router: router, Database: infra.database, IDs: infra.ids, Audit: auditWriter, Identity: identitySvc, Stats: identitySvc, AuditRead: identitySvc, Teaching: teachingSvc, Sandbox: sandboxSvc, Experiment: experimentSvc, Contest: contestSvc, EventBus: infra.bus, Monitoring: cfg.Monitoring, Config: cfg.Admin, FileService: infra.files, Transfer: transferSvc, Storage: infra.storage, Auth: infra.auth, Roles: identitySvc}); err != nil {
+	if _, err := RegisterAdminModule(addTasks, AdminModuleDeps{Metrics: []contracts.AlertMetricReader{identitySvc, sandboxSvc, judgeSvc, transferSvc, gradeSvc}, Recipients: identitySvc, Router: router, Database: infra.database, IDs: infra.ids, Audit: auditWriter, Identity: identitySvc, Stats: identitySvc, AuditRead: identitySvc, Teaching: teachingSvc, Sandbox: sandboxSvc, Experiment: experimentSvc, Contest: contestSvc, EventBus: infra.bus, Monitoring: cfg.Monitoring, Config: cfg.Admin, Transfer: transferSvc, Auth: infra.auth, Roles: identitySvc}); err != nil {
 		return nil, err
 	}
 	return tasks, nil

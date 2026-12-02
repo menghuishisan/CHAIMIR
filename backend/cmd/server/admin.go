@@ -12,7 +12,6 @@ import (
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
-	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/transfer"
 	"chaimir/pkg/snowflake"
 
@@ -21,55 +20,49 @@ import (
 
 // AdminModuleDeps 是 M9 装配所需的依赖。
 type AdminModuleDeps struct {
-	CleanupTimeout time.Duration
-	Metrics        []contracts.AlertMetricReader
-	Recipients     contracts.AlertRecipientReader
-	Router         gin.IRouter
-	Database       *db.DB
-	IDs            snowflake.Generator
-	Audit          audit.Writer
-	Identity       contracts.IdentityTenantReadService
-	Stats          contracts.IdentityStatsService
-	AuditRead      contracts.IdentityAuditReadService
-	Teaching       contracts.TeachingReadService
-	Sandbox        contracts.SandboxReadService
-	Experiment     contracts.ExperimentReadService
-	Contest        contracts.ContestReadService
-	EventBus       eventbus.Bus
-	Monitoring     config.MonitoringConfig
-	Config         config.AdminConfig
-	FileService    storage.Service
-	Transfer       *transfer.Service
-	Storage        *storage.Storage
-	Auth           *auth.Manager
-	Roles          contracts.IdentityService
+	Metrics    []contracts.AlertMetricReader
+	Recipients contracts.AlertRecipientReader
+	Router     gin.IRouter
+	Database   *db.DB
+	IDs        snowflake.Generator
+	Audit      audit.Writer
+	Identity   contracts.IdentityTenantReadService
+	Stats      contracts.IdentityStatsService
+	AuditRead  contracts.IdentityAuditReadService
+	Teaching   contracts.TeachingReadService
+	Sandbox    contracts.SandboxReadService
+	Experiment contracts.ExperimentReadService
+	Contest    contracts.ContestReadService
+	EventBus   eventbus.Bus
+	Monitoring config.MonitoringConfig
+	Config     config.AdminConfig
+	Transfer   *transfer.Service
+	Auth       *auth.Manager
+	Roles      contracts.IdentityService
 }
 
 // RegisterAdminModule 构造管理后台 store/service 并注册 HTTP 路由。
 func RegisterAdminModule(addTasks func(...background.Task), deps AdminModuleDeps) (*admin.Service, error) {
 	store := admin.NewStore(deps.Database)
 	svc, err := admin.NewService(admin.ServiceDeps{
-		CleanupTimeout: deps.CleanupTimeout,
-		Store:          store,
-		Metrics:        deps.Metrics,
-		Recipients:     deps.Recipients,
-		IDs:            deps.IDs,
-		Audit:          deps.Audit,
-		Roles:          deps.Roles,
-		Identity:       deps.Identity,
-		Accounts:       deps.Roles,
-		Stats:          deps.Stats,
-		AuditRead:      deps.AuditRead,
-		Teaching:       deps.Teaching,
-		Sandbox:        deps.Sandbox,
-		Experiment:     deps.Experiment,
-		Contest:        deps.Contest,
-		Bus:            deps.EventBus,
-		Monitoring:     deps.Monitoring,
-		Config:         deps.Config,
-		Transfers:      deps.Transfer,
-		Storage:        deps.Storage,
-		FileService:    deps.FileService,
+		Store:      store,
+		Metrics:    deps.Metrics,
+		Recipients: deps.Recipients,
+		IDs:        deps.IDs,
+		Audit:      deps.Audit,
+		Roles:      deps.Roles,
+		Identity:   deps.Identity,
+		Accounts:   deps.Roles,
+		Stats:      deps.Stats,
+		AuditRead:  deps.AuditRead,
+		Teaching:   deps.Teaching,
+		Sandbox:    deps.Sandbox,
+		Experiment: deps.Experiment,
+		Contest:    deps.Contest,
+		Bus:        deps.EventBus,
+		Monitoring: deps.Monitoring,
+		Config:     deps.Config,
+		Transfers:  deps.Transfer,
 	})
 	if err != nil {
 		return nil, err

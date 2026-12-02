@@ -4,14 +4,11 @@ package admin
 import (
 	"context"
 	"fmt"
-	"io"
-	"time"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
-	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/transfer"
 	"chaimir/pkg/apperr"
@@ -20,39 +17,24 @@ import (
 
 // Service 承载 M9 管理后台业务编排。
 type Service struct {
-	cleanupTimeout time.Duration
-	metrics        []contracts.AlertMetricReader
-	recipients     contracts.AlertRecipientReader
-	store          Store
-	ids            snowflake.Generator
-	audit          audit.Writer
-	roles          roleReader
-	identity       contracts.IdentityTenantReadService
-	accounts       accountReader
-	stats          contracts.IdentityStatsService
-	auditRead      contracts.IdentityAuditReadService
-	teaching       contracts.TeachingReadService
-	sandbox        contracts.SandboxReadService
-	experiment     contracts.ExperimentReadService
-	contest        contracts.ContestReadService
-	bus            eventbus.Bus
-	monitoring     config.MonitoringConfig
-	transfers      transferService
-	storage        objectStorage
-	files          fileService
-	cfg            config.AdminConfig
-}
-
-// objectStorage 描述 M9 导出产物写入统一对象存储所需能力。
-type objectStorage interface {
-	Delete(ctx context.Context, bucket, key string) error
-	Put(ctx context.Context, bucket, key string, r io.Reader, size int64, contentType string) error
-	BucketReport() string
-}
-
-// fileService 描述 M9 复用统一文件服务规划对象路径所需能力。
-type fileService interface {
-	PlanUpload(ctx context.Context, req storage.PlanUploadRequest) (storage.UploadPlan, error)
+	metrics    []contracts.AlertMetricReader
+	recipients contracts.AlertRecipientReader
+	store      Store
+	ids        snowflake.Generator
+	audit      audit.Writer
+	roles      roleReader
+	identity   contracts.IdentityTenantReadService
+	accounts   accountReader
+	stats      contracts.IdentityStatsService
+	auditRead  contracts.IdentityAuditReadService
+	teaching   contracts.TeachingReadService
+	sandbox    contracts.SandboxReadService
+	experiment contracts.ExperimentReadService
+	contest    contracts.ContestReadService
+	bus        eventbus.Bus
+	monitoring config.MonitoringConfig
+	transfers  transferService
+	cfg        config.AdminConfig
 }
 
 // transferService 描述 M9 调用统一导入导出中心所需能力。
@@ -60,42 +42,35 @@ type transferService interface {
 	CreateTask(context.Context, transfer.NewTaskRequest) (transfer.Task, error)
 	GetTask(context.Context, int64, int64) (transfer.Task, error)
 	ClaimTask(context.Context, int64, int64) (transfer.Task, error)
-	RunWithLease(context.Context, transfer.Task, func(context.Context) error) error
-	CompleteTask(context.Context, transfer.Task, transfer.CompleteTaskRequest) (transfer.Task, error)
+	RunExport(context.Context, transfer.Task, func(context.Context) ([]byte, error)) error
 	FailTask(context.Context, transfer.Task, error) (transfer.Task, error)
 }
 
 // ServiceDeps 是 M9 服务装配依赖。
 type ServiceDeps struct {
-	CleanupTimeout time.Duration
-	Metrics        []contracts.AlertMetricReader
-	Recipients     contracts.AlertRecipientReader
-	Store          Store
-	IDs            snowflake.Generator
-	Audit          audit.Writer
-	Roles          roleReader
-	Identity       contracts.IdentityTenantReadService
+	Metrics    []contracts.AlertMetricReader
+	Recipients contracts.AlertRecipientReader
+	Store      Store
+	IDs        snowflake.Generator
+	Audit      audit.Writer
+	Roles      roleReader
+	Identity   contracts.IdentityTenantReadService
 	// Accounts 解析学校审计记录的操作人姓名。
-	Accounts    accountReader
-	Stats       contracts.IdentityStatsService
-	AuditRead   contracts.IdentityAuditReadService
-	Teaching    contracts.TeachingReadService
-	Sandbox     contracts.SandboxReadService
-	Experiment  contracts.ExperimentReadService
-	Contest     contracts.ContestReadService
-	Bus         eventbus.Bus
-	Monitoring  config.MonitoringConfig
-	Config      config.AdminConfig
-	Transfers   transferService
-	Storage     objectStorage
-	FileService fileService
+	Accounts   accountReader
+	Stats      contracts.IdentityStatsService
+	AuditRead  contracts.IdentityAuditReadService
+	Teaching   contracts.TeachingReadService
+	Sandbox    contracts.SandboxReadService
+	Experiment contracts.ExperimentReadService
+	Contest    contracts.ContestReadService
+	Bus        eventbus.Bus
+	Monitoring config.MonitoringConfig
+	Config     config.AdminConfig
+	Transfers  transferService
 }
 
 // NewService 构造 M9 服务。
 func NewService(deps ServiceDeps) (*Service, error) {
-	if deps.CleanupTimeout <= 0 {
-		return nil, fmt.Errorf("上传清理超时必须大于 0")
-	}
 	if deps.Store == nil || deps.IDs == nil || deps.Audit == nil || deps.Roles == nil || deps.Identity == nil || deps.Accounts == nil || deps.Stats == nil || deps.AuditRead == nil || deps.Teaching == nil || deps.Sandbox == nil || deps.Experiment == nil || deps.Contest == nil || deps.Bus == nil {
 		return nil, fmt.Errorf("admin service 依赖不完整")
 	}
@@ -110,14 +85,13 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.Config.AlertPollSeconds <= 0 || deps.Config.AlertWindowSeconds <= 0 || deps.Config.AlertNotifyBatchSize <= 0 || deps.Config.AlertNotifyLeaseSeconds <= 0 || deps.Config.AlertNotifyMaxAttempts <= 0 {
 		return nil, fmt.Errorf("admin alert configuration incomplete")
 	}
-	objects := deps.Storage
-	if deps.Transfers == nil || objects == nil || deps.FileService == nil {
-		return nil, fmt.Errorf("admin service 缺少统一导入导出或文件服务依赖")
+	if deps.Transfers == nil {
+		return nil, fmt.Errorf("admin service 缺少统一导入导出服务")
 	}
 	if deps.Config.AuditExportWorkerBatchSize <= 0 || deps.Config.AuditExportWorkerPollMs <= 0 {
 		return nil, fmt.Errorf("admin audit export worker 配置不完整")
 	}
-	return &Service{cleanupTimeout: deps.CleanupTimeout, metrics: deps.Metrics, recipients: deps.Recipients, store: deps.Store, ids: deps.IDs, audit: deps.Audit, roles: deps.Roles, identity: deps.Identity, accounts: deps.Accounts, stats: deps.Stats, auditRead: deps.AuditRead, teaching: deps.Teaching, sandbox: deps.Sandbox, experiment: deps.Experiment, contest: deps.Contest, bus: deps.Bus, monitoring: deps.Monitoring, transfers: deps.Transfers, storage: objects, files: deps.FileService, cfg: deps.Config}, nil
+	return &Service{metrics: deps.Metrics, recipients: deps.Recipients, store: deps.Store, ids: deps.IDs, audit: deps.Audit, roles: deps.Roles, identity: deps.Identity, accounts: deps.Accounts, stats: deps.Stats, auditRead: deps.AuditRead, teaching: deps.Teaching, sandbox: deps.Sandbox, experiment: deps.Experiment, contest: deps.Contest, bus: deps.Bus, monitoring: deps.Monitoring, transfers: deps.Transfers, cfg: deps.Config}, nil
 }
 
 // MonitoringPanels 返回外部监控面板入口。
