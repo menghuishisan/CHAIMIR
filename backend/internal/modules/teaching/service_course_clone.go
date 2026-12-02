@@ -36,7 +36,6 @@ func (s *Service) CloneCourse(ctx context.Context, courseID int64, req CloneCour
 	var clone courseClone
 	var source Course
 	var out CourseDTO
-	commitAttempted := false
 	sourceMissing := false
 	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		if _, err := tx.GetCourse(ctx, id.TenantID, courseID); err != nil {
@@ -68,6 +67,7 @@ func (s *Service) CloneCourse(ctx context.Context, courseID int64, req CloneCour
 	if err == nil {
 		err = s.prepareClonedDependencies(ctx, source, &clone)
 	}
+	targetCommitUnknown := false
 	if err == nil {
 		err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 			if err := s.saveCourseClone(ctx, tx, &clone); err != nil {
@@ -81,12 +81,12 @@ func (s *Service) CloneCourse(ctx context.Context, courseID int64, req CloneCour
 			if err := s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "teaching.course.clone", auditTargetCourse, clone.course.ID, map[string]any{"source_course_id": courseID}); err != nil {
 				return err
 			}
-			commitAttempted = true
 			return nil
 		})
+		targetCommitUnknown = errors.Is(err, db.ErrCommitOutcomeUnknown)
 	}
 	if err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, commitAttempted, func(ctx context.Context) error {
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, targetCommitUnknown, func(ctx context.Context) error {
 			errs := []error{s.discardMaterialObjects(ctx, clone.materials...)}
 			for _, discard := range clone.discardDependencies {
 				errs = append(errs, discard(ctx))
