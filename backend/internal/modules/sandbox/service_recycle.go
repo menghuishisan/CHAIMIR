@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
@@ -456,20 +457,32 @@ func (s *Service) markCleanupFailed(ctx context.Context, sb Sandbox, cause error
 	return nil
 }
 
-// RecycleByScopeRef 按生命周期作用域级联回收沙箱。
+// RecycleByScopeRef 只在确认作用域内没有未销毁的沙箱后返回成功。
 func (s *Service) RecycleByScopeRef(ctx context.Context, req contracts.SandboxRecycleRequest) error {
+	req.SourceRef = strings.TrimSpace(req.SourceRef)
+	req.ScopeRef = strings.TrimSpace(req.ScopeRef)
 	if req.TenantID <= 0 || !validSourceRef(req.SourceRef) || !auth.ValidScopeRef(req.ScopeRef) {
 		return apperr.ErrSandboxRecycleRequestInvalid
 	}
 	var items []Sandbox
-	if err := s.store.TenantTx(ctx, req.TenantID, func(ctx context.Context, tx TxStore) error {
+	scan := func(ctx context.Context, tx TxStore) error {
 		var err error
 		items, err = tx.ListSandboxesByScopeRef(ctx, req.TenantID, req.ScopeRef)
 		if err != nil {
 			return apperr.ErrSandboxRecycleScanFailed.WithCause(err)
 		}
-		for i := range items {
-			item := &items[i]
+		for _, item := range items {
+			if item.SourceRef != req.SourceRef {
+				return apperr.ErrSandboxOwnershipInvalid
+			}
+		}
+		return nil
+	}
+	if err := s.store.TenantTx(ctx, req.TenantID, func(ctx context.Context, tx TxStore) error {
+		if err := scan(ctx, tx); err != nil {
+			return err
+		}
+		for _, item := range items {
 			if item.Status != SandboxStatusRecycling {
 				if err := validateStateTransition(item.Status, SandboxStatusRecycling); err != nil {
 					return err
@@ -484,13 +497,30 @@ func (s *Service) RecycleByScopeRef(ctx context.Context, req contracts.SandboxRe
 			}
 		}
 		return nil
-	}); err != nil {
+	}); err != nil || len(items) == 0 {
 		return err
 	}
+	var result error
 	for _, item := range items {
-		if err := s.recycleOne(ctx, item, req.Reason); err != nil {
-			return err
+		if err := ctx.Err(); err != nil {
+			return errors.Join(result, err)
 		}
+		if err := s.recycleOne(ctx, item, req.Reason); err != nil {
+			result = errors.Join(result, fmt.Errorf("recycle sandbox %d: %w", item.ID, err))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(result, err)
+	}
+	// A missed claim is normal for workers, but it is not proof of completion.
+	if err := s.store.TenantTx(ctx, req.TenantID, scan); err != nil {
+		return errors.Join(result, err)
+	}
+	if len(items) != 0 {
+		result = errors.Join(result, apperr.ErrSandboxRecycleFailed)
+	}
+	if result != nil {
+		return apperr.ErrSandboxRecycleFailed.WithCause(result)
 	}
 	return nil
 }

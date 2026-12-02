@@ -456,7 +456,7 @@ type SandboxService interface {
 	ResumeSandbox(ctx context.Context, req SandboxControlRequest) error
 	// DestroySandbox 主动销毁单个沙箱,供显式关闭实例或补偿清理使用。
 	DestroySandbox(ctx context.Context, req SandboxControlRequest) error
-	// RecycleByScopeRef 按生命周期作用域级联回收沙箱,用于实验/竞赛结束收尾。
+	// RecycleByScopeRef 只在操作无错误且确认作用域内没有未销毁的沙箱后返回成功。
 	RecycleByScopeRef(ctx context.Context, req SandboxRecycleRequest) error
 	// PutSandboxFile 把提交代码或公开脚本写入沙箱工作区,不得用于隐藏测试或答案。
 	PutSandboxFile(ctx context.Context, req SandboxFileWriteRequest) (int64, error)

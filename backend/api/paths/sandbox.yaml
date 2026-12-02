@@ -187,7 +187,7 @@
   post:
     tags: [sandbox]
     summary: 按 scope_ref 批量回收沙箱
-    description: 请求体只接受 scope_ref 和可选 reason，租户与来源取服务签名上下文。
+    description: 请求体只接受 scope_ref 和可选 reason，租户与来源取服务签名上下文。仅在确认范围内没有未销毁的沙箱后返回成功；未完成时可重试。
     operationId: sandboxRecycleByScopeRef
     x-chaimir-audience: internal
     x-chaimir-internal: true

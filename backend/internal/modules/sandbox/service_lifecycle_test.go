@@ -616,6 +616,103 @@ func TestSharedLeasePanicWaitsForRenewalCleanup(t *testing.T) {
 	}
 }
 
+type scopeRecycleStore struct {
+	Store
+	TxStore
+	initial, remaining []Sandbox
+	confirmErr         error
+	claimErrors        map[int64]error
+	cancelOnClaim      context.CancelFunc
+	reads, queues      int
+	claims             int
+}
+
+func (s *scopeRecycleStore) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
+	return fn(ctx, s)
+}
+
+func (s *scopeRecycleStore) ListSandboxesByScopeRef(context.Context, int64, string) ([]Sandbox, error) {
+	s.reads++
+	if s.reads == 1 {
+		return s.initial, nil
+	}
+	return s.remaining, s.confirmErr
+}
+
+func (s *scopeRecycleStore) QueueSandboxRecycle(context.Context, int64, int64, int16) (bool, error) {
+	s.queues++
+	return true, nil
+}
+
+func (s *scopeRecycleStore) ClaimSandboxRecycle(_ context.Context, _, id int64, _ int16, _ time.Duration) (Sandbox, bool, error) {
+	s.claims++
+	if s.cancelOnClaim != nil {
+		s.cancelOnClaim()
+	}
+	return Sandbox{}, false, s.claimErrors[id]
+}
+
+func TestRecycleByScopeReportsOnlyConfirmedCompletion(t *testing.T) {
+	const source = "experiment:2026:instance:2"
+	const scope = source + ":scope:3"
+	owned := Sandbox{ID: 1, TenantID: 1, SourceRef: source, ScopeRef: scope, Status: SandboxStatusRecycling}
+	foreign := Sandbox{ID: 2, TenantID: 1, SourceRef: "experiment:2026:instance:9", ScopeRef: scope, Status: SandboxStatusRunning}
+	confirmationErr := errors.New("could not confirm recycle completion")
+	for _, tc := range []struct {
+		name               string
+		initial, remaining []Sandbox
+		confirmErr         error
+		wantErr            error
+		reads, attempts    int
+	}{
+		{name: "empty scope is idempotent", reads: 1},
+		{name: "another worker is still saving", initial: []Sandbox{owned}, remaining: []Sandbox{owned}, wantErr: apperr.ErrSandboxRecycleFailed, reads: 2, attempts: 1},
+		{name: "another worker completed", initial: []Sandbox{owned}, reads: 2, attempts: 1},
+		{name: "foreign source prevents any mutation", initial: []Sandbox{owned, foreign}, wantErr: apperr.ErrSandboxOwnershipInvalid, reads: 1},
+		{name: "confirmation failure is not success", initial: []Sandbox{owned}, confirmErr: confirmationErr, wantErr: confirmationErr, reads: 2, attempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &scopeRecycleStore{initial: tc.initial, remaining: tc.remaining, confirmErr: tc.confirmErr}
+			svc := &Service{store: store, cfg: config.SandboxConfig{ReadyTimeoutSeconds: 1, ExecTimeoutSeconds: 1}}
+			err := svc.RecycleByScopeRef(context.Background(), contracts.SandboxRecycleRequest{TenantID: 1, SourceRef: source, ScopeRef: scope})
+			if !errors.Is(err, tc.wantErr) || store.reads != tc.reads || store.queues != tc.attempts || store.claims != tc.attempts {
+				t.Fatalf("recycle result=%v reads=%d queue=%d claims=%d, want %v reads=%d attempts=%d", err, store.reads, store.queues, store.claims, tc.wantErr, tc.reads, tc.attempts)
+			}
+		})
+	}
+}
+
+func TestRecycleByScopeRetainsFailuresWithoutSkippingOtherItems(t *testing.T) {
+	const source = "experiment:2026:instance:2"
+	const scope = source + ":scope:3"
+	first := Sandbox{ID: 1, TenantID: 1, SourceRef: source, ScopeRef: scope, Status: SandboxStatusRecycling}
+	second := first
+	second.ID = 2
+	firstErr, secondErr, confirmationErr := errors.New("first claim failed"), errors.New("second claim failed"), errors.New("confirmation failed")
+	for _, cancel := range []bool{false, true} {
+		t.Run(fmt.Sprint(cancel), func(t *testing.T) {
+			ctx, cancelCtx := context.WithCancel(context.Background())
+			defer cancelCtx()
+			store := &scopeRecycleStore{initial: []Sandbox{first, second}, claimErrors: map[int64]error{1: firstErr, 2: secondErr}, confirmErr: confirmationErr}
+			wantCauses, wantClaims, wantReads := []error{firstErr, secondErr, confirmationErr}, 2, 2
+			if cancel {
+				store.cancelOnClaim = cancelCtx
+				wantCauses, wantClaims, wantReads = []error{firstErr, context.Canceled}, 1, 1
+			}
+			svc := &Service{store: store, cfg: config.SandboxConfig{ReadyTimeoutSeconds: 1, ExecTimeoutSeconds: 1}}
+			err := svc.RecycleByScopeRef(ctx, contracts.SandboxRecycleRequest{TenantID: 1, SourceRef: source, ScopeRef: scope})
+			for _, cause := range wantCauses {
+				if !errors.Is(err, cause) {
+					t.Errorf("recycle lost %v: %v", cause, err)
+				}
+			}
+			if store.queues != 2 || store.claims != wantClaims || store.reads != wantReads {
+				t.Fatalf("recycle queue=%d claims=%d reads=%d, want queue=2 claims=%d reads=%d", store.queues, store.claims, store.reads, wantClaims, wantReads)
+			}
+		})
+	}
+}
+
 func TestSandboxWaitRequiresCanonicalBackendBinding(t *testing.T) {
 	for _, scenario := range []string{"canonical", "other-account", "other-namespace", "extra-subject", "other-role", "foreign-owner", "deleting"} {
 		t.Run(scenario, func(t *testing.T) {
