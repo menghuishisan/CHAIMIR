@@ -439,6 +439,89 @@ def sqlc_query(module, name):
     return query.strip()
 
 
+def verify_sandbox_start_recovery(sql, maintenance_role):
+    first_id = 9223000000000004000
+
+    def scan(name):
+        return (sqlc_query("sandbox", name).removesuffix(";")
+                .replace("$1", "now() - interval '10 minutes'").replace("$2", "2147483647"))
+
+    def mutation(name, **arguments):
+        query = sqlc_query("sandbox", name).removesuffix(";")
+        for parameter, expression in {"tenant_id": str(SCHOOL_ID), "id": "candidate", **arguments}.items():
+            query = query.replace(f"sqlc.arg({parameter})", expression)
+        return query
+
+    claim = mutation("ClaimSandboxResources", lease_token="'ci-start-recovery'",
+                     lease_seconds="30", expected_status="1")
+    resume = mutation("StartRetainedSandbox")
+
+    result = sql(f"""
+BEGIN;
+INSERT INTO sandbox (id, tenant_id, namespace, source_ref, scope_ref, composition_digest,
+                     composition_snapshot, access_profile, owner_account_id, phase, status,
+                     code_storage_key, last_active_at, updated_at, expire_at, keep_alive_until,
+                     snapshot_ref, snapshot_expire_at)
+SELECT {first_id} + n, s.tenant_id, 'ci-start-recovery-' || n, 'ci-start-recovery-' || n,
+       'ci-start-recovery-' || n, s.composition_digest, s.composition_snapshot,
+       'experiment', s.owner_account_id, CASE WHEN n = 3 THEN 2 ELSE 1 END,
+       CASE WHEN n = 3 THEN 7 WHEN n IN (4, 5, 6, 8) THEN 3 WHEN n IN (9, 10) THEN 5 ELSE 1 END,
+       '', now() - interval '15 minutes', now() - interval '15 minutes',
+       CASE WHEN n IN (1, 5) THEN now() WHEN n IN (7, 8) THEN now() + interval '100 milliseconds'
+            ELSE now() + interval '1 hour' END,
+       CASE WHEN n IN (2, 6) THEN now() END,
+       CASE WHEN n IN (9, 10) THEN 'ci-retained-snapshot' END,
+       CASE WHEN n = 9 THEN now() + interval '1 hour' WHEN n = 10 THEN now() END
+FROM sandbox s CROSS JOIN generate_series(0, 10) AS n WHERE s.namespace = 'chaimir-acceptance-sandbox-a';
+{maintenance_role}
+SELECT 'start:' || COALESCE(string_agg(id::text, ',' ORDER BY id), '')
+FROM ({scan('ListPendingSandboxStarts')}) AS pending WHERE id BETWEEN {first_id} AND {first_id + 3};
+SELECT 'recycle:' || COALESCE(string_agg(id::text, ',' ORDER BY id), '')
+FROM ({scan('ListRecycleCandidates')}) AS recyclable WHERE id BETWEEN {first_id} AND {first_id + 3};
+RESET ROLE;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+SET LOCAL ROLE chaimir_app;
+DO $$
+DECLARE
+    candidate bigint;
+    claimed bigint;
+    valid_lease boolean;
+    expected_status smallint;
+    observed_status smallint;
+    resumed bigint;
+BEGIN
+    PERFORM pg_sleep_until(now() + interval '100 milliseconds');
+    FOR candidate IN SELECT unnest(ARRAY[{first_id}, {first_id + 1}, {first_id + 2}, {first_id + 7}]) LOOP
+        WITH claim AS ({claim})
+        SELECT id, resource_lease_until = updated_at + interval '30 seconds' AND updated_at > now()
+        INTO claimed, valid_lease FROM claim;
+        IF (candidate = {first_id} AND (claimed IS DISTINCT FROM candidate OR valid_lease IS DISTINCT FROM true))
+            OR (candidate <> {first_id} AND claimed IS NOT NULL) THEN
+            RAISE EXCEPTION 'unexpected startup claim for sandbox %: %', candidate, claimed;
+        END IF;
+    END LOOP;
+
+    FOR candidate, expected_status IN
+        SELECT * FROM (VALUES ({first_id + 4}, 1), ({first_id + 5}, 3), ({first_id + 6}, 3),
+                              ({first_id + 8}, 3), ({first_id + 9}, 1), ({first_id + 10}, 5)) AS cases(id, status)
+    LOOP
+        PERFORM id FROM sandbox WHERE tenant_id = {SCHOOL_ID} AND id = candidate FOR UPDATE;
+        {resume};
+        GET DIAGNOSTICS resumed = ROW_COUNT;
+        SELECT status INTO observed_status FROM sandbox WHERE tenant_id = {SCHOOL_ID} AND id = candidate;
+        IF resumed <> (CASE WHEN expected_status = 1 THEN 1 ELSE 0 END)
+            OR observed_status IS DISTINCT FROM expected_status THEN
+            RAISE EXCEPTION 'unexpected retained resume for sandbox %: % rows, status %', candidate, resumed, observed_status;
+        END IF;
+    END LOOP;
+END $$;
+ROLLBACK;
+""")
+    require(f"start:{first_id}" in result.splitlines(), "startup retry must select only the unexpired creating sandbox")
+    require(f"recycle:{first_id + 1},{first_id + 2},{first_id + 3}" in result.splitlines(),
+            "recycle must select both hard-expired creating sandboxes and the idle ready sandbox")
+
+
 def verify_inbox_unread(sql, maintenance_role):
     first_id = 9223000000000001000
     receiver = first_id + 100
@@ -1363,6 +1446,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
     migrate("seed-acceptance")
     verify_session_schema(sql)
     verify_sandbox_creation_identity(sql)
+    verify_sandbox_start_recovery(sql, sandbox_role)
     seeded = verify_seed()
     verify_inbox_unread(sql, notify_role)
     verify_submission_read(sql)

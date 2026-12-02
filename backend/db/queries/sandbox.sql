@@ -317,11 +317,9 @@ JOIN tenant_quota tq ON tq.tenant_id = s.tenant_id
 WHERE (s.resource_lease_until IS NULL OR s.resource_lease_until <= now())
   AND (
       s.status IN (4, 6)
-      OR (s.status = 1 AND s.last_active_at <= $1)
       OR (s.status = 7 AND s.last_active_at <= $1)
       OR (s.status = 8 AND s.keep_alive = false AND s.last_active_at <= now() - make_interval(mins => tq.idle_timeout_min))
-      OR (s.status IN (1, 2, 3, 7, 8) AND s.expire_at <= now())
-      OR (s.status IN (1, 2, 3, 7, 8) AND s.keep_alive_until IS NOT NULL AND s.keep_alive_until <= now())
+      OR (s.status IN (1, 2, 3, 7, 8) AND LEAST(s.expire_at, s.keep_alive_until) <= now())
   )
 ORDER BY s.updated_at ASC, s.id ASC
 LIMIT $2;
@@ -329,6 +327,7 @@ LIMIT $2;
 -- name: ListPendingSandboxStarts :many
 SELECT * FROM sandbox
 WHERE (status = 1 OR (phase = 3 AND status IN (2, 7)) OR (resource_lease_token <> '' AND status IN (2, 7, 8))) AND updated_at <= $1
+  AND (status <> 1 OR LEAST(expire_at, keep_alive_until) > now())
   AND (resource_lease_until IS NULL OR resource_lease_until <= now())
 ORDER BY updated_at, id
 LIMIT $2;
@@ -454,29 +453,40 @@ WHERE tenant_id = $1 AND id = $2
 RETURNING *;
 
 -- name: StartRetainedSandbox :execrows
-UPDATE sandbox
+WITH resume_time AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
+UPDATE sandbox AS target
 SET status = 1,
     recycle_saved = false,
     resource_lease_token = '',
     resource_lease_until = NULL,
-    updated_at = now()
-WHERE tenant_id = sqlc.arg(tenant_id)
-  AND id = sqlc.arg(id)
-  AND (status = 3 OR (status = 5 AND snapshot_ref IS NOT NULL AND snapshot_ref <> '' AND snapshot_expire_at > now()))
-  AND (resource_lease_token = '' OR resource_lease_until IS NULL OR resource_lease_until <= now());
+    updated_at = resume_time.checked_at
+FROM resume_time
+WHERE target.tenant_id = sqlc.arg(tenant_id)
+  AND target.id = sqlc.arg(id)
+  AND (target.status = 3 OR (target.status = 5 AND target.snapshot_ref IS NOT NULL AND target.snapshot_ref <> '' AND target.snapshot_expire_at > resume_time.checked_at))
+  AND LEAST(target.expire_at, target.keep_alive_until) > resume_time.checked_at
+  AND (target.resource_lease_token = '' OR target.resource_lease_until IS NULL OR target.resource_lease_until <= resume_time.checked_at);
 
 -- name: ClaimSandboxResources :one
-UPDATE sandbox
+WITH locked AS MATERIALIZED (
+    SELECT owned.id FROM sandbox AS owned
+    WHERE owned.tenant_id = sqlc.arg(tenant_id) AND owned.id = sqlc.arg(id)
+    FOR UPDATE OF owned
+), claim_time AS MATERIALIZED (
+    SELECT locked.id, clock_timestamp() AS checked_at FROM locked
+)
+UPDATE sandbox AS target
 SET resource_lease_token = sqlc.arg(lease_token)::varchar,
-    resource_lease_until = now() + sqlc.arg(lease_seconds)::bigint * interval '1 second',
-    updated_at = now()
-WHERE tenant_id = sqlc.arg(tenant_id)
-  AND id = sqlc.arg(id)
-  AND status = sqlc.arg(expected_status)::smallint
-  AND status IN (1, 2, 7, 8)
-  AND (status = 1 OR phase IN (2, 4))
-  AND (resource_lease_until IS NULL OR resource_lease_until <= now())
-RETURNING *;
+    resource_lease_until = claim_time.checked_at + sqlc.arg(lease_seconds)::bigint * interval '1 second',
+    updated_at = claim_time.checked_at
+FROM claim_time
+WHERE target.id = claim_time.id
+  AND target.status = sqlc.arg(expected_status)::smallint
+  AND target.status IN (1, 2, 7, 8)
+  AND (target.status = 1 OR target.phase IN (2, 4))
+  AND (target.status <> 1 OR LEAST(target.expire_at, target.keep_alive_until) > claim_time.checked_at)
+  AND (target.resource_lease_until IS NULL OR target.resource_lease_until <= claim_time.checked_at)
+RETURNING target.*;
 
 -- name: MarkSandboxActive :one
 UPDATE sandbox
