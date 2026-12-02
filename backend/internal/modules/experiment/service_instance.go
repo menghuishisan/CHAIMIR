@@ -29,10 +29,12 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 	if err != nil {
 		return InstanceDTO{}, err
 	}
+	createCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.InstanceCreateTimeoutSeconds)*time.Second)
+	defer cancel()
 	var exp Experiment
 	var inst ExperimentInstance
 	var created bool
-	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
+	if err := s.store.TenantTx(createCtx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
 		exp, err = tx.GetExperiment(ctx, id.TenantID, experimentID)
 		if err != nil {
@@ -55,23 +57,16 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 			if _, err := tx.GetGroupMember(ctx, id.TenantID, req.GroupID.Int64(), id.AccountID); err != nil {
 				return err
 			}
-			existing, err := tx.GetActiveGroupInstance(ctx, id.TenantID, experimentID, req.GroupID.Int64())
-			if err == nil {
+		}
+		existing, err := tx.GetEntryInstance(ctx, id.TenantID, experimentID, id.AccountID, req.GroupID.Int64())
+		if err == nil {
+			switch existing.Status {
+			case InstanceStatusCreating, InstanceStatusRunning, InstanceStatusPaused, InstanceStatusError, InstanceStatusReleased:
 				inst = existing
 				return nil
 			}
-			if !db.IsNoRows(err) {
-				return err
-			}
-		} else {
-			existing, err := tx.GetActiveOwnerInstance(ctx, id.TenantID, experimentID, id.AccountID)
-			if err == nil {
-				inst = existing
-				return nil
-			}
-			if !db.IsNoRows(err) {
-				return err
-			}
+		} else if !db.IsNoRows(err) {
+			return err
 		}
 		instanceID := s.ids.Generate()
 		sourceRef := InstanceSourceRef(instanceID, timex.Now().Year())
@@ -95,18 +90,16 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		}
 		return s.GetInstance(ctx, inst.ID)
 	}
-	sandboxes, pendingSims, createErr := s.prepareInitialResources(ctx, exp, inst)
+	sandboxes, pendingSims, createErr := s.prepareInitialResources(createCtx, exp, inst)
 	if createErr != nil {
-		cleanupInst := inst
-		cleanupInst.SandboxRefs = sandboxes
-		cleanupErr := s.recycleEngines(ctx, cleanupInst, "create_failed")
+		cleanupErr := s.destroyCreatedSandboxes(ctx, inst, sandboxes)
 		if cleanupErr == nil {
 			sandboxes = nil
 		}
 		return InstanceDTO{}, errors.Join(createErr, cleanupErr, s.failInstanceCreation(ctx, inst, sandboxes))
 	}
 	var bound ExperimentInstance
-	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
+	if err := s.store.TenantTx(createCtx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := lockInstanceWithGroup(ctx, tx, inst)
 		if err != nil {
 			return err
@@ -592,16 +585,24 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 		return err
 	}
 	var items []ExperimentInstance
+	var expired []instanceKey
 	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var err error
 		limit, ok := intx.Int32(s.cfg.RecycleBatchSize)
 		if !ok || limit <= 0 {
 			return apperr.ErrExperimentInstanceInvalid
 		}
+		expired, err = tx.ExpireUnboundInstanceCreations(ctx, int64(s.cfg.InstanceCreateTimeoutSeconds), limit)
+		if err != nil {
+			return err
+		}
 		items, err = tx.ClaimRecyclableInstances(ctx, s.cfg.PausedTimeoutSeconds, s.cfg.InstanceIdleTimeoutSeconds, limit)
 		return err
 	}); err != nil {
 		return errors.Join(err, ctx.Err())
+	}
+	for _, inst := range expired {
+		s.publishInstanceChanged(ctx, inst.tenantID, inst.instanceID)
 	}
 	return s.recycleInstances(ctx, items, "lifecycle_recycle")
 }

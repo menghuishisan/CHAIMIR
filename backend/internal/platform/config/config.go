@@ -378,15 +378,16 @@ type TeachingConfig struct {
 
 // ExperimentConfig 描述实验判分补偿与实例生命周期的运行参数。
 type ExperimentConfig struct {
-	CleanupTimeoutSeconds      int
-	RecyclePollIntervalSeconds int
-	RecycleBatchSize           int
-	InstanceIdleTimeoutSeconds int
-	PausedTimeoutSeconds       int
-	EventOutboxBatchSize       int
-	EventOutboxPollMs          int
-	EventOutboxStaleMs         int
-	EventOutboxMaxAttempts     int
+	InstanceCreateTimeoutSeconds int
+	CleanupTimeoutSeconds        int
+	RecyclePollIntervalSeconds   int
+	RecycleBatchSize             int
+	InstanceIdleTimeoutSeconds   int
+	PausedTimeoutSeconds         int
+	EventOutboxBatchSize         int
+	EventOutboxPollMs            int
+	EventOutboxStaleMs           int
+	EventOutboxMaxAttempts       int
 }
 
 // GradeConfig 描述成绩中心申诉和成绩单签名边界。
@@ -775,15 +776,16 @@ func Load() (*Config, error) {
 		GradeExportWorkerPollMs:         reqInt("TEACHING_GRADE_EXPORT_WORKER_POLL_INTERVAL_MS"),
 	}
 	c.Experiment = ExperimentConfig{
-		CleanupTimeoutSeconds:      reqInt("EXPERIMENT_CLEANUP_TIMEOUT_SECONDS"),
-		RecyclePollIntervalSeconds: reqInt("EXPERIMENT_RECYCLE_POLL_INTERVAL_SECONDS"),
-		RecycleBatchSize:           reqInt("EXPERIMENT_RECYCLE_BATCH_SIZE"),
-		InstanceIdleTimeoutSeconds: reqInt("EXPERIMENT_INSTANCE_IDLE_TIMEOUT_SECONDS"),
-		PausedTimeoutSeconds:       reqInt("EXPERIMENT_PAUSED_TIMEOUT_SECONDS"),
-		EventOutboxBatchSize:       reqInt("EXPERIMENT_EVENT_OUTBOX_BATCH_SIZE"),
-		EventOutboxPollMs:          reqInt("EXPERIMENT_EVENT_OUTBOX_POLL_INTERVAL_MS"),
-		EventOutboxStaleMs:         reqInt("EXPERIMENT_EVENT_OUTBOX_STALE_INTERVAL_MS"),
-		EventOutboxMaxAttempts:     reqInt("ASYNC_OUTBOX_MAX_ATTEMPTS"),
+		InstanceCreateTimeoutSeconds: reqInt("EXPERIMENT_INSTANCE_CREATE_TIMEOUT_SECONDS"),
+		CleanupTimeoutSeconds:        reqInt("EXPERIMENT_CLEANUP_TIMEOUT_SECONDS"),
+		RecyclePollIntervalSeconds:   reqInt("EXPERIMENT_RECYCLE_POLL_INTERVAL_SECONDS"),
+		RecycleBatchSize:             reqInt("EXPERIMENT_RECYCLE_BATCH_SIZE"),
+		InstanceIdleTimeoutSeconds:   reqInt("EXPERIMENT_INSTANCE_IDLE_TIMEOUT_SECONDS"),
+		PausedTimeoutSeconds:         reqInt("EXPERIMENT_PAUSED_TIMEOUT_SECONDS"),
+		EventOutboxBatchSize:         reqInt("EXPERIMENT_EVENT_OUTBOX_BATCH_SIZE"),
+		EventOutboxPollMs:            reqInt("EXPERIMENT_EVENT_OUTBOX_POLL_INTERVAL_MS"),
+		EventOutboxStaleMs:           reqInt("EXPERIMENT_EVENT_OUTBOX_STALE_INTERVAL_MS"),
+		EventOutboxMaxAttempts:       reqInt("ASYNC_OUTBOX_MAX_ATTEMPTS"),
 	}
 	c.Grade = GradeConfig{
 		AppealWindowDays:      reqInt("GRADE_APPEAL_WINDOW_DAYS"),
@@ -1176,6 +1178,9 @@ func Load() (*Config, error) {
 	}
 	if c.Teaching.GradeExportWorkerPollMs <= 0 {
 		errs = append(errs, "TEACHING_GRADE_EXPORT_WORKER_POLL_INTERVAL_MS 必须大于 0")
+	}
+	if c.Experiment.InstanceCreateTimeoutSeconds <= 0 || int64(c.Experiment.InstanceCreateTimeoutSeconds) > math.MaxInt64/int64(time.Second) {
+		errs = append(errs, "EXPERIMENT_INSTANCE_CREATE_TIMEOUT_SECONDS 必须为有效的正数秒数")
 	}
 	if c.Experiment.CleanupTimeoutSeconds <= 0 || int64(c.Experiment.CleanupTimeoutSeconds) > math.MaxInt64/int64(time.Second) {
 		errs = append(errs, "EXPERIMENT_CLEANUP_TIMEOUT_SECONDS 必须为有效的正数秒数")

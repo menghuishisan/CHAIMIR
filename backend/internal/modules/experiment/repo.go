@@ -52,7 +52,7 @@ type TxStore interface {
 	DeleteGroupMember(context.Context, int64, int64, int64) error
 	LockInstanceCreation(context.Context, int64) error
 	GetActiveGroupInstance(context.Context, int64, int64, int64) (ExperimentInstance, error)
-	GetActiveOwnerInstance(context.Context, int64, int64, int64) (ExperimentInstance, error)
+	GetEntryInstance(context.Context, int64, int64, int64, int64) (ExperimentInstance, error)
 	CreateInstance(context.Context, ExperimentInstance) (ExperimentInstance, error)
 	GetInstance(context.Context, int64, int64) (ExperimentInstance, error)
 	GetInstanceForUpdate(context.Context, int64, int64) (ExperimentInstance, error)
@@ -62,6 +62,7 @@ type TxStore interface {
 	FinishInstance(context.Context, int64, int64, float64) (ExperimentInstance, error)
 	UpdateInstanceScoreIfChanged(context.Context, int64, int64, float64) (ExperimentInstance, bool, error)
 	TouchInstance(context.Context, int64, int64) (ExperimentInstance, error)
+	ExpireUnboundInstanceCreations(context.Context, int64, int32) ([]instanceKey, error)
 	ClaimRecyclableInstances(context.Context, int, int, int32) ([]ExperimentInstance, error)
 	ListLiveInstancesByCourse(context.Context, int64, int64) ([]ExperimentInstance, error)
 	ListTeacherInstances(context.Context, int64, int64, int16, int, int) ([]ExperimentInstance, int64, error)
@@ -87,6 +88,7 @@ type TxStore interface {
 
 type store struct{ database *db.DB }
 type txStore struct{ q *sqlcgen.Queries }
+type instanceKey struct{ tenantID, instanceID int64 }
 
 // NewStore 创建 experiment 模块持久化入口,仅装配层应调用。
 func NewStore(database *db.DB) Store { return &store{database: database} }
@@ -383,9 +385,8 @@ func (tx *txStore) GetActiveGroupInstance(ctx context.Context, tenantID, experim
 	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
 }
 
-// GetActiveOwnerInstance 查询单人当前活跃实例。
-func (tx *txStore) GetActiveOwnerInstance(ctx context.Context, tenantID, experimentID, ownerID int64) (ExperimentInstance, error) {
-	row, err := tx.q.GetActiveOwnerInstance(ctx, sqlcgen.GetActiveOwnerInstanceParams{TenantID: tenantID, ExperimentID: experimentID, OwnerAccountID: ownerID})
+func (tx *txStore) GetEntryInstance(ctx context.Context, tenantID, experimentID, ownerID, groupID int64) (ExperimentInstance, error) {
+	row, err := tx.q.GetEntryInstance(ctx, sqlcgen.GetEntryInstanceParams{TenantID: tenantID, ExperimentID: experimentID, OwnerAccountID: ownerID, GroupID: pgtypex.Int8(groupID)})
 	if err != nil {
 		return ExperimentInstance{}, err
 	}
@@ -489,6 +490,18 @@ func (tx *txStore) TouchInstance(ctx context.Context, tenantID, id int64) (Exper
 		return ExperimentInstance{}, mapLookupError(err, apperr.ErrExperimentInstanceNotFound)
 	}
 	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
+}
+
+func (tx *txStore) ExpireUnboundInstanceCreations(ctx context.Context, timeoutSeconds int64, limit int32) ([]instanceKey, error) {
+	rows, err := tx.q.ExpireUnboundInstanceCreationsAcrossTenants(ctx, sqlcgen.ExpireUnboundInstanceCreationsAcrossTenantsParams{CreateTimeoutSeconds: timeoutSeconds, BatchLimit: limit})
+	if err != nil {
+		return nil, apperr.ErrExperimentRecycleFailed.WithCause(err)
+	}
+	out := make([]instanceKey, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, instanceKey{tenantID: row.TenantID, instanceID: row.ID})
+	}
+	return out, nil
 }
 
 // ClaimRecyclableInstances 跨租户认领需要回收的 M7 自有实例。

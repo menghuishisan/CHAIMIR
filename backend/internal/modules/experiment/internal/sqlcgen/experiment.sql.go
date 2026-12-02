@@ -652,6 +652,51 @@ func (q *Queries) ExperimentStats(ctx context.Context, arg ExperimentStatsParams
 	return i, err
 }
 
+const expireUnboundInstanceCreationsAcrossTenants = `-- name: ExpireUnboundInstanceCreationsAcrossTenants :many
+UPDATE experiment_instance
+SET status = 6, last_active_at = now()
+WHERE id IN (
+    SELECT id FROM experiment_instance
+    WHERE status = 1
+      AND sandbox_refs = '[]'::jsonb AND sim_session_refs = '[]'::jsonb
+      AND started_at < now() - $1::bigint * interval '1 second'
+    ORDER BY started_at ASC, id ASC
+    LIMIT $2
+    FOR UPDATE SKIP LOCKED
+)
+RETURNING id, tenant_id
+`
+
+type ExpireUnboundInstanceCreationsAcrossTenantsParams struct {
+	CreateTimeoutSeconds int64 `json:"create_timeout_seconds"`
+	BatchLimit           int32 `json:"batch_limit"`
+}
+
+type ExpireUnboundInstanceCreationsAcrossTenantsRow struct {
+	ID       int64 `json:"id"`
+	TenantID int64 `json:"tenant_id"`
+}
+
+func (q *Queries) ExpireUnboundInstanceCreationsAcrossTenants(ctx context.Context, arg ExpireUnboundInstanceCreationsAcrossTenantsParams) ([]ExpireUnboundInstanceCreationsAcrossTenantsRow, error) {
+	rows, err := q.db.Query(ctx, expireUnboundInstanceCreationsAcrossTenants, arg.CreateTimeoutSeconds, arg.BatchLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ExpireUnboundInstanceCreationsAcrossTenantsRow{}
+	for rows.Next() {
+		var i ExpireUnboundInstanceCreationsAcrossTenantsRow
+		if err := rows.Scan(&i.ID, &i.TenantID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const finishExperimentInstance = `-- name: FinishExperimentInstance :one
 UPDATE experiment_instance
 SET status = 4,
@@ -761,22 +806,26 @@ func (q *Queries) GetActiveGroupInstance(ctx context.Context, arg GetActiveGroup
 	return i, err
 }
 
-const getActiveOwnerInstance = `-- name: GetActiveOwnerInstance :one
+const getEntryInstance = `-- name: GetEntryInstance :one
 SELECT id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
 FROM experiment_instance
-WHERE tenant_id = $1 AND experiment_id = $2 AND owner_account_id = $3 AND group_id IS NULL AND status IN (1, 2, 3, 7)
-ORDER BY started_at DESC, id DESC
+WHERE tenant_id = $1 AND experiment_id = $2 AND (
+    ($4::bigint IS NULL AND group_id IS NULL AND owner_account_id = $3)
+    OR group_id = $4::bigint
+)
+ORDER BY (status IN (1, 2, 3, 7)) DESC, started_at DESC, id DESC
 LIMIT 1
 FOR UPDATE
 `
 
-type GetActiveOwnerInstanceParams struct {
-	TenantID       int64 `json:"tenant_id"`
-	ExperimentID   int64 `json:"experiment_id"`
-	OwnerAccountID int64 `json:"owner_account_id"`
+type GetEntryInstanceParams struct {
+	TenantID       int64       `json:"tenant_id"`
+	ExperimentID   int64       `json:"experiment_id"`
+	OwnerAccountID int64       `json:"owner_account_id"`
+	GroupID        pgtype.Int8 `json:"group_id"`
 }
 
-type GetActiveOwnerInstanceRow struct {
+type GetEntryInstanceRow struct {
 	ID             int64              `json:"id"`
 	TenantID       int64              `json:"tenant_id"`
 	ExperimentID   int64              `json:"experiment_id"`
@@ -793,9 +842,14 @@ type GetActiveOwnerInstanceRow struct {
 	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
 }
 
-func (q *Queries) GetActiveOwnerInstance(ctx context.Context, arg GetActiveOwnerInstanceParams) (GetActiveOwnerInstanceRow, error) {
-	row := q.db.QueryRow(ctx, getActiveOwnerInstance, arg.TenantID, arg.ExperimentID, arg.OwnerAccountID)
-	var i GetActiveOwnerInstanceRow
+func (q *Queries) GetEntryInstance(ctx context.Context, arg GetEntryInstanceParams) (GetEntryInstanceRow, error) {
+	row := q.db.QueryRow(ctx, getEntryInstance,
+		arg.TenantID,
+		arg.ExperimentID,
+		arg.OwnerAccountID,
+		arg.GroupID,
+	)
+	var i GetEntryInstanceRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,

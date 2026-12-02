@@ -126,7 +126,7 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.ReportMaxBytes <= 0 || deps.CloneMaxBytes <= 0 {
 		return nil, fmt.Errorf("experiment service 缺少报告或附件大小配置")
 	}
-	if deps.Config.CleanupTimeoutSeconds <= 0 || deps.Config.RecyclePollIntervalSeconds <= 0 || deps.Config.RecycleBatchSize <= 0 || deps.Config.InstanceIdleTimeoutSeconds <= 0 || deps.Config.PausedTimeoutSeconds <= 0 || deps.Config.EventOutboxBatchSize <= 0 || deps.Config.EventOutboxStaleMs <= 0 {
+	if deps.Config.InstanceCreateTimeoutSeconds <= 0 || deps.Config.CleanupTimeoutSeconds <= 0 || deps.Config.RecyclePollIntervalSeconds <= 0 || deps.Config.RecycleBatchSize <= 0 || deps.Config.InstanceIdleTimeoutSeconds <= 0 || deps.Config.PausedTimeoutSeconds <= 0 || deps.Config.EventOutboxBatchSize <= 0 || deps.Config.EventOutboxStaleMs <= 0 {
 		return nil, fmt.Errorf("experiment service 配置不完整")
 	}
 	if deps.ContentClone == nil || deps.SandboxClone == nil {

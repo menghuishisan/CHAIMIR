@@ -175,11 +175,14 @@ ORDER BY started_at DESC, id DESC
 LIMIT 1
 FOR UPDATE;
 
--- name: GetActiveOwnerInstance :one
+-- name: GetEntryInstance :one
 SELECT id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
 FROM experiment_instance
-WHERE tenant_id = $1 AND experiment_id = $2 AND owner_account_id = $3 AND group_id IS NULL AND status IN (1, 2, 3, 7)
-ORDER BY started_at DESC, id DESC
+WHERE tenant_id = $1 AND experiment_id = $2 AND (
+    (sqlc.narg(group_id)::bigint IS NULL AND group_id IS NULL AND owner_account_id = $3)
+    OR group_id = sqlc.narg(group_id)::bigint
+)
+ORDER BY (status IN (1, 2, 3, 7)) DESC, started_at DESC, id DESC
 LIMIT 1
 FOR UPDATE;
 
@@ -248,6 +251,20 @@ UPDATE experiment_instance
 SET last_active_at = now()
 WHERE tenant_id = $1 AND id = $2
 RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at;
+
+-- name: ExpireUnboundInstanceCreationsAcrossTenants :many
+UPDATE experiment_instance
+SET status = 6, last_active_at = now()
+WHERE id IN (
+    SELECT id FROM experiment_instance
+    WHERE status = 1
+      AND sandbox_refs = '[]'::jsonb AND sim_session_refs = '[]'::jsonb
+      AND started_at < now() - sqlc.arg(create_timeout_seconds)::bigint * interval '1 second'
+    ORDER BY started_at ASC, id ASC
+    LIMIT sqlc.arg(batch_limit)
+    FOR UPDATE SKIP LOCKED
+)
+RETURNING id, tenant_id;
 
 -- name: ClaimRecyclableInstancesAcrossTenants :many
 UPDATE experiment_instance

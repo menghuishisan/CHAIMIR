@@ -126,6 +126,8 @@ CREATE INDEX IF NOT EXISTS idx_experiment_event_outbox_lease ON experiment_event
 CREATE INDEX IF NOT EXISTS idx_experiment_course_status ON experiment(tenant_id, course_id, status) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_experiment_author ON experiment(tenant_id, author_id) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_experiment_instance_owner ON experiment_instance(tenant_id, experiment_id, owner_account_id);
+CREATE INDEX IF NOT EXISTS idx_experiment_instance_unbound_creation ON experiment_instance(started_at, id)
+    WHERE status = 1;
 CREATE INDEX IF NOT EXISTS idx_experiment_instance_status_active ON experiment_instance(tenant_id, status, last_active_at);
 CREATE INDEX IF NOT EXISTS idx_experiment_instance_group ON experiment_instance(tenant_id, group_id);
 CREATE INDEX IF NOT EXISTS idx_group_member_student ON group_member(tenant_id, student_id);

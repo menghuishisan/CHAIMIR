@@ -672,6 +672,77 @@ ROLLBACK;
             "current checkpoint must retain the newer task and binding output when its result arrives")
 
 
+def verify_experiment_creation_expiry(sql, maintenance_role):
+    first_id = 9223000000000003000
+    expire = (sqlc_query("experiment", "ExpireUnboundInstanceCreationsAcrossTenants")
+              .replace("sqlc.arg(create_timeout_seconds)", "$1").replace("sqlc.arg(batch_limit)", "$2"))
+    touch = sqlc_query("experiment", "TouchExperimentInstance")
+    entry = sqlc_query("experiment", "GetEntryInstance").replace("sqlc.narg(group_id)", "$4")
+    experiment_id, owner_id = map(int, sql(f"""
+SELECT experiment_id, owner_account_id FROM experiment_instance
+WHERE tenant_id = {SCHOOL_ID} ORDER BY id LIMIT 1;
+""").split("|"))
+    rows = sql(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+INSERT INTO experiment_instance (id, tenant_id, experiment_id, owner_account_id, source_ref, scope_ref,
+                                 status, started_at, last_active_at, sandbox_refs, sim_session_refs)
+SELECT {first_id} + n, {SCHOOL_ID}, {experiment_id}, {owner_id},
+       'expiry-source-' || n, 'expiry-scope-' || n,
+       CASE WHEN n = 5 THEN 2 ELSE 1 END,
+       now() - CASE n WHEN 2 THEN interval '10 seconds' WHEN 6 THEN interval '4 minutes' ELSE interval '3 minutes' END,
+       now() - interval '3 minutes',
+       CASE WHEN n = 3 THEN '[{{"sandbox_id":"1"}}]' ELSE '[]' END::jsonb,
+       CASE WHEN n = 4 THEN '[{{"session_id":"1"}}]' ELSE '[]' END::jsonb
+FROM generate_series(0, 6) n;
+PREPARE touch_creation AS {touch}
+EXECUTE touch_creation({SCHOOL_ID}, {first_id});
+{maintenance_role}
+PREPARE expire_creations AS {expire}
+SELECT 'expire-1';
+EXECUTE expire_creations(120, 1);
+SELECT 'expire-2';
+EXECUTE expire_creations(120, 1);
+SELECT 'expire-3';
+EXECUTE expire_creations(120, 1);
+SELECT 'expire-4';
+EXECUTE expire_creations(120, 1);
+SELECT 'expire-end';
+RESET ROLE;
+SELECT 'state', id - {first_id}, status, scope_ref, last_active_at = now() FROM experiment_instance
+WHERE id BETWEEN {first_id} AND {first_id + 6} ORDER BY id;
+-- Use a newer terminal row and an older active row alongside old errors.
+UPDATE experiment_instance SET status = 5
+WHERE tenant_id = {SCHOOL_ID} AND experiment_id = {experiment_id} AND owner_account_id = {owner_id}
+    AND group_id IS NULL AND id NOT BETWEEN {first_id} AND {first_id + 6};
+UPDATE experiment_instance SET status = 5 WHERE id IN ({first_id + 3}, {first_id + 4});
+UPDATE experiment_instance SET status = 4, started_at = now() + interval '1 minute'
+WHERE id = {first_id + 2};
+PREPARE entry_instance AS {entry}
+SELECT 'entry-active';
+EXECUTE entry_instance({SCHOOL_ID}, {experiment_id}, {owner_id}, NULL);
+UPDATE experiment_instance SET status = 5 WHERE id = {first_id + 5};
+SELECT 'entry-terminal';
+EXECUTE entry_instance({SCHOOL_ID}, {experiment_id}, {owner_id}, NULL);
+UPDATE experiment_instance SET status = 6 WHERE id = {first_id + 2};
+SELECT 'entry-error';
+EXECUTE entry_instance({SCHOOL_ID}, {experiment_id}, {owner_id}, NULL);
+ROLLBACK;
+""").splitlines()
+    markers = [rows.index(f"expire-{i}") for i in [1, 2, 3, 4, "end"]]
+    batches = [[row for row in rows[start + 1:end] if not row.startswith("UPDATE ")]
+               for start, end in zip(markers, markers[1:])]
+    require(batches == [[f"{first_id + n}|{SCHOOL_ID}"] for n in (6, 0, 1)] + [[]],
+            "stale creations must expire one per batch in creation-time/ID order, even after a workbench touch")
+    states = (6, 6, 1, 1, 1, 2, 6)
+    require([row for row in rows if row.startswith("state|")] == [
+        f"state|{n}|{status}|expiry-scope-{n}|{'t' if status == 6 else 'f'}" for n, status in enumerate(states)
+    ], "expiry must preserve new, bound and running instances and retain the same scope")
+    for marker, n in (("entry-active", 5), ("entry-terminal", 2), ("entry-error", 2)):
+        require(rows[rows.index(marker) + 1].split("|", 2)[:2] == [str(first_id + n), SCHOOL_ID],
+                f"{marker}: student entry must select the active instance or the latest attempt")
+
+
 def verify_published_experiment_definition(sql):
     fixture = sql(f"""
 SET app.tenant_id = '{SCHOOL_ID}';
@@ -1297,6 +1368,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
     verify_submission_read(sql)
     verify_announcement_visibility(sql)
     verify_checkpoint_binding_order(sql)
+    verify_experiment_creation_expiry(sql, experiment_role)
     verify_published_experiment_definition(sql)
     grades = f"""
 SET app.tenant_id = '{SCHOOL_ID}';
