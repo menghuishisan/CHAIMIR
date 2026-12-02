@@ -150,8 +150,8 @@ type FingerprintMatch struct {
 type JudgeService interface {
 	// SubmitJudgeTask 创建判题任务并返回初始任务摘要。JudgerCode 为空时必须使用 M5 锁定题目版本的 judge_config.judger_code,业务模块不得硬编码题目判题器别名。
 	SubmitJudgeTask(ctx context.Context, req JudgeSubmitRequest) (JudgeTaskInfo, error)
-	// SubmitExperimentJudgeTask 仅创建新任务。bind 必须借用当前普通租户事务写入检查点，不执行事务外副作用。
-	SubmitExperimentJudgeTask(ctx context.Context, req JudgeSubmitRequest, bind func(context.Context, JudgeTaskInfo) error) (JudgeTaskInfo, error)
+	// SubmitBoundJudgeTask 为实验检查点或私有对局创建新任务。bind 必须借用当前普通租户事务写入业务绑定，不执行事务外副作用。
+	SubmitBoundJudgeTask(ctx context.Context, req JudgeSubmitRequest, bind func(context.Context, JudgeTaskInfo) error) (JudgeTaskInfo, error)
 	// GetJudgeInputRequirements 校验锁定题目的输入要求；执行权限仍以 M2 真实沙箱为准。
 	GetJudgeInputRequirements(ctx context.Context, tenantID int64, itemCode, itemVersion string, input JudgeInputContext) (JudgeInputRequirements, error)
 	// GetJudgeTask 读取任务状态与结果摘要。

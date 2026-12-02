@@ -13,15 +13,17 @@ import (
 
 // SubmitJudgeTask 创建不需要原子绑定的判题任务，重复来源沿用已有任务。
 func (s *Service) SubmitJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest) (contracts.JudgeTaskInfo, error) {
-	if strings.TrimSpace(req.SourceScope) == contracts.JudgeSourceScopeExperiment || strings.HasPrefix(strings.TrimSpace(req.SourceRef), contracts.JudgeSourceScopeExperiment+":") {
+	if strings.TrimSpace(req.SourceScope) == contracts.JudgeSourceScopeExperiment || strings.HasPrefix(strings.TrimSpace(req.SourceRef), contracts.JudgeSourceScopeExperiment+":") || isBattleSourceRef(strings.TrimSpace(req.SourceRef)) {
 		return contracts.JudgeTaskInfo{}, apperr.ErrJudgeSubmitInvalid
 	}
 	return s.submitJudgeTask(ctx, req, nil)
 }
 
-// SubmitExperimentJudgeTask 将新任务与实验检查点绑定在同一租户事务中提交。
-func (s *Service) SubmitExperimentJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest, bind func(context.Context, contracts.JudgeTaskInfo) error) (contracts.JudgeTaskInfo, error) {
-	if bind == nil || req.TenantID != req.SubmitterTenantID || req.SourceScope != contracts.JudgeSourceScopeExperiment || !strings.HasPrefix(req.SourceRef, contracts.JudgeSourceScopeExperiment+":") {
+// SubmitBoundJudgeTask 将新任务与所属业务记录绑定在同一租户事务中提交。
+func (s *Service) SubmitBoundJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest, bind func(context.Context, contracts.JudgeTaskInfo) error) (contracts.JudgeTaskInfo, error) {
+	experiment := req.SourceScope == contracts.JudgeSourceScopeExperiment && strings.HasPrefix(req.SourceRef, contracts.JudgeSourceScopeExperiment+":")
+	battle := req.SourceScope == "contest" && isBattleSourceRef(req.SourceRef) && req.SandboxMode == contracts.JudgeSandboxModeReuse
+	if bind == nil || req.TenantID != req.SubmitterTenantID || !(experiment || battle) {
 		return contracts.JudgeTaskInfo{}, apperr.ErrJudgeSubmitInvalid
 	}
 	return s.submitJudgeTask(ctx, req, bind)
@@ -58,6 +60,9 @@ func (s *Service) submitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 	mode, _ := normalizedSandboxMode(req.SandboxMode)
 	if j.Type == JudgerTypeManual {
 		mode = JudgeSandboxModeFresh
+	}
+	if isBattleSourceRef(req.SourceRef) && mode != JudgeSandboxModeReuse {
+		return contracts.JudgeTaskInfo{}, apperr.ErrJudgeSubmitInvalid
 	}
 	if err := validateJudgerSandboxMode(j.Type, mode, req.TargetSandboxRef); err != nil {
 		return contracts.JudgeTaskInfo{}, err

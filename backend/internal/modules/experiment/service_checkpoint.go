@@ -80,7 +80,7 @@ func (s *Service) JudgeCheckpoint(ctx context.Context, instanceID int64, checkpo
 	sourceRef := JudgeSubmissionSourceRef(inst.SourceRef, submissionID, cp.ID)
 	reqJudge := contracts.JudgeSubmitRequest{TenantID: inst.TenantID, ItemCode: cp.ItemCode, ItemVersion: cp.ItemVersion, CodeStorageKey: codeKey, CodeHash: codeHash, SubmitterTenantID: id.TenantID, SubmitterID: id.AccountID, SourceRef: sourceRef, SourceOwnerID: inst.OwnerAccountID, SourceCourseID: exp.CourseID, SourceScope: contracts.JudgeSourceScopeExperiment, SandboxMode: mode, TargetSandboxRef: sandboxID, SandboxSourceRef: sandboxSource, ExtraInput: extra, Priority: 5}
 	var bindErr error
-	task, err := s.judge.SubmitExperimentJudgeTask(ctx, reqJudge, func(ctx context.Context, task contracts.JudgeTaskInfo) error {
+	task, err := s.judge.SubmitBoundJudgeTask(ctx, reqJudge, func(ctx context.Context, task contracts.JudgeTaskInfo) error {
 		bindErr = s.store.JoinTenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 			current, err := lockInstanceWithGroup(ctx, tx, inst)
 			if err != nil {

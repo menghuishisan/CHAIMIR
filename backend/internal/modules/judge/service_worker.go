@@ -299,8 +299,12 @@ func (s *Service) resolveReuseSandbox(ctx context.Context, task *JudgeTask) (int
 
 // isBattleTask 识别由 M8 独立调度、不能在原环境重跑的私有对局任务。
 func isBattleTask(task JudgeTask) bool {
-	parts := strings.Split(task.SourceRef, ":")
-	return task.SandboxMode == JudgeSandboxModeReuse && task.SourceScope == "contest" && len(parts) == 4 && parts[0] == "contest" && parts[2] == "battle"
+	return task.SandboxMode == JudgeSandboxModeReuse && task.SourceScope == "contest" && isBattleSourceRef(task.SourceRef)
+}
+
+func isBattleSourceRef(ref string) bool {
+	parts := strings.Split(ref, ":")
+	return len(parts) == 4 && parts[0] == "contest" && parts[2] == "battle"
 }
 
 // judgeSandboxAttemptSourceRef 隔离每次租约执行的沙箱来源,避免旧 worker 清理重试 worker 的环境。

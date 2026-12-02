@@ -131,7 +131,7 @@ func (j *checkpointInputJudge) GetJudgeInputRequirements(context.Context, int64,
 	return contracts.JudgeInputRequirements{RequiresCode: j.requiresCode}, j.requireErr
 }
 
-func (j *checkpointInputJudge) SubmitExperimentJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest, bind func(context.Context, contracts.JudgeTaskInfo) error) (contracts.JudgeTaskInfo, error) {
+func (j *checkpointInputJudge) SubmitBoundJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest, bind func(context.Context, contracts.JudgeTaskInfo) error) (contracts.JudgeTaskInfo, error) {
 	j.submissions = append(j.submissions, req)
 	if j.requiresCode != (req.CodeStorageKey != "" && req.CodeHash != "") {
 		return contracts.JudgeTaskInfo{}, errors.New("judge input violates code requirement")

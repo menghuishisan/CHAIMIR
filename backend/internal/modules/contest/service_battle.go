@@ -2,7 +2,6 @@
 package contest
 
 import (
-	"chaimir/internal/platform/tenant"
 	"context"
 	"errors"
 	"fmt"
@@ -19,11 +18,14 @@ import (
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
 )
+
+var errBattleStartLeaseLost = errors.New("对局启动租约已失效")
 
 // SubmitBattleEntry 提交对抗赛参战物并为可用对手创建待执行对局。
 func (s *Service) SubmitBattleEntry(ctx context.Context, contestID int64, req BattleEntryRequest) (BattleEntryDTO, error) {
@@ -549,33 +551,31 @@ func (s *Service) executeBattleMatchWithLease(ctx context.Context, match BattleM
 		}
 		return apperr.ErrContestSandboxUnavailable.WithCause(err)
 	}
-	task, err := s.judge.SubmitJudgeTask(ctx, contracts.JudgeSubmitRequest{
+	sandboxRef := ids.Format(info.SandboxID)
+	_, err = s.judge.SubmitBoundJudgeTask(ctx, contracts.JudgeSubmitRequest{
 		TenantID: match.TenantID, ItemCode: problem.ItemCode, ItemVersion: problem.ItemVersion,
 		SubmitterTenantID: match.TenantID, SubmitterID: contest.OrganizerID,
 		SourceRef: match.SourceRef, SourceOwnerID: contest.OrganizerID, SourceScope: "contest",
-		SandboxMode: contracts.JudgeSandboxModeReuse, TargetSandboxRef: ids.Format(info.SandboxID),
+		SandboxMode: contracts.JudgeSandboxModeReuse, TargetSandboxRef: sandboxRef,
 		SandboxSourceRef: match.SourceRef, SandboxCompositionDigest: snapshot.Digest, RequiresOutcome: problem.BattleRule == BattleRuleGame, Priority: 9,
-	})
-	if err != nil {
-		marked, failErr := s.markBattleFailed(ctx, match)
-		if failErr != nil {
-			return apperr.ErrContestBattleMatchFailed.WithCause(fmt.Errorf("提交对局判题失败: %w; 标记对局失败也失败: %w", err, failErr))
-		}
-		if !marked {
+	}, func(ctx context.Context, task contracts.JudgeTaskInfo) error {
+		return s.store.JoinTenantTx(ctx, match.TenantID, func(ctx context.Context, tx TxStore) error {
+			_, started, err := tx.StartBattleMatch(ctx, match.TenantID, match.ID, sandboxRef, ids.Format(task.TaskID), match.LeaseToken)
+			if err != nil {
+				return err
+			}
+			if !started {
+				return errBattleStartLeaseLost
+			}
 			return nil
-		}
-		if recycleErr := s.sandbox.RecycleByScopeRef(ctx, contracts.SandboxRecycleRequest{TenantID: match.TenantID, ScopeRef: match.ScopeRef, SourceRef: match.SourceRef, Reason: "battle_judge_submit_failed"}); recycleErr != nil {
-			return apperr.ErrContestBattleMatchFailed.WithCause(fmt.Errorf("提交对局判题失败: %w; 回收沙箱失败: %w", err, recycleErr))
-		}
-		return apperr.ErrContestJudgeUnavailable.WithCause(err)
-	}
-	return s.store.TenantTx(ctx, match.TenantID, func(ctx context.Context, tx TxStore) error {
-		_, started, err := tx.StartBattleMatch(ctx, match.TenantID, match.ID, ids.Format(info.SandboxID), ids.Format(task.TaskID), match.LeaseToken)
-		if err != nil || started {
-			return err
-		}
-		return nil
+		})
 	})
+	// A wrapped lease loss also carries a transaction failure and must surface.
+	if err == nil || err == errBattleStartLeaseLost {
+		return nil
+	}
+	// The scanner uses the persisted binding to choose reconciliation or lease recovery.
+	return apperr.ErrContestBattleMatchFailed.WithCause(err)
 }
 
 // prepareBattleSandbox 等待对局沙箱就绪后恢复双方参战物到工作区。

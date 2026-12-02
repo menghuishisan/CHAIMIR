@@ -22,6 +22,8 @@ import (
 type Store interface {
 	// TenantTx 在注入 RLS 租户变量后访问 M8 租户表。
 	TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
+	// JoinTenantTx 仅借用已存在的普通租户事务。
+	JoinTenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	// PlatformTx 以显式平台标识维护共享源，允许 M1 复用同一普通应用事务。
 	PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error
 	// PrivilegedTx 在后台任务或绑定会话身份的受控查询中跨租户访问 M8 自有表。
@@ -157,6 +159,16 @@ type txStore struct{ q *sqlcgen.Queries }
 
 // NewStore 创建 contest 模块持久化入口,仅装配层应调用。
 func NewStore(database *db.DB) Store { return &store{database: database} }
+
+func (s *store) JoinTenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	joined, err := s.database.WithTenantTxIfPresent(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
+		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
+	})
+	if err == nil && !joined {
+		return fmt.Errorf("对局绑定缺少同租户事务")
+	}
+	return err
+}
 
 // TenantTx 在当前租户事务中执行 M8 自有表读写。
 func (s *store) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
