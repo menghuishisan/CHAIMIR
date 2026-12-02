@@ -182,7 +182,7 @@ WHERE tenant_id = $1 AND experiment_id = $2 AND (
     (sqlc.narg(group_id)::bigint IS NULL AND group_id IS NULL AND owner_account_id = $3)
     OR group_id = sqlc.narg(group_id)::bigint
 )
-ORDER BY (status IN (1, 2, 3, 7)) DESC, started_at DESC, id DESC
+ORDER BY (status IN (1, 2, 3, 7, 8)) DESC, started_at DESC, id DESC
 LIMIT 1
 FOR UPDATE;
 
@@ -248,7 +248,7 @@ RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, 
 
 -- name: TouchExperimentInstance :one
 UPDATE experiment_instance
-SET last_active_at = CASE WHEN status = 6 THEN last_active_at ELSE now() END
+SET last_active_at = CASE WHEN status IN (2, 3) THEN clock_timestamp() ELSE last_active_at END
 WHERE tenant_id = $1 AND id = $2
 RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at;
 
@@ -268,15 +268,15 @@ RETURNING id, tenant_id;
 
 -- name: ClaimRecyclableInstancesAcrossTenants :many
 UPDATE experiment_instance
-SET last_active_at = now()
+SET last_active_at = clock_timestamp()
 WHERE id IN (
     SELECT id FROM experiment_instance
-    WHERE status IN (2, 3, 4, 6)
+    WHERE status IN (2, 3, 4, 6, 8)
       AND (
           (status = 3 AND last_active_at < now() - ($1::text || ' seconds')::interval)
           OR (status <> 3 AND last_active_at < now() - ($2::text || ' seconds')::interval)
       )
-    ORDER BY last_active_at ASC
+    ORDER BY last_active_at ASC, id ASC
     LIMIT $3
     FOR UPDATE SKIP LOCKED
 )
@@ -288,7 +288,7 @@ SELECT i.id, i.tenant_id, i.experiment_id, i.owner_account_id, i.group_id, i.sou
        i.scope_ref, COALESCE(i.score::float8, 0)::float8 AS score, i.started_at, i.finished_at, i.last_active_at
 FROM experiment_instance i
 JOIN experiment e ON e.tenant_id = i.tenant_id AND e.id = i.experiment_id
-WHERE i.tenant_id = $1 AND e.course_id = $2 AND i.status IN (1, 2, 3, 4, 6, 7)
+WHERE i.tenant_id = $1 AND e.course_id = $2 AND i.status <> 5
 ORDER BY i.id;
 
 -- name: CountTeacherInstancesByStatus :many
@@ -298,7 +298,7 @@ FROM experiment_instance i
 JOIN experiment e ON e.tenant_id = i.tenant_id AND e.id = i.experiment_id
 WHERE i.tenant_id = sqlc.arg(tenant_id)::bigint
   AND (sqlc.arg(teacher_id)::bigint = 0 OR e.author_id = sqlc.arg(teacher_id)::bigint)
-  AND i.status IN (1, 2, 3, 6, 7)
+  AND i.status IN (1, 2, 3, 6, 7, 8)
 GROUP BY i.status;
 
 -- name: ListTeacherInstances :many
@@ -311,7 +311,7 @@ JOIN experiment e ON e.tenant_id = i.tenant_id AND e.id = i.experiment_id
 WHERE i.tenant_id = sqlc.arg(tenant_id)::bigint
   AND (sqlc.arg(teacher_id)::bigint = 0 OR e.author_id = sqlc.arg(teacher_id)::bigint)
   AND (sqlc.arg(status)::smallint = 0 OR i.status = sqlc.arg(status)::smallint)
-  AND i.status IN (1, 2, 3, 6, 7)
+  AND i.status IN (1, 2, 3, 6, 7, 8)
 ORDER BY i.last_active_at DESC, i.id DESC
 LIMIT sqlc.arg(page_limit)::int OFFSET sqlc.arg(page_offset)::int;
 
@@ -322,7 +322,7 @@ JOIN experiment e ON e.tenant_id = i.tenant_id AND e.id = i.experiment_id
 WHERE i.tenant_id = sqlc.arg(tenant_id)::bigint
   AND (sqlc.arg(teacher_id)::bigint = 0 OR e.author_id = sqlc.arg(teacher_id)::bigint)
   AND (sqlc.arg(status)::smallint = 0 OR i.status = sqlc.arg(status)::smallint)
-  AND i.status IN (1, 2, 3, 6, 7);
+  AND i.status IN (1, 2, 3, 6, 7, 8);
 
 -- name: UpsertCheckpointResult :one
 INSERT INTO checkpoint_result (id, tenant_id, instance_id, checkpoint_id, judge_task_ref, passed, score, detail_ref, binding_output, judged_at)

@@ -38,6 +38,7 @@ const EXPERIMENT_INSTANCE_STATUS_TONES: Record<ExperimentInstanceStatus, StatusT
   [ExperimentInstanceStatus.RECYCLED]: 'neutral',
   [ExperimentInstanceStatus.ERROR]: 'danger',
   [ExperimentInstanceStatus.RELEASED]: 'neutral',
+  [ExperimentInstanceStatus.RECYCLING]: 'info',
 }
 
 /** experimentInstanceStatusTone 返回实验实例状态语义色。 */

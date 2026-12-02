@@ -102,7 +102,7 @@ func (s *Service) SubmitReport(ctx context.Context, instanceID int64, req Report
 		if err := ensureInstanceAccess(ctx, tx, id.AccountID, inst); err != nil {
 			return err
 		}
-		if inst.Status == InstanceStatusRecycled || inst.Status == InstanceStatusError {
+		if inst.Status == InstanceStatusRecycled || inst.Status == InstanceStatusError || inst.Status == InstanceStatusRecycling {
 			return apperr.ErrExperimentInstanceStateInvalid
 		}
 		previous, previousErr := tx.GetReportByInstanceStudent(ctx, id.TenantID, instanceID, id.AccountID)
@@ -161,7 +161,7 @@ func (s *Service) ensureReportUploadAllowed(ctx context.Context, tenantID, accou
 		if err := ensureInstanceAccess(ctx, tx, accountID, inst); err != nil {
 			return err
 		}
-		if inst.Status == InstanceStatusRecycled || inst.Status == InstanceStatusError {
+		if inst.Status == InstanceStatusRecycled || inst.Status == InstanceStatusError || inst.Status == InstanceStatusRecycling {
 			return apperr.ErrExperimentInstanceStateInvalid
 		}
 		return nil

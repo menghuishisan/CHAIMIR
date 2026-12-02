@@ -1350,20 +1350,31 @@ ROLLBACK;
 """)
         require({f"{SCHOOL_ID}|1", f"{SCHOOL_ID}|2", f"{SCHOOL_ID}|3"} <= set(judge_expiry.splitlines()),
                 "judge maintenance must expire a task, append its event and claim/complete the outbox row")
+        experiment_claim = (sqlc_query("experiment", "ClaimRecyclableInstancesAcrossTenants").removesuffix(";")
+                            .replace("$1", "3600").replace("$2", "3600").replace("$3", "100"))
+        experiment_instance = "(SELECT aggregate_id FROM experiment_event_outbox WHERE trace_id = 'trace-acceptance-experiment-score')"
+        experiment_touch = (sqlc_query("experiment", "TouchExperimentInstance").removesuffix(";")
+                            .replace("$1", SCHOOL_ID).replace("$2", experiment_instance))
         experiment_dispatch = sql(f"""
 BEGIN;
 SET LOCAL app.tenant_id = '{SCHOOL_ID}';
 SET LOCAL ROLE chaimir_app;
 UPDATE experiment_instance SET last_active_at = now() - interval '1 day'
-WHERE id = (SELECT aggregate_id FROM experiment_event_outbox WHERE trace_id = 'trace-acceptance-experiment-score');
+WHERE id = {experiment_instance};
 RESET ROLE;
 {experiment_role}
-WITH due AS (
-    SELECT id FROM experiment_instance WHERE status = 4 AND last_active_at < now() - interval '1 hour'
-    FOR UPDATE SKIP LOCKED
-)
-UPDATE experiment_instance i SET last_active_at = now() FROM due WHERE i.id = due.id
-RETURNING i.tenant_id, i.status, i.last_active_at = now();
+WITH claimed AS ({experiment_claim})
+SELECT 'claimed:' || status FROM claimed WHERE id = {experiment_instance} AND tenant_id = {SCHOOL_ID};
+RESET ROLE;
+SET LOCAL ROLE chaimir_app;
+UPDATE experiment_instance SET status = 8, last_active_at = now() - interval '1 day'
+WHERE id = {experiment_instance};
+WITH touched AS ({experiment_touch})
+SELECT 'touch:' || (last_active_at = now() - interval '1 day')::text FROM touched;
+RESET ROLE;
+{experiment_role}
+WITH claimed AS ({experiment_claim})
+SELECT 'claimed:' || status FROM claimed WHERE id = {experiment_instance} AND tenant_id = {SCHOOL_ID};
 WITH due AS (
     SELECT id FROM experiment_event_outbox WHERE trace_id = 'trace-acceptance-experiment-score' AND status = 1
     FOR UPDATE SKIP LOCKED
@@ -1379,10 +1390,12 @@ WHERE trace_id = 'trace-acceptance-experiment-score' AND status = 2 AND lease_to
     AND lease_until > clock_timestamp() RETURNING tenant_id, status, retry_count;
 ROLLBACK;
 """)
-        require(experiment_dispatch.splitlines()[-8:] == [f"{SCHOOL_ID}|4|t", "UPDATE 1", f"{SCHOOL_ID}|2|1",
-                                                          "UPDATE 1", "UPDATE 0", f"{SCHOOL_ID}|4|1",
-                                                          "UPDATE 1", "ROLLBACK"],
-                "experiment maintenance must claim the instance and event, reject a stale token and record retryable failure")
+        experiment_lines = experiment_dispatch.splitlines()
+        require({"claimed:4", "touch:true", "claimed:8"} <= set(experiment_lines),
+                "experiment maintenance must claim finished and recycling instances; a recycling read must not renew activity")
+        require(experiment_lines[-6:] == [f"{SCHOOL_ID}|2|1", "UPDATE 1", "UPDATE 0", f"{SCHOOL_ID}|4|1",
+                                          "UPDATE 1", "ROLLBACK"],
+                "experiment maintenance must claim the event, reject a stale token and record retryable failure")
         grade_dispatch = sql(f"""
 BEGIN;
 SET LOCAL app.tenant_id = '{SCHOOL_ID}';

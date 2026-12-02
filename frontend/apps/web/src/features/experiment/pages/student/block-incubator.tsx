@@ -52,6 +52,7 @@ export function BlockIncubator({
   onActivateStage,
 }: BlockIncubatorProps) {
   const { judgingId, judge } = judging
+  const recycling = instanceStatus === ExperimentInstanceStatus.RECYCLING
 
   const resultById = new Map(results.map((result) => [result.id, result]))
   const blocks = checkpoints.map((checkpoint) => {
@@ -113,7 +114,7 @@ export function BlockIncubator({
                 {stage.description ? (
                   <p className="line-clamp-2 text-xs text-on-dark-sub">{stage.description}</p>
                 ) : null}
-                {stage.status === EXPERIMENT_STAGE_STATUS.AVAILABLE ? (
+                {stage.status === EXPERIMENT_STAGE_STATUS.AVAILABLE && !recycling ? (
                   <div>
                     {instanceStatus === ExperimentInstanceStatus.PAUSED ? (
                       <p className="text-xs text-on-dark-faint">请先恢复实验，再进入这个阶段。</p>
@@ -165,25 +166,27 @@ export function BlockIncubator({
                         ? '请重新判分后查看结果'
                         : `分值 ${block.checkpoint.score}`}
                 </p>
-                <div>
-                  <Button
-                    variant={block.phase === 'minted' ? 'on-dark' : 'seal'}
-                    size="sm"
-                    leftIcon={Play}
-                    loading={block.phase === 'incubating'}
-                    disabled={!canJudge || judgingId !== undefined}
-                    onClick={() => void judge(block.checkpoint.id)}
-                  >
-                    {block.phase === 'minted' ? '重新判分' : '开始判分'}
-                  </Button>
-                </div>
+                {!recycling ? (
+                  <div>
+                    <Button
+                      variant={block.phase === 'minted' ? 'on-dark' : 'seal'}
+                      size="sm"
+                      leftIcon={Play}
+                      loading={block.phase === 'incubating'}
+                      disabled={!canJudge || judgingId !== undefined}
+                      onClick={() => void judge(block.checkpoint.id)}
+                    >
+                      {block.phase === 'minted' ? '重新判分' : '开始判分'}
+                    </Button>
+                  </div>
+                ) : null}
               </li>
             ))}
           </ul>
         )}
       </section>
 
-      {!canJudge && blocks.length > 0 ? (
+      {!canJudge && blocks.length > 0 && !recycling ? (
         <p className="text-xs text-on-dark-sub">实验状态或环境状态暂不支持判分，请刷新状态后重试。</p>
       ) : null}
 

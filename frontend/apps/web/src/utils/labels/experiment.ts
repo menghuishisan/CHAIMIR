@@ -38,6 +38,7 @@ const INSTANCE_STATUS_LABELS: Record<ExperimentInstanceStatus, string> = {
   [ExperimentInstanceStatus.RECYCLED]: '环境已回收',
   [ExperimentInstanceStatus.ERROR]: '环境准备失败',
   [ExperimentInstanceStatus.RELEASED]: '环境已释放',
+  [ExperimentInstanceStatus.RECYCLING]: '环境回收中',
 }
 
 /** experimentInstanceStatusLabel 返回实验实例状态文案。 */

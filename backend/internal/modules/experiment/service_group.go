@@ -153,15 +153,16 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 		if err != nil && !db.IsNoRows(err) {
 			return err
 		}
-		syncRecoverable := false
+		revokeResources := false
 		if err == nil {
 			switch currentInstance.Status {
-			case InstanceStatusCreating, InstanceStatusRunning, InstanceStatusPaused, InstanceStatusReleased, InstanceStatusError:
-				syncRecoverable = true
+			case InstanceStatusCreating, InstanceStatusRunning, InstanceStatusPaused, InstanceStatusReleased, InstanceStatusError, InstanceStatusRecycling:
+				if currentInstance.OwnerAccountID == studentID {
+					return apperr.ErrExperimentGroupOwnerLocked
+				}
 			}
-			if currentInstance.OwnerAccountID == studentID && syncRecoverable {
-				return apperr.ErrExperimentGroupOwnerLocked
-			}
+			// Archived simulation replays remain readable, so terminal status does not remove shared access.
+			revokeResources = currentInstance.OwnerAccountID != studentID
 		}
 		if err := tx.DeleteGroupMember(ctx, id.TenantID, groupID, studentID); err != nil {
 			return err
@@ -170,7 +171,7 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 		if err != nil {
 			return err
 		}
-		if syncRecoverable {
+		if revokeResources {
 			if err := s.syncResourceAuthorizations(ctx, tx, currentInstance, true); err != nil {
 				return err
 			}

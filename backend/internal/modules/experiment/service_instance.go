@@ -59,7 +59,7 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		existing, err := tx.GetEntryInstance(ctx, id.TenantID, experimentID, id.AccountID, req.GroupID.Int64())
 		if err == nil {
 			switch existing.Status {
-			case InstanceStatusCreating, InstanceStatusRunning, InstanceStatusPaused, InstanceStatusReleased:
+			case InstanceStatusCreating, InstanceStatusRunning, InstanceStatusPaused, InstanceStatusReleased, InstanceStatusRecycling:
 				inst = existing
 				return nil
 			case InstanceStatusError:
@@ -263,7 +263,7 @@ func (s *Service) GetInstance(ctx context.Context, instanceID int64) (InstanceDT
 		if err != nil {
 			return err
 		}
-		_, err = tx.TouchInstance(ctx, id.TenantID, inst.ID)
+		inst, err = tx.TouchInstance(ctx, id.TenantID, inst.ID)
 		return err
 	}); err != nil {
 		return InstanceDTO{}, err
@@ -524,7 +524,7 @@ func (s *Service) FinishInstance(ctx context.Context, instanceID int64) (Instanc
 		s.publishInstanceChanged(ctx, inst.TenantID, inst.ID)
 		s.drainExperimentEventOutboxBestEffort(ctx)
 	}
-	inst, err = s.recycleInstance(ctx, inst, "finished")
+	inst, err = s.recycleInstance(ctx, inst, recycleFinished)
 	if err != nil {
 		return InstanceDTO{}, err
 	}
@@ -581,7 +581,7 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 	for _, inst := range expired {
 		s.publishInstanceChanged(ctx, inst.tenantID, inst.instanceID)
 	}
-	return s.recycleInstances(ctx, items, "lifecycle_recycle")
+	return s.recycleInstances(ctx, items, recycleIdle)
 }
 
 func (s *Service) controlInstance(ctx context.Context, instanceID int64, next int16, beforeSave func(context.Context, *ExperimentInstance) (pendingEngineResources, error)) (InstanceDTO, error) {
@@ -664,7 +664,16 @@ func (s *Service) saveInstanceControl(ctx context.Context, previous, pending Exp
 	return updated, err
 }
 
-func (s *Service) recycleInstances(ctx context.Context, items []ExperimentInstance, reason string) error {
+type instanceRecycleReason string
+
+const (
+	recycleIdle             instanceRecycleReason = "lifecycle_recycle"
+	recycleCourseEnded      instanceRecycleReason = "course_ended"
+	recycleFinished         instanceRecycleReason = "finished"
+	recycleFinishedRecovery instanceRecycleReason = "finished_recovery"
+)
+
+func (s *Service) recycleInstances(ctx context.Context, items []ExperimentInstance, reason instanceRecycleReason) error {
 	var resultErr error
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
@@ -677,9 +686,52 @@ func (s *Service) recycleInstances(ctx context.Context, items []ExperimentInstan
 	return errors.Join(resultErr, ctx.Err())
 }
 
-// recycleInstance 只将已回收的同一组资源落为终态，避免期间重建或新增阶段被误报为已回收。
-func (s *Service) recycleInstance(ctx context.Context, inst ExperimentInstance, reason string) (ExperimentInstance, error) {
-	if err := s.recycleEngines(ctx, inst, reason); err != nil {
+// recycleInstance commits closure before touching engines, retaining Finished as the settled state.
+func (s *Service) recycleInstance(ctx context.Context, candidate ExperimentInstance, reason instanceRecycleReason) (ExperimentInstance, error) {
+	var inst ExperimentInstance
+	var cleanup, closed bool
+	if err := s.store.TenantTx(ctx, candidate.TenantID, func(ctx context.Context, tx TxStore) error {
+		current, err := tx.GetInstanceForUpdate(ctx, candidate.TenantID, candidate.ID)
+		if err != nil {
+			return err
+		}
+		inst = current
+		if current.ScopeRef != candidate.ScopeRef || current.SourceRef != candidate.SourceRef {
+			if reason == recycleIdle {
+				return nil
+			}
+			return apperr.ErrExperimentInstanceStateInvalid
+		}
+		if current.Status == InstanceStatusRecycled {
+			return nil
+		}
+		if reason == recycleIdle && (current.Status != candidate.Status || !current.LastActiveAt.Equal(candidate.LastActiveAt)) {
+			return nil
+		}
+		switch current.Status {
+		case InstanceStatusFinished, InstanceStatusRecycling:
+			cleanup = true
+		case InstanceStatusCreating, InstanceStatusRunning, InstanceStatusPaused, InstanceStatusError, InstanceStatusReleased:
+			if reason != recycleIdle && reason != recycleCourseEnded {
+				return apperr.ErrExperimentInstanceStateInvalid
+			}
+			inst, err = tx.SetInstanceStatus(ctx, current.TenantID, current.ID, InstanceStatusRecycling)
+			cleanup, closed = err == nil, err == nil
+			return err
+		default:
+			return apperr.ErrExperimentInstanceStateInvalid
+		}
+		return nil
+	}); err != nil {
+		return ExperimentInstance{}, err
+	}
+	if !cleanup {
+		return inst, nil
+	}
+	if closed {
+		s.publishInstanceChanged(ctx, inst.TenantID, inst.ID)
+	}
+	if err := s.recycleEngines(ctx, inst, string(reason)); err != nil {
 		return ExperimentInstance{}, err
 	}
 	var updated ExperimentInstance
@@ -857,7 +909,7 @@ func (s *Service) HandleSandboxRecycled(ctx context.Context, event contracts.San
 	if !allDestroyed {
 		return nil
 	}
-	_, err = s.recycleInstance(ctx, inst, "finished_recovery")
+	_, err = s.recycleInstance(ctx, inst, recycleFinishedRecovery)
 	return err
 }
 
@@ -897,5 +949,5 @@ func (s *Service) HandleCourseEnded(ctx context.Context, event contracts.Teachin
 	}); err != nil {
 		return errors.Join(err, ctx.Err())
 	}
-	return s.recycleInstances(ctx, items, "course_ended")
+	return s.recycleInstances(ctx, items, recycleCourseEnded)
 }

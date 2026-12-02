@@ -286,10 +286,11 @@ function ExperimentWorkbench({
   const released = instance.status === ExperimentInstanceStatus.RELEASED
   const failed = instance.status === ExperimentInstanceStatus.ERROR
   const recycled = instance.status === ExperimentInstanceStatus.RECYCLED
+  const recycling = instance.status === ExperimentInstanceStatus.RECYCLING
   const sandboxGates = useExperimentSandboxAvailability(
     instance.sandboxes.map((sandbox) => sandbox.sandbox_id),
     sandboxes.map((sandbox) => sandbox.sandbox_id),
-    released || failed || recycled ? undefined : currentSandboxId,
+    released || failed || recycled || recycling ? undefined : currentSandboxId,
     running || paused,
     instanceRefreshKey,
     api.sandbox,
@@ -361,6 +362,7 @@ function ExperimentWorkbench({
 
   const resumable = paused || released || failed
   const finished = instance.status === ExperimentInstanceStatus.FINISHED || recycled
+  const readOnly = finished || recycling
   const canPause = !busy && running && sandboxGates.allReady
   const canJudge = !busy && (running || paused) && sandboxGates.stageReady
 
@@ -375,7 +377,7 @@ function ExperimentWorkbench({
   // 主操作的快捷键只覆盖判分(设计 §7.3):提交报告要先在弹窗里选文件;
   // 「完成实验」结束整个实验、收不回,只能点按钮
   const judgeShortcuts: WorkbenchShortcut[] =
-    !finished && pendingCheckpoint
+    !readOnly && pendingCheckpoint
       ? [
           {
             key: 'Enter',
@@ -394,7 +396,7 @@ function ExperimentWorkbench({
         topbar={
           <WorkbenchTopbar
             onExit={() => void perform(onExit, true)}
-            exitLabel="保存并退出"
+            exitLabel={recycling ? '退出' : '保存并退出'}
             shortcuts={judgeShortcuts}
             title={title}
             subtitle={experiment.name}
@@ -411,7 +413,7 @@ function ExperimentWorkbench({
             }
             cta={
               <div className="flex items-center gap-2">
-                {finished ? null : pendingCheckpoint ? (
+                {readOnly ? null : pendingCheckpoint ? (
                   <Button
                     variant="seal"
                     size="sm"
@@ -454,7 +456,7 @@ function ExperimentWorkbench({
                     />
                   </MenuTrigger>
                   <MenuContent align="end">
-                    {resumable ? (
+                    {recycling ? null : resumable ? (
                       <MenuItem icon={Play} disabled={busy} onSelect={() => void control('resume')}>
                         {released || failed ? '重建实验环境' : '恢复实验'}
                       </MenuItem>
@@ -467,7 +469,7 @@ function ExperimentWorkbench({
                         暂停实验
                       </MenuItem>
                     )}
-                    {experiment.require_report && reportSubmitted && !finished ? (
+                    {experiment.require_report && reportSubmitted && !readOnly ? (
                       <MenuItem
                         icon={Send}
                         disabled={busy || failed}
@@ -490,8 +492,8 @@ function ExperimentWorkbench({
             experiment={experiment}
             instance={instance}
             activeStage={activeStage}
-            sandboxes={sandboxes}
-            sims={sims}
+            sandboxes={recycling ? [] : sandboxes}
+            sims={recycling ? [] : sims}
             currentSandboxId={currentSandbox?.sandbox_id}
             onPickSandbox={(id) => {
               if (id !== currentSandboxId) void perform(() => setActiveSandboxId(id), true)
@@ -501,7 +503,11 @@ function ExperimentWorkbench({
         }
         leftLabel="实验说明"
         stage={
-          released ? (
+          recycling ? (
+            <div role="status" className="flex h-full items-center justify-center p-6 text-on-dark">
+              {experimentInstanceStatusLabel(instance.status)}
+            </div>
+          ) : released ? (
             <ReleasedEnvironmentStage />
           ) : recycled ? (
             <RecycledEnvironmentStage />
@@ -541,7 +547,7 @@ function ExperimentWorkbench({
               <span className="flex flex-wrap items-center gap-2 text-xs text-on-dark-sub">
                 <Badge
                   onDark
-                  tone={failed ? 'danger' : paused ? 'warning' : finished ? 'neutral' : 'jade'}
+                  tone={failed ? 'danger' : paused ? 'warning' : readOnly ? 'neutral' : 'jade'}
                 >
                   {experimentInstanceStatusLabel(instance.status)}
                 </Badge>
@@ -560,7 +566,7 @@ function ExperimentWorkbench({
                 </div>
               ) : null}
             </div>
-            {!resumable && !finished && !canPause && !sandboxGates.allReady ? (
+            {!resumable && !readOnly && !canPause && !sandboxGates.allReady ? (
               <span className="max-w-xs text-right text-xs text-on-dark-sub">
                 {sandboxGates.hasFailure
                   ? '环境状态异常或暂时读不到,请在右上角「更多操作」里刷新状态后重试。'
@@ -571,7 +577,7 @@ function ExperimentWorkbench({
         }
       />
 
-      {reportOpen ? (
+      {reportOpen && !readOnly ? (
         <ReportModal
           instanceId={instance.instance_id}
           onClose={() => setReportOpen(false)}

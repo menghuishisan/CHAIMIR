@@ -71,11 +71,18 @@ import { useCourseMemberNames, type MemberName } from '../../useCourseMemberName
 /** 每张表一次取回的条数:监控看的是「当下有没有问题」,不是全量历史。 */
 const MONITOR_SIZE = 30
 
+const ENV_SEGMENTS = [
+  { value: 'running', label: '进行中', status: ExperimentInstanceStatus.RUNNING },
+  { value: 'paused', label: '已暂停', status: ExperimentInstanceStatus.PAUSED },
+  { value: 'failed', label: '准备失败', status: ExperimentInstanceStatus.ERROR },
+  { value: 'recycling', label: '回收中', status: ExperimentInstanceStatus.RECYCLING },
+] as const
+
 /** 地址参数:tab 下方标签;judge、env、battle 三张表的状态分段;contest 对局标签里选中的竞赛(空为第一场) */
 const MONITOR_QUERY = {
   tab: { defaultValue: 'judge', allowed: ['judge', 'experiment', 'battle'] },
   judge: { defaultValue: 'active', allowed: ['active', 'failed', 'all'] },
-  env: { defaultValue: 'running', allowed: ['running', 'paused', 'failed'] },
+  env: { defaultValue: ENV_SEGMENTS[0].value, allowed: ENV_SEGMENTS.map(({ value }) => value) },
   battle: { defaultValue: 'all', allowed: ['all', 'running', 'failed'] },
   contest: { defaultValue: '' },
 } as const
@@ -93,12 +100,6 @@ const BATTLE_SEGMENTS = [
   { value: 'failed', label: '失败', status: BattleMatchStatus.FAILED },
 ] as const
 
-const ENV_SEGMENTS = [
-  { value: 'running', label: '进行中' },
-  { value: 'paused', label: '已暂停' },
-  { value: 'failed', label: '准备失败' },
-] as const
-
 /** judgeStateOf 判题分段对应的服务端 state 参数;「全部」不筛 */
 function judgeStateOf(segment: string): JudgeTaskState | undefined {
   if (segment === 'active') return JUDGE_TASK_STATE.ACTIVE
@@ -107,10 +108,8 @@ function judgeStateOf(segment: string): JudgeTaskState | undefined {
 }
 
 /** envStatusOf 实验环境分段对应的实例状态 */
-function envStatusOf(segment: string): ExperimentInstanceStatus {
-  if (segment === 'paused') return ExperimentInstanceStatus.PAUSED
-  if (segment === 'failed') return ExperimentInstanceStatus.ERROR
-  return ExperimentInstanceStatus.RUNNING
+function environmentSegment(value: string) {
+  return ENV_SEGMENTS.find((item) => item.value === value) ?? ENV_SEGMENTS[0]
 }
 
 /** emptyPage 模块未开放时不发请求,直接给一个空页 */
@@ -194,7 +193,6 @@ function MonitoringBoard({ experimentsEnabled, contestsEnabled }: MonitoringBoar
   const instanceFacets = failedInstances.status === 'success' ? failedInstances.data?.facets : undefined
   const activeTaskCount = facetCount(taskFacets, 'state', JUDGE_TASK_STATE.ACTIVE)
   const runningCount = experimentsEnabled ? facetCount(instanceFacets, 'status', ExperimentInstanceStatus.RUNNING) : undefined
-  const pausedCount = experimentsEnabled ? facetCount(instanceFacets, 'status', ExperimentInstanceStatus.PAUSED) : undefined
   // 进行中(含封榜)的对抗赛:标签上的数字与对局标签里的竞赛选择。数量本来就小,按页取完;
   // 解题赛没有对局,不列进来
   const battleContests = useAsyncResource<Contest[]>(
@@ -222,7 +220,7 @@ function MonitoringBoard({ experimentsEnabled, contestsEnabled }: MonitoringBoar
   )
   const instances = useAsyncResource(
     () => tab === 'experiment'
-      ? api.experiment.listInstances({ status: envStatusOf(query.env), page: 1, size: MONITOR_SIZE })
+      ? api.experiment.listInstances({ status: environmentSegment(query.env).status, page: 1, size: MONITOR_SIZE })
       : Promise.resolve(emptyPage<ExperimentInstance>()),
     [tab, query.env, refreshVersion],
     () => false,
@@ -248,7 +246,6 @@ function MonitoringBoard({ experimentsEnabled, contestsEnabled }: MonitoringBoar
     }
   }, [query.tab, query.contest, tab, contestList, setQuery])
   const failedTaskCount = facetCount(taskFacets, 'state', JUDGE_TASK_STATE.ABNORMAL)
-  const failedInstanceCount = experimentsEnabled ? facetCount(instanceFacets, 'status', ExperimentInstanceStatus.ERROR) : undefined
 
   return (
     <PageScaffold>
@@ -307,7 +304,7 @@ function MonitoringBoard({ experimentsEnabled, contestsEnabled }: MonitoringBoar
             <ExperimentTab
               segment={query.env}
               onSegmentChange={(value) => setQuery({ env: value })}
-              counts={{ running: runningCount, paused: pausedCount, failed: failedInstanceCount }}
+              countForStatus={(status) => facetCount(instanceFacets, 'status', status)}
               instances={instances}
               labels={labels}
             />
@@ -715,7 +712,7 @@ interface ExperimentTabProps {
   segment: string
   onSegmentChange: (value: string) => void
   /** 各分段的全量计数;读取中为 undefined */
-  counts: { running?: number; paused?: number; failed?: number }
+  countForStatus: (status: ExperimentInstanceStatus) => number | undefined
   instances: AsyncResourceState<PaginatedResponse<ExperimentInstance>>
   labels: InstanceLabels
 }
@@ -724,7 +721,7 @@ interface ExperimentTabProps {
  * ExperimentTab 学生实验环境:状态分段 + 表格(实验、学生、状态、最近活跃、开始时间)。
  * 数据来自实例本身的运行状态(GET /experiment/instances),按最近活跃排序;整行进入该实验的报告与小组。
  */
-function ExperimentTab({ segment, onSegmentChange, counts, instances, labels }: ExperimentTabProps) {
+function ExperimentTab({ segment, onSegmentChange, countForStatus, instances, labels }: ExperimentTabProps) {
   const navigate = useNavigate()
 
   const columns: TableColumn<ExperimentInstance>[] = [
@@ -784,9 +781,7 @@ function ExperimentTab({ segment, onSegmentChange, counts, instances, labels }: 
   const emptyText =
     segment === 'running'
       ? '现在没有进行中的实验环境。学生开始实验后会出现在这里。'
-      : segment === 'paused'
-        ? '没有已暂停的实验环境。'
-        : '没有准备失败的实验环境。'
+      : `没有${environmentSegment(segment).label}的实验环境。`
 
   return (
     <DataPanel
@@ -800,7 +795,7 @@ function ExperimentTab({ segment, onSegmentChange, counts, instances, labels }: 
               options={ENV_SEGMENTS.map((item) => ({
                 value: item.value,
                 label: item.label,
-                count: item.value === 'running' ? counts.running : item.value === 'paused' ? counts.paused : counts.failed,
+                count: countForStatus(item.status),
               }))}
               value={segment}
               onValueChange={onSegmentChange}

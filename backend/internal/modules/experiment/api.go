@@ -66,11 +66,11 @@ func (a experimentAPI) registerTeacherRoutes(g gin.IRouter) {
 
 // listTeacherInstances 查询教师可见的活跃实验实例。
 func (a experimentAPI) listTeacherInstances(c *gin.Context) {
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(InstanceStatusReleased), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(InstanceStatusRecycling), HasMax: true})
 	if !ok {
 		return
 	}
-	if status != 0 && status != InstanceStatusCreating && status != InstanceStatusRunning && status != InstanceStatusPaused && status != InstanceStatusError && status != InstanceStatusReleased {
+	if status != 0 && status != InstanceStatusCreating && status != InstanceStatusRunning && status != InstanceStatusPaused && status != InstanceStatusError && status != InstanceStatusReleased && status != InstanceStatusRecycling {
 		response.Fail(c, apperr.ErrExperimentInvalid)
 		return
 	}

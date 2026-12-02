@@ -1408,6 +1408,10 @@ func TestRemoveGroupMemberPreservesRecoverableOwner(t *testing.T) {
 	}{
 		{"failed owner", InstanceStatusError, 8, apperr.ErrExperimentGroupOwnerLocked, []int64{8, 9}, 0},
 		{"failed peer", InstanceStatusError, 9, nil, []int64{8}, 2},
+		{"recycling owner", InstanceStatusRecycling, 8, apperr.ErrExperimentGroupOwnerLocked, []int64{8, 9}, 0},
+		{"recycling peer", InstanceStatusRecycling, 9, nil, []int64{8}, 2},
+		{"recycled peer", InstanceStatusRecycled, 9, nil, []int64{8}, 2},
+		{"finished peer", InstanceStatusFinished, 9, nil, []int64{8}, 2},
 		{"finished owner", InstanceStatusFinished, 8, nil, []int64{9}, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1547,8 +1551,48 @@ func TestResumeRechecksSharedInstanceAuthorization(t *testing.T) {
 }
 
 func TestInstanceRecycleRechecksCurrentResources(t *testing.T) {
+	t.Run("closure precedes engine effects", func(t *testing.T) {
+		store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+		store.inst.SandboxRefs = []SandboxRef{{SandboxID: 81}}
+		engine := &instanceRecycleSandbox{store: store, before: store.inst}
+		engine.onRecycle = func() {
+			if store.inst.Status == InstanceStatusRunning {
+				t.Fatal("engine cleanup ran while the instance still accepted stage registration")
+			}
+			if _, err := service.ActivateStage(ctx, store.inst.ID, 2); !errors.Is(err, apperr.ErrExperimentInstanceStateInvalid) {
+				t.Fatalf("stage activation during cleanup: %v", err)
+			}
+		}
+		service.sandbox = engine
+		if err := service.HandleCourseEnded(ctx, contracts.TeachingCourseEndedEvent{TenantID: 5, CourseID: 3}); err != nil {
+			t.Fatal(err)
+		}
+		if engine.recycles != 1 || store.inst.Status != InstanceStatusRecycled {
+			t.Fatalf("cleanup was not confirmed: recycles=%d status=%d", engine.recycles, store.inst.Status)
+		}
+	})
+	t.Run("partial cleanup resumes from the worker", func(t *testing.T) {
+		store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+		store.inst.SandboxRefs = []SandboxRef{{SandboxID: 81}}
+		store.inst.SimSessionRefs = []SimSessionRef{{SessionID: 82}}
+		engine := &instanceRecycleSandbox{store: store, before: store.inst, onRecycle: func() {}}
+		cleanupErr := errors.New("simulation release incomplete")
+		sim := &instanceRecoverySim{old: store.inst, recycleErr: cleanupErr}
+		service.sandbox, service.sim = engine, sim
+		service.cfg.RecycleBatchSize = 1
+		if err := service.HandleCourseEnded(ctx, contracts.TeachingCourseEndedEvent{TenantID: 5, CourseID: 3}); !errors.Is(err, cleanupErr) || store.inst.Status != InstanceStatusRecycling {
+			t.Fatalf("partial cleanup lost the closed state: status=%d, err=%v", store.inst.Status, err)
+		}
+		if err := service.HandleSandboxRecycled(ctx, contracts.SandboxRecycledEvent{TenantID: 5, SandboxID: 81, SourceRef: store.inst.SourceRef}); err != nil || store.inst.Status != InstanceStatusRecycling {
+			t.Fatalf("sandbox event advanced an unconfirmed cleanup: status=%d, err=%v", store.inst.Status, err)
+		}
+		sim.recycleErr = nil
+		if err := service.RunRecycleOnce(ctx); err != nil || store.inst.Status != InstanceStatusRecycled || sim.recycles != 2 || engine.recycles != 2 {
+			t.Fatalf("worker did not finish partial cleanup: status=%d, err=%v", store.inst.Status, err)
+		}
+	})
 	for _, entry := range []string{"worker", "course", "finish", "event"} {
-		changes := []string{"same run", "new run", "new stage", "new simulation", "released", "finished", "already recycled", "lock read failed", "status write failed", "engine failed"}
+		changes := []string{"same run", "new run", "new stage", "activity renewed", "released", "finished", "already recycled", "lock read failed", "status write failed", "engine failed", "unknown closure committed", "unknown closure rolled back", "unknown final committed", "unknown final rolled back"}
 		if entry == "finish" || entry == "event" {
 			changes = []string{"same run", "score changed", "already recycled", "lock read failed", "status write failed", "engine failed"}
 		}
@@ -1563,24 +1607,54 @@ func TestInstanceRecycleRechecksCurrentResources(t *testing.T) {
 				engine := &instanceRecycleSandbox{store: store, before: store.inst}
 				service.sandbox = engine
 				var wantErr error
-				engine.onRecycle = func() {
+				wantCalls := 1
+				wantStatus := InstanceStatusRecycled
+				simCalls := 0
+				service.sim = stageCleanupSim{recycle: func(_ context.Context, req contracts.SimRecycleRequest) error {
+					simCalls++
+					if store.inTx || req.ScopeRef != "run-one" || store.inst.Status != InstanceStatusRecycling {
+						t.Fatal("same-generation stage simulation did not use the committed closure")
+					}
+					return nil
+				}}
+				store.afterRecycleScan = func() {
 					switch change {
 					case "new run":
 						store.inst.ScopeRef, store.inst.Status = "run-two", InstanceStatusRunning
 						store.inst.SandboxRefs = []SandboxRef{{SandboxID: 82}}
-						wantErr = apperr.ErrExperimentInstanceStateInvalid
+						wantStatus, wantCalls = store.inst.Status, 0
+						if entry == "course" {
+							wantErr = apperr.ErrExperimentInstanceStateInvalid
+						}
 					case "new stage":
 						store.inst.SandboxRefs = append(store.inst.SandboxRefs, SandboxRef{SandboxID: 82})
-						wantErr = apperr.ErrExperimentInstanceStateInvalid
-					case "new simulation":
 						store.inst.SimSessionRefs = []SimSessionRef{{SessionID: 83}}
-						wantErr = apperr.ErrExperimentInstanceStateInvalid
+						fallthrough
+					case "activity renewed":
+						store.inst.LastActiveAt = store.inst.LastActiveAt.Add(time.Second)
+						if entry == "worker" {
+							wantStatus, wantCalls = store.inst.Status, 0
+						}
 					case "released":
 						store.inst.Status = InstanceStatusReleased
-						wantErr = apperr.ErrExperimentInstanceStateInvalid
+						if entry == "worker" {
+							wantStatus, wantCalls = store.inst.Status, 0
+						}
 					case "finished":
 						store.inst.Status, store.inst.Score = InstanceStatusFinished, 33
-						wantErr = apperr.ErrExperimentInstanceStateInvalid
+						if entry == "worker" {
+							wantStatus, wantCalls = store.inst.Status, 0
+						}
+					case "unknown closure committed", "unknown closure rolled back":
+						wantErr, wantCalls, wantStatus = db.ErrCommitOutcomeUnknown, 0, store.inst.Status
+						store.failureAt, store.failure = "unknown status not committed", wantErr
+						if change == "unknown closure committed" {
+							store.failureAt, wantStatus = "unknown status committed", InstanceStatusRecycling
+						}
+					}
+				}
+				engine.onRecycle = func() {
+					switch change {
 					case "score changed":
 						store.inst.Score = 33
 					case "already recycled":
@@ -1591,8 +1665,16 @@ func TestInstanceRecycleRechecksCurrentResources(t *testing.T) {
 					case "engine failed":
 						wantErr = errors.New(change)
 						engine.failure = wantErr
+					case "unknown final committed", "unknown final rolled back":
+						wantErr = db.ErrCommitOutcomeUnknown
+						store.failureAt, store.failure = "unknown status not committed", wantErr
+						if change == "unknown final committed" {
+							store.failureAt = "unknown status committed"
+						}
 					}
-					engine.after = store.inst
+					if wantErr != nil && change != "unknown final committed" {
+						wantStatus = store.inst.Status
+					}
 				}
 				var err error
 				switch entry {
@@ -1605,15 +1687,24 @@ func TestInstanceRecycleRechecksCurrentResources(t *testing.T) {
 				case "event":
 					err = service.HandleSandboxRecycled(ctx, contracts.SandboxRecycledEvent{TenantID: 5, SandboxID: 81, SourceRef: store.inst.SourceRef})
 				}
-				if !errors.Is(err, wantErr) || engine.recycles != 1 {
-					t.Fatalf("recycle error=%v, want=%v, recycles=%d", err, wantErr, engine.recycles)
+				if !errors.Is(err, wantErr) || engine.recycles != wantCalls || store.inst.Status != wantStatus {
+					t.Fatalf("recycle error=%v (want %v), recycles=%d (want %d), status=%d (want %d)", err, wantErr, engine.recycles, wantCalls, store.inst.Status, wantStatus)
 				}
-				wantWrites := 0
-				if change == "same run" || change == "score changed" {
-					wantWrites, engine.after.Status = 1, InstanceStatusRecycled
+				if change == "new stage" && (len(store.inst.SandboxRefs) != 2 || simCalls != wantCalls) {
+					t.Fatal("cleanup omitted or overwrote same-generation stage resources")
 				}
-				if store.statusWrites != wantWrites || !reflect.DeepEqual(store.inst, engine.after) {
-					t.Fatalf("recycle overwrote newer resources or state: state=%+v, want=%+v, writes=%d", store.inst, engine.after, store.statusWrites)
+				if (change == "score changed" || change == "finished") && store.inst.Score != 33 {
+					t.Fatal("cleanup overwrote a settled score")
+				}
+				if errors.Is(wantErr, db.ErrCommitOutcomeUnknown) {
+					store.failureAt, engine.onRecycle = "", func() {}
+					beforeRetry := engine.recycles
+					if err := service.HandleCourseEnded(ctx, contracts.TeachingCourseEndedEvent{TenantID: 5, CourseID: 3}); err != nil || store.inst.Status != InstanceStatusRecycled {
+						t.Fatalf("retry did not reconcile commit uncertainty: status=%d, err=%v", store.inst.Status, err)
+					}
+					if (engine.recycles == beforeRetry) != (change == "unknown final committed") {
+						t.Fatal("retry did not respect the authoritative terminal state")
+					}
 				}
 			})
 		}
@@ -1858,7 +1949,6 @@ type instanceRecycleSandbox struct {
 	contracts.SandboxService
 	store     *checkpointLifecycleStore
 	before    ExperimentInstance
-	after     ExperimentInstance
 	onRecycle func()
 	recycles  int
 	failure   error
@@ -1999,6 +2089,7 @@ type checkpointLifecycleStore struct {
 	failureAt         string
 	failure           error
 	afterSourceLookup func()
+	afterRecycleScan  func()
 	members           []GroupMember
 	simRows           []contracts.SimCreateSessionRequest
 	sandboxRows       []contracts.SandboxCreateRequest
@@ -2062,6 +2153,10 @@ func (s *checkpointLifecycleStore) TenantTx(ctx context.Context, tenantID int64,
 }
 
 func (s *checkpointLifecycleStore) GetInstance(context.Context, int64, int64) (ExperimentInstance, error) {
+	return s.inst, nil
+}
+
+func (s *checkpointLifecycleStore) TouchInstance(context.Context, int64, int64) (ExperimentInstance, error) {
 	return s.inst, nil
 }
 
@@ -2199,11 +2294,20 @@ func (*checkpointLifecycleStore) ExpireUnboundInstanceCreations(context.Context,
 }
 
 func (s *checkpointLifecycleStore) ClaimRecyclableInstances(context.Context, int, int, int32) ([]ExperimentInstance, error) {
-	return []ExperimentInstance{s.inst}, nil
+	return s.recycleCandidate(), nil
 }
 
 func (s *checkpointLifecycleStore) ListLiveInstancesByCourse(context.Context, int64, int64) ([]ExperimentInstance, error) {
-	return []ExperimentInstance{s.inst}, nil
+	return s.recycleCandidate(), nil
+}
+
+func (s *checkpointLifecycleStore) recycleCandidate() []ExperimentInstance {
+	observed := s.inst
+	if after := s.afterRecycleScan; after != nil {
+		s.afterRecycleScan = nil
+		after()
+	}
+	return []ExperimentInstance{observed}
 }
 
 type checkpointLifecycleSandbox struct {

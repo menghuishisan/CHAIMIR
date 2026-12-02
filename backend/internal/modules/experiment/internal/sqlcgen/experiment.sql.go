@@ -80,15 +80,15 @@ func (q *Queries) ClaimPendingExperimentEventOutbox(ctx context.Context, arg Cla
 
 const claimRecyclableInstancesAcrossTenants = `-- name: ClaimRecyclableInstancesAcrossTenants :many
 UPDATE experiment_instance
-SET last_active_at = now()
+SET last_active_at = clock_timestamp()
 WHERE id IN (
     SELECT id FROM experiment_instance
-    WHERE status IN (2, 3, 4, 6)
+    WHERE status IN (2, 3, 4, 6, 8)
       AND (
           (status = 3 AND last_active_at < now() - ($1::text || ' seconds')::interval)
           OR (status <> 3 AND last_active_at < now() - ($2::text || ' seconds')::interval)
       )
-    ORDER BY last_active_at ASC
+    ORDER BY last_active_at ASC, id ASC
     LIMIT $3
     FOR UPDATE SKIP LOCKED
 )
@@ -334,7 +334,7 @@ JOIN experiment e ON e.tenant_id = i.tenant_id AND e.id = i.experiment_id
 WHERE i.tenant_id = $1::bigint
   AND ($2::bigint = 0 OR e.author_id = $2::bigint)
   AND ($3::smallint = 0 OR i.status = $3::smallint)
-  AND i.status IN (1, 2, 3, 6, 7)
+  AND i.status IN (1, 2, 3, 6, 7, 8)
 `
 
 type CountTeacherInstancesParams struct {
@@ -356,7 +356,7 @@ FROM experiment_instance i
 JOIN experiment e ON e.tenant_id = i.tenant_id AND e.id = i.experiment_id
 WHERE i.tenant_id = $1::bigint
   AND ($2::bigint = 0 OR e.author_id = $2::bigint)
-  AND i.status IN (1, 2, 3, 6, 7)
+  AND i.status IN (1, 2, 3, 6, 7, 8)
 GROUP BY i.status
 `
 
@@ -813,7 +813,7 @@ WHERE tenant_id = $1 AND experiment_id = $2 AND (
     ($4::bigint IS NULL AND group_id IS NULL AND owner_account_id = $3)
     OR group_id = $4::bigint
 )
-ORDER BY (status IN (1, 2, 3, 7)) DESC, started_at DESC, id DESC
+ORDER BY (status IN (1, 2, 3, 7, 8)) DESC, started_at DESC, id DESC
 LIMIT 1
 FOR UPDATE
 `
@@ -1651,7 +1651,7 @@ SELECT i.id, i.tenant_id, i.experiment_id, i.owner_account_id, i.group_id, i.sou
        i.scope_ref, COALESCE(i.score::float8, 0)::float8 AS score, i.started_at, i.finished_at, i.last_active_at
 FROM experiment_instance i
 JOIN experiment e ON e.tenant_id = i.tenant_id AND e.id = i.experiment_id
-WHERE i.tenant_id = $1 AND e.course_id = $2 AND i.status IN (1, 2, 3, 4, 6, 7)
+WHERE i.tenant_id = $1 AND e.course_id = $2 AND i.status <> 5
 ORDER BY i.id
 `
 
@@ -1821,7 +1821,7 @@ JOIN experiment e ON e.tenant_id = i.tenant_id AND e.id = i.experiment_id
 WHERE i.tenant_id = $1::bigint
   AND ($2::bigint = 0 OR e.author_id = $2::bigint)
   AND ($3::smallint = 0 OR i.status = $3::smallint)
-  AND i.status IN (1, 2, 3, 6, 7)
+  AND i.status IN (1, 2, 3, 6, 7, 8)
 ORDER BY i.last_active_at DESC, i.id DESC
 LIMIT $5::int OFFSET $4::int
 `
@@ -2122,7 +2122,7 @@ func (q *Queries) SumReportScores(ctx context.Context, arg SumReportScoresParams
 
 const touchExperimentInstance = `-- name: TouchExperimentInstance :one
 UPDATE experiment_instance
-SET last_active_at = CASE WHEN status = 6 THEN last_active_at ELSE now() END
+SET last_active_at = CASE WHEN status IN (2, 3) THEN clock_timestamp() ELSE last_active_at END
 WHERE tenant_id = $1 AND id = $2
 RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
 `

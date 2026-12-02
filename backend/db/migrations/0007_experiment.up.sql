@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS experiment_instance (
     scope_ref VARCHAR(128) NOT NULL,
     sandbox_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
     sim_session_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
-    status SMALLINT NOT NULL CHECK (status IN (1, 2, 3, 4, 5, 6, 7)),
+    status SMALLINT NOT NULL CHECK (status IN (1, 2, 3, 4, 5, 6, 7, 8)),
     score NUMERIC(5,2),
     started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at TIMESTAMPTZ,

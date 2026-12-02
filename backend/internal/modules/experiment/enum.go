@@ -32,6 +32,8 @@ const (
 	InstanceStatusError int16 = 6
 	// InstanceStatusReleased 表示底层沙箱被独立回收,等待恢复重建。
 	InstanceStatusReleased int16 = 7
+	// InstanceStatusRecycling closes this generation to further registration before engine cleanup.
+	InstanceStatusRecycling int16 = 8
 )
 
 const (

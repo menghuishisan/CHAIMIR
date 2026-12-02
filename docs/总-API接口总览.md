@@ -177,7 +177,7 @@ M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引�
 ### M7 实验 `/api/v1/experiment`
 - `/experiments/*`:配置/校验/发布。
 - `/student/experiments`、`/student/experiments/{id}`:学生可发现的已发布实验列表与单条读取(列表上开始过的实验带本人进度 `my_progress`),支持 `keyword` 按名称或说明检索;统一走学生投影(剔除环境初始化与判题内部配置),检查点附带过滤后的公开题面正文。
-- `/experiments/{id}/instances`、`/instances/{id}`:实例创建(编排 M2/M4)/工作台/控制;`GET /instances` 为教师/学校管理员的租户内实例监控列表,普通教师仅见本人实验,支持 creating/running/paused/error/released 状态筛选;`/instances/{id}/stages/{stage}/activate` 是阶段资源创建唯一写入口;`/instances/{id}/progress` 返回 M10 订阅元信息。**无手动回收接口**:引擎资源释放走 `finish` 内部回收、后台超时回收、以及订阅 `teaching.course.ended` 的课程结束级联三条自动路径。
+- `/experiments/{id}/instances`、`/instances/{id}`:实例创建(编排 M2/M4)/工作台/控制;`GET /instances` 为[教师/学校管理员的实例监控](07-实验/03-接口设计.md)。`/instances/{id}/stages/{stage}/activate` 是阶段资源创建唯一写入口;`/instances/{id}/progress` 返回 M10 订阅元信息。**无手动回收接口**:引擎资源释放走 `finish` 内部回收、后台超时回收、以及订阅 `teaching.course.ended` 的课程结束级联三条自动路径。
 - `/instances/{id}/checkpoints/{cp}/judge`:检查点判分(调 M3)。
 - `/instances/{id}/report`:学生以 `multipart/form-data` 的 `file` 字段上传并提交报告,服务端统一校验后生成对象引用;同路径 `GET` 只返回本人报告的安全批改结果;`/reports/{id}/access`:教师换取一次性报告下载授权;`/reports/{id}/grade`:教师批改报告。
 - `/groups/*`:多人协作。`GET /experiments/{id}/groups` 是教师编组视角(全部分组 + 成员角色,不含实例),`GET /groups/{id}` 是按组读单组并附带共享实例。

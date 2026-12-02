@@ -18,6 +18,7 @@ export enum ExperimentInstanceStatus {
   ERROR = 6,
   // 底层沙箱已回收，继续实验时需重建。
   RELEASED = 7,
+  RECYCLING = 8,
 }
 
 export enum ExperimentReportStatus {

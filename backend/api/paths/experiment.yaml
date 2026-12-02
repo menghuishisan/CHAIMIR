@@ -23,12 +23,15 @@
 /api/v1/experiment/instances:
   get:
     tags: [experiment]
-    summary: 教师活跃实验实例列表
+    summary: 教师实验环境监控列表
     description: facets.status：实验环境状态分段计数，范围同列表，不套用状态筛选。
     operationId: experimentListTeacherInstances
     x-chaimir-audience: teacher-or-school-admin
     security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/StatusQuery" }, { $ref: "#/components/parameters/PageQuery" }, { $ref: "#/components/parameters/SizeQuery" }]
+    parameters:
+      - { name: status, in: query, schema: { type: integer, enum: [0, 1, 2, 3, 6, 7, 8] }, description: "0 不筛选；8 回收中" }
+      - { $ref: "#/components/parameters/PageQuery" }
+      - { $ref: "#/components/parameters/SizeQuery" }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/experiment/student/experiments:
   get:
