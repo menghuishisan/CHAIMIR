@@ -22,17 +22,6 @@ type RejectReviewRequest struct {
 	Comment string `json:"comment"`
 }
 
-// CreateSessionRequest 是内部服务创建仿真会话的 HTTP 请求。
-type CreateSessionRequest struct {
-	PackageCode          string         `json:"package_code"`
-	Version              string         `json:"version"`
-	Seed                 int64          `json:"seed"`
-	InitParams           map[string]any `json:"init_params"`
-	OwnerAccountID       ids.ID         `json:"owner_account_id"`
-	AuthorizedAccountIDs []ids.ID       `json:"authorized_account_ids"`
-	ScopeRef             string         `json:"scope_ref"`
-}
-
 // ReportActionRequest 是前端异步上报的确定性操作记录。
 type ReportActionRequest struct {
 	Seq       int32          `json:"seq"`
@@ -157,12 +146,6 @@ type SimPackageSubmissionResponse struct {
 type SimPackageReviewDetailResponse struct {
 	Package SimPackageResponse       `json:"package"`
 	Review  SimPackageReviewResponse `json:"review"`
-}
-
-// SimSessionCreateResponse 是内部服务创建会话后的公开 HTTP 响应。
-type SimSessionCreateResponse struct {
-	SessionID ids.ID `json:"session_id"`
-	Compute   string `json:"compute"`
 }
 
 // SimActionResponse 是一条已持久化的确定性用户操作。

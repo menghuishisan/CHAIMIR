@@ -496,20 +496,13 @@ func (s *Service) RepublishPackage(ctx context.Context, packageID int64) (SimPac
 	return out, nil
 }
 
-func (s *Service) loadRunnablePackage(ctx context.Context, code, version string) (Package, error) {
+func (s *Service) runnablePackage(ctx context.Context, tx TxStore, code, version string) (Package, error) {
 	if !simCodePattern.MatchString(strings.TrimSpace(code)) || !semverPattern.MatchString(strings.TrimSpace(version)) {
 		return Package{}, apperr.ErrSimPackageInvalid
 	}
-	var pkg Package
-	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		var err error
-		pkg, err = tx.GetPackageByCodeVersion(ctx, strings.TrimSpace(code), strings.TrimSpace(version))
-		if err != nil {
-			return lookupError(err, apperr.ErrSimPackageNotFound, apperr.ErrSimPackageQueryFailed)
-		}
-		return nil
-	}); err != nil {
-		return Package{}, err
+	pkg, err := tx.GetPackageByCodeVersion(ctx, strings.TrimSpace(code), strings.TrimSpace(version))
+	if err != nil {
+		return Package{}, lookupError(err, apperr.ErrSimPackageNotFound, apperr.ErrSimPackageQueryFailed)
 	}
 	if pkg.Status != PackageStatusPublished {
 		return Package{}, apperr.ErrSimPackageUnavailable

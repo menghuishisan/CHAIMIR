@@ -22,6 +22,7 @@ type Store interface {
 	PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error
 	PrivilegedTx(ctx context.Context, fn func(context.Context, TxStore) error) error
 	TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
+	JoinTenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 }
 
 // TxStore 定义单个事务内可调用的 sim 数据访问能力。
@@ -108,6 +109,16 @@ func (s *store) TenantTx(ctx context.Context, tenantID int64, fn func(context.Co
 	return s.database.WithTenantTxID(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
 		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
 	})
+}
+
+func (s *store) JoinTenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	joined, err := s.database.WithTenantTxIfPresent(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
+		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
+	})
+	if err == nil && !joined {
+		return fmt.Errorf("仿真会话绑定缺少同租户事务")
+	}
+	return err
 }
 
 // AuthorizationTx 只为共享授权写入借用调用方事务，撤权广播延后到持有者成功提交。

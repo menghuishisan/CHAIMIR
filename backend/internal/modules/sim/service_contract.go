@@ -19,12 +19,14 @@ func (s *Service) ValidatePackage(ctx context.Context, tenantID int64, packageCo
 	if err := s.identity.RequireTenantModules(ctx, tenantID, contracts.TenantModuleSim); err != nil {
 		return err
 	}
-	_, err := s.loadRunnablePackage(ctx, packageCode, version)
-	return err
+	return s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
+		_, err := s.runnablePackage(ctx, tx, packageCode, version)
+		return err
+	})
 }
 
-// CreateSession 创建仿真会话并锁定仿真包版本。
-func (s *Service) CreateSession(ctx context.Context, req contracts.SimCreateSessionRequest) (contracts.SimSessionInfo, error) {
+// CreateBoundSession 仅登记数据库会话，不启动外部计算环境。
+func (s *Service) CreateBoundSession(ctx context.Context, req contracts.SimCreateSessionRequest) (contracts.SimSessionInfo, error) {
 	req.SourceRef = strings.TrimSpace(req.SourceRef)
 	req.ScopeRef = strings.TrimSpace(req.ScopeRef)
 	initParams := req.InitParams
@@ -37,23 +39,22 @@ func (s *Service) CreateSession(ctx context.Context, req contracts.SimCreateSess
 	if !auth.ServiceSourceRefAuthorized(ctx, req.SourceRef) {
 		return contracts.SimSessionInfo{}, apperr.ErrServiceUnauthorized
 	}
-	if err := s.requireSessionModules(ctx, req.TenantID, req.SourceRef); err != nil {
-		return contracts.SimSessionInfo{}, err
-	}
 	sharedAccountIDs, err := normalizeSessionSharedAccountIDs(req.OwnerAccountID, req.AuthorizedAccountIDs)
 	if err != nil {
 		return contracts.SimSessionInfo{}, err
 	}
-	if err := s.validateSessionSharedAccounts(ctx, req.TenantID, sharedAccountIDs); err != nil {
-		return contracts.SimSessionInfo{}, err
-	}
-	pkg, err := s.loadRunnablePackage(ctx, req.PackageCode, req.Version)
-	if err != nil {
-		return contracts.SimSessionInfo{}, err
-	}
-	session := Session{ID: s.ids.Generate(), TenantID: req.TenantID, PackageID: pkg.ID, SourceRef: req.SourceRef, ScopeRef: req.ScopeRef, OwnerAccountID: req.OwnerAccountID, SharedAccountIDs: sharedAccountIDs, Seed: req.Seed, InitParams: initParams, Compute: pkg.Compute}
 	var out contracts.SimSessionInfo
-	if err := s.store.TenantTx(ctx, req.TenantID, func(ctx context.Context, tx TxStore) error {
+	if err := s.store.JoinTenantTx(ctx, req.TenantID, func(ctx context.Context, tx TxStore) error {
+		if err := s.requireSessionModules(ctx, req.TenantID, req.SourceRef); err != nil {
+			return err
+		}
+		if err := s.validateSessionSharedAccounts(ctx, req.TenantID, sharedAccountIDs); err != nil {
+			return err
+		}
+		pkg, err := s.runnablePackage(ctx, tx, req.PackageCode, req.Version)
+		if err != nil {
+			return err
+		}
 		// 隔离会话的并发闸门与建行必须处于同一事务,避免并发请求同时绕过配额。
 		if pkg.Compute == ComputeIsolated {
 			if err := tx.LockIsolatedSessionCreation(ctx, req.TenantID); err != nil {
@@ -67,8 +68,7 @@ func (s *Service) CreateSession(ctx context.Context, req contracts.SimCreateSess
 				return apperr.ErrSimBackendComputeUnavailable.WithCause(fmt.Errorf("租户 %d 隔离执行会话已达上限 %d", req.TenantID, s.maxIsolatedSessionsPerTenant))
 			}
 		}
-		var err error
-		session, err = tx.CreateSession(ctx, session)
+		session, err := tx.CreateSession(ctx, Session{ID: s.ids.Generate(), TenantID: req.TenantID, PackageID: pkg.ID, SourceRef: req.SourceRef, ScopeRef: req.ScopeRef, OwnerAccountID: req.OwnerAccountID, SharedAccountIDs: sharedAccountIDs, Seed: req.Seed, InitParams: initParams, Compute: pkg.Compute})
 		if err != nil {
 			return apperr.ErrSimSessionInvalid.WithCause(err)
 		}

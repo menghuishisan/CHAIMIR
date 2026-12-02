@@ -9,7 +9,6 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
-	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/upload"
@@ -78,7 +77,6 @@ func (a simAPI) registerTeacherRoutes(g gin.IRouter) {
 }
 
 func (a simAPI) registerInternalRoutes(g gin.IRouter) {
-	g.POST("/sessions", a.createSession)
 	g.DELETE("/sessions/:id", a.destroySession)
 	g.POST("/sessions/recycle", a.recycleSessions)
 }
@@ -229,24 +227,6 @@ func (a simAPI) republishPackage(c *gin.Context) {
 	}
 	out, err := a.svc.RepublishPackage(c.Request.Context(), packageID)
 	httpx.Write(c, out, err)
-}
-
-func (a simAPI) createSession(c *gin.Context) {
-	var req CreateSessionRequest
-	if !httpx.BindJSONWithError(c, &req, apperr.ErrSimSessionInvalid) {
-		return
-	}
-	tenantID, ok := auth.CurrentServiceTenantID(c)
-	if !ok {
-		return
-	}
-	sourceRef, ok := auth.ServiceSourceRefFromContext(c.Request.Context())
-	if !ok {
-		response.Fail(c, apperr.ErrServiceUnauthorized)
-		return
-	}
-	info, err := a.svc.CreateSession(c.Request.Context(), contractCreateFromDTO(req, tenantID, sourceRef))
-	httpx.Write(c, SimSessionCreateResponse{SessionID: ids.ID(info.SessionID), Compute: info.Compute}, err)
 }
 
 func (a simAPI) reportAction(c *gin.Context) {

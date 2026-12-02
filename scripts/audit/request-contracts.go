@@ -45,7 +45,6 @@ var mappings = []requestMapping{
 	{module: "notify", name: "PreferenceRequest", operations: []string{"notifyUpsertPreference"}},
 	{module: "sim", name: "SubmitPackageRequest", operations: []string{"simSubmitPackage", "simUpdatePackage"}, formFields: []string{"code", "version", "name", "category", "scale_limit", "bundle"}},
 	{module: "sim", name: "RejectReviewRequest", operations: []string{"simRejectReview"}},
-	{module: "sim", name: "CreateSessionRequest", operations: []string{"simCreateSession"}},
 	{module: "sim", name: "ReportActionRequest", operations: []string{"simReportAction"}},
 	{module: "sim", name: "RecycleRequest", operations: []string{"simRecycleSessions"}},
 	{module: "sim", name: "CreateShareRequest", operations: []string{"simShareSession"}},
@@ -337,7 +336,7 @@ func (a *audit) run() error {
 				a.fail("%s.%s: public IDs must use ids.ID", key, name)
 			}
 		}
-		if mapping.module == "sim" && (mapping.name == "CreateSessionRequest" || mapping.name == "RecycleRequest") {
+		if mapping.module == "sim" && mapping.name == "RecycleRequest" {
 			if fields["tenant_id"] != nil || fields["source_ref"] != nil {
 				a.fail("%s: signed identity must not be accepted from JSON", key)
 			}

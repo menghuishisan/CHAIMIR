@@ -79,8 +79,8 @@ type SimRecycleRequest struct {
 type SimService interface {
 	// ValidatePackage 只读检查租户授权和锁定版本的可运行性，不创建会话或占用执行配额。
 	ValidatePackage(ctx context.Context, tenantID int64, packageCode, version string) error
-	// CreateSession 创建仿真会话并锁定仿真包版本。
-	CreateSession(ctx context.Context, req SimCreateSessionRequest) (SimSessionInfo, error)
+	// CreateBoundSession 在调用方的同租户应用事务内登记会话；调用方在同一事务写入引用。
+	CreateBoundSession(ctx context.Context, req SimCreateSessionRequest) (SimSessionInfo, error)
 	// GetReplay 返回可复现的 seed、参数与操作序列。
 	GetReplay(ctx context.Context, tenantID, sessionID int64) (SimReplayInfo, error)
 	// DestroySession 回收单个仿真会话,供来源模块显式关闭实例时释放资源。

@@ -80,9 +80,9 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 	if err != nil {
 		return InstanceDTO{}, err
 	}
-	sandboxes, simRefs, err := s.createEngineResourcesForStage(ctx, inst, stage.Stage, envs, sims)
+	sandboxes, err := s.createStageSandboxes(ctx, inst, stage.Stage, envs)
 	if err != nil {
-		if cleanupErr := s.destroyCreatedStageResources(ctx, inst, sandboxes, simRefs); cleanupErr != nil {
+		if cleanupErr := s.destroyCreatedSandboxes(ctx, inst, sandboxes); cleanupErr != nil {
 			return InstanceDTO{}, apperr.ErrExperimentRecycleFailed.WithCause(errors.Join(err, cleanupErr))
 		}
 		return InstanceDTO{}, err
@@ -120,7 +120,8 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 		if !stageUnlocked(stage, current) || !reflect.DeepEqual(sims, currentSims) {
 			return apperr.ErrExperimentInstanceStateInvalid
 		}
-		if err := s.syncResourceAuthorizations(ctx, tx, latest, sandboxes, simRefs); err != nil {
+		simRefs, err := s.bindEngineResources(ctx, tx, latest, sandboxes, appendPendingSims(nil, stage.Stage, currentSims))
+		if err != nil {
 			return err
 		}
 		latest.SandboxRefs = append(latest.SandboxRefs, sandboxes...)
@@ -131,13 +132,13 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 		if !duplicateActivation && bound.ID == inst.ID && retainUnconfirmedBinding(ctx, inst, err) {
 			return InstanceDTO{}, err
 		}
-		if cleanupErr := s.destroyCreatedStageResources(ctx, inst, sandboxes, simRefs); cleanupErr != nil {
+		if cleanupErr := s.destroyCreatedSandboxes(ctx, inst, sandboxes); cleanupErr != nil {
 			return InstanceDTO{}, apperr.ErrExperimentRecycleFailed.WithCause(errors.Join(err, cleanupErr))
 		}
 		return InstanceDTO{}, err
 	}
 	if duplicateActivation {
-		if cleanupErr := s.destroyCreatedStageResources(ctx, inst, sandboxes, simRefs); cleanupErr != nil {
+		if cleanupErr := s.destroyCreatedSandboxes(ctx, inst, sandboxes); cleanupErr != nil {
 			return InstanceDTO{}, cleanupErr
 		}
 	} else {
@@ -163,6 +164,10 @@ func (s *Service) syncResourceAuthorizations(ctx context.Context, tx TxStore, in
 		return err
 	}
 	accountIDs := groupMemberAccountIDs(members)
+	return s.replaceResourceAuthorizations(ctx, inst, sandboxes, sims, accountIDs)
+}
+
+func (s *Service) replaceResourceAuthorizations(ctx context.Context, inst ExperimentInstance, sandboxes []SandboxRef, sims []SimSessionRef, accountIDs []int64) error {
 	for _, ref := range sandboxes {
 		if s.sandbox == nil {
 			return apperr.ErrExperimentSandboxUnavailable
@@ -182,16 +187,60 @@ func (s *Service) syncResourceAuthorizations(ctx context.Context, tx TxStore, in
 	return nil
 }
 
-// createEngineResourcesForStage 并发创建单个阶段内的 M2/M4 资源。
-func (s *Service) createEngineResourcesForStage(ctx context.Context, inst ExperimentInstance, stageNo int32, envs []EnvComponent, sims []SimComponent) ([]SandboxRef, []SimSessionRef, error) {
+type pendingSimSession struct {
+	component SimComponent
+	stage     int32
+}
+
+func appendPendingSims(pending []pendingSimSession, stage int32, sims []SimComponent) []pendingSimSession {
+	for _, component := range sims {
+		pending = append(pending, pendingSimSession{component: component, stage: stage})
+	}
+	return pending
+}
+
+// bindEngineResources 要求调用方持有实例及其小组锁，且在同一事务写入返回的引用。
+func (s *Service) bindEngineResources(ctx context.Context, tx TxStore, inst ExperimentInstance, sandboxes []SandboxRef, pending []pendingSimSession) ([]SimSessionRef, error) {
+	var accounts []int64
+	if inst.GroupID > 0 && (len(sandboxes) > 0 || len(pending) > 0) {
+		members, err := tx.ListGroupMembers(ctx, inst.TenantID, inst.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		accounts = groupMemberAccountIDs(members)
+		if err := s.replaceResourceAuthorizations(ctx, inst, sandboxes, nil, accounts); err != nil {
+			return nil, err
+		}
+	}
+	refs := make([]SimSessionRef, 0, len(pending))
+	for _, item := range pending {
+		if s.sim == nil {
+			return nil, apperr.ErrExperimentSimUnavailable
+		}
+		component := item.component
+		info, err := s.sim.CreateBoundSession(ctx, contracts.SimCreateSessionRequest{TenantID: inst.TenantID, PackageCode: component.PackageCode, Version: component.Version, Seed: component.Seed, InitParams: component.Params, OwnerAccountID: inst.OwnerAccountID, AuthorizedAccountIDs: accounts, SourceRef: inst.SourceRef, ScopeRef: inst.ScopeRef})
+		if err != nil {
+			return nil, apperr.ErrExperimentSimUnavailable.WithCause(err)
+		}
+		ref := simRefFromContract(strings.TrimSpace(component.ID), info)
+		ref.Stage = item.stage
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+// createStageSandboxes 等待所有事务外的创建任务；失败时返回成功引用供补偿。
+func (s *Service) createStageSandboxes(ctx context.Context, inst ExperimentInstance, stageNo int32, envs []EnvComponent) ([]SandboxRef, error) {
+	if len(envs) == 0 {
+		return nil, nil
+	}
 	authorizedAccountIDs, err := s.instanceAuthorizedAccountIDs(ctx, inst)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var mu sync.Mutex
 	var group errgroup.Group
 	sandboxes := []SandboxRef{}
-	simRefs := []SimSessionRef{}
 	for _, env := range envs {
 		componentID := strings.TrimSpace(env.ID)
 		group.Go(func() error {
@@ -210,27 +259,8 @@ func (s *Service) createEngineResourcesForStage(ctx context.Context, inst Experi
 			return nil
 		})
 	}
-	for _, sim := range sims {
-		componentID := strings.TrimSpace(sim.ID)
-		group.Go(func() error {
-			if s.sim == nil {
-				return apperr.ErrExperimentSimUnavailable
-			}
-			info, err := s.sim.CreateSession(ctx, contracts.SimCreateSessionRequest{TenantID: inst.TenantID, PackageCode: sim.PackageCode, Version: sim.Version, Seed: sim.Seed, InitParams: sim.Params, OwnerAccountID: inst.OwnerAccountID, AuthorizedAccountIDs: authorizedAccountIDs, SourceRef: inst.SourceRef, ScopeRef: inst.ScopeRef})
-			if err != nil {
-				return apperr.ErrExperimentSimUnavailable.WithCause(err)
-			}
-			ref := simRefFromContract(componentID, info)
-			ref.Stage = stageNo
-			mu.Lock()
-			simRefs = append(simRefs, ref)
-			mu.Unlock()
-			return nil
-		})
-	}
-	// 等待全部创建结束后再读取结果，失败时也保留成功资源供补偿。
 	err = group.Wait()
-	return sandboxes, simRefs, err
+	return sandboxes, err
 }
 
 // instanceAuthorizedAccountIDs 在创建阶段资源前固定小组账号集合,避免各环境并发读取出不同授权快照。
@@ -258,13 +288,14 @@ func groupMemberAccountIDs(members []GroupMember) []int64 {
 	return out
 }
 
-// createInitialEngineResources 创建实例启动时应立即可用的资源。
-func (s *Service) createInitialEngineResources(ctx context.Context, exp Experiment, inst ExperimentInstance) ([]SandboxRef, []SimSessionRef, error) {
+// prepareInitialResources 创建启动所需沙箱，并收集同事务绑定的仿真组件。
+func (s *Service) prepareInitialResources(ctx context.Context, exp Experiment, inst ExperimentInstance) ([]SandboxRef, []pendingSimSession, error) {
 	if len(exp.Components.Stages) == 0 {
-		return s.createEngineResourcesForStage(ctx, inst, 0, exp.Components.Envs, exp.Components.Sims)
+		sandboxes, err := s.createStageSandboxes(ctx, inst, 0, exp.Components.Envs)
+		return sandboxes, appendPendingSims(nil, 0, exp.Components.Sims), err
 	}
 	sandboxes := []SandboxRef{}
-	sims := []SimSessionRef{}
+	var sims []pendingSimSession
 	for _, stage := range sortedStages(exp.Components.Stages) {
 		if stage.UnlockCondition != nil {
 			continue
@@ -273,9 +304,9 @@ func (s *Service) createInitialEngineResources(ctx context.Context, exp Experime
 		if err != nil {
 			return sandboxes, sims, err
 		}
-		stageSandboxes, stageSimRefs, err := s.createEngineResourcesForStage(ctx, inst, stage.Stage, envs, stageSims)
+		stageSandboxes, err := s.createStageSandboxes(ctx, inst, stage.Stage, envs)
 		sandboxes = append(sandboxes, stageSandboxes...)
-		sims = append(sims, stageSimRefs...)
+		sims = appendPendingSims(sims, stage.Stage, stageSims)
 		if err != nil {
 			// 调用者按本次作用域统一补偿，失败时须保留残余引用供重试。
 			return sandboxes, sims, err
@@ -497,8 +528,8 @@ func setParamValue(params map[string]any, path string, value any) {
 	}
 }
 
-// destroyCreatedStageResources 补偿释放阶段创建中已成功的资源。
-func (s *Service) destroyCreatedStageResources(ctx context.Context, inst ExperimentInstance, sandboxes []SandboxRef, sims []SimSessionRef) error {
+// destroyCreatedSandboxes 仅补偿本次事务外创建的沙箱，不影响同作用域已绑定资源。
+func (s *Service) destroyCreatedSandboxes(ctx context.Context, inst ExperimentInstance, sandboxes []SandboxRef) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(s.cfg.CleanupTimeoutSeconds)*time.Second)
 	defer cancel()
 	var failures []error
@@ -508,16 +539,6 @@ func (s *Service) destroyCreatedStageResources(ctx context.Context, inst Experim
 			break
 		}
 		if err := s.sandbox.DestroySandbox(ctx, contracts.SandboxControlRequest{TenantID: inst.TenantID, SandboxID: ref.SandboxID.Int64(), SourceRef: inst.SourceRef}); err != nil {
-			failures = append(failures, err)
-		}
-	}
-	for _, ref := range sims {
-		if s.sim == nil {
-			failures = append(failures, apperr.ErrExperimentSimUnavailable)
-			break
-		}
-		req := contracts.SimDestroySessionRequest{TenantID: inst.TenantID, SessionID: ref.SessionID.Int64(), SourceRef: inst.SourceRef}
-		if err := s.sim.DestroySession(ctx, req); err != nil {
 			failures = append(failures, err)
 		}
 	}

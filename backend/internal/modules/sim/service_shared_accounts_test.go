@@ -14,6 +14,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/auth"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
@@ -100,7 +101,10 @@ func TestConcurrentIsolatedSessionCreationHonorsTenantQuota(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		go func(i int) {
 			<-start
-			_, err := service.CreateSession(ctx, contracts.SimCreateSessionRequest{TenantID: 7, PackageCode: store.pkg.Code, Version: store.pkg.Version, OwnerAccountID: 11, SourceRef: "experiment:2026:instance:55", ScopeRef: fmt.Sprintf("experiment:2026:instance:55:run:%d", i+1)})
+			err := store.TenantTx(ctx, 7, func(ctx context.Context, _ TxStore) error {
+				_, err := service.CreateBoundSession(ctx, contracts.SimCreateSessionRequest{TenantID: 7, PackageCode: store.pkg.Code, Version: store.pkg.Version, OwnerAccountID: 11, SourceRef: "experiment:2026:instance:55", ScopeRef: fmt.Sprintf("experiment:2026:instance:55:run:%d", i+1)})
+				return err
+			})
 			results <- err
 		}(i)
 	}
@@ -122,6 +126,65 @@ func TestConcurrentIsolatedSessionCreationHonorsTenantQuota(t *testing.T) {
 	}
 }
 
+func TestBoundIsolatedSessionsShareQuotaAndRollback(t *testing.T) {
+	const source = "experiment:2026:instance:55"
+	ctx, err := auth.WithServiceIdentity(context.Background(), 7, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = logging.WithTrace(ctx, "sim-bound-quota-test")
+	ids, err := snowflake.NewNode(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditErr := errors.New("audit write failed")
+	for _, tc := range []struct {
+		name       string
+		limit      int
+		audit      audit.Writer
+		wantErr    error
+		wantRows   int
+		wantWrites int
+	}{
+		{name: "both commit", limit: 2, audit: simTestAudit{}, wantRows: 2, wantWrites: 2},
+		{name: "pending row counts against quota", limit: 1, audit: simTestAudit{}, wantErr: apperr.ErrSimBackendComputeUnavailable, wantWrites: 1},
+		{name: "audit failure rolls back earlier row", limit: 2, audit: &failSecondSimAudit{err: auditErr}, wantErr: auditErr, wantWrites: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := &simQuotaStore{pkg: Package{ID: 9, Code: "teacher_7__sample", Version: "1.0.0", Compute: ComputeIsolated, BackendAdapter: "runner", Status: PackageStatusPublished}}
+			service := &Service{store: fixture, ids: ids, identity: simIdentityStub{}, audit: tc.audit, backends: BackendRegistry{"runner": &simTestBackendAdapter{}}, maxIsolatedSessionsPerTenant: tc.limit}
+			req := contracts.SimCreateSessionRequest{TenantID: 7, PackageCode: fixture.pkg.Code, Version: fixture.pkg.Version, OwnerAccountID: 11, SourceRef: source, ScopeRef: source + ":run:1"}
+			err := fixture.TenantTx(ctx, req.TenantID, func(ctx context.Context, _ TxStore) error {
+				if _, err := service.CreateBoundSession(ctx, req); err != nil {
+					t.Fatalf("first session must succeed before the second attempt: %v", err)
+				}
+				info, err := service.CreateBoundSession(ctx, req)
+				if err != nil && info.SessionID != 0 {
+					t.Fatalf("failed registration returned a session: %+v", info)
+				}
+				return err
+			})
+			if !errors.Is(err, tc.wantErr) || fixture.sessions != tc.wantRows || fixture.sessionWrites != tc.wantWrites || fixture.lockCalls != 2 || !fixture.countedUnderLock {
+				t.Fatalf("binding result: error=%v committed=%d inserts=%d locks=%d count_locked=%v", err, fixture.sessions, fixture.sessionWrites, fixture.lockCalls, fixture.countedUnderLock)
+			}
+		})
+	}
+}
+
+type failSecondSimAudit struct {
+	audit.Writer
+	err   error
+	calls int
+}
+
+func (a *failSecondSimAudit) Write(context.Context, audit.Entry) error {
+	a.calls++
+	if a.calls == 2 {
+		return a.err
+	}
+	return nil
+}
+
 type simQuotaStore struct {
 	Store
 	TxStore
@@ -137,21 +200,41 @@ type simQuotaStore struct {
 
 type simQuotaTx struct {
 	TxStore
-	store  *simQuotaStore
-	locked bool
+	store    *simQuotaStore
+	locked   bool
+	tenantID int64
+	pending  int
 }
 
 func (s *simQuotaStore) PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
 	return fn(ctx, &simQuotaTx{store: s})
 }
 
-func (s *simQuotaStore) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
-	tx := &simQuotaTx{store: s}
+type simQuotaTxKey struct{}
+
+func (s *simQuotaStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	tx := &simQuotaTx{store: s, tenantID: tenantID}
 	defer func() {
 		if tx.locked {
 			s.mu.Unlock()
 		}
 	}()
+	err := fn(context.WithValue(ctx, simQuotaTxKey{}, tx), tx)
+	if err == nil {
+		if !tx.locked {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+		}
+		s.sessions += tx.pending
+	}
+	return err
+}
+
+func (s *simQuotaStore) JoinTenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	tx, ok := ctx.Value(simQuotaTxKey{}).(*simQuotaTx)
+	if !ok || tx.store != s || tx.tenantID != tenantID {
+		return errors.New("missing matching binding transaction")
+	}
 	return fn(ctx, tx)
 }
 
@@ -160,7 +243,9 @@ func (tx *simQuotaTx) GetPackageByCodeVersion(context.Context, string, string) (
 }
 
 func (tx *simQuotaTx) LockIsolatedSessionCreation(context.Context, int64) error {
-	tx.store.mu.Lock()
+	if !tx.locked {
+		tx.store.mu.Lock()
+	}
 	tx.locked = true
 	tx.store.lockCalls++
 	return nil
@@ -179,7 +264,7 @@ func (tx *simQuotaTx) CountActiveIsolatedSessions(context.Context, int64) (int64
 		return int64(count), nil
 	}
 	tx.store.countedUnderLock = tx.locked
-	return int64(tx.store.sessions), nil
+	return int64(tx.store.sessions + tx.pending), nil
 }
 
 func (tx *simQuotaTx) CreateSession(_ context.Context, session Session) (Session, error) {
@@ -187,7 +272,7 @@ func (tx *simQuotaTx) CreateSession(_ context.Context, session Session) (Session
 		tx.store.mu.Lock()
 		defer tx.store.mu.Unlock()
 	}
-	tx.store.sessions++
+	tx.pending++
 	tx.store.sessionWrites++
 	session.Status = SessionAvailable
 	return session, nil
@@ -471,19 +556,38 @@ func TestShareCreationRetriesOnlySkippedCodeCollisions(t *testing.T) {
 }
 
 func TestSessionCreationWritesAvailableOnce(t *testing.T) {
-	store := &simQuotaStore{pkg: Package{ID: 9, Code: "builtin__sample", Version: "1.0.0", Compute: ComputeBrowser, Status: PackageStatusPublished}}
+	fixture := &simQuotaStore{pkg: Package{ID: 9, Code: "builtin__sample", Version: "1.0.0", Compute: ComputeBrowser, Status: PackageStatusPublished}}
 	ids, err := snowflake.NewNode(1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := &Service{store: store, ids: ids, identity: simIdentityStub{}, audit: simTestAudit{}}
+	service := &Service{store: fixture, ids: ids, identity: simIdentityStub{}, audit: simTestAudit{}}
 	ctx, err := auth.WithServiceIdentity(context.Background(), 7, "experiment:2026:instance:55")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = service.CreateSession(ctx, contracts.SimCreateSessionRequest{TenantID: 7, PackageCode: store.pkg.Code, Version: store.pkg.Version, OwnerAccountID: 11, SourceRef: "experiment:2026:instance:55", ScopeRef: "experiment:2026:instance:55:run:1"})
-	if err != nil || store.sessions != 1 || store.sessionWrites != 1 {
-		t.Fatalf("creation must insert the available session once: error=%v inserts=%d writes=%d", err, store.sessions, store.sessionWrites)
+	req := contracts.SimCreateSessionRequest{TenantID: 7, PackageCode: fixture.pkg.Code, Version: fixture.pkg.Version, OwnerAccountID: 11, SourceRef: "experiment:2026:instance:55", ScopeRef: "experiment:2026:instance:55:run:1"}
+	realService := &Service{store: &store{database: &db.DB{}}, ids: ids, identity: simIdentityStub{}, audit: simTestAudit{}}
+	if _, err := realService.CreateBoundSession(ctx, req); err == nil {
+		t.Fatal("standalone session creation accepted")
+	}
+	rollback := errors.New("owner refused resource binding")
+	err = fixture.TenantTx(ctx, 7, func(ctx context.Context, _ TxStore) error {
+		info, err := service.CreateBoundSession(ctx, req)
+		if err != nil || info.SessionID <= 0 || fixture.sessions != 0 {
+			t.Fatalf("session was not pending in owner transaction: info=%+v error=%v committed=%d", info, err, fixture.sessions)
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) || fixture.sessions != 0 || fixture.sessionWrites != 1 {
+		t.Fatalf("owner rollback did not discard pending session: error=%v inserts=%d writes=%d", err, fixture.sessions, fixture.sessionWrites)
+	}
+	err = fixture.TenantTx(ctx, 7, func(ctx context.Context, _ TxStore) error {
+		_, err := service.CreateBoundSession(ctx, req)
+		return err
+	})
+	if err != nil || fixture.sessions != 1 || fixture.sessionWrites != 2 {
+		t.Fatalf("creation must insert the available session once per attempt: error=%v inserts=%d writes=%d", err, fixture.sessions, fixture.sessionWrites)
 	}
 }
 

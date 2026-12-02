@@ -267,8 +267,6 @@ paths:
     $ref: './paths/sim.yaml#/api/v1/sim/reviews/{id}/approve'
   /api/v1/sim/reviews/{id}/reject:
     $ref: './paths/sim.yaml#/api/v1/sim/reviews/{id}/reject'
-  /api/v1/sim/internal/sessions:
-    $ref: './paths/sim.yaml#/api/v1/sim/internal/sessions'
   /api/v1/sim/internal/sessions/recycle:
     $ref: './paths/sim.yaml#/api/v1/sim/internal/sessions/recycle'
   /api/v1/sim/internal/sessions/{id}:

@@ -173,45 +173,6 @@
               comment:
                 type: string
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
-/api/v1/sim/internal/sessions:
-  post:
-    tags: [sim]
-    summary: 创建仿真会话
-    operationId: simCreateSession
-    x-chaimir-audience: internal
-    x-chaimir-internal: true
-    security: [{ serviceAuth: [] }]
-    requestBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            type: object
-            additionalProperties: false
-            required:
-              - package_code
-              - version
-              - owner_account_id
-              - scope_ref
-            properties:
-              package_code:
-                type: string
-              version:
-                type: string
-              seed:
-                type: integer
-              init_params:
-                type: object
-                additionalProperties: true
-              owner_account_id:
-                $ref: "#/components/schemas/SnowflakeID"
-              authorized_account_ids:
-                type: array
-                items:
-                  $ref: "#/components/schemas/SnowflakeID"
-              scope_ref:
-                type: string
-    responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/sim/internal/sessions/recycle:
   post:
     tags: [sim]

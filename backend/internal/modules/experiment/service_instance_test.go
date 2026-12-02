@@ -128,7 +128,6 @@ func TestExperimentOutboxFailureRecordsRedactedReasonWithinColumn(t *testing.T) 
 type stageCreationProbe struct {
 	mu        sync.Mutex
 	sandboxes []contracts.SandboxCreateRequest
-	sims      []contracts.SimCreateSessionRequest
 	entered   chan string
 	release   chan struct{}
 	failAt    string
@@ -160,59 +159,31 @@ func (s stageCreationSandbox) CreateSandbox(ctx context.Context, req contracts.S
 	return contracts.SandboxInfo{SandboxID: id, SourceRef: req.SourceRef, RuntimeCode: "evm", Status: contracts.SandboxStatusCreating}, nil
 }
 
-type stageCreationSim struct {
-	contracts.SimService
-	probe *stageCreationProbe
-}
-
-func (s stageCreationSim) CreateSession(ctx context.Context, req contracts.SimCreateSessionRequest) (contracts.SimSessionInfo, error) {
-	s.probe.mu.Lock()
-	s.probe.sims = append(s.probe.sims, req)
-	s.probe.mu.Unlock()
-	s.probe.entered <- req.PackageCode
-	<-s.probe.release
-	if req.PackageCode == s.probe.failAt {
-		return contracts.SimSessionInfo{}, s.probe.failure
-	}
-	if err := ctx.Err(); err != nil {
-		return contracts.SimSessionInfo{}, err
-	}
-	id := int64(81)
-	if req.PackageCode == "sim-b" {
-		id++
-	}
-	return contracts.SimSessionInfo{SessionID: id, SourceRef: req.SourceRef, PackageCode: req.PackageCode, Version: req.Version}, nil
-}
-
 func TestStageCreationWaitsForAllResourcesAndRetainsPartialSuccess(t *testing.T) {
-	for _, scenario := range []string{"success", "env-a", "sim-a", "sandbox unavailable", "simulation unavailable"} {
+	for _, scenario := range []string{"success", "env-a", "sandbox unavailable"} {
 		t.Run(scenario, func(t *testing.T) {
 			store, svc, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
 			store.inst.GroupID = 3
 			store.members = []GroupMember{{StudentID: 7}, {StudentID: 8}}
 			probe := &stageCreationProbe{entered: make(chan string, 4), release: make(chan struct{}), failAt: scenario, failure: errors.New("engine creation failed")}
-			svc.sandbox, svc.sim = stageCreationSandbox{probe: probe}, stageCreationSim{probe: probe}
-			wantCalls := 4
+			svc.sandbox = stageCreationSandbox{probe: probe}
+			wantCalls := 2
 			switch scenario {
 			case "sandbox unavailable":
-				svc.sandbox, wantCalls = nil, 2
-			case "simulation unavailable":
-				svc.sim, wantCalls = nil, 2
+				svc.sandbox, wantCalls = nil, 0
 			}
 			envs := []EnvComponent{
 				{ID: "env-a", CompositionSnapshot: contracts.SandboxCompositionSnapshot{Spec: contracts.SandboxCompositionSpec{ID: "env-a"}}, InitCodeRef: "saved-code", InitScriptRef: "init-script"},
 				{ID: "env-b", CompositionSnapshot: contracts.SandboxCompositionSnapshot{Spec: contracts.SandboxCompositionSpec{ID: "env-b"}}, KeepAlive: true, KeepAliveMinutes: 10},
 			}
-			sims := []SimComponent{{ID: "sim-a", PackageCode: "sim-a", Version: "1", Seed: 4}, {ID: "sim-b", PackageCode: "sim-b", Version: "2", Seed: 5}}
 			type outcome struct {
 				sandboxes []SandboxRef
-				sims      []SimSessionRef
 				err       error
 			}
 			done := make(chan outcome, 1)
 			go func() {
-				sandboxes, simRefs, err := svc.createEngineResourcesForStage(ctx, store.inst, 2, envs, sims)
-				done <- outcome{sandboxes, simRefs, err}
+				sandboxes, err := svc.createStageSandboxes(ctx, store.inst, 2, envs)
+				done <- outcome{sandboxes, err}
 			}()
 			for range wantCalls {
 				select {
@@ -223,39 +194,32 @@ func TestStageCreationWaitsForAllResourcesAndRetainsPartialSuccess(t *testing.T)
 					t.Fatal("resource creation did not start concurrently")
 				}
 			}
-			select {
-			case got := <-done:
-				close(probe.release)
-				t.Fatalf("returned before resource creation finished: %+v", got)
-			default:
+			if wantCalls > 0 {
+				select {
+				case got := <-done:
+					close(probe.release)
+					t.Fatalf("returned before resource creation finished: %+v", got)
+				default:
+				}
 			}
 			close(probe.release)
 			got := <-done
 			wantErr := probe.failure
-			wantSandbox, wantSim := 2, 2
+			wantSandbox := 2
 			switch scenario {
 			case "success":
 				wantErr = nil
 			case "env-a":
 				wantSandbox--
-			case "sim-a":
-				wantSim--
 			case "sandbox unavailable":
 				wantErr, wantSandbox = apperr.ErrExperimentSandboxUnavailable, 0
-			case "simulation unavailable":
-				wantErr, wantSim = apperr.ErrExperimentSimUnavailable, 0
 			}
-			if !errors.Is(got.err, wantErr) || len(got.sandboxes) != wantSandbox || len(got.sims) != wantSim {
-				t.Fatalf("lost partial resources or original error: %+v, want sandboxes=%d sims=%d error=%v", got, wantSandbox, wantSim, wantErr)
+			if !errors.Is(got.err, wantErr) || len(got.sandboxes) != wantSandbox {
+				t.Fatalf("lost partial resources or original error: %+v, want sandboxes=%d error=%v", got, wantSandbox, wantErr)
 			}
 			for _, ref := range got.sandboxes {
 				if ref.Stage != 2 || ref.SandboxID == 0 || ref.ComponentID == scenario || ref.RuntimeCode != "evm" {
 					t.Fatalf("sandbox reference changed: %+v", ref)
-				}
-			}
-			for _, ref := range got.sims {
-				if ref.Stage != 2 || ref.SessionID == 0 || ref.ComponentID == scenario {
-					t.Fatalf("simulation reference changed: %+v", ref)
 				}
 			}
 			for _, req := range probe.sandboxes {
@@ -264,12 +228,6 @@ func TestStageCreationWaitsForAllResourcesAndRetainsPartialSuccess(t *testing.T)
 					(req.CompositionSnapshot.Spec.ID == "env-a" && (req.InitCodeRef != "saved-code" || req.InitScriptRef != "init-script")) ||
 					(req.CompositionSnapshot.Spec.ID == "env-b" && (!req.KeepAlive || req.KeepAliveMinutes != 10)) {
 					t.Fatalf("sandbox creation request changed: %+v", req)
-				}
-			}
-			for _, req := range probe.sims {
-				if req.TenantID != store.inst.TenantID || req.OwnerAccountID != store.inst.OwnerAccountID || req.SourceRef != store.inst.SourceRef ||
-					req.ScopeRef != store.inst.ScopeRef || !reflect.DeepEqual(req.AuthorizedAccountIDs, []int64{7, 8}) || req.Version == "" || req.Seed == 0 {
-					t.Fatalf("simulation creation request changed: %+v", req)
 				}
 			}
 		})
@@ -345,7 +303,7 @@ func TestStageRechecksBeforeBindingResources(t *testing.T) {
 				store.exp.Components.Sims = []SimComponent{{ID: "next-sim"}}
 				store.exp.Components.Stages[0].Components.Sims = []string{"next-sim"}
 				store.exp.Components.Stages[0].ParamBindings = []ParamBinding{{TargetComponent: "next-sim", TargetParam: "previous_score", SourceType: "checkpoint", SourceRef: "attempted", SourcePath: "score"}}
-				service.sim = &checkpointLifecycleSim{}
+				service.sim = &checkpointLifecycleSim{store: store}
 			}
 			wantErr := error(apperr.ErrExperimentInstanceStateInvalid)
 			engine.onCreate = func() {
@@ -377,8 +335,8 @@ func TestStageRechecksBeforeBindingResources(t *testing.T) {
 			if !errors.Is(err, wantErr) || engine.created != 1 || engine.destroyed != 1 || store.resourceWrites != 0 {
 				t.Fatalf("changed prerequisite attached stale resources: error=%v, engine=%+v, writes=%d", err, engine, store.resourceWrites)
 			}
-			if sim, ok := service.sim.(*checkpointLifecycleSim); ok && (sim.destroyed != 1 || sim.params["previous_score"] != float64(10)) {
-				t.Fatalf("stale bound simulation not compensated: %+v", sim)
+			if sim, ok := service.sim.(*checkpointLifecycleSim); ok && sim.created.TenantID != 0 {
+				t.Fatalf("simulation created before locked prerequisite check: %+v", sim)
 			}
 		})
 	}
@@ -965,8 +923,14 @@ func TestCreateRechecksBeforeBindingResources(t *testing.T) {
 				if store.resourceWrites != 1 || len(got.Sandboxes) != 1 || got.Sandboxes[0].SandboxID != 91 {
 					t.Fatalf("created resources missing: %+v", got)
 				}
-			} else if store.resourceWrites != 0 || engine.destroyed != 1 || !reflect.DeepEqual(store.inst, engine.after) {
-				t.Fatalf("creation replaced newer state or lost cleanup: state=%+v, resources=%d, destroyed=%d", store.inst, store.resourceWrites, engine.destroyed)
+			} else {
+				want, wantStatusWrites := engine.after, 0
+				if change == "resource write failed" {
+					want.Status, wantStatusWrites = InstanceStatusError, 1
+				}
+				if store.resourceWrites != 0 || store.statusWrites != wantStatusWrites || engine.destroyed != 1 || !reflect.DeepEqual(store.inst, want) {
+					t.Fatalf("creation replaced newer state or lost cleanup: state=%+v, resources=%d, destroyed=%d", store.inst, store.resourceWrites, engine.destroyed)
+				}
 			}
 		})
 	}
@@ -974,11 +938,11 @@ func TestCreateRechecksBeforeBindingResources(t *testing.T) {
 
 func TestResourceBindingCommitOutcome(t *testing.T) {
 	for _, entry := range []string{"create", "stage", "resume"} {
-		for _, outcome := range []string{"confirmed", "write failure", "uncertain write error", "rolled back", "unknown committed", "unknown not committed"} {
+		for _, outcome := range []string{"confirmed", "second simulation failed", "write failure", "uncertain write error", "rolled back", "unknown committed", "unknown not committed"} {
 			t.Run(entry+"/"+outcome, func(t *testing.T) {
 				store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
-				store.exp.Components.Sims = []SimComponent{{ID: "next-sim"}}
-				store.exp.Components.Stages[0].Components.Sims = []string{"next-sim"}
+				store.exp.Components.Sims = []SimComponent{{ID: "first-sim", PackageCode: "first", Version: "1.0.0", Seed: 7}, {ID: "second-sim", PackageCode: "second", Version: "2.0.0", Seed: 8}}
+				store.exp.Components.Stages[0].Components.Sims = []string{"first-sim", "second-sim"}
 				sim := &checkpointLifecycleSim{store: store}
 				service.sim = sim
 				root := errors.New("binding failed")
@@ -1010,21 +974,28 @@ func TestResourceBindingCommitOutcome(t *testing.T) {
 					t.Fatalf("binding error=%v, want=%v", err, store.failure)
 				}
 				wantDestroyed, wantRecycled, wantPublished := 0, 0, 0
-				if outcome == "write failure" || outcome == "uncertain write error" || outcome == "rolled back" {
+				wantStatusWrites := 0
+				if outcome == "second simulation failed" || outcome == "write failure" || outcome == "uncertain write error" || outcome == "rolled back" {
 					if entry == "resume" {
 						wantRecycled = 1
 					} else {
 						wantDestroyed = 1
 					}
+					if entry == "create" {
+						wantStatusWrites, wantPublished = 1, 1
+						if store.inst.Status != InstanceStatusError {
+							t.Fatalf("definite creation failure left instance in status %d", store.inst.Status)
+						}
+					}
 				}
 				if outcome == "confirmed" {
 					wantPublished = 1
 				}
-				if engine.destroyed+stage.destroyed != wantDestroyed || engine.recycles != wantRecycled || pub.published != wantPublished || store.statusWrites != 0 {
+				if engine.destroyed+stage.destroyed != wantDestroyed || engine.recycles != wantRecycled || pub.published != wantPublished || store.statusWrites != wantStatusWrites {
 					t.Fatalf("destroy=%d recycle=%d publish=%d status writes=%d", engine.destroyed+stage.destroyed, engine.recycles, pub.published, store.statusWrites)
 				}
-				if sim.destroyed != wantDestroyed || sim.recycles != wantRecycled {
-					t.Fatalf("simulation cleanup: destroy=%d recycle=%d, want=%d/%d", sim.destroyed, sim.recycles, wantDestroyed, wantRecycled)
+				if sim.destroyed != 0 || sim.recycles != 0 {
+					t.Fatalf("unbound simulation required compensation: %+v", sim)
 				}
 				candidate := int64(91)
 				if entry == "stage" {
@@ -1037,11 +1008,39 @@ func TestResourceBindingCommitOutcome(t *testing.T) {
 				if bound != (outcome == "confirmed" || outcome == "unknown committed") {
 					t.Fatalf("unexpected binding: %+v", store.inst)
 				}
-				if (len(store.inst.SimSessionRefs) != 0) != bound {
+				wantRows := 0
+				if bound {
+					wantRows = 2
+				}
+				if len(store.simRows) != wantRows || len(store.inst.SimSessionRefs) != wantRows || sim.attempts != 2 {
 					t.Fatalf("simulation binding differs from sandbox binding: %+v", store.inst)
+				}
+				wantStage := int32(0)
+				if entry == "stage" {
+					wantStage = 2
+				}
+				for i, row := range store.simRows {
+					ref, component := store.inst.SimSessionRefs[i], store.exp.Components.Sims[i]
+					if ref.Stage != wantStage || ref.ComponentID != component.ID || ref.SessionID.Int64() != int64(82+i) || row.Seed != component.Seed || row.Version != component.Version || row.PackageCode != component.PackageCode || row.SourceRef != store.inst.SourceRef || row.ScopeRef != store.inst.ScopeRef || row.OwnerAccountID != store.inst.OwnerAccountID {
+						t.Fatalf("simulation row or reference lost binding identity: %+v, %+v", row, ref)
+					}
 				}
 			})
 		}
+	}
+}
+
+func TestFirstBindingFailureRetainsSandboxWhenCleanupFails(t *testing.T) {
+	store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+	store.exp.Status, store.exp.CollabMode, store.exp.Components.Stages = ExperimentStatusPublished, CollabModeSolo, nil
+	store.exp.Components.Sims = []SimComponent{{ID: "first-sim"}, {ID: "second-sim"}}
+	store.failureAt, store.failure = "second simulation failed", errors.New("simulation write failed")
+	cleanupErr := errors.New("sandbox cleanup failed")
+	engine := &instanceControlSandbox{store: store, initial: true, onAction: func() {}, recycleErr: cleanupErr}
+	service.sandbox, service.sim = engine, &checkpointLifecycleSim{store: store}
+	_, err := service.CreateInstance(ctx, 9, CreateInstanceRequest{})
+	if !errors.Is(err, store.failure) || !errors.Is(err, cleanupErr) || engine.destroyed != 1 || store.inst.Status != InstanceStatusError || len(store.inst.SandboxRefs) != 1 || store.inst.SandboxRefs[0].SandboxID != 91 || len(store.inst.SimSessionRefs) != 0 || len(store.simRows) != 0 {
+		t.Fatalf("failed creation lost recoverable ownership: error=%v, inst=%+v, sim rows=%d", err, store.inst, len(store.simRows))
 	}
 }
 
@@ -1050,13 +1049,17 @@ func TestStageBindingCommitUncertaintyDoesNotProtectDuplicateResources(t *testin
 	engine := service.sandbox.(*checkpointLifecycleSandbox)
 	pub := &eventOutboxFailureProbe{}
 	service.bus = pub
+	store.exp.Components.Sims = []SimComponent{{ID: "next-sim"}}
+	store.exp.Components.Stages[0].Components.Sims = []string{"next-sim"}
+	sim := &checkpointLifecycleSim{store: store}
+	service.sim = sim
 	winner := SandboxRef{SandboxID: 79, Stage: 2}
 	engine.onCreate = func() {
 		store.inst.SandboxRefs = []SandboxRef{winner}
 		store.failureAt, store.failure = "duplicate commit unknown", errors.Join(db.ErrCommitOutcomeUnknown, context.DeadlineExceeded)
 	}
 	_, err := service.ActivateStage(ctx, 21, 2)
-	if !errors.Is(err, context.DeadlineExceeded) || engine.destroyed != 1 || store.resourceWrites != 0 || pub.published != 0 || !reflect.DeepEqual(store.inst.SandboxRefs, []SandboxRef{winner}) {
+	if !errors.Is(err, context.DeadlineExceeded) || engine.destroyed != 1 || store.resourceWrites != 0 || pub.published != 0 || sim.attempts != 0 || !reflect.DeepEqual(store.inst.SandboxRefs, []SandboxRef{winner}) {
 		t.Fatalf("duplicate candidate or winning binding changed: error=%v, destroyed=%d, writes=%d, publishes=%d, refs=%+v", err, engine.destroyed, store.resourceWrites, pub.published, store.inst.SandboxRefs)
 	}
 }
@@ -1356,18 +1359,23 @@ func TestFinishAttemptsBothEngineCleanups(t *testing.T) {
 	}
 }
 
-func TestStageCompensationAttemptsBothEngines(t *testing.T) {
+func TestScopeCompensationAttemptsBothEngines(t *testing.T) {
 	for _, failedEngine := range []string{"sandbox", "simulation", "both", "missing sandbox", "missing simulation"} {
 		t.Run(failedEngine, func(t *testing.T) {
 			store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
 			sandboxErr, simErr := errors.New("sandbox destroy failed"), errors.New("simulation destroy failed")
-			engine := &instanceControlSandbox{store: store, created: contracts.SandboxCreateRequest{SourceRef: store.inst.SourceRef}}
-			sim := &instanceDestroySim{sourceRef: store.inst.SourceRef}
+			engine := &instanceControlSandbox{store: store, created: contracts.SandboxCreateRequest{SourceRef: store.inst.SourceRef, ScopeRef: store.inst.ScopeRef}}
+			var sim stageCleanupSim
+			simCalls := 0
+			sim.recycle = func(context.Context, contracts.SimRecycleRequest) error {
+				simCalls++
+				if failedEngine == "simulation" || failedEngine == "both" {
+					return simErr
+				}
+				return nil
+			}
 			if failedEngine == "sandbox" || failedEngine == "both" {
 				engine.recycleErr = sandboxErr
-			}
-			if failedEngine == "simulation" || failedEngine == "both" {
-				sim.destroyErr = simErr
 			}
 			service.sandbox, service.sim = engine, sim
 			if failedEngine == "missing sandbox" {
@@ -1378,7 +1386,8 @@ func TestStageCompensationAttemptsBothEngines(t *testing.T) {
 				service.sim = nil
 				simErr = apperr.ErrExperimentSimUnavailable
 			}
-			err := service.destroyCreatedStageResources(ctx, store.inst, []SandboxRef{{SandboxID: 91}}, []SimSessionRef{{SessionID: 82}})
+			store.inst.SandboxRefs, store.inst.SimSessionRefs = []SandboxRef{{SandboxID: 91}}, []SimSessionRef{{SessionID: 82}}
+			err := service.recycleEngines(ctx, store.inst, "rollback")
 			wantSandbox, wantSim := 1, 1
 			if failedEngine == "missing sandbox" {
 				wantSandbox = 0
@@ -1386,8 +1395,8 @@ func TestStageCompensationAttemptsBothEngines(t *testing.T) {
 			if failedEngine == "missing simulation" {
 				wantSim = 0
 			}
-			if err == nil || engine.destroyed != wantSandbox || sim.destroyed != wantSim {
-				t.Fatalf("compensation stopped before both engines: error=%v, sandbox=%d, simulation=%d", err, engine.destroyed, sim.destroyed)
+			if err == nil || engine.recycles != wantSandbox || simCalls != wantSim {
+				t.Fatalf("compensation stopped before both engines: error=%v, sandbox=%d, simulation=%d", err, engine.recycles, simCalls)
 			}
 			if failedEngine == "sandbox" || failedEngine == "both" || failedEngine == "missing sandbox" {
 				if !errors.Is(err, sandboxErr) {
@@ -1510,9 +1519,13 @@ func TestExperimentCleanupSurvivesRequestCancellation(t *testing.T) {
 					store.inst.SimSessionRefs = []SimSessionRef{{SessionID: 82}}
 					err = svc.recycleEngines(ctx, store.inst, "rollback")
 				} else {
-					err = svc.destroyCreatedStageResources(ctx, store.inst, []SandboxRef{{SandboxID: 91}}, []SimSessionRef{{SessionID: 82}})
+					err = svc.destroyCreatedSandboxes(ctx, store.inst, []SandboxRef{{SandboxID: 91}})
 				}
-				if !errors.Is(err, tc.failure) || sandboxCalls != 1 || simCalls != 1 {
+				wantSim := 0
+				if scopeCleanup {
+					wantSim = 1
+				}
+				if !errors.Is(err, tc.failure) || sandboxCalls != 1 || simCalls != wantSim {
 					t.Fatalf("cleanup lost error or skipped an engine: error=%v sandbox=%d simulation=%d", err, sandboxCalls, simCalls)
 				}
 				select {
@@ -1540,27 +1553,12 @@ func (s *instanceRecoverySim) RecycleByScopeRef(_ context.Context, req contracts
 	return s.recycleErr
 }
 
-func (s *instanceRecoverySim) CreateSession(_ context.Context, req contracts.SimCreateSessionRequest) (contracts.SimSessionInfo, error) {
+func (s *instanceRecoverySim) CreateBoundSession(_ context.Context, req contracts.SimCreateSessionRequest) (contracts.SimSessionInfo, error) {
 	if s.recycles != 1 || s.recycleErr != nil || req.TenantID != s.old.TenantID || req.SourceRef != s.old.SourceRef || req.ScopeRef == s.old.ScopeRef {
 		return contracts.SimSessionInfo{}, errors.New("new simulation created before old session cleanup or in the wrong scope")
 	}
 	s.creates++
 	return contracts.SimSessionInfo{SessionID: 91, TenantID: req.TenantID, SourceRef: req.SourceRef}, nil
-}
-
-type instanceDestroySim struct {
-	contracts.SimService
-	sourceRef  string
-	destroyed  int
-	destroyErr error
-}
-
-func (s *instanceDestroySim) DestroySession(_ context.Context, req contracts.SimDestroySessionRequest) error {
-	if req.TenantID != 5 || req.SourceRef != s.sourceRef || req.SessionID != 82 {
-		return errors.New("simulation destroy used wrong scope")
-	}
-	s.destroyed++
-	return s.destroyErr
 }
 
 type instanceRecycleSandbox struct {
@@ -1695,6 +1693,7 @@ type checkpointLifecycleStore struct {
 	failureAt      string
 	failure        error
 	members        []GroupMember
+	simRows        []contracts.SimCreateSessionRequest
 }
 
 func newCheckpointLifecycle(t *testing.T, status int16) (*checkpointLifecycleStore, *Service, context.Context) {
@@ -1725,7 +1724,7 @@ func (s *checkpointLifecycleStore) TenantTx(ctx context.Context, tenantID int64,
 	}
 	s.inTx, s.locked = true, false
 	previous, results, eventCount := s.inst, append([]CheckpointResult(nil), s.results...), len(s.outbox)
-	writes := s.resourceWrites
+	writes, simCount := s.resourceWrites, len(s.simRows)
 	defer func() { s.inTx, s.locked = false, false }()
 	err := fn(ctx, s)
 	if err == nil && s.locked && s.failureAt == "duplicate commit unknown" {
@@ -1740,7 +1739,7 @@ func (s *checkpointLifecycleStore) TenantTx(ctx context.Context, tenantID int64,
 		}
 	}
 	if err != nil {
-		s.inst, s.results, s.outbox = previous, results, s.outbox[:eventCount]
+		s.inst, s.results, s.outbox, s.simRows = previous, results, s.outbox[:eventCount], s.simRows[:simCount]
 	}
 	return err
 }
@@ -1916,12 +1915,21 @@ type checkpointLifecycleSim struct {
 	destroyed, recycles int
 	store               *checkpointLifecycleStore
 	created             contracts.SimCreateSessionRequest
+	attempts            int
 }
 
-func (s *checkpointLifecycleSim) CreateSession(_ context.Context, req contracts.SimCreateSessionRequest) (contracts.SimSessionInfo, error) {
+func (s *checkpointLifecycleSim) CreateBoundSession(_ context.Context, req contracts.SimCreateSessionRequest) (contracts.SimSessionInfo, error) {
+	if s.store == nil || !s.store.inTx || !s.store.locked || req.TenantID != s.store.inst.TenantID {
+		return contracts.SimSessionInfo{}, errors.New("simulation creation outside locked binding transaction")
+	}
+	s.attempts++
+	if s.store.failureAt == "second simulation failed" && s.attempts == 2 {
+		return contracts.SimSessionInfo{}, s.store.failure
+	}
+	s.store.simRows = append(s.store.simRows, req)
 	s.params = req.InitParams
 	s.created = req
-	return contracts.SimSessionInfo{SessionID: 82, TenantID: req.TenantID, SourceRef: req.SourceRef}, nil
+	return contracts.SimSessionInfo{SessionID: int64(81 + len(s.store.simRows)), TenantID: req.TenantID, SourceRef: req.SourceRef, ScopeRef: req.ScopeRef}, nil
 }
 
 func (s *checkpointLifecycleSim) DestroySession(_ context.Context, req contracts.SimDestroySessionRequest) error {
