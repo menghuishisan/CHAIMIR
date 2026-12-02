@@ -3,6 +3,7 @@ package sim
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
@@ -130,7 +131,6 @@ func (s *Service) SubmitPackage(ctx context.Context, tenantID, accountID int64, 
 		AuthorType: AuthorTeacher, AuthorID: accountID, Status: PackageStatusReviewing,
 	}
 	var out SimPackageSubmissionResponse
-	var commitAttempted bool
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		if _, err := tx.GetPackageByCodeVersion(ctx, pkg.Code, pkg.Version); err == nil {
 			return apperr.ErrSimPackageVersionConflict
@@ -156,10 +156,9 @@ func (s *Service) SubmitPackage(ctx context.Context, tenantID, accountID int64, 
 		if err := s.writeAuditFromContext(ctx, tenantID, "sim.package.submit", "sim_package", created.ID, map[string]any{"code": created.Code, "version": created.Version}); err != nil {
 			return err
 		}
-		commitAttempted = true
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, time.Duration(s.upload.CleanupTimeoutSeconds)*time.Second, err, commitAttempted, func(ctx context.Context) error {
+		err = storage.CompensateUpload(ctx, time.Duration(s.upload.CleanupTimeoutSeconds)*time.Second, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 			return s.discardPackageBundle(ctx, tenantID, packageID, stored.ObjectRef)
 		})
 		return SimPackageSubmissionResponse{}, apperr.AsAppError(err)
@@ -198,7 +197,6 @@ func (s *Service) UpdatePackage(ctx context.Context, tenantID, accountID, packag
 	}
 	var out SimPackageSubmissionResponse
 	var oldBundle string
-	var commitAttempted bool
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		existing, err := tx.GetPackageForUpdate(ctx, packageID)
 		if err != nil {
@@ -227,10 +225,9 @@ func (s *Service) UpdatePackage(ctx context.Context, tenantID, accountID, packag
 		if err := s.writeAuditFromContext(ctx, tenantID, "sim.package.update", "sim_package", updated.ID, map[string]any{"code": updated.Code, "version": updated.Version}); err != nil {
 			return err
 		}
-		commitAttempted = true
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, time.Duration(s.upload.CleanupTimeoutSeconds)*time.Second, err, commitAttempted, func(ctx context.Context) error {
+		err = storage.CompensateUpload(ctx, time.Duration(s.upload.CleanupTimeoutSeconds)*time.Second, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 			return s.discardPackageBundle(ctx, tenantID, packageID, stored.ObjectRef)
 		})
 		return SimPackageSubmissionResponse{}, apperr.AsAppError(err)

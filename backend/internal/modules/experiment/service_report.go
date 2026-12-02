@@ -2,7 +2,6 @@ package experiment
 
 import (
 	"bytes"
-	"chaimir/internal/platform/tenant"
 	"context"
 	"errors"
 	"fmt"
@@ -12,9 +11,11 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
 	"chaimir/pkg/apperr"
@@ -93,7 +94,6 @@ func (s *Service) SubmitReport(ctx context.Context, instanceID int64, req Report
 	var previousContentRef string
 	var profiles map[int64]contracts.AccountInfo
 	shouldPublish := false
-	commitAttempted := false
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		inst, err := tx.GetInstanceForUpdate(ctx, id.TenantID, instanceID)
 		if err != nil {
@@ -136,10 +136,9 @@ func (s *Service) SubmitReport(ctx context.Context, instanceID int64, req Report
 		if err := s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumStudent, "experiment.report.submit", auditTargetReport, report.ID, map[string]any{"instance_id": instanceID}); err != nil {
 			return err
 		}
-		commitAttempted = true
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, commitAttempted, func(ctx context.Context) error { return s.storage.Delete(ctx, plan.Bucket, plan.Key) })
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error { return s.storage.Delete(ctx, plan.Bucket, plan.Key) })
 		return ReportDTO{}, err
 	}
 	if shouldPublish {
@@ -212,8 +211,6 @@ func reportFileKindValid(fileName, contentType string, content []byte) bool {
 
 // deletePreviousReportObject 只删除当前实例和学生受控前缀内的旧报告对象。
 func (s *Service) deletePreviousReportObject(ctx context.Context, tenantID, instanceID, studentID int64, raw string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cleanupTimeout)
-	defer cancel()
 	if err := validateReportObjectRef(s.storage.BucketReport(), tenantID, instanceID, studentID, raw); err != nil {
 		logging.ErrorContext(ctx, "旧实验报告引用不在受控路径,跳过清理", apperr.AsAppError(err))
 		return
@@ -223,7 +220,9 @@ func (s *Service) deletePreviousReportObject(ctx context.Context, tenantID, inst
 		logging.ErrorContext(ctx, "解析旧实验报告引用失败", err)
 		return
 	}
-	if err := s.storage.Delete(ctx, ref.Bucket, ref.Key); err != nil {
+	if err := storage.CompensateUpload(ctx, s.cleanupTimeout, nil, false, func(ctx context.Context) error {
+		return s.storage.Delete(ctx, ref.Bucket, ref.Key)
+	}); err != nil {
 		logging.ErrorContext(ctx, "清理已替换实验报告失败", err)
 	}
 }

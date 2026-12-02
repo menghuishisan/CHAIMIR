@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"slices"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
+	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
@@ -485,6 +487,140 @@ func TestActiveReportGradeDoesNotSettleInstance(t *testing.T) {
 	if err != nil || got.Status != ReportStatusGraded || got.ManualScore == nil || *got.ManualScore != 0 || store.scoreReads != 0 || len(store.outbox) != 0 {
 		t.Fatalf("active report grade incorrectly settled: report=%+v, error=%v", got, err)
 	}
+}
+
+func TestReportUploadCompensationFollowsRegistrationOutcome(t *testing.T) {
+	const prefix = "5/experiment/report/21/7/"
+	const previous, candidate = prefix + "previous.txt", prefix + "candidate.txt"
+	writeErr := errors.New("could not write report")
+	cleanupErr := errors.New("could not discard candidate")
+	for _, tc := range []struct {
+		name                                     string
+		writeErr, commitErr, cleanupErr, wantErr error
+		cancelBeforeCommit, committed            bool
+		wantDeleted                              string
+	}{
+		{name: "confirmed", committed: true, wantDeleted: previous},
+		{name: "write failed", writeErr: writeErr, wantErr: writeErr, wantDeleted: candidate},
+		{name: "canceled before commit", cancelBeforeCommit: true, wantErr: context.Canceled, wantDeleted: candidate},
+		{name: "explicit rollback", commitErr: pgx.ErrTxCommitRollback, wantErr: pgx.ErrTxCommitRollback, wantDeleted: candidate},
+		{name: "rollback and failed cleanup", commitErr: pgx.ErrTxCommitRollback, wantErr: pgx.ErrTxCommitRollback, cleanupErr: cleanupErr, wantDeleted: candidate},
+		{name: "unknown committed", committed: true, commitErr: db.ErrCommitOutcomeUnknown, wantErr: db.ErrCommitOutcomeUnknown},
+		{name: "unknown not committed", commitErr: db.ErrCommitOutcomeUnknown, wantErr: db.ErrCommitOutcomeUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, service, ctx := newReportGradeLifecycle(t, contracts.JudgeTaskStatusDone)
+			base.inst.Status = InstanceStatusRunning
+			base.report.ContentRef = "s3://report/" + previous
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			store := &reportUploadStore{reportGradeStore: base, writeErr: tc.writeErr, commitErr: tc.commitErr, committed: tc.committed}
+			if tc.cancelBeforeCommit {
+				store.beforeCommit = cancel
+			}
+			objects := &reportUploadObjects{t: t, key: candidate, deleteErr: tc.cleanupErr}
+			service.store, service.files, service.storage = store, objects, objects
+			service.cleanupTimeout = time.Second
+			_, err := service.SubmitReport(ctx, base.inst.ID, ReportUploadRequest{FileName: "new.txt", Content: []byte("report")})
+			if !errors.Is(err, tc.wantErr) || (tc.cleanupErr != nil && !errors.Is(err, tc.cleanupErr)) {
+				t.Fatalf("upload error = %v, want %v and %v", err, tc.wantErr, tc.cleanupErr)
+			}
+			var deleted []string
+			if tc.wantDeleted != "" {
+				deleted = []string{tc.wantDeleted}
+			}
+			if !objects.uploaded || !slices.Equal(objects.deleted, deleted) {
+				t.Fatalf("uploaded = %v, deleted = %v, want %v", objects.uploaded, objects.deleted, deleted)
+			}
+			wantRef := "s3://report/" + previous
+			if tc.committed {
+				wantRef = "s3://report/" + candidate
+			}
+			if store.report.ContentRef != wantRef {
+				t.Fatalf("registered reference = %s, want %s", store.report.ContentRef, wantRef)
+			}
+		})
+	}
+}
+
+type reportUploadStore struct {
+	*reportGradeStore
+	writeErr, commitErr error
+	beforeCommit        func()
+	committed           bool
+}
+
+func (s *reportUploadStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	before := s.report
+	err := s.checkpointLifecycleStore.TenantTx(ctx, tenantID, func(ctx context.Context, _ TxStore) error {
+		if err := fn(ctx, s); err != nil {
+			return err
+		}
+		if !s.locked {
+			return nil
+		}
+		if s.beforeCommit != nil {
+			s.beforeCommit()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return s.commitErr
+	})
+	if err != nil && !s.committed {
+		s.report = before
+	}
+	return err
+}
+
+func (s *reportUploadStore) GetReportByInstanceStudent(context.Context, int64, int64, int64) (ExperimentReport, error) {
+	return s.report, nil
+}
+
+func (s *reportUploadStore) UpsertReport(_ context.Context, report ExperimentReport) (ExperimentReport, error) {
+	if !s.inTx || !s.locked {
+		s.t.Fatal("report registered outside instance lock")
+	}
+	if s.writeErr != nil {
+		return ExperimentReport{}, s.writeErr
+	}
+	report.Status = ReportStatusSubmitted
+	s.report = report
+	return report, nil
+}
+
+type reportUploadObjects struct {
+	fileService
+	objectStorage
+	t         *testing.T
+	key       string
+	deleteErr error
+	uploaded  bool
+	deleted   []string
+}
+
+func (*reportUploadObjects) BucketReport() string { return "report" }
+
+func (s *reportUploadObjects) PlanUpload(_ context.Context, req storage.PlanUploadRequest) (storage.UploadPlan, error) {
+	return storage.UploadPlan{Bucket: s.BucketReport(), Key: s.key, ObjectRef: "s3://report/" + s.key, Size: int64(len(req.Content)), ContentType: req.ContentType}, nil
+}
+
+func (s *reportUploadObjects) Put(_ context.Context, bucket, key string, _ io.Reader, _ int64, _ string) error {
+	if bucket != s.BucketReport() || key != s.key || s.uploaded {
+		s.t.Fatalf("unexpected upload: %s/%s", bucket, key)
+	}
+	s.uploaded = true
+	return nil
+}
+
+func (s *reportUploadObjects) Delete(ctx context.Context, bucket, key string) error {
+	identity, ok := tenant.FromContext(ctx)
+	_, timed := ctx.Deadline()
+	if bucket != s.BucketReport() || ctx.Err() != nil || !timed || !ok || identity.TenantID != 5 || identity.AccountID != 7 {
+		s.t.Fatalf("invalid cleanup authority: bucket=%s identity=%+v error=%v deadline=%v", bucket, identity, ctx.Err(), timed)
+	}
+	s.deleted = append(s.deleted, key)
+	return s.deleteErr
 }
 
 type reportGradeStore struct {

@@ -21,10 +21,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/upload"
@@ -71,7 +73,6 @@ func (s *Service) UploadTenantLogo(ctx context.Context, req TenantLogoUploadRequ
 
 	var out TenantDTO
 	var previousLogoRef string
-	commitAttempted := false
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.GetTenantForUpdate(ctx, id.TenantID)
 		if err != nil {
@@ -98,10 +99,9 @@ func (s *Service) UploadTenantLogo(ctx context.Context, req TenantLogoUploadRequ
 		if err := s.auditTenantOperation(ctx, id, "tenant.logo.upload", "identity.tenant", id.TenantID, map[string]any{"file_name": plan.FileName, "size": plan.Size}); err != nil {
 			return err
 		}
-		commitAttempted = true
 		return nil
 	}); err != nil {
-		return TenantDTO{}, apperr.ErrInternal.WithCause(storage.CompensateUpload(ctx, time.Duration(s.uploadCfg.CleanupTimeoutSeconds)*time.Second, err, commitAttempted, func(ctx context.Context) error {
+		return TenantDTO{}, apperr.ErrInternal.WithCause(storage.CompensateUpload(ctx, time.Duration(s.uploadCfg.CleanupTimeoutSeconds)*time.Second, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 			return s.objects.Delete(ctx, plan.Bucket, plan.Key)
 		}))
 	}

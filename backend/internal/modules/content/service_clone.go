@@ -2,6 +2,7 @@ package content
 
 import (
 	"context"
+	"errors"
 	"path"
 	"strings"
 
@@ -72,7 +73,6 @@ func (s *Service) CloneItem(ctx context.Context, actor auditActorSnapshot, itemI
 		return ItemSnapshotDTO{}, apperr.ErrContentBodyInvalid.WithCause(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error { return s.cleanupAttachments(ctx, copied) }))
 	}
 	var out ItemSnapshotDTO
-	commitAttempted := false
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		created, err := tx.CreateItem(ctx, source)
 		if err != nil {
@@ -85,10 +85,9 @@ func (s *Service) CloneItem(ctx context.Context, actor auditActorSnapshot, itemI
 		if err := s.writeAudit(ctx, id.TenantID, actor.accountID, actor.role, "content.clone", contentAuditTargetItem, created.ID, map[string]any{"source_id": ids.Format(itemID), "source_tenant_id": ids.Format(sourceTenantID), "source_code": sourceCode, "source_version": sourceVersion, "code": created.Code}); err != nil {
 			return err
 		}
-		commitAttempted = true
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, commitAttempted, func(ctx context.Context) error { return s.cleanupAttachments(ctx, copied) })
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error { return s.cleanupAttachments(ctx, copied) })
 		return ItemSnapshotDTO{}, apperr.AsAppError(err)
 	}
 	return out, nil

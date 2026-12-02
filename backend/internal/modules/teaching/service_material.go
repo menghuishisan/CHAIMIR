@@ -2,7 +2,6 @@ package teaching
 
 import (
 	"bytes"
-	"chaimir/internal/platform/tenant"
 	"context"
 	"errors"
 	"fmt"
@@ -12,9 +11,11 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
 	"chaimir/pkg/apperr"
@@ -84,7 +85,6 @@ func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req 
 
 	var out LessonDTO
 	var previousObjectRef string
-	commitAttempted := false
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		latest, err := tx.GetLessonForUpdate(ctx, id.TenantID, lessonID)
 		if err != nil {
@@ -120,10 +120,9 @@ func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req 
 		if err := s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "teaching.lesson.material.upload", auditTargetLesson, lessonID, map[string]any{"file_name": plan.FileName, "content_type": contentType}); err != nil {
 			return err
 		}
-		commitAttempted = true
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, commitAttempted, func(ctx context.Context) error {
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 			return s.discardMaterialObjects(ctx, storage.ObjectRef{Bucket: plan.Bucket, Key: plan.Key})
 		})
 		return LessonDTO{}, mapCourseError(err)

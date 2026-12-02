@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
@@ -139,7 +140,6 @@ func (s *Service) CreateCourse(ctx context.Context, req CourseRequest) (CourseDT
 	}
 	course := Course{ID: courseID, TenantID: id.TenantID, TeacherID: id.AccountID, Name: req.Name, Description: req.Description, Type: req.Type, Difficulty: req.Difficulty, CoverRef: coverRef, Semester: req.Semester, Credits: req.Credits, Schedule: req.Schedule, StartAt: startAt, EndAt: endAt, InviteCode: inviteCode, Status: CourseStatusDraft, Visibility: CourseVisibilityPrivate}
 	var out CourseDTO
-	commitAttempted := false
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		course, err = tx.CreateCourse(ctx, course)
 		if err != nil {
@@ -152,10 +152,9 @@ func (s *Service) CreateCourse(ctx context.Context, req CourseRequest) (CourseDT
 		if err := s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "teaching.course.create", auditTargetCourse, course.ID, map[string]any{"name": course.Name}); err != nil {
 			return err
 		}
-		commitAttempted = true
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, commitAttempted, func(ctx context.Context) error {
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 			return s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, courseID, coverRef)
 		})
 		return CourseDTO{}, mapCourseError(err)
@@ -199,7 +198,6 @@ func (s *Service) UpdateCourse(ctx context.Context, courseID int64, req CourseRe
 	}
 	var course Course
 	var out CourseDTO
-	commitAttempted := false
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.GetCourseForUpdate(ctx, id.TenantID, courseID)
 		if err != nil {
@@ -223,11 +221,10 @@ func (s *Service) UpdateCourse(ctx context.Context, courseID int64, req CourseRe
 		if err := s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "teaching.course.update", auditTargetCourse, courseID, map[string]any{"name": course.Name}); err != nil {
 			return err
 		}
-		commitAttempted = true
 		return nil
 	}); err != nil {
 		if coverRef != existing.CoverRef {
-			err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, commitAttempted, func(ctx context.Context) error {
+			err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 				return s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, courseID, coverRef)
 			})
 		}

@@ -4,8 +4,10 @@ package grade
 import (
 	"bytes"
 	"context"
+	"errors"
 	"time"
 
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
@@ -66,7 +68,6 @@ func (s *Service) GenerateTranscript(ctx context.Context, req TranscriptRequest)
 	}
 	req.StudentID = summary.StudentID
 	var out TranscriptDTO
-	commitAttempted := false
 	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
 		out, err = tx.CreateTranscriptRecord(ctx, s.ids.Generate(), id.TenantID, req, plan.ObjectRef)
@@ -76,11 +77,10 @@ func (s *Service) GenerateTranscript(ctx context.Context, req TranscriptRequest)
 		if err := s.writeAudit(ctx, id.TenantID, id.AccountID, actorRole, "grade.transcript.generate", auditTargetTranscript, out.ID.Int64(), map[string]any{"student_id": summary.StudentID.String(), "scope": req.Scope, "semester_id": req.SemesterID.String()}); err != nil {
 			return err
 		}
-		commitAttempted = true
 		return nil
 	})
 	if err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, commitAttempted, func(ctx context.Context) error { return s.storage.Delete(ctx, plan.Bucket, plan.Key) })
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error { return s.storage.Delete(ctx, plan.Bucket, plan.Key) })
 		return TranscriptDTO{}, mapGradeTranscriptErr(err)
 	}
 	return out, nil
