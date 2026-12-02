@@ -2228,6 +2228,48 @@ func (q *Queries) RenewSandboxResourceLease(ctx context.Context, arg RenewSandbo
 	return result.RowsAffected(), nil
 }
 
+const revokeSandboxSharedAccount = `-- name: RevokeSandboxSharedAccount :many
+WITH locked AS MATERIALIZED (
+    SELECT candidate.id FROM sandbox AS candidate
+    WHERE candidate.tenant_id = $2
+      AND candidate.source_ref = ANY($3::varchar[])
+      AND $1::bigint = ANY(candidate.shared_account_ids)
+    ORDER BY candidate.id
+    FOR UPDATE OF candidate
+)
+UPDATE sandbox AS target
+SET shared_account_ids = array_remove(target.shared_account_ids, $1::bigint), updated_at = now()
+FROM locked
+WHERE target.tenant_id = $2 AND target.id = locked.id
+RETURNING target.id
+`
+
+type RevokeSandboxSharedAccountParams struct {
+	AccountID  int64    `json:"account_id"`
+	TenantID   int64    `json:"tenant_id"`
+	SourceRefs []string `json:"source_refs"`
+}
+
+func (q *Queries) RevokeSandboxSharedAccount(ctx context.Context, arg RevokeSandboxSharedAccountParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, revokeSandboxSharedAccount, arg.AccountID, arg.TenantID, arg.SourceRefs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const startCompositionPrepull = `-- name: StartCompositionPrepull :one
 INSERT INTO sandbox_composition_prepull (
     id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,

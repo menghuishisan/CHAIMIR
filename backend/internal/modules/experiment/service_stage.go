@@ -138,11 +138,8 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 	return s.instanceWithCurrentJudgements(ctx, inst, exp, checkpoints)
 }
 
-// syncResourceAuthorizations 要求调用方已持有小组锁，在同一事务按当前成员同步资源授权。
-func (s *Service) syncResourceAuthorizations(ctx context.Context, tx TxStore, inst ExperimentInstance, restrictOnly bool) error {
-	if inst.GroupID <= 0 {
-		return nil
-	}
+// syncActiveResourceAuthorizations 在小组锁内向当前实例同步成员授权。
+func (s *Service) syncActiveResourceAuthorizations(ctx context.Context, tx TxStore, inst ExperimentInstance) error {
 	members, err := tx.ListGroupMembers(ctx, inst.TenantID, inst.GroupID)
 	if err != nil {
 		return err
@@ -154,7 +151,7 @@ func (s *Service) syncResourceAuthorizations(ctx context.Context, tx TxStore, in
 		if s.sandbox == nil {
 			return apperr.ErrExperimentSandboxUnavailable
 		}
-		if err := s.sandbox.UpdateSandboxAuthorizedAccounts(ctx, contracts.SandboxAuthorizedAccountsRequest{TenantID: inst.TenantID, SandboxID: ref.SandboxID.Int64(), SourceRef: inst.SourceRef, AuthorizedAccountIDs: accountIDs, RestrictOnly: restrictOnly}); err != nil {
+		if err := s.sandbox.UpdateSandboxAuthorizedAccounts(ctx, contracts.SandboxAuthorizedAccountsRequest{TenantID: inst.TenantID, SandboxID: ref.SandboxID.Int64(), SourceRef: inst.SourceRef, AuthorizedAccountIDs: accountIDs}); err != nil {
 			return apperr.ErrExperimentSandboxUnavailable.WithCause(err)
 		}
 	}
@@ -164,7 +161,7 @@ func (s *Service) syncResourceAuthorizations(ctx context.Context, tx TxStore, in
 		if s.sim == nil {
 			return apperr.ErrExperimentSimUnavailable
 		}
-		if err := s.sim.UpdateSessionAuthorizedAccounts(ctx, contracts.SimAuthorizedAccountsRequest{TenantID: inst.TenantID, SessionID: ref.SessionID.Int64(), SourceRef: inst.SourceRef, AuthorizedAccountIDs: accountIDs, RestrictOnly: restrictOnly}); err != nil {
+		if err := s.sim.UpdateSessionAuthorizedAccounts(ctx, contracts.SimAuthorizedAccountsRequest{TenantID: inst.TenantID, SessionID: ref.SessionID.Int64(), SourceRef: inst.SourceRef, AuthorizedAccountIDs: accountIDs}); err != nil {
 			return apperr.ErrExperimentSimUnavailable.WithCause(err)
 		}
 	}

@@ -58,6 +58,7 @@ type TxStore interface {
 	LockIsolatedSessionCreation(ctx context.Context, tenantID int64) error
 	ArchiveSession(ctx context.Context, tenantID, sessionID int64) (Session, error)
 	UpdateSessionAuthorizedAccounts(ctx context.Context, tenantID, sessionID int64, sourceRef string, accountIDs []int64) (Session, error)
+	RevokeSessionSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) ([]int64, error)
 	ArchiveSessionsByScopeRef(ctx context.Context, tenantID int64, scopeRef, sourceRef string) ([]Session, error)
 	GetLastAction(ctx context.Context, tenantID, sessionID int64) (Action, error)
 	LockSessionActions(ctx context.Context, tenantID, sessionID int64) error
@@ -519,6 +520,10 @@ func (s *txStore) UpdateSessionAuthorizedAccounts(ctx context.Context, tenantID,
 		return Session{}, err
 	}
 	return sessionFromRow(row)
+}
+
+func (s *txStore) RevokeSessionSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) ([]int64, error) {
+	return s.q.RevokeSimSharedAccount(ctx, sqlcgen.RevokeSimSharedAccountParams{TenantID: tenantID, AccountID: accountID, SourceRefs: sourceRefs})
 }
 
 // ArchiveSessionsByScopeRef 按生命周期作用域归档会话,同时校验稳定来源归属。

@@ -1566,6 +1566,36 @@ func (q *Queries) ListExperiments(ctx context.Context, arg ListExperimentsParams
 	return items, nil
 }
 
+const listGroupInstanceSources = `-- name: ListGroupInstanceSources :many
+SELECT source_ref FROM experiment_instance
+WHERE tenant_id = $1 AND group_id = $2
+`
+
+type ListGroupInstanceSourcesParams struct {
+	TenantID int64       `json:"tenant_id"`
+	GroupID  pgtype.Int8 `json:"group_id"`
+}
+
+func (q *Queries) ListGroupInstanceSources(ctx context.Context, arg ListGroupInstanceSourcesParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listGroupInstanceSources, arg.TenantID, arg.GroupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var source_ref string
+		if err := rows.Scan(&source_ref); err != nil {
+			return nil, err
+		}
+		items = append(items, source_ref)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listGroupMembers = `-- name: ListGroupMembers :many
 SELECT id, tenant_id, group_id, student_id, role, created_at
 FROM group_member

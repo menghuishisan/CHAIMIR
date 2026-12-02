@@ -526,6 +526,21 @@ WITH updated AS (
 SELECT s.*
 FROM sandbox s JOIN updated u ON u.id = s.id;
 
+-- name: RevokeSandboxSharedAccount :many
+WITH locked AS MATERIALIZED (
+    SELECT candidate.id FROM sandbox AS candidate
+    WHERE candidate.tenant_id = sqlc.arg(tenant_id)
+      AND candidate.source_ref = ANY(sqlc.arg(source_refs)::varchar[])
+      AND sqlc.arg(account_id)::bigint = ANY(candidate.shared_account_ids)
+    ORDER BY candidate.id
+    FOR UPDATE OF candidate
+)
+UPDATE sandbox AS target
+SET shared_account_ids = array_remove(target.shared_account_ids, sqlc.arg(account_id)::bigint), updated_at = now()
+FROM locked
+WHERE target.tenant_id = sqlc.arg(tenant_id) AND target.id = locked.id
+RETURNING target.id;
+
 -- name: UpdateSandboxSnapshot :one
 WITH current_lease AS MATERIALIZED (
     SELECT owned.id, owned.resource_lease_until

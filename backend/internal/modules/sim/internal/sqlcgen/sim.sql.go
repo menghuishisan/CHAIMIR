@@ -1579,6 +1579,48 @@ func (q *Queries) RenewSimPreviewLease(ctx context.Context, arg RenewSimPreviewL
 	return result.RowsAffected(), nil
 }
 
+const revokeSimSharedAccount = `-- name: RevokeSimSharedAccount :many
+WITH locked AS MATERIALIZED (
+    SELECT candidate.id FROM sim_session AS candidate
+    WHERE candidate.tenant_id = $2
+      AND candidate.source_ref = ANY($3::varchar[])
+      AND $1::bigint = ANY(candidate.shared_account_ids)
+    ORDER BY candidate.id
+    FOR UPDATE OF candidate
+)
+UPDATE sim_session AS target
+SET shared_account_ids = array_remove(target.shared_account_ids, $1::bigint), updated_at = now()
+FROM locked
+WHERE target.tenant_id = $2 AND target.id = locked.id
+RETURNING target.id
+`
+
+type RevokeSimSharedAccountParams struct {
+	AccountID  int64    `json:"account_id"`
+	TenantID   int64    `json:"tenant_id"`
+	SourceRefs []string `json:"source_refs"`
+}
+
+func (q *Queries) RevokeSimSharedAccount(ctx context.Context, arg RevokeSimSharedAccountParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, revokeSimSharedAccount, arg.AccountID, arg.TenantID, arg.SourceRefs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const updateSimPackageDraft = `-- name: UpdateSimPackageDraft :one
 UPDATE sim_package
 SET name = $2,

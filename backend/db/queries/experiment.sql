@@ -175,6 +175,10 @@ ORDER BY started_at DESC, id DESC
 LIMIT 1
 FOR UPDATE;
 
+-- name: ListGroupInstanceSources :many
+SELECT source_ref FROM experiment_instance
+WHERE tenant_id = $1 AND group_id = $2;
+
 -- name: GetEntryInstance :one
 SELECT id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
 FROM experiment_instance

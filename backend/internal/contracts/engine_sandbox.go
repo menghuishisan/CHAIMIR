@@ -356,7 +356,6 @@ type SandboxAuthorizedAccountsRequest struct {
 	SandboxID            int64   `json:"sandbox_id"`
 	SourceRef            string  `json:"source_ref"`
 	AuthorizedAccountIDs []int64 `json:"authorized_account_ids"`
-	RestrictOnly         bool    `json:"restrict_only"` // 与现有授权取交集，不补授权。
 }
 
 // SandboxChainDeployRequest 是统一链部署能力的内部请求。
@@ -453,6 +452,8 @@ type SandboxService interface {
 	ChainQueryForPrincipal(ctx context.Context, access SandboxPrincipalRequest, runtimeInstance, target string) (map[string]any, error)
 	// UpdateSandboxAuthorizedAccounts 与同租户调用方事务原子替换共享账号，提交后再关闭撤权连接。
 	UpdateSandboxAuthorizedAccounts(ctx context.Context, req SandboxAuthorizedAccountsRequest) error
+	// RevokeSandboxSharedAccount 仅撤销给定来源所有代次中该账号的共享授权。
+	RevokeSandboxSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) error
 	// GetSandboxWorkspaceArchive 查询已保存工作区的服务端对象引用,供实例重建时恢复。
 	GetSandboxWorkspaceArchive(ctx context.Context, tenantID, sandboxID int64) (string, error)
 	// FindSavedSandboxWorkspaceArchiveBySourceRef 查询稳定来源最近已保存的公开归档，包括已回收记录。

@@ -59,13 +59,12 @@ type SimDestroySessionRequest struct {
 }
 
 // SimAuthorizedAccountsRequest 原子替换仿真会话的共享账号集合。
-// 会话所有权由 SourceRef 绑定,成员变更时由 M7 先收回再授予,避免旧成员继续使用已存在的流。
+// 会话所有权由 SourceRef 绑定，只允许替换可用会话的授权。
 type SimAuthorizedAccountsRequest struct {
 	TenantID             int64   `json:"tenant_id"`
 	SessionID            int64   `json:"session_id"`
 	SourceRef            string  `json:"source_ref"`
 	AuthorizedAccountIDs []int64 `json:"authorized_account_ids,omitempty"`
-	RestrictOnly         bool    `json:"restrict_only"` // 与现有授权取交集，不补授权。
 }
 
 // SimRecycleRequest 是按生命周期作用域回收仿真会话的内部请求。
@@ -88,6 +87,8 @@ type SimService interface {
 	DestroySession(ctx context.Context, req SimDestroySessionRequest) error
 	// UpdateSessionAuthorizedAccounts 与同租户调用方事务原子替换共享账号，提交后再广播撤权。
 	UpdateSessionAuthorizedAccounts(ctx context.Context, req SimAuthorizedAccountsRequest) error
+	// RevokeSessionSharedAccount 仅撤销给定来源所有代次中该账号的共享授权。
+	RevokeSessionSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) error
 	// RecycleByScopeRef 按生命周期作用域归档仿真会话并释放后端计算资源。
 	RecycleByScopeRef(ctx context.Context, req SimRecycleRequest) error
 }

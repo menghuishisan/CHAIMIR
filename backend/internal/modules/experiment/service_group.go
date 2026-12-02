@@ -98,7 +98,7 @@ func (s *Service) UpsertGroupMember(ctx context.Context, groupID int64, req Upse
 			return err
 		}
 		if instanceErr == nil {
-			if err := s.syncResourceAuthorizations(ctx, tx, activeInstance, false); err != nil {
+			if err := s.syncActiveResourceAuthorizations(ctx, tx, activeInstance); err != nil {
 				return err
 			}
 		}
@@ -153,7 +153,6 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 		if err != nil && !db.IsNoRows(err) {
 			return err
 		}
-		revokeResources := false
 		if err == nil {
 			switch currentInstance.Status {
 			case InstanceStatusCreating, InstanceStatusRunning, InstanceStatusPaused, InstanceStatusReleased, InstanceStatusError, InstanceStatusRecycling:
@@ -161,8 +160,6 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 					return apperr.ErrExperimentGroupOwnerLocked
 				}
 			}
-			// Archived simulation replays remain readable, so terminal status does not remove shared access.
-			revokeResources = currentInstance.OwnerAccountID != studentID
 		}
 		if err := tx.DeleteGroupMember(ctx, id.TenantID, groupID, studentID); err != nil {
 			return err
@@ -171,10 +168,8 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 		if err != nil {
 			return err
 		}
-		if revokeResources {
-			if err := s.syncResourceAuthorizations(ctx, tx, currentInstance, true); err != nil {
-				return err
-			}
+		if err := s.revokeGroupResourceAccess(ctx, tx, id.TenantID, groupID, studentID); err != nil {
+			return err
 		}
 		profiles, err = s.groupMemberProfiles(ctx, id.TenantID, []ExperimentGroup{group})
 		if err != nil {
@@ -185,6 +180,27 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 		return GroupDTO{}, err
 	}
 	return groupDTOFromModel(group, profiles), nil
+}
+
+// revokeGroupResourceAccess runs under the group lock shared with resource registration.
+func (s *Service) revokeGroupResourceAccess(ctx context.Context, tx TxStore, tenantID, groupID, accountID int64) error {
+	sources, err := tx.ListGroupInstanceSources(ctx, tenantID, groupID)
+	if err != nil || len(sources) == 0 {
+		return err
+	}
+	if s.sandbox == nil {
+		return apperr.ErrExperimentSandboxUnavailable
+	}
+	if err := s.sandbox.RevokeSandboxSharedAccount(ctx, tenantID, accountID, sources); err != nil {
+		return apperr.ErrExperimentSandboxUnavailable.WithCause(err)
+	}
+	if s.sim == nil {
+		return apperr.ErrExperimentSimUnavailable
+	}
+	if err := s.sim.RevokeSessionSharedAccount(ctx, tenantID, accountID, sources); err != nil {
+		return apperr.ErrExperimentSimUnavailable.WithCause(err)
+	}
+	return nil
 }
 
 // ListGroups 按实验列出全部协作小组,供教师编组视角使用。

@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
+	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/ids"
@@ -406,9 +406,6 @@ func (s *Service) UpdateSandboxAuthorizedAccounts(ctx context.Context, req contr
 		if err != nil {
 			return err
 		}
-		if req.RestrictOnly {
-			accountIDs = slices.DeleteFunc(accountIDs, func(id int64) bool { return !slices.Contains(sb.SharedAccountIDs, id) })
-		}
 		if err := s.validateSandboxSharedAccounts(ctx, req.TenantID, accountIDs); err != nil {
 			return err
 		}
@@ -424,20 +421,52 @@ func (s *Service) UpdateSandboxAuthorizedAccounts(ctx context.Context, req contr
 		_, err = tx.UpdateSandboxAuthorizedAccounts(ctx, req.TenantID, req.SandboxID, accountIDs)
 		return err
 	}, func(ctx context.Context) error {
-		var closeErrs []error
-		if err := publishSandboxSessionsRevoked(ctx, s.bus, req.TenantID, req.SandboxID, revoked); err != nil {
-			closeErrs = append(closeErrs, fmt.Errorf("广播沙箱成员连接撤权失败: %w", err))
+		return s.notifySandboxRevocation(ctx, req.TenantID, req.SandboxID, revoked)
+	})
+}
+
+func (s *Service) RevokeSandboxSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) error {
+	if tenantID <= 0 || accountID <= 0 {
+		return apperr.ErrSandboxContractRequestInvalid
+	}
+	for _, source := range sourceRefs {
+		if source != strings.TrimSpace(source) || !auth.ValidSourceRef(source) {
+			return apperr.ErrSandboxContractRequestInvalid
 		}
-		for _, accountID := range revoked {
-			if err := s.closeSandboxSessions(req.TenantID, accountID, req.SandboxID); err != nil {
-				closeErrs = append(closeErrs, fmt.Errorf("关闭已撤销沙箱成员连接失败: tenant_id=%d sandbox_id=%d account_id=%d: %w", req.TenantID, req.SandboxID, accountID, err))
+		if !auth.ServiceSourceRefAuthorized(ctx, source) {
+			return apperr.ErrServiceUnauthorized
+		}
+	}
+	var changed []int64
+	return s.store.AuthorizationTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		var err error
+		changed, err = tx.RevokeSandboxSharedAccount(ctx, tenantID, accountID, sourceRefs)
+		return err
+	}, func(ctx context.Context) error {
+		var failures []error
+		for _, sandboxID := range changed {
+			if err := s.notifySandboxRevocation(ctx, tenantID, sandboxID, []int64{accountID}); err != nil {
+				failures = append(failures, err)
 			}
 		}
-		if err := errors.Join(closeErrs...); err != nil {
-			return apperr.ErrSandboxToolProxyUnavailable.WithCause(err)
-		}
-		return nil
+		return errors.Join(failures...)
 	})
+}
+
+func (s *Service) notifySandboxRevocation(ctx context.Context, tenantID, sandboxID int64, revoked []int64) error {
+	var failures []error
+	if err := publishSandboxSessionsRevoked(ctx, s.bus, tenantID, sandboxID, revoked); err != nil {
+		failures = append(failures, fmt.Errorf("广播沙箱成员连接撤权失败: %w", err))
+	}
+	for _, accountID := range revoked {
+		if err := s.closeSandboxSessions(tenantID, accountID, sandboxID); err != nil {
+			failures = append(failures, fmt.Errorf("关闭已撤销沙箱成员连接失败: tenant_id=%d sandbox_id=%d account_id=%d: %w", tenantID, sandboxID, accountID, err))
+		}
+	}
+	if err := errors.Join(failures...); err != nil {
+		return apperr.ErrSandboxToolProxyUnavailable.WithCause(err)
+	}
+	return nil
 }
 
 func isSingletonSandboxSource(sourceRef, scopeRef string, profile contracts.SandboxAccessProfile) bool {

@@ -536,6 +536,50 @@ type terminalFanoutBus struct {
 	err     error
 }
 
+type sandboxRevocationStore struct {
+	Store
+	TxStore
+	changed []int64
+	commit  func(context.Context) error
+}
+
+func (s *sandboxRevocationStore) AuthorizationTx(ctx context.Context, _ int64, write func(context.Context, TxStore) error, notify func(context.Context) error) error {
+	if err := write(ctx, s); err != nil {
+		return err
+	}
+	s.commit = notify
+	return nil
+}
+
+func (s *sandboxRevocationStore) RevokeSandboxSharedAccount(_ context.Context, tenantID, accountID int64, sources []string) ([]int64, error) {
+	if tenantID != 5 || accountID != 6 || !slices.Equal(sources, []string{"experiment:2026:instance:2", "experiment:2026:instance:3"}) {
+		return nil, apperr.ErrSandboxContractRequestInvalid
+	}
+	return s.changed, nil
+}
+
+func TestSandboxHistoricalRevocationNotifiesOnlyAfterCommit(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		store := &sandboxRevocationStore{changed: []int64{4, 7}}
+		bus := &terminalFanoutBus{}
+		svc := &Service{store: store, bus: bus}
+		ctx := context.Background()
+		if err := svc.RevokeSandboxSharedAccount(ctx, 5, 6, []string{"experiment:2026:instance:2", "experiment:2026:instance:3"}); err != nil || store.commit == nil || bus.event != nil {
+			t.Fatalf("revocation did not defer notification: err=%v event=%#v", err, bus.event)
+		}
+		if commit {
+			bus.err = apperr.ErrEventBusMissing
+			if err := store.commit(ctx); !errors.Is(err, bus.err) {
+				t.Fatalf("lost notification error: %v", err)
+			}
+			event, ok := bus.event.(contracts.SandboxSessionsRevokedEvent)
+			if !ok || event.TenantID != 5 || !slices.Equal(event.Sessions, []contracts.SandboxSessionRef{{SandboxID: 7, AccountID: 6}}) {
+				t.Fatalf("first notification failure skipped later sandbox: %#v", bus.event)
+			}
+		}
+	}
+}
+
 func (b *terminalFanoutBus) Publish(context.Context, string, any) error { return nil }
 func (b *terminalFanoutBus) Subscribe(string, string, eventbus.Handler) error {
 	return nil

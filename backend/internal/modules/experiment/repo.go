@@ -52,6 +52,7 @@ type TxStore interface {
 	DeleteGroupMember(context.Context, int64, int64, int64) error
 	LockInstanceCreation(context.Context, int64) error
 	GetActiveGroupInstance(context.Context, int64, int64, int64) (ExperimentInstance, error)
+	ListGroupInstanceSources(context.Context, int64, int64) ([]string, error)
 	GetEntryInstance(context.Context, int64, int64, int64, int64) (ExperimentInstance, error)
 	CreateInstance(context.Context, ExperimentInstance) (ExperimentInstance, error)
 	GetInstance(context.Context, int64, int64) (ExperimentInstance, error)
@@ -383,6 +384,10 @@ func (tx *txStore) GetActiveGroupInstance(ctx context.Context, tenantID, experim
 		return ExperimentInstance{}, err
 	}
 	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
+}
+
+func (tx *txStore) ListGroupInstanceSources(ctx context.Context, tenantID, groupID int64) ([]string, error) {
+	return tx.q.ListGroupInstanceSources(ctx, sqlcgen.ListGroupInstanceSourcesParams{TenantID: tenantID, GroupID: pgtypex.Int8(groupID)})
 }
 
 func (tx *txStore) GetEntryInstance(ctx context.Context, tenantID, experimentID, ownerID, groupID int64) (ExperimentInstance, error) {

@@ -3,8 +3,8 @@ package sim
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -173,15 +173,12 @@ func (s *Service) UpdateSessionAuthorizedAccounts(ctx context.Context, req contr
 		if session.SourceRef != req.SourceRef {
 			return apperr.ErrServiceUnauthorized
 		}
-		if session.Status != SessionAvailable && !(req.RestrictOnly && session.Status == SessionArchived) {
+		if session.Status != SessionAvailable {
 			return apperr.ErrSimSessionStateInvalid
 		}
 		accountIDs, err := normalizeSessionSharedAccountIDs(session.OwnerAccountID, req.AuthorizedAccountIDs)
 		if err != nil {
 			return err
-		}
-		if req.RestrictOnly {
-			accountIDs = slices.DeleteFunc(accountIDs, func(id int64) bool { return !slices.Contains(session.SharedAccountIDs, id) })
 		}
 		if err := s.validateSessionSharedAccounts(ctx, req.TenantID, accountIDs); err != nil {
 			return err
@@ -193,6 +190,37 @@ func (s *Service) UpdateSessionAuthorizedAccounts(ctx context.Context, req contr
 		return nil
 	}, func(ctx context.Context) error {
 		return s.publishSessionChanged(ctx, req.TenantID, req.SessionID)
+	})
+}
+
+func (s *Service) RevokeSessionSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) error {
+	if tenantID <= 0 || accountID <= 0 {
+		return apperr.ErrSimSessionInvalid
+	}
+	for _, source := range sourceRefs {
+		if source != strings.TrimSpace(source) || !auth.ValidSourceRef(source) {
+			return apperr.ErrSimSessionInvalid
+		}
+		if !auth.ServiceSourceRefAuthorized(ctx, source) {
+			return apperr.ErrServiceUnauthorized
+		}
+	}
+	var changed []int64
+	return s.store.AuthorizationTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		var err error
+		changed, err = tx.RevokeSessionSharedAccount(ctx, tenantID, accountID, sourceRefs)
+		if err != nil {
+			return apperr.ErrSimSessionStateInvalid.WithCause(err)
+		}
+		return nil
+	}, func(ctx context.Context) error {
+		var failures []error
+		for _, sessionID := range changed {
+			if err := s.publishSessionChanged(ctx, tenantID, sessionID); err != nil {
+				failures = append(failures, err)
+			}
+		}
+		return errors.Join(failures...)
 	})
 }
 

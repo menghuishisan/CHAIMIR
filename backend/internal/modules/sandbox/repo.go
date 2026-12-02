@@ -96,6 +96,7 @@ type TxStore interface {
 	MarkSandboxActive(ctx context.Context, tenantID, sandboxID int64) (Sandbox, error)
 	UpdateSandboxCode(ctx context.Context, tenantID, sandboxID int64, key, hash string) (Sandbox, error)
 	UpdateSandboxAuthorizedAccounts(ctx context.Context, tenantID, sandboxID int64, accountIDs []int64) (Sandbox, error)
+	RevokeSandboxSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) ([]int64, error)
 	UpdateSandboxSnapshot(ctx context.Context, tenantID, sandboxID int64, leaseToken, ref string, domains []string, createdAt, expireAt time.Time) (Sandbox, error)
 	CreateSandboxEvent(ctx context.Context, id, tenantID, sandboxID int64, typ string, detail []byte) error
 	CreateSandboxRecycleOutbox(context.Context, int64, Sandbox, string, string, time.Time) (SandboxRecycleOutbox, error)
@@ -944,6 +945,10 @@ func (s *txStore) UpdateSandboxAuthorizedAccounts(ctx context.Context, tenantID,
 		return Sandbox{}, apperr.ErrSandboxStatePersistFailed.WithCause(err)
 	}
 	return sandboxFromRow(row)
+}
+
+func (s *txStore) RevokeSandboxSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) ([]int64, error) {
+	return s.q.RevokeSandboxSharedAccount(ctx, sqlcgen.RevokeSandboxSharedAccountParams{TenantID: tenantID, AccountID: accountID, SourceRefs: sourceRefs})
 }
 
 // UpdateSandboxSnapshot 更新沙箱快照引用和真实覆盖卷域。

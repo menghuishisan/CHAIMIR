@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
 	platformk8s "chaimir/internal/platform/k8s"
@@ -937,16 +939,22 @@ func TestArchivedSessionAuthorizationCanOnlyShrink(t *testing.T) {
 	const source = "experiment:2026:instance:21"
 	store := &archivedAuthorizationProbe{session: Session{
 		ID: 91, TenantID: 7, OwnerAccountID: 11, SourceRef: source,
-		SharedAccountIDs: []int64{12}, Status: SessionArchived,
+		SharedAccountIDs: []int64{12, 14}, Status: SessionArchived,
 	}}
 	service := &Service{store: store, bus: store}
 	req := contracts.SimAuthorizedAccountsRequest{TenantID: 7, SessionID: 91, SourceRef: source, AuthorizedAccountIDs: []int64{13}}
 	if err := service.UpdateSessionAuthorizedAccounts(context.Background(), req); !errors.Is(err, apperr.ErrSimSessionStateInvalid) || store.published != 0 || !sessionAccountAuthorized(store.session, 12) {
 		t.Fatalf("archived grant was not rejected: err=%v session=%+v hints=%d", err, store.session, store.published)
 	}
-	req.RestrictOnly = true
-	if err := service.UpdateSessionAuthorizedAccounts(context.Background(), req); err != nil || len(store.session.SharedAccountIDs) != 0 || !sessionAccountAuthorized(store.session, 11) || store.published != 1 {
+	sources := []string{source, "experiment:2026:instance:20"}
+	if err := service.RevokeSessionSharedAccount(auth.WithServiceSourceRef(context.Background(), source), 7, 12, sources); !errors.Is(err, apperr.ErrServiceUnauthorized) || store.published != 0 || !sessionAccountAuthorized(store.session, 12) {
+		t.Fatalf("a signed single source escaped its scope: %v / %+v", err, store.session)
+	}
+	if err := service.RevokeSessionSharedAccount(context.Background(), 7, 12, sources); err != nil || !slices.Equal(store.session.SharedAccountIDs, []int64{14}) || !sessionAccountAuthorized(store.session, 11) || store.published != 1 {
 		t.Fatalf("archived revoke did not preserve owner and remove only existing shares: err=%v session=%+v hints=%d", err, store.session, store.published)
+	}
+	if err := service.RevokeSessionSharedAccount(context.Background(), 7, 12, sources); err != nil || store.published != 1 {
+		t.Fatalf("repeat revocation notified an unchanged session: %v / %d", err, store.published)
 	}
 }
 
@@ -977,12 +985,13 @@ func (s *archivedAuthorizationProbe) GetSession(context.Context, int64, int64) (
 	return s.session, nil
 }
 
-func (s *archivedAuthorizationProbe) UpdateSessionAuthorizedAccounts(_ context.Context, tenantID, sessionID int64, source string, accounts []int64) (Session, error) {
-	if !s.locked || s.session.TenantID != tenantID || s.session.ID != sessionID || s.session.SourceRef != source {
-		return Session{}, errors.New("authorization write escaped session ownership or lock")
+func (s *archivedAuthorizationProbe) RevokeSessionSharedAccount(_ context.Context, tenantID, accountID int64, sources []string) ([]int64, error) {
+	if tenantID != s.session.TenantID || !slices.Contains(sources, s.session.SourceRef) || !slices.Contains(s.session.SharedAccountIDs, accountID) {
+		return nil, nil
 	}
-	s.session.SharedAccountIDs = accounts
-	return s.session, nil
+	s.locked = true
+	s.session.SharedAccountIDs = slices.DeleteFunc(s.session.SharedAccountIDs, func(id int64) bool { return id == accountID })
+	return []int64{s.session.ID}, nil
 }
 
 func (s *archivedAuthorizationProbe) PublishFanout(_ context.Context, subject string, payload any) error {

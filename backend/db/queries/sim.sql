@@ -324,6 +324,21 @@ FROM locked
 WHERE target.tenant_id = $1 AND target.id = locked.session_id
 RETURNING target.id, target.tenant_id, target.package_id, target.source_ref, target.scope_ref, target.owner_account_id, target.shared_account_ids, target.seed, target.init_params, target.compute, target.status, target.created_at, target.updated_at;
 
+-- name: RevokeSimSharedAccount :many
+WITH locked AS MATERIALIZED (
+    SELECT candidate.id FROM sim_session AS candidate
+    WHERE candidate.tenant_id = sqlc.arg(tenant_id)
+      AND candidate.source_ref = ANY(sqlc.arg(source_refs)::varchar[])
+      AND sqlc.arg(account_id)::bigint = ANY(candidate.shared_account_ids)
+    ORDER BY candidate.id
+    FOR UPDATE OF candidate
+)
+UPDATE sim_session AS target
+SET shared_account_ids = array_remove(target.shared_account_ids, sqlc.arg(account_id)::bigint), updated_at = now()
+FROM locked
+WHERE target.tenant_id = sqlc.arg(tenant_id) AND target.id = locked.id
+RETURNING target.id;
+
 -- name: GetLastSimAction :one
 SELECT id, tenant_id, session_id, seq, at_tick, event_type, payload, created_at
 FROM sim_action_log
