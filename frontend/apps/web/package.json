@@ -17,14 +17,14 @@
     "@chaimir/ui": "workspace:*",
     "bowser": "2.14.1",
     "lucide-react": "^0.460.0",
-    "react": "19.2.7",
-    "react-dom": "19.2.7",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "react-router": "8.3.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.0",
-    "@types/react": "19.2.18",
-    "@types/react-dom": "19.2.4",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "^5.1.4",
     "tailwindcss": "^4.1.0",
     "tsx": "^4.23.15",

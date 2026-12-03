@@ -1,9 +1,9 @@
-import React, { lazy, Suspense } from 'react'
-import ReactDOM from 'react-dom/client'
+import { lazy, StrictMode, Suspense } from 'react'
+import { createRoot } from 'react-dom/client'
 import { LoaderCircle } from 'lucide-react'
 import { loadRuntimeConfiguration } from './app/bootstrap'
 import { AppStatusScreen } from './components/AppStatusScreen'
-import { RenderErrorBoundary } from './components/RouteErrorBoundary'
+import { RenderErrorBoundary } from './components/RouteErrorBoundary/render'
 
 import './styles/app.css'
 
@@ -13,12 +13,12 @@ const App = lazy(async () => {
   return import('./app/App')
 })
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
     <RenderErrorBoundary routeKey={window.location.pathname}>
       <Suspense fallback={<AppStatusScreen icon={LoaderCircle} spinning title="正在打开" />}>
         <App />
       </Suspense>
     </RenderErrorBoundary>
-  </React.StrictMode>,
+  </StrictMode>,
 )
