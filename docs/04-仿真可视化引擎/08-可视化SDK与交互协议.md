@@ -2,7 +2,7 @@
 
 > 本文是仿真包作者的开发契约 SSOT:仿真包怎么写、SDK 怎么用、交互怎么声明。
 > 面向第三方/教师扩展开发者。
-> 最后更新:2026-11-27
+> 最后更新:2026-12-03
 
 ---
 
@@ -16,7 +16,7 @@
 经 k8s exec stdin 推入受限计算 Pod,容器内校验 sha256 后按 `meta.entry` 装配。
 对作者而言执行位置是透明的 —— 下述协议与内置包完全一致,不为"跑在哪"写第二套实现。
 
-运行契约由 SDK 的[公开类型](../../frontend/packages/sim-sdk/src/types.ts)定义，入口导出 `SimPackage`、`SimMeta`、`SimState`、`SimEvent`、`ReducerContext`、`InteractionDef`、`TeachingFrame` 等类型。本文件维护语义、安全与教学约束，不复制完整类型定义。
+跨宿主的运行数据结构由[运行 JSON Schema](../../backend/internal/modules/sim/runtime_protocol.schema.json)定义。SDK 的[公开类型入口](../../frontend/packages/sim-sdk/src/types.ts)导出由 schema 生成的 `SimMeta`、`SimState`、`TeachingFrame` 等类型，以及 `SimPackage`、`SimEvent`、`ReducerContext`、`InteractionDef` 等 SDK 执行类型。本文件维护语义、安全与教学约束，不复制完整类型定义。
 
 一个包包含：
 
@@ -215,11 +215,11 @@ SDK 运行类型使用 `InteractionDef`：`id/kind/label/description/emits` 定�
 
 ### 4.2 TeachingFrame 映射(作者声明,非绘制)
 
-`TeachingFrame` 包含 `summary`、`phase`、`focus`、`layout`、1–3 个 `patterns` 和可选 `annotations`。阶段通过 `what/why` 解释发生了什么及意义，`focus` 指明主次和淡化对象；布局引用画面内的模式 ID。模式使用 `PatternBinding` 的判别联合，各模式有自己的完整数据结构，不以 `unknown` 或空对象替代。类型与结构上限由[公开协议](../../frontend/packages/sim-sdk/src/types.ts)及其生成 schema 定义。
+`TeachingFrame` 包含 `summary`、`phase`、`focus`、`layout`、1–3 个 `patterns` 和可选 `annotations`。阶段通过 `what/why` 解释发生了什么及意义，`focus` 指明主次和淡化对象；布局引用画面内的模式 ID。模式使用 `PatternBinding` 的判别联合，各模式有自己的完整数据结构，不以 `unknown` 或空对象替代。
 
 作者只实现 `render(state)` 中的状态到教学语义映射,**绝不接触坐标/canvas/DOM**。`layout.primary` 必须指向 `patterns` 中存在的模式 ID;右侧证据、时间线、指标等也只能引用同一帧内的模式 ID。
 
-运行数据结构以 `sim-sdk/src/types.ts` 为准。`node scripts/codegen/sim-runtime-protocol.mjs` 从类型生成 JSON Schema 和无运行依赖的校验器；`--check` 只检查产物漂移。后端复用已有 jsonschema，SDK 使用 Ajv 预编译产物；浏览器在隔离流入口校验描述和完整快照。两端都必须拒绝缺少阶段释义、图形正文、必填数组或无效枚举的数据，不补空值掩盖错误。模式数量、结构和固定上限由同一 schema 约束，布局引用及按包声明的节点、连线、矩阵和序列容量另做语义校验；失败不进入渲染或保存为审核样例。
+修改运行数据结构时编辑 JSON Schema，再运行 `node scripts/codegen/sim-runtime-protocol.mjs` 生成 SDK 类型与无运行依赖的 Ajv 校验器；`--check` 校验两份产物是否同步。Go 直接内嵌 schema；浏览器在隔离流入口校验描述和完整快照。两端都必须拒绝缺少阶段释义、图形正文、必填数组或无效枚举的数据，不补空值掩盖错误。模式数量、结构和固定上限由同一 schema 约束，布局引用及按包声明的节点、连线、矩阵和序列容量另做语义校验；失败不进入渲染或保存为审核样例。
 
 ### 4.3 元素生命周期与焦点
 

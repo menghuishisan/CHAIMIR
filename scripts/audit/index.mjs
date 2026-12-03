@@ -11,7 +11,7 @@
 //   request-contracts     已映射 HTTP 请求字段、媒体类型与 WebSocket 票据位置
 //   pagination-contract   OpenAPI 分页常量生成物是否漂移
 //   sim-catalog-drift     后端内置仿真包清单产物 ↔ 前端 sim-sdk 源码是否一致
-//   sim-runtime-protocol  SDK 类型 ↔ JSON Schema 与预编译校验器是否一致
+//   sim-runtime-protocol  JSON Schema 与生成的 SDK 类型、预编译校验器是否一致
 //   check-frontend-standards 前端实现是否符合设计令牌、组件和无障碍规范
 //   frontend-boundaries   公共/工具/CAS origin、overlay 和安全响应头是否统一
 import { execFileSync } from "node:child_process";
@@ -34,7 +34,8 @@ const CHECKS = [
   { name: "request-contracts", title: "HTTP 请求边界与 WebSocket 票据契约" },
   { name: "pagination-contract", title: "OpenAPI 分页常量生成物一致性", command: "go", cwd: join(ROOT, "backend"), args: ["run", "../scripts/codegen/pagination-contract.go", "--check"] },
   { name: "sim-catalog-drift", title: "内置仿真包清单 ↔ sim-sdk 源码一致性" },
-  { name: "sim-runtime-protocol", title: "仿真运行契约与生成校验器一致性", script: join(ROOT, "scripts/codegen/sim-runtime-protocol.mjs"), args: ["--check"] },
+  { name: "sim-runtime-protocol", title: "仿真运行契约与生成类型、校验器一致性", script: join(ROOT, "scripts/codegen/sim-runtime-protocol.mjs"), args: ["--check"] },
+  { name: "sim-runtime-protocol.test", title: "仿真结构契约生成与漂移回归", script: join(ROOT, "scripts/codegen/sim-runtime-protocol.test.mjs") },
   { name: "check-frontend-standards", title: "前端设计规范门禁" },
   {
     name: "frontend-boundaries",
