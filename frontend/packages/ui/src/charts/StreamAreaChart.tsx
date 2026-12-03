@@ -13,9 +13,8 @@
  */
 import { useState } from "react";
 import { Pause, Play } from "lucide-react";
-import { Area, AreaChart, CartesianGrid, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Area, AreaChart, CartesianGrid, ReferenceLine, Tooltip, XAxis, YAxis } from "recharts";
 import { Button } from "../components/Button";
-import { useReducedMotion } from "../hooks/useReducedMotion";
 import { cn } from "../lib/cn";
 import { useChartColors, type ChartContext } from "./palette";
 
@@ -55,7 +54,6 @@ export function StreamAreaChart({
   className,
 }: StreamAreaChartProps) {
   const colors = useChartColors(context);
-  const reducedMotion = useReducedMotion();
   const styles = STYLES[context];
 
   // 暂停:冻结的是**视图**,不是数据源。按下时把当前序列存成快照,恢复时丢掉快照回到实时。
@@ -97,66 +95,67 @@ export function StreamAreaChart({
         </p>
       )}
 
-      <ResponsiveContainer width="100%" height={height}>
-        <AreaChart data={view} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
-          <defs>
-            {/* 面积用同色渐变收到透明:面积表达「量」,渐变避免大色块压过曲线本身 */}
-            <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={colors.jade} stopOpacity={0.34} />
-              <stop offset="100%" stopColor={colors.jade} stopOpacity={0} />
-            </linearGradient>
-          </defs>
-          <CartesianGrid stroke={colors.grid} strokeDasharray="3 6" vertical={false} />
-          <XAxis
-            dataKey={xKey}
-            stroke={colors.axis}
-            tick={{ fill: colors.axis, fontSize: 12 }}
-            tickLine={false}
-            axisLine={{ stroke: colors.grid }}
-          />
-          <YAxis
-            stroke={colors.axis}
-            tick={{ fill: colors.axis, fontSize: 12 }}
-            tickLine={false}
-            axisLine={false}
-            width={44}
-          />
-          <Tooltip
-            cursor={{ stroke: colors.grid }}
-            contentStyle={{
-              backgroundColor: colors.surface,
-              border: `1px solid ${colors.grid}`,
-              borderRadius: 8,
-              color: colors.ink,
-              fontSize: 12,
-            }}
-            labelStyle={{ color: colors.ink }}
-          />
-          {/* 末点竖线标出「现在」:流式图里最新一点是读者的锚,没有它末端会看成随机截断 */}
-          {view.length > 0 && (
-            <ReferenceLine
-              x={view[view.length - 1][xKey]}
-              stroke={colors.jade}
-              strokeDasharray="3 3"
-              label={{ value: paused ? "暂停处" : "现在", position: "top", fill: colors.axis, fontSize: 11 }}
-            />
-          )}
-          <Area
-            type="monotone"
-            dataKey={valueKey}
-            name={name}
+      <AreaChart
+        responsive
+        style={{ width: "100%", height }}
+        data={view}
+        margin={{ top: 8, right: 12, bottom: 0, left: 0 }}
+      >
+        <defs>
+          {/* 面积用同色渐变收到透明:面积表达「量」,渐变避免大色块压过曲线本身 */}
+          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={colors.jade} stopOpacity={0.34} />
+            <stop offset="100%" stopColor={colors.jade} stopOpacity={0} />
+          </linearGradient>
+        </defs>
+        <CartesianGrid stroke={colors.grid} strokeDasharray="3 6" vertical={false} />
+        <XAxis
+          dataKey={xKey}
+          stroke={colors.axis}
+          tick={{ fill: colors.axis, fontSize: 12 }}
+          tickLine={false}
+          axisLine={{ stroke: colors.grid }}
+        />
+        <YAxis
+          stroke={colors.axis}
+          tick={{ fill: colors.axis, fontSize: 12 }}
+          tickLine={false}
+          axisLine={false}
+          width={44}
+        />
+        <Tooltip
+          cursor={{ stroke: colors.grid }}
+          contentStyle={{
+            backgroundColor: colors.surface,
+            border: `1px solid ${colors.grid}`,
+            borderRadius: 8,
+            color: colors.ink,
+            fontSize: 12,
+          }}
+          labelStyle={{ color: colors.ink }}
+        />
+        {/* 末点竖线标出「现在」:流式图里最新一点是读者的锚,没有它末端会看成随机截断 */}
+        {view.length > 0 && (
+          <ReferenceLine
+            x={view[view.length - 1][xKey]}
             stroke={colors.jade}
-            strokeWidth={2}
-            fill={`url(#${gradientId})`}
-            dot={false}
-            activeDot={{ r: 4 }}
-            // reduced-motion:不做补间,数值按整帧更新(§8.2)
-            isAnimationActive={!reducedMotion}
-            animationDuration={200}
-            animationEasing="linear"
+            strokeDasharray="3 3"
+            label={{ value: paused ? "暂停处" : "现在", position: "top", fill: colors.axis, fontSize: 11 }}
           />
-        </AreaChart>
-      </ResponsiveContainer>
+        )}
+        <Area
+          type="monotone"
+          dataKey={valueKey}
+          name={name}
+          stroke={colors.jade}
+          strokeWidth={2}
+          fill={`url(#${gradientId})`}
+          dot={false}
+          activeDot={{ r: 4 }}
+          animationDuration={200}
+          animationEasing="linear"
+        />
+      </AreaChart>
     </div>
   );
 }

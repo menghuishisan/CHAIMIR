@@ -14,8 +14,7 @@
  * 那是把图形本身的语义弄坏。§8.2 的「图例可点切换」针对多系列折线/柱状,不适用于占比。
  * 应包在 ChartContainer 内使用。
  */
-import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from "recharts";
-import { useReducedMotion } from "../hooks/useReducedMotion";
+import { Pie, PieChart, Tooltip } from "recharts";
 import { cn } from "../lib/cn";
 import { useChartColors, type ChartContext } from "./palette";
 
@@ -67,7 +66,10 @@ export function ShareDonutChart({
   }
 
   const colors = useChartColors(context);
-  const reducedMotion = useReducedMotion();
+  const chartData = slices.map((slice, index) => ({
+    ...slice,
+    fill: colors.series[index % colors.series.length],
+  }));
   const styles = STYLES[context];
 
   const total = slices.reduce((sum, slice) => sum + slice.value, 0);
@@ -77,42 +79,32 @@ export function ShareDonutChart({
   return (
     <div className={cn("flex min-w-0 flex-wrap items-center gap-x-6 gap-y-4", className)}>
       <div className="relative min-w-0 flex-1" style={{ height, minWidth: 180 }}>
-        <ResponsiveContainer width="100%" height="100%">
-          <PieChart>
-            <Pie
-              data={slices}
-              dataKey="value"
-              nameKey="name"
-              innerRadius="62%"
-              outerRadius="92%"
-              // 起点扳到 12 点、顺时针:与「从大到小顺读」的习惯一致
-              startAngle={90}
-              endAngle={-270}
-              paddingAngle={1}
-              stroke="none"
-              isAnimationActive={!reducedMotion}
-              animationDuration={550}
-              animationEasing="ease-out"
-            >
-              {slices.map((slice, index) => (
-                <Cell key={slice.key} fill={colors.series[index % colors.series.length]} />
-              ))}
-            </Pie>
-            <Tooltip
-              formatter={(value: number, sliceName: string) => [
-                `${value} · ${percentOf(value)}%`,
-                sliceName,
-              ]}
-              contentStyle={{
-                backgroundColor: colors.surface,
-                border: `1px solid ${colors.grid}`,
-                borderRadius: 8,
-                color: colors.ink,
-                fontSize: 12,
-              }}
-            />
-          </PieChart>
-        </ResponsiveContainer>
+        <PieChart responsive style={{ width: "100%", height: "100%" }}>
+          <Pie
+            data={chartData}
+            dataKey="value"
+            nameKey="name"
+            innerRadius="62%"
+            outerRadius="92%"
+            // 起点扳到 12 点、顺时针:与「从大到小顺读」的习惯一致
+            startAngle={90}
+            endAngle={-270}
+            paddingAngle={1}
+            stroke="none"
+            animationDuration={550}
+            animationEasing="ease-out"
+          />
+          <Tooltip
+            formatter={(value) => typeof value === "number" ? `${value} · ${percentOf(value)}%` : value}
+            contentStyle={{
+              backgroundColor: colors.surface,
+              border: `1px solid ${colors.grid}`,
+              borderRadius: 8,
+              color: colors.ink,
+              fontSize: 12,
+            }}
+          />
+        </PieChart>
         {/* 中心读数:绝对定位在环心,pointer-events-none 让鼠标穿透到扇区上 */}
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
           <span className={cn("text-2xl font-bold tabular-nums", styles.total)}>{total}</span>
@@ -122,12 +114,12 @@ export function ShareDonutChart({
 
       {/* 图例:名称 + 数值 + 百分比。文字自带全部信息,不依赖读者分辨色块(§8.2) */}
       <ul className="flex min-w-0 shrink-0 basis-44 flex-col gap-2">
-        {slices.map((slice, index) => (
+        {chartData.map((slice) => (
           <li key={slice.key} className="flex items-center gap-2 text-sm">
             <span
               aria-hidden="true"
               className="size-2.5 shrink-0 rounded-sm"
-              style={{ backgroundColor: colors.series[index % colors.series.length] }}
+              style={{ backgroundColor: slice.fill }}
             />
             <span className={cn("min-w-0 flex-1 truncate", styles.name)}>{slice.name}</span>
             <span className={cn("shrink-0 tabular-nums", styles.label)}>

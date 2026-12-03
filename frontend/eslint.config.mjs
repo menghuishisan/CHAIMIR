@@ -31,6 +31,11 @@ const webOwners = [
   },
 ]
 
+const chartImport = {
+  regex: '^recharts(?:/|$)',
+  message: 'Use the shared chart components so the chart and accessible data view stay consistent.',
+}
+
 export default defineConfig(
   globalIgnores([
     '**/dist/',
@@ -110,10 +115,17 @@ export default defineConfig(
     },
   },
   {
+    files: ['{apps,packages}/**/*.{ts,tsx}'],
+    ignores: ['packages/ui/src/charts/**', 'apps/web/src/features/**'],
+    rules: {
+      'no-restricted-imports': ['error', { patterns: [chartImport] }],
+    },
+  },
+  {
     files: ['apps/web/src/features/**/*.{ts,tsx}'],
     rules: {
       'no-restricted-imports': ['error', {
-        patterns: [{
+        patterns: [chartImport, {
           regex: '(?:^|/)(?:utils/urlQuery|hooks/useUrlPage)(?:\\.ts)?$',
           message: 'Use useUrlState, usePagedResource, or useClientPagination for list URL state.',
         }],

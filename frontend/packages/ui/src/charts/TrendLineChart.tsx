@@ -16,12 +16,10 @@ import {
   LineChart,
   ReferenceDot,
   ReferenceLine,
-  ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
-import { useReducedMotion } from "../hooks/useReducedMotion";
 import { InteractiveLegend } from "./InteractiveLegend";
 import { useChartColors, type ChartContext } from "./palette";
 
@@ -96,7 +94,6 @@ export function TrendLineChart({
   anomalies,
 }: TrendLineChartProps) {
   const colors = useChartColors(context);
-  const reducedMotion = useReducedMotion();
   // 图例点击切换系列显隐(§8.2 强制):隐藏集合按 dataKey 记录,Line 传 hide 保留图例项
   const [hiddenKeys, setHiddenKeys] = useState<Set<string>>(new Set());
   const toggleSeries = (key: string) => {
@@ -109,100 +106,102 @@ export function TrendLineChart({
   };
 
   return (
-    <ResponsiveContainer width="100%" height={height}>
-      <LineChart data={data} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
-        {/* 网格线弱化:仅横线 + 稀疏虚线,不与数据线争夺注意力 */}
-        <CartesianGrid stroke={colors.grid} strokeDasharray="3 6" vertical={false} />
-        <XAxis
-          dataKey={xKey}
-          stroke={colors.axis}
-          tick={{ fill: colors.axis, fontSize: 12 }}
-          tickLine={false}
-          axisLine={{ stroke: colors.grid }}
-        />
-        <YAxis
-          stroke={colors.axis}
-          tick={{ fill: colors.axis, fontSize: 12 }}
-          tickLine={false}
-          axisLine={false}
-          width={44}
-        />
-        <Tooltip
-          cursor={{ stroke: colors.grid }}
-          contentStyle={{
-            backgroundColor: colors.surface,
-            border: `1px solid ${colors.grid}`,
-            borderRadius: 8,
-            color: colors.ink,
-            fontSize: 12,
+    <LineChart
+      responsive
+      style={{ width: "100%", height }}
+      data={data}
+      margin={{ top: 8, right: 12, bottom: 0, left: 0 }}
+    >
+      {/* 网格线弱化:仅横线 + 稀疏虚线,不与数据线争夺注意力 */}
+      <CartesianGrid stroke={colors.grid} strokeDasharray="3 6" vertical={false} />
+      <XAxis
+        dataKey={xKey}
+        stroke={colors.axis}
+        tick={{ fill: colors.axis, fontSize: 12 }}
+        tickLine={false}
+        axisLine={{ stroke: colors.grid }}
+      />
+      <YAxis
+        stroke={colors.axis}
+        tick={{ fill: colors.axis, fontSize: 12 }}
+        tickLine={false}
+        axisLine={false}
+        width={44}
+      />
+      <Tooltip
+        cursor={{ stroke: colors.grid }}
+        contentStyle={{
+          backgroundColor: colors.surface,
+          border: `1px solid ${colors.grid}`,
+          borderRadius: 8,
+          color: colors.ink,
+          fontSize: 12,
+        }}
+        labelStyle={{ color: colors.ink }}
+      />
+      <Legend
+        content={
+          <InteractiveLegend
+            context={context}
+            hiddenKeys={hiddenKeys}
+            onToggle={toggleSeries}
+            series={series}
+          />
+        }
+      />
+      {/* 阈值参照线:冷红虚线(danger 语义),标签贴右端,不与数据线抢注意力 */}
+      {threshold && (
+        <ReferenceLine
+          y={threshold.value}
+          stroke={colors.danger}
+          strokeDasharray="4 4"
+          strokeOpacity={0.6}
+          label={{
+            value: threshold.label,
+            position: "insideTopRight",
+            fill: colors.danger,
+            fontSize: 11,
           }}
-          labelStyle={{ color: colors.ink }}
         />
-        <Legend
-          content={
-            <InteractiveLegend
-              context={context}
-              hiddenKeys={hiddenKeys}
-              onToggle={toggleSeries}
-              series={series}
-            />
-          }
+      )}
+
+      {series.map((s, index) => (
+        <Line
+          key={s.key}
+          type="monotone"
+          dataKey={s.key}
+          name={s.name}
+          hide={hiddenKeys.has(s.key)}
+          stroke={colors.series[index % colors.series.length]}
+          strokeWidth={2}
+          // 未显式指定 dash 时,第 2 条起默认虚线:色盲/灰度下仍可区分系列
+          strokeDasharray={(s.dash ?? index >= 1) ? "6 4" : undefined}
+          dot={false}
+          activeDot={{ r: 4 }}
+          // 值与令牌 --t-entrance(550ms,tokens/base.css)保持一致,改令牌时同步此处
+          animationDuration={550}
+          animationEasing="ease-out"
         />
-        {/* 阈值参照线:冷红虚线(danger 语义),标签贴右端,不与数据线抢注意力 */}
-        {threshold && (
-          <ReferenceLine
-            y={threshold.value}
-            stroke={colors.danger}
-            strokeDasharray="4 4"
-            strokeOpacity={0.6}
-            label={{
-              value: threshold.label,
-              position: "insideTopRight",
-              fill: colors.danger,
-              fontSize: 11,
-            }}
-          />
-        )}
+      ))}
 
-        {series.map((s, index) => (
-          <Line
-            key={s.key}
-            type="monotone"
-            dataKey={s.key}
-            name={s.name}
-            hide={hiddenKeys.has(s.key)}
-            stroke={colors.series[index % colors.series.length]}
-            strokeWidth={2}
-            // 未显式指定 dash 时,第 2 条起默认虚线:色盲/灰度下仍可区分系列
-            strokeDasharray={(s.dash ?? index >= 1) ? "6 4" : undefined}
-            dot={false}
-            activeDot={{ r: 4 }}
-            isAnimationActive={!reducedMotion}
-            // 值与令牌 --t-entrance(550ms,tokens/base.css)保持一致,改令牌时同步此处
-            animationDuration={550}
-            animationEasing="ease-out"
-          />
-        ))}
-
-        {/* 离群点:形状(三角)+ 文字(数值)双载体,§8.2 不允许只靠颜色 */}
-        {anomalies?.map((anomaly) => (
-          <ReferenceDot
-            key={`${anomaly.x}-${anomaly.y}-${anomaly.label}`}
-            x={anomaly.x}
-            y={anomaly.y}
-            // 命中 series 的隐藏与否不影响标注:异常本身就是要一直看得见
-            ifOverflow="extendDomain"
-            shape={<AnomalyMarker fill={colors.danger} />}
-            label={{
-              value: anomaly.label,
-              position: "top",
-              offset: 22,
-              fill: colors.danger,
-              fontSize: 11,
-            }}
-          />
-        ))}
-      </LineChart>
-    </ResponsiveContainer>
+      {/* 离群点:形状(三角)+ 文字(数值)双载体,§8.2 不允许只靠颜色 */}
+      {anomalies?.map((anomaly) => (
+        <ReferenceDot
+          key={`${anomaly.x}-${anomaly.y}-${anomaly.label}`}
+          x={anomaly.x}
+          y={anomaly.y}
+          // 命中 series 的隐藏与否不影响标注:异常本身就是要一直看得见
+          ifOverflow="extendDomain"
+          shape={<AnomalyMarker fill={colors.danger} />}
+          label={{
+            value: anomaly.label,
+            position: "top",
+            offset: 22,
+            fill: colors.danger,
+            fontSize: 11,
+          }}
+        />
+      ))}
+    </LineChart>
   );
 }
