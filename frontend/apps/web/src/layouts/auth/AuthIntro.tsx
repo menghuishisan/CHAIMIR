@@ -8,6 +8,7 @@
 // 底层添加玉色径向光晕(规范 §1.2:用光晕、密度、暗化渐变过渡,不用边线/色块分隔)。
 
 import { BookOpen, Braces, Trophy } from 'lucide-react'
+import { Icon } from '@chaimir/ui'
 import { AuthBrandMark, SchoolBrandLine } from '../../components/AuthBrand'
 import { useTenantBrand } from '../../features/identity/useTenantBrand'
 
@@ -68,8 +69,7 @@ export function AuthIntro() {
             style={{ animationDelay: `calc(var(--t-stagger) * ${index + 4})` }}
           >
             <span className="mt-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent/10">
-              {/* 直接渲染 Lucide 图标，不用 Icon 包装，以完全控制尺寸 */}
-              <feature.icon className="h-3.5 w-3.5 text-accent" strokeWidth={1.8} aria-hidden />
+              <Icon icon={feature.icon} size="xs" className="h-3.5 w-3.5 text-accent" />
             </span>
             <div>
               <p className="text-base font-medium leading-snug text-on-dark">{feature.title}</p>

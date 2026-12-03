@@ -5,6 +5,7 @@ packages:
 engineStrict: true
 
 catalog:
+  lucide-react: '1.87.0'
   typescript: '7.0.2'
 
 overrides:
@@ -18,3 +19,4 @@ minimumReleaseAgeExclude:
   # The security upgrade was published within pnpm's default release-age window.
   - axios@1.22.0
   - '@vitejs/plugin-react@6.3.1'
+  - lucide-react@1.87.0
