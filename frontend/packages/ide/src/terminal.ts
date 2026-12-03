@@ -8,8 +8,10 @@ export async function mountTerminal(
   container: HTMLElement,
   options: TerminalMountOptions = {}
 ): Promise<MountedTerminal> {
-  const { Terminal } = await import('@xterm/xterm')
-  const { FitAddon } = await import('@xterm/addon-fit')
+  const [{ Terminal }, { FitAddon }] = await Promise.all([
+    import('@xterm/xterm'),
+    import('@xterm/addon-fit'),
+  ])
 
   const terminal = new Terminal({
     convertEol: true,
