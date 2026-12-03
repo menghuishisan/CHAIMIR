@@ -155,7 +155,7 @@ func TestLeaseAcquisitionUsesBoundedNativeIO(t *testing.T) {
 	started := time.Now()
 	called := false
 	err = client.WithLease(ctx, "execution", 100*time.Millisecond, func(context.Context) error { called = true; return nil })
-	if err == nil || called || time.Since(started) >= 400*time.Millisecond {
+	if !errors.Is(err, context.DeadlineExceeded) || called || time.Since(started) >= 400*time.Millisecond {
 		t.Fatalf("native acquisition exceeded lease budget: called=%v elapsed=%v error=%v", called, time.Since(started), err)
 	}
 }
@@ -380,7 +380,8 @@ func TestRedisOperationsHonorContextDeadline(t *testing.T) {
 	defer cancel()
 	started := time.Now()
 	err = client.Ping(ctx)
-	if err == nil || time.Since(started) >= 200*time.Millisecond {
+	var timeout *net.OpError
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &timeout) || !timeout.Timeout() || time.Since(started) >= 200*time.Millisecond {
 		t.Fatalf("Redis ignored operation deadline: elapsed=%v error=%v", time.Since(started), err)
 	}
 }

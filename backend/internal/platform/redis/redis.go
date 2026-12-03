@@ -45,6 +45,10 @@ func New(ctx context.Context, cfg config.RedisConfig) (*Client, error) {
 		Password:              cfg.Password,
 		DB:                    cfg.DB,
 		ContextTimeoutEnabled: true,
+		ReadTimeout:           3 * time.Second,
+		WriteTimeout:          3 * time.Second,
+		MinRetryBackoff:       8 * time.Millisecond,
+		MaxRetryBackoff:       512 * time.Millisecond,
 	})
 	pingCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.PingTimeoutSeconds)*time.Second)
 	defer cancel()
