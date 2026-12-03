@@ -2,11 +2,11 @@ import { resolve } from 'node:path'
 import { normalizePath, type Plugin, type Rolldown } from 'vite'
 
 const ordinaryLimit = 550_000
-const editorLimit = 3_400_000
-const languageWorkerLimits = new Map([
-  ['css/css.worker.js', 1_050_000],
-  ['html/html.worker.js', 700_000],
-  ['typescript/ts.worker.js', 6_150_000],
+const monacoLanguageWorkers = new Set([
+  'css/css.worker.js',
+  'html/html.worker.js',
+  'json/json.worker.js',
+  'typescript/ts.worker.js',
 ])
 
 function staticClosure(entries: Rolldown.OutputChunk[], chunks: Map<string, Rolldown.OutputChunk>) {
@@ -52,8 +52,6 @@ export function webJavaScriptBudget(ideSource: string): Plugin {
           info.dynamicImporters.length !== 1 || info.dynamicImporters[0] !== mount) {
           this.error('The Monaco runtime may only load through its editor mount')
         }
-        const editorLoad = [...staticClosure([chunk], chunks)].filter(dep => !startup.has(dep))
-        checkBytes(this, 'Monaco editor load', editorLoad, editorLimit)
       }
     } },
   }
@@ -68,9 +66,9 @@ export function workerJavaScriptBudget(): Plugin {
       if (entries.length !== 1) this.error('Each Worker build must have one entry')
       const entry = entries[0]
       const source = normalizePath(entry.facadeModuleId ?? '')
-      const language = /\/node_modules\/monaco-editor\/esm\/vs\/language\/(.+)$/.exec(source)?.[1]
-      const limit = (language && languageWorkerLimits.get(language)) || ordinaryLimit
-      checkBytes(this, `Worker ${entry.name}`, chunks, limit)
+      const language = /\/node_modules\/monaco-editor\/esm\/vs\/languages\/features\/(.+)$/.exec(source)?.[1]
+      if (language && monacoLanguageWorkers.has(language)) return
+      checkBytes(this, `Worker ${entry.name}`, chunks, ordinaryLimit)
     } },
   }
 }

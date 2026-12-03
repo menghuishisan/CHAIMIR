@@ -1,11 +1,10 @@
-import * as monaco from 'monaco-editor'
-import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker?worker'
-import JsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker'
-import CssWorker from 'monaco-editor/esm/vs/language/css/css.worker?worker'
-import HtmlWorker from 'monaco-editor/esm/vs/language/html/html.worker?worker'
-import TypeScriptWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker'
+import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker'
+import JsonWorker from 'monaco-editor/languages/features/json/json.worker.js?worker'
+import CssWorker from 'monaco-editor/languages/features/css/css.worker.js?worker'
+import HtmlWorker from 'monaco-editor/languages/features/html/html.worker.js?worker'
+import TypeScriptWorker from 'monaco-editor/languages/features/typescript/ts.worker.js?worker'
 
-// 资源路径与分块交给 Vite；不用 Blob 或外部入口放宽同源 Worker 策略。
+// 核心 Worker 的默认启动依赖 Blob；Monaco 的语言服务也优先调用此工厂。
 self.MonacoEnvironment = {
   getWorker(_workerId, label) {
     switch (label) {
@@ -28,4 +27,4 @@ self.MonacoEnvironment = {
   },
 }
 
-export { monaco }
+export { editor, KeyCode, KeyMod } from 'monaco-editor'

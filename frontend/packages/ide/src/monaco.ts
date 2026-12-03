@@ -19,18 +19,18 @@ export async function mountMonacoEditor(
   container: HTMLElement,
   options: EditorMountOptions
 ): Promise<MountedEditor> {
-  const { monaco } = await import('./monaco-runtime')
+  const { editor: monacoEditor, KeyCode, KeyMod } = await import('./monaco-runtime')
   if (!keysReleased) {
     // 「-命令」是 Monaco 的移除规则:撤下该命令的默认键位,而不是改绑到别的命令上
-    monaco.editor.addKeybindingRule({
-      keybinding: monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter,
+    monacoEditor.addKeybindingRule({
+      keybinding: KeyMod.CtrlCmd | KeyCode.Enter,
       command: `-${RELEASED_COMMAND}`,
     })
     keysReleased = true
   }
   const editorBackground = cssColor(monacoThemeTokens.background)
 
-  monaco.editor.defineTheme('chaimir-dark', {
+  monacoEditor.defineTheme('chaimir-dark', {
     base: 'vs-dark',
     inherit: true,
     rules: [{ token: '', background: colorWithoutHash(editorBackground) }],
@@ -44,7 +44,7 @@ export async function mountMonacoEditor(
     },
   })
 
-  const editor = monaco.editor.create(container, {
+  const editor = monacoEditor.create(container, {
     value: options.value,
     language: options.language,
     readOnly: options.readOnly ?? false,

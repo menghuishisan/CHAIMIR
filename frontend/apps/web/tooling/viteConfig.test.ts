@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join, posix } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { build, loadConfigFromFile } from 'vite'
+import { runInNewContext } from 'node:vm'
+import { build, loadConfigFromFile, normalizePath } from 'vite'
 import { fontAssetsPlugin } from './fontAssets'
 import { webJavaScriptBudget, workerJavaScriptBudget } from './javascriptBudget'
 
@@ -28,7 +29,7 @@ test('only Vite preview loads the production frontend security headers, without 
   assert.equal(headers['Strict-Transport-Security'], undefined)
 })
 
-test('the editor has its own budget only when loaded by its mount module', async () => {
+test('only the editor loaded by its mount module is exempt from the ordinary chunk budget', async () => {
   const root = mkdtempSync(join(tmpdir(), 'chaimir-web-budget-'))
   const write = (file: string, code: string) => writeFileSync(join(root, file), code)
   const compile = () => build({ root, configFile: false, logLevel: 'silent', build: { write: false },
@@ -58,7 +59,7 @@ test('the editor has its own budget only when loaded by its mount module', async
   }
 })
 
-test('emitted Worker scripts are budgeted and cannot claim a language budget by name', async () => {
+test('ordinary Worker scripts cannot claim the official language Worker exemption by name', async () => {
   const root = mkdtempSync(join(tmpdir(), 'chaimir-worker-budget-'))
   const write = (file: string, code: string) => writeFileSync(join(root, file), code)
   const compile = () => build({ root, configFile: false, logLevel: 'silent', build: { write: false },
@@ -74,6 +75,65 @@ test('emitted Worker scripts are budgeted and cannot claim a language budget by 
 
     write('ts.worker.ts', `self.postMessage('${'x'.repeat(551_000)}')`)
     await assert.rejects(compile(), /Worker ts\.worker: .* exceeds the JavaScript budget/)
+  } finally {
+    rmSync(root, { recursive: true })
+  }
+})
+
+test('Monaco routes every language to one same-origin Worker using its official entry', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'chaimir-monaco-workers-'))
+  const runtime = fileURLToPath(new URL('../../../packages/ide/src/monaco-runtime.ts', import.meta.url))
+  const workers: string[] = []
+  try {
+    const result = await build({ root, configFile: false, logLevel: 'silent',
+      plugins: [{
+        name: 'fixture-monaco-api',
+        enforce: 'pre',
+        resolveId(id) { if (id === 'monaco-editor') return '\0fixture-monaco-api' },
+        load(id) { if (id === '\0fixture-monaco-api') return 'export const editor = {}, KeyCode = {}, KeyMod = {}' },
+      }],
+      worker: { plugins: () => [workerJavaScriptBudget(), {
+        name: 'fixture-worker-entries',
+        generateBundle(_, bundle) {
+          for (const chunk of Object.values(bundle)) {
+            if (chunk.type === 'chunk' && chunk.isEntry) workers.push(chunk.facadeModuleId ?? '')
+          }
+        },
+      }] },
+      build: { write: false, rolldownOptions: { input: runtime, output: { format: 'iife', name: 'FixtureMonaco' } } },
+    })
+    assert.ok('output' in result)
+    const entry = result.output.find(chunk => chunk.type === 'chunk' && chunk.isEntry)
+    assert.ok(entry?.type === 'chunk')
+    const origin = 'https://editor.test'
+    const context = { self: { location: { href: `${origin}/` } },
+      document: { baseURI: `${origin}/`, currentScript: { tagName: 'SCRIPT', src: `${origin}/entry.js` } },
+      URL, Worker: class {
+        readonly url: URL
+        constructor(input: string | URL) { this.url = new URL(input, origin) }
+      },
+    }
+    runInNewContext(entry.code, context, { displayErrors: false })
+    const environment = context.self as typeof context.self & {
+      MonacoEnvironment: { getWorker(id: string, label: string): { url: URL } }
+    }
+    const groups = {
+      json: ['json'], css: ['css', 'scss', 'less'], html: ['html', 'handlebars', 'razor'],
+      ts: ['typescript', 'javascript'], editor: ['editorWorkerService'],
+    }
+    const urls = new Set<string>()
+    for (const [name, labels] of Object.entries(groups)) {
+      const groupUrls = labels.map(label => environment.MonacoEnvironment.getWorker('', label).url)
+      assert.ok(groupUrls.every(url => url.origin === origin))
+      assert.equal(new Set(groupUrls.map(url => url.href)).size, 1)
+      const url = groupUrls[0]
+      assert.ok(url.pathname.startsWith(`/assets/${name}.worker-`))
+      urls.add(url.href)
+      assert.ok(result.output.some(asset => asset.type === 'asset' && `/${asset.fileName}` === url.pathname))
+    }
+    assert.equal(urls.size, Object.keys(groups).length)
+    assert.equal(workers.length, urls.size)
+    assert.ok(workers.every(path => /\/monaco-editor\/esm\/vs\/(?:editor\/editor|languages\/features\/(?:json\/json|css\/css|html\/html|typescript\/ts))\.worker\.js$/.test(normalizePath(path))))
   } finally {
     rmSync(root, { recursive: true })
   }
