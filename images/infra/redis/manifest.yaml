@@ -14,14 +14,14 @@ labels:
   chaimir.io/sensitivity: stateful-middleware
   chaimir.io/scope: middleware
   chaimir.io/source: thin-wrapper
-description: Redis 缓存、会话和轻量队列官方薄封装镜像。
+description: Redis 缓存、限频和短期租约官方薄封装镜像。
 source:
   type: thin-wrapper
 upstream:
   registry: docker.io
   image: library/redis
-  version: "8-alpine"
-  digest: sha256:9d317178eceac8454a2284a9e6df2466b93c745529947f0cd42a0fa9609d7005
+  version: "8.12.0-alpine"
+  digest: sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
   reuse_policy: security-thin-wrapper
   license: BSD-3-Clause
 private_delivery:
@@ -30,7 +30,6 @@ private_delivery:
 data_driven: false
 capabilities:
   - cache
-  - session-store
   - rate-limit-store
 env_keys:
   config:

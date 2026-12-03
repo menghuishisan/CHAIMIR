@@ -1,5 +1,4 @@
-# Redis 7 单实例(缓存/会话/未读计数/队列)。
-# 依据 docs/总-技术选型.md §9:Redis 7+;使用项目 Harbor 中间件镜像。
+# Redis 单实例，使用项目 Harbor 中间件镜像；版本要求见总技术选型。
 # 密码从 chaimir-secret 注入(--requirepass)。
 ---
 apiVersion: v1

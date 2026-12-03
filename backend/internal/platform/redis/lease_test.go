@@ -3,7 +3,9 @@ package redis
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -383,5 +385,47 @@ func TestRedisOperationsHonorContextDeadline(t *testing.T) {
 	var timeout *net.OpError
 	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &timeout) || !timeout.Timeout() || time.Since(started) >= 200*time.Millisecond {
 		t.Fatalf("Redis ignored operation deadline: elapsed=%v error=%v", time.Since(started), err)
+	}
+}
+
+func TestRedisNativeRateWindow(t *testing.T) {
+	addr := os.Getenv("CHAIMIR_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("requires an isolated Redis instance with INCREX")
+	}
+	client := &Client{rdb: goredis.NewClient(&goredis.Options{
+		Addr: addr, Password: os.Getenv("CHAIMIR_TEST_REDIS_PASSWORD"), ContextTimeoutEnabled: true,
+	})}
+	key := "chaimir:test:rate-window:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := errors.Join(client.rdb.Del(ctx, key).Err(), client.Close()); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if got, err := client.IncrWithTTL(ctx, key, time.Minute); err != nil || got != 1 {
+		t.Fatalf("initialize rate window: count=%d, err=%v", got, err)
+	}
+	expires, err := client.rdb.PExpireTime(ctx, key).Result()
+	if err != nil || expires <= 0 {
+		t.Fatalf("missing expiration: %s, err=%v", expires, err)
+	}
+	if got, err := client.IncrWithTTL(ctx, key, time.Hour); err != nil || got != 2 {
+		t.Fatalf("increment rate window: count=%d, err=%v", got, err)
+	}
+	if got, err := client.rdb.PExpireTime(ctx, key).Result(); err != nil || got != expires {
+		t.Fatalf("rate window moved: got=%s, want=%s, err=%v", got, expires, err)
+	}
+	if err := client.rdb.Set(ctx, key, int64(math.MaxInt64), time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.IncrWithTTL(ctx, key, time.Minute); err == nil {
+		t.Fatal("overflow reported a successful increment")
+	}
+	if got, err := client.rdb.Get(ctx, key).Int64(); err != nil || got != math.MaxInt64 {
+		t.Fatalf("overflow changed the counter: count=%d, err=%v", got, err)
 	}
 }

@@ -49,6 +49,23 @@ jobs:
       - name: Run backend behavior regressions
         working-directory: backend
         run: go test ./... -race -count=1
+      - name: Verify the Redis native rate window
+        shell: bash
+        run: |
+          docker build --tag chaimir-redis-rate-test images/infra/redis
+          REDIS_PASSWORD=$(openssl rand -hex 24)
+          export REDIS_PASSWORD
+          redis=$(docker run --detach --rm --publish 127.0.0.1::6379 --env REDIS_PASSWORD chaimir-redis-rate-test)
+          trap 'docker rm --force "$redis" >/dev/null' EXIT
+          for _ in {1..40}; do
+            if docker exec "$redis" /usr/local/bin/chaimir-redis-probe; then break; fi
+            sleep 0.25
+          done
+          docker exec "$redis" /usr/local/bin/chaimir-redis-probe
+          addr=$(docker port "$redis" 6379/tcp)
+          [[ -n "$addr" ]]
+          CHAIMIR_TEST_REDIS_ADDR="$addr" CHAIMIR_TEST_REDIS_PASSWORD="$REDIS_PASSWORD" \
+            go -C backend test ./internal/platform/redis -run '^TestRedisNativeRateWindow$' -count=1
       - name: Verify OP Geth entrypoint process handoff without Docker
         working-directory: images/runtime/op-geth
         shell: bash

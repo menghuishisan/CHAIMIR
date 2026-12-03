@@ -17,14 +17,6 @@ type Client struct {
 	rdb *goredis.Client
 }
 
-var incrWithTTLScript = goredis.NewScript(`
-local n = redis.call("INCR", KEYS[1])
-if n == 1 then
-	redis.call("PEXPIRE", KEYS[1], ARGV[1])
-end
-return n
-`)
-
 var reserveQuotaScript = goredis.NewScript(`
 local token = ARGV[1]
 if redis.call("SISMEMBER", KEYS[1], token) == 1 then return 1 end
@@ -98,14 +90,20 @@ func (c *Client) IncrWithTTL(ctx context.Context, key string, ttl time.Duration)
 	if c == nil || c.rdb == nil {
 		return 0, fmt.Errorf("redis 客户端未初始化")
 	}
-	if key == "" || ttl <= 0 {
+	if key == "" || ttl < time.Millisecond {
 		return 0, fmt.Errorf("redis IncrWithTTL 参数非法")
 	}
-	n, err := incrWithTTLScript.Run(ctx, c.rdb, []string{key}, ttl.Milliseconds()).Int64()
+	result, err := c.rdb.IncrEXInt(ctx, key, goredis.IncrEXIntArgs{
+		Expiration: &goredis.ExpirationOption{Mode: goredis.PX, Value: ttl.Milliseconds()},
+		ENX:        true,
+	}).Result()
 	if err != nil {
 		return 0, fmt.Errorf("redis IncrWithTTL 失败: %w", err)
 	}
-	return n, nil
+	if result.AppliedIncrement != 1 {
+		return 0, fmt.Errorf("redis IncrWithTTL 未应用计数增量")
+	}
+	return result.Value, nil
 }
 
 // ReserveQuota 原子检查窗口限额；同一占用标识可安全重试。
