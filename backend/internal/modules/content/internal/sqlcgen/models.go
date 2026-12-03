@@ -8,15 +8,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-type ContentBody struct {
-	ItemID          int64              `json:"item_id"`
-	TenantID        int64              `json:"tenant_id"`
-	Body            []byte             `json:"body"`
-	SensitiveFields []string           `json:"sensitive_fields"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-}
-
 type ContentCategory struct {
 	ID        int64              `json:"id"`
 	TenantID  int64              `json:"tenant_id"`
@@ -48,6 +39,8 @@ type ContentItem struct {
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+	Body            []byte             `json:"body"`
+	SensitiveFields []string           `json:"sensitive_fields"`
 }
 
 type ContentUsageRef struct {

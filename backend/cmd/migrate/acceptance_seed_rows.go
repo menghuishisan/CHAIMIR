@@ -608,18 +608,11 @@ func acceptanceTheoryBody() map[string]any {
 // upsertContentItem 幂等写入内容条目及正文。
 func upsertContentItem(ctx context.Context, tx pgx.Tx, id int64, code, version string, itemType int16, title string, difficulty int16, body []byte, sensitive []string) error {
 	versionHash := crypto.SHA256Hex(body)
-	if err := execJSON(ctx, tx, `
-INSERT INTO content_item (id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,ARRAY['solidity','security'],ARRAY['reentrancy','smart-contract'],$9,1,2,2,1,$10)
-ON CONFLICT (id) DO UPDATE SET code=EXCLUDED.code, version=EXCLUDED.version, type=EXCLUDED.type, title=EXCLUDED.title, category_id=EXCLUDED.category_id, difficulty=EXCLUDED.difficulty, tags=EXCLUDED.tags, knowledge_points=EXCLUDED.knowledge_points, author_id=EXCLUDED.author_id, author_type=EXCLUDED.author_type, visibility=EXCLUDED.visibility, status=EXCLUDED.status, usage_count=EXCLUDED.usage_count, version_hash=EXCLUDED.version_hash, deleted_at=NULL, updated_at=now()`,
-		id, acceptanceIDs.TenantID, code, version, itemType, title, acceptanceIDs.ContentCat, difficulty, acceptanceIDs.TeacherMain, versionHash); err != nil {
-		return err
-	}
 	return execJSON(ctx, tx, `
-INSERT INTO content_body (item_id, tenant_id, body, sensitive_fields)
-VALUES ($1,$2,$3,$4)
-ON CONFLICT (item_id) DO UPDATE SET body=EXCLUDED.body, sensitive_fields=EXCLUDED.sensitive_fields, updated_at=now()`,
-		id, acceptanceIDs.TenantID, body, sensitive)
+INSERT INTO content_item (id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, body, sensitive_fields)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,ARRAY['solidity','security'],ARRAY['reentrancy','smart-contract'],$9,1,2,2,1,$10,$11,$12)
+ON CONFLICT (id) DO UPDATE SET code=EXCLUDED.code, version=EXCLUDED.version, type=EXCLUDED.type, title=EXCLUDED.title, category_id=EXCLUDED.category_id, difficulty=EXCLUDED.difficulty, tags=EXCLUDED.tags, knowledge_points=EXCLUDED.knowledge_points, author_id=EXCLUDED.author_id, author_type=EXCLUDED.author_type, visibility=EXCLUDED.visibility, status=EXCLUDED.status, usage_count=EXCLUDED.usage_count, version_hash=EXCLUDED.version_hash, body=EXCLUDED.body, sensitive_fields=EXCLUDED.sensitive_fields, deleted_at=NULL, updated_at=now()`,
+		id, acceptanceIDs.TenantID, code, version, itemType, title, acceptanceIDs.ContentCat, difficulty, acceptanceIDs.TeacherMain, versionHash, body, sensitive)
 }
 
 // seedTeachingRows 写入课程、课节、作业、提交、讨论和课程成绩。

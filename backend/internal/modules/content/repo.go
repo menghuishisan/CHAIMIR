@@ -122,18 +122,15 @@ func (s *txStore) CreateItem(ctx context.Context, item ItemWithBody) (ItemWithBo
 	if err != nil {
 		return ItemWithBody{}, err
 	}
-	row, err := s.q.CreateContentItem(ctx, sqlcgen.CreateContentItemParams{ID: item.ID, TenantID: item.TenantID, Code: item.Code, Version: item.Version, Type: item.Type, Title: item.Title, CategoryID: pgtypex.Int8(item.CategoryID), Difficulty: item.Difficulty, Tags: item.Tags, KnowledgePoints: item.KnowledgePoints, AuthorID: item.AuthorID, AuthorType: item.AuthorType, Visibility: item.Visibility, Status: item.Status, VersionHash: item.VersionHash})
+	row, err := s.q.CreateContentItem(ctx, sqlcgen.CreateContentItemParams{ID: item.ID, TenantID: item.TenantID, Code: item.Code, Version: item.Version, Type: item.Type, Title: item.Title, CategoryID: pgtypex.Int8(item.CategoryID), Difficulty: item.Difficulty, Tags: item.Tags, KnowledgePoints: item.KnowledgePoints, AuthorID: item.AuthorID, AuthorType: item.AuthorType, Visibility: item.Visibility, Status: item.Status, VersionHash: item.VersionHash, Body: body, SensitiveFields: item.SensitiveFields})
 	if err != nil {
 		if db.IsNoRows(err) {
 			return ItemWithBody{}, apperr.ErrContentVersionConflict.WithCause(err)
 		}
 		return ItemWithBody{}, err
 	}
-	if _, err := s.q.CreateContentBody(ctx, sqlcgen.CreateContentBodyParams{ItemID: row.ID, TenantID: row.TenantID, Body: body, SensitiveFields: item.SensitiveFields}); err != nil {
-		return ItemWithBody{}, err
-	}
 	created := item
-	created.Item = itemFromRow(row)
+	created.Item = itemFromRow(sqlcgen.ListContentItemsRow(row))
 	return created, nil
 }
 
@@ -146,14 +143,11 @@ func (s *txStore) UpdateDraftItem(ctx context.Context, item ItemWithBody) (ItemW
 	if err != nil {
 		return ItemWithBody{}, err
 	}
-	row, err := s.q.UpdateDraftContentItem(ctx, sqlcgen.UpdateDraftContentItemParams{TenantID: item.TenantID, ID: item.ID, Title: item.Title, CategoryID: pgtypex.Int8(item.CategoryID), Difficulty: item.Difficulty, Tags: item.Tags, KnowledgePoints: item.KnowledgePoints, Visibility: item.Visibility, VersionHash: item.VersionHash})
+	row, err := s.q.UpdateDraftContentItem(ctx, sqlcgen.UpdateDraftContentItemParams{TenantID: item.TenantID, ID: item.ID, Title: item.Title, CategoryID: pgtypex.Int8(item.CategoryID), Difficulty: item.Difficulty, Tags: item.Tags, KnowledgePoints: item.KnowledgePoints, Visibility: item.Visibility, VersionHash: item.VersionHash, Body: body, SensitiveFields: item.SensitiveFields})
 	if err != nil {
 		return ItemWithBody{}, err
 	}
-	if _, err := s.q.UpdateContentBody(ctx, sqlcgen.UpdateContentBodyParams{TenantID: item.TenantID, ItemID: item.ID, Body: body, SensitiveFields: item.SensitiveFields}); err != nil {
-		return ItemWithBody{}, err
-	}
-	return ItemWithBody{Item: itemFromRow(row), Body: item.Body, SensitiveFields: item.SensitiveFields}, nil
+	return ItemWithBody{Item: itemFromRow(sqlcgen.ListContentItemsRow(row)), Body: item.Body, SensitiveFields: item.SensitiveFields}, nil
 }
 
 // GetItemForUpdate 锁定本租户内容外壳，供同事务内校验和变更。
@@ -162,7 +156,7 @@ func (s *txStore) GetItemForUpdate(ctx context.Context, tenantID, id int64) (Ite
 	if err != nil {
 		return Item{}, err
 	}
-	return itemFromRow(row), nil
+	return itemFromRow(sqlcgen.ListContentItemsRow(row)), nil
 }
 
 // GetItemWithBodyByID 按 ID 查询完整内容。
@@ -171,7 +165,7 @@ func (s *txStore) GetItemWithBodyByID(ctx context.Context, tenantID, id int64) (
 	if err != nil {
 		return ItemWithBody{}, err
 	}
-	return itemWithBodyFromIDRow(row)
+	return itemWithBodyFromRow(row)
 }
 
 // GetVisibleItemWithBodyByID 读取本校内容或已发布共享内容，作者权限由服务校验。
@@ -180,7 +174,7 @@ func (s *txStore) GetVisibleItemWithBodyByID(ctx context.Context, tenantID, id i
 	if err != nil {
 		return ItemWithBody{}, err
 	}
-	return itemWithBodyFromIDRow(sqlcgen.GetContentItemWithBodyByIDRow(row))
+	return itemWithBodyFromRow(row)
 }
 
 // GetItemWithBodyByRef 按本校 code/version 查询完整内容。
@@ -189,7 +183,7 @@ func (s *txStore) GetItemWithBodyByRef(ctx context.Context, tenantID int64, code
 	if err != nil {
 		return ItemWithBody{}, err
 	}
-	return itemWithBodyFromRefRow(row)
+	return itemWithBodyFromRow(row)
 }
 
 // CountSharedItemsByType 按题型聚合共享资源库(已发布且共享,套用关键词,不套用题型)。
@@ -219,7 +213,7 @@ func (s *txStore) ListItems(ctx context.Context, tenantID int64, filter ItemList
 	}
 	out := make([]Item, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, itemFromRow(row))
+		out = append(out, itemFromRow(sqlcgen.ListContentItemsRow(row)))
 	}
 	return out, total, nil
 }
@@ -232,7 +226,7 @@ func (s *txStore) ListVersions(ctx context.Context, tenantID int64, code string)
 	}
 	out := make([]Item, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, itemFromRow(row))
+		out = append(out, itemFromRow(sqlcgen.ListContentItemsRow(row)))
 	}
 	return out, nil
 }
@@ -243,7 +237,7 @@ func (s *txStore) PublishItem(ctx context.Context, tenantID, id int64) (Item, er
 	if err != nil {
 		return Item{}, err
 	}
-	return itemFromRow(row), nil
+	return itemFromRow(sqlcgen.ListContentItemsRow(row)), nil
 }
 
 // DeprecateItem 弃用已发布内容。
@@ -252,7 +246,7 @@ func (s *txStore) DeprecateItem(ctx context.Context, tenantID, id int64) (Item, 
 	if err != nil {
 		return Item{}, err
 	}
-	return itemFromRow(row), nil
+	return itemFromRow(sqlcgen.ListContentItemsRow(row)), nil
 }
 
 // DeleteDraftItem 软删未引用草稿。
@@ -261,7 +255,7 @@ func (s *txStore) DeleteDraftItem(ctx context.Context, tenantID, id int64) (Item
 	if err != nil {
 		return Item{}, err
 	}
-	return itemFromRow(row), nil
+	return itemFromRow(sqlcgen.ListContentItemsRow(row)), nil
 }
 
 // SetVisibility 更新已发布内容可见性。
@@ -270,7 +264,7 @@ func (s *txStore) SetVisibility(ctx context.Context, tenantID, id int64, visibil
 	if err != nil {
 		return Item{}, err
 	}
-	return itemFromRow(row), nil
+	return itemFromRow(sqlcgen.ListContentItemsRow(row)), nil
 }
 
 // GetPublishedItemForUsage 读取可被业务引用的已发布内容版本。
@@ -279,7 +273,7 @@ func (s *txStore) GetPublishedItemForUsage(ctx context.Context, tenantID int64, 
 	if err != nil {
 		return Item{}, err
 	}
-	return itemFromRow(row), nil
+	return itemFromRow(sqlcgen.ListContentItemsRow(row)), nil
 }
 
 // ReplaceUsageRefs 替换业务来源持有的内容引用集合并刷新计数。
@@ -486,7 +480,7 @@ func (s *txStore) RandomPickItems(ctx context.Context, tenantID, viewerID int64,
 	}
 	out := make([]Item, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, itemFromRow(row))
+		out = append(out, itemFromRow(sqlcgen.ListContentItemsRow(row)))
 	}
 	return out, nil
 }

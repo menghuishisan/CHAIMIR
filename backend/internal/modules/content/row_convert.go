@@ -10,7 +10,7 @@ import (
 )
 
 // itemFromRow 转换内容外壳行。
-func itemFromRow(row sqlcgen.ContentItem) Item {
+func itemFromRow(row sqlcgen.ListContentItemsRow) Item {
 	return Item{
 		ID:              row.ID,
 		TenantID:        row.TenantID,
@@ -33,22 +33,14 @@ func itemFromRow(row sqlcgen.ContentItem) Item {
 	}
 }
 
-// itemWithBodyFromRefRow 转换按引用读取的内容快照。
-func itemWithBodyFromRefRow(row sqlcgen.GetContentItemWithBodyByRefRow) (ItemWithBody, error) {
+// itemWithBodyFromRow 仅在完整内容读取时解码正文，列表共用不含正文的元信息投影。
+func itemWithBodyFromRow(row sqlcgen.ContentItem) (ItemWithBody, error) {
 	body, err := decodeMap(row.Body)
 	if err != nil {
 		return ItemWithBody{}, err
 	}
-	return ItemWithBody{Item: itemFromRow(sqlcgen.ContentItem{ID: row.ID, TenantID: row.TenantID, Code: row.Code, Version: row.Version, Type: row.Type, Title: row.Title, CategoryID: row.CategoryID, Difficulty: row.Difficulty, Tags: row.Tags, KnowledgePoints: row.KnowledgePoints, AuthorID: row.AuthorID, AuthorType: row.AuthorType, Visibility: row.Visibility, Status: row.Status, UsageCount: row.UsageCount, VersionHash: row.VersionHash, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, DeletedAt: row.DeletedAt}), Body: body, SensitiveFields: cloneStrings(row.SensitiveFields)}, nil
-}
-
-// itemWithBodyFromIDRow 转换按 ID 读取的内容快照。
-func itemWithBodyFromIDRow(row sqlcgen.GetContentItemWithBodyByIDRow) (ItemWithBody, error) {
-	body, err := decodeMap(row.Body)
-	if err != nil {
-		return ItemWithBody{}, err
-	}
-	return ItemWithBody{Item: itemFromRow(sqlcgen.ContentItem{ID: row.ID, TenantID: row.TenantID, Code: row.Code, Version: row.Version, Type: row.Type, Title: row.Title, CategoryID: row.CategoryID, Difficulty: row.Difficulty, Tags: row.Tags, KnowledgePoints: row.KnowledgePoints, AuthorID: row.AuthorID, AuthorType: row.AuthorType, Visibility: row.Visibility, Status: row.Status, UsageCount: row.UsageCount, VersionHash: row.VersionHash, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, DeletedAt: row.DeletedAt}), Body: body, SensitiveFields: cloneStrings(row.SensitiveFields)}, nil
+	metadata := sqlcgen.ListContentItemsRow{ID: row.ID, TenantID: row.TenantID, Code: row.Code, Version: row.Version, Type: row.Type, Title: row.Title, CategoryID: row.CategoryID, Difficulty: row.Difficulty, Tags: row.Tags, KnowledgePoints: row.KnowledgePoints, AuthorID: row.AuthorID, AuthorType: row.AuthorType, Visibility: row.Visibility, Status: row.Status, UsageCount: row.UsageCount, VersionHash: row.VersionHash, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, DeletedAt: row.DeletedAt}
+	return ItemWithBody{Item: itemFromRow(metadata), Body: body, SensitiveFields: cloneStrings(row.SensitiveFields)}, nil
 }
 
 // categoryFromRow 转换分类行。

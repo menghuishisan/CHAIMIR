@@ -142,38 +142,6 @@ func (q *Queries) CountSharedContentItemsByType(ctx context.Context, keyword str
 	return items, nil
 }
 
-const createContentBody = `-- name: CreateContentBody :one
-INSERT INTO content_body (item_id, tenant_id, body, sensitive_fields, created_at, updated_at)
-VALUES ($1, $2, $3, $4, now(), now())
-RETURNING item_id, tenant_id, body, sensitive_fields, created_at, updated_at
-`
-
-type CreateContentBodyParams struct {
-	ItemID          int64    `json:"item_id"`
-	TenantID        int64    `json:"tenant_id"`
-	Body            []byte   `json:"body"`
-	SensitiveFields []string `json:"sensitive_fields"`
-}
-
-func (q *Queries) CreateContentBody(ctx context.Context, arg CreateContentBodyParams) (ContentBody, error) {
-	row := q.db.QueryRow(ctx, createContentBody,
-		arg.ItemID,
-		arg.TenantID,
-		arg.Body,
-		arg.SensitiveFields,
-	)
-	var i ContentBody
-	err := row.Scan(
-		&i.ItemID,
-		&i.TenantID,
-		&i.Body,
-		&i.SensitiveFields,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
 const createContentCategory = `-- name: CreateContentCategory :one
 INSERT INTO content_category (id, tenant_id, parent_id, name, sort, created_at, updated_at, deleted_at)
 SELECT $1, $2, $3, $4, $5, now(), now(), NULL
@@ -214,8 +182,8 @@ func (q *Queries) CreateContentCategory(ctx context.Context, arg CreateContentCa
 }
 
 const createContentItem = `-- name: CreateContentItem :one
-INSERT INTO content_item (id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, $15, now(), now(), NULL)
+INSERT INTO content_item (id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, body, sensitive_fields, created_at, updated_at, deleted_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, $15, $16, $17, now(), now(), NULL)
 ON CONFLICT (tenant_id, code, version) WHERE deleted_at IS NULL DO NOTHING
 RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
 `
@@ -236,9 +204,33 @@ type CreateContentItemParams struct {
 	Visibility      int16       `json:"visibility"`
 	Status          int16       `json:"status"`
 	VersionHash     string      `json:"version_hash"`
+	Body            []byte      `json:"body"`
+	SensitiveFields []string    `json:"sensitive_fields"`
 }
 
-func (q *Queries) CreateContentItem(ctx context.Context, arg CreateContentItemParams) (ContentItem, error) {
+type CreateContentItemRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) CreateContentItem(ctx context.Context, arg CreateContentItemParams) (CreateContentItemRow, error) {
 	row := q.db.QueryRow(ctx, createContentItem,
 		arg.ID,
 		arg.TenantID,
@@ -255,8 +247,10 @@ func (q *Queries) CreateContentItem(ctx context.Context, arg CreateContentItemPa
 		arg.Visibility,
 		arg.Status,
 		arg.VersionHash,
+		arg.Body,
+		arg.SensitiveFields,
 	)
-	var i ContentItem
+	var i CreateContentItemRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -473,9 +467,31 @@ type DeprecateContentItemParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) DeprecateContentItem(ctx context.Context, arg DeprecateContentItemParams) (ContentItem, error) {
+type DeprecateContentItemRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) DeprecateContentItem(ctx context.Context, arg DeprecateContentItemParams) (DeprecateContentItemRow, error) {
 	row := q.db.QueryRow(ctx, deprecateContentItem, arg.TenantID, arg.ID)
-	var i ContentItem
+	var i DeprecateContentItemRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -528,9 +544,31 @@ type GetContentItemForUpdateParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) GetContentItemForUpdate(ctx context.Context, arg GetContentItemForUpdateParams) (ContentItem, error) {
+type GetContentItemForUpdateRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) GetContentItemForUpdate(ctx context.Context, arg GetContentItemForUpdateParams) (GetContentItemForUpdateRow, error) {
 	row := q.db.QueryRow(ctx, getContentItemForUpdate, arg.TenantID, arg.ID)
-	var i ContentItem
+	var i GetContentItemForUpdateRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -557,9 +595,8 @@ func (q *Queries) GetContentItemForUpdate(ctx context.Context, arg GetContentIte
 
 const getContentItemWithBodyByID = `-- name: GetContentItemWithBodyByID :one
 SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, i.usage_count, i.version_hash, i.created_at, i.updated_at, i.deleted_at,
-       b.body, b.sensitive_fields
+       i.body, i.sensitive_fields
 FROM content_item i
-JOIN content_body b ON b.tenant_id = i.tenant_id AND b.item_id = i.id
 WHERE i.tenant_id = $1 AND i.id = $2 AND i.deleted_at IS NULL
 `
 
@@ -568,33 +605,9 @@ type GetContentItemWithBodyByIDParams struct {
 	ID       int64 `json:"id"`
 }
 
-type GetContentItemWithBodyByIDRow struct {
-	ID              int64              `json:"id"`
-	TenantID        int64              `json:"tenant_id"`
-	Code            string             `json:"code"`
-	Version         string             `json:"version"`
-	Type            int16              `json:"type"`
-	Title           string             `json:"title"`
-	CategoryID      pgtype.Int8        `json:"category_id"`
-	Difficulty      int16              `json:"difficulty"`
-	Tags            []string           `json:"tags"`
-	KnowledgePoints []string           `json:"knowledge_points"`
-	AuthorID        int64              `json:"author_id"`
-	AuthorType      int16              `json:"author_type"`
-	Visibility      int16              `json:"visibility"`
-	Status          int16              `json:"status"`
-	UsageCount      int32              `json:"usage_count"`
-	VersionHash     string             `json:"version_hash"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
-	Body            []byte             `json:"body"`
-	SensitiveFields []string           `json:"sensitive_fields"`
-}
-
-func (q *Queries) GetContentItemWithBodyByID(ctx context.Context, arg GetContentItemWithBodyByIDParams) (GetContentItemWithBodyByIDRow, error) {
+func (q *Queries) GetContentItemWithBodyByID(ctx context.Context, arg GetContentItemWithBodyByIDParams) (ContentItem, error) {
 	row := q.db.QueryRow(ctx, getContentItemWithBodyByID, arg.TenantID, arg.ID)
-	var i GetContentItemWithBodyByIDRow
+	var i ContentItem
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -623,9 +636,8 @@ func (q *Queries) GetContentItemWithBodyByID(ctx context.Context, arg GetContent
 
 const getContentItemWithBodyByRef = `-- name: GetContentItemWithBodyByRef :one
 SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, i.usage_count, i.version_hash, i.created_at, i.updated_at, i.deleted_at,
-       b.body, b.sensitive_fields
+       i.body, i.sensitive_fields
 FROM content_item i
-JOIN content_body b ON b.tenant_id = i.tenant_id AND b.item_id = i.id
 WHERE i.code = $1 AND i.version = $2 AND i.tenant_id = $3 AND i.deleted_at IS NULL
 `
 
@@ -635,33 +647,9 @@ type GetContentItemWithBodyByRefParams struct {
 	TenantID int64  `json:"tenant_id"`
 }
 
-type GetContentItemWithBodyByRefRow struct {
-	ID              int64              `json:"id"`
-	TenantID        int64              `json:"tenant_id"`
-	Code            string             `json:"code"`
-	Version         string             `json:"version"`
-	Type            int16              `json:"type"`
-	Title           string             `json:"title"`
-	CategoryID      pgtype.Int8        `json:"category_id"`
-	Difficulty      int16              `json:"difficulty"`
-	Tags            []string           `json:"tags"`
-	KnowledgePoints []string           `json:"knowledge_points"`
-	AuthorID        int64              `json:"author_id"`
-	AuthorType      int16              `json:"author_type"`
-	Visibility      int16              `json:"visibility"`
-	Status          int16              `json:"status"`
-	UsageCount      int32              `json:"usage_count"`
-	VersionHash     string             `json:"version_hash"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
-	Body            []byte             `json:"body"`
-	SensitiveFields []string           `json:"sensitive_fields"`
-}
-
-func (q *Queries) GetContentItemWithBodyByRef(ctx context.Context, arg GetContentItemWithBodyByRefParams) (GetContentItemWithBodyByRefRow, error) {
+func (q *Queries) GetContentItemWithBodyByRef(ctx context.Context, arg GetContentItemWithBodyByRefParams) (ContentItem, error) {
 	row := q.db.QueryRow(ctx, getContentItemWithBodyByRef, arg.Code, arg.Version, arg.TenantID)
-	var i GetContentItemWithBodyByRefRow
+	var i ContentItem
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -729,9 +717,31 @@ type GetPublishedContentItemForUsageParams struct {
 	TenantID int64  `json:"tenant_id"`
 }
 
-func (q *Queries) GetPublishedContentItemForUsage(ctx context.Context, arg GetPublishedContentItemForUsageParams) (ContentItem, error) {
+type GetPublishedContentItemForUsageRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) GetPublishedContentItemForUsage(ctx context.Context, arg GetPublishedContentItemForUsageParams) (GetPublishedContentItemForUsageRow, error) {
 	row := q.db.QueryRow(ctx, getPublishedContentItemForUsage, arg.Code, arg.Version, arg.TenantID)
-	var i ContentItem
+	var i GetPublishedContentItemForUsageRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -758,9 +768,8 @@ func (q *Queries) GetPublishedContentItemForUsage(ctx context.Context, arg GetPu
 
 const getVisibleContentItemWithBodyByID = `-- name: GetVisibleContentItemWithBodyByID :one
 SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, i.usage_count, i.version_hash, i.created_at, i.updated_at, i.deleted_at,
-       b.body, b.sensitive_fields
+       i.body, i.sensitive_fields
 FROM content_item i
-JOIN content_body b ON b.tenant_id = i.tenant_id AND b.item_id = i.id
 WHERE i.id = $2 AND i.deleted_at IS NULL
   AND (i.tenant_id = $1 OR (i.visibility = 3 AND i.status = 2))
 `
@@ -770,33 +779,9 @@ type GetVisibleContentItemWithBodyByIDParams struct {
 	ID       int64 `json:"id"`
 }
 
-type GetVisibleContentItemWithBodyByIDRow struct {
-	ID              int64              `json:"id"`
-	TenantID        int64              `json:"tenant_id"`
-	Code            string             `json:"code"`
-	Version         string             `json:"version"`
-	Type            int16              `json:"type"`
-	Title           string             `json:"title"`
-	CategoryID      pgtype.Int8        `json:"category_id"`
-	Difficulty      int16              `json:"difficulty"`
-	Tags            []string           `json:"tags"`
-	KnowledgePoints []string           `json:"knowledge_points"`
-	AuthorID        int64              `json:"author_id"`
-	AuthorType      int16              `json:"author_type"`
-	Visibility      int16              `json:"visibility"`
-	Status          int16              `json:"status"`
-	UsageCount      int32              `json:"usage_count"`
-	VersionHash     string             `json:"version_hash"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
-	Body            []byte             `json:"body"`
-	SensitiveFields []string           `json:"sensitive_fields"`
-}
-
-func (q *Queries) GetVisibleContentItemWithBodyByID(ctx context.Context, arg GetVisibleContentItemWithBodyByIDParams) (GetVisibleContentItemWithBodyByIDRow, error) {
+func (q *Queries) GetVisibleContentItemWithBodyByID(ctx context.Context, arg GetVisibleContentItemWithBodyByIDParams) (ContentItem, error) {
 	row := q.db.QueryRow(ctx, getVisibleContentItemWithBodyByID, arg.TenantID, arg.ID)
-	var i GetVisibleContentItemWithBodyByIDRow
+	var i ContentItem
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -895,7 +880,29 @@ type ListContentItemsParams struct {
 	Offset   int32  `json:"offset"`
 }
 
-func (q *Queries) ListContentItems(ctx context.Context, arg ListContentItemsParams) ([]ContentItem, error) {
+type ListContentItemsRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) ListContentItems(ctx context.Context, arg ListContentItemsParams) ([]ListContentItemsRow, error) {
 	rows, err := q.db.Query(ctx, listContentItems,
 		arg.TenantID,
 		arg.Column2,
@@ -916,9 +923,9 @@ func (q *Queries) ListContentItems(ctx context.Context, arg ListContentItemsPara
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ContentItem{}
+	items := []ListContentItemsRow{}
 	for rows.Next() {
-		var i ContentItem
+		var i ListContentItemsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -994,15 +1001,37 @@ type ListContentVersionsParams struct {
 	TenantID int64  `json:"tenant_id"`
 }
 
-func (q *Queries) ListContentVersions(ctx context.Context, arg ListContentVersionsParams) ([]ContentItem, error) {
+type ListContentVersionsRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) ListContentVersions(ctx context.Context, arg ListContentVersionsParams) ([]ListContentVersionsRow, error) {
 	rows, err := q.db.Query(ctx, listContentVersions, arg.Code, arg.TenantID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ContentItem{}
+	items := []ListContentVersionsRow{}
 	for rows.Next() {
-		var i ContentItem
+		var i ListContentVersionsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -1167,9 +1196,31 @@ type PublishContentItemParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) PublishContentItem(ctx context.Context, arg PublishContentItemParams) (ContentItem, error) {
+type PublishContentItemRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) PublishContentItem(ctx context.Context, arg PublishContentItemParams) (PublishContentItemRow, error) {
 	row := q.db.QueryRow(ctx, publishContentItem, arg.TenantID, arg.ID)
-	var i ContentItem
+	var i PublishContentItemRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -1215,7 +1266,29 @@ type RandomPickContentItemsParams struct {
 	ViewerID int64    `json:"viewer_id"`
 }
 
-func (q *Queries) RandomPickContentItems(ctx context.Context, arg RandomPickContentItemsParams) ([]ContentItem, error) {
+type RandomPickContentItemsRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) RandomPickContentItems(ctx context.Context, arg RandomPickContentItemsParams) ([]RandomPickContentItemsRow, error) {
 	rows, err := q.db.Query(ctx, randomPickContentItems,
 		arg.TenantID,
 		arg.Column2,
@@ -1228,9 +1301,9 @@ func (q *Queries) RandomPickContentItems(ctx context.Context, arg RandomPickCont
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ContentItem{}
+	items := []RandomPickContentItemsRow{}
 	for rows.Next() {
-		var i ContentItem
+		var i RandomPickContentItemsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -1278,9 +1351,31 @@ type RefreshContentUsageCountParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) RefreshContentUsageCount(ctx context.Context, arg RefreshContentUsageCountParams) (ContentItem, error) {
+type RefreshContentUsageCountRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) RefreshContentUsageCount(ctx context.Context, arg RefreshContentUsageCountParams) (RefreshContentUsageCountRow, error) {
 	row := q.db.QueryRow(ctx, refreshContentUsageCount, arg.TenantID, arg.ID)
-	var i ContentItem
+	var i RefreshContentUsageCountRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -1318,9 +1413,31 @@ type SetContentVisibilityParams struct {
 	Visibility int16 `json:"visibility"`
 }
 
-func (q *Queries) SetContentVisibility(ctx context.Context, arg SetContentVisibilityParams) (ContentItem, error) {
+type SetContentVisibilityRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) SetContentVisibility(ctx context.Context, arg SetContentVisibilityParams) (SetContentVisibilityRow, error) {
 	row := q.db.QueryRow(ctx, setContentVisibility, arg.TenantID, arg.ID, arg.Visibility)
-	var i ContentItem
+	var i SetContentVisibilityRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -1357,9 +1474,31 @@ type SoftDeleteDraftContentItemParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) SoftDeleteDraftContentItem(ctx context.Context, arg SoftDeleteDraftContentItemParams) (ContentItem, error) {
+type SoftDeleteDraftContentItemRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) SoftDeleteDraftContentItem(ctx context.Context, arg SoftDeleteDraftContentItemParams) (SoftDeleteDraftContentItemRow, error) {
 	row := q.db.QueryRow(ctx, softDeleteDraftContentItem, arg.TenantID, arg.ID)
-	var i ContentItem
+	var i SoftDeleteDraftContentItemRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -1380,41 +1519,6 @@ func (q *Queries) SoftDeleteDraftContentItem(ctx context.Context, arg SoftDelete
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DeletedAt,
-	)
-	return i, err
-}
-
-const updateContentBody = `-- name: UpdateContentBody :one
-UPDATE content_body
-SET body = $3,
-    sensitive_fields = $4,
-    updated_at = now()
-WHERE tenant_id = $1 AND item_id = $2
-RETURNING item_id, tenant_id, body, sensitive_fields, created_at, updated_at
-`
-
-type UpdateContentBodyParams struct {
-	TenantID        int64    `json:"tenant_id"`
-	ItemID          int64    `json:"item_id"`
-	Body            []byte   `json:"body"`
-	SensitiveFields []string `json:"sensitive_fields"`
-}
-
-func (q *Queries) UpdateContentBody(ctx context.Context, arg UpdateContentBodyParams) (ContentBody, error) {
-	row := q.db.QueryRow(ctx, updateContentBody,
-		arg.TenantID,
-		arg.ItemID,
-		arg.Body,
-		arg.SensitiveFields,
-	)
-	var i ContentBody
-	err := row.Scan(
-		&i.ItemID,
-		&i.TenantID,
-		&i.Body,
-		&i.SensitiveFields,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -1476,6 +1580,8 @@ SET title = $3,
     knowledge_points = $7,
     visibility = $8,
     version_hash = $9,
+    body = $10,
+    sensitive_fields = $11,
     updated_at = now()
 WHERE tenant_id = $1 AND id = $2 AND status = 1 AND deleted_at IS NULL
 RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
@@ -1491,9 +1597,33 @@ type UpdateDraftContentItemParams struct {
 	KnowledgePoints []string    `json:"knowledge_points"`
 	Visibility      int16       `json:"visibility"`
 	VersionHash     string      `json:"version_hash"`
+	Body            []byte      `json:"body"`
+	SensitiveFields []string    `json:"sensitive_fields"`
 }
 
-func (q *Queries) UpdateDraftContentItem(ctx context.Context, arg UpdateDraftContentItemParams) (ContentItem, error) {
+type UpdateDraftContentItemRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) UpdateDraftContentItem(ctx context.Context, arg UpdateDraftContentItemParams) (UpdateDraftContentItemRow, error) {
 	row := q.db.QueryRow(ctx, updateDraftContentItem,
 		arg.TenantID,
 		arg.ID,
@@ -1504,8 +1634,10 @@ func (q *Queries) UpdateDraftContentItem(ctx context.Context, arg UpdateDraftCon
 		arg.KnowledgePoints,
 		arg.Visibility,
 		arg.VersionHash,
+		arg.Body,
+		arg.SensitiveFields,
 	)
-	var i ContentItem
+	var i UpdateDraftContentItemRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,

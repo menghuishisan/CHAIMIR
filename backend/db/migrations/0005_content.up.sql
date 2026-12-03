@@ -31,22 +31,14 @@ CREATE TABLE IF NOT EXISTS content_item (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     deleted_at TIMESTAMPTZ,
+    body JSONB NOT NULL DEFAULT '{}'::jsonb,
+    sensitive_fields TEXT[] NOT NULL DEFAULT '{}',
     UNIQUE (tenant_id, id),
     FOREIGN KEY (tenant_id, author_id) REFERENCES account(tenant_id, id),
     FOREIGN KEY (tenant_id, category_id) REFERENCES content_category(tenant_id, id)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS uk_content_item_code_version_active ON content_item(tenant_id, code, version) WHERE deleted_at IS NULL;
-
-CREATE TABLE IF NOT EXISTS content_body (
-    item_id BIGINT PRIMARY KEY,
-    tenant_id BIGINT NOT NULL REFERENCES tenant(id),
-    body JSONB NOT NULL DEFAULT '{}'::jsonb,
-    sensitive_fields TEXT[] NOT NULL DEFAULT '{}',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    FOREIGN KEY (tenant_id, item_id) REFERENCES content_item(tenant_id, id) ON DELETE CASCADE
-);
 
 CREATE TABLE IF NOT EXISTS content_usage_ref (
     id BIGINT PRIMARY KEY,
@@ -101,7 +93,6 @@ CREATE INDEX IF NOT EXISTS idx_paper_item_paper_seq ON paper_item(tenant_id, pap
 
 ALTER TABLE content_category ENABLE ROW LEVEL SECURITY;
 ALTER TABLE content_item ENABLE ROW LEVEL SECURITY;
-ALTER TABLE content_body ENABLE ROW LEVEL SECURITY;
 ALTER TABLE content_usage_ref ENABLE ROW LEVEL SECURITY;
 ALTER TABLE paper ENABLE ROW LEVEL SECURITY;
 ALTER TABLE paper_item ENABLE ROW LEVEL SECURITY;
@@ -113,14 +104,6 @@ CREATE POLICY content_item_select_tenant_or_shared_rls ON content_item FOR SELEC
 CREATE POLICY content_item_insert_tenant_rls ON content_item FOR INSERT WITH CHECK (tenant_id = current_setting('app.tenant_id')::BIGINT);
 CREATE POLICY content_item_update_tenant_rls ON content_item FOR UPDATE USING (tenant_id = current_setting('app.tenant_id')::BIGINT) WITH CHECK (tenant_id = current_setting('app.tenant_id')::BIGINT);
 CREATE POLICY content_item_delete_tenant_rls ON content_item FOR DELETE USING (tenant_id = current_setting('app.tenant_id')::BIGINT);
-CREATE POLICY content_body_select_tenant_or_shared_rls ON content_body FOR SELECT USING (
-    tenant_id = current_setting('app.tenant_id')::BIGINT OR EXISTS (
-        SELECT 1 FROM content_item ci WHERE ci.tenant_id = content_body.tenant_id AND ci.id = content_body.item_id AND ci.visibility = 3 AND ci.status = 2 AND ci.deleted_at IS NULL
-    )
-);
-CREATE POLICY content_body_insert_tenant_rls ON content_body FOR INSERT WITH CHECK (tenant_id = current_setting('app.tenant_id')::BIGINT);
-CREATE POLICY content_body_update_tenant_rls ON content_body FOR UPDATE USING (tenant_id = current_setting('app.tenant_id')::BIGINT) WITH CHECK (tenant_id = current_setting('app.tenant_id')::BIGINT);
-CREATE POLICY content_body_delete_tenant_rls ON content_body FOR DELETE USING (tenant_id = current_setting('app.tenant_id')::BIGINT);
 CREATE POLICY content_usage_ref_tenant_rls ON content_usage_ref USING (tenant_id = current_setting('app.tenant_id')::BIGINT) WITH CHECK (tenant_id = current_setting('app.tenant_id')::BIGINT);
 CREATE POLICY paper_tenant_rls ON paper USING (tenant_id = current_setting('app.tenant_id')::BIGINT) WITH CHECK (tenant_id = current_setting('app.tenant_id')::BIGINT);
 CREATE POLICY paper_item_tenant_rls ON paper_item USING (tenant_id = current_setting('app.tenant_id')::BIGINT) WITH CHECK (tenant_id = current_setting('app.tenant_id')::BIGINT);

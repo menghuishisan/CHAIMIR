@@ -1,13 +1,8 @@
 -- name: CreateContentItem :one
-INSERT INTO content_item (id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, $15, now(), now(), NULL)
+INSERT INTO content_item (id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, body, sensitive_fields, created_at, updated_at, deleted_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, $15, $16, $17, now(), now(), NULL)
 ON CONFLICT (tenant_id, code, version) WHERE deleted_at IS NULL DO NOTHING
 RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at;
-
--- name: CreateContentBody :one
-INSERT INTO content_body (item_id, tenant_id, body, sensitive_fields, created_at, updated_at)
-VALUES ($1, $2, $3, $4, now(), now())
-RETURNING item_id, tenant_id, body, sensitive_fields, created_at, updated_at;
 
 -- name: UpdateDraftContentItem :one
 UPDATE content_item
@@ -18,17 +13,11 @@ SET title = $3,
     knowledge_points = $7,
     visibility = $8,
     version_hash = $9,
+    body = $10,
+    sensitive_fields = $11,
     updated_at = now()
 WHERE tenant_id = $1 AND id = $2 AND status = 1 AND deleted_at IS NULL
 RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at;
-
--- name: UpdateContentBody :one
-UPDATE content_body
-SET body = $3,
-    sensitive_fields = $4,
-    updated_at = now()
-WHERE tenant_id = $1 AND item_id = $2
-RETURNING item_id, tenant_id, body, sensitive_fields, created_at, updated_at;
 
 -- name: GetContentItemForUpdate :one
 SELECT id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
@@ -38,23 +27,20 @@ FOR UPDATE;
 
 -- name: GetContentItemWithBodyByRef :one
 SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, i.usage_count, i.version_hash, i.created_at, i.updated_at, i.deleted_at,
-       b.body, b.sensitive_fields
+       i.body, i.sensitive_fields
 FROM content_item i
-JOIN content_body b ON b.tenant_id = i.tenant_id AND b.item_id = i.id
 WHERE i.code = $1 AND i.version = $2 AND i.tenant_id = $3 AND i.deleted_at IS NULL;
 
 -- name: GetContentItemWithBodyByID :one
 SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, i.usage_count, i.version_hash, i.created_at, i.updated_at, i.deleted_at,
-       b.body, b.sensitive_fields
+       i.body, i.sensitive_fields
 FROM content_item i
-JOIN content_body b ON b.tenant_id = i.tenant_id AND b.item_id = i.id
 WHERE i.tenant_id = $1 AND i.id = $2 AND i.deleted_at IS NULL;
 
 -- name: GetVisibleContentItemWithBodyByID :one
 SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, i.usage_count, i.version_hash, i.created_at, i.updated_at, i.deleted_at,
-       b.body, b.sensitive_fields
+       i.body, i.sensitive_fields
 FROM content_item i
-JOIN content_body b ON b.tenant_id = i.tenant_id AND b.item_id = i.id
 WHERE i.id = $2 AND i.deleted_at IS NULL
   AND (i.tenant_id = $1 OR (i.visibility = 3 AND i.status = 2));
 

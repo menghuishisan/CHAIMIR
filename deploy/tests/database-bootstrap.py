@@ -439,6 +439,60 @@ def sqlc_query(module, name):
     return query.strip()
 
 
+def verify_content_version_storage(sql):
+    create = sqlc_query("content", "CreateContentItem")
+    update = sqlc_query("content", "UpdateDraftContentItem")
+    visible = sqlc_query("content", "GetVisibleContentItemWithBodyByID")
+    listing = sqlc_query("content", "ListContentItems")
+    sql(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+PREPARE create_content AS {create}
+PREPARE update_content AS {update}
+PREPARE visible_content AS {visible}
+PREPARE listed_content AS {listing}
+CREATE TEMP TABLE content_version_owner AS
+SELECT author_id FROM content_item WHERE code = 'quiz-bft-safety-liveness' AND tenant_id = {SCHOOL_ID};
+DO $$
+DECLARE
+    owner_id bigint := (SELECT author_id FROM content_version_owner);
+    item_row record;
+BEGIN
+    IF owner_id IS NULL THEN RAISE EXCEPTION 'acceptance content version was not seeded'; END IF;
+    EXECUTE format($q$EXECUTE create_content(1, {SCHOOL_ID}, 'ci-content-version', '1.0.0',
+        3, 'Draft', NULL, 2, '{{}}', '{{}}', %s, 1, 2, 1, 'draft', '{{"answer":1}}', '{{answer}}')$q$,
+        owner_id) INTO item_row;
+    IF item_row.id IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'content version was not created'; END IF;
+    EXECUTE $q$EXECUTE update_content({SCHOOL_ID}, 1, 'Revised', NULL, 2, '{{}}', '{{}}',
+        3, 'revised', '{{"answer":2}}', '{{answer}}')$q$ INTO item_row;
+    EXECUTE 'EXECUTE visible_content({SCHOOL_ID}, 1)' INTO item_row;
+    IF item_row.title IS DISTINCT FROM 'Revised' OR item_row.version_hash IS DISTINCT FROM 'revised'
+       OR item_row.body IS DISTINCT FROM '{{"answer":2}}'::jsonb
+       OR item_row.sensitive_fields IS DISTINCT FROM ARRAY['answer'] THEN
+        RAISE EXCEPTION 'content metadata, body and sensitive paths did not change together';
+    END IF;
+    EXECUTE format($q$EXECUTE listed_content({SCHOOL_ID}, 0, 0, 0, '', '', 'ci-content-version',
+        0, 0, 0, false, %s, 5, 0)$q$, owner_id) INTO item_row;
+    IF item_row.id IS DISTINCT FROM 1 OR to_jsonb(item_row) ?| ARRAY['body', 'sensitive_fields'] THEN
+        RAISE EXCEPTION 'list did not return the content metadata-only projection';
+    END IF;
+    PERFORM set_config('app.tenant_id', '2', true);
+    EXECUTE 'EXECUTE visible_content(2, 1)' INTO item_row;
+    IF item_row.id IS NOT NULL OR EXISTS (SELECT FROM content_item WHERE id = 1) THEN
+        RAISE EXCEPTION 'another school read the shared draft';
+    END IF;
+    PERFORM set_config('app.tenant_id', '{SCHOOL_ID}', true);
+    UPDATE content_item SET status = 2 WHERE id = 1;
+    PERFORM set_config('app.tenant_id', '2', true);
+    EXECUTE 'EXECUTE visible_content(2, 1)' INTO item_row;
+    IF item_row.id IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'published shared content was hidden'; END IF;
+    UPDATE content_item SET body = '{{}}' WHERE id = 1;
+    IF FOUND THEN RAISE EXCEPTION 'another school changed shared content'; END IF;
+END $$;
+ROLLBACK;
+""", application=True)
+
+
 def verify_sandbox_idle_lock_skip(sql, connection, maintenance_role):
     command, env = connection
     first_id = 9223000000000004200
@@ -1519,6 +1573,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
     verify_sandbox_start_recovery(sql, sandbox_role)
     verify_sandbox_idle_lock_skip(sql, sql_connection(), sandbox_role)
     seeded = verify_seed()
+    verify_content_version_storage(sql)
     verify_inbox_unread(sql, notify_role)
     verify_submission_read(sql)
     verify_announcement_visibility(sql)
