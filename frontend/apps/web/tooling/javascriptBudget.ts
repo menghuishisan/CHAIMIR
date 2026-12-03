@@ -1,5 +1,5 @@
 import { resolve } from 'node:path'
-import { normalizePath, type Plugin, type Rollup } from 'vite'
+import { normalizePath, type Plugin, type Rolldown } from 'vite'
 
 const ordinaryLimit = 550_000
 const editorLimit = 3_400_000
@@ -9,8 +9,8 @@ const languageWorkerLimits = new Map([
   ['typescript/ts.worker.js', 6_150_000],
 ])
 
-function staticClosure(entries: Rollup.OutputChunk[], chunks: Map<string, Rollup.OutputChunk>) {
-  const visited = new Set<Rollup.OutputChunk>()
+function staticClosure(entries: Rolldown.OutputChunk[], chunks: Map<string, Rolldown.OutputChunk>) {
+  const visited = new Set<Rolldown.OutputChunk>()
   const pending = [...entries]
   while (pending.length) {
     const chunk = pending.pop()!
@@ -24,7 +24,7 @@ function staticClosure(entries: Rollup.OutputChunk[], chunks: Map<string, Rollup
   return visited
 }
 
-function checkBytes(context: Rollup.PluginContext, label: string, chunks: Iterable<Rollup.OutputChunk>, limit: number) {
+function checkBytes(context: Rolldown.PluginContext, label: string, chunks: Iterable<Rolldown.OutputChunk>, limit: number) {
   let size = 0
   for (const chunk of chunks) size += Buffer.byteLength(chunk.code)
   if (size > limit) context.error(`${label}: ${size} B exceeds the JavaScript budget of ${limit} B`)

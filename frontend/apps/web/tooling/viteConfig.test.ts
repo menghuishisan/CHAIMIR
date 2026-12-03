@@ -11,9 +11,9 @@ import { webJavaScriptBudget, workerJavaScriptBudget } from './javascriptBudget'
 const configFile = fileURLToPath(new URL('../vite.config.ts', import.meta.url))
 
 test('only Vite preview loads the production frontend security headers, without HSTS', async () => {
-  const build = await loadConfigFromFile({ command: 'build', mode: 'production', isPreview: false }, configFile)
-  const dev = await loadConfigFromFile({ command: 'serve', mode: 'development', isPreview: false }, configFile)
-  const preview = await loadConfigFromFile({ command: 'serve', mode: 'production', isPreview: true }, configFile)
+  const build = await loadConfigFromFile({ command: 'build', mode: 'production', isPreview: false }, configFile, undefined, undefined, undefined, 'native')
+  const dev = await loadConfigFromFile({ command: 'serve', mode: 'development', isPreview: false }, configFile, undefined, undefined, undefined, 'native')
+  const preview = await loadConfigFromFile({ command: 'serve', mode: 'production', isPreview: true }, configFile, undefined, undefined, undefined, 'native')
 
   assert.ok(build)
   assert.ok(dev)

@@ -1,6 +1,7 @@
 {
   "name": "@chaimir/ui",
   "version": "0.2.0",
+  "sideEffects": ["**/*.css"],
   "description": "Chaimir 设计系统(墨玉体系):Tailwind v4 令牌 + Radix 底座组件库",
   "main": "./src/index.ts",
   "types": "./src/index.ts",
@@ -42,7 +43,7 @@
   "devDependencies": {
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
-    "tailwindcss": "^4.1.0",
+    "tailwindcss": "4.3.5",
     "typescript": "^5.4.5"
   },
   "peerDependencies": {

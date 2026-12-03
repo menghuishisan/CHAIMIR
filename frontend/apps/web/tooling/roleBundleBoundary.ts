@@ -38,7 +38,7 @@ export function roleBundleBoundary(): Plugin {
         for (const name of chunk.dynamicImports) {
           const target = chunks.get(name)
           if (!target) continue
-          // Rollup can combine a lazy section with its navigation and omit the facade ID.
+          // A lazy section can share its chunk with navigation and omit the facade ID.
           const targetModules = new Set(target.moduleIds)
           const edges = chunk.moduleIds.flatMap(importer =>
             (this.getModuleInfo(importer)?.dynamicallyImportedIds ?? [])

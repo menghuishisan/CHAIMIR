@@ -1,15 +1,15 @@
 import { defineConfig } from 'vite'
 import type { Plugin } from 'vite'
-import { fontAssetsPlugin } from './tooling/fontAssets'
-import { webJavaScriptBudget, workerJavaScriptBudget } from './tooling/javascriptBudget'
-import { roleBundleBoundary } from './tooling/roleBundleBoundary'
+import { fontAssetsPlugin } from './tooling/fontAssets.ts'
+import { webJavaScriptBudget, workerJavaScriptBudget } from './tooling/javascriptBudget.ts'
+import { roleBundleBoundary } from './tooling/roleBundleBoundary.ts'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'path'
 
-const resolveUI = createRequire(path.resolve(__dirname, '../../packages/ui/package.json')).resolve
+const resolveUI = createRequire(path.resolve(import.meta.dirname, '../../packages/ui/package.json')).resolve
 const fonts = [
   { name: 'noto-sans-sc', stylesheet: resolveUI('@fontsource-variable/noto-sans-sc') },
   { name: 'jetbrains-mono', stylesheet: resolveUI('@fontsource-variable/jetbrains-mono') },
@@ -22,7 +22,7 @@ const fonts = [
  * dev 入口保留 Vite React 预注入与 HMR 所需的开发协议，正式验收使用 HTTPS Ingress。
  */
 function readFrontendSecurityHeaders(): Record<string, string> {
-  const configPath = path.resolve(__dirname, '../../../images/service/frontend/security-headers.conf')
+  const configPath = path.resolve(import.meta.dirname, '../../../images/service/frontend/security-headers.conf')
   const config = fs.readFileSync(configPath, 'utf8')
   const headers: Record<string, string> = {}
   const declaration = /^\s*add_header\s+([A-Za-z0-9-]+)\s+"([^"]*)"\s+always;\s*$/gm
@@ -59,7 +59,7 @@ export default defineConfig(({ isPreview }) => ({
   envPrefix: [],
   // Tailwind 插件的 Lightning CSS 优化与 Vite 生产 CSS 处理重复;
   // 关闭前者,保留 Vite 单一 CSS 产物链,避免 Alpine 构建基座重复执行原生优化。
-  plugins: [roleBundleBoundary(), webJavaScriptBudget(path.resolve(__dirname, '../../packages/ide/src')), fontAssetsPlugin(fonts), react(), ...tailwindAppStylesPlugins()],
+  plugins: [roleBundleBoundary(), webJavaScriptBudget(path.resolve(import.meta.dirname, '../../packages/ide/src')), fontAssetsPlugin(fonts), react(), ...tailwindAppStylesPlugins()],
   worker: { plugins: () => [workerJavaScriptBudget()] },
   ...(isPreview && { preview: { headers: readFrontendSecurityHeaders() } }),
   // 路径别名不设:tsconfig 未声明对应 paths,只在 Vite 侧配别名会让 tsc 与打包解析结果不一致;
