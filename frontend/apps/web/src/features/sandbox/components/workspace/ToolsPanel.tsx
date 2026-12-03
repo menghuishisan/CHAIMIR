@@ -243,6 +243,7 @@ export function WebToolPanel({
       </div>
     )
   }
+  /* eslint-disable @eslint-react/dom-no-unsafe-iframe-sandbox -- Runtime config rejects the platform origin; src is a ticketed URL on the separate tool origin. */
   return (
     <iframe
       src={src}
@@ -252,6 +253,7 @@ export function WebToolPanel({
       className="h-full w-full border-0 bg-dark-surface"
     />
   )
+  /* eslint-enable @eslint-react/dom-no-unsafe-iframe-sandbox */
 }
 
 function ToolReadinessNotice({

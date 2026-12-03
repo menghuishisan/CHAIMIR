@@ -1,11 +1,9 @@
-// eslint.config 文件定义前端工作区共享的 TypeScript/React 静态检查规则。
-
-const js = require('@eslint/js')
-const tsParser = require('@typescript-eslint/parser')
-const tsPlugin = require('@typescript-eslint/eslint-plugin')
-const globals = require('globals')
-const reactPlugin = require('eslint-plugin-react')
-const reactHooksPlugin = require('eslint-plugin-react-hooks')
+import react from '@eslint-react/eslint-plugin'
+import js from '@eslint/js'
+import { defineConfig, globalIgnores } from 'eslint/config'
+import reactHooks from 'eslint-plugin-react-hooks'
+import globals from 'globals'
+import tseslint from 'typescript-eslint'
 
 const webOwners = [
   {
@@ -33,20 +31,15 @@ const webOwners = [
   },
 ]
 
-module.exports = [
+export default defineConfig(
+  globalIgnores([
+    '**/dist/',
+    '**/build/',
+    'packages/sim-sdk/src/protocol.generated.ts',
+  ]),
   {
-    ignores: [
-      '**/dist/**',
-      '**/build/**',
-      '**/node_modules/**',
-      'packages/sim-sdk/src/protocol.generated.ts',
-      '**/*.config.js',
-      '**/*.config.ts',
-    ],
-  },
-  js.configs.recommended,
-  {
-    files: ['**/*.{js,cjs,mjs}'],
+    files: ['**/*.{js,cjs,mjs,ts,tsx}'],
+    extends: [js.configs.recommended],
     languageOptions: {
       globals: {
         ...globals.browser,
@@ -56,41 +49,13 @@ module.exports = [
   },
   {
     files: ['**/*.{ts,tsx}'],
-    languageOptions: {
-      parser: tsParser,
-      parserOptions: {
-        ecmaVersion: 2020,
-        sourceType: 'module',
-        ecmaFeatures: {
-          jsx: true,
-        },
-      },
-      globals: {
-        ...globals.browser,
-        ...globals.node,
-      },
-    },
-    plugins: {
-      '@typescript-eslint': tsPlugin,
-      react: reactPlugin,
-      'react-hooks': reactHooksPlugin,
-    },
-    settings: {
-      react: {
-        version: '19.2',
-      },
-    },
+    extends: [tseslint.configs.recommended],
+    plugins: { 'react-hooks': reactHooks },
     rules: {
-      ...reactPlugin.configs.recommended.rules,
-      ...tsPlugin.configs.recommended.rules,
-      'no-undef': 'off',
-      'react/react-in-jsx-scope': 'off',
-      'react/prop-types': 'off',
       'react-hooks/rules-of-hooks': 'error',
       'react-hooks/exhaustive-deps': 'warn',
-      // React 19.2:派生状态不得在 Effect 中同步写回，强制把数据流收敛到事件处理或渲染计算。
       'react-hooks/set-state-in-effect': 'error',
-      '@typescript-eslint/no-explicit-any': 'warn',
+      'react-hooks/set-state-in-render': 'error',
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
 
       // FE-1:禁止裸 hex 颜色,颜色必须来自 CSS 变量令牌。
@@ -116,6 +81,11 @@ module.exports = [
         },
       ],
     },
+  },
+  {
+    files: ['**/*.tsx'],
+    extends: [react.configs.jsx, react.configs.dom],
+    rules: { '@eslint-react/no-missing-key': 'error' },
   },
   ...[[], ...webOwners.flatMap(({ allowed }) => allowed.length ? [allowed] : [])].map((allowed) => ({
     files: allowed.length ? allowed : ['apps/web/src/**/*.{ts,tsx}'],
@@ -150,4 +120,4 @@ module.exports = [
       }],
     },
   },
-]
+)
