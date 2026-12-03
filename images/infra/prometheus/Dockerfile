@@ -15,7 +15,7 @@ USER root
 RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
     export http_proxy="${HTTP_PROXY}" https_proxy="${HTTPS_PROXY}" no_proxy="${NO_PROXY}" \
     && for attempt in 1 2 3 4 5 6 7 8; do \
-        apk add --cache-dir /var/cache/apk --update-cache bash=5.3.3-r1 gzip=1.14-r3 && break; \
+        apk add --cache-dir /var/cache/apk --update-cache bash=5.3.9-r1 gzip=1.15-r0 && break; \
         if [ "${attempt}" -eq 8 ]; then exit 1; fi; \
         sleep $((attempt * 3)); \
     done

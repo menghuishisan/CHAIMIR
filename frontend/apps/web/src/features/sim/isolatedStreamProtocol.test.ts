@@ -24,7 +24,7 @@ function fixture() {
       if (writable) commands.push(JSON.parse(data))
       return writable
     }),
-    get view() { return views.at(-1) },
+    get view(): StreamView | undefined { return views[views.length - 1] },
     commands,
   }
 }
@@ -59,7 +59,8 @@ test('a repeated ready cannot acknowledge a command or change the last frame', (
   assert.equal(stream.view?.frame, previous)
   assert.deepEqual(stream.commands, [step])
   stream.reset()
-  assert.deepEqual(stream.view, {})
+  const resetView = stream.view
+  assert.deepEqual(resetView, {})
   stream.send(step)
   stream.receive({ ...ready, event_count: 4 })
   assert.equal(stream.view?.frame?.eventCount, 4)

@@ -1,3 +1,16 @@
 packages:
   - 'packages/*'
   - 'apps/*'
+
+engineStrict: true
+
+overrides:
+  'brace-expansion@<1.1.18': '1.1.18'
+  'brace-expansion@>=2.0.0 <2.1.4': '2.1.4'
+
+allowBuilds:
+  esbuild: true
+
+minimumReleaseAgeExclude:
+  # The security upgrade was published within pnpm's default release-age window.
+  - axios@1.22.0

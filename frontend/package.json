@@ -16,7 +16,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
-    "@types/node": "^20.14.0",
+    "@types/node": "26.6.11",
     "@typescript-eslint/eslint-plugin": "^8.67.0",
     "@typescript-eslint/parser": "^8.67.0",
     "ajv": "8.20.0",
@@ -31,15 +31,8 @@
     "turbo": "^2.0.4",
     "typescript": "^5.4.5"
   },
-  "packageManager": "pnpm@9.1.0",
+  "packageManager": "pnpm@12.25.1",
   "engines": {
-    "node": ">=24.0.0 <25.0.0",
-    "pnpm": ">=9.0.0"
-  },
-  "pnpm": {
-    "overrides": {
-      "brace-expansion@<1.1.18": "1.1.18",
-      "brace-expansion@>=2.0.0 <2.1.4": "2.1.4"
-    }
+    "node": "26.14.0"
   }
 }

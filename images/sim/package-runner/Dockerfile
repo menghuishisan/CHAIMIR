@@ -15,8 +15,7 @@ WORKDIR /src/frontend
 COPY frontend/package.json ./
 
 # 使用仓库声明的 pnpm 版本,避免 CI 与本地工具链分叉。
-RUN corepack enable \
-    && for attempt in 1 2 3 4 5; do \
+RUN for attempt in 1 2 3 4 5; do \
         if corepack install; then break; fi; \
         if [ "$attempt" -eq 5 ]; then exit 1; fi; \
         sleep $((attempt * 3)); \
@@ -41,7 +40,9 @@ LABEL org.opencontainers.image.description="Chaimir M4 extension simulation pack
 
 USER root
 # 运行器只执行 Node 入口,不需要 npm/npx;移除包管理器及其依赖,避免把构建期漏洞带入运行层。
-RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+        /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/pnpm /usr/local/bin/pnpx \
+        /usr/local/bin/yarn /usr/local/bin/yarnpkg \
     && mkdir -p /opt/sim-runner /tmp/sim-bundle \
     && chown -R chaimir:chaimir /opt/sim-runner /tmp/sim-bundle
 

@@ -15,7 +15,6 @@ COPY frontend/package.json ./
 
 # 使用仓库声明的 pnpm 版本构建唯一 Web 应用,避免 CI 与本地工具链分叉。
 RUN export http_proxy="${HTTP_PROXY}" https_proxy="${HTTPS_PROXY}" no_proxy="${NO_PROXY}" \
-    && corepack enable \
     && for attempt in 1 2 3 4 5; do \
         if corepack install; then break; fi; \
         if [ "$attempt" -eq 5 ]; then exit 1; fi; \
