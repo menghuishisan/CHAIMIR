@@ -1,11 +1,11 @@
 /**
- * Menu:下拉菜单(@radix-ui/react-dropdown-menu 组合封装)。
+ * Menu:下拉菜单(Radix DropdownMenu 组合封装)。
  * 组合导出:Menu(Root)/ MenuTrigger / MenuContent / MenuItem / MenuLabel / MenuSeparator。
  * 键盘导航、typeahead、焦点管理由 Radix 保证。
  * 动效:pop-in / pop-out,transform-origin 对齐触发点(Radix 变量);
  * 定位 transform 由 Radix popper wrapper 独占,动画只写在 Content(§4.3)。
  */
-import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu'
+import { DropdownMenu as DropdownMenuPrimitive } from 'radix-ui'
 import type { LucideIcon } from 'lucide-react'
 import { forwardRef, type ComponentPropsWithoutRef, type ElementRef } from 'react'
 import { cn } from '../../lib/cn'

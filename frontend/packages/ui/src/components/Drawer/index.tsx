@@ -1,5 +1,5 @@
 /**
- * Drawer:抽屉/底部 Sheet(@radix-ui/react-dialog 变体封装)。
+ * Drawer:抽屉/底部 Sheet(Radix Dialog 变体封装)。
  * side=right(默认):右侧全高抽屉,承载详情/编辑等次级流程;
  * side=left:左侧全高抽屉,窄屏导航专用(应用壳侧栏抽屉化,§6.4);
  * side=bottom:窄屏底部 Sheet,顶部圆角,高度随内容、上限 88vh。
@@ -9,7 +9,7 @@
  * 焦点陷阱、Esc、遮罩关闭由 Radix 保证;动效 slide-in/out(出场短于入场),
  * 位移动画独占 Content 的 transform,定位用 inset,不冲突(§4.3)。
  */
-import * as DialogPrimitive from "@radix-ui/react-dialog";
+import { Dialog as DialogPrimitive } from "radix-ui";
 import { cva, type VariantProps } from "class-variance-authority";
 import { X } from "lucide-react";
 import {

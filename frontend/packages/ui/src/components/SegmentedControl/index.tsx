@@ -4,7 +4,7 @@
  * 深色面板(沉浸式工作台,§7.1)传 onDark,改用墨底语义令牌,不在页面里另拼一套配色。
  * 单选语义与方向键切换由 Radix 保证;过渡 duration-fast。
  */
-import * as RadioGroupPrimitive from "@radix-ui/react-radio-group";
+import { RadioGroup as RadioGroupPrimitive } from "radix-ui";
 import { cva } from "class-variance-authority";
 import type { LucideIcon } from "lucide-react";
 import { cn } from "../../lib/cn";

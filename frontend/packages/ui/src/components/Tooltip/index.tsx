@@ -1,12 +1,12 @@
 /**
- * Tooltip:悬浮提示(@radix-ui/react-tooltip 封装)。
+ * Tooltip:悬浮提示(Radix Tooltip 封装)。
  * 深色小浮层,只用于解释控件用途(图标按钮、缩写、被截断文字等);
  * 不承载必读信息 —— 触屏与键盘/读屏用户可能触达不到,必读内容必须放常显文案。
  * 动效:pop-in / pop-out;transform-origin 对齐触发点(Radix 变量)。
  * transform 所有权(§4.3):定位 transform 由 Radix popper wrapper 独占,
  * 动画 transform 只写在 Content 本体,二者不同元素、互不冲突。
  */
-import * as TooltipPrimitive from "@radix-ui/react-tooltip";
+import { Tooltip as TooltipPrimitive } from "radix-ui";
 import type { ReactElement, ReactNode } from "react";
 import { cn } from "../../lib/cn";
 

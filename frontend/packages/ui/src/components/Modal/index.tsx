@@ -1,5 +1,5 @@
 /**
- * Modal:居中模态对话框(@radix-ui/react-dialog 组合封装)。
+ * Modal:居中模态对话框(Radix Dialog 组合封装)。
  * 组合导出:Modal(Root)/ ModalContent(size)/ ModalHeader /
  * ModalTitle / ModalDescription / ModalBody / ModalFooter。
  * 焦点陷阱、Esc 关闭、点击遮罩关闭、标题/描述 aria 关联由 Radix 保证。
@@ -7,7 +7,7 @@
  * transform 所有权(§4.3):居中用 inset + margin auto 实现,不占用 transform,
  * 动画 transform 独占 Content 本体,二者不冲突。
  */
-import * as DialogPrimitive from "@radix-ui/react-dialog";
+import { Dialog as DialogPrimitive } from "radix-ui";
 import { cva, type VariantProps } from "class-variance-authority";
 import { X } from "lucide-react";
 import {

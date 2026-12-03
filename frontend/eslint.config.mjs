@@ -36,6 +36,11 @@ const chartImport = {
   message: 'Use the shared chart components so the chart and accessible data view stay consistent.',
 }
 
+const radixImport = {
+  regex: '^(?:radix-ui(?:/|$)|@radix-ui/)',
+  message: 'Use the design system components instead of importing Radix primitives here.',
+}
+
 export default defineConfig(
   globalIgnores([
     '**/dist/',
@@ -116,16 +121,31 @@ export default defineConfig(
   },
   {
     files: ['{apps,packages}/**/*.{ts,tsx}'],
-    ignores: ['packages/ui/src/charts/**', 'apps/web/src/features/**'],
+    ignores: ['packages/ui/src/{charts,components}/**', 'apps/web/src/features/**'],
     rules: {
-      'no-restricted-imports': ['error', { patterns: [chartImport] }],
+      'no-restricted-imports': ['error', { patterns: [chartImport, radixImport] }],
+    },
+  },
+  {
+    files: ['packages/ui/src/charts/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': ['error', { patterns: [radixImport] }],
+    },
+  },
+  {
+    files: ['packages/ui/src/components/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': ['error', { patterns: [chartImport, {
+        regex: '^(?:radix-ui/|@radix-ui/)',
+        message: 'Import the named primitive from radix-ui.',
+      }] }],
     },
   },
   {
     files: ['apps/web/src/features/**/*.{ts,tsx}'],
     rules: {
       'no-restricted-imports': ['error', {
-        patterns: [chartImport, {
+        patterns: [chartImport, radixImport, {
           regex: '(?:^|/)(?:utils/urlQuery|hooks/useUrlPage)(?:\\.ts)?$',
           message: 'Use useUrlState, usePagedResource, or useClientPagination for list URL state.',
         }],

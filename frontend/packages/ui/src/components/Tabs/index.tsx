@@ -16,7 +16,7 @@ import {
   useState,
   type ComponentPropsWithoutRef,
 } from 'react'
-import * as TabsPrimitive from '@radix-ui/react-tabs'
+import { Tabs as TabsPrimitive } from 'radix-ui'
 import type { LucideIcon } from 'lucide-react'
 import { cn } from '../../lib/cn'
 import { Icon } from '../../lib/icon'
