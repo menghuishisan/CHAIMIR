@@ -15,7 +15,6 @@
   },
   "scripts": {
     "dev": "tsc --watch --noEmit",
-    "lint": "eslint src",
     "test": "node --test \"src/**/*.test.ts\"",
     "type-check": "tsc --noEmit"
   },
@@ -37,7 +36,7 @@
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "tailwindcss": "4.3.5",
-    "typescript": "^5.4.5"
+    "typescript": "catalog:"
   },
   "peerDependencies": {
     "react": "^19.3.1",

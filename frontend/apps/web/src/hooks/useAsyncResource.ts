@@ -41,7 +41,7 @@ export function useAsyncResource<T>(
 ): AsyncResourceState<T> {
   const [version, setVersion] = useState(0)
   // 范围由调用方声明；显式刷新不改变数据归属。
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // oxlint-disable-next-line react/exhaustive-deps
   const scopeKey = useMemo(() => ({}), deps)
   const requestKey = useMemo(() => ({ scopeKey, version, refreshKey }), [scopeKey, version, refreshKey])
   const [state, setState] = useState<{
@@ -61,6 +61,7 @@ export function useAsyncResource<T>(
     if (request?.key === requestKey) request.run()
   }, [requestKey])
 
+  /* oxlint-disable react/exhaustive-deps -- Request identity includes the caller's dependencies and refresh counters. */
   useEffect(() => {
     const reads = startResourceReads(
       loader,
@@ -81,9 +82,8 @@ export function useAsyncResource<T>(
       reads.dispose()
       backgroundRequest.current = null
     }
-    // 请求归属已包含调用方显式声明的依赖和刷新次数。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestKey, scopeKey])
+  /* oxlint-enable react/exhaustive-deps */
 
   const current = state.requestKey === requestKey
   return {

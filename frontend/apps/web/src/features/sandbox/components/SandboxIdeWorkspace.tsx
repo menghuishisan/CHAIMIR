@@ -70,7 +70,7 @@ function SandboxIdeWorkspaceSession({
   }, [sandboxId, workspace])
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- starts the sandbox detail request; updates occur in its callbacks
+    // oxlint-disable-next-line react/set-state-in-effect -- starts the sandbox detail request; updates occur in its callbacks
     void loadInstance()
     return () => {
       instanceRequestRef.current += 1
@@ -81,7 +81,7 @@ function SandboxIdeWorkspaceSession({
   const ready = availability === 'ready'
   useImperativeHandle(ref, () => ({
     save: (archive) => filesRef.current?.save(archive) ?? Promise.resolve(true),
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- availability changes retire pending saves even when the sandbox ID stays the same
+    // oxlint-disable-next-line react/exhaustive-deps -- availability changes retire pending saves even when the sandbox ID stays the same.
   }), [availability])
   useLayoutEffect(() => {
     onAvailabilityChange?.(sandboxId, availability)

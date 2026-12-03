@@ -120,7 +120,7 @@ export default function StudentExperimentWorkspacePage() {
   }, [experimentId, instanceId, setSearchParams])
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
+    // oxlint-disable-next-line react/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
     void openWorkspace()
     return () => {
       workspaceRequestRef.current += 1
@@ -255,7 +255,7 @@ function ExperimentWorkbench({
   }, [experiment.require_report, instance.instance_id, setActionError])
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- report state updates follow the external request
+    // oxlint-disable-next-line react/set-state-in-effect -- report state updates follow the external request
     void refreshReport()
     return () => { reportRequestRef.current += 1 }
   }, [refreshReport])

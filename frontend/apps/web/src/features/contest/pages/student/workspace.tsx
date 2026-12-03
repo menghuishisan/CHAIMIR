@@ -312,7 +312,7 @@ function ContestWorkbenchSession({
   }, [acceptEnvironment, contest.id, envRequestRef, problem.id, setActionError, spec.hasEnvironment])
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
+    // oxlint-disable-next-line react/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
     void restoreEnv()
     return () => {
       environmentRequestRef.current += 1
@@ -401,7 +401,7 @@ function ContestWorkbenchSession({
   }, [contest.id, problem.id, setActionError, spec.kind])
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
+    // oxlint-disable-next-line react/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
     void refreshSubmission()
   }, [refreshSubmission])
 

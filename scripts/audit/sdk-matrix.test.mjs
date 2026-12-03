@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,7 +10,6 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
   const temp = resolve(tmpdir())
   const root = mkdtempSync(join(temp, 'chaimir-sdk-audit-'))
   const audit = fileURLToPath(new URL('./sdk-matrix.mjs', import.meta.url))
-  const require = createRequire(new URL('../../frontend/package.json', import.meta.url))
   const sdkPackage = 'frontend/packages/api-client'
   const sdk = `${sdkPackage}/src`
   const sdkLink = join(root, 'frontend/apps/web/node_modules/@chaimir/api-client')
@@ -40,8 +38,10 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
       }))
     }
     writeWebConfig()
-    mkdirSync(join(root, 'frontend/node_modules'))
-    symlinkSync(dirname(require.resolve('typescript/package.json')), join(root, 'frontend/node_modules/typescript'), 'junction')
+    write(`${sdkPackage}/tsconfig.json`, JSON.stringify({
+      compilerOptions: { moduleResolution: 'bundler', module: 'esnext', strict: true },
+      include: ['src'],
+    }))
     function writeSdkPackage(types = './src/index.ts') {
       write(`${sdkPackage}/package.json`, JSON.stringify({ name: '@chaimir/api-client', types }))
     }
@@ -148,6 +148,33 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
     assert.match(usage, /未发现调用候选：other\.stream /)
     assert.match(usage, /未发现调用候选：demo\.edit /)
     assert.doesNotMatch(usage, /未发现调用候选：demo\.(stream|publicSocket) /)
+    write(`${sdk}/modules/other.ts`, `import type { ApiClient } from '../client'
+      export class OtherApi {
+        constructor(private client: ApiClient) {}
+        stream(_id: string) { return this.client.browserPath('/storage/download') }
+      }`)
+    const union = `${pageImport}
+      import type { OtherApi } from '@chaimir/api-client/src/modules/other'
+      declare const gateway: typeof api.demo | OtherApi`
+    write(studentPage, `${union}; export const direct = gateway.stream('1')`)
+    run(0, /检查 2 组/)
+    routes[1][2] = 'Teacher'
+    writeRoutes()
+    run(1, /\[Student\].*demo\.stream -> GET \/api\/v1\/sessions\/:id\/stream/)
+    routes[1][2] = 'Student'
+    routes[3][2] = 'Teacher'
+    writeRoutes()
+    run(1, /\[Student\].*other\.stream -> GET \/api\/v1\/storage\/download/)
+    write(studentPage, `${union}
+      declare function Workspace(props: { capability: { stream(id: string): string } }): null
+      export const page = <Workspace capability={gateway} />`)
+    run(1, /\[Student\].*other\.stream -> GET \/api\/v1\/storage\/download/)
+    routes[3][2] = 'Student'
+    writeRoutes()
+    run(0, /检查 2 组/)
+    write(studentPage, `${pageImport}
+      declare function Workspace(props: { capability: { stream(id: string): string } }): null
+      export const page = <Workspace capability={api.demo} />`)
     routes[1][2] = 'Teacher'
     writeRoutes()
     run(1, /\[Student\].*demo\.stream -> GET \/api\/v1\/sessions\/:id\/stream/)

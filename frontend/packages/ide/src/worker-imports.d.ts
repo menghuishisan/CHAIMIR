@@ -5,3 +5,5 @@ declare module '*?worker' {
 
   export default WorkerConstructor
 }
+
+declare module '@xterm/xterm/css/xterm.css'

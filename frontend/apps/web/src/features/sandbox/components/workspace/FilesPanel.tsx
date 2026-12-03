@@ -107,7 +107,7 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
   }, [available, listDirectory])
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- reads the external directory when access is available
+    // oxlint-disable-next-line react/set-state-in-effect -- reads the external directory when access is available
     if (available) void listDirectory('.')
   }, [available, listDirectory])
 

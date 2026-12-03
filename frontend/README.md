@@ -72,7 +72,8 @@ pnpm clean:artifacts
 ```
 
 - `pnpm type-check` 检查应用、共享包、Vite 配置和构建插件；`pnpm build` 只负责生成 Vite 生产产物。发布或镜像构建前必须先执行并通过 `pnpm type-check`、`pnpm lint`、`pnpm test`，再执行 `pnpm build`，避免在受限镜像构建层重复运行类型检查。工作区缓存随消费的包源码和共享检查配置失效。
-- `pnpm test`: 用 Node 24 自带的 `node:test` 运行 `apps/web` 与 `packages/ui` 里的 `*.test.ts` 纯逻辑单元测试,不引入测试框架。
+- `pnpm lint` 从一份 Oxlint 配置检查整个工作区；包内不重复提供 lint 入口。`scripts/audit/frontend-lint.test.mjs` 用隔离夹具验证允许的组件/传输所有者与被禁止的调用，随工程审计执行。
+- `pnpm test`: 用当前声明的 Node 自带 `node:test` 运行 `apps/web` 与 `packages/ui` 里的 `*.test.ts` 及构建工具回归。
 - `clean:artifacts`: 清理 `.turbo` 和 `dist`，不删除依赖。
 - `clean:deps`: 清理根、app 和 package 下的 `node_modules`。
 - `clean`: 同时清理构建缓存和依赖。

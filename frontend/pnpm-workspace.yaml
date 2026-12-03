@@ -4,6 +4,9 @@ packages:
 
 engineStrict: true
 
+catalog:
+  typescript: '7.0.2'
+
 overrides:
   'brace-expansion@<1.1.18': '1.1.18'
   'brace-expansion@>=2.0.0 <2.1.4': '2.1.4'

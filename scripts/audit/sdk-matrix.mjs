@@ -3,14 +3,19 @@ import { execFileSync } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, relative, basename } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const resolve = createRequire(new URL('../../frontend/package.json', import.meta.url)).resolve
+const { API, SymbolFlags } = await import(pathToFileURL(resolve('typescript/unstable/sync')))
+const ts = await import(pathToFileURL(resolve('typescript/unstable/ast')))
 
 const ROOT = process.cwd()
-const ts = createRequire(join(ROOT, 'frontend/package.json'))('typescript')
 const SDK_PACKAGE = join(ROOT, 'frontend/packages/api-client')
 const SDK = join(SDK_PACKAGE, 'src')
 const ENTRY = join(SDK, 'index.ts')
 const WEB_SRC = 'frontend/apps/web/src/'
 const rel = (file) => relative(ROOT, file).replaceAll('\\', '/')
+const isStringLiteralLike = (node) => ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)
 const at = (node) => {
   const file = node.getSourceFile()
   return `${rel(file.fileName)}:${file.getLineAndCharacterOfPosition(node.getStart()).line + 1}`
@@ -28,36 +33,46 @@ function filesIn(dir) {
 
 function visit(node, fn) {
   fn(node)
-  ts.forEachChild(node, (child) => visit(child, fn))
+  node.forEachChild((child) => visit(child, fn))
 }
 
+using native = {
+  api: new API({ cwd: ROOT }),
+  [Symbol.dispose]() { this.api.close() },
+}
 const moduleFiles = filesIn(join(SDK, 'modules'))
-const webConfig = ts.getParsedCommandLineOfConfigFile(join(ROOT, 'frontend/apps/web/tsconfig.json'), {}, {
-  ...ts.sys,
-  onUnRecoverableConfigFileDiagnostic: (error) => {
-    throw new Error(ts.flattenDiagnosticMessageText(error.messageText, '\n'))
-  },
-})
-if (webConfig.errors.length) {
-  throw new Error(webConfig.errors.map((error) => ts.flattenDiagnosticMessageText(error.messageText, '\n')).join('\n'))
+const sdkConfig = join(SDK_PACKAGE, 'tsconfig.json')
+const webConfig = join(ROOT, 'frontend/apps/web/tsconfig.json')
+using snapshot = native.api.updateSnapshot({ openProjects: [sdkConfig, webConfig] })
+function project(config) {
+  const project = snapshot.getProject(config)
+  if (!project) throw new Error(`Cannot open TypeScript project: ${config}`)
+  const diagnostics = project.program.getConfigFileParsingDiagnostics()
+  if (diagnostics.length) throw new Error(diagnostics.map(({ text }) => text).join('\n'))
+  return project
 }
-const program = ts.createProgram([ENTRY, ...moduleFiles, ...webConfig.fileNames.filter((path) => !/\.(?:test|spec)\.tsx?$/.test(path))], webConfig.options)
-const checker = program.getTypeChecker()
-const source = (path) => program.getSourceFile(path)
-const symbolAt = (node) => {
-  const symbol = checker.getSymbolAtLocation(node)
-  return symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol
+const { program, checker } = project(sdkConfig)
+const { program: webProgram, checker: webChecker } = project(webConfig)
+const source = (path) => {
+  const file = program.getSourceFile(path)
+  if (!file) throw new Error(`Missing SDK source: ${path}`)
+  return file
 }
+const symbolAt = (node, using = checker) => {
+  const symbol = using.getSymbolAtLocation(node)
+  return symbol && symbol.flags & SymbolFlags.Alias ? using.getAliasedSymbol(symbol) : symbol
+}
+const declarationKey = ({ path, index }) => `${path}:${index}`
 const httpConstants = source(join(SDK, 'constants/http.ts'))
 const apiBase = checker.getExportsOfModule(symbolAt(httpConstants)).find((symbol) => symbol.name === 'API_BASE_PATH')
-const basePath = apiBase?.valueDeclaration?.initializer
+const basePath = apiBase?.valueDeclaration?.resolve()?.initializer
 if (!basePath || !ts.isStringLiteral(basePath)) throw new Error('API_BASE_PATH 必须声明为字符串字面量')
 
 const SEGMENT = '{}'
 const TAIL = '{*}'
 function pathShape(node, dynamicSegment = false, active = new Set()) {
   if (!node || active.has(node)) throw new Error('请求路径必须有可静态解析的结构')
-  if (ts.isStringLiteralLike(node)) return node.text
+  if (isStringLiteralLike(node)) return node.text
   active.add(node)
   try {
     if (ts.isTemplateExpression(node)) {
@@ -67,7 +82,7 @@ function pathShape(node, dynamicSegment = false, active = new Set()) {
     }
     if (ts.isParenthesizedExpression(node)) return pathShape(node.expression, dynamicSegment, active)
     if (ts.isIdentifier(node)) {
-      const decl = symbolAt(node)?.valueDeclaration
+      const decl = symbolAt(node)?.valueDeclaration?.resolve()
       if (decl && ts.isVariableDeclaration(decl) && decl.parent.flags & ts.NodeFlags.Const) {
         return pathShape(decl.initializer, dynamicSegment, active)
       }
@@ -123,14 +138,19 @@ const routeAt = new Map(matrix.routes.map((route) => [
 ]))
 const errors = []
 const methods = new Map()
-const bySymbol = new Map()
+const byDeclaration = new Map()
 
 function addMethod(key, node, name, body, isPublic) {
   if (methods.has(key)) throw new Error(`SDK 方法重复 ${key} [${at(node)}]`)
   const entry = { key, node, body, isPublic, routes: new Set(), calls: new Set() }
   methods.set(key, entry)
   const symbol = symbolAt(name)
-  if (symbol) bySymbol.set(symbol, entry)
+  if (!symbol?.declarations.length) throw new Error(`Unresolved SDK method ${key} [${at(node)}]`)
+  for (const decl of symbol.declarations) byDeclaration.set(declarationKey(decl), entry)
+}
+
+function entriesFor(symbol) {
+  return new Set(symbol?.declarations.map((decl) => byDeclaration.get(declarationKey(decl))).filter(Boolean))
 }
 
 for (const path of moduleFiles) {
@@ -175,14 +195,13 @@ function matchedRoute(method, path) {
 for (const file of [ENTRY, ...moduleFiles].map(source)) {
   visit(file, (node) => {
     if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return
-    const isClient = checker.getTypeAtLocation(node.expression).getSymbol() === clientType
-    const target = ts.isPropertyAccessExpression(node) && bySymbol.get(symbolAt(node.name))
-    if (!isClient && !target) return
+    const isClient = checker.getTypeAtLocation(node.expression)?.getSymbol() === clientType
+    const targets = ts.isPropertyAccessExpression(node) ? entriesFor(symbolAt(node.name)) : []
     const call = node.parent
     const directCall = ts.isCallExpression(call) && call.expression === node
     let owner
     for (let current = node; current && !owner; current = current.parent) owner = owners.get(current)
-    if (target && owner && directCall) owner.calls.add(target)
+    if (owner && directCall) for (const target of targets) owner.calls.add(target)
     if (!isClient) return
     try {
       if (!owner || !ts.isPropertyAccessExpression(node) || !directCall) {
@@ -237,9 +256,9 @@ const coverageErrors = []
 let sawWebSdkImport = false
 
 function checkWebSdkImport(specifier) {
-  if (!specifier || !ts.isStringLiteralLike(specifier) || specifier.text !== sdkName) return
+  if (!specifier || !isStringLiteralLike(specifier) || specifier.text !== sdkName) return
   sawWebSdkImport = true
-  if (symbolAt(specifier) !== sdkEntry) {
+  if (symbolAt(specifier, webChecker) !== sdkEntry) {
     coverageErrors.push(`Web SDK 导入未解析到工作区入口 ${sdkName} [${at(specifier)}]`)
   }
 }
@@ -255,9 +274,7 @@ function admitsRole(guards, role) {
 }
 
 function recordUsage(symbol, file, role) {
-  for (const root of symbol ? checker.getRootSymbols(symbol) : []) {
-    recordMethod(bySymbol.get(root), file, role)
-  }
+  for (const entry of entriesFor(symbol)) recordMethod(entry, file, role)
 }
 
 function recordMethod(entry, file, role) {
@@ -277,28 +294,30 @@ function recordMethod(entry, file, role) {
   }
 }
 
-for (const ast of program.getSourceFiles()) {
-  const file = rel(ast.fileName)
-  if (ast.isDeclarationFile || file.includes('/node_modules/') || /\.(?:test|spec)\.tsx?$/.test(file)) continue
+for (const path of webProgram.getSourceFileNames()) {
+  const file = rel(path)
+  if (/\.(?:d|test|spec)\.tsx?$/.test(file) || file.includes('/node_modules/')) continue
   const isWeb = file.startsWith(WEB_SRC)
   if (!isWeb && !file.startsWith('frontend/packages/')) continue
   if (file.startsWith('frontend/packages/api-client/')) continue
+  const ast = webProgram.getSourceFile(path)
   const role = isWeb && file.split('/').map((part) => ROLE_DIRS.get(part)).find(Boolean)
   visit(ast, (node) => {
     if (ts.isCallExpression(node)) {
       if (isWeb && node.expression.kind === ts.SyntaxKind.ImportKeyword) checkWebSdkImport(node.arguments[0])
-      recordUsage(symbolAt(node.expression), file, role)
+      recordUsage(symbolAt(node.expression, webChecker), file, role)
     } else if (isWeb && (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))) {
       checkWebSdkImport(node.moduleSpecifier)
     } else if (isWeb && ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
       checkWebSdkImport(node.argument.literal)
     } else if (ts.isJsxExpression(node) && ts.isJsxAttribute(node.parent) && node.expression) {
-      const contract = checker.getContextualType(node.expression)
-      if (!contract) return
-      const binding = checker.getTypeAtLocation(node.expression)
+      const contract = webChecker.getContextualType(node.expression)
+      const binding = webChecker.getTypeAtLocation(node.expression)
+      const exposed = contract && webChecker.getNonNullableType(contract)
+      if (!exposed || !binding) return
       // 组件只取得其属性契约暴露的方法，不取得整个 SDK 模块。
-      for (const member of contract.getNonNullableType().getProperties()) {
-        recordUsage(binding.getProperty(member.name), file, role)
+      for (const member of webChecker.getPropertiesOfType(exposed)) {
+        recordUsage(webChecker.getPropertyOfType(binding, member.name), file, role)
       }
     }
   })
