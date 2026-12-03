@@ -69,10 +69,7 @@ type fileService interface {
 // transferService 描述 M6 调用统一导入导出中心所需能力。
 type transferService interface {
 	CreateTask(context.Context, transfer.NewTaskRequest) (transfer.Task, error)
-	GetTask(context.Context, int64, int64) (transfer.Task, error)
-	ClaimTask(context.Context, int64, int64) (transfer.Task, error)
-	RunExport(context.Context, transfer.Task, func(context.Context) ([]byte, error)) error
-	FailTask(context.Context, transfer.Task, error) (transfer.Task, error)
+	ProcessExport(context.Context, int64, int64, func(context.Context) ([]byte, error)) (transfer.ExportSchedule, error)
 }
 
 // ServiceDeps 是 teaching service 的装配依赖集合。

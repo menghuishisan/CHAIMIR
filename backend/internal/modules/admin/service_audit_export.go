@@ -86,21 +86,14 @@ func (s *Service) RunAuditExportOnce(ctx context.Context) error {
 	return errors.Join(failures, ctx.Err())
 }
 
-// runAuditExportRequest claims one request's transfer task and generates its CSV artifact.
 func (s *Service) runAuditExportRequest(ctx context.Context, req AuditExportRequest) error {
-	task, err := s.transfers.ClaimTask(ctx, req.TenantID, req.TransferTaskID)
-	if errors.Is(err, transfer.ErrTaskNotClaimable) {
-		return s.reconcileAuditExportRequest(ctx, req)
-	}
-	if err != nil {
-		return errors.Join(err, s.deferAuditExportRequest(ctx, req, timex.Now().Add(time.Duration(s.cfg.AuditExportWorkerPollMs)*time.Millisecond)))
-	}
-	if err := s.transfers.RunExport(ctx, task, func(ctx context.Context) ([]byte, error) {
+	schedule, err := s.transfers.ProcessExport(ctx, req.TenantID, req.TransferTaskID, func(ctx context.Context) ([]byte, error) {
 		return s.buildAuditExportCSV(ctx, req)
-	}); err != nil {
-		return s.failAuditExportRequest(ctx, req, task, err)
+	})
+	if schedule.Finished {
+		return errors.Join(err, s.deleteAuditExportRequest(ctx, req))
 	}
-	return s.deleteAuditExportRequest(ctx, req)
+	return errors.Join(err, s.deferAuditExportRequest(ctx, req, schedule.NextCheck))
 }
 
 // buildAuditExportCSV restores the persisted, already-authorized audit query for worker execution.
@@ -124,39 +117,6 @@ func (s *Service) buildAuditExportCSV(ctx context.Context, req AuditExportReques
 		return nil, err
 	}
 	return auditCSVBytes(result)
-}
-
-// reconcileAuditExportRequest clears terminal requests or waits until their task becomes claimable.
-func (s *Service) reconcileAuditExportRequest(ctx context.Context, req AuditExportRequest) error {
-	task, err := s.transfers.GetTask(ctx, req.TenantID, req.TransferTaskID)
-	if err != nil {
-		if errors.Is(err, apperr.ErrTransferTaskNotFound) {
-			return s.deleteAuditExportRequest(ctx, req)
-		}
-		return errors.Join(err, s.deferAuditExportRequest(ctx, req, timex.Now().Add(time.Duration(s.cfg.AuditExportWorkerPollMs)*time.Millisecond)))
-	}
-	switch task.Status {
-	case transfer.StatusSucceeded, transfer.StatusFailed:
-		return s.deleteAuditExportRequest(ctx, req)
-	case transfer.StatusRetrying:
-		return s.deferAuditExportRequest(ctx, req, task.NextAttemptAfter)
-	case transfer.StatusRunning:
-		return s.deferAuditExportRequest(ctx, req, task.LeaseUntil)
-	default:
-		return s.deferAuditExportRequest(ctx, req, timex.Now().Add(time.Duration(s.cfg.AuditExportWorkerPollMs)*time.Millisecond))
-	}
-}
-
-// failAuditExportRequest advances the leased task retry state and synchronizes its next M9 scan.
-func (s *Service) failAuditExportRequest(ctx context.Context, req AuditExportRequest, task transfer.Task, cause error) error {
-	failed, err := s.transfers.FailTask(ctx, task, cause)
-	if err != nil {
-		return errors.Join(cause, err, s.deferAuditExportRequest(ctx, req, timex.Now().Add(time.Duration(s.cfg.AuditExportWorkerPollMs)*time.Millisecond)))
-	}
-	if failed.Status == transfer.StatusFailed {
-		return errors.Join(cause, s.deleteAuditExportRequest(ctx, req))
-	}
-	return errors.Join(cause, s.deferAuditExportRequest(ctx, req, failed.NextAttemptAfter))
 }
 
 // deferAuditExportRequest schedules the next attempt in the request table owned by M9.

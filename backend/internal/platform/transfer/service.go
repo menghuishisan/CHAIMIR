@@ -23,8 +23,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// ErrTaskNotClaimable 表示原子领取未取得租约，调用方可读取权威任务状态对账。
-var ErrTaskNotClaimable = errors.New("导入导出任务当前不可领取")
+var errTaskNotClaimable = errors.New("导入导出任务当前不可领取")
 
 // Service 是统一导入导出中心对模块和 HTTP 层暴露的生产服务。
 type Service struct {
@@ -163,12 +162,55 @@ func (s *Service) ListTasks(ctx context.Context, query TaskListQuery) ([]Task, i
 	return items, total, page, size, pagex.Facets{"channel": byChannel}, nil
 }
 
-// ClaimTask 原子领取指定任务，模块 worker 只能使用返回的租约完成或失败任务。
-func (s *Service) ClaimTask(ctx context.Context, tenantID, taskID int64) (Task, error) {
-	if tenantID < 0 || taskID <= 0 {
-		return Task{}, apperr.ErrTransferTaskInvalid
+// ExportSchedule 指示调用方结束请求，或在指定时刻（零值为常规轮询）复查。
+type ExportSchedule struct {
+	Finished  bool
+	NextCheck time.Time
+}
+
+// ProcessExport 处理一次导出请求；即使失败也返回调用方应采取的调度决定。
+func (s *Service) ProcessExport(ctx context.Context, tenantID, taskID int64, build func(context.Context) ([]byte, error)) (ExportSchedule, error) {
+	if tenantID < 0 || taskID <= 0 || build == nil {
+		return ExportSchedule{}, apperr.ErrTransferTaskInvalid
 	}
-	return s.store.ClaimTask(ctx, tenantID, taskID, uuid.NewString(), s.manager.Config.LeaseDuration)
+	task, err := s.store.ClaimTask(ctx, tenantID, taskID, uuid.NewString(), s.manager.Config.LeaseDuration)
+	if errors.Is(err, errTaskNotClaimable) {
+		return s.exportSchedule(ctx, tenantID, taskID)
+	}
+	if err != nil {
+		return ExportSchedule{}, err
+	}
+	if err := s.runExport(ctx, task, build); err != nil {
+		failed, writeErr := s.store.FailTask(ctx, task, strings.TrimSpace(err.Error()), s.manager.Config.RetryDelay)
+		if writeErr != nil {
+			return ExportSchedule{}, errors.Join(err, writeErr)
+		}
+		if failed.Status == StatusFailed {
+			return ExportSchedule{Finished: true}, err
+		}
+		return ExportSchedule{NextCheck: failed.NextAttemptAfter}, err
+	}
+	return ExportSchedule{Finished: true}, nil
+}
+
+func (s *Service) exportSchedule(ctx context.Context, tenantID, taskID int64) (ExportSchedule, error) {
+	task, err := s.store.GetTask(ctx, tenantID, taskID)
+	if errors.Is(err, apperr.ErrTransferTaskNotFound) {
+		return ExportSchedule{Finished: true}, nil
+	}
+	if err != nil {
+		return ExportSchedule{}, err
+	}
+	switch task.Status {
+	case StatusSucceeded, StatusFailed:
+		return ExportSchedule{Finished: true}, nil
+	case StatusRetrying:
+		return ExportSchedule{NextCheck: task.NextAttemptAfter}, nil
+	case StatusRunning:
+		return ExportSchedule{NextCheck: task.LeaseUntil}, nil
+	default:
+		return ExportSchedule{}, nil
+	}
 }
 
 func (s *Service) runWithLease(ctx context.Context, task Task, run func(context.Context) error) error {
@@ -194,10 +236,8 @@ func (s *Service) runWithLease(ctx context.Context, task Task, run func(context.
 	return err
 }
 
-// RunExport 为已领取的导出任务生成、上传并登记本次租约的唯一产物。
-// build 只生成报表；业务 worker 在外层调度请求和记录失败，不重试本次租约的登记。
-func (s *Service) RunExport(ctx context.Context, task Task, build func(context.Context) ([]byte, error)) error {
-	if task.AccountID <= 0 || task.Channel != ChannelExport || build == nil {
+func (s *Service) runExport(ctx context.Context, task Task, build func(context.Context) ([]byte, error)) error {
+	if task.AccountID <= 0 || task.Channel != ChannelExport {
 		return apperr.ErrTransferTaskInvalid
 	}
 	var plan storage.UploadPlan
@@ -237,14 +277,6 @@ func (s *Service) RunExport(ctx context.Context, task Task, build func(context.C
 	return storage.CompensateUpload(ctx, s.cleanupTimeout, err, registrationUncertain, func(ctx context.Context) error {
 		return s.objects.Delete(ctx, plan.Bucket, plan.Key)
 	})
-}
-
-// FailTask 按统一重试策略记录当前租约内的任务失败。
-func (s *Service) FailTask(ctx context.Context, task Task, cause error) (Task, error) {
-	if task.TenantID < 0 || task.TaskID <= 0 || task.Status != StatusRunning || strings.TrimSpace(task.LeaseToken) == "" || cause == nil {
-		return Task{}, apperr.ErrTransferTaskInvalid
-	}
-	return s.store.FailTask(ctx, task, strings.TrimSpace(cause.Error()), s.manager.Config.RetryDelay)
 }
 
 // BuildDownloadGrant 校验任务归属，并把下载授权绑定到申请账号。

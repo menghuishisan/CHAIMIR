@@ -725,21 +725,14 @@ func (s *Service) RunGradeExportOnce(ctx context.Context) error {
 	return errors.Join(failures, ctx.Err())
 }
 
-// runGradeExportRequest claims one request's transfer task and produces its XLSX artifact.
 func (s *Service) runGradeExportRequest(ctx context.Context, req CourseGradeExportRequest) error {
-	task, err := s.transfers.ClaimTask(ctx, req.TenantID, req.TransferTaskID)
-	if errors.Is(err, transfer.ErrTaskNotClaimable) {
-		return s.reconcileGradeExportRequest(ctx, req)
-	}
-	if err != nil {
-		return errors.Join(err, s.deferGradeExportRequest(ctx, req, timex.Now().Add(time.Duration(s.cfg.GradeExportWorkerPollMs)*time.Millisecond)))
-	}
-	if err := s.transfers.RunExport(ctx, task, func(ctx context.Context) ([]byte, error) {
+	schedule, err := s.transfers.ProcessExport(ctx, req.TenantID, req.TransferTaskID, func(ctx context.Context) ([]byte, error) {
 		return s.buildGradeExportXLSX(ctx, req)
-	}); err != nil {
-		return s.failGradeExportRequest(ctx, req, task, err)
+	})
+	if schedule.Finished {
+		return errors.Join(err, s.deleteGradeExportRequest(ctx, req))
 	}
-	return s.deleteGradeExportRequest(ctx, req)
+	return errors.Join(err, s.deferGradeExportRequest(ctx, req, schedule.NextCheck))
 }
 
 // buildGradeExportXLSX reads the authorized course grades and encodes the immutable worker artifact.
@@ -796,39 +789,6 @@ func (s *Service) buildGradeExportXLSX(ctx context.Context, req CourseGradeExpor
 		return nil, apperr.ErrTeachingGradeExportFailed.WithCause(err)
 	}
 	return buf.Bytes(), nil
-}
-
-// reconcileGradeExportRequest clears terminal requests or waits until their task becomes claimable.
-func (s *Service) reconcileGradeExportRequest(ctx context.Context, req CourseGradeExportRequest) error {
-	task, err := s.transfers.GetTask(ctx, req.TenantID, req.TransferTaskID)
-	if err != nil {
-		if errors.Is(err, apperr.ErrTransferTaskNotFound) {
-			return s.deleteGradeExportRequest(ctx, req)
-		}
-		return errors.Join(err, s.deferGradeExportRequest(ctx, req, timex.Now().Add(time.Duration(s.cfg.GradeExportWorkerPollMs)*time.Millisecond)))
-	}
-	switch task.Status {
-	case transfer.StatusSucceeded, transfer.StatusFailed:
-		return s.deleteGradeExportRequest(ctx, req)
-	case transfer.StatusRetrying:
-		return s.deferGradeExportRequest(ctx, req, task.NextAttemptAfter)
-	case transfer.StatusRunning:
-		return s.deferGradeExportRequest(ctx, req, task.LeaseUntil)
-	default:
-		return s.deferGradeExportRequest(ctx, req, timex.Now().Add(time.Duration(s.cfg.GradeExportWorkerPollMs)*time.Millisecond))
-	}
-}
-
-// failGradeExportRequest advances the leased task's retry state and synchronizes its next module scan.
-func (s *Service) failGradeExportRequest(ctx context.Context, req CourseGradeExportRequest, task transfer.Task, cause error) error {
-	failed, err := s.transfers.FailTask(ctx, task, cause)
-	if err != nil {
-		return errors.Join(cause, err, s.deferGradeExportRequest(ctx, req, timex.Now().Add(time.Duration(s.cfg.GradeExportWorkerPollMs)*time.Millisecond)))
-	}
-	if failed.Status == transfer.StatusFailed {
-		return errors.Join(cause, s.deleteGradeExportRequest(ctx, req))
-	}
-	return errors.Join(cause, s.deferGradeExportRequest(ctx, req, failed.NextAttemptAfter))
 }
 
 // deferGradeExportRequest schedules the next attempt in the request table owned by M6.

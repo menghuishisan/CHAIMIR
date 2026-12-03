@@ -194,7 +194,7 @@ func (s *store) ClaimTask(ctx context.Context, tenantID, taskID int64, leaseToke
 		return Task{}, mapTransitionError(err)
 	}
 	if out.Status != StatusRunning {
-		return Task{}, ErrTaskNotClaimable
+		return Task{}, errTaskNotClaimable
 	}
 	return out, nil
 }
