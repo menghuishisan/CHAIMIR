@@ -181,10 +181,19 @@ func (s *Service) queueFailedPause(ctx context.Context, expected Sandbox, cause 
 	return nil
 }
 
-// ResumeSandbox 恢复单个沙箱。
+// ResumeSandbox 登记单个沙箱恢复，资源创建在提交后异步执行。
 func (s *Service) ResumeSandbox(ctx context.Context, req contracts.SandboxControlRequest) error {
-	if err := validateSandboxControlRequest(req); err != nil {
+	resume, err := s.PrepareSandboxResume(ctx, req)
+	if err != nil {
 		return err
+	}
+	return s.store.TenantTx(ctx, req.TenantID, func(ctx context.Context, _ TxStore) error { return resume(ctx) })
+}
+
+// PrepareSandboxResume checks the source and retained workload before preparing a transactional resume.
+func (s *Service) PrepareSandboxResume(ctx context.Context, req contracts.SandboxControlRequest) (contracts.PreparedSandboxResume, error) {
+	if err := validateSandboxControlRequest(req); err != nil {
+		return nil, err
 	}
 	tenantID, sandboxID := req.TenantID, req.SandboxID
 	var sb Sandbox
@@ -199,15 +208,9 @@ func (s *Service) ResumeSandbox(ctx context.Context, req contracts.SandboxContro
 		}
 		return nil
 	}); err != nil {
-		return err
+		return nil, err
 	}
-	if sb.Status == SandboxStatusPaused || (sb.Status == SandboxStatusDestroyed && strings.TrimSpace(sb.SnapshotRef) != "") {
-		return s.resumeRetainedSandbox(ctx, sb)
-	}
-	if !sandboxExecAllowed(sb) {
-		return apperr.ErrSandboxStateInvalid
-	}
-	return s.transition(ctx, sb, SandboxStatusRunning, "sandbox.resume")
+	return s.prepareSandboxResume(ctx, sb)
 }
 
 // DestroySandbox 主动销毁单个沙箱。
@@ -243,91 +246,81 @@ func (s *Service) DestroySandbox(ctx context.Context, req contracts.SandboxContr
 	return s.recycleOne(ctx, sb, "manual_destroy")
 }
 
-func (s *Service) resumeRetainedSandbox(ctx context.Context, sb Sandbox) error {
-	plan, err := s.planForExistingSandbox(ctx, sb)
-	if err != nil {
-		return err
-	}
-	if err := validateSingleSandboxResourceLimit(plan, s.cfg); err != nil {
-		return err
-	}
-	var started bool
-	if err := s.store.TenantTx(ctx, sb.TenantID, func(ctx context.Context, tx TxStore) error {
-		quota, err := tx.GetTenantQuotaForUpdate(ctx, sb.TenantID)
+func (s *Service) prepareSandboxResume(ctx context.Context, expected Sandbox) (contracts.PreparedSandboxResume, error) {
+	restart := expected.Status == SandboxStatusPaused || (expected.Status == SandboxStatusDestroyed && strings.TrimSpace(expected.SnapshotRef) != "")
+	if restart {
+		plan, err := s.planForExistingSandbox(ctx, expected)
 		if err != nil {
-			return apperr.ErrSandboxQuotaInvalid.WithCause(err)
+			return nil, err
 		}
-		current, err := tx.GetSandboxForUpdate(ctx, sb.TenantID, sb.ID)
-		if err != nil {
-			return apperr.ErrSandboxNotFound.WithCause(err)
+		if err := validateSingleSandboxResourceLimit(plan, s.cfg); err != nil {
+			return nil, err
 		}
-		if current.Status != SandboxStatusPaused && current.Status != SandboxStatusDestroyed {
-			return apperr.ErrSandboxStateInvalid
-		}
-		count, err := tx.CountActiveSandboxes(ctx, sb.TenantID)
-		if err != nil {
-			return apperr.ErrSandboxQuotaInvalid.WithCause(err)
-		}
-		if current.Status == SandboxStatusDestroyed {
-			count++
-		}
-		if err := validateTenantSandboxCapacity(quota, count, s.cfg); err != nil {
-			return err
-		}
-		started, err = tx.StartRetainedSandbox(ctx, sb.TenantID, sb.ID)
-		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		return nil
-	}); err != nil {
-		return err
+	} else if !sandboxExecAllowed(expected) {
+		return nil, apperr.ErrSandboxStateInvalid
 	}
-	if !started {
-		return apperr.ErrSandboxStateInvalid
-	}
-	if err := s.startSandbox(ctx, sb.TenantID, sb.ID); err != nil {
-		return err
-	}
-	if err := s.store.TenantTx(ctx, sb.TenantID, func(ctx context.Context, tx TxStore) error {
-		var err error
-		sb, err = tx.GetSandbox(ctx, sb.TenantID, sb.ID)
-		return err
-	}); err != nil {
-		return apperr.ErrSandboxNotFound.WithCause(err)
-	}
-	return s.transition(ctx, sb, SandboxStatusRunning, "sandbox.resume")
-}
-
-func (s *Service) transition(ctx context.Context, expected Sandbox, status int16, action string) error {
 	tenantID, sandboxID := expected.TenantID, expected.ID
-	phase := expected.Phase
-	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		sb, err := tx.GetSandboxForUpdate(ctx, tenantID, sandboxID)
-		if err != nil {
-			return apperr.ErrSandboxNotFound.WithCause(err)
-		}
-		if err := validateStateTransition(sb.Status, status); err != nil {
-			return err
-		}
-		if !sandboxExecAllowed(sb) || sb.Phase != expected.Phase || sb.resourceLeaseUntil.After(timex.Now()) {
-			return apperr.ErrSandboxStateInvalid
-		}
-		if _, err := tx.UpdateSandboxPhaseStatus(ctx, tenantID, sandboxID, phase, status); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		detail, err := jsonBytes(map[string]any{"status": status, "phase": phase})
-		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), tenantID, sandboxID, EventTypePhaseChange, detail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		return s.writeSystemAudit(ctx, tenantID, action, "sandbox", sandboxID, nil)
-	}); err != nil {
-		return err
-	}
-	s.broadcastProgress(ctx, tenantID, sandboxID, phase, status, logging.TraceFromContext(ctx))
-	return nil
+	return func(ctx context.Context) error {
+		return s.store.BindCreationTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+			var quota TenantQuota
+			if restart {
+				var err error
+				quota, err = tx.GetTenantQuotaForUpdate(ctx, tenantID)
+				if err != nil {
+					return apperr.ErrSandboxQuotaInvalid.WithCause(err)
+				}
+			}
+			current, err := tx.GetSandboxForUpdate(ctx, tenantID, sandboxID)
+			if err != nil {
+				return apperr.ErrSandboxNotFound.WithCause(err)
+			}
+			if current.Status != expected.Status || current.Phase != expected.Phase || current.SnapshotRef != expected.SnapshotRef ||
+				current.SourceRef != expected.SourceRef || current.resourceLeaseUntil.After(timex.Now()) {
+				return apperr.ErrSandboxStateInvalid
+			}
+			if restart {
+				count, err := tx.CountActiveSandboxes(ctx, tenantID)
+				if err != nil {
+					return apperr.ErrSandboxQuotaInvalid.WithCause(err)
+				}
+				if current.Status == SandboxStatusDestroyed {
+					count++
+				}
+				if err := validateTenantSandboxCapacity(quota, count, s.cfg); err != nil {
+					return err
+				}
+				started, err := tx.StartRetainedSandbox(ctx, tenantID, sandboxID)
+				if err != nil {
+					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+				}
+				if !started {
+					return apperr.ErrSandboxStateInvalid
+				}
+			} else {
+				if !sandboxExecAllowed(current) {
+					return apperr.ErrSandboxStateInvalid
+				}
+				if _, err := tx.UpdateSandboxPhaseStatus(ctx, tenantID, sandboxID, current.Phase, SandboxStatusRunning); err != nil {
+					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+				}
+				detail, err := jsonBytes(map[string]any{"status": SandboxStatusRunning, "phase": current.Phase})
+				if err != nil {
+					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+				}
+				if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), tenantID, sandboxID, EventTypePhaseChange, detail); err != nil {
+					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+				}
+			}
+			return s.writeSystemAudit(ctx, tenantID, "sandbox.resume", "sandbox", sandboxID, nil)
+		}, func(ctx context.Context) error {
+			if restart {
+				s.scheduleSandboxStart(ctx, tenantID, sandboxID)
+			} else {
+				s.broadcastProgress(ctx, tenantID, sandboxID, expected.Phase, SandboxStatusRunning, logging.TraceFromContext(ctx))
+			}
+			return nil
+		})
+	}, nil
 }
 
 func asyncPersistenceContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {

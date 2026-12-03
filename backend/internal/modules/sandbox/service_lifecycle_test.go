@@ -218,6 +218,10 @@ func (s retainedResumeStore) PlatformTx(ctx context.Context, fn func(context.Con
 	return fn(ctx, s.tx)
 }
 
+func (s retainedResumeStore) BindCreationTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error, _ func(context.Context) error) error {
+	return fn(ctx, s.tx)
+}
+
 func TestRetainedResumeChecksCapacityBeforeStateChange(t *testing.T) {
 	readFailure := errors.New("quota storage unavailable")
 	for _, tt := range []struct {
@@ -261,6 +265,9 @@ func TestRetainedResumeChecksCapacityBeforeStateChange(t *testing.T) {
 			}
 			base.sandbox.CompositionDigest = snapshot.Digest
 			base.sandbox.Status = tt.status
+			if tt.status == SandboxStatusDestroyed {
+				base.sandbox.SnapshotRef = "retained-workspace"
+			}
 			base.image.ImageURL = image
 			tx := &retainedResumeTx{terminalRecheckTx: base, count: tt.count, quotaErr: tt.quotaErr, countErr: tt.countErr,
 				quota: TenantQuota{MaxConcurrentSandbox: 2, MaxCPU: tt.cpu, MaxMemoryMB: tt.memory}}
@@ -268,7 +275,15 @@ func TestRetainedResumeChecksCapacityBeforeStateChange(t *testing.T) {
 			svc.cfg = config.SandboxConfig{MaxCPU: "1", MaxMemory: "1Gi", MaxPods: "5", DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "100m", DefaultMemory: "64Mi", ImageRegistry: "registry.example", PlatformImageAttestations: []config.PlatformImageAttestation{
 				{ImageURL: image, Digest: digest, CosignVerified: true, TrivyStatus: "passed"},
 			}}
-			if err := svc.resumeRetainedSandbox(context.Background(), base.sandbox); !errors.Is(err, tt.wantError) {
+			expected := base.sandbox
+			if tt.name == "status-changed" {
+				expected.Status = SandboxStatusPaused
+			}
+			resume, err := svc.prepareSandboxResume(context.Background(), expected)
+			if err == nil {
+				err = resume(context.Background())
+			}
+			if !errors.Is(err, tt.wantError) {
 				t.Fatalf("resume error=%v want=%v", err, tt.wantError)
 			}
 			if tx.startRequested != tt.wantStart || base.sandbox.Status != tt.status {

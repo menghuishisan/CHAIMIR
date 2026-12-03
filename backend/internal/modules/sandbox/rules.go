@@ -589,6 +589,7 @@ func validateStateTransition(from, to int16) error {
 	allowed := map[int16]map[int16]struct{}{
 		SandboxStatusCreating: {
 			SandboxStatusReady:     {},
+			SandboxStatusRunning:   {}, // 保留环境恢复不重走首次初始化阶段。
 			SandboxStatusRecycling: {},
 			SandboxStatusFailed:    {},
 		},

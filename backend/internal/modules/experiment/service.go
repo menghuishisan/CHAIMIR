@@ -46,6 +46,7 @@ type Service struct {
 	roles            contracts.IdentityService
 	content          contracts.ContentReadService
 	contentClone     contracts.ContentCloneService
+	courseAdmission  contracts.CourseExperimentAdmission
 	sandbox          contracts.SandboxService
 	sandboxClone     contracts.SandboxCompositionCloneService
 	judge            contracts.JudgeService
@@ -68,6 +69,7 @@ type ServiceDeps struct {
 	Roles            contracts.IdentityService
 	Content          contracts.ContentReadService
 	ContentClone     contracts.ContentCloneService
+	CourseAdmission  contracts.CourseExperimentAdmission
 	Sandbox          contracts.SandboxService
 	SandboxClone     contracts.SandboxCompositionCloneService
 	Judge            contracts.JudgeService
@@ -132,7 +134,17 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.ContentClone == nil || deps.SandboxClone == nil {
 		return nil, fmt.Errorf("experiment service 缺少课程依赖复制契约")
 	}
-	return &Service{cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, cfg: deps.Config, audit: deps.Audit, roles: deps.Roles, content: deps.Content, contentClone: deps.ContentClone, sandbox: deps.Sandbox, sandboxClone: deps.SandboxClone, judge: deps.Judge, sim: deps.Sim, bus: deps.Bus, storage: deps.Storage, files: deps.FileService, reportMaxBytes: deps.ReportMaxBytes, cloneMaxBytes: deps.CloneMaxBytes, reportScanPolicy: deps.ReportScanPolicy}, nil
+	if deps.CourseAdmission == nil {
+		return nil, fmt.Errorf("experiment service 缺少课程准入契约")
+	}
+	return &Service{cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, cfg: deps.Config, audit: deps.Audit, roles: deps.Roles, content: deps.Content, contentClone: deps.ContentClone, courseAdmission: deps.CourseAdmission, sandbox: deps.Sandbox, sandboxClone: deps.SandboxClone, judge: deps.Judge, sim: deps.Sim, bus: deps.Bus, storage: deps.Storage, files: deps.FileService, reportMaxBytes: deps.ReportMaxBytes, cloneMaxBytes: deps.CloneMaxBytes, reportScanPolicy: deps.ReportScanPolicy}, nil
+}
+
+func (s *Service) admitCourseExperiment(ctx context.Context, exp Experiment) error {
+	if exp.CourseID == 0 {
+		return nil
+	}
+	return s.courseAdmission(ctx, exp.TenantID, exp.CourseID)
 }
 
 // isSchoolAdmin 判断当前账号是否具备学校管理员权限,并显式保留角色服务错误链。

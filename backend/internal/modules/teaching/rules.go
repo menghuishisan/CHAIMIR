@@ -276,6 +276,14 @@ func ensureCanPublishCourse(course Course, lessonCount int64) error {
 	return nil
 }
 
+func requireCourseExperimentOpen(course Course, now time.Time) error {
+	if (course.Status != CourseStatusPublished && course.Status != CourseStatusRunning) ||
+		(!course.EndAt.IsZero() && !now.Before(course.EndAt)) {
+		return apperr.ErrTeachingCourseStateInvalid
+	}
+	return nil
+}
+
 // ensureCanEndCourse 校验课程结束前置状态。
 func ensureCanEndCourse(course Course) error {
 	if course.Status != CourseStatusPublished && course.Status != CourseStatusRunning {

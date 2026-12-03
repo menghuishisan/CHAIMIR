@@ -47,7 +47,7 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 		return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 	}
 	if !acquired {
-		// 重复后台任务只退出；同步恢复入口另外核对当前可执行状态。
+		// 重复任务只退出，由持有租约的任务继续推进。
 		return nil
 	}
 	plan := CreateSandboxPlan{Sandbox: current}
@@ -85,19 +85,23 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 		return err
 	}
 	bootstrapPhase := SandboxPhaseReady
+	bootstrapStatus := SandboxStatusReady
 	if needsInitialization {
 		bootstrapPhase = SandboxPhaseInitializing
-	} else if current.Phase == SandboxPhaseFullyReady {
-		bootstrapPhase = SandboxPhaseFullyReady
+	} else if current.Phase == SandboxPhaseReady || current.Phase == SandboxPhaseFullyReady || strings.TrimSpace(current.SnapshotRef) != "" {
+		bootstrapStatus = SandboxStatusRunning
+		if current.Phase == SandboxPhaseFullyReady {
+			bootstrapPhase = SandboxPhaseFullyReady
+		}
 	}
-	advanced, err := s.advanceStartupState(ctx, plan.Sandbox, bootstrapPhase, SandboxStatusReady, map[string]any{"phase": bootstrapPhase, "status": SandboxStatusReady}, SandboxStatusCreating)
+	advanced, err := s.advanceStartupState(ctx, plan.Sandbox, bootstrapPhase, bootstrapStatus, map[string]any{"phase": bootstrapPhase, "status": bootstrapStatus}, SandboxStatusCreating)
 	if err != nil {
 		return err
 	}
 	if !advanced {
 		return apperr.ErrSandboxStateInvalid
 	}
-	plan.Sandbox.Phase, plan.Sandbox.Status = bootstrapPhase, SandboxStatusReady
+	plan.Sandbox.Phase, plan.Sandbox.Status = bootstrapPhase, bootstrapStatus
 	if needsInitialization {
 		s.broadcastProgress(ctx, current.TenantID, current.ID, bootstrapPhase, SandboxStatusReady, logging.TraceFromContext(ctx))
 		stage = "init"

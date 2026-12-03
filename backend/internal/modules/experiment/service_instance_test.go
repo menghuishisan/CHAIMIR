@@ -1306,6 +1306,89 @@ func TestCreateRechecksBeforeBindingResources(t *testing.T) {
 	}
 }
 
+func TestCourseClosurePreventsEngineRegistration(t *testing.T) {
+	for _, entry := range []string{"create", "stage", "resume released", "resume paused"} {
+		for _, closeDuringPreflight := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/close=%v", entry, closeDuringPreflight), func(t *testing.T) {
+				store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+				store.exp.CourseID = 3
+				closed := false
+				checks := 0
+				service.courseAdmission = func(_ context.Context, tenantID, courseID int64) error {
+					if !store.inTx || tenantID != 5 || courseID != 3 {
+						t.Fatalf("course admission outside its owning tenant transaction: %d/%d", tenantID, courseID)
+					}
+					checks++
+					if closed {
+						return apperr.ErrTeachingCourseStateInvalid
+					}
+					return nil
+				}
+				var err error
+				engine := &instanceControlSandbox{store: store, initial: entry == "create", onAction: func() { closed = closeDuringPreflight }}
+				service.sandbox = engine
+				if entry != "stage" {
+					store.exp.Components.Stages = nil
+				}
+				switch entry {
+				case "create":
+					store.exp.Status, store.exp.CollabMode = ExperimentStatusPublished, CollabModeSolo
+					_, err = service.CreateInstance(ctx, 9, CreateInstanceRequest{})
+				case "stage":
+					service.sandbox = &checkpointLifecycleSandbox{store: store, onCreate: engine.onAction}
+					_, err = service.ActivateStage(ctx, 21, 2)
+				case "resume released":
+					store.inst.Status = InstanceStatusReleased
+					_, err = service.ResumeInstance(ctx, 21)
+				case "resume paused":
+					store.inst.Status = InstanceStatusPaused
+					store.inst.SandboxRefs = []SandboxRef{{SandboxID: 81}}
+					_, err = service.ResumeInstance(ctx, 21)
+				}
+				if checks == 0 {
+					t.Fatal("entry never requested course admission")
+				}
+				if closeDuringPreflight {
+					if !errors.Is(err, apperr.ErrTeachingCourseStateInvalid) || len(store.sandboxRows) != 0 || engine.registrationAttempts != 0 || store.resourceWrites != 0 {
+						t.Fatalf("closed course admitted resources: error=%v, attempts=%d, rows=%d", err, engine.registrationAttempts, len(store.sandboxRows))
+					}
+				} else if err != nil || store.inst.Status != InstanceStatusRunning || len(store.sandboxRows) != 1 {
+					t.Fatalf("open course failed to admit resources: error=%v, status=%v, rows=%d", err, store.inst.Status, len(store.sandboxRows))
+				}
+			})
+		}
+	}
+}
+
+func TestPausedResumeSharesInstanceCommit(t *testing.T) {
+	for _, outcome := range []string{"confirmed", "registration failed", "unknown status committed", "unknown status not committed"} {
+		t.Run(outcome, func(t *testing.T) {
+			store, service, ctx := newCheckpointLifecycle(t, contracts.JudgeTaskStatusDone)
+			store.inst.Status = InstanceStatusPaused
+			store.inst.SandboxRefs = []SandboxRef{{SandboxID: 81}}
+			engine := &instanceControlSandbox{store: store, onAction: func() {}}
+			service.sandbox = engine
+			var wantErr error
+			switch outcome {
+			case "registration failed":
+				engine.registrationErr = errors.New(outcome)
+				wantErr = engine.registrationErr
+			case "unknown status committed", "unknown status not committed":
+				wantErr = db.ErrCommitOutcomeUnknown
+				store.failureAt, store.failure = outcome, wantErr
+			}
+			_, err := service.ResumeInstance(ctx, 21)
+			wantStatus, wantRows := InstanceStatusPaused, 0
+			if outcome == "confirmed" || outcome == "unknown status committed" {
+				wantStatus, wantRows = InstanceStatusRunning, 1
+			}
+			if !errors.Is(err, wantErr) || store.inst.Status != wantStatus || len(store.sandboxRows) != wantRows || engine.registrationAttempts != 1 {
+				t.Fatalf("resume and instance state did not share the commit outcome: err=%v, status=%d, registrations=%d, rows=%d", err, store.inst.Status, engine.registrationAttempts, len(store.sandboxRows))
+			}
+		})
+	}
+}
+
 func TestResourceBindingCommitOutcome(t *testing.T) {
 	for _, entry := range []string{"create", "stage", "resume"} {
 		for _, outcome := range []string{"confirmed", "second simulation failed", "write failure", "uncertain write error", "rolled back", "unknown committed", "unknown not committed"} {
@@ -2086,8 +2169,21 @@ func (s *instanceControlSandbox) PauseSandbox(_ context.Context, req contracts.S
 	return s.failure
 }
 
-func (s *instanceControlSandbox) ResumeSandbox(ctx context.Context, req contracts.SandboxControlRequest) error {
-	return s.PauseSandbox(ctx, req)
+func (s *instanceControlSandbox) PrepareSandboxResume(ctx context.Context, req contracts.SandboxControlRequest) (contracts.PreparedSandboxResume, error) {
+	if err := s.PauseSandbox(ctx, req); err != nil {
+		return nil, err
+	}
+	return func(context.Context) error {
+		if !s.store.inTx || !s.store.locked {
+			return errors.New("resume registration must join the locked instance transaction")
+		}
+		s.registrationAttempts++
+		if s.registrationErr != nil {
+			return s.registrationErr
+		}
+		s.store.sandboxRows = append(s.store.sandboxRows, contracts.SandboxCreateRequest{TenantID: req.TenantID, SourceRef: req.SourceRef})
+		return nil
+	}, nil
 }
 
 func (s *instanceControlSandbox) PrepareBoundSandbox(_ context.Context, req contracts.SandboxCreateRequest) (contracts.PreparedSandboxCreation, error) {

@@ -416,6 +416,9 @@ type SandboxReadService interface {
 // It requires the caller's same-database, same-tenant transaction.
 type PreparedSandboxCreation func(context.Context, []int64) (SandboxInfo, error)
 
+// PreparedSandboxResume registers recovery in the caller's tenant transaction; startup follows commit.
+type PreparedSandboxResume func(context.Context) error
+
 // SandboxService 是 M2 沙箱引擎对 M3/M7/M8/M9 暴露的标准能力契约。
 type SandboxService interface {
 	SandboxReadService
@@ -460,8 +463,8 @@ type SandboxService interface {
 	FindSavedSandboxWorkspaceArchiveBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (string, error)
 	// PauseSandbox 暂停单个沙箱,供实验实例进入已暂停状态时调用。
 	PauseSandbox(ctx context.Context, req SandboxControlRequest) error
-	// ResumeSandbox 恢复单个沙箱,供实验实例从已暂停状态继续运行。
-	ResumeSandbox(ctx context.Context, req SandboxControlRequest) error
+	// PrepareSandboxResume 预检保留沙箱，不登记或启动计算资源。
+	PrepareSandboxResume(ctx context.Context, req SandboxControlRequest) (PreparedSandboxResume, error)
 	// DestroySandbox 主动销毁单个沙箱,供显式关闭实例或补偿清理使用。
 	DestroySandbox(ctx context.Context, req SandboxControlRequest) error
 	// RecycleByScopeRef 只在操作无错误且确认作用域内没有未销毁的沙箱后返回成功。

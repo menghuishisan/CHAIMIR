@@ -6,6 +6,7 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/modules/experiment"
+	"chaimir/internal/modules/teaching"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/background"
@@ -52,6 +53,7 @@ func RegisterExperimentModule(addTasks func(...background.Task), deps Experiment
 		Roles:            deps.Roles,
 		Content:          deps.Content,
 		ContentClone:     deps.ContentClone,
+		CourseAdmission:  teaching.NewCourseExperimentAdmission(teaching.NewStore(deps.Database)),
 		Sandbox:          deps.Sandbox,
 		SandboxClone:     deps.SandboxClone,
 		Judge:            deps.Judge,

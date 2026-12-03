@@ -3,6 +3,7 @@ package experiment
 
 import (
 	"chaimir/internal/platform/tenant"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -75,6 +76,9 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		} else if !db.IsNoRows(err) {
 			return err
 		}
+		if err := s.admitCourseExperiment(ctx, exp); err != nil {
+			return err
+		}
 		instanceID := s.ids.Generate()
 		sourceRef := InstanceSourceRef(instanceID, timex.Now().Year())
 		inst, err = tx.CreateInstance(ctx, ExperimentInstance{ID: instanceID, TenantID: id.TenantID, ExperimentID: experimentID, OwnerAccountID: id.AccountID, GroupID: req.GroupID.Int64(), SourceRef: sourceRef, ScopeRef: InstanceScopeRef(sourceRef, instanceID)})
@@ -109,6 +113,9 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		}
 		if current.ScopeRef != inst.ScopeRef || current.Status != InstanceStatusCreating {
 			return apperr.ErrExperimentInstanceStateInvalid
+		}
+		if err := s.admitCourseExperiment(ctx, exp); err != nil {
+			return err
 		}
 		sandboxes, sims, err := s.bindEngineResources(ctx, tx, current, pending)
 		if err != nil {
@@ -294,7 +301,7 @@ func (s *Service) reconcileSandboxFailure(ctx context.Context, inst ExperimentIn
 	return inst, nil
 }
 
-// closeAndRecycleSandboxFailure 在共享实例锁内关闭本代追加，再按锁定时的完整引用回收。
+// closeAndRecycleSandboxFailure 在共享实例锁内关闭本代追加，再按锁内完整引用回收。
 func (s *Service) closeAndRecycleSandboxFailure(ctx context.Context, inst ExperimentInstance, sandboxID int64) (ExperimentInstance, error) {
 	var updated ExperimentInstance
 	var closing, changed bool
@@ -388,7 +395,7 @@ func (s *Service) GetProgress(ctx context.Context, instanceID int64) (ProgressDT
 
 // PauseInstance 暂停实验实例并通知 M2 暂停已有沙箱。
 func (s *Service) PauseInstance(ctx context.Context, instanceID int64) (InstanceDTO, error) {
-	return s.controlInstance(ctx, instanceID, InstanceStatusPaused, func(ctx context.Context, inst *ExperimentInstance) (pendingEngineResources, error) {
+	return s.controlInstance(ctx, instanceID, InstanceStatusPaused, func(ctx context.Context, inst *ExperimentInstance, _ Experiment) (pendingEngineResources, error) {
 		if s.sandbox == nil && len(inst.SandboxRefs) > 0 {
 			return pendingEngineResources{}, apperr.ErrExperimentSandboxUnavailable
 		}
@@ -403,7 +410,7 @@ func (s *Service) PauseInstance(ctx context.Context, instanceID int64) (Instance
 
 // ResumeInstance 恢复暂停实例;环境已释放时按 source_ref 重建引擎资源。
 func (s *Service) ResumeInstance(ctx context.Context, instanceID int64) (InstanceDTO, error) {
-	return s.controlInstance(ctx, instanceID, InstanceStatusRunning, func(ctx context.Context, inst *ExperimentInstance) (pendingEngineResources, error) {
+	return s.controlInstance(ctx, instanceID, InstanceStatusRunning, func(ctx context.Context, inst *ExperimentInstance, exp Experiment) (pendingEngineResources, error) {
 		if inst.Status == InstanceStatusReleased || inst.Status == InstanceStatusError {
 			if err := s.recycleEngines(ctx, *inst, "resume_recovery"); err != nil {
 				return pendingEngineResources{}, err
@@ -411,14 +418,6 @@ func (s *Service) ResumeInstance(ctx context.Context, instanceID int64) (Instanc
 			// 资源释放后恢复属于新的运行代次:source_ref 继续代表同一实验实例,
 			// scope_ref 改为新的唯一值,供 M2/M4 精确回收本次重建资源。
 			inst.ScopeRef = InstanceScopeRef(inst.SourceRef, s.ids.Generate())
-			var exp Experiment
-			if err := s.store.TenantTx(ctx, inst.TenantID, func(ctx context.Context, tx TxStore) error {
-				var err error
-				exp, err = tx.GetExperiment(ctx, inst.TenantID, inst.ExperimentID)
-				return err
-			}); err != nil {
-				return pendingEngineResources{}, err
-			}
 			if err := s.applySavedWorkspaceArchives(ctx, &exp, *inst); err != nil {
 				return pendingEngineResources{}, err
 			}
@@ -427,12 +426,17 @@ func (s *Service) ResumeInstance(ctx context.Context, instanceID int64) (Instanc
 		if s.sandbox == nil && len(inst.SandboxRefs) > 0 {
 			return pendingEngineResources{}, apperr.ErrExperimentSandboxUnavailable
 		}
-		for _, ref := range inst.SandboxRefs {
-			if err := s.sandbox.ResumeSandbox(ctx, contracts.SandboxControlRequest{TenantID: inst.TenantID, SandboxID: ref.SandboxID.Int64(), SourceRef: inst.SourceRef}); err != nil {
+		refs := slices.Clone(inst.SandboxRefs)
+		slices.SortFunc(refs, func(a, b SandboxRef) int { return cmp.Compare(a.SandboxID, b.SandboxID) })
+		var pending pendingEngineResources
+		for _, ref := range refs {
+			resume, err := s.sandbox.PrepareSandboxResume(ctx, contracts.SandboxControlRequest{TenantID: inst.TenantID, SandboxID: ref.SandboxID.Int64(), SourceRef: inst.SourceRef})
+			if err != nil {
 				return pendingEngineResources{}, apperr.ErrExperimentResumeFailed.WithCause(err)
 			}
+			pending.resumes = append(pending.resumes, resume)
 		}
-		return pendingEngineResources{}, nil
+		return pending, nil
 	})
 }
 
@@ -584,12 +588,13 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 	return s.recycleInstances(ctx, items, recycleIdle)
 }
 
-func (s *Service) controlInstance(ctx context.Context, instanceID int64, next int16, beforeSave func(context.Context, *ExperimentInstance) (pendingEngineResources, error)) (InstanceDTO, error) {
+func (s *Service) controlInstance(ctx context.Context, instanceID int64, next int16, beforeSave func(context.Context, *ExperimentInstance, Experiment) (pendingEngineResources, error)) (InstanceDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return InstanceDTO{}, err
 	}
 	var inst ExperimentInstance
+	var exp Experiment
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		inst, err = tx.GetInstance(ctx, id.TenantID, instanceID)
 		if err != nil {
@@ -606,16 +611,26 @@ func (s *Service) controlInstance(ctx context.Context, instanceID int64, next in
 				return err
 			}
 		}
-		return validateInstanceTransition(inst.Status, next)
+		if err := validateInstanceTransition(inst.Status, next); err != nil {
+			return err
+		}
+		if next != InstanceStatusRunning {
+			return nil
+		}
+		exp, err = tx.GetExperiment(ctx, inst.TenantID, inst.ExperimentID)
+		if err != nil {
+			return err
+		}
+		return s.admitCourseExperiment(ctx, exp)
 	}); err != nil {
 		return InstanceDTO{}, err
 	}
 	previous := inst
-	pending, err := beforeSave(ctx, &inst)
+	pending, err := beforeSave(ctx, &inst, exp)
 	if err != nil {
 		return InstanceDTO{}, err
 	}
-	updated, err := s.saveInstanceControl(ctx, previous, inst, next, pending)
+	updated, err := s.saveInstanceControl(ctx, previous, inst, exp, next, pending)
 	if err != nil {
 		return InstanceDTO{}, err
 	}
@@ -624,7 +639,7 @@ func (s *Service) controlInstance(ctx context.Context, instanceID int64, next in
 }
 
 // saveInstanceControl 拒绝过期操作；新作用域及其资源、状态必须一次提交。
-func (s *Service) saveInstanceControl(ctx context.Context, previous, pending ExperimentInstance, next int16, resources pendingEngineResources) (ExperimentInstance, error) {
+func (s *Service) saveInstanceControl(ctx context.Context, previous, pending ExperimentInstance, exp Experiment, next int16, resources pendingEngineResources) (ExperimentInstance, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ExperimentInstance{}, err
@@ -640,6 +655,16 @@ func (s *Service) saveInstanceControl(ctx context.Context, previous, pending Exp
 		}
 		if err := ensureInstanceAccess(ctx, tx, id.AccountID, current); err != nil {
 			return err
+		}
+		if next == InstanceStatusRunning {
+			if err := s.admitCourseExperiment(ctx, exp); err != nil {
+				return err
+			}
+			for _, resume := range resources.resumes {
+				if err := resume(ctx); err != nil {
+					return apperr.ErrExperimentResumeFailed.WithCause(err)
+				}
+			}
 		}
 		if pending.ScopeRef != previous.ScopeRef {
 			if current.Status == InstanceStatusError && current.GroupID > 0 {

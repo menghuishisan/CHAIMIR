@@ -238,6 +238,7 @@
   post:
     tags: [sandbox]
     summary: 恢复沙箱
+    description: 成功表示已登记恢复；保留环境在提交后启动，就绪以沙箱状态为准。
     operationId: sandboxResumeSandbox
     x-chaimir-audience: internal
     x-chaimir-internal: true

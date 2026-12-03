@@ -333,7 +333,7 @@ function ExperimentWorkbench({
       if (action === 'pause') await api.experiment.pauseInstance(instance.instance_id)
       if (action === 'resume') await api.experiment.resumeInstance(instance.instance_id)
       if (action === 'finish') await api.experiment.finishInstance(instance.instance_id)
-      toast.success(action === 'pause' ? '实验已暂停,环境保留' : action === 'resume' ? '实验已恢复' : '实验已完成')
+      toast.success(action === 'pause' ? '实验已暂停,环境保留' : action === 'resume' ? '恢复请求已提交，请等待环境就绪' : '实验已完成')
       onReload()
     }, action !== 'resume')
   }

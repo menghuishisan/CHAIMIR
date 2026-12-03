@@ -114,7 +114,10 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 		if !stageUnlocked(stage, current) || !reflect.DeepEqual(sims, currentSims) {
 			return apperr.ErrExperimentInstanceStateInvalid
 		}
-		sandboxRefs, simRefs, err := s.bindEngineResources(ctx, tx, latest, pendingEngineResources{sandboxes, appendPendingSims(nil, stage.Stage, currentSims)})
+		if err := s.admitCourseExperiment(ctx, exp); err != nil {
+			return err
+		}
+		sandboxRefs, simRefs, err := s.bindEngineResources(ctx, tx, latest, pendingEngineResources{sandboxes: sandboxes, sims: appendPendingSims(nil, stage.Stage, currentSims)})
 		if err != nil {
 			return err
 		}
@@ -182,6 +185,7 @@ type pendingSandbox struct {
 type pendingEngineResources struct {
 	sandboxes []pendingSandbox
 	sims      []pendingSimSession
+	resumes   []contracts.PreparedSandboxResume
 }
 
 func appendPendingSims(pending []pendingSimSession, stage int32, sims []SimComponent) []pendingSimSession {
@@ -259,7 +263,7 @@ func groupMemberAccountIDs(members []GroupMember) []int64 {
 func (s *Service) prepareInitialResources(ctx context.Context, exp Experiment, inst ExperimentInstance) (pendingEngineResources, error) {
 	if len(exp.Components.Stages) == 0 {
 		sandboxes, err := s.prepareStageSandboxes(ctx, inst, 0, exp.Components.Envs)
-		return pendingEngineResources{sandboxes, appendPendingSims(nil, 0, exp.Components.Sims)}, err
+		return pendingEngineResources{sandboxes: sandboxes, sims: appendPendingSims(nil, 0, exp.Components.Sims)}, err
 	}
 	var pending pendingEngineResources
 	for _, stage := range sortedStages(exp.Components.Stages) {

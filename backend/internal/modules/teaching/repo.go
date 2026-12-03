@@ -16,6 +16,8 @@ import (
 
 // Store 定义 service 所需的 teaching 持久化事务入口。
 type Store interface {
+	// FindCourseForUpdateInCallerTx 只使用同库同租户的外层事务，课程锁持有到外层事务结束。
+	FindCourseForUpdateInCallerTx(ctx context.Context, tenantID, courseID int64) (Course, bool, error)
 	// TenantTx 在注入 RLS 租户变量后访问 M6 租户表。
 	TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	// TenantReadTx 只用于只读契约,可复用基础层已校验的同租户应用事务。
@@ -183,6 +185,25 @@ func (s *store) TenantReadTx(ctx context.Context, tenantID int64, fn func(contex
 	return s.database.WithTenantReadTxID(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
 		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
 	})
+}
+
+func (s *store) FindCourseForUpdateInCallerTx(ctx context.Context, tenantID, courseID int64) (Course, bool, error) {
+	if s == nil || s.database == nil {
+		return Course{}, false, fmt.Errorf("teaching store 未初始化")
+	}
+	var course Course
+	joined, err := s.database.WithTenantTxIfPresent(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
+		var err error
+		course, err = (&txStore{q: sqlcgen.New(tx)}).GetCourseForUpdate(ctx, tenantID, courseID)
+		return err
+	})
+	if db.IsNoRows(err) {
+		return Course{}, false, nil
+	}
+	if err == nil && !joined {
+		return Course{}, false, fmt.Errorf("锁定课程需要调用方的同租户事务")
+	}
+	return course, err == nil, err
 }
 
 // PrivilegedTx 不向其他模块提供特权事务；克隆结果另由目标租户事务保存。
