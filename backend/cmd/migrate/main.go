@@ -27,6 +27,7 @@ import (
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -137,9 +138,9 @@ func grantMaintenanceRoles(ctx context.Context, pg config.PostgresConfig, timeou
 		for _, grant := range policy.Grants {
 			tables := make([]string, len(grant.Tables))
 			for i, table := range grant.Tables {
-				tables[i] = "public." + quoteIdentifier(table)
+				tables[i] = pgx.Identifier{"public", table}.Sanitize()
 			}
-			stmt := fmt.Sprintf("GRANT %s ON TABLE %s TO %s", grant.Operations, strings.Join(tables, ", "), quoteIdentifier(policy.Role))
+			stmt := fmt.Sprintf("GRANT %s ON TABLE %s TO %s", grant.Operations, strings.Join(tables, ", "), pgx.Identifier{policy.Role}.Sanitize())
 			if _, err := tx.ExecContext(grantCtx, stmt); err != nil {
 				return fmt.Errorf("授予模块维护角色 %s 对 %s 的 %s 权限失败: %w", policy.Module, strings.Join(grant.Tables, ", "), grant.Operations, err)
 			}
@@ -302,7 +303,7 @@ END $$;`); err != nil {
 		return fmt.Errorf("更新应用角色密码失败: %w", err)
 	}
 	statements := []string{
-		"GRANT CONNECT ON DATABASE " + quoteIdentifier(pg.Database) + " TO chaimir_app",
+		"GRANT CONNECT ON DATABASE " + pgx.Identifier{pg.Database}.Sanitize() + " TO chaimir_app",
 		"GRANT USAGE ON SCHEMA public TO chaimir_app",
 		"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO chaimir_app",
 		"GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO chaimir_app",
@@ -375,9 +376,4 @@ func seedBuiltinSimPackages(ctx context.Context, database *db.DB, ids snowflake.
 		slog.Int("upserted", result.Upserted),
 		slog.Int("archived", len(result.Archived)))
 	return nil
-}
-
-// quoteIdentifier 为 PostgreSQL 标识符执行最小安全引用。
-func quoteIdentifier(value string) string {
-	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
 }

@@ -129,10 +129,15 @@ def stalled_migration_lock(postgres, tls):
 def verify_migration_deadline(migrate, env, tls):
     def observe_cancellation(postgres):
         budget = stalled_migration_lock(postgres, tls)
-        with postgres.accept()[0] as peer, peer.makefile("rb") as cancel:
+        with postgres.accept()[0] as peer:
             peer.settimeout(5)
-            require(cancel.read(16) == struct.pack("!IIII", 16, 80877102, 123, 456),
-                    "expected PostgreSQL CancelRequest, not a new session")
+            with peer.makefile("rb") as startup:
+                require(startup.read(8) == struct.pack("!II", 8, 80877103),
+                        "cancellation must negotiate TLS just like the migration session")
+            peer.sendall(b"S")
+            with tls.wrap_socket(peer, server_side=True) as secured, secured.makefile("rb") as cancel:
+                require(cancel.read(16) == struct.pack("!IIII", 16, 80877102, 123, 456),
+                        "expected encrypted PostgreSQL CancelRequest, not a new session")
         return budget
 
     with listen() as postgres, listen() as objects, ThreadPoolExecutor(max_workers=1) as executor:
