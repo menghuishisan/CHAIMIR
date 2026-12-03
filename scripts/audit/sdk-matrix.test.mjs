@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -12,7 +12,10 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
   const root = mkdtempSync(join(temp, 'chaimir-sdk-audit-'))
   const audit = fileURLToPath(new URL('./sdk-matrix.mjs', import.meta.url))
   const require = createRequire(new URL('../../frontend/package.json', import.meta.url))
-  const sdk = 'frontend/packages/api-client/src'
+  const sdkPackage = 'frontend/packages/api-client'
+  const sdk = `${sdkPackage}/src`
+  const sdkLink = join(root, 'frontend/apps/web/node_modules/@chaimir/api-client')
+  const appApi = 'frontend/apps/web/src/app/api.ts'
   const studentPage = 'frontend/apps/web/src/features/demo/pages/student/demo.tsx'
   function write(path, content) {
     const target = join(root, path)
@@ -30,12 +33,21 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
 
   try {
     write('frontend/package.json', '{}')
-    write('frontend/apps/web/tsconfig.json', JSON.stringify({
-      compilerOptions: { moduleResolution: 'bundler', module: 'esnext', jsx: 'preserve', strict: true },
-      include: ['src'],
-    }))
+    function writeWebConfig(include = ['src']) {
+      write('frontend/apps/web/tsconfig.json', JSON.stringify({
+        compilerOptions: { moduleResolution: 'bundler', module: 'esnext', jsx: 'preserve', strict: true },
+        include,
+      }))
+    }
+    writeWebConfig()
     mkdirSync(join(root, 'frontend/node_modules'))
     symlinkSync(dirname(require.resolve('typescript/package.json')), join(root, 'frontend/node_modules/typescript'), 'junction')
+    function writeSdkPackage(types = './src/index.ts') {
+      write(`${sdkPackage}/package.json`, JSON.stringify({ name: '@chaimir/api-client', types }))
+    }
+    writeSdkPackage()
+    mkdirSync(dirname(sdkLink), { recursive: true })
+    symlinkSync(join(root, sdkPackage), sdkLink, 'junction')
     write(`${sdk}/constants/http.ts`, 'export const API_BASE_PATH = "/api/v1"')
     const client = `import axios from 'axios'
     import { API_BASE_PATH } from './constants/http'
@@ -49,9 +61,10 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
     export function encodePathSegment(id: string) { return id }`
     write(`${sdk}/client.ts`, client)
     write(`${sdk}/index.ts`, `import { ApiClient } from './client'
+      import { DemoApi } from './modules/demo'
       export function createApi() {
         const client = new ApiClient()
-        return { eventWebSocketUrl: () => client.wsURL('/api/ws') }
+        return { demo: new DemoApi(client), eventWebSocketUrl: () => client.wsURL('/api/ws') }
       }`)
     const methods = [
       "private socket(id: string) { return this.client.wsURL(`${base}/sessions/${encodePathSegment(id)}/stream`) }",
@@ -79,16 +92,46 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
       const payload = { routes: routes.map(([method, path, roles]) => ({ method, path, guards: `RequireTenantAnyRole+[${roles}]` })) }
       write('scripts/audit/route-matrix.mjs', `console.log(JSON.stringify(${JSON.stringify(payload)}))`)
     }
-    write('frontend/apps/web/src/app/api.ts', `import { createApi } from '../../../../packages/api-client/src/index'
-      import { ApiClient } from '../../../../packages/api-client/src/client'
-      import { DemoApi } from '../../../../packages/api-client/src/modules/demo'
-      export const api = { ...createApi(), demo: new DemoApi(new ApiClient()) }`)
+    const staticApi = `import { createApi } from '@chaimir/api-client'
+      export const api = createApi()`
+    write(appApi, staticApi)
     const pageImport = "import { api } from '../../../../app/api'"
     const directCalls = `${pageImport}; api.eventWebSocketUrl(); api.demo.stream('1'); api.demo.edit(); api.demo.file('1'); api.demo.tool('1', '')`
     write(studentPage, directCalls)
     writeModule()
     writeRoutes()
     run(0, /方法 6 个.*调用 6 条.*检查 5 组/)
+    write(appApi, `const { createApi } = await import('@chaimir/api-client')
+      export const api = createApi()`)
+    run(0, /检查 5 组/)
+    write(appApi, staticApi)
+    write(`${sdk}/modules/other.ts`, 'export class OtherApi { stream() {} }')
+    assert.match(run(0, /检查 5 组/), /未发现调用候选：other\.stream /)
+    const shadowPath = 'frontend/apps/web/src/shadow'
+    write(`${shadowPath}/node_modules/@chaimir/api-client/package.json`, '{"types":"./index.d.ts"}')
+    write(`${shadowPath}/node_modules/@chaimir/api-client/index.d.ts`, 'export declare function createApi(): unknown')
+    write(`${shadowPath}/loader.ts`, "export const load = () => import('@chaimir/api-client')")
+    const wrongDynamic = run(1, /Web SDK 导入未解析到工作区入口.*shadow\/loader\.ts:1/)
+    assert.match(wrongDynamic, /检查 5 组/)
+    assert.doesNotMatch(wrongDynamic, /未发现调用候选/)
+    write(`${shadowPath}/loader.ts`, 'export {}')
+    renameSync(sdkLink, `${sdkLink}.disabled`)
+    const disconnected = run(1, /Web SDK 导入未解析到工作区入口.*app\/api\.ts:1/)
+    assert.doesNotMatch(disconnected, /未发现调用候选/)
+    renameSync(`${sdkLink}.disabled`, sdkLink)
+    write(`${sdkPackage}/shadow.ts`, 'export function createApi() { return {} }')
+    writeSdkPackage('./shadow.ts')
+    run(1, /Web SDK 导入未解析到工作区入口/)
+    writeSdkPackage()
+    writeWebConfig(['src/app/api.ts'])
+    const withoutPages = run(1, /未发现可核对的 Web 角色 SDK 调用/)
+    assert.doesNotMatch(withoutPages, /未发现调用候选/)
+    write('frontend/apps/web/src/app/empty.ts', 'export {}')
+    writeWebConfig(['src/app/empty.ts'])
+    run(1, /Web 源码中未发现 SDK 包导入 @chaimir\/api-client/)
+    writeWebConfig()
+    write('frontend/apps/web/src/app/type-error.ts', 'const value: string = 1; export { value }')
+    run(0, /检查 5 组/)
     routes[1][2] = 'Teacher'
     writeRoutes()
     run(1, /\[Student\].*demo\.stream -> GET \/api\/v1\/sessions\/:id\/stream/)
@@ -101,7 +144,6 @@ test('SDK audit shares precise routes and transitive guards across checks', () =
       const demo = { edit() {} }
       demo.edit()
       export const page = <Workspace capability={gateway} />`)
-    write(`${sdk}/modules/other.ts`, 'export class OtherApi { stream() {} }')
     const usage = run(0, /检查 1 组/)
     assert.match(usage, /未发现调用候选：other\.stream /)
     assert.match(usage, /未发现调用候选：demo\.edit /)

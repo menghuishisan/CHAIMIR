@@ -1,13 +1,15 @@
 // 路由、服务边界和角色检查共用同一份 SDK 请求清单。
 import { execFileSync } from 'node:child_process'
-import { readdirSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, relative, basename } from 'node:path'
 
 const ROOT = process.cwd()
 const ts = createRequire(join(ROOT, 'frontend/package.json'))('typescript')
-const SDK = join(ROOT, 'frontend/packages/api-client/src')
+const SDK_PACKAGE = join(ROOT, 'frontend/packages/api-client')
+const SDK = join(SDK_PACKAGE, 'src')
 const ENTRY = join(SDK, 'index.ts')
+const WEB_SRC = 'frontend/apps/web/src/'
 const rel = (file) => relative(ROOT, file).replaceAll('\\', '/')
 const at = (node) => {
   const file = node.getSourceFile()
@@ -229,6 +231,18 @@ const ROLE_DIRS = new Map(Object.entries({
 }))
 const usedMethods = new Set()
 const roleRows = new Set()
+const sdkName = JSON.parse(readFileSync(join(SDK_PACKAGE, 'package.json'), 'utf8')).name
+const sdkEntry = symbolAt(source(ENTRY))
+const coverageErrors = []
+let sawWebSdkImport = false
+
+function checkWebSdkImport(specifier) {
+  if (!specifier || !ts.isStringLiteralLike(specifier) || specifier.text !== sdkName) return
+  sawWebSdkImport = true
+  if (symbolAt(specifier) !== sdkEntry) {
+    coverageErrors.push(`Web SDK 导入未解析到工作区入口 ${sdkName} [${at(specifier)}]`)
+  }
+}
 
 function admitsRole(guards, role) {
   const parts = guards.split('+')
@@ -266,12 +280,18 @@ function recordMethod(entry, file, role) {
 for (const ast of program.getSourceFiles()) {
   const file = rel(ast.fileName)
   if (ast.isDeclarationFile || file.includes('/node_modules/') || /\.(?:test|spec)\.tsx?$/.test(file)) continue
-  if (!file.startsWith('frontend/apps/web/src/') && !file.startsWith('frontend/packages/')) continue
+  const isWeb = file.startsWith(WEB_SRC)
+  if (!isWeb && !file.startsWith('frontend/packages/')) continue
   if (file.startsWith('frontend/packages/api-client/')) continue
-  const role = file.startsWith('frontend/apps/web/src/') && file.split('/').map((part) => ROLE_DIRS.get(part)).find(Boolean)
+  const role = isWeb && file.split('/').map((part) => ROLE_DIRS.get(part)).find(Boolean)
   visit(ast, (node) => {
     if (ts.isCallExpression(node)) {
+      if (isWeb && node.expression.kind === ts.SyntaxKind.ImportKeyword) checkWebSdkImport(node.arguments[0])
       recordUsage(symbolAt(node.expression), file, role)
+    } else if (isWeb && (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))) {
+      checkWebSdkImport(node.moduleSpecifier)
+    } else if (isWeb && ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+      checkWebSdkImport(node.argument.literal)
     } else if (ts.isJsxExpression(node) && ts.isJsxAttribute(node.parent) && node.expression) {
       const contract = checker.getContextualType(node.expression)
       if (!contract) return
@@ -286,9 +306,14 @@ for (const ast of program.getSourceFiles()) {
 
 const published = [...methods.values()].filter((entry) => entry.isPublic)
 console.log(`SDK 公开方法 ${published.length} 个 | 传输调用 ${requests} 条 | 角色检查 ${roleRows.size} 组`)
-for (const entry of published) {
-  if (!usedMethods.has(entry)) console.log(`未发现调用候选：${entry.key} [${at(entry.node)}]`)
+if (!sawWebSdkImport) coverageErrors.push(`Web 源码中未发现 SDK 包导入 ${sdkName}`)
+if (!roleRows.size && !coverageErrors.length) coverageErrors.push('未发现可核对的 Web 角色 SDK 调用，请检查 Web 审查输入')
+if (!coverageErrors.length) {
+  for (const entry of published) {
+    if (!usedMethods.has(entry)) console.log(`未发现调用候选：${entry.key} [${at(entry.node)}]`)
+  }
 }
+errors.push(...coverageErrors)
 if (errors.length) {
   for (const error of errors) console.error(error)
   process.exitCode = 1
