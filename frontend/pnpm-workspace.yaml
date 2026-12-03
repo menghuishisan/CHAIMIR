@@ -5,6 +5,7 @@ packages:
 engineStrict: true
 
 catalog:
+  bowser: '2.15.1'
   lucide-react: '1.87.0'
   typescript: '7.0.2'
 
