@@ -117,6 +117,9 @@ func (s *Service) ChainReset(ctx context.Context, req contracts.SandboxChainRese
 		if err != nil {
 			return err
 		}
+		if err := ensureRuntimeAction(runtime, chainOperationReset); err != nil {
+			return err
+		}
 		instance := strings.TrimSpace(req.RuntimeInstance)
 		plan := CreateSandboxPlan{Sandbox: sb, Runtimes: []RuntimePlan{{InstanceCode: instance, Runtime: runtime}}}
 		if strings.TrimSpace(runtime.AdapterSpec.CapabilityCommands.ResetStrategy) == "recreate_runtime" {
@@ -306,11 +309,11 @@ func markSandboxExecutionActiveTx(ctx context.Context, tx TxStore, sb Sandbox) e
 
 // sandboxCapabilitiesFromSnapshot 按工作区归属和命名实例投影能力，不合并不同实例的执行入口。
 func (s *Service) sandboxCapabilitiesFromSnapshot(snapshot contracts.SandboxCompositionSnapshot, tools []SandboxTool) (contracts.SandboxCapabilities, error) {
-	workspace, _, err := runtimeSnapshotForInstance(snapshot, snapshot.Spec.WorkspaceRuntimeInstance)
+	workspace, err := workspaceFromSnapshot(snapshot)
 	if err != nil {
 		return contracts.SandboxCapabilities{}, err
 	}
-	ops := workspace.AdapterSpec.WorkspaceOps
+	ops := workspace.Workload.Ops
 	out := contracts.SandboxCapabilities{
 		FileWorkspace:   len(ops.ReadFile) > 0 && len(ops.WriteFile) > 0 && len(ops.ListFiles) > 0 && len(ops.PackTar) > 0,
 		Terminal:        len(ops.Terminal) > 0,
@@ -327,18 +330,18 @@ func (s *Service) sandboxCapabilitiesFromSnapshot(snapshot contracts.SandboxComp
 		if err != nil {
 			return contracts.SandboxCapabilities{}, err
 		}
-		if operations := s.runtimeChainOperations(runtime); len(operations) > 0 {
+		if operations := s.capabilities.runtimeChainOperations(runtime); len(operations) > 0 {
 			out.ChainOperations[frozen.InstanceCode] = operations
 		}
 	}
 	return out, nil
 }
 
-func (s *Service) runtimeChainOperations(runtime Runtime) []string {
-	if _, err := s.capabilities.lookup(runtime); err != nil {
-		return nil
+func (r chainCapabilityRegistry) runtimeChainOperations(runtime Runtime) []string {
+	if _, err := r.lookup(runtime); err != nil {
+		return []string{}
 	}
-	var out []string
+	out := []string{}
 	for _, action := range []string{ChainOperationDeploy, ChainOperationTransaction, ChainOperationQuery} {
 		if ensureRuntimeAction(runtime, action) == nil {
 			out = append(out, action)
@@ -405,6 +408,11 @@ func ensureRuntimeAction(runtime Runtime, action string) error {
 		command = runtime.AdapterSpec.CapabilityCommands.Deploy.Command
 	case ChainOperationTransaction:
 		command = runtime.AdapterSpec.CapabilityCommands.Tx.Command
+	case chainOperationReset:
+		if runtime.AdapterSpec.CapabilityCommands.ResetStrategy == "recreate_runtime" {
+			return nil
+		}
+		command = runtime.AdapterSpec.CapabilityCommands.Reset.Command
 	case ChainOperationQuery:
 		command = runtime.AdapterSpec.CapabilityCommands.Query.Command
 	default:

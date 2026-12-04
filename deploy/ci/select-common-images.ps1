@@ -27,7 +27,7 @@ if (-not $All) {
         $Base = git merge-base $Base HEAD
         if ($LASTEXITCODE -ne 0) { throw 'Cannot determine the pull request comparison base' }
     }
-    git diff --quiet $Base -- .github/workflows/images.yml .github/workflows/image-build-wave.yml deploy/ci/select-common-images.ps1
+    git diff --quiet $Base -- .github/workflows/images.yml .github/workflows/image-build-wave.yml deploy/ci/select-common-images.ps1 deploy/ci/image-build-plan.py
     if ($LASTEXITCODE -gt 1) { throw 'Cannot compare common image orchestration inputs' }
     $All = $LASTEXITCODE -eq 1
 }
@@ -39,33 +39,26 @@ $selected = if ($All) {
     Get-ChaimirImageInputChanges -RepoRoot $root -FromCommit $Base -Manifests $manifests
 }
 
-# A rebuilt base changes its consumers even when their own repository inputs are unchanged.
-do {
-    $added = $false
-    foreach ($image in $manifests.Keys) {
-        if ($selected.ContainsKey($image)) { continue }
-        if ($dependencies[$image] | Where-Object { $selected.ContainsKey($_) }) {
-            $selected[$image] = $true
-            $added = $true
-        }
-    }
-} while ($added)
-$selectedDependencies = @{}
+$promoted = Read-ChaimirDigestLock -Path ./images/image-digests.lock -Required
+$consumers = @{}
+foreach ($image in $dependencies.Keys) {
+    foreach ($parent in $dependencies[$image]) { $consumers[$parent] += @($image) }
+}
+$selectedDependencies = Get-ChaimirCandidateBuildGraph -Images @($selected.Keys) -DigestLock $promoted -Consumers $consumers -ReadDependencies {
+    param($name)
+    if (-not $dependencies.ContainsKey($name)) { throw "Unpublished dependency cannot be built by this workflow: $name" }
+    $dependencies[$name]
+}
 $items = @{}
-foreach ($image in $selected.Keys) {
-    $required = @($dependencies[$image] | Where-Object { $selected.ContainsKey($_) })
-    $selectedDependencies[$image] = $required
+foreach ($image in $selectedDependencies.Keys) {
     $items[$image] = @{
         logical = $image
         safe = $image.Replace('/', '-')
-        required_candidates = $required -join ' '
+        required_candidates = $selectedDependencies[$image] -join ' '
     }
 }
 $waves = @(Get-ChaimirImageBuildWaves -Dependencies $selectedDependencies)
-if ($waves.Count -gt 3) { throw "通用镜像依赖需要 $($waves.Count) 批，流水线最多支持 3 批" }
-$outputs = @(for ($index = 0; $index -lt 3; $index++) {
-    $entries = @(if ($index -lt $waves.Count) { foreach ($image in $waves[$index].Images) { $items[$image] } })
-    $matrix = ConvertTo-Json -Compress -Depth 4 -InputObject @{ include = $entries }
-    "wave_$index=$matrix"
-})
-Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value $outputs -Encoding utf8
+$ordered = @(foreach ($wave in $waves) { foreach ($image in $wave.Images) { $items[$image] } })
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+ConvertTo-Json -Compress -Depth 4 -InputObject $ordered | python ./deploy/ci/image-build-plan.py
+if ($LASTEXITCODE -ne 0) { throw 'Cannot plan common image builds' }

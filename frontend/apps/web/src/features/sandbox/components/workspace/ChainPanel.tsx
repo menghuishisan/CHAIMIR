@@ -7,14 +7,21 @@ import { sandboxChainOperationLabel } from '../../../../utils/labels/sandbox'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import type { SandboxWorkspaceApi } from './types'
 
+export interface WorkspaceChainResult {
+  runtimeInstance: string
+  operation: SandboxChainOperation
+  result: string
+}
+
 interface ChainPanelProps {
   sandboxId: string
   workspaceApi: SandboxWorkspaceApi
+  onResult: (result: WorkspaceChainResult) => void
   operations: Record<string, SandboxChainOperation[]>
 }
 
 // 部署与交易保留运行时定义的对象参数，查询只传目标标识。
-export function ChainPanel({ sandboxId, workspaceApi, operations: operationsByInstance }: ChainPanelProps) {
+export function ChainPanel({ sandboxId, workspaceApi, operations: operationsByInstance, onResult }: ChainPanelProps) {
   const runtimeInstances = Object.keys(operationsByInstance)
   const [selectedOperation, setOperation] = useState<SandboxChainOperation | undefined>(
     operationsByInstance[runtimeInstances[0] ?? '']?.[0]
@@ -79,7 +86,9 @@ export function ChainPanel({ sandboxId, workspaceApi, operations: operationsByIn
           ? await workspaceApi.chainDeploy(sandboxId, request)
           : await workspaceApi.chainSendTx(sandboxId, request)
       }
-      setExecution({ operation, runtimeInstance, result: JSON.stringify(response, null, 2) })
+      const result = { operation, runtimeInstance, result: JSON.stringify(response, null, 2) }
+      setExecution(result)
+      onResult(result)
     } catch (error) {
       setExecution({
         operation, runtimeInstance,

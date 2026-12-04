@@ -26,9 +26,9 @@ func teacherComponentConfigDTOFromModel(cfg ComponentConfig) TeacherComponentCon
 		spec := env.CompositionSnapshot.Spec
 		out.Envs = append(out.Envs, TeacherEnvComponentDTO{
 			EnvComponentRequest: EnvComponentRequest{
-				ID:                       env.ID,
-				Runtimes:                 cloneRuntimeRefs(spec.Runtimes),
-				WorkspaceRuntimeInstance: spec.WorkspaceRuntimeInstance,
+				ID:       env.ID,
+				Runtimes: cloneRuntimeRefs(spec.Runtimes),
+
 				Infra:                    cloneComponentRefs(spec.Infra),
 				Tools:                    cloneComponentRefs(spec.Tools),
 				Links:                    cloneCompositionLinks(spec.Links),
@@ -89,7 +89,7 @@ func studentExperimentDTOFromModel(item Experiment, myGroupID int64) StudentExpe
 	}
 	for _, env := range item.Components.Envs {
 		spec := env.CompositionSnapshot.Spec
-		components.Envs = append(components.Envs, StudentEnvComponent{ID: env.ID, Runtimes: cloneRuntimeRefs(spec.Runtimes), WorkspaceRuntimeInstance: spec.WorkspaceRuntimeInstance, Infra: cloneComponentRefs(spec.Infra), Tools: cloneComponentRefs(spec.Tools), Links: cloneCompositionLinks(spec.Links), AccessProfile: spec.AccessProfile, CompositionDigest: env.CompositionSnapshot.Digest})
+		components.Envs = append(components.Envs, StudentEnvComponent{ID: env.ID, Runtimes: cloneRuntimeRefs(spec.Runtimes), Infra: cloneComponentRefs(spec.Infra), Tools: cloneComponentRefs(spec.Tools), Links: cloneCompositionLinks(spec.Links), AccessProfile: spec.AccessProfile, CompositionDigest: env.CompositionSnapshot.Digest})
 	}
 	for _, sim := range item.Components.Sims {
 		components.Sims = append(components.Sims, StudentSimComponent{ID: sim.ID, PackageCode: sim.PackageCode, Version: sim.Version})
@@ -238,7 +238,7 @@ func sandboxRefFromContract(componentID string, info contracts.SandboxInfo) Sand
 	for _, tool := range info.ToolAccess {
 		tools = append(tools, SandboxToolDTO{Code: tool.ToolCode, Kind: tool.Kind, Endpoint: tool.Endpoint, Status: tool.Status})
 	}
-	return SandboxRef{ComponentID: componentID, SandboxID: ids.ID(info.SandboxID), RuntimeCode: info.RuntimeCode, Tools: tools}
+	return SandboxRef{ComponentID: componentID, SandboxID: ids.ID(info.SandboxID), RuntimeInstances: append([]string{}, info.RuntimeInstances...), Tools: tools}
 }
 
 // simRefFromContract 提取 M4 仿真摘要中工作台需要的稳定字段。

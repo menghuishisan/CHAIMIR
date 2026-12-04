@@ -70,7 +70,8 @@ COPY --from=sanitize /etc/grafana /etc/grafana
 COPY --from=sanitize --chown=472:0 /var/lib/grafana /var/lib/grafana
 COPY --from=sanitize --chown=472:0 /var/log/grafana /var/log/grafana
 COPY --from=sanitize /usr/share/grafana /usr/share/grafana
-COPY --from=builder /src/grafana/bin/linux/amd64/grafana /usr/share/grafana/bin/grafana
+ARG TARGETARCH
+COPY --from=builder /src/grafana/bin/linux/${TARGETARCH}/grafana /usr/share/grafana/bin/grafana
 
 ENV PATH="/usr/share/grafana/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \

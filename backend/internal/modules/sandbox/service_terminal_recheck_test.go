@@ -35,18 +35,21 @@ import (
 
 type terminalRecheckTx struct {
 	TxStore
-	sandbox  Sandbox
-	runtime  Runtime
-	image    RuntimeImage
-	active   int
-	events   int
-	eventErr error
+	sandbox        Sandbox
+	runtime        Runtime
+	image          RuntimeImage
+	active         int
+	activeAttempts int
+	events         int
+	eventErr       error
+	runtimeReads   int
 }
 
 func (tx *terminalRecheckTx) GetSandbox(context.Context, int64, int64) (Sandbox, error) {
 	return tx.sandbox, nil
 }
 func (tx *terminalRecheckTx) GetRuntimeByID(context.Context, int64) (Runtime, error) {
+	tx.runtimeReads++
 	return tx.runtime, nil
 }
 func (tx *terminalRecheckTx) GetRuntimeImageByID(context.Context, int64, int64) (RuntimeImage, error) {
@@ -54,6 +57,7 @@ func (tx *terminalRecheckTx) GetRuntimeImageByID(context.Context, int64, int64) 
 }
 func (tx *terminalRecheckTx) LockSandboxChain(context.Context, int64, int64) error { return nil }
 func (tx *terminalRecheckTx) MarkSandboxActive(context.Context, int64, int64) (Sandbox, error) {
+	tx.activeAttempts++
 	tx.active++
 	tx.sandbox.Status = SandboxStatusRunning
 	return tx.sandbox, nil
@@ -106,6 +110,10 @@ type terminalRecheckOrchestrator struct {
 	targets []string
 }
 
+func (*terminalRecheckOrchestrator) CurrentPrepullTarget(context.Context) (PrepullTarget, error) {
+	return testPrepullTarget(), nil
+}
+
 func (o *terminalRecheckOrchestrator) ToolReady(context.Context, Sandbox, Tool) error { return nil }
 func (o *terminalRecheckOrchestrator) ExecStream(_ context.Context, _, target string, _ []string, _ io.Reader, _ io.Writer, _ io.Writer, _ bool, _ terminal.SizeQueue) error {
 	o.streams++
@@ -119,21 +127,25 @@ func terminalRecheckFixture(t *testing.T) (*Service, *terminalRecheckTx, contrac
 	mountWorkspace := true
 	adapter, err := json.Marshal(AdapterSpec{
 		WorkspaceDir:     "/workspace",
+		VolumeDomains:    []VolumeDomainSpec{{Name: VolumeDomainWorkspace, MountPath: "/workspace"}},
 		RuntimeContainer: workload.ComponentSpec{Name: "runtime"},
 		InfraSidecars: []workload.ComponentSpec{{Name: "init-script", ImageURL: imageURL, MountWorkspace: &mountWorkspace,
-			EphemeralMounts: []workload.EphemeralMountSpec{{Name: "tmp", MountPath: "/tmp"}}}},
+			EphemeralMounts: []workload.EphemeralMountSpec{{Name: "tmp", MountPath: "/tmp"}}},
+			{Name: "student", ImageURL: imageURL, PrepullCommand: []string{"selftest"}, MountWorkspace: &mountWorkspace, Labels: map[string]string{studentAccessLabel: "true"}}},
 		Pods: []workload.PodSpec{{Name: "sandbox", Containers: []workload.ComponentSpec{
-			{Name: "runtime"}, {Name: "student", Labels: map[string]string{studentAccessLabel: "true"}}, {Name: "init-script"},
+			{Name: "runtime"}, {Name: "student"}, {Name: "init-script"},
 		}}},
 		WorkspaceOps: WorkspaceOps{ExecTarget: "sandbox/student", ScriptExecTarget: "sandbox/init-script",
 			RunScript: []string{"run"}, CleanWorkspace: []string{"clean"},
+			ReadFile: []string{"read"}, ListFiles: []string{"list"}, PackTar: []string{"pack"}, UnpackTar: []string{"unpack"}, Selftest: []string{"selftest"},
 			Terminal: []string{"terminal", "{workspace}"}, WriteFile: []string{"write-file", "{path}"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	snapshot := contracts.SandboxCompositionSnapshot{
-		Spec:       contracts.SandboxCompositionSpec{ID: "terminal-test", AccessProfile: contracts.SandboxAccessExperiment, WorkspaceRuntimeInstance: "chain", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: "evm", ImageVersion: "1"}}},
+		Workspace:  testFrozenWorkspace(t),
+		Spec:       contracts.SandboxCompositionSpec{ID: "terminal-test", AccessProfile: contracts.SandboxAccessExperiment, Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: "evm", ImageVersion: "1"}}},
 		Runtimes:   []contracts.CompiledRuntimeSnapshot{{InstanceCode: "chain", RuntimeID: 1, ImageID: 2, Code: "evm", ImageVersion: "1", ImageURL: imageURL, AdapterSpec: adapter}},
 		Components: []contracts.CompiledComponentSnapshot{{ComponentID: 3, Category: "tool", Code: "checker", Kind: SandboxToolKindCommand, ResourceSpec: json.RawMessage(`{"components":[{"name":"checker"}]}`)}},
 	}
@@ -146,7 +158,7 @@ func terminalRecheckFixture(t *testing.T) (*Service, *terminalRecheckTx, contrac
 		t.Fatal(err)
 	}
 	sb := Sandbox{ID: 4, TenantID: 5, Namespace: "sandbox-4", SourceRef: "experiment:2026:instance:4", OwnerAccountID: 6, SharedAccountIDs: []int64{7}, Phase: SandboxPhaseFullyReady, Status: SandboxStatusIdle, CompositionDigest: snapshot.Digest, CompositionSnapshot: raw, WorkspaceRevision: 1}
-	runtime, image, err := workspaceRuntimeSnapshot(sb)
+	runtime, image, err := runtimeSnapshotForInstance(snapshot, "chain")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +169,7 @@ func terminalRecheckFixture(t *testing.T) (*Service, *terminalRecheckTx, contrac
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := &Service{store: terminalRecheckStore{tx: tx}, identity: terminalRecheckIdentity{}, orchestrator: &terminalRecheckOrchestrator{}, ids: node}
+	svc := &Service{cfg: testEnvironmentConfig(), store: terminalRecheckStore{tx: tx}, identity: terminalRecheckIdentity{}, orchestrator: &terminalRecheckOrchestrator{}, ids: node}
 	access := contracts.SandboxPrincipalRequest{
 		TenantID: sb.TenantID, SandboxID: sb.ID, SourceRef: sb.SourceRef,
 		Principal: contracts.SandboxAccessPrincipal{AuthorizationID: 8, AuthorizationRevision: 1, SubjectTenantID: 9, SubjectAccountID: 10, SourceRef: sb.SourceRef},
@@ -235,7 +247,7 @@ func TestSandboxProgressRouteSendsAuthorizedTopicSnapshot(t *testing.T) {
 
 func TestTerminalTargetsDoNotUpdateActivity(t *testing.T) {
 	for _, principal := range []bool{false, true} {
-		for _, container := range []string{"", "chain-sandbox/student", "chain-sandbox/runtime", "unknown/container"} {
+		for _, container := range []string{"", "workspace/student-shell", "workspace/private-archive", "chain-sandbox/student", "chain-sandbox/runtime", "unknown/container"} {
 			svc, tx, access := terminalRecheckFixture(t)
 			var err error
 			if principal {
@@ -243,7 +255,7 @@ func TestTerminalTargetsDoNotUpdateActivity(t *testing.T) {
 			} else {
 				_, err = svc.TerminalTargetForOwner(context.Background(), 5, 6, 4, container)
 			}
-			allowed := container == "" || container == "chain-sandbox/student"
+			allowed := container == "" || container == "workspace/student-shell"
 			if (err == nil) != allowed {
 				t.Fatalf("principal=%v container=%q error=%v", principal, container, err)
 			}
@@ -254,19 +266,29 @@ func TestTerminalTargetsDoNotUpdateActivity(t *testing.T) {
 	}
 }
 
-func TestWorkspaceRejectsDisabledRuntimeImage(t *testing.T) {
+func TestTerminalRechecksWorkspaceImageAdmission(t *testing.T) {
 	for _, principal := range []bool{false, true} {
 		t.Run(fmt.Sprint(principal), func(t *testing.T) {
 			svc, tx, access := terminalRecheckFixture(t)
-			tx.image.Status = RuntimeImageStatusDisabled
-			var err error
-			if principal {
-				_, err = svc.TerminalTargetForPrincipal(context.Background(), access, "")
-			} else {
-				_, err = svc.TerminalTargetForOwner(context.Background(), tx.sandbox.TenantID, tx.sandbox.OwnerAccountID, tx.sandbox.ID, "")
+			target := func() error {
+				if principal {
+					_, err := svc.TerminalTargetForPrincipal(context.Background(), access, "")
+					return err
+				}
+				_, err := svc.TerminalTargetForOwner(context.Background(), tx.sandbox.TenantID, tx.sandbox.OwnerAccountID, tx.sandbox.ID, "")
+				return err
 			}
-			if err == nil || tx.active != 0 {
-				t.Fatalf("disabled image reached workspace access: err=%v activity=%d", err, tx.active)
+			tx.image.Status = RuntimeImageStatusDisabled
+			if err := target(); err != nil {
+				t.Fatalf("unrelated runtime blocked workspace: %v", err)
+			}
+			for i := range svc.cfg.PlatformImageAttestations {
+				if strings.Contains(svc.cfg.PlatformImageAttestations[i].ImageURL, "/tool/workspace@") {
+					svc.cfg.PlatformImageAttestations[i].CosignVerified = false
+				}
+			}
+			if err := target(); err == nil || tx.active != 0 {
+				t.Fatalf("revoked workspace image: err=%v activity=%d", err, tx.active)
 			}
 		})
 	}
@@ -767,7 +789,7 @@ func TestInitAssetOwnershipAndDigest(t *testing.T) {
 		{name: "shared-unsafe-archive", tenant: 456, ref: "s3://attach/0/genesis.tar", unsafe: true, wantRead: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			plan, _ := runtimeAssetPlan()
+			plan, _ := runtimeAssetPlan(t)
 			objects := &initArchiveStorage{data: data}
 			if tt.unsafe {
 				objects.data = []byte("not an archive")
@@ -781,7 +803,7 @@ func TestInitAssetOwnershipAndDigest(t *testing.T) {
 				asset.ExpectedSHA256 = ""
 			}
 			svc := &Service{objectStorage: objects, cfg: config.SandboxConfig{InitArchiveMaxBytes: 1 << 20, InitArchiveMaxFiles: 10, InitArchiveMaxUnpackedBytes: 1 << 20}}
-			archives, err := svc.prepareRuntimeInitArchives(context.Background(), Sandbox{TenantID: tt.tenant}, plan.Runtimes)
+			archives, err := svc.prepareInitArchives(context.Background(), Sandbox{TenantID: tt.tenant}, plan.Workspace.PublicAssets, plan.Runtimes)
 			if (err == nil) != tt.wantOK || (objects.reads != 0) != tt.wantRead {
 				t.Fatalf("ownership or digest boundary violated: err=%v reads=%d", err, objects.reads)
 			}
@@ -826,9 +848,9 @@ func TestTeacherCompositionRejectsUnownedInitAssetsBeforeFreezing(t *testing.T) 
 		t.Run(tt.name, func(t *testing.T) {
 			stop := errors.New("catalog transaction boundary")
 			store := &initAssetCompileStore{stop: stop}
-			svc := &Service{store: store, objectStorage: &initArchiveStorage{}}
+			svc := &Service{cfg: testEnvironmentConfig(), store: store, objectStorage: &initArchiveStorage{}}
 			spec := contracts.SandboxCompositionSpec{ID: "assets", AccessProfile: contracts.SandboxAccessExperiment,
-				WorkspaceRuntimeInstance: "chain", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: "evm", ImageVersion: "v1"}},
+				Runtimes:   []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: "evm", ImageVersion: "v1"}},
 				InitAssets: []contracts.CompositionInitAsset{{Name: "genesis", SourceRef: tt.ref, TargetRuntimeInstance: "chain", TargetDomain: VolumeDomainRuntimeState, ExpectedSHA256: strings.Repeat("a", 64)}}}
 			if _, err := contracts.CanonicalDigest(spec); err != nil {
 				t.Fatal(err)
@@ -841,18 +863,174 @@ func TestTeacherCompositionRejectsUnownedInitAssetsBeforeFreezing(t *testing.T) 
 	}
 }
 
-func initScriptRuntime() Runtime {
+func initScriptWorkspace() workspaceExecution {
 	mount := true
-	return Runtime{AdapterSpec: AdapterSpec{WorkspaceDir: "/workspace", WorkspaceOps: WorkspaceOps{
+	return workspaceExecution{directory: "/workspace", ops: WorkspaceOps{
 		ExecTarget: "node/student", ScriptExecTarget: "node/worker", RunScript: []string{"run"}, CleanWorkspace: []string{"clean"},
-	}, Pods: []workload.PodSpec{{Name: "node", Containers: []workload.ComponentSpec{{
+		ReadFile: []string{"read"}, WriteFile: []string{"write"}, ListFiles: []string{"list"}, PackTar: []string{"pack"}, UnpackTar: []string{"unpack"}, Selftest: []string{"selftest"}, Terminal: []string{"terminal"},
+	}, pods: []workload.PodSpec{{Name: "node", Containers: []workload.ComponentSpec{{
 		Name: "worker", MountWorkspace: &mount, EphemeralMounts: []workload.EphemeralMountSpec{{Name: "tmp", MountPath: "/tmp"}},
-	}}}}}}
+	}, {Name: "student", MountWorkspace: &mount, Labels: map[string]string{studentAccessLabel: "true"}}}}}}
+}
+
+func TestWorkspaceWorkloadIsolationAndTopology(t *testing.T) {
+	workspace := NewWorkspaceWorkload("registry.example/workspace@sha256:" + strings.Repeat("a", 64))
+	adapter := AdapterSpec{
+		WorkspaceDir:     "/workspace",
+		VolumeDomains:    []VolumeDomainSpec{{Name: VolumeDomainWorkspace, MountPath: "/workspace"}},
+		RuntimeContainer: workload.ComponentSpec{Name: "chain"},
+		InfraSidecars:    workspace.Containers,
+		Pods:             []workload.PodSpec{{Name: "sandbox", Containers: []workload.ComponentSpec{{Name: "chain"}}}, workspace.Pod},
+		WorkspaceOps:     workspace.Ops,
+	}
+	if err := validatePodTopology(&adapter); err != nil {
+		t.Fatalf("generated workspace cannot enter the catalog: %v", err)
+	}
+	if err := validateWorkspaceOps(workspace.Ops); err != nil {
+		t.Fatal(err)
+	}
+	execution, err := workspaceExecutionFromAdapter(adapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target, err := initScriptExecTarget(execution); err != nil || target != workspace.Ops.ScriptExecTarget {
+		t.Fatalf("private initializer is unreachable: %q %v", target, err)
+	}
+	studentFound := false
+	for _, pod := range podTopologyForAdapter(adapter) {
+		for _, component := range pod.Containers {
+			if pod.Name+"/"+component.Name == workspace.Ops.ExecTarget {
+				studentFound = true
+				if !studentAccessibleContainer(component) || !shouldMountWorkspace(component) || len(component.SecretEnv) != 0 || len(component.WritableMountDomains) != 0 {
+					t.Fatal("student workspace has invalid access")
+				}
+				for _, domain := range component.MountDomains {
+					if domain != VolumeDomainPublicAssets {
+						t.Fatalf("student workspace can read private domain %q", domain)
+					}
+				}
+			}
+		}
+	}
+	if !studentFound {
+		t.Fatal("student workspace is unreachable")
+	}
+	// A catalog consumer must not mutate another environment or the initializer.
+	workspace.Containers[0].Labels["chaimir.io/student-access"] = "changed"
+	workspace.Containers[0].Resources.Limits["memory"] = "1Gi"
+	*workspace.Containers[0].MountWorkspace = false
+	workspace.Containers[0].Command[0] = "changed"
+	workspace.Containers[0].PrepullCommand[0] = "changed"
+	workspace.Containers[0].MountDomains[0] = VolumeDomainJudgePrivate
+	workspace.Ops.ReadFile[0] = "changed"
+	other := NewWorkspaceWorkload("other-image")
+	if !shouldMountWorkspace(workspace.Containers[1]) || workspace.Containers[1].Resources.Limits["memory"] != "256Mi" || workspace.Containers[1].Labels["chaimir.io/student-access"] != "false" || workspace.Containers[1].Command[0] != "sleep" || workspace.Containers[1].PrepullCommand[0] != "/usr/local/bin/chaimir-workspace" || workspace.Containers[1].MountDomains[0] != VolumeDomainPublicAssets {
+		t.Fatal("student configuration mutated the private initializer")
+	}
+	if !shouldMountWorkspace(other.Containers[0]) || other.Containers[0].Resources.Limits["memory"] != "256Mi" || other.Containers[0].Labels["chaimir.io/student-access"] != "true" || other.Containers[0].Command[0] != "sleep" || other.Ops.ReadFile[0] != "/usr/local/bin/chaimir-workspace" || workspace.Ops.WriteFile[0] != "/usr/local/bin/chaimir-workspace" {
+		t.Fatal("workspace configuration leaked across environments or operations")
+	}
+}
+
+func TestWorkspaceTerminalUsesOnlyItsDeclaredEntry(t *testing.T) {
+	for _, mode := range []string{"declared", "reordered", "other-student", "private", "missing", "secret", "private-domain", "writable-domain", "no-workspace"} {
+		t.Run(mode, func(t *testing.T) {
+			definition := NewWorkspaceWorkload("workspace-image")
+			workspace := workspaceExecution{directory: "/workspace", ops: definition.Ops,
+				pods: []workload.PodSpec{{Name: definition.Pod.Name, Containers: definition.Containers}}}
+			other := definition.Containers[0]
+			other.Name = "other-student"
+			workspace.pods[0].Containers = append([]workload.ComponentSpec{other}, workspace.pods[0].Containers...)
+			requested := ""
+			switch mode {
+			case "reordered":
+				slices.Reverse(workspace.pods[0].Containers)
+			case "other-student":
+				requested = "workspace/other-student"
+			case "private":
+				requested = workspace.ops.ScriptExecTarget
+			case "missing":
+				workspace.ops.ExecTarget = ""
+			case "secret":
+				workspace.pods[0].Containers[1].SecretEnv = []workload.SecretEnvVarSpec{{Name: "PRIVATE", SecretName: "key", SecretKey: "value"}}
+			case "private-domain":
+				workspace.pods[0].Containers[1].MountDomains = []string{VolumeDomainJudgePrivate}
+			case "writable-domain":
+				workspace.pods[0].Containers[1].WritableMountDomains = []string{VolumeDomainPublicAssets}
+			case "no-workspace":
+				mount := false
+				workspace.pods[0].Containers[1].MountWorkspace = &mount
+			}
+			target, err := workspace.terminalTarget(requested)
+			allowed := mode == "declared" || mode == "reordered"
+			if allowed && (err != nil || target != definition.Ops.ExecTarget) {
+				t.Fatalf("declared target changed: %q %v", target, err)
+			}
+			if !allowed && !errors.Is(err, apperr.ErrSandboxOwnershipInvalid) {
+				t.Fatalf("invalid target accepted: %q %v", target, err)
+			}
+		})
+	}
+}
+
+func TestWorkspaceMountRejectsMissingDeclaration(t *testing.T) {
+	mount := true
+	for _, plan := range []CreateSandboxPlan{
+		{},
+		{Runtimes: []RuntimePlan{{InstanceCode: "other"}}},
+		{Runtimes: []RuntimePlan{{InstanceCode: "chain", Runtime: Runtime{AdapterSpec: AdapterSpec{WorkspaceDir: "/workspace"}}}}},
+	} {
+		if _, err := (&K8sOrchestrator{}).containerFromTool(plan, Tool{}, workload.ComponentSpec{MountWorkspace: &mount}); !errors.Is(err, apperr.ErrSandboxWorkspaceOpsInvalid) {
+			t.Fatalf("tool silently used an undeclared workspace: %v", err)
+		}
+	}
+}
+
+func TestWorkspacePlanSelectionIsExplicit(t *testing.T) {
+	plan := CreateSandboxPlan{Workspace: testWorkspace(t), Runtimes: []RuntimePlan{
+		{InstanceCode: "first", Runtime: Runtime{AdapterSpec: AdapterSpec{WorkspaceDir: "/first"}}},
+		{InstanceCode: "second", Runtime: Runtime{AdapterSpec: AdapterSpec{WorkspaceDir: "/second"}}},
+	}}
+	workspace, err := workspaceForPlan(plan)
+	if err != nil || workspace.directory != plan.Workspace.Directory {
+		t.Fatalf("workspace followed runtime order: %q %v", workspace.directory, err)
+	}
+	plan.Workspace = WorkspaceSpec{}
+	if _, err := workspaceForPlan(plan); !errors.Is(err, apperr.ErrSandboxWorkspaceOpsInvalid) {
+		t.Fatalf("missing workspace silently used a runtime: %v", err)
+	}
+}
+
+func TestWorkspaceSourceRejectsBeforeCatalogAccess(t *testing.T) {
+	for _, operation := range []string{"write", "restore", "exec"} {
+		t.Run(operation, func(t *testing.T) {
+			svc, tx, _ := terminalRecheckFixture(t)
+			source := "experiment:2026:instance:5"
+			var err error
+			switch operation {
+			case "write":
+				_, err = svc.PutSandboxFile(context.Background(), contracts.SandboxFileWriteRequest{
+					TenantID: 5, SandboxID: 4, SourceRef: source, ExpectedRevision: 1, RelativePath: "code.txt",
+				})
+			case "restore":
+				err = svc.RestoreSandboxArchive(context.Background(), contracts.SandboxArchiveRestoreRequest{
+					TenantID: 5, SandboxID: 4, SourceRef: source, ObjectRef: "s3://code/5/workspace.tar",
+				})
+			case "exec":
+				_, err = svc.ExecSandboxCommand(context.Background(), contracts.SandboxExecRequest{
+					TenantID: 5, SandboxID: 4, SourceRef: source, Command: []string{"true"},
+				})
+			}
+			if !errors.Is(err, apperr.ErrSandboxOwnershipInvalid) || tx.runtimeReads != 0 || tx.active != 0 || tx.events != 0 {
+				t.Fatalf("wrong source reached catalog or side effects: err=%v reads=%d active=%d events=%d", err, tx.runtimeReads, tx.active, tx.events)
+			}
+		})
+	}
 }
 
 func TestSharedInitAssetsDoNotAuthorizeWorkspaceOrScripts(t *testing.T) {
-	runtime := initScriptRuntime()
-	if _, err := initScriptExecTarget(runtime.AdapterSpec); err != nil {
+	workspace := initScriptWorkspace()
+	if _, err := initScriptExecTarget(workspace); err != nil {
 		t.Fatal(err)
 	}
 	for _, tenant := range []int64{0, 456} {
@@ -860,10 +1038,10 @@ func TestSharedInitAssetsDoNotAuthorizeWorkspaceOrScripts(t *testing.T) {
 		svc := &Service{objectStorage: objects}
 		sb := Sandbox{TenantID: tenant}
 		ref := "s3://attach/0/sandbox/runtime-assets/genesis.tar"
-		if err := svc.restoreArchiveToWorkspace(context.Background(), sb, runtime, ref, "", "."); !errors.Is(err, apperr.ErrSandboxInitObjectRefInvalid) {
+		if err := svc.restoreArchiveToWorkspace(context.Background(), sb, workspace, ref, "", "."); !errors.Is(err, apperr.ErrSandboxInitObjectRefInvalid) {
 			t.Fatalf("workspace restore accepted platform material: tenant=%d err=%v", tenant, err)
 		}
-		if err := svc.runInitScriptIfNeeded(context.Background(), sb, runtime, ref); !errors.Is(err, apperr.ErrSandboxInitObjectRefInvalid) {
+		if err := svc.runInitScriptIfNeeded(context.Background(), sb, workspace, ref); !errors.Is(err, apperr.ErrSandboxInitObjectRefInvalid) {
 			t.Fatalf("script execution accepted platform material: tenant=%d err=%v", tenant, err)
 		}
 		if objects.reads != 0 {
@@ -905,7 +1083,7 @@ func TestInitScriptKeepsBoundedTenantReadAndPrivateExecution(t *testing.T) {
 			orchestrator := &initScriptOrchestrator{err: tt.exec}
 			svc.orchestrator, svc.objectStorage = orchestrator, &initArchiveStorage{data: tt.data, err: tt.read}
 			svc.cfg.InitArchiveMaxBytes = 64
-			err := svc.runInitScriptIfNeeded(context.Background(), tx.sandbox, initScriptRuntime(), "s3://attach/5/init.sh")
+			err := svc.runInitScriptIfNeeded(context.Background(), tx.sandbox, initScriptWorkspace(), "s3://attach/5/init.sh")
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("script result=%v want=%v", err, tt.want)
 			}
@@ -930,7 +1108,7 @@ func TestRuntimeResetPreparesAllAssetsBeforeDestruction(t *testing.T) {
 	data := initArchiveTar(t)
 	for _, name := range []string{"success", "read-failure", "digest-mismatch", "unsafe-archive", "invalid-declaration"} {
 		t.Run(name, func(t *testing.T) {
-			plan, _ := runtimeAssetPlan()
+			plan, _ := runtimeAssetPlan(t)
 			store := &initArchiveStorage{data: data}
 			if name == "unsafe-archive" {
 				store.data = []byte("not an archive")
@@ -990,7 +1168,7 @@ func TestRuntimeResetVerifiesNativeReadiness(t *testing.T) {
 			cap := &resetCapability{resetErr: tt.resetErr, queryErr: tt.queryErr}
 			o := &resetOrchestrator{err: tt.resetErr}
 			s := &Service{orchestrator: o, cfg: config.SandboxConfig{ReadyTimeoutSeconds: 2, ReadyPollIntervalSeconds: 1, ChainRPCTimeoutSeconds: 1}}
-			plan := CreateSandboxPlan{WorkspaceRuntimeInstance: "workspace", Runtimes: []RuntimePlan{{InstanceCode: "workspace"}, {InstanceCode: "selected", Runtime: Runtime{AdapterSpec: AdapterSpec{
+			plan := CreateSandboxPlan{Runtimes: []RuntimePlan{{InstanceCode: "workspace"}, {InstanceCode: "selected", Runtime: Runtime{AdapterSpec: AdapterSpec{
 				Selftest: map[string]any{"query_target": "chain-id"}, CapabilityCommands: CapabilityCommandSet{ResetStrategy: tt.strategy},
 			}}}}}
 			err := s.resetRuntimeForPlan(context.Background(), plan, "selected", cap)
@@ -1043,22 +1221,21 @@ func TestRuntimeResetRejectsInvalidInputsBeforeExecution(t *testing.T) {
 	}
 }
 
-func TestPluginResetUsesRegisteredCapability(t *testing.T) {
-	s, tx, access := terminalRecheckFixture(t)
+func freezeTestCapability(t *testing.T, tx *terminalRecheckTx, level int16, impl, plugin string, adapter AdapterSpec) {
+	t.Helper()
 	var snapshot contracts.SandboxCompositionSnapshot
 	if err := json.Unmarshal(tx.sandbox.CompositionSnapshot, &snapshot); err != nil {
 		t.Fatal(err)
 	}
-	adapter := tx.runtime.AdapterSpec
-	adapter.Selftest = map[string]any{"query_target": "chain-id"}
 	raw, err := json.Marshal(adapter)
 	if err != nil {
 		t.Fatal(err)
 	}
 	snapshot.Runtimes[0].AdapterSpec = raw
-	snapshot.Runtimes[0].AdapterLevel = RuntimeAdapterLevelPlugin
-	snapshot.Runtimes[0].PluginRef = "registered-plugin"
-	tx.runtime.PluginRef = "registered-plugin"
+	snapshot.Runtimes[0].AdapterLevel = level
+	snapshot.Runtimes[0].PluginRef = plugin
+	tx.runtime.PluginRef = plugin
+	snapshot.Runtimes[0].CapabilityImpl = impl
 	snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
 	if err != nil {
 		t.Fatal(err)
@@ -1068,6 +1245,43 @@ func TestPluginResetUsesRegisteredCapability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestReadOnlySandboxOperations(t *testing.T) {
+	s, tx, access := terminalRecheckFixture(t)
+	adapter := tx.runtime.AdapterSpec
+	adapter.CapabilityCommands.Query = CapabilityCommandSpec{ExecTarget: adapter.Pods[0].Name + "/runtime", Command: []string{"helper", "query"}, TimeoutSeconds: 1}
+	freezeTestCapability(t, tx, RuntimeAdapterLevelStandard, BuiltinExecCapability, "", adapter)
+	o := &workspaceWriteOrchestrator{stdout: []byte(`{"chain_id":"1"}`)}
+	s.orchestrator, s.capabilities = o, builtInChainCapabilities()
+	ctx := t.Context()
+	req := contracts.SandboxChainDeployRequest{TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef, RuntimeInstance: "chain", Payload: map[string]any{"name": "demo"}}
+	_, err := s.ChainDeploy(ctx, req)
+	if !errors.Is(err, apperr.ErrSandboxCapabilityUnavailable) {
+		t.Fatalf("deploy: %v", err)
+	}
+	_, err = s.ChainSendTx(ctx, contracts.SandboxChainTxRequest(req))
+	if !errors.Is(err, apperr.ErrSandboxCapabilityUnavailable) {
+		t.Fatalf("transaction: %v", err)
+	}
+	err = s.ChainReset(ctx, contracts.SandboxChainResetRequest{TenantID: req.TenantID, SandboxID: req.SandboxID, SourceRef: req.SourceRef, RuntimeInstance: "chain"})
+	if !errors.Is(err, apperr.ErrSandboxCapabilityUnavailable) {
+		t.Fatalf("reset: %v", err)
+	}
+	if o.execs != 0 || tx.activeAttempts != 0 || tx.sandbox.Status != SandboxStatusIdle {
+		t.Fatalf("rejected writes touched sandbox: exec=%d active=%d", o.execs, tx.active)
+	}
+	out, err := s.ChainQuery(ctx, contracts.SandboxChainQueryRequest{TenantID: req.TenantID, SandboxID: req.SandboxID, SourceRef: req.SourceRef, RuntimeInstance: "chain", Target: "chainId"})
+	if err != nil || out["chain_id"] != "1" || o.execs != 1 || tx.active != 1 {
+		t.Fatalf("query: result=%v err=%v exec=%d active=%d", out, err, o.execs, tx.active)
+	}
+}
+
+func TestPluginResetUsesRegisteredCapability(t *testing.T) {
+	s, tx, access := terminalRecheckFixture(t)
+	adapter := tx.runtime.AdapterSpec
+	adapter.Selftest = map[string]any{"query_target": "chain-id"}
+	freezeTestCapability(t, tx, RuntimeAdapterLevelPlugin, "", "registered-plugin", adapter)
 	cap := &resetCapability{}
 	s.capabilities = chainCapabilityRegistry{{level: RuntimeAdapterLevelPlugin, ref: "registered-plugin"}: func(Orchestrator) chainCapabilityHandler { return cap }}
 	s.cfg = config.SandboxConfig{ReadyTimeoutSeconds: 2, ReadyPollIntervalSeconds: 1, ChainRPCTimeoutSeconds: 1}
@@ -1090,6 +1304,7 @@ func TestChainCapabilityResolutionAndProjectionUseSelectedLevel(t *testing.T) {
 		runtime    Runtime
 		capability chainCapabilityHandler
 		operations []string
+		canReset   bool
 	}{
 		{name: "L1 cannot resolve L2", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelHosted, CapabilityImpl: BuiltinExecCapability}},
 		{name: "L3 cannot resolve L2", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelPlugin, PluginRef: BuiltinExecCapability}},
@@ -1097,6 +1312,9 @@ func TestChainCapabilityResolutionAndProjectionUseSelectedLevel(t *testing.T) {
 		{name: "L2 projects only declared operations", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelStandard, CapabilityImpl: BuiltinExecCapability,
 			AdapterSpec: AdapterSpec{CapabilityCommands: CapabilityCommandSet{Query: CapabilityCommandSpec{Command: []string{"native-query"}}}}},
 			capability: builtin, operations: []string{ChainOperationQuery}},
+		{name: "registered reset with a readiness query", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelStandard, CapabilityImpl: BuiltinExecCapability,
+			AdapterSpec: AdapterSpec{CapabilityCommands: CapabilityCommandSet{Query: CapabilityCommandSpec{Command: []string{"query"}}, ResetStrategy: "recreate_runtime"}, Selftest: map[string]any{"query_target": "chainId"}}},
+			capability: builtin, operations: []string{ChainOperationQuery}, canReset: true},
 		{name: "L3 uses the registered plugin without commands", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelPlugin, PluginRef: "registered-plugin"},
 			capability: plugin, operations: []string{ChainOperationDeploy, ChainOperationTransaction, ChainOperationQuery}},
 	} {
@@ -1109,7 +1327,11 @@ func TestChainCapabilityResolutionAndProjectionUseSelectedLevel(t *testing.T) {
 			if capability != tt.capability || !errors.Is(err, wantError) {
 				t.Errorf("resolved capability: got %T, err=%v; want %T, err=%v", capability, err, tt.capability, wantError)
 			}
-			if ops := s.runtimeChainOperations(tt.runtime); !slices.Equal(ops, tt.operations) {
+			item := orchestrationCatalogResponse(s.capabilities, []CatalogRuntime{{Runtime: tt.runtime}}, nil).Runtimes[0]
+			if item.CanResetForInit != tt.canReset || !slices.Equal(item.ChainOperations, tt.operations) {
+				t.Errorf("catalog advertised operations %v, reset %v; want %v, %v", item.ChainOperations, item.CanResetForInit, tt.operations, tt.canReset)
+			}
+			if ops := s.capabilities.runtimeChainOperations(tt.runtime); !slices.Equal(ops, tt.operations) {
 				t.Errorf("projected operations: got %v, want %v", ops, tt.operations)
 			}
 		})
@@ -1189,5 +1411,105 @@ func TestChainCommandRejectsUnresolvedTimeout(t *testing.T) {
 		if !errors.Is(err, apperr.ErrSandboxCapabilityUnavailable) || o.execs != 0 {
 			t.Fatalf("unresolved timeout %d silently executed: err=%v execs=%d", seconds, err, o.execs)
 		}
+	}
+}
+
+func (*terminalRecheckTx) LockCompositionCatalog(context.Context, contracts.SandboxCompositionSnapshot) error {
+	return nil
+}
+
+func TestWorkspaceLoadRejectsIncompleteOrUnsafeExecution(t *testing.T) {
+	for _, mode := range []string{"valid", "relative-directory", "root-directory", "unclean-directory", "missing-volume", "different-mount", "missing-read", "shell-write", "missing-pack", "private-student", "secret-student", "missing-initializer", "student-initializer", "shared-initializer-tmp"} {
+		t.Run(mode, func(t *testing.T) {
+			w := testWorkspace(t)
+			switch mode {
+			case "relative-directory":
+				w.Directory = "workspace"
+			case "root-directory":
+				w.Directory = "/"
+			case "unclean-directory":
+				w.Directory = "/workspace/../workspace"
+			case "missing-volume":
+				w.Domains = nil
+			case "different-mount":
+				w.Domains[0].MountPath = "/different"
+			case "missing-read":
+				w.Workload.Ops.ReadFile = nil
+			case "shell-write":
+				w.Workload.Ops.WriteFile = []string{"sh", "-c", "write"}
+			case "missing-pack":
+				w.Workload.Ops.PackTar = nil
+			case "private-student":
+				w.Workload.Containers[0].MountDomains = []string{VolumeDomainJudgePrivate}
+			case "secret-student":
+				w.Workload.Containers[0].SecretEnv = []workload.SecretEnvVarSpec{{Name: "KEY", SecretName: "private", SecretKey: "key"}}
+			case "missing-initializer":
+				w.Workload.Ops.ScriptExecTarget = "workspace/missing"
+			case "student-initializer":
+				w.Workload.Containers[1].Labels[studentAccessLabel] = "true"
+			case "shared-initializer-tmp":
+				w.Workload.Containers[1].EphemeralMounts = nil
+			}
+			plan := CreateSandboxPlan{Workspace: w}
+			_, err := workspaceForPlan(plan)
+			if mode == "valid" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, apperr.ErrSandboxWorkspaceOpsInvalid) {
+				t.Fatalf("invalid workspace accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestWorkspaceFileConsumersRejectUnsafeFrozenTarget(t *testing.T) {
+	for _, operation := range []string{"write", "read", "list", "restore", "archive"} {
+		t.Run(operation, func(t *testing.T) {
+			svc, tx, access := terminalRecheckFixture(t)
+			o := &workspaceWriteOrchestrator{}
+			svc.orchestrator = o
+			svc.cfg.ExecTimeoutSeconds = 2
+			var snapshot contracts.SandboxCompositionSnapshot
+			if err := json.Unmarshal(tx.sandbox.CompositionSnapshot, &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			var workspace WorkspaceSpec
+			if err := json.Unmarshal(snapshot.Workspace, &workspace); err != nil {
+				t.Fatal(err)
+			}
+			workspace.Workload.Containers[0].SecretEnv = []workload.SecretEnvVarSpec{{Name: "KEY", SecretName: "private", SecretKey: "key"}}
+			var err error
+			snapshot.Workspace, err = workspace.freeze()
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx.sandbox.CompositionDigest = snapshot.Digest
+			tx.sandbox.CompositionSnapshot, err = json.Marshal(snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch operation {
+			case "write":
+				_, err = svc.PutSandboxFile(context.Background(), contracts.SandboxFileWriteRequest{TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef, ExpectedRevision: 1, RelativePath: "code.txt"})
+			case "read":
+				_, err = svc.ReadSandboxFile(context.Background(), access.TenantID, access.SandboxID, "code.txt")
+			case "list":
+				_, err = svc.ListSandboxFiles(context.Background(), access.TenantID, access.SandboxID, ".")
+			case "restore":
+				err = svc.RestoreSandboxArchive(context.Background(), contracts.SandboxArchiveRestoreRequest{TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef, ObjectRef: "code/9/input.tar"})
+			case "archive":
+				sb := tx.sandbox
+				sb.resourceLeaseToken = "archive-owner"
+				_, err = svc.persistSandboxFiles(context.Background(), sb)
+			}
+			if !errors.Is(err, apperr.ErrSandboxWorkspaceOpsInvalid) || o.execs != 0 || tx.active != 0 || tx.events != 0 || tx.sandbox.WorkspaceRevision != 1 {
+				t.Fatalf("unsafe workspace produced side effects: err=%v execs=%d active=%d events=%d revision=%d", err, o.execs, tx.active, tx.events, tx.sandbox.WorkspaceRevision)
+			}
+		})
 	}
 }

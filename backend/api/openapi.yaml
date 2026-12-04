@@ -171,6 +171,8 @@ paths:
     $ref: './paths/storage.yaml#/api/v1/storage/download'
   /api/v1/sandbox/catalog:
     $ref: './paths/sandbox.yaml#/api/v1/sandbox/catalog'
+  /api/v1/sandbox/public-materials:
+    $ref: './paths/sandbox.yaml#/api/v1/sandbox/public-materials'
   /api/v1/sandbox/catalog/composition-preview:
     $ref: './paths/sandbox.yaml#/api/v1/sandbox/catalog/composition-preview'
   /api/v1/sandbox/runtimes:
@@ -183,8 +185,8 @@ paths:
     $ref: './paths/sandbox.yaml#/api/v1/sandbox/runtimes/{id}/images'
   /api/v1/sandbox/runtimes/{id}/images/{img}:
     $ref: './paths/sandbox.yaml#/api/v1/sandbox/runtimes/{id}/images/{img}'
-  /api/v1/sandbox/runtimes/{id}/images/{img}/prepull:
-    $ref: './paths/sandbox.yaml#/api/v1/sandbox/runtimes/{id}/images/{img}/prepull'
+  /api/v1/sandbox/compositions/prepull:
+    $ref: './paths/sandbox.yaml#/api/v1/sandbox/compositions/prepull'
   /api/v1/sandbox/tools:
     $ref: './paths/sandbox.yaml#/api/v1/sandbox/tools'
   /api/v1/sandbox/internal/sandboxes:

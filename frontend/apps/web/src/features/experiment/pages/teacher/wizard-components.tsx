@@ -40,6 +40,7 @@ import {
 import { api } from '../../../../app/api'
 import { useAsyncResource } from '../../../../hooks'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
+import { PublicMaterialsField } from '../../../sandbox/components/PublicMaterialsField'
 import { CompositionDeclarationFields } from '../../../sandbox/components/CompositionDeclarationFields'
 import {
   compositionDeclarationError,
@@ -287,6 +288,7 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
   const editing = env !== undefined
   const [id, setId] = useState(env?.id ?? '')
   const [declaration, setDeclaration] = useState(() => declarationFromSpec(env))
+  const [uploadingMaterial, setUploadingMaterial] = useState(false)
   const [keepAlive, setKeepAlive] = useState(env?.keep_alive ?? false)
   const [keepAliveMinutes, setKeepAliveMinutes] = useState(String(env?.keep_alive_minutes ?? 30))
   const [snapshotEnabled, setSnapshotEnabled] = useState(env?.snapshot_enabled ?? false)
@@ -305,7 +307,7 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
   }))
 
   const submit = useCallback(() => {
-    if (!validate()) return
+    if (uploadingMaterial || !validate()) return
     const keepAliveDuration = Number(keepAliveMinutes)
     const snapshotRetention = Number(snapshotRetentionMinutes)
     const spec = compositionSpecFromDeclaration({
@@ -317,7 +319,6 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
     onSave({
       id: spec.id,
 		runtimes: spec.runtimes,
-		workspace_runtime_instance: spec.workspace_runtime_instance,
       infra: spec.infra ?? [],
       tools: spec.tools ?? [],
       links: spec.links ?? [],
@@ -339,6 +340,7 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
     id,
     keepAlive,
     keepAliveMinutes,
+    uploadingMaterial,
     onSave,
     snapshotEnabled,
     snapshotRetentionMinutes,
@@ -378,6 +380,7 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
             onChange={setDeclaration}
             toolsHelper="学生在这个环境里能打开哪些工具"
           />
+          <PublicMaterialsField id="env-public-material" declaration={declaration} setDeclaration={setDeclaration} busy={uploadingMaterial} onBusyChange={setUploadingMaterial} />
           {errors.declaration ? <Callout tone="danger">{errors.declaration}</Callout> : null}
 
           <div className="flex flex-col gap-3 rounded-md bg-surface-hover p-4">
@@ -434,7 +437,7 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
-          <Button variant="primary" onClick={submit} disabled={compositionDeclarationError(declaration) !== undefined}>
+          <Button variant="primary" onClick={submit} disabled={uploadingMaterial || compositionDeclarationError(declaration) !== undefined}>
             {editing ? '保存环境' : '添加环境'}
           </Button>
         </ModalFooter>

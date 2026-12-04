@@ -2,6 +2,8 @@
 FROM aptoslabs/tools:aptos-node-v1.46.2@sha256:af715f809bd12769ba53750f81a1eb8384b312babd472ef6216001652600a326 AS aptos-tools
 
 FROM debian:13.5-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2 AS runtime-libs
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "runtime/move-aptos requires linux/amd64" >&2; exit 1; }
 RUN apt-get -o Acquire::Retries=3 update \
     && apt-get -o Acquire::Retries=3 -y install --no-install-recommends ca-certificates libstdc++6 libudev1 libssl3t64 libcap2 zlib1g libzstd1 \
     && rm -rf /var/lib/apt/lists/*
@@ -28,6 +30,6 @@ ENV HOME=/runtime-state/aptos
 ENV TMPDIR=/runtime-state/aptos
 USER 1000:1000
 WORKDIR /workspace
-EXPOSE 8080
+EXPOSE 8080 8081 50051
 ENTRYPOINT ["/usr/local/bin/aptos"]
-CMD ["node", "run-local-testnet", "--test-dir", "/runtime-state/aptos", "--with-faucet", "--force-restart", "--assume-yes", "--bind-to", "0.0.0.0"]
+CMD ["node", "run-local-testnet", "--test-dir", "/runtime-state/aptos", "--bind-to", "0.0.0.0"]

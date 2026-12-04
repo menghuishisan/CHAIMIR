@@ -55,9 +55,8 @@ func contestSandboxResponseFromInfo(info contracts.SandboxInfo) ContestSandboxRe
 		SandboxID:           ids.ID(info.SandboxID),
 		SourceRef:           info.SourceRef,
 		OwnerAccountID:      ids.ID(info.OwnerAccountID),
-		RuntimeCode:         info.RuntimeCode,
-		RuntimeImageVersion: info.RuntimeImageVersion,
-		RuntimeInstances:    append([]string(nil), info.RuntimeInstances...),
+
+		RuntimeInstances:    append([]string{}, info.RuntimeInstances...),
 		Phase:               info.Phase,
 		Status:              info.Status,
 		ToolAccess:          append([]contracts.SandboxToolAccess(nil), info.ToolAccess...),

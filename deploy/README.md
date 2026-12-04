@@ -92,7 +92,18 @@ SaaS 生产的 `chaimir-staging-secret-store`、`chaimir-prod-secret-store` 由�
 
 ## 统一部署与验收环境
 
-验收由 `make dev-up` 首次引导、`make dev-refresh` 更新。私有化完成集群前置配置后，在仓库根目录执行 `bash deploy/scripts/release.sh deploy/overlays/prod-school`。发布入口需要 Bash、GNU Coreutils、`kubectl`（内置 Kustomize）、`jq`、OpenSSL 和 PowerShell；使用当前 kubeconfig 的目标 context，并在写入前校验本次渲染的 PostgreSQL 连接预算与全部容器镜像。不要直接 apply 整套 overlay。
+验收由 `make dev-up` 首次引导、`make dev-refresh` 更新。私有化完成集群前置配置后，在仓库根目录执行 `bash deploy/scripts/release.sh deploy/overlays/prod-school --school-profile /path/to/school.json`。站点 JSON 示例为 `{"tenantId":37,"appHost":"learn.school.example","toolHost":"tools.school.example"}`。使用 `bash deploy/scripts/render-school.sh /path/to/school.json` 离线预览同一份清单。学校渲染需要 Python 3 和可写的 overlays 临时目录。发布入口需要 Bash、GNU Coreutils、`kubectl`（内置 Kustomize）、`jq`、OpenSSL 和 PowerShell；使用当前 kubeconfig 的目标 context，并在写入前校验本次渲染的 PostgreSQL 连接预算与全部容器镜像。不要直接 apply 整套 overlay。
+
+校内已具备 Kubernetes、签名准入控制器、External Secrets、网络、存储和 Harbor 时，可以使用应用发行包安装。首次建仓另随附已签名的 [Harbor 引导材料](charts/harbor/README.md)。安装工具 `scripts/school-bundle.py` 与发行验证公钥通过受信渠道提供给学校，镜像验签公钥与校内准入策略一致。打包和导入工具需要 Python 3.12+、PyYAML、kubectl、PowerShell、OpenSSL 和支持 `save`、`load`、`--local-image` 的 Cosign。发行签名使用 OpenSSL 支持的 RSA 或 EC 私钥。
+
+```bash
+python deploy/scripts/school-bundle.py pack --version 1.0.0 --output school-release --signing-key /secure/release.key --image-key /trusted/cosign.pub
+python school-bundle.py import --bundle school-release --output installed-platform --release-key /trusted/release.pub --image-key /trusted/cosign.pub
+cd installed-platform
+bash deploy/scripts/release.sh deploy/overlays/prod-school --school-profile /school/site.json
+```
+
+`school-release` 包含 `platform.tar` 和独立签名 `platform.sig`。版本记录在已签名的 `release.json`。导入先验证整包、正式镜像锁、全部 OCI 层和逐镜像签名及 CycloneDX 证明，再写入当前校内 DNS 指向的 Harbor。网络中断时保留已上传的不可变内容，修复连接后以同一份包重新导入。导入完成才创建安装目录。每个版本使用独立目录，数据备份由校内存储负责。
 
 本地生命周期在 Cilium 引导或恢复后按[部署发布契约](../docs/总-部署架构设计.md#六cicd)固定运行集群。直接发布不使用本地 Make 入口的默认目标。
 
@@ -126,7 +137,7 @@ make dev-up
 
 该目标会验证外部 Harbor、创建或校验无默认 CNI 的 `kind-chaimir-cilium`、安装正式 digest 的 Cilium 并通过 NetworkPolicy 数据面测试,再安装 gVisor 并实际运行隔离 Pod 验证用户态内核、安装 ingress、metrics-server、policy-controller,部署完整 overlay 并运行迁移任务。启动完成后将 `www.chaimir.io` 解析到 `127.0.0.1`,信任 `config/chaimir-tls/tls.crt`,通过 `https://www.chaimir.io` 访问。验收 seed 只由明确的 seed Job 生成,不会进入 SaaS/学校交付 overlay;CNI、证书、签名、隔离运行时、日志级别和网络策略全部执行生产标准。
 
-`make dev-up` 是完整环境的唯一首次入口,不会接受 Kindnet 集群作为运行目标。已有环境的日常生命周期分为三个明确入口:`make dev-start` 只恢复现有 Kind 节点、动态地址、Cilium 健康状态与 HTTPS 入口,不执行 Helm upgrade、NetworkPolicy smoke、gVisor smoke、迁移或验收 seed;`make dev-refresh` 只在镜像、配置或数据库源码变化后恢复现有集群并重新应用唯一 overlay,等待迁移、角色授权及平台内置目录初始化完成,不重新安装 Cilium、不重跑验收业务 seed;`make dev-stop` 通过 Docker pause 暂停项目 Kind 节点的 CPU 执行并保留内存、volume、数据库进程与节点镜像缓存,避免用强制退出中断数据库。验收业务 seed 只在首次 `dev-up` 调度,更新镜像保留已有账号、课程、提交、成绩和测试进度。完整 Cilium 数据面与 gVisor 验收保留在首次 `dev-up` 和显式检查目标中,不会降级或形成第二套配置。所有环境只使用 `make metrics-up`;Kind 节点由集群入口为 kubelet 启用服务证书轮换,并只批准节点身份、主体和 SAN 均匹配的请求,不提供 `--kubelet-insecure-tls` 入口。
+`make dev-up` 是完整环境的唯一首次入口,不会接受 Kindnet 集群作为运行目标。已有环境的日常生命周期分为三个明确入口:`make dev-start` 只恢复现有 Kind 节点、动态地址、Cilium 健康状态与 HTTPS 入口,不执行 Helm upgrade、NetworkPolicy smoke、gVisor smoke、迁移或验收 seed;`make dev-refresh` 只在镜像、配置或数据库源码变化后恢复现有集群并重新应用唯一 overlay,等待迁移、角色授权及平台内置目录初始化完成,不重新安装 Cilium、不重跑验收业务 seed;`make dev-stop` 通过 Docker pause 暂停项目 Kind 节点的 CPU 执行并保留内存、volume、数据库进程与节点镜像缓存,避免用强制退出中断数据库。首次 `dev-up` 先等待应用滚动，再运行验收业务 seed。运行时和判题器自检通过后才写入夹具,更新镜像保留已有账号、课程、提交、成绩和测试进度。完整 Cilium 数据面与 gVisor 验收保留在首次 `dev-up` 和显式检查目标中,不会降级或形成第二套配置。所有环境只使用 `make metrics-up`;Kind 节点由集群入口为 kubelet 启用服务证书轮换,并只批准节点身份、主体和 SAN 均匹配的请求,不提供 `--kubelet-insecure-tls` 入口。
 
 Windows验收宿主在用户级`.wslconfig`的`[wsl2]`固定`localhostForwarding=false`,由Docker Desktop唯一发布80/443,消除重启后WSL回环转发与Docker正式监听重复。该设置影响用户全部WSL2发行版,本机不再依赖直接WSL服务的自动回环映射,不保留替代转发。修改后完整停止Desktop/WSL并由原监护恢复,使用`Get-NetTCPConnection -State Listen -LocalPort 80,443`确认唯一Docker监听,再沿原域名和原解析验证正常TLS/HTTPS与两层Ingress。诊断地址不作为正式入口,启动脚本不自动终止全局WSL进程；业务功能仍由正式页面回归验证。
 

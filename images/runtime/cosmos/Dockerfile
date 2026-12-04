@@ -1,5 +1,7 @@
 # 本文件定义 Cosmos SDK/Tendermint 单链运行时镜像,从 Gaia 官方源码构建。
 FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40 AS source
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "runtime/cosmos requires linux/amd64" >&2; exit 1; }
 
 ARG GAIA_SOURCE_COMMIT=d089f568a9ef2f4d5e6d5660cb128782f4d1b2c0
 ARG GAIA_SOURCE_SHA256=9d53edfac968af4a2444b0f0748bd95adb071e920ee320dae3c1078555a3a0fa

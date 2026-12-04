@@ -210,7 +210,7 @@ const AUDIT_ACTION_LABELS: Record<string, string> = {
   'sandbox.runtime.selftest': '链运行时接入自检',
   'sandbox.image.register': '登记镜像版本',
   'sandbox.image.disable': '停用镜像版本',
-  'sandbox.image.prepull': '预拉取镜像',
+  'sandbox.composition.prepull': '准备实验组合',
   'sandbox.tool.upsert': '保存实验工具',
   'sandbox.quota.upsert': '调整学校资源配额',
   // 仿真

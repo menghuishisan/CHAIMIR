@@ -2,6 +2,7 @@
 ARG GO_BUILDER_IMAGE=invalid.invalid/base/go-builder:required
 
 FROM ${GO_BUILDER_IMAGE} AS build
+ARG TARGETARCH
 
 ARG PGWEB_VERSION=v0.17.0
 ARG PGWEB_COMMIT=6b0b0244d1aefd6971999b03481eeeaa4ec7cf55
@@ -17,8 +18,8 @@ RUN test "$(git rev-parse HEAD)" = "${PGWEB_COMMIT}" \
         golang.org/x/text@v0.41.0 \
         google.golang.org/grpc@v1.82.1 \
     && go mod tidy \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/pgweb . \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/chaimir-pgweb-entrypoint /src/entrypoint.go
+    && CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/pgweb . \
+    && CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/chaimir-pgweb-entrypoint /src/entrypoint.go
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:b7bb25d9f7c31d2bdd1982feb4dafcaf137703c7075dbe2febb41c24212b946f
 

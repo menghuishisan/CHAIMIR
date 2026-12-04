@@ -491,12 +491,12 @@ func RefreshCookieFromRequest(c *gin.Context) (string, bool, bool) {
 		return "", false, false
 	}
 	value := strings.TrimSpace(cookie.Value)
-	if strings.HasPrefix(value, "p.") {
-		value = strings.TrimPrefix(value, "p.")
+	if after, ok := strings.CutPrefix(value, "p."); ok {
+		value = after
 		return value, true, value != ""
 	}
-	if strings.HasPrefix(value, "s.") {
-		value = strings.TrimPrefix(value, "s.")
+	if after, ok := strings.CutPrefix(value, "s."); ok {
+		value = after
 		return value, false, value != ""
 	}
 	return "", false, false

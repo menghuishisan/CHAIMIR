@@ -562,56 +562,65 @@ function Invoke-ChaimirDocker {
         -WorkingDirectory $WorkingDirectory -Environment $Environment
 }
 
-# Get-ChaimirInternalImageBuildArguments 返回内部构建镜像参数到逻辑镜像名的唯一映射。
-function Get-ChaimirInternalImageBuildArguments {
-    return [ordered]@{
-        GO_BUILDER_IMAGE   = "base/go-builder"
-        NODE_BUILDER_IMAGE = "base/node-builder"
-        JUDGE_MIN_IMAGE    = "base/judge-min"
-        FABRIC_TOOLS_IMAGE = "base/fabric-tools"
-        RUNTIME_IMAGE      = "base/runtime-min"
-        EVM_HARDHAT_IMAGE  = "runtime/evm-hardhat"
-        EVM_GETH_IMAGE     = "runtime/evm-geth"
-        SLITHER_IMAGE      = "tool/slither"
-        PG_CLIENT_IMAGE      = "infra/postgres"
-        CILIUM_RUNTIME_IMAGE = "infra/cilium-runtime"
-        CILIUM_BUILDER_IMAGE = "infra/cilium-builder"
-        CILIUM_ENVOY_IMAGE   = "infra/cilium-envoy"
-    }
-}
-
-# Get-ChaimirImageBuildSources 只解析 Dockerfile 声明的镜像参数；内部依赖以逻辑名称返回。
-function Get-ChaimirImageBuildSources {
-    param([string]$ManifestPath, [string]$DockerfileText)
-    $internal = Get-ChaimirInternalImageBuildArguments
-    $upstream = Get-ChaimirYamlBlock -Path $ManifestPath -BlockName 'upstream'
-    $externalArg = Get-ChaimirYamlValue -Lines $upstream -Key 'build_base_arg'
-    $sources = [ordered]@{}
-    foreach ($declaration in [regex]::Matches($DockerfileText, '(?im)^[ \t]*ARG[ \t]+([A-Z0-9_]+_IMAGE)\b')) {
-        $argument = $declaration.Groups[1].Value
-        if ($internal.Contains($argument)) {
-            $sources[$argument] = $internal[$argument]
+function Read-ChaimirImageBuild {
+    param([string]$ManifestPath)
+    $build = @{ sources = [ordered]@{} }
+    $fields = @{}
+    $seen = $inside = $inSources = $false
+    $part = '[a-z0-9]+(?:(?:\.|_{1,2}|-+)[a-z0-9]+)*'
+    $external = "\A(?:$registryHost/)?$part(?:/$part)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@$imageDigest\z"
+    foreach ($line in (Get-Content -LiteralPath $ManifestPath -Encoding UTF8 -ErrorAction Stop)) {
+        if ($line -match '^\s*(?:#.*)?$') { continue }
+        if ($line -cmatch '^(?:build|"build"|''build'')[ \t]*:') {
+            if ($seen -or $line -cnotmatch '^build:[ \t]*$') { throw "${ManifestPath}: duplicate or invalid build block" }
+            $seen = $inside = $true
             continue
         }
-        if ($argument -eq 'NGINX_RUNTIME_IMAGE') {
-            $imageKey = 'runtime'
-            $digestKey = 'runtime_digest'
-        } elseif ($argument -eq $externalArg) {
-            $imageKey = 'build_base_image'
-            $digestKey = 'build_base_digest'
-        } else {
-            throw "${ManifestPath}: 未登记的构建镜像参数 $argument"
+        if ($line -match '^\S') { $inside = $false }
+        if (-not $inside) { continue }
+        if ($line -cmatch '^  (context|dockerfile|sources):[ \t]*(.*)$') {
+            $key = $Matches[1]
+            $value = $Matches[2].Trim()
+            if ($fields.ContainsKey($key)) { throw "${ManifestPath}: duplicate build.$key" }
+            $fields[$key] = $true
+            $inSources = $key -ceq 'sources'
+            if ($inSources) {
+                if ($value) { throw "${ManifestPath}: build.sources requires a block mapping" }
+            } else {
+                if (-not $value) { throw "${ManifestPath}: empty build.$key" }
+                $build[$key] = $value.Trim('"').Trim("'")
+            }
+            continue
         }
-        $image = Get-ChaimirYamlValue -Lines $upstream -Key $imageKey
-        $digest = Get-ChaimirYamlValue -Lines $upstream -Key $digestKey
-        if ($image -notmatch '^[^@\s]+$' -or $digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
-            throw "${ManifestPath}: upstream.$imageKey 和 upstream.$digestKey 必须组成不可变引用"
+        if (-not $inSources -or $line -cnotmatch '^    ([A-Z][A-Z0-9_]*_IMAGE):[ \t]+(\S+)[ \t]*$') {
+            throw "${ManifestPath}: invalid build field: $($line.Trim())"
         }
-        $sources[$argument] = "$image@$digest"
+        $argName = $Matches[1]
+        $source = $Matches[2]
+        if ($build.sources.Contains($argName) -or ($source -cnotmatch $script:LogicalImagePattern -and $source -cnotmatch $external)) {
+            throw "${ManifestPath}: invalid or duplicate build.sources.$argName -> $source"
+        }
+        $build.sources[$argName] = $source
     }
-    if ($externalArg -and ($internal.Contains($externalArg) -or -not $sources.Contains($externalArg))) {
-        throw "${ManifestPath}: upstream.build_base_arg 必须指向已声明的外部镜像参数"
+    if ($fields.ContainsKey('sources') -and $build.sources.Count -eq 0) { throw "${ManifestPath}: empty build.sources" }
+    return $build
+}
+
+function Get-ChaimirImageBuildSources {
+    param([string]$ManifestPath, [string]$DockerfileText)
+    $sources = (Read-ChaimirImageBuild -ManifestPath $ManifestPath).sources
+    $declared = @{}
+    foreach ($declaration in [regex]::Matches($DockerfileText, '(?im)^[ \t]*ARG[ \t]+([A-Z0-9_]+_IMAGE)\b')) {
+        $argument = $declaration.Groups[1].Value
+        if (-not $sources.Contains($argument) -or $declared.ContainsKey($argument) -or $argument -cne $argument.ToUpperInvariant()) {
+            throw "${ManifestPath}: missing or duplicate image argument $argument"
+        }
+        $declared[$argument] = $true
     }
+    foreach ($argument in $sources.Keys) {
+        if (-not $declared.ContainsKey($argument)) { throw "${ManifestPath}: undeclared build.sources.$argument" }
+    }
+    $upstream = Get-ChaimirYamlBlock -Path $ManifestPath -BlockName 'upstream'
     $builderImage = Get-ChaimirYamlValue -Lines $upstream -Key 'builder_image'
     if ($builderImage) {
         foreach ($source in $sources.Values) {
@@ -649,6 +658,27 @@ function Resolve-ChaimirImageBuildArguments {
     return $arguments
 }
 
+# 返回本批候选间的直接依赖。定向构建只读取可达镜像，增量 CI 额外提供反向依赖。
+function Get-ChaimirCandidateBuildGraph {
+    param([string[]]$Images, [hashtable]$DigestLock, [scriptblock]$ReadDependencies, [hashtable]$Consumers = @{})
+    $pending = [Collections.Generic.Queue[string]]::new()
+    foreach ($name in $Images) { $pending.Enqueue($name) }
+    $graph = @{}
+    while ($pending.Count) {
+        $name = $pending.Dequeue()
+        if ($graph.ContainsKey($name)) { continue }
+        $graph[$name] = @(& $ReadDependencies $name | Sort-Object -Unique)
+        foreach ($parent in $graph[$name]) {
+            if (-not $DigestLock.ContainsKey($parent)) { $pending.Enqueue($parent) }
+        }
+        foreach ($consumer in $Consumers[$name]) { $pending.Enqueue($consumer) }
+    }
+    foreach ($name in @($graph.Keys)) {
+        $graph[$name] = @($graph[$name] | Where-Object { $graph.ContainsKey($_) })
+    }
+    return $graph
+}
+
 # Get-ChaimirImageBuildWaves 为选中的镜像分批。未选中的依赖从 digest 锁消费。
 function Get-ChaimirImageBuildWaves {
     param([hashtable]$Dependencies)
@@ -672,14 +702,9 @@ function Resolve-ChaimirImageBuildPaths {
         [string]$RepoRoot,
         [string]$ManifestPath
     )
-    $build = Get-ChaimirYamlBlock -Path $ManifestPath -BlockName 'build'
-    foreach ($line in $build) {
-        if ($line -notmatch '^\s*(?:#.*)?$' -and $line -cnotmatch '^  (?:context|dockerfile):[ \t]+\S') {
-            throw "${ManifestPath}: build 只允许 context 和 dockerfile: $($line.Trim())"
-        }
-    }
-    $contextValue = Get-ChaimirYamlValue -Lines $build -Key 'context'
-    $dockerfileValue = Get-ChaimirYamlValue -Lines $build -Key 'dockerfile'
+    $build = Read-ChaimirImageBuild -ManifestPath $ManifestPath
+    $contextValue = $build['context']
+    $dockerfileValue = $build['dockerfile']
     $manifestDir = Split-Path -Parent $ManifestPath
     if ([string]::IsNullOrWhiteSpace($ContextValue)) {
         $ContextValue = "."
@@ -841,5 +866,5 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Invoke-ChaimirImageMetadataWrite, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Read-ChaimirDeploymentToolLock, Read-ChaimirComposeToolLocks, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirCIPublishTarget, Resolve-ChaimirImageBuildArguments, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Resolve-ChaimirLockedImageReference, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Invoke-ChaimirImageMetadataWrite, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Read-ChaimirDeploymentToolLock, Read-ChaimirComposeToolLocks, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirCIPublishTarget, Resolve-ChaimirImageBuildArguments, Get-ChaimirCandidateBuildGraph, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Resolve-ChaimirLockedImageReference, Write-ChaimirDigestLock
 Export-ModuleMember -Function Get-ChaimirImageInputChanges, Get-ChaimirImagePromotionPaths

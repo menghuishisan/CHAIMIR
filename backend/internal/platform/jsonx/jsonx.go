@@ -20,9 +20,7 @@ func RawMessage(data []byte) json.RawMessage {
 	if len(data) == 0 {
 		return nil
 	}
-	out := make([]byte, len(data))
-	copy(out, data)
-	return json.RawMessage(out)
+	return json.RawMessage(bytes.Clone(data))
 }
 
 // EncodeLineBytes 将结构化输入编码为一行 JSON,用于受控命令 stdin。
@@ -271,7 +269,7 @@ func ValueFromPath(root map[string]any, path string) any {
 		return nil
 	}
 	var current any = root
-	for _, part := range strings.Split(path, ".") {
+	for part := range strings.SplitSeq(path, ".") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			return nil

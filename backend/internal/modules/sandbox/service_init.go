@@ -44,14 +44,11 @@ func (r chainCapabilityRegistry) prepareInitChainSteps(plan CreateSandboxPlan) (
 				return nil, apperr.ErrSandboxCreateRequestInvalid
 			}
 			action = ChainOperationQuery
-		case "reset":
-			commands := selected.Runtime.AdapterSpec.CapabilityCommands
-			if len(step.Payload) > 0 || step.Target != "" ||
-				(selected.Runtime.AdapterLevel != RuntimeAdapterLevelPlugin && commands.ResetStrategy != "recreate_runtime" && len(commands.Reset.Command) == 0) {
+		case chainOperationReset:
+			if len(step.Payload) > 0 || step.Target != "" {
 				return nil, apperr.ErrSandboxCreateRequestInvalid
 			}
-			// Reset always verifies readiness through the chain's query capability.
-			action = ChainOperationQuery
+			action = chainOperationReset
 			if _, err := runtimeReadinessQueryTarget(selected.Runtime); err != nil {
 				return nil, fmt.Errorf("链初始化步骤 %d 无有效重置校验目标: %w", i+1, err)
 			}
@@ -83,7 +80,7 @@ func (s *Service) executeInitChainSteps(ctx context.Context, plan CreateSandboxP
 			_, err = capability.SendTx(ctx, plan.Sandbox, runtime, step.Payload)
 		case "query":
 			_, err = capability.Query(ctx, plan.Sandbox, runtime, step.Target)
-		case "reset":
+		case chainOperationReset:
 			err = s.resetRuntimeForPlan(ctx, plan, step.RuntimeInstance, capability)
 		}
 		if err != nil {
@@ -93,7 +90,7 @@ func (s *Service) executeInitChainSteps(ctx context.Context, plan CreateSandboxP
 	return nil
 }
 
-func (s *Service) prepareRuntimeInitArchives(ctx context.Context, sb Sandbox, runtimes []RuntimePlan) ([]RuntimeInitArchive, error) {
+func (s *Service) prepareInitArchives(ctx context.Context, sb Sandbox, public []InitAssetSpec, runtimes []RuntimePlan) ([]RuntimeInitArchive, error) {
 	if sb.TenantID < 0 {
 		return nil, apperr.ErrSandboxInitObjectRefInvalid
 	}
@@ -103,18 +100,18 @@ func (s *Service) prepareRuntimeInitArchives(ctx context.Context, sb Sandbox, ru
 	}
 	prepared := make(map[archiveSource][]byte)
 	var archives []RuntimeInitArchive
-	for _, runtime := range runtimes {
-		if err := validateInitAssets(runtime.Runtime.AdapterSpec); err != nil {
-			return nil, err
-		}
-		for _, asset := range runtime.Runtime.AdapterSpec.InitAssets {
+	prepare := func(instance string, items []InitAssetSpec) error {
+		for _, asset := range items {
 			ref, err := storage.ParseObjectRef(asset.SourceRef)
 			if err != nil {
-				return nil, apperr.ErrSandboxInitObjectRefInvalid.WithCause(err)
+				return apperr.ErrSandboxInitObjectRefInvalid.WithCause(err)
 			}
 			ownerID := sb.TenantID
+			if instance == "" && storage.PublicMaterialDigest(ref, ownerID, s.objectStorage.BucketAttach()) != asset.ExpectedSHA256 {
+				return apperr.ErrSandboxInitObjectRefInvalid
+			}
 			// 共享素材由已自检目录带入；教师追加引用在组合编译时限定为本租户。
-			if strings.HasPrefix(ref.Key, "0/") {
+			if instance != "" && strings.HasPrefix(ref.Key, "0/") {
 				ownerID = 0
 			}
 			source := archiveSource{ref: ref, hash: strings.ToLower(strings.TrimSpace(asset.ExpectedSHA256))}
@@ -122,11 +119,28 @@ func (s *Service) prepareRuntimeInitArchives(ctx context.Context, sb Sandbox, ru
 			if !exists {
 				tarball, err = s.readInitArchive(ctx, ownerID, ref, asset.ExpectedSHA256)
 				if err != nil {
-					return nil, err
+					return err
 				}
 				prepared[source] = tarball
 			}
-			archives = append(archives, RuntimeInitArchive{RuntimeInstance: runtime.InstanceCode, TargetDomain: asset.TargetDomain, Tarball: tarball})
+			archives = append(archives, RuntimeInitArchive{RuntimeInstance: instance, TargetDomain: asset.TargetDomain, Tarball: tarball})
+		}
+		return nil
+	}
+	for _, asset := range public {
+		if asset.TargetDomain != VolumeDomainPublicAssets || !pkgcrypto.ValidSHA256Hex(asset.ExpectedSHA256) {
+			return nil, apperr.ErrSandboxInitAssetConfigInvalid
+		}
+	}
+	if err := prepare("", public); err != nil {
+		return nil, err
+	}
+	for _, runtime := range runtimes {
+		if err := validateInitAssets(runtime.Runtime.AdapterSpec); err != nil {
+			return nil, err
+		}
+		if err := prepare(runtime.InstanceCode, runtime.Runtime.AdapterSpec.InitAssets); err != nil {
+			return nil, err
 		}
 	}
 	return archives, nil
@@ -190,7 +204,7 @@ func componentCanWriteDomain(adapter AdapterSpec, target, domainName string) boo
 	return false
 }
 
-func (s *Service) restoreArchiveToWorkspace(ctx context.Context, sb Sandbox, runtime Runtime, objectRef, expectedHash, targetDir string) error {
+func (s *Service) restoreArchiveToWorkspace(ctx context.Context, sb Sandbox, workspace workspaceExecution, objectRef, expectedHash, targetDir string) error {
 	if sb.TenantID <= 0 {
 		return apperr.ErrSandboxInitObjectRefInvalid
 	}
@@ -202,20 +216,20 @@ func (s *Service) restoreArchiveToWorkspace(ctx context.Context, sb Sandbox, run
 	if err != nil {
 		return err
 	}
-	target := runtime.AdapterSpec.WorkspaceDir
+	target := workspace.directory
 	if strings.TrimSpace(targetDir) != "" && strings.TrimSpace(targetDir) != "." {
 		relative, err := validateWorkspaceListPath(targetDir)
 		if err != nil {
 			return err
 		}
-		target = path.Join(runtime.AdapterSpec.WorkspaceDir, relative)
+		target = path.Join(workspace.directory, relative)
 	}
 	tarball, err = workload.SanitizeWorkspaceArchive(tarball)
 	if err != nil {
 		return apperr.ErrSandboxInitArchiveInvalid.WithCause(err)
 	}
-	command := workspaceCommand(runtime.AdapterSpec.WorkspaceOps.UnpackTar, runtime.AdapterSpec.WorkspaceDir, target)
-	if _, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, workspaceExecTarget(runtime), command, tarball, false); err != nil {
+	command := workspaceCommand(workspace.ops.UnpackTar, workspace.directory, target)
+	if _, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, workspace.ops.ExecTarget, command, tarball, false); err != nil {
 		return sandboxExecFailure(apperr.ErrSandboxInitExecFailed, err, stderr)
 	}
 	return nil
@@ -226,22 +240,22 @@ func (s *Service) RestoreSandboxArchive(ctx context.Context, req contracts.Sandb
 	if req.TenantID <= 0 || req.SandboxID <= 0 || !validSourceRef(req.SourceRef) || strings.TrimSpace(req.ObjectRef) == "" {
 		return apperr.ErrSandboxCreateRequestInvalid
 	}
-	sb, runtime, err := s.sandboxRuntimeForSource(ctx, req.TenantID, req.SandboxID, req.SourceRef)
+	sb, workspace, err := s.sandboxWorkspaceForSource(ctx, req.TenantID, req.SandboxID, req.SourceRef)
 	if err != nil {
 		return err
 	}
 	if err := s.markSandboxExecutionActive(ctx, sb); err != nil {
 		return err
 	}
-	return s.restoreArchiveToWorkspace(ctx, sb, runtime, req.ObjectRef, req.ExpectedHash, req.TargetDir)
+	return s.restoreArchiveToWorkspace(ctx, sb, workspace, req.ObjectRef, req.ExpectedHash, req.TargetDir)
 }
 
 // runInitScriptIfNeeded 仅向非学生容器传递脚本原文,不把私有初始化材料写入公开工作区。
-func (s *Service) runInitScriptIfNeeded(ctx context.Context, sb Sandbox, runtime Runtime, initScriptRef string) error {
+func (s *Service) runInitScriptIfNeeded(ctx context.Context, sb Sandbox, workspace workspaceExecution, initScriptRef string) error {
 	if sb.TenantID <= 0 {
 		return apperr.ErrSandboxInitObjectRefInvalid
 	}
-	target, err := initScriptExecTarget(runtime.AdapterSpec)
+	target, err := initScriptExecTarget(workspace)
 	if err != nil {
 		return err
 	}
@@ -253,7 +267,7 @@ func (s *Service) runInitScriptIfNeeded(ctx context.Context, sb Sandbox, runtime
 	if err != nil {
 		return err
 	}
-	runCommand := workspaceCommand(runtime.AdapterSpec.WorkspaceOps.RunScript, runtime.AdapterSpec.WorkspaceDir, runtime.AdapterSpec.WorkspaceDir)
+	runCommand := workspaceCommand(workspace.ops.RunScript, workspace.directory, workspace.directory)
 	if _, _, err := s.orchestrator.Exec(ctx, sb.Namespace, target, runCommand, data, false); err != nil {
 		// shell 语法错误和脚本自带输出可能回显私有源码,只保留执行错误链,不持久化标准流。
 		return sandboxExecFailure(apperr.ErrSandboxInitExecFailed, err, nil)
@@ -271,15 +285,15 @@ func (s *Service) runInitScriptIfNeeded(ctx context.Context, sb Sandbox, runtime
 }
 
 // initScriptExecTarget 要求脚本在独立非学生容器执行,且临时文件不能进入共享卷。
-func initScriptExecTarget(adapter AdapterSpec) (string, error) {
-	target := strings.TrimSpace(adapter.WorkspaceOps.ScriptExecTarget)
-	if !explicitExecTarget(target) || target == strings.TrimSpace(adapter.WorkspaceOps.ExecTarget) {
+func initScriptExecTarget(workspace workspaceExecution) (string, error) {
+	target := strings.TrimSpace(workspace.ops.ScriptExecTarget)
+	if !explicitExecTarget(target) || target == strings.TrimSpace(workspace.ops.ExecTarget) {
 		return "", apperr.ErrSandboxWorkspaceOpsInvalid
 	}
-	if !workload.ValidNonShellCommand(adapter.WorkspaceOps.RunScript) || !workload.ValidNonShellCommand(adapter.WorkspaceOps.CleanWorkspace) {
+	if !workload.ValidNonShellCommand(workspace.ops.RunScript) || !workload.ValidNonShellCommand(workspace.ops.CleanWorkspace) {
 		return "", apperr.ErrSandboxWorkspaceOpsInvalid
 	}
-	for _, pod := range podTopologyForAdapter(adapter) {
+	for _, pod := range workspace.pods {
 		for _, component := range pod.Containers {
 			if pod.Name+"/"+component.Name != target {
 				continue
@@ -304,12 +318,12 @@ func initScriptExecTarget(adapter AdapterSpec) (string, error) {
 }
 
 // cleanWorkspaceBeforeAccess 在工作台开放前经非学生容器清除历史平台副本,失败保持不可操作。
-func (s *Service) cleanWorkspaceBeforeAccess(ctx context.Context, sb Sandbox, runtime Runtime) error {
-	target, err := initScriptExecTarget(runtime.AdapterSpec)
+func (s *Service) cleanWorkspaceBeforeAccess(ctx context.Context, sb Sandbox, workspace workspaceExecution) error {
+	target, err := initScriptExecTarget(workspace)
 	if err != nil {
 		return err
 	}
-	command := workspaceCommand(runtime.AdapterSpec.WorkspaceOps.CleanWorkspace, runtime.AdapterSpec.WorkspaceDir, runtime.AdapterSpec.WorkspaceDir)
+	command := workspaceCommand(workspace.ops.CleanWorkspace, workspace.directory, workspace.directory)
 	if _, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, target, command, nil, false); err != nil {
 		return sandboxExecFailure(apperr.ErrSandboxInitExecFailed, err, stderr)
 	}
@@ -329,13 +343,4 @@ func validateInitObjectRef(ownerID int64, ref storage.ObjectRef, codeBucket, att
 		return apperr.ErrSandboxInitObjectRefInvalid
 	}
 	return nil
-}
-
-// 缺失工作区实例时交由执行目标校验拒绝，不按运行时顺序回退。
-func workspaceRuntimeForPlan(plan CreateSandboxPlan) Runtime {
-	runtime, ok := plan.RuntimeInstance(plan.WorkspaceRuntimeInstance)
-	if !ok {
-		return Runtime{}
-	}
-	return runtime.Runtime
 }

@@ -129,9 +129,9 @@ function Invoke-DockerBuildWithRetry {
             $buildResult = Invoke-DockerCliWithTimeout -Arguments $buildArgs -TimeoutSeconds $BuildTimeoutSeconds
             if (-not [string]::IsNullOrWhiteSpace($buildResult.Text)) { Write-Host $buildResult.Text }
             if ($buildResult.Code -eq 0) {
-                $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
-                $digest = $metadata.'containerimage.digest'
-                if ($digest -isnot [string] -or $digest -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
+                # Buildx provenance can contain case-distinct keys, which Windows PowerShell merges.
+                $digest = python -c "import json, sys; print(json.load(open(sys.argv[1], 'rb')).get('containerimage.digest', ''))" $metadataPath
+                if ($LASTEXITCODE -ne 0 -or $digest -isnot [string] -or $digest -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
                     throw "构建推送元数据缺少有效摘要: $Image"
                 }
                 return $digest
@@ -151,17 +151,19 @@ function Invoke-DockerBuildWithRetry {
 
 $digestLockItems = Read-ChaimirDigestLock -Path $DigestLock -Required
 $catalog = Get-ChaimirImageCatalog -ImagesRoot $rootPath
-$selected = [System.Collections.Generic.List[object]]::new()
-foreach ($entry in ($catalog.Values | Sort-Object Image)) {
-    if ($entry.SourceType -notin @('platform-built', 'thin-wrapper', 'build-base')) { continue }
-    $image = $entry.Image
-    if (-not $entry.Deployable) {
-        Write-Host "Skipping non-deployable image $image ($($entry.BlockReason))"
-        continue
+$buildable = @{}
+foreach ($entry in $catalog.Values) {
+    if ($entry.Deployable -and $entry.SourceType -in @('platform-built', 'thin-wrapper', 'build-base')) {
+        $buildable[$entry.Image] = $entry
     }
-    if ($Images.Count -gt 0 -and $image -notin $Images) {
-        continue
-    }
+}
+if (-not $Images.Count) { $Images = @($buildable.Keys) }
+if (-not $Images.Count) { throw '未找到可构建镜像' }
+$selectedByImage = @{}
+$dependenciesByImage = Get-ChaimirCandidateBuildGraph -Images $Images -DigestLock $digestLockItems -ReadDependencies {
+    param($image)
+    if (-not $buildable.ContainsKey($image)) { throw "镜像不能构建: $image" }
+    $entry = $buildable[$image]
     $buildPaths = Resolve-ChaimirImageBuildPaths -RepoRoot $repoRoot -ManifestPath $entry.Manifest
     $contextPath = $buildPaths.Context
     $dockerfilePath = $buildPaths.Dockerfile
@@ -174,28 +176,16 @@ foreach ($entry in ($catalog.Values | Sort-Object Image)) {
     $dockerfileText = Get-Content -Raw -LiteralPath $dockerfilePath
     $imageSources = Get-ChaimirImageBuildSources -ManifestPath $entry.Manifest -DockerfileText $dockerfileText
     $dependencies = @($imageSources.Values | Where-Object { -not $_.Contains('@') })
-    $selected.Add([pscustomobject]@{
+    $selectedByImage[$image] = [pscustomobject]@{
         Image = $image
         Context = $contextPath
         Dockerfile = $dockerfilePath
         DockerfileText = $dockerfileText
         ImageSources = $imageSources
-        Dependencies = $dependencies
         Ref = "$RegistryEndpoint/$image`:$Tag"
-    })
+    }
+    $dependencies
 }
-
-# 先构建本批次里的依赖；未选中的镜像继续使用 digest 锁。
-$selectedByImage = @{}
-$dependenciesByImage = @{}
-foreach ($item in $selected) {
-    $selectedByImage[$item.Image] = $item
-    $dependenciesByImage[$item.Image] = $item.Dependencies
-}
-foreach ($image in $Images) {
-    if (-not $selectedByImage.ContainsKey($image)) { throw "所选镜像不能构建: $image" }
-}
-if ($selected.Count -eq 0) { throw '未找到可构建镜像' }
 $selected = @(foreach ($wave in (Get-ChaimirImageBuildWaves -Dependencies $dependenciesByImage)) {
     foreach ($image in $wave.Images) { $selectedByImage[$image] }
 })

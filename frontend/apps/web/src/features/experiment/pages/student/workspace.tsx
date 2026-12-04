@@ -678,7 +678,7 @@ function ExperimentBrief({
                 >
                   <span className="truncate text-sm text-on-dark">{sandbox.component_id}</span>
                   <span className="truncate font-mono text-xs text-on-dark-sub">
-                    {sandbox.runtime_code}
+                    {sandbox.runtime_instances.join('、') || '独立工作区'}
                   </span>
                 </button>
               </li>

@@ -45,3 +45,14 @@ func LoadBackup() (*BackupConfig, error) {
 	}
 	return cfg, nil
 }
+
+// LoadMaterialMaintenance reads only the database and object store connection settings.
+func LoadMaterialMaintenance() (PrivilegedPostgresConfig, ObjectStorageClientConfig, error) {
+	var errs []string
+	env := requiredEnv{&errs}
+	pg, objects := loadPrivilegedPostgres(env), loadObjectStorageClient(env)
+	if len(errs) != 0 {
+		return pg, objects, fmt.Errorf("材料维护配置无效: %s", strings.Join(errs, ", "))
+	}
+	return pg, objects, nil
+}

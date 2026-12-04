@@ -89,7 +89,6 @@ CREATE INDEX IF NOT EXISTS idx_content_item_kps ON content_item USING GIN(knowle
 CREATE INDEX IF NOT EXISTS idx_content_usage_ref_item ON content_usage_ref(tenant_id, item_id);
 CREATE INDEX IF NOT EXISTS idx_content_usage_ref_source ON content_usage_ref(tenant_id, source_scope, source_ref);
 CREATE INDEX IF NOT EXISTS idx_paper_author ON paper(tenant_id, author_id) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_paper_item_paper_seq ON paper_item(tenant_id, paper_id, seq);
 
 ALTER TABLE content_category ENABLE ROW LEVEL SECURITY;
 ALTER TABLE content_item ENABLE ROW LEVEL SECURITY;

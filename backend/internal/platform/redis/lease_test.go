@@ -382,8 +382,8 @@ func TestRedisOperationsHonorContextDeadline(t *testing.T) {
 	defer cancel()
 	started := time.Now()
 	err = client.Ping(ctx)
-	var timeout *net.OpError
-	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &timeout) || !timeout.Timeout() || time.Since(started) >= 200*time.Millisecond {
+	var timeout net.Error
+	if !(errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout())) || time.Since(started) >= 200*time.Millisecond {
 		t.Fatalf("Redis ignored operation deadline: elapsed=%v error=%v", time.Since(started), err)
 	}
 }

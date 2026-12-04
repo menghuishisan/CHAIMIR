@@ -156,7 +156,7 @@ func (s *Service) persistJudgerExecutionState(ctx context.Context, original Judg
 // judgerComposition 只读取唯一快照内的正式声明,不接受第二份 composition。
 func judgerComposition(item Judger) (contracts.SandboxCompositionSpec, bool) {
 	composition := item.ResourceSpec.CompositionSnapshot.Spec
-	if strings.TrimSpace(composition.ID) == "" || len(composition.Runtimes) == 0 || composition.AccessProfile != contracts.SandboxAccessJudgePrivate {
+	if strings.TrimSpace(composition.ID) == "" || composition.AccessProfile != contracts.SandboxAccessJudgePrivate {
 		return contracts.SandboxCompositionSpec{}, false
 	}
 	return composition, true

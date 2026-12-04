@@ -23,12 +23,8 @@ upstream:
   source_commit: 01a56de270dfbbdf4584262a3824ae6f8a30da82
   source_archive: https://github.com/blockscout/blockscout/archive/refs/tags/v11.2.8.tar.gz
   source_sha256: 223e504a3fd48157b90e0a6fb4ac6dc6432b7acfb19cbf7e0e99d7798413cf5e
-  assets_builder_arg: NODE_BUILDER_IMAGE
-  build_base_arg: BLOCKSCOUT_BUILD_IMAGE
   rebuild_policy: source-rebuild
-  build_base_image: hexpm/elixir
   build_base_version: 1.19.4-erlang-27.3.4.6-alpine-3.22.2
-  build_base_digest: sha256:31a23456941cff0f9b2aa5083e42d3371538e6e7032fc49185f6f4e87bcaacdd
   runtime_packages:
     - libcrypto3=3.5.8-r0
     - libssl3=3.5.8-r0
@@ -195,6 +191,9 @@ resources:
   memory_limit: 3Gi
   ephemeral_storage_limit: 4Gi
 build:
+  sources:
+    NODE_BUILDER_IMAGE: base/node-builder
+    BLOCKSCOUT_BUILD_IMAGE: hexpm/elixir@sha256:31a23456941cff0f9b2aa5083e42d3371538e6e7032fc49185f6f4e87bcaacdd
   context: images/tool/blockscout
   dockerfile: Dockerfile
 selftest:

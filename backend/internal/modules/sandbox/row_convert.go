@@ -50,7 +50,7 @@ func runtimeImageFromRow(row sqlcgen.RuntimeImage) RuntimeImage {
 func compositionPrepullFromRow(row sqlcgen.SandboxCompositionPrepull) CompositionPrepull {
 	return CompositionPrepull{
 		ID:                row.ID,
-		RuntimeImageID:    row.RuntimeImageID,
+		TargetKey:         row.TargetKey,
 		CompositionDigest: row.CompositionDigest,
 		Status:            row.Status,
 		AttemptID:         row.AttemptID,

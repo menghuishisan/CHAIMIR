@@ -5,6 +5,7 @@ import (
 	"maps"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -45,7 +46,6 @@ func normalizeSandboxCreateRequest(req contracts.SandboxCreateRequest) contracts
 // validateCreateRequest 校验内部创建沙箱请求的租户、来源和资源开关。
 func validateCreateRequest(req contracts.SandboxCreateRequest) error {
 	if req.TenantID <= 0 || strings.TrimSpace(req.CompositionSnapshot.Digest) == "" ||
-		len(req.CompositionSnapshot.Runtimes) == 0 || len(req.CompositionSnapshot.Spec.Runtimes) == 0 ||
 		strings.TrimSpace(req.SourceRef) == "" || strings.TrimSpace(req.ScopeRef) == "" {
 		return apperr.ErrSandboxCreateRequestInvalid
 	}
@@ -155,7 +155,7 @@ func validateRuntimeRequest(req RuntimeRequest, cfg config.SandboxConfig) (Adapt
 		if spec.WorkspaceDir != "" || len(spec.VolumeDomains) > 0 || spec.RuntimeContainer.Name != "" ||
 			len(spec.InfraSidecars) > 0 || len(spec.Pods) > 0 || len(spec.Services) > 0 || len(spec.Routes) > 0 ||
 			len(spec.NetworkRules) > 0 || len(spec.InitAssets) > 0 ||
-			len(spec.WorkspaceOps.ReadFile) > 0 || len(spec.CapabilityCommands.Deploy.Command) > 0 {
+			len(spec.WorkspaceOps.ReadFile) > 0 || !reflect.ValueOf(spec.CapabilityCommands).IsZero() {
 			return AdapterSpec{}, apperr.ErrSandboxRuntimeCreateInvalid
 		}
 		return spec, nil
@@ -666,16 +666,11 @@ func normalizeAndValidateAdapterSpec(spec *AdapterSpec, cfg config.SandboxConfig
 	if err := normalizeAndValidateVolumeDomains(spec); err != nil {
 		return err
 	}
-	if err := validateWorkspaceOps(spec.WorkspaceOps); err != nil {
-		return err
-	}
-	if err := validatePrivateArchiveOps(spec.PrivateArchiveOps); err != nil {
-		return err
-	}
+
 	if len(spec.InitAssets) > 0 && validatePrivateArchiveOps(spec.InitAssetOps) != nil {
 		return apperr.ErrSandboxInitAssetConfigInvalid
 	}
-	if err := validateCapabilityCommands(spec, cfg); err != nil {
+	if err := validateCapabilityCommands(spec, cfg.ChainRPCTimeoutSeconds); err != nil {
 		return err
 	}
 	if err := validateAdapterComponentMountDomains(*spec); err != nil {
@@ -707,9 +702,6 @@ func normalizeAndValidateAdapterSpec(spec *AdapterSpec, cfg config.SandboxConfig
 			}
 			ports[port.Name] = struct{}{}
 		}
-	}
-	if err := validateRuntimePrepullHold(spec.InfraSidecars); err != nil {
-		return err
 	}
 	if err := validateRuntimeContainerNames(spec); err != nil {
 		return err
@@ -762,22 +754,11 @@ func validateInitAssets(spec AdapterSpec) error {
 	return nil
 }
 
-// validateRuntimePrepullHold 保证每个运行时闭包只有一个常驻容器,其余镜像均以 initContainer 自检。
-func validateRuntimePrepullHold(sidecars []workload.ComponentSpec) error {
-	holdCount := 0
-	for _, sidecar := range sidecars {
-		if sidecar.PrepullHold {
-			holdCount++
-		}
-	}
-	if holdCount != 1 {
-		return apperr.ErrSandboxAdapterSpecInvalid
-	}
-	return nil
-}
-
 // validateRuntimeContainerSpec 校验运行时组件声明;主容器必须有服务端口,执行类 sidecar 可无端口但仍受同一安全边界约束。
 func validateRuntimeContainerSpec(spec *workload.ComponentSpec, cfg config.SandboxConfig, requirePort bool) error {
+	if spec.PrepullHold {
+		return apperr.ErrSandboxAdapterSpecInvalid
+	}
 	spec.Name = strings.TrimSpace(spec.Name)
 	if !mountNamePattern.MatchString(spec.Name) || (requirePort && len(spec.Ports) == 0) {
 		return apperr.ErrSandboxContainerSpecInvalid
@@ -1374,6 +1355,10 @@ func validatePlanImagesCurrentlyAdmitted(cfg config.SandboxConfig, runtime Runti
 			}
 		}
 	}
+	return validateComponentImagesCurrentlyAdmitted(cfg, tools, privateSidecars)
+}
+
+func validateComponentImagesCurrentlyAdmitted(cfg config.SandboxConfig, tools []Tool, privateSidecars []workload.ComponentSpec) error {
 	for _, tool := range tools {
 		for _, component := range tool.ResourceSpec.Components {
 			if cfg.AttestedDigest(component.ImageURL) == "" {
@@ -1415,17 +1400,20 @@ func validateWorkspaceOps(ops WorkspaceOps) error {
 	return nil
 }
 
-// validateCapabilityCommands 校验 L2/L3 标准链能力有真实执行入口,避免只登记字段却无法 deploy/tx/query/reset。
-func validateCapabilityCommands(spec *AdapterSpec, cfg config.SandboxConfig) error {
-	if !hasCapabilityCommands(spec.CapabilityCommands) {
-		return nil
+// validateCapabilityCommands validates every declared action independently.
+func validateCapabilityCommands(spec *AdapterSpec, defaultTimeoutSeconds int) error {
+	c := &spec.CapabilityCommands
+	if c.ResetStrategy != "" && (c.ResetStrategy != "recreate_runtime" || c.Reset.Command != nil || c.Reset.ExecTarget != "" || c.Reset.TimeoutSeconds != 0) {
+		return apperr.ErrSandboxCapabilityCommandInvalid
 	}
-	commands := []*CapabilityCommandSpec{
-		&spec.CapabilityCommands.Deploy,
-		&spec.CapabilityCommands.Tx,
-		&spec.CapabilityCommands.Query,
+	if (c.ResetStrategy != "" || c.Reset.Command != nil) && len(c.Query.Command) == 0 {
+		return apperr.ErrSandboxCapabilityCommandInvalid
 	}
+	commands := []*CapabilityCommandSpec{&c.Deploy, &c.Tx, &c.Query, &c.Reset}
 	for _, command := range commands {
+		if command.Command == nil && command.ExecTarget == "" && command.TimeoutSeconds == 0 {
+			continue
+		}
 		if !explicitExecTarget(command.ExecTarget) {
 			return apperr.ErrSandboxCapabilityCommandInvalid
 		}
@@ -1436,36 +1424,12 @@ func validateCapabilityCommands(spec *AdapterSpec, cfg config.SandboxConfig) err
 			return apperr.ErrSandboxCapabilityCommandInvalid
 		}
 		if command.TimeoutSeconds == 0 {
-			defaultTimeout, ok := intx.Int32(cfg.ChainRPCTimeoutSeconds)
+			defaultTimeout, ok := intx.Int32(defaultTimeoutSeconds)
 			if !ok || defaultTimeout <= 0 {
 				return apperr.ErrSandboxCapabilityCommandInvalid
 			}
 			command.TimeoutSeconds = defaultTimeout
 		}
-	}
-	strategy := strings.TrimSpace(spec.CapabilityCommands.ResetStrategy)
-	if strategy == "recreate_runtime" {
-		if len(spec.CapabilityCommands.Reset.Command) > 0 {
-			return apperr.ErrSandboxCapabilityCommandInvalid
-		}
-		return nil
-	}
-	if strategy != "" {
-		return apperr.ErrSandboxCapabilityCommandInvalid
-	}
-	reset := &spec.CapabilityCommands.Reset
-	if !explicitExecTarget(reset.ExecTarget) || !workload.ValidNonShellCommand(reset.Command) {
-		return apperr.ErrSandboxCapabilityCommandInvalid
-	}
-	if reset.TimeoutSeconds < 0 {
-		return apperr.ErrSandboxCapabilityCommandInvalid
-	}
-	if reset.TimeoutSeconds == 0 {
-		defaultTimeout, ok := intx.Int32(cfg.ChainRPCTimeoutSeconds)
-		if !ok || defaultTimeout <= 0 {
-			return apperr.ErrSandboxCapabilityCommandInvalid
-		}
-		reset.TimeoutSeconds = defaultTimeout
 	}
 	return nil
 }
@@ -1478,13 +1442,7 @@ func validateAdapterExecTargets(spec *AdapterSpec) error {
 			containers[pod.Name+"/"+container.Name] = container
 		}
 	}
-	workspaceContainer, ok := containers[strings.TrimSpace(spec.WorkspaceOps.ExecTarget)]
-	if !ok || !studentAccessibleContainer(workspaceContainer) || !shouldMountWorkspace(workspaceContainer) {
-		return apperr.ErrSandboxWorkspaceOpsInvalid
-	}
-	if _, err := initScriptExecTarget(*spec); err != nil {
-		return err
-	}
+
 	commands := []CapabilityCommandSpec{
 		spec.CapabilityCommands.Deploy,
 		spec.CapabilityCommands.Tx,
@@ -1499,10 +1457,6 @@ func validateAdapterExecTargets(spec *AdapterSpec) error {
 		if !exists || studentAccessibleContainer(container) {
 			return apperr.ErrSandboxCapabilityCommandInvalid
 		}
-	}
-	privateContainer, exists := containers[strings.TrimSpace(spec.PrivateArchiveOps.ExecTarget)]
-	if !exists || studentAccessibleContainer(privateContainer) {
-		return apperr.ErrSandboxPrivateDomainInvalid
 	}
 	if len(spec.InitAssets) > 0 {
 		initContainer, initExists := containers[strings.TrimSpace(spec.InitAssetOps.ExecTarget)]
@@ -1519,12 +1473,8 @@ func explicitExecTarget(target string) bool {
 	return strings.Count(target, "/") == 1 && safeExecTarget(target)
 }
 
-// hasCapabilityCommands 判断运行时是否声明完整 L2 能力命令集合。
 func hasCapabilityCommands(commands CapabilityCommandSet) bool {
-	return len(commands.Deploy.Command) > 0 &&
-		len(commands.Tx.Command) > 0 &&
-		len(commands.Query.Command) > 0 &&
-		(strings.TrimSpace(commands.ResetStrategy) == "recreate_runtime" || len(commands.Reset.Command) > 0)
+	return len(commands.Deploy.Command) > 0 || len(commands.Tx.Command) > 0 || len(commands.Query.Command) > 0
 }
 
 // validatePortSpecs 校验容器端口声明可被探针、NetworkPolicy 和工具规则稳定引用。

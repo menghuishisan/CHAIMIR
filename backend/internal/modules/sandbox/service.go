@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,8 +35,8 @@ type Orchestrator interface {
 	CreateSandboxResources(ctx context.Context, plan CreateSandboxPlan, archives []RuntimeInitArchive) error
 	// DestroySandboxResources 删除普通沙箱资源。
 	DestroySandboxResources(ctx context.Context, sb Sandbox) error
-	// CleanupExpiredRuntimeSelftests 补偿请求内清理失败的无持久化运行时自检资源。
-	CleanupExpiredRuntimeSelftests(ctx context.Context) error
+	// CleanupExpiredPreparationResources 回收过期运行时自检命名空间和组合预拉取资源。
+	CleanupExpiredPreparationResources(ctx context.Context) error
 	// StopComputeKeepSnapshot 释放计算工作负载但保留快照命名空间。
 	StopComputeKeepSnapshot(ctx context.Context, sb Sandbox) error
 	// CreateSnapshot 创建 CSI VolumeSnapshot 并返回 namespaced 引用与实际覆盖卷域。
@@ -52,10 +53,12 @@ type Orchestrator interface {
 	ExecStream(ctx context.Context, namespace, container string, command []string, stdin io.Reader, stdout io.Writer, stderr io.Writer, tty bool, sizes terminal.SizeQueue) error
 	// ResetSandboxRuntime 清空目标账本并重注入材料，保留工作区和其他实例数据。
 	ResetSandboxRuntime(ctx context.Context, plan CreateSandboxPlan, runtimeInstance string, archives []RuntimeInitArchive) error
-	// PrepullImage 等待完整镜像闭包就绪；进度变化时同步回报，回报失败中止本轮。
-	PrepullImage(ctx context.Context, image RuntimeImage, compositionDigest string, specs []PrepullImageSpec, progress func(PrepullResult) error) (PrepullResult, error)
-	// DeletePrepullDaemonSet 删除镜像预拉取 DaemonSet,用于镜像停用或删除闭环。
-	DeletePrepullDaemonSet(ctx context.Context, image RuntimeImage) error
+	// PrepullComposition 等待完整镜像闭包就绪；进度变化时同步回报，回报失败中止本轮。
+	PrepullComposition(ctx context.Context, attempt CompositionPrepull, target PrepullTarget, specs []PrepullImageSpec, progress func(PrepullResult) error) (PrepullResult, error)
+	// CurrentPrepullTarget 返回当前集群与实际调度节点的身份。
+	CurrentPrepullTarget(ctx context.Context) (PrepullTarget, error)
+	// DeletePrepullDaemonSet 只回收指定尝试的临时对象。
+	DeletePrepullDaemonSet(ctx context.Context, attempt CompositionPrepull) error
 	// ToolReady 校验 Web 工具容器已达到可代理状态。
 	ToolReady(ctx context.Context, sb Sandbox, tool Tool) error
 	// SnapshotSupported 返回当前集群是否安装并启用 CSI 快照能力。
@@ -87,6 +90,7 @@ type chainCapabilityHandler interface {
 
 // objectStorage 描述 M2 需要复用的统一对象存储能力,生产实现来自 platform/storage。
 type objectStorage interface {
+	PutTemporary(ctx context.Context, bucket, key string, r io.Reader, size int64, contentType string) error
 	CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string) (int64, error)
 	Delete(ctx context.Context, bucket, key string) error
 	Put(ctx context.Context, bucket, key string, r io.Reader, size int64, contentType string) error
@@ -97,22 +101,24 @@ type objectStorage interface {
 
 // Service 承载 sandbox 模块业务编排,依赖 repo 接口和平台横切能力。
 type Service struct {
-	store         Store
-	ids           snowflake.Generator
-	cfg           config.SandboxConfig
-	objectStorage objectStorage
-	orchestrator  Orchestrator
-	audit         audit.Writer
-	identity      contracts.IdentityService
-	bus           eventbus.Bus
-	wsHub         *ws.Hub
-	capabilities  chainCapabilityRegistry
-	asyncMu       sync.Mutex
-	saveTimers    map[int64]*time.Timer
-	asyncTasks    sync.WaitGroup
-	closing       bool
-	closeOnce     sync.Once
-	closeErr      error
+	store                Store
+	ids                  snowflake.Generator
+	cfg                  config.SandboxConfig
+	materialFiles        storage.Service
+	materialScanRequired bool
+	objectStorage        objectStorage
+	orchestrator         Orchestrator
+	audit                audit.Writer
+	identity             contracts.IdentityService
+	bus                  eventbus.Bus
+	wsHub                *ws.Hub
+	capabilities         chainCapabilityRegistry
+	asyncMu              sync.Mutex
+	saveTimers           map[int64]*time.Timer
+	asyncTasks           sync.WaitGroup
+	closing              bool
+	closeOnce            sync.Once
+	closeErr             error
 }
 
 // resolvedSandboxCreateDependencies 是创建或发布前校验沙箱模板时解析出的 M2 能力快照。
@@ -123,15 +129,17 @@ type resolvedSandboxCreateDependencies struct {
 
 // ServiceDeps 是 sandbox service 的装配依赖集合。
 type ServiceDeps struct {
-	Store        Store
-	IDs          snowflake.Generator
-	Config       config.SandboxConfig
-	Storage      *storage.Storage
-	Orchestrator Orchestrator
-	Audit        audit.Writer
-	Identity     contracts.IdentityService
-	EventBus     eventbus.Bus
-	WSHub        *ws.Hub
+	Store                Store
+	IDs                  snowflake.Generator
+	Config               config.SandboxConfig
+	MaterialFiles        storage.Service
+	MaterialScanRequired bool
+	Storage              *storage.Storage
+	Orchestrator         Orchestrator
+	Audit                audit.Writer
+	Identity             contracts.IdentityService
+	EventBus             eventbus.Bus
+	WSHub                *ws.Hub
 }
 
 // NewService 构造 sandbox 服务,不接收数据库连接,由装配层传入 Store。
@@ -158,17 +166,19 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		return nil, fmt.Errorf("sandbox service 缺少事件总线")
 	}
 	return &Service{
-		store:         deps.Store,
-		ids:           deps.IDs,
-		cfg:           deps.Config,
-		objectStorage: deps.Storage,
-		orchestrator:  deps.Orchestrator,
-		audit:         deps.Audit,
-		identity:      deps.Identity,
-		bus:           deps.EventBus,
-		wsHub:         deps.WSHub,
-		capabilities:  builtInChainCapabilities(),
-		saveTimers:    map[int64]*time.Timer{},
+		store:                deps.Store,
+		ids:                  deps.IDs,
+		cfg:                  deps.Config,
+		objectStorage:        deps.Storage,
+		materialFiles:        deps.MaterialFiles,
+		materialScanRequired: deps.MaterialScanRequired,
+		orchestrator:         deps.Orchestrator,
+		audit:                deps.Audit,
+		identity:             deps.Identity,
+		bus:                  deps.EventBus,
+		wsHub:                deps.WSHub,
+		capabilities:         builtInChainCapabilities(),
+		saveTimers:           map[int64]*time.Timer{},
 	}, nil
 }
 
@@ -304,7 +314,7 @@ func (s *Service) PrepareBoundSandbox(ctx context.Context, req contracts.Sandbox
 	if err := validateCreateRequest(input); err != nil {
 		return nil, err
 	}
-	if len(input.AuthorizedAccountIDs) != 0 || isSingletonSandboxSource(input.SourceRef, input.ScopeRef, input.CompositionSnapshot.Spec.AccessProfile) {
+	if len(input.AuthorizedAccountIDs) != 0 || input.SourceRef == input.ScopeRef {
 		return nil, apperr.ErrSandboxCreateRequestInvalid
 	}
 	if err := s.validateSnapshotCapability(ctx, input.SnapshotEnabled); err != nil {
@@ -321,8 +331,15 @@ func (s *Service) PrepareBoundSandbox(ctx context.Context, req contracts.Sandbox
 			if err := s.validateSandboxSharedAccounts(ctx, input.TenantID, shared); err != nil {
 				return err
 			}
-			var err error
-			created, accepted, err = s.acceptSandbox(ctx, tx, input, shared)
+			archive, err := s.findSavedWorkspaceArchive(ctx, tx, input.TenantID, input.SourceRef, input.CompositionSnapshot.Spec.ID)
+			if err != nil {
+				return err
+			}
+			boundInput := input
+			if archive != "" {
+				boundInput.InitCodeRef = archive
+			}
+			created, accepted, err = s.acceptSandbox(ctx, tx, boundInput, shared)
 			return err
 		}, func(ctx context.Context) error {
 			s.startAcceptedSandbox(ctx, created)
@@ -337,7 +354,7 @@ func (s *Service) acceptSandbox(ctx context.Context, tx TxStore, input contracts
 	if err != nil {
 		return Sandbox{}, contracts.SandboxInfo{}, err
 	}
-	if err := requireCompositionPrepull(ctx, tx, resolved.Plan.Runtimes, input.CompositionSnapshot.Digest); err != nil {
+	if err := s.requireCompositionPrepull(ctx, tx, input.CompositionSnapshot.Digest); err != nil {
 		return Sandbox{}, contracts.SandboxInfo{}, err
 	}
 	sb, err := s.createSandboxRecord(ctx, tx, input, shared, resolved.Quota)
@@ -532,23 +549,25 @@ func (s *Service) resolveSandboxCreateDependencies(ctx context.Context, tx TxSto
 	return resolvedSandboxCreateDependencies{Plan: plan, Quota: quota}, nil
 }
 
-func requireCompositionPrepull(ctx context.Context, tx TxStore, runtimes []RuntimePlan, digest string) error {
-	for _, runtime := range runtimes {
-		prepull, err := tx.GetCompositionPrepullForShare(ctx, runtime.Image.ID, digest)
-		if err != nil {
-			return apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("读取创建组合预拉取证明失败: runtime_id=%d image_id=%d composition_digest=%s: %w", runtime.Runtime.ID, runtime.Image.ID, digest, err))
-		}
-		if prepull.Status != ImagePrepullSucceeded {
-			return apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("创建组合预拉取尚未通过: runtime_id=%d image_id=%d composition_digest=%s status=%d", runtime.Runtime.ID, runtime.Image.ID, digest, prepull.Status))
-		}
+func (s *Service) requireCompositionPrepull(ctx context.Context, tx TxStore, digest string) error {
+	target, err := s.orchestrator.CurrentPrepullTarget(ctx)
+	if err != nil {
+		return apperr.ErrSandboxRuntimeUnavailable.WithCause(err)
+	}
+	ready, err := tx.CompositionPrepullReady(ctx, digest, target.Key)
+	if err != nil {
+		return apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("读取冻结组合预拉取证明失败: composition_digest=%s: %w", digest, err))
+	}
+	if !ready {
+		return apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("冻结组合预拉取尚未完成: composition_digest=%s", digest))
 	}
 	return nil
 }
 
 // adapterSpecForPrivateSidecarValidation aggregates every runtime container so private names cannot collide with another runtime instance.
-func adapterSpecForPrivateSidecarValidation(plans []RuntimePlan) AdapterSpec {
-	var out AdapterSpec
-	for _, plan := range plans {
+func adapterSpecForPrivateSidecarValidation(plan CreateSandboxPlan) AdapterSpec {
+	out := plan.Workspace.adapter()
+	for _, plan := range plan.Runtimes {
 		adapter := plan.Runtime.AdapterSpec
 		out.InfraSidecars = append(out.InfraSidecars, adapter.RuntimeContainer)
 		out.InfraSidecars = append(out.InfraSidecars, adapter.InfraSidecars...)
@@ -633,7 +652,7 @@ func (s *Service) loadPreparedSnapshotPlan(ctx context.Context, tx TxStore, snap
 	if err != nil {
 		return CreateSandboxPlan{}, err
 	}
-	if err := requireCompositionPrepull(ctx, tx, plan.Runtimes, snapshot.Digest); err != nil {
+	if err := s.requireCompositionPrepull(ctx, tx, snapshot.Digest); err != nil {
 		return CreateSandboxPlan{}, err
 	}
 	return plan, nil
@@ -643,6 +662,9 @@ func (s *Service) loadPreparedSnapshotPlan(ctx context.Context, tx TxStore, snap
 func (s *Service) loadSnapshotPlan(ctx context.Context, tx TxStore, snapshot contracts.SandboxCompositionSnapshot, requireSelftest bool) (CreateSandboxPlan, error) {
 	plan, err := compositionPlanFromSnapshot(snapshot)
 	if err != nil {
+		return CreateSandboxPlan{}, err
+	}
+	if err := tx.LockCompositionCatalog(ctx, snapshot); err != nil {
 		return CreateSandboxPlan{}, err
 	}
 	runtimeAdapters := make(map[string]AdapterSpec, len(snapshot.Runtimes))
@@ -656,9 +678,7 @@ func (s *Service) loadSnapshotPlan(ctx context.Context, tx TxStore, snapshot con
 			(requireSelftest && (runtime.Status != RuntimeStatusAvailable || runtime.SelftestStatus != RuntimeSelftestPassed)) {
 			return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("冻结运行时门禁拒绝: runtime_id=%d instance=%s code=%s frozen_code=%s status=%d selftest_status=%d", runtime.ID, frozen.InstanceCode, runtime.Code, frozen.Runtime.Code, runtime.Status, runtime.SelftestStatus))
 		}
-		if _, err := initScriptExecTarget(frozen.Runtime.AdapterSpec); err != nil {
-			return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(err)
-		}
+
 		runtime.AdapterSpec = frozen.Runtime.AdapterSpec
 		runtime.AdapterLevel, runtime.CapabilityImpl, runtime.PluginRef = frozen.Runtime.AdapterLevel, frozen.Runtime.CapabilityImpl, frozen.Runtime.PluginRef
 		image, err := tx.GetRuntimeImageByID(ctx, frozen.Runtime.ID, frozen.Image.ID)
@@ -688,11 +708,19 @@ func (s *Service) loadSnapshotPlan(ctx context.Context, tx TxStore, snapshot con
 	if err := validateCompositionNetworkRules(runtimeAdapters, toolByCode); err != nil {
 		return CreateSandboxPlan{}, err
 	}
-	if err := validatePrivateSidecars(plan.PrivateSidecars, s.cfg, adapterSpecForPrivateSidecarValidation(plan.Runtimes)); err != nil {
+	if err := validatePrivateSidecars(plan.PrivateSidecars, s.cfg, adapterSpecForPrivateSidecarValidation(plan)); err != nil {
+		return CreateSandboxPlan{}, err
+	}
+	for _, component := range plan.Workspace.adapter().InfraSidecars {
+		if err := validateInfraSidecarImage(component, s.cfg); err != nil {
+			return CreateSandboxPlan{}, err
+		}
+	}
+	if err := validateComponentImagesCurrentlyAdmitted(s.cfg, plan.Tools, plan.PrivateSidecars); err != nil {
 		return CreateSandboxPlan{}, err
 	}
 	for _, runtimePlan := range plan.Runtimes {
-		if err := validatePlanImagesCurrentlyAdmitted(s.cfg, runtimePlan.Runtime, runtimePlan.Image, plan.Tools, plan.PrivateSidecars); err != nil {
+		if err := validatePlanImagesCurrentlyAdmitted(s.cfg, runtimePlan.Runtime, runtimePlan.Image, nil, nil); err != nil {
 			return CreateSandboxPlan{}, err
 		}
 	}
@@ -704,9 +732,9 @@ func (s *Service) loadSnapshotPlan(ctx context.Context, tx TxStore, snapshot con
 
 func compositionPlanFromSnapshot(snapshot contracts.SandboxCompositionSnapshot) (CreateSandboxPlan, error) {
 	plan := CreateSandboxPlan{
-		WorkspaceRuntimeInstance: snapshot.Spec.WorkspaceRuntimeInstance,
-		InitChainSteps:           snapshot.Spec.InitChainSteps,
-		PrivateSidecars:          privateSidecarsFromContract(snapshot.PrivateSidecars),
+
+		InitChainSteps:  snapshot.Spec.InitChainSteps,
+		PrivateSidecars: privateSidecarsFromContract(snapshot.PrivateSidecars),
 	}
 	for _, frozen := range snapshot.Runtimes {
 		runtime, image, err := runtimeFromSnapshot(frozen)
@@ -715,8 +743,14 @@ func compositionPlanFromSnapshot(snapshot contracts.SandboxCompositionSnapshot) 
 		}
 		plan.Runtimes = append(plan.Runtimes, RuntimePlan{InstanceCode: frozen.InstanceCode, Runtime: runtime, Image: image})
 	}
-	if len(plan.Runtimes) == 0 {
-		return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeUnavailable
+	var err error
+	plan.StartupOrder, err = compileStartupOrder(snapshot.Spec, slices.Concat(snapshot.Spec.Infra, snapshot.Spec.Tools))
+	if err != nil {
+		return CreateSandboxPlan{}, err
+	}
+	plan.Workspace, err = workspaceFromSnapshot(snapshot)
+	if err != nil {
+		return CreateSandboxPlan{}, err
 	}
 	for _, frozen := range snapshot.Components {
 		spec, err := toolResourceSpecFromJSON(frozen.ResourceSpec)
@@ -879,15 +913,11 @@ func (s *Service) sandboxInfo(ctx context.Context, sb Sandbox) (contracts.Sandbo
 	if err != nil {
 		return contracts.SandboxInfo{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
 	}
-	runtime, image, err := workspaceRuntimeSnapshot(sb)
-	if err != nil {
-		return contracts.SandboxInfo{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
-	}
 	tools, err := s.currentSandboxTools(ctx, sb)
 	if err != nil {
 		return contracts.SandboxInfo{}, err
 	}
-	out := sandboxInfoFromModel(sb, snapshot, runtime, image, tools)
+	out := sandboxInfoFromModel(sb, snapshot, tools)
 	out.Capabilities, err = s.sandboxCapabilitiesFromSnapshot(snapshot, tools)
 	if err != nil {
 		return contracts.SandboxInfo{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
@@ -922,15 +952,6 @@ func verifiedCompositionSnapshot(sb Sandbox) (contracts.SandboxCompositionSnapsh
 	return snapshot, nil
 }
 
-// workspaceRuntimeSnapshot 校验准确摘要并解析冻结工作区身份,供状态观察和执行准入共同使用。
-func workspaceRuntimeSnapshot(sb Sandbox) (Runtime, RuntimeImage, error) {
-	snapshot, err := verifiedCompositionSnapshot(sb)
-	if err != nil {
-		return Runtime{}, RuntimeImage{}, err
-	}
-	return runtimeSnapshotForInstance(snapshot, snapshot.Spec.WorkspaceRuntimeInstance)
-}
-
 // runtimeSnapshotForInstance 只解析已校验的冻结组合，拓扑实例化对编译快照幂等。
 func runtimeSnapshotForInstance(snapshot contracts.SandboxCompositionSnapshot, instance string) (Runtime, RuntimeImage, error) {
 	var frozen contracts.CompiledRuntimeSnapshot
@@ -962,20 +983,29 @@ func runtimeFromSnapshot(frozen contracts.CompiledRuntimeSnapshot) (Runtime, Run
 	}, RuntimeImage{ID: frozen.ImageID, RuntimeID: frozen.RuntimeID, Version: frozen.ImageVersion, ImageURL: frozen.ImageURL}, nil
 }
 
-// workspaceRuntimeForSandbox 在冻结身份校验后执行当前目录准入,供工作区操作使用。
-func (s *Service) workspaceRuntimeForSandbox(ctx context.Context, sb Sandbox) (Runtime, RuntimeImage, error) {
-	frozenRuntime, frozenImage, err := workspaceRuntimeSnapshot(sb)
+func (s *Service) workspaceForSandbox(ctx context.Context, sb Sandbox) (workspaceExecution, error) {
+	w, err := s.workspaceSpecForSandbox(ctx, sb)
 	if err != nil {
-		return Runtime{}, RuntimeImage{}, err
+		return workspaceExecution{}, err
 	}
-	var runtime Runtime
-	var image RuntimeImage
-	err = s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		var err error
-		runtime, image, err = admittedRuntimeSnapshot(ctx, tx, frozenRuntime, frozenImage)
-		return err
-	})
-	return runtime, image, err
+	return workspaceExecutionFromAdapter(w.adapter())
+}
+
+func (s *Service) workspaceSpecForSandbox(ctx context.Context, sb Sandbox) (WorkspaceSpec, error) {
+	snapshot, err := verifiedCompositionSnapshot(sb)
+	if err != nil {
+		return WorkspaceSpec{}, err
+	}
+	w, err := workspaceFromSnapshot(snapshot)
+	if err != nil {
+		return WorkspaceSpec{}, err
+	}
+	for _, component := range w.adapter().InfraSidecars {
+		if err := validateInfraSidecarImage(component, s.cfg); err != nil {
+			return WorkspaceSpec{}, err
+		}
+	}
+	return w, nil
 }
 
 // admittedRuntimeSnapshot 复核当前目录准入，执行声明始终取冻结快照。

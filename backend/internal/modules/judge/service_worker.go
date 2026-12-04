@@ -237,6 +237,11 @@ func (s *Service) resolveSandbox(ctx context.Context, task *JudgeTask, scopeRef 
 	if scopeRef == "" {
 		return 0, false, apperr.ErrJudgeTaskStateInvalid
 	}
+	if task.InputSnapshot.JudgerType == JudgerTypeOnchainAssert {
+		if _, err := prepareOnchainProgram(*task); err != nil {
+			return 0, false, err
+		}
+	}
 	info, err := s.sandbox.CreateSandbox(ctx, contracts.SandboxCreateRequest{
 		TenantID:            task.TenantID,
 		CompositionSnapshot: task.InputSnapshot.CompositionSnapshot,
@@ -275,7 +280,7 @@ func (s *Service) resolveReuseSandbox(ctx context.Context, task *JudgeTask) (int
 		return 0, apperr.ErrJudgeWorkerFailed.WithCause(err)
 	}
 	if info.SandboxID != id || info.TenantID != task.TenantID || info.SourceRef != strings.TrimSpace(task.InputSnapshot.SandboxSourceRef) ||
-		(info.Status != contracts.SandboxStatusReady && info.Status != contracts.SandboxStatusRunning) || info.Phase != contracts.SandboxPhaseFullyReady || strings.TrimSpace(info.WorkspaceRuntimeInstance) == "" {
+		(info.Status != contracts.SandboxStatusReady && info.Status != contracts.SandboxStatusRunning) || info.Phase != contracts.SandboxPhaseFullyReady {
 		return 0, apperr.ErrJudgeTaskStateInvalid
 	}
 	switch info.AccessProfile {
@@ -292,7 +297,7 @@ func (s *Service) resolveReuseSandbox(ctx context.Context, task *JudgeTask) (int
 	default:
 		return 0, apperr.ErrJudgeTaskStateInvalid
 	}
-	task.runtimeInstance = info.WorkspaceRuntimeInstance
+	task.runtimeInstances = append([]string(nil), info.RuntimeInstances...)
 	task.accessProfile = info.AccessProfile
 	return id, nil
 }

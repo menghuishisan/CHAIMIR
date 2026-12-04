@@ -2,14 +2,19 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 
 	"chaimir/internal/contracts"
 	"chaimir/pkg/apperr"
 )
 
 type compositionCatalog struct {
+	requirements    []CompositionRequirement
 	spec            contracts.SandboxCompositionSpec
 	runtimePlans    []RuntimePlan
 	runtimeAdapters map[string]AdapterSpec
@@ -43,9 +48,7 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 		runtimeAdapters[instance] = runtime.AdapterSpec
 		runtimeCapabilities = append(runtimeCapabilities, runtime.AdapterSpec.Capabilities)
 	}
-	if len(runtimePlans) == 0 {
-		return compositionCatalog{}, fmt.Errorf("组合至少声明一个 runtime 实例")
-	}
+
 	if err := validateRuntimeIsolation(runtimePlans); err != nil {
 		return compositionCatalog{}, err
 	}
@@ -74,22 +77,47 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 		selectedCodes[code] = struct{}{}
 	}
 	runtimesByInstance := runtimeCapabilitiesByInstance(runtimePlans)
+	providers := make(map[string][]string)
+	for _, tool := range tools {
+		caps := tool.ResourceSpec.Capabilities
+		if tool.Category != "infra" || tool.Status != ToolStatusAvailable || strings.TrimSpace(caps.Placement) != "sandbox" {
+			continue
+		}
+		for _, cap := range caps.Provides {
+			cap = strings.TrimSpace(cap)
+			providers[cap] = append(providers[cap], tool.Code)
+		}
+	}
+	for cap, codes := range providers {
+		slices.Sort(codes)
+		providers[cap] = slices.Compact(codes)
+	}
+	var unresolved []CompositionRequirement
 	expandDependencies := func(owner string, required []string) error {
 		for _, capability := range required {
+			capability = strings.TrimSpace(capability)
 			if capabilityProvided(runtimesByInstance, selected, toolByCode, capability, owner) {
 				continue
 			}
-			provider, err := findCapabilityProvider(toolByCode, capability, "infra", owner)
-			if err != nil {
-				return err
+			candidates := []string{}
+			for _, code := range providers[capability] {
+				if _, alias := runtimeAdapters[code]; code != owner && !alias {
+					candidates = append(candidates, code)
+				}
 			}
-			if provider == "" {
-				return fmt.Errorf("组件 %s 缺少必需能力 %s", owner, capability)
-			}
-			if _, exists := selectedCodes[provider]; exists {
+			if len(candidates) != 1 {
+				unresolved = append(unresolved, CompositionRequirement{SourceComponent: owner, Capability: capability, Candidates: candidates})
 				continue
 			}
-			selectedCodes[provider] = struct{}{}
+			provider := candidates[0]
+			if err := validateComponentParams(nil, toolByCode[provider].ResourceSpec.Capabilities.ConfigSchema); err != nil {
+				var needsParams *jsonschema.ValidationError
+				if !errors.As(err, &needsParams) {
+					return err
+				}
+				unresolved = append(unresolved, CompositionRequirement{SourceComponent: owner, Capability: capability, Candidates: candidates})
+				continue
+			}
 			selected = append(selected, contracts.CompositionComponentRef{Code: provider, Selection: "auto"})
 		}
 		return nil
@@ -133,6 +161,10 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 			return compositionCatalog{}, err
 		}
 	}
+	// 唯一候选及其传递依赖可能同时满足先前有歧义的需求。
+	requirements := slices.DeleteFunc(unresolved, func(need CompositionRequirement) bool {
+		return capabilityProvided(runtimesByInstance, selected, toolByCode, need.Capability, need.SourceComponent)
+	})
 	if err := validateCompositionConflicts(aggregatedCapabilities, selected, toolByCode); err != nil {
 		return compositionCatalog{}, err
 	}
@@ -140,7 +172,8 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 		return compositionCatalog{}, err
 	}
 	autoInfra := selected[explicitInfraCount+len(spec.Tools):]
+	slices.SortFunc(autoInfra, func(a, b contracts.CompositionComponentRef) int { return strings.Compare(a.Code, b.Code) })
 	spec.Infra = append(append([]contracts.CompositionComponentRef(nil), spec.Infra...), autoInfra...)
 	spec.Tools = append([]contracts.CompositionComponentRef(nil), spec.Tools...)
-	return compositionCatalog{spec: spec, runtimePlans: runtimePlans, runtimeAdapters: runtimeAdapters, selected: selected, tools: toolByCode}, nil
+	return compositionCatalog{requirements: requirements, spec: spec, runtimePlans: runtimePlans, runtimeAdapters: runtimeAdapters, selected: selected, tools: toolByCode}, nil
 }

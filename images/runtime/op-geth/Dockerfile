@@ -3,6 +3,7 @@
 ARG GO_BUILDER_IMAGE=invalid.invalid/base/go-builder:required
 
 FROM ${GO_BUILDER_IMAGE} AS builder
+ARG TARGETARCH
 
 ARG OP_GETH_COMMIT=e8800cffe53d459cde8a07c8e8f1de9d86e79e07
 ARG OP_GETH_SOURCE_SHA256=82001bf36be8425dddb7c0c3f231b3dd8572e40576e4148d323f9146d7181191
@@ -29,10 +30,10 @@ RUN if [ -n "${GO_MODULE_PROXY}" ]; then go env -w GOPROXY="${GO_MODULE_PROXY}";
         golang.org/x/text@v0.41.0 \
         google.golang.org/grpc@v1.83.2 \
     && go mod tidy \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go run build/ci.go install -static ./cmd/geth
+    && CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go run build/ci.go install -static ./cmd/geth
 
 COPY entrypoint.go /src/entrypoint.go
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w" -o /out/chaimir-op-geth-entrypoint /src/entrypoint.go
+RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -buildvcs=false -ldflags="-s -w" -o /out/chaimir-op-geth-entrypoint /src/entrypoint.go
 
 FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
 

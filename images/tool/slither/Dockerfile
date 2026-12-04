@@ -1,5 +1,7 @@
 # 本文件定义 Slither 工具镜像,使用官方 Python 包和 Solidity 官方编译器构建命令工具。
 FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "tool/slither requires linux/amd64" >&2; exit 1; }
 
 ARG HTTP_PROXY
 ARG HTTPS_PROXY

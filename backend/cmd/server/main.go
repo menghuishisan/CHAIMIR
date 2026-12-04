@@ -180,7 +180,7 @@ func newInfrastructure(ctx context.Context, cfg *config.Config) (_ *infrastructu
 	if infra.storage, err = storage.New(ctx, cfg.ObjectStorage.ObjectStorageClientConfig); err != nil {
 		return nil, err
 	}
-	if err := infra.storage.EnsureBuckets(ctx, cfg.ObjectStorage.CourseCoverStageRetentionDays); err != nil {
+	if err := infra.storage.EnsureBuckets(ctx, cfg.ObjectStorage.TemporaryUploadRetentionDays); err != nil {
 		return nil, err
 	}
 	if infra.files, err = storage.NewServiceFromConfig(cfg.Auth, cfg.ObjectStorage, cfg.Upload); err != nil {
@@ -348,22 +348,24 @@ func assembleModules(router gin.IRouter, cfg *config.Config, infra *infrastructu
 	if err := storage.RegisterDownloadRoutes(router, infra.storage, infra.redis, infra.files, infra.auth); err != nil {
 		return nil, err
 	}
-	contentSvc, err := RegisterContentModule(ContentModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Upload: cfg.Upload, FileService: infra.files, Storage: infra.storage, Audit: auditWriter, Auth: infra.auth, Roles: identitySvc})
+	contentSvc, err := RegisterContentModule(ContentModuleDeps{InitArchiveMaxBytes: cfg.Sandbox.InitArchiveMaxBytes, Router: router, Database: infra.database, IDs: infra.ids, Upload: cfg.Upload, FileService: infra.files, Storage: infra.storage, Audit: auditWriter, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
 		return nil, err
 	}
 	sandboxSvc, err := RegisterSandboxModule(addTasks, SandboxModuleDeps{
-		Router:   router,
-		Database: infra.database,
-		IDs:      infra.ids,
-		Config:   cfg.Sandbox,
-		Storage:  infra.storage,
-		K8s:      infra.k8s,
-		Audit:    auditWriter,
-		EventBus: infra.bus,
-		WSHub:    infra.wsHub,
-		Auth:     infra.auth,
-		Roles:    identitySvc,
+		Router:       router,
+		Database:     infra.database,
+		IDs:          infra.ids,
+		Config:       cfg.Sandbox,
+		Files:        infra.files,
+		ScanRequired: cfg.Upload.VirusScanRequired,
+		Storage:      infra.storage,
+		K8s:          infra.k8s,
+		Audit:        auditWriter,
+		EventBus:     infra.bus,
+		WSHub:        infra.wsHub,
+		Auth:         infra.auth,
+		Roles:        identitySvc,
 	})
 	if err != nil {
 		return nil, err
@@ -389,7 +391,7 @@ func assembleModules(router gin.IRouter, cfg *config.Config, infra *infrastructu
 	if err != nil {
 		return nil, err
 	}
-	contestSvc, err := RegisterContestModule(addTasks, ContestModuleDeps{CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Contest, AuthConfig: cfg.Auth, FileService: infra.files, Storage: infra.storage, Content: contentSvc, ContentImport: contentSvc, Sandbox: sandboxSvc, Judge: judgeSvc, Fingerprint: judgeSvc, Audit: auditWriter, EventBus: infra.bus, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc})
+	contestSvc, err := RegisterContestModule(addTasks, ContestModuleDeps{InitArchiveMaxBytes: cfg.Sandbox.InitArchiveMaxBytes, CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Contest, AuthConfig: cfg.Auth, FileService: infra.files, Storage: infra.storage, Content: contentSvc, ContentImport: contentSvc, Sandbox: sandboxSvc, Judge: judgeSvc, Fingerprint: judgeSvc, Audit: auditWriter, EventBus: infra.bus, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
 		return nil, err
 	}

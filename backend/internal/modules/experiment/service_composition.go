@@ -22,7 +22,7 @@ func (s *Service) compileEnvironmentComponents(ctx context.Context, tenantID int
 		snapshot, err := s.sandbox.CompileSandboxComposition(ctx, tenantID, contracts.SandboxCompositionSpec{
 			ID:                       env.ID,
 			Runtimes:                 env.Runtimes,
-			WorkspaceRuntimeInstance: env.WorkspaceRuntimeInstance,
+
 			Infra:                    env.Infra,
 			Tools:                    env.Tools,
 			Links:                    env.Links,

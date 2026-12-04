@@ -18,8 +18,6 @@ description: 后端模块化单体 API 与控制面服务镜像。
 source:
   type: platform-built
 upstream:
-  builder: base/go-builder
-  runtime: base/runtime-min
   reuse_policy: multi-stage-build
 data_driven: false
 capabilities:
@@ -52,6 +50,9 @@ resources:
   memory_limit: 2Gi
   ephemeral_storage_limit: 1Gi
 build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
+    RUNTIME_IMAGE: base/runtime-min
   context: ../../..
   dockerfile: images/service/backend/Dockerfile
 selftest:

@@ -138,6 +138,8 @@ resources:
   memory_limit: 1Gi
   ephemeral_storage_limit: 2Gi
 build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
   context: images/infra/bridge-relayer
   dockerfile: Dockerfile
 selftest:

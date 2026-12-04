@@ -1,25 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# < 1 || $# > 2 )) || [[ $# == 2 && "$2" != --seed-acceptance ]]; then
-  echo "usage: release.sh OVERLAY [--seed-acceptance]" >&2
-  exit 2
-fi
-overlay="$1"
-seed="${2:-}"
+overlay="${1:?usage: release.sh OVERLAY [--school-profile FILE | --seed-acceptance]}"
 overlay_name="$(cd -- "$overlay" && basename "$(pwd -P)")"
-if [[ -n "$seed" && "$overlay_name" != acceptance ]]; then
-  echo "seed-acceptance requires the acceptance overlay" >&2
-  exit 2
+scripts_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+seed=''
+if [[ $overlay_name == prod-school ]]; then
+  [[ $# == 3 && $2 == --school-profile && -f $3 ]] || { echo 'prod-school requires --school-profile FILE' >&2; exit 2; }
+  [[ $(cd -- "$overlay" && pwd -P) == "$(cd -- "$scripts_dir/../overlays/prod-school" && pwd -P)" ]] || exit 2
+  render=(bash "$scripts_dir/render-school.sh" "$3")
+elif [[ $# == 1 ]]; then
+  render=(kubectl kustomize "$overlay")
+elif [[ $# == 2 && $2 == --seed-acceptance && $overlay_name == acceptance ]]; then
+  seed=$2
+  render=(kubectl kustomize "$overlay")
+else
+  echo 'invalid release arguments for overlay' >&2; exit 2
 fi
-scripts_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 context="$(kubectl config current-context)"
 [[ -n "$context" ]] || { echo '无法确定发布 context' >&2; exit 1; }
 kube() { kubectl --context "$context" "$@"; }
 
 # Decode with the cluster's discovery but without writes. Unknown kinds have
 # no default phase; classify the entire release before mutating the cluster.
-release="$(kubectl kustomize "$overlay" |
+release="$("${render[@]}" |
   kube create --dry-run=client --validate=false -f - -o json |
   jq -ces '
     def phase:
@@ -76,6 +80,7 @@ run_job() {
       (if $command == "seed-acceptance" then "chaimir-seed-acceptance" else .metadata.name end) as $name
       | .metadata |= (del(.name) | .generateName = ($name + "-") | .labels["app.kubernetes.io/name"] = $name)
       | .spec.template.metadata.labels["app.kubernetes.io/name"] = $name
+      | if $command == "seed-acceptance" then .spec.backoffLimit = 12 | .spec.activeDeadlineSeconds = 1800 else . end
       | .spec.template.spec.containers[0].args = [$command]
     ' <<< "$template" | kube --request-timeout=30s create -n "$namespace" -f - -o json)"
   identity="$(jq -er --arg ns "$namespace" '
@@ -128,8 +133,8 @@ if has_resources '.data'; then
 fi
 run_job migrate-and-seed
 bash "$scripts_dir/wait-tls-secret.sh" "$context" "$tls_binding"
+manifest '.app' | kube --request-timeout=60s apply -f -
+manifest '.app | map(select(.kind == "Deployment"))' | kube rollout status --timeout=600s -f -
 if [[ -n "$seed" ]]; then
   run_job seed-acceptance
 fi
-manifest '.app' | kube --request-timeout=60s apply -f -
-manifest '.app | map(select(.kind == "Deployment"))' | kube rollout status --timeout=600s -f -

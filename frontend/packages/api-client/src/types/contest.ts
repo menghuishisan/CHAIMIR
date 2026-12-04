@@ -38,8 +38,6 @@ export type ContestSandboxResponse = {
   sandbox_id: SnowflakeID
   source_ref: string
   owner_account_id: SnowflakeID
-  runtime_code: string
-  runtime_image_version: string
   runtime_instances: string[]
   phase: SandboxPhase
   status: SandboxStatus

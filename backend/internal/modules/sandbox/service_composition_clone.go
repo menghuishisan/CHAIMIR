@@ -57,6 +57,7 @@ func (s *Service) PrepareCompositionClone(ctx context.Context, sourceTenantID in
 		return plan, err
 	}
 	plan.Discard = copies.Discard
+	materials := make(map[storage.ObjectRef]string)
 	copyRef := func(ref storage.ObjectRef) (string, error) {
 		if ref.Bucket != s.objectStorage.BucketCode() && ref.Bucket != s.objectStorage.BucketAttach() {
 			return "", apperr.ErrSandboxInitObjectRefInvalid
@@ -66,6 +67,16 @@ func (s *Service) PrepareCompositionClone(ctx context.Context, sourceTenantID in
 		}
 		if err := validateInitObjectRef(sourceTenantID, ref, s.objectStorage.BucketCode(), s.objectStorage.BucketAttach()); err != nil {
 			return "", err
+		}
+		if storage.PublicMaterialDigest(ref, sourceTenantID, s.objectStorage.BucketAttach()) != "" {
+			if dest, ok := materials[ref]; ok {
+				return dest, nil
+			}
+			dest, err := storage.CopyPublicMaterial(ctx, s.objectStorage, ref, sourceTenantID, id.TenantID, s.objectStorage.BucketAttach(), s.cfg.InitArchiveMaxBytes)
+			if err == nil {
+				materials[ref] = dest
+			}
+			return dest, err
 		}
 		return copies.Copy(ctx, ref)
 	}

@@ -66,7 +66,7 @@ func compositionFromProblem(problem ContestProblem, profile contracts.SandboxAcc
 // 声明的访问配置必须与竞赛场景一致,并统一写成该场景的访问配置。
 func normalizeContestComposition(spec contracts.SandboxCompositionSpec, profile contracts.SandboxAccessProfile) (contracts.SandboxCompositionSpec, error) {
 	spec.ID = strings.TrimSpace(spec.ID)
-	if spec.ID == "" || len(spec.Runtimes) == 0 || strings.TrimSpace(spec.WorkspaceRuntimeInstance) == "" {
+	if spec.ID == "" {
 		return contracts.SandboxCompositionSpec{}, fmt.Errorf("题目组合缺少 runtime 实例或作用域")
 	}
 	for _, runtime := range spec.Runtimes {

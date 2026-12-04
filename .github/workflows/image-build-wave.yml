@@ -35,7 +35,7 @@ jobs:
         if: matrix.required_candidates != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: build-digest-*
+          pattern: build-digest-producers_*
           path: ${{ runner.temp }}/image-input-digests
           merge-multiple: true
       - name: 构建、扫描、签名和推送

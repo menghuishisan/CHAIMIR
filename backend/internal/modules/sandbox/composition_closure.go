@@ -1,8 +1,10 @@
 package sandbox
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -14,7 +16,12 @@ import (
 func BuildImageClosure(snapshot contracts.SandboxCompositionSnapshot) ([]contracts.ImageClosureItem, error) {
 	closure := make([]contracts.ImageClosureItem, 0, len(snapshot.Runtimes)+len(snapshot.Components))
 	seen := map[string]struct{}{}
+	var invalidHold string
 	add := func(category, code string, component workload.ComponentSpec, imageURL, version string) {
+		if component.PrepullHold && category != "workspace" {
+			invalidHold = category + "/" + code
+			return
+		}
 		url := strings.TrimSpace(imageURL)
 		if url == "" {
 			url = strings.TrimSpace(component.ImageURL)
@@ -41,7 +48,17 @@ func BuildImageClosure(snapshot contracts.SandboxCompositionSnapshot) ([]contrac
 		}
 		closure = append(closure, item)
 	}
-	for _, runtime := range snapshot.Runtimes {
+	workspace, err := workspaceFromSnapshot(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	for _, component := range append(append([]workload.ComponentSpec(nil), workspace.Workload.Containers...), workspace.Archive) {
+		add("workspace", component.Name, component, "", "")
+	}
+	// 去重保留首个来源。快照摘要允许重排实例和组件，来源也必须保持稳定。
+	runtimes := slices.Clone(snapshot.Runtimes)
+	slices.SortFunc(runtimes, func(a, b contracts.CompiledRuntimeSnapshot) int { return cmp.Compare(a.InstanceCode, b.InstanceCode) })
+	for _, runtime := range runtimes {
 		var adapter AdapterSpec
 		if err := jsonx.DecodeStrictKnownFields(runtime.AdapterSpec, &adapter); err != nil {
 			return nil, fmt.Errorf("运行时 %s 适配器快照无效: %w", runtime.InstanceCode, err)
@@ -60,15 +77,27 @@ func BuildImageClosure(snapshot contracts.SandboxCompositionSnapshot) ([]contrac
 			}
 		}
 	}
-	for _, component := range snapshot.Components {
+	components := slices.Clone(snapshot.Components)
+	slices.SortFunc(components, func(a, b contracts.CompiledComponentSnapshot) int {
+		return cmp.Or(cmp.Compare(a.Category, b.Category), cmp.Compare(a.Code, b.Code))
+	})
+	for _, component := range components {
 		var resource ToolResourceSpec
 		if err := jsonx.DecodeStrictKnownFields(component.ResourceSpec, &resource); err != nil {
 			return nil, fmt.Errorf("组件 %s 工作负载快照无效: %w", component.Code, err)
+		}
+		if component.Category != "tool" && component.Category != "infra" {
+			return nil, fmt.Errorf("组件 %s 类别无效", component.Code)
 		}
 		for _, item := range resource.Components {
 			add(component.Category, component.Code, item, "", "")
 		}
 	}
+	if invalidHold != "" {
+		return nil, fmt.Errorf("组件 %s 无权提供工作区常驻容器", invalidHold)
+	}
+	snapshot.PrivateSidecars = slices.Clone(snapshot.PrivateSidecars)
+	slices.SortFunc(snapshot.PrivateSidecars, func(a, b contracts.SandboxPrivateSidecarSpec) int { return cmp.Compare(a.Name, b.Name) })
 	snapshot.ImageClosure = closure
 	if err := contracts.AppendPrivateSidecarImageClosure(&snapshot); err != nil {
 		return nil, err

@@ -98,11 +98,20 @@ VALUES ($1, $2, $3, $4, 1, $5, now())
 RETURNING id, runtime_id, image_url, version, status, genesis_baked, created_at;
 
 -- name: GetRuntimeImageByIDForUpdate :one
--- 开始预拉取前先锁定证明行;运行时或工具变更事务必须等本次闭包快照落为 running 后再执行失效。
+-- 镜像停用在同一事务内锁定准入记录并撤销引用它的组合证明。
 SELECT id, runtime_id, image_url, version, status, genesis_baked, created_at
 FROM runtime_image
 WHERE id = $1 AND runtime_id = $2
 FOR UPDATE;
+
+-- name: LockCompositionRuntimes :many
+SELECT id FROM runtime WHERE id = ANY(sqlc.arg(runtime_ids)::bigint[]) ORDER BY id FOR SHARE;
+
+-- name: LockCompositionImages :many
+SELECT id FROM runtime_image WHERE id = ANY(sqlc.arg(image_ids)::bigint[]) ORDER BY id FOR SHARE;
+
+-- name: LockCompositionTools :many
+SELECT id FROM tool WHERE id = ANY(sqlc.arg(tool_ids)::bigint[]) ORDER BY id FOR SHARE;
 
 -- name: GetCompositionSnapshot :one
 SELECT composition_digest, snapshot, status, created_at, updated_at
@@ -124,52 +133,66 @@ WHERE id = $1 AND runtime_id = $2
 RETURNING id, runtime_id, image_url, version, status, genesis_baked, created_at;
 
 -- name: GetCompositionPrepullForUpdate :one
-SELECT id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
+SELECT id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
        desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
 FROM sandbox_composition_prepull
-WHERE runtime_image_id = $1 AND composition_digest = $2
+WHERE target_key = $1 AND composition_digest = $2
 FOR UPDATE;
 
--- name: GetCompositionPrepullForShare :one
-SELECT id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
-       desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
-FROM sandbox_composition_prepull
-WHERE runtime_image_id = $1 AND composition_digest = $2
-FOR SHARE;
+-- name: CompositionPrepullReady :one
+-- 在子查询锁定证明后聚合，防止创建事务内证明被并发撤销。
+WITH locked_proofs AS MATERIALIZED (
+    SELECT status
+    FROM sandbox_composition_prepull
+    WHERE composition_digest = $1 AND target_key = $2
+    ORDER BY id
+    FOR SHARE
+)
+SELECT coalesce(bool_and(status = 2), false)::boolean AS ready
+FROM locked_proofs;
 
 -- name: StartCompositionPrepull :one
 INSERT INTO sandbox_composition_prepull (
-    id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
+    id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
     desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
 )
 VALUES ($1, $2, $3, 4, $4, '', $5, 0, 0, $6, now(), NULL, now(), now())
-ON CONFLICT (runtime_image_id, composition_digest) DO UPDATE
+ON CONFLICT (target_key, composition_digest) DO UPDATE
 SET status = 4, attempt_id = EXCLUDED.attempt_id, daemonset_name = '', image_closure = EXCLUDED.image_closure,
     desired_nodes = 0, ready_nodes = 0, detail = EXCLUDED.detail, started_at = now(), completed_at = NULL, updated_at = now()
-RETURNING id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
+WHERE sandbox_composition_prepull.status <> 4 OR sandbox_composition_prepull.started_at <= sqlc.arg(stale_before)::timestamptz
+RETURNING id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
           desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at;
 
 -- name: UpdateCompositionPrepull :one
 UPDATE sandbox_composition_prepull
 SET status = sqlc.arg(status)::smallint, daemonset_name = sqlc.arg(daemonset_name)::text, desired_nodes = sqlc.arg(desired_nodes)::int, ready_nodes = sqlc.arg(ready_nodes)::int, detail = sqlc.arg(detail),
     completed_at = CASE WHEN sqlc.arg(status)::smallint = 2 OR sqlc.arg(status)::smallint = 3 THEN now() ELSE NULL END, updated_at = now()
-WHERE runtime_image_id = sqlc.arg(runtime_image_id)::bigint AND composition_digest = sqlc.arg(composition_digest)::text AND status = 4 AND attempt_id = sqlc.arg(attempt_id)::text
-RETURNING id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
+WHERE target_key = sqlc.arg(target_key)::text AND composition_digest = sqlc.arg(composition_digest)::text AND status = 4 AND attempt_id = sqlc.arg(attempt_id)::text
+RETURNING id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
           desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at;
 
 -- name: InvalidateCompositionPrepullByRuntime :exec
 UPDATE sandbox_composition_prepull p
-SET status = 1, detail = $2, completed_at = NULL, updated_at = now()
-FROM runtime_image i
-WHERE p.runtime_image_id = i.id AND p.status <> 1
-  AND (i.runtime_id = $1 OR EXISTS (
-    SELECT 1 FROM sandbox_composition c
-    WHERE c.composition_digest = p.composition_digest
-      AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('runtime_id', $1::bigint))
-  ));
+SET status = 1, detail = sqlc.arg(detail), completed_at = NULL, updated_at = now()
+FROM sandbox_composition c
+WHERE c.composition_digest = p.composition_digest AND p.status <> 1
+  AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('runtime_id', sqlc.arg(runtime_id)::bigint));
 
--- name: DeleteCompositionPrepullByRuntimeImage :exec
-DELETE FROM sandbox_composition_prepull WHERE runtime_image_id = $1;
+-- name: InvalidateCompositionPrepullByRuntimeImage :many
+UPDATE sandbox_composition_prepull p
+SET status = 1, completed_at = NULL, updated_at = now()
+FROM sandbox_composition c
+WHERE c.composition_digest = p.composition_digest
+  AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('image_id', $1::bigint))
+RETURNING p.*;
+
+-- name: InvalidateCompositionPrepullByComponent :exec
+UPDATE sandbox_composition_prepull p
+SET status = 1, detail = sqlc.arg(detail), completed_at = NULL, updated_at = now()
+FROM sandbox_composition c
+WHERE c.composition_digest = p.composition_digest AND p.status <> 1
+  AND c.snapshot->'components' @> jsonb_build_array(jsonb_build_object('code', sqlc.arg(component_code)::text));
 
 -- name: GetToolByCode :one
 SELECT id, code, name, category, kind, eco_tags, resource_spec, status, created_at, updated_at
@@ -185,7 +208,7 @@ ORDER BY created_at DESC, id DESC;
 -- 目录提供已自检且可用的运行时与可用镜像版本；完整组合的预拉取证明在启动前校验。
 -- 一次 JOIN 平铺取回后由 repo 按运行时分组,既避免按运行时逐个查镜像的 N+1,
 -- 也不用 jsonb_agg —— 那会让生成的行类型退化成 interface{},把解码负担推给业务层。
-SELECT r.code AS runtime_code, r.name AS runtime_name, r.eco, r.adapter_spec,
+SELECT r.code AS runtime_code, r.name AS runtime_name, r.eco, r.adapter_level, r.capability_impl, r.plugin_ref, r.adapter_spec,
        i.version AS image_version
 FROM runtime r
 JOIN runtime_image i
@@ -304,11 +327,14 @@ FROM sandbox
 WHERE tenant_id = $1 AND source_ref = $2 AND status <> 5
 ORDER BY created_at DESC, id DESC;
 
--- name: GetSavedSandboxBySourceRef :one
+-- name: GetSavedWorkspaceKey :one
 -- 回收保留持久化代码指针，重建中断后仍可从同一稳定来源恢复。
-SELECT *
+SELECT code_storage_key
 FROM sandbox
-WHERE tenant_id = $1 AND source_ref = $2 AND code_storage_key IS NOT NULL AND code_storage_key <> '' AND code_hash IS NOT NULL AND code_hash <> ''
+WHERE tenant_id = $1 AND source_ref = $2
+    AND (CASE WHEN @component_id::text = '' THEN scope_ref = source_ref
+              ELSE scope_ref <> source_ref AND composition_snapshot->'spec'->>'id' = @component_id::text END)
+    AND code_storage_key <> '' AND code_hash IS NOT NULL AND code_hash <> ''
 ORDER BY created_at DESC, id DESC LIMIT 1;
 
 -- name: ListSandboxesByScopeRef :many

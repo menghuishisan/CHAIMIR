@@ -46,6 +46,11 @@ jobs:
           go -C deploy/ci/image-inputs test ./...
           go -C deploy/ci/image-inputs vet ./...
           python3 deploy/tests/service-image-selection.py
+      - name: Verify image selftest publication gate without Docker
+        run: |
+          python3 -m venv "$RUNNER_TEMP/chaimir-selftest-regression"
+          "$RUNNER_TEMP/chaimir-selftest-regression/bin/python" -m pip install --disable-pip-version-check -r deploy/requirements-render.txt
+          "$RUNNER_TEMP/chaimir-selftest-regression/bin/python" deploy/ci/build-scan-sign-push/selftest_test.py
       - name: Run backend behavior regressions
         working-directory: backend
         run: go test ./... -race -count=1
@@ -123,6 +128,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/release-test"
           source "$RUNNER_TEMP/release-test/bin/activate"
           python -m pip install --disable-pip-version-check -r deploy/requirements-render.txt
+          python deploy/tests/school-distribution.py
           bash deploy/tests/release.sh
           python deploy/tests/secret-source.py
       - name: Validate bootstrap metadata and backup runtime budgets
@@ -133,7 +139,8 @@ jobs:
         run: |
           source "$RUNNER_TEMP/release-test/bin/activate"
           go -C backend build -o "$RUNNER_TEMP/migrate" ./cmd/migrate
-          python deploy/tests/database-bootstrap.py "$RUNNER_TEMP/migrate" --pg-bin "$(pg_config --bindir)"
+          go -C backend build -o "$RUNNER_TEMP/cron" ./cmd/cron
+          python deploy/tests/database-bootstrap.py "$RUNNER_TEMP/migrate" --cron "$RUNNER_TEMP/cron" --pg-bin "$(pg_config --bindir)"
 
   backend:
     needs: source-contracts

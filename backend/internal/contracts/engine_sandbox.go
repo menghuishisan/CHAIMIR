@@ -131,10 +131,11 @@ type SandboxPrivateSidecarSpec struct {
 
 // SandboxToolAccess 是沙箱内某个工具的可访问接入信息。
 type SandboxToolAccess struct {
-	ToolCode string `json:"tool_code"`
-	Kind     int16  `json:"kind"`
-	Endpoint string `json:"endpoint"`
-	Status   int16  `json:"status"`
+	AllowedArgv [][]string `json:"allowed_argv,omitempty"`
+	ToolCode    string     `json:"tool_code"`
+	Kind        int16      `json:"kind"`
+	Endpoint    string     `json:"endpoint"`
+	Status      int16      `json:"status"`
 }
 
 // SandboxCapabilities 是后端按实际运行时和已注册实现计算出的前端工作台能力。
@@ -159,24 +160,23 @@ type SandboxResourceUsage struct {
 // SandboxInfo 是跨模块传递给服务端调用方的沙箱摘要。
 // Namespace 仅允许调用方用于服务端内部资源归属校验和补偿排障,不得透传给前端工作台响应。
 type SandboxInfo struct {
-	SandboxID                int64                 `json:"sandbox_id"`
-	TenantID                 int64                 `json:"tenant_id"`
-	Namespace                string                `json:"namespace"`
-	SourceRef                string                `json:"source_ref"`
-	ScopeRef                 string                `json:"scope_ref"`
-	CompositionDigest        string                `json:"composition_digest"`
-	AccessProfile            SandboxAccessProfile  `json:"access_profile"`
-	OwnerAccountID           int64                 `json:"owner_account_id"`
-	RuntimeCode              string                `json:"runtime_code"`
-	RuntimeImageVersion      string                `json:"runtime_image_version"`
-	RuntimeInstances         []string              `json:"runtime_instances"`
-	WorkspaceRuntimeInstance string                `json:"workspace_runtime_instance"`
-	Phase                    int16                 `json:"phase"`
-	Status                   int16                 `json:"status"`
-	ToolAccess               []SandboxToolAccess   `json:"tool_access"`
-	Capabilities             SandboxCapabilities   `json:"capabilities"`
-	ResourceUsage            *SandboxResourceUsage `json:"resource_usage"`
-	WorkspaceRevision        int64                 `json:"workspace_revision"`
+	SandboxID         int64                `json:"sandbox_id"`
+	TenantID          int64                `json:"tenant_id"`
+	Namespace         string               `json:"namespace"`
+	SourceRef         string               `json:"source_ref"`
+	ScopeRef          string               `json:"scope_ref"`
+	CompositionDigest string               `json:"composition_digest"`
+	AccessProfile     SandboxAccessProfile `json:"access_profile"`
+	OwnerAccountID    int64                `json:"owner_account_id"`
+
+	RuntimeInstances []string `json:"runtime_instances"`
+
+	Phase             int16                 `json:"phase"`
+	Status            int16                 `json:"status"`
+	ToolAccess        []SandboxToolAccess   `json:"tool_access"`
+	Capabilities      SandboxCapabilities   `json:"capabilities"`
+	ResourceUsage     *SandboxResourceUsage `json:"resource_usage"`
+	WorkspaceRevision int64                 `json:"workspace_revision"`
 }
 
 // SandboxAccessPrincipal 是 M8 等业务网关经自身授权表核验后传给 M2 的受控访问主体。
@@ -432,7 +432,7 @@ type SandboxService interface {
 	ValidateSandboxTemplate(ctx context.Context, req SandboxCreateRequest) error
 	// CreateSandbox 提交后返回受理快照并异步启动。contest-battle 每次独立创建；其余 source_ref=scope_ref 请求复用已有沙箱。
 	CreateSandbox(ctx context.Context, req SandboxCreateRequest) (SandboxInfo, error)
-	// PrepareBoundSandbox performs non-transactional preflight without granting access or recording a sandbox.
+	// PrepareBoundSandbox 预检不写入资源；登记时在调用方事务按来源和冻结组件 ID 恢复已保存的公开工作区。
 	PrepareBoundSandbox(ctx context.Context, req SandboxCreateRequest) (PreparedSandboxCreation, error)
 	// GetSandbox 查询单个沙箱当前状态与工具接入信息。
 	GetSandbox(ctx context.Context, tenantID, sandboxID int64) (SandboxInfo, error)
@@ -457,8 +457,6 @@ type SandboxService interface {
 	UpdateSandboxAuthorizedAccounts(ctx context.Context, req SandboxAuthorizedAccountsRequest) error
 	// RevokeSandboxSharedAccount 仅撤销给定来源所有代次中该账号的共享授权。
 	RevokeSandboxSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) error
-	// GetSandboxWorkspaceArchive 查询已保存工作区的服务端对象引用,供实例重建时恢复。
-	GetSandboxWorkspaceArchive(ctx context.Context, tenantID, sandboxID int64) (string, error)
 	// FindSavedSandboxWorkspaceArchiveBySourceRef 查询稳定来源最近已保存的公开归档，包括已回收记录。
 	FindSavedSandboxWorkspaceArchiveBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (string, error)
 	// PauseSandbox 暂停单个沙箱,供实验实例进入已暂停状态时调用。

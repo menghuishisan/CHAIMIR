@@ -95,11 +95,9 @@ func (m *Manager) IssueAccess(tenantID, accountID, sessionID int64, isPlatform b
 		SessionID:  sessionID,
 		IsPlatform: isPlatform,
 		Type:       AccessToken,
-		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:    m.issuer,
-			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(now.Add(m.accessTTL)),
-		},
+		Issuer:     m.issuer,
+		IssuedAt:   jwt.NewNumericDate(now),
+		ExpiresAt:  jwt.NewNumericDate(now.Add(m.accessTTL)),
 	}
 	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(m.signingKey)
 	if err != nil {
@@ -175,11 +173,9 @@ func (m *Manager) issuePathTicket(id SessionIdentity, tokenType TokenType, label
 		IsPlatform: id.IsPlatform,
 		Type:       tokenType,
 		BoundPath:  boundPath,
-		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:    m.issuer,
-			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(expiresAt),
-		},
+		Issuer:     m.issuer,
+		IssuedAt:   jwt.NewNumericDate(now),
+		ExpiresAt:  jwt.NewNumericDate(expiresAt),
 	}
 	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(m.signingKey)
 	if err != nil {
@@ -241,7 +237,7 @@ func normalizePathTicketPath(raw string) (string, error) {
 	if strings.Contains(path, "?") || strings.Contains(path, "#") || strings.Contains(path, "//") {
 		return "", errors.New("票据路径包含无效片段")
 	}
-	for _, segment := range strings.Split(path, "/") {
+	for segment := range strings.SplitSeq(path, "/") {
 		if segment == "." || segment == ".." {
 			return "", errors.New("票据路径包含逃逸片段")
 		}

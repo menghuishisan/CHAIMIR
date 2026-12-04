@@ -91,7 +91,7 @@ func (c *comparison) firstChanged(context, recipe, manifest string) (string, err
 		}
 		switch name {
 		case manifestPath, recipePath, ignorePath, specific,
-			"images/lib/ImageMetadata.psm1", "deploy/ci/trivy.env", "deploy/ci/trivy.yaml":
+			"images/lib/ImageMetadata.psm1", "deploy/ci/trivy.env", "deploy/ci/trivy.yaml", "deploy/requirements-render.txt":
 			return name, nil
 		}
 		if within(name, "deploy/ci/image-inputs") || within(name, "deploy/ci/build-scan-sign-push") || within(name, "deploy/ci/setup-image-signing") {

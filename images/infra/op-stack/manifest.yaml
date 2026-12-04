@@ -191,6 +191,9 @@ resources:
   memory_limit: 256Mi
   ephemeral_storage_limit: 512Mi
 build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
+    RUNTIME_IMAGE: base/runtime-min
   context: images/infra/op-stack
   dockerfile: Dockerfile
 selftest:

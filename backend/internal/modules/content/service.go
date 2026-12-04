@@ -4,14 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/upload"
 	"chaimir/pkg/apperr"
@@ -24,6 +22,7 @@ const (
 )
 
 type objectStorage interface {
+	Get(context.Context, string, string) (io.ReadCloser, error)
 	Delete(ctx context.Context, bucket, key string) error
 	CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string) (int64, error)
 	Put(ctx context.Context, bucket, key string, r io.Reader, size int64, contentType string) error
@@ -44,6 +43,7 @@ type Service struct {
 	storage                   objectStorage
 	codeBucket                string
 	files                     fileService
+	initArchiveMaxBytes       int64
 	contentAttachmentMaxBytes int64
 	attachmentScanPolicy      upload.ScanPolicy
 }
@@ -56,6 +56,7 @@ type ServiceDeps struct {
 	Audit                     audit.Writer
 	Storage                   *storage.Storage
 	FileService               fileService
+	InitArchiveMaxBytes       int64
 	ContentAttachmentMaxBytes int64
 	AttachmentScanPolicy      upload.ScanPolicy
 }
@@ -80,37 +81,21 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.FileService == nil {
 		return nil, fmt.Errorf("content service 缺少统一文件服务")
 	}
+	if deps.InitArchiveMaxBytes <= 0 {
+		return nil, fmt.Errorf("content service 缺少环境材料大小配置")
+	}
 	if deps.ContentAttachmentMaxBytes <= 0 {
 		return nil, fmt.Errorf("content service 缺少附件大小配置")
 	}
-	return &Service{cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, audit: deps.Audit, storage: deps.Storage, codeBucket: deps.Storage.BucketCode(), files: deps.FileService, contentAttachmentMaxBytes: deps.ContentAttachmentMaxBytes, attachmentScanPolicy: deps.AttachmentScanPolicy}, nil
+	return &Service{initArchiveMaxBytes: deps.InitArchiveMaxBytes, cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, audit: deps.Audit, storage: deps.Storage, codeBucket: deps.Storage.BucketCode(), files: deps.FileService, contentAttachmentMaxBytes: deps.ContentAttachmentMaxBytes, attachmentScanPolicy: deps.AttachmentScanPolicy}, nil
 }
 
-func (s *Service) prepareContentBody(body map[string]any, tenantID int64) (map[string]any, error) {
-	cloned, err := jsonx.CloneObjectStrict(body)
+func (s *Service) prepareContentBody(ctx context.Context, body map[string]any, tenantID int64) (map[string]any, error) {
+	prepared, err := storage.SaveDraftBody(ctx, s.storage, body, tenantID, s.codeBucket, s.initArchiveMaxBytes)
 	if err != nil {
 		return nil, apperr.ErrContentBodyInvalid.WithCause(err)
 	}
-	_, err = storage.RewriteObjectRefs(cloned, func(ref storage.ObjectRef) (string, error) {
-		if err := s.validateBodyObjectRef(ref, tenantID); err != nil {
-			return "", err
-		}
-		return storage.ObjectRefString(ref.Bucket, ref.Key)
-	})
-	if err != nil {
-		return nil, apperr.ErrContentBodyInvalid.WithCause(err)
-	}
-	return cloned, nil
-}
-
-func (s *Service) validateBodyObjectRef(ref storage.ObjectRef, tenantID int64) error {
-	if ref.Bucket != s.storage.BucketAttach() && ref.Bucket != s.codeBucket {
-		return apperr.ErrContentBodyInvalid
-	}
-	if !strings.HasPrefix(ref.Key, ids.Format(tenantID)+"/") && !strings.HasPrefix(ref.Key, "0/") {
-		return apperr.ErrContentBodyInvalid
-	}
-	return nil
+	return prepared, nil
 }
 
 // mapContentReadError 将数据库未命中归一为内容不存在。

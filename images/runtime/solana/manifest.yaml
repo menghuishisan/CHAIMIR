@@ -40,6 +40,7 @@ capabilities:
   provides:
     - chain-runtime
     - solana-validator
+    - solana-pubsub
   requires: []
   conflicts: []
   cardinality: one
@@ -61,6 +62,11 @@ ports:
     protocol: TCP
     expose: proxy
     purpose: Solana JSON-RPC
+  - name: pubsub
+    container_port: 8900
+    protocol: TCP
+    expose: internal
+    purpose: Solana WebSocket 订阅
 security:
   run_as_non_root: true
   read_only_root_filesystem: true

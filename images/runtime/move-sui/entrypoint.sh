@@ -3,8 +3,14 @@
 set -eu
 : "${CHAIMIR_SUI_CONFIG_DIR:?CHAIMIR_SUI_CONFIG_DIR is required}"
 
-CONFIG_DIR="${CHAIMIR_SUI_CONFIG_DIR}"
-if [ ! -f "$CONFIG_DIR/network.yaml" ]; then
-  /usr/local/bin/sui genesis --working-dir "$CONFIG_DIR" --with-faucet -f
+export SUI_CONFIG_DIR="$CHAIMIR_SUI_CONFIG_DIR"
+if [ ! -f "$SUI_CONFIG_DIR/network.yaml" ]; then
+  for item in "$SUI_CONFIG_DIR"/* "$SUI_CONFIG_DIR"/.[!.]* "$SUI_CONFIG_DIR"/..?*; do
+    if [ -e "$item" ] || [ -L "$item" ]; then
+      echo "Sui state exists but network.yaml is missing" >&2
+      exit 1
+    fi
+  done
+  sui genesis --with-faucet
 fi
-exec /usr/local/bin/sui start --with-faucet --network.config "$CONFIG_DIR"
+exec sui start --with-faucet --network.config "$SUI_CONFIG_DIR"

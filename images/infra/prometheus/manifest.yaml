@@ -23,8 +23,6 @@ upstream:
   source_commit: 9f27dffc1f93ca23287972f632025879f2d1c658
   source_archive: https://github.com/prometheus/prometheus/archive/refs/tags/v3.12.0.tar.gz
   source_sha256: ca7a8dd2c57048bb952a493a2957811c6f380089c2b158c2def484b874c3b6d7
-  builder_arg: GO_BUILDER_IMAGE
-  assets_builder_arg: NODE_BUILDER_IMAGE
   runtime_image: cgr.dev/chainguard/wolfi-base
   runtime_version: "2026-08-26"
   runtime_digest: sha256:6677ae802613d558c16d8bbb2ef2ec89e2e33089bbf78c8f3090ac159bf02d4c
@@ -92,6 +90,9 @@ selftest:
     path: /-/ready
     port: 9090
 build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
+    NODE_BUILDER_IMAGE: base/node-builder
   context: images/infra/prometheus
   dockerfile: Dockerfile
 supply_chain:

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from pathlib import Path
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 def required_config(name: str) -> str:
@@ -24,20 +25,48 @@ try:
     INTERVAL = float(required_config("CHAIMIR_COLLECTOR_INTERVAL_SECONDS"))
 except ValueError as exc:
     raise RuntimeError("CHAIMIR_COLLECTOR_INTERVAL_SECONDS must be positive") from exc
-if INTERVAL <= 0:
+if not math.isfinite(INTERVAL) or INTERVAL <= 0:
     raise RuntimeError("CHAIMIR_COLLECTOR_INTERVAL_SECONDS must be positive")
 ALLOWED_PREFIXES = [prefix.strip() for prefix in required_config("CHAIMIR_COLLECTOR_ALLOWED_PREFIXES").split(",") if prefix.strip()]
 if not TARGETS or not ALLOWED_PREFIXES:
     raise RuntimeError("CHAIMIR_COLLECTOR_TARGETS and CHAIMIR_COLLECTOR_ALLOWED_PREFIXES must contain values")
 
 
+def endpoint(value: str) -> tuple[tuple[str, str, int], str]:
+    parsed = urlsplit(value)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None
+            or parsed.fragment or any(ch.isspace() or ord(ch) < 32 for ch in value)):
+        raise ValueError("invalid collector endpoint")
+    path = parsed.path or "/"
+    if "%" in path or "\\" in value or "//" in path or any(part in {".", ".."} for part in path.split("/")):
+        raise ValueError("collector endpoint requires an unambiguous path")
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    return (parsed.scheme, parsed.hostname, port), path
+
+
+def allowed_prefix(value: str) -> tuple[tuple[str, str, int], str]:
+    if "?" in value:
+        raise ValueError("collector prefixes must describe a path")
+    return endpoint(value)
+
+
+ALLOWED = [allowed_prefix(prefix) for prefix in ALLOWED_PREFIXES]
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+HTTP = build_opener(ProxyHandler({}), NoRedirect())
+
+
 def validate_target(target: str) -> None:
-    """校验采集目标只能落在 M2 注入的同环境 HTTP 白名单内。"""
-    parsed = urlparse(target)
-    if parsed.scheme not in {"http", "https"}:
-        raise ValueError("collector target scheme is not allowed")
-    if not ALLOWED_PREFIXES or not any(target.startswith(prefix) for prefix in ALLOWED_PREFIXES):
-        raise ValueError("collector target is outside allowed prefixes")
+    origin, path = endpoint(target)
+    for allowed_origin, prefix in ALLOWED:
+        if origin == allowed_origin and (path == prefix or path.startswith(prefix.rstrip("/") + "/")):
+            return
+    raise ValueError("collector target is outside allowed prefixes")
 
 
 def fetch(target: str) -> dict[str, object]:
@@ -45,7 +74,7 @@ def fetch(target: str) -> dict[str, object]:
     validate_target(target)
     request = Request(target, headers={"User-Agent": "chaimir-collector"})
     started = time.time()
-    with urlopen(request, timeout=3) as response:  # noqa: S310 - 目标由 M2 manifest 白名单控制。
+    with HTTP.open(request, timeout=3) as response:
         body = response.read(4096)
         return {
             "target": target,

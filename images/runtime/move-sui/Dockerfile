@@ -2,6 +2,8 @@
 FROM mysten/sui-tools:086c222823a48f5136eedf969e9d489dc265e714@sha256:d1e192fbe98813eeed37ac3ac994497e3b3efd173c814ea67ff81096097ec035 AS sui-tools
 
 FROM debian:13.5-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2 AS runtime-libs
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "runtime/move-sui requires linux/amd64" >&2; exit 1; }
 RUN apt-get -o Acquire::Retries=3 update \
     && apt-get -o Acquire::Retries=3 -y install --no-install-recommends ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
@@ -29,5 +31,5 @@ COPY --chown=1000:1000 entrypoint.sh /usr/local/bin/chaimir-sui-entrypoint
 
 USER 1000:1000
 WORKDIR /workspace
-EXPOSE 9000
+EXPOSE 9000 9123
 ENTRYPOINT ["/bin/sh", "/usr/local/bin/chaimir-sui-entrypoint"]

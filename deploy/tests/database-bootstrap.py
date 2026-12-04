@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import select
+import shutil
 import socket
 import ssl
 import struct
@@ -171,8 +172,16 @@ def verify_job_config(migrate, host_env, tls):
         "BOOTSTRAP_ADMIN_PASSWORD", "BOOTSTRAP_PLATFORM_ADMIN_USERNAME", "BOOTSTRAP_PLATFORM_ADMIN_PASSWORD",
     }
     for overlay in ("acceptance", "staging", "prod-saas", "prod-school"):
-        render = subprocess.check_output(["kubectl", "kustomize", ROOT / "deploy/overlays" / overlay],
-                                         env=host_env, encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            command = ["kubectl", "kustomize", ROOT / "deploy/overlays" / overlay]
+            if overlay == "prod-school":
+                profile = Path(directory) / "school.json"
+                profile.write_text(json.dumps({"tenantId": int(SCHOOL_ID), "appHost": "learn.school.example",
+                                               "toolHost": "tools.school.example"}), encoding="utf-8")
+                bash = shutil.which("bash", path=host_env["PATH"])
+                require(bash, "school overlay rendering requires Bash on PATH")
+                command = [bash, (ROOT / "deploy/scripts/render-school.sh").as_posix(), profile.as_posix()]
+            render = subprocess.check_output(command, env=host_env, encoding="utf-8")
         objects = [doc for doc in yaml.safe_load_all(render) if doc]
         job, = (doc for doc in objects if doc["kind"] == "Job" and doc["metadata"]["name"] == "chaimir-migrate")
         namespace = job["metadata"]["namespace"]
@@ -496,6 +505,88 @@ BEGIN
 END $$;
 ROLLBACK;
 """, application=True)
+
+
+def verify_saved_workspace_history(sql):
+    lookup = (sqlc_query("sandbox", "GetSavedWorkspaceKey").removesuffix(";")
+              .replace("$1", "lookup_tenant").replace("$2", "lookup_source")
+              .replace("@component_id", "lookup_component"))
+    first_id = 9223000000000004100
+    sql(f"""
+BEGIN;
+INSERT INTO sandbox (id, tenant_id, namespace, source_ref, scope_ref, composition_digest,
+                     composition_snapshot, access_profile, owner_account_id, phase, status,
+                     code_storage_key, code_hash, init_code_ref, expire_at, created_at)
+SELECT {first_id} + fixture.n, seeded.tenant_id, 'ci-saved-workspace-' || fixture.n,
+       fixture.source_ref, fixture.scope_ref, seeded.composition_digest,
+       jsonb_build_object('spec', jsonb_build_object('id', fixture.component_id)),
+       fixture.access, seeded.owner_account_id, 1, 5, fixture.archive_key, fixture.archive_hash,
+       fixture.init_ref, now() + interval '1 hour', now() + fixture.created_offset * interval '1 second'
+FROM sandbox seeded CROSS JOIN (VALUES
+    (0, 'ci-exp', 'ci-exp:a', 'entry', 'experiment', 'ci/archive-a', 'hash-a', NULL, 0),
+    (1, 'ci-exp', 'ci-exp:a', 'later', 'experiment', 'ci/archive-later', 'hash-later', NULL, 1),
+    (2, 'ci-exp', 'ci-exp:b', 'entry', 'experiment', '', NULL, 'ci/archive-a', 2),
+    (3, 'ci-exp', 'ci-exp:b', 'entry', 'experiment', 'ci/not-saved', NULL, 'ci/archive-a', 3),
+    (4, 'ci-exp', 'ci-exp', 'entry', 'contest-solve', 'ci/solve-saved', 'hash-solve', NULL, 4),
+    (5, 'ci-exp', 'ci-exp', 'entry', 'contest-solve', '', NULL, 'ci/solve-saved', 5),
+    (6, 'ci-other', 'ci-other:a', 'entry', 'experiment', 'ci/other-source', 'hash-other', NULL, 6),
+    (7, 'ci-exp', 'ci-exp:b', 'recent', 'experiment', 'ci/archive-newer', 'hash-newer', NULL, 8),
+    (8, 'ci-exp', 'ci-exp:a', 'recent', 'experiment', 'ci/archive-older', 'hash-older', NULL, 7),
+    (9, 'ci-exp', 'ci-exp:a', 'tied', 'experiment', 'ci/archive-lower-id', 'hash-low', NULL, 9),
+    (10, 'ci-exp', 'ci-exp:b', 'tied', 'experiment', 'ci/archive-higher-id', 'hash-high', NULL, 9)
+) AS fixture(n, source_ref, scope_ref, component_id, access, archive_key, archive_hash, init_ref, created_offset)
+WHERE seeded.namespace = 'chaimir-acceptance-sandbox-a';
+SET LOCAL ROLE chaimir_app;
+DO $$
+DECLARE
+    reader_tenant bigint;
+    lookup_tenant bigint;
+    lookup_source text;
+    lookup_component text;
+    expected text;
+    observed text;
+BEGIN
+    PERFORM set_config('app.tenant_id', '{SCHOOL_ID}', true);
+    SELECT i.tenant_id, i.source_ref, bound.ref->>'component_id', b.code_storage_key
+      INTO STRICT lookup_tenant, lookup_source, lookup_component, expected
+      FROM experiment_instance i
+      JOIN experiment e ON (e.tenant_id, e.id) = (i.tenant_id, i.experiment_id)
+     CROSS JOIN LATERAL jsonb_array_elements(i.sandbox_refs) bound(ref)
+      JOIN sandbox b ON b.tenant_id = i.tenant_id AND b.id::text = bound.ref->>'sandbox_id'
+        AND (b.source_ref, b.scope_ref) = (i.source_ref, i.scope_ref)
+     CROSS JOIN LATERAL jsonb_array_elements(e.components->'envs') env(spec)
+     WHERE b.namespace = 'chaimir-acceptance-sandbox-a'
+       AND env.spec->>'id' = bound.ref->>'component_id'
+       AND env.spec->'composition_snapshot' = b.composition_snapshot;
+    observed := ({lookup});
+    IF expected IS NULL OR expected = '' OR observed IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'seeded experiment archive for tenant %, source %, component %: expected %, got %',
+            lookup_tenant, lookup_source, lookup_component, expected, observed;
+    END IF;
+
+    FOR reader_tenant, lookup_tenant, lookup_source, lookup_component, expected IN
+        SELECT * FROM (VALUES
+            ({SCHOOL_ID}, {SCHOOL_ID}, 'ci-exp', 'entry', 'ci/archive-a'),
+            ({SCHOOL_ID}, {SCHOOL_ID}, 'ci-exp', 'later', 'ci/archive-later'),
+            ({SCHOOL_ID}, {SCHOOL_ID}, 'ci-exp', 'recent', 'ci/archive-newer'),
+            ({SCHOOL_ID}, {SCHOOL_ID}, 'ci-exp', 'tied', 'ci/archive-higher-id'),
+            ({SCHOOL_ID}, {SCHOOL_ID}, 'ci-exp', 'missing', NULL),
+            ({SCHOOL_ID}, {SCHOOL_ID}, 'ci-exp', '', 'ci/solve-saved'),
+            ({SCHOOL_ID}, {SCHOOL_ID}, 'ci-other', 'entry', 'ci/other-source'),
+            ({SCHOOL_ID}, 1, 'ci-exp', 'entry', NULL),
+            (1, {SCHOOL_ID}, 'ci-exp', 'entry', NULL)
+        ) AS cases(reader, tenant_id, source_ref, component_id, archive_key)
+    LOOP
+        PERFORM set_config('app.tenant_id', reader_tenant::text, true);
+        observed := ({lookup});
+        IF observed IS DISTINCT FROM expected THEN
+            RAISE EXCEPTION 'saved archive for tenant %, source %, component %: expected %, got %',
+                lookup_tenant, lookup_source, lookup_component, expected, observed;
+        END IF;
+    END LOOP;
+END $$;
+ROLLBACK;
+""")
 
 
 def verify_sandbox_idle_lock_skip(sql, connection, maintenance_role):
@@ -1139,9 +1230,9 @@ ROLLBACK;
                 "has_table_privilege('audit_log', 'DELETE,TRUNCATE,TRIGGER')").splitlines()[-1] == "f|f",
             f"{mode}: M4 maintenance must not read or modify existing audit records")
     preview = sql("BEGIN; " + sim_role + """
-INSERT INTO sim_package (id, code, version, name, category, compute, bundle_key, bundle_hash,
+INSERT INTO sim_package (id, code, version, name, category, bundle_key, bundle_hash,
                          entry, backend_adapter, author_type, author_id, status)
-VALUES (1, 'teacher_1__ci', '1.0.0', 'CI fixture', 'other', 2, 'fixture', 'fixture', 'index.js', 'fixture', 2, 1, 2);
+VALUES (1, 'teacher_1__ci', '1.0.0', 'CI fixture', 'other', 'fixture', 'fixture', 'index.js', 'fixture', 2, 1, 2);
 INSERT INTO sim_package_review (id, package_id, submitter_id, result) VALUES (1, 1, 1, 1);
 WITH candidate AS (
     SELECT r.id FROM sim_package_review r JOIN sim_package p ON p.id = r.package_id
@@ -1352,6 +1443,21 @@ ROLLBACK;
                     "ON a.id = s.account_id AND a.tenant_id = s.tenant_id "
                     "JOIN tenant t ON t.id = a.tenant_id WHERE s.device_info = 'acceptance-seed-revoked'")
                 .splitlines()[-1] == SCHOOL_ID, "identity role must locate the seeded tenant credential")
+        frozen = sql(f"""SET app.tenant_id = '{SCHOOL_ID}';
+SELECT count(*) FROM solve_submission sub
+  JOIN contest_problem p ON (p.tenant_id, p.contest_id, p.id) = (sub.tenant_id, sub.contest_id, sub.problem_id)
+  JOIN sandbox b ON b.tenant_id = sub.tenant_id AND b.id::text = sub.sandbox_ref
+  JOIN judge_task t ON t.tenant_id = sub.tenant_id AND t.id::text = sub.judge_task_ref
+  JOIN judger j ON j.id = t.judger_id
+ WHERE b.composition_digest = p.composition_digest AND b.composition_snapshot = p.composition_snapshot
+   AND p.composition_digest = p.composition_snapshot->>'composition_digest'
+   AND t.input_snapshot->>'exec_target' <> ''
+   AND t.input_snapshot->>'exec_target' = j.resource_spec->>'exec_target'
+   AND t.input_snapshot->'execution_sidecars' = j.resource_spec->'execution_sidecars'
+   AND jsonb_array_length(t.input_snapshot->'execution_sidecars') > 0
+   AND t.input_snapshot->'composition_snapshot' = j.resource_spec->'composition_snapshot'
+""", application=True)
+        require(frozen.splitlines()[-1] == "1", "seeded submission must preserve its problem snapshot and catalog execution target")
         inserted = sql("BEGIN; " + identity_role + f"""
 INSERT INTO activation_code (id, tenant_id, account_id, code_hash, status, expire_at)
 SELECT 1, tenant_id, account_id, 'ci-platform-activation', 1, now() + interval '1 hour'
@@ -1535,7 +1641,7 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
     AND jsonb_typeof(f.ref->'session_id') = 'string' AND s.owner_account_id = i.owner_account_id
     AND (s.source_ref, s.scope_ref) = (i.source_ref, i.scope_ref)
   JOIN sim_package p ON p.id = s.package_id AND p.code = f.ref->>'package_code'
-    AND p.version = f.ref->>'version' AND p.author_type = 1 AND p.compute = s.compute
+    AND p.version = f.ref->>'version' AND p.author_type = 1 AND s.compute = 1
   JOIN sim_action_log a ON (a.tenant_id, a.session_id) = (s.tenant_id, s.id) AND a.event_type = 'advance'
   JOIN sim_share sh ON (sh.tenant_id, sh.session_id) = (s.tenant_id, s.id)
     AND sh.created_by = s.owner_account_id AND sh.code = '{share_code}' AND sh.expire_at > now()
@@ -1572,9 +1678,32 @@ SELECT json_build_array(i.id::text, i.source_ref, i.scope_ref, b.id::text, s.id:
         require("checks-effects-interactions" in body and body.startswith("# "), "report content at stored reference")
         return ids, ref, body
 
+    # This database-only fixture models the platform selftest result for the restored image.
+    # The first seed attempt must still observe revocation of the old result.
+    migrate("seed-acceptance", error="运行时 evm-foundry 尚未通过平台自检")
+    require(sql("UPDATE runtime SET status = 1, selftest_status = 2 "
+                "WHERE code = 'evm-foundry' AND status = 2 AND selftest_status = 1 RETURNING code").splitlines()[0]
+            == "evm-foundry", "the restored fixture runtime must be awaiting its new selftest")
+    migrate("migrate-and-seed")
+    migrate("seed-acceptance", error="冻结验收判题执行规格 testcase-evm")
+    require(sql("SELECT count(*) FROM account WHERE tenant_id = " + SCHOOL_ID + " AND name <> 'bootstrap'") == "0",
+            "pending catalog must not create acceptance accounts")
+    # Model M3 completion only in this disposable database, after compilation.
+    require(sql("UPDATE judger SET status=1, selftest_status=2 WHERE code IN ('testcase-evm','onchain-assert') "
+                "AND resource_spec->'composition_snapshot'->>'composition_digest' <> ''").endswith("UPDATE 2"),
+            "both judgers must have a compiled execution snapshot")
+    sql("UPDATE judger SET name='previous name' WHERE code='onchain-assert'; "
+        "UPDATE judger SET executor_ref='previous-executor' WHERE code='testcase-evm'")
+    migrate("migrate-and-seed")
+    require(sql("SELECT code, status, selftest_status FROM judger WHERE code IN ('onchain-assert','testcase-evm') "
+                "ORDER BY code").splitlines() == ["onchain-assert|1|2", "testcase-evm|2|1"],
+            "sync must revoke changed execution identity and preserve cosmetic changes")
+    migrate("seed-acceptance", error="冻结验收判题执行规格 testcase-evm")
+    sql("UPDATE judger SET status=1, selftest_status=2 WHERE code='testcase-evm'")
     migrate("seed-acceptance")
     verify_session_schema(sql)
     verify_sandbox_creation_identity(sql)
+    verify_saved_workspace_history(sql)
     verify_sandbox_start_recovery(sql, sandbox_role)
     verify_sandbox_idle_lock_skip(sql, sql_connection(), sandbox_role)
     seeded = verify_seed()
@@ -1604,11 +1733,80 @@ SELECT id, weight, updated_at FROM grade_weight;
     require(sql(snapshot) == before, f"{mode}: acceptance seed changed bootstrap state")
     verify_contest_submission_reads(sql)
     print(f"{mode}: empty database, bootstrap rerun, acceptance relationships and report passed", flush=True)
+    if args.cron:
+        verify_material_gc(args.cron, sql, sql_connection, cfg, host_env)
+
+
+def verify_material_gc(cron, sql, sql_connection, cfg, host_env):
+    from hashlib import sha256
+
+    bucket = cfg["OBJECT_STORAGE_BUCKET_ATTACHMENT"]
+    prefix = SCHOOL_ID + "/sandbox/public-material/"
+    shared = prefix + sha256(b"shared").hexdigest() + "/archive.tar"
+    orphan = prefix + sha256(b"orphan").hexdigest() + "/archive.zip"
+    staged = orphan.replace("/public-material/", "/public-material-upload/")
+    other = orphan.replace(SCHOOL_ID + "/", "77/", 1)
+    def object_request(key, *options):
+        return run("curl", "-qsS", "--max-time", "10", "--aws-sigv4", f"aws:amz:{cfg['OBJECT_STORAGE_REGION']}:s3",
+                   "--user", f"{cfg['OBJECT_STORAGE_ACCESS_KEY']}:{cfg['OBJECT_STORAGE_SECRET_KEY']}", *options,
+                   cfg['OBJECT_STORAGE_ENDPOINT'] + "/" + bucket + "/" + key, env=host_env)
+
+    def collect(*flags, error=None):
+        run(cron, "-task", "material-gc", "-tenant-id", SCHOOL_ID, *flags, env={**host_env, **cfg}, error=error)
+
+    for key, body in ((shared, "shared"), (orphan, "orphan"), (staged, "orphan"), (other, "orphan")):
+        object_request(key, "-f", "-X", "PUT", "--data-binary", body)
+    uri = f"s3://{bucket}/{shared}"
+    freeze = ("INSERT INTO sandbox_composition(composition_digest,snapshot) VALUES ('fixture-gc', "
+              f"jsonb_build_object('spec',jsonb_build_array('{uri}'::text)))")
+    sql(f"BEGIN; {freeze}; ROLLBACK")
+    sql(f"INSERT INTO content_item(id,tenant_id,code,version,type,title,difficulty,author_id,author_type,visibility,status,version_hash,body) "
+        f"SELECT 12001,tenant_id,'gc-draft','1',type,title,difficulty,author_id,author_type,visibility,1,version_hash, "
+        f"jsonb_build_object('asset','{uri}'::text) FROM content_item WHERE tenant_id={SCHOOL_ID} LIMIT 1")
+    require(sql("SELECT count(*) FROM content_item WHERE id=12001") == '1', 'fixture draft required')
+    collect()
+    collect('-apply', error='CONNECTION LIMIT 0')
+    require(object_request(orphan, '-f') == 'orphan', 'preview or refused apply deleted a candidate')
+    dbname = cfg['PG_DATABASE']
+    sql(f'ALTER DATABASE {dbname} CONNECTION LIMIT 0', database='postgres')
+    try:
+        command, env = sql_connection()
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, env=env) as peer:
+            try:
+                peer.stdin.write('BEGIN; SELECT 1;\n')
+                peer.stdin.flush()
+                require(peer.stdout.readline().strip() == 'BEGIN', 'peer transaction failed')
+                require(peer.stdout.readline().strip() == '1', 'concurrent connection failed')
+                collect('-apply', error='其他连接')
+            finally:
+                peer.communicate(timeout=10)
+        collect('-apply')
+        require(object_request(orphan, '-o', os.devnull, '-w', '%{http_code}') == '404', 'unregistered object retained')
+        require(object_request(shared, '-f') == 'shared', 'shared owner lost its object')
+        sql(freeze)
+        sql("UPDATE content_item SET deleted_at=now() WHERE id=12001")
+        collect('-apply')
+        require(object_request(shared, '-f') == 'shared', 'frozen snapshot lost material after draft deletion')
+        sql("DELETE FROM sandbox_composition WHERE composition_digest='fixture-gc'")
+        collect('-apply')
+        collect('-apply')
+        require(object_request(shared, '-o', os.devnull, '-w', '%{http_code}') == '404', 'last owner removal did not release object')
+        require(all(object_request(key, '-f') == 'orphan' for key in (staged, other)), 'stage or other school changed')
+        object_request(shared, '-f', '-X', 'PUT', '--data-binary', 'shared')
+        sql(freeze)
+        collect('-apply')
+        require(object_request(shared, '-f') == 'shared', 'same digest could not be adopted again')
+    finally:
+        sql(f'ALTER DATABASE {dbname} CONNECTION LIMIT -1', database='postgres')
+    print(f"{cfg['DEPLOY_MODE']}: public material maintenance, sharing, last owner, isolation and retry passed", flush=True)
+
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("migrate", type=lambda p: Path(p).resolve(strict=True), help="locally built migrate binary")
+    parser.add_argument("--cron", type=lambda p: Path(p).resolve(strict=True), help="also exercise public material maintenance")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--config-only", action="store_true", help="verify rendered Job configuration without starting any dependency")
     mode.add_argument("--pg-bin", type=Path, help="directory containing initdb, pg_ctl and psql")

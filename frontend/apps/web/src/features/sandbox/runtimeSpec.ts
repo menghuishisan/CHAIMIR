@@ -23,10 +23,14 @@ export function runtimeSidecarCount(spec: Record<string, unknown>): number {
   return Array.isArray(spec.infra_sidecars) ? spec.infra_sidecars.length : 0
 }
 
-/** runtimeHasDeployCommand 判断声明中是否存在部署命令。 */
-export function runtimeHasDeployCommand(spec: Record<string, unknown>): boolean {
-  const command = asRecord(asRecord(spec.capability_commands)?.deploy)?.command
-  return Array.isArray(command) && command.length > 0
+/** 已声明的原生动作，用于管理员目录摘要。 */
+export function runtimeNativeActions(spec: Record<string, unknown>): string[] {
+  const commands = asRecord(spec.capability_commands)
+  return ['deploy', 'tx', 'query', 'reset'].filter((key) => {
+    if (key === 'reset' && commands?.reset_strategy === 'recreate_runtime') return true
+    const argv = asRecord(commands?.[key])?.command
+    return Array.isArray(argv) && argv.length > 0
+  })
 }
 
 /**

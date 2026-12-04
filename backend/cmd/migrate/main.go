@@ -344,7 +344,7 @@ func seed(ctx context.Context, cfg *config.InitializationConfig) error {
 	if err != nil {
 		return err
 	}
-	if err := objectStore.EnsureBuckets(ctx, cfg.CourseCoverStageRetentionDays); err != nil {
+	if err := objectStore.EnsureBuckets(ctx, cfg.TemporaryUploadRetentionDays); err != nil {
 		return err
 	}
 	ids, err := snowflake.NewNode(cfg.NodeID)

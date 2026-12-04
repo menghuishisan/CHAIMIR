@@ -14,6 +14,7 @@ import {
 } from '../composition'
 
 interface CompositionConnectionsFieldsProps {
+  infra: ReadonlyArray<{ code: string; name: string }>
   idPrefix: string
   value: CompositionDeclaration
   onChange: (next: CompositionDeclaration) => void
@@ -34,6 +35,7 @@ function linkKey(link: CompositionLink): string {
 
 export function CompositionConnectionsFields({
   idPrefix,
+  infra,
   value,
   onChange,
 }: CompositionConnectionsFieldsProps) {
@@ -88,6 +90,32 @@ export function CompositionConnectionsFields({
                 {automaticInfra.map((item) => item.code).join('、')}
               </Callout>
             ) : null}
+            {result.requirements.map((need, index) => {
+              const label = `${need.source_component} 需要 ${need.capability}`
+              const id = `${idPrefix}-provider-${index}`
+              return need.candidates.length === 0 ? (
+                <Callout key={id} tone="warning" title={label}>
+                  当前目录缺少提供此能力的组件，请调整组合或联系管理员添加组件。
+                </Callout>
+              ) : (
+                <FormField key={id} htmlFor={id} label={label} required>
+                  <Select
+                    id={id}
+                    value=""
+                    placeholder="选择提供此能力的组件"
+                    options={need.candidates.map((code) => ({
+                      value: code,
+                      label: infra.find((item) => item.code === code)?.name || code,
+                    }))}
+                    onValueChange={(code) => onChange({
+                      ...value,
+                      infraCodes: [...value.infraCodes, code],
+                      connectionCheck: undefined,
+                    })}
+                  />
+                </FormField>
+              )
+            })}
             {result.bindings.length === 0 ? (
               <p className="text-sm text-ink-sub">当前组件无需额外连接。</p>
             ) : (
@@ -186,7 +214,7 @@ export function CompositionConnectionsFields({
                 )
               })
             )}
-            {!result.complete ? <Callout tone="warning">完成连接选择后才能保存。</Callout> : null}
+            {!result.complete ? <Callout tone="warning">满足所有依赖并选好必需连接后才能保存。</Callout> : null}
           </div>
         )
       }}

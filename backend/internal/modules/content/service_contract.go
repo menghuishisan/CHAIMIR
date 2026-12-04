@@ -149,7 +149,7 @@ func (s *Service) SystemImportContent(ctx context.Context, req contracts.Content
 	if err != nil {
 		return contracts.ContentItemSnapshot{}, err
 	}
-	body, err := s.prepareContentBody(httpReq.Body, tenantID)
+	body, err := s.prepareContentBody(ctx, httpReq.Body, tenantID)
 	if err != nil {
 		return contracts.ContentItemSnapshot{}, err
 	}

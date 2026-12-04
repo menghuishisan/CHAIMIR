@@ -39,7 +39,7 @@ capabilities:
 tool:
   kind: command-tool
   eco_tags:
-    - evm
+    - "*"
   mount_workspace: true
   keepalive_command: [sleep, "2147483647"]
   command_policy:
@@ -82,7 +82,7 @@ selftest:
       command:
         - sh
         - -lc
-        - tmp=$(mktemp -d); cd "$tmp"; /opt/chaimir/zk-prover/node_modules/.bin/snarkjs powersoftau new bn128 2 pot.ptau
+        - set -eu; tmp=$(mktemp -d /workspace/.zk-selftest.XXXXXX); trap 'rm -rf "$tmp"' EXIT; /opt/chaimir/zk-prover/node_modules/.bin/snarkjs powersoftau new bn128 2 "$tmp/pot.ptau"; test -s "$tmp/pot.ptau"
     - name: dispatcher-syntax
       command:
         - node

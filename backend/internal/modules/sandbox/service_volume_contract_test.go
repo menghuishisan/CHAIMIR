@@ -2,6 +2,11 @@
 package sandbox
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/tenant"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +29,8 @@ import (
 	platformk8s "chaimir/internal/platform/k8s"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
+	pkgcrypto "chaimir/pkg/crypto"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -330,7 +337,7 @@ func TestRetainedPVCDoesNotNeedSnapshotDataSource(t *testing.T) {
 }
 
 func TestWorkspacePVCRecoveryPreservesVolumeContents(t *testing.T) {
-	const material = "runtime-chain-public-assets"
+	const material = "environment-public-assets"
 	for _, tt := range []struct {
 		name      string
 		phase     int16
@@ -346,16 +353,14 @@ func TestWorkspacePVCRecoveryPreservesVolumeContents(t *testing.T) {
 		{name: "outside-snapshot", phase: SandboxPhaseFullyReady, missing: []string{"workspace"}, snapshots: []string{material}, wantError: true},
 		{name: "partial-restore", phase: SandboxPhaseFullyReady, missing: []string{"workspace", material}, snapshots: []string{"workspace"}, wantError: true},
 		{name: "restore-workspace", phase: SandboxPhaseFullyReady, missing: []string{"workspace"}, snapshots: []string{"workspace"}},
-		{name: "restore-all", phase: SandboxPhaseFullyReady, missing: []string{"workspace", material}, snapshots: []string{"workspace", material}},
+		{name: "material-is-never-restorable", phase: SandboxPhaseFullyReady, missing: []string{"workspace", material}, snapshots: []string{"workspace", material}, wantError: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			plan := CreateSandboxPlan{
-				Sandbox: Sandbox{ID: 123, Namespace: "sandbox-test", Phase: tt.phase, SnapshotDomains: tt.snapshots},
-				Runtimes: []RuntimePlan{{InstanceCode: "chain", Runtime: Runtime{AdapterSpec: AdapterSpec{
-					VolumeDomains: []VolumeDomainSpec{{Name: VolumeDomainWorkspace}, {Name: VolumeDomainPublicAssets}},
-					InitAssets:    []InitAssetSpec{{TargetDomain: VolumeDomainPublicAssets}},
-				}}}},
+				Sandbox:   Sandbox{ID: 123, Namespace: "sandbox-test", Phase: tt.phase, SnapshotDomains: tt.snapshots},
+				Workspace: testWorkspace(t),
 			}
+			plan.Workspace.PublicAssets = []InitAssetSpec{{Name: "lesson", TargetDomain: VolumeDomainPublicAssets}}
 			if tt.snapshots != nil {
 				plan.Sandbox.SnapshotRef = "sandbox-test/snapshot-123-0123456789abcdef0123456789abcdef"
 			}
@@ -428,11 +433,11 @@ func TestSandboxResourceQuotaUsesCompletePodPlan(t *testing.T) {
 	for _, scenario := range []string{"multiple-runtimes", "pod-count", "init-cpu", "init-memory", "sequential-init", "private-sidecar", "deferred-tool"} {
 		t.Run(scenario, func(t *testing.T) {
 			resources := workload.ResourceSpec{Requests: map[string]string{"cpu": "600m", "memory": "64Mi"}, Limits: map[string]string{"cpu": "600m", "memory": "64Mi"}}
-			plan := CreateSandboxPlan{WorkspaceRuntimeInstance: "chain", Runtimes: []RuntimePlan{{InstanceCode: "chain", Runtime: Runtime{AdapterSpec: AdapterSpec{
+			plan := CreateSandboxPlan{Workspace: testWorkspace(t), Runtimes: []RuntimePlan{{InstanceCode: "chain", Runtime: Runtime{AdapterSpec: AdapterSpec{
 				RuntimeContainer: workload.ComponentSpec{Name: "runtime", Resources: resources},
 				Pods:             []workload.PodSpec{{Name: "node", Containers: []workload.ComponentSpec{{Name: "runtime"}}}},
 			}}}}}
-			cfg := config.SandboxConfig{MaxCPU: "1", MaxMemory: "1Gi", MaxPods: "10", DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "100m", DefaultMemory: "64Mi"}
+			cfg := config.SandboxConfig{MaxCPU: "1200m", MaxMemory: "1Gi", MaxPods: "10", DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "100m", DefaultMemory: "64Mi"}
 			wantError := true
 			switch scenario {
 			case "multiple-runtimes", "pod-count":
@@ -527,7 +532,7 @@ func TestRuntimePodsShareOnlyTheirOwnedDomains(t *testing.T) {
 			if separate {
 				pods = []workload.PodSpec{{Name: "node", Containers: []workload.ComponentSpec{writer}}, {Name: "client", InitContainers: []workload.ComponentSpec{reader}}}
 			}
-			plan := CreateSandboxPlan{WorkspaceRuntimeInstance: "chain", Runtimes: []RuntimePlan{{InstanceCode: "chain", Runtime: Runtime{AdapterSpec: AdapterSpec{
+			plan := CreateSandboxPlan{Runtimes: []RuntimePlan{{InstanceCode: "chain", Runtime: Runtime{AdapterSpec: AdapterSpec{
 				RuntimeContainer: writer, Pods: pods, VolumeDomains: []VolumeDomainSpec{{Name: "public-assets", Persistence: VolumePersistenceEphemeral, SnapshotScope: VolumeSnapshotNever}},
 			}}}}}
 			if topology == "separate-runtimes" {
@@ -556,7 +561,7 @@ func TestToolVolumesRejectUndeclaredDomains(t *testing.T) {
 	}
 }
 
-func volumePodPlan() CreateSandboxPlan {
+func volumePodPlan(t *testing.T) CreateSandboxPlan {
 	noWorkspace := false
 	mountWorkspace := true
 	node := workload.ComponentSpec{Name: "runtime", MountWorkspace: &noWorkspace, MountDomains: []string{"runtime-state"}, EphemeralMounts: []workload.EphemeralMountSpec{{Name: "cache", MountPath: "/cache"}}}
@@ -564,7 +569,7 @@ func volumePodPlan() CreateSandboxPlan {
 	worker := workload.ComponentSpec{Name: "worker", MountWorkspace: &noWorkspace}
 	seed := workload.ComponentSpec{Name: "seed", MountWorkspace: &noWorkspace, EphemeralMounts: []workload.EphemeralMountSpec{{Name: "tmp", MountPath: "/tmp"}}}
 	return CreateSandboxPlan{
-		Sandbox: Sandbox{ID: 123, TenantID: 456, Namespace: "sandbox-123"}, WorkspaceRuntimeInstance: "chain",
+		Workspace: testWorkspace(t), StartupOrder: []string{"editor", "chain"}, Sandbox: Sandbox{ID: 123, TenantID: 456, Namespace: "sandbox-123"},
 		Runtimes: []RuntimePlan{{InstanceCode: "chain", Runtime: Runtime{AdapterSpec: AdapterSpec{
 			RuntimeContainer: node, InfraSidecars: []workload.ComponentSpec{workspace, worker},
 			Pods: []workload.PodSpec{
@@ -577,7 +582,6 @@ func volumePodPlan() CreateSandboxPlan {
 				{Name: "runtime-state", MountPath: "/ledger", Persistence: VolumePersistenceEphemeral},
 				{Name: VolumeDomainJudgePrivate, MountPath: "/private", Persistence: VolumePersistenceEphemeral},
 			},
-			StartupOrder: []string{"editor", "chain"},
 		}}}},
 		Tools: []Tool{{Code: "editor", Category: "tool", Kind: SandboxToolKindWebEmbed, ResourceSpec: ToolResourceSpec{Components: []workload.ComponentSpec{{Name: "editor", MountWorkspace: &mountWorkspace}}}}},
 	}
@@ -585,11 +589,12 @@ func volumePodPlan() CreateSandboxPlan {
 
 func TestRuntimePodsOnlyDeclareVolumesTheyMount(t *testing.T) {
 	o := &K8sOrchestrator{cfg: config.SandboxConfig{DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "1", DefaultMemory: "1Gi"}}
-	pods, err := o.podsForPlan(volumePodPlan())
+	pods, err := o.podsForPlan(volumePodPlan(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[string][]string{
+		"workspace":                              {"judge-private", "public-assets", "rt-init-script-init-script-tmp", "rt-private-archive-private-archive-tmp", "rt-student-shell-student-shell-home", "rt-student-shell-student-shell-tmp", "workspace"},
 		"chain-node":                             {"runtime-state", "rt-runtime-cache"},
 		"chain-workspace":                        {VolumeDomainWorkspace},
 		"chain-worker":                           {"rt-seed-tmp"},
@@ -610,7 +615,7 @@ func TestRuntimePodsOnlyDeclareVolumesTheyMount(t *testing.T) {
 }
 
 func TestSandboxPVCConsumersCanStartInDeclaredOrder(t *testing.T) {
-	plan := volumePodPlan()
+	plan := volumePodPlan(t)
 	o := &K8sOrchestrator{cfg: config.SandboxConfig{DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "1", DefaultMemory: "1Gi"}}
 	pods, err := o.podsForPlan(plan)
 	if err != nil {
@@ -623,8 +628,8 @@ func TestSandboxPVCConsumersCanStartInDeclaredOrder(t *testing.T) {
 	}, func([]*corev1.Pod) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if created[0] != toolComponentPodName("editor", "editor") {
-		t.Fatalf("tool must actually start before the workspace: %v", created)
+	if len(created) < 3 || created[0] != "workspace" || created[1] != toolComponentPodName("editor", "editor") {
+		t.Fatalf("workspace and declared tool must start before chain: %v", created)
 	}
 	for _, pod := range pods {
 		consumer := slices.ContainsFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return v.PersistentVolumeClaim != nil })
@@ -663,7 +668,7 @@ func TestSandboxPVCConsumersCanStartInDeclaredOrder(t *testing.T) {
 }
 
 func TestInitializationWaitsOnlyForCreatedPods(t *testing.T) {
-	plan := volumePodPlan()
+	plan := volumePodPlan(t)
 	plan.DeferTools = true
 	plan.Tools[0].Category = "infra"
 	freezeStartupPlan(t, &plan, nil)
@@ -680,9 +685,9 @@ func TestInitializationWaitsOnlyForCreatedPods(t *testing.T) {
 }
 
 func TestInitializationStartsTransitiveRuntimeDependencies(t *testing.T) {
-	plan := volumePodPlan()
+	plan := volumePodPlan(t)
 	plan.DeferTools = true
-	plan.Runtimes[0].Runtime.AdapterSpec.StartupOrder = []string{"database", "gateway", "chain", "editor"}
+	plan.StartupOrder = []string{"database", "gateway", "chain", "editor"}
 	plan.Tools = []Tool{
 		{Code: "database", Category: "infra", ResourceSpec: ToolResourceSpec{Components: []workload.ComponentSpec{{Name: "database"}}}},
 		{Code: "gateway", Category: "tool", Kind: SandboxToolKindCommand, ResourceSpec: ToolResourceSpec{Components: []workload.ComponentSpec{{Name: "gateway"}}}},
@@ -724,8 +729,64 @@ func TestInitializationStartsTransitiveRuntimeDependencies(t *testing.T) {
 	}
 }
 
+func TestZeroChainInitializationDefersLinkedToolsUntilProviderIsReady(t *testing.T) {
+	plan := volumePodPlan(t)
+	plan.Runtimes = nil
+	plan.Tools = append(plan.Tools, Tool{Code: "database", Category: "infra", ResourceSpec: ToolResourceSpec{Components: []workload.ComponentSpec{{Name: "db"}}}})
+	links := []contracts.CompositionLink{{SourceComponent: "editor", TargetComponent: "database", RequiredAtStart: true}}
+	snapshot := contracts.SandboxCompositionSnapshot{Workspace: testFrozenWorkspace(t), Spec: contracts.SandboxCompositionSpec{ID: "offline", AccessProfile: contracts.SandboxAccessExperiment, Tools: []contracts.CompositionComponentRef{{Code: "editor"}}, Infra: []contracts.CompositionComponentRef{{Code: "database"}}, Links: links}}
+	var err error
+	snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.Sandbox.CompositionDigest = snapshot.Digest
+	plan.Sandbox.CompositionSnapshot, err = json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.StartupOrder, err = compileStartupOrder(snapshot.Spec, slices.Concat(snapshot.Spec.Infra, snapshot.Spec.Tools))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := &K8sOrchestrator{cfg: config.SandboxConfig{DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "1", DefaultMemory: "1Gi"}}
+	plan.DeferTools = true
+	initial, err := o.podsForPlan(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(initial) != 1 || initial[0].Name != plan.Workspace.Workload.Pod.Name {
+		t.Fatal("tools started before workspace initialization")
+	}
+	plan.DeferTools = false
+	pods, err := o.podsForPlan(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var providerReady, consumerCreated bool
+	_, err = createPodsInStartupOrder(plan, pods, func(p *corev1.Pod) (*corev1.Pod, error) {
+		if p.Name == toolComponentPodName("editor", "editor") {
+			if !providerReady {
+				return nil, errors.New("editor started before its database was ready")
+			}
+			consumerCreated = true
+		}
+		return p, nil
+	}, func(group []*corev1.Pod) error {
+		for _, p := range group {
+			if p.Name == toolComponentPodName("database", "db") {
+				providerReady = true
+			}
+		}
+		return nil
+	})
+	if err != nil || !consumerCreated {
+		t.Fatalf("dependent tool failed to start: %v", err)
+	}
+}
+
 func TestInitializationPreflightsDeferredTools(t *testing.T) {
-	plan := volumePodPlan()
+	plan := volumePodPlan(t)
 	plan.DeferTools = true
 	plan.Tools[0].ResourceSpec.VolumeSource = "runtime:chain"
 	plan.Tools[0].ResourceSpec.Components[0].MountDomains = []string{"missing"}
@@ -742,9 +803,9 @@ func freezeStartupPlan(t *testing.T, plan *CreateSandboxPlan, links []contracts.
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot := contracts.SandboxCompositionSnapshot{
+	snapshot := contracts.SandboxCompositionSnapshot{Workspace: testFrozenWorkspace(t),
 		Spec: contracts.SandboxCompositionSpec{
-			ID: "startup", WorkspaceRuntimeInstance: plan.Runtimes[0].InstanceCode, AccessProfile: contracts.SandboxAccessExperiment,
+			ID: "startup", AccessProfile: contracts.SandboxAccessExperiment,
 			Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: plan.Runtimes[0].InstanceCode, Code: "evm", ImageVersion: "1"}}, Links: links,
 		},
 		Runtimes: []contracts.CompiledRuntimeSnapshot{{InstanceCode: plan.Runtimes[0].InstanceCode, RuntimeID: 1, ImageID: 2, Code: "evm", ImageVersion: "1", AdapterSpec: adapter}},
@@ -761,7 +822,7 @@ func freezeStartupPlan(t *testing.T, plan *CreateSandboxPlan, links []contracts.
 }
 
 func TestRuntimeTopologyExpansionDoesNotChangeTheDeclaration(t *testing.T) {
-	plan := volumePodPlan().Runtimes[0]
+	plan := volumePodPlan(t).Runtimes[0]
 	before, err := json.Marshal(plan.Runtime.AdapterSpec)
 	if err != nil {
 		t.Fatal(err)
@@ -785,7 +846,6 @@ func TestRuntimeMaterializationKeepsInstancesIndependent(t *testing.T) {
 			adapter := AdapterSpec{
 				RuntimeContainer: workload.ComponentSpec{Name: "runtime"},
 				NetworkRules:     []workload.NetworkRuleSpec{{From: "sandbox", To: "sandbox"}},
-				StartupOrder:     []string{"sandbox"},
 				WorkspaceOps:     WorkspaceOps{ExecTarget: "sandbox/runtime"},
 			}
 			if explicit {
@@ -807,7 +867,7 @@ func TestRuntimeMaterializationKeepsInstancesIndependent(t *testing.T) {
 			for instance, result := range map[string]AdapterSpec{"left": left, "right": right} {
 				name := instance + "-sandbox"
 				if result.Pods[0].Name != name || result.NetworkRules[0].From != name || result.NetworkRules[0].To != name ||
-					result.StartupOrder[0] != "sandbox" || result.WorkspaceOps.ExecTarget != name+"/runtime" {
+					result.WorkspaceOps.ExecTarget != name+"/runtime" {
 					t.Errorf("instance %s inherited another instance's topology: %+v", instance, result)
 				}
 			}
@@ -891,7 +951,7 @@ func TestSelftestNamespaceFreezesExecutionAndCleanupWindows(t *testing.T) {
 			})
 			o.cfg.DefaultReqCPU, o.cfg.DefaultReqMemory, o.cfg.DefaultCPU, o.cfg.DefaultMemory = "100m", "64Mi", "1", "1Gi"
 			o.cfg.SelftestRecycleTimeoutSeconds = tt.cleanup
-			plan := volumePodPlan()
+			plan := volumePodPlan(t)
 			plan.Sandbox.TenantID = tt.tenantID
 			if tt.tenantID == 0 {
 				plan.Sandbox.Namespace = "sbx-selftest-123"
@@ -984,7 +1044,7 @@ func TestRuntimeResetDoesNotRecreateOtherChains(t *testing.T) {
 		}
 	})
 	o.cfg.DefaultReqCPU, o.cfg.DefaultReqMemory, o.cfg.DefaultCPU, o.cfg.DefaultMemory = "100m", "64Mi", "1", "1Gi"
-	plan := volumePodPlan()
+	plan := volumePodPlan(t)
 	plan.Tools = nil
 	plan.Runtimes = append(plan.Runtimes, RuntimePlan{InstanceCode: "other", Runtime: Runtime{AdapterSpec: AdapterSpec{RuntimeContainer: workload.ComponentSpec{Name: "runtime"}}}})
 	initial, err := o.podsForPlan(plan)
@@ -1014,7 +1074,8 @@ func TestRuntimeResetDoesNotRecreateOtherChains(t *testing.T) {
 }
 
 func TestRuntimeResetReplacesOnlyTargetLedgerPVC(t *testing.T) {
-	plan := volumePodPlan()
+	plan := volumePodPlan(t)
+	plan.Workspace.PublicAssets = []InitAssetSpec{{Name: "lesson", TargetDomain: VolumeDomainPublicAssets}}
 	plan.Sandbox.SnapshotEnabled = true
 	plan.Runtimes[0].Runtime.AdapterSpec.VolumeDomains[1].SnapshotScope = VolumeSnapshotEnabled
 	plan.Runtimes[0].Runtime.AdapterSpec.InfraSidecars[1].MountDomains = []string{VolumeDomainRuntimeState}
@@ -1120,6 +1181,7 @@ func TestRuntimeResetReplacesOnlyTargetLedgerPVC(t *testing.T) {
 			"app": "chaimir", "module": "sandbox", "chaimir.io/sandbox-id": fmt.Sprint(plan.Sandbox.ID), "chaimir.io/volume": name,
 		}}}
 	}
+	material := claims["environment-public-assets"]
 	workspace, otherLedger := claims["workspace"], claims["runtime-other-runtime-state"]
 	otherNode, workspacePod := pods["other-node"], pods["chain-workspace"]
 	if err := o.ResetSandboxRuntime(context.Background(), plan, "chain", nil); err != nil {
@@ -1128,7 +1190,7 @@ func TestRuntimeResetReplacesOnlyTargetLedgerPVC(t *testing.T) {
 	if !slices.Equal(deletedClaims, []string{"runtime-chain-runtime-state"}) || !slices.Equal(createdClaims, deletedClaims) {
 		t.Fatalf("reset left old ledger or replaced unrelated claims: deleted=%v created=%v", deletedClaims, createdClaims)
 	}
-	if claims["workspace"] != workspace || claims["runtime-other-runtime-state"] != otherLedger || pods["other-node"] != otherNode || pods["chain-workspace"] != workspacePod {
+	if material == nil || claims["environment-public-assets"] != material || claims["workspace"] != workspace || claims["runtime-other-runtime-state"] != otherLedger || pods["other-node"] != otherNode || pods["chain-workspace"] != workspacePod {
 		t.Fatal("reset changed workspace or another chain")
 	}
 	for _, name := range []string{"chain-node", "chain-worker", toolComponentPodName("reader", "reader")} {
@@ -1141,7 +1203,7 @@ func TestRuntimeResetReplacesOnlyTargetLedgerPVC(t *testing.T) {
 func TestRuntimeResetRejectsUnsafeResourcesBeforeDeletion(t *testing.T) {
 	for _, name := range []string{"unknown-consumer", "foreign-ledger", "invalid-storage"} {
 		t.Run(name, func(t *testing.T) {
-			plan := volumePodPlan()
+			plan := volumePodPlan(t)
 			plan.Tools = nil
 			plan.Sandbox.SnapshotEnabled = true
 			plan.Runtimes[0].Runtime.AdapterSpec.VolumeDomains[1].SnapshotScope = VolumeSnapshotEnabled
@@ -1193,8 +1255,8 @@ func TestRuntimeResetRejectsUnsafeResourcesBeforeDeletion(t *testing.T) {
 	}
 }
 
-func runtimeAssetPlan() (CreateSandboxPlan, []RuntimeInitArchive) {
-	plan := volumePodPlan()
+func runtimeAssetPlan(t *testing.T) (CreateSandboxPlan, []RuntimeInitArchive) {
+	plan := volumePodPlan(t)
 	plan.Tools = nil
 	adapter := &plan.Runtimes[0].Runtime.AdapterSpec
 	noWorkspace := false
@@ -1211,8 +1273,185 @@ func runtimeAssetPlan() (CreateSandboxPlan, []RuntimeInitArchive) {
 	return plan, []RuntimeInitArchive{{RuntimeInstance: "chain", TargetDomain: VolumeDomainRuntimeState, Tarball: []byte("prepared tarball")}}
 }
 
+type materialTestStore struct {
+	initArchiveStorage
+	bucket, key string
+	writes      int
+}
+
+func (s *materialTestStore) Put(_ context.Context, bucket, key string, r io.Reader, _ int64, _ string) error {
+	s.writes++
+	s.bucket, s.key = bucket, key
+	var err error
+	s.data, err = io.ReadAll(r)
+	return err
+}
+func (s *materialTestStore) PutTemporary(ctx context.Context, bucket, key string, r io.Reader, size int64, contentType string) error {
+	if !strings.Contains(key, "/public-material-upload/") {
+		return errors.New("unexpected staged key")
+	}
+	return s.Put(ctx, bucket, key, r, size, contentType)
+}
+func (s *materialTestStore) Get(ctx context.Context, bucket, key string) (io.ReadCloser, error) {
+	if s.bucket != bucket || s.key != key {
+		return nil, errors.New("object not found")
+	}
+	return s.initArchiveStorage.Get(ctx, bucket, key)
+}
+
+func TestPublicMaterialUploadToEnvironment(t *testing.T) {
+	ctx := tenant.WithContext(t.Context(), tenant.Identity{TenantID: 456, AccountID: 123})
+	data := initArchiveTar(t)
+	var zipped bytes.Buffer
+	zw := zip.NewWriter(&zipped)
+	entry, err := zw.Create("genesis.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(entry, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		filename string
+		data     []byte
+		limit    int64
+		unpack   int64
+		scan     bool
+		ok       bool
+	}{
+		{"tar", "lesson.tar", data, 1 << 20, 100, false, true}, {"zip", "lesson.zip", zipped.Bytes(), 1 << 20, 100, false, true},
+		{"invalid", "lesson.tar", []byte("wrong"), 100, 100, false, false}, {"wrong-format", "lesson.tar", zipped.Bytes(), 1 << 20, 100, false, false},
+		{"scan-unavailable", "lesson.tar", data, 1 << 20, 100, true, false}, {"size", "lesson.tar", data, 1, 100, false, false}, {"expanded-size", "lesson.zip", zipped.Bytes(), 1 << 20, 1, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := &materialTestStore{}
+			svc := &Service{objectStorage: objects, materialFiles: storage.Service{DownloadGrantTTL: time.Minute, VirusScanMaxBytes: 1 << 20}, materialScanRequired: tc.scan, cfg: config.SandboxConfig{InitArchiveMaxBytes: tc.limit, InitArchiveMaxFiles: 10, InitArchiveMaxUnpackedBytes: tc.unpack}}
+			asset, err := svc.UploadPublicMaterial(ctx, tc.filename, bytes.NewReader(tc.data))
+			if !tc.ok {
+				if err == nil || objects.writes != 0 {
+					t.Fatalf("rejected upload: writes=%d err=%v", objects.writes, err)
+				}
+				return
+			}
+			if err != nil || objects.writes != 1 || asset.ExpectedSHA256 != pkgcrypto.SHA256Hex(tc.data) || asset.Name != tc.filename {
+				t.Fatalf("upload: %+v writes=%d err=%v", asset, objects.writes, err)
+			}
+			_, catalog := networkCompositionFixture(t)
+			svc.store = networkCompositionStore{catalog}
+			spec := contracts.SandboxCompositionSpec{ID: "lesson", AccessProfile: contracts.SandboxAccessExperiment, InitAssets: []contracts.CompositionInitAsset{asset}}
+			compileConfig := testEnvironmentConfig()
+			compileConfig.InitArchiveMaxBytes = tc.limit
+			compileConfig.InitArchiveMaxFiles = 10
+			compileConfig.InitArchiveMaxUnpackedBytes = tc.unpack
+			svc.cfg = compileConfig
+			snapshot, err := svc.CompileSandboxComposition(ctx, 456, spec)
+			if err != nil || catalog.snapshotWrites != 1 || !strings.Contains(snapshot.Spec.InitAssets[0].SourceRef, "/public-material/") || spec.InitAssets[0] != asset {
+				t.Fatalf("freeze: writes=%d err=%v", catalog.snapshotWrites, err)
+			}
+			public, chain, err := compositionAssetTargets(snapshot.Spec.InitAssets)
+			if err != nil || len(chain) != 0 {
+				t.Fatalf("composition: %v, %v", chain, err)
+			}
+			archives, err := svc.prepareInitArchives(ctx, Sandbox{TenantID: 456}, public, nil)
+			if err != nil || len(archives) != 1 || archives[0].TargetDomain != VolumeDomainPublicAssets {
+				t.Fatalf("prepare: %v", err)
+			}
+			tr := tar.NewReader(bytes.NewReader(archives[0].Tarball))
+			header, err := tr.Next()
+			if err != nil || header.Name != "genesis.json" {
+				t.Fatalf("archive member: %v %v", header, err)
+			}
+			content, err := io.ReadAll(tr)
+			if err != nil || string(content) != "{}" {
+				t.Fatalf("content: %q %v", content, err)
+			}
+		})
+	}
+}
+
+func TestEnvironmentPublicArchiveOwnership(t *testing.T) {
+	data := initArchiveTar(t)
+	digest := pkgcrypto.SHA256Hex(data)
+	for _, tc := range []struct {
+		name, ref, hash string
+		reads           int
+		ok              bool
+	}{
+		{"own", "s3://attach/456/sandbox/public-material/" + digest + "/archive.tar", digest, 1, true},
+		{"other-purpose", "s3://attach/456/material.tar", digest, 0, false},
+		{"foreign", "s3://attach/789/material.tar", digest, 0, false},
+		{"platform", "s3://attach/0/material.tar", digest, 0, false},
+		{"missing-digest", "s3://attach/456/material.tar", "", 0, false},
+		{"changed-object", "s3://attach/456/sandbox/public-material/" + strings.Repeat("b", 64) + "/archive.tar", strings.Repeat("b", 64), 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := &initArchiveStorage{data: data}
+			svc := &Service{objectStorage: objects, cfg: config.SandboxConfig{InitArchiveMaxBytes: 1 << 20, InitArchiveMaxFiles: 10, InitArchiveMaxUnpackedBytes: 1 << 20}}
+			assets := []InitAssetSpec{{Name: "lesson", SourceRef: tc.ref, ExpectedSHA256: tc.hash, TargetDomain: VolumeDomainPublicAssets}}
+			archives, err := svc.prepareInitArchives(t.Context(), Sandbox{TenantID: 456}, assets, nil)
+			if (err == nil) != tc.ok || objects.reads != tc.reads {
+				t.Fatalf("read count %d, error %v", objects.reads, err)
+			}
+			if tc.ok && (len(archives) != 1 || archives[0].RuntimeInstance != "" || len(archives[0].Tarball) == 0) {
+				t.Fatal("missing environment archive")
+			}
+		})
+	}
+}
+
+func TestZeroChainPublicMaterialVolumes(t *testing.T) {
+	plan := volumePodPlan(t)
+	plan.Runtimes = nil
+	plan.Workspace.PublicAssets = []InitAssetSpec{{Name: "lesson", TargetDomain: VolumeDomainPublicAssets}}
+	plan.Tools[0].ResourceSpec.VolumeSource = "workspace"
+	plan.Tools[0].ResourceSpec.Components[0].MountDomains = []string{VolumeDomainPublicAssets}
+	o := &K8sOrchestrator{cfg: config.SandboxConfig{DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "1", DefaultMemory: "1Gi"}}
+	pods, err := o.podsForPlan(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const claim = "environment-public-assets"
+	var consumers int
+	for _, pod := range pods {
+		for _, vol := range pod.Spec.Volumes {
+			if vol.PersistentVolumeClaim == nil || vol.PersistentVolumeClaim.ClaimName != claim {
+				continue
+			}
+			for _, c := range pod.Spec.Containers {
+				for _, m := range c.VolumeMounts {
+					if m.Name == vol.Name {
+						if !m.ReadOnly {
+							t.Fatalf("%s/%s can write public material", pod.Name, c.Name)
+						}
+						consumers++
+					}
+				}
+			}
+		}
+	}
+	if consumers < 2 {
+		t.Fatalf("expected workspace and tool consumers, got %d", consumers)
+	}
+	jobs, err := initAssetPodsForPlan(plan, pods, []RuntimeInitArchive{{TargetDomain: VolumeDomainPublicAssets, Tarball: []byte("prepared")}})
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("expected one public material writer, got %d: %v", len(jobs), err)
+	}
+	spec := jobs[0].pod.Spec
+	if len(spec.Volumes) != 1 || spec.Volumes[0].PersistentVolumeClaim == nil || spec.Volumes[0].PersistentVolumeClaim.ClaimName != claim || len(spec.InitContainers) != 0 || len(spec.Containers) != 1 {
+		t.Fatal("material writer has access outside its claim")
+	}
+	c := spec.Containers[0]
+	if c.Image != plan.Workspace.Archive.ImageURL || len(c.VolumeMounts) != 1 || c.VolumeMounts[0].Name != spec.Volumes[0].Name || c.VolumeMounts[0].ReadOnly {
+		t.Fatal("material writer lost its frozen image or writable target")
+	}
+}
+
 func TestRuntimeAssetsUseIsolatedStagingPod(t *testing.T) {
-	plan, archives := runtimeAssetPlan()
+	plan, archives := runtimeAssetPlan(t)
 	o := &K8sOrchestrator{cfg: config.SandboxConfig{DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "1", DefaultMemory: "1Gi"}}
 	pods, err := o.podsForPlan(plan)
 	if err != nil {
@@ -1269,7 +1508,7 @@ func TestRuntimeAssetWritesFinishBeforeStagingPodCleanup(t *testing.T) {
 	writeFailure, cleanupFailure := errors.New("unpack failed"), errors.New("cleanup failed")
 	for _, name := range []string{"success", "write-failure", "canceled", "cleanup-failure", "both-fail"} {
 		t.Run(name, func(t *testing.T) {
-			plan, archives := runtimeAssetPlan()
+			plan, archives := runtimeAssetPlan(t)
 			o := &K8sOrchestrator{cfg: config.SandboxConfig{ReadyTimeoutSeconds: 2, ReadyPollIntervalSeconds: 1, DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "1", DefaultMemory: "1Gi"}}
 			pods, err := o.podsForPlan(plan)
 			if err != nil {
@@ -1345,7 +1584,7 @@ func TestRuntimeResetRejectsInvalidPlanBeforeDeletion(t *testing.T) {
 		}
 	})
 	o.cfg.DefaultReqCPU, o.cfg.DefaultReqMemory, o.cfg.DefaultCPU, o.cfg.DefaultMemory = "100m", "64Mi", "1", "1Gi"
-	plan := volumePodPlan()
+	plan := volumePodPlan(t)
 	plan.Tools[0].ResourceSpec.Components[0].MountDomains = []string{"missing"}
 	if err := o.ResetSandboxRuntime(context.Background(), plan, "chain", nil); err == nil || len(requests) != 0 {
 		t.Fatalf("invalid replacement plan touched running resources: err=%v requests=%v", err, requests)
@@ -1353,7 +1592,7 @@ func TestRuntimeResetRejectsInvalidPlanBeforeDeletion(t *testing.T) {
 }
 
 func TestPodReadinessReportsFailureBehindPendingPod(t *testing.T) {
-	plan := volumePodPlan()
+	plan := volumePodPlan(t)
 	client := fake.NewSimpleClientset(
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "chain-node", Namespace: plan.Sandbox.Namespace, UID: "pending"}},
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "chain-workspace", Namespace: plan.Sandbox.Namespace, UID: "failed"}, Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "fixture_failed"}},
@@ -1371,7 +1610,7 @@ func TestPodReadinessReportsFailureBehindPendingPod(t *testing.T) {
 }
 
 func TestRuntimeLedgerVolumesStayWithinTheirInstance(t *testing.T) {
-	plan := volumePodPlan()
+	plan := volumePodPlan(t)
 	plan.Tools = nil
 	plan.Sandbox.SnapshotEnabled = true
 	plan.Runtimes[0].Runtime.AdapterSpec.VolumeDomains[1].SnapshotScope = VolumeSnapshotEnabled
@@ -1467,7 +1706,7 @@ func TestToolPodLabelsAcceptRegisteredCodeLengths(t *testing.T) {
 			if !codePattern.MatchString(code) {
 				t.Fatal("fixture code is outside the registration contract")
 			}
-			plan := volumePodPlan()
+			plan := volumePodPlan(t)
 			plan.Tools[0].Code = code
 			o := &K8sOrchestrator{cfg: config.SandboxConfig{DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "1", DefaultMemory: "1Gi"}}
 			pods, err := o.podsForPlan(plan)
@@ -1488,7 +1727,7 @@ func TestToolPodLabelsAcceptRegisteredCodeLengths(t *testing.T) {
 func TestRuntimePodCollisionsFailBeforeKubernetesAccess(t *testing.T) {
 	for _, name := range []string{"runtime-runtime", "runtime-deferred-tool"} {
 		t.Run(name, func(t *testing.T) {
-			plan := volumePodPlan()
+			plan := volumePodPlan(t)
 			left := plan.Runtimes[0]
 			left.InstanceCode = "alpha"
 			left.Runtime.AdapterSpec.Pods = []workload.PodSpec{{Name: "beta-node", Containers: []workload.ComponentSpec{{Name: "runtime"}}}}
@@ -1514,7 +1753,7 @@ func TestRuntimePodCollisionsFailBeforeKubernetesAccess(t *testing.T) {
 func TestInvalidServicesFailBeforeKubernetesAccess(t *testing.T) {
 	for _, mode := range []string{"tool-runtime", "runtime-port-collision", "invalid-name", "unknown-target-port"} {
 		t.Run(mode, func(t *testing.T) {
-			plan := volumePodPlan()
+			plan := volumePodPlan(t)
 			plan.Runtimes[0].Runtime.AdapterSpec.RuntimeContainer.Ports = []workload.PortSpec{{Name: "rpc", ContainerPort: 9000, ServicePort: 8000, Protocol: "TCP"}}
 			tool := &plan.Tools[0]
 			tool.ResourceSpec.Components[0].Ports = []workload.PortSpec{{Name: "api", ContainerPort: 9000, Protocol: "TCP"}}
@@ -1548,7 +1787,7 @@ func TestInvalidServicesFailBeforeKubernetesAccess(t *testing.T) {
 }
 
 func TestToolVolumeSourcesAreExplicit(t *testing.T) {
-	plan := volumePodPlan()
+	plan := volumePodPlan(t)
 	plan.Sandbox.SnapshotEnabled = true
 	component := workload.ComponentSpec{Name: "tool", MountDomains: []string{VolumeDomainRuntimeState}}
 	for _, tt := range []struct {
@@ -1586,7 +1825,7 @@ func TestToolVolumeSourceFollowsItsNamedBinding(t *testing.T) {
 			VolumeSource: "binding:ledger", Components: []workload.ComponentSpec{{Name: "web", MountDomains: []string{VolumeDomainRuntimeState}}},
 			Bindings: []ComponentBinding{{Name: "ledger", ConfigBinding: "env:LEDGER_RPC"}},
 		}}
-		spec := contracts.SandboxCompositionSpec{WorkspaceRuntimeInstance: "workspace", Links: []contracts.CompositionLink{
+		spec := contracts.SandboxCompositionSpec{Links: []contracts.CompositionLink{
 			{SourceComponent: "observer", ConfigBinding: "env:OTHER_RPC", TargetComponent: "workspace"},
 		}}
 		if target != "" {
@@ -1604,7 +1843,7 @@ func TestToolVolumeSourceFollowsItsNamedBinding(t *testing.T) {
 }
 
 func TestWorkspaceVolumeSourceOnlyReadsPublicAssets(t *testing.T) {
-	for _, name := range []string{"valid", "runtime-state", "judge-private", "writable", "missing-workspace"} {
+	for _, name := range []string{"valid", "runtime-state", "judge-private", "writable", "zero-chain"} {
 		t.Run(name, func(t *testing.T) {
 			component := workload.ComponentSpec{Name: "editor", MountDomains: []string{VolumeDomainPublicAssets}}
 			if name == "runtime-state" || name == "judge-private" {
@@ -1614,14 +1853,14 @@ func TestWorkspaceVolumeSourceOnlyReadsPublicAssets(t *testing.T) {
 				component.WritableMountDomains = []string{VolumeDomainPublicAssets}
 			}
 			tool := Tool{Code: "ide", ResourceSpec: ToolResourceSpec{VolumeSource: "workspace", Components: []workload.ComponentSpec{component}}}
-			spec := contracts.SandboxCompositionSpec{WorkspaceRuntimeInstance: "selected"}
-			runtimes := map[string]AdapterSpec{"other": {}}
-			if name != "missing-workspace" {
+			spec := contracts.SandboxCompositionSpec{}
+			runtimes := map[string]AdapterSpec{}
+			if name != "zero-chain" {
 				runtimes["selected"] = AdapterSpec{}
 			}
 			err := compileToolVolumeSource(spec, &tool, runtimes)
-			if name == "valid" {
-				if err != nil || tool.ResourceSpec.VolumeSource != "runtime:selected" {
+			if name == "valid" || name == "zero-chain" {
+				if err != nil || tool.ResourceSpec.VolumeSource != "workspace" {
 					t.Fatalf("public assets used wrong runtime: source=%s err=%v", tool.ResourceSpec.VolumeSource, err)
 				}
 			} else if err == nil {
@@ -1651,6 +1890,224 @@ func TestVolumePersistenceRequiresARealSavePath(t *testing.T) {
 			}}
 			if err := normalizeAndValidateVolumeDomains(&spec); (err != nil) != tt.wantError {
 				t.Fatalf("save path admission mismatch: %v", err)
+			}
+		})
+	}
+}
+
+func TestPrepullTargetTracksClusterAndNodeIdentity(t *testing.T) {
+	ctx := context.Background()
+	cluster := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-1"}}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "node-1"}}
+	cs := fake.NewSimpleClientset(cluster, node)
+	base, err := readPrepullTarget(ctx, cs, config.SandboxConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CoreV1().Nodes().Update(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "node-2"}}, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := readPrepullTarget(ctx, cs, config.SandboxConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replaced.Key == base.Key || len(replaced.Nodes) != len(base.Nodes) {
+		t.Fatal("same-count node replacement reused preparation identity")
+	}
+	cluster.UID = "cluster-2"
+	if _, err := cs.CoreV1().Namespaces().Update(ctx, cluster, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	otherCluster, err := readPrepullTarget(ctx, cs, config.SandboxConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherCluster.Key == replaced.Key {
+		t.Fatal("another cluster reused preparation identity")
+	}
+}
+
+func TestPreparationCleanupDoesNotStarvePrepullBehindNamespaceWait(t *testing.T) {
+	prepullVisited := make(chan struct{})
+	o := testSnapshotOrchestrator(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/daemonsets") {
+			close(prepullVisited)
+			json.NewEncoder(w).Encode(appsv1.DaemonSetList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSetList"}})
+			return
+		}
+		select {
+		case <-prepullVisited:
+			json.NewEncoder(w).Encode(corev1.NamespaceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NamespaceList"}})
+		case <-r.Context().Done():
+		}
+	})
+	o.cfg.ReadyPollIntervalSeconds = 1
+	o.cfg.PrepullNamespace = "prepull"
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := o.CleanupExpiredPreparationResources(ctx); err != nil {
+		t.Fatalf("namespace cleanup starved independent prepull cleanup: %v", err)
+	}
+}
+
+func TestPrepullTargetFiltersNodesAndNormalizesScheduling(t *testing.T) {
+	ctx := context.Background()
+	cs := fake.NewSimpleClientset(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster"}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "node-1", Labels: map[string]string{"pool": "sandbox"}}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "cordoned", UID: "node-2"}, Spec: corev1.NodeSpec{Unschedulable: true}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "dedicated", UID: "node-3"}, Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: "reserved", Effect: corev1.TaintEffectNoSchedule}}}},
+	)
+	base, err := readPrepullTarget(ctx, cs, config.SandboxConfig{})
+	if err != nil || len(base.Nodes) != 1 || base.Nodes[0].Name != "worker" {
+		t.Fatalf("unexpected target: %+v %v", base, err)
+	}
+	empty, err := readPrepullTarget(ctx, cs, config.SandboxConfig{SandboxNodeSelector: map[string]string{}})
+	if err != nil || empty.Key != base.Key {
+		t.Fatalf("empty selector changed target: %v", err)
+	}
+	toleration := config.SandboxToleration{Key: "reserved", Operator: "Exists", Effect: "NoSchedule"}
+	cfg := config.SandboxConfig{SandboxNodeTolerations: []config.SandboxToleration{toleration}}
+	allowed, err := readPrepullTarget(ctx, cs, cfg)
+	if err != nil || len(allowed.Nodes) != 2 {
+		t.Fatalf("tolerated node excluded: %+v %v", allowed, err)
+	}
+	cfg.SandboxNodeTolerations = append(cfg.SandboxNodeTolerations, toleration)
+	duplicate, err := readPrepullTarget(ctx, cs, cfg)
+	if err != nil || duplicate.Key != allowed.Key {
+		t.Fatalf("duplicate toleration changed target: %v", err)
+	}
+	cfg.SandboxNodeSelector = map[string]string{"pool": "missing"}
+	if _, err := readPrepullTarget(ctx, cs, cfg); err == nil {
+		t.Fatal("empty target accepted")
+	}
+}
+
+func TestPrepullRequiresActualReadyPodOnEveryTarget(t *testing.T) {
+	target := PrepullTarget{Nodes: []PrepullNode{{Name: "first", UID: "1"}, {Name: "second", UID: "2"}}}
+	ready := corev1.Pod{Spec: corev1.PodSpec{NodeName: "first"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+	if prepullPodsCoverTarget([]corev1.Pod{ready, ready}, target) {
+		t.Fatal("two ready pods on one node impersonated complete coverage")
+	}
+	other := *ready.DeepCopy()
+	other.Spec.NodeName = "second"
+	if !prepullPodsCoverTarget([]corev1.Pod{ready, other}, target) {
+		t.Fatal("complete coverage rejected")
+	}
+	now := metav1.Now()
+	other.DeletionTimestamp = &now
+	if prepullPodsCoverTarget([]corev1.Pod{ready, other}, target) {
+		t.Fatal("deleting pod counted as ready coverage")
+	}
+}
+
+func TestPrepullCleanupOwnsExactAttemptAndOriginalDeadline(t *testing.T) {
+	for _, foreign := range []bool{false, true} {
+		t.Run(fmt.Sprint(foreign), func(t *testing.T) {
+			attempt := CompositionPrepull{AttemptID: "attempt-1", TargetKey: strings.Repeat("a", 64), CompositionDigest: "sha256:" + strings.Repeat("b", 64), StartedAt: time.Now().Add(-time.Hour)}
+			originalDeadline := attempt.StartedAt.Add(20 * time.Minute)
+			object := appsv1.DaemonSet{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSet"}, ObjectMeta: prepullObjectMeta(attempt, "prepull", originalDeadline)}
+			object.UID, object.ResourceVersion, object.Generation = "owned-uid", "7", 1
+			if foreign {
+				object.Annotations["chaimir.io/prepull-target"] = strings.Repeat("c", 64)
+			}
+			deleted := false
+			o := testSnapshotOrchestrator(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodDelete {
+					var options metav1.DeleteOptions
+					body, readErr := io.ReadAll(r.Body)
+					if readErr != nil {
+						t.Error(readErr)
+					}
+					if _, _, err := kubescheme.Codecs.UniversalDeserializer().Decode(body, nil, &options); err != nil {
+						t.Error(err)
+					}
+					if options.Preconditions == nil || options.Preconditions.UID == nil || *options.Preconditions.UID != object.UID || options.Preconditions.ResourceVersion == nil || *options.Preconditions.ResourceVersion != object.ResourceVersion {
+						t.Error("cleanup omitted exact object preconditions")
+					}
+					deleted = true
+					json.NewEncoder(w).Encode(metav1.Status{Status: "Success"})
+					return
+				}
+				json.NewEncoder(w).Encode(object)
+			})
+			o.cfg.PrepullNamespace = "prepull"
+			o.cfg.PrepullTimeoutSeconds, o.cfg.ReadyTimeoutSeconds = 1, 1
+			err := o.DeletePrepullDaemonSet(context.Background(), attempt)
+			if foreign {
+				if err == nil || deleted {
+					t.Fatal("foreign target deleted")
+				}
+			} else if err != nil || !deleted {
+				t.Fatalf("original execution deadline not honored: %v", err)
+			}
+		})
+	}
+}
+
+func TestClonePublicMaterialVerifiesBytesBeforeReuseOrWrite(t *testing.T) {
+	data := initArchiveTar(t)
+	digest := pkgcrypto.SHA256Hex(data)
+	suffix := "/sandbox/public-material/" + digest + "/archive.tar"
+	source := storage.ObjectRef{Bucket: "attach", Key: "456" + suffix}
+	for _, tc := range []struct {
+		name       string
+		target     int64
+		sourceData []byte
+		limit      int64
+		wantRef    string
+		writes     int
+	}{
+		{"own", 456, data, int64(len(data)), "s3://attach/456" + suffix, 0},
+		{"copy", 789, data, int64(len(data)), "s3://attach/789" + suffix, 1},
+		{"own-corrupt", 456, []byte("corrupt"), int64(len(data)), "", 0},
+		{"copy-corrupt", 789, []byte("corrupt"), int64(len(data)), "", 0},
+		{"too-large", 789, data, int64(len(data)) - 1, "", 0},
+		{"empty", 789, nil, int64(len(data)), "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := &materialTestStore{bucket: source.Bucket, key: source.Key, initArchiveStorage: initArchiveStorage{data: tc.sourceData}}
+			ref, err := storage.CopyPublicMaterial(t.Context(), objects, source, 456, tc.target, "attach", tc.limit)
+			if (err == nil) != (tc.wantRef != "") || ref != tc.wantRef || objects.writes != tc.writes {
+				t.Fatalf("ref=%q writes=%d err=%v", ref, objects.writes, err)
+			}
+			if tc.writes > 0 && ("s3://"+objects.bucket+"/"+objects.key != ref || !bytes.Equal(objects.data, data)) {
+				t.Fatal("copy bytes or target changed")
+			}
+		})
+	}
+}
+
+func TestFreezeVerifiesPublicMaterialsBeforeRegistry(t *testing.T) {
+	data := initArchiveTar(t)
+	digest := pkgcrypto.SHA256Hex(data)
+	for _, tc := range []struct {
+		name    string
+		data    []byte
+		limit   int64
+		readErr error
+		foreign bool
+		reads   int
+		enter   bool
+	}{
+		{"duplicate", data, int64(len(data)), nil, false, 1, true}, {"missing", nil, 1, errors.New("not found"), false, 1, false}, {"tampered", []byte("x"), 10, nil, false, 1, false}, {"oversize", data, 1, nil, false, 1, false}, {"foreign-second", data, 1, nil, true, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := &initArchiveStorage{data: tc.data, err: tc.readErr}
+			store := &initAssetCompileStore{stop: errors.New("catalog")}
+			svc := &Service{store: store, objectStorage: objects, cfg: testEnvironmentConfig()}
+			svc.cfg.InitArchiveMaxBytes = tc.limit
+			asset := contracts.CompositionInitAsset{Name: "a", ExpectedSHA256: digest, SourceRef: "s3://attach/456/sandbox/public-material/" + digest + "/archive.tar", TargetDomain: VolumeDomainPublicAssets}
+			second := asset
+			second.Name = "b"
+			if tc.foreign {
+				second.SourceRef = strings.Replace(second.SourceRef, "456/", "789/", 1)
+			}
+			_, err := svc.CompileSandboxComposition(t.Context(), 456, contracts.SandboxCompositionSpec{ID: "environment", AccessProfile: contracts.SandboxAccessContestSolve, InitAssets: []contracts.CompositionInitAsset{asset, second}})
+			if err == nil || store.entered != tc.enter || objects.reads != tc.reads {
+				t.Fatalf("reads=%d entered=%t err=%v", objects.reads, store.entered, err)
 			}
 		})
 	}

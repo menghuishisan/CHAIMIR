@@ -2,6 +2,8 @@
 FROM fiscoorg/fiscobcos:v3.12.1@sha256:93db5277a5c896fde402f2165d133cc3d346effef4165ec417ef098eb2ede74b AS fisco-upstream
 
 FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40 AS fisco-config-assets
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "runtime/fisco-bcos requires linux/amd64" >&2; exit 1; }
 
 ARG FISCO_BUILD_CHAIN_URL=https://github.com/FISCO-BCOS/FISCO-BCOS/releases/download/v3.11.0/build_chain.sh
 ARG FISCO_BUILD_CHAIN_SHA256=288efe6154b3bf40e6849448b496bee92517c917f3dd8a82a47dfcbabbd30364

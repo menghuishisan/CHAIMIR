@@ -90,6 +90,8 @@ selftest:
         - -ec
         - test ! -e /usr/bin/pebble && bpftool version && iptables --version
 build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
   context: images/infra/cilium-runtime
   dockerfile: Dockerfile
 supply_chain:

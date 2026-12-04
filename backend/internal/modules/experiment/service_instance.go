@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"slices"
-	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
@@ -301,7 +300,7 @@ func (s *Service) reconcileSandboxFailure(ctx context.Context, inst ExperimentIn
 	return inst, nil
 }
 
-// closeAndRecycleSandboxFailure 在共享实例锁内关闭本代追加，再按锁内完整引用回收。
+// closeAndRecycleSandboxFailure 在实例锁内关闭本代追加，再按锁内完整引用回收。
 func (s *Service) closeAndRecycleSandboxFailure(ctx context.Context, inst ExperimentInstance, sandboxID int64) (ExperimentInstance, error) {
 	var updated ExperimentInstance
 	var closing, changed bool
@@ -418,9 +417,6 @@ func (s *Service) ResumeInstance(ctx context.Context, instanceID int64) (Instanc
 			// 资源释放后恢复属于新的运行代次:source_ref 继续代表同一实验实例,
 			// scope_ref 改为新的唯一值,供 M2/M4 精确回收本次重建资源。
 			inst.ScopeRef = InstanceScopeRef(inst.SourceRef, s.ids.Generate())
-			if err := s.applySavedWorkspaceArchives(ctx, &exp, *inst); err != nil {
-				return pendingEngineResources{}, err
-			}
 			return s.prepareInitialResources(ctx, exp, *inst)
 		}
 		if s.sandbox == nil && len(inst.SandboxRefs) > 0 {
@@ -438,33 +434,6 @@ func (s *Service) ResumeInstance(ctx context.Context, instanceID int64) (Instanc
 		}
 		return pending, nil
 	})
-}
-
-// applySavedWorkspaceArchives 把已回收沙箱最后一次保存的工作区作为重建初始化归档。
-// 归档引用只在服务端模块契约内流转,浏览器仍只看到新沙箱的能力摘要。
-func (s *Service) applySavedWorkspaceArchives(ctx context.Context, exp *Experiment, inst ExperimentInstance) error {
-	if len(inst.SandboxRefs) == 0 {
-		return nil
-	}
-	if s.sandbox == nil {
-		return apperr.ErrExperimentSandboxUnavailable
-	}
-	archives := make(map[string]string, len(inst.SandboxRefs))
-	for _, ref := range inst.SandboxRefs {
-		archive, err := s.sandbox.GetSandboxWorkspaceArchive(ctx, inst.TenantID, ref.SandboxID.Int64())
-		if err != nil {
-			return apperr.ErrExperimentSandboxUnavailable.WithCause(err)
-		}
-		if strings.TrimSpace(archive) != "" {
-			archives[strings.TrimSpace(ref.ComponentID)] = archive
-		}
-	}
-	for i := range exp.Components.Envs {
-		if archive := archives[strings.TrimSpace(exp.Components.Envs[i].ID)]; archive != "" {
-			exp.Components.Envs[i].InitCodeRef = archive
-		}
-	}
-	return nil
 }
 
 // FinishInstance 完成实验实例,首次固化得分并在后续重试中幂等续跑资源回收。

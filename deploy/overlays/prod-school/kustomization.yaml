@@ -26,4 +26,3 @@ configMapGenerator:
     behavior: merge
     literals:
       - DEPLOY_MODE=school
-      - SCHOOL_TENANT_ID=1001

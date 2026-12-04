@@ -67,11 +67,9 @@ capabilities:
   student_access: private
 judger:
   type: static-scan
-  runtime_code: evm-foundry
-  genesis_ref: genesis/evm-foundry/platform-selftest.json
   command:
     - run-static-scan
-  exec_target: sandbox/static-scan
+  exec_target: workspace/static-scan
   sidecar_command:
     - sleep
     - "2147483647"
@@ -113,6 +111,9 @@ resources:
   ephemeral_storage_limit: 4Gi
   timeout_seconds: 120
 build:
+  sources:
+    JUDGE_MIN_IMAGE: base/judge-min
+    SLITHER_IMAGE: tool/slither
   context: images/judger/static-scan
   dockerfile: Dockerfile
 selftest:

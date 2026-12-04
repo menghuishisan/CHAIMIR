@@ -4,9 +4,6 @@ CREATE TABLE IF NOT EXISTS sim_package (
     version VARCHAR(32) NOT NULL,
     name VARCHAR(128) NOT NULL,
     category VARCHAR(32) NOT NULL,
-    -- compute 是执行位置:1=浏览器 Worker(平台内置包)、2=后端隔离容器(教师/第三方扩展包)。
-    -- 它按 author_type 派生,不是作者可选项(见 docs/04-仿真可视化引擎/07-架构设计.md §8)。
-    compute SMALLINT NOT NULL CHECK (compute IN (1, 2)),
     scale_limit JSONB NOT NULL DEFAULT '{}'::jsonb,
     bundle_key VARCHAR(255) NOT NULL,
     bundle_hash VARCHAR(64) NOT NULL,
@@ -28,19 +25,16 @@ CREATE TABLE IF NOT EXISTS sim_package (
     CHECK ((author_type = 1
             AND substring(code FROM 1 FOR 9) = 'builtin__'
             AND author_id IS NULL
-            AND compute = 1
             AND entry IS NULL
             AND backend_adapter IS NULL
             AND backend_config = '{}'::jsonb)
         OR (author_type = 2
             AND author_id IS NOT NULL
             AND substring(code FROM 1 FOR length('teacher_' || author_id::TEXT || '__')) = ('teacher_' || author_id::TEXT || '__')
-            AND compute = 2
             AND entry IS NOT NULL
             AND backend_adapter IS NOT NULL)
         OR (author_type = 3
             AND code ~ '^org_[a-z0-9_]+__'
-            AND compute = 2
             AND entry IS NOT NULL
             AND backend_adapter IS NOT NULL)),
     UNIQUE (code, version)
@@ -112,7 +106,6 @@ CREATE TABLE IF NOT EXISTS sim_share (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sim_package_status_category ON sim_package(status, category);
-CREATE INDEX IF NOT EXISTS idx_sim_package_code ON sim_package(code, version);
 CREATE INDEX IF NOT EXISTS idx_sim_package_review_result ON sim_package_review(result, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_sim_session_owner ON sim_session(tenant_id, owner_account_id);
 CREATE INDEX IF NOT EXISTS idx_sim_session_source_ref ON sim_session(tenant_id, source_ref);

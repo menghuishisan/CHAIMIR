@@ -18,6 +18,7 @@ import (
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/netx"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/chainassert"
 	"chaimir/pkg/question"
 )
 
@@ -354,7 +355,7 @@ func validVulnDraftShape(body map[string]any) bool {
 	}
 	if value, exists := body["composition"]; exists {
 		composition, ok := value.(map[string]any)
-		if !ok || composition == nil || !stringsOnly(composition, "id", "workspace_runtime_instance") {
+		if !ok || composition == nil || !stringsOnly(composition, "id") {
 			return false
 		}
 		for _, key := range []string{"runtimes", "tools", "infra", "links", "init_assets", "init_chain_steps"} {
@@ -439,6 +440,35 @@ func validationSteps(body map[string]any, keys ...string) ([]map[string]any, err
 	return out, nil
 }
 
+func vulnValidationProgram(body map[string]any, instances []string) ([]map[string]any, []map[string]any, error) {
+	steps, err := validationSteps(body, "positive_steps")
+	if err != nil {
+		return nil, nil, err
+	}
+	assertions, err := validationSteps(body, "assertions")
+	if err != nil || len(assertions) == 0 {
+		return nil, nil, apperr.ErrContestVulnProblemInvalid
+	}
+	for _, step := range steps {
+		if err := contracts.ValidateChainStep(step); err != nil {
+			return nil, nil, apperr.ErrContestVulnProblemInvalid.WithCause(err)
+		}
+	}
+	for _, assertion := range assertions {
+		if _, err := chainassert.FromMap(assertion); err != nil {
+			return nil, nil, apperr.ErrContestVulnProblemInvalid.WithCause(err)
+		}
+	}
+	for _, group := range [][]map[string]any{steps, assertions} {
+		for _, raw := range group {
+			if _, err := contracts.ChainRuntimeInstance(raw, instances); err != nil {
+				return nil, nil, apperr.ErrContestVulnProblemInvalid.WithCause(err)
+			}
+		}
+	}
+	return steps, assertions, nil
+}
+
 // vulnPrevalidateSpec 只从已保存草稿读取环境，执行前拒绝未完成的判题配置。
 func vulnPrevalidateSpec(body map[string]any) (contracts.SandboxCompositionSpec, error) {
 	if !validVulnDraftShape(body) || !validateVulnDraftBody(body) {
@@ -453,7 +483,7 @@ func vulnPrevalidateSpec(body map[string]any) (contracts.SandboxCompositionSpec,
 		return spec, apperr.ErrContestVulnProblemInvalid.WithCause(err)
 	}
 	spec.ID = strings.TrimSpace(spec.ID)
-	if spec.ID == "" || len(spec.Runtimes) == 0 {
+	if spec.ID == "" {
 		return contracts.SandboxCompositionSpec{}, apperr.ErrContestVulnProblemInvalid
 	}
 	for index := range spec.Runtimes {
@@ -469,11 +499,11 @@ func vulnPrevalidateSpec(body map[string]any) (contracts.SandboxCompositionSpec,
 	if err != nil {
 		return contracts.SandboxCompositionSpec{}, err
 	}
-	if _, err := validationSteps(body, "positive_steps", "assertions"); err != nil {
+	if _, _, err := vulnValidationProgram(body, spec.RuntimeInstances()); err != nil {
 		return contracts.SandboxCompositionSpec{}, err
 	}
 	for index, raw := range steps {
-		spec.InitChainSteps[index].RuntimeInstance, err = contracts.ChainRuntimeInstance(raw, spec.WorkspaceRuntimeInstance)
+		spec.InitChainSteps[index].RuntimeInstance, err = contracts.ChainRuntimeInstance(raw, spec.RuntimeInstances())
 		if err != nil {
 			return contracts.SandboxCompositionSpec{}, apperr.ErrContestVulnProblemInvalid.WithCause(err)
 		}
@@ -496,10 +526,10 @@ func bindVulnForkIdentity(spec *contracts.SandboxCompositionSpec, body map[strin
 	var selected *contracts.CompositionLink
 	for index := range spec.Links {
 		link := &spec.Links[index]
-		if link.SourceComponent != spec.WorkspaceRuntimeInstance || link.ConfigBinding != "env:CHAIMIR_EVM_FORK_RPC_URL" {
+		if link.ConfigBinding != "env:CHAIMIR_EVM_FORK_RPC_URL" {
 			continue
 		}
-		if selected != nil || link.SourceEndpoint != "rpc" || link.TargetEndpoint != "rpc" || link.Protocol != "http" || !link.RequiredAtStart || link.AccessScope != "sandbox" || link.TargetComponent == spec.WorkspaceRuntimeInstance {
+		if selected != nil || link.SourceEndpoint != "rpc" || link.TargetEndpoint != "rpc" || link.Protocol != "http" || !link.RequiredAtStart || link.AccessScope != "sandbox" || link.TargetComponent == link.SourceComponent {
 			return errVulnForkInvalid
 		}
 		selected = link
@@ -507,17 +537,17 @@ func bindVulnForkIdentity(spec *contracts.SandboxCompositionSpec, body map[strin
 	if selected == nil {
 		return errVulnForkInvalid
 	}
-	var workspace, history *contracts.CompositionRuntimeRef
+	var fork, history *contracts.CompositionRuntimeRef
 	for index := range spec.Runtimes {
 		ref := &spec.Runtimes[index]
-		if ref.InstanceCode == spec.WorkspaceRuntimeInstance {
-			workspace = ref
+		if ref.InstanceCode == selected.SourceComponent {
+			fork = ref
 		}
 		if ref.InstanceCode == selected.TargetComponent {
 			history = ref
 		}
 	}
-	if workspace == nil || history == nil {
+	if fork == nil || history == nil {
 		return errVulnForkInvalid
 	}
 	identity := make(map[string]string, 4)
@@ -546,15 +576,17 @@ func bindVulnForkIdentity(spec *contracts.SandboxCompositionSpec, body map[strin
 			}
 		}
 	}
-	if workspace.Params == nil {
-		workspace.Params = make(map[string]any, 4)
+	if fork.Params == nil {
+		fork.Params = make(map[string]any, 4)
 	}
 	for key, value := range identity {
 		name := "fork_" + key
-		if stored, exists := workspace.Params[name]; exists && stored != value {
+		if stored, exists := fork.Params[name]; exists && stored != value {
 			return errVulnForkInvalid
 		}
-		workspace.Params[name] = value
+	}
+	for key, value := range identity {
+		fork.Params["fork_"+key] = value
 	}
 	return nil
 }

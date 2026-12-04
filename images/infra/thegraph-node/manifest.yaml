@@ -218,6 +218,8 @@ resources:
   memory_limit: 4Gi
   ephemeral_storage_limit: 8Gi
 build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
   context: images/infra/thegraph-node
   dockerfile: Dockerfile
 selftest:

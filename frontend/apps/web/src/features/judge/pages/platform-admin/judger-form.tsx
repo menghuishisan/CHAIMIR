@@ -61,7 +61,7 @@ const CODE_PATTERN = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/
 const EXEC_TARGET_PATTERN = /^[a-z][a-z0-9-]*[a-z0-9]\/[a-z][a-z0-9-]*[a-z0-9]$/
 
 /** 必须绑定判题环境的类型:后端对这三类强制要求 judge-private 组合。 */
-const RUNTIME_BOUND_TYPES: readonly JudgerType[] = [
+const SANDBOX_BOUND_TYPES: readonly JudgerType[] = [
   JudgerType.TESTCASE,
   JudgerType.ONCHAIN_ASSERT,
   JudgerType.STATIC_SCAN,
@@ -109,7 +109,9 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
   const [submitting, setSubmitting] = useState(false)
 
   const typeValue = Number(type) as JudgerType
-  const needsRuntime = runtimeRequired || RUNTIME_BOUND_TYPES.includes(typeValue)
+  const needsSandbox = runtimeRequired || SANDBOX_BOUND_TYPES.includes(typeValue)
+  const chainRequired = typeValue === JudgerType.ONCHAIN_ASSERT || (!SANDBOX_BOUND_TYPES.includes(typeValue) && runtimeRequired)
+  const hasChain = needsSandbox && declaration.runtimes.length > 0
   const needsCommand = COMMAND_BOUND_TYPES.includes(typeValue)
   const isManual = typeValue === JudgerType.MANUAL
 
@@ -158,9 +160,10 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
         sidecars: null,
       }
 
-      if (needsRuntime) {
+      if (needsSandbox) {
         next.composition = compositionDeclarationError(declaration) ?? null
-        next.genesisRef = genesisRef.trim() === '' ? '请填写初始链状态名称' : null
+        if (chainRequired && !hasChain) next.composition = '请选择判题所需的链实例'
+        next.genesisRef = hasChain && genesisRef.trim() === '' ? '请填写初始链状态名称' : null
       }
 
       if (needsCommand) {
@@ -180,6 +183,8 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
 
       return next
     }, [
+      chainRequired,
+      hasChain,
       code,
       commandList,
       declaration,
@@ -191,7 +196,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
       maxRetries,
       name,
       needsCommand,
-      needsRuntime,
+      needsSandbox,
       sidecars.length,
       timeoutSec,
     ])
@@ -200,7 +205,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
   /** buildExecutionSpec 只带该类型真正用到的执行策略字段,空值一律不写进声明。 */
   const buildExecutionSpec = useCallback((): JudgerExecutionSpec => {
     const out: JudgerExecutionSpec = {}
-    if (needsRuntime) out.genesis_ref = genesisRef.trim()
+    if (hasChain) out.genesis_ref = genesisRef.trim()
     if (initScriptRef.trim() !== '') out.init_script_ref = initScriptRef.trim()
     if (needsCommand) {
       out.command = commandList
@@ -221,7 +226,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
     initScriptRef,
     maxRetries,
     needsCommand,
-    needsRuntime,
+    hasChain,
     sidecars,
     spec?.selftest,
     suiteArchiveName,
@@ -240,10 +245,10 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
           name: name.trim(),
           type: typeValue,
           executor_ref: executorRef.trim(),
-          runtime_required: needsRuntime,
+          runtime_required: hasChain,
           default_timeout_sec: Number(defaultTimeout),
           // 不需要沙箱的判题方式提交空组合:后端要求这几项一律留空
-          composition: needsRuntime
+          composition: needsSandbox
             ? compositionSpecFromDeclaration({
                 id: `judge:${code.trim()}`,
                 declaration,
@@ -272,7 +277,8 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
       executorRef,
       judger?.id,
       name,
-      needsRuntime,
+      needsSandbox,
+      hasChain,
       onSaved,
       status,
       submitting,
@@ -422,7 +428,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
               />
             </FormField>
 
-            {RUNTIME_BOUND_TYPES.includes(typeValue) ? (
+            {SANDBOX_BOUND_TYPES.includes(typeValue) ? (
               <Callout tone="info">
                 这种判题方式必须在判题私有环境里跑,下面的判题环境是必填的。
               </Callout>
@@ -434,7 +440,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
               />
             )}
 
-            {needsRuntime ? (
+            {needsSandbox ? (
               <div className="flex flex-col gap-4 rounded-md bg-surface-hover p-4">
                 <div>
                   <p className="text-base text-ink">判题环境</p>
@@ -453,7 +459,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                   toolsHelper="判题执行时需要用到的工具,不需要就都不选"
                 />
 
-                <FormField
+                {hasChain && <FormField
                   label="初始链状态名称"
                   htmlFor={`${fieldId}-genesis`}
                   required
@@ -469,7 +475,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                     onBlur={() => validate(['genesisRef'])}
                     onChange={(event) => setGenesisRef(event.target.value)}
                   />
-                </FormField>
+                </FormField>}
               </div>
             ) : null}
 
@@ -510,7 +516,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                   ]}
                 />
               </div>
-            ) : editing && needsRuntime ? (
+            ) : editing && needsSandbox ? (
               <Callout tone="info">判题环境尚未准备完成，完成后会显示已锁定的环境和镜像。</Callout>
             ) : null}
 
@@ -555,7 +561,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                       id={`${fieldId}-exec-target`}
                       className="font-mono text-sm"
                       value={execTarget}
-                      placeholder="sandbox/testcase-evm"
+                      placeholder="workspace/testcase-evm"
                       invalid={Boolean(errors.execTarget)}
                       onBlur={() => validate(['execTarget'])}
                       onChange={(event) => setExecTarget(event.target.value)}
@@ -636,7 +642,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
               type="submit"
               variant="primary"
               loading={submitting}
-              disabled={needsRuntime && compositionDeclarationError(declaration) !== undefined}
+              disabled={needsSandbox && compositionDeclarationError(declaration) !== undefined}
             >
               {editing ? '保存配置' : '登记判题器'}
             </Button>
@@ -652,7 +658,6 @@ function emptyComposition(): JudgerRequest['composition'] {
   return {
     id: '',
     runtimes: [],
-    workspace_runtime_instance: '',
     access_profile: SANDBOX_ACCESS_PROFILE.JUDGE_PRIVATE,
   }
 }

@@ -2,6 +2,8 @@
 FROM ghcr.io/coder/code-server:4.126.0@sha256:e1f03b5faaefd63ba6c7173a5290c6ec0526ac907f23acfe6bc949dd965279e4 AS upstream
 
 FROM node:22-trixie-slim@sha256:4228fca437e45714a3ebd1d4ecd1dcc583cf79f5a940aa025e286b472d93b67c AS patched
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "tool/code-server requires linux/amd64" >&2; exit 1; }
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY

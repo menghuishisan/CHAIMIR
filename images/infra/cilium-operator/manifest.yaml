@@ -21,7 +21,6 @@ upstream:
   source_repository: https://github.com/cilium/cilium
   version: v1.20.1
   source_commit: 7d68cfb394f2960e10aa72e76d0d51e66c1b2ebc
-  builder_arg: CILIUM_BUILDER_IMAGE
   source_security_overrides:
     golang.org/x/text: v0.39.0
   reuse_policy: rebuild-generic-operator-only
@@ -59,6 +58,8 @@ selftest:
         - /usr/bin/cilium-operator-generic
         - --version
 build:
+  sources:
+    CILIUM_BUILDER_IMAGE: infra/cilium-builder
   context: images/infra
   dockerfile: cilium-operator/Dockerfile
 supply_chain:

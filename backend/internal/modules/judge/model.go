@@ -43,18 +43,18 @@ type JudgeTask struct {
 	InputSnapshot     JudgeInputSnapshot
 	SandboxMode       int16
 	TargetSandboxRef  string
-	// runtimeInstance 只在执行期从 M2 现场快照取得，不持久化或覆盖判题器快照。
-	runtimeInstance string
-	accessProfile   contracts.SandboxAccessProfile
-	Priority        int16
-	Status          int16
-	RetryCount      int32
-	MaxRetries      int32
-	LastError       string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
-	LeaseToken      string
-	LeaseUntil      time.Time
+	// runtimeInstances 只在执行期从 M2 现场快照取得，不持久化或覆盖判题器快照。
+	runtimeInstances []string
+	accessProfile    contracts.SandboxAccessProfile
+	Priority         int16
+	Status           int16
+	RetryCount       int32
+	MaxRetries       int32
+	LastError        string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+	LeaseToken       string
+	LeaseUntil       time.Time
 }
 
 // JudgeResultDetail 是可解释结果中的一项脱敏详情。

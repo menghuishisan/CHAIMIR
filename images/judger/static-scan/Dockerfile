@@ -7,6 +7,8 @@ FROM ghcr.io/foundry-rs/foundry:v1.7.1@sha256:bdc584033cefab8be282c7f57c263cda42
 FROM ${SLITHER_IMAGE} AS solc-source
 
 FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "judger/static-scan requires linux/amd64" >&2; exit 1; }
 
 ARG HTTP_PROXY
 ARG HTTPS_PROXY

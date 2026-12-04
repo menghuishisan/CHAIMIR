@@ -5,6 +5,7 @@ ARG HTTPS_PROXY
 ARG NO_PROXY
 
 FROM ${GO_BUILDER_IMAGE} AS kubo-build
+ARG TARGETARCH
 
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
@@ -38,10 +39,11 @@ RUN --mount=type=cache,target=/go/pkg,uid=1000,gid=1000 \
         sleep $((attempt * 5)); \
     done \
     && go mod tidy \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/ipfs ./cmd/ipfs \
-    && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/chaimir-ipfs-config-init ./cmd/chaimir-ipfs-config-init
+    && CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/ipfs ./cmd/ipfs \
+    && CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/chaimir-ipfs-config-init ./cmd/chaimir-ipfs-config-init
 
 FROM ${GO_BUILDER_IMAGE} AS entrypoint-build
+ARG TARGETARCH
 
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
@@ -51,7 +53,7 @@ ARG GO_MODULE_PROXY=
 WORKDIR /src
 COPY entrypoint.go .
 RUN export http_proxy="${HTTP_PROXY}" https_proxy="${HTTPS_PROXY}" no_proxy="${NO_PROXY}" \
-    && GO111MODULE=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ./chaimir-ipfs-entrypoint ./entrypoint.go
+    && GO111MODULE=off CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o ./chaimir-ipfs-entrypoint ./entrypoint.go
 
 FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40 AS dirs
 RUN mkdir -p /out/runtime-state/ipfs /out/workspace

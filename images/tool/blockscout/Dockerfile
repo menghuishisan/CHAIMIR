@@ -5,6 +5,8 @@ ARG BLOCKSCOUT_SOURCE_URL=https://github.com/blockscout/blockscout/archive/refs/
 ARG BLOCKSCOUT_SOURCE_SHA256=223e504a3fd48157b90e0a6fb4ac6dc6432b7acfb19cbf7e0e99d7798413cf5e
 
 FROM ${BLOCKSCOUT_BUILD_IMAGE} AS blockscout-deps
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "tool/blockscout requires linux/amd64" >&2; exit 1; }
 
 ARG BLOCKSCOUT_SOURCE_URL
 ARG BLOCKSCOUT_SOURCE_SHA256

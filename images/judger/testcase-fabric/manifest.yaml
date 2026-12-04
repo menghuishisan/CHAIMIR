@@ -42,7 +42,7 @@ judger:
   genesis_ref: genesis/fabric/platform-selftest.json
   command:
     - run-fabric-tests
-  exec_target: sandbox/testcase-fabric
+  exec_target: workspace/testcase-fabric
   sidecar_command:
     - sleep
     - "2147483647"
@@ -80,6 +80,9 @@ resources:
   ephemeral_storage_limit: 4Gi
   timeout_seconds: 180
 build:
+  sources:
+    JUDGE_MIN_IMAGE: base/judge-min
+    FABRIC_TOOLS_IMAGE: base/fabric-tools
   context: images/judger/testcase-fabric
   dockerfile: Dockerfile
 selftest:

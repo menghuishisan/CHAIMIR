@@ -59,6 +59,7 @@ WORKDIR /src/prometheus
 RUN scripts/compress_assets.sh
 
 FROM ${GO_BUILDER_IMAGE} AS build
+ARG TARGETARCH
 
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
@@ -87,13 +88,13 @@ RUN --mount=type=cache,target=/go/pkg,uid=1000,gid=1000 \
     done \
     && common_ldflags="-s -w -X github.com/prometheus/common/version.Version=${PROMETHEUS_VERSION} -X github.com/prometheus/common/version.Revision=${PROMETHEUS_COMMIT} -X github.com/prometheus/common/version.Branch=HEAD -X github.com/prometheus/common/version.BuildUser=chaimir -X github.com/prometheus/common/version.BuildDate=19700101-00:00:00" \
     && ( \
-        timeout 1800 env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOMAXPROCS=1 go build -p=1 -tags netgo,builtinassets -trimpath -ldflags="${common_ldflags}" -o /out/prometheus ./cmd/prometheus & \
+        timeout 1800 env CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" GOMAXPROCS=1 go build -p=1 -tags netgo,builtinassets -trimpath -ldflags="${common_ldflags}" -o /out/prometheus ./cmd/prometheus & \
         build_pid=$!; \
         while kill -0 "$build_pid" 2>/dev/null; do echo "prometheus-go-build heartbeat"; sleep 30; done; \
         wait "$build_pid" \
     ) \
     && ( \
-        timeout 1800 env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOMAXPROCS=1 go build -p=1 -tags netgo,builtinassets -trimpath -ldflags="${common_ldflags}" -o /out/promtool ./cmd/promtool & \
+        timeout 1800 env CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" GOMAXPROCS=1 go build -p=1 -tags netgo,builtinassets -trimpath -ldflags="${common_ldflags}" -o /out/promtool ./cmd/promtool & \
         build_pid=$!; \
         while kill -0 "$build_pid" 2>/dev/null; do echo "prometheus-promtool-build heartbeat"; sleep 30; done; \
         wait "$build_pid" \

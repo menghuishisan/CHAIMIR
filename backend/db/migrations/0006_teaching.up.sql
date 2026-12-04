@@ -338,7 +338,6 @@ CREATE INDEX IF NOT EXISTS idx_chapter_course_sort ON chapter(tenant_id, course_
 CREATE INDEX IF NOT EXISTS idx_lesson_chapter_sort ON lesson(tenant_id, chapter_id, sort) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_course_member_student ON course_member(tenant_id, student_id);
 CREATE INDEX IF NOT EXISTS idx_assignment_course ON assignment(tenant_id, course_id, status) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_assignment_item_assignment ON assignment_item(tenant_id, assignment_id, seq);
 CREATE INDEX IF NOT EXISTS idx_submission_assignment_student ON submission(tenant_id, assignment_id, student_id);
 CREATE INDEX IF NOT EXISTS idx_submission_outbox_status ON submission_judge_outbox(tenant_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_lesson_progress_student ON lesson_progress(tenant_id, student_id);

@@ -269,24 +269,23 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 		} else if !proven {
 			reason = "运行时镜像缺少当前环境不可变证明"
 		} else {
-			workspaceImage, workspaceProven := sandboxConfig.AttestedImage("tool/workspace")
 			archiveImage, archiveProven := sandboxConfig.AttestedImage("base/judge-min")
-			if !workspaceProven {
-				reason = "平台工作区能力镜像缺少不可变证明"
-			} else if !archiveProven {
+			if !archiveProven {
 				reason = "平台私有归档能力镜像缺少不可变证明"
 			} else {
-				adapterSpec, err = genericRuntimeAdapterSpec(m, imageURL, workspaceImage, archiveImage, sandboxConfig)
+				adapterSpec, err = genericRuntimeAdapterSpec(m, imageURL, archiveImage, sandboxConfig)
 				if err != nil {
 					return fmt.Errorf("生成运行时 %s 适配器失败: %w", m.Name, err)
 				}
 				if m.Runtime.AdapterLevel >= sandbox.RuntimeAdapterLevelStandard {
 					if capabilityReason := runtimeManifestCapabilityReason(m); capabilityReason != "" {
 						reason = capabilityReason
+						adapterSpec = nil
 					}
 				}
 			}
 		}
+		queueSelftest := adapterSpec != nil && status == sandbox.RuntimeStatusOnboarding
 		if adapterSpec == nil {
 			adapterSpec = map[string]any{"disabled_reason": reason}
 		}
@@ -295,7 +294,9 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 			return fmt.Errorf("编码运行时适配器状态失败: %w", err)
 		}
 		result := "pending"
-		if status == 3 {
+		if queueSelftest {
+			result = sandbox.RuntimeSelftestResultQueued
+		} else if status == sandbox.RuntimeStatusDisabled {
 			result = "blocked"
 		}
 		detail, err := json.Marshal(map[string]any{"result": result, "reason": reason})
@@ -571,12 +572,12 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 		// 未就绪记录仅在唯一快照的 Spec 保留声明,无摘要时不得执行。
 		resource = execution
 		if proven {
-			ready, readyErr := platformRuntimeReadyForJudger(ctx, database, composition.Runtimes[0].Code)
+			pending, readyErr := pendingJudgerRuntime(ctx, database, composition.Runtimes)
 			if readyErr != nil {
 				return fmt.Errorf("读取判题器 %s 运行时状态失败: %w", m.Name, readyErr)
 			}
-			if ready {
-				snapshot, compileErr := sandbox.CompilePlatformSandboxComposition(ctx, store, composition, platformPrivateSidecars(execution.ExecutionSidecars))
+			if pending == "" {
+				snapshot, compileErr := sandbox.CompilePlatformSandboxComposition(ctx, store, sandboxConfig, composition, platformPrivateSidecars(execution.ExecutionSidecars))
 				if compileErr != nil {
 					return fmt.Errorf("编译判题器 %s 组合快照失败: %w", m.Name, compileErr)
 				}
@@ -584,7 +585,7 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 				execution.DisabledReason = "判题器等待平台自检"
 				resource = execution
 			} else {
-				resource.DisabledReason = fmt.Sprintf("运行时 %s 尚未完成平台自检", composition.Runtimes[0].Code)
+				resource.DisabledReason = fmt.Sprintf("运行时 %s 尚未完成平台自检", pending)
 			}
 		} else {
 			resource.DisabledReason = "判题器镜像缺少当前环境不可变证明"
@@ -597,7 +598,7 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 		resource: judge.JudgerResourceSpec{TimeoutSec: 30},
 	})
 	onchainResource := judge.JudgerResourceSpec{}
-	onchainComposition := contracts.SandboxCompositionSpec{ID: "judge:onchain-assert", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: platformRuntimeImageVersion(sandboxConfig, "evm-foundry")}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
+	onchainComposition := contracts.SandboxCompositionSpec{ID: "judge:onchain-assert", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: platformRuntimeImageVersion(sandboxConfig, "evm-foundry")}}, AccessProfile: contracts.SandboxAccessJudgePrivate}
 	genesisRef := strings.TrimSpace(genesisRefs["testcase-evm"])
 	if genesisRef == "" {
 		return fmt.Errorf("onchain-assert 缺少 testcase-evm manifest 的 genesis_ref")
@@ -607,12 +608,12 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 		GenesisRef:          genesisRef, TimeoutSec: 60, MaxRetries: 1,
 		DisabledReason: "判题环境尚未准备完成",
 	}
-	ready, err := platformRuntimeReadyForJudger(ctx, database, onchainComposition.Runtimes[0].Code)
+	pending, err := pendingJudgerRuntime(ctx, database, onchainComposition.Runtimes)
 	if err != nil {
 		return fmt.Errorf("读取链上断言运行时状态失败: %w", err)
 	}
-	if ready {
-		snapshot, compileErr := sandbox.CompilePlatformSandboxComposition(ctx, store, onchainComposition, nil)
+	if pending == "" {
+		snapshot, compileErr := sandbox.CompilePlatformSandboxComposition(ctx, store, sandboxConfig, onchainComposition, nil)
 		if compileErr != nil {
 			return fmt.Errorf("编译链上断言组合快照失败: %w", compileErr)
 		}
@@ -626,7 +627,19 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 			if marshalErr != nil {
 				return fmt.Errorf("编码判题器 %s 执行事实失败: %w", item.code, marshalErr)
 			}
-			if err := execJSON(ctx, tx, `INSERT INTO judger (id,code,name,type,executor_ref,runtime_required,default_timeout_sec,resource_spec,selftest_status,status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,2) ON CONFLICT (code) DO UPDATE SET name=EXCLUDED.name,type=EXCLUDED.type,executor_ref=EXCLUDED.executor_ref,runtime_required=EXCLUDED.runtime_required,default_timeout_sec=EXCLUDED.default_timeout_sec,resource_spec=CASE WHEN (judger.resource_spec - 'disabled_reason') IS NOT DISTINCT FROM (EXCLUDED.resource_spec - 'disabled_reason') THEN judger.resource_spec ELSE EXCLUDED.resource_spec END,selftest_status=CASE WHEN (judger.resource_spec - 'disabled_reason') IS DISTINCT FROM (EXCLUDED.resource_spec - 'disabled_reason') THEN 1 ELSE judger.selftest_status END,status=CASE WHEN (judger.resource_spec - 'disabled_reason') IS DISTINCT FROM (EXCLUDED.resource_spec - 'disabled_reason') THEN 2 ELSE judger.status END,updated_at=now()`, item.id, item.code, item.name, item.typ, item.executorRef, item.runtimeNeeded, item.defaultTimeout, resourceJSON); err != nil {
+			if err := execJSON(ctx, tx, `
+INSERT INTO judger (id,code,name,type,executor_ref,runtime_required,default_timeout_sec,resource_spec,selftest_status,status)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,2)
+ON CONFLICT (code) DO UPDATE SET
+  name=EXCLUDED.name, type=EXCLUDED.type, executor_ref=EXCLUDED.executor_ref,
+  runtime_required=EXCLUDED.runtime_required, default_timeout_sec=EXCLUDED.default_timeout_sec,
+  (resource_spec, selftest_status, status) = (
+    SELECT CASE WHEN changed THEN EXCLUDED.resource_spec ELSE judger.resource_spec END,
+           CASE WHEN changed THEN EXCLUDED.selftest_status ELSE judger.selftest_status END,
+           CASE WHEN changed THEN EXCLUDED.status ELSE judger.status END
+    FROM (SELECT (judger.type, judger.executor_ref, judger.runtime_required, judger.default_timeout_sec, judger.resource_spec - 'disabled_reason')
+      IS DISTINCT FROM (EXCLUDED.type, EXCLUDED.executor_ref, EXCLUDED.runtime_required, EXCLUDED.default_timeout_sec, EXCLUDED.resource_spec - 'disabled_reason') AS changed) AS execution
+  ), updated_at=now()`, item.id, item.code, item.name, item.typ, item.executorRef, item.runtimeNeeded, item.defaultTimeout, resourceJSON); err != nil {
 				return fmt.Errorf("同步判题器 %s 失败: %w", item.code, err)
 			}
 		}
@@ -634,36 +647,26 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 	})
 }
 
-// platformJudgerManifestForCode 从镜像 manifest 读取指定判题器,保证业务种子复用同一材料契约。
-func platformJudgerManifestForCode(root, code string) (platformJudgerManifest, error) {
-	code = strings.TrimSpace(code)
-	if code == "" {
-		return platformJudgerManifest{}, fmt.Errorf("判题器 code 不能为空")
+// pendingJudgerRuntime 返回首个待自检的链实例。零链组合可以直接编译。
+func pendingJudgerRuntime(ctx context.Context, database *db.DB, runtimes []contracts.CompositionRuntimeRef) (string, error) {
+	if len(runtimes) == 0 {
+		return "", nil
 	}
-	path := filepath.Join(root, "judger", code, "manifest.yaml")
-	var manifest platformJudgerManifest
-	if err := readPlatformManifest(path, &manifest); err != nil {
-		return platformJudgerManifest{}, err
-	}
-	if manifest.Category != "judger" || manifest.Name != code || manifest.Image != "judger/"+code {
-		return platformJudgerManifest{}, fmt.Errorf("判题器 manifest 标识不一致: %s", path)
-	}
-	if strings.TrimSpace(manifest.Judger.GenesisRef) == "" {
-		return platformJudgerManifest{}, fmt.Errorf("判题器 %s 未声明 genesis_ref", code)
-	}
-	return manifest, nil
-}
-
-// platformRuntimeReadyForJudger 判断运行时是否已完成真实平台自检，未通过时不得冻结判题器快照。
-func platformRuntimeReadyForJudger(ctx context.Context, database *db.DB, code string) (bool, error) {
-	var status, selftestStatus int16
+	var pending string
 	err := database.WithPrivilegedModuleTx(ctx, "sandbox", func(ctx context.Context, tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `SELECT status,selftest_status FROM runtime WHERE code=$1`, strings.TrimSpace(code)).Scan(&status, &selftestStatus)
+		for _, runtime := range runtimes {
+			var ready bool
+			if err := tx.QueryRow(ctx, `SELECT status=1 AND selftest_status=2 FROM runtime WHERE code=$1`, runtime.Code).Scan(&ready); err != nil {
+				return err
+			}
+			if !ready {
+				pending = runtime.Code
+				break
+			}
+		}
+		return nil
 	})
-	if err != nil {
-		return false, err
-	}
-	return status == 1 && selftestStatus == 2, nil
+	return pending, err
 }
 
 // platformJudgerResourceSpec 把判题器 manifest 转成待编译的组合声明和受控执行策略。
@@ -672,9 +675,6 @@ func platformJudgerResourceSpec(sandboxConfig config.SandboxConfig, manifest pla
 		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("manifest 未声明 judger.type")
 	}
 	runtimeCode := strings.TrimSpace(manifest.Judger.RuntimeCode)
-	if runtimeCode == "" {
-		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("manifest 未声明 judger.runtime_code")
-	}
 	if !workload.ValidNonShellCommand(manifest.Judger.Command) {
 		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("manifest 未声明有效 judger.command")
 	}
@@ -689,12 +689,12 @@ func platformJudgerResourceSpec(sandboxConfig config.SandboxConfig, manifest pla
 		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("判题器必须声明 selftest.commands")
 	}
 	genesisRef := strings.TrimSpace(manifest.Judger.GenesisRef)
-	if genesisRef == "" {
-		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("manifest 未声明 judger.genesis_ref")
+	if (genesisRef == "") != (runtimeCode == "") {
+		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("judger.genesis_ref 和 judger.runtime_code 必须同时声明或同时省略")
 	}
 	execTarget := strings.TrimSpace(manifest.Judger.ExecTarget)
-	if execTarget == "" {
-		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("manifest 未声明 judger.exec_target")
+	if execTarget != "workspace/"+manifest.Name {
+		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("judger.exec_target 必须指向工作区中的判题容器")
 	}
 	if manifest.Resources.TimeoutSeconds <= 0 {
 		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("manifest 未声明有效 resources.timeout_seconds")
@@ -719,7 +719,10 @@ func platformJudgerResourceSpec(sandboxConfig config.SandboxConfig, manifest pla
 		EphemeralMounts:        []workload.EphemeralMountSpec{{Name: "judge-workdir", MountPath: "/judge"}, {Name: "judge-tmp", MountPath: "/tmp"}},
 		PrepullCommand:         prepullCommand,
 	}
-	composition := contracts.SandboxCompositionSpec{ID: "judge:" + manifest.Name, Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: runtimeCode, ImageVersion: platformRuntimeImageVersion(sandboxConfig, runtimeCode)}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
+	composition := contracts.SandboxCompositionSpec{ID: "judge:" + manifest.Name, AccessProfile: contracts.SandboxAccessJudgePrivate}
+	if runtimeCode != "" {
+		composition.Runtimes = []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: runtimeCode, ImageVersion: platformRuntimeImageVersion(sandboxConfig, runtimeCode)}}
+	}
 	return composition, judge.JudgerResourceSpec{
 		CompositionSnapshot: contracts.SandboxCompositionSnapshot{Spec: composition},
 		GenesisRef:          genesisRef,

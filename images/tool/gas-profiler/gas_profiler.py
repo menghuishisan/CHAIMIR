@@ -16,11 +16,15 @@ def load_gas_values(raw: str) -> list[int]:
         receipts = payload
     elif isinstance(payload, dict) and isinstance(payload.get("receipts"), list):
         receipts = payload["receipts"]
+    elif isinstance(payload, dict) and "receipts" not in payload:
+        receipts = [payload]
     else:
-        raise ValueError("input must be a receipt array or an object with a receipts array")
+        raise ValueError("expected a receipt, chain action result, or receipt array")
 
     values: list[int] = []
     for item in receipts:
+        if isinstance(item, dict) and "receipt" in item:
+            item = item["receipt"]
         if not isinstance(item, dict) or "gasUsed" not in item:
             raise ValueError("every receipt must contain gasUsed")
         value = item["gasUsed"]

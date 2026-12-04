@@ -178,6 +178,9 @@ resources:
   memory_limit: 2Gi
   ephemeral_storage_limit: 2Gi
 build:
+  sources:
+    FABRIC_TOOLS_IMAGE: base/fabric-tools
+    GO_BUILDER_IMAGE: base/go-builder
   context: images/tool/fabric-explorer
   dockerfile: Dockerfile
 selftest:

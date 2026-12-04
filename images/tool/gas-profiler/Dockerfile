@@ -7,8 +7,8 @@ LABEL org.opencontainers.image.description="Chaimir gas profiler command line to
 # 基础镜像的系统库必须显式锁定到 Trivy 修复版本，避免已知漏洞进入工具运行时。
 RUN apk add --no-cache --timeout 300 \
     libuuid=2.42.3-r1 \
-    libcrypto3=3.5.8-r0 \
-    libssl3=3.5.8-r0
+    libcrypto3=3.5.10-r0 \
+    libssl3=3.5.10-r0
 
 RUN addgroup -S -g 1000 chaimir \
     && adduser -S -u 1000 -G chaimir -h /workspace chaimir

@@ -19,7 +19,6 @@ source:
   type: platform-built
 upstream:
   reuse_policy: build-base-runtime
-  builder: base/node-builder
 data_driven: false
 capabilities:
   - simulation-isolated-execution
@@ -71,6 +70,8 @@ resources:
   max_input_bytes: 52428800
   max_output_bytes: 4194304
 build:
+  sources:
+    NODE_BUILDER_IMAGE: base/node-builder
   context: ../../..
   dockerfile: images/sim/package-runner/Dockerfile
 selftest:

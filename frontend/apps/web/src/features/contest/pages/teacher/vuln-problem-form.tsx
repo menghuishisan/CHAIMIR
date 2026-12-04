@@ -1,6 +1,6 @@
 // 按服务端草稿恢复漏洞题编辑，暂存初始化、攻击、断言和运行环境。
 
-import { useId } from 'react'
+import { useId, useRef, useState } from 'react'
 import { Bug, Plus, Trash2 } from 'lucide-react'
 import {
   VulnRuntimeMode,
@@ -32,7 +32,10 @@ import { api } from '../../../../app/api'
 import { useAsyncResource } from '../../../../hooks'
 import { ResourceState } from '../../../../components/ResourceState'
 import { UnsavedChangesGuard } from '../../../../components/UnsavedChangesGuard'
-import { CompositionDeclarationFields } from '../../../sandbox/components/CompositionDeclarationFields'
+import { PublicMaterialsField } from '../../../sandbox/components/PublicMaterialsField'
+import { initializationTargets } from '../../../sandbox/initializationTargets'
+import { useOrchestrationCatalog } from '../../../sandbox/useOrchestrationCatalog'
+import { CompositionCatalogFields } from '../../../sandbox/components/CompositionDeclarationFields'
 import {
   vulnAssertOpLabel,
   vulnChainOpLabel,
@@ -82,8 +85,16 @@ export function VulnProblemFormModal(props: VulnProblemFormModalProps) {
 /** 编辑完整服务端草稿，半成品自动暂存，关闭前等待当前写回。 */
 function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemFormModalProps & { problem: VulnProblem }) {
   const fieldId = useId()
+  const [uploading, setUploading] = useState(false)
+  const uploadActive = useRef(false)
+  function setUploadBusy(busy: boolean) {
+    uploadActive.current = busy
+    setUploading(busy)
+  }
+  const catalog = useOrchestrationCatalog()
   const draft = useVulnProblemDraft(problem)
   const { title, judgerCode, maxScore, sourceId, externalRef, level, runtimeMode, description, contractSource, forkBlock, initSteps, positiveSteps, assertions, declaration } = draft.fields
+  const targets = initializationTargets(declaration.runtimes, catalog.resource.data?.runtimes ?? [])
   // 同一编辑入口负责记录未同步输入，避免各字段分别维护保存逻辑。
   function change<K extends keyof VulnProblemFields>(key: K) {
     return (value: VulnProblemFields[K]) => draft.update({ [key]: value })
@@ -111,18 +122,22 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
   }
 
   // 手动保存与自动保存共用队列，失败时继续保留输入。
+  async function saveWithMaterials() {
+    return !uploadActive.current && await draft.save() && !uploadActive.current
+  }
+
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (await draft.save()) toast.success('草稿已保存')
+    if (await saveWithMaterials()) toast.success('草稿已保存')
   }
 
   async function close() {
-    if (await draft.save()) { onSaved(); onClose() }
+    if (await saveWithMaterials()) { onSaved(); onClose() }
   }
 
   return (
     <Drawer open onOpenChange={(open) => !open && void close()}>
-      <UnsavedChangesGuard when={draft.dirty} description="尚未同步的编辑仅保留在本机，保存后可在其他设备继续。" onSave={draft.save} />
+      <UnsavedChangesGuard when={draft.dirty || uploading} description="尚未同步的编辑仅保留在本机，保存后可在其他设备继续。" onSave={uploading ? undefined : saveWithMaterials} />
       <DrawerContent size="wide">
         <DrawerHeader>
           <DrawerTitle>编辑漏洞题</DrawerTitle>
@@ -132,7 +147,7 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
         </DrawerHeader>
         <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
           <DrawerBody className="flex flex-col gap-4">
-            <p role="status" className="text-sm text-ink-sub">{draft.status === 'saved' ? '已保存到服务器' : draft.status === 'saving' ? '正在保存' : '还有编辑尚未同步到服务器'}</p>
+            <p role="status" className="text-sm text-ink-sub">{uploading ? '正在上传材料' : draft.status === 'saved' ? '已保存到服务器' : draft.status === 'saving' ? '正在保存' : '还有编辑尚未同步到服务器'}</p>
             {draft.error ? <Callout tone="danger">{draft.error}</Callout> : null}
             {draft.cacheError ? <Callout tone="warning">{draft.cacheError}</Callout> : null}
             {draft.status === 'conflict' ? <Callout tone="warning" title="草稿已有更新">
@@ -264,7 +279,11 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
               />
             </FormField>
 
+            <CompositionCatalogFields catalog={catalog} idPrefix={`${fieldId}-composition`} value={declaration} onChange={change('declaration')} toolsHelper="选择预验证需要的运行环境和工具，未选完也可暂存。" />
+
             <ChainStepEditor
+              targets={targets}
+              implicitInstance={declaration.runtimes.length === 1 ? declaration.runtimes[0]?.instanceCode : undefined}
               title="初始化步骤"
               description="预验证开始时先执行这些步骤,把环境准备到漏洞可被触发的状态。正向与反向验证都会执行。"
               steps={initSteps}
@@ -280,19 +299,19 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
 
             <AssertionEditor assertions={assertions} error={errors.assertions} onChange={setAssertions} />
 
-            <CompositionDeclarationFields idPrefix={`${fieldId}-composition`} value={declaration} onChange={change('declaration')} toolsHelper="选择预验证需要的运行环境和工具，未选完也可暂存。" />
+            <PublicMaterialsField id={`${fieldId}-public-material`} declaration={declaration} setDeclaration={draft.setDeclaration} busy={uploading} onBusyChange={setUploadBusy} />
 
             {errors.steps ? <Callout tone="danger">{errors.steps}</Callout> : null}
             </fieldset>
           </DrawerBody>
           <DrawerFooter>
-            <Button type="button" variant="outline" onClick={() => void close()}>
+            <Button type="button" variant="outline" disabled={uploading} onClick={() => void close()}>
               保存并关闭
             </Button>
-            <Button type="submit" variant="primary" loading={draft.status === 'saving'} disabled={draft.status === 'conflict'}>
+            <Button type="submit" variant="primary" loading={draft.status === 'saving'} disabled={uploading || draft.status === 'conflict'}>
               保存草稿
             </Button>
-            {draft.dirty ? <Button type="button" variant="ghost" onClick={() => { onSaved(); onClose() }}>稍后继续</Button> : null}
+            {draft.dirty ? <Button type="button" variant="ghost" disabled={uploading} onClick={() => { onSaved(); onClose() }}>稍后继续</Button> : null}
           </DrawerFooter>
         </form>
       </DrawerContent>
@@ -301,6 +320,8 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
 }
 
 interface ChainStepEditorProps {
+  targets?: ReturnType<typeof initializationTargets>
+  implicitInstance?: string
   title: string
   description: string
   steps: ChainStep[]
@@ -308,8 +329,10 @@ interface ChainStepEditorProps {
 }
 
 // 部署与交易参数由运行时适配器定义，保留 JSON 输入。
-function ChainStepEditor({ title, description, steps, onChange }: ChainStepEditorProps) {
+function ChainStepEditor({ title, description, steps, onChange, targets, implicitInstance }: ChainStepEditorProps) {
   const fieldId = useId()
+  const addStep = (runtimeInstance: string, op: VulnChainOp) => onChange([...steps, { runtimeInstance, op, payload: '{}', target: '' }])
+  const targetOptions = targets?.map(({ instance }) => ({ value: instance, label: instance }))
 
   return (
     <div className="flex flex-col gap-3 rounded-md bg-surface-hover p-4">
@@ -318,75 +341,95 @@ function ChainStepEditor({ title, description, steps, onChange }: ChainStepEdito
           <p className="text-base text-ink">{title}</p>
           <p className="text-sm text-ink-sub">{description}</p>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          leftIcon={Plus}
-          onClick={() => onChange([...steps, { runtimeInstance: '', op: VULN_CHAIN_OPS[0], payload: '{}', target: '' }])}
-        >
-          添加步骤
-        </Button>
+        {targets && targets.length > 1 ? (
+          <Select aria-label="为链实例添加初始化步骤" placeholder="为链实例添加步骤" value="" options={targetOptions ?? []}
+            onValueChange={(name) => {
+              const target = targets.find((item) => item.instance === name)
+              const operation = target?.operations[0]
+              if (operation) addStep(name, operation)
+            }} />
+        ) : (
+          <Button variant="outline" size="sm" leftIcon={Plus} disabled={targets?.length === 0}
+            onClick={() => addStep(targets?.[0]?.instance ?? '', targets?.[0]?.operations[0] ?? VULN_CHAIN_OPS[0])}>
+            添加步骤
+          </Button>
+        )}
       </div>
 
       {steps.length === 0 ? (
-        <p className="text-sm text-ink-sub">没有步骤。这一段可以留空。</p>
+        <p className="text-sm text-ink-sub">{targets?.length === 0 ? '选择可用的链实例和镜像版本后，可以添加初始化步骤。' : '没有步骤。这一段可以留空。'}</p>
       ) : (
         <div className="flex flex-col divide-y divide-line">
-          {steps.map((step, index) => (
-            <div key={index} className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0">
-              <div className="flex flex-wrap items-end gap-3">
-                <Badge tone="neutral">第 {index + 1} 步</Badge>
-                <FormField label="操作" htmlFor={`${fieldId}-op-${index}`} className="mb-0 flex-1">
-                  <Select
-                    id={`${fieldId}-op-${index}`}
-                    options={VULN_CHAIN_OPS.map((op) => ({ value: op, label: vulnChainOpLabel(op) }))}
-                    value={step.op}
-                    onValueChange={(value) =>
-                      onChange(steps.map((item, i) => (i === index ? { ...item, op: value as VulnChainOp } : item)))
-                    }
+          {steps.map((step, index) => {
+            const name = step.runtimeInstance || implicitInstance || ''
+            const target = targets?.find((item) => item.instance === name)
+            const operations: readonly VulnChainOp[] = targets ? target?.operations ?? [] : VULN_CHAIN_OPS
+            const supported = operations.includes(step.op)
+            return (
+              <div key={index} className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0">
+                <div className="flex flex-wrap items-end gap-3">
+                  <Badge tone="neutral">第 {index + 1} 步</Badge>
+                  <FormField label="操作" htmlFor={`${fieldId}-op-${index}`} className="mb-0 flex-1">
+                    <Select
+                      id={`${fieldId}-op-${index}`}
+                      options={[
+                        ...operations.map((op) => ({ value: op, label: vulnChainOpLabel(op) })),
+                        ...(!supported ? [{ value: step.op, label: `${vulnChainOpLabel(step.op)}（当前不可用）`, disabled: true }] : []),
+                      ]}
+                      disabled={!operations.length} invalid={!supported}
+                      value={step.op}
+                      onValueChange={(value) =>
+                        onChange(steps.map((item, i) => (i === index ? { ...item, op: value as VulnChainOp } : item)))
+                      }
+                    />
+                  </FormField>
+                  <IconButton
+                    variant="ghost"
+                    size="sm"
+                    icon={Trash2}
+                    aria-label={`删除第 ${index + 1} 步`}
+                    onClick={() => onChange(steps.filter((_, i) => i !== index))}
                   />
-                </FormField>
-                <IconButton
-                  variant="ghost"
-                  size="sm"
-                  icon={Trash2}
-                  aria-label={`删除第 ${index + 1} 步`}
-                  onClick={() => onChange(steps.filter((_, i) => i !== index))}
-                />
+                </div>
+                {targets ? <FormField label="目标链" htmlFor={`${fieldId}-runtime-${index}`} className="mb-0"
+                  error={!target ? '请选择当前编排中可用的链实例' : !supported ? '所选镜像不支持该步骤，请更换操作或实例' : null}>
+                  <Select id={`${fieldId}-runtime-${index}`} value={name} placeholder="选择实例"
+                    options={[...(targetOptions ?? []), ...(!target && name ? [{ value: name, label: `${name}（不可用）`, disabled: true }] : [])]}
+                    onValueChange={(runtimeInstance) => onChange(steps.map((item, i) => i === index ? { ...item, runtimeInstance } : item))} />
+                </FormField> : <FormField label="目标链" htmlFor={`${fieldId}-runtime-${index}`} className="mb-0" helper="单链可留空自动选择；多链须填写编排中的目标链实例名称">
+                  <Input id={`${fieldId}-runtime-${index}`} value={step.runtimeInstance} onChange={(event) => onChange(steps.map((item, i) => i === index ? { ...item, runtimeInstance: event.target.value } : item))} />
+                </FormField>}
+                {step.op === 'query' ? (
+                  <FormField label="查询目标" htmlFor={`${fieldId}-target-${index}`} required className="mb-0" helper="填写要查询的合约、账户或链上对象" error={step.target.trim() === '' ? '请填写查询目标' : null}>
+                    <Input id={`${fieldId}-target-${index}`} value={step.target} onChange={(event) => onChange(steps.map((item, i) => i === index ? { ...item, target: event.target.value } : item))} />
+                  </FormField>
+                ) : step.op === 'reset' ? (
+                  <p className="text-xs text-ink-sub">这个操作不需要参数。</p>
+                ) : (
+                  <FormField
+                    label="参数"
+                    htmlFor={`${fieldId}-payload-${index}`}
+                    className="mb-0"
+                    helper="这一步需要传入的参数,格式由所选运行环境决定"
+                    error={isValidStep(step) ? undefined : '参数格式不正确,请按示例填写'}
+                  >
+                    <Textarea
+                      id={`${fieldId}-payload-${index}`}
+                      value={step.payload}
+                      rows={3}
+                      className="font-mono text-xs"
+                      invalid={!isValidStep(step)}
+                      onChange={(event) =>
+                        onChange(
+                          steps.map((item, i) => (i === index ? { ...item, payload: event.target.value } : item)),
+                        )
+                      }
+                    />
+                  </FormField>
+                )}
               </div>
-              <FormField label="目标链" htmlFor={`${fieldId}-runtime-${index}`} className="mb-0" helper="填写编排中的链实例名称；留空使用工作区所属链">
-                <Input id={`${fieldId}-runtime-${index}`} value={step.runtimeInstance} onChange={(event) => onChange(steps.map((item, i) => i === index ? { ...item, runtimeInstance: event.target.value } : item))} />
-              </FormField>
-              {step.op === 'query' ? (
-                <FormField label="查询目标" htmlFor={`${fieldId}-target-${index}`} required className="mb-0" helper="填写要查询的合约、账户或链上对象" error={step.target.trim() === '' ? '请填写查询目标' : null}>
-                  <Input id={`${fieldId}-target-${index}`} value={step.target} onChange={(event) => onChange(steps.map((item, i) => i === index ? { ...item, target: event.target.value } : item))} />
-                </FormField>
-              ) : step.op === 'reset' ? (
-                <p className="text-xs text-ink-sub">这个操作不需要参数。</p>
-              ) : (
-                <FormField
-                  label="参数"
-                  htmlFor={`${fieldId}-payload-${index}`}
-                  className="mb-0"
-                  helper="这一步需要传入的参数,格式由所选运行环境决定"
-                  error={isValidStep(step) ? undefined : '参数格式不正确,请按示例填写'}
-                >
-                  <Textarea
-                    id={`${fieldId}-payload-${index}`}
-                    value={step.payload}
-                    rows={3}
-                    className="font-mono text-xs"
-                    invalid={!isValidStep(step)}
-                    onChange={(event) =>
-                      onChange(
-                        steps.map((item, i) => (i === index ? { ...item, payload: event.target.value } : item)),
-                      )
-                    }
-                  />
-                </FormField>
-              )}
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
     </div>
@@ -442,7 +485,7 @@ function AssertionEditor({ assertions, error, onChange }: AssertionEditorProps) 
                 />
               </div>
 
-              <FormField label="目标链" htmlFor={`${fieldId}-runtime-${index}`} className="mb-0" helper="填写编排中的链实例名称；留空使用工作区所属链">
+              <FormField label="目标链" htmlFor={`${fieldId}-runtime-${index}`} className="mb-0" helper="单链可留空自动选择；多链须填写编排中的目标链实例名称">
                 <Input id={`${fieldId}-runtime-${index}`} value={assertion.runtimeInstance} onChange={(event) => patch(onChange, assertions, index, { runtimeInstance: event.target.value })} />
               </FormField>
 

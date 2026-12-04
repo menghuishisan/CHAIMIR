@@ -1,19 +1,19 @@
 import { useEffect, useState } from 'react'
 import { Play, RefreshCw } from 'lucide-react'
 import { SandboxToolStatus, type SandboxToolAccess } from '@chaimir/api-client'
-import { Button, FormField, Textarea } from '@chaimir/ui'
+import { Button, FormField, Select, Textarea } from '@chaimir/ui'
 import { appConfig } from '../../../../app/config'
-import { useFormValidation } from '../../../../hooks/useFormValidation'
+import { sandboxChainOperationLabel } from '../../../../utils/labels/sandbox'
 import { decodeUtf8Base64, encodeUtf8Base64 } from '../../../../utils/base64'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
-import { validCommand } from '../../dynamicSpec'
 import { isSandboxReadyForOperation } from '../../rules'
-import { CommandArgvFields } from '../CommandArgvFields'
+import type { WorkspaceChainResult } from './ChainPanel'
 import type { SandboxWorkspaceApi } from './types'
 
 interface CommandPanelProps {
   sandboxId: string
   workspaceApi: SandboxWorkspaceApi
+  lastChainResult?: WorkspaceChainResult
   tools: SandboxToolAccess[]
   available: boolean
   onReload: () => void
@@ -24,11 +24,12 @@ export function CommandPanel({
   sandboxId,
   workspaceApi,
   tools,
+  lastChainResult,
   available,
   onReload,
 }: CommandPanelProps) {
   const [selectedToolCode, setToolCode] = useState(tools[0]?.tool_code ?? '')
-  const [command, setCommand] = useState([''])
+  const [selectedCommand, setSelectedCommand] = useState('')
   const [stdin, setStdin] = useState('')
   const [execution, setExecution] = useState<{
     toolCode: string
@@ -41,17 +42,11 @@ export function CommandPanel({
   const toolReady = available && selectedTool?.status === SandboxToolStatus.READY
   const currentExecution = execution?.toolCode === toolCode ? execution : undefined
 
-  const { errors, validate } = useFormValidation(() => ({
-    command: !command[0]?.trim()
-      ? '请输入要执行的命令。'
-      : validCommand(command)
-        ? null
-        : '请填写完整参数，并移除不需要的空项。',
-  }))
+  const commands = selectedTool?.allowed_argv ?? []
+  const command = commands.find((argv) => JSON.stringify(argv) === selectedCommand) ?? commands[0]
 
   async function run() {
-    if (busy || !toolReady) return
-    if (!validate()) return
+    if (busy || !toolReady || !command) return
     setBusy(true)
     setExecution(undefined)
     try {
@@ -102,17 +97,20 @@ export function CommandPanel({
         />
       ) : null}
 
-      <CommandArgvFields
-        label="命令与参数"
-        value={command}
-        onChange={setCommand}
-        onBlur={() => validate(['command'])}
-        helper="先填写命令，再逐个添加参数；参数中的空格和引号会原样保留。"
-        error={errors.command}
-        required
-        onDark
-        disabled={!toolReady || busy}
-      />
+      <FormField label="可执行命令" onDark>
+        <Select
+          onDark
+          aria-label="可执行命令"
+          value={command ? JSON.stringify(command) : ''}
+          options={commands.map((argv) => ({
+            value: JSON.stringify(argv),
+            label: argv.map((arg) => /[\s"'\\]/.test(arg) ? JSON.stringify(arg) : arg).join(' '),
+          }))}
+          placeholder="当前工具没有可执行命令"
+          onValueChange={setSelectedCommand}
+          disabled={!toolReady || busy || !command}
+        />
+      </FormField>
 
       <FormField
         label="输入内容"
@@ -127,13 +125,24 @@ export function CommandPanel({
         />
       </FormField>
 
+      {lastChainResult ? (
+        <Button
+          variant="on-dark"
+          size="sm"
+          disabled={!toolReady || busy}
+          onClick={() => setStdin(lastChainResult.result)}
+        >
+          填入 {lastChainResult.runtimeInstance} 的{sandboxChainOperationLabel(lastChainResult.operation)}结果
+        </Button>
+      ) : null}
+
       <div>
         <Button
           variant="primary"
           size="sm"
           leftIcon={Play}
           loading={busy}
-          disabled={!toolReady}
+          disabled={!toolReady || !command}
           onClick={() => void run()}
         >
           执行

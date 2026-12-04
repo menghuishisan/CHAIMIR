@@ -20,12 +20,29 @@ import (
 
 type runtimeInitPod struct {
 	pod      *corev1.Pod
-	runtime  RuntimePlan
+	adapter  AdapterSpec
 	archives []RuntimeInitArchive
 }
 
 func initAssetPodsForPlan(plan CreateSandboxPlan, pods []*corev1.Pod, archives []RuntimeInitArchive) ([]runtimeInitPod, error) {
 	var jobs []runtimeInitPod
+	var public []RuntimeInitArchive
+	for _, archive := range archives {
+		if archive.RuntimeInstance != "" {
+			continue
+		}
+		if archive.TargetDomain != VolumeDomainPublicAssets || len(archive.Tarball) == 0 {
+			return nil, apperr.ErrSandboxInitAssetConfigInvalid
+		}
+		public = append(public, archive)
+	}
+	if len(public) > 0 {
+		job, err := workspaceAssetPod(plan, pods, public)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, job)
+	}
 	for _, runtime := range plan.Runtimes {
 		var selected []RuntimeInitArchive
 		for _, archive := range archives {
@@ -94,7 +111,7 @@ func initAssetPodsForPlan(plan CreateSandboxPlan, pods []*corev1.Pod, archives [
 		pod.Labels = sandboxPodRoleLabels(plan.Sandbox, pod.Name)
 		pod.Spec.InitContainers = nil
 		applySandboxVolumeAffinity(plan.Sandbox, pod)
-		jobs = append(jobs, runtimeInitPod{pod: pod, runtime: runtime, archives: selected})
+		jobs = append(jobs, runtimeInitPod{pod: pod, adapter: adapter, archives: selected})
 	}
 	count := 0
 	for _, job := range jobs {
@@ -104,6 +121,51 @@ func initAssetPodsForPlan(plan CreateSandboxPlan, pods []*corev1.Pod, archives [
 		return nil, apperr.ErrSandboxInitAssetConfigInvalid
 	}
 	return jobs, nil
+}
+
+// The short-lived writer uses the frozen archive image and only the environment material claim.
+func workspaceAssetPod(plan CreateSandboxPlan, pods []*corev1.Pod, archives []RuntimeInitArchive) (runtimeInitPod, error) {
+	w := plan.Workspace
+	adapter := w.adapter()
+	adapter.InitAssetOps = w.ArchiveOps
+	domain, ok := volumeDomainByName(adapter, VolumeDomainPublicAssets)
+	if !ok || domain.StudentAccess != VolumeAccessReadOnly || len(w.PublicAssets) != len(archives) {
+		return runtimeInitPod{}, apperr.ErrSandboxInitAssetConfigInvalid
+	}
+	const name = "environment-assets"
+	if slices.ContainsFunc(pods, func(p *corev1.Pod) bool { return p.Name == name }) {
+		return runtimeInitPod{}, apperr.ErrSandboxPodTopologyInvalid
+	}
+	for _, source := range pods {
+		if source.Name != w.Workload.Pod.Name {
+			continue
+		}
+		var claim *corev1.Volume
+		for _, volume := range source.Spec.Volumes {
+			if volume.Name == domain.Name && volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName == volumeClaimName("environment", domain.Name) {
+				claim = volume.DeepCopy()
+				break
+			}
+		}
+		if claim == nil {
+			break
+		}
+		for _, component := range source.Spec.Containers {
+			if component.Name != w.Archive.Name {
+				continue
+			}
+			pod := source.DeepCopy()
+			pod.Name, pod.Labels = name, sandboxPodRoleLabels(plan.Sandbox, name)
+			writer := component.DeepCopy()
+			writer.Name = "init-assets"
+			writer.Env, writer.EnvFrom, writer.Ports = nil, nil, nil
+			writer.VolumeMounts = []corev1.VolumeMount{{Name: domain.Name, MountPath: domain.MountPath}}
+			pod.Spec.InitContainers, pod.Spec.Containers, pod.Spec.Volumes = nil, []corev1.Container{*writer}, []corev1.Volume{*claim}
+			applySandboxVolumeAffinity(plan.Sandbox, pod)
+			return runtimeInitPod{pod: pod, adapter: adapter, archives: archives}, nil
+		}
+	}
+	return runtimeInitPod{}, apperr.ErrSandboxInitAssetConfigInvalid
 }
 
 func (o *K8sOrchestrator) initializeRuntimeAssets(ctx context.Context, cs kubernetes.Interface, jobs []runtimeInitPod, exec func(context.Context, string, string, []string, []byte, bool) ([]byte, []byte, error)) error {
@@ -133,7 +195,7 @@ func (o *K8sOrchestrator) writeRuntimeInitArchives(ctx context.Context, cs kuber
 	if err := o.waitPodsReady(ctx, cs, []*corev1.Pod{pod}); err != nil {
 		return err
 	}
-	adapter := job.runtime.Runtime.AdapterSpec
+	adapter := job.adapter
 	for _, archive := range job.archives {
 		domain, _ := volumeDomainByName(adapter, archive.TargetDomain)
 		command := workspaceCommand(adapter.InitAssetOps.UnpackTar, adapter.WorkspaceDir, domain.MountPath)

@@ -30,18 +30,22 @@ export interface CompositionDeclarationFieldsProps {
  * CompositionDeclarationFields 渲染运行时、组件和连接配置。
  * 运行时变化会清空依赖它的镜像与参数,最终兼容性由 M2 编译器确认。
  */
-export function CompositionDeclarationFields({
+export function CompositionDeclarationFields(props: CompositionDeclarationFieldsProps) {
+  const catalog = useOrchestrationCatalog()
+  return <CompositionCatalogFields {...props} catalog={catalog} />
+}
+
+export function CompositionCatalogFields({
+  catalog,
   idPrefix,
   value,
   onChange: commit,
   toolsHelper,
-}: CompositionDeclarationFieldsProps) {
-  const catalog = useOrchestrationCatalog()
+}: CompositionDeclarationFieldsProps & { catalog: ReturnType<typeof useOrchestrationCatalog> }) {
   // 选择变化后只保留仍匹配当前声明的预览证明。
   const onChange = (next: CompositionDeclaration) => {
     const { runtimes, renames } = reconcileRuntimeNames(value.runtimes, next.runtimes)
     next = { ...next, runtimes,
-      workspaceRuntimeInstance: renames.get(next.workspaceRuntimeInstance) ?? next.workspaceRuntimeInstance,
       links: next.links.map((link) => ({ ...link,
         source_component: renames.get(link.source_component) ?? link.source_component,
         target_component: renames.get(link.target_component) ?? link.target_component,
@@ -65,9 +69,8 @@ export function CompositionDeclarationFields({
       {() => (
         <div className="flex flex-col gap-4">
           <FormField
-            label="运行时实例"
-            required
-            helper="每个实例需要唯一别名,跨链连接和链操作都按别名定位。"
+            label="链实例"
+            helper="环境自带工作区。需要链时再添加实例，并为每条链取一个唯一别名。"
           >
             <div className="flex flex-col gap-3">
               {value.runtimes.map((runtime, index) => {
@@ -153,7 +156,7 @@ export function CompositionDeclarationFields({
                       size="sm"
                       aria-label={`移除运行时实例 ${runtime.instanceCode || index + 1}`}
                       title="移除运行时实例"
-                      disabled={value.runtimes.length <= 1 || runtime.initializationBound === true}
+                      disabled={runtime.initializationBound === true}
                       onClick={() => {
                         const runtimes = value.runtimes.filter(
                           (_, itemIndex) => itemIndex !== index
@@ -161,10 +164,6 @@ export function CompositionDeclarationFields({
                         onChange({
                           ...value,
                           runtimes,
-                          workspaceRuntimeInstance:
-                            runtime.instanceCode === value.workspaceRuntimeInstance
-                              ? ''
-                              : value.workspaceRuntimeInstance,
                           links: value.links.filter(
                             (link) =>
                               link.source_component !== runtime.instanceCode &&
@@ -227,23 +226,6 @@ export function CompositionDeclarationFields({
             </div>
           </FormField>
 
-          <FormField
-            label="工作区运行时"
-            required
-            helper="文件、终端和初始化由这个实例的工作区能力承载。"
-          >
-            <Select
-              id={`${idPrefix}-workspace-runtime`}
-              options={value.runtimes
-                .filter((runtime) => runtime.instanceCode.trim() !== '')
-                .map((runtime) => ({ label: runtime.instanceCode, value: runtime.instanceCode }))}
-              value={value.workspaceRuntimeInstance}
-              placeholder="选择工作区运行时"
-              onValueChange={(workspaceRuntimeInstance) =>
-                onChange({ ...value, workspaceRuntimeInstance })
-              }
-            />
-          </FormField>
 
           <FormField label="工具" helper={toolsHelper}>
             <ComponentChecklist
@@ -311,6 +293,7 @@ export function CompositionDeclarationFields({
           {selectionError === undefined ? (
             <FormField label="组件连接" helper="平台会检查依赖和可用目标;多个目标时请明确选择。">
               <CompositionConnectionsFields
+                infra={catalog.infra}
                 key={compositionSelectionKey(value)}
                 idPrefix={idPrefix}
                 value={value}

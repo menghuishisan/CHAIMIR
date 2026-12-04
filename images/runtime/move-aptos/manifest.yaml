@@ -32,6 +32,8 @@ capabilities:
     - chain-runtime
     - aptos-localnet
     - move-dev
+    - aptos-faucet
+    - aptos-txn-stream
   requires: []
   conflicts: []
   cardinality: one
@@ -47,6 +49,16 @@ ports:
     protocol: TCP
     expose: proxy
     purpose: Aptos REST API
+  - name: faucet
+    container_port: 8081
+    protocol: TCP
+    expose: internal
+    purpose: Aptos 测试币领取
+  - name: txn-stream
+    container_port: 50051
+    protocol: TCP
+    expose: internal
+    purpose: Aptos gRPC 交易订阅
 security:
   run_as_non_root: true
   read_only_root_filesystem: true

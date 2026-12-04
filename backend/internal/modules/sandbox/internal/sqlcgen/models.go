@@ -78,7 +78,7 @@ type SandboxComposition struct {
 
 type SandboxCompositionPrepull struct {
 	ID                int64              `json:"id"`
-	RuntimeImageID    int64              `json:"runtime_image_id"`
+	TargetKey         string             `json:"target_key"`
 	CompositionDigest string             `json:"composition_digest"`
 	Status            int16              `json:"status"`
 	AttemptID         string             `json:"attempt_id"`

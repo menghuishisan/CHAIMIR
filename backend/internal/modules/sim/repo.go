@@ -214,7 +214,7 @@ func (s *txStore) CreatePackage(ctx context.Context, pkg Package) (Package, erro
 	if err != nil {
 		return Package{}, err
 	}
-	row, err := s.q.CreateSimPackage(ctx, sqlcgen.CreateSimPackageParams{ID: pkg.ID, Code: pkg.Code, Version: pkg.Version, Name: pkg.Name, Category: pkg.Category, Compute: pkg.Compute, ScaleLimit: scale, BundleKey: pkg.BundleKey, BundleHash: pkg.BundleHash, Entry: pgtypex.Text(pkg.Entry), BackendAdapter: pgtypex.Text(pkg.BackendAdapter), BackendConfig: backend, InteractionSchema: interactionSchema, CodeTrace: codeTrace, AuthorType: pkg.AuthorType, AuthorID: pgtypex.Int8(pkg.AuthorID), Status: pkg.Status})
+	row, err := s.q.CreateSimPackage(ctx, sqlcgen.CreateSimPackageParams{ID: pkg.ID, Code: pkg.Code, Version: pkg.Version, Name: pkg.Name, Category: pkg.Category, ScaleLimit: scale, BundleKey: pkg.BundleKey, BundleHash: pkg.BundleHash, Entry: pgtypex.Text(pkg.Entry), BackendAdapter: pgtypex.Text(pkg.BackendAdapter), BackendConfig: backend, InteractionSchema: interactionSchema, CodeTrace: codeTrace, AuthorType: pkg.AuthorType, AuthorID: pgtypex.Int8(pkg.AuthorID), Status: pkg.Status})
 	if err != nil {
 		return Package{}, err
 	}

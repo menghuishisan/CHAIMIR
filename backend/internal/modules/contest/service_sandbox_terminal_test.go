@@ -1,15 +1,21 @@
 package contest
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/storage"
@@ -17,6 +23,7 @@ import (
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
 	"chaimir/pkg/terminal"
+	"crypto/sha256"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -108,8 +115,8 @@ func (j battleBindingJudge) SubmitBoundJudgeTask(ctx context.Context, req contra
 }
 
 func TestBattleJudgeBindingOwnsCompensationDecision(t *testing.T) {
-	snapshot := contracts.SandboxCompositionSnapshot{Spec: contracts.SandboxCompositionSpec{
-		ID: "battle", AccessProfile: contracts.SandboxAccessContestBattle, WorkspaceRuntimeInstance: "chain",
+	snapshot := contracts.SandboxCompositionSnapshot{Workspace: []byte(`{"directory":"/workspace"}`), Spec: contracts.SandboxCompositionSpec{
+		ID: "battle", AccessProfile: contracts.SandboxAccessContestBattle,
 		Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: "evm", ImageVersion: "1"}},
 	}, Runtimes: []contracts.CompiledRuntimeSnapshot{{InstanceCode: "chain", RuntimeID: 1, ImageID: 2, Code: "evm", ImageVersion: "1", AdapterSpec: []byte(`{"pods":[]}`)}}}
 	digest, err := contracts.CanonicalSnapshotDigest(snapshot)
@@ -448,5 +455,328 @@ func TestBattleReplaySettlementOwnsCandidate(t *testing.T) {
 				t.Fatal("duplicate settlement changed standings")
 			}
 		})
+	}
+}
+
+func TestChainTargetSelectionUsesEnvironmentInstances(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		instances []string
+		raw       map[string]any
+		want      string
+	}{
+		{name: "unique-chain", instances: []string{"only"}, want: "only"},
+		{name: "multi-chain", instances: []string{"a", "b"}, raw: map[string]any{"runtime_instance": "b"}, want: "b"},
+		{name: "reordered", instances: []string{"b", "a"}, raw: map[string]any{"runtime_instance": "b"}, want: "b"},
+		{name: "no-chain"},
+		{name: "ambiguous", instances: []string{"a", "b"}},
+		{name: "unknown", instances: []string{"only"}, raw: map[string]any{"runtime_instance": "other"}},
+		{name: "null", instances: []string{"only"}, raw: map[string]any{"runtime_instance": nil}},
+		{name: "blank", instances: []string{"only"}, raw: map[string]any{"runtime_instance": " "}},
+		{name: "number", instances: []string{"only"}, raw: map[string]any{"runtime_instance": 7}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := contracts.ChainRuntimeInstance(tc.raw, tc.instances)
+			if tc.want != "" {
+				if err != nil || got != tc.want {
+					t.Fatalf("got=%q err=%v want=%q", got, err, tc.want)
+				}
+			} else if err == nil {
+				t.Fatalf("invalid target accepted: %q", got)
+			}
+		})
+	}
+	spec := contracts.SandboxCompositionSpec{Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "actual"}}}
+	if got, err := contracts.ChainRuntimeInstance(nil, spec.RuntimeInstances()); err != nil || got != "actual" {
+		t.Fatalf("workspace still selects chain: %q %v", got, err)
+	}
+}
+
+type explicitChainSandbox struct {
+	contracts.SandboxService
+	queries []contracts.SandboxChainQueryRequest
+}
+
+func (s *explicitChainSandbox) ChainQuery(_ context.Context, req contracts.SandboxChainQueryRequest) (map[string]any, error) {
+	s.queries = append(s.queries, req)
+	return map[string]any{"balance": 7}, nil
+}
+
+func TestVulnChainExecutionUsesDeclaredTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		instances []string
+		target    any
+		explicit  bool
+		want      string
+	}{
+		{name: "unique", instances: []string{"a"}, want: "a"},
+		{name: "explicit-multi", instances: []string{"a", "b"}, target: "b", explicit: true, want: "b"},
+		{name: "multi-missing", instances: []string{"a", "b"}},
+		{name: "foreign-target", instances: []string{"a"}, target: "foreign", explicit: true},
+		{name: "zero-chain"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &explicitChainSandbox{}
+			service := &Service{sandbox: engine}
+			step := map[string]any{"op": "query", "target": "balance"}
+			if tc.explicit {
+				step["runtime_instance"] = tc.target
+			}
+			err := service.runVulnChainStep(context.Background(), 5, 13, "validation:9", tc.instances, step)
+			if tc.want == "" {
+				if !errors.Is(err, apperr.ErrContestVulnProblemInvalid) || len(engine.queries) != 0 {
+					t.Fatalf("invalid target executed: err=%v queries=%v", err, engine.queries)
+				}
+				return
+			}
+			if err != nil || len(engine.queries) != 1 || engine.queries[0].RuntimeInstance != tc.want || engine.queries[0].SourceRef != "validation:9" {
+				t.Fatalf("wrong execution target or scope: err=%v queries=%v", err, engine.queries)
+			}
+		})
+	}
+}
+
+func TestVulnValidationRejectsLaterInvalidTargetBeforeCreatingEnvironment(t *testing.T) {
+	for _, bad := range []string{"positive_steps", "assertions"} {
+		t.Run(bad, func(t *testing.T) {
+			body := map[string]any{
+				"positive_steps": []any{map[string]any{"op": "query", "target": "balance"}},
+				"assertions":     []any{map[string]any{"target": "balance", "op": "eq", "value": 7}},
+			}
+			body[bad] = append(body[bad].([]any), map[string]any{"runtime_instance": "foreign", "target": "balance", "op": "eq", "value": 7})
+			snapshot := contracts.SandboxCompositionSnapshot{Spec: contracts.SandboxCompositionSpec{Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "actual"}}}}
+			// No ID generator or engine is installed: even creating a cleanup scope is forbidden on invalid input.
+			_, err := (&Service{}).runVulnValidationCase(context.Background(), 5, 7, VulnProblem{ID: 9, DraftBody: body}, snapshot, "positive", true)
+			if !errors.Is(err, apperr.ErrContestVulnProblemInvalid) {
+				t.Fatalf("invalid later target accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestVulnValidationRejectsMalformedProgramBeforeResources(t *testing.T) {
+	for _, tc := range []struct {
+		name, group string
+		item        map[string]any
+	}{
+		{"unknown-step", "positive_steps", map[string]any{"op": "transfer"}},
+		{"missing-query-target", "positive_steps", map[string]any{"op": "query"}},
+		{"numeric-query-target", "positive_steps", map[string]any{"op": "query", "target": 7}},
+		{"malformed-payload", "positive_steps", map[string]any{"op": "tx", "payload": "discarded"}},
+		{"null-payload", "positive_steps", map[string]any{"op": "deploy", "payload": nil}},
+		{"unknown-assertion", "assertions", map[string]any{"target": "balance", "op": "approximately", "value": 7}},
+		{"missing-value", "assertions", map[string]any{"target": "balance", "op": "eq"}},
+		{"numeric-label", "assertions", map[string]any{"target": "balance", "op": "exists", "label": 7}},
+	} {
+		for _, positive := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/positive=%t", tc.name, positive), func(t *testing.T) {
+				body := map[string]any{
+					"positive_steps": []any{map[string]any{"op": "deploy", "payload": map[string]any{}}},
+					"assertions":     []any{map[string]any{"target": "balance", "op": "eq", "value": 7}},
+				}
+				body[tc.group] = append(body[tc.group].([]any), tc.item)
+				snapshot := contracts.SandboxCompositionSnapshot{Spec: contracts.SandboxCompositionSpec{Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "actual"}}}}
+				_, err := (&Service{}).runVulnValidationCase(context.Background(), 5, 7, VulnProblem{ID: 9, DraftBody: body}, snapshot, "validation", positive)
+				if !errors.Is(err, apperr.ErrContestVulnProblemInvalid) {
+					t.Fatalf("malformed program reached resources: %v", err)
+				}
+				body["judge_config"] = map[string]any{"judger_code": "chain", "max_score": 100}
+				body["composition"] = map[string]any{"id": "validation", "runtimes": []any{map[string]any{"instance_code": "actual", "runtime_code": "evm", "image_version": "1"}}}
+				if _, err := vulnPrevalidateSpec(body); !errors.Is(err, apperr.ErrContestVulnProblemInvalid) {
+					t.Fatalf("malformed program reached compilation: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestForkIdentityUsesDeclaredLinkSource(t *testing.T) {
+	for _, workspace := range []string{"unrelated", "history", ""} {
+		t.Run(workspace, func(t *testing.T) {
+			fork := contracts.CompositionRuntimeRef{InstanceCode: "fork"}
+			history := contracts.CompositionRuntimeRef{InstanceCode: "history", Params: map[string]any{
+				"history_block_number": "12", "history_block_hash": "0x" + strings.Repeat("a", 64), "history_state_root": "0x" + strings.Repeat("b", 64), "history_chain_id": "1",
+			}}
+			link := contracts.CompositionLink{SourceComponent: "fork", SourceEndpoint: "rpc", TargetComponent: "history", TargetEndpoint: "rpc", Protocol: "http", RequiredAtStart: true, AccessScope: "sandbox", ConfigBinding: "env:CHAIMIR_EVM_FORK_RPC_URL"}
+			spec := contracts.SandboxCompositionSpec{Runtimes: []contracts.CompositionRuntimeRef{history, fork}, Links: []contracts.CompositionLink{link}}
+			if err := bindVulnForkIdentity(&spec, map[string]any{"fork_block": 12}); err != nil {
+				t.Fatal(err)
+			}
+			if spec.Runtimes[1].Params["fork_chain_id"] != "1" || spec.Runtimes[0].Params["fork_chain_id"] != nil {
+				t.Fatalf("wrong identity owner: %+v", spec.Runtimes)
+			}
+			for _, mode := range []string{"duplicate", "foreign", "self", "conflicting"} {
+				candidate := spec
+				candidate.Links = append([]contracts.CompositionLink(nil), spec.Links...)
+				candidate.Runtimes = append([]contracts.CompositionRuntimeRef(nil), spec.Runtimes...)
+				candidate.Runtimes[1].Params = map[string]any{"preserved": true}
+				switch mode {
+				case "duplicate":
+					candidate.Links = append(candidate.Links, link)
+				case "foreign":
+					candidate.Links[0].SourceComponent = "foreign"
+				case "self":
+					candidate.Links[0].TargetComponent = "fork"
+				case "conflicting":
+					candidate.Runtimes[1].Params["fork_chain_id"] = "2"
+				}
+				if err := bindVulnForkIdentity(&candidate, map[string]any{"fork_block": 12}); !errors.Is(err, errVulnForkInvalid) {
+					t.Fatalf("%s accepted: %v", mode, err)
+				}
+				if len(candidate.Runtimes[1].Params) != 1 && mode != "conflicting" || mode == "conflicting" && len(candidate.Runtimes[1].Params) != 2 {
+					t.Fatalf("failed binding partially wrote identity: %s %+v", mode, candidate.Runtimes[1].Params)
+				}
+			}
+		})
+	}
+}
+
+type draftMaterialObjects map[string]string
+
+func (draftMaterialObjects) BucketAttach() string { return "attach" }
+func (m draftMaterialObjects) Get(_ context.Context, bucket, key string) (io.ReadCloser, error) {
+	value, ok := m[bucket+"/"+key]
+	if !ok {
+		return nil, errors.New("missing material")
+	}
+	return io.NopCloser(strings.NewReader(value)), nil
+}
+func (m draftMaterialObjects) Put(_ context.Context, bucket, key string, r io.Reader, _ int64, _ string) error {
+	b, err := io.ReadAll(r)
+	if err == nil {
+		m[bucket+"/"+key] = string(b)
+	}
+	return err
+}
+
+type materialDraftRepo struct {
+	Store
+	TxStore
+	saved  VulnProblem
+	saves  int
+	source VulnSource
+	synced bool
+}
+
+func (r *materialDraftRepo) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
+	return fn(ctx, r)
+}
+func (r *materialDraftRepo) CreateVulnProblem(_ context.Context, p VulnProblem) (VulnProblem, error) {
+	r.saves++
+	r.saved = p
+	return p, nil
+}
+func (r *materialDraftRepo) UpdateVulnProblem(ctx context.Context, p VulnProblem) (VulnProblem, error) {
+	return r.CreateVulnProblem(ctx, p)
+}
+func (*materialDraftRepo) Write(context.Context, audit.Entry) error { return nil }
+func TestContestDraftKeepsMaterialAfterUploadExpiry(t *testing.T) {
+	ctx := tenant.WithContext(t.Context(), tenant.Identity{TenantID: 5, AccountID: 7})
+	repo := &materialDraftRepo{}
+	node, err := snowflake.NewNode(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := "course archive"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+	staged := "attach/5/sandbox/public-material-upload/" + digest + "/archive.tar"
+	saved := strings.Replace(staged, "public-material-upload", "public-material", 1)
+	objects := draftMaterialObjects{staged: content}
+	svc := Service{ids: node, store: repo, audit: repo, draftStore: objects, codeBucket: "code", initArchiveMaxBytes: 128}
+	asset := map[string]any{"source_ref": "s3://" + staged, "expected_sha256": digest}
+	req := VulnProblemRequest{Title: "material", Level: VulnLevelA, RuntimeMode: VulnRuntimeIsolated, DraftBody: map[string]any{"composition": map[string]any{"init_assets": []any{asset}}}}
+	created, err := svc.CreateVulnProblem(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getRef := func(body map[string]any) any {
+		return body["composition"].(map[string]any)["init_assets"].([]any)[0].(map[string]any)["source_ref"]
+	}
+	if getRef(repo.saved.DraftBody) != "s3://"+saved || objects[saved] != content || getRef(req.DraftBody) != "s3://"+staged {
+		t.Fatal("saved body lost material identity or mutated caller")
+	}
+	delete(objects, staged)
+	req.DraftBody = created.DraftBody
+	update := UpdateVulnProblemRequest{VulnProblemRequest: req, ExpectedUpdatedAt: time.Now()}
+	if _, err := svc.UpdateVulnProblem(ctx, created.ID.Int64(), update); err != nil {
+		t.Fatal(err)
+	}
+	objects[saved] = "corrupt"
+	if _, err := svc.UpdateVulnProblem(ctx, created.ID.Int64(), update); !errors.Is(err, apperr.ErrContestVulnProblemInvalid) || repo.saves != 2 {
+		t.Fatalf("corrupt material saved: %d %v", repo.saves, err)
+	}
+}
+
+func (r *materialDraftRepo) GetVulnSource(context.Context, int64, int64) (VulnSource, error) {
+	return r.source, nil
+}
+func (r *materialDraftRepo) MarkVulnSourceSynced(context.Context, int64, int64) (VulnSource, error) {
+	r.synced = true
+	return r.source, nil
+}
+func (r *materialDraftRepo) UpsertVulnProblem(ctx context.Context, p VulnProblem) (VulnProblem, error) {
+	return r.CreateVulnProblem(ctx, p)
+}
+
+func stubVulnSource(t *testing.T, body string, inspect ...func(*http.Request)) {
+	t.Helper()
+	base := http.DefaultTransport
+	transport := base.(*http.Transport).Clone()
+	// netx 克隆 transport；以内存连接返回 HTTP 响应，不监听端口或访问外部源。
+	transport.DialTLSContext = func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer func() {
+				if err := server.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			req, err := http.ReadRequest(bufio.NewReader(server))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			for _, check := range inspect {
+				check(req)
+			}
+			response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Close: true, Request: req}
+			if err := response.Write(server); err != nil {
+				t.Error(err)
+			}
+		}()
+		return client, nil
+	}
+	http.DefaultTransport = transport
+	t.Cleanup(func() { http.DefaultTransport = base })
+}
+
+func TestSourceSyncPersistsPublicMaterial(t *testing.T) {
+	const content = "course archive"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+	staged := "attach/5/sandbox/public-material-upload/" + digest + "/archive.tar"
+	formal := strings.Replace(staged, "public-material-upload", "public-material", 1)
+	stubVulnSource(t, fmt.Sprintf(`[{"id":"sample","title":"material","body":{"composition":{"init_assets":[{"name":"lesson.tar","target_domain":"public-assets","source_ref":"s3://%s","expected_sha256":"%s"}]}}}]`, staged, digest))
+	node, err := snowflake.NewNode(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &materialDraftRepo{source: VulnSource{ID: 13, TenantID: 5, Enabled: true, DefaultLevel: VulnLevelA, Config: map[string]any{
+		"endpoint": "https://vuln.example.edu/cases", "mapping": map[string]any{"external_ref": "id", "title": "title", "draft_body": "body"},
+	}}}
+	objects := draftMaterialObjects{staged: "corrupt"}
+	svc := Service{store: store, audit: store, ids: node, draftStore: objects, codeBucket: "code", initArchiveMaxBytes: 128, cfg: config.ContestConfig{VulnSourceTimeoutSeconds: 2, VulnSourceMaxResponseBytes: 4096}}
+	ctx := tenant.WithContext(t.Context(), tenant.Identity{TenantID: 5, AccountID: 7})
+	if _, err := svc.SyncVulnSource(ctx, 13); !errors.Is(err, apperr.ErrContestVulnProblemInvalid) || store.synced || store.saves != 0 {
+		t.Fatalf("corrupt source material was accepted: %v", err)
+	}
+	objects[staged] = content
+	items, err := svc.SyncVulnSource(ctx, 13)
+	if err != nil || len(items) != 1 || !store.synced || objects[formal] != content {
+		t.Fatalf("source did not persist material: %v", err)
+	}
+	asset := items[0].DraftBody["composition"].(map[string]any)["init_assets"].([]any)[0].(map[string]any)
+	if asset["source_ref"] != "s3://"+formal {
+		t.Fatalf("source retained staging reference: %v", asset)
 	}
 }

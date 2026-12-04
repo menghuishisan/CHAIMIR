@@ -102,7 +102,7 @@ func (s *Service) cloneBodyAttachments(ctx context.Context, body map[string]any,
 	var copied []storage.ObjectRef
 	refs := make(map[storage.ObjectRef]string)
 	_, err = storage.RewriteObjectRefs(cloned, func(ref storage.ObjectRef) (string, error) {
-		if err := s.validateBodyObjectRef(ref, sourceTenantID); err != nil {
+		if err := storage.ValidateDraftObjectRef(ref, sourceTenantID, s.storage.BucketAttach(), s.codeBucket); err != nil {
 			return "", apperr.ErrContentCloneInvalid.WithCause(err)
 		}
 		if strings.HasPrefix(ref.Key, "0/") {
@@ -110,6 +110,13 @@ func (s *Service) cloneBodyAttachments(ctx context.Context, body map[string]any,
 		}
 		if target, ok := refs[ref]; ok {
 			return target, nil
+		}
+		if storage.PublicMaterialDigest(ref, sourceTenantID, s.storage.BucketAttach()) != "" {
+			dest, err := storage.CopyPublicMaterial(ctx, s.storage, ref, sourceTenantID, targetTenantID, s.storage.BucketAttach(), s.initArchiveMaxBytes)
+			if err == nil {
+				refs[ref] = dest
+			}
+			return dest, err
 		}
 		target, object, err := s.copyAttachmentObject(ctx, ref, targetTenantID, targetItemID, targetCode+"-"+targetVersion)
 		if object.Key != "" {

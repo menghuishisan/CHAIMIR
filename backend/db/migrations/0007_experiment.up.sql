@@ -133,7 +133,6 @@ CREATE INDEX IF NOT EXISTS idx_experiment_instance_group ON experiment_instance(
 CREATE INDEX IF NOT EXISTS idx_group_member_student ON group_member(tenant_id, student_id);
 CREATE INDEX IF NOT EXISTS idx_checkpoint_result_instance ON checkpoint_result(tenant_id, instance_id);
 CREATE INDEX IF NOT EXISTS idx_checkpoint_result_judge ON checkpoint_result(tenant_id, judge_task_ref);
-CREATE INDEX IF NOT EXISTS idx_experiment_report_instance_student ON experiment_report(tenant_id, instance_id, student_id);
 CREATE INDEX IF NOT EXISTS idx_experiment_event_outbox_status ON experiment_event_outbox(status, created_at ASC);
 
 

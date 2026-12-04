@@ -111,7 +111,7 @@ cilium-cluster-stop: ## 暂停项目 Kind 节点,保留数据库进程、volume 
 # Applied only by shared component recipes, not exported to Cilium or Harbor bootstrap.
 dev-up dev-refresh: override local-component-target := $(with-runtime-kubeconfig)
 dev-up: override component-kubeconfig = $(runtime-kubeconfig)
-dev-up: acceptance-image-preflight ingress-install-inputs external-secrets-install-inputs cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 按统一生产安全基线拉起完整平台和验收夹具
+dev-up: acceptance-image-preflight ingress-install-inputs external-secrets-install-inputs cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 拉起平台，应用就绪后初始化验收夹具
 	@echo "环境就绪。前端: https://www.chaimir.io (需将 www.chaimir.io 指向 127.0.0.1 并信任 config/chaimir-tls/tls.crt)"
 
 .PHONY: dev-start

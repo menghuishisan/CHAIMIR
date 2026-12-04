@@ -20,7 +20,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	// 临时文件和 HOME 放在账本同级目录,避免 validator --reset 清理 ledger 时误删。
+	// 临时文件和 HOME 不属于持久化账本。
 	stateDir := filepath.Dir(ledgerDir)
 	tmpDir := filepath.Join(stateDir, "tmp")
 	homeDir := filepath.Join(stateDir, "home")
@@ -45,10 +45,8 @@ func main() {
 		"--rpc-port", strconv.Itoa(rpcPort),
 		"--bind-address", "0.0.0.0",
 	}
-	if _, err := os.Stat(filepath.Join(ledgerDir, "genesis.bin")); os.IsNotExist(err) {
-		args = append(args, "--reset")
-	} else if err != nil {
-		fmt.Fprintf(os.Stderr, "读取 Solana 创世状态失败: %v\n", err)
+	if err := validateLedger(ledgerDir); err != nil {
+		fmt.Fprintf(os.Stderr, "校验 Solana 账本失败: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -56,6 +54,24 @@ func main() {
 		fmt.Fprintf(os.Stderr, "启动 Solana 验证器失败: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func validateLedger(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) == 0 {
+		return err
+	}
+	// v1.18 uses the vote key as its initialization marker and recreates a missing faucet key.
+	for _, name := range []string{"genesis.bin", "vote-account-keypair.json", "validator-keypair.json", "stake-account-keypair.json", "faucet-keypair.json"} {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() == 0 {
+			return fmt.Errorf("invalid ledger file: %s", name)
+		}
+	}
+	return nil
 }
 
 func required(key string) string {
@@ -71,8 +87,8 @@ func required(key string) string {
 func requiredPort(key string) int {
 	value := required(key)
 	port, err := strconv.Atoi(value)
-	if err != nil || port < 1 || port > 65535 {
-		fmt.Fprintf(os.Stderr, "%s must be a valid TCP port\n", key)
+	if err != nil || port < 1 || port >= 65535 {
+		fmt.Fprintf(os.Stderr, "%s must allow both RPC and its adjacent WebSocket port (1-65534)\n", key)
 		os.Exit(2)
 	}
 	return port

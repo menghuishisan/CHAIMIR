@@ -2,9 +2,10 @@
 ARG GO_BUILDER_IMAGE=invalid.invalid/base/go-builder:required
 
 FROM ${GO_BUILDER_IMAGE} AS entrypoint-build
+ARG TARGETARCH
 WORKDIR /src/rpc-gateway
 COPY entrypoint.go envoy.yaml ./
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/chaimir-rpc-gateway-entrypoint ./entrypoint.go
+RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/chaimir-rpc-gateway-entrypoint ./entrypoint.go
 
 FROM envoyproxy/envoy:v1.32.3@sha256:127e33c48c60be9a148cf9256d52e734ceda28aa344145023933116c7e524beb
 

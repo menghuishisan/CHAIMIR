@@ -209,6 +209,11 @@ def main():
         check('backend', BACKEND)
         check('frontend', ('frontend',))
 
+        for path in ('deploy/ci/build-scan-sign-push/selftest.py', 'deploy/requirements-render.txt'):
+            scenario('shared image selftest dependency', paths=(path,))
+            check('backend', BACKEND)
+            check('frontend', ('frontend',))
+
         for key in TRIVY_KEYS:
             scenario(f'{key} changed', trivy=trivy_inputs | {key: trivy_inputs[key][:-1] + 'b'})
             check('backend', BACKEND)

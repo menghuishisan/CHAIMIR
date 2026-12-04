@@ -39,8 +39,8 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return errors.Join(append(failures, err)...)
 	}
-	if err := s.cleanupExpiredRuntimeSelftests(ctx); err != nil {
-		logging.ErrorContext(ctx, "expired runtime selftest cleanup failed", err)
+	if err := s.cleanupExpiredPreparationResources(ctx); err != nil {
+		logging.ErrorContext(ctx, "expired sandbox preparation cleanup failed", err)
 		failures = append(failures, err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -173,13 +173,13 @@ func (s *Service) cleanupExpiredSnapshot(ctx context.Context, snapshot Sandbox) 
 	return nil
 }
 
-func (s *Service) cleanupExpiredRuntimeSelftests(ctx context.Context) error {
+func (s *Service) cleanupExpiredPreparationResources(ctx context.Context) error {
 	if s.cfg.SelftestRecycleTimeoutSeconds <= 0 {
 		return apperr.ErrSandboxSelftestRecycleConfigInvalid
 	}
 	cleanupCtx, cancel := context.WithTimeout(ctx, timeDurationSeconds(s.cfg.SelftestRecycleTimeoutSeconds))
 	defer cancel()
-	return s.orchestrator.CleanupExpiredRuntimeSelftests(cleanupCtx)
+	return s.orchestrator.CleanupExpiredPreparationResources(cleanupCtx)
 }
 
 func (s *Service) recycleOne(ctx context.Context, sb Sandbox, reason string) error {

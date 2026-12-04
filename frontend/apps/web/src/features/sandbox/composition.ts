@@ -4,6 +4,7 @@ import {
   COMPOSITION_SELECTION,
   type CompositionComponentRef,
   type CompositionLink,
+  type CompositionInitAsset,
   type CompositionPreviewRequest,
   type SandboxAccessProfile,
   type SandboxCompositionSpec,
@@ -18,10 +19,10 @@ import type { CompositionConnectionCheck } from './compositionCheck'
  */
 export interface CompositionDeclaration {
 	runtimes: RuntimeDeclaration[]
-	workspaceRuntimeInstance: string
 	toolCodes: string[]
 	infraCodes: string[]
 	links: CompositionLink[]
+	initAssets?: CompositionInitAsset[]
 	componentParams?: Record<string, Record<string, unknown>>
 	/** 仅存在于表单内存;绑定本次选择和连接,不进入保存请求。 */
 	connectionCheck?: CompositionConnectionCheck
@@ -60,7 +61,7 @@ export function reconcileRuntimeNames(previous: RuntimeDeclaration[], next: Runt
 
 /** emptyCompositionDeclaration 给出新建时的空声明。 */
 export function emptyCompositionDeclaration(): CompositionDeclaration {
-	return { runtimes: [{ clientId: crypto.randomUUID(), instanceCode: 'chain-1', runtimeCode: '', imageVersion: '' }], workspaceRuntimeInstance: 'chain-1', toolCodes: [], infraCodes: [], links: [] }
+	return { runtimes: [], toolCodes: [], infraCodes: [], links: [] }
 }
 
 /** isExplicitComponent 判断组件引用是否为教师显式声明(而非编译器按依赖补齐)。 */
@@ -78,7 +79,7 @@ export function explicitComponentRef(code: string): CompositionComponentRef {
  * 编译器自动补齐的基础设施不进勾选框 —— 它不是教师的选择,重新保存时会再算一遍。
  */
 export function declarationFromSpec(
-	spec: Pick<SandboxCompositionSpec, 'runtimes' | 'workspace_runtime_instance' | 'tools' | 'infra' | 'links' | 'init_assets' | 'init_chain_steps'> | undefined,
+	spec: Pick<SandboxCompositionSpec, 'runtimes' | 'tools' | 'infra' | 'links' | 'init_assets' | 'init_chain_steps'> | undefined,
 ): CompositionDeclaration {
 	if (spec === undefined) return emptyCompositionDeclaration()
 	return {
@@ -92,7 +93,7 @@ export function declarationFromSpec(
 		initializationBound: spec.init_assets?.some((asset) => asset.target_runtime_instance === item.instance_code)
       || spec.init_chain_steps?.some((step) => step.runtime_instance === item.instance_code),
 	})),
-		workspaceRuntimeInstance: spec.workspace_runtime_instance,
+    initAssets: spec.init_assets,
     toolCodes: (spec.tools ?? []).filter(isExplicitComponent).map((item) => item.code),
     infraCodes: (spec.infra ?? []).filter(isExplicitComponent).map((item) => item.code),
     links: spec.links ?? [],
@@ -107,7 +108,6 @@ export function compositionPreviewRequest(declaration: CompositionDeclaration): 
   const component = (code: string): CompositionComponentRef => ({ ...explicitComponentRef(code), params: declaration.componentParams?.[code] })
   return {
     runtimes: declaration.runtimes.map((item) => ({ instance_code: item.instanceCode, runtime_code: item.runtimeCode, image_version: item.imageVersion, params: item.params })),
-    workspace_runtime_instance: declaration.workspaceRuntimeInstance,
     infra: declaration.infraCodes.map(component),
     tools: declaration.toolCodes.map(component),
     links: declaration.links,
@@ -129,8 +129,8 @@ function compositionSettings(base: Partial<ScenarioNeutralCompositionSpec> | und
   return {
     resource_profile: base?.resource_profile,
     network_profile: base?.network_profile,
-    init_assets: base?.init_assets?.map((asset) => ({ ...asset,
-      target_runtime_instance: declaration.runtimes.find((runtime) => runtime.originalInstanceCode === asset.target_runtime_instance)?.instanceCode ?? asset.target_runtime_instance,
+    init_assets: declaration.initAssets?.map((asset) => ({ ...asset,
+      target_runtime_instance: asset.target_runtime_instance && (declaration.runtimes.find((runtime) => runtime.originalInstanceCode === asset.target_runtime_instance)?.instanceCode ?? asset.target_runtime_instance),
     })),
     init_chain_steps: base?.init_chain_steps?.map((step) => ({ ...step,
       runtime_instance: declaration.runtimes.find((runtime) => runtime.originalInstanceCode === step.runtime_instance)?.instanceCode ?? step.runtime_instance,
@@ -177,28 +177,22 @@ export function compositionDeclarationError(
   const selectionError = compositionSelectionError(declaration)
   if (selectionError !== undefined) return selectionError
   if (declaration.connectionCheck?.key !== compositionConnectionKey(declaration)) return '请等待组件连接检查完成,失败时可重新加载'
-  if (!declaration.connectionCheck.complete) return '请完成组件连接选择后再保存'
+  if (!declaration.connectionCheck.complete) return '请满足组件依赖并选好必需连接后再保存'
   return undefined
 }
 
 /** compositionSelectionError 在发起连接预览前检查基本选择,不依赖预览结果。 */
 export function compositionSelectionError(declaration: CompositionDeclaration): string | undefined {
-	if (declaration.runtimes.length === 0) return '请至少添加一个运行时实例'
-	if (declaration.workspaceRuntimeInstance.trim() === '') return '请选择工作区运行时实例'
-	if (declaration.workspaceRuntimeInstance !== declaration.workspaceRuntimeInstance.trim()) return '工作区实例名称不能包含首尾空白'
 	const aliases = new Set<string>()
-	let workspaceRuntimeDeclared = false
 	for (const runtime of declaration.runtimes) {
 		if (runtime.instanceCode.trim() === '') return '请填写运行时实例名称'
 		const instanceCode = runtime.instanceCode
 		if (instanceCode !== instanceCode.trim()) return '运行时实例名称不能包含首尾空白'
 		if (aliases.has(instanceCode)) return '运行时实例名称不能重复'
 		aliases.add(instanceCode)
-		if (instanceCode === declaration.workspaceRuntimeInstance) workspaceRuntimeDeclared = true
 		if (runtime.runtimeCode.trim() === '' || runtime.runtimeCode !== runtime.runtimeCode.trim()) return '请选择有效的运行时'
 		if (runtime.imageVersion.trim() === '' || runtime.imageVersion !== runtime.imageVersion.trim()) return '请选择有效的镜像版本,发布后按这个版本固定下来'
 	}
-	if (!workspaceRuntimeDeclared) return '工作区运行时实例必须来自已声明的运行时'
 	return undefined
 }
 
@@ -227,8 +221,7 @@ export function readScenarioNeutralSpec(
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
   const record = raw as Record<string, unknown>
 	const runtimes = record.runtimes
-	if (!Array.isArray(runtimes) || runtimes.length === 0) return undefined
-	if (typeof record.workspace_runtime_instance !== 'string' || record.workspace_runtime_instance === '') return undefined
+	if (!Array.isArray(runtimes)) return undefined
 	for (const item of runtimes) {
 		if (typeof item !== 'object' || item === null) return undefined
 		const runtime = item as Record<string, unknown>

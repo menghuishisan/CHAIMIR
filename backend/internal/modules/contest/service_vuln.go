@@ -21,6 +21,7 @@ import (
 	"chaimir/internal/platform/pagex"
 
 	"chaimir/internal/platform/secretmap"
+	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
@@ -138,6 +139,14 @@ func (s *Service) ListVulnSources(ctx context.Context) ([]VulnSourceDTO, error) 
 	return out, nil
 }
 
+func (s *Service) prepareDraftBody(ctx context.Context, tenantID int64, body map[string]any) (map[string]any, error) {
+	prepared, err := storage.SaveDraftBody(ctx, s.draftStore, body, tenantID, s.codeBucket, s.initArchiveMaxBytes)
+	if err != nil {
+		return nil, apperr.ErrContestVulnProblemInvalid.WithCause(err)
+	}
+	return prepared, nil
+}
+
 // SyncVulnSource 拉取外部漏洞源并写入漏洞题草稿。
 func (s *Service) SyncVulnSource(ctx context.Context, sourceID int64) ([]VulnProblemDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
@@ -163,6 +172,12 @@ func (s *Service) SyncVulnSource(ctx context.Context, sourceID int64) ([]VulnPro
 	cases, err := s.fetchVulnCases(ctx, source)
 	if err != nil {
 		return nil, err
+	}
+	for i := range cases {
+		cases[i].DraftBody, err = s.prepareDraftBody(ctx, id.TenantID, cases[i].DraftBody)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var problems []VulnProblem
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
@@ -202,6 +217,10 @@ func (s *Service) CreateVulnProblem(ctx context.Context, req VulnProblemRequest)
 		return VulnProblemDTO{}, err
 	}
 	req, err = validateVulnProblemInput(req)
+	if err != nil {
+		return VulnProblemDTO{}, err
+	}
+	req.DraftBody, err = s.prepareDraftBody(ctx, id.TenantID, req.DraftBody)
 	if err != nil {
 		return VulnProblemDTO{}, err
 	}
@@ -251,6 +270,10 @@ func (s *Service) UpdateVulnProblem(ctx context.Context, problemID int64, req Up
 		return VulnProblemDTO{}, apperr.ErrContestVulnProblemInvalid
 	}
 	input, err := validateVulnProblemInput(req.VulnProblemRequest)
+	if err != nil {
+		return VulnProblemDTO{}, err
+	}
+	input.DraftBody, err = s.prepareDraftBody(ctx, id.TenantID, input.DraftBody)
 	if err != nil {
 		return VulnProblemDTO{}, err
 	}
@@ -537,13 +560,10 @@ func (s *Service) runVulnPrevalidation(ctx context.Context, tenantID, accountID 
 
 // runVulnValidationCase 执行一条正向或反向预验证用例。
 func (s *Service) runVulnValidationCase(ctx context.Context, tenantID, accountID int64, problem VulnProblem, snapshot contracts.SandboxCompositionSnapshot, phase string, positive bool) (result map[string]any, retErr error) {
-	steps, err := validationSteps(problem.DraftBody, "positive_steps")
+	runtimeInstances := snapshot.Spec.RuntimeInstances()
+	steps, assertions, err := vulnValidationProgram(problem.DraftBody, runtimeInstances)
 	if err != nil {
 		return nil, err
-	}
-	assertions, err := validationSteps(problem.DraftBody, "assertions")
-	if err != nil || len(assertions) == 0 {
-		return nil, apperr.ErrContestVulnProblemInvalid
 	}
 	sourceRef := fmt.Sprintf("contest:%04d:vuln-prevalidate-%s:%s", timex.Now().Year(), phase, ids.Format(problem.ID))
 	scopeRef := sourceRef + ":scope:" + ids.Format(s.ids.Generate())
@@ -566,18 +586,14 @@ func (s *Service) runVulnValidationCase(ctx context.Context, tenantID, accountID
 	if err := s.waitSandboxReady(ctx, tenantID, info.SandboxID); err != nil {
 		return nil, err
 	}
-	runtimeInstance := strings.TrimSpace(snapshot.Spec.WorkspaceRuntimeInstance)
-	if runtimeInstance == "" {
-		return nil, apperr.ErrContestVulnProblemInvalid
-	}
 	if positive {
 		for _, step := range steps {
-			if err := s.runVulnChainStep(ctx, tenantID, info.SandboxID, sourceRef, runtimeInstance, step); err != nil {
+			if err := s.runVulnChainStep(ctx, tenantID, info.SandboxID, sourceRef, runtimeInstances, step); err != nil {
 				return nil, err
 			}
 		}
 	}
-	results, err := s.checkVulnAssertions(ctx, tenantID, info.SandboxID, sourceRef, runtimeInstance, assertions, positive)
+	results, err := s.checkVulnAssertions(ctx, tenantID, info.SandboxID, sourceRef, runtimeInstances, assertions, positive)
 	if err != nil {
 		return nil, err
 	}
@@ -585,8 +601,8 @@ func (s *Service) runVulnValidationCase(ctx context.Context, tenantID, accountID
 }
 
 // runVulnChainStep 调用 M2 链能力执行预验证步骤。
-func (s *Service) runVulnChainStep(ctx context.Context, tenantID, sandboxID int64, sourceRef, runtimeInstance string, step map[string]any) error {
-	runtimeInstance, err := contracts.ChainRuntimeInstance(step, runtimeInstance)
+func (s *Service) runVulnChainStep(ctx context.Context, tenantID, sandboxID int64, sourceRef string, runtimeInstances []string, step map[string]any) error {
+	runtimeInstance, err := contracts.ChainRuntimeInstance(step, runtimeInstances)
 	if err != nil {
 		return apperr.ErrContestVulnProblemInvalid.WithCause(err)
 	}
@@ -612,7 +628,7 @@ func (s *Service) runVulnChainStep(ctx context.Context, tenantID, sandboxID int6
 }
 
 // checkVulnAssertions 检查正向应通过、反向应全部不通过的断言集合。
-func (s *Service) checkVulnAssertions(ctx context.Context, tenantID, sandboxID int64, sourceRef, runtimeInstance string, assertions []map[string]any, positive bool) ([]map[string]any, error) {
+func (s *Service) checkVulnAssertions(ctx context.Context, tenantID, sandboxID int64, sourceRef string, runtimeInstances []string, assertions []map[string]any, positive bool) ([]map[string]any, error) {
 	if len(assertions) == 0 {
 		return nil, apperr.ErrContestVulnProblemInvalid
 	}
@@ -622,7 +638,7 @@ func (s *Service) checkVulnAssertions(ctx context.Context, tenantID, sandboxID i
 		if err != nil {
 			return nil, apperr.ErrContestVulnProblemInvalid.WithCause(err)
 		}
-		instance, err := contracts.ChainRuntimeInstance(raw, runtimeInstance)
+		instance, err := contracts.ChainRuntimeInstance(raw, runtimeInstances)
 		if err != nil {
 			return nil, apperr.ErrContestVulnProblemInvalid.WithCause(err)
 		}

@@ -2,6 +2,7 @@ package audit
 
 import (
 	"context"
+	"slices"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/tenant"
@@ -43,15 +44,11 @@ func ResolveActor(ctx context.Context, identity IdentityReader) (int64, int16, e
 
 // ActorRoleFromAccount 按统一优先级把账号摘要映射到审计角色。
 func ActorRoleFromAccount(account contracts.AccountInfo) int16 {
-	for _, code := range account.Roles {
-		if code == contracts.RoleSchoolAdmin {
-			return contracts.RoleNumSchoolAdmin
-		}
+	if slices.Contains(account.Roles, contracts.RoleSchoolAdmin) {
+		return contracts.RoleNumSchoolAdmin
 	}
-	for _, code := range account.Roles {
-		if code == contracts.RoleTeacher {
-			return contracts.RoleNumTeacher
-		}
+	if slices.Contains(account.Roles, contracts.RoleTeacher) {
+		return contracts.RoleNumTeacher
 	}
 	if account.BaseIdentity == 2 {
 		return contracts.RoleNumTeacher

@@ -38,6 +38,17 @@ const (
 	maxPreviewFrames = 32
 )
 
+func packageCompute(authorType int16) (int16, error) {
+	switch authorType {
+	case AuthorPlatformBuiltIn:
+		return ComputeBrowser, nil
+	case AuthorTeacher, AuthorThirdParty:
+		return ComputeIsolated, nil
+	default:
+		return 0, apperr.ErrSimPackageDataCorrupt.WithCause(fmt.Errorf("仿真包作者类型异常: author_type=%d", authorType))
+	}
+}
+
 // computeText 返回 API 对外稳定字符串。
 // 只在响应里出现:执行位置由服务端按 author_type 派生,客户端不提交该字段,故没有反向解析。
 func computeText(value int16) (string, error) {

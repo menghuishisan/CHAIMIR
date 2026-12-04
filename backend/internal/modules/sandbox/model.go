@@ -35,11 +35,11 @@ type RuntimeImage struct {
 	GenesisBaked bool
 }
 
-// CompositionPrepull 描述某个运行时镜像与冻结组合摘要绑定的预拉取证明。
+// CompositionPrepull 描述冻结组合在指定集群和节点集合上的预拉取证明。
 // 预拉取状态属于组合闭包,不能挂在镜像版本本身,否则不同组合会互相覆盖。
 type CompositionPrepull struct {
 	ID                int64
-	RuntimeImageID    int64
+	TargetKey         string
 	CompositionDigest string
 	Status            int16
 	AttemptID         string
@@ -82,11 +82,8 @@ type Tool struct {
 // 它不是 RuntimeResponse 的子集别名:适配器清单、镜像地址、自检详情属平台运维资产,
 // 这里刻意不携带,避免编排面拿到只有平台面该看的内容。
 type CatalogRuntime struct {
-	Code         string
-	Name         string
-	Eco          string
-	Images       []CatalogRuntimeImage
-	Capabilities CapabilityConstraints
+	Runtime
+	Images []CatalogRuntimeImage
 }
 
 // CatalogRuntimeImage 是编排目录中的可用镜像版本。
@@ -199,8 +196,6 @@ type AdapterSpec struct {
 	PrivateArchiveOps  PrivateArchiveOps          `json:"private_archive_ops"`
 	InitAssetOps       PrivateArchiveOps          `json:"init_asset_ops"`
 	CapabilityCommands CapabilityCommandSet       `json:"capability_commands"`
-	// StartupOrder uses composition component codes, independent of runtime Pod names.
-	StartupOrder []string `json:"startup_order,omitempty"`
 }
 
 // VolumeDomainSpec 描述沙箱卷安全域,用于区分学生工作区、运行态和私有判题数据。
@@ -243,11 +238,11 @@ type PrivateArchiveOps struct {
 
 // CapabilityCommandSet 是 L2 标准链能力的受控命令清单,由运行时镜像内 helper 执行。
 type CapabilityCommandSet struct {
-	Deploy        CapabilityCommandSpec `json:"deploy"`
-	Tx            CapabilityCommandSpec `json:"tx"`
-	Query         CapabilityCommandSpec `json:"query"`
-	Reset         CapabilityCommandSpec `json:"reset"`
-	ResetStrategy string                `json:"reset_strategy"`
+	Deploy        CapabilityCommandSpec `json:"deploy,omitzero"`
+	Tx            CapabilityCommandSpec `json:"tx,omitzero"`
+	Query         CapabilityCommandSpec `json:"query,omitzero"`
+	Reset         CapabilityCommandSpec `json:"reset,omitzero"`
+	ResetStrategy string                `json:"reset_strategy,omitzero"`
 }
 
 // CapabilityCommandSpec 描述单个链能力动作的命令和超时,输入输出均为 JSON。
@@ -316,12 +311,14 @@ type RuntimeInitArchive struct {
 
 // CreateSandboxPlan 汇总创建沙箱时 service 交给编排器的完整上下文。
 type CreateSandboxPlan struct {
-	Sandbox                  Sandbox
-	WorkspaceRuntimeInstance string
-	InitChainSteps           []contracts.CompositionChainStep
-	Runtimes                 []RuntimePlan
-	Tools                    []Tool
-	PrivateSidecars          []workload.ComponentSpec
+	StartupOrder []string
+	Workspace    WorkspaceSpec
+	Sandbox      Sandbox
+
+	InitChainSteps  []contracts.CompositionChainStep
+	Runtimes        []RuntimePlan
+	Tools           []Tool
+	PrivateSidecars []workload.ComponentSpec
 	// DeferTools 延后非运行时前置的工具,直到工作区初始化完成。
 	DeferTools bool
 }

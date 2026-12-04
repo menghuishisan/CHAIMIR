@@ -16,6 +16,8 @@ func TestImageInputs(t *testing.T) {
 		{name: "copied source", changed: "src/value", wantChanged: true},
 		{name: "deleted source", changed: "src/value", remove: true, wantChanged: true},
 		{name: "unrelated source", changed: "docs/value"},
+		{name: "selftest runner", changed: "deploy/ci/build-scan-sign-push/selftest.py", wantChanged: true},
+		{name: "selftest dependency lock", changed: "deploy/requirements-render.txt", wantChanged: true},
 		{name: "ignored source", ignore: "src/**\n", changed: "src/value"},
 		{name: "reincluded source", ignore: "src/**\n!src/value\n", changed: "src/value", wantChanged: true},
 		{name: "specific ignore wins", ignore: "src/**\n", specific: "docs/**\n", changed: "src/value", wantChanged: true},

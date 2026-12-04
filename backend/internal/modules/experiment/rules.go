@@ -61,7 +61,7 @@ func validateComponentConfig(cfg ComponentConfigRequest, collabMode int16, group
 	simIDs := map[string]bool{}
 	for _, env := range cfg.Envs {
 		id := strings.TrimSpace(env.ID)
-		if !componentIDPattern.MatchString(id) || ids[id] || len(env.Runtimes) == 0 || !env.AccessProfile.Valid() {
+		if !componentIDPattern.MatchString(id) || ids[id] || !env.AccessProfile.Valid() {
 			return apperr.ErrExperimentInvalid
 		}
 		for _, runtime := range env.Runtimes {
@@ -194,7 +194,7 @@ func componentConfigRequestFromModel(cfg ComponentConfig) ComponentConfigRequest
 		spec := env.CompositionSnapshot.Spec
 		out.Envs = append(out.Envs, EnvComponentRequest{
 			ID:                       env.ID,
-			WorkspaceRuntimeInstance: spec.WorkspaceRuntimeInstance,
+
 			Runtimes:                 append([]contracts.CompositionRuntimeRef(nil), spec.Runtimes...),
 			Infra:                    append([]contracts.CompositionComponentRef(nil), spec.Infra...),
 			Tools:                    append([]contracts.CompositionComponentRef(nil), spec.Tools...),

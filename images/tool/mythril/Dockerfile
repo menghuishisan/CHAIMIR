@@ -1,5 +1,7 @@
 # 本文件定义 Mythril 符号执行安全分析工具镜像。
 FROM cgr.dev/chainguard/wolfi-base@sha256:6677ae802613d558c16d8bbb2ef2ec89e2e33089bbf78c8f3090ac159bf02d4c AS build
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "tool/mythril requires linux/amd64" >&2; exit 1; }
 
 ARG HTTP_PROXY
 ARG HTTPS_PROXY

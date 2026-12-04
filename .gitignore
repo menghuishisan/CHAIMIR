@@ -35,6 +35,7 @@ coverage.*
 # 独立回归与性能门禁随源码版本化，其余历史测试保留为本地审查材料。
 backend/**/*_test.go
 !backend/internal/platform/auth/jwt_test.go
+!backend/cmd/migrate/platform_catalog_seed_test.go
 !backend/internal/modules/identity/session_current_test.go
 !backend/internal/modules/experiment/service_instance_test.go
 !backend/internal/modules/experiment/service_checkpoint_test.go
@@ -47,6 +48,7 @@ backend/**/*_test.go
 !backend/internal/modules/sim/service_execution_test.go
 !backend/internal/platform/redis/lease_test.go
 !backend/internal/modules/contest/service_sandbox_terminal_test.go
+!backend/internal/modules/judge/service_judgers_test.go
 # 性能回归门禁使用的稳定热点基准属于 CI 契约,必须随源码版本化。
 !backend/pkg/chainassert/chainassert_benchmark_test.go
 !backend/pkg/crypto/hash_benchmark_test.go

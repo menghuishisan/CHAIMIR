@@ -47,6 +47,8 @@ resources:
   memory_limit: 512Mi
   ephemeral_storage_limit: 1Gi
 build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
   context: images/base/judge-min
   dockerfile: Dockerfile
 selftest:

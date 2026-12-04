@@ -37,8 +37,8 @@ CREATE TABLE IF NOT EXISTS sandbox_composition (
 
 CREATE TABLE IF NOT EXISTS sandbox_composition_prepull (
     id BIGINT PRIMARY KEY,
-    runtime_image_id BIGINT NOT NULL REFERENCES runtime_image(id) ON DELETE CASCADE,
-    composition_digest VARCHAR(128) NOT NULL,
+    target_key VARCHAR(64) NOT NULL CHECK (target_key ~ '^[0-9a-f]{64}$'),
+    composition_digest VARCHAR(128) NOT NULL REFERENCES sandbox_composition(composition_digest),
     status SMALLINT NOT NULL CHECK (status IN (1, 2, 3, 4)),
     attempt_id VARCHAR(64) NOT NULL,
     daemonset_name VARCHAR(253) NOT NULL DEFAULT '',
@@ -50,8 +50,8 @@ CREATE TABLE IF NOT EXISTS sandbox_composition_prepull (
     completed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (runtime_image_id, composition_digest),
-    UNIQUE (runtime_image_id, attempt_id)
+    UNIQUE (target_key, composition_digest),
+    UNIQUE (attempt_id)
 );
 
 CREATE TABLE IF NOT EXISTS tool (

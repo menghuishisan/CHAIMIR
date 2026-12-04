@@ -418,13 +418,20 @@ func (s *Service) loadAvailableJudger(ctx context.Context, code string) (Judger,
 	}); err != nil {
 		return Judger{}, err
 	}
-	if j.Status != JudgerStatusAvailable || j.SelftestStatus != JudgerSelftestPassed {
-		return Judger{}, apperr.ErrJudgerUnavailable
-	}
-	if err := validateJudgerResourceSpecForUse(j); err != nil {
-		return Judger{}, apperr.ErrJudgerUnavailable.WithCause(err)
+	if err := j.executionReady(); err != nil {
+		return Judger{}, err
 	}
 	return j, nil
+}
+
+func (j Judger) executionReady() error {
+	if j.Status != JudgerStatusAvailable || j.SelftestStatus != JudgerSelftestPassed {
+		return apperr.ErrJudgerUnavailable
+	}
+	if err := validateJudgerResourceSpecForUse(j); err != nil {
+		return apperr.ErrJudgerUnavailable.WithCause(err)
+	}
+	return nil
 }
 
 // buildInputSnapshot 冻结 M5 判题依据、执行环境和提交输入；答案仅供 M3 内部使用。
@@ -440,18 +447,26 @@ func (s *Service) buildInputSnapshot(j Judger, spec contracts.ContentJudgeSpec, 
 	if err != nil {
 		return JudgeInputSnapshot{}, err
 	}
-	if err := validateJudgerResourceSpecForUse(j); err != nil {
+	snapshot, err := j.ExecutionSnapshot()
+	if err != nil {
+		return JudgeInputSnapshot{}, err
+	}
+	snapshot.ItemCode, snapshot.ItemVersion = spec.ItemCode, spec.ItemVersion
+	snapshot.SuiteRef, snapshot.VersionHash = spec.SuiteRef, spec.VersionHash
+	snapshot.MaxScore, snapshot.Expectation, snapshot.ExtraInput = spec.MaxScore, expectation, safeExtra
+	return snapshot, nil
+}
+
+// ExecutionSnapshot freezes the catalog execution identity shared by live submissions and acceptance records.
+func (j Judger) ExecutionSnapshot() (JudgeInputSnapshot, error) {
+	if err := j.executionReady(); err != nil {
 		return JudgeInputSnapshot{}, err
 	}
 	return JudgeInputSnapshot{
-		ItemCode:            spec.ItemCode,
-		ItemVersion:         spec.ItemVersion,
 		JudgerCode:          j.Code,
 		JudgerType:          j.Type,
 		JudgerVersion:       j.ExecutorRef,
-		SuiteRef:            spec.SuiteRef,
 		SuiteArchiveName:    j.ResourceSpec.SuiteArchiveName,
-		VersionHash:         spec.VersionHash,
 		CompositionSnapshot: j.ResourceSpec.CompositionSnapshot,
 		GenesisRef:          j.ResourceSpec.GenesisRef,
 		InitScriptRef:       j.ResourceSpec.InitScriptRef,
@@ -459,9 +474,6 @@ func (s *Service) buildInputSnapshot(j Judger, spec contracts.ContentJudgeSpec, 
 		ExecTarget:          strings.TrimSpace(j.ResourceSpec.ExecTarget),
 		ExecutionSidecars:   append([]workload.ComponentSpec(nil), j.ResourceSpec.ExecutionSidecars...),
 		TimeoutSec:          timeoutForSnapshot(j),
-		MaxScore:            spec.MaxScore,
-		Expectation:         expectation,
-		ExtraInput:          safeExtra,
 	}, nil
 }
 

@@ -5,19 +5,26 @@ import "chaimir/internal/contracts"
 
 // CompositionPreviewRequest 只接收场景无关的选择和连接,不替业务决定访问边界。
 type CompositionPreviewRequest struct {
-	Runtimes                 []contracts.CompositionRuntimeRef   `json:"runtimes"`
-	WorkspaceRuntimeInstance string                              `json:"workspace_runtime_instance"`
-	Infra                    []contracts.CompositionComponentRef `json:"infra"`
-	Tools                    []contracts.CompositionComponentRef `json:"tools"`
-	Links                    []contracts.CompositionLink         `json:"links"`
+	Runtimes []contracts.CompositionRuntimeRef `json:"runtimes"`
+
+	Infra []contracts.CompositionComponentRef `json:"infra"`
+	Tools []contracts.CompositionComponentRef `json:"tools"`
+	Links []contracts.CompositionLink         `json:"links"`
 }
 
 // CompositionPreviewResponse 返回本次依赖、连接候选与完整性,不发布快照。
 type CompositionPreviewResponse struct {
-	Infra    []contracts.CompositionComponentRef `json:"infra"`
-	Bindings []CompositionBindingPreview         `json:"bindings"`
-	Links    []contracts.CompositionLink         `json:"links"`
-	Complete bool                                `json:"complete"`
+	Requirements []CompositionRequirement            `json:"requirements"`
+	Infra        []contracts.CompositionComponentRef `json:"infra"`
+	Bindings     []CompositionBindingPreview         `json:"bindings"`
+	Links        []contracts.CompositionLink         `json:"links"`
+	Complete     bool                                `json:"complete"`
+}
+
+type CompositionRequirement struct {
+	SourceComponent string   `json:"source_component"`
+	Capability      string   `json:"capability"`
+	Candidates      []string `json:"candidates"`
 }
 
 // CompositionBindingPreview 描述一个组件连接要求,内部绑定仅作稳定识别。

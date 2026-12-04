@@ -17,7 +17,7 @@ SET status = 4, updated_at = now()
 WHERE author_type = 1
   AND status <> 4
   AND (code || '@' || version) <> ALL($1::text[])
-RETURNING id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+RETURNING id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
           backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 `
 
@@ -39,7 +39,6 @@ func (q *Queries) ArchiveRetiredBuiltinSimPackages(ctx context.Context, liveKeys
 			&i.Version,
 			&i.Name,
 			&i.Category,
-			&i.Compute,
 			&i.ScaleLimit,
 			&i.BundleKey,
 			&i.BundleHash,
@@ -159,7 +158,7 @@ WITH candidates AS (
     JOIN sim_package p ON p.id = r.package_id
     WHERE r.result = 1
       AND p.status = 2
-      AND p.compute = 2
+      AND p.author_type IN (2, 3)
       AND r.preview_attempt_count < $3::int
       AND NOT (COALESCE(r.preview_report #>> '{determinism_check,status}', '') IN ('passed', 'failed')
                AND COALESCE(r.preview_report #>> '{worker_preview,status}', '') IN ('passed', 'failed'))
@@ -176,7 +175,7 @@ SET preview_lease_token = $1,
 FROM candidates c, sim_package p
 WHERE r.id = c.id
   AND p.id = r.package_id
-RETURNING p.id, p.code, p.version, p.name, p.category, p.compute, p.scale_limit, p.bundle_key, p.bundle_hash, p.entry,
+RETURNING p.id, p.code, p.version, p.name, p.category, p.scale_limit, p.bundle_key, p.bundle_hash, p.entry,
           p.backend_adapter, p.backend_config, p.interaction_schema, p.code_trace, p.author_type, p.author_id, p.status,
           p.created_at, p.updated_at, r.id AS review_id, r.preview_lease_token, r.preview_lease_until,
           r.preview_attempt_count
@@ -196,7 +195,6 @@ type ClaimSimPackagesForPreviewRow struct {
 	Version             string             `json:"version"`
 	Name                string             `json:"name"`
 	Category            string             `json:"category"`
-	Compute             int16              `json:"compute"`
 	ScaleLimit          []byte             `json:"scale_limit"`
 	BundleKey           string             `json:"bundle_key"`
 	BundleHash          string             `json:"bundle_hash"`
@@ -240,7 +238,6 @@ func (q *Queries) ClaimSimPackagesForPreview(ctx context.Context, arg ClaimSimPa
 			&i.Version,
 			&i.Name,
 			&i.Category,
-			&i.Compute,
 			&i.ScaleLimit,
 			&i.BundleKey,
 			&i.BundleHash,
@@ -531,11 +528,11 @@ func (q *Queries) CreateSimAction(ctx context.Context, arg CreateSimActionParams
 
 const createSimPackage = `-- name: CreateSimPackage :one
 INSERT INTO sim_package (
-    id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+    id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
     backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, now(), now())
-RETURNING id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, now(), now())
+RETURNING id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
           backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 `
 
@@ -545,7 +542,6 @@ type CreateSimPackageParams struct {
 	Version           string      `json:"version"`
 	Name              string      `json:"name"`
 	Category          string      `json:"category"`
-	Compute           int16       `json:"compute"`
 	ScaleLimit        []byte      `json:"scale_limit"`
 	BundleKey         string      `json:"bundle_key"`
 	BundleHash        string      `json:"bundle_hash"`
@@ -566,7 +562,6 @@ func (q *Queries) CreateSimPackage(ctx context.Context, arg CreateSimPackagePara
 		arg.Version,
 		arg.Name,
 		arg.Category,
-		arg.Compute,
 		arg.ScaleLimit,
 		arg.BundleKey,
 		arg.BundleHash,
@@ -586,7 +581,6 @@ func (q *Queries) CreateSimPackage(ctx context.Context, arg CreateSimPackagePara
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.Compute,
 		&i.ScaleLimit,
 		&i.BundleKey,
 		&i.BundleHash,
@@ -898,7 +892,7 @@ func (q *Queries) GetSimActionBySeq(ctx context.Context, arg GetSimActionBySeqPa
 }
 
 const getSimPackageByCodeVersion = `-- name: GetSimPackageByCodeVersion :one
-SELECT id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+SELECT id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
        backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 FROM sim_package
 WHERE code = $1 AND version = $2
@@ -918,7 +912,6 @@ func (q *Queries) GetSimPackageByCodeVersion(ctx context.Context, arg GetSimPack
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.Compute,
 		&i.ScaleLimit,
 		&i.BundleKey,
 		&i.BundleHash,
@@ -937,7 +930,7 @@ func (q *Queries) GetSimPackageByCodeVersion(ctx context.Context, arg GetSimPack
 }
 
 const getSimPackageByID = `-- name: GetSimPackageByID :one
-SELECT id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+SELECT id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
        backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 FROM sim_package
 WHERE id = $1
@@ -952,7 +945,6 @@ func (q *Queries) GetSimPackageByID(ctx context.Context, id int64) (SimPackage, 
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.Compute,
 		&i.ScaleLimit,
 		&i.BundleKey,
 		&i.BundleHash,
@@ -971,7 +963,7 @@ func (q *Queries) GetSimPackageByID(ctx context.Context, id int64) (SimPackage, 
 }
 
 const getSimPackageForUpdate = `-- name: GetSimPackageForUpdate :one
-SELECT id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+SELECT id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
        backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 FROM sim_package
 WHERE id = $1
@@ -987,7 +979,6 @@ func (q *Queries) GetSimPackageForUpdate(ctx context.Context, id int64) (SimPack
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.Compute,
 		&i.ScaleLimit,
 		&i.BundleKey,
 		&i.BundleHash,
@@ -1245,7 +1236,7 @@ func (q *Queries) ListSimActions(ctx context.Context, arg ListSimActionsParams) 
 }
 
 const listSimPackageVersions = `-- name: ListSimPackageVersions :many
-SELECT id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+SELECT id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
        backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 FROM sim_package
 WHERE code = $1
@@ -1267,7 +1258,6 @@ func (q *Queries) ListSimPackageVersions(ctx context.Context, code string) ([]Si
 			&i.Version,
 			&i.Name,
 			&i.Category,
-			&i.Compute,
 			&i.ScaleLimit,
 			&i.BundleKey,
 			&i.BundleHash,
@@ -1293,7 +1283,7 @@ func (q *Queries) ListSimPackageVersions(ctx context.Context, code string) ([]Si
 }
 
 const listSimPackages = `-- name: ListSimPackages :many
-SELECT id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+SELECT id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
        backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 FROM sim_package
 WHERE ($1::smallint = 0 OR status = $1)
@@ -1335,7 +1325,6 @@ func (q *Queries) ListSimPackages(ctx context.Context, arg ListSimPackagesParams
 			&i.Version,
 			&i.Name,
 			&i.Category,
-			&i.Compute,
 			&i.ScaleLimit,
 			&i.BundleKey,
 			&i.BundleHash,
@@ -1362,7 +1351,7 @@ func (q *Queries) ListSimPackages(ctx context.Context, arg ListSimPackagesParams
 
 const listSimReviews = `-- name: ListSimReviews :many
 SELECT r.id, r.package_id, r.submitter_id, r.preview_report, r.reviewer_id, r.result, r.comment, r.created_at, r.updated_at,
-       p.code, p.version, p.name, p.category, p.compute, p.status
+       p.code, p.version, p.name, p.category, p.author_type, p.status
 FROM sim_package_review r
 JOIN sim_package p ON p.id = r.package_id
 WHERE ($1::smallint = 0 OR r.result = $1)
@@ -1390,7 +1379,7 @@ type ListSimReviewsRow struct {
 	Version       string             `json:"version"`
 	Name          string             `json:"name"`
 	Category      string             `json:"category"`
-	Compute       int16              `json:"compute"`
+	AuthorType    int16              `json:"author_type"`
 	Status        int16              `json:"status"`
 }
 
@@ -1417,7 +1406,7 @@ func (q *Queries) ListSimReviews(ctx context.Context, arg ListSimReviewsParams) 
 			&i.Version,
 			&i.Name,
 			&i.Category,
-			&i.Compute,
+			&i.AuthorType,
 			&i.Status,
 		); err != nil {
 			return nil, err
@@ -1634,7 +1623,7 @@ SET name = $2,
     status = $10,
     updated_at = now()
 WHERE id = $1 AND status IN (1, 5)
-RETURNING id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+RETURNING id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
           backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 `
 
@@ -1651,7 +1640,7 @@ type UpdateSimPackageDraftParams struct {
 	Status            int16       `json:"status"`
 }
 
-// 更新草稿或被退回的包。compute、backend_adapter 与 author_type 不在可更新列中:
+// 更新草稿或被退回的包。backend_adapter 与 author_type 不在可更新列中:
 // 它们由服务端按作者类型派生,更新一个包不改变它的作者,也就不该改变执行位置与运行能力。
 func (q *Queries) UpdateSimPackageDraft(ctx context.Context, arg UpdateSimPackageDraftParams) (SimPackage, error) {
 	row := q.db.QueryRow(ctx, updateSimPackageDraft,
@@ -1673,7 +1662,6 @@ func (q *Queries) UpdateSimPackageDraft(ctx context.Context, arg UpdateSimPackag
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.Compute,
 		&i.ScaleLimit,
 		&i.BundleKey,
 		&i.BundleHash,
@@ -1695,7 +1683,7 @@ const updateSimPackageStatus = `-- name: UpdateSimPackageStatus :one
 UPDATE sim_package
 SET status = $2, updated_at = now()
 WHERE id = $1
-RETURNING id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+RETURNING id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
           backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 `
 
@@ -1713,7 +1701,6 @@ func (q *Queries) UpdateSimPackageStatus(ctx context.Context, arg UpdateSimPacka
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.Compute,
 		&i.ScaleLimit,
 		&i.BundleKey,
 		&i.BundleHash,
@@ -1773,10 +1760,10 @@ func (q *Queries) UpdateSimSessionAuthorizedAccounts(ctx context.Context, arg Up
 
 const upsertBuiltinSimPackage = `-- name: UpsertBuiltinSimPackage :one
 INSERT INTO sim_package (
-    id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+    id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
     backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 )
-VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, NULL, NULL, '{}'::jsonb, $9, $10, 1, NULL, 3, now(), now())
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, '{}'::jsonb, $9, $10, 1, NULL, 3, now(), now())
 ON CONFLICT (code, version) DO UPDATE
 SET name = EXCLUDED.name,
     category = EXCLUDED.category,
@@ -1787,7 +1774,7 @@ SET name = EXCLUDED.name,
     code_trace = EXCLUDED.code_trace,
     status = EXCLUDED.status,
     updated_at = now()
-RETURNING id, code, version, name, category, compute, scale_limit, bundle_key, bundle_hash, entry,
+RETURNING id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
           backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
 `
 
@@ -1806,7 +1793,7 @@ type UpsertBuiltinSimPackageParams struct {
 
 // 平台内置仿真包按 (code, version) 幂等入库。
 // 内置包不来自教师上传,而是平台随版本交付的标准库(见 docs/04-仿真可视化引擎/08-可视化SDK与交互协议.md §8),
-// 故直接落 author_type=1、compute=1(浏览器执行)、status=3(已上架):它不经审核流程,
+// 故直接落 author_type=1(浏览器执行)、status=3(已上架):它不经审核流程,
 // 审核针对的是外部提交的包;entry/backend_adapter 恒为 NULL —— 内置包由 sim-sdk registry 按 code 装配。
 // 重跑部署 seed 时按 code+version 覆盖协议字段,不新建行、不改 created_at。
 func (q *Queries) UpsertBuiltinSimPackage(ctx context.Context, arg UpsertBuiltinSimPackageParams) (SimPackage, error) {
@@ -1829,7 +1816,6 @@ func (q *Queries) UpsertBuiltinSimPackage(ctx context.Context, arg UpsertBuiltin
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.Compute,
 		&i.ScaleLimit,
 		&i.BundleKey,
 		&i.BundleHash,

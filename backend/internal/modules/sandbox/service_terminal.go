@@ -65,24 +65,18 @@ type TerminalTarget struct {
 
 // TerminalTargetForOwner 校验用户归属并解析允许进入的终端容器。
 func (s *Service) TerminalTargetForOwner(ctx context.Context, tenantID, accountID, sandboxID int64, container string) (TerminalTarget, error) {
-	sb, runtime, err := s.sandboxRuntimeForOwner(ctx, tenantID, accountID, sandboxID)
+	sb, workspace, err := s.sandboxWorkspaceForOwner(ctx, tenantID, accountID, sandboxID)
 	if err != nil {
 		return TerminalTarget{}, err
 	}
 	if !sandboxExecAllowed(sb) {
 		return TerminalTarget{}, apperr.ErrSandboxStateInvalid
 	}
-	targetContainer := strings.TrimSpace(container)
-	if targetContainer == "" {
-		targetContainer = defaultTerminalContainer(runtime)
-		if targetContainer == "" {
-			return TerminalTarget{}, apperr.ErrSandboxOwnershipInvalid
-		}
+	targetContainer, err := workspace.terminalTarget(container)
+	if err != nil {
+		return TerminalTarget{}, err
 	}
-	if !runtimeContainerAllowed(runtime, targetContainer) {
-		return TerminalTarget{}, apperr.ErrSandboxOwnershipInvalid
-	}
-	command := workspaceCommand(runtime.AdapterSpec.WorkspaceOps.Terminal, runtime.AdapterSpec.WorkspaceDir, runtime.AdapterSpec.WorkspaceDir)
+	command := workspaceCommand(workspace.ops.Terminal, workspace.directory, workspace.directory)
 	return TerminalTarget{TenantID: sb.TenantID, SandboxID: sb.ID, Namespace: sb.Namespace, Container: targetContainer, Command: command}, nil
 }
 
@@ -291,32 +285,6 @@ func (s *Service) recordCommandToolRun(ctx context.Context, sb Sandbox, tool San
 	})
 }
 
-func runtimeContainerAllowed(runtime Runtime, container string) bool {
-	podName, containerName := splitExecTarget(container)
-	for _, pod := range podGroupForRuntime(runtime) {
-		if pod.Name != podName {
-			continue
-		}
-		for _, candidate := range pod.Containers {
-			if candidate.Name == containerName && studentAccessibleContainer(candidate) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func defaultTerminalContainer(runtime Runtime) string {
-	for _, pod := range podGroupForRuntime(runtime) {
-		for _, container := range pod.Containers {
-			if studentAccessibleContainer(container) {
-				return pod.Name + "/" + container.Name
-			}
-		}
-	}
-	return ""
-}
-
 func (s *Service) recordTerminalOpen(ctx context.Context, target TerminalTarget) error {
 	return s.store.TenantTx(ctx, target.TenantID, func(ctx context.Context, tx TxStore) error {
 		if _, err := tx.MarkSandboxActive(ctx, target.TenantID, target.SandboxID); err != nil {
@@ -342,10 +310,6 @@ func runtimeExecTarget(runtime Runtime) string {
 		}
 	}
 	return "sandbox/" + runtime.AdapterSpec.RuntimeContainer.Name
-}
-
-func workspaceExecTarget(runtime Runtime) string {
-	return strings.TrimSpace(runtime.AdapterSpec.WorkspaceOps.ExecTarget)
 }
 
 func podGroupForRuntime(runtime Runtime) []workload.PodSpec {

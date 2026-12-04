@@ -7,6 +7,7 @@ set -eu
 SOURCE_DIR=${CHAIMIR_SEED_SOURCE}
 TARGET_DIR=${CHAIMIR_SEED_TARGET}
 
+while [ "$SOURCE_DIR" != / ] && [ "${SOURCE_DIR%/}" != "$SOURCE_DIR" ]; do SOURCE_DIR=${SOURCE_DIR%/}; done
 if [ ! -d "$SOURCE_DIR" ]; then
   echo "seed source not found: $SOURCE_DIR" >&2
   exit 64
@@ -20,12 +21,31 @@ case "$TARGET_DIR" in
     ;;
 esac
 
-if find "$SOURCE_DIR" -type l | grep -q .; then
-  echo "seed source contains symlink" >&2
+# The init container owns the target before any student process starts.
+case "/$TARGET_DIR/" in
+  */../*|*/./*) echo "seed target must be a canonical workspace path" >&2; exit 66 ;;
+esac
+if ! invalid=$(find "$SOURCE_DIR" ! -type d ! -type f -print) || [ -n "$invalid" ] || [ -L "$SOURCE_DIR" ]; then
+  echo "seed source must contain only regular files and directories" >&2
   exit 65
 fi
 
+while [ "${TARGET_DIR%/}" != "$TARGET_DIR" ]; do TARGET_DIR=${TARGET_DIR%/}; done
+parent=$TARGET_DIR
+while [ "$parent" != / ]; do
+  if [ -L "$parent" ]; then
+    echo "seed target contains a symlink" >&2
+    exit 66
+  fi
+  parent=$(dirname "$parent")
+done
+if [ ! -d /workspace ] || [ -L /workspace ]; then
+  echo "missing workspace directory" >&2
+  exit 66
+fi
 mkdir -p "$TARGET_DIR"
-
-# 只复制平台挂载进来的普通素材目录,不读取任何 Secret、符号链接或控制面路径。
+if ! invalid=$(find "$TARGET_DIR" ! -type d ! -type f -print) || [ -n "$invalid" ]; then
+  echo "seed target must contain only regular files and directories" >&2
+  exit 66
+fi
 cp -R "$SOURCE_DIR"/. "$TARGET_DIR"/

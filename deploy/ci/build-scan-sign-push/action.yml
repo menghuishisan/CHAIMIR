@@ -131,6 +131,19 @@ runs:
           -t "${IMAGE_TARGET:?}" \
           "${BUILD_CONTEXT:?}"
 
+    - name: 安装镜像清单解析依赖
+      shell: bash
+      run: |
+        python3 -m venv "$RUNNER_TEMP/chaimir-image-selftest"
+        "$RUNNER_TEMP/chaimir-image-selftest/bin/python" -m pip install --disable-pip-version-check -r deploy/requirements-render.txt
+
+    - name: 执行候选镜像清单中的全部独立自检
+      shell: bash
+      env:
+        LOGICAL_IMAGE: ${{ inputs.logical-image }}
+        IMAGE_TARGET: ${{ steps.image-inputs.outputs.target }}
+      run: '"$RUNNER_TEMP/chaimir-image-selftest/bin/python" "$GITHUB_ACTION_PATH/selftest.py" "images/$LOGICAL_IMAGE/manifest.yaml" "$IMAGE_TARGET"'
+
     - id: scan
       name: Trivy 漏洞扫描(高危/严重阻断)并生成 SBOM
       shell: bash

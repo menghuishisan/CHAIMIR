@@ -24,9 +24,8 @@ def required_positive_int(name: str) -> int:
     return value
 
 
-PORT = required_positive_int("CHAIMIR_IMAGE_PORT")
-MAX_BODY_BYTES = required_positive_int("CHAIMIR_MAX_BODY_BYTES")
-HTTP_TIMEOUT_SECONDS = required_positive_int("CHAIMIR_HTTP_TIMEOUT_SECONDS")
+MAX_BODY_BYTES: int
+HTTP_TIMEOUT_SECONDS: int
 MAX_HEADER_BYTES = 16 * 1024
 MAX_HEADER_COUNT = 64
 ACCOUNT = Account.create()
@@ -361,4 +360,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
+    PORT = required_positive_int("CHAIMIR_IMAGE_PORT")
+    MAX_BODY_BYTES = required_positive_int("CHAIMIR_MAX_BODY_BYTES")
+    HTTP_TIMEOUT_SECONDS = required_positive_int("CHAIMIR_HTTP_TIMEOUT_SECONDS")
     BoundedThreadingHTTPServer(("0.0.0.0", PORT), WalletSimHandler).serve_forever()

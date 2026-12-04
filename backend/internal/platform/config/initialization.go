@@ -17,13 +17,13 @@ type IdentityKeys struct {
 }
 
 type seedSettings struct {
-	Deploy                        DeployConfig
-	Postgres                      PostgresConfig
-	ObjectStorage                 ObjectStorageClientConfig
-	CourseCoverStageRetentionDays int
-	Sandbox                       SandboxConfig
-	IdentityKeys                  IdentityKeys
-	Logging                       logging.Settings
+	Deploy                       DeployConfig
+	Postgres                     PostgresConfig
+	ObjectStorage                ObjectStorageClientConfig
+	TemporaryUploadRetentionDays int
+	Sandbox                      SandboxConfig
+	IdentityKeys                 IdentityKeys
+	Logging                      logging.Settings
 }
 
 type InitializationConfig struct {
@@ -88,11 +88,11 @@ func LoadAcceptanceSeed() (*AcceptanceSeedConfig, error) {
 
 func loadSeedSettings(env requiredEnv) seedSettings {
 	cfg := seedSettings{
-		Deploy:                        loadDeploy(env),
-		Postgres:                      loadPostgres(env),
-		ObjectStorage:                 loadObjectStorageClient(env),
-		CourseCoverStageRetentionDays: loadBucketRetention(env),
-		Logging:                       loadLogging(env.errs),
+		Deploy:                       loadDeploy(env),
+		Postgres:                     loadPostgres(env),
+		ObjectStorage:                loadObjectStorageClient(env),
+		TemporaryUploadRetentionDays: loadBucketRetention(env),
+		Logging:                      loadLogging(env.errs),
 	}
 	loadImageProofs(env, &cfg.Sandbox)
 	return cfg
@@ -147,9 +147,9 @@ func loadIdentityKeys(env requiredEnv) IdentityKeys {
 }
 
 func loadBucketRetention(env requiredEnv) int {
-	days := env.integer("UPLOAD_COURSE_COVER_STAGE_RETENTION_DAYS")
+	days := env.integer("UPLOAD_TEMPORARY_RETENTION_DAYS")
 	if days <= 0 {
-		*env.errs = append(*env.errs, "UPLOAD_COURSE_COVER_STAGE_RETENTION_DAYS 必须大于 0")
+		*env.errs = append(*env.errs, "UPLOAD_TEMPORARY_RETENTION_DAYS 必须大于 0")
 	}
 	return days
 }

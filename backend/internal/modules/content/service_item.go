@@ -45,7 +45,7 @@ func (s *Service) CreateItem(ctx context.Context, actor auditActorSnapshot, req 
 	if err != nil {
 		return ItemSnapshotDTO{}, err
 	}
-	body, err := s.prepareContentBody(req.Body, id.TenantID)
+	body, err := s.prepareContentBody(ctx, req.Body, id.TenantID)
 	if err != nil {
 		return ItemSnapshotDTO{}, err
 	}
@@ -179,7 +179,7 @@ func (s *Service) UpdateDraftItem(ctx context.Context, actor auditActorSnapshot,
 		current.Tags = req.Tags
 		current.KnowledgePoints = req.KnowledgePoints
 		current.Visibility = req.Visibility
-		body, err := s.prepareContentBody(req.Body, id.TenantID)
+		body, err := s.prepareContentBody(ctx, req.Body, id.TenantID)
 		if err != nil {
 			return err
 		}
@@ -328,7 +328,7 @@ func (s *Service) CreateNewVersion(ctx context.Context, actor auditActorSnapshot
 			source.Visibility = VisibilityTenant
 		}
 		source.UsageCount = 0
-		source.Body, err = s.prepareContentBody(source.Body, id.TenantID)
+		source.Body, err = s.prepareContentBody(ctx, source.Body, id.TenantID)
 		if err != nil {
 			return err
 		}

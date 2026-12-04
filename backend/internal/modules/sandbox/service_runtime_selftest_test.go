@@ -26,6 +26,7 @@ import (
 	"chaimir/pkg/logging"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 )
 
 func TestRuntimeProbeDefaultsAndTarget(t *testing.T) {
@@ -80,10 +81,135 @@ func (s *selftestPlanStore) StartRuntimeSelftest(context.Context, int64, []byte)
 	return s.runtime, nil
 }
 
+func testFrozenWorkspace(t *testing.T) json.RawMessage {
+	t.Helper()
+	raw, err := testWorkspace(t).freeze()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func testWorkspace(t *testing.T) WorkspaceSpec {
+	t.Helper()
+	w, err := newWorkspaceSpec(testEnvironmentConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+func testPrivateJudge(cfg config.SandboxConfig) contracts.SandboxPrivateSidecarSpec {
+	image, _ := cfg.AttestedImage("base/judge-min")
+	readOnly, mountWorkspace := true, false
+	return contracts.SandboxPrivateSidecarSpec{Name: "grader", ImageURL: image, Command: []string{"sleep", "3600"}, PrepullCommand: []string{"tar", "--help"}, ReadOnlyRootFilesystem: &readOnly, MountWorkspace: &mountWorkspace, MountDomains: []string{VolumeDomainJudgePrivate}, Labels: map[string]string{studentAccessLabel: "false", "chaimir.io/sensitivity": "judge-private"}}
+}
+
+func TestStandaloneJudgeCompositionMaterializesWorkspace(t *testing.T) {
+	svc, store := networkCompositionFixture(t)
+	cfg := testEnvironmentConfig()
+	snapshot, err := CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, cfg, contracts.SandboxCompositionSpec{ID: "standalone", AccessProfile: contracts.SandboxAccessJudgePrivate}, []contracts.SandboxPrivateSidecarSpec{testPrivateJudge(cfg)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := contracts.CanonicalSnapshotDigest(snapshot)
+	if err != nil || digest != snapshot.Digest || len(snapshot.Runtimes) != 0 || len(snapshot.ImageClosure) == 0 {
+		t.Fatalf("invalid standalone snapshot: digest=%s err=%v", digest, err)
+	}
+	plan, err := svc.planForSnapshot(context.Background(), snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.DefaultReqCPU, cfg.DefaultCPU, cfg.DefaultReqMemory, cfg.DefaultMemory = "100m", "1", "64Mi", "1Gi"
+	pods, err := (&K8sOrchestrator{cfg: cfg}).podsForPlan(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pods) != 1 || pods[0].Name != "workspace" {
+		t.Fatalf("unexpected Pods: %v", pods)
+	}
+	pod := pods[0]
+	claims := []string{}
+	for _, v := range pod.Spec.Volumes {
+		if v.PersistentVolumeClaim != nil {
+			claims = append(claims, v.PersistentVolumeClaim.ClaimName)
+		}
+	}
+	if !slices.Contains(claims, VolumeDomainWorkspace) {
+		t.Fatalf("workspace PVC missing: %v", claims)
+	}
+	access := map[string]bool{}
+	for _, c := range pod.Spec.Containers {
+		for _, m := range c.VolumeMounts {
+			if m.MountPath == "/judge-private" {
+				access[c.Name] = !m.ReadOnly
+			}
+		}
+	}
+	if len(access) != 2 || !access["private-archive"] {
+		t.Fatalf("invalid private volume writers: %v", access)
+	}
+	if writable, ok := access["grader"]; !ok || writable {
+		t.Fatalf("grader access: %v", access)
+	}
+}
+
+func testEnvironmentConfig() config.SandboxConfig {
+	cfg := config.SandboxConfig{ImageRegistry: "registry.example"}
+	for i, repo := range []string{"tool/workspace", "base/judge-min"} {
+		digest := "sha256:" + strings.Repeat([]string{"c", "d"}[i], 64)
+		cfg.PlatformImageAttestations = append(cfg.PlatformImageAttestations, config.PlatformImageAttestation{ImageURL: cfg.ImageRegistry + "/" + repo + "@" + digest, Digest: digest, CosignVerified: true, TrivyStatus: "passed"})
+	}
+	return cfg
+}
+
 func runtimeSelftestConfig(imageURL string) config.SandboxConfig {
 	return config.SandboxConfig{
 		ImageRegistry: "registry.example", SelftestTimeoutSeconds: 1, SelftestRecycleTimeoutSeconds: 1, ReadyTimeoutSeconds: 1,
-		PlatformImageAttestations: []config.PlatformImageAttestation{{ImageURL: imageURL, Digest: strings.SplitN(imageURL, "@", 2)[1], CosignVerified: true, TrivyStatus: "passed"}},
+		PlatformImageAttestations: append([]config.PlatformImageAttestation{{ImageURL: imageURL, Digest: strings.SplitN(imageURL, "@", 2)[1], CosignVerified: true, TrivyStatus: "passed"}}, testEnvironmentConfig().PlatformImageAttestations...),
+	}
+}
+
+type catalogSelftestStore struct {
+	*selftestPlanStore
+	listed Runtime
+}
+
+func (s catalogSelftestStore) PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
+	return fn(ctx, s)
+}
+
+func (s catalogSelftestStore) ListRuntimes(context.Context) ([]Runtime, error) {
+	return []Runtime{s.listed}, nil
+}
+
+func TestRuntimeCatalogRechecksClaimBeforeCreatingResources(t *testing.T) {
+	for _, tc := range []struct {
+		name, detail string
+		claim        bool
+	}{
+		{"queued", `{"result":"queued"}`, true},
+		{"other-replica", `{"result":"running","attempt_id":"other","retry_after_unix":4102444800}`, false},
+		{"expired", `{"result":"running","attempt_id":"lost","retry_after_unix":1}`, true},
+		{"manual", `{"result":"running","attempt_id":"manual"}`, false},
+		{"failed", `{"result":"failed"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, base, _ := terminalRecheckFixture(t)
+			svc.cfg = runtimeSelftestConfig(base.image.ImageURL)
+			listed := base.runtime
+			listed.Status, listed.SelftestStatus, listed.SelftestDetail = RuntimeStatusOnboarding, RuntimeSelftestPending, []byte(`{"result":"queued"}`)
+			locked := listed
+			locked.SelftestDetail = []byte(tc.detail)
+			stop := errors.New("persistence boundary")
+			store := catalogSelftestStore{&selftestPlanStore{runtime: locked, image: base.image, finishErr: stop}, listed}
+			orchestrator := &selftestPlanOrchestrator{stop: errors.New("provision boundary")}
+			svc.store, svc.orchestrator = store, orchestrator
+			err := svc.ReconcileRuntimeCatalogOnce(context.Background())
+			if store.started != tc.claim || (orchestrator.plan.Sandbox.ID != 0) != tc.claim || (tc.claim && !errors.Is(err, stop)) || (!tc.claim && err != nil) {
+				t.Fatalf("claim=%v started=%v sandbox=%d err=%v", tc.claim, store.started, orchestrator.plan.Sandbox.ID, err)
+			}
+		})
 	}
 }
 
@@ -152,6 +278,10 @@ type selftestPlanOrchestrator struct {
 	afterCreate            func()
 }
 
+func (*selftestPlanOrchestrator) CurrentPrepullTarget(context.Context) (PrepullTarget, error) {
+	return testPrepullTarget(), nil
+}
+
 func (o *selftestPlanOrchestrator) CreateSandboxResources(_ context.Context, plan CreateSandboxPlan, archives []RuntimeInitArchive) error {
 	o.plan, o.archives = plan, archives
 	o.preflightErr = validateRuntimeIsolation(plan.Runtimes)
@@ -174,7 +304,7 @@ func (o *selftestPlanOrchestrator) DestroySandboxResources(ctx context.Context, 
 }
 
 func (o *selftestPlanOrchestrator) Exec(_ context.Context, _, _ string, command []string, _ []byte, _ bool) ([]byte, []byte, error) {
-	if command[0] == o.failCommand {
+	if command[0] == o.failCommand || (command[0] == "/usr/local/bin/chaimir-workspace" && len(command) > 1 && command[1] == o.failCommand) {
 		return nil, nil, errors.New("injected execution failure")
 	}
 	return nil, nil, nil
@@ -200,8 +330,11 @@ func TestRuntimeSelftestUsesValidInstanceNames(t *testing.T) {
 			if orchestrator.preflightErr != nil {
 				t.Fatalf("registered runtime cannot pass selftest resource preflight: %v", orchestrator.preflightErr)
 			}
-			selected, ok := orchestrator.plan.RuntimeInstance(orchestrator.plan.WorkspaceRuntimeInstance)
-			if !ok || selected.Runtime.Code != code {
+			if len(orchestrator.plan.Runtimes) != 1 {
+				t.Fatal("selftest requires its declared runtime")
+			}
+			selected := orchestrator.plan.Runtimes[0]
+			if selected.Runtime.Code != code {
 				t.Error("selftest lost its runtime identity or workspace instance")
 			}
 			if instances[selected.InstanceCode] {
@@ -219,11 +352,35 @@ func TestRuntimeSelftestUsesValidInstanceNames(t *testing.T) {
 	}
 }
 
+func TestRuntimeSelftestRejectsInlinePodSecretsBeforeResources(t *testing.T) {
+	svc, base, _ := terminalRecheckFixture(t)
+	base.runtime.AdapterSpec.Pods[0].Containers[1].SecretEnv = []workload.SecretEnvVarSpec{{Name: "KEY", SecretName: "private", SecretKey: "key"}}
+	finishErr := errors.New("selftest persistence boundary")
+	store := &selftestPlanStore{runtime: base.runtime, image: base.image, finishErr: finishErr}
+	orchestrator := &selftestPlanOrchestrator{}
+	svc.store, svc.orchestrator = store, orchestrator
+	svc.cfg = runtimeSelftestConfig(base.image.ImageURL)
+	if _, err := svc.RunRuntimeSelftest(context.Background(), base.runtime.ID); !errors.Is(err, finishErr) {
+		t.Fatal(err)
+	}
+	var detail runtimeSelftestStoredDetail
+	if err := json.Unmarshal(store.detail, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if orchestrator.plan.Sandbox.ID != 0 || orchestrator.cleaned || store.status != RuntimeSelftestFailed || detail.Stage != "prepare" {
+		t.Fatalf("unsafe workspace reached resource creation: plan=%+v cleaned=%v status=%d detail=%s", orchestrator.plan, orchestrator.cleaned, store.status, store.detail)
+	}
+}
+
 func TestRuntimeSelftestPreparesPlatformInitAssets(t *testing.T) {
 	svc, base, _ := terminalRecheckFixture(t)
-	plan, _ := runtimeAssetPlan()
+	plan, _ := runtimeAssetPlan(t)
 	data := initArchiveTar(t)
 	adapter := plan.Runtimes[0].Runtime.AdapterSpec
+	adapter.WorkspaceDir = base.runtime.AdapterSpec.WorkspaceDir
+	adapter.WorkspaceOps = base.runtime.AdapterSpec.WorkspaceOps
+	adapter.InfraSidecars = append(adapter.InfraSidecars, base.runtime.AdapterSpec.InfraSidecars...)
+	adapter.Pods = append(adapter.Pods, base.runtime.AdapterSpec.Pods...)
 	for i := range adapter.InfraSidecars {
 		adapter.InfraSidecars[i].ImageURL = base.image.ImageURL
 	}
@@ -249,7 +406,7 @@ func TestRuntimeSelftestPreparesPlatformInitAssets(t *testing.T) {
 		t.Fatalf("platform runtime asset did not reach resource preparation: reads=%d archives=%v err=%v", objects.reads, orchestrator.archives, orchestrator.preflightErr)
 	}
 	archive := orchestrator.archives[0]
-	if orchestrator.plan.Sandbox.TenantID != 0 || archive.RuntimeInstance != orchestrator.plan.WorkspaceRuntimeInstance || archive.TargetDomain != VolumeDomainRuntimeState || len(archive.Tarball) == 0 || !orchestrator.cleaned {
+	if orchestrator.plan.Sandbox.TenantID != 0 || archive.RuntimeInstance != orchestrator.plan.Runtimes[0].InstanceCode || archive.TargetDomain != VolumeDomainRuntimeState || len(archive.Tarball) == 0 || !orchestrator.cleaned {
 		t.Fatal("selftest lost asset ownership, destination or cleanup")
 	}
 }
@@ -272,13 +429,6 @@ func TestRuntimeSelftestWritesExecutionAndCleanupResult(t *testing.T) {
 			svc, base, _ := terminalRecheckFixture(t)
 			adapter := &base.runtime.AdapterSpec
 			adapter.RuntimeContainer.PrepullCommand = []string{"toolchain", "selftest"}
-			mount := true
-			adapter.Pods[0].Containers = append(adapter.Pods[0].Containers, workload.ComponentSpec{
-				Name: "worker", MountWorkspace: &mount, EphemeralMounts: []workload.EphemeralMountSpec{{Name: "tmp", MountPath: "/tmp"}},
-			})
-			pod := adapter.Pods[0].Name
-			adapter.WorkspaceOps = WorkspaceOps{ExecTarget: pod + "/student", ScriptExecTarget: pod + "/worker",
-				RunScript: []string{"run"}, CleanWorkspace: []string{"clean"}, Selftest: []string{"workspace", "selftest"}}
 			finishErr := errors.New("selftest persistence boundary")
 			store := &selftestPlanStore{runtime: base.runtime, image: base.image, finishErr: finishErr}
 			orchestrator := &selftestPlanOrchestrator{cleanupErr: tt.cleanupErr, failCommand: tt.failCommand}
@@ -314,7 +464,7 @@ func TestRuntimeSelftestWritesExecutionAndCleanupResult(t *testing.T) {
 }
 
 func TestRuntimeSelftestChecksNativeSpecBeforeCreatingResources(t *testing.T) {
-	for _, scenario := range []string{"unregistered", "missing-query", "missing-deploy", "valid"} {
+	for _, scenario := range []string{"unregistered", "missing-query", "missing-deploy", "valid", "catalog-valid", "query-only", "full-standard", "empty", "partial", "student-target", "unknown-target", "missing-timeout", "missing-tx-input"} {
 		t.Run(scenario, func(t *testing.T) {
 			svc, base, _ := terminalRecheckFixture(t)
 			runtime := base.runtime
@@ -325,6 +475,31 @@ func TestRuntimeSelftestChecksNativeSpecBeforeCreatingResources(t *testing.T) {
 				"query_target": "chain-id", "deploy_payload": map[string]any{"name": "example"},
 				"tx_payload": map[string]any{"method": "example"},
 			}
+			pod := runtime.AdapterSpec.Pods[0].Name
+			cmd := CapabilityCommandSpec{ExecTarget: pod + "/runtime", Command: []string{"helper"}, TimeoutSeconds: 1}
+			switch scenario {
+			case "query-only", "full-standard", "empty", "partial", "student-target", "unknown-target", "missing-timeout", "missing-tx-input":
+				runtime.AdapterLevel, runtime.CapabilityImpl, runtime.PluginRef = RuntimeAdapterLevelStandard, BuiltinExecCapability, ""
+				commands := CapabilityCommandSet{Query: cmd}
+				switch scenario {
+				case "empty":
+					commands = CapabilityCommandSet{}
+				case "partial":
+					commands.Tx.ExecTarget = cmd.ExecTarget
+				case "student-target":
+					commands.Query.ExecTarget = pod + "/student"
+				case "unknown-target":
+					commands.Query.ExecTarget = pod + "/missing"
+				case "missing-timeout":
+					commands.Query.TimeoutSeconds = 0
+				case "missing-tx-input":
+					commands.Tx = cmd
+					delete(runtime.AdapterSpec.Selftest, "tx_payload")
+				case "full-standard":
+					commands.Deploy, commands.Tx, commands.Reset = cmd, cmd, cmd
+				}
+				runtime.AdapterSpec.CapabilityCommands = commands
+			}
 			store := &selftestPlanStore{runtime: runtime, image: base.image}
 			o := &selftestPlanOrchestrator{}
 			capability := &runtimeSelftestCapability{}
@@ -334,7 +509,7 @@ func TestRuntimeSelftestChecksNativeSpecBeforeCreatingResources(t *testing.T) {
 			svc.cfg.ReadyPollIntervalSeconds, svc.cfg.ChainRPCTimeoutSeconds = 1, 1
 			if scenario != "unregistered" {
 				svc.capabilities = chainCapabilityRegistry{
-					{level: RuntimeAdapterLevelPlugin, ref: runtime.PluginRef}: func(Orchestrator) chainCapabilityHandler { return capability },
+					runtimeCapabilityKey(runtime.AdapterLevel, runtime.CapabilityImpl, runtime.PluginRef): func(Orchestrator) chainCapabilityHandler { return capability },
 				}
 			}
 			switch scenario {
@@ -344,9 +519,22 @@ func TestRuntimeSelftestChecksNativeSpecBeforeCreatingResources(t *testing.T) {
 				delete(runtime.AdapterSpec.Selftest, "deploy_payload")
 			}
 			ctx := tenant.WithContext(logging.WithTrace(context.Background(), "selftest-trace"), tenant.Identity{IsPlatform: true, AccountID: 10})
-			result, err := svc.RunRuntimeSelftest(ctx, runtime.ID)
-			if scenario == "valid" {
+			var result RuntimeSelftestResponse
+			var err error
+			if scenario == "catalog-valid" {
+				store.runtime.Status, store.runtime.SelftestStatus = RuntimeStatusOnboarding, RuntimeSelftestPending
+				store.runtime.SelftestDetail = []byte(`{"result":"queued"}`)
+				svc.store = catalogSelftestStore{store, store.runtime}
+				err = svc.ReconcileRuntimeCatalogOnce(logging.WithTrace(context.Background(), "catalog-trace"))
+				result.SelftestStatus = store.status
+			} else {
+				result, err = svc.RunRuntimeSelftest(ctx, runtime.ID)
+			}
+			if scenario == "valid" || scenario == "catalog-valid" || scenario == "full-standard" || scenario == "query-only" {
 				want := []string{"query:chain-id", "deploy", "tx", "query:chain-id", "reset", "query:chain-id"}
+				if scenario == "query-only" {
+					want = []string{"query:chain-id"}
+				}
 				if err != nil || !o.cleaned || result.SelftestStatus != RuntimeSelftestPassed || !slices.Equal(capability.calls, want) {
 					t.Fatalf("valid native selftest: result=%+v clean=%v calls=%v err=%v", result, o.cleaned, capability.calls, err)
 				}
@@ -509,11 +697,8 @@ func (s *platformSelftestStore) CountActiveSandboxes(context.Context, int64) (in
 	return 0, nil
 }
 
-func (s *platformSelftestStore) GetCompositionPrepullForShare(context.Context, int64, string) (CompositionPrepull, error) {
-	if s.prepullStatus != 0 {
-		return CompositionPrepull{Status: s.prepullStatus}, nil
-	}
-	return CompositionPrepull{Status: ImagePrepullSucceeded}, nil
+func (s *platformSelftestStore) CompositionPrepullReady(context.Context, string, string) (bool, error) {
+	return s.prepullStatus == 0 || s.prepullStatus == ImagePrepullSucceeded, nil
 }
 
 func (s *platformSelftestStore) CreateSandbox(_ context.Context, input CreateSandboxInput) (Sandbox, error) {
@@ -543,10 +728,10 @@ func platformSelftestFixture(t *testing.T) (*Service, *platformSelftestStore, *s
 	store := &platformSelftestStore{terminalRecheckTx: base, components: map[string]Tool{}}
 	orchestrator := &selftestPlanOrchestrator{}
 	svc.store, svc.orchestrator = store, orchestrator
-	svc.cfg = config.SandboxConfig{ImageRegistry: "registry.example", ReadyTimeoutSeconds: 1, SelftestRecycleTimeoutSeconds: 1,
-		PlatformImageAttestations: []config.PlatformImageAttestation{{ImageURL: image, Digest: digest, CosignVerified: true, TrivyStatus: "passed"}}}
+	svc.cfg = runtimeSelftestConfig(image)
+	snapshot.PrivateSidecars = []contracts.SandboxPrivateSidecarSpec{testPrivateJudge(svc.cfg)}
 	snapshot.Digest = platformSnapshotDigest(t, snapshot)
-	return svc, store, orchestrator, contracts.SandboxPlatformSelftestRequest{CompositionSnapshot: snapshot, ExecTarget: "sandbox/runtime", Commands: [][]string{{"selftest"}}, TimeoutSec: 1}
+	return svc, store, orchestrator, contracts.SandboxPlatformSelftestRequest{CompositionSnapshot: snapshot, ExecTarget: "workspace/grader", Commands: [][]string{{"selftest"}}, TimeoutSec: 1}
 }
 
 func platformSnapshotDigest(t *testing.T, snapshot contracts.SandboxCompositionSnapshot) string {
@@ -595,7 +780,8 @@ func (s *sandboxAcceptedStore) CreateSandbox(ctx context.Context, input CreateSa
 		ID: input.ID, TenantID: input.TenantID, Namespace: input.Namespace,
 		SourceRef: input.SourceRef, ScopeRef: input.ScopeRef, OwnerAccountID: input.OwnerAccountID,
 		CompositionDigest: input.CompositionDigest, CompositionSnapshot: input.CompositionSnapshot,
-		Phase: input.Phase, Status: input.Status, WorkspaceRevision: 1,
+		InitCodeRef: input.InitCodeRef,
+		Phase:       input.Phase, Status: input.Status, WorkspaceRevision: 1,
 	}
 	return s.created, nil
 }
@@ -663,7 +849,7 @@ func TestSandboxCreationReturnsAcceptedSnapshot(t *testing.T) {
 			if withComponents {
 				for index, category := range []string{"infra", "tool"} {
 					code := category + "-component"
-					raw := json.RawMessage(`{"components":[]}`)
+					raw := json.RawMessage(`{"components":[],"command_policy":{"allowed_argv":[["analyze","input with spaces"]]}}`)
 					req.CompositionSnapshot.Components = append(req.CompositionSnapshot.Components, contracts.CompiledComponentSnapshot{
 						ComponentID: int64(10 + index), Code: code, Category: category, Kind: SandboxToolKindCommand, ResourceSpec: raw,
 					})
@@ -684,7 +870,7 @@ func TestSandboxCreationReturnsAcceptedSnapshot(t *testing.T) {
 			if !store.committed || store.createCalls != 1 || store.reads != 0 || info.SandboxID == 0 || info.SandboxID != store.created.ID ||
 				info.TenantID != req.TenantID || info.OwnerAccountID != req.OwnerAccountID || info.Namespace != store.created.Namespace ||
 				info.SourceRef != req.SourceRef || info.ScopeRef != req.ScopeRef || info.CompositionDigest != req.CompositionSnapshot.Digest ||
-				info.RuntimeCode != "evm" || info.RuntimeImageVersion != "1" || info.WorkspaceRevision != 1 ||
+				info.WorkspaceRevision != 1 ||
 				info.Phase != SandboxPhaseAllocating || info.Status != SandboxStatusCreating || info.ResourceUsage != nil || !info.Capabilities.Terminal {
 				t.Fatalf("incomplete accepted snapshot: %+v, reads=%d committed=%v", info, store.reads, store.committed)
 			}
@@ -692,6 +878,7 @@ func TestSandboxCreationReturnsAcceptedSnapshot(t *testing.T) {
 			if withComponents {
 				wantInstances = append(wantInstances, "second-chain")
 				if len(info.ToolAccess) != 1 || info.ToolAccess[0].ToolCode != "tool-component" ||
+					!reflect.DeepEqual(info.ToolAccess[0].AllowedArgv, [][]string{{"analyze", "input with spaces"}}) ||
 					info.ToolAccess[0].Status != SandboxToolStatusStarting || !info.Capabilities.CommandTools ||
 					info.ToolAccess[0].Endpoint != toolEndpoint(info.SandboxID, Tool{Code: "tool-component", Kind: SandboxToolKindCommand}) {
 					t.Fatalf("tool capability or initial readiness lost: %+v", info)
@@ -741,6 +928,20 @@ type boundSandboxCreationStore struct {
 	*sandboxAcceptedStore
 	inTx          bool
 	notifications []func(context.Context) error
+	workspaceKey  string
+	workspaceErr  error
+	workspaceRead struct {
+		tenantID               int64
+		sourceRef, componentID string
+	}
+}
+
+func (s *boundSandboxCreationStore) GetSavedWorkspaceKey(_ context.Context, tenantID int64, sourceRef, componentID string) (string, error) {
+	if !s.inTx {
+		return "", errors.New("workspace lookup must run in the caller transaction")
+	}
+	s.workspaceRead.tenantID, s.workspaceRead.sourceRef, s.workspaceRead.componentID = tenantID, sourceRef, componentID
+	return s.workspaceKey, s.workspaceErr
 }
 
 func (s *boundSandboxCreationStore) BindCreationTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error, notify func(context.Context) error) error {
@@ -824,8 +1025,49 @@ func TestBoundSandboxCreationCommitsWithCallerBeforeStartup(t *testing.T) {
 	}
 }
 
+func TestBoundSandboxRestoresWorkspaceByStableComponent(t *testing.T) {
+	for _, outcome := range []string{"saved", "never saved", "lookup failed", "invalid key"} {
+		t.Run(outcome, func(t *testing.T) {
+			svc, base, _, req := sandboxAcceptedFixture(t)
+			req.CompositionSnapshot.Spec.ID = "later-stage"
+			req.CompositionSnapshot.Digest = platformSnapshotDigest(t, req.CompositionSnapshot)
+			req.InitCodeRef = "s3://code/initial.tar"
+			store := &boundSandboxCreationStore{sandboxAcceptedStore: base}
+			svc.store, svc.objectStorage = store, &initArchiveStorage{}
+			create, err := svc.PrepareBoundSandbox(context.Background(), req)
+			if err != nil || store.workspaceRead.tenantID != 0 {
+				t.Fatalf("preflight read or rejected workspace history: %v", err)
+			}
+			want := req.InitCodeRef
+			switch outcome {
+			case "saved":
+				store.workspaceKey, want = "history/later-stage.tar", "s3://code/history/later-stage.tar"
+			case "lookup failed":
+				store.workspaceErr = errors.New("workspace history unavailable")
+			case "invalid key":
+				store.workspaceKey = "../wrong.tar"
+			}
+			store.inTx = true
+			_, err = create(context.Background(), nil)
+			read := store.workspaceRead
+			if read.tenantID != req.TenantID || read.sourceRef != req.SourceRef || read.componentID != "later-stage" {
+				t.Fatalf("workspace history read under wrong identity: %+v", read)
+			}
+			if outcome == "lookup failed" || outcome == "invalid key" {
+				if !errors.Is(err, apperr.ErrSandboxFilePersistFailed) || store.createCalls != 0 || len(store.notifications) != 0 {
+					t.Fatalf("registration ignored workspace history failure: %v, writes=%d", err, store.createCalls)
+				}
+				return
+			}
+			if err != nil || store.created.InitCodeRef != want {
+				t.Fatalf("registered initialization reference %q, want %q: %v", store.created.InitCodeRef, want, err)
+			}
+		})
+	}
+}
+
 func TestBoundSandboxPreparationRejectsInvalidOwnershipAndSnapshot(t *testing.T) {
-	for _, invalid := range []string{"digest", "snapshot", "preauthorized", "singleton"} {
+	for _, invalid := range []string{"digest", "snapshot", "preauthorized", "singleton", "battle source equal to scope"} {
 		t.Run(invalid, func(t *testing.T) {
 			svc, store, _, req := sandboxAcceptedFixture(t)
 			switch invalid {
@@ -837,6 +1079,10 @@ func TestBoundSandboxPreparationRejectsInvalidOwnershipAndSnapshot(t *testing.T)
 				req.AuthorizedAccountIDs = []int64{8}
 			case "singleton":
 				req.ScopeRef = req.SourceRef
+			case "battle source equal to scope":
+				req.ScopeRef = req.SourceRef
+				req.CompositionSnapshot.Spec.AccessProfile = contracts.SandboxAccessContestBattle
+				req.CompositionSnapshot.Digest = platformSnapshotDigest(t, req.CompositionSnapshot)
 			}
 			create, err := svc.PrepareBoundSandbox(context.Background(), req)
 			if err == nil || create != nil || store.createCalls != 0 {
@@ -955,26 +1201,48 @@ func TestBattleSandboxCreationDoesNotReuseEarlierAttempt(t *testing.T) {
 
 func TestBuildImageClosureFromFrozenWorkloads(t *testing.T) {
 	image := "registry.example/test@sha256:" + strings.Repeat("a", 64)
-	snapshot := contracts.SandboxCompositionSnapshot{
+	snapshot := contracts.SandboxCompositionSnapshot{Workspace: testFrozenWorkspace(t),
 		Runtimes: []contracts.CompiledRuntimeSnapshot{{InstanceCode: "chain", Code: "test", ImageURL: image, ImageVersion: "catalog-version",
-			AdapterSpec: json.RawMessage(`{"pods":[{"name":"node","init_containers":[{"name":"setup","image_url":"init","prepull_command":["check"]}]}]}`)}},
+			AdapterSpec: json.RawMessage(`{"runtime_container":{"name":"main","prepull_command":["check"]},"infra_sidecars":[{"name":"hold","image_url":"hold","prepull_command":["sleep","60"]}],"pods":[{"name":"node","init_containers":[{"name":"setup","image_url":"init","prepull_command":["check"]}]}]}`)}},
 		Components: []contracts.CompiledComponentSnapshot{{Category: "tool", Code: "editor", ResourceSpec: json.RawMessage(`{"components":[{"image_url":"` + image + `","prepull_command":["editor-check"]}]}`)}},
 	}
 	items, err := BuildImageClosure(snapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 3 {
-		t.Fatalf("expected runtime, init container and tool: %+v", items)
+	items = slices.DeleteFunc(items, func(i contracts.ImageClosureItem) bool { return i.Category == "workspace" })
+	if len(items) != 4 {
+		t.Fatalf("expected runtime, hold, init container and tool: %+v", items)
 	}
 	if items[0].Version != "catalog-version" {
 		t.Errorf("runtime catalog version: %q", items[0].Version)
 	}
-	if init := items[1]; init.Code != "chain/node/init/setup" || init.ImageURL != "init" || !slices.Equal(init.PrepullCommand, []string{"check"}) {
+	if init := items[2]; init.Code != "chain/node/init/setup" || init.ImageURL != "init" || !slices.Equal(init.PrepullCommand, []string{"check"}) {
 		t.Errorf("unexpected init container: %+v", init)
 	}
-	if tool := items[2]; tool.Code != "editor" || tool.Version != "sha256-aaaaaaaaaaaaaaaa" || !slices.Equal(tool.PrepullCommand, []string{"editor-check"}) {
+	if tool := items[3]; tool.Code != "editor" || tool.Version != "sha256-aaaaaaaaaaaaaaaa" || !slices.Equal(tool.PrepullCommand, []string{"editor-check"}) {
 		t.Errorf("unexpected tool sharing the runtime image: %+v", tool)
+	}
+	snapshot.Runtimes[0].InstanceCode = "b"
+	twin := snapshot.Runtimes[0]
+	twin.InstanceCode = "a"
+	snapshot.Runtimes = append(snapshot.Runtimes, twin)
+	snapshot.ImageClosure, err = BuildImageClosure(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Reverse(snapshot.Runtimes)
+	slices.Reverse(snapshot.ImageClosure)
+	replay, err := BuildImageClosure(snapshot)
+	if err != nil || !contracts.EqualImageClosure(replay, snapshot.ImageClosure) {
+		t.Fatalf("reordering changed shared image ownership: %v", err)
+	}
+	if _, err := prepullImageSpecsForSnapshot(snapshot); err != nil {
+		t.Fatalf("valid reordered closure rejected: %v", err)
+	}
+	snapshot.ImageClosure[0].Code = "substituted"
+	if _, err := prepullImageSpecsForSnapshot(snapshot); err == nil {
+		t.Fatal("substituted component accepted")
 	}
 	snapshot.Components[0].ResourceSpec = json.RawMessage(`{"components":false}`)
 	if items, err := BuildImageClosure(snapshot); err == nil || items != nil {
@@ -1125,7 +1393,13 @@ func TestFrozenPlanAdmissionMatchesAcrossEntrypoints(t *testing.T) {
 				}
 				adapter.RuntimeContainer.Ports = []workload.PortSpec{{Name: "rpc", ContainerPort: 8545}}
 				if mode == "missing-private-script" {
-					adapter.WorkspaceOps.ScriptExecTarget = ""
+					w := testWorkspace(t)
+					w.Workload.Ops.ScriptExecTarget = ""
+					var err error
+					snapshot.Workspace, err = w.freeze()
+					if err != nil {
+						t.Fatal(err)
+					}
 				}
 				raw, err := json.Marshal(adapter)
 				if err != nil {
@@ -1170,6 +1444,7 @@ func TestFrozenPlanAdmissionMatchesAcrossEntrypoints(t *testing.T) {
 				if strings.HasPrefix(mode, "private-") {
 					image := "registry.example/judge@sha256:" + strings.Repeat("b", 64)
 					snapshot.PrivateSidecars = []contracts.SandboxPrivateSidecarSpec{{Name: "judge", ImageURL: image}}
+					req.ExecTarget = "workspace/judge"
 					if mode == "private-sidecar" {
 						svc.cfg.PlatformImageAttestations = append(svc.cfg.PlatformImageAttestations, config.PlatformImageAttestation{
 							ImageURL: image, Digest: "sha256:" + strings.Repeat("b", 64), CosignVerified: true, TrivyStatus: "passed",
@@ -1242,7 +1517,71 @@ func networkCompositionFixture(t *testing.T) (*Service, *platformSelftestStore) 
 	if err := json.Unmarshal(request.CompositionSnapshot.Runtimes[0].AdapterSpec, &store.runtime.AdapterSpec); err != nil {
 		t.Fatal(err)
 	}
+	store.runtime.AdapterSpec.InfraSidecars = append(store.runtime.AdapterSpec.InfraSidecars, workload.ComponentSpec{Name: "hold", ImageURL: store.image.ImageURL, PrepullCommand: []string{"sidecar-check"}})
 	return svc, store
+}
+
+func TestCatalogResolvesTransitiveProviderBeforeRequestingAChoice(t *testing.T) {
+	svc, store := networkCompositionFixture(t)
+	svc.store = networkCompositionStore{store}
+	component := func(code, category string, provides, requires []string) Tool {
+		return Tool{Code: code, Category: category, Status: ToolStatusAvailable, ResourceSpec: ToolResourceSpec{Capabilities: CapabilityConstraints{Placement: "sandbox", Provides: provides, Requires: requires}}}
+	}
+	store.components = map[string]Tool{
+		"viewer":   component("viewer", "tool", nil, []string{"storage"}),
+		"analyzer": component("analyzer", "tool", nil, []string{"index"}),
+		"indexer":  component("indexer", "infra", []string{"index"}, []string{"history"}),
+		"archive":  component("archive", "infra", []string{"history", "storage"}, nil),
+		"cache":    component("cache", "infra", []string{"storage"}, nil),
+	}
+	req := CompositionPreviewRequest{Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: store.runtime.Code, ImageVersion: store.image.Version}}, Tools: []contracts.CompositionComponentRef{{Code: "viewer", Selection: "explicit"}, {Code: "analyzer", Selection: "explicit"}}}
+	for range 2 {
+		preview, err := svc.PreviewComposition(context.Background(), req)
+		if err != nil || !preview.Complete || len(preview.Infra) != 2 || preview.Infra[0].Code != "archive" || preview.Infra[1].Code != "indexer" {
+			t.Fatalf("unexpected preview: %+v, %v", preview, err)
+		}
+		slices.Reverse(req.Tools)
+	}
+	req.Tools = req.Tools[:1]
+	ctx := context.Background()
+	store.runtime.AdapterSpec.RuntimeContainer.Ports = []workload.PortSpec{{Name: "rpc", ContainerPort: 9000, ServicePort: 8000, Protocol: "TCP"}}
+	req.Runtimes = append(req.Runtimes, contracts.CompositionRuntimeRef{InstanceCode: "peer", Code: store.runtime.Code, ImageVersion: store.image.Version})
+	req.Links = []contracts.CompositionLink{{SourceComponent: "chain", SourceEndpoint: "rpc", TargetComponent: "peer", TargetEndpoint: "rpc", Protocol: "TCP", AccessScope: "sandbox", ConfigBinding: "env:TARGET"}}
+	checkRequirement := func(candidates []string) {
+		t.Helper()
+		preview, err := svc.PreviewComposition(ctx, req)
+		if err != nil || preview.Complete || len(preview.Requirements) != 1 || !slices.Equal(preview.Links, req.Links) {
+			t.Fatalf("unexpected unresolved preview: %+v, %v", preview, err)
+		}
+		need := preview.Requirements[0]
+		if need.SourceComponent != "viewer" || need.Capability != "storage" || need.Candidates == nil || !slices.Equal(need.Candidates, candidates) {
+			t.Fatalf("unexpected provider options: %+v", need)
+		}
+		spec := contracts.SandboxCompositionSpec{ID: "viewer", AccessProfile: contracts.SandboxAccessJudgePrivate, Runtimes: req.Runtimes, Tools: req.Tools, Links: req.Links}
+		if _, err := svc.CompilePlatformSandboxComposition(ctx, spec, nil); err == nil || store.snapshotWrites != 0 {
+			t.Fatalf("unresolved freeze: err=%v writes=%d", err, store.snapshotWrites)
+		}
+	}
+	checkRequirement([]string{"archive", "cache"})
+	req.Infra = []contracts.CompositionComponentRef{{Code: "cache", Selection: "explicit"}}
+	preview, err := svc.PreviewComposition(ctx, req)
+	if err != nil || !preview.Complete || len(preview.Requirements) != 0 || !slices.Equal(preview.Links, req.Links) {
+		t.Fatalf("unexpected resolved preview: %+v, %v", preview, err)
+	}
+	req.Infra = nil
+	delete(store.components, "archive")
+	cache := store.components["cache"]
+	cache.ResourceSpec.Components = []workload.ComponentSpec{{Name: "cache"}}
+	cache.ResourceSpec.Capabilities.ConfigSchema = map[string]any{"type": "object", "required": []any{"region"}, "properties": map[string]any{"region": map[string]any{"type": "string", "x-chaimir-env": "REGION"}}}
+	store.components["cache"] = cache
+	checkRequirement([]string{"cache"})
+	req.Infra = []contracts.CompositionComponentRef{{Code: "cache", Selection: "explicit", Params: map[string]any{"region": "school"}}}
+	if preview, err := svc.PreviewComposition(ctx, req); err != nil || !preview.Complete {
+		t.Fatalf("configured provider: %+v, %v", preview, err)
+	}
+	req.Infra = nil
+	delete(store.components, "cache")
+	checkRequirement([]string{})
 }
 
 func TestCompositionFreezeRequiresRegisteredInitCapability(t *testing.T) {
@@ -1252,7 +1591,7 @@ func TestCompositionFreezeRequiresRegisteredInitCapability(t *testing.T) {
 	store.runtime.AdapterLevel = RuntimeAdapterLevelPlugin
 	store.runtime.PluginRef = "unregistered"
 	spec := contracts.SandboxCompositionSpec{
-		ID: "chain-init", AccessProfile: contracts.SandboxAccessJudgePrivate, WorkspaceRuntimeInstance: "chain",
+		ID: "chain-init", AccessProfile: contracts.SandboxAccessJudgePrivate,
 		Runtimes:       []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: store.runtime.Code, ImageVersion: store.image.Version}},
 		InitChainSteps: []contracts.CompositionChainStep{{RuntimeInstance: "chain", Op: "query", Target: "chain-id"}},
 	}
@@ -1266,7 +1605,7 @@ func TestCompositionFreezeRequiresRegisteredInitCapability(t *testing.T) {
 			return err
 		}},
 		{"catalog seed", func(ctx context.Context) error {
-			_, err := CompilePlatformSandboxComposition(ctx, catalog, spec, nil)
+			_, err := CompilePlatformSandboxComposition(ctx, catalog, testEnvironmentConfig(), spec, nil)
 			return err
 		}},
 	} {
@@ -1374,13 +1713,13 @@ func TestRuntimeCanCompileAndLoadInfraDependency(t *testing.T) {
 				Ports: []workload.ServicePortSpec{{Name: "api", Port: 9000, TargetPort: "api", Protocol: "TCP"}}}},
 			Capabilities: CapabilityConstraints{Placement: "sandbox"},
 		}}
-	spec := contracts.SandboxCompositionSpec{ID: "runtime-dependency", AccessProfile: contracts.SandboxAccessJudgePrivate, WorkspaceRuntimeInstance: "chain",
+	spec := contracts.SandboxCompositionSpec{ID: "runtime-dependency", AccessProfile: contracts.SandboxAccessJudgePrivate,
 		Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: store.runtime.Code, ImageVersion: store.image.Version}},
 		Infra:    []contracts.CompositionComponentRef{{Code: "database", Selection: "explicit"}},
 		Links: []contracts.CompositionLink{{SourceComponent: "chain", SourceEndpoint: "rpc", TargetComponent: "database", TargetEndpoint: "api",
 			Protocol: "TCP", AccessScope: "sandbox", ConfigBinding: "env:DATABASE_URL", RequiredAtStart: true}},
 	}
-	snapshot, err := CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, spec, nil)
+	snapshot, err := CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, testEnvironmentConfig(), spec, nil)
 	if err != nil {
 		t.Fatalf("runtime cannot compile a declared infra dependency: %v", err)
 	}
@@ -1409,7 +1748,7 @@ func TestCompositionPreviewAndFreezeShareConnectionAdmission(t *testing.T) {
 			catalogStore := networkCompositionStore{store}
 			svc.store = catalogStore
 			store.runtime.AdapterSpec.RuntimeContainer.Ports = []workload.PortSpec{{Name: "rpc", ContainerPort: 9000, ServicePort: 8000, Protocol: "TCP"}}
-			spec := contracts.SandboxCompositionSpec{ID: "shared-connection", AccessProfile: contracts.SandboxAccessJudgePrivate, WorkspaceRuntimeInstance: "chain",
+			spec := contracts.SandboxCompositionSpec{ID: "shared-connection", AccessProfile: contracts.SandboxAccessJudgePrivate,
 				Runtimes: []contracts.CompositionRuntimeRef{
 					{InstanceCode: "chain", Code: store.runtime.Code, ImageVersion: store.image.Version},
 					{InstanceCode: "peer", Code: store.runtime.Code, ImageVersion: store.image.Version},
@@ -1419,12 +1758,12 @@ func TestCompositionPreviewAndFreezeShareConnectionAdmission(t *testing.T) {
 			}
 			ctx := context.Background()
 			preview, previewErr := svc.PreviewComposition(ctx, CompositionPreviewRequest{
-				Runtimes: spec.Runtimes, WorkspaceRuntimeInstance: spec.WorkspaceRuntimeInstance, Links: spec.Links,
+				Runtimes: spec.Runtimes, Links: spec.Links,
 			})
 			if store.snapshotWrites != 0 {
 				t.Fatalf("preview wrote %d snapshots", store.snapshotWrites)
 			}
-			snapshot, freezeErr := CompilePlatformSandboxComposition(ctx, catalogStore, spec, nil)
+			snapshot, freezeErr := CompilePlatformSandboxComposition(ctx, catalogStore, testEnvironmentConfig(), spec, nil)
 			if !tt.accepted {
 				if previewErr == nil || freezeErr == nil || store.snapshotWrites != 0 {
 					t.Fatalf("rejected connection: preview=%v freeze=%v writes=%d", previewErr, freezeErr, store.snapshotWrites)
@@ -1462,7 +1801,7 @@ func TestCompositionLinksUseServiceAddressAndPodPort(t *testing.T) {
 						noWorkspace := false
 						store.runtime.AdapterSpec.RuntimeContainer.Ports = []workload.PortSpec{{Name: "rpc", ContainerPort: containerPort, ServicePort: servicePort, Protocol: "TCP"}}
 						store.runtime.AdapterSpec.Capabilities.Provides = []string{"test-api"}
-						spec := contracts.SandboxCompositionSpec{ID: "port-mapping", AccessProfile: contracts.SandboxAccessJudgePrivate, WorkspaceRuntimeInstance: "chain",
+						spec := contracts.SandboxCompositionSpec{ID: "port-mapping", AccessProfile: contracts.SandboxAccessJudgePrivate,
 							Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: store.runtime.Code, ImageVersion: store.image.Version}}}
 						source, sourceEndpoint, sourceRole := "chain", "rpc", "chain-sandbox"
 						if !sourceRuntime {
@@ -1495,7 +1834,7 @@ func TestCompositionLinksUseServiceAddressAndPodPort(t *testing.T) {
 						}
 						spec.Links = []contracts.CompositionLink{{SourceComponent: source, SourceEndpoint: sourceEndpoint, TargetComponent: target, TargetEndpoint: targetEndpoint,
 							Protocol: protocol, AccessScope: "sandbox", ConfigBinding: "env:TARGET"}}
-						snapshot, err := CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, spec, nil)
+						snapshot, err := CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, testEnvironmentConfig(), spec, nil)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -1580,10 +1919,10 @@ func TestFrozenToolNetworkPortsResolveBeforePolicy(t *testing.T) {
 						},
 						NetworkRules: []workload.NetworkRuleSpec{{Name: "read-api", From: "worker", To: to, Ports: append([]workload.NetworkPortRef(nil), tt.ports...)}},
 					}}
-				spec := contracts.SandboxCompositionSpec{ID: "named-network", AccessProfile: contracts.SandboxAccessJudgePrivate, WorkspaceRuntimeInstance: "chain",
+				spec := contracts.SandboxCompositionSpec{ID: "named-network", AccessProfile: contracts.SandboxAccessJudgePrivate,
 					Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: store.runtime.Code, ImageVersion: store.image.Version}},
 					Infra:    []contracts.CompositionComponentRef{{Code: "database", Selection: "explicit"}}}
-				snapshot, err := CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, spec, nil)
+				snapshot, err := CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, testEnvironmentConfig(), spec, nil)
 				if !tt.valid {
 					if err == nil {
 						t.Fatal("invalid network port reached frozen snapshot")
@@ -1636,14 +1975,14 @@ func TestCompositionRejectsUnsupportedLinkProtocols(t *testing.T) {
 				transport = "UDP"
 			}
 			store.runtime.AdapterSpec.RuntimeContainer.Ports = []workload.PortSpec{{Name: "rpc", ContainerPort: 9000, ServicePort: 8000, Protocol: transport}}
-			spec := contracts.SandboxCompositionSpec{ID: "unsupported-protocol", AccessProfile: contracts.SandboxAccessJudgePrivate, WorkspaceRuntimeInstance: "chain",
+			spec := contracts.SandboxCompositionSpec{ID: "unsupported-protocol", AccessProfile: contracts.SandboxAccessJudgePrivate,
 				Runtimes: []contracts.CompositionRuntimeRef{
 					{InstanceCode: "chain", Code: store.runtime.Code, ImageVersion: store.image.Version},
 					{InstanceCode: "peer", Code: store.runtime.Code, ImageVersion: store.image.Version},
 				},
 				Links: []contracts.CompositionLink{{SourceComponent: "chain", SourceEndpoint: "rpc", TargetComponent: "peer", TargetEndpoint: "rpc", Protocol: protocol, AccessScope: "sandbox", ConfigBinding: "env:TARGET"}},
 			}
-			if _, err := CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, spec, nil); err == nil {
+			if _, err := CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, testEnvironmentConfig(), spec, nil); err == nil {
 				t.Fatal("unsupported protocol produced a frozen connection")
 			}
 		})
@@ -1665,13 +2004,13 @@ func TestServiceAdmissionMatchesCompilationAndFrozenLoading(t *testing.T) {
 							Services: []workload.ServiceSpec{{Name: "service-" + code, Component: "worker", Ports: []workload.ServicePortSpec{{Name: "api", Port: 8000, TargetPort: "api", Protocol: "TCP"}}}},
 						}}
 				}
-				spec := contracts.SandboxCompositionSpec{ID: "service-admission", AccessProfile: contracts.SandboxAccessJudgePrivate, WorkspaceRuntimeInstance: "chain",
+				spec := contracts.SandboxCompositionSpec{ID: "service-admission", AccessProfile: contracts.SandboxAccessJudgePrivate,
 					Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: store.runtime.Code, ImageVersion: store.image.Version}},
 					Infra:    []contracts.CompositionComponentRef{{Code: "left", Selection: "explicit"}, {Code: "right", Selection: "explicit"}}}
 				var snapshot contracts.SandboxCompositionSnapshot
 				var err error
 				if entry == "frozen-load" {
-					snapshot, err = CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, spec, nil)
+					snapshot, err = CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, testEnvironmentConfig(), spec, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1721,7 +2060,7 @@ func TestServiceAdmissionMatchesCompilationAndFrozenLoading(t *testing.T) {
 				}
 				store.components["right"] = right
 				if entry == "compile" {
-					_, err = CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, spec, nil)
+					_, err = CompilePlatformSandboxComposition(context.Background(), networkCompositionStore{store}, testEnvironmentConfig(), spec, nil)
 				} else {
 					snapshot.Runtimes[0].AdapterSpec, err = json.Marshal(store.runtime.AdapterSpec)
 					if err != nil {
@@ -1742,6 +2081,352 @@ func TestServiceAdmissionMatchesCompilationAndFrozenLoading(t *testing.T) {
 					t.Fatalf("service admission disagrees: error=%v wantValid=%t", err, validMode)
 				}
 			})
+		}
+	}
+}
+
+func prepullTestSnapshot(t *testing.T, runtime Runtime, image RuntimeImage, tools []Tool) contracts.SandboxCompositionSnapshot {
+	t.Helper()
+	if image.Version == "" {
+		image.Version = "test"
+	}
+	adapterRaw, err := json.Marshal(runtime.AdapterSpec)
+	if err != nil {
+		t.Fatalf("编码运行时适配器快照失败: %v", err)
+	}
+	snapshot := contracts.SandboxCompositionSnapshot{
+		Workspace: testFrozenWorkspace(t),
+		Spec: contracts.SandboxCompositionSpec{
+			ID: "test-prepull", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: runtime.Code, ImageVersion: image.Version}}, AccessProfile: contracts.SandboxAccessExperiment,
+		},
+		Runtimes: []contracts.CompiledRuntimeSnapshot{{
+			RuntimeID: runtime.ID, ImageID: image.ID, Code: runtime.Code, Eco: runtime.Eco,
+			AdapterSpec: adapterRaw, ImageURL: image.ImageURL, ImageVersion: image.Version,
+			InstanceCode: "source-chain",
+		}},
+	}
+	for _, tool := range tools {
+		resourceRaw, err := json.Marshal(tool.ResourceSpec)
+		if err != nil {
+			t.Fatalf("编码工具 %s 快照失败: %v", tool.Code, err)
+		}
+		snapshot.Components = append(snapshot.Components, contracts.CompiledComponentSnapshot{ComponentID: tool.ID, Category: "tool", Code: tool.Code, Kind: tool.Kind, ResourceSpec: resourceRaw})
+	}
+	snapshot.ImageClosure, err = BuildImageClosure(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+type imageDisableStore struct {
+	Store
+	TxStore
+	runtime    Runtime
+	image      RuntimeImage
+	runtimes   map[int64]Runtime
+	images     map[int64]RuntimeImage
+	tool       Tool
+	snapshot   []byte
+	attempt    CompositionPrepull
+	persistErr error
+}
+
+func (s *imageDisableStore) PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
+	image, attempt := s.image, s.attempt
+	if err := fn(ctx, s); err != nil {
+		s.image, s.attempt = image, attempt
+		return err
+	}
+	return nil
+}
+
+func (s *imageDisableStore) GetRuntimeImageByID(_ context.Context, runtimeID, imageID int64) (RuntimeImage, error) {
+	if s.image.RuntimeID == runtimeID && s.image.ID == imageID {
+		return s.image, nil
+	}
+	if image, ok := s.images[imageID]; ok && image.RuntimeID == runtimeID {
+		return image, nil
+	}
+	return RuntimeImage{}, pgx.ErrNoRows
+}
+func (s *imageDisableStore) GetRuntimeImageByIDForUpdate(ctx context.Context, runtimeID, imageID int64) (RuntimeImage, error) {
+	return s.GetRuntimeImageByID(ctx, runtimeID, imageID)
+}
+func (s *imageDisableStore) GetRuntimeByID(_ context.Context, id int64) (Runtime, error) {
+	if id == s.runtime.ID {
+		return s.runtime, nil
+	}
+	if runtime, ok := s.runtimes[id]; ok {
+		return runtime, nil
+	}
+	return Runtime{}, pgx.ErrNoRows
+}
+func (s *imageDisableStore) GetToolByCode(_ context.Context, code string) (Tool, error) {
+	if s.tool.Code == code {
+		return s.tool, nil
+	}
+	return Tool{}, pgx.ErrNoRows
+}
+func (s *imageDisableStore) GetCompositionSnapshot(context.Context, string) ([]byte, error) {
+	return s.snapshot, nil
+}
+func (s *imageDisableStore) GetCompositionPrepullForUpdate(context.Context, string, string) (CompositionPrepull, error) {
+	if s.attempt.AttemptID == "" {
+		return CompositionPrepull{}, pgx.ErrNoRows
+	}
+	return s.attempt, nil
+}
+
+func (s *imageDisableStore) CompositionPrepullReady(context.Context, string, string) (bool, error) {
+	return s.attempt.Status == ImagePrepullSucceeded, nil
+}
+func (s *imageDisableStore) StartCompositionPrepull(_ context.Context, id int64, targetKey, digest, attemptID string, closure, detail []byte, staleBefore time.Time) (CompositionPrepull, error) {
+	s.attempt = CompositionPrepull{ID: id, TargetKey: targetKey, CompositionDigest: digest, AttemptID: attemptID,
+		Status: ImagePrepullRunning, StartedAt: time.Now(), ImageClosure: closure, Detail: detail}
+	return s.attempt, nil
+}
+func (s *imageDisableStore) UpdateCompositionPrepull(_ context.Context, _, _, attemptID string, status int16, name string, desired, ready int32, detail []byte) (CompositionPrepull, error) {
+	if s.attempt.AttemptID != attemptID || s.attempt.Status != ImagePrepullRunning {
+		return CompositionPrepull{}, pgx.ErrNoRows
+	}
+	s.attempt.Status, s.attempt.DaemonsetName, s.attempt.DesiredNodes, s.attempt.ReadyNodes, s.attempt.Detail = status, name, desired, ready, detail
+	return s.attempt, nil
+}
+func (s *imageDisableStore) DisableRuntimeImage(context.Context, int64, int64) (RuntimeImage, error) {
+	if s.persistErr != nil {
+		return RuntimeImage{}, s.persistErr
+	}
+	s.image.Status = RuntimeImageStatusDisabled
+	return s.image, nil
+}
+func (s *imageDisableStore) InvalidateCompositionPrepullByRuntimeImage(context.Context, int64) ([]CompositionPrepull, error) {
+	s.attempt.Status = ImagePrepullPending
+	return []CompositionPrepull{s.attempt}, nil
+}
+
+type imageDisableOrchestrator struct {
+	Orchestrator
+	duringPrepull func()
+	cleanupErr    error
+	daemonSet     bool
+	cleanupCalls  int
+	prepullCalls  int
+	target        *PrepullTarget
+	cleaned       []CompositionPrepull
+}
+
+func testPrepullTarget() PrepullTarget {
+	return PrepullTarget{Key: strings.Repeat("a", 64), Nodes: []PrepullNode{{Name: "worker", UID: "node-1"}}}
+}
+
+func (o *imageDisableOrchestrator) CurrentPrepullTarget(context.Context) (PrepullTarget, error) {
+	if o.target != nil {
+		return *o.target, nil
+	}
+	return testPrepullTarget(), nil
+}
+
+func (o *imageDisableOrchestrator) PrepullComposition(context.Context, CompositionPrepull, PrepullTarget, []PrepullImageSpec, func(PrepullResult) error) (PrepullResult, error) {
+	o.prepullCalls++
+	if o.duringPrepull != nil {
+		o.duringPrepull()
+	}
+	// 模拟停用清理已经结束，旧预拉取才收到 K8s 创建成功的响应。
+	o.daemonSet = true
+	return PrepullResult{DesiredNodes: 1, ReadyNodes: 1, DaemonSet: "late-prepull"}, nil
+}
+
+func TestPrepullChecksAllCompositionMembers(t *testing.T) {
+	for _, scenario := range []string{"admitted", "onboarding", "partner-disabled", "partner-image-disabled", "partner-identity-changed", "partner-version-changed", "tool-disabled", "tool-identity-changed", "during-partner-disabled", "during-partner-image-disabled", "during-tool-disabled", "during-target-changed"} {
+		t.Run(scenario, func(t *testing.T) {
+			svc, base, _ := terminalRecheckFixture(t)
+			base.runtime.AdapterSpec.RuntimeContainer.PrepullCommand = []string{"selftest"}
+			base.runtime.AdapterSpec.InfraSidecars[0].PrepullCommand = []string{"init-selftest"}
+			base.runtime.AdapterSpec.InfraSidecars = append(base.runtime.AdapterSpec.InfraSidecars, workload.ComponentSpec{
+				Name: "hold", ImageURL: base.image.ImageURL, PrepullCommand: []string{"sidecar-check"},
+			})
+			partner := base.runtime
+			partner.ID, partner.Code = 3, "partner"
+			image := base.image
+			image.ID, image.RuntimeID = 4, partner.ID
+			tool := Tool{ID: 5, Code: "terminal", Kind: SandboxToolKindBuiltin, Status: ToolStatusAvailable}
+			snapshot := prepullTestSnapshot(t, base.runtime, base.image, []Tool{tool})
+			other := prepullTestSnapshot(t, partner, image, nil)
+			other.Spec.Runtimes[0].InstanceCode, other.Runtimes[0].InstanceCode = "partner-chain", "partner-chain"
+			snapshot.Spec.Runtimes = append(snapshot.Spec.Runtimes, other.Spec.Runtimes...)
+			snapshot.Runtimes = append(snapshot.Runtimes, other.Runtimes...)
+			var err error
+			snapshot.ImageClosure, err = BuildImageClosure(snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot.Digest = platformSnapshotDigest(t, snapshot)
+			raw, err := json.Marshal(snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := &imageDisableStore{runtime: base.runtime, image: base.image, snapshot: raw,
+				runtimes: map[int64]Runtime{partner.ID: partner}, images: map[int64]RuntimeImage{image.ID: image}, tool: tool}
+			orchestrator := &imageDisableOrchestrator{}
+			change := func() {
+				switch strings.TrimPrefix(scenario, "during-") {
+				case "onboarding":
+					partner.Status, partner.SelftestStatus = RuntimeStatusOnboarding, RuntimeSelftestPending
+				case "partner-disabled":
+					partner.Status = RuntimeStatusDisabled
+				case "partner-image-disabled":
+					image.Status = RuntimeImageStatusDisabled
+				case "partner-identity-changed":
+					partner.Code = "replaced"
+				case "partner-version-changed":
+					image.Version = "replaced"
+				case "tool-disabled":
+					store.tool.Status = ToolStatusDisabled
+				case "tool-identity-changed":
+					store.tool.ID++
+				case "target-changed":
+					orchestrator.target = &PrepullTarget{Key: strings.Repeat("b", 64), Nodes: []PrepullNode{{Name: "worker", UID: "replacement"}}}
+				}
+				store.runtimes[partner.ID], store.images[image.ID] = partner, image
+			}
+			if strings.HasPrefix(scenario, "during-") {
+				orchestrator.duringPrepull = change
+			} else {
+				change()
+			}
+			svc.store, svc.orchestrator, svc.audit = store, orchestrator, sandboxCreationAudit{}
+			svc.cfg = runtimeSelftestConfig(base.image.ImageURL)
+			svc.cfg.PrepullTimeoutSeconds, svc.cfg.PrepullPollIntervalSeconds = 1, 1
+			ctx := tenant.WithContext(context.Background(), tenant.Identity{IsPlatform: true, AccountID: 7})
+			_, err = svc.PrepullComposition(ctx, snapshot.Digest)
+			if scenario == "admitted" || scenario == "onboarding" {
+				if err != nil || store.attempt.Status != ImagePrepullSucceeded || orchestrator.prepullCalls != 1 {
+					if err != nil {
+						t.Log(logging.ErrorText(err))
+					}
+					t.Fatalf("valid composition rejected: err=%v attempt=%+v calls=%d", err, store.attempt, orchestrator.prepullCalls)
+				}
+				return
+			}
+			if err == nil || store.attempt.Status == ImagePrepullSucceeded {
+				t.Fatalf("invalid composition gained a proof: err=%v status=%d", err, store.attempt.Status)
+			}
+			if strings.HasPrefix(scenario, "during-") && (len(orchestrator.cleaned) != 1 || orchestrator.cleaned[0].AttemptID != store.attempt.AttemptID || orchestrator.cleaned[0].TargetKey != testPrepullTarget().Key) {
+				t.Fatal("executor did not clean its original exact attempt")
+			}
+			if !strings.HasPrefix(scenario, "during-") && (store.attempt.AttemptID != "" || orchestrator.prepullCalls != 0) {
+				t.Fatal("rejected composition started a prepull")
+			}
+		})
+	}
+}
+func (o *imageDisableOrchestrator) DeletePrepullDaemonSet(_ context.Context, attempt CompositionPrepull) error {
+	o.cleanupCalls++
+	o.cleaned = append(o.cleaned, attempt)
+	if o.cleanupErr != nil {
+		return o.cleanupErr
+	}
+	o.daemonSet = false
+	return nil
+}
+
+func TestRuntimeImageDisableReconcilesLatePrepull(t *testing.T) {
+	svc, base, _ := terminalRecheckFixture(t)
+	runtime, image := base.runtime, base.image
+	runtime.AdapterSpec.RuntimeContainer.PrepullCommand = []string{"selftest"}
+	runtime.AdapterSpec.InfraSidecars[0].PrepullCommand = []string{"init-selftest"}
+	runtime.AdapterSpec.InfraSidecars = append(runtime.AdapterSpec.InfraSidecars, workload.ComponentSpec{
+		Name: "hold", ImageURL: image.ImageURL, PrepullCommand: []string{"sidecar-check"},
+	})
+	snapshot := prepullTestSnapshot(t, runtime, image, nil)
+	var err error
+	snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &imageDisableStore{runtime: runtime, image: image, snapshot: raw}
+	orchestrator := &imageDisableOrchestrator{}
+	svc.store, svc.orchestrator, svc.audit = store, orchestrator, sandboxCreationAudit{}
+	svc.cfg = runtimeSelftestConfig(image.ImageURL)
+	svc.cfg.PrepullTimeoutSeconds, svc.cfg.PrepullPollIntervalSeconds = 1, 1
+	ctx := tenant.WithContext(context.Background(), tenant.Identity{IsPlatform: true, AccountID: 7})
+	orchestrator.duringPrepull = func() {
+		if _, err := svc.DisableRuntimeImage(ctx, 1, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = svc.PrepullComposition(ctx, snapshot.Digest)
+	if err == nil || store.image.Status != RuntimeImageStatusDisabled || store.attempt.Status != ImagePrepullPending {
+		t.Fatalf("disabled image regained a prepull proof: err=%v image=%+v attempt=%+v", err, store.image, store.attempt)
+	}
+	if orchestrator.daemonSet {
+		t.Fatal("late prepull left a DaemonSet after the image was disabled")
+	}
+}
+
+func TestRuntimeImageDisableFailures(t *testing.T) {
+	for _, scenario := range []string{"persistence", "cleanup"} {
+		t.Run(scenario, func(t *testing.T) {
+			failure := errors.New(scenario + " failed")
+			store := &imageDisableStore{image: RuntimeImage{ID: 2, RuntimeID: 1, Status: RuntimeImageStatusAvailable},
+				attempt: CompositionPrepull{AttemptID: "running", Status: ImagePrepullRunning}}
+			orchestrator := &imageDisableOrchestrator{daemonSet: true}
+			if scenario == "persistence" {
+				store.persistErr = failure
+			} else {
+				orchestrator.cleanupErr = failure
+			}
+			svc := &Service{store: store, orchestrator: orchestrator, audit: sandboxCreationAudit{}, cfg: config.SandboxConfig{ReadyTimeoutSeconds: 1}}
+			ctx := tenant.WithContext(context.Background(), tenant.Identity{IsPlatform: true, AccountID: 7})
+			if _, err := svc.DisableRuntimeImage(ctx, 1, 2); !errors.Is(err, failure) {
+				t.Fatalf("lost cause: %v", err)
+			}
+			if scenario == "persistence" {
+				if orchestrator.cleanupCalls != 0 || store.image.Status != RuntimeImageStatusAvailable || store.attempt.AttemptID == "" {
+					t.Fatal("database failure still deleted running resources")
+				}
+			} else {
+				if store.image.Status != RuntimeImageStatusDisabled || store.attempt.Status != ImagePrepullPending {
+					t.Fatal("cleanup failure left the image available")
+				}
+				orchestrator.cleanupErr = nil
+				if _, err := svc.DisableRuntimeImage(ctx, 1, 2); err != nil {
+					t.Fatal(err)
+				}
+				if orchestrator.daemonSet {
+					t.Fatal("retry did not remove resources")
+				}
+			}
+		})
+	}
+}
+
+func (*imageDisableStore) LockCompositionCatalog(context.Context, contracts.SandboxCompositionSnapshot) error {
+	return nil
+}
+
+func TestCatalogImageFreezesForExperimentAndContest(t *testing.T) {
+	svc, store := networkCompositionFixture(t)
+	svc.store = networkCompositionStore{store}
+	store.runtime.Code = "unlisted-ledger"
+	store.image.ImageURL = "registry.example/unlisted-ledger@sha256:" + strings.Repeat("c", 64)
+	svc.cfg.PlatformImageAttestations = append(svc.cfg.PlatformImageAttestations, config.PlatformImageAttestation{ImageURL: store.image.ImageURL, Digest: "sha256:" + strings.Repeat("c", 64), CosignVerified: true, TrivyStatus: "passed"})
+	store.runtime.AdapterLevel = RuntimeAdapterLevelStandard
+	store.runtime.CapabilityImpl = BuiltinExecCapability
+	svc.capabilities = builtInChainCapabilities()
+	for _, profile := range []contracts.SandboxAccessProfile{contracts.SandboxAccessExperiment, contracts.SandboxAccessContestSolve} {
+		spec := contracts.SandboxCompositionSpec{ID: "catalog-ledger", AccessProfile: profile, Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "ledger", Code: store.runtime.Code, ImageVersion: store.image.Version}}}
+		snap, err := svc.CompileSandboxComposition(t.Context(), 5, spec)
+		if err != nil {
+			t.Fatalf("%s: %v", profile, err)
+		}
+		if len(snap.Runtimes) != 1 || snap.Runtimes[0].Code != store.runtime.Code || snap.Runtimes[0].ImageURL != store.image.ImageURL || snap.Spec.AccessProfile != profile || snap.Digest == "" {
+			t.Fatalf("%s did not freeze selected runtime", profile)
 		}
 	}
 }

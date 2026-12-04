@@ -144,8 +144,7 @@ type ContestSandboxResponse struct {
 	SandboxID           ids.ID                          `json:"sandbox_id"`
 	SourceRef           string                          `json:"source_ref"`
 	OwnerAccountID      ids.ID                          `json:"owner_account_id"`
-	RuntimeCode         string                          `json:"runtime_code"`
-	RuntimeImageVersion string                          `json:"runtime_image_version"`
+
 	RuntimeInstances    []string                        `json:"runtime_instances"`
 	Phase               int16                           `json:"phase"`
 	Status              int16                           `json:"status"`

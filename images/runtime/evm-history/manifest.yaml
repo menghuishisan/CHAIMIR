@@ -24,6 +24,7 @@ upstream:
 data_driven: true
 env_keys:
   config:
+    - CHAIMIR_CHAIN_RPC_URL
     - CHAIMIR_RUNTIME_RPC_PORT
     - CHAIMIR_EVM_HISTORY_BLOCK_NUMBER
     - CHAIMIR_EVM_HISTORY_BLOCK_HASH
@@ -40,7 +41,11 @@ capabilities:
   config_schema:
     type: object
     additionalProperties: false
-    required: [history_block_number, history_block_hash, history_state_root, history_chain_id]
+    dependentRequired:
+      history_block_number: [history_block_hash, history_state_root, history_chain_id]
+      history_block_hash: [history_block_number, history_state_root, history_chain_id]
+      history_state_root: [history_block_number, history_block_hash, history_chain_id]
+      history_chain_id: [history_block_number, history_block_hash, history_state_root]
     properties:
       history_block_number:
         title: 固定历史区块号
@@ -65,9 +70,17 @@ capabilities:
   student_access: private
 runtime:
   eco: evm
-  adapter_level: 1
+  adapter_level: 2
+  native:
+    helper: /usr/local/bin/chaimir-geth-adapter
+    profile: evm-json-rpc
+    exec_target: sandbox/runtime
+    actions:
+      query: [/usr/local/bin/chaimir-geth-adapter, query]
   workload:
     env:
+      - name: CHAIMIR_CHAIN_RPC_URL
+        value: http://127.0.0.1:8545
       - name: CHAIMIR_RUNTIME_RPC_PORT
         value: "8545"
     readiness_probe:
@@ -110,12 +123,17 @@ resources:
   memory_limit: 2Gi
   ephemeral_storage_limit: 4Gi
 build:
+  sources:
+    EVM_GETH_IMAGE: runtime/evm-geth
+    HISTORY_DATA_IMAGE: base/ethereum-genesis
   context: images/runtime/evm-history
   dockerfile: Dockerfile
 selftest:
   commands:
     - name: history-identity
       command: [chaimir-evm-history, --check]
+capability_selftest:
+  query_target: chainId
 supply_chain:
   sbom: true
   trivy_required: true

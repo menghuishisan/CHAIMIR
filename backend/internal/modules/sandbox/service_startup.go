@@ -62,6 +62,10 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 		return err
 	}
 	plan = prepared
+	workspace, err := workspaceForPlan(plan)
+	if err != nil {
+		return err
+	}
 	needsInitialization := sandboxNeedsInitialization(plan)
 	var chainSteps []preparedInitChainStep
 	var archives []RuntimeInitArchive
@@ -71,7 +75,7 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 			stage = "init"
 			return err
 		}
-		archives, err = s.prepareRuntimeInitArchives(ctx, plan.Sandbox, plan.Runtimes)
+		archives, err = s.prepareInitArchives(ctx, plan.Sandbox, plan.Workspace.PublicAssets, plan.Runtimes)
 		if err != nil {
 			return err
 		}
@@ -81,7 +85,7 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 	if err := s.orchestrator.CreateSandboxResources(ctx, bootstrapPlan, archives); err != nil {
 		return apperr.ErrSandboxCreateFailed.WithCause(err)
 	}
-	if err := s.cleanWorkspaceBeforeAccess(ctx, plan.Sandbox, workspaceRuntimeForPlan(plan)); err != nil {
+	if err := s.cleanWorkspaceBeforeAccess(ctx, plan.Sandbox, workspace); err != nil {
 		return err
 	}
 	bootstrapPhase := SandboxPhaseReady
@@ -115,12 +119,12 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 		plan.Sandbox.Status = SandboxStatusRunning
 		s.broadcastProgress(ctx, current.TenantID, current.ID, SandboxPhaseInitializing, SandboxStatusRunning, logging.TraceFromContext(ctx))
 		if strings.TrimSpace(current.InitCodeRef) != "" {
-			if err := s.restoreArchiveToWorkspace(ctx, plan.Sandbox, workspaceRuntimeForPlan(plan), current.InitCodeRef, "", "."); err != nil {
+			if err := s.restoreArchiveToWorkspace(ctx, plan.Sandbox, workspace, current.InitCodeRef, "", "."); err != nil {
 				return err
 			}
 		}
 		if strings.TrimSpace(current.InitScriptRef) != "" {
-			if err := s.runInitScriptIfNeeded(ctx, plan.Sandbox, workspaceRuntimeForPlan(plan), current.InitScriptRef); err != nil {
+			if err := s.runInitScriptIfNeeded(ctx, plan.Sandbox, workspace, current.InitScriptRef); err != nil {
 				return err
 			}
 		}
@@ -207,7 +211,7 @@ func sandboxNeedsInitialization(plan CreateSandboxPlan) bool {
 			return true
 		}
 	}
-	return len(plan.InitChainSteps) > 0 || strings.TrimSpace(plan.Sandbox.InitCodeRef) != "" || strings.TrimSpace(plan.Sandbox.InitScriptRef) != ""
+	return len(plan.Workspace.PublicAssets) > 0 || len(plan.InitChainSteps) > 0 || strings.TrimSpace(plan.Sandbox.InitCodeRef) != "" || strings.TrimSpace(plan.Sandbox.InitScriptRef) != ""
 }
 
 func (s *Service) markStartupFailed(ctx context.Context, sb Sandbox, stage string, cause error, expectedStatuses ...int16) error {

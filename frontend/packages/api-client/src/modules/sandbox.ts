@@ -1,7 +1,7 @@
 import { ApiClient, encodePathSegment } from '../client'
 import { API_BASE_PATH } from '../constants'
 import type { IdentityApi } from './identity'
-import type { CompositionPreviewRequest, CompositionPreviewResponse } from '../types/composition'
+import type { CompositionInitAsset, CompositionPreviewRequest, CompositionPreviewResponse } from '../types/composition'
 import type {
   SandboxChainRequest,
   SandboxChainResponse,
@@ -36,7 +36,13 @@ export class SandboxApi {
     return this.client.get('/sandbox/catalog')
   }
 
-  async previewComposition(request: CompositionPreviewRequest): Promise<CompositionPreviewResponse> {
+  async uploadPublicMaterial(file: File, signal?: AbortSignal): Promise<CompositionInitAsset> {
+    return this.client.upload('/sandbox/public-materials', file, undefined, signal)
+  }
+
+  async previewComposition(
+    request: CompositionPreviewRequest
+  ): Promise<CompositionPreviewResponse> {
     return this.client.post('/sandbox/catalog/composition-preview', request)
   }
 
@@ -59,7 +65,9 @@ export class SandboxApi {
 
   /** 等待本次自检终态；getRuntimeSelftest 只读取目录当前记录。 */
   async runRuntimeSelftest(runtimeId: string): Promise<SandboxRuntimeSelftestStatus> {
-    return this.client.postWithoutClientTimeout(`/sandbox/runtimes/${encodePathSegment(runtimeId)}/selftest`)
+    return this.client.postWithoutClientTimeout(
+      `/sandbox/runtimes/${encodePathSegment(runtimeId)}/selftest`
+    )
   }
 
   async getRuntimeSelftest(runtimeId: string): Promise<SandboxRuntimeSelftestStatus> {
@@ -83,27 +91,17 @@ export class SandboxApi {
     )
   }
 
-  /** 按已冻结摘要准备完整闭包，通过 getRuntimeImagePrepull 查询进度。 */
-  async prepullRuntimeImage(
-    runtimeId: string,
-    imageId: string,
-    compositionDigest: string
-  ): Promise<SandboxPrepullStatus> {
-    return this.client.postWithoutClientTimeout(
-      `/sandbox/runtimes/${encodePathSegment(runtimeId)}/images/${encodePathSegment(imageId)}/prepull`,
-      { composition_digest: compositionDigest }
-    )
+  /** 准备冻结组合在当前集群和目标节点上的完整闭包。 */
+  async prepullComposition(compositionDigest: string): Promise<SandboxPrepullStatus> {
+    return this.client.postWithoutClientTimeout('/sandbox/compositions/prepull', {
+      composition_digest: compositionDigest,
+    })
   }
 
-  async getRuntimeImagePrepull(
-    runtimeId: string,
-    imageId: string,
-    compositionDigest: string
-  ): Promise<SandboxPrepullStatus> {
-    return this.client.get(
-      `/sandbox/runtimes/${encodePathSegment(runtimeId)}/images/${encodePathSegment(imageId)}/prepull`,
-      { composition_digest: compositionDigest }
-    )
+  async getCompositionPrepull(compositionDigest: string): Promise<SandboxPrepullStatus> {
+    return this.client.get('/sandbox/compositions/prepull', {
+      composition_digest: compositionDigest,
+    })
   }
 
   async listTools(): Promise<SandboxToolDefinition[]> {
@@ -135,7 +133,9 @@ export class SandboxApi {
   }
 
   getProgressWsUrl(instanceId: string): string {
-    return this.client.wsURL(`${API_BASE_PATH}/sandbox/sandboxes/${encodePathSegment(instanceId)}/progress`)
+    return this.client.wsURL(
+      `${API_BASE_PATH}/sandbox/sandboxes/${encodePathSegment(instanceId)}/progress`
+    )
   }
 
   async readFile(instanceId: string, path: string): Promise<SandboxFileReadResponse> {
@@ -182,7 +182,11 @@ export class SandboxApi {
     return this.client.post(`/sandbox/sandboxes/${encodePathSegment(instanceId)}/chain/tx`, data)
   }
 
-  async chainQuery(instanceId: string, runtimeInstance: string, target: string): Promise<SandboxChainResponse> {
+  async chainQuery(
+    instanceId: string,
+    runtimeInstance: string,
+    target: string
+  ): Promise<SandboxChainResponse> {
     return this.client.get(`/sandbox/sandboxes/${encodePathSegment(instanceId)}/chain/query`, {
       runtime_instance: runtimeInstance,
       target,

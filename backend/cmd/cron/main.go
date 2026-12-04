@@ -69,12 +69,17 @@ func main() {
 // run 初始化配置和基础设施,只运行明确支持的任务。
 func run() error {
 	task := flag.String("task", "", "cron task name")
+	tenantID := flag.Int64("tenant-id", 0, "school whose public materials will be inspected")
+	apply := flag.Bool("apply", false, "delete unreferenced public materials during offline maintenance")
 	flag.Parse()
-	if strings.TrimSpace(*task) != "backup" {
-		return fmt.Errorf("未知或未实现的 cron task: %s", strings.TrimSpace(*task))
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if *task == "material-gc" && *tenantID > 0 && flag.NArg() == 0 {
+		return runMaterialGC(ctx, *tenantID, *apply)
+	}
+	if strings.TrimSpace(*task) != "backup" || *tenantID != 0 || *apply || flag.NArg() != 0 {
+		return fmt.Errorf("未知或未实现的 cron task: %s", strings.TrimSpace(*task))
+	}
 	cfg, err := config.LoadBackup()
 	if err != nil {
 		return err

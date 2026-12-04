@@ -1438,6 +1438,33 @@ def image_digest_artifacts():
             result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
                                     capture_output=True, env=env | {'LOGICAL_IMAGE': 'runtime/op-geth'})
             assert result.returncode != 0 and marker in result.stderr and not output.exists(), result
+        # A new component owns both its internal and external build references.
+        image = 'tool/course-ledger'
+        manifest = workspace / 'images' / image / 'manifest.yaml'
+        manifest.parent.mkdir(parents=True)
+        dockerfile = manifest.with_name('Dockerfile')
+        dockerfile.write_text('ARG COURSE_IMAGE=invalid.invalid/base/course:required\n'
+                              'ARG COMPILER_IMAGE=invalid.invalid/base/compiler:required\n'
+                              'FROM ${COMPILER_IMAGE} AS build\nFROM ${COURSE_IMAGE}\n', encoding='ascii')
+        clean = ('supply_chain:\n  deployable: true\n  pull_by_digest: true\n'
+                 'build:\n  sources:\n    COURSE_IMAGE: base/course-ledger\n'
+                 f'    COMPILER_IMAGE: school.test/compiler@{digest}\n')
+        lock = workspace / 'images/image-digests.lock'
+        with lock.open('a', encoding='ascii') as stream:
+            stream.write(f'base/course-ledger {digest}\n')
+        for text, valid in ((clean, True), (clean.replace(digest, 'latest'), False),
+                            (clean + '    COURSE_IMAGE: base/other\n', False),
+                            (clean + '    UNUSED_IMAGE: base/course-ledger\n', False),
+                            (clean.replace('base/course-ledger', 'base/no-lock'), False)):
+            manifest.write_text(text, encoding='ascii')
+            output.unlink(missing_ok=True)
+            result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
+                                    capture_output=True, env=env | {'LOGICAL_IMAGE': image, 'REQUIRED_CANDIDATES': ''})
+            assert (result.returncode == 0) == valid and output.exists() == valid, result
+            if valid:
+                lines = output.read_text(encoding='utf-8-sig').splitlines()
+                assert f'COURSE_IMAGE={registry}/base/course-ledger@{digest}' in lines, lines
+                assert f'COMPILER_IMAGE=school.test/compiler@{digest}' in lines, lines
     print('PASS verified image fragments use one writer and only selected dependencies override the published lock')
 
     tag = 'candidate-test'
@@ -1821,7 +1848,9 @@ def check_hosted_promotion_source():
         backend, builder, runtime, unrelated = 'service/backend', 'base/go-builder', 'base/runtime-min', 'base/chain-tools'
         source_entries = {backend: 'a', builder: 'b', runtime: 'c', unrelated: 'f'}
         for name in source_entries:
-            build = 'build:\n  context: ../../..\n  dockerfile: images/service/backend/Dockerfile\n' if name == backend else ''
+            build = ('build:\n  context: ../../..\n  dockerfile: images/service/backend/Dockerfile\n'
+                     '  sources:\n    GO_BUILDER_IMAGE: base/go-builder\n    RUNTIME_IMAGE: base/runtime-min\n'
+                     if name == backend else '')
             put(f'images/{name}/manifest.yaml', f'image: {name}\nsource:\n  type: platform-built\n'
                 'supply_chain:\n  deployable: true\n  pull_by_digest: true\n' + build)
             put(f'images/{name}/Dockerfile', 'ARG GO_BUILDER_IMAGE\nARG RUNTIME_IMAGE\nFROM ${GO_BUILDER_IMAGE}\n'
@@ -2088,7 +2117,7 @@ def check_hosted_promotion_source():
         promote(reject=builder, target_commit=new_target, pending_commit=pending)
 
         git('switch', '--detach', target)
-        (repo / f'images/{backend}/Dockerfile').write_bytes(b'ARG GO_BUILDER_IMAGE\nFROM ${GO_BUILDER_IMAGE}\n')
+        (repo / f'images/{backend}/Dockerfile').write_bytes(b'ARG GO_BUILDER_IMAGE\nARG RUNTIME_IMAGE\nFROM ${GO_BUILDER_IMAGE}\n')
         git('add', f'images/{backend}/Dockerfile')
         git('commit', '-qm', 'main changed pending build definition')
         new_target = git('rev-parse', 'HEAD')
@@ -2111,25 +2140,27 @@ def check_common_image_selection():
     assert checkout['with']['ref'] == '${{ github.event.pull_request.head.sha || github.sha }}'
     assert checkout['with']['fetch-depth'] == 0 and checkout['with']['persist-credentials'] is False
     empty = json.dumps({'include': []}, separators=(',', ':'))
-    for index in range(3):
-        gate = jobs[f'build-wave-{index}']['if']
+    for key in ('producers', 'leaves'):
+        gate = jobs[f'build-{key}']['if']
         assert "github.ref == 'refs/heads/main'" in gate and "github.event_name == 'push'" in gate, gate
-        assert f"needs.discover.outputs.wave_{index} != '{empty}'" in gate, gate
+        assert f"needs.discover.outputs.{key} != '{empty}'" in gate, gate
         assert "github.event_name == 'workflow_dispatch'" in gate and 'pull_request' not in gate, gate
-    assert "needs.build-wave-0.result == 'success'" in jobs['merge-digest-batch']['if']
+    assert "needs.build-producers.result == 'success'" in jobs['build-leaves']['if']
+    assert "needs.build-leaves.result == 'success'" in jobs['merge-digest-batch']['if']
     with tempfile.TemporaryDirectory(prefix='chaimir-common-selection-') as directory:
         repo = Path(directory) / 'source'
         repo.mkdir()
         output = Path(directory) / 'output'
-        names = subprocess.check_output(['git', 'ls-files', '-z', '--', 'images', 'deploy/ci/image-inputs',
+        names = subprocess.check_output(['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', 'images', 'deploy/ci/image-inputs',
                                          '.dockerignore', '.github/workflows/images.yml',
                                          '.github/workflows/image-build-wave.yml'], cwd=root).decode().split('\0')
         selector = 'deploy/ci/select-common-images.ps1'
+        names.append('deploy/ci/image-build-plan.py')
         if selector not in names:
             names.append(selector)
         for name in filter(None, names):
             if name.startswith('images/') and not (name.endswith('/manifest.yaml') or name.endswith('/Dockerfile')
-                                                      or name == 'images/lib/ImageMetadata.psm1'):
+                                                      or name in ('images/lib/ImageMetadata.psm1', 'images/image-digests.lock')):
                 continue
             target = repo / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -2161,18 +2192,23 @@ def check_common_image_selection():
                 assert result.returncode != 0 and not output.exists(), result
                 return
             assert result.returncode == 0, result
-            waves = [json.loads(line.split('=', 1)[1])['include']
-                     for line in output.read_text(encoding='utf-8-sig').splitlines()]
-            assert len(waves) == 3, waves
-            entries = {entry['logical']: (index, entry) for index, wave in enumerate(waves) for entry in wave}
+            outputs = dict(line.split('=', 1) for line in output.read_text(encoding='utf-8-sig').splitlines())
+            parents = [group['entries'] for group in json.loads(outputs['producers'])['include']]
+            leaves = json.loads(outputs['leaves'])['include']
+            entries = {}
+            for batch in [*parents, leaves]:
+                for item in batch:
+                    deps = item['required_candidates'].split()
+                    level = max((entries[dep][0] + 1 for dep in deps), default=0)
+                    assert item['logical'] not in entries
+                    entries[item['logical']] = (level, item)
+            assert sorted(json.loads(outputs['expected'])) == sorted(entries)
             if expected is not None:
                 assert set(entries) == set(expected), (expected, list(entries), result.stderr.decode(errors='replace'))
-            occupied = [index for index, wave in enumerate(waves) if wave]
-            assert occupied == list(range(len(occupied))), waves
             for image, (index, entry) in entries.items():
                 assert entry['safe'] == image.replace('/', '-'), entry
                 for dependency in entry['required_candidates'].split():
-                    assert dependency in entries and entries[dependency][0] < index, (image, dependency, waves)
+                    assert dependency in entries and entries[dependency][0] < index, (image, dependency, entries)
             return entries
 
         def change(files):
@@ -2197,7 +2233,9 @@ def check_common_image_selection():
         select(set(), base=base)
         base = change({'backend/cmd/backend/case.go': 'service only\n'})
         select(set(), base=base)
-        base = change({'images/image-digests.lock': 'promoted digest\n', 'backend/.env.example': 'projection\n',
+        lock_name = 'images/image-digests.lock'
+        promoted = (repo / lock_name).read_text(encoding='utf-8')
+        base = change({lock_name: promoted + '# promotion\n', 'backend/.env.example': 'projection\n',
                        'deploy/config/chaimir.env': 'projection\n', 'deploy/base/kustomization.yaml': 'projection\n'})
         select(set(), base=base)
         base = change({'frontend/packages/sim-sdk/src/case.ts': None, 'tools/moved.ts': 'changed\n'})
@@ -2214,14 +2252,23 @@ def check_common_image_selection():
         base = change({builder: (repo / builder).read_text(encoding='utf-8') + '\nLABEL fixture=changed\n'})
         selected = select({'base/node-builder', 'sim/package-runner', 'infra/prometheus', 'tool/blockscout'}, base=base)
         assert selected['sim/package-runner'][1]['required_candidates'] == 'base/node-builder', selected
+        history = 'runtime/evm-history'
+        genesis = 'base/ethereum-genesis'
+        lock_without_genesis = ''.join(line for line in promoted.splitlines(keepends=True) if not line.startswith(genesis + ' '))
+        history_dockerfile = f'images/{history}/Dockerfile'
+        base = change({lock_name: lock_without_genesis, history_dockerfile: (repo / history_dockerfile).read_text() + '\n# history input\n'})
+        rebuilt = select({genesis, history}, base=base)
+        assert rebuilt[history][1]['required_candidates'] == genesis, rebuilt
         go_builder = 'images/base/go-builder/Dockerfile'
         base = change({go_builder: (repo / go_builder).read_text(encoding='utf-8') + '\nLABEL fixture=changed\n'})
         selected = select(base=base)
         assert selected['base/go-builder'][0] == 0 and selected['infra/cilium-builder'][0] == 1, selected
         assert selected['infra/cilium'][0] == 2 and selected['infra/cilium-operator'][0] == 2, selected
-        assert set(selected['infra/cilium'][1]['required_candidates'].split()) == {
-            'infra/cilium-builder', 'infra/cilium-runtime'}, selected
-        assert 'infra/cilium-envoy' not in selected and 'service/backend' not in selected, selected
+        cilium_parents = {'infra/cilium-builder', 'infra/cilium-runtime'}
+        if not any(line.startswith('infra/cilium-envoy ') for line in promoted.splitlines()):
+            cilium_parents.add('infra/cilium-envoy')
+        assert set(selected['infra/cilium'][1]['required_candidates'].split()) == cilium_parents, selected
+        assert 'service/backend' not in selected, selected
         base = change({'deploy/ci/setup-image-signing/action.yml': 'shared signing change\n'})
         shared = select(base=base)
         full = select(base=initial, event='workflow_dispatch')
@@ -2229,9 +2276,35 @@ def check_common_image_selection():
         assert not any(name.startswith('service/') for name in full), full
         assert 'infra/snapshot-controller' in full, full
         assert select(base='0' * 40).keys() == full.keys()
-        for path in (selector, '.github/workflows/images.yml', '.github/workflows/image-build-wave.yml'):
+        for path in (selector, 'deploy/ci/image-build-plan.py', '.github/workflows/images.yml', '.github/workflows/image-build-wave.yml'):
             base = change({path: (repo / path).read_text(encoding='utf-8') + '\n# orchestration input\n'})
             assert select(base=base).keys() == full.keys(), path
+        # Extend the deepest existing chain through a newly registered image.
+        source = 'images/base/chain-tools/manifest.yaml'
+        fixture = (repo / source).read_text(encoding='utf-8').replace('chain-tools', 'deep-fixture')
+        fixture = fixture.replace('build:\n', 'build:\n  sources:\n    PARENT_IMAGE: infra/cilium\n')
+        change({'images/base/deep-fixture/manifest.yaml': fixture,
+                'images/base/deep-fixture/Dockerfile': 'ARG PARENT_IMAGE\nFROM ${PARENT_IMAGE}\n'})
+        deep = select(base=initial, event='workflow_dispatch')
+        assert deep['base/deep-fixture'][0] >= 3, deep['base/deep-fixture']
+        parsed = dict(line.split('=', 1) for line in output.read_text(encoding='utf-8-sig').splitlines())
+        for group in json.loads(parsed['producers'])['include']:
+            with tempfile.TemporaryDirectory() as checkout:
+                (Path(checkout) / '.git').mkdir()
+                subprocess.run([sys.executable, str(repo / 'deploy/ci/image-build-plan.py'), 'action'],
+                               cwd=checkout, check=True, env=os.environ | {'IMAGE_GROUP': json.dumps(group['entries'])})
+                action = yaml.safe_load((Path(checkout) / '.git/chaimir-image-group/action.yml').read_bytes())
+                done = set()
+                for step in action['runs']['steps']:
+                    assert step['uses'] == './deploy/ci/build-scan-sign-push'
+                    assert done >= set(step['with']['required-candidates'].split())
+                    done.add(step['with']['logical-image'])
+                assert done == {entry['logical'] for entry in group['entries']}
+        missing_parent = ''.join(line for line in promoted.splitlines(keepends=True) if not line.startswith('base/node-builder '))
+        base = change({lock_name: missing_parent, 'extra/sim-input.json': 'unpublished parent required\n'})
+        rebuilt = select(base=base)
+        assert 'base/node-builder' in rebuilt['sim/package-runner'][1]['required_candidates'].split()
+        change({lock_name: promoted})
         select(base='a' * 40, reject=True)
         select(base='invalid', reject=True)
         select(set(), base=git('rev-parse', 'HEAD'))
@@ -2261,8 +2334,7 @@ def check_wave_handoff():
     assert wave_download['with']['path'].startswith('${{ runner.temp }}/')
     assert wave_build['with']['candidate-fragments'] == '${{ steps.' + wave_download['id'] + '.outputs.download-path }}'
     assert wave_build['with']['required-candidates'] == '${{ matrix.required_candidates }}'
-    for index in range(3):
-        assert set(workflow['jobs'][f'build-wave-{index}']['with']) == {'matrix'}
+    assert set(workflow['jobs']['build-leaves']['with']) == {'matrix'}
     discover = next(step for step in workflow['jobs']['discover']['steps'] if step.get('id') == 'set')
     with tempfile.TemporaryDirectory(prefix='chaimir-image-matrix-') as directory:
         output = Path(directory) / 'output'
@@ -2271,8 +2343,10 @@ def check_wave_handoff():
                                 cwd=root, capture_output=True, env=os.environ | {
                                     'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_OUTPUT': str(output)})
         assert result.returncode == 0, result
-        entries = [entry for line in output.read_text(encoding='utf-8-sig').splitlines()
-                   for entry in json.loads(line.split('=', 1)[1])['include']]
+        outputs = dict(line.split('=', 1) for line in output.read_text(encoding='utf-8-sig').splitlines())
+        entries = json.loads(outputs['leaves'])['include']
+        for group in json.loads(outputs['producers'])['include']:
+            entries.extend(group['entries'])
         snapshot_entry, = (entry for entry in entries if entry['logical'] == 'infra/snapshot-controller')
         assert not snapshot_entry['required_candidates'], snapshot_entry
         runner_entry, = (entry for entry in entries if entry['logical'] == 'sim/package-runner')
@@ -2280,7 +2354,7 @@ def check_wave_handoff():
     steps = workflow['jobs']['merge-digest-batch']['steps']
     download = next(step for step in steps if step.get('uses', '').startswith('actions/download-artifact@'))
     upload = next(step for step in steps if step.get('id') == 'upload-digests')
-    gate = next(step for step in steps if 'WAVE_0' in step.get('env', {}))
+    gate = next(step for step in steps if 'EXPECTED_IMAGES' in step.get('env', {}))
     assert steps.index(download) < steps.index(gate) < steps.index(upload)
     downloaded_path = '${{ steps.' + download['id'] + '.outputs.download-path }}'
     assert download['with']['path'].startswith('${{ runner.temp }}/')
@@ -2311,9 +2385,8 @@ def check_wave_handoff():
         fragments = Path(directory) / 'downloaded batch'
         fragments.mkdir()
         command = "$ErrorActionPreference = 'Stop'\n" + gate['run']
-        env = os.environ | {'REGISTRY': 'registry.example.test', 'WAVE_0': '{"include":[{"logical":"service/backend"}]}',
-                            'WAVE_1': '{"include":[{"logical":"service/frontend"}]}',
-                            'WAVE_2': '{"include":[]}', 'FRAGMENTS_PATH': str(fragments)}
+        env = os.environ | {'REGISTRY': 'registry.example.test',  'EXPECTED_IMAGES': '["service/backend","service/frontend"]',
+                            'FRAGMENTS_PATH': str(fragments)}
 
         def run_gate():
             return subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=workspace,
@@ -2934,7 +3007,7 @@ function Invoke-ChaimirDocker {
     if ($mode -eq 'retry-no-metadata' -and -not $firstAttempt) {
         if ([IO.File]::ReadAllText($env:RETRY_MARKER) -eq $metadata) { throw 'Build retry reused metadata path' }
     } elseif ($mode -ne 'missing-metadata') {
-        [IO.File]::WriteAllText($metadata, ('{"containerimage.digest":"sha256:' + ($digit * 64) + '"}'))
+        [IO.File]::WriteAllText($metadata, ('{"provenance":{"build-arg:NO_PROXY":"test","build-arg:no_proxy":"test"},"containerimage.digest":"sha256:' + ($digit * 64) + '"}'))
     }
     return @{Code = [int]$failed; Text = ''}
 }
@@ -2944,8 +3017,9 @@ function Invoke-ChaimirDocker {
         for name in ('base/runtime-min', 'service/backend'):
             path = repo / 'images' / name
             path.mkdir(parents=True)
+            build = 'build:\n  sources:\n    RUNTIME_IMAGE: base/runtime-min\n' if name == 'service/backend' else ''
             (path / 'manifest.yaml').write_text(f'image: {name}\nsource:\n  type: platform-built\n'
-                                              'supply_chain:\n  deployable: true\n', encoding='ascii')
+                                              'supply_chain:\n  deployable: true\n' + build, encoding='ascii')
             dockerfile = 'FROM scratch\n' if name.startswith('base/') else 'ARG RUNTIME_IMAGE\nFROM ${RUNTIME_IMAGE}\n'
             (path / 'Dockerfile').write_text(dockerfile, encoding='ascii')
         formal = repo / 'images/image-digests.lock'
@@ -3018,6 +3092,22 @@ function curl.exe {
         calls = log.read_bytes()
         result = build()
         assert result.returncode != 0 and log.read_bytes() == calls and output.read_bytes() == expected, result
+        # Request the leaf alone using a lock that has never published its parent.
+        output.unlink()
+        log.unlink()
+        (repo / 'unpublished.lock').write_text(f'service/frontend sha256:{"d" * 64}\n', encoding='ascii')
+        command = command.replace('@("base/runtime-min", "service/backend")', '@("service/backend")')
+        result = build(extra='-DigestLock ./unpublished.lock -DigestLockOut $env:CANDIDATE_OUTPUT')
+        assert result.returncode == 0 and output.read_bytes() == expected and formal.read_bytes() == original, result
+        builds = log.read_text(encoding='ascii').splitlines()
+        assert len(builds) == 2 and '/base/runtime-min:candidate-probe' in builds[0]
+        assert f'RUNTIME_IMAGE=registry.example.test/base/runtime-min@sha256:{"e" * 64}' in builds[1]
+        output.unlink()
+        log.unlink()
+        manifest = repo / 'images/service/backend/manifest.yaml'
+        manifest.write_text(manifest.read_text().replace('base/runtime-min', 'base/missing-parent'))
+        result = build()
+        assert result.returncode != 0 and not log.exists() and not output.exists(), result
     print('PASS candidate build preserves formal metadata and publishes only after complete build and cleanup')
 
 check_candidate_build_delivery()

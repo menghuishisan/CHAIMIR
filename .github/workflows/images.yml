@@ -17,9 +17,9 @@ jobs:
   discover:
     runs-on: ubuntu-latest
     outputs:
-      wave_0: ${{ steps.set.outputs.wave_0 }}
-      wave_1: ${{ steps.set.outputs.wave_1 }}
-      wave_2: ${{ steps.set.outputs.wave_2 }}
+      producers: ${{ steps.set.outputs.producers }}
+      leaves: ${{ steps.set.outputs.leaves }}
+      expected: ${{ steps.set.outputs.expected }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,38 +43,46 @@ jobs:
           -PullRequest:($env:GITHUB_EVENT_NAME -eq 'pull_request')
           -All:($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')
 
-  build-wave-0:
+  build-producers:
     needs: discover
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.discover.outputs.wave_0 != '{"include":[]}'
-    uses: ./.github/workflows/image-build-wave.yml
-    with:
-      matrix: ${{ needs.discover.outputs.wave_0 }}
-    secrets:
-      registry: ${{ secrets.HARBOR_REGISTRY }}
-      registry-username: ${{ secrets.HARBOR_USERNAME }}
-      registry-password: ${{ secrets.HARBOR_PASSWORD }}
-      cosign-key: ${{ secrets.COSIGN_KEY }}
-      cosign-password: ${{ secrets.COSIGN_PASSWORD }}
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.discover.outputs.producers != '{"include":[]}'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover.outputs.producers) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./deploy/ci/setup-image-signing
+      - name: Prepare dependency group
+        env:
+          IMAGE_GROUP: ${{ toJson(matrix.entries) }}
+        run: python ./deploy/ci/image-build-plan.py action
+      - uses: ./.git/chaimir-image-group
+        with:
+          registry: ${{ secrets.HARBOR_REGISTRY }}
+          registry-username: ${{ secrets.HARBOR_USERNAME }}
+          registry-password: ${{ secrets.HARBOR_PASSWORD }}
+          cosign-key: ${{ secrets.COSIGN_KEY }}
+          cosign-password: ${{ secrets.COSIGN_PASSWORD }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-digest-producers_${{ matrix.name }}
+          path: ${{ runner.temp }}/image-digest-artifacts/*.lock
+          if-no-files-found: error
+          overwrite: true
 
-  build-wave-1:
-    needs: [discover, build-wave-0]
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.discover.outputs.wave_1 != '{"include":[]}'
+  build-leaves:
+    needs: [discover, build-producers]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.discover.result == 'success' && needs.discover.outputs.leaves != '{"include":[]}' &&
+      (needs.build-producers.result == 'success' || needs.discover.outputs.producers == '{"include":[]}')
     uses: ./.github/workflows/image-build-wave.yml
     with:
-      matrix: ${{ needs.discover.outputs.wave_1 }}
-    secrets:
-      registry: ${{ secrets.HARBOR_REGISTRY }}
-      registry-username: ${{ secrets.HARBOR_USERNAME }}
-      registry-password: ${{ secrets.HARBOR_PASSWORD }}
-      cosign-key: ${{ secrets.COSIGN_KEY }}
-      cosign-password: ${{ secrets.COSIGN_PASSWORD }}
-
-  build-wave-2:
-    needs: [discover, build-wave-1]
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.discover.outputs.wave_2 != '{"include":[]}'
-    uses: ./.github/workflows/image-build-wave.yml
-    with:
-      matrix: ${{ needs.discover.outputs.wave_2 }}
+      matrix: ${{ needs.discover.outputs.leaves }}
     secrets:
       registry: ${{ secrets.HARBOR_REGISTRY }}
       registry-username: ${{ secrets.HARBOR_USERNAME }}
@@ -83,13 +91,8 @@ jobs:
       cosign-password: ${{ secrets.COSIGN_PASSWORD }}
 
   merge-digest-batch:
-    needs: [discover, build-wave-0, build-wave-1, build-wave-2]
-    if: >-
-      !cancelled() && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      needs.discover.result == 'success' && needs.build-wave-0.result == 'success' &&
-      (needs.build-wave-1.result == 'success' || needs.discover.outputs.wave_1 == '{"include":[]}') &&
-      (needs.build-wave-2.result == 'success' || needs.discover.outputs.wave_2 == '{"include":[]}')
+    needs: [discover, build-leaves]
+    if: ${{ !cancelled() && needs.discover.result == 'success' && needs.build-leaves.result == 'success' }}
     runs-on: ubuntu-latest
     outputs:
       digest_artifact_id: ${{ steps.upload-digests.outputs.artifact-id }}
@@ -107,13 +110,11 @@ jobs:
         env:
           REGISTRY: ${{ secrets.HARBOR_REGISTRY }}
           FRAGMENTS_PATH: ${{ steps.fragments.outputs.download-path }}
-          WAVE_0: ${{ needs.discover.outputs.wave_0 }}
-          WAVE_1: ${{ needs.discover.outputs.wave_1 }}
-          WAVE_2: ${{ needs.discover.outputs.wave_2 }}
+          EXPECTED_IMAGES: ${{ needs.discover.outputs.expected }}
         run: |
           Import-Module ./images/lib/ImageMetadata.psm1
           $items = Read-ChaimirDigestFragments -Directory $env:FRAGMENTS_PATH -Registry $env:REGISTRY
-          $expected = @(foreach ($wave in @($env:WAVE_0, $env:WAVE_1, $env:WAVE_2)) { (ConvertFrom-Json $wave).include | ForEach-Object { $_.logical } })
+          $expected = @((ConvertFrom-Json $env:EXPECTED_IMAGES) | ForEach-Object { $_ })
           if ($items.Count -ne $expected.Count -or ($expected | Where-Object { -not $items.ContainsKey($_) })) {
               throw 'digest 批次与构建矩阵不一致，拒绝发布片段'
           }
@@ -127,7 +128,7 @@ jobs:
 
   promote-images:
     needs: merge-digest-batch
-    if: needs.merge-digest-batch.outputs.digest_artifact_id != ''
+    if: ${{ !cancelled() && needs.merge-digest-batch.result == 'success' && needs.merge-digest-batch.outputs.digest_artifact_id != '' }}
     permissions:
       actions: read
       contents: read

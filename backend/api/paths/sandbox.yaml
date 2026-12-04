@@ -3,6 +3,7 @@
   get:
     tags: [sandbox]
     summary: 编排目录(可用运行时与工具的最小字段)
+    description: 每个运行时的 chain_operations 列出当前工作台可用的链操作。空数组表示没有工作台链动作。can_reset_for_init 表示教师可以在初始化步骤中重置并验证该运行时。
     operationId: sandboxOrchestrationCatalog
     x-chaimir-audience: platform-admin-or-teacher
     security: [{ bearerAuth: [] }]
@@ -11,11 +12,27 @@
   post:
     tags: [sandbox]
     summary: 只读解析组合依赖与连接候选
-    description: bindings 返回用户向 title。optional 为 true 的连接可不选、不自动授权唯一候选，不拉入依赖；未连接不注入地址或网络权限。multiple 表示允许同一绑定选择多个目标；必需绑定至少选一个，每个目标提交完整 link，多目标地址由编译器编码为排序后的 JSON 字符串数组。
+    description: requirements 列出尚未满足的必需能力，每项含 source_component、capability 和 candidates（按编码排序的目录编码数组）。空数组候选表示目录缺项。存在未满足能力时 complete 为 false。选定提供方后将其加入显式 infra 再预览。bindings 返回用户向 title。optional 为 true 的连接可不选、不自动授权唯一候选，不拉入依赖；未连接不注入地址或网络权限。multiple 表示允许同一绑定选择多个目标；必需绑定至少选一个，每个目标提交完整 link，多目标地址由编译器编码为排序后的 JSON 字符串数组。
     operationId: sandboxPreviewComposition
     x-chaimir-audience: platform-admin-or-teacher
     security: [{ bearerAuth: [] }]
     requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
+    responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
+/api/v1/sandbox/public-materials:
+  post:
+    tags: [sandbox]
+    summary: 上传环境公开材料并返回可直接保存的组合材料声明
+    operationId: sandboxUploadPublicMaterial
+    x-chaimir-audience: teacher-or-school-admin
+    security: [{ bearerAuth: [] }]
+    requestBody:
+      required: true
+      content:
+        multipart/form-data:
+          schema:
+            type: object
+            required: [file]
+            properties: { file: { type: string, format: binary } }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/sandbox/runtimes:
   get:
@@ -97,14 +114,13 @@
     security: [{ bearerAuth: [] }]
     parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ImagePath" }]
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
-/api/v1/sandbox/runtimes/{id}/images/{img}/prepull:
+/api/v1/sandbox/compositions/prepull:
   post:
     tags: [sandbox]
     summary: 按冻结组合摘要预拉取完整镜像闭包
-    operationId: sandboxPrepullRuntimeImage
+    operationId: sandboxPrepullComposition
     x-chaimir-audience: platform-admin
     security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ImagePath" }]
     requestBody:
       required: true
       content:
@@ -123,12 +139,10 @@
     tags: [sandbox]
     summary: 查询指定冻结组合的镜像预拉取状态
     description: 进行中返回编排器最近一次真实节点进度；image_count 按完整镜像地址去重，与触发和加入等待的响应一致。
-    operationId: sandboxGetRuntimeImagePrepull
+    operationId: sandboxGetCompositionPrepull
     x-chaimir-audience: platform-admin
     security: [{ bearerAuth: [] }]
     parameters:
-      - { $ref: "#/components/parameters/IDPath" }
-      - { $ref: "#/components/parameters/ImagePath" }
       - name: composition_digest
         in: query
         required: true

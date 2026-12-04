@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strconv"
@@ -25,10 +26,13 @@ var startedAt = time.Now().Unix()
 
 // main 解析运行参数并启动教学链 HTTP 节点。
 func main() {
-	selftest := flag.Bool("selftest", false, "run syntax/runtime selftest")
+	selftest := flag.Bool("selftest", false, "verify a local deployment and query")
 	adapterAction := flag.String("adapter", "", "run a declared chain capability action")
 	flag.Parse()
 	if *selftest {
+		if err := selftestNode(); err != nil {
+			log.Fatal(err)
+		}
 		fmt.Println("edu-chain selftest ok")
 		return
 	}
@@ -43,7 +47,7 @@ func main() {
 	maxBodyBytes := int64(requiredInt("CHAIMIR_MAX_BODY_BYTES"))
 	httpTimeout := time.Duration(requiredInt("CHAIMIR_HTTP_TIMEOUT_SECONDS")) * time.Second
 	chainID := required("CHAIMIR_EDU_CHAIN_ID")
-	handler := eduChainHandler{chainID: chainID, maxBodyBytes: maxBodyBytes, objects: map[string]map[string]any{}, txs: map[string]map[string]any{}}
+	handler := newEduChainHandler(chainID, maxBodyBytes)
 	server := &http.Server{
 		Addr:              fmt.Sprintf(":%d", port),
 		Handler:           handler.routes(),
@@ -186,6 +190,31 @@ type eduChainHandler struct {
 	mu           sync.RWMutex
 	objects      map[string]map[string]any
 	txs          map[string]map[string]any
+}
+
+func newEduChainHandler(chainID string, maxBodyBytes int64) *eduChainHandler {
+	return &eduChainHandler{chainID: chainID, maxBodyBytes: maxBodyBytes, objects: map[string]map[string]any{}, txs: map[string]map[string]any{}}
+}
+
+func selftestNode() error {
+	routes := newEduChainHandler("selftest", 1024).routes()
+	deploy := httptest.NewRecorder()
+	routes.ServeHTTP(deploy, httptest.NewRequest(http.MethodPost, "/deploy", strings.NewReader(`{"data":"selftest"}`)))
+	var created struct {
+		ID string `json:"object_id"`
+	}
+	if deploy.Code != http.StatusOK || json.Unmarshal(deploy.Body.Bytes(), &created) != nil || created.ID == "" {
+		return errors.New("selftest: deployment failed")
+	}
+	query := httptest.NewRecorder()
+	routes.ServeHTTP(query, httptest.NewRequest(http.MethodGet, "/query?target="+url.QueryEscape("object:"+created.ID), nil))
+	var object struct {
+		Data string `json:"data"`
+	}
+	if query.Code != http.StatusOK || json.Unmarshal(query.Body.Bytes(), &object) != nil || object.Data != "selftest" {
+		return errors.New("selftest: deployed data could not be read back")
+	}
+	return nil
 }
 
 // routes 注册教学链只读查询和受控交易提交端点。

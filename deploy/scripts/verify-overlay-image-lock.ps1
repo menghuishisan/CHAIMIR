@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$OverlayPath,
-    [switch]$CheckProjection
+    [switch]$CheckProjection,
+    [switch]$ReleaseImages
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,10 +29,16 @@ $services = @("service/backend", "service/frontend", "service/migrate", "service
 $catalog = Get-ChaimirImageCatalog -ImagesRoot (Join-Path $RepoRoot "images")
 
 $seen = @{}
+$releaseConfig = $null
 $referencePattern = "^$([regex]::Escape($registry))/([a-z0-9-]+/[a-z0-9._-]+)(?:@sha256:[0-9a-f]{64}|:placeholder)$"
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 while ($null -ne ($line = [Console]::ReadLine())) {
     $resource = ConvertFrom-Json -InputObject $line
+    if ($ReleaseImages -and $resource.kind -ceq 'ConfigMap' -and $resource.metadata.namespace -ceq 'chaimir-system' -and
+        $resource.metadata.labels.'chaimir.io/generated-config' -ceq 'true') {
+        if ($null -ne $releaseConfig) { throw 'ambiguous system configuration' }
+        $releaseConfig = $resource.data
+    }
     if ($resource.kind -cin @('Deployment', 'StatefulSet', 'Job')) {
         $podSpec = $resource.spec.template.spec
     } elseif ($resource.kind -ceq 'CronJob') {
@@ -75,4 +82,22 @@ foreach ($logicalImage in $services) {
     }
 }
 
-Write-Output "Overlay image lock verified: $resolvedOverlayPath"
+if ($ReleaseImages) {
+    if ($CheckProjection -or $null -eq $releaseConfig) { throw 'release requires a resolved system configuration' }
+    $proofs = Read-ChaimirPlatformAttestations -Json $releaseConfig.PLATFORM_IMAGE_ATTESTATIONS_JSON -Registry $registry -Source 'school release'
+    $refs = foreach ($name in $digests.Keys) {
+        if (-not $catalog[$name].Deployable -or -not $proofs[$name].Passed -or $digests[$name] -cne $proofs[$name].Digest) {
+            throw "missing catalog admission or verified promotion for $name"
+        }
+        "$registry/$name@$($digests[$name])"
+    }
+    if ($proofs.Count -ne $digests.Count) { throw 'school configuration includes an unlocked image proof' }
+    $adapters = @(ConvertFrom-Json -InputObject $releaseConfig.SIM_BACKEND_STDIO_ADAPTERS_JSON)
+    if ($adapters.Count -eq 0) { throw 'school configuration requires a simulation adapter' }
+    foreach ($adapter in $adapters) {
+        if ($adapter.image -cnotin $refs) { throw "unlocked simulation adapter image: $($adapter.code)" }
+    }
+    ConvertTo-Json -InputObject @($refs | Sort-Object) -Compress
+} else {
+    Write-Output "Overlay image lock verified: $resolvedOverlayPath"
+}

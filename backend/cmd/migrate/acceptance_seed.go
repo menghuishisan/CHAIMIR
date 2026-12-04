@@ -11,6 +11,8 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/modules/identity"
+	"chaimir/internal/modules/judge"
+	"chaimir/internal/modules/sandbox"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
@@ -198,23 +200,22 @@ func seedAcceptance(ctx context.Context, cfg *config.AcceptanceSeedConfig) error
 		return err
 	}
 	defer database.Close()
-	objectStore, err := storage.New(ctx, cfg.ObjectStorage)
-	if err != nil {
-		return err
-	}
-	if err := objectStore.EnsureBuckets(ctx, cfg.CourseCoverStageRetentionDays); err != nil {
-		return err
-	}
 	materialRefs, err := acceptanceMaterialRefsForBucket(cfg.ObjectStorage.BucketCode)
 	if err != nil {
 		return err
 	}
 	materialRefs.FoundryVersion = platformRuntimeImageVersion(cfg.Sandbox, "evm-foundry")
-	judgerURL, proven := cfg.Sandbox.AttestedImage("judger/testcase-evm")
-	if !proven {
-		return fmt.Errorf("缺少 judger/testcase-evm 的镜像证明")
+	env, err := prepareAcceptanceEnvironments(ctx, database, cfg.Sandbox, materialRefs)
+	if err != nil {
+		return err
 	}
-	materialRefs.JudgerImageURL = judgerURL
+	objectStore, err := storage.New(ctx, cfg.ObjectStorage)
+	if err != nil {
+		return err
+	}
+	if err := objectStore.EnsureBuckets(ctx, cfg.TemporaryUploadRetentionDays); err != nil {
+		return err
+	}
 	includeIsolationTenant := cfg.Deploy.IsSaaS()
 	tenantDeployMode := identity.DeployModeSaaS
 	if cfg.Deploy.IsSchool() {
@@ -248,7 +249,7 @@ func seedAcceptance(ctx context.Context, cfg *config.AcceptanceSeedConfig) error
 	if err != nil {
 		return err
 	}
-	if err := seedAcceptanceBusiness(ctx, database, includeIsolationTenant, replayRef, cfg.ObjectStorage.BucketReport, materialRefs); err != nil {
+	if err := seedAcceptanceBusiness(ctx, database, env, includeIsolationTenant, replayRef, cfg.ObjectStorage.BucketReport, materialRefs); err != nil {
 		if cleanupErr := objectStore.Delete(ctx, cfg.ObjectStorage.BucketReport, replayKey); cleanupErr != nil {
 			return fmt.Errorf("写入验收业务数据失败: %w; 清理回放对象失败: %w", err, cleanupErr)
 		}
@@ -264,23 +265,9 @@ type acceptanceSeedObject struct {
 	ContentType string
 }
 
-// acceptanceEVMGenesisRef 返回验收判题使用的受控创世材料引用,唯一来源是 judger manifest。
-func acceptanceEVMGenesisRef() (string, error) {
-	root, err := platformImagesRoot()
-	if err != nil {
-		return "", err
-	}
-	manifest, err := platformJudgerManifestForCode(root, "testcase-evm")
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(manifest.Judger.GenesisRef), nil
-}
-
 // acceptanceMaterialRefs 统一管理验收流程实际使用的对象引用,所有引用都由项目对象键规则生成。
 type acceptanceMaterialRefs struct {
 	FoundryVersion          string
-	JudgerImageURL          string
 	InitCodeRef             string
 	InitScriptRef           string
 	JudgeSuiteRef           string
@@ -1233,8 +1220,51 @@ func acceptanceRoleID(accountID int64, index int) int64 {
 	return accountID*10 + int64(index+1)
 }
 
+type acceptanceEnvironments struct {
+	experiment, solve, battle, vuln contracts.SandboxCompositionSnapshot
+	testcase, onchain               judge.JudgeInputSnapshot
+}
+
+func prepareAcceptanceEnvironments(ctx context.Context, database *db.DB, cfg config.SandboxConfig, refs acceptanceMaterialRefs) (acceptanceEnvironments, error) {
+	var env acceptanceEnvironments
+	store := sandbox.NewStore(database)
+	for _, item := range []struct {
+		spec contracts.SandboxCompositionSpec
+		out  *contracts.SandboxCompositionSnapshot
+	}{
+		{acceptanceExperimentTemplateComposition(refs.FoundryVersion), &env.experiment},
+		{acceptanceContestComposition(refs, "contest:acceptance:solve", contracts.SandboxAccessContestSolve), &env.solve},
+		{acceptanceContestComposition(refs, "contest:acceptance:battle", contracts.SandboxAccessContestBattle), &env.battle},
+		{acceptanceVulnerabilityComposition(refs), &env.vuln},
+	} {
+		snapshot, err := sandbox.CompilePlatformSandboxComposition(ctx, store, cfg, item.spec, nil)
+		if err != nil {
+			return env, fmt.Errorf("编译验收组合 %s: %w", item.spec.ID, err)
+		}
+		*item.out = snapshot
+	}
+	err := judge.NewStore(database).PlatformTx(ctx, func(ctx context.Context, tx judge.TxStore) error {
+		for _, item := range []struct {
+			code string
+			out  *judge.JudgeInputSnapshot
+		}{{"testcase-evm", &env.testcase}, {"onchain-assert", &env.onchain}} {
+			j, err := tx.GetJudgerByCode(ctx, item.code)
+			if err != nil {
+				return fmt.Errorf("读取判题目录 %s: %w", item.code, err)
+			}
+			snapshot, err := j.ExecutionSnapshot()
+			if err != nil {
+				return fmt.Errorf("冻结验收判题执行规格 %s: %w", item.code, err)
+			}
+			*item.out = snapshot
+		}
+		return nil
+	})
+	return env, err
+}
+
 // seedAcceptanceBusiness 写入跨模块验收业务数据。
-func seedAcceptanceBusiness(ctx context.Context, database *db.DB, includeIsolation bool, replayRef, reportBucket string, refs acceptanceMaterialRefs) error {
+func seedAcceptanceBusiness(ctx context.Context, database *db.DB, env acceptanceEnvironments, includeIsolation bool, replayRef, reportBucket string, refs acceptanceMaterialRefs) error {
 	if includeIsolation {
 		if err := database.WithPrivilegedModuleTx(ctx, "identity", seedApplicationRows); err != nil {
 			return err
@@ -1243,11 +1273,15 @@ func seedAcceptanceBusiness(ctx context.Context, database *db.DB, includeIsolati
 	if err := database.WithTenantTxID(ctx, acceptanceIDs.TenantID, func(ctx context.Context, tx pgx.Tx) error {
 		for _, fn := range []func(context.Context, pgx.Tx) error{
 			func(ctx context.Context, tx pgx.Tx) error { return seedContentRows(ctx, tx, refs) },
-			func(ctx context.Context, tx pgx.Tx) error { return seedAcceptanceBusinessRows(ctx, tx, refs) },
+			func(ctx context.Context, tx pgx.Tx) error {
+				return seedAcceptanceBusinessRows(ctx, tx, refs, env)
+			},
 			func(ctx context.Context, tx pgx.Tx) error { return seedTeachingRows(ctx, tx, refs) },
-			func(ctx context.Context, tx pgx.Tx) error { return seedExperimentRows(ctx, tx, refs, reportBucket) },
+			func(ctx context.Context, tx pgx.Tx) error {
+				return seedExperimentRows(ctx, tx, refs, env.experiment, reportBucket)
+			},
 			seedSimRows,
-			func(ctx context.Context, tx pgx.Tx) error { return seedContestRows(ctx, tx, refs) },
+			func(ctx context.Context, tx pgx.Tx) error { return seedContestRows(ctx, tx, refs, env) },
 			seedNotifyRows,
 			func(ctx context.Context, tx pgx.Tx) error { return seedGradeRows(ctx, tx, reportBucket) },
 			seedAdminRows,
@@ -1273,14 +1307,14 @@ func seedAcceptanceBusiness(ctx context.Context, database *db.DB, includeIsolati
 }
 
 // seedAcceptanceBusinessRows 写入依赖平台目录的租户业务夹具,不创建或修改平台能力定义。
-func seedAcceptanceBusinessRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) error {
+func seedAcceptanceBusinessRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs, env acceptanceEnvironments) error {
 	if err := seedTenantQuotaRow(ctx, tx); err != nil {
 		return err
 	}
-	if err := seedSandboxRows(ctx, tx, refs); err != nil {
+	if err := seedSandboxRows(ctx, tx, refs, env); err != nil {
 		return err
 	}
-	return seedJudgeRows(ctx, tx, refs)
+	return seedJudgeRows(ctx, tx, refs, env)
 }
 
 // upsertAccountRole 幂等写入账号角色。

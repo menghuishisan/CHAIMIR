@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	platformk8s "chaimir/internal/platform/k8s"
@@ -50,10 +51,16 @@ func sandboxNamespace(ctx context.Context, cs kubernetes.Interface, sb Sandbox) 
 	return namespace, nil
 }
 
-// CleanupExpiredRuntimeSelftests 清理请求中断后遗留的运行时自检 Namespace。
-// 仅接受后端创建的 tenant=0 自检命名空间，不能把普通租户沙箱作为补偿目标。
-func (o *K8sOrchestrator) CleanupExpiredRuntimeSelftests(ctx context.Context) error {
-	return cleanupExpiredRuntimeSelftestNamespaces(ctx, o.client.Clientset(), o.cfg.ReadyPollIntervalSeconds, time.Now())
+// CleanupExpiredPreparationResources 回收后端持有的过期自检命名空间和组合预拉取对象。
+func (o *K8sOrchestrator) CleanupExpiredPreparationResources(ctx context.Context) error {
+	var namespaceErr, prepullErr error
+	var tasks sync.WaitGroup
+	tasks.Go(func() {
+		namespaceErr = cleanupExpiredRuntimeSelftestNamespaces(ctx, o.client.Clientset(), o.cfg.ReadyPollIntervalSeconds, time.Now())
+	})
+	tasks.Go(func() { prepullErr = o.cleanupExpiredPrepullDaemonSets(ctx) })
+	tasks.Wait()
+	return errors.Join(namespaceErr, prepullErr)
 }
 
 func cleanupExpiredRuntimeSelftestNamespaces(ctx context.Context, cs kubernetes.Interface, pollSeconds int, now time.Time) error {

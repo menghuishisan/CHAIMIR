@@ -135,6 +135,8 @@ M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引�
 下载与 inline 响应的文件名统一由 `mime.FormatMediaType` 写入 `Content-Disposition`，保留单段可打印 Unicode 名称；非 ASCII 使用 `filename*=utf-8''...`，ASCII 由标准库按需输出 token 或引号形式。SDK 只适配该统一出口的规范形式，并用原生 `decodeURIComponent` 恢复 UTF-8 扩展值；缺失、重复或畸形声明按传输失败处理，不自造文件名。
 
 ### M2 沙箱引擎 `/api/v1/sandbox`
+
+教师与校管通过 `POST /public-materials` 上传 ZIP/TAR，返回可直接加入环境 `init_assets` 的公开材料声明。
 - `/runtimes`、`/tools`:运行时/工具管理 + 接入即测 `[平台管理员]`;镜像预拉取提供触发与状态查询,完成以全目标节点真实拉取成功为准。
 - `/catalog`:能力编排目录 `[教师/学校管理员/平台管理员]` —— 返回可选择的运行时、工具和基础设施能力摘要及参数 schema,不返回原始 WorkloadSpec、镜像 digest 地址、命令白名单或自检详情。业务模块提交声明式 `CompositionSpec` 由 M2 唯一编译;依赖自动展开结果只在编译预览和发布快照中出现。
 - `POST /catalog/composition-preview`:只读复用M2目录与依赖解析返回连接候选和完整性,唯一候选预选、多候选明确选择;不决定业务访问边界、不写快照、不预拉取。四编排入口共用,最终仍提交显式links并经原编译器校验。

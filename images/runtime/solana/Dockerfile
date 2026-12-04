@@ -2,6 +2,8 @@
 FROM solanalabs/solana:v1.18.26@sha256:098806e64d44bccdbedbf07c2edabd1c850b92c8a4a0f81eba9c789034813db6 AS solana-upstream
 
 FROM golang:1.26.6-bookworm@sha256:116d58cbd88c1297624acc6e967a060012422bacf9930927e23fb719189c6f36 AS adapter-build
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "runtime/solana requires linux/amd64" >&2; exit 1; }
 WORKDIR /src
 COPY entrypoint.go ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/chaimir-solana-entrypoint ./entrypoint.go
@@ -38,5 +40,5 @@ COPY --from=adapter-build /out/chaimir-solana-entrypoint /usr/local/bin/chaimir-
 
 USER 1000:1000
 WORKDIR /workspace
-EXPOSE 8899
+EXPOSE 8899 8900
 ENTRYPOINT ["/usr/local/bin/chaimir-solana-entrypoint"]

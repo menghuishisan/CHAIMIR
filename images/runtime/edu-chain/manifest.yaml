@@ -18,7 +18,6 @@ description: 平台自研教学链运行时镜像。
 source:
   type: platform-built
 upstream:
-  builder: base/go-builder
   reuse_policy: self-developed-static-runtime
 env_keys:
   config:
@@ -46,6 +45,8 @@ runtime:
   adapter_level: 2
   workload:
     env:
+      - name: CHAIMIR_CHAIN_RPC_URL
+        value: http://127.0.0.1:8080
       - name: CHAIMIR_EDU_CHAIN_PORT
         value: "8080"
       - name: CHAIMIR_EDU_CHAIN_ID
@@ -90,17 +91,21 @@ resources:
   memory_limit: 512Mi
   ephemeral_storage_limit: 1Gi
 build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
   context: images/runtime/edu-chain
   dockerfile: Dockerfile
 selftest:
   commands:
-    - name: syntax
+    - name: deploy-and-read-back
       command:
         - /usr/local/bin/chaimir-edu-chain
         - -selftest
 capability_selftest:
   deploy_payload:
     data: chaimir-capability-selftest
+  tx_payload:
+    data: chaimir-selftest
   query_target: chain
 supply_chain:
   sbom: true

@@ -4,7 +4,7 @@ import { ApiError, VulnProblemStatus, type VulnProblem } from '@chaimir/api-clie
 import { api } from '../../app/api'
 import { useSession } from '../../components/RoleGuard'
 import { errorDiagnostics, userFacingErrorMessage } from '../../utils/userFacingError'
-import { vulnProblemFields, vulnProblemRequest, type VulnProblemFields } from './vulnProblemDraft'
+import { acknowledgeDeclaration, validDraftMaterials, vulnProblemFields, vulnProblemRequest, type VulnProblemFields } from './vulnProblemDraft'
 import { reconcileRuntimeNames } from '../sandbox/composition'
 
 interface Recovery {
@@ -28,7 +28,7 @@ function isFields(value: unknown): value is VulnProblemFields {
   return strings.every((key) => typeof row[key] === 'string') &&
     list('initSteps', ['runtimeInstance', 'op', 'payload', 'target']) && list('positiveSteps', ['runtimeInstance', 'op', 'payload', 'target']) &&
     list('assertions', ['runtimeInstance', 'label', 'target', 'field', 'op', 'value', 'expectedLabel', 'hint']) &&
-    !!declaration && Array.isArray(declaration.runtimes) && typeof declaration.workspaceRuntimeInstance === 'string' &&
+    !!declaration && validDraftMaterials(declaration.initAssets) && Array.isArray(declaration.runtimes) &&
     Array.isArray(declaration.toolCodes) && declaration.toolCodes.every((code) => typeof code === 'string') &&
     Array.isArray(declaration.infraCodes) && declaration.infraCodes.every((code) => typeof code === 'string') && Array.isArray(declaration.links) &&
     declaration.links.every((link: unknown) => !!link && typeof link === 'object' &&
@@ -97,12 +97,9 @@ export function useVulnProblemDraft(problem: VulnProblem) {
         try {
           const result = await api.contest.updateVulnProblem(problem.id, { ...request, expected_updated_at: current.current.problem.updated_at })
           const pending = current.current.fields
+          const declaration = acknowledgeDeclaration(snapshot.declaration, pending.declaration, result.draft_body.composition)
           current.current.dirty = inputKey(snapshot) !== inputKey(pending)
-          // 后续保存以这次写回的别名为基准，未提交的新别名仍保留在输入中。
-          const savedNames = new Map(snapshot.declaration.runtimes.map((runtime) => [runtime.clientId, runtime.instanceCode]))
-          current.current.fields = { ...pending, declaration: { ...pending.declaration, runtimes: pending.declaration.runtimes.map((runtime) => ({
-            ...runtime, originalInstanceCode: savedNames.get(runtime.clientId) ?? runtime.originalInstanceCode,
-          })) } }
+          current.current.fields = { ...pending, declaration }
           current.current.problem = result
           if (mounted.current) {
             cache(current.current.dirty ? { updatedAt: result.updated_at, fields: current.current.fields } : null)
@@ -166,5 +163,9 @@ export function useVulnProblemDraft(problem: VulnProblem) {
     } catch (cause) { setError(userFacingErrorMessage(cause, '暂时无法读取最新草稿，请稍后重试。')) }
   }, [cache, problem.id])
 
-  return { fields, update, save, dirty, status, error, cacheError, resolveConflict }
+  function setDeclaration(action: React.SetStateAction<VulnProblemFields['declaration']>) {
+    update({ declaration: typeof action === 'function' ? action(current.current.fields.declaration) : action })
+  }
+
+  return { fields, update, setDeclaration, save, dirty, status, error, cacheError, resolveConflict }
 }

@@ -1,6 +1,7 @@
 FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS builder
+ARG TARGETARCH
 ARG GO_MODULE_PROXY=
-ENV GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64
+ENV GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}"
 WORKDIR /src
 RUN curl --fail --location --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 \
       -o /tmp/snapshotter.tar.gz https://codeload.github.com/kubernetes-csi/external-snapshotter/tar.gz/5aab051d1af135e2c852f6fb7fc27fa709d877bf \

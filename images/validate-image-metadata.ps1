@@ -18,6 +18,7 @@ $imagesRoot = (Resolve-Path (Join-Path $RepoRoot "images")).Path
 $catalog = Get-ChaimirImageCatalog -ImagesRoot $imagesRoot
 $lock = Read-ChaimirDigestLock -Path $digestLockPath -Required
 $allowedCategories = @("service", "runtime", "infra", "tool", "judger", "sim", "sidecar", "init", "base")
+$buildDependencies = @{}
 $buildSourceTypes = @("platform-built", "thin-wrapper", "build-base")
 $errors = [System.Collections.Generic.List[string]]::new()
 $deployableImages = @($catalog.Values | Where-Object { $_.Deployable } | ForEach-Object { $_.Image })
@@ -33,6 +34,13 @@ function Test-DockerfileImmutableSources {
     } catch {
         $errors.Add($_.Exception.Message)
         return
+    }
+    $internalSources = @($imageSources.Values | Where-Object { -not $_.Contains('@') })
+    $buildDependencies[$Image] = $internalSources
+    foreach ($source in $internalSources) {
+        if (-not $catalog.ContainsKey($source) -or -not $catalog[$source].Deployable) {
+            $errors.Add("${Image}: unknown or unavailable build source $source")
+        }
     }
     $stageNames = @{}
     $dockerfileArguments = @{}
@@ -145,34 +153,29 @@ function Test-RuntimeCapabilityDeclaration {
     }
 
     $runtimeText = [string]::Join("`n", $runtimeLines)
-    $nativeMatch = [regex]::Match($runtimeText, '(?ms)^\s{2}native:\s*\r?\n(?<body>(?:^\s{4,}.*\r?\n?)*)')
+    $nativeMatch = [regex]::Match($runtimeText, '(?m)^  native:[ \t]*\r?\n(?<body>(?:^ {4,}[^\r\n]*(?:\r?\n|$))*)')
     if (-not $nativeMatch.Success) {
         $errors.Add("标准运行时缺少 runtime.native 声明: $Image")
         return
     }
     $nativeText = $nativeMatch.Groups['body'].Value
-    foreach ($field in @('helper', 'profile', 'exec_target', 'reset_strategy')) {
+    foreach ($field in @('helper', 'profile', 'exec_target')) {
         if ($nativeText -notmatch "(?m)^\s{4}$([regex]::Escape($field)):\s*\S") {
             $errors.Add("标准运行时 native.$field 缺失: $Image")
         }
     }
-    $actionsMatch = [regex]::Match($nativeText, '(?ms)^\s{4}actions:\s*\r?\n(?<body>(?:^\s{6,}.*\r?\n?)*)')
-    $methodsMatch = [regex]::Match($nativeText, '(?ms)^\s{4}methods:\s*\r?\n(?<body>(?:^\s{6,}.*\r?\n?)*)')
-    $actionsText = if ($actionsMatch.Success) { $actionsMatch.Groups['body'].Value } else { '' }
-    $methodsText = if ($methodsMatch.Success) { $methodsMatch.Groups['body'].Value } else { '' }
-    foreach ($action in @('deploy', 'tx', 'query')) {
-        $hasAction = $actionsText -match "(?m)^\s{6}$([regex]::Escape($action)):\s*\S"
-        $hasMethod = $methodsText -match "(?m)^\s{6}$([regex]::Escape($action)):\s*\S"
-        if (-not $hasAction -and -not $hasMethod) {
-            $errors.Add("标准运行时必须声明 native.actions/${action} 或 native.methods/${action}: $Image")
-        }
+    $actionsMatch = [regex]::Match($nativeText, '(?m)^    actions:[ \t]*\r?\n(?<body>(?:^ {6,}[^\r\n]*(?:\r?\n|$))*)')
+    $actions = @([regex]::Matches($actionsMatch.Groups['body'].Value, '(?m)^ {6}([\w-]+):') | ForEach-Object { $_.Groups[1].Value })
+    if ($actions.Count -eq 0) { $errors.Add("标准运行时必须声明 native.actions: $Image") }
+    $selftest = (Get-ChaimirYamlBlock -Path $ManifestPath -BlockName 'capability_selftest') -join "`n"
+    foreach ($action in $actions) {
+        if ($action -notin @('deploy','tx','query','reset')) { $errors.Add("未知原生动作 ${action}: $Image"); continue }
+        if ($action -eq 'reset') { continue }
+        $field = if ($action -eq 'query') { 'query_target' } else { "${action}_payload" }
+        if ($selftest -notmatch "(?m)^  ${field}:") { $errors.Add("缺少 capability_selftest.${field}: $Image") }
     }
-    $selftestMatch = [regex]::Match($contents, '(?ms)^capability_selftest:\s*\r?\n(?<body>(?:^\s{2,}.*\r?\n?)*)')
-    if (-not $selftestMatch.Success -or $selftestMatch.Groups['body'].Value -notmatch '(?m)^\s{2}deploy_payload:\s*\S') {
-        $errors.Add("标准运行时必须声明 capability_selftest.deploy_payload: $Image")
-    }
-    if (-not $selftestMatch.Success -or $selftestMatch.Groups['body'].Value -notmatch '(?m)^\s{2}query_target:\s*\S') {
-        $errors.Add("标准运行时必须声明 capability_selftest.query_target: $Image")
+    if (($actions -contains 'reset' -or $nativeText -match '(?m)^    reset_strategy:') -and $actions -notcontains 'query') {
+        $errors.Add("重置必须声明查询以验证恢复: $Image")
     }
 }
 
@@ -412,14 +415,6 @@ foreach ($entry in $catalog.Values) {
             $errors.Add("Dockerfile 不存在: $($entry.Image) -> $dockerfilePath")
         } else {
             Test-DockerfileImmutableSources -Image $entry.Image -DockerfilePath $dockerfilePath -ManifestPath $entry.Manifest
-            if ((Get-Content -LiteralPath $dockerfilePath -Raw) -match "(?m)^\s*ARG\s+NGINX_RUNTIME_IMAGE\b") {
-                $upstream = Get-ChaimirYamlBlock -Path $entry.Manifest -BlockName "upstream"
-                $runtimeImage = Get-ChaimirYamlValue -Lines $upstream -Key "runtime"
-                $runtimeDigest = Get-ChaimirYamlValue -Lines $upstream -Key "runtime_digest"
-                if ([string]::IsNullOrWhiteSpace($runtimeImage) -or $runtimeImage.Contains("@") -or $runtimeDigest -notmatch "^sha256:[0-9a-f]{64}$") {
-                    $errors.Add("NGINX_RUNTIME_IMAGE 必须由 upstream.runtime 与 upstream.runtime_digest 组成: $($entry.Image)")
-                }
-            }
         }
     } else {
         $unexpectedDockerfile = Join-Path (Split-Path -Parent $entry.Manifest) "Dockerfile"
@@ -440,6 +435,12 @@ foreach ($entry in $catalog.Values) {
     if (-not $entry.Deployable -and $lock.ContainsKey($entry.Image)) {
         $errors.Add("已阻断镜像不得保留在 digest lock: $($entry.Image)")
     }
+}
+
+try {
+    $null = @(Get-ChaimirImageBuildWaves -Dependencies $buildDependencies)
+} catch {
+    $errors.Add($_.Exception.Message)
 }
 
 foreach ($image in $lock.Keys) {

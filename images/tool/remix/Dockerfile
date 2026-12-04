@@ -2,9 +2,10 @@
 ARG GO_BUILDER_IMAGE=invalid.invalid/base/go-builder:required
 
 FROM ${GO_BUILDER_IMAGE} AS server-build
+ARG TARGETARCH
 WORKDIR /src/remix-server
 COPY server.go .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/remix-static-server ./server.go
+RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/remix-static-server ./server.go
 
 FROM remixproject/remix-ide:remix_live@sha256:0dc2f0c50a7e34d8d57bd49c38a6f557be8823f2869bd7891da75be6bf9dbbe0 AS remix-upstream
 

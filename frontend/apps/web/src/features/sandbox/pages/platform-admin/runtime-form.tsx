@@ -143,6 +143,12 @@ const emptyWorkspaceOps = (): Record<WorkspaceOpKey, string[]> =>
     WorkspaceOpKey,
     string[]
   >
+const capabilityKeys = ['deploy', 'tx', 'query', 'reset'] as const
+
+function hasCapabilityInput(item: CapabilityState) {
+  return item.execTarget !== '' || item.timeout !== '' || item.command.some((arg) => arg !== '')
+}
+
 const emptyCapabilities = (): FormSpec['capabilities'] => ({
   deploy: { execTarget: '', command: [''], timeout: '' },
   tx: { execTarget: '', command: [''], timeout: '' },
@@ -161,7 +167,7 @@ function readFormSpec(runtime?: SandboxRuntime): FormSpec {
   const workspaceOps = emptyWorkspaceOps()
   for (const key of WORKSPACE_OP_KEYS) workspaceOps[key] = stringArray(ops[key])
   const capabilities = emptyCapabilities()
-  for (const key of ['deploy', 'tx', 'query', 'reset'] as const) {
+  for (const key of capabilityKeys) {
     const item = recordOrEmpty(capability[key])
     capabilities[key] = {
       execTarget: stringValue(item.exec_target),
@@ -271,7 +277,7 @@ function buildAdapterSpec(form: FormSpec): SandboxAdapterSpec {
     },
     capability_commands: {
       ...Object.fromEntries(
-        (['deploy', 'tx', 'query', 'reset'] as const).map((key) => [
+        capabilityKeys.filter((key) => (key !== 'reset' || form.resetStrategy !== 'recreate_runtime') && hasCapabilityInput(form.capabilities[key])).map((key) => [
           key,
           {
             exec_target: form.capabilities[key].execTarget.trim(),
@@ -284,11 +290,7 @@ function buildAdapterSpec(form: FormSpec): SandboxAdapterSpec {
         ])
       ),
       reset_strategy: form.resetStrategy,
-      ...(form.resetStrategy === 'recreate_runtime'
-        ? {
-            reset: { exec_target: '', command: [], timeout_seconds: 0 },
-          }
-        : {}),
+
     },
   } as SandboxAdapterSpec
 }
@@ -409,20 +411,16 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
           ? '请输入已注册的链能力插件名称。'
           : null,
       capabilities:
-        Number(adapterLevel) < RuntimeAdapterLevel.STANDARD ||
-        !needsCapabilityCommands ||
-        (['deploy', 'tx', 'query', 'reset'] as const).every((key) => {
-          if (key === 'reset' && form.resetStrategy === 'recreate_runtime') return true
-          const capability = form.capabilities[key]
-          return (
-            validCommand(capability.command) &&
-            EXEC_TARGET_PATTERN.test(capability.execTarget.trim()) &&
-            Number.isInteger(Number(capability.timeout)) &&
-            Number(capability.timeout) >= 0
-          )
-        })
+        ((!needsCapabilityCommands || capabilityKeys.some((key) => key !== 'reset' && hasCapabilityInput(form.capabilities[key]))) &&
+          (!(form.resetStrategy === 'recreate_runtime' || hasCapabilityInput(form.capabilities.reset)) || validCommand(form.capabilities.query.command)) &&
+          capabilityKeys.every((key) => {
+            if (key === 'reset' && form.resetStrategy === 'recreate_runtime') return true
+            const item = form.capabilities[key]
+            return !hasCapabilityInput(item) || (validCommand(item.command) &&
+              EXEC_TARGET_PATTERN.test(item.execTarget.trim()) && Number.isInteger(Number(item.timeout)) && Number(item.timeout) >= 0)
+          }))
           ? null
-          : '请补齐链能力执行目标、命令和有效超时,并选择重置方式。',
+          : '请补齐已声明动作的命令、目标和超时。标准运行时至少需要一个动作，启用重置时还需要查询。',
     }
     return next
   })
@@ -697,7 +695,7 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
                   id={`${fieldId}-reset-strategy`}
                   value={form.resetStrategy || 'command'}
                   options={[
-                    { value: 'command', label: '执行原生重置命令' },
+                    { value: 'command', label: '可选原生重置命令' },
                     { value: 'recreate_runtime', label: '重建运行环境' },
                   ]}
                   onValueChange={(value) =>

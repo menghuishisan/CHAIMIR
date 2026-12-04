@@ -318,6 +318,9 @@ func (a *historyAPI) GetBlockByHash(hash common.Hash, full bool) (map[string]any
 	return a.GetBlockByNumber(rpc.BlockNumber(n), full)
 }
 func (a *historyAPI) blockNumber(number rpc.BlockNumber) (uint64, error) {
+	if number == rpc.EarliestBlockNumber {
+		return 0, nil
+	}
 	if number == rpc.LatestBlockNumber || number == rpc.SafeBlockNumber || number == rpc.FinalizedBlockNumber {
 		return a.head.NumberU64(), nil
 	}

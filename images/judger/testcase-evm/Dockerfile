@@ -4,6 +4,8 @@ ARG JUDGE_MIN_IMAGE=invalid.invalid/base/judge-min:required
 FROM ${EVM_HARDHAT_IMAGE} AS solidity-source
 FROM ${JUDGE_MIN_IMAGE} AS judge-base
 FROM ${EVM_HARDHAT_IMAGE} AS base
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "judger/testcase-evm requires linux/amd64" >&2; exit 1; }
 
 USER root
 COPY run_evm_tests.sh /usr/local/bin/run-evm-tests

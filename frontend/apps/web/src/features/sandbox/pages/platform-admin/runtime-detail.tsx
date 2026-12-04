@@ -65,7 +65,7 @@ import {
   runtimeContainerName,
   runtimeContainerPortCount,
   runtimeDisabledReason,
-  runtimeHasDeployCommand,
+  runtimeNativeActions,
   runtimeSidecarCount,
   runtimeWorkspaceDir,
 } from '../../runtimeSpec'
@@ -305,7 +305,7 @@ interface ImagesSectionProps {
 function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSectionProps) {
   const [busyKey, setBusyKey] = useState<string>()
   const [compositionDigest, setCompositionDigest] = useState('')
-  const [prepullStates, setPrepullStates] = useState<Record<string, SandboxPrepullStatus>>({})
+  const [prepullStatus, setPrepullStatus] = useState<SandboxPrepullStatus>()
   const [disableTarget, setDisableTarget] = useState<SandboxRuntimeImage>()
   const [actionError, setActionError] = useState<string>()
   const actionInFlightRef = useRef(false)
@@ -319,10 +319,10 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
     }
   }, [])
 
-  const prepull = async (image: SandboxRuntimeImage) => {
+  const prepull = async () => {
     if (actionInFlightRef.current) return
     actionInFlightRef.current = true
-    setBusyKey(`prepull/${image.id}`)
+    setBusyKey('prepull')
     setActionError(undefined)
     try {
       const digest = compositionDigest.trim()
@@ -332,12 +332,10 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
       }
       let triggeredStatus: SandboxPrepullStatus | undefined
       let started = false
-      const triggerPromise = api.sandbox
-        .prepullRuntimeImage(runtimeId, image.id, digest)
-        .then((status) => {
-          triggeredStatus = status
-          return status
-        })
+      const triggerPromise = api.sandbox.prepullComposition(digest).then((status) => {
+        triggeredStatus = status
+        return status
+      })
       let triggerError: unknown
       let queryError: unknown
       const quickStatus = await Promise.race<SandboxPrepullStatus | undefined>([
@@ -350,16 +348,14 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
       })
       if (!mountedRef.current) return
       if (quickStatus) {
-        setPrepullStates((current) => ({ ...current, [image.id]: quickStatus }))
+        setPrepullStatus(quickStatus)
       }
 
       const deadline = Date.now() + PREPULL_POLL_TIMEOUT_MS
       let lastStatus: SandboxPrepullStatus | undefined = quickStatus
       while (mountedRef.current && Date.now() < deadline) {
         try {
-          const queriedStatus =
-            triggeredStatus ??
-            (await api.sandbox.getRuntimeImagePrepull(runtimeId, image.id, digest))
+          const queriedStatus = triggeredStatus ?? (await api.sandbox.getCompositionPrepull(digest))
           if (!mountedRef.current) return
           lastStatus = triggeredStatus ?? queriedStatus
           queryError = undefined
@@ -379,7 +375,7 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
           await wait(PREPULL_POLL_INTERVAL_MS)
           continue
         }
-        setPrepullStates((current) => ({ ...current, [image.id]: lastStatus! }))
+        setPrepullStatus(lastStatus)
 
         if (lastStatus.prepull_status === ImagePrepullStatus.SUCCEEDED) {
           toast.success(`预拉取完成,${lastStatus.ready_nodes} 个节点已就绪`)
@@ -410,10 +406,10 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
     }
   }
 
-  const refreshPrepull = async (image: SandboxRuntimeImage) => {
+  const refreshPrepull = async () => {
     if (actionInFlightRef.current) return
     actionInFlightRef.current = true
-    setBusyKey(`query/${image.id}`)
+    setBusyKey('query')
     setActionError(undefined)
     try {
       const digest = compositionDigest.trim()
@@ -421,9 +417,9 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
         setActionError('请先填写冻结组合摘要,再查询预拉取进度。')
         return
       }
-      const status = await api.sandbox.getRuntimeImagePrepull(runtimeId, image.id, digest)
+      const status = await api.sandbox.getCompositionPrepull(digest)
       if (!mountedRef.current) return
-      setPrepullStates((current) => ({ ...current, [image.id]: status }))
+      setPrepullStatus(status)
       if (status.prepull_status === ImagePrepullStatus.SUCCEEDED) {
         toast.success(`预拉取完成,${status.ready_nodes} 个节点已就绪`)
       } else if (status.prepull_status === ImagePrepullStatus.FAILED) {
@@ -472,11 +468,6 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
       },
     },
     {
-      key: 'prepull',
-      header: '组合预拉取',
-      render: (image) => <PrepullCell status={prepullStates[image.id]} />,
-    },
-    {
       key: 'status',
       header: '状态',
       render: (image) => (
@@ -492,33 +483,8 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
       header: <span className="sr-only">操作</span>,
       align: 'right',
       render: (image) => {
-        const prepullStatus = prepullStates[image.id]?.prepull_status
         return (
           <span className="flex items-center justify-end gap-1">
-            {image.status === RuntimeImageStatus.AVAILABLE &&
-            prepullStatus !== ImagePrepullStatus.SUCCEEDED &&
-            prepullStatus !== ImagePrepullStatus.RUNNING ? (
-              <Button
-                variant="ghost"
-                size="sm"
-                leftIcon={CloudDownload}
-                loading={busyKey === `prepull/${image.id}`}
-                disabled={busyKey !== undefined}
-                onClick={() => void prepull(image)}
-              >
-                预拉取
-              </Button>
-            ) : null}
-            <Button
-              variant="ghost"
-              size="sm"
-              leftIcon={RefreshCw}
-              loading={busyKey === `query/${image.id}`}
-              disabled={busyKey !== undefined}
-              onClick={() => void refreshPrepull(image)}
-            >
-              查看进度
-            </Button>
             {image.status === RuntimeImageStatus.AVAILABLE ? (
               <Button
                 variant="ghost"
@@ -563,13 +529,36 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
               const digest = event.target.value
               if (digest.trim() !== compositionDigest.trim()) {
                 // 进度只属于当前摘要,不能让上一次组合的成功或进行中状态冒用到新输入。
-                setPrepullStates({})
+                setPrepullStatus(undefined)
                 setActionError(undefined)
               }
               setCompositionDigest(digest)
             }}
           />
         </FormField>
+        <div className="flex flex-wrap items-center gap-3">
+          <Button
+            variant="outline"
+            size="sm"
+            leftIcon={CloudDownload}
+            loading={busyKey === 'prepull'}
+            disabled={busyKey !== undefined}
+            onClick={() => void prepull()}
+          >
+            准备组合
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            leftIcon={RefreshCw}
+            loading={busyKey === 'query'}
+            disabled={busyKey !== undefined}
+            onClick={() => void refreshPrepull()}
+          >
+            查看组合进度
+          </Button>
+          <PrepullCell status={prepullStatus} />
+        </div>
         {actionError ? <Callout tone="danger">{actionError}</Callout> : null}
         <ResourceState
           resource={images}
@@ -762,8 +751,9 @@ function ConfigCard({ runtime, onEdit }: { runtime: SandboxRuntime; onEdit: () =
 
 function capabilitySourceLabel(runtime: SandboxRuntime): string {
   if (runtime.adapter_level === RuntimeAdapterLevel.PLUGIN) return '运行时插件'
+  const actions = runtimeNativeActions(runtime.adapter_spec)
+  if (actions.length) return actions.join('、')
   if (runtime.capability_impl.trim() !== '') return '平台内置实现'
-  if (runtimeHasDeployCommand(runtime.adapter_spec)) return '声明的链能力命令'
   return '只托管环境,链操作由学生自己完成'
 }
 

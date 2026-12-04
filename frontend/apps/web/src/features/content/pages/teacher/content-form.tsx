@@ -34,6 +34,7 @@ import { api } from '../../../../app/api'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { ResourceError } from '../../../../components/ResourceState'
 import { useAsyncResource } from '../../../../hooks'
+import { PublicMaterialsField } from '../../../sandbox/components/PublicMaterialsField'
 import { CompositionDeclarationFields } from '../../../sandbox/components/CompositionDeclarationFields'
 import {
   compositionDeclarationError,
@@ -709,6 +710,8 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
                           onChange={setDeclaration}
                           toolsHelper="学生答这道题时能打开哪些工具"
                         />
+                        <PublicMaterialsField id={`${fieldId}-public-material`} declaration={declaration} setDeclaration={setDeclaration}
+                          busy={submitting !== undefined} onBusyChange={(busy) => setSubmitting(busy ? 'upload' : undefined)} />
                       </>
                     ) : (
                       <p className="text-sm text-ink-sub">

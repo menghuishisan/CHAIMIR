@@ -35,6 +35,7 @@ type Store interface {
 
 // TxStore 定义单个事务内可调用的 sandbox 数据访问能力。
 type TxStore interface {
+	LockCompositionCatalog(context.Context, contracts.SandboxCompositionSnapshot) error
 	ReadAlertMetrics(context.Context, contracts.AlertMetricQuery) (map[string]float64, error)
 	GetRuntimeByCode(ctx context.Context, code string) (Runtime, error)
 	GetRuntimeByID(ctx context.Context, id int64) (Runtime, error)
@@ -53,12 +54,13 @@ type TxStore interface {
 	CreateRuntimeImage(ctx context.Context, id, runtimeID int64, req RuntimeImageRequest) (RuntimeImage, error)
 	GetCompositionSnapshot(ctx context.Context, compositionDigest string) ([]byte, error)
 	UpsertCompositionSnapshot(ctx context.Context, compositionDigest string, snapshot []byte) error
-	GetCompositionPrepullForUpdate(ctx context.Context, runtimeImageID int64, compositionDigest string) (CompositionPrepull, error)
-	GetCompositionPrepullForShare(ctx context.Context, runtimeImageID int64, compositionDigest string) (CompositionPrepull, error)
-	StartCompositionPrepull(ctx context.Context, id, runtimeImageID int64, compositionDigest, attemptID string, imageClosure, detail []byte) (CompositionPrepull, error)
-	UpdateCompositionPrepull(ctx context.Context, runtimeImageID int64, compositionDigest, attemptID string, status int16, daemonsetName string, desiredNodes, readyNodes int32, detail []byte) (CompositionPrepull, error)
+	GetCompositionPrepullForUpdate(ctx context.Context, targetKey, compositionDigest string) (CompositionPrepull, error)
+	CompositionPrepullReady(ctx context.Context, compositionDigest, targetKey string) (bool, error)
+	StartCompositionPrepull(ctx context.Context, id int64, targetKey, compositionDigest, attemptID string, imageClosure, detail []byte, staleBefore time.Time) (CompositionPrepull, error)
+	UpdateCompositionPrepull(ctx context.Context, targetKey, compositionDigest, attemptID string, status int16, daemonsetName string, desiredNodes, readyNodes int32, detail []byte) (CompositionPrepull, error)
 	InvalidateCompositionPrepullByRuntime(ctx context.Context, runtimeID int64, detail []byte) error
-	DeleteCompositionPrepullByRuntimeImage(ctx context.Context, runtimeImageID int64) error
+	InvalidateCompositionPrepullByComponent(ctx context.Context, componentCode string, detail []byte) error
+	InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, imageID int64) ([]CompositionPrepull, error)
 	DisableRuntimeImage(ctx context.Context, runtimeID, imageID int64) (RuntimeImage, error)
 	GetToolByCode(ctx context.Context, code string) (Tool, error)
 	ListTools(ctx context.Context) ([]Tool, error)
@@ -77,7 +79,7 @@ type TxStore interface {
 	GetSandboxForUpdate(ctx context.Context, tenantID, sandboxID int64) (Sandbox, error)
 	LockSandboxChain(ctx context.Context, tenantID, sandboxID int64) error
 	ListSandboxesBySourceRef(ctx context.Context, tenantID int64, sourceRef string) ([]Sandbox, error)
-	GetSavedSandboxBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (Sandbox, error)
+	GetSavedWorkspaceKey(ctx context.Context, tenantID int64, sourceRef, componentID string) (string, error)
 	ListSandboxesByScopeRef(ctx context.Context, tenantID int64, scopeRef string) ([]Sandbox, error)
 	ListRecycleCandidates(ctx context.Context, readyDeadline time.Time, limit int32) ([]Sandbox, error)
 	ListPendingSandboxStarts(ctx context.Context, deadline time.Time, limit int32) ([]Sandbox, error)
@@ -347,7 +349,7 @@ func (s *txStore) GetRuntimeImageByID(ctx context.Context, runtimeID, imageID in
 	return runtimeImageFromRow(row), nil
 }
 
-// GetRuntimeImageByIDForUpdate 锁定预拉取证明行,让闭包变更与预拉取开始形成确定顺序。
+// GetRuntimeImageByIDForUpdate 锁定镜像准入记录，与引用它的组合证明撤销保持一致。
 func (s *txStore) GetRuntimeImageByIDForUpdate(ctx context.Context, runtimeID, imageID int64) (RuntimeImage, error) {
 	row, err := s.q.GetRuntimeImageByIDForUpdate(ctx, sqlcgen.GetRuntimeImageByIDForUpdateParams{ID: imageID, RuntimeID: runtimeID})
 	if err != nil {
@@ -420,27 +422,23 @@ func (s *txStore) UpsertCompositionSnapshot(ctx context.Context, compositionDige
 }
 
 // GetCompositionPrepullForUpdate 锁定某个组合摘要的预拉取证明。
-func (s *txStore) GetCompositionPrepullForUpdate(ctx context.Context, runtimeImageID int64, compositionDigest string) (CompositionPrepull, error) {
-	row, err := s.q.GetCompositionPrepullForUpdate(ctx, sqlcgen.GetCompositionPrepullForUpdateParams{RuntimeImageID: runtimeImageID, CompositionDigest: compositionDigest})
+func (s *txStore) GetCompositionPrepullForUpdate(ctx context.Context, targetKey, compositionDigest string) (CompositionPrepull, error) {
+	row, err := s.q.GetCompositionPrepullForUpdate(ctx, sqlcgen.GetCompositionPrepullForUpdateParams{TargetKey: targetKey, CompositionDigest: compositionDigest})
 	if err != nil {
 		return CompositionPrepull{}, err
 	}
 	return compositionPrepullFromRow(row), nil
 }
 
-func (s *txStore) GetCompositionPrepullForShare(ctx context.Context, runtimeImageID int64, compositionDigest string) (CompositionPrepull, error) {
-	row, err := s.q.GetCompositionPrepullForShare(ctx, sqlcgen.GetCompositionPrepullForShareParams{RuntimeImageID: runtimeImageID, CompositionDigest: compositionDigest})
-	if err != nil {
-		return CompositionPrepull{}, err
-	}
-	return compositionPrepullFromRow(row), nil
+func (s *txStore) CompositionPrepullReady(ctx context.Context, compositionDigest, targetKey string) (bool, error) {
+	return s.q.CompositionPrepullReady(ctx, sqlcgen.CompositionPrepullReadyParams{CompositionDigest: compositionDigest, TargetKey: targetKey})
 }
 
 // StartCompositionPrepull 把已核对的组合闭包标记为进行中。
-func (s *txStore) StartCompositionPrepull(ctx context.Context, id, runtimeImageID int64, compositionDigest, attemptID string, imageClosure, detail []byte) (CompositionPrepull, error) {
+func (s *txStore) StartCompositionPrepull(ctx context.Context, id int64, targetKey, compositionDigest, attemptID string, imageClosure, detail []byte, staleBefore time.Time) (CompositionPrepull, error) {
 	row, err := s.q.StartCompositionPrepull(ctx, sqlcgen.StartCompositionPrepullParams{
-		ID: id, RuntimeImageID: runtimeImageID, CompositionDigest: compositionDigest,
-		AttemptID: attemptID, ImageClosure: imageClosure, Detail: detail,
+		ID: id, TargetKey: targetKey, CompositionDigest: compositionDigest,
+		AttemptID: attemptID, ImageClosure: imageClosure, Detail: detail, StaleBefore: timex.RequiredTimestamptz(staleBefore),
 	})
 	if err != nil {
 		return CompositionPrepull{}, err
@@ -449,9 +447,9 @@ func (s *txStore) StartCompositionPrepull(ctx context.Context, id, runtimeImageI
 }
 
 // UpdateCompositionPrepull 仅允许当前进行中的同次尝试写回进度或终态。
-func (s *txStore) UpdateCompositionPrepull(ctx context.Context, runtimeImageID int64, compositionDigest, attemptID string, status int16, daemonsetName string, desiredNodes, readyNodes int32, detail []byte) (CompositionPrepull, error) {
+func (s *txStore) UpdateCompositionPrepull(ctx context.Context, targetKey, compositionDigest, attemptID string, status int16, daemonsetName string, desiredNodes, readyNodes int32, detail []byte) (CompositionPrepull, error) {
 	row, err := s.q.UpdateCompositionPrepull(ctx, sqlcgen.UpdateCompositionPrepullParams{
-		RuntimeImageID: runtimeImageID, CompositionDigest: compositionDigest, AttemptID: attemptID,
+		TargetKey: targetKey, CompositionDigest: compositionDigest, AttemptID: attemptID,
 		Status: status, DaemonsetName: daemonsetName, DesiredNodes: desiredNodes, ReadyNodes: readyNodes, Detail: detail,
 	})
 	if err != nil {
@@ -465,9 +463,21 @@ func (s *txStore) InvalidateCompositionPrepullByRuntime(ctx context.Context, run
 	return s.q.InvalidateCompositionPrepullByRuntime(ctx, sqlcgen.InvalidateCompositionPrepullByRuntimeParams{RuntimeID: runtimeID, Detail: detail})
 }
 
-// DeleteCompositionPrepullByRuntimeImage 删除停用镜像关联的组合证明和预拉取资源记录。
-func (s *txStore) DeleteCompositionPrepullByRuntimeImage(ctx context.Context, runtimeImageID int64) error {
-	return s.q.DeleteCompositionPrepullByRuntimeImage(ctx, runtimeImageID)
+func (s *txStore) InvalidateCompositionPrepullByComponent(ctx context.Context, componentCode string, detail []byte) error {
+	return s.q.InvalidateCompositionPrepullByComponent(ctx, sqlcgen.InvalidateCompositionPrepullByComponentParams{ComponentCode: componentCode, Detail: detail})
+}
+
+// InvalidateCompositionPrepullByRuntimeImage 撤销所有引用该镜像的组合，保留尝试身份供幂等回收。
+func (s *txStore) InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, imageID int64) ([]CompositionPrepull, error) {
+	rows, err := s.q.InvalidateCompositionPrepullByRuntimeImage(ctx, imageID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]CompositionPrepull, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, compositionPrepullFromRow(row))
+	}
+	return out, nil
 }
 
 // DisableRuntimeImage 停用镜像版本,避免新沙箱继续调度该镜像。
@@ -524,7 +534,7 @@ func (s *txStore) ListCatalogRuntimes(ctx context.Context) ([]CatalogRuntime, er
 			}
 		}
 		if len(out) == 0 || out[len(out)-1].Code != row.RuntimeCode {
-			out = append(out, CatalogRuntime{Code: row.RuntimeCode, Name: row.RuntimeName, Eco: row.Eco, Images: []CatalogRuntimeImage{}, Capabilities: adapter.Capabilities})
+			out = append(out, CatalogRuntime{Runtime: Runtime{Code: row.RuntimeCode, Name: row.RuntimeName, Eco: row.Eco, AdapterLevel: row.AdapterLevel, CapabilityImpl: row.CapabilityImpl.String, PluginRef: row.PluginRef.String, AdapterSpec: adapter}})
 		}
 		current := &out[len(out)-1]
 		current.Images = append(current.Images, CatalogRuntimeImage{Version: row.ImageVersion})
@@ -725,16 +735,12 @@ func (s *txStore) LockSandboxChain(ctx context.Context, tenantID, sandboxID int6
 	return s.q.LockSandboxChain(ctx, sandboxID)
 }
 
-// GetSavedSandboxBySourceRef 查询稳定来源最近保存的归档，不排除已销毁历史记录。
-func (s *txStore) GetSavedSandboxBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (Sandbox, error) {
-	row, err := s.q.GetSavedSandboxBySourceRef(ctx, sqlcgen.GetSavedSandboxBySourceRefParams{TenantID: tenantID, SourceRef: sourceRef})
+func (s *txStore) GetSavedWorkspaceKey(ctx context.Context, tenantID int64, sourceRef, componentID string) (string, error) {
+	key, err := s.q.GetSavedWorkspaceKey(ctx, sqlcgen.GetSavedWorkspaceKeyParams{TenantID: tenantID, SourceRef: sourceRef, ComponentID: componentID})
 	if db.IsNoRows(err) {
-		return Sandbox{}, apperr.ErrSandboxNotFound.WithCause(err)
+		return "", nil
 	}
-	if err != nil {
-		return Sandbox{}, err
-	}
-	return sandboxFromRow(row)
+	return key, err
 }
 
 // ListSandboxesBySourceRef 查询来源下未销毁沙箱。
@@ -1071,4 +1077,26 @@ func stringsJoin(values []string) string {
 		out += value
 	}
 	return out
+}
+
+// LockCompositionCatalog 固定目录锁顺序，保持准入读取与证明写入之间的一致性。
+func (s *txStore) LockCompositionCatalog(ctx context.Context, snapshot contracts.SandboxCompositionSnapshot) error {
+	runtimeIDs := make([]int64, 0, len(snapshot.Runtimes))
+	imageIDs := make([]int64, 0, len(snapshot.Runtimes))
+	toolIDs := make([]int64, 0, len(snapshot.Components))
+	for _, item := range snapshot.Runtimes {
+		runtimeIDs = append(runtimeIDs, item.RuntimeID)
+		imageIDs = append(imageIDs, item.ImageID)
+	}
+	for _, item := range snapshot.Components {
+		toolIDs = append(toolIDs, item.ComponentID)
+	}
+	if _, err := s.q.LockCompositionRuntimes(ctx, runtimeIDs); err != nil {
+		return err
+	}
+	if _, err := s.q.LockCompositionImages(ctx, imageIDs); err != nil {
+		return err
+	}
+	_, err := s.q.LockCompositionTools(ctx, toolIDs)
+	return err
 }

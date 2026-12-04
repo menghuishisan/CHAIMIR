@@ -20,8 +20,6 @@ export interface SandboxInstance {
   sandbox_id: SnowflakeID
   tenant_id: SnowflakeID
   owner_account_id: SnowflakeID
-  runtime_code: string
-  runtime_image_version: string
   runtime_instances: string[]
   source_ref: string
   phase: SandboxPhase
@@ -40,6 +38,7 @@ export interface SandboxCapabilities {
 }
 
 export interface SandboxToolAccess {
+  allowed_argv?: string[][]
   tool_code: string
   kind: SandboxToolKind
   endpoint: string
@@ -221,6 +220,8 @@ export interface SandboxOrchestrationCatalog {
 }
 
 interface SandboxCatalogRuntime {
+  can_reset_for_init: boolean
+  chain_operations: SandboxChainOperation[]
   code: string
   name: string
   eco: string
@@ -252,7 +253,7 @@ export interface SandboxQuota {
 }
 
 export interface SandboxPrepullStatus {
-  image_id: SnowflakeID
+  target_key: string
   composition_digest: string
   prepull_status: ImagePrepullStatus
   desired_nodes: number

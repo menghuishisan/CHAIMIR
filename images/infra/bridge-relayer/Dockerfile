@@ -2,9 +2,10 @@
 ARG GO_BUILDER_IMAGE=invalid.invalid/base/go-builder:required
 
 FROM ${GO_BUILDER_IMAGE} AS config-build
+ARG TARGETARCH
 WORKDIR /src/bridge-relayer
 COPY config.go .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/chaimir-hyperlane-config ./config.go
+RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/chaimir-hyperlane-config ./config.go
 
 FROM ghcr.io/hyperlane-xyz/hyperlane-agent@sha256:ed2a0dcc7ebe7accd2bec88f82ce196bb455f4cf9a4d84d7a9192052b1911551
 

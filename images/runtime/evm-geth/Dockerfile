@@ -17,6 +17,7 @@ RUN set -eux; \
     tar -xzf "${archive}" -C /src/geth --strip-components=1; \
     rm -f "${archive}"
 WORKDIR /src/geth
+COPY account/ /src/geth/cmd/chaimir-geth-account/
 COPY history/ /src/geth/cmd/chaimir-history/
 RUN if [ -n "${GO_MODULE_PROXY}" ]; then go env -w GOPROXY="${GO_MODULE_PROXY}"; fi \
     && for attempt in 1 2 3 4 5; do \
@@ -27,6 +28,8 @@ RUN if [ -n "${GO_MODULE_PROXY}" ]; then go env -w GOPROXY="${GO_MODULE_PROXY}";
           golang.org/x/text@v0.41.0 \
           go.opentelemetry.io/otel/sdk@v1.44.0 \
         && go mod tidy \
+        && go test ./cmd/chaimir-history ./cmd/chaimir-geth-account \
+        && go build -trimpath -ldflags "-s -w" -o /out/chaimir-geth-account ./cmd/chaimir-geth-account \
         && go build -trimpath -ldflags "-s -w" -o /out/geth ./cmd/geth \
         && go build -trimpath -ldflags "-s -w" -o /out/chaimir-evm-history ./cmd/chaimir-history \
         && break; \
@@ -42,9 +45,9 @@ LABEL org.opencontainers.image.description="Chaimir go-ethereum private-chain ru
 USER root
 RUN for attempt in 1 2 3 4 5; do \
       apk add --no-cache \
-         'libcrypto3=3.5.8-r0' \
-         'libssl3=3.5.8-r0' \
-         bash ca-certificates 'curl=8.22.0-r0' jq \
+         'libcrypto3=3.5.10-r0' \
+         'libssl3=3.5.10-r0' \
+         bash ca-certificates 'curl=8.23.0-r0' jq \
       && break; \
       if [ "${attempt}" -eq 5 ]; then exit 1; fi; \
       sleep $((attempt * 3)); \
@@ -53,6 +56,7 @@ RUN for attempt in 1 2 3 4 5; do \
     && chown -R 1000:1000 /workspace /runtime-state
 
 COPY --from=build --chown=1000:1000 /out/geth /usr/local/bin/geth
+COPY --from=build /out/chaimir-geth-account /usr/local/bin/chaimir-geth-account
 COPY --from=build /out/chaimir-evm-history /usr/local/bin/chaimir-evm-history
 COPY entrypoint.sh /usr/local/bin/chaimir-geth-entrypoint
 COPY chaimir-geth-adapter /usr/local/bin/chaimir-geth-adapter

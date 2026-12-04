@@ -10,10 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/workload"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
+	"errors"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -27,13 +28,14 @@ import (
 
 const prepullCompositionDigestAnnotation = "chaimir.io/composition-digest"
 
-// PrepullImage 等待本轮已受理 DaemonSet 的完整镜像闭包就绪；对象或执行版本改变即失败。
-func (o *K8sOrchestrator) PrepullImage(ctx context.Context, image RuntimeImage, compositionDigest string, specs []PrepullImageSpec, progress func(PrepullResult) error) (PrepullResult, error) {
-	if image.ID <= 0 || !validPrepullDigest(compositionDigest) {
+// PrepullComposition 等待本轮已受理 DaemonSet 的完整镜像闭包就绪；对象或执行版本改变即失败。
+func (o *K8sOrchestrator) PrepullComposition(ctx context.Context, attempt CompositionPrepull, target PrepullTarget, specs []PrepullImageSpec, progress func(PrepullResult) error) (PrepullResult, error) {
+	compositionDigest := attempt.CompositionDigest
+	if !validPrepullAttempt(attempt) || attempt.TargetKey != target.Key || len(target.Nodes) == 0 {
 		return PrepullResult{}, fmt.Errorf("预拉取镜像编号或组合摘要无效")
 	}
 	imageURLs := prepullImageURLs(specs)
-	ds := o.prepullDaemonSet(image, compositionDigest, specs)
+	ds := o.prepullDaemonSet(attempt, target, specs)
 	cs := o.client.Clientset()
 	client := cs.AppsV1().DaemonSets(o.cfg.PrepullNamespace)
 	existing, err := client.Get(ctx, ds.Name, metav1.GetOptions{})
@@ -95,6 +97,8 @@ func (o *K8sOrchestrator) PrepullImage(ctx context.Context, image RuntimeImage, 
 			"composition_digest":  compositionDigest,
 			"image_count":         len(imageURLs),
 			"images":              imageURLs,
+			"target_key":          attempt.TargetKey,
+			"nodes":               target.Nodes,
 		})
 		if err != nil {
 			return PrepullResult{DaemonSet: ds.Name}, fmt.Errorf("编码预拉取状态失败: %w", err)
@@ -134,7 +138,14 @@ func (o *K8sOrchestrator) PrepullImage(ctx context.Context, image RuntimeImage, 
 			}
 			previous = result
 		}
-		if prepullDaemonSetReady(current) {
+		if prepullDaemonSetReady(current) && current.Status.DesiredNumberScheduled == int32(len(target.Nodes)) && prepullPodsCoverTarget(ownedPods, target) {
+			latest, err := o.CurrentPrepullTarget(ctx)
+			if err != nil {
+				return result, err
+			}
+			if latest.Key != target.Key {
+				return result, fmt.Errorf("预拉取目标节点集合已改变")
+			}
 			return result, nil
 		}
 		select {
@@ -159,75 +170,126 @@ func prepullDaemonSetReady(ds *appsv1.DaemonSet) bool {
 		ds.Status.NumberMisscheduled == 0
 }
 
-// DeletePrepullDaemonSet 仅回收平台管理且身份未变的该镜像预拉取对象；NotFound 为幂等成功。
-func (o *K8sOrchestrator) DeletePrepullDaemonSet(ctx context.Context, image RuntimeImage) error {
+// DeletePrepullDaemonSet 只删除同一尝试，UID 和 resourceVersion 防止读取后被替换。
+func (o *K8sOrchestrator) DeletePrepullDaemonSet(ctx context.Context, attempt CompositionPrepull) error {
+	if !validPrepullAttempt(attempt) {
+		return fmt.Errorf("预拉取尝试身份无效，拒绝回收")
+	}
 	client := o.client.Clientset().AppsV1().DaemonSets(o.cfg.PrepullNamespace)
-	list, err := client.List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(prepullManagedLabels(image)).String()})
+	desired := &appsv1.DaemonSet{ObjectMeta: prepullObjectMeta(attempt, o.cfg.PrepullNamespace, o.prepullCleanupDeadline(attempt))}
+	current, err := client.Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
 	if err != nil {
-		return fmt.Errorf("查询镜像预拉取 DaemonSet 失败: %w", err)
+		return err
 	}
-	options := make([]metav1.DeleteOptions, len(list.Items))
-	for index := range list.Items {
-		item := &list.Items[index]
-		digest := item.Annotations[prepullCompositionDigestAnnotation]
-		if !validPrepullDigest(digest) {
-			return fmt.Errorf("预拉取 DaemonSet %s 缺少有效完整摘要，拒绝回收", item.Name)
-		}
-		desired := prepullObjectMeta(image, digest, o.cfg.PrepullNamespace)
-		if err := platformk8s.VerifyManagedLabels(item, &desired); err != nil {
-			return err
-		}
-		if item.Name != desired.Name || item.Namespace != desired.Namespace {
-			return fmt.Errorf("预拉取 DaemonSet %s 的名称或命名空间不符，拒绝回收", item.Name)
-		}
-		options[index], err = resourceDeleteOptions(item)
+	deadline, err := time.Parse(time.RFC3339Nano, current.Annotations["chaimir.io/cleanup-after"])
+	if err != nil || !deadline.After(attempt.StartedAt) {
+		return fmt.Errorf("预拉取对象 %s 清理截止时间无效", current.Name)
+	}
+	desired.Annotations["chaimir.io/cleanup-after"] = deadline.UTC().Format(time.RFC3339Nano)
+	if err := verifyPrepullDaemonSet(current, desired); err != nil {
+		return err
+	}
+	options, err := resourceDeleteOptions(current)
+	if err != nil {
+		return err
+	}
+	err = client.Delete(ctx, current.Name, options)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+func validPrepullDigest(value string) bool {
+	return strings.HasPrefix(value, "sha256:") && value == strings.ToLower(value) && pkgcrypto.ValidSHA256Hex(strings.TrimPrefix(value, "sha256:"))
+}
+
+func validPrepullAttempt(attempt CompositionPrepull) bool {
+	return validPrepullDigest(attempt.CompositionDigest) && attempt.TargetKey == strings.ToLower(attempt.TargetKey) && pkgcrypto.ValidSHA256Hex(attempt.TargetKey) && attempt.AttemptID != "" && len(attempt.AttemptID) <= 40 && len(validation.IsDNS1123Label(attempt.AttemptID)) == 0 && !attempt.StartedAt.IsZero()
+}
+
+func prepullManagedLabels() map[string]string {
+	return map[string]string{"app": "chaimir", "module": "sandbox", "chaimir.io/managed-by": "chaimir-backend", "chaimir.io/resource-kind": "composition-prepull"}
+}
+
+func prepullObjectMeta(attempt CompositionPrepull, namespace string, deadline time.Time) metav1.ObjectMeta {
+	labels := prepullManagedLabels()
+	labels["chaimir.io/attempt-id"] = attempt.AttemptID
+	return metav1.ObjectMeta{Name: "chaimir-prepull-" + attempt.AttemptID, Namespace: namespace, Labels: labels, Annotations: map[string]string{
+		prepullCompositionDigestAnnotation: attempt.CompositionDigest, "chaimir.io/prepull-target": attempt.TargetKey, "chaimir.io/prepull-started-at": attempt.StartedAt.UTC().Format(time.RFC3339Nano), "chaimir.io/cleanup-after": deadline.UTC().Format(time.RFC3339Nano),
+	}}
+}
+
+func (o *K8sOrchestrator) prepullCleanupDeadline(attempt CompositionPrepull) time.Time {
+	return attempt.StartedAt.Add(timeDurationSeconds(o.cfg.PrepullTimeoutSeconds) + timeDurationSeconds(o.cfg.ReadyTimeoutSeconds))
+}
+
+func (o *K8sOrchestrator) cleanupExpiredPrepullDaemonSets(ctx context.Context) error {
+	client := o.client.Clientset().AppsV1().DaemonSets(o.cfg.PrepullNamespace)
+	objects, err := client.List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(prepullManagedLabels()).String()})
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, object := range objects.Items {
+		deadline, err := time.Parse(time.RFC3339Nano, object.Annotations["chaimir.io/cleanup-after"])
 		if err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("预拉取对象 %s 缺少有效清理截止时间", object.Name))
+			continue
+		}
+		if time.Now().Before(deadline) {
+			continue
+		}
+		started, err := time.Parse(time.RFC3339Nano, object.Annotations["chaimir.io/prepull-started-at"])
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		attempt := CompositionPrepull{AttemptID: object.Labels["chaimir.io/attempt-id"], CompositionDigest: object.Annotations[prepullCompositionDigestAnnotation], TargetKey: object.Annotations["chaimir.io/prepull-target"], StartedAt: started}
+		if !validPrepullAttempt(attempt) || object.Name != "chaimir-prepull-"+attempt.AttemptID || !deadline.After(started) {
+			failures = append(failures, fmt.Errorf("预拉取对象 %s 身份无效", object.Name))
+			continue
+		}
+		desired := &appsv1.DaemonSet{ObjectMeta: prepullObjectMeta(attempt, o.cfg.PrepullNamespace, deadline)}
+		if err := verifyPrepullDaemonSet(&object, desired); err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		options, err := resourceDeleteOptions(&object)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		if err := client.Delete(ctx, object.Name, options); err != nil && !apierrors.IsNotFound(err) {
+			failures = append(failures, err)
 		}
 	}
-	for index, item := range list.Items {
-		if err := client.Delete(ctx, item.Name, options[index]); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("删除预拉取 DaemonSet 失败: %w", err)
-		}
-	}
-	return nil
-}
-
-func validPrepullDigest(digest string) bool {
-	value, ok := strings.CutPrefix(digest, "sha256:")
-	return ok && len(value) == sha256.Size*2 && value == strings.ToLower(value) && pkgcrypto.ValidSHA256Hex(value)
-}
-
-func prepullManagedLabels(image RuntimeImage) map[string]string {
-	return map[string]string{"app": "chaimir", "module": "sandbox", "chaimir.io/managed-by": "chaimir-backend", "runtime_image_id": ids.Format(image.ID)}
-}
-
-func prepullObjectMeta(image RuntimeImage, digest, namespace string) metav1.ObjectMeta {
-	prefix := strings.TrimPrefix(digest, "sha256:")
-	if len(prefix) > 16 {
-		prefix = prefix[:16]
-	}
-	labels := prepullManagedLabels(image)
-	labels["composition_digest"] = prefix
-	return metav1.ObjectMeta{
-		Name:        "chaimir-prepull-" + ids.Format(image.ID) + "-" + prefix,
-		Namespace:   namespace,
-		Labels:      labels,
-		Annotations: map[string]string{prepullCompositionDigestAnnotation: digest},
-	}
+	return errors.Join(failures...)
 }
 
 func verifyPrepullDaemonSet(current, desired *appsv1.DaemonSet) error {
 	if err := platformk8s.VerifyManagedLabels(current, desired); err != nil {
 		return err
 	}
-	if current.Name != desired.Name || current.Namespace != desired.Namespace || current.Annotations[prepullCompositionDigestAnnotation] != desired.Annotations[prepullCompositionDigestAnnotation] {
+	if current.Name != desired.Name || current.Namespace != desired.Namespace || !prepullAnnotationsMatch(current.Annotations, desired.Annotations) {
 		return fmt.Errorf("预拉取 DaemonSet %s 的身份或完整组合摘要不符", desired.Name)
 	}
 	if current.UID == "" || current.ResourceVersion == "" || current.Generation <= 0 || current.DeletionTimestamp != nil {
 		return fmt.Errorf("预拉取 DaemonSet %s 的身份不完整或正在删除", desired.Name)
 	}
 	return nil
+}
+
+func prepullAnnotationsMatch(current, desired map[string]string) bool {
+	for key, value := range desired {
+		if current[key] != value {
+			return false
+		}
+	}
+	return true
 }
 
 func samePrepullDaemonSetSpec(current, desired appsv1.DaemonSetSpec) bool {
@@ -265,8 +327,8 @@ func normalizePrepullDaemonSetSpec(spec appsv1.DaemonSetSpec) appsv1.DaemonSetSp
 	return spec
 }
 
-func (o *K8sOrchestrator) prepullDaemonSet(image RuntimeImage, compositionDigest string, specs []PrepullImageSpec) *appsv1.DaemonSet {
-	metadata := prepullObjectMeta(image, compositionDigest, o.cfg.PrepullNamespace)
+func (o *K8sOrchestrator) prepullDaemonSet(attempt CompositionPrepull, target PrepullTarget, specs []PrepullImageSpec) *appsv1.DaemonSet {
+	metadata := prepullObjectMeta(attempt, o.cfg.PrepullNamespace, o.prepullCleanupDeadline(attempt))
 	automount := false
 	initContainers := make([]corev1.Container, 0, len(specs))
 	for idx, spec := range specs {
@@ -307,6 +369,7 @@ func (o *K8sOrchestrator) prepullDaemonSet(image RuntimeImage, compositionDigest
 					RestartPolicy:                corev1.RestartPolicyAlways,
 					ImagePullSecrets:             imagePullSecrets(o.cfg.ImagePullSecretNames),
 					NodeSelector:                 copyStringMap(o.cfg.SandboxNodeSelector),
+					Affinity:                     prepullTargetAffinity(target),
 					Tolerations:                  sandboxTolerations(o.cfg.SandboxNodeTolerations),
 					InitContainers:               initContainers,
 					Containers:                   []corev1.Container{hold},

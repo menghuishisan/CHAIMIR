@@ -25,7 +25,6 @@ type SimPackage struct {
 	Version           string             `json:"version"`
 	Name              string             `json:"name"`
 	Category          string             `json:"category"`
-	Compute           int16              `json:"compute"`
 	ScaleLimit        []byte             `json:"scale_limit"`
 	BundleKey         string             `json:"bundle_key"`
 	BundleHash        string             `json:"bundle_hash"`

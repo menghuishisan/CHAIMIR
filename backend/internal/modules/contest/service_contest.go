@@ -364,11 +364,8 @@ func contestStudentFace(face map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("题面组合声明格式不正确")
 		}
 		safeComposition := map[string]any{}
-		if workspace := strings.TrimSpace(jsonx.StringFromAny(composition["workspace_runtime_instance"])); workspace != "" {
-			safeComposition["workspace_runtime_instance"] = workspace
-		}
 		runtimes, ok := composition["runtimes"].([]any)
-		if !ok || len(runtimes) == 0 {
+		if !ok {
 			return nil, fmt.Errorf("题面组合声明缺少运行时")
 		}
 		safeRuntimes := make([]any, 0, len(runtimes))

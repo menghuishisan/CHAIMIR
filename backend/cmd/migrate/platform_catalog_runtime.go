@@ -13,8 +13,8 @@ import (
 // genericRuntimeAdapterSpec 从 runtime manifest 生成统一的可执行适配器。
 // 运行时镜像自己提供链能力 helper;平台只声明平台私有工作区 sidecar,
 // 不把教师可选工具或 base/chain-tools 伪装成链适配器。
-func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL, workspaceImageURL, archiveImageURL string, cfg config.SandboxConfig) (map[string]any, error) {
-	if strings.TrimSpace(runtimeImageURL) == "" || strings.TrimSpace(workspaceImageURL) == "" || strings.TrimSpace(archiveImageURL) == "" {
+func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL, archiveImageURL string, cfg config.SandboxConfig) (map[string]any, error) {
+	if strings.TrimSpace(runtimeImageURL) == "" || strings.TrimSpace(archiveImageURL) == "" {
 		return nil, fmt.Errorf("运行时、工作区和私有归档镜像地址不能为空")
 	}
 	selftest, err := platformManifestSelftestCommand(manifest.Selftest)
@@ -39,9 +39,9 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 	nativeProfile := strings.TrimSpace(manifest.Runtime.Native.Profile)
 	nativeTarget := strings.TrimSpace(manifest.Runtime.Native.ExecTarget)
 	resetStrategy := strings.TrimSpace(manifest.Runtime.Native.ResetStrategy)
-	if nativeHelper != "" || nativeProfile != "" || nativeTarget != "" || resetStrategy != "" {
-		if nativeHelper == "" || nativeProfile == "" || nativeTarget == "" || resetStrategy == "" {
-			return nil, fmt.Errorf("运行时 native helper/profile/exec_target/reset_strategy 必须同时声明")
+	if nativeHelper != "" || nativeProfile != "" || nativeTarget != "" || resetStrategy != "" || len(manifest.Runtime.Native.Actions) != 0 {
+		if nativeHelper == "" || nativeProfile == "" || nativeTarget == "" {
+			return nil, fmt.Errorf("运行时 native helper/profile/exec_target 必须同时声明")
 		}
 		if !workload.ValidNonShellCommand([]string{nativeHelper}) {
 			return nil, fmt.Errorf("运行时 native helper 必须是受控可执行路径")
@@ -50,10 +50,8 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 			return nil, fmt.Errorf("运行时 native exec_target 必须使用 pod/container")
 		}
 	}
-	archiveTarget := "sandbox/private-archive"
 	initAssetTarget := "sandbox/init-assets"
 	env, err := mergeRuntimeWorkloadEnv([]workload.EnvVarSpec{
-		{Name: "CHAIMIR_CHAIN_RPC_URL", Value: fmt.Sprintf("http://127.0.0.1:%d", runtimeRPCPort(manifest.Ports))},
 		{Name: "HOME", Value: "/runtime-state/adapter-home"},
 	}, manifest.Runtime.Workload.Env)
 	if err != nil {
@@ -67,33 +65,6 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 	if err != nil {
 		return nil, err
 	}
-	studentShell := map[string]any{
-		"name": "student-shell", "image_url": workspaceImageURL, "command": []string{"sleep", "2147483647"},
-		"env":                       []map[string]any{{"name": "HOME", "value": "/runtime-state/workspace-home"}},
-		"resources":                 map[string]any{"requests": map[string]string{"cpu": "50m", "memory": "64Mi"}, "limits": map[string]string{"cpu": "250m", "memory": "256Mi"}},
-		"read_only_root_filesystem": true, "labels": map[string]string{"chaimir.io/student-access": "true"}, "mount_workspace": true,
-		"ephemeral_mounts": []map[string]any{{"name": "student-shell-tmp", "mount_path": "/tmp"}, {"name": "student-shell-home", "mount_path": "/runtime-state/workspace-home"}},
-		"mount_domains":    []string{sandbox.VolumeDomainPublicAssets},
-		"prepull_command":  []string{"/usr/local/bin/chaimir-workspace", "selftest"}, "prepull_hold": true,
-	}
-	privateArchive := map[string]any{
-		"name": "private-archive", "image_url": archiveImageURL, "command": []string{"sleep", "2147483647"},
-		"resources":                 map[string]any{"requests": map[string]string{"cpu": "50m", "memory": "64Mi"}, "limits": map[string]string{"cpu": "250m", "memory": "256Mi"}},
-		"read_only_root_filesystem": true, "labels": map[string]string{"chaimir.io/student-access": "false", "chaimir.io/sensitivity": "judge-private"}, "mount_workspace": false, "run_as_user": int64(1000), "run_as_group": int64(1000),
-		"mount_domains": []string{sandbox.VolumeDomainJudgePrivate}, "writable_mount_domains": []string{sandbox.VolumeDomainJudgePrivate},
-		"ephemeral_mounts": []map[string]any{{"name": "private-archive-tmp", "mount_path": "/tmp"}},
-		"prepull_command":  []string{"tar", "--help"}, "prepull_hold": false,
-	}
-	// 初始化脚本与学生 shell 使用相同受控工具镜像,但不共享临时卷或进程入口。
-	initScript := map[string]any{
-		"name": "init-script", "image_url": workspaceImageURL, "command": []string{"sleep", "2147483647"},
-		"env":                       []map[string]any{{"name": "HOME", "value": "/tmp"}},
-		"resources":                 map[string]any{"requests": map[string]string{"cpu": "50m", "memory": "64Mi"}, "limits": map[string]string{"cpu": "250m", "memory": "256Mi"}},
-		"read_only_root_filesystem": true, "labels": map[string]string{"chaimir.io/student-access": "false", "chaimir.io/sensitivity": "init-script"}, "mount_workspace": true,
-		"ephemeral_mounts": []map[string]any{{"name": "init-script-tmp", "mount_path": "/tmp"}},
-		"mount_domains":    []string{sandbox.VolumeDomainPublicAssets},
-		"prepull_command":  []string{"/usr/local/bin/chaimir-workspace", "selftest"}, "prepull_hold": false,
-	}
 	initAssetSidecar := map[string]any{
 		"name": "init-assets", "image_url": archiveImageURL, "command": []string{"sleep", "2147483647"},
 		"resources":                 map[string]any{"requests": map[string]string{"cpu": "50m", "memory": "64Mi"}, "limits": map[string]string{"cpu": "250m", "memory": "256Mi"}},
@@ -103,10 +74,7 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 		"prepull_command":  []string{"tar", "--help"}, "prepull_hold": false,
 	}
 	initAssets := append([]sandbox.InitAssetSpec(nil), manifest.Runtime.InitAssets...)
-	infraSidecars := []map[string]any{studentShell, privateArchive, initScript}
-	if len(initAssets) > 0 {
-		infraSidecars = append(infraSidecars, initAssetSidecar)
-	}
+	infraSidecars := []any{initAssetSidecar}
 	runtimeContainer := map[string]any{
 		"name": "runtime", "image_url": runtimeImageURL, "ports": ports,
 		"env":                       env,
@@ -132,31 +100,12 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 			{"name": "workspace", "mount_path": "/workspace", "student_access": "read_write", "persistence": "object_storage_code", "snapshot_scope": "always"},
 			{"name": "public-assets", "mount_path": "/public-assets", "student_access": "read_only", "persistence": "ephemeral", "snapshot_scope": "never"},
 			{"name": "runtime-state", "mount_path": "/runtime-state", "student_access": "none", "persistence": "ephemeral", "snapshot_scope": "snapshot_enabled"},
-			{"name": "judge-private", "mount_path": "/judge-private", "student_access": "none", "persistence": "ephemeral", "snapshot_scope": "never"},
 			{"name": "runtime-tmp", "mount_path": "/tmp", "student_access": "none", "persistence": "ephemeral", "snapshot_scope": "never"},
 		},
 		"runtime_container": runtimeContainer,
 		"infra_sidecars":    infraSidecars,
-		"pods": []map[string]any{
-			{"name": "sandbox", "init_containers": initContainers, "containers": []map[string]any{{"name": "runtime"}}},
-			{"name": "workspace", "containers": []map[string]any{studentShell, initScript}},
-		},
-		"workspace_ops": map[string]any{
-			"exec_target":        "workspace/student-shell",
-			"script_exec_target": "workspace/init-script",
-			"clean_workspace":    []string{"/usr/local/bin/chaimir-workspace", "clean", "{{workspace}}"},
-			"read_file":          []string{"/usr/local/bin/chaimir-workspace", "read", "{{workspace}}", "{{path}}"},
-			"write_file":         []string{"/usr/local/bin/chaimir-workspace", "write", "{{workspace}}", "{{path}}"},
-			"list_files":         []string{"/usr/local/bin/chaimir-workspace", "list", "{{workspace}}", "{{path}}"},
-			"pack_tar":           []string{"/usr/local/bin/chaimir-workspace", "pack", "{{workspace}}", "{{path}}"},
-			"unpack_tar":         []string{"/usr/local/bin/chaimir-workspace", "unpack", "{{workspace}}", "{{path}}"},
-			"run_script":         []string{"/usr/local/bin/chaimir-workspace", "run", "{{workspace}}", "{{workspace}}"},
-			"terminal":           []string{"/usr/local/bin/chaimir-workspace", "terminal", "{{workspace}}"},
-			"selftest":           []string{"/usr/local/bin/chaimir-workspace", "selftest"},
-		},
-		"private_archive_ops": map[string]any{
-			"exec_target": archiveTarget,
-			"unpack_tar":  []string{"tar", "-C", "{{domain}}", "-xf", "-"},
+		"pods": []workload.PodSpec{
+			{Name: "sandbox", InitContainers: initContainers, Containers: []workload.ComponentSpec{{Name: "runtime"}}},
 		},
 		"init_asset_ops": map[string]any{
 			"exec_target": initAssetTarget,
@@ -229,8 +178,11 @@ func capabilityCommandSet(helper, target, resetStrategy string, actions map[stri
 	if strings.TrimSpace(helper) == "" {
 		return map[string]any{}
 	}
-	out := map[string]any{"reset_strategy": resetStrategy}
-	for _, action := range []string{"deploy", "tx", "query"} {
+	out := map[string]any{}
+	if resetStrategy != "" {
+		out["reset_strategy"] = resetStrategy
+	}
+	for _, action := range []string{"deploy", "tx", "query", "reset"} {
 		if len(actions[action]) == 0 {
 			continue
 		}
@@ -260,18 +212,35 @@ func runtimeManifestCapabilityReason(manifest platformRuntimeManifest) string {
 	if manifest.Runtime.AdapterLevel < sandbox.RuntimeAdapterLevelStandard {
 		return ""
 	}
-	for _, action := range []string{"deploy", "tx", "query"} {
-		if len(manifest.Runtime.Native.Actions[action]) > 0 {
-			continue
+	actions := manifest.Runtime.Native.Actions
+	if len(actions) == 0 {
+		return "运行时必须声明 native.actions"
+	}
+	for name, argv := range actions {
+		switch name {
+		case "deploy", "tx", "query", "reset":
+		default:
+			return fmt.Sprintf("未知原生动作 %q", name)
 		}
-		return fmt.Sprintf("运行时未声明 native.actions.%s 动作", action)
+		if !workload.ValidNonShellCommand(argv) || argv[0] != manifest.Runtime.Native.Helper {
+			return fmt.Sprintf("native.actions.%s 必须调用声明的 helper", name)
+		}
 	}
-	deployPayload, deployOK := manifest.CapabilitySelftest["deploy_payload"].(map[string]any)
-	if !deployOK || len(deployPayload) == 0 {
-		return "运行时未声明 capability_selftest.deploy_payload"
+	reset := manifest.Runtime.Native.ResetStrategy
+	if reset != "" && (reset != "recreate_runtime" || actions["reset"] != nil) {
+		return "重置策略无效或与原生重置命令冲突"
 	}
-	queryTarget, queryOK := manifest.CapabilitySelftest["query_target"].(string)
-	if !queryOK || strings.TrimSpace(queryTarget) == "" {
+	if (reset != "" || actions["reset"] != nil) && actions["query"] == nil {
+		return "重置必须提供查询以验证恢复"
+	}
+	for _, name := range []string{"deploy", "tx"} {
+		payload, _ := manifest.CapabilitySelftest[name+"_payload"].(map[string]any)
+		if actions[name] != nil && len(payload) == 0 {
+			return "运行时未声明 capability_selftest." + name + "_payload"
+		}
+	}
+	target, _ := manifest.CapabilitySelftest["query_target"].(string)
+	if actions["query"] != nil && strings.TrimSpace(target) == "" {
 		return "运行时未声明 capability_selftest.query_target"
 	}
 	return ""
@@ -284,21 +253,4 @@ func runtimeSelftestSpec(manifest platformRuntimeManifest) map[string]any {
 		out[key] = value
 	}
 	return out
-}
-
-// runtimeRPCPort 按端口名称选择链能力入口,不能把 P2P/共识端口误当成 RPC。
-func runtimeRPCPort(ports []toolManifestPort) int32 {
-	for _, preferred := range []string{"rpc", "rest", "http"} {
-		for _, port := range ports {
-			if strings.EqualFold(strings.TrimSpace(port.Name), preferred) && port.ContainerPort > 0 {
-				return port.ContainerPort
-			}
-		}
-	}
-	for _, port := range ports {
-		if port.ContainerPort > 0 {
-			return port.ContainerPort
-		}
-	}
-	return 8545
 }

@@ -72,8 +72,7 @@ func AsAppError(err error) *Error {
 	if ae, ok := err.(*Error); ok {
 		return ae
 	}
-	var ae *Error
-	if errors.As(err, &ae) {
+	if ae, ok := errors.AsType[*Error](err); ok {
 		return ae.WithCause(err)
 	}
 	return ErrInternal.WithCause(err)
@@ -81,8 +80,7 @@ func AsAppError(err error) *Error {
 
 // As 从任意 error 提取 *Error;非应用错误返回 false。
 func As(err error) (*Error, bool) {
-	var ae *Error
-	if errors.As(err, &ae) {
+	if ae, ok := errors.AsType[*Error](err); ok {
 		return ae, true
 	}
 	return nil, false

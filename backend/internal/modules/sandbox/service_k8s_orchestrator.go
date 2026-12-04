@@ -406,13 +406,17 @@ func (o *K8sOrchestrator) PrepareWorkspaceArchive(ctx context.Context, plan Crea
 	if plan.Sandbox.resourceLeaseToken == "" || !plan.Sandbox.resourceLeaseUntil.After(timex.Now()) {
 		return errSandboxResourceLeaseLost
 	}
-	runtime, ok := plan.RuntimeInstance(plan.WorkspaceRuntimeInstance)
-	if !ok {
-		return fmt.Errorf("归档工作区运行时未声明")
+	workspace, err := workspaceForPlan(plan)
+	if err != nil {
+		return err
 	}
-	podName, containerName := splitExecTarget(workspaceExecTarget(runtime.Runtime))
+	target, err := workspace.terminalTarget("")
+	if err != nil {
+		return err
+	}
+	podName, containerName := splitExecTarget(target)
 	var component workload.ComponentSpec
-	for _, pod := range podGroupForRuntime(runtime.Runtime) {
+	for _, pod := range workspace.pods {
 		if pod.Name != podName {
 			continue
 		}
@@ -459,7 +463,7 @@ func (o *K8sOrchestrator) PrepareWorkspaceArchive(ctx context.Context, plan Crea
 				Name: containerName, Image: component.ImageURL, ImagePullPolicy: corev1.PullIfNotPresent,
 				Command: []string{"sleep", "2147483647"}, Resources: resources(component.Resources, o.cfg),
 				SecurityContext: containerSecurityContext(true),
-				VolumeMounts:    []corev1.VolumeMount{{Name: VolumeDomainWorkspace, MountPath: runtime.Runtime.AdapterSpec.WorkspaceDir, ReadOnly: true}},
+				VolumeMounts:    []corev1.VolumeMount{{Name: VolumeDomainWorkspace, MountPath: workspace.directory, ReadOnly: true}},
 			}},
 			Volumes: []corev1.Volume{{Name: VolumeDomainWorkspace, VolumeSource: corev1.VolumeSource{
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: VolumeDomainWorkspace},
@@ -1566,7 +1570,7 @@ func (o *K8sOrchestrator) applyWorkspacePVC(ctx context.Context, cs kubernetes.I
 	var pending []*corev1.PersistentVolumeClaim
 	for _, domain := range persistentVolumeDomains(plan) {
 		source := (*corev1.TypedLocalObjectReference)(nil)
-		if restore && containsString(plan.Sandbox.SnapshotDomains, domain.claimName()) {
+		if restore && domain.snapshotEligible(plan.Sandbox.SnapshotEnabled) && slices.Contains(plan.Sandbox.SnapshotDomains, domain.claimName()) {
 			source = snapshotSourceForDomain(plan.Sandbox, VolumeDomainSpec{Name: domain.claimName()})
 		}
 		pvc := o.volumeDomainPVC(plan, domain.claimName(), source)
@@ -1704,19 +1708,18 @@ func deferredToolPods(plan CreateSandboxPlan) (map[string]bool, error) {
 
 // createPodsInStartupOrder 先创建独立组件，再逐组创建依赖组件；同组 Pod 必须全部创建后才能等待就绪。
 func createPodsInStartupOrder(plan CreateSandboxPlan, pods []*corev1.Pod, create func(*corev1.Pod) (*corev1.Pod, error), waitReady func([]*corev1.Pod) error) ([]*corev1.Pod, error) {
-	order := []string{""}
-	required := make(map[string]bool)
-	for _, runtime := range plan.Runtimes {
-		for _, code := range runtime.Runtime.AdapterSpec.StartupOrder {
-			if !required[code] {
-				required[code] = true
-				order = append(order, code)
-			}
-		}
+	order := append([]string{""}, plan.StartupOrder...)
+	required := make(map[string]bool, len(plan.StartupOrder))
+	for _, code := range plan.StartupOrder {
+		required[code] = true
 	}
 	groups := make(map[string][]*corev1.Pod)
 	for _, pod := range pods {
 		var code string
+		if pod.Name == plan.Workspace.Workload.Pod.Name {
+			groups[""] = append(groups[""], pod)
+			continue
+		}
 		if runtime, ok := runtimePlanForPod(plan, pod.Name); ok {
 			code = runtime.InstanceCode
 		} else {
@@ -1769,12 +1772,14 @@ func podGroupForPlan(plan CreateSandboxPlan) []workload.PodSpec {
 				}
 			}
 		}
-		if runtimePlan.InstanceCode == plan.WorkspaceRuntimeInstance {
-			items = appendPrivateSidecarsToRuntimePod(items, runtimePlan.Runtime.AdapterSpec.RuntimeContainer.Name, plan.PrivateSidecars)
-		}
+
 		pods = append(pods, items...)
 	}
-	return pods
+	workspacePods := podTopologyForAdapter(plan.Workspace.adapter())
+	if len(workspacePods) > 0 {
+		workspacePods[0].Containers = append(workspacePods[0].Containers, plan.PrivateSidecars...)
+	}
+	return append(pods, workspacePods...)
 }
 
 // runtimePodSpecs 返回带实例前缀的运行时 Pod 拓扑,确保未编译的自检计划也不会回退到共享 sandbox 名称。
@@ -1810,39 +1815,33 @@ func runtimePlanForPod(plan CreateSandboxPlan, podName string) (RuntimePlan, boo
 	return RuntimePlan{}, false
 }
 
-// appendPrivateSidecarsToRuntimePod 把服务端私有执行容器放入运行时所在 Pod,不创建可代理工具入口。
-func appendPrivateSidecarsToRuntimePod(pods []workload.PodSpec, runtimeContainer string, sidecars []workload.ComponentSpec) []workload.PodSpec {
-	if len(sidecars) == 0 {
-		return pods
-	}
-	for i := range pods {
-		for _, container := range pods[i].Containers {
-			if container.Name == runtimeContainer {
-				pods[i].Containers = append(pods[i].Containers, sidecars...)
-				return pods
-			}
+func workloadForPod(plan CreateSandboxPlan, name string) (string, AdapterSpec, bool) {
+	for _, pod := range podTopologyForAdapter(plan.Workspace.adapter()) {
+		if pod.Name == name {
+			return "environment", plan.Workspace.adapter(), true
 		}
 	}
-	return pods
+	if runtime, ok := runtimePlanForPod(plan, name); ok {
+		return "runtime-" + runtime.InstanceCode, runtime.Runtime.AdapterSpec, true
+	}
+	return "", AdapterSpec{}, false
 }
 
 // podFromSpec 把运行时 Pod 拓扑转换为受限 Kubernetes Pod。
 func (o *K8sOrchestrator) podFromSpec(plan CreateSandboxPlan, spec workload.PodSpec) (*corev1.Pod, error) {
-	runtimePlan, found := runtimePlanForPod(plan, spec.Name)
+	owner, adapter, found := workloadForPod(plan, spec.Name)
 	if !found {
-		return nil, fmt.Errorf("运行时 Pod %q 未绑定到运行时实例", spec.Name)
+		return nil, fmt.Errorf("Pod %s 未声明工作负载所有者", spec.Name)
 	}
 	containers := make([]corev1.Container, 0, len(spec.Containers))
 	for _, container := range spec.Containers {
 		image := container.ImageURL
-		if container.Name == runtimePlan.Runtime.AdapterSpec.RuntimeContainer.Name && image == "" {
-			image = runtimePlan.Image.ImageURL
-		}
-		containers = append(containers, o.containerFromRuntime(container, image, runtimePlan.Runtime.AdapterSpec))
+
+		containers = append(containers, o.containerFromRuntime(container, image, adapter))
 	}
 	initContainers := make([]corev1.Container, 0, len(spec.InitContainers))
 	for _, container := range spec.InitContainers {
-		initContainers = append(initContainers, o.containerFromRuntime(container, container.ImageURL, runtimePlan.Runtime.AdapterSpec))
+		initContainers = append(initContainers, o.containerFromRuntime(container, container.ImageURL, adapter))
 	}
 	automount := false
 	enableServiceLinks := false
@@ -1864,7 +1863,7 @@ func (o *K8sOrchestrator) podFromSpec(plan CreateSandboxPlan, spec workload.PodS
 			Containers:                   containers,
 			NodeSelector:                 copyStringMap(o.cfg.SandboxNodeSelector),
 			Tolerations:                  sandboxTolerations(o.cfg.SandboxNodeTolerations),
-			Volumes:                      podVolumesForPlan(plan, runtimePlan, slices.Concat(initContainers, containers)),
+			Volumes:                      podVolumesForPlan(plan, owner, slices.Concat(initContainers, containers)),
 		},
 	}
 	applySandboxVolumeAffinity(plan.Sandbox, pod)
@@ -1952,7 +1951,11 @@ func (o *K8sOrchestrator) containerFromTool(plan CreateSandboxPlan, tool Tool, c
 	mounts := []corev1.VolumeMount{}
 	seenMountPaths := map[string]struct{}{}
 	if shouldMountWorkspace(component) {
-		mounts = appendUniqueVolumeMount(mounts, seenMountPaths, corev1.VolumeMount{Name: VolumeDomainWorkspace, MountPath: workspaceMountPath(plan)})
+		mountPath, err := workspaceMountPath(plan)
+		if err != nil {
+			return corev1.Container{}, err
+		}
+		mounts = appendUniqueVolumeMount(mounts, seenMountPaths, corev1.VolumeMount{Name: VolumeDomainWorkspace, MountPath: mountPath})
 	}
 	var domainMounts []corev1.VolumeMount
 	if len(component.MountDomains) > 0 {
@@ -1989,7 +1992,7 @@ func (o *K8sOrchestrator) containerFromTool(plan CreateSandboxPlan, tool Tool, c
 }
 
 // podVolumesForPlan 只声明当前 Pod 实际挂载的域与临时卷，避免附带其他 Pod 的 PVC。
-func podVolumesForPlan(plan CreateSandboxPlan, runtime RuntimePlan, containers []corev1.Container) []corev1.Volume {
+func podVolumesForPlan(plan CreateSandboxPlan, owner string, containers []corev1.Container) []corev1.Volume {
 	domains := map[string]corev1.Volume{}
 	for _, volume := range volumeDomainsForPlan(plan) {
 		domains[volume.Name] = volume
@@ -2002,7 +2005,7 @@ func podVolumesForPlan(plan CreateSandboxPlan, runtime RuntimePlan, containers [
 				continue
 			}
 			seen[mount.Name] = struct{}{}
-			volume, declared := domains[volumeClaimName("runtime-"+runtime.InstanceCode, mount.Name)]
+			volume, declared := domains[volumeClaimName(owner, mount.Name)]
 			if !declared {
 				volume = corev1.Volume{Name: mount.Name, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
 			}
@@ -2115,17 +2118,12 @@ func boundedSandboxName(name string, limit int) string {
 }
 
 // workspaceMountPath 返回组合共享工作区的唯一挂载路径。
-func workspaceMountPath(plan CreateSandboxPlan) string {
-	adapter := workspaceRuntimeForPlan(plan).AdapterSpec
-	for _, domain := range adapter.VolumeDomains {
-		if domain.Name == VolumeDomainWorkspace && domain.MountPath != "" {
-			return domain.MountPath
-		}
+func workspaceMountPath(plan CreateSandboxPlan) (string, error) {
+	w, err := workspaceForPlan(plan)
+	if err != nil {
+		return "", err
 	}
-	if adapter.WorkspaceDir != "" {
-		return adapter.WorkspaceDir
-	}
-	return "/workspace"
+	return w.directory, nil
 }
 
 // volumeMountsForContainer 按容器职责决定挂载域,防止终端或协同容器绕过文件 API 读取私有资产。
@@ -2246,16 +2244,6 @@ func volumeSnapshotName(sb Sandbox, domain string) string {
 func snapshotSourceForDomain(sb Sandbox, domain VolumeDomainSpec) *corev1.TypedLocalObjectReference {
 	apiGroup := "snapshot.storage.k8s.io"
 	return &corev1.TypedLocalObjectReference{APIGroup: &apiGroup, Kind: "VolumeSnapshot", Name: volumeSnapshotName(sb, domain.Name)}
-}
-
-// containsString 判断字符串列表是否包含目标值,用于快照域恢复白名单判断。
-func containsString(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
 }
 
 // servicesForPlan 由编译、冻结装载和资源创建共用，冲突必须在任何资源写入前拒绝。

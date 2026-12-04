@@ -35,7 +35,6 @@ export interface CompositionLink {
 /** CompositionPreviewRequest 仅声明当前选择与连接,不替使用场景确定访问边界。 */
 export interface CompositionPreviewRequest {
   runtimes: CompositionRuntimeRef[]
-  workspace_runtime_instance: string
   infra: CompositionComponentRef[]
   tools: CompositionComponentRef[]
   links: CompositionLink[]
@@ -60,6 +59,7 @@ interface CompositionBindingPreview {
 
 /** CompositionPreviewResponse 是只读候选,不等同于保存、冻结或环境启动成功。 */
 export interface CompositionPreviewResponse {
+  requirements: { source_component: string; capability: string; candidates: string[] }[]
   infra: CompositionComponentRef[]
   bindings: CompositionBindingPreview[]
   links: CompositionLink[]
@@ -69,7 +69,7 @@ export interface CompositionPreviewResponse {
 export interface CompositionInitAsset {
   name: string
   source_ref: string
-  target_runtime_instance: string
+  target_runtime_instance?: string
   target_domain: string
   expected_sha256: string
 }
@@ -77,7 +77,6 @@ export interface CompositionInitAsset {
 export interface SandboxCompositionSpec {
   id: string
   runtimes: CompositionRuntimeRef[]
-  workspace_runtime_instance: string
   infra?: CompositionComponentRef[]
   tools?: CompositionComponentRef[]
   links?: CompositionLink[]

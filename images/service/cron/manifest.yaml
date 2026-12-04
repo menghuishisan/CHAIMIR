@@ -18,8 +18,6 @@ description: 受控定时任务镜像,用于真实执行平台备份并写入 M9
 source:
   type: platform-built
 upstream:
-  builder: base/go-builder
-  runtime: infra/postgres
   reuse_policy: multi-stage-build
 data_driven: false
 capabilities:
@@ -47,6 +45,9 @@ resources:
   memory_limit: 1Gi
   ephemeral_storage_limit: 4Gi
 build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
+    PG_CLIENT_IMAGE: infra/postgres
   context: ../../..
   dockerfile: images/service/cron/Dockerfile
 selftest:

@@ -21,7 +21,6 @@ test('copying a frozen experiment starts a new draft from declarations, not publ
       envs: [{
         id: 'env',
         runtimes: [{ instance_code: 'chain', runtime_code: 'evm', image_version: '1' }],
-        workspace_runtime_instance: 'chain',
         access_profile: SANDBOX_ACCESS_PROFILE.EXPERIMENT,
         infra: [{ code: 'auto-infra', selection: COMPOSITION_SELECTION.AUTO }],
         tools: [{ code: 'chosen-tool', selection: COMPOSITION_SELECTION.EXPLICIT }],

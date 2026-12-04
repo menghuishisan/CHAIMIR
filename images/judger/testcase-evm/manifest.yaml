@@ -54,7 +54,7 @@ judger:
   genesis_ref: genesis/evm-foundry/platform-selftest.json
   command:
     - run-evm-tests
-  exec_target: sandbox/testcase-evm
+  exec_target: workspace/testcase-evm
   sidecar_command:
     - sleep
     - "2147483647"
@@ -95,6 +95,9 @@ resources:
   ephemeral_storage_limit: 4Gi
   timeout_seconds: 120
 build:
+  sources:
+    EVM_HARDHAT_IMAGE: runtime/evm-hardhat
+    JUDGE_MIN_IMAGE: base/judge-min
   context: images/judger/testcase-evm
   dockerfile: Dockerfile
 selftest:

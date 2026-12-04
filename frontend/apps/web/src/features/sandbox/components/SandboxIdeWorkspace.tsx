@@ -16,7 +16,7 @@ import { isSandboxReadyForOperation, sandboxAvailability, type SandboxAvailabili
 import { parseProgress, sandboxDetailPollingDelay, type SandboxProgress } from '../progress'
 import { FilesPanel } from './workspace/FilesPanel'
 import { TerminalPanel } from './workspace/TerminalPanel'
-import { ChainPanel } from './workspace/ChainPanel'
+import { ChainPanel, type WorkspaceChainResult } from './workspace/ChainPanel'
 import { CommandPanel, WebToolPanel } from './workspace/ToolsPanel'
 import type { SandboxWorkspaceApi, SandboxWorkspaceHandle, SandboxWorkspaceInstance } from './workspace/types'
 export type { SandboxWorkspaceApi, SandboxWorkspaceHandle } from './workspace/types'
@@ -51,6 +51,7 @@ function SandboxIdeWorkspaceSession({
   const [instance, setInstance] = useState<SandboxWorkspaceInstance>()
   const [loadError, setLoadError] = useState<string>()
   const [progress, setProgress] = useState<SandboxProgress>()
+  const [lastChainResult, setLastChainResult] = useState<WorkspaceChainResult>()
   // 同一沙箱已访问面板保留挂载,切标签不丢编辑、终端或嵌入工具状态。
   const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set())
   const instanceRequestRef = useRef(0)
@@ -361,6 +362,7 @@ function SandboxIdeWorkspaceSession({
               sandboxId={sandboxId}
               workspaceApi={workspace}
               operations={capabilities.chain_operations}
+              onResult={setLastChainResult}
             />
           </TabsContent>
         ) : null}
@@ -375,6 +377,7 @@ function SandboxIdeWorkspaceSession({
               sandboxId={sandboxId}
               workspaceApi={workspace}
               tools={commandTools}
+              lastChainResult={lastChainResult}
               available={ready}
               onReload={() => void loadInstance()}
             />

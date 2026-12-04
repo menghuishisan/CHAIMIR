@@ -3,7 +3,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+
 	"fmt"
 	"time"
 
@@ -11,9 +11,9 @@ import (
 	"chaimir/internal/modules/contest"
 	"chaimir/internal/modules/experiment"
 	"chaimir/internal/modules/judge"
-	"chaimir/internal/modules/sandbox"
+
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
+
 	"chaimir/internal/platform/storage"
 	"chaimir/pkg/crypto"
 
@@ -58,10 +58,10 @@ func acceptanceContestComposition(refs acceptanceMaterialRefs, id string, profil
 			Code:         "evm-foundry",
 			ImageVersion: refs.FoundryVersion,
 		}},
-		WorkspaceRuntimeInstance: "source-chain",
-		AccessProfile:            profile,
-		InitCodeRef:              refs.InitCodeRef,
-		InitScriptRef:            refs.InitScriptRef,
+
+		AccessProfile: profile,
+		InitCodeRef:   refs.InitCodeRef,
+		InitScriptRef: refs.InitScriptRef,
 	}
 }
 
@@ -86,88 +86,9 @@ ON CONFLICT (tenant_id) DO UPDATE SET
 		acceptanceIDs.TenantID)
 }
 
-// acceptanceCompositionSnapshot 从已经同步的平台目录生成验收夹具使用的完整组合快照。
-func acceptanceCompositionSnapshot(ctx context.Context, tx pgx.Tx, spec contracts.SandboxCompositionSpec) (contracts.SandboxCompositionSnapshot, error) {
-	if len(spec.Runtimes) == 0 {
-		return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("验收组合至少需要一个运行时")
-	}
-	runtimes := make([]contracts.CompiledRuntimeSnapshot, 0, len(spec.Runtimes))
-	for _, ref := range spec.Runtimes {
-		var runtime contracts.CompiledRuntimeSnapshot
-		var adapterSpec []byte
-		var capabilityImpl *string
-		if err := tx.QueryRow(ctx, `SELECT r.id,r.eco,r.adapter_level,r.capability_impl,r.adapter_spec,ri.id,ri.image_url,ri.version
-FROM runtime r JOIN runtime_image ri ON ri.runtime_id=r.id
-WHERE r.code=$1 AND ri.version=$2`, ref.Code, ref.ImageVersion).Scan(
-			&runtime.RuntimeID, &runtime.Eco, &runtime.AdapterLevel, &capabilityImpl, &adapterSpec, &runtime.ImageID, &runtime.ImageURL, &runtime.ImageVersion); err != nil {
-			return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("读取验收运行时组合目录 %s 失败: %w", ref.InstanceCode, err)
-		}
-		if capabilityImpl != nil {
-			runtime.CapabilityImpl = *capabilityImpl
-		}
-		runtime.InstanceCode = ref.InstanceCode
-		runtime.Code = ref.Code
-		var adapter sandbox.AdapterSpec
-		if err := jsonx.DecodeStrictKnownFields(adapterSpec, &adapter); err != nil {
-			return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("解析验收运行时 %s 适配器失败: %w", ref.InstanceCode, err)
-		}
-		// 验收快照必须与正式组合编译使用同一份运行时实例拓扑规则。
-		// 目录中的 adapter_spec 保留声明式 Pod 名,发布到具体组合后才按 instance_code
-		// 物化;否则实际 Pod 为 source-chain-workspace 时,初始化仍会访问 workspace。
-		adapter = sandbox.MaterializeRuntimeTopology(ref.InstanceCode, adapter)
-		var marshalErr error
-		runtime.AdapterSpec, marshalErr = json.Marshal(adapter)
-		if marshalErr != nil {
-			return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("编码验收运行时 %s 适配器失败: %w", ref.InstanceCode, marshalErr)
-		}
-		if runtime.RuntimeID <= 0 || runtime.ImageID <= 0 || len(runtime.AdapterSpec) == 0 {
-			return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("验收运行时组合目录不完整: %s", ref.InstanceCode)
-		}
-		runtimes = append(runtimes, runtime)
-	}
-	refs := append(append([]contracts.CompositionComponentRef{}, spec.Infra...), spec.Tools...)
-	components := make([]contracts.CompiledComponentSnapshot, 0, len(refs))
-	for _, ref := range refs {
-		var componentID int64
-		var category string
-		var kind int16
-		var resourceSpec []byte
-		if err := tx.QueryRow(ctx, `SELECT id,category,kind,resource_spec FROM tool WHERE code=$1`, ref.Code).Scan(&componentID, &category, &kind, &resourceSpec); err != nil {
-			return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("读取验收组件 %s 失败: %w", ref.Code, err)
-		}
-		components = append(components, contracts.CompiledComponentSnapshot{ComponentID: componentID, Category: category, Code: ref.Code, Kind: kind, ResourceSpec: append([]byte(nil), resourceSpec...)})
-	}
-	snapshot := contracts.SandboxCompositionSnapshot{Spec: spec, Runtimes: runtimes, Components: components}
-	closure, err := sandbox.BuildImageClosure(snapshot)
-	if err != nil {
-		return contracts.SandboxCompositionSnapshot{}, err
-	}
-	snapshot.ImageClosure = closure
-	digest, err := contracts.CanonicalSnapshotDigest(snapshot)
-	if err != nil {
-		return contracts.SandboxCompositionSnapshot{}, fmt.Errorf("计算验收完整组合摘要失败: %w", err)
-	}
-	snapshot.Digest = digest
-	return snapshot, nil
-}
-
-// seedPublishedComposition 发布验收沙箱与运行时镜像预拉取所使用的不可变组合快照。
-// 运行时流程必须从 sandbox_composition 读取快照，不能从沙箱实例行反推组合。
-func seedPublishedComposition(ctx context.Context, tx pgx.Tx, snapshot contracts.SandboxCompositionSnapshot) error {
-	encoded, err := jsonb(snapshot)
-	if err != nil {
-		return fmt.Errorf("编码已发布沙箱组合快照失败: %w", err)
-	}
-	return execJSON(ctx, tx, `
-INSERT INTO sandbox_composition (composition_digest, snapshot, status)
-VALUES ($1,$2,1)
-ON CONFLICT (composition_digest) DO UPDATE SET snapshot=EXCLUDED.snapshot, status=1, updated_at=now()`, snapshot.Digest, encoded)
-}
-
 // seedSandboxRows 写入历史沙箱和工具行,用于沙箱详情、鉴权和历史记录查询。
-func seedSandboxRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) error {
+func seedSandboxRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs, env acceptanceEnvironments) error {
 	sourceRef, scopeRef := acceptanceExperimentRefs()
-	spec := contracts.SandboxCompositionSpec{ID: "sandbox:acceptance:reentrancy-a", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: refs.FoundryVersion}}, WorkspaceRuntimeInstance: "source-chain", Tools: []contracts.CompositionComponentRef{{Code: "code-server", Selection: "explicit"}}, AccessProfile: contracts.SandboxAccessExperiment}
 	archive, err := acceptanceExperimentArchive()
 	if err != nil {
 		return err
@@ -177,17 +98,9 @@ func seedSandboxRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs
 		return err
 	}
 	codeHash := crypto.SHA256Hex(archive)
-	composition, err := acceptanceCompositionSnapshot(ctx, tx, spec)
-	if err != nil {
-		return err
-	}
-	digest := composition.Digest
-	compositionSnapshot, err := jsonb(composition)
+	compositionSnapshot, err := jsonb(env.experiment)
 	if err != nil {
 		return fmt.Errorf("编码沙箱组合快照失败: %w", err)
-	}
-	if err := seedPublishedComposition(ctx, tx, composition); err != nil {
-		return err
 	}
 	if err := execJSON(ctx, tx, `
 INSERT INTO sandbox (
@@ -200,7 +113,7 @@ INSERT INTO sandbox (
 	NULL,NULL,NULL,now() + interval '2 hours'
 )
 ON CONFLICT (id) DO UPDATE SET namespace=EXCLUDED.namespace, source_ref=EXCLUDED.source_ref, scope_ref=EXCLUDED.scope_ref, composition_digest=EXCLUDED.composition_digest, composition_snapshot=EXCLUDED.composition_snapshot, access_profile=EXCLUDED.access_profile, owner_account_id=EXCLUDED.owner_account_id, shared_account_ids=EXCLUDED.shared_account_ids, phase=EXCLUDED.phase, status=EXCLUDED.status, keep_alive=EXCLUDED.keep_alive, snapshot_enabled=EXCLUDED.snapshot_enabled, code_storage_key=EXCLUDED.code_storage_key, code_hash=EXCLUDED.code_hash, init_code_ref=EXCLUDED.init_code_ref, init_script_ref=EXCLUDED.init_script_ref, snapshot_ref=EXCLUDED.snapshot_ref, snapshot_domains=EXCLUDED.snapshot_domains, snapshot_created_at=EXCLUDED.snapshot_created_at, snapshot_expire_at=EXCLUDED.snapshot_expire_at, keep_alive_until=EXCLUDED.keep_alive_until, expire_at=EXCLUDED.expire_at, updated_at=now()`,
-		acceptanceIDs.Sandbox, acceptanceIDs.TenantID, compositionSnapshot, acceptanceIDs.StudentA, acceptanceIDs.StudentB, contracts.SandboxPhaseFullyReady, contracts.SandboxStatusDestroyed, refs.InitCodeRef, refs.InitScriptRef, digest, codeKey, codeHash, sourceRef, scopeRef); err != nil {
+		acceptanceIDs.Sandbox, acceptanceIDs.TenantID, compositionSnapshot, acceptanceIDs.StudentA, acceptanceIDs.StudentB, contracts.SandboxPhaseFullyReady, contracts.SandboxStatusDestroyed, refs.InitCodeRef, refs.InitScriptRef, env.experiment.Digest, codeKey, codeHash, sourceRef, scopeRef); err != nil {
 		return err
 	}
 	if err := execJSON(ctx, tx, `
@@ -210,30 +123,23 @@ ON CONFLICT (id) DO UPDATE SET namespace=EXCLUDED.namespace, source_ref=EXCLUDED
 		acceptanceIDs.SandboxEvent, acceptanceIDs.TenantID, acceptanceIDs.Sandbox); err != nil {
 		return err
 	}
-	return seedAcceptanceContestSandboxRows(ctx, tx, refs)
+	return seedAcceptanceContestSandboxRows(ctx, tx, env)
 }
 
 // seedAcceptanceContestSandboxRows 写入竞赛历史执行环境,引用与业务 source_ref 和组合快照保持一致。
 // 历史环境已按真实生命周期清理,因此只作为判题结果和提交记录的可追溯引用,不会冒充当前运行资源。
-func seedAcceptanceContestSandboxRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) error {
+func seedAcceptanceContestSandboxRows(ctx context.Context, tx pgx.Tx, env acceptanceEnvironments) error {
 	items := []struct {
-		id          int64
-		namespace   string
-		sourceRef   string
-		access      contracts.SandboxAccessProfile
-		composition contracts.SandboxCompositionSpec
+		id        int64
+		namespace string
+		sourceRef string
+		snapshot  contracts.SandboxCompositionSnapshot
 	}{
-		{acceptanceIDs.SandboxContestSolve, "chaimir-acceptance-contest-solve", "contest:2026:solve:ZA2026-001", contracts.SandboxAccessContestSolve, acceptanceContestComposition(refs, "contest:acceptance:solve", contracts.SandboxAccessContestSolve)},
-		{acceptanceIDs.SandboxBattle, "chaimir-acceptance-battle", "contest:2026:battle:acceptance-001", contracts.SandboxAccessContestBattle, acceptanceContestComposition(refs, "contest:acceptance:battle", contracts.SandboxAccessContestBattle)},
+		{acceptanceIDs.SandboxContestSolve, "chaimir-acceptance-contest-solve", "contest:2026:solve:ZA2026-001", env.solve},
+		{acceptanceIDs.SandboxBattle, "chaimir-acceptance-battle", "contest:2026:battle:acceptance-001", env.battle},
 	}
 	for _, item := range items {
-		snapshot, err := acceptanceCompositionSnapshot(ctx, tx, item.composition)
-		if err != nil {
-			return err
-		}
-		if err := seedPublishedComposition(ctx, tx, snapshot); err != nil {
-			return err
-		}
+		snapshot := item.snapshot
 		snapshotJSON, err := jsonb(snapshot)
 		if err != nil {
 			return fmt.Errorf("编码竞赛历史沙箱组合快照失败: %w", err)
@@ -256,7 +162,7 @@ ON CONFLICT (id) DO UPDATE SET namespace=EXCLUDED.namespace, source_ref=EXCLUDED
     snapshot_enabled=EXCLUDED.snapshot_enabled, code_storage_key=EXCLUDED.code_storage_key, code_hash=NULL, init_code_ref=NULL,
     init_script_ref=NULL, snapshot_ref=NULL, snapshot_domains='[]'::jsonb, snapshot_created_at=NULL, snapshot_expire_at=NULL,
     keep_alive_until=NULL, expire_at=EXCLUDED.expire_at, updated_at=now()`,
-			item.id, acceptanceIDs.TenantID, item.namespace, item.sourceRef, snapshot.Digest, snapshotJSON, item.access, acceptanceIDs.StudentA,
+			item.id, acceptanceIDs.TenantID, item.namespace, item.sourceRef, snapshot.Digest, snapshotJSON, snapshot.Spec.AccessProfile, acceptanceIDs.StudentA,
 			contracts.SandboxPhaseFullyReady, contracts.SandboxStatusDestroyed, codeKey); err != nil {
 			return err
 		}
@@ -265,12 +171,7 @@ ON CONFLICT (id) DO UPDATE SET namespace=EXCLUDED.namespace, source_ref=EXCLUDED
 }
 
 // seedJudgeRows 写入教学与对抗赛的已完成判题任务和脱敏结果,用于详情、重判与回放测试。
-func seedJudgeRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) error {
-	evmGenesisRef, err := acceptanceEVMGenesisRef()
-	if err != nil {
-		return err
-	}
-	judgerImageURL := refs.JudgerImageURL
+func seedJudgeRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs, env acceptanceEnvironments) error {
 	contestSubmissionHash, err := acceptanceContestAssetHash(refs.ContestSubmissionRef, refs)
 	if err != nil {
 		return err
@@ -287,22 +188,6 @@ func seedJudgeRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) 
 	if err := tx.QueryRow(ctx, `SELECT version_hash FROM content_item WHERE tenant_id=$1 AND code=$2 AND version=$3`, acceptanceIDs.TenantID, acceptanceBattleItemCode, "1.0.0").Scan(&battleVersionHash); err != nil {
 		return fmt.Errorf("读取攻防赛内容版本摘要失败: %w", err)
 	}
-	judgeComposition := contracts.SandboxCompositionSpec{ID: "judge:acceptance", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: refs.FoundryVersion}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
-	judgeSnapshot, err := acceptanceCompositionSnapshot(ctx, tx, judgeComposition)
-	if err != nil {
-		return err
-	}
-	battleComposition := contracts.SandboxCompositionSpec{ID: "judge:acceptance-battle", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: refs.FoundryVersion}}, WorkspaceRuntimeInstance: "source-chain", AccessProfile: contracts.SandboxAccessJudgePrivate}
-	battleCompositionSnapshot, err := acceptanceCompositionSnapshot(ctx, tx, battleComposition)
-	if err != nil {
-		return err
-	}
-	if err := seedPublishedComposition(ctx, tx, judgeSnapshot); err != nil {
-		return err
-	}
-	if err := seedPublishedComposition(ctx, tx, battleCompositionSnapshot); err != nil {
-		return err
-	}
 	instanceSource, _ := acceptanceExperimentRefs()
 	for _, checkpoint := range acceptanceExperimentCheckpoints() {
 		sourceRef := experiment.JudgeSubmissionSourceRef(instanceSource, checkpoint.submissionID, checkpoint.id)
@@ -310,14 +195,12 @@ func seedJudgeRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) 
 		if checkpoint.taskID == acceptanceIDs.ExperimentJudgeTaskB {
 			sanitizedRef = refs.ExperimentSanitizedBRef
 		}
-		input, err := jsonb(map[string]any{
-			"item_code": "ctf-reentrancy-vault", "item_version": "1.0.0",
-			"trace_id": "trace-acceptance-experiment-" + checkpoint.id, "judger_code": "testcase-evm", "judger_type": 1,
-			"judger_version": judgerImageURL, "suite_ref": refs.JudgeSuiteRef,
-			"sanitized_code_archive_name": "submission.tar", "sanitized_code_archive_ref": sanitizedRef,
-			"code_hash": experimentCodeHash, "composition_snapshot": judgeSnapshot, "exec_target": "sandbox/testcase-evm",
-			"timeout_sec": 60, "max_score": checkpoint.score,
-		})
+		task := env.testcase
+		task.ItemCode, task.ItemVersion, task.VersionHash = "ctf-reentrancy-vault", "1.0.0", contestVersionHash
+		task.TraceID, task.SuiteRef = "trace-acceptance-experiment-"+checkpoint.id, refs.JudgeSuiteRef
+		task.SanitizedCodeArchiveName, task.SanitizedCodeArchiveRef = "submission.tar", sanitizedRef
+		task.CodeHash, task.MaxScore = experimentCodeHash, int32(checkpoint.score)
+		input, err := jsonb(task)
 		if err != nil {
 			return fmt.Errorf("编码实验检查点判题输入快照失败: %w", err)
 		}
@@ -346,14 +229,12 @@ ON CONFLICT (tenant_id, task_id, version) DO UPDATE SET passed=EXCLUDED.passed, 
 			return err
 		}
 	}
-	contestSolveInput, err := jsonb(map[string]any{
-		"item_code": "ctf-reentrancy-vault", "item_version": "1.0.0", "trace_id": "trace-acceptance-contest-solve",
-		"judger_code": "testcase-evm", "judger_type": 1, "judger_version": judgerImageURL,
-		"suite_ref": refs.JudgeSuiteRef, "code_hash": contestSubmissionHash,
-		"sanitized_code_archive_name": "submission.tar", "sanitized_code_archive_ref": refs.ContestSanitizedRef,
-		"version_hash": contestVersionHash, "composition_snapshot": judgeSnapshot, "exec_target": "sandbox/testcase-evm",
-		"timeout_sec": 60, "max_score": 100, "expectation": map[string]any{"public": true},
-	})
+	solve := env.testcase
+	solve.ItemCode, solve.ItemVersion, solve.VersionHash = "ctf-reentrancy-vault", "1.0.0", contestVersionHash
+	solve.TraceID, solve.SuiteRef = "trace-acceptance-contest-solve", refs.JudgeSuiteRef
+	solve.SanitizedCodeArchiveName, solve.SanitizedCodeArchiveRef = "submission.tar", refs.ContestSanitizedRef
+	solve.CodeHash, solve.MaxScore, solve.Expectation = contestSubmissionHash, 100, map[string]any{"public": true}
+	contestSolveInput, err := jsonb(solve)
 	if err != nil {
 		return fmt.Errorf("编码解题赛判题输入快照失败: %w", err)
 	}
@@ -381,21 +262,12 @@ ON CONFLICT (tenant_id, task_id, version) DO UPDATE SET passed=EXCLUDED.passed, 
 		acceptanceIDs.ContestJudgeResult, acceptanceIDs.ContestJudgeTask, acceptanceIDs.TenantID, contestSolveDetails); err != nil {
 		return err
 	}
-	battleSnapshot, err := jsonb(map[string]any{
-		"item_code":            acceptanceBattleItemCode,
-		"item_version":         "1.0.0",
-		"trace_id":             "trace-acceptance-battle-judge",
-		"judger_code":          "onchain-assert",
-		"judger_type":          2,
-		"judger_version":       "m3-backend-strategy",
-		"version_hash":         battleVersionHash,
-		"composition_snapshot": battleCompositionSnapshot,
-		"genesis_ref":          evmGenesisRef,
-		"sandbox_source_ref":   "contest:2026:battle:acceptance-001",
-		"timeout_sec":          60,
-		"max_score":            1,
-		"expectation":          acceptanceBattleJudgeExpectation(),
-	})
+	battle := env.onchain
+	battle.ItemCode, battle.ItemVersion, battle.VersionHash = acceptanceBattleItemCode, "1.0.0", battleVersionHash
+	battle.TraceID = "trace-acceptance-battle-judge"
+	battle.SandboxSourceRef, battle.SandboxCompositionDigest = "contest:2026:battle:acceptance-001", env.battle.Digest
+	battle.MaxScore, battle.Expectation = 1, acceptanceBattleJudgeExpectation()
+	battleSnapshot, err := jsonb(battle)
 	if err != nil {
 		return fmt.Errorf("编码对抗判题输入快照失败: %w", err)
 	}
@@ -578,7 +450,7 @@ func acceptanceExperimentTemplateBody(refs acceptanceMaterialRefs) map[string]an
 	}
 }
 
-// acceptanceExperimentTemplateComposition 返回实验模板和实例共同使用的最终组合声明。
+// acceptanceExperimentTemplateComposition 返回验收实验模板、实例和历史沙箱的共同组合声明。
 func acceptanceExperimentTemplateComposition(foundryVersion string) contracts.SandboxCompositionSpec {
 	return contracts.SandboxCompositionSpec{
 		ID: "lab-foundry",
@@ -587,9 +459,9 @@ func acceptanceExperimentTemplateComposition(foundryVersion string) contracts.Sa
 			Code:         "evm-foundry",
 			ImageVersion: foundryVersion,
 		}},
-		WorkspaceRuntimeInstance: "source-chain",
-		Tools:                    []contracts.CompositionComponentRef{{Code: "code-server", Selection: "explicit"}},
-		AccessProfile:            contracts.SandboxAccessExperiment,
+
+		Tools:         []contracts.CompositionComponentRef{{Code: "code-server", Selection: "explicit"}},
+		AccessProfile: contracts.SandboxAccessExperiment,
 	}
 }
 
@@ -774,9 +646,10 @@ ON CONFLICT (id) DO UPDATE SET chapter_id=EXCLUDED.chapter_id, title=EXCLUDED.ti
 
 // acceptanceExperimentComponents 构造与 M7 最终领域模型一致的验收组件 JSON。
 func acceptanceExperimentComponents(envComposition contracts.SandboxCompositionSnapshot, refs acceptanceMaterialRefs) ([]byte, error) {
+	envID := envComposition.Spec.ID
 	return jsonb(map[string]any{
 		"envs": []map[string]any{{
-			"id":                         "lab-foundry",
+			"id":                         envID,
 			"composition_snapshot":       envComposition,
 			"init_code_ref":              refs.InitCodeRef,
 			"init_script_ref":            refs.InitScriptRef,
@@ -786,15 +659,15 @@ func acceptanceExperimentComponents(envComposition contracts.SandboxCompositionS
 			"keep_alive_minutes":         60,
 		}},
 		"checkpoints": []map[string]any{
-			{"id": "withdraw-guard", "item_code": "ctf-reentrancy-vault", "item_version": "1.0.0", "score": 60, "mode": "fresh", "env_id": "lab-foundry"},
-			{"id": "attack-regression", "item_code": "ctf-reentrancy-vault", "item_version": "1.0.0", "score": 40, "mode": "fresh", "env_id": "lab-foundry"},
+			{"id": "withdraw-guard", "item_code": "ctf-reentrancy-vault", "item_version": "1.0.0", "score": 60, "mode": "fresh", "env_id": envID},
+			{"id": "attack-regression", "item_code": "ctf-reentrancy-vault", "item_version": "1.0.0", "score": 40, "mode": "fresh", "env_id": envID},
 		},
 		"sims": []map[string]any{{
 			"id": "gas-metering", "package_code": acceptanceSimPackageCode, "version": acceptanceSimPackageVersion,
 			"seed": 2026061901, "params": map[string]any{"gas_limit": 42_000, "scenario": "classroom-demo"},
 		}},
 		"stages": []map[string]any{
-			{"stage": 1, "title": "漏洞复现与修复", "description": "使用 Foundry 复现可重入攻击并完成修复。", "components": map[string]any{"envs": []string{"lab-foundry"}, "sims": []string{"gas-metering"}}},
+			{"stage": 1, "title": "漏洞复现与修复", "description": "使用 Foundry 复现可重入攻击并完成修复。", "components": map[string]any{"envs": []string{envID}, "sims": []string{"gas-metering"}}},
 		},
 	})
 }
@@ -803,9 +676,9 @@ func acceptanceExperimentComponents(envComposition contracts.SandboxCompositionS
 func acceptanceVulnerabilityComposition(refs acceptanceMaterialRefs) contracts.SandboxCompositionSpec {
 	composition := acceptanceContestComposition(refs, "contest:acceptance:vulnerability", contracts.SandboxAccessVulnerabilityPrevalidate)
 	composition.InitChainSteps = []contracts.CompositionChainStep{
-		{RuntimeInstance: composition.WorkspaceRuntimeInstance, Op: "deploy", Payload: map[string]any{"contract_ref": "vault", "compile": true, "project_dir": "/workspace", "artifact": "out/ReentrancyVault.sol/ReentrancyVault.json"}},
-		{RuntimeInstance: composition.WorkspaceRuntimeInstance, Op: "tx", Payload: map[string]any{"target_ref": "vault", "data": "0xd0e30db0", "value": "2000000000000000000"}},
-		{RuntimeInstance: composition.WorkspaceRuntimeInstance, Op: "deploy", Payload: map[string]any{"contract_ref": "attack", "compile": true, "project_dir": "/workspace", "artifact": "out/ReentrancyProbe.sol/ReentrancyProbe.json", "constructor_args": []map[string]any{{"type": "address", "target_ref": "vault"}}}},
+		{RuntimeInstance: "source-chain", Op: "deploy", Payload: map[string]any{"contract_ref": "vault", "compile": true, "project_dir": "/workspace", "artifact": "out/ReentrancyVault.sol/ReentrancyVault.json"}},
+		{RuntimeInstance: "source-chain", Op: "tx", Payload: map[string]any{"target_ref": "vault", "data": "0xd0e30db0", "value": "2000000000000000000"}},
+		{RuntimeInstance: "source-chain", Op: "deploy", Payload: map[string]any{"contract_ref": "attack", "compile": true, "project_dir": "/workspace", "artifact": "out/ReentrancyProbe.sol/ReentrancyProbe.json", "constructor_args": []map[string]any{{"type": "address", "target_ref": "vault"}}}},
 	}
 	return composition
 }
@@ -892,19 +765,11 @@ func acceptanceBattleChainSteps() []map[string]any {
 }
 
 // seedExperimentRows 写入实验定义、分组、实例、检查点和报告。
-func seedExperimentRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs, reportBucket string) error {
+func seedExperimentRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs, envComposition contracts.SandboxCompositionSnapshot, reportBucket string) error {
 	sourceRef, scopeRef := acceptanceExperimentRefs()
 	groupConfig, err := jsonb(map[string]any{"size": 2, "roles": []string{"leader", "member"}})
 	if err != nil {
 		return fmt.Errorf("编码实验分组配置失败: %w", err)
-	}
-	envSpec := acceptanceExperimentTemplateComposition(refs.FoundryVersion)
-	envComposition, err := acceptanceCompositionSnapshot(ctx, tx, envSpec)
-	if err != nil {
-		return err
-	}
-	if err := seedPublishedComposition(ctx, tx, envComposition); err != nil {
-		return err
 	}
 	components, err := acceptanceExperimentComponents(envComposition, refs)
 	if err != nil {
@@ -938,10 +803,10 @@ ON CONFLICT (tenant_id, group_id, student_id) DO UPDATE SET role=EXCLUDED.role`,
 		}
 	}
 	sandboxRefs, err := jsonb([]experiment.SandboxRef{{
-		ComponentID: "lab-foundry",
-		Stage:       1,
-		SandboxID:   ids.ID(acceptanceIDs.Sandbox),
-		RuntimeCode: "evm-foundry",
+		ComponentID:      envComposition.Spec.ID,
+		Stage:            1,
+		SandboxID:        ids.ID(acceptanceIDs.Sandbox),
+		RuntimeInstances: envComposition.Spec.RuntimeInstances(),
 		Tools: []experiment.SandboxToolDTO{{
 			Code:     "code-server",
 			Kind:     3,
@@ -1078,27 +943,8 @@ ON CONFLICT (id) DO UPDATE SET school_name=EXCLUDED.school_name, school_type=EXC
 }
 
 // seedContestRows 写入解题赛、队伍、提交、榜单和漏洞题素材。
-func seedContestRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs) error {
-	solveComposition := acceptanceContestComposition(refs, "contest:acceptance:solve", contracts.SandboxAccessContestSolve)
-	solveSnapshot, err := acceptanceCompositionSnapshot(ctx, tx, solveComposition)
-	if err != nil {
-		return err
-	}
-	battleComposition := acceptanceContestComposition(refs, "contest:acceptance:battle", contracts.SandboxAccessContestBattle)
-	battleSnapshot, err := acceptanceCompositionSnapshot(ctx, tx, battleComposition)
-	if err != nil {
-		return err
-	}
-	vulnComposition := acceptanceVulnerabilityComposition(refs)
-	vulnSnapshot, err := acceptanceCompositionSnapshot(ctx, tx, vulnComposition)
-	if err != nil {
-		return err
-	}
-	for _, snapshot := range []contracts.SandboxCompositionSnapshot{solveSnapshot, battleSnapshot, vulnSnapshot} {
-		if err := seedPublishedComposition(ctx, tx, snapshot); err != nil {
-			return err
-		}
-	}
+func seedContestRows(ctx context.Context, tx pgx.Tx, refs acceptanceMaterialRefs, env acceptanceEnvironments) error {
+	solveSnapshot, battleSnapshot, vulnSnapshot := env.solve, env.battle, env.vuln
 	solveSnapshotJSON, err := jsonb(solveSnapshot)
 	if err != nil {
 		return fmt.Errorf("编码解题赛组合快照失败: %w", err)

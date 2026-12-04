@@ -106,6 +106,8 @@ runtime:
   adapter_level: 2
   workload:
     env:
+      - name: CHAIMIR_CHAIN_RPC_URL
+        value: http://127.0.0.1:8545
       - name: CHAIMIR_CHAIN_STATE_DIR
         value: /runtime-state
       - name: CHAIMIR_RUNTIME_RPC_PORT
@@ -165,6 +167,8 @@ selftest:
 capability_selftest:
   deploy_payload:
     bytecode: "0x6005600c60003960056000f3600060005500"
+  tx_payload:
+    data: "0x00"
   query_target: chainId
 supply_chain:
   sbom: true

@@ -3,9 +3,10 @@ ARG FABRIC_TOOLS_IMAGE=invalid.invalid/base/fabric-tools:required
 ARG GO_BUILDER_IMAGE=invalid.invalid/base/go-builder:required
 FROM ${FABRIC_TOOLS_IMAGE} AS fabric-tools
 FROM ${GO_BUILDER_IMAGE} AS build
+ARG TARGETARCH
 WORKDIR /src
 COPY server.go .
-RUN GO111MODULE=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/chaimir-fabric-explorer ./server.go
+RUN GO111MODULE=off CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/chaimir-fabric-explorer ./server.go
 
 FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
 

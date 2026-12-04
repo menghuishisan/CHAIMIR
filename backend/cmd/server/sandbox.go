@@ -22,17 +22,19 @@ import (
 
 // SandboxModuleDeps 是 M2 装配所需的依赖。
 type SandboxModuleDeps struct {
-	Router   gin.IRouter
-	Database *db.DB
-	IDs      snowflake.Generator
-	Config   config.SandboxConfig
-	Storage  *storage.Storage
-	K8s      *platformk8s.Client
-	Audit    audit.Writer
-	EventBus eventbus.Bus
-	WSHub    *ws.Hub
-	Auth     *auth.Manager
-	Roles    contracts.IdentityService
+	Router       gin.IRouter
+	Database     *db.DB
+	IDs          snowflake.Generator
+	Config       config.SandboxConfig
+	Files        storage.Service
+	ScanRequired bool
+	Storage      *storage.Storage
+	K8s          *platformk8s.Client
+	Audit        audit.Writer
+	EventBus     eventbus.Bus
+	WSHub        *ws.Hub
+	Auth         *auth.Manager
+	Roles        contracts.IdentityService
 }
 
 // RegisterSandboxModule 构造沙箱 store/service/orchestrator,注册路由与后台回收任务。
@@ -40,15 +42,17 @@ func RegisterSandboxModule(addTasks func(...background.Task), deps SandboxModule
 	store := sandbox.NewStore(deps.Database)
 	orchestrator := sandbox.NewK8sOrchestrator(deps.K8s, deps.Config)
 	svc, err := sandbox.NewService(sandbox.ServiceDeps{
-		Store:        store,
-		IDs:          deps.IDs,
-		Config:       deps.Config,
-		Storage:      deps.Storage,
-		Orchestrator: orchestrator,
-		Audit:        deps.Audit,
-		Identity:     deps.Roles,
-		EventBus:     deps.EventBus,
-		WSHub:        deps.WSHub,
+		Store:                store,
+		IDs:                  deps.IDs,
+		Config:               deps.Config,
+		Storage:              deps.Storage,
+		MaterialFiles:        deps.Files,
+		MaterialScanRequired: deps.ScanRequired,
+		Orchestrator:         orchestrator,
+		Audit:                deps.Audit,
+		Identity:             deps.Roles,
+		EventBus:             deps.EventBus,
+		WSHub:                deps.WSHub,
 	})
 	if err != nil {
 		return nil, err
@@ -60,6 +64,11 @@ func RegisterSandboxModule(addTasks func(...background.Task), deps SandboxModule
 		return nil, err
 	}
 	addTasks(
+		background.Task{
+			Name:     "sandbox.runtime_catalog",
+			Interval: time.Duration(deps.Config.RecyclePollIntervalSeconds) * time.Second,
+			Run:      svc.ReconcileRuntimeCatalogOnce,
+		},
 		background.Task{
 			Name:     "sandbox.recycle",
 			Interval: time.Duration(deps.Config.RecyclePollIntervalSeconds) * time.Second,

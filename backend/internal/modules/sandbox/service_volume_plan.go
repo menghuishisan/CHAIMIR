@@ -26,6 +26,9 @@ func (d planVolumeDomain) claimName() string { return volumeClaimName(d.Owner, d
 
 func toolVolumeSource(plan CreateSandboxPlan, tool Tool) (string, AdapterSpec, error) {
 	source := tool.ResourceSpec.VolumeSource
+	if source == "workspace" {
+		return "environment", plan.Workspace.adapter(), nil
+	}
 	if source == "self" {
 		return "tool-" + tool.Code, toolStateAdapter(), nil
 	}
@@ -75,6 +78,7 @@ func allVolumeDomainsForPlan(plan CreateSandboxPlan) []planVolumeDomain {
 			}
 		}
 	}
+	appendDomains("environment", plan.Workspace.adapter())
 	for _, runtime := range plan.Runtimes {
 		appendDomains("runtime-"+runtime.InstanceCode, runtime.Runtime.AdapterSpec)
 	}
@@ -88,6 +92,9 @@ func allVolumeDomainsForPlan(plan CreateSandboxPlan) []planVolumeDomain {
 
 func persistentVolumeDomains(plan CreateSandboxPlan) []planVolumeDomain {
 	shared := sharedVolumeDomainsForPlan(plan)
+	if len(plan.Workspace.PublicAssets) > 0 {
+		shared[volumeClaimName("environment", VolumeDomainPublicAssets)] = true
+	}
 	for _, runtime := range plan.Runtimes {
 		for _, asset := range runtime.Runtime.AdapterSpec.InitAssets {
 			shared[volumeClaimName("runtime-"+runtime.InstanceCode, asset.TargetDomain)] = true
@@ -115,14 +122,14 @@ func sharedVolumeDomainsForPlan(plan CreateSandboxPlan) map[string]bool {
 		previousPod[name] = podName
 	}
 	for _, pod := range podGroupForPlan(plan) {
-		runtime, ok := runtimePlanForPod(plan, pod.Name)
+		owner, adapter, ok := workloadForPod(plan, pod.Name)
 		if !ok {
 			continue
 		}
 		for _, component := range slices.Concat(pod.InitContainers, pod.Containers) {
-			for _, mount := range volumeMountsForContainer(runtime.Runtime.AdapterSpec, component) {
-				if _, declared := volumeDomainByName(runtime.Runtime.AdapterSpec, mount.Name); declared {
-					add("runtime-"+runtime.InstanceCode, mount.Name, pod.Name)
+			for _, mount := range volumeMountsForContainer(adapter, component) {
+				if _, declared := volumeDomainByName(adapter, mount.Name); declared {
+					add(owner, mount.Name, pod.Name)
 				}
 			}
 		}
@@ -131,6 +138,8 @@ func sharedVolumeDomainsForPlan(plan CreateSandboxPlan) map[string]bool {
 		owner := "runtime-" + strings.TrimPrefix(tool.ResourceSpec.VolumeSource, "runtime:")
 		if tool.ResourceSpec.VolumeSource == "self" {
 			owner = "tool-" + tool.Code
+		} else if tool.ResourceSpec.VolumeSource == "workspace" {
+			owner = "environment"
 		}
 		for _, component := range tool.ResourceSpec.Components {
 			for _, raw := range component.MountDomains {
@@ -142,13 +151,14 @@ func sharedVolumeDomainsForPlan(plan CreateSandboxPlan) map[string]bool {
 	return shared
 }
 
+func (d planVolumeDomain) snapshotEligible(enabled bool) bool {
+	return d.Spec.Name != VolumeDomainJudgePrivate && (d.Spec.SnapshotScope == VolumeSnapshotAlways || enabled && d.Spec.SnapshotScope == VolumeSnapshotEnabled)
+}
+
 func snapshotDomainsForPlan(plan CreateSandboxPlan) []string {
 	var domains []string
 	for _, domain := range persistentVolumeDomains(plan) {
-		if domain.Spec.Name == VolumeDomainJudgePrivate || domain.Spec.SnapshotScope == VolumeSnapshotNever {
-			continue
-		}
-		if domain.Spec.SnapshotScope == VolumeSnapshotAlways || plan.Sandbox.SnapshotEnabled && domain.Spec.SnapshotScope == VolumeSnapshotEnabled {
+		if domain.snapshotEligible(plan.Sandbox.SnapshotEnabled) {
 			domains = append(domains, domain.claimName())
 		}
 	}
@@ -172,12 +182,9 @@ func compileToolVolumeSource(spec contracts.SandboxCompositionSpec, tool *Tool, 
 		return nil
 	}
 	if source == "workspace" {
-		if _, exists := runtimes[spec.WorkspaceRuntimeInstance]; !exists {
-			return fmt.Errorf("组件 %s 的公开材料缺少工作区运行时", tool.Code)
-		}
-		tool.ResourceSpec.VolumeSource = "runtime:" + spec.WorkspaceRuntimeInstance
 		return nil
 	}
+
 	bindingName, ok := strings.CutPrefix(source, "binding:")
 	if !ok || bindingName == "" {
 		return fmt.Errorf("组件 %s 必须声明有效的卷来源", tool.Code)

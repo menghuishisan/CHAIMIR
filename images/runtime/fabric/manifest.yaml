@@ -81,6 +81,8 @@ resources:
   memory_limit: 4Gi
   ephemeral_storage_limit: 4Gi
 build:
+  sources:
+    FABRIC_TOOLS_IMAGE: base/fabric-tools
   context: images/runtime/fabric
   dockerfile: Dockerfile
 selftest:

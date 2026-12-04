@@ -209,4 +209,5 @@ const (
 	ChainOperationTransaction = "transaction"
 	// ChainOperationQuery 表示标准链能力的查询动作。
 	ChainOperationQuery = "query"
+	chainOperationReset = "reset"
 )

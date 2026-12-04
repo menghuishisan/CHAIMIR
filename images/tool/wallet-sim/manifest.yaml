@@ -92,7 +92,7 @@ selftest:
   commands:
     - name: wallet-signature
       command:
-        - python
+        - python3.13
         - -c
         - "import importlib.util; spec=importlib.util.spec_from_file_location('wallet_sim','/app/wallet_sim.py'); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); r=m.sign_message('chaimir-selftest'); assert r['address'].lower()==r['recovered_address'].lower(); assert r['signature'].startswith('0x')"
 supply_chain:

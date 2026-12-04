@@ -86,11 +86,13 @@ type OrchestrationCatalogResponse struct {
 
 // CatalogRuntimeResponse 是编排目录里的单个运行时,镜像版本内联返回避免调用方 N+1。
 type CatalogRuntimeResponse struct {
-	Code         string                        `json:"code"`
-	Name         string                        `json:"name"`
-	Eco          string                        `json:"eco"`
-	Images       []CatalogRuntimeImageResponse `json:"images"`
-	Capabilities CapabilityConstraints         `json:"capabilities"`
+	CanResetForInit bool                          `json:"can_reset_for_init"`
+	ChainOperations []string                      `json:"chain_operations"`
+	Code            string                        `json:"code"`
+	Name            string                        `json:"name"`
+	Eco             string                        `json:"eco"`
+	Images          []CatalogRuntimeImageResponse `json:"images"`
+	Capabilities    CapabilityConstraints         `json:"capabilities"`
 }
 
 // CatalogRuntimeImageResponse 是编排目录里的镜像版本,不含镜像地址与预拉取状态。
@@ -166,7 +168,7 @@ type QuotaRequest struct {
 
 // PrepullResponse 描述镜像预拉取状态响应。
 type PrepullResponse struct {
-	ImageID           ids.ID `json:"image_id"`
+	TargetKey         string `json:"target_key"`
 	CompositionDigest string `json:"composition_digest"`
 	PrepullStatus     int16  `json:"prepull_status"`
 	DesiredNodes      int32  `json:"desired_nodes"`
@@ -197,19 +199,18 @@ type RuntimeSelftestResponse struct {
 
 // SandboxResponse 描述用户侧可见的沙箱状态,不暴露 Kubernetes Namespace 等内部资源名。
 type SandboxResponse struct {
-	SandboxID           ids.ID                          `json:"sandbox_id"`
-	TenantID            ids.ID                          `json:"tenant_id"`
-	SourceRef           string                          `json:"source_ref"`
-	OwnerAccountID      ids.ID                          `json:"owner_account_id"`
-	RuntimeCode         string                          `json:"runtime_code"`
-	RuntimeImageVersion string                          `json:"runtime_image_version"`
-	RuntimeInstances    []string                        `json:"runtime_instances"`
-	Phase               int16                           `json:"phase"`
-	Status              int16                           `json:"status"`
-	ToolAccess          []contracts.SandboxToolAccess   `json:"tool_access"`
-	Capabilities        contracts.SandboxCapabilities   `json:"capabilities"`
-	ResourceUsage       *contracts.SandboxResourceUsage `json:"resource_usage"`
-	WorkspaceRevision   int64                           `json:"workspace_revision"`
+	SandboxID      ids.ID `json:"sandbox_id"`
+	TenantID       ids.ID `json:"tenant_id"`
+	SourceRef      string `json:"source_ref"`
+	OwnerAccountID ids.ID `json:"owner_account_id"`
+
+	RuntimeInstances  []string                        `json:"runtime_instances"`
+	Phase             int16                           `json:"phase"`
+	Status            int16                           `json:"status"`
+	ToolAccess        []contracts.SandboxToolAccess   `json:"tool_access"`
+	Capabilities      contracts.SandboxCapabilities   `json:"capabilities"`
+	ResourceUsage     *contracts.SandboxResourceUsage `json:"resource_usage"`
+	WorkspaceRevision int64                           `json:"workspace_revision"`
 }
 
 // FileSaveResponse 描述立即保存工作区后的对象引用和内容哈希。

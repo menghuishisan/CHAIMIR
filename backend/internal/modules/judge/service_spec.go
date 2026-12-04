@@ -63,7 +63,7 @@ func (s JudgerResourceSpec) MarshalJSON() ([]byte, error) {
 }
 
 // parseJudgerExecutionSpec 解析并校验平台管理员提交的执行策略。
-func parseJudgerExecutionSpec(raw []byte, typ int16, runtimeRequired bool) (JudgerExecutionSpec, error) {
+func parseJudgerExecutionSpec(raw []byte, typ int16, hasChain bool) (JudgerExecutionSpec, error) {
 	spec := JudgerExecutionSpec{}
 	if len(raw) > 0 {
 		if err := jsonx.DecodeStrictKnownFields(raw, &spec); err != nil {
@@ -73,10 +73,8 @@ func parseJudgerExecutionSpec(raw []byte, typ int16, runtimeRequired bool) (Judg
 	if spec.TimeoutSec < 0 || spec.MaxRetries < 0 {
 		return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
 	}
-	if runtimeRequired || typ == JudgerTypeTestcase || typ == JudgerTypeOnchainAssert || typ == JudgerTypeStaticScan {
-		if strings.TrimSpace(spec.GenesisRef) == "" {
-			return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
-		}
+	if hasChain != (strings.TrimSpace(spec.GenesisRef) != "") {
+		return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
 	}
 	if typ == JudgerTypeTestcase || typ == JudgerTypeStaticScan {
 		if !workload.ValidNonShellCommand(spec.Command) {
@@ -117,7 +115,7 @@ func parseJudgerResourceSpec(raw []byte, typ int16, runtimeRequired bool) (Judge
 		return spec, nil
 	}
 	digest, err := contracts.CanonicalSnapshotDigest(spec.CompositionSnapshot)
-	if err != nil || digest != spec.CompositionSnapshot.Digest || spec.CompositionSnapshot.Spec.AccessProfile != contracts.SandboxAccessJudgePrivate || strings.TrimSpace(spec.GenesisRef) == "" {
+	if err != nil || digest != spec.CompositionSnapshot.Digest || spec.CompositionSnapshot.Spec.AccessProfile != contracts.SandboxAccessJudgePrivate || !validJudgerChains(typ, runtimeRequired, spec.CompositionSnapshot.Spec) || (len(spec.CompositionSnapshot.Spec.Runtimes) > 0) != (strings.TrimSpace(spec.GenesisRef) != "") {
 		return JudgerResourceSpec{}, apperr.ErrJudgerConfigInvalid
 	}
 	if typ == JudgerTypeTestcase || typ == JudgerTypeStaticScan {
@@ -143,7 +141,7 @@ func validateJudgerRequest(req JudgerRequest) (JudgerExecutionSpec, error) {
 		return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
 	}
 	if judgerNeedsSandbox(req.Type, req.RuntimeRequired) {
-		if strings.TrimSpace(req.Composition.ID) == "" || len(req.Composition.Runtimes) == 0 || req.Composition.AccessProfile != contracts.SandboxAccessJudgePrivate {
+		if !validJudgerChains(req.Type, req.RuntimeRequired, req.Composition) || strings.TrimSpace(req.Composition.ID) == "" || req.Composition.AccessProfile != contracts.SandboxAccessJudgePrivate {
 			return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
 		}
 		for _, runtime := range req.Composition.Runtimes {
@@ -154,7 +152,11 @@ func validateJudgerRequest(req JudgerRequest) (JudgerExecutionSpec, error) {
 	} else if strings.TrimSpace(req.Composition.ID) != "" || len(req.Composition.Runtimes) != 0 {
 		return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
 	}
-	return parseJudgerExecutionSpec(req.ResourceSpec, req.Type, req.RuntimeRequired)
+	return parseJudgerExecutionSpec(req.ResourceSpec, req.Type, len(req.Composition.Runtimes) > 0)
+}
+
+func validJudgerChains(typ int16, runtimeRequired bool, spec contracts.SandboxCompositionSpec) bool {
+	return !(runtimeRequired || typ == JudgerTypeOnchainAssert) || len(spec.Runtimes) > 0
 }
 
 // judgerNeedsSandbox 统一判定判题器是否必须冻结 M2 judge-private 环境快照。

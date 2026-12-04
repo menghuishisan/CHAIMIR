@@ -31,7 +31,7 @@ func (s *Service) RunPlatformSelftest(ctx context.Context, req contracts.Sandbox
 	if err != nil {
 		return err
 	}
-	execTarget, err := materializePlatformSelftestExecTarget(req.ExecTarget, req.CompositionSnapshot.Spec.WorkspaceRuntimeInstance)
+	execTarget, err := privateExecutionTarget(req.ExecTarget, req.CompositionSnapshot)
 	if err != nil {
 		return err
 	}
@@ -52,7 +52,7 @@ func (s *Service) RunPlatformSelftest(ctx context.Context, req contracts.Sandbox
 	operationCtx, operationCancel := context.WithTimeout(ctx, time.Duration(req.TimeoutSec)*time.Second)
 	defer operationCancel()
 	started := time.Now()
-	archives, runErr := s.prepareRuntimeInitArchives(operationCtx, sb, plan.Runtimes)
+	archives, runErr := s.prepareInitArchives(operationCtx, sb, plan.Workspace.PublicAssets, plan.Runtimes)
 	if runErr == nil {
 		runErr = s.orchestrator.CreateSandboxResources(operationCtx, plan, archives)
 	}
@@ -114,14 +114,15 @@ func logPlatformSelftestStage(ctx context.Context, stage string, started time.Ti
 	slog.Default().LogAttrs(ctx, slog.LevelInfo, "platform sandbox selftest stage completed", logging.AttrsFromContext(ctx, attrs...)...)
 }
 
-// materializePlatformSelftestExecTarget 将判题器 manifest 的声明式 Pod 名绑定到本次组合实例。
-// manifest 只声明 sandbox/testcase-evm 这类稳定目标,实际沙箱必须使用 source-chain-sandbox 等实例化名称。
-func materializePlatformSelftestExecTarget(target, workspaceInstance string) (string, error) {
-	if !safeExecTarget(strings.TrimSpace(target)) || strings.TrimSpace(workspaceInstance) == "" {
-		return "", apperr.ErrSandboxContractRequestInvalid
+func privateExecutionTarget(target string, snapshot contracts.SandboxCompositionSnapshot) (string, error) {
+	if safeExecTarget(target) {
+		for _, component := range snapshot.PrivateSidecars {
+			if target == "workspace/"+component.Name {
+				return target, nil
+			}
+		}
 	}
-	parts := strings.SplitN(strings.TrimSpace(target), "/", 2)
-	return runtimePodName(workspaceInstance, parts[0]) + "/" + parts[1], nil
+	return "", apperr.ErrSandboxContractRequestInvalid
 }
 
 // validatePlatformSelftestRequest 校验平台自检只能执行完整 argv,并限制在判题私有组合内。

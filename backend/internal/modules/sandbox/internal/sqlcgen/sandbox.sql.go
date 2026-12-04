@@ -383,6 +383,31 @@ func (q *Queries) CompleteSandboxRecycle(ctx context.Context, arg CompleteSandbo
 	return result.RowsAffected(), nil
 }
 
+const compositionPrepullReady = `-- name: CompositionPrepullReady :one
+WITH locked_proofs AS MATERIALIZED (
+    SELECT status
+    FROM sandbox_composition_prepull
+    WHERE composition_digest = $1 AND target_key = $2
+    ORDER BY id
+    FOR SHARE
+)
+SELECT coalesce(bool_and(status = 2), false)::boolean AS ready
+FROM locked_proofs
+`
+
+type CompositionPrepullReadyParams struct {
+	CompositionDigest string `json:"composition_digest"`
+	TargetKey         string `json:"target_key"`
+}
+
+// 在子查询锁定证明后聚合，防止创建事务内证明被并发撤销。
+func (q *Queries) CompositionPrepullReady(ctx context.Context, arg CompositionPrepullReadyParams) (bool, error) {
+	row := q.db.QueryRow(ctx, compositionPrepullReady, arg.CompositionDigest, arg.TargetKey)
+	var ready bool
+	err := row.Scan(&ready)
+	return ready, err
+}
+
 const countActiveSandboxes = `-- name: CountActiveSandboxes :one
 SELECT COUNT(*)::bigint
 FROM sandbox
@@ -652,15 +677,6 @@ func (q *Queries) CreateSandboxRecycleOutbox(ctx context.Context, arg CreateSand
 	return i, err
 }
 
-const deleteCompositionPrepullByRuntimeImage = `-- name: DeleteCompositionPrepullByRuntimeImage :exec
-DELETE FROM sandbox_composition_prepull WHERE runtime_image_id = $1
-`
-
-func (q *Queries) DeleteCompositionPrepullByRuntimeImage(ctx context.Context, runtimeImageID int64) error {
-	_, err := q.db.Exec(ctx, deleteCompositionPrepullByRuntimeImage, runtimeImageID)
-	return err
-}
-
 const disableRuntimeImage = `-- name: DisableRuntimeImage :one
 UPDATE runtime_image
 SET status = 2
@@ -827,60 +843,25 @@ func (q *Queries) FinishRuntimeSelftest(ctx context.Context, arg FinishRuntimeSe
 	return i, err
 }
 
-const getCompositionPrepullForShare = `-- name: GetCompositionPrepullForShare :one
-SELECT id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
-       desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
-FROM sandbox_composition_prepull
-WHERE runtime_image_id = $1 AND composition_digest = $2
-FOR SHARE
-`
-
-type GetCompositionPrepullForShareParams struct {
-	RuntimeImageID    int64  `json:"runtime_image_id"`
-	CompositionDigest string `json:"composition_digest"`
-}
-
-func (q *Queries) GetCompositionPrepullForShare(ctx context.Context, arg GetCompositionPrepullForShareParams) (SandboxCompositionPrepull, error) {
-	row := q.db.QueryRow(ctx, getCompositionPrepullForShare, arg.RuntimeImageID, arg.CompositionDigest)
-	var i SandboxCompositionPrepull
-	err := row.Scan(
-		&i.ID,
-		&i.RuntimeImageID,
-		&i.CompositionDigest,
-		&i.Status,
-		&i.AttemptID,
-		&i.DaemonsetName,
-		&i.ImageClosure,
-		&i.DesiredNodes,
-		&i.ReadyNodes,
-		&i.Detail,
-		&i.StartedAt,
-		&i.CompletedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
 const getCompositionPrepullForUpdate = `-- name: GetCompositionPrepullForUpdate :one
-SELECT id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
+SELECT id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
        desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
 FROM sandbox_composition_prepull
-WHERE runtime_image_id = $1 AND composition_digest = $2
+WHERE target_key = $1 AND composition_digest = $2
 FOR UPDATE
 `
 
 type GetCompositionPrepullForUpdateParams struct {
-	RuntimeImageID    int64  `json:"runtime_image_id"`
+	TargetKey         string `json:"target_key"`
 	CompositionDigest string `json:"composition_digest"`
 }
 
 func (q *Queries) GetCompositionPrepullForUpdate(ctx context.Context, arg GetCompositionPrepullForUpdateParams) (SandboxCompositionPrepull, error) {
-	row := q.db.QueryRow(ctx, getCompositionPrepullForUpdate, arg.RuntimeImageID, arg.CompositionDigest)
+	row := q.db.QueryRow(ctx, getCompositionPrepullForUpdate, arg.TargetKey, arg.CompositionDigest)
 	var i SandboxCompositionPrepull
 	err := row.Scan(
 		&i.ID,
-		&i.RuntimeImageID,
+		&i.TargetKey,
 		&i.CompositionDigest,
 		&i.Status,
 		&i.AttemptID,
@@ -1065,7 +1046,7 @@ type GetRuntimeImageByIDForUpdateParams struct {
 	RuntimeID int64 `json:"runtime_id"`
 }
 
-// 开始预拉取前先锁定证明行;运行时或工具变更事务必须等本次闭包快照落为 running 后再执行失效。
+// 镜像停用在同一事务内锁定准入记录并撤销引用它的组合证明。
 func (q *Queries) GetRuntimeImageByIDForUpdate(ctx context.Context, arg GetRuntimeImageByIDForUpdateParams) (RuntimeImage, error) {
 	row := q.db.QueryRow(ctx, getRuntimeImageByIDForUpdate, arg.ID, arg.RuntimeID)
 	var i RuntimeImage
@@ -1236,56 +1217,28 @@ func (q *Queries) GetSandboxForUpdate(ctx context.Context, arg GetSandboxForUpda
 	return i, err
 }
 
-const getSavedSandboxBySourceRef = `-- name: GetSavedSandboxBySourceRef :one
-SELECT id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+const getSavedWorkspaceKey = `-- name: GetSavedWorkspaceKey :one
+SELECT code_storage_key
 FROM sandbox
-WHERE tenant_id = $1 AND source_ref = $2 AND code_storage_key IS NOT NULL AND code_storage_key <> '' AND code_hash IS NOT NULL AND code_hash <> ''
+WHERE tenant_id = $1 AND source_ref = $2
+    AND (CASE WHEN $3::text = '' THEN scope_ref = source_ref
+              ELSE scope_ref <> source_ref AND composition_snapshot->'spec'->>'id' = $3::text END)
+    AND code_storage_key <> '' AND code_hash IS NOT NULL AND code_hash <> ''
 ORDER BY created_at DESC, id DESC LIMIT 1
 `
 
-type GetSavedSandboxBySourceRefParams struct {
-	TenantID  int64  `json:"tenant_id"`
-	SourceRef string `json:"source_ref"`
+type GetSavedWorkspaceKeyParams struct {
+	TenantID    int64  `json:"tenant_id"`
+	SourceRef   string `json:"source_ref"`
+	ComponentID string `json:"component_id"`
 }
 
 // 回收保留持久化代码指针，重建中断后仍可从同一稳定来源恢复。
-func (q *Queries) GetSavedSandboxBySourceRef(ctx context.Context, arg GetSavedSandboxBySourceRefParams) (Sandbox, error) {
-	row := q.db.QueryRow(ctx, getSavedSandboxBySourceRef, arg.TenantID, arg.SourceRef)
-	var i Sandbox
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.Namespace,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.CompositionDigest,
-		&i.CompositionSnapshot,
-		&i.AccessProfile,
-		&i.OwnerAccountID,
-		&i.SharedAccountIds,
-		&i.Phase,
-		&i.Status,
-		&i.KeepAlive,
-		&i.SnapshotEnabled,
-		&i.CodeStorageKey,
-		&i.CodeHash,
-		&i.RecycleSaved,
-		&i.WorkspaceRevision,
-		&i.InitCodeRef,
-		&i.InitScriptRef,
-		&i.SnapshotRef,
-		&i.SnapshotDomains,
-		&i.SnapshotCreatedAt,
-		&i.SnapshotExpireAt,
-		&i.KeepAliveUntil,
-		&i.LastActiveAt,
-		&i.ExpireAt,
-		&i.ResourceLeaseToken,
-		&i.ResourceLeaseUntil,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+func (q *Queries) GetSavedWorkspaceKey(ctx context.Context, arg GetSavedWorkspaceKeyParams) (string, error) {
+	row := q.db.QueryRow(ctx, getSavedWorkspaceKey, arg.TenantID, arg.SourceRef, arg.ComponentID)
+	var code_storage_key string
+	err := row.Scan(&code_storage_key)
+	return code_storage_key, err
 }
 
 const getTenantQuota = `-- name: GetTenantQuota :one
@@ -1384,30 +1337,88 @@ func (q *Queries) GetToolByCodeForUpdate(ctx context.Context, code string) (Tool
 	return i, err
 }
 
-const invalidateCompositionPrepullByRuntime = `-- name: InvalidateCompositionPrepullByRuntime :exec
+const invalidateCompositionPrepullByComponent = `-- name: InvalidateCompositionPrepullByComponent :exec
 UPDATE sandbox_composition_prepull p
-SET status = 1, detail = $2, completed_at = NULL, updated_at = now()
-FROM runtime_image i
-WHERE p.runtime_image_id = i.id AND p.status <> 1
-  AND (i.runtime_id = $1 OR EXISTS (
-    SELECT 1 FROM sandbox_composition c
-    WHERE c.composition_digest = p.composition_digest
-      AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('runtime_id', $1::bigint))
-  ))
+SET status = 1, detail = $1, completed_at = NULL, updated_at = now()
+FROM sandbox_composition c
+WHERE c.composition_digest = p.composition_digest AND p.status <> 1
+  AND c.snapshot->'components' @> jsonb_build_array(jsonb_build_object('code', $2::text))
 `
 
-type InvalidateCompositionPrepullByRuntimeParams struct {
-	RuntimeID int64  `json:"runtime_id"`
-	Detail    []byte `json:"detail"`
+type InvalidateCompositionPrepullByComponentParams struct {
+	Detail        []byte `json:"detail"`
+	ComponentCode string `json:"component_code"`
 }
 
-func (q *Queries) InvalidateCompositionPrepullByRuntime(ctx context.Context, arg InvalidateCompositionPrepullByRuntimeParams) error {
-	_, err := q.db.Exec(ctx, invalidateCompositionPrepullByRuntime, arg.RuntimeID, arg.Detail)
+func (q *Queries) InvalidateCompositionPrepullByComponent(ctx context.Context, arg InvalidateCompositionPrepullByComponentParams) error {
+	_, err := q.db.Exec(ctx, invalidateCompositionPrepullByComponent, arg.Detail, arg.ComponentCode)
 	return err
 }
 
+const invalidateCompositionPrepullByRuntime = `-- name: InvalidateCompositionPrepullByRuntime :exec
+UPDATE sandbox_composition_prepull p
+SET status = 1, detail = $1, completed_at = NULL, updated_at = now()
+FROM sandbox_composition c
+WHERE c.composition_digest = p.composition_digest AND p.status <> 1
+  AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('runtime_id', $2::bigint))
+`
+
+type InvalidateCompositionPrepullByRuntimeParams struct {
+	Detail    []byte `json:"detail"`
+	RuntimeID int64  `json:"runtime_id"`
+}
+
+func (q *Queries) InvalidateCompositionPrepullByRuntime(ctx context.Context, arg InvalidateCompositionPrepullByRuntimeParams) error {
+	_, err := q.db.Exec(ctx, invalidateCompositionPrepullByRuntime, arg.Detail, arg.RuntimeID)
+	return err
+}
+
+const invalidateCompositionPrepullByRuntimeImage = `-- name: InvalidateCompositionPrepullByRuntimeImage :many
+UPDATE sandbox_composition_prepull p
+SET status = 1, completed_at = NULL, updated_at = now()
+FROM sandbox_composition c
+WHERE c.composition_digest = p.composition_digest
+  AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('image_id', $1::bigint))
+RETURNING p.id, p.target_key, p.composition_digest, p.status, p.attempt_id, p.daemonset_name, p.image_closure, p.desired_nodes, p.ready_nodes, p.detail, p.started_at, p.completed_at, p.created_at, p.updated_at
+`
+
+func (q *Queries) InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, dollar_1 int64) ([]SandboxCompositionPrepull, error) {
+	rows, err := q.db.Query(ctx, invalidateCompositionPrepullByRuntimeImage, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SandboxCompositionPrepull{}
+	for rows.Next() {
+		var i SandboxCompositionPrepull
+		if err := rows.Scan(
+			&i.ID,
+			&i.TargetKey,
+			&i.CompositionDigest,
+			&i.Status,
+			&i.AttemptID,
+			&i.DaemonsetName,
+			&i.ImageClosure,
+			&i.DesiredNodes,
+			&i.ReadyNodes,
+			&i.Detail,
+			&i.StartedAt,
+			&i.CompletedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCatalogRuntimes = `-- name: ListCatalogRuntimes :many
-SELECT r.code AS runtime_code, r.name AS runtime_name, r.eco, r.adapter_spec,
+SELECT r.code AS runtime_code, r.name AS runtime_name, r.eco, r.adapter_level, r.capability_impl, r.plugin_ref, r.adapter_spec,
        i.version AS image_version
 FROM runtime r
 JOIN runtime_image i
@@ -1418,11 +1429,14 @@ ORDER BY r.code, i.version DESC
 `
 
 type ListCatalogRuntimesRow struct {
-	RuntimeCode  string `json:"runtime_code"`
-	RuntimeName  string `json:"runtime_name"`
-	Eco          string `json:"eco"`
-	AdapterSpec  []byte `json:"adapter_spec"`
-	ImageVersion string `json:"image_version"`
+	RuntimeCode    string      `json:"runtime_code"`
+	RuntimeName    string      `json:"runtime_name"`
+	Eco            string      `json:"eco"`
+	AdapterLevel   int16       `json:"adapter_level"`
+	CapabilityImpl pgtype.Text `json:"capability_impl"`
+	PluginRef      pgtype.Text `json:"plugin_ref"`
+	AdapterSpec    []byte      `json:"adapter_spec"`
+	ImageVersion   string      `json:"image_version"`
 }
 
 // 目录提供已自检且可用的运行时与可用镜像版本；完整组合的预拉取证明在启动前校验。
@@ -1441,6 +1455,9 @@ func (q *Queries) ListCatalogRuntimes(ctx context.Context) ([]ListCatalogRuntime
 			&i.RuntimeCode,
 			&i.RuntimeName,
 			&i.Eco,
+			&i.AdapterLevel,
+			&i.CapabilityImpl,
+			&i.PluginRef,
 			&i.AdapterSpec,
 			&i.ImageVersion,
 		); err != nil {
@@ -1937,6 +1954,78 @@ func (q *Queries) ListTools(ctx context.Context) ([]Tool, error) {
 	return items, nil
 }
 
+const lockCompositionImages = `-- name: LockCompositionImages :many
+SELECT id FROM runtime_image WHERE id = ANY($1::bigint[]) ORDER BY id FOR SHARE
+`
+
+func (q *Queries) LockCompositionImages(ctx context.Context, imageIds []int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, lockCompositionImages, imageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockCompositionRuntimes = `-- name: LockCompositionRuntimes :many
+SELECT id FROM runtime WHERE id = ANY($1::bigint[]) ORDER BY id FOR SHARE
+`
+
+func (q *Queries) LockCompositionRuntimes(ctx context.Context, runtimeIds []int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, lockCompositionRuntimes, runtimeIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockCompositionTools = `-- name: LockCompositionTools :many
+SELECT id FROM tool WHERE id = ANY($1::bigint[]) ORDER BY id FOR SHARE
+`
+
+func (q *Queries) LockCompositionTools(ctx context.Context, toolIds []int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, lockCompositionTools, toolIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockSandboxChain = `-- name: LockSandboxChain :exec
 SELECT pg_advisory_xact_lock($1::bigint)
 `
@@ -2272,39 +2361,42 @@ func (q *Queries) RevokeSandboxSharedAccount(ctx context.Context, arg RevokeSand
 
 const startCompositionPrepull = `-- name: StartCompositionPrepull :one
 INSERT INTO sandbox_composition_prepull (
-    id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
+    id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
     desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
 )
 VALUES ($1, $2, $3, 4, $4, '', $5, 0, 0, $6, now(), NULL, now(), now())
-ON CONFLICT (runtime_image_id, composition_digest) DO UPDATE
+ON CONFLICT (target_key, composition_digest) DO UPDATE
 SET status = 4, attempt_id = EXCLUDED.attempt_id, daemonset_name = '', image_closure = EXCLUDED.image_closure,
     desired_nodes = 0, ready_nodes = 0, detail = EXCLUDED.detail, started_at = now(), completed_at = NULL, updated_at = now()
-RETURNING id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
+WHERE sandbox_composition_prepull.status <> 4 OR sandbox_composition_prepull.started_at <= $7::timestamptz
+RETURNING id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
           desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
 `
 
 type StartCompositionPrepullParams struct {
-	ID                int64  `json:"id"`
-	RuntimeImageID    int64  `json:"runtime_image_id"`
-	CompositionDigest string `json:"composition_digest"`
-	AttemptID         string `json:"attempt_id"`
-	ImageClosure      []byte `json:"image_closure"`
-	Detail            []byte `json:"detail"`
+	ID                int64              `json:"id"`
+	TargetKey         string             `json:"target_key"`
+	CompositionDigest string             `json:"composition_digest"`
+	AttemptID         string             `json:"attempt_id"`
+	ImageClosure      []byte             `json:"image_closure"`
+	Detail            []byte             `json:"detail"`
+	StaleBefore       pgtype.Timestamptz `json:"stale_before"`
 }
 
 func (q *Queries) StartCompositionPrepull(ctx context.Context, arg StartCompositionPrepullParams) (SandboxCompositionPrepull, error) {
 	row := q.db.QueryRow(ctx, startCompositionPrepull,
 		arg.ID,
-		arg.RuntimeImageID,
+		arg.TargetKey,
 		arg.CompositionDigest,
 		arg.AttemptID,
 		arg.ImageClosure,
 		arg.Detail,
+		arg.StaleBefore,
 	)
 	var i SandboxCompositionPrepull
 	err := row.Scan(
 		&i.ID,
-		&i.RuntimeImageID,
+		&i.TargetKey,
 		&i.CompositionDigest,
 		&i.Status,
 		&i.AttemptID,
@@ -2431,8 +2523,8 @@ const updateCompositionPrepull = `-- name: UpdateCompositionPrepull :one
 UPDATE sandbox_composition_prepull
 SET status = $1::smallint, daemonset_name = $2::text, desired_nodes = $3::int, ready_nodes = $4::int, detail = $5,
     completed_at = CASE WHEN $1::smallint = 2 OR $1::smallint = 3 THEN now() ELSE NULL END, updated_at = now()
-WHERE runtime_image_id = $6::bigint AND composition_digest = $7::text AND status = 4 AND attempt_id = $8::text
-RETURNING id, runtime_image_id, composition_digest, status, attempt_id, daemonset_name, image_closure,
+WHERE target_key = $6::text AND composition_digest = $7::text AND status = 4 AND attempt_id = $8::text
+RETURNING id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
           desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
 `
 
@@ -2442,7 +2534,7 @@ type UpdateCompositionPrepullParams struct {
 	DesiredNodes      int32  `json:"desired_nodes"`
 	ReadyNodes        int32  `json:"ready_nodes"`
 	Detail            []byte `json:"detail"`
-	RuntimeImageID    int64  `json:"runtime_image_id"`
+	TargetKey         string `json:"target_key"`
 	CompositionDigest string `json:"composition_digest"`
 	AttemptID         string `json:"attempt_id"`
 }
@@ -2454,14 +2546,14 @@ func (q *Queries) UpdateCompositionPrepull(ctx context.Context, arg UpdateCompos
 		arg.DesiredNodes,
 		arg.ReadyNodes,
 		arg.Detail,
-		arg.RuntimeImageID,
+		arg.TargetKey,
 		arg.CompositionDigest,
 		arg.AttemptID,
 	)
 	var i SandboxCompositionPrepull
 	err := row.Scan(
 		&i.ID,
-		&i.RuntimeImageID,
+		&i.TargetKey,
 		&i.CompositionDigest,
 		&i.Status,
 		&i.AttemptID,

@@ -24,49 +24,30 @@ import (
 	"chaimir/pkg/logging"
 )
 
-// GetSandboxWorkspaceArchive 返回已保存工作区的内部对象引用,仅供实例重建恢复使用。
-func (s *Service) GetSandboxWorkspaceArchive(ctx context.Context, tenantID, sandboxID int64) (string, error) {
-	if tenantID <= 0 || sandboxID <= 0 {
-		return "", apperr.ErrSandboxContractRequestInvalid
-	}
-	var sb Sandbox
-	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		var err error
-		sb, err = tx.GetSandbox(ctx, tenantID, sandboxID)
-		return err
-	}); err != nil {
-		return "", apperr.ErrSandboxNotFound.WithCause(err)
-	}
-	return s.sandboxWorkspaceArchiveRef(sb)
-}
-
-// FindSavedSandboxWorkspaceArchiveBySourceRef 在每次显式重建时重取持久化指针，不依赖前一请求内存。
+// FindSavedSandboxWorkspaceArchiveBySourceRef 查询单工作区来源的保存历史，不依赖前一代沙箱 ID。
 func (s *Service) FindSavedSandboxWorkspaceArchiveBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (string, error) {
 	sourceRef = strings.TrimSpace(sourceRef)
 	if tenantID <= 0 || !auth.ValidSourceRef(sourceRef) {
 		return "", apperr.ErrSandboxContractRequestInvalid
 	}
-	var sb Sandbox
+	var archive string
 	err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
-		sb, err = tx.GetSavedSandboxBySourceRef(ctx, tenantID, sourceRef)
+		archive, err = s.findSavedWorkspaceArchive(ctx, tx, tenantID, sourceRef, "")
 		return err
 	})
-	if errors.Is(err, apperr.ErrSandboxNotFound) {
-		return "", nil
-	}
+	return archive, err
+}
+
+func (s *Service) findSavedWorkspaceArchive(ctx context.Context, tx TxStore, tenantID int64, sourceRef, componentID string) (string, error) {
+	key, err := tx.GetSavedWorkspaceKey(ctx, tenantID, sourceRef, componentID)
 	if err != nil {
 		return "", apperr.ErrSandboxFilePersistFailed.WithCause(err)
 	}
-	return s.sandboxWorkspaceArchiveRef(sb)
-}
-
-// sandboxWorkspaceArchiveRef 统一构造已保存公开归档引用，不返回初始化私有材料。
-func (s *Service) sandboxWorkspaceArchiveRef(sb Sandbox) (string, error) {
-	if strings.TrimSpace(sb.CodeHash) == "" || strings.TrimSpace(sb.CodeStorageKey) == "" {
+	if key == "" {
 		return "", nil
 	}
-	ref, err := storage.ObjectRefString(s.objectStorage.BucketCode(), sb.CodeStorageKey)
+	ref, err := storage.ObjectRefString(s.objectStorage.BucketCode(), key)
 	if err != nil {
 		return "", apperr.ErrSandboxFilePersistFailed.WithCause(err)
 	}
@@ -86,15 +67,15 @@ func (s *Service) PutSandboxFile(ctx context.Context, req contracts.SandboxFileW
 	if err != nil {
 		return 0, apperr.ErrSandboxFileWriteRequestInvalid.WithCause(err)
 	}
-	sb, runtime, err := s.sandboxRuntimeForSource(ctx, req.TenantID, req.SandboxID, req.SourceRef)
+	sb, workspace, err := s.sandboxWorkspaceForSource(ctx, req.TenantID, req.SandboxID, req.SourceRef)
 	if err != nil {
 		return 0, err
 	}
 	if !sandboxExecAllowed(sb) {
 		return 0, apperr.ErrSandboxStateInvalid
 	}
-	target := path.Join(runtime.AdapterSpec.WorkspaceDir, relative)
-	command := workspaceCommand(runtime.AdapterSpec.WorkspaceOps.WriteFile, runtime.AdapterSpec.WorkspaceDir, target)
+	target := path.Join(workspace.directory, relative)
+	command := workspaceCommand(workspace.ops.WriteFile, workspace.directory, target)
 	var revision int64
 	if err := s.store.TenantTx(ctx, req.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
@@ -112,7 +93,7 @@ func (s *Service) PutSandboxFile(ctx context.Context, req contracts.SandboxFileW
 		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), req.TenantID, req.SandboxID, EventTypeFileSave, detail); err != nil {
 			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 		}
-		if _, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, workspaceExecTarget(runtime), command, content, false); err != nil {
+		if _, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, workspace.ops.ExecTarget, command, content, false); err != nil {
 			return sandboxExecFailure(apperr.ErrSandboxFileInvalid, err, stderr)
 		}
 		return nil
@@ -142,19 +123,19 @@ func (s *Service) PutSandboxPrivateArchive(ctx context.Context, req contracts.Sa
 	if err != nil {
 		return apperr.ErrSandboxPrivateArchiveInvalid.WithCause(err)
 	}
-	sb, runtime, err := s.sandboxRuntimeForSource(ctx, req.TenantID, req.SandboxID, req.SourceRef)
+	sb, runtime, err := s.sandboxEnvironmentForSource(ctx, req.TenantID, req.SandboxID, req.SourceRef)
 	if err != nil {
 		return err
 	}
 	if err := s.markSandboxExecutionActive(ctx, sb); err != nil {
 		return err
 	}
-	domain, ok := volumeDomainByName(runtime.AdapterSpec, req.Domain)
+	domain, ok := volumeDomainByName(runtime.adapter(), req.Domain)
 	if !ok || domain.StudentAccess != VolumeAccessNone || domain.SnapshotScope != VolumeSnapshotNever {
 		return apperr.ErrSandboxPrivateDomainInvalid
 	}
-	command := workspaceCommand(runtime.AdapterSpec.PrivateArchiveOps.UnpackTar, domain.MountPath, domain.MountPath)
-	if _, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, strings.TrimSpace(runtime.AdapterSpec.PrivateArchiveOps.ExecTarget), command, tarball, false); err != nil {
+	command := workspaceCommand(runtime.ArchiveOps.UnpackTar, domain.MountPath, domain.MountPath)
+	if _, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, strings.TrimSpace(runtime.ArchiveOps.ExecTarget), command, tarball, false); err != nil {
 		return sandboxExecFailure(apperr.ErrSandboxPrivateArchiveInvalid, err, stderr)
 	}
 	if err := s.store.TenantTx(ctx, req.TenantID, func(ctx context.Context, tx TxStore) error {
@@ -199,15 +180,15 @@ func (s *Service) ReadSandboxFile(ctx context.Context, tenantID, sandboxID int64
 	if err != nil {
 		return FileReadResponse{}, err
 	}
-	sb, runtime, err := s.sandboxRuntime(ctx, tenantID, sandboxID)
+	sb, workspace, err := s.sandboxWorkspace(ctx, tenantID, sandboxID)
 	if err != nil {
 		return FileReadResponse{}, err
 	}
 	if err := s.markSandboxExecutionActive(ctx, sb); err != nil {
 		return FileReadResponse{}, err
 	}
-	target := path.Join(runtime.AdapterSpec.WorkspaceDir, relative)
-	command := workspaceCommand(runtime.AdapterSpec.WorkspaceOps.ReadFile, runtime.AdapterSpec.WorkspaceDir, target)
+	target := path.Join(workspace.directory, relative)
+	command := workspaceCommand(workspace.ops.ReadFile, workspace.directory, target)
 	var out FileReadResponse
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		// 与公开写入和归档保存共用行锁,避免文件字节与先前读到的版本错配。
@@ -218,7 +199,7 @@ func (s *Service) ReadSandboxFile(ctx context.Context, tenantID, sandboxID int64
 		if locked.Namespace != sb.Namespace || locked.CompositionDigest != sb.CompositionDigest || !sandboxExecAllowed(locked) {
 			return apperr.ErrConflict
 		}
-		stdout, stderr, err := s.orchestrator.Exec(ctx, locked.Namespace, workspaceExecTarget(runtime), command, nil, false)
+		stdout, stderr, err := s.orchestrator.Exec(ctx, locked.Namespace, workspace.ops.ExecTarget, command, nil, false)
 		if err != nil {
 			return sandboxExecFailure(apperr.ErrSandboxFileReadFailed, err, stderr)
 		}
@@ -250,16 +231,16 @@ func (s *Service) ListSandboxFiles(ctx context.Context, tenantID, sandboxID int6
 	if err != nil {
 		return FileListResponse{}, err
 	}
-	sb, runtime, err := s.sandboxRuntime(ctx, tenantID, sandboxID)
+	sb, workspace, err := s.sandboxWorkspace(ctx, tenantID, sandboxID)
 	if err != nil {
 		return FileListResponse{}, err
 	}
 	if err := s.markSandboxExecutionActive(ctx, sb); err != nil {
 		return FileListResponse{}, err
 	}
-	target := path.Join(runtime.AdapterSpec.WorkspaceDir, relative)
-	command := workspaceCommand(runtime.AdapterSpec.WorkspaceOps.ListFiles, runtime.AdapterSpec.WorkspaceDir, target)
-	stdout, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, workspaceExecTarget(runtime), command, nil, false)
+	target := path.Join(workspace.directory, relative)
+	command := workspaceCommand(workspace.ops.ListFiles, workspace.directory, target)
+	stdout, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, workspace.ops.ExecTarget, command, nil, false)
 	if err != nil {
 		return FileListResponse{}, sandboxExecFailure(apperr.ErrSandboxFileListFailed, err, stderr)
 	}
@@ -300,7 +281,7 @@ func (s *Service) SaveSandboxFiles(ctx context.Context, req contracts.SandboxSav
 }
 
 func (s *Service) saveSandboxFilesForSource(ctx context.Context, tenantID, sandboxID int64, sourceRef string) (string, string, error) {
-	sb, _, err := s.sandboxRuntimeForSource(ctx, tenantID, sandboxID, sourceRef)
+	sb, _, err := s.sandboxWorkspaceForSource(ctx, tenantID, sandboxID, sourceRef)
 	if err != nil {
 		return "", "", err
 	}
@@ -320,12 +301,12 @@ func (s *Service) persistSandboxFiles(ctx context.Context, sb Sandbox) (contract
 	ctx, cancel := context.WithTimeout(ctx, timeDurationSeconds(s.cfg.ExecTimeoutSeconds))
 	defer cancel()
 	tenantID, sandboxID := sb.TenantID, sb.ID
-	var runtime Runtime
+	var workspace workspaceExecution
 	var err error
 	if sb.resourceLeaseToken == "" {
-		runtime, _, err = s.workspaceRuntimeForSandbox(ctx, sb)
+		workspace, err = s.workspaceForSandbox(ctx, sb)
 	} else {
-		runtime, _, err = workspaceRuntimeSnapshot(sb)
+		workspace, err = workspaceExecutionSnapshot(sb)
 	}
 	if err != nil {
 		return contracts.SandboxWorkspaceSave{}, err
@@ -343,8 +324,8 @@ func (s *Service) persistSandboxFiles(ctx context.Context, sb Sandbox) (contract
 		if !sandboxWorkspaceSaveAllowed(locked, sb.resourceLeaseToken) {
 			return apperr.ErrSandboxStateInvalid
 		}
-		command := workspaceCommand(runtime.AdapterSpec.WorkspaceOps.PackTar, runtime.AdapterSpec.WorkspaceDir, runtime.AdapterSpec.WorkspaceDir)
-		target := workspaceExecTarget(runtime)
+		command := workspaceCommand(workspace.ops.PackTar, workspace.directory, workspace.directory)
+		target := workspace.ops.ExecTarget
 		if sb.resourceLeaseToken != "" {
 			target = workspaceArchiveExecTarget(sb)
 		}
@@ -390,7 +371,7 @@ func (s *Service) persistSandboxFiles(ctx context.Context, sb Sandbox) (contract
 
 // SaveSandboxFilesForOwner 校验操作者归属后立即持久化工作区。
 func (s *Service) SaveSandboxFilesForOwner(ctx context.Context, tenantID, accountID, sandboxID int64) (FileSaveResponse, error) {
-	sb, _, err := s.sandboxRuntimeForOwner(ctx, tenantID, accountID, sandboxID)
+	sb, _, err := s.sandboxWorkspaceForOwner(ctx, tenantID, accountID, sandboxID)
 	if err != nil {
 		return FileSaveResponse{}, err
 	}
@@ -409,7 +390,7 @@ func (s *Service) ExecSandboxCommand(ctx context.Context, req contracts.SandboxE
 	if req.TenantID <= 0 || req.SandboxID <= 0 || !workload.ValidNonShellCommand(req.Command) || !validSourceRef(req.SourceRef) {
 		return contracts.SandboxExecResult{}, apperr.ErrSandboxContractRequestInvalid
 	}
-	sb, runtime, err := s.sandboxRuntimeForSource(ctx, req.TenantID, req.SandboxID, req.SourceRef)
+	sb, runtime, err := s.sandboxEnvironmentForSource(ctx, req.TenantID, req.SandboxID, req.SourceRef)
 	if err != nil {
 		return contracts.SandboxExecResult{}, err
 	}
@@ -426,10 +407,17 @@ func (s *Service) ExecSandboxCommand(ctx context.Context, req contracts.SandboxE
 	}
 	execCtx, cancel := context.WithTimeout(ctx, timeDurationSeconds(int(timeoutSec)))
 	defer cancel()
-	target := runtimeExecTarget(runtime)
+	target := runtime.Workload.Ops.ExecTarget
 	if strings.TrimSpace(req.Container) != "" {
-		target = strings.TrimSpace(req.Container)
-		if !safeExecTarget(target) {
+		snapshot, snapshotErr := verifiedCompositionSnapshot(sb)
+		if snapshotErr != nil {
+			return contracts.SandboxExecResult{}, snapshotErr
+		}
+		if err := validatePrivateSidecars(privateSidecarsFromContract(snapshot.PrivateSidecars), s.cfg, runtime.adapter()); err != nil {
+			return contracts.SandboxExecResult{}, err
+		}
+		target, err = privateExecutionTarget(req.Container, snapshot)
+		if err != nil {
 			return contracts.SandboxExecResult{}, apperr.ErrSandboxContractRequestInvalid
 		}
 	}
@@ -468,23 +456,28 @@ func (s *Service) ObserveToolAccess(ctx context.Context, sb Sandbox) {
 	s.scheduleDebouncedSave(ctx, sb.TenantID, sb.ID)
 }
 
-func (s *Service) sandboxRuntime(ctx context.Context, tenantID, sandboxID int64) (Sandbox, Runtime, error) {
+func (s *Service) sandboxRecord(ctx context.Context, tenantID, sandboxID int64) (Sandbox, error) {
 	var sb Sandbox
-	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+	err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
 		sb, err = tx.GetSandbox(ctx, tenantID, sandboxID)
 		if err != nil {
 			return apperr.ErrSandboxNotFound.WithCause(err)
 		}
 		return nil
-	}); err != nil {
-		return Sandbox{}, Runtime{}, err
-	}
-	runtime, _, err := s.workspaceRuntimeForSandbox(ctx, sb)
+	})
+	return sb, err
+}
+
+func (s *Service) sandboxForSource(ctx context.Context, tenantID, sandboxID int64, source string) (Sandbox, error) {
+	sb, err := s.sandboxRecord(ctx, tenantID, sandboxID)
 	if err != nil {
-		return Sandbox{}, Runtime{}, apperr.ErrSandboxRuntimeNotFound.WithCause(err)
+		return Sandbox{}, err
 	}
-	return sb, runtime, nil
+	if sb.SourceRef != strings.TrimSpace(source) {
+		return Sandbox{}, apperr.ErrSandboxOwnershipInvalid
+	}
+	return sb, nil
 }
 
 func (s *Service) sandboxForOwner(ctx context.Context, tenantID, accountID, sandboxID int64) (Sandbox, error) {
@@ -516,27 +509,22 @@ func (s *Service) requireSandboxModule(ctx context.Context, sb Sandbox) error {
 	return s.identity.RequireTenantModules(ctx, sb.TenantID, module)
 }
 
-func (s *Service) sandboxRuntimeForOwner(ctx context.Context, tenantID, accountID, sandboxID int64) (Sandbox, Runtime, error) {
+func (s *Service) sandboxWorkspaceForOwner(ctx context.Context, tenantID, accountID, sandboxID int64) (Sandbox, workspaceExecution, error) {
 	sb, err := s.sandboxForOwner(ctx, tenantID, accountID, sandboxID)
 	if err != nil {
-		return Sandbox{}, Runtime{}, err
+		return Sandbox{}, workspaceExecution{}, err
 	}
-	runtime, _, err := s.workspaceRuntimeForSandbox(ctx, sb)
-	if err != nil {
-		return Sandbox{}, Runtime{}, apperr.ErrSandboxRuntimeNotFound.WithCause(err)
-	}
-	return sb, runtime, nil
+	workspace, err := s.workspaceForSandbox(ctx, sb)
+	return sb, workspace, err
 }
 
-func (s *Service) sandboxRuntimeForSource(ctx context.Context, tenantID, sandboxID int64, sourceRef string) (Sandbox, Runtime, error) {
-	sb, runtime, err := s.sandboxRuntime(ctx, tenantID, sandboxID)
+func (s *Service) sandboxEnvironmentForSource(ctx context.Context, tenantID, sandboxID int64, source string) (Sandbox, WorkspaceSpec, error) {
+	sb, err := s.sandboxForSource(ctx, tenantID, sandboxID, source)
 	if err != nil {
-		return Sandbox{}, Runtime{}, err
+		return Sandbox{}, WorkspaceSpec{}, err
 	}
-	if sb.SourceRef != strings.TrimSpace(sourceRef) {
-		return Sandbox{}, Runtime{}, apperr.ErrSandboxOwnershipInvalid
-	}
-	return sb, runtime, nil
+	w, err := s.workspaceSpecForSandbox(ctx, sb)
+	return sb, w, err
 }
 
 func timeDurationSeconds(sec int) time.Duration {
@@ -608,7 +596,7 @@ func (s *Service) scheduleDebouncedSave(ctx context.Context, tenantID, sandboxID
 		defer func() { s.finishAsync(err) }()
 		saveCtx, cancel := context.WithTimeout(saveBase, timeDurationSeconds(s.cfg.ExecTimeoutSeconds))
 		defer cancel()
-		sb, _, err := s.sandboxRuntime(saveCtx, tenantID, sandboxID)
+		sb, err := s.sandboxRecord(saveCtx, tenantID, sandboxID)
 		if err == nil {
 			// 防抖任务不是资源执行者，不能借用暂停或回收租约。
 			sb.resourceLeaseToken = ""
@@ -649,4 +637,22 @@ func (s *Service) cancelDebouncedSave(sandboxID int64) {
 		delete(s.saveTimers, sandboxID)
 		s.asyncTasks.Done()
 	}
+}
+
+func (s *Service) sandboxWorkspace(ctx context.Context, tenantID, sandboxID int64) (Sandbox, workspaceExecution, error) {
+	sb, err := s.sandboxRecord(ctx, tenantID, sandboxID)
+	if err != nil {
+		return Sandbox{}, workspaceExecution{}, err
+	}
+	workspace, err := s.workspaceForSandbox(ctx, sb)
+	return sb, workspace, err
+}
+
+func (s *Service) sandboxWorkspaceForSource(ctx context.Context, tenantID, sandboxID int64, source string) (Sandbox, workspaceExecution, error) {
+	sb, err := s.sandboxForSource(ctx, tenantID, sandboxID, source)
+	if err != nil {
+		return Sandbox{}, workspaceExecution{}, err
+	}
+	workspace, err := s.workspaceForSandbox(ctx, sb)
+	return sb, workspace, err
 }

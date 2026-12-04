@@ -67,26 +67,26 @@ type CompositionLink struct {
 type CompositionInitAsset struct {
 	Name                  string `json:"name"`
 	SourceRef             string `json:"source_ref"`
-	TargetRuntimeInstance string `json:"target_runtime_instance"`
+	TargetRuntimeInstance string `json:"target_runtime_instance,omitempty"`
 	TargetDomain          string `json:"target_domain"`
 	ExpectedSHA256        string `json:"expected_sha256"`
 }
 
 // SandboxCompositionSpec 是单个环境的唯一声明来源。
 type SandboxCompositionSpec struct {
-	ID                       string                    `json:"id"`
-	Runtimes                 []CompositionRuntimeRef   `json:"runtimes"`
-	WorkspaceRuntimeInstance string                    `json:"workspace_runtime_instance"`
-	Infra                    []CompositionComponentRef `json:"infra,omitempty"`
-	Tools                    []CompositionComponentRef `json:"tools,omitempty"`
-	Links                    []CompositionLink         `json:"links,omitempty"`
-	AccessProfile            SandboxAccessProfile      `json:"access_profile"`
-	ResourceProfile          map[string]string         `json:"resource_profile,omitempty"`
-	NetworkProfile           map[string]any            `json:"network_profile,omitempty"`
-	InitAssets               []CompositionInitAsset    `json:"init_assets,omitempty"`
-	InitChainSteps           []CompositionChainStep    `json:"init_chain_steps,omitempty"`
-	InitCodeRef              string                    `json:"init_code_ref,omitempty"`
-	InitScriptRef            string                    `json:"init_script_ref,omitempty"`
+	ID       string                  `json:"id"`
+	Runtimes []CompositionRuntimeRef `json:"runtimes"`
+
+	Infra           []CompositionComponentRef `json:"infra,omitempty"`
+	Tools           []CompositionComponentRef `json:"tools,omitempty"`
+	Links           []CompositionLink         `json:"links,omitempty"`
+	AccessProfile   SandboxAccessProfile      `json:"access_profile"`
+	ResourceProfile map[string]string         `json:"resource_profile,omitempty"`
+	NetworkProfile  map[string]any            `json:"network_profile,omitempty"`
+	InitAssets      []CompositionInitAsset    `json:"init_assets,omitempty"`
+	InitChainSteps  []CompositionChainStep    `json:"init_chain_steps,omitempty"`
+	InitCodeRef     string                    `json:"init_code_ref,omitempty"`
+	InitScriptRef   string                    `json:"init_script_ref,omitempty"`
 }
 
 // CompositionChainStep 是环境开放前执行的链初始化，随组合摘要冻结。
@@ -97,17 +97,57 @@ type CompositionChainStep struct {
 	Target          string         `json:"target,omitempty"`
 }
 
-// ChainRuntimeInstance 解析步骤或断言的目标链；省略时使用工作区，实例归属仍由 M2 校验。
-func ChainRuntimeInstance(raw map[string]any, workspace string) (string, error) {
+// RuntimeInstances 返回声明中的链实例，工作区归属不参与链选择。
+func (s SandboxCompositionSpec) RuntimeInstances() []string {
+	instances := make([]string, 0, len(s.Runtimes))
+	for _, runtime := range s.Runtimes {
+		instances = append(instances, runtime.InstanceCode)
+	}
+	return instances
+}
+
+// ChainRuntimeInstance 只在唯一链时自动选择，其余情况须明确引用环境内实例。
+func ChainRuntimeInstance(raw map[string]any, instances []string) (string, error) {
 	value, exists := raw["runtime_instance"]
 	if !exists {
-		value = workspace
+		if len(instances) != 1 {
+			return "", fmt.Errorf("runtime_instance 必须明确选择环境中的链实例")
+		}
+		value = instances[0]
 	}
 	instance, ok := value.(string)
 	if !ok || strings.TrimSpace(instance) == "" {
 		return "", fmt.Errorf("runtime_instance 必须是非空字符串")
 	}
-	return strings.TrimSpace(instance), nil
+	instance = strings.TrimSpace(instance)
+	if !slices.Contains(instances, instance) {
+		return "", fmt.Errorf("runtime_instance 未在环境中声明: %s", instance)
+	}
+	return instance, nil
+}
+
+// ValidateChainStep 校验平台链步骤的结构；链专用载荷语义由目标适配器校验。
+func ValidateChainStep(raw map[string]any) error {
+	op, ok := raw["op"].(string)
+	if !ok {
+		return fmt.Errorf("链步骤 op 必须是字符串")
+	}
+	switch strings.TrimSpace(op) {
+	case "deploy", "tx", "reset":
+	case "query":
+		target, ok := raw["target"].(string)
+		if !ok || strings.TrimSpace(target) == "" {
+			return fmt.Errorf("链查询 target 必须是非空字符串")
+		}
+	default:
+		return fmt.Errorf("链步骤 op 不受支持: %s", op)
+	}
+	if payload, exists := raw["payload"]; exists {
+		if _, ok := payload.(map[string]any); !ok {
+			return fmt.Errorf("链步骤 payload 必须是对象")
+		}
+	}
+	return nil
 }
 
 // ImageClosureItem 是已编译快照锁定的镜像地址和版本。
@@ -153,6 +193,7 @@ type CompiledComponentSnapshot struct {
 
 // SandboxCompositionSnapshot 是发布后不可变的组合事实来源。
 type SandboxCompositionSnapshot struct {
+	Workspace       json.RawMessage             `json:"workspace"`
 	Digest          string                      `json:"composition_digest"`
 	Spec            SandboxCompositionSpec      `json:"spec"`
 	Runtimes        []CompiledRuntimeSnapshot   `json:"runtimes"`
@@ -172,6 +213,9 @@ func AppendPrivateSidecarImageClosure(snapshot *SandboxCompositionSnapshot) erro
 		imageURL := strings.TrimSpace(sidecar.ImageURL)
 		if name == "" || imageURL == "" {
 			return fmt.Errorf("判题私有 sidecar 必须声明名称和镜像地址")
+		}
+		if sidecar.PrepullHold {
+			return fmt.Errorf("判题私有 sidecar %s 不能作为组合常驻容器", name)
 		}
 		if len(sidecar.PrepullCommand) == 0 {
 			return fmt.Errorf("判题私有 sidecar %s 缺少预拉取命令", name)
@@ -224,10 +268,10 @@ func containsImageClosureItem(items []ImageClosureItem, incoming ImageClosureIte
 
 // CanonicalDigest 对规范化组合生成稳定摘要，保证相同声明在不同调用方得到同一 digest。
 func CanonicalDigest(spec SandboxCompositionSpec) (string, error) {
-	if strings.TrimSpace(spec.ID) == "" || !spec.AccessProfile.Valid() || strings.TrimSpace(spec.WorkspaceRuntimeInstance) == "" {
+	if strings.TrimSpace(spec.ID) == "" || !spec.AccessProfile.Valid() {
 		return "", fmt.Errorf("组合标识或访问配置无效")
 	}
-	if err := ValidateCompositionRuntimeSelection(spec.Runtimes, spec.WorkspaceRuntimeInstance); err != nil {
+	if err := ValidateCompositionRuntimeSelection(spec.Runtimes); err != nil {
 		return "", err
 	}
 	canonical := normalizeComposition(spec)
@@ -240,19 +284,8 @@ func CanonicalDigest(spec SandboxCompositionSpec) (string, error) {
 }
 
 // ValidateCompositionRuntimeSelection 让连接预览与最终摘要共用实例、版本和工作区归属校验。
-func ValidateCompositionRuntimeSelection(runtimes []CompositionRuntimeRef, workspace string) error {
-	if err := validateRuntimeRefs(runtimes); err != nil {
-		return err
-	}
-	if workspace == "" || workspace != strings.TrimSpace(workspace) {
-		return fmt.Errorf("工作区运行时实例必须非空且不含首尾空白")
-	}
-	for _, runtime := range runtimes {
-		if runtime.InstanceCode == workspace {
-			return nil
-		}
-	}
-	return fmt.Errorf("工作区运行时实例未声明: %s", workspace)
+func ValidateCompositionRuntimeSelection(runtimes []CompositionRuntimeRef) error {
+	return validateRuntimeRefs(runtimes)
 }
 
 // CanonicalSnapshotDigest 对完整编译结果生成摘要，确保目录变化不能静默改变已发布工作负载。
@@ -260,11 +293,8 @@ func CanonicalSnapshotDigest(snapshot SandboxCompositionSnapshot) (string, error
 	if strings.TrimSpace(snapshot.Spec.ID) == "" || !snapshot.Spec.AccessProfile.Valid() {
 		return "", fmt.Errorf("组合标识或访问配置无效")
 	}
-	if len(snapshot.Runtimes) == 0 {
-		return "", fmt.Errorf("组合快照缺少完整运行时执行规格")
-	}
-	if strings.TrimSpace(snapshot.Spec.WorkspaceRuntimeInstance) == "" {
-		return "", fmt.Errorf("组合快照缺少工作区运行时实例")
+	if !bytes.HasPrefix(bytes.TrimSpace(snapshot.Workspace), []byte("{")) || !json.Valid(snapshot.Workspace) {
+		return "", fmt.Errorf("组合快照缺少独立工作区")
 	}
 	if err := validateRuntimeRefs(snapshot.Spec.Runtimes); err != nil {
 		return "", fmt.Errorf("组合快照运行时声明无效: %w", err)
@@ -293,9 +323,7 @@ func CanonicalSnapshotDigest(snapshot SandboxCompositionSnapshot) (string, error
 	if len(seenSnapshots) != len(refs) {
 		return "", fmt.Errorf("组合快照运行时数量与声明不一致")
 	}
-	if _, ok := refs[snapshot.Spec.WorkspaceRuntimeInstance]; !ok {
-		return "", fmt.Errorf("工作区运行时实例未声明: %s", snapshot.Spec.WorkspaceRuntimeInstance)
-	}
+
 	canonical := snapshot
 	canonical.Digest = ""
 	canonical.Spec = normalizeComposition(snapshot.Spec)
@@ -335,6 +363,25 @@ func CanonicalSnapshotDigest(snapshot SandboxCompositionSnapshot) (string, error
 	return "sha256:" + hex.EncodeToString(h[:]), nil
 }
 
+// EqualImageClosure 按冻结字段及出现次数核对镜像清单，忽略列表顺序。
+func EqualImageClosure(left, right []ImageClosureItem) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	counts := make(map[string]int, len(left))
+	for _, item := range left {
+		counts[imageClosureSortKey(item)]++
+	}
+	for _, item := range right {
+		key := imageClosureSortKey(item)
+		if counts[key] == 0 {
+			return false
+		}
+		counts[key]--
+	}
+	return true
+}
+
 // imageClosureSortKey 为可能共享同一镜像但使用不同自检命令的组件提供稳定排序。
 func imageClosureSortKey(item ImageClosureItem) string {
 	encoded, err := json.Marshal(item)
@@ -368,9 +415,7 @@ func normalizeComposition(spec SandboxCompositionSpec) SandboxCompositionSpec {
 
 // validateRuntimeRefs 校验 runtime 实例别名唯一且每个实例都锁定不可变镜像版本。
 func validateRuntimeRefs(runtimes []CompositionRuntimeRef) error {
-	if len(runtimes) == 0 {
-		return fmt.Errorf("组合至少声明一个 runtime 实例")
-	}
+
 	seen := make(map[string]struct{}, len(runtimes))
 	for _, runtime := range runtimes {
 		for _, value := range []string{runtime.InstanceCode, runtime.Code, runtime.ImageVersion} {

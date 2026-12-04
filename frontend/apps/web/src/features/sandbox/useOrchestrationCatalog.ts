@@ -1,3 +1,4 @@
+import { sandboxChainOperationLabel } from '../../utils/labels/sandbox'
 import { api } from '../../app/api'
 import { useAsyncResource } from '../../hooks'
 
@@ -5,8 +6,7 @@ import { useAsyncResource } from '../../hooks'
 export function useOrchestrationCatalog() {
   const resource = useAsyncResource(
     () => api.sandbox.getOrchestrationCatalog(),
-    [],
-    (value) => value.runtimes.length === 0
+    []
   )
   const runtimes = resource.data?.runtimes ?? []
 
@@ -14,7 +14,7 @@ export function useOrchestrationCatalog() {
     resource,
     runtimeOptions: runtimes.map((runtime) => ({
       value: runtime.code,
-      label: `${runtime.name} · ${runtime.code}`,
+      label: [runtime.name, runtime.code, ...runtime.chain_operations.map(sandboxChainOperationLabel)].join(' · '),
     })),
     tools: resource.data?.tools ?? [],
     infra: resource.data?.infra ?? [],

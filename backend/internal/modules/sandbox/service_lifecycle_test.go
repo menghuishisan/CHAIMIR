@@ -75,14 +75,14 @@ func TestStartupOrderOnlyIncludesRequiredComponents(t *testing.T) {
 func TestStartupCreatesWholeComponentBeforeWaiting(t *testing.T) {
 	for _, mode := range []string{"complete", "provider-failure", "create-failure", "no-dependencies", "reset-subset"} {
 		t.Run(mode, func(t *testing.T) {
-			plan := volumePodPlan()
-			plan.Runtimes[0].Runtime.AdapterSpec.StartupOrder = []string{"chain", "editor"}
+			plan := volumePodPlan(t)
+			plan.StartupOrder = []string{"chain", "editor"}
 			plan.Tools[0].ResourceSpec.Components = append(plan.Tools[0].ResourceSpec.Components, workload.ComponentSpec{Name: "backend"})
 			plan.Tools = append(plan.Tools, Tool{Code: "analyzer", Category: "tool", Kind: SandboxToolKindCommand, ResourceSpec: ToolResourceSpec{
 				Components: []workload.ComponentSpec{{Name: "analyzer"}},
 			}})
 			if mode == "no-dependencies" {
-				plan.Runtimes[0].Runtime.AdapterSpec.StartupOrder = nil
+				plan.StartupOrder = nil
 			}
 			o := &K8sOrchestrator{cfg: config.SandboxConfig{DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "1", DefaultMemory: "1Gi"}}
 			pods, err := o.podsForPlan(plan)
@@ -146,7 +146,7 @@ func TestStartupCreatesWholeComponentBeforeWaiting(t *testing.T) {
 func TestToolWorkloadsReceiveDeclaredNetworkLinks(t *testing.T) {
 	for _, kind := range []int16{SandboxToolKindCommand, SandboxToolKindWebEmbed, SandboxToolKindInfra} {
 		t.Run(fmt.Sprint(kind), func(t *testing.T) {
-			plan := volumePodPlan()
+			plan := volumePodPlan(t)
 			tool := &plan.Tools[0]
 			tool.Kind = kind
 			if kind == SandboxToolKindInfra {
@@ -176,8 +176,8 @@ func TestToolWorkloadsReceiveDeclaredNetworkLinks(t *testing.T) {
 	}
 }
 
-func (tx *retainedResumeTx) GetCompositionPrepullForShare(context.Context, int64, string) (CompositionPrepull, error) {
-	return CompositionPrepull{Status: ImagePrepullSucceeded}, nil
+func (tx *retainedResumeTx) CompositionPrepullReady(context.Context, string, string) (bool, error) {
+	return true, nil
 }
 
 func (tx *retainedResumeTx) GetTenantQuotaForUpdate(context.Context, int64) (TenantQuota, error) {
@@ -275,6 +275,7 @@ func TestRetainedResumeChecksCapacityBeforeStateChange(t *testing.T) {
 			svc.cfg = config.SandboxConfig{MaxCPU: "1", MaxMemory: "1Gi", MaxPods: "5", DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "100m", DefaultMemory: "64Mi", ImageRegistry: "registry.example", PlatformImageAttestations: []config.PlatformImageAttestation{
 				{ImageURL: image, Digest: digest, CosignVerified: true, TrivyStatus: "passed"},
 			}}
+			svc.cfg.PlatformImageAttestations = append(svc.cfg.PlatformImageAttestations, testEnvironmentConfig().PlatformImageAttestations...)
 			expected := base.sandbox
 			if tt.name == "status-changed" {
 				expected.Status = SandboxStatusPaused

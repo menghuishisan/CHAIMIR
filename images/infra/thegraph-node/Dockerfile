@@ -4,9 +4,10 @@ ARG GO_BUILDER_IMAGE=invalid.invalid/base/go-builder:required
 FROM graphprotocol/graph-node:0.44.0@sha256:c14c6d8e2b2b1ed89f6a89babf48d807b18a43e372fda7fb495d3a9050b65b8b AS upstream
 
 FROM ${GO_BUILDER_IMAGE} AS entrypoint-build
+ARG TARGETARCH
 
 COPY entrypoint.go /src/entrypoint.go
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o /out/chaimir-thegraph-entrypoint /src/entrypoint.go
+RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags='-s -w' -o /out/chaimir-thegraph-entrypoint /src/entrypoint.go
 
 FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40 AS dirs
 RUN mkdir -p /out/workspace

@@ -14,6 +14,10 @@ import (
 
 // packageFromRow 转换平台级仿真包行。
 func packageFromRow(row sqlcgen.SimPackage) (Package, error) {
+	compute, err := packageCompute(row.AuthorType)
+	if err != nil {
+		return Package{}, err
+	}
 	scale, err := jsonx.ObjectMapStrict(row.ScaleLimit)
 	if err != nil {
 		return Package{}, apperr.ErrSimPackageDataCorrupt.WithCause(fmt.Errorf("仿真包 %d 的 scale_limit 数据异常: %w", row.ID, err))
@@ -36,7 +40,7 @@ func packageFromRow(row sqlcgen.SimPackage) (Package, error) {
 		Version:           row.Version,
 		Name:              row.Name,
 		Category:          row.Category,
-		Compute:           row.Compute,
+		Compute:           compute,
 		ScaleLimit:        scale,
 		BundleKey:         row.BundleKey,
 		BundleHash:        row.BundleHash,
@@ -57,7 +61,7 @@ func packageFromRow(row sqlcgen.SimPackage) (Package, error) {
 func packageFromPreviewRow(row sqlcgen.ClaimSimPackagesForPreviewRow) (Package, error) {
 	pkg, err := packageFromRow(sqlcgen.SimPackage{
 		ID: row.ID, Code: row.Code, Version: row.Version, Name: row.Name, Category: row.Category,
-		Compute: row.Compute, ScaleLimit: row.ScaleLimit, BundleKey: row.BundleKey, BundleHash: row.BundleHash,
+		ScaleLimit: row.ScaleLimit, BundleKey: row.BundleKey, BundleHash: row.BundleHash,
 		Entry: row.Entry, BackendAdapter: row.BackendAdapter, BackendConfig: row.BackendConfig,
 		InteractionSchema: row.InteractionSchema, CodeTrace: row.CodeTrace, AuthorType: row.AuthorType,
 		AuthorID: row.AuthorID, Status: row.Status, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
@@ -96,7 +100,11 @@ func reviewInfoFromRow(row sqlcgen.ListSimReviewsRow) (ReviewInfo, error) {
 	if err != nil {
 		return ReviewInfo{}, err
 	}
-	return ReviewInfo{Review: review, PackageCode: row.Code, PackageVersion: row.Version, PackageName: row.Name, Category: row.Category, Compute: row.Compute, PackageStatus: row.Status}, nil
+	compute, err := packageCompute(row.AuthorType)
+	if err != nil {
+		return ReviewInfo{}, err
+	}
+	return ReviewInfo{Review: review, PackageCode: row.Code, PackageVersion: row.Version, PackageName: row.Name, Category: row.Category, Compute: compute, PackageStatus: row.Status}, nil
 }
 
 // sessionFromRow 转换仿真会话行。

@@ -37,7 +37,6 @@ upstream:
       version: v0.3.29
       url: https://github.com/google/gops/archive/refs/tags/v0.3.29.tar.gz
       sha256: c4637684ac8efbcc0bc55faf64e3920a7764a9ae8f4580945084c1a5b8b2d051
-  builder_arg: GO_BUILDER_IMAGE
   source_security_overrides:
     golang.org/x/text: v0.39.0
     golang.org/x/crypto: v0.55.0
@@ -81,6 +80,8 @@ selftest:
         - -ec
         - test "$(cat /src/cilium/VERSION)" = "1.20.1" && grep -q '^# golang.org/x/text v0.39.0$' /src/cilium/vendor/modules.txt && grep -q '^# golang.org/x/crypto v0.55.0$' /src/cilium/vendor/modules.txt && grep -q '^# google.golang.org/grpc v1.83.2$' /src/cilium/vendor/modules.txt
 build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
   context: images/infra
   dockerfile: cilium-builder/Dockerfile
 supply_chain:

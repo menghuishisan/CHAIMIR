@@ -24,8 +24,8 @@ upstream:
   reuse_policy: self-developed-tool
   runtime_packages:
     - libuuid=2.42.3-r1
-    - libcrypto3=3.5.8-r0
-    - libssl3=3.5.8-r0
+    - libcrypto3=3.5.10-r0
+    - libssl3=3.5.10-r0
 data_driven: true
 capabilities:
   provides:
@@ -83,6 +83,20 @@ selftest:
         - python
         - -c
         - import json,subprocess;payload=json.dumps(dict(receipts=[dict(gasUsed="0x5208"),dict(gasUsed="0xafc8")]));out=subprocess.check_output(["gas-profiler"],input=payload,text=True);assert json.loads(out)["total"]==66000
+    - name: workspace-transaction-result
+      command:
+        - python
+        - -c
+        - |
+          import json, subprocess
+          def run(payload):
+              return subprocess.run(["gas-profiler"], input=json.dumps(payload), capture_output=True, text=True)
+          receipt = {"gasUsed": "0x5208"}
+          result = {"receipt": receipt}
+          assert json.loads(run(result).stdout)["total"] == 21000
+          assert json.loads(run([receipt, result]).stdout)["count"] == 2
+          invalid = run([result, {"receipt": None}])
+          assert invalid.returncode != 0 and not invalid.stdout
 supply_chain:
   sbom: true
   trivy_required: true

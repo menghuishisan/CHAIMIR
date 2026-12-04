@@ -102,5 +102,7 @@ supply_chain:
   pull_by_digest: true
   deployable: true
 build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
   context: images/infra/grafana
   dockerfile: Dockerfile

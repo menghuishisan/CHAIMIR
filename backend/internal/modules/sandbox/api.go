@@ -14,6 +14,7 @@ import (
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/ws"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/logging"
 
 	"github.com/gin-gonic/gin"
 )
@@ -31,6 +32,7 @@ func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles cont
 	}
 	api := sandboxAPI{svc: svc, authn: authn}
 	g := r.Group("/api/v1/sandbox")
+	g.POST("/public-materials", authn.Middleware(), auth.RequireTenantAnyRole(roles, contracts.RoleTeacher, contracts.RoleSchoolAdmin), api.uploadPublicMaterial)
 	api.registerPlatformRoutes(g.Group("", authn.Middleware(), auth.RequirePlatformIdentity()))
 	api.registerCatalogRoutes(g.Group("", authn.Middleware(), auth.RequirePlatformOrAnyRole(roles, contracts.RoleTeacher, contracts.RoleSchoolAdmin)))
 	api.registerInternalRoutes(g.Group("/internal", authn.ServiceMiddleware()))
@@ -57,8 +59,8 @@ func (a sandboxAPI) registerPlatformRoutes(g gin.IRouter) {
 	g.POST("/runtimes/:id/images", a.registerRuntimeImage)
 	g.GET("/runtimes/:id/images", a.listRuntimeImages)
 	g.DELETE("/runtimes/:id/images/:img", a.disableRuntimeImage)
-	g.POST("/runtimes/:id/images/:img/prepull", a.prepullRuntimeImage)
-	g.GET("/runtimes/:id/images/:img/prepull", a.getRuntimeImagePrepull)
+	g.POST("/compositions/prepull", a.prepullComposition)
+	g.GET("/compositions/prepull", a.getCompositionPrepull)
 	g.GET("/tools", a.listTools)
 	g.POST("/tools", a.registerTool)
 }
@@ -83,6 +85,27 @@ func (a sandboxAPI) registerCatalogRoutes(g gin.IRouter) {
 	g.POST("/catalog/composition-preview", a.previewComposition)
 }
 
+func (a sandboxAPI) uploadPublicMaterial(c *gin.Context) {
+	file, err := c.FormFile("file")
+	if err != nil {
+		response.Fail(c, apperr.ErrSandboxInitArchiveInvalid.WithCause(err))
+		return
+	}
+	if file.Size > a.svc.cfg.InitArchiveMaxBytes {
+		response.Fail(c, apperr.ErrSandboxInitArchiveTooLarge)
+		return
+	}
+	reader, err := file.Open()
+	if err != nil {
+		response.Fail(c, apperr.ErrSandboxInitArchiveInvalid.WithCause(err))
+		return
+	}
+	ctx := c.Request.Context()
+	defer logging.CloseContext(ctx, "关闭教师公开材料上传文件失败", reader)
+	out, err := a.svc.UploadPublicMaterial(ctx, file.Filename, reader)
+	httpx.Write(c, out, err)
+}
+
 func (a sandboxAPI) previewComposition(c *gin.Context) {
 	var req CompositionPreviewRequest
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxCreateRequestInvalid) {
@@ -93,12 +116,8 @@ func (a sandboxAPI) previewComposition(c *gin.Context) {
 }
 
 func (a sandboxAPI) orchestrationCatalog(c *gin.Context) {
-	runtimes, tools, err := a.svc.ListOrchestrationCatalog(c.Request.Context())
-	if err != nil {
-		httpx.Write(c, nil, err)
-		return
-	}
-	httpx.Write(c, orchestrationCatalogResponse(runtimes, tools), nil)
+	out, err := a.svc.ListOrchestrationCatalog(c.Request.Context())
+	httpx.Write(c, out, err)
 }
 
 func (a sandboxAPI) runRuntimeSelftest(c *gin.Context) {
@@ -232,33 +251,17 @@ func (a sandboxAPI) disableRuntimeImage(c *gin.Context) {
 	httpx.Write(c, runtimeImageResponseFromModel(out), err)
 }
 
-func (a sandboxAPI) prepullRuntimeImage(c *gin.Context) {
-	runtimeID, ok := httpx.PathID(c, "id")
-	if !ok {
-		return
-	}
-	imageID, ok := httpx.PathID(c, "img")
-	if !ok {
-		return
-	}
+func (a sandboxAPI) prepullComposition(c *gin.Context) {
 	var req PrepullRequest
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxImagePrepullParamInvalid) {
 		return
 	}
-	out, err := a.svc.PrepullRuntimeImage(c.Request.Context(), runtimeID, imageID, req.CompositionDigest)
+	out, err := a.svc.PrepullComposition(c.Request.Context(), req.CompositionDigest)
 	httpx.Write(c, out, err)
 }
 
-func (a sandboxAPI) getRuntimeImagePrepull(c *gin.Context) {
-	runtimeID, ok := httpx.PathID(c, "id")
-	if !ok {
-		return
-	}
-	imageID, ok := httpx.PathID(c, "img")
-	if !ok {
-		return
-	}
-	out, err := a.svc.GetRuntimeImagePrepull(c.Request.Context(), runtimeID, imageID, c.Query("composition_digest"))
+func (a sandboxAPI) getCompositionPrepull(c *gin.Context) {
+	out, err := a.svc.GetCompositionPrepull(c.Request.Context(), c.Query("composition_digest"))
 	httpx.Write(c, out, err)
 }
 

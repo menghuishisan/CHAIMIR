@@ -13,14 +13,14 @@ import (
 
 // PreviewComposition 在同一目录事务内校验选择、展开依赖并生成可明确选择的连接。
 func (s *Service) PreviewComposition(ctx context.Context, req CompositionPreviewRequest) (CompositionPreviewResponse, error) {
-	if err := contracts.ValidateCompositionRuntimeSelection(req.Runtimes, req.WorkspaceRuntimeInstance); err != nil {
+	if err := contracts.ValidateCompositionRuntimeSelection(req.Runtimes); err != nil {
 		return CompositionPreviewResponse{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
 	}
 	var out CompositionPreviewResponse
 	err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		catalog, err := loadCompositionCatalog(ctx, tx, contracts.SandboxCompositionSpec{
-			Runtimes: req.Runtimes, WorkspaceRuntimeInstance: req.WorkspaceRuntimeInstance,
-			Infra: req.Infra, Tools: req.Tools, Links: req.Links,
+			Runtimes: req.Runtimes,
+			Infra:    req.Infra, Tools: req.Tools, Links: req.Links,
 		})
 		if err != nil {
 			return err
@@ -40,6 +40,7 @@ func previewCompositionBindings(catalog compositionCatalog) (CompositionPreviewR
 	out := CompositionPreviewResponse{
 		Infra:    append([]contracts.CompositionComponentRef{}, catalog.spec.Infra...),
 		Bindings: []CompositionBindingPreview{}, Links: []contracts.CompositionLink{}, Complete: true,
+		Requirements: append([]CompositionRequirement{}, catalog.requirements...),
 	}
 	runtimeCapabilities := runtimeCapabilitiesByInstance(catalog.runtimePlans)
 	declaredBindings := map[string]map[string]struct{}{}
@@ -139,6 +140,7 @@ func previewCompositionBindings(catalog compositionCatalog) (CompositionPreviewR
 			return CompositionPreviewResponse{}, err
 		}
 	}
+	out.Complete = out.Complete && len(out.Requirements) == 0
 	return out, nil
 }
 

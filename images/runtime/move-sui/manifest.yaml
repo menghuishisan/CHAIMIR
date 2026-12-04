@@ -36,6 +36,7 @@ capabilities:
     - chain-runtime
     - sui-localnet
     - move-dev
+    - sui-faucet
   requires: []
   conflicts: []
   cardinality: one
@@ -55,6 +56,11 @@ ports:
     protocol: TCP
     expose: proxy
     purpose: Sui RPC
+  - name: faucet
+    container_port: 9123
+    protocol: TCP
+    expose: internal
+    purpose: Sui 测试币领取
 security:
   run_as_non_root: true
   read_only_root_filesystem: true

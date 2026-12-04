@@ -65,7 +65,7 @@ spec:
             - {name: OBJECT_STORAGE_BUCKET_REPORT, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_BUCKET_REPORT}}}
             - {name: OBJECT_STORAGE_BUCKET_BACKUP, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_BUCKET_BACKUP}}}
             - {name: OBJECT_STORAGE_PING_TIMEOUT_SECONDS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: OBJECT_STORAGE_PING_TIMEOUT_SECONDS}}}
-            - {name: UPLOAD_COURSE_COVER_STAGE_RETENTION_DAYS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: UPLOAD_COURSE_COVER_STAGE_RETENTION_DAYS}}}
+            - {name: UPLOAD_TEMPORARY_RETENTION_DAYS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: UPLOAD_TEMPORARY_RETENTION_DAYS}}}
             - {name: APP_ENCRYPTION_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: APP_ENCRYPTION_KEY}}}
             - {name: APP_HMAC_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: APP_HMAC_KEY}}}
             - {name: BOOTSTRAP_SCHOOL_TENANT_CODE, valueFrom: {configMapKeyRef: {name: chaimir-config, key: BOOTSTRAP_SCHOOL_TENANT_CODE}}}

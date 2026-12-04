@@ -189,9 +189,9 @@ type NATSConfig struct {
 // ObjectStorageConfig adds the backend's file service and bucket lifecycle settings.
 type ObjectStorageConfig struct {
 	ObjectStorageClientConfig
-	DownloadGrantTTLSeconds       int
-	StreamGrantTTLSeconds         int
-	CourseCoverStageRetentionDays int
+	DownloadGrantTTLSeconds      int
+	StreamGrantTTLSeconds        int
+	TemporaryUploadRetentionDays int
 }
 
 type ObjectStorageClientConfig struct {
@@ -651,10 +651,10 @@ func Load() (*Config, error) {
 		}
 	}
 	c.ObjectStorage = ObjectStorageConfig{
-		ObjectStorageClientConfig:     loadObjectStorageClient(env),
-		DownloadGrantTTLSeconds:       reqInt("STORAGE_DOWNLOAD_GRANT_TTL_SECONDS"),
-		StreamGrantTTLSeconds:         reqInt("STORAGE_STREAM_GRANT_TTL_SECONDS"),
-		CourseCoverStageRetentionDays: loadBucketRetention(env),
+		ObjectStorageClientConfig:    loadObjectStorageClient(env),
+		DownloadGrantTTLSeconds:      reqInt("STORAGE_DOWNLOAD_GRANT_TTL_SECONDS"),
+		StreamGrantTTLSeconds:        reqInt("STORAGE_STREAM_GRANT_TTL_SECONDS"),
+		TemporaryUploadRetentionDays: loadBucketRetention(env),
 	}
 	identityKeys := loadIdentityKeys(env)
 	c.Auth = AuthConfig{

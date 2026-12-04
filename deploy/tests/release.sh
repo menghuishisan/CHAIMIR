@@ -121,14 +121,16 @@ BASH
 git ls-files -z -- deploy/scripts 'deploy/overlays/*/kustomization.yaml' deploy/config/chaimir.env \
   images/lib/ImageMetadata.psm1 'images/*/*/manifest.yaml' images/image-digests.lock |
   tar -cf - --null -T - | tar -xf - -C "$repo"
+cp deploy/scripts/render-school.sh "$repo/deploy/scripts/"
 lock="$repo/images/image-digests.lock"
 for middleware in clamav nats postgres redis rustfs; do
   if ! grep -q "^infra/$middleware " "$lock"; then
     printf 'infra/%s sha256:%064d\n' "$middleware" 1 >> "$lock"
   fi
 done
+printf '%s\n' '{"tenantId":37,"appHost":"www.chaimir.io","toolHost":"tools.chaimir.io"}' > "$tmp/school.json"
 for env in acceptance staging prod-saas prod-school; do
-  kubectl kustomize "deploy/overlays/$env" | python -c 'import json,sys,yaml; [print(json.dumps(x)) for x in yaml.safe_load_all(sys.stdin.buffer) if x]' |
+  if [[ $env == prod-school ]]; then bash deploy/scripts/render-school.sh "$tmp/school.json"; else kubectl kustomize "deploy/overlays/$env"; fi | python -c 'import json,sys,yaml; [print(json.dumps(x)) for x in yaml.safe_load_all(sys.stdin.buffer) if x]' |
     jq -c --rawfile lock "$lock" '
       ($lock | split("\n") | map(capture("^(?<key>infra/[^ ]+) (?<value>sha256:[0-9a-f]{64})$")) | from_entries) as $digests
       | walk(if type == "object" and (.image? | type == "string") then
@@ -180,6 +182,7 @@ openssl x509 -in "$tmp/future-cert" -checkend 86400 -noout >/dev/null
 # Real render above; all discovery, reads and writes below terminate in this double.
 kubectl() {
   if [[ $1 == config && $2 == current-context ]]; then printf 'test-release\n'; return; fi
+  if [[ $1 == kustomize && ${2##*/} == .site-* ]]; then cat "$fixture_dir/prod-school"; return; fi
   if [[ $1 == kustomize ]]; then cat "$fixture_dir/${2##*/}"; return; fi
   [[ $1 == --context && $2 == test-release ]] || { echo 'wrong context' >&2; return 1; }
   shift 2
@@ -302,7 +305,8 @@ kubectl() {
         [[ $FAIL != policy-rollout ]] || { echo SECRET_MARKER >&2; return 1; }
         return
       fi
-      jq -er --arg op "$1" '.items | map(.kind) | unique | ($op + ":" + join(","))' | tr -d '\r' >> "$trace" ;;
+      jq -er --arg op "$1" '.items | map(.kind) | unique | ($op + ":" + join(","))' | tr -d '\r' >> "$trace"
+      if [[ $FAIL == app-rollout ]] && grep -Fxq 'rollout:Deployment' "$trace"; then return 1; fi ;;
     'create -n')
       [[ $3 == chaimir-system ]] || { printf 'invalid namespace: %q\n' "$3" >&2; return 1; }
       if [[ $FAIL == secret-old-multiround ]]; then
@@ -405,6 +409,7 @@ scenario() {
   rm -f -- "$fixture_dir"/policy-reads-*
   rm -f -- "$fixture_dir/conflict"
   rm -f -- "$fixture_dir/cross-change" "$fixture_dir/late-query"
+  if [[ $overlay == prod-school ]]; then set -- --school-profile "$tmp/school.json" "$@"; fi
   (cd -- "$repo" && bash deploy/scripts/release.sh "deploy/overlays/$overlay" "$@") > "$tmp/output" 2>&1 || result=error
   if [[ $result != "$expected" ]]; then cat "$tmp/output" >&2; exit 1; fi
   if grep -q SECRET_MARKER "$tmp/output"; then cat "$tmp/output" >&2; exit 1; fi
@@ -643,11 +648,18 @@ done
 cp "$tmp/secret-preflight-original" "$tmp/staging"
 scenario acceptance ok '' --seed-acceptance
 check_jobs "$init $seed"
-[[ $(tail -1 "$trace") == rollout:Deployment ]]
+[[ $(grep -E '^(rollout:Deployment|create:seed-acceptance|wait:seed-acceptance)$' "$trace" | paste -sd ' ' -) == "rollout:Deployment $seed" ]]
+scenario acceptance error app-rollout --seed-acceptance
+check_jobs "$init"
 for failure in migrate-and-seed tls tls-late tls-deleting wrong-tls-namespace wrong-secret-type wrong-san wrong-key expiring future-cert encrypted-key seed-acceptance; do
   scenario acceptance error "$failure" --seed-acceptance
-  no_app
-  if [[ $failure == seed-acceptance ]]; then check_jobs "$init $seed"; else check_jobs "$init"; fi
+  if [[ $failure == seed-acceptance ]]; then
+    grep -Fxq 'rollout:Deployment' "$trace"
+    check_jobs "$init $seed"
+  else
+    no_app
+    check_jobs "$init"
+  fi
   if [[ $failure == migrate-and-seed || $failure == seed-acceptance ]]; then
     grep -Fq '本次初始化 Job 已失败' "$tmp/output"
   fi

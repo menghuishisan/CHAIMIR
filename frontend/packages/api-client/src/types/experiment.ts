@@ -73,7 +73,6 @@ interface StudentComponentConfig {
 interface StudentEnvComponent {
   id: string
   runtimes: CompositionRuntimeRef[]
-  workspace_runtime_instance: string
   infra: CompositionComponentRef[]
   tools: CompositionComponentRef[]
   links: CompositionLink[]
@@ -124,7 +123,6 @@ export interface ComponentConfigRequest {
 export interface EnvComponentRequest {
   id: string
   runtimes: CompositionRuntimeRef[]
-  workspace_runtime_instance: string
   infra: CompositionComponentRef[]
   tools: CompositionComponentRef[]
   links: CompositionLink[]
@@ -247,7 +245,7 @@ export interface SandboxRef {
   component_id: string
   stage: number
   sandbox_id: SnowflakeID
-  runtime_code: string
+  runtime_instances: string[]
   tools: SandboxTool[]
 }
 

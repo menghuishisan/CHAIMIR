@@ -288,23 +288,26 @@ export class ApiClient {
   upload<T = unknown>(
     url: string,
     file: File,
-    onProgress?: (progress: number) => void
+    onProgress?: (progress: number) => void,
+    signal?: AbortSignal
   ): Promise<T> {
     const formData = new FormData()
     formData.append('file', file)
-    return this.sendFormData('POST', url, formData, onProgress)
+    return this.sendFormData('POST', url, formData, onProgress, signal)
   }
 
   sendFormData<T = unknown>(
     method: 'POST' | 'PATCH',
     url: string,
     data: FormData,
-    onProgress?: (progress: number) => void
+    onProgress?: (progress: number) => void,
+    signal?: AbortSignal
   ): Promise<T> {
     return this.request({
       method,
       url,
       data,
+      signal,
       onUploadProgress: onProgress && (({ loaded, total }) => {
         if (total) onProgress(Math.round((loaded * 100) / total))
       }),

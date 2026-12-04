@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -23,7 +24,7 @@ func prepullResponseFromModel(attempt CompositionPrepull) (PrepullResponse, erro
 		}
 	}
 	return PrepullResponse{
-		ImageID:           ids.ID(attempt.RuntimeImageID),
+		TargetKey:         attempt.TargetKey,
 		CompositionDigest: attempt.CompositionDigest,
 		PrepullStatus:     attempt.Status,
 		DesiredNodes:      attempt.DesiredNodes,
@@ -33,28 +34,27 @@ func prepullResponseFromModel(attempt CompositionPrepull) (PrepullResponse, erro
 }
 
 // sandboxInfoFromModel 把内部沙箱快照转换为跨模块摘要;运行时实例列表取自已校验的组合快照。
-func sandboxInfoFromModel(sb Sandbox, snapshot contracts.SandboxCompositionSnapshot, runtime Runtime, image RuntimeImage, tools []SandboxTool) contracts.SandboxInfo {
+func sandboxInfoFromModel(sb Sandbox, snapshot contracts.SandboxCompositionSnapshot, tools []SandboxTool) contracts.SandboxInfo {
 	instances := make([]string, 0, len(snapshot.Runtimes))
 	for _, item := range snapshot.Runtimes {
 		instances = append(instances, strings.TrimSpace(item.InstanceCode))
 	}
 	return contracts.SandboxInfo{
-		SandboxID:                sb.ID,
-		TenantID:                 sb.TenantID,
-		Namespace:                sb.Namespace,
-		SourceRef:                sb.SourceRef,
-		ScopeRef:                 sb.ScopeRef,
-		CompositionDigest:        sb.CompositionDigest,
-		AccessProfile:            snapshot.Spec.AccessProfile,
-		OwnerAccountID:           sb.OwnerAccountID,
-		RuntimeCode:              runtime.Code,
-		RuntimeImageVersion:      image.Version,
-		RuntimeInstances:         instances,
-		WorkspaceRuntimeInstance: snapshot.Spec.WorkspaceRuntimeInstance,
-		Phase:                    sb.Phase,
-		Status:                   sb.Status,
-		ToolAccess:               sandboxToolAccessFromModel(tools),
-		WorkspaceRevision:        sb.WorkspaceRevision,
+		SandboxID:         sb.ID,
+		TenantID:          sb.TenantID,
+		Namespace:         sb.Namespace,
+		SourceRef:         sb.SourceRef,
+		ScopeRef:          sb.ScopeRef,
+		CompositionDigest: sb.CompositionDigest,
+		AccessProfile:     snapshot.Spec.AccessProfile,
+		OwnerAccountID:    sb.OwnerAccountID,
+
+		RuntimeInstances: instances,
+
+		Phase:             sb.Phase,
+		Status:            sb.Status,
+		ToolAccess:        sandboxToolAccessFromModel(tools),
+		WorkspaceRevision: sb.WorkspaceRevision,
 	}
 }
 
@@ -62,11 +62,16 @@ func sandboxInfoFromModel(sb Sandbox, snapshot contracts.SandboxCompositionSnaps
 func sandboxToolAccessFromModel(tools []SandboxTool) []contracts.SandboxToolAccess {
 	out := make([]contracts.SandboxToolAccess, 0, len(tools))
 	for _, tool := range tools {
+		var commands [][]string
+		if tool.Kind == SandboxToolKindCommand {
+			commands = tool.ResourceSpec.CommandPolicy.AllowedArgv
+		}
 		out = append(out, contracts.SandboxToolAccess{
-			ToolCode: tool.ToolCode,
-			Kind:     tool.Kind,
-			Endpoint: tool.AccessEndpoint,
-			Status:   tool.Status,
+			AllowedArgv: commands,
+			ToolCode:    tool.ToolCode,
+			Kind:        tool.Kind,
+			Endpoint:    tool.AccessEndpoint,
+			Status:      tool.Status,
 		})
 	}
 	return out
@@ -75,19 +80,18 @@ func sandboxToolAccessFromModel(tools []SandboxTool) []contracts.SandboxToolAcce
 // sandboxResponseFromInfo 删除仅服务端内部可用的资源定位字段后返回给前端。
 func sandboxResponseFromInfo(info contracts.SandboxInfo) SandboxResponse {
 	return SandboxResponse{
-		SandboxID:           ids.ID(info.SandboxID),
-		TenantID:            ids.ID(info.TenantID),
-		SourceRef:           info.SourceRef,
-		OwnerAccountID:      ids.ID(info.OwnerAccountID),
-		RuntimeCode:         info.RuntimeCode,
-		RuntimeImageVersion: info.RuntimeImageVersion,
-		RuntimeInstances:    append([]string(nil), info.RuntimeInstances...),
-		Phase:               info.Phase,
-		Status:              info.Status,
-		ToolAccess:          info.ToolAccess,
-		Capabilities:        info.Capabilities,
-		ResourceUsage:       info.ResourceUsage,
-		WorkspaceRevision:   info.WorkspaceRevision,
+		SandboxID:      ids.ID(info.SandboxID),
+		TenantID:       ids.ID(info.TenantID),
+		SourceRef:      info.SourceRef,
+		OwnerAccountID: ids.ID(info.OwnerAccountID),
+
+		RuntimeInstances:  append([]string{}, info.RuntimeInstances...),
+		Phase:             info.Phase,
+		Status:            info.Status,
+		ToolAccess:        info.ToolAccess,
+		Capabilities:      info.Capabilities,
+		ResourceUsage:     info.ResourceUsage,
+		WorkspaceRevision: info.WorkspaceRevision,
 	}
 }
 
@@ -181,7 +185,7 @@ func toolResponsesFromModels(items []Tool) ([]ToolResponse, error) {
 }
 
 // orchestrationCatalogResponse 把编排目录投影转换为 HTTP 稳定字段名。
-func orchestrationCatalogResponse(runtimes []CatalogRuntime, tools []CatalogTool) OrchestrationCatalogResponse {
+func orchestrationCatalogResponse(registry chainCapabilityRegistry, runtimes []CatalogRuntime, tools []CatalogTool) OrchestrationCatalogResponse {
 	out := OrchestrationCatalogResponse{
 		Runtimes: make([]CatalogRuntimeResponse, 0, len(runtimes)),
 		Infra:    make([]CatalogToolResponse, 0),
@@ -192,12 +196,16 @@ func orchestrationCatalogResponse(runtimes []CatalogRuntime, tools []CatalogTool
 		for _, image := range runtime.Images {
 			images = append(images, CatalogRuntimeImageResponse(image))
 		}
+		ops := registry.runtimeChainOperations(runtime.Runtime)
+		_, readinessErr := runtimeReadinessQueryTarget(runtime.Runtime)
 		out.Runtimes = append(out.Runtimes, CatalogRuntimeResponse{
-			Code:         runtime.Code,
-			Name:         runtime.Name,
-			Eco:          runtime.Eco,
-			Images:       images,
-			Capabilities: runtime.Capabilities,
+			CanResetForInit: slices.Contains(ops, ChainOperationQuery) && ensureRuntimeAction(runtime.Runtime, chainOperationReset) == nil && readinessErr == nil,
+			Code:            runtime.Code,
+			Name:            runtime.Name,
+			Eco:             runtime.Eco,
+			Images:          images,
+			Capabilities:    runtime.AdapterSpec.Capabilities,
+			ChainOperations: ops,
 		})
 	}
 	for _, tool := range tools {

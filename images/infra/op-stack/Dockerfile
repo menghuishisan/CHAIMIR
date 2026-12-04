@@ -3,6 +3,8 @@ ARG GO_BUILDER_IMAGE=invalid.invalid/base/go-builder:required
 ARG RUNTIME_IMAGE=invalid.invalid/base/runtime-min:required
 
 FROM ${GO_BUILDER_IMAGE} AS op-node-build
+ARG TARGETARCH
+RUN test "$TARGETARCH" = amd64 || { echo "infra/op-stack requires linux/amd64" >&2; exit 1; }
 
 ARG OP_NODE_VERSION=v1.19.2
 ARG OP_NODE_SOURCE_SHA256=0ff5ab74e76b35f0225c6e417ec9fae1025fff46e104a77341593919ae4d17de
@@ -43,7 +45,7 @@ RUN if [ -n "${GO_MODULE_PROXY}" ]; then go env -w GOPROXY="${GO_MODULE_PROXY}";
             golang.org/x/text@v0.41.0 \
             google.golang.org/grpc@v1.82.1 \
             && go mod tidy \
-            && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -p=2 -trimpath -ldflags="-s -w -X github.com/ethereum-optimism/optimism/op-node/version.Version=${OP_NODE_VERSION}-chaimir-secure -X github.com/ethereum-optimism/optimism/op-node/version.Meta=source-rebuild" -o /src/op-node ./op-node/cmd; then \
+            && CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -p=2 -trimpath -ldflags="-s -w -X github.com/ethereum-optimism/optimism/op-node/version.Version=${OP_NODE_VERSION}-chaimir-secure -X github.com/ethereum-optimism/optimism/op-node/version.Meta=source-rebuild" -o /src/op-node ./op-node/cmd; then \
             break; \
         fi; \
         if [ "${attempt}" -eq 5 ]; then exit 1; fi; \
@@ -51,7 +53,7 @@ RUN if [ -n "${GO_MODULE_PROXY}" ]; then go env -w GOPROXY="${GO_MODULE_PROXY}";
     done
 
 COPY entrypoint.go /src/chaimir-op-node-entrypoint.go
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /src/chaimir-op-node-entrypoint /src/chaimir-op-node-entrypoint.go \
+RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /src/chaimir-op-node-entrypoint /src/chaimir-op-node-entrypoint.go \
     && mkdir -p /out/runtime-state
 
 FROM ${RUNTIME_IMAGE}

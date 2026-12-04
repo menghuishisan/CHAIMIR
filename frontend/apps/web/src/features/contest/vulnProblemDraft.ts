@@ -1,5 +1,5 @@
 // 漏洞题编辑态与服务端正文换算；保留未在表单中编辑的扩展字段。
-import { COMPOSITION_SELECTION, type VulnProblem, type VulnProblemRequest, type VulnLevel, type VulnRuntimeMode } from '@chaimir/api-client'
+import { COMPOSITION_SELECTION, type CompositionInitAsset, type VulnProblem, type VulnProblemRequest, type VulnLevel, type VulnRuntimeMode } from '@chaimir/api-client'
 import { parseVulnJSONValue } from './vulnerabilityContract'
 import { type VulnAssertOp, type VulnChainOp } from './options'
 import { declarationFromSpec, scenarioNeutralSpecFromDeclaration, type CompositionDeclaration } from '../sandbox/composition'
@@ -66,12 +66,38 @@ function items(value: unknown): Record<string, unknown>[] {
   return value.map((item) => { if (item === undefined) throw new Error('invalid draft item'); return object(item) })
 }
 
+export function validDraftMaterials(value: unknown): value is CompositionInitAsset[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.every((asset: unknown) => {
+    if (!asset || typeof asset !== 'object') return false
+    const row = asset as Record<string, unknown>
+    return ['name', 'source_ref', 'target_domain', 'expected_sha256'].every((key) => typeof row[key] === 'string') &&
+      (row.target_runtime_instance === undefined || typeof row.target_runtime_instance === 'string')
+  }))
+}
+
+/** 服务端按提交顺序保存材料。只回写仍然保留的编辑项，同名替换属于新的编辑项。 */
+export function acknowledgeDeclaration(snapshot: CompositionDeclaration, pending: CompositionDeclaration, savedComposition: unknown) {
+  const assets = object(savedComposition).init_assets
+  if (!validDraftMaterials(assets) || (assets?.length ?? 0) !== (snapshot.initAssets?.length ?? 0)) throw new Error('invalid saved materials')
+  const savedAssets = new Map(snapshot.initAssets?.map((asset, index) => {
+    const saved = assets![index]!
+    if (saved.name !== asset.name || saved.expected_sha256 !== asset.expected_sha256 || saved.target_domain !== asset.target_domain) throw new Error('unexpected saved material')
+    return [asset, saved] as const
+  }))
+  const savedNames = new Map(snapshot.runtimes.map((runtime) => [runtime.clientId, runtime.instanceCode]))
+  return { ...pending,
+    initAssets: pending.initAssets?.map((asset) => savedAssets.get(asset) ?? asset),
+    runtimes: pending.runtimes.map((runtime) => ({ ...runtime, originalInstanceCode: savedNames.get(runtime.clientId) ?? runtime.originalInstanceCode })),
+  }
+}
+
 /** 恢复可编辑字段；显式 null 与缺省值不混淆，组合允许尚未选完。 */
 export function vulnProblemFields(problem: VulnProblem): VulnProblemFields {
   const body = problem.draft_body
   if (['init_steps', 'init_code_ref', 'init_script_ref'].some((key) => Object.prototype.hasOwnProperty.call(body, key))) throw new Error('duplicate draft initialization')
   const judge = object(body.judge_config)
   const composition = body.composition === undefined ? undefined : object(body.composition)
+  if (!validDraftMaterials(composition?.init_assets)) throw new Error('invalid draft materials')
   const components = (value: unknown) => items(value).map((item) => {
     if (!text(item.code).trim() || (item.selection !== COMPOSITION_SELECTION.EXPLICIT && item.selection !== COMPOSITION_SELECTION.AUTO)) throw new Error('invalid component reference')
     if (item.params !== undefined) object(item.params)
@@ -79,7 +105,6 @@ export function vulnProblemFields(problem: VulnProblem): VulnProblemFields {
   })
   const savedComposition = composition === undefined ? undefined : {
     ...composition,
-    workspace_runtime_instance: text(composition.workspace_runtime_instance),
     runtimes: items(composition.runtimes).map((runtime) => {
       if (runtime.params !== undefined) object(runtime.params)
       return { ...runtime,

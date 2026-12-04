@@ -4,10 +4,11 @@ set -euo pipefail
 
 action="${1:-}"
 : "${CHAIMIR_CHAIN_RPC_URL:?CHAIMIR_CHAIN_RPC_URL is required}"
-: "${CHAIMIR_CHAIN_STATE_DIR:?CHAIMIR_CHAIN_STATE_DIR is required}"
 rpc_url="$CHAIMIR_CHAIN_RPC_URL"
-state_dir="$CHAIMIR_CHAIN_STATE_DIR"
-last_contract_file="$state_dir/last-contract-address"
+if [[ "$action" == deploy || "$action" == tx ]]; then
+  state_dir="${CHAIMIR_CHAIN_STATE_DIR:?CHAIMIR_CHAIN_STATE_DIR is required}"
+  last_contract_file="$state_dir/last-contract-address"
+fi
 
 fail() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
 payload="$(cat)"; [ -n "$payload" ] || payload='{}'
@@ -32,12 +33,6 @@ rpc() {
         and (.result != null or $method == "eth_getTransactionReceipt")
       then .result else error("invalid RPC response") end
     end' <<<"$response" || fail "节点返回了无效的 JSON-RPC 响应" 70
-}
-
-first_account() {
-  local accounts
-  accounts="$(rpc eth_accounts)"
-  jq -r '.[0] // empty' <<<"$accounts"
 }
 
 wait_receipt() {
@@ -74,7 +69,7 @@ case "$action" in
   deploy)
     bytecode="$(json_string '.bytecode')"
     [ -n "$bytecode" ] || fail "deploy payload requires bytecode" 22
-    from="$(json_string '.from')"; [ -n "$from" ] || from="$(first_account)"
+    from="$(json_string '.from')"; [ -n "$from" ] || from="$(chaimir-geth-account --address)"
     [ -n "$from" ] || fail "节点没有可用部署账户" 70
     tx_json="$(jq -cn --arg from "$from" --arg data "$bytecode" '{from:$from,data:$data}')"
     send_transaction eth_sendTransaction "$(jq -cn --argjson tx "$tx_json" '[ $tx ]')"
@@ -90,7 +85,7 @@ case "$action" in
     data="$(json_string '.data')"; [ -n "$to" ] && [ -n "$data" ] || fail "tx payload requires to and data" 22
     from="$(json_string '.from')"
     value="$(json_string '.value')"
-    [ -n "$from" ] || from="$(first_account)"
+    [ -n "$from" ] || from="$(chaimir-geth-account --address)"
     [ -n "$from" ] || fail "节点没有可用交易账户" 70
     tx_json="$(jq -cn --arg from "$from" --arg to "$to" --arg data "$data" --arg value "$value" '({from:$from,to:$to,data:$data} + (if $value != "" then {value:$value} else {} end))')"
     send_transaction eth_sendTransaction "$(jq -cn --argjson tx "$tx_json" '[ $tx ]')"

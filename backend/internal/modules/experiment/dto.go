@@ -92,7 +92,7 @@ type StudentComponentConfig struct {
 type StudentEnvComponent struct {
 	ID                       string                              `json:"id"`
 	Runtimes                 []contracts.CompositionRuntimeRef   `json:"runtimes"`
-	WorkspaceRuntimeInstance string                              `json:"workspace_runtime_instance"`
+
 	Infra                    []contracts.CompositionComponentRef `json:"infra"`
 	Tools                    []contracts.CompositionComponentRef `json:"tools"`
 	Links                    []contracts.CompositionLink         `json:"links"`

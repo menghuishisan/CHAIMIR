@@ -64,12 +64,12 @@ selftest:
       command:
         - sh
         - -c
-        - tmp="$(mktemp -d)" && mkdir -p "$tmp/src" && touch "$tmp/src/plain" && ln -s /etc/passwd "$tmp/src/link" && CHAIMIR_SEED_SOURCE="$tmp/src" CHAIMIR_SEED_TARGET=/workspace/out /usr/local/bin/chaimir-sandbox-seed; code="$?"; rm -rf "$tmp"; test "$code" -eq 65
+        - CHAIMIR_SEED_SOURCE=/bin CHAIMIR_SEED_TARGET=/workspace/out /usr/local/bin/chaimir-sandbox-seed; test "$?" -eq 65
     - name: reject-non-workspace-target
       command:
         - sh
         - -c
-        - tmp="$(mktemp -d)" && mkdir -p "$tmp/src" && touch "$tmp/src/plain" && CHAIMIR_SEED_SOURCE="$tmp/src" CHAIMIR_SEED_TARGET="$tmp/out" /usr/local/bin/chaimir-sandbox-seed; code="$?"; rm -rf "$tmp"; test "$code" -eq 66
+        - CHAIMIR_SEED_SOURCE=/seed CHAIMIR_SEED_TARGET=/seed /usr/local/bin/chaimir-sandbox-seed; test "$?" -eq 66
 supply_chain:
   sbom: true
   trivy_required: true

@@ -46,9 +46,9 @@ type ComponentConfigRequest struct {
 
 // EnvComponentRequest 描述教师选择的命名 runtime 实例、工具和连接,不接受服务端摘要字段。
 type EnvComponentRequest struct {
-	ID                       string                              `json:"id"`
-	Runtimes                 []contracts.CompositionRuntimeRef   `json:"runtimes"`
-	WorkspaceRuntimeInstance string                              `json:"workspace_runtime_instance"`
+	ID       string                            `json:"id"`
+	Runtimes []contracts.CompositionRuntimeRef `json:"runtimes"`
+
 	Infra                    []contracts.CompositionComponentRef `json:"infra"`
 	Tools                    []contracts.CompositionComponentRef `json:"tools"`
 	Links                    []contracts.CompositionLink         `json:"links"`
@@ -161,11 +161,11 @@ func (inst ExperimentInstance) isSettled() bool {
 
 // SandboxRef 保存 M7 对 M2 沙箱资源的稳定引用和工具接入摘要。
 type SandboxRef struct {
-	ComponentID string           `json:"component_id"`
-	Stage       int32            `json:"stage"`
-	SandboxID   ids.ID           `json:"sandbox_id"`
-	RuntimeCode string           `json:"runtime_code"`
-	Tools       []SandboxToolDTO `json:"tools"`
+	ComponentID      string           `json:"component_id"`
+	Stage            int32            `json:"stage"`
+	SandboxID        ids.ID           `json:"sandbox_id"`
+	RuntimeInstances []string         `json:"runtime_instances"`
+	Tools            []SandboxToolDTO `json:"tools"`
 }
 
 // SimSessionRef 保存 M7 对 M4 仿真会话的稳定引用。

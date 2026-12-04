@@ -39,38 +39,69 @@ func (s *Service) executeJudgerStrategy(ctx context.Context, task JudgeTask, san
 	}
 }
 
-// judgeOnchainAssertions 按 M5 提供的 chain_steps/assertions 通过 M2 链能力比对现场状态。
-func (s *Service) judgeOnchainAssertions(ctx context.Context, task JudgeTask, sandboxID int64) (JudgeExecutionResult, error) {
+type onchainProgram struct {
+	steps            []any
+	assertions       []any
+	parsedAssertions []chainassert.Assertion
+	runtimeInstances []string
+}
+
+func prepareOnchainProgram(task JudgeTask) (onchainProgram, error) {
 	steps, err := onchainSteps(task.SandboxMode, task.accessProfile, task.InputSnapshot.Expectation)
 	if err != nil {
-		return JudgeExecutionResult{}, err
+		return onchainProgram{}, err
 	}
 	assertions := jsonx.SliceFromAny(task.InputSnapshot.Expectation["assertions"])
 	if len(assertions) == 0 {
-		return JudgeExecutionResult{}, apperr.ErrJudgerConfigInvalid
+		return onchainProgram{}, apperr.ErrJudgerConfigInvalid
 	}
-	runtimeInstance, err := judgeRuntimeInstance(task)
+	runtimeInstances := judgeRuntimeInstances(task)
+	for _, raw := range steps {
+		if err := contracts.ValidateChainStep(jsonx.ObjectFromAny(raw)); err != nil {
+			return onchainProgram{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
+		}
+		if _, err := contracts.ChainRuntimeInstance(jsonx.ObjectFromAny(raw), runtimeInstances); err != nil {
+			return onchainProgram{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
+		}
+	}
+	parsedAssertions := make([]chainassert.Assertion, len(assertions))
+	for i, raw := range assertions {
+		assertion := jsonx.ObjectFromAny(raw)
+		parsedAssertions[i], err = chainassert.FromMap(assertion)
+		if err != nil {
+			return onchainProgram{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
+		}
+		if _, err := contracts.ChainRuntimeInstance(assertion, runtimeInstances); err != nil {
+			return onchainProgram{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
+		}
+	}
+
+	return onchainProgram{steps: steps, assertions: assertions, parsedAssertions: parsedAssertions, runtimeInstances: runtimeInstances}, nil
+}
+
+// judgeOnchainAssertions 按 M5 提供的 chain_steps/assertions 通过 M2 链能力比对现场状态。
+func (s *Service) judgeOnchainAssertions(ctx context.Context, task JudgeTask, sandboxID int64) (JudgeExecutionResult, error) {
+	program, err := prepareOnchainProgram(task)
 	if err != nil {
 		return JudgeExecutionResult{}, err
 	}
+	steps, assertions := program.steps, program.assertions
+	parsedAssertions, runtimeInstances := program.parsedAssertions, program.runtimeInstances
 	details := make([]JudgeResultDetail, 0, len(assertions))
 	actions := make([]contracts.JudgeReplayAction, 0, len(steps)+len(assertions))
 	passed := true
 	hasOutcome := false
 	for _, raw := range steps {
-		action, err := s.runChainStep(ctx, task, sandboxID, runtimeInstance, jsonx.ObjectFromAny(raw))
+		action, err := s.runChainStep(ctx, task, sandboxID, runtimeInstances, jsonx.ObjectFromAny(raw))
 		if err != nil {
 			return JudgeExecutionResult{}, err
 		}
 		actions = append(actions, *action)
 	}
-	for _, raw := range assertions {
+	for i, raw := range assertions {
 		assertion := jsonx.ObjectFromAny(raw)
-		parsedAssertion, err := chainassert.FromMap(assertion)
-		if err != nil {
-			return JudgeExecutionResult{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
-		}
-		instance, err := contracts.ChainRuntimeInstance(assertion, runtimeInstance)
+		parsedAssertion := parsedAssertions[i]
+		instance, err := contracts.ChainRuntimeInstance(assertion, runtimeInstances)
 		if err != nil {
 			return JudgeExecutionResult{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
 		}
@@ -197,21 +228,17 @@ func validateOutcomeRequirement(typ, mode int16, profile contracts.SandboxAccess
 	return nil
 }
 
-// judgeRuntimeInstance 使用本次环境冻结的工作区实例，现场模式不借用平台判题器的实例名。
-func judgeRuntimeInstance(task JudgeTask) (string, error) {
-	instance := strings.TrimSpace(task.InputSnapshot.CompositionSnapshot.Spec.WorkspaceRuntimeInstance)
+// judgeRuntimeInstances 使用实际执行环境的实例集合，现场模式不借用平台判题器的实例名。
+func judgeRuntimeInstances(task JudgeTask) []string {
 	if task.SandboxMode == JudgeSandboxModeReuse {
-		instance = task.runtimeInstance
+		return task.runtimeInstances
 	}
-	if instance == "" {
-		return "", apperr.ErrJudgerConfigInvalid
-	}
-	return instance, nil
+	return task.InputSnapshot.CompositionSnapshot.Spec.RuntimeInstances()
 }
 
 // runChainStep 执行 deploy/tx/reset/query 预处理步骤。
-func (s *Service) runChainStep(ctx context.Context, task JudgeTask, sandboxID int64, runtimeInstance string, step map[string]any) (*contracts.JudgeReplayAction, error) {
-	runtimeInstance, err := contracts.ChainRuntimeInstance(step, runtimeInstance)
+func (s *Service) runChainStep(ctx context.Context, task JudgeTask, sandboxID int64, runtimeInstances []string, step map[string]any) (*contracts.JudgeReplayAction, error) {
+	runtimeInstance, err := contracts.ChainRuntimeInstance(step, runtimeInstances)
 	if err != nil {
 		return nil, apperr.ErrJudgerConfigInvalid.WithCause(err)
 	}
@@ -259,9 +286,9 @@ func (s *Service) judgeFlag(ctx context.Context, task JudgeTask, sandboxID int64
 	}
 	submittedHash := strings.TrimSpace(jsonx.StringFromAny(task.InputSnapshot.ExtraInput["submitted_flag_hash"]))
 	if target := strings.TrimSpace(jsonx.StringFromAny(task.InputSnapshot.Expectation["flag_chain_target"])); target != "" {
-		runtimeInstance, err := judgeRuntimeInstance(task)
+		runtimeInstance, err := contracts.ChainRuntimeInstance(task.InputSnapshot.Expectation, judgeRuntimeInstances(task))
 		if err != nil {
-			return JudgeExecutionResult{}, err
+			return JudgeExecutionResult{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
 		}
 		actual, err := s.sandbox.ChainQuery(ctx, contracts.SandboxChainQueryRequest{TenantID: task.TenantID, SandboxID: sandboxID, SourceRef: sandboxSourceRef(task), RuntimeInstance: runtimeInstance, Target: target})
 		if err != nil {
@@ -351,6 +378,13 @@ func snapshotExpectationForJudger(typ int16, expectation map[string]any) (map[st
 		if target := strings.TrimSpace(jsonx.StringFromAny(out["flag_chain_target"])); target != "" {
 			safe["flag_chain_target"] = target
 			safe["flag_chain_field"] = strings.TrimSpace(jsonx.StringFromAny(out["flag_chain_field"]))
+			if value, exists := out["runtime_instance"]; exists {
+				instance, ok := value.(string)
+				if !ok || strings.TrimSpace(instance) == "" {
+					return nil, apperr.ErrJudgerConfigInvalid
+				}
+				safe["runtime_instance"] = strings.TrimSpace(instance)
+			}
 		}
 		return safe, nil
 	case JudgerTypeOnchainAssert:

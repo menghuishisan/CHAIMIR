@@ -43,16 +43,16 @@ func (s *Service) sandboxForPrincipal(ctx context.Context, access contracts.Sand
 	return sb, err
 }
 
-func (s *Service) sandboxRuntimeForPrincipal(ctx context.Context, access contracts.SandboxPrincipalRequest) (Sandbox, Runtime, error) {
+func (s *Service) sandboxWorkspaceForPrincipal(ctx context.Context, access contracts.SandboxPrincipalRequest) (Sandbox, workspaceExecution, error) {
 	sb, err := s.sandboxForPrincipal(ctx, access)
 	if err != nil {
-		return Sandbox{}, Runtime{}, err
+		return Sandbox{}, workspaceExecution{}, err
 	}
-	runtime, _, err := s.workspaceRuntimeForSandbox(ctx, sb)
+	workspace, err := s.workspaceForSandbox(ctx, sb)
 	if err != nil {
-		return Sandbox{}, Runtime{}, apperr.ErrSandboxRuntimeNotFound.WithCause(err)
+		return Sandbox{}, workspaceExecution{}, apperr.ErrSandboxRuntimeNotFound.WithCause(err)
 	}
-	return sb, runtime, nil
+	return sb, workspace, nil
 }
 
 // GetSandboxForPrincipal 返回经业务网关授权的沙箱摘要。
@@ -66,7 +66,7 @@ func (s *Service) GetSandboxForPrincipal(ctx context.Context, access contracts.S
 
 // ReadSandboxFileForPrincipal 读取经业务授权的公开工作区文件。
 func (s *Service) ReadSandboxFileForPrincipal(ctx context.Context, access contracts.SandboxPrincipalRequest, relativePath string) (contracts.SandboxWorkspaceFileRead, error) {
-	if _, _, err := s.sandboxRuntimeForPrincipal(ctx, access); err != nil {
+	if _, err := s.sandboxForPrincipal(ctx, access); err != nil {
 		return contracts.SandboxWorkspaceFileRead{}, err
 	}
 	out, err := s.ReadSandboxFile(ctx, access.TenantID, access.SandboxID, relativePath)
@@ -78,7 +78,7 @@ func (s *Service) ReadSandboxFileForPrincipal(ctx context.Context, access contra
 
 // ListSandboxFilesForPrincipal 列出经业务授权的公开工作区目录。
 func (s *Service) ListSandboxFilesForPrincipal(ctx context.Context, access contracts.SandboxPrincipalRequest, relativePath string) (contracts.SandboxWorkspaceFileList, error) {
-	if _, _, err := s.sandboxRuntimeForPrincipal(ctx, access); err != nil {
+	if _, err := s.sandboxForPrincipal(ctx, access); err != nil {
 		return contracts.SandboxWorkspaceFileList{}, err
 	}
 	out, err := s.ListSandboxFiles(ctx, access.TenantID, access.SandboxID, relativePath)
@@ -94,7 +94,7 @@ func (s *Service) ListSandboxFilesForPrincipal(ctx context.Context, access contr
 
 // WriteSandboxFileForPrincipal 写入经业务授权的公开工作区文件。
 func (s *Service) WriteSandboxFileForPrincipal(ctx context.Context, req contracts.SandboxWorkspaceFileWrite) (int64, error) {
-	if _, _, err := s.sandboxRuntimeForPrincipal(ctx, req.Access); err != nil {
+	if _, err := s.sandboxForPrincipal(ctx, req.Access); err != nil {
 		return 0, err
 	}
 	return s.PutSandboxFile(ctx, contracts.SandboxFileWriteRequest{TenantID: req.Access.TenantID, SandboxID: req.Access.SandboxID, SourceRef: req.Access.SourceRef, RelativePath: req.RelativePath, ContentBase64: req.ContentBase64, ExpectedRevision: req.ExpectedRevision})
@@ -102,7 +102,7 @@ func (s *Service) WriteSandboxFileForPrincipal(ctx context.Context, req contract
 
 // SaveSandboxFilesForPrincipal 立即保存经业务授权的工作区。
 func (s *Service) SaveSandboxFilesForPrincipal(ctx context.Context, access contracts.SandboxPrincipalRequest) (contracts.SandboxWorkspaceSave, error) {
-	sb, _, err := s.sandboxRuntimeForPrincipal(ctx, access)
+	sb, _, err := s.sandboxWorkspaceForPrincipal(ctx, access)
 	if err != nil {
 		return contracts.SandboxWorkspaceSave{}, err
 	}
@@ -117,7 +117,7 @@ func (s *Service) RunCommandToolForPrincipal(ctx context.Context, req contracts.
 	if strings.TrimSpace(req.ToolCode) == "" || !workload.ValidNonShellCommand(req.Command) {
 		return contracts.SandboxCommandToolResult{}, apperr.ErrSandboxToolRunRequestInvalid
 	}
-	sb, _, err := s.sandboxRuntimeForPrincipal(ctx, req.Access)
+	sb, _, err := s.sandboxWorkspaceForPrincipal(ctx, req.Access)
 	if err != nil {
 		return contracts.SandboxCommandToolResult{}, err
 	}
@@ -134,21 +134,18 @@ func (s *Service) RunCommandToolForPrincipal(ctx context.Context, req contracts.
 
 // TerminalTargetForPrincipal 返回业务授权主体可进入的学生终端目标。
 func (s *Service) TerminalTargetForPrincipal(ctx context.Context, access contracts.SandboxPrincipalRequest, container string) (contracts.SandboxTerminalTarget, error) {
-	sb, runtime, err := s.sandboxRuntimeForPrincipal(ctx, access)
+	sb, workspace, err := s.sandboxWorkspaceForPrincipal(ctx, access)
 	if err != nil {
 		return contracts.SandboxTerminalTarget{}, err
 	}
 	if !sandboxExecAllowed(sb) {
 		return contracts.SandboxTerminalTarget{}, apperr.ErrSandboxStateInvalid
 	}
-	targetContainer := strings.TrimSpace(container)
-	if targetContainer == "" {
-		targetContainer = defaultTerminalContainer(runtime)
+	targetContainer, err := workspace.terminalTarget(container)
+	if err != nil {
+		return contracts.SandboxTerminalTarget{}, err
 	}
-	if targetContainer == "" || !runtimeContainerAllowed(runtime, targetContainer) {
-		return contracts.SandboxTerminalTarget{}, apperr.ErrSandboxOwnershipInvalid
-	}
-	command := workspaceCommand(runtime.AdapterSpec.WorkspaceOps.Terminal, runtime.AdapterSpec.WorkspaceDir, runtime.AdapterSpec.WorkspaceDir)
+	command := workspaceCommand(workspace.ops.Terminal, workspace.directory, workspace.directory)
 	return contracts.SandboxTerminalTarget{TenantID: sb.TenantID, SandboxID: sb.ID, Namespace: sb.Namespace, Container: targetContainer, Command: command}, nil
 }
 
@@ -175,7 +172,7 @@ func (s *Service) ProgressSubscriptionForPrincipal(ctx context.Context, access c
 
 // ToolProxyTargetForPrincipal 返回业务授权主体可代理的 Web 工具内部目标。
 func (s *Service) ToolProxyTargetForPrincipal(ctx context.Context, access contracts.SandboxPrincipalRequest, toolCode, proxyPath string) (*url.URL, error) {
-	sb, _, err := s.sandboxRuntimeForPrincipal(ctx, access)
+	sb, _, err := s.sandboxWorkspaceForPrincipal(ctx, access)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +181,7 @@ func (s *Service) ToolProxyTargetForPrincipal(ctx context.Context, access contra
 
 // ObserveSandboxToolAccess 记录经业务网关代理的 Web 工具访问。
 func (s *Service) ObserveSandboxToolAccess(ctx context.Context, access contracts.SandboxPrincipalRequest) error {
-	sb, _, err := s.sandboxRuntimeForPrincipal(ctx, access)
+	sb, _, err := s.sandboxWorkspaceForPrincipal(ctx, access)
 	if err != nil {
 		return err
 	}

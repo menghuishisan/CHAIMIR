@@ -39,7 +39,7 @@ judger:
   genesis_ref: genesis/fisco-bcos/platform-selftest.json
   command:
     - run-fisco-tests
-  exec_target: sandbox/testcase-fisco
+  exec_target: workspace/testcase-fisco
   sidecar_command:
     - sleep
     - "2147483647"
@@ -77,6 +77,8 @@ resources:
   ephemeral_storage_limit: 4Gi
   timeout_seconds: 180
 build:
+  sources:
+    JUDGE_MIN_IMAGE: base/judge-min
   context: images/judger/testcase-fisco
   dockerfile: Dockerfile
 selftest:

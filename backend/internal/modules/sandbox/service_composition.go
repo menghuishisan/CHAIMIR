@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/workload"
@@ -33,30 +34,57 @@ func (s *Service) CompileSandboxComposition(ctx context.Context, tenantID int64,
 	if tenantID <= 0 {
 		return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxCreateRequestInvalid
 	}
-	for _, asset := range spec.InitAssets {
+	if _, _, err := compositionAssetTargets(spec.InitAssets); err != nil {
+		return contracts.SandboxCompositionSnapshot{}, err
+	}
+	materialRefs := make(map[int]storage.ObjectRef)
+	for i, asset := range spec.InitAssets {
 		ref, err := storage.ParseObjectRef(asset.SourceRef)
 		if err != nil {
 			return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxInitObjectRefInvalid.WithCause(err)
+		}
+		digest, managed := storage.PublicMaterialInput(ref, tenantID, s.objectStorage.BucketAttach())
+		if managed || asset.TargetRuntimeInstance == "" {
+			if digest == "" || digest != asset.ExpectedSHA256 {
+				return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxInitObjectRefInvalid
+			}
+			materialRefs[i] = ref
 		}
 		if err := validateInitObjectRef(tenantID, ref, s.objectStorage.BucketCode(), s.objectStorage.BucketAttach()); err != nil {
 			return contracts.SandboxCompositionSnapshot{}, err
 		}
 	}
-	return compileCompositionSnapshot(ctx, s.store, s.capabilities, spec, nil)
+	if len(materialRefs) != 0 {
+		spec.InitAssets = slices.Clone(spec.InitAssets)
+		saved := make(map[storage.ObjectRef]string)
+		for i, ref := range materialRefs {
+			dest, ok := saved[ref]
+			if !ok {
+				var err error
+				dest, err = storage.SavePublicMaterial(ctx, s.objectStorage, ref, tenantID, s.objectStorage.BucketAttach(), s.cfg.InitArchiveMaxBytes)
+				if err != nil {
+					return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxInitObjectReadFailed.WithCause(err)
+				}
+				saved[ref] = dest
+			}
+			spec.InitAssets[i].SourceRef = dest
+		}
+	}
+	return compileCompositionSnapshot(ctx, s.store, s.capabilities, s.cfg, spec, nil)
 }
 
 // CompilePlatformSandboxComposition 供平台治理面冻结判题器等全局组合，不借用任意租户身份。
 func (s *Service) CompilePlatformSandboxComposition(ctx context.Context, spec contracts.SandboxCompositionSpec, privateSidecars []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
-	return compileCompositionSnapshot(ctx, s.store, s.capabilities, spec, privateSidecars)
+	return compileCompositionSnapshot(ctx, s.store, s.capabilities, s.cfg, spec, privateSidecars)
 }
 
 // CompilePlatformSandboxComposition 原子编译并登记包含平台私有 sidecar 的完整快照。
 // 供目录初始化复用 M2 的内置能力，无需装配执行资源。
-func CompilePlatformSandboxComposition(ctx context.Context, store PlatformCatalogStore, spec contracts.SandboxCompositionSpec, privateSidecars []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
-	return compileCompositionSnapshot(ctx, store, builtInChainCapabilities(), spec, privateSidecars)
+func CompilePlatformSandboxComposition(ctx context.Context, store PlatformCatalogStore, cfg config.SandboxConfig, spec contracts.SandboxCompositionSpec, privateSidecars []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
+	return compileCompositionSnapshot(ctx, store, builtInChainCapabilities(), cfg, spec, privateSidecars)
 }
 
-func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore, capabilities chainCapabilityRegistry, spec contracts.SandboxCompositionSpec, privateSidecars []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
+func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore, capabilities chainCapabilityRegistry, cfg config.SandboxConfig, spec contracts.SandboxCompositionSpec, privateSidecars []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
 	if store == nil {
 		return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxCreateRequestInvalid
 	}
@@ -66,11 +94,23 @@ func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore,
 	if _, err := contracts.CanonicalDigest(spec); err != nil {
 		return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
 	}
+	workspace, err := newWorkspaceSpec(cfg)
+	if err != nil {
+		return contracts.SandboxCompositionSnapshot{}, err
+	}
+	frozenWorkspace, err := workspace.freeze()
+	if err != nil {
+		return contracts.SandboxCompositionSnapshot{}, err
+	}
 	var snapshot contracts.SandboxCompositionSnapshot
-	err := store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
+	err = store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		catalog, err := loadCompositionCatalog(ctx, tx, spec)
 		if err != nil {
 			return err
+		}
+		if len(catalog.requirements) > 0 {
+			need := catalog.requirements[0]
+			return fmt.Errorf("组件 %s 的必需能力 %s 尚未满足", need.SourceComponent, need.Capability)
 		}
 		spec = catalog.spec
 		runtimePlans := catalog.runtimePlans
@@ -88,7 +128,11 @@ func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore,
 		if err != nil {
 			return err
 		}
-		if err := applyCompositionInitAssets(spec.InitAssets, compiledRuntimes); err != nil {
+		_, chainAssets, err := compositionAssetTargets(spec.InitAssets)
+		if err != nil {
+			return err
+		}
+		if err := applyCompositionInitAssets(chainAssets, compiledRuntimes); err != nil {
 			return err
 		}
 		if err := validateCompositionNetworkRules(compiledRuntimes, compiledTools); err != nil {
@@ -101,7 +145,9 @@ func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore,
 			}
 			compiledTools[ref.Code] = tool
 			var adapter AdapterSpec
-			if tool.ResourceSpec.VolumeSource == "self" {
+			if tool.ResourceSpec.VolumeSource == "workspace" {
+				adapter = workspace.adapter()
+			} else if tool.ResourceSpec.VolumeSource == "self" {
 				adapter = toolStateAdapter()
 			} else if instance, ok := strings.CutPrefix(tool.ResourceSpec.VolumeSource, "runtime:"); ok {
 				adapter = compiledRuntimes[instance]
@@ -129,6 +175,9 @@ func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore,
 				ResourceSpec: resourceSpec,
 			})
 		}
+		if err := validatePrivateSidecars(privateSidecarsFromContract(privateSidecars), cfg, workspace.adapter()); err != nil {
+			return err
+		}
 		compiledSnapshots := make([]contracts.CompiledRuntimeSnapshot, 0, len(runtimePlans))
 		for _, runtimePlan := range runtimePlans {
 			adapterSpec, err := json.Marshal(compiledRuntimes[runtimePlan.InstanceCode])
@@ -138,6 +187,7 @@ func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore,
 			compiledSnapshots = append(compiledSnapshots, contracts.CompiledRuntimeSnapshot{InstanceCode: runtimePlan.InstanceCode, RuntimeID: runtimePlan.Runtime.ID, ImageID: runtimePlan.Image.ID, Code: runtimePlan.Runtime.Code, Eco: runtimePlan.Runtime.Eco, AdapterLevel: runtimePlan.Runtime.AdapterLevel, CapabilityImpl: runtimePlan.Runtime.CapabilityImpl, PluginRef: runtimePlan.Runtime.PluginRef, AdapterSpec: adapterSpec, ImageURL: runtimePlan.Image.ImageURL, ImageVersion: runtimePlan.Image.Version})
 		}
 		snapshot = contracts.SandboxCompositionSnapshot{
+			Workspace:       frozenWorkspace,
 			Spec:            spec,
 			Runtimes:        compiledSnapshots,
 			Components:      components,
@@ -166,6 +216,26 @@ func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore,
 		return contracts.SandboxCompositionSnapshot{}, err
 	}
 	return snapshot, nil
+}
+
+func compositionAssetTargets(items []contracts.CompositionInitAsset) ([]InitAssetSpec, []contracts.CompositionInitAsset, error) {
+	var public []InitAssetSpec
+	var chain []contracts.CompositionInitAsset
+	seen := map[string]bool{}
+	for _, item := range items {
+		if item.TargetRuntimeInstance != "" {
+			chain = append(chain, item)
+			continue
+		}
+		name := strings.TrimSpace(item.Name)
+		key := strings.ToLower(name)
+		if name == "" || seen[key] || strings.TrimSpace(item.SourceRef) == "" || item.TargetDomain != VolumeDomainPublicAssets || !pkgcrypto.ValidSHA256Hex(item.ExpectedSHA256) {
+			return nil, nil, apperr.ErrSandboxInitAssetConfigInvalid
+		}
+		seen[key] = true
+		public = append(public, InitAssetSpec{Name: name, SourceRef: item.SourceRef, TargetDomain: item.TargetDomain, ExpectedSHA256: item.ExpectedSHA256})
+	}
+	return public, chain, nil
 }
 
 // applyCompositionInitAssets 把组合声明的教师/题目资产绑定到明确 runtime 实例。
@@ -641,40 +711,6 @@ func validateCapabilityCardinality(runtime CapabilityConstraints, refs []contrac
 	return nil
 }
 
-// findCapabilityProvider 在可用的沙箱内组件里找提供某能力的唯一候选(按编码排序,结果稳定);
-// 没有候选返回空,多个候选时要求组合显式选择,不替用户挑。
-func findCapabilityProvider(tools map[string]Tool, required, category, excludedCode string) (string, error) {
-	required = strings.TrimSpace(required)
-	codes := make([]string, 0, len(tools))
-	for code := range tools {
-		codes = append(codes, code)
-	}
-	sort.Strings(codes)
-	candidates := make([]string, 0, len(codes))
-	for _, code := range codes {
-		if code == excludedCode {
-			continue
-		}
-		tool := tools[code]
-		if tool.Category != category || strings.TrimSpace(tool.ResourceSpec.Capabilities.Placement) != "sandbox" {
-			continue
-		}
-		for _, provided := range tool.ResourceSpec.Capabilities.Provides {
-			if strings.TrimSpace(provided) == required && tool.Status == ToolStatusAvailable {
-				candidates = append(candidates, code)
-				break
-			}
-		}
-	}
-	if len(candidates) == 0 {
-		return "", nil
-	}
-	if len(candidates) > 1 {
-		return "", fmt.Errorf("能力 %s 存在多个候选提供者 %s,必须显式选择", required, strings.Join(candidates, ","))
-	}
-	return candidates[0], nil
-}
-
 // capabilityProvided 判断某能力是否已由运行时或其他已选组件提供;excludedCode 是正在检查的组件本身,不算在内。
 func capabilityProvided(runtimes map[string]CapabilityConstraints, refs []contracts.CompositionComponentRef, tools map[string]Tool, required, excludedCode string) bool {
 	required = strings.TrimSpace(required)
@@ -902,13 +938,8 @@ func compileCompositionLinks(spec contracts.SandboxCompositionSpec, runtimes map
 			return nil, nil, err
 		}
 	}
-	startupOrder, err := compileStartupOrder(spec, refs)
-	if err != nil {
+	if _, err := compileStartupOrder(spec, refs); err != nil {
 		return nil, nil, err
-	}
-	for instance, compiledRuntime := range compiledRuntimes {
-		compiledRuntime.StartupOrder = startupOrder
-		compiledRuntimes[instance] = compiledRuntime
 	}
 	return compiledRuntimes, compiledTools, nil
 }

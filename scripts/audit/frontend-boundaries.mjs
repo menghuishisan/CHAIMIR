@@ -118,12 +118,8 @@ requireMatch(
   /^\s*- DEPLOY_MODE=school\s*$/m,
   "私有化形态必须覆盖为 school",
 );
-requireMatch(
-  schoolOverlayPath,
-  schoolOverlay,
-  /^\s*- SCHOOL_TENANT_ID=[1-9][0-9]*\s*$/m,
-  "私有化形态必须配置正整数 SCHOOL_TENANT_ID",
-);
+if (/^\s*- SCHOOL_TENANT_ID=/m.test(schoolOverlay))
+  failures.push(`${schoolOverlayPath}: 学校租户编号必须从站点配置注入`);
 
 for (const relativePath of ["backend/.env.example", deployConfigPath]) {
   const source = read(relativePath);

@@ -2,9 +2,10 @@
 ARG GO_BUILDER_IMAGE=invalid.invalid/base/go-builder:required
 
 FROM ${GO_BUILDER_IMAGE} AS build
+ARG TARGETARCH
 WORKDIR /src/edu-chain
 COPY edu_chain.go .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/chaimir-edu-chain ./edu_chain.go
+RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/chaimir-edu-chain ./edu_chain.go
 
 FROM scratch
 
