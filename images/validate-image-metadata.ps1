@@ -488,6 +488,16 @@ if ($null -ne $attestations) {
     }
 }
 
+if ($catalog.ContainsKey('infra/nats')) {
+    $natsUpstream = Get-ChaimirYamlBlock -Path (Join-Path $imagesRoot 'infra/nats/manifest.yaml') -BlockName 'upstream'
+    $natsTag = Get-ChaimirYamlValue -Lines $natsUpstream -Key 'version'
+    $goMod = Get-Content -LiteralPath (Join-Path $RepoRoot 'backend/go.mod') -Raw
+    $testVersion = [regex]::Match($goMod, '(?m)^[ \t]*github\.com/nats-io/nats-server/v2[ \t]+v(\d+\.\d+\.\d+)[ \t]*\r?$')
+    if (-not $testVersion.Success -or $natsTag -cne "$($testVersion.Groups[1].Value)-alpine") {
+        $errors.Add('infra/nats: upstream.version 与 backend/go.mod 的内嵌 NATS 测试版本必须一致')
+    }
+}
+
 if ($errors.Count -gt 0) {
     Write-Error ("镜像元数据校验失败:`n" + ($errors -join "`n"))
     exit 1

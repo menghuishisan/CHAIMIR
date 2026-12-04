@@ -13,18 +13,16 @@ labels:
   chaimir.io/student-access: "false"
   chaimir.io/sensitivity: stateful-middleware
   chaimir.io/scope: middleware
-  chaimir.io/source: platform-built
-description: NATS 事件总线官方源码重建镜像。
+  chaimir.io/source: thin-wrapper
+description: NATS 事件总线官方镜像薄封装。
 source:
-  type: platform-built
+  type: thin-wrapper
 upstream:
-  source_repository: https://github.com/nats-io/nats-server
-  version: "v2.14.3"
-  source_commit: 9b17a586be69c9ff36e4c84a421ca47da410b561
-  builder_arg: GO_BUILDER_IMAGE
-  runtime: alpine:3.23
-  runtime_digest: sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
-  reuse_policy: source-build
+  registry: docker.io
+  image: library/nats
+  version: "2.15.3-alpine"
+  digest: sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
+  reuse_policy: security-thin-wrapper
   license: Apache-2.0
 private_delivery:
   offline_bundle: true
@@ -56,7 +54,7 @@ ports:
     purpose: NATS monitoring, operator only
 security:
   run_as_non_root: true
-  read_only_root_filesystem: false
+  read_only_root_filesystem: true
   allow_privilege_escalation: false
   privileged: false
   host_network: false
@@ -89,11 +87,10 @@ resources:
   ephemeral_storage_limit: 512Mi
 selftest:
   commands:
-    - name: security-entrypoint
+    - name: nats-version
       command:
-        - test
-        - -x
-        - /usr/local/bin/chaimir-nats-entrypoint
+        - /usr/local/bin/nats-server
+        - --version
   upstream_healthcheck:
     type: http
     path: /healthz
