@@ -2,11 +2,10 @@
 package storage
 
 import (
-	"regexp"
 	"strings"
-)
 
-var bucketNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+	"github.com/minio/minio-go/v7/pkg/s3utils"
+)
 
 // ObjectRef 表示一条 s3://bucket/key 形式的对象引用。
 type ObjectRef struct {
@@ -39,20 +38,13 @@ func ParseObjectRef(raw string) (ObjectRef, error) {
 	return ObjectRef{Bucket: bucket, Key: key}, nil
 }
 
-// safeObjectRefBucket 限制 bucket 为 S3 单段名称,禁止混入路径分隔或空白。
 func safeObjectRefBucket(bucket string) bool {
-	if bucket != strings.TrimSpace(bucket) || strings.Contains(bucket, "/") || strings.Contains(bucket, "\\") {
-		return false
-	}
-	if !bucketNamePattern.MatchString(bucket) || strings.Contains(bucket, "..") {
-		return false
-	}
-	return true
+	return s3utils.CheckValidBucketNameStrict(bucket) == nil
 }
 
 // safeObjectRefKey 校验 key 的每一段,禁止空段、首尾空白、当前目录和上级目录。
 func safeObjectRefKey(key string) bool {
-	for _, seg := range strings.Split(key, "/") {
+	for seg := range strings.SplitSeq(key, "/") {
 		if seg != strings.TrimSpace(seg) || seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "\\") {
 			return false
 		}
