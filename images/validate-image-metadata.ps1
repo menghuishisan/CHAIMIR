@@ -488,10 +488,26 @@ if ($null -ne $attestations) {
     }
 }
 
+$goMod = Get-Content -LiteralPath (Join-Path $RepoRoot 'backend/go.mod') -Raw
+if ($catalog.ContainsKey('base/go-builder')) {
+    $goToolchain = [regex]::Match($goMod, '(?m)^toolchain[ \t]+go(\d+\.\d+\.\d+)[ \t]*\r?$')
+    $builderDockerfile = Get-Content -LiteralPath (Join-Path $imagesRoot 'base/go-builder/Dockerfile') -Raw
+    $builderSource = [regex]::Match($builderDockerfile, '(?m)^FROM golang:(\d+\.\d+\.\d+)-alpine@sha256:([a-f0-9]{64})[ \t]*\r?$')
+    $builderUpstream = Get-ChaimirYamlBlock -Path (Join-Path $imagesRoot 'base/go-builder/manifest.yaml') -BlockName 'upstream'
+    $builderFields = @($builderUpstream | Where-Object { $_ -cmatch '^  \S' })
+    $builderTag = Get-ChaimirYamlValue -Lines $builderFields -Key 'version'
+    $builderDigest = Get-ChaimirYamlValue -Lines $builderFields -Key 'sha256'
+    if (-not $goToolchain.Success -or -not $builderSource.Success -or
+        $builderSource.Groups[1].Value -cne $goToolchain.Groups[1].Value -or
+        $builderTag -cne "go$($goToolchain.Groups[1].Value)" -or
+        $builderDigest -cne $builderSource.Groups[2].Value) {
+        $errors.Add('base/go-builder: Dockerfile 与 manifest 的上游版本和摘要必须一致，且版本须匹配 backend/go.mod 的 toolchain')
+    }
+}
+
 if ($catalog.ContainsKey('infra/nats')) {
     $natsUpstream = Get-ChaimirYamlBlock -Path (Join-Path $imagesRoot 'infra/nats/manifest.yaml') -BlockName 'upstream'
     $natsTag = Get-ChaimirYamlValue -Lines $natsUpstream -Key 'version'
-    $goMod = Get-Content -LiteralPath (Join-Path $RepoRoot 'backend/go.mod') -Raw
     $testVersion = [regex]::Match($goMod, '(?m)^[ \t]*github\.com/nats-io/nats-server/v2[ \t]+v(\d+\.\d+\.\d+)[ \t]*\r?$')
     if (-not $testVersion.Success -or $natsTag -cne "$($testVersion.Groups[1].Value)-alpine") {
         $errors.Add('infra/nats: upstream.version 与 backend/go.mod 的内嵌 NATS 测试版本必须一致')

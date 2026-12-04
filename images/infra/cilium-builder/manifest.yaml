@@ -19,10 +19,6 @@ source:
   type: build-base
 upstream:
   components:
-    - image: base/go-builder
-      registry: registry.chaimir.io
-      version: go1.26.6
-      digest: sha256:2e1cc3ef0c530f5a92ccd0c7e197f7d16e16e6cf879f43a9dd0657f08c0d3343
     - image: library/alpine
       registry: docker.io
       version: "3.23"

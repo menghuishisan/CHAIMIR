@@ -19,7 +19,6 @@ source:
   type: platform-built
 upstream:
   builder: base/go-builder
-  builder_version: go1.26.6
   runtime: infra/postgres
   reuse_policy: multi-stage-build
 data_driven: false
