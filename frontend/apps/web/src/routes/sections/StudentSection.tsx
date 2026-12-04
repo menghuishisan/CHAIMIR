@@ -50,7 +50,7 @@ const NotificationInboxPage = lazy(() => import('../../features/notify/pages/inb
 const TransferTasksPage = lazy(() => import('../../features/transfer/pages/tasks'))
 const ProfilePage = lazy(() => import('../../features/identity/pages/profile/profile'))
 
-/* 沉浸态四条:各自独立成块,只有真的进工作台才下载(Monaco/xterm 都在这些块里) */
+/* 沉浸态路由各自分块，编辑器和终端由工作台按需装配。 */
 const StudentExperimentWorkspacePage = lazy(
   () => import('../../features/experiment/pages/student/workspace')
 )

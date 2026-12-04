@@ -92,7 +92,7 @@ function readShortcutTarget(target: EventTarget | null): ShortcutTarget {
     type: target instanceof HTMLInputElement ? target.type : undefined,
     role: target.getAttribute("role") ?? undefined,
     contentEditable: target instanceof HTMLElement && target.isContentEditable,
-    inEditor: target.closest(".monaco-editor") !== null,
+    inEditor: target.closest("[data-workbench-editor]") !== null,
     inTerminal: target.closest(".xterm") !== null,
     inOverlay: target.closest(OVERLAY_SELECTOR) !== null,
   };

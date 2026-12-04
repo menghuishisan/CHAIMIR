@@ -3,16 +3,11 @@ export interface DisposableHandle {
 }
 
 export interface EditorMountOptions {
+  path: string
   value: string
-  language: string
+  signal?: AbortSignal
   readOnly?: boolean
   onChange?: (value: string) => void
-}
-
-export interface MountedEditor extends DisposableHandle {
-  getValue: () => string
-  setValue: (value: string) => void
-  focus: () => void
 }
 
 export interface TerminalDimensions {

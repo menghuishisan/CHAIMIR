@@ -23,7 +23,7 @@ frontend/
 │   ├── api-client/             # 后端 HTTP/WS 契约 SDK
 │   ├── ui/                     # 设计系统、tokens、组件、业务组件、图表组件
 │   ├── sim-sdk/                # M4 仿真协议、Worker 运行时、authoring 与内置仿真包
-│   └── ide/                    # Monaco/xterm 编辑器与终端装配能力
+│   └── ide/                    # CodeMirror/xterm 编辑器与终端装配能力
 ├── package.json
 ├── pnpm-workspace.yaml
 ├── tsconfig.base.json
@@ -43,7 +43,7 @@ frontend/
 - `packages/ui`: 令牌、基础组件、业务组件和可访问图表组件的唯一来源。新应用不得在页面内重复实现已有 Button、Input、Table、Pagination、Modal、Toast、PageScaffold、WorkbenchShell 等组件。
 - `packages/ui/src/tokens`: 设计令牌层，维护颜色、间距、圆角、阴影、层级、字体、断点、动效、全局 reset、focus-visible、reduced-motion 等视觉基础变量。页面样式必须引用语义令牌，不写裸 hex。
 - `packages/sim-sdk`: 仿真协议类型、校验、确定性 Worker 运行时、authoring 工具和内置仿真包，不含视图层。仿真页面只做业务装配，不重写仿真引擎。
-- `packages/ide`: Monaco 编辑器与 xterm 终端的装配能力，不绑定具体实验业务，不含视图布局。
+- `packages/ide`: CodeMirror 编辑器与 xterm 终端的装配能力，不绑定具体实验业务，不含视图布局。
 
 普通业务页面、角色菜单、页面布局和路由装配不得新增到 `packages/`。只有可被多处复用、边界稳定、可独立理解和验证的能力才进入 `packages/`。
 

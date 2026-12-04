@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react'
 import { RefreshCw, Save } from 'lucide-react'
 import type { SandboxFileEntry } from '@chaimir/api-client'
-import { mountMonacoEditor, type MountedEditor } from '@chaimir/ide'
+import { mountCodeEditor, type DisposableHandle } from '@chaimir/ide'
 import {
   Button, Modal, ModalContent, ModalDescription, ModalFooter, ModalHeader, ModalTitle,
   toast, useMediaQuery, useWorkbenchShortcuts,
@@ -9,23 +9,6 @@ import {
 import { decodeUtf8Base64, encodeUtf8Base64 } from '../../../../utils/base64'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import type { SandboxWorkspaceApi, SandboxWorkspaceHandle } from './types'
-
-const LANGUAGE_BY_EXTENSION: Record<string, string> = {
-  sol: 'sol',
-  js: 'javascript',
-  mjs: 'javascript',
-  ts: 'typescript',
-  json: 'json',
-  py: 'python',
-  go: 'go',
-  rs: 'rust',
-  java: 'java',
-  md: 'markdown',
-  yaml: 'yaml',
-  yml: 'yaml',
-  sh: 'shell',
-  toml: 'ini',
-}
 
 const FINE_POINTER_QUERY = '(any-pointer: fine)'
 
@@ -145,14 +128,15 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
     const host = editorHost.current
     const draft = draftRef.current
     if (!host || !draft || draft.selection !== selection) return
-    let disposed = false
-    let mounted: MountedEditor | undefined
-    const ownsDraft = () => !disposed && draftRef.current === draft
+    const lifetime = new AbortController()
+    let mounted: DisposableHandle | undefined
+    const ownsDraft = () => !lifetime.signal.aborted && draftRef.current === draft
     setEditorError(undefined)
 
-    void mountMonacoEditor(host, {
+    void mountCodeEditor(host, {
+      path: draft.selection.path,
       value: draft.content,
-      language: languageFor(draft.selection.path),
+      signal: lifetime.signal,
       readOnly: !editable,
       onChange: (value) => {
         if (!ownsDraft()) return
@@ -177,7 +161,7 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
       })
 
     return () => {
-      disposed = true
+      lifetime.abort()
       mounted?.dispose()
     }
   }, [editable, markDirty, selection])
@@ -384,7 +368,7 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
             </p>
           </div>
         ) : (
-          <div ref={editorHost} className="min-h-0 flex-1" />
+          <div ref={editorHost} data-workbench-editor className="min-h-0 min-w-0 flex-1 overflow-hidden" />
         )}
       </div>
       <Modal open={confirmReload} onOpenChange={setConfirmReload}>
@@ -413,11 +397,6 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
       </Modal>
     </div>
   )
-}
-
-function languageFor(relativePath: string): string {
-  const extension = relativePath.split('.').pop()?.toLowerCase() ?? ''
-  return LANGUAGE_BY_EXTENSION[extension] ?? 'plaintext'
 }
 
 function parentPath(path: string): string {
