@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: deploy/ci/image-inputs/go.mod
+          go-version-file: backend/go.mod
           cache-dependency-path: deploy/ci/image-inputs/go.sum
       - name: 校验 manifest、Dockerfile 与 digest lock 契约
         shell: pwsh
