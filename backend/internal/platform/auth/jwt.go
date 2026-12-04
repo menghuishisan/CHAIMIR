@@ -211,17 +211,14 @@ func (m *Manager) verifyPathTicket(tokenString, requestPath string, tokenType To
 // parseClaims 校验 JWT 签名、签发方、时效和共享身份边界。
 func (m *Manager) parseClaims(tokenString string) (*Claims, error) {
 	claims := &Claims{}
-	_, err := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (any, error) {
-		if token.Method != jwt.SigningMethodHS256 {
-			return nil, fmt.Errorf("非预期签名算法: %v", token.Header["alg"])
-		}
+	_, err := jwt.ParseWithClaims(tokenString, claims, func(*jwt.Token) (any, error) {
 		return m.signingKey, nil
-	}, jwt.WithIssuer(m.issuer))
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithIssuer(m.issuer), jwt.WithExpirationRequired())
 	if err != nil {
 		return nil, fmt.Errorf("JWT 校验失败: %w", err)
 	}
-	if claims.ExpiresAt == nil || claims.IssuedAt == nil {
-		return nil, errors.New("token 缺少有效期声明")
+	if claims.IssuedAt == nil {
+		return nil, errors.New("token 缺少签发时间")
 	}
 	if claims.AccountID <= 0 || claims.SessionID <= 0 {
 		return nil, errors.New("token 身份载荷不完整")
