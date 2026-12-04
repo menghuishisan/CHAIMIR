@@ -170,3 +170,5 @@
 2026-12-04 Go 与 Kubernetes 客户端：后端、CI 声明和官方 Go 构建基座统一至 1.27.4，Kubernetes Go 库更新至 0.37.3。删除应用镜像构建器版本副本及两份 Cilium 基座重复的内部 Go 镜像版本和摘要，保留构建工具实际解析的基座来源。现行镜像检查拒绝 Go 声明、官方镜像标签与摘要漂移。隔离跟踪源码和共享工作区全量 Go 测试、vet、build 通过；暂存树和工作区镜像元数据检查通过，隔离探针确认不匹配版本被拒绝。未构建基座或运行集群，待晋升摘要未改动。
 
 2026-12-04 镜像输入判定：现有 Dockerfile 解析升级至 BuildKit 0.35.1，保留上游 patternmatcher；四条镜像选择和摘要晋升工作流统一从 backend/go.mod 安装 Go，各自继续使用镜像选择工具的 go.sum 缓存，不再用工具模块决定安装版本。隔离跟踪源码的输入判定和仓库 Dockerfile 解析测试、vet、build 通过；共享工作区的服务镜像选择及失败关闭回归通过。未运行托管 Actions 或 Docker 构建。
+
+2026-12-04 Helm 工具链：容器化 Helm 从实际 4.2.2 更新至 4.3.2，唯一 SUPPLY_CHAIN_HELM_IMAGE 锁定官方多架构摘要；Compose、Make、Cilium 引导、学校发行包和 Harbor 引导继续读取同一锁，不新增环境变量覆盖。官方 Windows 二进制校验和、版本及 upgrade 参数通过；用同一版本渲染固定 Cilium Chart 和 Ingress Chart，镜像元数据检查和工具锁解析通过。未启动容器、连接集群或安装 Chart。
