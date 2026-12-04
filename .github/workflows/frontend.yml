@@ -28,10 +28,10 @@ jobs:
     outputs:
       required: ${{ steps.detect.outputs.required }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: deploy/ci/image-inputs/go.mod
           cache-dependency-path: deploy/ci/image-inputs/go.sum
@@ -48,7 +48,7 @@ jobs:
     if: needs.detect-image-build.outputs.required == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           working-directory: frontend
@@ -68,7 +68,7 @@ jobs:
     outputs:
       digest_artifact_id: ${{ steps.upload-digests.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./deploy/ci/setup-image-signing
       - name: 构建+扫描+签名+推送(frontend)
         id: frontend-image
@@ -82,7 +82,7 @@ jobs:
           cosign-password: ${{ secrets.COSIGN_PASSWORD }}
       - id: upload-digests
         name: 上传前端服务 digest 片段
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-digest-frontend-service-${{ github.run_attempt }}
           path: ${{ steps.frontend-image.outputs.digest-lock }}

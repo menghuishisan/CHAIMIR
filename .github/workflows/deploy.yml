@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: staging  # GitHub Environment(可配审批/保护规则)。
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: 配置 kubeconfig(staging)
         env:
           CONFIG: ${{ secrets.KUBECONFIG_STAGING }}
@@ -45,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: prod-saas  # 该 Environment 配置必需审批人(人工审批门禁)。
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: 配置 kubeconfig(prod-saas)
         env:
           CONFIG: ${{ secrets.KUBECONFIG_PROD_SAAS }}

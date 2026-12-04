@@ -154,3 +154,5 @@
 2026-12-04 前端包管理与依赖门禁：本地、CI、Web 和仿真镜像继续消费同一 pnpm 声明，切换至 12.26.0；CI 加入原生引擎和弃用审计。pnpm 重解析后 `brace-expansion` 只剩 5.1.2，Tailwind 和 PostCSS 共同解析至 `source-map-js` 1.3.0，两者均无覆盖规则；删除 Axios 和 Vite React 插件已到期的豁免。复审安装及镜像入口、正反向依赖和实际生产块。官方 registry 冻结安装、lint、五包无缓存类型检查、319 项前端测试、Web 构建、仿真容器入口编译、工程审计、引擎和弃用审计通过；生产依赖审计报 Monaco 内嵌依赖的两个通告，保持失败。托管 CI、Docker、真实组合和浏览器未运行。前一批已切换 Prettier 3.10.2、Rimraf 6.1.4、Turbo 2.11.13、Sonner 2.0.8、Tailwind Merge 3.7.3，冻结安装、lint、类型、297 项测试及生产构建通过；既有 UI 清单排版未纳入依赖变更。
 
 2026-12-04 前端 CI 工具链：源码门禁与发布审计采用同一官方 pnpm/setup v3.2.0，用工作区声明安装 Node 和 pnpm、缓存 store，并要求冻结锁文件；删除旧的两套 Action 及重复安装步骤。Node 26.14.0 的项目声明从 engines.node 切换至 devEngines.runtime，使用 onFail=error；隔离探针验证实际版本不符时拒绝，不下载替代。核对官方 Action 的锁文件和运行时处理以及两个工作流的静态检查；冻结安装、前端 lint／类型／319 项测试、Web 构建、仿真容器入口编译、工程审计和 actionlint 通过。托管 Actions、镜像和浏览器未运行。
+
+2026-12-04 GitHub Actions：七个工作流同步切换 checkout v7.0.1、setup-go v7.1.0、upload-artifact v7.0.2、download-artifact v8.0.2，固定官方发布提交。保留触发条件、晋升机器人的 Git 认证和既有工件交接；由下载 Action 原生校验传输摘要，不替代发布内容和签名校验。工程审计通过；actionlint 1.7.12 不识别 GitHub 已支持的既有 queue: max，排除这三处基线误报后全量检查通过。托管 Actions 和部署未运行。
