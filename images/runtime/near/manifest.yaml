@@ -40,6 +40,11 @@ capabilities:
 runtime:
   eco: near
   adapter_level: 1
+  protocol_selftest:
+    command:
+      - /bin/sh
+      - -ec
+      - curl -fsS http://127.0.0.1:3030/status | jq -e '(.chain_id | type) == "string" and (.chain_id | length) > 0' >/dev/null
   workload:
     env:
       - name: CHAIMIR_NEAR_HOME

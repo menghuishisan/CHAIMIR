@@ -9,6 +9,7 @@ const RESULT_TEXT: Record<string, string> = {
 const STAGE_TEXT: Record<string, string> = {
   selftest: '平台自检',
   prepare: '准备环境',
+  protocol: '验证基础协议',
   workspace: '准备初始工作区',
   toolchain: '检查运行工具',
   capability: '检查链上操作',

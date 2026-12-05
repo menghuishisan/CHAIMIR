@@ -56,11 +56,14 @@ type TxStore interface {
 	UpsertCompositionSnapshot(ctx context.Context, compositionDigest string, snapshot []byte) error
 	GetCompositionPrepullForUpdate(ctx context.Context, targetKey, compositionDigest string) (CompositionPrepull, error)
 	CompositionPrepullReady(ctx context.Context, compositionDigest, targetKey string) (bool, error)
+	CompositionHasActiveStartupForRuntime(ctx context.Context, runtimeID int64) (bool, error)
+	CompositionHasActiveStartupForImage(ctx context.Context, imageID int64) (bool, error)
+	CompositionHasActiveStartupForComponent(ctx context.Context, componentCode string) (bool, error)
 	StartCompositionPrepull(ctx context.Context, id int64, targetKey, compositionDigest, attemptID string, imageClosure, detail []byte, staleBefore time.Time) (CompositionPrepull, error)
 	UpdateCompositionPrepull(ctx context.Context, targetKey, compositionDigest, attemptID string, status int16, daemonsetName string, desiredNodes, readyNodes int32, detail []byte) (CompositionPrepull, error)
 	InvalidateCompositionPrepullByRuntime(ctx context.Context, runtimeID int64, detail []byte) error
 	InvalidateCompositionPrepullByComponent(ctx context.Context, componentCode string, detail []byte) error
-	InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, imageID int64) ([]CompositionPrepull, error)
+	InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, imageID int64, detail []byte) ([]CompositionPrepull, error)
 	DisableRuntimeImage(ctx context.Context, runtimeID, imageID int64) (RuntimeImage, error)
 	GetToolByCode(ctx context.Context, code string) (Tool, error)
 	ListTools(ctx context.Context) ([]Tool, error)
@@ -434,6 +437,18 @@ func (s *txStore) CompositionPrepullReady(ctx context.Context, compositionDigest
 	return s.q.CompositionPrepullReady(ctx, sqlcgen.CompositionPrepullReadyParams{CompositionDigest: compositionDigest, TargetKey: targetKey})
 }
 
+func (s *txStore) CompositionHasActiveStartupForRuntime(ctx context.Context, runtimeID int64) (bool, error) {
+	return s.q.CompositionHasActiveStartupForRuntime(ctx, runtimeID)
+}
+
+func (s *txStore) CompositionHasActiveStartupForImage(ctx context.Context, imageID int64) (bool, error) {
+	return s.q.CompositionHasActiveStartupForImage(ctx, imageID)
+}
+
+func (s *txStore) CompositionHasActiveStartupForComponent(ctx context.Context, componentCode string) (bool, error) {
+	return s.q.CompositionHasActiveStartupForComponent(ctx, componentCode)
+}
+
 // StartCompositionPrepull 把已核对的组合闭包标记为进行中。
 func (s *txStore) StartCompositionPrepull(ctx context.Context, id int64, targetKey, compositionDigest, attemptID string, imageClosure, detail []byte, staleBefore time.Time) (CompositionPrepull, error) {
 	row, err := s.q.StartCompositionPrepull(ctx, sqlcgen.StartCompositionPrepullParams{
@@ -468,8 +483,8 @@ func (s *txStore) InvalidateCompositionPrepullByComponent(ctx context.Context, c
 }
 
 // InvalidateCompositionPrepullByRuntimeImage 撤销所有引用该镜像的组合，保留尝试身份供幂等回收。
-func (s *txStore) InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, imageID int64) ([]CompositionPrepull, error) {
-	rows, err := s.q.InvalidateCompositionPrepullByRuntimeImage(ctx, imageID)
+func (s *txStore) InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, imageID int64, detail []byte) ([]CompositionPrepull, error) {
+	rows, err := s.q.InvalidateCompositionPrepullByRuntimeImage(ctx, sqlcgen.InvalidateCompositionPrepullByRuntimeImageParams{ImageID: imageID, Detail: detail})
 	if err != nil {
 		return nil, err
 	}

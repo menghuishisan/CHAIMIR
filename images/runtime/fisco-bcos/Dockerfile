@@ -28,7 +28,7 @@ LABEL org.opencontainers.image.description="Chaimir FISCO BCOS teaching runtime"
 
 USER root
 
-RUN apk add --no-cache bash gcompat libcrypto3=3.5.8-r0 libssl3=3.5.8-r0
+RUN apk add --no-cache bash gcompat curl=8.23.0-r0 jq=1.8.2-r0 libcrypto3=3.5.7-r0 libssl3=3.5.7-r0
 
 COPY entrypoint.sh /usr/local/bin/chaimir-fisco-entrypoint
 COPY fisco-config-init.sh /usr/local/bin/chaimir-fisco-config-init

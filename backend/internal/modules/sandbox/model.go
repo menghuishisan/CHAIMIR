@@ -191,6 +191,7 @@ type AdapterSpec struct {
 	NetworkRules       []workload.NetworkRuleSpec `json:"network_rules"`
 	InitAssets         []InitAssetSpec            `json:"init_assets"`
 	Capabilities       CapabilityConstraints      `json:"capabilities"`
+	ProtocolSelftest   []string                   `json:"protocol_selftest,omitempty"`
 	Selftest           map[string]any             `json:"selftest"`
 	WorkspaceOps       WorkspaceOps               `json:"workspace_ops"`
 	PrivateArchiveOps  PrivateArchiveOps          `json:"private_archive_ops"`
@@ -339,6 +340,16 @@ func (p CreateSandboxPlan) RuntimeInstance(instanceCode string) (RuntimePlan, bo
 
 // SnapshotResult 描述一次 CSI 快照成功创建后的可恢复引用和覆盖卷域。
 type SnapshotResult struct {
-	Ref     string
-	Domains []string
+	Ref       string
+	Domains   []string
+	Retention time.Duration
+	Created   []CreatedSnapshot
+}
+
+// CreatedSnapshot 只记录当前快照操作新建的对象身份,用于数据库登记失败后的精确补偿。
+type CreatedSnapshot struct {
+	Domain          string
+	Name            string
+	UID             string
+	ResourceVersion string
 }

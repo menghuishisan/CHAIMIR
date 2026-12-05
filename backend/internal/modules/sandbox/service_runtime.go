@@ -15,6 +15,7 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/prepull"
+	"chaimir/internal/platform/workload"
 
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
@@ -35,12 +36,21 @@ func (s *Service) RegisterRuntime(ctx context.Context, req RuntimeRequest) (Runt
 			return apperr.ErrSandboxRuntimePersistFailed.WithCause(err)
 		}
 		selftestStatus, selftestDetail, executionChanged := runtimeStateForUpdate(previous, &req, spec)
+		prepullChanged := executionChanged && runtimePrepullContractChanged(previous, Runtime{AdapterSpec: spec})
+		readinessChanged := previous.Status != req.Status
+		if prepullChanged || readinessChanged {
+			if err := ensureNoActiveCompositionStartup(ctx, tx, func(ctx context.Context, tx TxStore) (bool, error) {
+				return tx.CompositionHasActiveStartupForRuntime(ctx, previous.ID)
+			}, fmt.Sprintf("runtime_id=%d", previous.ID)); err != nil {
+				return err
+			}
+		}
 		runtime, err = tx.UpdateRuntime(ctx, previous.ID, req, spec, selftestStatus, selftestDetail)
 		if err != nil {
 			return apperr.ErrSandboxRuntimePersistFailed.WithCause(err)
 		}
-		if executionChanged && runtimePrepullContractChanged(previous, runtime) {
-			if err := invalidateRuntimePrepull(ctx, tx, runtime.ID, "runtime_prepull_contract_changed", runtime.Code); err != nil {
+		if executionChanged && runtimePrepullContractChanged(previous, runtime) || previous.Status != runtime.Status {
+			if err := invalidateRuntimePrepull(ctx, tx, runtime.ID, "runtime_execution_or_readiness_changed", runtime.Code); err != nil {
 				return apperr.ErrSandboxRuntimePersistFailed.WithCause(err)
 			}
 		}
@@ -97,12 +107,21 @@ func (s *Service) UpdateRuntime(ctx context.Context, runtimeID int64, req Runtim
 			return apperr.ErrSandboxRuntimeUpdateInvalid
 		}
 		selftestStatus, selftestDetail, executionChanged := runtimeStateForUpdate(existing, &req, spec)
+		prepullChanged := executionChanged && runtimePrepullContractChanged(existing, Runtime{AdapterSpec: spec})
+		readinessChanged := existing.Status != req.Status
+		if prepullChanged || readinessChanged {
+			if err := ensureNoActiveCompositionStartup(ctx, tx, func(ctx context.Context, tx TxStore) (bool, error) {
+				return tx.CompositionHasActiveStartupForRuntime(ctx, existing.ID)
+			}, fmt.Sprintf("runtime_id=%d", existing.ID)); err != nil {
+				return err
+			}
+		}
 		runtime, err = tx.UpdateRuntime(ctx, runtimeID, req, spec, selftestStatus, selftestDetail)
 		if err != nil {
 			return apperr.ErrSandboxRuntimePersistFailed.WithCause(err)
 		}
-		if executionChanged && runtimePrepullContractChanged(existing, runtime) {
-			if err := invalidateRuntimePrepull(ctx, tx, runtime.ID, "runtime_prepull_contract_changed", runtime.Code); err != nil {
+		if executionChanged && runtimePrepullContractChanged(existing, runtime) || existing.Status != runtime.Status {
+			if err := invalidateRuntimePrepull(ctx, tx, runtime.ID, "runtime_execution_or_readiness_changed", runtime.Code); err != nil {
 				return apperr.ErrSandboxRuntimePersistFailed.WithCause(err)
 			}
 		}
@@ -195,11 +214,26 @@ func (s *Service) DisableRuntimeImage(ctx context.Context, runtimeID, imageID in
 		if err != nil {
 			return apperr.ErrSandboxRuntimeImageNotFound.WithCause(err)
 		}
+		if err := ensureNoActiveCompositionStartup(ctx, tx, func(ctx context.Context, tx TxStore) (bool, error) {
+			return tx.CompositionHasActiveStartupForImage(ctx, imageID)
+		}, fmt.Sprintf("image_id=%d", imageID)); err != nil {
+			return err
+		}
 		image, err = tx.DisableRuntimeImage(ctx, runtimeID, imageID)
 		if err != nil {
 			return apperr.ErrSandboxImageDisableFailed.WithCause(err)
 		}
-		attempts, err = tx.InvalidateCompositionPrepullByRuntimeImage(ctx, imageID)
+		detail, detailErr := jsonBytes(map[string]any{
+			"stage":      "invalidated",
+			"reason":     "runtime_image_disabled",
+			"runtime_id": runtimeID,
+			"image_id":   imageID,
+			"subject":    image.ImageURL,
+		})
+		if detailErr != nil {
+			return apperr.ErrSandboxImageDisableFailed.WithCause(detailErr)
+		}
+		attempts, err = tx.InvalidateCompositionPrepullByRuntimeImage(ctx, imageID, detail)
 		if err != nil {
 			return apperr.ErrSandboxImageDisableFailed.WithCause(err)
 		}
@@ -391,6 +425,9 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID int64, fromC
 			if err := validatePodTopology(&runtime.AdapterSpec); err != nil {
 				return err
 			}
+			if err := validateRuntimeProtocolSelftest(runtime); err != nil {
+				return err
+			}
 			if workspaceErr != nil {
 				return workspaceErr
 			}
@@ -409,6 +446,12 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID int64, fromC
 			// Create may leave partial resources even when it returns an error.
 			resourcesRequested = true
 			return s.orchestrator.CreateSandboxResources(operationCtx, plan, archives)
+		})
+	}
+	if err == nil && runtime.AdapterLevel == RuntimeAdapterLevelHosted {
+		target := runtimeExecTarget(runtime)
+		err = runStage("protocol", target, 0, func() error {
+			return s.runRuntimeProtocolSelftest(operationCtx, sb, target, runtime.AdapterSpec.ProtocolSelftest)
 		})
 	}
 	if err == nil {
@@ -515,6 +558,49 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID int64, fromC
 		return RuntimeSelftestResponse{}, apperr.ErrSandboxSelftestFailed.WithCause(errors.Join(err, detailErr))
 	}
 	return RuntimeSelftestResponse{RuntimeID: ids.ID(runtimeID), SelftestStatus: updated.SelftestStatus, RuntimeStatus: updated.Status, Detail: publicDetail}, nil
+}
+
+func validateRuntimeProtocolSelftest(runtime Runtime) error {
+	if runtime.AdapterLevel != RuntimeAdapterLevelHosted {
+		if len(runtime.AdapterSpec.ProtocolSelftest) != 0 {
+			return fmt.Errorf("protocol selftest is only valid for L1 runtimes")
+		}
+		return nil
+	}
+	if !workload.ValidCommand(runtime.AdapterSpec.ProtocolSelftest) {
+		return fmt.Errorf("L1 runtime is missing a valid protocol selftest command")
+	}
+	return nil
+}
+
+// runRuntimeProtocolSelftest retries only the manifest's read-only protocol request within
+// the readiness window; image/tool versions and Pod readiness are not protocol evidence.
+func (s *Service) runRuntimeProtocolSelftest(ctx context.Context, sb Sandbox, target string, command []string) error {
+	window := timeDurationSeconds(s.cfg.ReadyTimeoutSeconds)
+	if window <= 0 {
+		return fmt.Errorf("runtime protocol selftest readiness window must be positive")
+	}
+	timer := time.NewTimer(window)
+	defer timer.Stop()
+	ticker := time.NewTicker(sandboxPodReadyPollInterval(s.cfg.ReadyPollIntervalSeconds))
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(lastErr, err)
+		}
+		_, _, lastErr = s.orchestrator.Exec(ctx, sb.Namespace, target, command, nil, false)
+		if lastErr == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(lastErr, ctx.Err())
+		case <-timer.C:
+			return fmt.Errorf("runtime protocol selftest did not become ready within %s: %w", window, lastErr)
+		case <-ticker.C:
+		}
+	}
 }
 
 // runtimeSelftestCommands 返回运行时目录声明的完整接入自检顺序。
@@ -828,6 +914,11 @@ func invalidateToolPrepull(ctx context.Context, tx TxStore, previous, current To
 	if err != nil {
 		return err
 	}
+	if err := ensureNoActiveCompositionStartup(ctx, tx, func(ctx context.Context, tx TxStore) (bool, error) {
+		return tx.CompositionHasActiveStartupForComponent(ctx, current.Code)
+	}, "component="+current.Code); err != nil {
+		return err
+	}
 	return tx.InvalidateCompositionPrepullByComponent(ctx, current.Code, detail)
 }
 
@@ -849,6 +940,11 @@ func invalidateRuntimePrepull(ctx context.Context, tx TxStore, runtimeID int64, 
 		"subject": strings.TrimSpace(subject),
 	})
 	if err != nil {
+		return err
+	}
+	if err := ensureNoActiveCompositionStartup(ctx, tx, func(ctx context.Context, tx TxStore) (bool, error) {
+		return tx.CompositionHasActiveStartupForRuntime(ctx, runtimeID)
+	}, fmt.Sprintf("runtime_id=%d", runtimeID)); err != nil {
 		return err
 	}
 	return tx.InvalidateCompositionPrepullByRuntime(ctx, runtimeID, detail)

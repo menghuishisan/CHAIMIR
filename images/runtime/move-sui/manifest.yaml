@@ -46,6 +46,15 @@ capabilities:
 runtime:
   eco: sui
   adapter_level: 1
+  protocol_selftest:
+    command:
+      - /bin/sh
+      - -ec
+      - >-
+        curl -fsS -H 'content-type: application/json'
+        --data '{"jsonrpc":"2.0","method":"sui_getChainIdentifier","params":[],"id":1}'
+        http://127.0.0.1:9000
+        | jq -e '(.jsonrpc == "2.0") and (.id == 1) and (has("error") | not) and (.result | type == "string" and length > 0)' >/dev/null
   workload:
     env:
       - name: CHAIMIR_SUI_CONFIG_DIR

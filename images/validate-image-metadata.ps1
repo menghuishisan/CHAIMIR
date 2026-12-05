@@ -148,11 +148,23 @@ function Test-RuntimeCapabilityDeclaration {
         return
     }
     $level = [int]$levelMatch.Groups[1].Value
-    if ($level -lt 2) {
+    $runtimeText = [string]::Join("`n", $runtimeLines)
+    if ($level -eq 1) {
+        $protocolMatch = [regex]::Match($runtimeText, '(?ms)^  protocol_selftest:[ \t]*\r?\n(?<body>(?:^ {4,}.*(?:\r?\n|$))*)')
+        $protocolCommand = $protocolMatch.Groups['body'].Value
+        if (-not $protocolMatch.Success -or $protocolCommand -notmatch '(?m)^    command:\s*$' -or $protocolCommand -notmatch '(?m)^\s+-\s+\S') {
+            $errors.Add("L1 运行时必须声明 runtime.protocol_selftest.command: $Image")
+        } elseif ($protocolCommand -match '(?i)(?:--?version|\bcluster-version\b|\bversion\b)') {
+            $errors.Add("L1 协议自检不得执行版本命令: $Image")
+        } elseif ($protocolCommand -notmatch '(?i)(?:https?://|tcp://|\brpc\b|\bpeer\b|\bchannel\b|\bstatus\b|\bchain\b|\bsystem_[a-z0-9_]+\b|\beth_[a-z0-9_]+\b|\bget[A-Z][A-Za-z0-9_]*\b|/v[0-9]+(?:/|\b)|protocol[-_]selftest)') {
+            $errors.Add("L1 协议自检必须声明本地 RPC、peer 或 REST 查询: $Image")
+        }
         return
     }
+    if ($runtimeText -match '(?m)^  protocol_selftest\s*:') {
+        $errors.Add("runtime.protocol_selftest 仅适用于 L1: $Image")
+    }
 
-    $runtimeText = [string]::Join("`n", $runtimeLines)
     $nativeMatch = [regex]::Match($runtimeText, '(?m)^  native:[ \t]*\r?\n(?<body>(?:^ {4,}[^\r\n]*(?:\r?\n|$))*)')
     if (-not $nativeMatch.Success) {
         $errors.Add("标准运行时缺少 runtime.native 声明: $Image")

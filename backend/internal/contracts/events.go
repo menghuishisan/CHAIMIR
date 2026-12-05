@@ -72,6 +72,7 @@ type JudgeFailedEvent struct {
 
 // SandboxRecycledEvent 是沙箱完成回收后的事件载荷。
 type SandboxRecycledEvent struct {
+	EventID    string    `json:"event_id"`
 	TenantID   int64     `json:"tenant_id"`
 	TraceID    string    `json:"trace_id"`
 	SandboxID  int64     `json:"sandbox_id"`

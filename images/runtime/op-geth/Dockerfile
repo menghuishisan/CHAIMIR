@@ -40,7 +40,7 @@ FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc
 LABEL org.opencontainers.image.title="runtime/op-geth"
 LABEL org.opencontainers.image.description="Chaimir OP Geth source rebuild with runtime adapter"
 
-RUN apk add --no-cache ca-certificates 'curl=8.22.0-r0' 'openssl=3.5.8-r0' \
+RUN apk add --no-cache ca-certificates 'curl=8.23.0-r0' 'jq=1.8.2-r0' 'openssl=3.5.10-r0' \
     && mkdir -p /runtime-state/op-geth \
     && chown -R 1000:1000 /runtime-state
 

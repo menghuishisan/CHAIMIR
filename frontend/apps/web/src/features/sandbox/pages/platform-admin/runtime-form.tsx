@@ -136,6 +136,7 @@ interface FormSpec {
   privateArchive: { execTarget: string; unpackTar: string[] }
   resetStrategy: string
   capabilities: Record<'deploy' | 'tx' | 'query' | 'reset', CapabilityState>
+  protocolSelftest: string[]
 }
 
 const emptyWorkspaceOps = (): Record<WorkspaceOpKey, string[]> =>
@@ -226,12 +227,18 @@ function readFormSpec(runtime?: SandboxRuntime): FormSpec {
     },
     resetStrategy: stringValue(capability.reset_strategy),
     capabilities,
+    protocolSelftest: stringArray(spec.protocol_selftest),
   }
 }
 
-function buildAdapterSpec(form: FormSpec): SandboxAdapterSpec {
+function buildAdapterSpec(form: FormSpec, adapterLevel: number): SandboxAdapterSpec {
+  const baseSpec = { ...form.baseSpec }
+  delete baseSpec.protocol_selftest
   return {
-    ...form.baseSpec,
+    ...baseSpec,
+    ...(adapterLevel === RuntimeAdapterLevel.HOSTED
+      ? { protocol_selftest: form.protocolSelftest }
+      : {}),
     workspace_dir: form.workspaceDir.trim(),
     runtime_container: {
       ...recordOrEmpty(form.baseSpec.runtime_container),
@@ -421,6 +428,10 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
           }))
           ? null
           : '请补齐已声明动作的命令、目标和超时。标准运行时至少需要一个动作，启用重置时还需要查询。',
+      protocolSelftest:
+        Number(adapterLevel) !== RuntimeAdapterLevel.HOSTED || validCommand(form.protocolSelftest)
+          ? null
+          : '一级运行时必须声明真实访问本地 RPC、peer 或 REST 服务的协议自检命令。',
     }
     return next
   })
@@ -431,9 +442,11 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
     setFormError(undefined)
     setSubmitting(true)
     try {
-      const adapterSpec = buildAdapterSpec(form)
+      const selectedLevel = Number(adapterLevel)
+      const adapterSpec = buildAdapterSpec(form, selectedLevel)
       const executionUnedited =
-        runtime && JSON.stringify(adapterSpec) === JSON.stringify(buildAdapterSpec(initialForm))
+        runtime && selectedLevel === runtime.adapter_level &&
+        JSON.stringify(adapterSpec) === JSON.stringify(buildAdapterSpec(initialForm, runtime.adapter_level))
       const payload: SandboxRuntimeRequest = {
         code: code.trim(),
         name: name.trim(),
@@ -602,6 +615,20 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
                 onChange={(ports) => updateForm('ports', ports)}
               />
             </FormGroup>
+            {Number(adapterLevel) === RuntimeAdapterLevel.HOSTED ? (
+              <FormGroup title="基础协议自检" invalid={Boolean(errors.protocolSelftest)}>
+                <p className="text-sm text-ink-sub">
+                  环境启动并通过 Kubernetes 就绪等待后，在运行时主容器中执行。命令必须实际调用本地 RPC、peer 或 REST 接口并验证响应；版本、进程存活或端口连通不能替代协议验证。
+                </p>
+                <CommandArgvFields
+                  label="运行时协议自检命令"
+                  value={form.protocolSelftest}
+                  onChange={(value) => updateForm('protocolSelftest', value)}
+                  error={errors.protocolSelftest}
+                  required
+                />
+              </FormGroup>
+            ) : null}
             <FormGroup title="附加组件" invalid={Boolean(errors.sidecars)}>
               <SidecarEditor
                 sidecars={form.sidecars}

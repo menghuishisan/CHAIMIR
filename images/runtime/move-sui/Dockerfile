@@ -4,8 +4,8 @@ FROM mysten/sui-tools:086c222823a48f5136eedf969e9d489dc265e714@sha256:d1e192fbe9
 FROM debian:13.5-slim@sha256:28de0877c2189802884ccd20f15ee41c203573bd87bb6b883f5f46362d24c5c2 AS runtime-libs
 ARG TARGETARCH
 RUN test "$TARGETARCH" = amd64 || { echo "runtime/move-sui requires linux/amd64" >&2; exit 1; }
-RUN apt-get -o Acquire::Retries=3 update \
-    && apt-get -o Acquire::Retries=3 -y install --no-install-recommends ca-certificates libstdc++6 \
+RUN apt-get -o Acquire::Retries=10 update \
+    && apt-get -o Acquire::Retries=10 -y install --no-install-recommends ca-certificates curl jq libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40 AS runtime-dirs
@@ -19,9 +19,12 @@ LABEL org.opencontainers.image.description="Chaimir Sui Move localnet runtime"
 
 COPY --from=runtime-libs /lib/x86_64-linux-gnu/ /lib/x86_64-linux-gnu/
 COPY --from=runtime-libs /lib64/ /lib64/
+COPY --from=runtime-libs /usr/lib/x86_64-linux-gnu/ /usr/lib/x86_64-linux-gnu/
 COPY --from=runtime-libs /bin/sh /bin/sh
 COPY --from=runtime-libs /bin/dash /bin/dash
 COPY --from=runtime-libs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=runtime-libs /usr/bin/curl /usr/bin/curl
+COPY --from=runtime-libs /usr/bin/jq /usr/bin/jq
 COPY --from=runtime-dirs --chown=1000:1000 /workspace /workspace
 COPY --from=runtime-dirs --chown=1000:1000 /runtime-state /runtime-state
 COPY --from=sui-tools /usr/local/bin/sui /usr/local/bin/sui

@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
@@ -168,7 +169,45 @@ func (o *K8sOrchestrator) CreateSnapshot(ctx context.Context, plan CreateSandbox
 			return SnapshotResult{}, err
 		}
 	}
-	return SnapshotResult{Ref: plan.Sandbox.Namespace + "/" + snapshotGroupName(plan.Sandbox), Domains: domains}, nil
+	return SnapshotResult{Ref: plan.Sandbox.Namespace + "/" + snapshotGroupName(plan.Sandbox), Domains: domains, Retention: retention, Created: createdSnapshotIdentities(created)}, nil
+}
+
+// CompensateSandboxSnapshot 删除登记失败时本次调用新建的快照,不会触碰此前已存在的快照。
+func (o *K8sOrchestrator) CompensateSandboxSnapshot(ctx context.Context, plan CreateSandboxPlan, result SnapshotResult) error {
+	if len(result.Created) == 0 {
+		return nil
+	}
+	if result.Retention <= 0 {
+		return fmt.Errorf("快照补偿缺少保留期限")
+	}
+	claimed := plan.Sandbox
+	claimed.SnapshotRef = result.Ref
+	if err := validateSnapshotRefForNamespace(claimed); err != nil {
+		return err
+	}
+	client := o.client.Dynamic().Resource(schema.GroupVersionResource{Group: "snapshot.storage.k8s.io", Version: "v1", Resource: "volumesnapshots"}).Namespace(claimed.Namespace)
+	var failures []error
+	for _, created := range result.Created {
+		if strings.TrimSpace(created.Domain) == "" || created.Name != volumeSnapshotName(claimed, created.Domain) || strings.TrimSpace(created.UID) == "" || strings.TrimSpace(created.ResourceVersion) == "" {
+			failures = append(failures, fmt.Errorf("快照补偿对象身份无效: %s", created.Name))
+			continue
+		}
+		accepted := volumeSnapshotObject(claimed, created.Domain, created.Name, result.Retention, o.cfg.VolumeSnapshotClassName)
+		accepted.SetUID(types.UID(created.UID))
+		accepted.SetResourceVersion(created.ResourceVersion)
+		if err := deleteCreatedSnapshot(ctx, client, accepted); err != nil {
+			failures = append(failures, fmt.Errorf("清理快照 %s 失败: %w", created.Name, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func createdSnapshotIdentities(objects []*unstructured.Unstructured) []CreatedSnapshot {
+	created := make([]CreatedSnapshot, 0, len(objects))
+	for _, object := range objects {
+		created = append(created, CreatedSnapshot{Domain: object.GetLabels()["chaimir.io/volume"], Name: object.GetName(), UID: string(object.GetUID()), ResourceVersion: object.GetResourceVersion()})
+	}
+	return created
 }
 
 func deleteCreatedSnapshot(ctx context.Context, client dynamic.ResourceInterface, accepted *unstructured.Unstructured) error {

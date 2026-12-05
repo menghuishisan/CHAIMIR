@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
@@ -498,6 +499,53 @@ func TestSnapshotCapabilityRequiresMatchingStorageDriver(t *testing.T) {
 			got, err := o.SnapshotSupported(context.Background())
 			if err != nil || got != (driver == "disk.csi.example") {
 				t.Fatalf("driver=%q: supported=%v err=%v", driver, got, err)
+			}
+		})
+	}
+}
+
+func TestSnapshotCompensationDeletesOnlyObservedCreatedObject(t *testing.T) {
+	const snapshotRef = "sandbox-4/snapshot-4-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []struct {
+		name       string
+		currentUID string
+		wantDelete bool
+		wantErr    bool
+	}{
+		{name: "same object", currentUID: "created-uid", wantDelete: true},
+		{name: "name replacement", currentUID: "replacement-uid", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var deleted bool
+			o := testSnapshotOrchestrator(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				snapshot := volumeSnapshotObject(Sandbox{ID: 4, Namespace: "sandbox-4", SnapshotRef: snapshotRef}, "workspace", "snapshot-4-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-workspace", 10*time.Minute, "")
+				snapshot.SetUID(types.UID(tc.currentUID))
+				snapshot.SetResourceVersion("7")
+				if r.Method == http.MethodGet {
+					if err := json.NewEncoder(w).Encode(snapshot.Object); err != nil {
+						t.Error(err)
+					}
+					return
+				}
+				if r.Method == http.MethodDelete {
+					deleted = true
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			})
+			result := SnapshotResult{
+				Ref:       snapshotRef,
+				Retention: 10 * time.Minute,
+				Created: []CreatedSnapshot{{
+					Domain: "workspace", Name: "snapshot-4-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-workspace",
+					UID: "created-uid", ResourceVersion: "7",
+				}},
+			}
+			err := o.CompensateSandboxSnapshot(context.Background(), CreateSandboxPlan{Sandbox: Sandbox{ID: 4, Namespace: "sandbox-4"}}, result)
+			if (err != nil) != tc.wantErr || deleted != tc.wantDelete {
+				t.Fatalf("compensation err=%v deleted=%v, want err=%v deleted=%v", err, deleted, tc.wantErr, tc.wantDelete)
 			}
 		})
 	}

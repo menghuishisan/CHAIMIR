@@ -549,6 +549,17 @@ func (s *Service) resolveSandboxCreateDependencies(ctx context.Context, tx TxSto
 	return resolvedSandboxCreateDependencies{Plan: plan, Quota: quota}, nil
 }
 
+func ensureNoActiveCompositionStartup(ctx context.Context, tx TxStore, active func(context.Context, TxStore) (bool, error), subject string) error {
+	started, err := active(ctx, tx)
+	if err != nil {
+		return apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("读取组合启动门禁失败: %s: %w", subject, err))
+	}
+	if started {
+		return apperr.ErrConflict.WithCause(fmt.Errorf("组合仍有启动中的沙箱，拒绝变更执行契约: %s", subject))
+	}
+	return nil
+}
+
 func (s *Service) requireCompositionPrepull(ctx context.Context, tx TxStore, digest string) error {
 	target, err := s.orchestrator.CurrentPrepullTarget(ctx)
 	if err != nil {
@@ -674,9 +685,9 @@ func (s *Service) loadSnapshotPlan(ctx context.Context, tx TxStore, snapshot con
 		if err != nil {
 			return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeNotFound.WithCause(err)
 		}
-		if runtime.Code != frozen.Runtime.Code || runtime.PluginRef != frozen.Runtime.PluginRef || !canPrepareRuntime(runtime.Status) ||
+		if runtime.Code != frozen.Runtime.Code || runtime.AdapterLevel != frozen.Runtime.AdapterLevel || runtime.CapabilityImpl != frozen.Runtime.CapabilityImpl || runtime.PluginRef != frozen.Runtime.PluginRef || !canPrepareRuntime(runtime.Status) ||
 			(requireSelftest && (runtime.Status != RuntimeStatusAvailable || runtime.SelftestStatus != RuntimeSelftestPassed)) {
-			return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("冻结运行时门禁拒绝: runtime_id=%d instance=%s code=%s frozen_code=%s status=%d selftest_status=%d", runtime.ID, frozen.InstanceCode, runtime.Code, frozen.Runtime.Code, runtime.Status, runtime.SelftestStatus))
+			return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("冻结运行时门禁拒绝: runtime_id=%d instance=%s code=%s frozen_code=%s adapter_level=%d frozen_adapter_level=%d capability_impl=%s frozen_capability_impl=%s plugin_ref=%s frozen_plugin_ref=%s status=%d selftest_status=%d", runtime.ID, frozen.InstanceCode, runtime.Code, frozen.Runtime.Code, runtime.AdapterLevel, frozen.Runtime.AdapterLevel, runtime.CapabilityImpl, frozen.Runtime.CapabilityImpl, runtime.PluginRef, frozen.Runtime.PluginRef, runtime.Status, runtime.SelftestStatus))
 		}
 
 		runtime.AdapterSpec = frozen.Runtime.AdapterSpec
@@ -1018,7 +1029,7 @@ func admittedRuntimeSnapshot(ctx context.Context, tx TxStore, frozenRuntime Runt
 	if err != nil {
 		return Runtime{}, RuntimeImage{}, err
 	}
-	if runtime.Code != frozenRuntime.Code || runtime.PluginRef != frozenRuntime.PluginRef || runtime.Status != RuntimeStatusAvailable || runtime.SelftestStatus != RuntimeSelftestPassed || image.RuntimeID != frozenRuntime.ID || image.Version != frozenImage.Version || image.ImageURL != frozenImage.ImageURL || image.Status != RuntimeImageStatusAvailable {
+	if runtime.Code != frozenRuntime.Code || runtime.AdapterLevel != frozenRuntime.AdapterLevel || runtime.CapabilityImpl != frozenRuntime.CapabilityImpl || runtime.PluginRef != frozenRuntime.PluginRef || runtime.Status != RuntimeStatusAvailable || runtime.SelftestStatus != RuntimeSelftestPassed || image.RuntimeID != frozenRuntime.ID || image.Version != frozenImage.Version || image.ImageURL != frozenImage.ImageURL || image.Status != RuntimeImageStatusAvailable {
 		return Runtime{}, RuntimeImage{}, fmt.Errorf("运行时或镜像当前不可用")
 	}
 	runtime.AdapterSpec = frozenRuntime.AdapterSpec

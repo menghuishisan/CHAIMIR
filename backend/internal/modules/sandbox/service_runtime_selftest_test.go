@@ -269,11 +269,15 @@ type selftestPlanOrchestrator struct {
 	Orchestrator
 	plan                   CreateSandboxPlan
 	archives               []RuntimeInitArchive
+	executedCommands       [][]string
+	executedTargets        []string
 	preflightErr           error
 	stop                   error
 	cleaned                bool
 	cleanupErr             error
 	failCommand            string
+	transientCommand       string
+	transientFailures      int
 	waitForCleanupDeadline bool
 	afterCreate            func()
 }
@@ -303,7 +307,13 @@ func (o *selftestPlanOrchestrator) DestroySandboxResources(ctx context.Context, 
 	return errors.Join(o.cleanupErr, ctx.Err())
 }
 
-func (o *selftestPlanOrchestrator) Exec(_ context.Context, _, _ string, command []string, _ []byte, _ bool) ([]byte, []byte, error) {
+func (o *selftestPlanOrchestrator) Exec(_ context.Context, _, target string, command []string, _ []byte, _ bool) ([]byte, []byte, error) {
+	o.executedCommands = append(o.executedCommands, slices.Clone(command))
+	o.executedTargets = append(o.executedTargets, target)
+	if command[0] == o.transientCommand && o.transientFailures > 0 {
+		o.transientFailures--
+		return nil, nil, errors.New("injected transient protocol readiness failure")
+	}
 	if command[0] == o.failCommand || (command[0] == "/usr/local/bin/chaimir-workspace" && len(command) > 1 && command[1] == o.failCommand) {
 		return nil, nil, errors.New("injected execution failure")
 	}
@@ -369,6 +379,30 @@ func TestRuntimeSelftestRejectsInlinePodSecretsBeforeResources(t *testing.T) {
 	}
 	if orchestrator.plan.Sandbox.ID != 0 || orchestrator.cleaned || store.status != RuntimeSelftestFailed || detail.Stage != "prepare" {
 		t.Fatalf("unsafe workspace reached resource creation: plan=%+v cleaned=%v status=%d detail=%s", orchestrator.plan, orchestrator.cleaned, store.status, store.detail)
+	}
+}
+
+func TestRuntimeSelftestRejectsMissingProtocolBeforeResources(t *testing.T) {
+	svc, base, _ := terminalRecheckFixture(t)
+	base.runtime.AdapterLevel = RuntimeAdapterLevelHosted
+	base.runtime.AdapterSpec.ProtocolSelftest = nil
+	finishErr := errors.New("selftest persistence boundary")
+	store := &selftestPlanStore{runtime: base.runtime, image: base.image, finishErr: finishErr}
+	orchestrator := &selftestPlanOrchestrator{}
+	svc.store, svc.orchestrator = store, orchestrator
+	svc.cfg = runtimeSelftestConfig(base.image.ImageURL)
+
+	if _, err := svc.RunRuntimeSelftest(context.Background(), base.runtime.ID); !errors.Is(err, finishErr) {
+		t.Fatal(err)
+	}
+	var detail runtimeSelftestStoredDetail
+	if err := json.Unmarshal(store.detail, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if orchestrator.plan.Sandbox.ID != 0 || orchestrator.cleaned || len(orchestrator.executedCommands) != 0 ||
+		store.status != RuntimeSelftestFailed || detail.Stage != "prepare" {
+		t.Fatalf("L1 runtime without protocol evidence crossed the resource boundary: plan=%+v cleaned=%v commands=%v status=%d detail=%s",
+			orchestrator.plan, orchestrator.cleaned, orchestrator.executedCommands, store.status, store.detail)
 	}
 }
 
@@ -458,6 +492,132 @@ func TestRuntimeSelftestWritesExecutionAndCleanupResult(t *testing.T) {
 			}
 			if tt.stage != "" && detail.TraceID != "selftest-trace" {
 				t.Fatalf("selftest lost the request trace: %s", store.detail)
+			}
+		})
+	}
+}
+
+func TestRuntimeSelftestRequiresAndExecutesHostedProtocolCheck(t *testing.T) {
+	t.Run("missing command fails before resources", func(t *testing.T) {
+		svc, base, _ := terminalRecheckFixture(t)
+		base.runtime.AdapterLevel = RuntimeAdapterLevelHosted
+		store := &selftestPlanStore{runtime: base.runtime, image: base.image}
+		orchestrator := &selftestPlanOrchestrator{}
+		svc.store, svc.orchestrator, svc.bus, svc.audit = store, orchestrator, &sandboxCreationBus{}, sandboxCreationAudit{}
+		svc.cfg = runtimeSelftestConfig(base.image.ImageURL)
+		ctx := tenant.WithContext(logging.WithTrace(context.Background(), "selftest-trace"), tenant.Identity{IsPlatform: true, AccountID: 10})
+		result, err := svc.RunRuntimeSelftest(ctx, base.runtime.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var detail runtimeSelftestStoredDetail
+		if decodeErr := json.Unmarshal(store.detail, &detail); decodeErr != nil {
+			t.Fatal(decodeErr)
+		}
+		if result.SelftestStatus != RuntimeSelftestFailed || detail.Stage != "prepare" || orchestrator.plan.Sandbox.ID != 0 || orchestrator.cleaned {
+			t.Fatalf("L1 without protocol check reached resources or passed: result=%+v detail=%+v sandbox=%d cleaned=%v", result, detail, orchestrator.plan.Sandbox.ID, orchestrator.cleaned)
+		}
+	})
+
+	t.Run("read-only protocol command retries after pod readiness", func(t *testing.T) {
+		svc, base, _ := terminalRecheckFixture(t)
+		base.runtime.AdapterLevel = RuntimeAdapterLevelHosted
+		base.runtime.AdapterSpec.ProtocolSelftest = []string{"probe-rpc"}
+		base.runtime.AdapterSpec.RuntimeContainer.PrepullCommand = []string{"toolchain"}
+		store := &selftestPlanStore{runtime: base.runtime, image: base.image}
+		orchestrator := &selftestPlanOrchestrator{transientCommand: "probe-rpc", transientFailures: 2}
+		svc.store, svc.orchestrator, svc.bus, svc.audit = store, orchestrator, &sandboxCreationBus{}, sandboxCreationAudit{}
+		svc.cfg = runtimeSelftestConfig(base.image.ImageURL)
+		svc.cfg.ReadyTimeoutSeconds, svc.cfg.ReadyPollIntervalSeconds = 3, 1
+		svc.cfg.SelftestTimeoutSeconds = 5
+		ctx := tenant.WithContext(logging.WithTrace(context.Background(), "selftest-trace"), tenant.Identity{IsPlatform: true, AccountID: 10})
+		result, err := svc.RunRuntimeSelftest(ctx, base.runtime.ID)
+		if err != nil || result.SelftestStatus != RuntimeSelftestPassed || !orchestrator.cleaned {
+			t.Fatalf("hosted protocol selftest failed: result=%+v clean=%v err=%v", result, orchestrator.cleaned, err)
+		}
+		if len(orchestrator.executedCommands) < 3 {
+			t.Fatalf("protocol check was not retried within the readiness window: %v", orchestrator.executedCommands)
+		}
+		wantTarget := runtimeExecTarget(orchestrator.plan.Runtimes[0].Runtime)
+		for index := 0; index < 3; index++ {
+			if !slices.Equal(orchestrator.executedCommands[index], []string{"probe-rpc"}) || orchestrator.executedTargets[index] != wantTarget {
+				t.Fatalf("protocol probe target/order changed at %d: target=%s command=%v", index, orchestrator.executedTargets[index], orchestrator.executedCommands[index])
+			}
+		}
+	})
+	t.Run("protocol failure blocks later stages and still recycles", func(t *testing.T) {
+		svc, base, _ := terminalRecheckFixture(t)
+		base.runtime.AdapterLevel = RuntimeAdapterLevelHosted
+		base.runtime.AdapterSpec.ProtocolSelftest = []string{"probe-rpc"}
+		base.runtime.AdapterSpec.RuntimeContainer.PrepullCommand = []string{"toolchain"}
+		store := &selftestPlanStore{runtime: base.runtime, image: base.image}
+		orchestrator := &selftestPlanOrchestrator{failCommand: "probe-rpc"}
+		svc.store, svc.orchestrator, svc.bus, svc.audit = store, orchestrator, &sandboxCreationBus{}, sandboxCreationAudit{}
+		svc.cfg = runtimeSelftestConfig(base.image.ImageURL)
+		ctx := tenant.WithContext(logging.WithTrace(context.Background(), "selftest-trace"), tenant.Identity{IsPlatform: true, AccountID: 10})
+		result, err := svc.RunRuntimeSelftest(ctx, base.runtime.ID)
+		if err != nil || result.SelftestStatus != RuntimeSelftestFailed || !orchestrator.cleaned {
+			t.Fatalf("protocol failure was not persisted and recycled: result=%+v cleaned=%v err=%v", result, orchestrator.cleaned, err)
+		}
+		var detail runtimeSelftestStoredDetail
+		if decodeErr := json.Unmarshal(store.detail, &detail); decodeErr != nil {
+			t.Fatal(decodeErr)
+		}
+		if detail.Stage != "protocol" || len(orchestrator.executedCommands) == 0 {
+			t.Fatalf("protocol failure passed into later checks: detail=%+v commands=%v", detail, orchestrator.executedCommands)
+		}
+		for _, command := range orchestrator.executedCommands {
+			if !slices.Equal(command, []string{"probe-rpc"}) {
+				t.Fatalf("protocol failure reached a later check: %v", orchestrator.executedCommands)
+			}
+		}
+	})
+}
+
+func TestRuntimeProtocolSelftestChangeInvalidatesApproval(t *testing.T) {
+	previous := Runtime{
+		Eco: "evm", AdapterLevel: RuntimeAdapterLevelHosted,
+		Status: RuntimeStatusAvailable, SelftestStatus: RuntimeSelftestPassed,
+		AdapterSpec: AdapterSpec{ProtocolSelftest: []string{"probe-rpc-v1"}},
+	}
+	for _, test := range []struct {
+		name       string
+		command    []string
+		wantStatus int16
+		wantDirty  bool
+	}{
+		{name: "unchanged", command: []string{"probe-rpc-v1"}, wantStatus: RuntimeSelftestPassed},
+		{name: "protocol changed", command: []string{"probe-rpc-v2"}, wantStatus: RuntimeSelftestPending, wantDirty: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := RuntimeRequest{Eco: "evm", AdapterLevel: RuntimeAdapterLevelHosted}
+			spec := previous.AdapterSpec
+			spec.ProtocolSelftest = slices.Clone(test.command)
+			status, detail, changed := runtimeStateForUpdate(previous, &req, spec)
+			if changed != test.wantDirty || status != test.wantStatus {
+				t.Fatalf("protocol execution change was not reflected in approval state: changed=%v status=%d detail=%s", changed, status, detail)
+			}
+			if test.wantDirty && req.Status != RuntimeStatusOnboarding {
+				t.Fatalf("changed protocol command must return runtime to onboarding: status=%d", req.Status)
+			}
+		})
+	}
+}
+
+func TestRuntimeProtocolSelftestContract(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		runtime Runtime
+		wantErr bool
+	}{
+		{name: "hosted command required", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelHosted}, wantErr: true},
+		{name: "hosted command accepted", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelHosted, AdapterSpec: AdapterSpec{ProtocolSelftest: []string{"probe-rpc"}}}},
+		{name: "standard has no second protocol path", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelStandard, AdapterSpec: AdapterSpec{ProtocolSelftest: []string{"probe-rpc"}}}, wantErr: true},
+		{name: "standard native contract remains independent", runtime: Runtime{AdapterLevel: RuntimeAdapterLevelStandard}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := validateRuntimeProtocolSelftest(test.runtime); (err != nil) != test.wantErr {
+				t.Fatalf("validateRuntimeProtocolSelftest() error=%v wantErr=%v", err, test.wantErr)
 			}
 		})
 	}
@@ -1663,6 +1823,8 @@ func TestFrozenInitCapabilityRejectedBeforeSideEffects(t *testing.T) {
 			snapshot := req.CompositionSnapshot
 			snapshot.Runtimes[0].AdapterLevel = RuntimeAdapterLevelPlugin
 			snapshot.Runtimes[0].PluginRef, store.runtime.PluginRef = "unregistered", "unregistered"
+			store.runtime.AdapterLevel = snapshot.Runtimes[0].AdapterLevel
+			store.runtime.CapabilityImpl = snapshot.Runtimes[0].CapabilityImpl
 			snapshot.Spec.InitChainSteps = []contracts.CompositionChainStep{{RuntimeInstance: "chain", Op: "query", Target: "chain-id"}}
 			snapshot.Digest = platformSnapshotDigest(t, snapshot)
 			create := contracts.SandboxCreateRequest{TenantID: 5, OwnerAccountID: 6,
@@ -1696,6 +1858,37 @@ func TestFrozenInitCapabilityRejectedBeforeSideEffects(t *testing.T) {
 			}
 			if !errors.Is(err, apperr.ErrSandboxCapabilityUnavailable) || store.createCalls != 0 || orchestrator.plan.Sandbox.ID != 0 {
 				t.Fatalf("missing capability: err=%v sandbox writes=%d resource sandbox=%d", err, store.createCalls, orchestrator.plan.Sandbox.ID)
+			}
+		})
+	}
+}
+
+func TestFrozenRuntimeCapabilityIdentityRejectedBeforeResourceCreation(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		mutate func(*Runtime)
+	}{
+		{name: "adapter level", mutate: func(runtime *Runtime) { runtime.AdapterLevel = RuntimeAdapterLevelPlugin }},
+		{name: "capability implementation", mutate: func(runtime *Runtime) { runtime.CapabilityImpl = "changed-capability" }},
+		{name: "plugin reference", mutate: func(runtime *Runtime) { runtime.PluginRef = "changed-plugin" }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, store, orchestrator, req := platformSelftestFixture(t)
+			snapshot := req.CompositionSnapshot
+			snapshot.Runtimes[0].AdapterLevel = RuntimeAdapterLevelStandard
+			snapshot.Runtimes[0].CapabilityImpl = BuiltinExecCapability
+			snapshot.Runtimes[0].PluginRef = ""
+			store.runtime.AdapterLevel = snapshot.Runtimes[0].AdapterLevel
+			store.runtime.CapabilityImpl = snapshot.Runtimes[0].CapabilityImpl
+			store.runtime.PluginRef = snapshot.Runtimes[0].PluginRef
+			tt.mutate(&store.runtime)
+			snapshot.Digest = platformSnapshotDigest(t, snapshot)
+
+			if _, err := svc.planForSnapshot(t.Context(), snapshot); !errors.Is(err, apperr.ErrSandboxRuntimeUnavailable) {
+				t.Fatalf("changed frozen runtime identity was admitted: %v", err)
+			}
+			if store.createCalls != 0 || len(orchestrator.executedCommands) != 0 {
+				t.Fatalf("identity rejection crossed a side-effect boundary: creates=%d execs=%d", store.createCalls, len(orchestrator.executedCommands))
 			}
 		})
 	}
@@ -2122,14 +2315,18 @@ func prepullTestSnapshot(t *testing.T, runtime Runtime, image RuntimeImage, tool
 type imageDisableStore struct {
 	Store
 	TxStore
-	runtime    Runtime
-	image      RuntimeImage
-	runtimes   map[int64]Runtime
-	images     map[int64]RuntimeImage
-	tool       Tool
-	snapshot   []byte
-	attempt    CompositionPrepull
-	persistErr error
+	runtime                Runtime
+	image                  RuntimeImage
+	runtimes               map[int64]Runtime
+	images                 map[int64]RuntimeImage
+	tool                   Tool
+	snapshot               []byte
+	attempt                CompositionPrepull
+	persistErr             error
+	invalidatedDetail      []byte
+	activeRuntimeStartup   bool
+	activeImageStartup     bool
+	activeComponentStartup bool
 }
 
 func (s *imageDisableStore) PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
@@ -2181,6 +2378,15 @@ func (s *imageDisableStore) GetCompositionPrepullForUpdate(context.Context, stri
 func (s *imageDisableStore) CompositionPrepullReady(context.Context, string, string) (bool, error) {
 	return s.attempt.Status == ImagePrepullSucceeded, nil
 }
+func (s *imageDisableStore) CompositionHasActiveStartupForRuntime(context.Context, int64) (bool, error) {
+	return s.activeRuntimeStartup, nil
+}
+func (s *imageDisableStore) CompositionHasActiveStartupForImage(context.Context, int64) (bool, error) {
+	return s.activeImageStartup, nil
+}
+func (s *imageDisableStore) CompositionHasActiveStartupForComponent(context.Context, string) (bool, error) {
+	return s.activeComponentStartup, nil
+}
 func (s *imageDisableStore) StartCompositionPrepull(_ context.Context, id int64, targetKey, digest, attemptID string, closure, detail []byte, staleBefore time.Time) (CompositionPrepull, error) {
 	s.attempt = CompositionPrepull{ID: id, TargetKey: targetKey, CompositionDigest: digest, AttemptID: attemptID,
 		Status: ImagePrepullRunning, StartedAt: time.Now(), ImageClosure: closure, Detail: detail}
@@ -2200,7 +2406,8 @@ func (s *imageDisableStore) DisableRuntimeImage(context.Context, int64, int64) (
 	s.image.Status = RuntimeImageStatusDisabled
 	return s.image, nil
 }
-func (s *imageDisableStore) InvalidateCompositionPrepullByRuntimeImage(context.Context, int64) ([]CompositionPrepull, error) {
+func (s *imageDisableStore) InvalidateCompositionPrepullByRuntimeImage(_ context.Context, _ int64, detail []byte) ([]CompositionPrepull, error) {
+	s.invalidatedDetail = append([]byte(nil), detail...)
 	s.attempt.Status = ImagePrepullPending
 	return []CompositionPrepull{s.attempt}, nil
 }
@@ -2307,6 +2514,10 @@ func TestPrepullChecksAllCompositionMembers(t *testing.T) {
 					}
 					t.Fatalf("valid composition rejected: err=%v attempt=%+v calls=%d", err, store.attempt, orchestrator.prepullCalls)
 				}
+				attemptID := store.attempt.AttemptID
+				if _, err := svc.PrepullComposition(ctx, snapshot.Digest); err != nil || orchestrator.prepullCalls != 1 || store.attempt.AttemptID != attemptID {
+					t.Fatalf("successful composition proof was not reused: err=%v attempt=%+v calls=%d", err, store.attempt, orchestrator.prepullCalls)
+				}
 				return
 			}
 			if err == nil || store.attempt.Status == ImagePrepullSucceeded {
@@ -2364,8 +2575,29 @@ func TestRuntimeImageDisableReconcilesLatePrepull(t *testing.T) {
 	if err == nil || store.image.Status != RuntimeImageStatusDisabled || store.attempt.Status != ImagePrepullPending {
 		t.Fatalf("disabled image regained a prepull proof: err=%v image=%+v attempt=%+v", err, store.image, store.attempt)
 	}
+	var invalidation map[string]any
+	if decodeErr := json.Unmarshal(store.invalidatedDetail, &invalidation); decodeErr != nil || invalidation["reason"] != "runtime_image_disabled" || invalidation["runtime_id"] != float64(1) || invalidation["image_id"] != float64(2) {
+		t.Fatalf("image disable did not persist the canonical invalidation detail: detail=%s err=%v", store.invalidatedDetail, decodeErr)
+	}
 	if orchestrator.daemonSet {
 		t.Fatal("late prepull left a DaemonSet after the image was disabled")
+	}
+}
+
+func TestRuntimeImageDisableRejectsActiveSandboxStartup(t *testing.T) {
+	store := &imageDisableStore{
+		image:              RuntimeImage{ID: 2, RuntimeID: 1, Status: RuntimeImageStatusAvailable},
+		attempt:            CompositionPrepull{AttemptID: "running", Status: ImagePrepullRunning},
+		activeImageStartup: true,
+	}
+	orchestrator := &imageDisableOrchestrator{daemonSet: true}
+	svc := &Service{store: store, orchestrator: orchestrator, audit: sandboxCreationAudit{}, cfg: config.SandboxConfig{ReadyTimeoutSeconds: 1}}
+	ctx := tenant.WithContext(context.Background(), tenant.Identity{IsPlatform: true, AccountID: 7})
+	if _, err := svc.DisableRuntimeImage(ctx, 1, 2); !errors.Is(err, apperr.ErrConflict) {
+		t.Fatalf("active startup was not serialized with image disable: %v", err)
+	}
+	if store.image.Status != RuntimeImageStatusAvailable || orchestrator.cleanupCalls != 0 || !orchestrator.daemonSet {
+		t.Fatalf("active startup rejection caused a side effect: image=%+v cleanup=%d daemonset=%v", store.image, orchestrator.cleanupCalls, orchestrator.daemonSet)
 	}
 }
 

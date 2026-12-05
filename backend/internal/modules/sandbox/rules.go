@@ -155,10 +155,17 @@ func validateRuntimeRequest(req RuntimeRequest, cfg config.SandboxConfig) (Adapt
 		if spec.WorkspaceDir != "" || len(spec.VolumeDomains) > 0 || spec.RuntimeContainer.Name != "" ||
 			len(spec.InfraSidecars) > 0 || len(spec.Pods) > 0 || len(spec.Services) > 0 || len(spec.Routes) > 0 ||
 			len(spec.NetworkRules) > 0 || len(spec.InitAssets) > 0 ||
-			len(spec.WorkspaceOps.ReadFile) > 0 || !reflect.ValueOf(spec.CapabilityCommands).IsZero() {
+			len(spec.ProtocolSelftest) > 0 || len(spec.WorkspaceOps.ReadFile) > 0 || !reflect.ValueOf(spec.CapabilityCommands).IsZero() {
 			return AdapterSpec{}, apperr.ErrSandboxRuntimeCreateInvalid
 		}
 		return spec, nil
+	}
+	if req.AdapterLevel == RuntimeAdapterLevelHosted {
+		if !workload.ValidCommand(spec.ProtocolSelftest) {
+			return AdapterSpec{}, apperr.ErrSandboxAdapterSpecInvalid.WithCause(fmt.Errorf("L1 runtime requires a protocol selftest command"))
+		}
+	} else if len(spec.ProtocolSelftest) != 0 {
+		return AdapterSpec{}, apperr.ErrSandboxAdapterSpecInvalid.WithCause(fmt.Errorf("protocol selftest is only valid for L1 runtimes"))
 	}
 	if err := normalizeAndValidateAdapterSpec(&spec, cfg); err != nil {
 		return AdapterSpec{}, err

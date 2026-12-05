@@ -7,7 +7,8 @@ LABEL org.opencontainers.image.description="Chaimir Polkadot SDK development cha
 USER root
 
 # 官方镜像已提供 parity:1000:1000;只升级系统安全包并创建平台声明的写入目录。
-RUN apt-get -o Acquire::Retries=3 update \
+RUN apt-get -o Acquire::Retries=10 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=10 -y install --no-install-recommends ca-certificates curl jq \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /workspace \
     && mkdir -p /runtime-state/substrate \

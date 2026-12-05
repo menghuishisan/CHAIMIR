@@ -3,6 +3,34 @@
 set -euo pipefail
 
 if [[ "$#" -gt 0 ]]; then
+  if [[ "$#" -eq 1 && "$1" == "--protocol-selftest" ]]; then
+    ROOT=/runtime-state/fabric
+    CRYPTO_ROOT=${ROOT}/crypto
+    CONFIG_ROOT=${ROOT}/config
+    : "${CHAIMIR_FABRIC_CHANNEL:?CHAIMIR_FABRIC_CHANNEL is required}"
+    [[ -f "${ROOT}/.initialized" ]] || { echo "Fabric network is not initialized" >&2; exit 1; }
+    [[ -r "${ROOT}/security-profile" && "$(<"${ROOT}/security-profile")" == "tls-etcdraft-v1" ]] || { echo "Fabric runtime-state security profile is invalid" >&2; exit 1; }
+    PEER_TLS_ROOT_CA=${CRYPTO_ROOT}/peerOrganizations/org1.chaimir.local/peers/peer0.org1.chaimir.local/tls/ca.crt
+    PEER_TLS_CLIENT_CERT=${CRYPTO_ROOT}/peerOrganizations/org1.chaimir.local/users/Admin@org1.chaimir.local/tls/client.crt
+    PEER_TLS_CLIENT_KEY=${CRYPTO_ROOT}/peerOrganizations/org1.chaimir.local/users/Admin@org1.chaimir.local/tls/client.key
+    ORG_TLS_ROOT_CA=${CRYPTO_ROOT}/peerOrganizations/org1.chaimir.local/tlsca/tlsca.org1.chaimir.local-cert.pem
+    for required_file in "${CONFIG_ROOT}/core.yaml" "${PEER_TLS_ROOT_CA}" "${PEER_TLS_CLIENT_CERT}" "${PEER_TLS_CLIENT_KEY}" "${ORG_TLS_ROOT_CA}"; do
+      [[ -r "${required_file}" ]] || { echo "Fabric protocol selftest material missing: ${required_file}" >&2; exit 1; }
+    done
+    export FABRIC_CFG_PATH="${CONFIG_ROOT}"
+    export CORE_PEER_ADDRESS=127.0.0.1:7051
+    export CORE_PEER_ID=peer0.org1.chaimir.local
+    export CORE_PEER_LOCALMSPID=Org1MSP
+    export CORE_PEER_MSPCONFIGPATH="${CRYPTO_ROOT}/peerOrganizations/org1.chaimir.local/users/Admin@org1.chaimir.local/msp"
+    export CORE_PEER_TLS_ENABLED=true
+    export CORE_PEER_TLS_ROOTCERT_FILE="${PEER_TLS_ROOT_CA}"
+    export CORE_PEER_TLS_CLIENTAUTHREQUIRED=true
+    export CORE_PEER_TLS_CLIENTROOTCAS_FILES="${ORG_TLS_ROOT_CA}"
+    export CORE_PEER_TLS_CLIENTCERT_FILE="${PEER_TLS_CLIENT_CERT}"
+    export CORE_PEER_TLS_CLIENTKEY_FILE="${PEER_TLS_CLIENT_KEY}"
+    export CORE_PEER_TLS_SERVERHOSTOVERRIDE=peer0
+    exec timeout --foreground --kill-after=1s 10s /usr/local/bin/peer channel getinfo -c "${CHAIMIR_FABRIC_CHANNEL}"
+  fi
   exec "$@"
 fi
 

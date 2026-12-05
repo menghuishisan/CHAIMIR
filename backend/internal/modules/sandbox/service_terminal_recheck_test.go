@@ -1234,8 +1234,10 @@ func freezeTestCapability(t *testing.T, tx *terminalRecheckTx, level int16, impl
 	snapshot.Runtimes[0].AdapterSpec = raw
 	snapshot.Runtimes[0].AdapterLevel = level
 	snapshot.Runtimes[0].PluginRef = plugin
+	tx.runtime.AdapterLevel = level
 	tx.runtime.PluginRef = plugin
 	snapshot.Runtimes[0].CapabilityImpl = impl
+	tx.runtime.CapabilityImpl = impl
 	snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
 	if err != nil {
 		t.Fatal(err)
@@ -1274,6 +1276,36 @@ func TestReadOnlySandboxOperations(t *testing.T) {
 	out, err := s.ChainQuery(ctx, contracts.SandboxChainQueryRequest{TenantID: req.TenantID, SandboxID: req.SandboxID, SourceRef: req.SourceRef, RuntimeInstance: "chain", Target: "chainId"})
 	if err != nil || out["chain_id"] != "1" || o.execs != 1 || tx.active != 1 {
 		t.Fatalf("query: result=%v err=%v exec=%d active=%d", out, err, o.execs, tx.active)
+	}
+}
+
+func TestChainCapabilityRejectsChangedFrozenIdentityBeforeExecution(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		mutate func(*Runtime)
+	}{
+		{name: "adapter level", mutate: func(runtime *Runtime) { runtime.AdapterLevel = RuntimeAdapterLevelPlugin }},
+		{name: "capability implementation", mutate: func(runtime *Runtime) { runtime.CapabilityImpl = "changed-capability" }},
+		{name: "plugin reference", mutate: func(runtime *Runtime) { runtime.PluginRef = "changed-plugin" }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, tx, access := terminalRecheckFixture(t)
+			adapter := tx.runtime.AdapterSpec
+			adapter.CapabilityCommands.Query = CapabilityCommandSpec{ExecTarget: adapter.Pods[0].Name + "/runtime", Command: []string{"helper", "query"}, TimeoutSeconds: 1}
+			freezeTestCapability(t, tx, RuntimeAdapterLevelStandard, BuiltinExecCapability, "", adapter)
+			tt.mutate(&tx.runtime)
+			s.orchestrator, s.capabilities = &workspaceWriteOrchestrator{stdout: []byte(`{"chain_id":"1"}`)}, builtInChainCapabilities()
+
+			_, err := s.ChainQuery(t.Context(), contracts.SandboxChainQueryRequest{
+				TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef, RuntimeInstance: "chain", Target: "chainId",
+			})
+			if !errors.Is(err, apperr.ErrSandboxCapabilityUnavailable) {
+				t.Fatalf("changed frozen runtime identity was admitted: %v", err)
+			}
+			if s.orchestrator.(*workspaceWriteOrchestrator).execs != 0 || tx.activeAttempts != 0 {
+				t.Fatalf("identity rejection crossed execution boundary: execs=%d active=%d", s.orchestrator.(*workspaceWriteOrchestrator).execs, tx.activeAttempts)
+			}
+		})
 	}
 }
 

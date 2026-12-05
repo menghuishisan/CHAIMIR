@@ -50,6 +50,12 @@ capabilities:
 runtime:
   eco: solana
   adapter_level: 1
+  protocol_selftest:
+    command:
+      - solana
+      - epoch-info
+      - --url
+      - http://127.0.0.1:8899
   workload:
     env:
       - name: CHAIMIR_SOLANA_LEDGER_DIR

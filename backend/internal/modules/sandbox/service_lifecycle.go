@@ -84,10 +84,7 @@ func (s *Service) PauseSandbox(ctx context.Context, req contracts.SandboxControl
 			if err != nil {
 				return apperr.ErrSandboxRecycleFailed.WithCause(err)
 			}
-			if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-				if _, err := tx.UpdateSandboxSnapshot(ctx, tenantID, sandboxID, sb.resourceLeaseToken, result.Ref, result.Domains, timex.Now(), sb.SnapshotExpireAt); err != nil {
-					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-				}
+			updated, err := s.persistSandboxSnapshot(ctx, sb, plan, result, func(tx TxStore) error {
 				detail, err := jsonBytes(map[string]any{"snapshot_ref": result.Ref, "snapshot_domains": result.Domains})
 				if err != nil {
 					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
@@ -96,11 +93,11 @@ func (s *Service) PauseSandbox(ctx context.Context, req contracts.SandboxControl
 					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 				}
 				return nil
-			}); err != nil {
+			})
+			if err != nil {
 				return err
 			}
-			sb.SnapshotRef = result.Ref
-			sb.SnapshotDomains = result.Domains
+			sb = updated
 		}
 		if err := s.orchestrator.StopComputeKeepSnapshot(ctx, sb); err != nil {
 			return apperr.ErrSandboxRecycleFailed.WithCause(err)

@@ -383,6 +383,61 @@ func (q *Queries) CompleteSandboxRecycle(ctx context.Context, arg CompleteSandbo
 	return result.RowsAffected(), nil
 }
 
+const compositionHasActiveStartupForComponent = `-- name: CompositionHasActiveStartupForComponent :one
+SELECT EXISTS (
+    SELECT 1
+    FROM sandbox s
+    JOIN sandbox_composition c ON c.composition_digest = s.composition_digest
+    WHERE s.resource_lease_token <> ''
+      AND (s.status = 1 OR (s.phase = 3 AND s.status IN (2, 7)))
+      AND c.snapshot->'components' @> jsonb_build_array(jsonb_build_object('code', $1::text))
+)::boolean AS active
+`
+
+func (q *Queries) CompositionHasActiveStartupForComponent(ctx context.Context, dollar_1 string) (bool, error) {
+	row := q.db.QueryRow(ctx, compositionHasActiveStartupForComponent, dollar_1)
+	var active bool
+	err := row.Scan(&active)
+	return active, err
+}
+
+const compositionHasActiveStartupForImage = `-- name: CompositionHasActiveStartupForImage :one
+SELECT EXISTS (
+    SELECT 1
+    FROM sandbox s
+    JOIN sandbox_composition c ON c.composition_digest = s.composition_digest
+    WHERE s.resource_lease_token <> ''
+      AND (s.status = 1 OR (s.phase = 3 AND s.status IN (2, 7)))
+      AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('image_id', $1::bigint))
+)::boolean AS active
+`
+
+func (q *Queries) CompositionHasActiveStartupForImage(ctx context.Context, dollar_1 int64) (bool, error) {
+	row := q.db.QueryRow(ctx, compositionHasActiveStartupForImage, dollar_1)
+	var active bool
+	err := row.Scan(&active)
+	return active, err
+}
+
+const compositionHasActiveStartupForRuntime = `-- name: CompositionHasActiveStartupForRuntime :one
+SELECT EXISTS (
+    SELECT 1
+    FROM sandbox s
+    JOIN sandbox_composition c ON c.composition_digest = s.composition_digest
+    WHERE s.resource_lease_token <> ''
+      AND (s.status = 1 OR (s.phase = 3 AND s.status IN (2, 7)))
+      AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('runtime_id', $1::bigint))
+)::boolean AS active
+`
+
+// 启动资源租约是证明消费的短生命周期门禁。目录变更若观察到它，必须回滚并让当前启动完成；目录变更先提交时，后续启动会在快照计划校验处失败。
+func (q *Queries) CompositionHasActiveStartupForRuntime(ctx context.Context, dollar_1 int64) (bool, error) {
+	row := q.db.QueryRow(ctx, compositionHasActiveStartupForRuntime, dollar_1)
+	var active bool
+	err := row.Scan(&active)
+	return active, err
+}
+
 const compositionPrepullReady = `-- name: CompositionPrepullReady :one
 WITH locked_proofs AS MATERIALIZED (
     SELECT status
@@ -1375,15 +1430,20 @@ func (q *Queries) InvalidateCompositionPrepullByRuntime(ctx context.Context, arg
 
 const invalidateCompositionPrepullByRuntimeImage = `-- name: InvalidateCompositionPrepullByRuntimeImage :many
 UPDATE sandbox_composition_prepull p
-SET status = 1, completed_at = NULL, updated_at = now()
+SET status = 1, detail = $1, completed_at = NULL, updated_at = now()
 FROM sandbox_composition c
 WHERE c.composition_digest = p.composition_digest
-  AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('image_id', $1::bigint))
+  AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('image_id', $2::bigint))
 RETURNING p.id, p.target_key, p.composition_digest, p.status, p.attempt_id, p.daemonset_name, p.image_closure, p.desired_nodes, p.ready_nodes, p.detail, p.started_at, p.completed_at, p.created_at, p.updated_at
 `
 
-func (q *Queries) InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, dollar_1 int64) ([]SandboxCompositionPrepull, error) {
-	rows, err := q.db.Query(ctx, invalidateCompositionPrepullByRuntimeImage, dollar_1)
+type InvalidateCompositionPrepullByRuntimeImageParams struct {
+	Detail  []byte `json:"detail"`
+	ImageID int64  `json:"image_id"`
+}
+
+func (q *Queries) InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, arg InvalidateCompositionPrepullByRuntimeImageParams) ([]SandboxCompositionPrepull, error) {
+	rows, err := q.db.Query(ctx, invalidateCompositionPrepullByRuntimeImage, arg.Detail, arg.ImageID)
 	if err != nil {
 		return nil, err
 	}

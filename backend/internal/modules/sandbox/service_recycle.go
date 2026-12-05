@@ -13,6 +13,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/background"
+	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 
 	"chaimir/internal/platform/timex"
@@ -241,13 +242,11 @@ func (s *Service) recycleResources(ctx context.Context, sb Sandbox, persistWorks
 		if err != nil {
 			return apperr.ErrSandboxRecycleFailed.WithCause(err)
 		}
-		if err := s.store.TenantTx(ctx, sb.TenantID, func(ctx context.Context, tx TxStore) error {
-			_, err := tx.UpdateSandboxSnapshot(ctx, sb.TenantID, sb.ID, sb.resourceLeaseToken, result.Ref, result.Domains, timex.Now(), sb.SnapshotExpireAt)
+		updated, err := s.persistSandboxSnapshot(ctx, sb, plan, result, nil)
+		if err != nil {
 			return err
-		}); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 		}
-		sb.SnapshotRef = result.Ref
+		sb = updated
 	}
 	cleanupCtx, cancelCleanup := context.WithTimeout(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
 	defer cancelCleanup()
@@ -324,7 +323,7 @@ func (s *Service) RunSandboxRecycleOutboxOnce(ctx context.Context) error {
 
 func (s *Service) publishSandboxRecycleOutboxItem(ctx context.Context, item SandboxRecycleOutbox) error {
 	eventCtx := logging.WithTrace(ctx, item.TraceID)
-	payload := contracts.SandboxRecycledEvent{TenantID: item.TenantID, TraceID: item.TraceID, SandboxID: item.SandboxID, SourceRef: item.SourceRef, ScopeRef: item.ScopeRef, Reason: item.Reason, RecycledAt: item.RecycledAt}
+	payload := contracts.SandboxRecycledEvent{EventID: ids.Format(item.ID), TenantID: item.TenantID, TraceID: item.TraceID, SandboxID: item.SandboxID, SourceRef: item.SourceRef, ScopeRef: item.ScopeRef, Reason: item.Reason, RecycledAt: item.RecycledAt}
 	if err := s.bus.Publish(eventCtx, contracts.SubjectSandboxRecycled, payload); err != nil {
 		markErr := s.recordSandboxRecycleOutboxFailure(eventCtx, item, err)
 		return apperr.ErrSandboxRecycleEventPublishFailed.WithCause(errors.Join(err, markErr))

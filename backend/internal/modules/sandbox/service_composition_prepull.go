@@ -77,9 +77,21 @@ func (s *Service) prepullComposition(ctx context.Context, digest string, systemA
 		if err != nil && !db.IsNoRows(err) {
 			return err
 		}
-		if err == nil && existing.Status == ImagePrepullRunning && time.Now().Before(existing.StartedAt.Add(budget)) {
-			attempt, joined = existing, true
-			return nil
+		if err == nil {
+			switch existing.Status {
+			case ImagePrepullSucceeded:
+				var recordedClosure []contracts.ImageClosureItem
+				if jsonx.DecodeStrictKnownFields(existing.ImageClosure, &recordedClosure) == nil && contracts.EqualImageClosure(recordedClosure, snapshot.ImageClosure) {
+					// 成功证明由冻结组合和目标键共同拥有；同一组合重复请求只观察并复用，不重建 DaemonSet。
+					attempt, joined = existing, true
+					return nil
+				}
+			case ImagePrepullRunning:
+				if time.Now().Before(existing.StartedAt.Add(budget)) {
+					attempt, joined = existing, true
+					return nil
+				}
+			}
 		}
 		detail, err := prepullAttemptDetail("starting", attemptID, PrepullResult{}, prepullImageURLs(specs), nil)
 		if err != nil {

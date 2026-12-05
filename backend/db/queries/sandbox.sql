@@ -151,6 +151,37 @@ WITH locked_proofs AS MATERIALIZED (
 SELECT coalesce(bool_and(status = 2), false)::boolean AS ready
 FROM locked_proofs;
 
+-- 启动资源租约是证明消费的短生命周期门禁。目录变更若观察到它，必须回滚并让当前启动完成；目录变更先提交时，后续启动会在快照计划校验处失败。
+-- name: CompositionHasActiveStartupForRuntime :one
+SELECT EXISTS (
+    SELECT 1
+    FROM sandbox s
+    JOIN sandbox_composition c ON c.composition_digest = s.composition_digest
+    WHERE s.resource_lease_token <> ''
+      AND (s.status = 1 OR (s.phase = 3 AND s.status IN (2, 7)))
+      AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('runtime_id', $1::bigint))
+)::boolean AS active;
+
+-- name: CompositionHasActiveStartupForImage :one
+SELECT EXISTS (
+    SELECT 1
+    FROM sandbox s
+    JOIN sandbox_composition c ON c.composition_digest = s.composition_digest
+    WHERE s.resource_lease_token <> ''
+      AND (s.status = 1 OR (s.phase = 3 AND s.status IN (2, 7)))
+      AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('image_id', $1::bigint))
+)::boolean AS active;
+
+-- name: CompositionHasActiveStartupForComponent :one
+SELECT EXISTS (
+    SELECT 1
+    FROM sandbox s
+    JOIN sandbox_composition c ON c.composition_digest = s.composition_digest
+    WHERE s.resource_lease_token <> ''
+      AND (s.status = 1 OR (s.phase = 3 AND s.status IN (2, 7)))
+      AND c.snapshot->'components' @> jsonb_build_array(jsonb_build_object('code', $1::text))
+)::boolean AS active;
+
 -- name: StartCompositionPrepull :one
 INSERT INTO sandbox_composition_prepull (
     id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
@@ -181,10 +212,10 @@ WHERE c.composition_digest = p.composition_digest AND p.status <> 1
 
 -- name: InvalidateCompositionPrepullByRuntimeImage :many
 UPDATE sandbox_composition_prepull p
-SET status = 1, completed_at = NULL, updated_at = now()
+SET status = 1, detail = sqlc.arg(detail), completed_at = NULL, updated_at = now()
 FROM sandbox_composition c
 WHERE c.composition_digest = p.composition_digest
-  AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('image_id', $1::bigint))
+  AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('image_id', sqlc.arg(image_id)::bigint))
 RETURNING p.*;
 
 -- name: InvalidateCompositionPrepullByComponent :exec

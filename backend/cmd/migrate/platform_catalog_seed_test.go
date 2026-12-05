@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/modules/sandbox"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/workload"
 	"sigs.k8s.io/yaml"
@@ -348,6 +349,9 @@ func TestHistoryManifestCompilesOnlyQuery(t *testing.T) {
 	if !ok || len(commands) != 1 || query["exec_target"] != "sandbox/runtime" || !slices.Equal(query["command"].([]string), []string{"/usr/local/bin/chaimir-geth-adapter", "query"}) || spec["selftest"].(map[string]any)["query_target"] != "chainId" {
 		t.Fatalf("invalid history contract: commands=%v selftest=%v", commands, spec["selftest"])
 	}
+	if _, exists := spec["protocol_selftest"]; exists {
+		t.Fatal("L2 runtime must use its native action contract, not the L1 protocol selftest path")
+	}
 }
 
 func TestRuntimeCatalogPreservesDeclaredLocalRPC(t *testing.T) {
@@ -367,6 +371,24 @@ func TestRuntimeCatalogPreservesDeclaredLocalRPC(t *testing.T) {
 		spec, err := genericRuntimeAdapterSpec(manifest, "registry.example/runtime@sha256:test", "registry.example/archive@sha256:test", config.SandboxConfig{})
 		if err != nil {
 			t.Fatalf("%s: %v", path, err)
+		}
+		if manifest.Runtime.AdapterLevel == sandbox.RuntimeAdapterLevelHosted {
+			protocolCommand := strings.ToLower(strings.Join(manifest.Runtime.ProtocolSelftest.Command, " "))
+			if strings.Contains(protocolCommand, "version") {
+				t.Errorf("%s: protocol selftest must validate a node response, not a version command: %v", path, manifest.Runtime.ProtocolSelftest.Command)
+			}
+			imageCheck, err := platformManifestSelftestCommand(manifest.Selftest)
+			if err != nil {
+				t.Fatalf("%s: invalid image selftest: %v", path, err)
+			}
+			if slices.Equal(imageCheck, manifest.Runtime.ProtocolSelftest.Command) {
+				t.Errorf("%s: L1 protocol selftest must not reuse the image-only command", path)
+			}
+			if got := spec["protocol_selftest"].([]string); !slices.Equal(got, manifest.Runtime.ProtocolSelftest.Command) {
+				t.Errorf("%s: runtime protocol selftest changed during catalog import: got=%v want=%v", path, got, manifest.Runtime.ProtocolSelftest.Command)
+			}
+		} else if _, exists := spec["protocol_selftest"]; exists {
+			t.Errorf("%s: L2/L3 runtime must not receive the L1 protocol selftest path", path)
 		}
 		var want, got string
 		for _, v := range manifest.Runtime.Workload.Env {
@@ -390,6 +412,7 @@ func TestGenericRuntimeAdapterSpecAllowsHostedRuntime(t *testing.T) {
 	manifest := platformRuntimeManifest{}
 	manifest.Runtime.Eco = "cosmos"
 	manifest.Runtime.AdapterLevel = 1
+	manifest.Runtime.ProtocolSelftest.Command = []string{"gaiad", "status", "--node", "tcp://127.0.0.1:26657"}
 	mountWorkspace := false
 	manifest.Runtime.Workload.Env = []workload.EnvVarSpec{{Name: "CHAIN_HOME", Value: "/runtime-state/chain"}}
 	manifest.Runtime.Workload.InitContainers = []workload.ComponentSpec{{
@@ -412,6 +435,14 @@ func TestGenericRuntimeAdapterSpecAllowsHostedRuntime(t *testing.T) {
 	commands, ok := spec["capability_commands"].(map[string]any)
 	if !ok || len(commands) != 0 {
 		t.Fatalf("L1 runtime 不应生成原生动作命令: %#v", spec["capability_commands"])
+	}
+	if got := spec["protocol_selftest"].([]string); !slices.Equal(got, manifest.Runtime.ProtocolSelftest.Command) {
+		t.Fatalf("L1 runtime protocol selftest was not preserved: got=%v", got)
+	}
+	missingProtocolCheck := manifest
+	missingProtocolCheck.Runtime.ProtocolSelftest.Command = nil
+	if _, err := genericRuntimeAdapterSpec(missingProtocolCheck, "registry.example/runtime@sha256:test", "registry.example/judge-min@sha256:test", config.SandboxConfig{}); err == nil {
+		t.Fatal("L1 runtime without a protocol check must not enter the catalog")
 	}
 	if _, ok := spec["runtime_container"].(map[string]any); !ok {
 		t.Fatalf("L1 runtime 缺少基础 runtime_container")

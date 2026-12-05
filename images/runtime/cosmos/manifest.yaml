@@ -43,6 +43,14 @@ capabilities:
 runtime:
   eco: cosmos
   adapter_level: 1
+  protocol_selftest:
+    command:
+      - /usr/local/bin/gaiad
+      - status
+      - --node
+      - tcp://127.0.0.1:26657
+      - --home
+      - /runtime-state/cosmos
   workload:
     env:
       - name: CHAIMIR_COSMOS_HOME

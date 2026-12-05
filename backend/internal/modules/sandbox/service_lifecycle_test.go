@@ -14,6 +14,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/background"
 	"chaimir/internal/platform/config"
+	platformdb "chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	platformk8s "chaimir/internal/platform/k8s"
 	"chaimir/internal/platform/workload"
@@ -32,6 +33,97 @@ type retainedResumeTx struct {
 	countErr       error
 	quotaLocked    bool
 	startRequested bool
+}
+
+type startupFailureStore struct {
+	*platformSelftestStore
+	leaseUntil time.Time
+}
+
+func (s *startupFailureStore) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
+	return fn(ctx, s)
+}
+
+func (s *startupFailureStore) ClaimSandboxResources(context.Context, int64, int64, int16, time.Duration) (Sandbox, bool, error) {
+	s.sandbox.resourceLeaseToken = "startup-lease"
+	s.sandbox.resourceLeaseUntil = s.leaseUntil
+	return s.sandbox, true, nil
+}
+
+func (s *startupFailureStore) GetSandboxForUpdate(context.Context, int64, int64) (Sandbox, error) {
+	return s.sandbox, nil
+}
+
+func (s *startupFailureStore) RenewSandboxResourceLease(_ context.Context, _, _ int64, token string, _ time.Duration) (bool, error) {
+	if token != s.sandbox.resourceLeaseToken || token == "" {
+		return false, nil
+	}
+	s.sandbox.resourceLeaseUntil = time.Now().Add(time.Minute)
+	return true, nil
+}
+
+func (s *startupFailureStore) ReleaseSandboxResourceLease(_ context.Context, _, _ int64, token string) (bool, error) {
+	if token != s.sandbox.resourceLeaseToken || token == "" {
+		return false, nil
+	}
+	s.sandbox.resourceLeaseToken = ""
+	s.sandbox.resourceLeaseUntil = time.Time{}
+	return true, nil
+}
+
+func (s *startupFailureStore) UpdateSandboxPhaseStatus(_ context.Context, _, _ int64, phase, status int16) (Sandbox, error) {
+	s.sandbox.Phase, s.sandbox.Status = phase, status
+	return s.sandbox, nil
+}
+
+func TestStartupFailureCleansOwnedPartialResourcesBeforeFailureWriteback(t *testing.T) {
+	svc, base, orchestrator, request := platformSelftestFixture(t)
+	createErr := errors.New("partial resource creation failed")
+	orchestrator.stop = createErr
+	svc.cfg.ExecTimeoutSeconds = 1
+	svc.bus = &sandboxCreationBus{}
+	var snapshot contracts.SandboxCompositionSnapshot
+	if err := json.Unmarshal(base.sandbox.CompositionSnapshot, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	snapshot = request.CompositionSnapshot
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.sandbox.CompositionSnapshot = raw
+	base.sandbox.CompositionDigest = snapshot.Digest
+	base.sandbox.Phase, base.sandbox.Status = SandboxPhaseAllocating, SandboxStatusCreating
+	store := &startupFailureStore{platformSelftestStore: base, leaseUntil: time.Now().Add(time.Minute)}
+	svc.store = store
+
+	err = svc.startSandbox(context.Background(), base.sandbox.TenantID, base.sandbox.ID)
+	if !errors.Is(err, createErr) {
+		t.Fatalf("startup error=%v, want creation error", err)
+	}
+	if !orchestrator.cleaned {
+		t.Fatal("partial resources were not cleaned before failure writeback")
+	}
+	if store.sandbox.Status != SandboxStatusFailed || store.sandbox.resourceLeaseToken != "" {
+		t.Fatalf("failure writeback status=%d lease=%q", store.sandbox.Status, store.sandbox.resourceLeaseToken)
+	}
+	if store.events == 0 {
+		t.Fatal("startup failure did not write a technical event")
+	}
+}
+
+func TestStartupFailureDoesNotCleanResourcesAfterLeaseOwnershipChanges(t *testing.T) {
+	svc, base, orchestrator, _ := platformSelftestFixture(t)
+	svc.cfg.ExecTimeoutSeconds = 1
+	store := &startupFailureStore{platformSelftestStore: base, leaseUntil: time.Now().Add(time.Minute)}
+	store.sandbox.Phase, store.sandbox.Status = SandboxPhaseAllocating, SandboxStatusCreating
+	store.sandbox.resourceLeaseToken = "other-worker"
+	store.sandbox.resourceLeaseUntil = time.Now().Add(time.Minute)
+	svc.store = store
+	err := svc.cleanupStartupResources(context.Background(), Sandbox{ID: store.sandbox.ID, TenantID: store.sandbox.TenantID, Phase: SandboxPhaseAllocating, Status: SandboxStatusCreating, resourceLeaseToken: "startup-lease", resourceLeaseUntil: time.Now().Add(time.Minute)})
+	if err != nil || orchestrator.cleaned {
+		t.Fatalf("stale startup cleanup changed resources: err=%v cleaned=%v", err, orchestrator.cleaned)
+	}
 }
 
 func TestStartupOrderOnlyIncludesRequiredComponents(t *testing.T) {
@@ -354,7 +446,7 @@ func TestRecycleOutboxWireRetainsLifecycleScope(t *testing.T) {
 			if err := json.Unmarshal(bus.wire, &wire); err != nil {
 				t.Fatal(err)
 			}
-			if wire["scope_ref"] != scope || wire["source_ref"] != item.SourceRef || wire["sandbox_id"] != float64(item.SandboxID) {
+			if wire["event_id"] != fmt.Sprint(item.ID) || wire["scope_ref"] != scope || wire["source_ref"] != item.SourceRef || wire["sandbox_id"] != float64(item.SandboxID) {
 				t.Fatalf("recycle identity changed before publication: %s", bus.wire)
 			}
 			if publishFailure && (tx.published != 0 || tx.failed != 1) || !publishFailure && (tx.published != 1 || tx.failed != 0) {
@@ -418,7 +510,7 @@ func (bus outboxErrorBus) Publish(ctx context.Context, subject string, payload a
 		b.t.Fatalf("unexpected event subject=%s payload=%T", subject, payload)
 	}
 	item := b.items[len(b.sent)]
-	expected := contracts.SandboxRecycledEvent{TenantID: item.TenantID, TraceID: item.TraceID, SandboxID: item.SandboxID, SourceRef: item.SourceRef, ScopeRef: item.ScopeRef, Reason: item.Reason, RecycledAt: item.RecycledAt}
+	expected := contracts.SandboxRecycledEvent{EventID: fmt.Sprint(item.ID), TenantID: item.TenantID, TraceID: item.TraceID, SandboxID: item.SandboxID, SourceRef: item.SourceRef, ScopeRef: item.ScopeRef, Reason: item.Reason, RecycledAt: item.RecycledAt}
 	if event != expected || logging.TraceFromContext(ctx) != item.TraceID {
 		b.t.Fatalf("outbox payload or trace changed: got=%+v want=%+v", event, expected)
 	}
@@ -767,5 +859,297 @@ func TestSandboxWaitRequiresCanonicalBackendBinding(t *testing.T) {
 				t.Fatalf("unsafe binding accepted or wrong error: %v", err)
 			}
 		})
+	}
+}
+
+type snapshotPersistenceTx struct {
+	TxStore
+	sandbox   Sandbox
+	updateErr error
+	eventErr  error
+}
+
+func (tx *snapshotPersistenceTx) UpdateSandboxSnapshot(_ context.Context, _, _ int64, _ string, ref string, domains []string, createdAt, expireAt time.Time) (Sandbox, error) {
+	if tx.updateErr != nil {
+		return Sandbox{}, tx.updateErr
+	}
+	tx.sandbox.SnapshotRef, tx.sandbox.SnapshotDomains = ref, slices.Clone(domains)
+	tx.sandbox.SnapshotCreatedAt, tx.sandbox.SnapshotExpireAt = createdAt, expireAt
+	return tx.sandbox, nil
+}
+
+func (tx *snapshotPersistenceTx) GetSandboxForUpdate(context.Context, int64, int64) (Sandbox, error) {
+	return tx.sandbox, nil
+}
+
+func (tx *snapshotPersistenceTx) CreateSandboxEvent(context.Context, int64, int64, int64, string, []byte) error {
+	return tx.eventErr
+}
+
+type snapshotPersistenceStore struct {
+	Store
+	tx        *snapshotPersistenceTx
+	commitErr error
+}
+
+func (store *snapshotPersistenceStore) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
+	before := store.tx.sandbox
+	if err := fn(ctx, store.tx); err != nil {
+		store.tx.sandbox = before
+		return err
+	}
+	return store.commitErr
+}
+
+type snapshotCompensationOrchestrator struct {
+	Orchestrator
+	calls  int
+	result SnapshotResult
+	err    error
+}
+
+func (o *snapshotCompensationOrchestrator) CompensateSandboxSnapshot(_ context.Context, _ CreateSandboxPlan, result SnapshotResult) error {
+	o.calls++
+	o.result = result
+	return o.err
+}
+
+func TestSandboxSnapshotRegistrationCompensatesOnlyDefiniteRollback(t *testing.T) {
+	rootErr := errors.New("snapshot registration rejected")
+	cases := []struct {
+		name      string
+		updateErr error
+		eventErr  error
+		commitErr error
+		wantCalls int
+		wantCause error
+		withEvent bool
+	}{
+		{name: "update rollback", updateErr: rootErr, wantCalls: 1, wantCause: rootErr},
+		{name: "event rollback", eventErr: rootErr, wantCalls: 1, wantCause: rootErr, withEvent: true},
+		{name: "commit outcome unknown", commitErr: errors.Join(platformdb.ErrCommitOutcomeUnknown, rootErr), wantCalls: 0, wantCause: platformdb.ErrCommitOutcomeUnknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := &snapshotPersistenceTx{sandbox: Sandbox{ID: 4, TenantID: 5, resourceLeaseToken: "lease", resourceLeaseUntil: time.Now().Add(time.Minute)}}
+			tx.updateErr, tx.eventErr = tc.updateErr, tc.eventErr
+			store := &snapshotPersistenceStore{tx: tx, commitErr: tc.commitErr}
+			orchestrator := &snapshotCompensationOrchestrator{}
+			svc := &Service{store: store, orchestrator: orchestrator, cfg: config.SandboxConfig{ReadyTimeoutSeconds: 1}}
+			result := SnapshotResult{
+				Ref:     "sandbox-4/snapshot-4-attempt",
+				Domains: []string{"workspace"},
+				Created: []CreatedSnapshot{{Domain: "workspace", Name: "snapshot-4-attempt-workspace", UID: "snapshot-uid", ResourceVersion: "7"}},
+			}
+			var after func(TxStore) error
+			if tc.withEvent {
+				after = func(tx TxStore) error {
+					return tx.CreateSandboxEvent(context.Background(), 1, 5, 4, EventTypePhaseChange, []byte(`{}`))
+				}
+			}
+			_, err := svc.persistSandboxSnapshot(context.Background(), Sandbox{ID: 4, TenantID: 5, resourceLeaseToken: "lease", SnapshotExpireAt: time.Now().Add(time.Minute)}, CreateSandboxPlan{}, result, after)
+			if !errors.Is(err, tc.wantCause) || orchestrator.calls != tc.wantCalls {
+				t.Fatalf("registration err=%v compensation calls=%d, want cause=%v calls=%d", err, orchestrator.calls, tc.wantCause, tc.wantCalls)
+			}
+		})
+	}
+}
+
+type recycleResourceOrchestrator struct {
+	Orchestrator
+	calls []string
+	errs  map[string]error
+}
+
+func (o *recycleResourceOrchestrator) PrepareWorkspaceArchive(context.Context, CreateSandboxPlan) error {
+	o.calls = append(o.calls, "archive")
+	return o.errs["archive"]
+}
+func (o *recycleResourceOrchestrator) StopSandboxCompute(context.Context, Sandbox) error {
+	o.calls = append(o.calls, "stop")
+	return o.errs["stop"]
+}
+func (o *recycleResourceOrchestrator) CreateSnapshot(context.Context, CreateSandboxPlan, time.Duration) (SnapshotResult, error) {
+	o.calls = append(o.calls, "snapshot")
+	return SnapshotResult{}, o.errs["snapshot"]
+}
+func (o *recycleResourceOrchestrator) StopComputeKeepSnapshot(context.Context, Sandbox) error {
+	o.calls = append(o.calls, "keep")
+	return o.errs["keep"]
+}
+func (o *recycleResourceOrchestrator) DestroySandboxResources(context.Context, Sandbox) error {
+	o.calls = append(o.calls, "destroy")
+	return o.errs["destroy"]
+}
+
+func TestRecycleResourceFailuresStopBeforeLaterExternalSideEffects(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  map[string]error
+		want []string
+	}{
+		{name: "archive", err: map[string]error{"archive": errors.New("archive failed")}, want: []string{"archive"}},
+		{name: "stop", err: map[string]error{"stop": errors.New("stop failed")}, want: []string{"stop"}},
+		{name: "snapshot", err: map[string]error{"snapshot": errors.New("snapshot failed")}, want: []string{"stop", "snapshot"}},
+		{name: "final cleanup", err: map[string]error{"keep": errors.New("cleanup failed")}, want: []string{"stop", "keep"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, tx, _ := terminalRecheckFixture(t)
+			o := &recycleResourceOrchestrator{errs: tc.err}
+			svc.orchestrator = o
+			sb := tx.sandbox
+			sb.Status, sb.Phase, sb.resourceLeaseToken = SandboxStatusRecycling, SandboxPhaseFullyReady, "lease"
+			sb.SnapshotEnabled = tc.name == "snapshot"
+			sb.SnapshotExpireAt = time.Now().Add(time.Hour)
+			if tc.name == "final cleanup" {
+				sb.SnapshotRef = "sandbox-4/snapshot-4-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			}
+			if err := svc.recycleResources(context.Background(), sb, tc.name == "archive"); err == nil {
+				t.Fatal("resource failure was lost")
+			}
+			if !slices.Equal(o.calls, tc.want) {
+				t.Fatalf("external side effects=%v, want=%v", o.calls, tc.want)
+			}
+		})
+	}
+}
+
+type recycleRetryTx struct {
+	*terminalRecheckTx
+	store *recycleRetryStore
+}
+
+func (tx *recycleRetryTx) ClaimSandboxRecycle(_ context.Context, tenantID, sandboxID int64, expectedStatus int16, _ time.Duration) (Sandbox, bool, error) {
+	if tx.store.current.TenantID != tenantID || tx.store.current.ID != sandboxID || tx.store.current.Status != expectedStatus || tx.store.current.resourceLeaseToken != "" {
+		return Sandbox{}, false, nil
+	}
+	tx.store.claims++
+	tx.store.current.Status = SandboxStatusRecycling
+	tx.store.current.resourceLeaseToken = fmt.Sprintf("recycle-lease-%d", tx.store.claims)
+	tx.store.current.resourceLeaseUntil = time.Now().Add(time.Minute)
+	return tx.store.current, true, nil
+}
+
+func (tx *recycleRetryTx) RenewSandboxResourceLease(_ context.Context, tenantID, sandboxID int64, token string, _ time.Duration) (bool, error) {
+	if tx.store.current.TenantID != tenantID || tx.store.current.ID != sandboxID || tx.store.current.resourceLeaseToken != token {
+		return false, nil
+	}
+	tx.store.current.resourceLeaseUntil = time.Now().Add(time.Minute)
+	return true, nil
+}
+
+func (tx *recycleRetryTx) ReleaseSandboxResourceLease(_ context.Context, tenantID, sandboxID int64, token string) (bool, error) {
+	if tx.store.current.TenantID != tenantID || tx.store.current.ID != sandboxID || tx.store.current.resourceLeaseToken != token {
+		return false, nil
+	}
+	tx.store.current.resourceLeaseToken = ""
+	tx.store.current.resourceLeaseUntil = time.Time{}
+	return true, nil
+}
+
+func (tx *recycleRetryTx) CompleteSandboxRecycle(_ context.Context, tenantID, sandboxID int64, token string) (bool, error) {
+	if tx.store.current.TenantID != tenantID || tx.store.current.ID != sandboxID || tx.store.current.resourceLeaseToken != token {
+		return false, nil
+	}
+	if tx.store.completeFailures > 0 {
+		tx.store.completeFailures--
+		return false, tx.store.completeErr
+	}
+	tx.store.current.Status = SandboxStatusDestroyed
+	tx.store.current.resourceLeaseToken = ""
+	tx.store.current.resourceLeaseUntil = time.Time{}
+	return true, nil
+}
+
+func (tx *recycleRetryTx) CreateSandboxEvent(context.Context, int64, int64, int64, string, []byte) error {
+	tx.store.events++
+	return nil
+}
+
+func (tx *recycleRetryTx) CreateSandboxRecycleOutbox(_ context.Context, id int64, sb Sandbox, reason, traceID string, recycledAt time.Time) (SandboxRecycleOutbox, error) {
+	tx.store.outbox++
+	return SandboxRecycleOutbox{ID: id, TenantID: sb.TenantID, SandboxID: sb.ID, SourceRef: sb.SourceRef, ScopeRef: sb.ScopeRef, Reason: reason, TraceID: traceID, RecycledAt: recycledAt}, nil
+}
+
+type recycleRetryStore struct {
+	*terminalRecheckStore
+	current          Sandbox
+	claims           int
+	completeFailures int
+	completeErr      error
+	events           int
+	outbox           int
+}
+
+func (s *recycleRetryStore) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
+	return fn(ctx, &recycleRetryTx{terminalRecheckTx: s.tx, store: s})
+}
+
+type recycleRetryOrchestrator struct {
+	Orchestrator
+	calls      []string
+	namespaces []string
+}
+
+func (o *recycleRetryOrchestrator) StopSandboxCompute(_ context.Context, sb Sandbox) error {
+	o.calls = append(o.calls, "stop")
+	o.namespaces = append(o.namespaces, sb.Namespace)
+	return nil
+}
+
+func (o *recycleRetryOrchestrator) DestroySandboxResources(_ context.Context, sb Sandbox) error {
+	o.calls = append(o.calls, "destroy")
+	o.namespaces = append(o.namespaces, sb.Namespace)
+	return nil
+}
+
+func TestRecycleRetriesAfterTerminalTransactionFailureWithSameOwnedResources(t *testing.T) {
+	svc, tx, _ := terminalRecheckFixture(t)
+	store := &recycleRetryStore{
+		terminalRecheckStore: func() *terminalRecheckStore {
+			base := svc.store.(terminalRecheckStore)
+			return &base
+		}(),
+		current:          tx.sandbox,
+		completeFailures: 1,
+		completeErr:      errors.New("terminal transaction rolled back"),
+	}
+	store.current.Status = SandboxStatusRecycling
+	store.current.Phase = SandboxPhaseAllocating
+	orchestrator := &recycleRetryOrchestrator{}
+	svc.store, svc.orchestrator, svc.cfg.ReadyTimeoutSeconds, svc.cfg.ExecTimeoutSeconds = store, orchestrator, 1, 1
+	svc.audit, svc.bus = sandboxCreationAudit{}, &sandboxCreationBus{}
+	first := store.current
+	if err := svc.recycleOne(context.Background(), first, "retryable"); err == nil || !errors.Is(err, store.completeErr) {
+		t.Fatalf("first recycle error=%v, want terminal failure", err)
+	}
+	if store.current.Status != SandboxStatusRecycling || store.current.resourceLeaseToken != "" {
+		t.Fatalf("failed terminal write changed lifecycle: status=%d lease=%q", store.current.Status, store.current.resourceLeaseToken)
+	}
+	if store.claims != 1 || !slices.Equal(orchestrator.calls, []string{"stop", "destroy"}) {
+		t.Fatalf("first cleanup claims=%d calls=%v", store.claims, orchestrator.calls)
+	}
+	if err := svc.recycleOne(context.Background(), store.current, "retryable"); err != nil {
+		t.Fatalf("retry recycle failed: %v", err)
+	}
+	if store.current.Status != SandboxStatusDestroyed || store.current.resourceLeaseToken != "" {
+		t.Fatalf("successful retry lifecycle: status=%d lease=%q", store.current.Status, store.current.resourceLeaseToken)
+	}
+	if store.claims != 2 || !slices.Equal(orchestrator.calls, []string{"stop", "destroy", "stop", "destroy"}) || !slices.Equal(orchestrator.namespaces, []string{"sandbox-4", "sandbox-4", "sandbox-4", "sandbox-4"}) {
+		t.Fatalf("retry touched unexpected resources: claims=%d calls=%v namespaces=%v", store.claims, orchestrator.calls, orchestrator.namespaces)
+	}
+	if store.events < 2 || store.outbox != 1 {
+		t.Fatalf("terminal events/outbox not recorded: events=%d outbox=%d", store.events, store.outbox)
+	}
+}
+
+func TestRecycleSavedSkipsOnlyFinalArchiveOnRetry(t *testing.T) {
+	ready := Sandbox{Phase: SandboxPhaseReady, Status: SandboxStatusRecycling, recycleSaved: true}
+	if shouldPersistBeforeRecycle(ready) {
+		t.Fatal("recycle_saved did not suppress repeated final archive")
+	}
+	ready.recycleSaved = false
+	if !shouldPersistBeforeRecycle(ready) {
+		t.Fatal("missing recycle_saved skipped required final archive")
 	}
 }

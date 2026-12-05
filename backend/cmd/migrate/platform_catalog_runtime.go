@@ -35,6 +35,12 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 	if len(ports) == 0 {
 		return nil, fmt.Errorf("运行时必须声明至少一个端口")
 	}
+	if manifest.Runtime.AdapterLevel == sandbox.RuntimeAdapterLevelHosted && !workload.ValidCommand(manifest.Runtime.ProtocolSelftest.Command) {
+		return nil, fmt.Errorf("L1 runtime must declare runtime.protocol_selftest.command")
+	}
+	if manifest.Runtime.AdapterLevel != sandbox.RuntimeAdapterLevelHosted && len(manifest.Runtime.ProtocolSelftest.Command) != 0 {
+		return nil, fmt.Errorf("runtime.protocol_selftest.command is only valid for L1 runtimes")
+	}
 	nativeHelper := strings.TrimSpace(manifest.Runtime.Native.Helper)
 	nativeProfile := strings.TrimSpace(manifest.Runtime.Native.Profile)
 	nativeTarget := strings.TrimSpace(manifest.Runtime.Native.ExecTarget)
@@ -94,7 +100,7 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 			runtimeContainer["readiness_probe"] = validated
 		}
 	}
-	return map[string]any{
+	spec := map[string]any{
 		"workspace_dir": "/workspace",
 		"volume_domains": []map[string]any{
 			{"name": "workspace", "mount_path": "/workspace", "student_access": "read_write", "persistence": "object_storage_code", "snapshot_scope": "always"},
@@ -115,7 +121,11 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 		"init_assets":         initAssets,
 		"capabilities":        manifest.Capabilities,
 		"selftest":            runtimeSelftestSpec(manifest),
-	}, nil
+	}
+	if manifest.Runtime.AdapterLevel == sandbox.RuntimeAdapterLevelHosted {
+		spec["protocol_selftest"] = append([]string(nil), manifest.Runtime.ProtocolSelftest.Command...)
+	}
+	return spec, nil
 }
 
 // mergeRuntimeWorkloadEnv 合并 manifest 明确声明的运行期非敏感环境变量。

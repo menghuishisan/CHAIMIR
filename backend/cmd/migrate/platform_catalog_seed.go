@@ -45,6 +45,9 @@ type platformRuntimeManifest struct {
 			InitContainers []workload.ComponentSpec `json:"init_containers"`
 			ReadinessProbe *workload.ProbeSpec      `json:"readiness_probe"`
 		} `json:"workload"`
+		ProtocolSelftest struct {
+			Command []string `json:"command"`
+		} `json:"protocol_selftest"`
 		InitAssets []sandbox.InitAssetSpec `json:"init_assets"`
 		Native     struct {
 			Helper         string              `json:"helper"`

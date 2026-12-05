@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -52,9 +53,17 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 	}
 	plan := CreateSandboxPlan{Sandbox: current}
 	stage := "start"
+	resourcesRequested := false
 	defer func() {
 		if failure != nil {
-			failure = errors.Join(failure, s.markStartupFailed(ctx, plan.Sandbox, stage, failure))
+			failureCause := failure
+			if resourcesRequested {
+				cleanupErr := s.cleanupStartupResources(ctx, plan.Sandbox)
+				if cleanupErr != nil {
+					failure = errors.Join(failure, cleanupErr)
+				}
+			}
+			failure = errors.Join(failure, s.markStartupFailed(ctx, plan.Sandbox, stage, failureCause))
 		}
 	}()
 	prepared, err := s.planForExistingSandbox(ctx, current)
@@ -82,6 +91,7 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 	}
 	bootstrapPlan := plan
 	bootstrapPlan.DeferTools = needsInitialization
+	resourcesRequested = true
 	if err := s.orchestrator.CreateSandboxResources(ctx, bootstrapPlan, archives); err != nil {
 		return apperr.ErrSandboxCreateFailed.WithCause(err)
 	}
@@ -132,6 +142,7 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 		if err := s.executeInitChainSteps(ctx, bootstrapPlan, chainSteps); err != nil {
 			return err
 		}
+		resourcesRequested = true
 		if err := s.orchestrator.CreateSandboxResources(ctx, plan, nil); err != nil {
 			return apperr.ErrSandboxCreateFailed.WithCause(err)
 		}
@@ -159,6 +170,42 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 		return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 	}
 	s.broadcastProgress(persistCtx, current.TenantID, current.ID, plan.Sandbox.Phase, plan.Sandbox.Status, logging.TraceFromContext(ctx))
+	return nil
+}
+
+func (s *Service) cleanupStartupResources(ctx context.Context, expected Sandbox) error {
+	if expected.resourceLeaseToken == "" {
+		return nil
+	}
+	cleanupCtx, cancel := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
+	defer cancel()
+	var owned Sandbox
+	var acquired bool
+	if err := s.store.TenantTx(cleanupCtx, expected.TenantID, func(ctx context.Context, tx TxStore) error {
+		current, err := tx.GetSandboxForUpdate(ctx, expected.TenantID, expected.ID)
+		if err != nil {
+			return err
+		}
+		if startupStateOwnedByRecycle(current.Status) || current.resourceLeaseToken != expected.resourceLeaseToken || !current.resourceLeaseUntil.After(timex.Now()) || current.Phase != expected.Phase || current.Status != expected.Status {
+			return nil
+		}
+		owned, acquired = current, true
+		return nil
+	}); err != nil {
+		return fmt.Errorf("确认启动资源所有权失败: %w", err)
+	}
+	if !acquired {
+		return nil
+	}
+	cleanupErr := s.withResourceLease(cleanupCtx, owned, func(ctx context.Context) error {
+		return s.orchestrator.DestroySandboxResources(ctx, owned)
+	})
+	if cleanupErr == nil {
+		cleanupErr = cleanupCtx.Err()
+	}
+	if cleanupErr != nil {
+		return fmt.Errorf("回收启动失败资源失败: %w", cleanupErr)
+	}
 	return nil
 }
 

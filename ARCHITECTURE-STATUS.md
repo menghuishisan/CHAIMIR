@@ -213,3 +213,60 @@
 2026-12-04 镜像输入判定：现有 Dockerfile 解析升级至 BuildKit 0.35.1，保留上游 patternmatcher；四条镜像选择和摘要晋升工作流统一从 backend/go.mod 安装 Go，各自继续使用镜像选择工具的 go.sum 缓存，不再用工具模块决定安装版本。隔离跟踪源码的输入判定和仓库 Dockerfile 解析测试、vet、build 通过；共享工作区的服务镜像选择及失败关闭回归通过。未运行托管 Actions 或 Docker 构建。
 
 2026-12-04 Helm 工具链：容器化 Helm 从实际 4.2.2 更新至 4.3.2，唯一 SUPPLY_CHAIN_HELM_IMAGE 锁定 alpine/helm 多架构摘要；Compose、Make、Cilium 引导、学校发行包和 Harbor 引导继续读取同一锁，不新增环境变量覆盖。官方 Windows 二进制校验和、版本及 upgrade 参数通过；用同一版本渲染固定 Cilium Chart 和 Ingress Chart，镜像元数据检查和工具锁解析通过。未启动容器、连接集群或安装 Chart。
+
+2026-12-05 M2 L1 运行时基础协议自检收敛：沿 `POST /api/v1/sandbox/runtimes/{id}/selftest`、目录 manifest 导入、平台管理员运行时表单和真实自检调度闭合一条协议路径。`AdapterSpec.protocol_selftest` 由 L1 manifest 导入并由后端强制要求；L2/L3 和 disabled runtime 拒绝该字段。资源准备并确认运行时 Pod Ready 后，M2 按 `SANDBOX_READY_POLL_INTERVAL_SECONDS` 在共同执行预算内重试 L1 的只读 RPC、peer 或 REST 请求；协议阶段失败立即停止工作区、工具链和后续动作，仍执行独立回收与结果写回。既有自检通过状态在协议命令、镜像和执行契约改变时失效。`selftest.commands` 继续只承担镜像/工具链自检与预拉取，不再作为 L1 协议证据；删除了旧的仅版本自检语义，Solana 改为 `epoch-info`，其余 9 个 L1 manifest 使用实际状态/JSON-RPC/peer 查询。
+
+源码证据：backend `go test ./...`、`go vet ./...` 通过；M2 与 manifest 定向回归覆盖 L1 缺字段拒绝、协议重试、协议失败后的回收和后续阶段短路、契约变更失效、L2/L3 不生成协议字段；Web 类型检查和 297 项测试通过；`node scripts/audit/index.mjs` 与 `git diff --check` 通过。镜像守卫 `images/validate-image-metadata.ps1 -AllowUnpromoted` 通过，验证 80 份 manifest；严格晋升门禁仍报告 19 个既有镜像缺正式 digest/证明，未补写摘要。
+
+本地 `linux/amd64` Docker 构建证据（`desktop-linux`，`--load`，不推送）：FISCO BCOS、Besu、Aptos、NEAR、Solana、Substrate、`base/go-builder`、`base/fabric-tools`、Fabric、OP Geth 和 Sui 通过。OP Geth 的 Alpine 3.23 包锁统一到当前同一仓库可解析的 `curl 8.23.0-r0`、`jq 1.8.2-r0`、`openssl 3.5.10-r0`。Fabric 源码归档摘要、Go 依赖下载、8 个工具编译、运行时复制和真实入口构建通过；Sui 的 Debian 13.5 运行库、固定 Sui 工具和入口构建通过。Cosmos 两次使用项目 `GO_MODULE_PROXY=https://proxy.golang.org,direct` 重试，源码摘要和前置步骤通过，但 `github.com/klauspost/compress@v1.18.5` 与 `google.golang.org/api@v0.271.0` 下载持续 `unexpected EOF`；一次 `GOPROXY=direct` 回退长时间无进展后停止，仍记为未验证，未改依赖版本。所有本批临时镜像和 `chaimir-*.log` 已清理，未写入正式 digest lock。未推送、未部署，真实 Kubernetes 组合、DaemonSet 预拉取、镜像协议探针、浏览器业务验收和空库初始化仍未验证。评审稿 SHA-256 仍为 `C9772B44DCA20106DF88345CDC3EE0DD81EB90A704519890D44E6FB63E0D08EF`。
+
+2026-12-05 M2 组合预拉取失效与幂等收敛：运行时镜像停用现在沿组合证明的统一 `detail` 契约写入 `stage=invalidated`、`reason=runtime_image_disabled`、运行时/镜像身份和镜像地址，再按原尝试身份清理 DaemonSet；SQL、sqlc 生成物、服务接口和测试替换了不带原因的旧入口。重复请求同一 `target_key + composition_digest` 时，成功记录先严格解析并比对冻结 `image_closure`，匹配则复用成功证明并只记录观察审计；进行中的有效尝试继续加入，过期或闭包不一致才重新认领。新增测试覆盖停用期间迟到预拉取不得恢复成功、失效原因持久化、成功证明复用，以及 L1 缺协议自检命令在资源申请前拒绝。
+
+本批源码证据：`go test ./internal/modules/sandbox`、`go vet ./internal/modules/sandbox` 通过；sqlc 在 `backend/db` 生成通过；后端全量 `go test ./...`、`go vet ./...` 通过；生成查询参数和全库 `InvalidateCompositionPrepullByRuntimeImage` 消费者已核对；`git diff --check` 通过。未改初始数据库表结构、未增加迁移或回填，未触碰其他项目，未提交、未推送、未部署。真实 PostgreSQL 空库、Kubernetes DaemonSet、镜像协议探针、浏览器和学生/竞赛业务组合仍未验证。下一步沿 M2/M7/M8 真实启动与恢复消费者继续核对组合证明在实际集群中的生命周期，并分别记录空库、镜像、部署、真实组合和浏览器证据。
+
+2026-12-05 M2 组合预拉取消费与目录撤销并发门禁：继续沿 `CreateSandbox/PrepareBoundSandbox → startSandbox → planForExistingSandbox → Kubernetes CreateSandboxResources`、`PrepareSandboxResume/ResumeInstance`、M8 对局创建、M3 fresh 判题和 M7 阶段环境核对消费者。创建接受与启动/恢复均通过 M2 的冻结快照、当前目录准入和当前目标预拉取证明；M7/M8/M3 未发现绕过 M2 组合入口的实际创建路径。新增平台 SQL 门禁：运行时、镜像或带工作负载工具的执行契约变更在同一锁序列检查受影响组合是否存在创建/初始化资源租约。存在活动启动租约时返回冲突并回滚，不撤销证明、不停用镜像、不删除预拉取 DaemonSet；变更先提交时，启动在任何 Kubernetes 副作用前重新读取当前目录并失败。就绪后的既有沙箱保留其冻结快照继续运行，符合不因目录停用强制中断的业务边界。未增加迁移、回填、兼容 API 或双轨状态。新增活动启动拒绝与副作用顺序回归，更新 M2 架构、接口和验收文档。
+
+本批源码证据：`backend/db/queries/sandbox.sql` 与 sqlc 生成物通过 `sqlc generate`；`go test ./internal/modules/sandbox`、`go test ./...`、`go vet ./...` 通过；`node scripts/audit/index.mjs`、`git diff --check` 通过。已检查 M7 `PrepareBoundSandbox/PrepareSandboxResume`、M8 contest `CreateSandbox`、M3 judge fresh `CreateSandbox` 与 `PrepareCompositions` 消费者，未发现重复预拉取门禁或旁路创建。未执行真实 PostgreSQL 空库、实际 Kubernetes 并发撤销、DaemonSet/镜像协议探针、Docker/Kubernetes 业务组合、浏览器业务验收、学生实验和竞赛完整流程；这些仍分别记为 `NOT_RUN`/`UNVERIFIED`，不能由替身测试或源码门禁代替。未提交、未推送、未部署。
+
+下一步：在真实隔离 PostgreSQL 空库初始化验证当前 SQL/查询和 RLS，再以目标 Kubernetes 做一次创建/恢复与目录撤销并发组合；若外部环境不可用，继续沿 M2 回收/恢复失败补偿和 M8/M3 终态交付链核对，不扩大到其他项目。
+
+2026-12-05 M2 启动租约边界与运行时冻结能力身份收敛：修正 `CompositionHasActiveStartupForRuntime/Image/Component` 的初始化窗口条件，创建中或初始化阶段的沙箱（`status=creating`，或 `phase=initializing` 且 `status=ready/running`）持有资源租约时均阻断目录执行契约变更；sqlc 生成物同步，避免 ready 状态窗口绕过撤销并发门禁。沿 `loadSnapshotPlan`、`admittedRuntimeSnapshot`、M2 链能力入口和 M7/M8/M3 已核对的创建/恢复消费者，确认运行时冻结身份统一为 `code + adapter_level + capability_impl + plugin_ref`；目录当前值任一变化都在资源申请或能力执行前拒绝，执行仍只取冻结 AdapterSpec。新增创建计划与链操作三类身份变化回归，并修正未注册插件测试夹具使其显式保持冻结身份一致后继续验证能力注册失败路径。更新 M2 架构与接口契约说明冻结身份和准入边界。
+
+本批源码证据：`sqlc generate` 通过；`go test ./internal/modules/sandbox -count=1` 通过；`go test ./...` 通过；`go vet ./...` 通过；`node scripts/audit/index.mjs` 通过；`git diff --check` 通过。未增加迁移、回填、兼容 API 或双轨状态，保留现有 M2 L1 自检和其他 WIP；未提交、未推送、未部署。真实 PostgreSQL 空库、RLS/应用角色、Kubernetes 并发撤销、DaemonSet/镜像协议探针、Docker/Kubernetes 业务组合、浏览器和学生/竞赛完整流程仍未验证。
+
+下一步：使用唯一命名的临时 PostgreSQL 容器从当前初始 SQL/迁移入口初始化空库，验证应用角色、RLS 和当前 sandbox 查询；完成后清理本批容器、网络与卷并记录结果。若空库入口暴露已有 SQL/角色问题，先修正正式初始化源和生成物，再继续真实组合验证。
+
+2026-12-05 M2 隔离空库、RLS 与启动租约查询验收：沿正式 `migrate-and-seed` 入口在唯一命名的临时 PostgreSQL `19.0` 空库初始化当前初始 SQL，迁移版本为 `12` 且 `dirty=false`。使用特权连接写入仅供本批验证的租户 `101/102`、账号 `2001/2002`、组合摘要和沙箱 `3001/3002`；未写入仓库种子、未增加迁移、未回填任何既有环境。`chaimir_app` 在事务内注入 `app.tenant_id=101` 时只能读取 `tenant=101/account=2001/sandbox=3001`，切换为 `102` 时只能读取 `tenant=102/account=2002/sandbox=3002`；两次提交后连接会话的 `app.tenant_id` 均为空。平台管理员表读取、租户插入和删除均由应用角色权限拒绝。`chaimir_maintenance_sandbox` 可跨租户读取 `sandbox` 与 `sandbox_composition`，读取 `tenant` 被拒绝，符合模块维护角色表边界。
+
+本批数据库证据：公开表 `103`；启用 RLS 的表 `89`；强制 RLS 的表 `3`；含 `tenant_id` 的表 `89`。唯一含 `tenant_id` 且未启用 RLS 的 `tenant_application` 已与正式表总览核对为全局平台入驻申请表，不属于租户业务数据，未误改初始 SQL。应用角色为非 superuser、`rolbypassrls=false`、可登录且不继承其他角色；无 `public CREATE`、无 `platform_admin SELECT`、无 `tenant INSERT/DELETE`，可读取 `sandbox`。三条当前查询分别验证：无匹配返回 `false`；`3001` 的 `phase=1,status=1` 加非空租约对 runtime/image/component 均返回 `true`；`3002` 的 `phase=3,status=7` 加非空租约均返回 `true`；`phase=3,status=2` 无租约返回 `false`；`phase=4,status=7` 即使有租约也返回 `false`。每次事务结束后租户设置均清空。
+
+本批清理证据：只删除 `chaimir-refactor-20261205-postgres`、`chaimir-refactor-20261205-rustfs`、`chaimir-refactor-20261205-net` 及其精确匿名卷；清理后逐项核对容器、网络和卷均不存在。第一次清理探针仅因 Docker inspect 模板字段拼写错误中止，未删除任何资源，随后改用 JSON mount 检查成功完成。未提交、未推送、未部署。未验证项仍包括真实部署 PostgreSQL TLS、真实应用/维护连接凭据、Kubernetes 创建/恢复与目录撤销并发、DaemonSet 预拉取、镜像协议探针、Docker/Kubernetes 真实组合、浏览器业务验收、学生实验、竞赛、M3 判题和 M7 实验完整流程。
+
+下一步：继续沿 M2 `startSandbox`、`resumeSandbox`、回收扫描和失败补偿的真实调用链，核对资源租约释放、状态失败写回、Kubernetes 清理和 outbox 通知的所有权及顺序；先固定一个失败出口，若发现调用方重复清理或提交后通知绕过，再按同一正式入口收敛并补齐源码回归、空库所需初始 SQL/查询和状态证据。
+2026-12-05 M2 普通启动部分资源失败补偿：继续沿 `CreateSandbox → startSandbox`、暂停恢复和快照恢复共用的 `CreateSandboxResources` 入口，确认普通启动原先只在失败时释放数据库租约、写失败状态和技术事件，未在编排调用返回错误后立即回收可能已创建的 Namespace。运行时平台自检已有独立清理，不重复改写。新增唯一 `resourcesRequested` 边界覆盖普通启动两次资源编排调用：只要进入任一编排调用，失败 defer 先用脱离请求取消的独立预算进入清理；清理函数重新在同租户事务锁定沙箱行，核对原资源租约、阶段、状态、租约未过期且未进入回收/终态，确认仍由原执行者持有后才调用唯一 `DestroySandboxResources`。清理前租约已被其他执行者接管、已进入回收或状态/阶段已变化时不删除资源，交由当前租约状态机和后台回收接续。清理错误与原启动错误保留在同一错误链，随后沿原入口写 `failed` 状态、技术事件并释放租约；成功启动路径不增加额外清理。
+
+本批修改文件：`backend/internal/modules/sandbox/service_startup.go`；`backend/internal/modules/sandbox/service_lifecycle_test.go`；`docs/02-沙箱引擎/05-业务流程与状态机.md`；`docs/02-沙箱引擎/07-架构设计.md`。新增回归覆盖部分资源创建失败先清理再失败写回，以及租约转移后拒绝清理其他执行者资源。未新增 API、schema、迁移、回填、双读双写或兼容分支；未覆盖 M2 L1 自检及其他既有 WIP。
+
+本批源码证据：定向 `go test ./internal/modules/sandbox -run 'TestStartupFailureCleansOwnedPartialResourcesBeforeFailureWriteback|TestStartupFailureDoesNotCleanResourcesAfterLeaseOwnershipChanges|TestFrozenInitCapabilityRejectedBeforeSideEffects|TestRuntimeSelftestWritesExecutionAndCleanupResult' -count=1` 通过；`go test ./internal/modules/sandbox -count=1` 通过；`go test ./...` 通过；`go vet ./...` 通过；`go test ./internal/modules/sandbox -race -run 'TestStartupFailureCleansOwnedPartialResourcesBeforeFailureWriteback|TestStartupFailureDoesNotCleanResourcesAfterLeaseOwnershipChanges' -count=1` 通过；根目录 `node scripts/audit/index.mjs` 通过；`git diff --check` 通过。此前本批空库/RLS/启动租约验证及临时 PostgreSQL、RustFS、网络和匿名卷已精确清理，结果见上一批记录。
+
+未验证项：真实 Kubernetes 普通启动部分创建失败、Namespace 删除等待和租约转移并发；真实回收 Cron/后台扫描；真实 PostgreSQL 与事件总线提交及 `sandbox.failed` 消费；镜像协议探针、DaemonSet 预拉取、Docker/Kubernetes 业务组合、浏览器业务验收、学生实验、竞赛、M3 判题和 M7 实验完整流程；真实部署 PostgreSQL TLS 与部署角色凭据仍未验证。源码替身和 race 不能代替这些组合验收。
+
+下一步：沿回收 `recycleOne → recycleResources → completeRecycle → sandbox_recycle_outbox` 继续核对“保存/快照失败停止后续释放、删除失败不写 destroyed、outbox 发布失败可重试”的实际消费者与错误链；只在确认存在重复清理、状态先行或错误丢失时继续修改，并在下一批结束再次更新本文件。
+2026-12-05 M2 回收事件稳定身份收敛：沿 `recycleOne → completeRecycle → sandbox_recycle_outbox → RunSandboxRecycleOutboxOnce → NATS JetStream → M7 来源消费者` 核对事件发布和确认责任。`sandbox.recycled` 现在把 outbox 行 ID作为 `event_id` 写入正式事件载荷；同一 outbox 记录因发布 ACK 丢失或确认事务失败而重试时，保持同一事件身份，供 JetStream 的 subject+event_id 去重，来源消费者仍按沙箱/来源身份幂等。确认 `CompleteSandboxRecycle`、`sandbox_event`、outbox 和 M1 审计均在同一租户事务中提交：identity `AuditWriter` 通过当前数据库事务上下文的 `TenantTxIfPresent` 加入 M2 事务，审计失败会回滚回收终态。未改 schema、迁移、回填、旧 API 或双轨路径；未改变 outbox 已有的有界领取和尝试次数行为，也未把耗尽记录定性为死信或删除。
+
+本批修改文件：`backend/internal/contracts/events.go`；`backend/internal/modules/sandbox/service_recycle.go`；`backend/internal/modules/sandbox/service_lifecycle_test.go`；`docs/02-沙箱引擎/02-数据模型.md`；`docs/02-沙箱引擎/05-业务流程与状态机.md`；`docs/02-沙箱引擎/07-架构设计.md`。消费者 `backend/internal/modules/experiment/events.go` 已按同一 `SandboxRecycledEvent` 解码，无需另建适配层；M8 当前未注册该事件消费者，未增加未确认消费者。
+
+本批证据：定向 `TestRecycleOutboxWireRetainsLifecycleScope`、`TestOutboxBatchPreservesEveryFailure` 通过；`go test ./...` 通过；`go vet ./...` 通过；根目录 `node scripts/audit/index.mjs` 通过；`git diff --check` 通过。上述为源码、替身总线和工程门禁证据，不等同于真实 NATS 去重、真实 PostgreSQL 提交回滚或真实 M7/M8 事件组合验收。
+
+未验证项：真实 NATS JetStream ACK 丢失后的重复发布去重；真实 PostgreSQL 回收终态/审计/outbox 原子回滚与提交结果不明；真实 Kubernetes 归档、快照失败补偿、Namespace 删除和租约并发；后台回收/预拉取、部署 TLS/凭据、镜像协议探针、DaemonSet、Docker/Kubernetes 组合、浏览器业务、学生实验、竞赛、M3 判题和 M7 完整流程。`ASYNC_OUTBOX_MAX_ATTEMPTS=8` 的配置来源已确认，但 `sandbox_recycle_outbox.status=4` 在达到上限后的运维可见性、保留及恢复入口没有正式业务定义，因此保留记录和当前有界停止行为，未新增人工恢复或清理入口。
+
+下一步：继续收口 M2 回收失败补偿：为 `recycleResources` 的归档失败、快照失败、Namespace 删除失败和 `completeRecycle` 提交结果不明建立不依赖真实集群的最小行为回归，重点确认外部资源已删除而终态事务回滚时，重试不会重复删除或因归档标记错误而跳过必要保存；若发现调用方/编排器重复清理，再沿唯一入口修正并更新本页。
+2026-12-05 M2 回收快照登记失败补偿收敛：沿 `recycleOne → recycleResources/暂停快照 → CreateSnapshot → UpdateSandboxSnapshot → StopComputeKeepSnapshot/DestroySandboxResources` 核对外部快照对象与租户数据库状态的边界。`SnapshotResult` 现在保留当前调用新建快照的域、名称、UID、resourceVersion 和保留期限；K8s 编排器新增唯一的 `CompensateSandboxSnapshot` 入口，只按本次观察到的对象身份和所有权标签删除。快照登记事务抽到 `persistSandboxSnapshot`：明确回滚补偿本次新建对象，提交结果不明保留对象等待数据库权威状态，旧快照和源 PVC 不进入补偿；暂停和回收共用该入口，未建立第二套流程。无 schema、迁移、回填、旧 API、双读双写或兼容分支。
+
+本批修改文件：`backend/internal/modules/sandbox/model.go`、`service.go`、新增 `service_snapshot.go`、`service_k8s_orchestrator.go`、`service_recycle.go`、`service_lifecycle.go`、`service_lifecycle_test.go`、`service_volume_contract_test.go`；权威流程同步 `docs/02-沙箱引擎/05-业务流程与状态机.md`、`07-架构设计.md`。
+
+本批证据：定向 `TestSandboxSnapshotRegistrationCompensatesOnlyDefiniteRollback`、`TestSnapshotCompensationDeletesOnlyObservedCreatedObject`、`TestRecycleOutboxWireRetainsLifecycleScope`、`TestOutboxBatchPreservesEveryFailure` 通过；`go test ./internal/modules/sandbox -count=1` 通过。测试覆盖明确回滚、数据库提交结果不明、同名对象 UID 替换和 resourceVersion 删除前提；仍是源码替身与独立 HTTP 夹具，不能替代真实 PostgreSQL 提交结果、真实 CSI 快照控制器或真实 Kubernetes Namespace/PVC/快照组合。
+
+未验证项：真实 Kubernetes 归档/快照/Namespace 删除失败和并发租约；真实 PostgreSQL RLS、终态/审计/outbox 原子事务及提交结果不明；真实 NATS JetStream 去重；镜像、部署、浏览器和 M3/M7/M8 完整业务组合。
+
+下一步：继续为回收终态事务失败建立最小可重复回归，覆盖外部资源已删除后 `completeRecycle` 明确回滚或提交结果不明的重试路径，确认不会重复删除错误资源、跳过必要归档或错误推进快照引用；随后运行全后端和工程门禁并记录结果。
