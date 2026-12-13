@@ -2,7 +2,13 @@
 package teaching
 
 import (
+	"cmp"
 	"context"
+	"slices"
+	"strings"
+
+	"chaimir/internal/platform/jsonx"
+	"chaimir/pkg/jsonvalue"
 	"time"
 
 	"chaimir/internal/modules/teaching/internal/sqlcgen"
@@ -10,56 +16,13 @@ import (
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // UpsertProgress 写入或累计学习进度。
 func (s *txStore) UpsertProgress(ctx context.Context, progress LessonProgress) (LessonProgress, error) {
-	row, err := s.q.UpsertLessonProgress(ctx, sqlcgen.UpsertLessonProgressParams{ID: progress.ID, TenantID: progress.TenantID, LessonID: progress.LessonID, StudentID: progress.StudentID, Status: progress.Status, VideoPos: pgtypex.Int4(progress.VideoPos), DurationSec: progress.DurationSec})
-	if err != nil {
-		return LessonProgress{}, err
-	}
-	return progressFromRow(row), nil
-}
-
-// CreateCourseGradeExportRequest 保存可由 M6 worker 重放的成绩导出命令。
-func (s *txStore) CreateCourseGradeExportRequest(ctx context.Context, req CourseGradeExportRequest) (CourseGradeExportRequest, error) {
-	row, err := s.q.CreateCourseGradeExportRequest(ctx, sqlcgen.CreateCourseGradeExportRequestParams{TransferTaskID: req.TransferTaskID, TenantID: req.TenantID, AccountID: req.AccountID, CourseID: req.CourseID})
-	if err != nil {
-		return CourseGradeExportRequest{}, err
-	}
-	return courseGradeExportRequestFromRow(row), nil
-}
-
-// ListDueCourseGradeExportRequests 查询到期的 M6 导出请求。
-func (s *txStore) ListDueCourseGradeExportRequests(ctx context.Context, now time.Time, limit int32) ([]CourseGradeExportRequest, error) {
-	rows, err := s.q.ListDueCourseGradeExportRequests(ctx, sqlcgen.ListDueCourseGradeExportRequestsParams{NextCheckAt: timex.RequiredTimestamptz(now), Limit: limit})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]CourseGradeExportRequest, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, courseGradeExportRequestFromRow(row))
-	}
-	return out, nil
-}
-
-// SetCourseGradeExportRequestNextCheck 延后尚未完成的 M6 导出请求。
-func (s *txStore) SetCourseGradeExportRequestNextCheck(ctx context.Context, tenantID, taskID int64, next time.Time) (CourseGradeExportRequest, error) {
-	row, err := s.q.SetCourseGradeExportRequestNextCheck(ctx, sqlcgen.SetCourseGradeExportRequestNextCheckParams{TransferTaskID: taskID, TenantID: tenantID, NextCheckAt: timex.RequiredTimestamptz(next)})
-	if err != nil {
-		return CourseGradeExportRequest{}, err
-	}
-	return courseGradeExportRequestFromRow(row), nil
-}
-
-// DeleteCourseGradeExportRequest 删除已达到 transfer 终态的 M6 导出请求。
-func (s *txStore) DeleteCourseGradeExportRequest(ctx context.Context, tenantID, taskID int64) error {
-	return s.q.DeleteCourseGradeExportRequest(ctx, sqlcgen.DeleteCourseGradeExportRequestParams{TransferTaskID: taskID, TenantID: tenantID})
-}
-
-// GetProgress 读取单课时进度。
-func (s *txStore) GetProgress(ctx context.Context, tenantID, lessonID, studentID int64) (LessonProgress, error) {
-	row, err := s.q.GetLessonProgress(ctx, sqlcgen.GetLessonProgressParams{TenantID: tenantID, LessonID: lessonID, StudentID: studentID})
+	row, err := s.q.UpsertLessonProgress(ctx, sqlcgen.UpsertLessonProgressParams{TenantID: progress.TenantID, LessonID: progress.LessonID, StudentID: progress.StudentID, Status: progress.Status, VideoPos: pgtypex.Int4(progress.VideoPos), DurationSec: progress.DurationSec})
 	if err != nil {
 		return LessonProgress{}, err
 	}
@@ -123,7 +86,7 @@ func (s *txStore) ListPosts(ctx context.Context, tenantID, courseID int64, page,
 			ID: row.ID, TenantID: row.TenantID, CourseID: row.CourseID,
 			ParentID: row.ParentID, AuthorID: row.AuthorID, Content: row.Content,
 			IsPinned: row.IsPinned, LikeCount: row.LikeCount,
-			CreatedAt: row.CreatedAt, DeletedAt: row.DeletedAt,
+			CreatedAt: row.CreatedAt, IsDeleted: row.IsDeleted,
 		})
 		if row.ParentContent.Valid {
 			post.ParentContent = &row.ParentContent.String
@@ -206,50 +169,56 @@ func (s *txStore) GetReview(ctx context.Context, tenantID, courseID, studentID i
 	if err != nil {
 		return CourseReview{}, err
 	}
-	return reviewFromRow(row), nil
+	return reviewFromRow(sqlcgen.GetCourseReviewRow(row)), nil
 }
 
 // UpsertReview 创建或更新课程评价。
 func (s *txStore) UpsertReview(ctx context.Context, review CourseReview) (CourseReview, error) {
-	row, err := s.q.UpsertCourseReview(ctx, sqlcgen.UpsertCourseReviewParams{ID: review.ID, TenantID: review.TenantID, CourseID: review.CourseID, StudentID: review.StudentID, Rating: review.Rating, Comment: pgtypex.Text(review.Comment)})
+	row, err := s.q.UpsertCourseReview(ctx, sqlcgen.UpsertCourseReviewParams{TenantID: review.TenantID, CourseID: review.CourseID, StudentID: review.StudentID, ReviewRating: pgtype.Int2{Int16: review.Rating, Valid: true}, ReviewComment: pgtypex.Text(review.Comment)})
 	if err != nil {
 		return CourseReview{}, err
 	}
-	return reviewFromRow(row), nil
+	return reviewFromRow(sqlcgen.GetCourseReviewRow(row)), nil
 }
 
-// ReplaceGradeWeights 覆盖课程成绩权重。
+// ReplaceGradeWeights 原子替换整份课程配置，数据库约束负责值与锁状态。
 func (s *txStore) ReplaceGradeWeights(ctx context.Context, tenantID, courseID int64, weights []GradeWeight) ([]GradeWeight, error) {
-	if err := s.q.DeleteGradeWeights(ctx, sqlcgen.DeleteGradeWeightsParams{TenantID: tenantID, CourseID: courseID}); err != nil {
-		return nil, err
-	}
-	out := make([]GradeWeight, 0, len(weights))
-	for _, weight := range weights {
-		row, err := s.q.CreateGradeWeight(ctx, sqlcgen.CreateGradeWeightParams{ID: weight.ID, TenantID: tenantID, CourseID: courseID, SourceType: weight.SourceType, SourceRef: weight.SourceRef, Column6: formatNumber(weight.Weight)})
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, weightFromCreateRow(row))
-	}
-	return out, nil
-}
-
-// ListGradeWeights 查询课程成绩权重。
-func (s *txStore) ListGradeWeights(ctx context.Context, tenantID, courseID int64) ([]GradeWeight, error) {
-	rows, err := s.q.ListGradeWeights(ctx, sqlcgen.ListGradeWeightsParams{TenantID: tenantID, CourseID: courseID})
+	raw, err := jsonx.AnyBytes(weights, apperr.ErrTeachingGradeWeightInvalid)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]GradeWeight, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, weightFromListRow(row))
+	stored, err := s.q.ReplaceGradeWeights(ctx, sqlcgen.ReplaceGradeWeightsParams{TenantID: tenantID, CourseID: courseID, GradeWeights: raw})
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	return decodeGradeWeights(stored)
+}
+
+func (s *txStore) ListGradeWeights(ctx context.Context, tenantID, courseID int64) ([]GradeWeight, error) {
+	raw, err := s.q.GetGradeWeights(ctx, sqlcgen.GetGradeWeightsParams{TenantID: tenantID, ID: courseID})
+	if err != nil {
+		return nil, err
+	}
+	return decodeGradeWeights(raw)
+}
+
+func decodeGradeWeights(raw []byte) ([]GradeWeight, error) {
+	weights := make([]GradeWeight, 0)
+	if err := jsonvalue.DecodeKnownFields(raw, &weights); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(weights, func(a, b GradeWeight) int {
+		if a.SourceType != b.SourceType {
+			return cmp.Compare(a.SourceType, b.SourceType)
+		}
+		return strings.Compare(a.SourceRef, b.SourceRef)
+	})
+	return weights, nil
 }
 
 // UpsertCourseGrade 写入或更新自动成绩。
 func (s *txStore) UpsertCourseGrade(ctx context.Context, grade CourseGrade) (CourseGrade, error) {
-	row, err := s.q.UpsertCourseGrade(ctx, sqlcgen.UpsertCourseGradeParams{ID: grade.ID, TenantID: grade.TenantID, CourseID: grade.CourseID, StudentID: grade.StudentID, Column5: formatNumber(grade.AutoTotal)})
+	row, err := s.q.UpsertCourseGrade(ctx, sqlcgen.UpsertCourseGradeParams{TenantID: grade.TenantID, CourseID: grade.CourseID, StudentID: grade.StudentID, Column4: formatNumber(grade.AutoTotal)})
 	if err != nil {
 		return CourseGrade{}, err
 	}
@@ -284,13 +253,13 @@ func (s *txStore) CountCourseGrades(ctx context.Context, tenantID, courseID int6
 }
 
 // ListStudentGrades 查询学生所有课程成绩。
-func (s *txStore) ListStudentGrades(ctx context.Context, tenantID, studentID int64, semester string, page, size int) ([]CourseGrade, int64, error) {
+func (s *txStore) ListStudentGrades(ctx context.Context, tenantID, studentID, semesterID int64, page, size int) ([]CourseGrade, int64, error) {
 	limit, offset := pagex.LimitOffset(page, size)
-	rows, err := s.q.ListStudentGrades(ctx, sqlcgen.ListStudentGradesParams{TenantID: tenantID, StudentID: studentID, Semester: semester, PageLimit: limit, PageOffset: offset})
+	rows, err := s.q.ListStudentGrades(ctx, sqlcgen.ListStudentGradesParams{TenantID: tenantID, StudentID: studentID, SemesterID: semesterID, PageLimit: limit, PageOffset: offset})
 	if err != nil {
 		return nil, 0, err
 	}
-	total, err := s.q.CountStudentGrades(ctx, sqlcgen.CountStudentGradesParams{TenantID: tenantID, StudentID: studentID, Semester: semester})
+	total, err := s.q.CountStudentGrades(ctx, sqlcgen.CountStudentGradesParams{TenantID: tenantID, StudentID: studentID, SemesterID: semesterID})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -299,6 +268,16 @@ func (s *txStore) ListStudentGrades(ctx context.Context, tenantID, studentID int
 		out = append(out, gradeFromStudentRow(row))
 	}
 	return out, total, nil
+}
+
+// ListCourseGradeStudents 从课程成绩事实中读取去重后的学生编号。
+func (s *txStore) ListCourseGradeStudents(ctx context.Context, tenantID int64, courseIDs []int64, studentID int64) ([]int64, error) {
+	if len(courseIDs) == 0 {
+		return []int64{}, nil
+	}
+	return s.q.ListCourseGradeStudents(ctx, sqlcgen.ListCourseGradeStudentsParams{
+		TenantID: tenantID, CourseIds: courseIDs, StudentID: studentID,
+	})
 }
 
 // OverrideCourseGrade 手动覆盖单课程成绩。
@@ -335,12 +314,12 @@ func (s *txStore) SetCourseGradesLock(ctx context.Context, tenantID, courseID in
 }
 
 // CreateTeachingGradeEventOutbox 在成绩写入事务内保存成绩变更事件。
-func (s *txStore) CreateTeachingGradeEventOutbox(ctx context.Context, id, tenantID, courseID, studentID int64, traceID string, updatedAt time.Time) (TeachingGradeEventOutbox, error) {
-	row, err := s.q.CreateTeachingGradeEventOutbox(ctx, sqlcgen.CreateTeachingGradeEventOutboxParams{ID: id, TenantID: tenantID, CourseID: courseID, StudentID: studentID, TraceID: traceID, EventUpdatedAt: timex.RequiredTimestamptz(updatedAt)})
+func (s *txStore) CreateTeachingGradeEventOutbox(ctx context.Context, tenantID, courseID, studentID int64, traceID string, updatedAt time.Time) (TeachingGradeEventOutbox, error) {
+	row, err := s.q.CreateTeachingGradeEventOutbox(ctx, sqlcgen.CreateTeachingGradeEventOutboxParams{TenantID: tenantID, CourseID: courseID, StudentID: studentID, TraceID: traceID, EventUpdatedAt: timex.RequiredTimestamptz(updatedAt)})
 	if err != nil {
 		return TeachingGradeEventOutbox{}, err
 	}
-	return teachingGradeEventOutboxFromFields(row.ID, row.Revision, row.LockRevision, row.TenantID, row.CourseID, row.StudentID, row.TraceID, row.EventUpdatedAt, row.NextAttemptAt, row.CreatedAt, row.UpdatedAt, row.Status, row.RetryCount, row.LastError, row.LeaseToken, row.LeaseUntil), nil
+	return teachingGradeEventOutboxFromFields(row.Revision, row.LockRevision, row.TenantID, row.CourseID, row.StudentID, row.TraceID, row.EventUpdatedAt, row.NextAttemptAt, row.Status, row.RetryCount, row.LastError, row.LeaseToken, row.LeaseUntil), nil
 }
 
 // ClaimPendingTeachingGradeEventOutbox 跨租户领取待发布或失败待重试的成绩事件。
@@ -351,27 +330,27 @@ func (s *txStore) ClaimPendingTeachingGradeEventOutbox(ctx context.Context, limi
 	}
 	out := make([]TeachingGradeEventOutbox, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, teachingGradeEventOutboxFromFields(row.ID, row.Revision, row.LockRevision, row.TenantID, row.CourseID, row.StudentID, row.TraceID, row.EventUpdatedAt, row.NextAttemptAt, row.CreatedAt, row.UpdatedAt, row.Status, row.RetryCount, row.LastError, row.LeaseToken, row.LeaseUntil))
+		out = append(out, teachingGradeEventOutboxFromFields(row.Revision, row.LockRevision, row.TenantID, row.CourseID, row.StudentID, row.TraceID, row.EventUpdatedAt, row.NextAttemptAt, row.Status, row.RetryCount, row.LastError, row.LeaseToken, row.LeaseUntil))
 	}
 	return out, nil
 }
 
 // MarkTeachingGradeEventOutboxPublished 标记成绩事件发布成功。
-func (s *txStore) MarkTeachingGradeEventOutboxPublished(ctx context.Context, tenantID, id int64, leaseToken string) (TeachingGradeEventOutbox, error) {
-	row, err := s.q.MarkTeachingGradeEventOutboxPublished(ctx, sqlcgen.MarkTeachingGradeEventOutboxPublishedParams{TenantID: tenantID, ID: id, LeaseToken: leaseToken})
+func (s *txStore) MarkTeachingGradeEventOutboxPublished(ctx context.Context, tenantID, revision int64, leaseToken string) (TeachingGradeEventOutbox, error) {
+	row, err := s.q.MarkTeachingGradeEventOutboxPublished(ctx, sqlcgen.MarkTeachingGradeEventOutboxPublishedParams{TenantID: tenantID, Revision: revision, LeaseToken: leaseToken})
 	if err != nil {
 		return TeachingGradeEventOutbox{}, err
 	}
-	return teachingGradeEventOutboxFromFields(row.ID, row.Revision, row.LockRevision, row.TenantID, row.CourseID, row.StudentID, row.TraceID, row.EventUpdatedAt, row.NextAttemptAt, row.CreatedAt, row.UpdatedAt, row.Status, row.RetryCount, row.LastError, row.LeaseToken, row.LeaseUntil), nil
+	return teachingGradeEventOutboxFromFields(row.Revision, row.LockRevision, row.TenantID, row.CourseID, row.StudentID, row.TraceID, row.EventUpdatedAt, row.NextAttemptAt, row.Status, row.RetryCount, row.LastError, row.LeaseToken, row.LeaseUntil), nil
 }
 
 // MarkTeachingGradeEventOutboxFailed 标记成绩事件发布失败并保留脱敏原因。
-func (s *txStore) MarkTeachingGradeEventOutboxFailed(ctx context.Context, tenantID, id int64, reason, leaseToken string) (TeachingGradeEventOutbox, error) {
-	row, err := s.q.MarkTeachingGradeEventOutboxFailed(ctx, sqlcgen.MarkTeachingGradeEventOutboxFailedParams{TenantID: tenantID, ID: id, LastError: pgtypex.Text(reason), LeaseToken: leaseToken})
+func (s *txStore) MarkTeachingGradeEventOutboxFailed(ctx context.Context, tenantID, revision int64, reason, leaseToken string) (TeachingGradeEventOutbox, error) {
+	row, err := s.q.MarkTeachingGradeEventOutboxFailed(ctx, sqlcgen.MarkTeachingGradeEventOutboxFailedParams{TenantID: tenantID, Revision: revision, LastError: pgtypex.Text(reason), LeaseToken: leaseToken})
 	if err != nil {
 		return TeachingGradeEventOutbox{}, err
 	}
-	return teachingGradeEventOutboxFromFields(row.ID, row.Revision, row.LockRevision, row.TenantID, row.CourseID, row.StudentID, row.TraceID, row.EventUpdatedAt, row.NextAttemptAt, row.CreatedAt, row.UpdatedAt, row.Status, row.RetryCount, row.LastError, row.LeaseToken, row.LeaseUntil), nil
+	return teachingGradeEventOutboxFromFields(row.Revision, row.LockRevision, row.TenantID, row.CourseID, row.StudentID, row.TraceID, row.EventUpdatedAt, row.NextAttemptAt, row.Status, row.RetryCount, row.LastError, row.LeaseToken, row.LeaseUntil), nil
 }
 
 // Stats 查询教学统计摘要。

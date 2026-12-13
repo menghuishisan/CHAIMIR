@@ -1,14 +1,19 @@
 // Package textx 限制用户可见文本的长度。
 package textx
 
+import "strings"
+
 // TruncateRunes 保留最多 limit 个 Unicode 码点，供展示层决定是否追加省略号。
 func TruncateRunes(text string, limit int) string {
 	if limit <= 0 {
 		return ""
 	}
-	runes := []rune(text)
-	if len(runes) <= limit {
-		return text
+	count := 0
+	for offset := range text {
+		if count == limit {
+			return strings.ToValidUTF8(text[:offset], "�")
+		}
+		count++
 	}
-	return string(runes[:limit])
+	return text
 }

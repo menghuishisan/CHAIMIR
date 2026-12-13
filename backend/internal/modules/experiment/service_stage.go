@@ -5,6 +5,7 @@ import (
 	"chaimir/internal/platform/tenant"
 	"cmp"
 	"context"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -123,7 +124,7 @@ func (s *Service) ActivateStage(ctx context.Context, instanceID int64, stageNo i
 		}
 		latest.SandboxRefs = append(latest.SandboxRefs, sandboxRefs...)
 		latest.SimSessionRefs = append(latest.SimSessionRefs, simRefs...)
-		bound, err = tx.UpdateInstanceResources(ctx, id.TenantID, latest.ID, latest.ScopeRef, latest.SandboxRefs, latest.SimSessionRefs, InstanceStatusRunning)
+		bound, err = tx.UpdateInstanceResources(ctx, id.TenantID, latest.ID, latest.GenerationID, latest.SandboxRefs, latest.SimSessionRefs, InstanceStatusRunning)
 		return err
 	}); err != nil {
 		return InstanceDTO{}, err
@@ -347,9 +348,7 @@ func resolveBindingValue(binding ParamBinding, checkpoints []CheckpointResult) (
 			"binding_output": source.BindingOutput,
 		}
 		if len(source.BindingOutput) > 0 {
-			for key, value := range source.BindingOutput {
-				payload[key] = value
-			}
+			maps.Copy(payload, source.BindingOutput)
 		}
 		if strings.TrimSpace(binding.SourcePath) == "" {
 			return payload, nil
@@ -450,7 +449,7 @@ func simComponentsByID(items []SimComponent) map[string]SimComponent {
 // valueAtPath 读取点分隔路径,支持对象字段和数组数字下标。
 func valueAtPath(value any, path string) (any, bool) {
 	current := value
-	for _, part := range strings.Split(path, ".") {
+	for part := range strings.SplitSeq(path, ".") {
 		key := strings.TrimSpace(part)
 		if key == "" {
 			return nil, false

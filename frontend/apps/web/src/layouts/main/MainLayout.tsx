@@ -5,11 +5,12 @@
 // 断点(§6.4):≥lg 侧栏常驻可折叠 224↔64;<lg 侧栏收进抽屉(品牌在抽屉顶部),
 // 顶栏依次是菜单按钮、返回上级、当前页名。路由切换只动纸面内容的淡入(§4.4)。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Outlet, useLocation } from 'react-router'
-import { Menu as MenuIcon } from 'lucide-react'
+import { LoaderCircle, Menu as MenuIcon } from 'lucide-react'
 import { Drawer, DrawerContent, DrawerTitle, IconButton, cn, useMediaQuery } from '@chaimir/ui'
 import { RouteErrorBoundary } from '../../components/RouteErrorBoundary'
+import { AppStatusScreen } from '../../components/AppStatusScreen'
 import { useSession } from '../../components/RoleGuard/session'
 import { NotificationInboxProvider } from '../../features/notify/NotificationInboxProvider'
 import { PageLocationContext, type PageLocationItem } from '../../hooks/pageLocation'
@@ -188,7 +189,9 @@ export function MainLayout({ config }: MainLayoutProps) {
             <div className="paper-scrollport">
               {/* 只换掉内容区:失败提示铺在纸面上,侧栏与顶栏留着,用户可以直接去别的页面 */}
               <RouteErrorBoundary surface="paper">
-                <Outlet />
+                <Suspense fallback={<AppStatusScreen icon={LoaderCircle} spinning title="正在打开" surface="paper" fullScreen={false} />}>
+                  <Outlet />
+                </Suspense>
               </RouteErrorBoundary>
             </div>
           </main>

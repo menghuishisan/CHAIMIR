@@ -130,12 +130,16 @@
             type: object
             additionalProperties: false
             required:
+              - request_id
               - tenant_id
               - type
               - receivers
             properties:
               request_id:
                 type: string
+                minLength: 1
+                maxLength: 128
+                pattern: '^[a-z]+:[0-9]{4}:[a-z][a-z0-9_-]*:[0-9A-Za-z_-]+$'
               tenant_id:
                 $ref: "#/components/schemas/SnowflakeID"
               type:

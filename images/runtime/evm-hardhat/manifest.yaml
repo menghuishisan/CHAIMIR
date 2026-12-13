@@ -32,7 +32,12 @@ upstream:
   version: 22-bookworm-slim
   digest: sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5
   runtime_image: cgr.dev/chainguard/glibc-dynamic
-  runtime_digest: sha256:d0046044cd28948d3380eb0d98709dc7e63f98161fe7105135e1025650bad17a
+  runtime_digest: sha256:68079d27b723c7cb2b4dac40e5307b98aaa7269b4d5e1791fafb024d24473edd
+  packages:
+    - hardhat==3.9.0
+    - adm-zip==0.6.1
+    - undici==6.29.2
+    - ws==8.23.2
   components:
     - image: ghcr.io/foundry-rs/foundry:v1.7.1
       digest: sha256:bdc584033cefab8be282c7f57c263cda42f04700cd1ec88d64bebe2f645aba72
@@ -63,10 +68,15 @@ secrets_required:
     runtime_value: secret-or-kms
 capabilities:
   provides:
-    - chain-runtime
-    - evm-json-rpc
-    - solidity-dev
-    - fork-capable
+    - name: chain-runtime
+      version: "1"
+    - name: evm-json-rpc
+      version: "1"
+      operations: [eth_blockNumber, eth_call, eth_chainId, eth_estimateGas, eth_gasPrice, eth_getBalance, eth_getBlockByHash, eth_getBlockByNumber, eth_getCode, eth_getLogs, eth_getStorageAt, eth_getTransactionByHash, eth_getTransactionCount, eth_getTransactionReceipt, eth_sendRawTransaction]
+    - name: solidity-dev
+      version: "1"
+    - name: fork-capable
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one
@@ -164,6 +174,10 @@ selftest:
         - sh
         - -lc
         - 'set -eu; for version in 0.8.20 0.8.24 0.8.26; do case "$(/usr/local/bin/solc-${version} --version)" in *"Version: ${version}"*) ;; *) exit 1 ;; esac; done'
+  behavioral:
+    - name: native-evm-rpc-actions
+      script: deploy/tests/evm-hardhat-runtime.py
+      timeout_seconds: 300
 capability_selftest:
   deploy_payload:
     bytecode: "0x6005600c60003960056000f3600060005500"

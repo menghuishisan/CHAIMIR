@@ -1,11 +1,12 @@
 package upload
 
 import (
-	"bytes"
 	"errors"
 	"io"
+	"io/fs"
 	"math"
 	"mime"
+	"net/http"
 	"path"
 	"path/filepath"
 	"strings"
@@ -78,17 +79,18 @@ func CSVOrXLSXKind(fileName, contentType string, content []byte) FileKind {
 		return KindInvalid
 	}
 	ext := strings.ToLower(filepath.Ext(fileName))
+	detected := http.DetectContentType(content)
 	switch ext {
 	case ".csv":
 		// Chromium/Firefox 在本地选择器上传部分纯文本文件时可能省略
 		// 文件级 Content-Type,或声明为通用 octet-stream。此时必须靠
 		// 扩展名与文本内容签名共同兜底,不能把合法 CSV 误判为不支持。
-		if (declared != "" && declared != "application/octet-stream" && !AllowedCSVContentType(declared)) || LooksLikeZip(content) || !looksLikeText(content) {
+		if (declared != "" && declared != "application/octet-stream" && !allowedCSVContentType(declared)) || !looksLikeText(content) {
 			return KindInvalid
 		}
 		return KindCSV
 	case ".xlsx":
-		if declared != XLSXContentType || !LooksLikeZip(content) {
+		if declared != XLSXContentType || detected != "application/zip" {
 			return KindInvalid
 		}
 		return KindXLSX
@@ -99,22 +101,26 @@ func CSVOrXLSXKind(fileName, contentType string, content []byte) FileKind {
 
 // AttachmentKindValid 校验通用附件扩展名、声明 MIME 与内容签名是否一致。
 func AttachmentKindValid(fileName, contentType string, content []byte) bool {
-	ext := strings.ToLower(filepath.Ext(fileName))
 	declared, _, err := mime.ParseMediaType(contentType)
-	if err != nil || ext == "" || len(content) == 0 {
+	return err == nil && attachmentKindValid(strings.ToLower(filepath.Ext(fileName)), declared, content)
+}
+
+func attachmentKindValid(ext, declared string, content []byte) bool {
+	if len(content) == 0 {
 		return false
 	}
+	detected := http.DetectContentType(content)
 	switch ext {
 	case ".jpg", ".jpeg":
-		return declared == "image/jpeg" && looksLikeJPEG(content)
+		return declared == "image/jpeg" && detected == declared
 	case ".png":
-		return declared == "image/png" && looksLikePNG(content)
+		return declared == "image/png" && detected == declared
 	case ".gif":
-		return declared == "image/gif" && looksLikeGIF(content)
+		return declared == "image/gif" && detected == declared
 	case ".webp":
-		return declared == "image/webp" && looksLikeWEBP(content)
+		return declared == "image/webp" && detected == declared
 	case ".pdf":
-		return declared == "application/pdf" && bytes.HasPrefix(content, []byte("%PDF-"))
+		return declared == "application/pdf" && detected == declared
 	case ".txt":
 		return declared == "text/plain" && looksLikeText(content)
 	case ".md", ".markdown":
@@ -122,7 +128,7 @@ func AttachmentKindValid(fileName, contentType string, content []byte) bool {
 	case ".json":
 		return declared == "application/json" && looksLikeText(content)
 	case ".csv":
-		return AllowedCSVContentType(declared) && looksLikeText(content)
+		return allowedCSVContentType(declared) && looksLikeText(content)
 	default:
 		return false
 	}
@@ -138,11 +144,11 @@ func BrandImageKindValid(fileName, contentType string, content []byte) bool {
 	}
 	switch ext {
 	case ".jpg", ".jpeg":
-		return declared == "image/jpeg" && looksLikeJPEG(content)
+		return declared == "image/jpeg" && BrandImageContentType(content) == declared
 	case ".png":
-		return declared == "image/png" && looksLikePNG(content)
+		return declared == "image/png" && BrandImageContentType(content) == declared
 	case ".webp":
-		return declared == "image/webp" && looksLikeWEBP(content)
+		return declared == "image/webp" && BrandImageContentType(content) == declared
 	default:
 		return false
 	}
@@ -151,81 +157,39 @@ func BrandImageKindValid(fileName, contentType string, content []byte) bool {
 // BrandImageContentType 按内容魔数判定品牌图片的 MIME，不支持时返回空串。
 // 返回值进入响应头或 data URI，不能沿用客户端声明。
 func BrandImageContentType(content []byte) string {
-	switch {
-	case looksLikeJPEG(content):
-		return "image/jpeg"
-	case looksLikePNG(content):
-		return "image/png"
-	case looksLikeWEBP(content):
-		return "image/webp"
+	detected := http.DetectContentType(content)
+	switch detected {
+	case "image/jpeg", "image/png", "image/webp":
+		return detected
 	default:
 		return ""
 	}
 }
 
-// CourseVideoKindValid 校验课时视频扩展名、声明 MIME 与容器签名。
-func CourseVideoKindValid(fileName, contentType string, content []byte) bool {
-	ext := strings.ToLower(filepath.Ext(fileName))
+// CourseMaterialKindValid 在普通附件之外仅允许类型与扩展名匹配的课时视频。
+func CourseMaterialKindValid(fileName, contentType string, content []byte) bool {
 	declared, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		return false
 	}
+	ext := strings.ToLower(filepath.Ext(fileName))
 	switch ext {
 	case ".mp4":
-		return declared == "video/mp4" && looksLikeMP4(content)
+		return declared == "video/mp4" && http.DetectContentType(content) == declared
 	case ".webm":
-		return declared == "video/webm" && looksLikeWebM(content)
+		return declared == "video/webm" && http.DetectContentType(content) == declared
 	default:
-		return false
+		return attachmentKindValid(ext, declared, content)
 	}
 }
 
-// CourseMaterialKindValid 校验课时视频或普通附件,供 M6 复用统一上传边界。
-func CourseMaterialKindValid(fileName, contentType string, content []byte) bool {
-	return CourseVideoKindValid(fileName, contentType, content) || AttachmentKindValid(fileName, contentType, content)
-}
-
-// AllowedCSVContentType 判断 CSV 上传允许的常见 MIME 类型。
-func AllowedCSVContentType(contentType string) bool {
-	declared, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		return false
-	}
+func allowedCSVContentType(declared string) bool {
 	switch declared {
 	case "text/csv", "application/csv", "application/vnd.ms-excel":
 		return true
 	default:
 		return false
 	}
-}
-
-// LooksLikeZip 通过 ZIP 文件头识别 XLSX/ZIP 容器。
-func LooksLikeZip(content []byte) bool {
-	return len(content) >= 4 && content[0] == 'P' && content[1] == 'K' && content[2] == 0x03 && content[3] == 0x04
-}
-
-func looksLikeJPEG(content []byte) bool {
-	return len(content) >= 3 && content[0] == 0xff && content[1] == 0xd8 && content[2] == 0xff
-}
-
-func looksLikePNG(content []byte) bool {
-	return len(content) >= 8 && bytes.Equal(content[:8], []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a})
-}
-
-func looksLikeGIF(content []byte) bool {
-	return len(content) >= 6 && (bytes.Equal(content[:6], []byte("GIF87a")) || bytes.Equal(content[:6], []byte("GIF89a")))
-}
-
-func looksLikeWEBP(content []byte) bool {
-	return len(content) >= 12 && bytes.Equal(content[:4], []byte("RIFF")) && bytes.Equal(content[8:12], []byte("WEBP"))
-}
-
-func looksLikeMP4(content []byte) bool {
-	return len(content) >= 12 && bytes.Equal(content[4:8], []byte("ftyp"))
-}
-
-func looksLikeWebM(content []byte) bool {
-	return len(content) >= 4 && bytes.Equal(content[:4], []byte{0x1a, 0x45, 0xdf, 0xa3})
 }
 
 func looksLikeText(content []byte) bool {
@@ -244,8 +208,7 @@ func looksLikeText(content []byte) bool {
 func SafeArchiveEntryName(name string, existing map[string]struct{}) (string, bool) {
 	raw := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
 	clean := path.Clean(raw)
-	if raw == "" || clean == "." || clean == ".." || path.IsAbs(clean) ||
-		strings.HasPrefix(clean, "../") || strings.Contains(clean, ":") {
+	if raw == "" || clean == "." || !fs.ValidPath(clean) || strings.Contains(clean, ":") {
 		return "", false
 	}
 	if _, ok := existing[clean]; ok {
@@ -264,5 +227,5 @@ func SafeArchiveDirectoryName(name string) bool {
 	if clean == "." {
 		return true
 	}
-	return clean != ".." && !path.IsAbs(clean) && !strings.HasPrefix(clean, "../") && !strings.Contains(clean, ":")
+	return fs.ValidPath(clean) && !strings.Contains(clean, ":")
 }

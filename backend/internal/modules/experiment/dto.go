@@ -90,14 +90,14 @@ type StudentComponentConfig struct {
 
 // StudentEnvComponent 描述学生可见的运行环境和工具。
 type StudentEnvComponent struct {
-	ID                       string                              `json:"id"`
-	Runtimes                 []contracts.CompositionRuntimeRef   `json:"runtimes"`
+	ID       string                            `json:"id"`
+	Runtimes []contracts.CompositionRuntimeRef `json:"runtimes"`
 
-	Infra                    []contracts.CompositionComponentRef `json:"infra"`
-	Tools                    []contracts.CompositionComponentRef `json:"tools"`
-	Links                    []contracts.CompositionLink         `json:"links"`
-	AccessProfile            contracts.SandboxAccessProfile      `json:"access_profile"`
-	CompositionDigest        string                              `json:"composition_digest"`
+	Infra             []contracts.CompositionComponentRef `json:"infra"`
+	Tools             []contracts.CompositionComponentRef `json:"tools"`
+	Links             []contracts.CompositionLink         `json:"links"`
+	AccessProfile     contracts.SandboxAccessProfile      `json:"access_profile"`
+	CompositionDigest string                              `json:"composition_digest"`
 }
 
 // StudentSimComponent 描述学生可见的仿真包锁定版本。
@@ -220,7 +220,6 @@ type GradeReportRequest struct {
 
 // ReportDTO 返回报告元数据。文件通过一次性授权读取。
 type ReportDTO struct {
-	ID          ids.ID    `json:"id"`
 	InstanceID  ids.ID    `json:"instance_id"`
 	StudentID   ids.ID    `json:"student_id"`
 	StudentName string    `json:"student_name"`
@@ -233,7 +232,6 @@ type ReportDTO struct {
 
 // StudentReportDTO 是学生读取本人报告批改结果的安全投影,不包含对象存储引用。
 type StudentReportDTO struct {
-	ID          ids.ID    `json:"id"`
 	InstanceID  ids.ID    `json:"instance_id"`
 	ManualScore *float64  `json:"manual_score,omitempty"`
 	Comment     string    `json:"comment,omitempty"`
@@ -265,17 +263,13 @@ type GroupDTO struct {
 	Name           string           `json:"name"`
 	Members        []GroupMemberDTO `json:"members"`
 	SharedInstance *InstanceDTO     `json:"shared_instance,omitempty"`
-	CreatedAt      time.Time        `json:"created_at"`
 }
 
 // GroupMemberDTO 是协作小组成员输出。
 // 姓名与学号由服务端批量解析，页面无需查询账号目录。
 type GroupMemberDTO struct {
-	ID          ids.ID    `json:"id"`
-	GroupID     ids.ID    `json:"group_id"`
-	StudentID   ids.ID    `json:"student_id"`
-	StudentName string    `json:"student_name"`
-	StudentNo   string    `json:"student_no,omitempty"`
-	Role        string    `json:"role"`
-	CreatedAt   time.Time `json:"created_at"`
+	StudentID   ids.ID `json:"student_id"`
+	StudentName string `json:"student_name"`
+	StudentNo   string `json:"student_no,omitempty"`
+	Role        string `json:"role"`
 }

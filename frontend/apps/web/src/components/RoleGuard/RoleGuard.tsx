@@ -3,12 +3,11 @@
 // 校验通过 → 经 SessionContext 下发账号供壳层与页面复用。
 
 import React, { useEffect } from 'react'
-import { Navigate, Outlet, useLocation } from 'react-router'
-import { LoaderCircle, ShieldAlert } from 'lucide-react'
-import type { UserRole } from '@chaimir/api-client'
+import { Outlet, redirect, useLoaderData, useRevalidator } from 'react-router'
+import { ShieldAlert } from 'lucide-react'
+import { ApiError, type UserRole } from '@chaimir/api-client'
 import { Button } from '@chaimir/ui'
 import { api } from '../../app/api'
-import { useAsyncResource } from '../../hooks'
 import {
   clearLoginTokensLocally,
   isPasswordChangeRequired,
@@ -19,15 +18,25 @@ import { loginPathForPath } from '../../utils/roleRouting'
 import { AppStatusScreen } from '../AppStatusScreen'
 import { ForbiddenPage } from '../StatusPages'
 import { SessionContext } from './session'
+import { errorDiagnostics, RESOURCE_LOAD_FAILED_MESSAGE } from '../../utils/userFacingError'
 
 interface RoleGuardProps {
   allowedRoles: UserRole[]
 }
 
-/**
- * RoleGuard 只执行本地改密拦截，认证状态统一由 /me 与 HttpOnly refresh cookie 恢复。
- */
+export async function loadRoleSession() {
+  if (isPasswordChangeRequired()) throw redirect('/auth/change-pwd')
+  try {
+    return { me: await api.identity.getMe(), error: null }
+  } catch (cause) {
+    if (!(cause instanceof ApiError)) console.error('路由访问校验失败', errorDiagnostics(cause))
+    return { me: null, error: cause instanceof ApiError ? cause : new ApiError(RESOURCE_LOAD_FAILED_MESSAGE) }
+  }
+}
+
 export const RoleGuard: React.FC<RoleGuardProps> = ({ allowedRoles }) => {
+  const resource = useLoaderData<typeof loadRoleSession>()
+  const { revalidate } = useRevalidator()
   useEffect(
     () =>
       subscribeToAuthSessionChanges(() => {
@@ -38,29 +47,10 @@ export const RoleGuard: React.FC<RoleGuardProps> = ({ allowedRoles }) => {
     []
   )
 
-  // 服务端要求改密的账号先完成改密,再进入任何受保护页面
-  if (isPasswordChangeRequired()) {
-    return <Navigate to="/auth/change-pwd" replace />
-  }
-  return <VerifiedRoleGuard allowedRoles={allowedRoles} />
-}
-
-/**
- * VerifiedRoleGuard 读取 /me 校验会话有效性与角色归属。
- */
-const VerifiedRoleGuard: React.FC<RoleGuardProps> = ({ allowedRoles }) => {
-  const { pathname } = useLocation()
-  // 跨页时读取当前授权，不能让旧 /me 结果长期保留已关闭模块的导航。
-  const resource = useAsyncResource(() => api.identity.getMe(), [pathname])
-
-  if (resource.status === 'loading') {
-    return <AppStatusScreen icon={LoaderCircle} spinning title="正在校验访问权限" />
-  }
-
-  if (resource.status === 'error' || !resource.data) {
+  if (!resource.me) {
     // 会话失效不在此处判定:后端签发登录失效码时,API 客户端的 onUnauthorized
     // 已清令牌并按所在角色区跳登录(app/api.ts),全站单一出口。
-    // 资源钩子已将异常归一为用户向文案,保留学校停用等真实拒绝原因。
+    // 加载器已保留用户向错误，不能把学校停用等拒绝原因覆盖为网络故障。
     // 报障编号独立交给共享状态屏,不重复拼接,失败期间不挂载受保护内容。
     return (
       <AppStatusScreen
@@ -70,7 +60,7 @@ const VerifiedRoleGuard: React.FC<RoleGuardProps> = ({ allowedRoles }) => {
         description={resource.error?.message ?? '请检查网络后重试;若持续失败,请联系本校管理员。'}
         traceId={resource.error?.traceId}
         actions={
-          <Button variant="on-dark" onClick={resource.reload}>
+          <Button variant="on-dark" onClick={() => { void revalidate() }}>
             重新校验
           </Button>
         }
@@ -78,7 +68,7 @@ const VerifiedRoleGuard: React.FC<RoleGuardProps> = ({ allowedRoles }) => {
     )
   }
 
-  const roles = resource.data.account.roles
+  const roles = resource.me.account.roles
   const allowed = roles.some((role) => allowedRoles.includes(role))
   if (!allowed) {
     // 已登录但角色不符:保留当前 URL 展示 403,提供回到本人首页的出口
@@ -86,7 +76,7 @@ const VerifiedRoleGuard: React.FC<RoleGuardProps> = ({ allowedRoles }) => {
   }
 
   return (
-    <SessionContext.Provider value={{ me: resource.data, reload: resource.reload }}>
+    <SessionContext.Provider value={{ me: resource.me, reload: revalidate }}>
       <Outlet />
     </SessionContext.Provider>
   )

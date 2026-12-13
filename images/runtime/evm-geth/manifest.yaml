@@ -19,10 +19,17 @@ source:
   type: platform-built
 upstream:
   source_repository: https://github.com/ethereum/go-ethereum
-  version: v1.17.4
-  source_sha256: 80b4dee3b89ea40bedc808132befd605208089fdb8fde7981fc3c530596d3a9e
-  runtime: alpine:3.23
-  runtime_digest: sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+  version: v1.17.11
+  source_sha256: 01e6eca1495911838b4af64ba99facfa0245206d5c4e61425c5189178ad53610
+  source_security_overrides:
+    github.com/klauspost/compress: v1.20.5
+    github.com/pion/dtls/v3: v3.1.16
+    golang.org/x/crypto: v0.60.0
+    golang.org/x/net: v0.63.0
+    golang.org/x/text: v0.44.0
+    google.golang.org/grpc: v1.85.0
+  runtime: alpine:3.25
+  runtime_digest: sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   reuse_policy: source-build
 data_driven: true
 env_keys:
@@ -38,9 +45,13 @@ secrets_required:
     secret_key: CHAIMIR_EVM_DEPLOYER_PRIVATE_KEY
 capabilities:
   provides:
-    - chain-runtime
-    - evm-json-rpc
-    - geth-private-chain
+    - name: chain-runtime
+      version: "1"
+    - name: evm-json-rpc
+      version: "1"
+      operations: [debug_traceBlockByNumber, debug_traceTransaction, eth_blockNumber, eth_call, eth_chainId, eth_estimateGas, eth_gasPrice, eth_getBalance, eth_getBlockByHash, eth_getBlockByNumber, eth_getCode, eth_getLogs, eth_getStorageAt, eth_getTransactionByHash, eth_getTransactionCount, eth_getTransactionReceipt, eth_sendRawTransaction]
+    - name: geth-private-chain
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

@@ -11,11 +11,62 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const appendJudgeResult = `-- name: AppendJudgeResult :one
+INSERT INTO judge_result (task_id, tenant_id, version, passed, score, max_score, details, replay_trace, judge_sandbox_id, judged_at, is_rejudge)
+VALUES (
+    $1, $2,
+    COALESCE((SELECT max(version) + 1 FROM judge_result WHERE tenant_id = $2 AND task_id = $1), 1),
+    $3, $4, $5, $6, $7, $8, now(), $9
+)
+RETURNING task_id, tenant_id, version, passed, score, max_score, details, replay_trace, judge_sandbox_id, judged_at, is_rejudge
+`
+
+type AppendJudgeResultParams struct {
+	TaskID         int64       `json:"task_id"`
+	TenantID       int64       `json:"tenant_id"`
+	Passed         bool        `json:"passed"`
+	Score          int32       `json:"score"`
+	MaxScore       int32       `json:"max_score"`
+	Details        []byte      `json:"details"`
+	ReplayTrace    []byte      `json:"replay_trace"`
+	JudgeSandboxID pgtype.Int8 `json:"judge_sandbox_id"`
+	IsRejudge      bool        `json:"is_rejudge"`
+}
+
+func (q *Queries) AppendJudgeResult(ctx context.Context, arg AppendJudgeResultParams) (JudgeResult, error) {
+	row := q.db.QueryRow(ctx, appendJudgeResult,
+		arg.TaskID,
+		arg.TenantID,
+		arg.Passed,
+		arg.Score,
+		arg.MaxScore,
+		arg.Details,
+		arg.ReplayTrace,
+		arg.JudgeSandboxID,
+		arg.IsRejudge,
+	)
+	var i JudgeResult
+	err := row.Scan(
+		&i.TaskID,
+		&i.TenantID,
+		&i.Version,
+		&i.Passed,
+		&i.Score,
+		&i.MaxScore,
+		&i.Details,
+		&i.ReplayTrace,
+		&i.JudgeSandboxID,
+		&i.JudgedAt,
+		&i.IsRejudge,
+	)
+	return i, err
+}
+
 const cancelQueuedJudgeTask = `-- name: CancelQueuedJudgeTask :one
 UPDATE judge_task
 SET status = 5, updated_at = now()
 WHERE tenant_id = $1 AND id = $2 AND status = 1
-RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 `
 
 type CancelQueuedJudgeTaskParams struct {
@@ -23,9 +74,36 @@ type CancelQueuedJudgeTaskParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) CancelQueuedJudgeTask(ctx context.Context, arg CancelQueuedJudgeTaskParams) (JudgeTask, error) {
+type CancelQueuedJudgeTaskRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) CancelQueuedJudgeTask(ctx context.Context, arg CancelQueuedJudgeTaskParams) (CancelQueuedJudgeTaskRow, error) {
 	row := q.db.QueryRow(ctx, cancelQueuedJudgeTask, arg.TenantID, arg.ID)
-	var i JudgeTask
+	var i CancelQueuedJudgeTaskRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -40,8 +118,8 @@ func (q *Queries) CancelQueuedJudgeTask(ctx context.Context, arg CancelQueuedJud
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.InputSnapshot,
-		&i.SandboxMode,
-		&i.TargetSandboxRef,
+		&i.CompositionDigest,
+		&i.TargetSandboxID,
 		&i.Priority,
 		&i.Status,
 		&i.RetryCount,
@@ -59,7 +137,6 @@ const claimPendingJudgeOutbox = `-- name: ClaimPendingJudgeOutbox :many
 UPDATE judge_event_outbox
 SET status = 2,
     retry_count = retry_count + 1,
-    updated_at = now(),
     lease_token = $1,
     lease_until = $2::timestamptz
 WHERE id IN (
@@ -67,11 +144,11 @@ WHERE id IN (
     WHERE (((status IN (1, 4) AND next_attempt_at <= now())
         OR (status = 2 AND lease_until <= $3::timestamptz))
       AND retry_count < $4::int)
-    ORDER BY next_attempt_at ASC, created_at ASC, id ASC
+    ORDER BY next_attempt_at ASC, id ASC
     LIMIT $5::int
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, tenant_id, task_id, subject, payload, status, retry_count, next_attempt_at, last_error, created_at, updated_at, lease_token, lease_until
+RETURNING id, tenant_id, task_id, subject, payload, status, retry_count, next_attempt_at, last_error, lease_token, lease_until
 `
 
 type ClaimPendingJudgeOutboxParams struct {
@@ -107,8 +184,6 @@ func (q *Queries) ClaimPendingJudgeOutbox(ctx context.Context, arg ClaimPendingJ
 			&i.RetryCount,
 			&i.NextAttemptAt,
 			&i.LastError,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 			&i.LeaseToken,
 			&i.LeaseUntil,
 		); err != nil {
@@ -133,7 +208,7 @@ UPDATE judge_task AS t
 SET status = 3, last_error = NULL, updated_at = now(), lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.sandbox_mode, t.target_sandbox_ref, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+RETURNING t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.composition_digest, t.target_sandbox_id, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
 `
 
 type CompleteJudgeTaskParams struct {
@@ -142,9 +217,36 @@ type CompleteJudgeTaskParams struct {
 	LeaseToken string `json:"lease_token"`
 }
 
-func (q *Queries) CompleteJudgeTask(ctx context.Context, arg CompleteJudgeTaskParams) (JudgeTask, error) {
+type CompleteJudgeTaskRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) CompleteJudgeTask(ctx context.Context, arg CompleteJudgeTaskParams) (CompleteJudgeTaskRow, error) {
 	row := q.db.QueryRow(ctx, completeJudgeTask, arg.TenantID, arg.ID, arg.LeaseToken)
-	var i JudgeTask
+	var i CompleteJudgeTaskRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -159,8 +261,8 @@ func (q *Queries) CompleteJudgeTask(ctx context.Context, arg CompleteJudgeTaskPa
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.InputSnapshot,
-		&i.SandboxMode,
-		&i.TargetSandboxRef,
+		&i.CompositionDigest,
+		&i.TargetSandboxID,
 		&i.Priority,
 		&i.Status,
 		&i.RetryCount,
@@ -178,7 +280,7 @@ const completeManualJudgeTask = `-- name: CompleteManualJudgeTask :one
 UPDATE judge_task
 SET status = 3, last_error = NULL, updated_at = now()
 WHERE tenant_id = $1 AND id = $2 AND status = 2 AND lease_token = '' AND lease_until IS NULL
-RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 `
 
 type CompleteManualJudgeTaskParams struct {
@@ -186,9 +288,36 @@ type CompleteManualJudgeTaskParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) CompleteManualJudgeTask(ctx context.Context, arg CompleteManualJudgeTaskParams) (JudgeTask, error) {
+type CompleteManualJudgeTaskRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) CompleteManualJudgeTask(ctx context.Context, arg CompleteManualJudgeTaskParams) (CompleteManualJudgeTaskRow, error) {
 	row := q.db.QueryRow(ctx, completeManualJudgeTask, arg.TenantID, arg.ID)
-	var i JudgeTask
+	var i CompleteManualJudgeTaskRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -203,8 +332,8 @@ func (q *Queries) CompleteManualJudgeTask(ctx context.Context, arg CompleteManua
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.InputSnapshot,
-		&i.SandboxMode,
-		&i.TargetSandboxRef,
+		&i.CompositionDigest,
+		&i.TargetSandboxID,
 		&i.Priority,
 		&i.Status,
 		&i.RetryCount,
@@ -311,16 +440,16 @@ func (q *Queries) CountJudgeTasksByState(ctx context.Context, arg CountJudgeTask
 }
 
 const createJudgeOutbox = `-- name: CreateJudgeOutbox :one
-INSERT INTO judge_event_outbox (id, tenant_id, task_id, subject, payload, status, retry_count, last_error, created_at, updated_at, lease_token, lease_until)
-VALUES ($1, $2, $3, $4, $5, 1, 0, NULL, now(), now(), '', NULL)
-RETURNING id, tenant_id, task_id, subject, payload, status, retry_count, next_attempt_at, last_error, created_at, updated_at, lease_token, lease_until
+INSERT INTO judge_event_outbox (id, tenant_id, task_id, subject, payload, status, retry_count, last_error, lease_token, lease_until)
+VALUES ($1, $2, $3, $4, $5, 1, 0, NULL, '', NULL)
+RETURNING id, tenant_id, task_id, subject, payload, status, retry_count, next_attempt_at, last_error, lease_token, lease_until
 `
 
 type CreateJudgeOutboxParams struct {
 	ID       int64  `json:"id"`
 	TenantID int64  `json:"tenant_id"`
 	TaskID   int64  `json:"task_id"`
-	Subject  string `json:"subject"`
+	Subject  int16  `json:"subject"`
 	Payload  []byte `json:"payload"`
 }
 
@@ -343,8 +472,6 @@ func (q *Queries) CreateJudgeOutbox(ctx context.Context, arg CreateJudgeOutboxPa
 		&i.RetryCount,
 		&i.NextAttemptAt,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -356,17 +483,17 @@ WITH inserted AS (
     INSERT INTO judge_task (
         id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope,
         submitter_id, submitter_tenant_id, problem_ref, code_storage_key, code_hash,
-        input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error,
+        input_snapshot, composition_digest, sim_vector, target_sandbox_id, priority, status, retry_count, max_retries, last_error,
         created_at, updated_at
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $18, $9, $10, $11, $12, $13, $14, $15, $16, 0, $17, NULL, now(), now())
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $17, $9, $10, $11, $12, $19, $18, $13, $14, $15, 0, $16, NULL, now(), now())
     ON CONFLICT (tenant_id, source_ref, problem_ref) DO NOTHING
-    RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+    RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 )
-SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM inserted
 UNION ALL
-SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM judge_task
 WHERE tenant_id = $2 AND source_ref = $4 AND problem_ref = $9 AND NOT EXISTS (SELECT 1 FROM inserted)
 LIMIT 1
@@ -379,18 +506,19 @@ type CreateJudgeTaskParams struct {
 	SourceRef         string      `json:"source_ref"`
 	SourceOwnerID     int64       `json:"source_owner_id"`
 	SourceCourseID    int64       `json:"source_course_id"`
-	SourceScope       string      `json:"source_scope"`
+	SourceScope       int16       `json:"source_scope"`
 	SubmitterID       int64       `json:"submitter_id"`
 	ProblemRef        string      `json:"problem_ref"`
 	CodeStorageKey    string      `json:"code_storage_key"`
-	CodeHash          string      `json:"code_hash"`
+	CodeHash          []byte      `json:"code_hash"`
 	InputSnapshot     []byte      `json:"input_snapshot"`
-	SandboxMode       int16       `json:"sandbox_mode"`
-	TargetSandboxRef  pgtype.Text `json:"target_sandbox_ref"`
+	TargetSandboxID   pgtype.Int8 `json:"target_sandbox_id"`
 	Priority          int16       `json:"priority"`
 	Status            int16       `json:"status"`
 	MaxRetries        int32       `json:"max_retries"`
 	SubmitterTenantID int64       `json:"submitter_tenant_id"`
+	SimVector         []byte      `json:"sim_vector"`
+	CompositionDigest pgtype.Text `json:"composition_digest"`
 }
 
 type CreateJudgeTaskRow struct {
@@ -400,15 +528,15 @@ type CreateJudgeTaskRow struct {
 	SourceRef         string             `json:"source_ref"`
 	SourceOwnerID     int64              `json:"source_owner_id"`
 	SourceCourseID    int64              `json:"source_course_id"`
-	SourceScope       string             `json:"source_scope"`
+	SourceScope       int16              `json:"source_scope"`
 	SubmitterTenantID int64              `json:"submitter_tenant_id"`
 	SubmitterID       int64              `json:"submitter_id"`
 	ProblemRef        string             `json:"problem_ref"`
 	CodeStorageKey    string             `json:"code_storage_key"`
-	CodeHash          string             `json:"code_hash"`
+	CodeHash          []byte             `json:"code_hash"`
 	InputSnapshot     []byte             `json:"input_snapshot"`
-	SandboxMode       int16              `json:"sandbox_mode"`
-	TargetSandboxRef  pgtype.Text        `json:"target_sandbox_ref"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
 	Priority          int16              `json:"priority"`
 	Status            int16              `json:"status"`
 	RetryCount        int32              `json:"retry_count"`
@@ -434,12 +562,13 @@ func (q *Queries) CreateJudgeTask(ctx context.Context, arg CreateJudgeTaskParams
 		arg.CodeStorageKey,
 		arg.CodeHash,
 		arg.InputSnapshot,
-		arg.SandboxMode,
-		arg.TargetSandboxRef,
+		arg.TargetSandboxID,
 		arg.Priority,
 		arg.Status,
 		arg.MaxRetries,
 		arg.SubmitterTenantID,
+		arg.SimVector,
+		arg.CompositionDigest,
 	)
 	var i CreateJudgeTaskRow
 	err := row.Scan(
@@ -456,8 +585,8 @@ func (q *Queries) CreateJudgeTask(ctx context.Context, arg CreateJudgeTaskParams
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.InputSnapshot,
-		&i.SandboxMode,
-		&i.TargetSandboxRef,
+		&i.CompositionDigest,
+		&i.TargetSandboxID,
 		&i.Priority,
 		&i.Status,
 		&i.RetryCount,
@@ -467,49 +596,6 @@ func (q *Queries) CreateJudgeTask(ctx context.Context, arg CreateJudgeTaskParams
 		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
-	)
-	return i, err
-}
-
-const createSubmissionFingerprint = `-- name: CreateSubmissionFingerprint :one
-INSERT INTO submission_fingerprint (id, tenant_id, source_ref, problem_ref, submitter_id, submitter_tenant_id, code_hash, sim_vector, created_at)
-VALUES ($1, $2, $3, $4, $5, $8, $6, $7, now())
-RETURNING id, tenant_id, source_ref, problem_ref, submitter_tenant_id, submitter_id, code_hash, sim_vector, created_at
-`
-
-type CreateSubmissionFingerprintParams struct {
-	ID                int64  `json:"id"`
-	TenantID          int64  `json:"tenant_id"`
-	SourceRef         string `json:"source_ref"`
-	ProblemRef        string `json:"problem_ref"`
-	SubmitterID       int64  `json:"submitter_id"`
-	CodeHash          string `json:"code_hash"`
-	SimVector         []byte `json:"sim_vector"`
-	SubmitterTenantID int64  `json:"submitter_tenant_id"`
-}
-
-func (q *Queries) CreateSubmissionFingerprint(ctx context.Context, arg CreateSubmissionFingerprintParams) (SubmissionFingerprint, error) {
-	row := q.db.QueryRow(ctx, createSubmissionFingerprint,
-		arg.ID,
-		arg.TenantID,
-		arg.SourceRef,
-		arg.ProblemRef,
-		arg.SubmitterID,
-		arg.CodeHash,
-		arg.SimVector,
-		arg.SubmitterTenantID,
-	)
-	var i SubmissionFingerprint
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.SourceRef,
-		&i.ProblemRef,
-		&i.SubmitterTenantID,
-		&i.SubmitterID,
-		&i.CodeHash,
-		&i.SimVector,
-		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -532,7 +618,7 @@ WHERE t.id IN (
     LIMIT $1
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 `
 
 type DequeueJudgeTasksParams struct {
@@ -542,7 +628,34 @@ type DequeueJudgeTasksParams struct {
 	StaleBefore pgtype.Timestamptz `json:"stale_before"`
 }
 
-func (q *Queries) DequeueJudgeTasks(ctx context.Context, arg DequeueJudgeTasksParams) ([]JudgeTask, error) {
+type DequeueJudgeTasksRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) DequeueJudgeTasks(ctx context.Context, arg DequeueJudgeTasksParams) ([]DequeueJudgeTasksRow, error) {
 	rows, err := q.db.Query(ctx, dequeueJudgeTasks,
 		arg.Limit,
 		arg.LeaseToken,
@@ -553,9 +666,9 @@ func (q *Queries) DequeueJudgeTasks(ctx context.Context, arg DequeueJudgeTasksPa
 		return nil, err
 	}
 	defer rows.Close()
-	items := []JudgeTask{}
+	items := []DequeueJudgeTasksRow{}
 	for rows.Next() {
-		var i JudgeTask
+		var i DequeueJudgeTasksRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -570,8 +683,8 @@ func (q *Queries) DequeueJudgeTasks(ctx context.Context, arg DequeueJudgeTasksPa
 			&i.CodeStorageKey,
 			&i.CodeHash,
 			&i.InputSnapshot,
-			&i.SandboxMode,
-			&i.TargetSandboxRef,
+			&i.CompositionDigest,
+			&i.TargetSandboxID,
 			&i.Priority,
 			&i.Status,
 			&i.RetryCount,
@@ -596,7 +709,6 @@ const exhaustExpiredJudgeEventOutbox = `-- name: ExhaustExpiredJudgeEventOutbox 
 UPDATE judge_event_outbox
 SET status = 4,
     last_error = 'event lease expired after retry limit',
-    updated_at = now(),
     lease_token = '',
     lease_until = NULL
 WHERE status = 2
@@ -634,7 +746,7 @@ WHERE t.id IN (
     LIMIT $2::int
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 `
 
 type FailExpiredJudgeTasksParams struct {
@@ -642,15 +754,42 @@ type FailExpiredJudgeTasksParams struct {
 	PageLimit   int32              `json:"page_limit"`
 }
 
-func (q *Queries) FailExpiredJudgeTasks(ctx context.Context, arg FailExpiredJudgeTasksParams) ([]JudgeTask, error) {
+type FailExpiredJudgeTasksRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) FailExpiredJudgeTasks(ctx context.Context, arg FailExpiredJudgeTasksParams) ([]FailExpiredJudgeTasksRow, error) {
 	rows, err := q.db.Query(ctx, failExpiredJudgeTasks, arg.StaleBefore, arg.PageLimit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []JudgeTask{}
+	items := []FailExpiredJudgeTasksRow{}
 	for rows.Next() {
-		var i JudgeTask
+		var i FailExpiredJudgeTasksRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -665,8 +804,8 @@ func (q *Queries) FailExpiredJudgeTasks(ctx context.Context, arg FailExpiredJudg
 			&i.CodeStorageKey,
 			&i.CodeHash,
 			&i.InputSnapshot,
-			&i.SandboxMode,
-			&i.TargetSandboxRef,
+			&i.CompositionDigest,
+			&i.TargetSandboxID,
 			&i.Priority,
 			&i.Status,
 			&i.RetryCount,
@@ -698,7 +837,7 @@ UPDATE judge_task AS t
 SET status = 4, last_error = $3, updated_at = now(), lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.sandbox_mode, t.target_sandbox_ref, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+RETURNING t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.composition_digest, t.target_sandbox_id, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
 `
 
 type FailJudgeTaskParams struct {
@@ -708,14 +847,41 @@ type FailJudgeTaskParams struct {
 	LeaseToken string      `json:"lease_token"`
 }
 
-func (q *Queries) FailJudgeTask(ctx context.Context, arg FailJudgeTaskParams) (JudgeTask, error) {
+type FailJudgeTaskRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) FailJudgeTask(ctx context.Context, arg FailJudgeTaskParams) (FailJudgeTaskRow, error) {
 	row := q.db.QueryRow(ctx, failJudgeTask,
 		arg.TenantID,
 		arg.ID,
 		arg.LastError,
 		arg.LeaseToken,
 	)
-	var i JudgeTask
+	var i FailJudgeTaskRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -730,8 +896,8 @@ func (q *Queries) FailJudgeTask(ctx context.Context, arg FailJudgeTaskParams) (J
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.InputSnapshot,
-		&i.SandboxMode,
-		&i.TargetSandboxRef,
+		&i.CompositionDigest,
+		&i.TargetSandboxID,
 		&i.Priority,
 		&i.Status,
 		&i.RetryCount,
@@ -747,26 +913,38 @@ func (q *Queries) FailJudgeTask(ctx context.Context, arg FailJudgeTaskParams) (J
 
 const findExactFingerprints = `-- name: FindExactFingerprints :many
 SELECT id, tenant_id, source_ref, problem_ref, submitter_tenant_id, submitter_id, code_hash, sim_vector, created_at
-FROM submission_fingerprint
-WHERE tenant_id = $1 AND problem_ref = $2 AND code_hash = $3
+FROM judge_task
+WHERE sim_vector IS NOT NULL AND tenant_id = $1 AND problem_ref = $2 AND code_hash = $3
 ORDER BY created_at DESC, id DESC
 `
 
 type FindExactFingerprintsParams struct {
 	TenantID   int64  `json:"tenant_id"`
 	ProblemRef string `json:"problem_ref"`
-	CodeHash   string `json:"code_hash"`
+	CodeHash   []byte `json:"code_hash"`
 }
 
-func (q *Queries) FindExactFingerprints(ctx context.Context, arg FindExactFingerprintsParams) ([]SubmissionFingerprint, error) {
+type FindExactFingerprintsRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	SourceRef         string             `json:"source_ref"`
+	ProblemRef        string             `json:"problem_ref"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	CodeHash          []byte             `json:"code_hash"`
+	SimVector         []byte             `json:"sim_vector"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) FindExactFingerprints(ctx context.Context, arg FindExactFingerprintsParams) ([]FindExactFingerprintsRow, error) {
 	rows, err := q.db.Query(ctx, findExactFingerprints, arg.TenantID, arg.ProblemRef, arg.CodeHash)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []SubmissionFingerprint{}
+	items := []FindExactFingerprintsRow{}
 	for rows.Next() {
-		var i SubmissionFingerprint
+		var i FindExactFingerprintsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -789,7 +967,7 @@ func (q *Queries) FindExactFingerprints(ctx context.Context, arg FindExactFinger
 }
 
 const getJudgeTask = `-- name: GetJudgeTask :one
-SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM judge_task
 WHERE tenant_id = $1 AND id = $2
 `
@@ -799,9 +977,36 @@ type GetJudgeTaskParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) GetJudgeTask(ctx context.Context, arg GetJudgeTaskParams) (JudgeTask, error) {
+type GetJudgeTaskRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) GetJudgeTask(ctx context.Context, arg GetJudgeTaskParams) (GetJudgeTaskRow, error) {
 	row := q.db.QueryRow(ctx, getJudgeTask, arg.TenantID, arg.ID)
-	var i JudgeTask
+	var i GetJudgeTaskRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -816,8 +1021,8 @@ func (q *Queries) GetJudgeTask(ctx context.Context, arg GetJudgeTaskParams) (Jud
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.InputSnapshot,
-		&i.SandboxMode,
-		&i.TargetSandboxRef,
+		&i.CompositionDigest,
+		&i.TargetSandboxID,
 		&i.Priority,
 		&i.Status,
 		&i.RetryCount,
@@ -832,7 +1037,7 @@ func (q *Queries) GetJudgeTask(ctx context.Context, arg GetJudgeTaskParams) (Jud
 }
 
 const getJudgeTaskBySourceRef = `-- name: GetJudgeTaskBySourceRef :one
-SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM judge_task
 WHERE tenant_id = $1 AND source_ref = $2 AND problem_ref = $3
 `
@@ -843,9 +1048,36 @@ type GetJudgeTaskBySourceRefParams struct {
 	ProblemRef string `json:"problem_ref"`
 }
 
-func (q *Queries) GetJudgeTaskBySourceRef(ctx context.Context, arg GetJudgeTaskBySourceRefParams) (JudgeTask, error) {
+type GetJudgeTaskBySourceRefRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) GetJudgeTaskBySourceRef(ctx context.Context, arg GetJudgeTaskBySourceRefParams) (GetJudgeTaskBySourceRefRow, error) {
 	row := q.db.QueryRow(ctx, getJudgeTaskBySourceRef, arg.TenantID, arg.SourceRef, arg.ProblemRef)
-	var i JudgeTask
+	var i GetJudgeTaskBySourceRefRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -860,8 +1092,8 @@ func (q *Queries) GetJudgeTaskBySourceRef(ctx context.Context, arg GetJudgeTaskB
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.InputSnapshot,
-		&i.SandboxMode,
-		&i.TargetSandboxRef,
+		&i.CompositionDigest,
+		&i.TargetSandboxID,
 		&i.Priority,
 		&i.Status,
 		&i.RetryCount,
@@ -877,20 +1109,19 @@ func (q *Queries) GetJudgeTaskBySourceRef(ctx context.Context, arg GetJudgeTaskB
 
 const getJudgeTaskWithResult = `-- name: GetJudgeTaskWithResult :one
 SELECT
-    t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.sandbox_mode, t.target_sandbox_ref, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until,
-    COALESCE(r.id, 0)::bigint AS result_id,
+    t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.composition_digest, t.target_sandbox_id, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until,
     COALESCE(r.version, 0)::int AS result_version,
     COALESCE(r.passed, false)::boolean AS passed,
     COALESCE(r.score, 0)::int AS score,
     COALESCE(r.max_score, 0)::int AS max_score,
     COALESCE(r.details, '[]'::jsonb) AS details,
     COALESCE(r.replay_trace, '{"actions": []}'::jsonb) AS replay_trace,
-    COALESCE(r.judge_sandbox_ref, '')::varchar AS judge_sandbox_ref,
+    COALESCE(r.judge_sandbox_id, 0)::bigint AS judge_sandbox_id,
     r.judged_at,
     COALESCE(r.is_rejudge, false)::boolean AS is_rejudge
 FROM judge_task t
 LEFT JOIN LATERAL (
-    SELECT id, version, passed, score, max_score, details, replay_trace, judge_sandbox_ref, judged_at, is_rejudge
+    SELECT version, passed, score, max_score, details, replay_trace, judge_sandbox_id, judged_at, is_rejudge
     FROM judge_result
     WHERE tenant_id = t.tenant_id AND task_id = t.id
     ORDER BY version DESC
@@ -905,55 +1136,76 @@ type GetJudgeTaskWithResultParams struct {
 }
 
 type GetJudgeTaskWithResultRow struct {
-	JudgeTask       JudgeTask          `json:"judge_task"`
-	ResultID        int64              `json:"result_id"`
-	ResultVersion   int32              `json:"result_version"`
-	Passed          bool               `json:"passed"`
-	Score           int32              `json:"score"`
-	MaxScore        int32              `json:"max_score"`
-	Details         []byte             `json:"details"`
-	ReplayTrace     []byte             `json:"replay_trace"`
-	JudgeSandboxRef string             `json:"judge_sandbox_ref"`
-	JudgedAt        pgtype.Timestamptz `json:"judged_at"`
-	IsRejudge       bool               `json:"is_rejudge"`
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+	ResultVersion     int32              `json:"result_version"`
+	Passed            bool               `json:"passed"`
+	Score             int32              `json:"score"`
+	MaxScore          int32              `json:"max_score"`
+	Details           []byte             `json:"details"`
+	ReplayTrace       []byte             `json:"replay_trace"`
+	JudgeSandboxID    int64              `json:"judge_sandbox_id"`
+	JudgedAt          pgtype.Timestamptz `json:"judged_at"`
+	IsRejudge         bool               `json:"is_rejudge"`
 }
 
 func (q *Queries) GetJudgeTaskWithResult(ctx context.Context, arg GetJudgeTaskWithResultParams) (GetJudgeTaskWithResultRow, error) {
 	row := q.db.QueryRow(ctx, getJudgeTaskWithResult, arg.TenantID, arg.ID)
 	var i GetJudgeTaskWithResultRow
 	err := row.Scan(
-		&i.JudgeTask.ID,
-		&i.JudgeTask.TenantID,
-		&i.JudgeTask.JudgerID,
-		&i.JudgeTask.SourceRef,
-		&i.JudgeTask.SourceOwnerID,
-		&i.JudgeTask.SourceCourseID,
-		&i.JudgeTask.SourceScope,
-		&i.JudgeTask.SubmitterTenantID,
-		&i.JudgeTask.SubmitterID,
-		&i.JudgeTask.ProblemRef,
-		&i.JudgeTask.CodeStorageKey,
-		&i.JudgeTask.CodeHash,
-		&i.JudgeTask.InputSnapshot,
-		&i.JudgeTask.SandboxMode,
-		&i.JudgeTask.TargetSandboxRef,
-		&i.JudgeTask.Priority,
-		&i.JudgeTask.Status,
-		&i.JudgeTask.RetryCount,
-		&i.JudgeTask.MaxRetries,
-		&i.JudgeTask.LastError,
-		&i.JudgeTask.CreatedAt,
-		&i.JudgeTask.UpdatedAt,
-		&i.JudgeTask.LeaseToken,
-		&i.JudgeTask.LeaseUntil,
-		&i.ResultID,
+		&i.ID,
+		&i.TenantID,
+		&i.JudgerID,
+		&i.SourceRef,
+		&i.SourceOwnerID,
+		&i.SourceCourseID,
+		&i.SourceScope,
+		&i.SubmitterTenantID,
+		&i.SubmitterID,
+		&i.ProblemRef,
+		&i.CodeStorageKey,
+		&i.CodeHash,
+		&i.InputSnapshot,
+		&i.CompositionDigest,
+		&i.TargetSandboxID,
+		&i.Priority,
+		&i.Status,
+		&i.RetryCount,
+		&i.MaxRetries,
+		&i.LastError,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.LeaseToken,
+		&i.LeaseUntil,
 		&i.ResultVersion,
 		&i.Passed,
 		&i.Score,
 		&i.MaxScore,
 		&i.Details,
 		&i.ReplayTrace,
-		&i.JudgeSandboxRef,
+		&i.JudgeSandboxID,
 		&i.JudgedAt,
 		&i.IsRejudge,
 	)
@@ -961,7 +1213,7 @@ func (q *Queries) GetJudgeTaskWithResult(ctx context.Context, arg GetJudgeTaskWi
 }
 
 const getJudgerByCode = `-- name: GetJudgerByCode :one
-SELECT id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at
+SELECT id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at
 FROM judger
 WHERE code = $1
 `
@@ -974,20 +1226,19 @@ func (q *Queries) GetJudgerByCode(ctx context.Context, code string) (Judger, err
 		&i.Code,
 		&i.Name,
 		&i.Type,
-		&i.ExecutorRef,
 		&i.RuntimeRequired,
-		&i.DefaultTimeoutSec,
+		&i.TimeoutSec,
 		&i.ResourceSpec,
+		&i.CompositionDigest,
 		&i.SelftestStatus,
 		&i.Status,
-		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getJudgerByID = `-- name: GetJudgerByID :one
-SELECT id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at
+SELECT id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at
 FROM judger
 WHERE id = $1
 `
@@ -1000,13 +1251,12 @@ func (q *Queries) GetJudgerByID(ctx context.Context, id int64) (Judger, error) {
 		&i.Code,
 		&i.Name,
 		&i.Type,
-		&i.ExecutorRef,
 		&i.RuntimeRequired,
-		&i.DefaultTimeoutSec,
+		&i.TimeoutSec,
 		&i.ResourceSpec,
+		&i.CompositionDigest,
 		&i.SelftestStatus,
 		&i.Status,
-		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
 	return i, err
@@ -1014,8 +1264,8 @@ func (q *Queries) GetJudgerByID(ctx context.Context, id int64) (Judger, error) {
 
 const listFingerprintsForProblem = `-- name: ListFingerprintsForProblem :many
 SELECT id, tenant_id, source_ref, problem_ref, submitter_tenant_id, submitter_id, code_hash, sim_vector, created_at
-FROM submission_fingerprint
-WHERE tenant_id = $1 AND problem_ref = $2 AND ($3::text = '' OR source_ref <> $3)
+FROM judge_task
+WHERE sim_vector IS NOT NULL AND tenant_id = $1 AND problem_ref = $2 AND ($3::text = '' OR source_ref <> $3)
   AND source_ref = ANY($4::text[])
 ORDER BY created_at DESC, id DESC
 `
@@ -1027,7 +1277,19 @@ type ListFingerprintsForProblemParams struct {
 	SourceRefs []string `json:"source_refs"`
 }
 
-func (q *Queries) ListFingerprintsForProblem(ctx context.Context, arg ListFingerprintsForProblemParams) ([]SubmissionFingerprint, error) {
+type ListFingerprintsForProblemRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	SourceRef         string             `json:"source_ref"`
+	ProblemRef        string             `json:"problem_ref"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	CodeHash          []byte             `json:"code_hash"`
+	SimVector         []byte             `json:"sim_vector"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) ListFingerprintsForProblem(ctx context.Context, arg ListFingerprintsForProblemParams) ([]ListFingerprintsForProblemRow, error) {
 	rows, err := q.db.Query(ctx, listFingerprintsForProblem,
 		arg.TenantID,
 		arg.ProblemRef,
@@ -1038,9 +1300,9 @@ func (q *Queries) ListFingerprintsForProblem(ctx context.Context, arg ListFinger
 		return nil, err
 	}
 	defer rows.Close()
-	items := []SubmissionFingerprint{}
+	items := []ListFingerprintsForProblemRow{}
 	for rows.Next() {
-		var i SubmissionFingerprint
+		var i ListFingerprintsForProblemRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -1064,20 +1326,19 @@ func (q *Queries) ListFingerprintsForProblem(ctx context.Context, arg ListFinger
 
 const listJudgeTasks = `-- name: ListJudgeTasks :many
 SELECT
-    t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.sandbox_mode, t.target_sandbox_ref, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until,
-    COALESCE(r.id, 0)::bigint AS result_id,
+    t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.composition_digest, t.target_sandbox_id, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until,
     COALESCE(r.version, 0)::int AS result_version,
     COALESCE(r.passed, false)::boolean AS passed,
     COALESCE(r.score, 0)::int AS score,
     COALESCE(r.max_score, 0)::int AS max_score,
     COALESCE(r.details, '[]'::jsonb) AS details,
     COALESCE(r.replay_trace, '{"actions": []}'::jsonb) AS replay_trace,
-    COALESCE(r.judge_sandbox_ref, '')::varchar AS judge_sandbox_ref,
+    COALESCE(r.judge_sandbox_id, 0)::bigint AS judge_sandbox_id,
     r.judged_at,
     COALESCE(r.is_rejudge, false)::boolean AS is_rejudge
 FROM judge_task t
 LEFT JOIN LATERAL (
-    SELECT id, version, passed, score, max_score, details, replay_trace, judge_sandbox_ref, judged_at, is_rejudge
+    SELECT version, passed, score, max_score, details, replay_trace, judge_sandbox_id, judged_at, is_rejudge
     FROM judge_result
     WHERE tenant_id = t.tenant_id AND task_id = t.id
     ORDER BY version DESC
@@ -1109,17 +1370,39 @@ type ListJudgeTasksParams struct {
 }
 
 type ListJudgeTasksRow struct {
-	JudgeTask       JudgeTask          `json:"judge_task"`
-	ResultID        int64              `json:"result_id"`
-	ResultVersion   int32              `json:"result_version"`
-	Passed          bool               `json:"passed"`
-	Score           int32              `json:"score"`
-	MaxScore        int32              `json:"max_score"`
-	Details         []byte             `json:"details"`
-	ReplayTrace     []byte             `json:"replay_trace"`
-	JudgeSandboxRef string             `json:"judge_sandbox_ref"`
-	JudgedAt        pgtype.Timestamptz `json:"judged_at"`
-	IsRejudge       bool               `json:"is_rejudge"`
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+	ResultVersion     int32              `json:"result_version"`
+	Passed            bool               `json:"passed"`
+	Score             int32              `json:"score"`
+	MaxScore          int32              `json:"max_score"`
+	Details           []byte             `json:"details"`
+	ReplayTrace       []byte             `json:"replay_trace"`
+	JudgeSandboxID    int64              `json:"judge_sandbox_id"`
+	JudgedAt          pgtype.Timestamptz `json:"judged_at"`
+	IsRejudge         bool               `json:"is_rejudge"`
 }
 
 func (q *Queries) ListJudgeTasks(ctx context.Context, arg ListJudgeTasksParams) ([]ListJudgeTasksRow, error) {
@@ -1141,38 +1424,37 @@ func (q *Queries) ListJudgeTasks(ctx context.Context, arg ListJudgeTasksParams) 
 	for rows.Next() {
 		var i ListJudgeTasksRow
 		if err := rows.Scan(
-			&i.JudgeTask.ID,
-			&i.JudgeTask.TenantID,
-			&i.JudgeTask.JudgerID,
-			&i.JudgeTask.SourceRef,
-			&i.JudgeTask.SourceOwnerID,
-			&i.JudgeTask.SourceCourseID,
-			&i.JudgeTask.SourceScope,
-			&i.JudgeTask.SubmitterTenantID,
-			&i.JudgeTask.SubmitterID,
-			&i.JudgeTask.ProblemRef,
-			&i.JudgeTask.CodeStorageKey,
-			&i.JudgeTask.CodeHash,
-			&i.JudgeTask.InputSnapshot,
-			&i.JudgeTask.SandboxMode,
-			&i.JudgeTask.TargetSandboxRef,
-			&i.JudgeTask.Priority,
-			&i.JudgeTask.Status,
-			&i.JudgeTask.RetryCount,
-			&i.JudgeTask.MaxRetries,
-			&i.JudgeTask.LastError,
-			&i.JudgeTask.CreatedAt,
-			&i.JudgeTask.UpdatedAt,
-			&i.JudgeTask.LeaseToken,
-			&i.JudgeTask.LeaseUntil,
-			&i.ResultID,
+			&i.ID,
+			&i.TenantID,
+			&i.JudgerID,
+			&i.SourceRef,
+			&i.SourceOwnerID,
+			&i.SourceCourseID,
+			&i.SourceScope,
+			&i.SubmitterTenantID,
+			&i.SubmitterID,
+			&i.ProblemRef,
+			&i.CodeStorageKey,
+			&i.CodeHash,
+			&i.InputSnapshot,
+			&i.CompositionDigest,
+			&i.TargetSandboxID,
+			&i.Priority,
+			&i.Status,
+			&i.RetryCount,
+			&i.MaxRetries,
+			&i.LastError,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.LeaseToken,
+			&i.LeaseUntil,
 			&i.ResultVersion,
 			&i.Passed,
 			&i.Score,
 			&i.MaxScore,
 			&i.Details,
 			&i.ReplayTrace,
-			&i.JudgeSandboxRef,
+			&i.JudgeSandboxID,
 			&i.JudgedAt,
 			&i.IsRejudge,
 		); err != nil {
@@ -1187,7 +1469,7 @@ func (q *Queries) ListJudgeTasks(ctx context.Context, arg ListJudgeTasksParams) 
 }
 
 const listJudgeTasksBySourceRef = `-- name: ListJudgeTasksBySourceRef :many
-SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM judge_task
 WHERE tenant_id = $1 AND source_ref = $2
 ORDER BY created_at DESC, id DESC
@@ -1198,15 +1480,42 @@ type ListJudgeTasksBySourceRefParams struct {
 	SourceRef string `json:"source_ref"`
 }
 
-func (q *Queries) ListJudgeTasksBySourceRef(ctx context.Context, arg ListJudgeTasksBySourceRefParams) ([]JudgeTask, error) {
+type ListJudgeTasksBySourceRefRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) ListJudgeTasksBySourceRef(ctx context.Context, arg ListJudgeTasksBySourceRefParams) ([]ListJudgeTasksBySourceRefRow, error) {
 	rows, err := q.db.Query(ctx, listJudgeTasksBySourceRef, arg.TenantID, arg.SourceRef)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []JudgeTask{}
+	items := []ListJudgeTasksBySourceRefRow{}
 	for rows.Next() {
-		var i JudgeTask
+		var i ListJudgeTasksBySourceRefRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -1221,8 +1530,8 @@ func (q *Queries) ListJudgeTasksBySourceRef(ctx context.Context, arg ListJudgeTa
 			&i.CodeStorageKey,
 			&i.CodeHash,
 			&i.InputSnapshot,
-			&i.SandboxMode,
-			&i.TargetSandboxRef,
+			&i.CompositionDigest,
+			&i.TargetSandboxID,
 			&i.Priority,
 			&i.Status,
 			&i.RetryCount,
@@ -1244,9 +1553,9 @@ func (q *Queries) ListJudgeTasksBySourceRef(ctx context.Context, arg ListJudgeTa
 }
 
 const listJudgers = `-- name: ListJudgers :many
-SELECT id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at
+SELECT id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at
 FROM judger
-ORDER BY created_at DESC, id DESC
+ORDER BY code ASC
 `
 
 func (q *Queries) ListJudgers(ctx context.Context) ([]Judger, error) {
@@ -1263,13 +1572,12 @@ func (q *Queries) ListJudgers(ctx context.Context) ([]Judger, error) {
 			&i.Code,
 			&i.Name,
 			&i.Type,
-			&i.ExecutorRef,
 			&i.RuntimeRequired,
-			&i.DefaultTimeoutSec,
+			&i.TimeoutSec,
 			&i.ResourceSpec,
+			&i.CompositionDigest,
 			&i.SelftestStatus,
 			&i.Status,
-			&i.CreatedAt,
 			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -1283,7 +1591,7 @@ func (q *Queries) ListJudgers(ctx context.Context) ([]Judger, error) {
 }
 
 const listRecentJudgeTasksBySubmitterProblem = `-- name: ListRecentJudgeTasksBySubmitterProblem :many
-SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM judge_task
 WHERE tenant_id = $1 AND submitter_tenant_id = $2 AND submitter_id = $3 AND problem_ref = $4 AND created_at >= now() - make_interval(secs => $5::int)
 ORDER BY created_at DESC, id DESC
@@ -1297,7 +1605,34 @@ type ListRecentJudgeTasksBySubmitterProblemParams struct {
 	Column5           int32  `json:"column_5"`
 }
 
-func (q *Queries) ListRecentJudgeTasksBySubmitterProblem(ctx context.Context, arg ListRecentJudgeTasksBySubmitterProblemParams) ([]JudgeTask, error) {
+type ListRecentJudgeTasksBySubmitterProblemRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) ListRecentJudgeTasksBySubmitterProblem(ctx context.Context, arg ListRecentJudgeTasksBySubmitterProblemParams) ([]ListRecentJudgeTasksBySubmitterProblemRow, error) {
 	rows, err := q.db.Query(ctx, listRecentJudgeTasksBySubmitterProblem,
 		arg.TenantID,
 		arg.SubmitterTenantID,
@@ -1309,9 +1644,9 @@ func (q *Queries) ListRecentJudgeTasksBySubmitterProblem(ctx context.Context, ar
 		return nil, err
 	}
 	defer rows.Close()
-	items := []JudgeTask{}
+	items := []ListRecentJudgeTasksBySubmitterProblemRow{}
 	for rows.Next() {
-		var i JudgeTask
+		var i ListRecentJudgeTasksBySubmitterProblemRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -1326,8 +1661,8 @@ func (q *Queries) ListRecentJudgeTasksBySubmitterProblem(ctx context.Context, ar
 			&i.CodeStorageKey,
 			&i.CodeHash,
 			&i.InputSnapshot,
-			&i.SandboxMode,
-			&i.TargetSandboxRef,
+			&i.CompositionDigest,
+			&i.TargetSandboxID,
 			&i.Priority,
 			&i.Status,
 			&i.RetryCount,
@@ -1359,10 +1694,10 @@ UPDATE judge_event_outbox AS t
 SET status = 4,
     next_attempt_at = now() + (LEAST(300, power(2, LEAST(retry_count, 8))::int) || ' seconds')::interval,
     last_error = $3,
-    updated_at = now(), lease_token = '', lease_until = NULL
+    lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.task_id, t.subject, t.payload, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+RETURNING t.id, t.tenant_id, t.task_id, t.subject, t.payload, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.lease_token, t.lease_until
 `
 
 type MarkJudgeOutboxFailedParams struct {
@@ -1390,8 +1725,6 @@ func (q *Queries) MarkJudgeOutboxFailed(ctx context.Context, arg MarkJudgeOutbox
 		&i.RetryCount,
 		&i.NextAttemptAt,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -1406,10 +1739,10 @@ WITH current_lease AS MATERIALIZED (
     FOR UPDATE OF owned
 )
 UPDATE judge_event_outbox AS t
-SET status = 3, updated_at = now(), lease_token = '', lease_until = NULL
+SET status = 3, lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.task_id, t.subject, t.payload, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+RETURNING t.id, t.tenant_id, t.task_id, t.subject, t.payload, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.lease_token, t.lease_until
 `
 
 type MarkJudgeOutboxPublishedParams struct {
@@ -1431,8 +1764,6 @@ func (q *Queries) MarkJudgeOutboxPublished(ctx context.Context, arg MarkJudgeOut
 		&i.RetryCount,
 		&i.NextAttemptAt,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -1504,19 +1835,53 @@ SET status = 1,
     input_snapshot = $3,
     last_error = NULL,
     updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND status IN (3, 4)
-RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
+WHERE tenant_id = $1 AND id = $2
+  AND composition_digest IS NOT DISTINCT FROM $4 AND status IN (3, 4)
+RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 `
 
 type ResetJudgeTaskForRejudgeParams struct {
-	TenantID      int64  `json:"tenant_id"`
-	ID            int64  `json:"id"`
-	InputSnapshot []byte `json:"input_snapshot"`
+	TenantID          int64       `json:"tenant_id"`
+	ID                int64       `json:"id"`
+	InputSnapshot     []byte      `json:"input_snapshot"`
+	CompositionDigest pgtype.Text `json:"composition_digest"`
 }
 
-func (q *Queries) ResetJudgeTaskForRejudge(ctx context.Context, arg ResetJudgeTaskForRejudgeParams) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, resetJudgeTaskForRejudge, arg.TenantID, arg.ID, arg.InputSnapshot)
-	var i JudgeTask
+type ResetJudgeTaskForRejudgeRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) ResetJudgeTaskForRejudge(ctx context.Context, arg ResetJudgeTaskForRejudgeParams) (ResetJudgeTaskForRejudgeRow, error) {
+	row := q.db.QueryRow(ctx, resetJudgeTaskForRejudge,
+		arg.TenantID,
+		arg.ID,
+		arg.InputSnapshot,
+		arg.CompositionDigest,
+	)
+	var i ResetJudgeTaskForRejudgeRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -1531,8 +1896,8 @@ func (q *Queries) ResetJudgeTaskForRejudge(ctx context.Context, arg ResetJudgeTa
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.InputSnapshot,
-		&i.SandboxMode,
-		&i.TargetSandboxRef,
+		&i.CompositionDigest,
+		&i.TargetSandboxID,
 		&i.Priority,
 		&i.Status,
 		&i.RetryCount,
@@ -1557,7 +1922,7 @@ UPDATE judge_task AS t
 SET status = 1, retry_count = retry_count + 1, last_error = $3, updated_at = now(), lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.sandbox_mode, t.target_sandbox_ref, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+RETURNING t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.composition_digest, t.target_sandbox_id, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
 `
 
 type RetryJudgeTaskParams struct {
@@ -1567,14 +1932,41 @@ type RetryJudgeTaskParams struct {
 	LeaseToken string      `json:"lease_token"`
 }
 
-func (q *Queries) RetryJudgeTask(ctx context.Context, arg RetryJudgeTaskParams) (JudgeTask, error) {
+type RetryJudgeTaskRow struct {
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	JudgerID          int64              `json:"judger_id"`
+	SourceRef         string             `json:"source_ref"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	SourceScope       int16              `json:"source_scope"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ProblemRef        string             `json:"problem_ref"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InputSnapshot     []byte             `json:"input_snapshot"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	TargetSandboxID   pgtype.Int8        `json:"target_sandbox_id"`
+	Priority          int16              `json:"priority"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	MaxRetries        int32              `json:"max_retries"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) RetryJudgeTask(ctx context.Context, arg RetryJudgeTaskParams) (RetryJudgeTaskRow, error) {
 	row := q.db.QueryRow(ctx, retryJudgeTask,
 		arg.TenantID,
 		arg.ID,
 		arg.LastError,
 		arg.LeaseToken,
 	)
-	var i JudgeTask
+	var i RetryJudgeTaskRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -1589,8 +1981,8 @@ func (q *Queries) RetryJudgeTask(ctx context.Context, arg RetryJudgeTaskParams) 
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.InputSnapshot,
-		&i.SandboxMode,
-		&i.TargetSandboxRef,
+		&i.CompositionDigest,
+		&i.TargetSandboxID,
 		&i.Priority,
 		&i.Status,
 		&i.RetryCount,
@@ -1607,14 +1999,16 @@ func (q *Queries) RetryJudgeTask(ctx context.Context, arg RetryJudgeTaskParams) 
 const updateJudgerExecutionState = `-- name: UpdateJudgerExecutionState :one
 UPDATE judger
 SET resource_spec = $1,
-    selftest_status = $2, status = $3,
+    composition_digest = $2,
+    selftest_status = $3, status = $4,
     updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
-WHERE id = $4 AND updated_at = $5::timestamptz
-RETURNING id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at
+WHERE id = $5 AND updated_at = $6::timestamptz
+RETURNING id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at
 `
 
 type UpdateJudgerExecutionStateParams struct {
 	ResourceSpec      []byte             `json:"resource_spec"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
 	SelftestStatus    int16              `json:"selftest_status"`
 	Status            int16              `json:"status"`
 	ID                int64              `json:"id"`
@@ -1624,6 +2018,7 @@ type UpdateJudgerExecutionStateParams struct {
 func (q *Queries) UpdateJudgerExecutionState(ctx context.Context, arg UpdateJudgerExecutionStateParams) (Judger, error) {
 	row := q.db.QueryRow(ctx, updateJudgerExecutionState,
 		arg.ResourceSpec,
+		arg.CompositionDigest,
 		arg.SelftestStatus,
 		arg.Status,
 		arg.ID,
@@ -1635,99 +2030,44 @@ func (q *Queries) UpdateJudgerExecutionState(ctx context.Context, arg UpdateJudg
 		&i.Code,
 		&i.Name,
 		&i.Type,
-		&i.ExecutorRef,
 		&i.RuntimeRequired,
-		&i.DefaultTimeoutSec,
+		&i.TimeoutSec,
 		&i.ResourceSpec,
+		&i.CompositionDigest,
 		&i.SelftestStatus,
 		&i.Status,
-		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
 	return i, err
 }
 
-const upsertJudgeResult = `-- name: UpsertJudgeResult :one
-INSERT INTO judge_result (id, task_id, tenant_id, version, passed, score, max_score, details, replay_trace, judge_sandbox_ref, judged_at, is_rejudge)
-VALUES (
-    $1, $2, $3,
-    COALESCE((SELECT max(version) + 1 FROM judge_result WHERE tenant_id = $3 AND task_id = $2), 1),
-    $4, $5, $6, $7, $8, $9, now(), $10
-)
-RETURNING id, task_id, tenant_id, version, passed, score, max_score, details, replay_trace, judge_sandbox_ref, judged_at, is_rejudge
-`
-
-type UpsertJudgeResultParams struct {
-	ID              int64  `json:"id"`
-	TaskID          int64  `json:"task_id"`
-	TenantID        int64  `json:"tenant_id"`
-	Passed          bool   `json:"passed"`
-	Score           int32  `json:"score"`
-	MaxScore        int32  `json:"max_score"`
-	Details         []byte `json:"details"`
-	ReplayTrace     []byte `json:"replay_trace"`
-	JudgeSandboxRef string `json:"judge_sandbox_ref"`
-	IsRejudge       bool   `json:"is_rejudge"`
-}
-
-func (q *Queries) UpsertJudgeResult(ctx context.Context, arg UpsertJudgeResultParams) (JudgeResult, error) {
-	row := q.db.QueryRow(ctx, upsertJudgeResult,
-		arg.ID,
-		arg.TaskID,
-		arg.TenantID,
-		arg.Passed,
-		arg.Score,
-		arg.MaxScore,
-		arg.Details,
-		arg.ReplayTrace,
-		arg.JudgeSandboxRef,
-		arg.IsRejudge,
-	)
-	var i JudgeResult
-	err := row.Scan(
-		&i.ID,
-		&i.TaskID,
-		&i.TenantID,
-		&i.Version,
-		&i.Passed,
-		&i.Score,
-		&i.MaxScore,
-		&i.Details,
-		&i.ReplayTrace,
-		&i.JudgeSandboxRef,
-		&i.JudgedAt,
-		&i.IsRejudge,
-	)
-	return i, err
-}
-
 const upsertJudger = `-- name: UpsertJudger :one
-INSERT INTO judger (id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), now())
+INSERT INTO judger (id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $10, $8, $9, now())
 ON CONFLICT (code) DO UPDATE
 SET name = EXCLUDED.name,
     type = EXCLUDED.type,
-    executor_ref = EXCLUDED.executor_ref,
     runtime_required = EXCLUDED.runtime_required,
-    default_timeout_sec = EXCLUDED.default_timeout_sec,
+    timeout_sec = EXCLUDED.timeout_sec,
     resource_spec = EXCLUDED.resource_spec,
+    composition_digest = EXCLUDED.composition_digest,
     selftest_status = EXCLUDED.selftest_status,
     status = EXCLUDED.status,
     updated_at = GREATEST(clock_timestamp(), judger.updated_at + interval '1 microsecond')
-RETURNING id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at
+RETURNING id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at
 `
 
 type UpsertJudgerParams struct {
-	ID                int64  `json:"id"`
-	Code              string `json:"code"`
-	Name              string `json:"name"`
-	Type              int16  `json:"type"`
-	ExecutorRef       string `json:"executor_ref"`
-	RuntimeRequired   bool   `json:"runtime_required"`
-	DefaultTimeoutSec int32  `json:"default_timeout_sec"`
-	ResourceSpec      []byte `json:"resource_spec"`
-	SelftestStatus    int16  `json:"selftest_status"`
-	Status            int16  `json:"status"`
+	ID                int64       `json:"id"`
+	Code              string      `json:"code"`
+	Name              string      `json:"name"`
+	Type              int16       `json:"type"`
+	RuntimeRequired   bool        `json:"runtime_required"`
+	TimeoutSec        int32       `json:"timeout_sec"`
+	ResourceSpec      []byte      `json:"resource_spec"`
+	SelftestStatus    int16       `json:"selftest_status"`
+	Status            int16       `json:"status"`
+	CompositionDigest pgtype.Text `json:"composition_digest"`
 }
 
 func (q *Queries) UpsertJudger(ctx context.Context, arg UpsertJudgerParams) (Judger, error) {
@@ -1736,12 +2076,12 @@ func (q *Queries) UpsertJudger(ctx context.Context, arg UpsertJudgerParams) (Jud
 		arg.Code,
 		arg.Name,
 		arg.Type,
-		arg.ExecutorRef,
 		arg.RuntimeRequired,
-		arg.DefaultTimeoutSec,
+		arg.TimeoutSec,
 		arg.ResourceSpec,
 		arg.SelftestStatus,
 		arg.Status,
+		arg.CompositionDigest,
 	)
 	var i Judger
 	err := row.Scan(
@@ -1749,13 +2089,12 @@ func (q *Queries) UpsertJudger(ctx context.Context, arg UpsertJudgerParams) (Jud
 		&i.Code,
 		&i.Name,
 		&i.Type,
-		&i.ExecutorRef,
 		&i.RuntimeRequired,
-		&i.DefaultTimeoutSec,
+		&i.TimeoutSec,
 		&i.ResourceSpec,
+		&i.CompositionDigest,
 		&i.SelftestStatus,
 		&i.Status,
-		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
 	return i, err

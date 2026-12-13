@@ -171,9 +171,6 @@ function PaperCard({ paper, onOpen }: { paper: Paper; onOpen: () => void }) {
       {random ? <p className="line-clamp-2 text-sm text-ink-sub">{criteriaSummary(paper.gen_criteria)}</p> : null}
       <p className="mt-auto pt-3 text-sm text-ink-sub">
         <span title={formatDateTime(paper.created_at)}>创建于 {formatRelativeOccurrence(paper.created_at)}</span>
-        {paper.updated_at !== paper.created_at ? (
-          <span title={formatDateTime(paper.updated_at)}> · 更新于 {formatRelativeOccurrence(paper.updated_at)}</span>
-        ) : null}
       </p>
     </Card>
   )
@@ -568,7 +565,7 @@ function PaperDetailDrawer({ paper, onClose, onChanged }: PaperDetailDrawerProps
                     {[...data.items]
                       .sort((a, b) => a.seq - b.seq)
                       .map((item, index) => (
-                        <li key={item.id} className="flex items-start gap-3 py-3">
+                        <li key={item.seq} className="flex items-start gap-3 py-3">
                           <span className="w-6 shrink-0 text-right text-sm tabular-nums text-ink-sub">{index + 1}</span>
                           <span className="min-w-0 flex-1">
                             <span className="block text-sm font-medium text-ink">{item.item.title}</span>

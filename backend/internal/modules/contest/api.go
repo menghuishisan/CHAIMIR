@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -67,7 +66,10 @@ func (a contestAPI) registerTeacherRoutes(g gin.IRouter) {
 	g.POST("/contests/:id/freeze", a.freezeContest)
 	g.POST("/contests/:id/end", a.endContest)
 	g.POST("/contests/:id/archive", a.archiveContest)
+	g.POST("/contests/:id/safety-resolution", a.resolveContestSafety)
+	g.POST("/contests/:id/safety-notifications/retry", a.retryContestSafetyNotifications)
 	g.GET("/contests/:id/result-snapshot", a.getSnapshot)
+	g.POST("/submissions/:id/rejudge", a.rejudgeSolveSubmission)
 	g.POST("/contests/:id/cheat-records", a.createCheatRecord)
 	g.GET("/contests/:id/cheat-records", a.listCheatRecords)
 	g.GET("/contests/:id/cheat-suspects", a.listCheatSuspects)
@@ -96,14 +98,14 @@ func (a contestAPI) getContest(c *gin.Context) {
 func (a contestAPI) registerStudentRoutes(g gin.IRouter) {
 	g.GET("/student/contests", a.listStudentContests)
 	g.GET("/student/contests/:id", a.getStudentContest)
-	g.GET("/contests/:id/problems/:problem_id", a.getStudentProblem)
+	g.GET("/contests/:id/problems/:problem_seq", a.getStudentProblem)
 	g.POST("/contests/:id/signup", a.signup)
 	g.POST("/contests/:id/join-team", a.joinTeam)
 	g.POST("/teams/:id/lock", a.lockTeam)
-	g.GET("/contests/:id/problems/:problem_id/env", a.getEnv)
-	g.POST("/contests/:id/problems/:problem_id/env", a.createEnv)
-	g.POST("/contests/:id/problems/:problem_id/submit", a.submitSolve)
-	g.GET("/contests/:id/problems/:problem_id/submission", a.getLatestSubmission)
+	g.GET("/contests/:id/problems/:problem_seq/env", a.getEnv)
+	g.POST("/contests/:id/problems/:problem_seq/env", a.createEnv)
+	g.POST("/contests/:id/problems/:problem_seq/submit", a.submitSolve)
+	g.GET("/contests/:id/problems/:problem_seq/submission", a.getLatestSubmission)
 	g.GET("/submissions/:id", a.getSubmission)
 	g.POST("/contests/:id/battle/entry", a.submitBattleEntry)
 	g.GET("/contests/:id/battle/entries", a.listBattleEntries)
@@ -114,21 +116,21 @@ func (a contestAPI) registerStudentRoutes(g gin.IRouter) {
 
 // getStudentProblem 返回已报名队伍成员可见的完整安全题面。
 func (a contestAPI) getStudentProblem(c *gin.Context) {
-	contestID, problemID, ok := contestProblemPath(c)
+	contestID, problemSeq, ok := contestProblemPath(c)
 	if !ok {
 		return
 	}
-	out, err := a.svc.GetProblemForStudent(c.Request.Context(), contestID, problemID)
+	out, err := a.svc.GetProblemForStudent(c.Request.Context(), contestID, problemSeq)
 	httpx.Write(c, out, err)
 }
 
 // getLatestSubmission 返回当前参赛队伍在题目下最近一次解题提交。
 func (a contestAPI) getLatestSubmission(c *gin.Context) {
-	contestID, problemID, ok := contestProblemPath(c)
+	contestID, problemSeq, ok := contestProblemPath(c)
 	if !ok {
 		return
 	}
-	out, err := a.svc.GetLatestSubmission(c.Request.Context(), contestID, problemID)
+	out, err := a.svc.GetLatestSubmission(c.Request.Context(), contestID, problemSeq)
 	httpx.Write(c, out, err)
 }
 
@@ -304,6 +306,29 @@ func (a contestAPI) archiveContest(c *gin.Context) {
 	httpx.Write(c, out, err)
 }
 
+// resolveContestSafety 由赛事组织者选择整场补时恢复或重放未完成对局。
+func (a contestAPI) resolveContestSafety(c *gin.Context) {
+	id, ok := httpx.PathID(c, "id")
+	if !ok {
+		return
+	}
+	var req ContestSafetyResolutionRequest
+	if !httpx.BindJSONWithError(c, &req, apperr.ErrContestInvalid) {
+		return
+	}
+	out, err := a.svc.ResolveContestSafety(c.Request.Context(), id, req.Mode)
+	httpx.Write(c, out, err)
+}
+
+func (a contestAPI) retryContestSafetyNotifications(c *gin.Context) {
+	id, ok := httpx.PathID(c, "id")
+	if !ok {
+		return
+	}
+	out, err := a.svc.RetryContestSafetyNotifications(c.Request.Context(), id)
+	httpx.Write(c, out, err)
+}
+
 // getSnapshot 读取归档快照。
 func (a contestAPI) getSnapshot(c *gin.Context) {
 	id, ok := httpx.PathID(c, "id")
@@ -374,17 +399,17 @@ func (a contestAPI) lockTeam(c *gin.Context) {
 
 // getEnv 读取当前队伍仍未销毁的竞赛实操环境,供页面刷新后恢复服务端状态。
 func (a contestAPI) getEnv(c *gin.Context) {
-	contestID, problemID, ok := contestProblemPath(c)
+	contestID, problemSeq, ok := contestProblemPath(c)
 	if !ok {
 		return
 	}
-	out, err := a.svc.GetEnv(c.Request.Context(), contestID, problemID, EnvRequest{RequestRef: c.Query("request_ref")})
+	out, err := a.svc.GetEnv(c.Request.Context(), contestID, problemSeq, EnvRequest{RequestRef: c.Query("request_ref")})
 	httpx.Write(c, out, err)
 }
 
 // createEnv 绑定竞赛环境创建请求。
 func (a contestAPI) createEnv(c *gin.Context) {
-	contestID, problemID, ok := contestProblemPath(c)
+	contestID, problemSeq, ok := contestProblemPath(c)
 	if !ok {
 		return
 	}
@@ -392,13 +417,13 @@ func (a contestAPI) createEnv(c *gin.Context) {
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrContestSandboxUnavailable) {
 		return
 	}
-	out, err := a.svc.CreateEnv(c.Request.Context(), contestID, problemID, req)
+	out, err := a.svc.CreateEnv(c.Request.Context(), contestID, problemSeq, req)
 	httpx.Write(c, out, err)
 }
 
 // submitSolve 绑定解题提交请求。
 func (a contestAPI) submitSolve(c *gin.Context) {
-	contestID, problemID, ok := contestProblemPath(c)
+	contestID, problemSeq, ok := contestProblemPath(c)
 	if !ok {
 		return
 	}
@@ -406,7 +431,7 @@ func (a contestAPI) submitSolve(c *gin.Context) {
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrContestSubmissionInvalid) {
 		return
 	}
-	out, err := a.svc.SubmitSolve(c.Request.Context(), contestID, problemID, req)
+	out, err := a.svc.SubmitSolve(c.Request.Context(), contestID, problemSeq, req)
 	httpx.Write(c, out, err)
 }
 
@@ -417,6 +442,16 @@ func (a contestAPI) getSubmission(c *gin.Context) {
 		return
 	}
 	out, err := a.svc.GetSubmission(c.Request.Context(), id)
+	httpx.Write(c, out, err)
+}
+
+// rejudgeSolveSubmission 以组织方权限重判指定竞赛提交。
+func (a contestAPI) rejudgeSolveSubmission(c *gin.Context) {
+	id, ok := httpx.PathID(c, "id")
+	if !ok {
+		return
+	}
+	out, err := a.svc.RejudgeSolveSubmission(c.Request.Context(), id)
 	httpx.Write(c, out, err)
 }
 
@@ -458,7 +493,7 @@ func (a contestAPI) listBattleMatches(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(BattleMatchStatusFailed), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(BattleMatchStatusReplayed), HasMax: true})
 	if !ok {
 		return
 	}
@@ -544,20 +579,16 @@ func (a contestAPI) listCheatSuspects(c *gin.Context) {
 	if !ok {
 		return
 	}
-	problemID, ok := httpx.QueryID(c, "problem_id", true)
+	problemSeqRaw, ok := httpx.QueryInt(c, "problem_seq", httpx.QueryIntRule{BitSize: 32, Min: 1, Max: 1<<31 - 1, HasMax: true})
 	if !ok {
 		return
 	}
-	var threshold float64
-	if raw := strings.TrimSpace(c.Query("threshold")); raw != "" {
-		v, err := strconv.ParseFloat(raw, 64)
-		if err != nil || !(v > 0 && v < 1) {
-			response.Fail(c, apperr.ErrQueryParamInvalid)
-			return
-		}
-		threshold = v
+	problemSeq := int32(problemSeqRaw)
+	threshold, ok := httpx.QueryFloat64(c, "threshold", httpx.QueryFloatRule{Min: 0, Max: 1, HasMin: true, HasMax: true, MinExclusive: true, MaxExclusive: true})
+	if !ok {
+		return
 	}
-	out, err := a.svc.ListCheatSuspects(c.Request.Context(), contestID, problemID, c.Query("code_hash"), c.Query("exclude_source_ref"), threshold)
+	out, err := a.svc.ListCheatSuspects(c.Request.Context(), contestID, problemSeq, c.Query("code_hash"), c.Query("exclude_source_ref"), threshold)
 	httpx.Write(c, out, err)
 }
 
@@ -593,7 +624,7 @@ func (a contestAPI) listVulnProblems(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: 3, HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: 2, HasMax: true})
 	if !ok {
 		return
 	}
@@ -908,14 +939,14 @@ func contestToolProxyExternalPrefix(sandboxID int64, toolCode string) string {
 }
 
 // contestProblemPath 统一解析竞赛和题目路径 ID。
-func contestProblemPath(c *gin.Context) (int64, int64, bool) {
+func contestProblemPath(c *gin.Context) (int64, int32, bool) {
 	contestID, ok := httpx.PathID(c, "id")
 	if !ok {
 		return 0, 0, false
 	}
-	problemID, ok := httpx.PathID(c, "problem_id")
+	problemSeq, ok := httpx.PathInt32(c, "problem_seq")
 	if !ok {
 		return 0, 0, false
 	}
-	return contestID, problemID, true
+	return contestID, problemSeq, true
 }

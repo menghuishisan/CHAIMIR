@@ -18,9 +18,9 @@ description: Polkadot SDK 开发链教学运行时镜像。
 source:
   type: thin-wrapper
 upstream:
-  image: parity/polkadot:stable2603-3
-  version: stable2603-3
-  digest: sha256:0bbcce4a417ad8c2c88af08b96bd27113f1fd33427ae4d02b6c64b8c126f1997
+  image: parity/polkadot:stable2611
+  version: stable2611
+  digest: sha256:0a5f48a20fbee5af634dbafe8dd19ae050cf529bd1afcd7a1eb9ba79e939c09b
   reuse_policy: thin-wrapper
 data_driven: true
 env_keys:
@@ -29,8 +29,10 @@ env_keys:
   secret: []
 capabilities:
   provides:
-    - chain-runtime
-    - substrate-dev-chain
+    - name: chain-runtime
+      version: "1"
+    - name: substrate-dev-chain
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

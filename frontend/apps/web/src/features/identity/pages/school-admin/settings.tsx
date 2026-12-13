@@ -7,8 +7,6 @@
 // 认证方式选了 CAS/LDAP 后还要在认证配置页填服务器参数 —— 两页分工明确:
 // 这里选「用哪种方式」,那里填「这种方式连哪台服务器」。
 //
-// feature_flags 是 JSONB 开放对象,承载启用哪些业务模块。按已登记的模块键渲染开关,
-// 不给裸 JSON 文本域;未登记的键原样保留不丢弃(平台侧可能写入其他开关)。
 
 import { useCallback, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
@@ -43,7 +41,6 @@ import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { formatDate } from '../../../../utils/formatters'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { authModeLabel, deployModeLabel } from '../../../../utils/labels/identity'
-import { readTenantModules, TENANT_MODULES_KEY } from '../../tenantModules'
 import { TENANT_MODULE_OPTIONS } from '../../options'
 import { useSession } from '../../../../components/RoleGuard/session'
 
@@ -106,7 +103,7 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
   const [logoImage, setLogoImage] = useState(tenant.logo_image ?? '')
   const [authMode, setAuthMode] = useState(String(tenant.auth_mode))
   const [enableActivation, setEnableActivation] = useState(tenant.enable_activation_code)
-  const [modules, setModules] = useState(() => readTenantModules(tenant.feature_flags))
+  const [modules, setModules] = useState(() => [...tenant.enabled_modules])
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
 
@@ -142,8 +139,7 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
       try {
         await api.identity.updateTenantConfig({
           display_name: displayName.trim(),
-          // 未登记的开关原样保留:平台侧可能写入其他键,前端不该丢弃
-          feature_flags: { ...tenant.feature_flags, [TENANT_MODULES_KEY]: modules },
+          enabled_modules: modules,
           auth_mode: authModeValue,
           enable_activation_code: enableActivation,
         })
@@ -156,7 +152,7 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
         setWorking(false)
       }
     },
-    [authModeValue, displayName, enableActivation, modules, onSaved, reloadSession, tenant.feature_flags, validate]
+    [authModeValue, displayName, enableActivation, modules, onSaved, reloadSession, validate]
   )
 
   /**
@@ -164,7 +160,7 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
    * 校徽不计入:它上传即落库,不走这个表单的提交。
    */
   const dirtyCount = useMemo(() => {
-    const savedModules = readTenantModules(tenant.feature_flags)
+    const savedModules = [...tenant.enabled_modules]
     const moduleChanged =
       savedModules.length !== modules.length ||
       savedModules.some((code) => !modules.includes(code))
@@ -182,7 +178,7 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
     tenant.auth_mode,
     tenant.display_name,
     tenant.enable_activation_code,
-    tenant.feature_flags,
+    tenant.enabled_modules,
     tenant.name,
   ])
 
@@ -191,7 +187,7 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
     setDisplayName(tenant.display_name ?? tenant.name)
     setAuthMode(String(tenant.auth_mode))
     setEnableActivation(tenant.enable_activation_code)
-    setModules(readTenantModules(tenant.feature_flags))
+    setModules([...tenant.enabled_modules])
     setFormError(undefined)
     resetValidation()
   }, [resetValidation, tenant])

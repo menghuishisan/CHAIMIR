@@ -68,7 +68,7 @@ func (s *Service) CloneItem(ctx context.Context, actor auditActorSnapshot, itemI
 	if err != nil {
 		return ItemSnapshotDTO{}, apperr.AsAppError(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error { return s.cleanupAttachments(ctx, copied) }))
 	}
-	source.VersionHash, err = versionHash(source.Item, source.Body, source.SensitiveFields)
+	source.VersionHash, err = VersionHash(source.Item, source.Body, source.SensitiveFields)
 	if err != nil {
 		return ItemSnapshotDTO{}, apperr.ErrContentBodyInvalid.WithCause(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error { return s.cleanupAttachments(ctx, copied) }))
 	}

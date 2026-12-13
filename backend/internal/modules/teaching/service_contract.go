@@ -95,12 +95,12 @@ func (s *Service) ListCourseGrades(ctx context.Context, tenantID, courseID int64
 }
 
 // ListStudentGrades 实现 M6 对 M11 的学生成绩只读契约。
-func (s *Service) ListStudentGrades(ctx context.Context, tenantID, studentID int64, semester string, page, size int) ([]contracts.TeachingCourseGrade, int64, error) {
+func (s *Service) ListStudentGrades(ctx context.Context, tenantID, studentID, semesterID int64, page, size int) ([]contracts.TeachingCourseGrade, int64, error) {
 	var grades []CourseGrade
 	var total int64
 	if err := s.store.TenantReadTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
-		grades, total, err = tx.ListStudentGrades(ctx, tenantID, studentID, semester, page, size)
+		grades, total, err = tx.ListStudentGrades(ctx, tenantID, studentID, semesterID, page, size)
 		return err
 	}); err != nil {
 		return nil, 0, mapGradeError(err)
@@ -110,6 +110,19 @@ func (s *Service) ListStudentGrades(ctx context.Context, tenantID, studentID int
 		out = append(out, contractGrade(grade))
 	}
 	return out, total, nil
+}
+
+// ListCourseGradeStudents 实现 M6 对 M11 的成绩事实候选集只读契约。
+func (s *Service) ListCourseGradeStudents(ctx context.Context, tenantID int64, courseIDs []int64, studentID int64) ([]int64, error) {
+	var students []int64
+	if err := s.store.TenantReadTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		var err error
+		students, err = tx.ListCourseGradeStudents(ctx, tenantID, courseIDs, studentID)
+		return err
+	}); err != nil {
+		return nil, mapGradeError(err)
+	}
+	return students, nil
 }
 
 // Stats 实现 M6 对 M9 的教学统计只读契约。

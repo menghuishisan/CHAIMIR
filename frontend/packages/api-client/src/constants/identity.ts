@@ -84,12 +84,6 @@ export const IMPORT_TEMPLATE_FORMAT = {
 
 export type ImportTemplateFormat = typeof IMPORT_TEMPLATE_FORMAT[keyof typeof IMPORT_TEMPLATE_FORMAT]
 
-export enum ImportBatchStatus {
-  PROCESSING = 1,
-  COMPLETED = 2,
-  FAILED = 3,
-}
-
 export enum ClassStatus {
   ACTIVE = 1,
   ARCHIVED = 2,

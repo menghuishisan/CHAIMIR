@@ -40,7 +40,9 @@ build:
   dockerfile: Dockerfile
 data_driven: false
 capabilities:
-  - admission-certificate-bootstrap
+  provides:
+    - name: admission-certificate-bootstrap
+      version: "1"
 env_keys:
   config: []
   secret: []

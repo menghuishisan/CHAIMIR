@@ -27,7 +27,7 @@ func NewBackupRecorder(store Store, ids snowflake.Generator) (*BackupRecorder, e
 
 // RecordResult 在 M9 自有平台事务中记录一次备份结果。
 func (s *BackupRecorder) RecordResult(ctx context.Context, req BackupRecordCreate) error {
-	if s == nil || s.store == nil || s.ids == nil || req.Type != BackupTypeFull || req.SizeBytes < 0 || req.StartedAt.IsZero() || req.FinishedAt.IsZero() || req.FinishedAt.Before(req.StartedAt) {
+	if s == nil || s.store == nil || s.ids == nil || req.SizeBytes < 0 || req.StartedAt.IsZero() || req.FinishedAt.IsZero() || req.FinishedAt.Before(req.StartedAt) {
 		return fmt.Errorf("备份记录请求不完整")
 	}
 	switch req.Status {

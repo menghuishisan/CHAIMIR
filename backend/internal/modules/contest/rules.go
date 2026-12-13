@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"chaimir/internal/platform/netx"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/chainassert"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/question"
 )
 
@@ -145,6 +147,9 @@ func validateCheatReviewContestStatus(status int16) error {
 }
 
 func validateContestTransitionWindow(item Contest, next int16, now time.Time) error {
+	if item.SafetyPaused {
+		return apperr.ErrContestStateInvalid
+	}
 	if err := validateContestTransition(item.Status, next); err != nil {
 		return err
 	}
@@ -189,6 +194,9 @@ func validateSignupWindow(item Contest, now time.Time) error {
 
 // validateContestRunning 校验提交类操作处于比赛可提交状态。
 func validateContestRunning(item Contest) error {
+	if item.SafetyPaused {
+		return apperr.ErrContestStateInvalid
+	}
 	if item.Status != ContestStatusRunning && item.Status != ContestStatusFrozen {
 		return apperr.ErrContestStateInvalid
 	}
@@ -196,11 +204,27 @@ func validateContestRunning(item Contest) error {
 }
 
 func submissionSourceRef(id int64, now time.Time) string {
-	return fmt.Sprintf("contest:%04d:submission:%s", now.Year(), ids.Format(id))
+	return fmt.Sprintf("contest:%04d:submission:%s", now.UTC().Year(), ids.Format(id))
 }
 
 func battleSourceRef(id int64, now time.Time) string {
-	return fmt.Sprintf("contest:%04d:battle:%s", now.Year(), ids.Format(id))
+	return fmt.Sprintf("contest:%04d:battle:%s", now.UTC().Year(), ids.Format(id))
+}
+
+func contestSourceIDs(kind string, refs ...string) []int64 {
+	result := make([]int64, 0, len(refs))
+	for _, ref := range refs {
+		parts := strings.Split(ref, ":")
+		if len(parts) != 4 || parts[0] != "contest" || parts[2] != kind || len(parts[1]) != 4 {
+			continue
+		}
+		year, err := strconv.Atoi(parts[1])
+		id, ok := ids.Parse(parts[3])
+		if err == nil && year > 0 && ok && id > 0 && ref == fmt.Sprintf("contest:%04d:%s:%s", year, kind, ids.Format(id)) && !slices.Contains(result, id) {
+			result = append(result, id)
+		}
+	}
+	return result
 }
 
 func validContestSourceRef(sourceRef string) bool {
@@ -216,7 +240,7 @@ func validateTeamName(name string) (string, error) {
 }
 
 func validateBattleEntryRequest(req BattleEntryRequest) (BattleEntryRequest, error) {
-	if req.ProblemID <= 0 || req.SandboxID <= 0 {
+	if req.ProblemSeq <= 0 || req.SandboxID <= 0 {
 		return BattleEntryRequest{}, apperr.ErrContestBattleEntryInvalid
 	}
 	if req.Role != BattleRoleStrategy && req.Role != BattleRoleDefense && req.Role != BattleRoleAttack {
@@ -338,7 +362,7 @@ func validVulnDraftShape(body map[string]any) bool {
 			MaxScore   *float64 `json:"max_score"`
 		} `json:"judge_config"`
 	}
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	if err := jsonvalue.Decode(raw, &fields); err != nil {
 		return false
 	}
 	if value, exists := body["fork_block"]; exists && value == nil {
@@ -393,7 +417,7 @@ func validVulnDraftShape(body map[string]any) bool {
 			return false
 		}
 		var spec contracts.SandboxCompositionSpec
-		if jsonx.DecodeStrictKnownFields(raw, &spec) != nil {
+		if jsonvalue.DecodeKnownFields(raw, &spec) != nil {
 			return false
 		}
 		names := make(map[string]struct{}, len(spec.Runtimes))
@@ -479,7 +503,7 @@ func vulnPrevalidateSpec(body map[string]any) (contracts.SandboxCompositionSpec,
 		return contracts.SandboxCompositionSpec{}, apperr.ErrContestVulnProblemInvalid.WithCause(err)
 	}
 	var spec contracts.SandboxCompositionSpec
-	if err := jsonx.DecodeStrictKnownFields(raw, &spec); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &spec); err != nil {
 		return spec, apperr.ErrContestVulnProblemInvalid.WithCause(err)
 	}
 	spec.ID = strings.TrimSpace(spec.ID)

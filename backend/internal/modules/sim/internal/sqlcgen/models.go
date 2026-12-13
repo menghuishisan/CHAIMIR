@@ -9,14 +9,12 @@ import (
 )
 
 type SimActionLog struct {
-	ID        int64              `json:"id"`
-	TenantID  int64              `json:"tenant_id"`
-	SessionID int64              `json:"session_id"`
-	Seq       int32              `json:"seq"`
-	AtTick    int32              `json:"at_tick"`
-	EventType string             `json:"event_type"`
-	Payload   []byte             `json:"payload"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	TenantID  int64  `json:"tenant_id"`
+	SessionID int64  `json:"session_id"`
+	Seq       int32  `json:"seq"`
+	AtTick    int32  `json:"at_tick"`
+	EventType string `json:"event_type"`
+	Payload   []byte `json:"payload"`
 }
 
 type SimPackage struct {
@@ -25,14 +23,14 @@ type SimPackage struct {
 	Version           string             `json:"version"`
 	Name              string             `json:"name"`
 	Category          string             `json:"category"`
-	ScaleLimit        []byte             `json:"scale_limit"`
+	MaxNodes          int32              `json:"max_nodes"`
+	MaxTick           int32              `json:"max_tick"`
+	MaxEvents         int32              `json:"max_events"`
 	BundleKey         string             `json:"bundle_key"`
-	BundleHash        string             `json:"bundle_hash"`
+	BundleHash        []byte             `json:"bundle_hash"`
 	Entry             pgtype.Text        `json:"entry"`
 	BackendAdapter    pgtype.Text        `json:"backend_adapter"`
-	BackendConfig     []byte             `json:"backend_config"`
 	InteractionSchema []byte             `json:"interaction_schema"`
-	CodeTrace         []byte             `json:"code_trace"`
 	AuthorType        int16              `json:"author_type"`
 	AuthorID          pgtype.Int8        `json:"author_id"`
 	Status            int16              `json:"status"`
@@ -40,30 +38,15 @@ type SimPackage struct {
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 }
 
-type SimSession struct {
-	ID               int64              `json:"id"`
-	TenantID         int64              `json:"tenant_id"`
-	PackageID        int64              `json:"package_id"`
-	SourceRef        string             `json:"source_ref"`
-	ScopeRef         string             `json:"scope_ref"`
-	OwnerAccountID   int64              `json:"owner_account_id"`
-	SharedAccountIds []int64            `json:"shared_account_ids"`
-	Seed             int64              `json:"seed"`
-	InitParams       []byte             `json:"init_params"`
-	Compute          int16              `json:"compute"`
-	Status           int16              `json:"status"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+type SimSessionAccessGrant struct {
+	TenantID  int64 `json:"tenant_id"`
+	SessionID int64 `json:"session_id"`
+	AccountID int64 `json:"account_id"`
 }
 
 type SimShare struct {
-	ID        int64              `json:"id"`
 	TenantID  int64              `json:"tenant_id"`
 	SessionID int64              `json:"session_id"`
 	Code      string             `json:"code"`
-	CreatedBy int64              `json:"created_by"`
-	Status    int16              `json:"status"`
 	ExpireAt  pgtype.Timestamptz `json:"expire_at"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 }

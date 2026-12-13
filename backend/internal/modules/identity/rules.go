@@ -3,6 +3,7 @@ package identity
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -100,20 +101,14 @@ func ValidateAuthMode(mode int16) error {
 	}
 }
 
-// ValidateTenantFeatureFlags 校验租户功能开关中的 modules 封闭集合,缺省未配置表示全部启用。
-func ValidateTenantFeatureFlags(flags map[string]any) error {
-	raw, ok := flags["modules"]
-	if !ok {
-		return nil
-	}
-	items, ok := raw.([]any)
-	if !ok || len(items) == 0 {
+// ValidateTenantModules 拒绝缺失、空集、未知值和重复模块。
+func ValidateTenantModules(modules []string) error {
+	if len(modules) == 0 {
 		return apperr.ErrIdentityTenantConfigInvalid
 	}
-	seen := make(map[string]struct{}, len(items))
-	for _, item := range items {
-		module, ok := item.(string)
-		if !ok || !isKnownTenantModule(module) {
+	seen := make(map[string]struct{}, len(modules))
+	for _, module := range modules {
+		if !isKnownTenantModule(module) {
 			return apperr.ErrIdentityTenantConfigInvalid
 		}
 		if _, exists := seen[module]; exists {
@@ -126,12 +121,7 @@ func ValidateTenantFeatureFlags(flags map[string]any) error {
 
 // isKnownTenantModule 判断租户功能开关是否属于平台登记的模块集合。
 func isKnownTenantModule(module string) bool {
-	for _, known := range contracts.TenantModules() {
-		if module == known {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(contracts.TenantModules(), module)
 }
 
 // EnsureAccountCanLogin 校验账号状态是否允许进入认证成功路径。

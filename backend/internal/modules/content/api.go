@@ -172,7 +172,7 @@ func (a contentAPI) deprecateItem(c *gin.Context) {
 	httpx.Write(c, out, err)
 }
 
-// deleteItem 软删无引用草稿。
+// deleteItem 删除无引用草稿。
 func (a contentAPI) deleteItem(c *gin.Context) {
 	id, ok := httpx.PathID(c, "item")
 	if !ok {

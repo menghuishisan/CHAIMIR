@@ -1,7 +1,7 @@
 # 本文件负责创建无默认 CNI 的 Kind 集群、安装正式 Cilium、执行网络数据面验收并维护外部 HTTPS 入口。
 [CmdletBinding()]
 param(
-    [ValidateSet("Up", "Start", "Check", "Edge", "HarborTls", "RuntimeTls", "Stop", "Down")]
+    [ValidateSet("Up", "Start", "Check", "Edge", "Gvisor", "GvisorCheck", "HarborTls", "RuntimeTls", "Stop", "Down")]
     [string]$Action = "Up",
     [string]$DependencyContext = "docker-desktop",
     [string]$HarborKubeconfigPath
@@ -12,7 +12,6 @@ $ErrorActionPreference = "Stop"
 $kindVersion = "v0.33.0"
 $kindSha256 = "4b22adaa135368c5a465d56bbd8e520cbea87272a06ca00b6078e7b81515c9fc"
 $kindDownloadUrl = "https://github.com/kubernetes-sigs/kind/releases/download/$kindVersion/kind-windows-amd64"
-$nodeImage = "kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed"
 $ciliumChart = "oci://quay.io/cilium/charts/cilium@sha256:906ce40d35daad838d12add8a5ba7033e767767f51799a93c7eace2cec9cdc05"
 $ClusterName = "chaimir-cilium"
 $runtimeContext = "kind-$ClusterName"
@@ -40,6 +39,8 @@ $kindPath = Join-Path $repoRoot ".tmp\tools\kind\$kindVersion\kind.exe"
 Import-Module (Join-Path $repoRoot "images\lib\ImageMetadata.psm1") -Force
 Import-Module (Join-Path $PSScriptRoot "lib\CiliumEndpointState.psm1") -Force
 Import-Module (Join-Path $PSScriptRoot "lib\HarborPullSecret.psm1")
+Import-Module (Join-Path $PSScriptRoot 'lib/KindNodeImage.psm1') -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot 'lib/GvisorRuntime.psm1') -ErrorAction Stop
 
 # Invoke-Native 执行外部命令并把非零退出码转换为明确错误。
 function Invoke-Native {
@@ -221,7 +222,90 @@ function Resume-ClusterNodes {
     }
 }
 
-# Ensure-Cluster 创建或恢复唯一的无默认 CNI 集群;快速启动只接受已完成引导的现有集群。
+function Assert-ClusterNodeImages {
+    param([switch]$AllowMissing)
+
+    $kind = Get-Kind
+    if ($AllowMissing) {
+        $clusters = @(& $kind get clusters)
+        if ($LASTEXITCODE -ne 0) { throw 'Could not read existing Kind clusters' }
+        if ($clusters -notcontains $ClusterName) { return }
+    }
+    $nodes = @(& $kind get nodes --name $ClusterName)
+    if ($LASTEXITCODE -ne 0 -or $nodes.Count -eq 0) { throw 'Could not read the selected Kind cluster nodes' }
+    Assert-ChaimirKindNodeImage -Image $nodeImage -Nodes $nodes -ClusterName $ClusterName
+}
+
+# Invoke-GvisorRuntimeReconcile is the single lifecycle owner for node runtime readiness.
+function Invoke-GvisorRuntimeReconcile {
+    param([switch]$CheckOnly, [switch]$RunPodProbe)
+
+    if ($CheckOnly) {
+        $nodeStates = @(Get-ChaimirGvisorNodeState -KubectlArguments $runtimeKubectlArgs)
+        Assert-ChaimirGvisorRuntimeClass -KubectlArguments $runtimeKubectlArgs
+        foreach ($nodeState in $nodeStates) {
+            if ($nodeState.Labels.'chaimir.io/runtime-gvisor' -cne 'true') {
+                throw "$($nodeState.Name) is not marked as a verified gVisor node"
+            }
+            Invoke-Native -FilePath 'powershell.exe' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+                (Join-Path $deployRoot 'scripts/gvisor-runtime.ps1'), '-Node', $nodeState.Name, '-ClusterName', $ClusterName, '-CheckOnly')
+        }
+        if ($RunPodProbe) {
+            $workspaceImage = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'tool/workspace'
+            Invoke-ChaimirGvisorKernelProbe -KubectlArguments $runtimeKubectlArgs -Nodes @($nodeStates | ForEach-Object Name) -WorkspaceImage $workspaceImage
+        }
+        return
+    }
+
+    Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('label', 'node', '--all', 'chaimir.io/runtime-gvisor-'))
+    try {
+        $nodeStates = @(Get-ChaimirGvisorNodeState -KubectlArguments $runtimeKubectlArgs)
+        foreach ($nodeState in $nodeStates) {
+            $scriptArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $deployRoot 'scripts/gvisor-runtime.ps1'), '-Node', $nodeState.Name, '-ClusterName', $ClusterName)
+            Invoke-Native -FilePath 'powershell.exe' -Arguments $scriptArgs
+        }
+        Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('apply', '-k', (Join-Path $deployRoot 'components/gvisor')))
+        Assert-ChaimirGvisorRuntimeClass -KubectlArguments $runtimeKubectlArgs
+        $workspaceImage = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'tool/workspace'
+        Invoke-ChaimirGvisorKernelProbe -KubectlArguments $runtimeKubectlArgs -Nodes @($nodeStates | ForEach-Object Name) -WorkspaceImage $workspaceImage
+        foreach ($nodeState in $nodeStates) {
+            Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('label', 'node', $nodeState.Name, 'chaimir.io/runtime-gvisor=true', '--overwrite'))
+        }
+    } catch {
+        $repairFailure = $_.Exception.Message
+        try {
+            Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('label', 'node', '--all', 'chaimir.io/runtime-gvisor-'))
+        } catch {
+            throw "$repairFailure; gVisor readiness-label cleanup failed: $($_.Exception.Message)"
+        }
+        throw
+    }
+}
+
+function New-ClusterNodes([string]$Kind) {
+    $engine = $env:DOCKER_HOST
+    if ([string]::IsNullOrWhiteSpace($engine)) {
+        $result = Invoke-ChaimirDocker -Arguments @('context', 'inspect', '--format', '{{.Endpoints.docker.Host}}') -TimeoutSeconds 30
+        if ($result.Code -ne 0 -or [string]::IsNullOrWhiteSpace($result.Text)) { throw 'Could not resolve the Kind Docker engine' }
+        $engine = $result.Text.Trim()
+    }
+    $originalHost = $env:DOCKER_HOST
+    $originalConfig = $env:DOCKER_CONFIG
+    $originalContext = $env:DOCKER_CONTEXT
+    try {
+        $env:DOCKER_HOST = $engine
+        $env:DOCKER_CONFIG = Split-Path -Parent $dockerConfigPath
+        $env:DOCKER_CONTEXT = $null
+        Invoke-Native -FilePath 'docker' -Arguments @('pull', $nodeImage)
+        Invoke-Native -FilePath $Kind -Arguments @('create', 'cluster', '--name', $ClusterName, '--config', $kindConfigPath, '--image', $nodeImage, '--kubeconfig', $runtimeKubeconfigPath)
+    } finally {
+        $env:DOCKER_HOST = $originalHost
+        $env:DOCKER_CONFIG = $originalConfig
+        $env:DOCKER_CONTEXT = $originalContext
+    }
+}
+
+# Ensure-Cluster 在恢复或修改节点前确认正式镜像身份;不迁移旧节点数据。
 function Ensure-Cluster {
     param([switch]$RequireExisting)
 
@@ -235,8 +319,9 @@ function Ensure-Cluster {
         if ($RequireExisting) {
             throw "Kind 集群 $ClusterName 不存在;请先执行 make dev-up 完成首次引导"
         }
-        Invoke-Native -FilePath $kind -Arguments @("create", "cluster", "--name", $ClusterName, "--config", $kindConfigPath, "--image", $nodeImage, "--kubeconfig", $runtimeKubeconfigPath)
+        New-ClusterNodes -Kind $kind
     }
+    Assert-ClusterNodeImages
     Resume-ClusterNodes
     if ($existing) {
         Invoke-Native -FilePath $kind -Arguments @("export", "kubeconfig", "--name", $ClusterName, "--kubeconfig", $runtimeKubeconfigPath)
@@ -396,6 +481,17 @@ function Approve-KubeletServingCertificates {
     throw "kubelet 服务证书未覆盖全部节点: expected=$($nodes.Count) actual=$($approvedNodes.Count)"
 }
 
+function Assert-RegistryNodeConfig([string]$Node) {
+    $result = Invoke-ChaimirDocker -Arguments @('exec', $Node, 'containerd', 'config', 'dump')
+    $registry = [regex]::Match($result.Text,
+        '(?ms)^[ \t]*\[plugins\.[''""]io\.containerd\.cri\.v1\.images[''""]\.registry\]\r?\n(?<settings>.*?)(?=^[ \t]*\[|\z)')
+    $path = [regex]::Match($registry.Groups['settings'].Value,
+        '(?m)^[ \t]*config_path[ \t]*=[ \t]*[''""](?<path>[^''""]+)[''""][ \t]*\r?$')
+    if ($result.Code -ne 0 -or -not $path.Success -or $path.Groups['path'].Value -cne '/etc/containerd/certs.d') {
+        throw "$Node 的 CRI registry config_path 必须显式为 /etc/containerd/certs.d；请核对 Kind 节点配置"
+    }
+}
+
 # Configure-RegistryOnNodes 为每个 Kind 节点配置 canonical Harbor 的 split-DNS、CA 与 containerd hosts。
 function Configure-RegistryOnNodes {
     $kind = Get-Kind
@@ -438,6 +534,7 @@ cat "$temporary_hosts" >/etc/hosts
     Write-Utf8NoBom -Path $registryHostsScriptPath -Content ($registryHostsScriptContent.Replace("__REGISTRY_HOST__", $registryHost))
 
     foreach ($node in $nodes) {
+        Assert-RegistryNodeConfig $node
         $gatewayLines = @(& docker exec $node getent ahostsv4 host.docker.internal)
         if ($LASTEXITCODE -ne 0 -or $gatewayLines.Count -eq 0) {
             throw "$node 无法解析 host.docker.internal"
@@ -562,6 +659,7 @@ function Restore-RegistryOnNodes {
     $canonicalCaHash = (Get-FileHash -LiteralPath $registryCAPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
     foreach ($node in $nodes) {
+        Assert-RegistryNodeConfig $node
         foreach ($requiredPath in @(
             "/etc/containerd/certs.d/$registryHost/ca.crt",
             "/etc/containerd/certs.d/$registryHost/hosts.toml",
@@ -725,11 +823,46 @@ function Write-HarborKubeconfig {
     Write-Utf8NoBom -Path $Path -Content ($config | ConvertTo-Json -Depth 100)
 }
 
-# Wait-CiliumComponents 先恢复派生端点再等待组件状态,避免准入网络与 kubelet 状态更新互相等待。
+function Wait-CiliumNodePods {
+    param([int]$TimeoutSeconds = 300)
+
+    $nodes = @(& (Get-Kind) get nodes --name $ClusterName)
+    if ($LASTEXITCODE -ne 0 -or $nodes.Count -eq 0) { throw 'Could not read the selected Kind nodes' }
+    $started = @{}
+    foreach ($node in $nodes) {
+        $value = & docker inspect --format '{{.State.StartedAt}}' $node
+        if ($LASTEXITCODE -ne 0) { throw "Could not inspect node start time: $node" }
+        $started[$node] = ([DateTimeOffset]::Parse([string]$value)).ToUnixTimeSeconds()
+    }
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $raw = & kubectl @runtimeKubectlArgs --request-timeout=30s -n kube-system get pods -l 'k8s-app in (cilium,cilium-envoy)' -o json
+        if ($LASTEXITCODE -ne 0) { throw 'Could not read Cilium node Pods' }
+        $pods = @(($raw | ConvertFrom-Json).items | Where-Object { -not $_.metadata.deletionTimestamp })
+        $pending = @()
+        foreach ($node in $nodes) {
+            foreach ($app in @('cilium','cilium-envoy')) {
+                $selected = @($pods | Where-Object { $_.spec.nodeName -ceq $node -and $_.metadata.labels.'k8s-app' -ceq $app })
+                $container = if ($app -ceq 'cilium') { 'cilium-agent' } else { 'cilium-envoy' }
+                $status = @($selected | ForEach-Object { $_.status.containerStatuses } | Where-Object name -CEQ $container)
+                $ready = $selected.Count -eq 1 -and $status.Count -eq 1 -and $status[0].ready -eq $true -and
+                    $status[0].state.running.startedAt -and
+                    ([DateTimeOffset]::Parse([string]$status[0].state.running.startedAt)).ToUnixTimeSeconds() -ge $started[$node]
+                if (-not $ready) { $pending += "$node/$app" }
+            }
+        }
+        if ($pending.Count -eq 0) { return }
+        if ((Get-Date) -ge $deadline) { throw "Cilium node Pods have not started after the current node boot: $($pending -join ',')" }
+        Start-Sleep -Seconds 2
+    } while ($true)
+}
+
+# Repair derived endpoints before waiting for current-boot containers and controller status.
 function Wait-CiliumComponents {
     param([int]$TimeoutSeconds = 600)
 
     Repair-StaleCiliumEndpoints
+    Wait-CiliumNodePods -TimeoutSeconds $TimeoutSeconds
     Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "rollout", "status", "daemonset/cilium", "--timeout=${TimeoutSeconds}s"))
     Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "rollout", "status", "daemonset/cilium-envoy", "--timeout=${TimeoutSeconds}s"))
     Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", "kube-system", "rollout", "status", "deployment/cilium-operator", "--timeout=${TimeoutSeconds}s"))
@@ -751,7 +884,8 @@ function Install-Cilium {
         "--set-string", "operator.image.override=$($ciliumImages.Operator)",
         "--set-string", "envoy.image.override=$($ciliumImages.Envoy)",
         "--set", "imagePullSecrets[0].name=$imagePullSecret",
-        "--set-string", "cluster.name=$ClusterName", "--set", "cluster.id=1"
+        "--set-string", "cluster.name=$ClusterName", "--set", "cluster.id=1",
+        "--post-renderer", "chaimir-cilium-security"
     )
     if ($result.Text) { Write-Output $result.Text }
     if ($result.Code -ne 0) { throw "Cilium Helm 安装失败 (exit=$($result.Code))" }
@@ -940,6 +1074,32 @@ function Wait-CiliumHealth {
     } while ($true)
 }
 
+function Assert-CiliumWorkloadSecurity {
+    param([Parameter(Mandatory)]$Operator, [Parameter(Mandatory)]$Envoy)
+
+    $operatorContainer = @($Operator.spec.template.spec.containers | Where-Object name -CEQ 'cilium-operator')
+    $envoyContainer = @($Envoy.spec.template.spec.containers | Where-Object name -CEQ 'cilium-envoy')
+    if ($operatorContainer.Count -ne 1 -or $envoyContainer.Count -ne 1) { throw 'Cilium system container identity is ambiguous' }
+    $operatorSecurity = $operatorContainer[0].securityContext
+    $envoySecurity = $envoyContainer[0].securityContext
+    if ($Operator.spec.template.spec.hostNetwork -ne $true -or
+        $Operator.spec.template.spec.automountServiceAccountToken -ne $true -or
+        $operatorSecurity.runAsNonRoot -ne $true -or $operatorSecurity.runAsUser -ne 1000 -or
+        $operatorSecurity.runAsGroup -ne 1000 -or $operatorSecurity.privileged -eq $true -or
+        $operatorSecurity.allowPrivilegeEscalation -ne $false -or $operatorSecurity.readOnlyRootFilesystem -ne $true -or
+        (@($operatorSecurity.capabilities.drop) -join ',') -cne 'ALL' -or $operatorSecurity.capabilities.add) {
+        throw 'Cilium Operator security does not match the manifest contract'
+    }
+    if ($Envoy.spec.template.spec.hostNetwork -ne $true -or
+        $Envoy.spec.template.spec.automountServiceAccountToken -ne $false -or
+        $envoySecurity.runAsUser -ne 0 -or $envoySecurity.privileged -ne $false -or
+        $envoySecurity.allowPrivilegeEscalation -ne $false -or $envoySecurity.readOnlyRootFilesystem -ne $true -or
+        (@($envoySecurity.capabilities.drop) -join ',') -cne 'ALL' -or
+        (@($envoySecurity.capabilities.add | Sort-Object) -join ',') -cne 'BPF,NET_ADMIN') {
+        throw 'Cilium Envoy security does not match the manifest contract'
+    }
+}
+
 # Assert-CiliumState 校验 CNI 唯一性、策略模式、节点覆盖和正式镜像引用。
 function Assert-CiliumState {
     $kind = Get-Kind
@@ -972,6 +1132,8 @@ function Assert-CiliumState {
         throw "Cilium 运行镜像与权威锁不一致"
     }
 
+    Assert-CiliumWorkloadSecurity -Operator $operator -Envoy $envoy
+
     foreach ($node in $nodes) {
         $files = @(& docker exec $node sh -c 'for file in /etc/cni/net.d/*; do [ -f "$file" ] && basename "$file"; done')
         if ($LASTEXITCODE -ne 0 -or $files.Count -ne 1 -or $files[0] -ne "05-cilium.conflist") {
@@ -990,320 +1152,113 @@ function Assert-CiliumState {
 
 # Invoke-NetworkPolicySmoke 通过真实 Pod 流量验证 ingress/egress 默认拒绝与精确放行。
 function Invoke-NetworkPolicySmoke {
-    $namespaces = @("cilium-smoke-server", "cilium-smoke-allowed", "cilium-smoke-denied", "cilium-smoke-egress")
-    $resourcePath = Join-Path $tmpRoot "network-policy-smoke.yaml"
-    $egressAllowPath = Join-Path $tmpRoot "network-policy-egress-allow.yaml"
+    $raw = & kubectl @runtimeKubectlArgs --request-timeout=30s get nodes -l 'chaimir.io/runtime-gvisor=true,!node-role.kubernetes.io/control-plane' -o json
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read verified gVisor workers' }
+    $nodes = @(($raw | ConvertFrom-Json).items | Where-Object { $_.spec.unschedulable -ne $true } | Sort-Object { $_.metadata.name })
+    if ($nodes.Count -lt 2) { throw 'NetworkPolicy acceptance requires two verified gVisor workers' }
+    $prefix = 'chaimir-network-' + [guid]::NewGuid().ToString('N').Substring(0,12)
+    $namespaces = [ordered]@{ Server = "$prefix-server"; Allowed = "$prefix-allowed"; Denied = "$prefix-denied"; Egress = "$prefix-egress" }
+    $resourcePath = Join-Path $tmpRoot "$prefix.json"
+    $created = @()
     $smokeError = $null
     $cleanupFailures = @()
     New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
-
     try {
-        foreach ($namespace in $namespaces) {
-            & kubectl @runtimeKubectlArgs --request-timeout=30s delete namespace $namespace --ignore-not-found=true --wait=true --timeout=120s | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                throw "清理旧 NetworkPolicy 测试命名空间失败: $namespace"
-            }
-            Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("create", "namespace", $namespace))
-            Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("label", "namespace", $namespace, "pod-security.kubernetes.io/enforce=restricted", "pod-security.kubernetes.io/audit=restricted", "pod-security.kubernetes.io/warn=restricted", "--overwrite"))
+        foreach ($namespace in $namespaces.Values) {
+            $created += $namespace
+            Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('create','namespace',$namespace))
+            Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('label','namespace',$namespace,
+                'pod-security.kubernetes.io/enforce=restricted','pod-security.kubernetes.io/audit=restricted','pod-security.kubernetes.io/warn=restricted'))
             Sync-HarborPullSecrets -CredentialPath $dockerConfigPath -Context $runtimeContext -KubeconfigPath $runtimeKubeconfigPath -Namespaces $namespace
         }
-        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("label", "namespace", "cilium-smoke-allowed", "chaimir.io/network-smoke=allowed", "--overwrite"))
-        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("label", "namespace", "cilium-smoke-denied", "chaimir.io/network-smoke=denied", "--overwrite"))
-        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("label", "namespace", "cilium-smoke-egress", "chaimir.io/network-smoke=egress", "--overwrite"))
-
-        $resources = @"
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: default-deny
-  namespace: cilium-smoke-server
-spec:
-  podSelector: {}
-  policyTypes: [Ingress, Egress]
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-approved-clients
-  namespace: cilium-smoke-server
-spec:
-  podSelector:
-    matchLabels:
-      app: server
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - namespaceSelector:
-            matchExpressions:
-              - key: chaimir.io/network-smoke
-                operator: In
-                values: [allowed, egress]
-          podSelector:
-            matchLabels:
-              app: client
-      ports:
-        - protocol: TCP
-          port: 8080
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-server-egress
-  namespace: cilium-smoke-allowed
-spec:
-  podSelector:
-    matchLabels:
-      app: client
-  policyTypes: [Egress]
-  egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: cilium-smoke-server
-          podSelector:
-            matchLabels:
-              app: server
-      ports:
-        - protocol: TCP
-          port: 8080
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-server-egress
-  namespace: cilium-smoke-denied
-spec:
-  podSelector:
-    matchLabels:
-      app: client
-  policyTypes: [Egress]
-  egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: cilium-smoke-server
-          podSelector:
-            matchLabels:
-              app: server
-      ports:
-        - protocol: TCP
-          port: 8080
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: default-deny-egress
-  namespace: cilium-smoke-egress
-spec:
-  podSelector: {}
-  policyTypes: [Egress]
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: server
-  namespace: cilium-smoke-server
-spec:
-  selector:
-    app: server
-  ports:
-    - name: http
-      port: 8080
-      targetPort: 8080
----
-apiVersion: v1
-kind: Pod
-metadata:
-  name: server
-  namespace: cilium-smoke-server
-  labels:
-    app: server
-spec:
-  imagePullSecrets:
-    - name: $imagePullSecret
-  securityContext:
-    runAsNonRoot: true
-    seccompProfile:
-      type: RuntimeDefault
-  containers:
-    - name: server
-      image: $networkSmokeServerImage
-      readinessProbe:
-        httpGet:
-          path: /
-          port: 8080
-        initialDelaySeconds: 1
-        periodSeconds: 1
-        timeoutSeconds: 3
-        failureThreshold: 30
-      securityContext:
-        allowPrivilegeEscalation: false
-        readOnlyRootFilesystem: true
-        capabilities:
-          drop: [ALL]
-      volumeMounts:
-        - name: tmp
-          mountPath: /tmp
-        - name: runtime
-          mountPath: /var/run
-  volumes:
-    - name: tmp
-      emptyDir: {}
-    - name: runtime
-      emptyDir: {}
----
-apiVersion: v1
-kind: Pod
-metadata:
-  name: client
-  namespace: cilium-smoke-allowed
-  labels:
-    app: client
-spec:
-  imagePullSecrets:
-    - name: $imagePullSecret
-  securityContext:
-    runAsNonRoot: true
-    seccompProfile:
-      type: RuntimeDefault
-  containers:
-    - name: client
-      image: $chainToolsImage
-      command: [/bin/busybox, sleep, "3600"]
-      securityContext:
-        allowPrivilegeEscalation: false
-        readOnlyRootFilesystem: true
-        capabilities:
-          drop: [ALL]
----
-apiVersion: v1
-kind: Pod
-metadata:
-  name: client
-  namespace: cilium-smoke-denied
-  labels:
-    app: client
-spec:
-  imagePullSecrets:
-    - name: $imagePullSecret
-  securityContext:
-    runAsNonRoot: true
-    seccompProfile:
-      type: RuntimeDefault
-  containers:
-    - name: client
-      image: $chainToolsImage
-      command: [/bin/busybox, sleep, "3600"]
-      securityContext:
-        allowPrivilegeEscalation: false
-        readOnlyRootFilesystem: true
-        capabilities:
-          drop: [ALL]
----
-apiVersion: v1
-kind: Pod
-metadata:
-  name: client
-  namespace: cilium-smoke-egress
-  labels:
-    app: client
-spec:
-  imagePullSecrets:
-    - name: $imagePullSecret
-  securityContext:
-    runAsNonRoot: true
-    seccompProfile:
-      type: RuntimeDefault
-  containers:
-    - name: client
-      image: $chainToolsImage
-      command: [/bin/busybox, sleep, "3600"]
-      securityContext:
-        allowPrivilegeEscalation: false
-        readOnlyRootFilesystem: true
-        capabilities:
-          drop: [ALL]
-"@
-        Write-Utf8NoBom -Path $resourcePath -Content $resources
-        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $resourcePath))
-        foreach ($namespace in $namespaces) {
-            Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("-n", $namespace, "wait", "--for=condition=Ready", "pod", "--all", "--timeout=300s"))
+        $serverPeer = @{ namespaceSelector = @{ matchLabels = @{ 'kubernetes.io/metadata.name' = $namespaces.Server } }; podSelector = @{ matchLabels = @{ app = 'server' } } }
+        $port = @{ protocol = 'TCP'; port = 8080 }
+        $policies = @(
+            @{ apiVersion = 'networking.k8s.io/v1'; kind = 'NetworkPolicy'; metadata = @{ name = 'default-deny'; namespace = $namespaces.Server }; spec = @{ podSelector = @{}; policyTypes = @('Ingress','Egress') } },
+            @{ apiVersion = 'networking.k8s.io/v1'; kind = 'NetworkPolicy'; metadata = @{ name = 'allow-approved-clients'; namespace = $namespaces.Server }; spec = @{
+                podSelector = @{ matchLabels = @{ app = 'server' } }; policyTypes = @('Ingress'); ingress = @(@{
+                    from = @(@{ namespaceSelector = @{ matchExpressions = @(@{ key = 'kubernetes.io/metadata.name'; operator = 'In'; values = @($namespaces.Allowed,$namespaces.Egress) }) }; podSelector = @{ matchLabels = @{ app = 'client' } } }); ports = @($port)
+                })
+            } },
+            @{ apiVersion = 'networking.k8s.io/v1'; kind = 'NetworkPolicy'; metadata = @{ name = 'default-deny-egress'; namespace = $namespaces.Egress }; spec = @{ podSelector = @{}; policyTypes = @('Egress') } }
+        )
+        foreach ($namespace in @($namespaces.Allowed,$namespaces.Denied)) {
+            $policies += @{ apiVersion = 'networking.k8s.io/v1'; kind = 'NetworkPolicy'; metadata = @{ name = 'allow-server-egress'; namespace = $namespace }; spec = @{
+                podSelector = @{ matchLabels = @{ app = 'client' } }; policyTypes = @('Egress'); egress = @(@{ to = @($serverPeer); ports = @($port) })
+            } }
         }
-        $serverIP = (& kubectl @runtimeKubectlArgs --request-timeout=30s -n cilium-smoke-server get service server -o jsonpath='{.spec.clusterIP}').Trim()
-        if ($LASTEXITCODE -ne 0 -or $serverIP -notmatch '^([0-9]{1,3}\.){3}[0-9]{1,3}$') {
-            throw "读取 NetworkPolicy 测试 Service IP 失败"
+        Write-Utf8NoBom -Path $resourcePath -Content (@{ apiVersion = 'v1'; kind = 'List'; items = $policies } | ConvertTo-Json -Depth 20)
+        Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('apply','-f',$resourcePath))
+        $pods = @(foreach ($role in $namespaces.Keys) {
+            $server = $role -ceq 'Server'
+            $name = if ($server) { 'server' } else { 'client' }
+            $container = @{
+                name = $name; image = $workspaceImage; imagePullPolicy = 'Always'
+                command = $(if ($server) { @('/bin/busybox','nc','-lk','-p','8080','-e','/bin/cat') } else { @('/bin/busybox','sleep','3600') })
+                securityContext = @{ allowPrivilegeEscalation = $false; readOnlyRootFilesystem = $true; capabilities = @{ drop = @('ALL') } }
+                resources = @{ requests = @{ cpu = '50m'; memory = '64Mi' }; limits = @{ cpu = '500m'; memory = '256Mi' } }
+            }
+            if ($server) { $container.readinessProbe = @{ exec = @{ command = @('/bin/busybox','nc','-z','-w','1','127.0.0.1','8080') }; periodSeconds = 2; timeoutSeconds = 2 } }
+            @{
+                apiVersion = 'v1'; kind = 'Pod'; metadata = @{ name = $name; namespace = $namespaces[$role]; labels = @{ app = $name } }
+                spec = @{
+                    runtimeClassName = 'gvisor'; nodeSelector = @{ 'kubernetes.io/hostname' = $nodes[$(if ($server) { 0 } else { 1 })].metadata.name }
+                    automountServiceAccountToken = $false; enableServiceLinks = $false; imagePullSecrets = @(@{ name = $imagePullSecret })
+                    securityContext = @{ runAsNonRoot = $true; runAsUser = 1000; runAsGroup = 1000; seccompProfile = @{ type = 'RuntimeDefault' } }
+                    containers = @($container)
+                }
+            }
+        })
+        $service = @{ apiVersion = 'v1'; kind = 'Service'; metadata = @{ name = 'server'; namespace = $namespaces.Server }; spec = @{ selector = @{ app = 'server' }; ports = @(@{ name = 'tcp'; port = 8080; targetPort = 8080; protocol = 'TCP' }) } }
+        Write-Utf8NoBom -Path $resourcePath -Content (@{ apiVersion = 'v1'; kind = 'List'; items = @($service) + $pods } | ConvertTo-Json -Depth 20)
+        Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('apply','-f',$resourcePath))
+        foreach ($namespace in $namespaces.Values) {
+            Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('-n',$namespace,'wait','--for=condition=Ready','pod','--all','--timeout=180s'))
         }
-
-        & kubectl @runtimeKubectlArgs --request-timeout=30s -n cilium-smoke-allowed exec client -- curl --connect-timeout 5 --max-time 5 -fsS "http://${serverIP}:8080/" | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "显式 ingress/egress 放行未生效"
+        $serverIP = & kubectl @runtimeKubectlArgs --request-timeout=30s -n $namespaces.Server get service server -o jsonpath='{.spec.clusterIP}'
+        if ($LASTEXITCODE -ne 0 -or $serverIP -notmatch '^([0-9]{1,3}\.){3}[0-9]{1,3}$') { throw 'Could not read the NetworkPolicy Service IP' }
+        $marker = [guid]::NewGuid().ToString('N')
+        $request = {
+            param([string]$Namespace, [bool]$Allowed)
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+                $response = Invoke-ChaimirProcess -FilePath 'kubectl' -TimeoutSeconds 20 -Arguments ($runtimeKubectlArgs + @(
+                    '--request-timeout=15s','-n',$Namespace,'exec','client','--','timeout','4','bash','-c',
+                    'set -eu; exec 3<>/dev/tcp/$1/8080; printf "%s\n" "$2" >&3; IFS= read -r -t 2 reply <&3; printf "%s\n" "$reply"', '--', $serverIP, $marker))
+                if ($response.TimedOut -or $response.Code -notin @(0,124)) { throw "NetworkPolicy probe failed before a policy decision: $($response.Text)" }
+                if ($response.Code -eq 0 -and $response.Stdout.Trim() -cne $marker) { throw 'NetworkPolicy echo did not return the current request marker' }
+                if (($response.Code -eq 0) -eq $Allowed) { return }
+                if ((Get-Date) -ge $deadline) { throw "NetworkPolicy decision did not converge: namespace=$Namespace allowed=$Allowed" }
+                Start-Sleep -Seconds 1
+            } while ($true)
         }
-        $previousErrorActionPreference = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        $deniedIngressResult = @(& kubectl @runtimeKubectlArgs --request-timeout=30s -n cilium-smoke-denied exec client -- curl --connect-timeout 3 --max-time 3 -fsS "http://${serverIP}:8080/" 2>$null)
-        $deniedIngressExitCode = $LASTEXITCODE
-        if ($deniedIngressExitCode -eq 0) {
-            $ErrorActionPreference = $previousErrorActionPreference
-            throw "未授权命名空间绕过了 ingress deny-all"
-        }
-        $deniedEgressResult = @(& kubectl @runtimeKubectlArgs --request-timeout=30s -n cilium-smoke-egress exec client -- curl --connect-timeout 3 --max-time 3 -fsS "http://${serverIP}:8080/" 2>$null)
-        $deniedEgressExitCode = $LASTEXITCODE
-        $ErrorActionPreference = $previousErrorActionPreference
-        if ($deniedEgressExitCode -eq 0) {
-            throw "客户端绕过了 egress deny-all"
-        }
-
-        $egressAllow = @"
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-server-egress
-  namespace: cilium-smoke-egress
-spec:
-  podSelector:
-    matchLabels:
-      app: client
-  policyTypes: [Egress]
-  egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: cilium-smoke-server
-          podSelector:
-            matchLabels:
-              app: server
-      ports:
-        - protocol: TCP
-          port: 8080
-"@
-        Write-Utf8NoBom -Path $egressAllowPath -Content $egressAllow
-        Invoke-Native -FilePath "kubectl" -Arguments ($runtimeKubectlArgs + @("apply", "-f", $egressAllowPath))
-        Start-Sleep -Seconds 3
-        & kubectl @runtimeKubectlArgs --request-timeout=30s -n cilium-smoke-egress exec client -- curl --connect-timeout 5 --max-time 5 -fsS "http://${serverIP}:8080/" | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "显式 egress 放行未生效"
-        }
-        Write-Output "Cilium NetworkPolicy 数据面验收通过"
+        & $request $namespaces.Allowed $true
+        & $request $namespaces.Denied $false
+        & $request $namespaces.Egress $false
+        $egress = @{ apiVersion = 'networking.k8s.io/v1'; kind = 'NetworkPolicy'; metadata = @{ name = 'allow-server-egress'; namespace = $namespaces.Egress }; spec = @{
+            podSelector = @{ matchLabels = @{ app = 'client' } }; policyTypes = @('Egress'); egress = @(@{ to = @($serverPeer); ports = @($port) })
+        } }
+        Write-Utf8NoBom -Path $resourcePath -Content ($egress | ConvertTo-Json -Depth 20)
+        Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('apply','-f',$resourcePath))
+        & $request $namespaces.Egress $true
+        Invoke-Native -FilePath 'kubectl' -Arguments ($runtimeKubectlArgs + @('-n',$namespaces.Egress,'delete','networkpolicy','allow-server-egress'))
+        & $request $namespaces.Egress $false
+        Write-Output "Cilium NetworkPolicy data plane passed across $($nodes[0].metadata.name) and $($nodes[1].metadata.name) with the locked gVisor workspace"
     } catch {
         $smokeError = $_
     } finally {
-        foreach ($namespace in $namespaces) {
-            & kubectl @runtimeKubectlArgs --request-timeout=30s delete namespace $namespace --ignore-not-found=true --wait=true --timeout=180s | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                $cleanupFailures += $namespace
-            }
+        foreach ($namespace in $created) {
+            $cleanup = Invoke-ChaimirProcess -FilePath 'kubectl' -TimeoutSeconds 135 -Arguments ($runtimeKubectlArgs + @(
+                '--request-timeout=30s','delete','namespace',$namespace,'--ignore-not-found=true','--wait=true','--timeout=120s'))
+            if ($cleanup.Code -ne 0) { $cleanupFailures += $namespace }
         }
+        if (Test-Path -LiteralPath $resourcePath) { Remove-Item -LiteralPath $resourcePath }
     }
-
     if ($null -ne $smokeError) {
-        if ($cleanupFailures.Count -gt 0) {
-            throw "Cilium NetworkPolicy 数据面验收失败，且临时命名空间清理失败: $($cleanupFailures -join ','); 原因: $($smokeError.Exception.Message)"
-        }
+        if ($cleanupFailures.Count) { throw "$($smokeError.Exception.Message); NetworkPolicy cleanup failed: $($cleanupFailures -join ',')" }
         throw $smokeError
     }
-    if ($cleanupFailures.Count -gt 0) {
-        throw "Cilium NetworkPolicy 临时命名空间清理失败: $($cleanupFailures -join ',')"
-    }
+    if ($cleanupFailures.Count) { throw "NetworkPolicy cleanup failed: $($cleanupFailures -join ',')" }
 }
 
 # Configure-ExternalEdge 让 canonical HTTPS 入口转发到 Cilium 集群固定 NodePort。
@@ -1419,6 +1374,11 @@ $projectConfig = Read-ChaimirEnvFile -Path $composeEnvPath -RequiredKeys @(
 )
 $registryHost = Get-ChaimirCanonicalRegistry -Config $projectConfig
 $digestItems = Read-ChaimirDigestLock -Path $digestLockPath -Required
+if ($Action -in @('Up', 'Start', 'Check', 'Edge', 'Gvisor', 'GvisorCheck')) {
+    $nodeImage = Resolve-ChaimirKindNodeImage -RepoRoot $repoRoot
+    [void](Resolve-ChaimirGvisorImage -RepoRoot $repoRoot)
+    $workspaceImage = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'tool/workspace'
+}
 if ($Action -in @('Up', 'Start', 'Check', 'Edge')) {
     $ciliumImages = @{
         Agent = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'infra/cilium'
@@ -1426,13 +1386,10 @@ if ($Action -in @('Up', 'Start', 'Check', 'Edge')) {
         Envoy = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'infra/cilium-envoy'
     }
 }
-if ($Action -in @('Up', 'Start', 'Check', 'HarborTls', 'RuntimeTls')) {
+if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls')) {
     $chainToolsImage = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'base/chain-tools'
 }
-if ($Action -in @('Up', 'Check')) {
-    $networkSmokeServerImage = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'service/frontend'
-}
-if ($Action -in @('Up', 'Start', 'Check')) {
+if ($Action -in @('Up', 'Start', 'Check', 'Gvisor')) {
     $dockerConfigPath = Get-HarborPullConfigPath -ConfigPath $composeEnvPath
 }
 if ($Action -eq 'Up') {
@@ -1440,6 +1397,12 @@ if ($Action -eq 'Up') {
     foreach ($path in @($composePath, $helmComposePath)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少 Helm Compose 工件: $path" }
     }
+}
+if ($Action -in @('Up', 'Start', 'Edge', 'Gvisor')) {
+    & (Join-Path $PSScriptRoot 'docker-runtime.ps1') -Action Ensure
+}
+if ($Action -in @('Up', 'Start', 'Check', 'Edge', 'Gvisor', 'GvisorCheck')) {
+    Assert-ClusterNodeImages -AllowMissing:($Action -eq 'Up')
 }
 
 if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls', 'Edge')) {
@@ -1449,9 +1412,6 @@ if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls')) {
     $rendered = Invoke-Native -FilePath 'kubectl' -Arguments @('kustomize', (Join-Path $deployRoot 'overlays/acceptance'))
     $runtimeTls = Read-CiliumTlsBinding -Manifest $rendered
     $tlsHosts = @((@($runtimeTls.hosts) + @($edgeTls.hosts) + $registryHost) | Sort-Object -Unique)
-    if ($Action -eq 'Up') {
-        & (Join-Path $PSScriptRoot 'docker-runtime.ps1') -Action Ensure
-    }
     if ($Action -in @('Up', 'Start')) {
         & (Join-Path $PSScriptRoot 'docker-runtime-watcher.ps1') -Action Resume
     }
@@ -1483,6 +1443,7 @@ switch ($Action) {
         Configure-RegistryPodDns
         Remove-DisallowedNodeImages
         Assert-CiliumState
+        Invoke-GvisorRuntimeReconcile -RunPodProbe
         Invoke-NetworkPolicySmoke
     }
     "Start" {
@@ -1490,6 +1451,7 @@ switch ($Action) {
         Restore-RegistryOnNodes
         Approve-KubeletServingCertificates
         Wait-CiliumComponents -TimeoutSeconds 300
+        Invoke-GvisorRuntimeReconcile -RunPodProbe
         Sync-CanonicalTlsSecret -Context $DependencyContext -Namespace "harbor" -Name "harbor-tls" -CreateNamespace
         Sync-CanonicalTlsSecret -Context $runtimeContext -KubeconfigPath $runtimeKubeconfigPath -Namespace $runtimeTls.namespace -Name $runtimeTls.secret -CreateNamespace
         Assert-DependencyRegistry
@@ -1498,10 +1460,20 @@ switch ($Action) {
         Configure-ExternalEdge
     }
     "Check" {
+        Invoke-GvisorRuntimeReconcile -CheckOnly -RunPodProbe
         Assert-CiliumState
         Invoke-NetworkPolicySmoke
     }
+    "Gvisor" {
+        Ensure-Cluster -RequireExisting
+        Restore-RegistryOnNodes
+        Invoke-GvisorRuntimeReconcile -RunPodProbe
+    }
+    "GvisorCheck" {
+        Invoke-GvisorRuntimeReconcile -CheckOnly -RunPodProbe
+    }
     "Edge" {
+        Invoke-GvisorRuntimeReconcile -CheckOnly
         Assert-CiliumState
         Configure-ExternalEdge
     }

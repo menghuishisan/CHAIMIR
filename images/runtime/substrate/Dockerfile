@@ -1,5 +1,5 @@
 # 本文件定义 Substrate/Polkadot 开发链运行时镜像,复用 Polkadot SDK 官方节点镜像。
-FROM parity/polkadot:stable2603-3@sha256:0bbcce4a417ad8c2c88af08b96bd27113f1fd33427ae4d02b6c64b8c126f1997
+FROM parity/polkadot:stable2611@sha256:0a5f48a20fbee5af634dbafe8dd19ae050cf529bd1afcd7a1eb9ba79e939c09b
 
 LABEL org.opencontainers.image.title="runtime/substrate"
 LABEL org.opencontainers.image.description="Chaimir Polkadot SDK development chain runtime"
@@ -8,6 +8,7 @@ USER root
 
 # 官方镜像已提供 parity:1000:1000;只升级系统安全包并创建平台声明的写入目录。
 RUN apt-get -o Acquire::Retries=10 update \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=10 -y upgrade --no-install-recommends \
     && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=10 -y install --no-install-recommends ca-certificates curl jq \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /workspace \

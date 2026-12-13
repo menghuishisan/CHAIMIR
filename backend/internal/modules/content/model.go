@@ -32,27 +32,13 @@ type ItemWithBody struct {
 	SensitiveFields []string
 }
 
-// UsageRef 表示一个业务来源对某个内容版本的幂等引用。
-type UsageRef struct {
-	ID          int64
-	TenantID    int64
-	ItemID      int64
-	ItemCode    string
-	ItemVersion string
-	SourceScope string
-	SourceRef   string
-	CreatedAt   time.Time
-}
-
 // Category 表示内容分类树节点。
 type Category struct {
-	ID        int64
-	TenantID  int64
-	ParentID  int64
-	Name      string
-	Sort      int32
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID       int64
+	TenantID int64
+	ParentID int64
+	Name     string
+	Sort     int32
 }
 
 // Paper 表示组卷元信息。
@@ -64,19 +50,15 @@ type Paper struct {
 	GenMode     int16
 	GenCriteria PaperCriteria
 	CreatedAt   time.Time
-	UpdatedAt   time.Time
 }
 
 // PaperItem 表示试卷内锁定版本的题目引用。
 type PaperItem struct {
-	ID          int64
-	TenantID    int64
-	PaperID     int64
-	ItemCode    string
-	ItemVersion string
-	Score       int32
-	Seq         int32
-	CreatedAt   time.Time
+	TenantID int64
+	PaperID  int64
+	ItemID   int64
+	Score    int32
+	Seq      int32
 }
 
 // PaperCriteria 表示随机组卷条件。

@@ -7,10 +7,3 @@ export const TRANSFER_STATUS = {
 } as const
 
 export type TransferStatus = (typeof TRANSFER_STATUS)[keyof typeof TRANSFER_STATUS]
-
-export const TRANSFER_CHANNEL = {
-  IMPORT: 'import',
-  EXPORT: 'export',
-} as const
-
-export type TransferChannel = (typeof TRANSFER_CHANNEL)[keyof typeof TRANSFER_CHANNEL]

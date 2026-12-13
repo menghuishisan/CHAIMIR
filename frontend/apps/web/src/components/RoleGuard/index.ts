@@ -1,3 +1,3 @@
 // RoleGuard 出口
-export { RoleGuard } from './RoleGuard'
+export { RoleGuard, loadRoleSession } from './RoleGuard'
 export { useSession } from './session'

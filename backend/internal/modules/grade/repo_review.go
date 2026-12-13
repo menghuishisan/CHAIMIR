@@ -14,7 +14,7 @@ import (
 
 // CreateGradeReview 创建成绩审核。
 func (t *txStore) CreateGradeReview(ctx context.Context, id, tenantID, submitterID int64, req ReviewRequest) (ReviewDTO, error) {
-	row, err := t.q.CreateGradeReview(ctx, sqlcgen.CreateGradeReviewParams{ID: id, TenantID: tenantID, CourseID: req.CourseID.Int64(), SemesterID: pgtypex.Int8(req.SemesterID.Int64()), SubmitterID: submitterID, Comment: pgtypex.Text(req.Comment)})
+	row, err := t.q.CreateGradeReview(ctx, sqlcgen.CreateGradeReviewParams{ID: id, TenantID: tenantID, CourseID: req.CourseID.Int64(), SemesterID: req.SemesterID.Int64(), SubmitterID: submitterID, Comment: pgtypex.Text(req.Comment)})
 	if err != nil {
 		return ReviewDTO{}, err
 	}
@@ -96,7 +96,7 @@ func (t *txStore) GetLatestReviewByCourse(ctx context.Context, courseID int64) (
 
 // ApproveGradeReview 通过成绩审核。
 func (t *txStore) ApproveGradeReview(ctx context.Context, id, reviewerID, semesterID int64, comment string) (ReviewDTO, error) {
-	row, err := t.q.ApproveGradeReview(ctx, sqlcgen.ApproveGradeReviewParams{ID: id, ReviewerID: pgtypex.Int8(reviewerID), SemesterID: pgtypex.Int8(semesterID), Comment: pgtypex.Text(comment)})
+	row, err := t.q.ApproveGradeReview(ctx, sqlcgen.ApproveGradeReviewParams{ID: id, ReviewerID: pgtypex.Int8(reviewerID), SemesterID: semesterID, Comment: pgtypex.Text(comment)})
 	if err != nil {
 		return ReviewDTO{}, err
 	}
@@ -136,8 +136,8 @@ func (t *txStore) LockGradeCourseScope(ctx context.Context, tenantID, courseID i
 }
 
 // CreateGradeLockOutbox 在审核状态事务内写入锁定事件 outbox。
-func (t *txStore) CreateGradeLockOutbox(ctx context.Context, id int64, review ReviewDTO, locked bool, reason, traceID string) (GradeLockOutbox, error) {
-	row, err := t.q.CreateGradeLockOutbox(ctx, sqlcgen.CreateGradeLockOutboxParams{ID: id, TenantID: review.TenantID.Int64(), ReviewID: review.ID.Int64(), CourseID: review.CourseID.Int64(), Locked: locked, Reason: reason, TraceID: traceID})
+func (t *txStore) CreateGradeLockOutbox(ctx context.Context, review ReviewDTO, locked bool, reason, traceID string) (GradeLockOutbox, error) {
+	row, err := t.q.CreateGradeLockOutbox(ctx, sqlcgen.CreateGradeLockOutboxParams{TenantID: review.TenantID.Int64(), ReviewID: review.ID.Int64(), CourseID: review.CourseID.Int64(), Locked: locked, Reason: reason, TraceID: traceID})
 	if err != nil {
 		return GradeLockOutbox{}, err
 	}
@@ -167,8 +167,8 @@ func (t *txStore) RequeueExhaustedGradeLockOutbox(ctx context.Context, delaySeco
 }
 
 // MarkGradeLockOutboxPublished 标记锁定事件发布成功。
-func (t *txStore) MarkGradeLockOutboxPublished(ctx context.Context, tenantID, id int64, leaseToken string) (GradeLockOutbox, error) {
-	row, err := t.q.MarkGradeLockOutboxPublished(ctx, sqlcgen.MarkGradeLockOutboxPublishedParams{TenantID: tenantID, ID: id, LeaseToken: leaseToken})
+func (t *txStore) MarkGradeLockOutboxPublished(ctx context.Context, tenantID, revision int64, leaseToken string) (GradeLockOutbox, error) {
+	row, err := t.q.MarkGradeLockOutboxPublished(ctx, sqlcgen.MarkGradeLockOutboxPublishedParams{TenantID: tenantID, Revision: revision, LeaseToken: leaseToken})
 	if err != nil {
 		return GradeLockOutbox{}, err
 	}
@@ -176,8 +176,8 @@ func (t *txStore) MarkGradeLockOutboxPublished(ctx context.Context, tenantID, id
 }
 
 // MarkGradeLockOutboxFailed 标记锁定事件发布失败并保留脱敏原因。
-func (t *txStore) MarkGradeLockOutboxFailed(ctx context.Context, tenantID, id int64, reason, leaseToken string) (GradeLockOutbox, error) {
-	row, err := t.q.MarkGradeLockOutboxFailed(ctx, sqlcgen.MarkGradeLockOutboxFailedParams{TenantID: tenantID, ID: id, LastError: pgtypex.Text(reason), LeaseToken: leaseToken})
+func (t *txStore) MarkGradeLockOutboxFailed(ctx context.Context, tenantID, revision int64, reason, leaseToken string) (GradeLockOutbox, error) {
+	row, err := t.q.MarkGradeLockOutboxFailed(ctx, sqlcgen.MarkGradeLockOutboxFailedParams{TenantID: tenantID, Revision: revision, LastError: pgtypex.Text(reason), LeaseToken: leaseToken})
 	if err != nil {
 		return GradeLockOutbox{}, err
 	}

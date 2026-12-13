@@ -4,6 +4,7 @@ import {
   TeachingDifficulty,
   type Course,
   type CourseRequest,
+  type CourseScheduleSlot,
 } from '@chaimir/api-client'
 import {
   Button,
@@ -24,6 +25,7 @@ import {
 } from '@chaimir/ui'
 import { api } from '../../../app/api'
 import { useFormValidation } from '../../../hooks/useFormValidation'
+import { useAsyncResource } from '../../../hooks/useAsyncResource'
 import {
   courseTypeLabel,
   teachingDifficultyLabel,
@@ -36,17 +38,14 @@ import { COURSE_TYPES, TEACHING_DIFFICULTIES } from '../options'
 import { useCourseCoverSrc } from '../useCourseCoverSrc'
 
 const WEEKDAYS = [
-  { value: 'mon', label: '周一' },
-  { value: 'tue', label: '周二' },
-  { value: 'wed', label: '周三' },
-  { value: 'thu', label: '周四' },
-  { value: 'fri', label: '周五' },
-  { value: 'sat', label: '周六' },
-  { value: 'sun', label: '周日' },
+  { value: '1', label: '周一' },
+  { value: '2', label: '周二' },
+  { value: '3', label: '周三' },
+  { value: '4', label: '周四' },
+  { value: '5', label: '周五' },
+  { value: '6', label: '周六' },
+  { value: '7', label: '周日' },
 ] as const
-
-const SCHEDULE_WEEKDAY_KEY = 'weekday'
-const SCHEDULE_PERIOD_KEY = 'period'
 
 export interface CourseFormModalProps {
   /** 传入即为编辑模式;缺省为新建 */
@@ -67,10 +66,20 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
   const [description, setDescription] = useState(course?.description ?? '')
   const [type, setType] = useState(String(course?.type ?? CourseType.MIXED))
   const [difficulty, setDifficulty] = useState(String(course?.difficulty ?? TeachingDifficulty.INTRO))
-  const [semester, setSemester] = useState(course?.semester ?? '')
+  const [semesterChoice, setSemesterChoice] = useState<string | undefined>()
+  const semesters = useAsyncResource(() => api.grade.listSemesters(), [])
+  const currentSemesterId = semesters.data?.find((semester) => semester.is_current)?.id
+  const semesterId = semesterChoice ?? course?.semester_id ?? (editing ? '' : currentSemesterId ?? '')
+  const semesterOptions = useMemo(
+    () => (semesters.data ?? []).map((semester) => ({ value: semester.id, label: semester.name })),
+    [semesters.data],
+  )
+  const semestersReady = semesters.status === 'success' || semesters.status === 'empty'
+  const selectedSemester = semesters.data?.find((semester) => semester.id === semesterId)
   const [credits, setCredits] = useState(String(course?.credits ?? '2'))
-  const [weekday, setWeekday] = useState(readScheduleString(course, SCHEDULE_WEEKDAY_KEY, 'mon'))
-  const [period, setPeriod] = useState(readScheduleString(course, SCHEDULE_PERIOD_KEY, ''))
+  const [schedule, setSchedule] = useState<CourseScheduleSlot[]>(() =>
+    course?.schedule.map((slot) => ({ ...slot })) ?? [],
+  )
   const [startAt, setStartAt] = useState(toDateTimeInputValue(course?.start_at).slice(0, 10))
   const [endAt, setEndAt] = useState(toDateTimeInputValue(course?.end_at).slice(0, 10))
   const [coverRef, setCoverRef] = useState(course?.cover_ref ?? '')
@@ -87,9 +96,14 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
   const { errors, validate } = useFormValidation(useCallback(() => {
     const next: Record<string, string | null> = {
       name: name.trim() === '' ? '请输入课程名称' : null,
-      semester: semester.trim() === '' ? '请输入学校登记的完整学期名称' : null,
+      semester: selectedSemester ? null : '请选择学校已登记的学期',
       credits:
-        Number.isFinite(Number(credits)) && Number(credits) > 0 ? null : '学分需要是大于 0 的数字',
+        credits.trim() !== '' && Number.isFinite(Number(credits)) && Number(credits) >= 0 && Number(credits) <= 99 ? null : '学分需要是 0 到 99 之间的数字',
+      schedule: schedule.some((slot) =>
+        !Number.isInteger(slot.weekday) || slot.weekday < 1 || slot.weekday > 7 ||
+        slot.period.trim() === '' || Array.from(slot.period.trim()).length > 64 ||
+        Array.from(slot.room?.trim() ?? '').length > 128,
+      ) ? '请为每个时段填写上课时间，时间说明最多 64 字，地点最多 128 字' : null,
       startAt: !parseDateInput(startAt) ? '请选择有效的开课日期' : null,
       endAt:
         !parseDateInput(endAt)
@@ -99,7 +113,7 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
             : null,
     }
     return next
-  }, [credits, endAt, name, semester, startAt]))
+  }, [credits, endAt, name, schedule, selectedSemester, startAt]))
 
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
@@ -114,10 +128,13 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
         description: description.trim(),
         type: Number(type) as CourseType,
         difficulty: Number(difficulty) as TeachingDifficulty,
-        semester: semester.trim(),
+        semester_id: selectedSemester?.id ?? '',
         credits: Number(credits),
-        // 课程表按结构化字段组装,不接受用户手写 JSON
-        schedule: { [SCHEDULE_WEEKDAY_KEY]: weekday, [SCHEDULE_PERIOD_KEY]: period.trim() },
+        schedule: schedule.map((slot) => ({
+          weekday: slot.weekday,
+          period: slot.period.trim(),
+          room: slot.room?.trim() || undefined,
+        })),
         start_at: new Date(`${startAt}T00:00:00`).toISOString(),
         end_at: new Date(`${endAt}T23:59:59.999`).toISOString(),
         // 留空即不设封面:传空串会把「没设过」和「设了个空值」混成一种状态
@@ -148,12 +165,11 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
       endAt,
       name,
       onSaved,
-      period,
-      semester,
+      schedule,
+      selectedSemester,
       startAt,
       type,
       validate,
-      weekday,
     ],
   )
 
@@ -227,21 +243,33 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
                 htmlFor={`${fieldId}-semester`}
                 required
                 error={errors.semester}
-                helper="填写学校登记的完整学期名称,成绩将按此归档"
+                helper={semesters.status === 'error'
+                  ? '读取学校学期失败，请关闭并重新打开课程表单后重试'
+                  : semestersReady
+                    ? '课程使用学校登记的统一学期，成绩按该学期归档'
+                    : '正在读取学校登记的学期'}
               >
-                <Input
+                <Select
                   id={`${fieldId}-semester`}
-                  value={semester}
+                  options={semesterOptions}
+                  value={semesterId}
+                  placeholder={semesters.status === 'empty' ? '请先登记学期' : '请选择学期'}
+                  disabled={busy || !semestersReady || semesterOptions.length === 0}
                   invalid={Boolean(errors.semester)}
-                  onChange={(event) => setSemester(event.target.value)}
+                  onValueChange={setSemesterChoice}
+                  onBlur={() => validate(['semester'])}
                 />
+                {semesters.status === 'error' ? (
+                  <Button variant="ghost" size="sm" onClick={semesters.reload}>重新读取学期</Button>
+                ) : null}
               </FormField>
               <FormField label="学分" htmlFor={`${fieldId}-credits`} required error={errors.credits}>
                 <Input
                   id={`${fieldId}-credits`}
                   type="number"
-                  min="0.5"
-                  step="0.5"
+                  min="0"
+                  max="99"
+                  step="any"
                   value={credits}
                   invalid={Boolean(errors.credits)}
                   onChange={(event) => setCredits(event.target.value)}
@@ -249,27 +277,46 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
               </FormField>
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <FormField label="上课日" htmlFor={`${fieldId}-weekday`}>
-                <Select
-                  id={`${fieldId}-weekday`}
-                  options={WEEKDAYS.map((day) => ({ value: day.value, label: day.label }))}
-                  value={weekday}
-                  onValueChange={setWeekday}
-                />
-              </FormField>
-              <FormField
-                label="上课时间"
-                htmlFor={`${fieldId}-period`}
-                helper="例如 第 3-4 节 或 14:00-15:40"
-              >
-                <Input
-                  id={`${fieldId}-period`}
-                  value={period}
-                  onChange={(event) => setPeriod(event.target.value)}
-                />
-              </FormField>
-            </div>
+            <fieldset className="flex flex-col gap-3" aria-describedby={errors.schedule ? `${fieldId}-schedule-error` : undefined}>
+              <legend className="mb-2 text-sm font-medium">每周上课安排</legend>
+              {schedule.length === 0 ? <p className="text-sm text-muted">暂无固定时段，可按需要添加。</p> : null}
+              {schedule.map((slot, index) => (
+                <div key={index} className="grid gap-3 sm:grid-cols-2">
+                  <FormField label={`时段 ${index + 1} · 上课日`} htmlFor={`${fieldId}-weekday-${index}`}>
+                    <Select
+                      id={`${fieldId}-weekday-${index}`}
+                      options={WEEKDAYS.map((day) => ({ value: day.value, label: day.label }))}
+                      value={String(slot.weekday)}
+                      disabled={busy}
+                      onValueChange={(value) => setSchedule((current) => current.map((item, position) => position === index ? { ...item, weekday: Number(value) } : item))}
+                    />
+                  </FormField>
+                  <FormField label="上课时间" htmlFor={`${fieldId}-period-${index}`} required helper="例如 第 3–4 节 或 14:00–15:40">
+                    <Input
+                      id={`${fieldId}-period-${index}`}
+                      value={slot.period}
+                      disabled={busy}
+                      onChange={(event) => setSchedule((current) => current.map((item, position) => position === index ? { ...item, period: event.target.value } : item))}
+                    />
+                  </FormField>
+                  <FormField label="上课地点" htmlFor={`${fieldId}-room-${index}`}>
+                    <Input
+                      id={`${fieldId}-room-${index}`}
+                      value={slot.room ?? ''}
+                      disabled={busy}
+                      onChange={(event) => setSchedule((current) => current.map((item, position) => position === index ? { ...item, room: event.target.value } : item))}
+                    />
+                  </FormField>
+                  <div className="flex items-end">
+                    <Button type="button" variant="ghost" disabled={busy} aria-label={`移除上课时段 ${index + 1}`} onClick={() => setSchedule((current) => current.filter((_, position) => position !== index))}>
+                      移除此时段
+                    </Button>
+                  </div>
+                </div>
+              ))}
+              <div><Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => setSchedule((current) => [...current, { weekday: 1, period: '' }])}>添加上课时段</Button></div>
+              {errors.schedule ? <p id={`${fieldId}-schedule-error`} role="alert" className="text-sm text-danger">{errors.schedule}</p> : null}
+            </fieldset>
 
             <div className="grid gap-4 sm:grid-cols-2">
               <FormField label="开课日期" htmlFor={`${fieldId}-start`} required error={errors.startAt}>
@@ -340,13 +387,4 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
       </DrawerContent>
     </Drawer>
   )
-}
-
-/**
- * readScheduleString 从课程表对象里读一个字符串字段。
- * schedule 是开放 JSONB:只接受字符串值,其他类型回默认值 —— 不把对象塞进文本控件。
- */
-function readScheduleString(course: Course | undefined, key: string, fallback: string): string {
-  const value = course?.schedule?.[key]
-  return typeof value === 'string' ? value : fallback
 }

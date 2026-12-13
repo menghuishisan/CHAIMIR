@@ -46,7 +46,7 @@ COPY chaimir-hardhat-adapter /usr/local/bin/chaimir-hardhat-adapter
 RUN printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/node /opt/chaimir/evm-hardhat/node_modules/hardhat/dist/src/cli.js "$@"' > /usr/local/bin/hardhat-wrapper \
     && chmod +x /usr/local/bin/chaimir-hardhat-entrypoint /usr/local/bin/chaimir-hardhat-adapter /usr/local/bin/hardhat-wrapper
 
-FROM cgr.dev/chainguard/glibc-dynamic@sha256:d0046044cd28948d3380eb0d98709dc7e63f98161fe7105135e1025650bad17a
+FROM cgr.dev/chainguard/glibc-dynamic@sha256:68079d27b723c7cb2b4dac40e5307b98aaa7269b4d5e1791fafb024d24473edd
 
 LABEL org.opencontainers.image.title="runtime/evm-hardhat"
 LABEL org.opencontainers.image.description="Chaimir Hardhat EVM teaching runtime"

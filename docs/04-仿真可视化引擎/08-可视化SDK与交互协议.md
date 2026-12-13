@@ -95,7 +95,7 @@
 - `render.protocol` 必须是 `teaching-frame`。
 - `render.patterns` 必须是 1~3 个封闭模式声明,每项必须有稳定 `id` 和 `mode`,`mode` 只能取 `graph|chain|tree|matrix|pipeline|lane|chart`。
 - `render.patterns[].roles` 只能用于审核该模式可承担的教学区域,取值为 `primary|evidence|timeline|metrics|trace|checkpoints`,不得在模式数据中另行声明区域布局。
-- `codeTrace` 使用 camelCase,与前端 TypeScript 协议一致;数据库字段 `code_trace` 只存不含源码正文的审核摘要。
+- `codeTrace` 使用 camelCase,与前端 TypeScript 协议一致；完整配置只随 bundle 存储，后端上传校验不复制代码追踪摘要到数据库。
 - `checkpoints` 必须声明检查点 ID 与名称,隔离预览及运行快照中的 `checkpoint_results` 均以这些锚点派生结果；不另设检查点上报接口。
 - manifest JSON 拒绝未知字段和尾随内容,避免同一协议出现兼容别名或灰色扩展。
 
@@ -133,7 +133,7 @@
 
 - 前端运行时自动读取 `state._trace`:高亮 `triggeredLines` 中的行、展示 `variables` 的值、按 `lineMapping` 显示教学注释。
 - 设计边界(只允许单向映射):状态 → 代码行高亮、变量监视、教学注释;**禁止**代码行 → 状态的反向修改(这不是调试器)、禁止断点/单步执行、禁止修改源码后重新执行。
-- `codeTrace` 仅声明教学追踪配置;后端 `Package` 只持久化审核摘要(`CodeTraceAudit`:语言、行数、映射数、变量数,字段定义见 `02-数据模型.md`),源码正文仍随 bundle 保存在对象存储,不得在领域模型上复制第二套传输结构。
+- `codeTrace` 声明教学追踪配置，源码、行映射和变量声明随 bundle 保存在对象存储；后端校验完整配置，审核记录保存校验结果，不在领域模型或数据库复制无业务消费者的摘要。
 - 代码追踪如何参与仿真会话与渲染,见 `05-业务流程与状态机.md` §9。
 
 ---

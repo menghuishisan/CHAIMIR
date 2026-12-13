@@ -33,6 +33,9 @@ func (s *Service) CloneCourse(ctx context.Context, courseID int64, req CloneCour
 	if err != nil {
 		return CourseDTO{}, err
 	}
+	if req.SemesterID <= 0 {
+		return CourseDTO{}, apperr.ErrTeachingCourseInvalid
+	}
 	var clone courseClone
 	var source Course
 	var out CourseDTO
@@ -70,7 +73,7 @@ func (s *Service) CloneCourse(ctx context.Context, courseID int64, req CloneCour
 	targetCommitUnknown := false
 	if err == nil {
 		err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-			if err := s.saveCourseClone(ctx, tx, &clone); err != nil {
+			if err := s.saveCourseClone(ctx, tx, &clone, req.SemesterID.Int64()); err != nil {
 				return err
 			}
 			var err error
@@ -113,10 +116,7 @@ func (s *Service) prepareCourseClone(ctx context.Context, tx TxStore, source Cou
 	if err != nil {
 		return clone, err
 	}
-	schedule, err := jsonx.CloneObjectStrict(source.Schedule)
-	if err != nil {
-		return clone, err
-	}
+	schedule := append([]CourseScheduleSlot{}, source.Schedule...)
 	// 封面由新作者上传，不能继续引用会随源课程替换而删除的对象。
 	clone.course = Course{ID: s.ids.Generate(), TenantID: targetTenantID, TeacherID: teacherID, Name: name, Description: source.Description, Type: source.Type, Difficulty: source.Difficulty, Semester: source.Semester, Credits: source.Credits, Schedule: schedule, StartAt: source.StartAt, EndAt: source.EndAt, InviteCode: inviteCode, Status: CourseStatusDraft, Visibility: CourseVisibilityPrivate}
 	clone.items = make(map[int64][]AssignmentItem)
@@ -248,17 +248,13 @@ func (s *Service) prepareClonedAssignments(ctx context.Context, tx TxStore, sour
 			if assignment.ChapterID > 0 && chapterID == 0 {
 				return apperr.ErrTeachingAssignmentInvalid
 			}
-			penalty, err := jsonx.CloneObjectStrict(assignment.LatePenalty)
-			if err != nil {
-				return err
-			}
-			cloned := Assignment{ID: s.ids.Generate(), TenantID: clone.course.TenantID, CourseID: clone.course.ID, Title: assignment.Title, ChapterID: chapterID, DueAt: assignment.DueAt, MaxAttempts: assignment.MaxAttempts, LatePolicy: assignment.LatePolicy, LatePenalty: penalty, Status: AssignmentStatusDraft}
+			cloned := Assignment{ID: s.ids.Generate(), TenantID: clone.course.TenantID, CourseID: clone.course.ID, Title: assignment.Title, ChapterID: chapterID, DueAt: assignment.DueAt, MaxAttempts: assignment.MaxAttempts, LatePolicy: assignment.LatePolicy, LatePenalty: assignment.LatePenalty, Status: AssignmentStatusDraft}
 			items, err := tx.ListAssignmentItems(ctx, source.TenantID, assignment.ID)
 			if err != nil {
 				return err
 			}
 			for _, item := range items {
-				clone.items[cloned.ID] = append(clone.items[cloned.ID], AssignmentItem{ID: s.ids.Generate(), TenantID: clone.course.TenantID, AssignmentID: cloned.ID, ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, Seq: item.Seq})
+				clone.items[cloned.ID] = append(clone.items[cloned.ID], AssignmentItem{TenantID: clone.course.TenantID, AssignmentID: cloned.ID, ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, Seq: item.Seq})
 			}
 			clone.assignments = append(clone.assignments, cloned)
 		}
@@ -268,7 +264,13 @@ func (s *Service) prepareClonedAssignments(ctx context.Context, tx TxStore, sour
 	}
 }
 
-func (s *Service) saveCourseClone(ctx context.Context, tx TxStore, clone *courseClone) error {
+func (s *Service) saveCourseClone(ctx context.Context, tx TxStore, clone *courseClone, semesterID int64) error {
+	semesterName, err := tx.GetSemesterByID(ctx, clone.course.TenantID, semesterID)
+	if err != nil {
+		return err
+	}
+	clone.course.SemesterID = semesterID
+	clone.course.Semester = semesterName
 	course, err := tx.CreateCourse(ctx, clone.course)
 	if err != nil {
 		return err

@@ -6,7 +6,7 @@ FROM ${GO_BUILDER_IMAGE} AS normalizer-build
 COPY normalize_result.go /src/normalize_result.go
 RUN go build -trimpath -ldflags "-s -w" -o /out/normalize-result /src/normalize_result.go
 
-FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 LABEL org.opencontainers.image.title="base/judge-min"
 LABEL org.opencontainers.image.description="Chaimir minimal judge runner base image"
@@ -14,7 +14,7 @@ LABEL org.opencontainers.image.description="Chaimir minimal judge runner base im
 # 安装证书和基础 shell 工具,满足判题执行器拉取受控依赖与执行脚本的最小需要。
 USER root
 COPY --from=normalizer-build /out/normalize-result /usr/local/bin/normalize-result
-RUN apk add --no-cache ca-certificates=20260611-r0 bash coreutils openssl=3.5.8-r0 \
+RUN apk add --no-cache ca-certificates=20261020-r0 bash coreutils openssl=3.5.10-r0 \
     && addgroup -S chaimir \
     && adduser -S -G chaimir -h /workspace chaimir \
     && chmod 0755 /usr/local/bin/normalize-result

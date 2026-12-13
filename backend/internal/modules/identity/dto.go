@@ -171,13 +171,13 @@ type TenantDTO struct {
 	LogoRef    string     `json:"logo_ref,omitempty"`
 	// LogoImage 是校徽的 data URI,只在租户配置读取时填充(见 service_brand.go 说明);
 	// 平台租户列表不渲染徽记,故那里保持为空,不为每一行去读一次对象存储。
-	LogoImage            string         `json:"logo_image,omitempty"`
-	DisplayName          string         `json:"display_name,omitempty"`
-	FeatureFlags         map[string]any `json:"feature_flags"`
-	AuthMode             int16          `json:"auth_mode"`
-	EnableActivationCode bool           `json:"enable_activation_code"`
-	CreatedAt            string         `json:"created_at"`
-	UpdatedAt            string         `json:"updated_at"`
+	LogoImage            string   `json:"logo_image,omitempty"`
+	DisplayName          string   `json:"display_name,omitempty"`
+	EnabledModules       []string `json:"enabled_modules"`
+	AuthMode             int16    `json:"auth_mode"`
+	EnableActivationCode bool     `json:"enable_activation_code"`
+	CreatedAt            string   `json:"created_at"`
+	UpdatedAt            string   `json:"updated_at"`
 }
 
 // TenantApprovalResponse 返回审核创建的租户和首个管理员激活码。
@@ -192,14 +192,13 @@ type CASLoginURLResponse struct {
 }
 
 type TenantConfigRequest struct {
-	DisplayName          string         `json:"display_name"`
-	FeatureFlags         map[string]any `json:"feature_flags"`
-	AuthMode             int16          `json:"auth_mode"`
-	EnableActivationCode bool           `json:"enable_activation_code"`
+	DisplayName          string   `json:"display_name"`
+	EnabledModules       []string `json:"enabled_modules"`
+	AuthMode             int16    `json:"auth_mode"`
+	EnableActivationCode bool     `json:"enable_activation_code"`
 }
 
 type SSOConfigDTO struct {
-	ID         ids.ID         `json:"id"`
 	TenantID   ids.ID         `json:"tenant_id"`
 	Type       int16          `json:"type"`
 	Config     map[string]any `json:"config"`
@@ -271,17 +270,15 @@ type CreateAccountRequest struct {
 	No              string `json:"no"`
 	BaseIdentity    int16  `json:"base_identity"`
 	OrgID           ids.ID `json:"org_id"`
-	EnrollmentYear  int16  `json:"enrollment_year,omitempty"`
 	Title           string `json:"title,omitempty"`
 	InitialPassword string `json:"initial_password,omitempty"`
 	UseActivation   bool   `json:"use_activation"`
 }
 
 type UpdateAccountRequest struct {
-	Name           string `json:"name"`
-	OrgID          ids.ID `json:"org_id"`
-	EnrollmentYear int16  `json:"enrollment_year,omitempty"`
-	Title          string `json:"title,omitempty"`
+	Name  string `json:"name"`
+	OrgID ids.ID `json:"org_id"`
+	Title string `json:"title,omitempty"`
 }
 
 type AdminResetPasswordRequest struct {
@@ -318,7 +315,6 @@ type ImportBatchDTO struct {
 	Total      int32  `json:"total"`
 	Success    int32  `json:"success"`
 	Failed     int32  `json:"failed"`
-	Status     int16  `json:"status"`
 	CreatedAt  string `json:"created_at"`
 }
 

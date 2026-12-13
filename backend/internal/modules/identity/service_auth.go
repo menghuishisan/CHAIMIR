@@ -319,7 +319,7 @@ func (s *Service) Activate(ctx context.Context, req ActivateRequest) (LoginRespo
 		}
 		return LoginResponse{}, apperr.ErrInternal.WithCause(err)
 	}
-	if code.Status != ActivationStatusActive || !timex.Now().Before(code.ExpireAt) {
+	if !timex.Now().Before(code.ExpireAt) {
 		return LoginResponse{}, apperr.ErrIdentityActivationInvalid
 	}
 	if !tenantAllowedForDeployment(code.TenantID, s.deploy) {
@@ -347,10 +347,17 @@ func (s *Service) Activate(ctx context.Context, req ActivateRequest) (LoginRespo
 		if account.Status != AccountStatusPending {
 			return apperr.ErrIdentityActivationInvalid
 		}
-		if err := tx.UseActivationCode(ctx, code.TenantID, code.ID); err != nil {
+		if _, err := tx.UpdateAccountPassword(ctx, code.AccountID, code.TenantID, passwordHash, false, AccountStatusActive); err != nil {
 			return err
 		}
-		if _, err := tx.UpdateAccountPassword(ctx, code.AccountID, code.TenantID, passwordHash, false, AccountStatusActive); err != nil {
+		consumed, err := tx.ConsumeActivationCode(ctx, code.TenantID, code.AccountID, hash)
+		if err != nil {
+			return err
+		}
+		if consumed != 1 {
+			return apperr.ErrIdentityActivationInvalid
+		}
+		if err := tx.DeleteActivationCodesForAccount(ctx, code.TenantID, code.AccountID); err != nil {
 			return err
 		}
 		return s.auditCredentialChange(ctx, code.TenantID, code.AccountID, "account.activate")
@@ -572,10 +579,10 @@ func (s *Service) createPlatformSession(ctx context.Context, tx TxStore, adminID
 	return LoginResponse{AccessToken: access, RefreshToken: refresh}, nil
 }
 
-func (s *Service) newRefreshToken() (token, hash string, err error) {
+func (s *Service) newRefreshToken() (token string, hash []byte, err error) {
 	token, err = crypto.RandomToken(48)
 	if err != nil {
-		return "", "", err
+		return "", nil, err
 	}
 	hash, err = s.hashSecret(token)
 	return token, hash, err

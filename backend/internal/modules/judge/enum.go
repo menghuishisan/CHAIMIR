@@ -2,6 +2,12 @@
 package judge
 
 const (
+	JudgeSourceScopeTeaching   int16 = 1
+	JudgeSourceScopeExperiment int16 = 2
+	JudgeSourceScopeContest    int16 = 3
+)
+
+const (
 	// JudgerTypeTestcase 表示测试用例判题。
 	JudgerTypeTestcase int16 = 1
 	// JudgerTypeOnchainAssert 表示链上状态断言。
@@ -72,4 +78,9 @@ const (
 	ProgressStageDone = "判题完成"
 	// ProgressStageFailed 表示判题任务执行失败。
 	ProgressStageFailed = "判题失败"
+)
+
+const (
+	judgeEventSubjectCompleted int16 = 1
+	judgeEventSubjectFailed    int16 = 2
 )

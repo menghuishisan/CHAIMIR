@@ -9,17 +9,17 @@ import (
 )
 
 type AcademicWarning struct {
-	ID                  int64              `json:"id"`
 	TenantID            int64              `json:"tenant_id"`
 	StudentID           int64              `json:"student_id"`
 	SemesterID          int64              `json:"semester_id"`
 	Type                int16              `json:"type"`
-	Detail              []byte             `json:"detail"`
+	FailedCount         pgtype.Int4        `json:"failed_count"`
+	Gpa                 pgtype.Numeric     `json:"gpa"`
 	Status              int16              `json:"status"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
 	NotifyTraceID       string             `json:"notify_trace_id"`
 	NotifyStatus        int16              `json:"notify_status"`
-	NotifyAttempts      int64              `json:"notify_attempts"`
+	NotifyAttempts      int32              `json:"notify_attempts"`
 	NotifyLeaseToken    string             `json:"notify_lease_token"`
 	NotifyLeaseUntil    pgtype.Timestamptz `json:"notify_lease_until"`
 	NotifyNextAttemptAt pgtype.Timestamptz `json:"notify_next_attempt_at"`
@@ -41,18 +41,16 @@ type GradeAppeal struct {
 }
 
 type GradeLevelConfig struct {
-	ID           int64              `json:"id"`
-	TenantID     int64              `json:"tenant_id"`
-	Name         string             `json:"name"`
-	Mapping      []byte             `json:"mapping"`
-	WarningRules []byte             `json:"warning_rules"`
-	IsDefault    bool               `json:"is_default"`
-	CreatedAt    pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+	ID        int64          `json:"id"`
+	TenantID  int64          `json:"tenant_id"`
+	Name      string         `json:"name"`
+	Mapping   []byte         `json:"mapping"`
+	FailCount int32          `json:"fail_count"`
+	MinGpa    pgtype.Numeric `json:"min_gpa"`
+	IsDefault bool           `json:"is_default"`
 }
 
 type GradeLockOutbox struct {
-	ID         int64              `json:"id"`
 	Revision   int64              `json:"revision"`
 	TenantID   int64              `json:"tenant_id"`
 	ReviewID   int64              `json:"review_id"`
@@ -64,7 +62,7 @@ type GradeLockOutbox struct {
 	RetryCount int32              `json:"retry_count"`
 	LastError  pgtype.Text        `json:"last_error"`
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+	FailedAt   pgtype.Timestamptz `json:"failed_at"`
 	LeaseToken string             `json:"lease_token"`
 	LeaseUntil pgtype.Timestamptz `json:"lease_until"`
 }
@@ -73,41 +71,19 @@ type GradeReview struct {
 	ID          int64              `json:"id"`
 	TenantID    int64              `json:"tenant_id"`
 	CourseID    int64              `json:"course_id"`
-	SemesterID  pgtype.Int8        `json:"semester_id"`
+	SemesterID  int64              `json:"semester_id"`
 	SubmitterID int64              `json:"submitter_id"`
 	ReviewerID  pgtype.Int8        `json:"reviewer_id"`
 	Status      int16              `json:"status"`
-	IsLocked    bool               `json:"is_locked"`
 	Comment     pgtype.Text        `json:"comment"`
 	SubmittedAt pgtype.Timestamptz `json:"submitted_at"`
 	ReviewedAt  pgtype.Timestamptz `json:"reviewed_at"`
-}
-
-type Semester struct {
-	ID        int64       `json:"id"`
-	TenantID  int64       `json:"tenant_id"`
-	Name      string      `json:"name"`
-	StartDate pgtype.Date `json:"start_date"`
-	EndDate   pgtype.Date `json:"end_date"`
-	IsCurrent bool        `json:"is_current"`
-}
-
-type StudentSemesterGrade struct {
-	ID            int64              `json:"id"`
-	TenantID      int64              `json:"tenant_id"`
-	StudentID     int64              `json:"student_id"`
-	SemesterID    int64              `json:"semester_id"`
-	TotalCredits  pgtype.Numeric     `json:"total_credits"`
-	Gpa           pgtype.Numeric     `json:"gpa"`
-	CumulativeGpa pgtype.Numeric     `json:"cumulative_gpa"`
-	ComputedAt    pgtype.Timestamptz `json:"computed_at"`
 }
 
 type TranscriptRecord struct {
 	ID          int64              `json:"id"`
 	TenantID    int64              `json:"tenant_id"`
 	StudentID   int64              `json:"student_id"`
-	Scope       int16              `json:"scope"`
 	SemesterID  pgtype.Int8        `json:"semester_id"`
 	PdfRef      string             `json:"pdf_ref"`
 	GeneratedAt pgtype.Timestamptz `json:"generated_at"`

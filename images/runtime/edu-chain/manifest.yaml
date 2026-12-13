@@ -30,10 +30,14 @@ env_keys:
 data_driven: true
 capabilities:
   provides:
-    - chain-runtime
-    - teaching-consensus
-    - protocol-visualization
-    - static-runtime
+    - name: chain-runtime
+      version: "1"
+    - name: teaching-consensus
+      version: "1"
+    - name: protocol-visualization
+      version: "1"
+    - name: static-runtime
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

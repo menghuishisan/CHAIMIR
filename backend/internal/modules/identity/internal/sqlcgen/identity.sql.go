@@ -7,15 +7,16 @@ package sqlcgen
 
 import (
 	"context"
+	"net/netip"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const activateSSOAccount = `-- name: ActivateSSOAccount :one
 UPDATE account
-SET status = 2, activated_at = COALESCE(activated_at, now()), updated_at = now()
-WHERE id = $1 AND tenant_id = $2 AND status = 1 AND deleted_at IS NULL
-RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, deleted_at, created_at, updated_at
+SET status = 2, activated_at = COALESCE(activated_at, now())
+WHERE id = $1 AND tenant_id = $2 AND status = 1
+RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, created_at
 `
 
 type ActivateSSOAccountParams struct {
@@ -23,9 +24,25 @@ type ActivateSSOAccountParams struct {
 	TenantID int64 `json:"tenant_id"`
 }
 
-func (q *Queries) ActivateSSOAccount(ctx context.Context, arg ActivateSSOAccountParams) (Account, error) {
+type ActivateSSOAccountRow struct {
+	ID             int64              `json:"id"`
+	TenantID       int64              `json:"tenant_id"`
+	PhoneEnc       []byte             `json:"phone_enc"`
+	PhoneHash      []byte             `json:"phone_hash"`
+	PasswordHash   pgtype.Text        `json:"password_hash"`
+	Name           string             `json:"name"`
+	BaseIdentity   int16              `json:"base_identity"`
+	Status         int16              `json:"status"`
+	MustChangePwd  bool               `json:"must_change_pwd"`
+	PwdFailedCount int16              `json:"pwd_failed_count"`
+	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
+	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) ActivateSSOAccount(ctx context.Context, arg ActivateSSOAccountParams) (ActivateSSOAccountRow, error) {
 	row := q.db.QueryRow(ctx, activateSSOAccount, arg.ID, arg.TenantID)
-	var i Account
+	var i ActivateSSOAccountRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -39,18 +56,16 @@ func (q *Queries) ActivateSSOAccount(ctx context.Context, arg ActivateSSOAccount
 		&i.PwdFailedCount,
 		&i.LockedUntil,
 		&i.ActivatedAt,
-		&i.DeletedAt,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const approveTenantApplication = `-- name: ApproveTenantApplication :one
 UPDATE tenant_application
-SET status = $2, reviewed_by = $3, tenant_id = $4, updated_at = now()
+SET status = $2, reviewed_by = $3, tenant_id = $4, reviewed_at = now()
 WHERE id = $1 AND status = 1
-RETURNING id, school_name, school_type, contact_name, contact_phone, contact_email, status, reject_reason, reviewed_by, tenant_id, created_at, updated_at
+RETURNING id, school_name, school_type, contact_name, contact_phone_enc, contact_phone_hash, contact_email_enc, contact_email_hash, status, reject_reason, reviewed_by, tenant_id, submitted_at, reviewed_at
 `
 
 type ApproveTenantApplicationParams struct {
@@ -73,27 +88,29 @@ func (q *Queries) ApproveTenantApplication(ctx context.Context, arg ApproveTenan
 		&i.SchoolName,
 		&i.SchoolType,
 		&i.ContactName,
-		&i.ContactPhone,
-		&i.ContactEmail,
+		&i.ContactPhoneEnc,
+		&i.ContactPhoneHash,
+		&i.ContactEmailEnc,
+		&i.ContactEmailHash,
 		&i.Status,
 		&i.RejectReason,
 		&i.ReviewedBy,
 		&i.TenantID,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.SubmittedAt,
+		&i.ReviewedAt,
 	)
 	return i, err
 }
 
 const archiveClassesByEnrollmentYear = `-- name: ArchiveClassesByEnrollmentYear :exec
-UPDATE class
+UPDATE organization_unit
 SET status = 2
-WHERE tenant_id = $1 AND enrollment_year = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND kind = 3 AND enrollment_year = $2 AND is_deleted = false
 `
 
 type ArchiveClassesByEnrollmentYearParams struct {
-	TenantID       int64 `json:"tenant_id"`
-	EnrollmentYear int16 `json:"enrollment_year"`
+	TenantID       int64       `json:"tenant_id"`
+	EnrollmentYear pgtype.Int2 `json:"enrollment_year"`
 }
 
 func (q *Queries) ArchiveClassesByEnrollmentYear(ctx context.Context, arg ArchiveClassesByEnrollmentYearParams) error {
@@ -102,16 +119,17 @@ func (q *Queries) ArchiveClassesByEnrollmentYear(ctx context.Context, arg Archiv
 }
 
 const archiveStudentAccountsByEnrollmentYear = `-- name: ArchiveStudentAccountsByEnrollmentYear :exec
-UPDATE account
-SET status = 4, updated_at = now()
-FROM account_profile
-WHERE account.id = account_profile.account_id
-  AND account.tenant_id = account_profile.tenant_id
+UPDATE account AS account
+SET status = 4
+FROM organization_unit AS class
+WHERE class.tenant_id = account.tenant_id
+  AND class.id = account.org_unit_id
+  AND class.kind = 3
+  AND class.enrollment_year = $2
+  AND class.is_deleted = false
   AND account.tenant_id = $1
-  AND account_profile.enrollment_year = $2
   AND account.base_identity = 1
   AND account.status = 2
-  AND account.deleted_at IS NULL
 `
 
 type ArchiveStudentAccountsByEnrollmentYearParams struct {
@@ -126,14 +144,12 @@ func (q *Queries) ArchiveStudentAccountsByEnrollmentYear(ctx context.Context, ar
 
 const batchGetAccounts = `-- name: BatchGetAccounts :many
 SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.deleted_at, a.created_at, a.updated_at,
-       p.no, p.org_id, p.enrollment_year, p.title,
-       COALESCE(array_agg(ar.role ORDER BY ar.role) FILTER (WHERE ar.role IS NOT NULL), ARRAY[]::smallint[])::smallint[] AS roles
+       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
+       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
+       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
 FROM account a
-LEFT JOIN account_profile p ON p.account_id = a.id AND p.tenant_id = a.tenant_id
-LEFT JOIN account_role ar ON ar.account_id = a.id AND ar.tenant_id = a.tenant_id
-WHERE a.id = ANY($1::bigint[]) AND a.tenant_id = $2 AND a.deleted_at IS NULL
-GROUP BY a.id, p.no, p.org_id, p.enrollment_year, p.title
+LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3
+WHERE a.id = ANY($1::bigint[]) AND a.tenant_id = $2 AND a.status <> 5
 `
 
 type BatchGetAccountsParams struct {
@@ -145,7 +161,7 @@ type BatchGetAccountsRow struct {
 	ID             int64              `json:"id"`
 	TenantID       int64              `json:"tenant_id"`
 	PhoneEnc       []byte             `json:"phone_enc"`
-	PhoneHash      string             `json:"phone_hash"`
+	PhoneHash      []byte             `json:"phone_hash"`
 	PasswordHash   pgtype.Text        `json:"password_hash"`
 	Name           string             `json:"name"`
 	BaseIdentity   int16              `json:"base_identity"`
@@ -154,11 +170,9 @@ type BatchGetAccountsRow struct {
 	PwdFailedCount int16              `json:"pwd_failed_count"`
 	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
 	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 	No             pgtype.Text        `json:"no"`
-	OrgID          pgtype.Int8        `json:"org_id"`
+	OrgID          int64              `json:"org_id"`
 	EnrollmentYear pgtype.Int2        `json:"enrollment_year"`
 	Title          pgtype.Text        `json:"title"`
 	Roles          []int16            `json:"roles"`
@@ -186,9 +200,7 @@ func (q *Queries) BatchGetAccounts(ctx context.Context, arg BatchGetAccountsPara
 			&i.PwdFailedCount,
 			&i.LockedUntil,
 			&i.ActivatedAt,
-			&i.DeletedAt,
 			&i.CreatedAt,
-			&i.UpdatedAt,
 			&i.No,
 			&i.OrgID,
 			&i.EnrollmentYear,
@@ -239,16 +251,16 @@ func (q *Queries) BatchGetPlatformAdminNames(ctx context.Context, ids []int64) (
 
 const claimTenantProvisionOutbox = `-- name: ClaimTenantProvisionOutbox :one
 WITH candidate AS MATERIALIZED (
-    SELECT o.id
+    SELECT o.tenant_id
     FROM tenant_provision_outbox o
     WHERE o.status = 1
        OR (o.status = 4 AND (o.next_attempt_at <= statement_timestamp() OR o.retry_count >= $1::int))
        OR (o.status = 2 AND o.lease_until <= statement_timestamp())
-    ORDER BY COALESCE(o.next_attempt_at, o.lease_until, o.created_at), o.id
+    ORDER BY COALESCE(o.next_attempt_at, o.lease_until, o.created_at), o.tenant_id
     LIMIT 1
     FOR UPDATE SKIP LOCKED
 ), claim_clock AS MATERIALIZED (
-    SELECT candidate.id, clock_timestamp() AS claimed_at FROM candidate
+    SELECT candidate.tenant_id, clock_timestamp() AS claimed_at FROM candidate
 )
 UPDATE tenant_provision_outbox AS outbox
 SET status = CASE WHEN outbox.retry_count >= $1::int THEN 5 ELSE 2 END,
@@ -256,12 +268,13 @@ SET status = CASE WHEN outbox.retry_count >= $1::int THEN 5 ELSE 2 END,
     last_error = CASE WHEN outbox.status = 2 AND outbox.retry_count >= $1::int
         THEN COALESCE(outbox.last_error, 'provision lease expired after retry limit') ELSE outbox.last_error END,
     next_attempt_at = NULL,
-    updated_at = claim_clock.claimed_at,
     lease_token = CASE WHEN outbox.retry_count >= $1::int THEN '' ELSE $2::varchar END,
     lease_until = CASE WHEN outbox.retry_count < $1::int THEN claim_clock.claimed_at + $3::bigint * interval '1 millisecond' END
 FROM claim_clock
-WHERE outbox.id = claim_clock.id
-RETURNING outbox.id, outbox.tenant_id, outbox.deploy_mode, outbox.trace_id, outbox.provisioned_at, outbox.status, outbox.retry_count, outbox.last_error, outbox.created_at, outbox.updated_at, outbox.lease_token, outbox.lease_until, outbox.next_attempt_at
+WHERE outbox.tenant_id = claim_clock.tenant_id
+RETURNING outbox.tenant_id, (SELECT t.deploy_mode FROM tenant t WHERE t.id = outbox.tenant_id)::smallint AS deploy_mode,
+          outbox.trace_id, outbox.status, outbox.retry_count, outbox.last_error, outbox.created_at,
+          outbox.lease_token, outbox.lease_until, outbox.next_attempt_at
 `
 
 type ClaimTenantProvisionOutboxParams struct {
@@ -270,20 +283,30 @@ type ClaimTenantProvisionOutboxParams struct {
 	LeaseMs     int64  `json:"lease_ms"`
 }
 
-func (q *Queries) ClaimTenantProvisionOutbox(ctx context.Context, arg ClaimTenantProvisionOutboxParams) (TenantProvisionOutbox, error) {
+type ClaimTenantProvisionOutboxRow struct {
+	TenantID      int64              `json:"tenant_id"`
+	DeployMode    int16              `json:"deploy_mode"`
+	TraceID       string             `json:"trace_id"`
+	Status        int16              `json:"status"`
+	RetryCount    int32              `json:"retry_count"`
+	LastError     pgtype.Text        `json:"last_error"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	NextAttemptAt pgtype.Timestamptz `json:"next_attempt_at"`
+}
+
+func (q *Queries) ClaimTenantProvisionOutbox(ctx context.Context, arg ClaimTenantProvisionOutboxParams) (ClaimTenantProvisionOutboxRow, error) {
 	row := q.db.QueryRow(ctx, claimTenantProvisionOutbox, arg.MaxAttempts, arg.LeaseToken, arg.LeaseMs)
-	var i TenantProvisionOutbox
+	var i ClaimTenantProvisionOutboxRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.DeployMode,
 		&i.TraceID,
-		&i.ProvisionedAt,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 		&i.NextAttemptAt,
@@ -292,7 +315,7 @@ func (q *Queries) ClaimTenantProvisionOutbox(ctx context.Context, arg ClaimTenan
 }
 
 const classExists = `-- name: ClassExists :one
-SELECT EXISTS(SELECT 1 FROM class WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL)
+SELECT EXISTS(SELECT 1 FROM organization_unit WHERE id = $1 AND tenant_id = $2 AND kind = 3 AND is_deleted = false)
 `
 
 type ClassExistsParams struct {
@@ -308,7 +331,7 @@ func (q *Queries) ClassExists(ctx context.Context, arg ClassExistsParams) (bool,
 }
 
 const clearPasswordFailure = `-- name: ClearPasswordFailure :exec
-UPDATE account SET pwd_failed_count = 0, locked_until = NULL, updated_at = now()
+UPDATE account SET pwd_failed_count = 0, locked_until = NULL
 WHERE id = $1 AND tenant_id = $2
 `
 
@@ -322,15 +345,103 @@ func (q *Queries) ClearPasswordFailure(ctx context.Context, arg ClearPasswordFai
 	return err
 }
 
+const completeImportBatch = `-- name: CompleteImportBatch :one
+UPDATE import_batch SET submitted_at = now(), rows = NULL, result = $4
+WHERE id = $1 AND tenant_id = $2 AND operator_id = $3 AND submitted_at IS NULL AND expire_at > now()
+RETURNING id, tenant_id, operator_id, target_type, file_name,
+       jsonb_array_length(result)::int AS total,
+       (SELECT count(*)::int FROM jsonb_array_elements(result) AS row WHERE COALESCE(row->>'error', '') = '') AS success,
+       (SELECT count(*)::int FROM jsonb_array_elements(result) AS row WHERE COALESCE(row->>'error', '') <> '') AS failed,
+       submitted_at AS created_at
+`
+
+type CompleteImportBatchParams struct {
+	ID         int64  `json:"id"`
+	TenantID   int64  `json:"tenant_id"`
+	OperatorID int64  `json:"operator_id"`
+	Result     []byte `json:"result"`
+}
+
+type CompleteImportBatchRow struct {
+	ID         int64              `json:"id"`
+	TenantID   int64              `json:"tenant_id"`
+	OperatorID int64              `json:"operator_id"`
+	TargetType int16              `json:"target_type"`
+	FileName   string             `json:"file_name"`
+	Total      int32              `json:"total"`
+	Success    int32              `json:"success"`
+	Failed     int32              `json:"failed"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) CompleteImportBatch(ctx context.Context, arg CompleteImportBatchParams) (CompleteImportBatchRow, error) {
+	row := q.db.QueryRow(ctx, completeImportBatch,
+		arg.ID,
+		arg.TenantID,
+		arg.OperatorID,
+		arg.Result,
+	)
+	var i CompleteImportBatchRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OperatorID,
+		&i.TargetType,
+		&i.FileName,
+		&i.Total,
+		&i.Success,
+		&i.Failed,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const consumeActivationCode = `-- name: ConsumeActivationCode :execrows
+DELETE FROM activation_code
+WHERE tenant_id = $1 AND account_id = $2 AND code_hash = $3 AND expire_at > now()
+`
+
+type ConsumeActivationCodeParams struct {
+	TenantID  int64  `json:"tenant_id"`
+	AccountID int64  `json:"account_id"`
+	CodeHash  []byte `json:"code_hash"`
+}
+
+func (q *Queries) ConsumeActivationCode(ctx context.Context, arg ConsumeActivationCodeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeActivationCode, arg.TenantID, arg.AccountID, arg.CodeHash)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const consumeSMSCode = `-- name: ConsumeSMSCode :execrows
+DELETE FROM sms_code
+WHERE tenant_id = $1 AND phone_hash = $2 AND scene = $3
+`
+
+type ConsumeSMSCodeParams struct {
+	TenantID  int64  `json:"tenant_id"`
+	PhoneHash []byte `json:"phone_hash"`
+	Scene     int16  `json:"scene"`
+}
+
+func (q *Queries) ConsumeSMSCode(ctx context.Context, arg ConsumeSMSCodeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeSMSCode, arg.TenantID, arg.PhoneHash, arg.Scene)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countAccountsByStatus = `-- name: CountAccountsByStatus :many
 SELECT a.status, COUNT(*)::bigint AS count
 FROM account a
-LEFT JOIN account_profile p ON p.account_id = a.id AND p.tenant_id = a.tenant_id
-WHERE a.tenant_id = $1 AND a.deleted_at IS NULL
+WHERE a.tenant_id = $1 AND a.status <> 5
   AND ($2::smallint = 0 OR a.base_identity = $2::smallint)
-  AND ($3::bigint = 0 OR p.org_id = $3::bigint)
-  AND ($4::text = '' OR a.name ILIKE '%' || $4::text || '%' OR p.no ILIKE '%' || $4::text || '%'
-       OR ($5::text <> '' AND a.phone_hash = $5::text))
+  AND ($3::bigint = 0 OR a.org_unit_id = $3::bigint)
+  AND ($4::text = '' OR a.name ILIKE '%' || $4::text || '%' OR a.no ILIKE '%' || $4::text || '%'
+       OR (COALESCE(octet_length($5::bytea), 0) = 32 AND a.phone_hash = $5::bytea))
 GROUP BY a.status
 `
 
@@ -339,7 +450,7 @@ type CountAccountsByStatusParams struct {
 	BaseIdentity int16  `json:"base_identity"`
 	ClassID      int64  `json:"class_id"`
 	Keyword      string `json:"keyword"`
-	PhoneHash    string `json:"phone_hash"`
+	PhoneHash    []byte `json:"phone_hash"`
 }
 
 type CountAccountsByStatusRow struct {
@@ -374,23 +485,12 @@ func (q *Queries) CountAccountsByStatus(ctx context.Context, arg CountAccountsBy
 	return items, nil
 }
 
-const countActiveRoleAccounts = `-- name: CountActiveRoleAccounts :one
-SELECT COUNT(DISTINCT a.id)
-FROM account a
-JOIN account_role ar ON ar.tenant_id = a.tenant_id AND ar.account_id = a.id
-WHERE a.tenant_id = $1
-  AND ar.role = $2
-  AND a.status = 2
-  AND a.deleted_at IS NULL
+const countActiveSchoolAdmins = `-- name: CountActiveSchoolAdmins :one
+SELECT COUNT(*) FROM account WHERE tenant_id = $1 AND is_school_admin AND status = 2
 `
 
-type CountActiveRoleAccountsParams struct {
-	TenantID int64 `json:"tenant_id"`
-	Role     int16 `json:"role"`
-}
-
-func (q *Queries) CountActiveRoleAccounts(ctx context.Context, arg CountActiveRoleAccountsParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countActiveRoleAccounts, arg.TenantID, arg.Role)
+func (q *Queries) CountActiveSchoolAdmins(ctx context.Context, tenantID int64) (int64, error) {
+	row := q.db.QueryRow(ctx, countActiveSchoolAdmins, tenantID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -399,21 +499,20 @@ func (q *Queries) CountActiveRoleAccounts(ctx context.Context, arg CountActiveRo
 const countClassStudents = `-- name: CountClassStudents :one
 SELECT count(*)
 FROM account a
-JOIN account_profile p ON p.account_id = a.id AND p.tenant_id = a.tenant_id
 WHERE a.tenant_id = $1
-  AND p.org_id = $2
+  AND a.org_unit_id = $2
   AND a.base_identity = 1
   AND a.status = 2
-  AND a.deleted_at IS NULL
+  AND a.status <> 5
 `
 
 type CountClassStudentsParams struct {
-	TenantID int64 `json:"tenant_id"`
-	OrgID    int64 `json:"org_id"`
+	TenantID  int64       `json:"tenant_id"`
+	OrgUnitID pgtype.Int8 `json:"org_unit_id"`
 }
 
 func (q *Queries) CountClassStudents(ctx context.Context, arg CountClassStudentsParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countClassStudents, arg.TenantID, arg.OrgID)
+	row := q.db.QueryRow(ctx, countClassStudents, arg.TenantID, arg.OrgUnitID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -437,8 +536,8 @@ func (q *Queries) CountLoginFailures(ctx context.Context, arg CountLoginFailures
 }
 
 const countPendingImportPreviews = `-- name: CountPendingImportPreviews :one
-SELECT COUNT(*)::bigint FROM import_preview
-WHERE tenant_id = $1 AND operator_id = $2 AND target_type = $3 AND status = 1 AND expire_at > now()
+SELECT COUNT(*)::bigint FROM import_batch
+WHERE tenant_id = $1 AND operator_id = $2 AND target_type = $3 AND submitted_at IS NULL AND expire_at > now()
 `
 
 type CountPendingImportPreviewsParams struct {
@@ -488,25 +587,58 @@ func (q *Queries) CountTenantsByStatus(ctx context.Context, keyword string) ([]C
 }
 
 const createAccount = `-- name: CreateAccount :one
-INSERT INTO account (id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, activated_at, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), now())
-RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, deleted_at, created_at, updated_at
+WITH created AS (
+    INSERT INTO account AS a (id,tenant_id,phone_enc,phone_hash,password_hash,name,base_identity,status,must_change_pwd,activated_at,is_school_admin,no,org_unit_id,title)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+    RETURNING a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.is_school_admin, a.no, a.org_unit_id, a.org_unit_kind, a.title, a.status, a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at
+)
+SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
+       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
+       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
+       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
+FROM created a
+LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3
 `
 
 type CreateAccountParams struct {
 	ID            int64              `json:"id"`
 	TenantID      int64              `json:"tenant_id"`
 	PhoneEnc      []byte             `json:"phone_enc"`
-	PhoneHash     string             `json:"phone_hash"`
+	PhoneHash     []byte             `json:"phone_hash"`
 	PasswordHash  pgtype.Text        `json:"password_hash"`
 	Name          string             `json:"name"`
 	BaseIdentity  int16              `json:"base_identity"`
 	Status        int16              `json:"status"`
 	MustChangePwd bool               `json:"must_change_pwd"`
 	ActivatedAt   pgtype.Timestamptz `json:"activated_at"`
+	IsSchoolAdmin bool               `json:"is_school_admin"`
+	No            pgtype.Text        `json:"no"`
+	OrgID         pgtype.Int8        `json:"org_id"`
+	Title         pgtype.Text        `json:"title"`
 }
 
-func (q *Queries) CreateAccount(ctx context.Context, arg CreateAccountParams) (Account, error) {
+type CreateAccountRow struct {
+	ID             int64              `json:"id"`
+	TenantID       int64              `json:"tenant_id"`
+	PhoneEnc       []byte             `json:"phone_enc"`
+	PhoneHash      []byte             `json:"phone_hash"`
+	PasswordHash   pgtype.Text        `json:"password_hash"`
+	Name           string             `json:"name"`
+	BaseIdentity   int16              `json:"base_identity"`
+	Status         int16              `json:"status"`
+	MustChangePwd  bool               `json:"must_change_pwd"`
+	PwdFailedCount int16              `json:"pwd_failed_count"`
+	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
+	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	No             pgtype.Text        `json:"no"`
+	OrgID          int64              `json:"org_id"`
+	EnrollmentYear pgtype.Int2        `json:"enrollment_year"`
+	Title          pgtype.Text        `json:"title"`
+	Roles          []int16            `json:"roles"`
+}
+
+func (q *Queries) CreateAccount(ctx context.Context, arg CreateAccountParams) (CreateAccountRow, error) {
 	row := q.db.QueryRow(ctx, createAccount,
 		arg.ID,
 		arg.TenantID,
@@ -518,8 +650,12 @@ func (q *Queries) CreateAccount(ctx context.Context, arg CreateAccountParams) (A
 		arg.Status,
 		arg.MustChangePwd,
 		arg.ActivatedAt,
+		arg.IsSchoolAdmin,
+		arg.No,
+		arg.OrgID,
+		arg.Title,
 	)
-	var i Account
+	var i CreateAccountRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -533,99 +669,42 @@ func (q *Queries) CreateAccount(ctx context.Context, arg CreateAccountParams) (A
 		&i.PwdFailedCount,
 		&i.LockedUntil,
 		&i.ActivatedAt,
-		&i.DeletedAt,
 		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.No,
+		&i.OrgID,
+		&i.EnrollmentYear,
+		&i.Title,
+		&i.Roles,
 	)
 	return i, err
 }
 
-const createAccountProfile = `-- name: CreateAccountProfile :exec
-INSERT INTO account_profile (account_id, tenant_id, no, org_id, enrollment_year, title)
-VALUES ($1, $2, $3, $4, $5, $6)
-`
-
-type CreateAccountProfileParams struct {
-	AccountID      int64       `json:"account_id"`
-	TenantID       int64       `json:"tenant_id"`
-	No             string      `json:"no"`
-	OrgID          int64       `json:"org_id"`
-	EnrollmentYear pgtype.Int2 `json:"enrollment_year"`
-	Title          pgtype.Text `json:"title"`
-}
-
-func (q *Queries) CreateAccountProfile(ctx context.Context, arg CreateAccountProfileParams) error {
-	_, err := q.db.Exec(ctx, createAccountProfile,
-		arg.AccountID,
-		arg.TenantID,
-		arg.No,
-		arg.OrgID,
-		arg.EnrollmentYear,
-		arg.Title,
-	)
-	return err
-}
-
-const createAccountRole = `-- name: CreateAccountRole :exec
-INSERT INTO account_role (id, tenant_id, account_id, role)
-VALUES ($1, $2, $3, $4)
-ON CONFLICT (tenant_id, account_id, role) DO NOTHING
-`
-
-type CreateAccountRoleParams struct {
-	ID        int64 `json:"id"`
-	TenantID  int64 `json:"tenant_id"`
-	AccountID int64 `json:"account_id"`
-	Role      int16 `json:"role"`
-}
-
-func (q *Queries) CreateAccountRole(ctx context.Context, arg CreateAccountRoleParams) error {
-	_, err := q.db.Exec(ctx, createAccountRole,
-		arg.ID,
-		arg.TenantID,
-		arg.AccountID,
-		arg.Role,
-	)
-	return err
-}
-
 const createActivationCode = `-- name: CreateActivationCode :one
-INSERT INTO activation_code (id, tenant_id, account_id, code_hash, status, expire_at, created_by, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-RETURNING id, tenant_id, account_id, code_hash, status, expire_at, used_at, created_by, created_at
+INSERT INTO activation_code (tenant_id, account_id, code_hash, expire_at)
+VALUES ($1, $2, $3, $4)
+RETURNING tenant_id, account_id, code_hash, expire_at
 `
 
 type CreateActivationCodeParams struct {
-	ID        int64              `json:"id"`
 	TenantID  int64              `json:"tenant_id"`
 	AccountID int64              `json:"account_id"`
-	CodeHash  string             `json:"code_hash"`
-	Status    int16              `json:"status"`
+	CodeHash  []byte             `json:"code_hash"`
 	ExpireAt  pgtype.Timestamptz `json:"expire_at"`
-	CreatedBy pgtype.Int8        `json:"created_by"`
 }
 
 func (q *Queries) CreateActivationCode(ctx context.Context, arg CreateActivationCodeParams) (ActivationCode, error) {
 	row := q.db.QueryRow(ctx, createActivationCode,
-		arg.ID,
 		arg.TenantID,
 		arg.AccountID,
 		arg.CodeHash,
-		arg.Status,
 		arg.ExpireAt,
-		arg.CreatedBy,
 	)
 	var i ActivationCode
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.AccountID,
 		&i.CodeHash,
-		&i.Status,
 		&i.ExpireAt,
-		&i.UsedAt,
-		&i.CreatedBy,
-		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -644,7 +723,7 @@ type CreateAuditLogParams struct {
 	TargetType string      `json:"target_type"`
 	TargetID   pgtype.Int8 `json:"target_id"`
 	Detail     []byte      `json:"detail"`
-	Ip         pgtype.Text `json:"ip"`
+	Ip         *netip.Addr `json:"ip"`
 	TraceID    pgtype.Text `json:"trace_id"`
 }
 
@@ -675,9 +754,9 @@ type CreateAuthSessionParams struct {
 	TenantID         int64              `json:"tenant_id"`
 	AccountID        int64              `json:"account_id"`
 	LoginID          int64              `json:"login_id"`
-	RefreshTokenHash string             `json:"refresh_token_hash"`
+	RefreshTokenHash []byte             `json:"refresh_token_hash"`
 	DeviceInfo       pgtype.Text        `json:"device_info"`
-	Ip               pgtype.Text        `json:"ip"`
+	Ip               *netip.Addr        `json:"ip"`
 	Status           int16              `json:"status"`
 	ExpireAt         pgtype.Timestamptz `json:"expire_at"`
 }
@@ -711,30 +790,40 @@ func (q *Queries) CreateAuthSession(ctx context.Context, arg CreateAuthSessionPa
 }
 
 const createClass = `-- name: CreateClass :one
-INSERT INTO class (id, tenant_id, major_id, name, enrollment_year, status)
-VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, tenant_id, major_id, name, enrollment_year, status, deleted_at
+INSERT INTO organization_unit (id, tenant_id, kind, parent_id, name, enrollment_year, status)
+VALUES ($1, $2, 3, $3, $4, $5, $6)
+RETURNING id, tenant_id, parent_id AS major_id, name, enrollment_year, status, is_deleted
 `
 
 type CreateClassParams struct {
-	ID             int64  `json:"id"`
-	TenantID       int64  `json:"tenant_id"`
-	MajorID        int64  `json:"major_id"`
-	Name           string `json:"name"`
-	EnrollmentYear int16  `json:"enrollment_year"`
-	Status         int16  `json:"status"`
+	ID             int64       `json:"id"`
+	TenantID       int64       `json:"tenant_id"`
+	ParentID       pgtype.Int8 `json:"parent_id"`
+	Name           string      `json:"name"`
+	EnrollmentYear pgtype.Int2 `json:"enrollment_year"`
+	Status         pgtype.Int2 `json:"status"`
 }
 
-func (q *Queries) CreateClass(ctx context.Context, arg CreateClassParams) (Class, error) {
+type CreateClassRow struct {
+	ID             int64       `json:"id"`
+	TenantID       int64       `json:"tenant_id"`
+	MajorID        pgtype.Int8 `json:"major_id"`
+	Name           string      `json:"name"`
+	EnrollmentYear pgtype.Int2 `json:"enrollment_year"`
+	Status         pgtype.Int2 `json:"status"`
+	IsDeleted      bool        `json:"is_deleted"`
+}
+
+func (q *Queries) CreateClass(ctx context.Context, arg CreateClassParams) (CreateClassRow, error) {
 	row := q.db.QueryRow(ctx, createClass,
 		arg.ID,
 		arg.TenantID,
-		arg.MajorID,
+		arg.ParentID,
 		arg.Name,
 		arg.EnrollmentYear,
 		arg.Status,
 	)
-	var i Class
+	var i CreateClassRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -742,99 +831,70 @@ func (q *Queries) CreateClass(ctx context.Context, arg CreateClassParams) (Class
 		&i.Name,
 		&i.EnrollmentYear,
 		&i.Status,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const createDepartment = `-- name: CreateDepartment :one
-INSERT INTO department (id, tenant_id, name, code)
-VALUES ($1, $2, $3, $4)
-ON CONFLICT (tenant_id, code) WHERE deleted_at IS NULL DO NOTHING
-RETURNING id, tenant_id, name, code, deleted_at
+INSERT INTO organization_unit (id, tenant_id, kind, name, code)
+VALUES ($1, $2, 1, $3, $4)
+ON CONFLICT (tenant_id, code) WHERE kind = 1 AND is_deleted = false DO NOTHING
+RETURNING id, tenant_id, name, code, is_deleted
 `
 
 type CreateDepartmentParams struct {
-	ID       int64  `json:"id"`
-	TenantID int64  `json:"tenant_id"`
-	Name     string `json:"name"`
-	Code     string `json:"code"`
+	ID       int64       `json:"id"`
+	TenantID int64       `json:"tenant_id"`
+	Name     string      `json:"name"`
+	Code     pgtype.Text `json:"code"`
 }
 
-func (q *Queries) CreateDepartment(ctx context.Context, arg CreateDepartmentParams) (Department, error) {
+type CreateDepartmentRow struct {
+	ID        int64       `json:"id"`
+	TenantID  int64       `json:"tenant_id"`
+	Name      string      `json:"name"`
+	Code      pgtype.Text `json:"code"`
+	IsDeleted bool        `json:"is_deleted"`
+}
+
+func (q *Queries) CreateDepartment(ctx context.Context, arg CreateDepartmentParams) (CreateDepartmentRow, error) {
 	row := q.db.QueryRow(ctx, createDepartment,
 		arg.ID,
 		arg.TenantID,
 		arg.Name,
 		arg.Code,
 	)
-	var i Department
+	var i CreateDepartmentRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.Name,
 		&i.Code,
-		&i.DeletedAt,
-	)
-	return i, err
-}
-
-const createImportBatch = `-- name: CreateImportBatch :one
-INSERT INTO import_batch (id, tenant_id, operator_id, target_type, file_name, total, success, failed, error_detail, status, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
-RETURNING id, tenant_id, operator_id, target_type, file_name, total, success, failed, error_detail, status, created_at
-`
-
-type CreateImportBatchParams struct {
-	ID          int64  `json:"id"`
-	TenantID    int64  `json:"tenant_id"`
-	OperatorID  int64  `json:"operator_id"`
-	TargetType  int16  `json:"target_type"`
-	FileName    string `json:"file_name"`
-	Total       int32  `json:"total"`
-	Success     int32  `json:"success"`
-	Failed      int32  `json:"failed"`
-	ErrorDetail []byte `json:"error_detail"`
-	Status      int16  `json:"status"`
-}
-
-func (q *Queries) CreateImportBatch(ctx context.Context, arg CreateImportBatchParams) (ImportBatch, error) {
-	row := q.db.QueryRow(ctx, createImportBatch,
-		arg.ID,
-		arg.TenantID,
-		arg.OperatorID,
-		arg.TargetType,
-		arg.FileName,
-		arg.Total,
-		arg.Success,
-		arg.Failed,
-		arg.ErrorDetail,
-		arg.Status,
-	)
-	var i ImportBatch
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.OperatorID,
-		&i.TargetType,
-		&i.FileName,
-		&i.Total,
-		&i.Success,
-		&i.Failed,
-		&i.ErrorDetail,
-		&i.Status,
-		&i.CreatedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const createImportPreview = `-- name: CreateImportPreview :one
-INSERT INTO import_preview (id, tenant_id, operator_id, target_type, file_name, rows, preview_result, status, expire_at, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
-RETURNING id, tenant_id, operator_id, target_type, file_name, rows, preview_result, status, expire_at, submitted_at, created_at
+INSERT INTO import_batch (id, tenant_id, operator_id, target_type, file_name, rows, result, expire_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING id, tenant_id, operator_id, target_type, file_name, rows, result AS preview_result,
+       (CASE WHEN submitted_at IS NULL THEN 1 ELSE 2 END)::smallint AS status, expire_at
 `
 
 type CreateImportPreviewParams struct {
+	ID         int64              `json:"id"`
+	TenantID   int64              `json:"tenant_id"`
+	OperatorID int64              `json:"operator_id"`
+	TargetType int16              `json:"target_type"`
+	FileName   string             `json:"file_name"`
+	Rows       []byte             `json:"rows"`
+	Result     []byte             `json:"result"`
+	ExpireAt   pgtype.Timestamptz `json:"expire_at"`
+}
+
+type CreateImportPreviewRow struct {
 	ID            int64              `json:"id"`
 	TenantID      int64              `json:"tenant_id"`
 	OperatorID    int64              `json:"operator_id"`
@@ -846,7 +906,7 @@ type CreateImportPreviewParams struct {
 	ExpireAt      pgtype.Timestamptz `json:"expire_at"`
 }
 
-func (q *Queries) CreateImportPreview(ctx context.Context, arg CreateImportPreviewParams) (ImportPreview, error) {
+func (q *Queries) CreateImportPreview(ctx context.Context, arg CreateImportPreviewParams) (CreateImportPreviewRow, error) {
 	row := q.db.QueryRow(ctx, createImportPreview,
 		arg.ID,
 		arg.TenantID,
@@ -854,11 +914,10 @@ func (q *Queries) CreateImportPreview(ctx context.Context, arg CreateImportPrevi
 		arg.TargetType,
 		arg.FileName,
 		arg.Rows,
-		arg.PreviewResult,
-		arg.Status,
+		arg.Result,
 		arg.ExpireAt,
 	)
-	var i ImportPreview
+	var i CreateImportPreviewRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -869,46 +928,52 @@ func (q *Queries) CreateImportPreview(ctx context.Context, arg CreateImportPrevi
 		&i.PreviewResult,
 		&i.Status,
 		&i.ExpireAt,
-		&i.SubmittedAt,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const createMajor = `-- name: CreateMajor :one
-INSERT INTO major (id, tenant_id, department_id, name)
-VALUES ($1, $2, $3, $4)
-RETURNING id, tenant_id, department_id, name, deleted_at
+INSERT INTO organization_unit (id, tenant_id, kind, parent_id, name)
+VALUES ($1, $2, 2, $3, $4)
+RETURNING id, tenant_id, parent_id AS department_id, name, is_deleted
 `
 
 type CreateMajorParams struct {
-	ID           int64  `json:"id"`
-	TenantID     int64  `json:"tenant_id"`
-	DepartmentID int64  `json:"department_id"`
-	Name         string `json:"name"`
+	ID       int64       `json:"id"`
+	TenantID int64       `json:"tenant_id"`
+	ParentID pgtype.Int8 `json:"parent_id"`
+	Name     string      `json:"name"`
 }
 
-func (q *Queries) CreateMajor(ctx context.Context, arg CreateMajorParams) (Major, error) {
+type CreateMajorRow struct {
+	ID           int64       `json:"id"`
+	TenantID     int64       `json:"tenant_id"`
+	DepartmentID pgtype.Int8 `json:"department_id"`
+	Name         string      `json:"name"`
+	IsDeleted    bool        `json:"is_deleted"`
+}
+
+func (q *Queries) CreateMajor(ctx context.Context, arg CreateMajorParams) (CreateMajorRow, error) {
 	row := q.db.QueryRow(ctx, createMajor,
 		arg.ID,
 		arg.TenantID,
-		arg.DepartmentID,
+		arg.ParentID,
 		arg.Name,
 	)
-	var i Major
+	var i CreateMajorRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.DepartmentID,
 		&i.Name,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const createPlatformAdminIfNotExists = `-- name: CreatePlatformAdminIfNotExists :exec
-INSERT INTO platform_admin (id, username, password_hash, name, status, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, now(), now())
+INSERT INTO platform_admin (id, username, password_hash, name, status)
+VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (username) DO NOTHING
 `
 
@@ -940,9 +1005,9 @@ RETURNING id, platform_admin_id, refresh_token_hash, device_info, ip, status, ex
 type CreatePlatformAuthSessionParams struct {
 	ID               int64              `json:"id"`
 	PlatformAdminID  int64              `json:"platform_admin_id"`
-	RefreshTokenHash string             `json:"refresh_token_hash"`
+	RefreshTokenHash []byte             `json:"refresh_token_hash"`
 	DeviceInfo       pgtype.Text        `json:"device_info"`
-	Ip               pgtype.Text        `json:"ip"`
+	Ip               *netip.Addr        `json:"ip"`
 	Status           int16              `json:"status"`
 	ExpireAt         pgtype.Timestamptz `json:"expire_at"`
 }
@@ -972,23 +1037,25 @@ func (q *Queries) CreatePlatformAuthSession(ctx context.Context, arg CreatePlatf
 }
 
 const createSMSCode = `-- name: CreateSMSCode :one
-INSERT INTO sms_code (id, tenant_id, phone_hash, code_hash, scene, expire_at, used, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, false, now())
-RETURNING id, tenant_id, phone_hash, code_hash, scene, expire_at, verify_attempts, used, created_at
+INSERT INTO sms_code (tenant_id, phone_hash, code_hash, scene, expire_at, verify_attempts)
+VALUES ($1, $2, $3, $4, $5, 0)
+ON CONFLICT (tenant_id, phone_hash, scene) DO UPDATE
+SET code_hash = EXCLUDED.code_hash,
+    expire_at = EXCLUDED.expire_at,
+    verify_attempts = 0
+RETURNING tenant_id, phone_hash, code_hash, scene, expire_at, verify_attempts
 `
 
 type CreateSMSCodeParams struct {
-	ID        int64              `json:"id"`
 	TenantID  int64              `json:"tenant_id"`
-	PhoneHash string             `json:"phone_hash"`
-	CodeHash  string             `json:"code_hash"`
+	PhoneHash []byte             `json:"phone_hash"`
+	CodeHash  []byte             `json:"code_hash"`
 	Scene     int16              `json:"scene"`
 	ExpireAt  pgtype.Timestamptz `json:"expire_at"`
 }
 
 func (q *Queries) CreateSMSCode(ctx context.Context, arg CreateSMSCodeParams) (SmsCode, error) {
 	row := q.db.QueryRow(ctx, createSMSCode,
-		arg.ID,
 		arg.TenantID,
 		arg.PhoneHash,
 		arg.CodeHash,
@@ -997,23 +1064,20 @@ func (q *Queries) CreateSMSCode(ctx context.Context, arg CreateSMSCodeParams) (S
 	)
 	var i SmsCode
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.PhoneHash,
 		&i.CodeHash,
 		&i.Scene,
 		&i.ExpireAt,
 		&i.VerifyAttempts,
-		&i.Used,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const createTenant = `-- name: CreateTenant :one
-INSERT INTO tenant (id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, feature_flags, auth_mode, enable_activation_code, created_at, updated_at)
+INSERT INTO tenant (id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, enabled_modules, auth_mode, enable_activation_code, created_at, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(), now())
-RETURNING id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, feature_flags, auth_mode, enable_activation_code, created_at, updated_at
+RETURNING id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, enabled_modules, auth_mode, enable_activation_code, created_at, updated_at
 `
 
 type CreateTenantParams struct {
@@ -1026,7 +1090,7 @@ type CreateTenantParams struct {
 	ExpireAt             pgtype.Timestamptz `json:"expire_at"`
 	LogoRef              pgtype.Text        `json:"logo_ref"`
 	DisplayName          pgtype.Text        `json:"display_name"`
-	FeatureFlags         []byte             `json:"feature_flags"`
+	EnabledModules       []string           `json:"enabled_modules"`
 	AuthMode             int16              `json:"auth_mode"`
 	EnableActivationCode bool               `json:"enable_activation_code"`
 }
@@ -1042,7 +1106,7 @@ func (q *Queries) CreateTenant(ctx context.Context, arg CreateTenantParams) (Ten
 		arg.ExpireAt,
 		arg.LogoRef,
 		arg.DisplayName,
-		arg.FeatureFlags,
+		arg.EnabledModules,
 		arg.AuthMode,
 		arg.EnableActivationCode,
 	)
@@ -1057,7 +1121,7 @@ func (q *Queries) CreateTenant(ctx context.Context, arg CreateTenantParams) (Ten
 		&i.ExpireAt,
 		&i.LogoRef,
 		&i.DisplayName,
-		&i.FeatureFlags,
+		&i.EnabledModules,
 		&i.AuthMode,
 		&i.EnableActivationCode,
 		&i.CreatedAt,
@@ -1067,19 +1131,21 @@ func (q *Queries) CreateTenant(ctx context.Context, arg CreateTenantParams) (Ten
 }
 
 const createTenantApplication = `-- name: CreateTenantApplication :one
-INSERT INTO tenant_application (id, school_name, school_type, contact_name, contact_phone, contact_email, status, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())
-RETURNING id, school_name, school_type, contact_name, contact_phone, contact_email, status, reject_reason, reviewed_by, tenant_id, created_at, updated_at
+INSERT INTO tenant_application (id, school_name, school_type, contact_name, contact_phone_enc, contact_phone_hash, contact_email_enc, contact_email_hash, status, submitted_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+RETURNING id, school_name, school_type, contact_name, contact_phone_enc, contact_phone_hash, contact_email_enc, contact_email_hash, status, reject_reason, reviewed_by, tenant_id, submitted_at, reviewed_at
 `
 
 type CreateTenantApplicationParams struct {
-	ID           int64  `json:"id"`
-	SchoolName   string `json:"school_name"`
-	SchoolType   int16  `json:"school_type"`
-	ContactName  string `json:"contact_name"`
-	ContactPhone string `json:"contact_phone"`
-	ContactEmail string `json:"contact_email"`
-	Status       int16  `json:"status"`
+	ID               int64  `json:"id"`
+	SchoolName       string `json:"school_name"`
+	SchoolType       int16  `json:"school_type"`
+	ContactName      string `json:"contact_name"`
+	ContactPhoneEnc  []byte `json:"contact_phone_enc"`
+	ContactPhoneHash []byte `json:"contact_phone_hash"`
+	ContactEmailEnc  []byte `json:"contact_email_enc"`
+	ContactEmailHash []byte `json:"contact_email_hash"`
+	Status           int16  `json:"status"`
 }
 
 func (q *Queries) CreateTenantApplication(ctx context.Context, arg CreateTenantApplicationParams) (TenantApplication, error) {
@@ -1088,8 +1154,10 @@ func (q *Queries) CreateTenantApplication(ctx context.Context, arg CreateTenantA
 		arg.SchoolName,
 		arg.SchoolType,
 		arg.ContactName,
-		arg.ContactPhone,
-		arg.ContactEmail,
+		arg.ContactPhoneEnc,
+		arg.ContactPhoneHash,
+		arg.ContactEmailEnc,
+		arg.ContactEmailHash,
 		arg.Status,
 	)
 	var i TenantApplication
@@ -1098,60 +1166,96 @@ func (q *Queries) CreateTenantApplication(ctx context.Context, arg CreateTenantA
 		&i.SchoolName,
 		&i.SchoolType,
 		&i.ContactName,
-		&i.ContactPhone,
-		&i.ContactEmail,
+		&i.ContactPhoneEnc,
+		&i.ContactPhoneHash,
+		&i.ContactEmailEnc,
+		&i.ContactEmailHash,
 		&i.Status,
 		&i.RejectReason,
 		&i.ReviewedBy,
 		&i.TenantID,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.SubmittedAt,
+		&i.ReviewedAt,
 	)
 	return i, err
 }
 
 const createTenantProvisionOutbox = `-- name: CreateTenantProvisionOutbox :exec
-INSERT INTO tenant_provision_outbox (id, tenant_id, deploy_mode, trace_id, provisioned_at, status, retry_count, last_error, created_at, updated_at, lease_token, lease_until)
-VALUES ($1, $2, $3, $4, $5, 1, 0, NULL, now(), now(), '', NULL)
+INSERT INTO tenant_provision_outbox (tenant_id, trace_id, status, retry_count, last_error, created_at, lease_token, lease_until)
+VALUES ($1, $2, 1, 0, NULL, now(), '', NULL)
 `
 
 type CreateTenantProvisionOutboxParams struct {
-	ID            int64              `json:"id"`
-	TenantID      int64              `json:"tenant_id"`
-	DeployMode    int16              `json:"deploy_mode"`
-	TraceID       string             `json:"trace_id"`
-	ProvisionedAt pgtype.Timestamptz `json:"provisioned_at"`
+	TenantID int64  `json:"tenant_id"`
+	TraceID  string `json:"trace_id"`
 }
 
 func (q *Queries) CreateTenantProvisionOutbox(ctx context.Context, arg CreateTenantProvisionOutboxParams) error {
-	_, err := q.db.Exec(ctx, createTenantProvisionOutbox,
-		arg.ID,
-		arg.TenantID,
-		arg.DeployMode,
-		arg.TraceID,
-		arg.ProvisionedAt,
-	)
+	_, err := q.db.Exec(ctx, createTenantProvisionOutbox, arg.TenantID, arg.TraceID)
 	return err
 }
 
-const deleteAccountRole = `-- name: DeleteAccountRole :exec
-DELETE FROM account_role
-WHERE tenant_id = $1 AND account_id = $2 AND role = $3
+const deleteActivationCodesForAccount = `-- name: DeleteActivationCodesForAccount :exec
+DELETE FROM activation_code
+WHERE tenant_id = $1 AND account_id = $2
 `
 
-type DeleteAccountRoleParams struct {
+type DeleteActivationCodesForAccountParams struct {
 	TenantID  int64 `json:"tenant_id"`
 	AccountID int64 `json:"account_id"`
-	Role      int16 `json:"role"`
 }
 
-func (q *Queries) DeleteAccountRole(ctx context.Context, arg DeleteAccountRoleParams) error {
-	_, err := q.db.Exec(ctx, deleteAccountRole, arg.TenantID, arg.AccountID, arg.Role)
+func (q *Queries) DeleteActivationCodesForAccount(ctx context.Context, arg DeleteActivationCodesForAccountParams) error {
+	_, err := q.db.Exec(ctx, deleteActivationCodesForAccount, arg.TenantID, arg.AccountID)
 	return err
+}
+
+const deleteExpiredActivationCodes = `-- name: DeleteExpiredActivationCodes :execrows
+WITH expired AS (
+    SELECT code_hash
+    FROM activation_code
+    WHERE expire_at <= now()
+    ORDER BY expire_at
+    LIMIT $1
+)
+DELETE FROM activation_code AS code
+USING expired
+WHERE code.code_hash = expired.code_hash
+`
+
+func (q *Queries) DeleteExpiredActivationCodes(ctx context.Context, limit int32) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredActivationCodes, limit)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteExpiredSMSCodes = `-- name: DeleteExpiredSMSCodes :execrows
+WITH expired AS (
+    SELECT tenant_id, phone_hash, scene
+    FROM sms_code
+    WHERE expire_at <= now()
+    ORDER BY expire_at
+    LIMIT $1
+)
+DELETE FROM sms_code AS code
+USING expired
+WHERE code.tenant_id = expired.tenant_id
+  AND code.phone_hash = expired.phone_hash
+  AND code.scene = expired.scene
+`
+
+func (q *Queries) DeleteExpiredSMSCodes(ctx context.Context, limit int32) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredSMSCodes, limit)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const departmentExists = `-- name: DepartmentExists :one
-SELECT EXISTS(SELECT 1 FROM department WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL)
+SELECT EXISTS(SELECT 1 FROM organization_unit WHERE id = $1 AND tenant_id = $2 AND kind = 1 AND is_deleted = false)
 `
 
 type DepartmentExistsParams struct {
@@ -1167,7 +1271,7 @@ func (q *Queries) DepartmentExists(ctx context.Context, arg DepartmentExistsPara
 }
 
 const discardImportPreview = `-- name: DiscardImportPreview :execrows
-DELETE FROM import_preview WHERE id = $1 AND tenant_id = $2 AND operator_id = $3 AND status = 1
+DELETE FROM import_batch WHERE id = $1 AND tenant_id = $2 AND operator_id = $3 AND submitted_at IS NULL
 `
 
 type DiscardImportPreviewParams struct {
@@ -1176,7 +1280,6 @@ type DiscardImportPreviewParams struct {
 	OperatorID int64 `json:"operator_id"`
 }
 
-// 明确放弃待提交预览时同步清除暂存原始内容,不影响已提交批次。
 func (q *Queries) DiscardImportPreview(ctx context.Context, arg DiscardImportPreviewParams) (int64, error) {
 	result, err := q.db.Exec(ctx, discardImportPreview, arg.ID, arg.TenantID, arg.OperatorID)
 	if err != nil {
@@ -1187,14 +1290,12 @@ func (q *Queries) DiscardImportPreview(ctx context.Context, arg DiscardImportPre
 
 const getAccountByID = `-- name: GetAccountByID :one
 SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.deleted_at, a.created_at, a.updated_at,
-       p.no, p.org_id, p.enrollment_year, p.title,
-       COALESCE(array_agg(ar.role ORDER BY ar.role) FILTER (WHERE ar.role IS NOT NULL), ARRAY[]::smallint[])::smallint[] AS roles
+       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
+       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
+       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
 FROM account a
-LEFT JOIN account_profile p ON p.account_id = a.id AND p.tenant_id = a.tenant_id
-LEFT JOIN account_role ar ON ar.account_id = a.id AND ar.tenant_id = a.tenant_id
-WHERE a.id = $1 AND a.tenant_id = $2 AND a.deleted_at IS NULL
-GROUP BY a.id, p.no, p.org_id, p.enrollment_year, p.title
+LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3
+WHERE a.id = $1 AND a.tenant_id = $2 AND a.status <> 5
 `
 
 type GetAccountByIDParams struct {
@@ -1206,7 +1307,7 @@ type GetAccountByIDRow struct {
 	ID             int64              `json:"id"`
 	TenantID       int64              `json:"tenant_id"`
 	PhoneEnc       []byte             `json:"phone_enc"`
-	PhoneHash      string             `json:"phone_hash"`
+	PhoneHash      []byte             `json:"phone_hash"`
 	PasswordHash   pgtype.Text        `json:"password_hash"`
 	Name           string             `json:"name"`
 	BaseIdentity   int16              `json:"base_identity"`
@@ -1215,11 +1316,9 @@ type GetAccountByIDRow struct {
 	PwdFailedCount int16              `json:"pwd_failed_count"`
 	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
 	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 	No             pgtype.Text        `json:"no"`
-	OrgID          pgtype.Int8        `json:"org_id"`
+	OrgID          int64              `json:"org_id"`
 	EnrollmentYear pgtype.Int2        `json:"enrollment_year"`
 	Title          pgtype.Text        `json:"title"`
 	Roles          []int16            `json:"roles"`
@@ -1241,9 +1340,7 @@ func (q *Queries) GetAccountByID(ctx context.Context, arg GetAccountByIDParams) 
 		&i.PwdFailedCount,
 		&i.LockedUntil,
 		&i.ActivatedAt,
-		&i.DeletedAt,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.No,
 		&i.OrgID,
 		&i.EnrollmentYear,
@@ -1255,26 +1352,24 @@ func (q *Queries) GetAccountByID(ctx context.Context, arg GetAccountByIDParams) 
 
 const getAccountByNo = `-- name: GetAccountByNo :one
 SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.deleted_at, a.created_at, a.updated_at,
-       p.no, p.org_id, p.enrollment_year, p.title,
-       COALESCE(array_agg(ar.role ORDER BY ar.role) FILTER (WHERE ar.role IS NOT NULL), ARRAY[]::smallint[])::smallint[] AS roles
+       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
+       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
+       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
 FROM account a
-JOIN account_profile p ON p.account_id = a.id AND p.tenant_id = a.tenant_id
-LEFT JOIN account_role ar ON ar.account_id = a.id AND ar.tenant_id = a.tenant_id
-WHERE p.no = $1 AND a.tenant_id = $2 AND a.deleted_at IS NULL
-GROUP BY a.id, p.no, p.org_id, p.enrollment_year, p.title
+LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3
+WHERE a.no = $1 AND a.tenant_id = $2 AND a.status <> 5
 `
 
 type GetAccountByNoParams struct {
-	No       string `json:"no"`
-	TenantID int64  `json:"tenant_id"`
+	No       pgtype.Text `json:"no"`
+	TenantID int64       `json:"tenant_id"`
 }
 
 type GetAccountByNoRow struct {
 	ID             int64              `json:"id"`
 	TenantID       int64              `json:"tenant_id"`
 	PhoneEnc       []byte             `json:"phone_enc"`
-	PhoneHash      string             `json:"phone_hash"`
+	PhoneHash      []byte             `json:"phone_hash"`
 	PasswordHash   pgtype.Text        `json:"password_hash"`
 	Name           string             `json:"name"`
 	BaseIdentity   int16              `json:"base_identity"`
@@ -1283,10 +1378,8 @@ type GetAccountByNoRow struct {
 	PwdFailedCount int16              `json:"pwd_failed_count"`
 	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
 	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-	No             string             `json:"no"`
+	No             pgtype.Text        `json:"no"`
 	OrgID          int64              `json:"org_id"`
 	EnrollmentYear pgtype.Int2        `json:"enrollment_year"`
 	Title          pgtype.Text        `json:"title"`
@@ -1309,9 +1402,7 @@ func (q *Queries) GetAccountByNo(ctx context.Context, arg GetAccountByNoParams) 
 		&i.PwdFailedCount,
 		&i.LockedUntil,
 		&i.ActivatedAt,
-		&i.DeletedAt,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.No,
 		&i.OrgID,
 		&i.EnrollmentYear,
@@ -1323,26 +1414,24 @@ func (q *Queries) GetAccountByNo(ctx context.Context, arg GetAccountByNoParams) 
 
 const getAccountByPhoneHash = `-- name: GetAccountByPhoneHash :one
 SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.deleted_at, a.created_at, a.updated_at,
-       p.no, p.org_id, p.enrollment_year, p.title,
-       COALESCE(array_agg(ar.role ORDER BY ar.role) FILTER (WHERE ar.role IS NOT NULL), ARRAY[]::smallint[])::smallint[] AS roles
+       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
+       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
+       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
 FROM account a
-LEFT JOIN account_profile p ON p.account_id = a.id AND p.tenant_id = a.tenant_id
-LEFT JOIN account_role ar ON ar.account_id = a.id AND ar.tenant_id = a.tenant_id
-WHERE a.tenant_id = $1 AND a.phone_hash = $2 AND a.deleted_at IS NULL
-GROUP BY a.id, p.no, p.org_id, p.enrollment_year, p.title
+LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3
+WHERE a.tenant_id = $1 AND a.phone_hash = $2 AND a.status <> 5
 `
 
 type GetAccountByPhoneHashParams struct {
 	TenantID  int64  `json:"tenant_id"`
-	PhoneHash string `json:"phone_hash"`
+	PhoneHash []byte `json:"phone_hash"`
 }
 
 type GetAccountByPhoneHashRow struct {
 	ID             int64              `json:"id"`
 	TenantID       int64              `json:"tenant_id"`
 	PhoneEnc       []byte             `json:"phone_enc"`
-	PhoneHash      string             `json:"phone_hash"`
+	PhoneHash      []byte             `json:"phone_hash"`
 	PasswordHash   pgtype.Text        `json:"password_hash"`
 	Name           string             `json:"name"`
 	BaseIdentity   int16              `json:"base_identity"`
@@ -1351,11 +1440,9 @@ type GetAccountByPhoneHashRow struct {
 	PwdFailedCount int16              `json:"pwd_failed_count"`
 	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
 	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 	No             pgtype.Text        `json:"no"`
-	OrgID          pgtype.Int8        `json:"org_id"`
+	OrgID          int64              `json:"org_id"`
 	EnrollmentYear pgtype.Int2        `json:"enrollment_year"`
 	Title          pgtype.Text        `json:"title"`
 	Roles          []int16            `json:"roles"`
@@ -1377,9 +1464,7 @@ func (q *Queries) GetAccountByPhoneHash(ctx context.Context, arg GetAccountByPho
 		&i.PwdFailedCount,
 		&i.LockedUntil,
 		&i.ActivatedAt,
-		&i.DeletedAt,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.No,
 		&i.OrgID,
 		&i.EnrollmentYear,
@@ -1390,24 +1475,19 @@ func (q *Queries) GetAccountByPhoneHash(ctx context.Context, arg GetAccountByPho
 }
 
 const getActivationCodeByHashPrivileged = `-- name: GetActivationCodeByHashPrivileged :one
-SELECT id, tenant_id, account_id, code_hash, status, expire_at, used_at, created_by, created_at
+SELECT tenant_id, account_id, code_hash, expire_at
 FROM activation_code
 WHERE code_hash = $1
 `
 
-func (q *Queries) GetActivationCodeByHashPrivileged(ctx context.Context, codeHash string) (ActivationCode, error) {
+func (q *Queries) GetActivationCodeByHashPrivileged(ctx context.Context, codeHash []byte) (ActivationCode, error) {
 	row := q.db.QueryRow(ctx, getActivationCodeByHashPrivileged, codeHash)
 	var i ActivationCode
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.AccountID,
 		&i.CodeHash,
-		&i.Status,
 		&i.ExpireAt,
-		&i.UsedAt,
-		&i.CreatedBy,
-		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -1477,7 +1557,7 @@ FROM auth_session
 WHERE refresh_token_hash = $1
 `
 
-func (q *Queries) GetAuthSessionByRefreshHashPrivileged(ctx context.Context, refreshTokenHash string) (AuthSession, error) {
+func (q *Queries) GetAuthSessionByRefreshHashPrivileged(ctx context.Context, refreshTokenHash []byte) (AuthSession, error) {
 	row := q.db.QueryRow(ctx, getAuthSessionByRefreshHashPrivileged, refreshTokenHash)
 	var i AuthSession
 	err := row.Scan(
@@ -1496,8 +1576,9 @@ func (q *Queries) GetAuthSessionByRefreshHashPrivileged(ctx context.Context, ref
 }
 
 const getImportPreview = `-- name: GetImportPreview :one
-SELECT id, tenant_id, operator_id, target_type, file_name, rows, preview_result, status, expire_at, submitted_at, created_at
-FROM import_preview
+SELECT id, tenant_id, operator_id, target_type, file_name, rows, result AS preview_result,
+       (CASE WHEN submitted_at IS NULL THEN 1 ELSE 2 END)::smallint AS status, expire_at
+FROM import_batch
 WHERE id = $1 AND tenant_id = $2 AND operator_id = $3
 FOR UPDATE
 `
@@ -1508,9 +1589,21 @@ type GetImportPreviewParams struct {
 	OperatorID int64 `json:"operator_id"`
 }
 
-func (q *Queries) GetImportPreview(ctx context.Context, arg GetImportPreviewParams) (ImportPreview, error) {
+type GetImportPreviewRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	OperatorID    int64              `json:"operator_id"`
+	TargetType    int16              `json:"target_type"`
+	FileName      string             `json:"file_name"`
+	Rows          []byte             `json:"rows"`
+	PreviewResult []byte             `json:"preview_result"`
+	Status        int16              `json:"status"`
+	ExpireAt      pgtype.Timestamptz `json:"expire_at"`
+}
+
+func (q *Queries) GetImportPreview(ctx context.Context, arg GetImportPreviewParams) (GetImportPreviewRow, error) {
 	row := q.db.QueryRow(ctx, getImportPreview, arg.ID, arg.TenantID, arg.OperatorID)
-	var i ImportPreview
+	var i GetImportPreviewRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -1521,45 +1614,12 @@ func (q *Queries) GetImportPreview(ctx context.Context, arg GetImportPreviewPara
 		&i.PreviewResult,
 		&i.Status,
 		&i.ExpireAt,
-		&i.SubmittedAt,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const getLatestSMSCode = `-- name: GetLatestSMSCode :one
-SELECT id, tenant_id, phone_hash, code_hash, scene, expire_at, verify_attempts, used, created_at
-FROM sms_code
-WHERE tenant_id = $1 AND phone_hash = $2 AND scene = $3
-ORDER BY created_at DESC, id DESC
-LIMIT 1 FOR UPDATE
-`
-
-type GetLatestSMSCodeParams struct {
-	TenantID  int64  `json:"tenant_id"`
-	PhoneHash string `json:"phone_hash"`
-	Scene     int16  `json:"scene"`
-}
-
-func (q *Queries) GetLatestSMSCode(ctx context.Context, arg GetLatestSMSCodeParams) (SmsCode, error) {
-	row := q.db.QueryRow(ctx, getLatestSMSCode, arg.TenantID, arg.PhoneHash, arg.Scene)
-	var i SmsCode
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.PhoneHash,
-		&i.CodeHash,
-		&i.Scene,
-		&i.ExpireAt,
-		&i.VerifyAttempts,
-		&i.Used,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const getPlatformAdminByID = `-- name: GetPlatformAdminByID :one
-SELECT id, username, password_hash, name, status, created_at, updated_at
+SELECT id, username, password_hash, name, status
 FROM platform_admin
 WHERE id = $1
 `
@@ -1573,14 +1633,12 @@ func (q *Queries) GetPlatformAdminByID(ctx context.Context, id int64) (PlatformA
 		&i.PasswordHash,
 		&i.Name,
 		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getPlatformAdminByUsername = `-- name: GetPlatformAdminByUsername :one
-SELECT id, username, password_hash, name, status, created_at, updated_at
+SELECT id, username, password_hash, name, status
 FROM platform_admin
 WHERE username = $1
 `
@@ -1594,8 +1652,6 @@ func (q *Queries) GetPlatformAdminByUsername(ctx context.Context, username strin
 		&i.PasswordHash,
 		&i.Name,
 		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -1628,7 +1684,7 @@ FROM platform_auth_session
 WHERE refresh_token_hash = $1
 `
 
-func (q *Queries) GetPlatformAuthSessionByRefreshHash(ctx context.Context, refreshTokenHash string) (PlatformAuthSession, error) {
+func (q *Queries) GetPlatformAuthSessionByRefreshHash(ctx context.Context, refreshTokenHash []byte) (PlatformAuthSession, error) {
 	row := q.db.QueryRow(ctx, getPlatformAuthSessionByRefreshHash, refreshTokenHash)
 	var i PlatformAuthSession
 	err := row.Scan(
@@ -1644,8 +1700,35 @@ func (q *Queries) GetPlatformAuthSessionByRefreshHash(ctx context.Context, refre
 	return i, err
 }
 
+const getSMSCode = `-- name: GetSMSCode :one
+SELECT tenant_id, phone_hash, code_hash, scene, expire_at, verify_attempts
+FROM sms_code
+WHERE tenant_id = $1 AND phone_hash = $2 AND scene = $3
+FOR UPDATE
+`
+
+type GetSMSCodeParams struct {
+	TenantID  int64  `json:"tenant_id"`
+	PhoneHash []byte `json:"phone_hash"`
+	Scene     int16  `json:"scene"`
+}
+
+func (q *Queries) GetSMSCode(ctx context.Context, arg GetSMSCodeParams) (SmsCode, error) {
+	row := q.db.QueryRow(ctx, getSMSCode, arg.TenantID, arg.PhoneHash, arg.Scene)
+	var i SmsCode
+	err := row.Scan(
+		&i.TenantID,
+		&i.PhoneHash,
+		&i.CodeHash,
+		&i.Scene,
+		&i.ExpireAt,
+		&i.VerifyAttempts,
+	)
+	return i, err
+}
+
 const getSSOConfig = `-- name: GetSSOConfig :one
-SELECT id, tenant_id, type, config, match_field, enabled, created_at, updated_at
+SELECT tenant_id, type, config, match_field, enabled
 FROM sso_config
 WHERE tenant_id = $1 AND type = $2
 `
@@ -1659,20 +1742,17 @@ func (q *Queries) GetSSOConfig(ctx context.Context, arg GetSSOConfigParams) (Sso
 	row := q.db.QueryRow(ctx, getSSOConfig, arg.TenantID, arg.Type)
 	var i SsoConfig
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.Type,
 		&i.Config,
 		&i.MatchField,
 		&i.Enabled,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getTenantApplication = `-- name: GetTenantApplication :one
-SELECT id, school_name, school_type, contact_name, contact_phone, contact_email, status, reject_reason, reviewed_by, tenant_id, created_at, updated_at
+SELECT id, school_name, school_type, contact_name, contact_phone_enc, contact_phone_hash, contact_email_enc, contact_email_hash, status, reject_reason, reviewed_by, tenant_id, submitted_at, reviewed_at
 FROM tenant_application
 WHERE id = $1
 `
@@ -1685,20 +1765,22 @@ func (q *Queries) GetTenantApplication(ctx context.Context, id int64) (TenantApp
 		&i.SchoolName,
 		&i.SchoolType,
 		&i.ContactName,
-		&i.ContactPhone,
-		&i.ContactEmail,
+		&i.ContactPhoneEnc,
+		&i.ContactPhoneHash,
+		&i.ContactEmailEnc,
+		&i.ContactEmailHash,
 		&i.Status,
 		&i.RejectReason,
 		&i.ReviewedBy,
 		&i.TenantID,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.SubmittedAt,
+		&i.ReviewedAt,
 	)
 	return i, err
 }
 
 const getTenantByCode = `-- name: GetTenantByCode :one
-SELECT id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, feature_flags, auth_mode, enable_activation_code, created_at, updated_at
+SELECT id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, enabled_modules, auth_mode, enable_activation_code, created_at, updated_at
 FROM tenant
 WHERE code = $1
 `
@@ -1716,7 +1798,7 @@ func (q *Queries) GetTenantByCode(ctx context.Context, code string) (Tenant, err
 		&i.ExpireAt,
 		&i.LogoRef,
 		&i.DisplayName,
-		&i.FeatureFlags,
+		&i.EnabledModules,
 		&i.AuthMode,
 		&i.EnableActivationCode,
 		&i.CreatedAt,
@@ -1726,7 +1808,7 @@ func (q *Queries) GetTenantByCode(ctx context.Context, code string) (Tenant, err
 }
 
 const getTenantByID = `-- name: GetTenantByID :one
-SELECT id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, feature_flags, auth_mode, enable_activation_code, created_at, updated_at
+SELECT id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, enabled_modules, auth_mode, enable_activation_code, created_at, updated_at
 FROM tenant
 WHERE id = $1
 `
@@ -1744,7 +1826,7 @@ func (q *Queries) GetTenantByID(ctx context.Context, id int64) (Tenant, error) {
 		&i.ExpireAt,
 		&i.LogoRef,
 		&i.DisplayName,
-		&i.FeatureFlags,
+		&i.EnabledModules,
 		&i.AuthMode,
 		&i.EnableActivationCode,
 		&i.CreatedAt,
@@ -1754,7 +1836,7 @@ func (q *Queries) GetTenantByID(ctx context.Context, id int64) (Tenant, error) {
 }
 
 const getTenantForUpdate = `-- name: GetTenantForUpdate :one
-SELECT id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, feature_flags, auth_mode, enable_activation_code, created_at, updated_at
+SELECT id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, enabled_modules, auth_mode, enable_activation_code, created_at, updated_at
 FROM tenant
 WHERE id = $1
 FOR UPDATE
@@ -1773,7 +1855,7 @@ func (q *Queries) GetTenantForUpdate(ctx context.Context, id int64) (Tenant, err
 		&i.ExpireAt,
 		&i.LogoRef,
 		&i.DisplayName,
-		&i.FeatureFlags,
+		&i.EnabledModules,
 		&i.AuthMode,
 		&i.EnableActivationCode,
 		&i.CreatedAt,
@@ -1785,17 +1867,17 @@ func (q *Queries) GetTenantForUpdate(ctx context.Context, id int64) (Tenant, err
 const hasPendingTenantApplication = `-- name: HasPendingTenantApplication :one
 SELECT EXISTS(
   SELECT 1 FROM tenant_application
-  WHERE status = 1 AND (contact_phone = $1 OR lower(contact_email) = lower($2))
+  WHERE status = 1 AND (contact_phone_hash = $1 OR contact_email_hash = $2)
 )
 `
 
 type HasPendingTenantApplicationParams struct {
-	ContactPhone string `json:"contact_phone"`
-	Lower        string `json:"lower"`
+	ContactPhoneHash []byte `json:"contact_phone_hash"`
+	ContactEmailHash []byte `json:"contact_email_hash"`
 }
 
 func (q *Queries) HasPendingTenantApplication(ctx context.Context, arg HasPendingTenantApplicationParams) (bool, error) {
-	row := q.db.QueryRow(ctx, hasPendingTenantApplication, arg.ContactPhone, arg.Lower)
+	row := q.db.QueryRow(ctx, hasPendingTenantApplication, arg.ContactPhoneHash, arg.ContactEmailHash)
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
@@ -1803,34 +1885,33 @@ func (q *Queries) HasPendingTenantApplication(ctx context.Context, arg HasPendin
 
 const incrementSMSVerifyAttempts = `-- name: IncrementSMSVerifyAttempts :exec
 UPDATE sms_code SET verify_attempts = verify_attempts + 1
-WHERE id = $1 AND tenant_id = $2
+WHERE tenant_id = $1 AND phone_hash = $2 AND scene = $3
 `
 
 type IncrementSMSVerifyAttemptsParams struct {
-	ID       int64 `json:"id"`
-	TenantID int64 `json:"tenant_id"`
+	TenantID  int64  `json:"tenant_id"`
+	PhoneHash []byte `json:"phone_hash"`
+	Scene     int16  `json:"scene"`
 }
 
 func (q *Queries) IncrementSMSVerifyAttempts(ctx context.Context, arg IncrementSMSVerifyAttemptsParams) error {
-	_, err := q.db.Exec(ctx, incrementSMSVerifyAttempts, arg.ID, arg.TenantID)
+	_, err := q.db.Exec(ctx, incrementSMSVerifyAttempts, arg.TenantID, arg.PhoneHash, arg.Scene)
 	return err
 }
 
 const listAccounts = `-- name: ListAccounts :many
 SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.deleted_at, a.created_at, a.updated_at,
-       p.no, p.org_id, p.enrollment_year, p.title,
-       COALESCE(array_agg(ar.role ORDER BY ar.role) FILTER (WHERE ar.role IS NOT NULL), ARRAY[]::smallint[])::smallint[] AS roles
+       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
+       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
+       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
 FROM account a
-LEFT JOIN account_profile p ON p.account_id = a.id AND p.tenant_id = a.tenant_id
-LEFT JOIN account_role ar ON ar.account_id = a.id AND ar.tenant_id = a.tenant_id
-WHERE a.tenant_id = $8 AND a.deleted_at IS NULL
+LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3
+WHERE a.tenant_id = $8 AND a.status <> 5
   AND ($1::smallint = 0 OR a.status = $1)
   AND ($2::smallint = 0 OR a.base_identity = $2)
-  AND ($3::bigint = 0 OR p.org_id = $3)
-  AND ($4::text = '' OR a.name ILIKE '%' || $4 || '%' OR p.no ILIKE '%' || $4 || '%'
-       OR ($7::text <> '' AND a.phone_hash = $7))
-GROUP BY a.id, p.no, p.org_id, p.enrollment_year, p.title
+  AND ($3::bigint = 0 OR a.org_unit_id = $3)
+  AND ($4::text = '' OR a.name ILIKE '%' || $4 || '%' OR a.no ILIKE '%' || $4 || '%'
+       OR (COALESCE(octet_length($7::bytea), 0) = 32 AND a.phone_hash = $7))
 ORDER BY a.created_at DESC, a.id DESC
 LIMIT $5 OFFSET $6
 `
@@ -1842,7 +1923,7 @@ type ListAccountsParams struct {
 	Column4  string `json:"column_4"`
 	Limit    int32  `json:"limit"`
 	Offset   int32  `json:"offset"`
-	Column7  string `json:"column_7"`
+	Column7  []byte `json:"column_7"`
 	TenantID int64  `json:"tenant_id"`
 }
 
@@ -1850,7 +1931,7 @@ type ListAccountsRow struct {
 	ID             int64              `json:"id"`
 	TenantID       int64              `json:"tenant_id"`
 	PhoneEnc       []byte             `json:"phone_enc"`
-	PhoneHash      string             `json:"phone_hash"`
+	PhoneHash      []byte             `json:"phone_hash"`
 	PasswordHash   pgtype.Text        `json:"password_hash"`
 	Name           string             `json:"name"`
 	BaseIdentity   int16              `json:"base_identity"`
@@ -1859,11 +1940,9 @@ type ListAccountsRow struct {
 	PwdFailedCount int16              `json:"pwd_failed_count"`
 	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
 	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 	No             pgtype.Text        `json:"no"`
-	OrgID          pgtype.Int8        `json:"org_id"`
+	OrgID          int64              `json:"org_id"`
 	EnrollmentYear pgtype.Int2        `json:"enrollment_year"`
 	Title          pgtype.Text        `json:"title"`
 	Roles          []int16            `json:"roles"`
@@ -1900,9 +1979,7 @@ func (q *Queries) ListAccounts(ctx context.Context, arg ListAccountsParams) ([]L
 			&i.PwdFailedCount,
 			&i.LockedUntil,
 			&i.ActivatedAt,
-			&i.DeletedAt,
 			&i.CreatedAt,
-			&i.UpdatedAt,
 			&i.No,
 			&i.OrgID,
 			&i.EnrollmentYear,
@@ -1921,11 +1998,11 @@ func (q *Queries) ListAccounts(ctx context.Context, arg ListAccountsParams) ([]L
 
 const listAccountsByPhoneHashPrivileged = `-- name: ListAccountsByPhoneHashPrivileged :many
 SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.deleted_at, a.created_at, a.updated_at,
+       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
        t.code AS tenant_code, t.name AS tenant_name
 FROM account a
 JOIN tenant t ON t.id = a.tenant_id
-WHERE a.phone_hash = $1 AND a.deleted_at IS NULL
+WHERE a.phone_hash = $1 AND a.status <> 5
 ORDER BY t.name, a.id
 `
 
@@ -1933,7 +2010,7 @@ type ListAccountsByPhoneHashPrivilegedRow struct {
 	ID             int64              `json:"id"`
 	TenantID       int64              `json:"tenant_id"`
 	PhoneEnc       []byte             `json:"phone_enc"`
-	PhoneHash      string             `json:"phone_hash"`
+	PhoneHash      []byte             `json:"phone_hash"`
 	PasswordHash   pgtype.Text        `json:"password_hash"`
 	Name           string             `json:"name"`
 	BaseIdentity   int16              `json:"base_identity"`
@@ -1942,14 +2019,12 @@ type ListAccountsByPhoneHashPrivilegedRow struct {
 	PwdFailedCount int16              `json:"pwd_failed_count"`
 	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
 	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
-	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 	TenantCode     string             `json:"tenant_code"`
 	TenantName     string             `json:"tenant_name"`
 }
 
-func (q *Queries) ListAccountsByPhoneHashPrivileged(ctx context.Context, phoneHash string) ([]ListAccountsByPhoneHashPrivilegedRow, error) {
+func (q *Queries) ListAccountsByPhoneHashPrivileged(ctx context.Context, phoneHash []byte) ([]ListAccountsByPhoneHashPrivilegedRow, error) {
 	rows, err := q.db.Query(ctx, listAccountsByPhoneHashPrivileged, phoneHash)
 	if err != nil {
 		return nil, err
@@ -1971,9 +2046,7 @@ func (q *Queries) ListAccountsByPhoneHashPrivileged(ctx context.Context, phoneHa
 			&i.PwdFailedCount,
 			&i.LockedUntil,
 			&i.ActivatedAt,
-			&i.DeletedAt,
 			&i.CreatedAt,
-			&i.UpdatedAt,
 			&i.TenantCode,
 			&i.TenantName,
 		); err != nil {
@@ -1988,8 +2061,8 @@ func (q *Queries) ListAccountsByPhoneHashPrivileged(ctx context.Context, phoneHa
 }
 
 const listAlertRecipients = `-- name: ListAlertRecipients :many
-SELECT a.id FROM account a WHERE a.tenant_id=$1 AND a.status=2 AND a.deleted_at IS NULL
-AND EXISTS (SELECT 1 FROM account_role r WHERE r.account_id=a.id AND r.tenant_id=a.tenant_id AND r.role=2)
+SELECT a.id FROM account a WHERE a.tenant_id=$1 AND a.status=2 AND a.status <> 5
+AND a.is_school_admin
 ORDER BY a.id
 `
 
@@ -2057,41 +2130,39 @@ func (q *Queries) ListAuthSessionsByAccount(ctx context.Context, arg ListAuthSes
 }
 
 const listClassStudents = `-- name: ListClassStudents :many
-SELECT a.id, a.tenant_id, a.name, a.base_identity, a.status, p.no
+SELECT a.id, a.tenant_id, a.name, a.base_identity, a.status, a.no
 FROM account a
-JOIN account_profile p ON p.account_id = a.id AND p.tenant_id = a.tenant_id
 WHERE a.tenant_id = $1
-  AND p.org_id = $2
+  AND a.org_unit_id = $2
   AND a.base_identity = 1
   AND a.status = 2
-  AND a.deleted_at IS NULL
-ORDER BY p.no, a.id
+  AND a.status <> 5
+ORDER BY a.no, a.id
 LIMIT $4::int OFFSET $3::int
 `
 
 type ListClassStudentsParams struct {
-	TenantID   int64 `json:"tenant_id"`
-	OrgID      int64 `json:"org_id"`
-	PageOffset int32 `json:"page_offset"`
-	PageLimit  int32 `json:"page_limit"`
+	TenantID   int64       `json:"tenant_id"`
+	OrgUnitID  pgtype.Int8 `json:"org_unit_id"`
+	PageOffset int32       `json:"page_offset"`
+	PageLimit  int32       `json:"page_limit"`
 }
 
 type ListClassStudentsRow struct {
-	ID           int64  `json:"id"`
-	TenantID     int64  `json:"tenant_id"`
-	Name         string `json:"name"`
-	BaseIdentity int16  `json:"base_identity"`
-	Status       int16  `json:"status"`
-	No           string `json:"no"`
+	ID           int64       `json:"id"`
+	TenantID     int64       `json:"tenant_id"`
+	Name         string      `json:"name"`
+	BaseIdentity int16       `json:"base_identity"`
+	Status       int16       `json:"status"`
+	No           pgtype.Text `json:"no"`
 }
 
-// 按班级取在校学生摘要,供 M6 按班级批量选课。班级是 account_profile.org_id 指向的组织节点
-// (学生的 org_id 必为同租户在用班级,由 0001 迁移的触发器保证),故按 org_id 过滤即为按班级。
+// 按账号班级外键取在校学生摘要，供 M6 按班级批量选课。
 // 只回在用学生:停用/归档/注销账号不该被加进新课程。
 func (q *Queries) ListClassStudents(ctx context.Context, arg ListClassStudentsParams) ([]ListClassStudentsRow, error) {
 	rows, err := q.db.Query(ctx, listClassStudents,
 		arg.TenantID,
-		arg.OrgID,
+		arg.OrgUnitID,
 		arg.PageOffset,
 		arg.PageLimit,
 	)
@@ -2121,9 +2192,9 @@ func (q *Queries) ListClassStudents(ctx context.Context, arg ListClassStudentsPa
 }
 
 const listClasses = `-- name: ListClasses :many
-SELECT id, tenant_id, major_id, name, enrollment_year, status, deleted_at
-FROM class
-WHERE tenant_id = $1 AND deleted_at IS NULL AND ($2::bigint = 0 OR major_id = $2)
+SELECT id, tenant_id, parent_id AS major_id, name, enrollment_year, status, is_deleted
+FROM organization_unit
+WHERE tenant_id = $1 AND kind = 3 AND is_deleted = false AND ($2::bigint = 0 OR parent_id = $2)
 ORDER BY enrollment_year DESC, name, id
 `
 
@@ -2132,15 +2203,25 @@ type ListClassesParams struct {
 	MajorID  int64 `json:"major_id"`
 }
 
-func (q *Queries) ListClasses(ctx context.Context, arg ListClassesParams) ([]Class, error) {
+type ListClassesRow struct {
+	ID             int64       `json:"id"`
+	TenantID       int64       `json:"tenant_id"`
+	MajorID        pgtype.Int8 `json:"major_id"`
+	Name           string      `json:"name"`
+	EnrollmentYear pgtype.Int2 `json:"enrollment_year"`
+	Status         pgtype.Int2 `json:"status"`
+	IsDeleted      bool        `json:"is_deleted"`
+}
+
+func (q *Queries) ListClasses(ctx context.Context, arg ListClassesParams) ([]ListClassesRow, error) {
 	rows, err := q.db.Query(ctx, listClasses, arg.TenantID, arg.MajorID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Class{}
+	items := []ListClassesRow{}
 	for rows.Next() {
-		var i Class
+		var i ListClassesRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -2148,7 +2229,7 @@ func (q *Queries) ListClasses(ctx context.Context, arg ListClassesParams) ([]Cla
 			&i.Name,
 			&i.EnrollmentYear,
 			&i.Status,
-			&i.DeletedAt,
+			&i.IsDeleted,
 		); err != nil {
 			return nil, err
 		}
@@ -2161,27 +2242,35 @@ func (q *Queries) ListClasses(ctx context.Context, arg ListClassesParams) ([]Cla
 }
 
 const listDepartments = `-- name: ListDepartments :many
-SELECT id, tenant_id, name, code, deleted_at
-FROM department
-WHERE tenant_id = $1 AND deleted_at IS NULL
+SELECT id, tenant_id, name, code, is_deleted
+FROM organization_unit
+WHERE tenant_id = $1 AND kind = 1 AND is_deleted = false
 ORDER BY name, id
 `
 
-func (q *Queries) ListDepartments(ctx context.Context, tenantID int64) ([]Department, error) {
+type ListDepartmentsRow struct {
+	ID        int64       `json:"id"`
+	TenantID  int64       `json:"tenant_id"`
+	Name      string      `json:"name"`
+	Code      pgtype.Text `json:"code"`
+	IsDeleted bool        `json:"is_deleted"`
+}
+
+func (q *Queries) ListDepartments(ctx context.Context, tenantID int64) ([]ListDepartmentsRow, error) {
 	rows, err := q.db.Query(ctx, listDepartments, tenantID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Department{}
+	items := []ListDepartmentsRow{}
 	for rows.Next() {
-		var i Department
+		var i ListDepartmentsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
 			&i.Name,
 			&i.Code,
-			&i.DeletedAt,
+			&i.IsDeleted,
 		); err != nil {
 			return nil, err
 		}
@@ -2194,21 +2283,37 @@ func (q *Queries) ListDepartments(ctx context.Context, tenantID int64) ([]Depart
 }
 
 const listImportBatches = `-- name: ListImportBatches :many
-SELECT id, tenant_id, operator_id, target_type, file_name, total, success, failed, error_detail, status, created_at
+SELECT id, tenant_id, operator_id, target_type, file_name,
+       jsonb_array_length(result)::int AS total,
+       (SELECT count(*)::int FROM jsonb_array_elements(result) AS row WHERE COALESCE(row->>'error', '') = '') AS success,
+       (SELECT count(*)::int FROM jsonb_array_elements(result) AS row WHERE COALESCE(row->>'error', '') <> '') AS failed,
+       submitted_at AS created_at
 FROM import_batch
-WHERE tenant_id = $1
-ORDER BY created_at DESC, id DESC
+WHERE tenant_id = $1 AND submitted_at IS NOT NULL
+ORDER BY submitted_at DESC, id DESC
 `
 
-func (q *Queries) ListImportBatches(ctx context.Context, tenantID int64) ([]ImportBatch, error) {
+type ListImportBatchesRow struct {
+	ID         int64              `json:"id"`
+	TenantID   int64              `json:"tenant_id"`
+	OperatorID int64              `json:"operator_id"`
+	TargetType int16              `json:"target_type"`
+	FileName   string             `json:"file_name"`
+	Total      int32              `json:"total"`
+	Success    int32              `json:"success"`
+	Failed     int32              `json:"failed"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) ListImportBatches(ctx context.Context, tenantID int64) ([]ListImportBatchesRow, error) {
 	rows, err := q.db.Query(ctx, listImportBatches, tenantID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ImportBatch{}
+	items := []ListImportBatchesRow{}
 	for rows.Next() {
-		var i ImportBatch
+		var i ListImportBatchesRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -2218,8 +2323,6 @@ func (q *Queries) ListImportBatches(ctx context.Context, tenantID int64) ([]Impo
 			&i.Total,
 			&i.Success,
 			&i.Failed,
-			&i.ErrorDetail,
-			&i.Status,
 			&i.CreatedAt,
 		); err != nil {
 			return nil, err
@@ -2233,9 +2336,9 @@ func (q *Queries) ListImportBatches(ctx context.Context, tenantID int64) ([]Impo
 }
 
 const listMajors = `-- name: ListMajors :many
-SELECT id, tenant_id, department_id, name, deleted_at
-FROM major
-WHERE tenant_id = $1 AND deleted_at IS NULL AND ($2::bigint = 0 OR department_id = $2)
+SELECT id, tenant_id, parent_id AS department_id, name, is_deleted
+FROM organization_unit
+WHERE tenant_id = $1 AND kind = 2 AND is_deleted = false AND ($2::bigint = 0 OR parent_id = $2)
 ORDER BY name, id
 `
 
@@ -2244,21 +2347,29 @@ type ListMajorsParams struct {
 	DepartmentID int64 `json:"department_id"`
 }
 
-func (q *Queries) ListMajors(ctx context.Context, arg ListMajorsParams) ([]Major, error) {
+type ListMajorsRow struct {
+	ID           int64       `json:"id"`
+	TenantID     int64       `json:"tenant_id"`
+	DepartmentID pgtype.Int8 `json:"department_id"`
+	Name         string      `json:"name"`
+	IsDeleted    bool        `json:"is_deleted"`
+}
+
+func (q *Queries) ListMajors(ctx context.Context, arg ListMajorsParams) ([]ListMajorsRow, error) {
 	rows, err := q.db.Query(ctx, listMajors, arg.TenantID, arg.DepartmentID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Major{}
+	items := []ListMajorsRow{}
 	for rows.Next() {
-		var i Major
+		var i ListMajorsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
 			&i.DepartmentID,
 			&i.Name,
-			&i.DeletedAt,
+			&i.IsDeleted,
 		); err != nil {
 			return nil, err
 		}
@@ -2271,9 +2382,9 @@ func (q *Queries) ListMajors(ctx context.Context, arg ListMajorsParams) ([]Major
 }
 
 const listPendingImportPreviews = `-- name: ListPendingImportPreviews :many
-SELECT id, target_type, file_name, preview_result, expire_at
-FROM import_preview
-WHERE tenant_id = $1 AND operator_id = $2 AND target_type = $3 AND status = 1 AND expire_at > now()
+SELECT id, target_type, file_name, result AS preview_result, expire_at
+FROM import_batch
+WHERE tenant_id = $1 AND operator_id = $2 AND target_type = $3 AND submitted_at IS NULL AND expire_at > now()
 ORDER BY created_at DESC, id DESC
 LIMIT $4 OFFSET $5
 `
@@ -2294,7 +2405,6 @@ type ListPendingImportPreviewsRow struct {
 	ExpireAt      pgtype.Timestamptz `json:"expire_at"`
 }
 
-// 列表只读取公开预览结果,不取包含账号资料和密码哈希的原始rows。
 func (q *Queries) ListPendingImportPreviews(ctx context.Context, arg ListPendingImportPreviewsParams) ([]ListPendingImportPreviewsRow, error) {
 	rows, err := q.db.Query(ctx, listPendingImportPreviews,
 		arg.TenantID,
@@ -2364,7 +2474,7 @@ func (q *Queries) ListPlatformAuthSessionsByAdmin(ctx context.Context, platformA
 }
 
 const listSSOConfigs = `-- name: ListSSOConfigs :many
-SELECT id, tenant_id, type, config, match_field, enabled, created_at, updated_at
+SELECT tenant_id, type, config, match_field, enabled
 FROM sso_config
 WHERE tenant_id = $1
 ORDER BY type
@@ -2380,14 +2490,11 @@ func (q *Queries) ListSSOConfigs(ctx context.Context, tenantID int64) ([]SsoConf
 	for rows.Next() {
 		var i SsoConfig
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.Type,
 			&i.Config,
 			&i.MatchField,
 			&i.Enabled,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2400,10 +2507,10 @@ func (q *Queries) ListSSOConfigs(ctx context.Context, tenantID int64) ([]SsoConf
 }
 
 const listTenantApplications = `-- name: ListTenantApplications :many
-SELECT id, school_name, school_type, contact_name, contact_phone, contact_email, status, reject_reason, reviewed_by, tenant_id, created_at, updated_at
+SELECT id, school_name, school_type, contact_name, contact_phone_enc, contact_phone_hash, contact_email_enc, contact_email_hash, status, reject_reason, reviewed_by, tenant_id, submitted_at, reviewed_at
 FROM tenant_application
 WHERE ($1::smallint = 0 OR status = $1)
-ORDER BY created_at DESC, id DESC
+ORDER BY submitted_at DESC, id DESC
 `
 
 func (q *Queries) ListTenantApplications(ctx context.Context, dollar_1 int16) ([]TenantApplication, error) {
@@ -2420,14 +2527,16 @@ func (q *Queries) ListTenantApplications(ctx context.Context, dollar_1 int16) ([
 			&i.SchoolName,
 			&i.SchoolType,
 			&i.ContactName,
-			&i.ContactPhone,
-			&i.ContactEmail,
+			&i.ContactPhoneEnc,
+			&i.ContactPhoneHash,
+			&i.ContactEmailEnc,
+			&i.ContactEmailHash,
 			&i.Status,
 			&i.RejectReason,
 			&i.ReviewedBy,
 			&i.TenantID,
-			&i.CreatedAt,
-			&i.UpdatedAt,
+			&i.SubmittedAt,
+			&i.ReviewedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2440,7 +2549,7 @@ func (q *Queries) ListTenantApplications(ctx context.Context, dollar_1 int16) ([
 }
 
 const listTenants = `-- name: ListTenants :many
-SELECT id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, feature_flags, auth_mode, enable_activation_code, created_at, updated_at
+SELECT id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, enabled_modules, auth_mode, enable_activation_code, created_at, updated_at
 FROM tenant
 ORDER BY created_at DESC, id DESC
 `
@@ -2464,7 +2573,7 @@ func (q *Queries) ListTenants(ctx context.Context) ([]Tenant, error) {
 			&i.ExpireAt,
 			&i.LogoRef,
 			&i.DisplayName,
-			&i.FeatureFlags,
+			&i.EnabledModules,
 			&i.AuthMode,
 			&i.EnableActivationCode,
 			&i.CreatedAt,
@@ -2481,7 +2590,7 @@ func (q *Queries) ListTenants(ctx context.Context) ([]Tenant, error) {
 }
 
 const listTenantsPaged = `-- name: ListTenantsPaged :many
-SELECT id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, feature_flags, auth_mode, enable_activation_code, created_at, updated_at
+SELECT id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, enabled_modules, auth_mode, enable_activation_code, created_at, updated_at
 FROM tenant
 WHERE ($3::smallint = 0 OR status = $3)
   AND ($4::text = '' OR name ILIKE '%' || $4 || '%' OR code ILIKE '%' || $4 || '%')
@@ -2520,7 +2629,7 @@ func (q *Queries) ListTenantsPaged(ctx context.Context, arg ListTenantsPagedPara
 			&i.ExpireAt,
 			&i.LogoRef,
 			&i.DisplayName,
-			&i.FeatureFlags,
+			&i.EnabledModules,
 			&i.AuthMode,
 			&i.EnableActivationCode,
 			&i.CreatedAt,
@@ -2538,7 +2647,7 @@ func (q *Queries) ListTenantsPaged(ctx context.Context, arg ListTenantsPagedPara
 
 const lockAccount = `-- name: LockAccount :one
 SELECT id FROM account
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2 AND status <> 5
 FOR UPDATE
 `
 
@@ -2583,7 +2692,7 @@ func (q *Queries) LockSchoolAdministrationScope(ctx context.Context, dollar_1 in
 }
 
 const majorExists = `-- name: MajorExists :one
-SELECT EXISTS(SELECT 1 FROM major WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL)
+SELECT EXISTS(SELECT 1 FROM organization_unit WHERE id = $1 AND tenant_id = $2 AND kind = 2 AND is_deleted = false)
 `
 
 type MajorExistsParams struct {
@@ -2598,61 +2707,27 @@ func (q *Queries) MajorExists(ctx context.Context, arg MajorExistsParams) (bool,
 	return exists, err
 }
 
-const markImportPreviewSubmitted = `-- name: MarkImportPreviewSubmitted :execrows
-UPDATE import_preview SET status = 2, submitted_at = now(), rows = '[]'::jsonb
-WHERE id = $1 AND tenant_id = $2 AND operator_id = $3 AND status = 1 AND expire_at > now()
-`
-
-type MarkImportPreviewSubmittedParams struct {
-	ID         int64 `json:"id"`
-	TenantID   int64 `json:"tenant_id"`
-	OperatorID int64 `json:"operator_id"`
-}
-
-func (q *Queries) MarkImportPreviewSubmitted(ctx context.Context, arg MarkImportPreviewSubmittedParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markImportPreviewSubmitted, arg.ID, arg.TenantID, arg.OperatorID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
-const markSMSCodeUsed = `-- name: MarkSMSCodeUsed :exec
-UPDATE sms_code SET used = true
-WHERE id = $1 AND tenant_id = $2
-`
-
-type MarkSMSCodeUsedParams struct {
-	ID       int64 `json:"id"`
-	TenantID int64 `json:"tenant_id"`
-}
-
-func (q *Queries) MarkSMSCodeUsed(ctx context.Context, arg MarkSMSCodeUsedParams) error {
-	_, err := q.db.Exec(ctx, markSMSCodeUsed, arg.ID, arg.TenantID)
-	return err
-}
-
 const markTenantProvisionOutboxFailed = `-- name: MarkTenantProvisionOutboxFailed :one
 WITH current_lease AS MATERIALIZED (
-    SELECT owned.id, owned.lease_until
+    SELECT owned.tenant_id, owned.lease_until
     FROM tenant_provision_outbox AS owned
-    WHERE owned.id = $4 AND owned.status = 2 AND owned.lease_token = $5
+    WHERE owned.tenant_id = $4 AND owned.status = 2 AND owned.lease_token = $5
     FOR UPDATE OF owned
 )
 UPDATE tenant_provision_outbox AS t
 SET status = CASE WHEN t.retry_count >= $1::int THEN 5 ELSE 4 END,
     next_attempt_at = CASE WHEN t.retry_count < $1::int THEN clock_timestamp() + $2::bigint * interval '1 millisecond' END,
-    last_error = $3, updated_at = clock_timestamp(), lease_token = '', lease_until = NULL
+    last_error = $3, lease_token = '', lease_until = NULL
 FROM current_lease l
-WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id
+WHERE t.tenant_id = l.tenant_id AND l.lease_until > clock_timestamp()
+RETURNING t.tenant_id
 `
 
 type MarkTenantProvisionOutboxFailedParams struct {
 	MaxAttempts int32       `json:"max_attempts"`
 	RetryMs     int64       `json:"retry_ms"`
 	LastError   pgtype.Text `json:"last_error"`
-	ID          int64       `json:"id"`
+	TenantID    int64       `json:"tenant_id"`
 	LeaseToken  string      `json:"lease_token"`
 }
 
@@ -2661,43 +2736,43 @@ func (q *Queries) MarkTenantProvisionOutboxFailed(ctx context.Context, arg MarkT
 		arg.MaxAttempts,
 		arg.RetryMs,
 		arg.LastError,
-		arg.ID,
+		arg.TenantID,
 		arg.LeaseToken,
 	)
-	var id int64
-	err := row.Scan(&id)
-	return id, err
+	var tenant_id int64
+	err := row.Scan(&tenant_id)
+	return tenant_id, err
 }
 
 const markTenantProvisionOutboxPublished = `-- name: MarkTenantProvisionOutboxPublished :one
 WITH current_lease AS MATERIALIZED (
-    SELECT owned.id, owned.lease_until
+    SELECT owned.tenant_id, owned.lease_until
     FROM tenant_provision_outbox AS owned
-    WHERE owned.id = $1 AND owned.status = 2 AND owned.lease_token = $2
+    WHERE owned.tenant_id = $1 AND owned.status = 2 AND owned.lease_token = $2
     FOR UPDATE OF owned
 )
 UPDATE tenant_provision_outbox AS t
-SET status = 3, last_error = NULL, updated_at = clock_timestamp(), lease_token = '', lease_until = NULL
+SET status = 3, last_error = NULL, lease_token = '', lease_until = NULL
 FROM current_lease l
-WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id
+WHERE t.tenant_id = l.tenant_id AND l.lease_until > clock_timestamp()
+RETURNING t.tenant_id
 `
 
 type MarkTenantProvisionOutboxPublishedParams struct {
-	ID         int64  `json:"id"`
+	TenantID   int64  `json:"tenant_id"`
 	LeaseToken string `json:"lease_token"`
 }
 
 func (q *Queries) MarkTenantProvisionOutboxPublished(ctx context.Context, arg MarkTenantProvisionOutboxPublishedParams) (int64, error) {
-	row := q.db.QueryRow(ctx, markTenantProvisionOutboxPublished, arg.ID, arg.LeaseToken)
-	var id int64
-	err := row.Scan(&id)
-	return id, err
+	row := q.db.QueryRow(ctx, markTenantProvisionOutboxPublished, arg.TenantID, arg.LeaseToken)
+	var tenant_id int64
+	err := row.Scan(&tenant_id)
+	return tenant_id, err
 }
 
 const platformAccountNames = `-- name: PlatformAccountNames :many
 SELECT id, name FROM account
-WHERE id = ANY($1::bigint[]) AND deleted_at IS NULL
+WHERE id = ANY($1::bigint[]) AND status <> 5
 `
 
 type PlatformAccountNamesRow struct {
@@ -2731,7 +2806,7 @@ SELECT
   (SELECT COUNT(*) FROM account) AS account_count,
   (SELECT COUNT(*) FROM account WHERE base_identity = 2) AS teacher_count,
   (SELECT COUNT(*) FROM account WHERE base_identity = 1) AS student_count,
-  (SELECT COUNT(*) FROM account_role WHERE role = 2) AS school_admin_count,
+  (SELECT COUNT(*) FROM account WHERE is_school_admin) AS school_admin_count,
   (SELECT COUNT(*) FROM platform_admin WHERE status = 1) AS platform_admin_count,
   (SELECT COUNT(*) FROM account WHERE status = 2) AS active_account_count,
   (SELECT COUNT(*) FROM tenant WHERE status = 1) AS active_tenant_count,
@@ -2770,33 +2845,16 @@ func (q *Queries) PlatformStats(ctx context.Context) (PlatformStatsRow, error) {
 	return i, err
 }
 
-const promoteClassStudentProfiles = `-- name: PromoteClassStudentProfiles :exec
-UPDATE account_profile
-SET enrollment_year = $1
-WHERE tenant_id = $2
-  AND org_id = ANY($3::bigint[])
-`
-
-type PromoteClassStudentProfilesParams struct {
-	TargetYear pgtype.Int2 `json:"target_year"`
-	TenantID   int64       `json:"tenant_id"`
-	ClassIds   []int64     `json:"class_ids"`
-}
-
-func (q *Queries) PromoteClassStudentProfiles(ctx context.Context, arg PromoteClassStudentProfilesParams) error {
-	_, err := q.db.Exec(ctx, promoteClassStudentProfiles, arg.TargetYear, arg.TenantID, arg.ClassIds)
-	return err
-}
-
 const promoteClasses = `-- name: PromoteClasses :execrows
-UPDATE class
+UPDATE organization_unit
 SET name = regexp_replace(name, enrollment_year::text, ($1::smallint)::text, 'g'),
     enrollment_year = $1::smallint
 WHERE tenant_id = $2
   AND id = ANY($3::bigint[])
+  AND kind = 3
   AND status = 1
   AND enrollment_year < $1::smallint
-  AND deleted_at IS NULL
+  AND is_deleted = false
 `
 
 type PromoteClassesParams struct {
@@ -2938,10 +2996,9 @@ const recordPasswordFailure = `-- name: RecordPasswordFailure :one
 UPDATE account
 SET pwd_failed_count = LEAST(pwd_failed_count::integer + 1, $1::smallint)::smallint,
     locked_until = CASE WHEN pwd_failed_count::integer + 1 >= $1::smallint
-                        THEN $2::timestamptz ELSE locked_until END,
-    updated_at = now()
-WHERE id = $3::bigint AND tenant_id = $4::bigint AND deleted_at IS NULL
-RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, deleted_at, created_at, updated_at
+                        THEN $2::timestamptz ELSE locked_until END
+WHERE id = $3::bigint AND tenant_id = $4::bigint AND status <> 5
+RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, created_at
 `
 
 type RecordPasswordFailureParams struct {
@@ -2951,14 +3008,30 @@ type RecordPasswordFailureParams struct {
 	TenantID    int64              `json:"tenant_id"`
 }
 
-func (q *Queries) RecordPasswordFailure(ctx context.Context, arg RecordPasswordFailureParams) (Account, error) {
+type RecordPasswordFailureRow struct {
+	ID             int64              `json:"id"`
+	TenantID       int64              `json:"tenant_id"`
+	PhoneEnc       []byte             `json:"phone_enc"`
+	PhoneHash      []byte             `json:"phone_hash"`
+	PasswordHash   pgtype.Text        `json:"password_hash"`
+	Name           string             `json:"name"`
+	BaseIdentity   int16              `json:"base_identity"`
+	Status         int16              `json:"status"`
+	MustChangePwd  bool               `json:"must_change_pwd"`
+	PwdFailedCount int16              `json:"pwd_failed_count"`
+	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
+	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) RecordPasswordFailure(ctx context.Context, arg RecordPasswordFailureParams) (RecordPasswordFailureRow, error) {
 	row := q.db.QueryRow(ctx, recordPasswordFailure,
 		arg.MaxFailures,
 		arg.LockUntil,
 		arg.AccountID,
 		arg.TenantID,
 	)
-	var i Account
+	var i RecordPasswordFailureRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -2972,18 +3045,16 @@ func (q *Queries) RecordPasswordFailure(ctx context.Context, arg RecordPasswordF
 		&i.PwdFailedCount,
 		&i.LockedUntil,
 		&i.ActivatedAt,
-		&i.DeletedAt,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const rejectTenantApplication = `-- name: RejectTenantApplication :one
 UPDATE tenant_application
-SET status = $2, reject_reason = $3, reviewed_by = $4, updated_at = now()
+SET status = $2, reject_reason = $3, reviewed_by = $4, reviewed_at = now()
 WHERE id = $1 AND status = 1
-RETURNING id, school_name, school_type, contact_name, contact_phone, contact_email, status, reject_reason, reviewed_by, tenant_id, created_at, updated_at
+RETURNING id, school_name, school_type, contact_name, contact_phone_enc, contact_phone_hash, contact_email_enc, contact_email_hash, status, reject_reason, reviewed_by, tenant_id, submitted_at, reviewed_at
 `
 
 type RejectTenantApplicationParams struct {
@@ -3006,14 +3077,16 @@ func (q *Queries) RejectTenantApplication(ctx context.Context, arg RejectTenantA
 		&i.SchoolName,
 		&i.SchoolType,
 		&i.ContactName,
-		&i.ContactPhone,
-		&i.ContactEmail,
+		&i.ContactPhoneEnc,
+		&i.ContactPhoneHash,
+		&i.ContactEmailEnc,
+		&i.ContactEmailHash,
 		&i.Status,
 		&i.RejectReason,
 		&i.ReviewedBy,
 		&i.TenantID,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.SubmittedAt,
+		&i.ReviewedAt,
 	)
 	return i, err
 }
@@ -3109,11 +3182,12 @@ const revokeStudentSessionsByEnrollmentYear = `-- name: RevokeStudentSessionsByE
 UPDATE auth_session
 SET status = 2
 FROM account
-JOIN account_profile ON account.id = account_profile.account_id AND account.tenant_id = account_profile.tenant_id
+JOIN organization_unit AS class ON class.tenant_id = account.tenant_id
+  AND class.id = account.org_unit_id AND class.kind = 3 AND class.is_deleted = false
 WHERE auth_session.account_id = account.id
   AND auth_session.tenant_id = account.tenant_id
   AND auth_session.tenant_id = $1
-  AND account_profile.enrollment_year = $2
+  AND class.enrollment_year = $2
   AND account.base_identity = 1
   AND account.status = 4
   AND auth_session.status = 1
@@ -3129,13 +3203,29 @@ func (q *Queries) RevokeStudentSessionsByEnrollmentYear(ctx context.Context, arg
 	return err
 }
 
+const setSchoolAdmin = `-- name: SetSchoolAdmin :exec
+UPDATE account SET is_school_admin = $1
+WHERE tenant_id = $2 AND id = $3 AND status <> 5
+`
+
+type SetSchoolAdminParams struct {
+	IsSchoolAdmin bool  `json:"is_school_admin"`
+	TenantID      int64 `json:"tenant_id"`
+	ID            int64 `json:"id"`
+}
+
+func (q *Queries) SetSchoolAdmin(ctx context.Context, arg SetSchoolAdminParams) error {
+	_, err := q.db.Exec(ctx, setSchoolAdmin, arg.IsSchoolAdmin, arg.TenantID, arg.ID)
+	return err
+}
+
 const softDeleteClass = `-- name: SoftDeleteClass :execrows
-UPDATE class SET deleted_at = now()
-WHERE class.id = $1 AND class.tenant_id = $2 AND class.deleted_at IS NULL
+UPDATE organization_unit AS unit SET is_deleted = true
+WHERE unit.id = $1 AND unit.tenant_id = $2 AND unit.kind = 3 AND unit.is_deleted = false
   AND NOT EXISTS (
-      SELECT 1 FROM account_profile p JOIN account a ON a.id = p.account_id AND a.tenant_id = p.tenant_id
-      WHERE p.tenant_id = $2 AND p.org_id = $1 AND a.base_identity = 1 AND a.deleted_at IS NULL
-  )
+      SELECT 1 FROM account a
+      WHERE a.tenant_id = $2 AND a.org_unit_id = $1 AND a.status <> 5
+ )
 `
 
 type SoftDeleteClassParams struct {
@@ -3152,13 +3242,13 @@ func (q *Queries) SoftDeleteClass(ctx context.Context, arg SoftDeleteClassParams
 }
 
 const softDeleteDepartment = `-- name: SoftDeleteDepartment :execrows
-UPDATE department SET deleted_at = now()
-WHERE department.id = $1 AND department.tenant_id = $2 AND department.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM major WHERE tenant_id = $2 AND department_id = $1 AND deleted_at IS NULL)
+UPDATE organization_unit AS unit SET is_deleted = true
+WHERE unit.id = $1 AND unit.tenant_id = $2 AND unit.kind = 1 AND unit.is_deleted = false
+  AND NOT EXISTS (SELECT 1 FROM organization_unit child WHERE child.tenant_id = $2 AND child.parent_id = unit.id AND child.kind = 2 AND child.is_deleted = false)
   AND NOT EXISTS (
-      SELECT 1 FROM account_profile p JOIN account a ON a.id = p.account_id AND a.tenant_id = p.tenant_id
-      WHERE p.tenant_id = $2 AND p.org_id = $1 AND a.base_identity = 2 AND a.deleted_at IS NULL
-  )
+      SELECT 1 FROM account a
+      WHERE a.tenant_id = $2 AND a.org_unit_id = $1 AND a.status <> 5
+ )
 `
 
 type SoftDeleteDepartmentParams struct {
@@ -3175,9 +3265,9 @@ func (q *Queries) SoftDeleteDepartment(ctx context.Context, arg SoftDeleteDepart
 }
 
 const softDeleteMajor = `-- name: SoftDeleteMajor :execrows
-UPDATE major SET deleted_at = now()
-WHERE major.id = $1 AND major.tenant_id = $2 AND major.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM class WHERE tenant_id = $2 AND major_id = $1 AND deleted_at IS NULL)
+UPDATE organization_unit AS unit SET is_deleted = true
+WHERE unit.id = $1 AND unit.tenant_id = $2 AND unit.kind = 2 AND unit.is_deleted = false
+  AND NOT EXISTS (SELECT 1 FROM organization_unit child WHERE child.tenant_id = $2 AND child.parent_id = unit.id AND child.kind = 3 AND child.is_deleted = false)
 `
 
 type SoftDeleteMajorParams struct {
@@ -3225,28 +3315,37 @@ func (q *Queries) TenantStats(ctx context.Context, tenantID int64) (TenantStatsR
 	return i, err
 }
 
-const updateAccountBasic = `-- name: UpdateAccountBasic :exec
-UPDATE account
-SET name = $3, updated_at = now()
-WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL
+const updateAccountEditable = `-- name: UpdateAccountEditable :exec
+UPDATE account SET name = $1,
+    org_unit_id = $2::bigint,
+    title = CASE WHEN base_identity = 2 THEN $3::text ELSE NULL END
+WHERE id = $4 AND tenant_id = $5 AND status <> 5
 `
 
-type UpdateAccountBasicParams struct {
-	ID       int64  `json:"id"`
-	TenantID int64  `json:"tenant_id"`
-	Name     string `json:"name"`
+type UpdateAccountEditableParams struct {
+	Name     string      `json:"name"`
+	OrgID    int64       `json:"org_id"`
+	Title    pgtype.Text `json:"title"`
+	ID       int64       `json:"id"`
+	TenantID int64       `json:"tenant_id"`
 }
 
-func (q *Queries) UpdateAccountBasic(ctx context.Context, arg UpdateAccountBasicParams) error {
-	_, err := q.db.Exec(ctx, updateAccountBasic, arg.ID, arg.TenantID, arg.Name)
+func (q *Queries) UpdateAccountEditable(ctx context.Context, arg UpdateAccountEditableParams) error {
+	_, err := q.db.Exec(ctx, updateAccountEditable,
+		arg.Name,
+		arg.OrgID,
+		arg.Title,
+		arg.ID,
+		arg.TenantID,
+	)
 	return err
 }
 
 const updateAccountPassword = `-- name: UpdateAccountPassword :one
 UPDATE account
-SET password_hash = $3, must_change_pwd = $4, status = $5, activated_at = $6, pwd_failed_count = 0, locked_until = NULL, updated_at = now()
-WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL AND status IN (1, 2)
-RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, deleted_at, created_at, updated_at
+SET password_hash = $3, must_change_pwd = $4, status = $5, activated_at = $6, pwd_failed_count = 0, locked_until = NULL
+WHERE id = $1 AND tenant_id = $2 AND status <> 5 AND status IN (1, 2)
+RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, created_at
 `
 
 type UpdateAccountPasswordParams struct {
@@ -3258,7 +3357,23 @@ type UpdateAccountPasswordParams struct {
 	ActivatedAt   pgtype.Timestamptz `json:"activated_at"`
 }
 
-func (q *Queries) UpdateAccountPassword(ctx context.Context, arg UpdateAccountPasswordParams) (Account, error) {
+type UpdateAccountPasswordRow struct {
+	ID             int64              `json:"id"`
+	TenantID       int64              `json:"tenant_id"`
+	PhoneEnc       []byte             `json:"phone_enc"`
+	PhoneHash      []byte             `json:"phone_hash"`
+	PasswordHash   pgtype.Text        `json:"password_hash"`
+	Name           string             `json:"name"`
+	BaseIdentity   int16              `json:"base_identity"`
+	Status         int16              `json:"status"`
+	MustChangePwd  bool               `json:"must_change_pwd"`
+	PwdFailedCount int16              `json:"pwd_failed_count"`
+	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
+	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) UpdateAccountPassword(ctx context.Context, arg UpdateAccountPasswordParams) (UpdateAccountPasswordRow, error) {
 	row := q.db.QueryRow(ctx, updateAccountPassword,
 		arg.ID,
 		arg.TenantID,
@@ -3267,7 +3382,7 @@ func (q *Queries) UpdateAccountPassword(ctx context.Context, arg UpdateAccountPa
 		arg.Status,
 		arg.ActivatedAt,
 	)
-	var i Account
+	var i UpdateAccountPasswordRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -3281,24 +3396,22 @@ func (q *Queries) UpdateAccountPassword(ctx context.Context, arg UpdateAccountPa
 		&i.PwdFailedCount,
 		&i.LockedUntil,
 		&i.ActivatedAt,
-		&i.DeletedAt,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const updateAccountPhone = `-- name: UpdateAccountPhone :exec
 UPDATE account
-SET phone_enc = $3, phone_hash = $4, updated_at = now()
-WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL
+SET phone_enc = $3, phone_hash = $4
+WHERE id = $1 AND tenant_id = $2 AND status <> 5
 `
 
 type UpdateAccountPhoneParams struct {
 	ID        int64  `json:"id"`
 	TenantID  int64  `json:"tenant_id"`
 	PhoneEnc  []byte `json:"phone_enc"`
-	PhoneHash string `json:"phone_hash"`
+	PhoneHash []byte `json:"phone_hash"`
 }
 
 func (q *Queries) UpdateAccountPhone(ctx context.Context, arg UpdateAccountPhoneParams) error {
@@ -3311,53 +3424,38 @@ func (q *Queries) UpdateAccountPhone(ctx context.Context, arg UpdateAccountPhone
 	return err
 }
 
-const updateAccountProfileEditable = `-- name: UpdateAccountProfileEditable :exec
-UPDATE account_profile
-SET org_id = $3, enrollment_year = $4, title = $5
-WHERE account_id = $1 AND tenant_id = $2
-`
-
-type UpdateAccountProfileEditableParams struct {
-	AccountID      int64       `json:"account_id"`
-	TenantID       int64       `json:"tenant_id"`
-	OrgID          int64       `json:"org_id"`
-	EnrollmentYear pgtype.Int2 `json:"enrollment_year"`
-	Title          pgtype.Text `json:"title"`
-}
-
-func (q *Queries) UpdateAccountProfileEditable(ctx context.Context, arg UpdateAccountProfileEditableParams) error {
-	_, err := q.db.Exec(ctx, updateAccountProfileEditable,
-		arg.AccountID,
-		arg.TenantID,
-		arg.OrgID,
-		arg.EnrollmentYear,
-		arg.Title,
-	)
-	return err
-}
-
 const updateAccountStatus = `-- name: UpdateAccountStatus :one
 UPDATE account
-SET status = $3, deleted_at = $4, updated_at = now()
-WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, deleted_at, created_at, updated_at
+SET status = $3
+WHERE id = $1 AND tenant_id = $2 AND status <> 5
+RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, created_at
 `
 
 type UpdateAccountStatusParams struct {
-	ID        int64              `json:"id"`
-	TenantID  int64              `json:"tenant_id"`
-	Status    int16              `json:"status"`
-	DeletedAt pgtype.Timestamptz `json:"deleted_at"`
+	ID       int64 `json:"id"`
+	TenantID int64 `json:"tenant_id"`
+	Status   int16 `json:"status"`
 }
 
-func (q *Queries) UpdateAccountStatus(ctx context.Context, arg UpdateAccountStatusParams) (Account, error) {
-	row := q.db.QueryRow(ctx, updateAccountStatus,
-		arg.ID,
-		arg.TenantID,
-		arg.Status,
-		arg.DeletedAt,
-	)
-	var i Account
+type UpdateAccountStatusRow struct {
+	ID             int64              `json:"id"`
+	TenantID       int64              `json:"tenant_id"`
+	PhoneEnc       []byte             `json:"phone_enc"`
+	PhoneHash      []byte             `json:"phone_hash"`
+	PasswordHash   pgtype.Text        `json:"password_hash"`
+	Name           string             `json:"name"`
+	BaseIdentity   int16              `json:"base_identity"`
+	Status         int16              `json:"status"`
+	MustChangePwd  bool               `json:"must_change_pwd"`
+	PwdFailedCount int16              `json:"pwd_failed_count"`
+	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
+	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) UpdateAccountStatus(ctx context.Context, arg UpdateAccountStatusParams) (UpdateAccountStatusRow, error) {
+	row := q.db.QueryRow(ctx, updateAccountStatus, arg.ID, arg.TenantID, arg.Status)
+	var i UpdateAccountStatusRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -3371,39 +3469,47 @@ func (q *Queries) UpdateAccountStatus(ctx context.Context, arg UpdateAccountStat
 		&i.PwdFailedCount,
 		&i.LockedUntil,
 		&i.ActivatedAt,
-		&i.DeletedAt,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const updateClass = `-- name: UpdateClass :one
-UPDATE class
-SET major_id = $3, name = $4, enrollment_year = $5, status = $6
-WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, major_id, name, enrollment_year, status, deleted_at
+UPDATE organization_unit
+SET parent_id = $3, name = $4, enrollment_year = $5, status = $6
+WHERE id = $1 AND tenant_id = $2 AND kind = 3 AND is_deleted = false
+RETURNING id, tenant_id, parent_id AS major_id, name, enrollment_year, status, is_deleted
 `
 
 type UpdateClassParams struct {
-	ID             int64  `json:"id"`
-	TenantID       int64  `json:"tenant_id"`
-	MajorID        int64  `json:"major_id"`
-	Name           string `json:"name"`
-	EnrollmentYear int16  `json:"enrollment_year"`
-	Status         int16  `json:"status"`
+	ID             int64       `json:"id"`
+	TenantID       int64       `json:"tenant_id"`
+	ParentID       pgtype.Int8 `json:"parent_id"`
+	Name           string      `json:"name"`
+	EnrollmentYear pgtype.Int2 `json:"enrollment_year"`
+	Status         pgtype.Int2 `json:"status"`
 }
 
-func (q *Queries) UpdateClass(ctx context.Context, arg UpdateClassParams) (Class, error) {
+type UpdateClassRow struct {
+	ID             int64       `json:"id"`
+	TenantID       int64       `json:"tenant_id"`
+	MajorID        pgtype.Int8 `json:"major_id"`
+	Name           string      `json:"name"`
+	EnrollmentYear pgtype.Int2 `json:"enrollment_year"`
+	Status         pgtype.Int2 `json:"status"`
+	IsDeleted      bool        `json:"is_deleted"`
+}
+
+func (q *Queries) UpdateClass(ctx context.Context, arg UpdateClassParams) (UpdateClassRow, error) {
 	row := q.db.QueryRow(ctx, updateClass,
 		arg.ID,
 		arg.TenantID,
-		arg.MajorID,
+		arg.ParentID,
 		arg.Name,
 		arg.EnrollmentYear,
 		arg.Status,
 	)
-	var i Class
+	var i UpdateClassRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -3411,82 +3517,98 @@ func (q *Queries) UpdateClass(ctx context.Context, arg UpdateClassParams) (Class
 		&i.Name,
 		&i.EnrollmentYear,
 		&i.Status,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const updateDepartment = `-- name: UpdateDepartment :one
-UPDATE department
+UPDATE organization_unit AS unit
 SET name = $3, code = $4
-WHERE department.id = $1 AND department.tenant_id = $2 AND department.deleted_at IS NULL
+WHERE unit.id = $1 AND unit.tenant_id = $2 AND unit.kind = 1 AND unit.is_deleted = false
   AND NOT EXISTS (
-      SELECT 1 FROM department other
-      WHERE other.tenant_id = $2 AND other.id <> $1 AND other.deleted_at IS NULL AND other.code = $4
-  )
-RETURNING department.id, department.tenant_id, department.name, department.code, department.deleted_at
+      SELECT 1 FROM organization_unit other
+      WHERE other.tenant_id = $2 AND other.id <> $1 AND other.kind = 1 AND other.is_deleted = false AND other.code = $4
+ )
+RETURNING id, tenant_id, name, code, is_deleted
 `
 
 type UpdateDepartmentParams struct {
-	ID       int64  `json:"id"`
-	TenantID int64  `json:"tenant_id"`
-	Name     string `json:"name"`
-	Code     string `json:"code"`
+	ID       int64       `json:"id"`
+	TenantID int64       `json:"tenant_id"`
+	Name     string      `json:"name"`
+	Code     pgtype.Text `json:"code"`
 }
 
-func (q *Queries) UpdateDepartment(ctx context.Context, arg UpdateDepartmentParams) (Department, error) {
+type UpdateDepartmentRow struct {
+	ID        int64       `json:"id"`
+	TenantID  int64       `json:"tenant_id"`
+	Name      string      `json:"name"`
+	Code      pgtype.Text `json:"code"`
+	IsDeleted bool        `json:"is_deleted"`
+}
+
+func (q *Queries) UpdateDepartment(ctx context.Context, arg UpdateDepartmentParams) (UpdateDepartmentRow, error) {
 	row := q.db.QueryRow(ctx, updateDepartment,
 		arg.ID,
 		arg.TenantID,
 		arg.Name,
 		arg.Code,
 	)
-	var i Department
+	var i UpdateDepartmentRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.Name,
 		&i.Code,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const updateMajor = `-- name: UpdateMajor :one
-UPDATE major
-SET department_id = $3, name = $4
-WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, department_id, name, deleted_at
+UPDATE organization_unit
+SET parent_id = $3, name = $4
+WHERE id = $1 AND tenant_id = $2 AND kind = 2 AND is_deleted = false
+RETURNING id, tenant_id, parent_id AS department_id, name, is_deleted
 `
 
 type UpdateMajorParams struct {
-	ID           int64  `json:"id"`
-	TenantID     int64  `json:"tenant_id"`
-	DepartmentID int64  `json:"department_id"`
-	Name         string `json:"name"`
+	ID       int64       `json:"id"`
+	TenantID int64       `json:"tenant_id"`
+	ParentID pgtype.Int8 `json:"parent_id"`
+	Name     string      `json:"name"`
 }
 
-func (q *Queries) UpdateMajor(ctx context.Context, arg UpdateMajorParams) (Major, error) {
+type UpdateMajorRow struct {
+	ID           int64       `json:"id"`
+	TenantID     int64       `json:"tenant_id"`
+	DepartmentID pgtype.Int8 `json:"department_id"`
+	Name         string      `json:"name"`
+	IsDeleted    bool        `json:"is_deleted"`
+}
+
+func (q *Queries) UpdateMajor(ctx context.Context, arg UpdateMajorParams) (UpdateMajorRow, error) {
 	row := q.db.QueryRow(ctx, updateMajor,
 		arg.ID,
 		arg.TenantID,
-		arg.DepartmentID,
+		arg.ParentID,
 		arg.Name,
 	)
-	var i Major
+	var i UpdateMajorRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.DepartmentID,
 		&i.Name,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const updatePlatformAdminPassword = `-- name: UpdatePlatformAdminPassword :exec
 UPDATE platform_admin
-SET password_hash = $2, updated_at = now()
+SET password_hash = $2
 WHERE id = $1 AND status = 1
 `
 
@@ -3502,16 +3624,16 @@ func (q *Queries) UpdatePlatformAdminPassword(ctx context.Context, arg UpdatePla
 
 const updateTenantConfig = `-- name: UpdateTenantConfig :one
 UPDATE tenant
-SET logo_ref = $2, display_name = $3, feature_flags = $4, auth_mode = $5, enable_activation_code = $6, updated_at = now()
+SET logo_ref = $2, display_name = $3, enabled_modules = $4, auth_mode = $5, enable_activation_code = $6, updated_at = now()
 WHERE id = $1
-RETURNING id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, feature_flags, auth_mode, enable_activation_code, created_at, updated_at
+RETURNING id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, enabled_modules, auth_mode, enable_activation_code, created_at, updated_at
 `
 
 type UpdateTenantConfigParams struct {
 	ID                   int64       `json:"id"`
 	LogoRef              pgtype.Text `json:"logo_ref"`
 	DisplayName          pgtype.Text `json:"display_name"`
-	FeatureFlags         []byte      `json:"feature_flags"`
+	EnabledModules       []string    `json:"enabled_modules"`
 	AuthMode             int16       `json:"auth_mode"`
 	EnableActivationCode bool        `json:"enable_activation_code"`
 }
@@ -3521,7 +3643,7 @@ func (q *Queries) UpdateTenantConfig(ctx context.Context, arg UpdateTenantConfig
 		arg.ID,
 		arg.LogoRef,
 		arg.DisplayName,
-		arg.FeatureFlags,
+		arg.EnabledModules,
 		arg.AuthMode,
 		arg.EnableActivationCode,
 	)
@@ -3536,7 +3658,7 @@ func (q *Queries) UpdateTenantConfig(ctx context.Context, arg UpdateTenantConfig
 		&i.ExpireAt,
 		&i.LogoRef,
 		&i.DisplayName,
-		&i.FeatureFlags,
+		&i.EnabledModules,
 		&i.AuthMode,
 		&i.EnableActivationCode,
 		&i.CreatedAt,
@@ -3549,7 +3671,7 @@ const updateTenantStatus = `-- name: UpdateTenantStatus :one
 UPDATE tenant
 SET status = $2, expire_at = $3, updated_at = now()
 WHERE id = $1
-RETURNING id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, feature_flags, auth_mode, enable_activation_code, created_at, updated_at
+RETURNING id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, enabled_modules, auth_mode, enable_activation_code, created_at, updated_at
 `
 
 type UpdateTenantStatusParams struct {
@@ -3571,7 +3693,7 @@ func (q *Queries) UpdateTenantStatus(ctx context.Context, arg UpdateTenantStatus
 		&i.ExpireAt,
 		&i.LogoRef,
 		&i.DisplayName,
-		&i.FeatureFlags,
+		&i.EnabledModules,
 		&i.AuthMode,
 		&i.EnableActivationCode,
 		&i.CreatedAt,
@@ -3581,15 +3703,14 @@ func (q *Queries) UpdateTenantStatus(ctx context.Context, arg UpdateTenantStatus
 }
 
 const upsertSSOConfig = `-- name: UpsertSSOConfig :one
-INSERT INTO sso_config (id, tenant_id, type, config, match_field, enabled, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, now(), now())
+INSERT INTO sso_config (tenant_id, type, config, match_field, enabled)
+VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (tenant_id, type) DO UPDATE
-SET config = EXCLUDED.config, match_field = EXCLUDED.match_field, enabled = EXCLUDED.enabled, updated_at = now()
-RETURNING id, tenant_id, type, config, match_field, enabled, created_at, updated_at
+SET config = EXCLUDED.config, match_field = EXCLUDED.match_field, enabled = EXCLUDED.enabled
+RETURNING tenant_id, type, config, match_field, enabled
 `
 
 type UpsertSSOConfigParams struct {
-	ID         int64  `json:"id"`
 	TenantID   int64  `json:"tenant_id"`
 	Type       int16  `json:"type"`
 	Config     []byte `json:"config"`
@@ -3599,7 +3720,6 @@ type UpsertSSOConfigParams struct {
 
 func (q *Queries) UpsertSSOConfig(ctx context.Context, arg UpsertSSOConfigParams) (SsoConfig, error) {
 	row := q.db.QueryRow(ctx, upsertSSOConfig,
-		arg.ID,
 		arg.TenantID,
 		arg.Type,
 		arg.Config,
@@ -3608,32 +3728,11 @@ func (q *Queries) UpsertSSOConfig(ctx context.Context, arg UpsertSSOConfigParams
 	)
 	var i SsoConfig
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.Type,
 		&i.Config,
 		&i.MatchField,
 		&i.Enabled,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
-}
-
-const useActivationCode = `-- name: UseActivationCode :execrows
-UPDATE activation_code SET status = 2, used_at = now()
-WHERE id = $1 AND tenant_id = $2 AND status = 1 AND expire_at > now()
-`
-
-type UseActivationCodeParams struct {
-	ID       int64 `json:"id"`
-	TenantID int64 `json:"tenant_id"`
-}
-
-func (q *Queries) UseActivationCode(ctx context.Context, arg UseActivationCodeParams) (int64, error) {
-	result, err := q.db.Exec(ctx, useActivationCode, arg.ID, arg.TenantID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
 }

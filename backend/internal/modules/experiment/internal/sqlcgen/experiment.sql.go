@@ -14,17 +14,17 @@ import (
 const claimPendingExperimentEventOutbox = `-- name: ClaimPendingExperimentEventOutbox :many
 WITH exhausted AS (
     UPDATE experiment_event_outbox AS expired
-    SET status = 4, last_error = 'event lease expired after retry limit', updated_at = now(), lease_token = '', lease_until = NULL
+    SET status = 4, last_error = 'event lease expired after retry limit', lease_token = '', lease_until = NULL
     WHERE expired.status = 2 AND expired.lease_until <= $3::timestamptz AND expired.retry_count >= $4
     RETURNING expired.id
 ), candidates AS (
     SELECT o.id FROM experiment_event_outbox o
     WHERE (o.status IN (1, 4) OR (o.status = 2 AND o.lease_until <= $3::timestamptz)) AND o.retry_count < $4
-    ORDER BY o.created_at ASC, o.id ASC LIMIT $5 FOR UPDATE SKIP LOCKED
+    ORDER BY o.id ASC LIMIT $5 FOR UPDATE SKIP LOCKED
 )
 UPDATE experiment_event_outbox AS outbox
-SET status = 2, retry_count = outbox.retry_count + 1, updated_at = now(), lease_token = $1, lease_until = $2::timestamptz
-FROM candidates WHERE outbox.id = candidates.id RETURNING outbox.id, outbox.tenant_id, outbox.experiment_id, outbox.aggregate_id, outbox.event_revision, outbox.subject, outbox.payload, outbox.trace_id, outbox.occurred_at, outbox.status, outbox.retry_count, outbox.last_error, outbox.created_at, outbox.updated_at, outbox.lease_token, outbox.lease_until
+SET status = 2, retry_count = outbox.retry_count + 1, lease_token = $1, lease_until = $2::timestamptz
+FROM candidates WHERE outbox.id = candidates.id RETURNING outbox.id, outbox.tenant_id, outbox.experiment_id, outbox.aggregate_id, outbox.event_revision, outbox.subject, outbox.payload, outbox.status, outbox.retry_count, outbox.last_error, outbox.lease_token, outbox.lease_until
 `
 
 type ClaimPendingExperimentEventOutboxParams struct {
@@ -58,13 +58,9 @@ func (q *Queries) ClaimPendingExperimentEventOutbox(ctx context.Context, arg Cla
 			&i.EventRevision,
 			&i.Subject,
 			&i.Payload,
-			&i.TraceID,
-			&i.OccurredAt,
 			&i.Status,
 			&i.RetryCount,
 			&i.LastError,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 			&i.LeaseToken,
 			&i.LeaseUntil,
 		); err != nil {
@@ -87,12 +83,12 @@ WHERE id IN (
       AND (
           (status = 3 AND last_active_at < now() - ($1::text || ' seconds')::interval)
           OR (status <> 3 AND last_active_at < now() - ($2::text || ' seconds')::interval)
-      )
+     )
     ORDER BY last_active_at ASC, id ASC
     LIMIT $3
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
+RETURNING id, tenant_id, generation_id, status, last_active_at
 `
 
 type ClaimRecyclableInstancesAcrossTenantsParams struct {
@@ -102,20 +98,11 @@ type ClaimRecyclableInstancesAcrossTenantsParams struct {
 }
 
 type ClaimRecyclableInstancesAcrossTenantsRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
+	ID           int64              `json:"id"`
+	TenantID     int64              `json:"tenant_id"`
+	GenerationID int64              `json:"generation_id"`
+	Status       int16              `json:"status"`
+	LastActiveAt pgtype.Timestamptz `json:"last_active_at"`
 }
 
 func (q *Queries) ClaimRecyclableInstancesAcrossTenants(ctx context.Context, arg ClaimRecyclableInstancesAcrossTenantsParams) ([]ClaimRecyclableInstancesAcrossTenantsRow, error) {
@@ -130,17 +117,8 @@ func (q *Queries) ClaimRecyclableInstancesAcrossTenants(ctx context.Context, arg
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
-			&i.ExperimentID,
-			&i.OwnerAccountID,
-			&i.GroupID,
-			&i.SourceRef,
-			&i.ScopeRef,
-			&i.SandboxRefs,
-			&i.SimSessionRefs,
+			&i.GenerationID,
 			&i.Status,
-			&i.Score,
-			&i.StartedAt,
-			&i.FinishedAt,
 			&i.LastActiveAt,
 		); err != nil {
 			return nil, err
@@ -158,7 +136,9 @@ SELECT COUNT(*)::bigint
 FROM experiment_report r
 JOIN experiment_instance i ON i.tenant_id = r.tenant_id AND i.id = r.instance_id
 WHERE r.tenant_id = $1 AND i.experiment_id = $2
-  AND ($3::smallint = 0 OR r.status = $3::smallint)
+  AND ($3::smallint = 0
+       OR ($3::smallint = 1 AND r.manual_score IS NULL)
+       OR ($3::smallint = 2 AND r.manual_score IS NOT NULL))
 `
 
 type CountExperimentReportsParams struct {
@@ -175,11 +155,11 @@ func (q *Queries) CountExperimentReports(ctx context.Context, arg CountExperimen
 }
 
 const countExperimentReportsByStatus = `-- name: CountExperimentReportsByStatus :many
-SELECT r.status, COUNT(*)::bigint AS count
+SELECT (CASE WHEN r.manual_score IS NULL THEN 1 ELSE 2 END)::smallint AS status, COUNT(*)::bigint AS count
 FROM experiment_report r
 JOIN experiment_instance i ON i.tenant_id = r.tenant_id AND i.id = r.instance_id
 WHERE r.tenant_id = $1::bigint AND i.experiment_id = $2::bigint
-GROUP BY r.status
+GROUP BY (CASE WHEN r.manual_score IS NULL THEN 1 ELSE 2 END)::smallint
 `
 
 type CountExperimentReportsByStatusParams struct {
@@ -217,7 +197,7 @@ const countExperiments = `-- name: CountExperiments :one
 SELECT COUNT(*)::bigint
 FROM experiment
 WHERE tenant_id = $1::bigint
-  AND deleted_at IS NULL
+
   AND ($2::bigint = 0 OR course_id = $2::bigint)
   AND ($3::smallint = 0 OR status = $3::smallint)
   AND ($4::text = '' OR strpos(lower(name || ' ' || description), lower($4::text)) > 0)
@@ -246,7 +226,7 @@ const countExperimentsByStatus = `-- name: CountExperimentsByStatus :many
 SELECT status, COUNT(*)::bigint AS count
 FROM experiment
 WHERE tenant_id = $1::bigint
-  AND deleted_at IS NULL
+
   AND ($2::bigint = 0 OR course_id = $2::bigint)
   AND ($3::text = '' OR strpos(lower(name || ' ' || description), lower($3::text)) > 0)
 GROUP BY status
@@ -288,7 +268,7 @@ const countPublishedExperimentsByShape = `-- name: CountPublishedExperimentsBySh
 SELECT collab_mode, require_report, COUNT(*)::bigint AS count
 FROM experiment
 WHERE tenant_id = $1::bigint
-  AND deleted_at IS NULL
+
   AND status = $2::smallint
   AND ($3::bigint = 0 OR course_id = $3::bigint)
 GROUP BY collab_mode, require_report
@@ -392,25 +372,24 @@ func (q *Queries) CountTeacherInstancesByStatus(ctx context.Context, arg CountTe
 }
 
 const createExperiment = `-- name: CreateExperiment :one
-INSERT INTO experiment (id, tenant_id, course_id, author_id, template_ref, template_version, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, now(), now(), NULL)
-RETURNING id, tenant_id, course_id, author_id, template_ref, template_version, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at, deleted_at
+INSERT INTO experiment (id, tenant_id, course_id, author_id, template_item_id, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1, now(), now())
+RETURNING id, tenant_id, course_id, author_id, template_item_id, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at
 `
 
 type CreateExperimentParams struct {
-	ID              int64       `json:"id"`
-	TenantID        int64       `json:"tenant_id"`
-	CourseID        pgtype.Int8 `json:"course_id"`
-	AuthorID        int64       `json:"author_id"`
-	TemplateRef     pgtype.Text `json:"template_ref"`
-	TemplateVersion pgtype.Text `json:"template_version"`
-	Name            string      `json:"name"`
-	Description     string      `json:"description"`
-	Components      []byte      `json:"components"`
-	CollabMode      int16       `json:"collab_mode"`
-	GroupConfig     []byte      `json:"group_config"`
-	RequireReport   bool        `json:"require_report"`
-	WizardStep      int16       `json:"wizard_step"`
+	ID             int64       `json:"id"`
+	TenantID       int64       `json:"tenant_id"`
+	CourseID       pgtype.Int8 `json:"course_id"`
+	AuthorID       int64       `json:"author_id"`
+	TemplateItemID pgtype.Int8 `json:"template_item_id"`
+	Name           string      `json:"name"`
+	Description    string      `json:"description"`
+	Components     []byte      `json:"components"`
+	CollabMode     int16       `json:"collab_mode"`
+	GroupConfig    []byte      `json:"group_config"`
+	RequireReport  bool        `json:"require_report"`
+	WizardStep     int16       `json:"wizard_step"`
 }
 
 // experiment.sql 定义 M7 实验模块的 sqlc 查询,仅访问实验模块自有表。
@@ -420,8 +399,7 @@ func (q *Queries) CreateExperiment(ctx context.Context, arg CreateExperimentPara
 		arg.TenantID,
 		arg.CourseID,
 		arg.AuthorID,
-		arg.TemplateRef,
-		arg.TemplateVersion,
+		arg.TemplateItemID,
 		arg.Name,
 		arg.Description,
 		arg.Components,
@@ -436,8 +414,7 @@ func (q *Queries) CreateExperiment(ctx context.Context, arg CreateExperimentPara
 		&i.TenantID,
 		&i.CourseID,
 		&i.AuthorID,
-		&i.TemplateRef,
-		&i.TemplateVersion,
+		&i.TemplateItemID,
 		&i.Name,
 		&i.Description,
 		&i.Components,
@@ -448,38 +425,35 @@ func (q *Queries) CreateExperiment(ctx context.Context, arg CreateExperimentPara
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const createExperimentEventOutbox = `-- name: CreateExperimentEventOutbox :one
 WITH next_revision AS (
-    SELECT CASE WHEN $7::text = 'experiment.scored'
-        THEN COALESCE(MAX(event_revision), 0) + 1 ELSE $9::bigint END AS revision
+    SELECT CASE WHEN $5::smallint = 1
+        THEN COALESCE(MAX(event_revision), 0) + 1 ELSE $7::bigint END AS revision
     FROM experiment_event_outbox
-    WHERE tenant_id = $2::bigint AND aggregate_id = $4::bigint AND subject = $7::text
+    WHERE tenant_id = $2::bigint AND aggregate_id = $4::bigint AND subject = $5::smallint
 )
-INSERT INTO experiment_event_outbox (id, tenant_id, experiment_id, aggregate_id, event_revision, trace_id, occurred_at, subject, payload)
+INSERT INTO experiment_event_outbox (id, tenant_id, experiment_id, aggregate_id, event_revision, subject, payload)
 SELECT $1::bigint, $2::bigint, $3::bigint, $4::bigint, n.revision,
-    $5::text, $6::timestamptz, $7::text,
-    CASE WHEN $7::text = 'experiment.scored'
-        THEN jsonb_set($8::jsonb, '{score_revision}', to_jsonb(n.revision)) ELSE $8::jsonb END
+    $5::smallint,
+    CASE WHEN $5::smallint = 1
+        THEN jsonb_set($6::jsonb, '{score_revision}', to_jsonb(n.revision)) ELSE $6::jsonb END
 FROM next_revision n
 ON CONFLICT (tenant_id, subject, aggregate_id, event_revision) DO UPDATE SET payload = experiment_event_outbox.payload
-RETURNING id, tenant_id, experiment_id, aggregate_id, event_revision, subject, payload, trace_id, occurred_at, status, retry_count, last_error, created_at, updated_at, lease_token, lease_until
+RETURNING id, tenant_id, experiment_id, aggregate_id, event_revision, subject, payload, status, retry_count, last_error, lease_token, lease_until
 `
 
 type CreateExperimentEventOutboxParams struct {
-	ID            int64              `json:"id"`
-	TenantID      int64              `json:"tenant_id"`
-	ExperimentID  int64              `json:"experiment_id"`
-	AggregateID   int64              `json:"aggregate_id"`
-	TraceID       string             `json:"trace_id"`
-	OccurredAt    pgtype.Timestamptz `json:"occurred_at"`
-	Subject       string             `json:"subject"`
-	Payload       []byte             `json:"payload"`
-	EventRevision int64              `json:"event_revision"`
+	ID            int64  `json:"id"`
+	TenantID      int64  `json:"tenant_id"`
+	ExperimentID  int64  `json:"experiment_id"`
+	AggregateID   int64  `json:"aggregate_id"`
+	Subject       int16  `json:"subject"`
+	Payload       []byte `json:"payload"`
+	EventRevision int64  `json:"event_revision"`
 }
 
 // 实例行锁内生成得分修订，绑定使用定义的单调修订；载荷与修订同次提交。
@@ -489,8 +463,6 @@ func (q *Queries) CreateExperimentEventOutbox(ctx context.Context, arg CreateExp
 		arg.TenantID,
 		arg.ExperimentID,
 		arg.AggregateID,
-		arg.TraceID,
-		arg.OccurredAt,
 		arg.Subject,
 		arg.Payload,
 		arg.EventRevision,
@@ -504,13 +476,9 @@ func (q *Queries) CreateExperimentEventOutbox(ctx context.Context, arg CreateExp
 		&i.EventRevision,
 		&i.Subject,
 		&i.Payload,
-		&i.TraceID,
-		&i.OccurredAt,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -518,9 +486,9 @@ func (q *Queries) CreateExperimentEventOutbox(ctx context.Context, arg CreateExp
 }
 
 const createExperimentGroup = `-- name: CreateExperimentGroup :one
-INSERT INTO experiment_group (id, tenant_id, experiment_id, name, created_at)
-VALUES ($1, $2, $3, $4, now())
-RETURNING id, tenant_id, experiment_id, name, created_at
+INSERT INTO experiment_group (id, tenant_id, experiment_id, name)
+VALUES ($1, $2, $3, $4)
+RETURNING id, tenant_id, experiment_id, name
 `
 
 type CreateExperimentGroupParams struct {
@@ -543,67 +511,47 @@ func (q *Queries) CreateExperimentGroup(ctx context.Context, arg CreateExperimen
 		&i.TenantID,
 		&i.ExperimentID,
 		&i.Name,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const createExperimentInstance = `-- name: CreateExperimentInstance :one
-INSERT INTO experiment_instance (id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, score, started_at, finished_at, last_active_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, '[]'::jsonb, '[]'::jsonb, 1, NULL, now(), NULL, now())
-RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
+INSERT INTO experiment_instance (id, tenant_id, experiment_id, owner_account_id, group_id, generation_id, sandbox_refs, sim_session_refs, status, started_at, finished_at, last_active_at)
+VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb, '[]'::jsonb, 1, $7::timestamptz, NULL, $7::timestamptz)
+RETURNING experiment_instance.id, experiment_instance.tenant_id, experiment_instance.experiment_id, experiment_instance.owner_account_id, experiment_instance.group_id, experiment_instance.generation_id, experiment_instance.sandbox_refs, experiment_instance.sim_session_refs, experiment_instance.status, experiment_instance.started_at, experiment_instance.finished_at, experiment_instance.last_active_at
 `
 
 type CreateExperimentInstanceParams struct {
-	ID             int64       `json:"id"`
-	TenantID       int64       `json:"tenant_id"`
-	ExperimentID   int64       `json:"experiment_id"`
-	OwnerAccountID int64       `json:"owner_account_id"`
-	GroupID        pgtype.Int8 `json:"group_id"`
-	SourceRef      string      `json:"source_ref"`
-	ScopeRef       string      `json:"scope_ref"`
-}
-
-type CreateExperimentInstanceRow struct {
 	ID             int64              `json:"id"`
 	TenantID       int64              `json:"tenant_id"`
 	ExperimentID   int64              `json:"experiment_id"`
 	OwnerAccountID int64              `json:"owner_account_id"`
 	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
+	GenerationID   int64              `json:"generation_id"`
 	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
 }
 
-func (q *Queries) CreateExperimentInstance(ctx context.Context, arg CreateExperimentInstanceParams) (CreateExperimentInstanceRow, error) {
+func (q *Queries) CreateExperimentInstance(ctx context.Context, arg CreateExperimentInstanceParams) (ExperimentInstance, error) {
 	row := q.db.QueryRow(ctx, createExperimentInstance,
 		arg.ID,
 		arg.TenantID,
 		arg.ExperimentID,
 		arg.OwnerAccountID,
 		arg.GroupID,
-		arg.SourceRef,
-		arg.ScopeRef,
+		arg.GenerationID,
+		arg.StartedAt,
 	)
-	var i CreateExperimentInstanceRow
+	var i ExperimentInstance
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ExperimentID,
 		&i.OwnerAccountID,
 		&i.GroupID,
-		&i.SourceRef,
-		&i.ScopeRef,
+		&i.GenerationID,
 		&i.SandboxRefs,
 		&i.SimSessionRefs,
 		&i.Status,
-		&i.Score,
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.LastActiveAt,
@@ -632,7 +580,7 @@ SELECT
     COUNT(*)::bigint AS experiment_count,
     COALESCE((SELECT COUNT(*)::bigint FROM experiment_instance i JOIN experiment e ON e.tenant_id = i.tenant_id AND e.id = i.experiment_id WHERE i.tenant_id = $1 AND ($2::bigint = 0 OR e.course_id = $2) AND i.status IN (1, 2, 3, 7)), 0)::bigint AS active_instance_count
 FROM experiment e
-WHERE e.tenant_id = $1 AND e.deleted_at IS NULL AND ($2::bigint = 0 OR e.course_id = $2)
+WHERE e.tenant_id = $1  AND ($2::bigint = 0 OR e.course_id = $2)
 `
 
 type ExperimentStatsParams struct {
@@ -700,51 +648,30 @@ func (q *Queries) ExpireUnboundInstanceCreationsAcrossTenants(ctx context.Contex
 const finishExperimentInstance = `-- name: FinishExperimentInstance :one
 UPDATE experiment_instance
 SET status = 4,
-    score = $3::text::numeric,
     finished_at = now(),
     last_active_at = now()
-WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
+WHERE experiment_instance.tenant_id = $1 AND experiment_instance.id = $2
+RETURNING experiment_instance.id, experiment_instance.tenant_id, experiment_instance.experiment_id, experiment_instance.owner_account_id, experiment_instance.group_id, experiment_instance.generation_id, experiment_instance.sandbox_refs, experiment_instance.sim_session_refs, experiment_instance.status, experiment_instance.started_at, experiment_instance.finished_at, experiment_instance.last_active_at
 `
 
 type FinishExperimentInstanceParams struct {
-	TenantID int64  `json:"tenant_id"`
-	ID       int64  `json:"id"`
-	Column3  string `json:"column_3"`
+	TenantID int64 `json:"tenant_id"`
+	ID       int64 `json:"id"`
 }
 
-type FinishExperimentInstanceRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
-}
-
-func (q *Queries) FinishExperimentInstance(ctx context.Context, arg FinishExperimentInstanceParams) (FinishExperimentInstanceRow, error) {
-	row := q.db.QueryRow(ctx, finishExperimentInstance, arg.TenantID, arg.ID, arg.Column3)
-	var i FinishExperimentInstanceRow
+func (q *Queries) FinishExperimentInstance(ctx context.Context, arg FinishExperimentInstanceParams) (ExperimentInstance, error) {
+	row := q.db.QueryRow(ctx, finishExperimentInstance, arg.TenantID, arg.ID)
+	var i ExperimentInstance
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ExperimentID,
 		&i.OwnerAccountID,
 		&i.GroupID,
-		&i.SourceRef,
-		&i.ScopeRef,
+		&i.GenerationID,
 		&i.SandboxRefs,
 		&i.SimSessionRefs,
 		&i.Status,
-		&i.Score,
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.LastActiveAt,
@@ -753,7 +680,7 @@ func (q *Queries) FinishExperimentInstance(ctx context.Context, arg FinishExperi
 }
 
 const getActiveGroupInstance = `-- name: GetActiveGroupInstance :one
-SELECT id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
+SELECT id
 FROM experiment_instance
 WHERE tenant_id = $1 AND experiment_id = $2 AND group_id = $3 AND status IN (1, 2, 3, 7)
 ORDER BY started_at DESC, id DESC
@@ -767,47 +694,15 @@ type GetActiveGroupInstanceParams struct {
 	GroupID      pgtype.Int8 `json:"group_id"`
 }
 
-type GetActiveGroupInstanceRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
-}
-
-func (q *Queries) GetActiveGroupInstance(ctx context.Context, arg GetActiveGroupInstanceParams) (GetActiveGroupInstanceRow, error) {
+func (q *Queries) GetActiveGroupInstance(ctx context.Context, arg GetActiveGroupInstanceParams) (int64, error) {
 	row := q.db.QueryRow(ctx, getActiveGroupInstance, arg.TenantID, arg.ExperimentID, arg.GroupID)
-	var i GetActiveGroupInstanceRow
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.ExperimentID,
-		&i.OwnerAccountID,
-		&i.GroupID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRefs,
-		&i.SimSessionRefs,
-		&i.Status,
-		&i.Score,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.LastActiveAt,
-	)
-	return i, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getEntryInstance = `-- name: GetEntryInstance :one
-SELECT id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
+SELECT id
 FROM experiment_instance
 WHERE tenant_id = $1 AND experiment_id = $2 AND (
     ($4::bigint IS NULL AND group_id IS NULL AND owner_account_id = $3)
@@ -825,54 +720,22 @@ type GetEntryInstanceParams struct {
 	GroupID        pgtype.Int8 `json:"group_id"`
 }
 
-type GetEntryInstanceRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
-}
-
-func (q *Queries) GetEntryInstance(ctx context.Context, arg GetEntryInstanceParams) (GetEntryInstanceRow, error) {
+func (q *Queries) GetEntryInstance(ctx context.Context, arg GetEntryInstanceParams) (int64, error) {
 	row := q.db.QueryRow(ctx, getEntryInstance,
 		arg.TenantID,
 		arg.ExperimentID,
 		arg.OwnerAccountID,
 		arg.GroupID,
 	)
-	var i GetEntryInstanceRow
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.ExperimentID,
-		&i.OwnerAccountID,
-		&i.GroupID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRefs,
-		&i.SimSessionRefs,
-		&i.Status,
-		&i.Score,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.LastActiveAt,
-	)
-	return i, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getExperiment = `-- name: GetExperiment :one
-SELECT id, tenant_id, course_id, author_id, template_ref, template_version, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at, deleted_at
+SELECT id, tenant_id, course_id, author_id, template_item_id, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at
 FROM experiment
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2
 `
 
 type GetExperimentParams struct {
@@ -888,8 +751,7 @@ func (q *Queries) GetExperiment(ctx context.Context, arg GetExperimentParams) (E
 		&i.TenantID,
 		&i.CourseID,
 		&i.AuthorID,
-		&i.TemplateRef,
-		&i.TemplateVersion,
+		&i.TemplateItemID,
 		&i.Name,
 		&i.Description,
 		&i.Components,
@@ -900,13 +762,12 @@ func (q *Queries) GetExperiment(ctx context.Context, arg GetExperimentParams) (E
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const getExperimentGroup = `-- name: GetExperimentGroup :one
-SELECT id, tenant_id, experiment_id, name, created_at
+SELECT id, tenant_id, experiment_id, name
 FROM experiment_group
 WHERE tenant_id = $1 AND id = $2
 `
@@ -924,13 +785,12 @@ func (q *Queries) GetExperimentGroup(ctx context.Context, arg GetExperimentGroup
 		&i.TenantID,
 		&i.ExperimentID,
 		&i.Name,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const getExperimentGroupForUpdate = `-- name: GetExperimentGroupForUpdate :one
-SELECT id, tenant_id, experiment_id, name, created_at
+SELECT id, tenant_id, experiment_id, name
 FROM experiment_group
 WHERE tenant_id = $1 AND id = $2
 FOR UPDATE
@@ -949,15 +809,14 @@ func (q *Queries) GetExperimentGroupForUpdate(ctx context.Context, arg GetExperi
 		&i.TenantID,
 		&i.ExperimentID,
 		&i.Name,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const getExperimentInstance = `-- name: GetExperimentInstance :one
-SELECT id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
+SELECT experiment_instance.id, experiment_instance.tenant_id, experiment_instance.experiment_id, experiment_instance.owner_account_id, experiment_instance.group_id, experiment_instance.generation_id, experiment_instance.sandbox_refs, experiment_instance.sim_session_refs, experiment_instance.status, experiment_instance.started_at, experiment_instance.finished_at, experiment_instance.last_active_at
 FROM experiment_instance
-WHERE tenant_id = $1 AND id = $2
+WHERE experiment_instance.tenant_id = $1 AND experiment_instance.id = $2
 `
 
 type GetExperimentInstanceParams struct {
@@ -965,88 +824,19 @@ type GetExperimentInstanceParams struct {
 	ID       int64 `json:"id"`
 }
 
-type GetExperimentInstanceRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
-}
-
-func (q *Queries) GetExperimentInstance(ctx context.Context, arg GetExperimentInstanceParams) (GetExperimentInstanceRow, error) {
+func (q *Queries) GetExperimentInstance(ctx context.Context, arg GetExperimentInstanceParams) (ExperimentInstance, error) {
 	row := q.db.QueryRow(ctx, getExperimentInstance, arg.TenantID, arg.ID)
-	var i GetExperimentInstanceRow
+	var i ExperimentInstance
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ExperimentID,
 		&i.OwnerAccountID,
 		&i.GroupID,
-		&i.SourceRef,
-		&i.ScopeRef,
+		&i.GenerationID,
 		&i.SandboxRefs,
 		&i.SimSessionRefs,
 		&i.Status,
-		&i.Score,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.LastActiveAt,
-	)
-	return i, err
-}
-
-const getExperimentInstanceBySourceRef = `-- name: GetExperimentInstanceBySourceRef :one
-SELECT id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
-FROM experiment_instance
-WHERE tenant_id = $1 AND source_ref = $2
-`
-
-type GetExperimentInstanceBySourceRefParams struct {
-	TenantID  int64  `json:"tenant_id"`
-	SourceRef string `json:"source_ref"`
-}
-
-type GetExperimentInstanceBySourceRefRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
-}
-
-func (q *Queries) GetExperimentInstanceBySourceRef(ctx context.Context, arg GetExperimentInstanceBySourceRefParams) (GetExperimentInstanceBySourceRefRow, error) {
-	row := q.db.QueryRow(ctx, getExperimentInstanceBySourceRef, arg.TenantID, arg.SourceRef)
-	var i GetExperimentInstanceBySourceRefRow
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.ExperimentID,
-		&i.OwnerAccountID,
-		&i.GroupID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRefs,
-		&i.SimSessionRefs,
-		&i.Status,
-		&i.Score,
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.LastActiveAt,
@@ -1055,9 +845,9 @@ func (q *Queries) GetExperimentInstanceBySourceRef(ctx context.Context, arg GetE
 }
 
 const getExperimentInstanceForUpdate = `-- name: GetExperimentInstanceForUpdate :one
-SELECT id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
+SELECT id
 FROM experiment_instance
-WHERE tenant_id = $1 AND id = $2
+WHERE experiment_instance.tenant_id = $1 AND experiment_instance.id = $2
 FOR UPDATE
 `
 
@@ -1066,87 +856,15 @@ type GetExperimentInstanceForUpdateParams struct {
 	ID       int64 `json:"id"`
 }
 
-type GetExperimentInstanceForUpdateRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
-}
-
-func (q *Queries) GetExperimentInstanceForUpdate(ctx context.Context, arg GetExperimentInstanceForUpdateParams) (GetExperimentInstanceForUpdateRow, error) {
+func (q *Queries) GetExperimentInstanceForUpdate(ctx context.Context, arg GetExperimentInstanceForUpdateParams) (int64, error) {
 	row := q.db.QueryRow(ctx, getExperimentInstanceForUpdate, arg.TenantID, arg.ID)
-	var i GetExperimentInstanceForUpdateRow
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.ExperimentID,
-		&i.OwnerAccountID,
-		&i.GroupID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRefs,
-		&i.SimSessionRefs,
-		&i.Status,
-		&i.Score,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.LastActiveAt,
-	)
-	return i, err
-}
-
-const getExperimentReport = `-- name: GetExperimentReport :one
-SELECT id, tenant_id, instance_id, student_id, content_ref, COALESCE(manual_score::float8, 0)::float8 AS manual_score, comment, status, submitted_at
-FROM experiment_report
-WHERE tenant_id = $1 AND id = $2
-`
-
-type GetExperimentReportParams struct {
-	TenantID int64 `json:"tenant_id"`
-	ID       int64 `json:"id"`
-}
-
-type GetExperimentReportRow struct {
-	ID          int64              `json:"id"`
-	TenantID    int64              `json:"tenant_id"`
-	InstanceID  int64              `json:"instance_id"`
-	StudentID   int64              `json:"student_id"`
-	ContentRef  string             `json:"content_ref"`
-	ManualScore float64            `json:"manual_score"`
-	Comment     pgtype.Text        `json:"comment"`
-	Status      int16              `json:"status"`
-	SubmittedAt pgtype.Timestamptz `json:"submitted_at"`
-}
-
-func (q *Queries) GetExperimentReport(ctx context.Context, arg GetExperimentReportParams) (GetExperimentReportRow, error) {
-	row := q.db.QueryRow(ctx, getExperimentReport, arg.TenantID, arg.ID)
-	var i GetExperimentReportRow
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.InstanceID,
-		&i.StudentID,
-		&i.ContentRef,
-		&i.ManualScore,
-		&i.Comment,
-		&i.Status,
-		&i.SubmittedAt,
-	)
-	return i, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getExperimentReportByInstanceStudent = `-- name: GetExperimentReportByInstanceStudent :one
-SELECT id, tenant_id, instance_id, student_id, content_ref, COALESCE(manual_score::float8, 0)::float8 AS manual_score, comment, status, submitted_at
+SELECT tenant_id, instance_id, student_id, content_ref, COALESCE(manual_score::float8, 0)::float8 AS manual_score, comment, (CASE WHEN manual_score IS NULL THEN 1 ELSE 2 END)::smallint AS status, submitted_at
 FROM experiment_report
 WHERE tenant_id = $1 AND instance_id = $2 AND student_id = $3
 `
@@ -1158,7 +876,6 @@ type GetExperimentReportByInstanceStudentParams struct {
 }
 
 type GetExperimentReportByInstanceStudentRow struct {
-	ID          int64              `json:"id"`
 	TenantID    int64              `json:"tenant_id"`
 	InstanceID  int64              `json:"instance_id"`
 	StudentID   int64              `json:"student_id"`
@@ -1173,7 +890,6 @@ func (q *Queries) GetExperimentReportByInstanceStudent(ctx context.Context, arg 
 	row := q.db.QueryRow(ctx, getExperimentReportByInstanceStudent, arg.TenantID, arg.InstanceID, arg.StudentID)
 	var i GetExperimentReportByInstanceStudentRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.InstanceID,
 		&i.StudentID,
@@ -1187,7 +903,7 @@ func (q *Queries) GetExperimentReportByInstanceStudent(ctx context.Context, arg 
 }
 
 const getGroupMember = `-- name: GetGroupMember :one
-SELECT id, tenant_id, group_id, student_id, role, created_at
+SELECT tenant_id, group_id, student_id, role
 FROM group_member
 WHERE tenant_id = $1 AND group_id = $2 AND student_id = $3
 `
@@ -1202,34 +918,31 @@ func (q *Queries) GetGroupMember(ctx context.Context, arg GetGroupMemberParams) 
 	row := q.db.QueryRow(ctx, getGroupMember, arg.TenantID, arg.GroupID, arg.StudentID)
 	var i GroupMember
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.GroupID,
 		&i.StudentID,
 		&i.Role,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const gradeExperimentReport = `-- name: GradeExperimentReport :one
 UPDATE experiment_report
-SET manual_score = $3::text::numeric,
-    comment = $4,
-    status = 2
-WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, instance_id, student_id, content_ref, COALESCE(manual_score::float8, 0)::float8 AS manual_score, comment, status, submitted_at
+SET manual_score = $4::text::numeric,
+    comment = $5
+WHERE tenant_id = $1 AND instance_id = $2 AND student_id = $3
+RETURNING tenant_id, instance_id, student_id, content_ref, COALESCE(manual_score::float8, 0)::float8 AS manual_score, comment, (CASE WHEN manual_score IS NULL THEN 1 ELSE 2 END)::smallint AS status, submitted_at
 `
 
 type GradeExperimentReportParams struct {
-	TenantID int64       `json:"tenant_id"`
-	ID       int64       `json:"id"`
-	Column3  string      `json:"column_3"`
-	Comment  pgtype.Text `json:"comment"`
+	TenantID   int64       `json:"tenant_id"`
+	InstanceID int64       `json:"instance_id"`
+	StudentID  int64       `json:"student_id"`
+	Column4    string      `json:"column_4"`
+	Comment    pgtype.Text `json:"comment"`
 }
 
 type GradeExperimentReportRow struct {
-	ID          int64              `json:"id"`
 	TenantID    int64              `json:"tenant_id"`
 	InstanceID  int64              `json:"instance_id"`
 	StudentID   int64              `json:"student_id"`
@@ -1243,13 +956,13 @@ type GradeExperimentReportRow struct {
 func (q *Queries) GradeExperimentReport(ctx context.Context, arg GradeExperimentReportParams) (GradeExperimentReportRow, error) {
 	row := q.db.QueryRow(ctx, gradeExperimentReport,
 		arg.TenantID,
-		arg.ID,
-		arg.Column3,
+		arg.InstanceID,
+		arg.StudentID,
+		arg.Column4,
 		arg.Comment,
 	)
 	var i GradeExperimentReportRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.InstanceID,
 		&i.StudentID,
@@ -1263,7 +976,7 @@ func (q *Queries) GradeExperimentReport(ctx context.Context, arg GradeExperiment
 }
 
 const hasPendingInstanceReports = `-- name: HasPendingInstanceReports :one
-SELECT EXISTS(SELECT 1 FROM experiment_report WHERE tenant_id = $1 AND instance_id = $2 AND status = 1)::boolean
+SELECT EXISTS(SELECT 1 FROM experiment_report WHERE tenant_id = $1 AND instance_id = $2 AND manual_score IS NULL)::boolean
 `
 
 type HasPendingInstanceReportsParams struct {
@@ -1279,7 +992,7 @@ func (q *Queries) HasPendingInstanceReports(ctx context.Context, arg HasPendingI
 }
 
 const listCheckpointResults = `-- name: ListCheckpointResults :many
-SELECT id, tenant_id, instance_id, checkpoint_id, judge_task_ref, passed, score::float8 AS score, detail_ref, binding_output, judged_at
+SELECT submission_id, tenant_id, instance_id, checkpoint_id, judge_task_id, passed, score::float8 AS score, detail_ref, binding_output, judged_at
 FROM checkpoint_result
 WHERE tenant_id = $1 AND instance_id = $2
 ORDER BY checkpoint_id ASC
@@ -1291,11 +1004,11 @@ type ListCheckpointResultsParams struct {
 }
 
 type ListCheckpointResultsRow struct {
-	ID            int64              `json:"id"`
+	SubmissionID  int64              `json:"submission_id"`
 	TenantID      int64              `json:"tenant_id"`
 	InstanceID    int64              `json:"instance_id"`
 	CheckpointID  string             `json:"checkpoint_id"`
-	JudgeTaskRef  pgtype.Text        `json:"judge_task_ref"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
 	Passed        bool               `json:"passed"`
 	Score         float64            `json:"score"`
 	DetailRef     pgtype.Text        `json:"detail_ref"`
@@ -1313,11 +1026,11 @@ func (q *Queries) ListCheckpointResults(ctx context.Context, arg ListCheckpointR
 	for rows.Next() {
 		var i ListCheckpointResultsRow
 		if err := rows.Scan(
-			&i.ID,
+			&i.SubmissionID,
 			&i.TenantID,
 			&i.InstanceID,
 			&i.CheckpointID,
-			&i.JudgeTaskRef,
+			&i.JudgeTaskID,
 			&i.Passed,
 			&i.Score,
 			&i.DetailRef,
@@ -1335,9 +1048,9 @@ func (q *Queries) ListCheckpointResults(ctx context.Context, arg ListCheckpointR
 }
 
 const listCourseExperimentsForClone = `-- name: ListCourseExperimentsForClone :many
-SELECT id, tenant_id, course_id, author_id, template_ref, template_version, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at, deleted_at
+SELECT id, tenant_id, course_id, author_id, template_item_id, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at
 FROM experiment
-WHERE tenant_id = $1::bigint AND deleted_at IS NULL
+WHERE tenant_id = $1::bigint
   AND (course_id = $2::bigint
        OR (course_id IS NULL AND author_id = $3::bigint AND id = ANY($4::bigint[])))
 ORDER BY id
@@ -1370,8 +1083,7 @@ func (q *Queries) ListCourseExperimentsForClone(ctx context.Context, arg ListCou
 			&i.TenantID,
 			&i.CourseID,
 			&i.AuthorID,
-			&i.TemplateRef,
-			&i.TemplateVersion,
+			&i.TemplateItemID,
 			&i.Name,
 			&i.Description,
 			&i.Components,
@@ -1382,7 +1094,6 @@ func (q *Queries) ListCourseExperimentsForClone(ctx context.Context, arg ListCou
 			&i.Status,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1395,7 +1106,7 @@ func (q *Queries) ListCourseExperimentsForClone(ctx context.Context, arg ListCou
 }
 
 const listExperimentGroups = `-- name: ListExperimentGroups :many
-SELECT id, tenant_id, experiment_id, name, created_at
+SELECT id, tenant_id, experiment_id, name
 FROM experiment_group
 WHERE tenant_id = $1 AND experiment_id = $2
 ORDER BY id ASC
@@ -1421,7 +1132,6 @@ func (q *Queries) ListExperimentGroups(ctx context.Context, arg ListExperimentGr
 			&i.TenantID,
 			&i.ExperimentID,
 			&i.Name,
-			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1434,12 +1144,14 @@ func (q *Queries) ListExperimentGroups(ctx context.Context, arg ListExperimentGr
 }
 
 const listExperimentReports = `-- name: ListExperimentReports :many
-SELECT r.id, r.tenant_id, r.instance_id, r.student_id, r.content_ref, COALESCE(r.manual_score::float8, 0)::float8 AS manual_score, r.comment, r.status, r.submitted_at
+SELECT r.tenant_id, r.instance_id, r.student_id, r.content_ref, COALESCE(r.manual_score::float8, 0)::float8 AS manual_score, r.comment, (CASE WHEN r.manual_score IS NULL THEN 1 ELSE 2 END)::smallint AS status, r.submitted_at
 FROM experiment_report r
 JOIN experiment_instance i ON i.tenant_id = r.tenant_id AND i.id = r.instance_id
 WHERE r.tenant_id = $1 AND i.experiment_id = $2
-  AND ($5::smallint = 0 OR r.status = $5::smallint)
-ORDER BY r.submitted_at DESC, r.id DESC
+  AND ($5::smallint = 0
+       OR ($5::smallint = 1 AND r.manual_score IS NULL)
+       OR ($5::smallint = 2 AND r.manual_score IS NOT NULL))
+ORDER BY r.submitted_at DESC, r.instance_id DESC, r.student_id DESC
 LIMIT $3 OFFSET $4
 `
 
@@ -1452,7 +1164,6 @@ type ListExperimentReportsParams struct {
 }
 
 type ListExperimentReportsRow struct {
-	ID          int64              `json:"id"`
 	TenantID    int64              `json:"tenant_id"`
 	InstanceID  int64              `json:"instance_id"`
 	StudentID   int64              `json:"student_id"`
@@ -1480,7 +1191,6 @@ func (q *Queries) ListExperimentReports(ctx context.Context, arg ListExperimentR
 	for rows.Next() {
 		var i ListExperimentReportsRow
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.InstanceID,
 			&i.StudentID,
@@ -1501,10 +1211,10 @@ func (q *Queries) ListExperimentReports(ctx context.Context, arg ListExperimentR
 }
 
 const listExperiments = `-- name: ListExperiments :many
-SELECT id, tenant_id, course_id, author_id, template_ref, template_version, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at, deleted_at
+SELECT id, tenant_id, course_id, author_id, template_item_id, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at
 FROM experiment
 WHERE tenant_id = $1::bigint
-  AND deleted_at IS NULL
+
   AND ($2::bigint = 0 OR course_id = $2::bigint)
   AND ($3::smallint = 0 OR status = $3::smallint)
   AND ($4::text = '' OR strpos(lower(name || ' ' || description), lower($4::text)) > 0)
@@ -1542,8 +1252,7 @@ func (q *Queries) ListExperiments(ctx context.Context, arg ListExperimentsParams
 			&i.TenantID,
 			&i.CourseID,
 			&i.AuthorID,
-			&i.TemplateRef,
-			&i.TemplateVersion,
+			&i.TemplateItemID,
 			&i.Name,
 			&i.Description,
 			&i.Components,
@@ -1554,7 +1263,6 @@ func (q *Queries) ListExperiments(ctx context.Context, arg ListExperimentsParams
 			&i.Status,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1567,7 +1275,7 @@ func (q *Queries) ListExperiments(ctx context.Context, arg ListExperimentsParams
 }
 
 const listGroupInstanceSources = `-- name: ListGroupInstanceSources :many
-SELECT source_ref FROM experiment_instance
+SELECT id, started_at FROM experiment_instance
 WHERE tenant_id = $1 AND group_id = $2
 `
 
@@ -1576,19 +1284,24 @@ type ListGroupInstanceSourcesParams struct {
 	GroupID  pgtype.Int8 `json:"group_id"`
 }
 
-func (q *Queries) ListGroupInstanceSources(ctx context.Context, arg ListGroupInstanceSourcesParams) ([]string, error) {
+type ListGroupInstanceSourcesRow struct {
+	ID        int64              `json:"id"`
+	StartedAt pgtype.Timestamptz `json:"started_at"`
+}
+
+func (q *Queries) ListGroupInstanceSources(ctx context.Context, arg ListGroupInstanceSourcesParams) ([]ListGroupInstanceSourcesRow, error) {
 	rows, err := q.db.Query(ctx, listGroupInstanceSources, arg.TenantID, arg.GroupID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []string{}
+	items := []ListGroupInstanceSourcesRow{}
 	for rows.Next() {
-		var source_ref string
-		if err := rows.Scan(&source_ref); err != nil {
+		var i ListGroupInstanceSourcesRow
+		if err := rows.Scan(&i.ID, &i.StartedAt); err != nil {
 			return nil, err
 		}
-		items = append(items, source_ref)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1597,10 +1310,10 @@ func (q *Queries) ListGroupInstanceSources(ctx context.Context, arg ListGroupIns
 }
 
 const listGroupMembers = `-- name: ListGroupMembers :many
-SELECT id, tenant_id, group_id, student_id, role, created_at
+SELECT tenant_id, group_id, student_id, role
 FROM group_member
 WHERE tenant_id = $1 AND group_id = $2
-ORDER BY id ASC
+ORDER BY student_id ASC
 `
 
 type ListGroupMembersParams struct {
@@ -1618,12 +1331,10 @@ func (q *Queries) ListGroupMembers(ctx context.Context, arg ListGroupMembersPara
 	for rows.Next() {
 		var i GroupMember
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.GroupID,
 			&i.StudentID,
 			&i.Role,
-			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1636,11 +1347,11 @@ func (q *Queries) ListGroupMembers(ctx context.Context, arg ListGroupMembersPara
 }
 
 const listGroupMembersByExperiment = `-- name: ListGroupMembersByExperiment :many
-SELECT gm.id, gm.tenant_id, gm.group_id, gm.student_id, gm.role, gm.created_at
+SELECT gm.tenant_id, gm.group_id, gm.student_id, gm.role
 FROM group_member gm
 JOIN experiment_group eg ON eg.tenant_id = gm.tenant_id AND eg.id = gm.group_id
 WHERE gm.tenant_id = $1 AND eg.experiment_id = $2
-ORDER BY gm.group_id ASC, gm.id ASC
+ORDER BY gm.group_id ASC, gm.student_id ASC
 `
 
 type ListGroupMembersByExperimentParams struct {
@@ -1659,12 +1370,10 @@ func (q *Queries) ListGroupMembersByExperiment(ctx context.Context, arg ListGrou
 	for rows.Next() {
 		var i GroupMember
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.GroupID,
 			&i.StudentID,
 			&i.Role,
-			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1676,9 +1385,44 @@ func (q *Queries) ListGroupMembersByExperiment(ctx context.Context, arg ListGrou
 	return items, nil
 }
 
+const listInstanceScores = `-- name: ListInstanceScores :many
+SELECT s.instance_id, s.score::float8 AS score
+FROM experiment_instance_score s
+WHERE s.tenant_id = $1 AND s.instance_id = ANY($2::bigint[])
+`
+
+type ListInstanceScoresParams struct {
+	TenantID    int64   `json:"tenant_id"`
+	InstanceIds []int64 `json:"instance_ids"`
+}
+
+type ListInstanceScoresRow struct {
+	InstanceID int64   `json:"instance_id"`
+	Score      float64 `json:"score"`
+}
+
+func (q *Queries) ListInstanceScores(ctx context.Context, arg ListInstanceScoresParams) ([]ListInstanceScoresRow, error) {
+	rows, err := q.db.Query(ctx, listInstanceScores, arg.TenantID, arg.InstanceIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListInstanceScoresRow{}
+	for rows.Next() {
+		var i ListInstanceScoresRow
+		if err := rows.Scan(&i.InstanceID, &i.Score); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLiveInstancesByCourse = `-- name: ListLiveInstancesByCourse :many
-SELECT i.id, i.tenant_id, i.experiment_id, i.owner_account_id, i.group_id, i.source_ref, i.sandbox_refs, i.sim_session_refs, i.status,
-       i.scope_ref, COALESCE(i.score::float8, 0)::float8 AS score, i.started_at, i.finished_at, i.last_active_at
+SELECT i.id, i.tenant_id, i.generation_id, i.status, i.last_active_at
 FROM experiment_instance i
 JOIN experiment e ON e.tenant_id = i.tenant_id AND e.id = i.experiment_id
 WHERE i.tenant_id = $1 AND e.course_id = $2 AND i.status <> 5
@@ -1691,20 +1435,11 @@ type ListLiveInstancesByCourseParams struct {
 }
 
 type ListLiveInstancesByCourseRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	ScopeRef       string             `json:"scope_ref"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
+	ID           int64              `json:"id"`
+	TenantID     int64              `json:"tenant_id"`
+	GenerationID int64              `json:"generation_id"`
+	Status       int16              `json:"status"`
+	LastActiveAt pgtype.Timestamptz `json:"last_active_at"`
 }
 
 // 完成态和错误态可能仍在等待资源清理；仅排除已回收实例。
@@ -1720,17 +1455,8 @@ func (q *Queries) ListLiveInstancesByCourse(ctx context.Context, arg ListLiveIns
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
-			&i.ExperimentID,
-			&i.OwnerAccountID,
-			&i.GroupID,
-			&i.SourceRef,
-			&i.SandboxRefs,
-			&i.SimSessionRefs,
+			&i.GenerationID,
 			&i.Status,
-			&i.ScopeRef,
-			&i.Score,
-			&i.StartedAt,
-			&i.FinishedAt,
 			&i.LastActiveAt,
 		); err != nil {
 			return nil, err
@@ -1785,8 +1511,8 @@ func (q *Queries) ListStudentGroupsForExperiments(ctx context.Context, arg ListS
 const listStudentLatestInstancesForExperiments = `-- name: ListStudentLatestInstancesForExperiments :many
 SELECT DISTINCT ON (i.experiment_id)
        i.experiment_id,
-       i.status,
-       COALESCE(i.score::float8, 0)::float8 AS score,
+       i.id AS instance_id,
+       i.status, i.finished_at,
        (SELECT COUNT(*) FROM checkpoint_result r
          WHERE r.tenant_id = i.tenant_id AND r.instance_id = i.id AND r.passed)::bigint AS passed_checkpoints
 FROM experiment_instance i
@@ -1797,8 +1523,8 @@ WHERE i.tenant_id = $1::bigint
     OR i.group_id IN (
       SELECT gm.group_id FROM group_member gm
       WHERE gm.tenant_id = i.tenant_id AND gm.student_id = $3::bigint
-    )
-  )
+   )
+ )
 ORDER BY i.experiment_id, i.started_at DESC, i.id DESC
 `
 
@@ -1809,14 +1535,15 @@ type ListStudentLatestInstancesForExperimentsParams struct {
 }
 
 type ListStudentLatestInstancesForExperimentsRow struct {
-	ExperimentID      int64   `json:"experiment_id"`
-	Status            int16   `json:"status"`
-	Score             float64 `json:"score"`
-	PassedCheckpoints int64   `json:"passed_checkpoints"`
+	ExperimentID      int64              `json:"experiment_id"`
+	InstanceID        int64              `json:"instance_id"`
+	Status            int16              `json:"status"`
+	FinishedAt        pgtype.Timestamptz `json:"finished_at"`
+	PassedCheckpoints int64              `json:"passed_checkpoints"`
 }
 
 // 学生实验卡片的本人进度:当前页每个实验里本人最近一次实验(个人实验看本人,小组实验看本人所在小组),
-// 带状态、得分与已通过的检查点数,一次聚合;从没开始过的实验不出现在结果里。
+// 读取最近实例身份、结算状态与通过数；得分按这些实例 ID 单独批量汇总，未开始的实验不返回。
 func (q *Queries) ListStudentLatestInstancesForExperiments(ctx context.Context, arg ListStudentLatestInstancesForExperimentsParams) ([]ListStudentLatestInstancesForExperimentsRow, error) {
 	rows, err := q.db.Query(ctx, listStudentLatestInstancesForExperiments, arg.TenantID, arg.ExperimentIds, arg.StudentID)
 	if err != nil {
@@ -1828,8 +1555,9 @@ func (q *Queries) ListStudentLatestInstancesForExperiments(ctx context.Context, 
 		var i ListStudentLatestInstancesForExperimentsRow
 		if err := rows.Scan(
 			&i.ExperimentID,
+			&i.InstanceID,
 			&i.Status,
-			&i.Score,
+			&i.FinishedAt,
 			&i.PassedCheckpoints,
 		); err != nil {
 			return nil, err
@@ -1843,8 +1571,8 @@ func (q *Queries) ListStudentLatestInstancesForExperiments(ctx context.Context, 
 }
 
 const listTeacherInstances = `-- name: ListTeacherInstances :many
-SELECT i.id, i.tenant_id, i.experiment_id, i.owner_account_id, i.group_id, i.source_ref, i.scope_ref,
-       i.sandbox_refs, i.sim_session_refs, i.status, COALESCE(i.score::float8, 0)::float8 AS score,
+SELECT i.id, i.tenant_id, i.experiment_id, i.owner_account_id, i.group_id, i.generation_id,
+       i.sandbox_refs, i.sim_session_refs, i.status,
        i.started_at, i.finished_at, i.last_active_at
 FROM experiment_instance i
 JOIN experiment e ON e.tenant_id = i.tenant_id AND e.id = i.experiment_id
@@ -1864,25 +1592,8 @@ type ListTeacherInstancesParams struct {
 	PageLimit  int32 `json:"page_limit"`
 }
 
-type ListTeacherInstancesRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
-}
-
 // 教师只看本人实验实例,学校管理员由服务层传 teacher_id=0 查看本租户全部活跃实例。
-func (q *Queries) ListTeacherInstances(ctx context.Context, arg ListTeacherInstancesParams) ([]ListTeacherInstancesRow, error) {
+func (q *Queries) ListTeacherInstances(ctx context.Context, arg ListTeacherInstancesParams) ([]ExperimentInstance, error) {
 	rows, err := q.db.Query(ctx, listTeacherInstances,
 		arg.TenantID,
 		arg.TeacherID,
@@ -1894,21 +1605,19 @@ func (q *Queries) ListTeacherInstances(ctx context.Context, arg ListTeacherInsta
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListTeacherInstancesRow{}
+	items := []ExperimentInstance{}
 	for rows.Next() {
-		var i ListTeacherInstancesRow
+		var i ExperimentInstance
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
 			&i.ExperimentID,
 			&i.OwnerAccountID,
 			&i.GroupID,
-			&i.SourceRef,
-			&i.ScopeRef,
+			&i.GenerationID,
 			&i.SandboxRefs,
 			&i.SimSessionRefs,
 			&i.Status,
-			&i.Score,
 			&i.StartedAt,
 			&i.FinishedAt,
 			&i.LastActiveAt,
@@ -1939,9 +1648,9 @@ WITH current_lease AS MATERIALIZED (
     WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $4
     FOR UPDATE OF owned
 )
-UPDATE experiment_event_outbox AS t SET status = 4, last_error = $3, updated_at = now(), lease_token = '', lease_until = NULL
+UPDATE experiment_event_outbox AS t SET status = 4, last_error = $3, lease_token = '', lease_until = NULL
 FROM current_lease l
-WHERE t.id = l.id AND l.lease_until > clock_timestamp() RETURNING t.id, t.tenant_id, t.experiment_id, t.aggregate_id, t.event_revision, t.subject, t.payload, t.trace_id, t.occurred_at, t.status, t.retry_count, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+WHERE t.id = l.id AND l.lease_until > clock_timestamp() RETURNING t.id, t.tenant_id, t.experiment_id, t.aggregate_id, t.event_revision, t.subject, t.payload, t.status, t.retry_count, t.last_error, t.lease_token, t.lease_until
 `
 
 type MarkExperimentEventOutboxFailedParams struct {
@@ -1967,13 +1676,9 @@ func (q *Queries) MarkExperimentEventOutboxFailed(ctx context.Context, arg MarkE
 		&i.EventRevision,
 		&i.Subject,
 		&i.Payload,
-		&i.TraceID,
-		&i.OccurredAt,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -1987,9 +1692,9 @@ WITH current_lease AS MATERIALIZED (
     WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $3
     FOR UPDATE OF owned
 )
-UPDATE experiment_event_outbox AS t SET status = 3, last_error = NULL, updated_at = now(), lease_token = '', lease_until = NULL
+UPDATE experiment_event_outbox AS t SET status = 3, last_error = NULL, lease_token = '', lease_until = NULL
 FROM current_lease l
-WHERE t.id = l.id AND l.lease_until > clock_timestamp() RETURNING t.id, t.tenant_id, t.experiment_id, t.aggregate_id, t.event_revision, t.subject, t.payload, t.trace_id, t.occurred_at, t.status, t.retry_count, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+WHERE t.id = l.id AND l.lease_until > clock_timestamp() RETURNING t.id, t.tenant_id, t.experiment_id, t.aggregate_id, t.event_revision, t.subject, t.payload, t.status, t.retry_count, t.last_error, t.lease_token, t.lease_until
 `
 
 type MarkExperimentEventOutboxPublishedParams struct {
@@ -2009,13 +1714,9 @@ func (q *Queries) MarkExperimentEventOutboxPublished(ctx context.Context, arg Ma
 		&i.EventRevision,
 		&i.Subject,
 		&i.Payload,
-		&i.TraceID,
-		&i.OccurredAt,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -2025,9 +1726,9 @@ func (q *Queries) MarkExperimentEventOutboxPublished(ctx context.Context, arg Ma
 const publishExperimentIfUnchanged = `-- name: PublishExperimentIfUnchanged :one
 UPDATE experiment
 SET status = 2, updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
-WHERE tenant_id = $1 AND id = $2 AND status IN (1, 3) AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2 AND status IN (1, 3)
   AND updated_at = $3::timestamptz
-RETURNING id, tenant_id, course_id, author_id, template_ref, template_version, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at, deleted_at
+RETURNING id, tenant_id, course_id, author_id, template_item_id, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at
 `
 
 type PublishExperimentIfUnchangedParams struct {
@@ -2044,8 +1745,7 @@ func (q *Queries) PublishExperimentIfUnchanged(ctx context.Context, arg PublishE
 		&i.TenantID,
 		&i.CourseID,
 		&i.AuthorID,
-		&i.TemplateRef,
-		&i.TemplateVersion,
+		&i.TemplateItemID,
 		&i.Name,
 		&i.Description,
 		&i.Components,
@@ -2056,7 +1756,6 @@ func (q *Queries) PublishExperimentIfUnchanged(ctx context.Context, arg PublishE
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
@@ -2065,8 +1764,8 @@ const setInstanceStatus = `-- name: SetInstanceStatus :one
 UPDATE experiment_instance
 SET status = $3,
     last_active_at = now()
-WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
+WHERE experiment_instance.tenant_id = $1 AND experiment_instance.id = $2
+RETURNING experiment_instance.id, experiment_instance.tenant_id, experiment_instance.experiment_id, experiment_instance.owner_account_id, experiment_instance.group_id, experiment_instance.generation_id, experiment_instance.sandbox_refs, experiment_instance.sim_session_refs, experiment_instance.status, experiment_instance.started_at, experiment_instance.finished_at, experiment_instance.last_active_at
 `
 
 type SetInstanceStatusParams struct {
@@ -2075,38 +1774,19 @@ type SetInstanceStatusParams struct {
 	Status   int16 `json:"status"`
 }
 
-type SetInstanceStatusRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
-}
-
-func (q *Queries) SetInstanceStatus(ctx context.Context, arg SetInstanceStatusParams) (SetInstanceStatusRow, error) {
+func (q *Queries) SetInstanceStatus(ctx context.Context, arg SetInstanceStatusParams) (ExperimentInstance, error) {
 	row := q.db.QueryRow(ctx, setInstanceStatus, arg.TenantID, arg.ID, arg.Status)
-	var i SetInstanceStatusRow
+	var i ExperimentInstance
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ExperimentID,
 		&i.OwnerAccountID,
 		&i.GroupID,
-		&i.SourceRef,
-		&i.ScopeRef,
+		&i.GenerationID,
 		&i.SandboxRefs,
 		&i.SimSessionRefs,
 		&i.Status,
-		&i.Score,
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.LastActiveAt,
@@ -2114,47 +1794,27 @@ func (q *Queries) SetInstanceStatus(ctx context.Context, arg SetInstanceStatusPa
 	return i, err
 }
 
-const sumCheckpointScores = `-- name: SumCheckpointScores :one
-SELECT COALESCE(SUM(score)::float8, 0)::float8
-FROM checkpoint_result
-WHERE tenant_id = $1 AND instance_id = $2
+const sumInstanceScores = `-- name: SumInstanceScores :one
+SELECT COALESCE((SELECT s.score FROM experiment_instance_score s WHERE s.tenant_id = $1 AND s.instance_id = $2), 0)::float8 AS score
 `
 
-type SumCheckpointScoresParams struct {
+type SumInstanceScoresParams struct {
 	TenantID   int64 `json:"tenant_id"`
 	InstanceID int64 `json:"instance_id"`
 }
 
-func (q *Queries) SumCheckpointScores(ctx context.Context, arg SumCheckpointScoresParams) (float64, error) {
-	row := q.db.QueryRow(ctx, sumCheckpointScores, arg.TenantID, arg.InstanceID)
-	var column_1 float64
-	err := row.Scan(&column_1)
-	return column_1, err
-}
-
-const sumReportScores = `-- name: SumReportScores :one
-SELECT COALESCE(SUM(manual_score)::float8, 0)::float8
-FROM experiment_report
-WHERE tenant_id = $1 AND instance_id = $2 AND status = 2
-`
-
-type SumReportScoresParams struct {
-	TenantID   int64 `json:"tenant_id"`
-	InstanceID int64 `json:"instance_id"`
-}
-
-func (q *Queries) SumReportScores(ctx context.Context, arg SumReportScoresParams) (float64, error) {
-	row := q.db.QueryRow(ctx, sumReportScores, arg.TenantID, arg.InstanceID)
-	var column_1 float64
-	err := row.Scan(&column_1)
-	return column_1, err
+func (q *Queries) SumInstanceScores(ctx context.Context, arg SumInstanceScoresParams) (float64, error) {
+	row := q.db.QueryRow(ctx, sumInstanceScores, arg.TenantID, arg.InstanceID)
+	var score float64
+	err := row.Scan(&score)
+	return score, err
 }
 
 const touchExperimentInstance = `-- name: TouchExperimentInstance :one
 UPDATE experiment_instance
 SET last_active_at = CASE WHEN status IN (2, 3) THEN clock_timestamp() ELSE last_active_at END
-WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
+WHERE experiment_instance.tenant_id = $1 AND experiment_instance.id = $2
+RETURNING experiment_instance.id, experiment_instance.tenant_id, experiment_instance.experiment_id, experiment_instance.owner_account_id, experiment_instance.group_id, experiment_instance.generation_id, experiment_instance.sandbox_refs, experiment_instance.sim_session_refs, experiment_instance.status, experiment_instance.started_at, experiment_instance.finished_at, experiment_instance.last_active_at
 `
 
 type TouchExperimentInstanceParams struct {
@@ -2162,38 +1822,19 @@ type TouchExperimentInstanceParams struct {
 	ID       int64 `json:"id"`
 }
 
-type TouchExperimentInstanceRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
-}
-
-func (q *Queries) TouchExperimentInstance(ctx context.Context, arg TouchExperimentInstanceParams) (TouchExperimentInstanceRow, error) {
+func (q *Queries) TouchExperimentInstance(ctx context.Context, arg TouchExperimentInstanceParams) (ExperimentInstance, error) {
 	row := q.db.QueryRow(ctx, touchExperimentInstance, arg.TenantID, arg.ID)
-	var i TouchExperimentInstanceRow
+	var i ExperimentInstance
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ExperimentID,
 		&i.OwnerAccountID,
 		&i.GroupID,
-		&i.SourceRef,
-		&i.ScopeRef,
+		&i.GenerationID,
 		&i.SandboxRefs,
 		&i.SimSessionRefs,
 		&i.Status,
-		&i.Score,
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.LastActiveAt,
@@ -2204,8 +1845,8 @@ func (q *Queries) TouchExperimentInstance(ctx context.Context, arg TouchExperime
 const unpublishExperiment = `-- name: UnpublishExperiment :one
 UPDATE experiment
 SET status = 3, updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
-WHERE tenant_id = $1 AND id = $2 AND status = 2 AND deleted_at IS NULL
-RETURNING id, tenant_id, course_id, author_id, template_ref, template_version, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at, deleted_at
+WHERE tenant_id = $1 AND id = $2 AND status = 2
+RETURNING id, tenant_id, course_id, author_id, template_item_id, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at
 `
 
 type UnpublishExperimentParams struct {
@@ -2221,8 +1862,7 @@ func (q *Queries) UnpublishExperiment(ctx context.Context, arg UnpublishExperime
 		&i.TenantID,
 		&i.CourseID,
 		&i.AuthorID,
-		&i.TemplateRef,
-		&i.TemplateVersion,
+		&i.TemplateItemID,
 		&i.Name,
 		&i.Description,
 		&i.Components,
@@ -2233,7 +1873,6 @@ func (q *Queries) UnpublishExperiment(ctx context.Context, arg UnpublishExperime
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
@@ -2241,33 +1880,31 @@ func (q *Queries) UnpublishExperiment(ctx context.Context, arg UnpublishExperime
 const updateExperiment = `-- name: UpdateExperiment :one
 UPDATE experiment
 SET course_id = $3,
-    template_ref = $4,
-    template_version = $5,
-    name = $6,
-    description = $7,
-    components = $8,
-    collab_mode = $9,
-    group_config = $10,
-    require_report = $11,
-    wizard_step = $12,
+    template_item_id = $4,
+    name = $5,
+    description = $6,
+    components = $7,
+    collab_mode = $8,
+    group_config = $9,
+    require_report = $10,
+    wizard_step = $11,
     updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
-WHERE tenant_id = $1 AND id = $2 AND status = 1 AND deleted_at IS NULL
-RETURNING id, tenant_id, course_id, author_id, template_ref, template_version, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at, deleted_at
+WHERE tenant_id = $1 AND id = $2 AND status = 1
+RETURNING id, tenant_id, course_id, author_id, template_item_id, name, description, components, collab_mode, group_config, require_report, wizard_step, status, created_at, updated_at
 `
 
 type UpdateExperimentParams struct {
-	TenantID        int64       `json:"tenant_id"`
-	ID              int64       `json:"id"`
-	CourseID        pgtype.Int8 `json:"course_id"`
-	TemplateRef     pgtype.Text `json:"template_ref"`
-	TemplateVersion pgtype.Text `json:"template_version"`
-	Name            string      `json:"name"`
-	Description     string      `json:"description"`
-	Components      []byte      `json:"components"`
-	CollabMode      int16       `json:"collab_mode"`
-	GroupConfig     []byte      `json:"group_config"`
-	RequireReport   bool        `json:"require_report"`
-	WizardStep      int16       `json:"wizard_step"`
+	TenantID       int64       `json:"tenant_id"`
+	ID             int64       `json:"id"`
+	CourseID       pgtype.Int8 `json:"course_id"`
+	TemplateItemID pgtype.Int8 `json:"template_item_id"`
+	Name           string      `json:"name"`
+	Description    string      `json:"description"`
+	Components     []byte      `json:"components"`
+	CollabMode     int16       `json:"collab_mode"`
+	GroupConfig    []byte      `json:"group_config"`
+	RequireReport  bool        `json:"require_report"`
+	WizardStep     int16       `json:"wizard_step"`
 }
 
 func (q *Queries) UpdateExperiment(ctx context.Context, arg UpdateExperimentParams) (Experiment, error) {
@@ -2275,8 +1912,7 @@ func (q *Queries) UpdateExperiment(ctx context.Context, arg UpdateExperimentPara
 		arg.TenantID,
 		arg.ID,
 		arg.CourseID,
-		arg.TemplateRef,
-		arg.TemplateVersion,
+		arg.TemplateItemID,
 		arg.Name,
 		arg.Description,
 		arg.Components,
@@ -2291,8 +1927,7 @@ func (q *Queries) UpdateExperiment(ctx context.Context, arg UpdateExperimentPara
 		&i.TenantID,
 		&i.CourseID,
 		&i.AuthorID,
-		&i.TemplateRef,
-		&i.TemplateVersion,
+		&i.TemplateItemID,
 		&i.Name,
 		&i.Description,
 		&i.Components,
@@ -2303,126 +1938,50 @@ func (q *Queries) UpdateExperiment(ctx context.Context, arg UpdateExperimentPara
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
-	)
-	return i, err
-}
-
-const updateExperimentInstanceScoreIfChanged = `-- name: UpdateExperimentInstanceScoreIfChanged :one
-UPDATE experiment_instance
-SET score = $3::text::numeric,
-    last_active_at = now()
-WHERE tenant_id = $1
-  AND id = $2
-  AND score IS DISTINCT FROM $3::text::numeric
-RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
-`
-
-type UpdateExperimentInstanceScoreIfChangedParams struct {
-	TenantID int64  `json:"tenant_id"`
-	ID       int64  `json:"id"`
-	Column3  string `json:"column_3"`
-}
-
-type UpdateExperimentInstanceScoreIfChangedRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
-}
-
-// 仅在总分真正变化时写入,让重复 M3 事件不能生成新的得分 outbox 修订版。
-func (q *Queries) UpdateExperimentInstanceScoreIfChanged(ctx context.Context, arg UpdateExperimentInstanceScoreIfChangedParams) (UpdateExperimentInstanceScoreIfChangedRow, error) {
-	row := q.db.QueryRow(ctx, updateExperimentInstanceScoreIfChanged, arg.TenantID, arg.ID, arg.Column3)
-	var i UpdateExperimentInstanceScoreIfChangedRow
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.ExperimentID,
-		&i.OwnerAccountID,
-		&i.GroupID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRefs,
-		&i.SimSessionRefs,
-		&i.Status,
-		&i.Score,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.LastActiveAt,
 	)
 	return i, err
 }
 
 const updateInstanceResources = `-- name: UpdateInstanceResources :one
 UPDATE experiment_instance
-SET scope_ref = $3,
+SET generation_id = $3,
     sandbox_refs = $4,
     sim_session_refs = $5,
     status = $6,
     last_active_at = now()
-WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, experiment_id, owner_account_id, group_id, source_ref, scope_ref, sandbox_refs, sim_session_refs, status, COALESCE(score::float8, 0)::float8 AS score, started_at, finished_at, last_active_at
+WHERE experiment_instance.tenant_id = $1 AND experiment_instance.id = $2
+RETURNING experiment_instance.id, experiment_instance.tenant_id, experiment_instance.experiment_id, experiment_instance.owner_account_id, experiment_instance.group_id, experiment_instance.generation_id, experiment_instance.sandbox_refs, experiment_instance.sim_session_refs, experiment_instance.status, experiment_instance.started_at, experiment_instance.finished_at, experiment_instance.last_active_at
 `
 
 type UpdateInstanceResourcesParams struct {
 	TenantID       int64  `json:"tenant_id"`
 	ID             int64  `json:"id"`
-	ScopeRef       string `json:"scope_ref"`
+	GenerationID   int64  `json:"generation_id"`
 	SandboxRefs    []byte `json:"sandbox_refs"`
 	SimSessionRefs []byte `json:"sim_session_refs"`
 	Status         int16  `json:"status"`
 }
 
-type UpdateInstanceResourcesRow struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ExperimentID   int64              `json:"experiment_id"`
-	OwnerAccountID int64              `json:"owner_account_id"`
-	GroupID        pgtype.Int8        `json:"group_id"`
-	SourceRef      string             `json:"source_ref"`
-	ScopeRef       string             `json:"scope_ref"`
-	SandboxRefs    []byte             `json:"sandbox_refs"`
-	SimSessionRefs []byte             `json:"sim_session_refs"`
-	Status         int16              `json:"status"`
-	Score          float64            `json:"score"`
-	StartedAt      pgtype.Timestamptz `json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
-	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
-}
-
-func (q *Queries) UpdateInstanceResources(ctx context.Context, arg UpdateInstanceResourcesParams) (UpdateInstanceResourcesRow, error) {
+func (q *Queries) UpdateInstanceResources(ctx context.Context, arg UpdateInstanceResourcesParams) (ExperimentInstance, error) {
 	row := q.db.QueryRow(ctx, updateInstanceResources,
 		arg.TenantID,
 		arg.ID,
-		arg.ScopeRef,
+		arg.GenerationID,
 		arg.SandboxRefs,
 		arg.SimSessionRefs,
 		arg.Status,
 	)
-	var i UpdateInstanceResourcesRow
+	var i ExperimentInstance
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ExperimentID,
 		&i.OwnerAccountID,
 		&i.GroupID,
-		&i.SourceRef,
-		&i.ScopeRef,
+		&i.GenerationID,
 		&i.SandboxRefs,
 		&i.SimSessionRefs,
 		&i.Status,
-		&i.Score,
 		&i.StartedAt,
 		&i.FinishedAt,
 		&i.LastActiveAt,
@@ -2431,26 +1990,26 @@ func (q *Queries) UpdateInstanceResources(ctx context.Context, arg UpdateInstanc
 }
 
 const upsertCheckpointResult = `-- name: UpsertCheckpointResult :one
-INSERT INTO checkpoint_result (id, tenant_id, instance_id, checkpoint_id, judge_task_ref, passed, score, detail_ref, binding_output, judged_at)
+INSERT INTO checkpoint_result (submission_id, tenant_id, instance_id, checkpoint_id, judge_task_id, passed, score, detail_ref, binding_output, judged_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7::text::numeric, $8, $9, now())
 ON CONFLICT (tenant_id, instance_id, checkpoint_id) DO UPDATE
-SET id = EXCLUDED.id,
-    judge_task_ref = EXCLUDED.judge_task_ref,
+SET submission_id = EXCLUDED.submission_id,
+    judge_task_id = EXCLUDED.judge_task_id,
     passed = EXCLUDED.passed,
     score = EXCLUDED.score,
     detail_ref = EXCLUDED.detail_ref,
     binding_output = EXCLUDED.binding_output,
     judged_at = now()
-WHERE checkpoint_result.id <= EXCLUDED.id
-RETURNING id, tenant_id, instance_id, checkpoint_id, judge_task_ref, passed, score::float8 AS score, detail_ref, binding_output, judged_at
+WHERE checkpoint_result.submission_id <= EXCLUDED.submission_id
+RETURNING submission_id, tenant_id, instance_id, checkpoint_id, judge_task_id, passed, score::float8 AS score, detail_ref, binding_output, judged_at
 `
 
 type UpsertCheckpointResultParams struct {
-	ID            int64       `json:"id"`
+	SubmissionID  int64       `json:"submission_id"`
 	TenantID      int64       `json:"tenant_id"`
 	InstanceID    int64       `json:"instance_id"`
 	CheckpointID  string      `json:"checkpoint_id"`
-	JudgeTaskRef  pgtype.Text `json:"judge_task_ref"`
+	JudgeTaskID   pgtype.Int8 `json:"judge_task_id"`
 	Passed        bool        `json:"passed"`
 	Column7       string      `json:"column_7"`
 	DetailRef     pgtype.Text `json:"detail_ref"`
@@ -2458,11 +2017,11 @@ type UpsertCheckpointResultParams struct {
 }
 
 type UpsertCheckpointResultRow struct {
-	ID            int64              `json:"id"`
+	SubmissionID  int64              `json:"submission_id"`
 	TenantID      int64              `json:"tenant_id"`
 	InstanceID    int64              `json:"instance_id"`
 	CheckpointID  string             `json:"checkpoint_id"`
-	JudgeTaskRef  pgtype.Text        `json:"judge_task_ref"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
 	Passed        bool               `json:"passed"`
 	Score         float64            `json:"score"`
 	DetailRef     pgtype.Text        `json:"detail_ref"`
@@ -2472,11 +2031,11 @@ type UpsertCheckpointResultRow struct {
 
 func (q *Queries) UpsertCheckpointResult(ctx context.Context, arg UpsertCheckpointResultParams) (UpsertCheckpointResultRow, error) {
 	row := q.db.QueryRow(ctx, upsertCheckpointResult,
-		arg.ID,
+		arg.SubmissionID,
 		arg.TenantID,
 		arg.InstanceID,
 		arg.CheckpointID,
-		arg.JudgeTaskRef,
+		arg.JudgeTaskID,
 		arg.Passed,
 		arg.Column7,
 		arg.DetailRef,
@@ -2484,11 +2043,11 @@ func (q *Queries) UpsertCheckpointResult(ctx context.Context, arg UpsertCheckpoi
 	)
 	var i UpsertCheckpointResultRow
 	err := row.Scan(
-		&i.ID,
+		&i.SubmissionID,
 		&i.TenantID,
 		&i.InstanceID,
 		&i.CheckpointID,
-		&i.JudgeTaskRef,
+		&i.JudgeTaskID,
 		&i.Passed,
 		&i.Score,
 		&i.DetailRef,
@@ -2499,19 +2058,17 @@ func (q *Queries) UpsertCheckpointResult(ctx context.Context, arg UpsertCheckpoi
 }
 
 const upsertExperimentReport = `-- name: UpsertExperimentReport :one
-INSERT INTO experiment_report (id, tenant_id, instance_id, student_id, content_ref, manual_score, comment, status, submitted_at)
-VALUES ($1, $2, $3, $4, $5, NULL, NULL, 1, clock_timestamp())
+INSERT INTO experiment_report (tenant_id, instance_id, student_id, content_ref, manual_score, comment, submitted_at)
+VALUES ($1, $2, $3, $4, NULL, NULL, clock_timestamp())
 ON CONFLICT (tenant_id, instance_id, student_id) DO UPDATE
 SET content_ref = EXCLUDED.content_ref,
     manual_score = NULL,
     comment = NULL,
-    status = 1,
     submitted_at = GREATEST(clock_timestamp(), experiment_report.submitted_at + INTERVAL '1 microsecond')
-RETURNING id, tenant_id, instance_id, student_id, content_ref, COALESCE(manual_score::float8, 0)::float8 AS manual_score, comment, status, submitted_at
+RETURNING tenant_id, instance_id, student_id, content_ref, COALESCE(manual_score::float8, 0)::float8 AS manual_score, comment, (CASE WHEN manual_score IS NULL THEN 1 ELSE 2 END)::smallint AS status, submitted_at
 `
 
 type UpsertExperimentReportParams struct {
-	ID         int64  `json:"id"`
 	TenantID   int64  `json:"tenant_id"`
 	InstanceID int64  `json:"instance_id"`
 	StudentID  int64  `json:"student_id"`
@@ -2519,7 +2076,6 @@ type UpsertExperimentReportParams struct {
 }
 
 type UpsertExperimentReportRow struct {
-	ID          int64              `json:"id"`
 	TenantID    int64              `json:"tenant_id"`
 	InstanceID  int64              `json:"instance_id"`
 	StudentID   int64              `json:"student_id"`
@@ -2532,7 +2088,6 @@ type UpsertExperimentReportRow struct {
 
 func (q *Queries) UpsertExperimentReport(ctx context.Context, arg UpsertExperimentReportParams) (UpsertExperimentReportRow, error) {
 	row := q.db.QueryRow(ctx, upsertExperimentReport,
-		arg.ID,
 		arg.TenantID,
 		arg.InstanceID,
 		arg.StudentID,
@@ -2540,7 +2095,6 @@ func (q *Queries) UpsertExperimentReport(ctx context.Context, arg UpsertExperime
 	)
 	var i UpsertExperimentReportRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.InstanceID,
 		&i.StudentID,
@@ -2554,14 +2108,13 @@ func (q *Queries) UpsertExperimentReport(ctx context.Context, arg UpsertExperime
 }
 
 const upsertGroupMember = `-- name: UpsertGroupMember :one
-INSERT INTO group_member (id, tenant_id, group_id, student_id, role, created_at)
-VALUES ($1, $2, $3, $4, $5, now())
+INSERT INTO group_member (tenant_id, group_id, student_id, role)
+VALUES ($1, $2, $3, $4)
 ON CONFLICT (tenant_id, group_id, student_id) DO UPDATE SET role = EXCLUDED.role
-RETURNING id, tenant_id, group_id, student_id, role, created_at
+RETURNING tenant_id, group_id, student_id, role
 `
 
 type UpsertGroupMemberParams struct {
-	ID        int64  `json:"id"`
 	TenantID  int64  `json:"tenant_id"`
 	GroupID   int64  `json:"group_id"`
 	StudentID int64  `json:"student_id"`
@@ -2570,7 +2123,6 @@ type UpsertGroupMemberParams struct {
 
 func (q *Queries) UpsertGroupMember(ctx context.Context, arg UpsertGroupMemberParams) (GroupMember, error) {
 	row := q.db.QueryRow(ctx, upsertGroupMember,
-		arg.ID,
 		arg.TenantID,
 		arg.GroupID,
 		arg.StudentID,
@@ -2578,12 +2130,10 @@ func (q *Queries) UpsertGroupMember(ctx context.Context, arg UpsertGroupMemberPa
 	)
 	var i GroupMember
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.GroupID,
 		&i.StudentID,
 		&i.Role,
-		&i.CreatedAt,
 	)
 	return i, err
 }

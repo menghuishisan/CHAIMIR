@@ -3,12 +3,25 @@
 import { useCallback, useState } from 'react'
 import { toast } from '@chaimir/ui'
 import { api } from '../../app/api'
+import type { JudgeTask } from '@chaimir/api-client'
 import { userFacingErrorMessage } from '../../utils/userFacingError'
 
 export interface RejudgeTaskState {
   rejudgingId: string | undefined
   actionError: string | undefined
-  rejudge: (taskId: string) => Promise<void>
+  rejudge: (task: Pick<JudgeTask, 'task_id' | 'source_ref'>) => Promise<void>
+}
+
+export function contestSolveSubmissionId(sourceRef: string): string | undefined {
+  const parts = sourceRef.split(':')
+  if (parts.length !== 4 || parts[0] !== 'contest' || parts[2] !== 'submission' || !/^\d{4}$/.test(parts[1])) {
+    return undefined
+  }
+  return /^[1-9]\d*$/.test(parts[3]) ? parts[3] : undefined
+}
+
+export function canRejudgeTask(sourceRef: string): boolean {
+  return sourceRef.startsWith('contest:') ? contestSolveSubmissionId(sourceRef) !== undefined : true
 }
 
 /**
@@ -20,11 +33,17 @@ export function useRejudgeTask(onRejudged?: () => void): RejudgeTaskState {
   const [actionError, setActionError] = useState<string>()
 
   const rejudge = useCallback(
-    async (taskId: string) => {
-      setRejudgingId(taskId)
+    async (task: Pick<JudgeTask, 'task_id' | 'source_ref'>) => {
+      setRejudgingId(task.task_id)
       setActionError(undefined)
       try {
-        await api.judge.rejudgeTask(taskId)
+        const submissionId = contestSolveSubmissionId(task.source_ref)
+        if (task.source_ref.startsWith('contest:')) {
+          if (!submissionId) throw new Error('这类竞赛判题任务不能通过教师重判入口操作。')
+          await api.contest.rejudgeSolveSubmission(submissionId)
+        } else {
+          await api.judge.rejudgeTask(task.task_id)
+        }
         toast.success('已重新提交判题')
         onRejudged?.()
       } catch (error) {

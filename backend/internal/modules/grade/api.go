@@ -47,7 +47,7 @@ func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles cont
 	admin.GET("/warning-rules", api.getWarningRules)
 	admin.PUT("/warning-rules", api.updateWarningRules)
 	studentAdmin.GET("/warnings", api.listWarnings)
-	student.POST("/warnings/:id/ack", api.ackWarning)
+	student.POST("/warnings/:semester_id/:type/ack", api.ackWarning)
 	admin.POST("/warnings/scan", api.scanWarnings)
 	studentAdmin.POST("/transcripts", api.generateTranscript)
 	admin.POST("/transcripts/batch", api.generateTranscriptBatch)
@@ -299,11 +299,16 @@ func (a gradeAPI) listWarnings(c *gin.Context) {
 
 // ackWarning 绑定学生确认预警操作。
 func (a gradeAPI) ackWarning(c *gin.Context) {
-	id, ok := httpx.PathID(c, "id")
-	if ok {
-		out12, err := a.svc.AckWarning(c.Request.Context(), id)
-		httpx.Write(c, out12, err)
+	semesterID, ok := httpx.PathID(c, "semester_id")
+	if !ok {
+		return
 	}
+	typ, ok := httpx.PathInt16(c, "type", apperr.ErrGradeWarningInvalid)
+	if !ok {
+		return
+	}
+	out, err := a.svc.AckWarning(c.Request.Context(), semesterID, typ)
+	httpx.Write(c, out, err)
 }
 
 // scanWarnings 绑定学业预警扫描请求。

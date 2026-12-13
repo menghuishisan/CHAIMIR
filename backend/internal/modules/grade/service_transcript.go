@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"time"
 
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
@@ -31,13 +30,10 @@ func (s *Service) GenerateTranscript(ctx context.Context, req TranscriptRequest)
 	if err != nil {
 		return TranscriptDTO{}, err
 	}
-	if req.Scope != TranscriptScopeSemester && req.Scope != TranscriptScopeFull {
+	if req.SemesterID < 0 {
 		return TranscriptDTO{}, apperr.ErrGradeTranscriptFailed
 	}
-	if req.Scope == TranscriptScopeSemester && req.SemesterID <= 0 {
-		return TranscriptDTO{}, apperr.ErrGradeTranscriptFailed
-	}
-	summary, err := s.transcriptSummary(ctx, req.StudentID.Int64(), req.Scope, req.SemesterID.Int64())
+	summary, err := s.transcriptSummary(ctx, req.StudentID.Int64(), req.SemesterID.Int64())
 	if err != nil {
 		return TranscriptDTO{}, err
 	}
@@ -47,17 +43,17 @@ func (s *Service) GenerateTranscript(ctx context.Context, req TranscriptRequest)
 	}
 	fileName := ids.Format(s.ids.Generate()) + ".pdf"
 	plan, err := s.files.PlanUpload(ctx, storage.PlanUploadRequest{
-		TenantID:        id.TenantID,
-		AccountID:       id.AccountID,
-		Module:          gradeModuleName,
-		ResourceType:    gradeTranscriptResourceType,
-		ResourceID:      summary.StudentID.String(),
-		FileName:        fileName,
-		ContentType:     transcriptPDFContentType,
-		MaxBytes:        s.cfg.TranscriptMaxBytes,
-		ExpectedBucket:  s.storage.BucketReport(),
-		AllowedFileName: true,
-		Content:         pdf,
+		TenantID:       id.TenantID,
+		AccountID:      id.AccountID,
+		Module:         gradeModuleName,
+		ResourceType:   gradeTranscriptResourceType,
+		ResourceID:     summary.StudentID.String(),
+		FileName:       fileName,
+		ContentType:    transcriptPDFContentType,
+		MaxBytes:       s.cfg.TranscriptMaxBytes,
+		ExpectedBucket: s.storage.BucketReport(),
+
+		Content: pdf,
 	})
 	if err != nil {
 		return TranscriptDTO{}, apperr.ErrGradeTranscriptFailed.WithCause(err)
@@ -74,7 +70,7 @@ func (s *Service) GenerateTranscript(ctx context.Context, req TranscriptRequest)
 		if err != nil {
 			return err
 		}
-		if err := s.writeAudit(ctx, id.TenantID, id.AccountID, actorRole, "grade.transcript.generate", auditTargetTranscript, out.ID.Int64(), map[string]any{"student_id": summary.StudentID.String(), "scope": req.Scope, "semester_id": req.SemesterID.String()}); err != nil {
+		if err := s.writeAudit(ctx, id.TenantID, id.AccountID, actorRole, "grade.transcript.generate", auditTargetTranscript, out.ID.Int64(), map[string]any{"student_id": summary.StudentID.String(), "semester_id": req.SemesterID.String()}); err != nil {
 			return err
 		}
 		return nil
@@ -91,7 +87,7 @@ func (s *Service) GenerateTranscriptBatch(ctx context.Context, req TranscriptBat
 	if _, err := s.requireSchoolAdmin(ctx); err != nil {
 		return nil, err
 	}
-	if req.Scope != TranscriptScopeSemester && req.Scope != TranscriptScopeFull {
+	if req.SemesterID < 0 {
 		return nil, apperr.ErrGradeTranscriptFailed
 	}
 	if len(req.StudentIDs) == 0 || len(req.StudentIDs) > 200 {
@@ -108,7 +104,7 @@ func (s *Service) GenerateTranscriptBatch(ctx context.Context, req TranscriptBat
 			continue
 		}
 		seen[studentID] = struct{}{}
-		item, err := s.GenerateTranscript(ctx, TranscriptRequest{StudentID: ids.ID(studentID), Scope: req.Scope, SemesterID: req.SemesterID})
+		item, err := s.GenerateTranscript(ctx, TranscriptRequest{StudentID: ids.ID(studentID), SemesterID: req.SemesterID})
 		if err != nil {
 			return nil, err
 		}
@@ -147,7 +143,6 @@ func (s *Service) DownloadTranscript(ctx context.Context, transcriptID int64) (T
 		Module:           gradeModuleName,
 		ResourceType:     gradeTranscriptResourceType,
 		ResourceID:       record.StudentID.String(),
-		ExpiresAt:        time.Time{},
 	})
 	if err != nil {
 		return TranscriptDownloadGrantDTO{}, apperr.ErrGradeTranscriptFailed.WithCause(err)
@@ -158,19 +153,16 @@ func (s *Service) DownloadTranscript(ctx context.Context, transcriptID int64) (T
 	return TranscriptDownloadGrantDTO{Token: token, Transcript: record, ExpiresAt: timex.RFC3339OrEmpty(grant.ExpiresAt)}, nil
 }
 
-func (s *Service) transcriptSummary(ctx context.Context, studentID int64, scope int16, semesterID int64) (transcriptData, error) {
+func (s *Service) transcriptSummary(ctx context.Context, studentID, semesterID int64) (transcriptData, error) {
 	id, studentID, err := s.normalizeReadableStudent(ctx, studentID)
 	if err != nil {
 		return transcriptData{}, err
-	}
-	if scope != TranscriptScopeSemester {
-		semesterID = 0
 	}
 	page, err := s.readStudentGrades(ctx, id.TenantID, studentID, semesterID, 0, 0)
 	if err != nil {
 		return transcriptData{}, err
 	}
-	out := transcriptData{GradeSummaryDTO: GradeSummaryDTO{StudentID: page.StudentID, SemesterID: page.SemesterID, TotalCredits: page.TotalCredits, GPA: page.GPA, CumulativeGPA: page.CumulativeGPA, ComputedAt: page.ComputedAt}, CourseGrades: page.List}
+	out := transcriptData{StudentID: page.StudentID, SemesterID: page.SemesterID, TotalCredits: page.TotalCredits, GPA: page.GPA, CumulativeGPA: page.CumulativeGPA, ComputedAt: page.ComputedAt, CourseGrades: page.List}
 	return out, nil
 }
 

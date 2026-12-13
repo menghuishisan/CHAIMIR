@@ -30,7 +30,7 @@ func (s *Service) PrepareCompositionClone(ctx context.Context, sourceTenantID in
 			return err
 		}
 		var stored contracts.SandboxCompositionSnapshot
-		if err := jsonx.DecodeStrictKnownFields(raw, &stored); err != nil {
+		if err := jsonvalue.DecodeKnownFields(raw, &stored); err != nil {
 			return err
 		}
 		if !jsonvalue.Equal(snapshot, stored) {
@@ -87,7 +87,7 @@ func (s *Service) PrepareCompositionClone(ctx context.Context, sourceTenantID in
 	if err != nil {
 		return plan, err
 	}
-	if err = jsonx.DecodeStrictKnownFields(encoded, &plan.Snapshot); err != nil {
+	if err = jsonvalue.DecodeKnownFields(encoded, &plan.Snapshot); err != nil {
 		return plan, err
 	}
 	for _, pair := range []struct {
@@ -119,8 +119,8 @@ func (s *Service) PrepareCompositionClone(ctx context.Context, sourceTenantID in
 		return plan, err
 	}
 	plan.Save = func(ctx context.Context) error {
-		return s.store.CloneTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-			return tx.UpsertCompositionSnapshot(ctx, plan.Snapshot.Digest, raw)
+		return s.store.JoinTenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
+			return tx.RegisterCompositionSnapshot(ctx, plan.Snapshot.Digest, raw)
 		})
 	}
 	return plan, nil

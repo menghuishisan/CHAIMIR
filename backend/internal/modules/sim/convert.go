@@ -6,8 +6,8 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 )
 
 // packageToResponse 转换仿真包为公开 HTTP DTO。
@@ -51,7 +51,7 @@ func reviewToResponse(review Review) (SimPackageReviewResponse, error) {
 	if err != nil {
 		return SimPackageReviewResponse{}, err
 	}
-	out := SimPackageReviewResponse{ID: ids.ID(review.ID), PackageID: ids.ID(review.PackageID), SubmitterID: ids.ID(review.SubmitterID), PreviewReport: report, Result: result, Comment: review.Comment, CreatedAt: review.CreatedAt, UpdatedAt: review.UpdatedAt}
+	out := SimPackageReviewResponse{ID: ids.ID(review.ID), PackageID: ids.ID(review.PackageID), SubmitterID: ids.ID(review.SubmitterID), PreviewReport: report, Result: result, Comment: review.Comment, SubmittedAt: review.SubmittedAt, ReviewedAt: review.ReviewedAt}
 	if review.ReviewerID > 0 {
 		out.ReviewerID = ids.ID(review.ReviewerID)
 	}
@@ -70,7 +70,7 @@ func validationReportToResponse(report ValidationReport) (SimValidationReportRes
 	if len(report.PreviewFrames) == 0 {
 		return out, nil
 	}
-	if err := jsonx.DecodeStrict(report.PreviewFrames, &out.PreviewFrames); err != nil {
+	if err := jsonvalue.Decode(report.PreviewFrames, &out.PreviewFrames); err != nil {
 		return SimValidationReportResponse{}, apperr.ErrSimReviewDataCorrupt.WithCause(fmt.Errorf("审核样例教学帧数据异常: %w", err))
 	}
 	return out, nil
@@ -132,7 +132,7 @@ func replayToPublicResponse(session SessionWithPackage, actions []Action) SimRep
 
 // actionToResponse 转换操作为公开 HTTP DTO。
 func actionToResponse(action Action) SimActionResponse {
-	return SimActionResponse{Seq: action.Seq, AtTick: action.AtTick, EventType: action.EventType, Payload: action.Payload, CreatedAt: action.CreatedAt}
+	return SimActionResponse{Seq: action.Seq, AtTick: action.AtTick, EventType: action.EventType, Payload: action.Payload}
 }
 
 // packageStatusText 返回用户接口中的包状态字符串。

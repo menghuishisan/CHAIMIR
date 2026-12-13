@@ -18,7 +18,11 @@ func (t *txStore) CreateAnnouncement(ctx context.Context, id, tenantID, publishe
 	if err != nil {
 		return AnnouncementDTO{}, apperr.ErrNotifyAnnouncementInvalid.WithCause(err)
 	}
-	row, err := t.q.CreateAnnouncement(ctx, sqlcgen.CreateAnnouncementParams{ID: id, TenantID: pgtypex.Int8When(tenantID, req.Scope != AnnouncementScopePlatform), Title: strings.TrimSpace(req.Title), Content: strings.TrimSpace(req.Content), Scope: req.Scope, TargetRoles: req.TargetRoles, PublisherID: publisherID, ExpireAt: timex.Timestamptz(expireAt)})
+	targetRoles := req.TargetRoles
+	if len(targetRoles) == 0 {
+		targetRoles = nil
+	}
+	row, err := t.q.CreateAnnouncement(ctx, sqlcgen.CreateAnnouncementParams{ID: id, TenantID: pgtypex.Int8When(tenantID, req.Scope != AnnouncementScopePlatform), Title: strings.TrimSpace(req.Title), Content: strings.TrimSpace(req.Content), TargetRoles: targetRoles, PublisherID: publisherID, ExpireAt: timex.Timestamptz(expireAt)})
 	if err != nil {
 		return AnnouncementDTO{}, err
 	}
@@ -68,7 +72,7 @@ func (t *txStore) GetVisibleAnnouncement(ctx context.Context, tenantID, accountI
 }
 
 // MarkAnnouncementRead 标记公告已读。
-func (t *txStore) MarkAnnouncementRead(ctx context.Context, id, tenantID, announcementID, accountID int64) error {
-	_, err := t.q.MarkAnnouncementRead(ctx, sqlcgen.MarkAnnouncementReadParams{ID: id, TenantID: tenantID, AnnouncementID: announcementID, AccountID: accountID})
+func (t *txStore) MarkAnnouncementRead(ctx context.Context, tenantID, announcementID, accountID int64) error {
+	err := t.q.MarkAnnouncementRead(ctx, sqlcgen.MarkAnnouncementReadParams{TenantID: tenantID, AnnouncementID: announcementID, AccountID: accountID})
 	return err
 }

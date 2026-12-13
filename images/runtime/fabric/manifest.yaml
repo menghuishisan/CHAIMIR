@@ -32,10 +32,14 @@ env_keys:
   secret: []
 capabilities:
   provides:
-    - chain-runtime
-    - fabric-peer-orderer
-    - fabric-crypto-identity
-    - chaincode-dev
+    - name: chain-runtime
+      version: "1"
+    - name: fabric-peer-orderer
+      version: "1"
+    - name: fabric-crypto-identity
+      version: "1"
+    - name: chaincode-dev
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

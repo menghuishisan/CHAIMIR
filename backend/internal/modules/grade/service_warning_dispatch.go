@@ -49,7 +49,7 @@ func (s *Service) runWarningNotificationsOnce(ctx context.Context) error {
 			return errors.Join(result, err)
 		}
 		if err := s.publishWarningNotification(ctx, item); err != nil {
-			result = errors.Join(result, fmt.Errorf("投递学业预警失败 tenant_id=%d warning_id=%d: %w", item.TenantID, item.ID, err))
+			result = errors.Join(result, fmt.Errorf("投递学业预警失败 tenant_id=%d student_id=%d semester_id=%d type=%d: %w", item.TenantID, item.StudentID, item.SemesterID, item.Type, err))
 		}
 	}
 	return errors.Join(result, ctx.Err())
@@ -60,37 +60,37 @@ func (s *Service) publishWarningNotification(ctx context.Context, item WarningNo
 	err := s.sendWarningNotification(ctx, item)
 	if err == nil {
 		return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-			count, err := tx.MarkGradeWarningNotificationPublished(ctx, item.TenantID, item.ID, item.LeaseToken)
+			count, err := tx.MarkGradeWarningNotificationPublished(ctx, item.TenantID, item.StudentID, item.SemesterID, item.Type, item.LeaseToken)
 			if err != nil {
 				return apperr.ErrGradeEventPublishFailed.WithCause(err)
 			}
 			if count != 1 {
-				return apperr.ErrGradeEventPublishFailed.WithCause(fmt.Errorf("预警通知发布确认已失去租约: warning_id=%d", item.ID))
+				return apperr.ErrGradeEventPublishFailed.WithCause(fmt.Errorf("预警通知发布确认已失去租约: student_id=%d semester_id=%d type=%d", item.StudentID, item.SemesterID, item.Type))
 			}
 			return nil
 		})
 	}
 	markErr := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		count, markErr := tx.MarkGradeWarningNotificationFailed(ctx, item.TenantID, item.ID, item.LeaseToken, textx.TruncateRunes(logging.ErrorText(apperr.ErrGradeEventPublishFailed.WithCause(err)), 255), timex.Now().Add(time.Duration(s.cfg.LockOutboxStaleMs)*time.Millisecond))
+		count, markErr := tx.MarkGradeWarningNotificationFailed(ctx, item.TenantID, item.StudentID, item.SemesterID, item.Type, item.LeaseToken, textx.TruncateRunes(logging.ErrorText(apperr.ErrGradeEventPublishFailed.WithCause(err)), 255), timex.Now().Add(time.Duration(s.cfg.LockOutboxStaleMs)*time.Millisecond))
 		if markErr != nil {
 			return markErr
 		}
 		if count != 1 {
-			return fmt.Errorf("预警通知失败回写已失去租约: warning_id=%d", item.ID)
+			return fmt.Errorf("预警通知失败回写已失去租约: student_id=%d semester_id=%d type=%d", item.StudentID, item.SemesterID, item.Type)
 		}
 		return nil
 	})
 	return apperr.ErrGradeEventPublishFailed.WithCause(errors.Join(err, markErr))
 }
 
-// sendWarningNotification 固定创建年份和预警ID作为M10幂等键,不以重试时刻生成新身份。
+// sendWarningNotification 用预警自然键生成 M10 幂等键,重试沿用同一业务身份。
 func (s *Service) sendWarningNotification(ctx context.Context, item WarningNotification) error {
 	gpa, err := strconv.ParseFloat(item.GPAText, 64)
-	if err != nil || math.IsNaN(gpa) || math.IsInf(gpa, 0) || gpa < 0 || gpa > 4 || item.ID <= 0 || item.TenantID <= 0 || item.StudentID <= 0 || item.CreatedAt.IsZero() || strings.TrimSpace(item.TraceID) == "" || strings.TrimSpace(item.LeaseToken) == "" {
-		return apperr.ErrGradeEventPublishFailed.WithCause(errors.Join(fmt.Errorf("预警通知持久载荷无效: warning_id=%d", item.ID), err))
+	if err != nil || math.IsNaN(gpa) || math.IsInf(gpa, 0) || gpa < 0 || gpa > 4 || item.TenantID <= 0 || item.StudentID <= 0 || item.SemesterID <= 0 || (item.Type != WarningTypeFailedCourse && item.Type != WarningTypeLowGPA) || item.CreatedAt.IsZero() || strings.TrimSpace(item.TraceID) == "" || strings.TrimSpace(item.LeaseToken) == "" {
+		return apperr.ErrGradeEventPublishFailed.WithCause(errors.Join(fmt.Errorf("预警通知持久载荷无效: student_id=%d semester_id=%d type=%d", item.StudentID, item.SemesterID, item.Type), err))
 	}
 	evt := contracts.NotifySendRequestedEvent{
-		RequestID: fmt.Sprintf("grade:%04d:warning:%d", item.CreatedAt.Year(), item.ID),
+		RequestID: fmt.Sprintf("grade:%04d:warning:%d:%d:%d:%d", item.CreatedAt.Year(), item.TenantID, item.StudentID, item.SemesterID, item.Type),
 		TenantID:  item.TenantID, TraceID: item.TraceID, Type: "grade.warning",
 		Receivers: []int64{item.StudentID}, Params: map[string]string{"gpa": fmt.Sprintf("%.3f", gpa)},
 		Link: "/student/alerts",

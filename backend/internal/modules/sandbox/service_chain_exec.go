@@ -10,6 +10,7 @@ import (
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 )
 
 type execChainCapability struct {
@@ -53,7 +54,7 @@ func (c execChainCapability) runJSON(ctx context.Context, sb Sandbox, runtime Ru
 		return nil, sandboxExecFailure(apperr.ErrSandboxChainFailed, err, stderr)
 	}
 	var out map[string]any
-	if err := jsonx.DecodeStrict(stdout, &out); err != nil {
+	if err := jsonvalue.Decode(stdout, &out); err != nil {
 		return nil, fmt.Errorf("链能力输出不是 JSON 对象: %w", err)
 	}
 	if out == nil {

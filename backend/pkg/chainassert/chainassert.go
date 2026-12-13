@@ -2,7 +2,6 @@
 package chainassert
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -129,10 +128,8 @@ func ShortJSON(v any) (string, error) {
 		return "", fmt.Errorf("序列化链上状态失败: %w", err)
 	}
 	// 统一成 JSON 形状，具体 Go 类型的字段同样经过脱敏。
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
 	var value any
-	if err := decoder.Decode(&value); err != nil {
+	if err := jsonvalue.Decode(raw, &value); err != nil {
 		return "", fmt.Errorf("解析链上状态失败: %w", err)
 	}
 	raw, err = json.Marshal(redactSensitiveValues(value))

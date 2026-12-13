@@ -22,9 +22,9 @@ type CompositionPreviewResponse struct {
 }
 
 type CompositionRequirement struct {
-	SourceComponent string   `json:"source_component"`
-	Capability      string   `json:"capability"`
-	Candidates      []string `json:"candidates"`
+	SourceComponent string        `json:"source_component"`
+	Capability      CapabilityRef `json:"capability"`
+	Candidates      []string      `json:"candidates"`
 }
 
 // CompositionBindingPreview 描述一个组件连接要求,内部绑定仅作稳定识别。

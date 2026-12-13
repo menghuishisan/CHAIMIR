@@ -2,11 +2,12 @@ package sim
 
 import (
 	_ "embed"
-	"encoding/json"
 	"fmt"
 	"sync"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+
+	"chaimir/pkg/jsonvalue"
 )
 
 //go:embed runtime_protocol.schema.json
@@ -15,7 +16,7 @@ var runtimeProtocolJSON []byte
 // 只装载内嵌的运行契约，不允许 schema 引用网络或文件。
 var runtimeProtocols = sync.OnceValues(func() (map[string]*jsonschema.Schema, error) {
 	var resource any
-	if err := json.Unmarshal(runtimeProtocolJSON, &resource); err != nil {
+	if err := jsonvalue.Decode(runtimeProtocolJSON, &resource); err != nil {
 		return nil, err
 	}
 	compiler := jsonschema.NewCompiler()

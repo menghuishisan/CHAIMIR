@@ -86,5 +86,4 @@ const (
 	auditTargetDiscussion   = "teaching.discussion"
 	auditTargetAnnouncement = "teaching.announcement"
 	auditTargetReview       = "teaching.review"
-	auditTargetGrade        = "teaching.grade"
 )

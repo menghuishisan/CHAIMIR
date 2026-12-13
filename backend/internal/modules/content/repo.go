@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"chaimir/internal/contracts"
 	"chaimir/internal/modules/content/internal/sqlcgen"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
@@ -20,11 +21,13 @@ type Store interface {
 	CloneTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	TenantReadTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
-	UsageTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
+	UsageTx(ctx context.Context, tenantID int64, sourceScope, sourceRef string, fn func(context.Context, TxStore) error) error
 }
 
 // TxStore 定义单个事务内可调用的数据访问能力。
 type TxStore interface {
+	ResolveReferenceIDs(context.Context, int64, []contracts.ContentItemRef) (map[contracts.ContentItemRef]int64, error)
+	ReadReferenceNames(context.Context, int64, []int64) (map[int64]contracts.ContentItemRef, error)
 	CreateItem(ctx context.Context, item ItemWithBody) (ItemWithBody, error)
 	UpdateDraftItem(ctx context.Context, item ItemWithBody) (ItemWithBody, error)
 	GetItemForUpdate(ctx context.Context, tenantID, id int64) (Item, error)
@@ -38,8 +41,8 @@ type TxStore interface {
 	DeprecateItem(ctx context.Context, tenantID, id int64) (Item, error)
 	DeleteDraftItem(ctx context.Context, tenantID, id int64) (Item, error)
 	SetVisibility(ctx context.Context, tenantID, id int64, visibility int16) (Item, error)
-	GetPublishedItemForUsage(ctx context.Context, tenantID int64, code, version string) (Item, error)
-	ReplaceUsageRefs(ctx context.Context, tenantID int64, sourceScope, sourceRef string, refs []UsageRef) error
+	ResolveUsageItems(ctx context.Context, tenantID int64, refs []contracts.ContentItemRef) ([]int64, error)
+	ReplaceUsageRefs(ctx context.Context, tenantID int64, sourceScope, sourceRef string, itemIDs []int64) error
 	CreateCategory(ctx context.Context, category Category) (Category, error)
 	UpdateCategory(ctx context.Context, category Category) (Category, error)
 	DeleteCategory(ctx context.Context, tenantID, id int64) (Category, error)
@@ -94,14 +97,14 @@ func (s *store) TenantReadTx(ctx context.Context, tenantID int64, fn func(contex
 	})
 }
 
-// UsageTx 串行化本租户引用写入，并复用调用方的同租户普通事务。
-func (s *store) UsageTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+// UsageTx 串行化同一业务来源的引用替换，并复用调用方的同租户普通事务。
+func (s *store) UsageTx(ctx context.Context, tenantID int64, sourceScope, sourceRef string, fn func(context.Context, TxStore) error) error {
 	if s == nil || s.database == nil {
 		return fmt.Errorf("content store 未初始化")
 	}
 	run := func(ctx context.Context, tx pgx.Tx) error {
 		q := sqlcgen.New(tx)
-		if err := q.LockContentUsageScope(ctx, tenantID); err != nil {
+		if err := q.LockContentUsageScope(ctx, sqlcgen.LockContentUsageScopeParams{TenantID: tenantID, SourceScope: sourceScope, SourceRef: sourceRef}); err != nil {
 			return err
 		}
 		return fn(ctx, &txStore{q: q})
@@ -165,7 +168,7 @@ func (s *txStore) GetItemWithBodyByID(ctx context.Context, tenantID, id int64) (
 	if err != nil {
 		return ItemWithBody{}, err
 	}
-	return itemWithBodyFromRow(row)
+	return itemWithBodyFromRow(sqlcgen.GetContentItemWithBodyByIDRow(row))
 }
 
 // GetVisibleItemWithBodyByID 读取本校内容或已发布共享内容，作者权限由服务校验。
@@ -174,7 +177,7 @@ func (s *txStore) GetVisibleItemWithBodyByID(ctx context.Context, tenantID, id i
 	if err != nil {
 		return ItemWithBody{}, err
 	}
-	return itemWithBodyFromRow(row)
+	return itemWithBodyFromRow(sqlcgen.GetContentItemWithBodyByIDRow(row))
 }
 
 // GetItemWithBodyByRef 按本校 code/version 查询完整内容。
@@ -183,7 +186,7 @@ func (s *txStore) GetItemWithBodyByRef(ctx context.Context, tenantID int64, code
 	if err != nil {
 		return ItemWithBody{}, err
 	}
-	return itemWithBodyFromRow(row)
+	return itemWithBodyFromRow(sqlcgen.GetContentItemWithBodyByIDRow(row))
 }
 
 // CountSharedItemsByType 按题型聚合共享资源库(已发布且共享,套用关键词,不套用题型)。
@@ -249,9 +252,9 @@ func (s *txStore) DeprecateItem(ctx context.Context, tenantID, id int64) (Item, 
 	return itemFromRow(sqlcgen.ListContentItemsRow(row)), nil
 }
 
-// DeleteDraftItem 软删未引用草稿。
+// DeleteDraftItem 删除未引用草稿。
 func (s *txStore) DeleteDraftItem(ctx context.Context, tenantID, id int64) (Item, error) {
-	row, err := s.q.SoftDeleteDraftContentItem(ctx, sqlcgen.SoftDeleteDraftContentItemParams{TenantID: tenantID, ID: id})
+	row, err := s.q.DeleteDraftContentItem(ctx, sqlcgen.DeleteDraftContentItemParams{TenantID: tenantID, ID: id})
 	if err != nil {
 		return Item{}, err
 	}
@@ -267,40 +270,24 @@ func (s *txStore) SetVisibility(ctx context.Context, tenantID, id int64, visibil
 	return itemFromRow(sqlcgen.ListContentItemsRow(row)), nil
 }
 
-// GetPublishedItemForUsage 读取可被业务引用的已发布内容版本。
-func (s *txStore) GetPublishedItemForUsage(ctx context.Context, tenantID int64, code, version string) (Item, error) {
-	row, err := s.q.GetPublishedContentItemForUsage(ctx, sqlcgen.GetPublishedContentItemForUsageParams{TenantID: tenantID, Code: code, Version: version})
-	if err != nil {
-		return Item{}, err
+func (s *txStore) ResolveUsageItems(ctx context.Context, tenantID int64, refs []contracts.ContentItemRef) ([]int64, error) {
+	codes, versions := make([]string, 0, len(refs)), make([]string, 0, len(refs))
+	for _, ref := range refs {
+		codes = append(codes, ref.ItemCode)
+		versions = append(versions, ref.ItemVersion)
 	}
-	return itemFromRow(sqlcgen.ListContentItemsRow(row)), nil
+	rows, err := s.q.LockPublishedContentItemsForUsage(ctx, sqlcgen.LockPublishedContentItemsForUsageParams{TenantID: tenantID, Codes: codes, Versions: versions})
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) != len(refs) {
+		return nil, apperr.ErrContentVersionNotPublished
+	}
+	return rows, nil
 }
 
-// ReplaceUsageRefs 替换业务来源持有的内容引用集合并刷新计数。
-func (s *txStore) ReplaceUsageRefs(ctx context.Context, tenantID int64, sourceScope, sourceRef string, refs []UsageRef) error {
-	oldItemIDs, err := s.q.ListContentUsageItemIDsBySource(ctx, sqlcgen.ListContentUsageItemIDsBySourceParams{TenantID: tenantID, SourceScope: sourceScope, SourceRef: sourceRef})
-	if err != nil {
-		return err
-	}
-	if err := s.q.DeleteContentUsageRefsBySource(ctx, sqlcgen.DeleteContentUsageRefsBySourceParams{TenantID: tenantID, SourceScope: sourceScope, SourceRef: sourceRef}); err != nil {
-		return err
-	}
-	changed := map[int64]struct{}{}
-	for _, itemID := range oldItemIDs {
-		changed[itemID] = struct{}{}
-	}
-	for _, ref := range refs {
-		if _, err := s.q.CreateContentUsageRef(ctx, sqlcgen.CreateContentUsageRefParams{ID: ref.ID, TenantID: tenantID, ItemID: ref.ItemID, ItemCode: ref.ItemCode, ItemVersion: ref.ItemVersion, SourceScope: sourceScope, SourceRef: sourceRef}); err != nil {
-			return err
-		}
-		changed[ref.ItemID] = struct{}{}
-	}
-	for itemID := range changed {
-		if _, err := s.q.RefreshContentUsageCount(ctx, sqlcgen.RefreshContentUsageCountParams{TenantID: tenantID, ID: itemID}); err != nil {
-			return err
-		}
-	}
-	return nil
+func (s *txStore) ReplaceUsageRefs(ctx context.Context, tenantID int64, sourceScope, sourceRef string, itemIDs []int64) error {
+	return s.q.ReplaceContentUsageRefs(ctx, sqlcgen.ReplaceContentUsageRefsParams{TenantID: tenantID, SourceScope: sourceScope, SourceRef: sourceRef, ItemIds: itemIDs})
 }
 
 // CreateCategory 创建分类。
@@ -333,7 +320,7 @@ func (s *txStore) UpdateCategory(ctx context.Context, category Category) (Catego
 	return categoryFromRow(row), nil
 }
 
-// DeleteCategory 软删分类。
+// DeleteCategory 删除空分类。
 func (s *txStore) DeleteCategory(ctx context.Context, tenantID, id int64) (Category, error) {
 	if err := s.q.LockContentCategoryScope(ctx, tenantID); err != nil {
 		return Category{}, err
@@ -406,7 +393,7 @@ func (s *txStore) ReplacePaperItems(ctx context.Context, tenantID, paperID int64
 	}
 	out := make([]PaperItem, 0, len(items))
 	for _, item := range items {
-		row, err := s.q.CreatePaperItem(ctx, sqlcgen.CreatePaperItemParams{ID: item.ID, TenantID: tenantID, PaperID: paperID, ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, Seq: item.Seq})
+		row, err := s.q.CreatePaperItem(ctx, sqlcgen.CreatePaperItemParams{TenantID: tenantID, PaperID: paperID, ItemID: item.ItemID, Score: item.Score, Seq: item.Seq})
 		if err != nil {
 			return nil, err
 		}
@@ -481,6 +468,35 @@ func (s *txStore) RandomPickItems(ctx context.Context, tenantID, viewerID int64,
 	out := make([]Item, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, itemFromRow(sqlcgen.ListContentItemsRow(row)))
+	}
+	return out, nil
+}
+
+func (s *txStore) ResolveReferenceIDs(ctx context.Context, tenantID int64, refs []contracts.ContentItemRef) (map[contracts.ContentItemRef]int64, error) {
+	codes, versions := make([]string, 0, len(refs)), make([]string, 0, len(refs))
+	for _, ref := range refs {
+		codes = append(codes, ref.ItemCode)
+		versions = append(versions, ref.ItemVersion)
+	}
+	rows, err := s.q.ResolveContentReferenceIDs(ctx, sqlcgen.ResolveContentReferenceIDsParams{TenantID: tenantID, Codes: codes, Versions: versions})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[contracts.ContentItemRef]int64, len(rows))
+	for _, row := range rows {
+		out[contracts.ContentItemRef{ItemCode: row.Code, ItemVersion: row.Version}] = row.ID
+	}
+	return out, nil
+}
+
+func (s *txStore) ReadReferenceNames(ctx context.Context, tenantID int64, ids []int64) (map[int64]contracts.ContentItemRef, error) {
+	rows, err := s.q.ReadContentReferenceNames(ctx, sqlcgen.ReadContentReferenceNamesParams{TenantID: tenantID, ItemIds: ids})
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]contracts.ContentItemRef, len(rows))
+	for _, row := range rows {
+		out[row.ID] = contracts.ContentItemRef{ItemCode: row.Code, ItemVersion: row.Version}
 	}
 	return out, nil
 }

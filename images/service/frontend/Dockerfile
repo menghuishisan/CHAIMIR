@@ -68,13 +68,11 @@ LABEL org.opencontainers.image.description="Chaimir frontend static asset servic
 RUN export http_proxy="${HTTP_PROXY}" https_proxy="${HTTPS_PROXY}" no_proxy="${NO_PROXY}" \
     && for attempt in 1 2 3 4 5 6 7 8; do \
         if apk add --no-cache --timeout 300 \
-            c-ares=1.34.8-r0 \
-            curl=8.22.0-r0 \
-            libcurl=8.22.0-r0 \
-            libcrypto3=3.5.9-r0 \
-            libexpat=2.9.0-r0 \
-            libssl3=3.5.9-r0 \
-            libuuid=2.41.6-r1; then break; fi; \
+            busybox=1.37.0-r32 \
+            busybox-binsh=1.37.0-r32 \
+            ssl_client=1.37.0-r32 \
+            libcrypto3=3.5.10-r0 \
+            libssl3=3.5.10-r0; then break; fi; \
         if [ "${attempt}" -eq 8 ]; then echo "安全包安装失败" >&2; exit 1; fi; \
         sleep $((attempt * 3)); \
     done

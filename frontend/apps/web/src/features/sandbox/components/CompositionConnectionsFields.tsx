@@ -91,7 +91,8 @@ export function CompositionConnectionsFields({
               </Callout>
             ) : null}
             {result.requirements.map((need, index) => {
-              const label = `${need.source_component} 需要 ${need.capability}`
+              const operations = need.capability.operations?.join('、')
+              const label = `${need.source_component} 需要 ${need.capability.name}（接口 v${need.capability.version}）${operations ? `：${operations}` : ''}`
               const id = `${idPrefix}-provider-${index}`
               return need.candidates.length === 0 ? (
                 <Callout key={id} tone="warning" title={label}>

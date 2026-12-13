@@ -103,10 +103,10 @@ type SimTeachingSnapshotResponse struct {
 // SimValidationReportResponse 是审核报告的公开投影。
 type SimValidationReportResponse struct {
 	BundleHash         string                        `json:"bundle_hash,omitempty"`
-	MetadataValidation SimValidationStatusResponse   `json:"metadata_validation,omitempty"`
-	StaticScan         SimStaticScanReportResponse   `json:"static_scan,omitempty"`
-	DeterminismCheck   SimValidationStatusResponse   `json:"determinism_check,omitempty"`
-	WorkerPreview      SimValidationStatusResponse   `json:"worker_preview,omitempty"`
+	MetadataValidation SimValidationStatusResponse   `json:"metadata_validation"`
+	StaticScan         SimStaticScanReportResponse   `json:"static_scan"`
+	DeterminismCheck   SimValidationStatusResponse   `json:"determinism_check"`
+	WorkerPreview      SimValidationStatusResponse   `json:"worker_preview"`
 	PreviewFrames      []SimTeachingSnapshotResponse `json:"preview_frames,omitempty"`
 }
 
@@ -131,8 +131,8 @@ type SimPackageReviewResponse struct {
 	ReviewerID    ids.ID                      `json:"reviewer_id,omitempty"`
 	Result        string                      `json:"result"`
 	Comment       string                      `json:"comment,omitempty"`
-	CreatedAt     time.Time                   `json:"created_at"`
-	UpdatedAt     time.Time                   `json:"updated_at,omitempty"`
+	SubmittedAt   time.Time                   `json:"submitted_at"`
+	ReviewedAt    time.Time                   `json:"reviewed_at,omitzero"`
 	Package       *SimReviewPackageResponse   `json:"package,omitempty"`
 }
 
@@ -154,7 +154,6 @@ type SimActionResponse struct {
 	AtTick    int32          `json:"at_tick"`
 	EventType string         `json:"event_type"`
 	Payload   map[string]any `json:"payload"`
-	CreatedAt time.Time      `json:"created_at,omitempty"`
 }
 
 // SimReplayResponse 是可复现回放的公开 HTTP 响应。
@@ -171,5 +170,4 @@ type SimReplayResponse struct {
 type SimShareResponse struct {
 	Code     string    `json:"code"`
 	ExpireAt time.Time `json:"expire_at"`
-	Status   string    `json:"status"`
 }

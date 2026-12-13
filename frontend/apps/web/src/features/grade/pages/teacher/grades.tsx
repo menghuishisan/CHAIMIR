@@ -29,7 +29,7 @@ import { CourseGrades } from '../../../teaching/components/CourseGrades'
 import { courseReportStates, defaultReportCourse, reportBlockedReason } from '../../reportStatus'
 import { gradeReviewStatusTone } from '../../statusPresentation'
 
-/** 地址参数:semester 学期(空为当前学期,all 为全部),course 所选课程 */
+/** 地址参数:semester 学期 ID(空为当前学期,all 为全部),course 所选课程 */
 const GRADES_QUERY = {
   semester: { defaultValue: '' },
   course: { defaultValue: '' },
@@ -73,12 +73,11 @@ function ReportWorkspace() {
 
   const currentSemester = semesters.data?.find((semester) => semester.is_current)
   const semesterValue = query.semester || currentSemester?.id || 'all'
-  const semesterName = semesters.data?.find((semester) => semester.id === semesterValue)?.name
   const visibleCourses = useMemo(
     () => semestersReady
-      ? (courses.data ?? []).filter((course) => semesterValue === 'all' || course.semester === semesterName)
+      ? (courses.data ?? []).filter((course) => semesterValue === 'all' || course.semester_id === semesterValue)
       : [],
-    [courses.data, semesterName, semesterValue, semestersReady],
+    [courses.data, semesterValue, semestersReady],
   )
   const defaultCourseId = reviewsReady
     ? defaultReportCourse(visibleCourses.map((course) => course.id), states)
@@ -197,10 +196,10 @@ function SelectedCourse({
   const blocked = reportBlockedReason(review)
   const semesterProblem = !semestersReady
     ? '正在核对学校学期,请在读取成功后报送'
-    : !course.semester
-      ? '这门课还没填学期,请先在课程信息里补上'
-      : !semesters.some((semester) => semester.name === course.semester)
-        ? `学期「${course.semester}」还没有在学校登记,请联系学校管理员核对`
+    : !course.semester_id
+      ? '这门课还没选定学校学期,请先在课程信息里补上'
+      : !semesters.some((semester) => semester.id === course.semester_id)
+        ? `课程学期「${course.semester}」不可用,请联系学校管理员核对`
         : undefined
   const reason = reviewProblem ?? blocked ?? semesterProblem
 

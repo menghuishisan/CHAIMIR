@@ -3,10 +3,12 @@ package experiment
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/tenant"
@@ -68,9 +70,7 @@ func (s *Service) JudgeCheckpoint(ctx context.Context, instanceID int64, checkpo
 	if err != nil {
 		return CheckpointDTO{}, apperr.ErrExperimentCheckpointInvalid.WithCause(err)
 	}
-	for key, value := range req.ExtraInput {
-		extra[key] = value
-	}
+	maps.Copy(extra, req.ExtraInput)
 	var sandboxID, sandboxSource string
 	if mode == contracts.JudgeSandboxModeReuse {
 		sandboxID = ids.Format(sandbox.SandboxID.Int64())
@@ -92,7 +92,7 @@ func (s *Service) JudgeCheckpoint(ctx context.Context, instanceID int64, checkpo
 			if err := ensureInstanceAccess(ctx, tx, id.AccountID, current); err != nil {
 				return err
 			}
-			result, err = tx.UpsertCheckpoint(ctx, CheckpointResult{ID: submissionID, TenantID: inst.TenantID, InstanceID: inst.ID, CheckpointID: cp.ID, JudgeTaskRef: ids.Format(task.TaskID), BindingOutput: bindingOutput})
+			result, err = tx.UpsertCheckpoint(ctx, CheckpointResult{SubmissionID: submissionID, TenantID: inst.TenantID, InstanceID: inst.ID, CheckpointID: cp.ID, JudgeTaskRef: ids.Format(task.TaskID), BindingOutput: bindingOutput})
 			if err != nil {
 				return err
 			}
@@ -206,10 +206,10 @@ func (s *Service) recordCheckpointJudgement(ctx context.Context, tenantID, taskI
 			}
 		}
 		// 任务和绑定共同提交；缺少当前绑定是数据一致性异常。
-		if result.ID < submission.id {
+		if result.SubmissionID < submission.id {
 			return apperr.ErrExperimentCheckpointInvalid.WithCause(fmt.Errorf("checkpoint submission %d has no binding for judge task %d", submission.id, taskID))
 		}
-		if result.ID > submission.id {
+		if result.SubmissionID > submission.id {
 			return nil
 		}
 		if result.InstanceID != inst.ID || result.JudgeTaskRef != ids.Format(taskID) {
@@ -231,19 +231,8 @@ func (s *Service) recordCheckpointJudgement(ctx context.Context, tenantID, taskI
 			return err
 		}
 		checkpointChanged = true
-		if !inst.isSettled() {
-			return nil
-		}
-		score, err := tx.SumScores(ctx, tenantID, inst.ID)
-		if err != nil {
-			return err
-		}
-		scored, changed, err := tx.UpdateInstanceScoreIfChanged(ctx, tenantID, inst.ID, score)
-		if err != nil || !changed {
-			return err
-		}
-		shouldPublish = true
-		return s.enqueueExperimentEventOutbox(ctx, tx, scored)
+		_, shouldPublish, err = s.reconcileSettledInstanceScore(ctx, tx, inst, false)
+		return err
 	}); err != nil {
 		return err
 	}
@@ -264,7 +253,7 @@ type checkpointSubmission struct {
 }
 
 func parseCheckpointSubmission(sourceRef string) (checkpointSubmission, error) {
-	if !validExperimentSourceRef(sourceRef) {
+	if !auth.ValidSourceRef(sourceRef) || !strings.HasPrefix(sourceRef, "experiment:") {
 		return checkpointSubmission{}, apperr.ErrExperimentSourceRefInvalid
 	}
 	parts := strings.Split(sourceRef, ":")

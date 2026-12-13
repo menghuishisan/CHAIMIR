@@ -21,10 +21,15 @@ upstream:
   reuse_policy: multi-stage-build
 data_driven: false
 capabilities:
-  - platform-service
-  - control-plane
-  - api-worker
-  - sandbox-rbac-provisioner
+  provides:
+    - name: platform-service
+      version: "1"
+    - name: control-plane
+      version: "1"
+    - name: api-worker
+      version: "1"
+    - name: sandbox-rbac-provisioner
+      version: "1"
 ports:
   - name: http
     container_port: 8080

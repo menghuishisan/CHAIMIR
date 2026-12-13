@@ -74,7 +74,7 @@ func (s *Service) ListCourses(ctx context.Context, filter CourseListFilter) ([]C
 	return applyCourseFacts(out, facts, studentView), total, filter.Page, filter.Size, pagex.Facets{"status": byStatus}, nil
 }
 
-// ListSharedCourses用当前租户的共享SELECT权限发现课程，不开放来源课程业务详情。
+// ListSharedCourses 在受控 M6 事务内读取外校目录投影与章节数。
 func (s *Service) ListSharedCourses(ctx context.Context, filter CourseListFilter) ([]SharedCourseDTO, int64, int, int, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
@@ -84,27 +84,21 @@ func (s *Service) ListSharedCourses(ctx context.Context, filter CourseListFilter
 	filter.Keyword = strings.TrimSpace(filter.Keyword)
 	var courses []Course
 	var total int64
-	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
+	chapters := map[int64]int64{}
+	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var err error
 		courses, total, err = tx.ListSharedCourses(ctx, id.TenantID, filter)
+		if err != nil || len(courses) == 0 {
+			return err
+		}
+		courseIDs := make([]int64, 0, len(courses))
+		for _, course := range courses {
+			courseIDs = append(courseIDs, course.ID)
+		}
+		chapters, err = tx.CountChaptersOfSharedCourses(ctx, id.TenantID, courseIDs)
 		return err
 	}); err != nil {
 		return nil, 0, 0, 0, mapCourseError(err)
-	}
-	// 章节数要跨校读 chapter,走与克隆同一个受控特权事务;查询自身限定课程仍共享(M6 安全设计 §5)
-	courseIDs := make([]int64, 0, len(courses))
-	for _, course := range courses {
-		courseIDs = append(courseIDs, course.ID)
-	}
-	chapters := map[int64]int64{}
-	if len(courseIDs) > 0 {
-		if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-			var err error
-			chapters, err = tx.CountChaptersOfSharedCourses(ctx, id.TenantID, courseIDs)
-			return err
-		}); err != nil {
-			return nil, 0, 0, 0, mapCourseError(err)
-		}
 	}
 	return sharedCourseDTOs(courses, chapters), total, filter.Page, filter.Size, nil
 }
@@ -138,9 +132,13 @@ func (s *Service) CreateCourse(ctx context.Context, req CourseRequest) (CourseDT
 	if err != nil {
 		return CourseDTO{}, err
 	}
-	course := Course{ID: courseID, TenantID: id.TenantID, TeacherID: id.AccountID, Name: req.Name, Description: req.Description, Type: req.Type, Difficulty: req.Difficulty, CoverRef: coverRef, Semester: req.Semester, Credits: req.Credits, Schedule: req.Schedule, StartAt: startAt, EndAt: endAt, InviteCode: inviteCode, Status: CourseStatusDraft, Visibility: CourseVisibilityPrivate}
+	course := Course{ID: courseID, TenantID: id.TenantID, TeacherID: id.AccountID, Name: req.Name, Description: req.Description, Type: req.Type, Difficulty: req.Difficulty, CoverRef: coverRef, SemesterID: req.SemesterID.Int64(), Credits: *req.Credits, Schedule: req.Schedule, StartAt: startAt, EndAt: endAt, InviteCode: inviteCode, Status: CourseStatusDraft, Visibility: CourseVisibilityPrivate}
 	var out CourseDTO
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
+		course.Semester, err = tx.GetSemesterByID(ctx, id.TenantID, course.SemesterID)
+		if err != nil {
+			return err
+		}
 		course, err = tx.CreateCourse(ctx, course)
 		if err != nil {
 			return err
@@ -209,7 +207,11 @@ func (s *Service) UpdateCourse(ctx context.Context, courseID int64, req CourseRe
 		if current.CoverRef != existing.CoverRef {
 			return apperr.ErrConflict
 		}
-		current.Name, current.Description, current.Type, current.Difficulty, current.CoverRef, current.Semester, current.Credits, current.Schedule, current.StartAt, current.EndAt = req.Name, req.Description, req.Type, req.Difficulty, coverRef, req.Semester, req.Credits, req.Schedule, startAt, endAt
+		semesterName, err := tx.GetSemesterByID(ctx, id.TenantID, req.SemesterID.Int64())
+		if err != nil {
+			return err
+		}
+		current.Name, current.Description, current.Type, current.Difficulty, current.CoverRef, current.SemesterID, current.Semester, current.Credits, current.Schedule, current.StartAt, current.EndAt = req.Name, req.Description, req.Type, req.Difficulty, coverRef, req.SemesterID.Int64(), semesterName, *req.Credits, req.Schedule, startAt, endAt
 		course, err = tx.UpdateCourse(ctx, current)
 		if err != nil {
 			return err

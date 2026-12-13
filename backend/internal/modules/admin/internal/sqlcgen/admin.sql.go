@@ -21,7 +21,7 @@ WITH due AS (
 UPDATE alert_event e
 SET notify_attempts=notify_attempts+1, notify_lease_token=$1::bigint,
     notify_next_at=$2::timestamptz
-FROM due WHERE e.id=due.id RETURNING e.id, e.rule_id, e.tenant_id, e.level, e.message, e.status, e.handler_id, e.triggered_at, e.handled_at, e.notify_trace_id, e.notify_attempts, e.notify_lease_token, e.notify_next_at, e.notify_published_at, e.notify_last_error
+FROM due WHERE e.id=due.id RETURNING e.id, e.rule_id, e.rule_tenant_key, e.tenant_id, e.level, e.message, e.status, e.handler_id, e.triggered_at, e.handled_at, e.notify_attempts, e.notify_lease_token, e.notify_next_at, e.notify_published_at, e.notify_last_error
 `
 
 type ClaimAlertNotificationsParams struct {
@@ -48,6 +48,7 @@ func (q *Queries) ClaimAlertNotifications(ctx context.Context, arg ClaimAlertNot
 		if err := rows.Scan(
 			&i.ID,
 			&i.RuleID,
+			&i.RuleTenantKey,
 			&i.TenantID,
 			&i.Level,
 			&i.Message,
@@ -55,7 +56,6 @@ func (q *Queries) ClaimAlertNotifications(ctx context.Context, arg ClaimAlertNot
 			&i.HandlerID,
 			&i.TriggeredAt,
 			&i.HandledAt,
-			&i.NotifyTraceID,
 			&i.NotifyAttempts,
 			&i.NotifyLeaseToken,
 			&i.NotifyNextAt,
@@ -178,31 +178,34 @@ func (q *Queries) CountBackupRecordsByStatus(ctx context.Context) ([]CountBackup
 }
 
 const createAlertEvent = `-- name: CreateAlertEvent :one
-INSERT INTO alert_event (id, rule_id, tenant_id, level, message, status, triggered_at)
-VALUES ($1, $2, $3, $4, $5, 1, now())
-RETURNING id, rule_id, tenant_id, level, message, status, handler_id, triggered_at, handled_at, notify_trace_id, notify_attempts, notify_lease_token, notify_next_at, notify_published_at, notify_last_error
+INSERT INTO alert_event (id, rule_id, rule_tenant_key, tenant_id, level, message, status, triggered_at)
+SELECT $1, rule.id, rule.rule_tenant_key, $2, $3, $4, 1, now()
+FROM alert_rule rule
+WHERE rule.id = $5 AND (rule.rule_tenant_key = 0 OR rule.rule_tenant_key = $2)
+RETURNING alert_event.id, alert_event.rule_id, alert_event.rule_tenant_key, alert_event.tenant_id, alert_event.level, alert_event.message, alert_event.status, alert_event.handler_id, alert_event.triggered_at, alert_event.handled_at, alert_event.notify_attempts, alert_event.notify_lease_token, alert_event.notify_next_at, alert_event.notify_published_at, alert_event.notify_last_error
 `
 
 type CreateAlertEventParams struct {
 	ID       int64       `json:"id"`
-	RuleID   int64       `json:"rule_id"`
 	TenantID pgtype.Int8 `json:"tenant_id"`
 	Level    int16       `json:"level"`
 	Message  string      `json:"message"`
+	RuleID   int64       `json:"rule_id"`
 }
 
 func (q *Queries) CreateAlertEvent(ctx context.Context, arg CreateAlertEventParams) (AlertEvent, error) {
 	row := q.db.QueryRow(ctx, createAlertEvent,
 		arg.ID,
-		arg.RuleID,
 		arg.TenantID,
 		arg.Level,
 		arg.Message,
+		arg.RuleID,
 	)
 	var i AlertEvent
 	err := row.Scan(
 		&i.ID,
 		&i.RuleID,
+		&i.RuleTenantKey,
 		&i.TenantID,
 		&i.Level,
 		&i.Message,
@@ -210,7 +213,6 @@ func (q *Queries) CreateAlertEvent(ctx context.Context, arg CreateAlertEventPara
 		&i.HandlerID,
 		&i.TriggeredAt,
 		&i.HandledAt,
-		&i.NotifyTraceID,
 		&i.NotifyAttempts,
 		&i.NotifyLeaseToken,
 		&i.NotifyNextAt,
@@ -221,92 +223,60 @@ func (q *Queries) CreateAlertEvent(ctx context.Context, arg CreateAlertEventPara
 }
 
 const createAlertRule = `-- name: CreateAlertRule :one
-INSERT INTO alert_rule (id, scope, tenant_id, name, metric, condition, level, enabled, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now())
-RETURNING id, scope, tenant_id, name, metric, condition, level, enabled, revision, created_at, updated_at
+INSERT INTO alert_rule (id, tenant_id, name, metric, operator, threshold, duration_seconds, level, enabled)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+RETURNING id, tenant_id, rule_tenant_key, name, metric, operator, threshold, duration_seconds, level, enabled, revision
 `
 
 type CreateAlertRuleParams struct {
-	ID        int64       `json:"id"`
-	Scope     int16       `json:"scope"`
-	TenantID  pgtype.Int8 `json:"tenant_id"`
-	Name      string      `json:"name"`
-	Metric    string      `json:"metric"`
-	Condition []byte      `json:"condition"`
-	Level     int16       `json:"level"`
-	Enabled   bool        `json:"enabled"`
+	ID              int64       `json:"id"`
+	TenantID        pgtype.Int8 `json:"tenant_id"`
+	Name            string      `json:"name"`
+	Metric          string      `json:"metric"`
+	Operator        string      `json:"operator"`
+	Threshold       float64     `json:"threshold"`
+	DurationSeconds int32       `json:"duration_seconds"`
+	Level           int16       `json:"level"`
+	Enabled         bool        `json:"enabled"`
 }
 
 func (q *Queries) CreateAlertRule(ctx context.Context, arg CreateAlertRuleParams) (AlertRule, error) {
 	row := q.db.QueryRow(ctx, createAlertRule,
 		arg.ID,
-		arg.Scope,
 		arg.TenantID,
 		arg.Name,
 		arg.Metric,
-		arg.Condition,
+		arg.Operator,
+		arg.Threshold,
+		arg.DurationSeconds,
 		arg.Level,
 		arg.Enabled,
 	)
 	var i AlertRule
 	err := row.Scan(
 		&i.ID,
-		&i.Scope,
 		&i.TenantID,
+		&i.RuleTenantKey,
 		&i.Name,
 		&i.Metric,
-		&i.Condition,
+		&i.Operator,
+		&i.Threshold,
+		&i.DurationSeconds,
 		&i.Level,
 		&i.Enabled,
 		&i.Revision,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const createAuditExportRequest = `-- name: CreateAuditExportRequest :one
-INSERT INTO audit_export_request (transfer_task_id, tenant_id, account_id, query_snapshot, next_check_at, created_at, updated_at)
-VALUES ($1, $2, $3, $4, now(), now(), now())
-RETURNING transfer_task_id, tenant_id, account_id, query_snapshot, next_check_at, created_at, updated_at
-`
-
-type CreateAuditExportRequestParams struct {
-	TransferTaskID int64  `json:"transfer_task_id"`
-	TenantID       int64  `json:"tenant_id"`
-	AccountID      int64  `json:"account_id"`
-	QuerySnapshot  []byte `json:"query_snapshot"`
-}
-
-func (q *Queries) CreateAuditExportRequest(ctx context.Context, arg CreateAuditExportRequestParams) (AuditExportRequest, error) {
-	row := q.db.QueryRow(ctx, createAuditExportRequest,
-		arg.TransferTaskID,
-		arg.TenantID,
-		arg.AccountID,
-		arg.QuerySnapshot,
-	)
-	var i AuditExportRequest
-	err := row.Scan(
-		&i.TransferTaskID,
-		&i.TenantID,
-		&i.AccountID,
-		&i.QuerySnapshot,
-		&i.NextCheckAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const createBackupRecord = `-- name: CreateBackupRecord :one
-INSERT INTO backup_record (id, type, storage_ref, size_bytes, status, started_at, finished_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
-RETURNING id, type, storage_ref, size_bytes, status, started_at, finished_at
+INSERT INTO backup_record (id, storage_ref, size_bytes, status, started_at, finished_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id, storage_ref, size_bytes, status, started_at, finished_at
 `
 
 type CreateBackupRecordParams struct {
 	ID         int64              `json:"id"`
-	Type       int16              `json:"type"`
 	StorageRef string             `json:"storage_ref"`
 	SizeBytes  int64              `json:"size_bytes"`
 	Status     int16              `json:"status"`
@@ -317,7 +287,6 @@ type CreateBackupRecordParams struct {
 func (q *Queries) CreateBackupRecord(ctx context.Context, arg CreateBackupRecordParams) (BackupRecord, error) {
 	row := q.db.QueryRow(ctx, createBackupRecord,
 		arg.ID,
-		arg.Type,
 		arg.StorageRef,
 		arg.SizeBytes,
 		arg.Status,
@@ -327,7 +296,6 @@ func (q *Queries) CreateBackupRecord(ctx context.Context, arg CreateBackupRecord
 	var i BackupRecord
 	err := row.Scan(
 		&i.ID,
-		&i.Type,
 		&i.StorageRef,
 		&i.SizeBytes,
 		&i.Status,
@@ -337,24 +305,9 @@ func (q *Queries) CreateBackupRecord(ctx context.Context, arg CreateBackupRecord
 	return i, err
 }
 
-const deleteAuditExportRequest = `-- name: DeleteAuditExportRequest :exec
-DELETE FROM audit_export_request
-WHERE transfer_task_id = $1 AND tenant_id = $2
-`
-
-type DeleteAuditExportRequestParams struct {
-	TransferTaskID int64 `json:"transfer_task_id"`
-	TenantID       int64 `json:"tenant_id"`
-}
-
-func (q *Queries) DeleteAuditExportRequest(ctx context.Context, arg DeleteAuditExportRequestParams) error {
-	_, err := q.db.Exec(ctx, deleteAuditExportRequest, arg.TransferTaskID, arg.TenantID)
-	return err
-}
-
 const ensureAlertEvaluation = `-- name: EnsureAlertEvaluation :exec
-INSERT INTO alert_evaluation (rule_id, tenant_id, revision, observed_at)
-VALUES ($1, $2, 0, '-infinity') ON CONFLICT DO NOTHING
+INSERT INTO alert_evaluation (rule_id, tenant_id, rule_tenant_key, revision, observed_at)
+SELECT $1, $2, rule_tenant_key, 0, '-infinity' FROM alert_rule WHERE id = $1 ON CONFLICT DO NOTHING
 `
 
 type EnsureAlertEvaluationParams struct {
@@ -398,7 +351,7 @@ UPDATE alert_event
 SET status = $2, handler_id = $3, handled_at = now()
 WHERE id = $1 AND status = 1
   AND (($4::bigint IS NULL) OR tenant_id = $4::bigint)
-RETURNING id, rule_id, tenant_id, level, message, status, handler_id, triggered_at, handled_at, notify_trace_id, notify_attempts, notify_lease_token, notify_next_at, notify_published_at, notify_last_error
+RETURNING id, rule_id, rule_tenant_key, tenant_id, level, message, status, handler_id, triggered_at, handled_at, notify_attempts, notify_lease_token, notify_next_at, notify_published_at, notify_last_error
 `
 
 type HandleAlertEventParams struct {
@@ -419,6 +372,7 @@ func (q *Queries) HandleAlertEvent(ctx context.Context, arg HandleAlertEventPara
 	err := row.Scan(
 		&i.ID,
 		&i.RuleID,
+		&i.RuleTenantKey,
 		&i.TenantID,
 		&i.Level,
 		&i.Message,
@@ -426,7 +380,6 @@ func (q *Queries) HandleAlertEvent(ctx context.Context, arg HandleAlertEventPara
 		&i.HandlerID,
 		&i.TriggeredAt,
 		&i.HandledAt,
-		&i.NotifyTraceID,
 		&i.NotifyAttempts,
 		&i.NotifyLeaseToken,
 		&i.NotifyNextAt,
@@ -437,7 +390,8 @@ func (q *Queries) HandleAlertEvent(ctx context.Context, arg HandleAlertEventPara
 }
 
 const listAlertEvents = `-- name: ListAlertEvents :many
-SELECT alert_event.id, alert_event.rule_id, alert_event.tenant_id, alert_event.level, alert_event.message, alert_event.status, alert_event.handler_id, alert_event.triggered_at, alert_event.handled_at, alert_event.notify_trace_id, alert_event.notify_attempts, alert_event.notify_lease_token, alert_event.notify_next_at, alert_event.notify_published_at, alert_event.notify_last_error, (SELECT name FROM alert_rule WHERE id=alert_event.rule_id)::text AS rule_name
+SELECT alert_event.id, alert_event.rule_id, alert_event.rule_tenant_key, alert_event.tenant_id, alert_event.level, alert_event.message, alert_event.status, alert_event.handler_id, alert_event.triggered_at, alert_event.handled_at, alert_event.notify_attempts, alert_event.notify_lease_token, alert_event.notify_next_at, alert_event.notify_published_at, alert_event.notify_last_error, (SELECT name FROM alert_rule WHERE id=alert_event.rule_id
+    AND rule_tenant_key = alert_event.rule_tenant_key)::text AS rule_name
 FROM alert_event
 WHERE ($1::smallint = 0 OR status = $1::smallint)
   AND ($2::smallint = 0 OR level = $2::smallint)
@@ -477,6 +431,7 @@ func (q *Queries) ListAlertEvents(ctx context.Context, arg ListAlertEventsParams
 		if err := rows.Scan(
 			&i.AlertEvent.ID,
 			&i.AlertEvent.RuleID,
+			&i.AlertEvent.RuleTenantKey,
 			&i.AlertEvent.TenantID,
 			&i.AlertEvent.Level,
 			&i.AlertEvent.Message,
@@ -484,7 +439,6 @@ func (q *Queries) ListAlertEvents(ctx context.Context, arg ListAlertEventsParams
 			&i.AlertEvent.HandlerID,
 			&i.AlertEvent.TriggeredAt,
 			&i.AlertEvent.HandledAt,
-			&i.AlertEvent.NotifyTraceID,
 			&i.AlertEvent.NotifyAttempts,
 			&i.AlertEvent.NotifyLeaseToken,
 			&i.AlertEvent.NotifyNextAt,
@@ -503,20 +457,14 @@ func (q *Queries) ListAlertEvents(ctx context.Context, arg ListAlertEventsParams
 }
 
 const listAlertRules = `-- name: ListAlertRules :many
-SELECT id, scope, tenant_id, name, metric, condition, level, enabled, revision, created_at, updated_at
+SELECT id, tenant_id, rule_tenant_key, name, metric, operator, threshold, duration_seconds, level, enabled, revision
 FROM alert_rule
-WHERE ($1::smallint = 0 OR scope = $1::smallint)
-  AND (($2::bigint IS NULL AND tenant_id IS NULL) OR tenant_id = $2::bigint)
-ORDER BY updated_at DESC
+WHERE tenant_id IS NOT DISTINCT FROM $1::bigint
+ORDER BY name ASC, id ASC
 `
 
-type ListAlertRulesParams struct {
-	Scope    int16       `json:"scope"`
-	TenantID pgtype.Int8 `json:"tenant_id"`
-}
-
-func (q *Queries) ListAlertRules(ctx context.Context, arg ListAlertRulesParams) ([]AlertRule, error) {
-	rows, err := q.db.Query(ctx, listAlertRules, arg.Scope, arg.TenantID)
+func (q *Queries) ListAlertRules(ctx context.Context, tenantID pgtype.Int8) ([]AlertRule, error) {
+	rows, err := q.db.Query(ctx, listAlertRules, tenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -526,16 +474,16 @@ func (q *Queries) ListAlertRules(ctx context.Context, arg ListAlertRulesParams) 
 		var i AlertRule
 		if err := rows.Scan(
 			&i.ID,
-			&i.Scope,
 			&i.TenantID,
+			&i.RuleTenantKey,
 			&i.Name,
 			&i.Metric,
-			&i.Condition,
+			&i.Operator,
+			&i.Threshold,
+			&i.DurationSeconds,
 			&i.Level,
 			&i.Enabled,
 			&i.Revision,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -548,7 +496,7 @@ func (q *Queries) ListAlertRules(ctx context.Context, arg ListAlertRulesParams) 
 }
 
 const listBackupRecords = `-- name: ListBackupRecords :many
-SELECT id, type, storage_ref, size_bytes, status, started_at, finished_at
+SELECT id, storage_ref, size_bytes, status, started_at, finished_at
 FROM backup_record
 WHERE ($1::smallint = 0 OR status = $1::smallint)
 ORDER BY started_at DESC
@@ -573,7 +521,6 @@ func (q *Queries) ListBackupRecords(ctx context.Context, arg ListBackupRecordsPa
 		var i BackupRecord
 		if err := rows.Scan(
 			&i.ID,
-			&i.Type,
 			&i.StorageRef,
 			&i.SizeBytes,
 			&i.Status,
@@ -590,49 +537,8 @@ func (q *Queries) ListBackupRecords(ctx context.Context, arg ListBackupRecordsPa
 	return items, nil
 }
 
-const listDueAuditExportRequests = `-- name: ListDueAuditExportRequests :many
-SELECT transfer_task_id, tenant_id, account_id, query_snapshot, next_check_at, created_at, updated_at
-FROM audit_export_request
-WHERE next_check_at <= $1
-ORDER BY next_check_at ASC, created_at ASC
-LIMIT $2
-`
-
-type ListDueAuditExportRequestsParams struct {
-	NextCheckAt pgtype.Timestamptz `json:"next_check_at"`
-	Limit       int32              `json:"limit"`
-}
-
-func (q *Queries) ListDueAuditExportRequests(ctx context.Context, arg ListDueAuditExportRequestsParams) ([]AuditExportRequest, error) {
-	rows, err := q.db.Query(ctx, listDueAuditExportRequests, arg.NextCheckAt, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []AuditExportRequest{}
-	for rows.Next() {
-		var i AuditExportRequest
-		if err := rows.Scan(
-			&i.TransferTaskID,
-			&i.TenantID,
-			&i.AccountID,
-			&i.QuerySnapshot,
-			&i.NextCheckAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listEvaluationRules = `-- name: ListEvaluationRules :many
-SELECT id, scope, tenant_id, name, metric, condition, level, enabled, revision, created_at, updated_at FROM alert_rule WHERE enabled ORDER BY id
+SELECT id, tenant_id, rule_tenant_key, name, metric, operator, threshold, duration_seconds, level, enabled, revision FROM alert_rule WHERE enabled ORDER BY id
 `
 
 func (q *Queries) ListEvaluationRules(ctx context.Context) ([]AlertRule, error) {
@@ -646,16 +552,16 @@ func (q *Queries) ListEvaluationRules(ctx context.Context) ([]AlertRule, error) 
 		var i AlertRule
 		if err := rows.Scan(
 			&i.ID,
-			&i.Scope,
 			&i.TenantID,
+			&i.RuleTenantKey,
 			&i.Name,
 			&i.Metric,
-			&i.Condition,
+			&i.Operator,
+			&i.Threshold,
+			&i.DurationSeconds,
 			&i.Level,
 			&i.Enabled,
 			&i.Revision,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -668,28 +574,23 @@ func (q *Queries) ListEvaluationRules(ctx context.Context) ([]AlertRule, error) 
 }
 
 const listPlatformStatistics = `-- name: ListPlatformStatistics :many
-SELECT id, scope, tenant_id, stat_date, metrics, created_at
+SELECT tenant_id, stat_date, tenant_count, account_count, active_account_count,
+    course_count, active_course_count, experiment_count, active_instance_count,
+    contest_count, active_contest_count, active_sandbox_count, learning_duration_sec
 FROM platform_statistics
-WHERE scope = $1::smallint
-  AND (($2::bigint IS NULL AND tenant_id IS NULL) OR tenant_id = $2::bigint)
-  AND stat_date BETWEEN $3::date AND $4::date
+WHERE (($1::bigint IS NULL AND tenant_id IS NULL) OR tenant_id = $1::bigint)
+  AND stat_date BETWEEN $2::date AND $3::date
 ORDER BY stat_date
 `
 
 type ListPlatformStatisticsParams struct {
-	Scope    int16       `json:"scope"`
 	TenantID pgtype.Int8 `json:"tenant_id"`
 	FromDate pgtype.Date `json:"from_date"`
 	ToDate   pgtype.Date `json:"to_date"`
 }
 
 func (q *Queries) ListPlatformStatistics(ctx context.Context, arg ListPlatformStatisticsParams) ([]PlatformStatistic, error) {
-	rows, err := q.db.Query(ctx, listPlatformStatistics,
-		arg.Scope,
-		arg.TenantID,
-		arg.FromDate,
-		arg.ToDate,
-	)
+	rows, err := q.db.Query(ctx, listPlatformStatistics, arg.TenantID, arg.FromDate, arg.ToDate)
 	if err != nil {
 		return nil, err
 	}
@@ -698,12 +599,19 @@ func (q *Queries) ListPlatformStatistics(ctx context.Context, arg ListPlatformSt
 	for rows.Next() {
 		var i PlatformStatistic
 		if err := rows.Scan(
-			&i.ID,
-			&i.Scope,
 			&i.TenantID,
 			&i.StatDate,
-			&i.Metrics,
-			&i.CreatedAt,
+			&i.TenantCount,
+			&i.AccountCount,
+			&i.ActiveAccountCount,
+			&i.CourseCount,
+			&i.ActiveCourseCount,
+			&i.ExperimentCount,
+			&i.ActiveInstanceCount,
+			&i.ContestCount,
+			&i.ActiveContestCount,
+			&i.ActiveSandboxCount,
+			&i.LearningDurationSec,
 		); err != nil {
 			return nil, err
 		}
@@ -716,7 +624,7 @@ func (q *Queries) ListPlatformStatistics(ctx context.Context, arg ListPlatformSt
 }
 
 const lockAlertEvaluation = `-- name: LockAlertEvaluation :one
-SELECT rule_id, tenant_id, revision, observed_at, breach_since, fired FROM alert_evaluation WHERE rule_id = $1 AND tenant_id = $2 FOR UPDATE
+SELECT rule_id, tenant_id, rule_tenant_key, revision, observed_at, breach_since, fired FROM alert_evaluation WHERE rule_id = $1 AND tenant_id = $2 FOR UPDATE
 `
 
 type LockAlertEvaluationParams struct {
@@ -730,6 +638,7 @@ func (q *Queries) LockAlertEvaluation(ctx context.Context, arg LockAlertEvaluati
 	err := row.Scan(
 		&i.RuleID,
 		&i.TenantID,
+		&i.RuleTenantKey,
 		&i.Revision,
 		&i.ObservedAt,
 		&i.BreachSince,
@@ -739,7 +648,7 @@ func (q *Queries) LockAlertEvaluation(ctx context.Context, arg LockAlertEvaluati
 }
 
 const lockEvaluationRule = `-- name: LockEvaluationRule :one
-SELECT id, scope, tenant_id, name, metric, condition, level, enabled, revision, created_at, updated_at FROM alert_rule WHERE id = $1 FOR SHARE
+SELECT id, tenant_id, rule_tenant_key, name, metric, operator, threshold, duration_seconds, level, enabled, revision FROM alert_rule WHERE id = $1 FOR SHARE
 `
 
 func (q *Queries) LockEvaluationRule(ctx context.Context, id int64) (AlertRule, error) {
@@ -747,16 +656,16 @@ func (q *Queries) LockEvaluationRule(ctx context.Context, id int64) (AlertRule, 
 	var i AlertRule
 	err := row.Scan(
 		&i.ID,
-		&i.Scope,
 		&i.TenantID,
+		&i.RuleTenantKey,
 		&i.Name,
 		&i.Metric,
-		&i.Condition,
+		&i.Operator,
+		&i.Threshold,
+		&i.DurationSeconds,
 		&i.Level,
 		&i.Enabled,
 		&i.Revision,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -787,66 +696,24 @@ func (q *Queries) SaveAlertEvaluation(ctx context.Context, arg SaveAlertEvaluati
 	return err
 }
 
-const setAlertNotificationTrace = `-- name: SetAlertNotificationTrace :exec
-UPDATE alert_event SET notify_trace_id=$2 WHERE id=$1
-`
-
-type SetAlertNotificationTraceParams struct {
-	ID            int64  `json:"id"`
-	NotifyTraceID string `json:"notify_trace_id"`
-}
-
-func (q *Queries) SetAlertNotificationTrace(ctx context.Context, arg SetAlertNotificationTraceParams) error {
-	_, err := q.db.Exec(ctx, setAlertNotificationTrace, arg.ID, arg.NotifyTraceID)
-	return err
-}
-
-const setAuditExportRequestNextCheck = `-- name: SetAuditExportRequestNextCheck :one
-UPDATE audit_export_request
-SET next_check_at = $3, updated_at = now()
-WHERE transfer_task_id = $1 AND tenant_id = $2
-RETURNING transfer_task_id, tenant_id, account_id, query_snapshot, next_check_at, created_at, updated_at
-`
-
-type SetAuditExportRequestNextCheckParams struct {
-	TransferTaskID int64              `json:"transfer_task_id"`
-	TenantID       int64              `json:"tenant_id"`
-	NextCheckAt    pgtype.Timestamptz `json:"next_check_at"`
-}
-
-func (q *Queries) SetAuditExportRequestNextCheck(ctx context.Context, arg SetAuditExportRequestNextCheckParams) (AuditExportRequest, error) {
-	row := q.db.QueryRow(ctx, setAuditExportRequestNextCheck, arg.TransferTaskID, arg.TenantID, arg.NextCheckAt)
-	var i AuditExportRequest
-	err := row.Scan(
-		&i.TransferTaskID,
-		&i.TenantID,
-		&i.AccountID,
-		&i.QuerySnapshot,
-		&i.NextCheckAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
 const updateAlertRule = `-- name: UpdateAlertRule :one
 UPDATE alert_rule
-SET name = $2, metric = $3, condition = $4, level = $5, enabled = $6, revision = revision + 1, updated_at = now()
+SET name = $2, metric = $3, operator = $4, threshold = $5, duration_seconds = $6, level = $7, enabled = $8, revision = revision + 1
 WHERE id = $1
-  AND scope = $7::smallint
-  AND ((tenant_id IS NULL AND $8::bigint IS NULL) OR tenant_id = $8::bigint)
-RETURNING id, scope, tenant_id, name, metric, condition, level, enabled, revision, created_at, updated_at
+  AND tenant_id IS NOT DISTINCT FROM $9::bigint
+RETURNING id, tenant_id, rule_tenant_key, name, metric, operator, threshold, duration_seconds, level, enabled, revision
 `
 
 type UpdateAlertRuleParams struct {
-	ID        int64       `json:"id"`
-	Name      string      `json:"name"`
-	Metric    string      `json:"metric"`
-	Condition []byte      `json:"condition"`
-	Level     int16       `json:"level"`
-	Enabled   bool        `json:"enabled"`
-	Scope     int16       `json:"scope"`
-	TenantID  pgtype.Int8 `json:"tenant_id"`
+	ID              int64       `json:"id"`
+	Name            string      `json:"name"`
+	Metric          string      `json:"metric"`
+	Operator        string      `json:"operator"`
+	Threshold       float64     `json:"threshold"`
+	DurationSeconds int32       `json:"duration_seconds"`
+	Level           int16       `json:"level"`
+	Enabled         bool        `json:"enabled"`
+	TenantID        pgtype.Int8 `json:"tenant_id"`
 }
 
 func (q *Queries) UpdateAlertRule(ctx context.Context, arg UpdateAlertRuleParams) (AlertRule, error) {
@@ -854,89 +721,109 @@ func (q *Queries) UpdateAlertRule(ctx context.Context, arg UpdateAlertRuleParams
 		arg.ID,
 		arg.Name,
 		arg.Metric,
-		arg.Condition,
+		arg.Operator,
+		arg.Threshold,
+		arg.DurationSeconds,
 		arg.Level,
 		arg.Enabled,
-		arg.Scope,
 		arg.TenantID,
 	)
 	var i AlertRule
 	err := row.Scan(
 		&i.ID,
-		&i.Scope,
 		&i.TenantID,
+		&i.RuleTenantKey,
 		&i.Name,
 		&i.Metric,
-		&i.Condition,
+		&i.Operator,
+		&i.Threshold,
+		&i.DurationSeconds,
 		&i.Level,
 		&i.Enabled,
 		&i.Revision,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
-const upsertGlobalPlatformStatistics = `-- name: UpsertGlobalPlatformStatistics :one
-INSERT INTO platform_statistics (id, scope, tenant_id, stat_date, metrics, created_at)
-VALUES ($1, 1, NULL, $2, $3, now())
-ON CONFLICT (scope, stat_date) WHERE tenant_id IS NULL
-DO UPDATE SET metrics = EXCLUDED.metrics, created_at = now()
-RETURNING id, scope, tenant_id, stat_date, metrics, created_at
+const upsertPlatformStatistics = `-- name: UpsertPlatformStatistics :one
+INSERT INTO platform_statistics (
+    tenant_id, stat_date, tenant_count, account_count, active_account_count,
+    course_count, active_course_count, experiment_count, active_instance_count,
+    contest_count, active_contest_count, active_sandbox_count, learning_duration_sec
+)
+VALUES (
+    $1::bigint, $2::date, $3::bigint,
+    $4::bigint, $5::bigint,
+    $6::bigint, $7::bigint,
+    $8::bigint, $9::bigint,
+    $10::bigint, $11::bigint,
+    $12::bigint, $13::bigint
+)
+ON CONFLICT (tenant_id, stat_date)
+DO UPDATE SET
+    tenant_count = EXCLUDED.tenant_count,
+    account_count = EXCLUDED.account_count,
+    active_account_count = EXCLUDED.active_account_count,
+    course_count = EXCLUDED.course_count,
+    active_course_count = EXCLUDED.active_course_count,
+    experiment_count = EXCLUDED.experiment_count,
+    active_instance_count = EXCLUDED.active_instance_count,
+    contest_count = EXCLUDED.contest_count,
+    active_contest_count = EXCLUDED.active_contest_count,
+    active_sandbox_count = EXCLUDED.active_sandbox_count,
+    learning_duration_sec = EXCLUDED.learning_duration_sec
+RETURNING tenant_id, stat_date, tenant_count, account_count, active_account_count,
+    course_count, active_course_count, experiment_count, active_instance_count,
+    contest_count, active_contest_count, active_sandbox_count, learning_duration_sec
 `
 
-type UpsertGlobalPlatformStatisticsParams struct {
-	ID       int64       `json:"id"`
-	StatDate pgtype.Date `json:"stat_date"`
-	Metrics  []byte      `json:"metrics"`
+type UpsertPlatformStatisticsParams struct {
+	TenantID            pgtype.Int8 `json:"tenant_id"`
+	StatDate            pgtype.Date `json:"stat_date"`
+	TenantCount         pgtype.Int8 `json:"tenant_count"`
+	AccountCount        int64       `json:"account_count"`
+	ActiveAccountCount  int64       `json:"active_account_count"`
+	CourseCount         int64       `json:"course_count"`
+	ActiveCourseCount   int64       `json:"active_course_count"`
+	ExperimentCount     int64       `json:"experiment_count"`
+	ActiveInstanceCount int64       `json:"active_instance_count"`
+	ContestCount        int64       `json:"contest_count"`
+	ActiveContestCount  int64       `json:"active_contest_count"`
+	ActiveSandboxCount  int64       `json:"active_sandbox_count"`
+	LearningDurationSec int64       `json:"learning_duration_sec"`
 }
 
-func (q *Queries) UpsertGlobalPlatformStatistics(ctx context.Context, arg UpsertGlobalPlatformStatisticsParams) (PlatformStatistic, error) {
-	row := q.db.QueryRow(ctx, upsertGlobalPlatformStatistics, arg.ID, arg.StatDate, arg.Metrics)
-	var i PlatformStatistic
-	err := row.Scan(
-		&i.ID,
-		&i.Scope,
-		&i.TenantID,
-		&i.StatDate,
-		&i.Metrics,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const upsertTenantPlatformStatistics = `-- name: UpsertTenantPlatformStatistics :one
-INSERT INTO platform_statistics (id, scope, tenant_id, stat_date, metrics, created_at)
-VALUES ($1, $2, $3, $4, $5, now())
-ON CONFLICT (scope, tenant_id, stat_date) WHERE tenant_id IS NOT NULL
-DO UPDATE SET metrics = EXCLUDED.metrics, created_at = now()
-RETURNING id, scope, tenant_id, stat_date, metrics, created_at
-`
-
-type UpsertTenantPlatformStatisticsParams struct {
-	ID       int64       `json:"id"`
-	Scope    int16       `json:"scope"`
-	TenantID pgtype.Int8 `json:"tenant_id"`
-	StatDate pgtype.Date `json:"stat_date"`
-	Metrics  []byte      `json:"metrics"`
-}
-
-func (q *Queries) UpsertTenantPlatformStatistics(ctx context.Context, arg UpsertTenantPlatformStatisticsParams) (PlatformStatistic, error) {
-	row := q.db.QueryRow(ctx, upsertTenantPlatformStatistics,
-		arg.ID,
-		arg.Scope,
+func (q *Queries) UpsertPlatformStatistics(ctx context.Context, arg UpsertPlatformStatisticsParams) (PlatformStatistic, error) {
+	row := q.db.QueryRow(ctx, upsertPlatformStatistics,
 		arg.TenantID,
 		arg.StatDate,
-		arg.Metrics,
+		arg.TenantCount,
+		arg.AccountCount,
+		arg.ActiveAccountCount,
+		arg.CourseCount,
+		arg.ActiveCourseCount,
+		arg.ExperimentCount,
+		arg.ActiveInstanceCount,
+		arg.ContestCount,
+		arg.ActiveContestCount,
+		arg.ActiveSandboxCount,
+		arg.LearningDurationSec,
 	)
 	var i PlatformStatistic
 	err := row.Scan(
-		&i.ID,
-		&i.Scope,
 		&i.TenantID,
 		&i.StatDate,
-		&i.Metrics,
-		&i.CreatedAt,
+		&i.TenantCount,
+		&i.AccountCount,
+		&i.ActiveAccountCount,
+		&i.CourseCount,
+		&i.ActiveCourseCount,
+		&i.ExperimentCount,
+		&i.ActiveInstanceCount,
+		&i.ContestCount,
+		&i.ActiveContestCount,
+		&i.ActiveSandboxCount,
+		&i.LearningDurationSec,
 	)
 	return i, err
 }

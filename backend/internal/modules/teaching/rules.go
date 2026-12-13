@@ -2,13 +2,15 @@
 package teaching
 
 import (
+	"chaimir/pkg/jsonvalue"
+	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/intx"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/question"
@@ -19,21 +21,55 @@ func validateCourseRequest(req CourseRequest) (CourseRequest, time.Time, time.Ti
 	req.Name = strings.TrimSpace(req.Name)
 	req.Description = strings.TrimSpace(req.Description)
 	req.CoverRef = strings.TrimSpace(req.CoverRef)
-	req.Semester = strings.TrimSpace(req.Semester)
 	req.StartAt = strings.TrimSpace(req.StartAt)
 	req.EndAt = strings.TrimSpace(req.EndAt)
 	startAt, startErr := timex.ParseRFC3339(req.StartAt)
 	endAt, endErr := timex.ParseRFC3339(req.EndAt)
-	if req.Name == "" || req.Semester == "" || !validCourseType(req.Type) || !validDifficulty(req.Difficulty) || req.Credits < 0 || req.Credits > 99 {
+	if req.Name == "" || req.SemesterID <= 0 || !validCourseType(req.Type) || !validDifficulty(req.Difficulty) || req.Credits == nil || math.IsNaN(*req.Credits) || math.IsInf(*req.Credits, 0) || *req.Credits < 0 || *req.Credits > 99 {
 		return CourseRequest{}, time.Time{}, time.Time{}, apperr.ErrTeachingCourseInvalid
 	}
 	if startErr != nil || endErr != nil || !endAt.After(startAt) {
 		return CourseRequest{}, time.Time{}, time.Time{}, apperr.ErrTeachingCourseInvalid
 	}
 	if req.Schedule == nil {
-		req.Schedule = map[string]any{}
+		req.Schedule = []CourseScheduleSlot{}
+	}
+	for i := range req.Schedule {
+		slot := &req.Schedule[i]
+		slot.Period = strings.TrimSpace(slot.Period)
+		slot.Room = strings.TrimSpace(slot.Room)
+		if slot.Weekday < 1 || slot.Weekday > 7 || slot.Period == "" || utf8.RuneCountInString(slot.Period) > 64 || utf8.RuneCountInString(slot.Room) > 128 {
+			return CourseRequest{}, time.Time{}, time.Time{}, apperr.ErrTeachingCourseInvalid
+		}
 	}
 	return req, startAt, endAt, nil
+}
+
+func (slot *CourseScheduleSlot) UnmarshalJSON(data []byte) error {
+	var fields *struct {
+		Weekday *int16          `json:"weekday"`
+		Period  *string         `json:"period"`
+		Room    json.RawMessage `json:"room"`
+	}
+	if err := jsonvalue.DecodeKnownFields(data, &fields); err != nil {
+		return apperr.ErrTeachingCourseInvalid.WithCause(err)
+	}
+	if fields == nil || fields.Weekday == nil || fields.Period == nil {
+		return apperr.ErrTeachingCourseInvalid
+	}
+	value := CourseScheduleSlot{Weekday: *fields.Weekday, Period: *fields.Period}
+	if len(fields.Room) > 0 {
+		var room *string
+		if err := jsonvalue.DecodeKnownFields(fields.Room, &room); err != nil {
+			return apperr.ErrTeachingCourseInvalid.WithCause(err)
+		}
+		if room == nil {
+			return apperr.ErrTeachingCourseInvalid
+		}
+		value.Room = *room
+	}
+	*slot = value
+	return nil
 }
 
 // validateChapterRequest 校验章节输入。
@@ -101,10 +137,10 @@ func validateAssignmentRequest(req AssignmentRequest) (AssignmentRequest, time.T
 	if err != nil || req.Title == "" || req.MaxAttempts <= 0 || !validLatePolicy(req.LatePolicy) || len(req.Items) == 0 {
 		return AssignmentRequest{}, time.Time{}, apperr.ErrTeachingAssignmentInvalid
 	}
-	if req.LatePenalty == nil {
-		req.LatePenalty = map[string]any{}
+	if req.LatePolicy == LatePolicyPenalize && !validLatePenaltyRule(req.LatePenalty) {
+		return AssignmentRequest{}, time.Time{}, apperr.ErrTeachingAssignmentInvalid
 	}
-	if req.LatePolicy == LatePolicyPenalize && !hasLatePenaltyRule(req.LatePenalty) {
+	if req.LatePolicy != LatePolicyPenalize && (req.LatePenalty.Points != nil || req.LatePenalty.Percent != nil) {
 		return AssignmentRequest{}, time.Time{}, apperr.ErrTeachingAssignmentInvalid
 	}
 	var totalScore int64
@@ -158,11 +194,6 @@ func validateGradeRequest(req GradeSubmissionRequest) (GradeSubmissionRequest, e
 	return req, nil
 }
 
-// manualMaximumScore 从服务端提交元信息读取本次作业的人工题总分。
-func manualMaximumScore(content map[string]any) int32 {
-	return jsonx.Int32FromAny(content["manual_max_score"], 0)
-}
-
 // validateProgressRequest 校验学习进度输入。
 func validateProgressRequest(req ProgressRequest) (ProgressRequest, error) {
 	if req.Status < ProgressNotStarted || req.Status > ProgressDone || req.VideoPos < 0 || req.DurationSec < 0 {
@@ -204,11 +235,11 @@ func validateGradeWeightRequest(req GradeWeightRequest) (GradeWeightRequest, err
 	if len(req.Items) == 0 {
 		return GradeWeightRequest{}, apperr.ErrTeachingGradeWeightInvalid
 	}
-	total := 0.0
+	total := int64(0)
 	seen := map[string]struct{}{}
 	for i := range req.Items {
 		req.Items[i].SourceRef = strings.TrimSpace(req.Items[i].SourceRef)
-		if !validGradeSource(req.Items[i].SourceType) || req.Items[i].SourceRef == "" || math.IsNaN(req.Items[i].Weight) || math.IsInf(req.Items[i].Weight, 0) || req.Items[i].Weight <= 0 {
+		if !validGradeSource(req.Items[i].SourceType) || req.Items[i].SourceRef == "" || math.IsNaN(req.Items[i].Weight) || math.IsInf(req.Items[i].Weight, 0) || req.Items[i].Weight <= 0 || req.Items[i].Weight > 100 {
 			return GradeWeightRequest{}, apperr.ErrTeachingGradeWeightInvalid
 		}
 		// 三类来源都绑定真实对象，不猜测旧自由名称。
@@ -220,9 +251,13 @@ func validateGradeWeightRequest(req GradeWeightRequest) (GradeWeightRequest, err
 			return GradeWeightRequest{}, apperr.ErrTeachingGradeWeightInvalid
 		}
 		seen[key] = struct{}{}
-		total += req.Items[i].Weight
+		cents := math.Round(req.Items[i].Weight * 100)
+		if math.Abs(req.Items[i].Weight*100-cents) > 0.000001 {
+			return GradeWeightRequest{}, apperr.ErrTeachingGradeWeightInvalid
+		}
+		total += int64(cents)
 	}
-	if math.Abs(total-100) > 0.0001 {
+	if total != 10000 {
 		return GradeWeightRequest{}, apperr.ErrTeachingGradeWeightInvalid
 	}
 	return req, nil
@@ -319,79 +354,15 @@ func applyLatePolicy(assignment Assignment, now time.Time) (bool, error) {
 	return false, nil
 }
 
-// 缺失必需的分数时返回 nil，区别于已结算的零分。
-func finalAssignmentScore(assignment Assignment, submission Submission) (*int32, error) {
-	if (submission.AutoScore == nil && jsonx.Int32FromAny(submission.ContentRef["auto_max_score"], 0) > 0) ||
-		(submission.ManualScore == nil && manualMaximumScore(submission.ContentRef) > 0) {
-		return nil, nil
+func validLatePenaltyRule(rule AssignmentLatePenalty) bool {
+	if (rule.Points == nil) == (rule.Percent == nil) {
+		return false
 	}
-	var total int32
-	if submission.AutoScore != nil {
-		total += *submission.AutoScore
+	value, maximum := rule.Percent, float64(100)
+	if rule.Points != nil {
+		value, maximum = rule.Points, math.MaxInt32
 	}
-	if submission.ManualScore != nil {
-		total += *submission.ManualScore
-	}
-	final, err := applyLatePenalty(assignment, total, submission.IsLate)
-	if err != nil {
-		return nil, err
-	}
-	return &final, nil
-}
-
-// 保留原始分数用于追溯；迟交扣分只影响最终分。
-func applyLatePenalty(assignment Assignment, rawScore int32, isLate bool) (int32, error) {
-	if rawScore < 0 {
-		return 0, apperr.ErrTeachingSubmissionInvalid
-	}
-	if !isLate || assignment.LatePolicy == LatePolicyNoPenalty {
-		return rawScore, nil
-	}
-	if assignment.LatePolicy == LatePolicyReject {
-		return 0, apperr.ErrTeachingLateSubmissionRejected
-	}
-	penalty, err := latePenaltyAmount(assignment.LatePenalty, rawScore)
-	if err != nil {
-		return 0, err
-	}
-	final := rawScore - penalty
-	if final < 0 {
-		return 0, nil
-	}
-	return final, nil
-}
-
-// hasLatePenaltyRule 判断迟交扣分策略是否包含可执行规则。
-func hasLatePenaltyRule(rule map[string]any) bool {
-	_, pointsOK := numericRuleValue(rule, "points")
-	_, percentOK := numericRuleValue(rule, "percent")
-	return pointsOK || percentOK
-}
-
-// latePenaltyAmount 从 JSON 策略解析扣分分值或百分比。
-func latePenaltyAmount(rule map[string]any, rawScore int32) (int32, error) {
-	if points, ok := numericRuleValue(rule, "points"); ok {
-		if math.IsNaN(points) || math.IsInf(points, 0) || points < 0 || points > math.MaxInt32 {
-			return 0, apperr.ErrTeachingAssignmentInvalid
-		}
-		penalty, fits := intx.Int64ToInt32(int64(math.Ceil(points)))
-		if !fits {
-			return 0, apperr.ErrTeachingAssignmentInvalid
-		}
-		return penalty, nil
-	}
-	if percent, ok := numericRuleValue(rule, "percent"); ok {
-		if percent < 0 || percent > 100 {
-			return 0, apperr.ErrTeachingAssignmentInvalid
-		}
-		return int32(math.Ceil(float64(rawScore) * percent / 100)), nil
-	}
-	return 0, apperr.ErrTeachingAssignmentInvalid
-}
-
-// numericRuleValue 读取迟交策略中的数值字段。
-func numericRuleValue(rule map[string]any, key string) (float64, bool) {
-	return jsonx.Float64FromAnyOK(rule[key])
+	return !math.IsNaN(*value) && !math.IsInf(*value, 0) && *value >= 0 && *value <= maximum
 }
 
 // validCourseType 校验课程类型。
@@ -417,4 +388,58 @@ func validLatePolicy(value int16) bool {
 // validGradeSource 校验成绩来源类型。
 func validGradeSource(value int16) bool {
 	return value >= GradeSourceAssignment && value <= GradeSourceExam
+}
+
+func parseSubmissionItemSource(source string) (int64, int32, bool) {
+	parts := strings.Split(source, ":")
+	if len(parts) != 4 || parts[0] != "teaching" || parts[2] != "submission-item" || len(parts[1]) != 4 {
+		return 0, 0, false
+	}
+	year, err := strconv.Atoi(parts[1])
+	if err != nil || year < 1 || strconv.Itoa(year) != parts[1] {
+		return 0, 0, false
+	}
+	pair := strings.Split(parts[3], "-")
+	if len(pair) != 2 {
+		return 0, 0, false
+	}
+	sub, ok := ids.Parse(pair[0])
+	if !ok {
+		return 0, 0, false
+	}
+	seqValue, err := strconv.ParseInt(pair[1], 10, 32)
+	if err != nil || seqValue <= 0 || ids.Format(seqValue) != pair[1] {
+		return 0, 0, false
+	}
+	return sub, int32(seqValue), true
+}
+
+func (penalty *AssignmentLatePenalty) UnmarshalJSON(data []byte) error {
+	var fields *struct {
+		Points  json.RawMessage `json:"points"`
+		Percent json.RawMessage `json:"percent"`
+	}
+	if err := jsonvalue.DecodeKnownFields(data, &fields); err != nil {
+		return apperr.ErrTeachingAssignmentInvalid.WithCause(err)
+	}
+	if fields == nil {
+		return apperr.ErrTeachingAssignmentInvalid
+	}
+	var value AssignmentLatePenalty
+	for _, field := range []struct {
+		data   json.RawMessage
+		target **float64
+	}{{fields.Points, &value.Points}, {fields.Percent, &value.Percent}} {
+		if len(field.data) == 0 {
+			continue
+		}
+		if err := jsonvalue.DecodeKnownFields(field.data, field.target); err != nil {
+			return apperr.ErrTeachingAssignmentInvalid.WithCause(err)
+		}
+		if *field.target == nil {
+			return apperr.ErrTeachingAssignmentInvalid
+		}
+	}
+	*penalty = value
+	return nil
 }

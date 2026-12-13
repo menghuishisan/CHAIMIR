@@ -16,6 +16,12 @@ import type {
   TeachingDifficulty,
 } from '../constants/teaching'
 
+export interface CourseScheduleSlot {
+  weekday: number
+  period: string
+  room?: string
+}
+
 export interface Course {
   id: SnowflakeID
   tenant_id: SnowflakeID
@@ -26,9 +32,10 @@ export interface Course {
   difficulty: TeachingDifficulty
   /** 封面的对象引用,由 POST /teaching/courses/cover 上传取得;显示前需换取投放授权 */
   cover_ref?: string
+  semester_id: SnowflakeID
   semester: string
   credits: number
-  schedule: Record<string, unknown>
+  schedule: CourseScheduleSlot[]
   start_at: string
   end_at: string
   invite_code?: string
@@ -66,11 +73,16 @@ export interface CourseRequest {
   difficulty: TeachingDifficulty
   /** 封面的对象引用,由 POST /teaching/courses/cover 上传取得;显示前需换取投放授权 */
   cover_ref?: string
-  semester: string
+  semester_id: SnowflakeID
   credits: number
-  schedule: Record<string, unknown>
+  schedule: CourseScheduleSlot[]
   start_at: string
   end_at: string
+}
+
+export interface CloneCourseRequest {
+  name: string
+  semester_id: SnowflakeID
 }
 
 export interface Chapter {
@@ -78,8 +90,6 @@ export interface Chapter {
   course_id: SnowflakeID
   title: string
   sort: number
-  created_at: string
-  updated_at: string
 }
 
 export interface ChapterRequest {
@@ -94,8 +104,6 @@ export interface Lesson {
   content_type: LessonContentType
   content_ref: LessonContentRef
   sort: number
-  created_at: string
-  updated_at: string
 }
 
 /** 视频返回可续播授权，附件返回一次性下载授权；均由统一文件服务消费。 */
@@ -182,10 +190,9 @@ export interface Assignment {
   due_at: string
   max_attempts: number
   late_policy: LatePolicy
-  late_penalty: Record<string, unknown>
+  late_penalty: AssignmentLatePenalty
   status: AssignmentStatus
   created_at: string
-  updated_at: string
   /** 全班提交统计;只在授课教师读取作业清单时给出 */
   submission_stats?: AssignmentSubmissionStats
   /** 本人提交情况;只在课程成员读取作业清单时给出 */
@@ -204,13 +211,18 @@ interface MyAssignmentSubmission {
   latest_status: SubmissionStatus | 0
 }
 
+export type AssignmentLatePenalty =
+  | { points: number; percent?: never }
+  | { percent: number; points?: never }
+  | { points?: never; percent?: never }
+
 export interface AssignmentRequest {
   title: string
   chapter_id?: SnowflakeID
   due_at: string
   max_attempts: number
   late_policy: LatePolicy
-  late_penalty: Record<string, unknown>
+  late_penalty: AssignmentLatePenalty
   items: AssignmentItemInput[]
 }
 
@@ -222,7 +234,6 @@ export interface AssignmentItemInput {
 }
 
 export interface AssignmentItem {
-  id: SnowflakeID
   item_code: string
   item_version: string
   score: number
@@ -280,7 +291,6 @@ export interface SubmitRequest {
 }
 
 export interface CourseMember {
-  id: SnowflakeID
   course_id: SnowflakeID
   student_id: SnowflakeID
   student_name: string
@@ -333,7 +343,6 @@ export interface TeachingReviewRequest {
 }
 
 export interface TeachingReview {
-  id: SnowflakeID
   course_id: SnowflakeID
   student_id: SnowflakeID
   rating: number
@@ -373,7 +382,6 @@ export interface GradeWeightInput {
 }
 
 export interface GradeWeight {
-  id: SnowflakeID
   source_type: GradeSource
   source_ref: string
   weight: number

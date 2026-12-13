@@ -367,6 +367,8 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
   const [dueAt, setDueAt] = useState(toDateTimeInputValue(assignment?.due_at))
   const [maxAttempts, setMaxAttempts] = useState(String(assignment?.max_attempts ?? 1))
   const [latePolicy, setLatePolicy] = useState(String(assignment?.late_policy ?? LatePolicy.REJECT))
+  const [penaltyKind, setPenaltyKind] = useState(assignment?.late_penalty.percent !== undefined ? 'percent' : 'points')
+  const [penaltyValue, setPenaltyValue] = useState(String(assignment?.late_penalty.points ?? assignment?.late_penalty.percent ?? ''))
   const [items, setItems] = useState<AssignmentItemInput[]>([])
   const [pickerOpen, setPickerOpen] = useState(false)
   const [formError, setFormError] = useState<string>()
@@ -376,8 +378,12 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
   const { errors, validate } = useFormValidation(useCallback(() => ({
     title: title.trim() === '' ? '请输入作业标题' : null,
     dueAt: dueAt === '' ? '请选择截止时间' : null,
+    maxAttempts: !Number.isInteger(Number(maxAttempts)) || Number(maxAttempts) < 1 || Number(maxAttempts) > 2147483647 ? '提交次数须为 1 到 2147483647 的整数' : null,
+    penalty: Number(latePolicy) === LatePolicy.PENALIZE && (penaltyValue.trim() === '' || !Number.isFinite(Number(penaltyValue)) || Number(penaltyValue) < 0 || Number(penaltyValue) > (penaltyKind === 'percent' ? 100 : 2147483647))
+      ? penaltyKind === 'percent' ? '请输入 0 到 100 之间的扣分百分比' : '请输入 0 到 2147483647 之间的扣分值'
+      : null,
     items: items.length === 0 ? '请至少添加一道题目' : null,
-  }), [dueAt, items.length, title]))
+  }), [dueAt, items.length, latePolicy, maxAttempts, penaltyKind, penaltyValue, title]))
 
   // 编辑已有作业时把题目载入:后端 GetAssignment 回题目清单(含分值与判分方式)
   const detail = useAsyncResource(
@@ -411,10 +417,10 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
         const payload: AssignmentRequest = {
           title: title.trim(),
           due_at: new Date(dueAt).toISOString(),
-          max_attempts: Number(maxAttempts) || 1,
+          max_attempts: Number(maxAttempts),
           late_policy: Number(latePolicy) as LatePolicy,
-          // 迟交扣分规则由后端按策略解释;不提供扣分比例输入时传空对象
-          late_penalty: {},
+          late_penalty: Number(latePolicy) !== LatePolicy.PENALIZE ? {}
+            : penaltyKind === 'points' ? { points: Number(penaltyValue) } : { percent: Number(penaltyValue) },
           items: items.map((item, index) => ({ ...item, seq: index + 1 })),
         }
         if (chapterId !== '') payload.chapter_id = chapterId
@@ -440,6 +446,8 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
       editing,
       items,
       latePolicy,
+      penaltyKind,
+      penaltyValue,
       maxAttempts,
       onSaved,
       title,
@@ -533,13 +541,17 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
               htmlFor="assignment-attempts"
               required
               helper="学生最多能提交几次"
+              error={errors.maxAttempts}
             >
               <Input
                 id="assignment-attempts"
                 type="number"
                 min="1"
+                max="2147483647"
+                step="1"
                 value={maxAttempts}
                 onChange={(event) => setMaxAttempts(event.target.value)}
+                invalid={Boolean(errors.maxAttempts)}
               />
             </FormField>
             <FormField label="迟交规则" htmlFor="assignment-late" required>
@@ -554,6 +566,30 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
               />
             </FormField>
           </div>
+
+          {Number(latePolicy) === LatePolicy.PENALIZE ? (
+            <div className="grid gap-4 sm:grid-cols-2">
+              <FormField label="扣分方式" htmlFor="assignment-penalty-kind" required>
+                <Select
+                  id="assignment-penalty-kind"
+                  options={[{ value: 'points', label: '固定分值' }, { value: 'percent', label: '总得分百分比' }]}
+                  value={penaltyKind}
+                  onValueChange={setPenaltyKind}
+                />
+              </FormField>
+              <FormField
+                label={penaltyKind === 'percent' ? '扣分百分比（%）' : '扣分值'}
+                htmlFor="assignment-penalty-value" required error={errors.penalty}
+                helper="扣分向上取整，总分最低为零"
+              >
+                <Input id="assignment-penalty-value" type="number" min="0"
+                  max={penaltyKind === 'percent' ? '100' : '2147483647'} step="any"
+                  value={penaltyValue} onChange={(event) => setPenaltyValue(event.target.value)}
+                  invalid={Boolean(errors.penalty)}
+                />
+              </FormField>
+            </div>
+          ) : null}
 
           <AssignmentItemsEditor
             items={items}

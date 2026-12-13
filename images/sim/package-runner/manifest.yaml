@@ -21,9 +21,13 @@ upstream:
   reuse_policy: build-base-runtime
 data_driven: false
 capabilities:
-  - simulation-isolated-execution
-  - untrusted-package-assembly
-  - determinism-verification
+  provides:
+    - name: simulation-isolated-execution
+      version: "1"
+    - name: untrusted-package-assembly
+      version: "1"
+    - name: determinism-verification
+      version: "1"
 sim:
   compute: backend
   backend_adapter: sim-package-runner

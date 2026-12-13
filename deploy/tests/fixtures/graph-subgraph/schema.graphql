@@ -1,0 +1,6 @@
+type PingEvent @entity(immutable: true) {
+  id: ID!
+  value: BigInt!
+  blockNumber: BigInt!
+  transactionHash: Bytes!
+}

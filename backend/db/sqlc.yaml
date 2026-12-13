@@ -43,6 +43,15 @@ sql:
       go:
         <<: *go_options
         out: ../internal/modules/teaching/internal/sqlcgen
+        overrides:
+          - column: submission_projection.auto_score
+            go_type:
+              import: github.com/jackc/pgx/v5/pgtype
+              type: Int4
+          - column: submission_projection.final_score
+            go_type:
+              import: github.com/jackc/pgx/v5/pgtype
+              type: Int4
   - <<: *postgresql
     queries: queries/experiment.sql
     gen:

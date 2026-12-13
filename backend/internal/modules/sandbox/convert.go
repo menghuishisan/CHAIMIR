@@ -10,11 +10,12 @@ import (
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 )
 
 func prepullResponseFromModel(attempt CompositionPrepull) (PrepullResponse, error) {
 	var closure []contracts.ImageClosureItem
-	if err := jsonx.DecodeStrictKnownFields(attempt.ImageClosure, &closure); err != nil {
+	if err := jsonvalue.DecodeKnownFields(attempt.ImageClosure, &closure); err != nil {
 		return PrepullResponse{}, apperr.ErrSandboxImagePrepullFailed.WithCause(err)
 	}
 	images := make(map[string]struct{}, len(closure))
@@ -103,16 +104,17 @@ func runtimeResponseFromModel(item Runtime) (RuntimeResponse, error) {
 		return RuntimeResponse{}, err
 	}
 	return RuntimeResponse{
-		ID:             ids.ID(item.ID),
-		Code:           item.Code,
-		Name:           item.Name,
-		Eco:            item.Eco,
-		AdapterLevel:   item.AdapterLevel,
-		AdapterSpec:    json.RawMessage(adapterSpec),
-		CapabilityImpl: item.CapabilityImpl,
-		PluginRef:      item.PluginRef,
-		SelftestStatus: item.SelftestStatus,
-		Status:         item.Status,
+		ID:              ids.ID(item.ID),
+		Code:            item.Code,
+		Name:            item.Name,
+		Eco:             item.Eco,
+		AdapterLevel:    item.AdapterLevel,
+		AdapterSpec:     json.RawMessage(adapterSpec),
+		CapabilityImpl:  item.CapabilityImpl,
+		PluginRef:       item.PluginRef,
+		SelftestStatus:  item.SelftestStatus,
+		ExecutionDigest: item.ExecutionDigest,
+		Status:          item.Status,
 	}, nil
 }
 
@@ -134,12 +136,13 @@ func runtimeResponsesFromModels(items []Runtime, availableImages map[int64]int64
 // runtimeImageResponseFromModel 将运行时镜像内部模型转换为 HTTP 稳定字段名。
 func runtimeImageResponseFromModel(item RuntimeImage) RuntimeImageResponse {
 	return RuntimeImageResponse{
-		ID:           ids.ID(item.ID),
-		RuntimeID:    ids.ID(item.RuntimeID),
-		ImageURL:     item.ImageURL,
-		Version:      item.Version,
-		Status:       item.Status,
-		GenesisBaked: item.GenesisBaked,
+		ID:              ids.ID(item.ID),
+		RuntimeID:       ids.ID(item.RuntimeID),
+		ImageURL:        item.ImageURL,
+		Version:         item.Version,
+		Status:          item.Status,
+		ExecutionDigest: item.ExecutionDigest,
+		SelftestStatus:  item.SelftestStatus,
 	}
 }
 

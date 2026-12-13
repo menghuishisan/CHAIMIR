@@ -8,12 +8,12 @@ import (
 	"net/http"
 	"runtime/debug"
 	"strings"
+	"uuid"
 
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 )
 
 // TraceHeader 是回传/透传 trace_id 的 HTTP 头。
@@ -46,23 +46,17 @@ func SetRequestTrace(c *gin.Context, ctx context.Context, traceID string) {
 func TraceMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := logging.WithAttrs(c.Request.Context(), slog.String("method", c.Request.Method), requestPathAttr(c.FullPath(), c.Request.URL.Path))
-		SetRequestTrace(c, ctx, uuid.NewString())
+		SetRequestTrace(c, ctx, uuid.New().String())
 		c.Next()
 	}
 }
 
 // RecoveryMiddleware 将 panic 收敛到统一错误信封,避免默认 recovery 泄露非规范响应形态。
 func RecoveryMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		defer func() {
-			if v := recover(); v != nil {
-				responseErr := apperr.ErrPanicRecovered.WithCause(fmt.Errorf("panic: %v\n%s", v, debug.Stack()))
-				Fail(c, responseErr)
-				c.Abort()
-			}
-		}()
-		c.Next()
-	}
+	return gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, recovered any) {
+		Fail(c, apperr.ErrPanicRecovered.WithCause(fmt.Errorf("panic: %v\n%s", recovered, debug.Stack())))
+		c.Abort()
+	})
 }
 
 // OK 写出统一成功信封。

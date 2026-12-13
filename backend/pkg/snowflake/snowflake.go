@@ -2,28 +2,12 @@
 package snowflake
 
 import (
-	"errors"
-	"sync"
-	"time"
-)
-
-const (
-	epochMillis     int64 = 1735689600000
-	nodeBits              = 10
-	sequenceBits          = 12
-	maxNodeID             = (1 << nodeBits) - 1
-	maxSequence           = (1 << sequenceBits) - 1
-	timestampShift        = nodeBits + sequenceBits
-	nodeShift             = sequenceBits
-	maxLogicalDrift       = int64(5)
+	"github.com/bwmarrin/snowflake"
 )
 
 // Node 是并发安全的雪花 ID 生成器。
 type Node struct {
-	mu       sync.Mutex
-	nodeID   int64
-	lastTime int64
-	sequence int64
+	node *snowflake.Node
 }
 
 // Generator 是平台统一 ID 生成契约;业务模块只依赖该契约。
@@ -33,47 +17,14 @@ type Generator interface {
 
 // NewNode 创建指定节点编号的生成器;越界返回错误。
 func NewNode(nodeID int64) (*Node, error) {
-	if nodeID < 0 || nodeID > maxNodeID {
-		return nil, errors.New("snowflake: node id 超出范围 [0,1023]")
+	node, err := snowflake.NewNode(nodeID)
+	if err != nil {
+		return nil, err
 	}
-	return &Node{nodeID: nodeID, lastTime: -1}, nil
+	return &Node{node: node}, nil
 }
 
 // Generate 在同一节点内单调分配 ID。部署时为各节点配置唯一编号。
 func (n *Node) Generate() int64 {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-
-	now := time.Now().UnixMilli()
-	if now < epochMillis {
-		now = epochMillis
-	}
-	if now < n.lastTime {
-		now = n.lastTime
-	}
-	if now == n.lastTime {
-		n.sequence = (n.sequence + 1) & maxSequence
-		if n.sequence == 0 {
-			now = nextMillis(n.lastTime)
-		}
-	} else {
-		n.sequence = 0
-	}
-	n.lastTime = now
-
-	return ((now - epochMillis) << timestampShift) | (n.nodeID << nodeShift) | n.sequence
-}
-
-// nextMillis 等待物理时钟进入下一毫秒;若检测到明显回拨,使用逻辑毫秒推进避免长时间忙等。
-func nextMillis(lastTime int64) int64 {
-	for {
-		now := time.Now().UnixMilli()
-		if now > lastTime {
-			return now
-		}
-		if lastTime-now > maxLogicalDrift {
-			return lastTime + 1
-		}
-		time.Sleep(time.Millisecond)
-	}
+	return n.node.Generate().Int64()
 }

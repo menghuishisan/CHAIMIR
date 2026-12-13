@@ -10,7 +10,9 @@ import { lazy } from 'react'
 import type { ReactNode } from 'react'
 import { Route } from 'react-router'
 import { UserRole } from '@chaimir/api-client'
-import { RoleGuard } from '../components/RoleGuard'
+import { LoaderCircle } from 'lucide-react'
+import { RoleGuard, loadRoleSession } from '../components/RoleGuard'
+import { AppStatusScreen } from '../components/AppStatusScreen'
 import { ROLE_ROUTES } from '../utils/roleRouting'
 
 /* 懒加载:每个区一个独立块,守卫通过后才会发起请求 */
@@ -31,7 +33,15 @@ function roleSection(options: {
 }) {
   const { key, pathPrefix, allowedRoles, section } = options
   return (
-    <Route key={key} element={<RoleGuard allowedRoles={allowedRoles} />}>
+    <Route
+      key={key}
+      loader={loadRoleSession}
+      shouldRevalidate={({ currentUrl, nextUrl, defaultShouldRevalidate }) =>
+        currentUrl.pathname !== nextUrl.pathname || (currentUrl.search === nextUrl.search && defaultShouldRevalidate)
+      }
+      hydrateFallbackElement={<AppStatusScreen icon={LoaderCircle} spinning title="正在校验访问权限" />}
+      element={<RoleGuard allowedRoles={allowedRoles} />}
+    >
       <Route path={`${pathPrefix}/*`} element={section} />
     </Route>
   )

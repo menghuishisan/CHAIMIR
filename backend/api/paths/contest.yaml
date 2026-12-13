@@ -53,14 +53,14 @@
     parameters: [{ $ref: "#/components/parameters/IDPath" }]
     requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
-/api/v1/contest/contests/{id}/problems/{problem_id}:
+/api/v1/contest/contests/{id}/problems/{problem_seq}:
   get:
     tags: [contest]
     summary: 读取参赛题面
     operationId: contestGetStudentProblem
     x-chaimir-audience: student
     security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ProblemIDPath" }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ProblemSeqPath" }]
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/contest/contests/{id}/publish:
   post:
@@ -107,6 +107,26 @@
     security: [{ bearerAuth: [] }]
     parameters: [{ $ref: "#/components/parameters/IDPath" }]
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
+/api/v1/contest/contests/{id}/safety-resolution:
+  post:
+    tags: [contest]
+    summary: 处理竞赛安全暂停
+    description: 镜像闭包安全撤销后由组织者对整场赛事统一补时恢复或重放未完成对局。
+    operationId: contestResolveSafety
+    x-chaimir-audience: teacher
+    security: [{ bearerAuth: [] }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }]
+    requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
+    responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
+/api/v1/contest/contests/{id}/safety-notifications/retry:
+  post:
+    tags: [contest]
+    summary: 重新安排达到自动重试上限的竞赛安全通知
+    operationId: contestRetrySafetyNotifications
+    x-chaimir-audience: teacher
+    security: [{ bearerAuth: [] }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }]
+    responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/contest/contests/{id}/signup:
   post:
     tags: [contest]
@@ -126,7 +146,7 @@
     security: [{ bearerAuth: [] }]
     parameters: [{ $ref: "#/components/parameters/IDPath" }]
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
-/api/v1/contest/contests/{id}/problems/{problem_id}/env:
+/api/v1/contest/contests/{id}/problems/{problem_seq}/env:
   get:
     tags: [contest]
     summary: 恢复竞赛实操题环境
@@ -135,7 +155,7 @@
     security: [{ bearerAuth: [] }]
     parameters:
       - { $ref: "#/components/parameters/IDPath" }
-      - { $ref: "#/components/parameters/ProblemIDPath" }
+      - { $ref: "#/components/parameters/ProblemSeqPath" }
       - { name: request_ref, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
   post:
@@ -144,17 +164,17 @@
     operationId: contestCreateEnv
     x-chaimir-audience: student
     security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ProblemIDPath" }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ProblemSeqPath" }]
     requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
-/api/v1/contest/contests/{id}/problems/{problem_id}/submit:
+/api/v1/contest/contests/{id}/problems/{problem_seq}/submit:
   post:
     tags: [contest]
     summary: 提交竞赛解题答案
     operationId: contestSubmitSolve
     x-chaimir-audience: student
     security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ProblemIDPath" }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ProblemSeqPath" }]
     requestBody: { $ref: "#/components/requestBodies/ContestSolveRequestBody" }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/contest/contests/{id}/battle/entry:
@@ -194,13 +214,13 @@
     operationId: contestListBattleMatches
     x-chaimir-audience: user
     security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }, { name: status, in: query, schema: { type: integer, minimum: 0, maximum: 4 } }, { $ref: "#/components/parameters/PageQuery" }, { $ref: "#/components/parameters/SizeQuery" }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }, { name: status, in: query, schema: { type: integer, minimum: 0, maximum: 5 } }, { $ref: "#/components/parameters/PageQuery" }, { $ref: "#/components/parameters/SizeQuery" }]
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/contest/contests/{id}/ladder:
   get:
     tags: [contest]
     summary: 竞赛天梯排名(解题赛显示解题统计,对抗赛显示 ELO)
-    description: 每条带 team_name（读取时按当前页队伍编号一次取队名，榜单与快照只存 team_id）。
+    description: 实时榜单从提交、处罚及当前 ELO 计算，分页前统一排名；封榜和归档读取固定快照。每条返回 team_name、score、solved_count、可选 last_solve_at 和 rank，不返回 updated_at。队名按当前页队伍编号一次读取。
     operationId: contestListLadder
     x-chaimir-audience: user
     security: [{ bearerAuth: [] }]
@@ -271,14 +291,23 @@
     security: [{ bearerAuth: [] }]
     parameters: [{ $ref: "#/components/parameters/IDPath" }]
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
-/api/v1/contest/contests/{id}/problems/{problem_id}/submission:
+/api/v1/contest/submissions/{id}/rejudge:
+  post:
+    tags: [contest]
+    summary: 重新判定竞赛提交
+    operationId: contestRejudgeSolveSubmission
+    x-chaimir-audience: teacher
+    security: [{ bearerAuth: [] }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }]
+    responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
+/api/v1/contest/contests/{id}/problems/{problem_seq}/submission:
   get:
     tags: [contest]
     summary: 查看当前队伍最近一次解题提交
     operationId: contestGetLatestSubmission
     x-chaimir-audience: student
     security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ProblemIDPath" }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ProblemSeqPath" }]
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/contest/matches/{id}/replay/download-grant:
   post:
@@ -532,7 +561,7 @@
     security: [{ bearerAuth: [] }]
     parameters:
       - { name: source_id, in: query, schema: { $ref: "#/components/schemas/SnowflakeID" } }
-      - { $ref: "#/components/parameters/StatusQuery" }
+      - { name: status, in: query, schema: { type: integer, minimum: 0, maximum: 2 }, description: 从内容引用投影，1草稿、2已固化，0全部 }
       - { name: prevalidate_status, in: query, schema: { type: integer, minimum: 0, maximum: 3 } }
       - { $ref: "#/components/parameters/PageQuery" }
       - { $ref: "#/components/parameters/SizeQuery" }

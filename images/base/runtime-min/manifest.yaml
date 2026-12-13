@@ -18,14 +18,17 @@ description: 最小非 root 运行时基座镜像。
 source:
   type: build-base
 upstream:
-  image: gcr.io/distroless/static-debian12:nonroot
-  version: static-debian12:nonroot
-  digest: sha256:b7bb25d9f7c31d2bdd1982feb4dafcaf137703c7075dbe2febb41c24212b946f
+  image: gcr.io/distroless/static-debian13:nonroot
+  version: static-debian13:nonroot
+  digest: sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
   reuse_policy: direct-base
 data_driven: false
 capabilities:
-  - runtime-base
-  - minimal-nonroot-runtime
+  provides:
+    - name: runtime-base
+      version: "1"
+    - name: minimal-nonroot-runtime
+      version: "1"
 ports: []
 security:
   run_as_non_root: true

@@ -11,7 +11,6 @@ import (
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/background"
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
@@ -25,7 +24,7 @@ import (
 // TeachingModuleDeps 是 M6 装配所需的依赖。
 type TeachingModuleDeps struct {
 	Router          gin.IRouter
-	Database        *db.DB
+	Store           teaching.Store
 	IDs             snowflake.Generator
 	Config          config.TeachingConfig
 	Upload          config.UploadConfig
@@ -43,12 +42,11 @@ type TeachingModuleDeps struct {
 	Roles           contracts.IdentityService
 }
 
-// RegisterTeachingModule 构造教学 store/service,注册路由、事件和 outbox worker。
+// RegisterTeachingModule 构造教学 service,注册路由、事件和 outbox worker。
 func RegisterTeachingModule(addTasks func(...background.Task), deps TeachingModuleDeps) (*teaching.Service, error) {
-	store := teaching.NewStore(deps.Database)
 	svc, err := teaching.NewService(teaching.ServiceDeps{
 		CleanupTimeout:         time.Duration(deps.Upload.CleanupTimeoutSeconds) * time.Second,
-		Store:                  store,
+		Store:                  deps.Store,
 		IDs:                    deps.IDs,
 		Audit:                  deps.Audit,
 		Identity:               deps.Roles,

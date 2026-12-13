@@ -59,5 +59,5 @@ func (s *Service) publishSessionChanged(ctx context.Context, tenantID, sessionID
 	if s.bus == nil {
 		return apperr.ErrEventBusMissing
 	}
-	return s.bus.PublishFanout(context.WithoutCancel(ctx), contracts.SubjectSimSessionChanged, contracts.SimSessionChangedEvent{TenantID: tenantID, SessionID: sessionID})
+	return s.bus.Publish(context.WithoutCancel(ctx), contracts.SubjectSimSessionChanged, contracts.SimSessionChangedEvent{TenantID: tenantID, SessionID: sessionID})
 }

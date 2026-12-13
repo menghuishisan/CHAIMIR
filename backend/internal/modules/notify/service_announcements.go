@@ -112,7 +112,7 @@ func (s *Service) MarkAnnouncementRead(ctx context.Context, announcementID int64
 		if _, err := tx.GetVisibleAnnouncement(ctx, id.TenantID, id.AccountID, roleNumbers, announcementID); err != nil {
 			return apperr.ErrNotifyAnnouncementNotFound.WithCause(err)
 		}
-		return tx.MarkAnnouncementRead(ctx, s.ids.Generate(), id.TenantID, announcementID, id.AccountID)
+		return tx.MarkAnnouncementRead(ctx, id.TenantID, announcementID, id.AccountID)
 	})
 }
 

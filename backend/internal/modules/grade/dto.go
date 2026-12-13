@@ -7,7 +7,7 @@ import (
 	"chaimir/internal/platform/ids"
 )
 
-// GradeSummaryDTO 返回已计算的学期 GPA、累计 GPA 和学分。
+// GradeSummaryDTO 返回按当前成绩源计算的学期 GPA、累计 GPA 和学分。
 type GradeSummaryDTO struct {
 	StudentID     ids.ID    `json:"student_id"`
 	SemesterID    ids.ID    `json:"semester_id,omitempty"`
@@ -33,10 +33,10 @@ type StudentGradePageDTO struct {
 
 // LevelConfigRequest 是等级映射配置请求。
 type LevelConfigRequest struct {
-	Name         string       `json:"name"`
-	Mapping      []LevelRule  `json:"mapping"`
-	WarningRules WarningRules `json:"warning_rules"`
-	IsDefault    bool         `json:"is_default"`
+	Name         string        `json:"name"`
+	Mapping      []LevelRule   `json:"mapping"`
+	WarningRules *WarningRules `json:"warning_rules"`
+	IsDefault    bool          `json:"is_default"`
 }
 
 // SemesterRequest 是学期配置请求。
@@ -74,14 +74,12 @@ type AppealDecisionRequest struct {
 // TranscriptRequest 是成绩单生成请求。
 type TranscriptRequest struct {
 	StudentID  ids.ID `json:"student_id,omitempty"`
-	Scope      int16  `json:"scope"`
 	SemesterID ids.ID `json:"semester_id,omitempty"`
 }
 
 // TranscriptBatchRequest 是批量成绩单生成请求。
 type TranscriptBatchRequest struct {
 	StudentIDs []ids.ID `json:"student_ids"`
-	Scope      int16    `json:"scope"`
 	SemesterID ids.ID   `json:"semester_id,omitempty"`
 }
 
@@ -98,7 +96,7 @@ type WarningScanRequest struct {
 
 // WarningRulesRequest 是学业预警阈值更新请求,指针用于区分缺失字段与显式零值。
 type WarningRulesRequest struct {
-	FailCount *int     `json:"fail_count"`
+	FailCount *int32   `json:"fail_count"`
 	MinGPA    *float64 `json:"min_gpa"`
 }
 
@@ -116,8 +114,6 @@ type LevelConfigDTO struct {
 	Mapping      []LevelRule  `json:"mapping"`
 	WarningRules WarningRules `json:"warning_rules"`
 	IsDefault    bool         `json:"is_default"`
-	CreatedAt    string       `json:"created_at"`
-	UpdatedAt    string       `json:"updated_at"`
 }
 
 // SemesterDTO 表示学期响应。
@@ -171,17 +167,21 @@ type AppealDTO struct {
 
 // WarningDTO 表示学业预警响应。
 type WarningDTO struct {
-	ID        ids.ID `json:"id"`
 	TenantID  ids.ID `json:"tenant_id"`
 	StudentID ids.ID `json:"student_id"`
 	// StudentName、StudentNo 学生姓名与学号,只在列表里给出;账号已移除时省略
-	StudentName string         `json:"student_name,omitempty"`
-	StudentNo   string         `json:"student_no,omitempty"`
-	SemesterID  ids.ID         `json:"semester_id"`
-	Type        int16          `json:"type"`
-	Detail      map[string]any `json:"detail"`
-	Status      int16          `json:"status"`
-	CreatedAt   string         `json:"created_at"`
+	StudentName string        `json:"student_name,omitempty"`
+	StudentNo   string        `json:"student_no,omitempty"`
+	SemesterID  ids.ID        `json:"semester_id"`
+	Type        int16         `json:"type"`
+	Detail      WarningDetail `json:"detail"`
+	Status      int16         `json:"status"`
+	CreatedAt   string        `json:"created_at"`
+}
+
+type WarningDetail struct {
+	FailedCount *int32  `json:"failed_count,omitempty"`
+	GPA         float64 `json:"gpa"`
 }
 
 // TranscriptDTO 表示成绩单元数据响应,PDFRef 仅供服务端下载授权使用。

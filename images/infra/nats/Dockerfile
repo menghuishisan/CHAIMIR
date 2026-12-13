@@ -4,7 +4,13 @@ LABEL org.opencontainers.image.title="infra/nats"
 LABEL org.opencontainers.image.description="Chaimir NATS middleware"
 
 USER root
-RUN mkdir -p /data && chown 1000:1000 /data
+RUN apk add --no-cache \
+        busybox=1.37.0-r21 \
+        busybox-binsh=1.37.0-r21 \
+        ssl_client=1.37.0-r21 \
+        libcrypto3=3.5.10-r0 \
+        libssl3=3.5.10-r0 \
+    && mkdir -p /data && chown 1000:1000 /data
 COPY --chmod=0555 nats-entrypoint.sh /usr/local/bin/chaimir-nats-entrypoint
 
 USER 1000:1000

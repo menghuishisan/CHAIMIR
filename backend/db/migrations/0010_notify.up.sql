@@ -6,86 +6,61 @@ CREATE TABLE IF NOT EXISTS notification (
     title VARCHAR(255) NOT NULL,
     content TEXT NOT NULL,
     link VARCHAR(255) NULL,
-    source_ref VARCHAR(128) NULL,
-    is_read BOOLEAN NOT NULL DEFAULT false,
-    read_at TIMESTAMPTZ NULL,
+    source_ref VARCHAR(128) NOT NULL CHECK (source_ref <> ''),
+    is_read BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    deleted_at TIMESTAMPTZ NULL
+    is_deleted BOOLEAN NOT NULL DEFAULT false,
+    CONSTRAINT fk_notification_receiver FOREIGN KEY (tenant_id, receiver_id)
+        REFERENCES account(tenant_id, id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_notification_inbox ON notification(tenant_id, receiver_id, is_read, created_at DESC) WHERE deleted_at IS NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS uk_notification_receiver_source ON notification(tenant_id, receiver_id, source_ref) WHERE source_ref IS NOT NULL;
-
-CREATE TABLE IF NOT EXISTS notification_template (
-    id BIGINT PRIMARY KEY,
-    type VARCHAR(64) NOT NULL UNIQUE,
-    title_tpl VARCHAR(255) NOT NULL,
-    content_tpl TEXT NOT NULL,
-    force BOOLEAN NOT NULL DEFAULT false,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-INSERT INTO notification_template (id, type, title_tpl, content_tpl, force)
-VALUES
-    (1001001, 'account.opened', '账号已开通', '你的平台账号已开通,请按学校通知完成登录与安全设置。', true),
-    (1001002, 'account.security', '账号安全提醒', '{{action}} 已完成。如非本人操作,请立即联系管理员。', true),
-    (1002001, 'assignment.published', '新作业已发布', '{{course}} 发布了新作业 {{assignment}},请及时查看。', false),
-    (1002002, 'assignment.due', '作业即将截止', '{{course}} 的 {{assignment}} 将于 {{due}} 截止,请合理安排提交。', false),
-    (1003001, 'experiment.timeout', '实验即将超时', '{{experiment}} 的实验环境将于 {{deadline}} 到期,请及时保存进度。', false),
-    (1003002, 'experiment.completed', '实验结果已更新', '{{experiment}} 的实验结果已更新,请前往课程查看。', false),
-    (1004001, 'contest.registration', '竞赛报名状态更新', '{{contest}} 的报名状态已更新,请查看竞赛页面。', false),
-    (1004002, 'contest.started', '竞赛已开始', '{{contest}} 已开始,请在规定时间内参赛。', true),
-    (1005001, 'grade.review', '成绩审核状态更新', '{{course}} 的成绩审核状态已更新: {{status}}。', true),
-    (1005002, 'grade.appeal', '成绩申诉状态更新', '{{course}} 的成绩申诉状态已更新: {{status}}。', true),
-    (1005003, 'grade.warning', '学业预警提醒', '你的当前 GPA 为 {{gpa}},已触发学业预警,请及时查看并处理。', true),
-    (1006001, 'system.maintenance', '系统维护通知', '{{title}}: {{time}}。', true),
-    (1006002, 'system.alert', '系统告警通知', '{{message}}', true)
-ON CONFLICT (type) DO UPDATE
-SET title_tpl = EXCLUDED.title_tpl,
-    content_tpl = EXCLUDED.content_tpl,
-    force = EXCLUDED.force,
-    updated_at = now();
+CREATE INDEX IF NOT EXISTS idx_notification_inbox ON notification(tenant_id, receiver_id, created_at DESC, id DESC) WHERE is_deleted = false;
+CREATE INDEX IF NOT EXISTS idx_notification_unread ON notification(tenant_id, receiver_id) WHERE is_read = FALSE AND is_deleted = false;
+CREATE UNIQUE INDEX IF NOT EXISTS uk_notification_receiver_source ON notification(tenant_id, receiver_id, source_ref);
 
 CREATE TABLE IF NOT EXISTS notification_preference (
-    id BIGINT PRIMARY KEY,
     tenant_id BIGINT NOT NULL,
     account_id BIGINT NOT NULL,
     type VARCHAR(64) NOT NULL,
-    enabled BOOLEAN NOT NULL DEFAULT true
+    CONSTRAINT pk_notification_preference PRIMARY KEY (tenant_id, account_id, type),
+    FOREIGN KEY (tenant_id, account_id) REFERENCES account(tenant_id, id) ON DELETE CASCADE
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS uk_notification_preference_account_type ON notification_preference(tenant_id, account_id, type);
 
 CREATE TABLE IF NOT EXISTS system_announcement (
     id BIGINT PRIMARY KEY,
-    tenant_id BIGINT NULL,
+    tenant_id BIGINT NULL REFERENCES tenant(id),
     title VARCHAR(255) NOT NULL,
     content TEXT NOT NULL,
-    scope SMALLINT NOT NULL,
     target_roles SMALLINT[] NULL,
     publisher_id BIGINT NOT NULL,
     published_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     expire_at TIMESTAMPTZ NULL,
-    CONSTRAINT chk_system_announcement_scope CHECK (scope IN (1,2,3))
+    CONSTRAINT chk_system_announcement_audience CHECK (
+        (tenant_id IS NULL AND target_roles IS NULL)
+        OR (tenant_id IS NOT NULL AND (target_roles IS NULL OR cardinality(target_roles) > 0))
+   )
 );
 
-CREATE INDEX IF NOT EXISTS idx_system_announcement_visible ON system_announcement(tenant_id, scope, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_system_announcement_visible ON system_announcement(tenant_id, published_at DESC);
 
 CREATE TABLE IF NOT EXISTS announcement_read (
-    id BIGINT PRIMARY KEY,
     tenant_id BIGINT NOT NULL,
     announcement_id BIGINT NOT NULL REFERENCES system_announcement(id),
     account_id BIGINT NOT NULL,
-    read_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    PRIMARY KEY (tenant_id, announcement_id, account_id),
+    FOREIGN KEY (tenant_id, account_id) REFERENCES account(tenant_id, id) ON DELETE CASCADE
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS uk_announcement_read_account ON announcement_read(tenant_id, announcement_id, account_id);
 
 ALTER TABLE notification ENABLE ROW LEVEL SECURITY;
+ALTER TABLE notification FORCE ROW LEVEL SECURITY;
 ALTER TABLE notification_preference ENABLE ROW LEVEL SECURITY;
+ALTER TABLE notification_preference FORCE ROW LEVEL SECURITY;
 ALTER TABLE system_announcement ENABLE ROW LEVEL SECURITY;
+ALTER TABLE system_announcement FORCE ROW LEVEL SECURITY;
 ALTER TABLE announcement_read ENABLE ROW LEVEL SECURITY;
+ALTER TABLE announcement_read FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY notification_tenant_rls ON notification
     USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')::BIGINT)

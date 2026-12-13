@@ -1,9 +1,9 @@
 // notify labels 文件维护 M10 通知类型与公告范围的用户向文案。
-// 通知类型是后端 notification_template 表的开放字符串:后端只给类型标识,界面名称在此登记。
+// 通知类型由后端 M10 静态目录定义,界面名称在此登记。
 
 import { AnnouncementScope } from '@chaimir/api-client'
 
-/** 已登记的通知类型名称,取值与后端 notification_template.type 一一对应。 */
+/** 已登记的通知类型名称,取值与后端 M10 通知目录一一对应。 */
 const NOTIFICATION_TYPE_LABELS: Record<string, string> = {
   'account.opened': '账号开通',
   'account.security': '账号安全提醒',
@@ -13,6 +13,8 @@ const NOTIFICATION_TYPE_LABELS: Record<string, string> = {
   'experiment.completed': '实验结果更新',
   'contest.registration': '竞赛报名状态',
   'contest.started': '竞赛开始',
+  'contest.safety_paused': '竞赛安全暂停',
+  'contest.safety_resumed': '竞赛安全恢复',
   'grade.review': '成绩审核状态',
   'grade.appeal': '成绩申诉状态',
   'grade.warning': '学业预警',

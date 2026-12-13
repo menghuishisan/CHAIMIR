@@ -11,23 +11,24 @@ const items = [
   { id: 'd', done: false },
 ]
 const isPending = (item: { done: boolean }) => !item.done
+const getId = (item: { id: string }) => item.id
 
 test('方向键:下移与上移,到头到尾停住', () => {
-  assert.equal(stepQueue(items, 'a', 1), 'b')
-  assert.equal(stepQueue(items, 'b', -1), 'a')
-  assert.equal(stepQueue(items, 'd', 1), 'd')
-  assert.equal(stepQueue(items, 'a', -1), 'a')
+  assert.equal(stepQueue(items, 'a', 1, getId), 'b')
+  assert.equal(stepQueue(items, 'b', -1, getId), 'a')
+  assert.equal(stepQueue(items, 'd', 1, getId), 'd')
+  assert.equal(stepQueue(items, 'a', -1, getId), 'a')
 })
 
 test('方向键:当前没有选中时下移到第一条,空队列没有结果', () => {
-  assert.equal(stepQueue(items, undefined, 1), 'a')
-  assert.equal(stepQueue([], undefined, 1), undefined)
+  assert.equal(stepQueue(items, undefined, 1, getId), 'a')
+  assert.equal(stepQueue([], undefined, 1, getId), undefined)
 })
 
 test('下一条待处理:先往后找,后面没有再从头找,不包含当前条', () => {
-  assert.equal(nextPendingId(items, 'b', isPending), 'd')
-  assert.equal(nextPendingId(items, 'd', isPending), 'b')
-  assert.equal(nextPendingId([{ id: 'x', done: false }], 'x', isPending), undefined)
+  assert.equal(nextPendingId(items, 'b', isPending, getId), 'd')
+  assert.equal(nextPendingId(items, 'd', isPending, getId), 'b')
+  assert.equal(nextPendingId([{ id: 'x', done: false }], 'x', isPending, getId), undefined)
 })
 
 test('下一条待处理:全部处理完时为空', () => {
@@ -36,7 +37,18 @@ test('下一条待处理:全部处理完时为空', () => {
       items.map((item) => ({ ...item, done: true })),
       'a',
       isPending,
+      getId,
     ),
     undefined,
   )
+})
+
+test('复合业务键可直接作为无代理ID的审阅队列键', () => {
+  const reports = [
+    { instanceId: '10', studentId: '21', done: true },
+    { instanceId: '10', studentId: '22', done: false },
+  ]
+  const reportKey = (item: (typeof reports)[number]) => item.instanceId + ':' + item.studentId
+  assert.equal(stepQueue(reports, undefined, 1, reportKey), '10:21')
+  assert.equal(nextPendingId(reports, '10:21', (item) => !item.done, reportKey), '10:22')
 })

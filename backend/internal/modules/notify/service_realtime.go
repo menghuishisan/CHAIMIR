@@ -4,6 +4,7 @@ package notify
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -99,15 +100,15 @@ func (s *Service) publishPush(ctx context.Context, tenantID int64, topic string,
 
 func (s *Service) deliverPush(evt contracts.NotifyPushRequestedEvent) error {
 	topic := strings.TrimSpace(evt.Topic)
-	if evt.TenantID <= 0 || topic == "" || !json.Valid(evt.Payload) {
+	if evt.TenantID <= 0 || topic == "" || !jsontext.Value(evt.Payload).IsValid() {
 		return apperr.ErrNotifyPushFailed
 	}
 	if err := ValidatePushTopic(evt.TenantID, topic); err != nil {
 		return err
 	}
-	data, err := jsonx.AnyBytes(ws.TopicMessage[json.RawMessage]{Topic: topic, Payload: evt.Payload}, apperr.ErrNotifyPushFailed)
+	data, err := jsonx.MarshalDeterministic(ws.TopicMessage[json.RawMessage]{Topic: topic, Payload: evt.Payload})
 	if err != nil {
-		return err
+		return apperr.ErrNotifyPushFailed.WithCause(err)
 	}
 	s.hub.Broadcast(topic, data)
 	return nil

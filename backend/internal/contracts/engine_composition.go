@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"slices"
 	"sort"
@@ -169,17 +170,18 @@ type ImageClosureMount struct {
 
 // CompiledRuntimeSnapshot 冻结一次发布实际使用的 runtime 实例目录行、镜像和适配器规格。
 type CompiledRuntimeSnapshot struct {
-	InstanceCode   string          `json:"instance_code"`
-	RuntimeID      int64           `json:"runtime_id"`
-	ImageID        int64           `json:"image_id"`
-	Code           string          `json:"code"`
-	Eco            string          `json:"eco"`
-	AdapterLevel   int16           `json:"adapter_level"`
-	CapabilityImpl string          `json:"capability_impl"`
-	PluginRef      string          `json:"plugin_ref,omitempty"`
-	AdapterSpec    json.RawMessage `json:"adapter_spec"`
-	ImageURL       string          `json:"image_url"`
-	ImageVersion   string          `json:"image_version"`
+	InstanceCode    string          `json:"instance_code"`
+	RuntimeID       int64           `json:"runtime_id"`
+	ImageID         int64           `json:"image_id"`
+	ExecutionDigest string          `json:"execution_digest"`
+	Code            string          `json:"code"`
+	Eco             string          `json:"eco"`
+	AdapterLevel    int16           `json:"adapter_level"`
+	CapabilityImpl  string          `json:"capability_impl"`
+	PluginRef       string          `json:"plugin_ref,omitempty"`
+	AdapterSpec     json.RawMessage `json:"adapter_spec"`
+	ImageURL        string          `json:"image_url"`
+	ImageVersion    string          `json:"image_version"`
 }
 
 // CompiledComponentSnapshot 冻结一次发布实际使用的工具或基础设施工作负载规格。
@@ -193,6 +195,7 @@ type CompiledComponentSnapshot struct {
 
 // SandboxCompositionSnapshot 是发布后不可变的组合事实来源。
 type SandboxCompositionSnapshot struct {
+	// Workspace 由环境独立持有并计入快照摘要，不属于任一链实例。
 	Workspace       json.RawMessage             `json:"workspace"`
 	Digest          string                      `json:"composition_digest"`
 	Spec            SandboxCompositionSpec      `json:"spec"`
@@ -200,6 +203,11 @@ type SandboxCompositionSnapshot struct {
 	Components      []CompiledComponentSnapshot `json:"components,omitempty"`
 	PrivateSidecars []SandboxPrivateSidecarSpec `json:"private_sidecars,omitempty"`
 	ImageClosure    []ImageClosureItem          `json:"image_closure"`
+}
+
+// IsZero 用于可选快照的 JSON 投影。待编译声明只有编号，冻结快照还有摘要。
+func (s SandboxCompositionSnapshot) IsZero() bool {
+	return strings.TrimSpace(s.Digest) == "" && strings.TrimSpace(s.Spec.ID) == ""
 }
 
 // AppendPrivateSidecarImageClosure 将服务端私有执行 sidecar 投影进不可变镜像闭包。
@@ -283,7 +291,7 @@ func CanonicalDigest(spec SandboxCompositionSpec) (string, error) {
 	return "sha256:" + hex.EncodeToString(h[:]), nil
 }
 
-// ValidateCompositionRuntimeSelection 让连接预览与最终摘要共用实例、版本和工作区归属校验。
+// ValidateCompositionRuntimeSelection 让连接预览与最终摘要共用实例别名和镜像版本校验。
 func ValidateCompositionRuntimeSelection(runtimes []CompositionRuntimeRef) error {
 	return validateRuntimeRefs(runtimes)
 }
@@ -293,7 +301,7 @@ func CanonicalSnapshotDigest(snapshot SandboxCompositionSnapshot) (string, error
 	if strings.TrimSpace(snapshot.Spec.ID) == "" || !snapshot.Spec.AccessProfile.Valid() {
 		return "", fmt.Errorf("组合标识或访问配置无效")
 	}
-	if !bytes.HasPrefix(bytes.TrimSpace(snapshot.Workspace), []byte("{")) || !json.Valid(snapshot.Workspace) {
+	if !bytes.HasPrefix(bytes.TrimSpace(snapshot.Workspace), []byte("{")) || !jsontext.Value(snapshot.Workspace).IsValid() {
 		return "", fmt.Errorf("组合快照缺少独立工作区")
 	}
 	if err := validateRuntimeRefs(snapshot.Spec.Runtimes); err != nil {
@@ -310,6 +318,9 @@ func CanonicalSnapshotDigest(snapshot SandboxCompositionSnapshot) (string, error
 	for _, runtime := range snapshot.Runtimes {
 		if runtime.RuntimeID <= 0 || runtime.ImageID <= 0 || strings.TrimSpace(runtime.InstanceCode) == "" || strings.TrimSpace(runtime.Code) == "" || len(runtime.AdapterSpec) == 0 {
 			return "", fmt.Errorf("组合快照缺少完整运行时执行规格")
+		}
+		if decoded, err := hex.DecodeString(runtime.ExecutionDigest); err != nil || len(decoded) != sha256.Size || runtime.ExecutionDigest != strings.ToLower(runtime.ExecutionDigest) {
+			return "", fmt.Errorf("组合快照缺少有效的运行时执行契约摘要")
 		}
 		if _, exists := seenSnapshots[runtime.InstanceCode]; exists {
 			return "", fmt.Errorf("组合快照运行时重复: %s", runtime.InstanceCode)

@@ -38,7 +38,7 @@ func (s *Service) PrepareContentClone(ctx context.Context, sourceTenantID int64,
 			if source.TenantID != sourceTenantID || (source.Status != StatusPublished && source.Status != StatusDeprecated) {
 				return apperr.ErrContentVersionNotPublished
 			}
-			hash, err := versionHash(source.Item, source.Body, source.SensitiveFields)
+			hash, err := VersionHash(source.Item, source.Body, source.SensitiveFields)
 			if err != nil || hash != source.VersionHash {
 				return apperr.ErrContentBodyInvalid.WithCause(err)
 			}
@@ -66,7 +66,7 @@ func (s *Service) PrepareContentClone(ctx context.Context, sourceTenantID int64,
 		if err != nil {
 			return plan, err
 		}
-		item.VersionHash, err = versionHash(item.Item, item.Body, item.SensitiveFields)
+		item.VersionHash, err = VersionHash(item.Item, item.Body, item.SensitiveFields)
 		if err != nil {
 			return plan, err
 		}

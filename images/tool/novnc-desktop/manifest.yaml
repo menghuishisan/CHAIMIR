@@ -33,8 +33,10 @@ upstream:
 data_driven: true
 capabilities:
   provides:
-    - remote-desktop
-    - gui-tooling
+    - name: remote-desktop
+      version: "1"
+    - name: gui-tooling
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

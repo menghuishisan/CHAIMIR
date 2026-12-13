@@ -13,6 +13,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/background"
+	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 
@@ -34,6 +35,13 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 		return apperr.ErrSandboxRecycleConfigInvalid
 	}
 	var failures []error
+	revokedSandboxes, err := s.reconcileRevokedImageSandboxes(ctx, batchSize)
+	if err != nil {
+		failures = append(failures, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(append(failures, err)...)
+	}
 	if err := s.recoverPendingSandboxStarts(ctx, batchSize); err != nil {
 		failures = append(failures, err)
 	}
@@ -66,6 +74,9 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}
+		if _, handled := revokedSandboxes[candidate.ID]; handled {
+			continue
+		}
 		if err := s.recycleOne(ctx, candidate, "scheduled"); err != nil {
 			logging.ErrorContext(ctx, "sandbox scheduled recycle failed", err, slog.Int64("tenant_id", candidate.TenantID), slog.Int64("sandbox_id", candidate.ID))
 			failures = append(failures, err)
@@ -95,6 +106,42 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 		}
 	}
 	return errors.Join(append(failures, ctx.Err())...)
+}
+
+func (s *Service) reconcileRevokedImageSandboxes(ctx context.Context, limit int32) (map[int64]struct{}, error) {
+	handled := make(map[int64]struct{})
+	var failures []error
+	var afterID int64
+	for int32(len(handled)) < limit {
+		var candidates []Sandbox
+		if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
+			var err error
+			candidates, err = tx.ListImageRevocationCandidates(ctx, s.cfg.AdmittedImageURLs(), afterID, limit)
+			return err
+		}); err != nil {
+			return handled, errors.Join(append(failures, apperr.ErrSandboxRecycleScanFailed.WithCause(err))...)
+		}
+		if len(candidates) == 0 {
+			break
+		}
+		for _, candidate := range candidates {
+			afterID = candidate.ID
+			if int32(len(handled)) >= limit {
+				break
+			}
+			if _, revoked := imageSecurityDisposition(s.cfg, candidate); !revoked {
+				continue
+			}
+			handled[candidate.ID] = struct{}{}
+			if err := ctx.Err(); err != nil {
+				return handled, errors.Join(append(failures, err)...)
+			}
+			if err := s.recycleOne(ctx, candidate, "image_security_revoked"); err != nil {
+				failures = append(failures, fmt.Errorf("image security revoke sandbox %d: %w", candidate.ID, err))
+			}
+		}
+	}
+	return handled, errors.Join(failures...)
 }
 
 func (s *Service) recoverPendingSandboxStarts(ctx context.Context, limit int32) error {
@@ -184,7 +231,7 @@ func (s *Service) cleanupExpiredPreparationResources(ctx context.Context) error 
 }
 
 func (s *Service) recycleOne(ctx context.Context, sb Sandbox, reason string) error {
-	locked, claimed, err := s.lockRecycle(ctx, sb)
+	locked, claimed, revokeEvent, err := s.lockRecycle(ctx, sb, reason == "image_security_revoked")
 	if err != nil {
 		return err
 	}
@@ -192,7 +239,29 @@ func (s *Service) recycleOne(ctx context.Context, sb Sandbox, reason string) err
 		return nil
 	}
 	sb = locked
+	if sb.imageSecurityRevoked {
+		reason = "image_security_revoked"
+		if revokeEvent.ID > 0 {
+			if err := s.publishSandboxLifecycleOutboxItem(ctx, revokeEvent); err != nil {
+				logging.ErrorContext(ctx, "sandbox image revocation event delivery failed", err, slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID), slog.Int64("outbox_id", revokeEvent.ID))
+			}
+		}
+		s.cancelDebouncedSave(sb.ID)
+		s.broadcastProgress(ctx, sb.TenantID, sb.ID, sb.Phase, sb.Status, logging.TraceFromContext(ctx))
+		accounts := append([]int64{sb.OwnerAccountID}, sb.SharedAccountIDs...)
+		if err := s.notifySandboxRevocation(ctx, sb.TenantID, sb.ID, accounts); err != nil {
+			logging.ErrorContext(ctx, "image-revoked sandbox session closure failed", err, slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID))
+		}
+	}
 	if err := s.withResourceLease(ctx, sb, func(ctx context.Context) error {
+		if sb.imageSecurityRevoked {
+			cleanupCtx, cancel := context.WithTimeout(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
+			defer cancel()
+			if sb.SnapshotRef != "" && sb.SnapshotExpireAt.After(timex.Now()) {
+				return s.orchestrator.StopComputeKeepSnapshot(cleanupCtx, sb)
+			}
+			return s.orchestrator.DestroySandboxResources(cleanupCtx, sb)
+		}
 		return s.recycleResources(ctx, sb, shouldPersistBeforeRecycle(sb))
 	}); err != nil {
 		return apperr.ErrSandboxRecycleFailed.WithCause(errors.Join(err, s.markCleanupFailed(ctx, sb, err)))
@@ -201,12 +270,15 @@ func (s *Service) recycleOne(ctx context.Context, sb Sandbox, reason string) err
 		return errors.Join(err, s.markCleanupFailed(ctx, sb, err))
 	}
 	s.broadcastProgress(ctx, sb.TenantID, sb.ID, sb.Phase, SandboxStatusDestroyed, logging.TraceFromContext(ctx))
-	s.drainSandboxRecycleOutboxBestEffort(ctx)
+	s.drainSandboxLifecycleOutboxBestEffort(ctx)
 	return nil
 }
 
 func (s *Service) recycleResources(ctx context.Context, sb Sandbox, persistWorkspace bool) error {
 	if persistWorkspace {
+		if _, err := s.admittedCompositionSnapshot(sb); err != nil {
+			return err
+		}
 		plan, err := cleanupPlanForSandbox(sb)
 		if err != nil {
 			return err
@@ -242,7 +314,7 @@ func (s *Service) recycleResources(ctx context.Context, sb Sandbox, persistWorks
 		if err != nil {
 			return apperr.ErrSandboxRecycleFailed.WithCause(err)
 		}
-		updated, err := s.persistSandboxSnapshot(ctx, sb, plan, result, nil)
+		updated, err := s.persistSandboxSnapshot(ctx, sb, plan, result)
 		if err != nil {
 			return err
 		}
@@ -263,10 +335,6 @@ func (s *Service) recycleResources(ctx context.Context, sb Sandbox, persistWorks
 }
 
 func (s *Service) completeRecycle(ctx context.Context, sb Sandbox, reason string) error {
-	detail, err := jsonBytes(map[string]any{"reason": reason})
-	if err != nil {
-		return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-	}
 	persistCtx, cancel := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
 	defer cancel()
 	return s.store.TenantTx(persistCtx, sb.TenantID, func(ctx context.Context, tx TxStore) error {
@@ -277,33 +345,30 @@ func (s *Service) completeRecycle(ctx context.Context, sb Sandbox, reason string
 		if !completed {
 			return apperr.ErrSandboxRecycleFailed.WithCause(errSandboxResourceLeaseLost)
 		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), sb.TenantID, sb.ID, EventTypeRecycle, detail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if _, err := tx.CreateSandboxRecycleOutbox(ctx, s.ids.Generate(), sb, reason, logging.TraceFromContext(ctx), timex.Now()); err != nil {
+		if _, err := tx.CreateSandboxLifecycleOutbox(ctx, s.ids.Generate(), sb, SandboxLifecycleEventRecycled, reason, logging.TraceFromContext(ctx), timex.Now()); err != nil {
 			return apperr.ErrSandboxRecycleEventPublishFailed.WithCause(err)
 		}
 		return s.writeSystemAudit(ctx, sb.TenantID, "sandbox.recycle", "sandbox", sb.ID, map[string]any{"reason": reason, "source_ref": sb.SourceRef})
 	})
 }
 
-// RunSandboxRecycleOutboxOnce 领取并发布沙箱回收事件,供后台任务和事务后补偿调用。
-func (s *Service) RunSandboxRecycleOutboxOnce(ctx context.Context) error {
-	limit, ok := intx.Int32(s.cfg.RecycleOutboxBatchSize)
-	if !ok || limit <= 0 || s.cfg.RecycleOutboxStaleMs <= 0 {
+// RunSandboxLifecycleOutboxOnce 领取并发布安全撤销和回收终态事件。
+func (s *Service) RunSandboxLifecycleOutboxOnce(ctx context.Context) error {
+	limit, ok := intx.Int32(s.cfg.LifecycleOutboxBatchSize)
+	if !ok || limit <= 0 || s.cfg.LifecycleOutboxStaleMs <= 0 {
 		return apperr.ErrSandboxRecycleEventPublishFailed
 	}
 	now := timex.Now()
 	staleBefore := now
-	leaseUntil := now.Add(time.Duration(s.cfg.RecycleOutboxStaleMs) * time.Millisecond)
-	var items []SandboxRecycleOutbox
+	leaseUntil := now.Add(time.Duration(s.cfg.LifecycleOutboxStaleMs) * time.Millisecond)
+	var items []SandboxLifecycleOutbox
 	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var err error
-		maxAttempts, ok := intx.Int32(s.cfg.RecycleOutboxMaxAttempts)
+		maxAttempts, ok := intx.Int32(s.cfg.LifecycleOutboxMaxAttempts)
 		if !ok || maxAttempts <= 0 {
 			return apperr.ErrSandboxRecycleEventPublishFailed
 		}
-		items, err = tx.ClaimPendingSandboxRecycleOutbox(ctx, limit, maxAttempts, staleBefore, leaseUntil)
+		items, err = tx.ClaimPendingSandboxLifecycleOutbox(ctx, limit, maxAttempts, staleBefore, leaseUntil)
 		if err != nil {
 			return apperr.ErrSandboxRecycleEventPublishFailed.WithCause(err)
 		}
@@ -313,27 +378,40 @@ func (s *Service) RunSandboxRecycleOutboxOnce(ctx context.Context) error {
 	}
 	var failures error
 	for _, item := range items {
-		if err := s.publishSandboxRecycleOutboxItem(ctx, item); err != nil {
-			logging.ErrorContext(ctx, "sandbox recycle outbox publish failed", err, slog.Int64("tenant_id", item.TenantID), slog.Int64("sandbox_id", item.SandboxID), slog.Int64("outbox_id", item.ID))
+		if err := s.publishSandboxLifecycleOutboxItem(ctx, item); err != nil {
+			logging.ErrorContext(ctx, "sandbox lifecycle outbox publish failed", err, slog.Int64("tenant_id", item.TenantID), slog.Int64("sandbox_id", item.SandboxID), slog.Int64("outbox_id", item.ID))
 			failures = errors.Join(failures, err)
 		}
 	}
 	return failures
 }
 
-func (s *Service) publishSandboxRecycleOutboxItem(ctx context.Context, item SandboxRecycleOutbox) error {
+func (s *Service) publishSandboxLifecycleOutboxItem(ctx context.Context, item SandboxLifecycleOutbox) error {
 	eventCtx := logging.WithTrace(ctx, item.TraceID)
-	payload := contracts.SandboxRecycledEvent{EventID: ids.Format(item.ID), TenantID: item.TenantID, TraceID: item.TraceID, SandboxID: item.SandboxID, SourceRef: item.SourceRef, ScopeRef: item.ScopeRef, Reason: item.Reason, RecycledAt: item.RecycledAt}
-	if err := s.bus.Publish(eventCtx, contracts.SubjectSandboxRecycled, payload); err != nil {
-		markErr := s.recordSandboxRecycleOutboxFailure(eventCtx, item, err)
+	var subject string
+	var payload any
+	switch item.EventType {
+	case SandboxLifecycleEventImageRevoked:
+		subject = contracts.SubjectSandboxImageRevoked
+		payload = contracts.SandboxImageRevokedEvent{EventID: ids.Format(item.ID), TenantID: item.TenantID, TraceID: item.TraceID, SandboxID: item.SandboxID, SourceRef: item.SourceRef, ScopeRef: item.ScopeRef, Reason: item.Reason, RevokedAt: item.OccurredAt}
+	case SandboxLifecycleEventRecycled:
+		subject = contracts.SubjectSandboxRecycled
+		payload = contracts.SandboxRecycledEvent{EventID: ids.Format(item.ID), TenantID: item.TenantID, TraceID: item.TraceID, SandboxID: item.SandboxID, SourceRef: item.SourceRef, ScopeRef: item.ScopeRef, Reason: item.Reason, RecycledAt: item.OccurredAt}
+	default:
+		err := fmt.Errorf("unsupported sandbox lifecycle event type %q", item.EventType)
+		markErr := s.recordSandboxLifecycleOutboxFailure(eventCtx, item, err)
+		return errors.Join(apperr.ErrSandboxRecycleEventPublishFailed.WithCause(err), markErr)
+	}
+	if err := s.bus.Publish(eventCtx, subject, payload); err != nil {
+		markErr := s.recordSandboxLifecycleOutboxFailure(eventCtx, item, err)
 		return apperr.ErrSandboxRecycleEventPublishFailed.WithCause(errors.Join(err, markErr))
 	}
-	return s.markSandboxRecycleOutboxPublished(eventCtx, item)
+	return s.markSandboxLifecycleOutboxPublished(eventCtx, item)
 }
 
-func (s *Service) markSandboxRecycleOutboxPublished(ctx context.Context, item SandboxRecycleOutbox) error {
+func (s *Service) markSandboxLifecycleOutboxPublished(ctx context.Context, item SandboxLifecycleOutbox) error {
 	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		_, err := tx.MarkSandboxRecycleOutboxPublished(ctx, item.TenantID, item.ID, item.LeaseToken)
+		_, err := tx.MarkSandboxLifecycleOutboxPublished(ctx, item.TenantID, item.ID, item.LeaseToken)
 		if err != nil {
 			return apperr.ErrSandboxRecycleEventPublishFailed.WithCause(err)
 		}
@@ -341,16 +419,16 @@ func (s *Service) markSandboxRecycleOutboxPublished(ctx context.Context, item Sa
 	})
 }
 
-func (s *Service) recordSandboxRecycleOutboxFailure(ctx context.Context, item SandboxRecycleOutbox, cause error) error {
+func (s *Service) recordSandboxLifecycleOutboxFailure(ctx context.Context, item SandboxLifecycleOutbox, cause error) error {
 	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		_, err := tx.MarkSandboxRecycleOutboxFailed(ctx, item.TenantID, item.ID, textx.TruncateRunes(logging.ErrorText(cause), 255), item.LeaseToken)
+		_, err := tx.MarkSandboxLifecycleOutboxFailed(ctx, item.TenantID, item.ID, textx.TruncateRunes(logging.ErrorText(cause), 255), item.LeaseToken)
 		return err
 	})
 }
 
-func (s *Service) drainSandboxRecycleOutboxBestEffort(ctx context.Context) {
-	if err := s.RunSandboxRecycleOutboxOnce(ctx); err != nil {
-		logging.ErrorContext(ctx, "sandbox recycle outbox drain failed", err)
+func (s *Service) drainSandboxLifecycleOutboxBestEffort(ctx context.Context) {
+	if err := s.RunSandboxLifecycleOutboxOnce(ctx); err != nil {
+		logging.ErrorContext(ctx, "sandbox lifecycle outbox drain failed", err)
 	}
 }
 
@@ -364,30 +442,125 @@ func shouldPersistBeforeRecycle(sb Sandbox) bool {
 	return sb.Phase == SandboxPhaseReady || sb.Phase == SandboxPhaseFullyReady
 }
 
-func (s *Service) lockRecycle(ctx context.Context, sb Sandbox) (Sandbox, bool, error) {
+func (s *Service) lockRecycle(ctx context.Context, sb Sandbox, requireRevoked bool) (Sandbox, bool, SandboxLifecycleOutbox, error) {
 	if sb.Status != SandboxStatusRecycling {
 		if err := validateStateTransition(sb.Status, SandboxStatusRecycling); err != nil {
-			return Sandbox{}, false, err
+			return Sandbox{}, false, SandboxLifecycleOutbox{}, err
 		}
 	}
 	leaseDuration := s.resourceLeaseDuration()
 	if leaseDuration <= 0 {
-		return Sandbox{}, false, apperr.ErrSandboxRecycleConfigInvalid
+		return Sandbox{}, false, SandboxLifecycleOutbox{}, apperr.ErrSandboxRecycleConfigInvalid
 	}
 	var claimed Sandbox
 	var acquired bool
+	var revokeEvent SandboxLifecycleOutbox
+	var revokedImage contracts.ImageClosureItem
+	_, revoked := imageSecurityDisposition(s.cfg, sb)
+	if requireRevoked && !revoked {
+		return Sandbox{}, false, SandboxLifecycleOutbox{}, nil
+	}
 	err := s.store.TenantTx(ctx, sb.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
-		claimed, acquired, err = tx.ClaimSandboxRecycle(ctx, sb.TenantID, sb.ID, sb.Status, leaseDuration)
+		if revoked {
+			current, err := tx.GetSandboxForUpdate(ctx, sb.TenantID, sb.ID)
+			if err != nil {
+				return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+			}
+			sb = current
+			revokedImage, revoked = imageSecurityDisposition(s.cfg, current)
+			if !revoked {
+				return nil
+			}
+			expectedStatus := current.Status
+			if current.imageSecurityRevoked {
+				pending, err := tx.GetSandboxImageRevocationOutbox(ctx, current.TenantID, current.ID)
+				if err != nil {
+					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+				}
+				maxAttempts, ok := intx.Int32(s.cfg.LifecycleOutboxMaxAttempts)
+				if !ok || maxAttempts <= 0 || s.cfg.LifecycleOutboxStaleMs <= 0 {
+					return apperr.ErrSandboxRecycleConfigInvalid
+				}
+				now := timex.Now()
+				switch pending.Status {
+				case LifecycleOutboxStatusPublished:
+				case LifecycleOutboxStatusPublishing:
+					if pending.LeaseUntil.After(now) {
+						return nil
+					}
+					fallthrough
+				case LifecycleOutboxStatusPending, LifecycleOutboxStatusFailed:
+					if pending.RetryCount < maxAttempts {
+						var eventClaimed bool
+						revokeEvent, eventClaimed, err = tx.ClaimSandboxLifecycleOutboxByID(
+							ctx, current.TenantID, pending.ID, maxAttempts, now,
+							now.Add(time.Duration(s.cfg.LifecycleOutboxStaleMs)*time.Millisecond))
+						if err != nil {
+							return apperr.ErrSandboxRecycleEventPublishFailed.WithCause(err)
+						}
+						if !eventClaimed {
+							return nil
+						}
+					}
+				default:
+					return apperr.ErrSandboxStatePersistFailed.WithCause(fmt.Errorf("unsupported sandbox image revocation outbox status %d", pending.Status))
+				}
+				claimed, acquired, err = tx.ClaimSandboxRecycle(ctx, current.TenantID, current.ID, expectedStatus, leaseDuration, false)
+				if err != nil {
+					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+				}
+				return nil
+			}
+			claimed, acquired, err = tx.ClaimSandboxRecycle(ctx, current.TenantID, current.ID, expectedStatus, leaseDuration, true)
+			if err != nil {
+				return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+			}
+			if !acquired {
+				return nil
+			}
+			outboxID := s.ids.Generate()
+			if _, err := tx.CreateSandboxLifecycleOutbox(ctx, outboxID, claimed, SandboxLifecycleEventImageRevoked, "image_security_revoked", logging.TraceFromContext(ctx), timex.Now()); err != nil {
+				return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+			}
+			maxAttempts, ok := intx.Int32(s.cfg.LifecycleOutboxMaxAttempts)
+			if !ok || maxAttempts <= 0 || s.cfg.LifecycleOutboxStaleMs <= 0 {
+				return apperr.ErrSandboxRecycleConfigInvalid
+			}
+			now := timex.Now()
+			var eventClaimed bool
+			revokeEvent, eventClaimed, err = tx.ClaimSandboxLifecycleOutboxByID(
+				ctx, claimed.TenantID, outboxID, maxAttempts, now,
+				now.Add(time.Duration(s.cfg.LifecycleOutboxStaleMs)*time.Millisecond))
+			if err != nil {
+				return apperr.ErrSandboxRecycleEventPublishFailed.WithCause(err)
+			}
+			if !eventClaimed {
+				return apperr.ErrSandboxRecycleEventPublishFailed.WithCause(fmt.Errorf("new image revocation event could not be claimed"))
+			}
+			return s.writeSystemAudit(ctx, claimed.TenantID, "sandbox.image_security_revoke", "sandbox", claimed.ID, map[string]any{"image_url": revokedImage.ImageURL, "composition_digest": claimed.CompositionDigest})
+		}
+		claimed, acquired, err = tx.ClaimSandboxRecycle(ctx, sb.TenantID, sb.ID, sb.Status, leaseDuration, false)
 		if err != nil {
 			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 		}
 		return nil
 	})
 	if err != nil {
-		return Sandbox{}, false, err
+		return Sandbox{}, false, SandboxLifecycleOutbox{}, err
 	}
-	return claimed, acquired, nil
+	return claimed, acquired, revokeEvent, nil
+}
+
+func imageSecurityDisposition(cfg config.SandboxConfig, sb Sandbox) (contracts.ImageClosureItem, bool) {
+	if sb.imageSecurityRevoked {
+		return contracts.ImageClosureItem{}, true
+	}
+	snapshot, err := verifiedCompositionSnapshot(sb)
+	if err != nil || validateCompositionImageClosure(snapshot) != nil {
+		return contracts.ImageClosureItem{}, true
+	}
+	return firstUnadmittedImage(cfg, snapshot.ImageClosure)
 }
 
 func (s *Service) withResourceLease(ctx context.Context, sb Sandbox, run func(context.Context) error) error {
@@ -429,21 +602,14 @@ func (s *Service) markCleanupFailed(ctx context.Context, sb Sandbox, cause error
 	if sb.Status == SandboxStatusDestroyed {
 		stage = "snapshot_cleanup"
 	}
-	detail, err := jsonBytes(map[string]any{"stage": stage, "error": logging.ErrorText(cause)})
-	if err != nil {
-		logging.ErrorContext(ctx, "sandbox recycle failure detail encode failed", err, slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID))
-		return err
-	}
+	logging.ErrorContext(ctx, "sandbox cleanup failed", apperr.AsAppError(cause), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID), slog.String("stage", stage))
 	persistCtx, cancel := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
 	defer cancel()
 	var released bool
-	err = s.store.TenantTx(persistCtx, sb.TenantID, func(ctx context.Context, tx TxStore) error {
+	err := s.store.TenantTx(persistCtx, sb.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
 		released, err = tx.ReleaseSandboxResourceLease(ctx, sb.TenantID, sb.ID, sb.resourceLeaseToken)
-		if err != nil || !released {
-			return err
-		}
-		return tx.CreateSandboxEvent(ctx, s.ids.Generate(), sb.TenantID, sb.ID, EventTypeError, detail)
+		return err
 	})
 	if err != nil {
 		logging.ErrorContext(persistCtx, "sandbox recycle failure mark failed", apperr.AsAppError(err), slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID))

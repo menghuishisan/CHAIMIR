@@ -49,9 +49,6 @@ func (s *Service) CreateBoundSession(ctx context.Context, req contracts.SimCreat
 		if err := s.requireSessionModules(ctx, req.TenantID, req.SourceRef); err != nil {
 			return err
 		}
-		if err := s.validateSessionSharedAccounts(ctx, req.TenantID, sharedAccountIDs); err != nil {
-			return err
-		}
 		pkg, err := s.runnablePackage(ctx, tx, req.PackageCode, req.Version)
 		if err != nil {
 			return err
@@ -69,7 +66,7 @@ func (s *Service) CreateBoundSession(ctx context.Context, req contracts.SimCreat
 				return apperr.ErrSimBackendComputeUnavailable.WithCause(fmt.Errorf("租户 %d 隔离执行会话已达上限 %d", req.TenantID, s.maxIsolatedSessionsPerTenant))
 			}
 		}
-		session, err := tx.CreateSession(ctx, Session{ID: s.ids.Generate(), TenantID: req.TenantID, PackageID: pkg.ID, SourceRef: req.SourceRef, ScopeRef: req.ScopeRef, OwnerAccountID: req.OwnerAccountID, SharedAccountIDs: sharedAccountIDs, Seed: req.Seed, InitParams: initParams, Compute: pkg.Compute})
+		session, err := tx.CreateSession(ctx, Session{ID: s.ids.Generate(), TenantID: req.TenantID, PackageID: pkg.ID, SourceRef: req.SourceRef, ScopeRef: req.ScopeRef, OwnerAccountID: req.OwnerAccountID, SharedAccountIDs: sharedAccountIDs, Seed: req.Seed, InitParams: initParams})
 		if err != nil {
 			return apperr.ErrSimSessionInvalid.WithCause(err)
 		}
@@ -82,31 +79,6 @@ func (s *Service) CreateBoundSession(ctx context.Context, req contracts.SimCreat
 		return contracts.SimSessionInfo{}, err
 	}
 	return out, nil
-}
-
-// validateSessionSharedAccounts 确认共享账号真实存在且全部属于目标租户,弥补数组字段无法声明逐元素外键的限制。
-func (s *Service) validateSessionSharedAccounts(ctx context.Context, tenantID int64, accountIDs []int64) error {
-	if len(accountIDs) == 0 {
-		return nil
-	}
-	accounts, err := s.identity.BatchGetAccounts(ctx, tenantID, accountIDs)
-	if err != nil {
-		return apperr.ErrSimSessionInvalid.WithCause(err)
-	}
-	want := make(map[int64]struct{}, len(accountIDs))
-	for _, accountID := range accountIDs {
-		want[accountID] = struct{}{}
-	}
-	for _, account := range accounts {
-		if account.TenantID != tenantID {
-			return apperr.ErrSimSessionInvalid
-		}
-		delete(want, account.AccountID)
-	}
-	if len(want) != 0 {
-		return apperr.ErrSimSessionInvalid
-	}
-	return nil
 }
 
 // GetReplay 返回可复现的 seed、参数与操作序列。
@@ -180,11 +152,11 @@ func (s *Service) UpdateSessionAuthorizedAccounts(ctx context.Context, req contr
 		if err != nil {
 			return err
 		}
-		if err := s.validateSessionSharedAccounts(ctx, req.TenantID, accountIDs); err != nil {
-			return err
-		}
-		_, err = tx.UpdateSessionAuthorizedAccounts(ctx, req.TenantID, req.SessionID, req.SourceRef, accountIDs)
+		err = tx.ReplaceSessionAuthorizedAccounts(ctx, req.TenantID, req.SessionID, accountIDs)
 		if err != nil {
+			if errors.Is(err, apperr.ErrSimSessionInvalid) {
+				return err
+			}
 			return apperr.ErrSimSessionStateInvalid.WithCause(err)
 		}
 		return nil

@@ -33,10 +33,14 @@ env_keys:
   secret: []
 capabilities:
   provides:
-    - chain-runtime
-    - sui-localnet
-    - move-dev
-    - sui-faucet
+    - name: chain-runtime
+      version: "1"
+    - name: sui-localnet
+      version: "1"
+    - name: move-dev
+      version: "1"
+    - name: sui-faucet
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

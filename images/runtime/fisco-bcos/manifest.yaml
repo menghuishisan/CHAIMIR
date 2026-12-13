@@ -41,8 +41,10 @@ env_keys:
   secret: []
 capabilities:
   provides:
-    - chain-runtime
-    - fisco-node
+    - name: chain-runtime
+      version: "1"
+    - name: fisco-node
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

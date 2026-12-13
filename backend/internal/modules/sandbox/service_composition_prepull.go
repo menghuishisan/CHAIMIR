@@ -11,10 +11,10 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/prepull"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 )
 
@@ -51,7 +51,7 @@ func (s *Service) prepullComposition(ctx context.Context, digest string, systemA
 		if err != nil {
 			return apperr.ErrSandboxImagePrepullParamInvalid.WithCause(err)
 		}
-		if err := jsonx.DecodeStrictKnownFields(raw, &snapshot); err != nil {
+		if err := jsonvalue.DecodeKnownFields(raw, &snapshot); err != nil {
 			return apperr.ErrSandboxImagePrepullParamInvalid.WithCause(err)
 		}
 		canonical, err := contracts.CanonicalSnapshotDigest(snapshot)
@@ -61,17 +61,9 @@ func (s *Service) prepullComposition(ctx context.Context, digest string, systemA
 		if _, err := s.loadSnapshotPlan(ctx, tx, snapshot, false); err != nil {
 			return err
 		}
-		specs, err = prepullImageSpecsForSnapshot(snapshot)
+		specs, err = prepullImageSpecs(snapshot.ImageClosure)
 		if err != nil {
 			return apperr.ErrSandboxImageAttestationInvalid.WithCause(err)
-		}
-		if len(specs) == 0 {
-			return apperr.ErrSandboxImageAttestationInvalid
-		}
-		for _, spec := range specs {
-			if s.cfg.AttestedDigest(spec.ImageURL) == "" {
-				return apperr.ErrSandboxImageAttestationInvalid
-			}
 		}
 		existing, err := tx.GetCompositionPrepullForUpdate(ctx, target.Key, digest)
 		if err != nil && !db.IsNoRows(err) {
@@ -80,12 +72,8 @@ func (s *Service) prepullComposition(ctx context.Context, digest string, systemA
 		if err == nil {
 			switch existing.Status {
 			case ImagePrepullSucceeded:
-				var recordedClosure []contracts.ImageClosureItem
-				if jsonx.DecodeStrictKnownFields(existing.ImageClosure, &recordedClosure) == nil && contracts.EqualImageClosure(recordedClosure, snapshot.ImageClosure) {
-					// 成功证明由冻结组合和目标键共同拥有；同一组合重复请求只观察并复用，不重建 DaemonSet。
-					attempt, joined = existing, true
-					return nil
-				}
+				attempt, joined = existing, true
+				return nil
 			case ImagePrepullRunning:
 				if time.Now().Before(existing.StartedAt.Add(budget)) {
 					attempt, joined = existing, true
@@ -93,15 +81,11 @@ func (s *Service) prepullComposition(ctx context.Context, digest string, systemA
 				}
 			}
 		}
-		detail, err := prepullAttemptDetail("starting", attemptID, PrepullResult{}, prepullImageURLs(specs), nil)
+		detail, err := prepullAttemptDetail("starting", PrepullResult{}, nil)
 		if err != nil {
 			return err
 		}
-		closure, err := json.Marshal(snapshot.ImageClosure)
-		if err != nil {
-			return err
-		}
-		attempt, err = tx.StartCompositionPrepull(ctx, s.ids.Generate(), target.Key, digest, attemptID, closure, detail, time.Now().Add(-budget))
+		attempt, err = tx.StartCompositionPrepull(ctx, target.Key, digest, attemptID, detail, time.Now().Add(-budget))
 		// 首次并发插入由唯一键和条件写入仲裁，不用不存在的证明行充当锁。
 		if db.IsNoRows(err) {
 			attempt, err = tx.GetCompositionPrepullForUpdate(ctx, target.Key, digest)
@@ -132,14 +116,13 @@ func (s *Service) prepullComposition(ctx context.Context, digest string, systemA
 	}()
 	operationCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), attempt.StartedAt.Add(timeDurationSeconds(s.cfg.PrepullTimeoutSeconds)))
 	defer cancel()
-	imageURLs := prepullImageURLs(specs)
 	progress := func(result PrepullResult) error {
-		detail, err := prepullAttemptDetail("running", attemptID, result, imageURLs, nil)
+		detail, err := prepullAttemptDetail("running", result, nil)
 		if err != nil {
 			return err
 		}
 		return s.store.PlatformTx(operationCtx, func(ctx context.Context, tx TxStore) error {
-			_, err := tx.UpdateCompositionPrepull(ctx, target.Key, digest, attemptID, ImagePrepullRunning, result.DaemonSet, result.DesiredNodes, result.ReadyNodes, detail)
+			_, err := tx.UpdateCompositionPrepull(ctx, target.Key, digest, attemptID, ImagePrepullRunning, result.DesiredNodes, result.ReadyNodes, detail)
 			return err
 		})
 	}
@@ -160,11 +143,11 @@ func (s *Service) prepullComposition(ctx context.Context, digest string, systemA
 		if execErr != nil {
 			status, stage = ImagePrepullFailed, "failed"
 		}
-		detail, err := prepullAttemptDetail(stage, attemptID, result, imageURLs, execErr)
+		detail, err := prepullAttemptDetail(stage, result, execErr)
 		if err != nil {
 			return err
 		}
-		updated, err := tx.UpdateCompositionPrepull(ctx, target.Key, digest, attemptID, status, result.DaemonSet, result.DesiredNodes, result.ReadyNodes, detail)
+		updated, err := tx.UpdateCompositionPrepull(ctx, target.Key, digest, attemptID, status, result.DesiredNodes, result.ReadyNodes, detail)
 		if err != nil {
 			return err
 		}
@@ -215,9 +198,9 @@ func (s *Service) waitCompositionPrepull(ctx context.Context, attempt Compositio
 func (s *Service) auditCompositionPrepull(ctx context.Context, attempt CompositionPrepull, systemAudit, joined bool) error {
 	detail := map[string]any{"composition_digest": attempt.CompositionDigest, "target_key": attempt.TargetKey, "prepull_status": attempt.Status, "attempt_id": attempt.AttemptID, "joined": joined}
 	if systemAudit {
-		return s.writeSystemAudit(ctx, 0, "sandbox.composition.prepull", "sandbox_composition", attempt.ID, detail)
+		return s.writeSystemAudit(ctx, 0, "sandbox.composition.prepull", "sandbox_composition", 0, detail)
 	}
-	return s.writeAuditFromContext(ctx, 0, "sandbox.composition.prepull", "sandbox_composition", attempt.ID, detail)
+	return s.writeAuditFromContext(ctx, 0, "sandbox.composition.prepull", "sandbox_composition", 0, detail)
 }
 
 // PrepareCompositions 为实验和竞赛发布准备冻结组合，每个摘要只执行一次。
@@ -232,6 +215,44 @@ func (s *Service) PrepareCompositions(ctx context.Context, digests []string) err
 		}
 	}
 	return nil
+}
+
+// ValidateCompositionPublication retains catalog locks until the caller commits publication.
+func (s *Service) ValidateCompositionPublication(ctx context.Context, tenantID int64, digests []string) error {
+	if tenantID <= 0 {
+		return apperr.ErrSandboxCreateRequestInvalid
+	}
+	unique, err := uniqueCompositionDigests(digests)
+	if err != nil {
+		return apperr.ErrSandboxImagePrepullParamInvalid.WithCause(err)
+	}
+	return s.store.JoinTenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		for _, digest := range unique {
+			raw, err := tx.GetCompositionSnapshot(ctx, digest)
+			if err != nil {
+				return apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
+			}
+			snapshot, err := verifiedCompositionSnapshot(Sandbox{CompositionDigest: digest, CompositionSnapshot: raw})
+			if err != nil {
+				return apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
+			}
+			plan, err := s.loadPreparedSnapshotPlan(ctx, tx, snapshot)
+			if err != nil {
+				return err
+			}
+			for _, runtime := range plan.Runtimes {
+				if !canPrepareRuntime(runtime.Runtime.Status) || runtime.Image.Status != RuntimeImageStatusAvailable {
+					return apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("冻结组合引用已下架的运行时或镜像，不能新发布: composition_digest=%s runtime_id=%d image_id=%d", digest, runtime.Runtime.ID, runtime.Image.ID))
+				}
+			}
+			for _, tool := range plan.Tools {
+				if tool.Status != ToolStatusAvailable {
+					return apperr.ErrSandboxToolIncompatible.WithCause(fmt.Errorf("冻结组件已下架，不能新发布: composition_digest=%s component_id=%d", digest, tool.ID))
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func uniqueCompositionDigests(values []string) ([]string, error) {
@@ -250,22 +271,15 @@ func uniqueCompositionDigests(values []string) ([]string, error) {
 	return out, nil
 }
 
-func prepullAttemptDetail(stage, attemptID string, result PrepullResult, imageURLs []string, cause error) ([]byte, error) {
-	detail := map[string]any{"stage": stage, "attempt_id": attemptID, "daemonset": result.DaemonSet, "desired_nodes": result.DesiredNodes, "ready_nodes": result.ReadyNodes, "image_count": len(imageURLs), "images": imageURLs, "execution": json.RawMessage(result.Detail)}
+func prepullAttemptDetail(stage string, result PrepullResult, cause error) ([]byte, error) {
+	detail := map[string]any{"stage": stage, "execution": json.RawMessage(result.Detail)}
 	if cause != nil {
 		detail["error"] = logging.SanitizeError(cause.Error())
 	}
 	return jsonBytes(detail)
 }
 
-func prepullImageSpecsForSnapshot(snapshot contracts.SandboxCompositionSnapshot) ([]PrepullImageSpec, error) {
-	closure, err := BuildImageClosure(snapshot)
-	if err != nil {
-		return nil, err
-	}
-	if !contracts.EqualImageClosure(closure, snapshot.ImageClosure) {
-		return nil, fmt.Errorf("组合镜像闭包与冻结工作负载不一致")
-	}
+func prepullImageSpecs(closure []contracts.ImageClosureItem) ([]PrepullImageSpec, error) {
 	specs := make([]PrepullImageSpec, 0, len(closure))
 	for _, item := range closure {
 		spec := PrepullImageSpec{ImageURL: item.ImageURL, Command: item.PrepullCommand, Hold: item.PrepullHold}
@@ -274,7 +288,7 @@ func prepullImageSpecsForSnapshot(snapshot contracts.SandboxCompositionSnapshot)
 		}
 		specs = append(specs, spec)
 	}
-	specs, err = prepull.Collect(specs)
+	specs, err := prepull.Collect(specs)
 	if err != nil {
 		return nil, err
 	}

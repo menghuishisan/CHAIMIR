@@ -14,8 +14,7 @@ import (
 const countContentItems = `-- name: CountContentItems :one
 SELECT COUNT(*)::bigint
 FROM content_item
-WHERE deleted_at IS NULL
-  AND (tenant_id = $1 OR ($11::boolean AND visibility = 3 AND status = 2))
+WHERE (tenant_id = $1 OR ($11::boolean AND visibility = 3 AND status = 2))
   AND ($2::smallint = 0 OR type = $2)
   AND ($3::bigint = 0 OR category_id = $3)
   AND ($4::smallint = 0 OR difficulty = $4)
@@ -64,7 +63,7 @@ func (q *Queries) CountContentItems(ctx context.Context, arg CountContentItemsPa
 }
 
 const countPapers = `-- name: CountPapers :one
-SELECT COUNT(*)::bigint FROM paper WHERE tenant_id = $1 AND deleted_at IS NULL
+SELECT COUNT(*)::bigint FROM paper WHERE tenant_id = $1
 `
 
 func (q *Queries) CountPapers(ctx context.Context, tenantID int64) (int64, error) {
@@ -77,7 +76,7 @@ func (q *Queries) CountPapers(ctx context.Context, tenantID int64) (int64, error
 const countPapersByGenMode = `-- name: CountPapersByGenMode :many
 SELECT gen_mode, COUNT(*)::bigint AS count
 FROM paper
-WHERE tenant_id = $1 AND deleted_at IS NULL
+WHERE tenant_id = $1
 GROUP BY gen_mode
 ORDER BY gen_mode
 `
@@ -110,8 +109,7 @@ func (q *Queries) CountPapersByGenMode(ctx context.Context, tenantID int64) ([]C
 const countSharedContentItemsByType = `-- name: CountSharedContentItemsByType :many
 SELECT type, COUNT(*)::bigint AS count
 FROM content_item
-WHERE deleted_at IS NULL
-  AND visibility = 3 AND status = 2
+WHERE visibility = 3 AND status = 2
   AND ($1::text = '' OR title ILIKE '%' || $1::text || '%' OR code ILIKE '%' || $1::text || '%')
 GROUP BY type
 `
@@ -143,12 +141,12 @@ func (q *Queries) CountSharedContentItemsByType(ctx context.Context, keyword str
 }
 
 const createContentCategory = `-- name: CreateContentCategory :one
-INSERT INTO content_category (id, tenant_id, parent_id, name, sort, created_at, updated_at, deleted_at)
-SELECT $1, $2, $3, $4, $5, now(), now(), NULL
+INSERT INTO content_category (id, tenant_id, parent_id, name, sort)
+SELECT $1, $2, $3, $4, $5
 WHERE $3::bigint IS NULL OR ($3 <> $1 AND EXISTS (
-    SELECT 1 FROM content_category WHERE tenant_id = $2 AND id = $3 AND deleted_at IS NULL
+    SELECT 1 FROM content_category WHERE tenant_id = $2 AND id = $3
 ))
-RETURNING id, tenant_id, parent_id, name, sort, created_at, updated_at, deleted_at
+RETURNING id, tenant_id, parent_id, name, sort
 `
 
 type CreateContentCategoryParams struct {
@@ -174,18 +172,15 @@ func (q *Queries) CreateContentCategory(ctx context.Context, arg CreateContentCa
 		&i.ParentID,
 		&i.Name,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const createContentItem = `-- name: CreateContentItem :one
-INSERT INTO content_item (id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, body, sensitive_fields, created_at, updated_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, $15, $16, $17, now(), now(), NULL)
-ON CONFLICT (tenant_id, code, version) WHERE deleted_at IS NULL DO NOTHING
-RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
+INSERT INTO content_item (id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, version_hash, body, sensitive_fields, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, decode($15::text, 'hex'), $16, $17, now(), now())
+ON CONFLICT (tenant_id, code, version)  DO NOTHING
+RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = content_item.tenant_id AND u.item_id = content_item.id) AS usage_count, encode(version_hash, 'hex') AS version_hash, created_at, updated_at
 `
 
 type CreateContentItemParams struct {
@@ -227,7 +222,6 @@ type CreateContentItemRow struct {
 	VersionHash     string             `json:"version_hash"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) CreateContentItem(ctx context.Context, arg CreateContentItemParams) (CreateContentItemRow, error) {
@@ -270,56 +264,14 @@ func (q *Queries) CreateContentItem(ctx context.Context, arg CreateContentItemPa
 		&i.VersionHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
-	)
-	return i, err
-}
-
-const createContentUsageRef = `-- name: CreateContentUsageRef :one
-INSERT INTO content_usage_ref (id, tenant_id, item_id, item_code, item_version, source_scope, source_ref, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-ON CONFLICT (tenant_id, source_scope, source_ref, item_code, item_version) DO UPDATE SET item_id = EXCLUDED.item_id
-RETURNING id, tenant_id, item_id, item_code, item_version, source_scope, source_ref, created_at
-`
-
-type CreateContentUsageRefParams struct {
-	ID          int64  `json:"id"`
-	TenantID    int64  `json:"tenant_id"`
-	ItemID      int64  `json:"item_id"`
-	ItemCode    string `json:"item_code"`
-	ItemVersion string `json:"item_version"`
-	SourceScope string `json:"source_scope"`
-	SourceRef   string `json:"source_ref"`
-}
-
-func (q *Queries) CreateContentUsageRef(ctx context.Context, arg CreateContentUsageRefParams) (ContentUsageRef, error) {
-	row := q.db.QueryRow(ctx, createContentUsageRef,
-		arg.ID,
-		arg.TenantID,
-		arg.ItemID,
-		arg.ItemCode,
-		arg.ItemVersion,
-		arg.SourceScope,
-		arg.SourceRef,
-	)
-	var i ContentUsageRef
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.ItemID,
-		&i.ItemCode,
-		&i.ItemVersion,
-		&i.SourceScope,
-		&i.SourceRef,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const createPaper = `-- name: CreatePaper :one
-INSERT INTO paper (id, tenant_id, name, author_id, gen_mode, gen_criteria, created_at, updated_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, $6, now(), now(), NULL)
-RETURNING id, tenant_id, name, author_id, gen_mode, gen_criteria, created_at, updated_at, deleted_at
+INSERT INTO paper (id, tenant_id, name, author_id, gen_mode, gen_criteria, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, now())
+RETURNING id, tenant_id, name, author_id, gen_mode, gen_criteria, created_at
 `
 
 type CreatePaperParams struct {
@@ -349,59 +301,49 @@ func (q *Queries) CreatePaper(ctx context.Context, arg CreatePaperParams) (Paper
 		&i.GenMode,
 		&i.GenCriteria,
 		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const createPaperItem = `-- name: CreatePaperItem :one
-INSERT INTO paper_item (id, tenant_id, paper_id, item_code, item_version, score, seq, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-RETURNING id, tenant_id, paper_id, item_code, item_version, score, seq, created_at
+INSERT INTO paper_item (tenant_id, paper_id, item_id, score, seq)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING tenant_id, paper_id, item_id, score, seq
 `
 
 type CreatePaperItemParams struct {
-	ID          int64  `json:"id"`
-	TenantID    int64  `json:"tenant_id"`
-	PaperID     int64  `json:"paper_id"`
-	ItemCode    string `json:"item_code"`
-	ItemVersion string `json:"item_version"`
-	Score       int32  `json:"score"`
-	Seq         int32  `json:"seq"`
+	TenantID int64 `json:"tenant_id"`
+	PaperID  int64 `json:"paper_id"`
+	ItemID   int64 `json:"item_id"`
+	Score    int32 `json:"score"`
+	Seq      int32 `json:"seq"`
 }
 
 func (q *Queries) CreatePaperItem(ctx context.Context, arg CreatePaperItemParams) (PaperItem, error) {
 	row := q.db.QueryRow(ctx, createPaperItem,
-		arg.ID,
 		arg.TenantID,
 		arg.PaperID,
-		arg.ItemCode,
-		arg.ItemVersion,
+		arg.ItemID,
 		arg.Score,
 		arg.Seq,
 	)
 	var i PaperItem
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.PaperID,
-		&i.ItemCode,
-		&i.ItemVersion,
+		&i.ItemID,
 		&i.Score,
 		&i.Seq,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const deleteContentCategory = `-- name: DeleteContentCategory :one
-UPDATE content_category AS c
-SET deleted_at = now(), updated_at = now()
-WHERE c.tenant_id = $1 AND c.id = $2 AND c.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM content_category child WHERE child.tenant_id = c.tenant_id AND child.parent_id = c.id AND child.deleted_at IS NULL)
-  AND NOT EXISTS (SELECT 1 FROM content_item i WHERE i.tenant_id = c.tenant_id AND i.category_id = c.id AND i.deleted_at IS NULL)
-RETURNING c.id, c.tenant_id, c.parent_id, c.name, c.sort, c.created_at, c.updated_at, c.deleted_at
+DELETE FROM content_category AS c
+WHERE c.tenant_id = $1 AND c.id = $2
+  AND NOT EXISTS (SELECT 1 FROM content_category child WHERE child.tenant_id = c.tenant_id AND child.parent_id = c.id)
+  AND NOT EXISTS (SELECT 1 FROM content_item i WHERE i.tenant_id = c.tenant_id AND i.category_id = c.id)
+RETURNING c.id, c.tenant_id, c.parent_id, c.name, c.sort
 `
 
 type DeleteContentCategoryParams struct {
@@ -418,27 +360,66 @@ func (q *Queries) DeleteContentCategory(ctx context.Context, arg DeleteContentCa
 		&i.ParentID,
 		&i.Name,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
-const deleteContentUsageRefsBySource = `-- name: DeleteContentUsageRefsBySource :exec
-DELETE FROM content_usage_ref
-WHERE tenant_id = $1 AND source_scope = $2 AND source_ref = $3
+const deleteDraftContentItem = `-- name: DeleteDraftContentItem :one
+DELETE FROM content_item
+WHERE content_item.tenant_id = $1 AND content_item.id = $2 AND content_item.status = 1 AND NOT EXISTS (SELECT 1 FROM content_usage_ref u WHERE u.tenant_id = content_item.tenant_id AND u.item_id = content_item.id)
+RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = content_item.tenant_id AND u.item_id = content_item.id) AS usage_count, encode(version_hash, 'hex') AS version_hash, created_at, updated_at
 `
 
-type DeleteContentUsageRefsBySourceParams struct {
-	TenantID    int64  `json:"tenant_id"`
-	SourceScope string `json:"source_scope"`
-	SourceRef   string `json:"source_ref"`
+type DeleteDraftContentItemParams struct {
+	TenantID int64 `json:"tenant_id"`
+	ID       int64 `json:"id"`
 }
 
-func (q *Queries) DeleteContentUsageRefsBySource(ctx context.Context, arg DeleteContentUsageRefsBySourceParams) error {
-	_, err := q.db.Exec(ctx, deleteContentUsageRefsBySource, arg.TenantID, arg.SourceScope, arg.SourceRef)
-	return err
+type DeleteDraftContentItemRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) DeleteDraftContentItem(ctx context.Context, arg DeleteDraftContentItemParams) (DeleteDraftContentItemRow, error) {
+	row := q.db.QueryRow(ctx, deleteDraftContentItem, arg.TenantID, arg.ID)
+	var i DeleteDraftContentItemRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Code,
+		&i.Version,
+		&i.Type,
+		&i.Title,
+		&i.CategoryID,
+		&i.Difficulty,
+		&i.Tags,
+		&i.KnowledgePoints,
+		&i.AuthorID,
+		&i.AuthorType,
+		&i.Visibility,
+		&i.Status,
+		&i.UsageCount,
+		&i.VersionHash,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const deletePaperItems = `-- name: DeletePaperItems :exec
@@ -458,8 +439,8 @@ func (q *Queries) DeletePaperItems(ctx context.Context, arg DeletePaperItemsPara
 const deprecateContentItem = `-- name: DeprecateContentItem :one
 UPDATE content_item
 SET status = 3, updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND status = 2 AND deleted_at IS NULL
-RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
+WHERE content_item.tenant_id = $1 AND content_item.id = $2 AND content_item.status = 2
+RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = content_item.tenant_id AND u.item_id = content_item.id) AS usage_count, encode(version_hash, 'hex') AS version_hash, created_at, updated_at
 `
 
 type DeprecateContentItemParams struct {
@@ -486,7 +467,6 @@ type DeprecateContentItemRow struct {
 	VersionHash     string             `json:"version_hash"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) DeprecateContentItem(ctx context.Context, arg DeprecateContentItemParams) (DeprecateContentItemRow, error) {
@@ -511,13 +491,12 @@ func (q *Queries) DeprecateContentItem(ctx context.Context, arg DeprecateContent
 		&i.VersionHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const getActiveContentCategory = `-- name: GetActiveContentCategory :one
-SELECT id FROM content_category WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+SELECT id FROM content_category WHERE tenant_id = $1 AND id = $2
 `
 
 type GetActiveContentCategoryParams struct {
@@ -533,9 +512,9 @@ func (q *Queries) GetActiveContentCategory(ctx context.Context, arg GetActiveCon
 }
 
 const getContentItemForUpdate = `-- name: GetContentItemForUpdate :one
-SELECT id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
+SELECT id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = content_item.tenant_id AND u.item_id = content_item.id) AS usage_count, encode(version_hash, 'hex') AS version_hash, created_at, updated_at
 FROM content_item
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE content_item.tenant_id = $1 AND content_item.id = $2
 FOR UPDATE
 `
 
@@ -563,7 +542,6 @@ type GetContentItemForUpdateRow struct {
 	VersionHash     string             `json:"version_hash"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) GetContentItemForUpdate(ctx context.Context, arg GetContentItemForUpdateParams) (GetContentItemForUpdateRow, error) {
@@ -588,16 +566,15 @@ func (q *Queries) GetContentItemForUpdate(ctx context.Context, arg GetContentIte
 		&i.VersionHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const getContentItemWithBodyByID = `-- name: GetContentItemWithBodyByID :one
-SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, i.usage_count, i.version_hash, i.created_at, i.updated_at, i.deleted_at,
+SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = i.tenant_id AND u.item_id = i.id) AS usage_count, encode(i.version_hash, 'hex') AS version_hash, i.created_at, i.updated_at,
        i.body, i.sensitive_fields
 FROM content_item i
-WHERE i.tenant_id = $1 AND i.id = $2 AND i.deleted_at IS NULL
+WHERE i.tenant_id = $1 AND i.id = $2
 `
 
 type GetContentItemWithBodyByIDParams struct {
@@ -605,119 +582,7 @@ type GetContentItemWithBodyByIDParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) GetContentItemWithBodyByID(ctx context.Context, arg GetContentItemWithBodyByIDParams) (ContentItem, error) {
-	row := q.db.QueryRow(ctx, getContentItemWithBodyByID, arg.TenantID, arg.ID)
-	var i ContentItem
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.Code,
-		&i.Version,
-		&i.Type,
-		&i.Title,
-		&i.CategoryID,
-		&i.Difficulty,
-		&i.Tags,
-		&i.KnowledgePoints,
-		&i.AuthorID,
-		&i.AuthorType,
-		&i.Visibility,
-		&i.Status,
-		&i.UsageCount,
-		&i.VersionHash,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
-		&i.Body,
-		&i.SensitiveFields,
-	)
-	return i, err
-}
-
-const getContentItemWithBodyByRef = `-- name: GetContentItemWithBodyByRef :one
-SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, i.usage_count, i.version_hash, i.created_at, i.updated_at, i.deleted_at,
-       i.body, i.sensitive_fields
-FROM content_item i
-WHERE i.code = $1 AND i.version = $2 AND i.tenant_id = $3 AND i.deleted_at IS NULL
-`
-
-type GetContentItemWithBodyByRefParams struct {
-	Code     string `json:"code"`
-	Version  string `json:"version"`
-	TenantID int64  `json:"tenant_id"`
-}
-
-func (q *Queries) GetContentItemWithBodyByRef(ctx context.Context, arg GetContentItemWithBodyByRefParams) (ContentItem, error) {
-	row := q.db.QueryRow(ctx, getContentItemWithBodyByRef, arg.Code, arg.Version, arg.TenantID)
-	var i ContentItem
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.Code,
-		&i.Version,
-		&i.Type,
-		&i.Title,
-		&i.CategoryID,
-		&i.Difficulty,
-		&i.Tags,
-		&i.KnowledgePoints,
-		&i.AuthorID,
-		&i.AuthorType,
-		&i.Visibility,
-		&i.Status,
-		&i.UsageCount,
-		&i.VersionHash,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
-		&i.Body,
-		&i.SensitiveFields,
-	)
-	return i, err
-}
-
-const getPaper = `-- name: GetPaper :one
-SELECT id, tenant_id, name, author_id, gen_mode, gen_criteria, created_at, updated_at, deleted_at
-FROM paper
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-`
-
-type GetPaperParams struct {
-	TenantID int64 `json:"tenant_id"`
-	ID       int64 `json:"id"`
-}
-
-func (q *Queries) GetPaper(ctx context.Context, arg GetPaperParams) (Paper, error) {
-	row := q.db.QueryRow(ctx, getPaper, arg.TenantID, arg.ID)
-	var i Paper
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.Name,
-		&i.AuthorID,
-		&i.GenMode,
-		&i.GenCriteria,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
-	)
-	return i, err
-}
-
-const getPublishedContentItemForUsage = `-- name: GetPublishedContentItemForUsage :one
-SELECT id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
-FROM content_item
-WHERE code = $1 AND version = $2 AND tenant_id = $3 AND status = 2 AND deleted_at IS NULL
-FOR UPDATE
-`
-
-type GetPublishedContentItemForUsageParams struct {
-	Code     string `json:"code"`
-	Version  string `json:"version"`
-	TenantID int64  `json:"tenant_id"`
-}
-
-type GetPublishedContentItemForUsageRow struct {
+type GetContentItemWithBodyByIDRow struct {
 	ID              int64              `json:"id"`
 	TenantID        int64              `json:"tenant_id"`
 	Code            string             `json:"code"`
@@ -736,12 +601,13 @@ type GetPublishedContentItemForUsageRow struct {
 	VersionHash     string             `json:"version_hash"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+	Body            []byte             `json:"body"`
+	SensitiveFields []string           `json:"sensitive_fields"`
 }
 
-func (q *Queries) GetPublishedContentItemForUsage(ctx context.Context, arg GetPublishedContentItemForUsageParams) (GetPublishedContentItemForUsageRow, error) {
-	row := q.db.QueryRow(ctx, getPublishedContentItemForUsage, arg.Code, arg.Version, arg.TenantID)
-	var i GetPublishedContentItemForUsageRow
+func (q *Queries) GetContentItemWithBodyByID(ctx context.Context, arg GetContentItemWithBodyByIDParams) (GetContentItemWithBodyByIDRow, error) {
+	row := q.db.QueryRow(ctx, getContentItemWithBodyByID, arg.TenantID, arg.ID)
+	var i GetContentItemWithBodyByIDRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -761,16 +627,107 @@ func (q *Queries) GetPublishedContentItemForUsage(ctx context.Context, arg GetPu
 		&i.VersionHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
+		&i.Body,
+		&i.SensitiveFields,
+	)
+	return i, err
+}
+
+const getContentItemWithBodyByRef = `-- name: GetContentItemWithBodyByRef :one
+SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = i.tenant_id AND u.item_id = i.id) AS usage_count, encode(i.version_hash, 'hex') AS version_hash, i.created_at, i.updated_at,
+       i.body, i.sensitive_fields
+FROM content_item i
+WHERE i.code = $1 AND i.version = $2 AND i.tenant_id = $3
+`
+
+type GetContentItemWithBodyByRefParams struct {
+	Code     string `json:"code"`
+	Version  string `json:"version"`
+	TenantID int64  `json:"tenant_id"`
+}
+
+type GetContentItemWithBodyByRefRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	Body            []byte             `json:"body"`
+	SensitiveFields []string           `json:"sensitive_fields"`
+}
+
+func (q *Queries) GetContentItemWithBodyByRef(ctx context.Context, arg GetContentItemWithBodyByRefParams) (GetContentItemWithBodyByRefRow, error) {
+	row := q.db.QueryRow(ctx, getContentItemWithBodyByRef, arg.Code, arg.Version, arg.TenantID)
+	var i GetContentItemWithBodyByRefRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Code,
+		&i.Version,
+		&i.Type,
+		&i.Title,
+		&i.CategoryID,
+		&i.Difficulty,
+		&i.Tags,
+		&i.KnowledgePoints,
+		&i.AuthorID,
+		&i.AuthorType,
+		&i.Visibility,
+		&i.Status,
+		&i.UsageCount,
+		&i.VersionHash,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Body,
+		&i.SensitiveFields,
+	)
+	return i, err
+}
+
+const getPaper = `-- name: GetPaper :one
+SELECT id, tenant_id, name, author_id, gen_mode, gen_criteria, created_at
+FROM paper
+WHERE tenant_id = $1 AND id = $2
+`
+
+type GetPaperParams struct {
+	TenantID int64 `json:"tenant_id"`
+	ID       int64 `json:"id"`
+}
+
+func (q *Queries) GetPaper(ctx context.Context, arg GetPaperParams) (Paper, error) {
+	row := q.db.QueryRow(ctx, getPaper, arg.TenantID, arg.ID)
+	var i Paper
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Name,
+		&i.AuthorID,
+		&i.GenMode,
+		&i.GenCriteria,
+		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const getVisibleContentItemWithBodyByID = `-- name: GetVisibleContentItemWithBodyByID :one
-SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, i.usage_count, i.version_hash, i.created_at, i.updated_at, i.deleted_at,
+SELECT i.id, i.tenant_id, i.code, i.version, i.type, i.title, i.category_id, i.difficulty, i.tags, i.knowledge_points, i.author_id, i.author_type, i.visibility, i.status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = i.tenant_id AND u.item_id = i.id) AS usage_count, encode(i.version_hash, 'hex') AS version_hash, i.created_at, i.updated_at,
        i.body, i.sensitive_fields
 FROM content_item i
-WHERE i.id = $2 AND i.deleted_at IS NULL
+WHERE i.id = $2
   AND (i.tenant_id = $1 OR (i.visibility = 3 AND i.status = 2))
 `
 
@@ -779,9 +736,32 @@ type GetVisibleContentItemWithBodyByIDParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) GetVisibleContentItemWithBodyByID(ctx context.Context, arg GetVisibleContentItemWithBodyByIDParams) (ContentItem, error) {
+type GetVisibleContentItemWithBodyByIDRow struct {
+	ID              int64              `json:"id"`
+	TenantID        int64              `json:"tenant_id"`
+	Code            string             `json:"code"`
+	Version         string             `json:"version"`
+	Type            int16              `json:"type"`
+	Title           string             `json:"title"`
+	CategoryID      pgtype.Int8        `json:"category_id"`
+	Difficulty      int16              `json:"difficulty"`
+	Tags            []string           `json:"tags"`
+	KnowledgePoints []string           `json:"knowledge_points"`
+	AuthorID        int64              `json:"author_id"`
+	AuthorType      int16              `json:"author_type"`
+	Visibility      int16              `json:"visibility"`
+	Status          int16              `json:"status"`
+	UsageCount      int32              `json:"usage_count"`
+	VersionHash     string             `json:"version_hash"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	Body            []byte             `json:"body"`
+	SensitiveFields []string           `json:"sensitive_fields"`
+}
+
+func (q *Queries) GetVisibleContentItemWithBodyByID(ctx context.Context, arg GetVisibleContentItemWithBodyByIDParams) (GetVisibleContentItemWithBodyByIDRow, error) {
 	row := q.db.QueryRow(ctx, getVisibleContentItemWithBodyByID, arg.TenantID, arg.ID)
-	var i ContentItem
+	var i GetVisibleContentItemWithBodyByIDRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -801,7 +781,6 @@ func (q *Queries) GetVisibleContentItemWithBodyByID(ctx context.Context, arg Get
 		&i.VersionHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 		&i.Body,
 		&i.SensitiveFields,
 	)
@@ -809,9 +788,9 @@ func (q *Queries) GetVisibleContentItemWithBodyByID(ctx context.Context, arg Get
 }
 
 const listContentCategories = `-- name: ListContentCategories :many
-SELECT id, tenant_id, parent_id, name, sort, created_at, updated_at, deleted_at
+SELECT id, tenant_id, parent_id, name, sort
 FROM content_category
-WHERE tenant_id = $1 AND deleted_at IS NULL
+WHERE tenant_id = $1
 ORDER BY parent_id NULLS FIRST, sort ASC, id ASC
 `
 
@@ -830,9 +809,6 @@ func (q *Queries) ListContentCategories(ctx context.Context, tenantID int64) ([]
 			&i.ParentID,
 			&i.Name,
 			&i.Sort,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -845,21 +821,20 @@ func (q *Queries) ListContentCategories(ctx context.Context, tenantID int64) ([]
 }
 
 const listContentItems = `-- name: ListContentItems :many
-SELECT id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
+SELECT id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = content_item.tenant_id AND u.item_id = content_item.id) AS usage_count, encode(version_hash, 'hex') AS version_hash, created_at, updated_at
 FROM content_item
-WHERE deleted_at IS NULL
-  AND (tenant_id = $1 OR ($11::boolean AND visibility = 3 AND status = 2))
+WHERE (content_item.tenant_id = $1 OR ($11::boolean AND visibility = 3 AND content_item.status = 2))
   AND ($2::smallint = 0 OR type = $2)
   AND ($3::bigint = 0 OR category_id = $3)
   AND ($4::smallint = 0 OR difficulty = $4)
   AND ($5::text = '' OR tags @> ARRAY[$5]::text[])
   AND ($6::text = '' OR knowledge_points @> ARRAY[$6]::text[])
-  AND ($7::text = '' OR title ILIKE '%' || $7 || '%' OR code ILIKE '%' || $7 || '%')
+  AND ($7::text = '' OR title ILIKE '%' || $7 || '%' OR content_item.code ILIKE '%' || $7 || '%')
   AND ($8::smallint = 0 OR visibility = $8)
-  AND ($9::smallint = 0 OR status = $9)
+  AND ($9::smallint = 0 OR content_item.status = $9)
   AND ($10::bigint = 0 OR author_id = $10)
   AND (visibility <> 1 OR author_id = $12)
-ORDER BY updated_at DESC, id DESC
+ORDER BY content_item.updated_at DESC, content_item.id DESC
 LIMIT $13 OFFSET $14
 `
 
@@ -899,7 +874,6 @@ type ListContentItemsRow struct {
 	VersionHash     string             `json:"version_hash"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) ListContentItems(ctx context.Context, arg ListContentItemsParams) ([]ListContentItemsRow, error) {
@@ -945,7 +919,6 @@ func (q *Queries) ListContentItems(ctx context.Context, arg ListContentItemsPara
 			&i.VersionHash,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -957,43 +930,11 @@ func (q *Queries) ListContentItems(ctx context.Context, arg ListContentItemsPara
 	return items, nil
 }
 
-const listContentUsageItemIDsBySource = `-- name: ListContentUsageItemIDsBySource :many
-SELECT DISTINCT item_id
-FROM content_usage_ref
-WHERE tenant_id = $1 AND source_scope = $2 AND source_ref = $3
-`
-
-type ListContentUsageItemIDsBySourceParams struct {
-	TenantID    int64  `json:"tenant_id"`
-	SourceScope string `json:"source_scope"`
-	SourceRef   string `json:"source_ref"`
-}
-
-func (q *Queries) ListContentUsageItemIDsBySource(ctx context.Context, arg ListContentUsageItemIDsBySourceParams) ([]int64, error) {
-	rows, err := q.db.Query(ctx, listContentUsageItemIDsBySource, arg.TenantID, arg.SourceScope, arg.SourceRef)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []int64{}
-	for rows.Next() {
-		var item_id int64
-		if err := rows.Scan(&item_id); err != nil {
-			return nil, err
-		}
-		items = append(items, item_id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listContentVersions = `-- name: ListContentVersions :many
-SELECT id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
+SELECT id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = content_item.tenant_id AND u.item_id = content_item.id) AS usage_count, encode(version_hash, 'hex') AS version_hash, created_at, updated_at
 FROM content_item
-WHERE code = $1 AND tenant_id = $2 AND deleted_at IS NULL
-ORDER BY created_at DESC, id DESC
+WHERE content_item.code = $1 AND content_item.tenant_id = $2
+ORDER BY content_item.created_at DESC, content_item.id DESC
 `
 
 type ListContentVersionsParams struct {
@@ -1020,7 +961,6 @@ type ListContentVersionsRow struct {
 	VersionHash     string             `json:"version_hash"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) ListContentVersions(ctx context.Context, arg ListContentVersionsParams) ([]ListContentVersionsRow, error) {
@@ -1051,7 +991,6 @@ func (q *Queries) ListContentVersions(ctx context.Context, arg ListContentVersio
 			&i.VersionHash,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1064,7 +1003,7 @@ func (q *Queries) ListContentVersions(ctx context.Context, arg ListContentVersio
 }
 
 const listPaperItems = `-- name: ListPaperItems :many
-SELECT id, tenant_id, paper_id, item_code, item_version, score, seq, created_at
+SELECT tenant_id, paper_id, item_id, score, seq
 FROM paper_item
 WHERE tenant_id = $1 AND paper_id = $2
 ORDER BY seq ASC
@@ -1085,14 +1024,11 @@ func (q *Queries) ListPaperItems(ctx context.Context, arg ListPaperItemsParams) 
 	for rows.Next() {
 		var i PaperItem
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.PaperID,
-			&i.ItemCode,
-			&i.ItemVersion,
+			&i.ItemID,
 			&i.Score,
 			&i.Seq,
-			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1105,10 +1041,10 @@ func (q *Queries) ListPaperItems(ctx context.Context, arg ListPaperItemsParams) 
 }
 
 const listPapers = `-- name: ListPapers :many
-SELECT id, tenant_id, name, author_id, gen_mode, gen_criteria, created_at, updated_at, deleted_at
+SELECT id, tenant_id, name, author_id, gen_mode, gen_criteria, created_at
 FROM paper
-WHERE tenant_id = $1 AND deleted_at IS NULL
-ORDER BY updated_at DESC, id DESC
+WHERE tenant_id = $1
+ORDER BY created_at DESC, id DESC
 LIMIT $2 OFFSET $3
 `
 
@@ -1135,8 +1071,6 @@ func (q *Queries) ListPapers(ctx context.Context, arg ListPapersParams) ([]Paper
 			&i.GenMode,
 			&i.GenCriteria,
 			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1158,17 +1092,23 @@ func (q *Queries) LockContentCategoryScope(ctx context.Context, dollar_1 int64) 
 }
 
 const lockContentUsageScope = `-- name: LockContentUsageScope :exec
-SELECT pg_advisory_xact_lock(hashtextextended('content.usage', $1::bigint))
+SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array($1::bigint, $2::text, $3::text)::text, 0))
 `
 
-func (q *Queries) LockContentUsageScope(ctx context.Context, dollar_1 int64) error {
-	_, err := q.db.Exec(ctx, lockContentUsageScope, dollar_1)
+type LockContentUsageScopeParams struct {
+	TenantID    int64  `json:"tenant_id"`
+	SourceScope string `json:"source_scope"`
+	SourceRef   string `json:"source_ref"`
+}
+
+func (q *Queries) LockContentUsageScope(ctx context.Context, arg LockContentUsageScopeParams) error {
+	_, err := q.db.Exec(ctx, lockContentUsageScope, arg.TenantID, arg.SourceScope, arg.SourceRef)
 	return err
 }
 
 const lockPaper = `-- name: LockPaper :one
 SELECT id FROM paper
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2
 FOR UPDATE
 `
 
@@ -1184,11 +1124,47 @@ func (q *Queries) LockPaper(ctx context.Context, arg LockPaperParams) (int64, er
 	return id, err
 }
 
+const lockPublishedContentItemsForUsage = `-- name: LockPublishedContentItemsForUsage :many
+SELECT i.id
+FROM content_item i
+JOIN (SELECT unnest($1::text[]) AS code, unnest($2::text[]) AS version) requested
+  ON i.code = requested.code AND i.version = requested.version
+WHERE i.tenant_id = $3::bigint AND i.status = 2
+ORDER BY i.id
+FOR SHARE OF i
+`
+
+type LockPublishedContentItemsForUsageParams struct {
+	Codes    []string `json:"codes"`
+	Versions []string `json:"versions"`
+	TenantID int64    `json:"tenant_id"`
+}
+
+func (q *Queries) LockPublishedContentItemsForUsage(ctx context.Context, arg LockPublishedContentItemsForUsageParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, lockPublishedContentItemsForUsage, arg.Codes, arg.Versions, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const publishContentItem = `-- name: PublishContentItem :one
 UPDATE content_item
 SET status = 2, updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND status = 1 AND deleted_at IS NULL
-RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
+WHERE content_item.tenant_id = $1 AND content_item.id = $2 AND content_item.status = 1
+RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = content_item.tenant_id AND u.item_id = content_item.id) AS usage_count, encode(version_hash, 'hex') AS version_hash, created_at, updated_at
 `
 
 type PublishContentItemParams struct {
@@ -1215,7 +1191,6 @@ type PublishContentItemRow struct {
 	VersionHash     string             `json:"version_hash"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) PublishContentItem(ctx context.Context, arg PublishContentItemParams) (PublishContentItemRow, error) {
@@ -1240,15 +1215,14 @@ func (q *Queries) PublishContentItem(ctx context.Context, arg PublishContentItem
 		&i.VersionHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const randomPickContentItems = `-- name: RandomPickContentItems :many
-SELECT id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
+SELECT id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = content_item.tenant_id AND u.item_id = content_item.id) AS usage_count, encode(version_hash, 'hex') AS version_hash, created_at, updated_at
 FROM content_item
-WHERE tenant_id = $1 AND deleted_at IS NULL AND status = 2
+WHERE content_item.tenant_id = $1  AND content_item.status = 2
   AND ($2::smallint = 0 OR type = $2)
   AND (COALESCE(cardinality($3::smallint[]), 0) = 0 OR difficulty = ANY($3::smallint[]))
   AND (COALESCE(cardinality($4::text[]), 0) = 0 OR knowledge_points && $4::text[])
@@ -1285,7 +1259,6 @@ type RandomPickContentItemsRow struct {
 	VersionHash     string             `json:"version_hash"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) RandomPickContentItems(ctx context.Context, arg RandomPickContentItemsParams) ([]RandomPickContentItemsRow, error) {
@@ -1323,7 +1296,6 @@ func (q *Queries) RandomPickContentItems(ctx context.Context, arg RandomPickCont
 			&i.VersionHash,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1335,76 +1307,118 @@ func (q *Queries) RandomPickContentItems(ctx context.Context, arg RandomPickCont
 	return items, nil
 }
 
-const refreshContentUsageCount = `-- name: RefreshContentUsageCount :one
-UPDATE content_item AS ci
-SET usage_count = (
-    SELECT COUNT(*)::int
-    FROM content_usage_ref r
-    WHERE r.tenant_id = ci.tenant_id AND r.item_id = ci.id
-), updated_at = now()
-WHERE ci.tenant_id = $1 AND ci.id = $2
-RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
+const readContentReferenceNames = `-- name: ReadContentReferenceNames :many
+SELECT id, code, version
+FROM content_item
+WHERE tenant_id=$1::bigint AND id=ANY($2::bigint[])
 `
 
-type RefreshContentUsageCountParams struct {
-	TenantID int64 `json:"tenant_id"`
-	ID       int64 `json:"id"`
+type ReadContentReferenceNamesParams struct {
+	TenantID int64   `json:"tenant_id"`
+	ItemIds  []int64 `json:"item_ids"`
 }
 
-type RefreshContentUsageCountRow struct {
-	ID              int64              `json:"id"`
-	TenantID        int64              `json:"tenant_id"`
-	Code            string             `json:"code"`
-	Version         string             `json:"version"`
-	Type            int16              `json:"type"`
-	Title           string             `json:"title"`
-	CategoryID      pgtype.Int8        `json:"category_id"`
-	Difficulty      int16              `json:"difficulty"`
-	Tags            []string           `json:"tags"`
-	KnowledgePoints []string           `json:"knowledge_points"`
-	AuthorID        int64              `json:"author_id"`
-	AuthorType      int16              `json:"author_type"`
-	Visibility      int16              `json:"visibility"`
-	Status          int16              `json:"status"`
-	UsageCount      int32              `json:"usage_count"`
-	VersionHash     string             `json:"version_hash"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+type ReadContentReferenceNamesRow struct {
+	ID      int64  `json:"id"`
+	Code    string `json:"code"`
+	Version string `json:"version"`
 }
 
-func (q *Queries) RefreshContentUsageCount(ctx context.Context, arg RefreshContentUsageCountParams) (RefreshContentUsageCountRow, error) {
-	row := q.db.QueryRow(ctx, refreshContentUsageCount, arg.TenantID, arg.ID)
-	var i RefreshContentUsageCountRow
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.Code,
-		&i.Version,
-		&i.Type,
-		&i.Title,
-		&i.CategoryID,
-		&i.Difficulty,
-		&i.Tags,
-		&i.KnowledgePoints,
-		&i.AuthorID,
-		&i.AuthorType,
-		&i.Visibility,
-		&i.Status,
-		&i.UsageCount,
-		&i.VersionHash,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
+func (q *Queries) ReadContentReferenceNames(ctx context.Context, arg ReadContentReferenceNamesParams) ([]ReadContentReferenceNamesRow, error) {
+	rows, err := q.db.Query(ctx, readContentReferenceNames, arg.TenantID, arg.ItemIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ReadContentReferenceNamesRow{}
+	for rows.Next() {
+		var i ReadContentReferenceNamesRow
+		if err := rows.Scan(&i.ID, &i.Code, &i.Version); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const replaceContentUsageRefs = `-- name: ReplaceContentUsageRefs :exec
+WITH removed AS (
+    DELETE FROM content_usage_ref
+    WHERE tenant_id = $1::bigint
+      AND source_scope = $2::text
+      AND source_ref = $3::text
+      AND NOT (item_id = ANY($4::bigint[]))
+)
+INSERT INTO content_usage_ref (tenant_id, source_scope, source_ref, item_id)
+SELECT $1::bigint, $2::text, $3::text, unnest($4::bigint[])
+ON CONFLICT (tenant_id, source_scope, source_ref, item_id) DO NOTHING
+`
+
+type ReplaceContentUsageRefsParams struct {
+	TenantID    int64   `json:"tenant_id"`
+	SourceScope string  `json:"source_scope"`
+	SourceRef   string  `json:"source_ref"`
+	ItemIds     []int64 `json:"item_ids"`
+}
+
+func (q *Queries) ReplaceContentUsageRefs(ctx context.Context, arg ReplaceContentUsageRefsParams) error {
+	_, err := q.db.Exec(ctx, replaceContentUsageRefs,
+		arg.TenantID,
+		arg.SourceScope,
+		arg.SourceRef,
+		arg.ItemIds,
 	)
-	return i, err
+	return err
+}
+
+const resolveContentReferenceIDs = `-- name: ResolveContentReferenceIDs :many
+SELECT i.id, i.code, i.version
+FROM content_item i
+JOIN (SELECT unnest($1::text[]) AS code, unnest($2::text[]) AS version) requested
+  ON i.code=requested.code AND i.version=requested.version
+WHERE i.tenant_id=$3::bigint
+`
+
+type ResolveContentReferenceIDsParams struct {
+	Codes    []string `json:"codes"`
+	Versions []string `json:"versions"`
+	TenantID int64    `json:"tenant_id"`
+}
+
+type ResolveContentReferenceIDsRow struct {
+	ID      int64  `json:"id"`
+	Code    string `json:"code"`
+	Version string `json:"version"`
+}
+
+func (q *Queries) ResolveContentReferenceIDs(ctx context.Context, arg ResolveContentReferenceIDsParams) ([]ResolveContentReferenceIDsRow, error) {
+	rows, err := q.db.Query(ctx, resolveContentReferenceIDs, arg.Codes, arg.Versions, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ResolveContentReferenceIDsRow{}
+	for rows.Next() {
+		var i ResolveContentReferenceIDsRow
+		if err := rows.Scan(&i.ID, &i.Code, &i.Version); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const setContentVisibility = `-- name: SetContentVisibility :one
 UPDATE content_item
 SET visibility = $3, updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND status = 2 AND deleted_at IS NULL
-RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
+WHERE content_item.tenant_id = $1 AND content_item.id = $2 AND content_item.status = 2
+RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = content_item.tenant_id AND u.item_id = content_item.id) AS usage_count, encode(version_hash, 'hex') AS version_hash, created_at, updated_at
 `
 
 type SetContentVisibilityParams struct {
@@ -1432,7 +1446,6 @@ type SetContentVisibilityRow struct {
 	VersionHash     string             `json:"version_hash"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) SetContentVisibility(ctx context.Context, arg SetContentVisibilityParams) (SetContentVisibilityRow, error) {
@@ -1457,88 +1470,26 @@ func (q *Queries) SetContentVisibility(ctx context.Context, arg SetContentVisibi
 		&i.VersionHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
-	)
-	return i, err
-}
-
-const softDeleteDraftContentItem = `-- name: SoftDeleteDraftContentItem :one
-UPDATE content_item
-SET deleted_at = now(), updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND status = 1 AND usage_count = 0 AND deleted_at IS NULL
-RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
-`
-
-type SoftDeleteDraftContentItemParams struct {
-	TenantID int64 `json:"tenant_id"`
-	ID       int64 `json:"id"`
-}
-
-type SoftDeleteDraftContentItemRow struct {
-	ID              int64              `json:"id"`
-	TenantID        int64              `json:"tenant_id"`
-	Code            string             `json:"code"`
-	Version         string             `json:"version"`
-	Type            int16              `json:"type"`
-	Title           string             `json:"title"`
-	CategoryID      pgtype.Int8        `json:"category_id"`
-	Difficulty      int16              `json:"difficulty"`
-	Tags            []string           `json:"tags"`
-	KnowledgePoints []string           `json:"knowledge_points"`
-	AuthorID        int64              `json:"author_id"`
-	AuthorType      int16              `json:"author_type"`
-	Visibility      int16              `json:"visibility"`
-	Status          int16              `json:"status"`
-	UsageCount      int32              `json:"usage_count"`
-	VersionHash     string             `json:"version_hash"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
-}
-
-func (q *Queries) SoftDeleteDraftContentItem(ctx context.Context, arg SoftDeleteDraftContentItemParams) (SoftDeleteDraftContentItemRow, error) {
-	row := q.db.QueryRow(ctx, softDeleteDraftContentItem, arg.TenantID, arg.ID)
-	var i SoftDeleteDraftContentItemRow
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.Code,
-		&i.Version,
-		&i.Type,
-		&i.Title,
-		&i.CategoryID,
-		&i.Difficulty,
-		&i.Tags,
-		&i.KnowledgePoints,
-		&i.AuthorID,
-		&i.AuthorType,
-		&i.Visibility,
-		&i.Status,
-		&i.UsageCount,
-		&i.VersionHash,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const updateContentCategory = `-- name: UpdateContentCategory :one
 WITH RECURSIVE descendants AS (
-    SELECT id FROM content_category WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+    SELECT id FROM content_category WHERE tenant_id = $1 AND id = $2
     UNION
     SELECT c.id FROM content_category c
     JOIN descendants d ON c.parent_id = d.id
-    WHERE c.tenant_id = $1 AND c.deleted_at IS NULL
+    WHERE c.tenant_id = $1
 )
 UPDATE content_category AS target
-SET parent_id = $3, name = $4, sort = $5, updated_at = now()
-WHERE target.tenant_id = $1 AND target.id = $2 AND target.deleted_at IS NULL
+SET parent_id = $3, name = $4, sort = $5
+WHERE target.tenant_id = $1 AND target.id = $2
   AND ($3::bigint IS NULL OR (
-      EXISTS (SELECT 1 FROM content_category p WHERE p.tenant_id = $1 AND p.id = $3 AND p.deleted_at IS NULL)
+      EXISTS (SELECT 1 FROM content_category p WHERE p.tenant_id = $1 AND p.id = $3)
       AND NOT EXISTS (SELECT 1 FROM descendants WHERE id = $3)
-  ))
-RETURNING target.id, target.tenant_id, target.parent_id, target.name, target.sort, target.created_at, target.updated_at, target.deleted_at
+ ))
+RETURNING target.id, target.tenant_id, target.parent_id, target.name, target.sort
 `
 
 type UpdateContentCategoryParams struct {
@@ -1564,9 +1515,6 @@ func (q *Queries) UpdateContentCategory(ctx context.Context, arg UpdateContentCa
 		&i.ParentID,
 		&i.Name,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
@@ -1579,12 +1527,12 @@ SET title = $3,
     tags = $6,
     knowledge_points = $7,
     visibility = $8,
-    version_hash = $9,
+    version_hash = decode($9::text, 'hex'),
     body = $10,
     sensitive_fields = $11,
     updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND status = 1 AND deleted_at IS NULL
-RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, usage_count, version_hash, created_at, updated_at, deleted_at
+WHERE content_item.tenant_id = $1 AND content_item.id = $2 AND content_item.status = 1
+RETURNING id, tenant_id, code, version, type, title, category_id, difficulty, tags, knowledge_points, author_id, author_type, visibility, status, (SELECT count(*)::int FROM content_usage_ref u WHERE u.tenant_id = content_item.tenant_id AND u.item_id = content_item.id) AS usage_count, encode(version_hash, 'hex') AS version_hash, created_at, updated_at
 `
 
 type UpdateDraftContentItemParams struct {
@@ -1620,7 +1568,6 @@ type UpdateDraftContentItemRow struct {
 	VersionHash     string             `json:"version_hash"`
 	CreatedAt       pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) UpdateDraftContentItem(ctx context.Context, arg UpdateDraftContentItemParams) (UpdateDraftContentItemRow, error) {
@@ -1657,7 +1604,6 @@ func (q *Queries) UpdateDraftContentItem(ctx context.Context, arg UpdateDraftCon
 		&i.VersionHash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }

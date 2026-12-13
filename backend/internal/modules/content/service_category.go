@@ -39,7 +39,7 @@ func (s *Service) UpdateCategory(ctx context.Context, actor auditActorSnapshot, 
 	return s.saveCategory(ctx, actor, id, req, false)
 }
 
-// DeleteCategory 软删分类。
+// DeleteCategory 删除空分类。
 func (s *Service) DeleteCategory(ctx context.Context, actor auditActorSnapshot, categoryID int64) error {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {

@@ -10,12 +10,11 @@ import (
 
 // JudgerRequest 是平台管理员创建或更新判题器配置的请求。
 type JudgerRequest struct {
-	Code              string `json:"code"`
-	Name              string `json:"name"`
-	Type              int16  `json:"type"`
-	ExecutorRef       string `json:"executor_ref"`
-	RuntimeRequired   bool   `json:"runtime_required"`
-	DefaultTimeoutSec int32  `json:"default_timeout_sec"`
+	Code            string `json:"code"`
+	Name            string `json:"name"`
+	Type            int16  `json:"type"`
+	RuntimeRequired bool   `json:"runtime_required"`
+	TimeoutSec      int32  `json:"timeout_sec"`
 	// Composition 仅是创建或更新时的声明输入，服务端编译后不会原样持久化。
 	Composition  contracts.SandboxCompositionSpec `json:"composition"`
 	ResourceSpec json.RawMessage                  `json:"resource_spec"`
@@ -24,16 +23,15 @@ type JudgerRequest struct {
 
 // JudgerDTO 是平台管理员读取和维护判题器时使用的公开响应。
 type JudgerDTO struct {
-	ID                ids.ID          `json:"id"`
-	Code              string          `json:"code"`
-	Name              string          `json:"name"`
-	Type              int16           `json:"type"`
-	ExecutorRef       string          `json:"executor_ref"`
-	RuntimeRequired   bool            `json:"runtime_required"`
-	DefaultTimeoutSec int32           `json:"default_timeout_sec"`
-	ResourceSpec      json.RawMessage `json:"resource_spec"`
-	SelftestStatus    int16           `json:"selftest_status"`
-	Status            int16           `json:"status"`
+	ID              ids.ID          `json:"id"`
+	Code            string          `json:"code"`
+	Name            string          `json:"name"`
+	Type            int16           `json:"type"`
+	RuntimeRequired bool            `json:"runtime_required"`
+	TimeoutSec      int32           `json:"timeout_sec"`
+	ResourceSpec    json.RawMessage `json:"resource_spec"`
+	SelftestStatus  int16           `json:"selftest_status"`
+	Status          int16           `json:"status"`
 }
 
 // SubmitTaskRequest 是内部服务提交判题任务的请求。

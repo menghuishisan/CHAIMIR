@@ -4,15 +4,15 @@ CREATE TABLE IF NOT EXISTS sim_package (
     version VARCHAR(32) NOT NULL,
     name VARCHAR(128) NOT NULL,
     category VARCHAR(32) NOT NULL,
-    scale_limit JSONB NOT NULL DEFAULT '{}'::jsonb,
+    max_nodes INT NOT NULL CHECK (max_nodes BETWEEN 1 AND 10000),
+    max_tick INT NOT NULL CHECK (max_tick BETWEEN 1 AND 100000),
+    max_events INT NOT NULL CHECK (max_events BETWEEN 1 AND 100000),
     bundle_key VARCHAR(255) NOT NULL,
-    bundle_hash VARCHAR(64) NOT NULL,
+    bundle_hash BYTEA NOT NULL CHECK (octet_length(bundle_hash) = 32),
     -- entry 是归档内入口模块相对路径,供隔离容器装配;内置包由 sim-sdk registry 按 code 装配故为 NULL。
     entry VARCHAR(255),
     backend_adapter VARCHAR(96),
-    backend_config JSONB NOT NULL DEFAULT '{}'::jsonb,
     interaction_schema JSONB NOT NULL DEFAULT '{"events":{}}'::jsonb,
-    code_trace JSONB NOT NULL DEFAULT '{}'::jsonb,
     author_type SMALLINT NOT NULL CHECK (author_type IN (1, 2, 3)),
     author_id BIGINT,
     status SMALLINT NOT NULL CHECK (status IN (1, 2, 3, 4, 5)),
@@ -26,8 +26,7 @@ CREATE TABLE IF NOT EXISTS sim_package (
             AND substring(code FROM 1 FOR 9) = 'builtin__'
             AND author_id IS NULL
             AND entry IS NULL
-            AND backend_adapter IS NULL
-            AND backend_config = '{}'::jsonb)
+            AND backend_adapter IS NULL)
         OR (author_type = 2
             AND author_id IS NOT NULL
             AND substring(code FROM 1 FOR length('teacher_' || author_id::TEXT || '__')) = ('teacher_' || author_id::TEXT || '__')
@@ -48,11 +47,19 @@ CREATE TABLE IF NOT EXISTS sim_package_review (
     reviewer_id BIGINT,
     result SMALLINT NOT NULL CHECK (result IN (1, 2, 3)),
     comment VARCHAR(500),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    submitted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reviewed_at TIMESTAMPTZ,
     preview_attempt_count INT NOT NULL DEFAULT 0 CHECK (preview_attempt_count >= 0),
     preview_lease_token VARCHAR(64) NOT NULL DEFAULT '',
-    preview_lease_until TIMESTAMPTZ
+    preview_lease_until TIMESTAMPTZ,
+    CONSTRAINT chk_sim_review_decision CHECK (
+        (result = 1 AND reviewer_id IS NULL AND reviewed_at IS NULL)
+        OR (result IN (2,3) AND reviewer_id IS NOT NULL AND reviewed_at IS NOT NULL AND reviewed_at >= submitted_at)
+    ),
+    CONSTRAINT chk_sim_review_preview_lease CHECK (
+        (preview_lease_token = '' AND preview_lease_until IS NULL)
+        OR (result = 1 AND btrim(preview_lease_token) <> '' AND preview_lease_until IS NOT NULL)
+    )
 );
 CREATE INDEX IF NOT EXISTS idx_sim_package_review_preview_lease ON sim_package_review(result, preview_lease_until) WHERE result = 1;
 
@@ -63,63 +70,62 @@ CREATE TABLE IF NOT EXISTS sim_session (
     source_ref VARCHAR(128) NOT NULL,
     scope_ref VARCHAR(128) NOT NULL,
     owner_account_id BIGINT NOT NULL,
-    shared_account_ids BIGINT[] NOT NULL DEFAULT '{}'::BIGINT[],
     seed BIGINT NOT NULL,
     init_params JSONB NOT NULL DEFAULT '{}'::jsonb,
-    compute SMALLINT NOT NULL CHECK (compute IN (1, 2)),
     status SMALLINT NOT NULL CHECK (status IN (1, 2)),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, id),
     CHECK (source_ref ~ '^[a-z]+:[0-9]{4}:[a-z][a-z0-9_-]*:[0-9A-Za-z_-]+$'),
-    CONSTRAINT chk_sim_session_shared_accounts_positive CHECK (0 < ALL(shared_account_ids)),
-    CONSTRAINT chk_sim_session_shared_accounts_no_null CHECK (array_position(shared_account_ids, NULL) IS NULL),
-    CONSTRAINT chk_sim_session_shared_accounts_exclude_owner CHECK (NOT (shared_account_ids @> ARRAY[owner_account_id])),
     FOREIGN KEY (tenant_id, owner_account_id) REFERENCES account(tenant_id, id)
 );
 
+CREATE TABLE IF NOT EXISTS sim_session_access_grant (
+    tenant_id BIGINT NOT NULL REFERENCES tenant(id),
+    session_id BIGINT NOT NULL,
+    account_id BIGINT NOT NULL,
+    PRIMARY KEY (tenant_id, session_id, account_id),
+    FOREIGN KEY (tenant_id, session_id) REFERENCES sim_session(tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, account_id) REFERENCES account(tenant_id, id)
+);
+
 CREATE TABLE IF NOT EXISTS sim_action_log (
-    id BIGINT PRIMARY KEY,
     tenant_id BIGINT NOT NULL REFERENCES tenant(id),
     session_id BIGINT NOT NULL,
     seq INT NOT NULL CHECK (seq > 0),
     at_tick INT NOT NULL CHECK (at_tick >= 0),
     event_type VARCHAR(64) NOT NULL,
     payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (tenant_id, session_id, seq),
+    PRIMARY KEY (tenant_id, session_id, seq),
     FOREIGN KEY (tenant_id, session_id) REFERENCES sim_session(tenant_id, id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS sim_share (
-    id BIGINT PRIMARY KEY,
     tenant_id BIGINT NOT NULL REFERENCES tenant(id),
     session_id BIGINT NOT NULL,
-    code VARCHAR(48) NOT NULL UNIQUE,
-    created_by BIGINT NOT NULL,
-    status SMALLINT NOT NULL CHECK (status IN (1, 2, 3)),
+    code VARCHAR(48) PRIMARY KEY,
     expire_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    FOREIGN KEY (tenant_id, session_id) REFERENCES sim_session(tenant_id, id) ON DELETE CASCADE,
-    FOREIGN KEY (tenant_id, created_by) REFERENCES account(tenant_id, id)
+    FOREIGN KEY (tenant_id, session_id) REFERENCES sim_session(tenant_id, id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_sim_package_status_category ON sim_package(status, category);
-CREATE INDEX IF NOT EXISTS idx_sim_package_review_result ON sim_package_review(result, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_sim_package_review_result ON sim_package_review(result, submitted_at ASC);
 CREATE INDEX IF NOT EXISTS idx_sim_session_owner ON sim_session(tenant_id, owner_account_id);
+CREATE INDEX IF NOT EXISTS idx_sim_session_access_grant_account ON sim_session_access_grant(tenant_id, account_id, session_id);
 CREATE INDEX IF NOT EXISTS idx_sim_session_source_ref ON sim_session(tenant_id, source_ref);
 CREATE INDEX IF NOT EXISTS idx_sim_session_scope_ref ON sim_session(tenant_id, scope_ref);
--- 隔离执行会话按租户计数(并发闸门 SIM_BACKEND_MAX_CONCURRENT_SESSIONS_PER_TENANT):
--- 只索引 compute=2 的活跃态,因为浏览器执行的会话不占集群资源、不参与该闸门。
-CREATE INDEX IF NOT EXISTS idx_sim_session_isolated_active ON sim_session(tenant_id)
-    WHERE compute = 2 AND status = 1;
+CREATE INDEX IF NOT EXISTS idx_sim_session_active_package ON sim_session(tenant_id, package_id)
+    WHERE status = 1;
 CREATE INDEX IF NOT EXISTS idx_sim_share_session ON sim_share(tenant_id, session_id);
 
 ALTER TABLE sim_session ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sim_session FORCE ROW LEVEL SECURITY;
+ALTER TABLE sim_session_access_grant ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sim_session_access_grant FORCE ROW LEVEL SECURITY;
 ALTER TABLE sim_action_log ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sim_action_log FORCE ROW LEVEL SECURITY;
 ALTER TABLE sim_share ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sim_share FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY sim_session_tenant_rls ON sim_session USING (tenant_id = current_setting('app.tenant_id')::BIGINT) WITH CHECK (tenant_id = current_setting('app.tenant_id')::BIGINT);
+CREATE POLICY sim_session_access_grant_tenant_rls ON sim_session_access_grant USING (tenant_id = current_setting('app.tenant_id')::BIGINT) WITH CHECK (tenant_id = current_setting('app.tenant_id')::BIGINT);
 CREATE POLICY sim_action_log_tenant_rls ON sim_action_log USING (tenant_id = current_setting('app.tenant_id')::BIGINT) WITH CHECK (tenant_id = current_setting('app.tenant_id')::BIGINT);
 CREATE POLICY sim_share_tenant_rls ON sim_share USING (tenant_id = current_setting('app.tenant_id')::BIGINT) WITH CHECK (tenant_id = current_setting('app.tenant_id')::BIGINT);

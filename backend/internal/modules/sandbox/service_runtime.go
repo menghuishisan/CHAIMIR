@@ -13,12 +13,10 @@ import (
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
-	"chaimir/internal/platform/prepull"
 	"chaimir/internal/platform/workload"
+	"chaimir/pkg/jsonvalue"
 
 	"chaimir/pkg/apperr"
-	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 )
 
@@ -35,53 +33,18 @@ func (s *Service) RegisterRuntime(ctx context.Context, req RuntimeRequest) (Runt
 		if err != nil {
 			return apperr.ErrSandboxRuntimePersistFailed.WithCause(err)
 		}
-		selftestStatus, selftestDetail, executionChanged := runtimeStateForUpdate(previous, &req, spec)
-		prepullChanged := executionChanged && runtimePrepullContractChanged(previous, Runtime{AdapterSpec: spec})
-		readinessChanged := previous.Status != req.Status
-		if prepullChanged || readinessChanged {
-			if err := ensureNoActiveCompositionStartup(ctx, tx, func(ctx context.Context, tx TxStore) (bool, error) {
-				return tx.CompositionHasActiveStartupForRuntime(ctx, previous.ID)
-			}, fmt.Sprintf("runtime_id=%d", previous.ID)); err != nil {
-				return err
-			}
+		if req.Status == 0 {
+			req.Status = previous.Status
 		}
-		runtime, err = tx.UpdateRuntime(ctx, previous.ID, req, spec, selftestStatus, selftestDetail)
+		runtime, err = tx.UpdateRuntime(ctx, previous.ID, req, spec)
 		if err != nil {
 			return apperr.ErrSandboxRuntimePersistFailed.WithCause(err)
-		}
-		if executionChanged && runtimePrepullContractChanged(previous, runtime) || previous.Status != runtime.Status {
-			if err := invalidateRuntimePrepull(ctx, tx, runtime.ID, "runtime_execution_or_readiness_changed", runtime.Code); err != nil {
-				return apperr.ErrSandboxRuntimePersistFailed.WithCause(err)
-			}
 		}
 		return s.writeAuditFromContext(ctx, 0, "sandbox.runtime.upsert", "runtime", runtime.ID, map[string]any{"code": runtime.Code})
 	}); err != nil {
 		return Runtime{}, err
 	}
 	return runtime, nil
-}
-
-func runtimeStateForUpdate(previous Runtime, req *RuntimeRequest, spec AdapterSpec) (int16, []byte, bool) {
-	executionChanged := runtimeExecutionContractChanged(previous, *req, spec)
-	if req.Status == 0 {
-		req.Status = previous.Status
-	}
-	if !executionChanged {
-		return previous.SelftestStatus, append([]byte(nil), previous.SelftestDetail...), false
-	}
-	if req.Status != RuntimeStatusDisabled {
-		req.Status = RuntimeStatusOnboarding
-	}
-	return RuntimeSelftestPending, []byte(`{"result":"pending","reason":"runtime_execution_contract_changed"}`), true
-}
-
-// runtimeExecutionContractChanged 比较会影响沙箱启动、链能力或工具兼容性的字段,名称和状态不属于执行契约。
-func runtimeExecutionContractChanged(previous Runtime, req RuntimeRequest, spec AdapterSpec) bool {
-	return !strings.EqualFold(strings.TrimSpace(previous.Eco), strings.TrimSpace(req.Eco)) ||
-		previous.AdapterLevel != req.AdapterLevel ||
-		!jsonvalue.Equal(previous.AdapterSpec, spec) ||
-		strings.TrimSpace(previous.CapabilityImpl) != strings.TrimSpace(req.CapabilityImpl) ||
-		strings.TrimSpace(previous.PluginRef) != strings.TrimSpace(req.PluginRef)
 }
 
 // UpdateRuntime 按路径 ID 更新运行时,防止请求体 code 误更新或新建其他运行时。
@@ -106,24 +69,12 @@ func (s *Service) UpdateRuntime(ctx context.Context, runtimeID int64, req Runtim
 		if strings.TrimSpace(req.Code) != existing.Code {
 			return apperr.ErrSandboxRuntimeUpdateInvalid
 		}
-		selftestStatus, selftestDetail, executionChanged := runtimeStateForUpdate(existing, &req, spec)
-		prepullChanged := executionChanged && runtimePrepullContractChanged(existing, Runtime{AdapterSpec: spec})
-		readinessChanged := existing.Status != req.Status
-		if prepullChanged || readinessChanged {
-			if err := ensureNoActiveCompositionStartup(ctx, tx, func(ctx context.Context, tx TxStore) (bool, error) {
-				return tx.CompositionHasActiveStartupForRuntime(ctx, existing.ID)
-			}, fmt.Sprintf("runtime_id=%d", existing.ID)); err != nil {
-				return err
-			}
+		if req.Status == 0 {
+			req.Status = existing.Status
 		}
-		runtime, err = tx.UpdateRuntime(ctx, runtimeID, req, spec, selftestStatus, selftestDetail)
+		runtime, err = tx.UpdateRuntime(ctx, runtimeID, req, spec)
 		if err != nil {
 			return apperr.ErrSandboxRuntimePersistFailed.WithCause(err)
-		}
-		if executionChanged && runtimePrepullContractChanged(existing, runtime) || existing.Status != runtime.Status {
-			if err := invalidateRuntimePrepull(ctx, tx, runtime.ID, "runtime_execution_or_readiness_changed", runtime.Code); err != nil {
-				return apperr.ErrSandboxRuntimePersistFailed.WithCause(err)
-			}
 		}
 		return s.writeAuditFromContext(ctx, 0, "sandbox.runtime.update", "runtime", runtimeID, map[string]any{"code": runtime.Code})
 	}); err != nil {
@@ -179,7 +130,7 @@ func (s *Service) RegisterRuntimeImage(ctx context.Context, runtimeID int64, req
 	}
 	var image RuntimeImage
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		if _, err := tx.GetRuntimeByID(ctx, runtimeID); err != nil {
+		if _, err := tx.GetRuntimeByIDForUpdate(ctx, runtimeID); err != nil {
 			if db.IsNoRows(err) {
 				return apperr.ErrSandboxRuntimeNotFound.WithCause(err)
 			}
@@ -201,52 +152,24 @@ func (s *Service) RegisterRuntimeImage(ctx context.Context, runtimeID int64, req
 	return image, nil
 }
 
-// DisableRuntimeImage 先撤销镜像准入和预拉取证明，再清理资源；清理失败可重试。
+// DisableRuntimeImage closes catalog selection while preserving frozen executions.
 func (s *Service) DisableRuntimeImage(ctx context.Context, runtimeID, imageID int64) (RuntimeImage, error) {
 	if runtimeID <= 0 || imageID <= 0 {
 		return RuntimeImage{}, apperr.ErrSandboxImageDisableParamInvalid
 	}
 	var image RuntimeImage
-	var attempts []CompositionPrepull
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		var err error
-		image, err = tx.GetRuntimeImageByIDForUpdate(ctx, runtimeID, imageID)
-		if err != nil {
+		if _, err := tx.GetRuntimeImageByIDForUpdate(ctx, runtimeID, imageID); err != nil {
 			return apperr.ErrSandboxRuntimeImageNotFound.WithCause(err)
 		}
-		if err := ensureNoActiveCompositionStartup(ctx, tx, func(ctx context.Context, tx TxStore) (bool, error) {
-			return tx.CompositionHasActiveStartupForImage(ctx, imageID)
-		}, fmt.Sprintf("image_id=%d", imageID)); err != nil {
-			return err
-		}
+		var err error
 		image, err = tx.DisableRuntimeImage(ctx, runtimeID, imageID)
-		if err != nil {
-			return apperr.ErrSandboxImageDisableFailed.WithCause(err)
-		}
-		detail, detailErr := jsonBytes(map[string]any{
-			"stage":      "invalidated",
-			"reason":     "runtime_image_disabled",
-			"runtime_id": runtimeID,
-			"image_id":   imageID,
-			"subject":    image.ImageURL,
-		})
-		if detailErr != nil {
-			return apperr.ErrSandboxImageDisableFailed.WithCause(detailErr)
-		}
-		attempts, err = tx.InvalidateCompositionPrepullByRuntimeImage(ctx, imageID, detail)
 		if err != nil {
 			return apperr.ErrSandboxImageDisableFailed.WithCause(err)
 		}
 		return s.writeAuditFromContext(ctx, 0, "sandbox.image.disable", "runtime_image", imageID, map[string]any{"runtime_id": runtimeID})
 	}); err != nil {
 		return RuntimeImage{}, err
-	}
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
-	defer cancel()
-	for _, attempt := range attempts {
-		if err := s.orchestrator.DeletePrepullDaemonSet(cleanupCtx, attempt); err != nil {
-			return RuntimeImage{}, apperr.ErrSandboxImageDisableFailed.WithCause(err)
-		}
 	}
 	return image, nil
 }
@@ -271,8 +194,8 @@ func (s *Service) ListRuntimeImages(ctx context.Context, runtimeID int64) ([]Run
 }
 
 // RunRuntimeSelftest 创建临时沙箱执行运行时声明的接入即测命令并持久化结果。
-func (s *Service) RunRuntimeSelftest(ctx context.Context, runtimeID int64) (RuntimeSelftestResponse, error) {
-	return s.runRuntimeSelftest(ctx, runtimeID, false)
+func (s *Service) RunRuntimeSelftest(ctx context.Context, runtimeID, imageID int64) (RuntimeSelftestResponse, error) {
+	return s.runRuntimeSelftest(ctx, runtimeID, imageID, false)
 }
 
 const RuntimeSelftestResultQueued = "queued"
@@ -281,44 +204,41 @@ var errSelftestAlreadyClaimed = errors.New("runtime selftest no longer queued")
 
 // ReconcileRuntimeCatalogOnce runs onboarding checks queued by catalog synchronization.
 func (s *Service) ReconcileRuntimeCatalogOnce(ctx context.Context) error {
-	var runtimes []Runtime
+	var candidates []RuntimeVerification
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var err error
-		runtimes, err = tx.ListRuntimes(ctx)
+		candidates, err = tx.ListRuntimeSelftestCandidates(ctx)
 		return err
 	}); err != nil {
 		return err
 	}
 	var failures []error
-	for _, runtime := range runtimes {
+	for _, proof := range candidates {
 		if ctx.Err() != nil {
 			return errors.Join(append(failures, ctx.Err())...)
 		}
-		if !catalogSelftestDue(runtime, time.Now()) {
+		if !catalogSelftestDue(proof, time.Now()) {
 			continue
 		}
-		_, err := s.runRuntimeSelftest(ctx, runtime.ID, true)
+		_, err := s.runRuntimeSelftest(ctx, proof.RuntimeID, proof.ImageID, true)
 		if err != nil && !errors.Is(err, errSelftestAlreadyClaimed) {
-			failures = append(failures, fmt.Errorf("runtime %s: %w", runtime.Code, err))
+			failures = append(failures, fmt.Errorf("runtime %d image %d: %w", proof.RuntimeID, proof.ImageID, err))
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func catalogSelftestDue(runtime Runtime, now time.Time) bool {
-	if runtime.Status != RuntimeStatusOnboarding || runtime.SelftestStatus != RuntimeSelftestPending || runtime.AdapterSpec.DisabledReason != "" {
-		return false
-	}
+func catalogSelftestDue(proof RuntimeVerification, now time.Time) bool {
 	var detail runtimeSelftestStoredDetail
-	if json.Unmarshal(runtime.SelftestDetail, &detail) != nil {
+	if jsonvalue.DecodeKnownFields(proof.SelftestDetail, &detail) != nil {
 		return false
 	}
-	return detail.Result == RuntimeSelftestResultQueued ||
+	return (proof.SelftestStatus == RuntimeSelftestPending && detail.Result == RuntimeSelftestResultQueued) ||
 		(detail.Result == "running" && detail.RetryAfterUnix > 0 && now.Unix() >= detail.RetryAfterUnix)
 }
 
-func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID int64, fromCatalog bool) (RuntimeSelftestResponse, error) {
-	if runtimeID <= 0 {
+func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID, imageID int64, fromCatalog bool) (RuntimeSelftestResponse, error) {
+	if runtimeID <= 0 || imageID <= 0 {
 		return RuntimeSelftestResponse{}, apperr.ErrPathIDInvalid
 	}
 	if s.cfg.SelftestTimeoutSeconds <= 0 || s.cfg.SelftestRecycleTimeoutSeconds <= 0 || s.cfg.ReadyTimeoutSeconds <= 0 {
@@ -327,47 +247,44 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID int64, fromC
 	attemptID := ids.Format(s.ids.Generate())
 	var runtime Runtime
 	var image RuntimeImage
+	var proof RuntimeVerification
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var txErr error
 		runtime, txErr = tx.GetRuntimeByIDForUpdate(ctx, runtimeID)
 		if txErr != nil {
 			return apperr.ErrSandboxRuntimeNotFound.WithCause(txErr)
 		}
-		if fromCatalog && !catalogSelftestDue(runtime, time.Now()) {
-			return errSelftestAlreadyClaimed
-		}
-		if !canPrepareRuntime(runtime.Status) {
+		if !canPrepareRuntime(runtime.Status) || runtime.AdapterSpec.DisabledReason != "" {
 			return apperr.ErrSandboxRuntimeUnavailable
 		}
-		images, listErr := tx.ListRuntimeImages(ctx, runtimeID)
-		if listErr != nil {
-			return apperr.ErrSandboxRuntimeImageNotFound.WithCause(listErr)
-		}
-		var selected bool
-		image, selected = selectRuntimeSelftestImage(images)
-		if !selected {
-			return apperr.ErrSandboxRuntimeUnavailable
-		}
-		image, txErr = tx.GetRuntimeImageByIDForUpdate(ctx, runtimeID, image.ID)
+		image, txErr = tx.GetRuntimeImageByIDForUpdate(ctx, runtimeID, imageID)
 		if txErr != nil {
 			return apperr.ErrSandboxRuntimeImageNotFound.WithCause(txErr)
+		}
+		proof = RuntimeVerification{RuntimeID: runtimeID, ImageID: imageID, ExecutionDigest: runtime.ExecutionDigest}
+		if fromCatalog {
+			current, err := tx.GetRuntimeVerification(ctx, runtimeID, imageID, runtime.ExecutionDigest)
+			if err != nil {
+				return err
+			}
+			if !catalogSelftestDue(current, time.Now()) {
+				return errSelftestAlreadyClaimed
+			}
 		}
 		if image.Status != RuntimeImageStatusAvailable {
 			return apperr.ErrSandboxRuntimeUnavailable
 		}
-		if err := validatePlanImagesCurrentlyAdmitted(s.cfg, runtime, image, nil, nil); err != nil {
+		if err := validateRuntimeSelftestImages(s.cfg, runtime, image); err != nil {
 			return err
 		}
 		detail := runtimeSelftestStoredDetail{Result: "running", Stage: "selftest", AttemptID: attemptID}
-		if fromCatalog {
-			budget := timeDurationSeconds(s.cfg.SelftestTimeoutSeconds) + timeDurationSeconds(s.cfg.SelftestRecycleTimeoutSeconds) + timeDurationSeconds(s.cfg.ReadyTimeoutSeconds)
-			detail.RetryAfterUnix = time.Now().Add(budget).Unix() + 1
-		}
+		budget := timeDurationSeconds(s.cfg.SelftestTimeoutSeconds) + timeDurationSeconds(s.cfg.SelftestRecycleTimeoutSeconds) + timeDurationSeconds(s.cfg.ReadyTimeoutSeconds)
+		detail.RetryAfterUnix = time.Now().Add(budget).Unix() + 1
 		startingDetail, txErr := jsonBytes(detail)
 		if txErr != nil {
 			return apperr.ErrSandboxSelftestFailed.WithCause(txErr)
 		}
-		_, txErr = tx.StartRuntimeSelftest(ctx, runtimeID, startingDetail)
+		_, txErr = tx.StartRuntimeSelftest(ctx, proof, startingDetail)
 		if txErr != nil {
 			return apperr.ErrSandboxSelftestFailed.WithCause(txErr)
 		}
@@ -498,29 +415,24 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID int64, fromC
 		}
 		cleanupCancel()
 	}
-	status, runtimeStatus := RuntimeSelftestPassed, RuntimeStatusAvailable
+	status := RuntimeSelftestPassed
 	persistCtx, persistCancel := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
 	defer persistCancel()
-	var updated Runtime
+	var updated RuntimeVerification
+	var currentRuntime Runtime
 	persistStarted := time.Now()
 	updateErr := s.store.PlatformTx(persistCtx, func(ctx context.Context, tx TxStore) error {
 		// 与启动和运行时更新保持同一锁序，镜像停用不能与通过结论交错提交。
 		if _, lockErr := tx.GetRuntimeByIDForUpdate(ctx, runtimeID); lockErr != nil {
 			return lockErr
 		}
-		currentImage, lockErr := tx.GetRuntimeImageByIDForUpdate(ctx, runtimeID, image.ID)
+		_, lockErr := tx.GetRuntimeImageByIDForUpdate(ctx, runtimeID, image.ID)
 		if lockErr != nil {
 			return lockErr
 		}
-		if currentImage.Status != RuntimeImageStatusAvailable {
-			if err == nil {
-				failureStage = "prepare"
-			}
-			err = errors.Join(err, apperr.ErrSandboxRuntimeUnavailable)
-		}
 		detail := runtimeSelftestStoredDetail{Result: "passed", AttemptID: attemptID}
 		if err != nil {
-			status, runtimeStatus = RuntimeSelftestFailed, RuntimeStatusOnboarding
+			status = RuntimeSelftestFailed
 			detail.Result, detail.Stage, detail.TraceID = "failed", failureStage, logging.TraceFromContext(ctx)
 			logging.ErrorContext(ctx, "sandbox runtime selftest failed", apperr.ErrSandboxSelftestFailed.WithCause(err), slog.Int64("tenant_id", 0))
 		}
@@ -528,7 +440,11 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID int64, fromC
 		if encodeErr != nil {
 			return encodeErr
 		}
-		updated, lockErr = tx.FinishRuntimeSelftest(ctx, runtimeID, attemptID, status, runtimeStatus, rawDetail)
+		updated, lockErr = tx.FinishRuntimeSelftest(ctx, proof, attemptID, status, rawDetail)
+		if lockErr != nil {
+			return lockErr
+		}
+		currentRuntime, lockErr = tx.GetRuntimeByID(ctx, runtimeID)
 		if lockErr != nil {
 			return lockErr
 		}
@@ -536,7 +452,7 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID int64, fromC
 		if fromCatalog {
 			writeAudit = s.writeSystemAudit
 		}
-		return writeAudit(ctx, 0, "sandbox.runtime.selftest", "runtime", runtimeID, map[string]any{"status": status, "attempt_id": attemptID})
+		return writeAudit(ctx, 0, "sandbox.runtime.selftest", "runtime", runtimeID, map[string]any{"status": status, "attempt_id": attemptID, "image_id": image.ID, "execution_digest": proof.ExecutionDigest})
 	})
 	logPlatformSelftestStage(persistCtx, "persist", persistStarted, updateErr)
 	if updateErr != nil {
@@ -548,8 +464,9 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID int64, fromC
 		RuntimeID:      runtimeID,
 		RuntimeCode:    runtime.Code,
 		SelftestStatus: updated.SelftestStatus,
-		RuntimeStatus:  updated.Status,
-		FinishedAt:     time.Now(),
+		RuntimeStatus:  currentRuntime.Status,
+		ImageID:        image.ID, ExecutionDigest: proof.ExecutionDigest,
+		FinishedAt: time.Now(),
 	}); publishErr != nil {
 		return RuntimeSelftestResponse{}, apperr.ErrSandboxSelftestFailed.WithCause(errors.Join(err, publishErr))
 	}
@@ -557,7 +474,7 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID int64, fromC
 	if detailErr != nil {
 		return RuntimeSelftestResponse{}, apperr.ErrSandboxSelftestFailed.WithCause(errors.Join(err, detailErr))
 	}
-	return RuntimeSelftestResponse{RuntimeID: ids.ID(runtimeID), SelftestStatus: updated.SelftestStatus, RuntimeStatus: updated.Status, Detail: publicDetail}, nil
+	return RuntimeSelftestResponse{RuntimeID: ids.ID(runtimeID), ImageID: ids.ID(image.ID), ExecutionDigest: proof.ExecutionDigest, SelftestStatus: updated.SelftestStatus, RuntimeStatus: currentRuntime.Status, Detail: publicDetail}, nil
 }
 
 func validateRuntimeProtocolSelftest(runtime Runtime) error {
@@ -621,17 +538,7 @@ func runtimeSelftestCommands(runtime Runtime, workspace WorkspaceOps) []struct {
 	}
 }
 
-// 创世状态由各运行时的启动契约处理，不以 genesis_baked 作为通用自检门禁。
-func selectRuntimeSelftestImage(images []RuntimeImage) (RuntimeImage, bool) {
-	for _, image := range images {
-		if image.Status != RuntimeImageStatusAvailable {
-			continue
-		}
-		return image, true
-	}
-	return RuntimeImage{}, false
-}
-
+// 创世状态由各运行时的启动契约与实际自检验证。
 // canPrepareRuntime 只允许接入中或已可用运行时准备镜像、执行接入自检。
 func canPrepareRuntime(status int16) bool {
 	return status == RuntimeStatusOnboarding || status == RuntimeStatusAvailable
@@ -651,7 +558,7 @@ type runtimeSelftestStoredDetail struct {
 // attempt_id 只用于同一批次的并发写回校验,不得进入 HTTP 响应。
 func runtimeSelftestPublicDetail(raw json.RawMessage) (RuntimeSelftestDetail, error) {
 	var stored runtimeSelftestStoredDetail
-	if err := jsonx.DecodeStrictKnownFields(raw, &stored); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &stored); err != nil {
 		return RuntimeSelftestDetail{}, err
 	}
 	return RuntimeSelftestDetail{
@@ -817,59 +724,41 @@ func (s *Service) resetRuntimeForPlan(ctx context.Context, plan CreateSandboxPla
 }
 
 // GetRuntimeSelftest 查询运行时接入即测结果。
-func (s *Service) GetRuntimeSelftest(ctx context.Context, runtimeID int64) (RuntimeSelftestResponse, error) {
-	if runtimeID <= 0 {
+func (s *Service) GetRuntimeSelftest(ctx context.Context, runtimeID, imageID int64) (RuntimeSelftestResponse, error) {
+	if runtimeID <= 0 || imageID <= 0 {
 		return RuntimeSelftestResponse{}, apperr.ErrPathIDInvalid
 	}
 	var runtime Runtime
+	var proof RuntimeVerification
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var err error
 		runtime, err = tx.GetRuntimeByID(ctx, runtimeID)
 		if err != nil {
 			return apperr.ErrSandboxRuntimeNotFound.WithCause(err)
 		}
+		if _, err = tx.GetRuntimeImageByID(ctx, runtimeID, imageID); err != nil {
+			return apperr.ErrSandboxRuntimeImageNotFound.WithCause(err)
+		}
+		proof, err = tx.GetRuntimeVerification(ctx, runtimeID, imageID, runtime.ExecutionDigest)
+		if db.IsNoRows(err) {
+			proof = RuntimeVerification{
+				RuntimeID: runtimeID, ImageID: imageID, ExecutionDigest: runtime.ExecutionDigest,
+				SelftestStatus: RuntimeSelftestPending, SelftestDetail: json.RawMessage(`{}`),
+			}
+			return nil
+		}
+		if err != nil {
+			return apperr.ErrSandboxSelftestFailed.WithCause(err)
+		}
 		return nil
 	}); err != nil {
 		return RuntimeSelftestResponse{}, err
 	}
-	publicDetail, err := runtimeSelftestPublicDetail(runtime.SelftestDetail)
+	detail, err := runtimeSelftestPublicDetail(proof.SelftestDetail)
 	if err != nil {
 		return RuntimeSelftestResponse{}, apperr.ErrSandboxSelftestFailed.WithCause(err)
 	}
-	return RuntimeSelftestResponse{RuntimeID: ids.ID(runtime.ID), SelftestStatus: runtime.SelftestStatus, RuntimeStatus: runtime.Status, Detail: publicDetail}, nil
-}
-
-// runtimePrepullContractChanged 只比较会改变预拉取镜像、自检命令、常驻用途或临时目录的声明。
-func runtimePrepullContractChanged(previous, current Runtime) bool {
-	changed, err := prepull.RuntimeDefinitionsChanged(runtimePrepullDefinition(previous), runtimePrepullDefinition(current))
-	return err != nil || changed
-}
-
-// runtimePrepullDefinition 把沙箱运行时投影为共享预拉取比较所需的最小声明。
-func runtimePrepullDefinition(runtime Runtime) prepull.RuntimeDefinition {
-	return prepull.RuntimeDefinition{
-		RuntimeContainer: runtime.AdapterSpec.RuntimeContainer,
-		InfraSidecars:    runtime.AdapterSpec.InfraSidecars,
-		Pods:             runtime.AdapterSpec.Pods,
-	}
-}
-
-// prepullImageURLs 提取预拉取响应和审计使用的不可变镜像 URL 列表。
-func prepullImageURLs(specs []PrepullImageSpec) []string {
-	out := make([]string, 0, len(specs))
-	seen := map[string]struct{}{}
-	for _, spec := range specs {
-		imageURL := strings.TrimSpace(spec.ImageURL)
-		if imageURL == "" {
-			continue
-		}
-		if _, exists := seen[imageURL]; exists {
-			continue
-		}
-		seen[imageURL] = struct{}{}
-		out = append(out, imageURL)
-	}
-	return out
+	return RuntimeSelftestResponse{RuntimeID: ids.ID(runtimeID), ImageID: ids.ID(imageID), ExecutionDigest: proof.ExecutionDigest, SelftestStatus: proof.SelftestStatus, RuntimeStatus: runtime.Status, Detail: detail}, nil
 }
 
 // RegisterTool 注册或更新工具定义。
@@ -891,63 +780,11 @@ func (s *Service) RegisterTool(ctx context.Context, req ToolRequest) (Tool, erro
 		if err != nil {
 			return apperr.ErrSandboxToolPersistFailed.WithCause(err)
 		}
-		if err := invalidateToolPrepull(ctx, tx, previous, tool); err != nil {
-			return apperr.ErrSandboxToolPersistFailed.WithCause(err)
-		}
 		return s.writeAuditFromContext(ctx, 0, "sandbox.tool.upsert", "tool", tool.ID, map[string]any{"code": tool.Code})
 	}); err != nil {
 		return Tool{}, err
 	}
 	return tool, nil
-}
-
-func invalidateToolPrepull(ctx context.Context, tx TxStore, previous, current Tool) error {
-	if !toolHasPrepullWorkload(previous) && !toolHasPrepullWorkload(current) {
-		return nil
-	}
-	if previous.Kind == current.Kind && previous.Status == current.Status && jsonvalue.Equal(previous.ResourceSpec, current.ResourceSpec) {
-		return nil
-	}
-	detail, err := jsonBytes(map[string]any{
-		"stage": "invalidated", "reason": "tool_execution_contract_changed", "subject": current.Code,
-	})
-	if err != nil {
-		return err
-	}
-	if err := ensureNoActiveCompositionStartup(ctx, tx, func(ctx context.Context, tx TxStore) (bool, error) {
-		return tx.CompositionHasActiveStartupForComponent(ctx, current.Code)
-	}, "component="+current.Code); err != nil {
-		return err
-	}
-	return tx.InvalidateCompositionPrepullByComponent(ctx, current.Code, detail)
-}
-
-// toolHasPrepullWorkload 判断工具是否真正贡献镜像闭包;纯平台内建能力变化不应撤销镜像证明。
-func toolHasPrepullWorkload(tool Tool) bool {
-	for _, component := range tool.ResourceSpec.Components {
-		if strings.TrimSpace(component.ImageURL) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-// invalidateRuntimePrepull 撤销运行时自身镜像及引用它的组合证明，保留失效原因。
-func invalidateRuntimePrepull(ctx context.Context, tx TxStore, runtimeID int64, reason, subject string) error {
-	detail, err := jsonBytes(map[string]any{
-		"stage":   "invalidated",
-		"reason":  reason,
-		"subject": strings.TrimSpace(subject),
-	})
-	if err != nil {
-		return err
-	}
-	if err := ensureNoActiveCompositionStartup(ctx, tx, func(ctx context.Context, tx TxStore) (bool, error) {
-		return tx.CompositionHasActiveStartupForRuntime(ctx, runtimeID)
-	}, fmt.Sprintf("runtime_id=%d", runtimeID)); err != nil {
-		return err
-	}
-	return tx.InvalidateCompositionPrepullByRuntime(ctx, runtimeID, detail)
 }
 
 // ListTools 查询平台已登记工具列表。

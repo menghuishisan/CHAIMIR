@@ -13,7 +13,11 @@
     operationId: gradeCreateLevelConfig
     x-chaimir-audience: school-admin
     security: [{ bearerAuth: [] }]
-    requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/GradeLevelConfigRequest" }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/grade-center/level-configs/{id}:
   put:
@@ -23,7 +27,11 @@
     x-chaimir-audience: school-admin
     security: [{ bearerAuth: [] }]
     parameters: [{ $ref: "#/components/parameters/IDPath" }]
-    requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/GradeLevelConfigRequest" }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/grade-center/semesters:
   get:
@@ -59,7 +67,7 @@
   post:
     tags: [grade]
     summary: 提交课程成绩审核
-    description: 同时要求学校开放教学与成绩模块。可省略semester_id；服务端按课程学期名称精确解析本租户学期并保存实际编号。未登记、显式选择不匹配或课程无实际成绩时返回B0002，不创建待审记录；合法零分允许报送。成绩读取失败明确拒绝。
+    description: 同时要求学校开放教学与成绩模块。可省略semester_id；服务端直接采用课程的规范semester_id，并拒绝与课程学期不一致的显式编号。课程无实际成绩时返回B0002，不创建待审记录；合法零分允许报送。成绩读取失败明确拒绝。
     operationId: gradeSubmitReview
     x-chaimir-audience: teacher
     security: [{ bearerAuth: [] }]
@@ -123,7 +131,7 @@
   get:
     tags: [grade]
     summary: 学生 GPA
-    description: 仅学生本人和本校校管可读；各学期摘要只含已发布课程，累计值为当前全部已发布课程的学分加权GPA。
+    description: 仅学生本人和本校校管可读；按当前等级映射即时计算各有成绩学期摘要和累计GPA，不保存派生汇总。
     operationId: gradeStudentGPA
     x-chaimir-audience: school-admin-or-student
     security: [{ bearerAuth: [] }]
@@ -133,7 +141,7 @@
   post:
     tags: [grade]
     summary: 重算学生 GPA
-    description: 指定semester_id；在同一事务内重算全部已发布学期和累计值、更新目标学期预警并取得响应摘要。读取或写入失败均回滚。
+    description: 指定semester_id；按当前已发布成绩计算响应摘要并更新目标学期预警，GPA 不持久化。读取或写入失败均回滚。
     operationId: gradeRecomputeStudentGrade
     x-chaimir-audience: school-admin
     security: [{ bearerAuth: [] }]
@@ -224,7 +232,11 @@
     operationId: gradeUpdateWarningRules
     x-chaimir-audience: school-admin
     security: [{ bearerAuth: [] }]
-    requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/GradeWarningRules" }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/grade-center/warnings:
   get:
@@ -241,14 +253,16 @@
       - { $ref: "#/components/parameters/PageQuery" }
       - { $ref: "#/components/parameters/SizeQuery" }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
-/api/v1/grade-center/warnings/{id}/ack:
+/api/v1/grade-center/warnings/{semester_id}/{type}/ack:
   post:
     tags: [grade]
     summary: 学生确认学业预警
     operationId: gradeAckWarning
     x-chaimir-audience: student
     security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }]
+    parameters:
+      - { name: semester_id, in: path, required: true, schema: { $ref: "#/components/schemas/SnowflakeID" } }
+      - { name: type, in: path, required: true, schema: { type: integer, enum: [1, 2] } }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/grade-center/warnings/scan:
   post:
@@ -275,10 +289,22 @@
   post:
     tags: [grade]
     summary: 生成成绩单 PDF
+    description: semester_id 有值时生成单学期成绩单；省略时生成全部学期成绩单。响应 scope 由 semester_id 是否为空推导。
     operationId: gradeGenerateTranscript
     x-chaimir-audience: school-admin-or-student
     security: [{ bearerAuth: [] }]
-    requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              student_id:
+                $ref: "#/components/schemas/SnowflakeID"
+              semester_id:
+                $ref: "#/components/schemas/SnowflakeID"
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/grade-center/transcripts/{id}:
   get:
@@ -305,14 +331,11 @@
             additionalProperties: false
             required:
               - student_ids
-              - scope
             properties:
               student_ids:
                 type: array
                 items:
                   $ref: "#/components/schemas/SnowflakeID"
-              scope:
-                type: integer
               semester_id:
                 $ref: "#/components/schemas/SnowflakeID"
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }

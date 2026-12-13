@@ -136,11 +136,7 @@ func NewClusterHTTPClient(timeout time.Duration, allowed []netip.Prefix) (*http.
 
 // PublicHTTPTransport 返回带出站地址防护的 HTTP Transport,防止 DNS 解析后落到内网地址。
 func PublicHTTPTransport(base *http.Transport) *http.Transport {
-	if base == nil {
-		base = http.DefaultTransport.(*http.Transport).Clone()
-	} else {
-		base = base.Clone()
-	}
+	base = cloneTransport(base)
 	base.Proxy = nil
 	dialer := &net.Dialer{}
 	base.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -159,11 +155,7 @@ func PublicHTTPTransport(base *http.Transport) *http.Transport {
 
 // ClusterHTTPTransport 返回只允许显式 Service CIDR 目标的 Transport,避免集群测试配置扩大为任意内网访问。
 func ClusterHTTPTransport(base *http.Transport, allowed []netip.Prefix) *http.Transport {
-	if base == nil {
-		base = http.DefaultTransport.(*http.Transport).Clone()
-	} else {
-		base = base.Clone()
-	}
+	base = cloneTransport(base)
 	base.Proxy = nil
 	dialer := &net.Dialer{}
 	base.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -180,6 +172,16 @@ func ClusterHTTPTransport(base *http.Transport, allowed []netip.Prefix) *http.Tr
 	return base
 }
 
+func cloneTransport(base *http.Transport) *http.Transport {
+	if base != nil {
+		return base.Clone()
+	}
+	if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+		return defaultTransport.Clone()
+	}
+	return (&http.Transport{}).Clone()
+}
+
 // PrivateResolvedURL 把允许私网的受控 URL 解析为拨号地址,用于学校自有 LDAPS 目录服务。
 func PrivateResolvedURL(ctx context.Context, raw, defaultPort string) (resolvedURL string, serverName string, err error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
@@ -187,6 +189,9 @@ func PrivateResolvedURL(ctx context.Context, raw, defaultPort string) (resolvedU
 		return "", "", fmt.Errorf("外部端点 URL 格式非法")
 	}
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	if parsed.Scheme != "ldaps" {
+		return "", "", fmt.Errorf("外部端点协议不允许")
+	}
 	if parsed.User != nil {
 		return "", "", fmt.Errorf("外部端点不允许携带凭据")
 	}

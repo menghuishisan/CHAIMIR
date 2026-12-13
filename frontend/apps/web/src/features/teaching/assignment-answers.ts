@@ -6,6 +6,11 @@ export { isAnswerEmpty }
 
 export type AssignmentAnswers = Record<string, TheoryAnswer>
 
+/** assignmentItemKey uses the immutable sequence as the assignment question slot identity. */
+export function assignmentItemKey(item: AssignmentItem): string {
+  return String(item.seq)
+}
+
 /** isAssignmentAnswer 校验恢复记录,保留布尔值与按位置组织的答案数组。 */
 export function isAssignmentAnswer(value: unknown): value is TheoryAnswer {
   return (
@@ -30,10 +35,10 @@ export function draftAnswers(
   const answers: AssignmentAnswers = {}
   for (const item of items) {
     const value =
-      localAnswers && Object.prototype.hasOwnProperty.call(localAnswers, item.id)
-        ? localAnswers[item.id]
-        : content[item.id]
-    if (isAssignmentAnswer(value)) answers[item.id] = Array.isArray(value) ? [...value] : value
+      localAnswers && Object.prototype.hasOwnProperty.call(localAnswers, assignmentItemKey(item))
+        ? localAnswers[assignmentItemKey(item)]
+        : content[assignmentItemKey(item)]
+    if (isAssignmentAnswer(value)) answers[assignmentItemKey(item)] = Array.isArray(value) ? [...value] : value
   }
   return answers
 }
@@ -45,9 +50,9 @@ export function serializeAnswers(
 ): AssignmentAnswers {
   const output: AssignmentAnswers = {}
   for (const item of items) {
-    const value = answers[item.id]
+    const value = answers[assignmentItemKey(item)]
     if (value !== undefined && !isAnswerEmpty(value))
-      output[item.id] = Array.isArray(value) ? [...value] : value
+      output[assignmentItemKey(item)] = Array.isArray(value) ? [...value] : value
   }
   return output
 }

@@ -1,5 +1,5 @@
 // CloneCourseModal统一本人课程与跨校课程库的克隆表单、校验和请求互斥。
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import type { Course } from '@chaimir/api-client'
 import {
   Button,
@@ -13,14 +13,16 @@ import {
   ModalFooter,
   ModalHeader,
   ModalTitle,
+  Select,
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../app/api'
 import { useFormValidation } from '../../../hooks/useFormValidation'
+import { useAsyncResource } from '../../../hooks/useAsyncResource'
 import { userFacingErrorMessage } from '../../../utils/userFacingError'
 
 interface CloneCourseModalProps {
-  course: Pick<Course, 'id' | 'name'>
+  course: Pick<Course, 'id' | 'name' | 'semester'>
   onClose: () => void
   onCloned: (course: Course) => void
 }
@@ -28,11 +30,24 @@ interface CloneCourseModalProps {
 /** CloneCourseModal仅复制教学内容，成功后由调用方导航或刷新本人课程列表。 */
 export function CloneCourseModal({ course, onClose, onCloned }: CloneCourseModalProps) {
   const [name, setName] = useState(`${course.name}(副本)`)
+  const [semesterChoice, setSemesterChoice] = useState<string | undefined>()
+  const semesters = useAsyncResource(() => api.grade.listSemesters(), [])
+  const sourceSemesterId = semesters.data?.find((semester) => semester.name === course.semester)?.id
+  const currentSemesterId = semesters.data?.find((semester) => semester.is_current)?.id
+  const semesterId = semesterChoice ?? sourceSemesterId ?? currentSemesterId ?? ''
+  const semesterOptions = useMemo(
+    () => (semesters.data ?? []).map((semester) => ({ value: semester.id, label: semester.name })),
+    [semesters.data],
+  )
+  const selectedSemester = semesters.data?.find((semester) => semester.id === semesterId)
   const [actionError, setActionError] = useState<string>()
   const [working, setWorking] = useState(false)
   const workingRef = useRef(false)
   const { errors, validate } = useFormValidation(
-    () => ({ name: name.trim() ? null : '请输入新课程名称' }),
+    () => ({
+      name: name.trim() ? null : '请输入新课程名称',
+      semester: selectedSemester ? null : '请选择本校已登记的目标学期',
+    }),
     course.id
   )
 
@@ -43,7 +58,10 @@ export function CloneCourseModal({ course, onClose, onCloned }: CloneCourseModal
     setWorking(true)
     setActionError(undefined)
     try {
-      const created = await api.teaching.cloneCourse(course.id, { name: name.trim() })
+      const created = await api.teaching.cloneCourse(course.id, {
+        name: name.trim(),
+        semester_id: selectedSemester?.id ?? '',
+      })
       toast.success('已克隆为新课程草稿')
       onCloned(created)
     } catch (error) {
@@ -52,7 +70,7 @@ export function CloneCourseModal({ course, onClose, onCloned }: CloneCourseModal
       workingRef.current = false
       setWorking(false)
     }
-  }, [course.id, name, onCloned, validate])
+  }, [course.id, name, onCloned, selectedSemester, validate])
 
   return (
     <Modal open onOpenChange={(open) => !open && !workingRef.current && onClose()}>
@@ -73,6 +91,31 @@ export function CloneCourseModal({ course, onClose, onCloned }: CloneCourseModal
               disabled={working}
               onChange={(event) => setName(event.target.value)}
             />
+          </FormField>
+          <FormField
+            label="目标学期"
+            htmlFor="clone-course-semester"
+            required
+            error={errors.semester}
+            helper={semesters.status === 'error'
+              ? '读取学校学期失败，可重试后继续克隆'
+              : semesters.status === 'empty'
+                ? '学校尚未登记学期'
+                : '默认匹配来源学期；没有同名学期时默认选择本校当前学期'}
+          >
+            <Select
+              id="clone-course-semester"
+              options={semesterOptions}
+              value={semesterId}
+              placeholder={semesters.status === 'empty' ? '请先登记学期' : '请选择目标学期'}
+              disabled={working || semesters.status === 'loading' || semesterOptions.length === 0}
+              invalid={Boolean(errors.semester)}
+              onValueChange={setSemesterChoice}
+              onBlur={() => validate(['semester'])}
+            />
+            {semesters.status === 'error' ? (
+              <Button variant="ghost" size="sm" onClick={semesters.reload}>重新读取学期</Button>
+            ) : null}
           </FormField>
         </ModalBody>
         <ModalFooter>

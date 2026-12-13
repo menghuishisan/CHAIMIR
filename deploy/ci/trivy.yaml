@@ -9,8 +9,8 @@ exit-code: 1
 # 生产门禁不忽略 unfixed。无官方修复版本的高危/严重漏洞必须通过上游替换、
 # 源码重建或 manifest deployable=false 阻断处理,不得在扫描层静默放行。
 ignore-unfixed: false
-vulnerability:
-  type:
+pkg:
+  types:
     - os
     - library
 scan:

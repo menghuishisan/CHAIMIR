@@ -185,7 +185,7 @@ export function CourseMembers({ courseId }: CourseMembersProps) {
               <Table
                 columns={columns}
                 data={pageItems}
-                rowKey={(member) => member.id}
+                rowKey={(member) => member.student_id}
                 elevated={false}
                 empty={<p className="px-4 py-8 text-center text-sm text-ink-sub">没有匹配「{query.q}」的成员。</p>}
                 // <md 换行卡(§6.4.1 规则 3):学生名一行、学号与加入方式一行,移出按钮在右

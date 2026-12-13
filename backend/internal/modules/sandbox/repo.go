@@ -3,13 +3,13 @@ package sandbox
 
 import (
 	"chaimir/internal/contracts"
+	"chaimir/pkg/jsonvalue"
 	"context"
 	"fmt"
 	"time"
 
 	"chaimir/internal/modules/sandbox/internal/sqlcgen"
 	"chaimir/internal/platform/db"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
@@ -26,7 +26,9 @@ type PlatformCatalogStore interface {
 // Store 定义 service 所需的 sandbox 持久化能力,不暴露 sqlc 行类型。
 type Store interface {
 	PlatformCatalogStore
-	CloneTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
+	CompositionReadTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
+	PlatformCompositionReadTx(ctx context.Context, fn func(context.Context, TxStore) error) error
+	JoinTenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
 	AuthorizationTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error, notify func(context.Context) error) error
 	BindCreationTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error, notify func(context.Context) error) error
 	TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error
@@ -43,27 +45,23 @@ type TxStore interface {
 	ListRuntimes(ctx context.Context) ([]Runtime, error)
 	CountAvailableRuntimeImages(ctx context.Context) (map[int64]int64, error)
 	GetOrCreateRuntimeForUpdate(ctx context.Context, id int64, req RuntimeRequest, spec AdapterSpec) (Runtime, error)
-	UpdateRuntime(ctx context.Context, id int64, req RuntimeRequest, spec AdapterSpec, selftestStatus int16, selftestDetail []byte) (Runtime, error)
-	StartRuntimeSelftest(ctx context.Context, runtimeID int64, detail []byte) (Runtime, error)
-	FinishRuntimeSelftest(ctx context.Context, runtimeID int64, attemptID string, status, runtimeStatus int16, detail []byte) (Runtime, error)
+	UpdateRuntime(ctx context.Context, id int64, req RuntimeRequest, spec AdapterSpec) (Runtime, error)
+	GetRuntimeVerification(ctx context.Context, runtimeID, imageID int64, executionDigest string) (RuntimeVerification, error)
+	ListRuntimeSelftestCandidates(context.Context) ([]RuntimeVerification, error)
+	StartRuntimeSelftest(ctx context.Context, proof RuntimeVerification, detail []byte) (RuntimeVerification, error)
+	FinishRuntimeSelftest(ctx context.Context, proof RuntimeVerification, attemptID string, status int16, detail []byte) (RuntimeVerification, error)
 	GetRuntimeImageByID(ctx context.Context, runtimeID, imageID int64) (RuntimeImage, error)
 	GetRuntimeImageByIDForUpdate(ctx context.Context, runtimeID, imageID int64) (RuntimeImage, error)
-	GetRuntimeImageByVersion(ctx context.Context, runtimeID int64, version string) (RuntimeImage, error)
 	GetRuntimeImageByVersionForShare(ctx context.Context, runtimeID int64, version string) (RuntimeImage, error)
 	ListRuntimeImages(ctx context.Context, runtimeID int64) ([]RuntimeImage, error)
 	CreateRuntimeImage(ctx context.Context, id, runtimeID int64, req RuntimeImageRequest) (RuntimeImage, error)
 	GetCompositionSnapshot(ctx context.Context, compositionDigest string) ([]byte, error)
-	UpsertCompositionSnapshot(ctx context.Context, compositionDigest string, snapshot []byte) error
+	ListCompositionSnapshots(ctx context.Context, compositionDigests []string) (map[string][]byte, error)
+	RegisterCompositionSnapshot(ctx context.Context, compositionDigest string, snapshot []byte) error
 	GetCompositionPrepullForUpdate(ctx context.Context, targetKey, compositionDigest string) (CompositionPrepull, error)
 	CompositionPrepullReady(ctx context.Context, compositionDigest, targetKey string) (bool, error)
-	CompositionHasActiveStartupForRuntime(ctx context.Context, runtimeID int64) (bool, error)
-	CompositionHasActiveStartupForImage(ctx context.Context, imageID int64) (bool, error)
-	CompositionHasActiveStartupForComponent(ctx context.Context, componentCode string) (bool, error)
-	StartCompositionPrepull(ctx context.Context, id int64, targetKey, compositionDigest, attemptID string, imageClosure, detail []byte, staleBefore time.Time) (CompositionPrepull, error)
-	UpdateCompositionPrepull(ctx context.Context, targetKey, compositionDigest, attemptID string, status int16, daemonsetName string, desiredNodes, readyNodes int32, detail []byte) (CompositionPrepull, error)
-	InvalidateCompositionPrepullByRuntime(ctx context.Context, runtimeID int64, detail []byte) error
-	InvalidateCompositionPrepullByComponent(ctx context.Context, componentCode string, detail []byte) error
-	InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, imageID int64, detail []byte) ([]CompositionPrepull, error)
+	StartCompositionPrepull(ctx context.Context, targetKey, compositionDigest, attemptID string, detail []byte, staleBefore time.Time) (CompositionPrepull, error)
+	UpdateCompositionPrepull(ctx context.Context, targetKey, compositionDigest, attemptID string, status int16, desiredNodes, readyNodes int32, detail []byte) (CompositionPrepull, error)
 	DisableRuntimeImage(ctx context.Context, runtimeID, imageID int64) (RuntimeImage, error)
 	GetToolByCode(ctx context.Context, code string) (Tool, error)
 	ListTools(ctx context.Context) ([]Tool, error)
@@ -71,7 +69,6 @@ type TxStore interface {
 	ListCatalogTools(ctx context.Context) ([]CatalogTool, error)
 	GetOrCreateToolForUpdate(ctx context.Context, id int64, req ToolRequest, spec ToolResourceSpec) (Tool, error)
 	UpdateTool(ctx context.Context, id int64, req ToolRequest, spec ToolResourceSpec) (Tool, error)
-	GetTenantQuota(ctx context.Context, tenantID int64) (TenantQuota, error)
 	EnsureTenantQuota(ctx context.Context, quota TenantQuota) error
 	GetTenantQuotaForUpdate(ctx context.Context, tenantID int64) (TenantQuota, error)
 	UpsertTenantQuota(ctx context.Context, quota TenantQuota) (TenantQuota, error)
@@ -84,10 +81,11 @@ type TxStore interface {
 	ListSandboxesBySourceRef(ctx context.Context, tenantID int64, sourceRef string) ([]Sandbox, error)
 	GetSavedWorkspaceKey(ctx context.Context, tenantID int64, sourceRef, componentID string) (string, error)
 	ListSandboxesByScopeRef(ctx context.Context, tenantID int64, scopeRef string) ([]Sandbox, error)
+	ListImageRevocationCandidates(ctx context.Context, admittedImageURLs []string, afterID int64, limit int32) ([]Sandbox, error)
 	ListRecycleCandidates(ctx context.Context, readyDeadline time.Time, limit int32) ([]Sandbox, error)
 	ListPendingSandboxStarts(ctx context.Context, deadline time.Time, limit int32) ([]Sandbox, error)
 	ClaimSandboxResources(ctx context.Context, tenantID, sandboxID int64, expectedStatus int16, leaseDuration time.Duration) (Sandbox, bool, error)
-	ClaimSandboxRecycle(ctx context.Context, tenantID, sandboxID int64, expectedStatus int16, leaseDuration time.Duration) (Sandbox, bool, error)
+	ClaimSandboxRecycle(ctx context.Context, tenantID, sandboxID int64, expectedStatus int16, leaseDuration time.Duration, imageRevoked bool) (Sandbox, bool, error)
 	ClaimExpiredSandboxSnapshotCleanup(ctx context.Context, tenantID, sandboxID int64, leaseDuration time.Duration) (Sandbox, bool, error)
 	RenewSandboxResourceLease(ctx context.Context, tenantID, sandboxID int64, leaseToken string, leaseDuration time.Duration) (bool, error)
 	ReleaseSandboxResourceLease(ctx context.Context, tenantID, sandboxID int64, leaseToken string) (bool, error)
@@ -103,40 +101,38 @@ type TxStore interface {
 	UpdateSandboxAuthorizedAccounts(ctx context.Context, tenantID, sandboxID int64, accountIDs []int64) (Sandbox, error)
 	RevokeSandboxSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) ([]int64, error)
 	UpdateSandboxSnapshot(ctx context.Context, tenantID, sandboxID int64, leaseToken, ref string, domains []string, createdAt, expireAt time.Time) (Sandbox, error)
-	CreateSandboxEvent(ctx context.Context, id, tenantID, sandboxID int64, typ string, detail []byte) error
-	CreateSandboxRecycleOutbox(context.Context, int64, Sandbox, string, string, time.Time) (SandboxRecycleOutbox, error)
-	ClaimPendingSandboxRecycleOutbox(context.Context, int32, int32, time.Time, time.Time) ([]SandboxRecycleOutbox, error)
-	MarkSandboxRecycleOutboxPublished(context.Context, int64, int64, string) (SandboxRecycleOutbox, error)
-	MarkSandboxRecycleOutboxFailed(context.Context, int64, int64, string, string) (SandboxRecycleOutbox, error)
+	CreateSandboxLifecycleOutbox(context.Context, int64, Sandbox, string, string, string, time.Time) (SandboxLifecycleOutbox, error)
+	GetSandboxImageRevocationOutbox(context.Context, int64, int64) (SandboxLifecycleOutbox, error)
+	ClaimSandboxLifecycleOutboxByID(context.Context, int64, int64, int32, time.Time, time.Time) (SandboxLifecycleOutbox, bool, error)
+	ClaimPendingSandboxLifecycleOutbox(context.Context, int32, int32, time.Time, time.Time) ([]SandboxLifecycleOutbox, error)
+	MarkSandboxLifecycleOutboxPublished(context.Context, int64, int64, string) (SandboxLifecycleOutbox, error)
+	MarkSandboxLifecycleOutboxFailed(context.Context, int64, int64, string, string) (SandboxLifecycleOutbox, error)
 	StatsByTenant(ctx context.Context, tenantID int64) (TenantQuota, int64, error)
 }
 
 // CreateSandboxInput 描述 repo 创建沙箱记录时需要的完整字段。
 type CreateSandboxInput struct {
-	ID                  int64
-	TenantID            int64
-	Namespace           string
-	SourceRef           string
-	ScopeRef            string
-	CompositionDigest   string
-	CompositionSnapshot []byte
-	AccessProfile       string
-	OwnerAccountID      int64
-	SharedAccountIDs    []int64
-	Phase               int16
-	Status              int16
-	KeepAlive           bool
-	SnapshotEnabled     bool
-	CodeStorageKey      string
-	CodeHash            string
-	InitCodeRef         string
-	InitScriptRef       string
-	SnapshotRef         string
-	SnapshotDomains     []string
-	SnapshotCreatedAt   time.Time
-	SnapshotExpireAt    time.Time
-	KeepAliveUntil      time.Time
-	ExpireAt            time.Time
+	ID                int64
+	TenantID          int64
+	SourceRef         string
+	ScopeRef          string
+	CompositionDigest string
+	AccessProfile     string
+	OwnerAccountID    int64
+	SharedAccountIDs  []int64
+	Phase             int16
+	Status            int16
+	SnapshotEnabled   bool
+	CodeStorageKey    string
+	CodeHash          string
+	InitCodeRef       string
+	InitScriptRef     string
+	SnapshotRef       string
+	SnapshotDomains   []string
+	SnapshotCreatedAt time.Time
+	SnapshotExpireAt  time.Time
+	KeepAliveUntil    time.Time
+	ExpireAt          time.Time
 }
 
 type store struct {
@@ -152,13 +148,25 @@ func NewStore(database *db.DB) Store {
 	return &store{database: database}
 }
 
-// CloneTx 让新快照与目标课程原子提交，不接受平台或来源事务。
-func (s *store) CloneTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+func (s *store) CompositionReadTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	return s.database.WithTenantReadTxID(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
+		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
+	})
+}
+
+func (s *store) PlatformCompositionReadTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
+	return s.database.WithAppReadTx(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
+	})
+}
+
+// JoinTenantTx 只借用调用方同数据库、同租户事务，锁与写入随该事务提交。
+func (s *store) JoinTenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
 	joined, err := s.database.WithTenantTxIfPresent(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
 		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
 	})
 	if err == nil && !joined {
-		return fmt.Errorf("组合复制缺少目标租户事务")
+		return fmt.Errorf("沙箱操作缺少同租户事务")
 	}
 	return err
 }
@@ -236,11 +244,10 @@ func (s *txStore) GetRuntimeByID(ctx context.Context, id int64) (Runtime, error)
 
 // GetRuntimeByIDForUpdate 锁定运行时定义,供同一事务精确比较执行契约并更新。
 func (s *txStore) GetRuntimeByIDForUpdate(ctx context.Context, id int64) (Runtime, error) {
-	row, err := s.q.GetRuntimeByIDForUpdate(ctx, id)
-	if err != nil {
+	if _, err := s.q.GetRuntimeByIDForUpdate(ctx, id); err != nil {
 		return Runtime{}, err
 	}
-	return runtimeFromRow(row)
+	return s.GetRuntimeByID(ctx, id)
 }
 
 // CountAvailableRuntimeImages 按运行时统计可用镜像版本数;没有可用镜像的运行时不在结果里。
@@ -279,68 +286,100 @@ func (s *txStore) GetOrCreateRuntimeForUpdate(ctx context.Context, id int64, req
 	if err != nil {
 		return Runtime{}, err
 	}
-	if err := s.q.EnsureRuntime(ctx, sqlcgen.EnsureRuntimeParams{
-		ID: id, Code: req.Code, Name: req.Name, Eco: req.Eco, AdapterLevel: req.AdapterLevel,
-		AdapterSpec: rawSpec, CapabilityImpl: pgtypex.Text(req.CapabilityImpl), PluginRef: pgtypex.Text(req.PluginRef), Status: req.Status,
-	}); err != nil {
-		return Runtime{}, err
-	}
-	row, err := s.q.GetRuntimeByCodeForUpdate(ctx, req.Code)
+	digest, err := RuntimeExecutionDigest(req.Eco, req.AdapterLevel, spec, req.CapabilityImpl, req.PluginRef)
 	if err != nil {
 		return Runtime{}, err
 	}
-	return runtimeFromRow(row)
+	if err := s.q.EnsureRuntime(ctx, sqlcgen.EnsureRuntimeParams{
+		ID: id, Code: req.Code, Name: req.Name, Eco: req.Eco, AdapterLevel: req.AdapterLevel,
+		AdapterSpec: rawSpec, CapabilityImpl: pgtypex.Text(req.CapabilityImpl), PluginRef: pgtypex.Text(req.PluginRef),
+		Column9: digest, Status: runtimeCatalogStatus(req.Status),
+	}); err != nil {
+		return Runtime{}, err
+	}
+	lockedID, err := s.q.GetRuntimeByCodeForUpdate(ctx, req.Code)
+	if err != nil {
+		return Runtime{}, err
+	}
+	return s.GetRuntimeByID(ctx, lockedID)
 }
 
-// UpdateRuntime 仅更新已锁定的运行时，不在编辑路径隐式创建记录。
-func (s *txStore) UpdateRuntime(ctx context.Context, id int64, req RuntimeRequest, spec AdapterSpec, selftestStatus int16, selftestDetail []byte) (Runtime, error) {
+func runtimeCatalogStatus(status int16) int16 {
+	if status == RuntimeStatusDisabled {
+		return RuntimeStatusDisabled
+	}
+	return RuntimeStatusAvailable
+}
+
+func (s *txStore) UpdateRuntime(ctx context.Context, id int64, req RuntimeRequest, spec AdapterSpec) (Runtime, error) {
 	rawSpec, err := jsonBytes(spec)
 	if err != nil {
 		return Runtime{}, err
 	}
-	row, err := s.q.UpdateRuntime(ctx, sqlcgen.UpdateRuntimeParams{
-		ID:             id,
-		Name:           req.Name,
-		Eco:            req.Eco,
-		AdapterLevel:   req.AdapterLevel,
-		AdapterSpec:    rawSpec,
-		CapabilityImpl: pgtypex.Text(req.CapabilityImpl),
-		PluginRef:      pgtypex.Text(req.PluginRef),
-		SelftestStatus: selftestStatus,
-		SelftestDetail: selftestDetail,
-		Status:         req.Status,
-	})
+	digest, err := RuntimeExecutionDigest(req.Eco, req.AdapterLevel, spec, req.CapabilityImpl, req.PluginRef)
 	if err != nil {
 		return Runtime{}, err
 	}
-	return runtimeFromRow(row)
+	if err := s.q.UpdateRuntime(ctx, sqlcgen.UpdateRuntimeParams{
+		ID: id, Name: req.Name, Eco: req.Eco, AdapterLevel: req.AdapterLevel, AdapterSpec: rawSpec,
+		CapabilityImpl: pgtypex.Text(req.CapabilityImpl), PluginRef: pgtypex.Text(req.PluginRef),
+		Column8: digest, Status: runtimeCatalogStatus(req.Status),
+	}); err != nil {
+		return Runtime{}, err
+	}
+	if err := s.ensureRuntimeVerifications(ctx, id); err != nil {
+		return Runtime{}, err
+	}
+	return s.GetRuntimeByID(ctx, id)
 }
 
-// StartRuntimeSelftest 写入自检批次并把运行时切回接入中。
-func (s *txStore) StartRuntimeSelftest(ctx context.Context, runtimeID int64, detail []byte) (Runtime, error) {
+func (s *txStore) ensureRuntimeVerifications(ctx context.Context, runtimeID int64) error {
+	return s.q.EnsureRuntimeVerifications(ctx, sqlcgen.EnsureRuntimeVerificationsParams{
+		ID: runtimeID, SelftestDetail: []byte(`{"result":"queued"}`),
+	})
+}
+
+func (s *txStore) GetRuntimeVerification(ctx context.Context, runtimeID, imageID int64, executionDigest string) (RuntimeVerification, error) {
+	row, err := s.q.GetRuntimeVerification(ctx, sqlcgen.GetRuntimeVerificationParams{
+		RuntimeID: runtimeID, ImageID: imageID, Column3: executionDigest,
+	})
+	if err != nil {
+		return RuntimeVerification{}, err
+	}
+	return runtimeVerificationFromRow(row.RuntimeID, row.ImageID, row.ExecutionDigest, row.SelftestStatus, row.SelftestDetail), nil
+}
+
+func (s *txStore) ListRuntimeSelftestCandidates(ctx context.Context) ([]RuntimeVerification, error) {
+	rows, err := s.q.ListRuntimeSelftestCandidates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RuntimeVerification, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, runtimeVerificationFromRow(row.RuntimeID, row.ImageID, row.ExecutionDigest, row.SelftestStatus, row.SelftestDetail))
+	}
+	return out, nil
+}
+
+func (s *txStore) StartRuntimeSelftest(ctx context.Context, proof RuntimeVerification, detail []byte) (RuntimeVerification, error) {
 	row, err := s.q.StartRuntimeSelftest(ctx, sqlcgen.StartRuntimeSelftestParams{
-		ID:             runtimeID,
-		SelftestDetail: detail,
+		RuntimeID: proof.RuntimeID, ImageID: proof.ImageID, Column3: proof.ExecutionDigest, SelftestDetail: detail,
 	})
 	if err != nil {
-		return Runtime{}, err
+		return RuntimeVerification{}, err
 	}
-	return runtimeFromRow(row)
+	return runtimeVerificationFromRow(row.RuntimeID, row.ImageID, row.ExecutionDigest, row.SelftestStatus, row.SelftestDetail), nil
 }
 
-// FinishRuntimeSelftest 只让同一批次在运行时仍处于接入中时写回最终状态。
-func (s *txStore) FinishRuntimeSelftest(ctx context.Context, runtimeID int64, attemptID string, status, runtimeStatus int16, detail []byte) (Runtime, error) {
+func (s *txStore) FinishRuntimeSelftest(ctx context.Context, proof RuntimeVerification, attemptID string, status int16, detail []byte) (RuntimeVerification, error) {
 	row, err := s.q.FinishRuntimeSelftest(ctx, sqlcgen.FinishRuntimeSelftestParams{
-		ID:             runtimeID,
-		SelftestStatus: status,
-		SelftestDetail: detail,
-		Status:         runtimeStatus,
-		AttemptID:      attemptID,
+		RuntimeID: proof.RuntimeID, ImageID: proof.ImageID, Column3: proof.ExecutionDigest,
+		SelftestStatus: status, SelftestDetail: detail, AttemptID: attemptID,
 	})
 	if err != nil {
-		return Runtime{}, err
+		return RuntimeVerification{}, err
 	}
-	return runtimeFromRow(row)
+	return runtimeVerificationFromRow(row.RuntimeID, row.ImageID, row.ExecutionDigest, row.SelftestStatus, row.SelftestDetail), nil
 }
 
 // GetRuntimeImageByID 查询指定镜像。
@@ -354,29 +393,19 @@ func (s *txStore) GetRuntimeImageByID(ctx context.Context, runtimeID, imageID in
 
 // GetRuntimeImageByIDForUpdate 锁定镜像准入记录，与引用它的组合证明撤销保持一致。
 func (s *txStore) GetRuntimeImageByIDForUpdate(ctx context.Context, runtimeID, imageID int64) (RuntimeImage, error) {
-	row, err := s.q.GetRuntimeImageByIDForUpdate(ctx, sqlcgen.GetRuntimeImageByIDForUpdateParams{ID: imageID, RuntimeID: runtimeID})
-	if err != nil {
+	if _, err := s.q.GetRuntimeImageByIDForUpdate(ctx, sqlcgen.GetRuntimeImageByIDForUpdateParams{ID: imageID, RuntimeID: runtimeID}); err != nil {
 		return RuntimeImage{}, err
 	}
-	return runtimeImageFromRow(row), nil
+	return s.GetRuntimeImageByID(ctx, runtimeID, imageID)
 }
 
-// GetRuntimeImageByVersion 按固定版本查询镜像。
-func (s *txStore) GetRuntimeImageByVersion(ctx context.Context, runtimeID int64, version string) (RuntimeImage, error) {
-	row, err := s.q.GetRuntimeImageByVersion(ctx, sqlcgen.GetRuntimeImageByVersionParams{RuntimeID: runtimeID, Version: version})
-	if err != nil {
-		return RuntimeImage{}, err
-	}
-	return runtimeImageFromRow(row), nil
-}
-
-// GetRuntimeImageByVersionForShare 锁定显式镜像版本,防止创建事务与预拉取失效交叉放行。
+// GetRuntimeImageByVersionForShare 锁定新组合选中的镜像版本，与目录下架串行化。
 func (s *txStore) GetRuntimeImageByVersionForShare(ctx context.Context, runtimeID int64, version string) (RuntimeImage, error) {
-	row, err := s.q.GetRuntimeImageByVersionForShare(ctx, sqlcgen.GetRuntimeImageByVersionForShareParams{RuntimeID: runtimeID, Version: version})
+	imageID, err := s.q.GetRuntimeImageByVersionForShare(ctx, sqlcgen.GetRuntimeImageByVersionForShareParams{RuntimeID: runtimeID, Version: version})
 	if err != nil {
 		return RuntimeImage{}, err
 	}
-	return runtimeImageFromRow(row), nil
+	return s.GetRuntimeImageByID(ctx, runtimeID, imageID)
 }
 
 // ListRuntimeImages 查询运行时镜像列表。
@@ -394,17 +423,15 @@ func (s *txStore) ListRuntimeImages(ctx context.Context, runtimeID int64) ([]Run
 
 // CreateRuntimeImage 新增运行时镜像版本。
 func (s *txStore) CreateRuntimeImage(ctx context.Context, id, runtimeID int64, req RuntimeImageRequest) (RuntimeImage, error) {
-	row, err := s.q.CreateRuntimeImage(ctx, sqlcgen.CreateRuntimeImageParams{
-		ID:           id,
-		RuntimeID:    runtimeID,
-		ImageUrl:     req.ImageURL,
-		Version:      req.Version,
-		GenesisBaked: req.GenesisBaked,
-	})
-	if err != nil {
+	if _, err := s.q.CreateRuntimeImage(ctx, sqlcgen.CreateRuntimeImageParams{
+		ID: id, RuntimeID: runtimeID, ImageUrl: req.ImageURL, Version: req.Version,
+	}); err != nil {
 		return RuntimeImage{}, err
 	}
-	return runtimeImageFromRow(row), nil
+	if err := s.ensureRuntimeVerifications(ctx, runtimeID); err != nil {
+		return RuntimeImage{}, err
+	}
+	return s.GetRuntimeImageByID(ctx, runtimeID, id)
 }
 
 // GetCompositionSnapshot 按摘要读取冻结的组合快照。
@@ -413,12 +440,24 @@ func (s *txStore) GetCompositionSnapshot(ctx context.Context, compositionDigest 
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte(nil), row.Snapshot...), nil
+	return append([]byte(nil), row...), nil
 }
 
-// UpsertCompositionSnapshot 登记编译后的组合快照,供预拉取和启动阶段复用同一事实来源。
-func (s *txStore) UpsertCompositionSnapshot(ctx context.Context, compositionDigest string, snapshot []byte) error {
-	return s.q.UpsertCompositionSnapshot(ctx, sqlcgen.UpsertCompositionSnapshotParams{
+func (s *txStore) ListCompositionSnapshots(ctx context.Context, compositionDigests []string) (map[string][]byte, error) {
+	rows, err := s.q.ListCompositionSnapshots(ctx, compositionDigests)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]byte, len(rows))
+	for _, row := range rows {
+		out[row.CompositionDigest] = row.Snapshot
+	}
+	return out, nil
+}
+
+// RegisterCompositionSnapshot 登记编译后的组合快照,供预拉取和启动阶段复用同一事实来源。
+func (s *txStore) RegisterCompositionSnapshot(ctx context.Context, compositionDigest string, snapshot []byte) error {
+	return s.q.RegisterCompositionSnapshot(ctx, sqlcgen.RegisterCompositionSnapshotParams{
 		CompositionDigest: compositionDigest,
 		Snapshot:          snapshot,
 	})
@@ -426,85 +465,47 @@ func (s *txStore) UpsertCompositionSnapshot(ctx context.Context, compositionDige
 
 // GetCompositionPrepullForUpdate 锁定某个组合摘要的预拉取证明。
 func (s *txStore) GetCompositionPrepullForUpdate(ctx context.Context, targetKey, compositionDigest string) (CompositionPrepull, error) {
-	row, err := s.q.GetCompositionPrepullForUpdate(ctx, sqlcgen.GetCompositionPrepullForUpdateParams{TargetKey: targetKey, CompositionDigest: compositionDigest})
+	row, err := s.q.GetCompositionPrepullForUpdate(ctx, sqlcgen.GetCompositionPrepullForUpdateParams{Column1: targetKey, CompositionDigest: compositionDigest})
 	if err != nil {
 		return CompositionPrepull{}, err
 	}
-	return compositionPrepullFromRow(row), nil
+	return compositionPrepullFromValues(row.TargetKey, row.CompositionDigest, row.Status, row.AttemptID, row.ImageClosure, row.DesiredNodes, row.ReadyNodes, row.Detail, row.StartedAt)
 }
 
 func (s *txStore) CompositionPrepullReady(ctx context.Context, compositionDigest, targetKey string) (bool, error) {
-	return s.q.CompositionPrepullReady(ctx, sqlcgen.CompositionPrepullReadyParams{CompositionDigest: compositionDigest, TargetKey: targetKey})
-}
-
-func (s *txStore) CompositionHasActiveStartupForRuntime(ctx context.Context, runtimeID int64) (bool, error) {
-	return s.q.CompositionHasActiveStartupForRuntime(ctx, runtimeID)
-}
-
-func (s *txStore) CompositionHasActiveStartupForImage(ctx context.Context, imageID int64) (bool, error) {
-	return s.q.CompositionHasActiveStartupForImage(ctx, imageID)
-}
-
-func (s *txStore) CompositionHasActiveStartupForComponent(ctx context.Context, componentCode string) (bool, error) {
-	return s.q.CompositionHasActiveStartupForComponent(ctx, componentCode)
+	return s.q.CompositionPrepullReady(ctx, sqlcgen.CompositionPrepullReadyParams{CompositionDigest: compositionDigest, Column2: targetKey})
 }
 
 // StartCompositionPrepull 把已核对的组合闭包标记为进行中。
-func (s *txStore) StartCompositionPrepull(ctx context.Context, id int64, targetKey, compositionDigest, attemptID string, imageClosure, detail []byte, staleBefore time.Time) (CompositionPrepull, error) {
+func (s *txStore) StartCompositionPrepull(ctx context.Context, targetKey, compositionDigest, attemptID string, detail []byte, staleBefore time.Time) (CompositionPrepull, error) {
 	row, err := s.q.StartCompositionPrepull(ctx, sqlcgen.StartCompositionPrepullParams{
-		ID: id, TargetKey: targetKey, CompositionDigest: compositionDigest,
-		AttemptID: attemptID, ImageClosure: imageClosure, Detail: detail, StaleBefore: timex.RequiredTimestamptz(staleBefore),
+		Column1: targetKey, CompositionDigest: compositionDigest,
+		AttemptID: attemptID, Detail: detail, StaleBefore: timex.RequiredTimestamptz(staleBefore),
 	})
 	if err != nil {
 		return CompositionPrepull{}, err
 	}
-	return compositionPrepullFromRow(row), nil
+	return compositionPrepullFromValues(row.TargetKey, row.CompositionDigest, row.Status, row.AttemptID, row.ImageClosure, row.DesiredNodes, row.ReadyNodes, row.Detail, row.StartedAt)
 }
 
 // UpdateCompositionPrepull 仅允许当前进行中的同次尝试写回进度或终态。
-func (s *txStore) UpdateCompositionPrepull(ctx context.Context, targetKey, compositionDigest, attemptID string, status int16, daemonsetName string, desiredNodes, readyNodes int32, detail []byte) (CompositionPrepull, error) {
+func (s *txStore) UpdateCompositionPrepull(ctx context.Context, targetKey, compositionDigest, attemptID string, status int16, desiredNodes, readyNodes int32, detail []byte) (CompositionPrepull, error) {
 	row, err := s.q.UpdateCompositionPrepull(ctx, sqlcgen.UpdateCompositionPrepullParams{
 		TargetKey: targetKey, CompositionDigest: compositionDigest, AttemptID: attemptID,
-		Status: status, DaemonsetName: daemonsetName, DesiredNodes: desiredNodes, ReadyNodes: readyNodes, Detail: detail,
+		Status: status, DesiredNodes: desiredNodes, ReadyNodes: readyNodes, Detail: detail,
 	})
 	if err != nil {
 		return CompositionPrepull{}, err
 	}
-	return compositionPrepullFromRow(row), nil
+	return compositionPrepullFromValues(row.TargetKey, row.CompositionDigest, row.Status, row.AttemptID, row.ImageClosure, row.DesiredNodes, row.ReadyNodes, row.Detail, row.StartedAt)
 }
 
-// InvalidateCompositionPrepullByRuntime 在运行时工作负载闭包变化后撤销旧组合证明。
-func (s *txStore) InvalidateCompositionPrepullByRuntime(ctx context.Context, runtimeID int64, detail []byte) error {
-	return s.q.InvalidateCompositionPrepullByRuntime(ctx, sqlcgen.InvalidateCompositionPrepullByRuntimeParams{RuntimeID: runtimeID, Detail: detail})
-}
-
-func (s *txStore) InvalidateCompositionPrepullByComponent(ctx context.Context, componentCode string, detail []byte) error {
-	return s.q.InvalidateCompositionPrepullByComponent(ctx, sqlcgen.InvalidateCompositionPrepullByComponentParams{ComponentCode: componentCode, Detail: detail})
-}
-
-// InvalidateCompositionPrepullByRuntimeImage 撤销所有引用该镜像的组合，保留尝试身份供幂等回收。
-func (s *txStore) InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, imageID int64, detail []byte) ([]CompositionPrepull, error) {
-	rows, err := s.q.InvalidateCompositionPrepullByRuntimeImage(ctx, sqlcgen.InvalidateCompositionPrepullByRuntimeImageParams{ImageID: imageID, Detail: detail})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]CompositionPrepull, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, compositionPrepullFromRow(row))
-	}
-	return out, nil
-}
-
-// DisableRuntimeImage 停用镜像版本,避免新沙箱继续调度该镜像。
+// DisableRuntimeImage 下架目录版本，保留冻结组合及其证明。
 func (s *txStore) DisableRuntimeImage(ctx context.Context, runtimeID, imageID int64) (RuntimeImage, error) {
-	row, err := s.q.DisableRuntimeImage(ctx, sqlcgen.DisableRuntimeImageParams{
-		ID:        imageID,
-		RuntimeID: runtimeID,
-	})
-	if err != nil {
+	if err := s.q.DisableRuntimeImage(ctx, sqlcgen.DisableRuntimeImageParams{ID: imageID, RuntimeID: runtimeID}); err != nil {
 		return RuntimeImage{}, err
 	}
-	return runtimeImageFromRow(row), nil
+	return s.GetRuntimeImageByID(ctx, runtimeID, imageID)
 }
 
 // GetToolByCode 查询工具定义。
@@ -513,7 +514,7 @@ func (s *txStore) GetToolByCode(ctx context.Context, code string) (Tool, error) 
 	if err != nil {
 		return Tool{}, err
 	}
-	return toolFromRow(row)
+	return toolFromValues(row.ID, row.Code, row.Name, row.Category, row.Kind, row.EcoTags, row.ResourceSpec, row.Status)
 }
 
 // ListTools 查询工具列表。
@@ -524,7 +525,7 @@ func (s *txStore) ListTools(ctx context.Context) ([]Tool, error) {
 	}
 	out := make([]Tool, 0, len(rows))
 	for _, row := range rows {
-		item, err := toolFromRow(row)
+		item, err := toolFromValues(row.ID, row.Code, row.Name, row.Category, row.Kind, row.EcoTags, row.ResourceSpec, row.Status)
 		if err != nil {
 			return nil, err
 		}
@@ -544,12 +545,12 @@ func (s *txStore) ListCatalogRuntimes(ctx context.Context) ([]CatalogRuntime, er
 	for _, row := range rows {
 		var adapter AdapterSpec
 		if len(row.AdapterSpec) > 0 {
-			if err := jsonx.DecodeStrictKnownFields(row.AdapterSpec, &adapter); err != nil {
+			if err := jsonvalue.DecodeKnownFields(row.AdapterSpec, &adapter); err != nil {
 				return nil, err
 			}
 		}
 		if len(out) == 0 || out[len(out)-1].Code != row.RuntimeCode {
-			out = append(out, CatalogRuntime{Runtime: Runtime{Code: row.RuntimeCode, Name: row.RuntimeName, Eco: row.Eco, AdapterLevel: row.AdapterLevel, CapabilityImpl: row.CapabilityImpl.String, PluginRef: row.PluginRef.String, AdapterSpec: adapter}})
+			out = append(out, CatalogRuntime{Code: row.RuntimeCode, Name: row.RuntimeName, Eco: row.Eco, AdapterLevel: row.AdapterLevel, CapabilityImpl: row.CapabilityImpl.String, PluginRef: row.PluginRef.String, AdapterSpec: adapter})
 		}
 		current := &out[len(out)-1]
 		current.Images = append(current.Images, CatalogRuntimeImage{Version: row.ImageVersion})
@@ -571,7 +572,7 @@ func (s *txStore) ListCatalogTools(ctx context.Context) ([]CatalogTool, error) {
 		}
 		out = append(out, CatalogTool{
 			Category: row.Category, Code: row.Code, Name: row.Name, Kind: row.Kind,
-			EcoTags: splitCSV(row.EcoTags), ResourceSpec: resourceSpec, Capabilities: resourceSpec.Capabilities,
+			EcoTags: row.EcoTags, ResourceSpec: resourceSpec, Capabilities: resourceSpec.Capabilities,
 		})
 	}
 	return out, nil
@@ -584,7 +585,7 @@ func (s *txStore) GetOrCreateToolForUpdate(ctx context.Context, id int64, req To
 		return Tool{}, err
 	}
 	if err := s.q.EnsureTool(ctx, sqlcgen.EnsureToolParams{
-		ID: id, Code: req.Code, Name: req.Name, Kind: req.Kind, EcoTags: stringsJoin(req.EcoTags), ResourceSpec: rawSpec, Status: req.Status,
+		ID: id, Code: req.Code, Name: req.Name, Kind: req.Kind, EcoTags: req.EcoTags, ResourceSpec: rawSpec, Status: req.Status,
 	}); err != nil {
 		return Tool{}, err
 	}
@@ -592,7 +593,7 @@ func (s *txStore) GetOrCreateToolForUpdate(ctx context.Context, id int64, req To
 	if err != nil {
 		return Tool{}, err
 	}
-	return toolFromRow(row)
+	return toolFromValues(row.ID, row.Code, row.Name, row.Category, row.Kind, row.EcoTags, row.ResourceSpec, row.Status)
 }
 
 // UpdateTool 更新已锁定的工具定义。
@@ -605,23 +606,14 @@ func (s *txStore) UpdateTool(ctx context.Context, id int64, req ToolRequest, spe
 		ID:           id,
 		Name:         req.Name,
 		Kind:         req.Kind,
-		EcoTags:      stringsJoin(req.EcoTags),
+		EcoTags:      req.EcoTags,
 		ResourceSpec: rawSpec,
 		Status:       req.Status,
 	})
 	if err != nil {
 		return Tool{}, err
 	}
-	return toolFromRow(row)
-}
-
-// GetTenantQuota 查询租户资源配额。
-func (s *txStore) GetTenantQuota(ctx context.Context, tenantID int64) (TenantQuota, error) {
-	row, err := s.q.GetTenantQuota(ctx, tenantID)
-	if err != nil {
-		return TenantQuota{}, err
-	}
-	return quotaFromRow(row), nil
+	return toolFromValues(row.ID, row.Code, row.Name, row.Category, row.Kind, row.EcoTags, row.ResourceSpec, row.Status)
 }
 
 // EnsureTenantQuota 只在缺失时写入默认配额。
@@ -672,43 +664,58 @@ func (s *txStore) CountActiveSandboxes(ctx context.Context, tenantID int64) (int
 
 // CreateSandbox 创建沙箱实例记录。
 func (s *txStore) CreateSandbox(ctx context.Context, input CreateSandboxInput) (Sandbox, error) {
+	accessProfile, err := sandboxAccessProfileCode(input.AccessProfile)
+	if err != nil {
+		return Sandbox{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
+	}
 	snapshotDomains, err := jsonStringArray(input.SnapshotDomains)
 	if err != nil {
 		return Sandbox{}, fmt.Errorf("编码沙箱快照域失败: %w", err)
 	}
+	codeHash, err := optionalSHA256HexBytea(input.CodeHash)
+	if err != nil {
+		return Sandbox{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
+	}
 	row, err := s.q.CreateSandbox(ctx, sqlcgen.CreateSandboxParams{
-		ID:                  input.ID,
-		TenantID:            input.TenantID,
-		Namespace:           input.Namespace,
-		SourceRef:           input.SourceRef,
-		ScopeRef:            input.ScopeRef,
-		CompositionDigest:   input.CompositionDigest,
-		CompositionSnapshot: input.CompositionSnapshot,
-		AccessProfile:       input.AccessProfile,
-		OwnerAccountID:      input.OwnerAccountID,
-		SharedAccountIds:    input.SharedAccountIDs,
-		Phase:               input.Phase,
-		Status:              input.Status,
-		KeepAlive:           input.KeepAlive,
-		SnapshotEnabled:     input.SnapshotEnabled,
-		CodeStorageKey:      input.CodeStorageKey,
-		CodeHash:            pgtypex.Text(input.CodeHash),
-		InitCodeRef:         pgtypex.Text(input.InitCodeRef),
-		InitScriptRef:       pgtypex.Text(input.InitScriptRef),
-		SnapshotRef:         pgtypex.Text(input.SnapshotRef),
-		SnapshotDomains:     snapshotDomains,
-		SnapshotCreatedAt:   timex.Timestamptz(input.SnapshotCreatedAt),
-		SnapshotExpireAt:    timex.Timestamptz(input.SnapshotExpireAt),
-		KeepAliveUntil:      timex.Timestamptz(input.KeepAliveUntil),
-		ExpireAt:            timex.RequiredTimestamptz(input.ExpireAt),
+		ID:                input.ID,
+		TenantID:          input.TenantID,
+		SourceRef:         input.SourceRef,
+		ScopeRef:          input.ScopeRef,
+		CompositionDigest: input.CompositionDigest,
+		AccessProfile:     accessProfile,
+		OwnerAccountID:    input.OwnerAccountID,
+		Phase:             input.Phase,
+		Status:            input.Status,
+		SnapshotEnabled:   input.SnapshotEnabled,
+		CodeStorageKey:    input.CodeStorageKey,
+		CodeHash:          codeHash,
+		InitCodeRef:       pgtypex.Text(input.InitCodeRef),
+		InitScriptRef:     pgtypex.Text(input.InitScriptRef),
+		SnapshotRef:       pgtypex.Text(input.SnapshotRef),
+		SnapshotDomains:   snapshotDomains,
+		SnapshotCreatedAt: timex.Timestamptz(input.SnapshotCreatedAt),
+		SnapshotExpireAt:  timex.Timestamptz(input.SnapshotExpireAt),
+		KeepAliveUntil:    timex.Timestamptz(input.KeepAliveUntil),
+		ExpireAt:          timex.RequiredTimestamptz(input.ExpireAt),
 	})
 	if db.IsUniqueViolation(err) {
 		return Sandbox{}, apperr.ErrConflict.WithCause(err)
 	}
+	if db.IsForeignKeyViolation(err) {
+		return Sandbox{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
+	}
 	if err != nil {
 		return Sandbox{}, err
 	}
-	return sandboxFromRow(row)
+	if err := s.q.InsertSandboxAccessGrants(ctx, sqlcgen.InsertSandboxAccessGrantsParams{
+		TenantID: input.TenantID, SandboxID: input.ID, AccountIds: input.SharedAccountIDs,
+	}); err != nil {
+		if db.IsForeignKeyViolation(err) {
+			return Sandbox{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
+		}
+		return Sandbox{}, err
+	}
+	return s.loadSandbox(ctx, row)
 }
 
 // GetSandbox 查询单个沙箱。
@@ -717,7 +724,7 @@ func (s *txStore) GetSandbox(ctx context.Context, tenantID, sandboxID int64) (Sa
 	if err != nil {
 		return Sandbox{}, err
 	}
-	out, err := sandboxFromRow(row)
+	out, err := s.loadSandbox(ctx, row)
 	if err != nil {
 		return Sandbox{}, err
 	}
@@ -742,7 +749,7 @@ func (s *txStore) GetSandboxForUpdate(ctx context.Context, tenantID, sandboxID i
 	if err != nil {
 		return Sandbox{}, err
 	}
-	return sandboxFromRow(row)
+	return s.loadSandbox(ctx, row)
 }
 
 // LockSandboxChain 在当前事务内持有单沙箱链操作锁,直到真实能力调用完成后事务提交。
@@ -764,7 +771,7 @@ func (s *txStore) ListSandboxesBySourceRef(ctx context.Context, tenantID int64, 
 	if err != nil {
 		return nil, err
 	}
-	return sandboxRows(rows)
+	return s.loadSandboxes(ctx, rows)
 }
 
 // ListSandboxesByScopeRef 查询生命周期作用域下仍未销毁的沙箱。
@@ -773,27 +780,28 @@ func (s *txStore) ListSandboxesByScopeRef(ctx context.Context, tenantID int64, s
 	if err != nil {
 		return nil, err
 	}
-	items := make([]Sandbox, 0, len(rows))
-	for _, row := range rows {
-		item, err := sandboxFromRow(row)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	return items, nil
+	return s.loadSandboxes(ctx, rows)
 }
 
 // ListRecycleCandidates 查询需要回收的沙箱候选。
-func (s *txStore) ListRecycleCandidates(ctx context.Context, readyDeadline time.Time, limit int32) ([]Sandbox, error) {
-	rows, err := s.q.ListRecycleCandidates(ctx, sqlcgen.ListRecycleCandidatesParams{
-		LastActiveAt: timex.RequiredTimestamptz(readyDeadline),
-		Limit:        limit,
+func (s *txStore) ListImageRevocationCandidates(ctx context.Context, admittedImageURLs []string, afterID int64, limit int32) ([]Sandbox, error) {
+	rows, err := s.q.ListImageRevocationCandidates(ctx, sqlcgen.ListImageRevocationCandidatesParams{
+		AfterID: afterID, AdmittedImageUrls: admittedImageURLs, PageLimit: limit,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return sandboxRows(rows)
+	return s.loadSandboxes(ctx, rows)
+}
+
+func (s *txStore) ListRecycleCandidates(ctx context.Context, readyDeadline time.Time, limit int32) ([]Sandbox, error) {
+	rows, err := s.q.ListRecycleCandidates(ctx, sqlcgen.ListRecycleCandidatesParams{
+		ReadyDeadline: timex.RequiredTimestamptz(readyDeadline), PageLimit: limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.loadSandboxes(ctx, rows)
 }
 
 func (s *txStore) ListPendingSandboxStarts(ctx context.Context, deadline time.Time, limit int32) ([]Sandbox, error) {
@@ -803,11 +811,11 @@ func (s *txStore) ListPendingSandboxStarts(ctx context.Context, deadline time.Ti
 	if err != nil {
 		return nil, err
 	}
-	return sandboxRows(rows)
+	return s.loadSandboxes(ctx, rows)
 }
 
 // ClaimSandboxRecycle 原子领取候选沙箱并生成唯一租约令牌。
-func (s *txStore) ClaimSandboxRecycle(ctx context.Context, tenantID, sandboxID int64, expectedStatus int16, leaseDuration time.Duration) (Sandbox, bool, error) {
+func (s *txStore) ClaimSandboxRecycle(ctx context.Context, tenantID, sandboxID int64, expectedStatus int16, leaseDuration time.Duration, imageRevoked bool) (Sandbox, bool, error) {
 	leaseToken, err := pkgcrypto.RandomToken(48)
 	if err != nil {
 		return Sandbox{}, false, err
@@ -818,6 +826,7 @@ func (s *txStore) ClaimSandboxRecycle(ctx context.Context, tenantID, sandboxID i
 		ExpectedStatus: expectedStatus,
 		LeaseToken:     leaseToken,
 		LeaseSeconds:   int64(leaseDuration.Seconds()),
+		ImageRevoked:   imageRevoked,
 	})
 	if db.IsNoRows(err) {
 		return Sandbox{}, false, nil
@@ -825,7 +834,7 @@ func (s *txStore) ClaimSandboxRecycle(ctx context.Context, tenantID, sandboxID i
 	if err != nil {
 		return Sandbox{}, false, err
 	}
-	item, err := sandboxFromRow(row)
+	item, err := s.loadSandbox(ctx, row)
 	return item, err == nil, err
 }
 
@@ -844,7 +853,7 @@ func (s *txStore) ClaimExpiredSandboxSnapshotCleanup(ctx context.Context, tenant
 	if err != nil {
 		return Sandbox{}, false, err
 	}
-	item, err := sandboxFromRow(row)
+	item, err := s.loadSandbox(ctx, row)
 	return item, err == nil, err
 }
 
@@ -906,7 +915,7 @@ func (s *txStore) ClaimSandboxResources(ctx context.Context, tenantID, sandboxID
 	if err != nil {
 		return Sandbox{}, false, err
 	}
-	item, err := sandboxFromRow(row)
+	item, err := s.loadSandbox(ctx, row)
 	return item, err == nil, err
 }
 
@@ -929,7 +938,7 @@ func (s *txStore) ListSnapshotCleanupCandidates(ctx context.Context, limit int32
 	if err != nil {
 		return nil, err
 	}
-	return sandboxRows(rows)
+	return s.loadSandboxes(ctx, rows)
 }
 
 // UpdateSandboxPhaseStatus 更新沙箱阶段和状态。
@@ -938,7 +947,7 @@ func (s *txStore) UpdateSandboxPhaseStatus(ctx context.Context, tenantID, sandbo
 	if err != nil {
 		return Sandbox{}, err
 	}
-	return sandboxFromRow(row)
+	return s.loadSandbox(ctx, row)
 }
 
 // MarkSandboxActive 更新沙箱最近活跃时间。
@@ -947,25 +956,48 @@ func (s *txStore) MarkSandboxActive(ctx context.Context, tenantID, sandboxID int
 	if err != nil {
 		return Sandbox{}, err
 	}
-	return sandboxFromRow(row)
+	return s.loadSandbox(ctx, row)
 }
 
 // UpdateSandboxCode 更新沙箱代码对象引用和哈希。
 func (s *txStore) UpdateSandboxCode(ctx context.Context, tenantID, sandboxID int64, key, hash string) (Sandbox, error) {
-	row, err := s.q.UpdateSandboxCode(ctx, sqlcgen.UpdateSandboxCodeParams{TenantID: tenantID, ID: sandboxID, CodeStorageKey: key, CodeHash: pgtypex.Text(hash)})
+	digest, err := optionalSHA256HexBytea(hash)
+	if err != nil {
+		return Sandbox{}, apperr.ErrSandboxFilePersistFailed.WithCause(err)
+	}
+	row, err := s.q.UpdateSandboxCode(ctx, sqlcgen.UpdateSandboxCodeParams{TenantID: tenantID, ID: sandboxID, CodeStorageKey: key, CodeHash: digest})
 	if err != nil {
 		return Sandbox{}, err
 	}
-	return sandboxFromRow(row)
+	return s.loadSandbox(ctx, row)
+}
+
+func optionalSHA256HexBytea(value string) ([]byte, error) {
+	if value == "" {
+		return nil, nil
+	}
+	digest, err := pkgcrypto.DecodeSHA256Hex(value)
+	if err != nil {
+		return nil, err
+	}
+	return digest, nil
 }
 
 // UpdateSandboxAuthorizedAccounts 持久化共享账号集合。
 func (s *txStore) UpdateSandboxAuthorizedAccounts(ctx context.Context, tenantID, sandboxID int64, accountIDs []int64) (Sandbox, error) {
-	row, err := s.q.UpdateSandboxAuthorizedAccounts(ctx, sqlcgen.UpdateSandboxAuthorizedAccountsParams{TenantID: tenantID, ID: sandboxID, SharedAccountIds: accountIDs})
+	row, err := s.q.UpdateSandboxAuthorizedAccounts(ctx, sqlcgen.UpdateSandboxAuthorizedAccountsParams{TenantID: tenantID, ID: sandboxID})
 	if err != nil {
 		return Sandbox{}, apperr.ErrSandboxStatePersistFailed.WithCause(err)
 	}
-	return sandboxFromRow(row)
+	if err := s.q.ReplaceSandboxAccessGrants(ctx, sqlcgen.ReplaceSandboxAccessGrantsParams{
+		TenantID: tenantID, SandboxID: sandboxID, AccountIds: accountIDs,
+	}); err != nil {
+		if db.IsForeignKeyViolation(err) {
+			return Sandbox{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
+		}
+		return Sandbox{}, apperr.ErrSandboxStatePersistFailed.WithCause(err)
+	}
+	return s.loadSandbox(ctx, row)
 }
 
 func (s *txStore) RevokeSandboxSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) ([]int64, error) {
@@ -990,57 +1022,84 @@ func (s *txStore) UpdateSandboxSnapshot(ctx context.Context, tenantID, sandboxID
 	if err != nil {
 		return Sandbox{}, err
 	}
-	return sandboxFromRow(row)
+	return s.loadSandbox(ctx, row)
 }
 
-// CreateSandboxEvent 写入沙箱技术事件。
-func (s *txStore) CreateSandboxEvent(ctx context.Context, id, tenantID, sandboxID int64, typ string, detail []byte) error {
-	_, err := s.q.CreateSandboxEvent(ctx, sqlcgen.CreateSandboxEventParams{ID: id, TenantID: tenantID, SandboxID: sandboxID, EventType: typ, Detail: detail})
-	return err
-}
-
-// CreateSandboxRecycleOutbox 在回收终态事务内保存回收事件。
-func (s *txStore) CreateSandboxRecycleOutbox(ctx context.Context, id int64, sb Sandbox, reason, traceID string, recycledAt time.Time) (SandboxRecycleOutbox, error) {
-	row, err := s.q.CreateSandboxRecycleOutbox(ctx, sqlcgen.CreateSandboxRecycleOutboxParams{ID: id, TenantID: sb.TenantID, SandboxID: sb.ID, SourceRef: sb.SourceRef, ScopeRef: sb.ScopeRef, Reason: reason, TraceID: traceID, RecycledAt: timex.RequiredTimestamptz(recycledAt)})
+// CreateSandboxLifecycleOutbox 在状态转换事务内保存生命周期事件。
+func (s *txStore) CreateSandboxLifecycleOutbox(ctx context.Context, id int64, sb Sandbox, eventType, reason, traceID string, occurredAt time.Time) (SandboxLifecycleOutbox, error) {
+	eventTypeCode, err := sandboxLifecycleEventCode(eventType)
 	if err != nil {
-		return SandboxRecycleOutbox{}, err
+		return SandboxLifecycleOutbox{}, err
 	}
-	return sandboxRecycleOutbox(row), nil
+	row, err := s.q.CreateSandboxLifecycleOutbox(ctx, sqlcgen.CreateSandboxLifecycleOutboxParams{ID: id, TenantID: sb.TenantID, SandboxID: sb.ID, Reason: reason, TraceID: traceID, EventType: eventTypeCode, OccurredAt: timex.RequiredTimestamptz(occurredAt)})
+	if err != nil {
+		return SandboxLifecycleOutbox{}, err
+	}
+	return sandboxLifecycleOutbox(sqlcgen.CreateSandboxLifecycleOutboxRow(row))
 }
 
-// ClaimPendingSandboxRecycleOutbox 跨租户领取待发布或失败待重试的回收事件。
-func (s *txStore) ClaimPendingSandboxRecycleOutbox(ctx context.Context, limit, maxAttempts int32, staleBefore, leaseUntil time.Time) ([]SandboxRecycleOutbox, error) {
+func (s *txStore) GetSandboxImageRevocationOutbox(ctx context.Context, tenantID, sandboxID int64) (SandboxLifecycleOutbox, error) {
+	row, err := s.q.GetSandboxImageRevocationOutbox(ctx, sqlcgen.GetSandboxImageRevocationOutboxParams{TenantID: tenantID, SandboxID: sandboxID})
+	if err != nil {
+		return SandboxLifecycleOutbox{}, err
+	}
+	return sandboxLifecycleOutbox(sqlcgen.CreateSandboxLifecycleOutboxRow(row))
+}
+
+// ClaimSandboxLifecycleOutboxByID immediately claims a lifecycle event created by the current transition.
+func (s *txStore) ClaimSandboxLifecycleOutboxByID(ctx context.Context, tenantID, id int64, maxAttempts int32, staleBefore, leaseUntil time.Time) (SandboxLifecycleOutbox, bool, error) {
+	leaseToken, err := pkgcrypto.RandomToken(48)
+	if err != nil {
+		return SandboxLifecycleOutbox{}, false, err
+	}
+	row, err := s.q.ClaimSandboxLifecycleOutboxByID(ctx, sqlcgen.ClaimSandboxLifecycleOutboxByIDParams{TenantID: tenantID, ID: id, MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore), LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil)})
+	if db.IsNoRows(err) {
+		return SandboxLifecycleOutbox{}, false, nil
+	}
+	if err != nil {
+		return SandboxLifecycleOutbox{}, false, err
+	}
+	item, err := sandboxLifecycleOutbox(sqlcgen.CreateSandboxLifecycleOutboxRow(row))
+	return item, err == nil, err
+}
+
+// ClaimPendingSandboxLifecycleOutbox 跨租户领取待发布或失败待重试的回收事件。
+func (s *txStore) ClaimPendingSandboxLifecycleOutbox(ctx context.Context, limit, maxAttempts int32, staleBefore, leaseUntil time.Time) ([]SandboxLifecycleOutbox, error) {
 	leaseToken, err := pkgcrypto.RandomToken(48)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.q.ClaimPendingSandboxRecycleOutbox(ctx, sqlcgen.ClaimPendingSandboxRecycleOutboxParams{LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil), StaleBefore: timex.RequiredTimestamptz(staleBefore), PageLimit: limit, MaxAttempts: maxAttempts})
+	rows, err := s.q.ClaimPendingSandboxLifecycleOutbox(ctx, sqlcgen.ClaimPendingSandboxLifecycleOutboxParams{LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil), StaleBefore: timex.RequiredTimestamptz(staleBefore), PageLimit: limit, MaxAttempts: maxAttempts})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]SandboxRecycleOutbox, 0, len(rows))
+	out := make([]SandboxLifecycleOutbox, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, sandboxRecycleOutbox(row))
+		item, err := sandboxLifecycleOutbox(sqlcgen.CreateSandboxLifecycleOutboxRow(row))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
 	}
 	return out, nil
 }
 
-// MarkSandboxRecycleOutboxPublished 标记回收事件发布成功。
-func (s *txStore) MarkSandboxRecycleOutboxPublished(ctx context.Context, tenantID, id int64, leaseToken string) (SandboxRecycleOutbox, error) {
-	row, err := s.q.MarkSandboxRecycleOutboxPublished(ctx, sqlcgen.MarkSandboxRecycleOutboxPublishedParams{TenantID: tenantID, ID: id, LeaseToken: leaseToken})
+// MarkSandboxLifecycleOutboxPublished 标记回收事件发布成功。
+func (s *txStore) MarkSandboxLifecycleOutboxPublished(ctx context.Context, tenantID, id int64, leaseToken string) (SandboxLifecycleOutbox, error) {
+	row, err := s.q.MarkSandboxLifecycleOutboxPublished(ctx, sqlcgen.MarkSandboxLifecycleOutboxPublishedParams{TenantID: tenantID, ID: id, LeaseToken: leaseToken})
 	if err != nil {
-		return SandboxRecycleOutbox{}, err
+		return SandboxLifecycleOutbox{}, err
 	}
-	return sandboxRecycleOutbox(row), nil
+	return sandboxLifecycleOutbox(sqlcgen.CreateSandboxLifecycleOutboxRow(row))
 }
 
-// MarkSandboxRecycleOutboxFailed 标记回收事件发布失败并保留脱敏原因。
-func (s *txStore) MarkSandboxRecycleOutboxFailed(ctx context.Context, tenantID, id int64, reason, leaseToken string) (SandboxRecycleOutbox, error) {
-	row, err := s.q.MarkSandboxRecycleOutboxFailed(ctx, sqlcgen.MarkSandboxRecycleOutboxFailedParams{TenantID: tenantID, ID: id, LastError: pgtypex.Text(reason), LeaseToken: leaseToken})
+// MarkSandboxLifecycleOutboxFailed 标记回收事件发布失败并保留脱敏原因。
+func (s *txStore) MarkSandboxLifecycleOutboxFailed(ctx context.Context, tenantID, id int64, reason, leaseToken string) (SandboxLifecycleOutbox, error) {
+	row, err := s.q.MarkSandboxLifecycleOutboxFailed(ctx, sqlcgen.MarkSandboxLifecycleOutboxFailedParams{TenantID: tenantID, ID: id, LastError: pgtypex.Text(reason), LeaseToken: leaseToken})
 	if err != nil {
-		return SandboxRecycleOutbox{}, err
+		return SandboxLifecycleOutbox{}, err
 	}
-	return sandboxRecycleOutbox(row), nil
+	return sandboxLifecycleOutbox(sqlcgen.CreateSandboxLifecycleOutboxRow(row))
 }
 
 // StatsByTenant 查询租户配额和活跃数量。
@@ -1061,11 +1120,60 @@ func (s *txStore) StatsByTenant(ctx context.Context, tenantID int64) (TenantQuot
 	}, row.ActiveSandboxCount, nil
 }
 
-// sandboxRows 批量转换 sqlc 沙箱行。
-func sandboxRows(rows []sqlcgen.Sandbox) ([]Sandbox, error) {
+func (s *txStore) loadSandbox(ctx context.Context, row sqlcgen.Sandbox) (Sandbox, error) {
+	snapshot, err := s.GetCompositionSnapshot(ctx, row.CompositionDigest)
+	if err != nil {
+		return Sandbox{}, err
+	}
+	accounts, err := s.q.ListSandboxAccessGrants(ctx, sqlcgen.ListSandboxAccessGrantsParams{
+		TenantID: row.TenantID, SandboxID: row.ID,
+	})
+	if err != nil {
+		return Sandbox{}, err
+	}
+	return sandboxFromRow(row, snapshot, accounts)
+}
+
+func (s *txStore) loadSandboxes(ctx context.Context, rows []sqlcgen.Sandbox) ([]Sandbox, error) {
+	if len(rows) == 0 {
+		return []Sandbox{}, nil
+	}
+	digests := make([]string, 0, len(rows))
+	seenDigests := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		if _, ok := seenDigests[row.CompositionDigest]; !ok {
+			digests = append(digests, row.CompositionDigest)
+			seenDigests[row.CompositionDigest] = struct{}{}
+		}
+	}
+	snapshotRows, err := s.q.ListCompositionSnapshots(ctx, digests)
+	if err != nil {
+		return nil, err
+	}
+	snapshots := make(map[string][]byte, len(snapshotRows))
+	for _, snapshotRow := range snapshotRows {
+		snapshots[snapshotRow.CompositionDigest] = snapshotRow.Snapshot
+	}
+	ids := make([]int64, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	grants, err := s.q.ListSandboxAccessGrantsForSandboxes(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	accountsBySandbox := make(map[[2]int64][]int64, len(rows))
+	for _, grant := range grants {
+		key := [2]int64{grant.TenantID, grant.SandboxID}
+		accountsBySandbox[key] = append(accountsBySandbox[key], grant.AccountID)
+	}
 	out := make([]Sandbox, 0, len(rows))
 	for _, row := range rows {
-		item, err := sandboxFromRow(row)
+		snapshot, ok := snapshots[row.CompositionDigest]
+		if !ok {
+			return nil, fmt.Errorf("沙箱 %d 的冻结组合 %s 不存在", row.ID, row.CompositionDigest)
+		}
+		item, err := sandboxFromRow(row, snapshot, accountsBySandbox[[2]int64{row.TenantID, row.ID}])
 		if err != nil {
 			return nil, err
 		}

@@ -5,11 +5,13 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
+
+	"chaimir/internal/contracts"
 
 	"chaimir/internal/modules/experiment/internal/sqlcgen"
 	"chaimir/internal/platform/db"
+	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
@@ -58,20 +60,18 @@ type TxStore interface {
 	GetInstance(context.Context, int64, int64) (ExperimentInstance, error)
 	GetInstanceForUpdate(context.Context, int64, int64) (ExperimentInstance, error)
 	GetInstanceBySourceRef(context.Context, int64, string) (ExperimentInstance, error)
-	UpdateInstanceResources(context.Context, int64, int64, string, []SandboxRef, []SimSessionRef, int16) (ExperimentInstance, error)
+	UpdateInstanceResources(context.Context, int64, int64, int64, []SandboxRef, []SimSessionRef, int16) (ExperimentInstance, error)
 	SetInstanceStatus(context.Context, int64, int64, int16) (ExperimentInstance, error)
-	FinishInstance(context.Context, int64, int64, float64) (ExperimentInstance, error)
-	UpdateInstanceScoreIfChanged(context.Context, int64, int64, float64) (ExperimentInstance, bool, error)
+	FinishInstance(context.Context, int64, int64) (ExperimentInstance, error)
 	TouchInstance(context.Context, int64, int64) (ExperimentInstance, error)
 	ExpireUnboundInstanceCreations(context.Context, int64, int32) ([]instanceKey, error)
-	ClaimRecyclableInstances(context.Context, int, int, int32) ([]ExperimentInstance, error)
-	ListLiveInstancesByCourse(context.Context, int64, int64) ([]ExperimentInstance, error)
+	ClaimRecyclableInstances(context.Context, int, int, int32) ([]instanceRecycleCandidate, error)
+	ListLiveInstancesByCourse(context.Context, int64, int64) ([]instanceRecycleCandidate, error)
 	ListTeacherInstances(context.Context, int64, int64, int16, int, int) ([]ExperimentInstance, int64, error)
 	UpsertCheckpoint(context.Context, CheckpointResult) (CheckpointResult, error)
 	ListCheckpoints(context.Context, int64, int64) ([]CheckpointResult, error)
 	UpsertReport(context.Context, ExperimentReport) (ExperimentReport, error)
-	GradeReport(context.Context, int64, int64, float64, string) (ExperimentReport, error)
-	GetReport(context.Context, int64, int64) (ExperimentReport, error)
+	GradeReport(context.Context, int64, int64, int64, float64, string) (ExperimentReport, error)
 	GetReportByInstanceStudent(context.Context, int64, int64, int64) (ExperimentReport, error)
 	ListReports(context.Context, int64, int64, int16, int, int) ([]ExperimentReport, int64, error)
 	// CountExperimentsByStatus、CountReportsByStatus、CountTeacherInstancesByStatus 是对应列表的状态分段计数
@@ -87,16 +87,32 @@ type TxStore interface {
 	MarkExperimentEventOutboxFailed(context.Context, int64, int64, string, string) (ExperimentEventOutbox, error)
 }
 
-type store struct{ database *db.DB }
-type txStore struct{ q *sqlcgen.Queries }
+type store struct {
+	database     *db.DB
+	compositions contracts.SandboxCompositionReadService
+	references   contracts.ContentReferenceReadService
+}
+type txStore struct {
+	q            *sqlcgen.Queries
+	compositions contracts.SandboxCompositionReadService
+	references   contracts.ContentReferenceReadService
+}
 type instanceKey struct{ tenantID, instanceID int64 }
 
+type instanceRecycleCandidate struct {
+	ID, TenantID, GenerationID int64
+	Status                     int16
+	LastActiveAt               time.Time
+}
+
 // NewStore 创建 experiment 模块持久化入口,仅装配层应调用。
-func NewStore(database *db.DB) Store { return &store{database: database} }
+func NewStore(database *db.DB, compositions contracts.SandboxCompositionReadService, references contracts.ContentReferenceReadService) Store {
+	return &store{database: database, compositions: compositions, references: references}
+}
 
 func (s *store) JoinTenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
 	joined, err := s.database.WithTenantTxIfPresent(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
-		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
+		return fn(ctx, &txStore{q: sqlcgen.New(tx), compositions: s.compositions, references: s.references})
 	})
 	if err == nil && !joined {
 		return fmt.Errorf("实验写入缺少同租户事务")
@@ -110,7 +126,7 @@ func (s *store) TenantTx(ctx context.Context, tenantID int64, fn func(context.Co
 		return fmt.Errorf("experiment store 未初始化")
 	}
 	return s.database.WithTenantTxID(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
-		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
+		return fn(ctx, &txStore{q: sqlcgen.New(tx), compositions: s.compositions, references: s.references})
 	})
 }
 
@@ -120,7 +136,7 @@ func (s *store) PrivilegedTx(ctx context.Context, fn func(context.Context, TxSto
 		return fmt.Errorf("experiment store 未初始化")
 	}
 	return s.database.WithPrivilegedModuleTx(ctx, "experiment", func(ctx context.Context, tx pgx.Tx) error {
-		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
+		return fn(ctx, &txStore{q: sqlcgen.New(tx), compositions: s.compositions, references: s.references})
 	})
 }
 
@@ -137,20 +153,16 @@ func (tx *txStore) ListCourseExperimentsForClone(ctx context.Context, tenantID, 
 	if err != nil {
 		return nil, err
 	}
-	items := make([]Experiment, 0, len(rows))
-	for _, row := range rows {
-		item, err := experimentFromRow(row)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	return items, nil
+	return tx.loadExperiments(ctx, rows)
 }
 
 // CreateExperiment 创建向导草稿。
 func (tx *txStore) CreateExperiment(ctx context.Context, item Experiment) (Experiment, error) {
-	components, err := jsonx.AnyBytes(item.Components, apperr.ErrExperimentInvalid)
+	templateID, err := tx.resolveTemplate(ctx, item)
+	if err != nil {
+		return Experiment{}, err
+	}
+	components, err := encodeComponentConfig(item.Components)
 	if err != nil {
 		return Experiment{}, err
 	}
@@ -158,11 +170,11 @@ func (tx *txStore) CreateExperiment(ctx context.Context, item Experiment) (Exper
 	if err != nil {
 		return Experiment{}, err
 	}
-	row, err := tx.q.CreateExperiment(ctx, sqlcgen.CreateExperimentParams{ID: item.ID, TenantID: item.TenantID, CourseID: pgtypex.Int8(item.CourseID), AuthorID: item.AuthorID, TemplateRef: pgtypex.Text(item.TemplateRef), TemplateVersion: pgtypex.Text(item.TemplateVersion), Name: item.Name, Description: item.Description, Components: components, CollabMode: item.CollabMode, GroupConfig: groupConfig, RequireReport: item.RequireReport, WizardStep: item.WizardStep})
+	row, err := tx.q.CreateExperiment(ctx, sqlcgen.CreateExperimentParams{ID: item.ID, TenantID: item.TenantID, CourseID: pgtypex.Int8(item.CourseID), AuthorID: item.AuthorID, TemplateItemID: pgtypex.Int8(templateID), Name: item.Name, Description: item.Description, Components: components, CollabMode: item.CollabMode, GroupConfig: groupConfig, RequireReport: item.RequireReport, WizardStep: item.WizardStep})
 	if err != nil {
 		return Experiment{}, apperr.ErrExperimentInvalid.WithCause(err)
 	}
-	return experimentFromRow(row)
+	return tx.loadExperiment(ctx, row)
 }
 
 // GetExperiment 读取实验定义。
@@ -171,7 +183,7 @@ func (tx *txStore) GetExperiment(ctx context.Context, tenantID, id int64) (Exper
 	if err != nil {
 		return Experiment{}, mapLookupError(err, apperr.ErrExperimentNotFound)
 	}
-	return experimentFromRow(row)
+	return tx.loadExperiment(ctx, row)
 }
 
 // ListExperiments 查询实验定义分页。
@@ -185,15 +197,8 @@ func (tx *txStore) ListExperiments(ctx context.Context, tenantID, courseID int64
 	if err != nil {
 		return nil, 0, apperr.ErrExperimentInvalid.WithCause(err)
 	}
-	out := make([]Experiment, 0, len(rows))
-	for _, row := range rows {
-		item, err := experimentFromRow(row)
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, item)
-	}
-	return out, total, nil
+	out, err := tx.loadExperiments(ctx, rows)
+	return out, total, err
 }
 
 // CountPublishedExperimentsByShape 统计学生可见已发布实验的协作与报告形态。
@@ -212,7 +217,11 @@ func (tx *txStore) CountPublishedExperimentsByShape(ctx context.Context, tenantI
 
 // UpdateExperiment 更新草稿实验定义。
 func (tx *txStore) UpdateExperiment(ctx context.Context, item Experiment) (Experiment, error) {
-	components, err := jsonx.AnyBytes(item.Components, apperr.ErrExperimentInvalid)
+	templateID, err := tx.resolveTemplate(ctx, item)
+	if err != nil {
+		return Experiment{}, err
+	}
+	components, err := encodeComponentConfig(item.Components)
 	if err != nil {
 		return Experiment{}, err
 	}
@@ -220,11 +229,11 @@ func (tx *txStore) UpdateExperiment(ctx context.Context, item Experiment) (Exper
 	if err != nil {
 		return Experiment{}, err
 	}
-	row, err := tx.q.UpdateExperiment(ctx, sqlcgen.UpdateExperimentParams{TenantID: item.TenantID, ID: item.ID, CourseID: pgtypex.Int8(item.CourseID), TemplateRef: pgtypex.Text(item.TemplateRef), TemplateVersion: pgtypex.Text(item.TemplateVersion), Name: item.Name, Description: item.Description, Components: components, CollabMode: item.CollabMode, GroupConfig: groupConfig, RequireReport: item.RequireReport, WizardStep: item.WizardStep})
+	row, err := tx.q.UpdateExperiment(ctx, sqlcgen.UpdateExperimentParams{TenantID: item.TenantID, ID: item.ID, CourseID: pgtypex.Int8(item.CourseID), TemplateItemID: pgtypex.Int8(templateID), Name: item.Name, Description: item.Description, Components: components, CollabMode: item.CollabMode, GroupConfig: groupConfig, RequireReport: item.RequireReport, WizardStep: item.WizardStep})
 	if err != nil {
 		return Experiment{}, apperr.ErrExperimentStateInvalid.WithCause(err)
 	}
-	return experimentFromRow(row)
+	return tx.loadExperiment(ctx, row)
 }
 
 // UnpublishExperiment 仅允许将已发布实验下架。
@@ -233,7 +242,7 @@ func (tx *txStore) UnpublishExperiment(ctx context.Context, tenantID, id int64) 
 	if err != nil {
 		return Experiment{}, apperr.ErrExperimentStateInvalid.WithCause(err)
 	}
-	return experimentFromRow(row)
+	return tx.loadExperiment(ctx, row)
 }
 
 // PublishExperimentIfUnchanged 仅发布预拉取期间未被编辑的草稿版本。
@@ -244,7 +253,7 @@ func (tx *txStore) PublishExperimentIfUnchanged(ctx context.Context, tenantID, i
 	if err != nil {
 		return Experiment{}, apperr.ErrExperimentStateInvalid.WithCause(err)
 	}
-	return experimentFromRow(row)
+	return tx.loadExperiment(ctx, row)
 }
 
 // CreateGroup 创建多人协作小组。
@@ -333,8 +342,18 @@ func (tx *txStore) ListStudentLatestInstancesForExperiments(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	instanceIDs := make([]int64, 0, len(rows))
 	for _, row := range rows {
-		out[row.ExperimentID] = StudentExperimentProgressDTO{Status: row.Status, Score: row.Score, PassedCheckpoints: row.PassedCheckpoints}
+		if row.FinishedAt.Valid {
+			instanceIDs = append(instanceIDs, row.InstanceID)
+		}
+	}
+	scores, err := tx.instanceScores(ctx, tenantID, instanceIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		out[row.ExperimentID] = StudentExperimentProgressDTO{Status: row.Status, Score: scores[row.InstanceID], PassedCheckpoints: row.PassedCheckpoints}
 	}
 	return out, nil
 }
@@ -357,7 +376,7 @@ func (tx *txStore) ListStudentGroupsForExperiments(ctx context.Context, tenantID
 
 // UpsertGroupMember 新增或更新小组成员角色。
 func (tx *txStore) UpsertGroupMember(ctx context.Context, item GroupMember) (GroupMember, error) {
-	row, err := tx.q.UpsertGroupMember(ctx, sqlcgen.UpsertGroupMemberParams{ID: item.ID, TenantID: item.TenantID, GroupID: item.GroupID, StudentID: item.StudentID, Role: item.Role})
+	row, err := tx.q.UpsertGroupMember(ctx, sqlcgen.UpsertGroupMemberParams{TenantID: item.TenantID, GroupID: item.GroupID, StudentID: item.StudentID, Role: item.Role})
 	if err != nil {
 		return GroupMember{}, apperr.ErrExperimentGroupInvalid.WithCause(err)
 	}
@@ -379,32 +398,40 @@ func (tx *txStore) LockInstanceCreation(ctx context.Context, lockKey int64) erro
 
 // GetActiveGroupInstance 查询小组当前共享实例。
 func (tx *txStore) GetActiveGroupInstance(ctx context.Context, tenantID, experimentID, groupID int64) (ExperimentInstance, error) {
-	row, err := tx.q.GetActiveGroupInstance(ctx, sqlcgen.GetActiveGroupInstanceParams{TenantID: tenantID, ExperimentID: experimentID, GroupID: pgtypex.Int8(groupID)})
+	lockedID, err := tx.q.GetActiveGroupInstance(ctx, sqlcgen.GetActiveGroupInstanceParams{TenantID: tenantID, ExperimentID: experimentID, GroupID: pgtypex.Int8(groupID)})
 	if err != nil {
 		return ExperimentInstance{}, err
 	}
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
+	return tx.GetInstance(ctx, tenantID, lockedID)
 }
 
 func (tx *txStore) ListGroupInstanceSources(ctx context.Context, tenantID, groupID int64) ([]string, error) {
-	return tx.q.ListGroupInstanceSources(ctx, sqlcgen.ListGroupInstanceSourcesParams{TenantID: tenantID, GroupID: pgtypex.Int8(groupID)})
+	rows, err := tx.q.ListGroupInstanceSources(ctx, sqlcgen.ListGroupInstanceSourcesParams{TenantID: tenantID, GroupID: pgtypex.Int8(groupID)})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, InstanceSourceRef(row.ID, timex.FromTimestamptz(row.StartedAt).UTC().Year()))
+	}
+	return out, nil
 }
 
 func (tx *txStore) GetEntryInstance(ctx context.Context, tenantID, experimentID, ownerID, groupID int64) (ExperimentInstance, error) {
-	row, err := tx.q.GetEntryInstance(ctx, sqlcgen.GetEntryInstanceParams{TenantID: tenantID, ExperimentID: experimentID, OwnerAccountID: ownerID, GroupID: pgtypex.Int8(groupID)})
+	lockedID, err := tx.q.GetEntryInstance(ctx, sqlcgen.GetEntryInstanceParams{TenantID: tenantID, ExperimentID: experimentID, OwnerAccountID: ownerID, GroupID: pgtypex.Int8(groupID)})
 	if err != nil {
 		return ExperimentInstance{}, err
 	}
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
+	return tx.GetInstance(ctx, tenantID, lockedID)
 }
 
 // CreateInstance 创建实验实例控制记录。
 func (tx *txStore) CreateInstance(ctx context.Context, item ExperimentInstance) (ExperimentInstance, error) {
-	row, err := tx.q.CreateExperimentInstance(ctx, sqlcgen.CreateExperimentInstanceParams{ID: item.ID, TenantID: item.TenantID, ExperimentID: item.ExperimentID, OwnerAccountID: item.OwnerAccountID, GroupID: pgtypex.Int8(item.GroupID), SourceRef: item.SourceRef, ScopeRef: item.ScopeRef})
+	row, err := tx.q.CreateExperimentInstance(ctx, sqlcgen.CreateExperimentInstanceParams{ID: item.ID, TenantID: item.TenantID, ExperimentID: item.ExperimentID, OwnerAccountID: item.OwnerAccountID, GroupID: pgtypex.Int8(item.GroupID), GenerationID: item.GenerationID, StartedAt: timex.RequiredTimestamptz(item.StartedAt)})
 	if err != nil {
 		return ExperimentInstance{}, apperr.ErrExperimentInstanceInvalid.WithCause(err)
 	}
-	return instanceFromCreateRow(row)
+	return tx.instanceWithScore(ctx, row)
 }
 
 // GetInstance 读取实验实例。
@@ -413,30 +440,37 @@ func (tx *txStore) GetInstance(ctx context.Context, tenantID, id int64) (Experim
 	if err != nil {
 		return ExperimentInstance{}, mapLookupError(err, apperr.ErrExperimentInstanceNotFound)
 	}
-	return instanceFromGetRow(row)
+	return tx.instanceWithScore(ctx, row)
 }
 
-// GetInstanceForUpdate 锁定实例行,用于显式阶段激活的幂等资源追加。
+// GetInstanceForUpdate 先取得行锁，再用新语句快照读取明细汇总，避免等待期间的旧分数。
 func (tx *txStore) GetInstanceForUpdate(ctx context.Context, tenantID, id int64) (ExperimentInstance, error) {
-	row, err := tx.q.GetExperimentInstanceForUpdate(ctx, sqlcgen.GetExperimentInstanceForUpdateParams{TenantID: tenantID, ID: id})
+	lockedID, err := tx.q.GetExperimentInstanceForUpdate(ctx, sqlcgen.GetExperimentInstanceForUpdateParams{TenantID: tenantID, ID: id})
 	if err != nil {
 		return ExperimentInstance{}, mapLookupError(err, apperr.ErrExperimentInstanceNotFound)
 	}
-	return instanceFromForUpdateRow(row)
+	return tx.GetInstance(ctx, tenantID, lockedID)
 }
 
-// GetInstanceBySourceRef 按 source_ref 读取实验实例。
+// GetInstanceBySourceRef 按实例身份定位并核对完整来源，拒绝伪造年份。
 func (tx *txStore) GetInstanceBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (ExperimentInstance, error) {
-	row, err := tx.q.GetExperimentInstanceBySourceRef(ctx, sqlcgen.GetExperimentInstanceBySourceRefParams{TenantID: tenantID, SourceRef: sourceRef})
-	if err != nil {
-		return ExperimentInstance{}, mapLookupError(err, apperr.ErrExperimentInstanceNotFound)
+	id, valid := instanceIDFromSourceRef(sourceRef)
+	if !valid {
+		return ExperimentInstance{}, apperr.ErrExperimentInstanceNotFound
 	}
-	return instanceFromSourceRefRow(row)
+	inst, err := tx.GetInstance(ctx, tenantID, id)
+	if err != nil {
+		return ExperimentInstance{}, err
+	}
+	if inst.SourceRef != sourceRef {
+		return ExperimentInstance{}, apperr.ErrExperimentInstanceNotFound
+	}
+	return inst, nil
 }
 
 // UpdateInstanceResources 保存实例已创建的 M2/M4 引用。
-func (tx *txStore) UpdateInstanceResources(ctx context.Context, tenantID, id int64, scopeRef string, sandboxes []SandboxRef, sims []SimSessionRef, status int16) (ExperimentInstance, error) {
-	if strings.TrimSpace(scopeRef) == "" {
+func (tx *txStore) UpdateInstanceResources(ctx context.Context, tenantID, id, generationID int64, sandboxes []SandboxRef, sims []SimSessionRef, status int16) (ExperimentInstance, error) {
+	if generationID <= 0 {
 		return ExperimentInstance{}, apperr.ErrExperimentInstanceInvalid
 	}
 	sandboxRaw, err := jsonx.AnyBytes(sandboxes, apperr.ErrExperimentInstanceInvalid)
@@ -447,11 +481,11 @@ func (tx *txStore) UpdateInstanceResources(ctx context.Context, tenantID, id int
 	if err != nil {
 		return ExperimentInstance{}, err
 	}
-	row, err := tx.q.UpdateInstanceResources(ctx, sqlcgen.UpdateInstanceResourcesParams{TenantID: tenantID, ID: id, ScopeRef: scopeRef, SandboxRefs: sandboxRaw, SimSessionRefs: simRaw, Status: status})
+	row, err := tx.q.UpdateInstanceResources(ctx, sqlcgen.UpdateInstanceResourcesParams{TenantID: tenantID, ID: id, GenerationID: generationID, SandboxRefs: sandboxRaw, SimSessionRefs: simRaw, Status: status})
 	if err != nil {
 		return ExperimentInstance{}, apperr.ErrExperimentInstanceStateInvalid.WithCause(err)
 	}
-	return instanceFromUpdateResourcesRow(row)
+	return tx.instanceWithScore(ctx, row)
 }
 
 // SetInstanceStatus 保存实例状态。
@@ -460,32 +494,16 @@ func (tx *txStore) SetInstanceStatus(ctx context.Context, tenantID, id int64, st
 	if err != nil {
 		return ExperimentInstance{}, apperr.ErrExperimentInstanceStateInvalid.WithCause(err)
 	}
-	return instanceFromStatusRow(row)
+	return tx.instanceWithScore(ctx, row)
 }
 
-// FinishInstance 保存实例最终得分和完成态。
-func (tx *txStore) FinishInstance(ctx context.Context, tenantID, id int64, score float64) (ExperimentInstance, error) {
-	row, err := tx.q.FinishExperimentInstance(ctx, sqlcgen.FinishExperimentInstanceParams{TenantID: tenantID, ID: id, Column3: fmt.Sprintf("%.2f", score)})
+// FinishInstance 写入完成事实，并返回当前明细的精确汇总。
+func (tx *txStore) FinishInstance(ctx context.Context, tenantID, id int64) (ExperimentInstance, error) {
+	row, err := tx.q.FinishExperimentInstance(ctx, sqlcgen.FinishExperimentInstanceParams{TenantID: tenantID, ID: id})
 	if err != nil {
 		return ExperimentInstance{}, apperr.ErrExperimentScoreInvalid.WithCause(err)
 	}
-	return instanceFromFinishRow(row)
-}
-
-// UpdateInstanceScoreIfChanged 仅在总分变化时保存,避免至少一次事件重投产生重复得分事件。
-func (tx *txStore) UpdateInstanceScoreIfChanged(ctx context.Context, tenantID, id int64, score float64) (ExperimentInstance, bool, error) {
-	row, err := tx.q.UpdateExperimentInstanceScoreIfChanged(ctx, sqlcgen.UpdateExperimentInstanceScoreIfChangedParams{TenantID: tenantID, ID: id, Column3: fmt.Sprintf("%.2f", score)})
-	if db.IsNoRows(err) {
-		return ExperimentInstance{}, false, nil
-	}
-	if err != nil {
-		return ExperimentInstance{}, false, apperr.ErrExperimentScoreInvalid.WithCause(err)
-	}
-	item, err := instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
-	if err != nil {
-		return ExperimentInstance{}, false, err
-	}
-	return item, true, nil
+	return tx.instanceWithScore(ctx, row)
 }
 
 // TouchInstance 刷新实例活跃时间。
@@ -494,7 +512,7 @@ func (tx *txStore) TouchInstance(ctx context.Context, tenantID, id int64) (Exper
 	if err != nil {
 		return ExperimentInstance{}, mapLookupError(err, apperr.ErrExperimentInstanceNotFound)
 	}
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
+	return tx.instanceWithScore(ctx, row)
 }
 
 func (tx *txStore) ExpireUnboundInstanceCreations(ctx context.Context, timeoutSeconds int64, limit int32) ([]instanceKey, error) {
@@ -510,35 +528,27 @@ func (tx *txStore) ExpireUnboundInstanceCreations(ctx context.Context, timeoutSe
 }
 
 // ClaimRecyclableInstances 跨租户认领需要回收的 M7 自有实例。
-func (tx *txStore) ClaimRecyclableInstances(ctx context.Context, pausedTimeoutSeconds, idleTimeoutSeconds int, limit int32) ([]ExperimentInstance, error) {
+func (tx *txStore) ClaimRecyclableInstances(ctx context.Context, pausedTimeoutSeconds, idleTimeoutSeconds int, limit int32) ([]instanceRecycleCandidate, error) {
 	rows, err := tx.q.ClaimRecyclableInstancesAcrossTenants(ctx, sqlcgen.ClaimRecyclableInstancesAcrossTenantsParams{Column1: fmt.Sprintf("%d", pausedTimeoutSeconds), Column2: fmt.Sprintf("%d", idleTimeoutSeconds), Limit: limit})
 	if err != nil {
 		return nil, apperr.ErrExperimentRecycleFailed.WithCause(err)
 	}
-	out := make([]ExperimentInstance, 0, len(rows))
+	out := make([]instanceRecycleCandidate, 0, len(rows))
 	for _, row := range rows {
-		item, err := instanceFromRecycleRow(row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
+		out = append(out, instanceRecycleCandidate{ID: row.ID, TenantID: row.TenantID, GenerationID: row.GenerationID, Status: row.Status, LastActiveAt: timex.FromTimestamptz(row.LastActiveAt)})
 	}
 	return out, nil
 }
 
 // ListLiveInstancesByCourse 列出课程下仍占用引擎资源的实例,供课程结束级联回收。
-func (tx *txStore) ListLiveInstancesByCourse(ctx context.Context, tenantID, courseID int64) ([]ExperimentInstance, error) {
+func (tx *txStore) ListLiveInstancesByCourse(ctx context.Context, tenantID, courseID int64) ([]instanceRecycleCandidate, error) {
 	rows, err := tx.q.ListLiveInstancesByCourse(ctx, sqlcgen.ListLiveInstancesByCourseParams{TenantID: tenantID, CourseID: pgtypex.Int8(courseID)})
 	if err != nil {
 		return nil, apperr.ErrExperimentRecycleFailed.WithCause(err)
 	}
-	out := make([]ExperimentInstance, 0, len(rows))
+	out := make([]instanceRecycleCandidate, 0, len(rows))
 	for _, row := range rows {
-		item, err := instanceFromCourseRow(row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
+		out = append(out, instanceRecycleCandidate{ID: row.ID, TenantID: row.TenantID, GenerationID: row.GenerationID, Status: row.Status, LastActiveAt: timex.FromTimestamptz(row.LastActiveAt)})
 	}
 	return out, nil
 }
@@ -552,11 +562,24 @@ func (tx *txStore) ListTeacherInstances(ctx context.Context, tenantID, teacherID
 	}
 	out := make([]ExperimentInstance, 0, len(rows))
 	for _, row := range rows {
-		item, err := instanceFromTeacherRow(row)
+		item, err := instanceFromRow(row)
 		if err != nil {
 			return nil, 0, err
 		}
 		out = append(out, item)
+	}
+	instanceIDs := make([]int64, 0, len(out))
+	for _, item := range out {
+		if item.isSettled() {
+			instanceIDs = append(instanceIDs, item.ID)
+		}
+	}
+	scores, err := tx.instanceScores(ctx, tenantID, instanceIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+	for i := range out {
+		out[i].Score = scores[out[i].ID]
 	}
 	total, err := tx.q.CountTeacherInstances(ctx, sqlcgen.CountTeacherInstancesParams{TenantID: tenantID, TeacherID: teacherID, Status: status})
 	if err != nil {
@@ -574,7 +597,15 @@ func (tx *txStore) UpsertCheckpoint(ctx context.Context, item CheckpointResult) 
 	if err != nil {
 		return CheckpointResult{}, err
 	}
-	row, err := tx.q.UpsertCheckpointResult(ctx, sqlcgen.UpsertCheckpointResultParams{ID: item.ID, TenantID: item.TenantID, InstanceID: item.InstanceID, CheckpointID: item.CheckpointID, JudgeTaskRef: pgtypex.Text(item.JudgeTaskRef), Passed: item.Passed, Column7: fmt.Sprintf("%.2f", item.Score), DetailRef: pgtypex.Text(item.DetailRef), BindingOutput: bindingOutput})
+	judgeTaskID := pgtypex.Int8When(0, false)
+	if item.JudgeTaskRef != "" {
+		id, ok := ids.Parse(item.JudgeTaskRef)
+		if !ok {
+			return CheckpointResult{}, apperr.ErrExperimentCheckpointInvalid
+		}
+		judgeTaskID = pgtypex.Int8(id)
+	}
+	row, err := tx.q.UpsertCheckpointResult(ctx, sqlcgen.UpsertCheckpointResultParams{SubmissionID: item.SubmissionID, TenantID: item.TenantID, InstanceID: item.InstanceID, CheckpointID: item.CheckpointID, JudgeTaskID: judgeTaskID, Passed: item.Passed, Column7: fmt.Sprintf("%.2f", item.Score), DetailRef: pgtypex.Text(item.DetailRef), BindingOutput: bindingOutput})
 	if db.IsNoRows(err) {
 		return CheckpointResult{}, apperr.ErrExperimentInstanceStateInvalid.WithCause(err)
 	}
@@ -603,7 +634,7 @@ func (tx *txStore) ListCheckpoints(ctx context.Context, tenantID, instanceID int
 
 // UpsertReport 保存学生实验报告引用。
 func (tx *txStore) UpsertReport(ctx context.Context, item ExperimentReport) (ExperimentReport, error) {
-	row, err := tx.q.UpsertExperimentReport(ctx, sqlcgen.UpsertExperimentReportParams{ID: item.ID, TenantID: item.TenantID, InstanceID: item.InstanceID, StudentID: item.StudentID, ContentRef: item.ContentRef})
+	row, err := tx.q.UpsertExperimentReport(ctx, sqlcgen.UpsertExperimentReportParams{TenantID: item.TenantID, InstanceID: item.InstanceID, StudentID: item.StudentID, ContentRef: item.ContentRef})
 	if err != nil {
 		return ExperimentReport{}, apperr.ErrExperimentReportInvalid.WithCause(err)
 	}
@@ -611,21 +642,12 @@ func (tx *txStore) UpsertReport(ctx context.Context, item ExperimentReport) (Exp
 }
 
 // GradeReport 保存教师报告批改分和评语。
-func (tx *txStore) GradeReport(ctx context.Context, tenantID, id int64, score float64, comment string) (ExperimentReport, error) {
-	row, err := tx.q.GradeExperimentReport(ctx, sqlcgen.GradeExperimentReportParams{TenantID: tenantID, ID: id, Column3: fmt.Sprintf("%.2f", score), Comment: pgtypex.Text(comment)})
+func (tx *txStore) GradeReport(ctx context.Context, tenantID, instanceID, studentID int64, score float64, comment string) (ExperimentReport, error) {
+	row, err := tx.q.GradeExperimentReport(ctx, sqlcgen.GradeExperimentReportParams{TenantID: tenantID, InstanceID: instanceID, StudentID: studentID, Column4: fmt.Sprintf("%.2f", score), Comment: pgtypex.Text(comment)})
 	if err != nil {
 		return ExperimentReport{}, mapLookupError(err, apperr.ErrExperimentReportNotFound)
 	}
 	return reportFromGradeRow(row), nil
-}
-
-// GetReport 读取报告。
-func (tx *txStore) GetReport(ctx context.Context, tenantID, id int64) (ExperimentReport, error) {
-	row, err := tx.q.GetExperimentReport(ctx, sqlcgen.GetExperimentReportParams{TenantID: tenantID, ID: id})
-	if err != nil {
-		return ExperimentReport{}, mapLookupError(err, apperr.ErrExperimentReportNotFound)
-	}
-	return ExperimentReport{ID: row.ID, TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}, nil
 }
 
 // GetReportByInstanceStudent 读取当前学生在指定实例下提交的报告。
@@ -634,7 +656,7 @@ func (tx *txStore) GetReportByInstanceStudent(ctx context.Context, tenantID, ins
 	if err != nil {
 		return ExperimentReport{}, mapLookupError(err, apperr.ErrExperimentReportNotFound)
 	}
-	return ExperimentReport{ID: row.ID, TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}, nil
+	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}, nil
 }
 
 // CountExperimentsByStatus 按状态聚合教师实验列表(套用课程与关键词,不套用状态)。
@@ -695,17 +717,42 @@ func (tx *txStore) ListReports(ctx context.Context, tenantID, experimentID int64
 	return out, total, nil
 }
 
+func (tx *txStore) instanceWithScore(ctx context.Context, row sqlcgen.ExperimentInstance) (ExperimentInstance, error) {
+	item, err := instanceFromRow(row)
+	if err != nil {
+		return ExperimentInstance{}, err
+	}
+	if item.isSettled() {
+		item.Score, err = tx.SumScores(ctx, item.TenantID, item.ID)
+		if err != nil {
+			return ExperimentInstance{}, err
+		}
+	}
+	return item, nil
+}
+
+func (tx *txStore) instanceScores(ctx context.Context, tenantID int64, instanceIDs []int64) (map[int64]float64, error) {
+	out := make(map[int64]float64, len(instanceIDs))
+	if len(instanceIDs) == 0 {
+		return out, nil
+	}
+	rows, err := tx.q.ListInstanceScores(ctx, sqlcgen.ListInstanceScoresParams{TenantID: tenantID, InstanceIds: instanceIDs})
+	if err != nil {
+		return nil, apperr.ErrExperimentScoreInvalid.WithCause(err)
+	}
+	for _, row := range rows {
+		out[row.InstanceID] = row.Score
+	}
+	return out, nil
+}
+
 // SumScores 汇总检查点和已批改报告得分。
 func (tx *txStore) SumScores(ctx context.Context, tenantID, instanceID int64) (float64, error) {
-	checkpoint, err := tx.q.SumCheckpointScores(ctx, sqlcgen.SumCheckpointScoresParams{TenantID: tenantID, InstanceID: instanceID})
+	score, err := tx.q.SumInstanceScores(ctx, sqlcgen.SumInstanceScoresParams{TenantID: tenantID, InstanceID: instanceID})
 	if err != nil {
 		return 0, apperr.ErrExperimentScoreInvalid.WithCause(err)
 	}
-	report, err := tx.q.SumReportScores(ctx, sqlcgen.SumReportScoresParams{TenantID: tenantID, InstanceID: instanceID})
-	if err != nil {
-		return 0, apperr.ErrExperimentScoreInvalid.WithCause(err)
-	}
-	return checkpoint + report, nil
+	return score, nil
 }
 
 // Stats 返回租户或课程维度实验统计。
@@ -719,7 +766,11 @@ func (tx *txStore) Stats(ctx context.Context, tenantID, courseID int64) (Experim
 
 // CreateExperimentEventOutbox 与业务变更同事务保存事件，得分修订由唯一SQL生成。
 func (tx *txStore) CreateExperimentEventOutbox(ctx context.Context, item ExperimentEventOutbox) (ExperimentEventOutbox, error) {
-	row, err := tx.q.CreateExperimentEventOutbox(ctx, sqlcgen.CreateExperimentEventOutboxParams{ID: item.ID, TenantID: item.TenantID, ExperimentID: item.ExperimentID, AggregateID: item.AggregateID, EventRevision: item.EventRevision, Subject: item.Subject, Payload: item.Payload, TraceID: item.TraceID, OccurredAt: timex.RequiredTimestamptz(item.OccurredAt)})
+	subject, err := experimentEventSubjectCode(item.Subject)
+	if err != nil {
+		return ExperimentEventOutbox{}, apperr.ErrExperimentEventFailed.WithCause(err)
+	}
+	row, err := tx.q.CreateExperimentEventOutbox(ctx, sqlcgen.CreateExperimentEventOutboxParams{ID: item.ID, TenantID: item.TenantID, ExperimentID: item.ExperimentID, AggregateID: item.AggregateID, EventRevision: item.EventRevision, Subject: subject, Payload: item.Payload})
 	if err != nil {
 		return ExperimentEventOutbox{}, apperr.ErrExperimentEventFailed.WithCause(err)
 	}

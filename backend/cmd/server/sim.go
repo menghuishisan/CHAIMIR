@@ -2,7 +2,6 @@
 package main
 
 import (
-	"fmt"
 	"time"
 
 	"chaimir/internal/contracts"
@@ -40,10 +39,6 @@ type SimModuleDeps struct {
 // RegisterSimModule 装配仿真服务、路由、订阅与隔离预览任务声明。
 func RegisterSimModule(addTasks func(...background.Task), deps SimModuleDeps) (*sim.Service, error) {
 	store := sim.NewStore(deps.Database)
-	fanout, ok := deps.EventBus.(eventbus.FanoutBus)
-	if !ok {
-		return nil, fmt.Errorf("sim module 缺少事件广播能力")
-	}
 	svc, err := sim.NewService(sim.ServiceDeps{
 		Store:           store,
 		IDs:             deps.IDs,
@@ -53,7 +48,7 @@ func RegisterSimModule(addTasks func(...background.Task), deps SimModuleDeps) (*
 		Audit:           deps.Audit,
 		Identity:        deps.Roles,
 		WSHub:           deps.WSHub,
-		EventBus:        fanout,
+		EventBus:        deps.EventBus,
 		BackendAdapters: deps.BackendAdapters,
 		SimBackend:      deps.SimBackend,
 	})

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"strings"
 	"time"
 
@@ -23,6 +22,7 @@ import (
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 )
 
@@ -32,7 +32,7 @@ type JudgeExecutionResult struct {
 	Score           int32                      `json:"score"`
 	MaxScore        int32                      `json:"max_score"`
 	Details         []JudgeResultDetail        `json:"details"`
-	Replay          contracts.JudgeReplayTrace `json:"replay,omitempty"`
+	Replay          contracts.JudgeReplayTrace `json:"replay"`
 	JudgeSandboxRef string                     `json:"judge_sandbox_ref,omitempty"`
 }
 
@@ -280,26 +280,41 @@ func (s *Service) resolveReuseSandbox(ctx context.Context, task *JudgeTask) (int
 		return 0, apperr.ErrJudgeWorkerFailed.WithCause(err)
 	}
 	if info.SandboxID != id || info.TenantID != task.TenantID || info.SourceRef != strings.TrimSpace(task.InputSnapshot.SandboxSourceRef) ||
-		(info.Status != contracts.SandboxStatusReady && info.Status != contracts.SandboxStatusRunning) || info.Phase != contracts.SandboxPhaseFullyReady {
-		return 0, apperr.ErrJudgeTaskStateInvalid
+		!contracts.SandboxExecutionReady(info.Phase, info.Status) {
+		return 0, rejectReuseSandbox(ctx, task, info, "identity_or_readiness")
 	}
 	switch info.AccessProfile {
 	case contracts.SandboxAccessExperiment, contracts.SandboxAccessContestSolve:
 		if isBattleTask(*task) {
-			return 0, apperr.ErrJudgeTaskStateInvalid
+			return 0, rejectReuseSandbox(ctx, task, info, "battle_task_requires_battle_access_profile")
 		}
 	case contracts.SandboxAccessContestBattle:
 		if !isBattleTask(*task) || task.SourceRef != info.SourceRef || task.SubmitterTenantID != info.TenantID ||
 			task.SubmitterID <= 0 || task.SubmitterID != info.OwnerAccountID || task.SourceOwnerID != info.OwnerAccountID ||
 			task.InputSnapshot.SandboxCompositionDigest == "" || task.InputSnapshot.SandboxCompositionDigest != info.CompositionDigest {
-			return 0, apperr.ErrJudgeTaskStateInvalid
+			return 0, rejectReuseSandbox(ctx, task, info, "battle_binding")
 		}
 	default:
-		return 0, apperr.ErrJudgeTaskStateInvalid
+		return 0, rejectReuseSandbox(ctx, task, info, "unsupported_access_profile")
 	}
 	task.runtimeInstances = append([]string(nil), info.RuntimeInstances...)
 	task.accessProfile = info.AccessProfile
 	return id, nil
+}
+
+func rejectReuseSandbox(ctx context.Context, task *JudgeTask, info contracts.SandboxInfo, reason string) error {
+	logging.ErrorContext(ctx, "judge rejected reused sandbox identity", apperr.ErrJudgeTaskStateInvalid,
+		slog.String("reason", reason),
+		slog.Int64("task_tenant_id", task.TenantID), slog.Int64("sandbox_tenant_id", info.TenantID),
+		slog.String("target_sandbox_ref", task.TargetSandboxRef), slog.Int64("sandbox_id", info.SandboxID),
+		slog.String("task_source_ref", task.SourceRef), slog.String("sandbox_source_ref", info.SourceRef),
+		slog.Int("sandbox_status", int(info.Status)), slog.Int("sandbox_phase", int(info.Phase)),
+		slog.String("access_profile", string(info.AccessProfile)), slog.Bool("battle_task", isBattleTask(*task)),
+		slog.Int64("submitter_tenant_id", task.SubmitterTenantID), slog.Int64("submitter_id", task.SubmitterID),
+		slog.Int64("source_owner_id", task.SourceOwnerID), slog.Int64("sandbox_owner_id", info.OwnerAccountID),
+		slog.Bool("composition_digest_matches", task.InputSnapshot.SandboxCompositionDigest != "" &&
+			task.InputSnapshot.SandboxCompositionDigest == info.CompositionDigest))
+	return apperr.ErrJudgeTaskStateInvalid
 }
 
 // isBattleTask 识别由 M8 独立调度、不能在原环境重跑的私有对局任务。
@@ -310,6 +325,21 @@ func isBattleTask(task JudgeTask) bool {
 func isBattleSourceRef(ref string) bool {
 	parts := strings.Split(ref, ":")
 	return len(parts) == 4 && parts[0] == "contest" && parts[2] == "battle"
+}
+
+// isContestSolveSubmissionSourceRef 识别必须与 M8 提交记录原子绑定的解题提交。
+func isContestSolveSubmissionSourceRef(ref string) bool {
+	parts := strings.Split(ref, ":")
+	if len(parts) != 4 || parts[0] != "contest" || len(parts[1]) != 4 || parts[2] != "submission" {
+		return false
+	}
+	for _, digit := range parts[1] {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	_, ok := ids.Parse(parts[3])
+	return ok
 }
 
 // judgeSandboxAttemptSourceRef 隔离每次租约执行的沙箱来源,避免旧 worker 清理重试 worker 的环境。
@@ -324,38 +354,6 @@ func sandboxSourceRef(task JudgeTask) string {
 		return strings.TrimSpace(task.InputSnapshot.SandboxSourceRef)
 	}
 	return strings.TrimSpace(task.SourceRef)
-}
-
-// privateSidecarsForSandbox 把 M3 判题器内部 WorkloadSpec 转为 M2 跨模块 DTO。
-func privateSidecarsForSandbox(items []workload.ComponentSpec) []contracts.SandboxPrivateSidecarSpec {
-	out := make([]contracts.SandboxPrivateSidecarSpec, 0, len(items))
-	for _, item := range items {
-		env := make([]contracts.SandboxEnvVarSpec, 0, len(item.Env))
-		for _, v := range item.Env {
-			env = append(env, contracts.SandboxEnvVarSpec{Name: v.Name, Value: v.Value})
-		}
-		mounts := make([]contracts.SandboxEphemeralMountSpec, 0, len(item.EphemeralMounts))
-		for _, mount := range item.EphemeralMounts {
-			mounts = append(mounts, contracts.SandboxEphemeralMountSpec{Name: mount.Name, MountPath: mount.MountPath})
-		}
-		out = append(out, contracts.SandboxPrivateSidecarSpec{
-			Name:                   item.Name,
-			ImageURL:               item.ImageURL,
-			Command:                append([]string(nil), item.Command...),
-			Args:                   append([]string(nil), item.Args...),
-			PrepullCommand:         append([]string(nil), item.PrepullCommand...),
-			PrepullHold:            item.PrepullHold,
-			Env:                    env,
-			Resources:              contracts.SandboxResourceSpec{Requests: maps.Clone(item.Resources.Requests), Limits: maps.Clone(item.Resources.Limits)},
-			Workdir:                item.Workdir,
-			ReadOnlyRootFilesystem: item.ReadOnlyRootFilesystem,
-			Labels:                 maps.Clone(item.Labels),
-			MountWorkspace:         item.MountWorkspace,
-			MountDomains:           append([]string(nil), item.MountDomains...),
-			EphemeralMounts:        mounts,
-		})
-	}
-	return out
 }
 
 // waitSandboxReady 轮询 M2 沙箱状态直到运行时可执行或超时。
@@ -394,8 +392,7 @@ func (s *Service) waitSandboxReady(ctx context.Context, task JudgeTask, sandboxI
 		if info.Status == contracts.SandboxStatusFailed || info.Status == contracts.SandboxStatusDestroyed {
 			return apperr.ErrJudgeWorkerFailed
 		}
-		phaseReady := info.Phase == contracts.SandboxPhaseReady || info.Phase == contracts.SandboxPhaseFullyReady
-		if (info.Status == contracts.SandboxStatusReady || info.Status == contracts.SandboxStatusRunning || info.Status == contracts.SandboxStatusIdle) && phaseReady {
+		if contracts.SandboxExecutionReady(info.Phase, info.Status) {
 			return nil
 		}
 		select {
@@ -516,8 +513,7 @@ func (s *Service) runJudgeCommand(ctx context.Context, task JudgeTask, sandboxID
 func (s *Service) completeTask(ctx context.Context, task JudgeTask, result JudgeExecutionResult) error {
 	var completed JudgeTask
 	if err := s.store.TenantTx(ctx, task.TenantID, func(ctx context.Context, tx TxStore) error {
-		saved, err := tx.UpsertJudgeResult(ctx, JudgeResult{
-			ID:              s.ids.Generate(),
+		saved, err := tx.AppendJudgeResult(ctx, JudgeResult{
 			TaskID:          task.ID,
 			TenantID:        task.TenantID,
 			Passed:          result.Passed,
@@ -683,7 +679,7 @@ func (s *Service) executeJudgerSelftest(ctx context.Context, j Judger) error {
 	}
 	if len(commands) == 0 {
 		// 后端策略判题器没有独立容器自检命令,其依赖的运行时已由 M2 单独完成接入即测。
-		if len(j.ResourceSpec.ExecutionSidecars) > 0 {
+		if len(j.ResourceSpec.CompositionSnapshot.PrivateSidecars) > 0 {
 			return apperr.ErrJudgerConfigInvalid
 		}
 		return nil
@@ -692,7 +688,7 @@ func (s *Service) executeJudgerSelftest(ctx context.Context, j Judger) error {
 		CompositionSnapshot: j.ResourceSpec.CompositionSnapshot,
 		ExecTarget:          strings.TrimSpace(j.ResourceSpec.ExecTarget),
 		Commands:            commands,
-		TimeoutSec:          timeoutForSnapshot(j),
+		TimeoutSec:          j.TimeoutSec,
 	}); err != nil {
 		logging.ErrorContext(ctx, "judge platform selftest failed", apperr.AsAppError(err), slog.String("judger_code", j.Code))
 		return apperr.ErrJudgerSelftestFailed.WithCause(err)
@@ -719,7 +715,7 @@ func parseJudgerSelftestCommands(raw map[string]any) ([][]string, error) {
 		return nil, err
 	}
 	var definition judgerSelftestDefinition
-	if err := jsonx.DecodeStrictKnownFields(encoded, &definition); err != nil {
+	if err := jsonvalue.DecodeKnownFields(encoded, &definition); err != nil {
 		return nil, err
 	}
 	commands := make([][]string, 0, len(definition.Commands))
@@ -741,7 +737,7 @@ func decodeCommandResult(stdout []byte, maxBytes int) (JudgeExecutionResult, err
 		return JudgeExecutionResult{}, apperr.ErrJudgeWorkerFailed
 	}
 	var out JudgeExecutionResult
-	if err := jsonx.DecodeStrictKnownFields(stdout, &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields(stdout, &out); err != nil {
 		return JudgeExecutionResult{}, apperr.ErrJudgeWorkerFailed.WithCause(err)
 	}
 	return out, nil

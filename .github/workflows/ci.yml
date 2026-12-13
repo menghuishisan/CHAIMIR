@@ -99,7 +99,7 @@ jobs:
         shell: bash
         run: |
           export GOBIN="$RUNNER_TEMP/sqlc-bin"
-          go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0
+          go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1
           outputs=':(glob)backend/internal/**/internal/sqlcgen/*.go'
           # Generation overwrites current outputs but leaves retired files in place.
           git ls-files -z -- "$outputs" | xargs -0 -r rm --
@@ -135,12 +135,20 @@ jobs:
         run: |
           source "$RUNNER_TEMP/release-test/bin/activate"
           bash deploy/tests/bootstrap-metadata.sh
-      - name: Run initialization against isolated empty databases
+          python deploy/tests/cilium-security.py
+      - name: Run initialization, business event delivery and notification recovery against isolated dependencies
         run: |
           source "$RUNNER_TEMP/release-test/bin/activate"
           go -C backend build -o "$RUNNER_TEMP/migrate" ./cmd/migrate
           go -C backend build -o "$RUNNER_TEMP/cron" ./cmd/cron
-          python deploy/tests/database-bootstrap.py "$RUNNER_TEMP/migrate" --cron "$RUNNER_TEMP/cron" --pg-bin "$(pg_config --bindir)"
+          go -C backend build -o "$RUNNER_TEMP/server" ./cmd/server
+          docker build --tag chaimir-notify-nats-test images/infra/nats
+          docker build --tag chaimir-upload-clamav-test images/infra/clamav
+          docker pull "$(awk '$1 == "FROM" { print $2; exit }' images/infra/postgres/Dockerfile)"
+          python deploy/tests/database-bootstrap.py "$RUNNER_TEMP/migrate" --cron "$RUNNER_TEMP/cron" \
+            --server "$RUNNER_TEMP/server" --nats-image chaimir-notify-nats-test \
+            --redis-image chaimir-redis-rate-test --clamav-image chaimir-upload-clamav-test \
+            --backup-cron "$RUNNER_TEMP/cron"
 
   backend:
     needs: source-contracts

@@ -5,7 +5,6 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/pkg/apperr"
 )
 
@@ -38,10 +37,10 @@ func (s *Service) UpdateTenantConfigByAdmin(ctx context.Context, req TenantConfi
 	if err != nil {
 		return TenantDTO{}, err
 	}
-	if err := validateTenantConfigRequest(req); err != nil {
+	if err := ValidateAuthMode(req.AuthMode); err != nil {
 		return TenantDTO{}, err
 	}
-	flags, err := jsonx.ObjectBytes(req.FeatureFlags, apperr.ErrIdentityTenantConfigInvalid)
+	modules, err := enabledTenantModules(req.EnabledModules)
 	if err != nil {
 		return TenantDTO{}, err
 	}
@@ -56,7 +55,7 @@ func (s *Service) UpdateTenantConfigByAdmin(ctx context.Context, req TenantConfi
 			// 校徽引用原样写回:本接口不碰它,校徽由 /tenant/logo 独立维护。
 			LogoRef:              current.LogoRef,
 			DisplayName:          req.DisplayName,
-			FeatureFlags:         flags,
+			EnabledModules:       modules,
 			AuthMode:             req.AuthMode,
 			EnableActivationCode: req.EnableActivationCode,
 		})
@@ -72,14 +71,6 @@ func (s *Service) UpdateTenantConfigByAdmin(ctx context.Context, req TenantConfi
 		return TenantDTO{}, apperr.ErrInternal.WithCause(err)
 	}
 	return s.tenantDTOWithLogo(ctx, id.TenantID, row)
-}
-
-// validateTenantConfigRequest 校验租户配置输入,避免非法认证模式或不可序列化开关写入配置。
-func validateTenantConfigRequest(req TenantConfigRequest) error {
-	if err := ValidateAuthMode(req.AuthMode); err != nil {
-		return err
-	}
-	return ValidateTenantFeatureFlags(req.FeatureFlags)
 }
 
 // ListSSOConfigsByAdmin 读取当前租户的 CAS/LDAP 配置,敏感字段返回前必须脱敏。

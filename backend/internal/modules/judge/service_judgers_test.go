@@ -3,16 +3,296 @@ package judge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/ids"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 )
+
+type catalogStartupStore struct {
+	Store
+	TxStore
+	mu      sync.Mutex
+	judgers []Judger
+	updated []Judger
+}
+
+func (s *catalogStartupStore) PlatformTx(ctx context.Context, run func(context.Context, TxStore) error) error {
+	return run(ctx, s)
+}
+
+func (s *catalogStartupStore) ListJudgers(context.Context) ([]Judger, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Judger(nil), s.judgers...), nil
+}
+
+func (s *catalogStartupStore) GetJudgerByID(_ context.Context, id int64) (Judger, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, item := range s.judgers {
+		if item.ID == id {
+			return item, nil
+		}
+	}
+	return Judger{}, errors.New("judger not found")
+}
+
+func (s *catalogStartupStore) GetJudgeTaskInfo(context.Context, int64, int64) (JudgeTaskInfo, error) {
+	return JudgeTaskInfo{}, errors.New("catalog startup must not read tenant tasks")
+}
+
+func (s *catalogStartupStore) UpdateJudgerExecutionState(_ context.Context, original Judger, spec JudgerResourceSpec, selftest, status int16) (Judger, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	original.ResourceSpec, original.SelftestStatus, original.Status = spec, selftest, status
+	s.updated = append(s.updated, original)
+	for i := range s.judgers {
+		if s.judgers[i].ID == original.ID {
+			s.judgers[i] = original
+			break
+		}
+	}
+	return original, nil
+}
+
+type catalogStartupAudit struct{}
+
+func (catalogStartupAudit) Write(context.Context, audit.Entry) error { return nil }
+
+type catalogStartupSandbox struct {
+	contracts.SandboxService
+	store *catalogStartupStore
+	t     *testing.T
+}
+
+func (s catalogStartupSandbox) CompilePlatformSandboxComposition(context.Context, contracts.SandboxCompositionSpec, []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
+	if len(s.store.updated) != 1 || s.store.updated[0].Code != contracts.JudgerCodeTheoryQuestion ||
+		s.store.updated[0].SelftestStatus != JudgerSelftestPassed || s.store.updated[0].Status != JudgerStatusAvailable {
+		s.t.Fatal("external image preparation began before native theory selftest and writeback")
+	}
+	return contracts.SandboxCompositionSnapshot{}, errors.New("external image unavailable")
+}
+
+func TestCatalogStartupMakesNativeTheoryReadyBeforeExternalImages(t *testing.T) {
+	store := &catalogStartupStore{judgers: []Judger{
+		{ID: 1, Code: "static-scan", Type: JudgerTypeStaticScan, Status: JudgerStatusAvailable,
+			ResourceSpec: JudgerResourceSpec{CompositionSnapshot: contracts.SandboxCompositionSnapshot{
+				Spec: contracts.SandboxCompositionSpec{ID: "scan", AccessProfile: contracts.SandboxAccessJudgePrivate}}}},
+		{ID: 2, Code: contracts.JudgerCodeTheoryQuestion, Type: JudgerTypeTheoryQuestion,
+			SelftestStatus: JudgerSelftestPending, Status: JudgerStatusDisabled},
+	}}
+	svc := &Service{store: store, audit: catalogStartupAudit{}, sandbox: catalogStartupSandbox{store: store, t: t}}
+	if err := svc.ReconcileJudgerCatalogOnce(t.Context()); err == nil {
+		t.Fatal("external image preparation failure was lost")
+	}
+	if len(store.updated) != 2 || store.updated[1].Status != JudgerStatusDisabled {
+		t.Fatalf("failed external judger remained available: %v", store.updated)
+	}
+}
+
+type catalogSerializingSandbox struct {
+	contracts.SandboxService
+	started  chan int
+	release  chan struct{}
+	prepares atomic.Int32
+}
+
+func (s *catalogSerializingSandbox) CompilePlatformSandboxComposition(_ context.Context, spec contracts.SandboxCompositionSpec, _ []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
+	return contracts.SandboxCompositionSnapshot{Spec: spec, Digest: "sha256:serialized"}, nil
+}
+
+func (s *catalogSerializingSandbox) PrepareCompositions(context.Context, []string) error {
+	attempt := int(s.prepares.Add(1))
+	s.started <- attempt
+	<-s.release
+	return errors.New("temporary image distribution failure")
+}
+
+func TestJudgerCatalogSerializesSameItemPeriodicAndRuntimeEventTriggers(t *testing.T) {
+	store := &catalogStartupStore{judgers: []Judger{{
+		ID: 2, Code: "onchain-assert", Type: JudgerTypeOnchainAssert, RuntimeRequired: true,
+		Status: JudgerStatusDisabled,
+		ResourceSpec: JudgerResourceSpec{DisabledReason: "等待运行时自检", CompositionSnapshot: contracts.SandboxCompositionSnapshot{
+			Spec: contracts.SandboxCompositionSpec{ID: "judge:onchain-assert", AccessProfile: contracts.SandboxAccessJudgePrivate,
+				Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: "1.0.0"}}},
+		}},
+	}}}
+	sandbox := &catalogSerializingSandbox{started: make(chan int, 2), release: make(chan struct{}, 2)}
+	svc := &Service{store: store, audit: catalogStartupAudit{}, sandbox: sandbox}
+	first := make(chan error, 1)
+	go func() { first <- svc.ReconcileJudgerCatalogOnce(t.Context()) }()
+	select {
+	case attempt := <-sandbox.started:
+		if attempt != 1 {
+			t.Fatalf("first preparation attempt = %d, want 1", attempt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("periodic catalog reconciliation did not begin its runtime-dependent preparation")
+	}
+	event := make(chan error, 1)
+	go func() {
+		event <- svc.ReconcileRuntimeDependentJudgers(t.Context(), contracts.SandboxRuntimeSelftestCompletedEvent{RuntimeCode: "evm-foundry"})
+	}()
+	select {
+	case err := <-event:
+		t.Fatalf("runtime completion event returned before the periodic pass finished: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	sandbox.release <- struct{}{}
+	select {
+	case attempt := <-sandbox.started:
+		if attempt != 2 {
+			t.Fatalf("event-triggered preparation attempt = %d, want 2", attempt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runtime completion event was lost after the periodic catalog pass")
+	}
+	sandbox.release <- struct{}{}
+	if err := <-first; err == nil {
+		t.Fatal("the active preparation failure must remain observable")
+	}
+	if err := <-event; err == nil {
+		t.Fatal("the queued runtime event must report its preparation failure")
+	}
+	if got := sandbox.prepares.Load(); got != 2 {
+		t.Fatalf("periodic pass and queued runtime event started %d preparations, want 2", got)
+	}
+}
+
+type catalogIndependentSandbox struct {
+	contracts.SandboxService
+	started chan string
+	release map[string]chan struct{}
+}
+
+func (s *catalogIndependentSandbox) CompilePlatformSandboxComposition(_ context.Context, spec contracts.SandboxCompositionSpec, _ []contracts.SandboxPrivateSidecarSpec) (contracts.SandboxCompositionSnapshot, error) {
+	digest := "sha256:" + "a000000000000000000000000000000000000000000000000000000000000000"
+	if spec.ID == "judge:onchain-assert" {
+		digest = "sha256:" + "b000000000000000000000000000000000000000000000000000000000000000"
+	}
+	return contracts.SandboxCompositionSnapshot{Spec: spec, Digest: digest}, nil
+}
+
+func (s *catalogIndependentSandbox) PrepareCompositions(ctx context.Context, digests []string) error {
+	digest := digests[0]
+	s.started <- digest
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.release[digest]:
+		return errors.New("temporary image distribution failure")
+	}
+}
+
+func TestRuntimeEventDoesNotWaitForUnrelatedJudgerImageDistribution(t *testing.T) {
+	store := &catalogStartupStore{judgers: []Judger{
+		{ID: 1, Code: "static-scan", Type: JudgerTypeStaticScan, Status: JudgerStatusDisabled,
+			ResourceSpec: JudgerResourceSpec{DisabledReason: "等待镜像分发", CompositionSnapshot: contracts.SandboxCompositionSnapshot{
+				Spec: contracts.SandboxCompositionSpec{ID: "judge:static-scan", AccessProfile: contracts.SandboxAccessJudgePrivate},
+			}}},
+		{ID: 2, Code: "onchain-assert", Type: JudgerTypeOnchainAssert, RuntimeRequired: true, Status: JudgerStatusDisabled,
+			ResourceSpec: JudgerResourceSpec{DisabledReason: "等待运行时自检", CompositionSnapshot: contracts.SandboxCompositionSnapshot{
+				Spec: contracts.SandboxCompositionSpec{ID: "judge:onchain-assert", AccessProfile: contracts.SandboxAccessJudgePrivate,
+					Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: "1.0.0"}}},
+			}}},
+	}}
+	staticDigest := "sha256:" + "a000000000000000000000000000000000000000000000000000000000000000"
+	foundryDigest := "sha256:" + "b000000000000000000000000000000000000000000000000000000000000000"
+	sandbox := &catalogIndependentSandbox{started: make(chan string, 3), release: map[string]chan struct{}{
+		staticDigest: make(chan struct{}), foundryDigest: make(chan struct{}),
+	}}
+	svc := &Service{store: store, audit: catalogStartupAudit{}, sandbox: sandbox}
+	periodicCtx, cancelPeriodic := context.WithCancel(t.Context())
+	defer cancelPeriodic()
+	periodic := make(chan error, 1)
+	go func() { periodic <- svc.ReconcileJudgerCatalogOnce(periodicCtx) }()
+	select {
+	case got := <-sandbox.started:
+		if got != staticDigest {
+			t.Fatalf("periodic pass began digest %s, want unrelated static-scan %s", got, staticDigest)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("periodic catalog pass did not begin the unrelated image distribution")
+	}
+	event := make(chan error, 1)
+	go func() {
+		event <- svc.ReconcileRuntimeDependentJudgers(t.Context(), contracts.SandboxRuntimeSelftestCompletedEvent{RuntimeCode: "evm-foundry"})
+	}()
+	select {
+	case got := <-sandbox.started:
+		if got != foundryDigest {
+			t.Fatalf("runtime event began digest %s, want Foundry judge %s", got, foundryDigest)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Foundry runtime completion waited behind unrelated static-scan image distribution")
+	}
+	close(sandbox.release[foundryDigest])
+	if err := <-event; err == nil {
+		t.Fatal("the Foundry judge image preparation failure must remain observable")
+	}
+	select {
+	case err := <-periodic:
+		t.Fatalf("periodic pass finished while its static-scan preparation remained blocked: %v", err)
+	default:
+	}
+	cancelPeriodic()
+	close(sandbox.release[staticDigest])
+	if err := <-periodic; err == nil {
+		t.Fatal("the periodic image preparation failure must remain observable")
+	}
+}
+
+func TestBoundJudgeScopeKeepsContestSubmissionBindingAtomic(t *testing.T) {
+	request := contracts.JudgeSubmitRequest{TenantID: 5, SubmitterTenantID: 9, SourceScope: "contest", SourceRef: "contest:2026:submission:" + ids.Format(12345), SandboxMode: contracts.JudgeSandboxModeFresh}
+	if !validBoundJudgeScope(request) {
+		t.Fatal("cross-school contest submission must bind in the organizer tenant transaction")
+	}
+	request.SourceRef = "contest:2026:solve:" + ids.Format(12345)
+	if validBoundJudgeScope(request) {
+		t.Fatal("legacy or malformed solve source must not bypass task binding")
+	}
+	request.SourceRef = "contest:2026:submission:" + ids.Format(12345)
+	request.SourceScope = "teaching"
+	if validBoundJudgeScope(request) {
+		t.Fatal("contest submission source must not be bound through another business scope")
+	}
+	request.SourceScope = "contest"
+	request.SubmitterTenantID = request.TenantID
+	request.SourceRef = "contest:2026:battle:17"
+	request.SandboxMode = contracts.JudgeSandboxModeReuse
+	if !validBoundJudgeScope(request) {
+		t.Fatal("private battle must retain its existing bound task path")
+	}
+}
+
+func TestContestTasksRequireBoundRejudge(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		task JudgeTask
+		want bool
+	}{
+		{name: "contest solve", task: JudgeTask{SourceScope: "contest", SourceRef: "contest:2026:submission:12345"}, want: true},
+		{name: "private battle", task: privateBattleTask(), want: true},
+		{name: "teaching task", task: JudgeTask{SourceScope: "teaching", SourceRef: "teaching:assignment:12345"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := requiresBoundRejudge(tc.task); got != tc.want {
+				t.Fatalf("requiresBoundRejudge() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestJudgeRuntimeInstancesUseExecutionEnvironment(t *testing.T) {
 	task := JudgeTask{InputSnapshot: JudgeInputSnapshot{CompositionSnapshot: contracts.SandboxCompositionSnapshot{
@@ -181,6 +461,29 @@ func TestPrivateBattleRespectsExecutionDeadline(t *testing.T) {
 	_, err := service.executeTask(ctx, task)
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) >= 2*time.Second || !reflect.DeepEqual(engine.ops, []string{"deploy", "tx"}) {
 		t.Fatalf("private program exceeded its own deadline: elapsed=%s ops=%v error=%v", time.Since(started), engine.ops, err)
+	}
+}
+
+func TestPrivateBattleIdentityCheckAcceptsEveryPublishedM2ReadyPhase(t *testing.T) {
+	for _, state := range []struct {
+		name   string
+		phase  int16
+		status int16
+	}{
+		{"ready without initialization", contracts.SandboxPhaseReady, contracts.SandboxStatusReady},
+		{"initialized", contracts.SandboxPhaseFullyReady, contracts.SandboxStatusRunning},
+		{"idle ready", contracts.SandboxPhaseReady, contracts.SandboxStatusIdle},
+	} {
+		t.Run(state.name, func(t *testing.T) {
+			sandbox, task := &privateBattleSandbox{info: privateBattleInfo()}, privateBattleTask()
+			sandbox.info.Phase, sandbox.info.Status = state.phase, state.status
+			service := &Service{sandbox: sandbox}
+			id, err := service.resolveReuseSandbox(t.Context(), &task)
+			if err != nil || id != sandbox.info.SandboxID || task.accessProfile != contracts.SandboxAccessContestBattle ||
+				!reflect.DeepEqual(task.runtimeInstances, sandbox.info.RuntimeInstances) {
+				t.Fatalf("private battle rejected M2 phase %d/status %d: id=%d task=%+v err=%v", state.phase, state.status, id, task, err)
+			}
+		})
 	}
 }
 
@@ -716,5 +1019,201 @@ func TestFreshChainProgramFailsBeforeSandboxCreation(t *testing.T) {
 	id, fresh, err := (&Service{}).resolveSandbox(context.Background(), &task, "submission:9")
 	if !errors.Is(err, apperr.ErrJudgerConfigInvalid) || id != 0 || fresh {
 		t.Fatalf("invalid config allocated sandbox: id=%d fresh=%v err=%v", id, fresh, err)
+	}
+}
+
+func TestJudgeEventStorageSubjectsRejectUnsupportedAndMismatchedPayloads(t *testing.T) {
+	for _, subject := range []string{contracts.SubjectJudgeCompleted, contracts.SubjectJudgeFailed} {
+		code, err := judgeEventSubjectCode(subject)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := judgeEventSubjectName(code)
+		if err != nil || decoded != subject {
+			t.Fatalf("subject round trip: %q, %v", decoded, err)
+		}
+	}
+	if _, err := judgeEventSubjectCode("judge.unknown"); err == nil {
+		t.Fatal("accepted unsupported subject")
+	}
+	if _, err := judgeEventSubjectName(3); err == nil {
+		t.Fatal("accepted unsupported stored subject")
+	}
+	completed := contracts.JudgeCompletedEvent{TenantID: 9, TraceID: "judge-event-trace"}
+	failed := contracts.JudgeFailedEvent{TenantID: 9, TraceID: "judge-event-trace"}
+	cases := []struct {
+		name    string
+		payload any
+		tenant  int64
+		subject string
+		valid   bool
+	}{
+		{"completed", completed, 9, contracts.SubjectJudgeCompleted, true},
+		{"failed", failed, 9, contracts.SubjectJudgeFailed, true},
+		{"wrong subject", completed, 9, contracts.SubjectJudgeFailed, false},
+		{"wrong tenant", completed, 10, contracts.SubjectJudgeCompleted, false},
+		{"missing trace", contracts.JudgeFailedEvent{TenantID: 9}, 9, contracts.SubjectJudgeFailed, false},
+		{"untyped payload", map[string]any{"tenant_id": 9}, 9, contracts.SubjectJudgeCompleted, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateJudgeOutboxPayload(tc.payload, tc.tenant, tc.subject)
+			if (err == nil) != tc.valid {
+				t.Fatalf("valid=%v, error=%v", tc.valid, err)
+			}
+		})
+	}
+}
+
+func TestJudgerResourceSnapshotJSON(t *testing.T) {
+	for _, tc := range []struct {
+		id, digest string
+		present    bool
+	}{
+		{"", "", false}, {" ", " ", false}, {"judge:pending", "", true}, {"judge:frozen", "digest", true},
+	} {
+		spec := JudgerResourceSpec{CompositionSnapshot: contracts.SandboxCompositionSnapshot{
+			Spec: contracts.SandboxCompositionSpec{ID: tc.id}, Digest: tc.digest, Workspace: json.RawMessage("{}"),
+		}}
+		raw, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Snapshot *contracts.SandboxCompositionSnapshot `json:"composition_snapshot"`
+		}
+		if err := json.Unmarshal(raw, &result); err != nil {
+			t.Fatal(err)
+		}
+		if (result.Snapshot != nil) != tc.present || tc.present && (result.Snapshot.Spec.ID != tc.id || result.Snapshot.Digest != tc.digest) {
+			t.Errorf("id=%q digest=%q: %s", tc.id, tc.digest, raw)
+		}
+	}
+}
+
+func TestJudgerStoredPolicySeparatesPendingDeclarationAndFrozenFacts(t *testing.T) {
+	snapshot := contracts.SandboxCompositionSnapshot{Workspace: json.RawMessage("{}"), Spec: contracts.SandboxCompositionSpec{ID: "judge:stored", AccessProfile: contracts.SandboxAccessJudgePrivate}, PrivateSidecars: []contracts.SandboxPrivateSidecarSpec{{Name: "evaluator", ImageURL: "registry.test/judge@sha256:example", MountDomains: []string{"judge-private"}}}}
+	var err error
+	snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := JudgerResourceSpec{MaxRetries: 2, CompositionSnapshot: snapshot, Command: []string{"judge"},
+		ExecTarget: "judge/evaluator"}
+	raw, err := spec.StorageJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["composition_snapshot"]; ok {
+		t.Fatal("compiled catalog duplicated private snapshot")
+	}
+	if _, ok := fields["execution_sidecars"]; ok {
+		t.Fatal("compiled catalog duplicated private containers")
+	}
+	if _, ok := fields["pending_composition"]; ok {
+		t.Fatal("compiled catalog retained pending declaration")
+	}
+	restored, err := parseJudgerResourceSpec(raw, JudgerTypeStaticScan, false, snapshot)
+	if err != nil || restored.CompositionSnapshot.Digest != snapshot.Digest || restored.MaxRetries != 2 || !reflect.DeepEqual(restored.CompositionSnapshot.PrivateSidecars, snapshot.PrivateSidecars) {
+		t.Fatalf("frozen fact reconstruction failed: %v %v", restored, err)
+	}
+	spec.CompositionSnapshot.Digest = ""
+	pending, err := spec.StorageJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err = parseJudgerResourceSpec(pending, JudgerTypeStaticScan, false, contracts.SandboxCompositionSnapshot{})
+	if err != nil || restored.CompositionSnapshot.Digest != "" || restored.CompositionSnapshot.Spec.ID != snapshot.Spec.ID || !reflect.DeepEqual(restored.CompositionSnapshot.PrivateSidecars, snapshot.PrivateSidecars) {
+		t.Fatalf("pending recovery lost declaration: %v %v", restored, err)
+	}
+	if _, err := parseJudgerResourceSpec(pending, JudgerTypeStaticScan, false, snapshot); err == nil {
+		t.Fatal("stored pending and compiled facts were both accepted")
+	}
+	if _, err := parseJudgerResourceSpec([]byte(`{"composition_snapshot":{}}`), JudgerTypeTheoryQuestion, false, snapshot); err == nil {
+		t.Fatal("retired full snapshot storage was accepted")
+	}
+	if _, err := parseJudgerResourceSpec([]byte(`{"execution_sidecars":[]}`), JudgerTypeStaticScan, false, snapshot); err == nil {
+		t.Fatal("retired duplicate sidecar policy was accepted")
+	}
+	response, err := json.Marshal(restored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var responseFields map[string]json.RawMessage
+	if err := json.Unmarshal(response, &responseFields); err != nil {
+		t.Fatal(err)
+	}
+	if _, duplicated := responseFields["execution_sidecars"]; duplicated {
+		t.Fatal("management response duplicated sidecars")
+	}
+	for _, field := range []string{"secret_env", "ports", "probes", "volume_mounts"} {
+		raw := []byte(`{"execution_sidecars":[{"name":"evaluator","` + field + `":[]}]}`)
+		if _, err := parseJudgerExecutionSpec(raw, JudgerTypeFlag, false); err == nil {
+			t.Fatalf("unsupported private container field %s was silently dropped", field)
+		}
+	}
+
+	input := JudgeInputSnapshot{JudgerType: JudgerTypeTheoryQuestion, CompositionSnapshot: snapshot, MaxScore: 100}
+	raw, err = json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields = nil
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"composition_snapshot", "execution_sidecars", "judger_version", "code_hash"} {
+		if _, ok := fields[key]; ok {
+			t.Fatalf("private task retained %s", key)
+		}
+		fields[key] = json.RawMessage("{}")
+		bad, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := decodeSnapshot(bad); err == nil {
+			t.Fatalf("retired input %s was accepted", key)
+		}
+		delete(fields, key)
+	}
+}
+
+func TestJudgerUsesSinglePositiveTimeoutAndRejectsUnusedComposition(t *testing.T) {
+	judger := Judger{Code: contracts.JudgerCodeTheoryQuestion, Type: JudgerTypeTheoryQuestion,
+		TimeoutSec: 37, Status: JudgerStatusAvailable, SelftestStatus: JudgerSelftestPassed}
+	frozen, err := judger.ExecutionSnapshot()
+	if err != nil || frozen.TimeoutSec != 37 {
+		t.Fatalf("catalog timeout was not frozen: %v %v", frozen, err)
+	}
+	request := JudgerRequest{Code: "timeout-check", Name: "Timeout", Type: JudgerTypeFlag,
+		TimeoutSec: 37, Status: JudgerStatusAvailable, ResourceSpec: json.RawMessage(`{}`)}
+	if _, err := validateJudgerRequest(request); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []int32{0, -1} {
+		request.TimeoutSec = invalid
+		if _, err := validateJudgerRequest(request); err == nil {
+			t.Fatalf("invalid timeout accepted: %d", invalid)
+		}
+	}
+	request.TimeoutSec = 37
+	request.ResourceSpec = json.RawMessage(`{"timeout_sec":99}`)
+	if _, err := validateJudgerRequest(request); err == nil {
+		t.Fatal("retired timeout override accepted")
+	}
+	if _, err := parseJudgerResourceSpec(request.ResourceSpec, JudgerTypeFlag, false, contracts.SandboxCompositionSnapshot{}); err == nil {
+		t.Fatal("stored timeout override accepted")
+	}
+	for _, typ := range []int16{JudgerTypeFlag, JudgerTypeManual, JudgerTypeTheoryQuestion} {
+		if _, err := parseJudgerResourceSpec([]byte("{}"), typ, false, contracts.SandboxCompositionSnapshot{Digest: "sha256:unused"}); err == nil {
+			t.Fatalf("native judger %d accepted frozen sandbox facts", typ)
+		}
+		if _, err := parseJudgerResourceSpec([]byte(`{"pending_composition":{}}`), typ, false, contracts.SandboxCompositionSnapshot{}); err == nil {
+			t.Fatalf("native judger %d accepted pending sandbox declaration", typ)
+		}
 	}
 }

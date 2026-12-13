@@ -11,29 +11,26 @@ import (
 
 // tenantFromRow 转换租户 sqlc 行为领域模型。
 func tenantFromRow(row sqlcgen.Tenant) Tenant {
-	return tenantFields(row.ID, row.Code, row.Name, row.Type, row.Status, row.DeployMode, row.ExpireAt, row.LogoRef, row.DisplayName, row.FeatureFlags, row.AuthMode, row.EnableActivationCode, row.CreatedAt, row.UpdatedAt)
+	return tenantFields(row.ID, row.Code, row.Name, row.Type, row.Status, row.DeployMode, row.ExpireAt, row.LogoRef, row.DisplayName, row.EnabledModules, row.AuthMode, row.EnableActivationCode, row.CreatedAt, row.UpdatedAt)
 }
 
 // tenantProvisionOutboxFromRow 转换新租户初始化 outbox 行。
-func tenantProvisionOutboxFromRow(row sqlcgen.TenantProvisionOutbox) TenantProvisionOutbox {
+func tenantProvisionOutboxFromRow(row sqlcgen.ClaimTenantProvisionOutboxRow) TenantProvisionOutbox {
 	return TenantProvisionOutbox{
-		ID:            row.ID,
-		TenantID:      row.TenantID,
-		DeployMode:    row.DeployMode,
-		TraceID:       row.TraceID,
-		ProvisionedAt: timex.FromTimestamptz(row.ProvisionedAt),
-		Status:        row.Status,
-		RetryCount:    row.RetryCount,
-		LastError:     pgtypex.TextValue(row.LastError),
-		CreatedAt:     timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:     timex.FromTimestamptz(row.UpdatedAt),
-		LeaseToken:    row.LeaseToken,
-		LeaseUntil:    timex.FromTimestamptz(row.LeaseUntil),
+		TenantID:   row.TenantID,
+		DeployMode: row.DeployMode,
+		TraceID:    row.TraceID,
+		Status:     row.Status,
+		RetryCount: row.RetryCount,
+		LastError:  pgtypex.TextValue(row.LastError),
+		CreatedAt:  timex.FromTimestamptz(row.CreatedAt),
+		LeaseToken: row.LeaseToken,
+		LeaseUntil: timex.FromTimestamptz(row.LeaseUntil),
 	}
 }
 
 // tenantFields 统一租户字段映射,避免普通查询和分页查询复制转换口径。
-func tenantFields(id int64, code, name string, typ, status, deployMode int16, expireAt pgtype.Timestamptz, logoRef, displayName pgtype.Text, featureFlags []byte, authMode int16, enableActivationCode bool, createdAt, updatedAt pgtype.Timestamptz) Tenant {
+func tenantFields(id int64, code, name string, typ, status, deployMode int16, expireAt pgtype.Timestamptz, logoRef, displayName pgtype.Text, enabledModules []string, authMode int16, enableActivationCode bool, createdAt, updatedAt pgtype.Timestamptz) Tenant {
 	return Tenant{
 		ID:                   id,
 		Code:                 code,
@@ -44,7 +41,7 @@ func tenantFields(id int64, code, name string, typ, status, deployMode int16, ex
 		ExpireAt:             timex.PtrFromTimestamptz(expireAt),
 		LogoRef:              pgtypex.TextValue(logoRef),
 		DisplayName:          pgtypex.TextValue(displayName),
-		FeatureFlags:         featureFlags,
+		EnabledModules:       enabledModules,
 		AuthMode:             authMode,
 		EnableActivationCode: enableActivationCode,
 		CreatedAt:            timex.FromTimestamptz(createdAt),
@@ -55,18 +52,20 @@ func tenantFields(id int64, code, name string, typ, status, deployMode int16, ex
 // applicationFromRow 转换入驻申请 sqlc 行为领域模型。
 func applicationFromRow(row sqlcgen.TenantApplication) TenantApplication {
 	return TenantApplication{
-		ID:           row.ID,
-		SchoolName:   row.SchoolName,
-		SchoolType:   row.SchoolType,
-		ContactName:  row.ContactName,
-		ContactPhone: row.ContactPhone,
-		ContactEmail: row.ContactEmail,
-		Status:       row.Status,
-		RejectReason: pgtypex.TextValue(row.RejectReason),
-		ReviewedBy:   pgtypex.Int8Value(row.ReviewedBy),
-		TenantID:     pgtypex.Int8Value(row.TenantID),
-		CreatedAt:    timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:    timex.FromTimestamptz(row.UpdatedAt),
+		ID:               row.ID,
+		SchoolName:       row.SchoolName,
+		SchoolType:       row.SchoolType,
+		ContactName:      row.ContactName,
+		contactPhoneEnc:  row.ContactPhoneEnc,
+		contactPhoneHash: row.ContactPhoneHash,
+		contactEmailEnc:  row.ContactEmailEnc,
+		contactEmailHash: row.ContactEmailHash,
+		Status:           row.Status,
+		RejectReason:     pgtypex.TextValue(row.RejectReason),
+		ReviewedBy:       pgtypex.Int8Value(row.ReviewedBy),
+		TenantID:         pgtypex.Int8Value(row.TenantID),
+		SubmittedAt:      timex.FromTimestamptz(row.SubmittedAt),
+		ReviewedAt:       timex.PtrFromTimestamptz(row.ReviewedAt),
 	}
 }
 
@@ -86,12 +85,11 @@ func accountFromRow(row sqlcgen.GetAccountByIDRow) Account {
 		LockedUntil:    timex.PtrFromTimestamptz(row.LockedUntil),
 		ActivatedAt:    timex.PtrFromTimestamptz(row.ActivatedAt),
 		No:             pgtypex.TextValue(row.No),
-		OrgID:          pgtypex.Int8Value(row.OrgID),
+		OrgID:          row.OrgID,
 		EnrollmentYear: pgtypex.Int2Value(row.EnrollmentYear),
 		Title:          pgtypex.TextValue(row.Title),
 		Roles:          row.Roles,
 		CreatedAt:      timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:      timex.FromTimestamptz(row.UpdatedAt),
 	}
 }
 
@@ -111,12 +109,11 @@ func accountFromBatchRow(row sqlcgen.BatchGetAccountsRow) Account {
 		LockedUntil:    timex.PtrFromTimestamptz(row.LockedUntil),
 		ActivatedAt:    timex.PtrFromTimestamptz(row.ActivatedAt),
 		No:             pgtypex.TextValue(row.No),
-		OrgID:          pgtypex.Int8Value(row.OrgID),
+		OrgID:          row.OrgID,
 		EnrollmentYear: pgtypex.Int2Value(row.EnrollmentYear),
 		Title:          pgtypex.TextValue(row.Title),
 		Roles:          row.Roles,
 		CreatedAt:      timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:      timex.FromTimestamptz(row.UpdatedAt),
 	}
 }
 
@@ -129,7 +126,7 @@ func authSessionFromRow(row sqlcgen.AuthSession) AuthSession {
 		LoginID:          row.LoginID,
 		RefreshTokenHash: row.RefreshTokenHash,
 		DeviceInfo:       pgtypex.TextValue(row.DeviceInfo),
-		IP:               pgtypex.TextValue(row.Ip),
+		IP:               pgtypex.IPValue(row.Ip),
 		Status:           row.Status,
 		ExpireAt:         timex.FromTimestamptz(row.ExpireAt),
 		CreatedAt:        timex.FromTimestamptz(row.CreatedAt),
@@ -147,17 +144,14 @@ func platformAdminFromRow(row sqlcgen.PlatformAdmin) PlatformAdmin {
 	}
 }
 
-// departmentFromRow 转换院系 sqlc 行为领域模型。
-func departmentFromRow(row sqlcgen.Department) Department {
-	return Department{ID: row.ID, TenantID: row.TenantID, Name: row.Name, Code: row.Code}
+func departmentFields(id, tenantID int64, name string, code pgtype.Text) Department {
+	return Department{ID: id, TenantID: tenantID, Name: name, Code: pgtypex.TextValue(code)}
 }
 
-// majorFromRow 转换专业 sqlc 行为领域模型。
-func majorFromRow(row sqlcgen.Major) Major {
-	return Major{ID: row.ID, TenantID: row.TenantID, DepartmentID: row.DepartmentID, Name: row.Name}
+func majorFields(id, tenantID, departmentID int64, name string) Major {
+	return Major{ID: id, TenantID: tenantID, DepartmentID: departmentID, Name: name}
 }
 
-// classFromRow 转换班级 sqlc 行为领域模型。
-func classFromRow(row sqlcgen.Class) Class {
-	return Class{ID: row.ID, TenantID: row.TenantID, MajorID: row.MajorID, Name: row.Name, EnrollmentYear: row.EnrollmentYear, Status: row.Status}
+func classFields(id, tenantID, majorID int64, name string, enrollmentYear, status int16) Class {
+	return Class{ID: id, TenantID: tenantID, MajorID: majorID, Name: name, EnrollmentYear: enrollmentYear, Status: status}
 }

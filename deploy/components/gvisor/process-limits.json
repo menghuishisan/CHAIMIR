@@ -1,0 +1,6 @@
+{
+  "rlimits": [
+    { "type": "RLIMIT_NPROC", "hard": 512, "soft": 512 },
+    { "type": "RLIMIT_NOFILE", "hard": 65536, "soft": 65536 }
+  ]
+}

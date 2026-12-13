@@ -12,7 +12,7 @@
   post:
     tags: [sandbox]
     summary: 只读解析组合依赖与连接候选
-    description: requirements 列出尚未满足的必需能力，每项含 source_component、capability 和 candidates（按编码排序的目录编码数组）。空数组候选表示目录缺项。存在未满足能力时 complete 为 false。选定提供方后将其加入显式 infra 再预览。bindings 返回用户向 title。optional 为 true 的连接可不选、不自动授权唯一候选，不拉入依赖；未连接不注入地址或网络权限。multiple 表示允许同一绑定选择多个目标；必需绑定至少选一个，每个目标提交完整 link，多目标地址由编译器编码为排序后的 JSON 字符串数组。
+    description: requirements 列出尚未满足的必需能力，每项含 source_component、capability 和 candidates（按编码排序的目录编码数组）。capability 是含 name、version（接口主版本字符串）及可选 operations（操作名数组）的对象；只有接口名称、主版本一致且覆盖所需操作的组件才是候选。空数组候选表示目录缺项。存在未满足能力时 complete 为 false。选定提供方后将其加入显式 infra 再预览。bindings 返回用户向 title。optional 为 true 的连接可不选、不自动授权唯一候选，不拉入依赖；未连接不注入地址或网络权限。multiple 表示允许同一绑定选择多个目标；必需绑定至少选一个，每个目标提交完整 link，多目标地址由编译器编码为排序后的 JSON 字符串数组。
     operationId: sandboxPreviewComposition
     x-chaimir-audience: platform-admin-or-teacher
     security: [{ bearerAuth: [] }]
@@ -69,23 +69,23 @@
     parameters: [{ $ref: "#/components/parameters/IDPath" }]
     requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
-/api/v1/sandbox/runtimes/{id}/selftest:
+/api/v1/sandbox/runtimes/{id}/images/{img}/selftest:
   post:
     tags: [sandbox]
-    summary: 触发运行时接入自检
+    summary: 触发指定运行时镜像版本的接入自检
     description: 本次终态、审计已写回且事件已发布时返回本次结果，通过与未通过以 selftest_status 区分；认领、写回或发布失败返回接口错误。
     operationId: sandboxRunRuntimeSelftest
     x-chaimir-audience: platform-admin
     security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ImagePath" }]
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
   get:
     tags: [sandbox]
-    summary: 查询运行时自检结果
+    summary: 查询指定镜像当前执行契约的自检结果
     operationId: sandboxGetRuntimeSelftest
     x-chaimir-audience: platform-admin
     security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }]
+    parameters: [{ $ref: "#/components/parameters/IDPath" }, { $ref: "#/components/parameters/ImagePath" }]
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/sandbox/runtimes/{id}/images:
   get:

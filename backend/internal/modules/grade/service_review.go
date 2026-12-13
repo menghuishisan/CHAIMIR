@@ -4,7 +4,6 @@ package grade
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
@@ -30,7 +29,7 @@ func (s *Service) SubmitReview(ctx context.Context, req ReviewRequest) (ReviewDT
 	if err != nil {
 		return ReviewDTO{}, err
 	}
-	semesterID, err := s.resolveReviewSemester(ctx, id.TenantID, course, req.SemesterID.Int64())
+	semesterID, err := s.resolveReviewSemester(course, req.SemesterID.Int64())
 	if err != nil {
 		return ReviewDTO{}, err
 	}
@@ -118,12 +117,12 @@ func (s *Service) ApproveReview(ctx context.Context, reviewID int64, req ReviewD
 	if err != nil {
 		return ReviewDTO{}, err
 	}
-	// 显式选择优先，其次沿用报送学期；省略编号也由同一规则解析并复核。
+	// 显式选择优先，其次沿用报送时记录的学期；始终与课程规范学期外键复核。
 	semesterID := req.SemesterID.Int64()
 	if semesterID == 0 {
 		semesterID = review.SemesterID.Int64()
 	}
-	semesterID, err = s.resolveReviewSemester(ctx, id.TenantID, course, semesterID)
+	semesterID, err = s.resolveReviewSemester(course, semesterID)
 	if err != nil {
 		return ReviewDTO{}, err
 	}
@@ -278,37 +277,13 @@ func mapGradeReviewErr(err error) error {
 	return apperr.ErrGradeReviewStateInvalid.WithCause(err)
 }
 
-// resolveReviewSemester 只接受同租户且名称精确匹配课程的学期，不按日期或近似名称归档。
-func (s *Service) resolveReviewSemester(ctx context.Context, tenantID int64, course contracts.TeachingCourseInfo, requestedID int64) (int64, error) {
-	if requestedID < 0 {
-		return 0, apperr.ErrGradeReviewInvalid.WithCause(fmt.Errorf("negative review semester: tenant_id=%d course_id=%d semester_id=%d", tenantID, course.CourseID, requestedID))
+// resolveReviewSemester以课程的规范学期外键校验审核范围。
+func (s *Service) resolveReviewSemester(course contracts.TeachingCourseInfo, requestedID int64) (int64, error) {
+	if course.SemesterID <= 0 {
+		return 0, apperr.ErrGradeReviewInvalid.WithCause(fmt.Errorf("review course semester is missing: course_id=%d", course.CourseID))
 	}
-	if strings.TrimSpace(course.Semester) == "" {
-		return 0, apperr.New(apperr.CodeGradeReviewInvalid, "课程尚未填写学期,请先完善课程信息").WithCause(fmt.Errorf("review course semester is empty: tenant_id=%d course_id=%d", tenantID, course.CourseID))
+	if requestedID < 0 || requestedID > 0 && requestedID != course.SemesterID {
+		return 0, apperr.New(apperr.CodeGradeReviewInvalid, "所选学期与课程学期不一致,请先核对课程信息").WithCause(fmt.Errorf("review semester mismatch: course_id=%d course_semester_id=%d requested_semester_id=%d", course.CourseID, course.SemesterID, requestedID))
 	}
-	var semesters []SemesterDTO
-	err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		var err error
-		semesters, err = tx.ListSemesters(ctx)
-		return err
-	})
-	if err != nil {
-		return 0, apperr.ErrGradeConfigInvalid.WithCause(fmt.Errorf("list review semesters: tenant_id=%d course_id=%d: %w", tenantID, course.CourseID, err))
-	}
-	// 数据库以租户和名称保证唯一；显式编号与缺省名称共用这一校验入口。
-	for _, semester := range semesters {
-		if requestedID > 0 && semester.ID.Int64() != requestedID {
-			continue
-		}
-		if semester.Name == course.Semester {
-			return semester.ID.Int64(), nil
-		}
-		if requestedID > 0 {
-			return 0, apperr.New(apperr.CodeGradeReviewInvalid, "所选学期与课程学期不一致,请先核对课程信息").WithCause(fmt.Errorf("review semester mismatch: tenant_id=%d course_id=%d course_semester=%q semester_id=%d semester_name=%q", tenantID, course.CourseID, course.Semester, requestedID, semester.Name))
-		}
-	}
-	if requestedID > 0 {
-		return 0, apperr.New(apperr.CodeGradeReviewInvalid, "所选学期不可用,请重新选择").WithCause(fmt.Errorf("review semester not found: tenant_id=%d course_id=%d semester_id=%d", tenantID, course.CourseID, requestedID))
-	}
-	return 0, apperr.New(apperr.CodeGradeReviewInvalid, "课程学期尚未在学校登记,请联系学校管理员核对后重试").WithCause(fmt.Errorf("review course semester not registered: tenant_id=%d course_id=%d course_semester=%q", tenantID, course.CourseID, course.Semester))
+	return course.SemesterID, nil
 }

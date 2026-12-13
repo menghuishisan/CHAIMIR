@@ -4,6 +4,7 @@ package pgtypex
 import (
 	"fmt"
 	"math"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,25 @@ func TextValue(v pgtype.Text) string {
 		return ""
 	}
 	return v.String
+}
+
+// IP 构造可空主机地址；网络前缀、端口和本地接口区域不能写入 INET。
+func IP(v string) (*netip.Addr, error) {
+	if v == "" {
+		return nil, nil
+	}
+	addr, err := netip.ParseAddr(v)
+	if err != nil || addr.Zone() != "" {
+		return nil, fmt.Errorf("无效的客户端 IP 地址")
+	}
+	return &addr, nil
+}
+
+func IPValue(v *netip.Addr) string {
+	if v == nil {
+		return ""
+	}
+	return v.String()
 }
 
 // Int8 构造可空 int8,非正数按可选 ID 或过滤条件缺省处理。
@@ -112,6 +132,18 @@ func NumericScale(v float64, scale int) (pgtype.Numeric, error) {
 	}
 	var n pgtype.Numeric
 	if err := n.Scan(strconv.FormatFloat(v, 'f', scale, 64)); err != nil {
+		return pgtype.Numeric{}, err
+	}
+	return n, nil
+}
+
+// NumericFloat64 converts a finite number at a JSON or Go boundary to PostgreSQL numeric without imposing a scale.
+func NumericFloat64(v float64) (pgtype.Numeric, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return pgtype.Numeric{}, fmt.Errorf("数值不是有限数字: %v", v)
+	}
+	var n pgtype.Numeric
+	if err := n.Scan(strconv.FormatFloat(v, 'g', -1, 64)); err != nil {
 		return pgtype.Numeric{}, err
 	}
 	return n, nil

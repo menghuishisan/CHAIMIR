@@ -8,17 +8,14 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"uuid"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
-	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
-	"chaimir/pkg/snowflake"
 	"chaimir/pkg/textx"
-
-	"github.com/google/uuid"
 )
 
 const (
@@ -27,18 +24,15 @@ const (
 )
 
 // enqueueTenantProvision 在租户创建事务内保存跨模块初始化事件。
-func enqueueTenantProvision(ctx context.Context, tx TxStore, ids snowflake.Generator, item Tenant) error {
+func enqueueTenantProvision(ctx context.Context, tx TxStore, item Tenant) error {
 	if item.ID <= 0 || item.DeployMode <= 0 {
 		return apperr.ErrInternal
 	}
 	traceID := strings.TrimSpace(logging.TraceFromContext(ctx))
 	if traceID == "" {
-		traceID = uuid.NewString()
+		traceID = uuid.New().String()
 	}
-	err := tx.CreateTenantProvisionOutbox(ctx, TenantProvisionOutbox{
-		ID: ids.Generate(), TenantID: item.ID, DeployMode: item.DeployMode,
-		TraceID: traceID, ProvisionedAt: timex.Now(),
-	})
+	err := tx.CreateTenantProvisionOutbox(ctx, item.ID, traceID)
 	if err != nil {
 		return apperr.ErrInternal.WithCause(fmt.Errorf("保存新租户初始化事件失败: %w", err))
 	}
@@ -65,17 +59,17 @@ func (s *Service) RunTenantProvisionOutboxOnce(ctx context.Context) error {
 		}); err != nil {
 			return errors.Join(append(failures, fmt.Errorf("领取新租户初始化事件失败: %w", err))...)
 		}
-		if item.ID == 0 {
+		if item.TenantID == 0 {
 			break
 		}
 		if item.Status == tenantProvisionOutboxExhausted {
 			logging.ErrorContext(logging.WithTrace(ctx, item.TraceID), "tenant provision outbox exhausted", errors.New(item.LastError),
-				slog.Int64("tenant_id", item.TenantID), slog.Int64("outbox_id", item.ID))
+				slog.Int64("tenant_id", item.TenantID))
 			continue
 		}
 		if err := s.publishTenantProvisionOutbox(ctx, item, maxAttempts, lease); err != nil {
 			failures = append(failures, err)
-			logging.ErrorContext(ctx, "tenant provision outbox publish failed", err, slog.Int64("tenant_id", item.TenantID), slog.Int64("outbox_id", item.ID))
+			logging.ErrorContext(ctx, "tenant provision outbox publish failed", err, slog.Int64("tenant_id", item.TenantID))
 		}
 	}
 	return errors.Join(failures...)
@@ -85,8 +79,8 @@ func (s *Service) RunTenantProvisionOutboxOnce(ctx context.Context) error {
 func (s *Service) publishTenantProvisionOutbox(ctx context.Context, item TenantProvisionOutbox, maxAttempts int32, retryDelay time.Duration) error {
 	eventCtx := logging.WithTrace(ctx, item.TraceID)
 	event := contracts.TenantProvisionedEvent{
-		EventID: ids.Format(item.ID), TenantID: item.TenantID, TraceID: item.TraceID,
-		DeployMode: item.DeployMode, ProvisionedAt: item.ProvisionedAt,
+		EventID: ids.Format(item.TenantID), TenantID: item.TenantID, TraceID: item.TraceID,
+		DeployMode: item.DeployMode, ProvisionedAt: item.CreatedAt,
 	}
 	if err := s.bus.Publish(eventCtx, contracts.SubjectTenantProvisioned, event); err != nil {
 		return apperr.ErrInternal.WithCause(errors.Join(
@@ -95,7 +89,7 @@ func (s *Service) publishTenantProvisionOutbox(ctx context.Context, item TenantP
 		))
 	}
 	return s.store.PrivilegedTx(eventCtx, func(ctx context.Context, tx TxStore) error {
-		return tx.MarkTenantProvisionOutboxPublished(ctx, item.ID, item.LeaseToken)
+		return tx.MarkTenantProvisionOutboxPublished(ctx, item.TenantID, item.LeaseToken)
 	})
 }
 
@@ -103,7 +97,7 @@ func (s *Service) publishTenantProvisionOutbox(ctx context.Context, item TenantP
 func (s *Service) recordTenantProvisionFailure(ctx context.Context, item TenantProvisionOutbox, cause error, maxAttempts int32, retryDelay time.Duration) error {
 	detail := textx.TruncateRunes(logging.ErrorText(cause), tenantProvisionFailureDetailLimit)
 	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		return tx.MarkTenantProvisionOutboxFailed(ctx, item.ID, detail, item.LeaseToken, maxAttempts, retryDelay)
+		return tx.MarkTenantProvisionOutboxFailed(ctx, item.TenantID, detail, item.LeaseToken, maxAttempts, retryDelay)
 	}); err != nil {
 		return fmt.Errorf("保存新租户初始化事件失败状态: %w", err)
 	}

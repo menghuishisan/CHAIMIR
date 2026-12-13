@@ -9,7 +9,6 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/auth"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
@@ -71,27 +70,24 @@ func (s *Service) ReplaceUsageRefs(ctx context.Context, tenantID int64, sourceSc
 		return apperr.ErrContentInvalid
 	}
 	seen := map[string]struct{}{}
-	next := make([]UsageRef, 0, len(refs))
-	if err := s.store.UsageTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		for _, ref := range refs {
-			if !validCode(ref.ItemCode) || !validVersion(ref.ItemVersion) {
-				return apperr.ErrContentInvalid
-			}
-			key := ref.ItemCode + "\x00" + ref.ItemVersion
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			item, err := tx.GetPublishedItemForUsage(ctx, tenantID, ref.ItemCode, ref.ItemVersion)
-			if db.IsNoRows(err) {
-				return apperr.ErrContentVersionNotPublished
-			}
-			if err != nil {
-				return err
-			}
-			next = append(next, UsageRef{ID: s.ids.Generate(), TenantID: tenantID, ItemID: item.ID, ItemCode: item.Code, ItemVersion: item.Version, SourceScope: sourceScope, SourceRef: sourceRef})
+	next := make([]contracts.ContentItemRef, 0, len(refs))
+	for _, ref := range refs {
+		if !validCode(ref.ItemCode) || !validVersion(ref.ItemVersion) {
+			return apperr.ErrContentInvalid
 		}
-		return tx.ReplaceUsageRefs(ctx, tenantID, sourceScope, sourceRef, next)
+		key := ref.ItemCode + ":" + ref.ItemVersion
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		next = append(next, ref)
+	}
+	if err := s.store.UsageTx(ctx, tenantID, sourceScope, sourceRef, func(ctx context.Context, tx TxStore) error {
+		itemIDs, err := tx.ResolveUsageItems(ctx, tenantID, next)
+		if err != nil {
+			return err
+		}
+		return tx.ReplaceUsageRefs(ctx, tenantID, sourceScope, sourceRef, itemIDs)
 	}); err != nil {
 		return apperr.AsAppError(err)
 	}
@@ -153,11 +149,11 @@ func (s *Service) SystemImportContent(ctx context.Context, req contracts.Content
 	if err != nil {
 		return contracts.ContentItemSnapshot{}, err
 	}
-	item := ItemWithBody{Item: Item{ID: s.ids.Generate(), TenantID: tenantID, Code: httpReq.Code, Version: httpReq.Version, Type: httpReq.Type, Title: httpReq.Title, CategoryID: httpReq.CategoryID.Int64(), Difficulty: httpReq.Difficulty, Tags: httpReq.Tags, KnowledgePoints: httpReq.KnowledgePoints, AuthorID: httpReq.AuthorID.Int64(), AuthorType: httpReq.AuthorType, Visibility: httpReq.Visibility, Status: StatusDraft}, Body: body, SensitiveFields: httpReq.SensitiveFields}
+	item := ItemWithBody{ID: s.ids.Generate(), TenantID: tenantID, Code: httpReq.Code, Version: httpReq.Version, Type: httpReq.Type, Title: httpReq.Title, CategoryID: httpReq.CategoryID.Int64(), Difficulty: httpReq.Difficulty, Tags: httpReq.Tags, KnowledgePoints: httpReq.KnowledgePoints, AuthorID: httpReq.AuthorID.Int64(), AuthorType: httpReq.AuthorType, Visibility: httpReq.Visibility, Status: StatusDraft, Body: body, SensitiveFields: httpReq.SensitiveFields}
 	if httpReq.AutoPublish {
 		item.Status = StatusPublished
 	}
-	item.VersionHash, err = versionHash(item.Item, item.Body, item.SensitiveFields)
+	item.VersionHash, err = VersionHash(item.Item, item.Body, item.SensitiveFields)
 	if err != nil {
 		return contracts.ContentItemSnapshot{}, apperr.ErrContentBodyInvalid.WithCause(err)
 	}
@@ -171,7 +167,7 @@ func (s *Service) SystemImportContent(ctx context.Context, req contracts.Content
 			if err != nil {
 				return err
 			}
-			hash, err := versionHash(created.Item, created.Body, created.SensitiveFields)
+			hash, err := VersionHash(created.Item, created.Body, created.SensitiveFields)
 			if err != nil {
 				return apperr.ErrContentBodyInvalid.WithCause(err)
 			}
@@ -207,5 +203,5 @@ func (s *Service) SystemImportContentFromHTTP(ctx context.Context, req SystemImp
 	if err != nil {
 		return ItemSnapshotDTO{}, err
 	}
-	return ItemSnapshotDTO{ItemDTO: ItemDTO{Code: snapshot.ItemCode, Version: snapshot.ItemVersion, Type: snapshot.Type, Title: snapshot.Title, Difficulty: snapshot.Difficulty, Visibility: snapshot.Visibility, Tags: snapshot.Tags, KnowledgePoints: snapshot.KnowledgePoints, VersionHash: snapshot.VersionHash, Status: snapshot.Status}, Body: snapshot.Body}, nil
+	return ItemSnapshotDTO{Code: snapshot.ItemCode, Version: snapshot.ItemVersion, Type: snapshot.Type, Title: snapshot.Title, Difficulty: snapshot.Difficulty, Visibility: snapshot.Visibility, Tags: snapshot.Tags, KnowledgePoints: snapshot.KnowledgePoints, VersionHash: snapshot.VersionHash, Status: snapshot.Status, Body: snapshot.Body}, nil
 }

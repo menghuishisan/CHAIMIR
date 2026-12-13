@@ -41,22 +41,18 @@ type TxStore interface {
 	EvaluateAlert(context.Context, AlertObservation) error
 	ClaimAlertNotifications(context.Context, int32, int32, int64, time.Time) ([]AlertNotification, error)
 	FinishAlertNotification(context.Context, int64, int64, bool, string) error
-	CreateAlertRule(context.Context, int64, AlertRuleRequest) (AlertRuleDTO, error)
-	ListAlertRules(context.Context, int16, int64) ([]AlertRuleDTO, error)
-	UpdateAlertRule(context.Context, int64, AlertRuleRequest) (AlertRuleDTO, error)
+	CreateAlertRule(context.Context, int64, int64, AlertRuleRequest) (AlertRuleDTO, error)
+	ListAlertRules(context.Context, int64) ([]AlertRuleDTO, error)
+	UpdateAlertRule(context.Context, int64, int64, AlertRuleRequest) (AlertRuleDTO, error)
 	CreateAlertEvent(context.Context, int64, int64, int64, int16, string) (AlertEventDTO, error)
 	ListAlertEvents(context.Context, int16, int16, int64, int, int) ([]AlertEventDTO, int64, error)
 	CountAlertEventsByStatus(context.Context, int16, int64) (pagex.FacetGroup, error)
 	HandleAlertEvent(context.Context, int64, int64, int16, int64) (AlertEventDTO, error)
-	ListPlatformStatistics(context.Context, int16, int64, string, string) ([]StatisticsDTO, error)
-	UpsertPlatformStatistics(context.Context, int64, int16, int64, string, map[string]any) (StatisticsDTO, error)
+	ListPlatformStatistics(context.Context, int64, string, string) ([]StatisticsDTO, error)
+	UpsertPlatformStatistics(context.Context, int64, string, statisticsMetrics) (StatisticsDTO, error)
 	CreateBackupRecord(context.Context, int64, BackupRecordCreate) (BackupRecordDTO, error)
 	ListBackupRecords(context.Context, int16, int, int) ([]BackupRecordDTO, int64, error)
 	CountBackupRecordsByStatus(context.Context) (pagex.FacetGroup, error)
-	CreateAuditExportRequest(context.Context, AuditExportRequest) (AuditExportRequest, error)
-	ListDueAuditExportRequests(context.Context, time.Time, int32) ([]AuditExportRequest, error)
-	SetAuditExportRequestNextCheck(context.Context, int64, int64, time.Time) (AuditExportRequest, error)
-	DeleteAuditExportRequest(context.Context, int64, int64) error
 }
 
 type store struct{ database *db.DB }

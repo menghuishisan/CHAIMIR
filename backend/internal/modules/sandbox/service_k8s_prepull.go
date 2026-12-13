@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/workload"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
@@ -30,11 +31,9 @@ const prepullCompositionDigestAnnotation = "chaimir.io/composition-digest"
 
 // PrepullComposition 等待本轮已受理 DaemonSet 的完整镜像闭包就绪；对象或执行版本改变即失败。
 func (o *K8sOrchestrator) PrepullComposition(ctx context.Context, attempt CompositionPrepull, target PrepullTarget, specs []PrepullImageSpec, progress func(PrepullResult) error) (PrepullResult, error) {
-	compositionDigest := attempt.CompositionDigest
 	if !validPrepullAttempt(attempt) || attempt.TargetKey != target.Key || len(target.Nodes) == 0 {
 		return PrepullResult{}, fmt.Errorf("预拉取镜像编号或组合摘要无效")
 	}
-	imageURLs := prepullImageURLs(specs)
 	ds := o.prepullDaemonSet(attempt, target, specs)
 	cs := o.client.Clientset()
 	client := cs.AppsV1().DaemonSets(o.cfg.PrepullNamespace)
@@ -88,16 +87,9 @@ func (o *K8sOrchestrator) PrepullComposition(ctx context.Context, attempt Compos
 			return PrepullResult{DaemonSet: ds.Name}, fmt.Errorf("预拉取 DaemonSet %s 的对象或执行版本已改变", ds.Name)
 		}
 		detail, err := jsonBytes(map[string]any{
-			"desired_nodes":       current.Status.DesiredNumberScheduled,
-			"ready_nodes":         current.Status.NumberReady,
-			"daemonset":           ds.Name,
 			"generation":          current.Generation,
 			"observed_generation": current.Status.ObservedGeneration,
 			"uid":                 current.UID,
-			"composition_digest":  compositionDigest,
-			"image_count":         len(imageURLs),
-			"images":              imageURLs,
-			"target_key":          attempt.TargetKey,
 			"nodes":               target.Nodes,
 		})
 		if err != nil {
@@ -125,7 +117,7 @@ func (o *K8sOrchestrator) PrepullComposition(ctx context.Context, attempt Compos
 			failure = containerRuntimeFailureFromPods(ownedPods)
 		}
 		if failure != nil {
-			detail, encodeErr := jsonBytes(map[string]any{"error": logging.SanitizeError(failure.Error()), "daemonset": ds.Name})
+			detail, encodeErr := jsonBytes(map[string]any{"error": logging.SanitizeError(failure.Error())})
 			if encodeErr != nil {
 				return result, fmt.Errorf("编码预拉取失败详情失败: %w", encodeErr)
 			}
@@ -184,7 +176,7 @@ func (o *K8sOrchestrator) DeletePrepullDaemonSet(ctx context.Context, attempt Co
 	if err != nil {
 		return err
 	}
-	deadline, err := time.Parse(time.RFC3339Nano, current.Annotations["chaimir.io/cleanup-after"])
+	deadline, err := timex.ParseRFC3339(current.Annotations["chaimir.io/cleanup-after"])
 	if err != nil || !deadline.After(attempt.StartedAt) {
 		return fmt.Errorf("预拉取对象 %s 清理截止时间无效", current.Name)
 	}
@@ -235,7 +227,7 @@ func (o *K8sOrchestrator) cleanupExpiredPrepullDaemonSets(ctx context.Context) e
 	}
 	var failures []error
 	for _, object := range objects.Items {
-		deadline, err := time.Parse(time.RFC3339Nano, object.Annotations["chaimir.io/cleanup-after"])
+		deadline, err := timex.ParseRFC3339(object.Annotations["chaimir.io/cleanup-after"])
 		if err != nil {
 			failures = append(failures, fmt.Errorf("预拉取对象 %s 缺少有效清理截止时间", object.Name))
 			continue
@@ -243,7 +235,7 @@ func (o *K8sOrchestrator) cleanupExpiredPrepullDaemonSets(ctx context.Context) e
 		if time.Now().Before(deadline) {
 			continue
 		}
-		started, err := time.Parse(time.RFC3339Nano, object.Annotations["chaimir.io/prepull-started-at"])
+		started, err := timex.ParseRFC3339(object.Annotations["chaimir.io/prepull-started-at"])
 		if err != nil {
 			failures = append(failures, err)
 			continue
@@ -411,8 +403,8 @@ func prepullVolumes(containers []corev1.Container) []corev1.Volume {
 	for _, container := range containers {
 		for _, mount := range container.VolumeMounts {
 			volumes = append(volumes, corev1.Volume{
-				Name:         mount.Name,
-				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+				Name:     mount.Name,
+				EmptyDir: &corev1.EmptyDirVolumeSource{},
 			})
 		}
 	}

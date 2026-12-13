@@ -20,9 +20,9 @@ func UTC(t time.Time) time.Time {
 	return t.UTC()
 }
 
-// ParseRFC3339 解析 API 机器时间并归一到 UTC。
+// ParseRFC3339 解析含可选小数秒的 RFC3339 机器时间并归一到 UTC。
 func ParseRFC3339(value string) (time.Time, error) {
-	parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(value))
+	parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
 	if err != nil {
 		return time.Time{}, err
 	}

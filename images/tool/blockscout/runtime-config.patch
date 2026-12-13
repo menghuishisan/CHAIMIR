@@ -1,0 +1,10 @@
+--- a/config/runtime.exs
++++ b/config/runtime.exs
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: LicenseRef-Blockscout
+ import Config
+ 
++config :tzdata, :autoupdate, :disabled
++
+ [__DIR__ | ~w(config_helper.exs)]
+ |> Path.join()

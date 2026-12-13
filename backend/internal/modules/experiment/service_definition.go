@@ -171,10 +171,7 @@ func (s *Service) studentCheckpointFaces(ctx context.Context, tenantID int64, it
 	}
 	out := make(map[string]contracts.ContentItemSnapshot, len(refs))
 	for start := 0; start < len(refs); start += 100 {
-		end := start + 100
-		if end > len(refs) {
-			end = len(refs)
-		}
+		end := min(start+100, len(refs))
 		batch, err := s.content.BatchGetContentFace(ctx, tenantID, refs[start:end])
 		if err != nil {
 			return nil, apperr.ErrExperimentInvalid.WithCause(err)
@@ -326,11 +323,11 @@ func (s *Service) PublishExperiment(ctx context.Context, experimentID int64) (Ex
 	if err := validatePublishResult(result); err != nil {
 		return ExperimentDTO{}, err
 	}
+	digests := make([]string, 0, len(item.Components.Envs))
 	if len(item.Components.Envs) > 0 {
 		if s.sandbox == nil {
 			return ExperimentDTO{}, apperr.ErrExperimentSandboxUnavailable
 		}
-		digests := make([]string, 0, len(item.Components.Envs))
 		for _, env := range item.Components.Envs {
 			digests = append(digests, env.CompositionSnapshot.Digest)
 		}
@@ -340,6 +337,11 @@ func (s *Service) PublishExperiment(ctx context.Context, experimentID int64) (Ex
 	}
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
+		if len(digests) > 0 {
+			if err := s.sandbox.ValidateCompositionPublication(ctx, id.TenantID, digests); err != nil {
+				return apperr.ErrExperimentSandboxUnavailable.WithCause(err)
+			}
+		}
 		item, err = tx.PublishExperimentIfUnchanged(ctx, id.TenantID, experimentID, item.UpdatedAt)
 		if err != nil {
 			return err

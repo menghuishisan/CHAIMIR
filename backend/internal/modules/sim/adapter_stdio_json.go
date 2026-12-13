@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"uuid"
 
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/ids"
@@ -18,9 +19,8 @@ import (
 	platformk8s "chaimir/internal/platform/k8s"
 	platformredis "chaimir/internal/platform/redis"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/limitio"
-
-	"github.com/google/uuid"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -102,14 +102,6 @@ func newStdioJSONAdapter(k8sClient *platformk8s.Client, cfg config.SimBackendCon
 // Descriptor 返回教师端可以安全选择的计算能力,不暴露镜像和集群配置。
 func (a *StdioJSONAdapter) Descriptor() BackendAdapterDescriptor {
 	return BackendAdapterDescriptor{Code: a.profile.Code, Name: a.profile.Name, Protocol: a.profile.Protocol, Description: a.profile.Description}
-}
-
-// ValidateConfig 拒绝包级自由配置,执行边界只能来自部署能力目录。
-func (a *StdioJSONAdapter) ValidateConfig(value map[string]any) error {
-	if len(value) != 0 {
-		return fmt.Errorf("stdio-json 后端计算能力不接受自定义配置")
-	}
-	return nil
 }
 
 // Serve 独占会话执行权，在隔离容器中执行命令并推送快照。
@@ -264,7 +256,7 @@ func (a *StdioJSONAdapter) Preview(ctx context.Context, pkg Package, runID int64
 
 func (a *StdioJSONAdapter) previewLocked(ctx context.Context, pkg Package, runID int64, execution *stdioJSONExecution, bundle *ExecutionBundle, frameCount int) (PreviewResult, error) {
 	session := SessionWithPackage{
-		Session:    Session{ID: runID, InitParams: map[string]any{}, Seed: previewSeed},
+		ID: runID, InitParams: map[string]any{}, Seed: previewSeed,
 		ScaleLimit: pkg.ScaleLimit,
 	}
 	if err := a.prepareSession(ctx, session, execution); err != nil {
@@ -300,9 +292,9 @@ func (a *StdioJSONAdapter) withExecution(ctx context.Context, scope string, run 
 	return a.locker.WithLease(ctx, "sim.execution:"+scope, time.Duration(a.cfg.SessionLeaseDurationSeconds)*time.Second, func(ctx context.Context) (runErr error) {
 		var failures []error
 		for _, namespace := range items.Items {
-			desired := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace.Name, Labels: map[string]string{
+			desired := &corev1.Namespace{Name: namespace.Name, Labels: map[string]string{
 				"chaimir.io/managed-by": "chaimir-backend", "chaimir.io/sim": "true", "chaimir.io/execution-scope": scope,
-			}}}
+			}}
 			if !strings.HasPrefix(namespace.Name, "sim-") || namespace.UID == "" || namespace.Namespace != "" {
 				failures = append(failures, fmt.Errorf("历史仿真命名空间身份无效: %s", namespace.Name))
 				continue
@@ -342,7 +334,7 @@ func (a *StdioJSONAdapter) withExecution(ctx context.Context, scope string, run 
 // decodePreviewResponse 严格校验容器响应、明确终态和请求数量，再复用教学帧协议校验。
 func decodePreviewResponse(raw []byte, frameCount int, pkg Package) (PreviewResult, error) {
 	var response runnerVerifyResponse
-	if err := jsonx.DecodeStrictKnownFields(raw, &response); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &response); err != nil {
 		return PreviewResult{}, fmt.Errorf("隔离预览输出无效: %w", err)
 	}
 	if !response.OK {
@@ -408,7 +400,7 @@ func (a *StdioJSONAdapter) prepareSession(ctx context.Context, session SessionWi
 		if len(items.Items) >= a.cfg.MaxConcurrentSessionsPerTenant {
 			return apperr.ErrSimBackendComputeUnavailable.WithCause(fmt.Errorf("租户仿真环境达到上限: tenant_id=%d limit=%d", session.TenantID, a.cfg.MaxConcurrentSessionsPerTenant))
 		}
-		desired := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace, Labels: namespaceLabels}}
+		desired := &corev1.Namespace{Name: namespace, Labels: namespaceLabels}
 		accepted, err := a.k8s.Clientset().CoreV1().Namespaces().Create(ctx, desired, metav1.CreateOptions{})
 		if err != nil {
 			return err
@@ -428,7 +420,7 @@ func (a *StdioJSONAdapter) prepareSession(ctx context.Context, session SessionWi
 		return err
 	}
 	automount := false
-	serviceAccount := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: stdioJSONServiceAccount, Namespace: namespace, Labels: podLabels}, AutomountServiceAccountToken: &automount}
+	serviceAccount := &corev1.ServiceAccount{Name: stdioJSONServiceAccount, Namespace: namespace, Labels: podLabels, AutomountServiceAccountToken: &automount}
 	acceptedAccount, err := a.k8s.Clientset().CoreV1().ServiceAccounts(namespace).Create(ctx, serviceAccount, metav1.CreateOptions{})
 	if err != nil {
 		return fmt.Errorf("创建后端仿真 ServiceAccount 失败: %w", err)
@@ -439,7 +431,7 @@ func (a *StdioJSONAdapter) prepareSession(ctx context.Context, session SessionWi
 	if acceptedAccount.AutomountServiceAccountToken == nil || *acceptedAccount.AutomountServiceAccountToken || len(acceptedAccount.ImagePullSecrets) != 0 {
 		return fmt.Errorf("后端仿真 ServiceAccount 的凭据策略与请求不一致")
 	}
-	policy := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "deny-all", Namespace: namespace, Labels: podLabels}, Spec: networkingv1.NetworkPolicySpec{PodSelector: metav1.LabelSelector{}, PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress}}}
+	policy := &networkingv1.NetworkPolicy{Name: "deny-all", Namespace: namespace, Labels: podLabels, Spec: networkingv1.NetworkPolicySpec{PodSelector: metav1.LabelSelector{}, PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress}}}
 	acceptedPolicy, err := a.k8s.Clientset().NetworkingV1().NetworkPolicies(namespace).Create(ctx, policy, metav1.CreateOptions{})
 	if err != nil {
 		return fmt.Errorf("创建后端仿真网络隔离策略失败: %w", err)
@@ -532,7 +524,7 @@ func (a *StdioJSONAdapter) sessionPod(namespace string, labels map[string]string
 	}
 	sizeLimit := a.limits[corev1.ResourceEphemeralStorage]
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: stdioJSONPod, Namespace: namespace, Labels: labels},
+		Name: stdioJSONPod, Namespace: namespace, Labels: labels,
 		Spec: corev1.PodSpec{
 			AutomountServiceAccountToken:  &automount,
 			EnableServiceLinks:            &automount,
@@ -544,8 +536,8 @@ func (a *StdioJSONAdapter) sessionPod(namespace string, labels map[string]string
 			Tolerations:                   stdioJSONTolerations(a.sandbox.SandboxNodeTolerations),
 			SecurityContext:               &corev1.PodSecurityContext{RunAsNonRoot: &nonRoot, FSGroup: &fsGroup, SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
 			Volumes: []corev1.Volume{{
-				Name:         stdioJSONWorkVolume,
-				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: &sizeLimit}},
+				Name:     stdioJSONWorkVolume,
+				EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: &sizeLimit},
 			}},
 			Containers: []corev1.Container{{
 				Name:            stdioJSONContainer,
@@ -756,7 +748,7 @@ func (a *StdioJSONAdapter) execRunner(ctx context.Context, execution *stdioJSONE
 		return runnerFrame{}, err
 	}
 	var response runnerSnapshotResponse
-	if err := jsonx.DecodeStrictKnownFields(raw, &response); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &response); err != nil {
 		return runnerFrame{}, fmt.Errorf("隔离执行输出无效: %w", err)
 	}
 	if !response.OK {
@@ -888,7 +880,7 @@ func validateBackendStateScale(state map[string]any, scaleLimit map[string]any) 
 
 // 每次执行独占资源名,过期持有者只能清理本次资源,不能删掉新执行的命名空间。
 func (a *StdioJSONAdapter) namespace() string {
-	return a.cfg.NamespacePrefix + strings.ReplaceAll(uuid.NewString(), "-", "")[:22]
+	return a.cfg.NamespacePrefix + strings.ReplaceAll(uuid.New().String(), "-", "")[:22]
 }
 
 // stdioJSONResources 把已在启动配置层校验过的 quantity 转为 Pod 资源对象。

@@ -18,14 +18,17 @@ description: 通用 CLI 与平台网络诊断基座，不包含链动作代理�
 source:
   type: build-base
 upstream:
-  image: alpine:3.23
-  version: "3.23"
-  digest: sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+  image: alpine:3.25
+  version: "3.25"
+  digest: sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   reuse_policy: thin-wrapper
 data_driven: false
 capabilities:
-  - toolchain-base
-  - blockchain-cli-tooling
+  provides:
+    - name: toolchain-base
+      version: "1"
+    - name: blockchain-cli-tooling
+      version: "1"
 ports: []
 security:
   run_as_non_root: true

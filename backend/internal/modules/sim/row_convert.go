@@ -9,30 +9,24 @@ import (
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+	pkgcrypto "chaimir/pkg/crypto"
+	"chaimir/pkg/jsonvalue"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // packageFromRow 转换平台级仿真包行。
 func packageFromRow(row sqlcgen.SimPackage) (Package, error) {
+	bundleHash, err := pkgcrypto.SHA256HexFromBytes(row.BundleHash)
+	if err != nil {
+		return Package{}, apperr.ErrSimPackageDataCorrupt.WithCause(fmt.Errorf("仿真包 %d 的 bundle_hash 数据异常: %w", row.ID, err))
+	}
 	compute, err := packageCompute(row.AuthorType)
 	if err != nil {
 		return Package{}, err
 	}
-	scale, err := jsonx.ObjectMapStrict(row.ScaleLimit)
-	if err != nil {
-		return Package{}, apperr.ErrSimPackageDataCorrupt.WithCause(fmt.Errorf("仿真包 %d 的 scale_limit 数据异常: %w", row.ID, err))
-	}
-	backendConfig, err := jsonx.ObjectMapStrict(row.BackendConfig)
-	if err != nil {
-		return Package{}, apperr.ErrSimPackageDataCorrupt.WithCause(fmt.Errorf("仿真包 %d 的 backend_config 数据异常: %w", row.ID, err))
-	}
 	interactionSchema, err := decodeInteractionSchema(row.InteractionSchema)
 	if err != nil {
 		return Package{}, apperr.ErrSimPackageDataCorrupt.WithCause(fmt.Errorf("仿真包 %d 的 interaction_schema 数据异常: %w", row.ID, err))
-	}
-	codeTrace, err := decodeCodeTraceAudit(row.CodeTrace)
-	if err != nil {
-		return Package{}, apperr.ErrSimPackageDataCorrupt.WithCause(fmt.Errorf("仿真包 %d 的 code_trace 数据异常: %w", row.ID, err))
 	}
 	return Package{
 		ID:                row.ID,
@@ -41,14 +35,12 @@ func packageFromRow(row sqlcgen.SimPackage) (Package, error) {
 		Name:              row.Name,
 		Category:          row.Category,
 		Compute:           compute,
-		ScaleLimit:        scale,
+		ScaleLimit:        scaleLimitFromStorage(row.MaxNodes, row.MaxTick, row.MaxEvents),
 		BundleKey:         row.BundleKey,
-		BundleHash:        row.BundleHash,
+		BundleHash:        bundleHash,
 		Entry:             pgtypex.TextValue(row.Entry),
 		BackendAdapter:    pgtypex.TextValue(row.BackendAdapter),
-		BackendConfig:     backendConfig,
 		InteractionSchema: interactionSchema,
-		CodeTrace:         codeTrace,
 		AuthorType:        row.AuthorType,
 		AuthorID:          pgtypex.Int8Value(row.AuthorID),
 		Status:            row.Status,
@@ -61,9 +53,9 @@ func packageFromRow(row sqlcgen.SimPackage) (Package, error) {
 func packageFromPreviewRow(row sqlcgen.ClaimSimPackagesForPreviewRow) (Package, error) {
 	pkg, err := packageFromRow(sqlcgen.SimPackage{
 		ID: row.ID, Code: row.Code, Version: row.Version, Name: row.Name, Category: row.Category,
-		ScaleLimit: row.ScaleLimit, BundleKey: row.BundleKey, BundleHash: row.BundleHash,
-		Entry: row.Entry, BackendAdapter: row.BackendAdapter, BackendConfig: row.BackendConfig,
-		InteractionSchema: row.InteractionSchema, CodeTrace: row.CodeTrace, AuthorType: row.AuthorType,
+		MaxNodes: row.MaxNodes, MaxTick: row.MaxTick, MaxEvents: row.MaxEvents, BundleKey: row.BundleKey, BundleHash: row.BundleHash,
+		Entry: row.Entry, BackendAdapter: row.BackendAdapter,
+		InteractionSchema: row.InteractionSchema, AuthorType: row.AuthorType,
 		AuthorID: row.AuthorID, Status: row.Status, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 	})
 	if err != nil {
@@ -76,7 +68,7 @@ func packageFromPreviewRow(row sqlcgen.ClaimSimPackagesForPreviewRow) (Package, 
 }
 
 // reviewFromFields 转换审核记录并解析审核报告。
-func reviewFromFields(id, packageID, submitterID int64, previewReport []byte, reviewerID pgtype.Int8, result int16, comment pgtype.Text, createdAt, updatedAt pgtype.Timestamptz) (Review, error) {
+func reviewFromFields(id, packageID, submitterID int64, previewReport []byte, reviewerID pgtype.Int8, result int16, comment pgtype.Text, submittedAt, reviewedAt pgtype.Timestamptz) (Review, error) {
 	report, err := reportFromJSON(previewReport)
 	if err != nil {
 		return Review{}, apperr.ErrSimReviewDataCorrupt.WithCause(fmt.Errorf("审核记录 %d 的预览报告数据异常: %w", id, err))
@@ -89,14 +81,14 @@ func reviewFromFields(id, packageID, submitterID int64, previewReport []byte, re
 		ReviewerID:    pgtypex.Int8Value(reviewerID),
 		Result:        result,
 		Comment:       pgtypex.TextValue(comment),
-		CreatedAt:     timex.FromTimestamptz(createdAt),
-		UpdatedAt:     timex.FromTimestamptz(updatedAt),
+		SubmittedAt:   timex.FromTimestamptz(submittedAt),
+		ReviewedAt:    timex.FromTimestamptz(reviewedAt),
 	}, nil
 }
 
 // reviewInfoFromRow 转换带包摘要的审核列表行。
 func reviewInfoFromRow(row sqlcgen.ListSimReviewsRow) (ReviewInfo, error) {
-	review, err := reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.CreatedAt, row.UpdatedAt)
+	review, err := reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.SubmittedAt, row.ReviewedAt)
 	if err != nil {
 		return ReviewInfo{}, err
 	}
@@ -108,7 +100,11 @@ func reviewInfoFromRow(row sqlcgen.ListSimReviewsRow) (ReviewInfo, error) {
 }
 
 // sessionFromRow 转换仿真会话行。
-func sessionFromRow(row sqlcgen.SimSession) (Session, error) {
+func sessionFromRow(row sqlcgen.GetSimSessionRow, sharedAccountIDs []int64) (Session, error) {
+	compute, err := packageCompute(row.AuthorType)
+	if err != nil {
+		return Session{}, err
+	}
 	params, err := jsonx.ObjectMapStrict(row.InitParams)
 	if err != nil {
 		return Session{}, apperr.ErrSimSessionDataCorrupt.WithCause(fmt.Errorf("仿真会话 %d 的 init_params 数据异常: %w", row.ID, err))
@@ -120,39 +116,33 @@ func sessionFromRow(row sqlcgen.SimSession) (Session, error) {
 		SourceRef:        row.SourceRef,
 		ScopeRef:         row.ScopeRef,
 		OwnerAccountID:   row.OwnerAccountID,
-		SharedAccountIDs: row.SharedAccountIds,
+		SharedAccountIDs: append([]int64{}, sharedAccountIDs...),
 		Seed:             row.Seed,
 		InitParams:       params,
-		Compute:          row.Compute,
+		Compute:          compute,
 		Status:           row.Status,
-		CreatedAt:        timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:        timex.FromTimestamptz(row.UpdatedAt),
 	}, nil
 }
 
 // sessionWithPackageFromRow 保留回放和隔离执行所需的包信息。
-func sessionWithPackageFromRow(row sqlcgen.GetSimSessionWithPackageRow) (SessionWithPackage, error) {
-	session, err := sessionFromRow(sqlcgen.SimSession{ID: row.ID, TenantID: row.TenantID, PackageID: row.PackageID, SourceRef: row.SourceRef, ScopeRef: row.ScopeRef, OwnerAccountID: row.OwnerAccountID, SharedAccountIds: row.SharedAccountIds, Seed: row.Seed, InitParams: row.InitParams, Compute: row.Compute, Status: row.Status, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt})
+func sessionWithPackageFromRow(row sqlcgen.GetSimSessionWithPackageRow, sharedAccountIDs []int64) (SessionWithPackage, error) {
+	session, err := sessionFromRow(sqlcgen.GetSimSessionRow{ID: row.ID, TenantID: row.TenantID, PackageID: row.PackageID, SourceRef: row.SourceRef, ScopeRef: row.ScopeRef, OwnerAccountID: row.OwnerAccountID, Seed: row.Seed, InitParams: row.InitParams, AuthorType: row.AuthorType, Status: row.Status}, sharedAccountIDs)
 	if err != nil {
 		return SessionWithPackage{}, err
-	}
-	scaleLimit, err := jsonx.ObjectMapStrict(row.ScaleLimit)
-	if err != nil {
-		return SessionWithPackage{}, apperr.ErrSimPackageDataCorrupt.WithCause(fmt.Errorf("仿真包 %d 的 scale_limit 数据异常: %w", row.PackageID, err))
-	}
-	backendConfig, err := jsonx.ObjectMapStrict(row.BackendConfig)
-	if err != nil {
-		return SessionWithPackage{}, apperr.ErrSimPackageDataCorrupt.WithCause(fmt.Errorf("仿真包 %d 的 backend_config 数据异常: %w", row.PackageID, err))
 	}
 	interactionSchema, err := decodeInteractionSchema(row.InteractionSchema)
 	if err != nil {
 		return SessionWithPackage{}, apperr.ErrSimPackageDataCorrupt.WithCause(fmt.Errorf("仿真包 %d 的 interaction_schema 数据异常: %w", row.PackageID, err))
 	}
+	bundleHash, err := pkgcrypto.SHA256HexFromBytes(row.BundleHash)
+	if err != nil {
+		return SessionWithPackage{}, apperr.ErrSimPackageDataCorrupt.WithCause(fmt.Errorf("仿真包 %d 的 bundle_hash 数据异常: %w", row.PackageID, err))
+	}
 	return SessionWithPackage{
 		Session: session, PackageCode: row.Code, PackageVersion: row.Version,
-		PackageName: row.Name, Category: row.Category, ScaleLimit: scaleLimit,
-		BundleKey: row.BundleKey, BundleHash: row.BundleHash, Entry: pgtypex.TextValue(row.Entry),
-		BackendAdapter: pgtypex.TextValue(row.BackendAdapter), BackendConfig: backendConfig,
+		PackageName: row.Name, Category: row.Category, ScaleLimit: scaleLimitFromStorage(row.MaxNodes, row.MaxTick, row.MaxEvents),
+		BundleKey: row.BundleKey, BundleHash: bundleHash, Entry: pgtypex.TextValue(row.Entry),
+		BackendAdapter:    pgtypex.TextValue(row.BackendAdapter),
 		InteractionSchema: interactionSchema, PackageStatus: row.PackageStatus,
 	}, nil
 }
@@ -163,12 +153,12 @@ func actionFromRow(row sqlcgen.SimActionLog) (Action, error) {
 	if err != nil {
 		return Action{}, apperr.ErrSimSessionDataCorrupt.WithCause(fmt.Errorf("仿真会话 %d 的操作记录 %d payload 数据异常: %w", row.SessionID, row.Seq, err))
 	}
-	return Action{ID: row.ID, TenantID: row.TenantID, SessionID: row.SessionID, Seq: row.Seq, AtTick: row.AtTick, EventType: row.EventType, Payload: payload, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}, nil
+	return Action{Seq: row.Seq, AtTick: row.AtTick, EventType: row.EventType, Payload: payload}, nil
 }
 
 // shareFromRow 转换分享码索引。
 func shareFromRow(row sqlcgen.SimShare) Share {
-	return Share{ID: row.ID, TenantID: row.TenantID, SessionID: row.SessionID, Code: row.Code, CreatedBy: row.CreatedBy, Status: row.Status, ExpireAt: timex.FromTimestamptz(row.ExpireAt), CreatedAt: timex.FromTimestamptz(row.CreatedAt), UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}
+	return Share{TenantID: row.TenantID, SessionID: row.SessionID, Code: row.Code, ExpireAt: timex.FromTimestamptz(row.ExpireAt)}
 }
 
 // reportFromJSON 解码审核报告。
@@ -177,7 +167,7 @@ func reportFromJSON(raw []byte) (ValidationReport, error) {
 	if len(raw) == 0 {
 		return out, nil
 	}
-	if err := jsonx.DecodeStrictKnownFields(raw, &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &out); err != nil {
 		return ValidationReport{}, err
 	}
 	return out, nil
@@ -189,20 +179,12 @@ func decodeInteractionSchema(raw []byte) (InteractionSchema, error) {
 		return normalizeInteractionSchema(InteractionSchema{}), nil
 	}
 	var out InteractionSchema
-	if err := jsonx.DecodeStrictKnownFields(raw, &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &out); err != nil {
 		return InteractionSchema{}, err
 	}
 	return normalizeInteractionSchema(out), nil
 }
 
-// decodeCodeTraceAudit 解码代码追踪审核摘要。
-func decodeCodeTraceAudit(raw []byte) (CodeTraceAudit, error) {
-	if len(raw) == 0 {
-		return CodeTraceAudit{}, nil
-	}
-	var out CodeTraceAudit
-	if err := jsonx.DecodeStrictKnownFields(raw, &out); err != nil {
-		return CodeTraceAudit{}, err
-	}
-	return out, nil
+func scaleLimitFromStorage(nodes, maxTick, maxEvents int32) map[string]any {
+	return map[string]any{"nodes": nodes, "max_tick": maxTick, "max_events": maxEvents}
 }

@@ -31,7 +31,7 @@ export interface QuestionCardProps {
 export function QuestionCard({ item, seq, value, onChange, onBlur, disabled }: QuestionCardProps) {
   const statement = itemStatement(item)
   const questionType = String(item.body?.q_type ?? '')
-  const headingId = questionHeadingId(item.id)
+  const headingId = questionHeadingId(String(item.seq))
   const typeLabel = theoryQuestionTypeLabel(questionType)
   const facts: string[] = []
   if (typeLabel) facts.push(typeLabel)
@@ -41,7 +41,7 @@ export function QuestionCard({ item, seq, value, onChange, onBlur, disabled }: Q
   return (
     // scroll-mt 让跳转后卡片顶部不贴着滚动区边缘
     <section
-      id={questionAnchorId(item.id)}
+      id={questionAnchorId(String(item.seq))}
       aria-labelledby={headingId}
       className="scroll-mt-4 rounded-lg bg-surface p-5 shadow-xs md:p-6"
     >
@@ -71,7 +71,7 @@ export function QuestionCard({ item, seq, value, onChange, onBlur, disabled }: Q
 
       <div className="mt-5">
         <TheoryAnswerControl
-          id={item.id}
+          id={String(item.seq)}
           body={item.body}
           headingId={headingId}
           value={value}

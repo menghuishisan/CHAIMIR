@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"strings"
+	"sync"
 	"time"
 
 	"chaimir/internal/contracts"
@@ -49,17 +50,18 @@ type objectStorage interface {
 
 // Service 承载 judge 模块业务编排,依赖 repo 接口和平台横切能力。
 type Service struct {
-	store         Store
-	ids           snowflake.Generator
-	cfg           config.JudgeConfig
-	hmacKey       []byte
-	objectStorage objectStorage
-	sandbox       contracts.SandboxService
-	content       contracts.ContentJudgeReadService
-	audit         audit.Writer
-	identity      contracts.IdentityService
-	bus           eventbus.Bus
-	wsHub         *ws.Hub
+	catalogReconcile sync.Map
+	store            Store
+	ids              snowflake.Generator
+	cfg              config.JudgeConfig
+	hmacKey          []byte
+	objectStorage    objectStorage
+	sandbox          contracts.SandboxService
+	content          contracts.ContentJudgeReadService
+	audit            audit.Writer
+	identity         contracts.IdentityService
+	bus              eventbus.Bus
+	wsHub            *ws.Hub
 }
 
 // ServiceDeps 是 judge service 的装配依赖集合。
@@ -465,30 +467,27 @@ func (j Judger) ExecutionSnapshot() (JudgeInputSnapshot, error) {
 	return JudgeInputSnapshot{
 		JudgerCode:          j.Code,
 		JudgerType:          j.Type,
-		JudgerVersion:       j.ExecutorRef,
 		SuiteArchiveName:    j.ResourceSpec.SuiteArchiveName,
 		CompositionSnapshot: j.ResourceSpec.CompositionSnapshot,
 		GenesisRef:          j.ResourceSpec.GenesisRef,
 		InitScriptRef:       j.ResourceSpec.InitScriptRef,
 		Command:             append([]string(nil), j.ResourceSpec.Command...),
 		ExecTarget:          strings.TrimSpace(j.ResourceSpec.ExecTarget),
-		ExecutionSidecars:   append([]workload.ComponentSpec(nil), j.ResourceSpec.ExecutionSidecars...),
-		TimeoutSec:          timeoutForSnapshot(j),
+		TimeoutSec:          j.TimeoutSec,
 	}, nil
 }
 
 // compileJudgerResourceSpec 将平台管理请求中的组合声明交给 M2 编译，并只返回可持久化的执行事实。
 func (s *Service) compileJudgerResourceSpec(ctx context.Context, req JudgerRequest, execution JudgerExecutionSpec) (JudgerResourceSpec, error) {
 	spec := JudgerResourceSpec{
-		GenesisRef:        strings.TrimSpace(execution.GenesisRef),
-		InitScriptRef:     strings.TrimSpace(execution.InitScriptRef),
-		Command:           append([]string(nil), execution.Command...),
-		ExecTarget:        strings.TrimSpace(execution.ExecTarget),
-		ExecutionSidecars: append([]workload.ComponentSpec(nil), execution.ExecutionSidecars...),
-		TimeoutSec:        execution.TimeoutSec,
-		MaxRetries:        execution.MaxRetries,
-		SuiteArchiveName:  strings.TrimSpace(execution.SuiteArchiveName),
-		Selftest:          maps.Clone(execution.Selftest),
+		GenesisRef:          strings.TrimSpace(execution.GenesisRef),
+		InitScriptRef:       strings.TrimSpace(execution.InitScriptRef),
+		Command:             append([]string(nil), execution.Command...),
+		ExecTarget:          strings.TrimSpace(execution.ExecTarget),
+		CompositionSnapshot: contracts.SandboxCompositionSnapshot{PrivateSidecars: execution.ExecutionSidecars},
+		MaxRetries:          execution.MaxRetries,
+		SuiteArchiveName:    strings.TrimSpace(execution.SuiteArchiveName),
+		Selftest:            maps.Clone(execution.Selftest),
 	}
 	if req.Status == JudgerStatusAvailable {
 		spec.DisabledReason = "判题器等待平台自检"
@@ -733,7 +732,6 @@ func judgeProgressTopic(tenantID, taskID int64) string {
 func normalizeJudgerRequest(req JudgerRequest) JudgerRequest {
 	req.Code = strings.TrimSpace(req.Code)
 	req.Name = strings.TrimSpace(req.Name)
-	req.ExecutorRef = strings.TrimSpace(req.ExecutorRef)
 	if req.Status == 0 {
 		req.Status = JudgerStatusDisabled
 	}

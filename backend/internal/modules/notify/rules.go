@@ -3,6 +3,7 @@ package notify
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -135,7 +136,7 @@ func validateSendRequest(req contracts.NotifySendRequest) (contracts.NotifySendR
 	if req.TenantID <= 0 || req.Type == "" || len(req.Receivers) == 0 {
 		return contracts.NotifySendRequest{}, apperr.ErrNotifyRequestInvalid
 	}
-	if req.RequestID != "" && !auth.ValidSourceRef(req.RequestID) {
+	if len(req.RequestID) > 128 || !auth.ValidSourceRef(req.RequestID) {
 		return contracts.NotifySendRequest{}, apperr.ErrNotifyRequestInvalid
 	}
 	if req.Link != "" && !linkPattern.MatchString(req.Link) {
@@ -156,6 +157,7 @@ func validateSendRequest(req contracts.NotifySendRequest) (contracts.NotifySendR
 		seen[id] = struct{}{}
 		out = append(out, id)
 	}
+	slices.Sort(out)
 	req.Receivers = out
 	return req, nil
 }

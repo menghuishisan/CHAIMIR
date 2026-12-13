@@ -60,7 +60,7 @@ func (s *Service) HandleGradeUpdated(ctx context.Context, evt contracts.Teaching
 			if err := tx.LockGradeStudentScope(ctx, evt.TenantID, evt.StudentID); err != nil {
 				return err
 			}
-			_, err := s.recomputeStudentWarningsTx(ctx, tx, evt.TenantID, evt.StudentID, review.SemesterID.Int64())
+			_, _, err := s.recomputeStudentWarningsTx(ctx, tx, evt.TenantID, evt.StudentID, review.SemesterID.Int64())
 			return err
 		}
 		appeals, err := tx.ListAcceptedAppealsByCourseStudent(ctx, evt.CourseID, evt.StudentID)

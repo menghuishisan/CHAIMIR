@@ -17,7 +17,7 @@ import (
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
+	"chaimir/pkg/jsonvalue"
 
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
@@ -101,6 +101,7 @@ type objectStorage interface {
 
 // Service 承载 sandbox 模块业务编排,依赖 repo 接口和平台横切能力。
 type Service struct {
+	*CompositionReader
 	store                Store
 	ids                  snowflake.Generator
 	cfg                  config.SandboxConfig
@@ -166,7 +167,7 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		return nil, fmt.Errorf("sandbox service 缺少事件总线")
 	}
 	return &Service{
-		store:                deps.Store,
+		CompositionReader: NewCompositionReader(deps.Store), store: deps.Store,
 		ids:                  deps.IDs,
 		cfg:                  deps.Config,
 		objectStorage:        deps.Storage,
@@ -254,9 +255,6 @@ func (s *Service) CreateSandbox(ctx context.Context, req contracts.SandboxCreate
 	if err != nil {
 		return contracts.SandboxInfo{}, err
 	}
-	if err := s.validateSandboxSharedAccounts(ctx, input.TenantID, sharedAccountIDs); err != nil {
-		return contracts.SandboxInfo{}, err
-	}
 	idempotentSource := isSingletonSandboxSource(input.SourceRef, input.ScopeRef, input.CompositionSnapshot.Spec.AccessProfile)
 	if input.SnapshotEnabled && idempotentSource {
 		var existingID int64
@@ -328,9 +326,6 @@ func (s *Service) PrepareBoundSandbox(ctx context.Context, req contracts.Sandbox
 		var created Sandbox
 		var accepted contracts.SandboxInfo
 		err = s.store.BindCreationTx(ctx, input.TenantID, func(ctx context.Context, tx TxStore) error {
-			if err := s.validateSandboxSharedAccounts(ctx, input.TenantID, shared); err != nil {
-				return err
-			}
 			archive, err := s.findSavedWorkspaceArchive(ctx, tx, input.TenantID, input.SourceRef, input.CompositionSnapshot.Spec.ID)
 			if err != nil {
 				return err
@@ -361,13 +356,6 @@ func (s *Service) acceptSandbox(ctx context.Context, tx TxStore, input contracts
 	if err != nil {
 		return Sandbox{}, contracts.SandboxInfo{}, err
 	}
-	detail, err := jsonBytes(map[string]any{"runtime_instances": runtimePlanAuditCodes(resolved.Plan.Runtimes), "source_ref": input.SourceRef})
-	if err != nil {
-		return Sandbox{}, contracts.SandboxInfo{}, apperr.ErrSandboxStatePersistFailed.WithCause(err)
-	}
-	if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), input.TenantID, sb.ID, EventTypeCreate, detail); err != nil {
-		return Sandbox{}, contracts.SandboxInfo{}, apperr.ErrSandboxStatePersistFailed.WithCause(err)
-	}
 	accepted, err := s.sandboxInfo(ctx, sb)
 	if err != nil {
 		return Sandbox{}, contracts.SandboxInfo{}, err
@@ -378,31 +366,6 @@ func (s *Service) acceptSandbox(ctx context.Context, tx TxStore, input contracts
 func (s *Service) startAcceptedSandbox(ctx context.Context, created Sandbox) {
 	s.scheduleSandboxStart(ctx, created.TenantID, created.ID)
 	s.broadcastProgress(ctx, created.TenantID, created.ID, SandboxPhaseAllocating, SandboxStatusCreating, logging.TraceFromContext(ctx))
-}
-
-// validateSandboxSharedAccounts 确认共享账号真实存在且全部属于目标租户,弥补数组字段无法声明逐元素外键的限制。
-func (s *Service) validateSandboxSharedAccounts(ctx context.Context, tenantID int64, accountIDs []int64) error {
-	if len(accountIDs) == 0 {
-		return nil
-	}
-	accounts, err := s.identity.BatchGetAccounts(ctx, tenantID, accountIDs)
-	if err != nil {
-		return apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
-	}
-	want := make(map[int64]struct{}, len(accountIDs))
-	for _, accountID := range accountIDs {
-		want[accountID] = struct{}{}
-	}
-	for _, account := range accounts {
-		if account.TenantID != tenantID {
-			return apperr.ErrSandboxCreateRequestInvalid
-		}
-		delete(want, account.AccountID)
-	}
-	if len(want) != 0 {
-		return apperr.ErrSandboxCreateRequestInvalid
-	}
-	return nil
 }
 
 // UpdateSandboxAuthorizedAccounts 原子替换沙箱共享账号集合。
@@ -421,9 +384,6 @@ func (s *Service) UpdateSandboxAuthorizedAccounts(ctx context.Context, req contr
 		}
 		accountIDs, err := normalizeSandboxSharedAccountIDs(sb.OwnerAccountID, req.AuthorizedAccountIDs)
 		if err != nil {
-			return err
-		}
-		if err := s.validateSandboxSharedAccounts(ctx, req.TenantID, accountIDs); err != nil {
 			return err
 		}
 		next := make(map[int64]struct{}, len(accountIDs))
@@ -549,17 +509,6 @@ func (s *Service) resolveSandboxCreateDependencies(ctx context.Context, tx TxSto
 	return resolvedSandboxCreateDependencies{Plan: plan, Quota: quota}, nil
 }
 
-func ensureNoActiveCompositionStartup(ctx context.Context, tx TxStore, active func(context.Context, TxStore) (bool, error), subject string) error {
-	started, err := active(ctx, tx)
-	if err != nil {
-		return apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("读取组合启动门禁失败: %s: %w", subject, err))
-	}
-	if started {
-		return apperr.ErrConflict.WithCause(fmt.Errorf("组合仍有启动中的沙箱，拒绝变更执行契约: %s", subject))
-	}
-	return nil
-}
-
 func (s *Service) requireCompositionPrepull(ctx context.Context, tx TxStore, digest string) error {
 	target, err := s.orchestrator.CurrentPrepullTarget(ctx)
 	if err != nil {
@@ -645,7 +594,7 @@ func (s *Service) planForExistingSandbox(ctx context.Context, sb Sandbox) (Creat
 	return plan, nil
 }
 
-// planForSnapshot 按冻结规格装载完整工作负载，当前目录只负责身份与撤销门禁。
+// planForSnapshot 按冻结规格装载完整工作负载，并核验准确版本证明和当前镜像安全准入。
 func (s *Service) planForSnapshot(ctx context.Context, snapshot contracts.SandboxCompositionSnapshot) (CreateSandboxPlan, error) {
 	var plan CreateSandboxPlan
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
@@ -685,19 +634,29 @@ func (s *Service) loadSnapshotPlan(ctx context.Context, tx TxStore, snapshot con
 		if err != nil {
 			return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeNotFound.WithCause(err)
 		}
-		if runtime.Code != frozen.Runtime.Code || runtime.AdapterLevel != frozen.Runtime.AdapterLevel || runtime.CapabilityImpl != frozen.Runtime.CapabilityImpl || runtime.PluginRef != frozen.Runtime.PluginRef || !canPrepareRuntime(runtime.Status) ||
-			(requireSelftest && (runtime.Status != RuntimeStatusAvailable || runtime.SelftestStatus != RuntimeSelftestPassed)) {
-			return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("冻结运行时门禁拒绝: runtime_id=%d instance=%s code=%s frozen_code=%s adapter_level=%d frozen_adapter_level=%d capability_impl=%s frozen_capability_impl=%s plugin_ref=%s frozen_plugin_ref=%s status=%d selftest_status=%d", runtime.ID, frozen.InstanceCode, runtime.Code, frozen.Runtime.Code, runtime.AdapterLevel, frozen.Runtime.AdapterLevel, runtime.CapabilityImpl, frozen.Runtime.CapabilityImpl, runtime.PluginRef, frozen.Runtime.PluginRef, runtime.Status, runtime.SelftestStatus))
+		if runtime.Code != frozen.Runtime.Code {
+			return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("冻结运行时身份无效: runtime_id=%d composition_digest=%s", runtime.ID, snapshot.Digest))
+		}
+		if requireSelftest {
+			proof, err := tx.GetRuntimeVerification(ctx, frozen.Runtime.ID, frozen.Image.ID, frozen.Runtime.ExecutionDigest)
+			if err != nil {
+				return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("冻结镜像与执行契约缺少通过证明: runtime_id=%d image_id=%d execution_digest=%s composition_digest=%s: %w", frozen.Runtime.ID, frozen.Image.ID, frozen.Runtime.ExecutionDigest, snapshot.Digest, err))
+			}
+			if proof.SelftestStatus != RuntimeSelftestPassed {
+				return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("冻结镜像与执行契约尚未通过自检: runtime_id=%d image_id=%d", frozen.Runtime.ID, frozen.Image.ID))
+			}
 		}
 
+		runtime.Eco = frozen.Runtime.Eco
 		runtime.AdapterSpec = frozen.Runtime.AdapterSpec
+		runtime.ExecutionDigest = frozen.Runtime.ExecutionDigest
 		runtime.AdapterLevel, runtime.CapabilityImpl, runtime.PluginRef = frozen.Runtime.AdapterLevel, frozen.Runtime.CapabilityImpl, frozen.Runtime.PluginRef
 		image, err := tx.GetRuntimeImageByID(ctx, frozen.Runtime.ID, frozen.Image.ID)
 		if err != nil {
 			return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeImageNotFound.WithCause(err)
 		}
-		if image.RuntimeID != frozen.Runtime.ID || image.ImageURL != frozen.Image.ImageURL || image.Version != frozen.Image.Version || image.Status != RuntimeImageStatusAvailable {
-			return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("镜像与冻结声明不一致或已停用: runtime_id=%d image_id=%d composition_digest=%s status=%d", runtime.ID, image.ID, snapshot.Digest, image.Status))
+		if image.RuntimeID != frozen.Runtime.ID || image.ImageURL != frozen.Image.ImageURL || image.Version != frozen.Image.Version {
+			return CreateSandboxPlan{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("镜像与冻结声明不一致: runtime_id=%d image_id=%d composition_digest=%s status=%d", runtime.ID, image.ID, snapshot.Digest, image.Status))
 		}
 		frozen.Runtime, frozen.Image = runtime, image
 		runtimeAdapters[frozen.InstanceCode] = runtime.AdapterSpec
@@ -709,7 +668,7 @@ func (s *Service) loadSnapshotPlan(ctx context.Context, tx TxStore, snapshot con
 		if err != nil {
 			return CreateSandboxPlan{}, apperr.ErrSandboxToolNotFound.WithCause(err)
 		}
-		if tool.ID != frozen.ID || tool.Status != ToolStatusAvailable {
+		if tool.ID != frozen.ID {
 			return CreateSandboxPlan{}, apperr.ErrSandboxToolIncompatible
 		}
 		tool.ResourceSpec, tool.Kind, tool.Category = frozen.ResourceSpec, frozen.Kind, frozen.Category
@@ -722,18 +681,11 @@ func (s *Service) loadSnapshotPlan(ctx context.Context, tx TxStore, snapshot con
 	if err := validatePrivateSidecars(plan.PrivateSidecars, s.cfg, adapterSpecForPrivateSidecarValidation(plan)); err != nil {
 		return CreateSandboxPlan{}, err
 	}
-	for _, component := range plan.Workspace.adapter().InfraSidecars {
-		if err := validateInfraSidecarImage(component, s.cfg); err != nil {
-			return CreateSandboxPlan{}, err
-		}
-	}
-	if err := validateComponentImagesCurrentlyAdmitted(s.cfg, plan.Tools, plan.PrivateSidecars); err != nil {
+	if err := validateCompositionImageClosure(snapshot); err != nil {
 		return CreateSandboxPlan{}, err
 	}
-	for _, runtimePlan := range plan.Runtimes {
-		if err := validatePlanImagesCurrentlyAdmitted(s.cfg, runtimePlan.Runtime, runtimePlan.Image, nil, nil); err != nil {
-			return CreateSandboxPlan{}, err
-		}
+	if err := validateCompositionImageAdmission(s.cfg, snapshot.ImageClosure); err != nil {
+		return CreateSandboxPlan{}, err
 	}
 	if _, err := servicesForPlan(plan); err != nil {
 		return CreateSandboxPlan{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
@@ -857,30 +809,23 @@ func (s *Service) createSandboxRecord(ctx context.Context, tx TxStore, req contr
 	if req.SnapshotEnabled {
 		snapshotExpireAt = now.Add(time.Duration(req.SnapshotRetentionMinutes) * time.Minute)
 	}
-	snapshot, err := jsonx.AnyBytes(req.CompositionSnapshot, apperr.ErrSandboxCreateFailed)
-	if err != nil {
-		return Sandbox{}, err
-	}
 	return tx.CreateSandbox(ctx, CreateSandboxInput{
-		ID:                  id,
-		TenantID:            req.TenantID,
-		Namespace:           "sbx-" + ids.Format(id),
-		SourceRef:           req.SourceRef,
-		ScopeRef:            req.ScopeRef,
-		CompositionDigest:   req.CompositionSnapshot.Digest,
-		CompositionSnapshot: snapshot,
-		AccessProfile:       string(req.CompositionSnapshot.Spec.AccessProfile),
-		OwnerAccountID:      req.OwnerAccountID,
-		SharedAccountIDs:    sharedAccountIDs,
-		Phase:               SandboxPhaseAllocating,
-		Status:              SandboxStatusCreating,
-		KeepAlive:           req.KeepAlive,
-		SnapshotEnabled:     req.SnapshotEnabled,
-		InitCodeRef:         req.InitCodeRef,
-		InitScriptRef:       req.InitScriptRef,
-		KeepAliveUntil:      keepAliveUntil,
-		SnapshotExpireAt:    snapshotExpireAt,
-		ExpireAt:            now.Add(time.Duration(quota.MaxLifetimeMin) * time.Minute),
+		ID:                id,
+		TenantID:          req.TenantID,
+		SourceRef:         req.SourceRef,
+		ScopeRef:          req.ScopeRef,
+		CompositionDigest: req.CompositionSnapshot.Digest,
+		AccessProfile:     string(req.CompositionSnapshot.Spec.AccessProfile),
+		OwnerAccountID:    req.OwnerAccountID,
+		SharedAccountIDs:  sharedAccountIDs,
+		Phase:             SandboxPhaseAllocating,
+		Status:            SandboxStatusCreating,
+		SnapshotEnabled:   req.SnapshotEnabled,
+		InitCodeRef:       req.InitCodeRef,
+		InitScriptRef:     req.InitScriptRef,
+		KeepAliveUntil:    keepAliveUntil,
+		SnapshotExpireAt:  snapshotExpireAt,
+		ExpireAt:          now.Add(time.Duration(quota.MaxLifetimeMin) * time.Minute),
 	})
 }
 
@@ -924,7 +869,7 @@ func (s *Service) sandboxInfo(ctx context.Context, sb Sandbox) (contracts.Sandbo
 	if err != nil {
 		return contracts.SandboxInfo{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
 	}
-	tools, err := s.currentSandboxTools(ctx, sb)
+	tools, err := s.currentSandboxTools(ctx, sb, snapshot)
 	if err != nil {
 		return contracts.SandboxInfo{}, err
 	}
@@ -950,7 +895,7 @@ func (s *Service) sandboxInfo(ctx context.Context, sb Sandbox) (contracts.Sandbo
 // verifiedCompositionSnapshot 严格解码沙箱的组合快照并核对摘要,是读取快照的唯一入口。
 func verifiedCompositionSnapshot(sb Sandbox) (contracts.SandboxCompositionSnapshot, error) {
 	var snapshot contracts.SandboxCompositionSnapshot
-	if err := jsonx.DecodeStrictKnownFields(sb.CompositionSnapshot, &snapshot); err != nil {
+	if err := jsonvalue.DecodeKnownFields(sb.CompositionSnapshot, &snapshot); err != nil {
 		return contracts.SandboxCompositionSnapshot{}, err
 	}
 	digest, err := contracts.CanonicalSnapshotDigest(snapshot)
@@ -984,42 +929,47 @@ func runtimeSnapshotForInstance(snapshot contracts.SandboxCompositionSnapshot, i
 
 func runtimeFromSnapshot(frozen contracts.CompiledRuntimeSnapshot) (Runtime, RuntimeImage, error) {
 	var adapter AdapterSpec
-	if err := jsonx.DecodeStrictKnownFields(frozen.AdapterSpec, &adapter); err != nil {
+	if err := jsonvalue.DecodeKnownFields(frozen.AdapterSpec, &adapter); err != nil {
 		return Runtime{}, RuntimeImage{}, err
 	}
 	return Runtime{
-		ID: frozen.RuntimeID, Code: frozen.Code, Eco: frozen.Eco,
+		ID: frozen.RuntimeID, Code: frozen.Code, Eco: frozen.Eco, ExecutionDigest: frozen.ExecutionDigest,
 		AdapterLevel: frozen.AdapterLevel, CapabilityImpl: frozen.CapabilityImpl, PluginRef: frozen.PluginRef,
 		AdapterSpec: MaterializeRuntimeTopology(frozen.InstanceCode, adapter),
-	}, RuntimeImage{ID: frozen.ImageID, RuntimeID: frozen.RuntimeID, Version: frozen.ImageVersion, ImageURL: frozen.ImageURL}, nil
+	}, RuntimeImage{ID: frozen.ImageID, RuntimeID: frozen.RuntimeID, Version: frozen.ImageVersion, ImageURL: frozen.ImageURL, ExecutionDigest: frozen.ExecutionDigest}, nil
 }
 
-func (s *Service) workspaceForSandbox(ctx context.Context, sb Sandbox) (workspaceExecution, error) {
-	w, err := s.workspaceSpecForSandbox(ctx, sb)
+func (s *Service) workspaceForSandbox(sb Sandbox) (workspaceExecution, error) {
+	w, err := s.workspaceSpecForSandbox(sb)
 	if err != nil {
 		return workspaceExecution{}, err
 	}
 	return workspaceExecutionFromAdapter(w.adapter())
 }
 
-func (s *Service) workspaceSpecForSandbox(ctx context.Context, sb Sandbox) (WorkspaceSpec, error) {
-	snapshot, err := verifiedCompositionSnapshot(sb)
+func (s *Service) workspaceSpecForSandbox(sb Sandbox) (WorkspaceSpec, error) {
+	snapshot, err := s.admittedCompositionSnapshot(sb)
 	if err != nil {
 		return WorkspaceSpec{}, err
 	}
-	w, err := workspaceFromSnapshot(snapshot)
-	if err != nil {
-		return WorkspaceSpec{}, err
-	}
-	for _, component := range w.adapter().InfraSidecars {
-		if err := validateInfraSidecarImage(component, s.cfg); err != nil {
-			return WorkspaceSpec{}, err
-		}
-	}
-	return w, nil
+	return workspaceFromSnapshot(snapshot)
 }
 
-// admittedRuntimeSnapshot 复核当前目录准入，执行声明始终取冻结快照。
+func (s *Service) admittedCompositionSnapshot(sb Sandbox) (contracts.SandboxCompositionSnapshot, error) {
+	snapshot, err := verifiedCompositionSnapshot(sb)
+	if err != nil {
+		return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
+	}
+	if err := validateCompositionImageClosure(snapshot); err != nil {
+		return contracts.SandboxCompositionSnapshot{}, err
+	}
+	if err := validateCompositionImageAdmission(s.cfg, snapshot.ImageClosure); err != nil {
+		return contracts.SandboxCompositionSnapshot{}, err
+	}
+	return snapshot, nil
+}
+
+// admittedRuntimeSnapshot 复核冻结身份与准确版本自检，执行声明始终取冻结快照。
 func admittedRuntimeSnapshot(ctx context.Context, tx TxStore, frozenRuntime Runtime, frozenImage RuntimeImage) (Runtime, RuntimeImage, error) {
 	runtime, err := tx.GetRuntimeByID(ctx, frozenRuntime.ID)
 	if err != nil {
@@ -1029,9 +979,18 @@ func admittedRuntimeSnapshot(ctx context.Context, tx TxStore, frozenRuntime Runt
 	if err != nil {
 		return Runtime{}, RuntimeImage{}, err
 	}
-	if runtime.Code != frozenRuntime.Code || runtime.AdapterLevel != frozenRuntime.AdapterLevel || runtime.CapabilityImpl != frozenRuntime.CapabilityImpl || runtime.PluginRef != frozenRuntime.PluginRef || runtime.Status != RuntimeStatusAvailable || runtime.SelftestStatus != RuntimeSelftestPassed || image.RuntimeID != frozenRuntime.ID || image.Version != frozenImage.Version || image.ImageURL != frozenImage.ImageURL || image.Status != RuntimeImageStatusAvailable {
-		return Runtime{}, RuntimeImage{}, fmt.Errorf("运行时或镜像当前不可用")
+	if runtime.Code != frozenRuntime.Code || image.RuntimeID != frozenRuntime.ID || image.Version != frozenImage.Version || image.ImageURL != frozenImage.ImageURL {
+		return Runtime{}, RuntimeImage{}, fmt.Errorf("运行时或镜像身份与冻结声明不符")
 	}
+	proof, err := tx.GetRuntimeVerification(ctx, frozenRuntime.ID, frozenImage.ID, frozenRuntime.ExecutionDigest)
+	if err != nil {
+		return Runtime{}, RuntimeImage{}, err
+	}
+	if proof.SelftestStatus != RuntimeSelftestPassed {
+		return Runtime{}, RuntimeImage{}, fmt.Errorf("冻结镜像与执行契约尚未通过自检")
+	}
+	runtime.Eco = frozenRuntime.Eco
+	runtime.ExecutionDigest = frozenRuntime.ExecutionDigest
 	runtime.AdapterSpec = frozenRuntime.AdapterSpec
 	runtime.AdapterLevel = frozenRuntime.AdapterLevel
 	runtime.CapabilityImpl = frozenRuntime.CapabilityImpl

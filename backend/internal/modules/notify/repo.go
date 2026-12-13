@@ -25,9 +25,8 @@ type Store interface {
 
 // TxStore 定义通知模块单事务数据访问能力。
 type TxStore interface {
-	GetNotificationTemplate(context.Context, string) (notificationTemplate, error)
-	CountNotificationsBySource(context.Context, int64, string, []int64) (int64, error)
-	CreateNotifications(context.Context, []notificationRecord) error
+	ListNotificationReceiversBySource(context.Context, int64, string, []int64) ([]int64, error)
+	CreateNotifications(context.Context, []notificationRecord) (int64, error)
 	ListNotifications(context.Context, int64, *bool, string, int, int) ([]NotificationDTO, int64, error)
 	CountNotificationsByRead(context.Context, int64, string) (pagex.FacetGroup, error)
 	CountUnread(context.Context, int64) (int64, error)
@@ -35,14 +34,14 @@ type TxStore interface {
 	MarkAllNotificationsRead(context.Context, int64) error
 	DeleteNotification(context.Context, int64, int64) (NotificationDTO, error)
 	DeleteExpiredNotifications(context.Context, time.Time) error
-	ListPreferences(context.Context, int64) ([]PreferenceDTO, error)
+	ListDisabledPreferenceTypes(context.Context, int64, int64) ([]string, error)
 	PreferenceEnabled(context.Context, int64, int64, string) (bool, error)
-	UpsertPreference(context.Context, int64, int64, int64, string, bool) (PreferenceDTO, error)
+	SetPreference(context.Context, int64, int64, string, bool) error
 	CreateAnnouncement(context.Context, int64, int64, int64, AnnouncementRequest) (AnnouncementDTO, error)
 	ListAnnouncements(context.Context, int64, int64, []int16, int, int) ([]AnnouncementDTO, int64, error)
 	CountVisibleAnnouncementFacets(context.Context, int64, int64, []int16) (pagex.Facets, error)
 	GetVisibleAnnouncement(context.Context, int64, int64, []int16, int64) (AnnouncementDTO, error)
-	MarkAnnouncementRead(context.Context, int64, int64, int64, int64) error
+	MarkAnnouncementRead(context.Context, int64, int64, int64) error
 }
 
 type store struct{ database *db.DB }

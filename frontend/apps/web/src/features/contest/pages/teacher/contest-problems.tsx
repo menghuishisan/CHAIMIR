@@ -147,7 +147,7 @@ export function ContestProblems({ contest, problems, readOnly = false }: Contest
             <Table
               columns={columns}
               data={list}
-              rowKey={(item) => item.id}
+              rowKey={(item) => String(item.seq)}
               elevated={false}
               onRowClick={readOnly ? undefined : (item) => setModal({ problem: item })}
               mobileCard={(item) => ({

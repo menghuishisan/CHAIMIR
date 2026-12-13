@@ -6,6 +6,9 @@ LABEL org.opencontainers.image.description="Chaimir Go builder base image"
 
 # 官方固定 digest 已经包含 Go;项目构建链要求的 make、git 和 curl 在同一固定 Alpine 仓库内显式锁定安装。
 RUN apk add --no-cache \
+        busybox=1.37.0-r32 \
+        busybox-binsh=1.37.0-r32 \
+        ssl_client=1.37.0-r32 \
         ca-certificates=20261020-r0 \
         curl=8.23.0-r0 \
         git=2.54.1-r0 \

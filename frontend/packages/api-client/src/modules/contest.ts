@@ -1,7 +1,12 @@
 import { ApiClient, encodePathSegment } from '../client'
 import { API_BASE_PATH } from '../constants'
 import type { IdentityApi } from './identity'
-import type { BattleMatchStatus, ContestStatus, VulnPrevalidateStatus, VulnProblemStatus } from '../constants/contest'
+import type {
+  BattleMatchStatus,
+  ContestStatus,
+  VulnPrevalidateStatus,
+  VulnProblemStatus,
+} from '../constants/contest'
 import type { PaginatedResponse, SnowflakeID } from '../types/common'
 import type {
   BattleEntryRequest,
@@ -17,6 +22,8 @@ import type {
   ContestProblemRequest,
   ContestRecord,
   ContestRequest,
+  ContestSafetyResolutionRequest,
+  ContestSafetyNotificationRetryResult,
   ContestSubmission,
   ContestSubmitRequest,
   ContestSandboxResponse,
@@ -112,7 +119,9 @@ export class ContestApi {
    * 发布竞赛。
    */
   async publishContest(contestId: string): Promise<Contest> {
-    return this.client.post(`/contest/contests/${encodePathSegment(contestId)}/publish`)
+    return this.client.postWithoutClientTimeout(
+      `/contest/contests/${encodePathSegment(contestId)}/publish`
+    )
   }
 
   /**
@@ -140,7 +149,22 @@ export class ContestApi {
    * 归档竞赛并生成最终榜单快照。
    */
   async archiveContest(contestId: string): Promise<ResultSnapshot> {
-    return this.client.post(`/contest/contests/${encodePathSegment(contestId)}/archive`)
+    return this.client.postWithoutClientTimeout(
+      `/contest/contests/${encodePathSegment(contestId)}/archive`
+    )
+  }
+
+  async resolveSafety(contestId: string, data: ContestSafetyResolutionRequest): Promise<Contest> {
+    return this.client.postWithoutClientTimeout(
+      `/contest/contests/${encodePathSegment(contestId)}/safety-resolution`,
+      data
+    )
+  }
+
+  async retrySafetyNotifications(contestId: string): Promise<ContestSafetyNotificationRetryResult> {
+    return this.client.post(
+      `/contest/contests/${encodePathSegment(contestId)}/safety-notifications/retry`
+    )
   }
 
   /**
@@ -158,9 +182,9 @@ export class ContestApi {
   }
 
   /** 读取已报名队伍成员可见的完整安全题面。 */
-  async getProblem(contestId: string, problemId: string): Promise<ContestProblem> {
+  async getProblem(contestId: string, problemSeq: number): Promise<ContestProblem> {
     return this.client.get(
-      `/contest/contests/${encodePathSegment(contestId)}/problems/${encodePathSegment(problemId)}`
+      `/contest/contests/${encodePathSegment(contestId)}/problems/${encodePathSegment(String(problemSeq))}`
     )
   }
 
@@ -205,9 +229,9 @@ export class ContestApi {
   }
 
   /** 读取当前队伍仍未销毁的竞赛实操环境,供页面刷新后恢复服务端状态。 */
-  async getEnv(contestId: string, problemId: string, requestRef: string): Promise<EnvSummary> {
+  async getEnv(contestId: string, problemSeq: number, requestRef: string): Promise<EnvSummary> {
     return this.client.get(
-      `/contest/contests/${encodePathSegment(contestId)}/problems/${encodePathSegment(problemId)}/env`,
+      `/contest/contests/${encodePathSegment(contestId)}/problems/${encodePathSegment(String(problemSeq))}/env`,
       { request_ref: requestRef }
     )
   }
@@ -215,9 +239,9 @@ export class ContestApi {
   /**
    * 创建解题赛实操环境。
    */
-  async createEnv(contestId: string, problemId: string, data: EnvRequest): Promise<EnvSummary> {
+  async createEnv(contestId: string, problemSeq: number, data: EnvRequest): Promise<EnvSummary> {
     return this.client.post(
-      `/contest/contests/${encodePathSegment(contestId)}/problems/${encodePathSegment(problemId)}/env`,
+      `/contest/contests/${encodePathSegment(contestId)}/problems/${encodePathSegment(String(problemSeq))}/env`,
       data
     )
   }
@@ -237,7 +261,9 @@ export class ContestApi {
 
   /** 获取竞赛授权沙箱准备进度 WebSocket 地址。 */
   getSandboxProgressWsUrl(sandboxId: string): string {
-    return this.client.wsURL(`${API_BASE_PATH}/contest/sandboxes/${encodePathSegment(sandboxId)}/progress`)
+    return this.client.wsURL(
+      `${API_BASE_PATH}/contest/sandboxes/${encodePathSegment(sandboxId)}/progress`
+    )
   }
 
   /** 读取竞赛授权沙箱工作区文件。 */
@@ -327,20 +353,25 @@ export class ContestApi {
    */
   async submitSolve(
     contestId: string,
-    problemId: string,
+    problemSeq: number,
     data: ContestSubmitRequest
   ): Promise<ContestSubmission> {
     return this.client.post(
-      `/contest/contests/${encodePathSegment(contestId)}/problems/${encodePathSegment(problemId)}/submit`,
+      `/contest/contests/${encodePathSegment(contestId)}/problems/${encodePathSegment(String(problemSeq))}/submit`,
       data
     )
   }
 
   /** 读取当前参赛队伍在题目下最近一次解题提交。 */
-  async getLatestSubmission(contestId: string, problemId: string): Promise<ContestSubmission> {
+  async getLatestSubmission(contestId: string, problemSeq: number): Promise<ContestSubmission> {
     return this.client.get(
-      `/contest/contests/${encodePathSegment(contestId)}/problems/${encodePathSegment(problemId)}/submission`
+      `/contest/contests/${encodePathSegment(contestId)}/problems/${encodePathSegment(String(problemSeq))}/submission`
     )
+  }
+
+  /** 以竞赛组织方权限重新判定已完成或失败的解题提交。 */
+  async rejudgeSolveSubmission(submissionId: string): Promise<ContestSubmission> {
+    return this.client.post(`/contest/submissions/${encodePathSegment(submissionId)}/rejudge`)
   }
 
   /**
@@ -416,7 +447,7 @@ export class ContestApi {
   async listCheatSuspects(
     contestId: string,
     params: {
-      problem_id: SnowflakeID
+      problem_seq: number
       code_hash?: string
       exclude_source_ref?: string
       threshold?: number

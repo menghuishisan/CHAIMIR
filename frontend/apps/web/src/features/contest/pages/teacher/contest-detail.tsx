@@ -1,9 +1,10 @@
 import { useState } from 'react'
 import { useParams } from 'react-router'
-import { Archive, MoreVertical, Pencil, ShieldAlert, Swords, Trophy } from 'lucide-react'
-import { ContestMode, ContestStatus, type Contest, type ResultSnapshot } from '@chaimir/api-client'
+import { Archive, Bell, MoreVertical, Pencil, ShieldAlert, Swords, Trophy } from 'lucide-react'
+import { ContestMode, ContestStatus, type Contest, type ContestSafetyResolutionRequest, type ResultSnapshot } from '@chaimir/api-client'
 import {
   Badge,
+  Button,
   Callout,
   DataPanel,
   Empty,
@@ -12,6 +13,13 @@ import {
   MenuContent,
   MenuItem,
   MenuTrigger,
+  Modal,
+  ModalBody,
+  ModalContent,
+  ModalDescription,
+  ModalFooter,
+  ModalHeader,
+  ModalTitle,
   PageHeader,
   PageScaffold,
   PageSection,
@@ -21,11 +29,12 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
+  toast,
   type TableColumn,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
-import { useAsyncResource, usePageLocation, locationLabel, useUrlState } from '../../../../hooks'
+import { useAsyncResource, usePageLocation, locationLabel, useUrlState, useVisiblePolling } from '../../../../hooks'
 import { formatDateTime, formatScore } from '../../../../utils/formatters'
 import {
   contestModeLabel,
@@ -40,6 +49,7 @@ import { ContestNextStepButton } from '../../components/ContestNextStep'
 import { ContestTimeline } from '../../components/ContestTimeline'
 import { ContestProblems } from './contest-problems'
 import { ContestCheat } from './contest-cheat'
+import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 
 const DETAIL_QUERY = {
   tab: { defaultValue: 'problems', allowed: ['problems', 'cheat', 'snapshot'] },
@@ -52,6 +62,12 @@ export default function TeacherContestDetailPage() {
     () => api.contest.getContest(contestId),
     [contestId],
     () => false
+  )
+  useVisiblePolling(
+    contest.status === 'success' &&
+      (contest.data?.status === ContestStatus.RUNNING || contest.data?.status === ContestStatus.FROZEN || contest.data?.status === ContestStatus.ENDED),
+    contest.refreshInBackground,
+    5000,
   )
 
   usePageLocation([{ label: locationLabel(contest, (data) => data.name, '赛事详情') }])
@@ -78,6 +94,20 @@ interface ContestDetailContentProps {
 function ContestDetailContent({ contest, onRefresh }: ContestDetailContentProps) {
   const [query, setQuery] = useUrlState(DETAIL_QUERY)
   const [editOpen, setEditOpen] = useState(false)
+  const [retryingNotices, setRetryingNotices] = useState(false)
+
+  const retrySafetyNotifications = async () => {
+    if (retryingNotices) return
+    setRetryingNotices(true)
+    try {
+      const { retried_count } = await api.contest.retrySafetyNotifications(contest.id)
+      toast.success(retried_count > 0 ? '已重新安排失败的安全通知' : '没有需要重试的安全通知')
+    } catch (error) {
+      toast.error(userFacingErrorMessage(error, '未能重新安排安全通知，请稍后重试。'))
+    } finally {
+      setRetryingNotices(false)
+    }
+  }
   const problems = useAsyncResource(() => api.contest.getProblems(contest.id), [contest.id])
   const problemCount = problems.status === 'success' || problems.status === 'empty'
     ? problems.data?.length
@@ -115,6 +145,9 @@ function ContestDetailContent({ contest, onRefresh }: ContestDetailContentProps)
                 <MenuItem icon={Pencil} disabled={!contestEditable} onSelect={() => setEditOpen(true)}>
                   {contestEditable ? '编辑赛事' : archived ? '编辑赛事(归档后只读)' : '编辑赛事(开赛后不能修改)'}
                 </MenuItem>
+                <MenuItem icon={Bell} disabled={retryingNotices || isDraft} onSelect={() => void retrySafetyNotifications()}>
+                  {retryingNotices ? '正在安排安全通知' : '重试失败的安全通知'}
+                </MenuItem>
               </MenuContent>
             </Menu>
           </div>
@@ -135,6 +168,7 @@ function ContestDetailContent({ contest, onRefresh }: ContestDetailContentProps)
           当前处于封榜期,榜单对学生暂停更新,比赛结束后名次一次性揭晓。
         </Callout>
       ) : null}
+      {contest.safety_paused ? <ContestSafetyResolution contest={contest} onResolved={onRefresh} /> : null}
 
       <Tabs value={query.tab} onValueChange={(value) => setQuery({ tab: value })}>
         <TabsList aria-label="赛事管理">
@@ -181,6 +215,71 @@ function ContestDetailContent({ contest, onRefresh }: ContestDetailContentProps)
             onRefresh()
           }}
         />
+      ) : null}
+    </>
+  )
+}
+
+function ContestSafetyResolution({ contest, onResolved }: { contest: Contest; onResolved: () => void }) {
+  const [mode, setMode] = useState<ContestSafetyResolutionRequest['mode'] | null>(null)
+  const [working, setWorking] = useState(false)
+  const [error, setError] = useState('')
+
+  const submit = async () => {
+    if (!mode || working) return
+    setWorking(true)
+    setError('')
+    try {
+      await api.contest.resolveSafety(contest.id, { mode })
+      toast.success(mode === 'compensate' ? '赛事已补时恢复' : '未完成对局已重放')
+      setMode(null)
+      onResolved()
+    } catch (cause) {
+      setError(userFacingErrorMessage(cause, '处理没有完成，请确认镜像已通过安全复验后重试。'))
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  return (
+    <>
+      <Callout tone="danger" className="mb-6">
+        <div className="flex flex-col gap-3">
+          <div>
+            <strong>赛事因镜像安全撤销而暂停</strong>
+            <p className="mt-1">
+              所有提交、撮合和计分已停止。{contest.safety_pause_started_at ? <>暂停开始于 {formatDateTime(contest.safety_pause_started_at)}。</> : null}
+              复验通过后，可按实际停赛时长补时；对抗赛恢复时会重新安排未完成对局，也可选择保留原截止时间。
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="primary" leftIcon={ShieldAlert} onClick={() => setMode('compensate')}>补时恢复</Button>
+            {contest.mode === ContestMode.BATTLE ? (
+              <Button variant="outline" leftIcon={Swords} onClick={() => setMode('replay')}>重放未完成对局</Button>
+            ) : null}
+          </div>
+        </div>
+      </Callout>
+      {mode ? (
+        <Modal open onOpenChange={(open) => !open && !working && setMode(null)}>
+          <ModalContent size="sm">
+            <ModalHeader>
+              <ModalTitle>{mode === 'compensate' ? '补时并恢复赛事' : '重放未完成对局'}</ModalTitle>
+              <ModalDescription>
+                {mode === 'compensate'
+                  ? `系统会重新验证本场全部冻结镜像，通过后按暂停实际时长延长结束时间。${contest.mode === ContestMode.BATTLE ? '未完成对局将使用原参战物重新安排，已结算成绩保留。' : ''}`
+                  : '系统会重新验证本场全部冻结镜像，通过后保留原截止时间及已结算成绩，使用原参战物重新安排未完成对局，并保留旧对局证据。'}
+              </ModalDescription>
+            </ModalHeader>
+            <ModalBody className="flex flex-col gap-4">
+              {error ? <Callout tone="danger">{error}</Callout> : null}
+            </ModalBody>
+            <ModalFooter>
+              <Button variant="outline" disabled={working} onClick={() => setMode(null)}>取消</Button>
+              <Button variant="primary" loading={working} onClick={() => void submit()}>确认处理</Button>
+            </ModalFooter>
+          </ModalContent>
+        </Modal>
       ) : null}
     </>
   )

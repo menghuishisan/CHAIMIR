@@ -2,42 +2,86 @@
 package judge
 
 import (
+	"fmt"
+
 	"chaimir/internal/contracts"
 	"chaimir/internal/modules/judge/internal/sqlcgen"
-	"chaimir/internal/platform/jsonx"
+	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
+	pkgcrypto "chaimir/pkg/crypto"
+	"chaimir/pkg/jsonvalue"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+func judgeSourceScopeCode(scope string) (int16, error) {
+	switch scope {
+	case contracts.JudgeSourceScopeTeaching:
+		return JudgeSourceScopeTeaching, nil
+	case contracts.JudgeSourceScopeExperiment:
+		return JudgeSourceScopeExperiment, nil
+	case contracts.JudgeSourceScopeContest:
+		return JudgeSourceScopeContest, nil
+	default:
+		return 0, fmt.Errorf("unknown judge source scope %q", scope)
+	}
+}
+
+func judgeSourceScopeName(code int16) (string, error) {
+	switch code {
+	case JudgeSourceScopeTeaching:
+		return contracts.JudgeSourceScopeTeaching, nil
+	case JudgeSourceScopeExperiment:
+		return contracts.JudgeSourceScopeExperiment, nil
+	case JudgeSourceScopeContest:
+		return contracts.JudgeSourceScopeContest, nil
+	default:
+		return "", fmt.Errorf("unknown judge source scope code %d", code)
+	}
+}
+
 // judgerFromRow 转换平台级判题器定义。
-func judgerFromRow(row sqlcgen.Judger) (Judger, error) {
-	spec, err := decodeResourceSpec(row.ResourceSpec, row.Type, row.RuntimeRequired)
+func judgerFromRow(row sqlcgen.Judger, snapshot contracts.SandboxCompositionSnapshot) (Judger, error) {
+	spec, err := parseJudgerResourceSpec(row.ResourceSpec, row.Type, row.RuntimeRequired, snapshot)
 	if err != nil {
 		return Judger{}, err
 	}
 	return Judger{
-		ID:                row.ID,
-		Code:              row.Code,
-		Name:              row.Name,
-		Type:              row.Type,
-		ExecutorRef:       row.ExecutorRef,
-		RuntimeRequired:   row.RuntimeRequired,
-		DefaultTimeoutSec: row.DefaultTimeoutSec,
-		ResourceSpec:      spec,
-		SelftestStatus:    row.SelftestStatus,
-		Status:            row.Status,
-		CreatedAt:         timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:         timex.FromTimestamptz(row.UpdatedAt),
+		ID:              row.ID,
+		Code:            row.Code,
+		Name:            row.Name,
+		Type:            row.Type,
+		RuntimeRequired: row.RuntimeRequired,
+		TimeoutSec:      row.TimeoutSec,
+		ResourceSpec:    spec,
+		SelftestStatus:  row.SelftestStatus,
+		Status:          row.Status,
+		UpdatedAt:       timex.FromTimestamptz(row.UpdatedAt),
 	}, nil
 }
 
 // taskFromRow 转换任务行并解析输入快照。
-func taskFromRow(row sqlcgen.JudgeTask) (JudgeTask, error) {
+func taskFromRow(row sqlcgen.GetJudgeTaskRow, composition contracts.SandboxCompositionSnapshot) (JudgeTask, error) {
+	sourceScope, err := judgeSourceScopeName(row.SourceScope)
+	if err != nil {
+		return JudgeTask{}, err
+	}
 	snapshot, err := decodeSnapshot(row.InputSnapshot)
 	if err != nil {
 		return JudgeTask{}, err
+	}
+	snapshot.CompositionSnapshot = composition
+	codeHash := ""
+	if row.CodeHash != nil {
+		codeHash, err = pkgcrypto.SHA256HexFromBytes(row.CodeHash)
+		if err != nil {
+			return JudgeTask{}, fmt.Errorf("判题任务 %d 的 code_hash 数据异常: %w", row.ID, err)
+		}
+	}
+	sandboxMode := JudgeSandboxModeFresh
+	if row.TargetSandboxID.Valid {
+		sandboxMode = JudgeSandboxModeReuse
 	}
 	return JudgeTask{
 		ID:                row.ID,
@@ -46,15 +90,15 @@ func taskFromRow(row sqlcgen.JudgeTask) (JudgeTask, error) {
 		SourceRef:         row.SourceRef,
 		SourceOwnerID:     row.SourceOwnerID,
 		SourceCourseID:    row.SourceCourseID,
-		SourceScope:       row.SourceScope,
+		SourceScope:       sourceScope,
 		SubmitterTenantID: row.SubmitterTenantID,
 		SubmitterID:       row.SubmitterID,
 		ProblemRef:        row.ProblemRef,
 		CodeStorageKey:    row.CodeStorageKey,
-		CodeHash:          row.CodeHash,
+		CodeHash:          codeHash,
 		InputSnapshot:     snapshot,
-		SandboxMode:       row.SandboxMode,
-		TargetSandboxRef:  pgtypex.TextValue(row.TargetSandboxRef),
+		SandboxMode:       sandboxMode,
+		TargetSandboxRef:  optionalSandboxIDRef(row.TargetSandboxID),
 		Priority:          row.Priority,
 		Status:            row.Status,
 		RetryCount:        row.RetryCount,
@@ -67,26 +111,46 @@ func taskFromRow(row sqlcgen.JudgeTask) (JudgeTask, error) {
 	}, nil
 }
 
-func tasksFromRows(rows []sqlcgen.JudgeTask) ([]JudgeTask, error) {
-	out := make([]JudgeTask, 0, len(rows))
-	for _, row := range rows {
-		item, err := taskFromRow(row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
+func optionalSandboxIDRef(value pgtype.Int8) string {
+	if !value.Valid || value.Int64 <= 0 {
+		return ""
 	}
-	return out, nil
+	return ids.Format(value.Int64)
 }
 
 // taskInfoFromJoined 转换带可选结果的查询行。
-func taskInfoFromJoined(row sqlcgen.GetJudgeTaskWithResultRow) (JudgeTaskInfo, error) {
-	task, err := taskFromRow(row.JudgeTask)
+func taskInfoFromJoined(row sqlcgen.GetJudgeTaskWithResultRow, composition contracts.SandboxCompositionSnapshot) (JudgeTaskInfo, error) {
+	task, err := taskFromRow(sqlcgen.GetJudgeTaskRow{
+		ID:                row.ID,
+		TenantID:          row.TenantID,
+		JudgerID:          row.JudgerID,
+		SourceRef:         row.SourceRef,
+		SourceOwnerID:     row.SourceOwnerID,
+		SourceCourseID:    row.SourceCourseID,
+		SourceScope:       row.SourceScope,
+		SubmitterTenantID: row.SubmitterTenantID,
+		SubmitterID:       row.SubmitterID,
+		ProblemRef:        row.ProblemRef,
+		CodeStorageKey:    row.CodeStorageKey,
+		CodeHash:          row.CodeHash,
+		InputSnapshot:     row.InputSnapshot,
+		CompositionDigest: row.CompositionDigest,
+		TargetSandboxID:   row.TargetSandboxID,
+		Priority:          row.Priority,
+		Status:            row.Status,
+		RetryCount:        row.RetryCount,
+		MaxRetries:        row.MaxRetries,
+		LastError:         row.LastError,
+		CreatedAt:         row.CreatedAt,
+		UpdatedAt:         row.UpdatedAt,
+		LeaseToken:        row.LeaseToken,
+		LeaseUntil:        row.LeaseUntil,
+	}, composition)
 	if err != nil {
 		return JudgeTaskInfo{}, err
 	}
 	info := JudgeTaskInfo{Task: task}
-	if row.ResultID > 0 {
+	if row.ResultVersion > 0 {
 		details, err := decodeDetails(row.Details)
 		if err != nil {
 			return JudgeTaskInfo{}, err
@@ -96,7 +160,6 @@ func taskInfoFromJoined(row sqlcgen.GetJudgeTaskWithResultRow) (JudgeTaskInfo, e
 			return JudgeTaskInfo{}, err
 		}
 		info.Result = &JudgeResult{
-			ID:              row.ResultID,
 			TaskID:          task.ID,
 			TenantID:        task.TenantID,
 			Version:         row.ResultVersion,
@@ -105,7 +168,7 @@ func taskInfoFromJoined(row sqlcgen.GetJudgeTaskWithResultRow) (JudgeTaskInfo, e
 			MaxScore:        row.MaxScore,
 			Details:         details,
 			Replay:          replay,
-			JudgeSandboxRef: row.JudgeSandboxRef,
+			JudgeSandboxRef: judgeSandboxRef(row.JudgeSandboxID),
 			JudgedAt:        timex.FromTimestamptz(row.JudgedAt),
 			IsRejudge:       row.IsRejudge,
 		}
@@ -113,24 +176,15 @@ func taskInfoFromJoined(row sqlcgen.GetJudgeTaskWithResultRow) (JudgeTaskInfo, e
 	return info, nil
 }
 
-// taskInfosFromRows 批量转换列表查询。
-func taskInfosFromRows(rows []sqlcgen.ListJudgeTasksRow) ([]JudgeTaskInfo, error) {
-	out := make([]JudgeTaskInfo, 0, len(rows))
-	for _, row := range rows {
-		info, err := taskInfoFromJoined(sqlcgen.GetJudgeTaskWithResultRow(row))
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, info)
-	}
-	return out, nil
-}
-
 // fingerprintFromRow 转换查重特征行。
-func fingerprintFromRow(row sqlcgen.SubmissionFingerprint) (SubmissionFingerprint, error) {
+func fingerprintFromRow(row sqlcgen.FindExactFingerprintsRow) (SubmissionFingerprint, error) {
+	codeHash, err := pkgcrypto.SHA256HexFromBytes(row.CodeHash)
+	if err != nil {
+		return SubmissionFingerprint{}, fmt.Errorf("判题指纹 %d 的 code_hash 数据异常: %w", row.ID, err)
+	}
 	vector := map[string]float64{}
 	if len(row.SimVector) > 0 {
-		if err := jsonx.DecodeStrict(row.SimVector, &vector); err != nil {
+		if err := jsonvalue.Decode(row.SimVector, &vector); err != nil {
 			return SubmissionFingerprint{}, err
 		}
 	}
@@ -141,13 +195,13 @@ func fingerprintFromRow(row sqlcgen.SubmissionFingerprint) (SubmissionFingerprin
 		ProblemRef:        row.ProblemRef,
 		SubmitterTenantID: row.SubmitterTenantID,
 		SubmitterID:       row.SubmitterID,
-		CodeHash:          row.CodeHash,
+		CodeHash:          codeHash,
 		SimVector:         vector,
 		CreatedAt:         timex.FromTimestamptz(row.CreatedAt),
 	}, nil
 }
 
-func fingerprintsFromRows(rows []sqlcgen.SubmissionFingerprint) ([]SubmissionFingerprint, error) {
+func fingerprintsFromRows(rows []sqlcgen.FindExactFingerprintsRow) ([]SubmissionFingerprint, error) {
 	out := make([]SubmissionFingerprint, 0, len(rows))
 	for _, row := range rows {
 		item, err := fingerprintFromRow(row)
@@ -159,33 +213,38 @@ func fingerprintsFromRows(rows []sqlcgen.SubmissionFingerprint) ([]SubmissionFin
 	return out, nil
 }
 
-// outboxFromRow 转换 sqlc outbox 模型,避免 service 直接依赖生成类型。
-func outboxFromRow(row sqlcgen.JudgeEventOutbox) JudgeEventOutbox {
-	return outboxFromFields(row.ID, row.TenantID, row.TaskID, row.Subject, row.Payload, row.Status, row.RetryCount, row.NextAttemptAt, row.LastError, row.CreatedAt, row.UpdatedAt, row.LeaseUntil, row.LeaseToken)
-}
-
-// outboxFromFields 汇总 outbox 行字段,避免业务层依赖 sqlc 临时类型。
-func outboxFromFields(id, tenantID, taskID int64, subject string, payload []byte, status int16, retryCount int32, nextAttemptAt pgtype.Timestamptz, lastError pgtype.Text, createdAt, updatedAt, leaseUntil pgtype.Timestamptz, leaseToken string) JudgeEventOutbox {
-	return JudgeEventOutbox{
-		ID:            id,
-		TenantID:      tenantID,
-		TaskID:        taskID,
-		Subject:       subject,
-		Payload:       payload,
-		Status:        status,
-		RetryCount:    retryCount,
-		NextAttemptAt: timex.FromTimestamptz(nextAttemptAt),
-		LastError:     pgtypex.TextValue(lastError),
-		CreatedAt:     timex.FromTimestamptz(createdAt),
-		UpdatedAt:     timex.FromTimestamptz(updatedAt),
-		LeaseToken:    leaseToken,
-		LeaseUntil:    timex.FromTimestamptz(leaseUntil),
+func judgeEventSubjectCode(subject string) (int16, error) {
+	switch subject {
+	case contracts.SubjectJudgeCompleted:
+		return judgeEventSubjectCompleted, nil
+	case contracts.SubjectJudgeFailed:
+		return judgeEventSubjectFailed, nil
+	default:
+		return 0, fmt.Errorf("不支持的判题终态主题: %q", subject)
 	}
 }
 
-// decodeResourceSpec 解码数据库中的判题器资源配置。
-func decodeResourceSpec(raw []byte, typ int16, runtimeRequired bool) (JudgerResourceSpec, error) {
-	return parseJudgerResourceSpec(jsonx.RawMessage(raw), typ, runtimeRequired)
+func judgeEventSubjectName(subject int16) (string, error) {
+	switch subject {
+	case judgeEventSubjectCompleted:
+		return contracts.SubjectJudgeCompleted, nil
+	case judgeEventSubjectFailed:
+		return contracts.SubjectJudgeFailed, nil
+	default:
+		return "", fmt.Errorf("不支持的判题终态主题编号: %d", subject)
+	}
+}
+
+func outboxFromRow(row sqlcgen.JudgeEventOutbox) (JudgeEventOutbox, error) {
+	subject, err := judgeEventSubjectName(row.Subject)
+	if err != nil {
+		return JudgeEventOutbox{}, err
+	}
+	return JudgeEventOutbox{
+		ID: row.ID, TenantID: row.TenantID, TaskID: row.TaskID, Subject: subject, Payload: row.Payload,
+		Status: row.Status, RetryCount: row.RetryCount, NextAttemptAt: timex.FromTimestamptz(row.NextAttemptAt),
+		LastError: pgtypex.TextValue(row.LastError), LeaseToken: row.LeaseToken, LeaseUntil: timex.FromTimestamptz(row.LeaseUntil),
+	}, nil
 }
 
 // decodeSnapshot 解码任务输入快照。
@@ -194,7 +253,7 @@ func decodeSnapshot(raw []byte) (JudgeInputSnapshot, error) {
 	if len(raw) == 0 {
 		return out, nil
 	}
-	if err := jsonx.DecodeStrictKnownFields(raw, &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &out); err != nil {
 		return JudgeInputSnapshot{}, err
 	}
 	return out, nil
@@ -206,7 +265,7 @@ func decodeDetails(raw []byte) ([]JudgeResultDetail, error) {
 		return nil, nil
 	}
 	var out []JudgeResultDetail
-	if err := jsonx.DecodeStrictKnownFields(raw, &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -218,7 +277,7 @@ func decodeReplayTrace(raw []byte) (contracts.JudgeReplayTrace, error) {
 		return contracts.JudgeReplayTrace{Actions: []contracts.JudgeReplayAction{}}, nil
 	}
 	var out contracts.JudgeReplayTrace
-	if err := jsonx.DecodeStrictKnownFields(raw, &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &out); err != nil {
 		return contracts.JudgeReplayTrace{}, err
 	}
 	if out.Actions == nil {

@@ -182,13 +182,13 @@ func (s *Service) refreshExpireAt() time.Time {
 }
 
 // hashSecret 使用统一 HMAC 密钥哈希不透明凭证。
-func (s *Service) hashSecret(value string) (string, error) {
-	return crypto.HMACHash(s.hmacKey, value)
+func (s *Service) hashSecret(value string) ([]byte, error) {
+	return crypto.HMACSHA256(s.hmacKey, value)
 }
 
 // phoneHash 计算手机号查询哈希。
-func (s *Service) phoneHash(phone string) (string, error) {
-	return crypto.HMACHash(s.hmacKey, phone)
+func (s *Service) phoneHash(phone string) ([]byte, error) {
+	return crypto.HMACSHA256(s.hmacKey, phone)
 }
 
 // encryptPhone 加密手机号明文。
@@ -197,7 +197,7 @@ func (s *Service) encryptPhone(phone string) ([]byte, error) {
 }
 
 // protectPhone 生成手机号存储所需的密文与检索哈希,统一走 crypto.ProtectPhone,与验收种子共享唯一实现。
-func (s *Service) protectPhone(phone string) ([]byte, string, error) {
+func (s *Service) protectPhone(phone string) ([]byte, []byte, error) {
 	return crypto.ProtectPhone(s.cipher, s.hmacKey, phone)
 }
 

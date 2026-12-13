@@ -16,11 +16,11 @@ import (
 	"chaimir/pkg/crypto"
 )
 
-// accountSearchPhoneHash 搜索词是完整手机号时返回它的哈希,否则返回空串(半截号码无法匹配加密存储的手机号)。
-func accountSearchPhoneHash(keyword string, hash func(string) (string, error)) (string, error) {
+// accountSearchPhoneHash 搜索词是完整手机号时返回它的哈希,否则不增加手机号筛选。
+func accountSearchPhoneHash(keyword string, hash func(string) ([]byte, error)) ([]byte, error) {
 	phone := strings.TrimSpace(keyword)
 	if ValidatePhone(phone) != nil {
-		return "", nil
+		return nil, nil
 	}
 	return hash(phone)
 }
@@ -105,7 +105,7 @@ func (s *Service) CreateAccountByAdmin(ctx context.Context, req CreateAccountReq
 	if err := ValidatePhone(req.Phone); err != nil {
 		return AccountDTO{}, "", err
 	}
-	role, err := baseRoleNumber(req.BaseIdentity)
+	_, err = baseRoleNumber(req.BaseIdentity)
 	if err != nil {
 		return AccountDTO{}, "", err
 	}
@@ -138,8 +138,8 @@ func (s *Service) CreateAccountByAdmin(ctx context.Context, req CreateAccountReq
 		if req.UseActivation && !currentTenant.EnableActivationCode {
 			return apperr.ErrIdentityActivationDisabled
 		}
-		// 教师只能挂真实院系,学生只能挂真实班级;account_profile 没有外键,必须在 service 层显式防脏数据。
-		if err := validateAccountOrgForProfile(ctx, tx, id.TenantID, req.BaseIdentity, req.OrgID.Int64(), req.EnrollmentYear); err != nil {
+		// 组织资料只能挂靠同校仍在使用的院系或班级。
+		if err := validateAccountOrganization(ctx, tx, id.TenantID, req.BaseIdentity, req.OrgID.Int64()); err != nil {
 			return err
 		}
 		row, err := tx.CreateAccount(ctx, CreateAccountInput{
@@ -152,15 +152,15 @@ func (s *Service) CreateAccountByAdmin(ctx context.Context, req CreateAccountReq
 			BaseIdentity:  req.BaseIdentity,
 			Status:        status,
 			MustChangePwd: mustChange,
-			Roles:         []RoleCreateInput{{ID: s.ids.Generate(), Role: role}},
-			Profile:       &CreateProfileInput{No: strings.TrimSpace(req.No), OrgID: req.OrgID.Int64(), EnrollmentYear: req.EnrollmentYear, Title: strings.TrimSpace(req.Title)},
+
+			Profile: &CreateProfileInput{No: strings.TrimSpace(req.No), OrgID: req.OrgID.Int64(), Title: strings.TrimSpace(req.Title)},
 		})
 		if err != nil {
 			return err
 		}
 		account = row
 		if req.UseActivation {
-			activationPlain, err = s.createActivationCodeInTx(ctx, tx, id.TenantID, accountID, id.AccountID)
+			activationPlain, err = s.createActivationCodeInTx(ctx, tx, id.TenantID, accountID)
 			if err != nil {
 				return err
 			}
@@ -188,10 +188,10 @@ func (s *Service) UpdateAccountByAdmin(ctx context.Context, accountID int64, req
 			return err
 		}
 		// 账号基础身份不可编辑,因此组织类型校验必须以数据库中的身份为准,不能信任前端字段。
-		if err := validateAccountOrgForProfile(ctx, tx, id.TenantID, current.BaseIdentity, req.OrgID.Int64(), req.EnrollmentYear); err != nil {
+		if err := validateAccountOrganization(ctx, tx, id.TenantID, current.BaseIdentity, req.OrgID.Int64()); err != nil {
 			return err
 		}
-		row, err := tx.UpdateAccountEditable(ctx, id.TenantID, accountID, UpdateAccountRequest{Name: strings.TrimSpace(req.Name), OrgID: req.OrgID, EnrollmentYear: req.EnrollmentYear, Title: strings.TrimSpace(req.Title)})
+		row, err := tx.UpdateAccountEditable(ctx, id.TenantID, accountID, UpdateAccountRequest{Name: strings.TrimSpace(req.Name), OrgID: req.OrgID, Title: strings.TrimSpace(req.Title)})
 		if err != nil {
 			return err
 		}
@@ -264,7 +264,7 @@ func (s *Service) GrantSchoolAdmin(ctx context.Context, accountID int64) error {
 		if account.BaseIdentity != BaseIdentityTeacher {
 			return apperr.ErrIdentityTeacherAdminRequired
 		}
-		if err := tx.GrantRole(ctx, id.TenantID, accountID, contracts.RoleNumSchoolAdmin, s.ids.Generate()); err != nil {
+		if err := tx.SetSchoolAdmin(ctx, id.TenantID, accountID, true); err != nil {
 			return err
 		}
 		return s.auditAccount(ctx, id, "account.admin.grant", accountID)
@@ -297,7 +297,7 @@ func (s *Service) RevokeSchoolAdmin(ctx context.Context, accountID int64) error 
 		if err := validateSchoolAdminRemoval(ctx, tx, id.TenantID, account); err != nil {
 			return err
 		}
-		if err := tx.RevokeRole(ctx, id.TenantID, accountID, contracts.RoleNumSchoolAdmin); err != nil {
+		if err := tx.SetSchoolAdmin(ctx, id.TenantID, accountID, false); err != nil {
 			return err
 		}
 		return s.auditAccount(ctx, id, "account.admin.revoke", accountID)
@@ -338,7 +338,7 @@ func (s *Service) updateAccountStatusInTx(ctx context.Context, tx TxStore, id te
 			return err
 		}
 	}
-	if _, err := tx.UpdateAccountStatus(ctx, accountID, id.TenantID, status, status == AccountStatusCancelled); err != nil {
+	if _, err := tx.UpdateAccountStatus(ctx, accountID, id.TenantID, status); err != nil {
 		return err
 	}
 	if status == AccountStatusDisabled || status == AccountStatusCancelled || status == AccountStatusArchived {
@@ -360,7 +360,7 @@ func validateSchoolAdminRemoval(ctx context.Context, tx TxStore, tenantID int64,
 	if account.Status != AccountStatusActive || !hasRoleNumber(account.Roles, contracts.RoleNumSchoolAdmin) {
 		return nil
 	}
-	count, err := tx.CountActiveRoleAccounts(ctx, tenantID, contracts.RoleNumSchoolAdmin)
+	count, err := tx.CountActiveSchoolAdmins(ctx, tenantID)
 	if err != nil {
 		return err
 	}
@@ -482,7 +482,7 @@ func hasRoleNumber(roles []int16, want int16) bool {
 }
 
 // createActivationCodeInTx 统一单账号、导入与首管开通的激活码签发,明文只返回一次。
-func (s *Service) createActivationCodeInTx(ctx context.Context, tx TxStore, tenantID, accountID, createdBy int64) (string, error) {
+func (s *Service) createActivationCodeInTx(ctx context.Context, tx TxStore, tenantID, accountID int64) (string, error) {
 	code, err := crypto.RandomToken(16)
 	if err != nil {
 		return "", err
@@ -491,7 +491,7 @@ func (s *Service) createActivationCodeInTx(ctx context.Context, tx TxStore, tena
 	if err != nil {
 		return "", err
 	}
-	if _, err := tx.CreateActivationCode(ctx, CreateActivationInput{ID: s.ids.Generate(), TenantID: tenantID, AccountID: accountID, CodeHash: hash, ExpireAt: s.activationExpireAt(), CreatedBy: createdBy}); err != nil {
+	if _, err := tx.CreateActivationCode(ctx, CreateActivationInput{TenantID: tenantID, AccountID: accountID, CodeHash: hash, ExpireAt: s.activationExpireAt()}); err != nil {
 		return "", err
 	}
 	return code, nil
@@ -515,8 +515,8 @@ func (s *Service) auditTenantOperation(ctx context.Context, id tenant.Identity, 
 	return s.auditWriter.Write(ctx, entry)
 }
 
-// validateAccountOrgForProfile 校验账号档案组织挂靠,防止无外键 profile 写入不存在或类型错误的组织。
-func validateAccountOrgForProfile(ctx context.Context, tx TxStore, tenantID int64, baseIdentity int16, orgID int64, enrollmentYear int16) error {
+// validateAccountOrganization 校验账号挂靠仍在使用的同校组织。
+func validateAccountOrganization(ctx context.Context, tx TxStore, tenantID int64, baseIdentity int16, orgID int64) error {
 	if orgID <= 0 {
 		return apperr.ErrIdentityAccountUpdateInvalid
 	}
@@ -530,9 +530,6 @@ func validateAccountOrgForProfile(ctx context.Context, tx TxStore, tenantID int6
 			return apperr.ErrIdentityOrgInvalidInput
 		}
 	case BaseIdentityStudent:
-		if enrollmentYear <= 0 {
-			return apperr.ErrIdentityAccountUpdateInvalid
-		}
 		ok, err := tx.ClassExists(ctx, tenantID, orgID)
 		if err != nil {
 			return err

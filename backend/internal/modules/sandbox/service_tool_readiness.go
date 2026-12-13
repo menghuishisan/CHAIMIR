@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"chaimir/internal/contracts"
 	"chaimir/pkg/apperr"
 )
 
@@ -14,11 +15,7 @@ var (
 	errToolFailed   = errors.New("工具工作负载启动失败")
 )
 
-func frozenSandboxTools(sb Sandbox) ([]SandboxTool, error) {
-	snapshot, err := verifiedCompositionSnapshot(sb)
-	if err != nil {
-		return nil, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
-	}
+func frozenSandboxTools(sb Sandbox, snapshot contracts.SandboxCompositionSnapshot) ([]SandboxTool, error) {
 	tools := make([]SandboxTool, 0, len(snapshot.Components))
 	seen := make(map[string]struct{}, len(snapshot.Components))
 	for _, component := range snapshot.Components {
@@ -39,8 +36,8 @@ func frozenSandboxTools(sb Sandbox) ([]SandboxTool, error) {
 	return tools, nil
 }
 
-func (s *Service) currentSandboxTools(ctx context.Context, sb Sandbox) ([]SandboxTool, error) {
-	tools, err := frozenSandboxTools(sb)
+func (s *Service) currentSandboxTools(ctx context.Context, sb Sandbox, snapshot contracts.SandboxCompositionSnapshot) ([]SandboxTool, error) {
+	tools, err := frozenSandboxTools(sb, snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +85,11 @@ func (s *Service) readySandboxTool(ctx context.Context, sb Sandbox, kind int16, 
 	if !sandboxExecAllowed(sb) {
 		return SandboxTool{}, apperr.ErrSandboxStateInvalid
 	}
-	tools, err := frozenSandboxTools(sb)
+	snapshot, err := s.admittedCompositionSnapshot(sb)
+	if err != nil {
+		return SandboxTool{}, err
+	}
+	tools, err := frozenSandboxTools(sb, snapshot)
 	if err != nil {
 		return SandboxTool{}, err
 	}

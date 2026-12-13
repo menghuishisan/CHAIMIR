@@ -106,6 +106,7 @@ const BATTLE_MATCH_STATUS_LABELS: Record<BattleMatchStatus, string> = {
   [BattleMatchStatus.RUNNING]: '对局进行中',
   [BattleMatchStatus.DONE]: '对局结束',
   [BattleMatchStatus.FAILED]: '对局未完成',
+  [BattleMatchStatus.REPLAYED]: '因安全暂停重放',
 }
 
 /** battleMatchStatusLabel 返回对局状态文案。 */
@@ -196,7 +197,6 @@ export function vulnPrevalidateStatusLabel(status: VulnPrevalidateStatus): strin
 const VULN_PROBLEM_STATUS_LABELS: Record<VulnProblemStatus, string> = {
   [VulnProblemStatus.DRAFT]: '草稿',
   [VulnProblemStatus.FINALIZED]: '已固化到题库',
-  [VulnProblemStatus.DISCARDED]: '已弃用',
 }
 
 /** vulnProblemStatusLabel 返回漏洞题草稿状态文案。 */

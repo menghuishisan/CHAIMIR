@@ -7,7 +7,7 @@ import type {
   JudgerType,
 } from '../constants/judge'
 import type { SnowflakeID } from './common'
-import type { SandboxCompositionSnapshot, SandboxCompositionSpec } from './composition'
+import type { SandboxCompositionSnapshot, SandboxCompositionSpec, SandboxPrivateSidecarSpec } from './composition'
 
 export interface JudgeTask {
   task_id: SnowflakeID
@@ -58,33 +58,31 @@ export interface JudgerRequest {
   code: string
   name: string
   type: JudgerType
-  executor_ref: string
   runtime_required: boolean
-  default_timeout_sec: number
+  timeout_sec: number
   /** composition 只在写入时提交,服务端编译后不原样持久化 */
   composition: SandboxCompositionSpec
   resource_spec: JudgerExecutionSpec
   status: JudgerStatus
 }
 
-/** JudgerExecutionSpec 是可提交的受控执行策略,不含任何组合快照或镜像字段。 */
+/** 可提交的执行策略及 M2 私有容器声明，不接受冻结组合快照。 */
 export interface JudgerExecutionSpec {
   genesis_ref?: string
   init_script_ref?: string
   command?: string[]
   exec_target?: string
-  execution_sidecars?: unknown[]
-  timeout_sec?: number
+  execution_sidecars?: SandboxPrivateSidecarSpec[]
   max_retries?: number
   suite_archive_name?: string
   selftest?: Record<string, unknown>
 }
 
 /**
- * JudgerResourceSpec 是数据库里唯一持久化的判题执行事实,只读。
+ * JudgerResourceSpec 是执行策略与 M2 冻结事实的只读管理视图。
  * 它比可提交的执行策略多一个服务端编译冻结的组合快照 —— 详情页把它当事实展示,不回填为编辑输入。
  */
-export interface JudgerResourceSpec extends JudgerExecutionSpec {
+export interface JudgerResourceSpec extends Omit<JudgerExecutionSpec, 'execution_sidecars'> {
   composition_snapshot?: SandboxCompositionSnapshot
 }
 
@@ -93,6 +91,5 @@ export interface Judger extends Omit<JudgerRequest, 'composition' | 'resource_sp
   id: SnowflakeID
   resource_spec: JudgerResourceSpec
   selftest_status: JudgerSelftestStatus
-  created_at?: string
   updated_at?: string
 }

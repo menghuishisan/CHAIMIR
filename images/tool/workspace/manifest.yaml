@@ -19,21 +19,23 @@ description: 工作区文件、归档、受控终端及独立非学生容器的�
 source:
   type: platform-built
 upstream:
-  image: alpine:3.23
-  version: 3.23
-  digest: sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+  image: alpine:3.25
+  version: "3.25"
+  digest: sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   runtime_packages:
     - jq=1.8.2-r0
-    - curl=8.22.0-r0
-    - libcurl=8.22.0-r0
-    - libcrypto3=3.5.9-r0
-    - libexpat=2.9.0-r0
-    - libssl3=3.5.9-r0
+    - curl=8.23.0-r0
+    - libcurl=8.23.0-r0
+    - libcrypto3=3.5.10-r0
+    - libexpat=2.11.0-r0
+    - libssl3=3.5.10-r0
 data_driven: false
 capabilities:
   provides:
-    - workspace-files
-    - workspace-terminal
+    - name: workspace-files
+      version: "1"
+    - name: workspace-terminal
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

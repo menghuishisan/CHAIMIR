@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -39,6 +40,9 @@ func (s *Service) reconcileJudgerCatalog(ctx context.Context, runtimeCode string
 		return err
 	}
 	var failures []error
+	sort.SliceStable(judgers, func(i, j int) bool {
+		return judgers[i].Code == contracts.JudgerCodeTheoryQuestion && judgers[j].Code != contracts.JudgerCodeTheoryQuestion
+	})
 	for _, item := range judgers {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
@@ -52,11 +56,14 @@ func (s *Service) reconcileJudgerCatalog(ctx context.Context, runtimeCode string
 		if builtinTheory && runtimeCode != "" {
 			continue
 		}
-		composition, ok := judgerComposition(item)
-		if runtimeCode != "" && ok && !compositionReferencesRuntime(composition, runtimeCode) {
+		composition, valid := judgerComposition(item)
+		if runtimeCode != "" && valid && !compositionReferencesRuntime(composition, runtimeCode) {
 			continue
 		}
-		if err := s.reconcileJudger(ctx, item, composition, ok); err != nil {
+		if err := s.reconcileCatalogJudger(ctx, item.ID, runtimeCode); err != nil {
+			if ctx.Err() != nil {
+				return errors.Join(append(failures, ctx.Err())...)
+			}
 			logging.ErrorContext(ctx, "judge catalog reconciliation failed", apperr.AsAppError(err),
 				slog.Int64("tenant_id", 0), slog.Int64("judger_id", item.ID), slog.String("judger_code", item.Code))
 			failures = append(failures, fmt.Errorf("判题器 %s 目录恢复失败: %w", item.Code, err))
@@ -64,6 +71,59 @@ func (s *Service) reconcileJudgerCatalog(ctx context.Context, runtimeCode string
 	}
 	return errors.Join(failures...)
 }
+
+// reconcileCatalogJudger serializes one judger and reloads its state after waiting.
+// Runtime completion never waits behind an unrelated judger's image distribution.
+func (s *Service) reconcileCatalogJudger(ctx context.Context, judgerID int64, runtimeCode string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	newGate := &catalogReconcileGate{token: make(chan struct{}, 1)}
+	newGate.token <- struct{}{}
+	value, _ := s.catalogReconcile.LoadOrStore(judgerID, newGate)
+	gate := value.(*catalogReconcileGate)
+	if err := gate.lock(ctx); err != nil {
+		return err
+	}
+	defer gate.unlock()
+	var item Judger
+	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
+		var err error
+		item, err = tx.GetJudgerByID(ctx, judgerID)
+		return err
+	}); err != nil {
+		if db.IsNoRows(err) {
+			return nil
+		}
+		return err
+	}
+	builtinTheory := item.Code == contracts.JudgerCodeTheoryQuestion && item.Type == JudgerTypeTheoryQuestion
+	if !builtinTheory && (!judgerNeedsSandbox(item.Type, item.RuntimeRequired) ||
+		(item.Status == JudgerStatusDisabled && item.ResourceSpec.DisabledReason == "")) {
+		return nil
+	}
+	if builtinTheory && runtimeCode != "" {
+		return nil
+	}
+	composition, valid := judgerComposition(item)
+	if runtimeCode != "" && valid && !compositionReferencesRuntime(composition, runtimeCode) {
+		return nil
+	}
+	return s.reconcileJudger(ctx, item, composition, valid)
+}
+
+type catalogReconcileGate struct{ token chan struct{} }
+
+func (g *catalogReconcileGate) lock(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.token:
+		return nil
+	}
+}
+
+func (g *catalogReconcileGate) unlock() { g.token <- struct{}{} }
 
 // reconcileJudger 验证完整依赖后才开放执行,失败时保留声明供下一轮恢复。
 func (s *Service) reconcileJudger(ctx context.Context, original Judger, composition contracts.SandboxCompositionSpec, valid bool) error {
@@ -130,7 +190,7 @@ func (s *Service) reconcileJudger(ctx context.Context, original Judger, composit
 
 // compileJudgerSnapshot 统一编译、补齐私有镜像闭包并登记最终摘要。
 func (s *Service) compileJudgerSnapshot(ctx context.Context, composition contracts.SandboxCompositionSpec, resource JudgerResourceSpec) (contracts.SandboxCompositionSnapshot, error) {
-	return s.sandbox.CompilePlatformSandboxComposition(ctx, composition, privateSidecarsForSandbox(resource.ExecutionSidecars))
+	return s.sandbox.CompilePlatformSandboxComposition(ctx, composition, resource.CompositionSnapshot.PrivateSidecars)
 }
 
 // persistJudgerExecutionState 回写唯一配置版本的状态,未命中表示结果已过期。

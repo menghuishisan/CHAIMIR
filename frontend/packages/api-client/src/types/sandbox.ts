@@ -122,6 +122,7 @@ export interface SandboxRuntimeRequest {
 export type SandboxAdapterSpec = Record<string, unknown>
 
 export interface SandboxRuntime extends Omit<SandboxRuntimeRequest, 'status'> {
+  execution_digest: string
   id: SnowflakeID
   status: RuntimeStatus
   selftest_status: RuntimeSelftestStatus
@@ -133,7 +134,6 @@ export interface SandboxRuntimeImageRequest {
   image_url: string
   version: string
   digest: string
-  genesis_baked: boolean
 }
 
 /**
@@ -142,12 +142,13 @@ export interface SandboxRuntimeImageRequest {
  * 读取时不回显 —— 前端也就无法把它当编辑输入再送回去(§7.5)。
  */
 export interface SandboxRuntimeImage {
+  execution_digest: string
+  selftest_status: RuntimeSelftestStatus
   id: SnowflakeID
   runtime_id: SnowflakeID
   image_url: string
   version: string
   status: RuntimeImageStatus
-  genesis_baked: boolean
 }
 
 export interface SandboxToolRequest {
@@ -182,7 +183,7 @@ interface SandboxComponentBinding {
   name: string
   title?: string
   optional?: boolean
-  capability: string
+  capability: SandboxCapabilityRef
   source_component: string
   source_endpoint?: string
   endpoint: string
@@ -192,11 +193,18 @@ interface SandboxComponentBinding {
   multiple?: boolean
 }
 
+/** 组件接口的主版本与声明操作，与镜像软件版本无关。 */
+export interface SandboxCapabilityRef {
+  name: string
+  version: string
+  operations?: string[]
+}
+
 /** SandboxComponentCapabilities 是组件能力声明,供服务端编译器校验组合;前端只读展示。 */
 interface SandboxComponentCapabilities {
-  provides?: string[] | null
-  requires?: string[] | null
-  conflicts?: string[] | null
+  provides?: SandboxCapabilityRef[] | null
+  requires?: SandboxCapabilityRef[] | null
+  conflicts?: SandboxCapabilityRef[] | null
   cardinality?: string
   placement?: string
   config_schema?: Record<string, unknown> | null
@@ -262,6 +270,8 @@ export interface SandboxPrepullStatus {
 }
 
 export interface SandboxRuntimeSelftestStatus {
+  image_id: SnowflakeID
+  execution_digest: string
   runtime_id: SnowflakeID
   selftest_status: RuntimeSelftestStatus
   runtime_status: RuntimeStatus

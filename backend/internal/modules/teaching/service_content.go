@@ -251,10 +251,17 @@ func (s *Service) JoinCourseByInvite(ctx context.Context, req JoinCourseRequest)
 		if course.TenantID != id.TenantID {
 			return apperr.ErrTeachingInviteInvalid
 		}
+		course, err = tx.GetCourseForUpdate(ctx, id.TenantID, course.ID)
+		if err != nil {
+			return err
+		}
+		if course.InviteCode != code {
+			return apperr.ErrTeachingInviteInvalid
+		}
 		if err := ensureCourseJoinable(course); err != nil {
 			return err
 		}
-		member, err = tx.CreateCourseMember(ctx, CourseMember{ID: s.ids.Generate(), TenantID: id.TenantID, CourseID: course.ID, StudentID: id.AccountID, JoinMode: JoinModeInvite})
+		member, err = tx.CreateCourseMember(ctx, CourseMember{TenantID: id.TenantID, CourseID: course.ID, StudentID: id.AccountID, JoinMode: JoinModeInvite})
 		return err
 	}); err != nil {
 		return MemberDTO{}, err
@@ -294,7 +301,7 @@ func (s *Service) AddCourseMembers(ctx context.Context, courseID int64, req Batc
 	}
 	var members []CourseMember
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		course, err := tx.GetCourse(ctx, id.TenantID, courseID)
+		course, err := tx.GetCourseForUpdate(ctx, id.TenantID, courseID)
 		if err != nil {
 			return err
 		}
@@ -306,7 +313,7 @@ func (s *Service) AddCourseMembers(ctx context.Context, courseID int64, req Batc
 		}
 		members = make([]CourseMember, 0, len(students))
 		for _, student := range students {
-			member, err := tx.CreateCourseMember(ctx, CourseMember{ID: s.ids.Generate(), TenantID: id.TenantID, CourseID: courseID, StudentID: student.AccountID, JoinMode: JoinModeTeacher})
+			member, err := tx.CreateCourseMember(ctx, CourseMember{TenantID: id.TenantID, CourseID: courseID, StudentID: student.AccountID, JoinMode: JoinModeTeacher})
 			if err != nil {
 				return err
 			}
@@ -375,7 +382,7 @@ func (s *Service) RemoveCourseMember(ctx context.Context, courseID, studentID in
 		return err
 	}
 	return s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		course, err := tx.GetCourse(ctx, id.TenantID, courseID)
+		course, err := tx.GetCourseForUpdate(ctx, id.TenantID, courseID)
 		if err != nil {
 			return mapCourseError(err)
 		}
@@ -469,7 +476,7 @@ func (s *Service) ensureCourseReadable(ctx context.Context, tx TxStore, tenantID
 func (s *Service) courseReadAccess(ctx context.Context, tx TxStore, tenantID, courseID, accountID int64) (bool, error) {
 	course, err := tx.GetCourse(ctx, tenantID, courseID)
 	if err != nil {
-		return false, err
+		return false, mapCourseError(err)
 	}
 	if course.TeacherID == accountID {
 		return true, nil

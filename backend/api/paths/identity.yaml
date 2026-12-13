@@ -344,7 +344,10 @@
     security:
       - bearerAuth: []
     requestBody:
-      $ref: "#/components/requestBodies/ObjectBody"
+      required: true
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/TenantConfigRequest" }
     responses:
       "200":
         $ref: "#/components/responses/Standard"
@@ -388,6 +391,7 @@
   get:
     tags: [identity]
     summary: 查询租户 SSO 配置
+    description: 配置以协议类型作为租户内自然键；响应不包含无独立身份的代理 ID，LDAP 凭据由服务端脱敏。
     operationId: identityListSSO
     x-chaimir-audience: school-admin
     security:
@@ -400,6 +404,7 @@
   put:
     tags: [identity]
     summary: 保存租户 SSO 配置
+    description: 按协议类型创建或覆盖租户配置；响应以 tenant_id 和 type 标识配置。
     operationId: identityUpsertSSO
     x-chaimir-audience: school-admin
     security:

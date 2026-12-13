@@ -46,7 +46,7 @@ func (o *K8sOrchestrator) StopSandboxCompute(ctx context.Context, sb Sandbox) er
 	}
 	for index := range pods.Items {
 		pod := &pods.Items[index]
-		desired := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Labels: sandboxManagedLabels(sb)}}
+		desired := &corev1.Pod{Name: pod.Name, Labels: sandboxManagedLabels(sb)}
 		if err := platformk8s.VerifyManagedLabels(pod, desired); err != nil {
 			return err
 		}

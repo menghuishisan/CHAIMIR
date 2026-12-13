@@ -25,11 +25,7 @@ func RegisterEventSubscriptions(bus eventbus.Bus, svc *Service) error {
 	if err != nil {
 		return fmt.Errorf("sandbox subscribe tenant provision: %w", err)
 	}
-	fanout, ok := bus.(eventbus.FanoutBus)
-	if !ok {
-		return apperr.ErrEventBusMissing
-	}
-	if err := fanout.SubscribeFanout(contracts.SubjectSandboxSessionsRevoked, handleSandboxSessionsRevoked(svc.wsHub)); err != nil {
+	if err := bus.SubscribeFanout(contracts.SubjectSandboxSessionsRevoked, handleSandboxSessionsRevoked(svc.wsHub)); err != nil {
 		return fmt.Errorf("sandbox subscribe session revocation: %w", err)
 	}
 	return nil
@@ -39,8 +35,7 @@ func publishSandboxSessionsRevoked(ctx context.Context, bus eventbus.Bus, tenant
 	if len(accountIDs) == 0 {
 		return nil
 	}
-	fanout, ok := bus.(eventbus.FanoutBus)
-	if !ok {
+	if bus == nil {
 		return apperr.ErrEventBusMissing
 	}
 	sessions := make([]contracts.SandboxSessionRef, 0, len(accountIDs))
@@ -50,7 +45,7 @@ func publishSandboxSessionsRevoked(ctx context.Context, bus eventbus.Bus, tenant
 		}
 		sessions = append(sessions, contracts.SandboxSessionRef{SandboxID: sandboxID, AccountID: accountID})
 	}
-	return fanout.PublishFanout(context.WithoutCancel(ctx), contracts.SubjectSandboxSessionsRevoked, contracts.SandboxSessionsRevokedEvent{TenantID: tenantID, Sessions: sessions})
+	return bus.Publish(context.WithoutCancel(ctx), contracts.SubjectSandboxSessionsRevoked, contracts.SandboxSessionsRevokedEvent{TenantID: tenantID, Sessions: sessions})
 }
 
 func handleSandboxSessionsRevoked(hub sandboxSessionCloser) eventbus.Handler {

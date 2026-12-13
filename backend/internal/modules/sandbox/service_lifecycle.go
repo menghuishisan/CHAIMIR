@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -41,6 +42,9 @@ func (s *Service) PauseSandbox(ctx context.Context, req contracts.SandboxControl
 	}
 	if sb.Status == SandboxStatusPaused {
 		return nil
+	}
+	if _, err := s.admittedCompositionSnapshot(sb); err != nil {
+		return err
 	}
 	var acquired bool
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
@@ -84,16 +88,7 @@ func (s *Service) PauseSandbox(ctx context.Context, req contracts.SandboxControl
 			if err != nil {
 				return apperr.ErrSandboxRecycleFailed.WithCause(err)
 			}
-			updated, err := s.persistSandboxSnapshot(ctx, sb, plan, result, func(tx TxStore) error {
-				detail, err := jsonBytes(map[string]any{"snapshot_ref": result.Ref, "snapshot_domains": result.Domains})
-				if err != nil {
-					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-				}
-				if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), tenantID, sandboxID, EventTypePhaseChange, detail); err != nil {
-					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-				}
-				return nil
-			})
+			updated, err := s.persistSandboxSnapshot(ctx, sb, plan, result)
 			if err != nil {
 				return err
 			}
@@ -122,13 +117,6 @@ func (s *Service) PauseSandbox(ctx context.Context, req contracts.SandboxControl
 		if _, err := tx.UpdateSandboxPhaseStatus(ctx, tenantID, sandboxID, sb.Phase, SandboxStatusPaused); err != nil {
 			return err
 		}
-		detail, err := jsonBytes(map[string]any{"phase": sb.Phase, "status": SandboxStatusPaused})
-		if err != nil {
-			return err
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), tenantID, sandboxID, EventTypePhaseChange, detail); err != nil {
-			return err
-		}
 		return s.writeSystemAudit(ctx, tenantID, "sandbox.pause", "sandbox", sandboxID, nil)
 	}); err != nil {
 		return apperr.ErrSandboxStatePersistFailed.WithCause(err)
@@ -140,6 +128,7 @@ func (s *Service) PauseSandbox(ctx context.Context, req contracts.SandboxControl
 func (s *Service) queueFailedPause(ctx context.Context, expected Sandbox, cause error, expiredOnly bool) error {
 	persistCtx, cancel := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
 	defer cancel()
+	logging.ErrorContext(persistCtx, "sandbox pause preparation failed", apperr.AsAppError(cause), slog.Int64("tenant_id", expected.TenantID), slog.Int64("sandbox_id", expected.ID))
 	queued := false
 	err := s.store.TenantTx(persistCtx, expected.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.GetSandboxForUpdate(ctx, expected.TenantID, expected.ID)
@@ -163,11 +152,7 @@ func (s *Service) queueFailedPause(ctx context.Context, expected Sandbox, cause 
 		if !released {
 			return errSandboxResourceLeaseLost
 		}
-		detail, err := jsonBytes(map[string]any{"stage": "pause", "error": logging.ErrorText(cause)})
-		if err != nil {
-			return err
-		}
-		return tx.CreateSandboxEvent(ctx, s.ids.Generate(), current.TenantID, current.ID, EventTypeError, detail)
+		return nil
 	})
 	if err != nil {
 		return apperr.ErrSandboxStatePersistFailed.WithCause(err)
@@ -244,6 +229,9 @@ func (s *Service) DestroySandbox(ctx context.Context, req contracts.SandboxContr
 }
 
 func (s *Service) prepareSandboxResume(ctx context.Context, expected Sandbox) (contracts.PreparedSandboxResume, error) {
+	if expected.imageSecurityRevoked {
+		return nil, apperr.ErrSandboxImageAttestationInvalid
+	}
 	restart := expected.Status == SandboxStatusPaused || (expected.Status == SandboxStatusDestroyed && strings.TrimSpace(expected.SnapshotRef) != "")
 	if restart {
 		plan, err := s.planForExistingSandbox(ctx, expected)
@@ -271,7 +259,8 @@ func (s *Service) prepareSandboxResume(ctx context.Context, expected Sandbox) (c
 			if err != nil {
 				return apperr.ErrSandboxNotFound.WithCause(err)
 			}
-			if current.Status != expected.Status || current.Phase != expected.Phase || current.SnapshotRef != expected.SnapshotRef ||
+			if current.imageSecurityRevoked || current.Status != expected.Status || current.Phase != expected.Phase || current.SnapshotRef != expected.SnapshotRef ||
+				current.CompositionDigest != expected.CompositionDigest ||
 				current.SourceRef != expected.SourceRef || current.resourceLeaseUntil.After(timex.Now()) {
 				return apperr.ErrSandboxStateInvalid
 			}
@@ -297,14 +286,10 @@ func (s *Service) prepareSandboxResume(ctx context.Context, expected Sandbox) (c
 				if !sandboxExecAllowed(current) {
 					return apperr.ErrSandboxStateInvalid
 				}
+				if _, err := s.admittedCompositionSnapshot(current); err != nil {
+					return err
+				}
 				if _, err := tx.UpdateSandboxPhaseStatus(ctx, tenantID, sandboxID, current.Phase, SandboxStatusRunning); err != nil {
-					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-				}
-				detail, err := jsonBytes(map[string]any{"status": SandboxStatusRunning, "phase": current.Phase})
-				if err != nil {
-					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-				}
-				if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), tenantID, sandboxID, EventTypePhaseChange, detail); err != nil {
 					return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 				}
 			}

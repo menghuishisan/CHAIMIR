@@ -8,7 +8,6 @@ import type {
   BaseIdentity,
   ClassStatus,
   DeployMode,
-  ImportBatchStatus,
   ImportTarget,
   SessionStatus,
   SmsScene,
@@ -152,7 +151,7 @@ export interface Tenant {
   /** 校徽的 data URI,只在读取租户配置与学校品牌时返回;可直接作为 img src */
   logo_image?: string
   display_name?: string
-  feature_flags: Record<string, unknown>
+  enabled_modules: TenantModule[]
   auth_mode: AuthMode
   enable_activation_code: boolean
   created_at: string
@@ -188,7 +187,7 @@ export interface UpdateTenantStatusRequest {
 
 export interface TenantConfigRequest {
   display_name: string
-  feature_flags: Record<string, unknown>
+  enabled_modules: TenantModule[]
   auth_mode: AuthMode
   enable_activation_code: boolean
 }
@@ -204,7 +203,6 @@ export interface TenantBrand {
 }
 
 export interface SSOConfig {
-  id: SnowflakeID
   tenant_id: SnowflakeID
   type: SsoType
   config: Record<string, unknown>
@@ -289,7 +287,6 @@ export interface CreateAccountRequest {
   no: string
   base_identity: BaseIdentity
   org_id: SnowflakeID
-  enrollment_year?: number
   title?: string
   initial_password?: string
   use_activation: boolean
@@ -298,7 +295,6 @@ export interface CreateAccountRequest {
 export interface UpdateAccountRequest {
   name: string
   org_id: SnowflakeID
-  enrollment_year?: number
   title?: string
 }
 
@@ -348,7 +344,6 @@ export interface ImportBatch {
   total: number
   success: number
   failed: number
-  status: ImportBatchStatus
   created_at: string
 }
 

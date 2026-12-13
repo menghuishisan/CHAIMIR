@@ -1,7 +1,7 @@
 // identity service_brand 文件实现校徽上传与学校品牌读取。
 //
 // 校徽为什么不走统一文件服务的短时投放授权:授权在签发和消费两端都绑定登录账号
-// (storage.BuildDownloadGrant 要求 account_id,下载入口再比对会话账号),
+// (storage.Service.IssueDownloadGrant 要求 account_id,下载入口再比对会话账号),
 // 而校徽最主要的展示位就是**还没有登录**的私有化部署登录页 —— 那里根本不存在账号可绑。
 // 为一张登录页图片开第二条免鉴权的二进制投放路由,等于绕开「所有授权只由统一入口消费」
 // (docs/总-API接口总览.md §统一文件服务),因此这里把校徽当页面内容处理:
@@ -57,10 +57,10 @@ func (s *Service) UploadTenantLogo(ctx context.Context, req TenantLogoUploadRequ
 		ContentType:       req.ContentType,
 		MaxBytes:          s.uploadCfg.TenantLogoMaxBytes,
 		ExpectedBucket:    s.objects.BucketAttach(),
-		AllowedFileName:   true,
-		Content:           req.Content,
-		KindValidator:     upload.BrandImageKindValid,
-		ScanPolicy:        upload.ScanPolicy{Required: s.uploadCfg.VirusScanRequired},
+
+		Content:       req.Content,
+		KindValidator: upload.BrandImageKindValid,
+		ScanPolicy:    upload.ScanPolicy{Required: s.uploadCfg.VirusScanRequired},
 	})
 	if err != nil {
 		return TenantDTO{}, apperr.ErrIdentityTenantLogoInvalid.WithCause(err)
@@ -84,7 +84,7 @@ func (s *Service) UploadTenantLogo(ctx context.Context, req TenantLogoUploadRequ
 			TenantID:             id.TenantID,
 			LogoRef:              plan.ObjectRef,
 			DisplayName:          current.DisplayName,
-			FeatureFlags:         current.FeatureFlags,
+			EnabledModules:       current.EnabledModules,
 			AuthMode:             current.AuthMode,
 			EnableActivationCode: current.EnableActivationCode,
 		})
@@ -128,7 +128,7 @@ func (s *Service) ClearTenantLogo(ctx context.Context) (TenantDTO, error) {
 			TenantID:             id.TenantID,
 			LogoRef:              "",
 			DisplayName:          current.DisplayName,
-			FeatureFlags:         current.FeatureFlags,
+			EnabledModules:       current.EnabledModules,
 			AuthMode:             current.AuthMode,
 			EnableActivationCode: current.EnableActivationCode,
 		})

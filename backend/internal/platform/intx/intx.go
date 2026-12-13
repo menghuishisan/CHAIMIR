@@ -37,10 +37,3 @@ func Int16(value int) (int16, bool) {
 	return int16(value), true
 }
 
-// Uint32 将非负 int 安全收窄为 uint32，超出范围时返回 false。
-func Uint32(value int) (uint32, bool) {
-	if value < 0 || uint64(value) > math.MaxUint32 {
-		return 0, false
-	}
-	return uint32(value), true
-}

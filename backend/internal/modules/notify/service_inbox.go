@@ -120,9 +120,21 @@ func (s *Service) ListPreferences(ctx context.Context) ([]PreferenceDTO, error) 
 	}
 	var out []PreferenceDTO
 	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		var err error
-		out, err = tx.ListPreferences(ctx, id.AccountID)
-		return err
+		disabled, err := tx.ListDisabledPreferenceTypes(ctx, id.TenantID, id.AccountID)
+		if err != nil {
+			return err
+		}
+		disabledTypes := make(map[string]struct{}, len(disabled))
+		for _, typ := range disabled {
+			disabledTypes[typ] = struct{}{}
+		}
+		out = make([]PreferenceDTO, 0, len(notificationCatalog))
+		for _, typ := range notificationTypes() {
+			template := notificationCatalog[typ]
+			_, isDisabled := disabledTypes[typ]
+			out = append(out, PreferenceDTO{Type: typ, Enabled: template.Force || !isDisabled, Force: template.Force})
+		}
+		return nil
 	})
 	return out, err
 }
@@ -134,20 +146,20 @@ func (s *Service) UpsertPreference(ctx context.Context, req PreferenceRequest) (
 		return PreferenceDTO{}, err
 	}
 	req.Type = strings.TrimSpace(req.Type)
-	if req.Type == "" {
-		return PreferenceDTO{}, apperr.ErrNotifyRequestInvalid
+	template, ok := notificationTemplateForType(req.Type)
+	if !ok {
+		return PreferenceDTO{}, apperr.ErrNotifyTemplateUnavailable
 	}
 	var out PreferenceDTO
 	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		tpl, err := tx.GetNotificationTemplate(ctx, req.Type)
-		if err != nil {
-			return apperr.ErrNotifyTemplateUnavailable.WithCause(err)
-		}
-		if tpl.Force && !req.Enabled {
+		if template.Force && !req.Enabled {
 			return apperr.ErrNotifyPreferenceLocked
 		}
-		out, err = tx.UpsertPreference(ctx, s.ids.Generate(), id.TenantID, id.AccountID, req.Type, req.Enabled)
-		return err
+		if err := tx.SetPreference(ctx, id.TenantID, id.AccountID, req.Type, req.Enabled); err != nil {
+			return err
+		}
+		out = PreferenceDTO{Type: req.Type, Enabled: req.Enabled, Force: template.Force}
+		return nil
 	})
 	return out, err
 }

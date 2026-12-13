@@ -9,16 +9,15 @@ import (
 	"time"
 
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
 )
 
 // Service 收敛统一文件服务的上传规划和下载授权能力,避免模块各自拼装第二套链路。
 type Service struct {
 	Scanner           upload.Scanner
-	SigningKey        string
-	DownloadGrantTTL  time.Duration
-	StreamGrantTTL    time.Duration
+	signingKey        string
+	downloadGrantTTL  time.Duration
+	streamGrantTTL    time.Duration
 	VirusScanMaxBytes int64
 }
 
@@ -35,26 +34,19 @@ type PlanUploadRequest struct {
 	ContentType        string
 	MaxBytes           int64
 	ExpectedBucket     string
-	AllowedFileName    bool
 	Content            []byte
 	KindValidator      func(fileName, contentType string, content []byte) bool
 	ScanPolicy         upload.ScanPolicy
 }
 
-// UploadPlan 表示统一文件服务规划出的受控对象路径和默认下载授权边界。
+// UploadPlan 表示统一文件服务规划出的受控对象路径和写入所需元数据。
 type UploadPlan struct {
-	TenantID          int64
-	AccountID         int64
-	Module            string
-	ResourceType      string
-	ResourceID        string
-	FileName          string
-	ContentType       string
-	Bucket            string
-	Key               string
-	ObjectRef         string
-	Size              int64
-	DownloadExpiresAt time.Time
+	FileName    string
+	ContentType string
+	Bucket      string
+	Key         string
+	ObjectRef   string
+	Size        int64
 }
 
 // IssueDownloadGrantRequest 描述统一文件服务为某个对象引用签发短时下载授权所需参数。
@@ -70,7 +62,6 @@ type IssueDownloadGrantRequest struct {
 	ResourceType       string
 	ResourceID         string
 	Mode               string
-	ExpiresAt          time.Time
 }
 
 // NewServiceFromConfig 根据统一配置构造文件服务,收敛下载授权和上传安全扫描装配。
@@ -93,9 +84,9 @@ func NewServiceFromConfig(authCfg config.AuthConfig, objectStorageCfg config.Obj
 	}
 	return Service{
 		Scanner:           scanner,
-		SigningKey:        authCfg.HMACKey,
-		DownloadGrantTTL:  time.Duration(objectStorageCfg.DownloadGrantTTLSeconds) * time.Second,
-		StreamGrantTTL:    time.Duration(objectStorageCfg.StreamGrantTTLSeconds) * time.Second,
+		signingKey:        authCfg.HMACKey,
+		downloadGrantTTL:  time.Duration(objectStorageCfg.DownloadGrantTTLSeconds) * time.Second,
+		streamGrantTTL:    time.Duration(objectStorageCfg.StreamGrantTTLSeconds) * time.Second,
 		VirusScanMaxBytes: uploadCfg.VirusScanMaxBytes,
 	}, nil
 }
@@ -114,10 +105,7 @@ func (s Service) PlanUpload(ctx context.Context, req PlanUploadRequest) (UploadP
 	if strings.TrimSpace(req.ExpectedBucket) == "" {
 		return UploadPlan{}, fmt.Errorf("上传规划缺少目标 bucket")
 	}
-	if err := validateScopedResource(req.Module, req.ResourceType, req.ResourceID); err != nil {
-		return UploadPlan{}, err
-	}
-	fileName, err := validateUploadFileName(req.FileName, req.AllowedFileName)
+	fileName, err := validateUploadFileName(req.FileName)
 	if err != nil {
 		return UploadPlan{}, fmt.Errorf("%w: %w", upload.ErrInvalidFile, err)
 	}
@@ -134,19 +122,10 @@ func (s Service) PlanUpload(ctx context.Context, req PlanUploadRequest) (UploadP
 	if req.ScanPolicy.Required && s.VirusScanMaxBytes <= 0 {
 		return UploadPlan{}, fmt.Errorf("上传安全策略要求病毒扫描,但未配置扫描大小上限")
 	}
-	if req.ScanPolicy.Required && int64(len(req.Content)) > s.VirusScanMaxBytes {
+	if req.ScanPolicy.Required && size > s.VirusScanMaxBytes {
 		return UploadPlan{}, fmt.Errorf("%w: 上传文件超出病毒扫描大小限制", upload.ErrInvalidFile)
 	}
-	if err := upload.VerifyScan(ctx, s.Scanner, req.ScanPolicy, upload.ScanRequest{
-		FileName: fileName,
-		Content:  req.Content,
-	}); err != nil {
-		return UploadPlan{}, err
-	}
-
-	var pathParts []string
-	pathParts = append(pathParts, req.ResourceID)
-	pathParts = append(pathParts, req.NestedResourceIDs...)
+	pathParts := append([]string{req.ResourceID}, req.NestedResourceIDs...)
 	pathParts = append(pathParts, fileName)
 	key, err := ObjectKey(req.TenantID, req.Module, req.ResourceType, pathParts...)
 	if err != nil {
@@ -157,85 +136,28 @@ func (s Service) PlanUpload(ctx context.Context, req PlanUploadRequest) (UploadP
 	if err != nil {
 		return UploadPlan{}, err
 	}
-	expiresAt, err := s.defaultDownloadExpiry()
-	if err != nil {
+	if err := upload.VerifyScan(ctx, s.Scanner, req.ScanPolicy, upload.ScanRequest{
+		FileName: fileName,
+		Content:  req.Content,
+	}); err != nil {
 		return UploadPlan{}, err
 	}
+
 	return UploadPlan{
-		TenantID:          req.TenantID,
-		AccountID:         req.AccountID,
-		Module:            req.Module,
-		ResourceType:      req.ResourceType,
-		ResourceID:        req.ResourceID,
-		FileName:          fileName,
-		ContentType:       strings.TrimSpace(req.ContentType),
-		Bucket:            bucket,
-		Key:               key,
-		ObjectRef:         objectRef,
-		Size:              size,
-		DownloadExpiresAt: expiresAt,
+		FileName:    fileName,
+		ContentType: strings.TrimSpace(req.ContentType),
+		Bucket:      bucket,
+		Key:         key,
+		ObjectRef:   objectRef,
+		Size:        size,
 	}, nil
 }
 
-// IssueDownloadGrant 为统一文件服务产出的对象引用签发短时下载授权并返回可校验令牌。
-func (s Service) IssueDownloadGrant(req IssueDownloadGrantRequest) (string, DownloadGrant, error) {
-	expiresAt := timex.UTC(req.ExpiresAt)
-	if expiresAt.IsZero() {
-		ttl := s.DownloadGrantTTL
-		if normalizeDownloadMode(req.Mode) == DownloadModeStream {
-			ttl = s.StreamGrantTTL
-		}
-		if ttl <= 0 {
-			return "", DownloadGrant{}, fmt.Errorf("统一文件服务下载授权 TTL 配置不完整")
-		}
-		expiresAt = timex.Now().Add(ttl)
-	}
-	grant, err := BuildDownloadGrant(DownloadGrantRequest{
-		TenantID:           req.TenantID,
-		ResourceTenantID:   req.ResourceTenantID,
-		AccountID:          req.AccountID,
-		AllowPlatformScope: req.AllowPlatformScope,
-		ObjectRef:          req.ObjectRef,
-		Module:             req.Module,
-		ResourceType:       req.ResourceType,
-		ResourceID:         req.ResourceID,
-		Mode:               req.Mode,
-		ExpiresAt:          expiresAt,
-	})
-	if err != nil {
-		return "", DownloadGrant{}, err
-	}
-	token, err := SignDownloadGrantToken(grant, s.SigningKey)
-	if err != nil {
-		return "", DownloadGrant{}, err
-	}
-	return token, grant, nil
-}
-
-// defaultDownloadExpiry 统一计算默认下载授权过期时间,避免不同模块自行决定 TTL。
-func (s Service) defaultDownloadExpiry() (time.Time, error) {
-	if s.DownloadGrantTTL <= 0 {
-		return time.Time{}, fmt.Errorf("统一文件服务下载授权 TTL 必须大于 0")
-	}
-	return timex.Now().Add(s.DownloadGrantTTL), nil
-}
-
-// validateScopedResource 校验统一文件服务对象路径绑定所需的基础资源边界。
-func validateScopedResource(module, resourceType, resourceID string) error {
-	if strings.TrimSpace(module) == "" || strings.TrimSpace(resourceType) == "" || strings.TrimSpace(resourceID) == "" {
-		return fmt.Errorf("上传规划缺少资源边界")
-	}
-	return nil
-}
-
 // validateUploadFileName 统一校验文件名只能是单段名称,禁止把路径语义留给业务层兜底。
-func validateUploadFileName(fileName string, required bool) (string, error) {
+func validateUploadFileName(fileName string) (string, error) {
 	clean := strings.TrimSpace(fileName)
 	if clean == "" {
-		if required {
-			return "", fmt.Errorf("上传文件名不能为空")
-		}
-		return "", nil
+		return "", fmt.Errorf("上传文件名不能为空")
 	}
 	if strings.Contains(clean, "/") || strings.Contains(clean, "\\") || filepath.Base(clean) != clean {
 		return "", fmt.Errorf("上传文件名非法")

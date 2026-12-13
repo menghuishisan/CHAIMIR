@@ -3,12 +3,13 @@ package grade
 
 import (
 	"context"
-	"fmt"
+	"math"
 	"strings"
 
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 )
 
 // CreateLevelConfig 创建等级映射配置。
@@ -104,28 +105,11 @@ func (s *Service) CreateSemester(ctx context.Context, req SemesterRequest) (Seme
 	}
 	var out SemesterDTO
 	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		// 所有学期创建共用事务锁,避免两个非当前学期同时越过区间校验。
-		if err := tx.LockSemesterCurrentScope(ctx, gradeConfigLockKey(id.TenantID, 2)); err != nil {
-			return err
-		}
-		semesters, err := tx.ListSemesters(ctx)
-		if err != nil {
-			return err
-		}
-		for _, semester := range semesters {
-			existingStart, err := timex.ParseDate(semester.StartDate)
-			if err != nil {
-				return fmt.Errorf("parse existing semester %d start: %w", semester.ID.Int64(), err)
-			}
-			existingEnd, err := timex.ParseDate(semester.EndDate)
-			if err != nil {
-				return fmt.Errorf("parse existing semester %d end: %w", semester.ID.Int64(), err)
-			}
-			if !start.After(existingEnd) && !end.Before(existingStart) {
-				return apperr.ErrGradeConfigInvalid
-			}
-		}
 		if req.IsCurrent {
+			// The exclusion constraint enforces date overlap; this lock only protects the current-semester switch.
+			if err := tx.LockSemesterCurrentScope(ctx, gradeConfigLockKey(id.TenantID, 2)); err != nil {
+				return err
+			}
 			if err := tx.ClearCurrentSemesters(ctx); err != nil {
 				return err
 			}
@@ -216,10 +200,10 @@ func (s *Service) defaultConfig(ctx context.Context, tenantID int64) (LevelConfi
 
 // validateLevelConfig 校验等级配置可用于 GPA 计算。
 func validateLevelConfig(req LevelConfigRequest) error {
-	if strings.TrimSpace(req.Name) == "" || len(req.Mapping) == 0 {
+	if strings.TrimSpace(req.Name) == "" || len(req.Mapping) == 0 || req.WarningRules == nil {
 		return apperr.ErrGradeConfigInvalid
 	}
-	if err := validateWarningRules(req.WarningRules); err != nil {
+	if err := validateWarningRules(*req.WarningRules); err != nil {
 		return err
 	}
 	_, _, err := ComputeGPA([]CourseGradeInput{{FinalTotal: 100, Credits: 1}}, req.Mapping)
@@ -228,7 +212,7 @@ func validateLevelConfig(req LevelConfigRequest) error {
 
 // validateWarningRules 校验学业预警阈值不会产生无意义配置。
 func validateWarningRules(rules WarningRules) error {
-	if rules.FailCount < 0 || rules.MinGPA < 0 || rules.MinGPA > 4 {
+	if rules.FailCount < 0 || math.IsNaN(rules.MinGPA) || math.IsInf(rules.MinGPA, 0) || rules.MinGPA < 0 || rules.MinGPA > 4 {
 		return apperr.ErrGradeConfigInvalid
 	}
 	return nil
@@ -243,4 +227,17 @@ func mapGradeConfigErr(err error) error {
 		return err
 	}
 	return apperr.ErrGradeConfigInvalid.WithCause(err)
+}
+
+func (rules *WarningRules) UnmarshalJSON(data []byte) error {
+	var req WarningRulesRequest
+	if err := jsonvalue.DecodeKnownFields(data, &req); err != nil {
+		return apperr.ErrGradeConfigInvalid.WithCause(err)
+	}
+	value, err := warningRulesFromRequest(req)
+	if err != nil {
+		return err
+	}
+	*rules = value
+	return nil
 }

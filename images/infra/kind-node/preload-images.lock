@@ -1,0 +1,2 @@
+registry.k8s.io/build-image/go-runner:v2.4.0-go1.26.11-bookworm.0 sha256:57e0d829219aa77891b2d642005406d05c9270ddac16e6401e2f07e8eba93e88
+registry.k8s.io/pause:3.10.2 sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4

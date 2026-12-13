@@ -1,0 +1,248 @@
+--- a/runsc/cgroup/cgroup.go
++++ b/runsc/cgroup/cgroup.go
+@@ -1171,17 +1171,20 @@
+ }
+ 
+ func (*pids) skip(spec *specs.LinuxResources) error {
+-	if spec != nil && spec.Pids != nil && spec.Pids.Limit > 0 {
++	if spec != nil && spec.Pids != nil && spec.Pids.Limit != nil && *spec.Pids.Limit >= 0 {
+ 		return fmt.Errorf("Pids.Limit set but pids cgroup controller not found")
+ 	}
+ 	return nil
+ }
+ 
+ func (*pids) set(spec *specs.LinuxResources, path string) error {
+-	if spec == nil || spec.Pids == nil || spec.Pids.Limit <= 0 {
++	if spec == nil || spec.Pids == nil || spec.Pids.Limit == nil {
+ 		return nil
+ 	}
+-	val := strconv.FormatInt(spec.Pids.Limit, 10)
++	val := "max"
++	if *spec.Pids.Limit >= 0 {
++		val = strconv.FormatInt(*spec.Pids.Limit, 10)
++	}
+ 	return setValue(path, "pids.max", val)
+ }
+ 
+--- a/runsc/cgroup/cgroup_v2.go
++++ b/runsc/cgroup/cgroup_v2.go
+@@ -673,22 +673,14 @@
+ }
+ 
+ func (*pid2) generateProperties(spec *specs.LinuxResources) ([]dbus.Property, error) {
+-	if spec != nil && spec.Pids != nil {
+-		return []dbus.Property{newProp("TasksMax", uint64(spec.Pids.Limit))}, nil
++	if spec != nil && spec.Pids != nil && spec.Pids.Limit != nil {
++		return []dbus.Property{newProp("TasksMax", uint64(*spec.Pids.Limit))}, nil
+ 	}
+ 	return []dbus.Property{}, nil
+ }
+ 
+ func (*pid2) set(spec *specs.LinuxResources, path string) error {
+-	if spec == nil || spec.Pids == nil {
+-		return nil
+-	}
+-
+-	if val := numToStr(spec.Pids.Limit); val != "" {
+-		return setValue(path, "pids.max", val)
+-	}
+-
+-	return nil
++	return (&pids{}).set(spec, path)
+ }
+ 
+ type io2 struct {
+--- a/runsc/cmd/update.go
++++ b/runsc/cmd/update.go
+@@ -235,7 +235,7 @@
+ 		}
+ 
+ 		if u.pidsLimit > 0 {
+-			r.Pids = &specs.LinuxPids{Limit: u.pidsLimit}
++			r.Pids = &specs.LinuxPids{Limit: &u.pidsLimit}
+ 		}
+ 	}
+ 
+--- a/pkg/shim/v1/proc/init.go
++++ b/pkg/shim/v1/proc/init.go
+@@ -328,8 +328,13 @@
+ }
+ 
+ // Wait waits for the process to exit.
+-func (p *Init) Wait() {
+-	<-p.waitBlock
++func (p *Init) Wait(ctx context.Context) error {
++	select {
++	case <-p.waitBlock:
++		return nil
++	case <-ctx.Done():
++		return ctx.Err()
++	}
+ }
+ 
+ // ID returns the ID of the process.
+--- a/pkg/shim/v1/proc/exec.go
++++ b/pkg/shim/v1/proc/exec.go
+@@ -63,8 +63,13 @@
+ 	ioCloseOnce sync.Once
+ }
+ 
+-func (e *execProcess) Wait() {
+-	<-e.waitBlock
++func (e *execProcess) Wait(ctx context.Context) error {
++	select {
++	case <-e.waitBlock:
++		return nil
++	case <-ctx.Done():
++		return ctx.Err()
++	}
+ }
+ 
+ func (e *execProcess) ID() string {
+--- a/pkg/shim/v1/extension/extension.go
++++ b/pkg/shim/v1/extension/extension.go
+@@ -64,7 +64,7 @@
+ 	// Status returns the process status
+ 	Status(context.Context) (string, error)
+ 	// Wait blocks until the process has exited
+-	Wait()
++	Wait(context.Context) error
+ 	// Resize resizes the process console
+ 	Resize(ws console.WinSize) error
+ 	// Start execution of the process
+--- a/pkg/shim/v1/runsc/service.go
++++ b/pkg/shim/v1/runsc/service.go
+@@ -657,7 +657,9 @@
+ 	if err != nil {
+ 		return nil, errgrpc.ToGRPC(err)
+ 	}
+-	p.Wait()
++	if err := p.Wait(ctx); err != nil {
++		return nil, errgrpc.ToGRPC(err)
++	}
+ 
+ 	res := &task.WaitResponse{
+ 		ExitStatus: uint32(p.ExitStatus()),
+--- /dev/null
++++ b/runsc/cgroup/chaimir_pid_contract_test.go
+@@ -0,0 +1,76 @@
++package cgroup
++
++import (
++	specs "github.com/opencontainers/runtime-spec/specs-go"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestChaimirOCI13Pids(t *testing.T) {
++	zero, positive, unlimited := int64(0), int64(123), int64(-1)
++	cases := []struct {
++		name            string
++		spec            *specs.LinuxResources
++		want            string
++		needsController bool
++	}{
++		{"no-resources", nil, "unchanged", false},
++		{"no-pids", &specs.LinuxResources{}, "unchanged", false},
++		{"omitted", &specs.LinuxResources{Pids: &specs.LinuxPids{}}, "unchanged", false},
++		{"zero", &specs.LinuxResources{Pids: &specs.LinuxPids{Limit: &zero}}, "0", true},
++		{"positive", &specs.LinuxResources{Pids: &specs.LinuxPids{Limit: &positive}}, "123", true},
++		{"unlimited", &specs.LinuxResources{Pids: &specs.LinuxPids{Limit: &unlimited}}, "max", false},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			for _, controller := range []struct {
++				name string
++				set  func(*specs.LinuxResources, string) error
++			}{
++				{"v1", (&pids{}).set}, {"v2", (&pid2{}).set},
++			} {
++				t.Run(controller.name, func(t *testing.T) {
++					dir := t.TempDir()
++					path := filepath.Join(dir, "pids.max")
++					if err := os.WriteFile(path, []byte("unchanged"), 0600); err != nil {
++						t.Fatal(err)
++					}
++					if err := controller.set(tc.spec, dir); err != nil {
++						t.Fatal(err)
++					}
++					got, err := os.ReadFile(path)
++					if err != nil {
++						t.Fatal(err)
++					}
++					if string(got) != tc.want {
++						t.Fatalf("pids.max=%q want %q", got, tc.want)
++					}
++				})
++			}
++			if got := (&pids{}).skip(tc.spec); (got != nil) != tc.needsController {
++				t.Fatalf("missing controller error=%v want=%v", got, tc.needsController)
++			}
++			props, err := (&pid2{}).generateProperties(tc.spec)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if tc.want == "unchanged" {
++				if len(props) != 0 {
++					t.Fatalf("omitted limit wrote systemd properties: %v", props)
++				}
++				return
++			}
++			want := uint64(0)
++			switch tc.want {
++			case "max":
++				want = ^uint64(0)
++			case "123":
++				want = 123
++			}
++			if len(props) != 1 || props[0].Name != "TasksMax" || props[0].Value.Value() != want {
++				t.Fatalf("systemd properties=%v want TasksMax=%d", props, want)
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/pkg/shim/v1/proc/chaimir_wait_contract_test.go
+@@ -0,0 +1,41 @@
++package proc
++
++import (
++	"context"
++	"errors"
++	"testing"
++	"time"
++)
++
++func TestChaimirProcessWaitContext(t *testing.T) {
++	for _, name := range []string{"init", "exec"} {
++		t.Run(name, func(t *testing.T) {
++			exited := make(chan struct{})
++			var wait func(context.Context) error
++			if name == "init" {
++				wait = (&Init{waitBlock: exited}).Wait
++			} else {
++				wait = (&execProcess{waitBlock: exited}).Wait
++			}
++			canceled, cancel := context.WithCancel(context.Background())
++			cancel()
++			if err := wait(canceled); !errors.Is(err, context.Canceled) {
++				t.Fatalf("Wait canceled=%v", err)
++			}
++			select {
++			case <-exited:
++				t.Fatal("canceling the waiter marked the process exited")
++			default:
++			}
++			deadline, stop := context.WithTimeout(context.Background(), time.Millisecond)
++			defer stop()
++			if err := wait(deadline); !errors.Is(err, context.DeadlineExceeded) {
++				t.Fatalf("Wait deadline=%v", err)
++			}
++			close(exited)
++			if err := wait(context.Background()); err != nil {
++				t.Fatalf("Wait exited=%v", err)
++			}
++		})
++	}
++}

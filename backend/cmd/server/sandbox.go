@@ -76,8 +76,8 @@ func RegisterSandboxModule(addTasks func(...background.Task), deps SandboxModule
 		},
 		background.Task{
 			Name:     "sandbox.recycle_outbox",
-			Interval: time.Duration(deps.Config.RecycleOutboxPollMs) * time.Millisecond,
-			Run:      svc.RunSandboxRecycleOutboxOnce,
+			Interval: time.Duration(deps.Config.LifecycleOutboxPollMs) * time.Millisecond,
+			Run:      svc.RunSandboxLifecycleOutboxOnce,
 		},
 	)
 	return svc, nil

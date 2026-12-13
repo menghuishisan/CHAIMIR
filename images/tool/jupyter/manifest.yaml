@@ -25,8 +25,10 @@ upstream:
 data_driven: true
 capabilities:
   provides:
-    - notebook
-    - data-analysis
+    - name: notebook
+      version: "1"
+    - name: data-analysis
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

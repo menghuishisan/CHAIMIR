@@ -43,10 +43,10 @@ func (s *Service) UploadAttachment(ctx context.Context, actor auditActorSnapshot
 		ContentType:       req.ContentType,
 		MaxBytes:          s.contentAttachmentMaxBytes,
 		ExpectedBucket:    s.storage.BucketAttach(),
-		AllowedFileName:   true,
-		Content:           req.Content,
-		KindValidator:     upload.AttachmentKindValid,
-		ScanPolicy:        s.attachmentScanPolicy,
+
+		Content:       req.Content,
+		KindValidator: upload.AttachmentKindValid,
+		ScanPolicy:    s.attachmentScanPolicy,
 	})
 	if err != nil {
 		if errors.Is(err, upload.ErrInvalidFile) {

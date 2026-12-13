@@ -29,11 +29,16 @@ upstream:
 data_driven: true
 capabilities:
   provides:
-    - chain-runtime
-    - aptos-localnet
-    - move-dev
-    - aptos-faucet
-    - aptos-txn-stream
+    - name: chain-runtime
+      version: "1"
+    - name: aptos-localnet
+      version: "1"
+    - name: move-dev
+      version: "1"
+    - name: aptos-faucet
+      version: "1"
+    - name: aptos-txn-stream
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

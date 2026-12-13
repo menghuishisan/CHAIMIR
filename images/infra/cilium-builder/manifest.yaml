@@ -48,8 +48,11 @@ private_delivery:
   import_project: infra
 data_driven: false
 capabilities:
-  - cilium-source-build
-  - bpf-build-toolchain
+  provides:
+    - name: cilium-source-build
+      version: "1"
+    - name: bpf-build-toolchain
+      version: "1"
 ports: []
 security:
   run_as_non_root: false

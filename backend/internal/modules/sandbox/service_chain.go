@@ -40,9 +40,9 @@ func (s *Service) runtimeForSandboxInstance(ctx context.Context, tx TxStore, sb 
 	if instanceCode == "" {
 		return Runtime{}, apperr.ErrSandboxContractRequestInvalid
 	}
-	snapshot, err := verifiedCompositionSnapshot(sb)
+	snapshot, err := s.admittedCompositionSnapshot(sb)
 	if err != nil {
-		return Runtime{}, apperr.ErrSandboxCapabilityUnavailable.WithCause(err)
+		return Runtime{}, err
 	}
 	frozenRuntime, frozenImage, err := runtimeSnapshotForInstance(snapshot, instanceCode)
 	if err != nil {

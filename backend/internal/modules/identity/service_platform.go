@@ -3,6 +3,8 @@ package identity
 
 import (
 	"context"
+	"crypto/hmac"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -48,22 +50,47 @@ func (s *Service) CreateApplication(ctx context.Context, req CreateApplicationRe
 	}
 	req.ContactPhone = strings.TrimSpace(req.ContactPhone)
 	req.ContactEmail = strings.TrimSpace(req.ContactEmail)
+	phoneEnc, phoneHash, err := s.protectPhone(req.ContactPhone)
+	if err != nil {
+		return TenantApplication{}, apperr.ErrInternal.WithCause(err)
+	}
+	emailEnc, err := s.cipher.Encrypt([]byte(req.ContactEmail))
+	if err != nil {
+		return TenantApplication{}, apperr.ErrInternal.WithCause(err)
+	}
+	emailHash, err := crypto.HMACSHA256(s.hmacKey, strings.ToLower(req.ContactEmail))
+	if err != nil {
+		return TenantApplication{}, apperr.ErrInternal.WithCause(err)
+	}
 	var app TenantApplication
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		duplicate, err := tx.HasPendingTenantApplication(ctx, req.ContactPhone, req.ContactEmail)
+		duplicate, err := tx.HasPendingTenantApplication(ctx, phoneHash, emailHash)
 		if err != nil {
 			return err
 		}
 		if duplicate {
 			return apperr.ErrIdentityApplicationInvalid
 		}
-		row, err := tx.CreateTenantApplication(ctx, req, s.ids.Generate())
+		row, err := tx.CreateTenantApplication(ctx, TenantApplicationInput{
+			SchoolName:       req.SchoolName,
+			SchoolType:       req.SchoolType,
+			ContactName:      req.ContactName,
+			ContactPhoneEnc:  phoneEnc,
+			ContactPhoneHash: phoneHash,
+			ContactEmailEnc:  emailEnc,
+			ContactEmailHash: emailHash,
+		}, s.ids.Generate())
 		if err != nil {
 			return err
 		}
 		app = row
+		app.ContactPhone = req.ContactPhone
+		app.ContactEmail = req.ContactEmail
 		return nil
 	}); err != nil {
+		if errors.Is(err, apperr.ErrIdentityApplicationInvalid) {
+			return TenantApplication{}, apperr.ErrIdentityApplicationInvalid.WithCause(err)
+		}
 		if isUniqueViolation(err) {
 			return TenantApplication{}, apperr.ErrIdentityApplicationInvalid
 		}
@@ -103,7 +130,7 @@ func (s *Service) ApproveApplication(ctx context.Context, appID int64, req Revie
 			Type:                 app.SchoolType,
 			Status:               TenantStatusActive,
 			DeployMode:           DeployModeSaaS,
-			FeatureFlags:         []byte(`{}`),
+			EnabledModules:       contracts.TenantModules(),
 			AuthMode:             1,
 			EnableActivationCode: true,
 		})
@@ -124,7 +151,7 @@ func (s *Service) ApproveApplication(ctx context.Context, appID int64, req Revie
 		}
 		// 首管账号创建失败会回滚租户和申请状态,激活码明文只在审核结果中返回一次。
 		activation = code
-		if err := enqueueTenantProvision(ctx, tx, s.ids, t); err != nil {
+		if err := enqueueTenantProvision(ctx, tx, t); err != nil {
 			return err
 		}
 		entry, err := audit.BuildEntry(ctx, 0, id.AccountID, contracts.RoleNumPlatformAdmin, "tenant.application.approve", "identity.tenant_application", appID, map[string]any{"tenant_id": t.ID})
@@ -180,6 +207,11 @@ func (s *Service) ListApplicationsByPlatform(ctx context.Context, status int16) 
 	}); err != nil {
 		return nil, apperr.ErrInternal.WithCause(err)
 	}
+	for i := range out {
+		if err := s.decryptTenantApplicationContacts(&out[i]); err != nil {
+			return nil, apperr.ErrInternal.WithCause(err)
+		}
+	}
 	return out, nil
 }
 
@@ -203,7 +235,39 @@ func (s *Service) GetApplicationByPlatform(ctx context.Context, appID int64) (Te
 	}); err != nil {
 		return TenantApplication{}, apperr.ErrIdentityApplicationInvalid.WithCause(err)
 	}
+	if err := s.decryptTenantApplicationContacts(&out); err != nil {
+		return TenantApplication{}, apperr.ErrInternal.WithCause(err)
+	}
 	return out, nil
+}
+
+func (s *Service) decryptTenantApplicationContacts(app *TenantApplication) error {
+	phone, err := s.decryptPhone(app.contactPhoneEnc)
+	if err != nil {
+		return fmt.Errorf("decrypt tenant application phone: %w", err)
+	}
+	phoneHash, err := s.phoneHash(phone)
+	if err != nil {
+		return err
+	}
+	if !hmac.Equal(phoneHash, app.contactPhoneHash) {
+		return fmt.Errorf("tenant application phone integrity check failed")
+	}
+	emailBytes, err := s.cipher.Decrypt(app.contactEmailEnc)
+	if err != nil {
+		return fmt.Errorf("decrypt tenant application email: %w", err)
+	}
+	email := string(emailBytes)
+	emailHash, err := crypto.HMACSHA256(s.hmacKey, strings.ToLower(email))
+	if err != nil {
+		return err
+	}
+	if !hmac.Equal(emailHash, app.contactEmailHash) {
+		return fmt.Errorf("tenant application email integrity check failed")
+	}
+	app.ContactPhone = phone
+	app.ContactEmail = email
+	return nil
 }
 
 // ListTenantsByPlatform 分页读取平台租户列表,用于 SaaS 平台学校管理页。
@@ -358,7 +422,7 @@ func Bootstrap(ctx context.Context, store Store, ids snowflake.Generator, deploy
 			Type:                 cfg.SchoolType,
 			Status:               TenantStatusActive,
 			DeployMode:           DeployModeSchool,
-			FeatureFlags:         []byte(`{}`),
+			EnabledModules:       contracts.TenantModules(),
 			AuthMode:             AuthModeLocal,
 			EnableActivationCode: false,
 		})
@@ -377,15 +441,12 @@ func Bootstrap(ctx context.Context, store Store, ids snowflake.Generator, deploy
 			BaseIdentity:  BaseIdentityTeacher,
 			Status:        AccountStatusActive,
 			MustChangePwd: true,
-			ActivatedAt:   ptrTime(timex.Now()),
-			Roles: []RoleCreateInput{
-				{ID: ids.Generate(), Role: contracts.RoleNumTeacher},
-				{ID: ids.Generate(), Role: contracts.RoleNumSchoolAdmin},
-			},
+			ActivatedAt:   new(timex.Now()),
+			IsSchoolAdmin: true,
 		}); err != nil {
 			return err
 		}
-		if err := enqueueTenantProvision(ctx, tx, ids, row); err != nil {
+		if err := enqueueTenantProvision(ctx, tx, row); err != nil {
 			return err
 		}
 		// 初始化由系统任务触发,审计 actor 使用系统角色而不是伪造平台管理员。
@@ -432,22 +493,19 @@ func (s *Service) createBootstrapAdminInTx(ctx context.Context, tx TxStore, tena
 	accountID := s.ids.Generate()
 	// Bootstrap 管理员只建账号和教师/学校管理员角色,不臆造默认院系或虚假档案。
 	account, err := tx.CreateAccount(ctx, CreateAccountInput{
-		ID:           accountID,
-		TenantID:     tenantID,
-		PhoneEnc:     phoneEnc,
-		PhoneHash:    phoneHash,
-		Name:         strings.TrimSpace(name),
-		BaseIdentity: BaseIdentityTeacher,
-		Status:       AccountStatusPending,
-		Roles: []RoleCreateInput{
-			{ID: s.ids.Generate(), Role: contracts.RoleNumTeacher},
-			{ID: s.ids.Generate(), Role: contracts.RoleNumSchoolAdmin},
-		},
+		ID:            accountID,
+		TenantID:      tenantID,
+		PhoneEnc:      phoneEnc,
+		PhoneHash:     phoneHash,
+		Name:          strings.TrimSpace(name),
+		BaseIdentity:  BaseIdentityTeacher,
+		Status:        AccountStatusPending,
+		IsSchoolAdmin: true,
 	})
 	if err != nil {
 		return Account{}, "", err
 	}
-	code, err := s.createActivationCodeInTx(ctx, tx, tenantID, accountID, 0)
+	code, err := s.createActivationCodeInTx(ctx, tx, tenantID, accountID)
 	return account, code, err
 }
 
@@ -477,8 +535,10 @@ func validateBootstrapConfig(cfg config.BootstrapConfig) error {
 }
 
 // ptrTime 返回时间指针,用于明确表达账号已激活时间字段。
+//
+//go:fix inline
 func ptrTime(t time.Time) *time.Time {
-	return &t
+	return new(t)
 }
 
 // activationExpireAt 计算激活码配置化过期时间。

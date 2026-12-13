@@ -53,10 +53,10 @@ func (s *Service) UploadCourseCover(ctx context.Context, req CourseCoverUploadRe
 		ContentType:       contentType,
 		MaxBytes:          s.coverMaxBytes,
 		ExpectedBucket:    s.storage.BucketAttach(),
-		AllowedFileName:   true,
-		Content:           req.Content,
-		KindValidator:     upload.BrandImageKindValid,
-		ScanPolicy:        s.materialScanPolicy,
+
+		Content:       req.Content,
+		KindValidator: upload.BrandImageKindValid,
+		ScanPolicy:    s.materialScanPolicy,
 	})
 	if err != nil {
 		return CourseCoverUploadDTO{}, apperr.ErrTeachingCourseCoverInvalid.WithCause(err)

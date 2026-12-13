@@ -7,11 +7,9 @@ import (
 	"time"
 
 	"chaimir/internal/modules/admin/internal/sqlcgen"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/textx"
 )
 
@@ -23,11 +21,7 @@ func (t *txStore) ListEvaluationRules(ctx context.Context) ([]AlertRuleDTO, erro
 	}
 	out := make([]AlertRuleDTO, 0, len(rows))
 	for _, row := range rows {
-		item, err := alertRuleDTO(row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
+		out = append(out, alertRuleDTO(row))
 	}
 	return out, nil
 }
@@ -41,7 +35,7 @@ func (t *txStore) EvaluateAlert(ctx context.Context, o AlertObservation) error {
 	if !rule.Enabled || rule.Revision != o.Rule.revision {
 		return nil
 	}
-	if rule.Scope == ScopeTenant && pgtypex.Int8Value(rule.TenantID) != o.TenantID {
+	if rule.TenantID.Valid && rule.TenantID.Int64 != o.TenantID {
 		return fmt.Errorf("alert rule tenant mismatch")
 	}
 	if err := t.q.EnsureAlertEvaluation(ctx, sqlcgen.EnsureAlertEvaluationParams{RuleID: rule.ID, TenantID: o.TenantID}); err != nil {
@@ -68,7 +62,7 @@ func (t *txStore) EvaluateAlert(ctx context.Context, o AlertObservation) error {
 	if _, err := t.CreateAlertEvent(ctx, o.EventID, rule.ID, o.TenantID, rule.Level, message); err != nil {
 		return err
 	}
-	return t.q.SetAlertNotificationTrace(ctx, sqlcgen.SetAlertNotificationTraceParams{ID: o.EventID, NotifyTraceID: fmt.Sprintf("admin-alert-%d", o.EventID)})
+	return nil
 }
 
 // nextAlertEvaluation 保留跨重启状态；采样中断不为未触发的异常累计未知时间。
@@ -91,8 +85,8 @@ func nextAlertEvaluation(state sqlcgen.AlertEvaluation, o AlertObservation) (*sq
 		}
 		return next, false, nil
 	}
-	threshold, _ := alertConditionNumber(o.Rule.Condition["threshold"])
-	operator := o.Rule.Condition["operator"].(string)
+	threshold := o.Rule.Condition.Threshold
+	operator := o.Rule.Condition.Operator
 	breach := operator == "gt" && o.Value > threshold || operator == "gte" && o.Value >= threshold || operator == "lt" && o.Value < threshold || operator == "lte" && o.Value <= threshold
 	if !breach {
 		next.BreachSince = timex.Timestamptz(time.Time{})
@@ -102,8 +96,8 @@ func nextAlertEvaluation(state sqlcgen.AlertEvaluation, o AlertObservation) (*sq
 	if !next.BreachSince.Valid || (!next.Fired && o.At.Sub(last) > o.MaxGap) {
 		next.BreachSince = timex.RequiredTimestamptz(o.At)
 	}
-	duration, _ := alertConditionNumber(o.Rule.Condition["duration_seconds"])
-	fire := !next.Fired && o.At.Sub(timex.FromTimestamptz(next.BreachSince)).Seconds() >= duration
+	duration := time.Duration(o.Rule.Condition.DurationSeconds) * time.Second
+	fire := !next.Fired && o.At.Sub(timex.FromTimestamptz(next.BreachSince)) >= duration
 	next.Fired = next.Fired || fire
 	return next, fire, nil
 }
@@ -116,7 +110,7 @@ func (t *txStore) ClaimAlertNotifications(ctx context.Context, limit, attempts i
 	}
 	out := make([]AlertNotification, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, AlertNotification{ID: row.ID, TenantID: pgtypex.Int8Value(row.TenantID), LeaseToken: row.NotifyLeaseToken, Message: row.Message, TraceID: row.NotifyTraceID, CreatedAt: timex.FromTimestamptz(row.TriggeredAt)})
+		out = append(out, AlertNotification{ID: row.ID, TenantID: pgtypex.Int8Value(row.TenantID), LeaseToken: row.NotifyLeaseToken, Message: row.Message, CreatedAt: timex.FromTimestamptz(row.TriggeredAt)})
 	}
 	return out, nil
 }
@@ -134,46 +128,34 @@ func (t *txStore) FinishAlertNotification(ctx context.Context, id, token int64, 
 }
 
 // CreateAlertRule 创建告警规则。
-func (t *txStore) CreateAlertRule(ctx context.Context, id int64, req AlertRuleRequest) (AlertRuleDTO, error) {
-	condition, err := jsonx.ObjectBytes(req.Condition, apperr.ErrAdminAlertInvalid)
+func (t *txStore) CreateAlertRule(ctx context.Context, id, tenantID int64, req AlertRuleRequest) (AlertRuleDTO, error) {
+	row, err := t.q.CreateAlertRule(ctx, sqlcgen.CreateAlertRuleParams{ID: id, TenantID: pgtypex.Int8When(tenantID, tenantID > 0), Name: req.Name, Metric: req.Metric, Operator: req.Condition.Operator, Threshold: req.Condition.Threshold, DurationSeconds: req.Condition.DurationSeconds, Level: req.Level, Enabled: req.Enabled})
 	if err != nil {
 		return AlertRuleDTO{}, err
 	}
-	row, err := t.q.CreateAlertRule(ctx, sqlcgen.CreateAlertRuleParams{ID: id, Scope: req.Scope, TenantID: pgtypex.Int8When(req.TenantID.Int64(), req.TenantID > 0), Name: req.Name, Metric: req.Metric, Condition: condition, Level: req.Level, Enabled: req.Enabled})
-	if err != nil {
-		return AlertRuleDTO{}, err
-	}
-	return alertRuleDTO(row)
+	return alertRuleDTO(row), nil
 }
 
 // ListAlertRules 查询告警规则。
-func (t *txStore) ListAlertRules(ctx context.Context, scope int16, tenantID int64) ([]AlertRuleDTO, error) {
-	rows, err := t.q.ListAlertRules(ctx, sqlcgen.ListAlertRulesParams{Scope: scope, TenantID: pgtypex.Int8(tenantID)})
+func (t *txStore) ListAlertRules(ctx context.Context, tenantID int64) ([]AlertRuleDTO, error) {
+	rows, err := t.q.ListAlertRules(ctx, pgtypex.Int8When(tenantID, tenantID > 0))
 	if err != nil {
 		return nil, err
 	}
 	out := make([]AlertRuleDTO, 0, len(rows))
 	for _, row := range rows {
-		item, err := alertRuleDTO(row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
+		out = append(out, alertRuleDTO(row))
 	}
 	return out, nil
 }
 
 // UpdateAlertRule 更新告警规则。
-func (t *txStore) UpdateAlertRule(ctx context.Context, id int64, req AlertRuleRequest) (AlertRuleDTO, error) {
-	condition, err := jsonx.ObjectBytes(req.Condition, apperr.ErrAdminAlertInvalid)
+func (t *txStore) UpdateAlertRule(ctx context.Context, id, tenantID int64, req AlertRuleRequest) (AlertRuleDTO, error) {
+	row, err := t.q.UpdateAlertRule(ctx, sqlcgen.UpdateAlertRuleParams{ID: id, Name: req.Name, Metric: req.Metric, Operator: req.Condition.Operator, Threshold: req.Condition.Threshold, DurationSeconds: req.Condition.DurationSeconds, Level: req.Level, Enabled: req.Enabled, TenantID: pgtypex.Int8When(tenantID, tenantID > 0)})
 	if err != nil {
 		return AlertRuleDTO{}, err
 	}
-	row, err := t.q.UpdateAlertRule(ctx, sqlcgen.UpdateAlertRuleParams{ID: id, Name: req.Name, Metric: req.Metric, Condition: condition, Level: req.Level, Enabled: req.Enabled, Scope: req.Scope, TenantID: pgtypex.Int8When(req.TenantID.Int64(), req.TenantID > 0)})
-	if err != nil {
-		return AlertRuleDTO{}, err
-	}
-	return alertRuleDTO(row)
+	return alertRuleDTO(row), nil
 }
 
 // CreateAlertEvent 创建告警事件。

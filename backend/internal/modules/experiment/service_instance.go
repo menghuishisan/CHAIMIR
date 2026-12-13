@@ -79,8 +79,8 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 			return err
 		}
 		instanceID := s.ids.Generate()
-		sourceRef := InstanceSourceRef(instanceID, timex.Now().Year())
-		inst, err = tx.CreateInstance(ctx, ExperimentInstance{ID: instanceID, TenantID: id.TenantID, ExperimentID: experimentID, OwnerAccountID: id.AccountID, GroupID: req.GroupID.Int64(), SourceRef: sourceRef, ScopeRef: InstanceScopeRef(sourceRef, instanceID)})
+		startedAt := timex.Now()
+		inst, err = tx.CreateInstance(ctx, ExperimentInstance{ID: instanceID, TenantID: id.TenantID, ExperimentID: experimentID, OwnerAccountID: id.AccountID, GroupID: req.GroupID.Int64(), GenerationID: instanceID, StartedAt: startedAt}.withResourceIdentity())
 		if err != nil {
 			return err
 		}
@@ -120,7 +120,7 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		if err != nil {
 			return err
 		}
-		bound, err = tx.UpdateInstanceResources(ctx, id.TenantID, inst.ID, inst.ScopeRef, sandboxes, sims, InstanceStatusRunning)
+		bound, err = tx.UpdateInstanceResources(ctx, id.TenantID, inst.ID, inst.GenerationID, sandboxes, sims, InstanceStatusRunning)
 		return err
 	}); err != nil {
 		if bound.ID == inst.ID && errors.Is(err, db.ErrCommitOutcomeUnknown) {
@@ -416,7 +416,8 @@ func (s *Service) ResumeInstance(ctx context.Context, instanceID int64) (Instanc
 			}
 			// 资源释放后恢复属于新的运行代次:source_ref 继续代表同一实验实例,
 			// scope_ref 改为新的唯一值,供 M2/M4 精确回收本次重建资源。
-			inst.ScopeRef = InstanceScopeRef(inst.SourceRef, s.ids.Generate())
+			inst.GenerationID = s.ids.Generate()
+			*inst = inst.withResourceIdentity()
 			return s.prepareInitialResources(ctx, exp, *inst)
 		}
 		if s.sandbox == nil && len(inst.SandboxRefs) > 0 {
@@ -475,11 +476,7 @@ func (s *Service) FinishInstance(ctx context.Context, instanceID int64) (Instanc
 		if err := s.syncTerminalCheckpointResults(ctx, tx, current, exp); err != nil {
 			return err
 		}
-		score, err := tx.SumScores(ctx, id.TenantID, instanceID)
-		if err != nil {
-			return err
-		}
-		inst, err = tx.FinishInstance(ctx, id.TenantID, instanceID, score)
+		inst, err = tx.FinishInstance(ctx, id.TenantID, instanceID)
 		if err != nil {
 			return err
 		}
@@ -497,7 +494,7 @@ func (s *Service) FinishInstance(ctx context.Context, instanceID int64) (Instanc
 		s.publishInstanceChanged(ctx, inst.TenantID, inst.ID)
 		s.drainExperimentEventOutboxBestEffort(ctx)
 	}
-	inst, err = s.recycleInstance(ctx, inst, recycleFinished)
+	inst, err = s.recycleInstance(ctx, recycleCandidateFromInstance(inst), recycleFinished)
 	if err != nil {
 		return InstanceDTO{}, err
 	}
@@ -534,7 +531,7 @@ func (s *Service) RunRecycleOnce(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var items []ExperimentInstance
+	var items []instanceRecycleCandidate
 	var expired []instanceKey
 	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var err error
@@ -635,20 +632,21 @@ func (s *Service) saveInstanceControl(ctx context.Context, previous, pending Exp
 				}
 			}
 		}
-		if pending.ScopeRef != previous.ScopeRef {
+		if pending.GenerationID != previous.GenerationID {
 			if current.Status == InstanceStatusError && current.GroupID > 0 {
 				if err := ensureCurrentGroupFailure(ctx, tx, current); err != nil {
 					return err
 				}
 			}
 			binding := current
-			binding.ScopeRef = pending.ScopeRef
+			binding.GenerationID = pending.GenerationID
+			binding = binding.withResourceIdentity()
 			sandboxes, sims, err := s.bindEngineResources(ctx, tx, binding, resources)
 			if err != nil {
 				return err
 			}
 			var writeErr error
-			updated, writeErr = tx.UpdateInstanceResources(ctx, id.TenantID, current.ID, binding.ScopeRef, sandboxes, sims, next)
+			updated, writeErr = tx.UpdateInstanceResources(ctx, id.TenantID, current.ID, binding.GenerationID, sandboxes, sims, next)
 			return writeErr
 		} else {
 			updated, err = tx.SetInstanceStatus(ctx, id.TenantID, current.ID, next)
@@ -667,7 +665,11 @@ const (
 	recycleFinishedRecovery instanceRecycleReason = "finished_recovery"
 )
 
-func (s *Service) recycleInstances(ctx context.Context, items []ExperimentInstance, reason instanceRecycleReason) error {
+func recycleCandidateFromInstance(inst ExperimentInstance) instanceRecycleCandidate {
+	return instanceRecycleCandidate{ID: inst.ID, TenantID: inst.TenantID, GenerationID: inst.GenerationID, Status: inst.Status, LastActiveAt: inst.LastActiveAt}
+}
+
+func (s *Service) recycleInstances(ctx context.Context, items []instanceRecycleCandidate, reason instanceRecycleReason) error {
 	var resultErr error
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
@@ -681,7 +683,7 @@ func (s *Service) recycleInstances(ctx context.Context, items []ExperimentInstan
 }
 
 // recycleInstance commits closure before touching engines, retaining Finished as the settled state.
-func (s *Service) recycleInstance(ctx context.Context, candidate ExperimentInstance, reason instanceRecycleReason) (ExperimentInstance, error) {
+func (s *Service) recycleInstance(ctx context.Context, candidate instanceRecycleCandidate, reason instanceRecycleReason) (ExperimentInstance, error) {
 	var inst ExperimentInstance
 	var cleanup, closed bool
 	if err := s.store.TenantTx(ctx, candidate.TenantID, func(ctx context.Context, tx TxStore) error {
@@ -690,7 +692,7 @@ func (s *Service) recycleInstance(ctx context.Context, candidate ExperimentInsta
 			return err
 		}
 		inst = current
-		if current.ScopeRef != candidate.ScopeRef || current.SourceRef != candidate.SourceRef {
+		if current.GenerationID != candidate.GenerationID {
 			if reason == recycleIdle {
 				return nil
 			}
@@ -752,7 +754,7 @@ func (s *Service) recycleInstance(ctx context.Context, candidate ExperimentInsta
 }
 
 func sameInstanceResources(a, b ExperimentInstance) bool {
-	return a.ScopeRef == b.ScopeRef &&
+	return a.GenerationID == b.GenerationID &&
 		slices.EqualFunc(a.SandboxRefs, b.SandboxRefs, func(a, b SandboxRef) bool { return a.SandboxID == b.SandboxID }) &&
 		slices.EqualFunc(a.SimSessionRefs, b.SimSessionRefs, func(a, b SimSessionRef) bool { return a.SessionID == b.SessionID })
 }
@@ -903,7 +905,7 @@ func (s *Service) HandleSandboxRecycled(ctx context.Context, event contracts.San
 	if !allDestroyed {
 		return nil
 	}
-	_, err = s.recycleInstance(ctx, inst, recycleFinishedRecovery)
+	_, err = s.recycleInstance(ctx, recycleCandidateFromInstance(inst), recycleFinishedRecovery)
 	return err
 }
 
@@ -935,7 +937,7 @@ func (s *Service) HandleCourseEnded(ctx context.Context, event contracts.Teachin
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var items []ExperimentInstance
+	var items []instanceRecycleCandidate
 	if err := s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
 		items, err = tx.ListLiveInstancesByCourse(ctx, event.TenantID, event.CourseID)

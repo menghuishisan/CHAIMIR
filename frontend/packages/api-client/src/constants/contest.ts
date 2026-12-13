@@ -48,6 +48,7 @@ export enum BattleMatchStatus {
   RUNNING = 2,
   DONE = 3,
   FAILED = 4,
+  REPLAYED = 5,
 }
 
 export enum BattleResult {
@@ -94,7 +95,6 @@ export enum VulnPrevalidateStatus {
 export enum VulnProblemStatus {
   DRAFT = 1,
   FINALIZED = 2,
-  DISCARDED = 3,
 }
 
 /** VULN_CHAIN_OPERATION 是漏洞题预验证步骤的公开操作协议。 */

@@ -3,6 +3,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 
 	"chaimir/internal/modules/sandbox"
@@ -259,8 +260,6 @@ func runtimeManifestCapabilityReason(manifest platformRuntimeManifest) string {
 // runtimeSelftestSpec 只复制 manifest 明确声明的能力自检输入,不再生成生态固定 fixture。
 func runtimeSelftestSpec(manifest platformRuntimeManifest) map[string]any {
 	out := map[string]any{"native_profile": strings.TrimSpace(manifest.Runtime.Native.Profile)}
-	for key, value := range manifest.CapabilitySelftest {
-		out[key] = value
-	}
+	maps.Copy(out, manifest.CapabilitySelftest)
 	return out
 }

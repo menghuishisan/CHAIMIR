@@ -69,6 +69,12 @@ export default function StudentContestDetailPage() {
     [contestId],
     () => false,
   )
+  useVisiblePolling(
+    view.status === 'success' && view.data !== null &&
+      (isContestAnswerable(view.data.contest.status) || view.data.contest.status === ContestStatus.ENDED),
+    view.refreshInBackground,
+    5000,
+  )
 
   usePageLocation([{ label: locationLabel(view, (data) => data.contest.name, '赛事详情') }])
 
@@ -125,7 +131,7 @@ function ContestDetailContent({ contest, record, onRefresh }: ContestDetailConte
   }[signup]
   useVisiblePolling(contest.status === ContestStatus.SIGNUP && signup !== 'closed', () => setNow(Date.now()), 1000)
   const joined = record !== undefined
-  const canAnswer = joined && isContestAnswerable(contest.status)
+  const canAnswer = joined && !contest.safety_paused && isContestAnswerable(contest.status)
   const frozen = isContestLeaderboardFrozen(contest.status)
   const battle = contest.mode === ContestMode.BATTLE
   const ended = contest.status === ContestStatus.ENDED || contest.status === ContestStatus.ARCHIVED
@@ -155,6 +161,12 @@ function ContestDetailContent({ contest, record, onRefresh }: ContestDetailConte
       />
 
       <ContestTimeline contest={contest} now={new Date(now)} className="mb-6" />
+
+      {contest.safety_paused ? (
+        <Callout tone="warning" className="mb-6">
+          赛事因镜像安全复验暂停，提交、对局和计分暂时停止。组织者完成安全复验后会恢复比赛或安排重赛。
+        </Callout>
+      ) : null}
 
       {frozen ? (
         <Callout tone="warning" className="mb-6">
@@ -460,10 +472,10 @@ function ContestProblems({ contest, canAnswer, joined }: { contest: Contest; can
                   const trailing = <span className="text-base font-semibold tabular-nums text-ink">{problem.score} 分</span>
                   const meta = problem.battle_rule ? '对抗题' : '解题'
                   return (
-                    <li key={problem.id}>
+                    <li key={problem.seq}>
                       {canAnswer ? (
                         <ListRowLink
-                          href={`/student/contests/${contest.id}/workspace?problem=${problem.id}`}
+                          href={`/student/contests/${contest.id}/workspace?problem=${problem.seq}`}
                           title={title}
                           meta={meta}
                           leading={leading}

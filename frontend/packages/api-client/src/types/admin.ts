@@ -5,10 +5,15 @@ import type {
   AlertLevel,
   AlertStatus,
   BackupStatus,
-  BackupType,
 } from '../constants/admin'
 import type { AuditActorRole } from '../constants/identity'
 import type { SnowflakeID } from './common'
+
+export interface AlertCondition {
+  operator: 'gt' | 'gte' | 'lt' | 'lte'
+  threshold: number
+  duration_seconds: number
+}
 
 export interface AlertRule {
   id: SnowflakeID
@@ -16,19 +21,15 @@ export interface AlertRule {
   tenant_id?: SnowflakeID
   name: string
   metric: string
-  condition: Record<string, unknown>
+  condition: AlertCondition
   level: AlertLevel
   enabled: boolean
-  created_at: string
-  updated_at: string
 }
 
 export interface AlertRuleRequest {
-  scope: AdminScope
-  tenant_id?: SnowflakeID
   name: string
   metric: string
-  condition: Record<string, unknown>
+  condition: AlertCondition
   level: AlertLevel
   enabled: boolean
 }
@@ -55,12 +56,25 @@ export interface Statistics {
   scope: AdminScope
   tenant_id?: SnowflakeID
   date: string
-  metrics: Record<string, unknown>
+  metrics: StatisticsMetrics
+}
+
+export interface StatisticsMetrics {
+  account_count: number
+  active_account_count: number
+  tenant_count?: number
+  course_count: number
+  active_course_count: number
+  experiment_count: number
+  active_instance_count: number
+  contest_count: number
+  active_contest_count: number
+  active_sandbox_count: number
+  learning_duration_sec: number
 }
 
 export interface BackupRecord {
   id: SnowflakeID
-  type: BackupType
   size_bytes: number
   status: BackupStatus
   started_at: string

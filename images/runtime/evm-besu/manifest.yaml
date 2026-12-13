@@ -19,19 +19,17 @@ source:
   type: thin-wrapper
 upstream:
   image: hyperledger/besu
-  version: 26.6.1
-  digest: sha256:ac85d23b4250308ce5f6d004fff7fa6779f82932d1ba32fd3d4811531d43d0bc
+  version: 26.11.3
+  digest: sha256:7d09df61d7d00e32084af11906125cfc5735a0c8925d503064c54141006a6152
   runtime_image: cgr.dev/chainguard/wolfi-base
-  runtime_version: "2026-08-26"
-  runtime_digest: sha256:6677ae802613d558c16d8bbb2ef2ec89e2e33089bbf78c8f3090ac159bf02d4c
+  runtime_version: "2026-12-12"
+  runtime_digest: sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
   packages:
-    - bash=5.3-r12
-    - ca-certificates=20260413-r0
-    - curl=8.21.0-r1
-    - openjdk-25-jre=25.0.3-r5
-    - libstdc++=16.1.0-r4
-  patch_artifact_checksum_file: patch-artifacts.sha256
-  patch_artifact_checksum_file_sha256: sha256:df5a419d4c6ac8de6ec4837277e584bf0ea76e96cc2c0b90d70fe7cfd79d89c8
+    - ca-certificates=20261118-r0
+    - curl=8.24.0-r0
+    - jq=1.8.2-r5
+    - openjdk-25-jre-headless=25.0.5.1-r3
+    - libstdc++=16.2.0-r5
   reuse_policy: thin-wrapper
 data_driven: true
 env_keys:
@@ -40,9 +38,13 @@ env_keys:
   secret: []
 capabilities:
   provides:
-    - chain-runtime
-    - evm-json-rpc
-    - enterprise-evm
+    - name: chain-runtime
+      version: "1"
+    - name: evm-json-rpc
+      version: "1"
+      operations: [eth_blockNumber, eth_call, eth_chainId, eth_estimateGas, eth_gasPrice, eth_getBalance, eth_getBlockByHash, eth_getBlockByNumber, eth_getCode, eth_getLogs, eth_getStorageAt, eth_getTransactionByHash, eth_getTransactionCount, eth_getTransactionReceipt, eth_sendRawTransaction]
+    - name: enterprise-evm
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one
@@ -52,19 +54,23 @@ capabilities:
 runtime:
   eco: evm
   adapter_level: 1
+  workload:
+    env:
+      - name: JAVA_TOOL_OPTIONS
+        value: "-Djava.io.tmpdir=/runtime-state/besu/tmp -Djna.tmpdir=/runtime-state/besu/tmp -Dio.netty.native.workdir=/runtime-state/besu/tmp"
+      - name: CHAIMIR_RUNTIME_RPC_PORT
+        value: "8545"
   protocol_selftest:
     command:
       - /bin/sh
       - -ec
       - >-
-        curl -fsS -H 'content-type: application/json'
+        response="$(curl -fsS --connect-timeout 2 --max-time 5
+        -H 'content-type: application/json'
         --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}'
-        http://127.0.0.1:8545
-        | jq -e '(.jsonrpc == "2.0") and (.id == 1) and (has("error") | not) and (.result | type == "string" and test("^0x[0-9a-fA-F]+$"))' >/dev/null
-  workload:
-    env:
-      - name: CHAIMIR_RUNTIME_RPC_PORT
-        value: "8545"
+        http://127.0.0.1:8545)" || { curl_status=$?;
+        printf 'Besu JSON-RPC eth_chainId request failed (curl exit %s)\n' "$curl_status" >&2;
+        exit "$curl_status"; }; printf '%s' "$response" | jq -e '(.jsonrpc == "2.0") and (.id == 1) and (has("error") | not) and (.result | type == "string" and test("^0x[0-9a-fA-F]+$"))' >/dev/null
 ports:
   - name: rpc
     container_port: 8545
@@ -124,5 +130,8 @@ capability_selftest:
 supply_chain:
   sbom: true
   trivy_required: true
+  trivy_skip_files:
+    - /opt/besu/lib/graphql-java-22.3.jar
+  trivy_skip_reason: "graphql-java-22.3.jar has no com/google/common classes; Trivy follows embedded Guava 32.1.2 Maven metadata although Besu loads the separately scanned guava-33.8.0-jre.jar. This exception covers only that stale metadata carrier; the jar remains in the CycloneDX SBOM."
   cosign_required: true
   pull_by_digest: true

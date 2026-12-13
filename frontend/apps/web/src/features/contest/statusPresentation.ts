@@ -37,6 +37,7 @@ const BATTLE_MATCH_STATUS_TONES: Record<BattleMatchStatus, StatusTone> = {
   [BattleMatchStatus.RUNNING]: 'primary',
   [BattleMatchStatus.DONE]: 'success',
   [BattleMatchStatus.FAILED]: 'danger',
+  [BattleMatchStatus.REPLAYED]: 'warning',
 }
 
 /** battleMatchStatusTone 返回对局状态语义色。 */
@@ -69,7 +70,6 @@ export function vulnPrevalidateStatusTone(status: VulnPrevalidateStatus): Status
 const VULN_PROBLEM_STATUS_TONES: Record<VulnProblemStatus, StatusTone> = {
   [VulnProblemStatus.DRAFT]: 'neutral',
   [VulnProblemStatus.FINALIZED]: 'success',
-  [VulnProblemStatus.DISCARDED]: 'neutral',
 }
 
 /** vulnProblemStatusTone 返回漏洞题草稿状态语义色。 */

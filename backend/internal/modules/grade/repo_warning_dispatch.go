@@ -18,17 +18,17 @@ func (t *txStore) ClaimGradeWarningNotifications(ctx context.Context, limit int3
 	}
 	items := make([]WarningNotification, 0, len(rows))
 	for _, row := range rows {
-		items = append(items, WarningNotification{ID: row.ID, TenantID: row.TenantID, StudentID: row.StudentID, SemesterID: row.SemesterID, GPAText: row.GpaText, TraceID: row.NotifyTraceID, CreatedAt: timex.FromTimestamptz(row.CreatedAt), LeaseToken: row.NotifyLeaseToken})
+		items = append(items, WarningNotification{TenantID: row.TenantID, StudentID: row.StudentID, SemesterID: row.SemesterID, Type: row.Type, GPAText: row.GpaText, TraceID: row.NotifyTraceID, CreatedAt: timex.FromTimestamptz(row.CreatedAt), LeaseToken: row.NotifyLeaseToken})
 	}
 	return items, nil
 }
 
 // MarkGradeWarningNotificationPublished 只有当前未过期租约可确认通知已持久发布。
-func (t *txStore) MarkGradeWarningNotificationPublished(ctx context.Context, tenantID, warningID int64, token string) (int64, error) {
-	return t.q.MarkGradeWarningNotificationPublished(ctx, sqlcgen.MarkGradeWarningNotificationPublishedParams{TenantID: tenantID, ID: warningID, NotifyLeaseToken: token})
+func (t *txStore) MarkGradeWarningNotificationPublished(ctx context.Context, tenantID, studentID, semesterID int64, typ int16, token string) (int64, error) {
+	return t.q.MarkGradeWarningNotificationPublished(ctx, sqlcgen.MarkGradeWarningNotificationPublishedParams{TenantID: tenantID, StudentID: studentID, SemesterID: semesterID, Type: typ, NotifyLeaseToken: token})
 }
 
 // MarkGradeWarningNotificationFailed 保存脱敏原因和下次尝试时间,不影响学生确认状态。
-func (t *txStore) MarkGradeWarningNotificationFailed(ctx context.Context, tenantID, warningID int64, token, reason string, next time.Time) (int64, error) {
-	return t.q.MarkGradeWarningNotificationFailed(ctx, sqlcgen.MarkGradeWarningNotificationFailedParams{TenantID: tenantID, ID: warningID, NotifyLeaseToken: token, NotifyLastError: pgtypex.Text(reason), NextAt: timex.RequiredTimestamptz(next)})
+func (t *txStore) MarkGradeWarningNotificationFailed(ctx context.Context, tenantID, studentID, semesterID int64, typ int16, token, reason string, next time.Time) (int64, error) {
+	return t.q.MarkGradeWarningNotificationFailed(ctx, sqlcgen.MarkGradeWarningNotificationFailedParams{TenantID: tenantID, StudentID: studentID, SemesterID: semesterID, Type: typ, NotifyLeaseToken: token, NotifyLastError: pgtypex.Text(reason), NextAt: timex.RequiredTimestamptz(next)})
 }

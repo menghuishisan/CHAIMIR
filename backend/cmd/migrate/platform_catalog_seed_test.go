@@ -2,6 +2,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,8 +14,78 @@ import (
 	"chaimir/internal/modules/sandbox"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/workload"
+	"chaimir/pkg/jsonvalue"
 	"sigs.k8s.io/yaml"
 )
+
+func TestImageManifestCapabilityContract(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join("..", "..", "..", "images", "*", "*", "manifest.yaml"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("image catalog: paths=%d err=%v", len(paths), err)
+	}
+	for _, path := range paths {
+		t.Run(filepath.ToSlash(filepath.Dir(path)), func(t *testing.T) {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var manifest map[string]any
+			if err := yaml.UnmarshalStrict(raw, &manifest); err != nil {
+				t.Fatal(err)
+			}
+			encoded, err := json.Marshal(manifest["capabilities"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var capabilities sandbox.CapabilityConstraints
+			if err := jsonvalue.DecodeKnownFields(encoded, &capabilities); err != nil {
+				t.Fatal(err)
+			}
+			if len(capabilities.Provides) == 0 {
+				t.Fatal("image must declare a versioned interface")
+			}
+			if err := capabilities.Normalize(); err != nil {
+				t.Fatal(err)
+			}
+			for _, section := range []string{"tool", "infra"} {
+				block, _ := manifest[section].(map[string]any)
+				bindings, _ := block["bindings"].([]any)
+				for _, binding := range bindings {
+					item, ok := binding.(map[string]any)
+					if !ok {
+						t.Fatal("binding must be an object")
+					}
+					encoded, err := json.Marshal(item["capability"])
+					if err != nil {
+						t.Fatal(err)
+					}
+					var ref sandbox.CapabilityRef
+					if err := jsonvalue.DecodeKnownFields(encoded, &ref); err != nil {
+						t.Fatal(err)
+					}
+					constraint := sandbox.CapabilityConstraints{Requires: []sandbox.CapabilityRef{ref}}
+					if err := constraint.Normalize(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+	for _, raw := range []string{
+		`["rpc"]`, `{"provides":["rpc"]}`, `{"provides":[{"name":"rpc"}]}`,
+		`{"provides":[{"name":"rpc","version":"0"}]}`,
+		`{"provides":[{"name":"rpc","version":"1","operations":["query","query"]}]}`,
+		`{"provides":[{"name":"rpc","version":"1"},{"name":"rpc","version":"1"}]}`,
+		`{"provides":[{"name":"rpc","version":"1","unexpected":true}]}`,
+	} {
+		var constraints sandbox.CapabilityConstraints
+		if err := jsonvalue.DecodeKnownFields([]byte(raw), &constraints); err == nil {
+			if err := constraints.Normalize(); err == nil {
+				t.Errorf("invalid capability contract accepted: %s", raw)
+			}
+		}
+	}
+}
 
 func TestSandboxInfraScopeControlsStrictParsing(t *testing.T) {
 	root := filepath.Join("..", "..", "..", "images", "infra")
@@ -82,7 +153,7 @@ func TestSandboxInfraManifestsDeclareExplicitWorkloadSpec(t *testing.T) {
 func TestSandboxInfraBindingsHaveReachableManifestTargets(t *testing.T) {
 	root := filepath.Join("..", "..", "..", "images")
 	type endpoint struct {
-		capabilities map[string]struct{}
+		capabilities []sandbox.CapabilityRef
 		ports        map[string]struct{}
 	}
 	var targets []endpoint
@@ -108,16 +179,14 @@ func TestSandboxInfraBindingsHaveReachableManifestTargets(t *testing.T) {
 			if scope, _ := labels["chaimir.io/scope"].(string); scope != "sandbox" {
 				continue
 			}
-			caps := map[string]struct{}{}
-			if block, ok := manifest["capabilities"].(map[string]any); ok {
-				if values, ok := block["provides"].([]any); ok {
-					for _, value := range values {
-						if name, ok := value.(string); ok && strings.TrimSpace(name) != "" {
-							caps[strings.TrimSpace(name)] = struct{}{}
-						}
-					}
-				}
+			var typed struct{ Capabilities sandbox.CapabilityConstraints }
+			if err := yaml.Unmarshal(raw, &typed); err != nil {
+				t.Fatal(err)
 			}
+			if err := typed.Capabilities.Normalize(); err != nil {
+				t.Fatal(err)
+			}
+			caps := typed.Capabilities.Provides
 			ports := map[string]struct{}{}
 			if values, ok := manifest["ports"].([]any); ok {
 				for _, value := range values {
@@ -184,7 +253,7 @@ func TestSandboxInfraBindingsHaveReachableManifestTargets(t *testing.T) {
 			}
 			found := false
 			for _, target := range targets {
-				if _, provides := target.capabilities[strings.TrimSpace(binding.Capability)]; !provides {
+				if !slices.ContainsFunc(target.capabilities, func(provided sandbox.CapabilityRef) bool { return provided.Supports(binding.Capability) }) {
 					continue
 				}
 				if _, exposes := target.ports[strings.TrimSpace(binding.Endpoint)]; exposes {
@@ -202,11 +271,11 @@ func TestSandboxInfraBindingsHaveReachableManifestTargets(t *testing.T) {
 // TestInfraResourceSpecPreservesCapabilityAndBindingContract 验证 infra seed 不会丢弃语义依赖、绑定和 Secret 引用。
 func TestInfraResourceSpecPreservesCapabilityAndBindingContract(t *testing.T) {
 	manifest := platformInfraManifest{Category: "infra", Name: "event-listener", Image: "infra/event-listener"}
-	manifest.Capabilities = manifestCapabilities{
-		Provides: []string{"event-listener"}, Requires: []string{"evm-json-rpc"}, Conflicts: []string{"fabric-peer-orderer"},
+	manifest.Capabilities = sandbox.CapabilityConstraints{
+		Provides: []sandbox.CapabilityRef{{Name: "event-listener", Version: "1"}}, Requires: []sandbox.CapabilityRef{{Name: "evm-json-rpc", Version: "1"}}, Conflicts: []sandbox.CapabilityRef{{Name: "fabric-peer-orderer", Version: "1"}},
 		Cardinality: "one", Placement: "sandbox", ConfigSchema: map[string]any{"type": "object"}, StudentAccess: "private",
 	}
-	manifest.Infra.Bindings = []manifestBinding{{Name: "event_rpc", Capability: "evm-json-rpc", SourceComponent: "infra", Endpoint: "rpc", Protocol: "HTTP", RequiredAtStart: true, ConfigBinding: "env:CHAIMIR_EVENT_RPC_URL"}}
+	manifest.Infra.Bindings = []manifestBinding{{Name: "event_rpc", Capability: sandbox.CapabilityRef{Name: "evm-json-rpc", Version: "1"}, SourceComponent: "infra", Endpoint: "rpc", Protocol: "HTTP", RequiredAtStart: true, ConfigBinding: "env:CHAIMIR_EVENT_RPC_URL"}}
 	manifest.Infra.ResourceSpec = map[string]any{
 		"components": []any{map[string]any{
 			"name": "infra", "image_url": "@self", "command": []any{"sleep", "2147483647"},
@@ -226,8 +295,8 @@ func TestInfraResourceSpecPreservesCapabilityAndBindingContract(t *testing.T) {
 	if got := raw["bindings"].([]manifestBinding); len(got) != 1 || got[0].ConfigBinding != "env:CHAIMIR_EVENT_RPC_URL" {
 		t.Fatalf("bindings 未保留: %#v", raw["bindings"])
 	}
-	caps := raw["capabilities"].(map[string]any)
-	if got := caps["requires"].([]string); len(got) != 1 || got[0] != "evm-json-rpc" {
+	caps := raw["capabilities"].(sandbox.CapabilityConstraints)
+	if got := caps.Requires; len(got) != 1 || got[0].Name != "evm-json-rpc" || got[0].Version != "1" {
 		t.Fatalf("capabilities.requires 未保留: %#v", caps)
 	}
 	component := raw["components"].([]workload.ComponentSpec)[0]
@@ -543,22 +612,22 @@ func TestPlatformJudgerResourceSpecUsesManifestDeclarations(t *testing.T) {
 	if len(composition.Runtimes) != 1 || composition.Runtimes[0].Code != "custom-runtime" || composition.Runtimes[0].ImageVersion != "unverified" {
 		t.Fatalf("组合未使用 manifest runtime 声明: %+v", composition.Runtimes)
 	}
-	if resource.TimeoutSec != 45 || resource.SuiteArchiveName != "custom-suite.tar" || resource.ExecTarget != "workspace/custom-judge" {
+	if resource.SuiteArchiveName != "custom-suite.tar" || resource.ExecTarget != "workspace/custom-judge" {
 		t.Fatalf("资源策略未使用 manifest 声明: %+v", resource)
 	}
 	if len(resource.Command) != 2 || resource.Command[0] != "run-custom-tests" {
 		t.Fatalf("判题命令未使用 manifest 声明: %+v", resource.Command)
 	}
-	if len(resource.ExecutionSidecars) != 1 || resource.ExecutionSidecars[0].ReadOnlyRootFilesystem == nil || !*resource.ExecutionSidecars[0].ReadOnlyRootFilesystem {
-		t.Fatalf("判题安全策略未使用 manifest 声明: %+v", resource.ExecutionSidecars)
+	if len(resource.CompositionSnapshot.PrivateSidecars) != 1 || resource.CompositionSnapshot.PrivateSidecars[0].ReadOnlyRootFilesystem == nil || !*resource.CompositionSnapshot.PrivateSidecars[0].ReadOnlyRootFilesystem {
+		t.Fatalf("判题安全策略未使用 manifest 声明: %+v", resource.CompositionSnapshot.PrivateSidecars)
 	}
-	if !slices.Equal(resource.ExecutionSidecars[0].PrepullCommand, selftestCommand) {
-		t.Fatalf("预拉取未使用 manifest 自检: got=%v want=%v", resource.ExecutionSidecars[0].PrepullCommand, selftestCommand)
+	if !slices.Equal(resource.CompositionSnapshot.PrivateSidecars[0].PrepullCommand, selftestCommand) {
+		t.Fatalf("预拉取未使用 manifest 自检: got=%v want=%v", resource.CompositionSnapshot.PrivateSidecars[0].PrepullCommand, selftestCommand)
 	}
-	if !slices.Equal(resource.ExecutionSidecars[0].Command, manifest.Judger.SidecarCommand) {
-		t.Fatalf("私有容器未使用 manifest 驻留命令: got=%v want=%v", resource.ExecutionSidecars[0].Command, manifest.Judger.SidecarCommand)
+	if !slices.Equal(resource.CompositionSnapshot.PrivateSidecars[0].Command, manifest.Judger.SidecarCommand) {
+		t.Fatalf("私有容器未使用 manifest 驻留命令: got=%v want=%v", resource.CompositionSnapshot.PrivateSidecars[0].Command, manifest.Judger.SidecarCommand)
 	}
-	resource.ExecutionSidecars[0].Command[0] = "changed-copy"
+	resource.CompositionSnapshot.PrivateSidecars[0].Command[0] = "changed-copy"
 	if manifest.Judger.SidecarCommand[0] != "custom-hold" {
 		t.Fatal("私有容器驻留命令与 manifest 共享切片")
 	}
@@ -610,8 +679,8 @@ func TestPlatformJudgerManifestsDeclareProcessCommands(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(resource.ExecutionSidecars) != 1 || !slices.Equal(resource.ExecutionSidecars[0].Command, manifest.Judger.SidecarCommand) || !slices.Equal(resource.ExecutionSidecars[0].PrepullCommand, command) {
-				t.Fatalf("真实目录命令与声明不一致: %+v", resource.ExecutionSidecars)
+			if len(resource.CompositionSnapshot.PrivateSidecars) != 1 || !slices.Equal(resource.CompositionSnapshot.PrivateSidecars[0].Command, manifest.Judger.SidecarCommand) || !slices.Equal(resource.CompositionSnapshot.PrivateSidecars[0].PrepullCommand, command) {
+				t.Fatalf("真实目录命令与声明不一致: %+v", resource.CompositionSnapshot.PrivateSidecars)
 			}
 		})
 	}

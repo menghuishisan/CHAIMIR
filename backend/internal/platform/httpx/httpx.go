@@ -18,11 +18,12 @@ import (
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	platformredis "chaimir/internal/platform/redis"
 	"chaimir/internal/platform/response"
+	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
@@ -123,14 +124,7 @@ func BindJSONWithError(c *gin.Context, dst any, bindErr *apperr.Error) bool {
 	if c.Request.Body == nil {
 		return failJSONBinding(c, bindErr, io.EOF)
 	}
-	raw, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		return failJSONBinding(c, bindErr, err)
-	}
-	if len(raw) == 0 {
-		return failJSONBinding(c, bindErr, io.EOF)
-	}
-	if err := jsonx.DecodeStrictKnownFields(raw, dst); err != nil {
+	if err := jsonvalue.DecodeRead(c.Request.Body, dst); err != nil {
 		return failJSONBinding(c, bindErr, err)
 	}
 	if err := binding.Validator.ValidateStruct(dst); err != nil {
@@ -256,6 +250,51 @@ func PathID(c *gin.Context, name string) (int64, bool) {
 	return id, true
 }
 
+// PathInt32 parses a positive int32 route component such as an ordered domain sequence.
+func PathInt32(c *gin.Context, name string) (int32, bool) {
+	value, ok := parsePathInteger(c, name, 32)
+	if !ok || value < 1 {
+		response.Fail(c, apperr.ErrPathIDInvalid)
+		return 0, false
+	}
+	return int32(value), true
+}
+
+// PathInt16 解析 int16 路径值,由调用方提供对应的稳定领域错误。
+func PathInt16(c *gin.Context, name string, invalid *apperr.Error) (int16, bool) {
+	value, ok := parsePathInteger(c, name, 16)
+	if !ok {
+		if invalid == nil {
+			invalid = apperr.ErrPathIDInvalid
+		}
+		response.Fail(c, invalid)
+		return 0, false
+	}
+	return int16(value), true
+}
+
+func parsePathInteger(c *gin.Context, name string, bitSize int) (int64, bool) {
+	value, err := strconv.ParseInt(strings.TrimSpace(c.Param(name)), 10, bitSize)
+	return value, err == nil
+}
+
+// QueryRFC3339 解析可选 RFC3339 时间查询参数,并用稳定错误模板拒绝非法值。
+func QueryRFC3339(c *gin.Context, key string, invalid *apperr.Error) (time.Time, bool) {
+	raw := strings.TrimSpace(c.Query(key))
+	if raw == "" {
+		return time.Time{}, true
+	}
+	value, err := timex.ParseRFC3339(raw)
+	if err != nil {
+		if invalid == nil {
+			invalid = apperr.ErrQueryParamInvalid
+		}
+		response.Fail(c, invalid)
+		return time.Time{}, false
+	}
+	return value, true
+}
+
 // QueryID 解析查询参数中的 Snowflake 资源 ID，缺失的可选 ID 返回零值。
 // 必填 ID 缺失或任意非规范十进制 ID 均使用 QueryInt 一致的参数错误响应。
 func QueryID(c *gin.Context, key string, required bool) (int64, bool) {
@@ -310,11 +349,39 @@ func QueryInt16(c *gin.Context, key string, rule QueryIntRule) (int16, bool) {
 	if !ok {
 		return 0, false
 	}
-	if value < math.MinInt16 || value > math.MaxInt16 {
+	return int16(value), true
+}
+
+// QueryFloatRule 描述 HTTP 浮点查询参数的默认值与开闭区间。
+type QueryFloatRule struct {
+	Default      float64
+	Min          float64
+	Max          float64
+	HasMin       bool
+	HasMax       bool
+	MinExclusive bool
+	MaxExclusive bool
+}
+
+// QueryFloat64 按统一规则解析有限浮点查询参数,非法或越界时写统一参数错误。
+func QueryFloat64(c *gin.Context, key string, rule QueryFloatRule) (float64, bool) {
+	raw := strings.TrimSpace(c.Query(key))
+	if raw == "" {
+		return rule.Default, true
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	valid := err == nil && !math.IsNaN(value) && !math.IsInf(value, 0)
+	if valid && rule.HasMin {
+		valid = value > rule.Min || !rule.MinExclusive && value == rule.Min
+	}
+	if valid && rule.HasMax {
+		valid = value < rule.Max || !rule.MaxExclusive && value == rule.Max
+	}
+	if !valid {
 		response.Fail(c, apperr.ErrQueryParamInvalid)
 		return 0, false
 	}
-	return int16(value), true
+	return value, true
 }
 
 // Page 统一解析 page/size 查询参数,具体默认值和上限由 pagex 单一维护。

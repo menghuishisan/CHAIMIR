@@ -3,7 +3,7 @@
 
 .git
 .github
-.tmp
+**/.tmp
 .agents
 .codex
 .claude
@@ -27,6 +27,8 @@ deploy/config/harbor-tls/
 **/.turbo/
 **/.vite/
 **/.cache/
+**/__pycache__/
+**/*.pyc
 **/*.tsbuildinfo
 
 backend/bin/

@@ -228,7 +228,7 @@ interface SuspectsCardProps {
 }
 
 function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardProps) {
-  const [problemId, setProblemId] = useState<string>('')
+  const [problemSeq, setProblemSeq] = useState('')
   const [codeHash, setCodeHash] = useState('')
   const [threshold, setThreshold] = useState('0.8')
   const [suspects, setSuspects] = useState<CheatSuspect[]>()
@@ -237,7 +237,7 @@ function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardPro
   const searchSequence = useRef(0)
   const thresholdValue = Number(threshold)
   const { errors, validate } = useFormValidation(() => ({
-    problemId: !problemId ? '请选择要查重的赛题' : null,
+    problemSeq: problemSeq === '' ? '请选择要查重的赛题' : null,
     threshold: !Number.isFinite(thresholdValue) || thresholdValue <= 0 || thresholdValue >= 1
       ? '相似度阈值需要在 0 与 1 之间,例如 0.8'
       : null,
@@ -246,7 +246,7 @@ function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardPro
   const problemOptions = useMemo(
     () =>
       (problems.data ?? []).map((problem: ContestProblem) => ({
-        value: problem.id,
+        value: String(problem.seq),
         label: problem.title ? `第 ${problem.seq} 题 · ${problem.title}` : `第 ${problem.seq} 题`,
       })),
     [problems.data]
@@ -270,7 +270,7 @@ function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardPro
       setSearching(true)
       try {
         const result = await api.contest.listCheatSuspects(contest.id, {
-          problem_id: problemId,
+          problem_seq: Number(problemSeq),
           code_hash: codeHash.trim() || undefined,
           threshold: thresholdValue,
         })
@@ -283,7 +283,7 @@ function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardPro
         if (sequence === searchSequence.current) setSearching(false)
       }
     },
-    [codeHash, contest.id, problemId, readOnly, thresholdValue, validate]
+    [codeHash, contest.id, problemSeq, readOnly, thresholdValue, validate]
   )
 
   return (
@@ -308,19 +308,19 @@ function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardPro
         >
           {() => (
             <form onSubmit={search} noValidate className="flex flex-col gap-4">
-              <FormField label="赛题" htmlFor="cheat-problem" required error={errors.problemId}>
+              <FormField label="赛题" htmlFor="cheat-problem" required error={errors.problemSeq}>
                 <Select
                   id="cheat-problem"
                   options={problemOptions}
-                  value={problemId}
+                  value={problemSeq}
                   placeholder="选择赛题"
                   disabled={readOnly}
-                  invalid={Boolean(errors.problemId)}
+                  invalid={Boolean(errors.problemSeq)}
                   onValueChange={(value) => {
                     clearSearch()
-                    setProblemId(value)
+                    setProblemSeq(value)
                   }}
-                  onBlur={() => validate(['problemId'])}
+                  onBlur={() => validate(['problemSeq'])}
                 />
               </FormField>
 

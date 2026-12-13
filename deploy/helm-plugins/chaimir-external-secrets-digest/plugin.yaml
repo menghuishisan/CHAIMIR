@@ -5,4 +5,6 @@ type: postrenderer/v1
 runtime: subprocess
 runtimeConfig:
   platformCommand:
-    - command: /workspace/deploy/scripts/external-secrets-post-renderer.sh
+    - command: /bin/sh
+      args:
+        - /workspace/deploy/scripts/external-secrets-post-renderer.sh

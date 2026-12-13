@@ -42,11 +42,12 @@ spec:
     spec:
       imagePullSecrets:
         - name: chaimir-harbor-pull
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
-        fsGroup: 1000
+        runAsUser: 100
+        runAsGroup: 101
+        fsGroup: 101
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -63,18 +64,24 @@ spec:
           resources:
             requests: {cpu: 250m, memory: 1Gi}
             limits: {cpu: "1", memory: 2Gi}
-          readinessProbe:
-            tcpSocket:
-              port: clamd
-            initialDelaySeconds: 60
+          startupProbe:
+            exec:
+              command: ["clamdcheck.sh"]
             periodSeconds: 10
-            failureThreshold: 18
+            failureThreshold: 60
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command: ["clamdcheck.sh"]
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 5
           livenessProbe:
-            tcpSocket:
-              port: clamd
-            initialDelaySeconds: 120
+            exec:
+              command: ["clamdcheck.sh"]
             periodSeconds: 30
             failureThreshold: 6
+            timeoutSeconds: 5
           volumeMounts:
             - name: database
               mountPath: /var/lib/clamav

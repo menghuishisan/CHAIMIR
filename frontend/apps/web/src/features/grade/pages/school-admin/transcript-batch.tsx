@@ -102,7 +102,6 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
     try {
       const result = await api.grade.generateTranscriptBatch({
         student_ids: Array.from(selected),
-        scope: scopeValue,
         semester_id: needsSemester ? semesterId : undefined,
       })
       setGenerated(result)
@@ -112,7 +111,7 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
     } finally {
       setWorking(false)
     }
-  }, [needsSemester, scopeValue, selected, semesterId, validate, working])
+  }, [needsSemester, selected, semesterId, validate, working])
 
   /** download 逐份取件:授权是一次性的,每次点击重新签发。 */
   const download = useCallback(async (transcript: GradeTranscript) => {

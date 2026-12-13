@@ -135,9 +135,6 @@ func retainMaterialReferences(ctx context.Context, tx *sql.Tx, prefix string, ca
 	pattern := `(?:^|[^0-9])(` + regexp.QuoteMeta(prefix) + `[0-9A-Fa-f]{64}/archive\.(?:zip|tar))`
 	for _, table := range tables {
 		query := `SELECT DISTINCT (regexp_matches(to_jsonb(t)::text, $1, 'g'))[1] FROM ` + pgx.Identifier{"public", table}.Sanitize() + ` AS t`
-		if table == "content_item" {
-			query += ` WHERE t.deleted_at IS NULL OR t.status <> 1 OR t.usage_count <> 0 OR EXISTS (SELECT FROM public.content_usage_ref u WHERE u.tenant_id=t.tenant_id AND u.item_id=t.id)`
-		}
 		matches, err := tx.QueryContext(ctx, query, pattern)
 		if err != nil {
 			return fmt.Errorf("检查 %s 材料引用: %w", table, err)

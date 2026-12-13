@@ -4,6 +4,7 @@ package experiment
 import (
 	"chaimir/internal/platform/tenant"
 	"context"
+	"slices"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -90,7 +91,7 @@ func (s *Service) UpsertGroupMember(ctx context.Context, groupID int64, req Upse
 		if instanceErr != nil && !db.IsNoRows(instanceErr) {
 			return instanceErr
 		}
-		if _, err := tx.UpsertGroupMember(ctx, GroupMember{ID: s.ids.Generate(), TenantID: id.TenantID, GroupID: groupID, StudentID: req.StudentID.Int64(), Role: req.Role}); err != nil {
+		if _, err := tx.UpsertGroupMember(ctx, GroupMember{TenantID: id.TenantID, GroupID: groupID, StudentID: req.StudentID.Int64(), Role: req.Role}); err != nil {
 			return err
 		}
 		group, err = tx.GetGroup(ctx, id.TenantID, groupID)
@@ -315,12 +316,7 @@ func roleAllowed(group GroupConfig, role string) bool {
 	if len(group.Roles) == 0 {
 		return true
 	}
-	for _, item := range group.Roles {
-		if item == role {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(group.Roles, role)
 }
 
 // memberAlreadyExists 判断小组成员是否已存在。

@@ -27,7 +27,7 @@ func (s *Service) walkPublishedGrades(ctx context.Context, tenantID, studentID i
 		return nil
 	}
 	for page := 1; ; page++ {
-		rows, _, err := s.teaching.ListStudentGrades(ctx, tenantID, studentID, "", page, pagex.MaximumSize())
+		rows, _, err := s.teaching.ListStudentGrades(ctx, tenantID, studentID, 0, page, pagex.MaximumSize())
 		if err != nil {
 			return apperr.ErrGradeAggregationFailed.WithCause(err)
 		}
@@ -44,6 +44,91 @@ func (s *Service) walkPublishedGrades(ctx context.Context, tenantID, studentID i
 			return nil
 		}
 	}
+}
+
+type studentGradeProjection struct {
+	summaries    []GradeSummaryDTO
+	target       GradeSummaryDTO
+	targetGrades []CourseGradeInput
+	config       LevelConfigDTO
+	mapping      []LevelRule
+}
+
+func (s *Service) projectStudentGrades(ctx context.Context, tx TxStore, tenantID, studentID, targetSemesterID int64) (studentGradeProjection, error) {
+	projection := studentGradeProjection{
+		summaries: make([]GradeSummaryDTO, 0),
+		target:    GradeSummaryDTO{StudentID: ids.ID(studentID), SemesterID: ids.ID(targetSemesterID)},
+	}
+	semesters, err := tx.ListSemesters(ctx)
+	if err != nil {
+		return studentGradeProjection{}, err
+	}
+	targetFound := targetSemesterID == 0
+	for _, semester := range semesters {
+		targetFound = targetFound || semester.ID.Int64() == targetSemesterID
+	}
+	if !targetFound {
+		return studentGradeProjection{}, apperr.ErrGradeConfigInvalid
+	}
+	publications, err := tx.ListGradePublications(ctx)
+	if err != nil {
+		return studentGradeProjection{}, apperr.ErrGradeAggregationFailed.WithCause(err)
+	}
+	published := publishedCourseSemesters(publications)
+	semesterTotals := make(map[int64]gpaTotals)
+	var cumulative gpaTotals
+	err = s.walkPublishedGrades(ctx, tenantID, studentID, published, func(row contracts.TeachingCourseGrade, semesterID int64) error {
+		if projection.mapping == nil {
+			projection.config, err = tx.GetDefaultLevelConfig(ctx)
+			if err != nil {
+				return apperr.ErrGradeConfigInvalid.WithCause(err)
+			}
+			if err := validateGPAMapping(projection.config.Mapping); err != nil {
+				return err
+			}
+			projection.mapping = orderedMapping(projection.config.Mapping)
+		}
+		input := CourseGradeInput{
+			CourseID: ids.ID(row.CourseID), StudentID: ids.ID(studentID),
+			FinalTotal: row.FinalTotal, Credits: row.Credits,
+		}
+		term := semesterTotals[semesterID]
+		if err := term.add(input, projection.mapping); err != nil {
+			return err
+		}
+		semesterTotals[semesterID] = term
+		if err := cumulative.add(input, projection.mapping); err != nil {
+			return err
+		}
+		if semesterID == targetSemesterID {
+			projection.targetGrades = append(projection.targetGrades, input)
+		}
+		return nil
+	})
+	if err != nil {
+		return studentGradeProjection{}, err
+	}
+	computedAt := timex.Now()
+	cumulativeGPA := cumulative.gpa()
+	projection.target.ComputedAt = computedAt
+	projection.target.CumulativeGPA = cumulativeGPA
+	for _, semester := range semesters {
+		semesterID := semester.ID.Int64()
+		totals, hasGrades := semesterTotals[semesterID]
+		if !hasGrades {
+			continue
+		}
+		summary := GradeSummaryDTO{
+			StudentID: ids.ID(studentID), SemesterID: ids.ID(semesterID),
+			TotalCredits: totals.credits, GPA: totals.gpa(),
+			CumulativeGPA: cumulativeGPA, ComputedAt: computedAt,
+		}
+		projection.summaries = append(projection.summaries, summary)
+		if semesterID == targetSemesterID {
+			projection.target = summary
+		}
+	}
+	return projection, nil
 }
 
 // readStudentGrades 的 size=0 仅供成绩单完整读取。

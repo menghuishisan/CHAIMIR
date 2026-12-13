@@ -6,7 +6,7 @@ FROM ${JUDGE_MIN_IMAGE} AS judge-base
 FROM ghcr.io/foundry-rs/foundry:v1.7.1@sha256:bdc584033cefab8be282c7f57c263cda42f04700cd1ec88d64bebe2f645aba72 AS foundry
 FROM ${SLITHER_IMAGE} AS solc-source
 
-FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+FROM alpine:3.23@sha256:644c1ad8fc45cc581ab1b5ea7ec1bebc9b037fd4801ad697ca124deb3f9c9332
 ARG TARGETARCH
 RUN test "$TARGETARCH" = amd64 || { echo "judger/static-scan requires linux/amd64" >&2; exit 1; }
 
@@ -22,7 +22,7 @@ LABEL org.opencontainers.image.description="Chaimir static scan judger image"
 USER root
 RUN export http_proxy="${HTTP_PROXY}" https_proxy="${HTTPS_PROXY}" no_proxy="${NO_PROXY}" \
     && for attempt in 1 2 3 4 5; do \
-        if apk add --no-cache --timeout 300 bash ca-certificates curl=8.22.0-r0 gcompat git libstdc++ openssl=3.5.8-r0 py3-pip 'py3-setuptools=80.9.0-r2' python3; then break; fi; \
+        if apk add --no-cache --timeout 300 bash busybox=1.37.0-r31 busybox-binsh=1.37.0-r31 ca-certificates curl=8.23.0-r0 gcompat git libstdc++ musl=1.2.5-r24 musl-utils=1.2.5-r24 openssl=3.5.10-r0 py3-pip 'py3-setuptools=80.9.0-r2' python3 ssl_client=1.37.0-r31 zlib=1.4-r0; then break; fi; \
         if [ "$attempt" -eq 5 ]; then echo "apk package installation failed after 5 attempts" >&2; exit 1; fi; \
         sleep 3; \
     done \
@@ -31,9 +31,9 @@ RUN export http_proxy="${HTTP_PROXY}" https_proxy="${HTTPS_PROXY}" no_proxy="${N
         "pip==25.3" \
         "setuptools==80.0.0" \
         "wheel==0.46.2" \
-        "msgpack==1.2.1" \
+        "msgpack==1.2.4" \
         "slither-analyzer==0.11.3" \
-        "aiohttp==3.14.3" \
+        "aiohttp==3.14.5" \
     && /opt/slither/bin/pip uninstall --yes setuptools wheel \
     && rm -rf /opt/slither/lib/python3.12/site-packages/pip /opt/slither/lib/python3.12/site-packages/pip-*.dist-info \
     && apk del py3-pip py3-setuptools \

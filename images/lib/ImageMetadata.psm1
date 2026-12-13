@@ -121,12 +121,81 @@ function Read-ChaimirImageSupplyChain {
     if (-not $deployable -and [string]::IsNullOrWhiteSpace($blockReason)) {
         throw "${ManifestPath}: supply_chain.deployable=false requires block_reason"
     }
+    $preloadInventory = ''
+    if ($fields.ContainsKey('preload_inventory')) {
+        $preloadInventory = [string]$fields['preload_inventory']
+        if ($preloadInventory -cnotmatch '\A(?:/[A-Za-z0-9._+-]+)+\z' -or $preloadInventory -match '/\.\.?(?:/|$)') {
+            throw "${ManifestPath}: preload_inventory requires a literal absolute file path"
+        }
+    }
     return [pscustomobject]@{
         Deployable     = $deployable
         BlockReason    = $blockReason
         PullByDigest   = ([string]$fields['pull_by_digest']).Trim('"').Trim("'") -eq 'true'
         TrivySkipFiles = $files.ToArray()
+        PreloadInventory = $preloadInventory
     }
+}
+
+function Export-ChaimirImagePreloads {
+    param(
+        [Parameter(Mandatory = $true)][string]$Image,
+        [Parameter(Mandatory = $true)][string]$Inventory,
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [hashtable]$Environment = @{}
+    )
+    if ($Inventory -cnotmatch '\A(?:/[A-Za-z0-9._+-]+)+\z' -or $Inventory -match '/\.\.?(?:/|$)') {
+        throw '预载镜像清单必须是镜内绝对路径'
+    }
+    $directoryPath = [IO.Path]::GetFullPath($Directory)
+    if (Test-Path -LiteralPath $directoryPath) { throw "预载导出目录必须是新路径: $directoryPath" }
+    [void][IO.Directory]::CreateDirectory($directoryPath)
+    $name = 'chaimir-image-preloads-' + [guid]::NewGuid().ToString('N')
+    $exportFailure = $null
+    try {
+        $result = Invoke-ChaimirDocker -Arguments @(
+            'run', '--name', $name, '--label', 'chaimir.io/purpose=image-preload-export',
+            '--network', 'none', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges=true',
+            '--entrypoint', '/bin/sh', $Image, '-ec',
+            'mkdir /output && exec /kind/bin/export-preloads "$1" /output', 'export-preloads', $Inventory
+        ) -TimeoutSeconds 600 -Environment $Environment
+        if ($result.Code -ne 0) { throw "预载镜像导出失败: $($result.Text)" }
+        $copy = Invoke-ChaimirDocker -Arguments @('cp', ($name + ':/output/.'), $directoryPath) -TimeoutSeconds 600 -Environment $Environment
+        if ($copy.Code -ne 0) { throw "预载镜像取回失败: $($copy.Text)" }
+    } catch {
+        $exportFailure = $_.Exception
+    } finally {
+        $cleanup = Invoke-ChaimirDocker -Arguments @('rm', '--force', '--volumes', $name) -TimeoutSeconds 60 -Environment $Environment
+        if ($cleanup.Code -ne 0 -and $cleanup.Text -notmatch 'No such container') {
+            if ($exportFailure) { throw "$($exportFailure.Message); 预载导出容器清理失败: $($cleanup.Text)" }
+            throw "预载导出容器清理失败: $($cleanup.Text)"
+        }
+    }
+    if ($exportFailure) { throw $exportFailure }
+    $inventoryPath = Join-Path $directoryPath 'preload-images.lock'
+    $inventoryFile = [IO.FileInfo]::new($inventoryPath)
+    if (-not $inventoryFile.Exists -or $inventoryFile.Length -eq 0 -or ($inventoryFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw '预载导出缺少本次非空镜像清单'
+    }
+    $seen = @{}
+    $index = 0
+    $archives = @(foreach ($line in [IO.File]::ReadAllLines($inventoryPath)) {
+        if ($line -cnotmatch '\A([a-z0-9][a-z0-9./:_-]+) (sha256:[0-9a-f]{64})\z' -or $seen.ContainsKey($Matches[1])) {
+            throw "无效或重复的预载镜像: $line"
+        }
+        $reference, $digest = $Matches[1], $Matches[2]
+        $seen[$reference] = $true
+        $index++
+        $archive = [IO.FileInfo]::new((Join-Path $directoryPath "$index.tar"))
+        if (-not $archive.Exists -or $archive.Length -eq 0 -or ($archive.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "预载镜像缺少本次非空 OCI: $reference"
+        }
+        [pscustomobject]@{ Reference = $reference; Digest = $digest; Archive = $archive.FullName }
+    })
+    if (-not $archives.Count -or @(Get-ChildItem -LiteralPath $directoryPath).Count -ne ($archives.Count + 1)) {
+        throw '预载镜像导出闭包为空或包含未登记文件'
+    }
+    return $archives
 }
 
 function Read-ChaimirPinnedUpstream {
@@ -200,6 +269,7 @@ function Get-ChaimirImageCatalog {
             BlockReason    = $supplyChain.BlockReason
             PullByDigest   = $supplyChain.PullByDigest
             TrivySkipFiles = $supplyChain.TrivySkipFiles
+            PreloadInventory = $supplyChain.PreloadInventory
             Upstream       = $upstream
         }
     }
@@ -385,6 +455,45 @@ function Read-ChaimirEnvFile {
     return $values
 }
 
+function Assert-ChaimirTrivySbom {
+    param([string]$Path, [string]$ConfigDigest)
+    $bom = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
+    $ids = @($bom.metadata.component.properties | Where-Object { $_.name -ceq 'aquasecurity:trivy:ImageID' })
+    if ($bom.bomFormat -cne 'CycloneDX' -or $bom.components -isnot [array] -or $bom.components.Count -eq 0 -or
+        $ids.Count -ne 1 -or $ids[0].value -cne $ConfigDigest) {
+        throw "Invalid CycloneDX SBOM or mismatched image config: $Path"
+    }
+}
+
+function Get-ChaimirTrivyPolicyFailure {
+    param([string]$Path, [string]$Image, [string]$ConfigDigest)
+    $report = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
+    if ($ConfigDigest -cnotmatch '\Asha256:[0-9a-f]{64}\z' -or $report.Metadata.ImageID -cne $ConfigDigest) {
+        throw "Trivy image config mismatch for ${Image}: $Path"
+    }
+    if ($report.Results -isnot [array] -or $report.Results.Count -eq 0) {
+        throw "Invalid Trivy report for ${Image}: $Path"
+    }
+    $high = $critical = $secrets = 0
+    foreach ($result in $report.Results) {
+        if ($null -eq $result -or [string]::IsNullOrWhiteSpace($result.Target)) {
+            throw "Invalid Trivy result for ${Image}: $Path"
+        }
+        if ($result.PSObject.Properties['Vulnerabilities']) {
+            foreach ($finding in $result.Vulnerabilities) {
+                if ($finding.Severity -eq 'HIGH') { $high++ }
+                if ($finding.Severity -eq 'CRITICAL') { $critical++ }
+            }
+        }
+        if ($result.PSObject.Properties['Secrets']) {
+            foreach ($finding in $result.Secrets) { if ($null -ne $finding) { $secrets++ } }
+        }
+    }
+    if ($high -or $critical -or $secrets) {
+        return "Trivy rejected image=$Image HIGH=$high CRITICAL=$critical SECRETS=$secrets report=$Path"
+    }
+}
+
 function Read-ChaimirTrivyLock {
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
 
@@ -397,7 +506,7 @@ function Read-ChaimirDeploymentToolLock {
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
 
     return Read-ChaimirToolImageLock -Path (Join-Path $RepoRoot 'deploy/config/supply-chain-tools.env') -Keys @(
-        'SUPPLY_CHAIN_COSIGN_IMAGE', 'SUPPLY_CHAIN_HELM_IMAGE'
+        'SUPPLY_CHAIN_COSIGN_IMAGE', 'SUPPLY_CHAIN_HELM_IMAGE', 'SUPPLY_CHAIN_SKOPEO_IMAGE'
     )
 }
 
@@ -866,5 +975,6 @@ function Write-ChaimirDigestLock {
     [System.IO.File]::WriteAllText($Path, $contents, [System.Text.ASCIIEncoding]::new())
 }
 
-Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Invoke-ChaimirImageMetadataWrite, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Read-ChaimirTrivyLock, Read-ChaimirDeploymentToolLock, Read-ChaimirComposeToolLocks, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirCIPublishTarget, Resolve-ChaimirImageBuildArguments, Get-ChaimirCandidateBuildGraph, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Resolve-ChaimirLockedImageReference, Write-ChaimirDigestLock
+Export-ModuleMember -Function Get-ChaimirYamlValue, Get-ChaimirTopLevelYamlValue, Get-ChaimirYamlBlock, Get-ChaimirImageSourceType, Get-ChaimirImageCatalog, Read-ChaimirImageSupplyChain, Invoke-ChaimirImageMetadataWrite, Read-ChaimirProjectionDocument, Write-ChaimirProjectionDocument, Read-ChaimirAttestationEnv, Write-ChaimirAttestationProjection, Read-ChaimirPlatformAttestations, Read-ChaimirEnvFile, Assert-ChaimirTrivySbom, Get-ChaimirTrivyPolicyFailure, Read-ChaimirTrivyLock, Read-ChaimirDeploymentToolLock, Read-ChaimirComposeToolLocks, Get-ChaimirCanonicalRegistry, Invoke-ChaimirProcess, Invoke-ChaimirDocker, Get-ChaimirImageBuildSources, Resolve-ChaimirCIPublishTarget, Resolve-ChaimirImageBuildArguments, Get-ChaimirCandidateBuildGraph, Get-ChaimirImageBuildWaves, Resolve-ChaimirImageBuildPaths, Assert-ChaimirImageSelection, Read-ChaimirDigestFragments, Write-ChaimirDigestFragment, Read-ChaimirDigestLock, Resolve-ChaimirLockedImageReference, Write-ChaimirDigestLock
 Export-ModuleMember -Function Get-ChaimirImageInputChanges, Get-ChaimirImagePromotionPaths
+Export-ModuleMember -Function Export-ChaimirImagePreloads

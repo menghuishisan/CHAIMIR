@@ -46,11 +46,15 @@ env_keys:
 data_driven: true
 capabilities:
   provides:
-    - chain-explorer
-    - fabric-browser
+    - name: chain-explorer
+      version: "1"
+    - name: fabric-browser
+      version: "1"
   requires:
-    - fabric-peer-orderer
-    - fabric-crypto-identity
+    - name: fabric-peer-orderer
+      version: "1"
+    - name: fabric-crypto-identity
+      version: "1"
   conflicts: []
   cardinality: one
   placement: sandbox
@@ -64,14 +68,14 @@ tool:
   runtime_config_required: true
   bindings:
     - name: peer
-      capability: fabric-peer-orderer
+      capability: {name: fabric-peer-orderer, version: "1"}
       source_component: web
       endpoint: peer
       protocol: GRPC
       required_at_start: true
       config_binding: env:CORE_PEER_ADDRESS
     - name: orderer
-      capability: fabric-peer-orderer
+      capability: {name: fabric-peer-orderer, version: "1"}
       source_component: web
       endpoint: orderer
       protocol: GRPC

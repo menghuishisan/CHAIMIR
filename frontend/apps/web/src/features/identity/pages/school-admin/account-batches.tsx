@@ -1,9 +1,9 @@
 // 导入记录(账号批量导入抽屉内,设计 §7.5)。
-// 展示服务端持久化的导入批次:每次导入的文件、对象、时间、成功与失败数、状态;按时间从新到旧。
+// 展示服务端持久化的导入批次:每次导入的文件、对象、时间、成功与失败数;按时间从新到旧。
 // 导入是账号管理的一部分,记录跟着导入抽屉走,不单独占页面。
 
-import { ImportBatchStatus, ImportTarget } from '@chaimir/api-client'
-import { Skeleton, StatusIndicator, type StatusTone } from '@chaimir/ui'
+import { ImportTarget } from '@chaimir/api-client'
+import { Skeleton } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceError } from '../../../../components/ResourceState'
 import { useAsyncResource } from '../../../../hooks'
@@ -14,18 +14,6 @@ const TARGET_LABELS: Record<ImportTarget, string> = {
   [ImportTarget.TEACHER]: '教师账号',
   [ImportTarget.STUDENT]: '学生账号',
   [ImportTarget.ORG]: '组织架构',
-}
-
-const BATCH_STATUS_LABELS: Record<ImportBatchStatus, string> = {
-  [ImportBatchStatus.PROCESSING]: '处理中',
-  [ImportBatchStatus.COMPLETED]: '已完成',
-  [ImportBatchStatus.FAILED]: '处理失败',
-}
-
-const BATCH_STATUS_TONES: Record<ImportBatchStatus, StatusTone> = {
-  [ImportBatchStatus.PROCESSING]: 'info',
-  [ImportBatchStatus.COMPLETED]: 'success',
-  [ImportBatchStatus.FAILED]: 'danger',
 }
 
 /**
@@ -57,11 +45,6 @@ export function AccountImportBatches() {
                   {batch.success} 行{batch.failed > 0 ? `,失败 ${batch.failed} 行` : ''}
                 </span>
               </span>
-              <StatusIndicator
-                tone={BATCH_STATUS_TONES[batch.status]}
-                label={BATCH_STATUS_LABELS[batch.status]}
-                loading={batch.status === ImportBatchStatus.PROCESSING}
-              />
             </li>
           ))}
         </ul>

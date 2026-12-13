@@ -40,10 +40,14 @@ build:
 data_driven: true
 capabilities:
   provides:
-    - chain-runtime
-    - evm-json-rpc
-    - evm-engine-api
-    - op-geth-execution
+    - name: chain-runtime
+      version: "1"
+    - name: evm-json-rpc
+      version: "1"
+    - name: evm-engine-api
+      version: "1"
+    - name: op-geth-execution
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

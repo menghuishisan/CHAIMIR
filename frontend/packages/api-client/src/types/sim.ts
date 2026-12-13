@@ -101,8 +101,8 @@ export interface SimPackageReview {
   reviewer_id?: SnowflakeID
   result: SimReviewResult
   comment?: string
-  created_at: string
-  updated_at?: string
+  submitted_at: string
+  reviewed_at?: string
   package?: {
     code: string
     version: string
@@ -118,7 +118,6 @@ export interface SimActionLog {
   at_tick: number
   event_type: string
   payload: Record<string, unknown>
-  created_at?: string
 }
 
 export interface SimReplay {
@@ -137,5 +136,4 @@ export interface SimShareCreate {
 export interface SimShareResult {
   code: string
   expire_at: string
-  status: 'active'
 }

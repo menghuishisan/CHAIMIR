@@ -242,7 +242,7 @@ func (s *Service) AddProblem(ctx context.Context, contestID int64, req ProblemRe
 			return ProblemDTO{}, apperr.ErrContestProblemInvalid.WithCause(fmt.Errorf("校验赛题判题模式失败 tenant_id=%d contest_id=%d: %w", id.TenantID, contestID, err))
 		}
 	}
-	item := ContestProblem{ID: s.ids.Generate(), TenantID: id.TenantID, ContestID: contestID, ItemCode: req.ItemCode, ItemVersion: req.ItemVersion, Score: req.Score, DynamicScore: req.DynamicScore, BattleRule: req.BattleRule, Seq: req.Seq, CompositionSnapshot: compositionSnapshot}
+	item := ContestProblem{TenantID: id.TenantID, ContestID: contestID, ItemCode: req.ItemCode, ItemVersion: req.ItemVersion, Score: req.Score, DynamicScore: req.DynamicScore, BattleRule: req.BattleRule, Seq: req.Seq, CompositionSnapshot: compositionSnapshot}
 	if compositionSnapshot != nil {
 		item.CompositionDigest = compositionSnapshot.Digest
 	}
@@ -259,7 +259,7 @@ func (s *Service) AddProblem(ctx context.Context, contestID int64, req ProblemRe
 		if err != nil {
 			return err
 		}
-		return s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "contest.problem.upsert", auditTargetContest, contestID, map[string]any{"problem_id": item.ID})
+		return s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "contest.problem.upsert", auditTargetContest, contestID, map[string]any{"problem_seq": item.Seq})
 	}); err != nil {
 		return ProblemDTO{}, err
 	}
@@ -305,7 +305,7 @@ func (s *Service) ListProblems(ctx context.Context, contestID int64) ([]ProblemD
 
 // GetProblemForStudent 读取已报名队伍成员可见的完整安全题面。
 // 题目列表只返回摘要;完整题面必须经过队伍成员校验,并再次剥离执行期字段。
-func (s *Service) GetProblemForStudent(ctx context.Context, contestID, problemID int64) (ProblemDTO, error) {
+func (s *Service) GetProblemForStudent(ctx context.Context, contestID int64, problemSeq int32) (ProblemDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ProblemDTO{}, err
@@ -323,7 +323,7 @@ func (s *Service) GetProblemForStudent(ctx context.Context, contestID, problemID
 			return err
 		}
 		var err error
-		item, err = tx.GetContestProblem(ctx, organizerTenantID, problemID)
+		item, err = tx.GetContestProblem(ctx, organizerTenantID, contestID, problemSeq)
 		if err != nil {
 			return err
 		}
@@ -564,7 +564,7 @@ func (s *Service) advanceTenantContestStatuses(ctx context.Context, tenantID int
 			if _, err := tx.SetContestStatus(ctx, tenantID, contest.ID, ContestStatusFrozen); err != nil {
 				return err
 			}
-			if err := s.writeAudit(ctx, tenantID, 0, audit.ActorRoleSystem, "contest.lifecycle", auditTargetContest, contest.ID, map[string]any{"status": ContestStatusFrozen, "snapshot_id": snapshot.ID}); err != nil {
+			if err := s.writeAudit(ctx, tenantID, 0, audit.ActorRoleSystem, "contest.lifecycle", auditTargetContest, contest.ID, map[string]any{"status": ContestStatusFrozen, "snapshot_generated_at": snapshot.GeneratedAt}); err != nil {
 				return err
 			}
 		}
@@ -642,7 +642,7 @@ func (s *Service) archiveContest(ctx context.Context, item ContestArchiveClaim, 
 		if actorID > 0 {
 			actorRole, action = contracts.RoleNumTeacher, "contest.archive"
 		}
-		return s.writeAudit(ctx, item.TenantID, actorID, actorRole, action, auditTargetContest, item.ID, map[string]any{"snapshot_id": snapshot.ID})
+		return s.writeAudit(ctx, item.TenantID, actorID, actorRole, action, auditTargetContest, item.ID, map[string]any{"snapshot_generated_at": snapshot.GeneratedAt})
 	}); err != nil {
 		return LadderSnapshot{}, err
 	}
@@ -740,6 +740,7 @@ func (s *Service) transitionContest(ctx context.Context, contestID int64, next i
 	var item Contest
 	var problems []ContestProblem
 	var revokedGrants []ContestAccessGrant
+	var digests []string
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := s.loadContestForManage(ctx, tx, id.TenantID, id.AccountID, contestID)
 		if err != nil {
@@ -775,7 +776,7 @@ func (s *Service) transitionContest(ctx context.Context, contestID int64, next i
 		return ContestDTO{}, err
 	}
 	if requireProblems {
-		digests := make([]string, 0, len(problems))
+		digests = make([]string, 0, len(problems))
 		for _, problem := range problems {
 			face, err := s.content.GetContentFace(ctx, id.TenantID, contracts.ContentItemRef{ItemCode: problem.ItemCode, ItemVersion: problem.ItemVersion})
 			if err != nil {
@@ -813,6 +814,11 @@ func (s *Service) transitionContest(ctx context.Context, contestID int64, next i
 			// 事务外准备过的题目必须仍是当前集合，才可登记引用并发布。
 			if current.Mode != item.Mode || !reflect.DeepEqual(problems, latestProblems) {
 				return apperr.ErrContestStateInvalid
+			}
+			if len(digests) > 0 {
+				if err := s.sandbox.ValidateCompositionPublication(ctx, id.TenantID, digests); err != nil {
+					return apperr.ErrContestSandboxUnavailable.WithCause(err)
+				}
 			}
 			if err := s.refreshProblemUsageRefs(ctx, current, latestProblems); err != nil {
 				return err
@@ -862,9 +868,9 @@ func (s *Service) saveLadderSnapshot(ctx context.Context, tx TxStore, tenantID, 
 	}
 	ranking := make([]LadderSnapshotEntry, 0, len(ranks))
 	for _, rank := range ranks {
-		ranking = append(ranking, LadderSnapshotEntry{TeamID: rank.TeamID, Score: rank.Score, SolvedCount: rank.SolvedCount, LastSolveAt: optionalTime(rank.LastSolveAt), Rank: rank.Rank, UpdatedAt: rank.UpdatedAt})
+		ranking = append(ranking, LadderSnapshotEntry{TeamID: rank.TeamID, Score: rank.Score, SolvedCount: rank.SolvedCount, LastSolveAt: optionalTime(rank.LastSolveAt), Rank: rank.Rank})
 	}
-	return tx.UpsertLadderSnapshot(ctx, LadderSnapshot{ID: s.ids.Generate(), TenantID: tenantID, ContestID: contestID, SnapshotStatus: snapshotStatus, Ranking: ranking})
+	return tx.UpsertLadderSnapshot(ctx, LadderSnapshot{TenantID: tenantID, ContestID: contestID, SnapshotStatus: snapshotStatus, Ranking: ranking})
 }
 
 // refreshProblemUsageRefs 在发布时登记 M5 内容引用,用于删除保护和复用统计。

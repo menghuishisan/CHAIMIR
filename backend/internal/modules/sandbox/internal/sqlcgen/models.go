@@ -8,139 +8,81 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-type Runtime struct {
-	ID             int64              `json:"id"`
-	Code           string             `json:"code"`
-	Name           string             `json:"name"`
-	Eco            string             `json:"eco"`
-	AdapterLevel   int16              `json:"adapter_level"`
-	AdapterSpec    []byte             `json:"adapter_spec"`
-	CapabilityImpl pgtype.Text        `json:"capability_impl"`
-	PluginRef      pgtype.Text        `json:"plugin_ref"`
-	SelftestStatus int16              `json:"selftest_status"`
-	SelftestDetail []byte             `json:"selftest_detail"`
-	Status         int16              `json:"status"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+type RuntimeImageReadiness struct {
+	ID              int64  `json:"id"`
+	RuntimeID       int64  `json:"runtime_id"`
+	ImageUrl        string `json:"image_url"`
+	Version         string `json:"version"`
+	Status          int16  `json:"status"`
+	ExecutionDigest string `json:"execution_digest"`
+	SelftestStatus  int16  `json:"selftest_status"`
 }
 
-type RuntimeImage struct {
-	ID           int64              `json:"id"`
-	RuntimeID    int64              `json:"runtime_id"`
-	ImageUrl     string             `json:"image_url"`
-	Version      string             `json:"version"`
-	Status       int16              `json:"status"`
-	GenesisBaked bool               `json:"genesis_baked"`
-	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+type RuntimeReadiness struct {
+	ID              int64       `json:"id"`
+	Code            string      `json:"code"`
+	Name            string      `json:"name"`
+	Eco             string      `json:"eco"`
+	AdapterLevel    int16       `json:"adapter_level"`
+	AdapterSpec     []byte      `json:"adapter_spec"`
+	CapabilityImpl  pgtype.Text `json:"capability_impl"`
+	PluginRef       pgtype.Text `json:"plugin_ref"`
+	ExecutionDigest string      `json:"execution_digest"`
+	SelftestStatus  int16       `json:"selftest_status"`
+	Status          int16       `json:"status"`
 }
 
 type Sandbox struct {
-	ID                  int64              `json:"id"`
-	TenantID            int64              `json:"tenant_id"`
-	Namespace           string             `json:"namespace"`
-	SourceRef           string             `json:"source_ref"`
-	ScopeRef            string             `json:"scope_ref"`
-	CompositionDigest   string             `json:"composition_digest"`
-	CompositionSnapshot []byte             `json:"composition_snapshot"`
-	AccessProfile       string             `json:"access_profile"`
-	OwnerAccountID      int64              `json:"owner_account_id"`
-	SharedAccountIds    []int64            `json:"shared_account_ids"`
-	Phase               int16              `json:"phase"`
-	Status              int16              `json:"status"`
-	KeepAlive           bool               `json:"keep_alive"`
-	SnapshotEnabled     bool               `json:"snapshot_enabled"`
-	CodeStorageKey      string             `json:"code_storage_key"`
-	CodeHash            pgtype.Text        `json:"code_hash"`
-	RecycleSaved        bool               `json:"recycle_saved"`
-	WorkspaceRevision   int64              `json:"workspace_revision"`
-	InitCodeRef         pgtype.Text        `json:"init_code_ref"`
-	InitScriptRef       pgtype.Text        `json:"init_script_ref"`
-	SnapshotRef         pgtype.Text        `json:"snapshot_ref"`
-	SnapshotDomains     []byte             `json:"snapshot_domains"`
-	SnapshotCreatedAt   pgtype.Timestamptz `json:"snapshot_created_at"`
-	SnapshotExpireAt    pgtype.Timestamptz `json:"snapshot_expire_at"`
-	KeepAliveUntil      pgtype.Timestamptz `json:"keep_alive_until"`
-	LastActiveAt        pgtype.Timestamptz `json:"last_active_at"`
-	ExpireAt            pgtype.Timestamptz `json:"expire_at"`
-	ResourceLeaseToken  string             `json:"resource_lease_token"`
-	ResourceLeaseUntil  pgtype.Timestamptz `json:"resource_lease_until"`
-	CreatedAt           pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+	ID                    int64              `json:"id"`
+	TenantID              int64              `json:"tenant_id"`
+	SourceRef             string             `json:"source_ref"`
+	ScopeRef              string             `json:"scope_ref"`
+	CompositionDigest     string             `json:"composition_digest"`
+	AccessProfile         int16              `json:"access_profile"`
+	OwnerAccountID        int64              `json:"owner_account_id"`
+	Phase                 int16              `json:"phase"`
+	Status                int16              `json:"status"`
+	PreparationOutcome    pgtype.Int2        `json:"preparation_outcome"`
+	PreparationFinishedAt pgtype.Timestamptz `json:"preparation_finished_at"`
+	SnapshotEnabled       bool               `json:"snapshot_enabled"`
+	CodeStorageKey        string             `json:"code_storage_key"`
+	CodeHash              []byte             `json:"code_hash"`
+	RecycleSaved          bool               `json:"recycle_saved"`
+	ImageSecurityRevoked  bool               `json:"image_security_revoked"`
+	WorkspaceRevision     int64              `json:"workspace_revision"`
+	InitCodeRef           pgtype.Text        `json:"init_code_ref"`
+	InitScriptRef         pgtype.Text        `json:"init_script_ref"`
+	SnapshotRef           pgtype.Text        `json:"snapshot_ref"`
+	SnapshotDomains       []byte             `json:"snapshot_domains"`
+	SnapshotCreatedAt     pgtype.Timestamptz `json:"snapshot_created_at"`
+	SnapshotExpireAt      pgtype.Timestamptz `json:"snapshot_expire_at"`
+	KeepAliveUntil        pgtype.Timestamptz `json:"keep_alive_until"`
+	LastActiveAt          pgtype.Timestamptz `json:"last_active_at"`
+	ExpireAt              pgtype.Timestamptz `json:"expire_at"`
+	ResourceLeaseToken    string             `json:"resource_lease_token"`
+	ResourceLeaseUntil    pgtype.Timestamptz `json:"resource_lease_until"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
+}
+
+type SandboxAccessGrant struct {
+	TenantID  int64 `json:"tenant_id"`
+	SandboxID int64 `json:"sandbox_id"`
+	AccountID int64 `json:"account_id"`
 }
 
 type SandboxComposition struct {
-	CompositionDigest string             `json:"composition_digest"`
-	Snapshot          []byte             `json:"snapshot"`
-	Status            int16              `json:"status"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
-}
-
-type SandboxCompositionPrepull struct {
-	ID                int64              `json:"id"`
-	TargetKey         string             `json:"target_key"`
-	CompositionDigest string             `json:"composition_digest"`
-	Status            int16              `json:"status"`
-	AttemptID         string             `json:"attempt_id"`
-	DaemonsetName     string             `json:"daemonset_name"`
-	ImageClosure      []byte             `json:"image_closure"`
-	DesiredNodes      int32              `json:"desired_nodes"`
-	ReadyNodes        int32              `json:"ready_nodes"`
-	Detail            []byte             `json:"detail"`
-	StartedAt         pgtype.Timestamptz `json:"started_at"`
-	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
-}
-
-type SandboxEvent struct {
-	ID        int64              `json:"id"`
-	TenantID  int64              `json:"tenant_id"`
-	SandboxID int64              `json:"sandbox_id"`
-	EventType string             `json:"event_type"`
-	Detail    []byte             `json:"detail"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
-}
-
-type SandboxRecycleOutbox struct {
-	ID         int64              `json:"id"`
-	TenantID   int64              `json:"tenant_id"`
-	SandboxID  int64              `json:"sandbox_id"`
-	SourceRef  string             `json:"source_ref"`
-	ScopeRef   string             `json:"scope_ref"`
-	Reason     string             `json:"reason"`
-	TraceID    string             `json:"trace_id"`
-	RecycledAt pgtype.Timestamptz `json:"recycled_at"`
-	Status     int16              `json:"status"`
-	RetryCount int32              `json:"retry_count"`
-	LastError  pgtype.Text        `json:"last_error"`
-	CreatedAt  pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
-	LeaseToken string             `json:"lease_token"`
-	LeaseUntil pgtype.Timestamptz `json:"lease_until"`
+	CompositionDigest string `json:"composition_digest"`
+	Snapshot          []byte `json:"snapshot"`
 }
 
 type TenantQuotum struct {
-	TenantID                int64              `json:"tenant_id"`
-	MaxConcurrentSandbox    int32              `json:"max_concurrent_sandbox"`
-	MaxCpu                  int32              `json:"max_cpu"`
-	MaxMemoryMb             int32              `json:"max_memory_mb"`
-	IdleTimeoutMin          int32              `json:"idle_timeout_min"`
-	MaxLifetimeMin          int32              `json:"max_lifetime_min"`
-	MaxKeepaliveMin         int32              `json:"max_keepalive_min"`
-	MaxSnapshotRetentionMin int32              `json:"max_snapshot_retention_min"`
-	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
-}
-
-type Tool struct {
-	ID           int64              `json:"id"`
-	Code         string             `json:"code"`
-	Name         string             `json:"name"`
-	Category     string             `json:"category"`
-	Kind         int16              `json:"kind"`
-	EcoTags      string             `json:"eco_tags"`
-	ResourceSpec []byte             `json:"resource_spec"`
-	Status       int16              `json:"status"`
-	CreatedAt    pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+	TenantID                int64 `json:"tenant_id"`
+	MaxConcurrentSandbox    int32 `json:"max_concurrent_sandbox"`
+	MaxCpu                  int32 `json:"max_cpu"`
+	MaxMemoryMb             int32 `json:"max_memory_mb"`
+	IdleTimeoutMin          int32 `json:"idle_timeout_min"`
+	MaxLifetimeMin          int32 `json:"max_lifetime_min"`
+	MaxKeepaliveMin         int32 `json:"max_keepalive_min"`
+	MaxSnapshotRetentionMin int32 `json:"max_snapshot_retention_min"`
 }

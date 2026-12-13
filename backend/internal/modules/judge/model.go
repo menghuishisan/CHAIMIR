@@ -7,23 +7,20 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/workload"
 )
 
 // Judger 是平台级判题器定义。
 type Judger struct {
-	ID                int64
-	Code              string
-	Name              string
-	Type              int16
-	ExecutorRef       string
-	RuntimeRequired   bool
-	DefaultTimeoutSec int32
-	ResourceSpec      JudgerResourceSpec
-	SelftestStatus    int16
-	Status            int16
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	ID              int64
+	Code            string
+	Name            string
+	Type            int16
+	RuntimeRequired bool
+	TimeoutSec      int32
+	ResourceSpec    JudgerResourceSpec
+	SelftestStatus  int16
+	Status          int16
+	UpdatedAt       time.Time
 }
 
 // JudgeTask 是一次提交的判题任务快照。
@@ -40,6 +37,7 @@ type JudgeTask struct {
 	ProblemRef        string
 	CodeStorageKey    string
 	CodeHash          string
+	codeFeatures      map[string]float64
 	InputSnapshot     JudgeInputSnapshot
 	SandboxMode       int16
 	TargetSandboxRef  string
@@ -71,7 +69,6 @@ type JudgeResultDetail struct {
 
 // JudgeResult 是一次任务判题结果的版本化记录。
 type JudgeResult struct {
-	ID              int64
 	TaskID          int64
 	TenantID        int64
 	Version         int32
@@ -99,19 +96,16 @@ type JudgeInputSnapshot struct {
 	TraceID                  string                               `json:"trace_id"`
 	JudgerCode               string                               `json:"judger_code"`
 	JudgerType               int16                                `json:"judger_type"`
-	JudgerVersion            string                               `json:"judger_version"`
 	SuiteRef                 string                               `json:"suite_ref,omitempty"`
 	SuiteArchiveName         string                               `json:"suite_archive_name,omitempty"`
 	VersionHash              string                               `json:"version_hash"`
-	CodeHash                 string                               `json:"code_hash,omitempty"`
-	CompositionSnapshot      contracts.SandboxCompositionSnapshot `json:"composition_snapshot"`
+	CompositionSnapshot      contracts.SandboxCompositionSnapshot `json:"-"`
 	SandboxSourceRef         string                               `json:"sandbox_source_ref,omitempty"`
 	SandboxCompositionDigest string                               `json:"sandbox_composition_digest,omitempty"`
 	GenesisRef               string                               `json:"genesis_ref,omitempty"`
 	InitScriptRef            string                               `json:"init_script_ref,omitempty"`
 	Command                  []string                             `json:"command,omitempty"`
 	ExecTarget               string                               `json:"exec_target,omitempty"`
-	ExecutionSidecars        []workload.ComponentSpec             `json:"execution_sidecars,omitempty"`
 	TimeoutSec               int32                                `json:"timeout_sec"`
 	MaxScore                 int32                                `json:"max_score"`
 	Expectation              map[string]any                       `json:"expectation,omitempty"`
@@ -145,8 +139,6 @@ type JudgeEventOutbox struct {
 	RetryCount    int32
 	NextAttemptAt time.Time
 	LastError     string
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
 	LeaseToken    string
 	LeaseUntil    time.Time
 }

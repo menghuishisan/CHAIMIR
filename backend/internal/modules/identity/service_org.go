@@ -16,10 +16,10 @@ import (
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
 )
 
@@ -443,7 +443,7 @@ func (s *Service) CommitOrgImportByAdmin(ctx context.Context, req ImportCommitRe
 			return apperr.ErrIdentityImportPreviewExpired
 		}
 		var rows []orgImportRow
-		if err := jsonx.DecodeStrictKnownFields(preview.Rows, &rows); err != nil {
+		if err := jsonvalue.DecodeKnownFields(preview.Rows, &rows); err != nil {
 			return fmt.Errorf("解析组织导入预览失败: %w", err)
 		}
 		success, failed := int32(0), int32(0)
@@ -469,30 +469,15 @@ func (s *Service) CommitOrgImportByAdmin(ctx context.Context, req ImportCommitRe
 			}
 			success++
 		}
-		// 提交状态和批次记录在同一事务内完成,保证导入中心历史与预览消费状态一致。
-		if err := tx.MarkImportPreviewSubmitted(ctx, id.TenantID, id.AccountID, req.PreviewID.Int64()); err != nil {
-			return err
+		results := make([]ImportRowResult, len(rows))
+		for i, row := range rows {
+			results[i] = ImportRowResult{Line: row.Line, Error: row.Error}
 		}
-		errorDetail, err := jsonx.AnyBytes(rows, apperr.ErrInternal)
+		errorDetail, err := jsonx.AnyBytes(results, apperr.ErrInternal)
 		if err != nil {
 			return err
 		}
-		total, totalOK := intx.Int32(len(rows))
-		if !totalOK {
-			return apperr.ErrIdentityImportContentInvalid
-		}
-		created, err := tx.CreateImportBatch(ctx, CreateImportBatchInput{
-			ID:          s.ids.Generate(),
-			TenantID:    id.TenantID,
-			OperatorID:  id.AccountID,
-			TargetType:  ImportTargetOrg,
-			FileName:    preview.FileName,
-			Total:       total,
-			Success:     success,
-			Failed:      failed,
-			ErrorDetail: errorDetail,
-			Status:      ImportBatchCompleted,
-		})
+		created, err := tx.CompleteImportBatch(ctx, CompleteImportBatchInput{ID: preview.ID, TenantID: id.TenantID, OperatorID: id.AccountID, Result: errorDetail})
 		if err != nil {
 			return err
 		}
@@ -666,9 +651,7 @@ func (s *Service) PromoteClassesByAdmin(ctx context.Context, req PromoteClassesR
 		if affected != int64(len(classIDs)) {
 			return apperr.ErrIdentityOrgInvalidInput
 		}
-		if err := tx.PromoteClassStudentProfiles(ctx, id.TenantID, classIDs, req.TargetYear); err != nil {
-			return err
-		}
+		// 学生年份从班级投影,升届只更新班级这一条权威事实。
 		// 班级升级会批量改变组织口径,必须与变更一起写审计,避免后续无法追踪批量来源。
 		return s.writeTenantAuditInTx(ctx, tx, id, "org.class.promote", "identity.class", 0, map[string]any{"class_ids": classIDs, "target_year": req.TargetYear})
 	}); err != nil {

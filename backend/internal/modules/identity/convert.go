@@ -13,7 +13,7 @@ import (
 
 // ToTenantDTO 把租户领域快照转换为 HTTP 响应 DTO,并拒绝损坏的租户配置。
 func ToTenantDTO(t Tenant) (TenantDTO, error) {
-	featureFlags, err := jsonx.ObjectMapStrict(t.FeatureFlags)
+	enabledModules, err := enabledTenantModules(t.EnabledModules)
 	if err != nil {
 		return TenantDTO{}, apperr.ErrIdentityTenantConfigInvalid.WithCause(err)
 	}
@@ -27,7 +27,7 @@ func ToTenantDTO(t Tenant) (TenantDTO, error) {
 		ExpireAt:             t.ExpireAt,
 		LogoRef:              t.LogoRef,
 		DisplayName:          t.DisplayName,
-		FeatureFlags:         featureFlags,
+		EnabledModules:       enabledModules,
 		AuthMode:             t.AuthMode,
 		EnableActivationCode: t.EnableActivationCode,
 		CreatedAt:            timex.RFC3339OrEmpty(t.CreatedAt),
@@ -85,8 +85,8 @@ func ToPlatformSessionDTO(session PlatformAuthSession, currentSessionID int64) S
 // ToTenantApplicationDTO 将入驻申请领域模型转换为对外 DTO。
 func ToTenantApplicationDTO(app TenantApplication) TenantApplicationDTO {
 	reviewedAt := ""
-	if app.Status == ApplicationStatusApproved || app.Status == ApplicationStatusRejected || app.ReviewedBy > 0 {
-		reviewedAt = timex.RFC3339OrEmpty(app.UpdatedAt)
+	if app.ReviewedAt != nil {
+		reviewedAt = timex.RFC3339OrEmpty(*app.ReviewedAt)
 	}
 	return TenantApplicationDTO{
 		ApplicationID: ids.ID(app.ID),
@@ -99,7 +99,7 @@ func ToTenantApplicationDTO(app TenantApplication) TenantApplicationDTO {
 		RejectReason:  app.RejectReason,
 		ReviewedBy:    ids.ID(app.ReviewedBy),
 		TenantID:      ids.ID(app.TenantID),
-		SubmittedAt:   timex.RFC3339OrEmpty(app.CreatedAt),
+		SubmittedAt:   timex.RFC3339OrEmpty(app.SubmittedAt),
 		ReviewedAt:    reviewedAt,
 	}
 }
@@ -138,7 +138,6 @@ func ToSSOConfigDTO(cfg SSOConfig) (SSOConfigDTO, error) {
 		return SSOConfigDTO{}, apperr.ErrIdentitySSOConfigInvalid.WithCause(err)
 	}
 	return SSOConfigDTO{
-		ID:         ids.ID(cfg.ID),
 		TenantID:   ids.ID(cfg.TenantID),
 		Type:       cfg.Type,
 		Config:     secretmap.Mask(data),
@@ -173,7 +172,6 @@ func ToImportBatchDTO(batch ImportBatch) ImportBatchDTO {
 		Total:      batch.Total,
 		Success:    batch.Success,
 		Failed:     batch.Failed,
-		Status:     batch.Status,
 		CreatedAt:  timex.RFC3339OrEmpty(batch.CreatedAt),
 	}
 }

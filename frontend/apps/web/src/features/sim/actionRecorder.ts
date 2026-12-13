@@ -1,6 +1,6 @@
 import type { SimActionLog } from '@chaimir/api-client'
 
-type NewSimAction = Omit<SimActionLog, 'seq' | 'created_at'>
+type NewSimAction = Omit<SimActionLog, 'seq'>
 type SavedSimAction = NewSimAction & Pick<SimActionLog, 'seq'>
 
 export function createSimActionRecorder(

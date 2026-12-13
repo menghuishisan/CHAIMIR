@@ -29,7 +29,7 @@ func (s *Service) createLockOutbox(ctx context.Context, tx TxStore, review Revie
 	if review.TenantID <= 0 || review.ID <= 0 || review.CourseID <= 0 || traceID == "" || strings.TrimSpace(reason) == "" {
 		return GradeLockOutbox{}, apperr.ErrGradeEventPublishFailed
 	}
-	out, err := tx.CreateGradeLockOutbox(ctx, s.ids.Generate(), review, locked, reason, traceID)
+	out, err := tx.CreateGradeLockOutbox(ctx, review, locked, reason, traceID)
 	if err != nil {
 		return GradeLockOutbox{}, apperr.ErrGradeEventPublishFailed.WithCause(err)
 	}
@@ -59,10 +59,7 @@ func (s *Service) runLockOutboxOnce(ctx context.Context) error {
 		if !ok || maxAttempts <= 0 {
 			return apperr.ErrGradeEventPublishFailed
 		}
-		replayDelay := int32(s.cfg.LockOutboxStaleMs / 1000)
-		if replayDelay < 60 {
-			replayDelay = 60
-		}
+		replayDelay := max(int32(s.cfg.LockOutboxStaleMs/1000), 60)
 		if _, err = tx.RequeueExhaustedGradeLockOutbox(ctx, replayDelay); err != nil {
 			return apperr.ErrGradeEventPublishFailed.WithCause(err)
 		}
@@ -80,7 +77,7 @@ func (s *Service) runLockOutboxOnce(ctx context.Context) error {
 			return errors.Join(failures, err)
 		}
 		if err := s.publishLockOutboxItem(ctx, item); err != nil {
-			failures = errors.Join(failures, fmt.Errorf("投递成绩锁事件失败 tenant_id=%d review_id=%d outbox_id=%d: %w", item.TenantID, item.ReviewID, item.ID, err))
+			failures = errors.Join(failures, fmt.Errorf("投递成绩锁事件失败 tenant_id=%d review_id=%d revision=%d: %w", item.TenantID, item.ReviewID, item.Revision, err))
 		}
 	}
 	return errors.Join(failures, ctx.Err())
@@ -89,7 +86,7 @@ func (s *Service) runLockOutboxOnce(ctx context.Context) error {
 // publishLockOutboxItem 发布单条锁定事件并按结果回写 outbox 状态。
 func (s *Service) publishLockOutboxItem(ctx context.Context, item GradeLockOutbox) error {
 	if item.Revision <= 0 || item.ChangedAt.IsZero() {
-		return apperr.ErrGradeEventPublishFailed.WithCause(fmt.Errorf("成绩锁事件缺少权威修订或变更时间: outbox_id=%d", item.ID))
+		return apperr.ErrGradeEventPublishFailed.WithCause(fmt.Errorf("成绩锁事件缺少权威修订或变更时间: revision=%d", item.Revision))
 	}
 	eventCtx := logging.WithTrace(ctx, item.TraceID)
 	payload := contracts.GradeReviewLockChangedEvent{TenantID: item.TenantID, TraceID: item.TraceID, ReviewID: item.ReviewID, CourseID: item.CourseID, Locked: item.Locked, Revision: item.Revision, Reason: item.Reason, ChangedAt: item.ChangedAt}
@@ -103,7 +100,7 @@ func (s *Service) publishLockOutboxItem(ctx context.Context, item GradeLockOutbo
 // markLockOutboxPublished 用特权事务标记锁定事件投递成功。
 func (s *Service) markLockOutboxPublished(ctx context.Context, item GradeLockOutbox) error {
 	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		_, err := tx.MarkGradeLockOutboxPublished(ctx, item.TenantID, item.ID, item.LeaseToken)
+		_, err := tx.MarkGradeLockOutboxPublished(ctx, item.TenantID, item.Revision, item.LeaseToken)
 		if err != nil {
 			return apperr.ErrGradeEventPublishFailed.WithCause(err)
 		}
@@ -115,7 +112,7 @@ func (s *Service) markLockOutboxPublished(ctx context.Context, item GradeLockOut
 func (s *Service) recordLockOutboxFailure(ctx context.Context, item GradeLockOutbox, cause error) error {
 	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
 		reason := textx.TruncateRunes(logging.ErrorText(apperr.AsAppError(cause)), 255)
-		_, err := tx.MarkGradeLockOutboxFailed(ctx, item.TenantID, item.ID, reason, item.LeaseToken)
+		_, err := tx.MarkGradeLockOutboxFailed(ctx, item.TenantID, item.Revision, reason, item.LeaseToken)
 		return err
 	})
 }

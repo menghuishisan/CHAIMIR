@@ -14,7 +14,7 @@ type CreateTenantInput struct {
 	ExpireAt             *time.Time
 	LogoRef              string
 	DisplayName          string
-	FeatureFlags         []byte
+	EnabledModules       []string
 	AuthMode             int16
 	EnableActivationCode bool
 }
@@ -33,7 +33,7 @@ type UpdateTenantConfigInput struct {
 	TenantID             int64
 	LogoRef              string
 	DisplayName          string
-	FeatureFlags         []byte
+	EnabledModules       []string
 	AuthMode             int16
 	EnableActivationCode bool
 }
@@ -50,29 +50,22 @@ type CreateAccountInput struct {
 	ID            int64
 	TenantID      int64
 	PhoneEnc      []byte
-	PhoneHash     string
+	PhoneHash     []byte
 	PasswordHash  string
 	Name          string
 	BaseIdentity  int16
 	Status        int16
 	MustChangePwd bool
 	ActivatedAt   *time.Time
-	Roles         []RoleCreateInput
+	IsSchoolAdmin bool
 	Profile       *CreateProfileInput
-}
-
-// RoleCreateInput 描述账号角色写入字段。
-type RoleCreateInput struct {
-	ID   int64
-	Role int16
 }
 
 // CreateProfileInput 描述账号组织档案写入字段。
 type CreateProfileInput struct {
-	No             string
-	OrgID          int64
-	EnrollmentYear int16
-	Title          string
+	No    string
+	OrgID int64
+	Title string
 }
 
 // AccountQuery 描述账号列表过滤和分页字段。
@@ -82,7 +75,7 @@ type AccountQuery struct {
 	ClassID      int64
 	Keyword      string
 	// PhoneHash 搜索词是完整手机号时由服务层换成手机号哈希,按哈希精确匹配;否则为空
-	PhoneHash string
+	PhoneHash []byte
 	Page      int32
 	Size      int32
 }
@@ -102,7 +95,7 @@ type CreateSessionInput struct {
 	TenantID         int64
 	AccountID        int64
 	LoginID          int64
-	RefreshTokenHash string
+	RefreshTokenHash []byte
 	DeviceInfo       string
 	IP               string
 	ExpireAt         time.Time
@@ -112,7 +105,7 @@ type CreateSessionInput struct {
 type CreatePlatformSessionInput struct {
 	ID               int64
 	PlatformAdminID  int64
-	RefreshTokenHash string
+	RefreshTokenHash []byte
 	DeviceInfo       string
 	IP               string
 	ExpireAt         time.Time
@@ -120,27 +113,23 @@ type CreatePlatformSessionInput struct {
 
 // CreateSMSCodeInput 描述短信验证码哈希写入字段。
 type CreateSMSCodeInput struct {
-	ID        int64
 	TenantID  int64
-	PhoneHash string
-	CodeHash  string
+	PhoneHash []byte
+	CodeHash  []byte
 	Scene     int16
 	ExpireAt  time.Time
 }
 
 // CreateActivationInput 描述激活码哈希写入字段。
 type CreateActivationInput struct {
-	ID        int64
 	TenantID  int64
 	AccountID int64
-	CodeHash  string
+	CodeHash  []byte
 	ExpireAt  time.Time
-	CreatedBy int64
 }
 
 // UpsertSSOInput 描述 CAS/LDAP 配置落库字段。
 type UpsertSSOInput struct {
-	ID         int64
 	TenantID   int64
 	Type       int16
 	Config     []byte
@@ -160,18 +149,11 @@ type CreateImportPreviewInput struct {
 	ExpireAt      time.Time
 }
 
-// CreateImportBatchInput 描述导入批次持久化字段。
-type CreateImportBatchInput struct {
-	ID          int64
-	TenantID    int64
-	OperatorID  int64
-	TargetType  int16
-	FileName    string
-	Total       int32
-	Success     int32
-	Failed      int32
-	ErrorDetail []byte
-	Status      int16
+type CompleteImportBatchInput struct {
+	ID         int64
+	TenantID   int64
+	OperatorID int64
+	Result     []byte
 }
 
 // WriteAuditInput 描述写入共享 audit_log 的字段。

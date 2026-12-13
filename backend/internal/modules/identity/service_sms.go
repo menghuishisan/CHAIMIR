@@ -3,6 +3,7 @@ package identity
 
 import (
 	"context"
+	"crypto/hmac"
 	"errors"
 	"fmt"
 	"strings"
@@ -79,7 +80,6 @@ func (s *Service) SendSMS(ctx context.Context, req SendSMSRequest) (sendErr erro
 	}
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		_, err := tx.CreateSMSCode(ctx, CreateSMSCodeInput{
-			ID:        s.ids.Generate(),
 			TenantID:  tenantID,
 			PhoneHash: phoneHash,
 			CodeHash:  codeHash,
@@ -98,15 +98,15 @@ func (s *Service) SendSMS(ctx context.Context, req SendSMSRequest) (sendErr erro
 }
 
 // verifySMSCodeInTx 在调用方事务内完成验证码校验和一次性消费。
-func (s *Service) verifySMSCodeInTx(ctx context.Context, tx TxStore, tenantID int64, phoneHash string, scene int16, codeHash string) error {
-	row, err := tx.GetLatestSMSCode(ctx, tenantID, phoneHash, scene)
+func (s *Service) verifySMSCodeInTx(ctx context.Context, tx TxStore, tenantID int64, phoneHash []byte, scene int16, codeHash []byte) error {
+	row, err := tx.GetSMSCode(ctx, tenantID, phoneHash, scene)
 	if err != nil {
 		if !db.IsNoRows(err) {
 			return apperr.ErrInternal.WithCause(err)
 		}
 		return apperr.ErrIdentitySMSInvalid
 	}
-	if row.Used || !timex.Now().Before(row.ExpireAt) {
+	if !timex.Now().Before(row.ExpireAt) {
 		return apperr.ErrIdentitySMSInvalid
 	}
 	maxAttempts, ok := intx.Int16(s.cfg.SMSVerifyMaxAttempts)
@@ -116,14 +116,21 @@ func (s *Service) verifySMSCodeInTx(ctx context.Context, tx TxStore, tenantID in
 	if row.VerifyAttempts >= maxAttempts {
 		return apperr.ErrIdentitySMSAttemptsLimited
 	}
-	if !crypto.EqualHMAC(row.CodeHash, codeHash) {
+	if !hmac.Equal(row.CodeHash, codeHash) {
 		// 错误尝试必须落库计数,不能只在内存中统计,否则多实例部署会绕过上限。
-		if err := tx.IncrementSMSVerifyAttempts(ctx, tenantID, row.ID); err != nil {
+		if err := tx.IncrementSMSVerifyAttempts(ctx, tenantID, phoneHash, scene); err != nil {
 			return err
 		}
 		return apperr.ErrIdentitySMSInvalid
 	}
-	return tx.MarkSMSCodeUsed(ctx, tenantID, row.ID)
+	consumed, err := tx.ConsumeSMSCode(ctx, tenantID, phoneHash, scene)
+	if err != nil {
+		return err
+	}
+	if consumed != 1 {
+		return apperr.ErrIdentitySMSInvalid
+	}
+	return nil
 }
 
 // isSMSVerificationRejection 区分应提交错误次数的认证拒绝和必须回滚的存储故障。
@@ -132,14 +139,14 @@ func isSMSVerificationRejection(err error) bool {
 }
 
 // smsCredentialHashes 统一计算短信验证码查询哈希和明文验证码哈希。
-func (s *Service) smsCredentialHashes(phone string, code string) (string, string, error) {
+func (s *Service) smsCredentialHashes(phone, code string) ([]byte, []byte, error) {
 	phoneHash, err := s.phoneHash(phone)
 	if err != nil {
-		return "", "", apperr.ErrInternal.WithCause(err)
+		return nil, nil, apperr.ErrInternal.WithCause(err)
 	}
 	codeHash, err := s.hashSecret(strings.TrimSpace(code))
 	if err != nil {
-		return "", "", apperr.ErrInternal.WithCause(err)
+		return nil, nil, apperr.ErrInternal.WithCause(err)
 	}
 	return phoneHash, codeHash, nil
 }

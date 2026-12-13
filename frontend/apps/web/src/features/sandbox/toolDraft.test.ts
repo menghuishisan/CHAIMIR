@@ -218,7 +218,7 @@ test('修改命令工具时更新自检命令并保留资源和能力', () => {
       },
     ],
     command_policy: { allowed_argv: [['old']], default_timeout_seconds: 5, max_timeout_seconds: 6 },
-    capabilities: { provides: ['compile'] },
+    capabilities: { provides: [{ name: 'compile', version: '1' }] },
   }
   assert.deepEqual(toolResourceSpec(commandDraft, base), {
     components: [
@@ -236,7 +236,7 @@ test('修改命令工具时更新自检命令并保留资源和能力', () => {
       default_timeout_seconds: 20,
       max_timeout_seconds: 90,
     },
-    capabilities: { provides: ['compile'] },
+    capabilities: { provides: [{ name: 'compile', version: '1' }] },
   })
 })
 
@@ -343,16 +343,16 @@ test('内置工具只改入口模板,终端工具原样保留', () => {
   }
   assert.deepEqual(toolResourceSpec(builtin), { builtin_endpoint: '/panel-prefix/{id}/panel' })
   assert.deepEqual(
-    toolResourceSpec(builtin, { builtin_endpoint: '/old', capabilities: { provides: ['panel'] } }),
+    toolResourceSpec(builtin, { builtin_endpoint: '/old', capabilities: { provides: [{ name: 'panel', version: '1' }] } }),
     {
       builtin_endpoint: '/panel-prefix/{id}/panel',
-      capabilities: { provides: ['panel'] },
+      capabilities: { provides: [{ name: 'panel', version: '1' }] },
     }
   )
   const terminal = { ...toolDraft(undefined), kind: '2' }
   assert.deepEqual(toolResourceSpec(terminal), {})
-  assert.deepEqual(toolResourceSpec(terminal, { capabilities: { provides: ['shell'] } }), {
-    capabilities: { provides: ['shell'] },
+  assert.deepEqual(toolResourceSpec(terminal, { capabilities: { provides: [{ name: 'shell', version: '1' }] } }), {
+    capabilities: { provides: [{ name: 'shell', version: '1' }] },
   })
 })
 

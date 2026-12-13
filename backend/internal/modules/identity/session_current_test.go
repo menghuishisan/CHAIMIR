@@ -2,18 +2,51 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"testing"
 	"time"
 
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
 )
+
+func TestSessionAndAuditRejectInvalidClientAddressesBeforeWriting(t *testing.T) {
+	t.Parallel()
+	store := &txStore{}
+	for _, input := range []string{"192.0.2.0/24", "127.0.0.1:8080", "not-an-ip", "fe80::1%eth0"} {
+		if _, err := store.CreateAuthSession(context.Background(), CreateSessionInput{IP: input}); err == nil {
+			t.Fatalf("tenant session accepted invalid host address %q", input)
+		}
+		if _, err := store.CreatePlatformAuthSession(context.Background(), CreatePlatformSessionInput{IP: input}); err == nil {
+			t.Fatalf("platform session accepted invalid host address %q", input)
+		}
+		if err := store.WriteAudit(context.Background(), WriteAuditInput{IP: input}); err == nil {
+			t.Fatalf("audit accepted invalid host address %q", input)
+		}
+	}
+}
+
+func TestClientIPCodecPreservesHostAddressesAndNull(t *testing.T) {
+	t.Parallel()
+	for _, input := range []string{"127.0.0.1", "2001:db8::1"} {
+		addr, err := pgtypex.IP(input)
+		if err != nil || addr == nil || pgtypex.IPValue(addr) != input {
+			t.Fatalf("IP round trip for %q: addr=%v err=%v", input, addr, err)
+		}
+	}
+	addr, err := pgtypex.IP("")
+	if err != nil || addr != nil || pgtypex.IPValue(addr) != "" {
+		t.Fatalf("empty IP must map to SQL NULL: addr=%v err=%v", addr, err)
+	}
+}
 
 // TestToSessionDTOMarksOnlyRequestingSession 覆盖租户会话与平台会话两条转换路径。
 func TestToSessionDTOMarksOnlyRequestingSession(t *testing.T) {
@@ -64,13 +97,9 @@ func (s *loginFlowStore) Generate() int64 {
 func (s *loginFlowStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
 	before := *s
 	s.sessions = make(map[int64]AuthSession, len(before.sessions))
-	for id, session := range before.sessions {
-		s.sessions[id] = session
-	}
+	maps.Copy(s.sessions, before.sessions)
 	s.platforms = make(map[int64]PlatformAuthSession, len(before.platforms))
-	for id, session := range before.platforms {
-		s.platforms[id] = session
-	}
+	maps.Copy(s.platforms, before.platforms)
 	tx := &loginFlowTx{store: s}
 	err := fn(context.WithValue(ctx, loginFlowContextKey{}, tx), tx)
 	if err == nil {
@@ -195,7 +224,7 @@ func newLoginFlow(t *testing.T, passwordHash string) (*loginFlowStore, *Service)
 	}
 	store := &loginFlowStore{
 		account:   Account{ID: 7, TenantID: 3, Status: AccountStatusActive, PasswordHash: passwordHash, PhoneEnc: phone, PwdFailedCount: 2},
-		tenant:    Tenant{ID: 3, Status: TenantStatusActive},
+		tenant:    Tenant{ID: 3, Status: TenantStatusActive, EnabledModules: []string{"teaching", "experiment", "contest", "sim", "grade"}},
 		sessions:  map[int64]AuthSession{9: {ID: 9, LoginID: 8, TenantID: 3, AccountID: 7, Status: SessionStatusActive, ExpireAt: time.Now().Add(time.Hour)}},
 		admin:     PlatformAdmin{ID: 7, Status: TenantStatusActive},
 		platforms: map[int64]PlatformAuthSession{9: {ID: 9, PlatformAdminID: 7, Status: SessionStatusActive, ExpireAt: time.Now().Add(time.Hour)}},
@@ -262,7 +291,8 @@ func TestRefreshCredentialsAndRollback(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					var gotHash, device, ip string
+					var gotHash []byte
+					var device, ip string
 					var active bool
 					if platform {
 						session := store.platforms[claims.SessionID]
@@ -280,7 +310,7 @@ func TestRefreshCredentialsAndRollback(t *testing.T) {
 					if platform {
 						wantTenant = 0
 					}
-					if !active || gotHash != refreshHash || gotHash == out.RefreshToken || device != "refresh device" || ip != "127.0.0.1" || claims.AccountID != 7 || claims.TenantID != wantTenant || claims.IsPlatform != platform || out.MustChangePwd != !platform {
+					if !active || !bytes.Equal(gotHash, refreshHash) || bytes.Equal(gotHash, []byte(out.RefreshToken)) || device != "refresh device" || ip != "127.0.0.1" || claims.AccountID != 7 || claims.TenantID != wantTenant || claims.IsPlatform != platform || out.MustChangePwd != !platform {
 						t.Fatal("refresh credentials do not match current authority or persisted session")
 					}
 					return
@@ -352,7 +382,7 @@ func TestPasswordLoginCommitsFailureResetWithSession(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if claims.AccountID != 7 || claims.TenantID != 3 || session.Status != SessionStatusActive || session.RefreshTokenHash != refreshHash || session.RefreshTokenHash == out.RefreshToken || session.DeviceInfo != "device" || session.IP != "127.0.0.1" {
+			if claims.AccountID != 7 || claims.TenantID != 3 || session.Status != SessionStatusActive || !bytes.Equal(session.RefreshTokenHash, refreshHash) || bytes.Equal(session.RefreshTokenHash, []byte(out.RefreshToken)) || session.DeviceInfo != "device" || session.IP != "127.0.0.1" {
 				t.Fatal("returned credentials do not match persisted session")
 			}
 			if store.account.PwdFailedCount != 0 || store.sessions[9].Status != SessionStatusRevoked || len(store.audits) != 1 || store.audits[0].Action != "auth.login" {

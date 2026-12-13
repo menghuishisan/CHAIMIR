@@ -65,14 +65,14 @@ import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { GradeAppeals } from '../../../grade/components/GradeAppeals'
 import { isJudgeTaskActive } from '../../../judge/rules'
 import { judgeTaskStatusTone } from '../../../judge/statusPresentation'
-import { useRejudgeTask } from '../../../judge/useRejudgeTask'
+import { canRejudgeTask, useRejudgeTask } from '../../../judge/useRejudgeTask'
 import { facetCount, facetSum } from '../../../../utils/facets'
 import { formatDateTime, formatRelativeOccurrence, formatScore } from '../../../../utils/formatters'
 import { judgeTaskStatusLabel } from '../../../../utils/labels/judge'
 import { submissionStatusLabel } from '../../../../utils/labels/teaching'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { submissionStatusTone } from '../../statusPresentation'
-import { formatAssignmentAnswer, itemStatement } from '../../assignment-answers'
+import { assignmentItemKey, formatAssignmentAnswer, itemStatement } from '../../assignment-answers'
 import { StudentName } from '../../components/StudentName'
 import { useCourseMemberNames } from '../../useCourseMemberNames'
 
@@ -214,6 +214,7 @@ function SubmissionsQueue() {
     items: list,
     currentId: selected?.id,
     onSelect: select,
+    getId: (item) => item.id,
     isPending: (item: Submission) => item.status !== SubmissionStatus.GRADED,
   })
 
@@ -540,17 +541,17 @@ function SubmissionGradePane({
         <p className="text-sm text-ink-sub">这份作业还没有题目。</p>
       ) : (
         <section aria-label="学生作答" className="flex flex-col gap-4">
-          {detail.items.map((item, index) => (
-            <div key={item.id} className="rounded-md bg-surface-hover p-4">
+          {detail.items.map((item) => (
+            <div key={assignmentItemKey(item)} className="rounded-md bg-surface-hover p-4">
               <h4 className="text-sm font-medium text-ink">
-                第 {index + 1} 题 · {item.title}
+                第 {item.seq} 题 · {item.title}
               </h4>
               <p className="mt-2 whitespace-pre-wrap break-words text-sm text-ink-sub">
                 {itemStatement(item)}
               </p>
               <p className="mt-3 text-xs font-medium text-ink-sub">学生答案</p>
               <p className="mt-1 whitespace-pre-wrap break-words text-base text-ink">
-                {formatAssignmentAnswer(item, submission.content[item.id])}
+                {formatAssignmentAnswer(item, submission.content[assignmentItemKey(item)])}
               </p>
             </div>
           ))}
@@ -680,15 +681,17 @@ function JudgeTasksSection() {
                     <Button variant="outline" size="sm" onClick={() => setScoreTarget(task)}>
                       人工评分
                     </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      leftIcon={RotateCcw}
-                      loading={rejudgingId === task.task_id}
-                      onClick={() => void rejudge(task.task_id)}
-                    >
-                      重新判题
-                    </Button>
+                    {canRejudgeTask(task.source_ref) ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        leftIcon={RotateCcw}
+                        loading={rejudgingId === task.task_id}
+                        onClick={() => void rejudge(task)}
+                      >
+                        重新判题
+                      </Button>
+                    ) : null}
                   </div>
                 </div>
               ))}

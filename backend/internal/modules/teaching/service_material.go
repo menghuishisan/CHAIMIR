@@ -32,10 +32,6 @@ func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req 
 	if err != nil {
 		return LessonDTO{}, apperr.ErrTeachingLessonInvalid.WithCause(err)
 	}
-	if len(req.Content) == 0 || !upload.CourseMaterialKindValid(req.FileName, req.ContentType, req.Content) {
-		return LessonDTO{}, apperr.ErrTeachingLessonInvalid
-	}
-
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.GetLesson(ctx, id.TenantID, lessonID)
 		if err != nil {
@@ -54,10 +50,6 @@ func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req 
 		return LessonDTO{}, mapCourseError(err)
 	}
 
-	lessonType := LessonContentAttachment
-	if upload.CourseVideoKindValid(req.FileName, req.ContentType, req.Content) {
-		lessonType = LessonContentVideo
-	}
 	plan, err := s.files.PlanUpload(ctx, storage.PlanUploadRequest{
 		TenantID:          id.TenantID,
 		AccountID:         id.AccountID,
@@ -69,13 +61,17 @@ func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req 
 		ContentType:       contentType,
 		MaxBytes:          s.materialMaxBytes,
 		ExpectedBucket:    s.storage.BucketAttach(),
-		AllowedFileName:   true,
-		Content:           req.Content,
-		KindValidator:     upload.CourseMaterialKindValid,
-		ScanPolicy:        s.materialScanPolicy,
+
+		Content:       req.Content,
+		KindValidator: upload.CourseMaterialKindValid,
+		ScanPolicy:    s.materialScanPolicy,
 	})
 	if err != nil {
 		return LessonDTO{}, apperr.ErrTeachingLessonInvalid.WithCause(err)
+	}
+	lessonType := LessonContentAttachment
+	if strings.HasPrefix(plan.ContentType, "video/") {
+		lessonType = LessonContentVideo
 	}
 	if err := s.storage.Put(ctx, plan.Bucket, plan.Key, bytes.NewReader(req.Content), plan.Size, plan.ContentType); err != nil {
 		return LessonDTO{}, apperr.ErrTeachingLessonInvalid.WithCause(storage.CompensateUpload(ctx, s.cleanupTimeout, err, false, func(ctx context.Context) error {

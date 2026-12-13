@@ -2,8 +2,8 @@
 ARG GO_BUILDER_IMAGE=invalid.invalid/base/go-builder:required
 FROM ${GO_BUILDER_IMAGE} AS build
 
-ARG GETH_VERSION=v1.17.4
-ARG GETH_SOURCE_SHA256=80b4dee3b89ea40bedc808132befd605208089fdb8fde7981fc3c530596d3a9e
+ARG GETH_VERSION=v1.17.11
+ARG GETH_SOURCE_SHA256=01e6eca1495911838b4af64ba99facfa0245206d5c4e61425c5189178ad53610
 ARG GO_MODULE_PROXY=
 ENV CGO_ENABLED=0
 
@@ -20,14 +20,10 @@ WORKDIR /src/geth
 COPY account/ /src/geth/cmd/chaimir-geth-account/
 COPY history/ /src/geth/cmd/chaimir-history/
 RUN if [ -n "${GO_MODULE_PROXY}" ]; then go env -w GOPROXY="${GO_MODULE_PROXY}"; fi \
+    && go get github.com/klauspost/compress@v1.20.5 github.com/pion/dtls/v3@v3.1.16 golang.org/x/crypto@v0.60.0 golang.org/x/net@v0.63.0 golang.org/x/text@v0.44.0 google.golang.org/grpc@v1.85.0 \
+    && go mod tidy \
     && for attempt in 1 2 3 4 5; do \
-        go get \
-          golang.org/x/crypto@v0.55.0 \
-          golang.org/x/net@v0.58.0 \
-          google.golang.org/grpc@v1.83.2 \
-          golang.org/x/text@v0.41.0 \
-          go.opentelemetry.io/otel/sdk@v1.44.0 \
-        && go mod tidy \
+        go mod download \
         && go test ./cmd/chaimir-history ./cmd/chaimir-geth-account \
         && go build -trimpath -ldflags "-s -w" -o /out/chaimir-geth-account ./cmd/chaimir-geth-account \
         && go build -trimpath -ldflags "-s -w" -o /out/geth ./cmd/geth \
@@ -37,7 +33,7 @@ RUN if [ -n "${GO_MODULE_PROXY}" ]; then go env -w GOPROXY="${GO_MODULE_PROXY}";
         sleep $((attempt * 5)); \
       done
 
-FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 LABEL org.opencontainers.image.title="runtime/evm-geth"
 LABEL org.opencontainers.image.description="Chaimir go-ethereum private-chain runtime built from official source"

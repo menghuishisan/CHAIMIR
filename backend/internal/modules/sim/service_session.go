@@ -76,7 +76,7 @@ func (s *Service) ReportAction(ctx context.Context, tenantID, accountID, session
 		} else if req.Seq != last.Seq+1 || req.AtTick < last.AtTick {
 			return apperr.ErrSimActionSeqInvalid
 		}
-		out, err = tx.CreateAction(ctx, Action{ID: s.ids.Generate(), TenantID: tenantID, SessionID: sessionID, Seq: req.Seq, AtTick: req.AtTick, EventType: req.EventType, Payload: req.Payload})
+		out, err = tx.CreateAction(ctx, tenantID, sessionID, Action{Seq: req.Seq, AtTick: req.AtTick, EventType: req.EventType, Payload: req.Payload})
 		if err != nil {
 			return apperr.ErrSimActionSeqInvalid.WithCause(err)
 		}
@@ -126,12 +126,12 @@ func (s *Service) ShareSession(ctx context.Context, tenantID, accountID, session
 			return apperr.ErrSimSessionStateInvalid
 		}
 		var lastErr error
-		for attempt := 0; attempt < 5; attempt++ {
+		for range 5 {
 			code, err := newShareCode()
 			if err != nil {
 				return apperr.ErrSimShareCodeInvalid.WithCause(err)
 			}
-			share, err = tx.CreateShare(ctx, Share{ID: s.ids.Generate(), TenantID: tenantID, SessionID: sessionID, Code: code, CreatedBy: accountID, ExpireAt: expireAt})
+			share, err = tx.CreateShare(ctx, Share{TenantID: tenantID, SessionID: sessionID, Code: code, ExpireAt: expireAt})
 			if err == nil {
 				return nil
 			}
@@ -144,7 +144,7 @@ func (s *Service) ShareSession(ctx context.Context, tenantID, accountID, session
 	}); err != nil {
 		return SimShareResponse{}, err
 	}
-	return SimShareResponse{Code: share.Code, ExpireAt: share.ExpireAt, Status: "active"}, nil
+	return SimShareResponse{Code: share.Code, ExpireAt: share.ExpireAt}, nil
 }
 
 // GetSharedReplay 按公开分享码读取可复现剧本,分享索引本身不存剧本正文。
@@ -175,7 +175,7 @@ func (s *Service) GetSharedReplay(ctx context.Context, code string) (SimReplayRe
 		if err != nil {
 			return lookupError(err, apperr.ErrSimShareCodeInvalid, apperr.ErrSimShareQueryFailed)
 		}
-		if tenantShare.ID != share.ID || tenantShare.SessionID != share.SessionID || !shareUsable(tenantShare, timex.Now()) {
+		if tenantShare.SessionID != share.SessionID || !shareUsable(tenantShare, timex.Now()) {
 			return apperr.ErrSimShareCodeInvalid
 		}
 		session, err = tx.GetSessionWithPackage(ctx, share.TenantID, share.SessionID)
@@ -242,7 +242,7 @@ func (s *Service) releaseBackendSessions(ctx context.Context, tenantID int64, se
 			continue
 		}
 		adapter := s.backends[strings.TrimSpace(session.BackendAdapter)]
-		if err := validateBackendAdapterConfig(session.Compute, session.BackendAdapter, session.BackendConfig, s.backends); err != nil {
+		if err := validateBackendAdapterAvailable(session.Compute, session.BackendAdapter, s.backends); err != nil {
 			failures = append(failures, fmt.Errorf("session_id=%d: %w", session.ID, err))
 			continue
 		}

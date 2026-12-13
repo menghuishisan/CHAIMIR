@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"chaimir/internal/platform/jsonx"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -281,6 +281,8 @@ type IdentityConfig struct {
 	SMSDailyLimit                    int
 	SMSCodeTTLMinutes                int
 	SMSVerifyMaxAttempts             int
+	CredentialCleanupIntervalSeconds int
+	CredentialCleanupBatchSize       int
 	AuthRateWindowSeconds            int
 	AuthRateMax                      int
 	ApplicationRateWindowSeconds     int
@@ -346,7 +348,7 @@ type ContestConfig struct {
 	FailedCooldownSeconds            int
 	MatchmakerLeaseDurationMs        int
 	AutoArchiveLeaseDurationMs       int
-	MatchmakerMaxAttempts            int
+	AsyncMaxAttempts                 int
 	BattleELOInitialScore            float64
 	BattleELOKFactor                 float64
 }
@@ -454,10 +456,10 @@ type SandboxConfig struct {
 	ProbeDefaultFailureThreshold  int32
 	RecyclePollIntervalSeconds    int
 	RecycleBatchSize              int
-	RecycleOutboxBatchSize        int
-	RecycleOutboxPollMs           int
-	RecycleOutboxStaleMs          int
-	RecycleOutboxMaxAttempts      int
+	LifecycleOutboxBatchSize      int
+	LifecycleOutboxPollMs         int
+	LifecycleOutboxStaleMs        int
+	LifecycleOutboxMaxAttempts    int
 	TenantDefaultMaxConcurrent    int32
 	TenantDefaultMaxCPU           int32
 	TenantDefaultMaxMemoryMB      int32
@@ -678,6 +680,8 @@ func Load() (*Config, error) {
 		SMSDailyLimit:                    reqInt("IDENTITY_SMS_DAILY_LIMIT"),
 		SMSCodeTTLMinutes:                reqInt("IDENTITY_SMS_CODE_TTL_MINUTES"),
 		SMSVerifyMaxAttempts:             reqInt("IDENTITY_SMS_VERIFY_MAX_ATTEMPTS"),
+		CredentialCleanupIntervalSeconds: reqInt("IDENTITY_CREDENTIAL_CLEANUP_INTERVAL_SECONDS"),
+		CredentialCleanupBatchSize:       reqInt("IDENTITY_CREDENTIAL_CLEANUP_BATCH_SIZE"),
 		AuthRateWindowSeconds:            reqInt("IDENTITY_AUTH_RATE_WINDOW_SECONDS"),
 		AuthRateMax:                      reqInt("IDENTITY_AUTH_RATE_MAX"),
 		ApplicationRateWindowSeconds:     reqInt("IDENTITY_APPLICATION_RATE_WINDOW_SECONDS"),
@@ -750,7 +754,7 @@ func Load() (*Config, error) {
 		FailedCooldownSeconds:            reqInt("CONTEST_FAILED_COOLDOWN_SECONDS"),
 		MatchmakerLeaseDurationMs:        reqInt("CONTEST_MATCHMAKER_LEASE_DURATION_MS"),
 		AutoArchiveLeaseDurationMs:       reqInt("CONTEST_AUTO_ARCHIVE_LEASE_DURATION_MS"),
-		MatchmakerMaxAttempts:            reqInt("ASYNC_OUTBOX_MAX_ATTEMPTS"),
+		AsyncMaxAttempts:                 reqInt("ASYNC_OUTBOX_MAX_ATTEMPTS"),
 		BattleELOInitialScore:            reqFloat64("CONTEST_BATTLE_ELO_INITIAL_SCORE"),
 		BattleELOKFactor:                 reqFloat64("CONTEST_BATTLE_ELO_K_FACTOR"),
 	}
@@ -841,10 +845,10 @@ func Load() (*Config, error) {
 		FileSaveDebounceMs:            reqInt("SANDBOX_FILE_SAVE_DEBOUNCE_MS"),
 		RecyclePollIntervalSeconds:    reqInt("SANDBOX_RECYCLE_POLL_INTERVAL_SECONDS"),
 		RecycleBatchSize:              reqInt("SANDBOX_RECYCLE_BATCH_SIZE"),
-		RecycleOutboxBatchSize:        reqInt("SANDBOX_RECYCLE_OUTBOX_BATCH_SIZE"),
-		RecycleOutboxPollMs:           reqInt("SANDBOX_RECYCLE_OUTBOX_POLL_INTERVAL_MS"),
-		RecycleOutboxStaleMs:          reqInt("SANDBOX_RECYCLE_OUTBOX_STALE_INTERVAL_MS"),
-		RecycleOutboxMaxAttempts:      reqInt("ASYNC_OUTBOX_MAX_ATTEMPTS"),
+		LifecycleOutboxBatchSize:      reqInt("SANDBOX_LIFECYCLE_OUTBOX_BATCH_SIZE"),
+		LifecycleOutboxPollMs:         reqInt("SANDBOX_LIFECYCLE_OUTBOX_POLL_INTERVAL_MS"),
+		LifecycleOutboxStaleMs:        reqInt("SANDBOX_LIFECYCLE_OUTBOX_STALE_INTERVAL_MS"),
+		LifecycleOutboxMaxAttempts:    reqInt("ASYNC_OUTBOX_MAX_ATTEMPTS"),
 		TenantDefaultMaxConcurrent:    reqInt32("SANDBOX_TENANT_DEFAULT_MAX_CONCURRENT"),
 		TenantDefaultMaxCPU:           reqInt32("SANDBOX_TENANT_DEFAULT_MAX_CPU"),
 		TenantDefaultMaxMemoryMB:      reqInt32("SANDBOX_TENANT_DEFAULT_MAX_MEMORY_MB"),
@@ -1119,7 +1123,7 @@ func Load() (*Config, error) {
 	if c.Contest.AutoArchiveLeaseDurationMs <= 0 {
 		errs = append(errs, "CONTEST_AUTO_ARCHIVE_LEASE_DURATION_MS 必须大于 0")
 	}
-	if c.Contest.MatchmakerMaxAttempts <= 0 {
+	if c.Contest.AsyncMaxAttempts <= 0 {
 		errs = append(errs, "ASYNC_OUTBOX_MAX_ATTEMPTS 必须大于 0")
 	}
 	if c.Contest.BattleELOInitialScore <= 0 {
@@ -1184,6 +1188,12 @@ func Load() (*Config, error) {
 	}
 	if c.Experiment.CleanupTimeoutSeconds <= 0 || int64(c.Experiment.CleanupTimeoutSeconds) > math.MaxInt64/int64(time.Second) {
 		errs = append(errs, "EXPERIMENT_CLEANUP_TIMEOUT_SECONDS 必须为有效的正数秒数")
+	}
+	if c.Experiment.CleanupTimeoutSeconds > 0 && c.Sandbox.ReadyTimeoutSeconds > 0 {
+		requiredCleanupSeconds := int64(c.Sandbox.ReadyTimeoutSeconds) * 4
+		if int64(c.Experiment.CleanupTimeoutSeconds) < requiredCleanupSeconds {
+			errs = append(errs, "EXPERIMENT_CLEANUP_TIMEOUT_SECONDS 必须至少为 SANDBOX_READY_TIMEOUT_SECONDS 的 4 倍,否则 M7 完成/暂停/释放可能在 M2 完整清理前取消")
+		}
 	}
 	if c.Experiment.RecyclePollIntervalSeconds <= 0 {
 		errs = append(errs, "EXPERIMENT_RECYCLE_POLL_INTERVAL_SECONDS 必须大于 0")
@@ -1293,6 +1303,9 @@ func Load() (*Config, error) {
 	if c.Sandbox.ReadyTimeoutSeconds <= 0 {
 		errs = append(errs, "SANDBOX_READY_TIMEOUT_SECONDS 必须大于 0")
 	}
+	if c.Contest.BattleSandboxReadyTimeoutSeconds > 0 && c.Sandbox.ReadyTimeoutSeconds > 0 && c.Contest.BattleSandboxReadyTimeoutSeconds <= c.Sandbox.ReadyTimeoutSeconds {
+		errs = append(errs, "CONTEST_BATTLE_SANDBOX_READY_TIMEOUT_SECONDS 必须大于 SANDBOX_READY_TIMEOUT_SECONDS，以完整观察 M2 沙箱就绪结果")
+	}
 	if c.Sandbox.PrepullPollIntervalSeconds <= 0 {
 		errs = append(errs, "SANDBOX_PREPULL_POLL_INTERVAL_SECONDS 必须大于 0")
 	}
@@ -1326,16 +1339,16 @@ func Load() (*Config, error) {
 	if c.Sandbox.RecycleBatchSize <= 0 {
 		errs = append(errs, "SANDBOX_RECYCLE_BATCH_SIZE 必须大于 0")
 	}
-	if c.Sandbox.RecycleOutboxBatchSize <= 0 {
-		errs = append(errs, "SANDBOX_RECYCLE_OUTBOX_BATCH_SIZE 必须大于 0")
+	if c.Sandbox.LifecycleOutboxBatchSize <= 0 {
+		errs = append(errs, "SANDBOX_LIFECYCLE_OUTBOX_BATCH_SIZE 必须大于 0")
 	}
-	if c.Sandbox.RecycleOutboxPollMs <= 0 {
-		errs = append(errs, "SANDBOX_RECYCLE_OUTBOX_POLL_INTERVAL_MS 必须大于 0")
+	if c.Sandbox.LifecycleOutboxPollMs <= 0 {
+		errs = append(errs, "SANDBOX_LIFECYCLE_OUTBOX_POLL_INTERVAL_MS 必须大于 0")
 	}
-	if c.Sandbox.RecycleOutboxStaleMs <= 0 {
-		errs = append(errs, "SANDBOX_RECYCLE_OUTBOX_STALE_INTERVAL_MS 必须大于 0")
+	if c.Sandbox.LifecycleOutboxStaleMs <= 0 {
+		errs = append(errs, "SANDBOX_LIFECYCLE_OUTBOX_STALE_INTERVAL_MS 必须大于 0")
 	}
-	if c.Sandbox.RecycleOutboxMaxAttempts <= 0 {
+	if c.Sandbox.LifecycleOutboxMaxAttempts <= 0 {
 		errs = append(errs, "ASYNC_OUTBOX_MAX_ATTEMPTS 必须大于 0")
 	}
 	if c.Sandbox.TenantDefaultMaxConcurrent <= 0 || c.Sandbox.TenantDefaultMaxCPU <= 0 || c.Sandbox.TenantDefaultMaxMemoryMB <= 0 || c.Sandbox.TenantDefaultIdleTimeoutMin <= 0 || c.Sandbox.TenantDefaultMaxLifetimeMin <= 0 || c.Sandbox.TenantDefaultMaxKeepaliveMin < 0 || c.Sandbox.TenantDefaultSnapshotMin < 0 {
@@ -1372,6 +1385,9 @@ func Load() (*Config, error) {
 	}
 	if c.Identity.TenantProvisionOutboxPollMs <= 0 || c.Identity.TenantProvisionOutboxBatch <= 0 || c.Identity.TenantProvisionOutboxStaleMs <= 0 || c.Identity.TenantProvisionOutboxMaxAttempts <= 0 {
 		errs = append(errs, "IDENTITY_TENANT_PROVISION_OUTBOX_* 必须全部大于 0")
+	}
+	if c.Identity.CredentialCleanupIntervalSeconds <= 0 || c.Identity.CredentialCleanupBatchSize <= 0 || c.Identity.CredentialCleanupBatchSize > 10000 {
+		errs = append(errs, "IDENTITY_CREDENTIAL_CLEANUP_INTERVAL_SECONDS 必须大于 0,IDENTITY_CREDENTIAL_CLEANUP_BATCH_SIZE 必须在 1 到 10000 之间")
 	}
 	if c.Identity.AuthRateWindowSeconds <= 0 || c.Identity.AuthRateMax <= 0 {
 		errs = append(errs, "IDENTITY_AUTH_RATE_WINDOW_SECONDS 和 IDENTITY_AUTH_RATE_MAX 必须大于 0")
@@ -1483,7 +1499,7 @@ func readPlatformImageAttestations(key string, errs *[]string) []PlatformImageAt
 		return nil
 	}
 	var out []PlatformImageAttestation
-	if err := jsonx.DecodeStrictKnownFields([]byte(raw), &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields([]byte(raw), &out); err != nil {
 		*errs = append(*errs, fmt.Sprintf("环境变量 %s 需为严格的镜像证明 JSON 数组: %v", key, err))
 		return nil
 	}
@@ -1502,7 +1518,7 @@ func readSandboxTolerations(key string, errs *[]string) []SandboxToleration {
 		return nil
 	}
 	var out []SandboxToleration
-	if err := jsonx.DecodeStrictKnownFields([]byte(raw), &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields([]byte(raw), &out); err != nil {
 		*errs = append(*errs, fmt.Sprintf("环境变量 %s 需为严格的 Kubernetes toleration JSON 数组: %v", key, err))
 		return nil
 	}

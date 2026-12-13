@@ -32,7 +32,10 @@ jobs:
           cache-dependency-path: deploy/ci/image-inputs/go.sum
       - name: 校验 manifest、Dockerfile 与 digest lock 契约
         shell: pwsh
-        run: ./images/validate-image-metadata.ps1 -RepoRoot . -AllowUnpromoted
+        run: |
+          go -C backend test ./cmd/migrate -run '^TestImageManifestCapabilityContract$' -count=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./images/validate-image-metadata.ps1 -RepoRoot . -AllowUnpromoted
       - id: set
         name: 生成通用镜像构建矩阵
         env:

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
+	"chaimir/internal/platform/upload"
 	"context"
 	"encoding/json"
 	"errors"
@@ -46,6 +47,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	kubescheme "k8s.io/client-go/kubernetes/scheme"
 	clienttesting "k8s.io/client-go/testing"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 )
 
 func testSnapshotOrchestrator(t *testing.T, handler http.HandlerFunc) *K8sOrchestrator {
@@ -97,13 +99,13 @@ func TestToolReadinessChecksWholeComponentGroup(t *testing.T) {
 						code, reason = http.StatusForbidden, metav1.StatusReasonForbidden
 					}
 					w.WriteHeader(code)
-					if err := json.NewEncoder(w).Encode(metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Reason: reason, Code: int32(code)}); err != nil {
+					if err := json.NewEncoder(w).Encode(metav1.Status{APIVersion: "v1", Kind: "Status", Reason: reason, Code: int32(code)}); err != nil {
 						t.Error(err)
 					}
 					return
 				}
-				pod := &corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
-					ObjectMeta: metav1.ObjectMeta{Name: "tool-checker-" + name, UID: "current", CreationTimestamp: metav1.NewTime(time.Now())},
+				pod := &corev1.Pod{APIVersion: "v1", Kind: "Pod",
+					Name: "tool-checker-" + name, UID: "current", CreationTimestamp: metav1.NewTime(time.Now()),
 					Status: corev1.PodStatus{Phase: corev1.PodRunning,
 						Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 						ContainerStatuses: []corev1.ContainerStatus{{Name: name, Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}
@@ -152,12 +154,12 @@ func TestToolReadinessRequiresCurrentServiceEndpoints(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			ready, notReady := true, false
 			portName, targetPort, protocol := "web", int32(8080), corev1.ProtocolTCP
-			pod := corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}, ObjectMeta: metav1.ObjectMeta{Name: "tool-checker-worker", UID: "current-pod"},
+			pod := corev1.Pod{APIVersion: "v1", Kind: "Pod", Name: "tool-checker-worker", UID: "current-pod",
 				Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 					ContainerStatuses: []corev1.ContainerStatus{{Name: "worker", Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}
-			service := corev1.Service{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Service"}, ObjectMeta: metav1.ObjectMeta{Name: "checker", UID: "current-service"},
+			service := corev1.Service{APIVersion: "v1", Kind: "Service", Name: "checker", UID: "current-service",
 				Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: portName, Port: 80, TargetPort: intstr.FromString("http"), Protocol: corev1.ProtocolTCP}}}}
-			slice := discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Service", Name: service.Name, UID: service.UID}}},
+			slice := discoveryv1.EndpointSlice{OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Service", Name: service.Name, UID: service.UID}},
 				Ports: []discoveryv1.EndpointPort{{Name: &portName, Port: &targetPort, Protocol: &protocol}},
 				Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.1"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready},
 					TargetRef: &corev1.ObjectReference{Kind: "Pod", Name: pod.Name, UID: pod.UID}}}}
@@ -205,7 +207,7 @@ func TestToolReadinessRequiresCurrentServiceEndpoints(t *testing.T) {
 					value = service
 				}
 				if isSlice {
-					value = discoveryv1.EndpointSliceList{TypeMeta: metav1.TypeMeta{APIVersion: "discovery.k8s.io/v1", Kind: "EndpointSliceList"}, Items: []discoveryv1.EndpointSlice{slice}}
+					value = discoveryv1.EndpointSliceList{APIVersion: "discovery.k8s.io/v1", Kind: "EndpointSliceList", Items: []discoveryv1.EndpointSlice{slice}}
 				}
 				if (isService && (scenario == "missing-service" || scenario == "service-query-error" || strings.HasPrefix(scenario, "pending-service-"))) ||
 					(isNextService && scenario == "pending-service-before-query-error") ||
@@ -215,7 +217,7 @@ func TestToolReadinessRequiresCurrentServiceEndpoints(t *testing.T) {
 						code, reason = http.StatusNotFound, metav1.StatusReasonNotFound
 					}
 					w.WriteHeader(code)
-					value = metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Reason: reason, Code: int32(code)}
+					value = metav1.Status{APIVersion: "v1", Kind: "Status", Reason: reason, Code: int32(code)}
 				}
 				if err := json.NewEncoder(w).Encode(value); err != nil {
 					t.Error(err)
@@ -304,7 +306,7 @@ func TestToolControlPlanePortsFollowDeclaredRoutes(t *testing.T) {
 
 func TestRetainedPVCDoesNotNeedSnapshotDataSource(t *testing.T) {
 	existing := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "workspace", Namespace: "sandbox-test", UID: "retained-claim", Labels: map[string]string{"chaimir.io/sandbox-id": "123"}},
+		Name: "workspace", Namespace: "sandbox-test", UID: "retained-claim", Labels: map[string]string{"chaimir.io/sandbox-id": "123"},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 			Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
@@ -369,9 +371,9 @@ func TestWorkspacePVCRecoveryPreservesVolumeContents(t *testing.T) {
 			for _, name := range []string{"workspace", material} {
 				if !slices.Contains(tt.missing, name) {
 					retained = append(retained, &corev1.PersistentVolumeClaim{
-						ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: plan.Sandbox.Namespace, UID: "retained-claim", Labels: map[string]string{
+						Name: name, Namespace: plan.Sandbox.Namespace, UID: "retained-claim", Labels: map[string]string{
 							"app": "chaimir", "module": "sandbox", "chaimir.io/sandbox-id": "123", "chaimir.io/volume": name,
-						}},
+						},
 						Spec: corev1.PersistentVolumeClaimSpec{
 							AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 							Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
@@ -420,7 +422,7 @@ func TestWorkspacePVCRecoveryPreservesVolumeContents(t *testing.T) {
 }
 
 func TestPVCBeingDeletedCannotBeReused(t *testing.T) {
-	desired := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "workspace", Namespace: "sandbox-test"}}
+	desired := &corev1.PersistentVolumeClaim{Name: "workspace", Namespace: "sandbox-test"}
 	existing := desired.DeepCopy()
 	now := metav1.Now()
 	existing.DeletionTimestamp = &now
@@ -485,7 +487,7 @@ func TestSnapshotCapabilityRequiresMatchingStorageDriver(t *testing.T) {
 				var obj any
 				switch {
 				case strings.Contains(r.URL.Path, "/storageclasses/"):
-					obj = storagev1.StorageClass{TypeMeta: metav1.TypeMeta{APIVersion: "storage.k8s.io/v1", Kind: "StorageClass"}, Provisioner: "disk.csi.example"}
+					obj = storagev1.StorageClass{APIVersion: "storage.k8s.io/v1", Kind: "StorageClass", Provisioner: "disk.csi.example"}
 				case strings.Contains(r.URL.Path, "/volumesnapshotclasses/"):
 					obj = map[string]any{"apiVersion": "snapshot.storage.k8s.io/v1", "kind": "VolumeSnapshotClass", "driver": driver, "deletionPolicy": "Delete"}
 				default:
@@ -851,12 +853,16 @@ func freezeStartupPlan(t *testing.T, plan *CreateSandboxPlan, links []contracts.
 	if err != nil {
 		t.Fatal(err)
 	}
+	executionDigest, err := RuntimeExecutionDigest(plan.Runtimes[0].Runtime.Eco, plan.Runtimes[0].Runtime.AdapterLevel, plan.Runtimes[0].Runtime.AdapterSpec, plan.Runtimes[0].Runtime.CapabilityImpl, plan.Runtimes[0].Runtime.PluginRef)
+	if err != nil {
+		t.Fatal(err)
+	}
 	snapshot := contracts.SandboxCompositionSnapshot{Workspace: testFrozenWorkspace(t),
 		Spec: contracts.SandboxCompositionSpec{
 			ID: "startup", AccessProfile: contracts.SandboxAccessExperiment,
 			Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: plan.Runtimes[0].InstanceCode, Code: "evm", ImageVersion: "1"}}, Links: links,
 		},
-		Runtimes: []contracts.CompiledRuntimeSnapshot{{InstanceCode: plan.Runtimes[0].InstanceCode, RuntimeID: 1, ImageID: 2, Code: "evm", ImageVersion: "1", AdapterSpec: adapter}},
+		Runtimes: []contracts.CompiledRuntimeSnapshot{{InstanceCode: plan.Runtimes[0].InstanceCode, RuntimeID: 1, ImageID: 2, Code: "evm", ImageVersion: "1", ExecutionDigest: executionDigest, AdapterSpec: adapter}},
 	}
 	snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
 	if err != nil {
@@ -1054,7 +1060,7 @@ func TestRuntimeResetDoesNotRecreateOtherChains(t *testing.T) {
 		case http.MethodDelete:
 			deleted = append(deleted, name)
 			delete(pods, name)
-			obj = metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}
+			obj = metav1.Status{APIVersion: "v1", Kind: "Status", Status: "Success"}
 		case http.MethodPost:
 			var pod corev1.Pod
 			raw, err := io.ReadAll(r.Body)
@@ -1084,7 +1090,7 @@ func TestRuntimeResetDoesNotRecreateOtherChains(t *testing.T) {
 			obj, ok = pods[name]
 			if !ok {
 				w.WriteHeader(http.StatusNotFound)
-				obj = metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Reason: metav1.StatusReasonNotFound, Code: http.StatusNotFound}
+				obj = metav1.Status{APIVersion: "v1", Kind: "Status", Reason: metav1.StatusReasonNotFound, Code: http.StatusNotFound}
 			}
 		}
 		if err := json.NewEncoder(w).Encode(obj); err != nil {
@@ -1225,9 +1231,9 @@ func TestRuntimeResetReplacesOnlyTargetLedgerPVC(t *testing.T) {
 	}
 	for _, domain := range persistentVolumeDomains(plan) {
 		name := domain.claimName()
-		claims[name] = &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: plan.Sandbox.Namespace, UID: "original-claim", Labels: map[string]string{
+		claims[name] = &corev1.PersistentVolumeClaim{Name: name, Namespace: plan.Sandbox.Namespace, UID: "original-claim", Labels: map[string]string{
 			"app": "chaimir", "module": "sandbox", "chaimir.io/sandbox-id": fmt.Sprint(plan.Sandbox.ID), "chaimir.io/volume": name,
-		}}}
+		}}
 	}
 	material := claims["environment-public-assets"]
 	workspace, otherLedger := claims["workspace"], claims["runtime-other-runtime-state"]
@@ -1278,7 +1284,7 @@ func TestRuntimeResetRejectsUnsafeResourcesBeforeDeletion(t *testing.T) {
 				if filepath.Base(r.URL.Path) == "pods" {
 					list := &corev1.PodList{}
 					if name == "unknown-consumer" {
-						list.Items = append(list.Items, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rogue"}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "runtime-chain-runtime-state"}}}}}})
+						list.Items = append(list.Items, corev1.Pod{Name: "rogue", Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "runtime-chain-runtime-state"}}}}})
 					}
 					obj = list
 				} else {
@@ -1286,7 +1292,7 @@ func TestRuntimeResetRejectsUnsafeResourcesBeforeDeletion(t *testing.T) {
 					if name == "foreign-ledger" {
 						owner = "999"
 					}
-					obj = &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "runtime-chain-runtime-state", Labels: map[string]string{"app": "chaimir", "module": "sandbox", "chaimir.io/sandbox-id": owner, "chaimir.io/volume": "runtime-chain-runtime-state"}}}
+					obj = &corev1.PersistentVolumeClaim{Name: "runtime-chain-runtime-state", Labels: map[string]string{"app": "chaimir", "module": "sandbox", "chaimir.io/sandbox-id": owner, "chaimir.io/volume": "runtime-chain-runtime-state"}}
 				}
 				if err := json.NewEncoder(w).Encode(obj); err != nil {
 					t.Error(err)
@@ -1377,7 +1383,7 @@ func TestPublicMaterialUploadToEnvironment(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			objects := &materialTestStore{}
-			svc := &Service{objectStorage: objects, materialFiles: storage.Service{DownloadGrantTTL: time.Minute, VirusScanMaxBytes: 1 << 20}, materialScanRequired: tc.scan, cfg: config.SandboxConfig{InitArchiveMaxBytes: tc.limit, InitArchiveMaxFiles: 10, InitArchiveMaxUnpackedBytes: tc.unpack}}
+			svc := &Service{objectStorage: objects, materialFiles: storage.Service{VirusScanMaxBytes: 1 << 20}, materialScanRequired: tc.scan, cfg: config.SandboxConfig{InitArchiveMaxBytes: tc.limit, InitArchiveMaxFiles: 10, InitArchiveMaxUnpackedBytes: tc.unpack}}
 			asset, err := svc.UploadPublicMaterial(ctx, tc.filename, bytes.NewReader(tc.data))
 			if !tc.ok {
 				if err == nil || objects.writes != 0 {
@@ -1622,7 +1628,7 @@ func TestRuntimeResetRejectsInvalidPlanBeforeDeletion(t *testing.T) {
 	o := testSnapshotOrchestrator(t, func(w http.ResponseWriter, r *http.Request) {
 		requests = append(requests, r.Method+" "+r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
-		status := metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}
+		status := metav1.Status{APIVersion: "v1", Kind: "Status", Status: "Success"}
 		if r.Method == http.MethodGet {
 			w.WriteHeader(http.StatusNotFound)
 			status.Reason, status.Code = metav1.StatusReasonNotFound, http.StatusNotFound
@@ -1642,15 +1648,15 @@ func TestRuntimeResetRejectsInvalidPlanBeforeDeletion(t *testing.T) {
 func TestPodReadinessReportsFailureBehindPendingPod(t *testing.T) {
 	plan := volumePodPlan(t)
 	client := fake.NewSimpleClientset(
-		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "chain-node", Namespace: plan.Sandbox.Namespace, UID: "pending"}},
-		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "chain-workspace", Namespace: plan.Sandbox.Namespace, UID: "failed"}, Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "fixture_failed"}},
+		&corev1.Pod{Name: "chain-node", Namespace: plan.Sandbox.Namespace, UID: "pending"},
+		&corev1.Pod{Name: "chain-workspace", Namespace: plan.Sandbox.Namespace, UID: "failed", Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "fixture_failed"}},
 	)
 	o := &K8sOrchestrator{cfg: config.SandboxConfig{ReadyPollIntervalSeconds: 1}}
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	err := o.waitPodsReady(ctx, client, []*corev1.Pod{
-		{ObjectMeta: metav1.ObjectMeta{Name: "chain-node", Namespace: plan.Sandbox.Namespace, UID: "pending"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "chain-workspace", Namespace: plan.Sandbox.Namespace, UID: "failed"}},
+		{Name: "chain-node", Namespace: plan.Sandbox.Namespace, UID: "pending"},
+		{Name: "chain-workspace", Namespace: plan.Sandbox.Namespace, UID: "failed"},
 	})
 	if err == nil || errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "chain-workspace") || !strings.Contains(err.Error(), "fixture_failed") {
 		t.Fatalf("pending Pod concealed another Pod's terminal failure: %v", err)
@@ -1945,14 +1951,14 @@ func TestVolumePersistenceRequiresARealSavePath(t *testing.T) {
 
 func TestPrepullTargetTracksClusterAndNodeIdentity(t *testing.T) {
 	ctx := context.Background()
-	cluster := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-1"}}
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "node-1"}}
+	cluster := &corev1.Namespace{Name: "kube-system", UID: "cluster-1"}
+	node := &corev1.Node{Name: "worker", UID: "node-1"}
 	cs := fake.NewSimpleClientset(cluster, node)
 	base, err := readPrepullTarget(ctx, cs, config.SandboxConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cs.CoreV1().Nodes().Update(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "node-2"}}, metav1.UpdateOptions{}); err != nil {
+	if _, err := cs.CoreV1().Nodes().Update(ctx, &corev1.Node{Name: "worker", UID: "node-2"}, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	replaced, err := readPrepullTarget(ctx, cs, config.SandboxConfig{})
@@ -1981,12 +1987,12 @@ func TestPreparationCleanupDoesNotStarvePrepullBehindNamespaceWait(t *testing.T)
 		w.Header().Set("Content-Type", "application/json")
 		if strings.Contains(r.URL.Path, "/daemonsets") {
 			close(prepullVisited)
-			json.NewEncoder(w).Encode(appsv1.DaemonSetList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSetList"}})
+			json.NewEncoder(w).Encode(appsv1.DaemonSetList{APIVersion: "apps/v1", Kind: "DaemonSetList"})
 			return
 		}
 		select {
 		case <-prepullVisited:
-			json.NewEncoder(w).Encode(corev1.NamespaceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NamespaceList"}})
+			json.NewEncoder(w).Encode(corev1.NamespaceList{APIVersion: "v1", Kind: "NamespaceList"})
 		case <-r.Context().Done():
 		}
 	})
@@ -2002,10 +2008,10 @@ func TestPreparationCleanupDoesNotStarvePrepullBehindNamespaceWait(t *testing.T)
 func TestPrepullTargetFiltersNodesAndNormalizesScheduling(t *testing.T) {
 	ctx := context.Background()
 	cs := fake.NewSimpleClientset(
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster"}},
-		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", UID: "node-1", Labels: map[string]string{"pool": "sandbox"}}},
-		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "cordoned", UID: "node-2"}, Spec: corev1.NodeSpec{Unschedulable: true}},
-		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "dedicated", UID: "node-3"}, Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: "reserved", Effect: corev1.TaintEffectNoSchedule}}}},
+		&corev1.Namespace{Name: "kube-system", UID: "cluster"},
+		&corev1.Node{Name: "worker", UID: "node-1", Labels: map[string]string{"pool": "sandbox"}},
+		&corev1.Node{Name: "cordoned", UID: "node-2", Spec: corev1.NodeSpec{Unschedulable: true}},
+		&corev1.Node{Name: "dedicated", UID: "node-3", Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: "reserved", Effect: corev1.TaintEffectNoSchedule}}}},
 	)
 	base, err := readPrepullTarget(ctx, cs, config.SandboxConfig{})
 	if err != nil || len(base.Nodes) != 1 || base.Nodes[0].Name != "worker" {
@@ -2016,15 +2022,16 @@ func TestPrepullTargetFiltersNodesAndNormalizesScheduling(t *testing.T) {
 		t.Fatalf("empty selector changed target: %v", err)
 	}
 	toleration := config.SandboxToleration{Key: "reserved", Operator: "Exists", Effect: "NoSchedule"}
-	cfg := config.SandboxConfig{SandboxNodeTolerations: []config.SandboxToleration{toleration}}
+	otherToleration := config.SandboxToleration{Key: "maintenance", Operator: "Exists", Effect: "NoSchedule"}
+	cfg := config.SandboxConfig{SandboxNodeTolerations: []config.SandboxToleration{toleration, otherToleration}}
 	allowed, err := readPrepullTarget(ctx, cs, cfg)
 	if err != nil || len(allowed.Nodes) != 2 {
 		t.Fatalf("tolerated node excluded: %+v %v", allowed, err)
 	}
-	cfg.SandboxNodeTolerations = append(cfg.SandboxNodeTolerations, toleration)
+	cfg.SandboxNodeTolerations = []config.SandboxToleration{otherToleration, toleration, toleration}
 	duplicate, err := readPrepullTarget(ctx, cs, cfg)
 	if err != nil || duplicate.Key != allowed.Key {
-		t.Fatalf("duplicate toleration changed target: %v", err)
+		t.Fatalf("reordering or duplicating tolerations changed target: %v", err)
 	}
 	cfg.SandboxNodeSelector = map[string]string{"pool": "missing"}
 	if _, err := readPrepullTarget(ctx, cs, cfg); err == nil {
@@ -2050,12 +2057,25 @@ func TestPrepullRequiresActualReadyPodOnEveryTarget(t *testing.T) {
 	}
 }
 
+func TestPrepullAffinitySelectsEachTargetByNativeNodeName(t *testing.T) {
+	target := PrepullTarget{Nodes: []PrepullNode{{Name: "first", UID: "1"}, {Name: "second", UID: "2"}}}
+	pod := corev1.Pod{Spec: corev1.PodSpec{Affinity: prepullTargetAffinity(target)}}
+	selector := nodeaffinity.GetRequiredNodeAffinity(&pod)
+	for _, name := range []string{"first", "second", "outside"} {
+		node := &corev1.Node{Name: name, Labels: map[string]string{"kubernetes.io/hostname": "first"}}
+		matched, err := selector.Match(node)
+		if err != nil || matched != (name != "outside") {
+			t.Fatalf("native node affinity for %s: matched=%v err=%v", name, matched, err)
+		}
+	}
+}
+
 func TestPrepullCleanupOwnsExactAttemptAndOriginalDeadline(t *testing.T) {
 	for _, foreign := range []bool{false, true} {
 		t.Run(fmt.Sprint(foreign), func(t *testing.T) {
 			attempt := CompositionPrepull{AttemptID: "attempt-1", TargetKey: strings.Repeat("a", 64), CompositionDigest: "sha256:" + strings.Repeat("b", 64), StartedAt: time.Now().Add(-time.Hour)}
 			originalDeadline := attempt.StartedAt.Add(20 * time.Minute)
-			object := appsv1.DaemonSet{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSet"}, ObjectMeta: prepullObjectMeta(attempt, "prepull", originalDeadline)}
+			object := appsv1.DaemonSet{APIVersion: "apps/v1", Kind: "DaemonSet", ObjectMeta: prepullObjectMeta(attempt, "prepull", originalDeadline)}
 			object.UID, object.ResourceVersion, object.Generation = "owned-uid", "7", 1
 			if foreign {
 				object.Annotations["chaimir.io/prepull-target"] = strings.Repeat("c", 64)
@@ -2116,7 +2136,7 @@ func TestClonePublicMaterialVerifiesBytesBeforeReuseOrWrite(t *testing.T) {
 		{"empty", 789, nil, int64(len(data)), "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			objects := &materialTestStore{bucket: source.Bucket, key: source.Key, initArchiveStorage: initArchiveStorage{data: tc.sourceData}}
+			objects := &materialTestStore{bucket: source.Bucket, key: source.Key, data: tc.sourceData}
 			ref, err := storage.CopyPublicMaterial(t.Context(), objects, source, 456, tc.target, "attach", tc.limit)
 			if (err == nil) != (tc.wantRef != "") || ref != tc.wantRef || objects.writes != tc.writes {
 				t.Fatalf("ref=%q writes=%d err=%v", ref, objects.writes, err)
@@ -2158,5 +2178,50 @@ func TestFreezeVerifiesPublicMaterialsBeforeRegistry(t *testing.T) {
 				t.Fatalf("reads=%d entered=%t err=%v", objects.reads, store.entered, err)
 			}
 		})
+	}
+}
+
+func TestArchivePathsUsePortableRelativePathRules(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+		ok   bool
+	}{
+		{name: "lesson/./main.go", want: "lesson/main.go", ok: true},
+		{name: "lesson/../main.go", want: "main.go", ok: true},
+		{name: "../secret", ok: false},
+		{name: `..\secret`, ok: false},
+		{name: `/absolute`, ok: false},
+		{name: `C:\secret`, ok: false},
+		{name: "", ok: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := upload.SafeArchiveEntryName(tc.name, nil)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("SafeArchiveEntryName(%q) = (%q, %t), want (%q, %t)", tc.name, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{name: ".", want: true},
+		{name: "lesson", want: true},
+		{name: "../secret", want: false},
+		{name: `/absolute`, want: false},
+		{name: `C:\secret`, want: false},
+		{name: "", want: false},
+	} {
+		t.Run("directory/"+tc.name, func(t *testing.T) {
+			if got := upload.SafeArchiveDirectoryName(tc.name); got != tc.want {
+				t.Fatalf("SafeArchiveDirectoryName(%q) = %t, want %t", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	if _, ok := upload.SafeArchiveEntryName("lesson/main.go", map[string]struct{}{"lesson/main.go": {}}); ok {
+		t.Fatal("duplicate normalized archive member was accepted")
 	}
 }

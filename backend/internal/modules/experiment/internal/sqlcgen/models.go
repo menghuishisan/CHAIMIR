@@ -9,23 +9,21 @@ import (
 )
 
 type Experiment struct {
-	ID              int64              `json:"id"`
-	TenantID        int64              `json:"tenant_id"`
-	CourseID        pgtype.Int8        `json:"course_id"`
-	AuthorID        int64              `json:"author_id"`
-	TemplateRef     pgtype.Text        `json:"template_ref"`
-	TemplateVersion pgtype.Text        `json:"template_version"`
-	Name            string             `json:"name"`
-	Description     string             `json:"description"`
-	Components      []byte             `json:"components"`
-	CollabMode      int16              `json:"collab_mode"`
-	GroupConfig     []byte             `json:"group_config"`
-	RequireReport   bool               `json:"require_report"`
-	WizardStep      int16              `json:"wizard_step"`
-	Status          int16              `json:"status"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
+	ID             int64              `json:"id"`
+	TenantID       int64              `json:"tenant_id"`
+	CourseID       pgtype.Int8        `json:"course_id"`
+	AuthorID       int64              `json:"author_id"`
+	TemplateItemID pgtype.Int8        `json:"template_item_id"`
+	Name           string             `json:"name"`
+	Description    string             `json:"description"`
+	Components     []byte             `json:"components"`
+	CollabMode     int16              `json:"collab_mode"`
+	GroupConfig    []byte             `json:"group_config"`
+	RequireReport  bool               `json:"require_report"`
+	WizardStep     int16              `json:"wizard_step"`
+	Status         int16              `json:"status"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 }
 
 type ExperimentEventOutbox struct {
@@ -34,32 +32,40 @@ type ExperimentEventOutbox struct {
 	ExperimentID  int64              `json:"experiment_id"`
 	AggregateID   int64              `json:"aggregate_id"`
 	EventRevision int64              `json:"event_revision"`
-	Subject       string             `json:"subject"`
+	Subject       int16              `json:"subject"`
 	Payload       []byte             `json:"payload"`
-	TraceID       string             `json:"trace_id"`
-	OccurredAt    pgtype.Timestamptz `json:"occurred_at"`
 	Status        int16              `json:"status"`
 	RetryCount    int32              `json:"retry_count"`
 	LastError     pgtype.Text        `json:"last_error"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 	LeaseToken    string             `json:"lease_token"`
 	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
 }
 
 type ExperimentGroup struct {
-	ID           int64              `json:"id"`
-	TenantID     int64              `json:"tenant_id"`
-	ExperimentID int64              `json:"experiment_id"`
-	Name         string             `json:"name"`
-	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	ID           int64  `json:"id"`
+	TenantID     int64  `json:"tenant_id"`
+	ExperimentID int64  `json:"experiment_id"`
+	Name         string `json:"name"`
+}
+
+type ExperimentInstance struct {
+	ID             int64              `json:"id"`
+	TenantID       int64              `json:"tenant_id"`
+	ExperimentID   int64              `json:"experiment_id"`
+	OwnerAccountID int64              `json:"owner_account_id"`
+	GroupID        pgtype.Int8        `json:"group_id"`
+	GenerationID   int64              `json:"generation_id"`
+	SandboxRefs    []byte             `json:"sandbox_refs"`
+	SimSessionRefs []byte             `json:"sim_session_refs"`
+	Status         int16              `json:"status"`
+	StartedAt      pgtype.Timestamptz `json:"started_at"`
+	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
+	LastActiveAt   pgtype.Timestamptz `json:"last_active_at"`
 }
 
 type GroupMember struct {
-	ID        int64              `json:"id"`
-	TenantID  int64              `json:"tenant_id"`
-	GroupID   int64              `json:"group_id"`
-	StudentID int64              `json:"student_id"`
-	Role      string             `json:"role"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	TenantID  int64  `json:"tenant_id"`
+	GroupID   int64  `json:"group_id"`
+	StudentID int64  `json:"student_id"`
+	Role      string `json:"role"`
 }

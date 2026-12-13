@@ -1,7 +1,7 @@
 import { ApiClient, encodePathSegment } from '../client'
 import type { AttachmentResponse } from '../client'
 import type { PaginatedResponse } from '../types/common'
-import type { TransferChannel, TransferStatus } from '../constants/transfer'
+import type { TransferStatus } from '../constants/transfer'
 import type { TransferTask } from '../types/transfer'
 import type { StorageApi } from './storage'
 
@@ -15,14 +15,13 @@ export class TransferApi {
    */
   constructor(
     private client: ApiClient,
-    private storage: StorageApi,
+    private storage: StorageApi
   ) {}
 
   /**
-   * listTasks 查询当前账号可见的导入导出任务。
+   * listTasks 查询当前账号可见的导出任务。
    */
   async listTasks(params?: {
-    channel?: TransferChannel
     status?: TransferStatus
     page?: number
     size?: number
@@ -35,7 +34,9 @@ export class TransferApi {
    * 取件经统一文件服务，文件名取自其响应头(后端已做单段化)，与全站其他下载同一条通道。
    */
   async downloadArtifact(taskId: string): Promise<AttachmentResponse> {
-    const { token } = await this.client.post<{ token: string }>(`/transfer/tasks/${encodePathSegment(taskId)}/download-grant`)
+    const { token } = await this.client.post<{ token: string }>(
+      `/transfer/tasks/${encodePathSegment(taskId)}/download-grant`
+    )
     return this.storage.consumeGrant(token)
   }
 }

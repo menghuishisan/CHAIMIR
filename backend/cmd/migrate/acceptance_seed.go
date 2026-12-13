@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -16,6 +17,7 @@ import (
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
+	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
@@ -26,116 +28,88 @@ import (
 
 // acceptanceSeedIDs 统一管理验收数据固定 ID,保证重复运行更新同一批数据。
 type acceptanceSeedIDs struct {
-	TenantID               int64
-	TenantIsolation        int64
-	DepartmentCS           int64
-	DepartmentSec          int64
-	DepartmentIsolation    int64
-	MajorChain             int64
-	MajorSecurity          int64
-	MajorIsolation         int64
-	ClassChain             int64
-	ClassSecurity          int64
-	ClassIsolation         int64
-	SchoolAdmin            int64
-	TeacherMain            int64
-	TeacherAssist          int64
-	TeacherIsolation       int64
-	StudentA               int64
-	StudentB               int64
-	StudentC               int64
-	StudentIsolation       int64
-	AuthSession            int64
-	Runtime                int64
-	RuntimeImage           int64
-	Sandbox                int64
-	SandboxEvent           int64
-	SandboxContestSolve    int64
-	SandboxBattle          int64
-	Judger                 int64
-	JudgerOnchain          int64
-	JudgeTask              int64
-	JudgeResult            int64
-	ContestJudgeTask       int64
-	ContestJudgeResult     int64
-	BattleJudgeTask        int64
-	BattleJudgeResult      int64
-	ContentCat             int64
-	ContentLab             int64
-	ContentContest         int64
-	ContentBattle          int64
-	ContentVuln            int64
-	ContentTheory          int64
-	Paper                  int64
-	Course                 int64
-	ChapterIntro           int64
-	ChapterLab             int64
-	LessonIntro            int64
-	LessonLab              int64
-	Assignment             int64
-	AssignmentItem         int64
-	SubmissionA            int64
-	DraftB                 int64
-	ProgressA              int64
-	Discussion             int64
-	CourseNotice           int64
-	CourseReview           int64
-	GradeWeight            int64
-	CourseGradeA           int64
-	Experiment             int64
-	ExperimentGroup        int64
-	GroupMemberA           int64
-	GroupMemberB           int64
-	ExperimentInstance     int64
-	CheckpointResult       int64
-	ExperimentReport       int64
-	SimSession             int64
-	SimAction              int64
-	SimShare               int64
-	Contest                int64
-	ContestProblem         int64
-	TeamA                  int64
-	TeamAMember            int64
-	SolveSubmission        int64
-	LadderRank             int64
-	ResultSnapshot         int64
-	VulnSource             int64
-	VulnProblem            int64
-	SystemAnnouncement     int64
-	NotificationA          int64
-	PreferenceA            int64
-	AnnouncementReadA      int64
-	GradeLevel             int64
-	Semester               int64
-	GradeReview            int64
-	GradeAppeal            int64
-	AcademicWarning        int64
-	Transcript             int64
-	AlertRule              int64
-	AlertEvent             int64
-	Statistics             int64
-	BackupRecord           int64
-	TransferTask           int64
-	AuditEntry             int64
-	ApplicationPending     int64
-	ApplicationRejected    int64
-	ApplicationApproved    int64
-	BattleContest          int64
-	BattleContestProblem   int64
-	BattleTeamA            int64
-	BattleTeamAMember      int64
-	BattleTeamB            int64
-	BattleTeamBMember      int64
-	BattleEntryA           int64
-	BattleEntryB           int64
-	BattleMatch            int64
-	BattleLadderRankA      int64
-	BattleLadderRankB      int64
-	ExperimentJudgeTaskA   int64
-	ExperimentJudgeResultA int64
-	ExperimentJudgeTaskB   int64
-	ExperimentJudgeResultB int64
-	ExperimentEventOutbox  int64
+	TenantID              int64
+	TenantIsolation       int64
+	DepartmentCS          int64
+	DepartmentSec         int64
+	DepartmentIsolation   int64
+	MajorChain            int64
+	MajorSecurity         int64
+	MajorIsolation        int64
+	ClassChain            int64
+	ClassSecurity         int64
+	ClassIsolation        int64
+	SchoolAdmin           int64
+	TeacherMain           int64
+	TeacherAssist         int64
+	TeacherIsolation      int64
+	StudentA              int64
+	StudentB              int64
+	StudentC              int64
+	StudentIsolation      int64
+	AuthSession           int64
+	Runtime               int64
+	RuntimeImage          int64
+	Sandbox               int64
+	SandboxContestSolve   int64
+	SandboxBattle         int64
+	Judger                int64
+	JudgerOnchain         int64
+	JudgeTask             int64
+	ContestJudgeTask      int64
+	BattleJudgeTask       int64
+	ContentCat            int64
+	ContentLab            int64
+	ContentContest        int64
+	ContentBattle         int64
+	ContentVuln           int64
+	ContentTheory         int64
+	Paper                 int64
+	Course                int64
+	ChapterIntro          int64
+	ChapterLab            int64
+	LessonIntro           int64
+	LessonLab             int64
+	Assignment            int64
+	AssignmentItemSeq     int32
+	SubmissionA           int64
+	Discussion            int64
+	CourseNotice          int64
+	Experiment            int64
+	ExperimentGroup       int64
+	ExperimentInstance    int64
+	SimSession            int64
+	Contest               int64
+	TeamA                 int64
+	SolveSubmission       int64
+	VulnSource            int64
+	VulnProblem           int64
+	SystemAnnouncement    int64
+	NotificationA         int64
+	GradeLevel            int64
+	Semester              int64
+	GradeReview           int64
+	GradeAppeal           int64
+	Transcript            int64
+	AlertRule             int64
+	AlertEvent            int64
+	BackupRecord          int64
+	TransferTask          int64
+	AuditEntry            int64
+	ApplicationPending    int64
+	ApplicationRejected   int64
+	ApplicationApproved   int64
+	BattleContest         int64
+	BattleTeamA           int64
+	BattleTeamB           int64
+	BattleEntryA          int64
+	BattleEntryB          int64
+	BattleMatch           int64
+	ExperimentJudgeTaskA  int64
+	ExperimentJudgeTaskB  int64
+	CheckpointSubmissionA int64
+	CheckpointSubmissionB int64
+	ExperimentEventOutbox int64
 }
 
 var acceptanceIDs = acceptanceSeedIDs{
@@ -146,48 +120,47 @@ var acceptanceIDs = acceptanceSeedIDs{
 	SchoolAdmin: 910000000000000101, TeacherMain: 910000000000000102, TeacherAssist: 910000000000000103, TeacherIsolation: 910000000000000104,
 	StudentA: 910000000000000201, StudentB: 910000000000000202, StudentC: 910000000000000203, StudentIsolation: 910000000000000204, AuthSession: 910000000000000301,
 	Runtime: 910000000000001001, RuntimeImage: 910000000000001002,
-	Sandbox: 910000000000001021, SandboxEvent: 910000000000001023,
+	Sandbox:             910000000000001021,
 	SandboxContestSolve: 910000000000001031, SandboxBattle: 910000000000001041,
-	Judger: platformJudgerID("testcase-evm"), JudgerOnchain: platformJudgerID("onchain-assert"), JudgeTask: 910000000000002011, JudgeResult: 910000000000002012,
-	ContestJudgeTask: 910000000000002015, ContestJudgeResult: 910000000000002016,
-	BattleJudgeTask: 910000000000002013, BattleJudgeResult: 910000000000002014,
-	ContentCat: 910000000000004001, ContentLab: 910000000000004011, ContentContest: 910000000000004012, ContentBattle: 910000000000004014, ContentVuln: 910000000000004015, ContentTheory: 910000000000004013, Paper: 910000000000004021,
+	Judger: platformJudgerID("testcase-evm"), JudgerOnchain: platformJudgerID("onchain-assert"), JudgeTask: 910000000000002011,
+	ContestJudgeTask: 910000000000002015,
+	BattleJudgeTask:  910000000000002013,
+	ContentCat:       910000000000004001, ContentLab: 910000000000004011, ContentContest: 910000000000004012, ContentBattle: 910000000000004014, ContentVuln: 910000000000004015, ContentTheory: 910000000000004013, Paper: 910000000000004021,
 	Course: 910000000000005001, ChapterIntro: 910000000000005011, ChapterLab: 910000000000005012, LessonIntro: 910000000000005021, LessonLab: 910000000000005022,
-	Assignment: 910000000000005031, AssignmentItem: 910000000000005032, SubmissionA: 910000000000005041, DraftB: 910000000000005042, ProgressA: 910000000000005043,
-	Discussion: 910000000000005044, CourseNotice: 910000000000005045, CourseReview: 910000000000005046, GradeWeight: 910000000000005047, CourseGradeA: 910000000000005048,
-	Experiment: 910000000000006001, ExperimentGroup: 910000000000006011, GroupMemberA: 910000000000006012, GroupMemberB: 910000000000006013,
-	ExperimentInstance: 910000000000006021, CheckpointResult: 910000000000006022, ExperimentReport: 910000000000006023,
-	SimSession: 910000000000007001, SimAction: 910000000000007002, SimShare: 910000000000007004,
-	Contest: 910000000000008001, ContestProblem: 910000000000008002, TeamA: 910000000000008011, TeamAMember: 910000000000008012, SolveSubmission: 910000000000008021,
-	LadderRank: 910000000000008031, ResultSnapshot: 910000000000008032, VulnSource: 910000000000008041, VulnProblem: 910000000000008042,
-	SystemAnnouncement: 910000000000010001, NotificationA: 910000000000010011, PreferenceA: 910000000000010012, AnnouncementReadA: 910000000000010013,
+	Assignment: 910000000000005031, AssignmentItemSeq: 1, SubmissionA: 910000000000005041,
+	Discussion: 910000000000005044, CourseNotice: 910000000000005045,
+	Experiment: 910000000000006001, ExperimentGroup: 910000000000006011,
+	ExperimentInstance: 910000000000006021,
+	SimSession:         910000000000007001,
+	Contest:            910000000000008001, TeamA: 910000000000008011, SolveSubmission: 910000000000008021,
+	SystemAnnouncement: 910000000000010001, NotificationA: 910000000000010011,
 	GradeLevel: 910000000000011001, Semester: 910000000000011002, GradeReview: 910000000000011003, GradeAppeal: 910000000000011004,
-	AcademicWarning: 910000000000011005, Transcript: 910000000000011006,
-	AlertRule: 910000000000012002, AlertEvent: 910000000000012003, Statistics: 910000000000012004, BackupRecord: 910000000000012005,
+	Transcript: 910000000000011006,
+	AlertRule:  910000000000012002, AlertEvent: 910000000000012003, BackupRecord: 910000000000012005,
 	TransferTask:       910000000000013001,
 	AuditEntry:         910000000000099001,
 	ApplicationPending: 910000000000014001, ApplicationRejected: 910000000000014002, ApplicationApproved: 910000000000014003,
-	BattleContest: 910000000000008101, BattleContestProblem: 910000000000008102,
-	BattleTeamA: 910000000000008111, BattleTeamAMember: 910000000000008112,
-	BattleTeamB: 910000000000008113, BattleTeamBMember: 910000000000008114,
-	BattleEntryA: 910000000000008121, BattleEntryB: 910000000000008122, BattleMatch: 910000000000008131,
-	BattleLadderRankA: 910000000000008141, BattleLadderRankB: 910000000000008142,
-	ExperimentJudgeTaskA: 910000000000006031, ExperimentJudgeResultA: 910000000000006032,
-	ExperimentJudgeTaskB: 910000000000006033, ExperimentJudgeResultB: 910000000000006034,
+	BattleContest: 910000000000008101,
+	BattleTeamA:   910000000000008111,
+	BattleTeamB:   910000000000008113,
+	BattleEntryA:  910000000000008121, BattleEntryB: 910000000000008122, BattleMatch: 910000000000008131,
+	ExperimentJudgeTaskA:  910000000000006031,
+	ExperimentJudgeTaskB:  910000000000006033,
+	CheckpointSubmissionA: 910000000000006041,
+	CheckpointSubmissionB: 910000000000006043,
 	ExperimentEventOutbox: 910000000000006035,
 }
 
 type acceptanceAccount struct {
-	TenantID       int64
-	ID             int64
-	Phone          string
-	Name           string
-	No             string
-	BaseIdentity   int16
-	OrgID          int64
-	EnrollmentYear int16
-	Title          string
-	Roles          []int16
+	TenantID     int64
+	ID           int64
+	Phone        string
+	Name         string
+	No           string
+	BaseIdentity int16
+	OrgID        int64
+	Title        string
+	Roles        []int16
 }
 
 // seedAcceptance 写入受控验收测试所需的真实业务夹具数据。
@@ -249,7 +222,7 @@ func seedAcceptance(ctx context.Context, cfg *config.AcceptanceSeedConfig) error
 	if err != nil {
 		return err
 	}
-	if err := seedAcceptanceBusiness(ctx, database, env, includeIsolationTenant, replayRef, cfg.ObjectStorage.BucketReport, materialRefs); err != nil {
+	if err := seedAcceptanceBusiness(ctx, database, env, includeIsolationTenant, replayRef, cfg.ObjectStorage.BucketReport, materialRefs, cfg.IdentityKeys); err != nil {
 		if cleanupErr := objectStore.Delete(ctx, cfg.ObjectStorage.BucketReport, replayKey); cleanupErr != nil {
 			return fmt.Errorf("写入验收业务数据失败: %w; 清理回放对象失败: %w", err, cleanupErr)
 		}
@@ -1008,10 +981,10 @@ func acceptanceBattleReplayArchive(artifactAHash, artifactBHash string) map[stri
 		"version":    1,
 		"match_id":   ids.Format(acceptanceIDs.BattleMatch),
 		"task_id":    ids.Format(acceptanceIDs.BattleJudgeTask),
-		"source_ref": "contest:2026:battle:acceptance-001",
+		"source_ref": acceptanceContestSource("battle", acceptanceIDs.BattleMatch),
 		"initial_state": map[string]any{
 			"contest_id":  ids.Format(acceptanceIDs.BattleContest),
-			"problem_id":  ids.Format(acceptanceIDs.BattleContestProblem),
+			"problem_seq": 1,
 			"battle_rule": 1,
 			"entry_a":     map[string]any{"role": 2, "version_no": 1, "artifact_hash": artifactAHash},
 			"entry_b":     map[string]any{"role": 1, "version_no": 1, "artifact_hash": artifactBHash},
@@ -1073,21 +1046,25 @@ func seedAcceptanceTenant(ctx context.Context, database *db.DB, includeIsolation
 			}{acceptanceIDs.TenantIsolation, "acceptance-isolation", "华南链安实验学院", "华南链安实验学院"})
 		}
 		for _, tenant := range tenants {
-			if _, err := tx.Exec(ctx, `
-INSERT INTO tenant (id, code, name, type, status, deploy_mode, display_name, feature_flags, auth_mode, enable_activation_code)
-VALUES ($1, $2, $3, 3, 1, $5, $4, '{"modules":["teaching","experiment","contest"]}'::jsonb, 1, false)
+			tag, err := tx.Exec(ctx, `
+INSERT INTO tenant (id, code, name, type, status, deploy_mode, display_name, enabled_modules, auth_mode, enable_activation_code)
+VALUES ($1, $2, $3, 3, 1, $5, $4, ARRAY['teaching','experiment','contest'], 1, false)
 ON CONFLICT (id) DO UPDATE SET
 	code = EXCLUDED.code,
 	name = EXCLUDED.name,
 	type = EXCLUDED.type,
 	status = EXCLUDED.status,
-	deploy_mode = EXCLUDED.deploy_mode,
 	display_name = EXCLUDED.display_name,
-	feature_flags = EXCLUDED.feature_flags,
+	enabled_modules = EXCLUDED.enabled_modules,
 	auth_mode = EXCLUDED.auth_mode,
 	enable_activation_code = EXCLUDED.enable_activation_code,
-			updated_at = now()`, tenant.id, tenant.code, tenant.name, tenant.displayName, deployMode); err != nil {
+			updated_at = now()
+WHERE tenant.deploy_mode = EXCLUDED.deploy_mode`, tenant.id, tenant.code, tenant.name, tenant.displayName, deployMode)
+			if err != nil {
 				return err
+			}
+			if tag.RowsAffected() != 1 {
+				return fmt.Errorf("验收租户 %d 已使用不同部署模式初始化", tenant.id)
 			}
 		}
 		return nil
@@ -1115,9 +1092,9 @@ func seedAcceptanceOrg(ctx context.Context, database *db.DB, includeIsolation bo
 				sql  string
 				args []any
 			}{
-				{`INSERT INTO department (id, tenant_id, name, code) VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, code=EXCLUDED.code, deleted_at=NULL`, []any{org.departmentID, org.tenantID, org.department, org.departmentCode}},
-				{`INSERT INTO major (id, tenant_id, department_id, name) VALUES ($1,$2,$3,$4) ON CONFLICT (id) DO UPDATE SET department_id=EXCLUDED.department_id, name=EXCLUDED.name, deleted_at=NULL`, []any{org.majorID, org.tenantID, org.departmentID, org.major}},
-				{`INSERT INTO class (id, tenant_id, major_id, name, enrollment_year, status) VALUES ($1,$2,$3,$4,2026,1) ON CONFLICT (id) DO UPDATE SET major_id=EXCLUDED.major_id, name=EXCLUDED.name, enrollment_year=EXCLUDED.enrollment_year, status=EXCLUDED.status, deleted_at=NULL`, []any{org.classID, org.tenantID, org.majorID, org.className}},
+				{`INSERT INTO organization_unit (id, tenant_id, kind, name, code) VALUES ($1,$2,1,$3,$4) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, code=EXCLUDED.code, is_deleted=false`, []any{org.departmentID, org.tenantID, org.department, org.departmentCode}},
+				{`INSERT INTO organization_unit (id, tenant_id, kind, parent_id, name) VALUES ($1,$2,2,$3,$4) ON CONFLICT (id) DO UPDATE SET parent_id=EXCLUDED.parent_id, name=EXCLUDED.name, is_deleted=false`, []any{org.majorID, org.tenantID, org.departmentID, org.major}},
+				{`INSERT INTO organization_unit (id, tenant_id, kind, parent_id, name, enrollment_year, status) VALUES ($1,$2,3,$3,$4,2026,1) ON CONFLICT (id) DO UPDATE SET parent_id=EXCLUDED.parent_id, name=EXCLUDED.name, enrollment_year=EXCLUDED.enrollment_year, status=EXCLUDED.status, is_deleted=false`, []any{org.classID, org.tenantID, org.majorID, org.className}},
 			}
 			for _, stmt := range statements {
 				if _, err := tx.Exec(ctx, stmt.sql, stmt.args...); err != nil {
@@ -1143,14 +1120,14 @@ func seedAcceptanceAccounts(ctx context.Context, database *db.DB, initialPasswor
 		{TenantID: acceptanceIDs.TenantID, ID: acceptanceIDs.SchoolAdmin, Phone: "13900001001", Name: "林明远", No: "T20260001", BaseIdentity: identity.BaseIdentityTeacher, OrgID: acceptanceIDs.DepartmentCS, Title: "教学副院长", Roles: []int16{contracts.RoleNumTeacher, contracts.RoleNumSchoolAdmin}},
 		{TenantID: acceptanceIDs.TenantID, ID: acceptanceIDs.TeacherMain, Phone: "13900001002", Name: "周子衡", No: "T20260002", BaseIdentity: identity.BaseIdentityTeacher, OrgID: acceptanceIDs.DepartmentCS, Title: "副教授", Roles: []int16{contracts.RoleNumTeacher}},
 		{TenantID: acceptanceIDs.TenantID, ID: acceptanceIDs.TeacherAssist, Phone: "13900001003", Name: "陈若水", No: "T20260003", BaseIdentity: identity.BaseIdentityTeacher, OrgID: acceptanceIDs.DepartmentSec, Title: "讲师", Roles: []int16{contracts.RoleNumTeacher}},
-		{TenantID: acceptanceIDs.TenantID, ID: acceptanceIDs.StudentA, Phone: "13900002001", Name: "赵一航", No: "S20260001", BaseIdentity: identity.BaseIdentityStudent, OrgID: acceptanceIDs.ClassChain, EnrollmentYear: 2026, Roles: []int16{contracts.RoleNumStudent}},
-		{TenantID: acceptanceIDs.TenantID, ID: acceptanceIDs.StudentB, Phone: "13900002002", Name: "钱思源", No: "S20260002", BaseIdentity: identity.BaseIdentityStudent, OrgID: acceptanceIDs.ClassChain, EnrollmentYear: 2026, Roles: []int16{contracts.RoleNumStudent}},
-		{TenantID: acceptanceIDs.TenantID, ID: acceptanceIDs.StudentC, Phone: "13900002003", Name: "孙明珂", No: "S20260003", BaseIdentity: identity.BaseIdentityStudent, OrgID: acceptanceIDs.ClassSecurity, EnrollmentYear: 2026, Roles: []int16{contracts.RoleNumStudent}},
+		{TenantID: acceptanceIDs.TenantID, ID: acceptanceIDs.StudentA, Phone: "13900002001", Name: "赵一航", No: "S20260001", BaseIdentity: identity.BaseIdentityStudent, OrgID: acceptanceIDs.ClassChain, Roles: []int16{contracts.RoleNumStudent}},
+		{TenantID: acceptanceIDs.TenantID, ID: acceptanceIDs.StudentB, Phone: "13900002002", Name: "钱思源", No: "S20260002", BaseIdentity: identity.BaseIdentityStudent, OrgID: acceptanceIDs.ClassChain, Roles: []int16{contracts.RoleNumStudent}},
+		{TenantID: acceptanceIDs.TenantID, ID: acceptanceIDs.StudentC, Phone: "13900002003", Name: "孙明珂", No: "S20260003", BaseIdentity: identity.BaseIdentityStudent, OrgID: acceptanceIDs.ClassSecurity, Roles: []int16{contracts.RoleNumStudent}},
 	}
 	if includeIsolation {
 		accounts = append(accounts,
 			acceptanceAccount{TenantID: acceptanceIDs.TenantIsolation, ID: acceptanceIDs.TeacherIsolation, Phone: "13900001002", Name: "周子衡（隔离租户）", No: "T20260002-I", BaseIdentity: identity.BaseIdentityTeacher, OrgID: acceptanceIDs.DepartmentIsolation, Title: "副教授", Roles: []int16{contracts.RoleNumTeacher}},
-			acceptanceAccount{TenantID: acceptanceIDs.TenantIsolation, ID: acceptanceIDs.StudentIsolation, Phone: "13900002001", Name: "赵一航（隔离租户）", No: "S20260001-I", BaseIdentity: identity.BaseIdentityStudent, OrgID: acceptanceIDs.ClassIsolation, EnrollmentYear: 2026, Roles: []int16{contracts.RoleNumStudent}},
+			acceptanceAccount{TenantID: acceptanceIDs.TenantIsolation, ID: acceptanceIDs.StudentIsolation, Phone: "13900002001", Name: "赵一航（隔离租户）", No: "S20260001-I", BaseIdentity: identity.BaseIdentityStudent, OrgID: acceptanceIDs.ClassIsolation, Roles: []int16{contracts.RoleNumStudent}},
 		)
 	}
 	for _, account := range accounts {
@@ -1178,30 +1155,18 @@ func ensureAcceptanceAccount(ctx context.Context, database *db.DB, tenantID int6
 		return err
 	}
 	return database.WithTenantTxID(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
-INSERT INTO account (id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, activated_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,2,false,now())
-ON CONFLICT (id) DO UPDATE SET phone_enc=EXCLUDED.phone_enc, phone_hash=EXCLUDED.phone_hash, password_hash=EXCLUDED.password_hash, name=EXCLUDED.name, base_identity=EXCLUDED.base_identity, status=EXCLUDED.status, must_change_pwd=EXCLUDED.must_change_pwd, activated_at=EXCLUDED.activated_at, deleted_at=NULL, updated_at=now()`,
-			account.ID, tenantID, phoneEnc, phoneHash, passwordHash, account.Name, account.BaseIdentity); err != nil {
-			return err
-		}
-		for i, role := range account.Roles {
-			if err := upsertAccountRole(ctx, tx, tenantID, account.ID, role, acceptanceRoleID(account.ID, i)); err != nil {
-				return err
-			}
-		}
 		_, err := tx.Exec(ctx, `
-INSERT INTO account_profile (account_id, tenant_id, no, org_id, enrollment_year, title)
-VALUES ($1,$2,$3,$4,$5,$6)
-ON CONFLICT (account_id) DO UPDATE SET no=EXCLUDED.no, org_id=EXCLUDED.org_id, enrollment_year=EXCLUDED.enrollment_year, title=EXCLUDED.title`,
-			account.ID, tenantID, account.No, account.OrgID, nullInt16(account.EnrollmentYear), account.Title)
+			INSERT INTO account (id,tenant_id,phone_enc,phone_hash,password_hash,name,base_identity,status,must_change_pwd,activated_at,is_school_admin,no,org_unit_id,title)
+VALUES ($1,$2,$3,$4,$5,$6,$7::smallint,2,false,now(),$8,$9,$10,CASE WHEN $7::smallint=2 THEN $11::text END)
+ON CONFLICT (id) DO UPDATE SET phone_enc=EXCLUDED.phone_enc,phone_hash=EXCLUDED.phone_hash,password_hash=EXCLUDED.password_hash,name=EXCLUDED.name,base_identity=EXCLUDED.base_identity,status=EXCLUDED.status,must_change_pwd=EXCLUDED.must_change_pwd,activated_at=EXCLUDED.activated_at,is_school_admin=EXCLUDED.is_school_admin,no=EXCLUDED.no,org_unit_id=EXCLUDED.org_unit_id,title=EXCLUDED.title`,
+			account.ID, tenantID, phoneEnc, phoneHash, passwordHash, account.Name, account.BaseIdentity, slices.Contains(account.Roles, contracts.RoleNumSchoolAdmin), account.No, account.OrgID, pgtypex.Text(account.Title))
 		return err
 	})
 }
 
 // seedAcceptanceAuthSession 写入一条已吊销会话,用于会话列表和非法 Refresh 测试。
 func seedAcceptanceAuthSession(ctx context.Context, database *db.DB, hmacKey []byte) error {
-	refreshHash, err := crypto.HMACHash(hmacKey, "acceptance-revoked-refresh-token")
+	refreshHash, err := crypto.HMACSHA256(hmacKey, "acceptance-revoked-refresh-token")
 	if err != nil {
 		return err
 	}
@@ -1213,11 +1178,6 @@ ON CONFLICT (id) DO UPDATE SET refresh_token_hash=EXCLUDED.refresh_token_hash, d
 			acceptanceIDs.AuthSession, acceptanceIDs.TenantID, acceptanceIDs.StudentA, refreshHash)
 		return err
 	})
-}
-
-// acceptanceRoleID 按账号固定 ID 派生角色行 ID,避免相邻账号之间发生主键碰撞。
-func acceptanceRoleID(accountID int64, index int) int64 {
-	return accountID*10 + int64(index+1)
 }
 
 type acceptanceEnvironments struct {
@@ -1243,7 +1203,7 @@ func prepareAcceptanceEnvironments(ctx context.Context, database *db.DB, cfg con
 		}
 		*item.out = snapshot
 	}
-	err := judge.NewStore(database).PlatformTx(ctx, func(ctx context.Context, tx judge.TxStore) error {
+	err := judge.NewStore(database, sandbox.NewCompositionReader(store)).PlatformTx(ctx, func(ctx context.Context, tx judge.TxStore) error {
 		for _, item := range []struct {
 			code string
 			out  *judge.JudgeInputSnapshot
@@ -1264,14 +1224,21 @@ func prepareAcceptanceEnvironments(ctx context.Context, database *db.DB, cfg con
 }
 
 // seedAcceptanceBusiness 写入跨模块验收业务数据。
-func seedAcceptanceBusiness(ctx context.Context, database *db.DB, env acceptanceEnvironments, includeIsolation bool, replayRef, reportBucket string, refs acceptanceMaterialRefs) error {
+func seedAcceptanceBusiness(ctx context.Context, database *db.DB, env acceptanceEnvironments, includeIsolation bool, replayRef, reportBucket string, refs acceptanceMaterialRefs, keys config.IdentityKeys) error {
 	if includeIsolation {
-		if err := database.WithPrivilegedModuleTx(ctx, "identity", seedApplicationRows); err != nil {
+		cipher, err := identity.NewPhoneCipher(keys.EncryptionKey)
+		if err != nil {
+			return err
+		}
+		if err := database.WithPrivilegedModuleTx(ctx, "identity", func(ctx context.Context, tx pgx.Tx) error {
+			return seedApplicationRows(ctx, tx, cipher, []byte(keys.HMACKey))
+		}); err != nil {
 			return err
 		}
 	}
 	if err := database.WithTenantTxID(ctx, acceptanceIDs.TenantID, func(ctx context.Context, tx pgx.Tx) error {
 		for _, fn := range []func(context.Context, pgx.Tx) error{
+			seedSemesterRows,
 			func(ctx context.Context, tx pgx.Tx) error { return seedContentRows(ctx, tx, refs) },
 			func(ctx context.Context, tx pgx.Tx) error {
 				return seedAcceptanceBusinessRows(ctx, tx, refs, env)
@@ -1282,6 +1249,7 @@ func seedAcceptanceBusiness(ctx context.Context, database *db.DB, env acceptance
 			},
 			seedSimRows,
 			func(ctx context.Context, tx pgx.Tx) error { return seedContestRows(ctx, tx, refs, env) },
+			seedContentUsageRows,
 			seedNotifyRows,
 			func(ctx context.Context, tx pgx.Tx) error { return seedGradeRows(ctx, tx, reportBucket) },
 			seedAdminRows,
@@ -1317,22 +1285,7 @@ func seedAcceptanceBusinessRows(ctx context.Context, tx pgx.Tx, refs acceptanceM
 	return seedJudgeRows(ctx, tx, refs, env)
 }
 
-// upsertAccountRole 幂等写入账号角色。
-func upsertAccountRole(ctx context.Context, tx pgx.Tx, tenantID, accountID int64, role int16, roleID int64) error {
-	_, err := tx.Exec(ctx, `
-INSERT INTO account_role (id, tenant_id, account_id, role)
-VALUES ($1,$2,$3,$4)
-ON CONFLICT (tenant_id, account_id, role) DO NOTHING`, roleID, tenantID, accountID, role)
-	return err
-}
-
 // nullInt16 把可选 int16 转为数据库 NULL。
-func nullInt16(value int16) any {
-	if value == 0 {
-		return nil
-	}
-	return value
-}
 
 // jsonb 把结构化 seed 数据编码为 JSONB 入参。
 func jsonb(value any) ([]byte, error) {

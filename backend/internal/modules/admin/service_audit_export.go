@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
@@ -17,6 +16,7 @@ import (
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/transfer"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 )
 
 const auditExportSubject = "admin.audit_export"
@@ -39,15 +39,12 @@ func (s *Service) ExportAuditCSV(ctx context.Context, query contracts.AuditQuery
 		task, err = s.transfers.CreateTask(ctx, transfer.NewTaskRequest{
 			TenantID:    id.TenantID,
 			AccountID:   id.AccountID,
-			Channel:     transfer.ChannelExport,
 			Subject:     auditExportSubject,
 			FileName:    fileName,
 			ContentType: "text/csv; charset=utf-8",
+			Input:       snapshot,
 		})
 		if err != nil {
-			return err
-		}
-		if _, err := tx.CreateAuditExportRequest(ctx, AuditExportRequest{TransferTaskID: task.TaskID, TenantID: id.TenantID, AccountID: id.AccountID, QuerySnapshot: snapshot}); err != nil {
 			return err
 		}
 		return s.writeAudit(ctx, id, "admin.audit.export", "audit_log", 0, map[string]any{"transfer_task_id": task.TaskID})
@@ -66,12 +63,8 @@ func (s *Service) RunAuditExportOnce(ctx context.Context) error {
 	if !ok || limit <= 0 {
 		return apperr.ErrAdminAuditExportTaskCreateFailed
 	}
-	var requests []AuditExportRequest
-	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		var err error
-		requests, err = tx.ListDueAuditExportRequests(ctx, timex.Now(), limit)
-		return err
-	}); err != nil {
+	requests, err := s.transfers.ListDueExports(ctx, auditExportSubject, limit)
+	if err != nil {
 		return errors.Join(apperr.ErrAdminAuditExportTaskCreateFailed.WithCause(err), ctx.Err())
 	}
 	var failures error
@@ -79,27 +72,17 @@ func (s *Service) RunAuditExportOnce(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(failures, err)
 		}
-		if err := s.runAuditExportRequest(ctx, req); err != nil {
-			failures = errors.Join(failures, fmt.Errorf("导出审计失败 tenant_id=%d task_id=%d: %w", req.TenantID, req.TransferTaskID, err))
+		if err := s.transfers.ProcessExport(ctx, req.TenantID, req.TaskID, s.buildAuditExportCSV); err != nil {
+			failures = errors.Join(failures, fmt.Errorf("导出审计失败 tenant_id=%d task_id=%d: %w", req.TenantID, req.TaskID, err))
 		}
 	}
 	return errors.Join(failures, ctx.Err())
 }
 
-func (s *Service) runAuditExportRequest(ctx context.Context, req AuditExportRequest) error {
-	schedule, err := s.transfers.ProcessExport(ctx, req.TenantID, req.TransferTaskID, func(ctx context.Context) ([]byte, error) {
-		return s.buildAuditExportCSV(ctx, req)
-	})
-	if schedule.Finished {
-		return errors.Join(err, s.deleteAuditExportRequest(ctx, req))
-	}
-	return errors.Join(err, s.deferAuditExportRequest(ctx, req, schedule.NextCheck))
-}
-
 // buildAuditExportCSV restores the persisted, already-authorized audit query for worker execution.
-func (s *Service) buildAuditExportCSV(ctx context.Context, req AuditExportRequest) ([]byte, error) {
+func (s *Service) buildAuditExportCSV(ctx context.Context, req transfer.Task) ([]byte, error) {
 	var query contracts.AuditQuery
-	if err := json.Unmarshal(req.QuerySnapshot, &query); err != nil {
+	if err := jsonvalue.DecodeKnownFields(req.Input, &query); err != nil {
 		return nil, apperr.ErrAdminAuditExportCSVFailed.WithCause(err)
 	}
 	workerCtx := tenant.WithContext(ctx, tenant.Identity{TenantID: req.TenantID, AccountID: req.AccountID, IsPlatform: req.TenantID == 0})
@@ -117,24 +100,6 @@ func (s *Service) buildAuditExportCSV(ctx context.Context, req AuditExportReques
 		return nil, err
 	}
 	return auditCSVBytes(result)
-}
-
-// deferAuditExportRequest schedules the next attempt in the request table owned by M9.
-func (s *Service) deferAuditExportRequest(ctx context.Context, req AuditExportRequest, next time.Time) error {
-	if next.IsZero() || !next.After(timex.Now()) {
-		next = timex.Now().Add(time.Duration(s.cfg.AuditExportWorkerPollMs) * time.Millisecond)
-	}
-	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		_, err := tx.SetAuditExportRequestNextCheck(ctx, req.TenantID, req.TransferTaskID, next)
-		return err
-	})
-}
-
-// deleteAuditExportRequest removes a terminal M9 request after its transfer task is durable.
-func (s *Service) deleteAuditExportRequest(ctx context.Context, req AuditExportRequest) error {
-	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		return tx.DeleteAuditExportRequest(ctx, req.TenantID, req.TransferTaskID)
-	})
 }
 
 // collectAuditExportRows 按统一分页上限拉取当前权限范围内全部匹配审计记录。

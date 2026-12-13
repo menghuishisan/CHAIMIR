@@ -40,7 +40,6 @@ import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { TenantExpiryText } from '../../components/TenantExpiryText'
 import { TenantStatusModal } from '../../components/TenantStatusModal'
 import { tenantStatusTone } from '../../statusPresentation'
-import { readTenantModules } from '../../tenantModules'
 
 /** PlatformSchoolDetailPage 一所学校:开通信息与实验环境资源配额 */
 export default function PlatformSchoolDetailPage() {
@@ -133,7 +132,7 @@ export default function PlatformSchoolDetailPage() {
 
 /** ProvisionCard 开通信息:只读;展示配置由该校管理员在校管端维护 */
 function ProvisionCard({ tenant }: { tenant: Tenant }) {
-  const modules = readTenantModules(tenant.feature_flags)
+  const modules = tenant.enabled_modules
   return (
     <Card>
       <CardHeader

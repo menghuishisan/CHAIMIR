@@ -43,13 +43,18 @@ type DashboardDTO struct {
 
 // AlertRuleRequest 是告警规则创建和编辑请求。
 type AlertRuleRequest struct {
-	Scope     int16          `json:"scope"`
-	TenantID  ids.ID         `json:"tenant_id,omitempty"`
 	Name      string         `json:"name"`
 	Metric    string         `json:"metric"`
-	Condition map[string]any `json:"condition"`
+	Condition AlertCondition `json:"condition"`
 	Level     int16          `json:"level"`
 	Enabled   bool           `json:"enabled"`
+}
+
+// AlertCondition 是必填比较符、有限阈值和非负整秒组成的固定条件。
+type AlertCondition struct {
+	Operator        string  `json:"operator"`
+	Threshold       float64 `json:"threshold"`
+	DurationSeconds int32   `json:"duration_seconds"`
 }
 
 // AlertEventRequest 是告警处理请求。
@@ -65,11 +70,9 @@ type AlertRuleDTO struct {
 	TenantID  ids.ID         `json:"tenant_id,omitempty"`
 	Name      string         `json:"name"`
 	Metric    string         `json:"metric"`
-	Condition map[string]any `json:"condition"`
+	Condition AlertCondition `json:"condition"`
 	Level     int16          `json:"level"`
 	Enabled   bool           `json:"enabled"`
-	CreatedAt string         `json:"created_at"`
-	UpdatedAt string         `json:"updated_at"`
 }
 
 // AlertEventDTO 表示告警事件响应。
@@ -97,16 +100,15 @@ type AlertEventPushDTO struct {
 
 // StatisticsDTO 表示运营统计时间序列响应。
 type StatisticsDTO struct {
-	Scope    int16          `json:"scope"`
-	TenantID ids.ID         `json:"tenant_id,omitempty"`
-	Date     string         `json:"date"`
-	Metrics  map[string]any `json:"metrics"`
+	Scope    int16            `json:"scope"`
+	TenantID ids.ID           `json:"tenant_id,omitempty"`
+	Date     string           `json:"date"`
+	Metrics  map[string]int64 `json:"metrics"`
 }
 
 // BackupRecordDTO 表示备份记录响应。
 type BackupRecordDTO struct {
 	ID         ids.ID `json:"id"`
-	Type       int16  `json:"type"`
 	SizeBytes  int64  `json:"size_bytes"`
 	Status     int16  `json:"status"`
 	StartedAt  string `json:"started_at"`
@@ -135,21 +137,9 @@ type AuditLogEntryDTO struct {
 
 // BackupRecordCreate 是受控运维任务写入备份记录的内部请求。
 type BackupRecordCreate struct {
-	Type       int16
 	StorageRef string
 	SizeBytes  int64
 	Status     int16
 	StartedAt  time.Time
 	FinishedAt time.Time
-}
-
-// AuditExportRequest 是 M9 持久化的可重放审计导出请求。
-type AuditExportRequest struct {
-	TransferTaskID int64
-	TenantID       int64
-	AccountID      int64
-	QuerySnapshot  []byte
-	NextCheckAt    time.Time
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
 }

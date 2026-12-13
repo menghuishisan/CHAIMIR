@@ -17,7 +17,8 @@ bootstrap_config='/opt/besu/chaimir-qbft-config.json'
 genesis_file="$bootstrap_dir/genesis.json"
 
 [ -s "$bootstrap_config" ] || { echo 'Besu QBFT bootstrap 配置缺失' >&2; exit 2; }
-mkdir -p "$state_root"
+mkdir -p "$state_root/tmp"
+chmod 0700 "$state_root/tmp"
 if [ -e "$bootstrap_dir" ] && [ ! -d "$bootstrap_dir" ]; then
   echo 'Besu QBFT bootstrap 路径不是目录' >&2
   exit 2

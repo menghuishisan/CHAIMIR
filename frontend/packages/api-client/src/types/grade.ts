@@ -25,8 +25,6 @@ export interface LevelConfig {
   mapping: LevelRule[]
   warning_rules: WarningRules
   is_default: boolean
-  created_at: string
-  updated_at: string
 }
 
 export interface LevelConfigRequest {
@@ -137,7 +135,6 @@ export interface GradeAppealRequest {
 }
 
 export interface GradeWarning {
-  id: SnowflakeID
   tenant_id: SnowflakeID
   student_id: SnowflakeID
   /** 姓名和学号仅在列表返回，账号已移除时省略。 */
@@ -145,7 +142,7 @@ export interface GradeWarning {
   student_no?: string
   semester_id: SnowflakeID
   type: GradeWarningType
-  detail: Record<string, unknown>
+  detail: { gpa: number; failed_count?: number }
   status: GradeWarningStatus
   created_at: string
 }
@@ -166,7 +163,6 @@ export interface GradeTranscript {
 
 export interface TranscriptRequest {
   student_id?: SnowflakeID
-  scope: TranscriptScope
   semester_id?: SnowflakeID
 }
 

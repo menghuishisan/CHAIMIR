@@ -21,8 +21,11 @@ ADD --checksum=sha256:d5f23436f443edb85d8e76906d12f0a86ce0490e7663a9e608efeb7a93
 # 复用上游 foundry:1000:1000,缓存写入 runtime-state 而不是学生 workspace。
 # 内置多个经校验的 Solidity 编译器,实验按精确版本路径选择且不允许运行时联网下载。
 RUN apt-get -o Acquire::Retries=3 update \
-    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends jq ca-certificates \
-        openssl=3.0.2-0ubuntu1.30 libssl3=3.0.2-0ubuntu1.30 \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+        apt=2.4.15ubuntu0.1 libapt-pkg6.0=2.4.15ubuntu0.1 \
+        libc-bin=2.35-0ubuntu3.19 libc6=2.35-0ubuntu3.19 libbrotli1=1.0.9-2ubuntu0.1 \
+        jq=1.6-2.1ubuntu3.4 ca-certificates=20261130ubuntu0.22.04.1 \
+        openssl=3.0.2-0ubuntu1.31 libssl3=3.0.2-0ubuntu1.31 \
     && echo "${SOLC_0_8_15_SHA256}  /tmp/solc-0.8.15" | sha256sum -c - \
     && echo "${SOLC_0_8_19_SHA256}  /tmp/solc-0.8.19" | sha256sum -c - \
     && echo "${SOLC_0_8_20_SHA256}  /tmp/solc-0.8.20" | sha256sum -c - \

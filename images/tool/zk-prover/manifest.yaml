@@ -18,18 +18,20 @@ description: ZK rollup 证明器教学镜像。
 source:
   type: platform-built
 upstream:
-  image: node:24-alpine3.23
-  version: 24-alpine3.23
-  digest: sha256:595398b0081eacda8e1c4c5b97b76cd1020e4d58a8ebcb4843b9bca1e79e7436
+  image: node:26.14.0-alpine3.25
+  version: 26.14.0-alpine3.25
+  digest: sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb
   reuse_policy: self-developed-toolchain
   runtime_packages:
-    - libcrypto3=3.5.8-r0
-    - libssl3=3.5.8-r0
+    - libcrypto3=3.5.10-r0
+    - libssl3=3.5.10-r0
 data_driven: true
 capabilities:
   provides:
-    - zk-prover
-    - proof-generation
+    - name: zk-prover
+      version: "1"
+    - name: proof-generation
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

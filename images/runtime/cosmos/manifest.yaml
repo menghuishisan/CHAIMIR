@@ -31,9 +31,12 @@ upstream:
 data_driven: true
 capabilities:
   provides:
-    - chain-runtime
-    - cosmos-sdk-chain
-    - tendermint-dev
+    - name: chain-runtime
+      version: "1"
+    - name: cosmos-sdk-chain
+      version: "1"
+    - name: tendermint-dev
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

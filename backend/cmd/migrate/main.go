@@ -37,6 +37,7 @@ const appRoleName = "chaimir_app"
 const prepareMaintenanceRoleSQL = `DO $$
 DECLARE
   maintenance_role text := current_setting('chaimir.migration.maintenance_role');
+  relation record;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = maintenance_role) THEN
     EXECUTE format('CREATE ROLE %I NOLOGIN BYPASSRLS', maintenance_role);
@@ -47,6 +48,17 @@ BEGIN
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), maintenance_role);
   EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', maintenance_role);
   EXECUTE format('REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM %I', maintenance_role);
+  FOR relation IN
+    SELECT c.oid::regclass AS name, string_agg(format('%I', a.attname), ', ' ORDER BY a.attnum) AS columns
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute a ON a.attrelid = c.oid
+    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+      AND a.attnum > 0 AND NOT a.attisdropped AND a.attacl IS NOT NULL
+    GROUP BY c.oid
+  LOOP
+    EXECUTE format('REVOKE ALL PRIVILEGES (%s) ON TABLE %s FROM %I', relation.columns, relation.name, maintenance_role);
+  END LOOP;
   EXECUTE format('GRANT %I TO %I', maintenance_role, session_user);
 END $$;`
 
@@ -143,6 +155,24 @@ func grantMaintenanceRoles(ctx context.Context, pg config.PostgresConfig, timeou
 			stmt := fmt.Sprintf("GRANT %s ON TABLE %s TO %s", grant.Operations, strings.Join(tables, ", "), pgx.Identifier{policy.Role}.Sanitize())
 			if _, err := tx.ExecContext(grantCtx, stmt); err != nil {
 				return fmt.Errorf("授予模块维护角色 %s 对 %s 的 %s 权限失败: %w", policy.Module, strings.Join(grant.Tables, ", "), grant.Operations, err)
+			}
+		}
+		for _, grant := range policy.ColumnGrants {
+			for _, operation := range []struct {
+				name    string
+				columns []string
+			}{{"SELECT", grant.Select}, {"UPDATE", grant.Update}} {
+				if len(operation.columns) == 0 {
+					continue
+				}
+				columns := make([]string, len(operation.columns))
+				for i, column := range operation.columns {
+					columns[i] = pgx.Identifier{column}.Sanitize()
+				}
+				stmt := fmt.Sprintf("GRANT %s (%s) ON TABLE %s TO %s", operation.name, strings.Join(columns, ", "), pgx.Identifier{"public", grant.Table}.Sanitize(), pgx.Identifier{policy.Role}.Sanitize())
+				if _, err := tx.ExecContext(grantCtx, stmt); err != nil {
+					return fmt.Errorf("授予模块维护角色 %s 对 %s 的列 %s 权限失败: %w", policy.Module, grant.Table, operation.name, err)
+				}
 			}
 		}
 	}

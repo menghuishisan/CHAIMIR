@@ -17,8 +17,8 @@ SET status = 4, updated_at = now()
 WHERE author_type = 1
   AND status <> 4
   AND (code || '@' || version) <> ALL($1::text[])
-RETURNING id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-          backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+RETURNING id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+          backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 `
 
 // 下架已从标准库移除的内置包。
@@ -39,14 +39,14 @@ func (q *Queries) ArchiveRetiredBuiltinSimPackages(ctx context.Context, liveKeys
 			&i.Version,
 			&i.Name,
 			&i.Category,
-			&i.ScaleLimit,
+			&i.MaxNodes,
+			&i.MaxTick,
+			&i.MaxEvents,
 			&i.BundleKey,
 			&i.BundleHash,
 			&i.Entry,
 			&i.BackendAdapter,
-			&i.BackendConfig,
 			&i.InteractionSchema,
-			&i.CodeTrace,
 			&i.AuthorType,
 			&i.AuthorID,
 			&i.Status,
@@ -64,10 +64,11 @@ func (q *Queries) ArchiveRetiredBuiltinSimPackages(ctx context.Context, liveKeys
 }
 
 const archiveSimSession = `-- name: ArchiveSimSession :one
-UPDATE sim_session
-SET status = 2, updated_at = now()
-WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, package_id, source_ref, scope_ref, owner_account_id, shared_account_ids, seed, init_params, compute, status, created_at, updated_at
+UPDATE sim_session s
+SET status = 2
+FROM sim_package p
+WHERE s.tenant_id = $1 AND s.id = $2 AND p.id = s.package_id
+RETURNING s.id, s.tenant_id, s.package_id, s.source_ref, s.scope_ref, s.owner_account_id, s.seed, s.init_params, s.status, p.author_type
 `
 
 type ArchiveSimSessionParams struct {
@@ -75,9 +76,22 @@ type ArchiveSimSessionParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) ArchiveSimSession(ctx context.Context, arg ArchiveSimSessionParams) (SimSession, error) {
+type ArchiveSimSessionRow struct {
+	ID             int64  `json:"id"`
+	TenantID       int64  `json:"tenant_id"`
+	PackageID      int64  `json:"package_id"`
+	SourceRef      string `json:"source_ref"`
+	ScopeRef       string `json:"scope_ref"`
+	OwnerAccountID int64  `json:"owner_account_id"`
+	Seed           int64  `json:"seed"`
+	InitParams     []byte `json:"init_params"`
+	Status         int16  `json:"status"`
+	AuthorType     int16  `json:"author_type"`
+}
+
+func (q *Queries) ArchiveSimSession(ctx context.Context, arg ArchiveSimSessionParams) (ArchiveSimSessionRow, error) {
 	row := q.db.QueryRow(ctx, archiveSimSession, arg.TenantID, arg.ID)
-	var i SimSession
+	var i ArchiveSimSessionRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -85,30 +99,27 @@ func (q *Queries) ArchiveSimSession(ctx context.Context, arg ArchiveSimSessionPa
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Seed,
 		&i.InitParams,
-		&i.Compute,
 		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.AuthorType,
 	)
 	return i, err
 }
 
 const archiveSimSessionsByScopeRef = `-- name: ArchiveSimSessionsByScopeRef :many
-WITH locked AS MATERIALIZED (
+WITH archive_candidates AS MATERIALIZED (
     SELECT candidate.id AS session_id
     FROM sim_session AS candidate
     WHERE candidate.tenant_id = $1 AND candidate.scope_ref = $2 AND candidate.source_ref = $3
     ORDER BY candidate.id
     FOR UPDATE OF candidate
 )
-UPDATE sim_session AS target
-SET status = 2, updated_at = now()
-FROM locked
-WHERE target.tenant_id = $1 AND target.id = locked.session_id
-RETURNING target.id, target.tenant_id, target.package_id, target.source_ref, target.scope_ref, target.owner_account_id, target.shared_account_ids, target.seed, target.init_params, target.compute, target.status, target.created_at, target.updated_at
+UPDATE sim_session s
+SET status = 2
+FROM archive_candidates, sim_package p
+WHERE s.tenant_id = $1 AND s.id = archive_candidates.session_id AND p.id = s.package_id
+RETURNING s.id, s.tenant_id, s.package_id, s.source_ref, s.scope_ref, s.owner_account_id, s.seed, s.init_params, s.status, p.author_type
 `
 
 type ArchiveSimSessionsByScopeRefParams struct {
@@ -117,15 +128,28 @@ type ArchiveSimSessionsByScopeRefParams struct {
 	SourceRef string `json:"source_ref"`
 }
 
-func (q *Queries) ArchiveSimSessionsByScopeRef(ctx context.Context, arg ArchiveSimSessionsByScopeRefParams) ([]SimSession, error) {
+type ArchiveSimSessionsByScopeRefRow struct {
+	ID             int64  `json:"id"`
+	TenantID       int64  `json:"tenant_id"`
+	PackageID      int64  `json:"package_id"`
+	SourceRef      string `json:"source_ref"`
+	ScopeRef       string `json:"scope_ref"`
+	OwnerAccountID int64  `json:"owner_account_id"`
+	Seed           int64  `json:"seed"`
+	InitParams     []byte `json:"init_params"`
+	Status         int16  `json:"status"`
+	AuthorType     int16  `json:"author_type"`
+}
+
+func (q *Queries) ArchiveSimSessionsByScopeRef(ctx context.Context, arg ArchiveSimSessionsByScopeRefParams) ([]ArchiveSimSessionsByScopeRefRow, error) {
 	rows, err := q.db.Query(ctx, archiveSimSessionsByScopeRef, arg.TenantID, arg.ScopeRef, arg.SourceRef)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []SimSession{}
+	items := []ArchiveSimSessionsByScopeRefRow{}
 	for rows.Next() {
-		var i SimSession
+		var i ArchiveSimSessionsByScopeRefRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -133,13 +157,10 @@ func (q *Queries) ArchiveSimSessionsByScopeRef(ctx context.Context, arg ArchiveS
 			&i.SourceRef,
 			&i.ScopeRef,
 			&i.OwnerAccountID,
-			&i.SharedAccountIds,
 			&i.Seed,
 			&i.InitParams,
-			&i.Compute,
 			&i.Status,
-			&i.CreatedAt,
-			&i.UpdatedAt,
+			&i.AuthorType,
 		); err != nil {
 			return nil, err
 		}
@@ -163,20 +184,19 @@ WITH candidates AS (
       AND NOT (COALESCE(r.preview_report #>> '{determinism_check,status}', '') IN ('passed', 'failed')
                AND COALESCE(r.preview_report #>> '{worker_preview,status}', '') IN ('passed', 'failed'))
       AND (r.preview_lease_until IS NULL OR r.preview_lease_until <= $4::timestamptz)
-    ORDER BY r.created_at ASC, p.id ASC
+    ORDER BY r.submitted_at ASC, p.id ASC
     LIMIT $5::int
     FOR UPDATE OF r SKIP LOCKED
 )
 UPDATE sim_package_review r
 SET preview_lease_token = $1,
     preview_lease_until = $2::timestamptz,
-    preview_attempt_count = r.preview_attempt_count + 1,
-    updated_at = now()
+    preview_attempt_count = r.preview_attempt_count + 1
 FROM candidates c, sim_package p
 WHERE r.id = c.id
   AND p.id = r.package_id
-RETURNING p.id, p.code, p.version, p.name, p.category, p.scale_limit, p.bundle_key, p.bundle_hash, p.entry,
-          p.backend_adapter, p.backend_config, p.interaction_schema, p.code_trace, p.author_type, p.author_id, p.status,
+RETURNING p.id, p.code, p.version, p.name, p.category, p.max_nodes, p.max_tick, p.max_events, p.bundle_key, p.bundle_hash, p.entry,
+          p.backend_adapter, p.interaction_schema, p.author_type, p.author_id, p.status,
           p.created_at, p.updated_at, r.id AS review_id, r.preview_lease_token, r.preview_lease_until,
           r.preview_attempt_count
 `
@@ -195,14 +215,14 @@ type ClaimSimPackagesForPreviewRow struct {
 	Version             string             `json:"version"`
 	Name                string             `json:"name"`
 	Category            string             `json:"category"`
-	ScaleLimit          []byte             `json:"scale_limit"`
+	MaxNodes            int32              `json:"max_nodes"`
+	MaxTick             int32              `json:"max_tick"`
+	MaxEvents           int32              `json:"max_events"`
 	BundleKey           string             `json:"bundle_key"`
-	BundleHash          string             `json:"bundle_hash"`
+	BundleHash          []byte             `json:"bundle_hash"`
 	Entry               pgtype.Text        `json:"entry"`
 	BackendAdapter      pgtype.Text        `json:"backend_adapter"`
-	BackendConfig       []byte             `json:"backend_config"`
 	InteractionSchema   []byte             `json:"interaction_schema"`
-	CodeTrace           []byte             `json:"code_trace"`
 	AuthorType          int16              `json:"author_type"`
 	AuthorID            pgtype.Int8        `json:"author_id"`
 	Status              int16              `json:"status"`
@@ -238,14 +258,14 @@ func (q *Queries) ClaimSimPackagesForPreview(ctx context.Context, arg ClaimSimPa
 			&i.Version,
 			&i.Name,
 			&i.Category,
-			&i.ScaleLimit,
+			&i.MaxNodes,
+			&i.MaxTick,
+			&i.MaxEvents,
 			&i.BundleKey,
 			&i.BundleHash,
 			&i.Entry,
 			&i.BackendAdapter,
-			&i.BackendConfig,
 			&i.InteractionSchema,
-			&i.CodeTrace,
 			&i.AuthorType,
 			&i.AuthorID,
 			&i.Status,
@@ -271,9 +291,10 @@ UPDATE sim_package_review
 SET result = $2,
     reviewer_id = $3,
     comment = $4,
-    updated_at = now()
+    reviewed_at = clock_timestamp(),
+    preview_lease_token = '', preview_lease_until = NULL
 WHERE id = $1 AND result = 1
-RETURNING id, package_id, submitter_id, preview_report, reviewer_id, result, comment, created_at, updated_at
+RETURNING id, package_id, submitter_id, preview_report, reviewer_id, result, comment, submitted_at, reviewed_at
 `
 
 type CompleteSimReviewParams struct {
@@ -291,8 +312,8 @@ type CompleteSimReviewRow struct {
 	ReviewerID    pgtype.Int8        `json:"reviewer_id"`
 	Result        int16              `json:"result"`
 	Comment       pgtype.Text        `json:"comment"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+	SubmittedAt   pgtype.Timestamptz `json:"submitted_at"`
+	ReviewedAt    pgtype.Timestamptz `json:"reviewed_at"`
 }
 
 func (q *Queries) CompleteSimReview(ctx context.Context, arg CompleteSimReviewParams) (CompleteSimReviewRow, error) {
@@ -311,16 +332,16 @@ func (q *Queries) CompleteSimReview(ctx context.Context, arg CompleteSimReviewPa
 		&i.ReviewerID,
 		&i.Result,
 		&i.Comment,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.SubmittedAt,
+		&i.ReviewedAt,
 	)
 	return i, err
 }
 
 const countActiveIsolatedSimSessions = `-- name: CountActiveIsolatedSimSessions :one
 SELECT COUNT(*)::bigint
-FROM sim_session
-WHERE tenant_id = $1 AND compute = 2 AND status = 1
+FROM sim_session s JOIN sim_package p ON p.id = s.package_id
+WHERE s.tenant_id = $1 AND s.status = 1 AND p.author_type IN (2, 3)
 `
 
 func (q *Queries) CountActiveIsolatedSimSessions(ctx context.Context, tenantID int64) (int64, error) {
@@ -487,13 +508,12 @@ func (q *Queries) CountSimReviewsByResult(ctx context.Context) ([]CountSimReview
 }
 
 const createSimAction = `-- name: CreateSimAction :one
-INSERT INTO sim_action_log (id, tenant_id, session_id, seq, at_tick, event_type, payload, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-RETURNING id, tenant_id, session_id, seq, at_tick, event_type, payload, created_at
+INSERT INTO sim_action_log (tenant_id, session_id, seq, at_tick, event_type, payload)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING tenant_id, session_id, seq, at_tick, event_type, payload
 `
 
 type CreateSimActionParams struct {
-	ID        int64  `json:"id"`
 	TenantID  int64  `json:"tenant_id"`
 	SessionID int64  `json:"session_id"`
 	Seq       int32  `json:"seq"`
@@ -504,7 +524,6 @@ type CreateSimActionParams struct {
 
 func (q *Queries) CreateSimAction(ctx context.Context, arg CreateSimActionParams) (SimActionLog, error) {
 	row := q.db.QueryRow(ctx, createSimAction,
-		arg.ID,
 		arg.TenantID,
 		arg.SessionID,
 		arg.Seq,
@@ -514,26 +533,24 @@ func (q *Queries) CreateSimAction(ctx context.Context, arg CreateSimActionParams
 	)
 	var i SimActionLog
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.SessionID,
 		&i.Seq,
 		&i.AtTick,
 		&i.EventType,
 		&i.Payload,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const createSimPackage = `-- name: CreateSimPackage :one
 INSERT INTO sim_package (
-    id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-    backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+    id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+    backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 )
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, now(), now())
-RETURNING id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-          backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+RETURNING id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+          backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 `
 
 type CreateSimPackageParams struct {
@@ -542,14 +559,14 @@ type CreateSimPackageParams struct {
 	Version           string      `json:"version"`
 	Name              string      `json:"name"`
 	Category          string      `json:"category"`
-	ScaleLimit        []byte      `json:"scale_limit"`
+	MaxNodes          int32       `json:"max_nodes"`
+	MaxTick           int32       `json:"max_tick"`
+	MaxEvents         int32       `json:"max_events"`
 	BundleKey         string      `json:"bundle_key"`
-	BundleHash        string      `json:"bundle_hash"`
+	BundleHash        []byte      `json:"bundle_hash"`
 	Entry             pgtype.Text `json:"entry"`
 	BackendAdapter    pgtype.Text `json:"backend_adapter"`
-	BackendConfig     []byte      `json:"backend_config"`
 	InteractionSchema []byte      `json:"interaction_schema"`
-	CodeTrace         []byte      `json:"code_trace"`
 	AuthorType        int16       `json:"author_type"`
 	AuthorID          pgtype.Int8 `json:"author_id"`
 	Status            int16       `json:"status"`
@@ -562,14 +579,14 @@ func (q *Queries) CreateSimPackage(ctx context.Context, arg CreateSimPackagePara
 		arg.Version,
 		arg.Name,
 		arg.Category,
-		arg.ScaleLimit,
+		arg.MaxNodes,
+		arg.MaxTick,
+		arg.MaxEvents,
 		arg.BundleKey,
 		arg.BundleHash,
 		arg.Entry,
 		arg.BackendAdapter,
-		arg.BackendConfig,
 		arg.InteractionSchema,
-		arg.CodeTrace,
 		arg.AuthorType,
 		arg.AuthorID,
 		arg.Status,
@@ -581,14 +598,14 @@ func (q *Queries) CreateSimPackage(ctx context.Context, arg CreateSimPackagePara
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.ScaleLimit,
+		&i.MaxNodes,
+		&i.MaxTick,
+		&i.MaxEvents,
 		&i.BundleKey,
 		&i.BundleHash,
 		&i.Entry,
 		&i.BackendAdapter,
-		&i.BackendConfig,
 		&i.InteractionSchema,
-		&i.CodeTrace,
 		&i.AuthorType,
 		&i.AuthorID,
 		&i.Status,
@@ -599,9 +616,9 @@ func (q *Queries) CreateSimPackage(ctx context.Context, arg CreateSimPackagePara
 }
 
 const createSimPackageReview = `-- name: CreateSimPackageReview :one
-INSERT INTO sim_package_review (id, package_id, submitter_id, preview_report, reviewer_id, result, comment, created_at, updated_at)
-VALUES ($1, $2, $3, $4, NULL, 1, NULL, now(), now())
-RETURNING id, package_id, submitter_id, preview_report, reviewer_id, result, comment, created_at, updated_at
+INSERT INTO sim_package_review (id, package_id, submitter_id, preview_report, reviewer_id, result, comment, submitted_at, reviewed_at)
+VALUES ($1, $2, $3, $4, NULL, 1, NULL, now(), NULL)
+RETURNING id, package_id, submitter_id, preview_report, reviewer_id, result, comment, submitted_at, reviewed_at
 `
 
 type CreateSimPackageReviewParams struct {
@@ -619,8 +636,8 @@ type CreateSimPackageReviewRow struct {
 	ReviewerID    pgtype.Int8        `json:"reviewer_id"`
 	Result        int16              `json:"result"`
 	Comment       pgtype.Text        `json:"comment"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+	SubmittedAt   pgtype.Timestamptz `json:"submitted_at"`
+	ReviewedAt    pgtype.Timestamptz `json:"reviewed_at"`
 }
 
 func (q *Queries) CreateSimPackageReview(ctx context.Context, arg CreateSimPackageReviewParams) (CreateSimPackageReviewRow, error) {
@@ -639,32 +656,47 @@ func (q *Queries) CreateSimPackageReview(ctx context.Context, arg CreateSimPacka
 		&i.ReviewerID,
 		&i.Result,
 		&i.Comment,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.SubmittedAt,
+		&i.ReviewedAt,
 	)
 	return i, err
 }
 
 const createSimSession = `-- name: CreateSimSession :one
-INSERT INTO sim_session (id, tenant_id, package_id, source_ref, scope_ref, owner_account_id, shared_account_ids, seed, init_params, compute, status, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, now(), now())
-RETURNING id, tenant_id, package_id, source_ref, scope_ref, owner_account_id, shared_account_ids, seed, init_params, compute, status, created_at, updated_at
+WITH inserted AS (
+    INSERT INTO sim_session (id, tenant_id, package_id, source_ref, scope_ref, owner_account_id, seed, init_params, status)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)
+    RETURNING id, tenant_id, package_id, source_ref, scope_ref, owner_account_id, seed, init_params, status
+)
+SELECT s.id, s.tenant_id, s.package_id, s.source_ref, s.scope_ref, s.owner_account_id, s.seed, s.init_params, s.status, p.author_type
+FROM inserted s JOIN sim_package p ON p.id = s.package_id
 `
 
 type CreateSimSessionParams struct {
-	ID               int64   `json:"id"`
-	TenantID         int64   `json:"tenant_id"`
-	PackageID        int64   `json:"package_id"`
-	SourceRef        string  `json:"source_ref"`
-	ScopeRef         string  `json:"scope_ref"`
-	OwnerAccountID   int64   `json:"owner_account_id"`
-	SharedAccountIds []int64 `json:"shared_account_ids"`
-	Seed             int64   `json:"seed"`
-	InitParams       []byte  `json:"init_params"`
-	Compute          int16   `json:"compute"`
+	ID             int64  `json:"id"`
+	TenantID       int64  `json:"tenant_id"`
+	PackageID      int64  `json:"package_id"`
+	SourceRef      string `json:"source_ref"`
+	ScopeRef       string `json:"scope_ref"`
+	OwnerAccountID int64  `json:"owner_account_id"`
+	Seed           int64  `json:"seed"`
+	InitParams     []byte `json:"init_params"`
 }
 
-func (q *Queries) CreateSimSession(ctx context.Context, arg CreateSimSessionParams) (SimSession, error) {
+type CreateSimSessionRow struct {
+	ID             int64  `json:"id"`
+	TenantID       int64  `json:"tenant_id"`
+	PackageID      int64  `json:"package_id"`
+	SourceRef      string `json:"source_ref"`
+	ScopeRef       string `json:"scope_ref"`
+	OwnerAccountID int64  `json:"owner_account_id"`
+	Seed           int64  `json:"seed"`
+	InitParams     []byte `json:"init_params"`
+	Status         int16  `json:"status"`
+	AuthorType     int16  `json:"author_type"`
+}
+
+func (q *Queries) CreateSimSession(ctx context.Context, arg CreateSimSessionParams) (CreateSimSessionRow, error) {
 	row := q.db.QueryRow(ctx, createSimSession,
 		arg.ID,
 		arg.TenantID,
@@ -672,12 +704,10 @@ func (q *Queries) CreateSimSession(ctx context.Context, arg CreateSimSessionPara
 		arg.SourceRef,
 		arg.ScopeRef,
 		arg.OwnerAccountID,
-		arg.SharedAccountIds,
 		arg.Seed,
 		arg.InitParams,
-		arg.Compute,
 	)
-	var i SimSession
+	var i CreateSimSessionRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -685,120 +715,86 @@ func (q *Queries) CreateSimSession(ctx context.Context, arg CreateSimSessionPara
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Seed,
 		&i.InitParams,
-		&i.Compute,
 		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.AuthorType,
 	)
 	return i, err
 }
 
 const createSimShare = `-- name: CreateSimShare :one
-INSERT INTO sim_share (id, tenant_id, session_id, code, created_by, status, expire_at, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, 1, $6, now(), now())
+INSERT INTO sim_share (tenant_id, session_id, code, expire_at)
+VALUES ($1, $2, $3, $4)
 ON CONFLICT (code) DO NOTHING
-RETURNING id, tenant_id, session_id, code, created_by, status, expire_at, created_at, updated_at
+RETURNING tenant_id, session_id, code, expire_at
 `
 
 type CreateSimShareParams struct {
-	ID        int64              `json:"id"`
 	TenantID  int64              `json:"tenant_id"`
 	SessionID int64              `json:"session_id"`
 	Code      string             `json:"code"`
-	CreatedBy int64              `json:"created_by"`
 	ExpireAt  pgtype.Timestamptz `json:"expire_at"`
 }
 
 func (q *Queries) CreateSimShare(ctx context.Context, arg CreateSimShareParams) (SimShare, error) {
 	row := q.db.QueryRow(ctx, createSimShare,
-		arg.ID,
 		arg.TenantID,
 		arg.SessionID,
 		arg.Code,
-		arg.CreatedBy,
 		arg.ExpireAt,
 	)
 	var i SimShare
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.SessionID,
 		&i.Code,
-		&i.CreatedBy,
-		&i.Status,
 		&i.ExpireAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
-const exhaustSimPreviewAttempts = `-- name: ExhaustSimPreviewAttempts :many
-UPDATE sim_package_review
-SET preview_report = preview_report || $1,
-    preview_lease_token = '', preview_lease_until = NULL, updated_at = now()
-WHERE result = 1
-  AND preview_attempt_count >= $2::int
-  AND NOT (COALESCE(preview_report #>> '{determinism_check,status}', '') IN ('passed', 'failed')
-           AND COALESCE(preview_report #>> '{worker_preview,status}', '') IN ('passed', 'failed'))
-  AND (preview_lease_until IS NULL OR preview_lease_until <= $3::timestamptz)
-RETURNING id, package_id, submitter_id, preview_report, reviewer_id, result, comment, created_at, updated_at
+const exhaustSimPreviewAttempts = `-- name: ExhaustSimPreviewAttempts :execrows
+WITH candidates AS (
+    SELECT r.id FROM sim_package_review r
+    WHERE r.result = 1
+      AND r.preview_attempt_count >= $2::int
+      AND NOT (COALESCE(r.preview_report #>> '{determinism_check,status}', '') IN ('passed', 'failed')
+               AND COALESCE(r.preview_report #>> '{worker_preview,status}', '') IN ('passed', 'failed'))
+      AND (r.preview_lease_until IS NULL OR r.preview_lease_until <= $3::timestamptz)
+    ORDER BY r.submitted_at ASC, r.id ASC
+    LIMIT $4::int
+    FOR UPDATE OF r SKIP LOCKED
+)
+UPDATE sim_package_review r
+SET preview_report = r.preview_report || $1,
+    preview_lease_token = '', preview_lease_until = NULL
+FROM candidates c
+WHERE r.id = c.id
 `
 
 type ExhaustSimPreviewAttemptsParams struct {
 	PreviewReport []byte             `json:"preview_report"`
 	MaxAttempts   int32              `json:"max_attempts"`
 	StaleBefore   pgtype.Timestamptz `json:"stale_before"`
+	PageLimit     int32              `json:"page_limit"`
 }
 
-type ExhaustSimPreviewAttemptsRow struct {
-	ID            int64              `json:"id"`
-	PackageID     int64              `json:"package_id"`
-	SubmitterID   int64              `json:"submitter_id"`
-	PreviewReport []byte             `json:"preview_report"`
-	ReviewerID    pgtype.Int8        `json:"reviewer_id"`
-	Result        int16              `json:"result"`
-	Comment       pgtype.Text        `json:"comment"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
-}
-
-// worker 在最后一次预览中崩溃时没有机会写报告;租约过期后由下一轮收敛为明确的终态门禁。
-func (q *Queries) ExhaustSimPreviewAttempts(ctx context.Context, arg ExhaustSimPreviewAttemptsParams) ([]ExhaustSimPreviewAttemptsRow, error) {
-	rows, err := q.db.Query(ctx, exhaustSimPreviewAttempts, arg.PreviewReport, arg.MaxAttempts, arg.StaleBefore)
+func (q *Queries) ExhaustSimPreviewAttempts(ctx context.Context, arg ExhaustSimPreviewAttemptsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, exhaustSimPreviewAttempts,
+		arg.PreviewReport,
+		arg.MaxAttempts,
+		arg.StaleBefore,
+		arg.PageLimit,
+	)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	defer rows.Close()
-	items := []ExhaustSimPreviewAttemptsRow{}
-	for rows.Next() {
-		var i ExhaustSimPreviewAttemptsRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.PackageID,
-			&i.SubmitterID,
-			&i.PreviewReport,
-			&i.ReviewerID,
-			&i.Result,
-			&i.Comment,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return result.RowsAffected(), nil
 }
 
 const getLastSimAction = `-- name: GetLastSimAction :one
-SELECT id, tenant_id, session_id, seq, at_tick, event_type, payload, created_at
+SELECT tenant_id, session_id, seq, at_tick, event_type, payload
 FROM sim_action_log
 WHERE tenant_id = $1 AND session_id = $2
 ORDER BY seq DESC
@@ -814,23 +810,21 @@ func (q *Queries) GetLastSimAction(ctx context.Context, arg GetLastSimActionPara
 	row := q.db.QueryRow(ctx, getLastSimAction, arg.TenantID, arg.SessionID)
 	var i SimActionLog
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.SessionID,
 		&i.Seq,
 		&i.AtTick,
 		&i.EventType,
 		&i.Payload,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const getLatestSimReviewForPackage = `-- name: GetLatestSimReviewForPackage :one
-SELECT id, package_id, submitter_id, preview_report, reviewer_id, result, comment, created_at, updated_at
+SELECT id, package_id, submitter_id, preview_report, reviewer_id, result, comment, submitted_at, reviewed_at
 FROM sim_package_review
 WHERE package_id = $1
-ORDER BY created_at DESC, id DESC
+ORDER BY submitted_at DESC, id DESC
 LIMIT 1
 `
 
@@ -842,8 +836,8 @@ type GetLatestSimReviewForPackageRow struct {
 	ReviewerID    pgtype.Int8        `json:"reviewer_id"`
 	Result        int16              `json:"result"`
 	Comment       pgtype.Text        `json:"comment"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+	SubmittedAt   pgtype.Timestamptz `json:"submitted_at"`
+	ReviewedAt    pgtype.Timestamptz `json:"reviewed_at"`
 }
 
 func (q *Queries) GetLatestSimReviewForPackage(ctx context.Context, packageID int64) (GetLatestSimReviewForPackageRow, error) {
@@ -857,14 +851,14 @@ func (q *Queries) GetLatestSimReviewForPackage(ctx context.Context, packageID in
 		&i.ReviewerID,
 		&i.Result,
 		&i.Comment,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.SubmittedAt,
+		&i.ReviewedAt,
 	)
 	return i, err
 }
 
 const getSimActionBySeq = `-- name: GetSimActionBySeq :one
-SELECT id, tenant_id, session_id, seq, at_tick, event_type, payload, created_at
+SELECT tenant_id, session_id, seq, at_tick, event_type, payload
 FROM sim_action_log
 WHERE tenant_id = $1 AND session_id = $2 AND seq = $3
 `
@@ -879,21 +873,19 @@ func (q *Queries) GetSimActionBySeq(ctx context.Context, arg GetSimActionBySeqPa
 	row := q.db.QueryRow(ctx, getSimActionBySeq, arg.TenantID, arg.SessionID, arg.Seq)
 	var i SimActionLog
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.SessionID,
 		&i.Seq,
 		&i.AtTick,
 		&i.EventType,
 		&i.Payload,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const getSimPackageByCodeVersion = `-- name: GetSimPackageByCodeVersion :one
-SELECT id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-       backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+SELECT id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+       backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 FROM sim_package
 WHERE code = $1 AND version = $2
 `
@@ -912,14 +904,14 @@ func (q *Queries) GetSimPackageByCodeVersion(ctx context.Context, arg GetSimPack
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.ScaleLimit,
+		&i.MaxNodes,
+		&i.MaxTick,
+		&i.MaxEvents,
 		&i.BundleKey,
 		&i.BundleHash,
 		&i.Entry,
 		&i.BackendAdapter,
-		&i.BackendConfig,
 		&i.InteractionSchema,
-		&i.CodeTrace,
 		&i.AuthorType,
 		&i.AuthorID,
 		&i.Status,
@@ -930,8 +922,8 @@ func (q *Queries) GetSimPackageByCodeVersion(ctx context.Context, arg GetSimPack
 }
 
 const getSimPackageByID = `-- name: GetSimPackageByID :one
-SELECT id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-       backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+SELECT id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+       backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 FROM sim_package
 WHERE id = $1
 `
@@ -945,14 +937,14 @@ func (q *Queries) GetSimPackageByID(ctx context.Context, id int64) (SimPackage, 
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.ScaleLimit,
+		&i.MaxNodes,
+		&i.MaxTick,
+		&i.MaxEvents,
 		&i.BundleKey,
 		&i.BundleHash,
 		&i.Entry,
 		&i.BackendAdapter,
-		&i.BackendConfig,
 		&i.InteractionSchema,
-		&i.CodeTrace,
 		&i.AuthorType,
 		&i.AuthorID,
 		&i.Status,
@@ -963,8 +955,8 @@ func (q *Queries) GetSimPackageByID(ctx context.Context, id int64) (SimPackage, 
 }
 
 const getSimPackageForUpdate = `-- name: GetSimPackageForUpdate :one
-SELECT id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-       backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+SELECT id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+       backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 FROM sim_package
 WHERE id = $1
 FOR UPDATE
@@ -979,14 +971,14 @@ func (q *Queries) GetSimPackageForUpdate(ctx context.Context, id int64) (SimPack
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.ScaleLimit,
+		&i.MaxNodes,
+		&i.MaxTick,
+		&i.MaxEvents,
 		&i.BundleKey,
 		&i.BundleHash,
 		&i.Entry,
 		&i.BackendAdapter,
-		&i.BackendConfig,
 		&i.InteractionSchema,
-		&i.CodeTrace,
 		&i.AuthorType,
 		&i.AuthorID,
 		&i.Status,
@@ -997,7 +989,7 @@ func (q *Queries) GetSimPackageForUpdate(ctx context.Context, id int64) (SimPack
 }
 
 const getSimReviewByID = `-- name: GetSimReviewByID :one
-SELECT id, package_id, submitter_id, preview_report, reviewer_id, result, comment, created_at, updated_at
+SELECT id, package_id, submitter_id, preview_report, reviewer_id, result, comment, submitted_at, reviewed_at
 FROM sim_package_review
 WHERE id = $1
 `
@@ -1010,8 +1002,8 @@ type GetSimReviewByIDRow struct {
 	ReviewerID    pgtype.Int8        `json:"reviewer_id"`
 	Result        int16              `json:"result"`
 	Comment       pgtype.Text        `json:"comment"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+	SubmittedAt   pgtype.Timestamptz `json:"submitted_at"`
+	ReviewedAt    pgtype.Timestamptz `json:"reviewed_at"`
 }
 
 func (q *Queries) GetSimReviewByID(ctx context.Context, id int64) (GetSimReviewByIDRow, error) {
@@ -1025,16 +1017,17 @@ func (q *Queries) GetSimReviewByID(ctx context.Context, id int64) (GetSimReviewB
 		&i.ReviewerID,
 		&i.Result,
 		&i.Comment,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.SubmittedAt,
+		&i.ReviewedAt,
 	)
 	return i, err
 }
 
 const getSimSession = `-- name: GetSimSession :one
-SELECT id, tenant_id, package_id, source_ref, scope_ref, owner_account_id, shared_account_ids, seed, init_params, compute, status, created_at, updated_at
-FROM sim_session
-WHERE tenant_id = $1 AND id = $2
+SELECT s.id, s.tenant_id, s.package_id, s.source_ref, s.scope_ref, s.owner_account_id, s.seed, s.init_params, s.status,
+       p.author_type
+FROM sim_session s JOIN sim_package p ON p.id = s.package_id
+WHERE s.tenant_id = $1 AND s.id = $2
 `
 
 type GetSimSessionParams struct {
@@ -1042,9 +1035,22 @@ type GetSimSessionParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) GetSimSession(ctx context.Context, arg GetSimSessionParams) (SimSession, error) {
+type GetSimSessionRow struct {
+	ID             int64  `json:"id"`
+	TenantID       int64  `json:"tenant_id"`
+	PackageID      int64  `json:"package_id"`
+	SourceRef      string `json:"source_ref"`
+	ScopeRef       string `json:"scope_ref"`
+	OwnerAccountID int64  `json:"owner_account_id"`
+	Seed           int64  `json:"seed"`
+	InitParams     []byte `json:"init_params"`
+	Status         int16  `json:"status"`
+	AuthorType     int16  `json:"author_type"`
+}
+
+func (q *Queries) GetSimSession(ctx context.Context, arg GetSimSessionParams) (GetSimSessionRow, error) {
 	row := q.db.QueryRow(ctx, getSimSession, arg.TenantID, arg.ID)
-	var i SimSession
+	var i GetSimSessionRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -1052,20 +1058,17 @@ func (q *Queries) GetSimSession(ctx context.Context, arg GetSimSessionParams) (S
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Seed,
 		&i.InitParams,
-		&i.Compute,
 		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.AuthorType,
 	)
 	return i, err
 }
 
 const getSimSessionWithPackage = `-- name: GetSimSessionWithPackage :one
-SELECT s.id, s.tenant_id, s.package_id, s.source_ref, s.scope_ref, s.owner_account_id, s.shared_account_ids, s.seed, s.init_params, s.compute, s.status, s.created_at, s.updated_at,
-       p.code, p.version, p.name, p.category, p.scale_limit, p.bundle_key, p.bundle_hash, p.entry, p.backend_adapter, p.backend_config,
+SELECT s.id, s.tenant_id, s.package_id, s.source_ref, s.scope_ref, s.owner_account_id, s.seed, s.init_params, s.status, p.author_type,
+       p.code, p.version, p.name, p.category, p.max_nodes, p.max_tick, p.max_events, p.bundle_key, p.bundle_hash, p.entry, p.backend_adapter,
        p.interaction_schema, p.status AS package_status
 FROM sim_session s
 JOIN sim_package p ON p.id = s.package_id
@@ -1078,31 +1081,29 @@ type GetSimSessionWithPackageParams struct {
 }
 
 type GetSimSessionWithPackageRow struct {
-	ID                int64              `json:"id"`
-	TenantID          int64              `json:"tenant_id"`
-	PackageID         int64              `json:"package_id"`
-	SourceRef         string             `json:"source_ref"`
-	ScopeRef          string             `json:"scope_ref"`
-	OwnerAccountID    int64              `json:"owner_account_id"`
-	SharedAccountIds  []int64            `json:"shared_account_ids"`
-	Seed              int64              `json:"seed"`
-	InitParams        []byte             `json:"init_params"`
-	Compute           int16              `json:"compute"`
-	Status            int16              `json:"status"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
-	Code              string             `json:"code"`
-	Version           string             `json:"version"`
-	Name              string             `json:"name"`
-	Category          string             `json:"category"`
-	ScaleLimit        []byte             `json:"scale_limit"`
-	BundleKey         string             `json:"bundle_key"`
-	BundleHash        string             `json:"bundle_hash"`
-	Entry             pgtype.Text        `json:"entry"`
-	BackendAdapter    pgtype.Text        `json:"backend_adapter"`
-	BackendConfig     []byte             `json:"backend_config"`
-	InteractionSchema []byte             `json:"interaction_schema"`
-	PackageStatus     int16              `json:"package_status"`
+	ID                int64       `json:"id"`
+	TenantID          int64       `json:"tenant_id"`
+	PackageID         int64       `json:"package_id"`
+	SourceRef         string      `json:"source_ref"`
+	ScopeRef          string      `json:"scope_ref"`
+	OwnerAccountID    int64       `json:"owner_account_id"`
+	Seed              int64       `json:"seed"`
+	InitParams        []byte      `json:"init_params"`
+	Status            int16       `json:"status"`
+	AuthorType        int16       `json:"author_type"`
+	Code              string      `json:"code"`
+	Version           string      `json:"version"`
+	Name              string      `json:"name"`
+	Category          string      `json:"category"`
+	MaxNodes          int32       `json:"max_nodes"`
+	MaxTick           int32       `json:"max_tick"`
+	MaxEvents         int32       `json:"max_events"`
+	BundleKey         string      `json:"bundle_key"`
+	BundleHash        []byte      `json:"bundle_hash"`
+	Entry             pgtype.Text `json:"entry"`
+	BackendAdapter    pgtype.Text `json:"backend_adapter"`
+	InteractionSchema []byte      `json:"interaction_schema"`
+	PackageStatus     int16       `json:"package_status"`
 }
 
 func (q *Queries) GetSimSessionWithPackage(ctx context.Context, arg GetSimSessionWithPackageParams) (GetSimSessionWithPackageRow, error) {
@@ -1115,23 +1116,21 @@ func (q *Queries) GetSimSessionWithPackage(ctx context.Context, arg GetSimSessio
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Seed,
 		&i.InitParams,
-		&i.Compute,
 		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.AuthorType,
 		&i.Code,
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.ScaleLimit,
+		&i.MaxNodes,
+		&i.MaxTick,
+		&i.MaxEvents,
 		&i.BundleKey,
 		&i.BundleHash,
 		&i.Entry,
 		&i.BackendAdapter,
-		&i.BackendConfig,
 		&i.InteractionSchema,
 		&i.PackageStatus,
 	)
@@ -1139,7 +1138,7 @@ func (q *Queries) GetSimSessionWithPackage(ctx context.Context, arg GetSimSessio
 }
 
 const getSimShareByCode = `-- name: GetSimShareByCode :one
-SELECT id, tenant_id, session_id, code, created_by, status, expire_at, created_at, updated_at
+SELECT tenant_id, session_id, code, expire_at
 FROM sim_share
 WHERE code = $1
 `
@@ -1148,24 +1147,35 @@ func (q *Queries) GetSimShareByCode(ctx context.Context, code string) (SimShare,
 	row := q.db.QueryRow(ctx, getSimShareByCode, code)
 	var i SimShare
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.SessionID,
 		&i.Code,
-		&i.CreatedBy,
-		&i.Status,
 		&i.ExpireAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const insertSimSessionAccessGrants = `-- name: InsertSimSessionAccessGrants :exec
+INSERT INTO sim_session_access_grant (tenant_id, session_id, account_id)
+SELECT $1::bigint, $2::bigint, unnest($3::bigint[])
+`
+
+type InsertSimSessionAccessGrantsParams struct {
+	TenantID   int64   `json:"tenant_id"`
+	SessionID  int64   `json:"session_id"`
+	AccountIds []int64 `json:"account_ids"`
+}
+
+func (q *Queries) InsertSimSessionAccessGrants(ctx context.Context, arg InsertSimSessionAccessGrantsParams) error {
+	_, err := q.db.Exec(ctx, insertSimSessionAccessGrants, arg.TenantID, arg.SessionID, arg.AccountIds)
+	return err
 }
 
 const listLatestRejectionsByPackages = `-- name: ListLatestRejectionsByPackages :many
 SELECT DISTINCT ON (package_id) package_id, comment
 FROM sim_package_review
 WHERE package_id = ANY($1::bigint[]) AND result = 3
-ORDER BY package_id, updated_at DESC, id DESC
+ORDER BY package_id, reviewed_at DESC, id DESC
 `
 
 type ListLatestRejectionsByPackagesRow struct {
@@ -1195,7 +1205,7 @@ func (q *Queries) ListLatestRejectionsByPackages(ctx context.Context, packageIds
 }
 
 const listSimActions = `-- name: ListSimActions :many
-SELECT id, tenant_id, session_id, seq, at_tick, event_type, payload, created_at
+SELECT tenant_id, session_id, seq, at_tick, event_type, payload
 FROM sim_action_log
 WHERE tenant_id = $1 AND session_id = $2
 ORDER BY seq ASC
@@ -1216,14 +1226,12 @@ func (q *Queries) ListSimActions(ctx context.Context, arg ListSimActionsParams) 
 	for rows.Next() {
 		var i SimActionLog
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.SessionID,
 			&i.Seq,
 			&i.AtTick,
 			&i.EventType,
 			&i.Payload,
-			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1236,8 +1244,8 @@ func (q *Queries) ListSimActions(ctx context.Context, arg ListSimActionsParams) 
 }
 
 const listSimPackageVersions = `-- name: ListSimPackageVersions :many
-SELECT id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-       backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+SELECT id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+       backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 FROM sim_package
 WHERE code = $1
 ORDER BY created_at DESC, id DESC
@@ -1258,14 +1266,14 @@ func (q *Queries) ListSimPackageVersions(ctx context.Context, code string) ([]Si
 			&i.Version,
 			&i.Name,
 			&i.Category,
-			&i.ScaleLimit,
+			&i.MaxNodes,
+			&i.MaxTick,
+			&i.MaxEvents,
 			&i.BundleKey,
 			&i.BundleHash,
 			&i.Entry,
 			&i.BackendAdapter,
-			&i.BackendConfig,
 			&i.InteractionSchema,
-			&i.CodeTrace,
 			&i.AuthorType,
 			&i.AuthorID,
 			&i.Status,
@@ -1283,8 +1291,8 @@ func (q *Queries) ListSimPackageVersions(ctx context.Context, code string) ([]Si
 }
 
 const listSimPackages = `-- name: ListSimPackages :many
-SELECT id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-       backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+SELECT id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+       backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 FROM sim_package
 WHERE ($1::smallint = 0 OR status = $1)
   AND ($2::text = '' OR category = $2)
@@ -1325,14 +1333,14 @@ func (q *Queries) ListSimPackages(ctx context.Context, arg ListSimPackagesParams
 			&i.Version,
 			&i.Name,
 			&i.Category,
-			&i.ScaleLimit,
+			&i.MaxNodes,
+			&i.MaxTick,
+			&i.MaxEvents,
 			&i.BundleKey,
 			&i.BundleHash,
 			&i.Entry,
 			&i.BackendAdapter,
-			&i.BackendConfig,
 			&i.InteractionSchema,
-			&i.CodeTrace,
 			&i.AuthorType,
 			&i.AuthorID,
 			&i.Status,
@@ -1350,12 +1358,12 @@ func (q *Queries) ListSimPackages(ctx context.Context, arg ListSimPackagesParams
 }
 
 const listSimReviews = `-- name: ListSimReviews :many
-SELECT r.id, r.package_id, r.submitter_id, r.preview_report, r.reviewer_id, r.result, r.comment, r.created_at, r.updated_at,
+SELECT r.id, r.package_id, r.submitter_id, r.preview_report, r.reviewer_id, r.result, r.comment, r.submitted_at, r.reviewed_at,
        p.code, p.version, p.name, p.category, p.author_type, p.status
 FROM sim_package_review r
 JOIN sim_package p ON p.id = r.package_id
 WHERE ($1::smallint = 0 OR r.result = $1)
-ORDER BY r.created_at ASC, r.id ASC
+ORDER BY r.submitted_at ASC, r.id ASC
 LIMIT $2 OFFSET $3
 `
 
@@ -1373,8 +1381,8 @@ type ListSimReviewsRow struct {
 	ReviewerID    pgtype.Int8        `json:"reviewer_id"`
 	Result        int16              `json:"result"`
 	Comment       pgtype.Text        `json:"comment"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+	SubmittedAt   pgtype.Timestamptz `json:"submitted_at"`
+	ReviewedAt    pgtype.Timestamptz `json:"reviewed_at"`
 	Code          string             `json:"code"`
 	Version       string             `json:"version"`
 	Name          string             `json:"name"`
@@ -1400,8 +1408,8 @@ func (q *Queries) ListSimReviews(ctx context.Context, arg ListSimReviewsParams) 
 			&i.ReviewerID,
 			&i.Result,
 			&i.Comment,
-			&i.CreatedAt,
-			&i.UpdatedAt,
+			&i.SubmittedAt,
+			&i.ReviewedAt,
 			&i.Code,
 			&i.Version,
 			&i.Name,
@@ -1409,6 +1417,65 @@ func (q *Queries) ListSimReviews(ctx context.Context, arg ListSimReviewsParams) 
 			&i.AuthorType,
 			&i.Status,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSimSessionAccessGrants = `-- name: ListSimSessionAccessGrants :many
+SELECT account_id
+FROM sim_session_access_grant
+WHERE tenant_id = $1::bigint AND session_id = $2::bigint
+ORDER BY account_id
+`
+
+type ListSimSessionAccessGrantsParams struct {
+	TenantID  int64 `json:"tenant_id"`
+	SessionID int64 `json:"session_id"`
+}
+
+func (q *Queries) ListSimSessionAccessGrants(ctx context.Context, arg ListSimSessionAccessGrantsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listSimSessionAccessGrants, arg.TenantID, arg.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var account_id int64
+		if err := rows.Scan(&account_id); err != nil {
+			return nil, err
+		}
+		items = append(items, account_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSimSessionAccessGrantsForSessions = `-- name: ListSimSessionAccessGrantsForSessions :many
+SELECT grant_row.tenant_id, grant_row.session_id, grant_row.account_id
+FROM sim_session_access_grant AS grant_row
+WHERE grant_row.session_id = ANY($1::bigint[])
+ORDER BY grant_row.tenant_id, grant_row.session_id, grant_row.account_id
+`
+
+func (q *Queries) ListSimSessionAccessGrantsForSessions(ctx context.Context, sessionIds []int64) ([]SimSessionAccessGrant, error) {
+	rows, err := q.db.Query(ctx, listSimSessionAccessGrantsForSessions, sessionIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SimSessionAccessGrant{}
+	for rows.Next() {
+		var i SimSessionAccessGrant
+		if err := rows.Scan(&i.TenantID, &i.SessionID, &i.AccountID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1457,10 +1524,10 @@ WITH current_lease AS MATERIALIZED (
 )
 UPDATE sim_package_review AS t
 SET preview_report = t.preview_report || $1,
-    updated_at = now(), preview_lease_token = '', preview_lease_until = NULL
+    preview_lease_token = '', preview_lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.preview_lease_until > clock_timestamp()
-RETURNING t.id, t.package_id, t.submitter_id, t.preview_report, t.reviewer_id, t.result, t.comment, t.created_at, t.updated_at
+RETURNING t.id, t.package_id, t.submitter_id, t.preview_report, t.reviewer_id, t.result, t.comment, t.submitted_at, t.reviewed_at
 `
 
 type MergeSimValidationReportParams struct {
@@ -1478,8 +1545,8 @@ type MergeSimValidationReportRow struct {
 	ReviewerID    pgtype.Int8        `json:"reviewer_id"`
 	Result        int16              `json:"result"`
 	Comment       pgtype.Text        `json:"comment"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+	SubmittedAt   pgtype.Timestamptz `json:"submitted_at"`
+	ReviewedAt    pgtype.Timestamptz `json:"reviewed_at"`
 }
 
 func (q *Queries) MergeSimValidationReport(ctx context.Context, arg MergeSimValidationReportParams) (MergeSimValidationReportRow, error) {
@@ -1498,8 +1565,8 @@ func (q *Queries) MergeSimValidationReport(ctx context.Context, arg MergeSimVali
 		&i.ReviewerID,
 		&i.Result,
 		&i.Comment,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.SubmittedAt,
+		&i.ReviewedAt,
 	)
 	return i, err
 }
@@ -1513,7 +1580,7 @@ WITH current_lease AS MATERIALIZED (
     FOR UPDATE OF owned
 )
 UPDATE sim_package_review AS t
-SET preview_lease_token = '', preview_lease_until = NULL, updated_at = now()
+SET preview_lease_token = '', preview_lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.preview_lease_until > clock_timestamp()
 `
@@ -1542,7 +1609,7 @@ WITH current_lease AS MATERIALIZED (
     FOR UPDATE OF owned
 )
 UPDATE sim_package_review AS r
-SET preview_lease_until = $1::timestamptz, updated_at = now()
+SET preview_lease_until = $1::timestamptz
 FROM current_lease l
 WHERE r.id = l.id AND l.preview_lease_until > clock_timestamp()
   AND $1::timestamptz > clock_timestamp()
@@ -1568,41 +1635,71 @@ func (q *Queries) RenewSimPreviewLease(ctx context.Context, arg RenewSimPreviewL
 	return result.RowsAffected(), nil
 }
 
+const replaceSimSessionAccessGrants = `-- name: ReplaceSimSessionAccessGrants :exec
+WITH removed AS (
+    DELETE FROM sim_session_access_grant
+    WHERE tenant_id = $1::bigint
+      AND session_id = $2::bigint
+      AND NOT (account_id = ANY(COALESCE($3::bigint[], '{}'::bigint[])))
+)
+INSERT INTO sim_session_access_grant (tenant_id, session_id, account_id)
+SELECT $1::bigint, $2::bigint, unnest(COALESCE($3::bigint[], '{}'::bigint[]))
+ON CONFLICT (tenant_id, session_id, account_id) DO NOTHING
+`
+
+type ReplaceSimSessionAccessGrantsParams struct {
+	TenantID   int64   `json:"tenant_id"`
+	SessionID  int64   `json:"session_id"`
+	AccountIds []int64 `json:"account_ids"`
+}
+
+func (q *Queries) ReplaceSimSessionAccessGrants(ctx context.Context, arg ReplaceSimSessionAccessGrantsParams) error {
+	_, err := q.db.Exec(ctx, replaceSimSessionAccessGrants, arg.TenantID, arg.SessionID, arg.AccountIds)
+	return err
+}
+
 const revokeSimSharedAccount = `-- name: RevokeSimSharedAccount :many
 WITH locked AS MATERIALIZED (
     SELECT candidate.id FROM sim_session AS candidate
-    WHERE candidate.tenant_id = $2
-      AND candidate.source_ref = ANY($3::varchar[])
-      AND $1::bigint = ANY(candidate.shared_account_ids)
+    JOIN sim_session_access_grant AS access
+      ON access.tenant_id = candidate.tenant_id AND access.session_id = candidate.id
+    WHERE candidate.tenant_id = $1
+      AND candidate.source_ref = ANY($2::varchar[])
+      AND access.account_id = $3::bigint
     ORDER BY candidate.id
     FOR UPDATE OF candidate
+), revoked AS (
+    DELETE FROM sim_session_access_grant AS access
+    USING locked
+    WHERE access.tenant_id = $1::bigint
+      AND access.session_id = locked.id
+      AND access.account_id = $3::bigint
+    RETURNING access.tenant_id, access.session_id
 )
-UPDATE sim_session AS target
-SET shared_account_ids = array_remove(target.shared_account_ids, $1::bigint), updated_at = now()
-FROM locked
-WHERE target.tenant_id = $2 AND target.id = locked.id
-RETURNING target.id
+SELECT session_id
+FROM revoked
+ORDER BY session_id
 `
 
 type RevokeSimSharedAccountParams struct {
-	AccountID  int64    `json:"account_id"`
 	TenantID   int64    `json:"tenant_id"`
 	SourceRefs []string `json:"source_refs"`
+	AccountID  int64    `json:"account_id"`
 }
 
 func (q *Queries) RevokeSimSharedAccount(ctx context.Context, arg RevokeSimSharedAccountParams) ([]int64, error) {
-	rows, err := q.db.Query(ctx, revokeSimSharedAccount, arg.AccountID, arg.TenantID, arg.SourceRefs)
+	rows, err := q.db.Query(ctx, revokeSimSharedAccount, arg.TenantID, arg.SourceRefs, arg.AccountID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	items := []int64{}
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var session_id int64
+		if err := rows.Scan(&session_id); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, session_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1614,29 +1711,31 @@ const updateSimPackageDraft = `-- name: UpdateSimPackageDraft :one
 UPDATE sim_package
 SET name = $2,
     category = $3,
-    scale_limit = $4,
-    bundle_key = $5,
-    bundle_hash = $6,
-    entry = $7,
-    interaction_schema = $8,
-    code_trace = $9,
-    status = $10,
+    max_nodes = $4,
+    max_tick = $5,
+    max_events = $6,
+    bundle_key = $7,
+    bundle_hash = $8,
+    entry = $9,
+    interaction_schema = $10,
+    status = $11,
     updated_at = now()
 WHERE id = $1 AND status IN (1, 5)
-RETURNING id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-          backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+RETURNING id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+          backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 `
 
 type UpdateSimPackageDraftParams struct {
 	ID                int64       `json:"id"`
 	Name              string      `json:"name"`
 	Category          string      `json:"category"`
-	ScaleLimit        []byte      `json:"scale_limit"`
+	MaxNodes          int32       `json:"max_nodes"`
+	MaxTick           int32       `json:"max_tick"`
+	MaxEvents         int32       `json:"max_events"`
 	BundleKey         string      `json:"bundle_key"`
-	BundleHash        string      `json:"bundle_hash"`
+	BundleHash        []byte      `json:"bundle_hash"`
 	Entry             pgtype.Text `json:"entry"`
 	InteractionSchema []byte      `json:"interaction_schema"`
-	CodeTrace         []byte      `json:"code_trace"`
 	Status            int16       `json:"status"`
 }
 
@@ -1647,12 +1746,13 @@ func (q *Queries) UpdateSimPackageDraft(ctx context.Context, arg UpdateSimPackag
 		arg.ID,
 		arg.Name,
 		arg.Category,
-		arg.ScaleLimit,
+		arg.MaxNodes,
+		arg.MaxTick,
+		arg.MaxEvents,
 		arg.BundleKey,
 		arg.BundleHash,
 		arg.Entry,
 		arg.InteractionSchema,
-		arg.CodeTrace,
 		arg.Status,
 	)
 	var i SimPackage
@@ -1662,14 +1762,14 @@ func (q *Queries) UpdateSimPackageDraft(ctx context.Context, arg UpdateSimPackag
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.ScaleLimit,
+		&i.MaxNodes,
+		&i.MaxTick,
+		&i.MaxEvents,
 		&i.BundleKey,
 		&i.BundleHash,
 		&i.Entry,
 		&i.BackendAdapter,
-		&i.BackendConfig,
 		&i.InteractionSchema,
-		&i.CodeTrace,
 		&i.AuthorType,
 		&i.AuthorID,
 		&i.Status,
@@ -1683,8 +1783,8 @@ const updateSimPackageStatus = `-- name: UpdateSimPackageStatus :one
 UPDATE sim_package
 SET status = $2, updated_at = now()
 WHERE id = $1
-RETURNING id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-          backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+RETURNING id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+          backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 `
 
 type UpdateSimPackageStatusParams struct {
@@ -1701,14 +1801,14 @@ func (q *Queries) UpdateSimPackageStatus(ctx context.Context, arg UpdateSimPacka
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.ScaleLimit,
+		&i.MaxNodes,
+		&i.MaxTick,
+		&i.MaxEvents,
 		&i.BundleKey,
 		&i.BundleHash,
 		&i.Entry,
 		&i.BackendAdapter,
-		&i.BackendConfig,
 		&i.InteractionSchema,
-		&i.CodeTrace,
 		&i.AuthorType,
 		&i.AuthorID,
 		&i.Status,
@@ -1718,64 +1818,25 @@ func (q *Queries) UpdateSimPackageStatus(ctx context.Context, arg UpdateSimPacka
 	return i, err
 }
 
-const updateSimSessionAuthorizedAccounts = `-- name: UpdateSimSessionAuthorizedAccounts :one
-UPDATE sim_session
-SET shared_account_ids = $3, updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND source_ref = $4
-RETURNING id, tenant_id, package_id, source_ref, scope_ref, owner_account_id, shared_account_ids, seed, init_params, compute, status, created_at, updated_at
-`
-
-type UpdateSimSessionAuthorizedAccountsParams struct {
-	TenantID         int64   `json:"tenant_id"`
-	ID               int64   `json:"id"`
-	SharedAccountIds []int64 `json:"shared_account_ids"`
-	SourceRef        string  `json:"source_ref"`
-}
-
-func (q *Queries) UpdateSimSessionAuthorizedAccounts(ctx context.Context, arg UpdateSimSessionAuthorizedAccountsParams) (SimSession, error) {
-	row := q.db.QueryRow(ctx, updateSimSessionAuthorizedAccounts,
-		arg.TenantID,
-		arg.ID,
-		arg.SharedAccountIds,
-		arg.SourceRef,
-	)
-	var i SimSession
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.PackageID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.OwnerAccountID,
-		&i.SharedAccountIds,
-		&i.Seed,
-		&i.InitParams,
-		&i.Compute,
-		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
 const upsertBuiltinSimPackage = `-- name: UpsertBuiltinSimPackage :one
 INSERT INTO sim_package (
-    id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-    backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+    id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+    backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, '{}'::jsonb, $9, $10, 1, NULL, 3, now(), now())
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, NULL, $11, 1, NULL, 3, now(), now())
 ON CONFLICT (code, version) DO UPDATE
 SET name = EXCLUDED.name,
     category = EXCLUDED.category,
-    scale_limit = EXCLUDED.scale_limit,
+    max_nodes = EXCLUDED.max_nodes,
+    max_tick = EXCLUDED.max_tick,
+    max_events = EXCLUDED.max_events,
     bundle_key = EXCLUDED.bundle_key,
     bundle_hash = EXCLUDED.bundle_hash,
     interaction_schema = EXCLUDED.interaction_schema,
-    code_trace = EXCLUDED.code_trace,
     status = EXCLUDED.status,
     updated_at = now()
-RETURNING id, code, version, name, category, scale_limit, bundle_key, bundle_hash, entry,
-          backend_adapter, backend_config, interaction_schema, code_trace, author_type, author_id, status, created_at, updated_at
+RETURNING id, code, version, name, category, max_nodes, max_tick, max_events, bundle_key, bundle_hash, entry,
+          backend_adapter, interaction_schema, author_type, author_id, status, created_at, updated_at
 `
 
 type UpsertBuiltinSimPackageParams struct {
@@ -1784,11 +1845,12 @@ type UpsertBuiltinSimPackageParams struct {
 	Version           string `json:"version"`
 	Name              string `json:"name"`
 	Category          string `json:"category"`
-	ScaleLimit        []byte `json:"scale_limit"`
+	MaxNodes          int32  `json:"max_nodes"`
+	MaxTick           int32  `json:"max_tick"`
+	MaxEvents         int32  `json:"max_events"`
 	BundleKey         string `json:"bundle_key"`
-	BundleHash        string `json:"bundle_hash"`
+	BundleHash        []byte `json:"bundle_hash"`
 	InteractionSchema []byte `json:"interaction_schema"`
-	CodeTrace         []byte `json:"code_trace"`
 }
 
 // 平台内置仿真包按 (code, version) 幂等入库。
@@ -1803,11 +1865,12 @@ func (q *Queries) UpsertBuiltinSimPackage(ctx context.Context, arg UpsertBuiltin
 		arg.Version,
 		arg.Name,
 		arg.Category,
-		arg.ScaleLimit,
+		arg.MaxNodes,
+		arg.MaxTick,
+		arg.MaxEvents,
 		arg.BundleKey,
 		arg.BundleHash,
 		arg.InteractionSchema,
-		arg.CodeTrace,
 	)
 	var i SimPackage
 	err := row.Scan(
@@ -1816,14 +1879,14 @@ func (q *Queries) UpsertBuiltinSimPackage(ctx context.Context, arg UpsertBuiltin
 		&i.Version,
 		&i.Name,
 		&i.Category,
-		&i.ScaleLimit,
+		&i.MaxNodes,
+		&i.MaxTick,
+		&i.MaxEvents,
 		&i.BundleKey,
 		&i.BundleHash,
 		&i.Entry,
 		&i.BackendAdapter,
-		&i.BackendConfig,
 		&i.InteractionSchema,
-		&i.CodeTrace,
 		&i.AuthorType,
 		&i.AuthorID,
 		&i.Status,

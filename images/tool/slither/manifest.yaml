@@ -20,12 +20,24 @@ source:
 upstream:
   packages:
     - slither-analyzer==0.11.3
+    - aiohttp==3.14.5
+    - msgpack==1.2.4
   binaries:
     - solc 0.8.20 at /usr/local/bin/solc-0.8.20
     - solc 0.8.24 at /usr/local/bin/solc-0.8.24
     - solc 0.8.26 at /usr/local/bin/solc-0.8.26
   runtime: alpine:3.23
-  runtime_digest: sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+  runtime_digest: sha256:644c1ad8fc45cc581ab1b5ea7ec1bebc9b037fd4801ad697ca124deb3f9c9332
+  runtime_packages:
+    - busybox=1.37.0-r31
+    - busybox-binsh=1.37.0-r31
+    - curl=8.23.0-r0
+    - libexpat=2.11.0-r0
+    - musl=1.2.5-r24
+    - musl-utils=1.2.5-r24
+    - openssl=3.5.10-r0
+    - ssl_client=1.37.0-r31
+    - zlib=1.4-r0
   reuse_policy: minimal-official-package-build
 data_driven: true
 toolchain:
@@ -40,8 +52,10 @@ toolchain:
       executable: /usr/local/bin/solc-0.8.26
 capabilities:
   provides:
-    - security-scan
-    - solidity-static-analysis
+    - name: security-scan
+      version: "1"
+    - name: solidity-static-analysis
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/pkg/apperr"
@@ -23,6 +22,9 @@ func validateExperimentRequest(req ExperimentRequest, validJudgeMode func(string
 	req.Description = strings.TrimSpace(req.Description)
 	req.TemplateRef = strings.TrimSpace(req.TemplateRef)
 	req.TemplateVersion = strings.TrimSpace(req.TemplateVersion)
+	if (req.TemplateRef == "") != (req.TemplateVersion == "") {
+		return ExperimentRequest{}, apperr.ErrExperimentInvalid
+	}
 	if req.Name == "" || len(req.Name) > 255 {
 		return ExperimentRequest{}, apperr.ErrExperimentInvalid
 	}
@@ -193,7 +195,7 @@ func componentConfigRequestFromModel(cfg ComponentConfig) ComponentConfigRequest
 	for _, env := range cfg.Envs {
 		spec := env.CompositionSnapshot.Spec
 		out.Envs = append(out.Envs, EnvComponentRequest{
-			ID:                       env.ID,
+			ID: env.ID,
 
 			Runtimes:                 append([]contracts.CompositionRuntimeRef(nil), spec.Runtimes...),
 			Infra:                    append([]contracts.CompositionComponentRef(nil), spec.Infra...),
@@ -464,12 +466,26 @@ func InstanceScopeRef(sourceRef string, generationID int64) string {
 }
 
 // JudgeSubmissionSourceRef 生成一次检查点提交的唯一判题来源。
-// submissionID 必须同时作为 checkpoint_result.id，保证任务来源、结果和检查点绑定可互相校验。
+// submissionID 是检查点当前接受的提交版本，用于拒绝较旧的判题回调。
 func JudgeSubmissionSourceRef(instanceSource string, submissionID int64, checkpointID string) string {
 	return strings.Replace(strings.TrimSpace(instanceSource), ":instance:", ":judge:", 1) + "-" + ids.Format(submissionID) + "-" + strings.TrimSpace(checkpointID)
 }
 
+func instanceIDFromSourceRef(sourceRef string) (int64, bool) {
+	parts := strings.Split(sourceRef, ":")
+	if len(parts) != 4 || parts[0] != "experiment" || len(parts[1]) != 4 || parts[2] != "instance" {
+		return 0, false
+	}
+	for _, digit := range parts[1] {
+		if digit < '0' || digit > '9' {
+			return 0, false
+		}
+	}
+	return ids.Parse(parts[3])
+}
+
 // validExperimentSourceRef 校验事件来源确属 M7 实例。
 func validExperimentSourceRef(sourceRef string) bool {
-	return auth.ValidSourceRef(sourceRef) && strings.HasPrefix(strings.TrimSpace(sourceRef), "experiment:")
+	_, valid := instanceIDFromSourceRef(sourceRef)
+	return valid
 }

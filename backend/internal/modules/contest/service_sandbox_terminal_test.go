@@ -3,14 +3,17 @@ package contest
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,15 +21,47 @@ import (
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/db"
+	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/logging"
 	"chaimir/pkg/snowflake"
 	"chaimir/pkg/terminal"
 	"crypto/sha256"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
+
+func TestContestIdentityAndSettlementProjectAuthoritativeFacts(t *testing.T) {
+	started := time.Date(2027, time.January, 1, 0, 30, 0, 0, time.FixedZone("UCT+1", 3600))
+	if got := submissionSourceRef(21, started); got != "contest:2026:submission:21" {
+		t.Fatalf("submission crossed UTC year: %s", got)
+	}
+	if got := battleSourceRef(22, started); got != "contest:2026:battle:22" {
+		t.Fatalf("battle crossed UTC year: %s", got)
+	}
+	refs := []string{"contest:2026:battle:22", "contest:2026:battle:22", "contest:2026:submission:21", "contest:2026:battle:022", "contest:2026:battle:0", "contest:20x6:battle:22", "contest:2026:battle:9223372036854775808", " contest:2026:battle:22"}
+	if got := contestSourceIDs("battle", refs...); !slices.Equal(got, []int64{22}) {
+		t.Fatalf("noncanonical or duplicated source identities: %v", got)
+	}
+	before, otherBefore, awarded := 1000.123456789012, 1200.5, 13.123456789012
+	read := func(teamAID int64) (BattleMatch, error) {
+		return battleMatchFromFields(22, 5, 17, 18, 19, 20, teamAID, 32, pgtype.Int8{}, pgtype.Int8{}, pgtype.Text{}, pgtype.Int2{Int16: BattleResultAWin, Valid: true}, pgtype.Float8{Float64: before, Valid: true}, pgtype.Float8{Float64: otherBefore, Valid: true}, pgtype.Float8{Float64: awarded, Valid: true}, pgtype.Float8{Float64: 32, Valid: true}, BattleMatchStatusDone, pgtype.Timestamptz{Time: started, Valid: true}, pgtype.Timestamptz{}, pgtype.Timestamptz{}, "", 0)
+	}
+	match, err := read(31)
+	if err != nil || match.SourceRef != "contest:2026:battle:22" || match.ScopeRef != match.SourceRef || match.ScoreDelta == nil {
+		t.Fatalf("native settlement lost its identity: %+v, %v", match, err)
+	}
+	delta := match.ScoreDelta
+	if delta.TeamAID != 31 || delta.TeamBID != 32 || delta.Result != BattleResultAWin || delta.DeltaB != -delta.DeltaA || delta.RatingAAfter != before+awarded || delta.RatingBAfter != otherBefore-awarded {
+		t.Fatalf("historical settlement changed while projecting: %+v", delta)
+	}
+	if _, err := read(0); err == nil {
+		t.Fatal("settled match accepted an unresolved entry team")
+	}
+}
 
 type battleBindingStore struct {
 	Store
@@ -57,7 +92,7 @@ func (*battleBindingStore) GetContest(context.Context, int64, int64) (Contest, e
 	return Contest{OrganizerID: 7}, nil
 }
 
-func (s *battleBindingStore) GetContestProblem(context.Context, int64, int64) (ContestProblem, error) {
+func (s *battleBindingStore) GetContestProblem(context.Context, int64, int64, int32) (ContestProblem, error) {
 	return s.problem, nil
 }
 
@@ -85,6 +120,165 @@ type battleBindingSandbox struct {
 	contracts.SandboxService
 	restores int
 	recycled bool
+}
+
+type sandboxReadinessSequence struct {
+	contracts.SandboxService
+	states []contracts.SandboxInfo
+	calls  int
+}
+
+func (s *sandboxReadinessSequence) GetSandbox(context.Context, int64, int64) (contracts.SandboxInfo, error) {
+	index := min(s.calls, len(s.states)-1)
+	s.calls++
+	return s.states[index], nil
+}
+
+type sandboxReadinessOutcome struct {
+	info contracts.SandboxInfo
+	err  error
+}
+
+type sandboxReadinessOutcomes struct {
+	contracts.SandboxService
+	items []sandboxReadinessOutcome
+	calls int
+}
+
+func (s *sandboxReadinessOutcomes) GetSandbox(context.Context, int64, int64) (contracts.SandboxInfo, error) {
+	index := min(s.calls, len(s.items)-1)
+	s.calls++
+	item := s.items[index]
+	return item.info, item.err
+}
+
+func TestBattleAcceptsReadyPhaseWithoutInitialization(t *testing.T) {
+	sandbox := &sandboxReadinessSequence{states: []contracts.SandboxInfo{
+		{Status: contracts.SandboxStatusReady, Phase: contracts.SandboxPhaseReady},
+	}}
+	service := &Service{sandbox: sandbox, cfg: config.ContestConfig{
+		BattleSandboxReadyTimeoutSeconds: 1,
+		BattleSandboxReadyPollIntervalMs: 1,
+	}}
+	if err := service.waitSandboxReady(t.Context(), 5, 17); err != nil {
+		t.Fatalf("battle rejected a sandbox ready without initialization: %v", err)
+	}
+	if sandbox.calls != 1 {
+		t.Fatalf("battle readiness did not use the committed M2 state: calls=%d", sandbox.calls)
+	}
+}
+
+func TestBattleWaitsUntilSandboxInitializationCompletes(t *testing.T) {
+	sandbox := &sandboxReadinessSequence{states: []contracts.SandboxInfo{
+		{Status: contracts.SandboxStatusRunning, Phase: contracts.SandboxPhaseInitializing},
+		{Status: contracts.SandboxStatusRunning, Phase: contracts.SandboxPhaseFullyReady},
+	}}
+	service := &Service{sandbox: sandbox, cfg: config.ContestConfig{
+		BattleSandboxReadyTimeoutSeconds: 1,
+		BattleSandboxReadyPollIntervalMs: 1,
+	}}
+	if err := service.waitSandboxReady(t.Context(), 5, 17); err != nil {
+		t.Fatalf("battle did not wait for initialization to complete: %v", err)
+	}
+	if sandbox.calls != 2 {
+		t.Fatalf("battle accepted a sandbox before initialization finished: calls=%d", sandbox.calls)
+	}
+}
+
+func TestBattleReadinessRetriesTransientReadDeadline(t *testing.T) {
+	sandbox := &sandboxReadinessOutcomes{items: []sandboxReadinessOutcome{
+		{err: context.DeadlineExceeded},
+		{info: contracts.SandboxInfo{Status: contracts.SandboxStatusReady, Phase: contracts.SandboxPhaseReady}},
+	}}
+	service := &Service{sandbox: sandbox, cfg: config.ContestConfig{
+		BattleSandboxReadyTimeoutSeconds: 1,
+		BattleSandboxReadyPollIntervalMs: 1,
+	}}
+	if err := service.waitSandboxReady(t.Context(), 5, 17); err != nil {
+		t.Fatalf("battle did not recover from a transient readiness read timeout: %v", err)
+	}
+	if sandbox.calls != 2 {
+		t.Fatalf("readiness did not retry exactly once before Ready: calls=%d", sandbox.calls)
+	}
+}
+
+func TestBattleReadinessPollBackoffResetsWhenLifecycleProgresses(t *testing.T) {
+	base := time.Second
+	for _, tc := range []struct {
+		name      string
+		current   time.Duration
+		progress  bool
+		wantDelay time.Duration
+	}{
+		{name: "state changed", current: 4 * time.Second, progress: true, wantDelay: time.Second},
+		{name: "first unchanged observation", current: time.Second, wantDelay: 2 * time.Second},
+		{name: "grows to cap", current: 4 * time.Second, wantDelay: 5 * time.Second},
+		{name: "stays at cap", current: 5 * time.Second, wantDelay: 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nextSandboxReadinessPollInterval(base, tc.current, tc.progress); got != tc.wantDelay {
+				t.Fatalf("nextSandboxReadinessPollInterval()=%s, want %s", got, tc.wantDelay)
+			}
+		})
+	}
+}
+
+func TestContestPrevalidationAcceptsUsableReadyPhase(t *testing.T) {
+	sandbox := &sandboxReadinessSequence{states: []contracts.SandboxInfo{
+		{Status: contracts.SandboxStatusReady, Phase: contracts.SandboxPhaseReady},
+	}}
+	service := &Service{sandbox: sandbox, cfg: config.ContestConfig{
+		BattleSandboxReadyTimeoutSeconds: 1,
+		BattleSandboxReadyPollIntervalMs: 1,
+	}}
+	if err := service.waitSandboxReady(t.Context(), 5, 17); err != nil {
+		t.Fatalf("contest prevalidation rejected a usable ready sandbox: %v", err)
+	}
+	if sandbox.calls != 1 {
+		t.Fatalf("prevalidation waited beyond its readiness contract: calls=%d", sandbox.calls)
+	}
+}
+
+func TestBattleReadinessTimeoutReportsLastObservedPhase(t *testing.T) {
+	sandbox := &sandboxReadinessSequence{states: []contracts.SandboxInfo{{
+		Status: contracts.SandboxStatusRunning, Phase: contracts.SandboxPhaseInitializing,
+	}}}
+	service := &Service{sandbox: sandbox, cfg: config.ContestConfig{
+		BattleSandboxReadyTimeoutSeconds: 1,
+		BattleSandboxReadyPollIntervalMs: 1,
+	}}
+	err := service.waitSandboxReady(t.Context(), 5, 17)
+	wantState := fmt.Sprintf("last_status=%d last_phase=%d", contracts.SandboxStatusRunning, contracts.SandboxPhaseInitializing)
+	appErr, ok := apperr.As(err)
+	var detail string
+	if ok && appErr.Unwrap() != nil {
+		detail = appErr.Unwrap().Error()
+	}
+	if !errors.Is(err, apperr.ErrContestSandboxUnavailable) || !strings.Contains(detail, wantState) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("readiness timeout lost the last M2 lifecycle state: %v", err)
+	}
+}
+
+func TestSandboxExecutionReadinessMatchesPublishedLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		phase int16
+		state int16
+		ready bool
+	}{
+		{"ready phase", contracts.SandboxPhaseReady, contracts.SandboxStatusReady, true},
+		{"fully initialized phase", contracts.SandboxPhaseFullyReady, contracts.SandboxStatusRunning, true},
+		{"idle usable phase", contracts.SandboxPhaseReady, contracts.SandboxStatusIdle, true},
+		{"initializing", contracts.SandboxPhaseInitializing, contracts.SandboxStatusRunning, false},
+		{"paused", contracts.SandboxPhaseFullyReady, contracts.SandboxStatusPaused, false},
+		{"creating", contracts.SandboxPhaseReady, contracts.SandboxStatusCreating, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := contracts.SandboxExecutionReady(tc.phase, tc.state); got != tc.ready {
+				t.Fatalf("SandboxExecutionReady(%d,%d)=%t, want %t", tc.phase, tc.state, got, tc.ready)
+			}
+		})
+	}
 }
 
 func (*battleBindingSandbox) CreateSandbox(context.Context, contracts.SandboxCreateRequest) (contracts.SandboxInfo, error) {
@@ -118,7 +312,7 @@ func TestBattleJudgeBindingOwnsCompensationDecision(t *testing.T) {
 	snapshot := contracts.SandboxCompositionSnapshot{Workspace: []byte(`{"directory":"/workspace"}`), Spec: contracts.SandboxCompositionSpec{
 		ID: "battle", AccessProfile: contracts.SandboxAccessContestBattle,
 		Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: "evm", ImageVersion: "1"}},
-	}, Runtimes: []contracts.CompiledRuntimeSnapshot{{InstanceCode: "chain", RuntimeID: 1, ImageID: 2, Code: "evm", ImageVersion: "1", AdapterSpec: []byte(`{"pods":[]}`)}}}
+	}, Runtimes: []contracts.CompiledRuntimeSnapshot{{InstanceCode: "chain", RuntimeID: 1, ImageID: 2, Code: "evm", ImageVersion: "1", ExecutionDigest: strings.Repeat("a", 64), AdapterSpec: []byte(`{"pods":[]}`)}}}
 	digest, err := contracts.CanonicalSnapshotDigest(snapshot)
 	if err != nil {
 		t.Fatal(err)
@@ -295,11 +489,11 @@ func (s *replaySettlementStore) TenantTx(ctx context.Context, tenantID int64, fn
 		return errors.New("wrong organizer tenant")
 	}
 	s.txs++
-	if s.txs == 2 && s.concurrentWinner {
+	if s.txs == 3 && s.concurrentWinner {
 		s.current.Status = BattleMatchStatusDone
 		s.current.ReplayRef = "s3://replays/winner.json"
 	}
-	if err := fn(ctx, s); err != nil || s.txs != 2 {
+	if err := fn(ctx, s); err != nil || s.txs != 3 {
 		return err
 	}
 	if s.cancel != nil {
@@ -317,7 +511,10 @@ func (s *replaySettlementStore) LockBattleMatchByJudgeTask(_ context.Context, te
 	}
 	return s.current, nil
 }
-func (*replaySettlementStore) GetContestProblem(context.Context, int64, int64) (ContestProblem, error) {
+func (*replaySettlementStore) GetContest(context.Context, int64, int64) (Contest, error) {
+	return Contest{}, nil
+}
+func (*replaySettlementStore) GetContestProblem(context.Context, int64, int64, int32) (ContestProblem, error) {
 	return ContestProblem{BattleRule: BattleRuleAttackDefense}, nil
 }
 func (*replaySettlementStore) GetBattleEntry(_ context.Context, _ int64, id int64) (BattleEntry, error) {
@@ -327,19 +524,35 @@ func (*replaySettlementStore) GetBattleEntry(_ context.Context, _ int64, id int6
 	}
 	return BattleEntry{TeamID: id, Role: role}, nil
 }
-func (*replaySettlementStore) GetLadderByTeam(context.Context, int64, int64, int64) (LadderRank, error) {
-	return LadderRank{Score: 1000}, nil
+func (*replaySettlementStore) GetBattleRating(_ context.Context, _, _, teamID int64) (float64, error) {
+	if teamID == 21 {
+		return 1000.123456789012, nil
+	}
+	return 1010.987654321, nil
 }
 func (s *replaySettlementStore) FinishBattleMatch(_ context.Context, match BattleMatch) (BattleMatch, error) {
 	match.Status = BattleMatchStatusDone
 	s.staged = match
 	return match, nil
 }
-func (s *replaySettlementStore) UpsertLadder(_ context.Context, rank LadderRank) (LadderRank, error) {
+func (s *replaySettlementStore) SetBattleRating(_ context.Context, rating BattleRating) error {
+	delta := s.staged.ScoreDelta
+	if delta == nil || rating.TenantID != s.staged.TenantID || rating.ContestID != s.staged.ContestID {
+		return errors.New("rating was not written with its match settlement")
+	}
+	want := delta.RatingAAfter
+	if rating.TeamID == delta.TeamBID {
+		want = delta.RatingBAfter
+	} else if rating.TeamID != delta.TeamAID {
+		return errors.New("rating belongs to another team")
+	}
+	if rating.Score != want {
+		return errors.New("current ELO lost settlement precision")
+	}
 	s.rankWrites++
-	return rank, s.rankErr
+	return s.rankErr
 }
-func (*replaySettlementStore) RefreshContestRanks(context.Context, int64, int64) error { return nil }
+func (*replaySettlementStore) MarkLeaderboardPending(context.Context, int64, int64) error { return nil }
 func (s *replaySettlementStore) ClaimBattleMatchFinalization(context.Context, int64, int64, string, time.Time) (bool, error) {
 	return false, s.deliveryErr
 }
@@ -410,7 +623,7 @@ func TestBattleReplaySettlementOwnsCandidate(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), replayTraceKey{}, "trace"))
 			defer cancel()
 			const sourceRef = "contest:2026:battle:17"
-			match := BattleMatch{ID: 17, TenantID: 5, ContestID: 2026, ProblemID: 3, EntryAID: 21, EntryBID: 22, SourceRef: sourceRef, JudgeTaskRef: "41", ScopeRef: sourceRef, Status: BattleMatchStatusRunning}
+			match := BattleMatch{ID: 17, TenantID: 5, ContestID: 2026, ProblemSeq: 3, EntryAID: 21, EntryBID: 22, SourceRef: sourceRef, JudgeTaskRef: "41", ScopeRef: sourceRef, Status: BattleMatchStatusRunning}
 			if tc.alreadyFinished {
 				match.Status, match.ReplayRef = BattleMatchStatusDone, "s3://replays/registered.json"
 			}
@@ -778,5 +991,767 @@ func TestSourceSyncPersistsPublicMaterial(t *testing.T) {
 	asset := items[0].DraftBody["composition"].(map[string]any)["init_assets"].([]any)[0].(map[string]any)
 	if asset["source_ref"] != "s3://"+formal {
 		t.Fatalf("source retained staging reference: %v", asset)
+	}
+}
+
+type contestSafetyState struct {
+	contest   Contest
+	incidents []ContestSafetyIncident
+	notices   []ContestSafetyNotification
+	audits    []audit.Entry
+	matches   []BattleMatch
+	snapshots []LadderSnapshot
+	retried   bool
+}
+
+type contestSafetyStore struct {
+	Store
+	state                              contestSafetyState
+	auditErr, enqueueErr, supersedeErr error
+	replayErr                          error
+	snapshotErr                        error
+	compensatedStatus                  int16
+	afterCommit                        func()
+}
+
+type contestSafetyTx struct {
+	TxStore
+	state *contestSafetyState
+	store *contestSafetyStore
+}
+
+type contestSafetyTxKey struct{}
+
+func (s *contestSafetyStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	if tenantID != 5 {
+		return errors.New("safety writes escaped the organizer tenant")
+	}
+	staged := s.state
+	staged.incidents, staged.notices, staged.audits = slices.Clone(staged.incidents), slices.Clone(staged.notices), slices.Clone(staged.audits)
+	staged.matches = slices.Clone(staged.matches)
+	staged.snapshots = slices.Clone(staged.snapshots)
+	tx := &contestSafetyTx{state: &staged, store: s}
+	if err := fn(context.WithValue(ctx, contestSafetyTxKey{}, tx), tx); err != nil {
+		return err
+	}
+	s.state = staged
+	if s.afterCommit != nil {
+		s.afterCommit()
+	}
+	return nil
+}
+
+func (s *contestSafetyStore) Write(ctx context.Context, entry audit.Entry) error {
+	tx, ok := ctx.Value(contestSafetyTxKey{}).(*contestSafetyTx)
+	if !ok || tx.store != s {
+		return errors.New("audit escaped the safety transaction")
+	}
+	tx.state.audits = append(tx.state.audits, entry)
+	return s.auditErr
+}
+
+func (tx *contestSafetyTx) FindContestForSandboxSecurityRevoke(context.Context, int64, string, string) (Contest, error) {
+	return tx.state.contest, nil
+}
+func (tx *contestSafetyTx) GetContestForUpdate(context.Context, int64, int64) (Contest, error) {
+	return tx.state.contest, nil
+}
+func (tx *contestSafetyTx) RecordContestSafetyIncident(_ context.Context, incident ContestSafetyIncident) (bool, error) {
+	for _, existing := range tx.state.incidents {
+		if existing.EventID == incident.EventID {
+			return false, nil
+		}
+	}
+	tx.state.incidents = append(tx.state.incidents, incident)
+	return true, nil
+}
+func (tx *contestSafetyTx) PauseContestForSandboxSecurityRevoke(_ context.Context, _, _ int64, at time.Time, eventID string) (Contest, error) {
+	tx.state.contest.SafetyPaused, tx.state.contest.SafetyPauseStartedAt, tx.state.contest.SafetyPauseEventID = true, at, eventID
+	return tx.state.contest, nil
+}
+func (*contestSafetyTx) ListContestParticipantAccounts(context.Context, int64, int64) ([]ContestParticipant, error) {
+	return []ContestParticipant{{5, 9}, {5, 7}, {6, 11}, {5, 9}, {5, 10}}, nil
+}
+func (tx *contestSafetyTx) CreateContestSafetyNotification(_ context.Context, item ContestSafetyNotification) error {
+	tx.state.notices = append(tx.state.notices, item)
+	return tx.store.enqueueErr
+}
+func (*contestSafetyTx) ListContestProblems(context.Context, int64, int64) ([]ContestProblem, error) {
+	return []ContestProblem{{CompositionDigest: "frozen-composition"}}, nil
+}
+func (tx *contestSafetyTx) ListOpenContestSafetyIncidents(context.Context, int64, int64) ([]ContestSafetyIncident, error) {
+	return tx.state.incidents, nil
+}
+func (*contestSafetyTx) ResolveOpenContestSafetyIncidents(context.Context, int64, int64, time.Time, int16, int64, float64, int64) error {
+	return nil
+}
+func (tx *contestSafetyTx) ResumeContestAfterSafetyPause(_ context.Context, _, _ int64, seconds float64, _ time.Time) (Contest, error) {
+	tx.state.contest.SafetyPaused = false
+	tx.state.contest.EndAt = tx.state.contest.EndAt.Add(time.Duration(seconds * float64(time.Second)))
+	if tx.store.compensatedStatus != 0 {
+		tx.state.contest.Status = tx.store.compensatedStatus
+	}
+	return tx.state.contest, nil
+}
+func (*contestSafetyTx) ListLadder(context.Context, int64, int64, int, int) ([]LadderRank, int64, error) {
+	return []LadderRank{{TeamID: 71, Rank: 1, Score: 100}}, 1, nil
+}
+func (tx *contestSafetyTx) UpsertLadderSnapshot(_ context.Context, snapshot LadderSnapshot) (LadderSnapshot, error) {
+	tx.state.snapshots = append(tx.state.snapshots, snapshot)
+	return snapshot, tx.store.snapshotErr
+}
+func (tx *contestSafetyTx) ListUnfinishedBattleMatchesForReplay(context.Context, int64, int64) ([]BattleMatch, error) {
+	var matches []BattleMatch
+	for _, match := range tx.state.matches {
+		if match.Status == BattleMatchStatusPending || match.Status == BattleMatchStatusRunning {
+			matches = append(matches, match)
+		}
+	}
+	return matches, nil
+}
+func (tx *contestSafetyTx) SupersedeBattleMatchForReplay(_ context.Context, _, id int64) error {
+	for i := range tx.state.matches {
+		match := &tx.state.matches[i]
+		if match.ID == id {
+			match.Status, match.FinishedAt = BattleMatchStatusReplayed, time.Now()
+			match.LeaseToken, match.LeaseUntil = "", time.Time{}
+			return tx.store.supersedeErr
+		}
+	}
+	return pgx.ErrNoRows
+}
+func (tx *contestSafetyTx) CreateReplayedBattleMatch(_ context.Context, match BattleMatch) (BattleMatch, error) {
+	match.Status = BattleMatchStatusPending
+	tx.state.matches = append(tx.state.matches, match)
+	return match, tx.store.replayErr
+}
+func (tx *contestSafetyTx) RetryFailedContestSafetyNotifications(context.Context, int64, int64, int32) (int64, error) {
+	tx.state.retried = true
+	return 3, nil
+}
+
+type contestSafetyRoles struct {
+	contracts.IdentityService
+	admin bool
+}
+
+func (r contestSafetyRoles) HasRole(context.Context, int64, string) (bool, error) {
+	return r.admin, nil
+}
+
+type contestSafetySandbox struct {
+	contracts.SandboxService
+	prepareErr, validateErr error
+}
+
+func (s contestSafetySandbox) PrepareCompositions(context.Context, []string) error {
+	return s.prepareErr
+}
+func (s contestSafetySandbox) ValidateCompositionPublication(context.Context, int64, []string) error {
+	return s.validateErr
+}
+
+func TestContestSafetyPauseFreezesNoticesAtomically(t *testing.T) {
+	failure := errors.New("storage failure")
+	for _, scenario := range []string{"commit", "audit rollback", "queue rollback", "cancel after commit"} {
+		t.Run(scenario, func(t *testing.T) {
+			store := &contestSafetyStore{state: contestSafetyState{contest: Contest{ID: 17, TenantID: 5, OrganizerID: 7, Name: "final", Status: ContestStatusRunning}}}
+			ctx, cancel := context.WithCancel(logging.WithTrace(t.Context(), "safety-trace"))
+			defer cancel()
+			if scenario == "audit rollback" {
+				store.auditErr = failure
+			}
+			if scenario == "queue rollback" {
+				store.enqueueErr = failure
+			}
+			if scenario == "cancel after commit" {
+				store.afterCommit = cancel
+			}
+			svc := Service{store: store, audit: store}
+			event := contracts.SandboxImageRevokedEvent{TenantID: 5, SandboxID: 31, EventID: "41", Reason: "image_security_revoked", SourceRef: "contest:2026:problem:3", ScopeRef: "contest:2026:contest:17", RevokedAt: time.Now()}
+			err := svc.HandleSandboxImageRevoked(ctx, event)
+			if store.auditErr != nil || store.enqueueErr != nil {
+				if !errors.Is(err, failure) || store.state.contest.SafetyPaused || len(store.state.incidents)+len(store.state.notices)+len(store.state.audits) != 0 {
+					t.Fatalf("failed transaction leaked a partial pause: err=%v state=%+v", err, store.state)
+				}
+				return
+			}
+			if err != nil || !store.state.contest.SafetyPaused || len(store.state.incidents) != 1 || len(store.state.notices) != 3 || len(store.state.audits) != 1 {
+				t.Fatalf("pause lost its durable notification: err=%v state=%+v", err, store.state)
+			}
+			for i, notice := range store.state.notices {
+				wantTenant := []int64{5, 5, 6}[i]
+				wantReceivers := [][]int64{{7}, {9, 10}, {11}}[i]
+				wantRole := "student"
+				if i == 0 {
+					wantRole = "teacher"
+				}
+				if notice.TenantID != 5 || notice.RecipientTenantID != wantTenant || notice.Payload.TenantID != wantTenant || !slices.Equal(notice.Payload.Receivers, wantReceivers) || notice.Payload.TraceID != "safety-trace" || notice.Payload.Link != "/"+wantRole+"/contests/17" || notice.NoticeKind != safetyNoticePaused {
+					t.Fatalf("notification lost its audience or owner: %+v", notice)
+				}
+			}
+			// A delayed duplicate after resolution must not pause the contest again.
+			store.state.contest.SafetyPaused = false
+			if err := svc.HandleSandboxImageRevoked(t.Context(), event); err != nil || store.state.contest.SafetyPaused || len(store.state.notices) != 3 {
+				t.Fatalf("duplicate event resurrected the pause or request: %v", err)
+			}
+		})
+	}
+}
+
+func TestContestSafetyResolutionKeepsNoticeWithDecision(t *testing.T) {
+	failure := errors.New("unavailable")
+	for _, scenario := range []string{"commit", "prepare rejected", "publication revoked", "audit rollback", "queue rollback"} {
+		t.Run(scenario, func(t *testing.T) {
+			pausedAt := time.Now().Add(-time.Minute)
+			store := &contestSafetyStore{state: contestSafetyState{contest: Contest{ID: 17, TenantID: 5, OrganizerID: 7, Status: ContestStatusRunning, SafetyPaused: true, SafetyPauseStartedAt: pausedAt, SafetyPauseEventID: "41", EndAt: time.Now().Add(time.Hour)}, incidents: []ContestSafetyIncident{{EventID: "41"}}}}
+			sandbox := contestSafetySandbox{}
+			switch scenario {
+			case "prepare rejected":
+				sandbox.prepareErr = failure
+			case "publication revoked":
+				sandbox.validateErr = failure
+			case "audit rollback":
+				store.auditErr = failure
+			case "queue rollback":
+				store.enqueueErr = failure
+			}
+			svc := Service{store: store, audit: store, roles: contestSafetyRoles{}, sandbox: sandbox}
+			ctx := tenant.WithContext(t.Context(), tenant.Identity{TenantID: 5, AccountID: 7})
+			_, err := svc.ResolveContestSafety(ctx, 17, ContestSafetyResolutionCompensate)
+			if scenario != "commit" {
+				if !errors.Is(err, failure) || !store.state.contest.SafetyPaused || len(store.state.notices)+len(store.state.audits) != 0 {
+					t.Fatalf("failed resolution leaked its decision: err=%v state=%+v", err, store.state)
+				}
+				return
+			}
+			if err != nil || store.state.contest.SafetyPaused || len(store.state.notices) != 3 || len(store.state.audits) != 1 {
+				t.Fatalf("resolution lost its durable notification: err=%v state=%+v", err, store.state)
+			}
+			for _, notice := range store.state.notices {
+				if notice.NoticeKind != safetyNoticeResumed || notice.EventID != "41" || notice.Payload.Type != "contest.safety_resumed" {
+					t.Fatalf("resolution lost its event identity: %+v", notice)
+				}
+			}
+		})
+	}
+}
+
+func TestContestSafetyResolutionPreservesFrozenLeaderboard(t *testing.T) {
+	failure := errors.New("snapshot unavailable")
+	for _, tc := range []struct {
+		name        string
+		mode        string
+		from, to    int16
+		wantCount   int
+		snapshotErr error
+	}{
+		{name: "running enters freeze", from: ContestStatusRunning, to: ContestStatusFrozen, wantCount: 1},
+		{name: "ended reopens frozen", from: ContestStatusEnded, to: ContestStatusFrozen, wantCount: 1},
+		{name: "existing freeze retained", from: ContestStatusFrozen, to: ContestStatusFrozen},
+		{name: "reopens live standings", from: ContestStatusFrozen, to: ContestStatusRunning},
+		{name: "snapshot rollback", from: ContestStatusRunning, to: ContestStatusFrozen, snapshotErr: failure},
+		{name: "replay enters freeze", mode: ContestSafetyResolutionReplay, from: ContestStatusRunning, to: ContestStatusFrozen, wantCount: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &contestSafetyStore{snapshotErr: tc.snapshotErr, compensatedStatus: tc.to, state: contestSafetyState{contest: Contest{ID: 17, TenantID: 5, OrganizerID: 7, Mode: ContestModeSolve, Status: tc.from, SafetyPaused: true, SafetyPauseStartedAt: time.Now().Add(-time.Minute), SafetyPauseEventID: "41"}, incidents: []ContestSafetyIncident{{EventID: "41"}}}}
+			generator, err := snowflake.NewNode(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mode := tc.mode
+			if mode == "" {
+				mode = ContestSafetyResolutionCompensate
+			} else {
+				store.state.contest.Mode = ContestModeBattle
+			}
+			svc := Service{store: store, ids: generator, audit: store, roles: contestSafetyRoles{}, sandbox: contestSafetySandbox{}, cfg: config.ContestConfig{MatchmakerBatchSize: 20}}
+			ctx := tenant.WithContext(t.Context(), tenant.Identity{TenantID: 5, AccountID: 7})
+			_, err = svc.ResolveContestSafety(ctx, 17, mode)
+			if tc.snapshotErr != nil {
+				if !errors.Is(err, failure) || !store.state.contest.SafetyPaused || store.state.contest.Status != tc.from || len(store.state.snapshots)+len(store.state.notices)+len(store.state.audits) != 0 {
+					t.Fatalf("snapshot failure leaked recovery: err=%v state=%+v", err, store.state)
+				}
+				return
+			}
+			if err != nil || store.state.contest.SafetyPaused || len(store.state.snapshots) != tc.wantCount {
+				t.Fatalf("frozen state lost its matching snapshot: err=%v state=%+v", err, store.state)
+			}
+			if tc.wantCount == 1 {
+				snapshot := store.state.snapshots[0]
+				if snapshot.TenantID != 5 || snapshot.ContestID != 17 || snapshot.SnapshotStatus != ContestStatusFrozen || len(snapshot.Ranking) != 1 || snapshot.Ranking[0].TeamID != 71 {
+					t.Fatalf("recovery created an unrelated snapshot: %+v", snapshot)
+				}
+			}
+		})
+	}
+}
+
+func TestContestSafetyResolutionReplacesUnfinishedBattlesAtomically(t *testing.T) {
+	failure := errors.New("resolution write failed")
+	for _, mode := range []string{ContestSafetyResolutionCompensate, ContestSafetyResolutionReplay} {
+		for _, scenario := range []string{"commit", "supersede rollback", "replacement rollback", "queue rollback", "audit rollback"} {
+			t.Run(mode+"/"+scenario, func(t *testing.T) {
+				endAt := time.Now().Add(time.Hour)
+				old := []BattleMatch{
+					{ID: 21, TenantID: 5, ContestID: 17, ProblemSeq: 3, EntryAID: 71, EntryBID: 72, SourceRef: "contest:2026:battle:21", ScopeRef: "contest:2026:battle:21", Status: BattleMatchStatusPending},
+					{ID: 22, TenantID: 5, ContestID: 17, ProblemSeq: 3, EntryAID: 72, EntryBID: 73, SourceRef: "contest:2026:battle:22", ScopeRef: "contest:2026:battle:22", Status: BattleMatchStatusRunning, SandboxRef: "31", JudgeTaskRef: "41", LeaseToken: "old-lease", AttemptCount: 3},
+					{ID: 23, Status: BattleMatchStatusDone, Result: BattleResultAWin, ReplayRef: "s3://replays/completed.json"},
+					{ID: 24, Status: BattleMatchStatusFailed},
+				}
+				store := &contestSafetyStore{state: contestSafetyState{contest: Contest{ID: 17, TenantID: 5, OrganizerID: 7, Mode: ContestModeBattle, Status: ContestStatusRunning, SafetyPaused: true, SafetyPauseStartedAt: time.Now().Add(-time.Minute), SafetyPauseEventID: "41", EndAt: endAt}, incidents: []ContestSafetyIncident{{EventID: "41"}}, matches: old}}
+				switch scenario {
+				case "supersede rollback":
+					store.supersedeErr = failure
+				case "replacement rollback":
+					store.replayErr = failure
+				case "queue rollback":
+					store.enqueueErr = failure
+				case "audit rollback":
+					store.auditErr = failure
+				}
+				generator, err := snowflake.NewNode(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				svc := Service{store: store, ids: generator, audit: store, roles: contestSafetyRoles{}, sandbox: contestSafetySandbox{}}
+				ctx := tenant.WithContext(t.Context(), tenant.Identity{TenantID: 5, AccountID: 7})
+				_, err = svc.ResolveContestSafety(ctx, 17, mode)
+				if scenario != "commit" {
+					if !errors.Is(err, failure) || !store.state.contest.SafetyPaused || !store.state.contest.EndAt.Equal(endAt) || !reflect.DeepEqual(store.state.matches, old) || len(store.state.notices)+len(store.state.audits) != 0 {
+						t.Fatalf("partial recovery escaped rollback: err=%v state=%+v", err, store.state)
+					}
+					return
+				}
+				if err != nil || store.state.contest.SafetyPaused || len(store.state.matches) != 6 || len(store.state.audits) != 1 {
+					t.Fatalf("recovery failed: err=%v state=%+v", err, store.state)
+				}
+				if (mode == ContestSafetyResolutionCompensate) != store.state.contest.EndAt.After(endAt) {
+					t.Fatal("resolution did not preserve its chosen time policy")
+				}
+				for i := range 2 {
+					previous, replacement := store.state.matches[i], store.state.matches[i+4]
+					if previous.Status != BattleMatchStatusReplayed || previous.JudgeTaskRef != old[i].JudgeTaskRef || previous.SandboxRef != old[i].SandboxRef || previous.LeaseToken != "" {
+						t.Fatalf("old evidence or cleanup state lost: %+v", previous)
+					}
+					if replacement.ID <= 24 || replacement.SourceRef == previous.SourceRef || replacement.ScopeRef != replacement.SourceRef || replacement.EntryAID != previous.EntryAID || replacement.EntryBID != previous.EntryBID || replacement.ProblemSeq != previous.ProblemSeq || replacement.TenantID != 5 || replacement.ContestID != 17 || replacement.Status != BattleMatchStatusPending || replacement.JudgeTaskRef != "" || replacement.SandboxRef != "" || replacement.AttemptCount != 0 {
+						t.Fatalf("replacement inherited revoked execution or changed frozen entries: %+v", replacement)
+					}
+				}
+				if !reflect.DeepEqual(store.state.matches[2:4], old[2:]) {
+					t.Fatal("recovery changed a settled match")
+				}
+				var detail struct {
+					ReplayedMatchCount int `json:"replayed_match_count"`
+				}
+				if err := json.Unmarshal([]byte(store.state.audits[0].Detail), &detail); err != nil || detail.ReplayedMatchCount != 2 || store.state.audits[0].Action != "contest.safety."+mode {
+					t.Fatal("resolution audit lost its recovery scope")
+				}
+				if _, err := svc.ResolveContestSafety(ctx, 17, mode); err == nil || len(store.state.matches) != 6 {
+					t.Fatal("repeated recovery created another set of matches")
+				}
+			})
+		}
+	}
+}
+
+func TestReplayedBattleIgnoresLateJudgeEvents(t *testing.T) {
+	match := BattleMatch{ID: 17, TenantID: 5, ContestID: 19, SourceRef: "contest:2026:battle:17", JudgeTaskRef: "41", Status: BattleMatchStatusReplayed}
+	store := &replaySettlementStore{current: match}
+	judge := replaySettlementJudge{task: contracts.JudgeTaskInfo{SourceRef: match.SourceRef, Status: contracts.JudgeTaskStatusDone}}
+	svc := Service{store: store, judge: judge}
+	if err := svc.HandleBattleJudgeCompleted(t.Context(), contracts.JudgeCompletedEvent{TenantID: 5, TaskID: 41, SourceRef: match.SourceRef}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.HandleBattleJudgeFailed(t.Context(), contracts.JudgeFailedEvent{TenantID: 5, TaskID: 41, SourceRef: match.SourceRef}); err != nil {
+		t.Fatal(err)
+	}
+	if store.rankWrites != 0 || !reflect.DeepEqual(store.current, match) {
+		t.Fatal("late event changed the superseded match or standings")
+	}
+}
+
+type replayCleanupStore struct {
+	Store
+	TxStore
+	completed bool
+	token     string
+}
+
+func (s *replayCleanupStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	if tenantID != 5 {
+		return errors.New("cleanup escaped the organizer tenant")
+	}
+	return fn(ctx, s)
+}
+func (s *replayCleanupStore) ClaimBattleMatchFinalization(_ context.Context, tenantID, id int64, token string, _ time.Time) (bool, error) {
+	if tenantID != 5 || id != 17 {
+		return false, errors.New("cleanup changed match identity")
+	}
+	s.token = token
+	return !s.completed, nil
+}
+func (s *replayCleanupStore) CompleteBattleMatchFinalization(_ context.Context, tenantID, id int64, token string) (bool, error) {
+	if tenantID != 5 || id != 17 || token != s.token {
+		return false, errors.New("cleanup completed another owner lease")
+	}
+	s.completed = true
+	return true, nil
+}
+
+type replayCleanupSandbox struct {
+	contracts.SandboxService
+	recycle func(context.Context, contracts.SandboxRecycleRequest) error
+}
+
+func (s replayCleanupSandbox) RecycleByScopeRef(ctx context.Context, req contracts.SandboxRecycleRequest) error {
+	return s.recycle(ctx, req)
+}
+
+func TestReplayedBattleCleanupRetriesWithoutJudgeOrScoreSideEffects(t *testing.T) {
+	store := &replayCleanupStore{}
+	match := BattleMatch{ID: 17, TenantID: 5, ContestID: 19, SourceRef: "contest:2026:battle:17", ScopeRef: "contest:2026:battle:17", Status: BattleMatchStatusReplayed}
+	failure := errors.New("sandbox cleanup unavailable")
+	calls := 0
+	sandbox := replayCleanupSandbox{recycle: func(ctx context.Context, req contracts.SandboxRecycleRequest) error {
+		calls++
+		_, bounded := ctx.Deadline()
+		if !bounded || req.TenantID != 5 || req.SourceRef != match.SourceRef || req.ScopeRef != match.ScopeRef || req.Reason != "battle_replayed" {
+			t.Fatalf("cleanup escaped the superseded execution or lost its deadline: %+v", req)
+		}
+		if calls == 1 {
+			return failure
+		}
+		return nil
+	}}
+	svc := Service{store: store, sandbox: sandbox, cfg: config.ContestConfig{MatchmakerLeaseDurationMs: 1000}}
+	if err := svc.reconcileBattleMatch(t.Context(), match); !errors.Is(err, failure) || store.completed {
+		t.Fatalf("cleanup failure was acknowledged: %v", err)
+	}
+	if err := svc.reconcileBattleMatch(t.Context(), match); err != nil || !store.completed {
+		t.Fatalf("cleanup did not recover: %v", err)
+	}
+	if err := svc.reconcileBattleMatch(t.Context(), match); err != nil || calls != 2 {
+		t.Fatalf("completed cleanup was executed again: %v", err)
+	}
+}
+
+type failedBattleStartExecutionStore struct {
+	replayCleanupStore
+	current                    BattleMatch
+	problem                    ContestProblem
+	delayTerminalCAS           time.Duration
+	requireBoundedFailureWrite bool
+	mu                         sync.Mutex
+}
+
+func (s *failedBattleStartExecutionStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if tenantID != s.current.TenantID {
+		return errors.New("battle start escaped the organizer tenant")
+	}
+	return fn(ctx, s)
+}
+
+func (s *failedBattleStartExecutionStore) RenewBattleMatchStartLease(_ context.Context, tenantID, id int64, token string, _ time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tenantID != s.current.TenantID || id != s.current.ID || token != s.current.LeaseToken {
+		return false, errors.New("battle start renewed another worker lease")
+	}
+	return s.current.Status != BattleMatchStatusFailed, nil
+}
+
+func (s *failedBattleStartExecutionStore) GetContest(_ context.Context, tenantID, id int64) (Contest, error) {
+	return Contest{ID: id, TenantID: tenantID, OrganizerID: 7}, nil
+}
+
+func (s *failedBattleStartExecutionStore) GetContestProblem(_ context.Context, tenantID, contestID int64, problemSeq int32) (ContestProblem, error) {
+	if tenantID != s.problem.TenantID || contestID != s.current.ContestID || problemSeq != s.problem.Seq {
+		return ContestProblem{}, errors.New("battle start loaded another problem")
+	}
+	return s.problem, nil
+}
+
+func (s *failedBattleStartExecutionStore) GetBattleEntry(_ context.Context, tenantID, id int64) (BattleEntry, error) {
+	if tenantID != s.current.TenantID || (id != s.current.EntryAID && id != s.current.EntryBID) {
+		return BattleEntry{}, errors.New("battle start loaded another entry")
+	}
+	return BattleEntry{Role: BattleRoleStrategy}, nil
+}
+
+func (s *failedBattleStartExecutionStore) FailBattleMatchStart(ctx context.Context, tenantID, id int64, token string) (BattleMatch, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return BattleMatch{}, false, err
+	}
+	if s.requireBoundedFailureWrite {
+		if _, ok := ctx.Deadline(); !ok {
+			return BattleMatch{}, false, errors.New("failed battle write has no cleanup deadline")
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tenantID != s.current.TenantID || id != s.current.ID || token != s.current.LeaseToken {
+		return BattleMatch{}, false, errors.New("battle start failed outside its lease")
+	}
+	s.current.Status = BattleMatchStatusFailed
+	if s.delayTerminalCAS > 0 {
+		time.Sleep(s.delayTerminalCAS)
+	}
+	return s.current, true, nil
+}
+
+func (s *failedBattleStartExecutionStore) GetBattleMatch(_ context.Context, tenantID, id int64) (BattleMatch, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tenantID != s.current.TenantID || id != s.current.ID {
+		return BattleMatch{}, errors.New("terminal cleanup loaded another battle match")
+	}
+	return s.current, nil
+}
+
+type failedBattleStartExecutionSandbox struct {
+	replayCleanupSandbox
+	store           *failedBattleStartExecutionStore
+	createErr       error
+	cancelReadiness context.CancelFunc
+}
+
+func (s *failedBattleStartExecutionSandbox) CreateSandbox(context.Context, contracts.SandboxCreateRequest) (contracts.SandboxInfo, error) {
+	if s.createErr != nil {
+		return contracts.SandboxInfo{}, s.createErr
+	}
+	return contracts.SandboxInfo{SandboxID: 31}, nil
+}
+
+func (s *failedBattleStartExecutionSandbox) GetSandbox(context.Context, int64, int64) (contracts.SandboxInfo, error) {
+	if s.cancelReadiness != nil {
+		s.cancelReadiness()
+		s.cancelReadiness = nil
+	}
+	return contracts.SandboxInfo{Status: contracts.SandboxStatusFailed}, nil
+}
+
+func (*failedBattleStartExecutionSandbox) RestoreSandboxArchive(context.Context, contracts.SandboxArchiveRestoreRequest) error {
+	return nil
+}
+
+func TestBattleStartFailuresFinalizeAfterReleasingStartLease(t *testing.T) {
+	snapshot := contracts.SandboxCompositionSnapshot{Workspace: []byte(`{"directory":"/workspace"}`), Spec: contracts.SandboxCompositionSpec{
+		ID: "battle", AccessProfile: contracts.SandboxAccessContestBattle,
+		Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: "evm", ImageVersion: "1"}},
+	}, Runtimes: []contracts.CompiledRuntimeSnapshot{{InstanceCode: "chain", RuntimeID: 1, ImageID: 2, Code: "evm", ImageVersion: "1", ExecutionDigest: strings.Repeat("a", 64), AdapterSpec: []byte(`{"pods":[]}`)}}}
+	digest, err := contracts.CanonicalSnapshotDigest(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Digest = digest
+	for _, tc := range []struct {
+		name                  string
+		invalidConfig         bool
+		createErr             error
+		delayTerminal         time.Duration
+		cancelDuringReadiness bool
+		wantErr               error
+	}{
+		{name: "invalid locked composition", invalidConfig: true, wantErr: apperr.ErrContestProblemInvalid},
+		{name: "sandbox creation", createErr: errors.New("sandbox API unavailable"), wantErr: apperr.ErrContestSandboxUnavailable},
+		{name: "sandbox preparation after terminal CAS races lease renewal", delayTerminal: 1200 * time.Millisecond, wantErr: apperr.ErrContestSandboxUnavailable},
+		{name: "parent cancellation during sandbox readiness", cancelDuringReadiness: true, wantErr: apperr.ErrContestSandboxUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			match := BattleMatch{ID: 17, TenantID: 5, ContestID: 19, ProblemSeq: 23, EntryAID: 29, EntryBID: 31, SourceRef: "contest:2026:battle:17", ScopeRef: "contest:2026:battle:17", LeaseToken: "start-worker"}
+			problem := ContestProblem{TenantID: match.TenantID, ContestID: match.ContestID, Seq: match.ProblemSeq, CompositionDigest: digest, CompositionSnapshot: &snapshot}
+			if tc.invalidConfig {
+				problem.CompositionSnapshot = nil
+			}
+			store := &failedBattleStartExecutionStore{current: match, problem: problem, delayTerminalCAS: tc.delayTerminal, requireBoundedFailureWrite: tc.cancelDuringReadiness}
+			sandbox := &failedBattleStartExecutionSandbox{store: store, createErr: tc.createErr}
+			ctx := t.Context()
+			var cancel context.CancelFunc
+			if tc.cancelDuringReadiness {
+				ctx, cancel = context.WithCancel(ctx)
+				sandbox.cancelReadiness = cancel
+				defer cancel()
+			}
+			calls := 0
+			sandbox.replayCleanupSandbox.recycle = func(_ context.Context, req contracts.SandboxRecycleRequest) error {
+				calls++
+				if store.token == "" || req.TenantID != match.TenantID || req.ScopeRef != match.ScopeRef || req.SourceRef != match.SourceRef || req.Reason != "battle_failed" {
+					return errors.New("sandbox was recycled without the terminal delivery lease")
+				}
+				return nil
+			}
+			svc := Service{store: store, sandbox: sandbox, cfg: config.ContestConfig{
+				MatchmakerLeaseDurationMs: 3000, BattleSandboxReadyTimeoutSeconds: 1, BattleSandboxReadyPollIntervalMs: 1,
+			}}
+			err := svc.executeBattleMatch(ctx, match)
+			if !errors.Is(err, tc.wantErr) || errors.Is(err, errBattleStartTerminalCleanupNeeded) {
+				t.Fatalf("battle start did not preserve its error boundary: %v", err)
+			}
+			if store.current.Status != BattleMatchStatusFailed || !store.completed || calls != 1 {
+				t.Fatalf("failed match cleanup did not complete through the delivery lease: status=%d completed=%t calls=%d", store.current.Status, store.completed, calls)
+			}
+		})
+	}
+}
+
+type safetyNotificationBus struct {
+	eventbus.Bus
+	publish func(context.Context, string, any) error
+}
+
+func (b safetyNotificationBus) Publish(ctx context.Context, subject string, payload any) error {
+	return b.publish(ctx, subject, payload)
+}
+
+type safetyDeliveryStore struct {
+	Store
+	TxStore
+	payload                 []byte
+	completeErr, commitErr  error
+	skipped, published      bool
+	attempts, commits       int
+	reason                  string
+	nextAttempt             time.Time
+	privileged, tenantWrite bool
+}
+
+func (s *safetyDeliveryStore) PrivilegedTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
+	s.privileged = true
+	defer func() { s.privileged = false }()
+	return fn(ctx, s)
+}
+func (s *safetyDeliveryStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	if s.privileged || tenantID != 5 {
+		return errors.New("delivery write used discovery privileges")
+	}
+	s.tenantWrite = true
+	defer func() { s.tenantWrite = false }()
+	if err := fn(ctx, s); err != nil {
+		return err
+	}
+	if s.commitErr == nil {
+		s.commits++
+	}
+	return s.commitErr
+}
+func (s *safetyDeliveryStore) ListPendingContestSafetyNotifications(_ context.Context, limit, max int32, _ time.Time) ([]ContestSafetyNotificationRef, error) {
+	if !s.privileged || limit != 2 || max != 3 {
+		return nil, errors.New("unbounded or unprivileged discovery")
+	}
+	return []ContestSafetyNotificationRef{{ID: 51, TenantID: 5}, {ID: 52, TenantID: 5}}, nil
+}
+func (s *safetyDeliveryStore) LockPendingContestSafetyNotification(_ context.Context, _, _ int64, _ int32, _ time.Time) ([]byte, error) {
+	if !s.tenantWrite {
+		return nil, errors.New("missing delivery transaction")
+	}
+	if s.skipped {
+		return nil, pgx.ErrNoRows
+	}
+	return s.payload, nil
+}
+func (s *safetyDeliveryStore) CompleteContestSafetyNotificationAttempt(_ context.Context, _, _ int64, published bool, reason string, next time.Time) error {
+	s.attempts++
+	s.published, s.reason, s.nextAttempt = published, reason, next
+	return s.completeErr
+}
+
+func TestContestSafetyDeliveryRetainsFrozenRequestAcrossFailures(t *testing.T) {
+	want := contracts.NotifySendRequestedEvent{RequestID: "contest:2026:safety:41_2", TenantID: 6, TraceID: "original-trace", Type: "contest.safety_paused", Receivers: []int64{11}, Params: map[string]string{"contest": "final"}, Link: "/student/contests/17"}
+	payload, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("broker unavailable")
+	for _, scenario := range []string{"broker failure", "ack then write failure", "ack then uncertain commit", "locked elsewhere", "invalid payload", "canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			store := &safetyDeliveryStore{payload: payload}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var brokerErr error
+			var wantErr error
+			switch scenario {
+			case "broker failure":
+				brokerErr, wantErr = failure, failure
+			case "ack then write failure":
+				store.completeErr, wantErr = failure, failure
+			case "ack then uncertain commit":
+				store.commitErr, wantErr = db.ErrCommitOutcomeUnknown, db.ErrCommitOutcomeUnknown
+			case "locked elsewhere":
+				store.skipped = true
+			case "invalid payload":
+				store.payload, wantErr = []byte(`{`), apperr.ErrContestNotifyFailed
+			case "canceled":
+				cancel()
+				wantErr = context.Canceled
+			}
+			calls := 0
+			bus := safetyNotificationBus{publish: func(ctx context.Context, subject string, payload any) error {
+				calls++
+				if !store.tenantWrite || subject != contracts.SubjectNotifySendRequested || logging.TraceFromContext(ctx) != want.TraceID || !reflect.DeepEqual(payload, want) {
+					t.Fatalf("delivery changed the committed request or escaped its lock: %+v", payload)
+				}
+				return brokerErr
+			}}
+			svc := Service{store: store, bus: bus, cfg: config.ContestConfig{MatchmakerBatchSize: 2, AsyncMaxAttempts: 3, MatchmakerPollIntervalSeconds: 1}}
+			before := time.Now()
+			err := svc.RunSafetyNotificationsOnce(ctx)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("lost failure: got %v want %v", err, wantErr)
+			}
+			if scenario == "locked elsewhere" || scenario == "canceled" {
+				if calls != 0 || store.attempts != 0 {
+					t.Fatal("unowned request reached the broker")
+				}
+				return
+			}
+			if store.attempts != 2 || (scenario != "invalid payload" && calls != 2) {
+				t.Fatal("one failed request blocked the rest of the batch")
+			}
+			if scenario == "broker failure" || scenario == "invalid payload" {
+				if store.commits != 2 || store.published || store.reason == "" || store.nextAttempt.Before(before.Add(time.Second)) {
+					t.Fatalf("delivery failure did not commit a delayed retry: %+v", store)
+				}
+			}
+			store.completeErr, store.commitErr, brokerErr, store.payload = nil, nil, nil, payload
+			if err := svc.RunSafetyNotificationsOnce(ctx); err != nil || !store.published || store.reason != "" {
+				t.Fatalf("same frozen request did not recover: %v", err)
+			}
+		})
+	}
+}
+
+func TestContestSafetyNotificationRetryRequiresManagementAndAudit(t *testing.T) {
+	failure := errors.New("audit unavailable")
+	for _, scenario := range []string{"organizer", "school admin", "other teacher", "audit rollback"} {
+		t.Run(scenario, func(t *testing.T) {
+			store := &contestSafetyStore{state: contestSafetyState{contest: Contest{ID: 17, TenantID: 5, OrganizerID: 7, SafetyPaused: true}}}
+			accountID := int64(7)
+			if scenario == "other teacher" || scenario == "school admin" {
+				accountID = 8
+			}
+			if scenario == "audit rollback" {
+				store.auditErr = failure
+			}
+			svc := Service{store: store, audit: store, roles: contestSafetyRoles{admin: scenario == "school admin"}, cfg: config.ContestConfig{AsyncMaxAttempts: 3}}
+			ctx := tenant.WithContext(t.Context(), tenant.Identity{TenantID: 5, AccountID: accountID})
+			result, err := svc.RetryContestSafetyNotifications(ctx, 17)
+			if scenario == "other teacher" || scenario == "audit rollback" {
+				if err == nil || store.state.retried || len(store.state.audits) != 0 {
+					t.Fatalf("unauthorized or unaudited retry committed: %v", err)
+				}
+				return
+			}
+			wantRole := contracts.RoleNumTeacher
+			if scenario == "school admin" {
+				wantRole = contracts.RoleNumSchoolAdmin
+			}
+			if err != nil || result.RetriedCount != 3 || !store.state.retried || !store.state.contest.SafetyPaused || len(store.state.audits) != 1 || store.state.audits[0].ActorRole != wantRole {
+				t.Fatalf("retry changed safety state or lost the actor: result=%+v err=%v", result, err)
+			}
+		})
 	}
 }

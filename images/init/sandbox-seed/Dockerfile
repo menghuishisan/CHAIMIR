@@ -1,5 +1,5 @@
 # 本文件构建沙箱初始化容器镜像。
-FROM alpine:3.22@sha256:14358309a308569c32bdc37e2e0e9694be33a9d99e68afb0f5ff33cc1f695dce
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 LABEL org.opencontainers.image.title="init/sandbox-seed"
 LABEL org.opencontainers.image.description="Chaimir sandbox workspace seeding init image"

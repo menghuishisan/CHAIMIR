@@ -12,57 +12,69 @@ import (
 
 // Runtime 描述可调度链运行时及其声明式适配器清单。
 type Runtime struct {
-	ID             int64
-	Code           string
-	Name           string
-	Eco            string
-	AdapterLevel   int16
-	AdapterSpec    AdapterSpec
-	CapabilityImpl string
-	PluginRef      string
-	SelftestStatus int16
-	SelftestDetail json.RawMessage
-	Status         int16
+	ID              int64
+	Code            string
+	Name            string
+	Eco             string
+	AdapterLevel    int16
+	AdapterSpec     AdapterSpec
+	CapabilityImpl  string
+	PluginRef       string
+	ExecutionDigest string
+	SelftestStatus  int16
+	Status          int16
 }
 
 // RuntimeImage 描述一个已登记的不可变运行时镜像版本。
 type RuntimeImage struct {
-	ID           int64
-	RuntimeID    int64
-	ImageURL     string
-	Version      string
-	Status       int16
-	GenesisBaked bool
+	ID              int64
+	RuntimeID       int64
+	ImageURL        string
+	Version         string
+	Status          int16
+	ExecutionDigest string
+	SelftestStatus  int16
+}
+
+type RuntimeVerification struct {
+	RuntimeID       int64
+	ImageID         int64
+	ExecutionDigest string
+	SelftestStatus  int16
+	SelftestDetail  json.RawMessage
 }
 
 // CompositionPrepull 描述冻结组合在指定集群和节点集合上的预拉取证明。
 // 预拉取状态属于组合闭包,不能挂在镜像版本本身,否则不同组合会互相覆盖。
 type CompositionPrepull struct {
-	ID                int64
 	TargetKey         string
 	CompositionDigest string
 	Status            int16
 	AttemptID         string
-	DaemonsetName     string
 	ImageClosure      json.RawMessage
 	DesiredNodes      int32
 	ReadyNodes        int32
 	Detail            json.RawMessage
 	StartedAt         time.Time
-	CompletedAt       time.Time
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
 }
 
 // CapabilityConstraints 是 manifest 能力约束的唯一结构化表达。
 type CapabilityConstraints struct {
-	Provides      []string       `json:"provides"`
-	Requires      []string       `json:"requires"`
-	Conflicts     []string       `json:"conflicts"`
-	Cardinality   string         `json:"cardinality"`
-	Placement     string         `json:"placement"`
-	ConfigSchema  map[string]any `json:"config_schema"`
-	StudentAccess string         `json:"student_access"`
+	Provides      []CapabilityRef `json:"provides"`
+	Requires      []CapabilityRef `json:"requires"`
+	Conflicts     []CapabilityRef `json:"conflicts"`
+	Cardinality   string          `json:"cardinality"`
+	Placement     string          `json:"placement"`
+	ConfigSchema  map[string]any  `json:"config_schema"`
+	StudentAccess string          `json:"student_access"`
+}
+
+// CapabilityRef identifies a versioned interface and its declared operation set.
+// Versions are interface major versions, independent of image and software versions.
+type CapabilityRef struct {
+	Name       string   `json:"name"`
+	Version    string   `json:"version"`
+	Operations []string `json:"operations,omitempty"`
 }
 
 // Tool 描述可挂载到沙箱的工具定义。
@@ -104,37 +116,39 @@ type CatalogTool struct {
 
 // Sandbox 描述单个沙箱实例的内部运行态快照。
 type Sandbox struct {
-	ID                  int64
-	TenantID            int64
-	Namespace           string
-	SourceRef           string
-	ScopeRef            string
-	CompositionDigest   string
-	CompositionSnapshot json.RawMessage
-	AccessProfile       string
-	OwnerAccountID      int64
-	SharedAccountIDs    []int64
-	Phase               int16
-	Status              int16
-	KeepAlive           bool
-	SnapshotEnabled     bool
-	CodeStorageKey      string
-	CodeHash            string
-	recycleSaved        bool
-	WorkspaceRevision   int64
-	InitCodeRef         string
-	InitScriptRef       string
-	SnapshotRef         string
-	SnapshotDomains     []string
-	SnapshotCreatedAt   time.Time
-	SnapshotExpireAt    time.Time
-	KeepAliveUntil      time.Time
-	LastActiveAt        time.Time
-	ExpireAt            time.Time
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
-	resourceLeaseToken  string
-	resourceLeaseUntil  time.Time
+	ID                    int64
+	TenantID              int64
+	Namespace             string
+	SourceRef             string
+	ScopeRef              string
+	CompositionDigest     string
+	CompositionSnapshot   json.RawMessage
+	AccessProfile         string
+	OwnerAccountID        int64
+	SharedAccountIDs      []int64
+	Phase                 int16
+	Status                int16
+	PreparationOutcome    int16
+	PreparationFinishedAt time.Time
+	SnapshotEnabled       bool
+	CodeStorageKey        string
+	CodeHash              string
+	recycleSaved          bool
+	imageSecurityRevoked  bool
+	WorkspaceRevision     int64
+	InitCodeRef           string
+	InitScriptRef         string
+	SnapshotRef           string
+	SnapshotDomains       []string
+	SnapshotCreatedAt     time.Time
+	SnapshotExpireAt      time.Time
+	KeepAliveUntil        time.Time
+	LastActiveAt          time.Time
+	ExpireAt              time.Time
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+	resourceLeaseToken    string
+	resourceLeaseUntil    time.Time
 }
 
 // SandboxTool 是冻结组件在本次读取中的访问投影，不持久化。
@@ -158,8 +172,8 @@ type TenantQuota struct {
 	MaxSnapshotRetentionMin int32
 }
 
-// SandboxRecycleOutbox 是沙箱回收事件的生产者 outbox 记录。
-type SandboxRecycleOutbox struct {
+// SandboxLifecycleOutbox 保存安全撤销和回收终态事件的发布状态。
+type SandboxLifecycleOutbox struct {
 	ID         int64
 	TenantID   int64
 	SandboxID  int64
@@ -167,12 +181,11 @@ type SandboxRecycleOutbox struct {
 	ScopeRef   string
 	Reason     string
 	TraceID    string
-	RecycledAt time.Time
+	EventType  string
+	OccurredAt time.Time
 	Status     int16
 	RetryCount int32
 	LastError  string
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
 	LeaseToken string
 	LeaseUntil time.Time
 }
@@ -281,16 +294,16 @@ type CommandToolPolicy struct {
 // ComponentBinding 描述组件需要从组合连接图获得的一个能力端点。
 // 绑定以稳定角色和目标能力表达,不记录具体 runtime/tool code。
 type ComponentBinding struct {
-	Name            string `json:"name"`
-	Title           string `json:"title,omitempty"`
-	Optional        bool   `json:"optional,omitempty"`
-	Capability      string `json:"capability"`
-	SourceComponent string `json:"source_component"`
-	SourceEndpoint  string `json:"source_endpoint,omitempty"`
-	Endpoint        string `json:"endpoint"`
-	Protocol        string `json:"protocol"`
-	RequiredAtStart bool   `json:"required_at_start"`
-	ConfigBinding   string `json:"config_binding"`
+	Name            string        `json:"name"`
+	Title           string        `json:"title,omitempty"`
+	Optional        bool          `json:"optional,omitempty"`
+	Capability      CapabilityRef `json:"capability"`
+	SourceComponent string        `json:"source_component"`
+	SourceEndpoint  string        `json:"source_endpoint,omitempty"`
+	Endpoint        string        `json:"endpoint"`
+	Protocol        string        `json:"protocol"`
+	RequiredAtStart bool          `json:"required_at_start"`
+	ConfigBinding   string        `json:"config_binding"`
 	// Multiple 将一个或多个目标编码为 JSON 地址数组，不能用作卷来源。
 	Multiple bool `json:"multiple,omitempty"`
 }

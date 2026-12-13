@@ -25,7 +25,20 @@ import (
 	"chaimir/pkg/logging"
 )
 
-var errBattleStartLeaseLost = errors.New("对局启动租约已失效")
+var (
+	errBattleStartLeaseLost             = errors.New("对局启动租约已失效")
+	errBattleStartTerminalCleanupNeeded = errors.New("对局启动失败需经终态交付回收")
+)
+
+type battleStartTerminalCleanupError struct {
+	cause error
+}
+
+func (e *battleStartTerminalCleanupError) Error() string { return e.cause.Error() }
+func (e *battleStartTerminalCleanupError) Unwrap() error { return e.cause }
+func (e *battleStartTerminalCleanupError) Is(target error) bool {
+	return target == errBattleStartTerminalCleanupNeeded
+}
 
 // SubmitBattleEntry 提交对抗赛参战物并为可用对手创建待执行对局。
 func (s *Service) SubmitBattleEntry(ctx context.Context, contestID int64, req BattleEntryRequest) (BattleEntryDTO, error) {
@@ -50,7 +63,7 @@ func (s *Service) SubmitBattleEntry(ctx context.Context, contestID int64, req Ba
 		return BattleEntryDTO{}, err
 	}
 	var entry BattleEntry
-	problemID := req.ProblemID.Int64()
+	problemSeq := req.ProblemSeq
 	if err := s.store.TenantTx(ctx, organizerTenantID, func(ctx context.Context, tx TxStore) error {
 		// 与赛事状态变更共用父行锁，串行分配版本并创建对应对局。
 		currentContest, err := tx.GetContestForUpdate(ctx, organizerTenantID, contestID)
@@ -63,7 +76,7 @@ func (s *Service) SubmitBattleEntry(ctx context.Context, contestID int64, req Ba
 		if err := validateContestRunning(currentContest); err != nil {
 			return err
 		}
-		currentProblem, err := tx.GetContestProblem(ctx, organizerTenantID, problemID)
+		currentProblem, err := tx.GetContestProblem(ctx, organizerTenantID, contestID, problemSeq)
 		if err != nil {
 			return err
 		}
@@ -84,18 +97,15 @@ func (s *Service) SubmitBattleEntry(ctx context.Context, contestID int64, req Ba
 		if currentTeam.ID != team.ID {
 			return apperr.ErrContestTeamAccessDenied
 		}
-		version, err := tx.NextBattleVersion(ctx, organizerTenantID, contestID, problemID, currentTeam.ID, req.Role)
+		version, err := tx.NextBattleVersion(ctx, organizerTenantID, contestID, problemSeq, currentTeam.ID, req.Role)
 		if err != nil {
 			return err
 		}
-		if err := tx.DeactivateBattleEntries(ctx, organizerTenantID, contestID, problemID, currentTeam.ID, req.Role); err != nil {
-			return err
-		}
-		entry, err = tx.CreateBattleEntry(ctx, BattleEntry{ID: s.ids.Generate(), TenantID: organizerTenantID, ContestID: contestID, ProblemID: problemID, TeamID: currentTeam.ID, Role: req.Role, ArtifactRef: saved.CodeStorageKey, ArtifactHash: saved.CodeHash, VersionNo: version})
+		entry, err = tx.CreateBattleEntry(ctx, BattleEntry{ID: s.ids.Generate(), TenantID: organizerTenantID, ContestID: contestID, ProblemSeq: problemSeq, TeamID: currentTeam.ID, Role: req.Role, ArtifactRef: saved.CodeStorageKey, ArtifactHash: saved.CodeHash, VersionNo: version})
 		if err != nil {
 			return err
 		}
-		opponents, err := tx.ListActiveBattleOpponents(ctx, organizerTenantID, contestID, problemID, entry.ID, currentTeam.ID, currentContest.MatchMode, s.cfg.MatchmakerBatchSize, s.cfg.BattleELOInitialScore)
+		opponents, err := tx.ListActiveBattleOpponents(ctx, organizerTenantID, contestID, problemSeq, entry.ID, currentTeam.ID, currentContest.MatchMode, s.cfg.MatchmakerBatchSize, s.cfg.BattleELOInitialScore)
 		if err != nil {
 			return err
 		}
@@ -104,11 +114,12 @@ func (s *Service) SubmitBattleEntry(ctx context.Context, contestID int64, req Ba
 				continue
 			}
 			matchID := s.ids.Generate()
-			if _, err := tx.CreateBattleMatch(ctx, BattleMatch{ID: matchID, TenantID: organizerTenantID, ContestID: contestID, ProblemID: problemID, EntryAID: entry.ID, EntryBID: opponent.ID, SourceRef: battleSourceRef(matchID, timex.Now())}); err != nil {
+			matchedAt := timex.Now()
+			if _, err := tx.CreateBattleMatch(ctx, BattleMatch{ID: matchID, TenantID: organizerTenantID, ContestID: contestID, ProblemSeq: problemSeq, EntryAID: entry.ID, EntryBID: opponent.ID, SourceRef: battleSourceRef(matchID, matchedAt), MatchedAt: matchedAt}); err != nil {
 				return err
 			}
 		}
-		return s.writeStudentAudit(ctx, organizerTenantID, id, "contest.battle.entry.submit", auditTargetBattleEntry, entry.ID, map[string]any{"contest_id": contestID, "problem_id": req.ProblemID})
+		return s.writeStudentAudit(ctx, organizerTenantID, id, "contest.battle.entry.submit", auditTargetBattleEntry, entry.ID, map[string]any{"contest_id": contestID, "problem_seq": req.ProblemSeq})
 	}); err != nil {
 		return BattleEntryDTO{}, err
 	}
@@ -132,7 +143,7 @@ func (s *Service) loadBattleEntryContext(ctx context.Context, organizerTenantID,
 		if err := validateContestRunning(contest); err != nil {
 			return err
 		}
-		problem, err = tx.GetContestProblem(ctx, organizerTenantID, req.ProblemID.Int64())
+		problem, err = tx.GetContestProblem(ctx, organizerTenantID, contestID, req.ProblemSeq)
 		if err != nil {
 			return err
 		}
@@ -360,11 +371,11 @@ func (s *Service) authorizedBattleReplay(ctx context.Context, organizerTenantID,
 
 // RunMatchmakerOnce 执行一次待对局认领和启动,供统一 background runner 调用。
 func (s *Service) RunMatchmakerOnce(ctx context.Context) error {
-	failures := s.reconcileBattleMatches(ctx)
+	failures := errors.Join(s.reconcileBattleMatches(ctx), s.reconcileSolveSubmissions(ctx))
 	if failures != nil {
-		logging.ErrorContext(ctx, "battle match terminal reconciliation failed", apperr.AsAppError(failures))
+		logging.ErrorContext(ctx, "contest judgement reconciliation failed", apperr.AsAppError(failures))
 	}
-	maxAttempts, ok := intx.Int32(s.cfg.MatchmakerMaxAttempts)
+	maxAttempts, ok := intx.Int32(s.cfg.AsyncMaxAttempts)
 	if !ok || maxAttempts <= 0 {
 		return errors.Join(failures, apperr.ErrContestBattleMatchFailed)
 	}
@@ -378,7 +389,7 @@ func (s *Service) RunMatchmakerOnce(ctx context.Context) error {
 	staleBefore := time.Now()
 	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var err error
-		exhausted, err = tx.ExhaustUnstartedBattleMatches(ctx, maxAttempts, staleBefore)
+		exhausted, err = tx.ExhaustUnstartedBattleMatches(ctx, s.cfg.MatchmakerBatchSize, maxAttempts, staleBefore)
 		if err != nil {
 			return err
 		}
@@ -435,7 +446,7 @@ func (s *Service) reconcileBattleMatches(ctx context.Context) error {
 
 // reconcileBattleMatch 根据 M3 任务终态幂等结算对局,避免 NATS 短暂失败后对局永久停留在 running。
 func (s *Service) reconcileBattleMatch(ctx context.Context, match BattleMatch) error {
-	if match.Status == BattleMatchStatusDone || match.Status == BattleMatchStatusFailed {
+	if match.Status == BattleMatchStatusDone || match.Status == BattleMatchStatusFailed || match.Status == BattleMatchStatusReplayed {
 		return s.finalizeBattleMatch(ctx, match)
 	}
 	taskID, ok := ids.Parse(strings.TrimSpace(match.JudgeTaskRef))
@@ -477,6 +488,12 @@ func (s *Service) executeBattleMatch(ctx context.Context, match BattleMatch) err
 		slog.Default().LogAttrs(ctx, slog.LevelWarn, "battle match start lease lost before execution", logging.AttrsFromContext(ctx, slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID))...)
 		return nil
 	}
+	if cleanupRequired, ok := errors.AsType[*battleStartTerminalCleanupError](err); ok {
+		if cleanupErr := s.finalizeFailedBattleStart(ctx, match); cleanupErr != nil {
+			return errors.Join(cleanupRequired.cause, cleanupErr)
+		}
+		return cleanupRequired.cause
+	}
 	if lost {
 		logging.ErrorContext(ctx, "battle match start lease renewal failed", err, slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID))
 		return nil
@@ -507,7 +524,7 @@ func (s *Service) executeBattleMatchWithLease(ctx context.Context, match BattleM
 		if err != nil {
 			return err
 		}
-		problem, err = tx.GetContestProblem(ctx, match.TenantID, match.ProblemID)
+		problem, err = tx.GetContestProblem(ctx, match.TenantID, match.ContestID, match.ProblemSeq)
 		if err != nil {
 			return err
 		}
@@ -520,6 +537,13 @@ func (s *Service) executeBattleMatchWithLease(ctx context.Context, match BattleM
 	}); err != nil {
 		return err
 	}
+	if contest.SafetyPaused {
+		releaseErr := s.store.TenantTx(ctx, match.TenantID, func(ctx context.Context, tx TxStore) error {
+			_, err := tx.ReleaseBattleMatchStartLease(ctx, match.TenantID, match.ID, match.LeaseToken)
+			return err
+		})
+		return releaseErr
+	}
 	snapshot, err := compositionFromProblem(problem, contracts.SandboxAccessContestBattle)
 	if err != nil {
 		if marked, failErr := s.markBattleFailed(ctx, match); failErr != nil {
@@ -527,7 +551,7 @@ func (s *Service) executeBattleMatchWithLease(ctx context.Context, match BattleM
 		} else if !marked {
 			return nil
 		}
-		return err
+		return &battleStartTerminalCleanupError{cause: err}
 	}
 	info, err := s.sandbox.CreateSandbox(ctx, contracts.SandboxCreateRequest{TenantID: match.TenantID, CompositionSnapshot: snapshot, InitCodeRef: snapshot.Spec.InitCodeRef, InitScriptRef: snapshot.Spec.InitScriptRef, OwnerAccountID: contest.OrganizerID, SourceRef: match.SourceRef, ScopeRef: match.ScopeRef, KeepAlive: false, SnapshotEnabled: false})
 	if err != nil {
@@ -536,7 +560,7 @@ func (s *Service) executeBattleMatchWithLease(ctx context.Context, match BattleM
 		} else if !marked {
 			return nil
 		}
-		return apperr.ErrContestSandboxUnavailable.WithCause(err)
+		return &battleStartTerminalCleanupError{cause: apperr.ErrContestSandboxUnavailable.WithCause(err)}
 	}
 	if err := s.prepareBattleSandbox(ctx, match, info.SandboxID, entryA, entryB); err != nil {
 		marked, failErr := s.markBattleFailed(ctx, match)
@@ -546,10 +570,7 @@ func (s *Service) executeBattleMatchWithLease(ctx context.Context, match BattleM
 		if !marked {
 			return nil
 		}
-		if recycleErr := s.sandbox.RecycleByScopeRef(ctx, contracts.SandboxRecycleRequest{TenantID: match.TenantID, ScopeRef: match.ScopeRef, SourceRef: match.SourceRef, Reason: "battle_sandbox_prepare_failed"}); recycleErr != nil {
-			return apperr.ErrContestBattleMatchFailed.WithCause(fmt.Errorf("准备对局沙箱失败: %w; 回收沙箱失败: %w", err, recycleErr))
-		}
-		return apperr.ErrContestSandboxUnavailable.WithCause(err)
+		return &battleStartTerminalCleanupError{cause: apperr.ErrContestSandboxUnavailable.WithCause(err)}
 	}
 	sandboxRef := ids.Format(info.SandboxID)
 	_, err = s.judge.SubmitBoundJudgeTask(ctx, contracts.JudgeSubmitRequest{
@@ -630,12 +651,37 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 	if task.Status != contracts.JudgeTaskStatusDone {
 		return apperr.ErrContestBattleMatchFailed
 	}
+	var preflightPaused bool
+	if err := s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
+		current, err := tx.LockBattleMatchByJudgeTask(ctx, event.TenantID, ids.Format(event.TaskID))
+		if err != nil {
+			if db.IsNoRows(err) {
+				return apperr.ErrContestBattleMatchNotFound
+			}
+			return err
+		}
+		if current.SourceRef != event.SourceRef {
+			return apperr.ErrContestEventSourceMismatch
+		}
+		contest, err := tx.GetContest(ctx, event.TenantID, current.ContestID)
+		if err != nil {
+			return err
+		}
+		preflightPaused = current.Status == BattleMatchStatusReplayed || contest.SafetyPaused
+		return nil
+	}); err != nil {
+		return err
+	}
+	if preflightPaused {
+		return nil
+	}
 	candidateRef, err := s.prepareBattleReplay(ctx, event.TenantID, event.TaskID, task.Result, event.SourceRef)
 	if err != nil {
 		return err
 	}
 	var match BattleMatch
 	adopted := false
+	deferredBySafetyPause := false
 	err = s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.LockBattleMatchByJudgeTask(ctx, event.TenantID, ids.Format(event.TaskID))
 		if err != nil {
@@ -647,6 +693,15 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 		if current.SourceRef != event.SourceRef {
 			return apperr.ErrContestEventSourceMismatch
 		}
+		contest, err := tx.GetContest(ctx, event.TenantID, current.ContestID)
+		if err != nil {
+			return err
+		}
+		if current.Status == BattleMatchStatusReplayed || contest.SafetyPaused {
+			match = current
+			deferredBySafetyPause = true
+			return nil
+		}
 		if current.Status == BattleMatchStatusDone && current.ReplayRef != "" {
 			match = current
 			return nil
@@ -654,7 +709,7 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 		if current.Status != BattleMatchStatusRunning || candidateRef == "" {
 			return apperr.ErrContestBattleMatchFailed
 		}
-		problem, err := tx.GetContestProblem(ctx, event.TenantID, current.ProblemID)
+		problem, err := tx.GetContestProblem(ctx, event.TenantID, current.ContestID, current.ProblemSeq)
 		if err != nil {
 			return err
 		}
@@ -686,13 +741,13 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 		if err != nil {
 			return err
 		}
-		if err := s.applyBattleRankDelta(ctx, tx, event.TenantID, current.ContestID, a.TeamID, deltaA); err != nil {
+		if err := tx.SetBattleRating(ctx, BattleRating{TenantID: event.TenantID, ContestID: current.ContestID, TeamID: a.TeamID, Score: ratingA + deltaA}); err != nil {
 			return err
 		}
-		if err := s.applyBattleRankDelta(ctx, tx, event.TenantID, current.ContestID, b.TeamID, deltaB); err != nil {
+		if err := tx.SetBattleRating(ctx, BattleRating{TenantID: event.TenantID, ContestID: current.ContestID, TeamID: b.TeamID, Score: ratingB + deltaB}); err != nil {
 			return err
 		}
-		if err := tx.RefreshContestRanks(ctx, event.TenantID, current.ContestID); err != nil {
+		if err := tx.MarkLeaderboardPending(ctx, event.TenantID, current.ContestID); err != nil {
 			return err
 		}
 		adopted = true
@@ -707,6 +762,9 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 	if err != nil {
 		return err
 	}
+	if deferredBySafetyPause {
+		return nil
+	}
 	return s.finalizeBattleMatch(ctx, match)
 }
 
@@ -716,6 +774,7 @@ func (s *Service) HandleBattleJudgeFailed(ctx context.Context, event contracts.J
 		return apperr.ErrContestEventPayloadInvalid
 	}
 	var match BattleMatch
+	deferredBySafetyPause := false
 	if err := s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.LockBattleMatchByJudgeTask(ctx, event.TenantID, ids.Format(event.TaskID))
 		if err != nil {
@@ -726,6 +785,15 @@ func (s *Service) HandleBattleJudgeFailed(ctx context.Context, event contracts.J
 		}
 		if current.SourceRef != event.SourceRef {
 			return apperr.ErrContestEventSourceMismatch
+		}
+		contest, err := tx.GetContest(ctx, event.TenantID, current.ContestID)
+		if err != nil {
+			return err
+		}
+		if current.Status == BattleMatchStatusReplayed || contest.SafetyPaused {
+			match = current
+			deferredBySafetyPause = true
+			return nil
 		}
 		if current.Status == BattleMatchStatusFailed {
 			match = current
@@ -739,49 +807,59 @@ func (s *Service) HandleBattleJudgeFailed(ctx context.Context, event contracts.J
 	}); err != nil {
 		return err
 	}
+	if deferredBySafetyPause {
+		return nil
+	}
 	logging.ErrorContext(ctx, "battle match judge failed", errors.New(event.Reason), slog.Int64("tenant_id", match.TenantID), slog.Int64("match_id", match.ID), slog.Int64("judge_task_id", event.TaskID))
 	return s.finalizeBattleMatch(ctx, match)
 }
 
-// applyBattleRankDelta 把对抗赛积分增量写入排行榜投影。
-func (s *Service) applyBattleRankDelta(ctx context.Context, tx TxStore, tenantID, contestID, teamID int64, delta float64) error {
-	rank, err := tx.GetLadderByTeam(ctx, tenantID, contestID, teamID)
-	if err != nil {
-		if db.IsNoRows(err) {
-			rank = LadderRank{ID: s.ids.Generate(), TenantID: tenantID, ContestID: contestID, TeamID: teamID, Score: s.cfg.BattleELOInitialScore, SolvedCount: 0}
-		} else {
-			return err
-		}
-	}
-	rank.ID = s.ids.Generate()
-	rank.Score += delta
-	rank.SolvedCount = 0
-	rank.LastSolveAt = time.Time{}
-	_, err = tx.UpsertLadder(ctx, rank)
-	return err
-}
-
 // battleRatingForTeam 读取队伍当前 ELO,首次参战时使用统一配置的初始分。
 func (s *Service) battleRatingForTeam(ctx context.Context, tx TxStore, tenantID, contestID, teamID int64) (float64, error) {
-	rank, err := tx.GetLadderByTeam(ctx, tenantID, contestID, teamID)
+	score, err := tx.GetBattleRating(ctx, tenantID, contestID, teamID)
 	if err != nil {
 		if db.IsNoRows(err) {
 			return s.cfg.BattleELOInitialScore, nil
 		}
 		return 0, err
 	}
-	return rank.Score, nil
+	return score, nil
 }
 
 // markBattleFailed 标记对局启动失败;false 表示租约已失效,调用方不得再回收共享 source_ref 资源。
 func (s *Service) markBattleFailed(ctx context.Context, match BattleMatch) (bool, error) {
+	cleanupCtx, cancel := s.battleStartCleanupContext(ctx)
+	defer cancel()
 	marked := false
-	err := s.store.TenantTx(ctx, match.TenantID, func(ctx context.Context, tx TxStore) error {
+	err := s.store.TenantTx(cleanupCtx, match.TenantID, func(ctx context.Context, tx TxStore) error {
 		_, changed, err := tx.FailBattleMatchStart(ctx, match.TenantID, match.ID, match.LeaseToken)
 		marked = changed
 		return err
 	})
 	return marked, err
+}
+
+// finalizeFailedBattleStart 让失败的启动 worker 释放启动租约后，经终态交付租约统一回收作用域。
+func (s *Service) finalizeFailedBattleStart(ctx context.Context, match BattleMatch) error {
+	cleanupCtx, cancel := s.battleStartCleanupContext(ctx)
+	defer cancel()
+	var current BattleMatch
+	if err := s.store.TenantTx(cleanupCtx, match.TenantID, func(ctx context.Context, tx TxStore) error {
+		var err error
+		current, err = tx.GetBattleMatch(ctx, match.TenantID, match.ID)
+		return err
+	}); err != nil {
+		return apperr.ErrContestBattleMatchFailed.WithCause(err)
+	}
+	if current.Status != BattleMatchStatusDone && current.Status != BattleMatchStatusFailed && current.Status != BattleMatchStatusReplayed {
+		return nil
+	}
+	return s.finalizeBattleMatch(cleanupCtx, current)
+}
+
+func (s *Service) battleStartCleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	leaseDuration := time.Duration(s.cfg.MatchmakerLeaseDurationMs) * time.Millisecond
+	return context.WithTimeout(context.WithoutCancel(ctx), leaseDuration)
 }
 
 // battleRolesCompatible 判断两份参战物是否可组成对局。

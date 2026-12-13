@@ -8,14 +8,13 @@ import (
 
 // NotificationDTO 是站内信响应。
 type NotificationDTO struct {
-	ID        ids.ID     `json:"id"`
-	Type      string     `json:"type"`
-	Title     string     `json:"title"`
-	Content   string     `json:"content"`
-	Link      string     `json:"link,omitempty"`
-	IsRead    bool       `json:"is_read"`
-	ReadAt    *time.Time `json:"read_at,omitempty"`
-	CreatedAt time.Time  `json:"created_at"`
+	ID        ids.ID    `json:"id"`
+	Type      string    `json:"type"`
+	Title     string    `json:"title"`
+	Content   string    `json:"content"`
+	Link      string    `json:"link,omitempty"`
+	IsRead    bool      `json:"is_read"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // AnnouncementDTO 是系统公告响应。
@@ -34,7 +33,7 @@ type AnnouncementDTO struct {
 
 // SendRequest 是内部通知发送请求。
 type SendRequest struct {
-	RequestID string            `json:"request_id,omitempty"`
+	RequestID string            `json:"request_id"`
 	TenantID  ids.ID            `json:"tenant_id"`
 	Type      string            `json:"type"`
 	Receivers []ids.ID          `json:"receivers"`

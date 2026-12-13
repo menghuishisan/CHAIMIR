@@ -3,7 +3,6 @@ package experiment
 
 import (
 	"context"
-	"strconv"
 	"strings"
 
 	"chaimir/internal/contracts"
@@ -56,8 +55,8 @@ func (a experimentAPI) registerTeacherRoutes(g gin.IRouter) {
 	g.POST("/experiments/:id/publish", a.publishExperiment)
 	g.POST("/experiments/:id/unpublish", a.unpublishExperiment)
 	g.GET("/experiments/:id/reports", a.listReports)
-	g.POST("/reports/:id/access", a.issueReportAccess)
-	g.POST("/reports/:id/grade", a.gradeReport)
+	g.POST("/instances/:id/reports/:student_id/access", a.issueReportAccess)
+	g.POST("/instances/:id/reports/:student_id/grade", a.gradeReport)
 	g.POST("/experiments/:id/groups", a.createGroup)
 	g.GET("/experiments/:id/groups", a.listGroups)
 	g.POST("/groups/:id/members", a.upsertGroupMember)
@@ -270,7 +269,7 @@ func (a experimentAPI) activateStage(c *gin.Context) {
 	if !ok {
 		return
 	}
-	stage, ok := parseStageParam(c)
+	stage, ok := httpx.PathInt32(c, "stage")
 	if !ok {
 		return
 	}
@@ -365,19 +364,27 @@ func (a experimentAPI) listReports(c *gin.Context) {
 	httpx.WritePageWithFacets(c, out, total, p, s, facets.Map(), err)
 }
 
-// issueReportAccess 校验报告编号后签发教师一次性下载授权。
+// issueReportAccess 按报告自然键签发教师一次性下载授权。
 func (a experimentAPI) issueReportAccess(c *gin.Context) {
-	id, ok := httpx.PathID(c, "id")
+	instanceID, ok := httpx.PathID(c, "id")
 	if !ok {
 		return
 	}
-	out, err := a.svc.IssueReportAccess(c.Request.Context(), id)
+	studentID, ok := httpx.PathID(c, "student_id")
+	if !ok {
+		return
+	}
+	out, err := a.svc.IssueReportAccess(c.Request.Context(), instanceID, studentID)
 	httpx.Write(c, out, err)
 }
 
 // gradeReport 绑定教师报告批改请求。
 func (a experimentAPI) gradeReport(c *gin.Context) {
-	id, ok := httpx.PathID(c, "id")
+	instanceID, ok := httpx.PathID(c, "id")
+	if !ok {
+		return
+	}
+	studentID, ok := httpx.PathID(c, "student_id")
 	if !ok {
 		return
 	}
@@ -385,7 +392,7 @@ func (a experimentAPI) gradeReport(c *gin.Context) {
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrExperimentScoreInvalid) {
 		return
 	}
-	out, err := a.svc.GradeReport(c.Request.Context(), id, req)
+	out, err := a.svc.GradeReport(c.Request.Context(), instanceID, studentID, req)
 	httpx.Write(c, out, err)
 }
 
@@ -469,14 +476,4 @@ func (a experimentAPI) internalStats(c *gin.Context) {
 	}
 	out, err := a.svc.Stats(c.Request.Context(), contracts.ExperimentStatsQuery{CourseID: courseID})
 	httpx.Write(c, out, err)
-}
-
-// parseStageParam 显式解析阶段路径参数,避免非法输入被静默转换成第 0 阶段。
-func parseStageParam(c *gin.Context) (int32, bool) {
-	stage, err := strconv.ParseInt(strings.TrimSpace(c.Param("stage")), 10, 32)
-	if err != nil || stage <= 0 {
-		response.Fail(c, apperr.ErrPathIDInvalid)
-		return 0, false
-	}
-	return int32(stage), true
 }

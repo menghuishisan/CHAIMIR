@@ -331,7 +331,6 @@ function TranscriptModal({
     try {
       const transcript = await api.grade.generateTranscript({
         student_id: studentId,
-        scope: Number(scope) as TranscriptScope,
         semester_id: needsSemester ? semesterId : undefined,
       })
       const grant = await api.grade.transcriptDownloadGrant(transcript.id)
@@ -343,7 +342,7 @@ function TranscriptModal({
     } finally {
       setWorking(false)
     }
-  }, [needsSemester, onOpenChange, scope, semesterId, studentId, validate])
+  }, [needsSemester, onOpenChange, semesterId, studentId, validate])
 
   return (
     <Modal open={open} onOpenChange={(next) => (working ? undefined : onOpenChange(next))}>

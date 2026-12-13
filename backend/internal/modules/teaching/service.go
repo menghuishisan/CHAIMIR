@@ -69,7 +69,8 @@ type fileService interface {
 // transferService 描述 M6 调用统一导入导出中心所需能力。
 type transferService interface {
 	CreateTask(context.Context, transfer.NewTaskRequest) (transfer.Task, error)
-	ProcessExport(context.Context, int64, int64, func(context.Context) ([]byte, error)) (transfer.ExportSchedule, error)
+	ListDueExports(context.Context, string, int32) ([]transfer.Task, error)
+	ProcessExport(context.Context, int64, int64, func(context.Context, transfer.Task) ([]byte, error)) error
 }
 
 // ServiceDeps 是 teaching service 的装配依赖集合。
@@ -162,17 +163,13 @@ func mapAssignmentError(err error) error {
 	return apperr.ErrTeachingAssignmentInvalid.WithCause(err)
 }
 
-// mapGradeError 将数据库未命中或锁定写失败归一为成绩错误。
+// mapGradeError 保留领域错误并转换未分类的成绩错误。
 func mapGradeError(err error) error {
 	if err == nil {
 		return nil
 	}
-	// 来源校验会包装数据库未命中,应保留明确的业务错误,不能误报为成绩已锁定。
 	if _, ok := apperr.As(err); ok {
 		return err
-	}
-	if db.IsNoRows(err) {
-		return apperr.ErrTeachingGradeLocked
 	}
 	return apperr.ErrTeachingGradeInvalid.WithCause(err)
 }

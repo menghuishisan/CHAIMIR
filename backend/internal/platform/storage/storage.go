@@ -38,13 +38,6 @@ type ObjectInfo struct {
 	Size   int64
 }
 
-// ReadSeekCloser 是统一下载入口进行 Range 投放所需的对象读取能力。
-type ReadSeekCloser interface {
-	io.Reader
-	io.Seeker
-	io.Closer
-}
-
 // New 创建 S3 兼容客户端并执行启动期连通性检查。
 func New(ctx context.Context, cfg config.ObjectStorageClientConfig) (*Storage, error) {
 	for _, bucket := range []string{cfg.BucketCode, cfg.BucketAttach, cfg.BucketReport, cfg.BucketBackup} {
@@ -183,7 +176,7 @@ func (s *Storage) Get(ctx context.Context, bucket, key string) (io.ReadCloser, e
 }
 
 // OpenDownload 打开下载对象并读取可信长度和内容类型,供统一下载入口流式响应。
-func (s *Storage) OpenDownload(ctx context.Context, bucket, key string) (ReadSeekCloser, int64, string, error) {
+func (s *Storage) OpenDownload(ctx context.Context, bucket, key string) (io.ReadSeekCloser, int64, string, error) {
 	if s == nil || s.client == nil {
 		return nil, 0, "", fmt.Errorf("对象存储客户端未初始化")
 	}

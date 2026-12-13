@@ -39,7 +39,7 @@ func (s *Service) ListGradeSources(ctx context.Context, courseID int64) ([]Cours
 	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		course, err := tx.GetCourse(ctx, id.TenantID, courseID)
 		if err != nil {
-			return err
+			return mapCourseError(err)
 		}
 		if err := ensureTeacherOwned(course, id.AccountID); err != nil {
 			return err

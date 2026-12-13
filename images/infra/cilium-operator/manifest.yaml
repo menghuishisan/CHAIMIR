@@ -30,19 +30,25 @@ private_delivery:
   import_project: infra
 data_driven: false
 capabilities:
-  - cni-controller
-  - cilium-generic-operator
+  provides:
+    - name: cni-controller
+      version: "1"
+    - name: cilium-generic-operator
+      version: "1"
 ports: []
 security:
   run_as_non_root: true
   read_only_root_filesystem: true
   allow_privilege_escalation: false
   privileged: false
-  host_network: false
+  host_network: true
   automount_service_account_token: true
   drop_capabilities:
     - ALL
   network_policy: system-component
+security_exceptions:
+  - field: host_network
+    reason: Operator 必须在 CNI 初始化前连接 Kubernetes API、注册 CRD 和分配节点地址；仅限 kube-system 的该系统组件。
 student_access:
   enabled: false
 resources:

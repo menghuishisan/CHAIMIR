@@ -4,7 +4,6 @@ package ws
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +18,7 @@ import (
 
 	"chaimir/internal/platform/jsonx"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/terminal"
 
@@ -189,13 +189,9 @@ func NewHub(policy OriginPolicy, options HubOptions) (*Hub, error) {
 
 // ReadJSON 从客户端读取一条 JSON 消息。
 func (c *Conn) ReadJSON(v any) error {
-	_, data, err := c.socket.ReadMessage()
+	_, reader, err := c.socket.NextReader()
 	if err == nil {
-		if len(data) == 0 {
-			err = io.EOF
-		} else {
-			err = jsonx.DecodeStrict(data, v)
-		}
+		err = jsonvalue.DecodeRead(reader, v)
 	}
 	if err != nil {
 		c.close(err)
@@ -213,9 +209,16 @@ func (c *Conn) ReadJSONContext(ctx context.Context, v any) error {
 	stop := context.AfterFunc(ctx, func() { c.close(context.Cause(ctx)) })
 	defer stop()
 	if err := ctx.Err(); err != nil {
-		return err
+		cause := context.Cause(ctx)
+		c.close(cause)
+		return cause
 	}
-	return c.ReadJSON(v)
+	err := c.ReadJSON(v)
+	if cause := context.Cause(ctx); cause != nil {
+		c.close(cause)
+		return errors.Join(cause, err)
+	}
+	return err
 }
 
 // Context 保留请求身份与trace,并在连接结束时取消关联执行。
@@ -225,7 +228,7 @@ func (c *Conn) Context() context.Context {
 
 // SendJSON 向客户端发送一条 JSON 消息,复用发送队列避免并发写同一连接。
 func (c *Conn) SendJSON(v any) error {
-	data, err := json.Marshal(v)
+	data, err := jsonx.MarshalDeterministic(v)
 	if err != nil {
 		return err
 	}
@@ -727,7 +730,7 @@ func (r *terminalReader) Read(p []byte) (int, error) {
 		switch messageType {
 		case websocket.TextMessage:
 			var size terminal.Size
-			if err := jsonx.DecodeStrictKnownFields(data, &size); err != nil {
+			if err := jsonvalue.DecodeKnownFields(data, &size); err != nil {
 				err = fmt.Errorf("解析终端尺寸失败: %w", err)
 				r.conn.close(err)
 				return 0, err

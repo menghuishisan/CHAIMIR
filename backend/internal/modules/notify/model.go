@@ -2,7 +2,6 @@
 package notify
 
 type notificationTemplate struct {
-	Type       string
 	TitleTpl   string
 	ContentTpl string
 	Force      bool

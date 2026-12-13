@@ -67,6 +67,30 @@ services:
         source: ${SUPPLY_CHAIN_REGISTRY_CA_HOST_PATH:?SUPPLY_CHAIN_REGISTRY_CA_HOST_PATH is required}
         target: /registry-ca/ca.crt
         read_only: true
+  skopeo:
+    image: ${SUPPLY_CHAIN_SKOPEO_IMAGE:?SUPPLY_CHAIN_SKOPEO_IMAGE is required}
+    entrypoint: ["skopeo"]
+    network_mode: host
+    environment:
+      DOCKER_CONFIG: /docker-config
+      REGISTRY_AUTH_FILE: /docker-config/config.json
+      HTTP_PROXY: ${SUPPLY_CHAIN_HTTP_PROXY:-}
+      HTTPS_PROXY: ${SUPPLY_CHAIN_HTTPS_PROXY:-}
+      NO_PROXY: ${SUPPLY_CHAIN_NO_PROXY:-}
+      http_proxy: ${SUPPLY_CHAIN_HTTP_PROXY:-}
+      https_proxy: ${SUPPLY_CHAIN_HTTPS_PROXY:-}
+      no_proxy: ${SUPPLY_CHAIN_NO_PROXY:-}
+    volumes:
+      - type: bind
+        source: ${SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR:-config/docker-auth}
+        target: /docker-config
+        read_only: true
+      - type: bind
+        source: ${SUPPLY_CHAIN_EVIDENCE_HOST_DIR:-../.tmp/image-supply-chain/evidence}
+        target: /evidence
+        bind:
+          create_host_path: true
+
   helm:
     image: ${SUPPLY_CHAIN_HELM_IMAGE:?SUPPLY_CHAIN_HELM_IMAGE is required}
     entrypoint: ["helm"]
@@ -91,6 +115,12 @@ services:
       - type: bind
         source: ./helm-plugins
         target: /workspace/deploy/helm-plugins
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./scripts/cilium-security-post-renderer.sh
+        target: /workspace/deploy/scripts/cilium-security-post-renderer.sh
         read_only: true
         bind:
           create_host_path: false

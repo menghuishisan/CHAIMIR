@@ -47,11 +47,15 @@ secrets_required:
     runtime_value: secret-or-kms # 32 字节，编码为 64 位十六进制值。
 capabilities:
   provides:
-    - decentralized-storage
-    - ipfs-cluster
-    - ipfs-http-api
+    - name: decentralized-storage
+      version: "1"
+    - name: ipfs-cluster
+      version: "1"
+    - name: ipfs-http-api
+      version: "1"
   requires:
-    - ipfs-node
+    - name: ipfs-node
+      version: "1"
   conflicts: []
   cardinality: many
   placement: sandbox
@@ -83,7 +87,7 @@ infra:
     - cluster
   bindings:
     - name: ipfs_api
-      capability: ipfs-node
+      capability: {name: ipfs-node, version: "1"}
       source_component: infra
       endpoint: api
       protocol: HTTP

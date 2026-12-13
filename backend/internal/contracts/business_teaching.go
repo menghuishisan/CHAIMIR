@@ -18,13 +18,14 @@ type TeachingCourseGrade struct {
 
 // TeachingCourseInfo 是 M6 输出给 M11 的课程归属摘要,用于聚合层校验权限与学期范围。
 type TeachingCourseInfo struct {
-	TenantID  int64   `json:"tenant_id"`
-	CourseID  int64   `json:"course_id"`
-	Name      string  `json:"name"`
-	TeacherID int64   `json:"teacher_id"`
-	Semester  string  `json:"semester"`
-	Credits   float64 `json:"credits"`
-	Status    int16   `json:"status"`
+	TenantID   int64   `json:"tenant_id"`
+	CourseID   int64   `json:"course_id"`
+	Name       string  `json:"name"`
+	TeacherID  int64   `json:"teacher_id"`
+	SemesterID int64   `json:"semester_id"`
+	Semester   string  `json:"semester"`
+	Credits    float64 `json:"credits"`
+	Status     int16   `json:"status"`
 }
 
 // TeachingStats 是 M6 输出给 M9 的教学统计摘要。
@@ -50,7 +51,9 @@ type TeachingReadService interface {
 	// ListCourseGrades 读取单课程成绩,供 M11 GPA 聚合与审核流程使用。
 	ListCourseGrades(ctx context.Context, tenantID, courseID int64) ([]TeachingCourseGrade, error)
 	// ListStudentGrades 读取某学生指定学期的分页成绩,供 M11 流式 GPA 聚合和浏览器明细页使用。
-	ListStudentGrades(ctx context.Context, tenantID, studentID int64, semester string, page, size int) ([]TeachingCourseGrade, int64, error)
+	ListStudentGrades(ctx context.Context, tenantID, studentID, semesterID int64, page, size int) ([]TeachingCourseGrade, int64, error)
+	// ListCourseGradeStudents 从指定课程的真实成绩记录中返回学生编号，供 M11 预警扫描确定候选集。
+	ListCourseGradeStudents(ctx context.Context, tenantID int64, courseIDs []int64, studentID int64) ([]int64, error)
 	// Stats 读取租户级教学统计,供 M9 学校看板聚合。
 	Stats(ctx context.Context, tenantID int64) (TeachingStats, error)
 }

@@ -4,6 +4,7 @@ package experiment
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"math"
@@ -44,7 +45,7 @@ func (s *Service) enqueueExperimentSourceEvent(ctx context.Context, tx TxStore, 
 	if err != nil {
 		return apperr.ErrExperimentEventFailed.WithCause(err)
 	}
-	_, err = tx.CreateExperimentEventOutbox(ctx, ExperimentEventOutbox{ID: eventID, TenantID: exp.TenantID, ExperimentID: exp.ID, AggregateID: exp.ID, EventRevision: event.SourceRevision, TraceID: event.TraceID, OccurredAt: exp.UpdatedAt, Subject: contracts.SubjectExperimentCourseSourceChanged, Payload: payload})
+	_, err = tx.CreateExperimentEventOutbox(ctx, ExperimentEventOutbox{ID: eventID, TenantID: exp.TenantID, ExperimentID: exp.ID, AggregateID: exp.ID, EventRevision: event.SourceRevision, Subject: contracts.SubjectExperimentCourseSourceChanged, Payload: payload})
 	return err
 }
 
@@ -83,8 +84,29 @@ func (s *Service) enqueueExperimentEventOutbox(ctx context.Context, tx TxStore, 
 	if err != nil {
 		return apperr.ErrExperimentEventFailed.WithCause(err)
 	}
-	_, err = tx.CreateExperimentEventOutbox(ctx, ExperimentEventOutbox{ID: eventID, TenantID: inst.TenantID, ExperimentID: exp.ID, AggregateID: inst.ID, TraceID: traceID, OccurredAt: occurredAt, Subject: contracts.SubjectExperimentScored, Payload: payload})
+	_, err = tx.CreateExperimentEventOutbox(ctx, ExperimentEventOutbox{ID: eventID, TenantID: inst.TenantID, ExperimentID: exp.ID, AggregateID: inst.ID, Subject: contracts.SubjectExperimentScored, Payload: payload})
 	return err
+}
+
+// reconcileSettledInstanceScore 是检查点与报告共享的实例分数结算和课程事件边界。
+// emitWhenUnchanged 用于报告待批状态变化等不改变数值、但会改变课程投影的操作。
+func (s *Service) reconcileSettledInstanceScore(ctx context.Context, tx TxStore, inst ExperimentInstance, emitWhenUnchanged bool) (ExperimentInstance, bool, error) {
+	if !inst.isSettled() {
+		return inst, false, nil
+	}
+	score, err := tx.SumScores(ctx, inst.TenantID, inst.ID)
+	if err != nil {
+		return ExperimentInstance{}, false, err
+	}
+	changed := inst.Score != score
+	inst.Score = score
+	if !changed && !emitWhenUnchanged {
+		return inst, false, nil
+	}
+	if err := s.enqueueExperimentEventOutbox(ctx, tx, inst); err != nil {
+		return ExperimentInstance{}, false, err
+	}
+	return inst, true, nil
 }
 
 // RunExperimentEventOutboxOnce 通过同一租约任务发布绑定与得分，不在事务提交后重组业务事实。
@@ -116,7 +138,7 @@ func (s *Service) RunExperimentEventOutboxOnce(ctx context.Context) error {
 func (s *Service) publishExperimentEvent(ctx context.Context, item ExperimentEventOutbox) error {
 	eventCtx := logging.WithTrace(ctx, item.TraceID)
 	var publishErr error
-	if item.Subject != contracts.SubjectExperimentScored && item.Subject != contracts.SubjectExperimentCourseSourceChanged || !json.Valid(item.Payload) {
+	if item.Subject != contracts.SubjectExperimentScored && item.Subject != contracts.SubjectExperimentCourseSourceChanged || !jsontext.Value(item.Payload).IsValid() {
 		publishErr = apperr.ErrExperimentEventFailed.WithCause(fmt.Errorf("实验outbox主题或载荷无效: outbox_id=%d subject=%s", item.ID, item.Subject))
 	} else {
 		publishErr = s.bus.Publish(eventCtx, item.Subject, json.RawMessage(item.Payload))

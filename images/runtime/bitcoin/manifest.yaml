@@ -18,16 +18,25 @@ description: Bitcoin regtest 教学运行时镜像。
 source:
   type: thin-wrapper
 upstream:
-  image: ruimarinho/bitcoin-core:24-alpine
-  version: 24-alpine
-  digest: sha256:258f763357e610f7d87c4898211878fc78d2452edcd5897f65843cbcd2940d5f
+  image: bitcoin/bitcoin:32.1
+  version: 32.1
+  digest: sha256:d2454aaf2ff4ce1ebbc49f4aa05ed044c907b849a80a3f4c0ad23e488e50bbe0
+  runtime_image: cgr.dev/chainguard/wolfi-base
+  runtime_version: "2026-12-12"
+  runtime_digest: sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
+  packages:
+    - ca-certificates=20261118-r0
+    - jq=1.8.2-r5
   reuse_policy: thin-wrapper
 data_driven: true
 capabilities:
   provides:
-    - chain-runtime
-    - bitcoin-regtest
-    - utxo-dev
+    - name: chain-runtime
+      version: "1"
+    - name: bitcoin-regtest
+      version: "1"
+    - name: utxo-dev
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

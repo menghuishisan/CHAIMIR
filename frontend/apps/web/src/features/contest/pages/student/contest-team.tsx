@@ -111,7 +111,7 @@ function TeamDetail({ team, onChanged }: { team: ContestTeam; onChanged: () => v
 
       <ul className="flex flex-col gap-2">
         {members.map((member, index) => (
-          <li key={member.id} className="flex items-center gap-2 text-sm text-ink">
+          <li key={member.member_tenant_id + ':' + member.account_id} className="flex items-center gap-2 text-sm text-ink">
             {member.is_leader ? '队长' : `队员 ${index}`}
             {member.account_id === me.account.id ? <Badge tone="jade">我</Badge> : null}
           </li>

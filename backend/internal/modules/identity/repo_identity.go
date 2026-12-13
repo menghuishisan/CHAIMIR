@@ -12,8 +12,6 @@ import (
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
-
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // GetPlatformAdminByUsername 按登录名读取平台管理员账号。
@@ -26,10 +24,9 @@ func (t *txStore) GetPlatformAdminByUsername(ctx context.Context, username strin
 }
 
 // CreateTenantProvisionOutbox 在租户创建事务内保存初始化事件。
-func (t *txStore) CreateTenantProvisionOutbox(ctx context.Context, item TenantProvisionOutbox) error {
+func (t *txStore) CreateTenantProvisionOutbox(ctx context.Context, tenantID int64, traceID string) error {
 	return t.q.CreateTenantProvisionOutbox(ctx, sqlcgen.CreateTenantProvisionOutboxParams{
-		ID: item.ID, TenantID: item.TenantID, DeployMode: item.DeployMode, TraceID: item.TraceID,
-		ProvisionedAt: timex.RequiredTimestamptz(item.ProvisionedAt),
+		TenantID: tenantID, TraceID: traceID,
 	})
 }
 
@@ -50,15 +47,15 @@ func (t *txStore) ClaimTenantProvisionOutbox(ctx context.Context, maxAttempts in
 }
 
 // MarkTenantProvisionOutboxPublished 标记初始化事件已经发布。
-func (t *txStore) MarkTenantProvisionOutboxPublished(ctx context.Context, id int64, leaseToken string) error {
-	_, err := t.q.MarkTenantProvisionOutboxPublished(ctx, sqlcgen.MarkTenantProvisionOutboxPublishedParams{ID: id, LeaseToken: leaseToken})
+func (t *txStore) MarkTenantProvisionOutboxPublished(ctx context.Context, tenantID int64, leaseToken string) error {
+	_, err := t.q.MarkTenantProvisionOutboxPublished(ctx, sqlcgen.MarkTenantProvisionOutboxPublishedParams{TenantID: tenantID, LeaseToken: leaseToken})
 	return err
 }
 
 // MarkTenantProvisionOutboxFailed 记录初始化事件发布失败原因供后续重试。
-func (t *txStore) MarkTenantProvisionOutboxFailed(ctx context.Context, id int64, lastError, leaseToken string, maxAttempts int32, retryDelay time.Duration) error {
+func (t *txStore) MarkTenantProvisionOutboxFailed(ctx context.Context, tenantID int64, lastError, leaseToken string, maxAttempts int32, retryDelay time.Duration) error {
 	_, err := t.q.MarkTenantProvisionOutboxFailed(ctx, sqlcgen.MarkTenantProvisionOutboxFailedParams{
-		ID: id, LastError: pgtypex.Text(lastError), LeaseToken: leaseToken, MaxAttempts: maxAttempts, RetryMs: retryDelay.Milliseconds(),
+		TenantID: tenantID, LastError: pgtypex.Text(lastError), LeaseToken: leaseToken, MaxAttempts: maxAttempts, RetryMs: retryDelay.Milliseconds(),
 	})
 	return err
 }
@@ -205,7 +202,7 @@ func (t *txStore) CreateTenant(ctx context.Context, input CreateTenantInput) (Te
 		ExpireAt:             pgtypex.TimestamptzPtr(input.ExpireAt),
 		LogoRef:              pgtypex.Text(input.LogoRef),
 		DisplayName:          pgtypex.Text(input.DisplayName),
-		FeatureFlags:         input.FeatureFlags,
+		EnabledModules:       input.EnabledModules,
 		AuthMode:             input.AuthMode,
 		EnableActivationCode: input.EnableActivationCode,
 	})
@@ -221,7 +218,7 @@ func (t *txStore) UpdateTenantConfig(ctx context.Context, input UpdateTenantConf
 		ID:                   input.TenantID,
 		LogoRef:              pgtypex.Text(input.LogoRef),
 		DisplayName:          pgtypex.Text(input.DisplayName),
-		FeatureFlags:         input.FeatureFlags,
+		EnabledModules:       input.EnabledModules,
 		AuthMode:             input.AuthMode,
 		EnableActivationCode: input.EnableActivationCode,
 	})
@@ -245,15 +242,17 @@ func (t *txStore) UpdateTenantStatus(ctx context.Context, input UpdateTenantStat
 }
 
 // CreateTenantApplication 创建学校入驻申请。
-func (t *txStore) CreateTenantApplication(ctx context.Context, input CreateApplicationRequest, id int64) (TenantApplication, error) {
+func (t *txStore) CreateTenantApplication(ctx context.Context, input TenantApplicationInput, id int64) (TenantApplication, error) {
 	row, err := t.q.CreateTenantApplication(ctx, sqlcgen.CreateTenantApplicationParams{
-		ID:           id,
-		SchoolName:   input.SchoolName,
-		SchoolType:   input.SchoolType,
-		ContactName:  input.ContactName,
-		ContactPhone: input.ContactPhone,
-		ContactEmail: input.ContactEmail,
-		Status:       ApplicationStatusPending,
+		ID:               id,
+		SchoolName:       input.SchoolName,
+		SchoolType:       input.SchoolType,
+		ContactName:      input.ContactName,
+		ContactPhoneEnc:  input.ContactPhoneEnc,
+		ContactPhoneHash: input.ContactPhoneHash,
+		ContactEmailEnc:  input.ContactEmailEnc,
+		ContactEmailHash: input.ContactEmailHash,
+		Status:           ApplicationStatusPending,
 	})
 	if err != nil {
 		return TenantApplication{}, err
@@ -262,8 +261,8 @@ func (t *txStore) CreateTenantApplication(ctx context.Context, input CreateAppli
 }
 
 // HasPendingTenantApplication 检查联系方式是否已有待审核申请，避免匿名重复写入。
-func (t *txStore) HasPendingTenantApplication(ctx context.Context, phone, email string) (bool, error) {
-	return t.q.HasPendingTenantApplication(ctx, sqlcgen.HasPendingTenantApplicationParams{ContactPhone: phone, Lower: email})
+func (t *txStore) HasPendingTenantApplication(ctx context.Context, phoneHash, emailHash []byte) (bool, error) {
+	return t.q.HasPendingTenantApplication(ctx, sqlcgen.HasPendingTenantApplicationParams{ContactPhoneHash: phoneHash, ContactEmailHash: emailHash})
 }
 
 // GetTenantApplication 读取单个入驻申请。
@@ -316,81 +315,31 @@ func (t *txStore) RejectTenantApplication(ctx context.Context, id, reviewerID in
 	return applicationFromRow(row), nil
 }
 
-// CreateAccount 创建账号、基础角色、可选学校管理员角色和可选档案。
+// CreateAccount 在同一行保存身份、学校管理权限与组织资料。
 func (t *txStore) CreateAccount(ctx context.Context, input CreateAccountInput) (Account, error) {
+	params := sqlcgen.CreateAccountParams{
+		ID: input.ID, TenantID: input.TenantID, PhoneEnc: input.PhoneEnc, PhoneHash: input.PhoneHash,
+		PasswordHash: pgtypex.Text(input.PasswordHash), Name: input.Name, BaseIdentity: input.BaseIdentity,
+		Status: input.Status, MustChangePwd: input.MustChangePwd, ActivatedAt: pgtypex.TimestamptzPtr(input.ActivatedAt), IsSchoolAdmin: input.IsSchoolAdmin,
+	}
 	if input.Profile != nil {
 		if err := t.lockOrganizationScope(ctx, input.TenantID); err != nil {
 			return Account{}, err
 		}
-		if err := validateAccountOrgForProfile(ctx, t, input.TenantID, input.BaseIdentity, input.Profile.OrgID, input.Profile.EnrollmentYear); err != nil {
+		if err := validateAccountOrganization(ctx, t, input.TenantID, input.BaseIdentity, input.Profile.OrgID); err != nil {
 			return Account{}, err
 		}
+		params.No = pgtypex.Text(input.Profile.No)
+		params.OrgID = pgtypex.Int8(input.Profile.OrgID)
+		if input.BaseIdentity == BaseIdentityTeacher {
+			params.Title = pgtypex.Text(input.Profile.Title)
+		}
 	}
-	// 账号主表先落库,后续角色和档案都以同一个 account_id 形成事务内聚合。
-	row, err := t.q.CreateAccount(ctx, sqlcgen.CreateAccountParams{
-		ID:            input.ID,
-		TenantID:      input.TenantID,
-		PhoneEnc:      input.PhoneEnc,
-		PhoneHash:     input.PhoneHash,
-		PasswordHash:  pgtypex.Text(input.PasswordHash),
-		Name:          input.Name,
-		BaseIdentity:  input.BaseIdentity,
-		Status:        input.Status,
-		MustChangePwd: input.MustChangePwd,
-		ActivatedAt:   pgtypex.TimestamptzPtr(input.ActivatedAt),
-	})
+	row, err := t.q.CreateAccount(ctx, params)
 	if err != nil {
 		return Account{}, err
 	}
-	// 角色必须在创建账号的同一事务写入,避免出现没有基础身份的半成品账号。
-	for _, role := range input.Roles {
-		if err := t.q.CreateAccountRole(ctx, sqlcgen.CreateAccountRoleParams{
-			ID:        role.ID,
-			TenantID:  input.TenantID,
-			AccountID: input.ID,
-			Role:      role.Role,
-		}); err != nil {
-			return Account{}, err
-		}
-	}
-	if input.Profile != nil {
-		// 首个学校管理员允许暂无档案;普通师生档案由 service 先校验组织归属后再写入。
-		if err := t.q.CreateAccountProfile(ctx, sqlcgen.CreateAccountProfileParams{
-			AccountID:      input.ID,
-			TenantID:       input.TenantID,
-			No:             input.Profile.No,
-			OrgID:          input.Profile.OrgID,
-			EnrollmentYear: pgtypex.Int2(input.Profile.EnrollmentYear),
-			Title:          pgtypex.Text(input.Profile.Title),
-		}); err != nil {
-			return Account{}, err
-		}
-	}
-	// 返回 service 需要的领域快照,不把 sqlc 行类型泄漏到业务层。
-	account := Account{
-		ID:            row.ID,
-		TenantID:      row.TenantID,
-		PhoneEnc:      row.PhoneEnc,
-		PhoneHash:     row.PhoneHash,
-		PasswordHash:  pgtypex.TextValue(row.PasswordHash),
-		Name:          row.Name,
-		BaseIdentity:  row.BaseIdentity,
-		Status:        row.Status,
-		MustChangePwd: row.MustChangePwd,
-		Roles:         make([]int16, 0, len(input.Roles)),
-		CreatedAt:     timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:     timex.FromTimestamptz(row.UpdatedAt),
-	}
-	if input.Profile != nil {
-		account.No = input.Profile.No
-		account.OrgID = input.Profile.OrgID
-		account.EnrollmentYear = input.Profile.EnrollmentYear
-		account.Title = input.Profile.Title
-	}
-	for _, role := range input.Roles {
-		account.Roles = append(account.Roles, role.Role)
-	}
-	return account, nil
+	return accountFromRow(sqlcgen.GetAccountByIDRow(row)), nil
 }
 
 // LockSchoolAdministrationScope 串行化同租户管理员角色及账号状态变更。
@@ -427,7 +376,7 @@ func (t *txStore) BatchGetAccounts(ctx context.Context, ids []int64) ([]Account,
 }
 
 // ListAccountsByPhoneHash 特权读取手机号跨租户候选账号,仅用于预认证定位。
-func (t *txStore) ListAccountsByPhoneHash(ctx context.Context, phoneHash string) ([]LoginCandidate, error) {
+func (t *txStore) ListAccountsByPhoneHash(ctx context.Context, phoneHash []byte) ([]LoginCandidate, error) {
 	rows, err := t.q.ListAccountsByPhoneHashPrivileged(ctx, phoneHash)
 	if err != nil {
 		return nil, err
@@ -452,7 +401,7 @@ func (t *txStore) ListAccountsByPhoneHash(ctx context.Context, phoneHash string)
 }
 
 // GetAccountByPhoneHash 在已确定租户边界内按手机号哈希读取账号。
-func (t *txStore) GetAccountByPhoneHash(ctx context.Context, tenantID int64, phoneHash string) (Account, error) {
+func (t *txStore) GetAccountByPhoneHash(ctx context.Context, tenantID int64, phoneHash []byte) (Account, error) {
 	row, err := t.q.GetAccountByPhoneHash(ctx, sqlcgen.GetAccountByPhoneHashParams{TenantID: tenantID, PhoneHash: phoneHash})
 	if err != nil {
 		return Account{}, err
@@ -471,18 +420,17 @@ func (t *txStore) GetAccountByPhoneHash(ctx context.Context, tenantID int64, pho
 		LockedUntil:    timex.PtrFromTimestamptz(row.LockedUntil),
 		ActivatedAt:    timex.PtrFromTimestamptz(row.ActivatedAt),
 		No:             pgtypex.TextValue(row.No),
-		OrgID:          pgtypex.Int8Value(row.OrgID),
+		OrgID:          row.OrgID,
 		EnrollmentYear: pgtypex.Int2Value(row.EnrollmentYear),
 		Title:          pgtypex.TextValue(row.Title),
 		Roles:          row.Roles,
 		CreatedAt:      timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:      timex.FromTimestamptz(row.UpdatedAt),
 	}, nil
 }
 
 // GetAccountByNo 按学号或工号读取账号。
 func (t *txStore) GetAccountByNo(ctx context.Context, no string) (Account, error) {
-	row, err := t.q.GetAccountByNo(ctx, sqlcgen.GetAccountByNoParams{No: no, TenantID: t.tenantID})
+	row, err := t.q.GetAccountByNo(ctx, sqlcgen.GetAccountByNoParams{No: pgtypex.Text(no), TenantID: t.tenantID})
 	if err != nil {
 		return Account{}, err
 	}
@@ -499,13 +447,12 @@ func (t *txStore) GetAccountByNo(ctx context.Context, no string) (Account, error
 		PwdFailedCount: row.PwdFailedCount,
 		LockedUntil:    timex.PtrFromTimestamptz(row.LockedUntil),
 		ActivatedAt:    timex.PtrFromTimestamptz(row.ActivatedAt),
-		No:             row.No,
+		No:             pgtypex.TextValue(row.No),
 		OrgID:          row.OrgID,
 		EnrollmentYear: pgtypex.Int2Value(row.EnrollmentYear),
 		Title:          pgtypex.TextValue(row.Title),
 		Roles:          row.Roles,
 		CreatedAt:      timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:      timex.FromTimestamptz(row.UpdatedAt),
 	}, nil
 }
 
@@ -540,12 +487,11 @@ func (t *txStore) ListAccounts(ctx context.Context, query AccountQuery) ([]Accou
 			LockedUntil:    timex.PtrFromTimestamptz(row.LockedUntil),
 			ActivatedAt:    timex.PtrFromTimestamptz(row.ActivatedAt),
 			No:             pgtypex.TextValue(row.No),
-			OrgID:          pgtypex.Int8Value(row.OrgID),
+			OrgID:          row.OrgID,
 			EnrollmentYear: pgtypex.Int2Value(row.EnrollmentYear),
 			Title:          pgtypex.TextValue(row.Title),
 			Roles:          row.Roles,
 			CreatedAt:      timex.FromTimestamptz(row.CreatedAt),
-			UpdatedAt:      timex.FromTimestamptz(row.UpdatedAt),
 		})
 	}
 	return out, nil
@@ -568,11 +514,11 @@ func (t *txStore) PlatformAccountNames(ctx context.Context, ids []int64) (map[in
 // 不带手机号密文与密码哈希 —— 契约调用方不需要,也不该经此拿到。
 func (t *txStore) ListClassStudents(ctx context.Context, tenantID, classID int64, page, size int) ([]Account, int64, error) {
 	limit, offset := pagex.LimitOffset(page, size)
-	rows, err := t.q.ListClassStudents(ctx, sqlcgen.ListClassStudentsParams{TenantID: tenantID, OrgID: classID, PageLimit: limit, PageOffset: offset})
+	rows, err := t.q.ListClassStudents(ctx, sqlcgen.ListClassStudentsParams{TenantID: tenantID, OrgUnitID: pgtypex.Int8(classID), PageLimit: limit, PageOffset: offset})
 	if err != nil {
 		return nil, 0, err
 	}
-	total, err := t.q.CountClassStudents(ctx, sqlcgen.CountClassStudentsParams{TenantID: tenantID, OrgID: classID})
+	total, err := t.q.CountClassStudents(ctx, sqlcgen.CountClassStudentsParams{TenantID: tenantID, OrgUnitID: pgtypex.Int8(classID)})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -584,7 +530,7 @@ func (t *txStore) ListClassStudents(ctx context.Context, tenantID, classID int64
 			Name:         row.Name,
 			BaseIdentity: row.BaseIdentity,
 			Status:       row.Status,
-			No:           row.No,
+			No:           pgtypex.TextValue(row.No),
 			OrgID:        classID,
 		})
 	}
@@ -600,29 +546,22 @@ func (t *txStore) UpdateAccountEditable(ctx context.Context, tenantID, accountID
 	if err != nil {
 		return Account{}, err
 	}
-	if err := validateAccountOrgForProfile(ctx, t, tenantID, current.BaseIdentity, req.OrgID.Int64(), req.EnrollmentYear); err != nil {
+	if err := validateAccountOrganization(ctx, t, tenantID, current.BaseIdentity, req.OrgID.Int64()); err != nil {
 		return Account{}, err
 	}
-	if err := t.q.UpdateAccountBasic(ctx, sqlcgen.UpdateAccountBasicParams{ID: accountID, TenantID: tenantID, Name: req.Name}); err != nil {
+	if err := t.q.UpdateAccountEditable(ctx, sqlcgen.UpdateAccountEditableParams{ID: accountID, TenantID: tenantID, Name: req.Name, OrgID: req.OrgID.Int64(), Title: pgtypex.Text(req.Title)}); err != nil {
 		return Account{}, err
 	}
-	if err := t.q.UpdateAccountProfileEditable(ctx, sqlcgen.UpdateAccountProfileEditableParams{AccountID: accountID, TenantID: tenantID, OrgID: req.OrgID.Int64(), EnrollmentYear: pgtypex.Int2(req.EnrollmentYear), Title: pgtypex.Text(req.Title)}); err != nil {
-		return Account{}, err
-	}
+
 	return t.GetAccount(ctx, accountID)
 }
 
-// UpdateAccountStatus 更新账号状态,注销时写软删除时间。
-func (t *txStore) UpdateAccountStatus(ctx context.Context, accountID, tenantID int64, status int16, deleted bool) (Account, error) {
-	var deletedAt pgtype.Timestamptz
-	if deleted {
-		deletedAt = timex.RequiredTimestamptz(timex.Now())
-	}
+// UpdateAccountStatus 更新账号状态，注销由取消状态唯一表达。
+func (t *txStore) UpdateAccountStatus(ctx context.Context, accountID, tenantID int64, status int16) (Account, error) {
 	row, err := t.q.UpdateAccountStatus(ctx, sqlcgen.UpdateAccountStatusParams{
-		ID:        accountID,
-		TenantID:  tenantID,
-		Status:    status,
-		DeletedAt: deletedAt,
+		ID:       accountID,
+		TenantID: tenantID,
+		Status:   status,
 	})
 	if err != nil {
 		return Account{}, err
@@ -656,7 +595,7 @@ func (t *txStore) ActivateSSOAccount(ctx context.Context, accountID, tenantID in
 }
 
 // UpdateAccountPhone 更新账号手机号密文和查询哈希。
-func (t *txStore) UpdateAccountPhone(ctx context.Context, tenantID, accountID int64, phoneEnc []byte, phoneHash string) (Account, error) {
+func (t *txStore) UpdateAccountPhone(ctx context.Context, tenantID, accountID int64, phoneEnc, phoneHash []byte) (Account, error) {
 	if err := t.q.UpdateAccountPhone(ctx, sqlcgen.UpdateAccountPhoneParams{ID: accountID, TenantID: tenantID, PhoneEnc: phoneEnc, PhoneHash: phoneHash}); err != nil {
 		return Account{}, err
 	}
@@ -679,19 +618,14 @@ func (t *txStore) ClearPasswordFailure(ctx context.Context, accountID, tenantID 
 	return t.q.ClearPasswordFailure(ctx, sqlcgen.ClearPasswordFailureParams{ID: accountID, TenantID: tenantID})
 }
 
-// GrantRole 授予账号角色。
-func (t *txStore) GrantRole(ctx context.Context, tenantID, accountID int64, role int16, roleID int64) error {
-	return t.q.CreateAccountRole(ctx, sqlcgen.CreateAccountRoleParams{ID: roleID, TenantID: tenantID, AccountID: accountID, Role: role})
+// SetSchoolAdmin 修改教师的学校管理授权。
+func (t *txStore) SetSchoolAdmin(ctx context.Context, tenantID, accountID int64, enabled bool) error {
+	return t.q.SetSchoolAdmin(ctx, sqlcgen.SetSchoolAdminParams{TenantID: tenantID, ID: accountID, IsSchoolAdmin: enabled})
 }
 
-// RevokeRole 撤销账号角色。
-func (t *txStore) RevokeRole(ctx context.Context, tenantID, accountID int64, role int16) error {
-	return t.q.DeleteAccountRole(ctx, sqlcgen.DeleteAccountRoleParams{TenantID: tenantID, AccountID: accountID, Role: role})
-}
-
-// CountActiveRoleAccounts 统计租户内具备指定角色且账号正常的账号数。
-func (t *txStore) CountActiveRoleAccounts(ctx context.Context, tenantID int64, role int16) (int64, error) {
-	return t.q.CountActiveRoleAccounts(ctx, sqlcgen.CountActiveRoleAccountsParams{TenantID: tenantID, Role: role})
+// CountActiveSchoolAdmins 统计学校内正常且未注销的管理员。
+func (t *txStore) CountActiveSchoolAdmins(ctx context.Context, tenantID int64) (int64, error) {
+	return t.q.CountActiveSchoolAdmins(ctx, tenantID)
 }
 
 // RevokeAccountSessions 吊销租户账号的全部有效会话。
@@ -706,6 +640,10 @@ func (t *txStore) RevokeOtherAccountSessions(ctx context.Context, tenantID, acco
 
 // CreateAuthSession 创建租户 Refresh 会话。
 func (t *txStore) CreateAuthSession(ctx context.Context, input CreateSessionInput) (AuthSession, error) {
+	ip, err := pgtypex.IP(input.IP)
+	if err != nil {
+		return AuthSession{}, err
+	}
 	row, err := t.q.CreateAuthSession(ctx, sqlcgen.CreateAuthSessionParams{
 		ID:               input.ID,
 		TenantID:         input.TenantID,
@@ -713,7 +651,7 @@ func (t *txStore) CreateAuthSession(ctx context.Context, input CreateSessionInpu
 		LoginID:          input.LoginID,
 		RefreshTokenHash: input.RefreshTokenHash,
 		DeviceInfo:       pgtypex.Text(input.DeviceInfo),
-		Ip:               pgtypex.Text(input.IP),
+		Ip:               ip,
 		Status:           SessionStatusActive,
 		ExpireAt:         timex.RequiredTimestamptz(input.ExpireAt),
 	})
@@ -724,7 +662,7 @@ func (t *txStore) CreateAuthSession(ctx context.Context, input CreateSessionInpu
 }
 
 // GetAuthSessionByRefreshHash 读取租户 Refresh 会话。
-func (t *txStore) GetAuthSessionByRefreshHash(ctx context.Context, hash string) (AuthSession, error) {
+func (t *txStore) GetAuthSessionByRefreshHash(ctx context.Context, hash []byte) (AuthSession, error) {
 	row, err := t.q.GetAuthSessionByRefreshHashPrivileged(ctx, hash)
 	if err != nil {
 		return AuthSession{}, err
@@ -776,12 +714,16 @@ func (t *txStore) RevokeAuthSession(ctx context.Context, tenantID, sessionID int
 
 // CreatePlatformAuthSession 创建平台管理员 Refresh 会话。
 func (t *txStore) CreatePlatformAuthSession(ctx context.Context, input CreatePlatformSessionInput) (PlatformAuthSession, error) {
+	ip, err := pgtypex.IP(input.IP)
+	if err != nil {
+		return PlatformAuthSession{}, err
+	}
 	row, err := t.q.CreatePlatformAuthSession(ctx, sqlcgen.CreatePlatformAuthSessionParams{
 		ID:               input.ID,
 		PlatformAdminID:  input.PlatformAdminID,
 		RefreshTokenHash: input.RefreshTokenHash,
 		DeviceInfo:       pgtypex.Text(input.DeviceInfo),
-		Ip:               pgtypex.Text(input.IP),
+		Ip:               ip,
 		Status:           SessionStatusActive,
 		ExpireAt:         timex.RequiredTimestamptz(input.ExpireAt),
 	})
@@ -792,7 +734,7 @@ func (t *txStore) CreatePlatformAuthSession(ctx context.Context, input CreatePla
 }
 
 // GetPlatformAuthSessionByRefreshHash 读取平台管理员 Refresh 会话。
-func (t *txStore) GetPlatformAuthSessionByRefreshHash(ctx context.Context, hash string) (PlatformAuthSession, error) {
+func (t *txStore) GetPlatformAuthSessionByRefreshHash(ctx context.Context, hash []byte) (PlatformAuthSession, error) {
 	row, err := t.q.GetPlatformAuthSessionByRefreshHash(ctx, hash)
 	if err != nil {
 		return PlatformAuthSession{}, err
@@ -806,7 +748,7 @@ func (t *txStore) GetPlatformAuthSessionByID(ctx context.Context, sessionID int6
 	if err != nil {
 		return PlatformAuthSession{}, err
 	}
-	return PlatformAuthSession{ID: row.ID, PlatformAdminID: row.PlatformAdminID, RefreshTokenHash: row.RefreshTokenHash, DeviceInfo: pgtypex.TextValue(row.DeviceInfo), IP: pgtypex.TextValue(row.Ip), Status: row.Status, ExpireAt: timex.FromTimestamptz(row.ExpireAt), CreatedAt: timex.FromTimestamptz(row.CreatedAt)}, nil
+	return PlatformAuthSession{ID: row.ID, PlatformAdminID: row.PlatformAdminID, RefreshTokenHash: row.RefreshTokenHash, DeviceInfo: pgtypex.TextValue(row.DeviceInfo), IP: pgtypex.IPValue(row.Ip), Status: row.Status, ExpireAt: timex.FromTimestamptz(row.ExpireAt), CreatedAt: timex.FromTimestamptz(row.CreatedAt)}, nil
 }
 
 // ListPlatformAuthSessionsByAdmin 读取平台管理员全部服务端 Refresh 会话。
@@ -817,7 +759,7 @@ func (t *txStore) ListPlatformAuthSessionsByAdmin(ctx context.Context, platformA
 	}
 	out := make([]PlatformAuthSession, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, PlatformAuthSession{ID: row.ID, PlatformAdminID: row.PlatformAdminID, RefreshTokenHash: row.RefreshTokenHash, DeviceInfo: pgtypex.TextValue(row.DeviceInfo), IP: pgtypex.TextValue(row.Ip), Status: row.Status, ExpireAt: timex.FromTimestamptz(row.ExpireAt), CreatedAt: timex.FromTimestamptz(row.CreatedAt)})
+		out = append(out, PlatformAuthSession{ID: row.ID, PlatformAdminID: row.PlatformAdminID, RefreshTokenHash: row.RefreshTokenHash, DeviceInfo: pgtypex.TextValue(row.DeviceInfo), IP: pgtypex.IPValue(row.Ip), Status: row.Status, ExpireAt: timex.FromTimestamptz(row.ExpireAt), CreatedAt: timex.FromTimestamptz(row.CreatedAt)})
 	}
 	return out, nil
 }
@@ -847,7 +789,6 @@ func (t *txStore) RevokePlatformAuthSession(ctx context.Context, sessionID int64
 // CreateSMSCode 写入短信验证码哈希。
 func (t *txStore) CreateSMSCode(ctx context.Context, input CreateSMSCodeInput) (SMSCode, error) {
 	row, err := t.q.CreateSMSCode(ctx, sqlcgen.CreateSMSCodeParams{
-		ID:        input.ID,
 		TenantID:  input.TenantID,
 		PhoneHash: input.PhoneHash,
 		CodeHash:  input.CodeHash,
@@ -857,70 +798,78 @@ func (t *txStore) CreateSMSCode(ctx context.Context, input CreateSMSCodeInput) (
 	if err != nil {
 		return SMSCode{}, err
 	}
-	return SMSCode{ID: row.ID, TenantID: row.TenantID, PhoneHash: row.PhoneHash, CodeHash: row.CodeHash, Scene: row.Scene, ExpireAt: timex.FromTimestamptz(row.ExpireAt), VerifyAttempts: row.VerifyAttempts, Used: row.Used, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}, nil
+	return SMSCode{TenantID: row.TenantID, PhoneHash: row.PhoneHash, CodeHash: row.CodeHash, Scene: row.Scene, ExpireAt: timex.FromTimestamptz(row.ExpireAt), VerifyAttempts: row.VerifyAttempts}, nil
 }
 
-// GetLatestSMSCode 读取最近一条验证码记录。
-func (t *txStore) GetLatestSMSCode(ctx context.Context, tenantID int64, phoneHash string, scene int16) (SMSCode, error) {
-	row, err := t.q.GetLatestSMSCode(ctx, sqlcgen.GetLatestSMSCodeParams{TenantID: tenantID, PhoneHash: phoneHash, Scene: scene})
+// GetSMSCode 锁定读取该租户、手机号哈希和用途唯一的当前验证码。
+func (t *txStore) GetSMSCode(ctx context.Context, tenantID int64, phoneHash []byte, scene int16) (SMSCode, error) {
+	row, err := t.q.GetSMSCode(ctx, sqlcgen.GetSMSCodeParams{TenantID: tenantID, PhoneHash: phoneHash, Scene: scene})
 	if err != nil {
 		return SMSCode{}, err
 	}
-	return SMSCode{ID: row.ID, TenantID: row.TenantID, PhoneHash: row.PhoneHash, CodeHash: row.CodeHash, Scene: row.Scene, ExpireAt: timex.FromTimestamptz(row.ExpireAt), VerifyAttempts: row.VerifyAttempts, Used: row.Used, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}, nil
+	return SMSCode{TenantID: row.TenantID, PhoneHash: row.PhoneHash, CodeHash: row.CodeHash, Scene: row.Scene, ExpireAt: timex.FromTimestamptz(row.ExpireAt), VerifyAttempts: row.VerifyAttempts}, nil
 }
 
-// MarkSMSCodeUsed 标记短信验证码已使用。
-func (t *txStore) MarkSMSCodeUsed(ctx context.Context, tenantID, id int64) error {
-	return t.q.MarkSMSCodeUsed(ctx, sqlcgen.MarkSMSCodeUsedParams{ID: id, TenantID: tenantID})
+// ConsumeSMSCode 在调用方事务内删除已经验证的当前凭据。
+func (t *txStore) ConsumeSMSCode(ctx context.Context, tenantID int64, phoneHash []byte, scene int16) (int64, error) {
+	return t.q.ConsumeSMSCode(ctx, sqlcgen.ConsumeSMSCodeParams{TenantID: tenantID, PhoneHash: phoneHash, Scene: scene})
 }
 
 // IncrementSMSVerifyAttempts 增加短信验证码失败尝试次数。
-func (t *txStore) IncrementSMSVerifyAttempts(ctx context.Context, tenantID, id int64) error {
-	return t.q.IncrementSMSVerifyAttempts(ctx, sqlcgen.IncrementSMSVerifyAttemptsParams{ID: id, TenantID: tenantID})
+func (t *txStore) IncrementSMSVerifyAttempts(ctx context.Context, tenantID int64, phoneHash []byte, scene int16) error {
+	return t.q.IncrementSMSVerifyAttempts(ctx, sqlcgen.IncrementSMSVerifyAttemptsParams{TenantID: tenantID, PhoneHash: phoneHash, Scene: scene})
+}
+
+// DeleteExpiredSMSCodes 按租户内凭据有效期批量清理过期验证码状态。
+func (t *txStore) DeleteExpiredSMSCodes(ctx context.Context, batchSize int32) (int64, error) {
+	return t.q.DeleteExpiredSMSCodes(ctx, batchSize)
 }
 
 // CreateActivationCode 写入账号激活码哈希。
 func (t *txStore) CreateActivationCode(ctx context.Context, input CreateActivationInput) (ActivationCode, error) {
 	row, err := t.q.CreateActivationCode(ctx, sqlcgen.CreateActivationCodeParams{
-		ID:        input.ID,
 		TenantID:  input.TenantID,
 		AccountID: input.AccountID,
 		CodeHash:  input.CodeHash,
-		Status:    ActivationStatusActive,
 		ExpireAt:  timex.RequiredTimestamptz(input.ExpireAt),
-		CreatedBy: pgtypex.Int8(input.CreatedBy),
 	})
 	if err != nil {
 		return ActivationCode{}, err
 	}
-	return ActivationCode{ID: row.ID, TenantID: row.TenantID, AccountID: row.AccountID, CodeHash: row.CodeHash, Status: row.Status, ExpireAt: timex.FromTimestamptz(row.ExpireAt)}, nil
+	return ActivationCode{TenantID: row.TenantID, AccountID: row.AccountID, CodeHash: row.CodeHash, ExpireAt: timex.FromTimestamptz(row.ExpireAt)}, nil
 }
 
 // GetActivationCodeByHash 读取激活码哈希对应记录。
-func (t *txStore) GetActivationCodeByHash(ctx context.Context, codeHash string) (ActivationCode, error) {
+func (t *txStore) GetActivationCodeByHash(ctx context.Context, codeHash []byte) (ActivationCode, error) {
 	row, err := t.q.GetActivationCodeByHashPrivileged(ctx, codeHash)
 	if err != nil {
 		return ActivationCode{}, err
 	}
-	return ActivationCode{ID: row.ID, TenantID: row.TenantID, AccountID: row.AccountID, CodeHash: row.CodeHash, Status: row.Status, ExpireAt: timex.FromTimestamptz(row.ExpireAt)}, nil
+	return ActivationCode{TenantID: row.TenantID, AccountID: row.AccountID, CodeHash: row.CodeHash, ExpireAt: timex.FromTimestamptz(row.ExpireAt)}, nil
 }
 
-// UseActivationCode 标记激活码已使用。
-func (t *txStore) UseActivationCode(ctx context.Context, tenantID, id int64) error {
-	affected, err := t.q.UseActivationCode(ctx, sqlcgen.UseActivationCodeParams{ID: id, TenantID: tenantID})
-	if err != nil {
-		return err
-	}
-	if affected != 1 {
-		return apperr.ErrIdentityActivationInvalid
-	}
-	return nil
+// ConsumeActivationCode 删除当前账号激活事务实际使用的未过期凭据。
+func (t *txStore) ConsumeActivationCode(ctx context.Context, tenantID, accountID int64, codeHash []byte) (int64, error) {
+	return t.q.ConsumeActivationCode(ctx, sqlcgen.ConsumeActivationCodeParams{
+		TenantID: tenantID, AccountID: accountID, CodeHash: codeHash,
+	})
+}
+
+// DeleteActivationCodesForAccount 清除激活成功后已无效的同账号其他激活凭据。
+func (t *txStore) DeleteActivationCodesForAccount(ctx context.Context, tenantID, accountID int64) error {
+	return t.q.DeleteActivationCodesForAccount(ctx, sqlcgen.DeleteActivationCodesForAccountParams{
+		TenantID: tenantID, AccountID: accountID,
+	})
+}
+
+// DeleteExpiredActivationCodes 按有效期批量清理过期激活凭据。
+func (t *txStore) DeleteExpiredActivationCodes(ctx context.Context, batchSize int32) (int64, error) {
+	return t.q.DeleteExpiredActivationCodes(ctx, batchSize)
 }
 
 // UpsertSSOConfig 创建或更新租户 SSO 配置。
 func (t *txStore) UpsertSSOConfig(ctx context.Context, input UpsertSSOInput) (SSOConfig, error) {
 	row, err := t.q.UpsertSSOConfig(ctx, sqlcgen.UpsertSSOConfigParams{
-		ID:         input.ID,
 		TenantID:   input.TenantID,
 		Type:       input.Type,
 		Config:     input.Config,
@@ -930,7 +879,7 @@ func (t *txStore) UpsertSSOConfig(ctx context.Context, input UpsertSSOInput) (SS
 	if err != nil {
 		return SSOConfig{}, err
 	}
-	return SSOConfig{ID: row.ID, TenantID: row.TenantID, Type: row.Type, Config: row.Config, MatchField: row.MatchField, Enabled: row.Enabled}, nil
+	return SSOConfig{TenantID: row.TenantID, Type: row.Type, Config: row.Config, MatchField: row.MatchField, Enabled: row.Enabled}, nil
 }
 
 // GetSSOConfig 读取指定类型 SSO 配置。
@@ -939,7 +888,7 @@ func (t *txStore) GetSSOConfig(ctx context.Context, tenantID int64, typ int16) (
 	if err != nil {
 		return SSOConfig{}, err
 	}
-	return SSOConfig{ID: row.ID, TenantID: row.TenantID, Type: row.Type, Config: row.Config, MatchField: row.MatchField, Enabled: row.Enabled}, nil
+	return SSOConfig{TenantID: row.TenantID, Type: row.Type, Config: row.Config, MatchField: row.MatchField, Enabled: row.Enabled}, nil
 }
 
 // ListSSOConfigs 读取租户全部 SSO 配置。
@@ -950,7 +899,7 @@ func (t *txStore) ListSSOConfigs(ctx context.Context, tenantID int64) ([]SSOConf
 	}
 	out := make([]SSOConfig, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, SSOConfig{ID: row.ID, TenantID: row.TenantID, Type: row.Type, Config: row.Config, MatchField: row.MatchField, Enabled: row.Enabled})
+		out = append(out, SSOConfig{TenantID: row.TenantID, Type: row.Type, Config: row.Config, MatchField: row.MatchField, Enabled: row.Enabled})
 	}
 	return out, nil
 }
@@ -958,15 +907,14 @@ func (t *txStore) ListSSOConfigs(ctx context.Context, tenantID int64) ([]SSOConf
 // CreateImportPreview 持久化导入预览中间态。
 func (t *txStore) CreateImportPreview(ctx context.Context, input CreateImportPreviewInput) (ImportPreview, error) {
 	row, err := t.q.CreateImportPreview(ctx, sqlcgen.CreateImportPreviewParams{
-		ID:            input.ID,
-		TenantID:      input.TenantID,
-		OperatorID:    input.OperatorID,
-		TargetType:    input.TargetType,
-		FileName:      input.FileName,
-		Rows:          input.Rows,
-		PreviewResult: input.PreviewResult,
-		Status:        ImportPreviewPending,
-		ExpireAt:      timex.RequiredTimestamptz(input.ExpireAt),
+		ID:         input.ID,
+		TenantID:   input.TenantID,
+		OperatorID: input.OperatorID,
+		TargetType: input.TargetType,
+		FileName:   input.FileName,
+		Rows:       input.Rows,
+		Result:     input.PreviewResult,
+		ExpireAt:   timex.RequiredTimestamptz(input.ExpireAt),
 	})
 	if err != nil {
 		return ImportPreview{}, err
@@ -1013,36 +961,15 @@ func (t *txStore) DiscardImportPreview(ctx context.Context, tenantID, operatorID
 	return nil
 }
 
-// MarkImportPreviewSubmitted 标记当前操作人的导入预览已提交,防止重复提交和横向消费。
-func (t *txStore) MarkImportPreviewSubmitted(ctx context.Context, tenantID, operatorID, id int64) error {
-	affected, err := t.q.MarkImportPreviewSubmitted(ctx, sqlcgen.MarkImportPreviewSubmittedParams{ID: id, TenantID: tenantID, OperatorID: operatorID})
-	if err != nil {
-		return err
+func (t *txStore) CompleteImportBatch(ctx context.Context, input CompleteImportBatchInput) (ImportBatch, error) {
+	row, err := t.q.CompleteImportBatch(ctx, sqlcgen.CompleteImportBatchParams{ID: input.ID, TenantID: input.TenantID, OperatorID: input.OperatorID, Result: input.Result})
+	if db.IsNoRows(err) {
+		return ImportBatch{}, apperr.ErrIdentityImportPreviewExpired
 	}
-	if affected == 0 {
-		return apperr.ErrIdentityImportPreviewExpired
-	}
-	return nil
-}
-
-// CreateImportBatch 写入导入批次结果。
-func (t *txStore) CreateImportBatch(ctx context.Context, input CreateImportBatchInput) (ImportBatch, error) {
-	row, err := t.q.CreateImportBatch(ctx, sqlcgen.CreateImportBatchParams{
-		ID:          input.ID,
-		TenantID:    input.TenantID,
-		OperatorID:  input.OperatorID,
-		TargetType:  input.TargetType,
-		FileName:    input.FileName,
-		Total:       input.Total,
-		Success:     input.Success,
-		Failed:      input.Failed,
-		ErrorDetail: input.ErrorDetail,
-		Status:      input.Status,
-	})
 	if err != nil {
 		return ImportBatch{}, err
 	}
-	return ImportBatch{ID: row.ID, TenantID: row.TenantID, OperatorID: row.OperatorID, TargetType: row.TargetType, FileName: row.FileName, Total: row.Total, Success: row.Success, Failed: row.Failed, Status: row.Status, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}, nil
+	return ImportBatch{ID: row.ID, TenantID: row.TenantID, OperatorID: row.OperatorID, TargetType: row.TargetType, FileName: row.FileName, Total: row.Total, Success: row.Success, Failed: row.Failed, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}, nil
 }
 
 // ListImportBatches 读取导入批次历史。
@@ -1053,13 +980,17 @@ func (t *txStore) ListImportBatches(ctx context.Context, tenantID int64) ([]Impo
 	}
 	out := make([]ImportBatch, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, ImportBatch{ID: row.ID, TenantID: row.TenantID, OperatorID: row.OperatorID, TargetType: row.TargetType, FileName: row.FileName, Total: row.Total, Success: row.Success, Failed: row.Failed, Status: row.Status, CreatedAt: timex.FromTimestamptz(row.CreatedAt)})
+		out = append(out, ImportBatch{ID: row.ID, TenantID: row.TenantID, OperatorID: row.OperatorID, TargetType: row.TargetType, FileName: row.FileName, Total: row.Total, Success: row.Success, Failed: row.Failed, CreatedAt: timex.FromTimestamptz(row.CreatedAt)})
 	}
 	return out, nil
 }
 
 // WriteAudit 写入全平台唯一 audit_log。
 func (t *txStore) WriteAudit(ctx context.Context, input WriteAuditInput) error {
+	ip, err := pgtypex.IP(input.IP)
+	if err != nil {
+		return err
+	}
 	return t.q.CreateAuditLog(ctx, sqlcgen.CreateAuditLogParams{
 		ID:         input.ID,
 		TenantID:   pgtypex.Int8(input.TenantID),
@@ -1069,7 +1000,7 @@ func (t *txStore) WriteAudit(ctx context.Context, input WriteAuditInput) error {
 		TargetType: input.TargetType,
 		TargetID:   pgtypex.Int8(input.TargetID),
 		Detail:     input.Detail,
-		Ip:         pgtypex.Text(input.IP),
+		Ip:         ip,
 		TraceID:    pgtypex.Text(input.TraceID),
 	})
 }
@@ -1102,7 +1033,7 @@ func (t *txStore) QueryAuditLogs(ctx context.Context, query AuditQueryInput) ([]
 			TargetType: row.TargetType,
 			TargetID:   pgtypex.Int8Value(row.TargetID),
 			Detail:     string(row.Detail),
-			IP:         pgtypex.TextValue(row.Ip),
+			IP:         pgtypex.IPValue(row.Ip),
 			TraceID:    pgtypex.TextValue(row.TraceID),
 			CreatedAt:  timex.FromTimestamptz(row.CreatedAt),
 		})

@@ -54,9 +54,9 @@ func imagePullSecretForNamespace(source *corev1.Secret, namespace, module string
 		data[key] = bytes.Clone(value)
 	}
 	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: source.Name, Namespace: namespace, Labels: map[string]string{
+		Name: source.Name, Namespace: namespace, Labels: map[string]string{
 			"app": "chaimir", "module": module, "chaimir.io/managed-by": "chaimir-backend", "chaimir.io/purpose": "image-pull",
-		}},
+		},
 		Type: source.Type,
 		Data: data,
 	}
@@ -116,9 +116,9 @@ func (c *Client) SyncSecretKeys(ctx context.Context, sourceNamespace, sourceName
 		data[key] = bytes.Clone(value)
 	}
 	desired := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: targetName, Namespace: targetNamespace, Labels: map[string]string{
+		Name: targetName, Namespace: targetNamespace, Labels: map[string]string{
 			"app": "chaimir", "module": module, "chaimir.io/managed-by": "chaimir-backend", "chaimir.io/purpose": "sandbox-runtime",
-		}},
+		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
 	}

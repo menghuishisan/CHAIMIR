@@ -66,8 +66,8 @@ func (p *SandboxRBACProvisioner) Run(ctx context.Context) error {
 		workers.Wait()
 	}()
 	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(obj interface{}) { p.enqueueNamespace(queue, obj) },
-		UpdateFunc: func(_, obj interface{}) { p.enqueueNamespace(queue, obj) },
+		AddFunc:    func(obj any) { p.enqueueNamespace(queue, obj) },
+		UpdateFunc: func(_, obj any) { p.enqueueNamespace(queue, obj) },
 	}); err != nil {
 		return fmt.Errorf("注册动态命名空间事件处理器失败: %w", err)
 	}
@@ -83,7 +83,7 @@ func (p *SandboxRBACProvisioner) Run(ctx context.Context) error {
 }
 
 // enqueueNamespace 只把符合条件的命名空间名称加入修复队列。
-func (p *SandboxRBACProvisioner) enqueueNamespace(queue workqueue.TypedInterface[string], obj interface{}) {
+func (p *SandboxRBACProvisioner) enqueueNamespace(queue workqueue.TypedInterface[string], obj any) {
 	ns, ok := obj.(*corev1.Namespace)
 	if !ok || !isManagedSandboxNamespace(ns) {
 		return
@@ -125,9 +125,9 @@ func (p *SandboxRBACProvisioner) processNext(ctx context.Context, queue workqueu
 func (p *SandboxRBACProvisioner) reconcileNamespace(ctx context.Context, namespace string) error {
 	bindings := p.client.RbacV1().RoleBindings(namespace)
 	desiredBinding := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: SandboxBackendRoleBindingName, Namespace: namespace, Labels: sandboxResourceLabels(namespace)},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: SandboxBackendClusterRoleName},
-		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: SandboxBackendServiceAccountNamespace, Name: SandboxBackendServiceAccountName}},
+		Name: SandboxBackendRoleBindingName, Namespace: namespace, Labels: sandboxResourceLabels(namespace),
+		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: SandboxBackendClusterRoleName},
+		Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: SandboxBackendServiceAccountNamespace, Name: SandboxBackendServiceAccountName}},
 	}
 	existingBinding, err := bindings.Get(ctx, SandboxBackendRoleBindingName, metav1.GetOptions{})
 	created := false
@@ -177,7 +177,7 @@ func WaitForSandboxBackendRBAC(ctx context.Context, client kubernetes.Interface,
 	defer cancel()
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
-	desired := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: SandboxBackendRoleBindingName, Namespace: namespace, Labels: sandboxResourceLabels(namespace)}}
+	desired := &rbacv1.RoleBinding{Name: SandboxBackendRoleBindingName, Namespace: namespace, Labels: sandboxResourceLabels(namespace)}
 	for {
 		binding, err := client.RbacV1().RoleBindings(namespace).Get(waitCtx, SandboxBackendRoleBindingName, metav1.GetOptions{})
 		if err == nil && VerifyManagedResource(binding, desired) == nil && roleBindingMatches(binding) {

@@ -17,7 +17,7 @@ const configInitBin = "/usr/local/bin/chaimir-ipfs-config-init"
 func main() {
 	args := os.Args[1:]
 	if len(args) == 0 {
-		args = []string{"daemon", "--migrate=true"}
+		args = []string{"daemon"}
 	}
 
 	if args[0] == "daemon" {

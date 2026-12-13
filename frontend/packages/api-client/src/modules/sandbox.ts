@@ -1,7 +1,11 @@
 import { ApiClient, encodePathSegment } from '../client'
 import { API_BASE_PATH } from '../constants'
 import type { IdentityApi } from './identity'
-import type { CompositionInitAsset, CompositionPreviewRequest, CompositionPreviewResponse } from '../types/composition'
+import type {
+  CompositionInitAsset,
+  CompositionPreviewRequest,
+  CompositionPreviewResponse,
+} from '../types/composition'
 import type {
   SandboxChainRequest,
   SandboxChainResponse,
@@ -64,14 +68,22 @@ export class SandboxApi {
   }
 
   /** 等待本次自检终态；getRuntimeSelftest 只读取目录当前记录。 */
-  async runRuntimeSelftest(runtimeId: string): Promise<SandboxRuntimeSelftestStatus> {
+  async runRuntimeSelftest(
+    runtimeId: string,
+    imageId: string
+  ): Promise<SandboxRuntimeSelftestStatus> {
     return this.client.postWithoutClientTimeout(
-      `/sandbox/runtimes/${encodePathSegment(runtimeId)}/selftest`
+      `/sandbox/runtimes/${encodePathSegment(runtimeId)}/images/${encodePathSegment(imageId)}/selftest`
     )
   }
 
-  async getRuntimeSelftest(runtimeId: string): Promise<SandboxRuntimeSelftestStatus> {
-    return this.client.get(`/sandbox/runtimes/${encodePathSegment(runtimeId)}/selftest`)
+  async getRuntimeSelftest(
+    runtimeId: string,
+    imageId: string
+  ): Promise<SandboxRuntimeSelftestStatus> {
+    return this.client.get(
+      `/sandbox/runtimes/${encodePathSegment(runtimeId)}/images/${encodePathSegment(imageId)}/selftest`
+    )
   }
 
   async registerRuntimeImage(

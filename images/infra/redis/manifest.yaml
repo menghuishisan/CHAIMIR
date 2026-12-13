@@ -20,8 +20,12 @@ source:
 upstream:
   registry: docker.io
   image: library/redis
-  version: "8.12.0-alpine"
-  digest: sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+  version: "8.12.1-alpine"
+  digest: sha256:87c61606a75b9881ae72965b6c1e3a6d676294877cad108035812c34b06b7434
+  runtime_packages:
+    - busybox=1.37.0-r31
+    - busybox-binsh=1.37.0-r31
+    - ssl_client=1.37.0-r31
   reuse_policy: security-thin-wrapper
   license: BSD-3-Clause
 private_delivery:
@@ -29,8 +33,11 @@ private_delivery:
   import_project: infra
 data_driven: false
 capabilities:
-  - cache
-  - rate-limit-store
+  provides:
+    - name: cache
+      version: "1"
+    - name: rate-limit-store
+      version: "1"
 env_keys:
   config:
     - REDIS_PORT

@@ -1,7 +1,9 @@
 // teaching dto 文件定义 M6 HTTP 请求与响应结构。
 package teaching
 
-import "chaimir/internal/platform/ids"
+import (
+	"chaimir/internal/platform/ids"
+)
 
 // CourseCoverUploadRequest 描述 API 层已读取并校验大小后的封面文件。
 type CourseCoverUploadRequest struct {
@@ -46,25 +48,33 @@ type DraftSaveDTO struct {
 	UpdatedAt string `json:"updated_at"`
 }
 
+// CourseScheduleSlot 是随课程整体编辑和克隆的每周上课时段。
+type CourseScheduleSlot struct {
+	Weekday int16  `json:"weekday"`
+	Period  string `json:"period"`
+	Room    string `json:"room,omitempty"`
+}
+
 type CourseDTO struct {
-	ID          ids.ID         `json:"id"`
-	TenantID    ids.ID         `json:"tenant_id"`
-	TeacherID   ids.ID         `json:"teacher_id"`
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	Type        int16          `json:"type"`
-	Difficulty  int16          `json:"difficulty"`
-	CoverRef    string         `json:"cover_ref,omitempty"`
-	Semester    string         `json:"semester"`
-	Credits     float64        `json:"credits"`
-	Schedule    map[string]any `json:"schedule"`
-	StartAt     string         `json:"start_at"`
-	EndAt       string         `json:"end_at"`
-	InviteCode  string         `json:"invite_code,omitempty"`
-	Status      int16          `json:"status"`
-	Visibility  int16          `json:"visibility"`
-	CreatedAt   string         `json:"created_at"`
-	UpdatedAt   string         `json:"updated_at"`
+	ID          ids.ID               `json:"id"`
+	TenantID    ids.ID               `json:"tenant_id"`
+	TeacherID   ids.ID               `json:"teacher_id"`
+	Name        string               `json:"name"`
+	Description string               `json:"description"`
+	Type        int16                `json:"type"`
+	Difficulty  int16                `json:"difficulty"`
+	CoverRef    string               `json:"cover_ref,omitempty"`
+	SemesterID  ids.ID               `json:"semester_id"`
+	Semester    string               `json:"semester"`
+	Credits     float64              `json:"credits"`
+	Schedule    []CourseScheduleSlot `json:"schedule"`
+	StartAt     string               `json:"start_at"`
+	EndAt       string               `json:"end_at"`
+	InviteCode  string               `json:"invite_code,omitempty"`
+	Status      int16                `json:"status"`
+	Visibility  int16                `json:"visibility"`
+	CreatedAt   string               `json:"created_at"`
+	UpdatedAt   string               `json:"updated_at"`
 	// TeacherName 授课教师姓名;只在课程列表与课程大纲里给出,账号已注销读不到时为空串
 	TeacherName string `json:"teacher_name,omitempty"`
 	// MemberCount 选课人数;只在教师课程列表里给出
@@ -94,20 +104,21 @@ type SharedCourseDTO struct {
 }
 
 type CourseRequest struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	Type        int16          `json:"type"`
-	Difficulty  int16          `json:"difficulty"`
-	CoverRef    string         `json:"cover_ref"`
-	Semester    string         `json:"semester"`
-	Credits     float64        `json:"credits"`
-	Schedule    map[string]any `json:"schedule"`
-	StartAt     string         `json:"start_at"`
-	EndAt       string         `json:"end_at"`
+	Name        string               `json:"name"`
+	Description string               `json:"description"`
+	Type        int16                `json:"type"`
+	Difficulty  int16                `json:"difficulty"`
+	CoverRef    string               `json:"cover_ref"`
+	SemesterID  ids.ID               `json:"semester_id"`
+	Credits     *float64             `json:"credits"`
+	Schedule    []CourseScheduleSlot `json:"schedule"`
+	StartAt     string               `json:"start_at"`
+	EndAt       string               `json:"end_at"`
 }
 
 type CloneCourseRequest struct {
-	Name string `json:"name"`
+	Name       string `json:"name"`
+	SemesterID ids.ID `json:"semester_id"`
 }
 
 type ChapterRequest struct {
@@ -116,12 +127,10 @@ type ChapterRequest struct {
 }
 
 type ChapterDTO struct {
-	ID        ids.ID `json:"id"`
-	CourseID  ids.ID `json:"course_id"`
-	Title     string `json:"title"`
-	Sort      int32  `json:"sort"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
+	ID       ids.ID `json:"id"`
+	CourseID ids.ID `json:"course_id"`
+	Title    string `json:"title"`
+	Sort     int32  `json:"sort"`
 }
 
 type LessonRequest struct {
@@ -147,8 +156,6 @@ type LessonDTO struct {
 	ContentType int16               `json:"content_type"`
 	ContentRef  LessonContentRefDTO `json:"content_ref"`
 	Sort        int32               `json:"sort"`
-	CreatedAt   string              `json:"created_at"`
-	UpdatedAt   string              `json:"updated_at"`
 }
 
 // LessonContentRefDTO 是课时读取时的固定内容引用结构,不暴露 object_ref。
@@ -181,7 +188,6 @@ type BatchMembersRequest struct {
 }
 
 type MemberDTO struct {
-	ID          ids.ID `json:"id"`
 	CourseID    ids.ID `json:"course_id"`
 	StudentID   ids.ID `json:"student_id"`
 	StudentName string `json:"student_name"`
@@ -190,13 +196,18 @@ type MemberDTO struct {
 	JoinedAt    string `json:"joined_at"`
 }
 
+type AssignmentLatePenalty struct {
+	Points  *float64 `json:"points,omitempty"`
+	Percent *float64 `json:"percent,omitempty"`
+}
+
 type AssignmentRequest struct {
 	Title       string                `json:"title"`
 	ChapterID   ids.ID                `json:"chapter_id"`
 	DueAt       string                `json:"due_at"`
 	MaxAttempts int32                 `json:"max_attempts"`
 	LatePolicy  int16                 `json:"late_policy"`
-	LatePenalty map[string]any        `json:"late_penalty"`
+	LatePenalty AssignmentLatePenalty `json:"late_penalty"`
 	Items       []AssignmentItemInput `json:"items"`
 }
 
@@ -208,17 +219,16 @@ type AssignmentItemInput struct {
 }
 
 type AssignmentDTO struct {
-	ID          ids.ID         `json:"id"`
-	CourseID    ids.ID         `json:"course_id"`
-	Title       string         `json:"title"`
-	ChapterID   ids.ID         `json:"chapter_id,omitempty"`
-	DueAt       string         `json:"due_at"`
-	MaxAttempts int32          `json:"max_attempts"`
-	LatePolicy  int16          `json:"late_policy"`
-	LatePenalty map[string]any `json:"late_penalty"`
-	Status      int16          `json:"status"`
-	CreatedAt   string         `json:"created_at"`
-	UpdatedAt   string         `json:"updated_at"`
+	ID          ids.ID                `json:"id"`
+	CourseID    ids.ID                `json:"course_id"`
+	Title       string                `json:"title"`
+	ChapterID   ids.ID                `json:"chapter_id,omitempty"`
+	DueAt       string                `json:"due_at"`
+	MaxAttempts int32                 `json:"max_attempts"`
+	LatePolicy  int16                 `json:"late_policy"`
+	LatePenalty AssignmentLatePenalty `json:"late_penalty"`
+	Status      int16                 `json:"status"`
+	CreatedAt   string                `json:"created_at"`
 	// SubmissionStats 全班提交统计;只在授课教师读取作业清单时给出
 	SubmissionStats *AssignmentSubmissionStatsDTO `json:"submission_stats,omitempty"`
 	// MySubmission 本人提交情况;只在课程成员读取作业清单时给出
@@ -239,7 +249,6 @@ type MyAssignmentSubmissionDTO struct {
 }
 
 type AssignmentItemDTO struct {
-	ID          ids.ID         `json:"id"`
 	ItemCode    string         `json:"item_code"`
 	ItemVersion string         `json:"item_version"`
 	Score       int32          `json:"score"`
@@ -363,7 +372,6 @@ type MyCourseReviewDTO struct {
 }
 
 type ReviewDTO struct {
-	ID        ids.ID `json:"id"`
 	CourseID  ids.ID `json:"course_id"`
 	StudentID ids.ID `json:"student_id"`
 	Rating    int16  `json:"rating"`
@@ -382,7 +390,6 @@ type GradeWeightInput struct {
 }
 
 type GradeWeightDTO struct {
-	ID         ids.ID  `json:"id"`
 	SourceType int16   `json:"source_type"`
 	SourceRef  string  `json:"source_ref"`
 	Weight     float64 `json:"weight"`

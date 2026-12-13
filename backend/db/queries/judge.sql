@@ -1,87 +1,87 @@
 -- name: GetJudgerByCode :one
-SELECT id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at
+SELECT id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at
 FROM judger
 WHERE code = $1;
 
 -- name: GetJudgerByID :one
-SELECT id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at
+SELECT id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at
 FROM judger
 WHERE id = $1;
 
 -- name: ListJudgers :many
-SELECT id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at
+SELECT id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at
 FROM judger
-ORDER BY created_at DESC, id DESC;
+ORDER BY code ASC;
 
 -- name: UpsertJudger :one
-INSERT INTO judger (id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), now())
+INSERT INTO judger (id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $10, $8, $9, now())
 ON CONFLICT (code) DO UPDATE
 SET name = EXCLUDED.name,
     type = EXCLUDED.type,
-    executor_ref = EXCLUDED.executor_ref,
     runtime_required = EXCLUDED.runtime_required,
-    default_timeout_sec = EXCLUDED.default_timeout_sec,
+    timeout_sec = EXCLUDED.timeout_sec,
     resource_spec = EXCLUDED.resource_spec,
+    composition_digest = EXCLUDED.composition_digest,
     selftest_status = EXCLUDED.selftest_status,
     status = EXCLUDED.status,
     updated_at = GREATEST(clock_timestamp(), judger.updated_at + interval '1 microsecond')
-RETURNING id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at;
+RETURNING id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at;
 
 -- name: UpdateJudgerExecutionState :one
 UPDATE judger
 SET resource_spec = sqlc.arg(resource_spec),
+    composition_digest = sqlc.narg(composition_digest),
     selftest_status = sqlc.arg(selftest_status), status = sqlc.arg(status),
     updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
 WHERE id = sqlc.arg(id) AND updated_at = sqlc.arg(expected_updated_at)::timestamptz
-RETURNING id, code, name, type, executor_ref, runtime_required, default_timeout_sec, resource_spec, selftest_status, status, created_at, updated_at;
+RETURNING id, code, name, type, runtime_required, timeout_sec, resource_spec, composition_digest, selftest_status, status, updated_at;
 
 -- name: CreateJudgeTask :one
 WITH inserted AS (
     INSERT INTO judge_task (
         id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope,
         submitter_id, submitter_tenant_id, problem_ref, code_storage_key, code_hash,
-        input_snapshot, sandbox_mode, target_sandbox_ref, priority, status, retry_count, max_retries, last_error,
+        input_snapshot, composition_digest, sim_vector, target_sandbox_id, priority, status, retry_count, max_retries, last_error,
         created_at, updated_at
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $18, $9, $10, $11, $12, $13, $14, $15, $16, 0, $17, NULL, now(), now())
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $17, $9, $10, $11, $12, $19, $18, $13, $14, $15, 0, $16, NULL, now(), now())
     ON CONFLICT (tenant_id, source_ref, problem_ref) DO NOTHING
-    RETURNING *
+    RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 )
-SELECT *
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM inserted
 UNION ALL
-SELECT *
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM judge_task
 WHERE tenant_id = $2 AND source_ref = $4 AND problem_ref = $9 AND NOT EXISTS (SELECT 1 FROM inserted)
 LIMIT 1;
 
 -- name: GetJudgeTask :one
-SELECT *
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM judge_task
 WHERE tenant_id = $1 AND id = $2;
 
 -- name: GetJudgeTaskBySourceRef :one
-SELECT *
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM judge_task
 WHERE tenant_id = $1 AND source_ref = $2 AND problem_ref = $3;
 
 -- name: GetJudgeTaskWithResult :one
 SELECT
-    sqlc.embed(t),
-    COALESCE(r.id, 0)::bigint AS result_id,
+    t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.composition_digest, t.target_sandbox_id, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until,
     COALESCE(r.version, 0)::int AS result_version,
     COALESCE(r.passed, false)::boolean AS passed,
     COALESCE(r.score, 0)::int AS score,
     COALESCE(r.max_score, 0)::int AS max_score,
     COALESCE(r.details, '[]'::jsonb) AS details,
     COALESCE(r.replay_trace, '{"actions": []}'::jsonb) AS replay_trace,
-    COALESCE(r.judge_sandbox_ref, '')::varchar AS judge_sandbox_ref,
+    COALESCE(r.judge_sandbox_id, 0)::bigint AS judge_sandbox_id,
     r.judged_at,
     COALESCE(r.is_rejudge, false)::boolean AS is_rejudge
 FROM judge_task t
 LEFT JOIN LATERAL (
-    SELECT id, version, passed, score, max_score, details, replay_trace, judge_sandbox_ref, judged_at, is_rejudge
+    SELECT version, passed, score, max_score, details, replay_trace, judge_sandbox_id, judged_at, is_rejudge
     FROM judge_result
     WHERE tenant_id = t.tenant_id AND task_id = t.id
     ORDER BY version DESC
@@ -90,33 +90,32 @@ LEFT JOIN LATERAL (
 WHERE t.tenant_id = $1 AND t.id = $2;
 
 -- name: ListJudgeTasksBySourceRef :many
-SELECT *
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM judge_task
 WHERE tenant_id = $1 AND source_ref = $2
 ORDER BY created_at DESC, id DESC;
 
 -- name: ListRecentJudgeTasksBySubmitterProblem :many
-SELECT *
+SELECT id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until
 FROM judge_task
 WHERE tenant_id = $1 AND submitter_tenant_id = $2 AND submitter_id = $3 AND problem_ref = $4 AND created_at >= now() - make_interval(secs => $5::int)
 ORDER BY created_at DESC, id DESC;
 
 -- name: ListJudgeTasks :many
 SELECT
-    sqlc.embed(t),
-    COALESCE(r.id, 0)::bigint AS result_id,
+    t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.composition_digest, t.target_sandbox_id, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until,
     COALESCE(r.version, 0)::int AS result_version,
     COALESCE(r.passed, false)::boolean AS passed,
     COALESCE(r.score, 0)::int AS score,
     COALESCE(r.max_score, 0)::int AS max_score,
     COALESCE(r.details, '[]'::jsonb) AS details,
     COALESCE(r.replay_trace, '{"actions": []}'::jsonb) AS replay_trace,
-    COALESCE(r.judge_sandbox_ref, '')::varchar AS judge_sandbox_ref,
+    COALESCE(r.judge_sandbox_id, 0)::bigint AS judge_sandbox_id,
     r.judged_at,
     COALESCE(r.is_rejudge, false)::boolean AS is_rejudge
 FROM judge_task t
 LEFT JOIN LATERAL (
-    SELECT id, version, passed, score, max_score, details, replay_trace, judge_sandbox_ref, judged_at, is_rejudge
+    SELECT version, passed, score, max_score, details, replay_trace, judge_sandbox_id, judged_at, is_rejudge
     FROM judge_result
     WHERE tenant_id = t.tenant_id AND task_id = t.id
     ORDER BY version DESC
@@ -167,7 +166,7 @@ GROUP BY 1;
 UPDATE judge_task
 SET status = 5, updated_at = now()
 WHERE tenant_id = $1 AND id = $2 AND status = 1
-RETURNING *;
+RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until;
 
 -- name: ResetJudgeTaskForRejudge :one
 UPDATE judge_task
@@ -176,8 +175,9 @@ SET status = 1,
     input_snapshot = $3,
     last_error = NULL,
     updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND status IN (3, 4)
-RETURNING *;
+WHERE tenant_id = $1 AND id = $2
+  AND composition_digest IS NOT DISTINCT FROM sqlc.narg(composition_digest) AND status IN (3, 4)
+RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until;
 
 -- name: DequeueJudgeTasks :many
 UPDATE judge_task t
@@ -197,7 +197,7 @@ WHERE t.id IN (
     LIMIT $1
     FOR UPDATE SKIP LOCKED
 )
-RETURNING *;
+RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until;
 
 -- name: FailExpiredJudgeTasks :many
 UPDATE judge_task t
@@ -216,7 +216,7 @@ WHERE t.id IN (
     LIMIT sqlc.arg(page_limit)::int
     FOR UPDATE SKIP LOCKED
 )
-RETURNING *;
+RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until;
 
 -- name: CompleteJudgeTask :one
 WITH current_lease AS MATERIALIZED (
@@ -229,7 +229,7 @@ UPDATE judge_task AS t
 SET status = 3, last_error = NULL, updated_at = now(), lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.*;
+RETURNING t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.composition_digest, t.target_sandbox_id, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until;
 
 -- name: RenewJudgeTaskLease :execrows
 -- 执行期心跳仅允许当前持有者延长未过期租约,避免长时判题被另一 worker 重领。
@@ -256,7 +256,7 @@ UPDATE judge_task AS t
 SET status = 1, retry_count = retry_count + 1, last_error = $3, updated_at = now(), lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.*;
+RETURNING t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.composition_digest, t.target_sandbox_id, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until;
 
 -- name: FailJudgeTask :one
 WITH current_lease AS MATERIALIZED (
@@ -269,33 +269,32 @@ UPDATE judge_task AS t
 SET status = 4, last_error = $3, updated_at = now(), lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.*;
+RETURNING t.id, t.tenant_id, t.judger_id, t.source_ref, t.source_owner_id, t.source_course_id, t.source_scope, t.submitter_tenant_id, t.submitter_id, t.problem_ref, t.code_storage_key, t.code_hash, t.input_snapshot, t.composition_digest, t.target_sandbox_id, t.priority, t.status, t.retry_count, t.max_retries, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until;
 
 -- name: CompleteManualJudgeTask :one
 UPDATE judge_task
 SET status = 3, last_error = NULL, updated_at = now()
 WHERE tenant_id = $1 AND id = $2 AND status = 2 AND lease_token = '' AND lease_until IS NULL
-RETURNING *;
+RETURNING id, tenant_id, judger_id, source_ref, source_owner_id, source_course_id, source_scope, submitter_tenant_id, submitter_id, problem_ref, code_storage_key, code_hash, input_snapshot, composition_digest, target_sandbox_id, priority, status, retry_count, max_retries, last_error, created_at, updated_at, lease_token, lease_until;
 
--- name: UpsertJudgeResult :one
-INSERT INTO judge_result (id, task_id, tenant_id, version, passed, score, max_score, details, replay_trace, judge_sandbox_ref, judged_at, is_rejudge)
+-- name: AppendJudgeResult :one
+INSERT INTO judge_result (task_id, tenant_id, version, passed, score, max_score, details, replay_trace, judge_sandbox_id, judged_at, is_rejudge)
 VALUES (
-    $1, $2, $3,
-    COALESCE((SELECT max(version) + 1 FROM judge_result WHERE tenant_id = $3 AND task_id = $2), 1),
-    $4, $5, $6, $7, $8, $9, now(), $10
+    $1, $2,
+    COALESCE((SELECT max(version) + 1 FROM judge_result WHERE tenant_id = $2 AND task_id = $1), 1),
+    $3, $4, $5, $6, $7, $8, now(), $9
 )
-RETURNING id, task_id, tenant_id, version, passed, score, max_score, details, replay_trace, judge_sandbox_ref, judged_at, is_rejudge;
+RETURNING task_id, tenant_id, version, passed, score, max_score, details, replay_trace, judge_sandbox_id, judged_at, is_rejudge;
 
 -- name: CreateJudgeOutbox :one
-INSERT INTO judge_event_outbox (id, tenant_id, task_id, subject, payload, status, retry_count, last_error, created_at, updated_at, lease_token, lease_until)
-VALUES ($1, $2, $3, $4, $5, 1, 0, NULL, now(), now(), '', NULL)
-RETURNING id, tenant_id, task_id, subject, payload, status, retry_count, next_attempt_at, last_error, created_at, updated_at, lease_token, lease_until;
+INSERT INTO judge_event_outbox (id, tenant_id, task_id, subject, payload, status, retry_count, last_error, lease_token, lease_until)
+VALUES ($1, $2, $3, $4, $5, 1, 0, NULL, '', NULL)
+RETURNING id, tenant_id, task_id, subject, payload, status, retry_count, next_attempt_at, last_error, lease_token, lease_until;
 
 -- name: ClaimPendingJudgeOutbox :many
 UPDATE judge_event_outbox
 SET status = 2,
     retry_count = retry_count + 1,
-    updated_at = now(),
     lease_token = sqlc.arg(lease_token),
     lease_until = sqlc.arg(lease_until)::timestamptz
 WHERE id IN (
@@ -303,17 +302,16 @@ WHERE id IN (
     WHERE (((status IN (1, 4) AND next_attempt_at <= now())
         OR (status = 2 AND lease_until <= sqlc.arg(stale_before)::timestamptz))
       AND retry_count < sqlc.arg(max_attempts)::int)
-    ORDER BY next_attempt_at ASC, created_at ASC, id ASC
+    ORDER BY next_attempt_at ASC, id ASC
     LIMIT sqlc.arg(page_limit)::int
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, tenant_id, task_id, subject, payload, status, retry_count, next_attempt_at, last_error, created_at, updated_at, lease_token, lease_until;
+RETURNING id, tenant_id, task_id, subject, payload, status, retry_count, next_attempt_at, last_error, lease_token, lease_until;
 
 -- name: ExhaustExpiredJudgeEventOutbox :execrows
 UPDATE judge_event_outbox
 SET status = 4,
     last_error = 'event lease expired after retry limit',
-    updated_at = now(),
     lease_token = '',
     lease_until = NULL
 WHERE status = 2
@@ -328,10 +326,10 @@ WITH current_lease AS MATERIALIZED (
     FOR UPDATE OF owned
 )
 UPDATE judge_event_outbox AS t
-SET status = 3, updated_at = now(), lease_token = '', lease_until = NULL
+SET status = 3, lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.task_id, t.subject, t.payload, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until;
+RETURNING t.id, t.tenant_id, t.task_id, t.subject, t.payload, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.lease_token, t.lease_until;
 
 -- name: MarkJudgeOutboxFailed :one
 WITH current_lease AS MATERIALIZED (
@@ -344,26 +342,21 @@ UPDATE judge_event_outbox AS t
 SET status = 4,
     next_attempt_at = now() + (LEAST(300, power(2, LEAST(retry_count, 8))::int) || ' seconds')::interval,
     last_error = $3,
-    updated_at = now(), lease_token = '', lease_until = NULL
+    lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.task_id, t.subject, t.payload, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until;
-
--- name: CreateSubmissionFingerprint :one
-INSERT INTO submission_fingerprint (id, tenant_id, source_ref, problem_ref, submitter_id, submitter_tenant_id, code_hash, sim_vector, created_at)
-VALUES ($1, $2, $3, $4, $5, $8, $6, $7, now())
-RETURNING *;
+RETURNING t.id, t.tenant_id, t.task_id, t.subject, t.payload, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.lease_token, t.lease_until;
 
 -- name: FindExactFingerprints :many
-SELECT *
-FROM submission_fingerprint
-WHERE tenant_id = $1 AND problem_ref = $2 AND code_hash = $3
+SELECT id, tenant_id, source_ref, problem_ref, submitter_tenant_id, submitter_id, code_hash, sim_vector, created_at
+FROM judge_task
+WHERE sim_vector IS NOT NULL AND tenant_id = $1 AND problem_ref = $2 AND code_hash = $3
 ORDER BY created_at DESC, id DESC;
 
 -- name: ListFingerprintsForProblem :many
-SELECT *
-FROM submission_fingerprint
-WHERE tenant_id = $1 AND problem_ref = $2 AND ($3::text = '' OR source_ref <> $3)
+SELECT id, tenant_id, source_ref, problem_ref, submitter_tenant_id, submitter_id, code_hash, sim_vector, created_at
+FROM judge_task
+WHERE sim_vector IS NOT NULL AND tenant_id = $1 AND problem_ref = $2 AND ($3::text = '' OR source_ref <> $3)
   AND source_ref = ANY(sqlc.arg(source_refs)::text[])
 ORDER BY created_at DESC, id DESC;
 

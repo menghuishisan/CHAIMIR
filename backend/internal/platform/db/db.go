@@ -107,8 +107,14 @@ func IsNoRows(err error) bool {
 
 // IsUniqueViolation 统一识别 PostgreSQL 唯一约束冲突,供 repo 实现窄重试或业务错误映射。
 func IsUniqueViolation(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && pgErr.Code == "23505"
+}
+
+// IsForeignKeyViolation identifies PostgreSQL referential-integrity failures for domain error mapping.
+func IsForeignKeyViolation(err error) bool {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && pgErr.Code == "23503"
 }
 
 // Close 关闭所有已创建的连接池。
@@ -136,6 +142,9 @@ func (d *DB) Ping(ctx context.Context) error {
 func (d *DB) WithTenantTxID(ctx context.Context, tenantID int64, fn TxFunc) error {
 	if d == nil {
 		return fmt.Errorf("数据库未初始化")
+	}
+	if ctx == nil || fn == nil {
+		return fmt.Errorf("租户事务参数不完整")
 	}
 	if tenantID <= 0 {
 		return fmt.Errorf("tenant_id 必须大于 0")
@@ -170,6 +179,9 @@ func (d *DB) WithPrivilegedModuleTx(ctx context.Context, module string, fn TxFun
 func (d *DB) withRoleTx(ctx context.Context, module string, fn TxFunc) error {
 	if d == nil {
 		return fmt.Errorf("数据库未初始化")
+	}
+	if ctx == nil || fn == nil {
+		return fmt.Errorf("特权事务参数不完整")
 	}
 	policy, ok := MaintenancePolicyForModule(module)
 	if !ok {
@@ -266,6 +278,9 @@ func buildPoolConfig(cfg config.PrivilegedPostgresConfig, user, password string,
 
 // runTx 统一开启、提交和回滚事务,并保留完整错误链。
 func runTx(ctx context.Context, pool *pgxpool.Pool, fn TxFunc) error {
+	if ctx == nil {
+		return fmt.Errorf("事务上下文不能为空")
+	}
 	if pool == nil {
 		return fmt.Errorf("数据库连接池未初始化")
 	}

@@ -14,8 +14,10 @@ import (
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
+	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
+	"chaimir/pkg/jsonvalue"
 
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/transfer"
@@ -51,7 +53,7 @@ func (s *Service) ReportProgress(ctx context.Context, lessonID int64, req Progre
 		if err := s.ensureCourseReadable(ctx, tx, id.TenantID, chapter.CourseID, id.AccountID); err != nil {
 			return err
 		}
-		progress, err = tx.UpsertProgress(ctx, LessonProgress{ID: s.ids.Generate(), TenantID: id.TenantID, LessonID: lessonID, StudentID: id.AccountID, Status: req.Status, VideoPos: req.VideoPos, DurationSec: req.DurationSec})
+		progress, err = tx.UpsertProgress(ctx, LessonProgress{TenantID: id.TenantID, LessonID: lessonID, StudentID: id.AccountID, Status: req.Status, VideoPos: req.VideoPos, DurationSec: req.DurationSec})
 		return err
 	}); err != nil {
 		return ProgressDTO{}, mapCourseError(err)
@@ -344,14 +346,15 @@ func (s *Service) PinAnnouncement(ctx context.Context, announcementID int64, pin
 
 // ensureCourseReviewAccess对评价读写复用同一成员和课程结束门禁。
 func ensureCourseReviewAccess(ctx context.Context, tx TxStore, tenantID, courseID, studentID int64) error {
-	if _, err := tx.GetCourseMember(ctx, tenantID, courseID, studentID); err != nil {
-		return apperr.ErrTeachingCourseForbidden.WithCause(err)
-	}
-	course, err := tx.GetCourse(ctx, tenantID, courseID)
+	status, err := tx.GetCourseStatusForShare(ctx, tenantID, courseID)
 	if err != nil {
 		return err
 	}
-	if course.Status != CourseStatusEnded && course.Status != CourseStatusArchived {
+	if _, err := tx.GetCourseMember(ctx, tenantID, courseID, studentID); err != nil {
+		return apperr.ErrTeachingCourseForbidden.WithCause(err)
+	}
+
+	if status != CourseStatusEnded && status != CourseStatusArchived {
 		return apperr.ErrTeachingCourseStateInvalid
 	}
 	return nil
@@ -399,7 +402,7 @@ func (s *Service) ReviewCourse(ctx context.Context, courseID int64, req ReviewRe
 		if err := ensureCourseReviewAccess(ctx, tx, id.TenantID, courseID, id.AccountID); err != nil {
 			return err
 		}
-		review, err = tx.UpsertReview(ctx, CourseReview{ID: s.ids.Generate(), TenantID: id.TenantID, CourseID: courseID, StudentID: id.AccountID, Rating: req.Rating, Comment: req.Comment})
+		review, err = tx.UpsertReview(ctx, CourseReview{TenantID: id.TenantID, CourseID: courseID, StudentID: id.AccountID, Rating: req.Rating, Comment: req.Comment})
 		return err
 	}); err != nil {
 		return ReviewDTO{}, mapCourseError(err)
@@ -419,12 +422,12 @@ func (s *Service) SetGradeWeights(ctx context.Context, courseID int64, req Grade
 	}
 	weights := make([]GradeWeight, 0, len(req.Items))
 	for _, item := range req.Items {
-		weights = append(weights, GradeWeight{ID: s.ids.Generate(), TenantID: id.TenantID, CourseID: courseID, SourceType: item.SourceType, SourceRef: item.SourceRef, Weight: item.Weight})
+		weights = append(weights, GradeWeight{SourceType: item.SourceType, SourceRef: item.SourceRef, Weight: item.Weight})
 	}
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		course, err := tx.GetCourse(ctx, id.TenantID, courseID)
 		if err != nil {
-			return err
+			return mapCourseError(err)
 		}
 		if err := ensureTeacherOwned(course, id.AccountID); err != nil {
 			return err
@@ -510,7 +513,7 @@ func (s *Service) ComputeCourseGrades(ctx context.Context, courseID int64) ([]Gr
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		course, err := tx.GetCourse(ctx, id.TenantID, courseID)
 		if err != nil {
-			return err
+			return mapCourseError(err)
 		}
 		if err := ensureTeacherOwned(course, id.AccountID); err != nil {
 			return err
@@ -559,7 +562,7 @@ func (s *Service) ComputeCourseGrades(ctx context.Context, courseID int64) ([]Gr
 				return err
 			}
 			for _, member := range members {
-				grade, err := tx.UpsertCourseGrade(ctx, CourseGrade{ID: s.ids.Generate(), TenantID: id.TenantID, CourseID: courseID, StudentID: member.StudentID, AutoTotal: scores[member.StudentID], Credits: course.Credits})
+				grade, err := tx.UpsertCourseGrade(ctx, CourseGrade{TenantID: id.TenantID, CourseID: courseID, StudentID: member.StudentID, AutoTotal: scores[member.StudentID], Credits: course.Credits})
 				if err != nil {
 					return err
 				}
@@ -597,7 +600,7 @@ func (s *Service) ListGrades(ctx context.Context, courseID int64, page, size int
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		course, err := tx.GetCourse(ctx, id.TenantID, courseID)
 		if err != nil {
-			return err
+			return mapCourseError(err)
 		}
 		if err := ensureTeacherOwned(course, id.AccountID); err != nil {
 			return err
@@ -632,7 +635,7 @@ func (s *Service) OverrideGrade(ctx context.Context, courseID, studentID int64, 
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		course, err := tx.GetCourse(ctx, id.TenantID, courseID)
 		if err != nil {
-			return err
+			return mapCourseError(err)
 		}
 		if err := ensureTeacherOwned(course, id.AccountID); err != nil {
 			return err
@@ -647,12 +650,12 @@ func (s *Service) OverrideGrade(ctx context.Context, courseID, studentID int64, 
 		if err != nil {
 			return err
 		}
-		return s.enqueueTeachingGradeEventOutbox(ctx, tx, id.TenantID, courseID, studentID)
+		if err := s.enqueueTeachingGradeEventOutbox(ctx, tx, id.TenantID, courseID, studentID); err != nil {
+			return err
+		}
+		return s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "teaching.grade.override", auditTargetCourse, courseID, map[string]any{"student_id": studentID, "total": req.Total})
 	}); err != nil {
 		return GradeDTO{}, mapGradeError(err)
-	}
-	if err := s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "teaching.grade.override", auditTargetGrade, grade.ID, map[string]any{"course_id": courseID, "student_id": studentID, "total": req.Total}); err != nil {
-		return GradeDTO{}, err
 	}
 	s.drainTeachingGradeEventOutboxBestEffort(ctx)
 	return gradeDTO(grade), nil
@@ -663,6 +666,10 @@ const gradeExportSubject = "teaching.course_grade_export"
 // ExportGrades 创建可重放的课程成绩导出任务，产物由 M6 worker 异步生成。
 func (s *Service) ExportGrades(ctx context.Context, courseID int64) (transfer.TaskDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
+	if err != nil {
+		return transfer.TaskDTO{}, err
+	}
+	input, err := jsonx.AnyBytes(gradeExportInput{CourseID: ids.ID(courseID)}, apperr.ErrTeachingGradeExportFailed)
 	if err != nil {
 		return transfer.TaskDTO{}, err
 	}
@@ -678,15 +685,12 @@ func (s *Service) ExportGrades(ctx context.Context, courseID int64) (transfer.Ta
 		task, err = s.transfers.CreateTask(ctx, transfer.NewTaskRequest{
 			TenantID:    id.TenantID,
 			AccountID:   id.AccountID,
-			Channel:     transfer.ChannelExport,
 			Subject:     gradeExportSubject,
 			FileName:    "course-" + ids.Format(courseID) + "-grades.xlsx",
 			ContentType: upload.XLSXContentType,
+			Input:       input,
 		})
 		if err != nil {
-			return err
-		}
-		if _, err := tx.CreateCourseGradeExportRequest(ctx, CourseGradeExportRequest{TransferTaskID: task.TaskID, TenantID: id.TenantID, AccountID: id.AccountID, CourseID: courseID}); err != nil {
 			return err
 		}
 		return s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "teaching.grade.export", auditTargetCourse, courseID, map[string]any{"transfer_task_id": task.TaskID})
@@ -705,12 +709,8 @@ func (s *Service) RunGradeExportOnce(ctx context.Context) error {
 	if !ok || limit <= 0 {
 		return apperr.ErrTeachingGradeExportFailed
 	}
-	var requests []CourseGradeExportRequest
-	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		var err error
-		requests, err = tx.ListDueCourseGradeExportRequests(ctx, timex.Now(), limit)
-		return err
-	}); err != nil {
+	requests, err := s.transfers.ListDueExports(ctx, gradeExportSubject, limit)
+	if err != nil {
 		return errors.Join(apperr.ErrTeachingGradeExportFailed.WithCause(err), ctx.Err())
 	}
 	var failures error
@@ -718,35 +718,37 @@ func (s *Service) RunGradeExportOnce(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(failures, err)
 		}
-		if err := s.runGradeExportRequest(ctx, req); err != nil {
-			failures = errors.Join(failures, fmt.Errorf("导出课程成绩失败 tenant_id=%d course_id=%d task_id=%d: %w", req.TenantID, req.CourseID, req.TransferTaskID, err))
+		if err := s.transfers.ProcessExport(ctx, req.TenantID, req.TaskID, s.buildGradeExportXLSX); err != nil {
+			failures = errors.Join(failures, fmt.Errorf("导出课程成绩失败 tenant_id=%d task_id=%d: %w", req.TenantID, req.TaskID, err))
 		}
 	}
 	return errors.Join(failures, ctx.Err())
 }
 
-func (s *Service) runGradeExportRequest(ctx context.Context, req CourseGradeExportRequest) error {
-	schedule, err := s.transfers.ProcessExport(ctx, req.TenantID, req.TransferTaskID, func(ctx context.Context) ([]byte, error) {
-		return s.buildGradeExportXLSX(ctx, req)
-	})
-	if schedule.Finished {
-		return errors.Join(err, s.deleteGradeExportRequest(ctx, req))
-	}
-	return errors.Join(err, s.deferGradeExportRequest(ctx, req, schedule.NextCheck))
+// buildGradeExportXLSX reads the authorized course grades and encodes the immutable worker artifact.
+type gradeExportInput struct {
+	CourseID ids.ID `json:"course_id"`
 }
 
-// buildGradeExportXLSX reads the authorized course grades and encodes the immutable worker artifact.
-func (s *Service) buildGradeExportXLSX(ctx context.Context, req CourseGradeExportRequest) ([]byte, error) {
+func (s *Service) buildGradeExportXLSX(ctx context.Context, req transfer.Task) ([]byte, error) {
+	var input gradeExportInput
+	if err := jsonvalue.DecodeKnownFields(req.Input, &input); err != nil {
+		return nil, apperr.ErrTeachingGradeExportFailed.WithCause(err)
+	}
+	if input.CourseID.Int64() <= 0 {
+		return nil, apperr.ErrTeachingGradeExportFailed
+	}
+
 	var grades []CourseGrade
 	if err := s.store.TenantTx(ctx, req.TenantID, func(ctx context.Context, tx TxStore) error {
-		course, err := tx.GetCourse(ctx, req.TenantID, req.CourseID)
+		course, err := tx.GetCourse(ctx, req.TenantID, input.CourseID.Int64())
 		if err != nil {
 			return err
 		}
 		if err := ensureTeacherOwned(course, req.AccountID); err != nil {
 			return err
 		}
-		grades, err = s.listCourseGradesForExport(ctx, tx, req.TenantID, req.CourseID)
+		grades, err = s.listCourseGradesForExport(ctx, tx, req.TenantID, input.CourseID.Int64())
 		return err
 	}); err != nil {
 		return nil, err
@@ -789,24 +791,6 @@ func (s *Service) buildGradeExportXLSX(ctx context.Context, req CourseGradeExpor
 		return nil, apperr.ErrTeachingGradeExportFailed.WithCause(err)
 	}
 	return buf.Bytes(), nil
-}
-
-// deferGradeExportRequest schedules the next attempt in the request table owned by M6.
-func (s *Service) deferGradeExportRequest(ctx context.Context, req CourseGradeExportRequest, next time.Time) error {
-	if next.IsZero() || !next.After(timex.Now()) {
-		next = timex.Now().Add(time.Duration(s.cfg.GradeExportWorkerPollMs) * time.Millisecond)
-	}
-	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		_, err := tx.SetCourseGradeExportRequestNextCheck(ctx, req.TenantID, req.TransferTaskID, next)
-		return err
-	})
-}
-
-// deleteGradeExportRequest removes a terminal M6 request after its transfer task is durable.
-func (s *Service) deleteGradeExportRequest(ctx context.Context, req CourseGradeExportRequest) error {
-	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		return tx.DeleteCourseGradeExportRequest(ctx, req.TenantID, req.TransferTaskID)
-	})
 }
 
 // HandleGradeLockChanged 处理 M11 驱动的写保护投影事件。
@@ -865,7 +849,7 @@ func (s *Service) enqueueTeachingGradeEventOutbox(ctx context.Context, tx TxStor
 	if err := tx.EnsureCourseGradesWritable(ctx, tenantID, courseID); err != nil {
 		return err
 	}
-	if _, err := tx.CreateTeachingGradeEventOutbox(ctx, s.ids.Generate(), tenantID, courseID, studentID, traceID, timex.Now()); err != nil {
+	if _, err := tx.CreateTeachingGradeEventOutbox(ctx, tenantID, courseID, studentID, traceID, timex.Now()); err != nil {
 		return apperr.ErrTeachingGradeEventPublishFailed.WithCause(err)
 	}
 	return nil
@@ -897,7 +881,7 @@ func (s *Service) RunTeachingGradeEventOutboxOnce(ctx context.Context) error {
 	var failures error
 	for _, item := range items {
 		if err := s.publishGradeEventOutboxItem(ctx, item); err != nil {
-			logging.ErrorContext(ctx, "teaching grade outbox publish failed", err, slog.Int64("tenant_id", item.TenantID), slog.Int64("course_id", item.CourseID), slog.Int64("student_id", item.StudentID), slog.Int64("outbox_id", item.ID))
+			logging.ErrorContext(ctx, "teaching grade outbox publish failed", err, slog.Int64("tenant_id", item.TenantID), slog.Int64("course_id", item.CourseID), slog.Int64("student_id", item.StudentID), slog.Int64("outbox_revision", item.Revision))
 			failures = errors.Join(failures, err)
 		}
 	}
@@ -907,7 +891,7 @@ func (s *Service) RunTeachingGradeEventOutboxOnce(ctx context.Context) error {
 // publishGradeEventOutboxItem 发布单条成绩事件并按结果回写 outbox 状态。
 func (s *Service) publishGradeEventOutboxItem(ctx context.Context, item TeachingGradeEventOutbox) error {
 	if item.Revision <= 0 || item.LockRevision < 0 || item.EventUpdatedAt.IsZero() {
-		return apperr.ErrTeachingGradeEventPublishFailed.WithCause(fmt.Errorf("成绩事件缺少权威修订或原始时间: outbox_id=%d", item.ID))
+		return apperr.ErrTeachingGradeEventPublishFailed.WithCause(fmt.Errorf("成绩事件缺少权威修订或原始时间: outbox_revision=%d", item.Revision))
 	}
 	eventCtx := logging.WithTrace(ctx, item.TraceID)
 	payload := contracts.TeachingGradeUpdatedEvent{Revision: item.Revision, LockRevision: item.LockRevision, TenantID: item.TenantID, TraceID: item.TraceID, CourseID: item.CourseID, StudentID: item.StudentID, UpdatedAt: item.EventUpdatedAt}
@@ -921,7 +905,7 @@ func (s *Service) publishGradeEventOutboxItem(ctx context.Context, item Teaching
 // markTeachingGradeEventOutboxPublished 标记成绩事件发布成功。
 func (s *Service) markTeachingGradeEventOutboxPublished(ctx context.Context, item TeachingGradeEventOutbox) error {
 	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		_, err := tx.MarkTeachingGradeEventOutboxPublished(ctx, item.TenantID, item.ID, item.LeaseToken)
+		_, err := tx.MarkTeachingGradeEventOutboxPublished(ctx, item.TenantID, item.Revision, item.LeaseToken)
 		if err != nil {
 			return apperr.ErrTeachingGradeEventPublishFailed.WithCause(err)
 		}
@@ -932,7 +916,7 @@ func (s *Service) markTeachingGradeEventOutboxPublished(ctx context.Context, ite
 // recordTeachingGradeEventOutboxFailure 记录成绩事件发布失败并等待后台重试。
 func (s *Service) recordTeachingGradeEventOutboxFailure(ctx context.Context, item TeachingGradeEventOutbox, cause error) error {
 	return s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		_, err := tx.MarkTeachingGradeEventOutboxFailed(ctx, item.TenantID, item.ID, textx.TruncateRunes(logging.ErrorText(cause), 255), item.LeaseToken)
+		_, err := tx.MarkTeachingGradeEventOutboxFailed(ctx, item.TenantID, item.Revision, textx.TruncateRunes(logging.ErrorText(cause), 255), item.LeaseToken)
 		return err
 	})
 }

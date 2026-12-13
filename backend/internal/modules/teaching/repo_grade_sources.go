@@ -48,12 +48,24 @@ func (s *txStore) ListGradeSourceScores(ctx context.Context, tenantID, sourceID 
 
 // UpsertCourseExperimentSource 按权威定义修订更新来源，课程零值存为未绑定。
 func (s *txStore) UpsertCourseExperimentSource(ctx context.Context, event contracts.ExperimentCourseSourceChangedEvent) error {
-	return s.q.UpsertCourseExperimentSource(ctx, sqlcgen.UpsertCourseExperimentSourceParams{TenantID: event.TenantID, ExperimentID: event.ExperimentID, CourseID: pgtypex.Int8(event.CourseID), Title: event.ExperimentName, MaxScore: event.MaxScore, Available: event.Available, SourceRevision: event.SourceRevision})
+	maxScore, err := pgtypex.NumericFloat64(event.MaxScore)
+	if err != nil {
+		return err
+	}
+	return s.q.UpsertCourseExperimentSource(ctx, sqlcgen.UpsertCourseExperimentSourceParams{TenantID: event.TenantID, ExperimentID: event.ExperimentID, CourseID: pgtypex.Int8(event.CourseID), Title: event.ExperimentName, MaxScore: maxScore, Available: event.Available, SourceRevision: event.SourceRevision})
 }
 
 // UpsertCourseExperimentScore 同实例同学生仅接受更新的得分修订。
 func (s *txStore) UpsertCourseExperimentScore(ctx context.Context, event contracts.ExperimentScoredEvent, studentID int64) error {
-	return s.q.UpsertCourseExperimentScore(ctx, sqlcgen.UpsertCourseExperimentScoreParams{TenantID: event.TenantID, ExperimentID: event.ExperimentID, InstanceID: event.InstanceID, StudentID: studentID, Score: event.Score, MaxScore: event.MaxScore, ScoreRevision: event.ScoreRevision, Pending: event.Pending})
+	score, err := pgtypex.NumericFloat64(event.Score)
+	if err != nil {
+		return err
+	}
+	maxScore, err := pgtypex.NumericFloat64(event.MaxScore)
+	if err != nil {
+		return err
+	}
+	return s.q.UpsertCourseExperimentScore(ctx, sqlcgen.UpsertCourseExperimentScoreParams{TenantID: event.TenantID, ExperimentID: event.ExperimentID, InstanceID: event.InstanceID, StudentID: studentID, Score: score, MaxScore: maxScore, ScoreRevision: event.ScoreRevision, Pending: event.Pending})
 }
 
 // GetCourseExperimentScoreRevision 在来源行锁内读取实例已接受的最新修订。

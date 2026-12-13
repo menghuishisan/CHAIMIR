@@ -2,94 +2,66 @@
 package experiment
 
 import (
+	"fmt"
+	"strings"
+
+	"chaimir/internal/contracts"
 	"chaimir/internal/modules/experiment/internal/sqlcgen"
-	"chaimir/internal/platform/jsonx"
+	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-// experimentFromRow 转换实验定义行并解析组件 JSON。
-func experimentFromRow(row sqlcgen.Experiment) (Experiment, error) {
-	components, err := decodeComponentConfig(row.Components)
-	if err != nil {
-		return Experiment{}, err
+func experimentEventSubjectCode(subject string) (int16, error) {
+	switch subject {
+	case contracts.SubjectExperimentScored:
+		return experimentEventSubjectScored, nil
+	case contracts.SubjectExperimentCourseSourceChanged:
+		return experimentEventSubjectCourseSourceChanged, nil
+	default:
+		return 0, fmt.Errorf("unknown experiment event subject %q", subject)
 	}
+}
+
+func experimentEventSubjectName(code int16) (string, error) {
+	switch code {
+	case experimentEventSubjectScored:
+		return contracts.SubjectExperimentScored, nil
+	case experimentEventSubjectCourseSourceChanged:
+		return contracts.SubjectExperimentCourseSourceChanged, nil
+	default:
+		return "", fmt.Errorf("unknown experiment event subject code %d", code)
+	}
+}
+
+// experimentFromRow 转换实验定义行并解析组件 JSON。
+func experimentFromRow(row sqlcgen.Experiment, components ComponentConfig, template contracts.ContentItemRef) (Experiment, error) {
 	groupConfig, err := decodeGroupConfig(row.GroupConfig)
 	if err != nil {
 		return Experiment{}, err
 	}
-	return Experiment{ID: row.ID, TenantID: row.TenantID, CourseID: pgtypex.Int8Value(row.CourseID), AuthorID: row.AuthorID, TemplateRef: pgtypex.TextValue(row.TemplateRef), TemplateVersion: pgtypex.TextValue(row.TemplateVersion), Name: row.Name, Description: row.Description, Components: components, CollabMode: row.CollabMode, GroupConfig: groupConfig, RequireReport: row.RequireReport, WizardStep: row.WizardStep, Status: row.Status, CreatedAt: timex.FromTimestamptz(row.CreatedAt), UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}, nil
+	return Experiment{ID: row.ID, TenantID: row.TenantID, CourseID: pgtypex.Int8Value(row.CourseID), AuthorID: row.AuthorID, TemplateRef: template.ItemCode, TemplateVersion: template.ItemVersion, Name: row.Name, Description: row.Description, Components: components, CollabMode: row.CollabMode, GroupConfig: groupConfig, RequireReport: row.RequireReport, WizardStep: row.WizardStep, Status: row.Status, CreatedAt: timex.FromTimestamptz(row.CreatedAt), UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}, nil
 }
 
-// instanceFromCreateRow 转换创建实例返回行。
-func instanceFromCreateRow(row sqlcgen.CreateExperimentInstanceRow) (ExperimentInstance, error) {
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
-}
-
-// instanceFromGetRow 转换查询实例返回行。
-func instanceFromGetRow(row sqlcgen.GetExperimentInstanceRow) (ExperimentInstance, error) {
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
-}
-
-// instanceFromForUpdateRow 转换锁定读取实例返回行。
-func instanceFromForUpdateRow(row sqlcgen.GetExperimentInstanceForUpdateRow) (ExperimentInstance, error) {
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
-}
-
-// instanceFromSourceRefRow 转换按 source_ref 查询实例返回行。
-func instanceFromSourceRefRow(row sqlcgen.GetExperimentInstanceBySourceRefRow) (ExperimentInstance, error) {
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
-}
-
-// instanceFromUpdateResourcesRow 转换资源更新返回行。
-func instanceFromUpdateResourcesRow(row sqlcgen.UpdateInstanceResourcesRow) (ExperimentInstance, error) {
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
-}
-
-// instanceFromStatusRow 转换状态更新返回行。
-func instanceFromStatusRow(row sqlcgen.SetInstanceStatusRow) (ExperimentInstance, error) {
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
-}
-
-// instanceFromFinishRow 转换完成实例返回行。
-func instanceFromFinishRow(row sqlcgen.FinishExperimentInstanceRow) (ExperimentInstance, error) {
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
-}
-
-// instanceFromRecycleRow 转换后台回收认领行。
-func instanceFromRecycleRow(row sqlcgen.ClaimRecyclableInstancesAcrossTenantsRow) (ExperimentInstance, error) {
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
-}
-
-// instanceFromCourseRow 转换按课程查出的实例行,供课程结束级联回收使用。
-func instanceFromCourseRow(row sqlcgen.ListLiveInstancesByCourseRow) (ExperimentInstance, error) {
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
-}
-
-// instanceFromTeacherRow 转换教师监控列表实例行。
-func instanceFromTeacherRow(row sqlcgen.ListTeacherInstancesRow) (ExperimentInstance, error) {
-	return instanceFromFields(row.ID, row.TenantID, row.ExperimentID, row.OwnerAccountID, row.GroupID, row.SourceRef, row.ScopeRef, row.SandboxRefs, row.SimSessionRefs, row.Status, row.Score, row.StartedAt, row.FinishedAt, row.LastActiveAt)
-}
-
-// instanceFromFields 汇总实例行字段并解析资源引用 JSON。
-func instanceFromFields(id, tenantID, experimentID, ownerAccountID int64, groupID pgtype.Int8, sourceRef, scopeRef string, sandboxRaw, simRaw []byte, status int16, score float64, startedAt, finishedAt, lastActiveAt pgtype.Timestamptz) (ExperimentInstance, error) {
-	sandboxes, err := decodeSandboxRefs(sandboxRaw)
+func instanceFromRow(row sqlcgen.ExperimentInstance) (ExperimentInstance, error) {
+	sandboxes, err := decodeSandboxRefs(row.SandboxRefs)
 	if err != nil {
 		return ExperimentInstance{}, err
 	}
-	sims, err := decodeSimRefs(simRaw)
+	sims, err := decodeSimRefs(row.SimSessionRefs)
 	if err != nil {
 		return ExperimentInstance{}, err
 	}
-	return ExperimentInstance{ID: id, TenantID: tenantID, ExperimentID: experimentID, OwnerAccountID: ownerAccountID, GroupID: pgtypex.Int8Value(groupID), SourceRef: sourceRef, ScopeRef: scopeRef, SandboxRefs: sandboxes, SimSessionRefs: sims, Status: status, Score: score, StartedAt: timex.FromTimestamptz(startedAt), FinishedAt: timex.FromTimestamptz(finishedAt), LastActiveAt: timex.FromTimestamptz(lastActiveAt)}, nil
+	return ExperimentInstance{ID: row.ID, TenantID: row.TenantID, ExperimentID: row.ExperimentID, OwnerAccountID: row.OwnerAccountID, GroupID: pgtypex.Int8Value(row.GroupID), GenerationID: row.GenerationID, SandboxRefs: sandboxes, SimSessionRefs: sims, Status: row.Status, StartedAt: timex.FromTimestamptz(row.StartedAt), FinishedAt: timex.FromTimestamptz(row.FinishedAt), LastActiveAt: timex.FromTimestamptz(row.LastActiveAt)}.withResourceIdentity(), nil
 }
 
 // groupFromRows 组合小组和成员列表。
 func groupFromRows(row sqlcgen.ExperimentGroup, members []sqlcgen.GroupMember) ExperimentGroup {
-	out := ExperimentGroup{ID: row.ID, TenantID: row.TenantID, ExperimentID: row.ExperimentID, Name: row.Name, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}
+	out := ExperimentGroup{ID: row.ID, TenantID: row.TenantID, ExperimentID: row.ExperimentID, Name: row.Name}
 	out.Members = make([]GroupMember, 0, len(members))
 	for _, member := range members {
 		out.Members = append(out.Members, groupMemberFromRow(member))
@@ -99,7 +71,7 @@ func groupFromRows(row sqlcgen.ExperimentGroup, members []sqlcgen.GroupMember) E
 
 // groupMemberFromRow 转换小组成员行。
 func groupMemberFromRow(row sqlcgen.GroupMember) GroupMember {
-	return GroupMember{ID: row.ID, TenantID: row.TenantID, GroupID: row.GroupID, StudentID: row.StudentID, Role: row.Role, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}
+	return GroupMember{TenantID: row.TenantID, GroupID: row.GroupID, StudentID: row.StudentID, Role: row.Role}
 }
 
 // checkpointFromRow 转换检查点结果行。
@@ -108,7 +80,7 @@ func checkpointFromRow(row sqlcgen.ListCheckpointResultsRow) (CheckpointResult, 
 	if err != nil {
 		return CheckpointResult{}, err
 	}
-	return CheckpointResult{ID: row.ID, TenantID: row.TenantID, InstanceID: row.InstanceID, CheckpointID: row.CheckpointID, JudgeTaskRef: pgtypex.TextValue(row.JudgeTaskRef), Passed: row.Passed, Score: row.Score, DetailRef: pgtypex.TextValue(row.DetailRef), BindingOutput: bindingOutput, JudgedAt: timex.FromTimestamptz(row.JudgedAt)}, nil
+	return CheckpointResult{SubmissionID: row.SubmissionID, TenantID: row.TenantID, InstanceID: row.InstanceID, CheckpointID: row.CheckpointID, JudgeTaskRef: optionalDatabaseIDRef(row.JudgeTaskID), Passed: row.Passed, Score: row.Score, DetailRef: pgtypex.TextValue(row.DetailRef), BindingOutput: bindingOutput, JudgedAt: timex.FromTimestamptz(row.JudgedAt)}, nil
 }
 
 // checkpointFromUpsertRow 转换检查点 upsert 返回行。
@@ -117,56 +89,47 @@ func checkpointFromUpsertRow(row sqlcgen.UpsertCheckpointResultRow) (CheckpointR
 	if err != nil {
 		return CheckpointResult{}, err
 	}
-	return CheckpointResult{ID: row.ID, TenantID: row.TenantID, InstanceID: row.InstanceID, CheckpointID: row.CheckpointID, JudgeTaskRef: pgtypex.TextValue(row.JudgeTaskRef), Passed: row.Passed, Score: row.Score, DetailRef: pgtypex.TextValue(row.DetailRef), BindingOutput: bindingOutput, JudgedAt: timex.FromTimestamptz(row.JudgedAt)}, nil
+	return CheckpointResult{SubmissionID: row.SubmissionID, TenantID: row.TenantID, InstanceID: row.InstanceID, CheckpointID: row.CheckpointID, JudgeTaskRef: optionalDatabaseIDRef(row.JudgeTaskID), Passed: row.Passed, Score: row.Score, DetailRef: pgtypex.TextValue(row.DetailRef), BindingOutput: bindingOutput, JudgedAt: timex.FromTimestamptz(row.JudgedAt)}, nil
+}
+
+func optionalDatabaseIDRef(value pgtype.Int8) string {
+	if !value.Valid || value.Int64 <= 0 {
+		return ""
+	}
+	return ids.Format(value.Int64)
 }
 
 // reportFromUpsertRow 转换报告提交返回行。
 func reportFromUpsertRow(row sqlcgen.UpsertExperimentReportRow) ExperimentReport {
-	return ExperimentReport{ID: row.ID, TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}
+	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}
 }
 
 // reportFromGradeRow 转换报告批改返回行。
 func reportFromGradeRow(row sqlcgen.GradeExperimentReportRow) ExperimentReport {
-	return ExperimentReport{ID: row.ID, TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}
+	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}
 }
 
 // reportFromListRow 转换报告列表返回行。
 func reportFromListRow(row sqlcgen.ListExperimentReportsRow) ExperimentReport {
-	return ExperimentReport{ID: row.ID, TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}
+	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}
 }
 
 // experimentEventOutbox 只转换持久化事件元数据，载荷由生产事务固化。
 func experimentEventOutbox(row sqlcgen.ExperimentEventOutbox) (ExperimentEventOutbox, error) {
-	return ExperimentEventOutbox{ID: row.ID, TenantID: row.TenantID, ExperimentID: row.ExperimentID, AggregateID: row.AggregateID, EventRevision: row.EventRevision, Subject: row.Subject, Payload: row.Payload, TraceID: row.TraceID, OccurredAt: timex.FromTimestamptz(row.OccurredAt), Status: row.Status, RetryCount: row.RetryCount, LastError: pgtypex.TextValue(row.LastError), CreatedAt: timex.FromTimestamptz(row.CreatedAt), UpdatedAt: timex.FromTimestamptz(row.UpdatedAt), LeaseToken: row.LeaseToken, LeaseUntil: timex.FromTimestamptz(row.LeaseUntil)}, nil
-}
-
-// decodeComponentConfig 解析组件 JSON,空值按空组件处理。
-func decodeComponentConfig(raw []byte) (ComponentConfig, error) {
-	if len(raw) == 0 {
-		return ComponentConfig{Envs: []EnvComponent{}, Sims: []SimComponent{}, Checkpoints: []CheckpointComponent{}, Stages: []StageConfig{}}, nil
+	subject, err := experimentEventSubjectName(row.Subject)
+	if err != nil {
+		return ExperimentEventOutbox{}, err
 	}
-	var out ComponentConfig
-	if err := jsonx.DecodeStrictKnownFields(raw, &out); err != nil {
-		return ComponentConfig{}, apperr.ErrExperimentInvalid.WithCause(err)
+	var header struct {
+		TraceID string `json:"trace_id"`
 	}
-	if out.Envs == nil {
-		out.Envs = []EnvComponent{}
+	if err := jsonvalue.Decode(row.Payload, &header); err != nil {
+		return ExperimentEventOutbox{}, apperr.ErrExperimentEventFailed.WithCause(err)
 	}
-	if out.Sims == nil {
-		out.Sims = []SimComponent{}
+	if strings.TrimSpace(header.TraceID) == "" {
+		return ExperimentEventOutbox{}, apperr.ErrExperimentEventFailed.WithCause(fmt.Errorf("实验事件载荷缺少有效追踪号: outbox_id=%d", row.ID))
 	}
-	if out.Checkpoints == nil {
-		out.Checkpoints = []CheckpointComponent{}
-	}
-	if out.Stages == nil {
-		out.Stages = []StageConfig{}
-	}
-	for _, env := range out.Envs {
-		if err := validatePersistedCompositionSnapshot(env); err != nil {
-			return ComponentConfig{}, apperr.ErrExperimentInvalid.WithCause(err)
-		}
-	}
-	return out, nil
+	return ExperimentEventOutbox{ID: row.ID, TenantID: row.TenantID, ExperimentID: row.ExperimentID, AggregateID: row.AggregateID, EventRevision: row.EventRevision, Subject: subject, Payload: row.Payload, TraceID: header.TraceID, Status: row.Status, RetryCount: row.RetryCount, LastError: pgtypex.TextValue(row.LastError), LeaseToken: row.LeaseToken, LeaseUntil: timex.FromTimestamptz(row.LeaseUntil)}, nil
 }
 
 // decodeGroupConfig 解析协作配置 JSON。
@@ -175,7 +138,7 @@ func decodeGroupConfig(raw []byte) (GroupConfig, error) {
 		return GroupConfig{}, nil
 	}
 	var out GroupConfig
-	if err := jsonx.DecodeStrictKnownFields(raw, &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &out); err != nil {
 		return GroupConfig{}, apperr.ErrExperimentGroupInvalid.WithCause(err)
 	}
 	return out, nil
@@ -187,7 +150,7 @@ func decodeSandboxRefs(raw []byte) ([]SandboxRef, error) {
 	if len(raw) == 0 {
 		return []SandboxRef{}, nil
 	}
-	if err := jsonx.DecodeStrictKnownFields(raw, &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &out); err != nil {
 		return nil, apperr.ErrExperimentInstanceInvalid.WithCause(err)
 	}
 	if out == nil {
@@ -202,7 +165,7 @@ func decodeSimRefs(raw []byte) ([]SimSessionRef, error) {
 	if len(raw) == 0 {
 		return []SimSessionRef{}, nil
 	}
-	if err := jsonx.DecodeStrictKnownFields(raw, &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &out); err != nil {
 		return nil, apperr.ErrExperimentInstanceInvalid.WithCause(err)
 	}
 	if out == nil {
@@ -217,7 +180,7 @@ func decodeOptionalMap(raw []byte) (map[string]any, error) {
 	if len(raw) == 0 {
 		return out, nil
 	}
-	if err := jsonx.DecodeStrict(raw, &out); err != nil {
+	if err := jsonvalue.Decode(raw, &out); err != nil {
 		return nil, apperr.ErrExperimentCheckpointInvalid.WithCause(err)
 	}
 	return out, nil

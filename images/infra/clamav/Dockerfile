@@ -1,7 +1,7 @@
-# 本文件定义 ClamAV clamd 的安全运行镜像,基于官方 Alpine 运行层保留 INSTREAM 扫描能力。
-FROM docker.io/clamav/clamav@sha256:594d54aff5ad3b1a5211d67cdc6d49a9a332276da35d821c3dd4cf6c4cdf6237
+# 本文件定义 ClamAV clamd 的安全薄封装,签名数据由 FreshClam 写入声明的数据卷。
+FROM docker.io/clamav/clamav@sha256:548d1393f9623108e24867107d0efe13ff29b9bff6a2a52efe7d9541f8d10a2b
 
-# 官方固定基础镜像已经包含与运行层匹配的加密依赖，不在构建期强行升级系统包。
+# 官方固定 Alpine 运行层已包含匹配的加密依赖，不在构建期升级系统包或烘焙重复签名库。
 
 LABEL org.opencontainers.image.title="infra/clamav"
 LABEL org.opencontainers.image.description="Chaimir ClamAV middleware on the official ClamAV Alpine runtime"

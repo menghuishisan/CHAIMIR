@@ -7,6 +7,7 @@ import (
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 )
 
 // itemFromRow 转换内容外壳行。
@@ -34,18 +35,18 @@ func itemFromRow(row sqlcgen.ListContentItemsRow) Item {
 }
 
 // itemWithBodyFromRow 仅在完整内容读取时解码正文，列表共用不含正文的元信息投影。
-func itemWithBodyFromRow(row sqlcgen.ContentItem) (ItemWithBody, error) {
+func itemWithBodyFromRow(row sqlcgen.GetContentItemWithBodyByIDRow) (ItemWithBody, error) {
 	body, err := decodeMap(row.Body)
 	if err != nil {
 		return ItemWithBody{}, err
 	}
-	metadata := sqlcgen.ListContentItemsRow{ID: row.ID, TenantID: row.TenantID, Code: row.Code, Version: row.Version, Type: row.Type, Title: row.Title, CategoryID: row.CategoryID, Difficulty: row.Difficulty, Tags: row.Tags, KnowledgePoints: row.KnowledgePoints, AuthorID: row.AuthorID, AuthorType: row.AuthorType, Visibility: row.Visibility, Status: row.Status, UsageCount: row.UsageCount, VersionHash: row.VersionHash, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, DeletedAt: row.DeletedAt}
+	metadata := sqlcgen.ListContentItemsRow{ID: row.ID, TenantID: row.TenantID, Code: row.Code, Version: row.Version, Type: row.Type, Title: row.Title, CategoryID: row.CategoryID, Difficulty: row.Difficulty, Tags: row.Tags, KnowledgePoints: row.KnowledgePoints, AuthorID: row.AuthorID, AuthorType: row.AuthorType, Visibility: row.Visibility, Status: row.Status, UsageCount: row.UsageCount, VersionHash: row.VersionHash, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt}
 	return ItemWithBody{Item: itemFromRow(metadata), Body: body, SensitiveFields: cloneStrings(row.SensitiveFields)}, nil
 }
 
 // categoryFromRow 转换分类行。
 func categoryFromRow(row sqlcgen.ContentCategory) Category {
-	return Category{ID: row.ID, TenantID: row.TenantID, ParentID: pgtypex.Int8Value(row.ParentID), Name: row.Name, Sort: row.Sort, CreatedAt: timex.FromTimestamptz(row.CreatedAt), UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}
+	return Category{ID: row.ID, TenantID: row.TenantID, ParentID: pgtypex.Int8Value(row.ParentID), Name: row.Name, Sort: row.Sort}
 }
 
 // paperFromRow 转换试卷行并解析组卷条件。
@@ -54,12 +55,12 @@ func paperFromRow(row sqlcgen.Paper) (Paper, error) {
 	if err != nil {
 		return Paper{}, err
 	}
-	return Paper{ID: row.ID, TenantID: row.TenantID, Name: row.Name, AuthorID: row.AuthorID, GenMode: row.GenMode, GenCriteria: criteria, CreatedAt: timex.FromTimestamptz(row.CreatedAt), UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}, nil
+	return Paper{ID: row.ID, TenantID: row.TenantID, Name: row.Name, AuthorID: row.AuthorID, GenMode: row.GenMode, GenCriteria: criteria, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}, nil
 }
 
 // paperItemFromRow 转换卷题关联行。
 func paperItemFromRow(row sqlcgen.PaperItem) PaperItem {
-	return PaperItem{ID: row.ID, TenantID: row.TenantID, PaperID: row.PaperID, ItemCode: row.ItemCode, ItemVersion: row.ItemVersion, Score: row.Score, Seq: row.Seq, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}
+	return PaperItem{TenantID: row.TenantID, PaperID: row.PaperID, ItemID: row.ItemID, Score: row.Score, Seq: row.Seq}
 }
 
 // criteriaJSON 序列化随机组卷条件。
@@ -73,7 +74,7 @@ func criteriaFromJSON(raw []byte) (PaperCriteria, error) {
 		return PaperCriteria{}, nil
 	}
 	var out PaperCriteria
-	if err := jsonx.DecodeStrictKnownFields(raw, &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &out); err != nil {
 		return PaperCriteria{}, err
 	}
 	return out, nil

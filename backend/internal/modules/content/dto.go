@@ -137,12 +137,10 @@ type CategoryRequest struct {
 
 // CategoryDTO 是分类响应。
 type CategoryDTO struct {
-	ID        ids.ID `json:"id"`
-	ParentID  ids.ID `json:"parent_id,omitempty"`
-	Name      string `json:"name"`
-	Sort      int32  `json:"sort"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
+	ID       ids.ID `json:"id"`
+	ParentID ids.ID `json:"parent_id,omitempty"`
+	Name     string `json:"name"`
+	Sort     int32  `json:"sort"`
 }
 
 // CreatePaperRequest 是组卷请求。
@@ -168,7 +166,6 @@ type PaperDTO struct {
 	GenMode     int16         `json:"gen_mode"`
 	GenCriteria PaperCriteria `json:"gen_criteria"`
 	CreatedAt   string        `json:"created_at"`
-	UpdatedAt   string        `json:"updated_at"`
 }
 
 // PaperDetailDTO 是试卷详情响应。
@@ -179,7 +176,6 @@ type PaperDetailDTO struct {
 
 // PaperItemFaceDTO 是试卷题目题面响应。
 type PaperItemFaceDTO struct {
-	ID      ids.ID         `json:"id"`
 	Code    string         `json:"code"`
 	Version string         `json:"version"`
 	Score   int32          `json:"score"`

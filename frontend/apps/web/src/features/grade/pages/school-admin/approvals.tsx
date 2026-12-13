@@ -154,6 +154,7 @@ export default function SchoolAdminApprovalsPage() {
     items: list,
     currentId: selected?.id,
     onSelect: setSelectedId,
+    getId: (item) => item.id,
     isPending: (item: (typeof list)[number]) => item.status === GradeReviewStatus.PENDING,
   })
   /** advanceToNext 处理完后到下一条待处理;没有就退回队列层 */

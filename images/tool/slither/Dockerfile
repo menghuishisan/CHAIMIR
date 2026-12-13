@@ -1,5 +1,5 @@
 # 本文件定义 Slither 工具镜像,使用官方 Python 包和 Solidity 官方编译器构建命令工具。
-FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+FROM alpine:3.23@sha256:644c1ad8fc45cc581ab1b5ea7ec1bebc9b037fd4801ad697ca124deb3f9c9332
 ARG TARGETARCH
 RUN test "$TARGETARCH" = amd64 || { echo "tool/slither requires linux/amd64" >&2; exit 1; }
 
@@ -25,7 +25,7 @@ RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
     export http_proxy="${HTTP_PROXY}" https_proxy="${HTTPS_PROXY}" no_proxy="${NO_PROXY}" \
     && rm -f /var/cache/apk/* \
     && for attempt in 1 2 3 4 5 6 7 8; do \
-        apk add --cache-dir /var/cache/apk --update-cache bash ca-certificates curl=8.22.0-r0 gcompat git libexpat=2.8.4-r0 libstdc++ openssl=3.5.8-r0 py3-pip python3 wget && break; \
+        apk add --cache-dir /var/cache/apk --update-cache bash busybox=1.37.0-r31 busybox-binsh=1.37.0-r31 ca-certificates curl=8.23.0-r0 gcompat git libexpat=2.11.0-r0 libstdc++ musl=1.2.5-r24 musl-utils=1.2.5-r24 openssl=3.5.10-r0 py3-pip python3 ssl_client=1.37.0-r31 wget zlib=1.4-r0 && break; \
         if [ "${attempt}" -eq 8 ]; then exit 1; fi; \
         sleep $((attempt * 3)); \
     done \
@@ -49,7 +49,8 @@ RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
         "setuptools==80.0.0" \
         "wheel==0.46.2" \
         "slither-analyzer==0.11.3" \
-        "aiohttp==3.14.3" \
+        "aiohttp==3.14.5" \
+        "msgpack==1.2.4" \
     && /opt/slither/bin/pip uninstall --yes setuptools wheel \
     && rm -rf /opt/slither/lib/python3.12/site-packages/pip /opt/slither/lib/python3.12/site-packages/pip-*.dist-info \
     && apk del py3-pip \

@@ -21,9 +21,13 @@ upstream:
   reuse_policy: multi-stage-build
 data_driven: false
 capabilities:
-  - platform-service
-  - database-migration
-  - seed-runner
+  provides:
+    - name: platform-service
+      version: "1"
+    - name: database-migration
+      version: "1"
+    - name: seed-runner
+      version: "1"
 ports: []
 security:
   run_as_non_root: true

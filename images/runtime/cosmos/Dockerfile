@@ -26,14 +26,17 @@ COPY --from=source /tmp/gaia-source.tar.gz /tmp/gaia-source.tar.gz
 RUN echo "${GAIA_SOURCE_SHA256}  /tmp/gaia-source.tar.gz" | sha256sum -c - \
     && groupadd --gid 1000 chaimir \
     && useradd --uid 1000 --gid 1000 --home-dir /src --create-home --shell /usr/sbin/nologin chaimir \
-    && mkdir -p /go /tmp/go-cache /out \
+    && mkdir -p /go /go/pkg/sumdb/sum.golang.org /tmp/go-cache /out \
     && tar -C /src --strip-components=1 -xzf /tmp/gaia-source.tar.gz \
     && chown -R 1000:1000 /src /go /tmp/go-cache /out \
     && rm -f /tmp/gaia-source.tar.gz
 USER 1000:1000
 # 固定官方 tag,并升级 Trivy 已给出 fixed version 的 Go 依赖。
 WORKDIR /src
-RUN if [ -n "${GO_MODULE_PROXY}" ]; then go env -w GOPROXY="${GO_MODULE_PROXY}"; fi \
+# Keep module/build caches outside the image so a network retry can resume without downloading Gaia's full graph again.
+RUN --mount=type=cache,target=/go/pkg/mod,uid=1000,gid=1000,sharing=locked \
+    --mount=type=cache,target=/tmp/go-cache,uid=1000,gid=1000,sharing=locked \
+    if [ -n "${GO_MODULE_PROXY}" ]; then go env -w GOPROXY="${GO_MODULE_PROXY}"; fi \
     && go get \
         github.com/ethereum/go-ethereum@v1.16.9 \
         github.com/hashicorp/go-getter@v1.8.6 \

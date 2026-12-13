@@ -55,6 +55,32 @@ for (const moduleName of expectedDomains) {
     const name = path.basename(file)
     const source = fs.readFileSync(file, 'utf8')
 
+    if (!name.endsWith('_test.go')) {
+      if (/\bhttp\.(?:DefaultClient|DefaultTransport|Get|Post|Head)\b|(?:&\s*)?http\.(?:Client|Transport)\s*\{/.test(source)) {
+        violations.push(`${rel}: external HTTP traffic must use the validated netx client, not a module-owned transport`)
+      }
+      if (/"(?:github\.com\/(?:redis\/go-redis|nats-io\/nats\.go|minio\/minio-go|golang-jwt\/jwt)|github\.com\/gin-gonic\/gin\/binding)"/.test(source)) {
+        violations.push(`${rel}: modules must use platform-owned infrastructure and HTTP binding clients`)
+      }
+    }
+
+    if (/^api(?:_.+)?\.go$/.test(name) && !name.endsWith('_test.go')) {
+      if (/\bc\.(?:ShouldBind[A-Za-z]*|Bind(?:JSON|XML|YAML|TOML|Query|Uri|Header|Form)?|JSON)\s*\(/.test(source)) {
+        violations.push(`${rel}: API handler must use the shared strict HTTP binding and response boundary`)
+      }
+      if (/json\.(?:NewDecoder|Unmarshal)\s*\(/.test(source)) {
+        violations.push(`${rel}: API request JSON must use httpx.BindJSON and jsonvalue semantics`)
+      }
+      if (/strconv\.(?:ParseInt|ParseUint|Atoi)\s*\(\s*(?:strings\.TrimSpace\s*\(\s*)?c\.Param\s*\(/.test(source)) {
+        violations.push(`${rel}: numeric path parameters must use a typed httpx parser`)
+      }
+      if (/strconv\.ParseFloat\s*\(/.test(source)) {
+        violations.push(`${rel}: floating-point query parameters must use httpx.QueryFloat64`)
+      }
+      if (/timex\.ParseRFC3339\s*\(/.test(source)) {
+        violations.push(`${rel}: RFC3339 query parameters must use httpx.QueryRFC3339`)
+      }
+    }
     if (moduleName !== 'notify' && !name.endsWith('_test.go') && /\.Broadcast\s*\(/.test(source)) {
       violations.push(`${rel}: 业务模块不得绕过 M10 事件契约直接调用 WebSocket Hub.Broadcast`)
     }
@@ -122,8 +148,17 @@ for (const file of collectFiles(path.join(ROOT, 'backend'), new Set(['.go']))) {
   ) {
     violations.push(`${rel}: 事件消费生命周期只由组合根管理，业务模块只注册与发布`)
   }
+  if (rel.startsWith('backend/') && /"github\.com\/google\/uuid"/.test(source)) {
+    violations.push(`${rel}: UUID 生成必须使用 Go 标准库 uuid`)
+  }
   if (/\.Format\(time\.RFC3339\)/.test(source) || /time\.Now\(\)\.UTC\(\)/.test(source)) {
     violations.push(`${rel}: UTC/RFC3339 边界必须复用 timex`)
+  }
+  if (/time\.Parse\(\s*time\.RFC3339(?:Nano)?\s*,/.test(source)) {
+    violations.push(`${rel}: RFC3339/RFC3339Nano 时间解析必须复用 timex.ParseRFC3339`)
+  }
+  if (/(?:\b[A-Za-z_]\w*\s*,\s*_\s*|_\s*,\s*_\s*)(?::=|=)\s*json\.Marshal(?:Indent)?\s*\(/.test(source)) {
+    violations.push(`${rel}: JSON 编码失败不得被丢弃`)
   }
 }
 

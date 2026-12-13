@@ -2,13 +2,19 @@
 package ids
 
 import (
-	"encoding/json"
-	"fmt"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"strconv"
 )
 
 // ID 是公开 HTTP/WS JSON 使用的雪花 ID 类型，始终编码为十进制字符串。
 type ID int64
+
+var (
+	_ jsonv2.MarshalerTo     = ID(0)
+	_ jsonv2.UnmarshalerFrom = (*ID)(nil)
+)
 
 // Format 把 int64 雪花 ID 转成字符串,避免前端 Number 精度损失。
 func Format(id int64) string {
@@ -19,11 +25,6 @@ func Format(id int64) string {
 func Parse(v string) (int64, bool) {
 	if v == "" || v[0] < '1' || v[0] > '9' {
 		return 0, false
-	}
-	for _, char := range v {
-		if char < '0' || char > '9' {
-			return 0, false
-		}
 	}
 	id, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
@@ -42,42 +43,45 @@ func (id ID) String() string {
 	return Format(int64(id))
 }
 
-// MarshalJSON 把公开 ID 编码为字符串，避免浏览器 Number 精度丢失。
-func (id ID) MarshalJSON() ([]byte, error) {
+// MarshalJSONTo 通过 json/v2 编码为规范十进制字符串。
+func (id ID) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if id <= 0 {
-		return nil, fmt.Errorf("雪花 ID 必须为正整数")
+		return errors.New("雪花 ID 必须为正整数")
 	}
-	return json.Marshal(id.String())
+	return enc.WriteToken(jsontext.String(id.String()))
 }
 
-// UnmarshalJSON 只接受规范十进制 JSON 字符串，不兼容 JSON number。
-func (id *ID) UnmarshalJSON(data []byte) error {
+// UnmarshalJSONFrom 只接受规范十进制 JSON 字符串，不兼容 JSON number。
+func (id *ID) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	if id == nil {
-		return fmt.Errorf("雪花 ID 接收目标不能为空")
+		return errors.New("雪花 ID 接收目标不能为空")
 	}
-	var value string
-	if err := json.Unmarshal(data, &value); err != nil {
-		return fmt.Errorf("雪花 ID 必须使用 JSON 字符串: %w", err)
+	token, err := dec.ReadToken()
+	if err != nil {
+		return err
 	}
-	return id.UnmarshalText([]byte(value))
+	if token.Kind() != '"' {
+		return errors.New("雪花 ID 必须使用 JSON 字符串")
+	}
+	return id.UnmarshalText([]byte(token.String()))
 }
 
-// MarshalText 为查询参数和结构化日志提供规范十进制表示。
+// MarshalText 为 JSON、查询参数和结构化日志提供规范十进制表示。
 func (id ID) MarshalText() ([]byte, error) {
 	if id <= 0 {
-		return nil, fmt.Errorf("雪花 ID 必须为正整数")
+		return nil, errors.New("雪花 ID 必须为正整数")
 	}
-	return []byte(id.String()), nil
+	return strconv.AppendInt(nil, int64(id), 10), nil
 }
 
 // UnmarshalText 严格解析查询参数中的规范十进制 ID。
 func (id *ID) UnmarshalText(data []byte) error {
 	if id == nil {
-		return fmt.Errorf("雪花 ID 接收目标不能为空")
+		return errors.New("雪花 ID 接收目标不能为空")
 	}
 	parsed, ok := Parse(string(data))
 	if !ok {
-		return fmt.Errorf("雪花 ID 必须为规范十进制正整数字符串")
+		return errors.New("雪花 ID 必须为规范十进制正整数字符串")
 	}
 	*id = ID(parsed)
 	return nil

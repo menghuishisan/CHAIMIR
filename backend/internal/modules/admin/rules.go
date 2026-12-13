@@ -2,15 +2,13 @@
 package admin
 
 import (
-	"encoding/json"
 	"math"
 	"net/url"
-	"strconv"
 	"strings"
 
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 )
 
 // alertMetricSet 是 M9 告警规则允许保存的指标键集合;规则触发器与前端选项共用这份契约。
@@ -40,7 +38,7 @@ func ParseMonitoringPanels(raw string, allowedOrigins []string) ([]MonitoringPan
 		return nil, apperr.ErrAdminMonitoringInvalid
 	}
 	var panels []MonitoringPanel
-	if err := jsonx.DecodeStrictKnownFields([]byte(raw), &panels); err != nil {
+	if err := jsonvalue.DecodeKnownFields([]byte(raw), &panels); err != nil {
 		return nil, apperr.ErrAdminMonitoringInvalid.WithCause(err)
 	}
 	for i := range panels {
@@ -68,23 +66,6 @@ func safePanelURL(raw string, allowedOrigins []string) bool {
 	return false
 }
 
-// validateScopeTenant 校验全局/租户范围与 tenant_id 的对应关系。
-func validateScopeTenant(scope int16, tenantID int64) error {
-	switch scope {
-	case ScopeGlobal:
-		if tenantID != 0 {
-			return apperr.ErrAdminAlertInvalid
-		}
-	case ScopeTenant:
-		if tenantID <= 0 {
-			return apperr.ErrAdminAlertInvalid
-		}
-	default:
-		return apperr.ErrAdminAlertInvalid
-	}
-	return nil
-}
-
 // validateDateRange 校验统计查询必须使用闭区间自然日范围。
 func validateDateRange(fromDate, toDate string) error {
 	fromDate = strings.TrimSpace(fromDate)
@@ -100,67 +81,38 @@ func validateDateRange(fromDate, toDate string) error {
 	return nil
 }
 
-// validateAlertCondition 校验告警规则 condition 的唯一 JSON 结构。
-func validateAlertCondition(metric string, condition map[string]any) error {
-	if _, ok := alertMetricSet[metric]; !ok || condition == nil {
+// UnmarshalJSON 拒绝缺失、null、未知字段及越界整数,保留显式的零阈值和零秒。
+func (c *AlertCondition) UnmarshalJSON(raw []byte) error {
+	var input struct {
+		Operator        *string  `json:"operator"`
+		Threshold       *float64 `json:"threshold"`
+		DurationSeconds *int32   `json:"duration_seconds"`
+	}
+	if err := jsonvalue.DecodeKnownFields(raw, &input); err != nil {
+		return apperr.ErrAdminAlertInvalid.WithCause(err)
+	}
+	if input.Operator == nil || input.Threshold == nil || input.DurationSeconds == nil {
 		return apperr.ErrAdminAlertInvalid
 	}
-	for key := range condition {
-		switch key {
-		case "operator", "threshold", "duration_seconds":
-		default:
-			return apperr.ErrAdminAlertInvalid
-		}
-	}
-	operator, ok := condition["operator"].(string)
-	if !ok {
+	*c = AlertCondition{Operator: *input.Operator, Threshold: *input.Threshold, DurationSeconds: *input.DurationSeconds}
+	return nil
+}
+
+func validateAlertCondition(metric string, condition AlertCondition) error {
+	if _, ok := alertMetricSet[metric]; !ok {
 		return apperr.ErrAdminAlertInvalid
 	}
-	if _, ok := alertConditionOperatorSet[operator]; !ok {
+	if _, ok := alertConditionOperatorSet[condition.Operator]; !ok {
 		return apperr.ErrAdminAlertInvalid
 	}
-	threshold, ok := alertConditionNumber(condition["threshold"])
-	if !ok || !finiteAlertConditionNumber(threshold) {
-		return apperr.ErrAdminAlertInvalid
-	}
-	duration, ok := alertConditionNumber(condition["duration_seconds"])
-	if !ok || !finiteAlertConditionNumber(duration) || duration < 0 || math.Trunc(duration) != duration {
+	if math.IsNaN(condition.Threshold) || math.IsInf(condition.Threshold, 0) || condition.DurationSeconds < 0 {
 		return apperr.ErrAdminAlertInvalid
 	}
 	return nil
 }
 
-// alertConditionNumber 统一处理 JSON 解码后的数字类型,不改变条件契约本身。
-func alertConditionNumber(value any) (float64, bool) {
-	switch typed := value.(type) {
-	case float64:
-		return typed, true
-	case float32:
-		return float64(typed), true
-	case int:
-		return float64(typed), true
-	case int32:
-		return float64(typed), true
-	case int64:
-		return float64(typed), true
-	case json.Number:
-		parsed, err := strconv.ParseFloat(string(typed), 64)
-		return parsed, err == nil
-	default:
-		return 0, false
-	}
-}
-
-// finiteAlertConditionNumber 拒绝 NaN 和无穷值,避免不可持久化或不可比较的阈值进入规则表。
-func finiteAlertConditionNumber(value float64) bool {
-	return !math.IsNaN(value) && !math.IsInf(value, 0)
-}
-
 // validateAlertRule 校验告警规则范围、指标、条件和等级。
 func validateAlertRule(req AlertRuleRequest) error {
-	if err := validateScopeTenant(req.Scope, req.TenantID.Int64()); err != nil {
-		return apperr.ErrAdminAlertInvalid
-	}
 	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.Metric) != req.Metric || req.Level < AlertLevelNotice || req.Level > AlertLevelCritical {
 		return apperr.ErrAdminAlertInvalid
 	}

@@ -12,14 +12,13 @@ import (
 )
 
 const addTeamMember = `-- name: AddTeamMember :one
-INSERT INTO team_member (id, tenant_id, team_id, account_id, member_tenant_id, is_leader, joined_at)
-VALUES ($1, $2, $3, $4, $5, $6, now())
+INSERT INTO team_member (tenant_id, team_id, account_id, member_tenant_id, is_leader)
+VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT (tenant_id, team_id, member_tenant_id, account_id) DO UPDATE SET is_leader = team_member.is_leader OR EXCLUDED.is_leader
-RETURNING id, tenant_id, team_id, account_id, member_tenant_id, is_leader, joined_at
+RETURNING tenant_id, team_id, account_id, member_tenant_id, is_leader
 `
 
 type AddTeamMemberParams struct {
-	ID             int64 `json:"id"`
 	TenantID       int64 `json:"tenant_id"`
 	TeamID         int64 `json:"team_id"`
 	AccountID      int64 `json:"account_id"`
@@ -29,7 +28,6 @@ type AddTeamMemberParams struct {
 
 func (q *Queries) AddTeamMember(ctx context.Context, arg AddTeamMemberParams) (TeamMember, error) {
 	row := q.db.QueryRow(ctx, addTeamMember,
-		arg.ID,
 		arg.TenantID,
 		arg.TeamID,
 		arg.AccountID,
@@ -38,13 +36,11 @@ func (q *Queries) AddTeamMember(ctx context.Context, arg AddTeamMemberParams) (T
 	)
 	var i TeamMember
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.TeamID,
 		&i.AccountID,
 		&i.MemberTenantID,
 		&i.IsLeader,
-		&i.JoinedAt,
 	)
 	return i, err
 }
@@ -53,13 +49,18 @@ const claimAutoArchiveContestsAcrossTenants = `-- name: ClaimAutoArchiveContests
 WITH candidates AS (
     SELECT c.id
     FROM contest c
-    WHERE c.deleted_at IS NULL
+    WHERE c.safety_pause_started_at IS NULL
       AND ((c.status IN (3, 4) AND c.end_at <= now())
         OR (c.status = 5 AND (c.archive_lease_until IS NULL OR c.archive_lease_until <= $3::timestamptz)))
       AND NOT EXISTS (
           SELECT 1 FROM battle_match m
-          WHERE m.tenant_id = c.tenant_id AND m.contest_id = c.id AND m.status IN (1, 2)
-      )
+          WHERE m.tenant_id = c.tenant_id AND m.contest_id = c.id
+            AND (m.status IN (1, 2) OR (m.status IN (3, 4, 5) AND m.finalized_at IS NULL))
+     )
+      AND NOT EXISTS (
+          SELECT 1 FROM solve_submission s
+          WHERE s.tenant_id = c.tenant_id AND s.contest_id = c.id AND s.judge_status = 1
+     )
     ORDER BY c.end_at ASC
     LIMIT $4::int
     FOR UPDATE OF c SKIP LOCKED
@@ -124,7 +125,7 @@ func (q *Queries) ClaimAutoArchiveContestsAcrossTenants(ctx context.Context, arg
 const claimBattleMatchFinalization = `-- name: ClaimBattleMatchFinalization :execrows
 UPDATE battle_match
 SET lease_token = $3, lease_until = $4::timestamptz
-WHERE tenant_id = $1 AND id = $2 AND status IN (3, 4) AND finalized_at IS NULL
+WHERE tenant_id = $1 AND id = $2 AND status IN (3, 4, 5) AND finalized_at IS NULL
   AND (lease_token = '' OR lease_until <= now())
 `
 
@@ -151,12 +152,17 @@ func (q *Queries) ClaimBattleMatchFinalization(ctx context.Context, arg ClaimBat
 const claimManualArchiveContest = `-- name: ClaimManualArchiveContest :one
 UPDATE contest AS c
 SET archive_lease_token = $1, archive_lease_until = $2::timestamptz, updated_at = now()
-WHERE c.tenant_id = $3 AND c.id = $4 AND c.status = 5
+WHERE c.tenant_id = $3 AND c.id = $4 AND c.status = 5 AND c.safety_pause_started_at IS NULL
   AND (c.archive_lease_until IS NULL OR c.archive_lease_until <= $5::timestamptz)
   AND NOT EXISTS (
       SELECT 1 FROM battle_match m
-      WHERE m.tenant_id = c.tenant_id AND m.contest_id = c.id AND m.status IN (1, 2)
-  )
+      WHERE m.tenant_id = c.tenant_id AND m.contest_id = c.id
+        AND (m.status IN (1, 2) OR (m.status IN (3, 4, 5) AND m.finalized_at IS NULL))
+ )
+  AND NOT EXISTS (
+      SELECT 1 FROM solve_submission s
+      WHERE s.tenant_id = c.tenant_id AND s.contest_id = c.id AND s.judge_status = 1
+ )
 RETURNING c.id, c.tenant_id, c.created_at, c.archive_lease_token, c.archive_lease_until
 `
 
@@ -198,24 +204,24 @@ func (q *Queries) ClaimManualArchiveContest(ctx context.Context, arg ClaimManual
 
 const claimPendingBattleMatchesAcrossTenants = `-- name: ClaimPendingBattleMatchesAcrossTenants :many
 WITH candidates AS (
-    SELECT m.id
-    FROM battle_match m
-    JOIN contest c ON c.tenant_id = m.tenant_id AND c.id = m.contest_id
-    WHERE (c.status IN (3, 4) OR (c.status = 5 AND c.archive_lease_token = ''))
+    SELECT m.id AS match_id
+    FROM contest c
+    JOIN battle_match m ON m.tenant_id = c.tenant_id AND m.contest_id = c.id
+    WHERE (c.status IN (3, 4) OR (c.status = 5 AND c.archive_lease_token = '')) AND c.safety_pause_started_at IS NULL
       AND m.attempt_count < $3::int
-      AND (m.status = 1 OR (m.status = 2 AND COALESCE(m.judge_task_ref, '') = '' AND m.lease_until <= $4::timestamptz))
+      AND (m.status = 1 OR (m.status = 2 AND m.judge_task_id IS NULL AND m.lease_until <= $4::timestamptz))
     ORDER BY m.matched_at ASC
     LIMIT $5::int
-    FOR UPDATE OF m SKIP LOCKED
+    FOR UPDATE OF c, m SKIP LOCKED
 )
 UPDATE battle_match m
 SET status = 2,
     lease_token = $1,
     lease_until = $2::timestamptz,
     attempt_count = m.attempt_count + 1
-FROM candidates c
-WHERE m.id = c.id
-RETURNING m.id, m.tenant_id, m.contest_id, m.problem_id, m.entry_a_id, m.entry_b_id, m.source_ref, m.scope_ref, m.sandbox_ref, m.judge_task_ref, m.result, m.score_delta, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at
+FROM candidates candidate
+WHERE m.id = candidate.match_id
+RETURNING m.id, m.tenant_id, m.contest_id, m.problem_seq, m.entry_a_id, m.entry_b_id, m.sandbox_id, m.judge_task_id, m.result, m.rating_a_before, m.rating_b_before, m.rating_delta, m.k_factor, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_b_id)::bigint AS team_b_id
 `
 
 type ClaimPendingBattleMatchesAcrossTenantsParams struct {
@@ -226,7 +232,33 @@ type ClaimPendingBattleMatchesAcrossTenantsParams struct {
 	PageLimit   int32              `json:"page_limit"`
 }
 
-func (q *Queries) ClaimPendingBattleMatchesAcrossTenants(ctx context.Context, arg ClaimPendingBattleMatchesAcrossTenantsParams) ([]BattleMatch, error) {
+type ClaimPendingBattleMatchesAcrossTenantsRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
+func (q *Queries) ClaimPendingBattleMatchesAcrossTenants(ctx context.Context, arg ClaimPendingBattleMatchesAcrossTenantsParams) ([]ClaimPendingBattleMatchesAcrossTenantsRow, error) {
 	rows, err := q.db.Query(ctx, claimPendingBattleMatchesAcrossTenants,
 		arg.LeaseToken,
 		arg.LeaseUntil,
@@ -238,22 +270,23 @@ func (q *Queries) ClaimPendingBattleMatchesAcrossTenants(ctx context.Context, ar
 		return nil, err
 	}
 	defer rows.Close()
-	items := []BattleMatch{}
+	items := []ClaimPendingBattleMatchesAcrossTenantsRow{}
 	for rows.Next() {
-		var i BattleMatch
+		var i ClaimPendingBattleMatchesAcrossTenantsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
 			&i.ContestID,
-			&i.ProblemID,
+			&i.ProblemSeq,
 			&i.EntryAID,
 			&i.EntryBID,
-			&i.SourceRef,
-			&i.ScopeRef,
-			&i.SandboxRef,
-			&i.JudgeTaskRef,
+			&i.SandboxID,
+			&i.JudgeTaskID,
 			&i.Result,
-			&i.ScoreDelta,
+			&i.RatingABefore,
+			&i.RatingBBefore,
+			&i.RatingDelta,
+			&i.KFactor,
 			&i.ReplayRef,
 			&i.Status,
 			&i.MatchedAt,
@@ -262,6 +295,8 @@ func (q *Queries) ClaimPendingBattleMatchesAcrossTenants(ctx context.Context, ar
 			&i.LeaseUntil,
 			&i.AttemptCount,
 			&i.FinalizedAt,
+			&i.TeamAID,
+			&i.TeamBID,
 		); err != nil {
 			return nil, err
 		}
@@ -277,12 +312,17 @@ const completeAutoArchiveContest = `-- name: CompleteAutoArchiveContest :execrow
 WITH current_lease AS MATERIALIZED (
     SELECT owned.id, owned.archive_lease_until
     FROM contest AS owned
-    WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 5
+    WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 5 AND owned.safety_pause_started_at IS NULL
       AND owned.archive_lease_token = $3
       AND NOT EXISTS (
           SELECT 1 FROM battle_match m
-          WHERE m.tenant_id = owned.tenant_id AND m.contest_id = owned.id AND m.status IN (1, 2)
-      )
+          WHERE m.tenant_id = owned.tenant_id AND m.contest_id = owned.id
+            AND (m.status IN (1, 2) OR (m.status IN (3, 4, 5) AND m.finalized_at IS NULL))
+     )
+      AND NOT EXISTS (
+          SELECT 1 FROM solve_submission s
+          WHERE s.tenant_id = owned.tenant_id AND s.contest_id = owned.id AND s.judge_status = 1
+     )
     FOR UPDATE OF owned
 )
 UPDATE contest AS t
@@ -309,7 +349,7 @@ const completeBattleMatchFinalization = `-- name: CompleteBattleMatchFinalizatio
 WITH current_lease AS MATERIALIZED (
     SELECT owned.id, owned.lease_until
     FROM battle_match AS owned
-    WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status IN (3, 4) AND owned.finalized_at IS NULL
+    WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status IN (3, 4, 5) AND owned.finalized_at IS NULL
       AND owned.lease_token = $3
     FOR UPDATE OF owned
 )
@@ -327,6 +367,36 @@ type CompleteBattleMatchFinalizationParams struct {
 
 func (q *Queries) CompleteBattleMatchFinalization(ctx context.Context, arg CompleteBattleMatchFinalizationParams) (int64, error) {
 	result, err := q.db.Exec(ctx, completeBattleMatchFinalization, arg.TenantID, arg.ID, arg.LeaseToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const completeContestSafetyNotificationAttempt = `-- name: CompleteContestSafetyNotificationAttempt :execrows
+UPDATE contest_safety_notification
+SET attempt_count = attempt_count + 1, last_error = $1::text,
+    next_attempt_at = $2::timestamptz,
+    published_at = CASE WHEN $3::boolean THEN clock_timestamp() ELSE NULL END
+WHERE tenant_id = $4::bigint AND id = $5::bigint AND published_at IS NULL
+`
+
+type CompleteContestSafetyNotificationAttemptParams struct {
+	LastError     string             `json:"last_error"`
+	NextAttemptAt pgtype.Timestamptz `json:"next_attempt_at"`
+	Published     bool               `json:"published"`
+	TenantID      int64              `json:"tenant_id"`
+	ID            int64              `json:"id"`
+}
+
+func (q *Queries) CompleteContestSafetyNotificationAttempt(ctx context.Context, arg CompleteContestSafetyNotificationAttemptParams) (int64, error) {
+	result, err := q.db.Exec(ctx, completeContestSafetyNotificationAttempt,
+		arg.LastError,
+		arg.NextAttemptAt,
+		arg.Published,
+		arg.TenantID,
+		arg.ID,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -355,7 +425,7 @@ SELECT
     COALESCE(SUM(CASE WHEN status IN (2, 3, 4) THEN 1 ELSE 0 END), 0)::bigint AS active_contest_count,
     COALESCE((SELECT COUNT(DISTINCT tm.member_tenant_id::text || ':' || tm.account_id::text)::bigint FROM team_member tm WHERE tm.tenant_id = $1), 0)::bigint AS participant_count
 FROM contest c
-WHERE c.tenant_id = $1 AND c.deleted_at IS NULL
+WHERE c.tenant_id = $1
 `
 
 type ContestStatsRow struct {
@@ -526,7 +596,7 @@ func (q *Queries) CountCheatRecords(ctx context.Context, arg CountCheatRecordsPa
 const countContests = `-- name: CountContests :one
 SELECT COUNT(*)::bigint
 FROM contest
-WHERE tenant_id = $1::bigint AND deleted_at IS NULL
+WHERE tenant_id = $1::bigint
   AND ($2::smallint = 0 OR status = $2::smallint)
   AND ($3::text = '' OR strpos(lower(name), lower($3::text)) > 0)
 `
@@ -545,16 +615,8 @@ func (q *Queries) CountContests(ctx context.Context, arg CountContestsParams) (i
 }
 
 const countLadder = `-- name: CountLadder :one
-SELECT COUNT(*)::bigint
-FROM ladder_rank lr
-WHERE lr.tenant_id = $1 AND lr.contest_id = $2
-  AND NOT EXISTS (
-      SELECT 1 FROM cheat_record cr
-      WHERE cr.tenant_id = lr.tenant_id
-        AND cr.contest_id = lr.contest_id
-        AND cr.team_id = lr.team_id
-        AND cr.action = 3
-  )
+SELECT count(*)::bigint FROM contest_ladder
+WHERE tenant_id = $1 AND contest_id = $2
 `
 
 type CountLadderParams struct {
@@ -572,17 +634,17 @@ func (q *Queries) CountLadder(ctx context.Context, arg CountLadderParams) (int64
 const countProblemSolvedTeams = `-- name: CountProblemSolvedTeams :one
 SELECT COUNT(DISTINCT team_id)::bigint
 FROM solve_submission
-WHERE tenant_id = $1 AND contest_id = $2 AND problem_id = $3 AND passed = true
+WHERE tenant_id = $1 AND contest_id = $2 AND problem_seq = $3 AND passed = true
 `
 
 type CountProblemSolvedTeamsParams struct {
-	TenantID  int64 `json:"tenant_id"`
-	ContestID int64 `json:"contest_id"`
-	ProblemID int64 `json:"problem_id"`
+	TenantID   int64 `json:"tenant_id"`
+	ContestID  int64 `json:"contest_id"`
+	ProblemSeq int32 `json:"problem_seq"`
 }
 
 func (q *Queries) CountProblemSolvedTeams(ctx context.Context, arg CountProblemSolvedTeamsParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countProblemSolvedTeams, arg.TenantID, arg.ContestID, arg.ProblemID)
+	row := q.db.QueryRow(ctx, countProblemSolvedTeams, arg.TenantID, arg.ContestID, arg.ProblemSeq)
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
@@ -591,14 +653,14 @@ func (q *Queries) CountProblemSolvedTeams(ctx context.Context, arg CountProblemS
 const countStudentContests = `-- name: CountStudentContests :one
 SELECT COUNT(*)::bigint
 FROM contest c
-WHERE c.deleted_at IS NULL AND c.status BETWEEN 2 AND 6
+WHERE c.status BETWEEN 2 AND 6
   AND (c.tenant_id = $1::bigint OR EXISTS (
     SELECT 1 FROM team t
     JOIN team_member tm ON tm.tenant_id = t.tenant_id AND tm.team_id = t.id
     WHERE t.tenant_id = c.tenant_id AND t.contest_id = c.id
       AND tm.member_tenant_id = $1::bigint
       AND tm.account_id = $2::bigint
-  ))
+ ))
   AND ($3::smallint = 0 OR status = $3::smallint)
   AND ($4::text = '' OR strpos(lower(name), lower($4::text)) > 0)
 `
@@ -627,7 +689,7 @@ SELECT count(*)::bigint
 FROM vuln_problem
 WHERE tenant_id = $1::bigint
   AND ($2::bigint = 0 OR source_id = $2::bigint)
-  AND ($3::smallint = 0 OR status = $3::smallint)
+  AND ($3::smallint = 0 OR (content_item_id IS NULL AND $3::smallint = 1) OR (content_item_id IS NOT NULL AND $3::smallint = 2))
   AND ($4::smallint = 0 OR prevalidate_status = $4::smallint)
 `
 
@@ -651,7 +713,7 @@ func (q *Queries) CountVulnProblems(ctx context.Context, arg CountVulnProblemsPa
 }
 
 const countVulnProblemsByStatus = `-- name: CountVulnProblemsByStatus :many
-SELECT status, prevalidate_status, COUNT(*)::bigint AS count
+SELECT (CASE WHEN content_item_id IS NULL THEN 1 ELSE 2 END)::smallint AS status, prevalidate_status, COUNT(*)::bigint AS count
 FROM vuln_problem
 WHERE tenant_id = $1::bigint
   AND ($2::bigint = 0 OR source_id = $2::bigint)
@@ -692,41 +754,55 @@ func (q *Queries) CountVulnProblemsByStatus(ctx context.Context, arg CountVulnPr
 }
 
 const createBattleEntry = `-- name: CreateBattleEntry :one
-INSERT INTO battle_entry (id, tenant_id, contest_id, problem_id, team_id, role, artifact_ref, artifact_hash, version_no, is_active, submitted_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, now())
-RETURNING id, tenant_id, contest_id, problem_id, team_id, role, artifact_ref, artifact_hash, version_no, is_active, submitted_at
+INSERT INTO battle_entry (id, tenant_id, contest_id, problem_seq, team_id, role, artifact_ref, artifact_hash, version_no, submitted_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+RETURNING id, tenant_id, contest_id, problem_seq, team_id, role, artifact_ref, artifact_hash, version_no, true AS is_active, submitted_at
 `
 
 type CreateBattleEntryParams struct {
 	ID           int64  `json:"id"`
 	TenantID     int64  `json:"tenant_id"`
 	ContestID    int64  `json:"contest_id"`
-	ProblemID    int64  `json:"problem_id"`
+	ProblemSeq   int32  `json:"problem_seq"`
 	TeamID       int64  `json:"team_id"`
 	Role         int16  `json:"role"`
 	ArtifactRef  string `json:"artifact_ref"`
-	ArtifactHash string `json:"artifact_hash"`
+	ArtifactHash []byte `json:"artifact_hash"`
 	VersionNo    int32  `json:"version_no"`
 }
 
-func (q *Queries) CreateBattleEntry(ctx context.Context, arg CreateBattleEntryParams) (BattleEntry, error) {
+type CreateBattleEntryRow struct {
+	ID           int64              `json:"id"`
+	TenantID     int64              `json:"tenant_id"`
+	ContestID    int64              `json:"contest_id"`
+	ProblemSeq   int32              `json:"problem_seq"`
+	TeamID       int64              `json:"team_id"`
+	Role         int16              `json:"role"`
+	ArtifactRef  string             `json:"artifact_ref"`
+	ArtifactHash []byte             `json:"artifact_hash"`
+	VersionNo    int32              `json:"version_no"`
+	IsActive     bool               `json:"is_active"`
+	SubmittedAt  pgtype.Timestamptz `json:"submitted_at"`
+}
+
+func (q *Queries) CreateBattleEntry(ctx context.Context, arg CreateBattleEntryParams) (CreateBattleEntryRow, error) {
 	row := q.db.QueryRow(ctx, createBattleEntry,
 		arg.ID,
 		arg.TenantID,
 		arg.ContestID,
-		arg.ProblemID,
+		arg.ProblemSeq,
 		arg.TeamID,
 		arg.Role,
 		arg.ArtifactRef,
 		arg.ArtifactHash,
 		arg.VersionNo,
 	)
-	var i BattleEntry
+	var i CreateBattleEntryRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.TeamID,
 		&i.Role,
 		&i.ArtifactRef,
@@ -739,49 +815,76 @@ func (q *Queries) CreateBattleEntry(ctx context.Context, arg CreateBattleEntryPa
 }
 
 const createBattleMatch = `-- name: CreateBattleMatch :one
-INSERT INTO battle_match (id, tenant_id, contest_id, problem_id, entry_a_id, entry_b_id, source_ref, scope_ref, sandbox_ref, judge_task_ref, result, score_delta, replay_ref, status, matched_at, finished_at, lease_token, lease_until)
-SELECT $1, $2, $3, $4, $5, $6, $7, $7, NULL, NULL, NULL, '{}'::jsonb, NULL, 1, now(), NULL, '', NULL
+INSERT INTO battle_match (id, tenant_id, contest_id, problem_seq, entry_a_id, entry_b_id, sandbox_id, judge_task_id, result, rating_a_before, rating_b_before, rating_delta, k_factor, replay_ref, status, matched_at, finished_at, lease_token, lease_until)
+SELECT $1, $2, $3, $4, $5, $6, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1, $7, NULL, '', NULL
 WHERE EXISTS (
     SELECT 1 FROM contest c
-    WHERE c.tenant_id = $2 AND c.id = $3 AND c.status IN (3, 4) AND c.end_at > now()
+    WHERE c.tenant_id = $2 AND c.id = $3 AND c.status IN (3, 4) AND c.safety_pause_started_at IS NULL AND c.end_at > now()
 )
-RETURNING id, tenant_id, contest_id, problem_id, entry_a_id, entry_b_id, source_ref, scope_ref, sandbox_ref, judge_task_ref, result, score_delta, replay_ref, status, matched_at, finished_at, lease_token, lease_until, attempt_count, finalized_at
+RETURNING id, tenant_id, contest_id, problem_seq, entry_a_id, entry_b_id, sandbox_id, judge_task_id, result, rating_a_before, rating_b_before, rating_delta, k_factor, replay_ref, status, matched_at, finished_at, lease_token, lease_until, attempt_count, finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=battle_match.tenant_id AND e.id=battle_match.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=battle_match.tenant_id AND e.id=battle_match.entry_b_id)::bigint AS team_b_id
 `
 
 type CreateBattleMatchParams struct {
-	ID        int64  `json:"id"`
-	TenantID  int64  `json:"tenant_id"`
-	ContestID int64  `json:"contest_id"`
-	ProblemID int64  `json:"problem_id"`
-	EntryAID  int64  `json:"entry_a_id"`
-	EntryBID  int64  `json:"entry_b_id"`
-	SourceRef string `json:"source_ref"`
+	ID         int64              `json:"id"`
+	TenantID   int64              `json:"tenant_id"`
+	ContestID  int64              `json:"contest_id"`
+	ProblemSeq int32              `json:"problem_seq"`
+	EntryAID   int64              `json:"entry_a_id"`
+	EntryBID   int64              `json:"entry_b_id"`
+	MatchedAt  pgtype.Timestamptz `json:"matched_at"`
 }
 
-func (q *Queries) CreateBattleMatch(ctx context.Context, arg CreateBattleMatchParams) (BattleMatch, error) {
+type CreateBattleMatchRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
+func (q *Queries) CreateBattleMatch(ctx context.Context, arg CreateBattleMatchParams) (CreateBattleMatchRow, error) {
 	row := q.db.QueryRow(ctx, createBattleMatch,
 		arg.ID,
 		arg.TenantID,
 		arg.ContestID,
-		arg.ProblemID,
+		arg.ProblemSeq,
 		arg.EntryAID,
 		arg.EntryBID,
-		arg.SourceRef,
+		arg.MatchedAt,
 	)
-	var i BattleMatch
+	var i CreateBattleMatchRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.EntryAID,
 		&i.EntryBID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRef,
-		&i.JudgeTaskRef,
+		&i.SandboxID,
+		&i.JudgeTaskID,
 		&i.Result,
-		&i.ScoreDelta,
+		&i.RatingABefore,
+		&i.RatingBBefore,
+		&i.RatingDelta,
+		&i.KFactor,
 		&i.ReplayRef,
 		&i.Status,
 		&i.MatchedAt,
@@ -790,6 +893,8 @@ func (q *Queries) CreateBattleMatch(ctx context.Context, arg CreateBattleMatchPa
 		&i.LeaseUntil,
 		&i.AttemptCount,
 		&i.FinalizedAt,
+		&i.TeamAID,
+		&i.TeamBID,
 	)
 	return i, err
 }
@@ -838,9 +943,9 @@ func (q *Queries) CreateCheatRecord(ctx context.Context, arg CreateCheatRecordPa
 }
 
 const createContest = `-- name: CreateContest :one
-INSERT INTO contest (id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, created_at, updated_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1, now(), now(), NULL)
-RETURNING id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at, deleted_at
+INSERT INTO contest (id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 1, now(), now())
+RETURNING id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
 `
 
 type CreateContestParams struct {
@@ -858,8 +963,32 @@ type CreateContestParams struct {
 	FreezeMinutes int32              `json:"freeze_minutes"`
 }
 
+type CreateContestRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
 // contest.sql 定义 M8 竞赛模块的 sqlc 查询,仅访问竞赛模块自有表。
-func (q *Queries) CreateContest(ctx context.Context, arg CreateContestParams) (Contest, error) {
+func (q *Queries) CreateContest(ctx context.Context, arg CreateContestParams) (CreateContestRow, error) {
 	row := q.db.QueryRow(ctx, createContest,
 		arg.ID,
 		arg.TenantID,
@@ -874,7 +1003,7 @@ func (q *Queries) CreateContest(ctx context.Context, arg CreateContestParams) (C
 		arg.EndAt,
 		arg.FreezeMinutes,
 	)
-	var i Contest
+	var i CreateContestRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -889,93 +1018,145 @@ func (q *Queries) CreateContest(ctx context.Context, arg CreateContestParams) (C
 		&i.EndAt,
 		&i.FreezeMinutes,
 		&i.Status,
+		&i.SafetyPaused,
+		&i.SafetyPauseStartedAt,
+		&i.SafetyPauseEventID,
 		&i.IsLeaderboardPushPending,
 		&i.ArchiveLeaseToken,
 		&i.ArchiveLeaseUntil,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
-const createOrUpdateLadderRank = `-- name: CreateOrUpdateLadderRank :one
-INSERT INTO ladder_rank (id, tenant_id, contest_id, team_id, score, solved_count, last_solve_at, rank, updated_at)
-VALUES ($1, $2, $3, $4, $5::text::numeric, $6, $7, 0, now())
-ON CONFLICT (tenant_id, contest_id, team_id) DO UPDATE
-SET score = EXCLUDED.score,
-    solved_count = EXCLUDED.solved_count,
-    last_solve_at = EXCLUDED.last_solve_at,
-    updated_at = now()
-RETURNING id, tenant_id, contest_id, team_id, score::float8 AS score, solved_count, last_solve_at, rank, updated_at
+const createContestSafetyNotification = `-- name: CreateContestSafetyNotification :exec
+INSERT INTO contest_safety_notification (tenant_id, contest_id, event_id, notice_kind, recipient_tenant_id, audience, payload)
+VALUES ($1::bigint, $2::bigint, $3::text, $4::smallint, $5::bigint, $6::smallint, $7::jsonb)
 `
 
-type CreateOrUpdateLadderRankParams struct {
-	ID          int64              `json:"id"`
-	TenantID    int64              `json:"tenant_id"`
-	ContestID   int64              `json:"contest_id"`
-	TeamID      int64              `json:"team_id"`
-	Column5     string             `json:"column_5"`
-	SolvedCount int32              `json:"solved_count"`
-	LastSolveAt pgtype.Timestamptz `json:"last_solve_at"`
+type CreateContestSafetyNotificationParams struct {
+	TenantID          int64  `json:"tenant_id"`
+	ContestID         int64  `json:"contest_id"`
+	EventID           string `json:"event_id"`
+	NoticeKind        int16  `json:"notice_kind"`
+	RecipientTenantID int64  `json:"recipient_tenant_id"`
+	Audience          int16  `json:"audience"`
+	Payload           []byte `json:"payload"`
 }
 
-type CreateOrUpdateLadderRankRow struct {
-	ID          int64              `json:"id"`
-	TenantID    int64              `json:"tenant_id"`
-	ContestID   int64              `json:"contest_id"`
-	TeamID      int64              `json:"team_id"`
-	Score       float64            `json:"score"`
-	SolvedCount int32              `json:"solved_count"`
-	LastSolveAt pgtype.Timestamptz `json:"last_solve_at"`
-	Rank        int32              `json:"rank"`
-	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+func (q *Queries) CreateContestSafetyNotification(ctx context.Context, arg CreateContestSafetyNotificationParams) error {
+	_, err := q.db.Exec(ctx, createContestSafetyNotification,
+		arg.TenantID,
+		arg.ContestID,
+		arg.EventID,
+		arg.NoticeKind,
+		arg.RecipientTenantID,
+		arg.Audience,
+		arg.Payload,
+	)
+	return err
 }
 
-func (q *Queries) CreateOrUpdateLadderRank(ctx context.Context, arg CreateOrUpdateLadderRankParams) (CreateOrUpdateLadderRankRow, error) {
-	row := q.db.QueryRow(ctx, createOrUpdateLadderRank,
+const createReplayedBattleMatch = `-- name: CreateReplayedBattleMatch :one
+INSERT INTO battle_match (id, tenant_id, contest_id, problem_seq, entry_a_id, entry_b_id, sandbox_id, judge_task_id, result, rating_a_before, rating_b_before, rating_delta, k_factor, replay_ref, status, matched_at, finished_at, lease_token, lease_until)
+VALUES ($1::bigint, $2::bigint, $3::bigint, $4::int, $5::bigint, $6::bigint, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1, $7::timestamptz, NULL, '', NULL)
+RETURNING id, tenant_id, contest_id, problem_seq, entry_a_id, entry_b_id, sandbox_id, judge_task_id, result, rating_a_before, rating_b_before, rating_delta, k_factor, replay_ref, status, matched_at, finished_at, lease_token, lease_until, attempt_count, finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=battle_match.tenant_id AND e.id=battle_match.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=battle_match.tenant_id AND e.id=battle_match.entry_b_id)::bigint AS team_b_id
+`
+
+type CreateReplayedBattleMatchParams struct {
+	ID         int64              `json:"id"`
+	TenantID   int64              `json:"tenant_id"`
+	ContestID  int64              `json:"contest_id"`
+	ProblemSeq int32              `json:"problem_seq"`
+	EntryAID   int64              `json:"entry_a_id"`
+	EntryBID   int64              `json:"entry_b_id"`
+	MatchedAt  pgtype.Timestamptz `json:"matched_at"`
+}
+
+type CreateReplayedBattleMatchRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
+func (q *Queries) CreateReplayedBattleMatch(ctx context.Context, arg CreateReplayedBattleMatchParams) (CreateReplayedBattleMatchRow, error) {
+	row := q.db.QueryRow(ctx, createReplayedBattleMatch,
 		arg.ID,
 		arg.TenantID,
 		arg.ContestID,
-		arg.TeamID,
-		arg.Column5,
-		arg.SolvedCount,
-		arg.LastSolveAt,
+		arg.ProblemSeq,
+		arg.EntryAID,
+		arg.EntryBID,
+		arg.MatchedAt,
 	)
-	var i CreateOrUpdateLadderRankRow
+	var i CreateReplayedBattleMatchRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.TeamID,
-		&i.Score,
-		&i.SolvedCount,
-		&i.LastSolveAt,
-		&i.Rank,
-		&i.UpdatedAt,
+		&i.ProblemSeq,
+		&i.EntryAID,
+		&i.EntryBID,
+		&i.SandboxID,
+		&i.JudgeTaskID,
+		&i.Result,
+		&i.RatingABefore,
+		&i.RatingBBefore,
+		&i.RatingDelta,
+		&i.KFactor,
+		&i.ReplayRef,
+		&i.Status,
+		&i.MatchedAt,
+		&i.FinishedAt,
+		&i.LeaseToken,
+		&i.LeaseUntil,
+		&i.AttemptCount,
+		&i.FinalizedAt,
+		&i.TeamAID,
+		&i.TeamBID,
 	)
 	return i, err
 }
 
 const createSolveSubmission = `-- name: CreateSolveSubmission :one
-INSERT INTO solve_submission (id, tenant_id, contest_id, problem_id, team_id, submitter_tenant_id, submitter_id, content_ref, source_ref, scope_ref, judge_task_ref, passed, score, sandbox_ref, submitted_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, false, 0, $12, now())
-RETURNING id, tenant_id, contest_id, problem_id, team_id, submitter_tenant_id, submitter_id, content_ref, source_ref, scope_ref, judge_task_ref, passed, score, sandbox_ref, submitted_at
+INSERT INTO solve_submission (id, tenant_id, contest_id, problem_seq, team_id, submitter_tenant_id, submitter_id, content_ref, judge_task_id, judge_status, passed, score, sandbox_id, submitted_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, false, 0, $10, $11)
+RETURNING id, tenant_id, contest_id, problem_seq, team_id, submitter_tenant_id, submitter_id, content_ref, judge_task_id, judge_status, passed, score, sandbox_id, submitted_at
 `
 
 type CreateSolveSubmissionParams struct {
-	ID                int64       `json:"id"`
-	TenantID          int64       `json:"tenant_id"`
-	ContestID         int64       `json:"contest_id"`
-	ProblemID         int64       `json:"problem_id"`
-	TeamID            int64       `json:"team_id"`
-	SubmitterTenantID int64       `json:"submitter_tenant_id"`
-	SubmitterID       int64       `json:"submitter_id"`
-	ContentRef        []byte      `json:"content_ref"`
-	SourceRef         string      `json:"source_ref"`
-	ScopeRef          string      `json:"scope_ref"`
-	JudgeTaskRef      pgtype.Text `json:"judge_task_ref"`
-	SandboxRef        pgtype.Text `json:"sandbox_ref"`
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	ContestID         int64              `json:"contest_id"`
+	ProblemSeq        int32              `json:"problem_seq"`
+	TeamID            int64              `json:"team_id"`
+	SubmitterTenantID int64              `json:"submitter_tenant_id"`
+	SubmitterID       int64              `json:"submitter_id"`
+	ContentRef        []byte             `json:"content_ref"`
+	JudgeTaskID       pgtype.Int8        `json:"judge_task_id"`
+	SandboxID         pgtype.Int8        `json:"sandbox_id"`
+	SubmittedAt       pgtype.Timestamptz `json:"submitted_at"`
 }
 
 func (q *Queries) CreateSolveSubmission(ctx context.Context, arg CreateSolveSubmissionParams) (SolveSubmission, error) {
@@ -983,41 +1164,39 @@ func (q *Queries) CreateSolveSubmission(ctx context.Context, arg CreateSolveSubm
 		arg.ID,
 		arg.TenantID,
 		arg.ContestID,
-		arg.ProblemID,
+		arg.ProblemSeq,
 		arg.TeamID,
 		arg.SubmitterTenantID,
 		arg.SubmitterID,
 		arg.ContentRef,
-		arg.SourceRef,
-		arg.ScopeRef,
-		arg.JudgeTaskRef,
-		arg.SandboxRef,
+		arg.JudgeTaskID,
+		arg.SandboxID,
+		arg.SubmittedAt,
 	)
 	var i SolveSubmission
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.TeamID,
 		&i.SubmitterTenantID,
 		&i.SubmitterID,
 		&i.ContentRef,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.JudgeTaskRef,
+		&i.JudgeTaskID,
+		&i.JudgeStatus,
 		&i.Passed,
 		&i.Score,
-		&i.SandboxRef,
+		&i.SandboxID,
 		&i.SubmittedAt,
 	)
 	return i, err
 }
 
 const createTeam = `-- name: CreateTeam :one
-INSERT INTO team (id, tenant_id, contest_id, name, invite_code, status, created_at)
-VALUES ($1, $2, $3, $4, $5, 1, now())
-RETURNING id, tenant_id, contest_id, name, invite_code, status, created_at
+INSERT INTO team (id, tenant_id, contest_id, name, invite_code, status)
+VALUES ($1, $2, $3, $4, $5, 1)
+RETURNING id, tenant_id, contest_id, name, invite_code, status
 `
 
 type CreateTeamParams struct {
@@ -1044,15 +1223,14 @@ func (q *Queries) CreateTeam(ctx context.Context, arg CreateTeamParams) (Team, e
 		&i.Name,
 		&i.InviteCode,
 		&i.Status,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const createVulnProblem = `-- name: CreateVulnProblem :one
-INSERT INTO vuln_problem (id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, status)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 1)
-RETURNING id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, composition_snapshot, content_item_code, content_item_version, status, created_at, updated_at
+INSERT INTO vuln_problem (id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)
+RETURNING id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, content_item_id, updated_at
 `
 
 type CreateVulnProblemParams struct {
@@ -1090,78 +1268,88 @@ func (q *Queries) CreateVulnProblem(ctx context.Context, arg CreateVulnProblemPa
 		&i.PrevalidateStatus,
 		&i.PrevalidateDetail,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
-		&i.ContentItemCode,
-		&i.ContentItemVersion,
-		&i.Status,
-		&i.CreatedAt,
+		&i.ContentItemID,
 		&i.UpdatedAt,
 	)
 	return i, err
 }
 
-const deactivateBattleEntries = `-- name: DeactivateBattleEntries :exec
-UPDATE battle_entry
-SET is_active = false
-WHERE tenant_id = $1 AND contest_id = $2 AND problem_id = $3 AND team_id = $4 AND role = $5
-`
-
-type DeactivateBattleEntriesParams struct {
-	TenantID  int64 `json:"tenant_id"`
-	ContestID int64 `json:"contest_id"`
-	ProblemID int64 `json:"problem_id"`
-	TeamID    int64 `json:"team_id"`
-	Role      int16 `json:"role"`
-}
-
-func (q *Queries) DeactivateBattleEntries(ctx context.Context, arg DeactivateBattleEntriesParams) error {
-	_, err := q.db.Exec(ctx, deactivateBattleEntries,
-		arg.TenantID,
-		arg.ContestID,
-		arg.ProblemID,
-		arg.TeamID,
-		arg.Role,
-	)
-	return err
-}
-
 const exhaustUnstartedBattleMatches = `-- name: ExhaustUnstartedBattleMatches :many
+WITH candidates AS (
+    SELECT m.id AS match_id
+    FROM contest c
+    JOIN battle_match m ON m.tenant_id = c.tenant_id AND m.contest_id = c.id
+    WHERE c.status IN (3, 4, 5) AND c.safety_pause_started_at IS NULL
+      AND m.status = 2 AND m.judge_task_id IS NULL
+      AND m.lease_until <= $1::timestamptz
+      AND m.attempt_count >= $2::int
+    ORDER BY m.lease_until ASC, m.id ASC
+    LIMIT $3::int
+    FOR UPDATE OF c, m SKIP LOCKED
+)
 UPDATE battle_match AS m
-SET status = 4, finished_at = now(), lease_token = '', lease_until = NULL
-WHERE status = 2 AND COALESCE(judge_task_ref, '') = ''
-  AND lease_until <= $1::timestamptz
-  AND attempt_count >= $2::int
-RETURNING id, tenant_id, contest_id, problem_id, entry_a_id, entry_b_id, source_ref, scope_ref, sandbox_ref, judge_task_ref, result, score_delta, replay_ref, status, matched_at, finished_at, lease_token, lease_until, attempt_count, finalized_at
+SET status = 4, finished_at = clock_timestamp(), lease_token = '', lease_until = NULL
+FROM candidates candidate
+WHERE m.id = candidate.match_id
+RETURNING m.id, m.tenant_id, m.contest_id, m.problem_seq, m.entry_a_id, m.entry_b_id, m.sandbox_id, m.judge_task_id, m.result, m.rating_a_before, m.rating_b_before, m.rating_delta, m.k_factor, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_b_id)::bigint AS team_b_id
 `
 
 type ExhaustUnstartedBattleMatchesParams struct {
 	StaleBefore pgtype.Timestamptz `json:"stale_before"`
 	MaxAttempts int32              `json:"max_attempts"`
+	PageLimit   int32              `json:"page_limit"`
 }
 
-// 仅处理尚未提交 M3 的启动租约;已持有 judge_task_ref 的对局由 M3 生命周期收敛。
-func (q *Queries) ExhaustUnstartedBattleMatches(ctx context.Context, arg ExhaustUnstartedBattleMatchesParams) ([]BattleMatch, error) {
-	rows, err := q.db.Query(ctx, exhaustUnstartedBattleMatches, arg.StaleBefore, arg.MaxAttempts)
+type ExhaustUnstartedBattleMatchesRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
+// 仅处理尚未提交 M3 的启动租约;已持有 judge_task_id 的对局由 M3 生命周期收敛。
+func (q *Queries) ExhaustUnstartedBattleMatches(ctx context.Context, arg ExhaustUnstartedBattleMatchesParams) ([]ExhaustUnstartedBattleMatchesRow, error) {
+	rows, err := q.db.Query(ctx, exhaustUnstartedBattleMatches, arg.StaleBefore, arg.MaxAttempts, arg.PageLimit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []BattleMatch{}
+	items := []ExhaustUnstartedBattleMatchesRow{}
 	for rows.Next() {
-		var i BattleMatch
+		var i ExhaustUnstartedBattleMatchesRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
 			&i.ContestID,
-			&i.ProblemID,
+			&i.ProblemSeq,
 			&i.EntryAID,
 			&i.EntryBID,
-			&i.SourceRef,
-			&i.ScopeRef,
-			&i.SandboxRef,
-			&i.JudgeTaskRef,
+			&i.SandboxID,
+			&i.JudgeTaskID,
 			&i.Result,
-			&i.ScoreDelta,
+			&i.RatingABefore,
+			&i.RatingBBefore,
+			&i.RatingDelta,
+			&i.KFactor,
 			&i.ReplayRef,
 			&i.Status,
 			&i.MatchedAt,
@@ -1170,6 +1358,8 @@ func (q *Queries) ExhaustUnstartedBattleMatches(ctx context.Context, arg Exhaust
 			&i.LeaseUntil,
 			&i.AttemptCount,
 			&i.FinalizedAt,
+			&i.TeamAID,
+			&i.TeamBID,
 		); err != nil {
 			return nil, err
 		}
@@ -1183,38 +1373,65 @@ func (q *Queries) ExhaustUnstartedBattleMatches(ctx context.Context, arg Exhaust
 
 const failBattleMatchByJudgeTask = `-- name: FailBattleMatchByJudgeTask :one
 UPDATE battle_match AS m
-SET status = 4, finished_at = now(), lease_token = '', lease_until = NULL
-WHERE m.tenant_id = $1 AND m.id = $2 AND m.status = 2 AND m.judge_task_ref = $3
+SET status = 4, finished_at = clock_timestamp(), lease_token = '', lease_until = NULL
+WHERE m.tenant_id = $1 AND m.id = $2 AND m.status = 2 AND m.judge_task_id = $3
   AND EXISTS (
       SELECT 1 FROM contest c
       WHERE c.tenant_id = m.tenant_id AND c.id = m.contest_id
-        AND (c.status IN (3, 4) OR (c.status = 5 AND c.archive_lease_token = ''))
-  )
-RETURNING m.id, m.tenant_id, m.contest_id, m.problem_id, m.entry_a_id, m.entry_b_id, m.source_ref, m.scope_ref, m.sandbox_ref, m.judge_task_ref, m.result, m.score_delta, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at
+        AND (c.status IN (3, 4) OR (c.status = 5 AND c.archive_lease_token = '')) AND c.safety_pause_started_at IS NULL
+ )
+RETURNING m.id, m.tenant_id, m.contest_id, m.problem_seq, m.entry_a_id, m.entry_b_id, m.sandbox_id, m.judge_task_id, m.result, m.rating_a_before, m.rating_b_before, m.rating_delta, m.k_factor, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_b_id)::bigint AS team_b_id
 `
 
 type FailBattleMatchByJudgeTaskParams struct {
-	TenantID     int64       `json:"tenant_id"`
-	ID           int64       `json:"id"`
-	JudgeTaskRef pgtype.Text `json:"judge_task_ref"`
+	TenantID    int64       `json:"tenant_id"`
+	ID          int64       `json:"id"`
+	JudgeTaskID pgtype.Int8 `json:"judge_task_id"`
 }
 
-func (q *Queries) FailBattleMatchByJudgeTask(ctx context.Context, arg FailBattleMatchByJudgeTaskParams) (BattleMatch, error) {
-	row := q.db.QueryRow(ctx, failBattleMatchByJudgeTask, arg.TenantID, arg.ID, arg.JudgeTaskRef)
-	var i BattleMatch
+type FailBattleMatchByJudgeTaskRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
+func (q *Queries) FailBattleMatchByJudgeTask(ctx context.Context, arg FailBattleMatchByJudgeTaskParams) (FailBattleMatchByJudgeTaskRow, error) {
+	row := q.db.QueryRow(ctx, failBattleMatchByJudgeTask, arg.TenantID, arg.ID, arg.JudgeTaskID)
+	var i FailBattleMatchByJudgeTaskRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.EntryAID,
 		&i.EntryBID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRef,
-		&i.JudgeTaskRef,
+		&i.SandboxID,
+		&i.JudgeTaskID,
 		&i.Result,
-		&i.ScoreDelta,
+		&i.RatingABefore,
+		&i.RatingBBefore,
+		&i.RatingDelta,
+		&i.KFactor,
 		&i.ReplayRef,
 		&i.Status,
 		&i.MatchedAt,
@@ -1223,6 +1440,8 @@ func (q *Queries) FailBattleMatchByJudgeTask(ctx context.Context, arg FailBattle
 		&i.LeaseUntil,
 		&i.AttemptCount,
 		&i.FinalizedAt,
+		&i.TeamAID,
+		&i.TeamBID,
 	)
 	return i, err
 }
@@ -1230,16 +1449,18 @@ func (q *Queries) FailBattleMatchByJudgeTask(ctx context.Context, arg FailBattle
 const failBattleMatchStart = `-- name: FailBattleMatchStart :one
 WITH current_lease AS MATERIALIZED (
     SELECT owned.id, owned.lease_until
-    FROM battle_match AS owned
+    FROM contest c
+    JOIN battle_match AS owned ON owned.tenant_id = c.tenant_id AND owned.contest_id = c.id
     WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $3
-      AND COALESCE(owned.judge_task_ref, '') = ''
-    FOR UPDATE OF owned
+      AND owned.judge_task_id IS NULL
+      AND c.safety_pause_started_at IS NULL
+    FOR UPDATE OF c, owned
 )
 UPDATE battle_match AS t
-SET status = 4, finished_at = now(), lease_token = '', lease_until = NULL
+SET status = 4, finished_at = clock_timestamp(), lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.contest_id, t.problem_id, t.entry_a_id, t.entry_b_id, t.source_ref, t.scope_ref, t.sandbox_ref, t.judge_task_ref, t.result, t.score_delta, t.replay_ref, t.status, t.matched_at, t.finished_at, t.lease_token, t.lease_until, t.attempt_count, t.finalized_at
+RETURNING t.id, t.tenant_id, t.contest_id, t.problem_seq, t.entry_a_id, t.entry_b_id, t.sandbox_id, t.judge_task_id, t.result, t.rating_a_before, t.rating_b_before, t.rating_delta, t.k_factor, t.replay_ref, t.status, t.matched_at, t.finished_at, t.lease_token, t.lease_until, t.attempt_count, t.finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=t.tenant_id AND e.id=t.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=t.tenant_id AND e.id=t.entry_b_id)::bigint AS team_b_id
 `
 
 type FailBattleMatchStartParams struct {
@@ -1248,22 +1469,49 @@ type FailBattleMatchStartParams struct {
 	LeaseToken string `json:"lease_token"`
 }
 
-func (q *Queries) FailBattleMatchStart(ctx context.Context, arg FailBattleMatchStartParams) (BattleMatch, error) {
+type FailBattleMatchStartRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
+func (q *Queries) FailBattleMatchStart(ctx context.Context, arg FailBattleMatchStartParams) (FailBattleMatchStartRow, error) {
 	row := q.db.QueryRow(ctx, failBattleMatchStart, arg.TenantID, arg.ID, arg.LeaseToken)
-	var i BattleMatch
+	var i FailBattleMatchStartRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.EntryAID,
 		&i.EntryBID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRef,
-		&i.JudgeTaskRef,
+		&i.SandboxID,
+		&i.JudgeTaskID,
 		&i.Result,
-		&i.ScoreDelta,
+		&i.RatingABefore,
+		&i.RatingBBefore,
+		&i.RatingDelta,
+		&i.KFactor,
 		&i.ReplayRef,
 		&i.Status,
 		&i.MatchedAt,
@@ -1272,35 +1520,33 @@ func (q *Queries) FailBattleMatchStart(ctx context.Context, arg FailBattleMatchS
 		&i.LeaseUntil,
 		&i.AttemptCount,
 		&i.FinalizedAt,
+		&i.TeamAID,
+		&i.TeamBID,
 	)
 	return i, err
 }
 
 const finalizeVulnProblem = `-- name: FinalizeVulnProblem :one
 UPDATE vuln_problem
-SET content_item_code = $3,
-    content_item_version = $4,
-    status = 2,
+SET content_item_id = $3, draft_body = '{}'::jsonb, composition_digest = NULL,
     updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
-WHERE tenant_id = $1 AND id = $2 AND prevalidate_status = 2 AND status = 1
-  AND updated_at = $5::timestamptz
-RETURNING id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, composition_snapshot, content_item_code, content_item_version, status, created_at, updated_at
+WHERE tenant_id = $1 AND id = $2 AND prevalidate_status = 2 AND content_item_id IS NULL
+  AND updated_at = $4::timestamptz
+RETURNING id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, content_item_id, updated_at
 `
 
 type FinalizeVulnProblemParams struct {
-	TenantID           int64              `json:"tenant_id"`
-	ID                 int64              `json:"id"`
-	ContentItemCode    pgtype.Text        `json:"content_item_code"`
-	ContentItemVersion pgtype.Text        `json:"content_item_version"`
-	ExpectedUpdatedAt  pgtype.Timestamptz `json:"expected_updated_at"`
+	TenantID          int64              `json:"tenant_id"`
+	ID                int64              `json:"id"`
+	ContentItemID     pgtype.Int8        `json:"content_item_id"`
+	ExpectedUpdatedAt pgtype.Timestamptz `json:"expected_updated_at"`
 }
 
 func (q *Queries) FinalizeVulnProblem(ctx context.Context, arg FinalizeVulnProblemParams) (VulnProblem, error) {
 	row := q.db.QueryRow(ctx, finalizeVulnProblem,
 		arg.TenantID,
 		arg.ID,
-		arg.ContentItemCode,
-		arg.ContentItemVersion,
+		arg.ContentItemID,
 		arg.ExpectedUpdatedAt,
 	)
 	var i VulnProblem
@@ -1316,11 +1562,7 @@ func (q *Queries) FinalizeVulnProblem(ctx context.Context, arg FinalizeVulnProbl
 		&i.PrevalidateStatus,
 		&i.PrevalidateDetail,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
-		&i.ContentItemCode,
-		&i.ContentItemVersion,
-		&i.Status,
-		&i.CreatedAt,
+		&i.ContentItemID,
 		&i.UpdatedAt,
 	)
 	return i, err
@@ -1340,7 +1582,7 @@ func (q *Queries) FindBattleMatchTenant(ctx context.Context, id int64) (int64, e
 }
 
 const findContestAccessGrantForSubject = `-- name: FindContestAccessGrantForSubject :one
-SELECT id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at, created_at, updated_at
+SELECT id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at
 FROM contest_access_grant
 WHERE sandbox_id = $1 AND member_tenant_id = $2 AND member_account_id = $3
 `
@@ -1368,6 +1610,84 @@ func (q *Queries) FindContestAccessGrantForSubject(ctx context.Context, arg Find
 		&i.GrantVersion,
 		&i.Status,
 		&i.ExpiresAt,
+	)
+	return i, err
+}
+
+const findContestForSandboxSecurityRevoke = `-- name: FindContestForSandboxSecurityRevoke :one
+SELECT c.id, c.tenant_id, c.organizer_id, c.name, c.mode, c.match_mode, c.team_mode, c.signup_start, c.signup_end, c.start_at, c.end_at, c.freeze_minutes, c.status, (c.safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, c.safety_pause_started_at, c.safety_pause_event_id, c.is_leaderboard_push_pending, c.archive_lease_token, c.archive_lease_until, c.created_at, c.updated_at
+FROM contest c
+WHERE c.tenant_id = $1::bigint  AND c.status BETWEEN 2 AND 5
+  AND (EXISTS (SELECT 1 FROM contest_access_grant g WHERE g.tenant_id = c.tenant_id AND g.contest_id = c.id AND (g.source_ref = $2::text OR g.source_ref = $3::text))
+    OR EXISTS (SELECT 1 FROM solve_submission s WHERE s.tenant_id = c.tenant_id AND s.contest_id = c.id AND s.id = ANY($4::bigint[]) AND (('contest:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission:' || s.id)::text = $2::text OR ('contest:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission:' || s.id)::text = $3::text))
+    OR EXISTS (SELECT 1 FROM battle_match m WHERE m.tenant_id = c.tenant_id AND m.contest_id = c.id AND m.id = ANY($5::bigint[]) AND (('contest:' || extract(year FROM m.matched_at AT TIME ZONE 'UTC')::int || ':battle:' || m.id)::text = $2::text OR ('contest:' || extract(year FROM m.matched_at AT TIME ZONE 'UTC')::int || ':battle:' || m.id)::text = $3::text)))
+ORDER BY c.id
+LIMIT 1
+FOR UPDATE
+`
+
+type FindContestForSandboxSecurityRevokeParams struct {
+	TenantID      int64   `json:"tenant_id"`
+	SourceRef     string  `json:"source_ref"`
+	ScopeRef      string  `json:"scope_ref"`
+	SubmissionIds []int64 `json:"submission_ids"`
+	BattleIds     []int64 `json:"battle_ids"`
+}
+
+type FindContestForSandboxSecurityRevokeRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
+// M2 安全撤销按来源闭包定位赛事并锁住父行；来源可能是解题环境、解题提交或对抗对局。
+func (q *Queries) FindContestForSandboxSecurityRevoke(ctx context.Context, arg FindContestForSandboxSecurityRevokeParams) (FindContestForSandboxSecurityRevokeRow, error) {
+	row := q.db.QueryRow(ctx, findContestForSandboxSecurityRevoke,
+		arg.TenantID,
+		arg.SourceRef,
+		arg.ScopeRef,
+		arg.SubmissionIds,
+		arg.BattleIds,
+	)
+	var i FindContestForSandboxSecurityRevokeRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OrganizerID,
+		&i.Name,
+		&i.Mode,
+		&i.MatchMode,
+		&i.TeamMode,
+		&i.SignupStart,
+		&i.SignupEnd,
+		&i.StartAt,
+		&i.EndAt,
+		&i.FreezeMinutes,
+		&i.Status,
+		&i.SafetyPaused,
+		&i.SafetyPauseStartedAt,
+		&i.SafetyPauseEventID,
+		&i.IsLeaderboardPushPending,
+		&i.ArchiveLeaseToken,
+		&i.ArchiveLeaseUntil,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -1377,7 +1697,7 @@ func (q *Queries) FindContestAccessGrantForSubject(ctx context.Context, arg Find
 const findPublishedContestTenant = `-- name: FindPublishedContestTenant :one
 SELECT tenant_id
 FROM contest
-WHERE id = $1 AND deleted_at IS NULL AND status BETWEEN 2 AND 6
+WHERE id = $1  AND status BETWEEN 2 AND 6
 `
 
 // 学生入口允许跨校发现已发布竞赛,但只返回竞赛所属租户;后续读写仍必须进入该租户事务。
@@ -1416,56 +1736,92 @@ func (q *Queries) FindTeamTenant(ctx context.Context, id int64) (int64, error) {
 
 const finishBattleMatch = `-- name: FinishBattleMatch :one
 UPDATE battle_match AS m
-SET sandbox_ref = $3,
-    judge_task_ref = $4,
+SET sandbox_id = $3,
+    judge_task_id = $4,
     result = $5,
-    score_delta = $6,
-    replay_ref = $7,
+    rating_a_before = $6::double precision,
+    rating_b_before = $7::double precision,
+    rating_delta = $8::double precision,
+    k_factor = $9::double precision,
+    replay_ref = $10::text,
     status = 3,
-    finished_at = now(), lease_token = '', lease_until = NULL
-WHERE m.tenant_id = $1 AND m.id = $2 AND m.status = 2 AND m.judge_task_ref = $4
+    finished_at = clock_timestamp(), lease_token = '', lease_until = NULL
+WHERE m.tenant_id = $1 AND m.id = $2 AND m.status = 2 AND m.judge_task_id = $4
   AND EXISTS (
       SELECT 1 FROM contest c
       WHERE c.tenant_id = m.tenant_id AND c.id = m.contest_id
-        AND (c.status IN (3, 4) OR (c.status = 5 AND c.archive_lease_token = ''))
-  )
-RETURNING m.id, m.tenant_id, m.contest_id, m.problem_id, m.entry_a_id, m.entry_b_id, m.source_ref, m.scope_ref, m.sandbox_ref, m.judge_task_ref, m.result, m.score_delta, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at
+        AND (c.status IN (3, 4) OR (c.status = 5 AND c.archive_lease_token = '')) AND c.safety_pause_started_at IS NULL
+ )
+RETURNING m.id, m.tenant_id, m.contest_id, m.problem_seq, m.entry_a_id, m.entry_b_id, m.sandbox_id, m.judge_task_id, m.result, m.rating_a_before, m.rating_b_before, m.rating_delta, m.k_factor, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_b_id)::bigint AS team_b_id
 `
 
 type FinishBattleMatchParams struct {
-	TenantID     int64       `json:"tenant_id"`
-	ID           int64       `json:"id"`
-	SandboxRef   pgtype.Text `json:"sandbox_ref"`
-	JudgeTaskRef pgtype.Text `json:"judge_task_ref"`
-	Result       pgtype.Int2 `json:"result"`
-	ScoreDelta   []byte      `json:"score_delta"`
-	ReplayRef    pgtype.Text `json:"replay_ref"`
+	TenantID      int64       `json:"tenant_id"`
+	ID            int64       `json:"id"`
+	SandboxID     pgtype.Int8 `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8 `json:"judge_task_id"`
+	Result        pgtype.Int2 `json:"result"`
+	RatingABefore float64     `json:"rating_a_before"`
+	RatingBBefore float64     `json:"rating_b_before"`
+	RatingDelta   float64     `json:"rating_delta"`
+	KFactor       float64     `json:"k_factor"`
+	ReplayRef     string      `json:"replay_ref"`
 }
 
-func (q *Queries) FinishBattleMatch(ctx context.Context, arg FinishBattleMatchParams) (BattleMatch, error) {
+type FinishBattleMatchRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
+func (q *Queries) FinishBattleMatch(ctx context.Context, arg FinishBattleMatchParams) (FinishBattleMatchRow, error) {
 	row := q.db.QueryRow(ctx, finishBattleMatch,
 		arg.TenantID,
 		arg.ID,
-		arg.SandboxRef,
-		arg.JudgeTaskRef,
+		arg.SandboxID,
+		arg.JudgeTaskID,
 		arg.Result,
-		arg.ScoreDelta,
+		arg.RatingABefore,
+		arg.RatingBBefore,
+		arg.RatingDelta,
+		arg.KFactor,
 		arg.ReplayRef,
 	)
-	var i BattleMatch
+	var i FinishBattleMatchRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.EntryAID,
 		&i.EntryBID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRef,
-		&i.JudgeTaskRef,
+		&i.SandboxID,
+		&i.JudgeTaskID,
 		&i.Result,
-		&i.ScoreDelta,
+		&i.RatingABefore,
+		&i.RatingBBefore,
+		&i.RatingDelta,
+		&i.KFactor,
 		&i.ReplayRef,
 		&i.Status,
 		&i.MatchedAt,
@@ -1474,14 +1830,24 @@ func (q *Queries) FinishBattleMatch(ctx context.Context, arg FinishBattleMatchPa
 		&i.LeaseUntil,
 		&i.AttemptCount,
 		&i.FinalizedAt,
+		&i.TeamAID,
+		&i.TeamBID,
 	)
 	return i, err
 }
 
 const getBattleEntry = `-- name: GetBattleEntry :one
-SELECT id, tenant_id, contest_id, problem_id, team_id, role, artifact_ref, artifact_hash, version_no, is_active, submitted_at
-FROM battle_entry
-WHERE tenant_id = $1 AND id = $2
+SELECT entry.id, entry.tenant_id, entry.contest_id, entry.problem_seq, entry.team_id, entry.role,
+       entry.artifact_ref, entry.artifact_hash, entry.version_no,
+       entry.version_no = (
+           SELECT MAX(latest.version_no)
+           FROM battle_entry latest
+           WHERE latest.tenant_id = entry.tenant_id AND latest.contest_id = entry.contest_id
+             AND latest.problem_seq = entry.problem_seq AND latest.team_id = entry.team_id AND latest.role = entry.role
+      ) AS is_active,
+       entry.submitted_at
+FROM battle_entry entry
+WHERE entry.tenant_id = $1 AND entry.id = $2
 `
 
 type GetBattleEntryParams struct {
@@ -1489,14 +1855,28 @@ type GetBattleEntryParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) GetBattleEntry(ctx context.Context, arg GetBattleEntryParams) (BattleEntry, error) {
+type GetBattleEntryRow struct {
+	ID           int64              `json:"id"`
+	TenantID     int64              `json:"tenant_id"`
+	ContestID    int64              `json:"contest_id"`
+	ProblemSeq   int32              `json:"problem_seq"`
+	TeamID       int64              `json:"team_id"`
+	Role         int16              `json:"role"`
+	ArtifactRef  string             `json:"artifact_ref"`
+	ArtifactHash []byte             `json:"artifact_hash"`
+	VersionNo    int32              `json:"version_no"`
+	IsActive     bool               `json:"is_active"`
+	SubmittedAt  pgtype.Timestamptz `json:"submitted_at"`
+}
+
+func (q *Queries) GetBattleEntry(ctx context.Context, arg GetBattleEntryParams) (GetBattleEntryRow, error) {
 	row := q.db.QueryRow(ctx, getBattleEntry, arg.TenantID, arg.ID)
-	var i BattleEntry
+	var i GetBattleEntryRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.TeamID,
 		&i.Role,
 		&i.ArtifactRef,
@@ -1509,9 +1889,9 @@ func (q *Queries) GetBattleEntry(ctx context.Context, arg GetBattleEntryParams) 
 }
 
 const getBattleMatch = `-- name: GetBattleMatch :one
-SELECT id, tenant_id, contest_id, problem_id, entry_a_id, entry_b_id, source_ref, scope_ref, sandbox_ref, judge_task_ref, result, score_delta, replay_ref, status, matched_at, finished_at, lease_token, lease_until, attempt_count, finalized_at
-FROM battle_match
-WHERE tenant_id = $1 AND id = $2
+SELECT m.id, m.tenant_id, m.contest_id, m.problem_seq, m.entry_a_id, m.entry_b_id, m.sandbox_id, m.judge_task_id, m.result, m.rating_a_before, m.rating_b_before, m.rating_delta, m.k_factor, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_b_id)::bigint AS team_b_id
+FROM battle_match m
+WHERE m.tenant_id = $1 AND m.id = $2
 `
 
 type GetBattleMatchParams struct {
@@ -1519,22 +1899,49 @@ type GetBattleMatchParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) GetBattleMatch(ctx context.Context, arg GetBattleMatchParams) (BattleMatch, error) {
+type GetBattleMatchRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
+func (q *Queries) GetBattleMatch(ctx context.Context, arg GetBattleMatchParams) (GetBattleMatchRow, error) {
 	row := q.db.QueryRow(ctx, getBattleMatch, arg.TenantID, arg.ID)
-	var i BattleMatch
+	var i GetBattleMatchRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.EntryAID,
 		&i.EntryBID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRef,
-		&i.JudgeTaskRef,
+		&i.SandboxID,
+		&i.JudgeTaskID,
 		&i.Result,
-		&i.ScoreDelta,
+		&i.RatingABefore,
+		&i.RatingBBefore,
+		&i.RatingDelta,
+		&i.KFactor,
 		&i.ReplayRef,
 		&i.Status,
 		&i.MatchedAt,
@@ -1543,13 +1950,33 @@ func (q *Queries) GetBattleMatch(ctx context.Context, arg GetBattleMatchParams) 
 		&i.LeaseUntil,
 		&i.AttemptCount,
 		&i.FinalizedAt,
+		&i.TeamAID,
+		&i.TeamBID,
 	)
 	return i, err
 }
 
+const getBattleRating = `-- name: GetBattleRating :one
+SELECT score FROM battle_rating
+WHERE tenant_id = $1 AND contest_id = $2 AND team_id = $3
+`
+
+type GetBattleRatingParams struct {
+	TenantID  int64 `json:"tenant_id"`
+	ContestID int64 `json:"contest_id"`
+	TeamID    int64 `json:"team_id"`
+}
+
+func (q *Queries) GetBattleRating(ctx context.Context, arg GetBattleRatingParams) (float64, error) {
+	row := q.db.QueryRow(ctx, getBattleRating, arg.TenantID, arg.ContestID, arg.TeamID)
+	var score float64
+	err := row.Scan(&score)
+	return score, err
+}
+
 const getBattleReplayCheckpointForTeam = `-- name: GetBattleReplayCheckpointForTeam :one
 WITH visible AS (
-    SELECT m.result, m.score_delta, m.finished_at, m.id,
+    SELECT m.result, m.rating_a_before, m.rating_b_before, m.rating_delta, m.k_factor, m.finished_at, m.id,
            ROW_NUMBER() OVER (ORDER BY m.finished_at ASC, m.id ASC)::bigint AS sequence_no,
            CASE WHEN a.team_id = $4::bigint THEN 'a' ELSE 'b' END AS my_side
     FROM battle_match m
@@ -1563,19 +1990,19 @@ SELECT
     count(*) FILTER (WHERE (my_side = 'a' AND result = 2) OR (my_side = 'b' AND result = 1))::int AS losses,
     count(*) FILTER (WHERE result = 3)::int AS draws,
     COALESCE(SUM(CASE
-        WHEN my_side = 'a' THEN COALESCE((score_delta->>'delta_a')::float8, 0)
-        ELSE COALESCE((score_delta->>'delta_b')::float8, 0)
+        WHEN my_side = 'a' THEN COALESCE(rating_delta, 0)
+        ELSE COALESCE(-rating_delta, 0)
     END), 0)::float8 AS rating_delta,
     COALESCE((
         SELECT CASE
-            WHEN v.my_side = 'a' THEN COALESCE((v.score_delta->>'rating_a_after')::float8, 0)
-            ELSE COALESCE((v.score_delta->>'rating_b_after')::float8, 0)
+            WHEN v.my_side = 'a' THEN COALESCE(v.rating_a_before + v.rating_delta, 0)
+            ELSE COALESCE(v.rating_b_before - v.rating_delta, 0)
         END
         FROM visible v
         WHERE v.sequence_no <= $3::bigint
         ORDER BY v.sequence_no DESC
         LIMIT 1
-    ), 0)::float8 AS rating
+   ), 0)::float8 AS rating
 FROM visible
 WHERE sequence_no <= $3::bigint
 `
@@ -1614,9 +2041,9 @@ func (q *Queries) GetBattleReplayCheckpointForTeam(ctx context.Context, arg GetB
 }
 
 const getContest = `-- name: GetContest :one
-SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at, deleted_at
+SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
 FROM contest
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2
 `
 
 type GetContestParams struct {
@@ -1624,9 +2051,33 @@ type GetContestParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) GetContest(ctx context.Context, arg GetContestParams) (Contest, error) {
+type GetContestRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) GetContest(ctx context.Context, arg GetContestParams) (GetContestRow, error) {
 	row := q.db.QueryRow(ctx, getContest, arg.TenantID, arg.ID)
-	var i Contest
+	var i GetContestRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -1641,43 +2092,12 @@ func (q *Queries) GetContest(ctx context.Context, arg GetContestParams) (Contest
 		&i.EndAt,
 		&i.FreezeMinutes,
 		&i.Status,
+		&i.SafetyPaused,
+		&i.SafetyPauseStartedAt,
+		&i.SafetyPauseEventID,
 		&i.IsLeaderboardPushPending,
 		&i.ArchiveLeaseToken,
 		&i.ArchiveLeaseUntil,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
-	)
-	return i, err
-}
-
-const getContestAccessGrant = `-- name: GetContestAccessGrant :one
-SELECT id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at, created_at, updated_at
-FROM contest_access_grant
-WHERE tenant_id = $1 AND id = $2
-`
-
-type GetContestAccessGrantParams struct {
-	TenantID int64 `json:"tenant_id"`
-	ID       int64 `json:"id"`
-}
-
-func (q *Queries) GetContestAccessGrant(ctx context.Context, arg GetContestAccessGrantParams) (ContestAccessGrant, error) {
-	row := q.db.QueryRow(ctx, getContestAccessGrant, arg.TenantID, arg.ID)
-	var i ContestAccessGrant
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.ContestID,
-		&i.TeamID,
-		&i.SandboxID,
-		&i.MemberTenantID,
-		&i.MemberAccountID,
-		&i.Capabilities,
-		&i.SourceRef,
-		&i.GrantVersion,
-		&i.Status,
-		&i.ExpiresAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -1685,7 +2105,7 @@ func (q *Queries) GetContestAccessGrant(ctx context.Context, arg GetContestAcces
 }
 
 const getContestAccessGrantForSubject = `-- name: GetContestAccessGrantForSubject :one
-SELECT id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at, created_at, updated_at
+SELECT id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at
 FROM contest_access_grant
 WHERE tenant_id = $1 AND sandbox_id = $2 AND member_tenant_id = $3 AND member_account_id = $4
 `
@@ -1718,16 +2138,14 @@ func (q *Queries) GetContestAccessGrantForSubject(ctx context.Context, arg GetCo
 		&i.GrantVersion,
 		&i.Status,
 		&i.ExpiresAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getContestForUpdate = `-- name: GetContestForUpdate :one
-SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at, deleted_at
+SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
 FROM contest
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2
 FOR UPDATE
 `
 
@@ -1736,10 +2154,34 @@ type GetContestForUpdateParams struct {
 	ID       int64 `json:"id"`
 }
 
+type GetContestForUpdateRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
 // 编排保存和人工状态流转共用赛事父行锁,读取等待后的最新状态。
-func (q *Queries) GetContestForUpdate(ctx context.Context, arg GetContestForUpdateParams) (Contest, error) {
+func (q *Queries) GetContestForUpdate(ctx context.Context, arg GetContestForUpdateParams) (GetContestForUpdateRow, error) {
 	row := q.db.QueryRow(ctx, getContestForUpdate, arg.TenantID, arg.ID)
-	var i Contest
+	var i GetContestForUpdateRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -1754,104 +2196,75 @@ func (q *Queries) GetContestForUpdate(ctx context.Context, arg GetContestForUpda
 		&i.EndAt,
 		&i.FreezeMinutes,
 		&i.Status,
+		&i.SafetyPaused,
+		&i.SafetyPauseStartedAt,
+		&i.SafetyPauseEventID,
 		&i.IsLeaderboardPushPending,
 		&i.ArchiveLeaseToken,
 		&i.ArchiveLeaseUntil,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const getContestProblem = `-- name: GetContestProblem :one
-SELECT id, tenant_id, contest_id, item_code, item_version, score, dynamic_score, battle_rule, seq, composition_digest, composition_snapshot
+SELECT tenant_id, contest_id, item_id, score, min_score, decay_per_solve, battle_rule, seq, composition_digest
 FROM contest_problem
-WHERE tenant_id = $1 AND id = $2
+WHERE tenant_id = $1 AND contest_id = $2 AND seq = $3
 `
 
 type GetContestProblemParams struct {
-	TenantID int64 `json:"tenant_id"`
-	ID       int64 `json:"id"`
+	TenantID  int64 `json:"tenant_id"`
+	ContestID int64 `json:"contest_id"`
+	Seq       int32 `json:"seq"`
 }
 
 func (q *Queries) GetContestProblem(ctx context.Context, arg GetContestProblemParams) (ContestProblem, error) {
-	row := q.db.QueryRow(ctx, getContestProblem, arg.TenantID, arg.ID)
+	row := q.db.QueryRow(ctx, getContestProblem, arg.TenantID, arg.ContestID, arg.Seq)
 	var i ContestProblem
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ItemCode,
-		&i.ItemVersion,
+		&i.ItemID,
 		&i.Score,
-		&i.DynamicScore,
+		&i.MinScore,
+		&i.DecayPerSolve,
 		&i.BattleRule,
 		&i.Seq,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
-	)
-	return i, err
-}
-
-const getLadderByTeam = `-- name: GetLadderByTeam :one
-SELECT id, tenant_id, contest_id, team_id, score::float8 AS score, solved_count, last_solve_at, rank, updated_at
-FROM ladder_rank
-WHERE tenant_id = $1 AND contest_id = $2 AND team_id = $3
-`
-
-type GetLadderByTeamParams struct {
-	TenantID  int64 `json:"tenant_id"`
-	ContestID int64 `json:"contest_id"`
-	TeamID    int64 `json:"team_id"`
-}
-
-type GetLadderByTeamRow struct {
-	ID          int64              `json:"id"`
-	TenantID    int64              `json:"tenant_id"`
-	ContestID   int64              `json:"contest_id"`
-	TeamID      int64              `json:"team_id"`
-	Score       float64            `json:"score"`
-	SolvedCount int32              `json:"solved_count"`
-	LastSolveAt pgtype.Timestamptz `json:"last_solve_at"`
-	Rank        int32              `json:"rank"`
-	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-}
-
-func (q *Queries) GetLadderByTeam(ctx context.Context, arg GetLadderByTeamParams) (GetLadderByTeamRow, error) {
-	row := q.db.QueryRow(ctx, getLadderByTeam, arg.TenantID, arg.ContestID, arg.TeamID)
-	var i GetLadderByTeamRow
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.ContestID,
-		&i.TeamID,
-		&i.Score,
-		&i.SolvedCount,
-		&i.LastSolveAt,
-		&i.Rank,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getLadderSnapshot = `-- name: GetLadderSnapshot :one
-SELECT id, tenant_id, contest_id, snapshot_status, ranking, generated_at
-FROM contest_ladder_snapshot
-WHERE tenant_id = $1 AND contest_id = $2 AND snapshot_status = $3
+SELECT tenant_id, id AS contest_id, $1::smallint AS snapshot_status,
+       (CASE WHEN $1::smallint = 4 THEN frozen_ranking ELSE archived_ranking END)::jsonb AS ranking,
+       (CASE WHEN $1::smallint = 4 THEN frozen_at ELSE archived_at END)::timestamptz AS generated_at
+FROM contest
+WHERE tenant_id = $2 AND id = $3
+  AND (($1::smallint = 4 AND frozen_ranking IS NOT NULL)
+       OR ($1::smallint = 6 AND archived_ranking IS NOT NULL))
 `
 
 type GetLadderSnapshotParams struct {
+	SnapshotStatus int16 `json:"snapshot_status"`
 	TenantID       int64 `json:"tenant_id"`
 	ContestID      int64 `json:"contest_id"`
-	SnapshotStatus int16 `json:"snapshot_status"`
 }
 
-func (q *Queries) GetLadderSnapshot(ctx context.Context, arg GetLadderSnapshotParams) (ContestLadderSnapshot, error) {
-	row := q.db.QueryRow(ctx, getLadderSnapshot, arg.TenantID, arg.ContestID, arg.SnapshotStatus)
-	var i ContestLadderSnapshot
+type GetLadderSnapshotRow struct {
+	TenantID       int64              `json:"tenant_id"`
+	ContestID      int64              `json:"contest_id"`
+	SnapshotStatus int16              `json:"snapshot_status"`
+	Ranking        []byte             `json:"ranking"`
+	GeneratedAt    pgtype.Timestamptz `json:"generated_at"`
+}
+
+func (q *Queries) GetLadderSnapshot(ctx context.Context, arg GetLadderSnapshotParams) (GetLadderSnapshotRow, error) {
+	row := q.db.QueryRow(ctx, getLadderSnapshot, arg.SnapshotStatus, arg.TenantID, arg.ContestID)
+	var i GetLadderSnapshotRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
 		&i.SnapshotStatus,
@@ -1862,25 +2275,25 @@ func (q *Queries) GetLadderSnapshot(ctx context.Context, arg GetLadderSnapshotPa
 }
 
 const getLatestSolveSubmission = `-- name: GetLatestSolveSubmission :one
-SELECT id, tenant_id, contest_id, problem_id, team_id, submitter_tenant_id, submitter_id, content_ref, source_ref, scope_ref, judge_task_ref, passed, score, sandbox_ref, submitted_at
+SELECT id, tenant_id, contest_id, problem_seq, team_id, submitter_tenant_id, submitter_id, content_ref, judge_task_id, judge_status, passed, score, sandbox_id, submitted_at
 FROM solve_submission
-WHERE tenant_id = $1 AND contest_id = $2 AND problem_id = $3 AND team_id = $4
+WHERE tenant_id = $1 AND contest_id = $2 AND problem_seq = $3 AND team_id = $4
 ORDER BY submitted_at DESC, id DESC
 LIMIT 1
 `
 
 type GetLatestSolveSubmissionParams struct {
-	TenantID  int64 `json:"tenant_id"`
-	ContestID int64 `json:"contest_id"`
-	ProblemID int64 `json:"problem_id"`
-	TeamID    int64 `json:"team_id"`
+	TenantID   int64 `json:"tenant_id"`
+	ContestID  int64 `json:"contest_id"`
+	ProblemSeq int32 `json:"problem_seq"`
+	TeamID     int64 `json:"team_id"`
 }
 
 func (q *Queries) GetLatestSolveSubmission(ctx context.Context, arg GetLatestSolveSubmissionParams) (SolveSubmission, error) {
 	row := q.db.QueryRow(ctx, getLatestSolveSubmission,
 		arg.TenantID,
 		arg.ContestID,
-		arg.ProblemID,
+		arg.ProblemSeq,
 		arg.TeamID,
 	)
 	var i SolveSubmission
@@ -1888,17 +2301,16 @@ func (q *Queries) GetLatestSolveSubmission(ctx context.Context, arg GetLatestSol
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.TeamID,
 		&i.SubmitterTenantID,
 		&i.SubmitterID,
 		&i.ContentRef,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.JudgeTaskRef,
+		&i.JudgeTaskID,
+		&i.JudgeStatus,
 		&i.Passed,
 		&i.Score,
-		&i.SandboxRef,
+		&i.SandboxID,
 		&i.SubmittedAt,
 	)
 	return i, err
@@ -1907,7 +2319,7 @@ func (q *Queries) GetLatestSolveSubmission(ctx context.Context, arg GetLatestSol
 const getPendingLeaderboardContest = `-- name: GetPendingLeaderboardContest :one
 SELECT id, tenant_id, status
 FROM contest
-WHERE tenant_id = $1 AND id = $2 AND is_leaderboard_push_pending AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2 AND is_leaderboard_push_pending
 FOR UPDATE
 `
 
@@ -1930,7 +2342,7 @@ func (q *Queries) GetPendingLeaderboardContest(ctx context.Context, arg GetPendi
 }
 
 const getSolveSubmission = `-- name: GetSolveSubmission :one
-SELECT id, tenant_id, contest_id, problem_id, team_id, submitter_tenant_id, submitter_id, content_ref, source_ref, scope_ref, judge_task_ref, passed, score, sandbox_ref, submitted_at
+SELECT id, tenant_id, contest_id, problem_seq, team_id, submitter_tenant_id, submitter_id, content_ref, judge_task_id, judge_status, passed, score, sandbox_id, submitted_at
 FROM solve_submission
 WHERE tenant_id = $1 AND id = $2
 `
@@ -1947,60 +2359,58 @@ func (q *Queries) GetSolveSubmission(ctx context.Context, arg GetSolveSubmission
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.TeamID,
 		&i.SubmitterTenantID,
 		&i.SubmitterID,
 		&i.ContentRef,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.JudgeTaskRef,
+		&i.JudgeTaskID,
+		&i.JudgeStatus,
 		&i.Passed,
 		&i.Score,
-		&i.SandboxRef,
+		&i.SandboxID,
 		&i.SubmittedAt,
 	)
 	return i, err
 }
 
 const getSolveSubmissionByJudgeTask = `-- name: GetSolveSubmissionByJudgeTask :one
-SELECT s.id, s.tenant_id, s.contest_id, s.problem_id, s.team_id, s.submitter_tenant_id, s.submitter_id, s.content_ref, s.source_ref, s.scope_ref, s.judge_task_ref, s.passed, s.score, s.sandbox_ref, s.submitted_at
+SELECT s.id, s.tenant_id, s.contest_id, s.problem_seq, s.team_id, s.submitter_tenant_id, s.submitter_id, s.content_ref, s.judge_task_id, s.judge_status, s.passed, s.score, s.sandbox_id, s.submitted_at
 FROM contest c
 JOIN solve_submission s ON s.tenant_id = c.tenant_id AND s.contest_id = c.id
-WHERE s.tenant_id = $1 AND s.judge_task_ref = $2
+WHERE s.tenant_id = $1 AND s.judge_task_id = $2
 FOR UPDATE OF c, s
 `
 
 type GetSolveSubmissionByJudgeTaskParams struct {
-	TenantID     int64       `json:"tenant_id"`
-	JudgeTaskRef pgtype.Text `json:"judge_task_ref"`
+	TenantID    int64       `json:"tenant_id"`
+	JudgeTaskID pgtype.Int8 `json:"judge_task_id"`
 }
 
 func (q *Queries) GetSolveSubmissionByJudgeTask(ctx context.Context, arg GetSolveSubmissionByJudgeTaskParams) (SolveSubmission, error) {
-	row := q.db.QueryRow(ctx, getSolveSubmissionByJudgeTask, arg.TenantID, arg.JudgeTaskRef)
+	row := q.db.QueryRow(ctx, getSolveSubmissionByJudgeTask, arg.TenantID, arg.JudgeTaskID)
 	var i SolveSubmission
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.TeamID,
 		&i.SubmitterTenantID,
 		&i.SubmitterID,
 		&i.ContentRef,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.JudgeTaskRef,
+		&i.JudgeTaskID,
+		&i.JudgeStatus,
 		&i.Passed,
 		&i.Score,
-		&i.SandboxRef,
+		&i.SandboxID,
 		&i.SubmittedAt,
 	)
 	return i, err
 }
 
 const getTeam = `-- name: GetTeam :one
-SELECT id, tenant_id, contest_id, name, invite_code, status, created_at
+SELECT id, tenant_id, contest_id, name, invite_code, status
 FROM team
 WHERE tenant_id = $1 AND id = $2
 `
@@ -2020,13 +2430,12 @@ func (q *Queries) GetTeam(ctx context.Context, arg GetTeamParams) (Team, error) 
 		&i.Name,
 		&i.InviteCode,
 		&i.Status,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const getTeamByInviteCode = `-- name: GetTeamByInviteCode :one
-SELECT id, tenant_id, contest_id, name, invite_code, status, created_at
+SELECT id, tenant_id, contest_id, name, invite_code, status
 FROM team
 WHERE tenant_id = $1 AND contest_id = $2 AND invite_code = $3
 `
@@ -2047,17 +2456,16 @@ func (q *Queries) GetTeamByInviteCode(ctx context.Context, arg GetTeamByInviteCo
 		&i.Name,
 		&i.InviteCode,
 		&i.Status,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const getTeamForAccount = `-- name: GetTeamForAccount :one
-SELECT t.id, t.tenant_id, t.contest_id, t.name, t.invite_code, t.status, t.created_at
+SELECT t.id, t.tenant_id, t.contest_id, t.name, t.invite_code, t.status
 FROM team t
 JOIN team_member m ON m.tenant_id = t.tenant_id AND m.team_id = t.id
 WHERE t.tenant_id = $1 AND t.contest_id = $2 AND m.member_tenant_id = $3 AND m.account_id = $4
-ORDER BY t.created_at DESC, t.id DESC
+ORDER BY t.id DESC
 LIMIT 1
 `
 
@@ -2083,13 +2491,12 @@ func (q *Queries) GetTeamForAccount(ctx context.Context, arg GetTeamForAccountPa
 		&i.Name,
 		&i.InviteCode,
 		&i.Status,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const getVulnProblem = `-- name: GetVulnProblem :one
-SELECT id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, composition_snapshot, content_item_code, content_item_version, status, created_at, updated_at
+SELECT id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, content_item_id, updated_at
 FROM vuln_problem
 WHERE tenant_id = $1 AND id = $2
 `
@@ -2114,18 +2521,14 @@ func (q *Queries) GetVulnProblem(ctx context.Context, arg GetVulnProblemParams) 
 		&i.PrevalidateStatus,
 		&i.PrevalidateDetail,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
-		&i.ContentItemCode,
-		&i.ContentItemVersion,
-		&i.Status,
-		&i.CreatedAt,
+		&i.ContentItemID,
 		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getVulnSource = `-- name: GetVulnSource :one
-SELECT id, tenant_id, type, name, config, default_level, enabled, last_sync_at, created_at, updated_at
+SELECT id, tenant_id, type, name, config, default_level, enabled, last_sync_at
 FROM vuln_source
 WHERE (tenant_id = $1 OR tenant_id IS NULL) AND id = $2
 `
@@ -2147,46 +2550,65 @@ func (q *Queries) GetVulnSource(ctx context.Context, arg GetVulnSourceParams) (V
 		&i.DefaultLevel,
 		&i.Enabled,
 		&i.LastSyncAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const listActiveBattleOpponents = `-- name: ListActiveBattleOpponents :many
 WITH current_rank AS (
-    SELECT COALESCE(score, $8::numeric) AS score
-    FROM ladder_rank
+    SELECT COALESCE(score, $8::float8) AS score
+    FROM battle_rating
     WHERE tenant_id = $1 AND contest_id = $2 AND team_id = $5
     LIMIT 1
 )
-SELECT be.id, be.tenant_id, be.contest_id, be.problem_id, be.team_id, be.role, be.artifact_ref, be.artifact_hash, be.version_no, be.is_active, be.submitted_at
+SELECT be.id, be.tenant_id, be.contest_id, be.problem_seq, be.team_id, be.role, be.artifact_ref, be.artifact_hash, be.version_no, true AS is_active, be.submitted_at
 FROM battle_entry be
-LEFT JOIN ladder_rank lr ON lr.tenant_id = be.tenant_id AND lr.contest_id = be.contest_id AND lr.team_id = be.team_id
-WHERE be.tenant_id = $1 AND be.contest_id = $2 AND be.problem_id = $3 AND be.is_active = true AND be.id <> $4 AND be.team_id <> $5
+LEFT JOIN battle_rating lr ON lr.tenant_id = be.tenant_id AND lr.contest_id = be.contest_id AND lr.team_id = be.team_id
+WHERE be.tenant_id = $1 AND be.contest_id = $2 AND be.problem_seq = $3
+  AND be.id <> $4 AND be.team_id <> $5
+  AND NOT EXISTS (
+      SELECT 1 FROM battle_entry newer
+      WHERE newer.tenant_id = be.tenant_id AND newer.contest_id = be.contest_id
+        AND newer.problem_seq = be.problem_seq AND newer.team_id = be.team_id
+        AND newer.role = be.role AND newer.version_no > be.version_no
+ )
 ORDER BY
-    CASE WHEN $6::smallint = 2 THEN ABS(COALESCE(lr.score, $8::numeric) - COALESCE((SELECT score FROM current_rank), $8::numeric)) ELSE 0 END ASC,
+    CASE WHEN $6::smallint = 2 THEN ABS(COALESCE(lr.score, $8::float8) - COALESCE((SELECT score FROM current_rank), $8::float8)) ELSE 0 END ASC,
     be.submitted_at ASC,
     be.id ASC
 LIMIT $7
 `
 
 type ListActiveBattleOpponentsParams struct {
-	TenantID  int64          `json:"tenant_id"`
-	ContestID int64          `json:"contest_id"`
-	ProblemID int64          `json:"problem_id"`
-	ID        int64          `json:"id"`
-	TeamID    int64          `json:"team_id"`
-	Column6   int16          `json:"column_6"`
-	Limit     int32          `json:"limit"`
-	Column8   pgtype.Numeric `json:"column_8"`
+	TenantID   int64   `json:"tenant_id"`
+	ContestID  int64   `json:"contest_id"`
+	ProblemSeq int32   `json:"problem_seq"`
+	ID         int64   `json:"id"`
+	TeamID     int64   `json:"team_id"`
+	Column6    int16   `json:"column_6"`
+	Limit      int32   `json:"limit"`
+	Column8    float64 `json:"column_8"`
 }
 
-func (q *Queries) ListActiveBattleOpponents(ctx context.Context, arg ListActiveBattleOpponentsParams) ([]BattleEntry, error) {
+type ListActiveBattleOpponentsRow struct {
+	ID           int64              `json:"id"`
+	TenantID     int64              `json:"tenant_id"`
+	ContestID    int64              `json:"contest_id"`
+	ProblemSeq   int32              `json:"problem_seq"`
+	TeamID       int64              `json:"team_id"`
+	Role         int16              `json:"role"`
+	ArtifactRef  string             `json:"artifact_ref"`
+	ArtifactHash []byte             `json:"artifact_hash"`
+	VersionNo    int32              `json:"version_no"`
+	IsActive     bool               `json:"is_active"`
+	SubmittedAt  pgtype.Timestamptz `json:"submitted_at"`
+}
+
+func (q *Queries) ListActiveBattleOpponents(ctx context.Context, arg ListActiveBattleOpponentsParams) ([]ListActiveBattleOpponentsRow, error) {
 	rows, err := q.db.Query(ctx, listActiveBattleOpponents,
 		arg.TenantID,
 		arg.ContestID,
-		arg.ProblemID,
+		arg.ProblemSeq,
 		arg.ID,
 		arg.TeamID,
 		arg.Column6,
@@ -2197,14 +2619,14 @@ func (q *Queries) ListActiveBattleOpponents(ctx context.Context, arg ListActiveB
 		return nil, err
 	}
 	defer rows.Close()
-	items := []BattleEntry{}
+	items := []ListActiveBattleOpponentsRow{}
 	for rows.Next() {
-		var i BattleEntry
+		var i ListActiveBattleOpponentsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
 			&i.ContestID,
-			&i.ProblemID,
+			&i.ProblemSeq,
 			&i.TeamID,
 			&i.Role,
 			&i.ArtifactRef,
@@ -2224,10 +2646,18 @@ func (q *Queries) ListActiveBattleOpponents(ctx context.Context, arg ListActiveB
 }
 
 const listBattleEntriesForTeam = `-- name: ListBattleEntriesForTeam :many
-SELECT id, tenant_id, contest_id, problem_id, team_id, role, artifact_ref, artifact_hash, version_no, is_active, submitted_at
-FROM battle_entry
-WHERE tenant_id = $1 AND contest_id = $2 AND team_id = $3
-ORDER BY submitted_at DESC, id DESC
+SELECT entry.id, entry.tenant_id, entry.contest_id, entry.problem_seq, entry.team_id, entry.role,
+       entry.artifact_ref, entry.artifact_hash, entry.version_no,
+       entry.version_no = (
+           SELECT MAX(latest.version_no)
+           FROM battle_entry latest
+           WHERE latest.tenant_id = entry.tenant_id AND latest.contest_id = entry.contest_id
+             AND latest.problem_seq = entry.problem_seq AND latest.team_id = entry.team_id AND latest.role = entry.role
+      ) AS is_active,
+       entry.submitted_at
+FROM battle_entry entry
+WHERE entry.tenant_id = $1 AND entry.contest_id = $2 AND entry.team_id = $3
+ORDER BY entry.submitted_at DESC, entry.id DESC
 LIMIT $5::int OFFSET $4::int
 `
 
@@ -2239,7 +2669,21 @@ type ListBattleEntriesForTeamParams struct {
 	PageLimit  int32 `json:"page_limit"`
 }
 
-func (q *Queries) ListBattleEntriesForTeam(ctx context.Context, arg ListBattleEntriesForTeamParams) ([]BattleEntry, error) {
+type ListBattleEntriesForTeamRow struct {
+	ID           int64              `json:"id"`
+	TenantID     int64              `json:"tenant_id"`
+	ContestID    int64              `json:"contest_id"`
+	ProblemSeq   int32              `json:"problem_seq"`
+	TeamID       int64              `json:"team_id"`
+	Role         int16              `json:"role"`
+	ArtifactRef  string             `json:"artifact_ref"`
+	ArtifactHash []byte             `json:"artifact_hash"`
+	VersionNo    int32              `json:"version_no"`
+	IsActive     bool               `json:"is_active"`
+	SubmittedAt  pgtype.Timestamptz `json:"submitted_at"`
+}
+
+func (q *Queries) ListBattleEntriesForTeam(ctx context.Context, arg ListBattleEntriesForTeamParams) ([]ListBattleEntriesForTeamRow, error) {
 	rows, err := q.db.Query(ctx, listBattleEntriesForTeam,
 		arg.TenantID,
 		arg.ContestID,
@@ -2251,14 +2695,14 @@ func (q *Queries) ListBattleEntriesForTeam(ctx context.Context, arg ListBattleEn
 		return nil, err
 	}
 	defer rows.Close()
-	items := []BattleEntry{}
+	items := []ListBattleEntriesForTeamRow{}
 	for rows.Next() {
-		var i BattleEntry
+		var i ListBattleEntriesForTeamRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
 			&i.ContestID,
-			&i.ProblemID,
+			&i.ProblemSeq,
 			&i.TeamID,
 			&i.Role,
 			&i.ArtifactRef,
@@ -2278,7 +2722,7 @@ func (q *Queries) ListBattleEntriesForTeam(ctx context.Context, arg ListBattleEn
 }
 
 const listBattleMatchesForTeam = `-- name: ListBattleMatchesForTeam :many
-SELECT m.id, m.tenant_id, m.contest_id, m.problem_id, m.entry_a_id, m.entry_b_id, m.source_ref, m.scope_ref, m.sandbox_ref, m.judge_task_ref, m.result, m.score_delta, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at
+SELECT m.id, m.tenant_id, m.contest_id, m.problem_seq, m.entry_a_id, m.entry_b_id, m.sandbox_id, m.judge_task_id, m.result, m.rating_a_before, m.rating_b_before, m.rating_delta, m.k_factor, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_b_id)::bigint AS team_b_id
 FROM battle_match m
 JOIN battle_entry a ON a.tenant_id = m.tenant_id AND a.id = m.entry_a_id
 JOIN battle_entry b ON b.tenant_id = m.tenant_id AND b.id = m.entry_b_id
@@ -2298,9 +2742,35 @@ type ListBattleMatchesForTeamParams struct {
 	PageLimit  int32 `json:"page_limit"`
 }
 
+type ListBattleMatchesForTeamRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
 // 师生同一查询按视角过滤:传 team_id 只回该队参与的对局(学生视角),
 // 传 0 回本赛事全部对局(组织者监控视角)。不为教师另开一条同义查询。
-func (q *Queries) ListBattleMatchesForTeam(ctx context.Context, arg ListBattleMatchesForTeamParams) ([]BattleMatch, error) {
+func (q *Queries) ListBattleMatchesForTeam(ctx context.Context, arg ListBattleMatchesForTeamParams) ([]ListBattleMatchesForTeamRow, error) {
 	rows, err := q.db.Query(ctx, listBattleMatchesForTeam,
 		arg.TenantID,
 		arg.ContestID,
@@ -2313,22 +2783,23 @@ func (q *Queries) ListBattleMatchesForTeam(ctx context.Context, arg ListBattleMa
 		return nil, err
 	}
 	defer rows.Close()
-	items := []BattleMatch{}
+	items := []ListBattleMatchesForTeamRow{}
 	for rows.Next() {
-		var i BattleMatch
+		var i ListBattleMatchesForTeamRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
 			&i.ContestID,
-			&i.ProblemID,
+			&i.ProblemSeq,
 			&i.EntryAID,
 			&i.EntryBID,
-			&i.SourceRef,
-			&i.ScopeRef,
-			&i.SandboxRef,
-			&i.JudgeTaskRef,
+			&i.SandboxID,
+			&i.JudgeTaskID,
 			&i.Result,
-			&i.ScoreDelta,
+			&i.RatingABefore,
+			&i.RatingBBefore,
+			&i.RatingDelta,
+			&i.KFactor,
 			&i.ReplayRef,
 			&i.Status,
 			&i.MatchedAt,
@@ -2337,6 +2808,8 @@ func (q *Queries) ListBattleMatchesForTeam(ctx context.Context, arg ListBattleMa
 			&i.LeaseUntil,
 			&i.AttemptCount,
 			&i.FinalizedAt,
+			&i.TeamAID,
+			&i.TeamBID,
 		); err != nil {
 			return nil, err
 		}
@@ -2349,13 +2822,14 @@ func (q *Queries) ListBattleMatchesForTeam(ctx context.Context, arg ListBattleMa
 }
 
 const listBattleMatchesToReconcile = `-- name: ListBattleMatchesToReconcile :many
-SELECT id, tenant_id, contest_id, problem_id, entry_a_id, entry_b_id, source_ref, scope_ref, sandbox_ref, judge_task_ref, result, score_delta, replay_ref, status, matched_at, finished_at, lease_token, lease_until, attempt_count, finalized_at
-FROM battle_match
-WHERE ((status = 2 AND COALESCE(judge_task_ref, '') <> '')
-       OR (status IN (3, 4) AND finalized_at IS NULL))
-  AND id > $1::bigint
-  AND matched_at <= $2::timestamptz
-ORDER BY id ASC
+SELECT m.id, m.tenant_id, m.contest_id, m.problem_seq, m.entry_a_id, m.entry_b_id, m.sandbox_id, m.judge_task_id, m.result, m.rating_a_before, m.rating_b_before, m.rating_delta, m.k_factor, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_b_id)::bigint AS team_b_id
+FROM battle_match m
+WHERE ((m.status = 2 AND m.judge_task_id IS NOT NULL)
+       OR (m.status IN (3, 4, 5) AND m.finalized_at IS NULL))
+  AND NOT EXISTS (SELECT 1 FROM contest c WHERE c.tenant_id = m.tenant_id AND c.id = m.contest_id AND c.safety_pause_started_at IS NOT NULL)
+  AND m.id > $1::bigint
+  AND m.matched_at <= $2::timestamptz
+ORDER BY m.id ASC
 LIMIT $3::int
 `
 
@@ -2365,28 +2839,55 @@ type ListBattleMatchesToReconcileParams struct {
 	PageLimit     int32              `json:"page_limit"`
 }
 
-func (q *Queries) ListBattleMatchesToReconcile(ctx context.Context, arg ListBattleMatchesToReconcileParams) ([]BattleMatch, error) {
+type ListBattleMatchesToReconcileRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
+func (q *Queries) ListBattleMatchesToReconcile(ctx context.Context, arg ListBattleMatchesToReconcileParams) ([]ListBattleMatchesToReconcileRow, error) {
 	rows, err := q.db.Query(ctx, listBattleMatchesToReconcile, arg.AfterID, arg.MatchedBefore, arg.PageLimit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []BattleMatch{}
+	items := []ListBattleMatchesToReconcileRow{}
 	for rows.Next() {
-		var i BattleMatch
+		var i ListBattleMatchesToReconcileRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
 			&i.ContestID,
-			&i.ProblemID,
+			&i.ProblemSeq,
 			&i.EntryAID,
 			&i.EntryBID,
-			&i.SourceRef,
-			&i.ScopeRef,
-			&i.SandboxRef,
-			&i.JudgeTaskRef,
+			&i.SandboxID,
+			&i.JudgeTaskID,
 			&i.Result,
-			&i.ScoreDelta,
+			&i.RatingABefore,
+			&i.RatingBBefore,
+			&i.RatingDelta,
+			&i.KFactor,
 			&i.ReplayRef,
 			&i.Status,
 			&i.MatchedAt,
@@ -2395,6 +2896,8 @@ func (q *Queries) ListBattleMatchesToReconcile(ctx context.Context, arg ListBatt
 			&i.LeaseUntil,
 			&i.AttemptCount,
 			&i.FinalizedAt,
+			&i.TeamAID,
+			&i.TeamBID,
 		); err != nil {
 			return nil, err
 		}
@@ -2409,8 +2912,8 @@ func (q *Queries) ListBattleMatchesToReconcile(ctx context.Context, arg ListBatt
 const listBattleReplayMatchesForTeam = `-- name: ListBattleReplayMatchesForTeam :many
 WITH visible AS (
     SELECT
-        m.id, m.tenant_id, m.contest_id, m.problem_id, m.entry_a_id, m.entry_b_id,
-        m.source_ref, m.scope_ref, m.sandbox_ref, m.judge_task_ref, m.result, m.score_delta,
+        m.id, m.tenant_id, m.contest_id, m.problem_seq, m.entry_a_id, m.entry_b_id, a.team_id AS team_a_id, b.team_id AS team_b_id,
+        m.sandbox_id, m.judge_task_id, m.result, m.rating_a_before, m.rating_b_before, m.rating_delta, m.k_factor,
         m.replay_ref, m.status, m.matched_at, m.finished_at,
         ROW_NUMBER() OVER (ORDER BY m.finished_at ASC, m.id ASC)::bigint AS sequence_no,
         CASE WHEN a.team_id = $5::bigint THEN 'a' ELSE 'b' END AS my_side,
@@ -2424,8 +2927,8 @@ WITH visible AS (
     WHERE m.tenant_id = $1 AND m.contest_id = $2 AND m.status = 3
       AND (a.team_id = $5::bigint OR b.team_id = $5::bigint)
 )
-SELECT id, tenant_id, contest_id, problem_id, entry_a_id, entry_b_id,
-       source_ref, scope_ref, sandbox_ref, judge_task_ref, result, score_delta, replay_ref,
+SELECT id, tenant_id, contest_id, problem_seq, entry_a_id, entry_b_id, team_a_id, team_b_id,
+       sandbox_id, judge_task_id, result, rating_a_before, rating_b_before, rating_delta, k_factor, replay_ref,
        status, matched_at, finished_at, sequence_no, my_side,
        entry_id, entry_role, entry_version_no, entry_submitted_at
 FROM visible
@@ -2446,15 +2949,18 @@ type ListBattleReplayMatchesForTeamRow struct {
 	ID               int64              `json:"id"`
 	TenantID         int64              `json:"tenant_id"`
 	ContestID        int64              `json:"contest_id"`
-	ProblemID        int64              `json:"problem_id"`
+	ProblemSeq       int32              `json:"problem_seq"`
 	EntryAID         int64              `json:"entry_a_id"`
 	EntryBID         int64              `json:"entry_b_id"`
-	SourceRef        string             `json:"source_ref"`
-	ScopeRef         string             `json:"scope_ref"`
-	SandboxRef       pgtype.Text        `json:"sandbox_ref"`
-	JudgeTaskRef     pgtype.Text        `json:"judge_task_ref"`
+	TeamAID          int64              `json:"team_a_id"`
+	TeamBID          int64              `json:"team_b_id"`
+	SandboxID        pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID      pgtype.Int8        `json:"judge_task_id"`
 	Result           pgtype.Int2        `json:"result"`
-	ScoreDelta       []byte             `json:"score_delta"`
+	RatingABefore    pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore    pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta      pgtype.Float8      `json:"rating_delta"`
+	KFactor          pgtype.Float8      `json:"k_factor"`
 	ReplayRef        pgtype.Text        `json:"replay_ref"`
 	Status           int16              `json:"status"`
 	MatchedAt        pgtype.Timestamptz `json:"matched_at"`
@@ -2487,15 +2993,18 @@ func (q *Queries) ListBattleReplayMatchesForTeam(ctx context.Context, arg ListBa
 			&i.ID,
 			&i.TenantID,
 			&i.ContestID,
-			&i.ProblemID,
+			&i.ProblemSeq,
 			&i.EntryAID,
 			&i.EntryBID,
-			&i.SourceRef,
-			&i.ScopeRef,
-			&i.SandboxRef,
-			&i.JudgeTaskRef,
+			&i.TeamAID,
+			&i.TeamBID,
+			&i.SandboxID,
+			&i.JudgeTaskID,
 			&i.Result,
-			&i.ScoreDelta,
+			&i.RatingABefore,
+			&i.RatingBBefore,
+			&i.RatingDelta,
+			&i.KFactor,
 			&i.ReplayRef,
 			&i.Status,
 			&i.MatchedAt,
@@ -2568,7 +3077,7 @@ func (q *Queries) ListCheatRecords(ctx context.Context, arg ListCheatRecordsPara
 }
 
 const listContestAccessGrantsForContest = `-- name: ListContestAccessGrantsForContest :many
-SELECT id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at, created_at, updated_at
+SELECT id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at
 FROM contest_access_grant
 WHERE tenant_id = $1 AND contest_id = $2
 ORDER BY sandbox_id, id
@@ -2601,55 +3110,6 @@ func (q *Queries) ListContestAccessGrantsForContest(ctx context.Context, arg Lis
 			&i.GrantVersion,
 			&i.Status,
 			&i.ExpiresAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listContestAccessGrantsForSandbox = `-- name: ListContestAccessGrantsForSandbox :many
-SELECT id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at, created_at, updated_at
-FROM contest_access_grant
-WHERE tenant_id = $1 AND sandbox_id = $2
-ORDER BY id
-`
-
-type ListContestAccessGrantsForSandboxParams struct {
-	TenantID  int64 `json:"tenant_id"`
-	SandboxID int64 `json:"sandbox_id"`
-}
-
-func (q *Queries) ListContestAccessGrantsForSandbox(ctx context.Context, arg ListContestAccessGrantsForSandboxParams) ([]ContestAccessGrant, error) {
-	rows, err := q.db.Query(ctx, listContestAccessGrantsForSandbox, arg.TenantID, arg.SandboxID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []ContestAccessGrant{}
-	for rows.Next() {
-		var i ContestAccessGrant
-		if err := rows.Scan(
-			&i.ID,
-			&i.TenantID,
-			&i.ContestID,
-			&i.TeamID,
-			&i.SandboxID,
-			&i.MemberTenantID,
-			&i.MemberAccountID,
-			&i.Capabilities,
-			&i.SourceRef,
-			&i.GrantVersion,
-			&i.Status,
-			&i.ExpiresAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2664,10 +3124,10 @@ func (q *Queries) ListContestAccessGrantsForSandbox(ctx context.Context, arg Lis
 const listContestLifecycleTenantIDs = `-- name: ListContestLifecycleTenantIDs :many
 SELECT DISTINCT tenant_id
 FROM contest
-WHERE deleted_at IS NULL AND (
-    (status IN (2, 3, 4) AND end_at <= $1)
-    OR (status = 2 AND start_at <= $1 AND end_at > $1)
-    OR (status = 3 AND freeze_minutes > 0 AND end_at > $1
+WHERE (
+    (safety_pause_started_at IS NULL AND status IN (2, 3, 4) AND end_at <= $1)
+    OR (safety_pause_started_at IS NULL AND status = 2 AND start_at <= $1 AND end_at > $1)
+    OR (safety_pause_started_at IS NULL AND status = 3 AND freeze_minutes > 0 AND end_at > $1
         AND end_at - (freeze_minutes * INTERVAL '1 minute') <= $1)
 )
 ORDER BY tenant_id
@@ -2694,11 +3154,49 @@ func (q *Queries) ListContestLifecycleTenantIDs(ctx context.Context, endAt pgtyp
 	return items, nil
 }
 
+const listContestParticipantAccounts = `-- name: ListContestParticipantAccounts :many
+SELECT DISTINCT member_tenant_id, account_id
+FROM team_member tm
+JOIN team t ON t.tenant_id = tm.tenant_id AND t.id = tm.team_id
+WHERE t.tenant_id = $1::bigint AND t.contest_id = $2::bigint
+ORDER BY member_tenant_id, account_id
+`
+
+type ListContestParticipantAccountsParams struct {
+	TenantID  int64 `json:"tenant_id"`
+	ContestID int64 `json:"contest_id"`
+}
+
+type ListContestParticipantAccountsRow struct {
+	MemberTenantID int64 `json:"member_tenant_id"`
+	AccountID      int64 `json:"account_id"`
+}
+
+func (q *Queries) ListContestParticipantAccounts(ctx context.Context, arg ListContestParticipantAccountsParams) ([]ListContestParticipantAccountsRow, error) {
+	rows, err := q.db.Query(ctx, listContestParticipantAccounts, arg.TenantID, arg.ContestID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListContestParticipantAccountsRow{}
+	for rows.Next() {
+		var i ListContestParticipantAccountsRow
+		if err := rows.Scan(&i.MemberTenantID, &i.AccountID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listContestProblems = `-- name: ListContestProblems :many
-SELECT id, tenant_id, contest_id, item_code, item_version, score, dynamic_score, battle_rule, seq, composition_digest, composition_snapshot
+SELECT tenant_id, contest_id, item_id, score, min_score, decay_per_solve, battle_rule, seq, composition_digest
 FROM contest_problem
 WHERE tenant_id = $1 AND contest_id = $2
-ORDER BY seq ASC, id ASC
+ORDER BY seq ASC
 `
 
 type ListContestProblemsParams struct {
@@ -2716,17 +3214,15 @@ func (q *Queries) ListContestProblems(ctx context.Context, arg ListContestProble
 	for rows.Next() {
 		var i ContestProblem
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.ContestID,
-			&i.ItemCode,
-			&i.ItemVersion,
+			&i.ItemID,
 			&i.Score,
-			&i.DynamicScore,
+			&i.MinScore,
+			&i.DecayPerSolve,
 			&i.BattleRule,
 			&i.Seq,
 			&i.CompositionDigest,
-			&i.CompositionSnapshot,
 		); err != nil {
 			return nil, err
 		}
@@ -2745,9 +3241,9 @@ FROM (
     FROM contest_access_grant AS g
     WHERE g.tenant_id = $1 AND g.contest_id = $2 AND g.source_ref <> ''
     UNION
-    SELECT m.scope_ref
+    SELECT ('contest:' || extract(year FROM m.matched_at AT TIME ZONE 'UTC')::int || ':battle:' || m.id)::text AS scope_ref
     FROM battle_match AS m
-    WHERE m.tenant_id = $1 AND m.contest_id = $2 AND m.scope_ref <> ''
+    WHERE m.tenant_id = $1 AND m.contest_id = $2
 ) AS sandbox_scopes
 ORDER BY scope_ref ASC
 `
@@ -2778,9 +3274,9 @@ func (q *Queries) ListContestSandboxScopeRefsForArchive(ctx context.Context, arg
 }
 
 const listContests = `-- name: ListContests :many
-SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at, deleted_at
+SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
 FROM contest
-WHERE tenant_id = $1::bigint AND deleted_at IS NULL
+WHERE tenant_id = $1::bigint
   AND ($2::smallint = 0 OR status = $2::smallint)
   AND ($3::text = '' OR strpos(lower(name), lower($3::text)) > 0)
 ORDER BY updated_at DESC, id DESC
@@ -2795,7 +3291,31 @@ type ListContestsParams struct {
 	PageLimit  int32  `json:"page_limit"`
 }
 
-func (q *Queries) ListContests(ctx context.Context, arg ListContestsParams) ([]Contest, error) {
+type ListContestsRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListContests(ctx context.Context, arg ListContestsParams) ([]ListContestsRow, error) {
 	rows, err := q.db.Query(ctx, listContests,
 		arg.TenantID,
 		arg.Status,
@@ -2807,9 +3327,9 @@ func (q *Queries) ListContests(ctx context.Context, arg ListContestsParams) ([]C
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Contest{}
+	items := []ListContestsRow{}
 	for rows.Next() {
-		var i Contest
+		var i ListContestsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -2824,12 +3344,14 @@ func (q *Queries) ListContests(ctx context.Context, arg ListContestsParams) ([]C
 			&i.EndAt,
 			&i.FreezeMinutes,
 			&i.Status,
+			&i.SafetyPaused,
+			&i.SafetyPauseStartedAt,
+			&i.SafetyPauseEventID,
 			&i.IsLeaderboardPushPending,
 			&i.ArchiveLeaseToken,
 			&i.ArchiveLeaseUntil,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2842,23 +3364,47 @@ func (q *Queries) ListContests(ctx context.Context, arg ListContestsParams) ([]C
 }
 
 const listContestsDueToEnd = `-- name: ListContestsDueToEnd :many
-SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at, deleted_at
+SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
 FROM contest
-WHERE deleted_at IS NULL AND status IN (2, 3, 4) AND end_at <= $1
+WHERE safety_pause_started_at IS NULL AND status IN (2, 3, 4) AND end_at <= $1
 ORDER BY end_at ASC, id ASC
 FOR UPDATE SKIP LOCKED
 `
 
+type ListContestsDueToEndRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
 // 报名中、进行中和封榜中的赛事过了结束时间都必须进入结束态,避免学生入口长期显示报名中。
-func (q *Queries) ListContestsDueToEnd(ctx context.Context, endAt pgtype.Timestamptz) ([]Contest, error) {
+func (q *Queries) ListContestsDueToEnd(ctx context.Context, endAt pgtype.Timestamptz) ([]ListContestsDueToEndRow, error) {
 	rows, err := q.db.Query(ctx, listContestsDueToEnd, endAt)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Contest{}
+	items := []ListContestsDueToEndRow{}
 	for rows.Next() {
-		var i Contest
+		var i ListContestsDueToEndRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -2873,12 +3419,14 @@ func (q *Queries) ListContestsDueToEnd(ctx context.Context, endAt pgtype.Timesta
 			&i.EndAt,
 			&i.FreezeMinutes,
 			&i.Status,
+			&i.SafetyPaused,
+			&i.SafetyPauseStartedAt,
+			&i.SafetyPauseEventID,
 			&i.IsLeaderboardPushPending,
 			&i.ArchiveLeaseToken,
 			&i.ArchiveLeaseUntil,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2891,25 +3439,49 @@ func (q *Queries) ListContestsDueToEnd(ctx context.Context, endAt pgtype.Timesta
 }
 
 const listContestsDueToFreeze = `-- name: ListContestsDueToFreeze :many
-SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at, deleted_at
+SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
 FROM contest
-WHERE deleted_at IS NULL AND status = 3 AND freeze_minutes > 0
+WHERE safety_pause_started_at IS NULL AND status = 3 AND freeze_minutes > 0
   AND end_at > $1
   AND end_at - (freeze_minutes * INTERVAL '1 minute') <= $1
 ORDER BY end_at ASC, id ASC
 FOR UPDATE SKIP LOCKED
 `
 
+type ListContestsDueToFreezeRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
 // 封榜窗口由服务端按 freeze_minutes 计算,不接受前端自行推进状态。
-func (q *Queries) ListContestsDueToFreeze(ctx context.Context, endAt pgtype.Timestamptz) ([]Contest, error) {
+func (q *Queries) ListContestsDueToFreeze(ctx context.Context, endAt pgtype.Timestamptz) ([]ListContestsDueToFreezeRow, error) {
 	rows, err := q.db.Query(ctx, listContestsDueToFreeze, endAt)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Contest{}
+	items := []ListContestsDueToFreezeRow{}
 	for rows.Next() {
-		var i Contest
+		var i ListContestsDueToFreezeRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -2924,12 +3496,14 @@ func (q *Queries) ListContestsDueToFreeze(ctx context.Context, endAt pgtype.Time
 			&i.EndAt,
 			&i.FreezeMinutes,
 			&i.Status,
+			&i.SafetyPaused,
+			&i.SafetyPauseStartedAt,
+			&i.SafetyPauseEventID,
 			&i.IsLeaderboardPushPending,
 			&i.ArchiveLeaseToken,
 			&i.ArchiveLeaseUntil,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2942,23 +3516,47 @@ func (q *Queries) ListContestsDueToFreeze(ctx context.Context, endAt pgtype.Time
 }
 
 const listContestsDueToRun = `-- name: ListContestsDueToRun :many
-SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at, deleted_at
+SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
 FROM contest
-WHERE deleted_at IS NULL AND status = 2 AND start_at <= $1 AND end_at > $1
+WHERE safety_pause_started_at IS NULL AND status = 2 AND start_at <= $1 AND end_at > $1
 ORDER BY start_at ASC, id ASC
 FOR UPDATE SKIP LOCKED
 `
 
+type ListContestsDueToRunRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
 // 后台生命周期扫描只推进仍处于报名中的赛事;已越过结束时间的赛事由结束扫描直接收口。
-func (q *Queries) ListContestsDueToRun(ctx context.Context, startAt pgtype.Timestamptz) ([]Contest, error) {
+func (q *Queries) ListContestsDueToRun(ctx context.Context, startAt pgtype.Timestamptz) ([]ListContestsDueToRunRow, error) {
 	rows, err := q.db.Query(ctx, listContestsDueToRun, startAt)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Contest{}
+	items := []ListContestsDueToRunRow{}
 	for rows.Next() {
-		var i Contest
+		var i ListContestsDueToRunRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -2973,12 +3571,14 @@ func (q *Queries) ListContestsDueToRun(ctx context.Context, startAt pgtype.Times
 			&i.EndAt,
 			&i.FreezeMinutes,
 			&i.Status,
+			&i.SafetyPaused,
+			&i.SafetyPauseStartedAt,
+			&i.SafetyPauseEventID,
 			&i.IsLeaderboardPushPending,
 			&i.ArchiveLeaseToken,
 			&i.ArchiveLeaseUntil,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2991,21 +3591,10 @@ func (q *Queries) ListContestsDueToRun(ctx context.Context, startAt pgtype.Times
 }
 
 const listLadder = `-- name: ListLadder :many
-SELECT lr.id, lr.tenant_id, lr.contest_id, lr.team_id, lr.score::float8 AS score,
-       CASE WHEN c.mode = 1 THEN lr.solved_count ELSE 0 END AS solved_count,
-       CASE WHEN c.mode = 1 THEN lr.last_solve_at ELSE NULL::timestamptz END AS last_solve_at,
-       lr.rank, lr.updated_at
-FROM ladder_rank lr
-JOIN contest c ON c.tenant_id = lr.tenant_id AND c.id = lr.contest_id
-WHERE lr.tenant_id = $1 AND lr.contest_id = $2
-  AND NOT EXISTS (
-      SELECT 1 FROM cheat_record cr
-      WHERE cr.tenant_id = lr.tenant_id
-        AND cr.contest_id = lr.contest_id
-        AND cr.team_id = lr.team_id
-        AND cr.action = 3
-  )
-ORDER BY lr.rank ASC
+SELECT tenant_id, contest_id, team_id, score, solved_count, last_solve_at, rank
+FROM contest_ladder
+WHERE tenant_id = $1 AND contest_id = $2
+ORDER BY rank ASC
 LIMIT $3 OFFSET $4
 `
 
@@ -3016,19 +3605,7 @@ type ListLadderParams struct {
 	Offset    int32 `json:"offset"`
 }
 
-type ListLadderRow struct {
-	ID          int64              `json:"id"`
-	TenantID    int64              `json:"tenant_id"`
-	ContestID   int64              `json:"contest_id"`
-	TeamID      int64              `json:"team_id"`
-	Score       float64            `json:"score"`
-	SolvedCount int32              `json:"solved_count"`
-	LastSolveAt pgtype.Timestamptz `json:"last_solve_at"`
-	Rank        int32              `json:"rank"`
-	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-}
-
-func (q *Queries) ListLadder(ctx context.Context, arg ListLadderParams) ([]ListLadderRow, error) {
+func (q *Queries) ListLadder(ctx context.Context, arg ListLadderParams) ([]ContestLadder, error) {
 	rows, err := q.db.Query(ctx, listLadder,
 		arg.TenantID,
 		arg.ContestID,
@@ -3039,11 +3616,10 @@ func (q *Queries) ListLadder(ctx context.Context, arg ListLadderParams) ([]ListL
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListLadderRow{}
+	items := []ContestLadder{}
 	for rows.Next() {
-		var i ListLadderRow
+		var i ContestLadder
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.ContestID,
 			&i.TeamID,
@@ -3051,8 +3627,103 @@ func (q *Queries) ListLadder(ctx context.Context, arg ListLadderParams) ([]ListL
 			&i.SolvedCount,
 			&i.LastSolveAt,
 			&i.Rank,
-			&i.UpdatedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenContestSafetyIncidents = `-- name: ListOpenContestSafetyIncidents :many
+SELECT tenant_id, event_id, contest_id, sandbox_id, source_ref, scope_ref, occurred_at
+FROM contest_safety_incident
+WHERE tenant_id = $1::bigint AND contest_id = $2::bigint AND resolved_at IS NULL
+ORDER BY occurred_at, event_id
+FOR UPDATE
+`
+
+type ListOpenContestSafetyIncidentsParams struct {
+	TenantID  int64 `json:"tenant_id"`
+	ContestID int64 `json:"contest_id"`
+}
+
+type ListOpenContestSafetyIncidentsRow struct {
+	TenantID   int64              `json:"tenant_id"`
+	EventID    string             `json:"event_id"`
+	ContestID  int64              `json:"contest_id"`
+	SandboxID  int64              `json:"sandbox_id"`
+	SourceRef  string             `json:"source_ref"`
+	ScopeRef   string             `json:"scope_ref"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+}
+
+func (q *Queries) ListOpenContestSafetyIncidents(ctx context.Context, arg ListOpenContestSafetyIncidentsParams) ([]ListOpenContestSafetyIncidentsRow, error) {
+	rows, err := q.db.Query(ctx, listOpenContestSafetyIncidents, arg.TenantID, arg.ContestID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOpenContestSafetyIncidentsRow{}
+	for rows.Next() {
+		var i ListOpenContestSafetyIncidentsRow
+		if err := rows.Scan(
+			&i.TenantID,
+			&i.EventID,
+			&i.ContestID,
+			&i.SandboxID,
+			&i.SourceRef,
+			&i.ScopeRef,
+			&i.OccurredAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPendingContestSafetyNotifications = `-- name: ListPendingContestSafetyNotifications :many
+SELECT n.id, n.tenant_id
+FROM contest_safety_notification n
+WHERE n.published_at IS NULL AND n.attempt_count < $1::int
+  AND n.next_attempt_at <= $2::timestamptz
+  AND NOT EXISTS (
+      SELECT 1 FROM contest_safety_notification earlier
+      WHERE earlier.tenant_id = n.tenant_id AND earlier.contest_id = n.contest_id
+        AND earlier.recipient_tenant_id = n.recipient_tenant_id AND earlier.audience = n.audience
+        AND earlier.published_at IS NULL AND earlier.id < n.id
+ )
+ORDER BY n.id LIMIT $3::int
+`
+
+type ListPendingContestSafetyNotificationsParams struct {
+	MaxAttempts int32              `json:"max_attempts"`
+	NowAt       pgtype.Timestamptz `json:"now_at"`
+	PageLimit   int32              `json:"page_limit"`
+}
+
+type ListPendingContestSafetyNotificationsRow struct {
+	ID       int64 `json:"id"`
+	TenantID int64 `json:"tenant_id"`
+}
+
+func (q *Queries) ListPendingContestSafetyNotifications(ctx context.Context, arg ListPendingContestSafetyNotificationsParams) ([]ListPendingContestSafetyNotificationsRow, error) {
+	rows, err := q.db.Query(ctx, listPendingContestSafetyNotifications, arg.MaxAttempts, arg.NowAt, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListPendingContestSafetyNotificationsRow{}
+	for rows.Next() {
+		var i ListPendingContestSafetyNotificationsRow
+		if err := rows.Scan(&i.ID, &i.TenantID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -3066,7 +3737,7 @@ func (q *Queries) ListLadder(ctx context.Context, arg ListLadderParams) ([]ListL
 const listPendingLeaderboardContests = `-- name: ListPendingLeaderboardContests :many
 SELECT id, tenant_id
 FROM contest
-WHERE is_leaderboard_push_pending AND deleted_at IS NULL AND id > $1
+WHERE is_leaderboard_push_pending  AND id > $1
 ORDER BY id
 LIMIT $2
 `
@@ -3102,26 +3773,26 @@ func (q *Queries) ListPendingLeaderboardContests(ctx context.Context, arg ListPe
 }
 
 const listRecentSolveTaskRefs = `-- name: ListRecentSolveTaskRefs :many
-SELECT judge_task_ref::text
+SELECT judge_task_id::text
 FROM solve_submission
-WHERE tenant_id = $1 AND contest_id = $2 AND problem_id = $3 AND team_id = $4
-  AND judge_task_ref IS NOT NULL AND submitted_at >= now() - ($5::text || ' seconds')::interval
+WHERE tenant_id = $1 AND contest_id = $2 AND problem_seq = $3 AND team_id = $4
+  AND judge_task_id IS NOT NULL AND submitted_at >= now() - ($5::text || ' seconds')::interval
 ORDER BY submitted_at DESC, id DESC
 `
 
 type ListRecentSolveTaskRefsParams struct {
-	TenantID  int64  `json:"tenant_id"`
-	ContestID int64  `json:"contest_id"`
-	ProblemID int64  `json:"problem_id"`
-	TeamID    int64  `json:"team_id"`
-	Column5   string `json:"column_5"`
+	TenantID   int64  `json:"tenant_id"`
+	ContestID  int64  `json:"contest_id"`
+	ProblemSeq int32  `json:"problem_seq"`
+	TeamID     int64  `json:"team_id"`
+	Column5    string `json:"column_5"`
 }
 
 func (q *Queries) ListRecentSolveTaskRefs(ctx context.Context, arg ListRecentSolveTaskRefsParams) ([]string, error) {
 	rows, err := q.db.Query(ctx, listRecentSolveTaskRefs,
 		arg.TenantID,
 		arg.ContestID,
-		arg.ProblemID,
+		arg.ProblemSeq,
 		arg.TeamID,
 		arg.Column5,
 	)
@@ -3131,11 +3802,11 @@ func (q *Queries) ListRecentSolveTaskRefs(ctx context.Context, arg ListRecentSol
 	defer rows.Close()
 	items := []string{}
 	for rows.Next() {
-		var judge_task_ref string
-		if err := rows.Scan(&judge_task_ref); err != nil {
+		var judge_task_id string
+		if err := rows.Scan(&judge_task_id); err != nil {
 			return nil, err
 		}
-		items = append(items, judge_task_ref)
+		items = append(items, judge_task_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -3144,20 +3815,20 @@ func (q *Queries) ListRecentSolveTaskRefs(ctx context.Context, arg ListRecentSol
 }
 
 const listSolveSubmissionSourceRefs = `-- name: ListSolveSubmissionSourceRefs :many
-SELECT source_ref::text
+SELECT ('contest:' || extract(year FROM submitted_at AT TIME ZONE 'UTC')::int || ':submission:' || id)::text AS source_ref
 FROM solve_submission
-WHERE tenant_id = $1 AND contest_id = $2 AND problem_id = $3
+WHERE tenant_id = $1 AND contest_id = $2 AND problem_seq = $3
 ORDER BY submitted_at DESC, id DESC
 `
 
 type ListSolveSubmissionSourceRefsParams struct {
-	TenantID  int64 `json:"tenant_id"`
-	ContestID int64 `json:"contest_id"`
-	ProblemID int64 `json:"problem_id"`
+	TenantID   int64 `json:"tenant_id"`
+	ContestID  int64 `json:"contest_id"`
+	ProblemSeq int32 `json:"problem_seq"`
 }
 
 func (q *Queries) ListSolveSubmissionSourceRefs(ctx context.Context, arg ListSolveSubmissionSourceRefsParams) ([]string, error) {
-	rows, err := q.db.Query(ctx, listSolveSubmissionSourceRefs, arg.TenantID, arg.ContestID, arg.ProblemID)
+	rows, err := q.db.Query(ctx, listSolveSubmissionSourceRefs, arg.TenantID, arg.ContestID, arg.ProblemSeq)
 	if err != nil {
 		return nil, err
 	}
@@ -3176,6 +3847,57 @@ func (q *Queries) ListSolveSubmissionSourceRefs(ctx context.Context, arg ListSol
 	return items, nil
 }
 
+const listSolveSubmissionsToReconcile = `-- name: ListSolveSubmissionsToReconcile :many
+SELECT id, tenant_id, contest_id, problem_seq, team_id, submitter_tenant_id, submitter_id, content_ref, judge_task_id, judge_status, passed, score, sandbox_id, submitted_at
+FROM solve_submission
+WHERE judge_status = 1 AND id > $1::bigint
+  AND NOT EXISTS (SELECT 1 FROM contest c WHERE c.tenant_id = solve_submission.tenant_id AND c.id = solve_submission.contest_id AND c.safety_pause_started_at IS NOT NULL)
+  AND submitted_at <= $2::timestamptz
+ORDER BY id ASC
+LIMIT $3::int
+`
+
+type ListSolveSubmissionsToReconcileParams struct {
+	AfterID         int64              `json:"after_id"`
+	SubmittedBefore pgtype.Timestamptz `json:"submitted_before"`
+	PageLimit       int32              `json:"page_limit"`
+}
+
+func (q *Queries) ListSolveSubmissionsToReconcile(ctx context.Context, arg ListSolveSubmissionsToReconcileParams) ([]SolveSubmission, error) {
+	rows, err := q.db.Query(ctx, listSolveSubmissionsToReconcile, arg.AfterID, arg.SubmittedBefore, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SolveSubmission{}
+	for rows.Next() {
+		var i SolveSubmission
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.ContestID,
+			&i.ProblemSeq,
+			&i.TeamID,
+			&i.SubmitterTenantID,
+			&i.SubmitterID,
+			&i.ContentRef,
+			&i.JudgeTaskID,
+			&i.JudgeStatus,
+			&i.Passed,
+			&i.Score,
+			&i.SandboxID,
+			&i.SubmittedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listStudentContestRecords = `-- name: ListStudentContestRecords :many
 SELECT c.id AS contest_id, t.id AS team_id, COALESCE(l.score::float8, 0)::float8 AS score,
        COALESCE(l.rank, 0)::int AS rank, c.name AS contest_name, c.status AS contest_status,
@@ -3184,15 +3906,15 @@ SELECT c.id AS contest_id, t.id AS team_id, COALESCE(l.score::float8, 0)::float8
 FROM team_member tm
 JOIN team t ON t.tenant_id = tm.tenant_id AND t.id = tm.team_id
 JOIN contest c ON c.tenant_id = t.tenant_id AND c.id = t.contest_id
-LEFT JOIN ladder_rank l ON l.tenant_id = t.tenant_id AND l.contest_id = t.contest_id AND l.team_id = t.id
-WHERE tm.member_tenant_id = $1 AND tm.account_id = $2 AND c.deleted_at IS NULL
+LEFT JOIN contest_ladder l ON l.tenant_id = t.tenant_id AND l.contest_id = t.contest_id AND l.team_id = t.id
+WHERE tm.member_tenant_id = $1 AND tm.account_id = $2
   AND NOT EXISTS (
       SELECT 1 FROM cheat_record cr
       WHERE cr.tenant_id = t.tenant_id
         AND cr.contest_id = t.contest_id
         AND cr.team_id = t.id
         AND cr.action = 3
-  )
+ )
 ORDER BY c.end_at DESC, c.id DESC
 `
 
@@ -3242,16 +3964,16 @@ func (q *Queries) ListStudentContestRecords(ctx context.Context, arg ListStudent
 }
 
 const listStudentContests = `-- name: ListStudentContests :many
-SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at, deleted_at
+SELECT id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
 FROM contest c
-WHERE c.deleted_at IS NULL AND c.status BETWEEN 2 AND 6
+WHERE c.status BETWEEN 2 AND 6
   AND (c.tenant_id = $1::bigint OR EXISTS (
     SELECT 1 FROM team t
     JOIN team_member tm ON tm.tenant_id = t.tenant_id AND tm.team_id = t.id
     WHERE t.tenant_id = c.tenant_id AND t.contest_id = c.id
       AND tm.member_tenant_id = $1::bigint
       AND tm.account_id = $2::bigint
-  ))
+ ))
   AND ($3::smallint = 0 OR status = $3::smallint)
   AND ($4::text = '' OR strpos(lower(name), lower($4::text)) > 0)
 ORDER BY updated_at DESC, id DESC
@@ -3267,8 +3989,32 @@ type ListStudentContestsParams struct {
 	PageLimit  int32  `json:"page_limit"`
 }
 
+type ListStudentContestsRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
 // 本校或当前成员的跨校正式赛事；调用方绑定会话租户与账号，不接受客户端指定身份。
-func (q *Queries) ListStudentContests(ctx context.Context, arg ListStudentContestsParams) ([]Contest, error) {
+func (q *Queries) ListStudentContests(ctx context.Context, arg ListStudentContestsParams) ([]ListStudentContestsRow, error) {
 	rows, err := q.db.Query(ctx, listStudentContests,
 		arg.TenantID,
 		arg.AccountID,
@@ -3281,9 +4027,9 @@ func (q *Queries) ListStudentContests(ctx context.Context, arg ListStudentContes
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Contest{}
+	items := []ListStudentContestsRow{}
 	for rows.Next() {
-		var i Contest
+		var i ListStudentContestsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -3298,12 +4044,14 @@ func (q *Queries) ListStudentContests(ctx context.Context, arg ListStudentContes
 			&i.EndAt,
 			&i.FreezeMinutes,
 			&i.Status,
+			&i.SafetyPaused,
+			&i.SafetyPauseStartedAt,
+			&i.SafetyPauseEventID,
 			&i.IsLeaderboardPushPending,
 			&i.ArchiveLeaseToken,
 			&i.ArchiveLeaseUntil,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -3316,10 +4064,10 @@ func (q *Queries) ListStudentContests(ctx context.Context, arg ListStudentContes
 }
 
 const listTeamMembers = `-- name: ListTeamMembers :many
-SELECT id, tenant_id, team_id, account_id, member_tenant_id, is_leader, joined_at
+SELECT tenant_id, team_id, account_id, member_tenant_id, is_leader
 FROM team_member
 WHERE tenant_id = $1 AND team_id = $2
-ORDER BY is_leader DESC, joined_at ASC, id ASC
+ORDER BY is_leader DESC, member_tenant_id, account_id
 `
 
 type ListTeamMembersParams struct {
@@ -3337,13 +4085,11 @@ func (q *Queries) ListTeamMembers(ctx context.Context, arg ListTeamMembersParams
 	for rows.Next() {
 		var i TeamMember
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.TeamID,
 			&i.AccountID,
 			&i.MemberTenantID,
 			&i.IsLeader,
-			&i.JoinedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -3393,12 +4139,95 @@ func (q *Queries) ListTeamNamesByIDs(ctx context.Context, arg ListTeamNamesByIDs
 	return items, nil
 }
 
+const listUnfinishedBattleMatchesForReplay = `-- name: ListUnfinishedBattleMatchesForReplay :many
+SELECT m.id, m.tenant_id, m.contest_id, m.problem_seq, m.entry_a_id, m.entry_b_id, m.sandbox_id, m.judge_task_id, m.result, m.rating_a_before, m.rating_b_before, m.rating_delta, m.k_factor, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_b_id)::bigint AS team_b_id
+FROM battle_match m
+WHERE m.tenant_id = $1::bigint AND m.contest_id = $2::bigint AND m.status IN (1, 2)
+ORDER BY m.id ASC
+FOR UPDATE
+`
+
+type ListUnfinishedBattleMatchesForReplayParams struct {
+	TenantID  int64 `json:"tenant_id"`
+	ContestID int64 `json:"contest_id"`
+}
+
+type ListUnfinishedBattleMatchesForReplayRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
+func (q *Queries) ListUnfinishedBattleMatchesForReplay(ctx context.Context, arg ListUnfinishedBattleMatchesForReplayParams) ([]ListUnfinishedBattleMatchesForReplayRow, error) {
+	rows, err := q.db.Query(ctx, listUnfinishedBattleMatchesForReplay, arg.TenantID, arg.ContestID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListUnfinishedBattleMatchesForReplayRow{}
+	for rows.Next() {
+		var i ListUnfinishedBattleMatchesForReplayRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.ContestID,
+			&i.ProblemSeq,
+			&i.EntryAID,
+			&i.EntryBID,
+			&i.SandboxID,
+			&i.JudgeTaskID,
+			&i.Result,
+			&i.RatingABefore,
+			&i.RatingBBefore,
+			&i.RatingDelta,
+			&i.KFactor,
+			&i.ReplayRef,
+			&i.Status,
+			&i.MatchedAt,
+			&i.FinishedAt,
+			&i.LeaseToken,
+			&i.LeaseUntil,
+			&i.AttemptCount,
+			&i.FinalizedAt,
+			&i.TeamAID,
+			&i.TeamBID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listVulnProblems = `-- name: ListVulnProblems :many
-SELECT id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, composition_snapshot, content_item_code, content_item_version, status, created_at, updated_at
+SELECT id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, content_item_id, updated_at
 FROM vuln_problem
 WHERE tenant_id = $1::bigint
   AND ($2::bigint = 0 OR source_id = $2::bigint)
-  AND ($3::smallint = 0 OR status = $3::smallint)
+  AND ($3::smallint = 0 OR (content_item_id IS NULL AND $3::smallint = 1) OR (content_item_id IS NOT NULL AND $3::smallint = 2))
   AND ($4::smallint = 0 OR prevalidate_status = $4::smallint)
 ORDER BY updated_at DESC, id DESC
 LIMIT $6::int OFFSET $5::int
@@ -3441,11 +4270,7 @@ func (q *Queries) ListVulnProblems(ctx context.Context, arg ListVulnProblemsPara
 			&i.PrevalidateStatus,
 			&i.PrevalidateDetail,
 			&i.CompositionDigest,
-			&i.CompositionSnapshot,
-			&i.ContentItemCode,
-			&i.ContentItemVersion,
-			&i.Status,
-			&i.CreatedAt,
+			&i.ContentItemID,
 			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -3459,7 +4284,7 @@ func (q *Queries) ListVulnProblems(ctx context.Context, arg ListVulnProblemsPara
 }
 
 const listVulnSources = `-- name: ListVulnSources :many
-SELECT id, tenant_id, type, name, config, default_level, enabled, last_sync_at, created_at, updated_at
+SELECT id, tenant_id, type, name, config, default_level, enabled, last_sync_at
 FROM vuln_source
 WHERE tenant_id IS NULL OR tenant_id = $1
 ORDER BY tenant_id NULLS FIRST, id DESC
@@ -3483,8 +4308,6 @@ func (q *Queries) ListVulnSources(ctx context.Context, tenantID pgtype.Int8) ([]
 			&i.DefaultLevel,
 			&i.Enabled,
 			&i.LastSyncAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -3497,35 +4320,62 @@ func (q *Queries) ListVulnSources(ctx context.Context, tenantID pgtype.Int8) ([]
 }
 
 const lockBattleMatchByJudgeTask = `-- name: LockBattleMatchByJudgeTask :one
-SELECT m.id, m.tenant_id, m.contest_id, m.problem_id, m.entry_a_id, m.entry_b_id, m.source_ref, m.scope_ref, m.sandbox_ref, m.judge_task_ref, m.result, m.score_delta, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at
+SELECT m.id, m.tenant_id, m.contest_id, m.problem_seq, m.entry_a_id, m.entry_b_id, m.sandbox_id, m.judge_task_id, m.result, m.rating_a_before, m.rating_b_before, m.rating_delta, m.k_factor, m.replay_ref, m.status, m.matched_at, m.finished_at, m.lease_token, m.lease_until, m.attempt_count, m.finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=m.tenant_id AND e.id=m.entry_b_id)::bigint AS team_b_id
 FROM contest c
 JOIN battle_match m ON m.tenant_id = c.tenant_id AND m.contest_id = c.id
-WHERE m.tenant_id = $1 AND m.judge_task_ref = $2
+WHERE m.tenant_id = $1 AND m.judge_task_id = $2
 FOR UPDATE OF c, m
 `
 
 type LockBattleMatchByJudgeTaskParams struct {
-	TenantID     int64       `json:"tenant_id"`
-	JudgeTaskRef pgtype.Text `json:"judge_task_ref"`
+	TenantID    int64       `json:"tenant_id"`
+	JudgeTaskID pgtype.Int8 `json:"judge_task_id"`
+}
+
+type LockBattleMatchByJudgeTaskRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
 }
 
 // 结算统一锁赛事和对局,同一赛事的 ELO 读取与回写串行完成。
-func (q *Queries) LockBattleMatchByJudgeTask(ctx context.Context, arg LockBattleMatchByJudgeTaskParams) (BattleMatch, error) {
-	row := q.db.QueryRow(ctx, lockBattleMatchByJudgeTask, arg.TenantID, arg.JudgeTaskRef)
-	var i BattleMatch
+func (q *Queries) LockBattleMatchByJudgeTask(ctx context.Context, arg LockBattleMatchByJudgeTaskParams) (LockBattleMatchByJudgeTaskRow, error) {
+	row := q.db.QueryRow(ctx, lockBattleMatchByJudgeTask, arg.TenantID, arg.JudgeTaskID)
+	var i LockBattleMatchByJudgeTaskRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.EntryAID,
 		&i.EntryBID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRef,
-		&i.JudgeTaskRef,
+		&i.SandboxID,
+		&i.JudgeTaskID,
 		&i.Result,
-		&i.ScoreDelta,
+		&i.RatingABefore,
+		&i.RatingBBefore,
+		&i.RatingDelta,
+		&i.KFactor,
 		&i.ReplayRef,
 		&i.Status,
 		&i.MatchedAt,
@@ -3534,6 +4384,8 @@ func (q *Queries) LockBattleMatchByJudgeTask(ctx context.Context, arg LockBattle
 		&i.LeaseUntil,
 		&i.AttemptCount,
 		&i.FinalizedAt,
+		&i.TeamAID,
+		&i.TeamBID,
 	)
 	return i, err
 }
@@ -3554,11 +4406,43 @@ func (q *Queries) LockContestTeams(ctx context.Context, arg LockContestTeamsPara
 	return err
 }
 
+const lockPendingContestSafetyNotification = `-- name: LockPendingContestSafetyNotification :one
+SELECT id, payload FROM contest_safety_notification
+WHERE tenant_id = $1::bigint AND id = $2::bigint
+  AND published_at IS NULL AND attempt_count < $3::int
+  AND next_attempt_at <= $4::timestamptz
+FOR UPDATE SKIP LOCKED
+`
+
+type LockPendingContestSafetyNotificationParams struct {
+	TenantID    int64              `json:"tenant_id"`
+	ID          int64              `json:"id"`
+	MaxAttempts int32              `json:"max_attempts"`
+	NowAt       pgtype.Timestamptz `json:"now_at"`
+}
+
+type LockPendingContestSafetyNotificationRow struct {
+	ID      int64  `json:"id"`
+	Payload []byte `json:"payload"`
+}
+
+func (q *Queries) LockPendingContestSafetyNotification(ctx context.Context, arg LockPendingContestSafetyNotificationParams) (LockPendingContestSafetyNotificationRow, error) {
+	row := q.db.QueryRow(ctx, lockPendingContestSafetyNotification,
+		arg.TenantID,
+		arg.ID,
+		arg.MaxAttempts,
+		arg.NowAt,
+	)
+	var i LockPendingContestSafetyNotificationRow
+	err := row.Scan(&i.ID, &i.Payload)
+	return i, err
+}
+
 const lockTeam = `-- name: LockTeam :one
 UPDATE team
 SET status = 2
 WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, contest_id, name, invite_code, status, created_at
+RETURNING id, tenant_id, contest_id, name, invite_code, status
 `
 
 type LockTeamParams struct {
@@ -3576,13 +4460,12 @@ func (q *Queries) LockTeam(ctx context.Context, arg LockTeamParams) (Team, error
 		&i.Name,
 		&i.InviteCode,
 		&i.Status,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const lockVulnSource = `-- name: LockVulnSource :one
-SELECT id, tenant_id, type, name, config, default_level, enabled, last_sync_at, created_at, updated_at
+SELECT id, tenant_id, type, name, config, default_level, enabled, last_sync_at
 FROM vuln_source
 WHERE tenant_id IS NOT DISTINCT FROM $1 AND id = $2
 FOR UPDATE
@@ -3605,17 +4488,67 @@ func (q *Queries) LockVulnSource(ctx context.Context, arg LockVulnSourceParams) 
 		&i.DefaultLevel,
 		&i.Enabled,
 		&i.LastSyncAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const markLeaderboardPending = `-- name: MarkLeaderboardPending :exec
+UPDATE contest
+SET is_leaderboard_push_pending = true
+WHERE tenant_id = $1 AND id = $2
+`
+
+type MarkLeaderboardPendingParams struct {
+	TenantID int64 `json:"tenant_id"`
+	ID       int64 `json:"id"`
+}
+
+func (q *Queries) MarkLeaderboardPending(ctx context.Context, arg MarkLeaderboardPendingParams) error {
+	_, err := q.db.Exec(ctx, markLeaderboardPending, arg.TenantID, arg.ID)
+	return err
+}
+
+const markSolveSubmissionPendingForRejudge = `-- name: MarkSolveSubmissionPendingForRejudge :one
+UPDATE solve_submission
+SET judge_status = 1, passed = false, score = 0
+WHERE tenant_id = $1 AND id = $2
+  AND judge_task_id = $3::bigint AND judge_status IN (2, 3)
+RETURNING id, tenant_id, contest_id, problem_seq, team_id, submitter_tenant_id, submitter_id, content_ref, judge_task_id, judge_status, passed, score, sandbox_id, submitted_at
+`
+
+type MarkSolveSubmissionPendingForRejudgeParams struct {
+	TenantID     int64 `json:"tenant_id"`
+	SubmissionID int64 `json:"submission_id"`
+	JudgeTaskID  int64 `json:"judge_task_id"`
+}
+
+func (q *Queries) MarkSolveSubmissionPendingForRejudge(ctx context.Context, arg MarkSolveSubmissionPendingForRejudgeParams) (SolveSubmission, error) {
+	row := q.db.QueryRow(ctx, markSolveSubmissionPendingForRejudge, arg.TenantID, arg.SubmissionID, arg.JudgeTaskID)
+	var i SolveSubmission
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.ContestID,
+		&i.ProblemSeq,
+		&i.TeamID,
+		&i.SubmitterTenantID,
+		&i.SubmitterID,
+		&i.ContentRef,
+		&i.JudgeTaskID,
+		&i.JudgeStatus,
+		&i.Passed,
+		&i.Score,
+		&i.SandboxID,
+		&i.SubmittedAt,
 	)
 	return i, err
 }
 
 const markVulnSourceSynced = `-- name: MarkVulnSourceSynced :one
 UPDATE vuln_source
-SET last_sync_at = now(), updated_at = now()
+SET last_sync_at = now()
 WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, type, name, config, default_level, enabled, last_sync_at, created_at, updated_at
+RETURNING id, tenant_id, type, name, config, default_level, enabled, last_sync_at
 `
 
 type MarkVulnSourceSyncedParams struct {
@@ -3635,8 +4568,6 @@ func (q *Queries) MarkVulnSourceSynced(ctx context.Context, arg MarkVulnSourceSy
 		&i.DefaultLevel,
 		&i.Enabled,
 		&i.LastSyncAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -3644,22 +4575,22 @@ func (q *Queries) MarkVulnSourceSynced(ctx context.Context, arg MarkVulnSourceSy
 const nextBattleVersion = `-- name: NextBattleVersion :one
 SELECT COALESCE(MAX(version_no), 0)::int + 1
 FROM battle_entry
-WHERE tenant_id = $1 AND contest_id = $2 AND problem_id = $3 AND team_id = $4 AND role = $5
+WHERE tenant_id = $1 AND contest_id = $2 AND problem_seq = $3 AND team_id = $4 AND role = $5
 `
 
 type NextBattleVersionParams struct {
-	TenantID  int64 `json:"tenant_id"`
-	ContestID int64 `json:"contest_id"`
-	ProblemID int64 `json:"problem_id"`
-	TeamID    int64 `json:"team_id"`
-	Role      int16 `json:"role"`
+	TenantID   int64 `json:"tenant_id"`
+	ContestID  int64 `json:"contest_id"`
+	ProblemSeq int32 `json:"problem_seq"`
+	TeamID     int64 `json:"team_id"`
+	Role       int16 `json:"role"`
 }
 
 func (q *Queries) NextBattleVersion(ctx context.Context, arg NextBattleVersionParams) (int32, error) {
 	row := q.db.QueryRow(ctx, nextBattleVersion,
 		arg.TenantID,
 		arg.ContestID,
-		arg.ProblemID,
+		arg.ProblemSeq,
 		arg.TeamID,
 		arg.Role,
 	)
@@ -3668,25 +4599,97 @@ func (q *Queries) NextBattleVersion(ctx context.Context, arg NextBattleVersionPa
 	return column_1, err
 }
 
+const pauseContestForSandboxSecurityRevoke = `-- name: PauseContestForSandboxSecurityRevoke :one
+UPDATE contest
+SET safety_pause_started_at = $1::timestamptz, safety_pause_event_id = $2::text, updated_at = now()
+WHERE tenant_id = $3::bigint AND id = $4::bigint  AND safety_pause_started_at IS NULL AND status BETWEEN 2 AND 5
+RETURNING id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
+`
+
+type PauseContestForSandboxSecurityRevokeParams struct {
+	PausedAt  pgtype.Timestamptz `json:"paused_at"`
+	EventID   string             `json:"event_id"`
+	TenantID  int64              `json:"tenant_id"`
+	ContestID int64              `json:"contest_id"`
+}
+
+type PauseContestForSandboxSecurityRevokeRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) PauseContestForSandboxSecurityRevoke(ctx context.Context, arg PauseContestForSandboxSecurityRevokeParams) (PauseContestForSandboxSecurityRevokeRow, error) {
+	row := q.db.QueryRow(ctx, pauseContestForSandboxSecurityRevoke,
+		arg.PausedAt,
+		arg.EventID,
+		arg.TenantID,
+		arg.ContestID,
+	)
+	var i PauseContestForSandboxSecurityRevokeRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OrganizerID,
+		&i.Name,
+		&i.Mode,
+		&i.MatchMode,
+		&i.TeamMode,
+		&i.SignupStart,
+		&i.SignupEnd,
+		&i.StartAt,
+		&i.EndAt,
+		&i.FreezeMinutes,
+		&i.Status,
+		&i.SafetyPaused,
+		&i.SafetyPauseStartedAt,
+		&i.SafetyPauseEventID,
+		&i.IsLeaderboardPushPending,
+		&i.ArchiveLeaseToken,
+		&i.ArchiveLeaseUntil,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const recentSolveCount = `-- name: RecentSolveCount :one
 SELECT COUNT(*)::bigint
 FROM solve_submission
-WHERE tenant_id = $1 AND contest_id = $2 AND problem_id = $3 AND team_id = $4 AND submitted_at >= now() - ($5::text || ' seconds')::interval
+WHERE tenant_id = $1 AND contest_id = $2 AND problem_seq = $3 AND team_id = $4 AND submitted_at >= now() - ($5::text || ' seconds')::interval
 `
 
 type RecentSolveCountParams struct {
-	TenantID  int64  `json:"tenant_id"`
-	ContestID int64  `json:"contest_id"`
-	ProblemID int64  `json:"problem_id"`
-	TeamID    int64  `json:"team_id"`
-	Column5   string `json:"column_5"`
+	TenantID   int64  `json:"tenant_id"`
+	ContestID  int64  `json:"contest_id"`
+	ProblemSeq int32  `json:"problem_seq"`
+	TeamID     int64  `json:"team_id"`
+	Column5    string `json:"column_5"`
 }
 
 func (q *Queries) RecentSolveCount(ctx context.Context, arg RecentSolveCountParams) (int64, error) {
 	row := q.db.QueryRow(ctx, recentSolveCount,
 		arg.TenantID,
 		arg.ContestID,
-		arg.ProblemID,
+		arg.ProblemSeq,
 		arg.TeamID,
 		arg.Column5,
 	)
@@ -3695,54 +4698,76 @@ func (q *Queries) RecentSolveCount(ctx context.Context, arg RecentSolveCountPara
 	return column_1, err
 }
 
-const refreshContestRanks = `-- name: RefreshContestRanks :exec
-WITH ranked AS (
-    SELECT lr0.id,
-           ROW_NUMBER() OVER (
-               ORDER BY lr0.score DESC,
-                        CASE WHEN c.mode = 1 THEN lr0.solved_count END DESC,
-                        CASE WHEN c.mode = 1 THEN lr0.last_solve_at END ASC NULLS LAST,
-                        lr0.team_id ASC
-           )::int AS new_rank
-    FROM ladder_rank lr0
-    JOIN contest c ON c.tenant_id = lr0.tenant_id AND c.id = lr0.contest_id
-    WHERE lr0.tenant_id = $1 AND lr0.contest_id = $2
-      AND NOT EXISTS (
-          SELECT 1 FROM cheat_record cr
-          WHERE cr.tenant_id = lr0.tenant_id
-            AND cr.contest_id = lr0.contest_id
-            AND cr.team_id = lr0.team_id
-            AND cr.action = 3
-      )
-), refreshed AS (
-    UPDATE ladder_rank lr
-    SET rank = ranked.new_rank, updated_at = now()
-    FROM ranked
-    WHERE lr.id = ranked.id AND lr.rank IS DISTINCT FROM ranked.new_rank
-    RETURNING lr.id
-)
-UPDATE contest c
-SET is_leaderboard_push_pending = true
-WHERE c.tenant_id = $1 AND c.id = $2 AND c.deleted_at IS NULL
+const recordContestSafetyIncident = `-- name: RecordContestSafetyIncident :execrows
+INSERT INTO contest_safety_incident (tenant_id, event_id, contest_id, sandbox_id, source_ref, scope_ref, occurred_at)
+VALUES ($1::bigint, $2::text, $3::bigint, $4::bigint, $5::text, $6::text, $7::timestamptz)
+ON CONFLICT (tenant_id, event_id) DO NOTHING
 `
 
-type RefreshContestRanksParams struct {
-	TenantID int64 `json:"tenant_id"`
-	ID       int64 `json:"id"`
+type RecordContestSafetyIncidentParams struct {
+	TenantID   int64              `json:"tenant_id"`
+	EventID    string             `json:"event_id"`
+	ContestID  int64              `json:"contest_id"`
+	SandboxID  int64              `json:"sandbox_id"`
+	SourceRef  string             `json:"source_ref"`
+	ScopeRef   string             `json:"scope_ref"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
 }
 
-func (q *Queries) RefreshContestRanks(ctx context.Context, arg RefreshContestRanksParams) error {
-	_, err := q.db.Exec(ctx, refreshContestRanks, arg.TenantID, arg.ID)
-	return err
+func (q *Queries) RecordContestSafetyIncident(ctx context.Context, arg RecordContestSafetyIncidentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordContestSafetyIncident,
+		arg.TenantID,
+		arg.EventID,
+		arg.ContestID,
+		arg.SandboxID,
+		arg.SourceRef,
+		arg.ScopeRef,
+		arg.OccurredAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const releaseBattleMatchStartLease = `-- name: ReleaseBattleMatchStartLease :execrows
+WITH current_lease AS MATERIALIZED (
+    SELECT owned.id
+    FROM contest c
+    JOIN battle_match AS owned ON owned.tenant_id = c.tenant_id AND owned.contest_id = c.id
+    WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $3
+      AND owned.judge_task_id IS NULL
+    FOR UPDATE OF c, owned
+)
+UPDATE battle_match AS m
+SET status = 1, lease_token = '', lease_until = NULL
+FROM current_lease c
+WHERE m.id = c.id
+`
+
+type ReleaseBattleMatchStartLeaseParams struct {
+	TenantID   int64  `json:"tenant_id"`
+	ID         int64  `json:"id"`
+	LeaseToken string `json:"lease_token"`
+}
+
+func (q *Queries) ReleaseBattleMatchStartLease(ctx context.Context, arg ReleaseBattleMatchStartLeaseParams) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseBattleMatchStartLease, arg.TenantID, arg.ID, arg.LeaseToken)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const renewBattleMatchStartLease = `-- name: RenewBattleMatchStartLease :execrows
 WITH current_lease AS MATERIALIZED (
     SELECT owned.id, owned.lease_until
-    FROM battle_match AS owned
+    FROM contest c
+    JOIN battle_match AS owned ON owned.tenant_id = c.tenant_id AND owned.contest_id = c.id
     WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2
-      AND COALESCE(owned.judge_task_ref, '') = '' AND owned.lease_token = $3
-    FOR UPDATE OF owned
+      AND owned.judge_task_id IS NULL AND owned.lease_token = $3
+      AND c.safety_pause_started_at IS NULL
+    FOR UPDATE OF c, owned
 )
 UPDATE battle_match AS m
 SET lease_until = $4::timestamptz
@@ -3776,7 +4801,7 @@ const renewContestArchiveLease = `-- name: RenewContestArchiveLease :execrows
 WITH current_lease AS MATERIALIZED (
     SELECT owned.id, owned.archive_lease_until
     FROM contest AS owned
-    WHERE owned.tenant_id = $2 AND owned.id = $3 AND owned.status = 5
+    WHERE owned.tenant_id = $2 AND owned.id = $3 AND owned.status = 5 AND owned.safety_pause_started_at IS NULL
       AND owned.archive_lease_token = $4
     FOR UPDATE OF owned
 )
@@ -3808,38 +4833,89 @@ func (q *Queries) RenewContestArchiveLease(ctx context.Context, arg RenewContest
 	return result.RowsAffected(), nil
 }
 
-const revokeContestAccessGrantsForSandbox = `-- name: RevokeContestAccessGrantsForSandbox :exec
-UPDATE contest_access_grant
-SET status = 2, grant_version = grant_version + 1, updated_at = now()
-WHERE tenant_id = $1 AND sandbox_id = $2 AND status = 1
+const resolveOpenContestSafetyIncidents = `-- name: ResolveOpenContestSafetyIncidents :execrows
+UPDATE contest_safety_incident
+SET resolved_at = $1::timestamptz, resolution = $2::smallint, resolved_by = $3::bigint, paused_seconds = $4::numeric(20,9)
+WHERE tenant_id = $5::bigint AND contest_id = $6::bigint AND resolved_at IS NULL
 `
 
-type RevokeContestAccessGrantsForSandboxParams struct {
-	TenantID  int64 `json:"tenant_id"`
-	SandboxID int64 `json:"sandbox_id"`
+type ResolveOpenContestSafetyIncidentsParams struct {
+	ResolvedAt    pgtype.Timestamptz `json:"resolved_at"`
+	Resolution    int16              `json:"resolution"`
+	ResolvedBy    int64              `json:"resolved_by"`
+	PausedSeconds pgtype.Numeric     `json:"paused_seconds"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
 }
 
-func (q *Queries) RevokeContestAccessGrantsForSandbox(ctx context.Context, arg RevokeContestAccessGrantsForSandboxParams) error {
-	_, err := q.db.Exec(ctx, revokeContestAccessGrantsForSandbox, arg.TenantID, arg.SandboxID)
-	return err
+func (q *Queries) ResolveOpenContestSafetyIncidents(ctx context.Context, arg ResolveOpenContestSafetyIncidentsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, resolveOpenContestSafetyIncidents,
+		arg.ResolvedAt,
+		arg.Resolution,
+		arg.ResolvedBy,
+		arg.PausedSeconds,
+		arg.TenantID,
+		arg.ContestID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const setContestStatus = `-- name: SetContestStatus :one
+const resumeContestAfterSafetyPause = `-- name: ResumeContestAfterSafetyPause :one
 UPDATE contest
-SET status = $3, updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at, deleted_at
+SET end_at = end_at + ($1::double precision * INTERVAL '1 second'),
+    status = CASE
+        WHEN end_at + ($1::double precision * INTERVAL '1 second') <= $2::timestamptz THEN 5
+        WHEN freeze_minutes > 0 AND end_at + ($1::double precision * INTERVAL '1 second')
+             <= $2::timestamptz + freeze_minutes * INTERVAL '1 minute' THEN 4
+        ELSE 3
+    END,
+    safety_pause_started_at = NULL, safety_pause_event_id = '', updated_at = now()
+WHERE tenant_id = $3::bigint AND id = $4::bigint AND safety_pause_started_at IS NOT NULL AND status IN (3, 4, 5)
+RETURNING id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
 `
 
-type SetContestStatusParams struct {
-	TenantID int64 `json:"tenant_id"`
-	ID       int64 `json:"id"`
-	Status   int16 `json:"status"`
+type ResumeContestAfterSafetyPauseParams struct {
+	CompensatedSeconds float64            `json:"compensated_seconds"`
+	ResumedAt          pgtype.Timestamptz `json:"resumed_at"`
+	TenantID           int64              `json:"tenant_id"`
+	ContestID          int64              `json:"contest_id"`
 }
 
-func (q *Queries) SetContestStatus(ctx context.Context, arg SetContestStatusParams) (Contest, error) {
-	row := q.db.QueryRow(ctx, setContestStatus, arg.TenantID, arg.ID, arg.Status)
-	var i Contest
+type ResumeContestAfterSafetyPauseRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ResumeContestAfterSafetyPause(ctx context.Context, arg ResumeContestAfterSafetyPauseParams) (ResumeContestAfterSafetyPauseRow, error) {
+	row := q.db.QueryRow(ctx, resumeContestAfterSafetyPause,
+		arg.CompensatedSeconds,
+		arg.ResumedAt,
+		arg.TenantID,
+		arg.ContestID,
+	)
+	var i ResumeContestAfterSafetyPauseRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -3854,12 +4930,146 @@ func (q *Queries) SetContestStatus(ctx context.Context, arg SetContestStatusPara
 		&i.EndAt,
 		&i.FreezeMinutes,
 		&i.Status,
+		&i.SafetyPaused,
+		&i.SafetyPauseStartedAt,
+		&i.SafetyPauseEventID,
 		&i.IsLeaderboardPushPending,
 		&i.ArchiveLeaseToken,
 		&i.ArchiveLeaseUntil,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const retryFailedContestSafetyNotifications = `-- name: RetryFailedContestSafetyNotifications :execrows
+UPDATE contest_safety_notification
+SET attempt_count = 0, next_attempt_at = clock_timestamp()
+WHERE tenant_id = $1::bigint AND contest_id = $2::bigint
+  AND published_at IS NULL AND attempt_count >= $3::int
+`
+
+type RetryFailedContestSafetyNotificationsParams struct {
+	TenantID    int64 `json:"tenant_id"`
+	ContestID   int64 `json:"contest_id"`
+	MaxAttempts int32 `json:"max_attempts"`
+}
+
+func (q *Queries) RetryFailedContestSafetyNotifications(ctx context.Context, arg RetryFailedContestSafetyNotificationsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, retryFailedContestSafetyNotifications, arg.TenantID, arg.ContestID, arg.MaxAttempts)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const revokeContestAccessGrantsForSandbox = `-- name: RevokeContestAccessGrantsForSandbox :exec
+UPDATE contest_access_grant
+SET status = 2, grant_version = grant_version + 1
+WHERE tenant_id = $1 AND sandbox_id = $2 AND status = 1
+`
+
+type RevokeContestAccessGrantsForSandboxParams struct {
+	TenantID  int64 `json:"tenant_id"`
+	SandboxID int64 `json:"sandbox_id"`
+}
+
+func (q *Queries) RevokeContestAccessGrantsForSandbox(ctx context.Context, arg RevokeContestAccessGrantsForSandboxParams) error {
+	_, err := q.db.Exec(ctx, revokeContestAccessGrantsForSandbox, arg.TenantID, arg.SandboxID)
+	return err
+}
+
+const setBattleRating = `-- name: SetBattleRating :execrows
+INSERT INTO battle_rating (tenant_id, contest_id, team_id, score)
+SELECT c.tenant_id, c.id, t.id, $1::float8
+FROM contest c
+JOIN team t ON (t.tenant_id, t.contest_id) = (c.tenant_id, c.id) AND t.id = $2
+WHERE c.tenant_id = $3 AND c.id = $4 AND c.mode = 2
+ON CONFLICT (tenant_id, contest_id, team_id) DO UPDATE SET score = EXCLUDED.score
+`
+
+type SetBattleRatingParams struct {
+	Score     float64 `json:"score"`
+	TeamID    int64   `json:"team_id"`
+	TenantID  int64   `json:"tenant_id"`
+	ContestID int64   `json:"contest_id"`
+}
+
+func (q *Queries) SetBattleRating(ctx context.Context, arg SetBattleRatingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setBattleRating,
+		arg.Score,
+		arg.TeamID,
+		arg.TenantID,
+		arg.ContestID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setContestStatus = `-- name: SetContestStatus :one
+UPDATE contest
+SET status = $3, updated_at = now()
+WHERE tenant_id = $1 AND id = $2  AND safety_pause_started_at IS NULL
+RETURNING id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
+`
+
+type SetContestStatusParams struct {
+	TenantID int64 `json:"tenant_id"`
+	ID       int64 `json:"id"`
+	Status   int16 `json:"status"`
+}
+
+type SetContestStatusRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) SetContestStatus(ctx context.Context, arg SetContestStatusParams) (SetContestStatusRow, error) {
+	row := q.db.QueryRow(ctx, setContestStatus, arg.TenantID, arg.ID, arg.Status)
+	var i SetContestStatusRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.OrganizerID,
+		&i.Name,
+		&i.Mode,
+		&i.MatchMode,
+		&i.TeamMode,
+		&i.SignupStart,
+		&i.SignupEnd,
+		&i.StartAt,
+		&i.EndAt,
+		&i.FreezeMinutes,
+		&i.Status,
+		&i.SafetyPaused,
+		&i.SafetyPauseStartedAt,
+		&i.SafetyPauseEventID,
+		&i.IsLeaderboardPushPending,
+		&i.ArchiveLeaseToken,
+		&i.ArchiveLeaseUntil,
+		&i.CreatedAt,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -3869,21 +5079,19 @@ UPDATE vuln_problem
 SET prevalidate_status = $3,
     prevalidate_detail = $4,
     composition_digest = $5,
-    composition_snapshot = $6,
     updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
-WHERE tenant_id = $1 AND id = $2 AND status = 1
-  AND updated_at = $7::timestamptz
-RETURNING id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, composition_snapshot, content_item_code, content_item_version, status, created_at, updated_at
+WHERE tenant_id = $1 AND id = $2 AND content_item_id IS NULL
+  AND updated_at = $6::timestamptz
+RETURNING id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, content_item_id, updated_at
 `
 
 type SetVulnProblemPrevalidateParams struct {
-	TenantID            int64              `json:"tenant_id"`
-	ID                  int64              `json:"id"`
-	PrevalidateStatus   int16              `json:"prevalidate_status"`
-	PrevalidateDetail   []byte             `json:"prevalidate_detail"`
-	CompositionDigest   pgtype.Text        `json:"composition_digest"`
-	CompositionSnapshot []byte             `json:"composition_snapshot"`
-	ExpectedUpdatedAt   pgtype.Timestamptz `json:"expected_updated_at"`
+	TenantID          int64              `json:"tenant_id"`
+	ID                int64              `json:"id"`
+	PrevalidateStatus int16              `json:"prevalidate_status"`
+	PrevalidateDetail []byte             `json:"prevalidate_detail"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	ExpectedUpdatedAt pgtype.Timestamptz `json:"expected_updated_at"`
 }
 
 func (q *Queries) SetVulnProblemPrevalidate(ctx context.Context, arg SetVulnProblemPrevalidateParams) (VulnProblem, error) {
@@ -3893,7 +5101,6 @@ func (q *Queries) SetVulnProblemPrevalidate(ctx context.Context, arg SetVulnProb
 		arg.PrevalidateStatus,
 		arg.PrevalidateDetail,
 		arg.CompositionDigest,
-		arg.CompositionSnapshot,
 		arg.ExpectedUpdatedAt,
 	)
 	var i VulnProblem
@@ -3909,11 +5116,7 @@ func (q *Queries) SetVulnProblemPrevalidate(ctx context.Context, arg SetVulnProb
 		&i.PrevalidateStatus,
 		&i.PrevalidateDetail,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
-		&i.ContentItemCode,
-		&i.ContentItemVersion,
-		&i.Status,
-		&i.CreatedAt,
+		&i.ContentItemID,
 		&i.UpdatedAt,
 	)
 	return i, err
@@ -3922,51 +5125,80 @@ func (q *Queries) SetVulnProblemPrevalidate(ctx context.Context, arg SetVulnProb
 const startBattleMatch = `-- name: StartBattleMatch :one
 WITH current_lease AS MATERIALIZED (
     SELECT owned.id, owned.lease_until
-    FROM battle_match AS owned
+    FROM contest c
+    JOIN battle_match AS owned ON owned.tenant_id = c.tenant_id AND owned.contest_id = c.id
     WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $5
-    FOR UPDATE OF owned
+      AND c.safety_pause_started_at IS NULL
+    FOR UPDATE OF c, owned
 )
 UPDATE battle_match AS t
-SET sandbox_ref = $3,
-    judge_task_ref = $4,
+SET sandbox_id = $3,
+    judge_task_id = $4,
     status = 2,
     lease_token = '',
     lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.contest_id, t.problem_id, t.entry_a_id, t.entry_b_id, t.source_ref, t.scope_ref, t.sandbox_ref, t.judge_task_ref, t.result, t.score_delta, t.replay_ref, t.status, t.matched_at, t.finished_at, t.lease_token, t.lease_until, t.attempt_count, t.finalized_at
+RETURNING t.id, t.tenant_id, t.contest_id, t.problem_seq, t.entry_a_id, t.entry_b_id, t.sandbox_id, t.judge_task_id, t.result, t.rating_a_before, t.rating_b_before, t.rating_delta, t.k_factor, t.replay_ref, t.status, t.matched_at, t.finished_at, t.lease_token, t.lease_until, t.attempt_count, t.finalized_at, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=t.tenant_id AND e.id=t.entry_a_id)::bigint AS team_a_id, (SELECT e.team_id FROM battle_entry e WHERE e.tenant_id=t.tenant_id AND e.id=t.entry_b_id)::bigint AS team_b_id
 `
 
 type StartBattleMatchParams struct {
-	TenantID     int64       `json:"tenant_id"`
-	ID           int64       `json:"id"`
-	SandboxRef   pgtype.Text `json:"sandbox_ref"`
-	JudgeTaskRef pgtype.Text `json:"judge_task_ref"`
-	LeaseToken   string      `json:"lease_token"`
+	TenantID    int64       `json:"tenant_id"`
+	ID          int64       `json:"id"`
+	SandboxID   pgtype.Int8 `json:"sandbox_id"`
+	JudgeTaskID pgtype.Int8 `json:"judge_task_id"`
+	LeaseToken  string      `json:"lease_token"`
 }
 
-func (q *Queries) StartBattleMatch(ctx context.Context, arg StartBattleMatchParams) (BattleMatch, error) {
+type StartBattleMatchRow struct {
+	ID            int64              `json:"id"`
+	TenantID      int64              `json:"tenant_id"`
+	ContestID     int64              `json:"contest_id"`
+	ProblemSeq    int32              `json:"problem_seq"`
+	EntryAID      int64              `json:"entry_a_id"`
+	EntryBID      int64              `json:"entry_b_id"`
+	SandboxID     pgtype.Int8        `json:"sandbox_id"`
+	JudgeTaskID   pgtype.Int8        `json:"judge_task_id"`
+	Result        pgtype.Int2        `json:"result"`
+	RatingABefore pgtype.Float8      `json:"rating_a_before"`
+	RatingBBefore pgtype.Float8      `json:"rating_b_before"`
+	RatingDelta   pgtype.Float8      `json:"rating_delta"`
+	KFactor       pgtype.Float8      `json:"k_factor"`
+	ReplayRef     pgtype.Text        `json:"replay_ref"`
+	Status        int16              `json:"status"`
+	MatchedAt     pgtype.Timestamptz `json:"matched_at"`
+	FinishedAt    pgtype.Timestamptz `json:"finished_at"`
+	LeaseToken    string             `json:"lease_token"`
+	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
+	AttemptCount  int32              `json:"attempt_count"`
+	FinalizedAt   pgtype.Timestamptz `json:"finalized_at"`
+	TeamAID       int64              `json:"team_a_id"`
+	TeamBID       int64              `json:"team_b_id"`
+}
+
+func (q *Queries) StartBattleMatch(ctx context.Context, arg StartBattleMatchParams) (StartBattleMatchRow, error) {
 	row := q.db.QueryRow(ctx, startBattleMatch,
 		arg.TenantID,
 		arg.ID,
-		arg.SandboxRef,
-		arg.JudgeTaskRef,
+		arg.SandboxID,
+		arg.JudgeTaskID,
 		arg.LeaseToken,
 	)
-	var i BattleMatch
+	var i StartBattleMatchRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.EntryAID,
 		&i.EntryBID,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.SandboxRef,
-		&i.JudgeTaskRef,
+		&i.SandboxID,
+		&i.JudgeTaskID,
 		&i.Result,
-		&i.ScoreDelta,
+		&i.RatingABefore,
+		&i.RatingBBefore,
+		&i.RatingDelta,
+		&i.KFactor,
 		&i.ReplayRef,
 		&i.Status,
 		&i.MatchedAt,
@@ -3975,42 +5207,29 @@ func (q *Queries) StartBattleMatch(ctx context.Context, arg StartBattleMatchPara
 		&i.LeaseUntil,
 		&i.AttemptCount,
 		&i.FinalizedAt,
+		&i.TeamAID,
+		&i.TeamBID,
 	)
 	return i, err
 }
 
-const sumTeamSolvedScore = `-- name: SumTeamSolvedScore :one
-SELECT GREATEST(COALESCE(SUM(best.score), 0) - COALESCE((
-           SELECT SUM((cr.evidence->>'penalty_score')::numeric)
-           FROM cheat_record cr
-           WHERE cr.tenant_id = $1 AND cr.contest_id = $2 AND cr.team_id = $3 AND cr.action = 2
-       ), 0), 0)::float8 AS score,
-       COUNT(*)::int AS solved_count, MAX(best.submitted_at)::timestamptz AS last_solve_at
-FROM (
-    SELECT DISTINCT ON (problem_id) problem_id, score, submitted_at
-    FROM solve_submission
-    WHERE tenant_id = $1 AND contest_id = $2 AND team_id = $3 AND passed = true
-    ORDER BY problem_id, score DESC, submitted_at ASC
-) best
+const supersedeBattleMatchForReplay = `-- name: SupersedeBattleMatchForReplay :execrows
+UPDATE battle_match
+SET status = 5, finished_at = clock_timestamp(), lease_token = '', lease_until = NULL
+WHERE tenant_id = $1::bigint AND id = $2::bigint AND status IN (1, 2)
 `
 
-type SumTeamSolvedScoreParams struct {
-	TenantID  int64 `json:"tenant_id"`
-	ContestID int64 `json:"contest_id"`
-	TeamID    int64 `json:"team_id"`
+type SupersedeBattleMatchForReplayParams struct {
+	TenantID int64 `json:"tenant_id"`
+	MatchID  int64 `json:"match_id"`
 }
 
-type SumTeamSolvedScoreRow struct {
-	Score       float64            `json:"score"`
-	SolvedCount int32              `json:"solved_count"`
-	LastSolveAt pgtype.Timestamptz `json:"last_solve_at"`
-}
-
-func (q *Queries) SumTeamSolvedScore(ctx context.Context, arg SumTeamSolvedScoreParams) (SumTeamSolvedScoreRow, error) {
-	row := q.db.QueryRow(ctx, sumTeamSolvedScore, arg.TenantID, arg.ContestID, arg.TeamID)
-	var i SumTeamSolvedScoreRow
-	err := row.Scan(&i.Score, &i.SolvedCount, &i.LastSolveAt)
-	return i, err
+func (q *Queries) SupersedeBattleMatchForReplay(ctx context.Context, arg SupersedeBattleMatchForReplayParams) (int64, error) {
+	result, err := q.db.Exec(ctx, supersedeBattleMatchForReplay, arg.TenantID, arg.MatchID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateContest = `-- name: UpdateContest :one
@@ -4025,8 +5244,8 @@ SET name = $3,
     end_at = $10,
     freeze_minutes = $11,
     updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND status IN (1, 2) AND deleted_at IS NULL
-RETURNING id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at, deleted_at
+WHERE tenant_id = $1 AND id = $2 AND status IN (1, 2)
+RETURNING id, tenant_id, organizer_id, name, mode, match_mode, team_mode, signup_start, signup_end, start_at, end_at, freeze_minutes, status, (safety_pause_started_at IS NOT NULL)::boolean AS safety_paused, safety_pause_started_at, safety_pause_event_id, is_leaderboard_push_pending, archive_lease_token, archive_lease_until, created_at, updated_at
 `
 
 type UpdateContestParams struct {
@@ -4043,7 +5262,31 @@ type UpdateContestParams struct {
 	FreezeMinutes int32              `json:"freeze_minutes"`
 }
 
-func (q *Queries) UpdateContest(ctx context.Context, arg UpdateContestParams) (Contest, error) {
+type UpdateContestRow struct {
+	ID                       int64              `json:"id"`
+	TenantID                 int64              `json:"tenant_id"`
+	OrganizerID              int64              `json:"organizer_id"`
+	Name                     string             `json:"name"`
+	Mode                     int16              `json:"mode"`
+	MatchMode                pgtype.Int2        `json:"match_mode"`
+	TeamMode                 int16              `json:"team_mode"`
+	SignupStart              pgtype.Timestamptz `json:"signup_start"`
+	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
+	StartAt                  pgtype.Timestamptz `json:"start_at"`
+	EndAt                    pgtype.Timestamptz `json:"end_at"`
+	FreezeMinutes            int32              `json:"freeze_minutes"`
+	Status                   int16              `json:"status"`
+	SafetyPaused             bool               `json:"safety_paused"`
+	SafetyPauseStartedAt     pgtype.Timestamptz `json:"safety_pause_started_at"`
+	SafetyPauseEventID       string             `json:"safety_pause_event_id"`
+	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
+	ArchiveLeaseToken        string             `json:"archive_lease_token"`
+	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) UpdateContest(ctx context.Context, arg UpdateContestParams) (UpdateContestRow, error) {
 	row := q.db.QueryRow(ctx, updateContest,
 		arg.TenantID,
 		arg.ID,
@@ -4057,7 +5300,7 @@ func (q *Queries) UpdateContest(ctx context.Context, arg UpdateContestParams) (C
 		arg.EndAt,
 		arg.FreezeMinutes,
 	)
-	var i Contest
+	var i UpdateContestRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -4072,35 +5315,40 @@ func (q *Queries) UpdateContest(ctx context.Context, arg UpdateContestParams) (C
 		&i.EndAt,
 		&i.FreezeMinutes,
 		&i.Status,
+		&i.SafetyPaused,
+		&i.SafetyPauseStartedAt,
+		&i.SafetyPauseEventID,
 		&i.IsLeaderboardPushPending,
 		&i.ArchiveLeaseToken,
 		&i.ArchiveLeaseUntil,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const updateSolveSubmissionResult = `-- name: UpdateSolveSubmissionResult :one
 UPDATE solve_submission
-SET passed = $3,
-    score = $4
-WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, contest_id, problem_id, team_id, submitter_tenant_id, submitter_id, content_ref, source_ref, scope_ref, judge_task_ref, passed, score, sandbox_ref, submitted_at
+SET judge_status = $3,
+    passed = $4,
+    score = $5
+WHERE tenant_id = $1 AND id = $2 AND judge_status = 1
+RETURNING id, tenant_id, contest_id, problem_seq, team_id, submitter_tenant_id, submitter_id, content_ref, judge_task_id, judge_status, passed, score, sandbox_id, submitted_at
 `
 
 type UpdateSolveSubmissionResultParams struct {
-	TenantID int64 `json:"tenant_id"`
-	ID       int64 `json:"id"`
-	Passed   bool  `json:"passed"`
-	Score    int32 `json:"score"`
+	TenantID    int64 `json:"tenant_id"`
+	ID          int64 `json:"id"`
+	JudgeStatus int16 `json:"judge_status"`
+	Passed      bool  `json:"passed"`
+	Score       int32 `json:"score"`
 }
 
 func (q *Queries) UpdateSolveSubmissionResult(ctx context.Context, arg UpdateSolveSubmissionResultParams) (SolveSubmission, error) {
 	row := q.db.QueryRow(ctx, updateSolveSubmissionResult,
 		arg.TenantID,
 		arg.ID,
+		arg.JudgeStatus,
 		arg.Passed,
 		arg.Score,
 	)
@@ -4109,17 +5357,16 @@ func (q *Queries) UpdateSolveSubmissionResult(ctx context.Context, arg UpdateSol
 		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ProblemID,
+		&i.ProblemSeq,
 		&i.TeamID,
 		&i.SubmitterTenantID,
 		&i.SubmitterID,
 		&i.ContentRef,
-		&i.SourceRef,
-		&i.ScopeRef,
-		&i.JudgeTaskRef,
+		&i.JudgeTaskID,
+		&i.JudgeStatus,
 		&i.Passed,
 		&i.Score,
-		&i.SandboxRef,
+		&i.SandboxID,
 		&i.SubmittedAt,
 	)
 	return i, err
@@ -4136,13 +5383,11 @@ SET source_id = $1::bigint,
     prevalidate_status = 1,
     prevalidate_detail = '{}'::jsonb,
     composition_digest = NULL,
-    composition_snapshot = NULL,
-    content_item_code = NULL,
-    content_item_version = NULL,
+    content_item_id = NULL,
     updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
-WHERE tenant_id = $7 AND id = $8 AND status = 1
+WHERE tenant_id = $7 AND id = $8 AND content_item_id IS NULL
   AND updated_at = $9::timestamptz
-RETURNING id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, composition_snapshot, content_item_code, content_item_version, status, created_at, updated_at
+RETURNING id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, content_item_id, updated_at
 `
 
 type UpdateVulnProblemParams struct {
@@ -4182,19 +5427,15 @@ func (q *Queries) UpdateVulnProblem(ctx context.Context, arg UpdateVulnProblemPa
 		&i.PrevalidateStatus,
 		&i.PrevalidateDetail,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
-		&i.ContentItemCode,
-		&i.ContentItemVersion,
-		&i.Status,
-		&i.CreatedAt,
+		&i.ContentItemID,
 		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const upsertContestAccessGrant = `-- name: UpsertContestAccessGrant :one
-INSERT INTO contest_access_grant (id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, 1, $10, now(), now())
+INSERT INTO contest_access_grant (id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, 1, $10)
 ON CONFLICT (tenant_id, sandbox_id, member_tenant_id, member_account_id) DO UPDATE
 SET capabilities = EXCLUDED.capabilities,
     source_ref = EXCLUDED.source_ref,
@@ -4205,9 +5446,8 @@ SET capabilities = EXCLUDED.capabilities,
         ELSE contest_access_grant.grant_version
     END,
     status = 1,
-    expires_at = EXCLUDED.expires_at,
-    updated_at = now()
-RETURNING id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at, created_at, updated_at
+    expires_at = EXCLUDED.expires_at
+RETURNING id, tenant_id, contest_id, team_id, sandbox_id, member_tenant_id, member_account_id, capabilities, source_ref, grant_version, status, expires_at
 `
 
 type UpsertContestAccessGrantParams struct {
@@ -4218,7 +5458,7 @@ type UpsertContestAccessGrantParams struct {
 	SandboxID       int64              `json:"sandbox_id"`
 	MemberTenantID  int64              `json:"member_tenant_id"`
 	MemberAccountID int64              `json:"member_account_id"`
-	Capabilities    []byte             `json:"capabilities"`
+	Capabilities    []string           `json:"capabilities"`
 	SourceRef       string             `json:"source_ref"`
 	ExpiresAt       pgtype.Timestamptz `json:"expires_at"`
 }
@@ -4251,98 +5491,99 @@ func (q *Queries) UpsertContestAccessGrant(ctx context.Context, arg UpsertContes
 		&i.GrantVersion,
 		&i.Status,
 		&i.ExpiresAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const upsertContestProblem = `-- name: UpsertContestProblem :one
-INSERT INTO contest_problem (id, tenant_id, contest_id, item_code, item_version, score, dynamic_score, battle_rule, seq, composition_digest, composition_snapshot)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-ON CONFLICT (tenant_id, contest_id, item_code, item_version) DO UPDATE
+INSERT INTO contest_problem (tenant_id, contest_id, item_id, score, min_score, decay_per_solve, battle_rule, seq, composition_digest)
+VALUES ($1, $2, $3, $4, $8::int, $9::int, $5, $6, $7)
+ON CONFLICT (tenant_id, contest_id, item_id) DO UPDATE
 SET score = EXCLUDED.score,
-    dynamic_score = EXCLUDED.dynamic_score,
+    min_score = EXCLUDED.min_score,
+    decay_per_solve = EXCLUDED.decay_per_solve,
     battle_rule = EXCLUDED.battle_rule,
     seq = EXCLUDED.seq,
-    composition_digest = EXCLUDED.composition_digest,
-    composition_snapshot = EXCLUDED.composition_snapshot
-RETURNING id, tenant_id, contest_id, item_code, item_version, score, dynamic_score, battle_rule, seq, composition_digest, composition_snapshot
+    composition_digest = EXCLUDED.composition_digest
+RETURNING tenant_id, contest_id, item_id, score, min_score, decay_per_solve, battle_rule, seq, composition_digest
 `
 
 type UpsertContestProblemParams struct {
-	ID                  int64       `json:"id"`
-	TenantID            int64       `json:"tenant_id"`
-	ContestID           int64       `json:"contest_id"`
-	ItemCode            string      `json:"item_code"`
-	ItemVersion         string      `json:"item_version"`
-	Score               int32       `json:"score"`
-	DynamicScore        []byte      `json:"dynamic_score"`
-	BattleRule          pgtype.Int2 `json:"battle_rule"`
-	Seq                 int32       `json:"seq"`
-	CompositionDigest   pgtype.Text `json:"composition_digest"`
-	CompositionSnapshot []byte      `json:"composition_snapshot"`
+	TenantID          int64       `json:"tenant_id"`
+	ContestID         int64       `json:"contest_id"`
+	ItemID            int64       `json:"item_id"`
+	Score             int32       `json:"score"`
+	BattleRule        pgtype.Int2 `json:"battle_rule"`
+	Seq               int32       `json:"seq"`
+	CompositionDigest pgtype.Text `json:"composition_digest"`
+	MinScore          pgtype.Int4 `json:"min_score"`
+	DecayPerSolve     pgtype.Int4 `json:"decay_per_solve"`
 }
 
 func (q *Queries) UpsertContestProblem(ctx context.Context, arg UpsertContestProblemParams) (ContestProblem, error) {
 	row := q.db.QueryRow(ctx, upsertContestProblem,
-		arg.ID,
 		arg.TenantID,
 		arg.ContestID,
-		arg.ItemCode,
-		arg.ItemVersion,
+		arg.ItemID,
 		arg.Score,
-		arg.DynamicScore,
 		arg.BattleRule,
 		arg.Seq,
 		arg.CompositionDigest,
-		arg.CompositionSnapshot,
+		arg.MinScore,
+		arg.DecayPerSolve,
 	)
 	var i ContestProblem
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
-		&i.ItemCode,
-		&i.ItemVersion,
+		&i.ItemID,
 		&i.Score,
-		&i.DynamicScore,
+		&i.MinScore,
+		&i.DecayPerSolve,
 		&i.BattleRule,
 		&i.Seq,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 	)
 	return i, err
 }
 
 const upsertLadderSnapshot = `-- name: UpsertLadderSnapshot :one
-INSERT INTO contest_ladder_snapshot (id, tenant_id, contest_id, snapshot_status, ranking, generated_at)
-VALUES ($1, $2, $3, $4, $5, now())
-ON CONFLICT (tenant_id, contest_id, snapshot_status) DO UPDATE
-SET ranking = EXCLUDED.ranking,
-    generated_at = now()
-RETURNING id, tenant_id, contest_id, snapshot_status, ranking, generated_at
+UPDATE contest
+SET frozen_ranking = CASE WHEN $1::smallint = 4 THEN $2::jsonb ELSE frozen_ranking END,
+    frozen_at = CASE WHEN $1::smallint = 4 THEN now() ELSE frozen_at END,
+    archived_ranking = CASE WHEN $1::smallint = 6 THEN $2::jsonb ELSE archived_ranking END,
+    archived_at = CASE WHEN $1::smallint = 6 THEN now() ELSE archived_at END
+WHERE tenant_id = $3 AND id = $4
+  AND $1::smallint IN (4, 6)
+RETURNING tenant_id, id AS contest_id, $1::smallint AS snapshot_status,
+       (CASE WHEN $1::smallint = 4 THEN frozen_ranking ELSE archived_ranking END)::jsonb AS ranking,
+       (CASE WHEN $1::smallint = 4 THEN frozen_at ELSE archived_at END)::timestamptz AS generated_at
 `
 
 type UpsertLadderSnapshotParams struct {
-	ID             int64  `json:"id"`
-	TenantID       int64  `json:"tenant_id"`
-	ContestID      int64  `json:"contest_id"`
 	SnapshotStatus int16  `json:"snapshot_status"`
 	Ranking        []byte `json:"ranking"`
+	TenantID       int64  `json:"tenant_id"`
+	ContestID      int64  `json:"contest_id"`
 }
 
-func (q *Queries) UpsertLadderSnapshot(ctx context.Context, arg UpsertLadderSnapshotParams) (ContestLadderSnapshot, error) {
+type UpsertLadderSnapshotRow struct {
+	TenantID       int64              `json:"tenant_id"`
+	ContestID      int64              `json:"contest_id"`
+	SnapshotStatus int16              `json:"snapshot_status"`
+	Ranking        []byte             `json:"ranking"`
+	GeneratedAt    pgtype.Timestamptz `json:"generated_at"`
+}
+
+func (q *Queries) UpsertLadderSnapshot(ctx context.Context, arg UpsertLadderSnapshotParams) (UpsertLadderSnapshotRow, error) {
 	row := q.db.QueryRow(ctx, upsertLadderSnapshot,
-		arg.ID,
-		arg.TenantID,
-		arg.ContestID,
 		arg.SnapshotStatus,
 		arg.Ranking,
+		arg.TenantID,
+		arg.ContestID,
 	)
-	var i ContestLadderSnapshot
+	var i UpsertLadderSnapshotRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.ContestID,
 		&i.SnapshotStatus,
@@ -4353,8 +5594,8 @@ func (q *Queries) UpsertLadderSnapshot(ctx context.Context, arg UpsertLadderSnap
 }
 
 const upsertVulnProblem = `-- name: UpsertVulnProblem :one
-INSERT INTO vuln_problem (id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, content_item_code, content_item_version, status, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, '{}'::jsonb, NULL, NULL, 1, now(), now())
+INSERT INTO vuln_problem (id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, content_item_id, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, '{}'::jsonb, NULL, now())
 ON CONFLICT (tenant_id, COALESCE(source_id, 0), external_ref) DO UPDATE
 SET title = EXCLUDED.title,
     level = EXCLUDED.level,
@@ -4363,12 +5604,10 @@ SET title = EXCLUDED.title,
     prevalidate_status = 1,
     prevalidate_detail = '{}'::jsonb,
     composition_digest = NULL,
-    composition_snapshot = NULL,
-    content_item_code = NULL,
-    content_item_version = NULL,
+    content_item_id = NULL,
     updated_at = GREATEST(clock_timestamp(), vuln_problem.updated_at + interval '1 microsecond')
-WHERE vuln_problem.status = 1
-RETURNING id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, composition_snapshot, content_item_code, content_item_version, status, created_at, updated_at
+WHERE vuln_problem.content_item_id IS NULL
+RETURNING id, tenant_id, source_id, external_ref, title, level, runtime_mode, draft_body, prevalidate_status, prevalidate_detail, composition_digest, content_item_id, updated_at
 `
 
 type UpsertVulnProblemParams struct {
@@ -4406,28 +5645,23 @@ func (q *Queries) UpsertVulnProblem(ctx context.Context, arg UpsertVulnProblemPa
 		&i.PrevalidateStatus,
 		&i.PrevalidateDetail,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
-		&i.ContentItemCode,
-		&i.ContentItemVersion,
-		&i.Status,
-		&i.CreatedAt,
+		&i.ContentItemID,
 		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const upsertVulnSource = `-- name: UpsertVulnSource :one
-INSERT INTO vuln_source (id, tenant_id, type, name, config, default_level, enabled, last_sync_at, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, now(), now())
+INSERT INTO vuln_source (id, tenant_id, type, name, config, default_level, enabled, last_sync_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)
 ON CONFLICT (id) DO UPDATE
 SET type = EXCLUDED.type,
     name = EXCLUDED.name,
     config = EXCLUDED.config,
     default_level = EXCLUDED.default_level,
-    enabled = EXCLUDED.enabled,
-    updated_at = now()
+    enabled = EXCLUDED.enabled
 WHERE vuln_source.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id
-RETURNING id, tenant_id, type, name, config, default_level, enabled, last_sync_at, created_at, updated_at
+RETURNING id, tenant_id, type, name, config, default_level, enabled, last_sync_at
 `
 
 type UpsertVulnSourceParams struct {
@@ -4460,8 +5694,6 @@ func (q *Queries) UpsertVulnSource(ctx context.Context, arg UpsertVulnSourcePara
 		&i.DefaultLevel,
 		&i.Enabled,
 		&i.LastSyncAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }

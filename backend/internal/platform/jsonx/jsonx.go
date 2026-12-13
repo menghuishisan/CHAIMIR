@@ -4,8 +4,8 @@ package jsonx
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
-	"io"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"math"
 	"strconv"
 	"strings"
@@ -23,15 +23,27 @@ func RawMessage(data []byte) json.RawMessage {
 	return json.RawMessage(bytes.Clone(data))
 }
 
-// EncodeLineBytes 将结构化输入编码为一行 JSON,用于受控命令 stdin。
-func EncodeLineBytes(v any) ([]byte, error) {
+// MarshalDeterministic 使用平台统一选项编码确定性 JSON 字节。
+func MarshalDeterministic(v any) ([]byte, error) {
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(true)
-	if err := enc.Encode(v); err != nil {
+	if err := jsonv2.MarshalWrite(&buf, v,
+		jsonv2.Deterministic(true),
+		jsonv2.FormatNilMapAsNull(true),
+		jsonv2.FormatNilSliceAsNull(true),
+		jsontext.EscapeForHTML(true),
+	); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// EncodeLineBytes 将结构化输入编码为确定性单行 JSON,用于受控命令 stdin。
+func EncodeLineBytes(v any) ([]byte, error) {
+	data, err := MarshalDeterministic(v)
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
 }
 
 // ObjectBytes 将 JSON 对象序列化为数据库字节;nil 对象统一按空对象保存。
@@ -49,6 +61,9 @@ func AnyBytes(v any, marshalErr *apperr.Error) ([]byte, error) {
 	}
 	data, err := json.Marshal(v)
 	if err != nil {
+		if marshalErr == nil {
+			return nil, err
+		}
 		return nil, marshalErr.WithCause(err)
 	}
 	return data, nil
@@ -60,34 +75,13 @@ func ObjectMapStrict(data []byte) (map[string]any, error) {
 		return map[string]any{}, nil
 	}
 	var out map[string]any
-	if err := DecodeStrict(data, &out); err != nil {
+	if err := jsonvalue.Decode(data, &out); err != nil {
 		return nil, err
 	}
 	if out == nil {
 		return map[string]any{}, nil
 	}
 	return out, nil
-}
-
-// DecodeStrict 解析单个 JSON 值到目标，动态数值保留为 json.Number。
-func DecodeStrict(data []byte, out any) error {
-	if len(data) == 0 {
-		return nil
-	}
-	return decodeStrict(data, out, false)
-}
-
-// DecodeStrictKnownFields 解析 JSON 到指定目标,并拒绝结构体中未声明的字段。
-func DecodeStrictKnownFields(data []byte, out any) error {
-	if len(data) == 0 {
-		return nil
-	}
-	return decodeStrict(data, out, true)
-}
-
-// Valid 判断输入是否为合法 JSON,用于只需要结构合法性、不需要落地解析的边界校验。
-func Valid(data []byte) bool {
-	return json.Valid(data)
 }
 
 // CloneObjectStrict 对 JSON 对象做深拷贝;不可序列化时显式返回错误。
@@ -220,10 +214,16 @@ func int64Scalar(v any) (int64, bool) {
 func float64Scalar(v any) (float64, bool) {
 	switch val := v.(type) {
 	case float64:
-		return val, isFiniteFloat64(val)
+		if !isFiniteFloat64(val) {
+			return 0, false
+		}
+		return val, true
 	case float32:
 		converted := float64(val)
-		return converted, isFiniteFloat64(converted)
+		if !isFiniteFloat64(converted) {
+			return 0, false
+		}
+		return converted, true
 	case int:
 		return float64(val), true
 	case int16:
@@ -234,10 +234,16 @@ func float64Scalar(v any) (float64, bool) {
 		return float64(val), true
 	case json.Number:
 		parsed, err := val.Float64()
-		return parsed, err == nil && isFiniteFloat64(parsed)
+		if err != nil || !isFiniteFloat64(parsed) {
+			return 0, false
+		}
+		return parsed, true
 	case string:
 		n, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
-		return n, err == nil && isFiniteFloat64(n)
+		if err != nil || !isFiniteFloat64(n) {
+			return 0, false
+		}
+		return n, true
 	default:
 		return 0, false
 	}
@@ -302,24 +308,4 @@ func StringMapFromAny(v any) map[string]string {
 		}
 	}
 	return out
-}
-
-// decodeStrict 使用标准 decoder 统一强校验 JSON,拒绝未知字段可选,并拒绝尾随非空 JSON token。
-func decodeStrict(data []byte, out any, knownFields bool) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	if knownFields {
-		dec.DisallowUnknownFields()
-	}
-	if err := dec.Decode(out); err != nil {
-		return err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		if err == nil {
-			return fmt.Errorf("JSON 包含尾随内容")
-		}
-		return err
-	}
-	return nil
 }

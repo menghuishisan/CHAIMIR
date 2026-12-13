@@ -27,8 +27,10 @@ upstream:
 data_driven: true
 capabilities:
   provides:
-    - solidity-ide
-    - solidity-compilation
+    - name: solidity-ide
+      version: "1"
+    - name: solidity-compilation
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

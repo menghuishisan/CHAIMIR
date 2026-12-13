@@ -232,7 +232,7 @@ export default function SchoolAdminAlertsPage() {
               <Table
                 columns={columns}
                 data={page.list}
-                rowKey={(item) => item.id}
+                rowKey={(item) => `${item.student_id}:${item.semester_id}:${item.type}`}
                 elevated={false}
                 // <md 换行卡(§6.4.1 规则 3):学生名一行、预警原因与时间一行
                 mobileCard={(item) => ({

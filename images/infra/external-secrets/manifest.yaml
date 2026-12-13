@@ -43,8 +43,10 @@ build:
 data_driven: false
 capabilities:
   provides:
-    - external-secret-reconciliation
-    - secret-store-integration
+    - name: external-secret-reconciliation
+      version: "1"
+    - name: secret-store-integration
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

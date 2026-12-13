@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +25,7 @@ import (
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
+	"chaimir/internal/platform/jsonx"
 	platformk8s "chaimir/internal/platform/k8s"
 	platformredis "chaimir/internal/platform/redis"
 	"chaimir/internal/platform/storage"
@@ -68,6 +71,45 @@ func (s *previewRenewalBoundaryStore) RenewPreviewLease(ctx context.Context, _, 
 func (s *previewRenewalBoundaryStore) ReleasePreviewLease(context.Context, int64, int64, string) (int64, error) {
 	<-s.runDone
 	return 1, nil
+}
+
+func TestEncodeLineBytesUsesDeterministicJSONV2Line(t *testing.T) {
+	event := runnerEvent{Type: runnerNextTick, Source: runnerSourceUser, Seq: 1}
+	first := map[string]any{"z": []string(nil), "unsafe": "<&>", "events": []runnerEvent{event}, "a": map[string]any(nil)}
+	second := map[string]any{}
+	second["a"] = map[string]any(nil)
+	second["events"] = []runnerEvent{event}
+	second["unsafe"] = "<&>"
+	second["z"] = []string(nil)
+
+	encoded, err := jsonx.EncodeLineBytes(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reordered, err := jsonx.EncodeLineBytes(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(encoded, reordered) || !strings.HasSuffix(string(encoded), "\n") {
+		t.Fatalf("encoding is not stable newline-delimited JSON: %q / %q", encoded, reordered)
+	}
+	if !strings.Contains(string(encoded), `"unsafe":"\u003c\u0026\u003e"`) {
+		t.Fatalf("HTML-sensitive text was not escaped: %s", encoded)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("decode encoded line: %v", err)
+	}
+	if string(decoded["a"]) != "null" || string(decoded["z"]) != "null" {
+		t.Fatalf("nil map/slice representation changed: %s", encoded)
+	}
+	var events []map[string]json.RawMessage
+	if err := json.Unmarshal(decoded["events"], &events); err != nil || len(events) != 1 {
+		t.Fatalf("decode event payload: %#v, %v", events, err)
+	}
+	if _, exists := events[0]["payload"]; exists {
+		t.Fatalf("empty optional event payload was emitted: %s", encoded)
+	}
 }
 
 func TestPreviewExecutionJoinsRenewal(t *testing.T) {
@@ -294,9 +336,7 @@ func TestRuntimeProtocolRenderingAndCapacity(t *testing.T) {
 		t.Run(field, func(t *testing.T) {
 			broken := snapshot
 			state := make(map[string]any)
-			for key, value := range snapshot.State {
-				state[key] = value
-			}
+			maps.Copy(state, snapshot.State)
 			broken.State = state
 			switch field {
 			case "_trace":
@@ -345,7 +385,7 @@ func TestIsolatedEnvironmentCapacityIncludesArchivedAndTerminating(t *testing.T)
 						if err != nil {
 							t.Error(err)
 						}
-						existing := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "archived-replay", DeletionTimestamp: &metav1.Time{Time: time.Now()}, Labels: map[string]string{"chaimir.io/managed-by": "chaimir-backend", "chaimir.io/sim": "true", "chaimir.io/tenant-id": fmt.Sprint(tenantID), "chaimir.io/execution-scope": "90-replay"}}}
+						existing := corev1.Namespace{Name: "archived-replay", DeletionTimestamp: &metav1.Time{Time: time.Now()}, Labels: map[string]string{"chaimir.io/managed-by": "chaimir-backend", "chaimir.io/sim": "true", "chaimir.io/tenant-id": fmt.Sprint(tenantID), "chaimir.io/execution-scope": "90-replay"}}
 						list := corev1.NamespaceList{Items: []corev1.Namespace{}}
 						if selector.Matches(labels.Set(existing.Labels)) {
 							list.Items = append(list.Items, existing)
@@ -363,7 +403,7 @@ func TestIsolatedEnvironmentCapacityIncludesArchivedAndTerminating(t *testing.T)
 				adapter := &StdioJSONAdapter{k8s: client, cfg: config.SimBackendConfig{MaxConcurrentSessionsPerTenant: 1, SessionLeaseDurationSeconds: 60}, locker: executionLockFunc(func(ctx context.Context, _ string, _ time.Duration, run func(context.Context) error) error {
 					return run(ctx)
 				})}
-				err := adapter.prepareSession(context.Background(), SessionWithPackage{Session: Session{ID: 91, TenantID: tenantID, Status: status}}, &stdioJSONExecution{namespace: metav1.ObjectMeta{Name: "sim-new-run"}})
+				err := adapter.prepareSession(context.Background(), SessionWithPackage{ID: 91, TenantID: tenantID, Status: status}, &stdioJSONExecution{namespace: metav1.ObjectMeta{Name: "sim-new-run"}})
 				if !errors.Is(err, apperr.ErrSimBackendComputeUnavailable) || posts != 0 {
 					t.Fatalf("existing replay bypassed environment capacity: error=%v creates=%d", err, posts)
 				}
@@ -401,7 +441,7 @@ func TestArchivedExecutionScopeDoesNotBlockArchiveRetry(t *testing.T) {
 		}
 		return run(ctx)
 	})
-	session := SessionWithPackage{Session: Session{ID: 91, TenantID: 7, Status: SessionArchived}}
+	session := SessionWithPackage{ID: 91, TenantID: 7, Status: SessionArchived}
 	expectedScope = "91-replay"
 	if err := adapter.Serve(context.Background(), session, nil, nil); !errors.Is(err, stop) {
 		t.Fatal(err)
@@ -492,7 +532,7 @@ func TestIsolatedEnvironmentAllocationIsSerializedAcrossReplicas(t *testing.T) {
 		})
 		adapters[i] = &StdioJSONAdapter{k8s: client, locker: locker, cfg: config.SimBackendConfig{MaxConcurrentSessionsPerTenant: 1, SessionLeaseDurationSeconds: 60, PodReadyTimeoutSeconds: 1}, sandbox: config.SandboxConfig{ReadyPollIntervalSeconds: 1}}
 	}
-	session := SessionWithPackage{Session: Session{ID: 91, TenantID: 7, Status: SessionArchived}}
+	session := SessionWithPackage{ID: 91, TenantID: 7, Status: SessionArchived}
 	firstResult := make(chan error, 1)
 	go func() {
 		firstResult <- adapters[0].prepareSession(ctx, session, &stdioJSONExecution{namespace: metav1.ObjectMeta{Name: "first-replay"}})
@@ -538,7 +578,7 @@ func TestExecutionCleanupRetainsLeaseAndPreservesBothErrors(t *testing.T) {
 		}
 		var result any = corev1.NamespaceList{Items: []corev1.Namespace{}}
 		if r.URL.Path != "/api/v1/namespaces" {
-			result = corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/"), UID: "current-uid"}}
+			result = corev1.Namespace{Name: strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/"), UID: "current-uid"}
 		}
 		if err := json.NewEncoder(w).Encode(result); err != nil {
 			t.Error(err)
@@ -570,6 +610,124 @@ type streamAdapter struct {
 
 func (a streamAdapter) Serve(ctx context.Context, session SessionWithPackage, _ *ExecutionBundle, conn BackendConn) error {
 	return a.serve(ctx, session, conn)
+}
+
+func TestStreamCommandJSON(t *testing.T) {
+	hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: 2 * time.Second, WriteTimeout: time.Second, PingInterval: time.Second, ReadLimit: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, raw string
+		valid     bool
+	}{
+		{"precise", `{"type":"event","event_type":"select","payload":{"id":9007199254740993}}`, true},
+		{"unknown", `{"type":"step","other":1}`, false},
+		{"wrong case", `{"Type":"step"}`, false},
+		{"duplicate", `{"type":"event","payload":{"n":1,"n":2}}`, false},
+		{"trailing", `{"type":"step"} {}`, false},
+		{"utf8", "{\"type\":\"" + string([]byte{255}) + "\"}", false},
+		{"empty", "", false}, {"null", "null", false}, {"number", "42", false},
+		{"limit", `{"type":"step"}` + strings.Repeat(" ", 1024), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type outcome struct {
+				command BackendClientMessage
+				err     error
+				closed  bool
+			}
+			result := make(chan outcome, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := hub.ServeInteractive(w, r, func(socket *ws.Conn) error {
+					var command BackendClientMessage
+					err := socket.ReadJSONContext(socket.Context(), &command)
+					result <- outcome{command, err, socket.Context().Err() != nil}
+					return err
+				}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			if err := client.WriteMessage(websocket.TextMessage, []byte(tc.raw)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case got := <-result:
+				if (got.err == nil) != tc.valid || got.closed == tc.valid {
+					t.Fatalf("err=%v closed=%v", got.err, got.closed)
+				}
+				if tc.valid && got.command.Payload["id"] != json.Number("9007199254740993") {
+					t.Fatalf("imprecise command: %#v", got.command)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("message was not read")
+			}
+		})
+	}
+}
+
+func TestStreamReadCancellationPreservesCause(t *testing.T) {
+	for _, beforeRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("before_read=%v", beforeRead), func(t *testing.T) {
+			hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: time.Second, WriteTimeout: time.Second, PingInterval: time.Second, ReadLimit: 1024})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			cause := errors.New("execution lease revoked")
+			if beforeRead {
+				cancel(cause)
+			}
+			ready := make(chan struct{})
+			result := make(chan error, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := hub.ServeInteractive(w, r, func(socket *ws.Conn) error {
+					close(ready)
+					var command BackendClientMessage
+					err := socket.ReadJSONContext(ctx, &command)
+					if !errors.Is(err, cause) || !errors.Is(context.Cause(socket.Context()), cause) {
+						result <- fmt.Errorf("cancellation lost: read=%v connection=%v", err, context.Cause(socket.Context()))
+					} else {
+						result <- nil
+					}
+					return err
+				}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			client, response, err := websocket.DefaultDialer.Dial(strings.Replace(server.URL, "http://", "ws://", 1), nil)
+			if response != nil && response.Body != nil {
+				if err := response.Body.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := client.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			<-ready
+			cancel(cause)
+			select {
+			case err := <-result:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("cancelled stream kept waiting for input")
+			}
+		})
+	}
 }
 
 func TestStreamModeAndFrameAreDerivedFromCurrentSession(t *testing.T) {
@@ -843,9 +1001,9 @@ func TestExecutionCleanupCannotDeleteLaterOwnersResources(t *testing.T) {
 					if !strings.Contains(r.URL.Query().Get("labelSelector"), "chaimir.io/execution-scope=91") {
 						t.Error("cleanup escaped its session selector")
 					}
-					list := corev1.NamespaceList{TypeMeta: metav1.TypeMeta{Kind: "NamespaceList", APIVersion: "v1"}}
+					list := corev1.NamespaceList{Kind: "NamespaceList", APIVersion: "v1"}
 					for name, uid := range resources {
-						list.Items = append(list.Items, corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: uid, Labels: map[string]string{"chaimir.io/managed-by": "chaimir-backend", "chaimir.io/sim": "true", "chaimir.io/execution-scope": "91"}}})
+						list.Items = append(list.Items, corev1.Namespace{Name: name, UID: uid, Labels: map[string]string{"chaimir.io/managed-by": "chaimir-backend", "chaimir.io/sim": "true", "chaimir.io/execution-scope": "91"}})
 					}
 					if err := json.NewEncoder(w).Encode(list); err != nil {
 						t.Error(err)
@@ -883,7 +1041,7 @@ func TestExecutionCleanupCannotDeleteLaterOwnersResources(t *testing.T) {
 					}
 					return
 				}
-				if err := json.NewEncoder(w).Encode(corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: uid, Labels: map[string]string{"chaimir.io/managed-by": "chaimir-backend", "chaimir.io/sim": "true", "chaimir.io/execution-scope": "91"}}}); err != nil {
+				if err := json.NewEncoder(w).Encode(corev1.Namespace{Name: name, UID: uid, Labels: map[string]string{"chaimir.io/managed-by": "chaimir-backend", "chaimir.io/sim": "true", "chaimir.io/execution-scope": "91"}}); err != nil {
 					t.Error(err)
 				}
 			}))
@@ -961,7 +1119,7 @@ func TestArchivedSessionAuthorizationCanOnlyShrink(t *testing.T) {
 type archivedAuthorizationProbe struct {
 	Store
 	TxStore
-	eventbus.FanoutBus
+	eventbus.Bus
 	session   Session
 	locked    bool
 	published int
@@ -994,7 +1152,7 @@ func (s *archivedAuthorizationProbe) RevokeSessionSharedAccount(_ context.Contex
 	return []int64{s.session.ID}, nil
 }
 
-func (s *archivedAuthorizationProbe) PublishFanout(_ context.Context, subject string, payload any) error {
+func (s *archivedAuthorizationProbe) Publish(_ context.Context, subject string, payload any) error {
 	want := contracts.SimSessionChangedEvent{TenantID: s.session.TenantID, SessionID: s.session.ID}
 	if s.locked || subject != contracts.SubjectSimSessionChanged || payload != want {
 		return errors.New("authorization hint escaped commit or session ownership")
@@ -1040,7 +1198,7 @@ func TestSessionChangesCloseStreamsAcrossReplicasUsingCurrentState(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		svc := &Service{store: store, bus: bus.(eventbus.FanoutBus), wsHub: hub}
+		svc := &Service{store: store, bus: bus, wsHub: hub}
 		if err := RegisterEventSubscriptions(svc); err != nil {
 			t.Fatal(err)
 		}
@@ -1152,6 +1310,127 @@ func TestSessionChangesCloseStreamsAcrossReplicasUsingCurrentState(t *testing.T)
 	assertClosed(formerMember)
 }
 
+func TestDurableNotificationDeliverySurvivesProcessAndJetStreamRestart(t *testing.T) {
+	storeDir := t.TempDir()
+	options := &natsserver.Options{Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: storeDir, NoLog: true, NoSigs: true}
+	startServer := func(opts *natsserver.Options) *natsserver.Server {
+		t.Helper()
+		server, err := natsserver.NewServer(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go server.Start()
+		if !server.ReadyForConnections(5 * time.Second) {
+			server.Shutdown()
+			server.WaitForShutdown()
+			t.Fatal("JetStream not ready")
+		}
+		return server
+	}
+	server := startServer(options)
+	t.Cleanup(func() {
+		server.Shutdown()
+		server.WaitForShutdown()
+	})
+	port := server.Addr().(*net.TCPAddr).Port
+	cfg := config.NATSConfig{
+		URL: fmt.Sprintf("nats://127.0.0.1:%d", port), ReconnectWaitSeconds: 1, RequestTimeoutMs: 1000,
+		ConsumerAckWaitSeconds: 1, ConsumerRetryMax: 3, ConsumerRetryDelayMs: 1000, StreamMaxBytes: 1 << 20,
+		StreamMaxAgeSeconds: 60, DeadLetterMaxBytes: 1 << 20, StreamReplicas: 1, StreamName: "NOTIFY_RESTART_TEST",
+		StreamSubjects: []string{"notify.>"}, DeadLetterPrefix: "dead",
+	}
+	message := contracts.NotifySendRequestedEvent{RequestID: "contest:2026:safety:41_2", TenantID: 9007199254740993, TraceID: "notify-restart-trace", Type: "contest.safety_paused", Receivers: []int64{11}, Params: map[string]string{"contest": "final"}, Link: "/student/contests/17"}
+	firstBus, err := eventbus.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := firstBus.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var attempts atomic.Int32
+	firstFailed := make(chan struct{})
+	if err := firstBus.Subscribe(contracts.SubjectNotifySendRequested, "notify-send", func(_ context.Context, data []byte) error {
+		var got contracts.NotifySendRequestedEvent
+		if err := eventbus.Decode(data, &got, apperr.ErrNotifyRequestInvalid); err != nil || !reflect.DeepEqual(got, message) {
+			return fmt.Errorf("unexpected notification request: %+v (%v)", got, err)
+		}
+		attempts.Add(1)
+		close(firstFailed)
+		return errors.New("simulated M10 persistence failure")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	publisher, err := eventbus.New(cfg)
+	if err != nil {
+		_ = firstBus.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := publisher.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, raw := range []string{
+		`{"trace_id":"missing"}`, `{"tenant_id":null,"trace_id":"null"}`, `{"tenant_id":-1,"trace_id":"negative"}`,
+		`{"tenant_id":7.5,"trace_id":"fraction"}`, `{"tenant_id":"7","trace_id":"string"}`,
+		`{"tenant_id":7,"tenant_id":8,"trace_id":"duplicate"}`, `{"tenant_id":7,"trace_id":" "}`,
+		`{"tenant_id":7,"trace_id":"nested","payload":{"x":1,"x":2}}`,
+	} {
+		if err := publisher.Publish(t.Context(), contracts.SubjectNotifySendRequested, json.RawMessage(raw)); err == nil {
+			t.Fatalf("invalid metadata accepted: %s", raw)
+		}
+	}
+	if err := publisher.Publish(t.Context(), contracts.SubjectNotifySendRequested, message); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-firstFailed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("M10 did not receive the persisted notification request")
+	}
+	if err := firstBus.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := publisher.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server.Shutdown()
+	server.WaitForShutdown()
+
+	server = startServer(&natsserver.Options{Host: "127.0.0.1", Port: port, JetStream: true, StoreDir: storeDir, NoLog: true, NoSigs: true})
+	secondBus, err := eventbus.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := secondBus.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	redelivered := make(chan struct{})
+	if err := secondBus.Subscribe(contracts.SubjectNotifySendRequested, "notify-send", func(_ context.Context, data []byte) error {
+		var got contracts.NotifySendRequestedEvent
+		if err := eventbus.Decode(data, &got, apperr.ErrNotifyRequestInvalid); err != nil || !reflect.DeepEqual(got, message) {
+			return fmt.Errorf("redelivered notification changed: %+v (%v)", got, err)
+		}
+		attempts.Add(1)
+		close(redelivered)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-redelivered:
+	case <-time.After(8 * time.Second):
+		t.Fatal("durable notification was not redelivered after JetStream restart")
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("duplicate publication or redelivery count = %d, want one failed delivery and one recovery delivery", got)
+	}
+}
+
 type previewBatchStore struct {
 	Store
 	TxStore
@@ -1170,11 +1449,11 @@ type previewBatchStore struct {
 func (s *previewBatchStore) PlatformTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
 	return fn(ctx, s)
 }
-func (s *previewBatchStore) ExhaustPreviewAttempts(_ context.Context, attempts int32, _ time.Time, report ValidationReport) ([]Review, error) {
-	if attempts != 2 || report.WorkerPreview.Status != validationFailed {
+func (s *previewBatchStore) ExhaustPreviewAttempts(_ context.Context, batch, attempts int32, _ time.Time, report ValidationReport) error {
+	if batch != 6 || attempts != 2 || report.WorkerPreview.Status != validationFailed {
 		s.t.Fatal("preview changed exhaustion policy")
 	}
-	return nil, nil
+	return nil
 }
 func (s *previewBatchStore) ClaimPackagesForPreview(_ context.Context, batch, maxAttempts int32, before, until time.Time, token string) ([]Package, error) {
 	if batch != 6 || maxAttempts != 2 || until.Sub(before) > 3*time.Second || token == "" {

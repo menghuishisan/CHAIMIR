@@ -1,7 +1,10 @@
 // contracts tenant_modules 定义租户功能开关的封闭集合与稳定来源模块映射。
 package contracts
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 const (
 	// TenantModuleTeaching 控制课程教学入口。
@@ -27,10 +30,8 @@ func TenantModuleFromSourceRef(sourceRef string) string {
 	if !ok {
 		return ""
 	}
-	for _, known := range TenantModules() {
-		if module == known {
-			return module
-		}
+	if slices.Contains(TenantModules(), module) {
+		return module
 	}
 	return ""
 }

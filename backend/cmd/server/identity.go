@@ -70,5 +70,10 @@ func RegisterIdentityModule(addTasks func(...background.Task), deps IdentityModu
 		Interval: time.Duration(deps.IdentityConfig.TenantProvisionOutboxPollMs) * time.Millisecond,
 		Run:      svc.RunTenantProvisionOutboxOnce,
 	})
+	addTasks(background.Task{
+		Name:     "identity.credential_cleanup",
+		Interval: time.Duration(deps.IdentityConfig.CredentialCleanupIntervalSeconds) * time.Second,
+		Run:      svc.RunCredentialCleanupOnce,
+	})
 	return svc, nil
 }

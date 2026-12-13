@@ -9,7 +9,6 @@ export interface Notification {
   content: string
   link?: string
   is_read: boolean
-  read_at?: string
   created_at: string
 }
 

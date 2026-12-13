@@ -210,15 +210,11 @@ func (s *Service) runCommandTool(ctx context.Context, sb Sandbox, tool SandboxTo
 			return ToolRunResponse{}, sandboxExecFailure(apperr.ErrSandboxExecFailed, execErr, stderr)
 		}
 	}
-	if err := s.recordCommandToolRun(ctx, sb, tool, req.Command); err != nil {
-		return ToolRunResponse{}, err
-	}
 	return ToolRunResponse{StdoutBase64: base64.StdEncoding.EncodeToString(stdout), StderrBase64: base64.StdEncoding.EncodeToString(stderr), ExitCode: exitCode}, nil
 }
 
 func commandToolExitCode(err error) (int, bool) {
-	var exitErr k8sexec.CodeExitError
-	if errors.As(err, &exitErr) {
+	if exitErr, ok := errors.AsType[k8sexec.CodeExitError](err); ok {
 		return exitErr.ExitStatus(), true
 	}
 	return 0, false
@@ -272,30 +268,20 @@ func decodeOptionalBase64(raw string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(raw)
 }
 
-func (s *Service) recordCommandToolRun(ctx context.Context, sb Sandbox, tool SandboxTool, command []string) error {
-	return s.store.TenantTx(ctx, sb.TenantID, func(ctx context.Context, tx TxStore) error {
-		detail, err := jsonBytes(map[string]any{"tool_code": tool.ToolCode, "command": command[0]})
-		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), sb.TenantID, sb.ID, EventTypeExec, detail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		return nil
-	})
-}
-
 func (s *Service) recordTerminalOpen(ctx context.Context, target TerminalTarget) error {
 	return s.store.TenantTx(ctx, target.TenantID, func(ctx context.Context, tx TxStore) error {
-		if _, err := tx.MarkSandboxActive(ctx, target.TenantID, target.SandboxID); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		detail, err := jsonBytes(map[string]any{"container": target.Container})
+		sb, err := tx.GetSandbox(ctx, target.TenantID, target.SandboxID)
 		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+			return apperr.ErrSandboxNotFound.WithCause(err)
 		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), target.TenantID, target.SandboxID, EventTypeExec, detail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+		if sb.Namespace != target.Namespace {
+			return apperr.ErrSandboxOwnershipInvalid
+		}
+		if _, err := s.admittedCompositionSnapshot(sb); err != nil {
+			return err
+		}
+		if err := markSandboxExecutionActiveTx(ctx, tx, sb); err != nil {
+			return err
 		}
 		return nil
 	})

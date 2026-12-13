@@ -69,11 +69,11 @@ func contractSnapshot(item ItemWithBody) (contracts.ContentItemSnapshot, error) 
 }
 
 func categoryDTO(category Category) CategoryDTO {
-	return CategoryDTO{ID: ids.ID(category.ID), ParentID: ids.ID(category.ParentID), Name: category.Name, Sort: category.Sort, CreatedAt: timex.RFC3339OrEmpty(category.CreatedAt), UpdatedAt: timex.RFC3339OrEmpty(category.UpdatedAt)}
+	return CategoryDTO{ID: ids.ID(category.ID), ParentID: ids.ID(category.ParentID), Name: category.Name, Sort: category.Sort}
 }
 
 func paperDTO(paper Paper) PaperDTO {
-	return PaperDTO{ID: ids.ID(paper.ID), Name: paper.Name, AuthorID: ids.ID(paper.AuthorID), GenMode: paper.GenMode, GenCriteria: paper.GenCriteria, CreatedAt: timex.RFC3339OrEmpty(paper.CreatedAt), UpdatedAt: timex.RFC3339OrEmpty(paper.UpdatedAt)}
+	return PaperDTO{ID: ids.ID(paper.ID), Name: paper.Name, AuthorID: ids.ID(paper.AuthorID), GenMode: paper.GenMode, GenCriteria: paper.GenCriteria, CreatedAt: timex.RFC3339OrEmpty(paper.CreatedAt)}
 }
 
 func paperDetailDTO(detail PaperWithItems) (PaperDetailDTO, error) {
@@ -84,9 +84,8 @@ func paperDetailDTO(detail PaperWithItems) (PaperDetailDTO, error) {
 			return PaperDetailDTO{}, err
 		}
 		items = append(items, PaperItemFaceDTO{
-			ID:      ids.ID(item.ID),
-			Code:    item.ItemCode,
-			Version: item.ItemVersion,
+			Code:    item.Item.Code,
+			Version: item.Item.Version,
 			Score:   item.Score,
 			Seq:     item.Seq,
 			Item:    item.Item,
@@ -96,8 +95,8 @@ func paperDetailDTO(detail PaperWithItems) (PaperDetailDTO, error) {
 	return PaperDetailDTO{Paper: paperDTO(detail.Paper), Items: items}, nil
 }
 
-// versionHash 对不可变版本内容生成摘要,可见范围单独鉴权。
-func versionHash(item Item, body map[string]any, sensitive []string) (string, error) {
+// VersionHash 对不可变版本内容生成统一摘要，供内容服务和空库种子使用；可见范围单独鉴权。
+func VersionHash(item Item, body map[string]any, sensitive []string) (string, error) {
 	payload := map[string]any{
 		"code":             item.Code,
 		"version":          item.Version,

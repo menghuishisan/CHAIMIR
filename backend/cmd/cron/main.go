@@ -109,7 +109,7 @@ func runBackup(ctx context.Context, cfg *config.BackupConfig, ids snowflake.Gene
 		return fmt.Errorf("备份任务依赖不完整")
 	}
 	batch := "backup-" + platformids.Format(ids.Generate())
-	result := admin.BackupRecordCreate{Type: admin.BackupTypeFull, Status: admin.BackupStatusFailed, StartedAt: timex.Now()}
+	result := admin.BackupRecordCreate{Status: admin.BackupStatusFailed, StartedAt: timex.Now()}
 	// 失败结果只依赖数据库，不能要求已故障的对象存储再写标记。
 	defer func() {
 		if resultErr == nil && ctx.Err() != nil {
@@ -328,7 +328,7 @@ func backupObjectPrefix(batch, bucket string) (string, error) {
 // backupObjectKey 为源对象生成不会混淆路径边界的备份对象 key。
 func backupObjectKey(batch, bucket, key string) (string, error) {
 	parts := []string{batch, "objects", bucket}
-	for _, seg := range strings.Split(key, "/") {
+	for seg := range strings.SplitSeq(key, "/") {
 		if seg == "" {
 			return "", storage.ErrObjectRefInvalid
 		}

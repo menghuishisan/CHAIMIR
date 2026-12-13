@@ -132,7 +132,7 @@ spec:
             - --secure-port=10250
             - --tls-cert-file=/tls/tls.crt
             - --tls-private-key-file=/tls/tls.key
-            - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname
+            - --kubelet-preferred-address-types=Hostname,InternalDNS,InternalIP,ExternalIP
             - --kubelet-use-node-status-port
             - --metric-resolution=15s
           ports:
@@ -145,6 +145,7 @@ spec:
               port: https
               scheme: HTTPS
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 3
           readinessProbe:
             httpGet:
@@ -153,6 +154,7 @@ spec:
               scheme: HTTPS
             initialDelaySeconds: 20
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 3
           resources:
             requests:

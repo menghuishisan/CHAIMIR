@@ -15,7 +15,7 @@ type LevelRule struct {
 
 // WarningRules 是学业预警阈值配置。
 type WarningRules struct {
-	FailCount int     `json:"fail_count"`
+	FailCount int32   `json:"fail_count"`
 	MinGPA    float64 `json:"min_gpa"`
 }
 
@@ -36,7 +36,6 @@ type gradePublication struct {
 
 // GradeLockOutbox 是成绩锁定事件的生产者 outbox 记录。
 type GradeLockOutbox struct {
-	ID         int64
 	Revision   int64
 	ChangedAt  time.Time
 	TenantID   int64
@@ -48,18 +47,15 @@ type GradeLockOutbox struct {
 	Status     int16
 	RetryCount int32
 	LastError  string
-	CreatedAt  string
-	UpdatedAt  string
 	LeaseToken string
-	LeaseUntil string
 }
 
 // WarningNotification 是原预警行的持久投递租约,不另存预警业务副本。
 type WarningNotification struct {
-	ID         int64
 	TenantID   int64
 	StudentID  int64
 	SemesterID int64
+	Type       int16
 	GPAText    string
 	TraceID    string
 	CreatedAt  time.Time

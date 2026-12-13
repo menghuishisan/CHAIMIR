@@ -55,7 +55,7 @@ import { useSession } from '../../../../components/RoleGuard/session'
 import { ResourceState } from '../../../../components/ResourceState'
 import { isJudgeTaskAbnormal, isJudgeTaskActive } from '../../../judge/rules'
 import { judgeTaskStatusTone } from '../../../judge/statusPresentation'
-import { useRejudgeTask } from '../../../judge/useRejudgeTask'
+import { canRejudgeTask, useRejudgeTask } from '../../../judge/useRejudgeTask'
 import { useAsyncResource, useUrlState, type AsyncResourceState } from '../../../../hooks'
 import { facetCount, segmentCounts } from '../../../../utils/facets'
 import { collectAllPages } from '../../../../utils/allPages'
@@ -479,17 +479,17 @@ function AttentionCard({
                   </button>
                 }
                 problem={judgeTaskStatusLabel(task.status)}
-                action={
+                action={canRejudgeTask(task.source_ref) ? (
                   <Button
                     variant="secondary"
                     size="sm"
                     leftIcon={RotateCcw}
                     loading={rejudgingId === task.task_id}
-                    onClick={() => void rejudge(task.task_id)}
+                    onClick={() => void rejudge(task)}
                   >
                     重判
                   </Button>
-                }
+                ) : undefined}
               />
             ))}
             {instances.map((instance) => (
@@ -609,13 +609,13 @@ function JudgeTab({ segment, onSegmentChange, counts, tasks, onChanged, onOpenTa
       header: '操作',
       align: 'right',
       render: (task) =>
-        isJudgeTaskAbnormal(task.status) ? (
+        isJudgeTaskAbnormal(task.status) && canRejudgeTask(task.source_ref) ? (
           <Button
             variant="ghost"
             size="sm"
             leftIcon={RotateCcw}
             loading={rejudgingId === task.task_id}
-            onClick={() => void rejudge(task.task_id)}
+            onClick={() => void rejudge(task)}
           >
             重判
           </Button>
@@ -688,14 +688,14 @@ function JudgeTab({ segment, onSegmentChange, counts, tasks, onChanged, onOpenTa
                       label={judgeTaskStatusLabel(task.status)}
                     />
                   ),
-                  action: isJudgeTaskAbnormal(task.status) ? (
+                  action: isJudgeTaskAbnormal(task.status) && canRejudgeTask(task.source_ref) ? (
                     <IconButton
                       variant="ghost"
                       size="sm"
                       icon={RotateCcw}
                       aria-label={`重判 ${judgeSourceLabel(task.source_ref)}`}
                       disabled={rejudgingId === task.task_id}
-                      onClick={() => void rejudge(task.task_id)}
+                      onClick={() => void rejudge(task)}
                     />
                   ) : undefined,
                 })}

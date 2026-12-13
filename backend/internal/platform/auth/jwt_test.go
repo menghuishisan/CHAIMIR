@@ -2,14 +2,49 @@
 package auth
 
 import (
+	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"chaimir/internal/platform/config"
 
+	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 )
+
+func TestBrowserCookieNativeCrossOriginProtection(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, site, origin, referer string
+		blocked                             bool
+	}{
+		{"same origin", "POST", "same-origin", "https://school.example", "", false},
+		{"browser direct", "POST", "none", "", "", false},
+		{"origin present", "POST", "", "https://school.example", "", false},
+		{"cross site", "POST", "cross-site", "https://evil.example", "", true},
+		{"sibling subdomain", "POST", "same-site", "https://other.example", "", true},
+		{"conflicting metadata", "POST", "cross-site", "https://school.example", "", true},
+		{"missing metadata", "POST", "", "", "", true},
+		{"referer alone", "POST", "", "", "https://school.example/tool", true},
+		{"opaque origin", "POST", "", "null", "", true},
+		{"other port", "POST", "", "https://school.example:444", "", true},
+		{"safe GET", "GET", "cross-site", "https://evil.example", "", false},
+		{"safe HEAD", "HEAD", "", "", "", false},
+		{"safe OPTIONS", "OPTIONS", "", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(tc.method, "https://school.example/tool", nil)
+			c.Request.Header.Set("Sec-Fetch-Site", tc.site)
+			c.Request.Header.Set("Origin", tc.origin)
+			c.Request.Header.Set("Referer", tc.referer)
+			if got := browserAccessCSRFBlocked(c); got != tc.blocked {
+				t.Fatalf("blocked=%v want=%v", got, tc.blocked)
+			}
+		})
+	}
+}
 
 // TestVerifyAccessRejectsOtherHMACAlgorithms 确保校验端只接受签发契约规定的 HS256。
 func TestVerifyAccessRejectsOtherHMACAlgorithms(t *testing.T) {
@@ -17,9 +52,7 @@ func TestVerifyAccessRejectsOtherHMACAlgorithms(t *testing.T) {
 	now := time.Now().UTC()
 	claims := Claims{
 		TenantID: 10, AccountID: 20, SessionID: 30, Type: AccessToken,
-		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer: manager.issuer, IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(time.Minute)),
-		},
+		Issuer: manager.issuer, IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(time.Minute)),
 	}
 	token, err := jwt.NewWithClaims(jwt.SigningMethodHS512, claims).SignedString(manager.signingKey)
 	if err != nil {
@@ -44,9 +77,7 @@ func TestVerifyAccessRequiresExpirationAndIssuedAt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, Claims{
 				TenantID: 10, AccountID: 20, SessionID: 30, Type: AccessToken,
-				RegisteredClaims: jwt.RegisteredClaims{
-					Issuer: manager.issuer, IssuedAt: tc.issuedAt, ExpiresAt: tc.expiresAt,
-				},
+				Issuer: manager.issuer, IssuedAt: tc.issuedAt, ExpiresAt: tc.expiresAt,
 			}).SignedString(manager.signingKey)
 			if err != nil {
 				t.Fatal(err)
@@ -96,4 +127,16 @@ func newTestManager() *Manager {
 		HMACKey:                   "0123456789abcdef0123456789abcdef",
 		ServiceAuthMaxSkewSeconds: 60,
 	})
+}
+
+func TestSessionClaimsJSON(t *testing.T) {
+	var claims Claims
+	if err := json.Unmarshal([]byte(`{"tid":9007199254740993,"aid":20,"sid":30}`), &claims); err != nil || claims.TenantID != 9007199254740993 {
+		t.Fatalf("invalid claims round trip: %v", err)
+	}
+	for _, raw := range []string{`{"tid":1,"tid":2}`, `{"TID":1}`, `{"tenant":1}`, `{"tid":"1"}`} {
+		if err := json.Unmarshal([]byte(raw), &Claims{}); err == nil {
+			t.Errorf("accepted invalid claims %s", raw)
+		}
+	}
 }

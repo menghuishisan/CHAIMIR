@@ -5,7 +5,6 @@ import {
   AlertStatus,
   AuditActorRole,
   BackupStatus,
-  BackupType,
 } from '@chaimir/api-client'
 
 const ALERT_STATUS_LABELS: Record<AlertStatus, string> = {
@@ -30,15 +29,6 @@ const ALERT_LEVEL_LABELS: Record<AlertLevel, string> = {
 /** alertLevelLabel 返回告警级别文案。 */
 export function alertLevelLabel(level: AlertLevel): string {
   return ALERT_LEVEL_LABELS[level]
-}
-
-const BACKUP_TYPE_LABELS: Record<BackupType, string> = {
-  [BackupType.FULL]: '全量备份',
-}
-
-/** backupTypeLabel 返回备份类型文案。 */
-export function backupTypeLabel(type: BackupType): string {
-  return BACKUP_TYPE_LABELS[type]
 }
 
 const BACKUP_STATUS_LABELS: Record<BackupStatus, string> = {
@@ -269,7 +259,6 @@ const AUDIT_TARGET_LABELS: Record<string, string> = {
   'identity.major': '专业',
   'identity.class': '班级',
   'identity.import_batch': '导入批次',
-  'identity.import_preview': '导入预览',
   'identity.sso_config': '统一认证配置',
   'identity.auth_session': '登录会话',
   'identity.platform_auth_session': '平台登录会话',

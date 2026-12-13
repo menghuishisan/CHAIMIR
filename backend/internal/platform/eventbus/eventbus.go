@@ -11,14 +11,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/jsonx"
-
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 
-	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -29,6 +28,8 @@ type Bus interface {
 	Publish(ctx context.Context, subject string, payload any) error
 	// Subscribe 以主题和稳定队列标识注册持久订阅。
 	Subscribe(subject, queue string, handler Handler) error
+	// SubscribeFanout 为当前进程建立临时消费，只接收新信号。
+	SubscribeFanout(subject string, handler Handler) error
 }
 
 // ManagedBus 由组合根管理消费、业务收尾与连接的关闭顺序。
@@ -38,14 +39,6 @@ type ManagedBus interface {
 	StopConsumers()
 	// Close 等待消费退出后关闭连接，返回消费及连接释放失败。
 	Close() error
-}
-
-// FanoutBus 把控制信号送到每个在线副本,订阅进度不按副本持久化。
-type FanoutBus interface {
-	// PublishFanout 等待 JetStream 持久接收控制信号。
-	PublishFanout(ctx context.Context, subject string, payload any) error
-	// SubscribeFanout 为当前进程建立独立的临时消费,各进程都收到新信号。
-	SubscribeFanout(subject string, handler Handler) error
 }
 
 // Handler 处理一条事件消息。
@@ -66,8 +59,28 @@ type natsBus struct {
 	closeErr      error
 }
 
-// trackConsumer 在注册锁内登记；只有 StopConsumers 执行这些收尾操作。
-func (b *natsBus) trackConsumer(consume jetstream.ConsumeContext, cancel context.CancelFunc, cleanup func() error) {
+// startConsumer 在注册锁内启动投递，临时消费由启动失败或 StopConsumers 中的一方回收。
+func (b *natsBus) startConsumer(consumer jetstream.Consumer, subject, queue string, handler Handler, cleanup func() error) error {
+	subCtx, cancel := context.WithCancel(b.ctx)
+	consume, err := consumer.Consume(func(msg jetstream.Msg) {
+		b.handleMessage(subCtx, subject, queue, msg, handler)
+	}, jetstream.PullMaxMessages(1), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+		message := "持久事件消费连接异常"
+		if queue == "fanout" {
+			message = "广播消费连接异常"
+		}
+		logging.ErrorContext(subCtx, message, err, slog.String("subject", subject), slog.String("queue", queue))
+	}))
+	if err != nil {
+		cancel()
+		startErr := fmt.Errorf("订阅事件 %s/%s 失败: %w", subject, queue, err)
+		if cleanup != nil {
+			if deleteErr := cleanup(); deleteErr != nil {
+				return errors.Join(startErr, fmt.Errorf("删除未使用的广播消费失败: %w", deleteErr))
+			}
+		}
+		return startErr
+	}
 	done := consume.Closed()
 	b.consumerStops = append(b.consumerStops, func() error {
 		cancel()
@@ -78,6 +91,7 @@ func (b *natsBus) trackConsumer(consume jetstream.ConsumeContext, cancel context
 		}
 		return nil
 	})
+	return nil
 }
 
 // New 连接NATS并建立唯一持久流;不可用或配置冲突时启动失败。
@@ -149,11 +163,6 @@ func (b *natsBus) Publish(ctx context.Context, subject string, payload any) erro
 	return nil
 }
 
-// PublishFanout 向该主题的所有在线进程发送控制信号。
-func (b *natsBus) PublishFanout(ctx context.Context, subject string, payload any) error {
-	return b.Publish(ctx, subject, payload)
-}
-
 // Subscribe 使用主题和队列的稳定摘要创建durable,从保留事件最早处恢复。
 func (b *natsBus) Subscribe(subject, queue string, handler Handler) error {
 	if b == nil || b.js == nil {
@@ -185,17 +194,7 @@ func (b *natsBus) Subscribe(subject, queue string, handler Handler) error {
 	if err != nil {
 		return fmt.Errorf("建立持久订阅 %s/%s 失败: %w", subject, queue, err)
 	}
-	subCtx, cancel := context.WithCancel(b.ctx)
-	consume, err := consumer.Consume(func(msg jetstream.Msg) { b.handleMessage(subCtx, subject, queue, msg, handler) }, jetstream.PullMaxMessages(1),
-		jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
-			logging.ErrorContext(subCtx, "持久事件消费连接异常", err, slog.String("subject", subject), slog.String("queue", queue))
-		}))
-	if err != nil {
-		cancel()
-		return fmt.Errorf("订阅持久事件 %s/%s 失败: %w", subject, queue, err)
-	}
-	b.trackConsumer(consume, cancel, nil)
-	return nil
+	return b.startConsumer(consumer, subject, queue, handler, nil)
 }
 
 // SubscribeFanout 为当前进程建立独立临时消费,确保所有在线进程都收到信号。
@@ -228,23 +227,8 @@ func (b *natsBus) SubscribeFanout(subject string, handler Handler) error {
 	if info == nil || info.Name == "" {
 		return fmt.Errorf("广播消费 %s 缺少服务端名称", subject)
 	}
-	subCtx, cancel := context.WithCancel(b.ctx)
-	consume, err := consumer.Consume(func(msg jetstream.Msg) {
-		b.handleMessage(subCtx, subject, "fanout", msg, handler)
-	}, jetstream.PullMaxMessages(1), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
-		logging.ErrorContext(subCtx, "广播消费连接异常", err, slog.String("subject", subject))
-	}))
-	if err != nil {
-		cancel()
-		startErr := fmt.Errorf("订阅广播事件 %s 失败: %w", subject, err)
-		if deleteErr := b.deleteFanoutConsumer(info.Name); deleteErr != nil {
-			return errors.Join(startErr, fmt.Errorf("删除未使用的广播消费失败: %w", deleteErr))
-		}
-		return startErr
-	}
 	name := info.Name
-	b.trackConsumer(consume, cancel, func() error { return b.deleteFanoutConsumer(name) })
-	return nil
+	return b.startConsumer(consumer, subject, "fanout", handler, func() error { return b.deleteFanoutConsumer(name) })
 }
 
 func (b *natsBus) deleteFanoutConsumer(name string) error {
@@ -309,7 +293,7 @@ func concreteSubject(subject string) bool {
 	if subject == "" || strings.HasPrefix(subject, "$") || strings.ContainsAny(subject, " \t\r\n*>") {
 		return false
 	}
-	for _, token := range strings.Split(subject, ".") {
+	for token := range strings.SplitSeq(subject, ".") {
 		if token == "" {
 			return false
 		}
@@ -318,83 +302,83 @@ func concreteSubject(subject string) bool {
 }
 
 // Decode 统一解码事件 payload,保留调用方给出的模块错误语义。
-func Decode(data []byte, dst any, invalid *apperr.Error) error {
-	if err := jsonx.DecodeStrictKnownFields(data, dst); err != nil {
+func Decode[T any](data []byte, dst *T, invalid *apperr.Error) error {
+	if invalid == nil {
+		invalid = apperr.ErrInternal
+	}
+	if dst == nil {
+		return invalid.WithCause(errors.New("事件解码目标不能为空"))
+	}
+	if err := jsonvalue.DecodeKnownFields(data, &dst); err != nil {
 		return invalid.WithCause(err)
+	}
+	if dst == nil {
+		return invalid.WithCause(errors.New("事件不能为 null"))
 	}
 	return nil
 }
 
-// eventMetadata 是所有跨模块事件必须携带的排障上下文。
+// 只投影路由元数据，租户 0 表示平台，缺失或 null 不能当成平台事件。
 type eventMetadata struct {
-	TenantID int64  `json:"tenant_id"`
+	TenantID *int64 `json:"tenant_id"`
 	TraceID  string `json:"trace_id"`
+	EventID  string `json:"event_id"`
 }
 
-// marshalEventPayload 校验事件载荷必须携带真实租户与 trace,并把当前请求 trace 写入事件。
+func readMetadata(data []byte) (eventMetadata, error) {
+	var meta eventMetadata
+	if err := jsonvalue.Decode(data, &meta); err != nil {
+		return eventMetadata{}, fmt.Errorf("解析事件元数据失败: %w", err)
+	}
+	if meta.TenantID == nil || *meta.TenantID < 0 {
+		return eventMetadata{}, errors.New("事件载荷缺少有效 tenant_id")
+	}
+	return meta, nil
+}
+
+// 只有发布方需要补齐追踪号时才重写对象，业务字段不经动态数值转换。
 func marshalEventPayload(ctx context.Context, payload any) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, "", err
 	}
-	obj, err := jsonx.ObjectMapStrict(raw)
+	meta, err := readMetadata(raw)
 	if err != nil {
 		return nil, "", err
 	}
-	if _, ok := obj["tenant_id"]; !ok {
-		return nil, "", fmt.Errorf("事件载荷缺少 tenant_id")
+	if strings.TrimSpace(meta.TraceID) != "" {
+		return raw, meta.EventID, nil
 	}
-	_, ok := numericTenantID(obj["tenant_id"])
-	if !ok {
-		return nil, "", fmt.Errorf("事件载荷 tenant_id 非法")
+	trace := logging.TraceFromContext(ctx)
+	if strings.TrimSpace(trace) == "" {
+		return nil, "", errors.New("事件载荷缺少 trace_id")
 	}
-	traceID, _ := obj["trace_id"].(string)
-	if strings.TrimSpace(traceID) == "" {
-		traceID = logging.TraceFromContext(ctx)
+	var fields map[string]json.RawMessage
+	if err := jsonvalue.Decode(raw, &fields); err != nil {
+		return nil, "", err
 	}
-	if strings.TrimSpace(traceID) == "" {
-		return nil, "", fmt.Errorf("事件载荷缺少 trace_id")
+	fields["trace_id"], err = json.Marshal(trace)
+	if err != nil {
+		return nil, "", err
 	}
-	obj["trace_id"] = traceID
-	eventID, _ := obj["event_id"].(string)
-	data, err := json.Marshal(obj)
-	return data, eventID, err
+	raw, err = json.Marshal(fields)
+	return raw, meta.EventID, err
 }
 
-// eventContext 从事件载荷中提取真实租户和 trace,供消费失败日志和 handler 继续传递。
+// 无效元数据只在排障上下文生成追踪号，不交给业务处理器。
 func eventContext(ctx context.Context, data []byte) (context.Context, error) {
-	meta, ok := extractEventMetadata(data)
-	if !ok {
-		traceID := uuid.NewString()
-		ctx = logging.WithTrace(ctx, traceID)
+	meta, err := readMetadata(data)
+	if err == nil && strings.TrimSpace(meta.TraceID) == "" {
+		err = errors.New("事件载荷缺少 trace_id")
+	}
+	if err != nil {
+		ctx = logging.WithTrace(ctx, uuid.New().String())
 		ctx = logging.WithAttrs(ctx, slog.Int64("tenant_id", 0), slog.String("operation_scope", "event_metadata_validation"))
-		return ctx, fmt.Errorf("事件载荷缺少真实 tenant_id 或 trace_id")
+		return ctx, err
 	}
 	ctx = logging.WithTrace(ctx, meta.TraceID)
-	return logging.WithAttrs(ctx, slog.Int64("tenant_id", meta.TenantID)), nil
-}
-
-// extractEventMetadata 只从真实存在的事件字段提取排障上下文,不为缺失字段制造默认值。
-func extractEventMetadata(data []byte) (eventMetadata, bool) {
-	obj, err := jsonx.ObjectMapStrict(data)
-	if err != nil {
-		return eventMetadata{}, false
-	}
-	tenantValue, hasTenant := obj["tenant_id"]
-	traceID, hasTrace := obj["trace_id"].(string)
-	tenantID, tenantOK := numericTenantID(tenantValue)
-	if !hasTenant || !tenantOK || !hasTrace || strings.TrimSpace(traceID) == "" {
-		return eventMetadata{}, false
-	}
-	return eventMetadata{TenantID: tenantID, TraceID: traceID}, true
-}
-
-// numericTenantID 处理 JSON 解码后的数字形态,只用于验证事件字段真实存在且可解析。
-func numericTenantID(v any) (int64, bool) {
-	number, ok := v.(json.Number)
-	if !ok {
-		return 0, false
-	}
-	tenantID, err := number.Int64()
-	return tenantID, err == nil && tenantID >= 0
+	return logging.WithAttrs(ctx, slog.Int64("tenant_id", *meta.TenantID)), nil
 }

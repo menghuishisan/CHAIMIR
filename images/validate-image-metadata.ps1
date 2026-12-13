@@ -199,8 +199,8 @@ function Test-StructuredCapabilities {
         [string]$Scope,
         [string]$ManifestPath
     )
-    # infra 同时承载沙箱可编排组件和集群/平台设施。只有前者参与
-    # CompositionSpec 能力解析；平台设施沿用自身的扁平能力说明。
+    # 所有镜像均使用对象式能力声明；沙箱目录额外要求完整编排约束。
+    # 版本和操作的语义校验由 CI 中复用 M2 类型的目录契约测试负责。
     $requiresStructured = $Category -in @("runtime", "tool", "judger") -or
         ($Category -eq "infra" -and $Scope -eq "sandbox")
     if (-not $requiresStructured) {

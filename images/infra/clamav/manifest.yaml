@@ -20,8 +20,8 @@ source:
 upstream:
   registry: docker.io
   image: clamav/clamav
-  version: "1.5.4_base"
-  digest: sha256:594d54aff5ad3b1a5211d67cdc6d49a9a332276da35d821c3dd4cf6c4cdf6237
+  version: "1.5.5_base"
+  digest: sha256:548d1393f9623108e24867107d0efe13ff29b9bff6a2a52efe7d9541f8d10a2b
   reuse_policy: upstream-pinned
   license: GPL-2.0-only
 private_delivery:
@@ -29,8 +29,11 @@ private_delivery:
   import_project: infra
 data_driven: false
 capabilities:
-  - upload-virus-scan
-  - clamd-instream
+  provides:
+    - name: upload-virus-scan
+      version: "1"
+    - name: clamd-instream
+      version: "1"
 env_keys:
   config:
     - UPLOAD_VIRUS_SCAN_REQUIRED

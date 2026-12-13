@@ -101,7 +101,7 @@ func (s *Service) rejudgeTask(ctx context.Context, tenantID, taskID int64, write
 		if err != nil {
 			return apperr.ErrJudgeTaskNotFound.WithCause(err)
 		}
-		if isBattleTask(existing) {
+		if requiresBoundRejudge(existing) {
 			return apperr.ErrJudgeTaskStateInvalid
 		}
 		snapshot := existing.InputSnapshot
@@ -149,7 +149,7 @@ func (s *Service) RejudgeBySourceRef(ctx context.Context, tenantID int64, source
 			if item.Status != JudgeTaskStatusDone && item.Status != JudgeTaskStatusFailed {
 				continue
 			}
-			if isBattleTask(item) {
+			if requiresBoundRejudge(item) {
 				return apperr.ErrJudgeTaskStateInvalid
 			}
 			snapshot := item.InputSnapshot
@@ -171,6 +171,10 @@ func (s *Service) RejudgeBySourceRef(ctx context.Context, tenantID int64, source
 		s.publishProgress(ctx, tenantID, task.ID, task.Status, ProgressStageQueued, "判题任务已进入重判队列")
 	}
 	return nil
+}
+
+func requiresBoundRejudge(task JudgeTask) bool {
+	return task.SourceScope == "contest" || isBattleTask(task)
 }
 
 // ManualScore 保存人工评分结果并在同一事务写入终态 outbox。
@@ -197,7 +201,6 @@ func (s *Service) ManualScore(ctx context.Context, tenantID, taskID, scorerID in
 			return apperr.ErrJudgeTaskStateInvalid
 		}
 		result := JudgeResult{
-			ID:       s.ids.Generate(),
 			TaskID:   task.ID,
 			TenantID: task.TenantID,
 			Passed:   req.Passed,
@@ -215,7 +218,7 @@ func (s *Service) ManualScore(ctx context.Context, tenantID, taskID, scorerID in
 		if err := validateResultDetails(result.Details); err != nil {
 			return err
 		}
-		saved, err := tx.UpsertJudgeResult(ctx, result)
+		saved, err := tx.AppendJudgeResult(ctx, result)
 		if err != nil {
 			return apperr.ErrJudgeTaskPersistFailed.WithCause(err)
 		}

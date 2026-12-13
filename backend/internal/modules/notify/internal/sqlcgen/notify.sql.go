@@ -16,7 +16,7 @@ SELECT COUNT(*)
 FROM system_announcement a
 WHERE (a.tenant_id IS NULL OR a.tenant_id = $1)
   AND (a.expire_at IS NULL OR a.expire_at > now())
-  AND (a.scope <> 3 OR a.target_roles && $2::smallint[] OR a.publisher_id = $3)
+  AND (a.target_roles IS NULL OR a.target_roles && $2::smallint[] OR a.publisher_id = $3)
 `
 
 type CountAnnouncementsParams struct {
@@ -35,7 +35,7 @@ func (q *Queries) CountAnnouncements(ctx context.Context, arg CountAnnouncements
 const countNotifications = `-- name: CountNotifications :one
 SELECT COUNT(*) FROM notification
 WHERE receiver_id = $1
-  AND deleted_at IS NULL
+  AND is_deleted = false
   AND ($2::boolean IS NULL OR is_read = $2::boolean)
   AND ($3::text = '' OR type = $3::text)
 `
@@ -57,7 +57,7 @@ const countNotificationsByRead = `-- name: CountNotificationsByRead :many
 SELECT is_read, COUNT(*)::bigint AS count
 FROM notification
 WHERE receiver_id = $1::bigint
-  AND deleted_at IS NULL
+  AND is_deleted = false
   AND ($2::text = '' OR type = $2::text)
 GROUP BY is_read
 `
@@ -93,31 +93,9 @@ func (q *Queries) CountNotificationsByRead(ctx context.Context, arg CountNotific
 	return items, nil
 }
 
-const countNotificationsBySource = `-- name: CountNotificationsBySource :one
-SELECT COUNT(*)
-FROM notification
-WHERE tenant_id = $1
-  AND source_ref = $2
-  AND receiver_id = ANY($3::bigint[])
-`
-
-type CountNotificationsBySourceParams struct {
-	TenantID    int64       `json:"tenant_id"`
-	SourceRef   pgtype.Text `json:"source_ref"`
-	ReceiverIds []int64     `json:"receiver_ids"`
-}
-
-// 业务事件重投时先识别已持久化的同一收件人集合,避免重复投递被限流当作失败。
-func (q *Queries) CountNotificationsBySource(ctx context.Context, arg CountNotificationsBySourceParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countNotificationsBySource, arg.TenantID, arg.SourceRef, arg.ReceiverIds)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
-
 const countUnreadNotifications = `-- name: CountUnreadNotifications :one
 SELECT COUNT(*) FROM notification
-WHERE receiver_id = $1 AND is_read = false AND deleted_at IS NULL
+WHERE receiver_id = $1 AND is_read = FALSE AND is_deleted = false
 `
 
 func (q *Queries) CountUnreadNotifications(ctx context.Context, receiverID int64) (int64, error) {
@@ -128,14 +106,16 @@ func (q *Queries) CountUnreadNotifications(ctx context.Context, receiverID int64
 }
 
 const countVisibleAnnouncementFacets = `-- name: CountVisibleAnnouncementFacets :many
-SELECT a.scope, (r.id IS NOT NULL)::boolean AS is_read, COUNT(*)::bigint AS count
+SELECT CASE WHEN a.tenant_id IS NULL THEN 1 WHEN a.target_roles IS NULL THEN 2 ELSE 3 END::smallint AS scope,
+       (r.account_id IS NOT NULL)::boolean AS is_read, COUNT(*)::bigint AS count
 FROM system_announcement a
 LEFT JOIN announcement_read r ON r.announcement_id = a.id AND r.tenant_id = $1 AND r.account_id = $2
 WHERE (a.tenant_id IS NULL OR a.tenant_id = $1)
   AND (a.expire_at IS NULL OR a.expire_at > now())
-  AND (a.scope <> 3 OR a.target_roles && $3::smallint[] OR a.publisher_id = $2)
-GROUP BY a.scope, (r.id IS NOT NULL)
-ORDER BY a.scope
+  AND (a.target_roles IS NULL OR a.target_roles && $3::smallint[] OR a.publisher_id = $2)
+GROUP BY CASE WHEN a.tenant_id IS NULL THEN 1 WHEN a.target_roles IS NULL THEN 2 ELSE 3 END,
+         (r.account_id IS NOT NULL)
+ORDER BY scope
 `
 
 type CountVisibleAnnouncementFacetsParams struct {
@@ -172,9 +152,11 @@ func (q *Queries) CountVisibleAnnouncementFacets(ctx context.Context, arg CountV
 }
 
 const createAnnouncement = `-- name: CreateAnnouncement :one
-INSERT INTO system_announcement (id, tenant_id, title, content, scope, target_roles, publisher_id, published_at, expire_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, now(), $8)
-RETURNING id, tenant_id, title, content, scope, target_roles, publisher_id, published_at, expire_at
+INSERT INTO system_announcement (id, tenant_id, title, content, target_roles, publisher_id, published_at, expire_at)
+VALUES ($1, $2, $3, $4, $5, $6, now(), $7)
+RETURNING id, tenant_id, title, content,
+          CASE WHEN tenant_id IS NULL THEN 1 WHEN target_roles IS NULL THEN 2 ELSE 3 END::smallint AS scope,
+          target_roles, publisher_id, published_at, expire_at
 `
 
 type CreateAnnouncementParams struct {
@@ -182,24 +164,34 @@ type CreateAnnouncementParams struct {
 	TenantID    pgtype.Int8        `json:"tenant_id"`
 	Title       string             `json:"title"`
 	Content     string             `json:"content"`
-	Scope       int16              `json:"scope"`
 	TargetRoles []int16            `json:"target_roles"`
 	PublisherID int64              `json:"publisher_id"`
 	ExpireAt    pgtype.Timestamptz `json:"expire_at"`
 }
 
-func (q *Queries) CreateAnnouncement(ctx context.Context, arg CreateAnnouncementParams) (SystemAnnouncement, error) {
+type CreateAnnouncementRow struct {
+	ID          int64              `json:"id"`
+	TenantID    pgtype.Int8        `json:"tenant_id"`
+	Title       string             `json:"title"`
+	Content     string             `json:"content"`
+	Scope       int16              `json:"scope"`
+	TargetRoles []int16            `json:"target_roles"`
+	PublisherID int64              `json:"publisher_id"`
+	PublishedAt pgtype.Timestamptz `json:"published_at"`
+	ExpireAt    pgtype.Timestamptz `json:"expire_at"`
+}
+
+func (q *Queries) CreateAnnouncement(ctx context.Context, arg CreateAnnouncementParams) (CreateAnnouncementRow, error) {
 	row := q.db.QueryRow(ctx, createAnnouncement,
 		arg.ID,
 		arg.TenantID,
 		arg.Title,
 		arg.Content,
-		arg.Scope,
 		arg.TargetRoles,
 		arg.PublisherID,
 		arg.ExpireAt,
 	)
-	var i SystemAnnouncement
+	var i CreateAnnouncementRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -214,10 +206,10 @@ func (q *Queries) CreateAnnouncement(ctx context.Context, arg CreateAnnouncement
 	return i, err
 }
 
-const createNotification = `-- name: CreateNotification :exec
-INSERT INTO notification (id, tenant_id, receiver_id, type, title, content, link, source_ref, is_read, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-ON CONFLICT (tenant_id, receiver_id, source_ref) WHERE source_ref IS NOT NULL DO NOTHING
+const createNotification = `-- name: CreateNotification :execrows
+INSERT INTO notification (id, tenant_id, receiver_id, type, title, content, link, source_ref, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT (tenant_id, receiver_id, source_ref) DO NOTHING
 `
 
 type CreateNotificationParams struct {
@@ -228,13 +220,12 @@ type CreateNotificationParams struct {
 	Title      string             `json:"title"`
 	Content    string             `json:"content"`
 	Link       pgtype.Text        `json:"link"`
-	SourceRef  pgtype.Text        `json:"source_ref"`
-	IsRead     bool               `json:"is_read"`
+	SourceRef  string             `json:"source_ref"`
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
-func (q *Queries) CreateNotification(ctx context.Context, arg CreateNotificationParams) error {
-	_, err := q.db.Exec(ctx, createNotification,
+func (q *Queries) CreateNotification(ctx context.Context, arg CreateNotificationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, createNotification,
 		arg.ID,
 		arg.TenantID,
 		arg.ReceiverID,
@@ -243,16 +234,18 @@ func (q *Queries) CreateNotification(ctx context.Context, arg CreateNotification
 		arg.Content,
 		arg.Link,
 		arg.SourceRef,
-		arg.IsRead,
 		arg.CreatedAt,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const deleteExpiredNotifications = `-- name: DeleteExpiredNotifications :exec
 UPDATE notification
-SET deleted_at = now()
-WHERE deleted_at IS NULL AND created_at < $1
+SET is_deleted = true
+WHERE is_deleted = false AND created_at < $1
 `
 
 func (q *Queries) DeleteExpiredNotifications(ctx context.Context, createdAt pgtype.Timestamptz) error {
@@ -262,9 +255,9 @@ func (q *Queries) DeleteExpiredNotifications(ctx context.Context, createdAt pgty
 
 const deleteNotification = `-- name: DeleteNotification :one
 UPDATE notification
-SET deleted_at = now()
-WHERE id = $1 AND receiver_id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, receiver_id, type, title, content, link, source_ref, is_read, read_at, created_at, deleted_at
+SET is_deleted = true
+WHERE id = $1 AND receiver_id = $2 AND is_deleted = false
+RETURNING id, tenant_id, receiver_id, type, title, content, link, source_ref, is_read, created_at, is_deleted
 `
 
 type DeleteNotificationParams struct {
@@ -285,43 +278,56 @@ func (q *Queries) DeleteNotification(ctx context.Context, arg DeleteNotification
 		&i.Link,
 		&i.SourceRef,
 		&i.IsRead,
-		&i.ReadAt,
 		&i.CreatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
-const getNotificationTemplate = `-- name: GetNotificationTemplate :one
-SELECT id, type, title_tpl, content_tpl, force, created_at, updated_at
-FROM notification_template
-WHERE type = $1
+const disablePreference = `-- name: DisablePreference :exec
+INSERT INTO notification_preference (tenant_id, account_id, type)
+VALUES ($1, $2, $3)
+ON CONFLICT ON CONSTRAINT pk_notification_preference DO NOTHING
 `
 
-func (q *Queries) GetNotificationTemplate(ctx context.Context, type_ string) (NotificationTemplate, error) {
-	row := q.db.QueryRow(ctx, getNotificationTemplate, type_)
-	var i NotificationTemplate
-	err := row.Scan(
-		&i.ID,
-		&i.Type,
-		&i.TitleTpl,
-		&i.ContentTpl,
-		&i.Force,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+type DisablePreferenceParams struct {
+	TenantID  int64  `json:"tenant_id"`
+	AccountID int64  `json:"account_id"`
+	Type      string `json:"type"`
+}
+
+func (q *Queries) DisablePreference(ctx context.Context, arg DisablePreferenceParams) error {
+	_, err := q.db.Exec(ctx, disablePreference, arg.TenantID, arg.AccountID, arg.Type)
+	return err
+}
+
+const enablePreference = `-- name: EnablePreference :exec
+DELETE FROM notification_preference
+WHERE tenant_id = $1 AND account_id = $2 AND type = $3
+`
+
+type EnablePreferenceParams struct {
+	TenantID  int64  `json:"tenant_id"`
+	AccountID int64  `json:"account_id"`
+	Type      string `json:"type"`
+}
+
+func (q *Queries) EnablePreference(ctx context.Context, arg EnablePreferenceParams) error {
+	_, err := q.db.Exec(ctx, enablePreference, arg.TenantID, arg.AccountID, arg.Type)
+	return err
 }
 
 const getVisibleAnnouncement = `-- name: GetVisibleAnnouncement :one
-SELECT a.id, a.tenant_id, a.title, a.content, a.scope, a.target_roles, a.publisher_id, a.published_at, a.expire_at,
-       (r.id IS NOT NULL)::boolean AS is_read
+SELECT a.id, a.tenant_id, a.title, a.content,
+       CASE WHEN a.tenant_id IS NULL THEN 1 WHEN a.target_roles IS NULL THEN 2 ELSE 3 END::smallint AS scope,
+       a.target_roles, a.publisher_id, a.published_at, a.expire_at,
+       (r.account_id IS NOT NULL)::boolean AS is_read
 FROM system_announcement a
 LEFT JOIN announcement_read r ON r.announcement_id = a.id AND r.tenant_id = $1 AND r.account_id = $2
 WHERE a.id = $3
   AND (a.tenant_id IS NULL OR a.tenant_id = $1)
   AND (a.expire_at IS NULL OR a.expire_at > now())
-  AND (a.scope <> 3 OR a.target_roles && $4::smallint[] OR a.publisher_id = $2)
+  AND (a.target_roles IS NULL OR a.target_roles && $4::smallint[] OR a.publisher_id = $2)
 `
 
 type GetVisibleAnnouncementParams struct {
@@ -368,13 +374,15 @@ func (q *Queries) GetVisibleAnnouncement(ctx context.Context, arg GetVisibleAnno
 }
 
 const listAnnouncements = `-- name: ListAnnouncements :many
-SELECT a.id, a.tenant_id, a.title, a.content, a.scope, a.target_roles, a.publisher_id, a.published_at, a.expire_at,
-       (r.id IS NOT NULL)::boolean AS is_read
+SELECT a.id, a.tenant_id, a.title, a.content,
+       CASE WHEN a.tenant_id IS NULL THEN 1 WHEN a.target_roles IS NULL THEN 2 ELSE 3 END::smallint AS scope,
+       a.target_roles, a.publisher_id, a.published_at, a.expire_at,
+       (r.account_id IS NOT NULL)::boolean AS is_read
 FROM system_announcement a
 LEFT JOIN announcement_read r ON r.announcement_id = a.id AND r.tenant_id = $1 AND r.account_id = $2
 WHERE (a.tenant_id IS NULL OR a.tenant_id = $1)
   AND (a.expire_at IS NULL OR a.expire_at > now())
-  AND (a.scope <> 3 OR a.target_roles && $3::smallint[] OR a.publisher_id = $2)
+  AND (a.target_roles IS NULL OR a.target_roles && $3::smallint[] OR a.publisher_id = $2)
 ORDER BY a.published_at DESC
 LIMIT $5::int OFFSET $4::int
 `
@@ -437,14 +445,81 @@ func (q *Queries) ListAnnouncements(ctx context.Context, arg ListAnnouncementsPa
 	return items, nil
 }
 
+const listDisabledPreferenceTypes = `-- name: ListDisabledPreferenceTypes :many
+SELECT type
+FROM notification_preference
+WHERE tenant_id = $1 AND account_id = $2
+ORDER BY type
+`
+
+type ListDisabledPreferenceTypesParams struct {
+	TenantID  int64 `json:"tenant_id"`
+	AccountID int64 `json:"account_id"`
+}
+
+// 缺失行表示默认接收，模板目录与强制策略由通知模块静态定义。
+func (q *Queries) ListDisabledPreferenceTypes(ctx context.Context, arg ListDisabledPreferenceTypesParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listDisabledPreferenceTypes, arg.TenantID, arg.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var type_ string
+		if err := rows.Scan(&type_); err != nil {
+			return nil, err
+		}
+		items = append(items, type_)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listNotificationReceiversBySource = `-- name: ListNotificationReceiversBySource :many
+SELECT receiver_id
+FROM notification
+WHERE tenant_id = $1
+  AND source_ref = $2
+  AND receiver_id = ANY($3::bigint[])
+`
+
+type ListNotificationReceiversBySourceParams struct {
+	TenantID    int64   `json:"tenant_id"`
+	SourceRef   string  `json:"source_ref"`
+	ReceiverIds []int64 `json:"receiver_ids"`
+}
+
+func (q *Queries) ListNotificationReceiversBySource(ctx context.Context, arg ListNotificationReceiversBySourceParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listNotificationReceiversBySource, arg.TenantID, arg.SourceRef, arg.ReceiverIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var receiver_id int64
+		if err := rows.Scan(&receiver_id); err != nil {
+			return nil, err
+		}
+		items = append(items, receiver_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listNotifications = `-- name: ListNotifications :many
-SELECT id, tenant_id, receiver_id, type, title, content, link, source_ref, is_read, read_at, created_at, deleted_at
+SELECT id, tenant_id, receiver_id, type, title, content, link, source_ref, is_read, created_at, is_deleted
 FROM notification
 WHERE receiver_id = $1
-  AND deleted_at IS NULL
+  AND is_deleted = false
   AND ($2::boolean IS NULL OR is_read = $2::boolean)
   AND ($3::text = '' OR type = $3::text)
-ORDER BY created_at DESC
+ORDER BY created_at DESC, id DESC
 LIMIT $5::int OFFSET $4::int
 `
 
@@ -481,48 +556,9 @@ func (q *Queries) ListNotifications(ctx context.Context, arg ListNotificationsPa
 			&i.Link,
 			&i.SourceRef,
 			&i.IsRead,
-			&i.ReadAt,
 			&i.CreatedAt,
-			&i.DeletedAt,
+			&i.IsDeleted,
 		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listPreferences = `-- name: ListPreferences :many
-SELECT t.type,
-       (CASE WHEN t.force THEN true ELSE COALESCE(p.enabled, true) END)::boolean AS enabled,
-       t.force
-FROM notification_template t
-LEFT JOIN notification_preference p ON p.type = t.type AND p.account_id = $1
-ORDER BY t.type
-`
-
-type ListPreferencesRow struct {
-	Type    string `json:"type"`
-	Enabled bool   `json:"enabled"`
-	Force   bool   `json:"force"`
-}
-
-// 以通知模板全表为基准左连本人偏好:未设置过的类型回默认启用,与 PreferenceEnabled 的
-// COALESCE(..., true) 口径一致。force 类通知 Send 时直接跳过偏好判定,故此处也恒回启用,
-// 让读到的状态与实际投递行为一致。只输出类型/开关/是否强制,不输出模板正文与投递通道。
-func (q *Queries) ListPreferences(ctx context.Context, accountID int64) ([]ListPreferencesRow, error) {
-	rows, err := q.db.Query(ctx, listPreferences, accountID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []ListPreferencesRow{}
-	for rows.Next() {
-		var i ListPreferencesRow
-		if err := rows.Scan(&i.Type, &i.Enabled, &i.Force); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -535,8 +571,8 @@ func (q *Queries) ListPreferences(ctx context.Context, accountID int64) ([]ListP
 
 const markAllNotificationsRead = `-- name: MarkAllNotificationsRead :exec
 UPDATE notification
-SET is_read = true, read_at = now()
-WHERE receiver_id = $1 AND is_read = false AND deleted_at IS NULL
+SET is_read = TRUE
+WHERE receiver_id = $1 AND is_read = FALSE AND is_deleted = false
 `
 
 func (q *Queries) MarkAllNotificationsRead(ctx context.Context, receiverID int64) error {
@@ -544,44 +580,28 @@ func (q *Queries) MarkAllNotificationsRead(ctx context.Context, receiverID int64
 	return err
 }
 
-const markAnnouncementRead = `-- name: MarkAnnouncementRead :one
-INSERT INTO announcement_read (id, tenant_id, announcement_id, account_id, read_at)
-VALUES ($1, $2, $3, $4, now())
-ON CONFLICT (tenant_id, announcement_id, account_id)
-DO UPDATE SET read_at = now()
-RETURNING id, tenant_id, announcement_id, account_id, read_at
+const markAnnouncementRead = `-- name: MarkAnnouncementRead :exec
+INSERT INTO announcement_read (tenant_id, announcement_id, account_id)
+VALUES ($1, $2, $3)
+ON CONFLICT (tenant_id, announcement_id, account_id) DO NOTHING
 `
 
 type MarkAnnouncementReadParams struct {
-	ID             int64 `json:"id"`
 	TenantID       int64 `json:"tenant_id"`
 	AnnouncementID int64 `json:"announcement_id"`
 	AccountID      int64 `json:"account_id"`
 }
 
-func (q *Queries) MarkAnnouncementRead(ctx context.Context, arg MarkAnnouncementReadParams) (AnnouncementRead, error) {
-	row := q.db.QueryRow(ctx, markAnnouncementRead,
-		arg.ID,
-		arg.TenantID,
-		arg.AnnouncementID,
-		arg.AccountID,
-	)
-	var i AnnouncementRead
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.AnnouncementID,
-		&i.AccountID,
-		&i.ReadAt,
-	)
-	return i, err
+func (q *Queries) MarkAnnouncementRead(ctx context.Context, arg MarkAnnouncementReadParams) error {
+	_, err := q.db.Exec(ctx, markAnnouncementRead, arg.TenantID, arg.AnnouncementID, arg.AccountID)
+	return err
 }
 
 const markNotificationRead = `-- name: MarkNotificationRead :one
 UPDATE notification
-SET is_read = true, read_at = now()
-WHERE id = $1 AND receiver_id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, receiver_id, type, title, content, link, source_ref, is_read, read_at, created_at, deleted_at
+SET is_read = TRUE
+WHERE id = $1 AND receiver_id = $2 AND is_deleted = false
+RETURNING id, tenant_id, receiver_id, type, title, content, link, source_ref, is_read, created_at, is_deleted
 `
 
 type MarkNotificationReadParams struct {
@@ -602,17 +622,16 @@ func (q *Queries) MarkNotificationRead(ctx context.Context, arg MarkNotification
 		&i.Link,
 		&i.SourceRef,
 		&i.IsRead,
-		&i.ReadAt,
 		&i.CreatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const preferenceEnabled = `-- name: PreferenceEnabled :one
-SELECT COALESCE((
-    SELECT enabled FROM notification_preference WHERE tenant_id = $1 AND account_id = $2 AND type = $3
-), true)::boolean
+SELECT NOT EXISTS (
+    SELECT 1 FROM notification_preference WHERE tenant_id = $1 AND account_id = $2 AND type = $3
+)::boolean
 `
 
 type PreferenceEnabledParams struct {
@@ -621,44 +640,9 @@ type PreferenceEnabledParams struct {
 	Type      string `json:"type"`
 }
 
-func (q *Queries) PreferenceEnabled(ctx context.Context, arg PreferenceEnabledParams) (bool, error) {
+func (q *Queries) PreferenceEnabled(ctx context.Context, arg PreferenceEnabledParams) (pgtype.Bool, error) {
 	row := q.db.QueryRow(ctx, preferenceEnabled, arg.TenantID, arg.AccountID, arg.Type)
-	var column_1 bool
+	var column_1 pgtype.Bool
 	err := row.Scan(&column_1)
 	return column_1, err
-}
-
-const upsertPreference = `-- name: UpsertPreference :one
-INSERT INTO notification_preference (id, tenant_id, account_id, type, enabled)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (tenant_id, account_id, type)
-DO UPDATE SET enabled = EXCLUDED.enabled
-RETURNING type, enabled, (SELECT force FROM notification_template WHERE type = notification_preference.type)::boolean AS force
-`
-
-type UpsertPreferenceParams struct {
-	ID        int64  `json:"id"`
-	TenantID  int64  `json:"tenant_id"`
-	AccountID int64  `json:"account_id"`
-	Type      string `json:"type"`
-	Enabled   bool   `json:"enabled"`
-}
-
-type UpsertPreferenceRow struct {
-	Type    string `json:"type"`
-	Enabled bool   `json:"enabled"`
-	Force   bool   `json:"force"`
-}
-
-func (q *Queries) UpsertPreference(ctx context.Context, arg UpsertPreferenceParams) (UpsertPreferenceRow, error) {
-	row := q.db.QueryRow(ctx, upsertPreference,
-		arg.ID,
-		arg.TenantID,
-		arg.AccountID,
-		arg.Type,
-		arg.Enabled,
-	)
-	var i UpsertPreferenceRow
-	err := row.Scan(&i.Type, &i.Enabled, &i.Force)
-	return i, err
 }

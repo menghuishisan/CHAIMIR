@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"uuid"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/background"
@@ -19,8 +20,6 @@ import (
 	"chaimir/internal/platform/upload"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
-
-	"github.com/google/uuid"
 )
 
 var errTaskNotClaimable = errors.New("导入导出任务当前不可领取")
@@ -60,7 +59,6 @@ type ServiceDeps struct {
 type TaskListQuery struct {
 	TenantID  int64
 	AccountID int64
-	Channel   Channel
 	Status    Status
 	Page      int
 	Size      int
@@ -76,7 +74,6 @@ type DownloadGrantDTO struct {
 // TaskDTO 是统一导入导出任务的用户向快照。
 type TaskDTO struct {
 	TaskID              string `json:"task_id"`
-	Channel             string `json:"channel"`
 	Subject             string `json:"subject"`
 	Status              string `json:"status"`
 	ContentType         string `json:"content_type,omitempty"`
@@ -87,7 +84,6 @@ type TaskDTO struct {
 	ArtifactContentType string `json:"artifact_content_type,omitempty"`
 	ArtifactFileName    string `json:"artifact_file_name,omitempty"`
 	CreatedAt           string `json:"created_at"`
-	UpdatedAt           string `json:"updated_at"`
 	CompletedAt         string `json:"completed_at,omitempty"`
 	NextAttemptAfter    string `json:"next_attempt_after,omitempty"`
 }
@@ -134,83 +130,53 @@ func (s *Service) GetTask(ctx context.Context, tenantID, taskID int64) (Task, er
 }
 
 // ListTasks 查询当前账号的导入导出任务,返回当前页、总记录数与规范化后的分页参数。
-func (s *Service) ListTasks(ctx context.Context, query TaskListQuery) ([]Task, int64, int, int, pagex.Facets, error) {
+func (s *Service) ListTasks(ctx context.Context, query TaskListQuery) ([]Task, int64, int, int, error) {
 	if query.TenantID < 0 || query.AccountID <= 0 {
-		return nil, 0, 0, 0, nil, apperr.ErrTransferTaskInvalid
-	}
-	if query.Channel != "" {
-		if err := validateChannel(query.Channel); err != nil {
-			return nil, 0, 0, 0, nil, apperr.ErrTransferTaskInvalid.WithCause(err)
-		}
+		return nil, 0, 0, 0, apperr.ErrTransferTaskInvalid
 	}
 	if query.Status != "" && !validStatus(query.Status) {
-		return nil, 0, 0, 0, nil, apperr.ErrTransferTaskInvalid
+		return nil, 0, 0, 0, apperr.ErrTransferTaskInvalid
 	}
 	page, size := pagex.Normalize(query.Page, query.Size)
 	limit, offset := pagex.LimitOffset(page, size)
-	items, total, byChannel, err := s.store.ListTasks(ctx, ListTasksQuery{
+	items, total, err := s.store.ListTasks(ctx, ListTasksQuery{
 		TenantID:  query.TenantID,
 		AccountID: query.AccountID,
-		Channel:   query.Channel,
 		Status:    query.Status,
 		Limit:     limit,
 		Offset:    offset,
 	})
 	if err != nil {
-		return nil, 0, 0, 0, nil, err
+		return nil, 0, 0, 0, err
 	}
-	return items, total, page, size, pagex.Facets{"channel": byChannel}, nil
+	return items, total, page, size, nil
 }
 
-// ExportSchedule 指示调用方结束请求，或在指定时刻（零值为常规轮询）复查。
-type ExportSchedule struct {
-	Finished  bool
-	NextCheck time.Time
+// ListDueExports 只扫描本类可领取任务，终态和有效租约不会占据后续扫描批次。
+func (s *Service) ListDueExports(ctx context.Context, subject string, limit int32) ([]Task, error) {
+	if strings.TrimSpace(subject) == "" || limit <= 0 {
+		return nil, apperr.ErrTransferTaskInvalid
+	}
+	return s.store.ListDueExports(ctx, subject, limit)
 }
 
-// ProcessExport 处理一次导出请求；即使失败也返回调用方应采取的调度决定。
-func (s *Service) ProcessExport(ctx context.Context, tenantID, taskID int64, build func(context.Context) ([]byte, error)) (ExportSchedule, error) {
+// ProcessExport 领取后使用同一任务的输入执行；竞争失败由后续权威任务扫描自然处理。
+func (s *Service) ProcessExport(ctx context.Context, tenantID, taskID int64, build func(context.Context, Task) ([]byte, error)) error {
 	if tenantID < 0 || taskID <= 0 || build == nil {
-		return ExportSchedule{}, apperr.ErrTransferTaskInvalid
+		return apperr.ErrTransferTaskInvalid
 	}
-	task, err := s.store.ClaimTask(ctx, tenantID, taskID, uuid.NewString(), s.manager.Config.LeaseDuration)
+	task, err := s.store.ClaimTask(ctx, tenantID, taskID, uuid.New().String(), s.manager.Config.LeaseDuration)
 	if errors.Is(err, errTaskNotClaimable) {
-		return s.exportSchedule(ctx, tenantID, taskID)
+		return nil
 	}
 	if err != nil {
-		return ExportSchedule{}, err
+		return err
 	}
 	if err := s.runExport(ctx, task, build); err != nil {
-		failed, writeErr := s.store.FailTask(ctx, task, strings.TrimSpace(err.Error()), s.manager.Config.RetryDelay)
-		if writeErr != nil {
-			return ExportSchedule{}, errors.Join(err, writeErr)
-		}
-		if failed.Status == StatusFailed {
-			return ExportSchedule{Finished: true}, err
-		}
-		return ExportSchedule{NextCheck: failed.NextAttemptAfter}, err
+		_, writeErr := s.store.FailTask(ctx, task, strings.TrimSpace(err.Error()), s.manager.Config.RetryDelay)
+		return errors.Join(err, writeErr)
 	}
-	return ExportSchedule{Finished: true}, nil
-}
-
-func (s *Service) exportSchedule(ctx context.Context, tenantID, taskID int64) (ExportSchedule, error) {
-	task, err := s.store.GetTask(ctx, tenantID, taskID)
-	if errors.Is(err, apperr.ErrTransferTaskNotFound) {
-		return ExportSchedule{Finished: true}, nil
-	}
-	if err != nil {
-		return ExportSchedule{}, err
-	}
-	switch task.Status {
-	case StatusSucceeded, StatusFailed:
-		return ExportSchedule{Finished: true}, nil
-	case StatusRetrying:
-		return ExportSchedule{NextCheck: task.NextAttemptAfter}, nil
-	case StatusRunning:
-		return ExportSchedule{NextCheck: task.LeaseUntil}, nil
-	default:
-		return ExportSchedule{}, nil
-	}
+	return nil
 }
 
 func (s *Service) runWithLease(ctx context.Context, task Task, run func(context.Context) error) error {
@@ -236,13 +202,13 @@ func (s *Service) runWithLease(ctx context.Context, task Task, run func(context.
 	return err
 }
 
-func (s *Service) runExport(ctx context.Context, task Task, build func(context.Context) ([]byte, error)) error {
-	if task.AccountID <= 0 || task.Channel != ChannelExport {
+func (s *Service) runExport(ctx context.Context, task Task, build func(context.Context, Task) ([]byte, error)) error {
+	if task.AccountID <= 0 {
 		return apperr.ErrTransferTaskInvalid
 	}
 	var plan storage.UploadPlan
 	err := s.runWithLease(ctx, task, func(workCtx context.Context) error {
-		data, err := build(workCtx)
+		data, err := build(workCtx, task)
 		if err != nil {
 			return err
 		}
@@ -252,8 +218,8 @@ func (s *Service) runExport(ctx context.Context, task Task, build func(context.C
 		}
 		req := storage.PlanUploadRequest{
 			TenantID: task.TenantID, AccountID: task.AccountID, AllowPlatformScope: task.TenantID == 0,
-			Module: "transfer", ResourceType: string(ChannelExport), ResourceID: ids.Format(task.TaskID),
-			FileName: name, ContentType: task.ContentType, ExpectedBucket: s.objects.BucketReport(), AllowedFileName: true, Content: data,
+			Module: "transfer", ResourceType: "export", ResourceID: ids.Format(task.TaskID),
+			FileName: name, ContentType: task.ContentType, ExpectedBucket: s.objects.BucketReport(), Content: data,
 		}
 		if task.ContentType == upload.XLSXContentType {
 			req.KindValidator = func(name, contentType string, data []byte) bool {
@@ -268,7 +234,7 @@ func (s *Service) runExport(ctx context.Context, task Task, build func(context.C
 	})
 	registrationUncertain := false
 	if err == nil {
-		_, err = s.store.completeTask(ctx, task, Artifact{ObjectRef: plan.ObjectRef, Size: plan.Size, ContentType: task.ContentType, FileName: task.FileName})
+		_, err = s.store.completeTask(ctx, task, Artifact{ObjectRef: plan.ObjectRef, Size: plan.Size})
 		registrationUncertain = errors.Is(err, db.ErrCommitOutcomeUnknown)
 	}
 	if err == nil || plan.Key == "" {
@@ -298,7 +264,7 @@ func (s *Service) BuildDownloadGrant(ctx context.Context, tenantID, taskID, acco
 		AllowPlatformScope: task.TenantID == 0,
 		ObjectRef:          task.Artifact.ObjectRef,
 		Module:             "transfer",
-		ResourceType:       string(task.Channel),
+		ResourceType:       "export",
 		ResourceID:         ids.Format(task.TaskID),
 	})
 	if err != nil {
@@ -322,7 +288,6 @@ func EnsureTaskOwner(task Task, tenantID, accountID int64, tenantAdmin bool) err
 func TaskToDTO(task Task) TaskDTO {
 	return TaskDTO{
 		TaskID:              ids.Format(task.TaskID),
-		Channel:             string(task.Channel),
 		Subject:             task.Subject,
 		Status:              string(task.Status),
 		ContentType:         task.ContentType,
@@ -333,7 +298,6 @@ func TaskToDTO(task Task) TaskDTO {
 		ArtifactContentType: task.Artifact.ContentType,
 		ArtifactFileName:    task.Artifact.FileName,
 		CreatedAt:           timex.RFC3339OrEmpty(task.CreatedAt),
-		UpdatedAt:           timex.RFC3339OrEmpty(task.UpdatedAt),
 		CompletedAt:         timex.RFC3339OrEmpty(task.CompletedAt),
 		NextAttemptAfter:    timex.RFC3339OrEmpty(task.NextAttemptAfter),
 	}

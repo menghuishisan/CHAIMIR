@@ -1,6 +1,7 @@
 // 运营统计的自然日范围与指标分组。
 
 import { parseDateInput } from '../../utils/dateInput.ts'
+import type { StatisticsMetrics } from '@chaimir/api-client'
 
 /** 自定义范围必须为有效闭区间；预设包含今天，无效地址回到近30天。 */
 export function statisticsDateRange(
@@ -28,7 +29,7 @@ function isoDate(offsetDays: number, now: Date): string {
 export interface StatisticsMetricGroup {
   id: string
   title: string
-  keys: string[]
+  keys: (keyof StatisticsMetrics)[]
 }
 
 /** STATISTICS_METRIC_GROUPS 按业务语义拆分趋势图,每组不超过图表系列上限。 */

@@ -2,8 +2,8 @@ package storage
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"path"
@@ -16,14 +16,13 @@ import (
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
-	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
 
 	"github.com/gin-gonic/gin"
 )
 
 type downloadStore interface {
-	OpenDownload(ctx context.Context, bucket, key string) (ReadSeekCloser, int64, string, error)
+	OpenDownload(ctx context.Context, bucket, key string) (io.ReadSeekCloser, int64, string, error)
 }
 
 type grantConsumer interface {
@@ -46,13 +45,13 @@ func RegisterDownloadRoutes(r gin.IRouter, objects downloadStore, consumer grant
 	if r == nil {
 		return apperr.ErrHTTPRouterMissing
 	}
-	if objects == nil || consumer == nil || strings.TrimSpace(files.SigningKey) == "" {
+	if objects == nil || consumer == nil || strings.TrimSpace(files.signingKey) == "" {
 		return apperr.ErrHTTPServiceMissing
 	}
 	if authn == nil {
 		return apperr.ErrHTTPAuthMissing
 	}
-	api := downloadAPI{objects: objects, consumer: consumer, signingKey: files.SigningKey}
+	api := downloadAPI{objects: objects, consumer: consumer, signingKey: files.signingKey}
 	// 本入口接受 Bearer 头或路径受限 Cookie:`<video src>` 这类由浏览器自身发起的请求
 	// 发不出 Authorization 头,而 query 的 `token` 参数位已被投放授权占用,不能同名两义
 	// (见 docs/总-API接口总览.md §统一文件服务「鉴权载体」)。
@@ -62,7 +61,7 @@ func RegisterDownloadRoutes(r gin.IRouter, objects downloadStore, consumer grant
 
 func (a downloadAPI) download(c *gin.Context) {
 	token := strings.TrimSpace(c.Query("token"))
-	grant, err := VerifyDownloadGrantToken(token, a.signingKey)
+	grant, err := verifyDownloadGrantToken(token, a.signingKey, timex.Now())
 	if err != nil {
 		response.Fail(c, apperr.ErrDownloadGrantInvalid.WithCause(err))
 		return
@@ -116,17 +115,13 @@ func authorizeDownloadGrant(grant DownloadGrant, id tenant.Identity) error {
 	return nil
 }
 
-// 同一授权的等价外层编码必须共用消费记录；摘要只覆盖已验签的规范化内容。
+// 同一签发的不同外层编码共享 jti，每次重新签发有独立的消费记录。
 func consumeDownloadGrant(ctx context.Context, consumer grantConsumer, grant DownloadGrant, now time.Time) error {
 	ttl := grant.ExpiresAt.UTC().Sub(now.UTC())
 	if ttl <= 0 {
 		return apperr.ErrDownloadGrantInvalid
 	}
-	payload, err := json.Marshal(downloadGrantTokenPayloadFromGrant(grant))
-	if err != nil {
-		return fmt.Errorf("编码下载授权消费标识失败: %w", err)
-	}
-	key := "storage:download-grant:" + pkgcrypto.SHA256Hex(payload)
+	key := "storage:download-grant:" + grant.tokenID.String()
 	ok, err := consumer.SetNX(ctx, key, ttl)
 	if err != nil {
 		return fmt.Errorf("记录下载授权消费状态失败: %w", err)

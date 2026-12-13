@@ -15,7 +15,7 @@ import (
 
 // SubmitJudgeTask 创建不需要原子绑定的判题任务，重复来源沿用已有任务。
 func (s *Service) SubmitJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest) (contracts.JudgeTaskInfo, error) {
-	if strings.TrimSpace(req.SourceScope) == contracts.JudgeSourceScopeExperiment || strings.HasPrefix(strings.TrimSpace(req.SourceRef), contracts.JudgeSourceScopeExperiment+":") || isBattleSourceRef(strings.TrimSpace(req.SourceRef)) {
+	if strings.TrimSpace(req.SourceScope) == contracts.JudgeSourceScopeExperiment || strings.HasPrefix(strings.TrimSpace(req.SourceRef), contracts.JudgeSourceScopeExperiment+":") || isBattleSourceRef(strings.TrimSpace(req.SourceRef)) || isContestSolveSubmissionSourceRef(strings.TrimSpace(req.SourceRef)) {
 		return contracts.JudgeTaskInfo{}, apperr.ErrJudgeSubmitInvalid
 	}
 	return s.submitJudgeTask(ctx, req, nil)
@@ -23,12 +23,17 @@ func (s *Service) SubmitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 
 // SubmitBoundJudgeTask 将新任务与所属业务记录绑定在同一租户事务中提交。
 func (s *Service) SubmitBoundJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest, bind func(context.Context, contracts.JudgeTaskInfo) error) (contracts.JudgeTaskInfo, error) {
-	experiment := req.SourceScope == contracts.JudgeSourceScopeExperiment && strings.HasPrefix(req.SourceRef, contracts.JudgeSourceScopeExperiment+":")
-	battle := req.SourceScope == "contest" && isBattleSourceRef(req.SourceRef) && req.SandboxMode == contracts.JudgeSandboxModeReuse
-	if bind == nil || req.TenantID != req.SubmitterTenantID || !(experiment || battle) {
+	if bind == nil || !validBoundJudgeScope(req) {
 		return contracts.JudgeTaskInfo{}, apperr.ErrJudgeSubmitInvalid
 	}
 	return s.submitJudgeTask(ctx, req, bind)
+}
+
+func validBoundJudgeScope(req contracts.JudgeSubmitRequest) bool {
+	experiment := req.SourceScope == contracts.JudgeSourceScopeExperiment && strings.HasPrefix(req.SourceRef, contracts.JudgeSourceScopeExperiment+":") && req.TenantID == req.SubmitterTenantID
+	battle := req.SourceScope == "contest" && isBattleSourceRef(req.SourceRef) && req.SandboxMode == contracts.JudgeSandboxModeReuse && req.TenantID == req.SubmitterTenantID
+	contestSubmission := req.SourceScope == "contest" && isContestSolveSubmissionSourceRef(req.SourceRef)
+	return experiment || battle || contestSubmission
 }
 
 func (s *Service) submitJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest, bind func(context.Context, contracts.JudgeTaskInfo) error) (contracts.JudgeTaskInfo, error) {
@@ -88,7 +93,6 @@ func (s *Service) submitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 	if err != nil {
 		return contracts.JudgeTaskInfo{}, err
 	}
-	snapshot.CodeHash = codeHash
 	ownership := sourceOwnershipFromRequest(req)
 	if err := validateSourceOwnership(ownership); err != nil {
 		return contracts.JudgeTaskInfo{}, err
@@ -120,6 +124,7 @@ func (s *Service) submitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 	if err := s.checkSubmitRate(ctx, task); err != nil {
 		return contracts.JudgeTaskInfo{}, err
 	}
+	task.codeFeatures = vector
 	requestedTaskID := task.ID
 	archiveRef := ""
 	if requiresCode {
@@ -142,11 +147,6 @@ func (s *Service) submitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 				return apperr.ErrJudgeSubmitInvalid
 			}
 			return nil
-		}
-		if requiresCode {
-			if _, err := tx.CreateFingerprint(ctx, SubmissionFingerprint{ID: s.ids.Generate(), TenantID: task.TenantID, SourceRef: task.SourceRef, ProblemRef: task.ProblemRef, SubmitterTenantID: task.SubmitterTenantID, SubmitterID: task.SubmitterID, CodeHash: task.CodeHash, SimVector: vector}); err != nil {
-				return apperr.ErrFingerprintSimilarityFailed.WithCause(err)
-			}
 		}
 		if err := s.writeSystemAudit(ctx, task.TenantID, "judge.submit", "judge_task", task.ID, map[string]any{"source_ref": task.SourceRef, "problem_ref": task.ProblemRef, "submitter_id": task.SubmitterID}); err != nil {
 			return err
@@ -260,6 +260,42 @@ func (s *Service) Rejudge(ctx context.Context, tenantID, taskID int64) (contract
 	if err != nil {
 		return contracts.JudgeTaskInfo{}, err
 	}
+	return contractTaskInfoFromModel(info), nil
+}
+
+// RejudgeBoundJudgeTask 把重判队列重置与竞赛提交账本更新放入同一事务。
+func (s *Service) RejudgeBoundJudgeTask(ctx context.Context, tenantID, taskID int64, bind func(context.Context, contracts.JudgeTaskInfo) error) (contracts.JudgeTaskInfo, error) {
+	if tenantID <= 0 || taskID <= 0 || bind == nil {
+		return contracts.JudgeTaskInfo{}, apperr.ErrJudgeSubmitInvalid
+	}
+	var info JudgeTaskInfo
+	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		existing, err := tx.GetJudgeTask(ctx, tenantID, taskID)
+		if err != nil {
+			return apperr.ErrJudgeTaskNotFound.WithCause(err)
+		}
+		if existing.SourceScope != "contest" || isBattleTask(existing) {
+			return apperr.ErrJudgeTaskStateInvalid
+		}
+		snapshot := existing.InputSnapshot
+		snapshot.Rejudge = true
+		task, err := tx.ResetJudgeTaskForRejudge(ctx, tenantID, taskID, snapshot)
+		if err != nil {
+			return apperr.ErrJudgeTaskStateInvalid.WithCause(err)
+		}
+		info, err = tx.GetJudgeTaskInfo(ctx, tenantID, taskID)
+		if err != nil {
+			return apperr.ErrJudgeTaskNotFound.WithCause(err)
+		}
+		info.Task = task
+		if err := s.writeSystemAudit(ctx, tenantID, "judge.rejudge.bound", "judge_task", task.ID, map[string]any{"source_ref": task.SourceRef, "submitter_id": task.SubmitterID}); err != nil {
+			return err
+		}
+		return bind(ctx, contractTaskInfoFromModel(info))
+	}); err != nil {
+		return contracts.JudgeTaskInfo{}, err
+	}
+	s.publishProgress(ctx, tenantID, info.Task.ID, info.Task.Status, ProgressStageQueued, "判题任务已进入重判队列")
 	return contractTaskInfoFromModel(info), nil
 }
 

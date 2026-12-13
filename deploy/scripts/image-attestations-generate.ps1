@@ -287,11 +287,13 @@ if (-not (Test-CosignKeyPair -Directory $cosignDir)) {
 }
 
 $dockerConfigDir = $config["SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR"]
+$preloadExportEnvironment = @{}
 if (-not [string]::IsNullOrWhiteSpace($dockerConfigDir)) {
     $resolvedDockerConfig = Resolve-DeployPath -Value $dockerConfigDir
     if (-not (Test-Path -LiteralPath (Join-Path $resolvedDockerConfig "config.json"))) {
         throw "缺少 Docker registry 认证配置: $resolvedDockerConfig\config.json"
     }
+    $preloadExportEnvironment['DOCKER_CONFIG'] = $resolvedDockerConfig
 }
 
 $scanLog = Join-Path $runDirectory "image-attestations-trivy.log"
@@ -350,10 +352,47 @@ foreach ($item in $items) {
         Write-Warning "Blocking attestation ${canonicalRef}: Trivy 扫描未通过"
         continue
     }
+    $preloads = @()
+    $preloadSboms = [System.Collections.Generic.List[string]]::new()
+    if ($entry.PreloadInventory) {
+        try {
+            $preloads = @(Export-ChaimirImagePreloads -Image $canonicalRef -Inventory $entry.PreloadInventory `
+                -Directory (Join-Path $runDirectory "preloads-$artifactName") -Environment $preloadExportEnvironment)
+            $preloadIndex = 0
+            foreach ($preload in $preloads) {
+                $preloadIndex++
+                $preloadName = "$artifactName-preload-$preloadIndex"
+                $preloadInput = "/evidence/preloads-$artifactName/$preloadIndex.tar"
+                Invoke-ComposeTool -Tool 'trivy' -ToolArgs @(
+                    'image', '--input', $preloadInput, '--config', '/trivy.yaml', '--format', 'json'
+                ) -Context "预载镜像扫描 $($preload.Reference)@$($preload.Digest)" `
+                    -TrivyOutput "trivy/$preloadName.json" *>> $scanLog
+                $preloadReport = Get-Content -LiteralPath (Join-Path $trivyDir "$preloadName.json") -Raw | ConvertFrom-Json
+                if (-not @($preloadReport.Results | Where-Object { $null -ne $_ }).Count) { throw "预载扫描未识别任何包: $($preload.Reference)" }
+                Invoke-ComposeTool -Tool 'trivy' -ToolArgs @(
+                    'image', '--input', $preloadInput, '--format', 'cyclonedx'
+                ) -Context "预载镜像 SBOM $($preload.Reference)@$($preload.Digest)" `
+                    -TrivyOutput "sbom/$preloadName.cdx.json" *>> $scanLog
+                $preloadSbomPath = Join-Path $sbomDir "$preloadName.cdx.json"
+                $bom = Get-Content -LiteralPath $preloadSbomPath -Raw | ConvertFrom-Json
+                if ($bom.bomFormat -cne 'CycloneDX') { throw "预载 SBOM 无效: $($preload.Reference)" }
+                $preloadSboms.Add($preloadSbomPath)
+            }
+        } catch {
+            $blockedItems.Add([pscustomobject]@{
+                image = $item.Image; digest = $item.Digest
+                reason = "预载镜像导出、扫描或 SBOM 未通过: $($_.Exception.Message)"
+                manifest = $entry.Manifest
+            })
+            Write-Warning "Blocking attestation ${canonicalRef}: 预载镜像未通过"
+            continue
+        }
+    }
     $sbomName = "$artifactName.cdx.json"
     $sbomFile = Join-Path $sbomDir $sbomName
     try {
-        $sbomArgs = @("image", "--image-src", "remote", "--format", "cyclonedx")
+        # The preceding Trivy invocation owns the vulnerability and secret gates. Keep SBOM generation as inventory plus license metadata so global scanner config cannot rerun vulnerability analysis with different manifest exceptions.
+        $sbomArgs = @("image", "--image-src", "remote", "--scanners", "license", "--exit-code", "0", "--format", "cyclonedx")
         $sbomArgs += $toolRef
         Invoke-ComposeTool -Tool "trivy" -ToolArgs $sbomArgs -Context "生成 SBOM $canonicalRef" -TrivyOutput "sbom/$sbomName" *>> $scanLog
     } catch {
@@ -379,6 +418,9 @@ foreach ($item in $items) {
         )
         $cosignAttestArgs += $toolRef
         Invoke-ComposeTool -Tool "cosign" -ToolArgs $cosignAttestArgs -Context "Cosign SBOM 证明 $canonicalRef" -PredicateFile $sbomFile *>> $signLog
+        foreach ($preloadSbom in $preloadSboms) {
+            Invoke-ComposeTool -Tool 'cosign' -ToolArgs $cosignAttestArgs -Context "Cosign 预载 SBOM 证明 $canonicalRef" -PredicateFile $preloadSbom *>> $signLog
+        }
     } catch {
         $blockedItems.Add([pscustomobject]@{
             image    = $item.Image

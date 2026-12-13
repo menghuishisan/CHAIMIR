@@ -15,7 +15,7 @@ import (
 
 // finalizeBattleMatch 仅确认外部交付进度,失败或崩溃后按租约恢复,不重新结算积分。
 func (s *Service) finalizeBattleMatch(ctx context.Context, match BattleMatch) error {
-	if match.Status != BattleMatchStatusDone && match.Status != BattleMatchStatusFailed {
+	if match.Status != BattleMatchStatusDone && match.Status != BattleMatchStatusFailed && match.Status != BattleMatchStatusReplayed {
 		return apperr.ErrContestBattleMatchFailed
 	}
 	duration := time.Duration(s.cfg.MatchmakerLeaseDurationMs) * time.Millisecond
@@ -44,6 +44,8 @@ func (s *Service) finalizeBattleMatch(ctx context.Context, match BattleMatch) er
 	reason := "battle_failed"
 	if match.Status == BattleMatchStatusDone {
 		reason = "battle_finished"
+	} else if match.Status == BattleMatchStatusReplayed {
+		reason = "battle_replayed"
 	}
 	if err := s.sandbox.RecycleByScopeRef(deliveryCtx, contracts.SandboxRecycleRequest{TenantID: match.TenantID, ScopeRef: match.ScopeRef, SourceRef: match.SourceRef, Reason: reason}); err != nil {
 		return apperr.ErrContestSandboxUnavailable.WithCause(err)

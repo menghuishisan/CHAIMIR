@@ -37,14 +37,14 @@ func (c *Cipher) Encrypt(plaintext []byte) ([]byte, error) {
 }
 
 // ProtectPhone 返回手机号密文和检索用 HMAC。
-func ProtectPhone(cipher *Cipher, hmacKey []byte, phone string) (enc []byte, hash string, err error) {
+func ProtectPhone(cipher *Cipher, hmacKey []byte, phone string) (enc []byte, hash []byte, err error) {
 	enc, err = cipher.Encrypt([]byte(phone))
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
-	hash, err = HMACHash(hmacKey, phone)
+	hash, err = HMACSHA256(hmacKey, phone)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
 	return enc, hash, nil
 }

@@ -21,10 +21,9 @@ type RuntimeRequest struct {
 
 // RuntimeImageRequest 是平台管理员登记运行时镜像版本的请求。
 type RuntimeImageRequest struct {
-	ImageURL     string `json:"image_url"`
-	Version      string `json:"version"`
-	Digest       string `json:"digest"`
-	GenesisBaked bool   `json:"genesis_baked"`
+	ImageURL string `json:"image_url"`
+	Version  string `json:"version"`
+	Digest   string `json:"digest"`
 }
 
 // ToolRequest 是平台管理员注册或更新沙箱工具的请求。
@@ -45,23 +44,25 @@ type RuntimeResponse struct {
 	Eco          string `json:"eco"`
 	AdapterLevel int16  `json:"adapter_level"`
 	// AdapterSpec 是经过校验的运行时声明序列化结果;可执行的内部模型只留在沙箱模块内。
-	AdapterSpec    json.RawMessage `json:"adapter_spec"`
-	CapabilityImpl string          `json:"capability_impl"`
-	PluginRef      string          `json:"plugin_ref"`
-	SelftestStatus int16           `json:"selftest_status"`
-	Status         int16           `json:"status"`
+	AdapterSpec     json.RawMessage `json:"adapter_spec"`
+	CapabilityImpl  string          `json:"capability_impl"`
+	PluginRef       string          `json:"plugin_ref"`
+	SelftestStatus  int16           `json:"selftest_status"`
+	ExecutionDigest string          `json:"execution_digest"`
+	Status          int16           `json:"status"`
 	// AvailableImageCount 可用镜像版本数;只在列表里给出(详情页另有完整镜像列表)
 	AvailableImageCount *int64 `json:"available_image_count,omitempty"`
 }
 
 // RuntimeImageResponse 是运行时镜像接口的稳定输出 DTO。
 type RuntimeImageResponse struct {
-	ID           ids.ID `json:"id"`
-	RuntimeID    ids.ID `json:"runtime_id"`
-	ImageURL     string `json:"image_url"`
-	Version      string `json:"version"`
-	Status       int16  `json:"status"`
-	GenesisBaked bool   `json:"genesis_baked"`
+	ID              ids.ID `json:"id"`
+	RuntimeID       ids.ID `json:"runtime_id"`
+	ImageURL        string `json:"image_url"`
+	Version         string `json:"version"`
+	Status          int16  `json:"status"`
+	ExecutionDigest string `json:"execution_digest"`
+	SelftestStatus  int16  `json:"selftest_status"`
 }
 
 // ToolResponse 是沙箱工具管理接口的稳定输出 DTO。
@@ -191,10 +192,12 @@ type RuntimeSelftestDetail struct {
 
 // RuntimeSelftestResponse 描述运行时接入即测的当前结果。
 type RuntimeSelftestResponse struct {
-	RuntimeID      ids.ID                `json:"runtime_id"`
-	SelftestStatus int16                 `json:"selftest_status"`
-	RuntimeStatus  int16                 `json:"runtime_status"`
-	Detail         RuntimeSelftestDetail `json:"detail"`
+	RuntimeID       ids.ID                `json:"runtime_id"`
+	ImageID         ids.ID                `json:"image_id"`
+	ExecutionDigest string                `json:"execution_digest"`
+	SelftestStatus  int16                 `json:"selftest_status"`
+	RuntimeStatus   int16                 `json:"runtime_status"`
+	Detail          RuntimeSelftestDetail `json:"detail"`
 }
 
 // SandboxResponse 描述用户侧可见的沙箱状态,不暴露 Kubernetes Namespace 等内部资源名。

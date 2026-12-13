@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -18,12 +17,12 @@ import (
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 	"github.com/xuri/excelize/v2"
 )
@@ -72,8 +71,8 @@ func importTemplateRecords(targetType int16) ([][]string, string, error) {
 		}, "teacher_import_template", nil
 	case ImportTargetStudent:
 		return [][]string{
-			{"phone", "name", "no", "org_id", "enrollment_year", "initial_password"},
-			{"13800000001", "张三", "20240001", "2001", "2024", ""},
+			{"phone", "name", "no", "org_id", "initial_password"},
+			{"13800000001", "张三", "20240001", "2001", ""},
 		}, "student_import_template", nil
 	default:
 		return nil, "", apperr.ErrIdentityImportTypeInvalid
@@ -128,14 +127,13 @@ type importRow struct {
 	// OrgID 允许为空,这样组织 ID 无效的错误行仍可持久化为预览结果。
 	OrgID           *ids.ID `json:"org_id,omitempty"`
 	BaseIdentity    int16   `json:"base_identity"`
-	EnrollmentYear  int16   `json:"enrollment_year,omitempty"`
 	Title           string  `json:"title,omitempty"`
 	InitialPassword string  `json:"-"`
 	PasswordHash    string  `json:"password_hash,omitempty"`
 	Error           string  `json:"error,omitempty"`
 }
 
-// PreviewAccountImport 解析上传文件并把预览行和校验结果持久化到 import_preview。
+// PreviewAccountImport 解析上传文件并把预览行和校验结果持久化到 import_batch。
 func (s *Service) PreviewAccountImport(ctx context.Context, req ImportPreviewRequest) (ImportPreviewResponse, error) {
 	id, err := requireTenantRole(ctx, s, contracts.RoleSchoolAdmin)
 	if err != nil {
@@ -199,7 +197,7 @@ func (s *Service) CommitAccountImport(ctx context.Context, req ImportCommitReque
 			return apperr.ErrIdentityImportPreviewExpired
 		}
 		var rows []importRow
-		if err := jsonx.DecodeStrictKnownFields(preview.Rows, &rows); err != nil {
+		if err := jsonvalue.DecodeKnownFields(preview.Rows, &rows); err != nil {
 			return fmt.Errorf("解析导入预览失败: %w", err)
 		}
 		currentTenant, err := tx.GetTenantByID(ctx, id.TenantID)
@@ -225,7 +223,7 @@ func (s *Service) CommitAccountImport(ctx context.Context, req ImportCommitReque
 			if err != nil {
 				return err
 			}
-			role, err := baseRoleNumber(row.BaseIdentity)
+			_, err = baseRoleNumber(row.BaseIdentity)
 			if err != nil {
 				return err
 			}
@@ -242,14 +240,14 @@ func (s *Service) CommitAccountImport(ctx context.Context, req ImportCommitReque
 					BaseIdentity:  row.BaseIdentity,
 					Status:        AccountStatusPending,
 					MustChangePwd: mustChange,
-					Roles:         []RoleCreateInput{{ID: s.ids.Generate(), Role: role}},
-					Profile:       &CreateProfileInput{No: row.No, OrgID: row.OrgID.Int64(), EnrollmentYear: row.EnrollmentYear, Title: row.Title},
+
+					Profile: &CreateProfileInput{No: row.No, OrgID: row.OrgID.Int64(), Title: row.Title},
 				})
 				if err != nil {
 					return err
 				}
 				if passwordHash == "" {
-					code, err := s.createActivationCodeInTx(ctx, rowTx, id.TenantID, accountID, id.AccountID)
+					code, err := s.createActivationCodeInTx(ctx, rowTx, id.TenantID, accountID)
 					if err != nil {
 						return err
 					}
@@ -274,10 +272,6 @@ func (s *Service) CommitAccountImport(ctx context.Context, req ImportCommitReque
 			}
 			success++
 		}
-		// 标记预览已提交后再写批次,防止同一个 preview_id 被重复消费。
-		if err := tx.MarkImportPreviewSubmitted(ctx, id.TenantID, id.AccountID, req.PreviewID.Int64()); err != nil {
-			return err
-		}
 		results := make([]ImportRowResult, len(rows))
 		for i, row := range rows {
 			results[i] = ImportRowResult{Line: row.Line, Error: row.Error}
@@ -286,22 +280,7 @@ func (s *Service) CommitAccountImport(ctx context.Context, req ImportCommitReque
 		if err != nil {
 			return err
 		}
-		total, totalOK := intx.Int32(len(rows))
-		if !totalOK {
-			return apperr.ErrIdentityImportContentInvalid
-		}
-		b, err := tx.CreateImportBatch(ctx, CreateImportBatchInput{
-			ID:          s.ids.Generate(),
-			TenantID:    id.TenantID,
-			OperatorID:  id.AccountID,
-			TargetType:  preview.TargetType,
-			FileName:    preview.FileName,
-			Total:       total,
-			Success:     success,
-			Failed:      failed,
-			ErrorDetail: errorDetail,
-			Status:      ImportBatchCompleted,
-		})
+		b, err := tx.CompleteImportBatch(ctx, CompleteImportBatchInput{ID: preview.ID, TenantID: id.TenantID, OperatorID: id.AccountID, Result: errorDetail})
 		if err != nil {
 			return err
 		}
@@ -396,7 +375,7 @@ func accountImportOrgExists(ctx context.Context, tx TxStore, tenantID int64, row
 	if row.OrgID == nil {
 		return false, nil
 	}
-	err := validateAccountOrgForProfile(ctx, tx, tenantID, row.BaseIdentity, row.OrgID.Int64(), row.EnrollmentYear)
+	err := validateAccountOrganization(ctx, tx, tenantID, row.BaseIdentity, row.OrgID.Int64())
 	if err == nil {
 		return true, nil
 	}
@@ -544,7 +523,7 @@ func (s *Service) parseImportRecords(records [][]string, targetType int16) ([]im
 	return rows, results, nil
 }
 
-// applyImportOptionalFields 读取教师职称或学生入学年份,行级错误不覆盖更早的基础字段错误。
+// applyImportOptionalFields 读取教师职称或账号初始密码,行级错误不覆盖更早的基础字段错误。
 func (s *Service) applyImportOptionalFields(record []string, targetType int16, row *importRow) {
 	if len(record) < 5 {
 		return
@@ -556,16 +535,6 @@ func (s *Service) applyImportOptionalFields(record []string, targetType int16, r
 			row.InitialPassword = strings.TrimSpace(record[5])
 		}
 	case ImportTargetStudent:
-		year, err := strconv.ParseInt(strings.TrimSpace(record[4]), 10, 16)
-		if err != nil || year < 1900 || year > 2200 {
-			if row.Error == "" {
-				row.Error = "入学年份不正确"
-			}
-			return
-		}
-		row.EnrollmentYear = int16(year)
-		if len(record) >= 6 {
-			row.InitialPassword = strings.TrimSpace(record[5])
-		}
+		row.InitialPassword = strings.TrimSpace(record[4])
 	}
 }

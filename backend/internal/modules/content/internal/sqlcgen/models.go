@@ -9,49 +9,11 @@ import (
 )
 
 type ContentCategory struct {
-	ID        int64              `json:"id"`
-	TenantID  int64              `json:"tenant_id"`
-	ParentID  pgtype.Int8        `json:"parent_id"`
-	Name      string             `json:"name"`
-	Sort      int32              `json:"sort"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt pgtype.Timestamptz `json:"deleted_at"`
-}
-
-type ContentItem struct {
-	ID              int64              `json:"id"`
-	TenantID        int64              `json:"tenant_id"`
-	Code            string             `json:"code"`
-	Version         string             `json:"version"`
-	Type            int16              `json:"type"`
-	Title           string             `json:"title"`
-	CategoryID      pgtype.Int8        `json:"category_id"`
-	Difficulty      int16              `json:"difficulty"`
-	Tags            []string           `json:"tags"`
-	KnowledgePoints []string           `json:"knowledge_points"`
-	AuthorID        int64              `json:"author_id"`
-	AuthorType      int16              `json:"author_type"`
-	Visibility      int16              `json:"visibility"`
-	Status          int16              `json:"status"`
-	UsageCount      int32              `json:"usage_count"`
-	VersionHash     string             `json:"version_hash"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt       pgtype.Timestamptz `json:"deleted_at"`
-	Body            []byte             `json:"body"`
-	SensitiveFields []string           `json:"sensitive_fields"`
-}
-
-type ContentUsageRef struct {
-	ID          int64              `json:"id"`
-	TenantID    int64              `json:"tenant_id"`
-	ItemID      int64              `json:"item_id"`
-	ItemCode    string             `json:"item_code"`
-	ItemVersion string             `json:"item_version"`
-	SourceScope string             `json:"source_scope"`
-	SourceRef   string             `json:"source_ref"`
-	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	ID       int64       `json:"id"`
+	TenantID int64       `json:"tenant_id"`
+	ParentID pgtype.Int8 `json:"parent_id"`
+	Name     string      `json:"name"`
+	Sort     int32       `json:"sort"`
 }
 
 type Paper struct {
@@ -62,17 +24,12 @@ type Paper struct {
 	GenMode     int16              `json:"gen_mode"`
 	GenCriteria []byte             `json:"gen_criteria"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 type PaperItem struct {
-	ID          int64              `json:"id"`
-	TenantID    int64              `json:"tenant_id"`
-	PaperID     int64              `json:"paper_id"`
-	ItemCode    string             `json:"item_code"`
-	ItemVersion string             `json:"item_version"`
-	Score       int32              `json:"score"`
-	Seq         int32              `json:"seq"`
-	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	TenantID int64 `json:"tenant_id"`
+	PaperID  int64 `json:"paper_id"`
+	ItemID   int64 `json:"item_id"`
+	Score    int32 `json:"score"`
+	Seq      int32 `json:"seq"`
 }

@@ -31,19 +31,6 @@ func validateBackendAdapterAvailable(compute int16, adapterCode string, registry
 	return nil
 }
 
-func validateBackendAdapterConfig(compute int16, adapterCode string, backendConfig map[string]any, registry BackendRegistry) error {
-	if err := validateBackendAdapterAvailable(compute, adapterCode, registry); err != nil {
-		return err
-	}
-	if compute != ComputeIsolated {
-		return nil
-	}
-	if err := registry[strings.TrimSpace(adapterCode)].ValidateConfig(backendConfig); err != nil {
-		return apperr.ErrSimPackageInvalid.WithCause(err)
-	}
-	return nil
-}
-
 // ServeBackendStream 校验会话归属和能力后,把 WebSocket 交给 M4 自有隔离执行适配器。
 func (s *Service) ServeBackendStream(ctx context.Context, conn *ws.Conn, tenantID, accountID, sessionID int64) error {
 	var session SessionWithPackage
@@ -75,7 +62,7 @@ func (s *Service) ServeBackendStream(ctx context.Context, conn *ws.Conn, tenantI
 	if session.Compute != ComputeIsolated || (session.Status != SessionAvailable && session.Status != SessionArchived) || strings.TrimSpace(session.BackendAdapter) == "" {
 		return apperr.ErrSimBackendComputeUnavailable
 	}
-	if err := validateBackendAdapterConfig(session.Compute, session.BackendAdapter, session.BackendConfig, s.backends); err != nil {
+	if err := validateBackendAdapterAvailable(session.Compute, session.BackendAdapter, s.backends); err != nil {
 		return err
 	}
 	adapter := s.backends[strings.TrimSpace(session.BackendAdapter)]
@@ -240,7 +227,7 @@ func (c *backendValidatedConn) persist(ctx context.Context, event BackendEvent) 
 		if err := validateActionReplayPosition(lastSeq+1, atTick, c.session.ScaleLimit); err != nil {
 			return err
 		}
-		created, err := tx.CreateAction(ctx, Action{ID: c.svc.ids.Generate(), TenantID: c.tenantID, SessionID: c.session.ID, Seq: lastSeq + 1, AtTick: atTick, EventType: strings.TrimSpace(event.EventType), Payload: event.Payload})
+		created, err := tx.CreateAction(ctx, c.tenantID, c.session.ID, Action{Seq: lastSeq + 1, AtTick: atTick, EventType: strings.TrimSpace(event.EventType), Payload: event.Payload})
 		if err != nil {
 			return apperr.ErrSimActionSeqInvalid.WithCause(err)
 		}

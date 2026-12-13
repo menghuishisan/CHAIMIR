@@ -1,12 +1,9 @@
 #!/bin/sh
 set -eu
 
-db_dir=/var/lib/clamav
-mkdir -p "$db_dir" /run/clamav /tmp/clamav
+export CLAMAV_NO_MILTERD=true
+export CLAMD_STARTUP_TIMEOUT=600
 
-if ! find "$db_dir" -maxdepth 1 \( -name '*.cvd' -o -name '*.cld' \) | grep -q .; then
-  freshclam --config-file=/etc/clamav/freshclam.conf --datadir="$db_dir"
-fi
-
-# Keep clamd attached to PID 1 so Kubernetes can observe its lifetime and probes.
-exec /usr/sbin/clamd --foreground --config-file=/etc/clamav/clamd.conf
+# The pinned upstream entrypoint supervises clamd and continuously refreshes
+# signatures with freshclam. Keep the platform-specific entrypoint thin.
+exec /init-unprivileged

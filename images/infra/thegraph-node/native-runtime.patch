@@ -1,0 +1,95 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -114,7 +114,7 @@
+ tower-http = { version = "0.7.0", features = ["cors"] }
+ tower = { version = "0.5.1", features = ["full"] }
+ wasmparser = "0.118.1"
+-wasmtime = { version = "46.0.0", features = ["async"] }
++wasmtime = { version = "48.0.11", features = ["async"] }
+ rand = { version = "0.9.2", features = ["os_rng"] }
+ prometheus = "0.14.0"
+ url = "2.5.8"
+--- a/store/postgres/Cargo.toml
++++ b/store/postgres/Cargo.toml
+@@ -22,6 +22,8 @@
+ lazy_static = { workspace = true }
+ lru_time_cache = "0.11"
+ postgres = "0.19.1"
++tokio-postgres = "0.7.19"
++pq-sys = { version = "0.7.10", features = ["bundled"] }
+ openssl = { version = "0.10.80", features = ["vendored"] }
+ postgres-openssl = "0.5.3"
+ rand.workspace = true
+--- a/store/postgres/src/lib.rs
++++ b/store/postgres/src/lib.rs
+@@ -69,6 +69,14 @@
+ pub use self::store_events::SubscriptionManager;
+ pub use self::subgraph_store::{DeploymentPlacer, PRIMARY_SHARD, Shard, SubgraphStore, unused};
+ 
++fn postgres_tls_connector() -> Result<postgres_openssl::MakeTlsConnector, openssl::error::ErrorStack>
++{
++    let mut builder = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls())?;
++    // sslmode=require encrypts every connection without requiring a trusted CA.
++    builder.set_verify(openssl::ssl::SslVerifyMode::NONE);
++    Ok(postgres_openssl::MakeTlsConnector::new(builder.build()))
++}
++
+ /// This module is only meant to support command line tooling. It must not
+ /// be used in 'normal' graph-node code
+ pub mod command_support {
+--- a/store/postgres/src/notification_listener.rs
++++ b/store/postgres/src/notification_listener.rs
+@@ -3,10 +3,8 @@
+ use graph::prelude::tokio::sync::mpsc::error::SendTimeoutError;
+ use graph::util::backoff::ExponentialBackoff;
+ use lazy_static::lazy_static;
+-use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+ use postgres::Notification;
+ use postgres::{Client, fallible_iterator::FallibleIterator};
+-use postgres_openssl::MakeTlsConnector;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Barrier};
+ use std::thread;
+@@ -125,10 +123,8 @@
+             let mut backoff =
+                 ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(30));
+             loop {
+-                let mut builder = SslConnector::builder(SslMethod::tls())
+-                    .expect("unable to create SslConnector builder");
+-                builder.set_verify(SslVerifyMode::NONE);
+-                let connector = MakeTlsConnector::new(builder.build());
++                let connector = crate::postgres_tls_connector()
++                    .expect("unable to create PostgreSQL TLS connector");
+ 
+                 let res = Client::connect(postgres_url, connector).and_then(|mut conn| {
+                     conn.execute(format!("LISTEN {}", channel_name).as_str(), &[])?;
+--- a/store/postgres/src/pool/manager.rs
++++ b/store/postgres/src/pool/manager.rs
+@@ -6,8 +6,8 @@
+ use deadpool::managed::{Hook, RecycleError, RecycleResult};
+ use diesel::IntoSql;
+ 
++use diesel_async::RunQueryDsl;
+ use diesel_async::pooled_connection::{PoolError as DieselPoolError, PoolableConnection};
+-use diesel_async::{AsyncConnection, RunQueryDsl};
+ use graph::env::ENV_VARS;
+ use graph::prelude::AtomicMovingStats;
+ use graph::prelude::Counter;
+@@ -100,7 +100,16 @@
+     type Error = DieselPoolError;
+ 
+     async fn create(&self) -> Result<Self::Type, Self::Error> {
+-        let res = diesel_async::AsyncPgConnection::establish(&self.connection_url).await;
++        let res = async {
++            let tls = crate::postgres_tls_connector()
++                .map_err(|error| diesel::ConnectionError::BadConnection(error.to_string()))?;
++            let (client, connection) = tokio_postgres::connect(&self.connection_url, tls)
++                .await
++                .map_err(|error| diesel::ConnectionError::BadConnection(error.to_string()))?;
++            diesel_async::AsyncPgConnection::try_from_client_and_connection(client, connection)
++                .await
++        }
++        .await;
+         if let Err(ref e) = res {
+             self.handle_error(e);
+         }

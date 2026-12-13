@@ -73,10 +73,10 @@ func (s *Service) SubmitReport(ctx context.Context, instanceID int64, req Report
 		ContentType:       contentType,
 		MaxBytes:          s.reportMaxBytes,
 		ExpectedBucket:    s.storage.BucketReport(),
-		AllowedFileName:   true,
-		Content:           req.Content,
-		KindValidator:     reportFileKindValid,
-		ScanPolicy:        s.reportScanPolicy,
+
+		Content:       req.Content,
+		KindValidator: reportFileKindValid,
+		ScanPolicy:    s.reportScanPolicy,
 	})
 	if err != nil {
 		return ReportDTO{}, apperr.ErrExperimentReportInvalid.WithCause(err)
@@ -93,6 +93,7 @@ func (s *Service) SubmitReport(ctx context.Context, instanceID int64, req Report
 	var report ExperimentReport
 	var previousContentRef string
 	var profiles map[int64]contracts.AccountInfo
+	reportProjectionChanged := true
 	shouldPublish := false
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		inst, err := tx.GetInstanceForUpdate(ctx, id.TenantID, instanceID)
@@ -108,35 +109,23 @@ func (s *Service) SubmitReport(ctx context.Context, instanceID int64, req Report
 		previous, previousErr := tx.GetReportByInstanceStudent(ctx, id.TenantID, instanceID, id.AccountID)
 		if previousErr == nil {
 			previousContentRef = previous.ContentRef
+			reportProjectionChanged = previous.Status != ReportStatusSubmitted
 		} else if !errors.Is(previousErr, apperr.ErrExperimentReportNotFound) {
 			return previousErr
 		}
-		report, err = tx.UpsertReport(ctx, ExperimentReport{ID: s.ids.Generate(), TenantID: id.TenantID, InstanceID: instanceID, StudentID: id.AccountID, ContentRef: plan.ObjectRef})
+		report, err = tx.UpsertReport(ctx, ExperimentReport{TenantID: id.TenantID, InstanceID: instanceID, StudentID: id.AccountID, ContentRef: plan.ObjectRef})
 		if err != nil {
 			return err
 		}
-		if inst.isSettled() {
-			score, err := tx.SumScores(ctx, id.TenantID, instanceID)
-			if err != nil {
-				return err
-			}
-			updated, changed, err := tx.UpdateInstanceScoreIfChanged(ctx, id.TenantID, instanceID, score)
-			if err != nil {
-				return err
-			}
-			if changed {
-				inst = updated
-			}
-			if err := s.enqueueExperimentEventOutbox(ctx, tx, inst); err != nil {
-				return err
-			}
-			shouldPublish = true
+		inst, shouldPublish, err = s.reconcileSettledInstanceScore(ctx, tx, inst, reportProjectionChanged)
+		if err != nil {
+			return err
 		}
 		profiles, err = s.reportProfiles(ctx, id.TenantID, []ExperimentReport{report})
 		if err != nil {
 			return err
 		}
-		if err := s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumStudent, "experiment.report.submit", auditTargetReport, report.ID, map[string]any{"instance_id": instanceID}); err != nil {
+		if err := s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumStudent, "experiment.report.submit", auditTargetReport, report.InstanceID, map[string]any{"student_id": report.StudentID}); err != nil {
 			return err
 		}
 		return nil
@@ -314,7 +303,7 @@ func (s *Service) ListReports(ctx context.Context, experimentID int64, status in
 }
 
 // IssueReportAccess 校验教师管理权限并签发一次性报告文件下载授权。
-func (s *Service) IssueReportAccess(ctx context.Context, reportID int64) (ReportAccessDTO, error) {
+func (s *Service) IssueReportAccess(ctx context.Context, instanceID, studentID int64) (ReportAccessDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ReportAccessDTO{}, err
@@ -322,7 +311,7 @@ func (s *Service) IssueReportAccess(ctx context.Context, reportID int64) (Report
 	var report ExperimentReport
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
-		report, err = tx.GetReport(ctx, id.TenantID, reportID)
+		report, err = tx.GetReportByInstanceStudent(ctx, id.TenantID, instanceID, studentID)
 		if err != nil {
 			return err
 		}
@@ -354,14 +343,14 @@ func (s *Service) IssueReportAccess(ctx context.Context, reportID int64) (Report
 	if err != nil {
 		return ReportAccessDTO{}, apperr.ErrExperimentReportInvalid.WithCause(err)
 	}
-	if err := s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "experiment.report.download", auditTargetReport, report.ID, map[string]any{"instance_id": report.InstanceID}); err != nil {
+	if err := s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "experiment.report.download", auditTargetReport, report.InstanceID, map[string]any{"student_id": report.StudentID}); err != nil {
 		return ReportAccessDTO{}, err
 	}
 	return ReportAccessDTO{Token: token, ExpiresAt: timex.RFC3339OrEmpty(grant.ExpiresAt)}, nil
 }
 
 // GradeReport 批改实验报告并重算对应实例得分。
-func (s *Service) GradeReport(ctx context.Context, reportID int64, req GradeReportRequest) (ReportDTO, error) {
+func (s *Service) GradeReport(ctx context.Context, instanceID, studentID int64, req GradeReportRequest) (ReportDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ReportDTO{}, err
@@ -378,15 +367,11 @@ func (s *Service) GradeReport(ctx context.Context, reportID int64, req GradeRepo
 	var profiles map[int64]contracts.AccountInfo
 	shouldPublish := false
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		current, err := tx.GetReport(ctx, id.TenantID, reportID)
+		inst, err := tx.GetInstanceForUpdate(ctx, id.TenantID, instanceID)
 		if err != nil {
 			return err
 		}
-		inst, err := tx.GetInstanceForUpdate(ctx, id.TenantID, current.InstanceID)
-		if err != nil {
-			return err
-		}
-		current, err = tx.GetReport(ctx, id.TenantID, reportID)
+		current, err := tx.GetReportByInstanceStudent(ctx, id.TenantID, instanceID, studentID)
 		if err != nil {
 			return err
 		}
@@ -400,7 +385,7 @@ func (s *Service) GradeReport(ctx context.Context, reportID int64, req GradeRepo
 		if !req.SubmittedAt.Equal(current.SubmittedAt) {
 			return apperr.New(apperr.CodeConflict, "报告已重新提交,请刷新并审阅最新报告后再批改")
 		}
-		report, err = tx.GradeReport(ctx, id.TenantID, reportID, manualScore, req.Comment)
+		report, err = tx.GradeReport(ctx, id.TenantID, instanceID, studentID, manualScore, req.Comment)
 		if err != nil {
 			return err
 		}
@@ -408,29 +393,16 @@ func (s *Service) GradeReport(ctx context.Context, reportID int64, req GradeRepo
 			if err := s.syncTerminalCheckpointResults(ctx, tx, inst, exp); err != nil {
 				return err
 			}
-			score, err := tx.SumScores(ctx, id.TenantID, inst.ID)
-			if err != nil {
-				return err
-			}
-			updated, changed, err := tx.UpdateInstanceScoreIfChanged(ctx, id.TenantID, inst.ID, score)
-			if err != nil {
-				return err
-			}
-			if changed {
-				inst = updated
-			}
-			shouldPublish = changed || current.Status != ReportStatusGraded
-			if shouldPublish {
-				if err := s.enqueueExperimentEventOutbox(ctx, tx, inst); err != nil {
-					return err
-				}
-			}
+		}
+		_, shouldPublish, err = s.reconcileSettledInstanceScore(ctx, tx, inst, current.Status != ReportStatusGraded)
+		if err != nil {
+			return err
 		}
 		profiles, err = s.reportProfiles(ctx, id.TenantID, []ExperimentReport{report})
 		if err != nil {
 			return err
 		}
-		return s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "experiment.report.grade", auditTargetReport, report.ID, map[string]any{"manual_score": manualScore})
+		return s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "experiment.report.grade", auditTargetReport, report.InstanceID, map[string]any{"student_id": report.StudentID, "manual_score": manualScore})
 	}); err != nil {
 		return ReportDTO{}, err
 	}

@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 )
 
 // sandboxProfileForContestMode 把竞赛模式映射为唯一的沙箱访问契约。
@@ -32,7 +32,7 @@ func (s *Service) compileComposition(ctx context.Context, tenantID int64, rawVal
 		return contracts.SandboxCompositionSnapshot{}, apperr.ErrContestProblemInvalid.WithCause(fmt.Errorf("编码组合声明失败: %w", err))
 	}
 	var spec contracts.SandboxCompositionSpec
-	if err := jsonx.DecodeStrictKnownFields(raw, &spec); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &spec); err != nil {
 		return contracts.SandboxCompositionSnapshot{}, apperr.ErrContestProblemInvalid.WithCause(fmt.Errorf("解析组合声明失败: %w", err))
 	}
 	spec, err = normalizeContestComposition(spec, profile)

@@ -44,7 +44,7 @@ func (s *Service) RunPackagePreviewOnce(ctx context.Context) error {
 	staleBefore := time.Now()
 	exhaustedReport := previewAttemptsExhaustedReport()
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		if _, err := tx.ExhaustPreviewAttempts(ctx, maxAttempts, staleBefore, exhaustedReport); err != nil {
+		if err := tx.ExhaustPreviewAttempts(ctx, batchSize, maxAttempts, staleBefore, exhaustedReport); err != nil {
 			return apperr.ErrSimReviewStateInvalid.WithCause(err)
 		}
 		items, err := tx.ClaimPackagesForPreview(ctx, batchSize, maxAttempts, staleBefore, leaseUntil, leaseToken)
@@ -186,7 +186,7 @@ func boundedValidationMessage(message string) string {
 // loadBundleForPreview 取出待审包的归档正文,交隔离容器装配。
 func (s *Service) loadBundleForPreview(ctx context.Context, pkg Package, runID int64) (*ExecutionBundle, error) {
 	return s.loadBundleForExecution(ctx, SessionWithPackage{
-		Session:        Session{ID: runID},
+		ID:             runID,
 		BundleKey:      pkg.BundleKey,
 		BundleHash:     pkg.BundleHash,
 		Entry:          pkg.Entry,

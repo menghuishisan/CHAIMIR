@@ -22,7 +22,7 @@ type Service struct {
 	ids         snowflake.Generator
 	redis       RateLimiter
 	hub         *ws.Hub
-	bus         EventBus
+	bus         eventbus.Bus
 	roles       RoleReader
 	logins      contracts.RealtimeLoginReader
 	contests    contracts.ContestReadService
@@ -41,19 +41,13 @@ type RoleReader interface {
 	HasRole(ctx context.Context, accountID int64, role string) (bool, error)
 }
 
-// EventBus provides durable notification work and per-replica realtime delivery.
-type EventBus interface {
-	eventbus.Bus
-	eventbus.FanoutBus
-}
-
 // ServiceDeps 是 M10 服务装配依赖。
 type ServiceDeps struct {
 	Store       Store
 	IDs         snowflake.Generator
 	Redis       RateLimiter
 	Hub         *ws.Hub
-	EventBus    EventBus
+	EventBus    eventbus.Bus
 	Roles       RoleReader
 	Logins      contracts.RealtimeLoginReader
 	Contests    contracts.ContestReadService

@@ -40,8 +40,15 @@ upstream:
   digest: sha256:bdc584033cefab8be282c7f57c263cda42f04700cd1ec88d64bebe2f645aba72
   reuse_policy: thin-wrapper
   runtime_packages:
-    - openssl=3.0.2-0ubuntu1.30
-    - libssl3=3.0.2-0ubuntu1.30
+    - apt=2.4.15ubuntu0.1
+    - ca-certificates=20261130ubuntu0.22.04.1
+    - jq=1.6-2.1ubuntu3.4
+    - libapt-pkg6.0=2.4.15ubuntu0.1
+    - libbrotli1=1.0.9-2ubuntu0.1
+    - libc-bin=2.35-0ubuntu3.19
+    - libc6=2.35-0ubuntu3.19
+    - libssl3=3.0.2-0ubuntu1.31
+    - openssl=3.0.2-0ubuntu1.31
 env_keys:
   config:
     - CHAIMIR_EVM_FORK_RPC_URL
@@ -64,11 +71,17 @@ secrets_required:
 data_driven: true
 capabilities:
   provides:
-    - chain-runtime
-    - evm-json-rpc
-    - foundry-toolchain
-    - fork-capable
-    - chain-capability-helper
+    - name: chain-runtime
+      version: "1"
+    - name: evm-json-rpc
+      version: "1"
+      operations: [eth_blockNumber, eth_call, eth_chainId, eth_estimateGas, eth_gasPrice, eth_getBalance, eth_getBlockByHash, eth_getBlockByNumber, eth_getCode, eth_getLogs, eth_getStorageAt, eth_getTransactionByHash, eth_getTransactionCount, eth_getTransactionReceipt, eth_sendRawTransaction]
+    - name: foundry-toolchain
+      version: "1"
+    - name: fork-capable
+      version: "1"
+    - name: chain-capability-helper
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

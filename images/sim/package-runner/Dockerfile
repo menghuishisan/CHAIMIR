@@ -44,15 +44,15 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack 
         /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/pnpm /usr/local/bin/pnpx \
         /usr/local/bin/yarn /usr/local/bin/yarnpkg \
     && mkdir -p /opt/sim-runner /tmp/sim-bundle \
-    && chown -R chaimir:chaimir /opt/sim-runner /tmp/sim-bundle
+    && chown -R node:node /opt/sim-runner /tmp/sim-bundle
 
 # 产物是 CommonJS(tsconfig.container.json 用 NodeNext + .js 后缀),
 # 显式声明 type 以免继承到别处的 ESM 判定。
-COPY --from=builder --chown=chaimir:chaimir /src/frontend/packages/sim-sdk/dist/ /opt/sim-runner/
+COPY --from=builder --chown=node:node /src/frontend/packages/sim-sdk/dist/ /opt/sim-runner/
 RUN printf '{\n  "name": "chaimir-sim-runner",\n  "private": true,\n  "type": "commonjs"\n}\n' > /opt/sim-runner/package.json \
-    && chown chaimir:chaimir /opt/sim-runner/package.json
+    && chown node:node /opt/sim-runner/package.json
 
-USER chaimir
+USER node
 WORKDIR /opt/sim-runner
 
 # 容器由后端经 k8s exec 逐命令驱动:每次 exec 起一个短命进程读一行命令、写一行响应后退出。

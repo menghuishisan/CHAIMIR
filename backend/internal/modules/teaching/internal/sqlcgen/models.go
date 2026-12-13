@@ -16,74 +16,38 @@ type Announcement struct {
 	Content   string             `json:"content"`
 	IsPinned  bool               `json:"is_pinned"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
-	DeletedAt pgtype.Timestamptz `json:"deleted_at"`
 }
 
 type Assignment struct {
-	ID          int64              `json:"id"`
-	TenantID    int64              `json:"tenant_id"`
-	CourseID    int64              `json:"course_id"`
-	Title       string             `json:"title"`
-	ChapterID   pgtype.Int8        `json:"chapter_id"`
-	DueAt       pgtype.Timestamptz `json:"due_at"`
-	MaxAttempts int32              `json:"max_attempts"`
-	LatePolicy  int16              `json:"late_policy"`
-	LatePenalty []byte             `json:"late_penalty"`
-	Status      int16              `json:"status"`
-	CreatedAt   pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
+	ID               int64              `json:"id"`
+	TenantID         int64              `json:"tenant_id"`
+	CourseID         int64              `json:"course_id"`
+	Title            string             `json:"title"`
+	ChapterID        pgtype.Int8        `json:"chapter_id"`
+	DueAt            pgtype.Timestamptz `json:"due_at"`
+	MaxAttempts      int32              `json:"max_attempts"`
+	LatePolicy       int16              `json:"late_policy"`
+	LatePenaltyKind  pgtype.Int2        `json:"late_penalty_kind"`
+	LatePenaltyValue pgtype.Numeric     `json:"late_penalty_value"`
+	Status           int16              `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 }
 
 type AssignmentItem struct {
-	ID           int64              `json:"id"`
-	TenantID     int64              `json:"tenant_id"`
-	AssignmentID int64              `json:"assignment_id"`
-	ItemCode     string             `json:"item_code"`
-	ItemVersion  string             `json:"item_version"`
-	Score        int32              `json:"score"`
-	Seq          int32              `json:"seq"`
-	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	TenantID     int64 `json:"tenant_id"`
+	AssignmentID int64 `json:"assignment_id"`
+	ItemID       int64 `json:"item_id"`
+	Score        int32 `json:"score"`
+	Seq          int32 `json:"seq"`
 }
 
 type Chapter struct {
-	ID        int64              `json:"id"`
-	TenantID  int64              `json:"tenant_id"`
-	CourseID  int64              `json:"course_id"`
-	Title     string             `json:"title"`
-	Sort      int32              `json:"sort"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt pgtype.Timestamptz `json:"deleted_at"`
-}
-
-type CourseGradeExportRequest struct {
-	TransferTaskID int64              `json:"transfer_task_id"`
-	TenantID       int64              `json:"tenant_id"`
-	AccountID      int64              `json:"account_id"`
-	CourseID       int64              `json:"course_id"`
-	NextCheckAt    pgtype.Timestamptz `json:"next_check_at"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
-}
-
-type CourseMember struct {
-	ID        int64              `json:"id"`
-	TenantID  int64              `json:"tenant_id"`
-	CourseID  int64              `json:"course_id"`
-	StudentID int64              `json:"student_id"`
-	JoinedAt  pgtype.Timestamptz `json:"joined_at"`
-	JoinMode  int16              `json:"join_mode"`
-}
-
-type CourseReview struct {
-	ID        int64              `json:"id"`
-	TenantID  int64              `json:"tenant_id"`
-	CourseID  int64              `json:"course_id"`
-	StudentID int64              `json:"student_id"`
-	Rating    int16              `json:"rating"`
-	Comment   pgtype.Text        `json:"comment"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	ID        int64  `json:"id"`
+	TenantID  int64  `json:"tenant_id"`
+	CourseID  int64  `json:"course_id"`
+	Title     string `json:"title"`
+	Sort      int32  `json:"sort"`
+	IsDeleted bool   `json:"is_deleted"`
 }
 
 type DiscussionPost struct {
@@ -96,24 +60,21 @@ type DiscussionPost struct {
 	IsPinned  bool               `json:"is_pinned"`
 	LikeCount int32              `json:"like_count"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
-	DeletedAt pgtype.Timestamptz `json:"deleted_at"`
+	IsDeleted bool               `json:"is_deleted"`
 }
 
 type Lesson struct {
-	ID          int64              `json:"id"`
-	TenantID    int64              `json:"tenant_id"`
-	ChapterID   int64              `json:"chapter_id"`
-	Title       string             `json:"title"`
-	ContentType int16              `json:"content_type"`
-	ContentRef  []byte             `json:"content_ref"`
-	Sort        int32              `json:"sort"`
-	CreatedAt   pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
+	ID          int64  `json:"id"`
+	TenantID    int64  `json:"tenant_id"`
+	ChapterID   int64  `json:"chapter_id"`
+	Title       string `json:"title"`
+	ContentType int16  `json:"content_type"`
+	ContentRef  []byte `json:"content_ref"`
+	Sort        int32  `json:"sort"`
+	IsDeleted   bool   `json:"is_deleted"`
 }
 
 type LessonProgress struct {
-	ID          int64              `json:"id"`
 	TenantID    int64              `json:"tenant_id"`
 	LessonID    int64              `json:"lesson_id"`
 	StudentID   int64              `json:"student_id"`
@@ -123,24 +84,7 @@ type LessonProgress struct {
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
 }
 
-type Submission struct {
-	ID           int64              `json:"id"`
-	TenantID     int64              `json:"tenant_id"`
-	AssignmentID int64              `json:"assignment_id"`
-	StudentID    int64              `json:"student_id"`
-	AttemptNo    int32              `json:"attempt_no"`
-	ContentRef   []byte             `json:"content_ref"`
-	AutoScore    pgtype.Int4        `json:"auto_score"`
-	ManualScore  pgtype.Int4        `json:"manual_score"`
-	FinalScore   pgtype.Int4        `json:"final_score"`
-	Comment      pgtype.Text        `json:"comment"`
-	IsLate       bool               `json:"is_late"`
-	Status       int16              `json:"status"`
-	SubmittedAt  pgtype.Timestamptz `json:"submitted_at"`
-}
-
 type SubmissionDraft struct {
-	ID           int64              `json:"id"`
 	TenantID     int64              `json:"tenant_id"`
 	AssignmentID int64              `json:"assignment_id"`
 	StudentID    int64              `json:"student_id"`
@@ -148,33 +92,7 @@ type SubmissionDraft struct {
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }
 
-type SubmissionJudgeOutbox struct {
-	ID               int64              `json:"id"`
-	TenantID         int64              `json:"tenant_id"`
-	SubmissionID     int64              `json:"submission_id"`
-	AssignmentItemID int64              `json:"assignment_item_id"`
-	AssignmentID     int64              `json:"assignment_id"`
-	SourceOwnerID    int64              `json:"source_owner_id"`
-	SourceCourseID   int64              `json:"source_course_id"`
-	SourceScope      string             `json:"source_scope"`
-	StudentID        int64              `json:"student_id"`
-	ItemCode         string             `json:"item_code"`
-	ItemVersion      string             `json:"item_version"`
-	ExtraInput       []byte             `json:"extra_input"`
-	SourceRef        string             `json:"source_ref"`
-	Status           int16              `json:"status"`
-	RetryCount       int32              `json:"retry_count"`
-	LastError        pgtype.Text        `json:"last_error"`
-	Score            pgtype.Int4        `json:"score"`
-	CompletedAt      pgtype.Timestamptz `json:"completed_at"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
-	LeaseToken       string             `json:"lease_token"`
-	LeaseUntil       pgtype.Timestamptz `json:"lease_until"`
-}
-
 type TeachingGradeEventOutbox struct {
-	ID             int64              `json:"id"`
 	Revision       int64              `json:"revision"`
 	LockRevision   int64              `json:"lock_revision"`
 	TenantID       int64              `json:"tenant_id"`
@@ -186,8 +104,6 @@ type TeachingGradeEventOutbox struct {
 	RetryCount     int32              `json:"retry_count"`
 	NextAttemptAt  pgtype.Timestamptz `json:"next_attempt_at"`
 	LastError      pgtype.Text        `json:"last_error"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 	LeaseToken     string             `json:"lease_token"`
 	LeaseUntil     pgtype.Timestamptz `json:"lease_until"`
 }

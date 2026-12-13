@@ -1,19 +1,19 @@
-// acceptance_seed_tools 从镜像 manifest 生成沙箱工具种子数据。
+// platform_catalog_tools 从镜像 manifest 生成正式沙箱工具目录。
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/modules/sandbox"
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/workload"
+	"chaimir/pkg/jsonvalue"
 
 	"sigs.k8s.io/yaml"
 )
@@ -29,7 +29,9 @@ func platformStableID(namespace, code string) int64 {
 func platformCatalogRuntimeID(code string) int64 { return platformStableID("runtime", code) }
 
 // platformCatalogRuntimeImageID 按运行时编码派生其镜像版本的稳定编号。
-func platformCatalogRuntimeImageID(code string) int64 { return platformStableID("runtime-image", code) }
+func platformCatalogRuntimeImageID(code, imageURL string) int64 {
+	return platformStableID("runtime-image", code+"@"+imageURL)
+}
 
 // platformRuntimeImageVersion 从当前供应链证明推导组合引用版本,避免旧的固定版本号漂移。
 func platformRuntimeImageVersion(sandboxConfig config.SandboxConfig, code string) string {
@@ -41,29 +43,29 @@ func platformRuntimeImageVersion(sandboxConfig config.SandboxConfig, code string
 }
 
 type toolManifest struct {
-	SchemaVersion      int                         `json:"schema_version"`
-	Category           string                      `json:"category"`
-	Name               string                      `json:"name"`
-	Image              string                      `json:"image"`
-	Description        string                      `json:"description"`
-	Source             map[string]any              `json:"source" yaml:"source"`
-	Upstream           map[string]any              `json:"upstream"`
-	DataDriven         bool                        `json:"data_driven"`
-	Tool               toolManifestTool            `json:"tool"`
-	Ports              []toolManifestPort          `json:"ports"`
-	Auth               map[string]any              `json:"auth"`
-	Security           toolManifestSecurity        `json:"security"`
-	SecurityExceptions []map[string]any            `json:"security_exceptions"`
-	StudentAccess      toolStudentAccess           `json:"student_access"`
-	Resources          toolManifestResources       `json:"resources"`
-	Build              map[string]any              `json:"build"`
-	Selftest           map[string]any              `json:"selftest"`
-	SupplyChain        map[string]any              `json:"supply_chain"`
-	SecretsRequired    []manifestSecretRequirement `json:"secrets_required"`
-	EnvKeys            map[string]any              `json:"env_keys"`
-	Labels             map[string]string           `json:"labels"`
-	Capabilities       manifestCapabilities        `json:"capabilities"`
-	Toolchain          manifestToolchain           `json:"toolchain"`
+	SchemaVersion      int                           `json:"schema_version"`
+	Category           string                        `json:"category"`
+	Name               string                        `json:"name"`
+	Image              string                        `json:"image"`
+	Description        string                        `json:"description"`
+	Source             map[string]any                `json:"source" yaml:"source"`
+	Upstream           map[string]any                `json:"upstream"`
+	DataDriven         bool                          `json:"data_driven"`
+	Tool               toolManifestTool              `json:"tool"`
+	Ports              []toolManifestPort            `json:"ports"`
+	Auth               map[string]any                `json:"auth"`
+	Security           toolManifestSecurity          `json:"security"`
+	SecurityExceptions []map[string]any              `json:"security_exceptions"`
+	StudentAccess      toolStudentAccess             `json:"student_access"`
+	Resources          toolManifestResources         `json:"resources"`
+	Build              map[string]any                `json:"build"`
+	Selftest           map[string]any                `json:"selftest"`
+	SupplyChain        map[string]any                `json:"supply_chain"`
+	SecretsRequired    []manifestSecretRequirement   `json:"secrets_required"`
+	EnvKeys            map[string]any                `json:"env_keys"`
+	Labels             map[string]string             `json:"labels"`
+	Capabilities       sandbox.CapabilityConstraints `json:"capabilities"`
+	Toolchain          manifestToolchain             `json:"toolchain"`
 }
 
 // manifestToolchain 描述镜像内可离线选择的固定语言工具链,供严格 manifest 解析和验收使用。
@@ -83,45 +85,11 @@ type manifestCompilerVersion struct {
 	ManagedExecutable string `json:"managed_executable"`
 }
 
-type manifestCapabilities struct {
-	Provides      []string       `json:"provides"`
-	Requires      []string       `json:"requires"`
-	Conflicts     []string       `json:"conflicts"`
-	Cardinality   string         `json:"cardinality"`
-	Placement     string         `json:"placement"`
-	ConfigSchema  map[string]any `json:"config_schema"`
-	StudentAccess string         `json:"student_access"`
-}
-
 // toolStudentAccess 是工具学生入口权限的强类型声明,必须与实际 WorkloadSpec 挂载一致。
 type toolStudentAccess struct {
 	Enabled       bool     `json:"enabled"`
 	Shell         string   `json:"shell"`
 	AllowedMounts []string `json:"allowed_mounts"`
-}
-
-// UnmarshalJSON 统一解析对象式和基础镜像使用的列表式 capabilities,并拒绝未知能力字段。
-func (c *manifestCapabilities) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		*c = manifestCapabilities{}
-		return nil
-	}
-	if trimmed[0] == '[' {
-		var provides []string
-		if err := json.Unmarshal(trimmed, &provides); err != nil {
-			return fmt.Errorf("capabilities 列表格式无效: %w", err)
-		}
-		*c = manifestCapabilities{Provides: provides}
-		return nil
-	}
-	type plain manifestCapabilities
-	var value plain
-	if err := jsonx.DecodeStrictKnownFields(trimmed, &value); err != nil {
-		return fmt.Errorf("capabilities 字段格式无效: %w", err)
-	}
-	*c = manifestCapabilities(value)
-	return nil
 }
 
 type toolManifestTool struct {
@@ -189,6 +157,9 @@ func readToolManifest(path string) (toolManifest, error) {
 	}
 	if manifest.Category != "tool" || strings.TrimSpace(manifest.Name) == "" || manifest.Image != "tool/"+manifest.Name {
 		return toolManifest{}, fmt.Errorf("工具 manifest 分类或镜像名不一致: %s", path)
+	}
+	if err := manifest.Capabilities.Normalize(); err != nil {
+		return toolManifest{}, fmt.Errorf("工具 manifest 能力无效 %s: %w", path, err)
 	}
 	studentAccess := strings.TrimSpace(manifest.Capabilities.StudentAccess)
 	if studentAccess != "public" && studentAccess != "private" {
@@ -337,7 +308,10 @@ func manifestAllowsSystemMount(manifest toolManifest, domain string) bool {
 		return false
 	}
 	for _, required := range manifest.Capabilities.Requires {
-		switch strings.TrimSpace(required) {
+		if required.Version != "1" {
+			continue
+		}
+		switch required.Name {
 		case "fabric-crypto-identity", "runtime-state-reader":
 			return true
 		}
@@ -347,12 +321,7 @@ func manifestAllowsSystemMount(manifest toolManifest, domain string) bool {
 
 // containsString 判断已规范化的安全域是否已存在,避免同一组件重复挂载。
 func containsString(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(values, target)
 }
 
 // appendManifestSecretEnv 将显式 WorkloadSpec 的敏感环境变量绑定到声明的实际组件。
@@ -415,22 +384,7 @@ func appendManifestSecretEnv(spec map[string]any, requirements []manifestSecretR
 
 // applyManifestCapabilities 将镜像清单的原子能力写入唯一的工具资源声明。
 func applyManifestCapabilities(spec map[string]any, manifest toolManifest) {
-	provides := make([]string, 0, len(manifest.Capabilities.Provides))
-	for _, capability := range manifest.Capabilities.Provides {
-		if value := strings.TrimSpace(capability); value != "" {
-			provides = append(provides, value)
-		}
-	}
-	studentAccess := strings.TrimSpace(manifest.Capabilities.StudentAccess)
-	spec["capabilities"] = map[string]any{
-		"provides":       provides,
-		"requires":       append([]string(nil), manifest.Capabilities.Requires...),
-		"conflicts":      append([]string(nil), manifest.Capabilities.Conflicts...),
-		"cardinality":    manifest.Capabilities.Cardinality,
-		"placement":      manifest.Capabilities.Placement,
-		"config_schema":  manifest.Capabilities.ConfigSchema,
-		"student_access": studentAccess,
-	}
+	spec["capabilities"] = manifest.Capabilities
 }
 
 // normalizeExplicitToolResourceSpec 解析组件镜像引用、自检声明和 Secret 绑定。
@@ -461,7 +415,7 @@ func normalizeExplicitToolResourceSpec(sandboxConfig config.SandboxConfig, input
 		return nil, fmt.Errorf("编码工作负载组件失败: %w", err)
 	}
 	var typed []workload.ComponentSpec
-	if err := jsonx.DecodeStrictKnownFields(data, &typed); err != nil {
+	if err := jsonvalue.DecodeKnownFields(data, &typed); err != nil {
 		return nil, fmt.Errorf("工作负载组件包含未知字段或类型错误: %w", err)
 	}
 	spec["components"] = typed
@@ -532,7 +486,7 @@ func referencedImageSelftest(image, category, name string) (map[string]any, erro
 		Image    string         `json:"image"`
 		Selftest map[string]any `json:"selftest"`
 	}
-	if err := jsonx.DecodeStrict(data, &manifest); err != nil {
+	if err := jsonvalue.Decode(data, &manifest); err != nil {
 		return nil, fmt.Errorf("解析镜像清单 %s 的标识和自检声明失败: %w", image, err)
 	}
 	if manifest.Category != category || manifest.Name != name || manifest.Image != image {

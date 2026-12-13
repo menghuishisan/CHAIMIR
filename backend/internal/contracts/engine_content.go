@@ -14,6 +14,13 @@ type ContentItemRef struct {
 	ItemVersion string `json:"item_version"`
 }
 
+// ContentReferenceReadService 只读取同租户的确切版本身份，不返回正文或答案。
+// 借用同库同租户普通事务；维护上下文使用独立普通租户读取。
+type ContentReferenceReadService interface {
+	ResolveContentReferences(context.Context, int64, []ContentItemRef) (map[ContentItemRef]int64, error)
+	ReadContentReferences(context.Context, int64, []int64) (map[int64]ContentItemRef, error)
+}
+
 // ContentClonePlan 隐藏正文，只返回新引用及由 M5 持有的目标保存、对象补偿操作。
 // 准备失败仍返回部分计划且 Save 为空；调用方登记非空 Discard 并统一补偿。Discard 沿用传入 context。
 type ContentClonePlan struct {
@@ -80,8 +87,9 @@ type ContentSystemImportRequest struct {
 // - 业务引用必须锁定 ContentItemRef 的 item_code + item_version,不得只传 item_code 或最新版本别名。
 // - 普通展示、组卷展开和学生可见链路只能调用 GetContentFace/BatchGetContentFace,返回体必须已剥离 answer、flag、judge_config、testcases 等敏感字段。
 // - GetContentFull 只能用于当前租户内的内部执行路径或 M5 受控教师作者路径,不得拿它跨租户读取共享库答案;跨校复用必须走 M5 clone 生成本租户独立草稿。
-// - ReplaceUsageRefs 是内容引用计数唯一写入口,调用方必须传稳定 source_scope + source_ref,由 M5 幂等维护引用集合和 usage_count。
+// - ReplaceUsageRefs 是内容引用集合唯一写入口,调用方必须传稳定 source_scope + source_ref;使用次数由引用集合统计。
 type ContentReadService interface {
+	ContentReferenceReadService
 	// GetContentFace 按锁定版本读取题面视角内容,敏感字段已被剥离。
 	GetContentFace(ctx context.Context, tenantID int64, ref ContentItemRef) (ContentItemSnapshot, error)
 	// GetContentFull 按锁定版本读取全量内容,仅供内部服务或受控教师路径使用。

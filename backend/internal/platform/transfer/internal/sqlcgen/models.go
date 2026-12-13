@@ -9,25 +9,23 @@ import (
 )
 
 type TransferTask struct {
-	ID                  int64              `json:"id"`
-	TenantID            pgtype.Int8        `json:"tenant_id"`
-	AccountID           int64              `json:"account_id"`
-	Channel             string             `json:"channel"`
-	Subject             string             `json:"subject"`
-	Status              string             `json:"status"`
-	ContentType         string             `json:"content_type"`
-	FileName            string             `json:"file_name"`
-	AttemptCount        int32              `json:"attempt_count"`
-	MaxAttempts         int32              `json:"max_attempts"`
-	LastError           string             `json:"last_error"`
-	ArtifactRef         string             `json:"artifact_ref"`
-	ArtifactSize        int64              `json:"artifact_size"`
-	ArtifactContentType string             `json:"artifact_content_type"`
-	ArtifactFileName    string             `json:"artifact_file_name"`
-	CreatedAt           pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
-	CompletedAt         pgtype.Timestamptz `json:"completed_at"`
-	NextAttemptAfter    pgtype.Timestamptz `json:"next_attempt_after"`
-	LeaseToken          string             `json:"lease_token"`
-	LeaseUntil          pgtype.Timestamptz `json:"lease_until"`
+	ID               int64              `json:"id"`
+	TenantID         pgtype.Int8        `json:"tenant_id"`
+	AccountID        int64              `json:"account_id"`
+	PlatformAdminID  pgtype.Int8        `json:"platform_admin_id"`
+	Subject          string             `json:"subject"`
+	Status           int16              `json:"status"`
+	ContentType      string             `json:"content_type"`
+	FileName         string             `json:"file_name"`
+	AttemptCount     int32              `json:"attempt_count"`
+	MaxAttempts      int32              `json:"max_attempts"`
+	LastError        string             `json:"last_error"`
+	ArtifactRef      string             `json:"artifact_ref"`
+	ArtifactSize     int64              `json:"artifact_size"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	CompletedAt      pgtype.Timestamptz `json:"completed_at"`
+	NextAttemptAfter pgtype.Timestamptz `json:"next_attempt_after"`
+	LeaseToken       string             `json:"lease_token"`
+	LeaseUntil       pgtype.Timestamptz `json:"lease_until"`
+	Input            []byte             `json:"input"`
 }

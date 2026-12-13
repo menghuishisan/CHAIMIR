@@ -38,10 +38,10 @@ export default function StudentAlertsPage() {
   /** ackWarning 确认预警:确认表示学生已知悉,不改变成绩本身 */
   const ackWarning = useCallback(
     async (warning: GradeWarning) => {
-      setAckingId(warning.id)
+      setAckingId(warning.student_id + ':' + warning.semester_id + ':' + warning.type)
       setActionError(undefined)
       try {
-        await api.grade.ackWarning(warning.id)
+        await api.grade.ackWarning(warning.semester_id, warning.type)
         toast.success('已确认这条预警')
         pending.reload()
         acknowledged.reload()
@@ -96,10 +96,10 @@ export default function StudentAlertsPage() {
                 <GuidanceCard />
                 {pendingList.map((warning) => (
                   <WarningCard
-                    key={warning.id}
+                    key={warning.student_id + ':' + warning.semester_id + ':' + warning.type}
                     warning={warning}
                     semester={semesterName.get(warning.semester_id)}
-                    acking={ackingId === warning.id}
+                    acking={ackingId === warning.student_id + ':' + warning.semester_id + ':' + warning.type}
                     onAck={() => void ackWarning(warning)}
                   />
                 ))}
@@ -127,7 +127,7 @@ export default function StudentAlertsPage() {
                 {showAcknowledged ? (
                   <div className="mt-3 flex flex-col gap-3">
                     {(acknowledged.data?.list ?? []).map((warning) => (
-                      <WarningCard key={warning.id} warning={warning} semester={semesterName.get(warning.semester_id)} />
+                      <WarningCard key={warning.student_id + ':' + warning.semester_id + ':' + warning.type} warning={warning} semester={semesterName.get(warning.semester_id)} />
                     ))}
                     <Pagination
                       page={acknowledged.page}

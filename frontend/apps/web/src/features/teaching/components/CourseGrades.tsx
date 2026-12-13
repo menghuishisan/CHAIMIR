@@ -192,8 +192,8 @@ export function CourseGrades({ courseId }: CourseGradesProps) {
                 actions={weightTotal !== 100 ? <Badge tone="warning">合计不等于 100%</Badge> : null}
               />
               <CardBody className="flex flex-wrap gap-2">
-                {list.map((item) => (
-                  <Badge key={item.id} tone="neutral">
+                {list.map((item, index) => (
+                  <Badge key={`${item.source_type}:${item.source_ref}:${index}`} tone="neutral">
                     {gradeSourceLabel(item.source_type)} {item.weight}%
                   </Badge>
                 ))}

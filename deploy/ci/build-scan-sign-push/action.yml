@@ -99,6 +99,8 @@ runs:
         "target=$target", "context=$($paths.Context)", "dockerfile=$($paths.Dockerfile)" >> $env:GITHUB_OUTPUT
         @("args<<$delimiter") + @($lines | Where-Object { $_ }) + @($delimiter) >> $env:GITHUB_OUTPUT
         @("trivy_skip_files<<$delimiter") + $supplyChain.TrivySkipFiles + @($delimiter) >> $env:GITHUB_OUTPUT
+        "preload_inventory=$($supplyChain.PreloadInventory)" >> $env:GITHUB_OUTPUT
+        "artifact_name=$($env:LOGICAL_IMAGE.Replace('/', '_'))" >> $env:GITHUB_OUTPUT
 
     - name: 登录 Harbor
       shell: bash
@@ -193,6 +195,38 @@ runs:
         printf 'sbom_path=%s\n' "$sbom_path" >> "${GITHUB_OUTPUT:?}"
         trap - EXIT
 
+    - id: preloads
+      name: 导出并扫描节点预载镜像
+      if: ${{ steps.image-inputs.outputs.preload_inventory != '' }}
+      shell: pwsh
+      env:
+        IMAGE_TARGET: ${{ steps.image-inputs.outputs.target }}
+        PRELOAD_INVENTORY: ${{ steps.image-inputs.outputs.preload_inventory }}
+        TRIVY_IMAGE: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_IMAGE }}
+        TRIVY_DB_REPOSITORY: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_DB_REPOSITORY }}
+        TRIVY_JAVA_DB_REPOSITORY: ${{ steps.image-inputs.outputs.SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY }}
+      run: |
+        Import-Module ./images/lib/ImageMetadata.psm1
+        $directory = Join-Path $env:RUNNER_TEMP ('chaimir-preloads-' + [guid]::NewGuid().ToString('N'))
+        "directory=$directory" >> $env:GITHUB_OUTPUT
+        $archives = @(Export-ChaimirImagePreloads -Image $env:IMAGE_TARGET -Inventory $env:PRELOAD_INVENTORY -Directory $directory)
+        foreach ($archive in $archives) {
+            $basename = [IO.Path]::GetFileNameWithoutExtension($archive.Archive)
+            $arguments = @(
+                'run', '--rm', '-v', "${directory}:/preloads", '-v', "$($env:GITHUB_WORKSPACE)/deploy/ci/trivy.yaml:/trivy.yaml:ro",
+                '-e', 'TRIVY_DB_REPOSITORY', '-e', 'TRIVY_JAVA_DB_REPOSITORY',
+                $env:TRIVY_IMAGE, 'image', '--input', "/preloads/$basename.tar"
+            )
+            $scan = Invoke-ChaimirDocker -Arguments ($arguments + @('--config', '/trivy.yaml', '--format', 'json', '--output', "/preloads/$basename.json")) -TimeoutSeconds 900
+            if ($scan.Code -ne 0) { throw "预载扫描失败 $($archive.Reference): $($scan.Text)" }
+            $report = Get-Content -LiteralPath (Join-Path $directory "$basename.json") -Raw | ConvertFrom-Json
+            if (-not @($report.Results | Where-Object { $null -ne $_ }).Count) { throw "预载扫描未识别任何包: $($archive.Reference)" }
+            $sbom = Invoke-ChaimirDocker -Arguments ($arguments + @('--format', 'cyclonedx', '--output', "/preloads/$basename.cdx.json")) -TimeoutSeconds 900
+            if ($sbom.Code -ne 0) { throw "预载 SBOM 失败 $($archive.Reference): $($sbom.Text)" }
+            $bom = Get-Content -LiteralPath (Join-Path $directory "$basename.cdx.json") -Raw | ConvertFrom-Json
+            if ($bom.bomFormat -cne 'CycloneDX') { throw "预载 SBOM 无效: $($archive.Reference)" }
+        }
+
     - name: 推送镜像并取得本次推送的不可变 digest
       id: digest
       shell: bash
@@ -229,6 +263,7 @@ runs:
         COSIGN_PASSWORD: ${{ inputs.cosign-password }}
         COSIGN_PRIVATE_KEY: ${{ inputs.cosign-key }}
         SBOM_PATH: ${{ steps.scan.outputs.sbom_path }}
+        PRELOAD_DIRECTORY: ${{ steps.preloads.outputs.directory }}
       run: |
         set -euo pipefail
         key_file=$(mktemp)
@@ -244,6 +279,13 @@ runs:
           --predicate "${SBOM_PATH:?}" \
           --tlog-upload=false \
           "${DIGEST_REF:?}"
+        if [[ -n ${PRELOAD_DIRECTORY:-} ]]; then
+          for preload_sbom in "$PRELOAD_DIRECTORY"/*.cdx.json; do
+            if [[ ! -s $preload_sbom || -L $preload_sbom ]]; then exit 1; fi
+            cosign attest --yes --key "$key_file" --type cyclonedx \
+              --predicate "$preload_sbom" --tlog-upload=false "${DIGEST_REF:?}"
+          done
+        fi
         cosign verify-attestation --private-infrastructure --key "$public_key_file" --type cyclonedx \
           "${DIGEST_REF:?}"
 
@@ -259,6 +301,15 @@ runs:
           rm -f -- "$SBOM_PATH"
           rmdir -- "${SBOM_PATH%/*}"
         fi
+
+    - name: 保留本次扫描证据
+      if: ${{ always() && steps.preloads.outputs.directory != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: preload-evidence-${{ steps.image-inputs.outputs.artifact_name }}
+        path: |
+          ${{ steps.preloads.outputs.directory }}/*.json
+          ${{ steps.preloads.outputs.directory }}/*.lock
 
     - name: 写入已验证的镜像 digest 片段
       id: digest-lock

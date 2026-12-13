@@ -2,6 +2,11 @@
 package experiment
 
 const (
+	experimentEventSubjectScored              int16 = 1
+	experimentEventSubjectCourseSourceChanged int16 = 2
+)
+
+const (
 	// CollabModeSolo 表示单人实验。
 	CollabModeSolo int16 = 1
 	// CollabModeGroup 表示小组协作实验。

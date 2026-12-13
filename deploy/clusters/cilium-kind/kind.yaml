@@ -1,6 +1,11 @@
 # 本文件定义无默认 CNI 的 Kind 集群提供方式;所有安全配置执行统一生产基线。
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+containerdConfigPatches:
+  - |
+    imports = ["/etc/containerd/conf.d/*.toml"]
+    [plugins."io.containerd.cri.v1.images".registry]
+      config_path = "/etc/containerd/certs.d"
 networking:
   apiServerAddress: 127.0.0.1
   disableDefaultCNI: true
@@ -16,6 +21,11 @@ kubeadmConfigPatches:
   - |
     kind: KubeletConfiguration
     serverTLSBootstrap: true
+    podPidsLimit: 2048
+    systemReserved:
+      pid: "1000"
+    kubeReserved:
+      pid: "1000"
 nodes:
   - role: control-plane
   - role: worker

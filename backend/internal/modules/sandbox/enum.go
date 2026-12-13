@@ -4,6 +4,13 @@ package sandbox
 import "chaimir/internal/contracts"
 
 const (
+	// SandboxLifecycleEventImageRevoked 表示镜像安全撤销已在 M2 事务内生效。
+	SandboxLifecycleEventImageRevoked = "image_revoked"
+	// SandboxLifecycleEventRecycled 表示沙箱资源已清理且状态进入终态。
+	SandboxLifecycleEventRecycled = "recycled"
+)
+
+const (
 	// BuiltinExecCapability 表示由 M2 通过运行时声明的受控命令执行 L2 链能力。
 	BuiltinExecCapability = "sandbox-exec"
 )
@@ -39,14 +46,19 @@ const (
 )
 
 const (
-	// RecycleOutboxStatusPending 表示回收事件待发布。
-	RecycleOutboxStatusPending int16 = 1
-	// RecycleOutboxStatusPublishing 表示回收事件已被 worker 领取并正在发布。
-	RecycleOutboxStatusPublishing int16 = 2
-	// RecycleOutboxStatusPublished 表示回收事件已发布成功。
-	RecycleOutboxStatusPublished int16 = 3
-	// RecycleOutboxStatusFailed 表示回收事件发布失败,等待重试。
-	RecycleOutboxStatusFailed int16 = 4
+	// LifecycleOutboxStatusPending 表示回收事件待发布。
+	LifecycleOutboxStatusPending int16 = 1
+	// LifecycleOutboxStatusPublishing 表示回收事件已被 worker 领取并正在发布。
+	LifecycleOutboxStatusPublishing int16 = 2
+	// LifecycleOutboxStatusPublished 表示回收事件已发布成功。
+	LifecycleOutboxStatusPublished int16 = 3
+	// LifecycleOutboxStatusFailed 表示回收事件发布失败,等待重试。
+	LifecycleOutboxStatusFailed int16 = 4
+)
+
+const (
+	SandboxPreparationSucceeded int16 = 1
+	SandboxPreparationFailed    int16 = 2
 )
 
 const (
@@ -76,7 +88,7 @@ const (
 	RuntimeStatusAvailable int16 = 1
 	// RuntimeStatusOnboarding 表示运行时仍处于接入中。
 	RuntimeStatusOnboarding int16 = 2
-	// RuntimeStatusDisabled 表示运行时已停用。
+	// RuntimeStatusDisabled 表示运行时已从新组合目录下架。
 	RuntimeStatusDisabled int16 = 3
 )
 
@@ -90,9 +102,9 @@ const (
 )
 
 const (
-	// RuntimeImageStatusAvailable 表示运行时镜像可用于新沙箱。
+	// RuntimeImageStatusAvailable 表示该镜像版本开放新组合选用。
 	RuntimeImageStatusAvailable int16 = 1
-	// RuntimeImageStatusDisabled 表示运行时镜像已停用,不得再用于新沙箱。
+	// RuntimeImageStatusDisabled 表示镜像版本已下架，不影响既有冻结引用。
 	RuntimeImageStatusDisabled int16 = 2
 )
 
@@ -108,9 +120,9 @@ const (
 )
 
 const (
-	// ToolStatusAvailable 表示工具可调度。
+	// ToolStatusAvailable 表示工具开放新组合选用。
 	ToolStatusAvailable int16 = 1
-	// ToolStatusDisabled 表示工具已停用。
+	// ToolStatusDisabled 表示工具已从新组合目录下架。
 	ToolStatusDisabled int16 = 2
 )
 
@@ -121,21 +133,6 @@ const (
 	SandboxToolStatusStarting int16 = 2
 	// SandboxToolStatusFailed 表示沙箱工具启动失败。
 	SandboxToolStatusFailed int16 = 3
-)
-
-const (
-	// EventTypeCreate 表示沙箱创建技术事件。
-	EventTypeCreate = "create"
-	// EventTypePhaseChange 表示沙箱阶段变化技术事件。
-	EventTypePhaseChange = "phase_change"
-	// EventTypeFileSave 表示沙箱文件持久化技术事件。
-	EventTypeFileSave = "file_save"
-	// EventTypeExec 表示沙箱命令执行技术事件。
-	EventTypeExec = "exec"
-	// EventTypeRecycle 表示沙箱回收技术事件。
-	EventTypeRecycle = "recycle"
-	// EventTypeError 表示沙箱错误技术事件。
-	EventTypeError = "error"
 )
 
 const (

@@ -272,16 +272,7 @@ func (s *Service) runInitScriptIfNeeded(ctx context.Context, sb Sandbox, workspa
 		// shell 语法错误和脚本自带输出可能回显私有源码,只保留执行错误链,不持久化标准流。
 		return sandboxExecFailure(apperr.ErrSandboxInitExecFailed, err, nil)
 	}
-	return s.store.TenantTx(ctx, sb.TenantID, func(ctx context.Context, tx TxStore) error {
-		detail, err := jsonBytes(map[string]any{"script_ref": initScriptRef})
-		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), sb.TenantID, sb.ID, EventTypeExec, detail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		return nil
-	})
+	return nil
 }
 
 // initScriptExecTarget 要求脚本在独立非学生容器执行,且临时文件不能进入共享卷。

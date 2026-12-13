@@ -9,9 +9,9 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 )
 
 type WorkspaceSpec struct {
@@ -28,10 +28,6 @@ func newWorkspaceSpec(cfg config.SandboxConfig) (WorkspaceSpec, error) {
 	if !ok {
 		return WorkspaceSpec{}, fmt.Errorf("工作区镜像未准入")
 	}
-	archive, ok := cfg.AttestedImage("base/judge-min")
-	if !ok {
-		return WorkspaceSpec{}, fmt.Errorf("私有归档镜像未准入")
-	}
 	readOnly, mount := true, false
 	w := WorkspaceSpec{Directory: "/workspace", Workload: NewWorkspaceWorkload(image),
 		Domains: []VolumeDomainSpec{
@@ -39,7 +35,7 @@ func newWorkspaceSpec(cfg config.SandboxConfig) (WorkspaceSpec, error) {
 			{Name: VolumeDomainPublicAssets, MountPath: "/public-assets", StudentAccess: VolumeAccessReadOnly, Persistence: VolumePersistenceEphemeral, SnapshotScope: VolumeSnapshotNever},
 			{Name: VolumeDomainJudgePrivate, MountPath: "/judge-private", StudentAccess: VolumeAccessNone, Persistence: VolumePersistenceEphemeral, SnapshotScope: VolumeSnapshotNever},
 		},
-		Archive: workload.ComponentSpec{Name: "private-archive", ImageURL: archive, Command: []string{"sleep", "2147483647"}, ReadOnlyRootFilesystem: &readOnly, MountWorkspace: &mount,
+		Archive: workload.ComponentSpec{Name: "private-archive", ImageURL: image, Command: []string{"sleep", "2147483647"}, ReadOnlyRootFilesystem: &readOnly, MountWorkspace: &mount,
 			Labels: map[string]string{"chaimir.io/student-access": "false", "chaimir.io/sensitivity": "judge-private"}, MountDomains: []string{VolumeDomainJudgePrivate}, WritableMountDomains: []string{VolumeDomainJudgePrivate},
 			EphemeralMounts: []workload.EphemeralMountSpec{{Name: "private-archive-tmp", MountPath: "/tmp"}}, PrepullCommand: []string{"tar", "--help"}},
 		ArchiveOps: PrivateArchiveOps{ExecTarget: "workspace/private-archive", UnpackTar: []string{"tar", "-C", "{{domain}}", "-xf", "-"}},
@@ -58,7 +54,7 @@ func (w WorkspaceSpec) adapter() AdapterSpec {
 
 func workspaceFromSnapshot(snapshot contracts.SandboxCompositionSnapshot) (WorkspaceSpec, error) {
 	var w WorkspaceSpec
-	if err := jsonx.DecodeStrictKnownFields(snapshot.Workspace, &w); err != nil {
+	if err := jsonvalue.DecodeKnownFields(snapshot.Workspace, &w); err != nil {
 		return w, err
 	}
 	if _, err := workspaceExecutionFromAdapter(w.adapter()); err != nil {

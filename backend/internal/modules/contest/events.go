@@ -21,20 +21,30 @@ func SubscribeEvents(bus eventbus.Bus, svc *Service) error {
 	if svc == nil {
 		return apperr.ErrEventServiceMissing
 	}
-	fanout, ok := bus.(eventbus.FanoutBus)
-	if !ok {
-		return apperr.ErrEventBusMissing
-	}
 	if err := bus.Subscribe(contracts.SubjectJudgeCompleted, contestEventQueue, handleJudgeCompletedEvent(svc)); err != nil {
 		return apperr.ErrContestEventSubscribeFailed.WithCause(err)
 	}
 	if err := bus.Subscribe(contracts.SubjectJudgeFailed, contestEventQueue, handleJudgeFailedEvent(svc)); err != nil {
 		return apperr.ErrContestEventSubscribeFailed.WithCause(err)
 	}
-	if err := fanout.SubscribeFanout(contracts.SubjectContestSandboxSessionsRevoked, handleContestSandboxSessionsRevoked(svc)); err != nil {
+	if err := bus.Subscribe(contracts.SubjectSandboxImageRevoked, contestEventQueue, handleSandboxImageRevokedEvent(svc)); err != nil {
+		return apperr.ErrContestEventSubscribeFailed.WithCause(err)
+	}
+	if err := bus.SubscribeFanout(contracts.SubjectContestSandboxSessionsRevoked, handleContestSandboxSessionsRevoked(svc)); err != nil {
 		return apperr.ErrContestEventSubscribeFailed.WithCause(err)
 	}
 	return nil
+}
+
+// handleSandboxImageRevokedEvent pauses affected contests before resource cleanup finishes.
+func handleSandboxImageRevokedEvent(svc *Service) eventbus.Handler {
+	return func(ctx context.Context, data []byte) error {
+		var event contracts.SandboxImageRevokedEvent
+		if err := eventbus.Decode(data, &event, apperr.ErrContestEventPayloadInvalid); err != nil {
+			return err
+		}
+		return svc.HandleSandboxImageRevoked(ctx, event)
+	}
 }
 
 // handleContestSandboxSessionsRevoked 关闭当前副本上绑定到撤销授权的连接。

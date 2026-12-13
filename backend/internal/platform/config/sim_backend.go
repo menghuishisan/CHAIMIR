@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/workload"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/privacy"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -74,7 +74,7 @@ func readSimBackendAdapters(key string, errs *[]string) []SimBackendAdapterConfi
 		return nil
 	}
 	var out []SimBackendAdapterConfig
-	if err := jsonx.DecodeStrictKnownFields([]byte(raw), &out); err != nil {
+	if err := jsonvalue.DecodeKnownFields([]byte(raw), &out); err != nil {
 		*errs = append(*errs, fmt.Sprintf("环境变量 %s 需为严格的后端计算能力 JSON 数组: %v", key, err))
 		return nil
 	}

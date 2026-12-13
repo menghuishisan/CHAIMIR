@@ -22,13 +22,11 @@ import {
   type SandboxRuntimeSelftestStatus,
 } from '@chaimir/api-client'
 import {
-  Badge,
   Button,
   Callout,
   Card,
   CardBody,
   CardHeader,
-  Checkbox,
   DescriptionList,
   FormField,
   Input,
@@ -43,6 +41,7 @@ import {
   PageScaffold,
   Progress,
   Skeleton,
+  Select,
   StatusIndicator,
   Steps,
   Table,
@@ -97,23 +96,7 @@ export default function PlatformRuntimeDetailPage() {
   )
   usePageLocation([{ label: locationLabel(runtime, (data) => data.name, '运行时详情') }])
 
-  const data = runtime.data
-  // 普通刷新保留结果；执行声明或可用镜像变化时卸载旧观察流程，隔离迟到响应。
-  const executionKey = JSON.stringify([
-    runtimeId,
-    data?.eco.trim().toLowerCase(),
-    data?.adapter_level,
-    data?.adapter_spec,
-    data?.capability_impl.trim(),
-    data?.plugin_ref.trim(),
-    images.data
-      ?.filter((image) => image.status === RuntimeImageStatus.AVAILABLE)
-      .map((image) => [image.id, image.image_url] as const)
-      .sort(([a], [b]) => a.localeCompare(b)),
-  ])
-  return (
-    <RuntimeDetail key={executionKey} runtimeId={runtimeId} runtime={runtime} images={images} />
-  )
+  return <RuntimeDetail key={runtimeId} runtimeId={runtimeId} runtime={runtime} images={images} />
 }
 
 const PREPULL_POLL_INTERVAL_MS = 2_000
@@ -134,7 +117,6 @@ function RuntimeDetail({
     runtime.reload()
     images.reload()
   }
-  const selftest = useRuntimeSelftest(runtimeId, reloadAll)
 
   return (
     <PageScaffold>
@@ -164,21 +146,10 @@ function RuntimeDetail({
           })
           const selectable = imagesKnown && progress.done === ONBOARDING_STEPS.length
           const disabled = data.status === RuntimeStatus.DISABLED
-          const blockers = selftestBlockers(data, availableImages)
           const primary =
             disabled || selectable || !imagesKnown ? null : availableImages === 0 ? (
               <Button variant="primary" leftIcon={Plus} onClick={() => setImageFormOpen(true)}>
                 登记镜像版本
-              </Button>
-            ) : data.selftest_status !== RuntimeSelftestStatus.PASSED ? (
-              <Button
-                variant="primary"
-                leftIcon={ShieldCheck}
-                loading={selftest.working}
-                disabled={blockers.length > 0}
-                onClick={() => void selftest.run()}
-              >
-                运行自检
               </Button>
             ) : null
 
@@ -221,14 +192,11 @@ function RuntimeDetail({
                   onChanged={reloadAll}
                 />
                 <div className="grid gap-6 lg:grid-cols-2">
-                  <SelftestCard
+                  <RuntimeImageSelftest
+                    key={data.execution_digest}
                     runtime={data}
-                    result={selftest.result}
-                    blockers={blockers}
-                    working={selftest.working}
-                    actionError={selftest.actionError}
-                    onRun={() => void selftest.run()}
-                    onLoad={() => void selftest.load()}
+                    images={imageList}
+                    onDone={reloadAll}
                   />
                   <ConfigCard runtime={data} onEdit={() => setConfigOpen(true)} />
                 </div>
@@ -264,7 +232,7 @@ function RuntimeDetail({
 function selftestBlockers(runtime: SandboxRuntime, availableImages: number): string[] {
   const out: string[] = []
   if (runtime.status === RuntimeStatus.DISABLED)
-    out.push('运行时已停用,先在「修改配置」里改回接入中')
+    out.push('运行时已下架,先在「修改配置」里重新开放目录')
   if (availableImages === 0) out.push('还没有可用的镜像版本')
   const reason = runtimeDisabledReason(runtime.adapter_spec)
   if (reason) out.push(reason)
@@ -445,12 +413,7 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
     {
       key: 'version',
       header: '版本',
-      render: (image) => (
-        <span className="flex flex-wrap items-center gap-1.5">
-          <span className="font-medium text-ink">{image.version}</span>
-          {image.genesis_baked ? <Badge tone="neutral">内置创世</Badge> : null}
-        </span>
-      ),
+      render: (image) => <span className="font-medium text-ink">{image.version}</span>,
     },
     {
       key: 'digest',
@@ -479,6 +442,17 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
       ),
     },
     {
+      key: 'selftest',
+      header: '自检',
+      render: (image) => (
+        <StatusIndicator
+          appearance="text"
+          tone={runtimeSelftestStatusTone(image.selftest_status)}
+          label={runtimeSelftestStatusLabel(image.selftest_status)}
+        />
+      ),
+    },
+    {
       key: 'actions',
       header: <span className="sr-only">操作</span>,
       align: 'right',
@@ -493,7 +467,7 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
                 disabled={busyKey !== undefined}
                 onClick={() => setDisableTarget(image)}
               >
-                停用
+                下架
               </Button>
             ) : null}
           </span>
@@ -622,8 +596,74 @@ function PrepullCell({ status }: { status?: SandboxPrepullStatus }) {
   )
 }
 
-interface SelftestCardProps {
+function RuntimeImageSelftest({
+  runtime,
+  images,
+  onDone,
+}: {
   runtime: SandboxRuntime
+  images: SandboxRuntimeImage[]
+  onDone: () => void
+}) {
+  const [selectedId, setSelectedId] = useState<string>()
+  const image =
+    images.find((item) => item.id === selectedId) ??
+    images.find((item) => item.status === RuntimeImageStatus.AVAILABLE) ??
+    images[0]
+  return (
+    <Card>
+      <CardHeader title="镜像版本自检" />
+      <CardBody className="flex flex-col gap-4">
+        <FormField label="镜像版本" htmlFor="selftest-image">
+          <Select
+            id="selftest-image"
+            value={image?.id ?? ''}
+            onValueChange={setSelectedId}
+            options={images.map((item) => ({ value: item.id, label: item.version }))}
+            placeholder="先登记镜像版本"
+          />
+        </FormField>
+        {image ? (
+          <SelectedImageSelftest
+            key={image.id + runtime.execution_digest}
+            runtime={runtime}
+            image={image}
+            onDone={onDone}
+          />
+        ) : (
+          <p className="text-sm text-ink-sub">登记镜像后可对该版本执行自检。</p>
+        )}
+      </CardBody>
+    </Card>
+  )
+}
+
+function SelectedImageSelftest({
+  runtime,
+  image,
+  onDone,
+}: {
+  runtime: SandboxRuntime
+  image: SandboxRuntimeImage
+  onDone: () => void
+}) {
+  const selftest = useRuntimeSelftest(runtime.id, image.id, runtime.execution_digest, onDone)
+  const blockers = selftestBlockers(runtime, image.status === RuntimeImageStatus.AVAILABLE ? 1 : 0)
+  return (
+    <SelftestCard
+      image={image}
+      result={selftest.result}
+      blockers={blockers}
+      working={selftest.working}
+      actionError={selftest.actionError}
+      onRun={() => void selftest.run()}
+      onLoad={() => void selftest.load()}
+    />
+  )
+}
+
+interface SelftestCardProps {
+  image: SandboxRuntimeImage
   result?: SandboxRuntimeSelftestStatus
   blockers: string[]
   working: boolean
@@ -633,7 +673,7 @@ interface SelftestCardProps {
 }
 
 function SelftestCard({
-  runtime,
+  image,
   result,
   blockers,
   working,
@@ -652,27 +692,22 @@ function SelftestCard({
   if (detail?.trace_id)
     detailItems.push({ term: '报障编号', description: detail.trace_id, mono: true })
 
-  const selftestStatus = result?.selftest_status ?? runtime.selftest_status
+  const selftestStatus = result?.selftest_status ?? image.selftest_status
   const running = result?.detail.result === 'running'
   const failed = selftestStatus === RuntimeSelftestStatus.FAILED
 
   return (
-    <Card>
-      <CardHeader
-        title="接入自检"
-        actions={
-          <StatusIndicator
-            tone={runtimeSelftestStatusTone(selftestStatus)}
-            label={running ? '正在自检' : runtimeSelftestStatusLabel(selftestStatus)}
-          />
-        }
+    <div className="flex flex-col gap-4">
+      <StatusIndicator
+        tone={runtimeSelftestStatusTone(running ? RuntimeSelftestStatus.PENDING : selftestStatus)}
+        label={running ? '正在自检' : runtimeSelftestStatusLabel(selftestStatus)}
       />
-      <CardBody className="flex flex-col gap-4">
+      <div className="flex flex-col gap-4">
         <p className="text-sm text-ink-sub">
           {running
             ? '自检正在进行,可以稍后读取结果。'
             : selftestStatus === RuntimeSelftestStatus.PASSED
-              ? '已经通过自检。改了会影响启动方式的配置或换了镜像后,需要重新自检。'
+              ? '这个镜像版本已经通过当前配置的自检。新增版本需要单独自检。'
               : '自检会起一个一次性环境,跑通工作区读写与链能力后立即销毁。镜像拉到节点、容器能起来都不算通过。'}
         </p>
         {blockers.length > 0 ? (
@@ -702,8 +737,8 @@ function SelftestCard({
             读取上次结果
           </Button>
         </div>
-      </CardBody>
-    </Card>
+      </div>
+    </div>
   )
 }
 
@@ -757,7 +792,12 @@ function capabilitySourceLabel(runtime: SandboxRuntime): string {
   return '只托管环境,链操作由学生自己完成'
 }
 
-function useRuntimeSelftest(runtimeId: string, onDone: () => void) {
+function useRuntimeSelftest(
+  runtimeId: string,
+  imageId: string,
+  executionDigest: string,
+  onDone: () => void
+) {
   const [result, setResult] = useState<SandboxRuntimeSelftestStatus>()
   const [working, setWorking] = useState(false)
   const [actionError, setActionError] = useState<string>()
@@ -773,7 +813,7 @@ function useRuntimeSelftest(runtimeId: string, onDone: () => void) {
 
   const showSelftestResult = (status: RuntimeSelftestStatus) => {
     if (status === RuntimeSelftestStatus.PASSED) {
-      toast.success('自检通过,运行时已开放给学校')
+      toast.success('该镜像版本自检通过')
     } else {
       toast.error('自检没有通过,请查看接入自检里的原因。')
     }
@@ -786,8 +826,13 @@ function useRuntimeSelftest(runtimeId: string, onDone: () => void) {
     setWorking(true)
     setActionError(undefined)
     try {
-      const status = await api.sandbox.runRuntimeSelftest(runtimeId)
-      if (!mountedRef.current) return
+      const status = await api.sandbox.runRuntimeSelftest(runtimeId, imageId)
+      if (
+        !mountedRef.current ||
+        status.image_id !== imageId ||
+        status.execution_digest !== executionDigest
+      )
+        return
       setResult(status)
       showSelftestResult(status.selftest_status)
     } catch (error) {
@@ -806,14 +851,19 @@ function useRuntimeSelftest(runtimeId: string, onDone: () => void) {
     setWorking(true)
     setActionError(undefined)
     try {
-      const status = await api.sandbox.getRuntimeSelftest(runtimeId)
-      if (!mountedRef.current) return
+      const status = await api.sandbox.getRuntimeSelftest(runtimeId, imageId)
+      if (
+        !mountedRef.current ||
+        status.image_id !== imageId ||
+        status.execution_digest !== executionDigest
+      )
+        return
       setResult(status)
       if (status.selftest_status === RuntimeSelftestStatus.PENDING) {
         toast.info(
           status.detail.result === 'running'
             ? '自检仍在进行,请稍后读取结果。'
-            : '这条运行时还没有自检。'
+            : '这个镜像版本还没有自检。'
         )
       } else {
         showSelftestResult(status.selftest_status)
@@ -840,7 +890,6 @@ interface ImageFormModalProps {
 function ImageFormModal({ runtimeId, onClose, onSaved }: ImageFormModalProps) {
   const [imageUrl, setImageUrl] = useState('')
   const [version, setVersion] = useState('')
-  const [genesisBaked, setGenesisBaked] = useState(true)
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
 
@@ -862,7 +911,6 @@ function ImageFormModal({ runtimeId, onClose, onSaved }: ImageFormModalProps) {
         image_url: imageUrl.trim(),
         version: version.trim(),
         digest,
-        genesis_baked: genesisBaked,
       })
       toast.success('镜像版本已登记,接下来运行自检')
       onSaved()
@@ -923,11 +971,6 @@ function ImageFormModal({ runtimeId, onClose, onSaved }: ImageFormModalProps) {
                 onChange={(event) => setVersion(event.target.value)}
               />
             </FormField>
-            <Checkbox
-              checked={genesisBaked}
-              label="镜像内已内置创世状态"
-              onCheckedChange={(checked) => setGenesisBaked(checked === true)}
-            />
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
           </ModalBody>
           <ModalFooter>
@@ -960,10 +1003,10 @@ function DisableImageModal({ runtimeId, image, onClose, onDone }: DisableImageMo
     setWorking(true)
     try {
       await api.sandbox.disableRuntimeImage(runtimeId, image.id)
-      toast.success('镜像版本已停用')
+      toast.success('镜像版本已下架')
       onDone()
     } catch (error) {
-      setFormError(userFacingErrorMessage(error, '停用没有成功,请稍后重试。'))
+      setFormError(userFacingErrorMessage(error, '下架没有成功,请稍后重试。'))
     } finally {
       setWorking(false)
     }
@@ -973,9 +1016,9 @@ function DisableImageModal({ runtimeId, image, onClose, onDone }: DisableImageMo
     <Modal open onOpenChange={(open) => !open && !working && onClose()}>
       <ModalContent size="sm">
         <ModalHeader>
-          <ModalTitle>停用镜像版本 {image.version}</ModalTitle>
+          <ModalTitle>下架镜像版本 {image.version}</ModalTitle>
           <ModalDescription>
-            停用后不再用于新建环境。已在运行的环境不受影响,直到自然回收。
+            下架后不能被新组合选用。已发布组合仍按冻结版本核验安全证明,可继续启动或恢复。
           </ModalDescription>
         </ModalHeader>
         <ModalBody className="flex flex-col gap-4">
@@ -987,7 +1030,7 @@ function DisableImageModal({ runtimeId, image, onClose, onDone }: DisableImageMo
             取消
           </Button>
           <Button variant="danger" loading={working} onClick={() => void submit()}>
-            确认停用
+            确认下架
           </Button>
         </ModalFooter>
       </ModalContent>

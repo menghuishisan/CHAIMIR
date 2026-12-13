@@ -53,25 +53,32 @@ func (q *Queries) AcceptGradeAppeal(ctx context.Context, arg AcceptGradeAppealPa
 const ackAcademicWarning = `-- name: AckAcademicWarning :one
 UPDATE academic_warning
 SET status = 2
-WHERE id = $1 AND student_id = $2
-RETURNING id, tenant_id, student_id, semester_id, type, detail, status, created_at, notify_trace_id, notify_status, notify_attempts, notify_lease_token, notify_lease_until, notify_next_attempt_at, notify_last_error
+WHERE tenant_id = $1 AND student_id = $2 AND semester_id = $3 AND type = $4
+RETURNING tenant_id, student_id, semester_id, type, failed_count, gpa, status, created_at, notify_trace_id, notify_status, notify_attempts, notify_lease_token, notify_lease_until, notify_next_attempt_at, notify_last_error
 `
 
 type AckAcademicWarningParams struct {
-	ID        int64 `json:"id"`
-	StudentID int64 `json:"student_id"`
+	TenantID   int64 `json:"tenant_id"`
+	StudentID  int64 `json:"student_id"`
+	SemesterID int64 `json:"semester_id"`
+	Type       int16 `json:"type"`
 }
 
 func (q *Queries) AckAcademicWarning(ctx context.Context, arg AckAcademicWarningParams) (AcademicWarning, error) {
-	row := q.db.QueryRow(ctx, ackAcademicWarning, arg.ID, arg.StudentID)
+	row := q.db.QueryRow(ctx, ackAcademicWarning,
+		arg.TenantID,
+		arg.StudentID,
+		arg.SemesterID,
+		arg.Type,
+	)
 	var i AcademicWarning
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.StudentID,
 		&i.SemesterID,
 		&i.Type,
-		&i.Detail,
+		&i.FailedCount,
+		&i.Gpa,
 		&i.Status,
 		&i.CreatedAt,
 		&i.NotifyTraceID,
@@ -115,15 +122,15 @@ func (q *Queries) ApplyGradeEventRevision(ctx context.Context, arg ApplyGradeEve
 
 const approveGradeReview = `-- name: ApproveGradeReview :one
 UPDATE grade_review
-SET status = 2, is_locked = true, reviewer_id = $2, semester_id = $3, comment = $4, reviewed_at = now()
+SET status = 2, reviewer_id = $2, semester_id = $3, comment = $4, reviewed_at = now()
 WHERE id = $1 AND status = 1
-RETURNING id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, is_locked, comment, submitted_at, reviewed_at
+RETURNING id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, comment, submitted_at, reviewed_at
 `
 
 type ApproveGradeReviewParams struct {
 	ID         int64       `json:"id"`
 	ReviewerID pgtype.Int8 `json:"reviewer_id"`
-	SemesterID pgtype.Int8 `json:"semester_id"`
+	SemesterID int64       `json:"semester_id"`
 	Comment    pgtype.Text `json:"comment"`
 }
 
@@ -143,7 +150,6 @@ func (q *Queries) ApproveGradeReview(ctx context.Context, arg ApproveGradeReview
 		&i.SubmitterID,
 		&i.ReviewerID,
 		&i.Status,
-		&i.IsLocked,
 		&i.Comment,
 		&i.SubmittedAt,
 		&i.ReviewedAt,
@@ -153,16 +159,20 @@ func (q *Queries) ApproveGradeReview(ctx context.Context, arg ApproveGradeReview
 
 const claimGradeWarningNotifications = `-- name: ClaimGradeWarningNotifications :many
 WITH candidates AS (
- SELECT id FROM academic_warning
+ SELECT tenant_id, student_id, semester_id, type FROM academic_warning
  WHERE (notify_status IN (1,4) AND notify_next_attempt_at <= $3::timestamptz)
     OR (notify_status = 2 AND notify_lease_until <= $3::timestamptz)
- ORDER BY created_at, id LIMIT $4::int FOR UPDATE SKIP LOCKED
+ ORDER BY created_at, tenant_id, student_id, semester_id, type
+ LIMIT $4::int FOR UPDATE SKIP LOCKED
 )
 UPDATE academic_warning AS w
 SET notify_status=2, notify_attempts=w.notify_attempts+1,
     notify_lease_token=$1, notify_lease_until=$2::timestamptz
-FROM candidates WHERE w.id=candidates.id
-RETURNING w.id, w.tenant_id, w.student_id, w.semester_id, w.created_at, w.notify_trace_id, w.notify_lease_token, COALESCE(w.detail->>'gpa', '')::text AS gpa_text
+FROM candidates
+WHERE (w.tenant_id, w.student_id, w.semester_id, w.type) =
+      (candidates.tenant_id, candidates.student_id, candidates.semester_id, candidates.type)
+RETURNING w.tenant_id, w.student_id, w.semester_id, w.type, w.created_at, w.notify_trace_id,
+          w.notify_lease_token, w.gpa::text AS gpa_text
 `
 
 type ClaimGradeWarningNotificationsParams struct {
@@ -173,10 +183,10 @@ type ClaimGradeWarningNotificationsParams struct {
 }
 
 type ClaimGradeWarningNotificationsRow struct {
-	ID               int64              `json:"id"`
 	TenantID         int64              `json:"tenant_id"`
 	StudentID        int64              `json:"student_id"`
 	SemesterID       int64              `json:"semester_id"`
+	Type             int16              `json:"type"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	NotifyTraceID    string             `json:"notify_trace_id"`
 	NotifyLeaseToken string             `json:"notify_lease_token"`
@@ -198,10 +208,10 @@ func (q *Queries) ClaimGradeWarningNotifications(ctx context.Context, arg ClaimG
 	for rows.Next() {
 		var i ClaimGradeWarningNotificationsRow
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.StudentID,
 			&i.SemesterID,
+			&i.Type,
 			&i.CreatedAt,
 			&i.NotifyTraceID,
 			&i.NotifyLeaseToken,
@@ -220,23 +230,23 @@ func (q *Queries) ClaimGradeWarningNotifications(ctx context.Context, arg ClaimG
 const claimPendingGradeLockOutbox = `-- name: ClaimPendingGradeLockOutbox :many
 WITH exhausted AS (
     UPDATE grade_lock_outbox AS expired
-    SET status = 4, last_error = 'grade lock lease expired after retry limit', updated_at = now(), lease_token = '', lease_until = NULL
+    SET status = 4, last_error = 'grade lock lease expired after retry limit', failed_at = now(), lease_token = '', lease_until = NULL
     WHERE expired.status = 2 AND expired.lease_until <= $3::timestamptz AND expired.retry_count >= $4
-    RETURNING expired.id
+    RETURNING expired.revision
 ), candidates AS (
-    SELECT o.id
+    SELECT o.revision
     FROM grade_lock_outbox o
     WHERE (o.status IN (1, 4) OR (o.status = 2 AND o.lease_until <= $3::timestamptz))
       AND o.retry_count < $4
-    ORDER BY o.created_at ASC, o.id ASC
+    ORDER BY o.created_at ASC, o.revision ASC
     LIMIT $5
     FOR UPDATE SKIP LOCKED
 )
 UPDATE grade_lock_outbox AS outbox
-SET status = 2, retry_count = outbox.retry_count + 1, updated_at = now(), lease_token = $1, lease_until = $2::timestamptz
+SET status = 2, retry_count = outbox.retry_count + 1, failed_at = NULL, lease_token = $1, lease_until = $2::timestamptz
 FROM candidates
-WHERE outbox.id = candidates.id
-RETURNING outbox.id, outbox.revision, outbox.tenant_id, outbox.review_id, outbox.course_id, outbox.locked, outbox.reason, outbox.trace_id, outbox.status, outbox.retry_count, outbox.last_error, outbox.created_at, outbox.updated_at, outbox.lease_token, outbox.lease_until
+WHERE outbox.revision = candidates.revision
+RETURNING outbox.revision, outbox.tenant_id, outbox.review_id, outbox.course_id, outbox.locked, outbox.reason, outbox.trace_id, outbox.status, outbox.retry_count, outbox.last_error, outbox.created_at, outbox.failed_at, outbox.lease_token, outbox.lease_until
 `
 
 type ClaimPendingGradeLockOutboxParams struct {
@@ -263,7 +273,6 @@ func (q *Queries) ClaimPendingGradeLockOutbox(ctx context.Context, arg ClaimPend
 	for rows.Next() {
 		var i GradeLockOutbox
 		if err := rows.Scan(
-			&i.ID,
 			&i.Revision,
 			&i.TenantID,
 			&i.ReviewID,
@@ -275,7 +284,7 @@ func (q *Queries) ClaimPendingGradeLockOutbox(ctx context.Context, arg ClaimPend
 			&i.RetryCount,
 			&i.LastError,
 			&i.CreatedAt,
-			&i.UpdatedAt,
+			&i.FailedAt,
 			&i.LeaseToken,
 			&i.LeaseUntil,
 		); err != nil {
@@ -300,7 +309,7 @@ func (q *Queries) ClearCurrentSemesters(ctx context.Context) error {
 
 const clearDefaultLevelConfigs = `-- name: ClearDefaultLevelConfigs :exec
 UPDATE grade_level_config
-SET is_default = false, updated_at = now()
+SET is_default = false
 WHERE is_default = true
 `
 
@@ -446,7 +455,7 @@ const countGradeReviews = `-- name: CountGradeReviews :one
 SELECT count(*)::bigint
 FROM grade_review
 WHERE ($1::smallint = 0 OR status = $1::smallint)
-  AND ($2::smallint = 0 OR is_locked = ($2::smallint = 1))
+  AND ($2::smallint = 0 OR (status = 2) = ($2::smallint = 1))
   AND ($3::bigint = 0 OR semester_id = $3::bigint)
 `
 
@@ -466,7 +475,7 @@ func (q *Queries) CountGradeReviews(ctx context.Context, arg CountGradeReviewsPa
 const countGradeReviewsByStatus = `-- name: CountGradeReviewsByStatus :many
 SELECT status, count(*)::bigint AS count
 FROM grade_review
-WHERE ($1::smallint = 0 OR is_locked = ($1::smallint = 1))
+WHERE ($1::smallint = 0 OR (status = 2) = ($1::smallint = 1))
   AND ($2::bigint = 0 OR semester_id = $2::bigint)
 GROUP BY status
 `
@@ -541,41 +550,40 @@ func (q *Queries) CountStudentGradeAppeals(ctx context.Context, arg CountStudent
 }
 
 const createAcademicWarning = `-- name: CreateAcademicWarning :one
-INSERT INTO academic_warning (id, tenant_id, student_id, semester_id, type, detail, status, created_at, notify_trace_id)
+INSERT INTO academic_warning (tenant_id, student_id, semester_id, type, failed_count, gpa, status, created_at, notify_trace_id)
 VALUES ($1, $2, $3, $4, $5, $6, 1, now(), $7)
-ON CONFLICT (tenant_id, student_id, semester_id, type)
-DO UPDATE SET detail = EXCLUDED.detail
-RETURNING id, tenant_id, student_id, semester_id, type, detail, status, created_at, notify_trace_id, notify_status, notify_attempts, notify_lease_token, notify_lease_until, notify_next_attempt_at, notify_last_error
+ON CONFLICT (tenant_id, student_id, semester_id, type) DO NOTHING
+RETURNING tenant_id, student_id, semester_id, type, failed_count, gpa, status, created_at, notify_trace_id, notify_status, notify_attempts, notify_lease_token, notify_lease_until, notify_next_attempt_at, notify_last_error
 `
 
 type CreateAcademicWarningParams struct {
-	ID            int64  `json:"id"`
-	TenantID      int64  `json:"tenant_id"`
-	StudentID     int64  `json:"student_id"`
-	SemesterID    int64  `json:"semester_id"`
-	Type          int16  `json:"type"`
-	Detail        []byte `json:"detail"`
-	NotifyTraceID string `json:"notify_trace_id"`
+	TenantID      int64          `json:"tenant_id"`
+	StudentID     int64          `json:"student_id"`
+	SemesterID    int64          `json:"semester_id"`
+	Type          int16          `json:"type"`
+	FailedCount   pgtype.Int4    `json:"failed_count"`
+	Gpa           pgtype.Numeric `json:"gpa"`
+	NotifyTraceID string         `json:"notify_trace_id"`
 }
 
 func (q *Queries) CreateAcademicWarning(ctx context.Context, arg CreateAcademicWarningParams) (AcademicWarning, error) {
 	row := q.db.QueryRow(ctx, createAcademicWarning,
-		arg.ID,
 		arg.TenantID,
 		arg.StudentID,
 		arg.SemesterID,
 		arg.Type,
-		arg.Detail,
+		arg.FailedCount,
+		arg.Gpa,
 		arg.NotifyTraceID,
 	)
 	var i AcademicWarning
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.StudentID,
 		&i.SemesterID,
 		&i.Type,
-		&i.Detail,
+		&i.FailedCount,
+		&i.Gpa,
 		&i.Status,
 		&i.CreatedAt,
 		&i.NotifyTraceID,
@@ -629,13 +637,12 @@ func (q *Queries) CreateGradeAppeal(ctx context.Context, arg CreateGradeAppealPa
 }
 
 const createGradeLockOutbox = `-- name: CreateGradeLockOutbox :one
-INSERT INTO grade_lock_outbox (id, tenant_id, review_id, course_id, locked, reason, trace_id, status, retry_count, last_error, created_at, updated_at, lease_token, lease_until)
-VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 0, NULL, now(), now(), '', NULL)
-RETURNING id, revision, tenant_id, review_id, course_id, locked, reason, trace_id, status, retry_count, last_error, created_at, updated_at, lease_token, lease_until
+INSERT INTO grade_lock_outbox (tenant_id, review_id, course_id, locked, reason, trace_id, status, retry_count, last_error, created_at, failed_at, lease_token, lease_until)
+VALUES ($1, $2, $3, $4, $5, $6, 1, 0, NULL, now(), NULL, '', NULL)
+RETURNING revision, tenant_id, review_id, course_id, locked, reason, trace_id, status, retry_count, last_error, created_at, failed_at, lease_token, lease_until
 `
 
 type CreateGradeLockOutboxParams struct {
-	ID       int64  `json:"id"`
 	TenantID int64  `json:"tenant_id"`
 	ReviewID int64  `json:"review_id"`
 	CourseID int64  `json:"course_id"`
@@ -646,7 +653,6 @@ type CreateGradeLockOutboxParams struct {
 
 func (q *Queries) CreateGradeLockOutbox(ctx context.Context, arg CreateGradeLockOutboxParams) (GradeLockOutbox, error) {
 	row := q.db.QueryRow(ctx, createGradeLockOutbox,
-		arg.ID,
 		arg.TenantID,
 		arg.ReviewID,
 		arg.CourseID,
@@ -656,7 +662,6 @@ func (q *Queries) CreateGradeLockOutbox(ctx context.Context, arg CreateGradeLock
 	)
 	var i GradeLockOutbox
 	err := row.Scan(
-		&i.ID,
 		&i.Revision,
 		&i.TenantID,
 		&i.ReviewID,
@@ -668,7 +673,7 @@ func (q *Queries) CreateGradeLockOutbox(ctx context.Context, arg CreateGradeLock
 		&i.RetryCount,
 		&i.LastError,
 		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.FailedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -676,16 +681,16 @@ func (q *Queries) CreateGradeLockOutbox(ctx context.Context, arg CreateGradeLock
 }
 
 const createGradeReview = `-- name: CreateGradeReview :one
-INSERT INTO grade_review (id, tenant_id, course_id, semester_id, submitter_id, status, is_locked, comment, submitted_at)
-VALUES ($1, $2, $3, $4, $5, 1, false, $6, now())
-RETURNING id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, is_locked, comment, submitted_at, reviewed_at
+INSERT INTO grade_review (id, tenant_id, course_id, semester_id, submitter_id, status, comment, submitted_at)
+VALUES ($1, $2, $3, $4, $5, 1, $6, now())
+RETURNING id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, comment, submitted_at, reviewed_at
 `
 
 type CreateGradeReviewParams struct {
 	ID          int64       `json:"id"`
 	TenantID    int64       `json:"tenant_id"`
 	CourseID    int64       `json:"course_id"`
-	SemesterID  pgtype.Int8 `json:"semester_id"`
+	SemesterID  int64       `json:"semester_id"`
 	SubmitterID int64       `json:"submitter_id"`
 	Comment     pgtype.Text `json:"comment"`
 }
@@ -708,7 +713,6 @@ func (q *Queries) CreateGradeReview(ctx context.Context, arg CreateGradeReviewPa
 		&i.SubmitterID,
 		&i.ReviewerID,
 		&i.Status,
-		&i.IsLocked,
 		&i.Comment,
 		&i.SubmittedAt,
 		&i.ReviewedAt,
@@ -717,18 +721,19 @@ func (q *Queries) CreateGradeReview(ctx context.Context, arg CreateGradeReviewPa
 }
 
 const createLevelConfig = `-- name: CreateLevelConfig :one
-INSERT INTO grade_level_config (id, tenant_id, name, mapping, warning_rules, is_default, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, now(), now())
-RETURNING id, tenant_id, name, mapping, warning_rules, is_default, created_at, updated_at
+INSERT INTO grade_level_config (id, tenant_id, name, mapping, fail_count, min_gpa, is_default)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING id, tenant_id, name, mapping, fail_count, min_gpa, is_default
 `
 
 type CreateLevelConfigParams struct {
-	ID           int64  `json:"id"`
-	TenantID     int64  `json:"tenant_id"`
-	Name         string `json:"name"`
-	Mapping      []byte `json:"mapping"`
-	WarningRules []byte `json:"warning_rules"`
-	IsDefault    bool   `json:"is_default"`
+	ID        int64          `json:"id"`
+	TenantID  int64          `json:"tenant_id"`
+	Name      string         `json:"name"`
+	Mapping   []byte         `json:"mapping"`
+	FailCount int32          `json:"fail_count"`
+	MinGpa    pgtype.Numeric `json:"min_gpa"`
+	IsDefault bool           `json:"is_default"`
 }
 
 func (q *Queries) CreateLevelConfig(ctx context.Context, arg CreateLevelConfigParams) (GradeLevelConfig, error) {
@@ -737,7 +742,8 @@ func (q *Queries) CreateLevelConfig(ctx context.Context, arg CreateLevelConfigPa
 		arg.TenantID,
 		arg.Name,
 		arg.Mapping,
-		arg.WarningRules,
+		arg.FailCount,
+		arg.MinGpa,
 		arg.IsDefault,
 	)
 	var i GradeLevelConfig
@@ -746,18 +752,19 @@ func (q *Queries) CreateLevelConfig(ctx context.Context, arg CreateLevelConfigPa
 		&i.TenantID,
 		&i.Name,
 		&i.Mapping,
-		&i.WarningRules,
+		&i.FailCount,
+		&i.MinGpa,
 		&i.IsDefault,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const createSemester = `-- name: CreateSemester :one
-INSERT INTO semester (id, tenant_id, name, start_date, end_date, is_current)
-VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, tenant_id, name, start_date, end_date, is_current
+INSERT INTO semester (id, tenant_id, name, date_range, is_current)
+VALUES ($1, $2, $3,
+        daterange($4::date, $5::date, '[]'), $6)
+RETURNING id, tenant_id, name, lower(date_range)::date AS start_date,
+          (upper(date_range) - 1)::date AS end_date, is_current
 `
 
 type CreateSemesterParams struct {
@@ -769,7 +776,16 @@ type CreateSemesterParams struct {
 	IsCurrent bool        `json:"is_current"`
 }
 
-func (q *Queries) CreateSemester(ctx context.Context, arg CreateSemesterParams) (Semester, error) {
+type CreateSemesterRow struct {
+	ID        int64       `json:"id"`
+	TenantID  int64       `json:"tenant_id"`
+	Name      string      `json:"name"`
+	StartDate pgtype.Date `json:"start_date"`
+	EndDate   pgtype.Date `json:"end_date"`
+	IsCurrent bool        `json:"is_current"`
+}
+
+func (q *Queries) CreateSemester(ctx context.Context, arg CreateSemesterParams) (CreateSemesterRow, error) {
 	row := q.db.QueryRow(ctx, createSemester,
 		arg.ID,
 		arg.TenantID,
@@ -778,7 +794,7 @@ func (q *Queries) CreateSemester(ctx context.Context, arg CreateSemesterParams) 
 		arg.EndDate,
 		arg.IsCurrent,
 	)
-	var i Semester
+	var i CreateSemesterRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -791,16 +807,15 @@ func (q *Queries) CreateSemester(ctx context.Context, arg CreateSemesterParams) 
 }
 
 const createTranscriptRecord = `-- name: CreateTranscriptRecord :one
-INSERT INTO transcript_record (id, tenant_id, student_id, scope, semester_id, pdf_ref, generated_at)
-VALUES ($1, $2, $3, $4, $5, $6, now())
-RETURNING id, tenant_id, student_id, scope, semester_id, pdf_ref, generated_at
+INSERT INTO transcript_record (id, tenant_id, student_id, semester_id, pdf_ref, generated_at)
+VALUES ($1, $2, $3, $4, $5, now())
+RETURNING id, tenant_id, student_id, semester_id, pdf_ref, generated_at
 `
 
 type CreateTranscriptRecordParams struct {
 	ID         int64       `json:"id"`
 	TenantID   int64       `json:"tenant_id"`
 	StudentID  int64       `json:"student_id"`
-	Scope      int16       `json:"scope"`
 	SemesterID pgtype.Int8 `json:"semester_id"`
 	PdfRef     string      `json:"pdf_ref"`
 }
@@ -810,7 +825,6 @@ func (q *Queries) CreateTranscriptRecord(ctx context.Context, arg CreateTranscri
 		arg.ID,
 		arg.TenantID,
 		arg.StudentID,
-		arg.Scope,
 		arg.SemesterID,
 		arg.PdfRef,
 	)
@@ -819,7 +833,6 @@ func (q *Queries) CreateTranscriptRecord(ctx context.Context, arg CreateTranscri
 		&i.ID,
 		&i.TenantID,
 		&i.StudentID,
-		&i.Scope,
 		&i.SemesterID,
 		&i.PdfRef,
 		&i.GeneratedAt,
@@ -827,25 +840,26 @@ func (q *Queries) CreateTranscriptRecord(ctx context.Context, arg CreateTranscri
 	return i, err
 }
 
-const deleteStudentSemesterGrades = `-- name: DeleteStudentSemesterGrades :exec
-DELETE FROM student_semester_grade WHERE student_id = $1
-`
-
-func (q *Queries) DeleteStudentSemesterGrades(ctx context.Context, studentID int64) error {
-	_, err := q.db.Exec(ctx, deleteStudentSemesterGrades, studentID)
-	return err
-}
-
 const getCurrentSemester = `-- name: GetCurrentSemester :one
-SELECT id, tenant_id, name, start_date, end_date, is_current
+SELECT id, tenant_id, name, lower(date_range)::date AS start_date,
+       (upper(date_range) - 1)::date AS end_date, is_current
 FROM semester
 WHERE is_current = true
 LIMIT 1
 `
 
-func (q *Queries) GetCurrentSemester(ctx context.Context) (Semester, error) {
+type GetCurrentSemesterRow struct {
+	ID        int64       `json:"id"`
+	TenantID  int64       `json:"tenant_id"`
+	Name      string      `json:"name"`
+	StartDate pgtype.Date `json:"start_date"`
+	EndDate   pgtype.Date `json:"end_date"`
+	IsCurrent bool        `json:"is_current"`
+}
+
+func (q *Queries) GetCurrentSemester(ctx context.Context) (GetCurrentSemesterRow, error) {
 	row := q.db.QueryRow(ctx, getCurrentSemester)
-	var i Semester
+	var i GetCurrentSemesterRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -858,7 +872,7 @@ func (q *Queries) GetCurrentSemester(ctx context.Context) (Semester, error) {
 }
 
 const getDefaultLevelConfig = `-- name: GetDefaultLevelConfig :one
-SELECT id, tenant_id, name, mapping, warning_rules, is_default, created_at, updated_at
+SELECT id, tenant_id, name, mapping, fail_count, min_gpa, is_default
 FROM grade_level_config
 WHERE is_default = true
 LIMIT 1
@@ -872,10 +886,9 @@ func (q *Queries) GetDefaultLevelConfig(ctx context.Context) (GradeLevelConfig, 
 		&i.TenantID,
 		&i.Name,
 		&i.Mapping,
-		&i.WarningRules,
+		&i.FailCount,
+		&i.MinGpa,
 		&i.IsDefault,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -906,7 +919,7 @@ func (q *Queries) GetGradeAppeal(ctx context.Context, id int64) (GradeAppeal, er
 }
 
 const getGradeReview = `-- name: GetGradeReview :one
-SELECT id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, is_locked, comment, submitted_at, reviewed_at
+SELECT id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, comment, submitted_at, reviewed_at
 FROM grade_review
 WHERE id = $1
 `
@@ -922,7 +935,6 @@ func (q *Queries) GetGradeReview(ctx context.Context, id int64) (GradeReview, er
 		&i.SubmitterID,
 		&i.ReviewerID,
 		&i.Status,
-		&i.IsLocked,
 		&i.Comment,
 		&i.SubmittedAt,
 		&i.ReviewedAt,
@@ -931,7 +943,7 @@ func (q *Queries) GetGradeReview(ctx context.Context, id int64) (GradeReview, er
 }
 
 const getLatestApprovedReviewByCourse = `-- name: GetLatestApprovedReviewByCourse :one
-SELECT id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, is_locked, comment, submitted_at, reviewed_at
+SELECT id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, comment, submitted_at, reviewed_at
 FROM grade_review
 WHERE course_id = $1 AND status = 2
 ORDER BY reviewed_at DESC
@@ -949,7 +961,6 @@ func (q *Queries) GetLatestApprovedReviewByCourse(ctx context.Context, courseID 
 		&i.SubmitterID,
 		&i.ReviewerID,
 		&i.Status,
-		&i.IsLocked,
 		&i.Comment,
 		&i.SubmittedAt,
 		&i.ReviewedAt,
@@ -958,7 +969,7 @@ func (q *Queries) GetLatestApprovedReviewByCourse(ctx context.Context, courseID 
 }
 
 const getLatestGradeLockOutboxByCourse = `-- name: GetLatestGradeLockOutboxByCourse :one
-SELECT id, revision, tenant_id, review_id, course_id, locked, reason, trace_id, status, retry_count, last_error, created_at, updated_at, lease_token, lease_until
+SELECT revision, tenant_id, review_id, course_id, locked, reason, trace_id, status, retry_count, last_error, created_at, failed_at, lease_token, lease_until
 FROM grade_lock_outbox WHERE course_id = $1 ORDER BY revision DESC LIMIT 1
 `
 
@@ -966,7 +977,6 @@ func (q *Queries) GetLatestGradeLockOutboxByCourse(ctx context.Context, courseID
 	row := q.db.QueryRow(ctx, getLatestGradeLockOutboxByCourse, courseID)
 	var i GradeLockOutbox
 	err := row.Scan(
-		&i.ID,
 		&i.Revision,
 		&i.TenantID,
 		&i.ReviewID,
@@ -978,7 +988,7 @@ func (q *Queries) GetLatestGradeLockOutboxByCourse(ctx context.Context, courseID
 		&i.RetryCount,
 		&i.LastError,
 		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.FailedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -986,7 +996,7 @@ func (q *Queries) GetLatestGradeLockOutboxByCourse(ctx context.Context, courseID
 }
 
 const getLatestReviewByCourse = `-- name: GetLatestReviewByCourse :one
-SELECT id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, is_locked, comment, submitted_at, reviewed_at
+SELECT id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, comment, submitted_at, reviewed_at
 FROM grade_review
 WHERE course_id = $1
 ORDER BY reviewed_at DESC NULLS LAST, submitted_at DESC
@@ -1004,7 +1014,6 @@ func (q *Queries) GetLatestReviewByCourse(ctx context.Context, courseID int64) (
 		&i.SubmitterID,
 		&i.ReviewerID,
 		&i.Status,
-		&i.IsLocked,
 		&i.Comment,
 		&i.SubmittedAt,
 		&i.ReviewedAt,
@@ -1013,7 +1022,7 @@ func (q *Queries) GetLatestReviewByCourse(ctx context.Context, courseID int64) (
 }
 
 const getTranscriptRecord = `-- name: GetTranscriptRecord :one
-SELECT id, tenant_id, student_id, scope, semester_id, pdf_ref, generated_at
+SELECT id, tenant_id, student_id, semester_id, pdf_ref, generated_at
 FROM transcript_record
 WHERE id = $1
 `
@@ -1025,7 +1034,6 @@ func (q *Queries) GetTranscriptRecord(ctx context.Context, id int64) (Transcript
 		&i.ID,
 		&i.TenantID,
 		&i.StudentID,
-		&i.Scope,
 		&i.SemesterID,
 		&i.PdfRef,
 		&i.GeneratedAt,
@@ -1065,12 +1073,12 @@ func (q *Queries) HasOpenGradeAppeal(ctx context.Context, arg HasOpenGradeAppeal
 }
 
 const listAcademicWarnings = `-- name: ListAcademicWarnings :many
-SELECT id, tenant_id, student_id, semester_id, type, detail, status, created_at, notify_trace_id, notify_status, notify_attempts, notify_lease_token, notify_lease_until, notify_next_attempt_at, notify_last_error
+SELECT tenant_id, student_id, semester_id, type, failed_count, gpa, status, created_at, notify_trace_id, notify_status, notify_attempts, notify_lease_token, notify_lease_until, notify_next_attempt_at, notify_last_error
 FROM academic_warning
 WHERE ($1::bigint = 0 OR student_id = $1::bigint)
   AND ($2::smallint = 0 OR status = $2::smallint)
   AND ($3::bigint = 0 OR semester_id = $3::bigint)
-ORDER BY created_at DESC
+ORDER BY created_at DESC, student_id, semester_id, type
 LIMIT $5::int OFFSET $4::int
 `
 
@@ -1098,12 +1106,12 @@ func (q *Queries) ListAcademicWarnings(ctx context.Context, arg ListAcademicWarn
 	for rows.Next() {
 		var i AcademicWarning
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.StudentID,
 			&i.SemesterID,
 			&i.Type,
-			&i.Detail,
+			&i.FailedCount,
+			&i.Gpa,
 			&i.Status,
 			&i.CreatedAt,
 			&i.NotifyTraceID,
@@ -1225,7 +1233,7 @@ func (q *Queries) ListGradeAppeals(ctx context.Context, arg ListGradeAppealsPara
 
 const listGradePublications = `-- name: ListGradePublications :many
 SELECT o.course_id, COALESCE(r.semester_id, 0)::bigint AS semester_id,
-       COALESCE(o.locked AND r.status = 2 AND r.is_locked, false)::boolean AS published
+       COALESCE(o.locked AND r.status = 2, false)::boolean AS published
 FROM (SELECT DISTINCT ON (course_id) tenant_id, course_id, review_id, revision, locked
       FROM grade_lock_outbox ORDER BY course_id, revision DESC) o
 JOIN grade_review r ON r.tenant_id = o.tenant_id AND r.id = o.review_id
@@ -1259,10 +1267,10 @@ func (q *Queries) ListGradePublications(ctx context.Context) ([]ListGradePublica
 }
 
 const listGradeReviews = `-- name: ListGradeReviews :many
-SELECT id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, is_locked, comment, submitted_at, reviewed_at
+SELECT id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, comment, submitted_at, reviewed_at
 FROM grade_review
 WHERE ($1::smallint = 0 OR status = $1::smallint)
-  AND ($2::smallint = 0 OR is_locked = ($2::smallint = 1))
+  AND ($2::smallint = 0 OR (status = 2) = ($2::smallint = 1))
   AND ($3::bigint = 0 OR semester_id = $3::bigint)
 ORDER BY submitted_at DESC
 LIMIT $5::int OFFSET $4::int
@@ -1299,7 +1307,6 @@ func (q *Queries) ListGradeReviews(ctx context.Context, arg ListGradeReviewsPara
 			&i.SubmitterID,
 			&i.ReviewerID,
 			&i.Status,
-			&i.IsLocked,
 			&i.Comment,
 			&i.SubmittedAt,
 			&i.ReviewedAt,
@@ -1314,43 +1321,10 @@ func (q *Queries) ListGradeReviews(ctx context.Context, arg ListGradeReviewsPara
 	return items, nil
 }
 
-const listGradeWarningStudents = `-- name: ListGradeWarningStudents :many
-SELECT student_id
-FROM student_semester_grade
-WHERE ($1::bigint = 0 OR student_id = $1::bigint)
-  AND semester_id = $2::bigint
-ORDER BY student_id
-`
-
-type ListGradeWarningStudentsParams struct {
-	StudentID  int64 `json:"student_id"`
-	SemesterID int64 `json:"semester_id"`
-}
-
-func (q *Queries) ListGradeWarningStudents(ctx context.Context, arg ListGradeWarningStudentsParams) ([]int64, error) {
-	rows, err := q.db.Query(ctx, listGradeWarningStudents, arg.StudentID, arg.SemesterID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []int64{}
-	for rows.Next() {
-		var student_id int64
-		if err := rows.Scan(&student_id); err != nil {
-			return nil, err
-		}
-		items = append(items, student_id)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listLevelConfigs = `-- name: ListLevelConfigs :many
-SELECT id, tenant_id, name, mapping, warning_rules, is_default, created_at, updated_at
+SELECT id, tenant_id, name, mapping, fail_count, min_gpa, is_default
 FROM grade_level_config
-ORDER BY is_default DESC, updated_at DESC
+ORDER BY is_default DESC, name ASC, id ASC
 `
 
 func (q *Queries) ListLevelConfigs(ctx context.Context) ([]GradeLevelConfig, error) {
@@ -1367,10 +1341,9 @@ func (q *Queries) ListLevelConfigs(ctx context.Context) ([]GradeLevelConfig, err
 			&i.TenantID,
 			&i.Name,
 			&i.Mapping,
-			&i.WarningRules,
+			&i.FailCount,
+			&i.MinGpa,
 			&i.IsDefault,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1383,7 +1356,7 @@ func (q *Queries) ListLevelConfigs(ctx context.Context) ([]GradeLevelConfig, err
 }
 
 const listOwnGradeReviews = `-- name: ListOwnGradeReviews :many
-SELECT id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, is_locked, comment, submitted_at, reviewed_at
+SELECT id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, comment, submitted_at, reviewed_at
 FROM grade_review
 WHERE submitter_id = $1
   AND ($2::smallint = 0 OR status = $2::smallint)
@@ -1420,7 +1393,6 @@ func (q *Queries) ListOwnGradeReviews(ctx context.Context, arg ListOwnGradeRevie
 			&i.SubmitterID,
 			&i.ReviewerID,
 			&i.Status,
-			&i.IsLocked,
 			&i.Comment,
 			&i.SubmittedAt,
 			&i.ReviewedAt,
@@ -1436,20 +1408,30 @@ func (q *Queries) ListOwnGradeReviews(ctx context.Context, arg ListOwnGradeRevie
 }
 
 const listSemesters = `-- name: ListSemesters :many
-SELECT id, tenant_id, name, start_date, end_date, is_current
+SELECT id, tenant_id, name, lower(date_range)::date AS start_date,
+       (upper(date_range) - 1)::date AS end_date, is_current
 FROM semester
-ORDER BY start_date DESC
+ORDER BY lower(date_range) DESC
 `
 
-func (q *Queries) ListSemesters(ctx context.Context) ([]Semester, error) {
+type ListSemestersRow struct {
+	ID        int64       `json:"id"`
+	TenantID  int64       `json:"tenant_id"`
+	Name      string      `json:"name"`
+	StartDate pgtype.Date `json:"start_date"`
+	EndDate   pgtype.Date `json:"end_date"`
+	IsCurrent bool        `json:"is_current"`
+}
+
+func (q *Queries) ListSemesters(ctx context.Context) ([]ListSemestersRow, error) {
 	rows, err := q.db.Query(ctx, listSemesters)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Semester{}
+	items := []ListSemestersRow{}
 	for rows.Next() {
-		var i Semester
+		var i ListSemestersRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -1522,82 +1504,13 @@ func (q *Queries) ListStudentGradeAppeals(ctx context.Context, arg ListStudentGr
 	return items, nil
 }
 
-const listStudentSemesterGrades = `-- name: ListStudentSemesterGrades :many
-SELECT id, tenant_id, student_id, semester_id, total_credits, gpa, cumulative_gpa, computed_at
-FROM student_semester_grade
-WHERE student_id = $1
-ORDER BY computed_at DESC
+const lockGradeConfigScope = `-- name: LockGradeConfigScope :exec
+SELECT pg_advisory_xact_lock($1::bigint)
 `
 
-func (q *Queries) ListStudentSemesterGrades(ctx context.Context, studentID int64) ([]StudentSemesterGrade, error) {
-	rows, err := q.db.Query(ctx, listStudentSemesterGrades, studentID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []StudentSemesterGrade{}
-	for rows.Next() {
-		var i StudentSemesterGrade
-		if err := rows.Scan(
-			&i.ID,
-			&i.TenantID,
-			&i.StudentID,
-			&i.SemesterID,
-			&i.TotalCredits,
-			&i.Gpa,
-			&i.CumulativeGpa,
-			&i.ComputedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listTranscriptRecords = `-- name: ListTranscriptRecords :many
-SELECT id, tenant_id, student_id, scope, semester_id, pdf_ref, generated_at
-FROM transcript_record
-WHERE student_id = $1
-ORDER BY generated_at DESC
-LIMIT $3::int OFFSET $2::int
-`
-
-type ListTranscriptRecordsParams struct {
-	StudentID  int64 `json:"student_id"`
-	PageOffset int32 `json:"page_offset"`
-	PageLimit  int32 `json:"page_limit"`
-}
-
-func (q *Queries) ListTranscriptRecords(ctx context.Context, arg ListTranscriptRecordsParams) ([]TranscriptRecord, error) {
-	rows, err := q.db.Query(ctx, listTranscriptRecords, arg.StudentID, arg.PageOffset, arg.PageLimit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []TranscriptRecord{}
-	for rows.Next() {
-		var i TranscriptRecord
-		if err := rows.Scan(
-			&i.ID,
-			&i.TenantID,
-			&i.StudentID,
-			&i.Scope,
-			&i.SemesterID,
-			&i.PdfRef,
-			&i.GeneratedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+func (q *Queries) LockGradeConfigScope(ctx context.Context, lockKey int64) error {
+	_, err := q.db.Exec(ctx, lockGradeConfigScope, lockKey)
+	return err
 }
 
 const lockGradeCourseScope = `-- name: LockGradeCourseScope :exec
@@ -1611,15 +1524,6 @@ type LockGradeCourseScopeParams struct {
 
 func (q *Queries) LockGradeCourseScope(ctx context.Context, arg LockGradeCourseScopeParams) error {
 	_, err := q.db.Exec(ctx, lockGradeCourseScope, arg.Column1, arg.Column2)
-	return err
-}
-
-const lockGradeLevelDefaultScope = `-- name: LockGradeLevelDefaultScope :exec
-SELECT pg_advisory_xact_lock($1::bigint)
-`
-
-func (q *Queries) LockGradeLevelDefaultScope(ctx context.Context, lockKey int64) error {
-	_, err := q.db.Exec(ctx, lockGradeLevelDefaultScope, lockKey)
 	return err
 }
 
@@ -1637,46 +1541,36 @@ func (q *Queries) LockGradeStudentScope(ctx context.Context, arg LockGradeStuden
 	return err
 }
 
-const lockSemesterCurrentScope = `-- name: LockSemesterCurrentScope :exec
-SELECT pg_advisory_xact_lock($1::bigint)
-`
-
-func (q *Queries) LockSemesterCurrentScope(ctx context.Context, lockKey int64) error {
-	_, err := q.db.Exec(ctx, lockSemesterCurrentScope, lockKey)
-	return err
-}
-
 const markGradeLockOutboxFailed = `-- name: MarkGradeLockOutboxFailed :one
 WITH current_lease AS MATERIALIZED (
-    SELECT owned.id, owned.lease_until
+    SELECT owned.revision, owned.lease_until
     FROM grade_lock_outbox AS owned
-    WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $4
+    WHERE owned.tenant_id = $2 AND owned.revision = $3 AND owned.status = 2 AND owned.lease_token = $4
     FOR UPDATE OF owned
 )
 UPDATE grade_lock_outbox AS t
-SET status = 4, last_error = $3, updated_at = now(), lease_token = '', lease_until = NULL
+SET status = 4, last_error = $1, failed_at = now(), lease_token = '', lease_until = NULL
 FROM current_lease l
-WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.revision, t.tenant_id, t.review_id, t.course_id, t.locked, t.reason, t.trace_id, t.status, t.retry_count, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+WHERE t.revision = l.revision AND l.lease_until > clock_timestamp()
+RETURNING t.revision, t.tenant_id, t.review_id, t.course_id, t.locked, t.reason, t.trace_id, t.status, t.retry_count, t.last_error, t.created_at, t.failed_at, t.lease_token, t.lease_until
 `
 
 type MarkGradeLockOutboxFailedParams struct {
-	TenantID   int64       `json:"tenant_id"`
-	ID         int64       `json:"id"`
 	LastError  pgtype.Text `json:"last_error"`
+	TenantID   int64       `json:"tenant_id"`
+	Revision   int64       `json:"revision"`
 	LeaseToken string      `json:"lease_token"`
 }
 
 func (q *Queries) MarkGradeLockOutboxFailed(ctx context.Context, arg MarkGradeLockOutboxFailedParams) (GradeLockOutbox, error) {
 	row := q.db.QueryRow(ctx, markGradeLockOutboxFailed,
-		arg.TenantID,
-		arg.ID,
 		arg.LastError,
+		arg.TenantID,
+		arg.Revision,
 		arg.LeaseToken,
 	)
 	var i GradeLockOutbox
 	err := row.Scan(
-		&i.ID,
 		&i.Revision,
 		&i.TenantID,
 		&i.ReviewID,
@@ -1688,7 +1582,7 @@ func (q *Queries) MarkGradeLockOutboxFailed(ctx context.Context, arg MarkGradeLo
 		&i.RetryCount,
 		&i.LastError,
 		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.FailedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -1697,29 +1591,28 @@ func (q *Queries) MarkGradeLockOutboxFailed(ctx context.Context, arg MarkGradeLo
 
 const markGradeLockOutboxPublished = `-- name: MarkGradeLockOutboxPublished :one
 WITH current_lease AS MATERIALIZED (
-    SELECT owned.id, owned.lease_until
+    SELECT owned.revision, owned.lease_until
     FROM grade_lock_outbox AS owned
-    WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $3
+    WHERE owned.tenant_id = $1 AND owned.revision = $2 AND owned.status = 2 AND owned.lease_token = $3
     FOR UPDATE OF owned
 )
 UPDATE grade_lock_outbox AS t
-SET status = 3, last_error = NULL, updated_at = now(), lease_token = '', lease_until = NULL
+SET status = 3, last_error = NULL, failed_at = NULL, lease_token = '', lease_until = NULL
 FROM current_lease l
-WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.revision, t.tenant_id, t.review_id, t.course_id, t.locked, t.reason, t.trace_id, t.status, t.retry_count, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+WHERE t.revision = l.revision AND l.lease_until > clock_timestamp()
+RETURNING t.revision, t.tenant_id, t.review_id, t.course_id, t.locked, t.reason, t.trace_id, t.status, t.retry_count, t.last_error, t.created_at, t.failed_at, t.lease_token, t.lease_until
 `
 
 type MarkGradeLockOutboxPublishedParams struct {
 	TenantID   int64  `json:"tenant_id"`
-	ID         int64  `json:"id"`
+	Revision   int64  `json:"revision"`
 	LeaseToken string `json:"lease_token"`
 }
 
 func (q *Queries) MarkGradeLockOutboxPublished(ctx context.Context, arg MarkGradeLockOutboxPublishedParams) (GradeLockOutbox, error) {
-	row := q.db.QueryRow(ctx, markGradeLockOutboxPublished, arg.TenantID, arg.ID, arg.LeaseToken)
+	row := q.db.QueryRow(ctx, markGradeLockOutboxPublished, arg.TenantID, arg.Revision, arg.LeaseToken)
 	var i GradeLockOutbox
 	err := row.Scan(
-		&i.ID,
 		&i.Revision,
 		&i.TenantID,
 		&i.ReviewID,
@@ -1731,7 +1624,7 @@ func (q *Queries) MarkGradeLockOutboxPublished(ctx context.Context, arg MarkGrad
 		&i.RetryCount,
 		&i.LastError,
 		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.FailedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -1739,22 +1632,18 @@ func (q *Queries) MarkGradeLockOutboxPublished(ctx context.Context, arg MarkGrad
 }
 
 const markGradeWarningNotificationFailed = `-- name: MarkGradeWarningNotificationFailed :execrows
-WITH current_lease AS MATERIALIZED (
-    SELECT owned.id, owned.notify_lease_until
-    FROM academic_warning AS owned
-    WHERE owned.tenant_id=$1 AND owned.id=$2 AND owned.notify_status=2 AND owned.notify_lease_token=$3
-    FOR UPDATE OF owned
-)
-UPDATE academic_warning AS t
-SET notify_status=4, notify_last_error=$4, notify_lease_token='', notify_lease_until=NULL,
-    notify_next_attempt_at=$5::timestamptz
-FROM current_lease l
-WHERE t.id = l.id AND l.notify_lease_until > clock_timestamp()
+UPDATE academic_warning
+SET notify_status=4, notify_last_error=$6, notify_lease_token='', notify_lease_until=NULL,
+    notify_next_attempt_at=$7::timestamptz
+WHERE tenant_id=$1 AND student_id=$2 AND semester_id=$3 AND type=$4
+  AND notify_status=2 AND notify_lease_token=$5 AND notify_lease_until > clock_timestamp()
 `
 
 type MarkGradeWarningNotificationFailedParams struct {
 	TenantID         int64              `json:"tenant_id"`
-	ID               int64              `json:"id"`
+	StudentID        int64              `json:"student_id"`
+	SemesterID       int64              `json:"semester_id"`
+	Type             int16              `json:"type"`
 	NotifyLeaseToken string             `json:"notify_lease_token"`
 	NotifyLastError  pgtype.Text        `json:"notify_last_error"`
 	NextAt           pgtype.Timestamptz `json:"next_at"`
@@ -1763,7 +1652,9 @@ type MarkGradeWarningNotificationFailedParams struct {
 func (q *Queries) MarkGradeWarningNotificationFailed(ctx context.Context, arg MarkGradeWarningNotificationFailedParams) (int64, error) {
 	result, err := q.db.Exec(ctx, markGradeWarningNotificationFailed,
 		arg.TenantID,
-		arg.ID,
+		arg.StudentID,
+		arg.SemesterID,
+		arg.Type,
 		arg.NotifyLeaseToken,
 		arg.NotifyLastError,
 		arg.NextAt,
@@ -1775,26 +1666,28 @@ func (q *Queries) MarkGradeWarningNotificationFailed(ctx context.Context, arg Ma
 }
 
 const markGradeWarningNotificationPublished = `-- name: MarkGradeWarningNotificationPublished :execrows
-WITH current_lease AS MATERIALIZED (
-    SELECT owned.id, owned.notify_lease_until
-    FROM academic_warning AS owned
-    WHERE owned.tenant_id=$1 AND owned.id=$2 AND owned.notify_status=2 AND owned.notify_lease_token=$3
-    FOR UPDATE OF owned
-)
-UPDATE academic_warning AS t
+UPDATE academic_warning
 SET notify_status=3, notify_last_error=NULL, notify_lease_token='', notify_lease_until=NULL
-FROM current_lease l
-WHERE t.id = l.id AND l.notify_lease_until > clock_timestamp()
+WHERE tenant_id=$1 AND student_id=$2 AND semester_id=$3 AND type=$4
+  AND notify_status=2 AND notify_lease_token=$5 AND notify_lease_until > clock_timestamp()
 `
 
 type MarkGradeWarningNotificationPublishedParams struct {
 	TenantID         int64  `json:"tenant_id"`
-	ID               int64  `json:"id"`
+	StudentID        int64  `json:"student_id"`
+	SemesterID       int64  `json:"semester_id"`
+	Type             int16  `json:"type"`
 	NotifyLeaseToken string `json:"notify_lease_token"`
 }
 
 func (q *Queries) MarkGradeWarningNotificationPublished(ctx context.Context, arg MarkGradeWarningNotificationPublishedParams) (int64, error) {
-	result, err := q.db.Exec(ctx, markGradeWarningNotificationPublished, arg.TenantID, arg.ID, arg.NotifyLeaseToken)
+	result, err := q.db.Exec(ctx, markGradeWarningNotificationPublished,
+		arg.TenantID,
+		arg.StudentID,
+		arg.SemesterID,
+		arg.Type,
+		arg.NotifyLeaseToken,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -1803,9 +1696,9 @@ func (q *Queries) MarkGradeWarningNotificationPublished(ctx context.Context, arg
 
 const rejectGradeReview = `-- name: RejectGradeReview :one
 UPDATE grade_review
-SET status = 3, is_locked = false, reviewer_id = $2, comment = $3, reviewed_at = now()
+SET status = 3, reviewer_id = $2, comment = $3, reviewed_at = now()
 WHERE id = $1 AND status = 1
-RETURNING id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, is_locked, comment, submitted_at, reviewed_at
+RETURNING id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, comment, submitted_at, reviewed_at
 `
 
 type RejectGradeReviewParams struct {
@@ -1825,7 +1718,6 @@ func (q *Queries) RejectGradeReview(ctx context.Context, arg RejectGradeReviewPa
 		&i.SubmitterID,
 		&i.ReviewerID,
 		&i.Status,
-		&i.IsLocked,
 		&i.Comment,
 		&i.SubmittedAt,
 		&i.ReviewedAt,
@@ -1835,9 +1727,9 @@ func (q *Queries) RejectGradeReview(ctx context.Context, arg RejectGradeReviewPa
 
 const relockGradeReview = `-- name: RelockGradeReview :one
 UPDATE grade_review
-SET status = 2, is_locked = true, reviewer_id = $2, comment = $3, reviewed_at = now()
+SET status = 2, reviewer_id = $2, comment = $3, reviewed_at = now()
 WHERE id = $1 AND status = 1
-RETURNING id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, is_locked, comment, submitted_at, reviewed_at
+RETURNING id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, comment, submitted_at, reviewed_at
 `
 
 type RelockGradeReviewParams struct {
@@ -1857,7 +1749,6 @@ func (q *Queries) RelockGradeReview(ctx context.Context, arg RelockGradeReviewPa
 		&i.SubmitterID,
 		&i.ReviewerID,
 		&i.Status,
-		&i.IsLocked,
 		&i.Comment,
 		&i.SubmittedAt,
 		&i.ReviewedAt,
@@ -1870,11 +1761,11 @@ UPDATE grade_lock_outbox
 SET status = 1,
     retry_count = 0,
     last_error = NULL,
-    updated_at = now(),
+    failed_at = NULL,
     lease_token = '',
     lease_until = NULL
 WHERE status = 4
-  AND updated_at <= now() - ($1::bigint * interval '1 second')
+  AND failed_at <= now() - ($1::bigint * interval '1 second')
 `
 
 func (q *Queries) RequeueExhaustedGradeLockOutbox(ctx context.Context, dollar_1 int64) (int64, error) {
@@ -1887,9 +1778,9 @@ func (q *Queries) RequeueExhaustedGradeLockOutbox(ctx context.Context, dollar_1 
 
 const unlockGradeReview = `-- name: UnlockGradeReview :one
 UPDATE grade_review
-SET status = 1, is_locked = false, reviewer_id = $2, comment = $3, reviewed_at = now()
+SET status = 1, reviewer_id = $2, comment = $3, reviewed_at = now()
 WHERE id = $1 AND status = 2
-RETURNING id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, is_locked, comment, submitted_at, reviewed_at
+RETURNING id, tenant_id, course_id, semester_id, submitter_id, reviewer_id, status, comment, submitted_at, reviewed_at
 `
 
 type UnlockGradeReviewParams struct {
@@ -1909,7 +1800,6 @@ func (q *Queries) UnlockGradeReview(ctx context.Context, arg UnlockGradeReviewPa
 		&i.SubmitterID,
 		&i.ReviewerID,
 		&i.Status,
-		&i.IsLocked,
 		&i.Comment,
 		&i.SubmittedAt,
 		&i.ReviewedAt,
@@ -1917,18 +1807,73 @@ func (q *Queries) UnlockGradeReview(ctx context.Context, arg UnlockGradeReviewPa
 	return i, err
 }
 
-const updateDefaultWarningRules = `-- name: UpdateDefaultWarningRules :one
-UPDATE grade_level_config
-SET warning_rules = $1, updated_at = now()
-WHERE is_default = true
-RETURNING warning_rules
+const updateAcademicWarningMetrics = `-- name: UpdateAcademicWarningMetrics :one
+UPDATE academic_warning SET failed_count = $5, gpa = $6
+WHERE tenant_id = $1 AND student_id = $2 AND semester_id = $3 AND type = $4
+RETURNING tenant_id, student_id, semester_id, type, failed_count, gpa, status, created_at, notify_trace_id, notify_status, notify_attempts, notify_lease_token, notify_lease_until, notify_next_attempt_at, notify_last_error
 `
 
-func (q *Queries) UpdateDefaultWarningRules(ctx context.Context, warningRules []byte) ([]byte, error) {
-	row := q.db.QueryRow(ctx, updateDefaultWarningRules, warningRules)
-	var warning_rules []byte
-	err := row.Scan(&warning_rules)
-	return warning_rules, err
+type UpdateAcademicWarningMetricsParams struct {
+	TenantID    int64          `json:"tenant_id"`
+	StudentID   int64          `json:"student_id"`
+	SemesterID  int64          `json:"semester_id"`
+	Type        int16          `json:"type"`
+	FailedCount pgtype.Int4    `json:"failed_count"`
+	Gpa         pgtype.Numeric `json:"gpa"`
+}
+
+func (q *Queries) UpdateAcademicWarningMetrics(ctx context.Context, arg UpdateAcademicWarningMetricsParams) (AcademicWarning, error) {
+	row := q.db.QueryRow(ctx, updateAcademicWarningMetrics,
+		arg.TenantID,
+		arg.StudentID,
+		arg.SemesterID,
+		arg.Type,
+		arg.FailedCount,
+		arg.Gpa,
+	)
+	var i AcademicWarning
+	err := row.Scan(
+		&i.TenantID,
+		&i.StudentID,
+		&i.SemesterID,
+		&i.Type,
+		&i.FailedCount,
+		&i.Gpa,
+		&i.Status,
+		&i.CreatedAt,
+		&i.NotifyTraceID,
+		&i.NotifyStatus,
+		&i.NotifyAttempts,
+		&i.NotifyLeaseToken,
+		&i.NotifyLeaseUntil,
+		&i.NotifyNextAttemptAt,
+		&i.NotifyLastError,
+	)
+	return i, err
+}
+
+const updateDefaultWarningRules = `-- name: UpdateDefaultWarningRules :one
+UPDATE grade_level_config
+SET fail_count = $1, min_gpa = $2
+WHERE is_default = true
+RETURNING fail_count, min_gpa
+`
+
+type UpdateDefaultWarningRulesParams struct {
+	FailCount int32          `json:"fail_count"`
+	MinGpa    pgtype.Numeric `json:"min_gpa"`
+}
+
+type UpdateDefaultWarningRulesRow struct {
+	FailCount int32          `json:"fail_count"`
+	MinGpa    pgtype.Numeric `json:"min_gpa"`
+}
+
+func (q *Queries) UpdateDefaultWarningRules(ctx context.Context, arg UpdateDefaultWarningRulesParams) (UpdateDefaultWarningRulesRow, error) {
+	row := q.db.QueryRow(ctx, updateDefaultWarningRules, arg.FailCount, arg.MinGpa)
+	var i UpdateDefaultWarningRulesRow
+	err := row.Scan(&i.FailCount, &i.MinGpa)
+	return i, err
 }
 
 const updateGradeAppealStatus = `-- name: UpdateGradeAppealStatus :one
@@ -1976,17 +1921,18 @@ func (q *Queries) UpdateGradeAppealStatus(ctx context.Context, arg UpdateGradeAp
 
 const updateLevelConfig = `-- name: UpdateLevelConfig :one
 UPDATE grade_level_config
-SET name = $2, mapping = $3, warning_rules = $4, is_default = $5, updated_at = now()
+SET name = $2, mapping = $3, fail_count = $4, min_gpa = $5, is_default = $6
 WHERE id = $1
-RETURNING id, tenant_id, name, mapping, warning_rules, is_default, created_at, updated_at
+RETURNING id, tenant_id, name, mapping, fail_count, min_gpa, is_default
 `
 
 type UpdateLevelConfigParams struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Mapping      []byte `json:"mapping"`
-	WarningRules []byte `json:"warning_rules"`
-	IsDefault    bool   `json:"is_default"`
+	ID        int64          `json:"id"`
+	Name      string         `json:"name"`
+	Mapping   []byte         `json:"mapping"`
+	FailCount int32          `json:"fail_count"`
+	MinGpa    pgtype.Numeric `json:"min_gpa"`
+	IsDefault bool           `json:"is_default"`
 }
 
 func (q *Queries) UpdateLevelConfig(ctx context.Context, arg UpdateLevelConfigParams) (GradeLevelConfig, error) {
@@ -1994,7 +1940,8 @@ func (q *Queries) UpdateLevelConfig(ctx context.Context, arg UpdateLevelConfigPa
 		arg.ID,
 		arg.Name,
 		arg.Mapping,
-		arg.WarningRules,
+		arg.FailCount,
+		arg.MinGpa,
 		arg.IsDefault,
 	)
 	var i GradeLevelConfig
@@ -2003,52 +1950,9 @@ func (q *Queries) UpdateLevelConfig(ctx context.Context, arg UpdateLevelConfigPa
 		&i.TenantID,
 		&i.Name,
 		&i.Mapping,
-		&i.WarningRules,
+		&i.FailCount,
+		&i.MinGpa,
 		&i.IsDefault,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const upsertStudentSemesterGrade = `-- name: UpsertStudentSemesterGrade :one
-INSERT INTO student_semester_grade (id, tenant_id, student_id, semester_id, total_credits, gpa, cumulative_gpa, computed_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-ON CONFLICT (tenant_id, student_id, semester_id)
-DO UPDATE SET total_credits = EXCLUDED.total_credits, gpa = EXCLUDED.gpa, cumulative_gpa = EXCLUDED.cumulative_gpa, computed_at = now()
-RETURNING id, tenant_id, student_id, semester_id, total_credits, gpa, cumulative_gpa, computed_at
-`
-
-type UpsertStudentSemesterGradeParams struct {
-	ID            int64          `json:"id"`
-	TenantID      int64          `json:"tenant_id"`
-	StudentID     int64          `json:"student_id"`
-	SemesterID    int64          `json:"semester_id"`
-	TotalCredits  pgtype.Numeric `json:"total_credits"`
-	Gpa           pgtype.Numeric `json:"gpa"`
-	CumulativeGpa pgtype.Numeric `json:"cumulative_gpa"`
-}
-
-func (q *Queries) UpsertStudentSemesterGrade(ctx context.Context, arg UpsertStudentSemesterGradeParams) (StudentSemesterGrade, error) {
-	row := q.db.QueryRow(ctx, upsertStudentSemesterGrade,
-		arg.ID,
-		arg.TenantID,
-		arg.StudentID,
-		arg.SemesterID,
-		arg.TotalCredits,
-		arg.Gpa,
-		arg.CumulativeGpa,
-	)
-	var i StudentSemesterGrade
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.StudentID,
-		&i.SemesterID,
-		&i.TotalCredits,
-		&i.Gpa,
-		&i.CumulativeGpa,
-		&i.ComputedAt,
 	)
 	return i, err
 }

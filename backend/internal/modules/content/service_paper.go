@@ -165,7 +165,7 @@ func (s *Service) buildPaperItems(ctx context.Context, tx TxStore, tenantID, vie
 			if !ok || seq <= 0 {
 				return nil, apperr.ErrPaperGenerateFailed
 			}
-			items = append(items, PaperItem{ID: s.ids.Generate(), TenantID: tenantID, PaperID: paperID, ItemCode: input.Code, ItemVersion: input.Version, Score: input.Score, Seq: seq})
+			items = append(items, PaperItem{TenantID: tenantID, PaperID: paperID, ItemID: item.ID, Score: input.Score, Seq: seq})
 		}
 		return tx.ReplacePaperItems(ctx, tenantID, paperID, items)
 	}
@@ -183,7 +183,7 @@ func (s *Service) buildPaperItems(ctx context.Context, tx TxStore, tenantID, vie
 		if !ok || seq <= 0 {
 			return nil, apperr.ErrPaperGenerateFailed
 		}
-		items = append(items, PaperItem{ID: s.ids.Generate(), TenantID: tenantID, PaperID: paperID, ItemCode: item.Code, ItemVersion: item.Version, Score: req.GenCriteria.DefaultScore, Seq: seq})
+		items = append(items, PaperItem{TenantID: tenantID, PaperID: paperID, ItemID: item.ID, Score: req.GenCriteria.DefaultScore, Seq: seq})
 	}
 	return tx.ReplacePaperItems(ctx, tenantID, paperID, items)
 }
@@ -192,7 +192,7 @@ func (s *Service) buildPaperItems(ctx context.Context, tx TxStore, tenantID, vie
 func (s *Service) paperDetailFromItems(ctx context.Context, tx TxStore, tenantID, viewerID int64, paper Paper, items []PaperItem) (PaperWithItems, error) {
 	out := PaperWithItems{Paper: paper, Items: make([]PaperItemFace, 0, len(items))}
 	for _, item := range items {
-		snapshot, err := tx.GetItemWithBodyByRef(ctx, tenantID, item.ItemCode, item.ItemVersion)
+		snapshot, err := tx.GetItemWithBodyByID(ctx, tenantID, item.ItemID)
 		if err != nil {
 			return PaperWithItems{}, mapContentReadError(err)
 		}

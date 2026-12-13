@@ -1,6 +1,7 @@
 // 前端编辑组合声明;编译快照只读,变更须修改声明后重新编译。
 
 import type { SandboxAccessProfile, CompositionSelection } from '../constants/composition'
+import type { SandboxCapabilityRef } from './sandbox'
 import type {
   RuntimeAdapterLevel,
   SandboxComponentCategory,
@@ -59,7 +60,11 @@ interface CompositionBindingPreview {
 
 /** CompositionPreviewResponse 是只读候选,不等同于保存、冻结或环境启动成功。 */
 export interface CompositionPreviewResponse {
-  requirements: { source_component: string; capability: string; candidates: string[] }[]
+  requirements: {
+    source_component: string
+    capability: SandboxCapabilityRef
+    candidates: string[]
+  }[]
   infra: CompositionComponentRef[]
   bindings: CompositionBindingPreview[]
   links: CompositionLink[]
@@ -101,6 +106,7 @@ export type ScenarioNeutralCompositionSpec = Omit<SandboxCompositionSpec, 'acces
 
 /** adapter_spec 由服务端校验并冻结,前端只展示摘要。 */
 interface CompiledRuntimeSnapshot {
+  execution_digest: string
   instance_code: string
   runtime_id: number
   image_id: number
@@ -137,10 +143,29 @@ interface ImageClosureItem {
   ephemeral_mounts?: ImageClosureMount[]
 }
 
+/** 平台判题私有容器与 M2 编译输入使用同一明确契约。 */
+export interface SandboxPrivateSidecarSpec {
+  name: string
+  image_url: string
+  command: string[] | null
+  args: string[] | null
+  prepull_command: string[] | null
+  prepull_hold: boolean
+  env: { name: string; value: string }[] | null
+  resources: { requests: Record<string,string> | null; limits: Record<string,string> | null }
+  workdir: string
+  read_only_root_filesystem: boolean | null
+  labels: Record<string,string> | null
+  mount_workspace: boolean | null
+  mount_domains?: string[]
+  ephemeral_mounts: { name: string; mount_path: string }[] | null
+}
+
 export interface SandboxCompositionSnapshot {
   composition_digest: string
   spec: SandboxCompositionSpec
   runtimes: CompiledRuntimeSnapshot[]
+  private_sidecars?: SandboxPrivateSidecarSpec[]
   components?: CompiledComponentSnapshot[]
   image_closure: ImageClosureItem[]
 }

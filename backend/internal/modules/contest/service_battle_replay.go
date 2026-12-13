@@ -38,7 +38,7 @@ type battleReplayResult struct {
 
 type battleReplayInitialState struct {
 	ContestID  ids.ID                 `json:"contest_id"`
-	ProblemID  ids.ID                 `json:"problem_id"`
+	ProblemSeq int32                  `json:"problem_seq"`
 	BattleRule int16                  `json:"battle_rule"`
 	EntryA     battleReplayEntryState `json:"entry_a"`
 	EntryB     battleReplayEntryState `json:"entry_b"`
@@ -70,7 +70,7 @@ func (s *Service) prepareBattleReplay(ctx context.Context, tenantID, taskID int6
 		if match.Status != BattleMatchStatusRunning {
 			return apperr.ErrContestBattleMatchFailed
 		}
-		problem, err = tx.GetContestProblem(ctx, tenantID, match.ProblemID)
+		problem, err = tx.GetContestProblem(ctx, tenantID, match.ContestID, match.ProblemSeq)
 		if err != nil {
 			return err
 		}
@@ -96,7 +96,7 @@ func (s *Service) prepareBattleReplay(ctx context.Context, tenantID, taskID int6
 		SourceRef: sourceRef,
 		InitialState: battleReplayInitialState{
 			ContestID:  ids.ID(match.ContestID),
-			ProblemID:  ids.ID(match.ProblemID),
+			ProblemSeq: match.ProblemSeq,
 			BattleRule: problem.BattleRule,
 			EntryA:     battleReplayEntryState{Role: entryA.Role, VersionNo: entryA.VersionNo, ArtifactHash: entryA.ArtifactHash},
 			EntryB:     battleReplayEntryState{Role: entryB.Role, VersionNo: entryB.VersionNo, ArtifactHash: entryB.ArtifactHash},

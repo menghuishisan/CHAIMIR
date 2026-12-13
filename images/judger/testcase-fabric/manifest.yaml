@@ -28,8 +28,10 @@ upstream:
 data_driven: true
 capabilities:
   provides:
-    - judger
-    - fabric-chaincode-testcase-runner
+    - name: judger
+      version: "1"
+    - name: fabric-chaincode-testcase-runner
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

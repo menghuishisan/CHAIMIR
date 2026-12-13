@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"errors"
 	"log/slog"
 	"path"
 	"strings"
@@ -14,13 +13,13 @@ import (
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 )
 
@@ -86,13 +85,6 @@ func (s *Service) PutSandboxFile(ctx context.Context, req contracts.SandboxFileW
 		if _, err := tx.MarkSandboxActive(ctx, req.TenantID, req.SandboxID); err != nil {
 			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 		}
-		detail, err := jsonBytes(map[string]any{"path": relative, "mode": "write"})
-		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), req.TenantID, req.SandboxID, EventTypeFileSave, detail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
 		if _, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, workspace.ops.ExecTarget, command, content, false); err != nil {
 			return sandboxExecFailure(apperr.ErrSandboxFileInvalid, err, stderr)
 		}
@@ -137,18 +129,6 @@ func (s *Service) PutSandboxPrivateArchive(ctx context.Context, req contracts.Sa
 	command := workspaceCommand(runtime.ArchiveOps.UnpackTar, domain.MountPath, domain.MountPath)
 	if _, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, strings.TrimSpace(runtime.ArchiveOps.ExecTarget), command, tarball, false); err != nil {
 		return sandboxExecFailure(apperr.ErrSandboxPrivateArchiveInvalid, err, stderr)
-	}
-	if err := s.store.TenantTx(ctx, req.TenantID, func(ctx context.Context, tx TxStore) error {
-		detail, err := jsonBytes(map[string]any{"domain": req.Domain, "archive": req.ArchiveName})
-		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), req.TenantID, req.SandboxID, EventTypeFileSave, detail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		return nil
-	}); err != nil {
-		return err
 	}
 	return nil
 }
@@ -245,7 +225,7 @@ func (s *Service) ListSandboxFiles(ctx context.Context, tenantID, sandboxID int6
 		return FileListResponse{}, sandboxExecFailure(apperr.ErrSandboxFileListFailed, err, stderr)
 	}
 	var entries []FileEntryResponse
-	if err := jsonx.DecodeStrictKnownFields(stdout, &entries); err != nil {
+	if err := jsonvalue.DecodeKnownFields(stdout, &entries); err != nil {
 		return FileListResponse{}, apperr.ErrSandboxFileListDecodeFailed.WithCause(err)
 	}
 	visible := make([]FileEntryResponse, 0, len(entries))
@@ -304,7 +284,7 @@ func (s *Service) persistSandboxFiles(ctx context.Context, sb Sandbox) (contract
 	var workspace workspaceExecution
 	var err error
 	if sb.resourceLeaseToken == "" {
-		workspace, err = s.workspaceForSandbox(ctx, sb)
+		workspace, err = s.workspaceForSandbox(sb)
 	} else {
 		workspace, err = workspaceExecutionSnapshot(sb)
 	}
@@ -350,15 +330,8 @@ func (s *Service) persistSandboxFiles(ctx context.Context, sb Sandbox) (contract
 		if err := s.objectStorage.Put(ctx, s.objectStorage.BucketCode(), key, bytes.NewReader(stdout), int64(len(stdout)), "application/x-tar"); err != nil {
 			return apperr.ErrSandboxFilePersistFailed.WithCause(err)
 		}
-		// 第三阶段:上传成功后同事务写当前指针和事件,返回该次持锁版本。
+		// 第三阶段:上传成功后同事务写当前指针,返回该次持锁版本。
 		if _, err := tx.UpdateSandboxCode(ctx, tenantID, sandboxID, key, hash); err != nil {
-			return apperr.ErrSandboxFilePersistFailed.WithCause(err)
-		}
-		detail, err := jsonBytes(map[string]any{"code_hash": hash})
-		if err != nil {
-			return apperr.ErrSandboxFilePersistFailed.WithCause(err)
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), tenantID, sandboxID, EventTypeFileSave, detail); err != nil {
 			return apperr.ErrSandboxFilePersistFailed.WithCause(err)
 		}
 		saved = contracts.SandboxWorkspaceSave{CodeStorageKey: ref, CodeHash: hash, WorkspaceRevision: locked.WorkspaceRevision}
@@ -427,18 +400,6 @@ func (s *Service) ExecSandboxCommand(ctx context.Context, req contracts.SandboxE
 	stdout, stderr, err := s.orchestrator.Exec(execCtx, sb.Namespace, target, req.Command, req.Stdin, false)
 	if err != nil {
 		return contracts.SandboxExecResult{}, sandboxExecFailure(apperr.ErrSandboxExecFailed, err, stderr)
-	}
-	if err := s.store.TenantTx(ctx, req.TenantID, func(ctx context.Context, tx TxStore) error {
-		detail, err := jsonBytes(map[string]any{"command": req.Command[0]})
-		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), req.TenantID, req.SandboxID, EventTypeExec, detail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		return nil
-	}); err != nil {
-		return contracts.SandboxExecResult{}, apperr.ErrSandboxStatePersistFailed.WithCause(err)
 	}
 	return contracts.SandboxExecResult{Stdout: stdout, Stderr: stderr}, nil
 }
@@ -514,7 +475,7 @@ func (s *Service) sandboxWorkspaceForOwner(ctx context.Context, tenantID, accoun
 	if err != nil {
 		return Sandbox{}, workspaceExecution{}, err
 	}
-	workspace, err := s.workspaceForSandbox(ctx, sb)
+	workspace, err := s.workspaceForSandbox(sb)
 	return sb, workspace, err
 }
 
@@ -523,7 +484,7 @@ func (s *Service) sandboxEnvironmentForSource(ctx context.Context, tenantID, san
 	if err != nil {
 		return Sandbox{}, WorkspaceSpec{}, err
 	}
-	w, err := s.workspaceSpecForSandbox(ctx, sb)
+	w, err := s.workspaceSpecForSandbox(sb)
 	return sb, w, err
 }
 
@@ -532,9 +493,7 @@ func timeDurationSeconds(sec int) time.Duration {
 }
 
 func sandboxExecAllowed(sb Sandbox) bool {
-	phaseReady := sb.Phase == SandboxPhaseReady || sb.Phase == SandboxPhaseFullyReady
-	statusReady := sb.Status == SandboxStatusReady || sb.Status == SandboxStatusRunning || sb.Status == SandboxStatusIdle
-	return phaseReady && statusReady && sb.resourceLeaseToken == ""
+	return sb.resourceLeaseToken == "" && contracts.SandboxExecutionReady(sb.Phase, sb.Status)
 }
 
 func sandboxWorkspaceSaveAllowed(sb Sandbox, leaseToken string) bool {
@@ -603,30 +562,10 @@ func (s *Service) scheduleDebouncedSave(ctx context.Context, tenantID, sandboxID
 			_, err = s.persistSandboxFiles(saveCtx, sb)
 		}
 		if err != nil {
-			err = errors.Join(err, s.recordDebouncedSaveFailure(saveCtx, tenantID, sandboxID, err))
+			logging.ErrorContext(saveCtx, "sandbox debounced file save failed", apperr.AsAppError(err), slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
 		}
 	})
 	s.saveTimers[sandboxID] = timer
-}
-
-func (s *Service) recordDebouncedSaveFailure(ctx context.Context, tenantID, sandboxID int64, cause error) error {
-	ctx, cancel := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
-	defer cancel()
-	logging.ErrorContext(ctx, "sandbox debounced file save failed", apperr.AsAppError(cause), slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
-	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		detail, err := jsonBytes(map[string]any{"stage": "debounced_file_save", "error": logging.ErrorText(cause)})
-		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), tenantID, sandboxID, EventTypeError, detail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		return nil
-	}); err != nil {
-		logging.ErrorContext(ctx, "sandbox debounced file save event failed", apperr.AsAppError(err), slog.Int64("tenant_id", tenantID), slog.Int64("sandbox_id", sandboxID))
-		return err
-	}
-	return nil
 }
 
 func (s *Service) cancelDebouncedSave(sandboxID int64) {
@@ -644,7 +583,7 @@ func (s *Service) sandboxWorkspace(ctx context.Context, tenantID, sandboxID int6
 	if err != nil {
 		return Sandbox{}, workspaceExecution{}, err
 	}
-	workspace, err := s.workspaceForSandbox(ctx, sb)
+	workspace, err := s.workspaceForSandbox(sb)
 	return sb, workspace, err
 }
 
@@ -653,6 +592,6 @@ func (s *Service) sandboxWorkspaceForSource(ctx context.Context, tenantID, sandb
 	if err != nil {
 		return Sandbox{}, workspaceExecution{}, err
 	}
-	workspace, err := s.workspaceForSandbox(ctx, sb)
+	workspace, err := s.workspaceForSandbox(sb)
 	return sb, workspace, err
 }

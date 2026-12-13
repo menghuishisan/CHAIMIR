@@ -15,11 +15,11 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
+	"chaimir/pkg/jsonvalue"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -184,7 +184,7 @@ func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore,
 			if err != nil {
 				return fmt.Errorf("编码运行时 %s 适配器失败: %w", runtimePlan.Runtime.Code, err)
 			}
-			compiledSnapshots = append(compiledSnapshots, contracts.CompiledRuntimeSnapshot{InstanceCode: runtimePlan.InstanceCode, RuntimeID: runtimePlan.Runtime.ID, ImageID: runtimePlan.Image.ID, Code: runtimePlan.Runtime.Code, Eco: runtimePlan.Runtime.Eco, AdapterLevel: runtimePlan.Runtime.AdapterLevel, CapabilityImpl: runtimePlan.Runtime.CapabilityImpl, PluginRef: runtimePlan.Runtime.PluginRef, AdapterSpec: adapterSpec, ImageURL: runtimePlan.Image.ImageURL, ImageVersion: runtimePlan.Image.Version})
+			compiledSnapshots = append(compiledSnapshots, contracts.CompiledRuntimeSnapshot{InstanceCode: runtimePlan.InstanceCode, RuntimeID: runtimePlan.Runtime.ID, ImageID: runtimePlan.Image.ID, ExecutionDigest: runtimePlan.Runtime.ExecutionDigest, Code: runtimePlan.Runtime.Code, Eco: runtimePlan.Runtime.Eco, AdapterLevel: runtimePlan.Runtime.AdapterLevel, CapabilityImpl: runtimePlan.Runtime.CapabilityImpl, PluginRef: runtimePlan.Runtime.PluginRef, AdapterSpec: adapterSpec, ImageURL: runtimePlan.Image.ImageURL, ImageVersion: runtimePlan.Image.Version})
 		}
 		snapshot = contracts.SandboxCompositionSnapshot{
 			Workspace:       frozenWorkspace,
@@ -207,7 +207,7 @@ func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore,
 		if err != nil {
 			return fmt.Errorf("编码组合快照失败: %w", err)
 		}
-		if err := tx.UpsertCompositionSnapshot(ctx, digest, rawSnapshot); err != nil {
+		if err := tx.RegisterCompositionSnapshot(ctx, digest, rawSnapshot); err != nil {
 			return fmt.Errorf("登记组合快照失败: %w", err)
 		}
 		return nil
@@ -363,9 +363,7 @@ func cloneStringMap(values map[string]string) map[string]string {
 		return map[string]string{}
 	}
 	out := make(map[string]string, len(values))
-	for key, value := range values {
-		out[key] = value
-	}
+	maps.Copy(out, values)
 	return out
 }
 
@@ -423,19 +421,15 @@ func aggregateRuntimeCapabilities(items []CapabilityConstraints) CapabilityConst
 	seenConflicts := map[string]struct{}{}
 	for _, item := range items {
 		for _, value := range item.Provides {
-			if value = strings.TrimSpace(value); value != "" {
-				if _, ok := seenProvides[value]; !ok {
-					out.Provides = append(out.Provides, value)
-					seenProvides[value] = struct{}{}
-				}
+			if _, ok := seenProvides[value.String()]; !ok {
+				out.Provides = append(out.Provides, value)
+				seenProvides[value.String()] = struct{}{}
 			}
 		}
 		for _, value := range item.Conflicts {
-			if value = strings.TrimSpace(value); value != "" {
-				if _, ok := seenConflicts[value]; !ok {
-					out.Conflicts = append(out.Conflicts, value)
-					seenConflicts[value] = struct{}{}
-				}
+			if _, ok := seenConflicts[value.String()]; !ok {
+				out.Conflicts = append(out.Conflicts, value)
+				seenConflicts[value.String()] = struct{}{}
 			}
 		}
 	}
@@ -450,7 +444,9 @@ func validateToolMountDomainsForComposition(tool Tool, runtime AdapterSpec) erro
 	}
 	requires := map[string]struct{}{}
 	for _, capability := range tool.ResourceSpec.Capabilities.Requires {
-		requires[strings.TrimSpace(capability)] = struct{}{}
+		if capability.Version == "1" {
+			requires[capability.Name] = struct{}{}
+		}
 	}
 	for _, component := range tool.ResourceSpec.Components {
 		for _, raw := range component.MountDomains {
@@ -573,27 +569,16 @@ func validateCompositionBindings(spec contracts.SandboxCompositionSpec, runtimes
 
 // compositionTargetProvides 确认连接目标的 manifest 能力声明覆盖源组件要求的能力。
 // 组合图只允许连接到已声明 runtime 实例或已选组件,不通过组件编码维护硬编码配对表。
-func compositionTargetProvides(target, capability string, runtimes map[string]CapabilityConstraints, tools map[string]Tool) bool {
+func compositionTargetProvides(target string, capability CapabilityRef, runtimes map[string]CapabilityConstraints, tools map[string]Tool) bool {
 	target = strings.TrimSpace(target)
-	capability = strings.TrimSpace(capability)
 	if runtime, ok := runtimes[target]; ok {
-		for _, provided := range runtime.Provides {
-			if strings.TrimSpace(provided) == capability {
-				return true
-			}
-		}
-		return false
+		return providesCapability(runtime.Provides, capability)
 	}
 	tool, ok := tools[target]
 	if !ok {
 		return false
 	}
-	for _, provided := range tool.ResourceSpec.Capabilities.Provides {
-		if strings.TrimSpace(provided) == capability {
-			return true
-		}
-	}
-	return false
+	return providesCapability(tool.ResourceSpec.Capabilities.Provides, capability)
 }
 
 // applyCompositionParams 编译 manifest 声明的非敏感参数到唯一目标容器环境变量。
@@ -690,21 +675,19 @@ func compositionParamString(value any) (string, error) {
 func validateCapabilityCardinality(runtime CapabilityConstraints, refs []contracts.CompositionComponentRef, tools map[string]Tool) error {
 	counts := map[string]int{}
 	for _, item := range runtime.Provides {
-		counts[strings.TrimSpace(item)]++
+		counts[item.Name+"@"+item.Version] = 1
 	}
 	for _, ref := range refs {
 		tool := tools[ref.Code]
 		if strings.EqualFold(strings.TrimSpace(tool.ResourceSpec.Capabilities.Cardinality), "one") {
 			for _, item := range tool.ResourceSpec.Capabilities.Provides {
-				capability := strings.TrimSpace(item)
-				if capability != "" {
-					counts[capability]++
-				}
+				capability := item.Name + "@" + item.Version
+				counts[capability]++
 			}
 		}
 	}
 	for capability, count := range counts {
-		if count > 1 && capability != "" {
+		if count > 1 {
 			return fmt.Errorf("能力 %s 只能存在一个提供者", capability)
 		}
 	}
@@ -712,26 +695,21 @@ func validateCapabilityCardinality(runtime CapabilityConstraints, refs []contrac
 }
 
 // capabilityProvided 判断某能力是否已由运行时或其他已选组件提供;excludedCode 是正在检查的组件本身,不算在内。
-func capabilityProvided(runtimes map[string]CapabilityConstraints, refs []contracts.CompositionComponentRef, tools map[string]Tool, required, excludedCode string) bool {
-	required = strings.TrimSpace(required)
+func capabilityProvided(runtimes map[string]CapabilityConstraints, refs []contracts.CompositionComponentRef, tools map[string]Tool, required CapabilityRef, excludedCode string) bool {
 	for instance, runtime := range runtimes {
 		if instance == excludedCode {
 			continue
 		}
-		for _, provided := range runtime.Provides {
-			if strings.TrimSpace(provided) == required {
-				return true
-			}
+		if providesCapability(runtime.Provides, required) {
+			return true
 		}
 	}
 	for _, ref := range refs {
 		if strings.TrimSpace(ref.Code) == strings.TrimSpace(excludedCode) {
 			continue
 		}
-		for _, provided := range tools[ref.Code].ResourceSpec.Capabilities.Provides {
-			if strings.TrimSpace(provided) == required {
-				return true
-			}
+		if providesCapability(tools[ref.Code].ResourceSpec.Capabilities.Provides, required) {
+			return true
 		}
 	}
 	return false
@@ -1475,7 +1453,7 @@ func cloneAdapterSpec(input AdapterSpec) (AdapterSpec, error) {
 		return AdapterSpec{}, fmt.Errorf("复制运行时适配器失败: %w", err)
 	}
 	var out AdapterSpec
-	if err := jsonx.DecodeStrict(b, &out); err != nil {
+	if err := jsonvalue.Decode(b, &out); err != nil {
 		return AdapterSpec{}, fmt.Errorf("解析运行时适配器副本失败: %w", err)
 	}
 	return out, nil
@@ -1488,7 +1466,7 @@ func cloneTool(input Tool) (Tool, error) {
 		return Tool{}, fmt.Errorf("复制组件 %s 工作负载失败: %w", input.Code, err)
 	}
 	var spec ToolResourceSpec
-	if err := jsonx.DecodeStrict(b, &spec); err != nil {
+	if err := jsonvalue.Decode(b, &spec); err != nil {
 		return Tool{}, fmt.Errorf("解析组件 %s 工作负载副本失败: %w", input.Code, err)
 	}
 	input.ResourceSpec = spec
@@ -1511,25 +1489,20 @@ func validateCompositionAccess(profile contracts.SandboxAccessProfile, category,
 
 // validateCompositionConflicts 拒绝运行时或组件声明的互斥能力。
 func validateCompositionConflicts(runtime CapabilityConstraints, refs []contracts.CompositionComponentRef, tools map[string]Tool) error {
-	capabilities := make(map[string]struct{}, len(runtime.Provides))
-	for _, item := range runtime.Provides {
-		capabilities[strings.TrimSpace(item)] = struct{}{}
-	}
+	capabilities := append([]CapabilityRef(nil), runtime.Provides...)
 	for _, ref := range refs {
 		tool := tools[ref.Code]
-		for _, item := range tool.ResourceSpec.Capabilities.Provides {
-			capabilities[strings.TrimSpace(item)] = struct{}{}
-		}
+		capabilities = append(capabilities, tool.ResourceSpec.Capabilities.Provides...)
 	}
 	for _, item := range runtime.Conflicts {
-		if _, ok := capabilities[strings.TrimSpace(item)]; ok {
+		if providesCapability(capabilities, item) {
 			return fmt.Errorf("组合能力冲突: %s", item)
 		}
 	}
 	for _, ref := range refs {
 		tool := tools[ref.Code]
 		for _, conflict := range tool.ResourceSpec.Capabilities.Conflicts {
-			if _, ok := capabilities[strings.TrimSpace(conflict)]; ok && strings.TrimSpace(conflict) != "" {
+			if providesCapability(capabilities, conflict) {
 				return fmt.Errorf("组件 %s 与能力 %s 冲突", ref.Code, conflict)
 			}
 		}

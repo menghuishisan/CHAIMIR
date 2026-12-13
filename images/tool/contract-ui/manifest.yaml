@@ -38,8 +38,10 @@ env_keys:
 data_driven: true
 capabilities:
   provides:
-    - contract-ui
-    - abi-form
+    - name: contract-ui
+      version: "1"
+    - name: abi-form
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

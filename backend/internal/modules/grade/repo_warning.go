@@ -5,23 +5,29 @@ import (
 	"context"
 
 	"chaimir/internal/modules/grade/internal/sqlcgen"
-	"chaimir/internal/platform/jsonx"
+	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/pgtypex"
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
 // CreateAcademicWarning 首次创建预警；已有范围仅更新详情，保留确认和投递状态。
-func (t *txStore) CreateAcademicWarning(ctx context.Context, id, tenantID, studentID, semesterID int64, typ int16, detail map[string]any) (WarningDTO, error) {
-	data, err := jsonx.ObjectBytes(detail, apperr.ErrGradeWarningInvalid)
+func (t *txStore) CreateAcademicWarning(ctx context.Context, tenantID, studentID, semesterID int64, typ int16, detail WarningDetail) (WarningDTO, bool, error) {
+	gpa, err := pgtypex.NumericFloat64(detail.GPA)
 	if err != nil {
-		return WarningDTO{}, err
+		return WarningDTO{}, false, apperr.ErrGradeWarningInvalid.WithCause(err)
 	}
-	row, err := t.q.CreateAcademicWarning(ctx, sqlcgen.CreateAcademicWarningParams{ID: id, TenantID: tenantID, StudentID: studentID, SemesterID: semesterID, Type: typ, Detail: data, NotifyTraceID: logging.TraceFromContext(ctx)})
+	row, err := t.q.CreateAcademicWarning(ctx, sqlcgen.CreateAcademicWarningParams{TenantID: tenantID, StudentID: studentID, SemesterID: semesterID, Type: typ, FailedCount: pgtypex.Int4Ptr(detail.FailedCount), Gpa: gpa, NotifyTraceID: logging.TraceFromContext(ctx)})
+	inserted := err == nil
+	if db.IsNoRows(err) {
+		row, err = t.q.UpdateAcademicWarningMetrics(ctx, sqlcgen.UpdateAcademicWarningMetricsParams{TenantID: tenantID, StudentID: studentID, SemesterID: semesterID, Type: typ, FailedCount: pgtypex.Int4Ptr(detail.FailedCount), Gpa: gpa})
+	}
 	if err != nil {
-		return WarningDTO{}, err
+		return WarningDTO{}, false, apperr.ErrGradeWarningInvalid.WithCause(err)
 	}
-	return warningDTO(row)
+	dto, err := warningDTO(row)
+	return dto, inserted, err
 }
 
 // CountAcademicWarningsByStatus 按状态聚合学业预警(套用学生与学期筛选,不套用状态)。
@@ -61,8 +67,8 @@ func (t *txStore) ListAcademicWarnings(ctx context.Context, studentID int64, sta
 }
 
 // AckAcademicWarning 确认学业预警。
-func (t *txStore) AckAcademicWarning(ctx context.Context, id, studentID int64) (WarningDTO, error) {
-	row, err := t.q.AckAcademicWarning(ctx, sqlcgen.AckAcademicWarningParams{ID: id, StudentID: studentID})
+func (t *txStore) AckAcademicWarning(ctx context.Context, tenantID, studentID, semesterID int64, typ int16) (WarningDTO, error) {
+	row, err := t.q.AckAcademicWarning(ctx, sqlcgen.AckAcademicWarningParams{TenantID: tenantID, StudentID: studentID, SemesterID: semesterID, Type: typ})
 	if err != nil {
 		return WarningDTO{}, err
 	}

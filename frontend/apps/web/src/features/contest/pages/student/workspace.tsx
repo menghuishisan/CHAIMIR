@@ -41,7 +41,7 @@ import {
 } from '../../../sandbox/components/SandboxIdeWorkspace'
 import { useWorkspaceActions } from '../../../sandbox/components/workspace/useWorkspaceActions'
 import type { SandboxAvailability } from '../../../sandbox/rules'
-import { useAsyncResource, usePagedResource, type PagedResourceState } from '../../../../hooks'
+import { useAsyncResource, usePagedResource, useVisiblePolling, type PagedResourceState } from '../../../../hooks'
 import { useEventSubscription } from '../../../notify/useEventSubscription'
 import type { AsyncResourceState } from '../../../../hooks/useAsyncResource'
 import { useImmersive } from '../../../../layouts/immersive/context'
@@ -84,6 +84,12 @@ export default function StudentContestWorkspacePage() {
     () => false
   )
   const problems = useAsyncResource(() => api.contest.getProblems(contestId), [contestId])
+  useVisiblePolling(
+    contest.status === 'success' &&
+      (contest.data?.status === ContestStatus.RUNNING || contest.data?.status === ContestStatus.FROZEN || contest.data?.status === ContestStatus.ENDED),
+    contest.refreshInBackground,
+    5000,
+  )
 
   if (contest.status === 'loading' || problems.status === 'loading') {
     return <AppStatusScreen icon={LoaderCircle} spinning title="正在进入赛场" fullScreen={false} />
@@ -156,15 +162,13 @@ interface ContestWorkbenchProps {
 function ContestWorkbench({ contest, problems }: ContestWorkbenchProps) {
   const [searchParams, setSearchParams] = useSearchParams()
   const requested = searchParams.get('problem')
-  const problemId = problems.some((item) => item.id === requested)
-    ? (requested as string)
-    : problems[0].id
-  const setProblemId = useCallback(
-    (next: string) =>
+  const problemSeq = problems.find((item) => String(item.seq) === requested)?.seq ?? problems[0].seq
+  const setProblemSeq = useCallback(
+    (next: number) =>
       setSearchParams(
         (previous) => {
           const params = new URLSearchParams(previous)
-          params.set('problem', next)
+          params.set('problem', String(next))
           return params
         },
         { replace: true }
@@ -172,8 +176,8 @@ function ContestWorkbench({ contest, problems }: ContestWorkbenchProps) {
     [setSearchParams]
   )
   const problem = useAsyncResource(
-    () => api.contest.getProblem(contest.id, problemId),
-    [contest.id, problemId]
+    () => api.contest.getProblem(contest.id, problemSeq),
+    [contest.id, problemSeq]
   )
   const ladder = useAsyncResource(
     () => api.contest.getLadder(contest.id, { page: 1, size: CONTEST_LADDER_PREVIEW_SIZE }),
@@ -187,7 +191,7 @@ function ContestWorkbench({ contest, problems }: ContestWorkbenchProps) {
     ladder.reload
   )
 
-  if (problem.status === 'loading' || (problem.data && problem.data.id !== problemId)) {
+  if (problem.status === 'loading' || (problem.data && problem.data.seq !== problemSeq)) {
     return <AppStatusScreen icon={LoaderCircle} spinning title="正在读取题面" fullScreen={false} />
   }
 
@@ -206,11 +210,11 @@ function ContestWorkbench({ contest, problems }: ContestWorkbenchProps) {
 
   return (
     <ContestWorkbenchSession
-      key={problem.data.id}
+      key={problem.data.seq}
       contest={contest}
       problems={problems}
       problem={problem.data}
-      onProblemChange={setProblemId}
+      onProblemChange={setProblemSeq}
       ladder={ladder}
       ladderFeed={ladderFeed}
     />
@@ -220,7 +224,7 @@ interface ContestWorkbenchSessionProps {
   contest: Contest
   problems: ContestProblem[]
   problem: ContestProblem
-  onProblemChange: (problemId: string) => void
+  onProblemChange: (problemSeq: number) => void
   ladder: LadderPanelProps['resource']
   ladderFeed: ReturnType<typeof useEventSubscription>
 }
@@ -277,8 +281,8 @@ function ContestWorkbenchSession({
     () => false
   )
   const allowedBattleRoles = spec.battleRule === undefined ? [] : battleEntryRoles(spec.battleRule)
-  const envRequestRef = `contest-problem:${problem.id}`
-  const answerable = isContestAnswerable(contest.status)
+  const envRequestRef = `contest-problem:${problem.seq}`
+  const answerable = !contest.safety_paused && isContestAnswerable(contest.status)
   const submissionReady =
     spec.kind === 'environment'
       ? Boolean(sandboxId && sandboxReady)
@@ -301,7 +305,7 @@ function ContestWorkbenchSession({
     if (!spec.hasEnvironment) return
     const request = ++environmentRequestRef.current
     try {
-      const env = await api.contest.getEnv(contest.id, problem.id, envRequestRef)
+      const env = await api.contest.getEnv(contest.id, problem.seq, envRequestRef)
       if (request !== environmentRequestRef.current) return
       acceptEnvironment(env.sandbox_id)
     } catch (error) {
@@ -309,7 +313,7 @@ function ContestWorkbenchSession({
       if (error instanceof ApiError && error.code === API_ERROR_CODES.RESOURCE_NOT_FOUND) return
       setActionError(userFacingErrorMessage(error, '实操环境状态暂时读不到,请稍后重试。'))
     }
-  }, [acceptEnvironment, contest.id, envRequestRef, problem.id, setActionError, spec.hasEnvironment])
+  }, [acceptEnvironment, contest.id, envRequestRef, problem.seq, setActionError, spec.hasEnvironment])
 
   useEffect(() => {
     // oxlint-disable-next-line react/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
@@ -324,7 +328,7 @@ function ContestWorkbenchSession({
     if (!spec.hasEnvironment) return
     return perform(async () => {
       const request = ++environmentRequestRef.current
-      const env = await api.contest.createEnv(contest.id, problem.id, {
+      const env = await api.contest.createEnv(contest.id, problem.seq, {
         request_ref: envRequestRef,
       })
       if (request !== environmentRequestRef.current) return
@@ -347,7 +351,7 @@ function ContestWorkbenchSession({
           : spec.submitKey && answer.trim() !== ''
             ? { [spec.submitKey]: answer.trim() }
             : {}
-      const result = await api.contest.submitSolve(contest.id, problem.id, {
+      const result = await api.contest.submitSolve(contest.id, problem.seq, {
         content_ref: contentRef,
         sandbox_ref: spec.kind === 'environment' ? sandboxId : undefined,
       })
@@ -373,7 +377,7 @@ function ContestWorkbenchSession({
     }
     return perform(async () => {
       await api.contest.submitBattleEntry(contest.id, {
-        problem_id: problem.id,
+        problem_seq: problem.seq,
         sandbox_id: sandboxId,
         role,
       })
@@ -387,7 +391,7 @@ function ContestWorkbenchSession({
     if (spec.kind === 'battle' || spec.kind === 'undeclared') return
     const request = ++submissionRequestRef.current
     try {
-      const latest = await api.contest.getLatestSubmission(contest.id, problem.id)
+      const latest = await api.contest.getLatestSubmission(contest.id, problem.seq)
       if (request !== submissionRequestRef.current) return
       setSubmission(latest)
     } catch (error) {
@@ -398,7 +402,7 @@ function ContestWorkbenchSession({
       }
       setActionError(userFacingErrorMessage(error, '判定结果暂时读不到,稍后再试一次。'))
     }
-  }, [contest.id, problem.id, setActionError, spec.kind])
+  }, [contest.id, problem.seq, setActionError, spec.kind])
 
   useEffect(() => {
     // oxlint-disable-next-line react/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
@@ -496,9 +500,9 @@ function ContestWorkbenchSession({
       left={
         <ProblemBrief
           problems={problems}
-          currentId={problem.id}
+          currentSeq={problem.seq}
           onPick={(id) => {
-            if (id !== problem.id) void perform(() => onProblemChange(id), true)
+            if (id !== problem.seq) void perform(() => onProblemChange(id), true)
           }}
           spec={spec}
         />
@@ -552,7 +556,7 @@ function ContestWorkbenchSession({
           <div className="flex min-w-0 flex-col">
             <span className="flex flex-wrap items-center gap-2 text-xs text-on-dark-sub">
               <Badge onDark tone={answerable ? 'jade' : 'neutral'}>
-                {contestStatusLabel(contest.status)}
+                {contest.safety_paused ? '安全复验暂停' : contestStatusLabel(contest.status)}
               </Badge>
               <span className="font-mono tabular-nums">本题 {problem.score} 分</span>
               {spec.kind === 'answer' && answer.trim() ? <span>答案已填写</span> : null}
@@ -561,7 +565,11 @@ function ContestWorkbenchSession({
             {actionError ? (
               <span className="mt-0.5 text-xs text-on-dark-danger">{actionError}</span>
             ) : null}
-            {!answerable ? (
+            {contest.safety_paused ? (
+              <span role="status" aria-live="polite" className="mt-0.5 text-xs text-on-dark-danger">
+                赛事因镜像安全复验暂时暂停，当前输入会保留；恢复后可继续提交。
+              </span>
+            ) : !answerable ? (
               <span className="mt-0.5 text-xs text-on-dark-sub">
                 当前不在作答时间内,只能查看题面与榜单。
               </span>
@@ -642,25 +650,25 @@ function readCompositionRuntime(face: Record<string, unknown>): string {
 
 interface ProblemBriefProps {
   problems: ContestProblem[]
-  currentId: string
-  onPick: (problemId: string) => void
+  currentSeq: number
+  onPick: (problemSeq: number) => void
   spec: ProblemSpec
 }
 
-function ProblemBrief({ problems, currentId, onPick, spec }: ProblemBriefProps) {
+function ProblemBrief({ problems, currentSeq, onPick, spec }: ProblemBriefProps) {
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto p-4">
       <section className="flex flex-col gap-2">
         <h2 className="text-sm font-medium text-on-dark">赛题</h2>
         <ul className="flex flex-col gap-1">
           {problems.map((item) => (
-            <li key={item.id}>
+            <li key={item.seq}>
               <button
                 type="button"
-                onClick={() => onPick(item.id)}
+                onClick={() => onPick(item.seq)}
                 className={
                   'hit-target relative flex w-full items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 ' +
-                  (item.id === currentId
+                  (item.seq === currentSeq
                     ? 'border-accent bg-dark-elevated'
                     : 'border-dark-line bg-dark-surface hover:bg-dark-elevated')
                 }

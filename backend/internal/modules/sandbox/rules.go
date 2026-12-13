@@ -15,10 +15,10 @@ import (
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/intx"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
+	"chaimir/pkg/jsonvalue"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -123,12 +123,7 @@ func sandboxAccountAuthorized(sb Sandbox, accountID int64) bool {
 	if sb.OwnerAccountID == accountID {
 		return true
 	}
-	for _, sharedAccountID := range sb.SharedAccountIDs {
-		if sharedAccountID == accountID {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(sb.SharedAccountIDs, accountID)
 }
 
 // validSourceRef 复用平台服务鉴权的来源标识规则,避免 HTTP 与 contract 调用出现两套口径。
@@ -148,7 +143,7 @@ func validateRuntimeRequest(req RuntimeRequest, cfg config.SandboxConfig) (Adapt
 		return AdapterSpec{}, apperr.ErrSandboxRuntimeCreateInvalid
 	}
 	var spec AdapterSpec
-	if err := jsonx.DecodeStrictKnownFields(req.AdapterSpec, &spec); err != nil {
+	if err := jsonvalue.DecodeKnownFields(req.AdapterSpec, &spec); err != nil {
 		return AdapterSpec{}, apperr.ErrSandboxAdapterSpecInvalid.WithCause(err)
 	}
 	if strings.TrimSpace(spec.DisabledReason) != "" {
@@ -197,7 +192,7 @@ func validateToolRequest(req ToolRequest, cfg config.SandboxConfig) (ToolResourc
 	}
 	var spec ToolResourceSpec
 	if len(req.ResourceSpec) > 0 {
-		if err := jsonx.DecodeStrictKnownFields(req.ResourceSpec, &spec); err != nil {
+		if err := jsonvalue.DecodeKnownFields(req.ResourceSpec, &spec); err != nil {
 			return ToolResourceSpec{}, apperr.ErrSandboxToolCreateInvalid.WithCause(err)
 		}
 	}
@@ -226,7 +221,7 @@ func validateToolRequest(req ToolRequest, cfg config.SandboxConfig) (ToolResourc
 func ValidateToolResourceSpecDefinition(raw []byte, kind int16) error {
 	var spec ToolResourceSpec
 	if len(raw) > 0 {
-		if err := jsonx.DecodeStrictKnownFields(raw, &spec); err != nil {
+		if err := jsonvalue.DecodeKnownFields(raw, &spec); err != nil {
 			return apperr.ErrSandboxToolCreateInvalid.WithCause(err)
 		}
 	}
@@ -237,6 +232,17 @@ func ValidateToolResourceSpecDefinition(raw []byte, kind int16) error {
 func validateToolResourceSpecShape(spec *ToolResourceSpec, kind int16) error {
 	if spec == nil {
 		return apperr.ErrSandboxToolCreateInvalid
+	}
+	if err := spec.Capabilities.Normalize(); err != nil {
+		return apperr.ErrSandboxToolCreateInvalid.WithCause(err)
+	}
+	spec.Bindings = slices.Clone(spec.Bindings)
+	for index := range spec.Bindings {
+		capability, err := spec.Bindings[index].Capability.normalized()
+		if err != nil {
+			return apperr.ErrSandboxToolCreateInvalid.WithCause(err)
+		}
+		spec.Bindings[index].Capability = capability
 	}
 	if strings.TrimSpace(spec.DisabledReason) != "" {
 		if len(spec.Components) > 0 || len(spec.Services) > 0 || len(spec.Routes) > 0 ||
@@ -322,7 +328,7 @@ func validateComponentBindings(bindings []ComponentBinding, components []workloa
 	for _, binding := range bindings {
 		name := strings.TrimSpace(binding.Name)
 		sourceComponent := strings.TrimSpace(binding.SourceComponent)
-		if name == "" || !bindingNamePattern.MatchString(name) || sourceComponent == "" || !mountNamePattern.MatchString(sourceComponent) || strings.TrimSpace(binding.Capability) == "" || strings.TrimSpace(binding.Endpoint) == "" {
+		if name == "" || !bindingNamePattern.MatchString(name) || sourceComponent == "" || !mountNamePattern.MatchString(sourceComponent) || binding.Capability.validate() != nil || strings.TrimSpace(binding.Endpoint) == "" {
 			return apperr.ErrSandboxToolCreateInvalid
 		}
 		if _, exists := componentNames[sourceComponent]; !exists {
@@ -645,7 +651,7 @@ func validateWorkspacePath(relativePath string) (string, error) {
 	if filepath.IsAbs(cleanInput) || strings.Contains(cleanInput, "\\") {
 		return "", apperr.ErrSandboxFileInvalid
 	}
-	for _, segment := range strings.Split(cleanInput, "/") {
+	for segment := range strings.SplitSeq(cleanInput, "/") {
 		if segment == "" || segment == "." || segment == ".." {
 			return "", apperr.ErrSandboxFileInvalid
 		}
@@ -667,6 +673,9 @@ func validateWorkspaceListPath(relativePath string) (string, error) {
 
 // normalizeAndValidateAdapterSpec 为探针补配置默认值并校验容器、端口、环境变量安全边界。
 func normalizeAndValidateAdapterSpec(spec *AdapterSpec, cfg config.SandboxConfig) error {
+	if err := spec.Capabilities.Normalize(); err != nil {
+		return apperr.ErrSandboxAdapterSpecInvalid.WithCause(err)
+	}
 	if spec == nil || strings.TrimSpace(spec.WorkspaceDir) == "" || !strings.HasPrefix(spec.WorkspaceDir, "/") {
 		return apperr.ErrSandboxAdapterSpecInvalid
 	}
@@ -1307,7 +1316,7 @@ func validateInfraSidecarImage(spec workload.ComponentSpec, cfg config.SandboxCo
 	return nil
 }
 
-// validatePrivateSidecars 校验内部执行 sidecar,避免把判题器等私有容器暴露为学生终端或绕过镜像证明。
+// validatePrivateSidecars 校验内部执行 sidecar 的访问和卷域边界。
 func validatePrivateSidecars(items []workload.ComponentSpec, cfg config.SandboxConfig, adapter AdapterSpec) error {
 	seen := declaredContainerMap(adapter)
 	for i := range items {
@@ -1330,15 +1339,11 @@ func validatePrivateSidecars(items []workload.ComponentSpec, cfg config.SandboxC
 			return apperr.ErrSandboxContainerSpecInvalid
 		}
 		seen[item.Name] = *item
-		if err := validateInfraSidecarImage(*item, cfg); err != nil {
-			return err
-		}
 	}
 	return nil
 }
 
-// validatePlanImagesCurrentlyAdmitted 在启动或恢复前用当前证明校验已入库镜像引用。
-func validatePlanImagesCurrentlyAdmitted(cfg config.SandboxConfig, runtime Runtime, image RuntimeImage, tools []Tool, privateSidecars []workload.ComponentSpec) error {
+func validateRuntimeSelftestImages(cfg config.SandboxConfig, runtime Runtime, image RuntimeImage) error {
 	if cfg.AttestedDigest(image.ImageURL) == "" {
 		return apperr.ErrSandboxImageAttestationInvalid
 	}
@@ -1360,22 +1365,6 @@ func validatePlanImagesCurrentlyAdmitted(cfg config.SandboxConfig, runtime Runti
 			if err := validateInfraSidecarImage(component, cfg); err != nil {
 				return err
 			}
-		}
-	}
-	return validateComponentImagesCurrentlyAdmitted(cfg, tools, privateSidecars)
-}
-
-func validateComponentImagesCurrentlyAdmitted(cfg config.SandboxConfig, tools []Tool, privateSidecars []workload.ComponentSpec) error {
-	for _, tool := range tools {
-		for _, component := range tool.ResourceSpec.Components {
-			if cfg.AttestedDigest(component.ImageURL) == "" {
-				return apperr.ErrSandboxImageAttestationInvalid
-			}
-		}
-	}
-	for _, component := range privateSidecars {
-		if cfg.AttestedDigest(component.ImageURL) == "" {
-			return apperr.ErrSandboxImageAttestationInvalid
 		}
 	}
 	return nil

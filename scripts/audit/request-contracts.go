@@ -22,11 +22,14 @@ type requestMapping struct {
 	module, name string
 	operations   []string
 	formFields   []string
-	persistent   bool
 }
 
 var mappings = []requestMapping{
-	{module: "admin", name: "AuditExportRequest", operations: []string{"adminExportAudit"}, persistent: true},
+	{module: "teaching", name: "CourseRequest", operations: []string{"teachingCreateCourse", "teachingUpdateCourse"}},
+	{module: "identity", name: "TenantConfigRequest", operations: []string{"identityUpdateTenantConfig"}},
+	{module: "grade", name: "LevelConfigRequest", operations: []string{"gradeCreateLevelConfig", "gradeUpdateLevelConfig"}},
+	{module: "grade", name: "WarningRulesRequest", operations: []string{"gradeUpdateWarningRules"}},
+	{module: "teaching", name: "AssignmentRequest", operations: []string{"teachingCreateAssignment", "teachingUpdateAssignment"}},
 	{module: "content", name: "UploadAttachmentRequest", operations: []string{"contentUploadAttachment"}, formFields: []string{"resource_id", "file"}},
 	{module: "content", name: "BatchItemsRequest", operations: []string{"contentBatchItems"}},
 	{module: "content", name: "SystemImportRequest", operations: []string{"contentSystemImport"}},
@@ -54,7 +57,6 @@ var mappings = []requestMapping{
 	{module: "teaching", name: "DraftRequest", operations: []string{"teachingSaveDraft"}},
 	{module: "teaching", name: "GradeSubmissionRequest", operations: []string{"teachingGradeSubmission"}},
 	{module: "teaching", name: "PinRequest", operations: []string{"teachingPinPost", "teachingPinAnnouncement"}},
-	{module: "teaching", name: "CourseGradeExportRequest", operations: []string{"teachingExportGrades"}, persistent: true},
 }
 
 type audit struct {
@@ -218,6 +220,23 @@ func (a *audit) schemaMatches(schema map[string]any, typ ast.Expr, module string
 }
 
 func (a *audit) fieldsMatch(schema map[string]any, fields map[string]ast.Expr, module string) bool {
+	if alternatives, ok := schema["oneOf"].([]any); ok {
+		seen := map[string]bool{}
+		for _, alternative := range alternatives {
+			branch := a.resolve(alternative)
+			if branch["type"] != "object" || branch["additionalProperties"] != false {
+				return false
+			}
+			for name, property := range object(branch["properties"]) {
+				typ := fields[name]
+				if typ == nil || !a.schemaMatches(object(property), typ, module) {
+					return false
+				}
+				seen[name] = true
+			}
+		}
+		return len(alternatives) > 0 && len(seen) == len(fields)
+	}
 	properties := object(schema["properties"])
 	if schema["type"] != "object" || schema["additionalProperties"] != false || len(properties) != len(fields) {
 		return false
@@ -307,6 +326,11 @@ func (a *audit) run() error {
 		a.fail("%s: WebSocketMiddleware route has no matching OpenAPI operationId", key)
 	}
 	a.checkTicketScheme()
+	for _, name := range []string{"adminExportAudit", "teachingExportGrades"} {
+		if op := operations[name]; op == nil || op["requestBody"] != nil {
+			a.fail("%s: export GET must not accept internal task input as request body", name)
+		}
+	}
 	for _, mapping := range mappings {
 		key := mapping.module + ":" + mapping.name
 		body := a.types[key]
@@ -345,12 +369,6 @@ func (a *audit) run() error {
 			op := operations[name]
 			if op == nil {
 				a.fail("missing operation %s", name)
-				continue
-			}
-			if mapping.persistent {
-				if op["requestBody"] != nil || len(fields) != 0 {
-					a.fail("%s: persistent record exposed as request body", name)
-				}
 				continue
 			}
 			request := a.resolve(op["requestBody"])

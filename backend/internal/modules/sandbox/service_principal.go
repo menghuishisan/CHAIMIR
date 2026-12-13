@@ -48,7 +48,7 @@ func (s *Service) sandboxWorkspaceForPrincipal(ctx context.Context, access contr
 	if err != nil {
 		return Sandbox{}, workspaceExecution{}, err
 	}
-	workspace, err := s.workspaceForSandbox(ctx, sb)
+	workspace, err := s.workspaceForSandbox(sb)
 	if err != nil {
 		return Sandbox{}, workspaceExecution{}, apperr.ErrSandboxRuntimeNotFound.WithCause(err)
 	}
@@ -117,7 +117,7 @@ func (s *Service) RunCommandToolForPrincipal(ctx context.Context, req contracts.
 	if strings.TrimSpace(req.ToolCode) == "" || !workload.ValidNonShellCommand(req.Command) {
 		return contracts.SandboxCommandToolResult{}, apperr.ErrSandboxToolRunRequestInvalid
 	}
-	sb, _, err := s.sandboxWorkspaceForPrincipal(ctx, req.Access)
+	sb, err := s.sandboxForPrincipal(ctx, req.Access)
 	if err != nil {
 		return contracts.SandboxCommandToolResult{}, err
 	}
@@ -172,7 +172,7 @@ func (s *Service) ProgressSubscriptionForPrincipal(ctx context.Context, access c
 
 // ToolProxyTargetForPrincipal 返回业务授权主体可代理的 Web 工具内部目标。
 func (s *Service) ToolProxyTargetForPrincipal(ctx context.Context, access contracts.SandboxPrincipalRequest, toolCode, proxyPath string) (*url.URL, error) {
-	sb, _, err := s.sandboxWorkspaceForPrincipal(ctx, access)
+	sb, err := s.sandboxForPrincipal(ctx, access)
 	if err != nil {
 		return nil, err
 	}

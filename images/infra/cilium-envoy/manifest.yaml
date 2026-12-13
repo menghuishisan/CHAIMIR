@@ -29,7 +29,9 @@ private_delivery:
   import_project: infra
 data_driven: false
 capabilities:
-  - cilium-l7-proxy
+  provides:
+    - name: cilium-l7-proxy
+      version: "1"
 ports:
   - name: health
     container_port: 9878
@@ -41,16 +43,19 @@ security:
   read_only_root_filesystem: true
   allow_privilege_escalation: false
   privileged: false
-  host_network: false
+  host_network: true
   automount_service_account_token: false
   drop_capabilities:
     - ALL
   add_capabilities:
     - NET_ADMIN
+    - BPF
   network_policy: system-component
 security_exceptions:
   - field: run_as_non_root
     reason: 上游 cilium-envoy-starter 以 root 启动后主动丢弃能力，Chart 仅授予 L7 透明代理所需最小能力。
+  - field: host_network
+    reason: 原生透明代理需共享节点网络和与 agent 声明的 socket、BPF 路径；不授予任何业务 Pod。
 student_access:
   enabled: false
 resources:

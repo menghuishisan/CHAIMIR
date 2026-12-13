@@ -179,6 +179,12 @@ type SandboxInfo struct {
 	WorkspaceRevision int64                 `json:"workspace_revision"`
 }
 
+// SandboxExecutionReady 判定 M2 已发布的可执行状态；具体操作仍须通过权限和资源租约校验。
+func SandboxExecutionReady(phase, status int16) bool {
+	return (phase == SandboxPhaseReady || phase == SandboxPhaseFullyReady) &&
+		(status == SandboxStatusReady || status == SandboxStatusRunning || status == SandboxStatusIdle)
+}
+
 // SandboxAccessPrincipal 是 M8 等业务网关经自身授权表核验后传给 M2 的受控访问主体。
 // M2 仍会校验目标租户、沙箱和来源一致性；该主体不会被普通用户 HTTP 路由接受。
 type SandboxAccessPrincipal struct {
@@ -412,6 +418,17 @@ type SandboxReadService interface {
 	Stats(ctx context.Context, tenantID int64) (SandboxQuotaStats, error)
 }
 
+// SandboxCompositionReadService loads immutable references after the caller authorizes its own records.
+// Full snapshots are private internal data and must not be forwarded to user routes.
+type SandboxCompositionReadService interface {
+	LoadSandboxCompositions(ctx context.Context, tenantID int64, digests []string) (map[string]SandboxCompositionSnapshot, error)
+}
+
+// SandboxPlatformCompositionReadService reads immutable global catalog facts without a tenant identity.
+type SandboxPlatformCompositionReadService interface {
+	LoadPlatformSandboxCompositions(ctx context.Context, digests []string) (map[string]SandboxCompositionSnapshot, error)
+}
+
 // PreparedSandboxCreation registers a new sandbox with the binding's current shared accounts.
 // It requires the caller's same-database, same-tenant transaction.
 type PreparedSandboxCreation func(context.Context, []int64) (SandboxInfo, error)
@@ -422,12 +439,16 @@ type PreparedSandboxResume func(context.Context) error
 // SandboxService 是 M2 沙箱引擎对 M3/M7/M8/M9 暴露的标准能力契约。
 type SandboxService interface {
 	SandboxReadService
+	SandboxCompositionReadService
+	SandboxPlatformCompositionReadService
 	// CompileSandboxComposition 校验声明、展开依赖并返回不可变快照。
 	CompileSandboxComposition(ctx context.Context, tenantID int64, spec SandboxCompositionSpec) (SandboxCompositionSnapshot, error)
 	// CompilePlatformSandboxComposition 将平台私有 sidecar 一并编译，原子登记完整组合快照。
 	CompilePlatformSandboxComposition(ctx context.Context, spec SandboxCompositionSpec, privateSidecars []SandboxPrivateSidecarSpec) (SandboxCompositionSnapshot, error)
 	// PrepareCompositions 为冻结组合摘要准备完整镜像闭包,供发布、预验证和判题启动前共用。
 	PrepareCompositions(ctx context.Context, compositionDigests []string) error
+	// ValidateCompositionPublication 在调用方同数据库、同租户事务中锁定并复核新发布资格，不创建资源。
+	ValidateCompositionPublication(ctx context.Context, tenantID int64, compositionDigests []string) error
 	// ValidateSandboxTemplate 校验业务模块保存/发布的沙箱模板能解析到可调度运行时、镜像和工具,但不创建资源。
 	ValidateSandboxTemplate(ctx context.Context, req SandboxCreateRequest) error
 	// CreateSandbox 提交后返回受理快照并异步启动。contest-battle 每次独立创建；其余 source_ref=scope_ref 请求复用已有沙箱。

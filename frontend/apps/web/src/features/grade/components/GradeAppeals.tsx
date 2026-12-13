@@ -106,6 +106,7 @@ export function GradeAppeals({ scope }: GradeAppealsProps) {
     items: list,
     currentId: selected?.id,
     onSelect: setSelectedId,
+    getId: (item) => item.id,
     isPending: (item: (typeof list)[number]) => item.status === GradeAppealStatus.PENDING,
   })
   /** advanceToNext 处理完后到下一条待处理;没有就退回队列层 */

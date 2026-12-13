@@ -3,7 +3,6 @@ package identity
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 
 	"chaimir/internal/contracts"
@@ -11,29 +10,15 @@ import (
 	"chaimir/pkg/apperr"
 )
 
-// enabledTenantModules 按规范顺序返回启用模块；非法存量配置也拒绝，不能默认放行。
-func enabledTenantModules(flags []byte) ([]string, error) {
-	var config map[string]any
-	if len(flags) > 0 {
-		if err := json.Unmarshal(flags, &config); err != nil {
-			return nil, apperr.ErrIdentityTenantConfigInvalid.WithCause(err)
-		}
-	}
-	if err := ValidateTenantFeatureFlags(config); err != nil {
+// enabledTenantModules 校验启用集合并按协议顺序返回独立快照。
+func enabledTenantModules(modules []string) ([]string, error) {
+	if err := ValidateTenantModules(modules); err != nil {
 		return nil, err
 	}
-	known := contracts.TenantModules()
-	raw, configured := config["modules"]
-	if !configured {
-		return known, nil
-	}
-	enabled := make([]string, 0, len(known))
-	for _, module := range known {
-		for _, item := range raw.([]any) {
-			if item == module {
-				enabled = append(enabled, module)
-				break
-			}
+	enabled := make([]string, 0, len(modules))
+	for _, module := range contracts.TenantModules() {
+		if slices.Contains(modules, module) {
+			enabled = append(enabled, module)
 		}
 	}
 	return enabled, nil
@@ -44,7 +29,7 @@ func requireTenantModules(current Tenant, modules ...string) error {
 	if len(modules) == 0 {
 		return nil
 	}
-	enabled, err := enabledTenantModules(current.FeatureFlags)
+	enabled, err := enabledTenantModules(current.EnabledModules)
 	if err != nil {
 		return err
 	}
@@ -93,5 +78,5 @@ func (s *Service) EnabledTenantModules(ctx context.Context, tenantID int64) ([]s
 	if err := EnsureTenantCanLogin(current, timex.Now()); err != nil {
 		return nil, err
 	}
-	return enabledTenantModules(current.FeatureFlags)
+	return enabledTenantModules(current.EnabledModules)
 }

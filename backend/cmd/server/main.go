@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"chaimir/internal/modules/sim"
+	"chaimir/internal/modules/teaching"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/background"
 	"chaimir/internal/platform/config"
@@ -383,11 +384,13 @@ func assembleModules(router gin.IRouter, cfg *config.Config, infra *infrastructu
 	if err != nil {
 		return nil, err
 	}
-	experimentSvc, err := RegisterExperimentModule(addTasks, ExperimentModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Experiment, Content: contentSvc, ContentClone: contentSvc, Sandbox: sandboxSvc, SandboxClone: sandboxSvc, Judge: judgeSvc, Sim: simSvc, Audit: auditWriter, EventBus: infra.bus, Storage: infra.storage, Upload: cfg.Upload, FileService: infra.files, Auth: infra.auth, Roles: identitySvc})
+	teachingStore := teaching.NewStore(infra.database, contentSvc)
+	courseAdmission := teaching.NewCourseExperimentAdmission(teachingStore)
+	experimentSvc, err := RegisterExperimentModule(addTasks, ExperimentModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Experiment, Content: contentSvc, ContentClone: contentSvc, CourseAdmission: courseAdmission, Sandbox: sandboxSvc, SandboxClone: sandboxSvc, Judge: judgeSvc, Sim: simSvc, Audit: auditWriter, EventBus: infra.bus, Storage: infra.storage, Upload: cfg.Upload, FileService: infra.files, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
 		return nil, err
 	}
-	teachingSvc, err := RegisterTeachingModule(addTasks, TeachingModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Teaching, Upload: cfg.Upload, FileService: infra.files, Content: contentSvc, ContentClone: contentSvc, ExperimentClone: experimentSvc, Sim: simSvc, Judge: judgeSvc, Transfer: transferSvc, Storage: infra.storage, Audit: auditWriter, EventBus: infra.bus, Auth: infra.auth, Roles: identitySvc})
+	teachingSvc, err := RegisterTeachingModule(addTasks, TeachingModuleDeps{Router: router, Store: teachingStore, IDs: infra.ids, Config: cfg.Teaching, Upload: cfg.Upload, FileService: infra.files, Content: contentSvc, ContentClone: contentSvc, ExperimentClone: experimentSvc, Sim: simSvc, Judge: judgeSvc, Transfer: transferSvc, Storage: infra.storage, Audit: auditWriter, EventBus: infra.bus, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
 		return nil, err
 	}

@@ -4,33 +4,18 @@ package admin
 import (
 	"chaimir/internal/modules/admin/internal/sqlcgen"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // alertRuleDTO 转换告警规则行。
-func alertRuleDTO(row sqlcgen.AlertRule) (AlertRuleDTO, error) {
-	condition, err := decodeStoredObject(row.Condition, apperr.ErrAdminAlertInvalid)
-	if err != nil {
-		return AlertRuleDTO{}, err
+func alertRuleDTO(row sqlcgen.AlertRule) AlertRuleDTO {
+	scope := ScopeGlobal
+	if row.TenantID.Valid {
+		scope = ScopeTenant
 	}
-	return AlertRuleDTO{revision: row.Revision, ID: ids.ID(row.ID), Scope: row.Scope, TenantID: ids.ID(pgtypex.Int8Value(row.TenantID)), Name: row.Name, Metric: row.Metric, Condition: condition, Level: row.Level, Enabled: row.Enabled, CreatedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.CreatedAt)), UpdatedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.UpdatedAt))}, nil
-}
-
-// decodeStoredObject 严格读取 JSONB 对象,损坏或形态错误时保留模块错误链而不是静默改为空对象。
-func decodeStoredObject(raw []byte, invalid *apperr.Error) (map[string]any, error) {
-	value, err := jsonx.ObjectMapStrict(raw)
-	if err != nil {
-		return nil, invalid.WithCause(err)
-	}
-	return value, nil
-}
-
-// auditExportRequestFromRow 转换 M9 审计导出请求行。
-func auditExportRequestFromRow(row sqlcgen.AuditExportRequest) AuditExportRequest {
-	return AuditExportRequest{TransferTaskID: row.TransferTaskID, TenantID: row.TenantID, AccountID: row.AccountID, QuerySnapshot: row.QuerySnapshot, NextCheckAt: timex.FromTimestamptz(row.NextCheckAt), CreatedAt: timex.FromTimestamptz(row.CreatedAt), UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}
+	condition := AlertCondition{Operator: row.Operator, Threshold: row.Threshold, DurationSeconds: row.DurationSeconds}
+	return AlertRuleDTO{revision: row.Revision, ID: ids.ID(row.ID), Scope: scope, TenantID: ids.ID(pgtypex.Int8Value(row.TenantID)), Name: row.Name, Metric: row.Metric, Condition: condition, Level: row.Level, Enabled: row.Enabled}
 }
 
 // alertEventDTO 转换告警事件行。
@@ -40,5 +25,20 @@ func alertEventDTO(row sqlcgen.AlertEvent) AlertEventDTO {
 
 // backupDTO 转换备份记录行。
 func backupDTO(row sqlcgen.BackupRecord) BackupRecordDTO {
-	return BackupRecordDTO{ID: ids.ID(row.ID), Type: row.Type, SizeBytes: row.SizeBytes, Status: row.Status, StartedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.StartedAt)), FinishedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.FinishedAt))}
+	return BackupRecordDTO{ID: ids.ID(row.ID), SizeBytes: row.SizeBytes, Status: row.Status, StartedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.StartedAt)), FinishedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.FinishedAt))}
+}
+
+func statisticsDTO(row sqlcgen.PlatformStatistic) StatisticsDTO {
+	metrics := statisticsMetrics{
+		accountCount: row.AccountCount, activeAccountCount: row.ActiveAccountCount,
+		courseCount: row.CourseCount, activeCourseCount: row.ActiveCourseCount,
+		experimentCount: row.ExperimentCount, activeInstanceCount: row.ActiveInstanceCount,
+		contestCount: row.ContestCount, activeContestCount: row.ActiveContestCount,
+		activeSandboxCount: row.ActiveSandboxCount, learningDurationSec: row.LearningDurationSec,
+	}
+	if !row.TenantID.Valid {
+		tenantCount := pgtypex.Int8Value(row.TenantCount)
+		metrics.tenantCount = &tenantCount
+	}
+	return StatisticsDTO{Scope: statisticsScope(row.TenantID.Valid), TenantID: ids.ID(pgtypex.Int8Value(row.TenantID)), Date: timex.DateOrEmpty(pgtypex.DateValue(row.StatDate)), Metrics: metrics.responseMap()}
 }

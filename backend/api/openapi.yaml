@@ -179,8 +179,8 @@ paths:
     $ref: './paths/sandbox.yaml#/api/v1/sandbox/runtimes'
   /api/v1/sandbox/runtimes/{id}:
     $ref: './paths/sandbox.yaml#/api/v1/sandbox/runtimes/{id}'
-  /api/v1/sandbox/runtimes/{id}/selftest:
-    $ref: './paths/sandbox.yaml#/api/v1/sandbox/runtimes/{id}/selftest'
+  /api/v1/sandbox/runtimes/{id}/images/{img}/selftest:
+    $ref: './paths/sandbox.yaml#/api/v1/sandbox/runtimes/{id}/images/{img}/selftest'
   /api/v1/sandbox/runtimes/{id}/images:
     $ref: './paths/sandbox.yaml#/api/v1/sandbox/runtimes/{id}/images'
   /api/v1/sandbox/runtimes/{id}/images/{img}:
@@ -459,10 +459,10 @@ paths:
     $ref: './paths/experiment.yaml#/api/v1/experiment/instances/{id}/report'
   /api/v1/experiment/experiments/{id}/reports:
     $ref: './paths/experiment.yaml#/api/v1/experiment/experiments/{id}/reports'
-  /api/v1/experiment/reports/{id}/access:
-    $ref: './paths/experiment.yaml#/api/v1/experiment/reports/{id}/access'
-  /api/v1/experiment/reports/{id}/grade:
-    $ref: './paths/experiment.yaml#/api/v1/experiment/reports/{id}/grade'
+  /api/v1/experiment/instances/{id}/reports/{student_id}/access:
+    $ref: './paths/experiment.yaml#/api/v1/experiment/instances/{id}/reports/{student_id}/access'
+  /api/v1/experiment/instances/{id}/reports/{student_id}/grade:
+    $ref: './paths/experiment.yaml#/api/v1/experiment/instances/{id}/reports/{student_id}/grade'
   /api/v1/experiment/experiments/{id}/groups:
     $ref: './paths/experiment.yaml#/api/v1/experiment/experiments/{id}/groups'
   /api/v1/experiment/groups/{id}:
@@ -481,8 +481,8 @@ paths:
     $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}'
   /api/v1/contest/contests/{id}/problems:
     $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/problems'
-  /api/v1/contest/contests/{id}/problems/{problem_id}:
-    $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/problems/{problem_id}'
+  /api/v1/contest/contests/{id}/problems/{problem_seq}:
+    $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/problems/{problem_seq}'
   /api/v1/contest/contests/{id}/publish:
     $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/publish'
   /api/v1/contest/contests/{id}/start:
@@ -493,16 +493,20 @@ paths:
     $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/end'
   /api/v1/contest/contests/{id}/archive:
     $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/archive'
+  /api/v1/contest/contests/{id}/safety-resolution:
+    $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/safety-resolution'
+  /api/v1/contest/contests/{id}/safety-notifications/retry:
+    $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/safety-notifications/retry'
   /api/v1/contest/contests/{id}/signup:
     $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/signup'
   /api/v1/contest/contests/{id}/result-snapshot:
     $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/result-snapshot'
-  /api/v1/contest/contests/{id}/problems/{problem_id}/env:
-    $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/problems/{problem_id}/env'
-  /api/v1/contest/contests/{id}/problems/{problem_id}/submit:
-    $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/problems/{problem_id}/submit'
-  /api/v1/contest/contests/{id}/problems/{problem_id}/submission:
-    $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/problems/{problem_id}/submission'
+  /api/v1/contest/contests/{id}/problems/{problem_seq}/env:
+    $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/problems/{problem_seq}/env'
+  /api/v1/contest/contests/{id}/problems/{problem_seq}/submit:
+    $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/problems/{problem_seq}/submit'
+  /api/v1/contest/contests/{id}/problems/{problem_seq}/submission:
+    $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/problems/{problem_seq}/submission'
   /api/v1/contest/contests/{id}/battle/entry:
     $ref: './paths/contest.yaml#/api/v1/contest/contests/{id}/battle/entry'
   /api/v1/contest/contests/{id}/battle/entries:
@@ -525,6 +529,8 @@ paths:
     $ref: './paths/contest.yaml#/api/v1/contest/teams/{id}/lock'
   /api/v1/contest/submissions/{id}:
     $ref: './paths/contest.yaml#/api/v1/contest/submissions/{id}'
+  /api/v1/contest/submissions/{id}/rejudge:
+    $ref: './paths/contest.yaml#/api/v1/contest/submissions/{id}/rejudge'
   /api/v1/contest/matches/{id}/replay/download-grant:
     $ref: './paths/contest.yaml#/api/v1/contest/matches/{id}/replay/download-grant'
   /api/v1/contest/sandboxes/{id}:
@@ -647,8 +653,8 @@ paths:
     $ref: './paths/grade.yaml#/api/v1/grade-center/warning-rules'
   /api/v1/grade-center/warnings:
     $ref: './paths/grade.yaml#/api/v1/grade-center/warnings'
-  /api/v1/grade-center/warnings/{id}/ack:
-    $ref: './paths/grade.yaml#/api/v1/grade-center/warnings/{id}/ack'
+  /api/v1/grade-center/warnings/{semester_id}/{type}/ack:
+    $ref: './paths/grade.yaml#/api/v1/grade-center/warnings/{semester_id}/{type}/ack'
   /api/v1/grade-center/warnings/scan:
     $ref: './paths/grade.yaml#/api/v1/grade-center/warnings/scan'
   /api/v1/grade-center/transcripts:
@@ -723,11 +729,11 @@ components:
       in: path
       required: true
       schema: { type: string }
-    ProblemIDPath:
-      name: problem_id
+    ProblemSeqPath:
+      name: problem_seq
       in: path
       required: true
-      schema: { $ref: "#/components/schemas/SnowflakeID" }
+      schema: { type: integer, format: int32, minimum: 1, maximum: 2147483647 }
     ItemPath:
       name: item
       in: path
@@ -886,6 +892,45 @@ components:
           schema:
             type: string
   schemas:
+    CourseSchedule:
+      type: array
+      nullable: true
+      items:
+        type: object
+        additionalProperties: false
+        required: [weekday, period]
+        properties:
+          weekday: { type: integer, minimum: 1, maximum: 7 }
+          period: { type: string, minLength: 1, maxLength: 64 }
+          room: { type: string, maxLength: 128 }
+    CourseRequest:
+      type: object
+      additionalProperties: false
+      required: [name, type, difficulty, semester_id, credits, start_at, end_at]
+      properties:
+        name: { type: string, minLength: 1 }
+        description: { type: string }
+        type: { type: integer, enum: [1, 2, 3, 4] }
+        difficulty: { type: integer, enum: [1, 2, 3, 4] }
+        cover_ref: { type: string }
+        semester_id: { $ref: "#/components/schemas/SnowflakeID" }
+        credits: { type: number, minimum: 0, maximum: 99 }
+        schedule: { $ref: "#/components/schemas/CourseSchedule" }
+        start_at: { type: string, format: date-time }
+        end_at: { type: string, format: date-time }
+    TenantConfigRequest:
+      type: object
+      additionalProperties: false
+      required: [display_name, enabled_modules, auth_mode, enable_activation_code]
+      properties:
+        display_name: { type: string }
+        enabled_modules:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: { type: string, enum: [teaching, experiment, contest, sim, grade] }
+        auth_mode: { type: integer, enum: [1, 2, 3] }
+        enable_activation_code: { type: boolean }
     SandboxWorkspaceFileWriteRequest:
       type: object
       required: [content_base64, expected_revision]
@@ -921,10 +966,13 @@ components:
     BattleEntryRequest:
       type: object
       additionalProperties: false
-      required: [problem_id, sandbox_id, role]
+      required: [problem_seq, sandbox_id, role]
       properties:
-        problem_id:
-          $ref: "#/components/schemas/SnowflakeID"
+        problem_seq:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 2147483647
         sandbox_id:
           $ref: "#/components/schemas/SnowflakeID"
           description: 当前参赛队伍已获授权的本题实操环境。
@@ -940,6 +988,48 @@ components:
         workspace_revision:
           type: integer
           minimum: 0
+    AssignmentLatePenalty:
+      description: 迟交策略为扣分时显式选择 points 或 percent，允许零值和小数；其他策略使用空对象。扣分向上取整，总分最低为零。
+      oneOf:
+        - type: object
+          additionalProperties: false
+          maxProperties: 0
+        - type: object
+          additionalProperties: false
+          required: [points]
+          properties:
+            points: { type: number, minimum: 0, maximum: 2147483647 }
+        - type: object
+          additionalProperties: false
+          required: [percent]
+          properties:
+            percent: { type: number, minimum: 0, maximum: 100 }
+    GradeWarningRules:
+      type: object
+      additionalProperties: false
+      required: [fail_count, min_gpa]
+      properties:
+        fail_count: { type: integer, format: int32, minimum: 0, maximum: 2147483647, description: 挂科门数阈值，零表示停用此项。 }
+        min_gpa: { type: number, minimum: 0, maximum: 4, description: 最低 GPA 阈值，零表示停用此项。 }
+    GradeLevelConfigRequest:
+      type: object
+      additionalProperties: false
+      required: [name, mapping, warning_rules]
+      properties:
+        name: { type: string, minLength: 1 }
+        mapping:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [min, grade, gpa]
+            properties:
+              min: { type: number, minimum: 0, maximum: 100 }
+              grade: { type: string, minLength: 1 }
+              gpa: { type: number, minimum: 0, maximum: 4 }
+        warning_rules: { $ref: "#/components/schemas/GradeWarningRules" }
+        is_default: { type: boolean }
     ObjectPayload:
       type: object
       additionalProperties: true

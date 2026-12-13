@@ -49,12 +49,6 @@ POLICY_CONTROLLER_WEBHOOK_TIMEOUT_SECONDS := 30
 POLICY_CONTROLLER_WEBHOOK_REPLICAS := 2
 POLICY_CONTROLLER_WEBHOOK_CPU_REQUEST := 200m
 POLICY_CONTROLLER_WEBHOOK_CPU_LIMIT := 500m
-# gVisor 节点运行时使用对象版本与 SHA512 双重固定,禁止跟随 latest 内容漂移。
-GVISOR_RUNSC_URL := https://storage.googleapis.com/gvisor/releases/release/20260817.0/x86_64/runsc?generation=1787184197271930
-GVISOR_RUNSC_SHA512 := 84936438d583ec976800f464e75a83e1515f0890b451b9b4db219c4472b54ca9b106a6772ee683f1e64cce2128871d7637b14d800591f8451b8137f6c39fb2ef
-GVISOR_SHIM_URL := https://storage.googleapis.com/gvisor/releases/release/20260817.0/x86_64/containerd-shim-runsc-v1?generation=1787184196456562
-GVISOR_SHIM_SHA512 := b60d1c418b841ab046951cc7a91f490a221198fbe81ec55dc364432578fddd44e97063793ce6651be397af2f64ec47170dff77a45db277819c3fb08fec9f3ced
-
 .NOTPARALLEL: dev-up dev-start dev-refresh dev-stop
 
 .PHONY: help
@@ -88,15 +82,15 @@ cilium-cluster-up: ## 创建或修复无默认 CNI 集群,安装并验收生产�
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Up
 
 .PHONY: cilium-cluster-start
-cilium-cluster-start: docker-runtime-ready ## 恢复现有 Cilium 集群与外部 HTTPS 入口,不重复安装或数据面验收
+cilium-cluster-start: ## 恢复现有 Cilium 集群、隔离运行时与外部 HTTPS 入口
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Start
 
 .PHONY: cilium-cluster-check
-cilium-cluster-check: docker-runtime-ready ## 校验 Cilium 独占状态、正式镜像和真实 NetworkPolicy 数据面
+cilium-cluster-check: ## 校验隔离运行时、Cilium 正式镜像和真实 NetworkPolicy 数据面
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Check
 
 .PHONY: cilium-edge-up
-cilium-edge-up: docker-runtime-ready ## 将外部 canonical HTTPS 入口连接到 Cilium 集群
+cilium-edge-up: ## 校验隔离运行时后连接外部 canonical HTTPS 入口
 	powershell -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Edge
 
 .PHONY: cilium-cluster-down
@@ -111,7 +105,7 @@ cilium-cluster-stop: ## 暂停项目 Kind 节点,保留数据库进程、volume 
 # Applied only by shared component recipes, not exported to Cilium or Harbor bootstrap.
 dev-up dev-refresh: override local-component-target := $(with-runtime-kubeconfig)
 dev-up: override component-kubeconfig = $(runtime-kubeconfig)
-dev-up: acceptance-image-preflight ingress-install-inputs external-secrets-install-inputs cilium-cluster-up context-check gvisor-up gvisor-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 拉起平台，应用就绪后初始化验收夹具
+dev-up: acceptance-image-preflight ingress-install-inputs external-secrets-install-inputs cilium-cluster-up context-check ingress-up metrics-up policy-controller-up registry-pull-secret-bootstrap external-secrets-up secret-source-up registry-pull-secret-sync release-acceptance-seed generated-config-gc cilium-edge-up ## 拉起平台，应用就绪后初始化验收夹具
 	@echo "环境就绪。前端: https://www.chaimir.io (需将 www.chaimir.io 指向 127.0.0.1 并信任 config/chaimir-tls/tls.crt)"
 
 .PHONY: dev-start
@@ -288,52 +282,12 @@ snapshot-check: ## 检查集群是否具备 M2 快照前置能力(CRD/controller
 
 # ---- gVisor 隔离运行时(沙箱强制) ----
 .PHONY: gvisor-up
-gvisor-up: runtime-kubeconfig-check ## 在自管 Kind 节点安装固定 gVisor 二进制并注册 containerd 运行时
-	@set -euo pipefail; \
-	nodes=$$($(runtime-file-kubectl) get nodes -o jsonpath='{.items[*].metadata.name}'); \
-	needs_install=0; \
-	for node in $$nodes; do \
-		if ! docker exec $$node bash -c "printf '%s  /usr/local/bin/runsc\n%s  /usr/local/bin/containerd-shim-runsc-v1\n' '$(GVISOR_RUNSC_SHA512)' '$(GVISOR_SHIM_SHA512)' | sha512sum -c - >/dev/null && grep -q 'containerd.runtimes.runsc' /etc/containerd/config.toml"; then \
-			needs_install=1; \
-			break; \
-		fi; \
-	done; \
-	if [ $$needs_install -eq 0 ]; then \
-		echo "全部节点的 gVisor 二进制与 containerd 配置已匹配固定版本。"; \
-	else \
-		tmp=$$(mktemp -d); \
-		trap 'rm -rf "$$tmp"' EXIT; \
-		echo "下载并校验固定对象版本的 runsc 与 containerd shim..."; \
-		curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 20 --max-time 900 -o $$tmp/runsc '$(GVISOR_RUNSC_URL)'; \
-		curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors --connect-timeout 20 --max-time 900 -o $$tmp/containerd-shim-runsc-v1 '$(GVISOR_SHIM_URL)'; \
-		printf '%s  runsc\n' '$(GVISOR_RUNSC_SHA512)' > $$tmp/runsc.sha512; \
-		printf '%s  containerd-shim-runsc-v1\n' '$(GVISOR_SHIM_SHA512)' > $$tmp/containerd-shim-runsc-v1.sha512; \
-		( cd $$tmp && sha512sum -c runsc.sha512 && sha512sum -c containerd-shim-runsc-v1.sha512 ) \
-			|| { echo "runsc/shim 校验和不匹配,已中止安装。"; exit 1; }; \
-		chmod +x $$tmp/runsc $$tmp/containerd-shim-runsc-v1; \
-		for node in $$nodes; do \
-			echo "==> 节点 $$node 安装 gVisor"; \
-			docker cp $$tmp/runsc $$node:/usr/local/bin/runsc; \
-			docker cp $$tmp/containerd-shim-runsc-v1 $$node:/usr/local/bin/containerd-shim-runsc-v1; \
-			docker exec $$node bash -c 'set -e; chmod +x /usr/local/bin/runsc /usr/local/bin/containerd-shim-runsc-v1; grep -q "containerd.runtimes.runsc" /etc/containerd/config.toml || printf "\n        [plugins.\"io.containerd.grpc.v1.cri\".containerd.runtimes.runsc]\n          runtime_type = \"io.containerd.runsc.v1\"\n" >> /etc/containerd/config.toml; systemctl restart containerd'; \
-		done; \
-	fi; \
-	$(runtime-file-kubectl) wait --for=condition=Ready nodes --all --timeout=180s; \
-	$(runtime-file-kubectl) apply -k components/gvisor; \
-	echo "gVisor 节点运行时安装完成,运行 make gvisor-check 验证。"
+gvisor-up: ## 使用集群生命周期入口修复并实测全部项目节点
+	$(metadata-shell) -NoProfile -ExecutionPolicy Bypass -File $(CILIUM_CLUSTER_SCRIPT) -Action Gvisor
 
 .PHONY: gvisor-check
-gvisor-check: component-kubeconfig-check ## 校验 RuntimeClass 就绪并起一个 gVisor 测试 Pod 验证内核隔离
-	$(with-component-kubeconfig) kubectl get runtimeclass gvisor
-	$(with-component-kubeconfig) kubectl -n kube-system delete pod gvisor-check --ignore-not-found --wait=true
-	@output=$$($(with-component-kubeconfig) kubectl -n kube-system run gvisor-check --rm -i --restart=Never --image=$(chain-tools-image) \
-		--overrides='{"spec":{"runtimeClassName":"gvisor","imagePullSecrets":[{"name":"chaimir-harbor-pull"}]}}' -- dmesg) || { \
-		status=$$?; printf '%s\n' "$$output" >&2; exit "$$status"; \
-	}; \
-	grep -E '^\[[[:space:]]*[0-9]+\.[0-9]+\][[:space:]]+Starting gVisor\.\.\.[[:space:]]*$$' <<< "$$output" || { \
-		echo "未检测到 gVisor 内核启动标识,请确认节点已装 runsc" >&2; exit 1; \
-	}; \
-	echo "gVisor 隔离生效"
+gvisor-check: component-kubeconfig-check ## 在明确选择的集群逐节点验证真实工作区隔离
+	$(metadata-shell) -NoProfile -ExecutionPolicy Bypass -File scripts/gvisor-check.ps1 -KubeconfigPath "$(component-kubeconfig)"
 
 # ---- Sigstore policy-controller ----
 .PHONY: policy-controller-up
@@ -407,7 +361,7 @@ supply-chain-image-input-check: ## 校验并解析容器化供应链工具的不
 supply-chain-tools-pull: supply-chain-image-input-check ## 拉取容器化 Trivy/Cosign/Helm 工具镜像
 	@set -e; \
 	for attempt in 1 2 3; do \
-		$(SUPPLY_CHAIN_COMPOSE) pull --policy missing trivy cosign helm && exit 0; \
+		$(SUPPLY_CHAIN_COMPOSE) pull --policy missing trivy cosign skopeo helm && exit 0; \
 		if [ $$attempt -eq 3 ]; then echo "固定摘要工具镜像拉取失败,已完成 3 次尝试。"; exit 1; fi; \
 		echo "工具镜像拉取失败,5 秒后进行第 $$((attempt + 1)) 次尝试..."; \
 		sleep 5; \
@@ -417,11 +371,26 @@ supply-chain-tools-pull: supply-chain-image-input-check ## 拉取容器化 Trivy
 supply-chain-tools-check: supply-chain-image-input-check ## 通过 Docker 容器检查 Trivy/Cosign/Helm 可执行
 	$(SUPPLY_CHAIN_COMPOSE) run --rm trivy --version
 	$(SUPPLY_CHAIN_COMPOSE) run --rm cosign version
+	$(SUPPLY_CHAIN_COMPOSE) run --rm skopeo --version
 	$(SUPPLY_CHAIN_COMPOSE) run --rm helm version
 
+.PHONY: harbor-sources
+harbor-sources: ## 重放并核验 Harbor 候选源码，退出时回收暂存目录
+	python scripts/prepare-harbor-sources.py
+
 .PHONY: harbor-up
+.PHONY: harbor-bootstrap
+harbor-bootstrap: supply-chain-image-input-check supply-chain-secret-check ## 生成、扫描、签名并验签 Harbor 固定版本 OCI 引导证据
+	@set -e; \
+	for attempt in 1 2 3; do \
+		$(SUPPLY_CHAIN_COMPOSE) pull --policy missing trivy cosign skopeo && exit 0; \
+		if [ $$attempt -eq 3 ]; then echo "Harbor 引导工具镜像拉取失败,已完成 3 次尝试。"; exit 1; fi; \
+		echo "Harbor 引导工具镜像拉取失败,5 秒后重试..."; sleep 5; \
+	done
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-harbor-bootstrap.ps1 -ConfigPath "$(SUPPLY_CHAIN_CONFIG)" -SecretPath "$(SUPPLY_CHAIN_SECRET_FILE)"
+
 .NOTPARALLEL: harbor-up
-harbor-up: supply-chain-image-input-check supply-chain-secret-check ## 验证已签名 bootstrap bundle 后经容器化 Helm 安装固定 Harbor chart
+harbor-up: supply-chain-image-input-check supply-chain-secret-check ## 验证已签名组件证据并经容器化 Helm 安装固定 Harbor chart
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ensure-harbor-database-password.ps1 -SecretPath "$(SUPPLY_CHAIN_SECRET_FILE)"
 	@test -n "$$(sed -n 's/^HARBOR_ADMIN_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_ADMIN_PASSWORD"; exit 1; }
 	@test -n "$$(sed -n 's/^HARBOR_DATABASE_PASSWORD=//p' $(SUPPLY_CHAIN_SECRET_FILE))" || { echo "请先在 $(SUPPLY_CHAIN_SECRET_FILE) 填写 HARBOR_DATABASE_PASSWORD"; exit 1; }

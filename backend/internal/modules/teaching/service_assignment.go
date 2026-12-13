@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
@@ -38,7 +37,7 @@ func (s *Service) CreateAssignment(ctx context.Context, courseID int64, req Assi
 	assignment := Assignment{ID: s.ids.Generate(), TenantID: id.TenantID, CourseID: courseID, Title: req.Title, ChapterID: req.ChapterID.Int64(), DueAt: due, MaxAttempts: req.MaxAttempts, LatePolicy: req.LatePolicy, LatePenalty: req.LatePenalty, Status: AssignmentStatusDraft}
 	items := make([]AssignmentItem, 0, len(req.Items))
 	for _, item := range req.Items {
-		items = append(items, AssignmentItem{ID: s.ids.Generate(), TenantID: id.TenantID, AssignmentID: assignment.ID, ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, Seq: item.Seq})
+		items = append(items, AssignmentItem{TenantID: id.TenantID, AssignmentID: assignment.ID, ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, Seq: item.Seq})
 	}
 	var out AssignmentDetailDTO
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
@@ -106,7 +105,7 @@ func (s *Service) UpdateAssignment(ctx context.Context, assignmentID int64, req 
 		}
 		next := make([]AssignmentItem, 0, len(req.Items))
 		for _, item := range req.Items {
-			next = append(next, AssignmentItem{ID: s.ids.Generate(), TenantID: id.TenantID, AssignmentID: assignmentID, ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, Seq: item.Seq})
+			next = append(next, AssignmentItem{TenantID: id.TenantID, AssignmentID: assignmentID, ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, Seq: item.Seq})
 		}
 		items, err = tx.ReplaceAssignmentItems(ctx, id.TenantID, assignmentID, next)
 		if err != nil {
@@ -291,7 +290,7 @@ func (s *Service) SaveDraft(ctx context.Context, assignmentID int64, req DraftRe
 		if err := validateAssignmentAnswers(items, faces, req.Content); err != nil {
 			return err
 		}
-		draft, err = tx.UpsertDraft(ctx, SubmissionDraft{ID: s.ids.Generate(), TenantID: id.TenantID, AssignmentID: assignmentID, StudentID: id.AccountID, Content: req.Content})
+		draft, err = tx.UpsertDraft(ctx, SubmissionDraft{TenantID: id.TenantID, AssignmentID: assignmentID, StudentID: id.AccountID, Content: req.Content})
 		return err
 	}); err != nil {
 		return DraftSaveDTO{}, mapAssignmentError(err)
@@ -306,6 +305,7 @@ func (s *Service) GetDraft(ctx context.Context, assignmentID int64) (DraftDTO, e
 		return DraftDTO{}, err
 	}
 	var draft SubmissionDraft
+	exists := false
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		assignment, err := tx.GetAssignment(ctx, id.TenantID, assignmentID)
 		if err != nil {
@@ -322,11 +322,12 @@ func (s *Service) GetDraft(ctx context.Context, assignmentID int64) (DraftDTO, e
 			draft = SubmissionDraft{TenantID: id.TenantID, AssignmentID: assignmentID, StudentID: id.AccountID, Content: map[string]any{}}
 			return nil
 		}
+		exists = err == nil
 		return err
 	}); err != nil {
 		return DraftDTO{}, mapAssignmentError(err)
 	}
-	if draft.ID == 0 {
+	if !exists {
 		return DraftDTO{AssignmentID: ids.ID(assignmentID), StudentID: ids.ID(id.AccountID), Content: map[string]any{}, Exists: false}, nil
 	}
 	return draftDTO(draft)
@@ -356,10 +357,6 @@ func (s *Service) SubmitAssignment(ctx context.Context, assignmentID int64, req 
 		if err != nil {
 			return err
 		}
-		course, err := tx.GetCourse(ctx, id.TenantID, assignment.CourseID)
-		if err != nil {
-			return err
-		}
 		if assignment.Status != AssignmentStatusPublished {
 			return apperr.ErrTeachingAssignmentStateInvalid
 		}
@@ -373,7 +370,8 @@ func (s *Service) SubmitAssignment(ctx context.Context, assignmentID int64, req 
 		if attempts >= int64(assignment.MaxAttempts) {
 			return apperr.ErrTeachingSubmissionLimitExceeded
 		}
-		isLate, err := applyLatePolicy(assignment, timex.Now())
+		submittedAt := timex.Now()
+		isLate, err := applyLatePolicy(assignment, submittedAt)
 		if err != nil {
 			return err
 		}
@@ -388,41 +386,28 @@ func (s *Service) SubmitAssignment(ctx context.Context, assignmentID int64, req 
 		if err := validateAssignmentAnswers(items, faces, req.Answers); err != nil {
 			return err
 		}
-		manualMaxScore := int32(0)
-		autoMaxScore := int32(0)
-		for _, item := range items {
-			if jsonx.StringValue(faces[item.ID].Body["q_type"]) == "short_answer" {
-				manualMaxScore += item.Score
-			} else {
-				autoMaxScore += item.Score
-			}
-		}
-		contentRef := map[string]any{"answers": req.Answers, "manual_max_score": manualMaxScore, "auto_max_score": autoMaxScore}
-		status := SubmissionStatusPending
-		if autoMaxScore > 0 {
-			status = SubmissionStatusSubmitted
-		}
+		contentRef := map[string]any{"answers": req.Answers}
 		attemptNo, attemptOK := intx.Int64ToInt32(attempts + 1)
 		if !attemptOK || attemptNo <= 0 {
 			return apperr.ErrTeachingSubmissionLimitExceeded
 		}
-		sub, err := tx.CreateSubmission(ctx, Submission{ID: s.ids.Generate(), TenantID: id.TenantID, AssignmentID: assignmentID, StudentID: id.AccountID, AttemptNo: attemptNo, ContentRef: contentRef, IsLate: isLate, Status: status})
+		sub, err := tx.CreateSubmission(ctx, Submission{ID: s.ids.Generate(), TenantID: id.TenantID, AssignmentID: assignmentID, StudentID: id.AccountID, AttemptNo: attemptNo, ContentRef: contentRef, IsLate: isLate, SubmittedAt: submittedAt})
 		if err != nil {
 			return err
 		}
 		for _, item := range items {
-			if jsonx.StringValue(faces[item.ID].Body["q_type"]) == "short_answer" {
+			if jsonx.StringValue(faces[item.ItemID].Body["q_type"]) == "short_answer" {
 				continue
 			}
-			extra := map[string]any{}
-			if answer, exists := req.Answers[ids.Format(item.ID)]; exists {
-				extra["student_answer"] = answer
-			}
-			if _, err := tx.CreateJudgeOutbox(ctx, JudgeOutbox{ID: s.ids.Generate(), TenantID: id.TenantID, SubmissionID: sub.ID, AssignmentItemID: item.ID, AssignmentID: assignmentID, SourceOwnerID: course.TeacherID, SourceCourseID: assignment.CourseID, SourceScope: "teaching", StudentID: id.AccountID, ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, ExtraInput: extra, SourceRef: sourceRefForSubmissionItem(sub.ID, item.ID)}); err != nil {
+			if _, err := tx.CreateJudgeOutbox(ctx, JudgeOutbox{TenantID: id.TenantID, SubmissionID: sub.ID, AssignmentItemSeq: item.Seq, AssignmentID: assignmentID}); err != nil {
 				return err
 			}
 		}
 		if err := tx.DeleteDraft(ctx, id.TenantID, assignmentID, id.AccountID); err != nil && !db.IsNoRows(err) {
+			return err
+		}
+		sub, err = tx.ReadSubmission(ctx, id.TenantID, sub.ID)
+		if err != nil {
 			return err
 		}
 		out, err = submissionDTO(sub)
@@ -457,7 +442,7 @@ func (s *Service) GradeSubmission(ctx context.Context, submissionID int64, req G
 		if err != nil {
 			return err
 		}
-		manualMaxScore := manualMaximumScore(current.ContentRef)
+		manualMaxScore := current.ManualMaxScore
 		if manualMaxScore <= 0 || score < 0 || score > manualMaxScore {
 			return apperr.ErrTeachingSubmissionInvalid
 		}
@@ -471,12 +456,7 @@ func (s *Service) GradeSubmission(ctx context.Context, submissionID int64, req G
 		if err := tx.EnsureCourseGradesWritable(ctx, id.TenantID, assignment.CourseID); err != nil {
 			return err
 		}
-		current.ManualScore = &score
-		final, err := finalAssignmentScore(assignment, current)
-		if err != nil {
-			return err
-		}
-		sub, err = tx.UpdateSubmissionManualGrade(ctx, id.TenantID, submissionID, score, final, req.Comment)
+		sub, err = tx.UpdateSubmissionManualGrade(ctx, id.TenantID, submissionID, score, req.Comment)
 		if err != nil {
 			return err
 		}
@@ -631,17 +611,17 @@ func (s *Service) RunJudgeOutboxOnce(ctx context.Context, tenantID int64) error 
 	}
 	var failures error
 	for _, item := range outboxes {
-		_, err := s.judge.SubmitJudgeTask(ctx, contracts.JudgeSubmitRequest{TenantID: item.TenantID, ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, SubmitterTenantID: item.TenantID, SubmitterID: item.StudentID, SourceRef: item.SourceRef, SourceOwnerID: item.SourceOwnerID, SourceCourseID: item.SourceCourseID, SourceScope: item.SourceScope, SandboxMode: contracts.JudgeSandboxModeFresh, ExtraInput: item.ExtraInput, Priority: 5})
+		_, err := s.judge.SubmitJudgeTask(ctx, contracts.JudgeSubmitRequest{TenantID: item.TenantID, ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, SubmitterTenantID: item.TenantID, SubmitterID: item.StudentID, SourceRef: item.SourceRef, SourceOwnerID: item.SourceOwnerID, SourceCourseID: item.SourceCourseID, SourceScope: contracts.JudgeSourceScopeTeaching, SandboxMode: contracts.JudgeSandboxModeFresh, ExtraInput: item.ExtraInput, Priority: 5})
 		if err != nil {
 			retryErr := s.store.TenantTx(ctx, item.TenantID, func(ctx context.Context, tx TxStore) error {
-				_, retryErr := tx.RetryJudgeOutbox(ctx, item.TenantID, item.ID, maxAttempts, safeStoredError(ctx, err), item.LeaseToken)
+				_, retryErr := tx.RetryJudgeOutbox(ctx, item.TenantID, item.SourceRef, maxAttempts, safeStoredError(ctx, err), item.LeaseToken)
 				return retryErr
 			})
 			failures = errors.Join(failures, err, retryErr)
 			continue
 		}
 		if err := s.store.TenantTx(ctx, item.TenantID, func(ctx context.Context, tx TxStore) error {
-			_, err := tx.CompleteJudgeOutbox(ctx, item.TenantID, item.ID, item.LeaseToken)
+			_, err := tx.CompleteJudgeOutbox(ctx, item.TenantID, item.SourceRef, item.LeaseToken)
 			return err
 		}); err != nil {
 			failures = errors.Join(failures, err)
@@ -670,6 +650,13 @@ func (s *Service) HandleJudgeCompleted(ctx context.Context, event contracts.Judg
 		if err != nil {
 			return err
 		}
+		lockedAssignment, err := tx.GetAssignment(ctx, event.TenantID, current.AssignmentID)
+		if err != nil {
+			return err
+		}
+		if err := tx.EnsureCourseGradesWritable(ctx, event.TenantID, lockedAssignment.CourseID); err != nil {
+			return err
+		}
 		if _, err := tx.MarkJudgeOutboxResult(ctx, event.TenantID, event.SourceRef, event.Score, event.FinishedAt); err != nil {
 			// 完成时间早于已记录结果的过期事件不写入,也不重新结算
 			if db.IsNoRows(err) {
@@ -677,32 +664,15 @@ func (s *Service) HandleJudgeCompleted(ctx context.Context, event contracts.Judg
 			}
 			return err
 		}
-		outboxes, err := tx.ListJudgeOutboxBySubmission(ctx, event.TenantID, current.ID)
+		sub, err = tx.ReadSubmission(ctx, event.TenantID, current.ID)
 		if err != nil {
 			return err
 		}
-		total, allDone := aggregateCompletedAutoScore(outboxes)
-		if !allDone {
+		if sub.AutoScore == nil {
 			return nil
 		}
-		assignment, err := tx.GetAssignment(ctx, event.TenantID, current.AssignmentID)
-		if err != nil {
-			return err
-		}
-		if err := tx.EnsureCourseGradesWritable(ctx, event.TenantID, assignment.CourseID); err != nil {
-			return err
-		}
-		current.AutoScore = &total
-		final, err := finalAssignmentScore(assignment, current)
-		if err != nil {
-			return err
-		}
-		sub, err = tx.UpdateSubmissionAutoScore(ctx, event.TenantID, current.ID, total, final)
-		if err != nil {
-			return err
-		}
 		if sub.FinalScore != nil {
-			return s.enqueueTeachingGradeEventOutbox(ctx, tx, event.TenantID, assignment.CourseID, sub.StudentID)
+			return s.enqueueTeachingGradeEventOutbox(ctx, tx, event.TenantID, lockedAssignment.CourseID, sub.StudentID)
 		}
 		return nil
 	}); err != nil {
@@ -723,15 +693,18 @@ func (s *Service) HandleJudgeFailed(ctx context.Context, event contracts.JudgeFa
 		if err != nil {
 			return err
 		}
+		lockedAssignment, err := tx.GetAssignment(ctx, event.TenantID, current.AssignmentID)
+		if err != nil {
+			return err
+		}
+		if err := tx.EnsureCourseGradesWritable(ctx, event.TenantID, lockedAssignment.CourseID); err != nil {
+			return err
+		}
 		if _, err := tx.MarkJudgeOutboxFailedResult(ctx, event.TenantID, event.SourceRef, event.Reason, event.FailedAt); err != nil {
 			// 完成时间早于已记录结果的过期失败事件不覆盖较新的结果
 			if db.IsNoRows(err) {
 				return nil
 			}
-			return err
-		}
-		_, err = tx.RevokeSubmissionAutoScore(ctx, event.TenantID, current.ID)
-		if err != nil {
 			return err
 		}
 		if current.FinalScore != nil {
@@ -754,22 +727,7 @@ func (s *Service) HandleJudgeFailed(ctx context.Context, event contracts.JudgeFa
 	return nil
 }
 
-// 执行失败不是答错，不能按零分结算。
-func aggregateCompletedAutoScore(outboxes []JudgeOutbox) (int32, bool) {
-	if len(outboxes) == 0 {
-		return 0, false
-	}
-	var total int32
-	for _, outbox := range outboxes {
-		if outbox.CompletedAt.IsZero() || strings.TrimSpace(outbox.LastError) != "" {
-			return 0, false
-		}
-		total += outbox.Score
-	}
-	return total, true
-}
-
-// refreshAssignmentUsageRefs 按作业来源替换 M5 内容引用集合,由 M5 幂等维护 usage_count。
+// refreshAssignmentUsageRefs 按作业来源幂等替换 M5 内容引用集合。
 func (s *Service) refreshAssignmentUsageRefs(ctx context.Context, tenantID int64, assignment Assignment, items []AssignmentItem) error {
 	refs := make([]contracts.ContentItemRef, 0, len(items))
 	for _, item := range items {
@@ -780,11 +738,6 @@ func (s *Service) refreshAssignmentUsageRefs(ctx context.Context, tenantID int64
 		return apperr.ErrTeachingAssignmentInvalid.WithCause(err)
 	}
 	return nil
-}
-
-// sourceRefForSubmissionItem 构造 M6 提交题目来源标识。
-func sourceRefForSubmissionItem(submissionID, assignmentItemID int64) string {
-	return fmt.Sprintf("teaching:%d:submission-item:%s-%s", timex.Now().Year(), ids.Format(submissionID), ids.Format(assignmentItemID))
 }
 
 // validateAssignmentItems 校验理论题锁定引用及 M5 定义的满分。
@@ -817,16 +770,16 @@ func validateTheoryQuestionFace(face contracts.ContentItemSnapshot) error {
 
 // validateAssignmentAnswers 拒绝其他作业题号及不符合锁定题型的答案。
 func validateAssignmentAnswers(items []AssignmentItem, faces map[int64]contracts.ContentItemSnapshot, answers map[string]any) error {
-	byID := make(map[string]AssignmentItem, len(items))
+	bySeq := make(map[string]AssignmentItem, len(items))
 	for _, item := range items {
-		byID[ids.Format(item.ID)] = item
+		bySeq[ids.Format(int64(item.Seq))] = item
 	}
-	for itemID, answer := range answers {
-		item, exists := byID[itemID]
+	for itemSeq, answer := range answers {
+		item, exists := bySeq[itemSeq]
 		if !exists {
 			return apperr.ErrTeachingSubmissionInvalid
 		}
-		face, exists := faces[item.ID]
+		face, exists := faces[item.ItemID]
 		if !exists || !validateTheoryStudentAnswer(answer, face.Body) {
 			return apperr.ErrTeachingSubmissionInvalid
 		}
@@ -845,7 +798,7 @@ func (s *Service) loadAssignmentQuestionFaces(ctx context.Context, tenantID int6
 		if err := validateTheoryQuestionFace(face); err != nil {
 			return nil, err
 		}
-		faces[item.ID] = face
+		faces[item.ItemID] = face
 	}
 	return faces, nil
 }

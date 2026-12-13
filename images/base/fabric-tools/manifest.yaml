@@ -21,9 +21,13 @@ upstream:
   source_sha256: dbcd31de33eeff358fe923d5cbb669b33cb653ef10ae2e6505555e372ae26d82
   reuse_policy: official-source-rebuild
 capabilities:
-  - fabric-tools
-  - peer
-  - channel-config
+  provides:
+    - name: fabric-tools
+      version: "1"
+    - name: peer
+      version: "1"
+    - name: channel-config
+      version: "1"
 ports: []
 security:
   run_as_non_root: true

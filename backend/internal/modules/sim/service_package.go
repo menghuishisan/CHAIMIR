@@ -126,9 +126,9 @@ func (s *Service) SubmitPackage(ctx context.Context, tenantID, accountID int64, 
 		ID: packageID, Code: req.Code, Version: req.Version, Name: req.Name, Category: req.Category,
 		Compute: ComputeIsolated, ScaleLimit: scale,
 		BundleKey: stored.ObjectRef, BundleHash: stored.BundleHash, Entry: stored.Entry,
-		BackendAdapter: s.packageRunnerCode, BackendConfig: map[string]any{},
-		InteractionSchema: stored.InteractionSchema, CodeTrace: stored.CodeTrace,
-		AuthorType: AuthorTeacher, AuthorID: accountID, Status: PackageStatusReviewing,
+		BackendAdapter:    s.packageRunnerCode,
+		InteractionSchema: stored.InteractionSchema,
+		AuthorType:        AuthorTeacher, AuthorID: accountID, Status: PackageStatusReviewing,
 	}
 	var out SimPackageSubmissionResponse
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
@@ -192,8 +192,8 @@ func (s *Service) UpdatePackage(ctx context.Context, tenantID, accountID, packag
 	pkg := Package{
 		ID: packageID, Name: req.Name, Category: req.Category, ScaleLimit: scale,
 		BundleKey: stored.ObjectRef, BundleHash: stored.BundleHash, Entry: stored.Entry,
-		InteractionSchema: stored.InteractionSchema, CodeTrace: stored.CodeTrace,
-		Status: PackageStatusReviewing,
+		InteractionSchema: stored.InteractionSchema,
+		Status:            PackageStatusReviewing,
 	}
 	var out SimPackageSubmissionResponse
 	var oldBundle string
@@ -371,7 +371,7 @@ func (s *Service) ApproveReview(ctx context.Context, reviewerID, reviewID int64)
 		if err := validateApprovalReport(review.PreviewReport, pkg); err != nil {
 			return err
 		}
-		if err := validateBackendAdapterConfig(pkg.Compute, pkg.BackendAdapter, pkg.BackendConfig, s.backends); err != nil {
+		if err := validateBackendAdapterAvailable(pkg.Compute, pkg.BackendAdapter, s.backends); err != nil {
 			return err
 		}
 		review, err = tx.CompleteReview(ctx, reviewID, ReviewApproved, reviewerID, "")
@@ -478,7 +478,7 @@ func (s *Service) RepublishPackage(ctx context.Context, packageID int64) (SimPac
 		if existing.Status != PackageStatusArchived {
 			return apperr.ErrSimPackageUnavailable
 		}
-		if err := validateBackendAdapterConfig(existing.Compute, existing.BackendAdapter, existing.BackendConfig, s.backends); err != nil {
+		if err := validateBackendAdapterAvailable(existing.Compute, existing.BackendAdapter, s.backends); err != nil {
 			return err
 		}
 		pkg, err := tx.UpdatePackageStatus(ctx, packageID, PackageStatusPublished)
@@ -510,7 +510,7 @@ func (s *Service) runnablePackage(ctx context.Context, tx TxStore, code, version
 	if _, err := computeText(pkg.Compute); err != nil {
 		return Package{}, err
 	}
-	if err := validateBackendAdapterConfig(pkg.Compute, pkg.BackendAdapter, pkg.BackendConfig, s.backends); err != nil {
+	if err := validateBackendAdapterAvailable(pkg.Compute, pkg.BackendAdapter, s.backends); err != nil {
 		return Package{}, err
 	}
 	return pkg, nil

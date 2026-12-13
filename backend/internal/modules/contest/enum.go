@@ -69,6 +69,17 @@ const (
 	BattleMatchStatusDone int16 = 3
 	// BattleMatchStatusFailed 表示对局失败。
 	BattleMatchStatusFailed int16 = 4
+	// BattleMatchStatusReplayed 表示因赛事安全暂停而被重放；不代表任何参赛者失败。
+	BattleMatchStatusReplayed int16 = 5
+)
+
+const (
+	// SolveSubmissionJudgeStatusPending 表示已绑定判题任务但尚未结算。
+	SolveSubmissionJudgeStatusPending int16 = 1
+	// SolveSubmissionJudgeStatusDone 表示判题任务已成功完成。
+	SolveSubmissionJudgeStatusDone int16 = 2
+	// SolveSubmissionJudgeStatusFailed 表示判题任务以失败或取消终结。
+	SolveSubmissionJudgeStatusFailed int16 = 3
 )
 
 const (
@@ -137,8 +148,6 @@ const (
 	VulnProblemStatusDraft int16 = 1
 	// VulnProblemStatusFinalized 表示已固化入 M5。
 	VulnProblemStatusFinalized int16 = 2
-	// VulnProblemStatusDiscarded 表示已废弃。
-	VulnProblemStatusDiscarded int16 = 3
 )
 
 const (

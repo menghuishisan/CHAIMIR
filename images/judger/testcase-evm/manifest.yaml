@@ -40,8 +40,10 @@ toolchain:
       executable: /usr/local/bin/solc-0.8.26
 capabilities:
   provides:
-    - judger
-    - evm-testcase-runner
+    - name: judger
+      version: "1"
+    - name: evm-testcase-runner
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one
@@ -107,6 +109,10 @@ selftest:
         - sh
         - -lc
         - 'set -eu; hardhat --version; forge --version; for version in 0.8.20 0.8.24 0.8.26; do case "$(/usr/local/bin/solc-${version} --version)" in *"Version: ${version}"*) ;; *) exit 1 ;; esac; done'
+  behavioral:
+    - name: offline-foundry-and-hardhat-evaluation
+      script: deploy/tests/testcase-evm-runtime.py
+      timeout_seconds: 900
 supply_chain:
   sbom: true
   trivy_required: true

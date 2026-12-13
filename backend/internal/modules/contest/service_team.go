@@ -53,7 +53,7 @@ func (s *Service) Signup(ctx context.Context, contestID int64, req SignupRequest
 			if err != nil {
 				return err
 			}
-			if _, err = tx.AddTeamMember(ctx, TeamMember{ID: s.ids.Generate(), TenantID: organizerTenantID, TeamID: team.ID, AccountID: id.AccountID, MemberTenantID: id.TenantID, IsLeader: true}); err != nil {
+			if _, err = tx.AddTeamMember(ctx, TeamMember{TenantID: organizerTenantID, TeamID: team.ID, AccountID: id.AccountID, MemberTenantID: id.TenantID, IsLeader: true}); err != nil {
 				return err
 			}
 		}
@@ -106,7 +106,7 @@ func (s *Service) JoinTeam(ctx context.Context, contestID int64, req JoinTeamReq
 		if team.Status != TeamStatusBuilding {
 			return apperr.ErrContestTeamInvalid
 		}
-		if _, err = tx.AddTeamMember(ctx, TeamMember{ID: s.ids.Generate(), TenantID: organizerTenantID, TeamID: team.ID, AccountID: id.AccountID, MemberTenantID: id.TenantID, IsLeader: false}); err != nil {
+			if _, err = tx.AddTeamMember(ctx, TeamMember{TenantID: organizerTenantID, TeamID: team.ID, AccountID: id.AccountID, MemberTenantID: id.TenantID, IsLeader: false}); err != nil {
 			return err
 		}
 		team, err = tx.GetTeam(ctx, organizerTenantID, team.ID)
@@ -160,8 +160,12 @@ func (s *Service) LockTeam(ctx context.Context, teamID int64) (TeamDTO, error) {
 		if err != nil {
 			return err
 		}
-		if _, err := tx.GetContestForUpdate(ctx, organizerTenantID, current.ContestID); err != nil {
+		contest, err := tx.GetContestForUpdate(ctx, organizerTenantID, current.ContestID)
+		if err != nil {
 			return err
+		}
+		if contest.SafetyPaused {
+			return apperr.ErrContestStateInvalid
 		}
 		if !isTeamLeader(id.TenantID, id.AccountID, current) {
 			return apperr.ErrContestTeamAccessDenied

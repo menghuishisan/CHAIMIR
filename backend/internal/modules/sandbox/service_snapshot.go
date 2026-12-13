@@ -11,24 +11,19 @@ import (
 	"chaimir/pkg/apperr"
 )
 
-// persistSandboxSnapshot 在同一租户事务中登记快照引用及其技术事件。
+// persistSandboxSnapshot 在同一租户事务中登记快照引用。
 // 数据库明确回滚时只补偿本次新建对象,提交结果不明时保留对象,等待权威数据库状态核对。
 type sandboxSnapshotCompensator interface {
 	CompensateSandboxSnapshot(context.Context, CreateSandboxPlan, SnapshotResult) error
 }
 
-func (s *Service) persistSandboxSnapshot(ctx context.Context, sb Sandbox, plan CreateSandboxPlan, result SnapshotResult, after func(TxStore) error) (Sandbox, error) {
+func (s *Service) persistSandboxSnapshot(ctx context.Context, sb Sandbox, plan CreateSandboxPlan, result SnapshotResult) (Sandbox, error) {
 	var saved Sandbox
 	err := s.store.TenantTx(ctx, sb.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
 		saved, err = tx.UpdateSandboxSnapshot(ctx, sb.TenantID, sb.ID, sb.resourceLeaseToken, result.Ref, result.Domains, timex.Now(), sb.SnapshotExpireAt)
 		if err != nil {
 			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if after != nil {
-			if err := after(tx); err != nil {
-				return err
-			}
 		}
 		return nil
 	})

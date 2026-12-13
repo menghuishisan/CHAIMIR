@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
@@ -44,19 +43,16 @@ func (s *Service) CreateCheatRecord(ctx context.Context, contestID int64, req Ch
 		if err != nil {
 			return err
 		}
-		switch item.Action {
-		case CheatActionPenalty:
-			if contest.Mode == ContestModeSolve {
-				err = s.refreshTeamRank(ctx, tx, id.TenantID, contestID, item.TeamID)
-			} else {
-				penalty, _ := jsonx.Float64FromAnyOK(item.Evidence["penalty_score"])
-				err = s.applyBattlePenalty(ctx, tx, id.TenantID, contestID, item.TeamID, penalty)
+		if item.Action == CheatActionPenalty && contest.Mode == ContestModeBattle {
+			penalty, _ := jsonx.Float64FromAnyOK(item.Evidence["penalty_score"])
+			if err := s.applyBattlePenalty(ctx, tx, id.TenantID, contestID, item.TeamID, penalty); err != nil {
+				return err
 			}
-		case CheatActionDisqualify:
-			err = tx.RefreshContestRanks(ctx, id.TenantID, contestID)
 		}
-		if err != nil {
-			return err
+		if item.Action == CheatActionPenalty || item.Action == CheatActionDisqualify {
+			if err := tx.MarkLeaderboardPending(ctx, id.TenantID, contestID); err != nil {
+				return err
+			}
 		}
 		return s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "contest.cheat.record", auditTargetCheatRecord, item.ID, map[string]any{"contest_id": contestID, "team_id": req.TeamID})
 	}); err != nil {
@@ -103,7 +99,7 @@ func (s *Service) ListCheatRecords(ctx context.Context, contestID int64, page, s
 }
 
 // ListCheatSuspects 按 M3 指纹服务读取疑似相似提交线索。
-func (s *Service) ListCheatSuspects(ctx context.Context, contestID, problemID int64, codeHash, excludeSourceRef string, threshold float64) ([]CheatSuspectDTO, error) {
+func (s *Service) ListCheatSuspects(ctx context.Context, contestID int64, problemSeq int32, codeHash, excludeSourceRef string, threshold float64) ([]CheatSuspectDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, err
@@ -120,14 +116,14 @@ func (s *Service) ListCheatSuspects(ctx context.Context, contestID, problemID in
 		if err := validateCheatReviewContestStatus(contest.Status); err != nil {
 			return err
 		}
-		problem, err = tx.GetContestProblem(ctx, id.TenantID, problemID)
+		problem, err = tx.GetContestProblem(ctx, id.TenantID, contestID, problemSeq)
 		if err != nil {
 			return err
 		}
 		if problem.ContestID != contestID {
 			return apperr.ErrContestCheatInvalid
 		}
-		sourceRefs, err = tx.ListSolveSubmissionSourceRefs(ctx, id.TenantID, contestID, problemID)
+		sourceRefs, err = tx.ListSolveSubmissionSourceRefs(ctx, id.TenantID, contestID, problemSeq)
 		return err
 	}); err != nil {
 		return nil, err
@@ -148,21 +144,9 @@ func (s *Service) ListCheatSuspects(ctx context.Context, contestID, problemID in
 
 // applyBattlePenalty 在赛事锁内对当前 ELO 扣分，罚分已在请求边界校验。
 func (s *Service) applyBattlePenalty(ctx context.Context, tx TxStore, tenantID, contestID, teamID int64, penalty float64) error {
-	rank, err := tx.GetLadderByTeam(ctx, tenantID, contestID, teamID)
+	score, err := s.battleRatingForTeam(ctx, tx, tenantID, contestID, teamID)
 	if err != nil {
-		if db.IsNoRows(err) {
-			rank = LadderRank{TenantID: tenantID, ContestID: contestID, TeamID: teamID, Score: s.cfg.BattleELOInitialScore}
-		} else {
-			return err
-		}
-	}
-	rank.ID = s.ids.Generate()
-	rank.Score -= penalty
-	if rank.Score < 0 {
-		rank.Score = 0
-	}
-	if _, err := tx.UpsertLadder(ctx, rank); err != nil {
 		return err
 	}
-	return tx.RefreshContestRanks(ctx, tenantID, contestID)
+	return tx.SetBattleRating(ctx, BattleRating{TenantID: tenantID, ContestID: contestID, TeamID: teamID, Score: max(score-penalty, 0)})
 }

@@ -126,6 +126,7 @@ export default function PlatformSimulationsPage() {
     items: list,
     currentId: selected?.id,
     onSelect: setSelectedId,
+    getId: (item) => item.id,
     isPending: (item: SimPackageReview) => item.result === SIM_REVIEW_RESULT.PENDING,
   })
 
@@ -231,9 +232,9 @@ export default function PlatformSimulationsPage() {
                             ? `${pkg.version} · ${simCategoryLabel(pkg.category)}`
                             : '场景已不存在'}{' '}
                           ·{' '}
-                          <span title={formatDateTime(review.created_at)}>
+                          <span title={formatDateTime(review.submitted_at)}>
                             {review.submitter_name ? `${review.submitter_name} · ` : ''}
-                            {formatRelativeOccurrence(review.created_at)}提交
+                            {formatRelativeOccurrence(review.submitted_at)}提交
                           </span>
                         </p>
                       </div>
@@ -336,9 +337,9 @@ function ReviewDetail({ review }: { review: SimPackageReview }) {
         dense
         items={[
           { term: '场景编码', description: pkg ? pkg.code : '—', mono: true },
-          { term: '提交时间', description: formatDateTime(review.created_at), mono: true },
-          ...(review.updated_at && review.result !== SIM_REVIEW_RESULT.PENDING
-            ? [{ term: '处理时间', description: formatDateTime(review.updated_at), mono: true }]
+          { term: '提交时间', description: formatDateTime(review.submitted_at), mono: true },
+          ...(review.reviewed_at && review.result !== SIM_REVIEW_RESULT.PENDING
+            ? [{ term: '处理时间', description: formatDateTime(review.reviewed_at), mono: true }]
             : []),
           ...(review.comment ? [{ term: '处理说明', description: review.comment }] : []),
         ]}
@@ -475,7 +476,7 @@ function GovernanceModal({ review, action, onClose, onDone }: GovernanceModalPro
             items={[
               { term: '场景', description: pkg ? `${pkg.name} · ${pkg.version}` : '—' },
               { term: '场景编码', description: pkg ? pkg.code : '—', mono: true },
-              { term: '提交时间', description: formatDateTime(review.created_at), mono: true },
+              { term: '提交时间', description: formatDateTime(review.submitted_at), mono: true },
             ]}
           />
 

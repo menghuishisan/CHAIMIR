@@ -76,8 +76,6 @@ export interface ContentCategory {
   parent_id?: SnowflakeID
   name: string
   sort: number
-  created_at: string
-  updated_at: string
 }
 
 export interface ContentCategoryRequest {
@@ -136,11 +134,9 @@ export interface Paper {
   gen_mode: PaperMode
   gen_criteria: PaperCriteria
   created_at: string
-  updated_at: string
 }
 
 interface PaperItemFace {
-  id: SnowflakeID
   code: string
   version: string
   score: number

@@ -54,8 +54,8 @@ func (a sandboxAPI) registerPlatformRoutes(g gin.IRouter) {
 	g.GET("/runtimes/:id", a.getRuntime)
 	g.POST("/runtimes", a.registerRuntime)
 	g.PATCH("/runtimes/:id", a.updateRuntime)
-	g.POST("/runtimes/:id/selftest", a.runRuntimeSelftest)
-	g.GET("/runtimes/:id/selftest", a.getRuntimeSelftest)
+	g.POST("/runtimes/:id/images/:img/selftest", a.runRuntimeSelftest)
+	g.GET("/runtimes/:id/images/:img/selftest", a.getRuntimeSelftest)
 	g.POST("/runtimes/:id/images", a.registerRuntimeImage)
 	g.GET("/runtimes/:id/images", a.listRuntimeImages)
 	g.DELETE("/runtimes/:id/images/:img", a.disableRuntimeImage)
@@ -125,7 +125,11 @@ func (a sandboxAPI) runRuntimeSelftest(c *gin.Context) {
 	if !ok {
 		return
 	}
-	out, err := a.svc.RunRuntimeSelftest(c.Request.Context(), runtimeID)
+	imageID, ok := httpx.PathID(c, "img")
+	if !ok {
+		return
+	}
+	out, err := a.svc.RunRuntimeSelftest(c.Request.Context(), runtimeID, imageID)
 	httpx.Write(c, out, err)
 }
 
@@ -134,7 +138,11 @@ func (a sandboxAPI) getRuntimeSelftest(c *gin.Context) {
 	if !ok {
 		return
 	}
-	out, err := a.svc.GetRuntimeSelftest(c.Request.Context(), runtimeID)
+	imageID, ok := httpx.PathID(c, "img")
+	if !ok {
+		return
+	}
+	out, err := a.svc.GetRuntimeSelftest(c.Request.Context(), runtimeID, imageID)
 	httpx.Write(c, out, err)
 }
 

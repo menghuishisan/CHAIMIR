@@ -23,6 +23,17 @@ func (c SandboxConfig) AttestedDigest(imageURL string) string {
 	return ""
 }
 
+// AdmittedImageURLs returns the exact addresses accepted by the image gate.
+func (c SandboxConfig) AdmittedImageURLs() []string {
+	urls := make([]string, 0, len(c.PlatformImageAttestations))
+	for _, proof := range c.PlatformImageAttestations {
+		if proof.admitted(c.ImageRegistry) {
+			urls = append(urls, proof.ImageURL)
+		}
+	}
+	return urls
+}
+
 // AttestedImage 按清单顺序为平台目录选择指定仓库的可用镜像。
 func (c SandboxConfig) AttestedImage(repository string) (string, bool) {
 	prefix := c.ImageRegistry + "/" + repository + "@"

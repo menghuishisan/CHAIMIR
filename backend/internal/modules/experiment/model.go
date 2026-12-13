@@ -65,7 +65,7 @@ type EnvComponentRequest struct {
 	SnapshotRetentionMinutes int32                               `json:"snapshot_retention_minutes"`
 }
 
-// EnvComponent 保存 M2 编译后的完整组合快照和实验生命周期参数。
+// EnvComponent 装载 M2 唯一冻结快照和实验生命周期参数；数据库仅保存摘要引用。
 type EnvComponent struct {
 	ID                       string                               `json:"id"`
 	CompositionSnapshot      contracts.SandboxCompositionSnapshot `json:"composition_snapshot"`
@@ -144,6 +144,7 @@ type ExperimentInstance struct {
 	ExperimentID   int64
 	OwnerAccountID int64
 	GroupID        int64
+	GenerationID   int64
 	SourceRef      string
 	ScopeRef       string
 	SandboxRefs    []SandboxRef
@@ -153,6 +154,12 @@ type ExperimentInstance struct {
 	StartedAt      time.Time
 	FinishedAt     time.Time
 	LastActiveAt   time.Time
+}
+
+func (inst ExperimentInstance) withResourceIdentity() ExperimentInstance {
+	inst.SourceRef = InstanceSourceRef(inst.ID, inst.StartedAt.UTC().Year())
+	inst.ScopeRef = InstanceScopeRef(inst.SourceRef, inst.GenerationID)
+	return inst
 }
 
 func (inst ExperimentInstance) isSettled() bool {
@@ -186,23 +193,20 @@ type ExperimentGroup struct {
 	TenantID     int64
 	ExperimentID int64
 	Name         string
-	CreatedAt    time.Time
 	Members      []GroupMember
 }
 
 // GroupMember 是小组成员和角色绑定。
 type GroupMember struct {
-	ID        int64
 	TenantID  int64
 	GroupID   int64
 	StudentID int64
 	Role      string
-	CreatedAt time.Time
 }
 
 // CheckpointResult 是一次实例检查点判分结果。
 type CheckpointResult struct {
-	ID            int64
+	SubmissionID  int64
 	TenantID      int64
 	InstanceID    int64
 	CheckpointID  string
@@ -217,7 +221,6 @@ type CheckpointResult struct {
 
 // ExperimentReport 是学生提交的实验报告及教师批改结果。
 type ExperimentReport struct {
-	ID          int64
 	TenantID    int64
 	InstanceID  int64
 	StudentID   int64
@@ -244,12 +247,9 @@ type ExperimentEventOutbox struct {
 	Subject       string
 	Payload       []byte
 	TraceID       string
-	OccurredAt    time.Time
 	Status        int16
 	RetryCount    int32
 	LastError     string
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
 	LeaseToken    string
 	LeaseUntil    time.Time
 }

@@ -26,9 +26,12 @@ upstream:
 data_driven: true
 capabilities:
   provides:
-    - cross-chain-relayer
+    - name: cross-chain-relayer
+      version: "1"
   requires:
-    - evm-json-rpc
+    - name: evm-json-rpc
+      version: "1"
+      operations: [eth_call, eth_chainId, eth_getCode]
   conflicts: []
   cardinality: one
   placement: sandbox
@@ -79,7 +82,7 @@ infra:
             mount_path: /tmp
   bindings:
     - name: source_chain
-      capability: evm-json-rpc
+      capability: {name: evm-json-rpc, version: "1", operations: [eth_call, eth_chainId, eth_getCode]}
       source_component: infra
       source_endpoint: component
       endpoint: rpc
@@ -87,7 +90,7 @@ infra:
       required_at_start: true
       config_binding: env:HYP_SOURCE_RPC
     - name: destination_chain
-      capability: evm-json-rpc
+      capability: {name: evm-json-rpc, version: "1", operations: [eth_call, eth_chainId, eth_getCode]}
       source_component: infra
       source_endpoint: component
       endpoint: rpc

@@ -30,7 +30,6 @@ const TARGET_TYPES = [
   'teaching.lesson',
   'teaching.assignment',
   'teaching.submission',
-  'teaching.grade',
   'experiment',
   'experiment_report',
   'contest',

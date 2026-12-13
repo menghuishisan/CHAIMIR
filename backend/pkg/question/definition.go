@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"chaimir/pkg/jsonvalue"
 )
 
 // Kind 是理论题的唯一题型枚举,与M5正文q_type保持一致。
@@ -35,7 +37,7 @@ func Decode(body map[string]any, requireAnswer bool) (Definition, error) {
 		return Definition{}, fmt.Errorf("encode theory definition: %w", err)
 	}
 	var d Definition
-	if err := json.Unmarshal(raw, &d); err != nil {
+	if err := jsonvalue.Decode(raw, &d); err != nil {
 		return Definition{}, fmt.Errorf("decode theory definition: %w", err)
 	}
 	if d.MaxScore <= 0 {
@@ -112,7 +114,7 @@ func (d Definition) Normalize(value any, allowEmpty bool) ([]string, error) {
 	switch d.Kind {
 	case SingleChoice, ShortAnswer:
 		var answer string
-		if err := json.Unmarshal(raw, &answer); err != nil {
+		if err := jsonvalue.Decode(raw, &answer); err != nil {
 			return nil, fmt.Errorf("theory answer must be text: %w", err)
 		}
 		answer = strings.TrimSpace(answer)
@@ -128,7 +130,7 @@ func (d Definition) Normalize(value any, allowEmpty bool) ([]string, error) {
 		return []string{answer}, nil
 	case TrueFalse:
 		var answer bool
-		if err := json.Unmarshal(raw, &answer); err != nil {
+		if err := jsonvalue.Decode(raw, &answer); err != nil {
 			return nil, fmt.Errorf("judgment answer must be boolean: %w", err)
 		}
 		if answer {
@@ -137,7 +139,7 @@ func (d Definition) Normalize(value any, allowEmpty bool) ([]string, error) {
 		return []string{"false"}, nil
 	case MultipleChoice, FillBlank:
 		var values []*string
-		if err := json.Unmarshal(raw, &values); err != nil {
+		if err := jsonvalue.Decode(raw, &values); err != nil {
 			return nil, fmt.Errorf("theory answer must be text array: %w", err)
 		}
 		if d.Kind == FillBlank && len(values) != d.BlankCount {

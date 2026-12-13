@@ -115,6 +115,7 @@ function Read-ClusterJson {
 function New-WatcherHealth {
     return [pscustomobject]@{
         docker_ready = $null; cluster_ready = $false; edge_ready = $null
+        gvisor_ready = $null
         runtime_network_ready = $null; runtime_network_samples = @()
         runtime_recovery_required = $false
         application_ready = $null; https_ready = $null
@@ -165,6 +166,16 @@ function Get-WatcherHealth {
             @($_.status.conditions | Where-Object { $_.type -eq 'Ready' -and $_.status -eq 'True' }).Count -ne 1
         }).Count -gt 0) {
             $health.repair_reason = 'nodes_unready'
+            return $health
+        }
+
+        $health.failure_stage = 'gvisor'
+        $runtimeClass = Read-ClusterJson -Arguments @('get', 'runtimeclass', 'gvisor')
+        $health.gvisor_ready = $runtimeClass.handler -ceq 'runsc' -and
+            $runtimeClass.scheduling.nodeSelector.'chaimir.io/runtime-gvisor' -ceq 'true' -and
+            @($nodes | Where-Object { $_.metadata.labels.'chaimir.io/runtime-gvisor' -cne 'true' }).Count -eq 0
+        if (-not $health.gvisor_ready) {
+            $health.repair_reason = 'gvisor_unready'
             return $health
         }
 
@@ -247,6 +258,7 @@ function Get-WatcherHealth {
     } catch {
         if ($health.failure_stage -eq 'docker') { $health.docker_ready = $false }
         if ($health.failure_stage -eq 'node_runtime_network') { $health.runtime_network_ready = $false }
+        if ($health.failure_stage -eq 'gvisor') { $health.gvisor_ready = $false }
         $health.repair_reason = 'probe_failed'
         $health.error = $_.Exception.Message
     }

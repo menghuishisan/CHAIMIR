@@ -14,8 +14,10 @@ import {
   AdminScope,
   AlertLevel,
   AlertStatus,
+  type AlertCondition,
   type AlertEvent,
   type AlertRule,
+  type AlertRuleRequest,
 } from '@chaimir/api-client'
 import {
   Button,
@@ -64,13 +66,6 @@ import {
 } from '../../../utils/labels/admin'
 import { userFacingErrorMessage } from '../../../utils/userFacingError'
 import { ALERT_CONDITION_OPERATORS, ALERT_LEVELS, ALERT_METRICS } from '../options'
-
-/** 告警条件里的结构化键。 */
-const CONDITION_FIELDS = {
-  operator: 'operator',
-  threshold: 'threshold',
-  durationSeconds: 'duration_seconds',
-} as const
 
 /** 地址参数:tab 标签;status 事件状态分段(默认待处理),level 级别(all 为不限);页码在 page */
 const ALERTS_QUERY = {
@@ -121,7 +116,7 @@ const SCOPE_COPY: Record<
 export interface SystemAlertsPageProps {
   /**
    * 告警作用范围。
-   * 平台端传平台全局,校管端传本校 —— 后端按身份强制这一分叉(平台传本校 scope 会被拒),
+    * 页面按平台/学校入口显示对应规则,数据范围由后端当前管理员身份确定,
    * 前端按声明渲染,不判角色枚举。
    */
   scope: AdminScope
@@ -132,8 +127,8 @@ export default function SystemAlertsPage({ scope }: SystemAlertsPageProps) {
   const copy = SCOPE_COPY[scope]
   const [query, setQuery] = useUrlState(ALERTS_QUERY)
   const rules = useAsyncResource(
-    () => api.admin.listAlertRules({ scope }),
-    [scope],
+    () => api.admin.listAlertRules(),
+    [],
     () => false
   )
 
@@ -166,7 +161,6 @@ export default function SystemAlertsPage({ scope }: SystemAlertsPageProps) {
         </TabsContent>
         <TabsContent value="rules">
           <AlertRulesSection
-            scope={scope}
             rules={rules}
             description={copy.ruleDescription}
             emptyDescription={copy.ruleEmptyDescription}
@@ -393,7 +387,6 @@ function AlertEventsSection({
 }
 
 interface AlertRulesSectionProps {
-  scope: AdminScope
   /** 当前管理范围的规则列表 */
   rules: AsyncResourceState<AlertRule[]>
   description: string
@@ -402,7 +395,6 @@ interface AlertRulesSectionProps {
 
 /** 维护当前管理范围的规则，权限由服务端检查。 */
 function AlertRulesSection({
-  scope,
   rules,
   description,
   emptyDescription,
@@ -417,7 +409,6 @@ function AlertRulesSection({
     setToggleError(undefined)
     try {
       await api.admin.updateAlertRule(rule.id, {
-        scope,
         name: rule.name,
         metric: rule.metric,
         condition: rule.condition,
@@ -486,7 +477,6 @@ function AlertRulesSection({
       {formTarget ? (
         <AlertRuleFormModal
           rule={formTarget.rule}
-          scope={scope}
           onClose={() => setFormTarget(undefined)}
           onSaved={() => {
             setFormTarget(undefined)
@@ -507,12 +497,8 @@ interface AlertRuleRowProps {
 
 /** AlertRuleRow 一条规则:名称、可读的触发条件与级别,行内启用开关和编辑 */
 function AlertRuleRow({ rule, toggling, onToggle, onEdit }: AlertRuleRowProps) {
-  const operator = readString(rule.condition, CONDITION_FIELDS.operator)
-  const threshold = readNumber(rule.condition, CONDITION_FIELDS.threshold)
-  const duration = readNumber(rule.condition, CONDITION_FIELDS.durationSeconds)
-  const condition = operator
-    ? `${alertMetricLabel(rule.metric)} ${alertConditionOperatorLabel(operator)} ${threshold}${duration > 0 ? `,持续 ${duration} 秒` : ',立即触发'}`
-    : '条件未完整配置'
+  const { operator, threshold, duration_seconds: duration } = rule.condition
+  const condition = `${alertMetricLabel(rule.metric)} ${alertConditionOperatorLabel(operator)} ${threshold}${duration > 0 ? `,持续 ${duration} 秒` : ',立即触发'}`
   return (
     <li className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3">
       <span className="min-w-0 flex-1">
@@ -536,26 +522,20 @@ function AlertRuleRow({ rule, toggling, onToggle, onEdit }: AlertRuleRowProps) {
 
 interface AlertRuleFormModalProps {
   rule?: AlertRule
-  /** 规则作用范围:与所在页面一致,提交时原样带上(后端按身份最终裁定) */
-  scope: AdminScope
   onClose: () => void
   onSaved: () => void
 }
 
 /** 编辑结构化告警条件，保留校验与保存错误。 */
-function AlertRuleFormModal({ rule, scope, onClose, onSaved }: AlertRuleFormModalProps) {
+function AlertRuleFormModal({ rule, onClose, onSaved }: AlertRuleFormModalProps) {
   const editing = rule !== undefined
   const [name, setName] = useState(rule?.name ?? '')
   const [metric, setMetric] = useState(rule?.metric ?? ALERT_METRICS[0])
-  const [operator, setOperator] = useState(
-    readString(rule?.condition, CONDITION_FIELDS.operator) || ALERT_CONDITION_OPERATORS[0]
+  const [operator, setOperator] = useState<AlertCondition['operator']>(
+    rule?.condition.operator ?? ALERT_CONDITION_OPERATORS[0]
   )
-  const [threshold, setThreshold] = useState(
-    String(readNumber(rule?.condition, CONDITION_FIELDS.threshold))
-  )
-  const [duration, setDuration] = useState(
-    String(rule ? readNumber(rule.condition, CONDITION_FIELDS.durationSeconds) : 60)
-  )
+  const [threshold, setThreshold] = useState(String(rule?.condition.threshold ?? 0))
+  const [duration, setDuration] = useState(String(rule?.condition.duration_seconds ?? 60))
   const [level, setLevel] = useState(String(rule?.level ?? ALERT_LEVELS[1]))
   const [enabled, setEnabled] = useState(rule?.enabled ?? true)
   const [formError, setFormError] = useState<string>()
@@ -572,8 +552,8 @@ function AlertRuleFormModal({ rule, scope, onClose, onSaved }: AlertRuleFormModa
     duration:
       duration.trim() === ''
         ? '请输入持续时间'
-        : !Number.isInteger(Number(duration)) || Number(duration) < 0
-          ? '持续时间要是 0 或更大的整数秒'
+        : !Number.isInteger(Number(duration)) || Number(duration) < 0 || Number(duration) > 2147483647
+          ? '持续时间要是 0 到 2147483647 的整数秒'
           : null,
   }))
 
@@ -585,17 +565,15 @@ function AlertRuleFormModal({ rule, scope, onClose, onSaved }: AlertRuleFormModa
     setFormError(undefined)
     setWorking(true)
     try {
-      const payload = {
-        scope,
+      const payload: AlertRuleRequest = {
         name: name.trim(),
         metric,
-        // 条件按结构化字段组装,不接受用户手写 JSON
         condition: {
-          [CONDITION_FIELDS.operator]: operator,
-          [CONDITION_FIELDS.threshold]: thresholdValue,
-          [CONDITION_FIELDS.durationSeconds]: durationValue,
+          operator,
+          threshold: thresholdValue,
+          duration_seconds: durationValue,
         },
-        level: Number(level),
+        level: Number(level) as AlertLevel,
         enabled,
       }
       if (editing) await api.admin.updateAlertRule(rule.id, payload)
@@ -657,7 +635,10 @@ function AlertRuleFormModal({ rule, scope, onClose, onSaved }: AlertRuleFormModa
                     label: alertConditionOperatorLabel(item),
                   }))}
                   value={operator}
-                  onValueChange={setOperator}
+                  onValueChange={(value) => {
+                    const selected = ALERT_CONDITION_OPERATORS.find((item) => item === value)
+                    if (selected) setOperator(selected)
+                  }}
                 />
               </FormField>
               <FormField
@@ -694,6 +675,7 @@ function AlertRuleFormModal({ rule, scope, onClose, onSaved }: AlertRuleFormModa
                   required
                   type="number"
                   min="0"
+                  max="2147483647"
                   value={duration}
                   invalid={Boolean(errors.duration)}
                   onBlur={() => validate(['duration'])}
@@ -734,16 +716,4 @@ function AlertRuleFormModal({ rule, scope, onClose, onSaved }: AlertRuleFormModa
       </ModalContent>
     </Modal>
   )
-}
-
-/** readString 从条件对象里读字符串;非字符串回空串。 */
-function readString(condition: Record<string, unknown> | undefined, key: string): string {
-  const value = condition?.[key]
-  return typeof value === 'string' ? value : ''
-}
-
-/** readNumber 从条件对象里读数字;非数字回 0。 */
-function readNumber(condition: Record<string, unknown> | undefined, key: string): number {
-  const value = condition?.[key]
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0
 }

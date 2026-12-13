@@ -9,21 +9,55 @@ import (
 
 // Contest 是竞赛定义领域模型。
 type Contest struct {
-	ID            int64
-	TenantID      int64
-	OrganizerID   int64
-	Name          string
-	Mode          int16
-	MatchMode     int16
-	TeamMode      int16
-	SignupStart   time.Time
-	SignupEnd     time.Time
-	StartAt       time.Time
-	EndAt         time.Time
-	FreezeMinutes int32
-	Status        int16
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	ID                   int64
+	TenantID             int64
+	OrganizerID          int64
+	Name                 string
+	Mode                 int16
+	MatchMode            int16
+	TeamMode             int16
+	SignupStart          time.Time
+	SignupEnd            time.Time
+	StartAt              time.Time
+	EndAt                time.Time
+	FreezeMinutes        int32
+	Status               int16
+	SafetyPaused         bool
+	SafetyPauseStartedAt time.Time
+	SafetyPauseEventID   string
+	ArchiveLeaseToken    string
+	ArchiveLeaseUntil    time.Time
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+}
+
+type ContestSafetyIncident struct {
+	TenantID   int64
+	EventID    string
+	ContestID  int64
+	SandboxID  int64
+	SourceRef  string
+	ScopeRef   string
+	OccurredAt time.Time
+}
+
+type ContestParticipant struct {
+	TenantID  int64 `json:"tenant_id"`
+	AccountID int64 `json:"account_id"`
+}
+
+// ContestSafetyNotification freezes one recipient school's M10 request with the safety transition.
+type ContestSafetyNotification struct {
+	TenantID, ContestID  int64
+	EventID              string
+	NoticeKind, Audience int16
+	RecipientTenantID    int64
+	Payload              contracts.NotifySendRequestedEvent
+}
+
+// ContestSafetyNotificationRef locates a pending request without transferring its write authority.
+type ContestSafetyNotificationRef struct {
+	ID, TenantID int64
 }
 
 // DynamicScoreConfig 定义按已解出队伍数衰减的计分参数。
@@ -34,9 +68,9 @@ type DynamicScoreConfig struct {
 
 // ContestProblem 是竞赛内题目引用和赛内配置。
 type ContestProblem struct {
-	ID                  int64
 	TenantID            int64
 	ContestID           int64
+	ItemID              int64
 	ItemCode            string
 	ItemVersion         string
 	Score               int32
@@ -55,19 +89,16 @@ type Team struct {
 	Name       string
 	InviteCode string
 	Status     int16
-	CreatedAt  time.Time
 	Members    []TeamMember
 }
 
 // TeamMember 是队伍成员及跨校归属。
 type TeamMember struct {
-	ID             int64
 	TenantID       int64
 	TeamID         int64
 	AccountID      int64
 	MemberTenantID int64
 	IsLeader       bool
-	JoinedAt       time.Time
 }
 
 // ContestAccessGrant 是 M8 为跨校竞赛队员签发的沙箱范围授权。
@@ -84,8 +115,6 @@ type ContestAccessGrant struct {
 	GrantVersion    int64
 	Status          int16
 	ExpiresAt       time.Time
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
 }
 
 const (
@@ -98,7 +127,7 @@ type SolveSubmission struct {
 	ID                int64
 	TenantID          int64
 	ContestID         int64
-	ProblemID         int64
+	ProblemSeq        int32
 	TeamID            int64
 	SubmitterTenantID int64
 	SubmitterID       int64
@@ -106,6 +135,7 @@ type SolveSubmission struct {
 	SourceRef         string
 	ScopeRef          string
 	JudgeTaskRef      string
+	JudgeStatus       int16
 	Passed            bool
 	Score             int32
 	SandboxRef        string
@@ -117,7 +147,7 @@ type BattleEntry struct {
 	ID           int64
 	TenantID     int64
 	ContestID    int64
-	ProblemID    int64
+	ProblemSeq   int32
 	TeamID       int64
 	Role         int16
 	ArtifactRef  string
@@ -132,7 +162,7 @@ type BattleMatch struct {
 	ID           int64
 	TenantID     int64
 	ContestID    int64
-	ProblemID    int64
+	ProblemSeq   int32
 	EntryAID     int64
 	EntryBID     int64
 	SourceRef    string
@@ -173,9 +203,16 @@ type BattleScoreDelta struct {
 	Result        int16
 }
 
+// BattleRating 是对抗赛按结算顺序递推的当前积分。
+type BattleRating struct {
+	TenantID  int64
+	ContestID int64
+	TeamID    int64
+	Score     float64
+}
+
 // LadderRank 是排行榜积分投影。
 type LadderRank struct {
-	ID          int64
 	TenantID    int64
 	ContestID   int64
 	TeamID      int64
@@ -183,12 +220,10 @@ type LadderRank struct {
 	SolvedCount int32
 	LastSolveAt time.Time
 	Rank        int32
-	UpdatedAt   time.Time
 }
 
 // LadderSnapshot 是封榜或归档时固化的排行榜快照。
 type LadderSnapshot struct {
-	ID             int64
 	TenantID       int64
 	ContestID      int64
 	SnapshotStatus int16
@@ -203,7 +238,6 @@ type LadderSnapshotEntry struct {
 	SolvedCount int32      `json:"solved_count"`
 	LastSolveAt *time.Time `json:"last_solve_at,omitempty"`
 	Rank        int32      `json:"rank"`
-	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // CheatRecord 是教师或管理员确认后的违规处理记录。
@@ -229,8 +263,6 @@ type VulnSource struct {
 	DefaultLevel int16
 	Enabled      bool
 	LastSyncAt   time.Time
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
 }
 
 // vulnSourceHTTPConfig 是来源保存与同步共用的已校验请求配置。
@@ -254,10 +286,10 @@ type VulnProblem struct {
 	PrevalidateDetail   map[string]any
 	CompositionDigest   string
 	CompositionSnapshot *contracts.SandboxCompositionSnapshot
+	ContentItemID       int64
 	ContentItemCode     string
 	ContentItemVersion  string
 	Status              int16
-	CreatedAt           time.Time
 	UpdatedAt           time.Time
 }
 

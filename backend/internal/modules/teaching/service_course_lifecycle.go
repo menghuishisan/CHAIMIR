@@ -41,7 +41,7 @@ func (s *Service) RunCourseEndedEventsOnce(ctx context.Context) error {
 	if !ok || limit <= 0 {
 		return fmt.Errorf("课程生命周期批大小无效")
 	}
-	for i := int32(0); i < limit; i++ {
+	for range limit {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

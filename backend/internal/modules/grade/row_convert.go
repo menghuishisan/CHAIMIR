@@ -4,50 +4,36 @@ package grade
 import (
 	"chaimir/internal/modules/grade/internal/sqlcgen"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func levelConfigDTO(row sqlcgen.GradeLevelConfig) (LevelConfigDTO, error) {
 	mapping := []LevelRule{}
-	if err := jsonx.DecodeStrictKnownFields(row.Mapping, &mapping); err != nil {
+	if err := jsonvalue.DecodeKnownFields(row.Mapping, &mapping); err != nil {
 		return LevelConfigDTO{}, apperr.ErrGradeConfigInvalid.WithCause(err)
 	}
-	warningRules := WarningRules{}
-	if err := jsonx.DecodeStrictKnownFields(row.WarningRules, &warningRules); err != nil {
+	minGPA, err := pgtypex.NumericValue(row.MinGpa)
+	if err != nil {
 		return LevelConfigDTO{}, apperr.ErrGradeConfigInvalid.WithCause(err)
 	}
-	return LevelConfigDTO{ID: ids.ID(row.ID), TenantID: ids.ID(row.TenantID), Name: row.Name, Mapping: mapping, WarningRules: warningRules, IsDefault: row.IsDefault, CreatedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.CreatedAt)), UpdatedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.UpdatedAt))}, nil
+	return LevelConfigDTO{ID: ids.ID(row.ID), TenantID: ids.ID(row.TenantID), Name: row.Name, Mapping: mapping, WarningRules: WarningRules{FailCount: row.FailCount, MinGPA: minGPA}, IsDefault: row.IsDefault}, nil
 }
 
-func semesterDTO(row sqlcgen.Semester) SemesterDTO {
-	return SemesterDTO{ID: ids.ID(row.ID), TenantID: ids.ID(row.TenantID), Name: row.Name, StartDate: timex.DateOrEmpty(pgtypex.DateValue(row.StartDate)), EndDate: timex.DateOrEmpty(pgtypex.DateValue(row.EndDate)), IsCurrent: row.IsCurrent}
+func semesterDTO(id, tenantID int64, name string, startDate, endDate pgtype.Date, isCurrent bool) SemesterDTO {
+	return SemesterDTO{ID: ids.ID(id), TenantID: ids.ID(tenantID), Name: name, StartDate: timex.DateOrEmpty(pgtypex.DateValue(startDate)), EndDate: timex.DateOrEmpty(pgtypex.DateValue(endDate)), IsCurrent: isCurrent}
 }
 
 func reviewDTO(row sqlcgen.GradeReview) ReviewDTO {
-	return ReviewDTO{ID: ids.ID(row.ID), TenantID: ids.ID(row.TenantID), CourseID: ids.ID(row.CourseID), SemesterID: ids.ID(pgtypex.Int8Value(row.SemesterID)), SubmitterID: ids.ID(row.SubmitterID), ReviewerID: ids.ID(pgtypex.Int8Value(row.ReviewerID)), Status: row.Status, IsLocked: row.IsLocked, Comment: pgtypex.TextValue(row.Comment), SubmittedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.SubmittedAt)), ReviewedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.ReviewedAt))}
+	return ReviewDTO{ID: ids.ID(row.ID), TenantID: ids.ID(row.TenantID), CourseID: ids.ID(row.CourseID), SemesterID: ids.ID(row.SemesterID), SubmitterID: ids.ID(row.SubmitterID), ReviewerID: ids.ID(pgtypex.Int8Value(row.ReviewerID)), Status: row.Status, IsLocked: row.Status == 2, Comment: pgtypex.TextValue(row.Comment), SubmittedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.SubmittedAt)), ReviewedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.ReviewedAt))}
 }
 
 func gradeLockOutbox(row sqlcgen.GradeLockOutbox) GradeLockOutbox {
-	return GradeLockOutbox{ID: row.ID, Revision: row.Revision, ChangedAt: timex.FromTimestamptz(row.CreatedAt), TenantID: row.TenantID, ReviewID: row.ReviewID, CourseID: row.CourseID, Locked: row.Locked, Reason: row.Reason, TraceID: row.TraceID, Status: row.Status, RetryCount: row.RetryCount, LastError: pgtypex.TextValue(row.LastError), CreatedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.CreatedAt)), UpdatedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.UpdatedAt)), LeaseToken: row.LeaseToken, LeaseUntil: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.LeaseUntil))}
-}
-
-func semesterGradeSummary(row sqlcgen.StudentSemesterGrade) (GradeSummaryDTO, error) {
-	totalCredits, err := pgtypex.NumericValue(row.TotalCredits)
-	if err != nil {
-		return GradeSummaryDTO{}, apperr.ErrGradeAggregationFailed.WithCause(err)
-	}
-	gpa, err := pgtypex.NumericValue(row.Gpa)
-	if err != nil {
-		return GradeSummaryDTO{}, apperr.ErrGradeAggregationFailed.WithCause(err)
-	}
-	cumulativeGPA, err := pgtypex.NumericValue(row.CumulativeGpa)
-	if err != nil {
-		return GradeSummaryDTO{}, apperr.ErrGradeAggregationFailed.WithCause(err)
-	}
-	return GradeSummaryDTO{StudentID: ids.ID(row.StudentID), SemesterID: ids.ID(row.SemesterID), TotalCredits: totalCredits, GPA: gpa, CumulativeGPA: cumulativeGPA, ComputedAt: timex.FromTimestamptz(row.ComputedAt)}, nil
+	return GradeLockOutbox{Revision: row.Revision, ChangedAt: timex.FromTimestamptz(row.CreatedAt), TenantID: row.TenantID, ReviewID: row.ReviewID, CourseID: row.CourseID, Locked: row.Locked, Reason: row.Reason, TraceID: row.TraceID, Status: row.Status, RetryCount: row.RetryCount, LastError: pgtypex.TextValue(row.LastError), LeaseToken: row.LeaseToken}
 }
 
 func appealDTO(row sqlcgen.GradeAppeal) AppealDTO {
@@ -55,13 +41,17 @@ func appealDTO(row sqlcgen.GradeAppeal) AppealDTO {
 }
 
 func warningDTO(row sqlcgen.AcademicWarning) (WarningDTO, error) {
-	detail, err := jsonx.ObjectMapStrict(row.Detail)
+	gpa, err := pgtypex.NumericValue(row.Gpa)
 	if err != nil {
 		return WarningDTO{}, apperr.ErrGradeWarningInvalid.WithCause(err)
 	}
-	return WarningDTO{ID: ids.ID(row.ID), TenantID: ids.ID(row.TenantID), StudentID: ids.ID(row.StudentID), SemesterID: ids.ID(row.SemesterID), Type: row.Type, Detail: detail, Status: row.Status, CreatedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.CreatedAt))}, nil
+	return WarningDTO{TenantID: ids.ID(row.TenantID), StudentID: ids.ID(row.StudentID), SemesterID: ids.ID(row.SemesterID), Type: row.Type, Detail: WarningDetail{FailedCount: pgtypex.Int4PtrValue(row.FailedCount), GPA: gpa}, Status: row.Status, CreatedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.CreatedAt))}, nil
 }
 
 func transcriptDTO(row sqlcgen.TranscriptRecord) TranscriptDTO {
-	return TranscriptDTO{ID: ids.ID(row.ID), TenantID: ids.ID(row.TenantID), StudentID: ids.ID(row.StudentID), Scope: row.Scope, SemesterID: ids.ID(pgtypex.Int8Value(row.SemesterID)), PDFRef: row.PdfRef, GeneratedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.GeneratedAt))}
+	scope := int16(TranscriptScopeSemester)
+	if !row.SemesterID.Valid {
+		scope = TranscriptScopeFull
+	}
+	return TranscriptDTO{ID: ids.ID(row.ID), TenantID: ids.ID(row.TenantID), StudentID: ids.ID(row.StudentID), Scope: scope, SemesterID: ids.ID(pgtypex.Int8Value(row.SemesterID)), PDFRef: row.PdfRef, GeneratedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.GeneratedAt))}
 }

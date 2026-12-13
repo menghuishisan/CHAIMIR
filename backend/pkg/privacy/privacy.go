@@ -32,7 +32,7 @@ var resultSensitiveKeyMarkers = []string{
 // MaskPhone 对中国大陆手机号做用户向掩码展示,输入须为 11 位数字。
 func MaskPhone(phone string) string {
 	phone = strings.TrimSpace(phone)
-	if len(phone) != 11 {
+	if len(phone) != 11 || phone[0] != '1' || phone[1] < '3' || phone[1] > '9' {
 		return ""
 	}
 	for i := range len(phone) {

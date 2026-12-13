@@ -28,11 +28,15 @@ upstream:
 data_driven: true
 capabilities:
   provides:
-    - ethereum-beacon-api
-    - beacon-node
-    - consensus-state
+    - name: ethereum-beacon-api
+      version: "1"
+    - name: beacon-node
+      version: "1"
+    - name: consensus-state
+      version: "1"
   requires:
-    - evm-engine-api
+    - name: evm-engine-api
+      version: "1"
   conflicts: []
   cardinality: one
   placement: sandbox
@@ -114,7 +118,7 @@ infra:
             protocol: TCP
   bindings:
     - name: execution_chain
-      capability: evm-engine-api
+      capability: {name: evm-engine-api, version: "1"}
       source_component: infra
       endpoint: engine
       protocol: HTTP

@@ -2,18 +2,18 @@
 package contest
 
 import (
-	"chaimir/internal/platform/tenant"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/eventbus"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/ws"
 	"chaimir/pkg/apperr"
@@ -30,33 +30,69 @@ const (
 	contestSandboxCapabilityWebTools       = "web_tools"
 )
 
-// waitSandboxReady 用同一有界等待保证对局和预验证只在 M2 权威状态可执行后操作。
+// waitSandboxReady 有界等待 M2 提交可执行状态。
 func (s *Service) waitSandboxReady(ctx context.Context, tenantID, sandboxID int64) error {
 	timeout := time.Duration(s.cfg.BattleSandboxReadyTimeoutSeconds) * time.Second
-	interval := time.Duration(s.cfg.BattleSandboxReadyPollIntervalMs) * time.Millisecond
-	if timeout <= 0 || interval <= 0 {
+	baseInterval := time.Duration(s.cfg.BattleSandboxReadyPollIntervalMs) * time.Millisecond
+	if timeout <= 0 || baseInterval <= 0 {
 		return apperr.ErrContestSandboxUnavailable
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	var lastStatus, lastPhase int16
+	var observed bool
+	interval := baseInterval
+	readinessError := func(cause error) error {
+		return apperr.ErrContestSandboxUnavailable.WithCause(fmt.Errorf("等待沙箱就绪结束; last_status=%d last_phase=%d: %w", lastStatus, lastPhase, cause))
+	}
 	for {
 		info, err := s.sandbox.GetSandbox(waitCtx, tenantID, sandboxID)
-		if err != nil || waitCtx.Err() != nil {
-			return apperr.ErrContestSandboxUnavailable.WithCause(errors.Join(err, waitCtx.Err()))
+		if err != nil {
+			if waitCtx.Err() != nil || ctx.Err() != nil {
+				return readinessError(errors.Join(err, waitCtx.Err(), ctx.Err()))
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				return readinessError(err)
+			}
+			interval = nextSandboxReadinessPollInterval(baseInterval, interval, false)
+		} else if waitCtx.Err() != nil {
+			return readinessError(errors.Join(err, waitCtx.Err()))
+		} else {
+			progressed := !observed || lastStatus != info.Status || lastPhase != info.Phase
+			lastStatus, lastPhase, observed = info.Status, info.Phase, true
+			if info.Status == contracts.SandboxStatusFailed || info.Status == contracts.SandboxStatusDestroyed {
+				return apperr.ErrContestSandboxUnavailable.WithCause(fmt.Errorf("沙箱进入终止状态: status=%d phase=%d", lastStatus, lastPhase))
+			}
+			if contracts.SandboxExecutionReady(lastPhase, lastStatus) {
+				return nil
+			}
+			interval = nextSandboxReadinessPollInterval(baseInterval, interval, progressed)
 		}
-		if info.Status == contracts.SandboxStatusFailed || info.Status == contracts.SandboxStatusDestroyed {
-			return apperr.ErrContestSandboxUnavailable
+		if err := waitSandboxReadinessPoll(waitCtx, interval); err != nil {
+			return readinessError(err)
 		}
-		if contestSubmissionSandboxReady(info) {
-			return nil
-		}
-		select {
-		case <-waitCtx.Done():
-			return apperr.ErrContestSandboxUnavailable.WithCause(waitCtx.Err())
-		case <-ticker.C:
-		}
+	}
+}
+
+func nextSandboxReadinessPollInterval(base, current time.Duration, progressed bool) time.Duration {
+	if progressed {
+		return base
+	}
+	maximum := max(base, 5*time.Second)
+	if current >= maximum/2 {
+		return maximum
+	}
+	return current * 2
+}
+
+func waitSandboxReadinessPoll(ctx context.Context, interval time.Duration) error {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -122,13 +158,13 @@ func (s *Service) resolveContestSandboxAccess(ctx context.Context, sandboxID int
 
 // contestSandboxGrantScopeMatches 确认授权精确绑定组织租户、竞赛、题目、队伍、成员和环境。
 func contestSandboxGrantScopeMatches(grant ContestAccessGrant, contest Contest, problem ContestProblem, team Team, sandboxID, memberTenantID, accountID int64) bool {
-	if contest.ID <= 0 || contest.TenantID != grant.TenantID || problem.ID <= 0 || problem.TenantID != contest.TenantID ||
+	if contest.ID <= 0 || contest.TenantID != grant.TenantID || problem.Seq <= 0 || problem.TenantID != contest.TenantID ||
 		problem.ContestID != contest.ID || team.ID <= 0 || team.TenantID != contest.TenantID || team.ContestID != contest.ID ||
 		grant.TenantID != contest.TenantID || grant.ContestID != contest.ID || grant.TeamID != team.ID ||
 		grant.SandboxID != sandboxID || grant.MemberTenantID != memberTenantID || grant.MemberAccountID != accountID {
 		return false
 	}
-	prefix := contestEnvSourceRefPrefix(contest.CreatedAt.Year(), problem.ID, team.ID)
+	prefix := contestEnvSourceRefPrefix(contest.CreatedAt.Year(), contest.ID, problem.Seq, team.ID)
 	if !strings.HasPrefix(grant.SourceRef, prefix) {
 		return false
 	}
@@ -157,7 +193,7 @@ func (s *Service) contestSubmissionSandbox(ctx context.Context, contest Contest,
 		return contestSandboxAccess{}, contracts.SandboxInfo{}, err
 	}
 	if info.TenantID != contest.TenantID || info.SandboxID != sandboxID || info.SourceRef != access.grant.SourceRef ||
-		info.CompositionDigest != problem.CompositionDigest || !contestSubmissionSandboxReady(info) {
+		info.CompositionDigest != problem.CompositionDigest || !contracts.SandboxExecutionReady(info.Phase, info.Status) {
 		return contestSandboxAccess{}, contracts.SandboxInfo{}, apperr.ErrContestSandboxUnavailable
 	}
 	return access, info, nil
@@ -190,28 +226,16 @@ func (s *Service) saveContestSubmissionWorkspace(ctx context.Context, contest Co
 		return contracts.SandboxWorkspaceSave{}, err
 	}
 	if latestInfo.TenantID != contest.TenantID || latestInfo.SandboxID != sandboxID || latestInfo.SourceRef != latest.grant.SourceRef ||
-		latestInfo.CompositionDigest != problem.CompositionDigest || !contestSubmissionSandboxReady(latestInfo) ||
+		latestInfo.CompositionDigest != problem.CompositionDigest || !contracts.SandboxExecutionReady(latestInfo.Phase, latestInfo.Status) ||
 		latestInfo.WorkspaceRevision != saved.WorkspaceRevision {
 		return contracts.SandboxWorkspaceSave{}, apperr.ErrContestSandboxUnavailable
 	}
 	return saved, nil
 }
 
-// contestSubmissionSandboxReady 接受已可编辑或因空闲进入待回收状态的环境,拒绝准备中和终止环境。
-func contestSubmissionSandboxReady(info contracts.SandboxInfo) bool {
-	statusReady := info.Status == contracts.SandboxStatusReady || info.Status == contracts.SandboxStatusRunning || info.Status == contracts.SandboxStatusIdle
-	phaseReady := info.Phase == contracts.SandboxPhaseReady || info.Phase == contracts.SandboxPhaseFullyReady
-	return statusReady && phaseReady
-}
-
 // grantAllows 判断已签发能力集合是否覆盖本次访问动作。
 func grantAllows(grant ContestAccessGrant, required string) bool {
-	for _, capability := range grant.Capabilities {
-		if capability == required {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(grant.Capabilities, required)
 }
 
 // contestSandboxSessionScope 让撤销精确关闭这个 grant 所属沙箱的长连接，而不是踢掉用户其他会话。
@@ -409,10 +433,9 @@ func (s *Service) closeRevokedContestSandboxSessions(ctx context.Context, tenant
 	} else if err := closeContestSandboxSessions(s.wsHub, refs); err != nil {
 		failures = append(failures, err)
 	}
-	fanout, ok := s.bus.(eventbus.FanoutBus)
-	if !ok {
+	if s.bus == nil {
 		failures = append(failures, apperr.ErrEventBusMissing)
-	} else if err := fanout.PublishFanout(context.WithoutCancel(ctx), contracts.SubjectContestSandboxSessionsRevoked, contracts.ContestSandboxSessionsRevokedEvent{
+	} else if err := s.bus.Publish(context.WithoutCancel(ctx), contracts.SubjectContestSandboxSessionsRevoked, contracts.ContestSandboxSessionsRevokedEvent{
 		TenantID: tenantID, Sessions: refs,
 	}); err != nil {
 		failures = append(failures, fmt.Errorf("广播竞赛授权撤销失败: %w", err))

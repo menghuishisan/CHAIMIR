@@ -143,7 +143,7 @@ function ReportsContent({ experiment }: { experiment: Experiment }) {
   /** downloadReport 经业务授权和统一文件服务下载报告,不暴露对象存储地址。 */
   const downloadReport = useCallback(async (report: ReportDTO) => {
     try {
-      const grant = await api.experiment.issueReportAccess(report.id)
+      const grant = await api.experiment.issueReportAccess(report.instance_id, report.student_id)
       const file = await api.storage.consumeGrant(grant.token)
       downloadAttachment(file)
     } catch (error) {
@@ -245,14 +245,16 @@ function ReportsQueue({
   const [mobileView, setMobileView] = useState<'queue' | 'detail'>('queue')
 
   const list = reports.data?.list ?? []
-  const selected = list.find((item) => item.id === selectedId) ?? list[0]
-  const selectedIndex = selected ? list.findIndex((item) => item.id === selected.id) : -1
+  const reportKey = (item: ReportDTO) => item.instance_id + ':' + item.student_id
+  const selected = list.find((item) => reportKey(item) === selectedId) ?? list[0]
+  const selectedIndex = selected ? list.findIndex((item) => reportKey(item) === reportKey(selected)) : -1
 
   // 上下方向键切条、处理完进下一条待处理:四处审阅队列共用同一套规则(useReviewQueue)
   const queue = useReviewQueue({
     items: list,
-    currentId: selected?.id,
+    currentId: selected ? reportKey(selected) : undefined,
     onSelect: setSelectedId,
+    getId: reportKey,
     isPending: (item: (typeof list)[number]) => item.status !== ExperimentReportStatus.GRADED,
   })
   /** advanceToNext 处理完后到下一条待处理;没有就退回队列层 */
@@ -326,21 +328,22 @@ function ReportsQueue({
               <div
                 role="listbox"
                 aria-label="报告队列"
-                aria-activedescendant={selected ? `report-${selected.id}` : undefined}
+                aria-activedescendant={selected ? 'report-' + reportKey(selected) : undefined}
                 tabIndex={0}
                 onKeyDown={queue.onListKeyDown}
                 className="focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
               >
                 {page.list.map((report) => {
-                  const isActive = report.id === selected?.id
+                  const key = reportKey(report)
+                  const isActive = key === (selected ? reportKey(selected) : undefined)
                   return (
                     <div
-                      key={report.id}
-                      id={`report-${report.id}`}
+                      key={key}
+                      id={'report-' + key}
                       role="option"
                       aria-selected={isActive}
                       onClick={() => {
-                        setSelectedId(report.id)
+                        setSelectedId(key)
                         setMobileView('detail')
                       }}
                       className={cn(
@@ -377,7 +380,7 @@ function ReportsQueue({
       detail={
         selected ? (
           <ReportGradePane
-            key={`${selected.id}:${selected.submitted_at}`}
+            key={reportKey(selected) + ':' + selected.submitted_at}
             report={selected}
             submitShortcut={queue.submitShortcut}
             onDownload={() => onDownload(selected)}
@@ -422,7 +425,7 @@ function ReportGradePane({ report, onDownload, onSaved, submitShortcut }: Report
     setFormError(undefined)
     setWorking(true)
     try {
-      await api.experiment.gradeReport(report.id, {
+      await api.experiment.gradeReport(report.instance_id, report.student_id, {
         manual_score: value,
         comment: comment.trim(),
         submitted_at: report.submitted_at,
@@ -434,7 +437,7 @@ function ReportGradePane({ report, onDownload, onSaved, submitShortcut }: Report
     } finally {
       setWorking(false)
     }
-  }, [comment, onSaved, report.id, report.submitted_at, score, validate])
+  }, [comment, onSaved, report.instance_id, report.student_id, report.submitted_at, score, validate])
 
   return (
     <div
@@ -620,7 +623,7 @@ function GroupsSection({ experiment }: { experiment: Experiment }) {
                   ) : (
                     <ul className="flex flex-col gap-1">
                       {(group.members ?? []).map((member) => (
-                        <li key={member.id} className="flex items-center justify-between gap-2 text-sm">
+                        <li key={member.student_id} className="flex items-center justify-between gap-2 text-sm">
                           <span className="min-w-0 truncate text-ink">{member.student_name}</span>
                           <span className="flex items-center gap-2">
                             <Badge tone="neutral">{member.role}</Badge>

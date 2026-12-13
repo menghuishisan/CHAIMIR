@@ -145,16 +145,17 @@ interface TaskRowProps {
 }
 
 /**
- * TaskRow 一条任务:业务名 + 最近更新时间,右侧是状态;已完成且有文件的直接给「下载」。
+ * TaskRow 一条任务:业务名 + 创建或完成时间,右侧是状态;已完成且有文件的直接给「下载」。
  */
 function TaskRow({ task, downloading, onDownload }: TaskRowProps) {
+  const occurredAt = task.completed_at || task.created_at
   const downloadable = task.status === TRANSFER_STATUS.SUCCEEDED && Boolean(task.artifact_file_name)
   return (
     <ListRow
       title={transferTaskSubjectLabel(task.subject)}
       meta={
-        <time dateTime={task.updated_at} title={formatDateTime(task.updated_at)}>
-          {formatRelativeOccurrence(task.updated_at)}
+        <time dateTime={occurredAt} title={formatDateTime(occurredAt)}>
+          {formatRelativeOccurrence(occurredAt)}{task.completed_at ? '完成' : '创建'}
         </time>
       }
       trailing={

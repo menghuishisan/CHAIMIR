@@ -9,6 +9,7 @@ import (
 	"time"
 
 	platformk8s "chaimir/internal/platform/k8s"
+	"chaimir/internal/platform/timex"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -44,7 +45,7 @@ func sandboxNamespace(ctx context.Context, cs kubernetes.Interface, sb Sandbox) 
 	if err != nil {
 		return nil, fmt.Errorf("读取沙箱 Namespace 失败: %w", err)
 	}
-	desired := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: sb.Namespace, Labels: sandboxManagedLabels(sb)}}
+	desired := &corev1.Namespace{Name: sb.Namespace, Labels: sandboxManagedLabels(sb)}
 	if err := platformk8s.VerifyManagedLabels(namespace, desired); err != nil {
 		return nil, err
 	}
@@ -112,7 +113,7 @@ func runtimeSelftestNamespaceExpired(namespace *corev1.Namespace, now time.Time)
 	if sandboxID == "" || labels["app"] != "chaimir" || labels["module"] != "sandbox" || labels["chaimir.io/managed-by"] != "chaimir-backend" || labels["chaimir.io/sandbox"] != "true" || labels["chaimir.io/tenant-id"] != "0" || labels["chaimir.io/sandbox-id"] != sandboxID {
 		return false, nil
 	}
-	cleanupAfter, err := time.Parse(time.RFC3339Nano, namespace.Annotations[selftestCleanupAfterAnnotation])
+	cleanupAfter, err := timex.ParseRFC3339(namespace.Annotations[selftestCleanupAfterAnnotation])
 	if err != nil {
 		return false, fmt.Errorf("自检 Namespace %s 清理期限缺失或无效: %w", name, err)
 	}
@@ -168,10 +169,9 @@ func namespaceObject(name string, sb Sandbox) *corev1.Namespace {
 	labels := sandboxManagedLabels(sb)
 	labels["policy.sigstore.dev/include"] = "true"
 	labels["pod-security.kubernetes.io/enforce"] = "restricted"
-	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+	return &corev1.Namespace{
 		Name:   name,
-		Labels: labels,
-	}}
+		Labels: labels}
 }
 
 // createOrVerifyNamespace 创建或核对沙箱 Namespace,拒绝复用其他沙箱或旧安全标签的对象。

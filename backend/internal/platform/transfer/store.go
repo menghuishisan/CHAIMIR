@@ -9,7 +9,6 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/intx"
-	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/transfer/internal/sqlcgen"
 	"chaimir/pkg/apperr"
@@ -19,11 +18,12 @@ import (
 
 // Store 描述统一导入导出中心可被服务层使用的持久化契约。
 type Store interface {
+	ListDueExports(context.Context, string, int32) ([]Task, error)
 	CountFailures(context.Context, contracts.AlertMetricQuery) (int64, error)
 	CreateTask(ctx context.Context, task Task) (Task, error)
 	GetTask(ctx context.Context, tenantID, taskID int64) (Task, error)
-	// ListTasks 返回当前页、总数与「按类型」分段计数(套用状态筛选,不套用类型筛选),三者同一事务读取
-	ListTasks(ctx context.Context, query ListTasksQuery) ([]Task, int64, pagex.FacetGroup, error)
+	// ListTasks 在同一事务读取当前页与总数。
+	ListTasks(ctx context.Context, query ListTasksQuery) ([]Task, int64, error)
 	ClaimTask(ctx context.Context, tenantID, taskID int64, leaseToken string, leaseDuration time.Duration) (Task, error)
 	RenewTaskLease(ctx context.Context, tenantID, taskID int64, leaseToken string, leaseDuration time.Duration) (bool, error)
 	completeTask(ctx context.Context, task Task, artifact Artifact) (Task, error)
@@ -34,7 +34,6 @@ type Store interface {
 type ListTasksQuery struct {
 	TenantID  int64
 	AccountID int64
-	Channel   Channel
 	Status    Status
 	Limit     int32
 	Offset    int32
@@ -71,33 +70,30 @@ func (s *store) CreateTask(ctx context.Context, task Task) (Task, error) {
 	var out Task
 	joined, err := s.joinTaskTx(ctx, task.TenantID, func(ctx context.Context, tx pgx.Tx) error {
 		row, err := sqlcgen.New(tx).CreateTransferTask(ctx, sqlcgen.CreateTransferTaskParams{
-			ID:                  task.TaskID,
-			TenantID:            task.TenantID,
-			AccountID:           task.AccountID,
-			Channel:             string(task.Channel),
-			Subject:             task.Subject,
-			Status:              string(task.Status),
-			ContentType:         task.ContentType,
-			FileName:            task.FileName,
-			AttemptCount:        attemptCount,
-			MaxAttempts:         maxAttempts,
-			LastError:           task.LastError,
-			ArtifactRef:         task.Artifact.ObjectRef,
-			ArtifactSize:        task.Artifact.Size,
-			ArtifactContentType: task.Artifact.ContentType,
-			ArtifactFileName:    task.Artifact.FileName,
-			CreatedAt:           timex.RequiredTimestamptz(task.CreatedAt),
-			UpdatedAt:           timex.RequiredTimestamptz(task.UpdatedAt),
-			CompletedAt:         timex.Timestamptz(task.CompletedAt),
-			NextAttemptAfter:    timex.Timestamptz(task.NextAttemptAfter),
-			LeaseToken:          task.LeaseToken,
-			LeaseUntil:          timex.Timestamptz(task.LeaseUntil),
+			ID:               task.TaskID,
+			Input:            task.Input,
+			TenantID:         task.TenantID,
+			AccountID:        task.AccountID,
+			Subject:          task.Subject,
+			Status:           statusCode(task.Status),
+			ContentType:      task.ContentType,
+			FileName:         task.FileName,
+			AttemptCount:     attemptCount,
+			MaxAttempts:      maxAttempts,
+			LastError:        task.LastError,
+			ArtifactRef:      task.Artifact.ObjectRef,
+			ArtifactSize:     task.Artifact.Size,
+			CreatedAt:        timex.RequiredTimestamptz(task.CreatedAt),
+			CompletedAt:      timex.Timestamptz(task.CompletedAt),
+			NextAttemptAfter: timex.Timestamptz(task.NextAttemptAfter),
+			LeaseToken:       task.LeaseToken,
+			LeaseUntil:       timex.Timestamptz(task.LeaseUntil),
 		})
 		if err != nil {
 			return err
 		}
-		out = taskFromRow(row)
-		return nil
+		out, err = taskFromRow(row)
+		return err
 	})
 	if err != nil {
 		return Task{}, mapStoreError(err)
@@ -116,8 +112,8 @@ func (s *store) GetTask(ctx context.Context, tenantID, taskID int64) (Task, erro
 		if err != nil {
 			return err
 		}
-		out = taskFromRow(row)
-		return nil
+		out, err = taskFromRow(row)
+		return err
 	})
 	if err != nil {
 		return Task{}, mapStoreError(err)
@@ -127,17 +123,15 @@ func (s *store) GetTask(ctx context.Context, tenantID, taskID int64) (Task, erro
 
 // ListTasks 查询当前账号名下的导入导出任务,并在同一事务内取回符合条件的总数。
 // 总数与当前页在同一事务读取:分两次请求容易在任务状态推进时给出自相矛盾的分页。
-func (s *store) ListTasks(ctx context.Context, query ListTasksQuery) ([]Task, int64, pagex.FacetGroup, error) {
+func (s *store) ListTasks(ctx context.Context, query ListTasksQuery) ([]Task, int64, error) {
 	var out []Task
 	var total int64
-	byChannel := pagex.FacetGroup{}
 	err := s.withTaskTx(ctx, query.TenantID, func(ctx context.Context, tx pgx.Tx) error {
 		queries := sqlcgen.New(tx)
 		rows, err := queries.ListTransferTasks(ctx, sqlcgen.ListTransferTasksParams{
 			TenantID:   query.TenantID,
 			AccountID:  query.AccountID,
-			Channel:    string(query.Channel),
-			Status:     string(query.Status),
+			Status:     statusCode(query.Status),
 			PageLimit:  query.Limit,
 			PageOffset: query.Offset,
 		})
@@ -147,30 +141,21 @@ func (s *store) ListTasks(ctx context.Context, query ListTasksQuery) ([]Task, in
 		total, err = queries.CountTransferTasks(ctx, sqlcgen.CountTransferTasksParams{
 			TenantID:  query.TenantID,
 			AccountID: query.AccountID,
-			Channel:   string(query.Channel),
-			Status:    string(query.Status),
+			Status:    statusCode(query.Status),
 		})
 		if err != nil {
 			return err
 		}
-		out = tasksFromRows(rows)
-		channels, err := queries.CountTransferTasksByChannel(ctx, sqlcgen.CountTransferTasksByChannelParams{
-			TenantID:  query.TenantID,
-			AccountID: query.AccountID,
-			Status:    string(query.Status),
-		})
+		out, err = tasksFromRows(rows)
 		if err != nil {
 			return err
-		}
-		for _, row := range channels {
-			byChannel.Add(row.Channel, row.Count)
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, 0, nil, mapStoreError(err)
+		return nil, 0, mapStoreError(err)
 	}
-	return out, total, byChannel, nil
+	return out, total, nil
 }
 
 // ClaimTask 使用 task ID 和状态条件原子领取模块 worker 的任务。
@@ -187,8 +172,8 @@ func (s *store) ClaimTask(ctx context.Context, tenantID, taskID int64, leaseToke
 		if err != nil {
 			return err
 		}
-		out = taskFromRow(row)
-		return nil
+		out, err = taskFromRow(row)
+		return err
 	})
 	if err != nil {
 		return Task{}, mapTransitionError(err)
@@ -223,13 +208,12 @@ func (s *store) completeTask(ctx context.Context, task Task, artifact Artifact) 
 		row, err := sqlcgen.New(tx).CompleteTransferTask(ctx, sqlcgen.CompleteTransferTaskParams{
 			TenantID: task.TenantID, ID: task.TaskID, LeaseToken: task.LeaseToken,
 			ArtifactRef: artifact.ObjectRef, ArtifactSize: artifact.Size,
-			ArtifactContentType: artifact.ContentType, ArtifactFileName: artifact.FileName,
 		})
 		if err != nil {
 			return err
 		}
-		out = taskFromRow(row)
-		return nil
+		out, err = taskFromRow(row)
+		return err
 	})
 	if err != nil {
 		return Task{}, mapTransitionError(err)
@@ -248,8 +232,8 @@ func (s *store) FailTask(ctx context.Context, task Task, reason string, retryDel
 		if err != nil {
 			return err
 		}
-		out = taskFromRow(row)
-		return nil
+		out, err = taskFromRow(row)
+		return err
 	})
 	if err != nil {
 		return Task{}, mapTransitionError(err)
@@ -313,4 +297,17 @@ func (s *store) CountFailures(ctx context.Context, q contracts.AlertMetricQuery)
 		return err
 	})
 	return n, err
+}
+
+func (s *store) ListDueExports(ctx context.Context, subject string, limit int32) ([]Task, error) {
+	var items []Task
+	err := s.db.WithPrivilegedModuleTx(ctx, "transfer", func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := sqlcgen.New(tx).ListDueExportTasks(ctx, sqlcgen.ListDueExportTasksParams{Subject: subject, Limit: limit})
+		if err != nil {
+			return err
+		}
+		items, err = tasksFromRows(rows)
+		return err
+	})
+	return items, mapStoreError(err)
 }

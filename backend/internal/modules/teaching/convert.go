@@ -12,16 +12,13 @@ import (
 
 // courseDTO 将课程领域模型转换为 HTTP 响应结构。
 func courseDTO(c Course) (CourseDTO, error) {
-	schedule, err := jsonx.CloneObjectStrict(c.Schedule)
-	if err != nil {
-		return CourseDTO{}, err
-	}
-	return CourseDTO{ID: ids.ID(c.ID), TenantID: ids.ID(c.TenantID), TeacherID: ids.ID(c.TeacherID), Name: c.Name, Description: c.Description, Type: c.Type, Difficulty: c.Difficulty, CoverRef: c.CoverRef, Semester: c.Semester, Credits: c.Credits, Schedule: schedule, StartAt: timex.RFC3339OrEmpty(c.StartAt), EndAt: timex.RFC3339OrEmpty(c.EndAt), InviteCode: c.InviteCode, Status: c.Status, Visibility: c.Visibility, CreatedAt: timex.RFC3339OrEmpty(c.CreatedAt), UpdatedAt: timex.RFC3339OrEmpty(c.UpdatedAt)}, nil
+	schedule := append([]CourseScheduleSlot{}, c.Schedule...)
+	return CourseDTO{ID: ids.ID(c.ID), TenantID: ids.ID(c.TenantID), TeacherID: ids.ID(c.TeacherID), Name: c.Name, Description: c.Description, Type: c.Type, Difficulty: c.Difficulty, CoverRef: c.CoverRef, SemesterID: ids.ID(c.SemesterID), Semester: c.Semester, Credits: c.Credits, Schedule: schedule, StartAt: timex.RFC3339OrEmpty(c.StartAt), EndAt: timex.RFC3339OrEmpty(c.EndAt), InviteCode: c.InviteCode, Status: c.Status, Visibility: c.Visibility, CreatedAt: timex.RFC3339OrEmpty(c.CreatedAt), UpdatedAt: timex.RFC3339OrEmpty(c.UpdatedAt)}, nil
 }
 
 // chapterDTO 将章节领域模型转换为 HTTP 响应结构。
 func chapterDTO(c Chapter) ChapterDTO {
-	return ChapterDTO{ID: ids.ID(c.ID), CourseID: ids.ID(c.CourseID), Title: c.Title, Sort: c.Sort, CreatedAt: timex.RFC3339OrEmpty(c.CreatedAt), UpdatedAt: timex.RFC3339OrEmpty(c.UpdatedAt)}
+	return ChapterDTO{ID: ids.ID(c.ID), CourseID: ids.ID(c.CourseID), Title: c.Title, Sort: c.Sort}
 }
 
 // lessonDTO 将课时领域模型转换为 HTTP 响应结构。
@@ -30,7 +27,7 @@ func lessonDTO(l Lesson) (LessonDTO, error) {
 	if err != nil {
 		return LessonDTO{}, err
 	}
-	return LessonDTO{ID: ids.ID(l.ID), ChapterID: ids.ID(l.ChapterID), Title: l.Title, ContentType: l.ContentType, ContentRef: contentRef, Sort: l.Sort, CreatedAt: timex.RFC3339OrEmpty(l.CreatedAt), UpdatedAt: timex.RFC3339OrEmpty(l.UpdatedAt)}, nil
+	return LessonDTO{ID: ids.ID(l.ID), ChapterID: ids.ID(l.ChapterID), Title: l.Title, ContentType: l.ContentType, ContentRef: contentRef, Sort: l.Sort}, nil
 }
 
 // lessonContentRefDTO 按课时形态把内部 JSONB 投影为公开固定结构。
@@ -63,7 +60,7 @@ func lessonContentRefDTO(contentType int16, ref map[string]any) (LessonContentRe
 
 // memberDTO 将课程成员关系转换为 HTTP 响应结构。
 func memberDTO(m CourseMember, profile contracts.AccountInfo) MemberDTO {
-	return MemberDTO{ID: ids.ID(m.ID), CourseID: ids.ID(m.CourseID), StudentID: ids.ID(m.StudentID), StudentName: profile.Name, StudentNo: profile.No, JoinMode: m.JoinMode, JoinedAt: timex.RFC3339OrEmpty(m.JoinedAt)}
+	return MemberDTO{CourseID: ids.ID(m.CourseID), StudentID: ids.ID(m.StudentID), StudentName: profile.Name, StudentNo: profile.No, JoinMode: m.JoinMode, JoinedAt: timex.RFC3339OrEmpty(m.JoinedAt)}
 }
 
 // memberDTOs 批量转换课程成员,姓名与学号经 M1 账号契约一次批量解析,避免 N+1。
@@ -83,11 +80,7 @@ func memberDTOs(members []CourseMember, profiles map[int64]contracts.AccountInfo
 
 // assignmentDTO 将作业外壳转换为 HTTP 响应结构。
 func assignmentDTO(a Assignment) (AssignmentDTO, error) {
-	latePenalty, err := jsonx.CloneObjectStrict(a.LatePenalty)
-	if err != nil {
-		return AssignmentDTO{}, err
-	}
-	return AssignmentDTO{ID: ids.ID(a.ID), CourseID: ids.ID(a.CourseID), Title: a.Title, ChapterID: ids.ID(a.ChapterID), DueAt: timex.RFC3339OrEmpty(a.DueAt), MaxAttempts: a.MaxAttempts, LatePolicy: a.LatePolicy, LatePenalty: latePenalty, Status: a.Status, CreatedAt: timex.RFC3339OrEmpty(a.CreatedAt), UpdatedAt: timex.RFC3339OrEmpty(a.UpdatedAt)}, nil
+	return AssignmentDTO{ID: ids.ID(a.ID), CourseID: ids.ID(a.CourseID), Title: a.Title, ChapterID: ids.ID(a.ChapterID), DueAt: timex.RFC3339OrEmpty(a.DueAt), MaxAttempts: a.MaxAttempts, LatePolicy: a.LatePolicy, LatePenalty: a.LatePenalty, Status: a.Status, CreatedAt: timex.RFC3339OrEmpty(a.CreatedAt)}, nil
 }
 
 // assignmentItemDTO 将作业题目引用和 M5 题面快照组合为响应结构。
@@ -96,7 +89,7 @@ func assignmentItemDTO(item AssignmentItemFace) (AssignmentItemDTO, error) {
 	if err != nil {
 		return AssignmentItemDTO{}, err
 	}
-	return AssignmentItemDTO{ID: ids.ID(item.ID), ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, Seq: item.Seq, Title: item.Title, Type: item.Type, Difficulty: item.Difficulty, Body: body}, nil
+	return AssignmentItemDTO{ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, Seq: item.Seq, Title: item.Title, Type: item.Type, Difficulty: item.Difficulty, Body: body}, nil
 }
 
 // assignmentDetailDTO 将作业详情转换为学生或教师读取的完整响应。
@@ -131,7 +124,7 @@ func submissionDTO(s Submission) (SubmissionDTO, error) {
 	if err != nil {
 		return SubmissionDTO{}, err
 	}
-	return SubmissionDTO{ID: ids.ID(s.ID), AssignmentID: ids.ID(s.AssignmentID), StudentID: ids.ID(s.StudentID), AttemptNo: s.AttemptNo, Content: content, ManualMaxScore: manualMaximumScore(s.ContentRef), AutoScore: s.AutoScore, ManualScore: s.ManualScore, FinalScore: s.FinalScore, Comment: s.Comment, IsLate: s.IsLate, Status: s.Status, SubmittedAt: timex.RFC3339OrEmpty(s.SubmittedAt)}, nil
+	return SubmissionDTO{ID: ids.ID(s.ID), AssignmentID: ids.ID(s.AssignmentID), StudentID: ids.ID(s.StudentID), AttemptNo: s.AttemptNo, Content: content, ManualMaxScore: s.ManualMaxScore, AutoScore: s.AutoScore, ManualScore: s.ManualScore, FinalScore: s.FinalScore, Comment: s.Comment, IsLate: s.IsLate, Status: s.Status, SubmittedAt: timex.RFC3339OrEmpty(s.SubmittedAt)}, nil
 }
 
 // draftDTO 将服务端权威作答草稿转换为 HTTP 响应结构。
@@ -160,12 +153,12 @@ func announcementDTO(a Announcement) AnnouncementDTO {
 
 // reviewDTO 将课程评价转换为 HTTP 响应结构。
 func reviewDTO(r CourseReview) ReviewDTO {
-	return ReviewDTO{ID: ids.ID(r.ID), CourseID: ids.ID(r.CourseID), StudentID: ids.ID(r.StudentID), Rating: r.Rating, Comment: r.Comment, CreatedAt: timex.RFC3339OrEmpty(r.CreatedAt)}
+	return ReviewDTO{CourseID: ids.ID(r.CourseID), StudentID: ids.ID(r.StudentID), Rating: r.Rating, Comment: r.Comment, CreatedAt: timex.RFC3339OrEmpty(r.CreatedAt)}
 }
 
 // gradeWeightDTO 将成绩权重配置转换为 HTTP 响应结构。
 func gradeWeightDTO(w GradeWeight) GradeWeightDTO {
-	return GradeWeightDTO{ID: ids.ID(w.ID), SourceType: w.SourceType, SourceRef: w.SourceRef, Weight: w.Weight}
+	return GradeWeightDTO{SourceType: w.SourceType, SourceRef: w.SourceRef, Weight: w.Weight}
 }
 
 // gradeDTO 将单课程成绩转换为 HTTP 响应结构。
@@ -190,7 +183,7 @@ func contractGrade(g CourseGrade) contracts.TeachingCourseGrade {
 
 // contractCourse 将 M6 课程转换为 M11 所需的只读归属摘要。
 func contractCourse(c Course) contracts.TeachingCourseInfo {
-	return contracts.TeachingCourseInfo{TenantID: c.TenantID, CourseID: c.ID, Name: c.Name, TeacherID: c.TeacherID, Semester: c.Semester, Credits: c.Credits, Status: c.Status}
+	return contracts.TeachingCourseInfo{TenantID: c.TenantID, CourseID: c.ID, Name: c.Name, TeacherID: c.TeacherID, SemesterID: c.SemesterID, Semester: c.Semester, Credits: c.Credits, Status: c.Status}
 }
 
 // finalTotal 按 M6 规则选择手动覆盖成绩或自动成绩作为最终分。

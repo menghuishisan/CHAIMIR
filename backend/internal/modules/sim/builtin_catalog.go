@@ -20,6 +20,7 @@ import (
 	"chaimir/internal/platform/jsonx"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
+	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/snowflake"
 )
 
@@ -98,7 +99,7 @@ func loadBuiltinCatalog() ([]Package, error) {
 		return nil, apperr.ErrInternal.WithCause(fmt.Errorf("读取内置仿真包清单失败: %w", err))
 	}
 	var doc builtinCatalogDoc
-	if err := jsonx.DecodeStrictKnownFields(raw, &doc); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &doc); err != nil {
 		return nil, apperr.ErrInternal.WithCause(fmt.Errorf("解析内置仿真包清单失败: %w", err))
 	}
 	if len(doc.Packages) == 0 {
@@ -151,7 +152,6 @@ func builtinPackageFromManifest(doc simPackageManifest) (Package, error) {
 		BundleKey:         builtinBundleRefPrefix + code + "@" + version,
 		BundleHash:        pkgcrypto.SHA256Hex(canonical),
 		InteractionSchema: manifest.InteractionSchema,
-		CodeTrace:         manifest.CodeTrace,
 		AuthorType:        AuthorPlatformBuiltIn,
 		Status:            PackageStatusPublished,
 	}, nil

@@ -12,58 +12,28 @@ type JudgeEventOutbox struct {
 	ID            int64              `json:"id"`
 	TenantID      int64              `json:"tenant_id"`
 	TaskID        int64              `json:"task_id"`
-	Subject       string             `json:"subject"`
+	Subject       int16              `json:"subject"`
 	Payload       []byte             `json:"payload"`
 	Status        int16              `json:"status"`
 	RetryCount    int32              `json:"retry_count"`
 	NextAttemptAt pgtype.Timestamptz `json:"next_attempt_at"`
 	LastError     pgtype.Text        `json:"last_error"`
-	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 	LeaseToken    string             `json:"lease_token"`
 	LeaseUntil    pgtype.Timestamptz `json:"lease_until"`
 }
 
 type JudgeResult struct {
-	ID              int64              `json:"id"`
-	TaskID          int64              `json:"task_id"`
-	TenantID        int64              `json:"tenant_id"`
-	Version         int32              `json:"version"`
-	Passed          bool               `json:"passed"`
-	Score           int32              `json:"score"`
-	MaxScore        int32              `json:"max_score"`
-	Details         []byte             `json:"details"`
-	ReplayTrace     []byte             `json:"replay_trace"`
-	JudgeSandboxRef string             `json:"judge_sandbox_ref"`
-	JudgedAt        pgtype.Timestamptz `json:"judged_at"`
-	IsRejudge       bool               `json:"is_rejudge"`
-}
-
-type JudgeTask struct {
-	ID                int64              `json:"id"`
-	TenantID          int64              `json:"tenant_id"`
-	JudgerID          int64              `json:"judger_id"`
-	SourceRef         string             `json:"source_ref"`
-	SourceOwnerID     int64              `json:"source_owner_id"`
-	SourceCourseID    int64              `json:"source_course_id"`
-	SourceScope       string             `json:"source_scope"`
-	SubmitterTenantID int64              `json:"submitter_tenant_id"`
-	SubmitterID       int64              `json:"submitter_id"`
-	ProblemRef        string             `json:"problem_ref"`
-	CodeStorageKey    string             `json:"code_storage_key"`
-	CodeHash          string             `json:"code_hash"`
-	InputSnapshot     []byte             `json:"input_snapshot"`
-	SandboxMode       int16              `json:"sandbox_mode"`
-	TargetSandboxRef  pgtype.Text        `json:"target_sandbox_ref"`
-	Priority          int16              `json:"priority"`
-	Status            int16              `json:"status"`
-	RetryCount        int32              `json:"retry_count"`
-	MaxRetries        int32              `json:"max_retries"`
-	LastError         pgtype.Text        `json:"last_error"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
-	LeaseToken        string             `json:"lease_token"`
-	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+	TaskID         int64              `json:"task_id"`
+	TenantID       int64              `json:"tenant_id"`
+	Version        int32              `json:"version"`
+	Passed         bool               `json:"passed"`
+	Score          int32              `json:"score"`
+	MaxScore       int32              `json:"max_score"`
+	Details        []byte             `json:"details"`
+	ReplayTrace    []byte             `json:"replay_trace"`
+	JudgeSandboxID pgtype.Int8        `json:"judge_sandbox_id"`
+	JudgedAt       pgtype.Timestamptz `json:"judged_at"`
+	IsRejudge      bool               `json:"is_rejudge"`
 }
 
 type Judger struct {
@@ -71,24 +41,11 @@ type Judger struct {
 	Code              string             `json:"code"`
 	Name              string             `json:"name"`
 	Type              int16              `json:"type"`
-	ExecutorRef       string             `json:"executor_ref"`
 	RuntimeRequired   bool               `json:"runtime_required"`
-	DefaultTimeoutSec int32              `json:"default_timeout_sec"`
+	TimeoutSec        int32              `json:"timeout_sec"`
 	ResourceSpec      []byte             `json:"resource_spec"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
 	SelftestStatus    int16              `json:"selftest_status"`
 	Status            int16              `json:"status"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
-}
-
-type SubmissionFingerprint struct {
-	ID                int64              `json:"id"`
-	TenantID          int64              `json:"tenant_id"`
-	SourceRef         string             `json:"source_ref"`
-	ProblemRef        string             `json:"problem_ref"`
-	SubmitterTenantID int64              `json:"submitter_tenant_id"`
-	SubmitterID       int64              `json:"submitter_id"`
-	CodeHash          string             `json:"code_hash"`
-	SimVector         []byte             `json:"sim_vector"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 }

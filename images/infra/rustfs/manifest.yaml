@@ -20,11 +20,15 @@ source:
 upstream:
   image: rustfs/rustfs
   registry: docker.io
-  version: 1.0.0-rc.3
-  digest: sha256:800cf3f352a0a27e3275ca854a51f0027975d7acc7a0d52089a35bcc9fcbf0b5
+  version: 1.0.7
+  digest: sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
   source_repository: https://github.com/rustfs/rustfs
-  commit: 1aae6803739a5bac67e0d702ac46d43f09fb06dd
+  commit: 03c8a1733d57a6ffc3095f63f765d396f5d04a3a
   license: Apache-2.0
+  runtime_packages:
+    - busybox=1.37.0-r32
+    - busybox-binsh=1.37.0-r32
+    - ssl_client=1.37.0-r32
   reuse_policy: fixed-upstream-wrapper
 private_delivery:
   offline_bundle: true
@@ -34,9 +38,13 @@ build:
   dockerfile: Dockerfile
 data_driven: false
 capabilities:
-  - s3-object-storage
-  - artifact-store
-  - backup-store
+  provides:
+    - name: s3-object-storage
+      version: "1"
+    - name: artifact-store
+      version: "1"
+    - name: backup-store
+      version: "1"
 env_keys:
   config:
     - RUSTFS_ADDRESS

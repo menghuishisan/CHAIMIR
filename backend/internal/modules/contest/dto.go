@@ -21,23 +21,36 @@ type ContestRequest struct {
 	FreezeMinutes int32     `json:"freeze_minutes"`
 }
 
+// ContestSafetyResolutionRequest 是组织者对安全暂停做出的整场处置决定。
+type ContestSafetyResolutionRequest struct {
+	Mode string `json:"mode"`
+}
+
+// ContestSafetyNotificationRetryDTO reports how many exhausted requests were requeued.
+type ContestSafetyNotificationRetryDTO struct {
+	RetriedCount int64 `json:"retried_count"`
+}
+
 // ContestDTO 是竞赛定义输出。
 type ContestDTO struct {
-	ID               ids.ID    `json:"id"`
-	OrganizerID      ids.ID    `json:"organizer_id"`
-	LeaderboardTopic string    `json:"leaderboard_topic"`
-	Name             string    `json:"name"`
-	Mode             int16     `json:"mode"`
-	MatchMode        int16     `json:"match_mode,omitempty"`
-	TeamMode         int16     `json:"team_mode"`
-	SignupStart      time.Time `json:"signup_start"`
-	SignupEnd        time.Time `json:"signup_end"`
-	StartAt          time.Time `json:"start_at"`
-	EndAt            time.Time `json:"end_at"`
-	FreezeMinutes    int32     `json:"freeze_minutes"`
-	Status           int16     `json:"status"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	ID                   ids.ID    `json:"id"`
+	OrganizerID          ids.ID    `json:"organizer_id"`
+	LeaderboardTopic     string    `json:"leaderboard_topic"`
+	Name                 string    `json:"name"`
+	Mode                 int16     `json:"mode"`
+	MatchMode            int16     `json:"match_mode,omitempty"`
+	TeamMode             int16     `json:"team_mode"`
+	SignupStart          time.Time `json:"signup_start"`
+	SignupEnd            time.Time `json:"signup_end"`
+	StartAt              time.Time `json:"start_at"`
+	EndAt                time.Time `json:"end_at"`
+	FreezeMinutes        int32     `json:"freeze_minutes"`
+	Status               int16     `json:"status"`
+	SafetyPaused         bool      `json:"safety_paused"`
+	SafetyPauseStartedAt time.Time `json:"safety_pause_started_at"`
+	SafetyPauseReason    string    `json:"safety_pause_reason,omitempty"`
+	CreatedAt            time.Time `json:"created_at"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 // ProblemRequest 是竞赛题目编排请求。
@@ -52,7 +65,6 @@ type ProblemRequest struct {
 
 // ProblemDTO 是竞赛题目引用输出。
 type ProblemDTO struct {
-	ID                ids.ID              `json:"id"`
 	ContestID         ids.ID              `json:"contest_id"`
 	Title             string              `json:"title,omitempty"`
 	ItemCode          string              `json:"item_code"`
@@ -82,18 +94,14 @@ type TeamDTO struct {
 	Name       string          `json:"name"`
 	InviteCode string          `json:"invite_code,omitempty"`
 	Status     int16           `json:"status"`
-	CreatedAt  time.Time       `json:"created_at"`
 	Members    []TeamMemberDTO `json:"members"`
 }
 
 // TeamMemberDTO 是队员输出。
 type TeamMemberDTO struct {
-	ID             ids.ID    `json:"id"`
-	TeamID         ids.ID    `json:"team_id"`
-	AccountID      ids.ID    `json:"account_id"`
-	MemberTenantID ids.ID    `json:"member_tenant_id"`
-	IsLeader       bool      `json:"is_leader"`
-	JoinedAt       time.Time `json:"joined_at"`
+	AccountID      ids.ID `json:"account_id"`
+	MemberTenantID ids.ID `json:"member_tenant_id"`
+	IsLeader       bool   `json:"is_leader"`
 }
 
 // EnvRequest 是实操题环境启动请求。
@@ -141,17 +149,17 @@ type ContestSandboxChainRequest struct {
 
 // ContestSandboxResponse 是 M8 网关对学生暴露的沙箱摘要，不泄露组织租户的 Namespace。
 type ContestSandboxResponse struct {
-	SandboxID           ids.ID                          `json:"sandbox_id"`
-	SourceRef           string                          `json:"source_ref"`
-	OwnerAccountID      ids.ID                          `json:"owner_account_id"`
+	SandboxID      ids.ID `json:"sandbox_id"`
+	SourceRef      string `json:"source_ref"`
+	OwnerAccountID ids.ID `json:"owner_account_id"`
 
-	RuntimeInstances    []string                        `json:"runtime_instances"`
-	Phase               int16                           `json:"phase"`
-	Status              int16                           `json:"status"`
-	ToolAccess          []contracts.SandboxToolAccess   `json:"tool_access"`
-	Capabilities        contracts.SandboxCapabilities   `json:"capabilities"`
-	ResourceUsage       *contracts.SandboxResourceUsage `json:"resource_usage"`
-	WorkspaceRevision   int64                           `json:"workspace_revision"`
+	RuntimeInstances  []string                        `json:"runtime_instances"`
+	Phase             int16                           `json:"phase"`
+	Status            int16                           `json:"status"`
+	ToolAccess        []contracts.SandboxToolAccess   `json:"tool_access"`
+	Capabilities      contracts.SandboxCapabilities   `json:"capabilities"`
+	ResourceUsage     *contracts.SandboxResourceUsage `json:"resource_usage"`
+	WorkspaceRevision int64                           `json:"workspace_revision"`
 }
 
 // SubmitRequest 是解题赛提交请求。
@@ -164,7 +172,7 @@ type SubmitRequest struct {
 type SubmissionDTO struct {
 	ID                ids.ID         `json:"id"`
 	ContestID         ids.ID         `json:"contest_id"`
-	ProblemID         ids.ID         `json:"problem_id"`
+	ProblemSeq        int32          `json:"problem_seq"`
 	TeamID            ids.ID         `json:"team_id"`
 	SubmitterTenantID ids.ID         `json:"submitter_tenant_id"`
 	SubmitterID       ids.ID         `json:"submitter_id"`
@@ -180,16 +188,16 @@ type SubmissionDTO struct {
 
 // BattleEntryRequest 是提交参战物请求。
 type BattleEntryRequest struct {
-	ProblemID ids.ID `json:"problem_id"`
-	SandboxID ids.ID `json:"sandbox_id"`
-	Role      int16  `json:"role"`
+	ProblemSeq int32  `json:"problem_seq"`
+	SandboxID  ids.ID `json:"sandbox_id"`
+	Role       int16  `json:"role"`
 }
 
 // BattleEntryDTO 是参战物输出。
 type BattleEntryDTO struct {
 	ID          ids.ID    `json:"id"`
 	ContestID   ids.ID    `json:"contest_id"`
-	ProblemID   ids.ID    `json:"problem_id"`
+	ProblemSeq  int32     `json:"problem_seq"`
 	TeamID      ids.ID    `json:"team_id"`
 	Role        int16     `json:"role"`
 	ArtifactRef string    `json:"artifact_ref"`
@@ -203,7 +211,7 @@ type BattleEntryDTO struct {
 type BattleMatchDTO struct {
 	ID              ids.ID               `json:"id"`
 	ContestID       ids.ID               `json:"contest_id"`
-	ProblemID       ids.ID               `json:"problem_id"`
+	ProblemSeq      int32                `json:"problem_seq"`
 	EntryAID        ids.ID               `json:"entry_a_id"`
 	EntryBID        ids.ID               `json:"entry_b_id"`
 	SourceRef       string               `json:"source_ref"`
@@ -214,7 +222,7 @@ type BattleMatchDTO struct {
 	ReplayAvailable bool                 `json:"replay_available"`
 	Status          int16                `json:"status"`
 	MatchedAt       time.Time            `json:"matched_at"`
-	FinishedAt      time.Time            `json:"finished_at,omitempty"`
+	FinishedAt      time.Time            `json:"finished_at"`
 }
 
 // BattleScoreDeltaDTO 是对局结算的公开固定结构,雪花 ID 始终以字符串输出。
@@ -283,7 +291,6 @@ type LadderDTO struct {
 	SolvedCount int32      `json:"solved_count"`
 	LastSolveAt *time.Time `json:"last_solve_at,omitempty"`
 	Rank        int32      `json:"rank"`
-	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // LeaderboardPushDTO 通知客户端重读榜单，不复制 HTTP 排名数据。
@@ -293,7 +300,6 @@ type LeaderboardPushDTO struct {
 
 // ResultSnapshotDTO 是竞赛归档后的最终榜单快照输出。
 type ResultSnapshotDTO struct {
-	ID           ids.ID                   `json:"id"`
 	TenantID     ids.ID                   `json:"tenant_id,omitempty"`
 	ContestID    ids.ID                   `json:"contest_id"`
 	FinalRanking []LadderSnapshotEntryDTO `json:"final_ranking"`
@@ -309,7 +315,6 @@ type LadderSnapshotEntryDTO struct {
 	SolvedCount int32      `json:"solved_count"`
 	LastSolveAt *time.Time `json:"last_solve_at,omitempty"`
 	Rank        int32      `json:"rank"`
-	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
 // CheatRecordRequest 是违规判定请求。

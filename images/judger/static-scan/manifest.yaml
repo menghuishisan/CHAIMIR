@@ -20,6 +20,8 @@ source:
 upstream:
   packages:
     - slither-analyzer==0.11.3
+    - aiohttp==3.14.5
+    - msgpack==1.2.4
   binaries:
     - solc 0.8.20 at /usr/local/bin/solc-0.8.20
     - solc 0.8.24 at /usr/local/bin/solc-0.8.24
@@ -28,7 +30,17 @@ upstream:
   foundry_digest: sha256:bdc584033cefab8be282c7f57c263cda42f04700cd1ec88d64bebe2f645aba72
   solc_source_image: tool/slither
   runtime: alpine:3.23
-  runtime_digest: sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
+  runtime_digest: sha256:644c1ad8fc45cc581ab1b5ea7ec1bebc9b037fd4801ad697ca124deb3f9c9332
+  runtime_packages:
+    - busybox=1.37.0-r31
+    - busybox-binsh=1.37.0-r31
+    - curl=8.23.0-r0
+    - musl=1.2.5-r24
+    - musl-utils=1.2.5-r24
+    - openssl=3.5.10-r0
+    - py3-setuptools=80.9.0-r2
+    - ssl_client=1.37.0-r31
+    - zlib=1.4-r0
   reuse_policy: mature-security-toolchain-wrapper
 data_driven: true
 toolchain:
@@ -44,8 +56,10 @@ toolchain:
       executable: /usr/local/bin/solc-0.8.26
 capabilities:
   provides:
-    - judger
-    - static-security-scan
+    - name: judger
+      version: "1"
+    - name: static-security-scan
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one
@@ -122,7 +136,11 @@ selftest:
       command:
         - sh
         - -lc
-        - 'set -eu; /opt/slither/bin/slither --version; for version in 0.8.20 0.8.24 0.8.26; do case "$(/usr/local/bin/solc-${version} --version)" in *"Version: ${version}"*) ;; *) exit 1 ;; esac; done'
+        - 'set -eu; export HOME=/tmp; /opt/slither/bin/slither --version; for version in 0.8.20 0.8.24 0.8.26; do case "$(/usr/local/bin/solc-${version} --version)" in *"Version: ${version}"*) ;; *) exit 1 ;; esac; done'
+  behavioral:
+    - name: clean-and-vulnerable-solidity-judgment
+      script: deploy/tests/static-scan-runtime.py
+      timeout_seconds: 300
 supply_chain:
   sbom: true
   trivy_required: true

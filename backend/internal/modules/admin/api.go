@@ -3,7 +3,6 @@ package admin
 
 import (
 	"strings"
-	"time"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/auth"
@@ -95,11 +94,7 @@ func (a adminAPI) exportAudit(c *gin.Context) {
 
 // listAlertRules 查询告警规则。
 func (a adminAPI) listAlertRules(c *gin.Context) {
-	scope, ok := httpx.QueryInt16(c, "scope", httpx.QueryIntRule{Default: 0, Min: 0, Max: 2, HasMax: true})
-	if !ok {
-		return
-	}
-	out6, err := a.svc.ListAlertRules(c.Request.Context(), scope)
+	out6, err := a.svc.ListAlertRules(c.Request.Context())
 	httpx.Write(c, out6, err)
 }
 
@@ -191,11 +186,11 @@ func auditQuery(c *gin.Context, page, size int) (contracts.AuditQuery, bool) {
 	if !ok {
 		return contracts.AuditQuery{}, false
 	}
-	from, ok := queryRFC3339(c, "from")
+	from, ok := httpx.QueryRFC3339(c, "from", apperr.ErrAdminAuditQueryInvalid)
 	if !ok {
 		return contracts.AuditQuery{}, false
 	}
-	to, ok := queryRFC3339(c, "to")
+	to, ok := httpx.QueryRFC3339(c, "to", apperr.ErrAdminAuditQueryInvalid)
 	if !ok {
 		return contracts.AuditQuery{}, false
 	}
@@ -205,20 +200,6 @@ func auditQuery(c *gin.Context, page, size int) (contracts.AuditQuery, bool) {
 	}
 	queryPage, querySize := pagex.Int32(page, size)
 	return contracts.AuditQuery{TenantID: tenantID, ActorID: actorID, Action: strings.TrimSpace(c.Query("action")), TargetType: strings.TrimSpace(c.Query("target_type")), From: from, To: to, Page: queryPage, Size: querySize}, true
-}
-
-// queryRFC3339 解析可选 RFC3339 时间查询参数。
-func queryRFC3339(c *gin.Context, key string) (time.Time, bool) {
-	raw := strings.TrimSpace(c.Query(key))
-	if raw == "" {
-		return time.Time{}, true
-	}
-	value, err := timex.ParseRFC3339(raw)
-	if err != nil {
-		response.Fail(c, apperr.ErrAdminAuditQueryInvalid)
-		return time.Time{}, false
-	}
-	return value, true
 }
 
 // auditLogEntryDTOs 将统一审计契约转换为管理端 HTTP DTO。

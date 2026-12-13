@@ -18,9 +18,9 @@ description: 账户抽象代付 gas 教学服务镜像。
 source:
   type: platform-built
 upstream:
-  image: node:24-alpine3.23
-  version: 24-alpine3.23
-  digest: sha256:595398b0081eacda8e1c4c5b97b76cd1020e4d58a8ebcb4843b9bca1e79e7436
+  image: node:26.14.0-alpine3.25
+  version: 26.14.0-alpine3.25
+  digest: sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb
   reuse_policy: runtime-base
 env_keys:
   config:
@@ -53,9 +53,11 @@ secrets_required:
 data_driven: true
 capabilities:
   provides:
-    - erc4337-paymaster
+    - name: erc4337-paymaster
+      version: "1"
   requires:
-    - evm-json-rpc
+    - name: evm-json-rpc
+      version: "1"
   conflicts: []
   cardinality: one
   placement: sandbox
@@ -137,7 +139,7 @@ infra:
             protocol: TCP
   bindings:
     - name: execution_chain
-      capability: evm-json-rpc
+      capability: {name: evm-json-rpc, version: "1"}
       source_component: infra
       endpoint: rpc
       protocol: HTTP

@@ -51,15 +51,6 @@ const (
 )
 
 const (
-	// ShareActive 表示分享码有效。
-	ShareActive int16 = 1
-	// ShareRevoked 表示分享码已撤销。
-	ShareRevoked int16 = 2
-	// ShareExpired 表示分享码已过期。
-	ShareExpired int16 = 3
-)
-
-const (
 	validationPassed = "passed"
 	validationFailed = "failed"
 	// 扫描风险提示不替代人工审核，也不表示运行校验通过。

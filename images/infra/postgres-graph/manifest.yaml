@@ -14,13 +14,13 @@ labels:
   chaimir.io/sensitivity: sandbox-infra
   chaimir.io/scope: sandbox
   chaimir.io/source: thin-wrapper
-description: The Graph 索引用 PostgreSQL 配套镜像。
+description: 沙箱索引组件使用的 PostgreSQL 配套镜像。
 source:
   type: thin-wrapper
 upstream:
-  image: postgres:16-alpine
-  version: 16-alpine
-  digest: sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
+  image: postgres:19.0-alpine
+  version: 19.0-alpine
+  digest: sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
   reuse_policy: thin-wrapper
 data_driven: true
 env_keys:
@@ -50,8 +50,10 @@ secrets_required:
     runtime_value: secret-or-kms
 capabilities:
   provides:
-    - graph-datastore
-    - postgres-compatible
+    - name: graph-datastore
+      version: "1"
+    - name: postgres-compatible
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one
@@ -111,7 +113,12 @@ infra:
           port: postgres
           period_seconds: 2
           failure_threshold: 30
-        read_only_root_filesystem: false
+        read_only_root_filesystem: true
+        ephemeral_mounts:
+          - name: postgres-tmp
+            mount_path: /tmp
+          - name: postgres-socket
+            mount_path: /var/run/postgresql
         mount_workspace: false
         mount_domains:
           - runtime-state
@@ -133,7 +140,7 @@ ports:
     purpose: Graph indexing database
 security:
   run_as_non_root: true
-  read_only_root_filesystem: false
+  read_only_root_filesystem: true
   allow_privilege_escalation: false
   privileged: false
   host_network: false
@@ -141,11 +148,6 @@ security:
   drop_capabilities:
     - ALL
   network_policy: deny-all
-security_exceptions:
-  - field: read_only_root_filesystem
-    reason: PostgreSQL 数据库必须写数据目录;仅允许写入 runtime-state 持久卷。
-    writable_mounts:
-      - runtime-state
 student_access:
   enabled: false
 resources:
@@ -155,6 +157,8 @@ resources:
   memory_limit: 2Gi
   ephemeral_storage_limit: 8Gi
 build:
+  sources:
+    POSTGRES_IMAGE: infra/postgres
   context: images/infra/postgres-graph
   dockerfile: Dockerfile
 selftest:

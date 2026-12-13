@@ -1,0 +1,28 @@
+diff --git a/go.mod b/go.mod
+index ffdafca88039b2774afbd4523745dc3b701c4e28..f5889e530604f9aa6dacceedd6f4c98c1573f57c 100644
+--- a/go.mod
++++ b/go.mod
+@@ -50,7 +50,7 @@ require (
+ 	github.com/goccy/go-yaml v1.8.1 // indirect
+ 	github.com/gogo/protobuf v1.3.2 // indirect
+ 	github.com/google/uuid v1.6.0 // indirect
+-	github.com/klauspost/compress v1.18.7 // indirect
++	github.com/klauspost/compress v1.20.3 // indirect
+ 	github.com/lufia/plan9stats v0.0.0-20211012122336-39d0f177ccd0 // indirect
+ 	github.com/magiconair/properties v1.8.7 // indirect
+ 	github.com/mattn/go-colorable v0.1.7 // indirect
+diff --git a/go.sum b/go.sum
+index 3145b8ab886859dba390d2c385dee00682087d06..26f8bacc3d2813cc31582b97e84801e350b99a24 100644
+--- a/go.sum
++++ b/go.sum
+@@ -96,8 +96,8 @@ github.com/grpc-ecosystem/grpc-gateway/v2 v2.16.0 h1:YBftPWNWd4WwGqtY2yeZL2ef8rH
+ github.com/grpc-ecosystem/grpc-gateway/v2 v2.16.0/go.mod h1:YN5jB8ie0yfIUg6VvR9Kz84aCaG7AsGZnLjhHbUqwPg=
+ github.com/kisielk/errcheck v1.5.0/go.mod h1:pFxgyoBC7bSaBwPgfKdkLd5X25qrDl4LWUI2bnpBCr8=
+ github.com/kisielk/gotool v1.0.0/go.mod h1:XhKaO+MFFWcvkIS/tQcRk01m1F5IRFswLeQ+oQHNcck=
+-github.com/klauspost/compress v1.18.7 h1:aUyZsS4kH3QTKurYhAOwAHxllVPnOthb3vPfnF1Ehjw=
+-github.com/klauspost/compress v1.18.7/go.mod h1:cwPg85FWrGar70rWktvGQj8/hthj3wpl0PGDogxkrSQ=
++github.com/klauspost/compress v1.20.3 h1:zWNoFqq/lSuYQRim3dUXlXeA0IqwuZGicdG5ZTfY5j4=
++github.com/klauspost/compress v1.20.3/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
+ github.com/knqyf263/go-containerregistry v0.16.2-0.20231101014841-fd95d0f749dd h1:SpYc4OYxtOjd/MbBOcdwFfj3foqy8NV9V77KBAOC0bA=
+ github.com/knqyf263/go-containerregistry v0.16.2-0.20231101014841-fd95d0f749dd/go.mod h1:u0qB2l7mvtWVR5kNcbFIhFY1hLbf8eeGapA+vbFDCtQ=
+ github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=

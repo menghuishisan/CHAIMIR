@@ -12,29 +12,20 @@ import (
 	"chaimir/internal/platform/timex"
 )
 
-// GetNotificationTemplate 查询通知模板。
-func (t *txStore) GetNotificationTemplate(ctx context.Context, typ string) (notificationTemplate, error) {
-	row, err := t.q.GetNotificationTemplate(ctx, typ)
-	if err != nil {
-		return notificationTemplate{}, err
-	}
-	return templateFromRow(row), nil
-}
-
-// CountNotificationsBySource 统计同一业务事件已写入的收件人,供重投幂等判断使用。
-func (t *txStore) CountNotificationsBySource(ctx context.Context, tenantID int64, sourceRef string, receiverIDs []int64) (int64, error) {
-	return t.q.CountNotificationsBySource(ctx, sqlcgen.CountNotificationsBySourceParams{
+func (t *txStore) ListNotificationReceiversBySource(ctx context.Context, tenantID int64, sourceRef string, receiverIDs []int64) ([]int64, error) {
+	return t.q.ListNotificationReceiversBySource(ctx, sqlcgen.ListNotificationReceiversBySourceParams{
 		TenantID:    tenantID,
-		SourceRef:   pgtypex.Text(sourceRef),
+		SourceRef:   sourceRef,
 		ReceiverIds: receiverIDs,
 	})
 }
 
-// CreateNotifications 批量写入站内信。
-func (t *txStore) CreateNotifications(ctx context.Context, records []notificationRecord) error {
+// CreateNotifications 返回实际新增数；并发重投由唯一约束串行化。
+func (t *txStore) CreateNotifications(ctx context.Context, records []notificationRecord) (int64, error) {
 	now := timex.Now()
+	var inserted int64
 	for _, item := range records {
-		if err := t.q.CreateNotification(ctx, sqlcgen.CreateNotificationParams{
+		count, err := t.q.CreateNotification(ctx, sqlcgen.CreateNotificationParams{
 			ID:         item.ID,
 			TenantID:   item.TenantID,
 			ReceiverID: item.ReceiverID,
@@ -42,14 +33,16 @@ func (t *txStore) CreateNotifications(ctx context.Context, records []notificatio
 			Title:      item.Title,
 			Content:    item.Content,
 			Link:       pgtypex.Text(item.Link),
-			SourceRef:  pgtypex.Text(item.SourceRef),
-			IsRead:     false,
-			CreatedAt:  timex.RequiredTimestamptz(now),
-		}); err != nil {
-			return err
+			SourceRef:  item.SourceRef,
+
+			CreatedAt: timex.RequiredTimestamptz(now),
+		})
+		if err != nil {
+			return 0, err
 		}
+		inserted += count
 	}
-	return nil
+	return inserted, nil
 }
 
 // CountNotificationsByRead 按已读与否聚合本人收件箱(套用类型筛选,不套用已读筛选)。
@@ -117,29 +110,21 @@ func (t *txStore) DeleteExpiredNotifications(ctx context.Context, before time.Ti
 	return t.q.DeleteExpiredNotifications(ctx, timex.RequiredTimestamptz(before))
 }
 
-// ListPreferences 查询本人通知偏好(以模板类型目录为基准,含未设置过的类型)。
-func (t *txStore) ListPreferences(ctx context.Context, accountID int64) ([]PreferenceDTO, error) {
-	rows, err := t.q.ListPreferences(ctx, accountID)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]PreferenceDTO, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, PreferenceDTO{Type: row.Type, Enabled: row.Enabled, Force: row.Force})
-	}
-	return out, nil
+// ListDisabledPreferenceTypes 查询唯一持久化的用户偏好事实。
+func (t *txStore) ListDisabledPreferenceTypes(ctx context.Context, tenantID, accountID int64) ([]string, error) {
+	return t.q.ListDisabledPreferenceTypes(ctx, sqlcgen.ListDisabledPreferenceTypesParams{TenantID: tenantID, AccountID: accountID})
 }
 
 // PreferenceEnabled 查询某类通知是否允许投递。
 func (t *txStore) PreferenceEnabled(ctx context.Context, tenantID, accountID int64, typ string) (bool, error) {
-	return t.q.PreferenceEnabled(ctx, sqlcgen.PreferenceEnabledParams{TenantID: tenantID, AccountID: accountID, Type: typ})
+	enabled, err := t.q.PreferenceEnabled(ctx, sqlcgen.PreferenceEnabledParams{TenantID: tenantID, AccountID: accountID, Type: typ})
+	return enabled.Bool, err
 }
 
-// UpsertPreference 保存通知偏好。
-func (t *txStore) UpsertPreference(ctx context.Context, id, tenantID, accountID int64, typ string, enabled bool) (PreferenceDTO, error) {
-	row, err := t.q.UpsertPreference(ctx, sqlcgen.UpsertPreferenceParams{ID: id, TenantID: tenantID, AccountID: accountID, Type: typ, Enabled: enabled})
-	if err != nil {
-		return PreferenceDTO{}, err
+// SetPreference 只持久化相对默认接收状态的关闭关系。
+func (t *txStore) SetPreference(ctx context.Context, tenantID, accountID int64, typ string, enabled bool) error {
+	if enabled {
+		return t.q.EnablePreference(ctx, sqlcgen.EnablePreferenceParams{TenantID: tenantID, AccountID: accountID, Type: typ})
 	}
-	return PreferenceDTO{Type: row.Type, Enabled: row.Enabled, Force: row.Force}, nil
+	return t.q.DisablePreference(ctx, sqlcgen.DisablePreferenceParams{TenantID: tenantID, AccountID: accountID, Type: typ})
 }

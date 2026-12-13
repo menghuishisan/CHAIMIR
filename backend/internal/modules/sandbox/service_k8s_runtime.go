@@ -278,9 +278,9 @@ func (o *K8sOrchestrator) ResetSandboxRuntime(ctx context.Context, plan CreateSa
 			return err
 		}
 		if err == nil {
-			desired := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: domain.claimName(), Labels: map[string]string{
+			desired := &corev1.PersistentVolumeClaim{Name: domain.claimName(), Labels: map[string]string{
 				"app": "chaimir", "module": "sandbox", "chaimir.io/sandbox-id": ids.Format(plan.Sandbox.ID), "chaimir.io/volume": domain.claimName(),
-			}}}
+			}}
 			if err := platformk8s.VerifyManagedLabels(current, desired); err != nil {
 				return err
 			}

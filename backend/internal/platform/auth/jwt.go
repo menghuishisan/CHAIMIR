@@ -10,6 +10,7 @@ import (
 
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/timex"
+	"chaimir/pkg/jsonvalue"
 
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -37,6 +38,12 @@ type Claims struct {
 	Type       TokenType `json:"typ"`
 	BoundPath  string    `json:"pth,omitempty"`
 	jwt.RegisteredClaims
+}
+
+// UnmarshalJSON 由 JWT 库调用，访问令牌和两种路径票据共用声明约束。
+func (c *Claims) UnmarshalJSON(data []byte) error {
+	type claims Claims
+	return jsonvalue.DecodeKnownFields(data, (*claims)(c))
 }
 
 // SessionIdentity 是 access token 中用于服务端会话二次校验的最小身份快照。
@@ -209,7 +216,7 @@ func (m *Manager) parseClaims(tokenString string) (*Claims, error) {
 	claims := &Claims{}
 	_, err := jwt.ParseWithClaims(tokenString, claims, func(*jwt.Token) (any, error) {
 		return m.signingKey, nil
-	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithIssuer(m.issuer), jwt.WithExpirationRequired())
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithIssuer(m.issuer), jwt.WithExpirationRequired(), jwt.WithStrictDecoding())
 	if err != nil {
 		return nil, fmt.Errorf("JWT 校验失败: %w", err)
 	}

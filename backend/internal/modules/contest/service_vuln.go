@@ -19,6 +19,7 @@ import (
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/netx"
 	"chaimir/internal/platform/pagex"
+	"chaimir/pkg/jsonvalue"
 
 	"chaimir/internal/platform/secretmap"
 	"chaimir/internal/platform/storage"
@@ -509,7 +510,7 @@ func (s *Service) fetchVulnCases(ctx context.Context, source VulnSource) ([]Vuln
 		return nil, apperr.ErrContestVulnSourceJSONInvalid
 	}
 	var payload any
-	if err := jsonx.DecodeStrict(raw, &payload); err != nil {
+	if err := jsonvalue.Decode(raw, &payload); err != nil {
 		return nil, apperr.ErrContestVulnSourceJSONInvalid.WithCause(err)
 	}
 	nodes, err := selectCases(payload, cfg.casesPath)

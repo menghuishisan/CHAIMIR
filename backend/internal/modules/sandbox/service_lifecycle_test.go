@@ -73,6 +73,14 @@ func (s *startupFailureStore) ReleaseSandboxResourceLease(_ context.Context, _, 
 
 func (s *startupFailureStore) UpdateSandboxPhaseStatus(_ context.Context, _, _ int64, phase, status int16) (Sandbox, error) {
 	s.sandbox.Phase, s.sandbox.Status = phase, status
+	if s.sandbox.PreparationOutcome == 0 && (status == SandboxStatusFailed || phase == SandboxPhaseReady || phase == SandboxPhaseFullyReady) {
+		if status == SandboxStatusFailed {
+			s.sandbox.PreparationOutcome = SandboxPreparationFailed
+		} else {
+			s.sandbox.PreparationOutcome = SandboxPreparationSucceeded
+		}
+		s.sandbox.PreparationFinishedAt = time.Now()
+	}
 	return s.sandbox, nil
 }
 
@@ -107,8 +115,8 @@ func TestStartupFailureCleansOwnedPartialResourcesBeforeFailureWriteback(t *test
 	if store.sandbox.Status != SandboxStatusFailed || store.sandbox.resourceLeaseToken != "" {
 		t.Fatalf("failure writeback status=%d lease=%q", store.sandbox.Status, store.sandbox.resourceLeaseToken)
 	}
-	if store.events == 0 {
-		t.Fatal("startup failure did not write a technical event")
+	if store.sandbox.PreparationOutcome != SandboxPreparationFailed || store.sandbox.PreparationFinishedAt.IsZero() {
+		t.Fatalf("startup failure result was not stored on the sandbox: %+v", store.sandbox)
 	}
 }
 
@@ -390,11 +398,17 @@ type recycleIdentityBus struct {
 	eventbus.Bus
 	wire       []byte
 	publishErr error
+	subjects   []string
+	order      *[]string
 }
 
 func (bus *recycleIdentityBus) Publish(_ context.Context, subject string, payload any) error {
-	if subject != contracts.SubjectSandboxRecycled {
-		return errors.New("unexpected recycle event subject")
+	if subject != contracts.SubjectSandboxRecycled && subject != contracts.SubjectSandboxImageRevoked && subject != contracts.SubjectSandboxSessionsRevoked {
+		return errors.New("unexpected sandbox lifecycle event subject")
+	}
+	bus.subjects = append(bus.subjects, subject)
+	if bus.order != nil {
+		*bus.order = append(*bus.order, "publish:"+subject)
 	}
 	var err error
 	bus.wire, err = json.Marshal(payload)
@@ -407,14 +421,14 @@ type recycleOutboxDeliveryTx struct {
 	failed    int
 }
 
-func (tx *recycleOutboxDeliveryTx) MarkSandboxRecycleOutboxPublished(context.Context, int64, int64, string) (SandboxRecycleOutbox, error) {
+func (tx *recycleOutboxDeliveryTx) MarkSandboxLifecycleOutboxPublished(context.Context, int64, int64, string) (SandboxLifecycleOutbox, error) {
 	tx.published++
-	return SandboxRecycleOutbox{}, nil
+	return SandboxLifecycleOutbox{}, nil
 }
 
-func (tx *recycleOutboxDeliveryTx) MarkSandboxRecycleOutboxFailed(context.Context, int64, int64, string, string) (SandboxRecycleOutbox, error) {
+func (tx *recycleOutboxDeliveryTx) MarkSandboxLifecycleOutboxFailed(context.Context, int64, int64, string, string) (SandboxLifecycleOutbox, error) {
 	tx.failed++
-	return SandboxRecycleOutbox{}, nil
+	return SandboxLifecycleOutbox{}, nil
 }
 
 type recycleOutboxDeliveryStore struct {
@@ -426,33 +440,42 @@ func (store recycleOutboxDeliveryStore) PrivilegedTx(ctx context.Context, fn fun
 	return fn(ctx, store.tx)
 }
 
-func TestRecycleOutboxWireRetainsLifecycleScope(t *testing.T) {
-	for _, publishFailure := range []bool{false, true} {
-		t.Run(fmt.Sprint(publishFailure), func(t *testing.T) {
-			scope := "experiment:course:instance:3:run:4"
-			item := SandboxRecycleOutbox{ID: 5, TenantID: 1, SandboxID: 2,
-				SourceRef: "experiment:course:instance:3", ScopeRef: scope}
-			tx := &recycleOutboxDeliveryTx{}
-			bus := &recycleIdentityBus{}
-			if publishFailure {
-				bus.publishErr = errors.New("broker unavailable")
-			}
-			svc := &Service{store: recycleOutboxDeliveryStore{tx: tx}, bus: bus}
-			err := svc.publishSandboxRecycleOutboxItem(context.Background(), item)
-			if (err != nil) != publishFailure {
-				t.Fatalf("delivery error=%v wantFailure=%v", err, publishFailure)
-			}
-			var wire map[string]any
-			if err := json.Unmarshal(bus.wire, &wire); err != nil {
-				t.Fatal(err)
-			}
-			if wire["event_id"] != fmt.Sprint(item.ID) || wire["scope_ref"] != scope || wire["source_ref"] != item.SourceRef || wire["sandbox_id"] != float64(item.SandboxID) {
-				t.Fatalf("recycle identity changed before publication: %s", bus.wire)
-			}
-			if publishFailure && (tx.published != 0 || tx.failed != 1) || !publishFailure && (tx.published != 1 || tx.failed != 0) {
-				t.Fatalf("incorrect delivery state: published=%d failed=%d", tx.published, tx.failed)
-			}
-		})
+func TestLifecycleOutboxWireRetainsLifecycleScope(t *testing.T) {
+	for _, eventType := range []string{SandboxLifecycleEventImageRevoked, SandboxLifecycleEventRecycled} {
+		for _, publishFailure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%t", eventType, publishFailure), func(t *testing.T) {
+				scope := "experiment:course:instance:3:run:4"
+				item := SandboxLifecycleOutbox{ID: 5, TenantID: 1, SandboxID: 2,
+					SourceRef: "experiment:course:instance:3", ScopeRef: scope, EventType: eventType, Reason: "image_security_revoked", OccurredAt: time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)}
+				tx := &recycleOutboxDeliveryTx{}
+				bus := &recycleIdentityBus{}
+				if publishFailure {
+					bus.publishErr = errors.New("broker unavailable")
+				}
+				svc := &Service{store: recycleOutboxDeliveryStore{tx: tx}, bus: bus}
+				err := svc.publishSandboxLifecycleOutboxItem(context.Background(), item)
+				if (err != nil) != publishFailure {
+					t.Fatalf("delivery error=%v wantFailure=%v", err, publishFailure)
+				}
+				var wire map[string]any
+				if err := json.Unmarshal(bus.wire, &wire); err != nil {
+					t.Fatal(err)
+				}
+				wantSubject := contracts.SubjectSandboxImageRevoked
+				if eventType == SandboxLifecycleEventRecycled {
+					wantSubject = contracts.SubjectSandboxRecycled
+				}
+				if wire["event_id"] != fmt.Sprint(item.ID) || wire["scope_ref"] != scope || wire["source_ref"] != item.SourceRef || wire["sandbox_id"] != float64(item.SandboxID) || len(bus.subjects) != 1 || bus.subjects[0] != wantSubject {
+					t.Fatalf("recycle identity changed before publication: %s", bus.wire)
+				}
+				if eventType == SandboxLifecycleEventImageRevoked && wire["revoked_at"] == nil || eventType == SandboxLifecycleEventRecycled && wire["recycled_at"] == nil {
+					t.Fatalf("event timestamp did not match event type: %s", bus.wire)
+				}
+				if publishFailure && (tx.published != 0 || tx.failed != 1) || !publishFailure && (tx.published != 1 || tx.failed != 0) {
+					t.Fatalf("incorrect delivery state: published=%d failed=%d", tx.published, tx.failed)
+				}
+			})
+		}
 	}
 }
 
@@ -460,7 +483,7 @@ type outboxErrorBatch struct {
 	Store
 	TxStore
 	t                       *testing.T
-	items                   []SandboxRecycleOutbox
+	items                   []SandboxLifecycleOutbox
 	claimErr                error
 	publishErr              map[int64]error
 	markErr                 map[int64]error
@@ -471,7 +494,7 @@ func (b *outboxErrorBatch) PrivilegedTx(ctx context.Context, fn func(context.Con
 	return fn(ctx, b)
 }
 
-func (b *outboxErrorBatch) ClaimPendingSandboxRecycleOutbox(_ context.Context, _ int32, _ int32, _, _ time.Time) ([]SandboxRecycleOutbox, error) {
+func (b *outboxErrorBatch) ClaimPendingSandboxLifecycleOutbox(_ context.Context, _ int32, _ int32, _, _ time.Time) ([]SandboxLifecycleOutbox, error) {
 	return b.items, b.claimErr
 }
 
@@ -483,19 +506,19 @@ func (b *outboxErrorBatch) checkLease(tenantID, id int64, token string) {
 	}
 }
 
-func (b *outboxErrorBatch) MarkSandboxRecycleOutboxPublished(_ context.Context, tenantID, id int64, token string) (SandboxRecycleOutbox, error) {
+func (b *outboxErrorBatch) MarkSandboxLifecycleOutboxPublished(_ context.Context, tenantID, id int64, token string) (SandboxLifecycleOutbox, error) {
 	b.checkLease(tenantID, id, token)
 	b.published = append(b.published, id)
-	return SandboxRecycleOutbox{}, b.markErr[id]
+	return SandboxLifecycleOutbox{}, b.markErr[id]
 }
 
-func (b *outboxErrorBatch) MarkSandboxRecycleOutboxFailed(_ context.Context, tenantID, id int64, reason, token string) (SandboxRecycleOutbox, error) {
+func (b *outboxErrorBatch) MarkSandboxLifecycleOutboxFailed(_ context.Context, tenantID, id int64, reason, token string) (SandboxLifecycleOutbox, error) {
 	b.checkLease(tenantID, id, token)
 	if cause := b.publishErr[id]; cause == nil || reason != cause.Error() {
 		b.t.Fatalf("wrong persisted failure for id %d: %q", id, reason)
 	}
 	b.failed = append(b.failed, id)
-	return SandboxRecycleOutbox{}, b.markErr[id]
+	return SandboxLifecycleOutbox{}, b.markErr[id]
 }
 
 type outboxErrorBus struct {
@@ -510,8 +533,8 @@ func (bus outboxErrorBus) Publish(ctx context.Context, subject string, payload a
 		b.t.Fatalf("unexpected event subject=%s payload=%T", subject, payload)
 	}
 	item := b.items[len(b.sent)]
-	expected := contracts.SandboxRecycledEvent{EventID: fmt.Sprint(item.ID), TenantID: item.TenantID, TraceID: item.TraceID, SandboxID: item.SandboxID, SourceRef: item.SourceRef, ScopeRef: item.ScopeRef, Reason: item.Reason, RecycledAt: item.RecycledAt}
-	if event != expected || logging.TraceFromContext(ctx) != item.TraceID {
+	expected := contracts.SandboxRecycledEvent{EventID: fmt.Sprint(item.ID), TenantID: item.TenantID, TraceID: item.TraceID, SandboxID: item.SandboxID, SourceRef: item.SourceRef, ScopeRef: item.ScopeRef, Reason: item.Reason, RecycledAt: item.OccurredAt}
+	if item.EventType != SandboxLifecycleEventRecycled || event != expected || subject != contracts.SubjectSandboxRecycled || logging.TraceFromContext(ctx) != item.TraceID {
 		b.t.Fatalf("outbox payload or trace changed: got=%+v want=%+v", event, expected)
 	}
 	b.sent = append(b.sent, item.ID)
@@ -526,7 +549,7 @@ func TestOutboxBatchPreservesEveryFailure(t *testing.T) {
 			b := &outboxErrorBatch{t: t, publishErr: map[int64]error{}, markErr: map[int64]error{}}
 			at := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
 			for id := int64(1); id <= 3; id++ {
-				b.items = append(b.items, SandboxRecycleOutbox{ID: id, TenantID: id + 10, TraceID: fmt.Sprint("outbox-", id), LeaseToken: fmt.Sprint("lease-", id), SandboxID: id + 20, SourceRef: fmt.Sprint("source:", id), ScopeRef: fmt.Sprint("scope:", id), Reason: "expired", RecycledAt: at})
+				b.items = append(b.items, SandboxLifecycleOutbox{ID: id, TenantID: id + 10, TraceID: fmt.Sprint("outbox-", id), LeaseToken: fmt.Sprint("lease-", id), SandboxID: id + 20, SourceRef: fmt.Sprint("source:", id), ScopeRef: fmt.Sprint("scope:", id), Reason: "expired", EventType: SandboxLifecycleEventRecycled, OccurredAt: at})
 			}
 			var expected []error
 			switch mode {
@@ -547,8 +570,8 @@ func TestOutboxBatchPreservesEveryFailure(t *testing.T) {
 				expected = append(expected, first)
 			}
 
-			svc := &Service{store: b, bus: outboxErrorBus{batch: b}, cfg: config.SandboxConfig{RecycleOutboxBatchSize: 3, RecycleOutboxStaleMs: 1000, RecycleOutboxMaxAttempts: 5}}
-			err := svc.RunSandboxRecycleOutboxOnce(context.Background())
+			svc := &Service{store: b, bus: outboxErrorBus{batch: b}, cfg: config.SandboxConfig{LifecycleOutboxBatchSize: 3, LifecycleOutboxStaleMs: 1000, LifecycleOutboxMaxAttempts: 5}}
+			err := svc.RunSandboxLifecycleOutboxOnce(context.Background())
 			for _, cause := range expected {
 				if !errors.Is(err, cause) {
 					t.Errorf("lost outbox cause %q: %v", cause, err)
@@ -740,6 +763,15 @@ func (s *scopeRecycleStore) TenantTx(ctx context.Context, _ int64, fn func(conte
 	return fn(ctx, s)
 }
 
+func (s *scopeRecycleStore) GetSandboxForUpdate(_ context.Context, tenantID, sandboxID int64) (Sandbox, error) {
+	for _, sb := range s.initial {
+		if sb.TenantID == tenantID && sb.ID == sandboxID {
+			return sb, nil
+		}
+	}
+	return Sandbox{}, apperr.ErrSandboxNotFound
+}
+
 func (s *scopeRecycleStore) ListSandboxesByScopeRef(context.Context, int64, string) ([]Sandbox, error) {
 	s.reads++
 	if s.reads == 1 {
@@ -754,7 +786,7 @@ func (s *scopeRecycleStore) QueueSandboxRecycle(_ context.Context, _, id int64, 
 	return true, nil
 }
 
-func (s *scopeRecycleStore) ClaimSandboxRecycle(_ context.Context, _, id int64, _ int16, _ time.Duration) (Sandbox, bool, error) {
+func (s *scopeRecycleStore) ClaimSandboxRecycle(_ context.Context, _, id int64, _ int16, _ time.Duration, _ bool) (Sandbox, bool, error) {
 	s.claims++
 	if s.cancelOnClaim != nil {
 		s.cancelOnClaim()
@@ -830,9 +862,9 @@ func TestSandboxWaitRequiresCanonicalBackendBinding(t *testing.T) {
 	for _, scenario := range []string{"canonical", "other-account", "other-namespace", "extra-subject", "other-role", "foreign-owner", "deleting"} {
 		t.Run(scenario, func(t *testing.T) {
 			binding := &rbacv1.RoleBinding{
-				ObjectMeta: metav1.ObjectMeta{Name: platformk8s.SandboxBackendRoleBindingName, Namespace: "sbx-1", UID: "binding-1", Labels: map[string]string{"app.kubernetes.io/part-of": "chaimir", "chaimir.io/managed-by": "chaimir-backend", "chaimir.io/namespace": "sbx-1"}},
-				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: platformk8s.SandboxBackendClusterRoleName},
-				Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: platformk8s.SandboxBackendServiceAccountNamespace, Name: platformk8s.SandboxBackendServiceAccountName}},
+				Name: platformk8s.SandboxBackendRoleBindingName, Namespace: "sbx-1", UID: "binding-1", Labels: map[string]string{"app.kubernetes.io/part-of": "chaimir", "chaimir.io/managed-by": "chaimir-backend", "chaimir.io/namespace": "sbx-1"},
+				RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: platformk8s.SandboxBackendClusterRoleName},
+				Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: platformk8s.SandboxBackendServiceAccountNamespace, Name: platformk8s.SandboxBackendServiceAccountName}},
 			}
 			switch scenario {
 			case "other-account":
@@ -866,7 +898,6 @@ type snapshotPersistenceTx struct {
 	TxStore
 	sandbox   Sandbox
 	updateErr error
-	eventErr  error
 }
 
 func (tx *snapshotPersistenceTx) UpdateSandboxSnapshot(_ context.Context, _, _ int64, _ string, ref string, domains []string, createdAt, expireAt time.Time) (Sandbox, error) {
@@ -880,10 +911,6 @@ func (tx *snapshotPersistenceTx) UpdateSandboxSnapshot(_ context.Context, _, _ i
 
 func (tx *snapshotPersistenceTx) GetSandboxForUpdate(context.Context, int64, int64) (Sandbox, error) {
 	return tx.sandbox, nil
-}
-
-func (tx *snapshotPersistenceTx) CreateSandboxEvent(context.Context, int64, int64, int64, string, []byte) error {
-	return tx.eventErr
 }
 
 type snapshotPersistenceStore struct {
@@ -919,20 +946,17 @@ func TestSandboxSnapshotRegistrationCompensatesOnlyDefiniteRollback(t *testing.T
 	cases := []struct {
 		name      string
 		updateErr error
-		eventErr  error
 		commitErr error
 		wantCalls int
 		wantCause error
-		withEvent bool
 	}{
 		{name: "update rollback", updateErr: rootErr, wantCalls: 1, wantCause: rootErr},
-		{name: "event rollback", eventErr: rootErr, wantCalls: 1, wantCause: rootErr, withEvent: true},
 		{name: "commit outcome unknown", commitErr: errors.Join(platformdb.ErrCommitOutcomeUnknown, rootErr), wantCalls: 0, wantCause: platformdb.ErrCommitOutcomeUnknown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := &snapshotPersistenceTx{sandbox: Sandbox{ID: 4, TenantID: 5, resourceLeaseToken: "lease", resourceLeaseUntil: time.Now().Add(time.Minute)}}
-			tx.updateErr, tx.eventErr = tc.updateErr, tc.eventErr
+			tx.updateErr = tc.updateErr
 			store := &snapshotPersistenceStore{tx: tx, commitErr: tc.commitErr}
 			orchestrator := &snapshotCompensationOrchestrator{}
 			svc := &Service{store: store, orchestrator: orchestrator, cfg: config.SandboxConfig{ReadyTimeoutSeconds: 1}}
@@ -941,13 +965,7 @@ func TestSandboxSnapshotRegistrationCompensatesOnlyDefiniteRollback(t *testing.T
 				Domains: []string{"workspace"},
 				Created: []CreatedSnapshot{{Domain: "workspace", Name: "snapshot-4-attempt-workspace", UID: "snapshot-uid", ResourceVersion: "7"}},
 			}
-			var after func(TxStore) error
-			if tc.withEvent {
-				after = func(tx TxStore) error {
-					return tx.CreateSandboxEvent(context.Background(), 1, 5, 4, EventTypePhaseChange, []byte(`{}`))
-				}
-			}
-			_, err := svc.persistSandboxSnapshot(context.Background(), Sandbox{ID: 4, TenantID: 5, resourceLeaseToken: "lease", SnapshotExpireAt: time.Now().Add(time.Minute)}, CreateSandboxPlan{}, result, after)
+			_, err := svc.persistSandboxSnapshot(context.Background(), Sandbox{ID: 4, TenantID: 5, resourceLeaseToken: "lease", SnapshotExpireAt: time.Now().Add(time.Minute)}, CreateSandboxPlan{}, result)
 			if !errors.Is(err, tc.wantCause) || orchestrator.calls != tc.wantCalls {
 				t.Fatalf("registration err=%v compensation calls=%d, want cause=%v calls=%d", err, orchestrator.calls, tc.wantCause, tc.wantCalls)
 			}
@@ -1019,12 +1037,13 @@ type recycleRetryTx struct {
 	store *recycleRetryStore
 }
 
-func (tx *recycleRetryTx) ClaimSandboxRecycle(_ context.Context, tenantID, sandboxID int64, expectedStatus int16, _ time.Duration) (Sandbox, bool, error) {
+func (tx *recycleRetryTx) ClaimSandboxRecycle(_ context.Context, tenantID, sandboxID int64, expectedStatus int16, _ time.Duration, revoked bool) (Sandbox, bool, error) {
 	if tx.store.current.TenantID != tenantID || tx.store.current.ID != sandboxID || tx.store.current.Status != expectedStatus || tx.store.current.resourceLeaseToken != "" {
 		return Sandbox{}, false, nil
 	}
 	tx.store.claims++
 	tx.store.current.Status = SandboxStatusRecycling
+	tx.store.current.imageSecurityRevoked = tx.store.current.imageSecurityRevoked || revoked
 	tx.store.current.resourceLeaseToken = fmt.Sprintf("recycle-lease-%d", tx.store.claims)
 	tx.store.current.resourceLeaseUntil = time.Now().Add(time.Minute)
 	return tx.store.current, true, nil
@@ -1036,6 +1055,23 @@ func (tx *recycleRetryTx) RenewSandboxResourceLease(_ context.Context, tenantID,
 	}
 	tx.store.current.resourceLeaseUntil = time.Now().Add(time.Minute)
 	return true, nil
+}
+
+func (tx *recycleRetryTx) GetSandboxForUpdate(_ context.Context, tenantID, sandboxID int64) (Sandbox, error) {
+	if tx.store.current.TenantID != tenantID || tx.store.current.ID != sandboxID {
+		return Sandbox{}, apperr.ErrSandboxNotFound
+	}
+	return tx.store.current, nil
+}
+
+func (tx *recycleRetryTx) GetSandboxImageRevocationOutbox(_ context.Context, tenantID, sandboxID int64) (SandboxLifecycleOutbox, error) {
+	for _, item := range slices.Backward(tx.store.outboxItems) {
+
+		if item.TenantID == tenantID && item.SandboxID == sandboxID && item.EventType == SandboxLifecycleEventImageRevoked {
+			return item, nil
+		}
+	}
+	return SandboxLifecycleOutbox{}, apperr.ErrSandboxRecycleFailed
 }
 
 func (tx *recycleRetryTx) ReleaseSandboxResourceLease(_ context.Context, tenantID, sandboxID int64, token string) (bool, error) {
@@ -1056,39 +1092,138 @@ func (tx *recycleRetryTx) CompleteSandboxRecycle(_ context.Context, tenantID, sa
 		return false, tx.store.completeErr
 	}
 	tx.store.current.Status = SandboxStatusDestroyed
+	if tx.store.current.imageSecurityRevoked && (tx.store.current.SnapshotRef == "" || !tx.store.current.SnapshotExpireAt.After(time.Now())) {
+		tx.store.current.SnapshotRef = ""
+		tx.store.current.SnapshotDomains = nil
+		tx.store.current.SnapshotCreatedAt = time.Time{}
+		tx.store.current.SnapshotExpireAt = time.Time{}
+	}
 	tx.store.current.resourceLeaseToken = ""
 	tx.store.current.resourceLeaseUntil = time.Time{}
 	return true, nil
 }
 
-func (tx *recycleRetryTx) CreateSandboxEvent(context.Context, int64, int64, int64, string, []byte) error {
-	tx.store.events++
-	return nil
-}
-
-func (tx *recycleRetryTx) CreateSandboxRecycleOutbox(_ context.Context, id int64, sb Sandbox, reason, traceID string, recycledAt time.Time) (SandboxRecycleOutbox, error) {
+func (tx *recycleRetryTx) CreateSandboxLifecycleOutbox(_ context.Context, id int64, sb Sandbox, eventType, reason, traceID string, occurredAt time.Time) (SandboxLifecycleOutbox, error) {
 	tx.store.outbox++
-	return SandboxRecycleOutbox{ID: id, TenantID: sb.TenantID, SandboxID: sb.ID, SourceRef: sb.SourceRef, ScopeRef: sb.ScopeRef, Reason: reason, TraceID: traceID, RecycledAt: recycledAt}, nil
+	item := SandboxLifecycleOutbox{ID: id, TenantID: sb.TenantID, SandboxID: sb.ID, SourceRef: sb.SourceRef, ScopeRef: sb.ScopeRef, Reason: reason, TraceID: traceID, EventType: eventType, OccurredAt: occurredAt, Status: LifecycleOutboxStatusPending}
+	tx.store.outboxItems = append(tx.store.outboxItems, item)
+	return item, nil
 }
 
 type recycleRetryStore struct {
 	*terminalRecheckStore
-	current          Sandbox
-	claims           int
-	completeFailures int
-	completeErr      error
-	events           int
-	outbox           int
+	current              Sandbox
+	claims               int
+	completeFailures     int
+	completeErr          error
+	outbox               int
+	outboxItems          []SandboxLifecycleOutbox
+	publishedOutbox      int
+	revocationCandidates []Sandbox
+}
+
+func (tx *recycleRetryTx) ListImageRevocationCandidates(_ context.Context, _ []string, afterID int64, limit int32) ([]Sandbox, error) {
+	var candidates []Sandbox
+	for _, candidate := range tx.store.revocationCandidates {
+		if candidate.ID > afterID && len(candidates) < int(limit) {
+			candidates = append(candidates, candidate)
+		}
+	}
+	return candidates, nil
+}
+
+func TestImageRevocationIgnoresStillAdmittedCandidate(t *testing.T) {
+	svc, baseTx, _ := terminalRecheckFixture(t)
+	current := baseTx.sandbox
+	current.Status = SandboxStatusRunning
+	baseStore := svc.store.(terminalRecheckStore)
+	store := &recycleRetryStore{terminalRecheckStore: &baseStore, current: current,
+		revocationCandidates: []Sandbox{current}}
+	orchestrator := &recycleRetryOrchestrator{}
+	svc.store, svc.orchestrator = store, orchestrator
+	svc.cfg.ExecTimeoutSeconds = 1
+	if _, revoked := imageSecurityDisposition(svc.cfg, current); revoked {
+		t.Fatal("fixture must be admitted before the candidate scan")
+	}
+	handled, err := svc.reconcileRevokedImageSandboxes(context.Background(), 10)
+	if err != nil || len(handled) != 0 {
+		t.Fatalf("still admitted candidate was handled as revoked: handled=%v err=%v", handled, err)
+	}
+	if err := svc.recycleOne(context.Background(), current, "image_security_revoked"); err != nil {
+		t.Fatal(err)
+	}
+	if store.claims != 0 || len(orchestrator.calls) != 0 || store.current.Status != SandboxStatusRunning {
+		t.Fatalf("still admitted sandbox entered recycle: claims=%d calls=%v status=%d",
+			store.claims, orchestrator.calls, store.current.Status)
+	}
 }
 
 func (s *recycleRetryStore) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
 	return fn(ctx, &recycleRetryTx{terminalRecheckTx: s.tx, store: s})
 }
 
+func (s *recycleRetryStore) PrivilegedTx(ctx context.Context, fn func(context.Context, TxStore) error) error {
+	return fn(ctx, &recycleRetryTx{terminalRecheckTx: s.tx, store: s})
+}
+
+func (tx *recycleRetryTx) ClaimSandboxLifecycleOutboxByID(_ context.Context, tenantID, id int64, maxAttempts int32, staleBefore, leaseUntil time.Time) (SandboxLifecycleOutbox, bool, error) {
+	for i, item := range tx.store.outboxItems {
+		claimable := item.Status == LifecycleOutboxStatusPending || item.Status == LifecycleOutboxStatusFailed ||
+			(item.Status == LifecycleOutboxStatusPublishing && !item.LeaseUntil.After(staleBefore))
+		if item.TenantID == tenantID && item.ID == id && claimable && item.RetryCount < maxAttempts {
+			item.Status, item.LeaseToken, item.LeaseUntil = LifecycleOutboxStatusPublishing, fmt.Sprintf("lease-%d", id), leaseUntil
+			item.RetryCount++
+			tx.store.outboxItems[i] = item
+			return item, true, nil
+		}
+	}
+	return SandboxLifecycleOutbox{}, false, nil
+}
+
+func TestImageRevocationWaitsForExistingOutboxPublisher(t *testing.T) {
+	svc, baseTx, _ := terminalRecheckFixture(t)
+	current := baseTx.sandbox
+	current.Status = SandboxStatusRecycling
+	current.imageSecurityRevoked = true
+	baseStore := svc.store.(terminalRecheckStore)
+	store := &recycleRetryStore{terminalRecheckStore: &baseStore, current: current}
+	store.outboxItems = append(store.outboxItems, SandboxLifecycleOutbox{
+		ID: 9, TenantID: current.TenantID, SandboxID: current.ID, EventType: SandboxLifecycleEventImageRevoked,
+		Status: LifecycleOutboxStatusPublishing, RetryCount: 1, LeaseToken: "other-publisher", LeaseUntil: time.Now().Add(time.Minute),
+	})
+	orchestrator := &recycleRetryOrchestrator{}
+	bus := &recycleIdentityBus{}
+	svc.store, svc.orchestrator, svc.bus, svc.audit = store, orchestrator, bus, sandboxCreationAudit{}
+	svc.cfg.ReadyTimeoutSeconds, svc.cfg.ExecTimeoutSeconds = 1, 1
+	svc.cfg.LifecycleOutboxStaleMs, svc.cfg.LifecycleOutboxMaxAttempts = 1000, 3
+	svc.cfg.PlatformImageAttestations = nil
+
+	if err := svc.recycleOne(context.Background(), current, "image_security_revoked"); err != nil {
+		t.Fatalf("concurrent recycle result=%v", err)
+	}
+	if store.claims != 0 || len(orchestrator.calls) != 0 || len(bus.subjects) != 0 {
+		t.Fatalf("recycle competed with active event publisher: claims=%d cleanup=%v publishes=%v", store.claims, orchestrator.calls, bus.subjects)
+	}
+}
+
+func (tx *recycleRetryTx) MarkSandboxLifecycleOutboxPublished(_ context.Context, tenantID, id int64, token string) (SandboxLifecycleOutbox, error) {
+	for i, item := range tx.store.outboxItems {
+		if item.TenantID == tenantID && item.ID == id && item.LeaseToken == token {
+			item.Status = LifecycleOutboxStatusPublished
+			tx.store.outboxItems[i] = item
+			tx.store.publishedOutbox++
+			return item, nil
+		}
+	}
+	return SandboxLifecycleOutbox{}, apperr.ErrSandboxRecycleFailed
+}
+
 type recycleRetryOrchestrator struct {
 	Orchestrator
 	calls      []string
 	namespaces []string
+	order      *[]string
+	destroyErr error
 }
 
 func (o *recycleRetryOrchestrator) StopSandboxCompute(_ context.Context, sb Sandbox) error {
@@ -1100,6 +1235,18 @@ func (o *recycleRetryOrchestrator) StopSandboxCompute(_ context.Context, sb Sand
 func (o *recycleRetryOrchestrator) DestroySandboxResources(_ context.Context, sb Sandbox) error {
 	o.calls = append(o.calls, "destroy")
 	o.namespaces = append(o.namespaces, sb.Namespace)
+	if o.order != nil {
+		*o.order = append(*o.order, "destroy")
+	}
+	return o.destroyErr
+}
+
+func (o *recycleRetryOrchestrator) StopComputeKeepSnapshot(_ context.Context, sb Sandbox) error {
+	o.calls = append(o.calls, "keep")
+	o.namespaces = append(o.namespaces, sb.Namespace)
+	if o.order != nil {
+		*o.order = append(*o.order, "keep")
+	}
 	return nil
 }
 
@@ -1138,8 +1285,93 @@ func TestRecycleRetriesAfterTerminalTransactionFailureWithSameOwnedResources(t *
 	if store.claims != 2 || !slices.Equal(orchestrator.calls, []string{"stop", "destroy", "stop", "destroy"}) || !slices.Equal(orchestrator.namespaces, []string{"sandbox-4", "sandbox-4", "sandbox-4", "sandbox-4"}) {
 		t.Fatalf("retry touched unexpected resources: claims=%d calls=%v namespaces=%v", store.claims, orchestrator.calls, orchestrator.namespaces)
 	}
-	if store.events < 2 || store.outbox != 1 {
-		t.Fatalf("terminal events/outbox not recorded: events=%d outbox=%d", store.events, store.outbox)
+	if store.outbox != 1 {
+		t.Fatalf("terminal outbox mismatch: outbox=%d", store.outbox)
+	}
+}
+
+func TestImageSecurityRevocationStopsComputeAndRetainsOnlyExistingLiveSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		snapshot     bool
+		wantCalls    []string
+		wantSnapshot bool
+	}{
+		{name: "retain an existing snapshot through its original expiry", snapshot: true, wantCalls: []string{"keep"}, wantSnapshot: true},
+		{name: "delete namespace when no live snapshot exists", wantCalls: []string{"destroy"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, baseTx, _ := terminalRecheckFixture(t)
+			current := baseTx.sandbox
+			current.Status = SandboxStatusRunning
+			if tc.snapshot {
+				current.SnapshotRef = "sandbox-4/snapshot-4-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+				current.SnapshotDomains = []string{"workspace"}
+				current.SnapshotCreatedAt = time.Now().Add(-time.Minute)
+				current.SnapshotExpireAt = time.Now().Add(time.Hour)
+			}
+			baseStore := svc.store.(terminalRecheckStore)
+			store := &recycleRetryStore{terminalRecheckStore: &baseStore, current: current}
+			orchestrator := &recycleRetryOrchestrator{}
+			svc.store, svc.orchestrator = store, orchestrator
+			var order []string
+			orchestrator.order = &order
+			svc.audit, svc.bus = sandboxCreationAudit{}, &recycleIdentityBus{order: &order}
+			svc.cfg.RecycleBatchSize, svc.cfg.ReadyIdleTimeoutSeconds, svc.cfg.ReadyTimeoutSeconds = 1, 1, 1
+			svc.cfg.ExecTimeoutSeconds = 1
+			svc.cfg.LifecycleOutboxStaleMs, svc.cfg.LifecycleOutboxMaxAttempts = 1000, 3
+			svc.cfg.PlatformImageAttestations = nil
+
+			if err := svc.recycleOne(context.Background(), current, "scheduled"); err != nil {
+				t.Fatalf("security revoke recycle: %v", err)
+			}
+			if len(order) < 2 || order[0] != "publish:"+contracts.SubjectSandboxImageRevoked || order[len(order)-1] != tc.wantCalls[0] {
+				t.Fatalf("security event was not published before resource cleanup: %v", order)
+			}
+			if !slices.Equal(orchestrator.calls, tc.wantCalls) || !slices.Equal(orchestrator.namespaces, []string{current.Namespace}) {
+				t.Fatalf("revocation side effects=%v namespaces=%v, want %v in %q", orchestrator.calls, orchestrator.namespaces, tc.wantCalls, current.Namespace)
+			}
+			if store.current.Status != SandboxStatusDestroyed || !store.current.imageSecurityRevoked || store.outbox != 2 || store.publishedOutbox != 1 {
+				t.Fatalf("revocation lifecycle status=%d revoked=%t outbox=%d published=%d", store.current.Status, store.current.imageSecurityRevoked, store.outbox, store.publishedOutbox)
+			}
+			if got := store.current.SnapshotRef != ""; got != tc.wantSnapshot {
+				t.Fatalf("snapshot retained=%t, want %t", got, tc.wantSnapshot)
+			}
+			if tc.wantSnapshot && (!store.current.SnapshotExpireAt.After(time.Now()) || !slices.Equal(store.current.SnapshotDomains, []string{"workspace"})) {
+				t.Fatalf("existing snapshot retention was changed: ref=%q domains=%v expires=%v", store.current.SnapshotRef, store.current.SnapshotDomains, store.current.SnapshotExpireAt)
+			}
+			if !tc.wantSnapshot && (!store.current.SnapshotExpireAt.IsZero() || len(store.current.SnapshotDomains) != 0) {
+				t.Fatalf("unusable snapshot metadata retained: domains=%v expires=%v", store.current.SnapshotDomains, store.current.SnapshotExpireAt)
+			}
+			if _, err := svc.prepareSandboxResume(context.Background(), store.current); !errors.Is(err, apperr.ErrSandboxImageAttestationInvalid) {
+				t.Fatalf("revoked sandbox resume error=%v", err)
+			}
+		})
+	}
+}
+
+func TestImageRevocationEventSurvivesNamespaceCleanupFailure(t *testing.T) {
+	svc, baseTx, _ := terminalRecheckFixture(t)
+	current := baseTx.sandbox
+	current.Status = SandboxStatusRunning
+	baseStore := svc.store.(terminalRecheckStore)
+	store := &recycleRetryStore{terminalRecheckStore: &baseStore, current: current}
+	cleanupFailure := errors.New("namespace cleanup failed")
+	var order []string
+	orchestrator := &recycleRetryOrchestrator{order: &order, destroyErr: cleanupFailure}
+	bus := &recycleIdentityBus{order: &order}
+	svc.store, svc.orchestrator, svc.bus, svc.audit = store, orchestrator, bus, sandboxCreationAudit{}
+	svc.cfg.ReadyTimeoutSeconds, svc.cfg.ExecTimeoutSeconds = 1, 1
+	svc.cfg.LifecycleOutboxStaleMs, svc.cfg.LifecycleOutboxMaxAttempts = 1000, 3
+	svc.cfg.PlatformImageAttestations = nil
+	if err := svc.recycleOne(context.Background(), current, "scheduled"); err == nil || !errors.Is(err, cleanupFailure) {
+		t.Fatalf("namespace cleanup result=%v, want cleanup failure", err)
+	}
+	if len(store.outboxItems) != 1 || store.outboxItems[0].EventType != SandboxLifecycleEventImageRevoked || store.publishedOutbox != 1 {
+		t.Fatalf("revocation event not retained and published independently: items=%+v published=%d", store.outboxItems, store.publishedOutbox)
+	}
+	if len(order) < 2 || order[0] != "publish:"+contracts.SubjectSandboxImageRevoked || order[len(order)-1] != "destroy" {
+		t.Fatalf("revocation delivery and cleanup order=%v", order)
 	}
 }
 

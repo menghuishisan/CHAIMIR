@@ -8,69 +8,77 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/intx"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
+	"chaimir/pkg/jsonvalue"
 )
 
 // JudgerExecutionSpec 描述平台管理员提交的受控执行策略，不包含持久化组合快照。
 type JudgerExecutionSpec struct {
-	GenesisRef        string                   `json:"genesis_ref,omitempty"`
-	InitScriptRef     string                   `json:"init_script_ref,omitempty"`
-	Command           []string                 `json:"command,omitempty"`
-	ExecTarget        string                   `json:"exec_target,omitempty"`
-	ExecutionSidecars []workload.ComponentSpec `json:"execution_sidecars,omitempty"`
-	TimeoutSec        int32                    `json:"timeout_sec,omitempty"`
-	MaxRetries        int32                    `json:"max_retries,omitempty"`
-	SuiteArchiveName  string                   `json:"suite_archive_name,omitempty"`
-	Selftest          map[string]any           `json:"selftest,omitempty"`
+	GenesisRef        string                                `json:"genesis_ref,omitempty"`
+	InitScriptRef     string                                `json:"init_script_ref,omitempty"`
+	Command           []string                              `json:"command,omitempty"`
+	ExecTarget        string                                `json:"exec_target,omitempty"`
+	ExecutionSidecars []contracts.SandboxPrivateSidecarSpec `json:"execution_sidecars,omitempty"`
+	MaxRetries        int32                                 `json:"max_retries,omitempty"`
+	SuiteArchiveName  string                                `json:"suite_archive_name,omitempty"`
+	Selftest          map[string]any                        `json:"selftest,omitempty"`
 }
 
-// JudgerResourceSpec 描述数据库中唯一持久化的判题执行事实。
+// JudgerResourceSpec combines stored execution policy with M2-owned immutable facts.
 type JudgerResourceSpec struct {
 	// DisabledReason 区分依赖/自检导致的自动停用与管理员主动停用。
 	DisabledReason string `json:"disabled_reason,omitempty"`
-	// 待编译记录只保存 Snapshot.Spec,没有 Digest 时不可执行。
-	CompositionSnapshot contracts.SandboxCompositionSnapshot `json:"composition_snapshot,omitempty"`
+	// 没有 Digest 时仅保留组合与私有容器声明,不可执行。
+	CompositionSnapshot contracts.SandboxCompositionSnapshot `json:"composition_snapshot,omitzero"`
 	GenesisRef          string                               `json:"genesis_ref,omitempty"`
 	InitScriptRef       string                               `json:"init_script_ref,omitempty"`
 	Command             []string                             `json:"command,omitempty"`
 	ExecTarget          string                               `json:"exec_target,omitempty"`
-	ExecutionSidecars   []workload.ComponentSpec             `json:"execution_sidecars,omitempty"`
-	TimeoutSec          int32                                `json:"timeout_sec,omitempty"`
 	MaxRetries          int32                                `json:"max_retries,omitempty"`
 	SuiteArchiveName    string                               `json:"suite_archive_name,omitempty"`
 	Selftest            map[string]any                       `json:"selftest,omitempty"`
 }
 
-// MarshalJSON 仅省略完全空的快照,保留尚待编译的唯一声明。
-func (s JudgerResourceSpec) MarshalJSON() ([]byte, error) {
-	type alias JudgerResourceSpec
-	payload, err := json.Marshal(alias(s))
-	if err != nil {
-		return nil, err
+type pendingJudgerComposition struct {
+	Spec            contracts.SandboxCompositionSpec      `json:"spec"`
+	PrivateSidecars []contracts.SandboxPrivateSidecarSpec `json:"private_sidecars,omitempty"`
+}
+
+type storedJudgerResourceSpec struct {
+	DisabledReason     string                    `json:"disabled_reason,omitempty"`
+	PendingComposition *pendingJudgerComposition `json:"pending_composition,omitempty"`
+	GenesisRef         string                    `json:"genesis_ref,omitempty"`
+	InitScriptRef      string                    `json:"init_script_ref,omitempty"`
+	Command            []string                  `json:"command,omitempty"`
+	ExecTarget         string                    `json:"exec_target,omitempty"`
+	MaxRetries         int32                     `json:"max_retries,omitempty"`
+	SuiteArchiveName   string                    `json:"suite_archive_name,omitempty"`
+	Selftest           map[string]any            `json:"selftest,omitempty"`
+}
+
+// StorageJSON keeps policy and pending input; compiled private containers belong to M2.
+func (s JudgerResourceSpec) StorageJSON() ([]byte, error) {
+	stored := storedJudgerResourceSpec{
+		GenesisRef: s.GenesisRef, InitScriptRef: s.InitScriptRef, Command: s.Command, ExecTarget: s.ExecTarget,
+		MaxRetries: s.MaxRetries, SuiteArchiveName: s.SuiteArchiveName, Selftest: s.Selftest, DisabledReason: s.DisabledReason,
 	}
-	if strings.TrimSpace(s.CompositionSnapshot.Digest) != "" || strings.TrimSpace(s.CompositionSnapshot.Spec.ID) != "" {
-		return payload, nil
+	if s.CompositionSnapshot.Digest == "" && s.CompositionSnapshot.Spec.ID != "" {
+		stored.PendingComposition = &pendingJudgerComposition{Spec: s.CompositionSnapshot.Spec, PrivateSidecars: s.CompositionSnapshot.PrivateSidecars}
 	}
-	fields := map[string]json.RawMessage{}
-	if err := json.Unmarshal(payload, &fields); err != nil {
-		return nil, err
-	}
-	delete(fields, "composition_snapshot")
-	return json.Marshal(fields)
+	return json.Marshal(stored)
 }
 
 // parseJudgerExecutionSpec 解析并校验平台管理员提交的执行策略。
 func parseJudgerExecutionSpec(raw []byte, typ int16, hasChain bool) (JudgerExecutionSpec, error) {
 	spec := JudgerExecutionSpec{}
 	if len(raw) > 0 {
-		if err := jsonx.DecodeStrictKnownFields(raw, &spec); err != nil {
+		if err := jsonvalue.DecodeKnownFields(raw, &spec); err != nil {
 			return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
 		}
 	}
-	if spec.TimeoutSec < 0 || spec.MaxRetries < 0 {
+	if spec.MaxRetries < 0 {
 		return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
 	}
 	if hasChain != (strings.TrimSpace(spec.GenesisRef) != "") {
@@ -93,20 +101,32 @@ func parseJudgerExecutionSpec(raw []byte, typ int16, hasChain bool) (JudgerExecu
 	return spec, nil
 }
 
-// parseJudgerResourceSpec 解析数据库中的判题执行事实，并拒绝旧声明或摘要字段。
-func parseJudgerResourceSpec(raw []byte, typ int16, runtimeRequired bool) (JudgerResourceSpec, error) {
-	spec := JudgerResourceSpec{}
-	if len(raw) == 0 {
-		return spec, nil
+func parseJudgerResourceSpec(raw []byte, typ int16, runtimeRequired bool, snapshot contracts.SandboxCompositionSnapshot) (JudgerResourceSpec, error) {
+	var stored storedJudgerResourceSpec
+	if len(raw) > 0 {
+		if err := jsonvalue.DecodeKnownFields(raw, &stored); err != nil {
+			return JudgerResourceSpec{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
+		}
 	}
-	if err := jsonx.DecodeStrictKnownFields(raw, &spec); err != nil {
-		return JudgerResourceSpec{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
+	if stored.PendingComposition != nil {
+		if snapshot.Digest != "" {
+			return JudgerResourceSpec{}, apperr.ErrJudgerConfigInvalid
+		}
+		snapshot.Spec = stored.PendingComposition.Spec
+		snapshot.PrivateSidecars = stored.PendingComposition.PrivateSidecars
 	}
-	if spec.TimeoutSec < 0 || spec.MaxRetries < 0 {
+	spec := JudgerResourceSpec{
+		CompositionSnapshot: snapshot, DisabledReason: stored.DisabledReason,
+		GenesisRef: stored.GenesisRef, InitScriptRef: stored.InitScriptRef, Command: stored.Command,
+		ExecTarget: stored.ExecTarget,
+		MaxRetries: stored.MaxRetries, SuiteArchiveName: stored.SuiteArchiveName, Selftest: stored.Selftest,
+	}
+	if spec.MaxRetries < 0 {
 		return JudgerResourceSpec{}, apperr.ErrJudgerConfigInvalid
 	}
 	if !judgerNeedsSandbox(typ, runtimeRequired) {
-		if typ == JudgerTypeManual && (len(spec.Command) > 0 || len(spec.ExecutionSidecars) > 0 || spec.CompositionSnapshot.Digest != "") {
+		if stored.PendingComposition != nil || snapshot.Digest != "" || snapshot.Spec.ID != "" || len(snapshot.Spec.Runtimes) > 0 || len(snapshot.PrivateSidecars) > 0 ||
+			(typ == JudgerTypeManual && len(spec.Command) > 0) {
 			return JudgerResourceSpec{}, apperr.ErrJudgerConfigInvalid
 		}
 		return spec, nil
@@ -119,7 +139,7 @@ func parseJudgerResourceSpec(raw []byte, typ int16, runtimeRequired bool) (Judge
 		return JudgerResourceSpec{}, apperr.ErrJudgerConfigInvalid
 	}
 	if typ == JudgerTypeTestcase || typ == JudgerTypeStaticScan {
-		if !workload.ValidNonShellCommand(spec.Command) || !safeExecTarget(spec.ExecTarget) || len(spec.ExecutionSidecars) == 0 {
+		if !workload.ValidNonShellCommand(spec.Command) || !safeExecTarget(spec.ExecTarget) || len(snapshot.PrivateSidecars) == 0 {
 			return JudgerResourceSpec{}, apperr.ErrJudgerConfigInvalid
 		}
 	}
@@ -128,13 +148,13 @@ func parseJudgerResourceSpec(raw []byte, typ int16, runtimeRequired bool) (Judge
 
 // validateJudgerRequest 校验判题器注册请求，并返回已解析的执行策略。
 func validateJudgerRequest(req JudgerRequest) (JudgerExecutionSpec, error) {
-	if !codePattern.MatchString(strings.TrimSpace(req.Code)) || strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.ExecutorRef) == "" {
+	if !codePattern.MatchString(strings.TrimSpace(req.Code)) || strings.TrimSpace(req.Name) == "" {
 		return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
 	}
 	if req.Type < JudgerTypeTestcase || req.Type > JudgerTypeManual {
 		return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
 	}
-	if req.DefaultTimeoutSec <= 0 {
+	if req.TimeoutSec <= 0 {
 		return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
 	}
 	if req.Status != JudgerStatusAvailable && req.Status != JudgerStatusDisabled {
@@ -152,7 +172,14 @@ func validateJudgerRequest(req JudgerRequest) (JudgerExecutionSpec, error) {
 	} else if strings.TrimSpace(req.Composition.ID) != "" || len(req.Composition.Runtimes) != 0 {
 		return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
 	}
-	return parseJudgerExecutionSpec(req.ResourceSpec, req.Type, len(req.Composition.Runtimes) > 0)
+	execution, err := parseJudgerExecutionSpec(req.ResourceSpec, req.Type, len(req.Composition.Runtimes) > 0)
+	if err != nil {
+		return JudgerExecutionSpec{}, err
+	}
+	if !judgerNeedsSandbox(req.Type, req.RuntimeRequired) && len(execution.ExecutionSidecars) > 0 {
+		return JudgerExecutionSpec{}, apperr.ErrJudgerConfigInvalid
+	}
+	return execution, nil
 }
 
 func validJudgerChains(typ int16, runtimeRequired bool, spec contracts.SandboxCompositionSpec) bool {
@@ -233,14 +260,6 @@ func maxRetriesForJudger(j Judger, defaultMax int) int32 {
 		return 0
 	}
 	return maxRetries
-}
-
-// timeoutForSnapshot 选择判题器配置或默认超时。
-func timeoutForSnapshot(j Judger) int32 {
-	if j.ResourceSpec.TimeoutSec > 0 {
-		return j.ResourceSpec.TimeoutSec
-	}
-	return j.DefaultTimeoutSec
 }
 
 // safeExecTarget 校验内部执行目标是 pod/container 形式的受控 DNS 标签。

@@ -47,8 +47,6 @@ type fileService interface {
 type BackendAdapter interface {
 	// Descriptor 返回前端可安全展示的能力信息,不得暴露镜像或集群细节。
 	Descriptor() BackendAdapterDescriptor
-	// ValidateConfig 在包进入审核前校验能力专属配置。
-	ValidateConfig(config map[string]any) error
 	// Serve 在已鉴权的 WebSocket 上执行隔离执行协议;bundle 为 nil 时表示算法固化在镜像内。
 	Serve(ctx context.Context, session SessionWithPackage, bundle *ExecutionBundle, conn BackendConn) error
 	// Preview 在独立 runID 对应的隔离容器内做上架预览,避免重试之间共用环境。
@@ -104,7 +102,7 @@ type Service struct {
 	audit    audit.Writer
 	identity contracts.IdentityService
 	wsHub    *ws.Hub
-	bus      eventbus.FanoutBus
+	bus      eventbus.Bus
 	backends BackendRegistry
 	// packageRunnerCode 是扩展包通用运行器能力编号,服务端按作者类型自动绑定给教师/第三方包。
 	packageRunnerCode string
@@ -124,11 +122,11 @@ type ServiceDeps struct {
 	IDs             snowflake.Generator
 	Upload          config.UploadConfig
 	Storage         *storage.Storage
-	FileService     storage.Service
+	FileService     fileService
 	Audit           audit.Writer
 	Identity        contracts.IdentityService
 	WSHub           *ws.Hub
-	EventBus        eventbus.FanoutBus
+	EventBus        eventbus.Bus
 	BackendAdapters BackendRegistry
 	SimBackend      config.SimBackendConfig
 }
@@ -150,7 +148,7 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.Storage == nil {
 		return nil, fmt.Errorf("sim service 缺少统一对象存储")
 	}
-	if deps.FileService.DownloadGrantTTL <= 0 {
+	if deps.FileService == nil {
 		return nil, fmt.Errorf("sim service 缺少统一文件服务配置")
 	}
 	if deps.Audit == nil {
@@ -269,7 +267,6 @@ type storedBundle struct {
 	Entry             string
 	Report            ValidationReport
 	InteractionSchema InteractionSchema
-	CodeTrace         CodeTraceAudit
 }
 
 // prepareBundle 校验归档并规划本次独立对象；危险调用仅作为审核信号，隔离容器负责执行安全。
@@ -292,7 +289,7 @@ func (s *Service) prepareBundle(ctx context.Context, tenantID, accountID, packag
 		ResourceID: ids.Format(packageID), NestedResourceIDs: []string{ids.Format(s.ids.Generate())},
 		FileName: input.FileName, ContentType: input.ContentType,
 		MaxBytes: s.upload.SimBundleMaxBytes, ExpectedBucket: s.storage.BucketCode(),
-		AllowedFileName: true, Content: input.Data, KindValidator: simBundleKind,
+		Content: input.Data, KindValidator: simBundleKind,
 		ScanPolicy: upload.ScanPolicy{Required: s.upload.VirusScanRequired},
 	})
 	if err != nil {
@@ -304,7 +301,6 @@ func (s *Service) prepareBundle(ctx context.Context, tenantID, accountID, packag
 		Entry:             strings.TrimSpace(manifest.Meta.Entry),
 		Report:            report,
 		InteractionSchema: manifest.InteractionSchema,
-		CodeTrace:         manifest.CodeTrace,
 	}, nil
 }
 

@@ -31,6 +31,7 @@ import { ASSIGNMENT_DUE_TONE } from '../../statusPresentation'
 import { submissionWindow } from '../../submissionWindow'
 import {
   draftAnswers,
+  assignmentItemKey,
   serializeAnswers,
   isAssignmentAnswer,
   isAnswerEmpty,
@@ -398,10 +399,10 @@ function AssignmentForm({
   /** 答题卡的格子:判断题选「错误」也是作答,填空题至少填了一空才算 */
   const sheetItems = useMemo(
     () =>
-      detail.items.map((item, index) => ({
-        id: item.id,
-        seq: index + 1,
-        answered: !isAnswerEmpty(answers[item.id]),
+      detail.items.map((item) => ({
+        id: assignmentItemKey(item),
+        seq: item.seq,
+        answered: !isAnswerEmpty(answers[assignmentItemKey(item)]),
       })),
     [answers, detail.items]
   )
@@ -411,17 +412,18 @@ function AssignmentForm({
     () =>
       detail.items.filter(
         (item) =>
-          JSON.stringify(answers[item.id] ?? '') !== JSON.stringify(savedAnswers[item.id] ?? '')
+          JSON.stringify(answers[assignmentItemKey(item)] ?? '') !== JSON.stringify(savedAnswers[assignmentItemKey(item)] ?? '')
       ).length,
     [answers, detail.items, savedAnswers]
   )
 
   const anchorIds = useMemo(
-    () => detail.items.map((item) => questionAnchorId(item.id)),
+    () => detail.items.map((item) => questionAnchorId(assignmentItemKey(item))),
     [detail.items]
   )
   const [currentAnchor, setCurrentAnchor] = useActiveAnchor(anchorIds)
-  const currentId = detail.items.find((item) => questionAnchorId(item.id) === currentAnchor)?.id
+  const currentItem = detail.items.find((item) => questionAnchorId(assignmentItemKey(item)) === currentAnchor)
+  const currentId = currentItem ? assignmentItemKey(currentItem) : undefined
   const reducedMotion = useReducedMotion()
   const jumpTo = useCallback(
     (itemId: string) => {
@@ -499,11 +501,11 @@ function AssignmentForm({
           ) : null}
           {detail.items.map((item, index) => (
             <QuestionCard
-              key={item.id}
+              key={assignmentItemKey(item)}
               item={item}
               seq={index + 1}
-              value={answers[item.id]}
-              onChange={(value: TheoryAnswer) => updateAnswer(item.id, value)}
+              value={answers[assignmentItemKey(item)]}
+              onChange={(value: TheoryAnswer) => updateAnswer(assignmentItemKey(item), value)}
               onBlur={() => void saveDraft()}
               disabled={readOnly || submitting || recoveryConflict}
             />

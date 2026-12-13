@@ -14,7 +14,7 @@ type Tenant struct {
 	ExpireAt             *time.Time
 	LogoRef              string
 	DisplayName          string
-	FeatureFlags         []byte
+	EnabledModules       []string
 	AuthMode             int16
 	EnableActivationCode bool
 	CreatedAt            time.Time
@@ -23,34 +23,46 @@ type Tenant struct {
 
 // TenantProvisionOutbox 是新租户跨模块初始化事件的可靠投递记录。
 type TenantProvisionOutbox struct {
-	ID            int64
-	TenantID      int64
-	DeployMode    int16
-	TraceID       string
-	ProvisionedAt time.Time
-	Status        int16
-	RetryCount    int32
-	LastError     string
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-	LeaseToken    string
-	LeaseUntil    time.Time
+	TenantID   int64
+	DeployMode int16
+	TraceID    string
+	Status     int16
+	RetryCount int32
+	LastError  string
+	CreatedAt  time.Time
+	LeaseToken string
+	LeaseUntil time.Time
 }
 
 // TenantApplication 是学校入驻申请的领域快照。
 type TenantApplication struct {
-	ID           int64
-	SchoolName   string
-	SchoolType   int16
-	ContactName  string
-	ContactPhone string
-	ContactEmail string
-	Status       int16
-	RejectReason string
-	ReviewedBy   int64
-	TenantID     int64
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID               int64
+	SchoolName       string
+	SchoolType       int16
+	ContactName      string
+	ContactPhone     string
+	ContactEmail     string
+	contactPhoneEnc  []byte
+	contactPhoneHash []byte
+	contactEmailEnc  []byte
+	contactEmailHash []byte
+	Status           int16
+	RejectReason     string
+	ReviewedBy       int64
+	TenantID         int64
+	SubmittedAt      time.Time
+	ReviewedAt       *time.Time
+}
+
+// TenantApplicationInput contains already-protected contact data for a new SaaS application.
+type TenantApplicationInput struct {
+	SchoolName       string
+	SchoolType       int16
+	ContactName      string
+	ContactPhoneEnc  []byte
+	ContactPhoneHash []byte
+	ContactEmailEnc  []byte
+	ContactEmailHash []byte
 }
 
 // Account 是租户账号、角色和组织档案的领域快照。
@@ -58,7 +70,7 @@ type Account struct {
 	ID             int64
 	TenantID       int64
 	PhoneEnc       []byte
-	PhoneHash      string
+	PhoneHash      []byte
 	PasswordHash   string
 	Name           string
 	BaseIdentity   int16
@@ -73,7 +85,6 @@ type Account struct {
 	Title          string
 	Roles          []int16
 	CreatedAt      time.Time
-	UpdatedAt      time.Time
 }
 
 // LoginCandidate 表示手机号登录预认证时跨租户定位到的候选账号。
@@ -106,7 +117,7 @@ type AuthSession struct {
 	TenantID         int64
 	AccountID        int64
 	LoginID          int64
-	RefreshTokenHash string
+	RefreshTokenHash []byte
 	DeviceInfo       string
 	IP               string
 	Status           int16
@@ -118,7 +129,7 @@ type AuthSession struct {
 type PlatformAuthSession struct {
 	ID               int64
 	PlatformAdminID  int64
-	RefreshTokenHash string
+	RefreshTokenHash []byte
 	DeviceInfo       string
 	IP               string
 	Status           int16
@@ -128,30 +139,24 @@ type PlatformAuthSession struct {
 
 // ActivationCode 是激活码状态快照,明文激活码永不落入该模型。
 type ActivationCode struct {
-	ID        int64
 	TenantID  int64
 	AccountID int64
-	CodeHash  string
-	Status    int16
+	CodeHash  []byte
 	ExpireAt  time.Time
 }
 
 // SMSCode 是短信验证码状态快照,明文验证码永不落入该模型。
 type SMSCode struct {
-	ID             int64
 	TenantID       int64
-	PhoneHash      string
-	CodeHash       string
+	PhoneHash      []byte
+	CodeHash       []byte
 	Scene          int16
 	ExpireAt       time.Time
 	VerifyAttempts int16
-	Used           bool
-	CreatedAt      time.Time
 }
 
 // SSOConfig 是 CAS/LDAP 配置的领域快照,密码字段在 JSON 内以密文保存。
 type SSOConfig struct {
-	ID         int64
 	TenantID   int64
 	Type       int16
 	Config     []byte
@@ -208,7 +213,6 @@ type ImportBatch struct {
 	Total      int32
 	Success    int32
 	Failed     int32
-	Status     int16
 	CreatedAt  time.Time
 }
 

@@ -75,7 +75,7 @@ func validateSystemImport(req SystemImportRequest) (SystemImportRequest, error) 
 	if err != nil {
 		return SystemImportRequest{}, apperr.ErrContentSystemImportInvalid.WithCause(err)
 	}
-	if err := validateContestSubmitKey(ItemWithBody{Item: Item{Type: create.Type}, Body: create.Body, SensitiveFields: create.SensitiveFields}); err != nil {
+	if err := validateContestSubmitKey(ItemWithBody{Type: create.Type, Body: create.Body, SensitiveFields: create.SensitiveFields}); err != nil {
 		return SystemImportRequest{}, apperr.ErrContentSystemImportInvalid.WithCause(err)
 	}
 	authorType := req.AuthorType

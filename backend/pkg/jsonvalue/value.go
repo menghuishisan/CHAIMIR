@@ -1,13 +1,56 @@
-// Package jsonvalue 精确比较、规范化 JSON，并读取十进制整数。
+// Package jsonvalue 精确解析、比较和规范化 JSON，并读取十进制整数。
 package jsonvalue
 
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"io"
 	"math/big"
 	"strconv"
 	"strings"
 )
+
+var exactNumbers = jsonv2.WithUnmarshalers(jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, value *any) error {
+	if *value == nil && dec.PeekKind() == '0' {
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return err
+		}
+		*value = json.Number(string(raw))
+		return nil
+	}
+	return errors.ErrUnsupported
+}))
+
+var knownFields = jsonv2.JoinOptions(exactNumbers, jsonv2.RejectUnknownMembers(true))
+
+// Decode 解析单个值，保留动态数字精度，允许结构体只投影部分字段。
+func Decode(data []byte, out any) error {
+	return jsonv2.Unmarshal(data, out, exactNumbers)
+}
+
+// DecodeKnownFields 按完整声明解析，拒绝未知字段和大小写不符的字段名。
+func DecodeKnownFields(data []byte, out any) error {
+	return jsonv2.Unmarshal(data, out, knownFields)
+}
+
+// DecodeRead 从有限消息流读取一条非 null 的完整消息。out 必须指向请求或消息目标。
+func DecodeRead(reader io.Reader, out any) error {
+	if out == nil {
+		return errors.New("消息解码目标不能为空")
+	}
+	// v2 向已初始化的接口所指向的值解码，根 null 则清空接口，不与合法的零值混淆。
+	if err := jsonv2.UnmarshalRead(reader, &out, knownFields); err != nil {
+		return err
+	}
+	if out == nil {
+		return errors.New("JSON 消息不能为 null")
+	}
+	return nil
+}
 
 // Equal 按 JSON 语义比较值，忽略对象键顺序和等价数字的写法；无法编码的值不相等。
 func Equal(left, right any) bool {
@@ -25,10 +68,8 @@ func Canonical(value any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
 	var decoded any
-	if err := decoder.Decode(&decoded); err != nil {
+	if err := Decode(raw, &decoded); err != nil {
 		return nil, err
 	}
 	return json.Marshal(normalizeNumbers(decoded))
@@ -61,7 +102,10 @@ func Int64(number json.Number) (int64, bool) {
 		text = "-" + text
 	}
 	value, err := strconv.ParseInt(text, 10, 64)
-	return value, err == nil
+	if err != nil {
+		return 0, false
+	}
+	return value, true
 }
 
 func normalizeNumbers(value any) any {

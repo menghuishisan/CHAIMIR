@@ -3,7 +3,7 @@
   get:
     tags: [teaching]
     summary: 我的课程列表
-    description: 每门课带授课教师姓名 teacher_name；教师视角另带选课人数 member_count，学生视角另带本人学习进度 my_progress（lesson_count、completed_count）。补充信息按当前页一次聚合。facets.status：课程状态分段计数，套用共享筛选、不套用状态筛选。
+    description: 每门课返回规范 semester_id 与学期展示名称 semester，并带授课教师姓名 teacher_name；教师视角另带选课人数 member_count，学生视角另带本人学习进度 my_progress（lesson_count、completed_count）。补充信息按当前页一次聚合。facets.status：课程状态分段计数，套用共享筛选、不套用状态筛选。
     operationId: teachingListCourses
     x-chaimir-audience: user
     security: [{ bearerAuth: [] }]
@@ -17,10 +17,15 @@
   post:
     tags: [teaching]
     summary: 创建课程
+    description: 请求体使用本校已登记的 semester_id；响应同时返回 semester_id 与展示名称 semester。
     operationId: teachingCreateCourse
     x-chaimir-audience: teacher
     security: [{ bearerAuth: [] }]
-    requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/CourseRequest" }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/teaching/courses/shared:
   get:
@@ -33,7 +38,7 @@
       - { name: keyword, in: query, schema: { type: string } }
       - { $ref: "#/components/parameters/PageQuery" }
       - { $ref: "#/components/parameters/SizeQuery" }
-    description: 仅返回其他租户当前共享课程的id/name/description/type/difficulty/semester/credits/updated_at 与章节数 chapter_count（只给数量），不包含邀请码与学生业务数据。克隆时重新校验共享状态。
+    description: 仅返回其他租户当前共享课程的id/name/description/type/difficulty/semester/credits/updated_at 与章节数 chapter_count（只给数量），不包含来源学期 ID、邀请码与学生业务数据。克隆时重新校验共享状态，由发起者提交本校目标 semester_id。
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/teaching/courses/cover:
   post:
@@ -77,11 +82,16 @@
   patch:
     tags: [teaching]
     summary: 编辑课程
+    description: 请求体使用本校已登记的 semester_id；响应同时返回 semester_id 与展示名称 semester。
     operationId: teachingUpdateCourse
     x-chaimir-audience: teacher
     security: [{ bearerAuth: [] }]
     parameters: [{ $ref: "#/components/parameters/IDPath" }]
-    requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/CourseRequest" }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/teaching/courses/{id}/publish:
   post:
@@ -114,6 +124,7 @@
   post:
     tags: [teaching]
     summary: 克隆课程
+    description: 请求体提交新课程名称及本校已登记的 semester_id；目标学期由发起克隆的学校选择。
     operationId: teachingCloneCourse
     x-chaimir-audience: teacher
     security: [{ bearerAuth: [] }]
@@ -127,9 +138,13 @@
             additionalProperties: false
             required:
               - name
+              - semester_id
             properties:
               name:
                 type: string
+              semester_id:
+                type: string
+                pattern: '^[1-9][0-9]*$'
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/teaching/courses/{id}/share:
   post:
@@ -346,11 +361,11 @@
             required: [title, due_at, max_attempts, late_policy, items]
             properties:
               title: { type: string, minLength: 1 }
-              chapter_id: { type: string }
+              chapter_id: { $ref: "#/components/schemas/SnowflakeID" }
               due_at: { type: string, format: date-time }
-              max_attempts: { type: integer, minimum: 1 }
+              max_attempts: { type: integer, format: int32, minimum: 1, maximum: 2147483647 }
               late_policy: { type: integer, enum: [1, 2, 3] }
-              late_penalty: { type: object, additionalProperties: true }
+              late_penalty: { $ref: "#/components/schemas/AssignmentLatePenalty" }
               items:
                 type: array
                 minItems: 1
@@ -391,11 +406,11 @@
             required: [title, due_at, max_attempts, late_policy, items]
             properties:
               title: { type: string, minLength: 1 }
-              chapter_id: { type: string }
+              chapter_id: { $ref: "#/components/schemas/SnowflakeID" }
               due_at: { type: string, format: date-time }
-              max_attempts: { type: integer, minimum: 1 }
+              max_attempts: { type: integer, format: int32, minimum: 1, maximum: 2147483647 }
               late_policy: { type: integer, enum: [1, 2, 3] }
-              late_penalty: { type: object, additionalProperties: true }
+              late_penalty: { $ref: "#/components/schemas/AssignmentLatePenalty" }
               items:
                 type: array
                 minItems: 1
@@ -422,7 +437,7 @@
   get:
     tags: [teaching]
     summary: 作业提交列表(教师见全班,学生只见本人)
-    description: facets.status、facets.is_late：批改台分段计数（同一组），两列都不套用本组筛选，范围同列表视角。
+    description: 响应中的is_late由提交时间与已发布作业截止时间比较得出，不单独持久化。facets.status、facets.is_late：批改台分段计数（同一组），两列都不套用本组筛选，范围同列表视角。
     operationId: teachingListSubmissions
     x-chaimir-audience: user
     security: [{ bearerAuth: [] }]

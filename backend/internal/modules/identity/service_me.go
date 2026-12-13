@@ -47,7 +47,7 @@ func (s *Service) GetMe(ctx context.Context) (MeResponse, error) {
 	if err != nil {
 		return MeResponse{}, apperr.ErrInternal.WithCause(err)
 	}
-	modules, err := enabledTenantModules(current.FeatureFlags)
+	modules, err := enabledTenantModules(current.EnabledModules)
 	if err != nil {
 		return MeResponse{}, err
 	}
@@ -285,7 +285,7 @@ func (s *Service) listPlatformSessions(ctx context.Context, accountID, currentSe
 }
 
 // ensurePhoneAvailableInTx 确认新手机号未被同租户其他账号占用。
-func ensurePhoneAvailableInTx(ctx context.Context, tx TxStore, id tenant.Identity, phoneHash string) error {
+func ensurePhoneAvailableInTx(ctx context.Context, tx TxStore, id tenant.Identity, phoneHash []byte) error {
 	account, err := tx.GetAccountByPhoneHash(ctx, id.TenantID, phoneHash)
 	if db.IsNoRows(err) {
 		return nil

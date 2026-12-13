@@ -77,7 +77,6 @@ var checkpointIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$
 type bundleManifest struct {
 	Meta              simManifestMeta
 	InteractionSchema InteractionSchema
-	CodeTrace         CodeTraceAudit
 }
 
 // simPackageManifest 是 sim-package.json 的严格解析结构,只包含后端审核允许的顶层字段。
@@ -146,7 +145,7 @@ type simPatternBinding struct {
 	Roles []string `json:"roles,omitempty"`
 }
 
-// simCodeTraceManifest 保存代码追踪配置,后端只提取审核摘要不保存源码正文。
+// simCodeTraceManifest 校验归档中的代码追踪配置，源码正文留在归档中。
 type simCodeTraceManifest struct {
 	SourceCode    string             `json:"sourceCode"`
 	Language      string             `json:"language"`
@@ -274,7 +273,7 @@ func scanContent(name string, content []byte) []string {
 // 扩展包必须声明入口模块(隔离容器据此装配),故 requiresEntry 恒为真。
 func parseBundleManifest(raw []byte) (bundleManifest, []string) {
 	var doc simPackageManifest
-	if err := jsonx.DecodeStrictKnownFields(raw, &doc); err != nil {
+	if err := jsonvalue.DecodeKnownFields(raw, &doc); err != nil {
 		return bundleManifest{}, []string{"manifest:invalid-json"}
 	}
 	return buildBundleManifest(doc, true)
@@ -298,7 +297,7 @@ func entryFindings(entry string, requiresEntry bool) []string {
 	if len(value) > 255 || !entryPathPattern.MatchString(value) {
 		return []string{"manifest:entry-invalid"}
 	}
-	for _, segment := range strings.Split(value, "/") {
+	for segment := range strings.SplitSeq(value, "/") {
 		if segment == "." || segment == ".." {
 			return []string{"manifest:entry-invalid"}
 		}
@@ -335,10 +334,10 @@ func buildBundleManifest(doc simPackageManifest, requiresEntry bool) (bundleMani
 		schema.Events[emits] = event
 	}
 	findings = append(findings, renderManifestFindings(doc.Render)...)
-	trace, traceFindings := codeTraceAuditFromManifest(doc.CodeTrace)
+	traceFindings := codeTraceFindingsFromManifest(doc.CodeTrace)
 	findings = append(findings, traceFindings...)
 	findings = append(findings, checkpointFindingsFromManifest(doc.Checkpoints)...)
-	return bundleManifest{Meta: doc.Meta, InteractionSchema: normalizeInteractionSchema(schema), CodeTrace: trace}, findings
+	return bundleManifest{Meta: doc.Meta, InteractionSchema: normalizeInteractionSchema(schema)}, findings
 }
 
 // renderManifestFindings 校验 TeachingFrame 的静态渲染声明。
@@ -450,27 +449,27 @@ func interactionParamFromManifest(in simFieldDef) (InteractionParam, bool) {
 	return out, true
 }
 
-// codeTraceAuditFromManifest 校验代码追踪声明并生成不含源码正文的审核摘要。
-func codeTraceAuditFromManifest(in *simCodeTraceManifest) (CodeTraceAudit, []string) {
+// codeTraceFindingsFromManifest 校验归档中的代码追踪声明。
+func codeTraceFindingsFromManifest(in *simCodeTraceManifest) []string {
 	if in == nil {
-		return CodeTraceAudit{}, []string{"manifest:code-trace-missing"}
+		return []string{"manifest:code-trace-missing"}
 	}
 	source := strings.TrimSpace(in.SourceCode)
 	if source == "" || len(source) > 100000 || !validCodeTraceLanguage(in.Language) || len(in.LineMapping) == 0 || len(in.LineMapping) > 500 || len(in.VariableWatch) > 100 {
-		return CodeTraceAudit{}, []string{"manifest:code-trace-invalid"}
+		return []string{"manifest:code-trace-invalid"}
 	}
 	lineCount := strings.Count(source, "\n") + 1
 	for _, item := range in.LineMapping {
 		if item.Line <= 0 || item.Line > lineCount || strings.TrimSpace(item.TriggerCondition) == "" || !validHighlightStyle(item.HighlightStyle) {
-			return CodeTraceAudit{}, []string{"manifest:code-trace-line-invalid"}
+			return []string{"manifest:code-trace-line-invalid"}
 		}
 	}
 	for _, item := range in.VariableWatch {
 		if strings.TrimSpace(item.Name) == "" || strings.TrimSpace(item.Extract) == "" || !validVariableFormat(item.Format) {
-			return CodeTraceAudit{}, []string{"manifest:code-trace-variable-invalid"}
+			return []string{"manifest:code-trace-variable-invalid"}
 		}
 	}
-	return CodeTraceAudit{Enabled: true, Language: strings.TrimSpace(in.Language), LineCount: lineCount, MappingCount: len(in.LineMapping), VariableCount: len(in.VariableWatch)}, nil
+	return nil
 }
 
 // checkpointFindingsFromManifest 校验包内教学步骤声明。

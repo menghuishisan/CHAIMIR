@@ -2,6 +2,7 @@ import importlib.util
 import subprocess
 import unittest
 from pathlib import Path
+import tempfile
 from unittest.mock import patch
 
 import yaml
@@ -54,7 +55,36 @@ class SelftestTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[3]
         for path in sorted((root / "images").glob("*/*/manifest.yaml")):
             with self.subTest(image=str(path.parent)):
-                runner.selftest_commands(yaml.safe_load(path.read_text(encoding="utf-8-sig")))
+                manifest = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+                runner.selftest_commands(manifest)
+                runner.behavioral_acceptance_specs(manifest)
+
+    def test_behavioral_acceptance_runs_against_candidate_image_and_stays_in_repo(self):
+        root = Path(__file__).resolve().parents[3]
+        with tempfile.TemporaryDirectory() as evidence_parent, \
+                patch.object(runner.tempfile, "mkdtemp", return_value=str(Path(evidence_parent) / "runtime-contract")) as mkdtemp, \
+                patch.object(runner.subprocess, "run") as run:
+            runner.run_behavioral_acceptances({"image": "judger/fixture", "selftest": {"behavioral": [
+                {"name": "runtime-contract", "script": "deploy/tests/static-scan-runtime.py", "timeout_seconds": 300},
+            ]}}, "registry.example/image@sha256:" + "a" * 64)
+            run.assert_called_once()
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[0], runner.sys.executable)
+            self.assertEqual(Path(argv[1]), root / "deploy/tests/static-scan-runtime.py")
+            self.assertEqual(argv[2:5], ["--image", "registry.example/image@sha256:" + "a" * 64,
+                                        "--evidence-dir"])
+            self.assertEqual(run.call_args.kwargs["cwd"], root)
+            self.assertEqual(run.call_args.kwargs["timeout"], 300)
+            self.assertTrue(Path(argv[5]).is_relative_to(Path(evidence_parent)))
+            self.assertEqual(mkdtemp.call_args.kwargs["dir"], root / ".tmp/image-acceptance")
+
+    def test_behavioral_acceptance_rejects_repository_escape_before_execution(self):
+        with patch.object(runner.subprocess, "run") as run:
+            with self.assertRaises(ValueError):
+                runner.run_behavioral_acceptances({"image": "judger/fixture", "selftest": {"behavioral": [
+                    {"name": "escape", "script": "../../outside.py", "timeout_seconds": 10},
+                ]}}, "registry.example/image@sha256:" + "a" * 64)
+            run.assert_not_called()
 
     def test_invalid_argv_rejected_before_docker(self):
         manifest = self.manifest()

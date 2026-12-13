@@ -20,14 +20,14 @@ func (t *txStore) CreateDepartment(ctx context.Context, tenantID, id int64, req 
 	if err := t.lockOrganizationScope(ctx, tenantID); err != nil {
 		return Department{}, err
 	}
-	row, err := t.q.CreateDepartment(ctx, sqlcgen.CreateDepartmentParams{ID: id, TenantID: tenantID, Name: req.Name, Code: req.Code})
+	row, err := t.q.CreateDepartment(ctx, sqlcgen.CreateDepartmentParams{ID: id, TenantID: tenantID, Name: req.Name, Code: pgtypex.Text(req.Code)})
 	if db.IsNoRows(err) {
 		return Department{}, apperr.ErrIdentityOrgCodeConflict.WithCause(err)
 	}
 	if err != nil {
 		return Department{}, err
 	}
-	return departmentFromRow(row), nil
+	return departmentFields(row.ID, row.TenantID, row.Name, row.Code), nil
 }
 
 // ListDepartments 读取当前租户全部未删除院系。
@@ -38,7 +38,7 @@ func (t *txStore) ListDepartments(ctx context.Context) ([]Department, error) {
 	}
 	out := make([]Department, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, departmentFromRow(row))
+		out = append(out, departmentFields(row.ID, row.TenantID, row.Name, row.Code))
 	}
 	return out, nil
 }
@@ -60,14 +60,14 @@ func (t *txStore) UpdateDepartment(ctx context.Context, tenantID, id int64, req 
 	if !exists {
 		return Department{}, apperr.ErrNotFound
 	}
-	row, err := t.q.UpdateDepartment(ctx, sqlcgen.UpdateDepartmentParams{ID: id, TenantID: tenantID, Name: req.Name, Code: req.Code})
+	row, err := t.q.UpdateDepartment(ctx, sqlcgen.UpdateDepartmentParams{ID: id, TenantID: tenantID, Name: req.Name, Code: pgtypex.Text(req.Code)})
 	if db.IsNoRows(err) {
 		return Department{}, apperr.ErrIdentityOrgCodeConflict.WithCause(err)
 	}
 	if err != nil {
 		return Department{}, err
 	}
-	return departmentFromRow(row), nil
+	return departmentFields(row.ID, row.TenantID, row.Name, row.Code), nil
 }
 
 // DeleteDepartment 在组织锁内拒绝仍被专业或教师档案引用的院系删除。
@@ -97,11 +97,11 @@ func (t *txStore) CreateMajor(ctx context.Context, tenantID, id int64, req Major
 	if err := validateMajorParent(ctx, t, tenantID, req.DepartmentID.Int64()); err != nil {
 		return Major{}, err
 	}
-	row, err := t.q.CreateMajor(ctx, sqlcgen.CreateMajorParams{ID: id, TenantID: tenantID, DepartmentID: req.DepartmentID.Int64(), Name: req.Name})
+	row, err := t.q.CreateMajor(ctx, sqlcgen.CreateMajorParams{ID: id, TenantID: tenantID, ParentID: pgtypex.Int8(req.DepartmentID.Int64()), Name: req.Name})
 	if err != nil {
 		return Major{}, err
 	}
-	return majorFromRow(row), nil
+	return majorFields(row.ID, row.TenantID, pgtypex.Int8Value(row.DepartmentID), row.Name), nil
 }
 
 // ListMajors 读取专业列表,departmentID 为 0 时读取全部。
@@ -112,7 +112,7 @@ func (t *txStore) ListMajors(ctx context.Context, departmentID int64) ([]Major, 
 	}
 	out := make([]Major, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, majorFromRow(row))
+		out = append(out, majorFields(row.ID, row.TenantID, pgtypex.Int8Value(row.DepartmentID), row.Name))
 	}
 	return out, nil
 }
@@ -130,11 +130,11 @@ func (t *txStore) UpdateMajor(ctx context.Context, tenantID, id int64, req Major
 	if err := validateMajorParent(ctx, t, tenantID, req.DepartmentID.Int64()); err != nil {
 		return Major{}, err
 	}
-	row, err := t.q.UpdateMajor(ctx, sqlcgen.UpdateMajorParams{ID: id, TenantID: tenantID, DepartmentID: req.DepartmentID.Int64(), Name: req.Name})
+	row, err := t.q.UpdateMajor(ctx, sqlcgen.UpdateMajorParams{ID: id, TenantID: tenantID, ParentID: pgtypex.Int8(req.DepartmentID.Int64()), Name: req.Name})
 	if err != nil {
 		return Major{}, err
 	}
-	return majorFromRow(row), nil
+	return majorFields(row.ID, row.TenantID, pgtypex.Int8Value(row.DepartmentID), row.Name), nil
 }
 
 // DeleteMajor 在组织锁内拒绝仍有班级引用的专业删除。
@@ -164,11 +164,11 @@ func (t *txStore) CreateClass(ctx context.Context, tenantID, id int64, req Class
 	if err := validateClassParent(ctx, t, tenantID, req.MajorID.Int64()); err != nil {
 		return Class{}, err
 	}
-	row, err := t.q.CreateClass(ctx, sqlcgen.CreateClassParams{ID: id, TenantID: tenantID, MajorID: req.MajorID.Int64(), Name: req.Name, EnrollmentYear: req.EnrollmentYear, Status: req.Status})
+	row, err := t.q.CreateClass(ctx, sqlcgen.CreateClassParams{ID: id, TenantID: tenantID, ParentID: pgtypex.Int8(req.MajorID.Int64()), Name: req.Name, EnrollmentYear: pgtypex.Int2(req.EnrollmentYear), Status: pgtypex.Int2(req.Status)})
 	if err != nil {
 		return Class{}, err
 	}
-	return classFromRow(row), nil
+	return classFields(row.ID, row.TenantID, pgtypex.Int8Value(row.MajorID), row.Name, pgtypex.Int2Value(row.EnrollmentYear), pgtypex.Int2Value(row.Status)), nil
 }
 
 // ListClasses 读取班级列表,majorID 为 0 时读取全部。
@@ -179,7 +179,7 @@ func (t *txStore) ListClasses(ctx context.Context, majorID int64) ([]Class, erro
 	}
 	out := make([]Class, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, classFromRow(row))
+		out = append(out, classFields(row.ID, row.TenantID, pgtypex.Int8Value(row.MajorID), row.Name, pgtypex.Int2Value(row.EnrollmentYear), pgtypex.Int2Value(row.Status)))
 	}
 	return out, nil
 }
@@ -197,11 +197,11 @@ func (t *txStore) UpdateClass(ctx context.Context, tenantID, id int64, req Class
 	if err := validateClassParent(ctx, t, tenantID, req.MajorID.Int64()); err != nil {
 		return Class{}, err
 	}
-	row, err := t.q.UpdateClass(ctx, sqlcgen.UpdateClassParams{ID: id, TenantID: tenantID, MajorID: req.MajorID.Int64(), Name: req.Name, EnrollmentYear: req.EnrollmentYear, Status: req.Status})
+	row, err := t.q.UpdateClass(ctx, sqlcgen.UpdateClassParams{ID: id, TenantID: tenantID, ParentID: pgtypex.Int8(req.MajorID.Int64()), Name: req.Name, EnrollmentYear: pgtypex.Int2(req.EnrollmentYear), Status: pgtypex.Int2(req.Status)})
 	if err != nil {
 		return Class{}, err
 	}
-	return classFromRow(row), nil
+	return classFields(row.ID, row.TenantID, pgtypex.Int8Value(row.MajorID), row.Name, pgtypex.Int2Value(row.EnrollmentYear), pgtypex.Int2Value(row.Status)), nil
 }
 
 // DeleteClass 在组织锁内拒绝仍被学生档案引用的班级删除。
@@ -225,7 +225,7 @@ func (t *txStore) DeleteClass(ctx context.Context, tenantID, id int64) error {
 
 // ArchiveClassesByEnrollmentYear 按入学年份归档班级。
 func (t *txStore) ArchiveClassesByEnrollmentYear(ctx context.Context, tenantID int64, enrollmentYear int16) error {
-	return t.q.ArchiveClassesByEnrollmentYear(ctx, sqlcgen.ArchiveClassesByEnrollmentYearParams{TenantID: tenantID, EnrollmentYear: enrollmentYear})
+	return t.q.ArchiveClassesByEnrollmentYear(ctx, sqlcgen.ArchiveClassesByEnrollmentYearParams{TenantID: tenantID, EnrollmentYear: pgtypex.Int2(enrollmentYear)})
 }
 
 // ArchiveStudentAccountsByEnrollmentYear 按入学年份归档当前租户正常学生账号。
@@ -244,9 +244,4 @@ func (t *txStore) PromoteClasses(ctx context.Context, tenantID int64, classIDs [
 		return 0, err
 	}
 	return t.q.PromoteClasses(ctx, sqlcgen.PromoteClassesParams{TenantID: tenantID, ClassIds: classIDs, TargetYear: targetYear})
-}
-
-// PromoteClassStudentProfiles 同步所选班级学生档案的入学年份。
-func (t *txStore) PromoteClassStudentProfiles(ctx context.Context, tenantID int64, classIDs []int64, targetYear int16) error {
-	return t.q.PromoteClassStudentProfiles(ctx, sqlcgen.PromoteClassStudentProfilesParams{TenantID: tenantID, ClassIds: classIDs, TargetYear: pgtypex.Int2(targetYear)})
 }

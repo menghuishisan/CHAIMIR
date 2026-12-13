@@ -14,7 +14,7 @@ import (
 const advanceCourseStatuses = `-- name: AdvanceCourseStatuses :exec
 WITH due AS (
     SELECT id FROM course
-    WHERE deleted_at IS NULL AND status IN (2, 3)
+    WHERE status IN (2, 3)
       AND (end_at <= $1::timestamptz
         OR (status = 2 AND start_at <= $1::timestamptz))
     ORDER BY CASE WHEN end_at <= $1::timestamptz THEN 0 ELSE 1 END,
@@ -40,9 +40,9 @@ func (q *Queries) AdvanceCourseStatuses(ctx context.Context, arg AdvanceCourseSt
 }
 
 const batchGetCourses = `-- name: BatchGetCourses :many
-SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at
+SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at
 FROM course
-WHERE tenant_id = $1 AND id = ANY($2::bigint[]) AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = ANY($2::bigint[])
 `
 
 type BatchGetCoursesParams struct {
@@ -59,6 +59,7 @@ type BatchGetCoursesRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -69,7 +70,6 @@ type BatchGetCoursesRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 // 按编号一次读取本租户未删除课程,供成绩中心列表随记录下发课程名。
@@ -91,6 +91,7 @@ func (q *Queries) BatchGetCourses(ctx context.Context, arg BatchGetCoursesParams
 			&i.Type,
 			&i.Difficulty,
 			&i.CoverRef,
+			&i.SemesterID,
 			&i.Semester,
 			&i.Credits,
 			&i.Schedule,
@@ -101,7 +102,6 @@ func (q *Queries) BatchGetCourses(ctx context.Context, arg BatchGetCoursesParams
 			&i.Visibility,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -114,18 +114,23 @@ func (q *Queries) BatchGetCourses(ctx context.Context, arg BatchGetCoursesParams
 }
 
 const claimJudgeOutbox = `-- name: ClaimJudgeOutbox :many
-UPDATE submission_judge_outbox
-SET status = 2, retry_count = retry_count + 1, updated_at = now(), lease_token = $3, lease_until = $4::timestamptz
-WHERE id IN (
-    SELECT o.id FROM submission_judge_outbox o
+UPDATE submission_judge_outbox AS t
+SET status = 2, retry_count = retry_count + 1, lease_token = $3, lease_until = $4::timestamptz
+FROM submission s, assignment a, course c, assignment_item ai
+WHERE (t.tenant_id, t.submission_id, t.assignment_item_seq) IN (
+    SELECT o.tenant_id, o.submission_id, o.assignment_item_seq FROM submission_judge_outbox o
     WHERE o.tenant_id = $1
-      AND (o.status = 1 OR (o.status = 2 AND o.lease_until <= $5::timestamptz))
+      AND ((o.status = 1 AND o.next_attempt_at <= $5::timestamptz) OR (o.status = 2 AND o.lease_until <= $5::timestamptz))
       AND o.retry_count < $6
-    ORDER BY o.created_at ASC
+    ORDER BY o.next_attempt_at ASC, o.submission_id ASC, o.assignment_item_seq ASC
     LIMIT $2
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, tenant_id, submission_id, assignment_item_id, assignment_id, source_owner_id, source_course_id, source_scope, student_id, item_code, item_version, extra_input, source_ref, status, retry_count, last_error, score, completed_at, created_at, updated_at, lease_token, lease_until
+  AND t.tenant_id = s.tenant_id AND t.submission_id = s.id AND t.assignment_id = s.assignment_id
+  AND a.tenant_id = t.tenant_id AND a.id = t.assignment_id
+  AND c.tenant_id = a.tenant_id AND c.id = a.course_id
+  AND ai.tenant_id = t.tenant_id AND ai.seq = t.assignment_item_seq AND ai.assignment_id = t.assignment_id
+RETURNING t.tenant_id, t.submission_id, t.assignment_item_seq, t.assignment_id, c.teacher_id AS source_owner_id, a.course_id AS source_course_id, s.student_id, ai.item_id, ('teaching:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || t.submission_id || '-' || t.assignment_item_seq)::text AS source_ref, t.status, t.retry_count, t.last_error, t.score, t.completed_at, t.next_attempt_at, t.lease_token, t.lease_until
 `
 
 type ClaimJudgeOutboxParams struct {
@@ -137,7 +142,27 @@ type ClaimJudgeOutboxParams struct {
 	MaxAttempts int32              `json:"max_attempts"`
 }
 
-func (q *Queries) ClaimJudgeOutbox(ctx context.Context, arg ClaimJudgeOutboxParams) ([]SubmissionJudgeOutbox, error) {
+type ClaimJudgeOutboxRow struct {
+	TenantID          int64              `json:"tenant_id"`
+	SubmissionID      int64              `json:"submission_id"`
+	AssignmentItemSeq int32              `json:"assignment_item_seq"`
+	AssignmentID      int64              `json:"assignment_id"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	StudentID         int64              `json:"student_id"`
+	ItemID            int64              `json:"item_id"`
+	SourceRef         string             `json:"source_ref"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	LastError         pgtype.Text        `json:"last_error"`
+	Score             pgtype.Int4        `json:"score"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) ClaimJudgeOutbox(ctx context.Context, arg ClaimJudgeOutboxParams) ([]ClaimJudgeOutboxRow, error) {
 	rows, err := q.db.Query(ctx, claimJudgeOutbox,
 		arg.TenantID,
 		arg.Limit,
@@ -150,30 +175,25 @@ func (q *Queries) ClaimJudgeOutbox(ctx context.Context, arg ClaimJudgeOutboxPara
 		return nil, err
 	}
 	defer rows.Close()
-	items := []SubmissionJudgeOutbox{}
+	items := []ClaimJudgeOutboxRow{}
 	for rows.Next() {
-		var i SubmissionJudgeOutbox
+		var i ClaimJudgeOutboxRow
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.SubmissionID,
-			&i.AssignmentItemID,
+			&i.AssignmentItemSeq,
 			&i.AssignmentID,
 			&i.SourceOwnerID,
 			&i.SourceCourseID,
-			&i.SourceScope,
 			&i.StudentID,
-			&i.ItemCode,
-			&i.ItemVersion,
-			&i.ExtraInput,
+			&i.ItemID,
 			&i.SourceRef,
 			&i.Status,
 			&i.RetryCount,
 			&i.LastError,
 			&i.Score,
 			&i.CompletedAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
+			&i.NextAttemptAt,
 			&i.LeaseToken,
 			&i.LeaseUntil,
 		); err != nil {
@@ -188,17 +208,22 @@ func (q *Queries) ClaimJudgeOutbox(ctx context.Context, arg ClaimJudgeOutboxPara
 }
 
 const claimJudgeOutboxAcrossTenants = `-- name: ClaimJudgeOutboxAcrossTenants :many
-UPDATE submission_judge_outbox
-SET status = 2, retry_count = retry_count + 1, updated_at = now(), lease_token = $2, lease_until = $3::timestamptz
-WHERE id IN (
-    SELECT o.id FROM submission_judge_outbox o
-    WHERE (o.status = 1 OR (o.status = 2 AND o.lease_until <= $4::timestamptz))
+UPDATE submission_judge_outbox AS t
+SET status = 2, retry_count = retry_count + 1, lease_token = $2, lease_until = $3::timestamptz
+FROM submission s, assignment a, course c, assignment_item ai
+WHERE (t.tenant_id, t.submission_id, t.assignment_item_seq) IN (
+    SELECT o.tenant_id, o.submission_id, o.assignment_item_seq FROM submission_judge_outbox o
+    WHERE ((o.status = 1 AND o.next_attempt_at <= $4::timestamptz) OR (o.status = 2 AND o.lease_until <= $4::timestamptz))
       AND o.retry_count < $5
-    ORDER BY o.created_at ASC
+    ORDER BY o.next_attempt_at ASC, o.submission_id ASC, o.assignment_item_seq ASC
     LIMIT $1
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, tenant_id, submission_id, assignment_item_id, assignment_id, source_owner_id, source_course_id, source_scope, student_id, item_code, item_version, extra_input, source_ref, status, retry_count, last_error, score, completed_at, created_at, updated_at, lease_token, lease_until
+  AND t.tenant_id = s.tenant_id AND t.submission_id = s.id AND t.assignment_id = s.assignment_id
+  AND a.tenant_id = t.tenant_id AND a.id = t.assignment_id
+  AND c.tenant_id = a.tenant_id AND c.id = a.course_id
+  AND ai.tenant_id = t.tenant_id AND ai.seq = t.assignment_item_seq AND ai.assignment_id = t.assignment_id
+RETURNING t.tenant_id, t.submission_id, t.assignment_item_seq, t.assignment_id, c.teacher_id AS source_owner_id, a.course_id AS source_course_id, s.student_id, ai.item_id, ('teaching:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || t.submission_id || '-' || t.assignment_item_seq)::text AS source_ref, t.status, t.retry_count, t.last_error, t.score, t.completed_at, t.next_attempt_at, t.lease_token, t.lease_until
 `
 
 type ClaimJudgeOutboxAcrossTenantsParams struct {
@@ -209,7 +234,27 @@ type ClaimJudgeOutboxAcrossTenantsParams struct {
 	MaxAttempts int32              `json:"max_attempts"`
 }
 
-func (q *Queries) ClaimJudgeOutboxAcrossTenants(ctx context.Context, arg ClaimJudgeOutboxAcrossTenantsParams) ([]SubmissionJudgeOutbox, error) {
+type ClaimJudgeOutboxAcrossTenantsRow struct {
+	TenantID          int64              `json:"tenant_id"`
+	SubmissionID      int64              `json:"submission_id"`
+	AssignmentItemSeq int32              `json:"assignment_item_seq"`
+	AssignmentID      int64              `json:"assignment_id"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	StudentID         int64              `json:"student_id"`
+	ItemID            int64              `json:"item_id"`
+	SourceRef         string             `json:"source_ref"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	LastError         pgtype.Text        `json:"last_error"`
+	Score             pgtype.Int4        `json:"score"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) ClaimJudgeOutboxAcrossTenants(ctx context.Context, arg ClaimJudgeOutboxAcrossTenantsParams) ([]ClaimJudgeOutboxAcrossTenantsRow, error) {
 	rows, err := q.db.Query(ctx, claimJudgeOutboxAcrossTenants,
 		arg.Limit,
 		arg.LeaseToken,
@@ -221,30 +266,25 @@ func (q *Queries) ClaimJudgeOutboxAcrossTenants(ctx context.Context, arg ClaimJu
 		return nil, err
 	}
 	defer rows.Close()
-	items := []SubmissionJudgeOutbox{}
+	items := []ClaimJudgeOutboxAcrossTenantsRow{}
 	for rows.Next() {
-		var i SubmissionJudgeOutbox
+		var i ClaimJudgeOutboxAcrossTenantsRow
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.SubmissionID,
-			&i.AssignmentItemID,
+			&i.AssignmentItemSeq,
 			&i.AssignmentID,
 			&i.SourceOwnerID,
 			&i.SourceCourseID,
-			&i.SourceScope,
 			&i.StudentID,
-			&i.ItemCode,
-			&i.ItemVersion,
-			&i.ExtraInput,
+			&i.ItemID,
 			&i.SourceRef,
 			&i.Status,
 			&i.RetryCount,
 			&i.LastError,
 			&i.Score,
 			&i.CompletedAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
+			&i.NextAttemptAt,
 			&i.LeaseToken,
 			&i.LeaseUntil,
 		); err != nil {
@@ -261,7 +301,7 @@ func (q *Queries) ClaimJudgeOutboxAcrossTenants(ctx context.Context, arg ClaimJu
 const claimNextCourseEndedEvent = `-- name: ClaimNextCourseEndedEvent :one
 SELECT tenant_id, id AS course_id, status, ended_event_pending_at
 FROM course
-WHERE ended_event_pending_at IS NOT NULL AND deleted_at IS NULL
+WHERE ended_event_pending_at IS NOT NULL
 ORDER BY ended_event_pending_at, id
 LIMIT 1
 FOR UPDATE SKIP LOCKED
@@ -287,25 +327,20 @@ func (q *Queries) ClaimNextCourseEndedEvent(ctx context.Context) (ClaimNextCours
 }
 
 const claimPendingTeachingGradeEventOutbox = `-- name: ClaimPendingTeachingGradeEventOutbox :many
-WITH expired AS (
-    UPDATE teaching_grade_event_outbox AS item
-    SET status = 4, updated_at = now(), lease_token = '', lease_until = NULL, next_attempt_at = now()
-    WHERE item.status = 2 AND item.lease_until <= $3::timestamptz
-    RETURNING item.id
-), candidates AS (
-    SELECT o.id
+WITH candidates AS (
+    SELECT o.revision
     FROM teaching_grade_event_outbox o
     WHERE ((o.status IN (1, 4) AND o.next_attempt_at <= now())
        OR (o.status = 2 AND o.lease_until <= $3::timestamptz))
-    ORDER BY o.created_at ASC, o.id ASC
+    ORDER BY o.revision ASC
     LIMIT $4
     FOR UPDATE SKIP LOCKED
 )
 UPDATE teaching_grade_event_outbox AS outbox
-SET status = 2, retry_count = outbox.retry_count + 1, updated_at = now(), lease_token = $1, lease_until = $2::timestamptz
+SET status = 2, retry_count = outbox.retry_count + 1, lease_token = $1, lease_until = $2::timestamptz
 FROM candidates
-WHERE outbox.id = candidates.id
-RETURNING outbox.id, outbox.revision, outbox.lock_revision, outbox.tenant_id, outbox.course_id, outbox.student_id, outbox.trace_id, outbox.event_updated_at, outbox.status, outbox.retry_count, outbox.next_attempt_at, outbox.last_error, outbox.created_at, outbox.updated_at, outbox.lease_token, outbox.lease_until
+WHERE outbox.revision = candidates.revision
+RETURNING outbox.revision, outbox.lock_revision, outbox.tenant_id, outbox.course_id, outbox.student_id, outbox.trace_id, outbox.event_updated_at, outbox.status, outbox.retry_count, outbox.next_attempt_at, outbox.last_error, outbox.lease_token, outbox.lease_until
 `
 
 type ClaimPendingTeachingGradeEventOutboxParams struct {
@@ -330,7 +365,6 @@ func (q *Queries) ClaimPendingTeachingGradeEventOutbox(ctx context.Context, arg 
 	for rows.Next() {
 		var i TeachingGradeEventOutbox
 		if err := rows.Scan(
-			&i.ID,
 			&i.Revision,
 			&i.LockRevision,
 			&i.TenantID,
@@ -342,8 +376,6 @@ func (q *Queries) ClaimPendingTeachingGradeEventOutbox(ctx context.Context, arg 
 			&i.RetryCount,
 			&i.NextAttemptAt,
 			&i.LastError,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 			&i.LeaseToken,
 			&i.LeaseUntil,
 		); err != nil {
@@ -359,73 +391,84 @@ func (q *Queries) ClaimPendingTeachingGradeEventOutbox(ctx context.Context, arg 
 
 const completeJudgeOutbox = `-- name: CompleteJudgeOutbox :one
 WITH current_lease AS MATERIALIZED (
-    SELECT owned.id, owned.lease_until, owned.status
-    FROM submission_judge_outbox AS owned
-    WHERE (owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $3)
-       OR (owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 3)
+    SELECT owned.tenant_id, owned.submission_id, owned.assignment_item_seq, owned.lease_until, owned.status
+    FROM submission_judge_outbox AS owned JOIN submission owner_sub ON owner_sub.tenant_id=owned.tenant_id AND owner_sub.id=owned.submission_id
+    WHERE owned.tenant_id = $1::bigint AND owned.submission_id=$2::bigint AND owned.assignment_item_seq=$3::integer AND ('teaching:' || extract(year FROM owner_sub.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || owned.submission_id || '-' || owned.assignment_item_seq)::text=$4::text
+      AND ((owned.status = 2 AND owned.lease_token = $5::text) OR owned.status = 3)
     FOR UPDATE OF owned
 )
 UPDATE submission_judge_outbox AS t
 SET status = 3,
     last_error = CASE WHEN t.status = 2 THEN NULL ELSE t.last_error END,
-    updated_at = now(),
     lease_token = '',
     lease_until = NULL
-FROM current_lease l
-WHERE t.id = l.id AND (l.lease_until > clock_timestamp() OR l.status = 3)
-RETURNING t.id, t.tenant_id, t.submission_id, t.assignment_item_id, t.assignment_id, t.source_owner_id, t.source_course_id, t.source_scope, t.student_id, t.item_code, t.item_version, t.extra_input, t.source_ref, t.status, t.retry_count, t.last_error, t.score, t.completed_at, t.created_at, t.updated_at, t.lease_token, t.lease_until
+FROM current_lease l, submission s, assignment a, course c, assignment_item ai
+WHERE t.tenant_id = l.tenant_id AND t.submission_id=l.submission_id AND t.assignment_item_seq=l.assignment_item_seq
+  AND (l.lease_until > clock_timestamp() OR l.status = 3)
+  AND t.tenant_id = s.tenant_id AND t.submission_id = s.id AND t.assignment_id = s.assignment_id
+  AND a.tenant_id = t.tenant_id AND a.id = t.assignment_id
+  AND c.tenant_id = a.tenant_id AND c.id = a.course_id
+  AND ai.tenant_id = t.tenant_id AND ai.seq = t.assignment_item_seq AND ai.assignment_id = t.assignment_id
+RETURNING t.tenant_id, t.submission_id, t.assignment_item_seq, t.assignment_id, c.teacher_id AS source_owner_id, a.course_id AS source_course_id, s.student_id, ai.item_id, ('teaching:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || t.submission_id || '-' || t.assignment_item_seq)::text AS source_ref, t.status, t.retry_count, t.last_error, t.score, t.completed_at, t.next_attempt_at, t.lease_token, t.lease_until
 `
 
 type CompleteJudgeOutboxParams struct {
-	TenantID   int64  `json:"tenant_id"`
-	ID         int64  `json:"id"`
-	LeaseToken string `json:"lease_token"`
+	TenantID          int64  `json:"tenant_id"`
+	SubmissionID      int64  `json:"submission_id"`
+	AssignmentItemSeq int32  `json:"assignment_item_seq"`
+	SourceRef         string `json:"source_ref"`
+	LeaseToken        string `json:"lease_token"`
 }
 
-func (q *Queries) CompleteJudgeOutbox(ctx context.Context, arg CompleteJudgeOutboxParams) (SubmissionJudgeOutbox, error) {
-	row := q.db.QueryRow(ctx, completeJudgeOutbox, arg.TenantID, arg.ID, arg.LeaseToken)
-	var i SubmissionJudgeOutbox
+type CompleteJudgeOutboxRow struct {
+	TenantID          int64              `json:"tenant_id"`
+	SubmissionID      int64              `json:"submission_id"`
+	AssignmentItemSeq int32              `json:"assignment_item_seq"`
+	AssignmentID      int64              `json:"assignment_id"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	StudentID         int64              `json:"student_id"`
+	ItemID            int64              `json:"item_id"`
+	SourceRef         string             `json:"source_ref"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	LastError         pgtype.Text        `json:"last_error"`
+	Score             pgtype.Int4        `json:"score"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) CompleteJudgeOutbox(ctx context.Context, arg CompleteJudgeOutboxParams) (CompleteJudgeOutboxRow, error) {
+	row := q.db.QueryRow(ctx, completeJudgeOutbox,
+		arg.TenantID,
+		arg.SubmissionID,
+		arg.AssignmentItemSeq,
+		arg.SourceRef,
+		arg.LeaseToken,
+	)
+	var i CompleteJudgeOutboxRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.SubmissionID,
-		&i.AssignmentItemID,
+		&i.AssignmentItemSeq,
 		&i.AssignmentID,
 		&i.SourceOwnerID,
 		&i.SourceCourseID,
-		&i.SourceScope,
 		&i.StudentID,
-		&i.ItemCode,
-		&i.ItemVersion,
-		&i.ExtraInput,
+		&i.ItemID,
 		&i.SourceRef,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
 		&i.Score,
 		&i.CompletedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.NextAttemptAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
 	return i, err
-}
-
-const countAssignmentSubmissions = `-- name: CountAssignmentSubmissions :one
-SELECT COUNT(*)::bigint FROM submission WHERE tenant_id = $1 AND assignment_id = $2
-`
-
-type CountAssignmentSubmissionsParams struct {
-	TenantID     int64 `json:"tenant_id"`
-	AssignmentID int64 `json:"assignment_id"`
-}
-
-func (q *Queries) CountAssignmentSubmissions(ctx context.Context, arg CountAssignmentSubmissionsParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countAssignmentSubmissions, arg.TenantID, arg.AssignmentID)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
 }
 
 const countAssignmentsByCourse = `-- name: CountAssignmentsByCourse :one
@@ -433,7 +476,7 @@ SELECT count(*)
 FROM assignment
 WHERE tenant_id = $1
   AND course_id = $2
-  AND deleted_at IS NULL
+
   AND ($3::boolean = false OR status = 2)
 `
 
@@ -455,8 +498,8 @@ SELECT ch.course_id, COUNT(*)::bigint AS chapter_count
 FROM chapter ch
 JOIN course c ON c.id = ch.course_id AND c.tenant_id = ch.tenant_id
 WHERE ch.course_id = ANY($1::bigint[])
-  AND ch.deleted_at IS NULL
-  AND c.visibility = 2 AND c.status <> 1 AND c.deleted_at IS NULL
+  AND ch.is_deleted = false
+  AND c.visibility = 2 AND c.status <> 1
   AND c.tenant_id <> $2::bigint
 GROUP BY ch.course_id
 `
@@ -496,7 +539,7 @@ func (q *Queries) CountChaptersOfSharedCourses(ctx context.Context, arg CountCha
 const countCourseAnnouncements = `-- name: CountCourseAnnouncements :one
 SELECT count(*)
 FROM announcement
-WHERE tenant_id = $1 AND course_id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND course_id = $2
 `
 
 type CountCourseAnnouncementsParams struct {
@@ -533,7 +576,7 @@ const countCourseLessons = `-- name: CountCourseLessons :one
 SELECT COUNT(*)::bigint
 FROM lesson l
 JOIN chapter c ON c.tenant_id = l.tenant_id AND c.id = l.chapter_id
-WHERE c.tenant_id = $1 AND c.course_id = $2 AND c.deleted_at IS NULL AND l.deleted_at IS NULL
+WHERE c.tenant_id = $1 AND c.course_id = $2 AND c.is_deleted = false AND l.is_deleted = false
 `
 
 type CountCourseLessonsParams struct {
@@ -567,7 +610,7 @@ func (q *Queries) CountCourseMembers(ctx context.Context, arg CountCourseMembers
 const countDiscussionPosts = `-- name: CountDiscussionPosts :one
 SELECT count(*)::bigint
 FROM discussion_post
-WHERE tenant_id = $1 AND course_id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND course_id = $2 AND is_deleted = false
 `
 
 type CountDiscussionPostsParams struct {
@@ -623,7 +666,7 @@ func (q *Queries) CountMembersByCourses(ctx context.Context, arg CountMembersByC
 const countSharedCourses = `-- name: CountSharedCourses :one
 SELECT COUNT(*)
 FROM course
-WHERE tenant_id <> $1::bigint AND visibility = 2 AND status <> 1 AND deleted_at IS NULL
+WHERE tenant_id <> $1::bigint AND visibility = 2 AND status <> 1
   AND ($2::text = '' OR strpos(lower(name), lower($2)) > 0 OR strpos(lower(description), lower($2)) > 0)
 `
 
@@ -660,7 +703,7 @@ const countStudentCourses = `-- name: CountStudentCourses :one
 SELECT COUNT(*)::bigint
 FROM course c
 JOIN course_member m ON m.tenant_id = c.tenant_id AND m.course_id = c.id
-WHERE c.tenant_id = $1::bigint AND m.student_id = $2::bigint AND c.deleted_at IS NULL
+WHERE c.tenant_id = $1::bigint AND m.student_id = $2::bigint
   AND ($3::smallint = 0 OR c.status = $3::smallint)
   AND ($4::smallint = 0
     OR ($4::smallint = 1 AND c.visibility = 2)
@@ -690,7 +733,7 @@ const countStudentCoursesByStatus = `-- name: CountStudentCoursesByStatus :many
 SELECT c.status, COUNT(*)::bigint AS count
 FROM course c
 JOIN course_member m ON m.tenant_id = c.tenant_id AND m.course_id = c.id
-WHERE c.tenant_id = $1::bigint AND m.student_id = $2::bigint AND c.deleted_at IS NULL
+WHERE c.tenant_id = $1::bigint AND m.student_id = $2::bigint
   AND ($3::smallint = 0
     OR ($3::smallint = 1 AND c.visibility = 2)
     OR ($3::smallint = 2 AND c.visibility = 1))
@@ -733,17 +776,18 @@ const countStudentGrades = `-- name: CountStudentGrades :one
 SELECT count(*)
 FROM course_grade g
 JOIN course c ON c.tenant_id = g.tenant_id AND c.id = g.course_id
-WHERE g.tenant_id = $1 AND g.student_id = $2 AND ($3::text = '' OR c.semester = $3::text)
+WHERE g.tenant_id = $1::bigint AND g.student_id = $2::bigint
+  AND ($3::bigint = 0 OR c.semester_id = $3::bigint)
 `
 
 type CountStudentGradesParams struct {
-	TenantID  int64  `json:"tenant_id"`
-	StudentID int64  `json:"student_id"`
-	Semester  string `json:"semester"`
+	TenantID   int64 `json:"tenant_id"`
+	StudentID  int64 `json:"student_id"`
+	SemesterID int64 `json:"semester_id"`
 }
 
 func (q *Queries) CountStudentGrades(ctx context.Context, arg CountStudentGradesParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countStudentGrades, arg.TenantID, arg.StudentID, arg.Semester)
+	row := q.db.QueryRow(ctx, countStudentGrades, arg.TenantID, arg.StudentID, arg.SemesterID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -752,11 +796,11 @@ func (q *Queries) CountStudentGrades(ctx context.Context, arg CountStudentGrades
 const countStudentLessonProgressByCourses = `-- name: CountStudentLessonProgressByCourses :many
 SELECT c.course_id,
 COUNT(l.id)::bigint AS lesson_count,
-       COUNT(p.id) FILTER (WHERE p.status = 3)::bigint AS completed_count
+       COUNT(*) FILTER (WHERE p.status = 3)::bigint AS completed_count
 FROM chapter c
-JOIN lesson l ON l.tenant_id = c.tenant_id AND l.chapter_id = c.id AND l.deleted_at IS NULL
+JOIN lesson l ON l.tenant_id = c.tenant_id AND l.chapter_id = c.id AND l.is_deleted = false
 LEFT JOIN lesson_progress p ON p.tenant_id = l.tenant_id AND p.lesson_id = l.id AND p.student_id = $1::bigint
-WHERE c.tenant_id = $2::bigint AND c.course_id = ANY($3::bigint[]) AND c.deleted_at IS NULL
+WHERE c.tenant_id = $2::bigint AND c.course_id = ANY($3::bigint[]) AND c.is_deleted = false
 GROUP BY c.course_id
 `
 
@@ -796,12 +840,13 @@ func (q *Queries) CountStudentLessonProgressByCourses(ctx context.Context, arg C
 
 const countSubmissionsByAssignment = `-- name: CountSubmissionsByAssignment :one
 SELECT COUNT(*)::bigint
-FROM submission
-WHERE tenant_id = $1
-  AND assignment_id = $2
-  AND ($3::bigint = 0 OR submission.student_id = $3::bigint)
-  AND ($4::smallint = 0 OR submission.status = $4::smallint)
-  AND ($5::smallint = 0 OR submission.is_late = ($5::smallint = 1))
+FROM submission_projection s
+JOIN assignment a ON a.tenant_id = s.tenant_id AND a.id = s.assignment_id
+WHERE s.tenant_id = $1
+  AND s.assignment_id = $2
+  AND ($3::bigint = 0 OR s.student_id = $3::bigint)
+  AND ($4::smallint = 0 OR s.status = $4::smallint)
+  AND ($5::smallint = 0 OR (s.submitted_at > a.due_at) = ($5::smallint = 1))
 `
 
 type CountSubmissionsByAssignmentParams struct {
@@ -826,12 +871,13 @@ func (q *Queries) CountSubmissionsByAssignment(ctx context.Context, arg CountSub
 }
 
 const countSubmissionsByStatusAndLate = `-- name: CountSubmissionsByStatusAndLate :many
-SELECT status, is_late, COUNT(*)::bigint AS count
-FROM submission
-WHERE tenant_id = $1::bigint
-  AND assignment_id = $2::bigint
-  AND ($3::bigint = 0 OR student_id = $3::bigint)
-GROUP BY status, is_late
+SELECT s.status, s.submitted_at > a.due_at AS is_late, COUNT(*)::bigint AS count
+FROM submission_projection s
+JOIN assignment a ON a.tenant_id = s.tenant_id AND a.id = s.assignment_id
+WHERE s.tenant_id = $1::bigint
+  AND s.assignment_id = $2::bigint
+  AND ($3::bigint = 0 OR s.student_id = $3::bigint)
+GROUP BY s.status, s.submitted_at > a.due_at
 `
 
 type CountSubmissionsByStatusAndLateParams struct {
@@ -873,7 +919,7 @@ SELECT assignment_id,
        COUNT(*) FILTER (WHERE status = 2)::bigint AS pending_count
 FROM (
   SELECT DISTINCT ON (assignment_id, student_id) assignment_id, student_id, status
-  FROM submission
+  FROM submission_projection
   WHERE tenant_id = $1::bigint AND assignment_id = ANY($2::bigint[])
   ORDER BY assignment_id, student_id, attempt_no DESC
 ) latest
@@ -917,7 +963,7 @@ func (q *Queries) CountSubmittersByAssignments(ctx context.Context, arg CountSub
 const countTeacherCourses = `-- name: CountTeacherCourses :one
 SELECT COUNT(*)::bigint
 FROM course
-WHERE tenant_id = $1::bigint AND teacher_id = $2::bigint AND deleted_at IS NULL
+WHERE tenant_id = $1::bigint AND teacher_id = $2::bigint
   AND ($3::smallint = 0 OR status = $3::smallint)
   AND ($4::smallint = 0
     OR ($4::smallint = 1 AND visibility = 2)
@@ -946,7 +992,7 @@ func (q *Queries) CountTeacherCourses(ctx context.Context, arg CountTeacherCours
 const countTeacherCoursesByStatus = `-- name: CountTeacherCoursesByStatus :many
 SELECT status, COUNT(*)::bigint AS count
 FROM course
-WHERE tenant_id = $1::bigint AND teacher_id = $2::bigint AND deleted_at IS NULL
+WHERE tenant_id = $1::bigint AND teacher_id = $2::bigint
   AND ($3::smallint = 0
     OR ($3::smallint = 1 AND visibility = 2)
     OR ($3::smallint = 2 AND visibility = 1))
@@ -986,9 +1032,9 @@ func (q *Queries) CountTeacherCoursesByStatus(ctx context.Context, arg CountTeac
 }
 
 const createAnnouncement = `-- name: CreateAnnouncement :one
-INSERT INTO announcement (id, tenant_id, course_id, title, content, is_pinned, created_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, $6, now(), NULL)
-RETURNING id, tenant_id, course_id, title, content, is_pinned, created_at, deleted_at
+INSERT INTO announcement (id, tenant_id, course_id, title, content, is_pinned, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, now())
+RETURNING id, tenant_id, course_id, title, content, is_pinned, created_at
 `
 
 type CreateAnnouncementParams struct {
@@ -1018,28 +1064,28 @@ func (q *Queries) CreateAnnouncement(ctx context.Context, arg CreateAnnouncement
 		&i.Content,
 		&i.IsPinned,
 		&i.CreatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const createAssignment = `-- name: CreateAssignment :one
-INSERT INTO assignment (id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty, status, created_at, updated_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), now(), NULL)
-RETURNING id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty, status, created_at, updated_at, deleted_at
+INSERT INTO assignment (id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty_kind, late_penalty_value, status, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
+RETURNING id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty_kind, late_penalty_value, status, created_at
 `
 
 type CreateAssignmentParams struct {
-	ID          int64              `json:"id"`
-	TenantID    int64              `json:"tenant_id"`
-	CourseID    int64              `json:"course_id"`
-	Title       string             `json:"title"`
-	ChapterID   pgtype.Int8        `json:"chapter_id"`
-	DueAt       pgtype.Timestamptz `json:"due_at"`
-	MaxAttempts int32              `json:"max_attempts"`
-	LatePolicy  int16              `json:"late_policy"`
-	LatePenalty []byte             `json:"late_penalty"`
-	Status      int16              `json:"status"`
+	ID               int64              `json:"id"`
+	TenantID         int64              `json:"tenant_id"`
+	CourseID         int64              `json:"course_id"`
+	Title            string             `json:"title"`
+	ChapterID        pgtype.Int8        `json:"chapter_id"`
+	DueAt            pgtype.Timestamptz `json:"due_at"`
+	MaxAttempts      int32              `json:"max_attempts"`
+	LatePolicy       int16              `json:"late_policy"`
+	LatePenaltyKind  pgtype.Int2        `json:"late_penalty_kind"`
+	LatePenaltyValue pgtype.Numeric     `json:"late_penalty_value"`
+	Status           int16              `json:"status"`
 }
 
 func (q *Queries) CreateAssignment(ctx context.Context, arg CreateAssignmentParams) (Assignment, error) {
@@ -1052,7 +1098,8 @@ func (q *Queries) CreateAssignment(ctx context.Context, arg CreateAssignmentPara
 		arg.DueAt,
 		arg.MaxAttempts,
 		arg.LatePolicy,
-		arg.LatePenalty,
+		arg.LatePenaltyKind,
+		arg.LatePenaltyValue,
 		arg.Status,
 	)
 	var i Assignment
@@ -1065,59 +1112,51 @@ func (q *Queries) CreateAssignment(ctx context.Context, arg CreateAssignmentPara
 		&i.DueAt,
 		&i.MaxAttempts,
 		&i.LatePolicy,
-		&i.LatePenalty,
+		&i.LatePenaltyKind,
+		&i.LatePenaltyValue,
 		&i.Status,
 		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const createAssignmentItem = `-- name: CreateAssignmentItem :one
-INSERT INTO assignment_item (id, tenant_id, assignment_id, item_code, item_version, score, seq, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-RETURNING id, tenant_id, assignment_id, item_code, item_version, score, seq, created_at
+INSERT INTO assignment_item (tenant_id, assignment_id, item_id, score, seq)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING tenant_id, assignment_id, item_id, score, seq
 `
 
 type CreateAssignmentItemParams struct {
-	ID           int64  `json:"id"`
-	TenantID     int64  `json:"tenant_id"`
-	AssignmentID int64  `json:"assignment_id"`
-	ItemCode     string `json:"item_code"`
-	ItemVersion  string `json:"item_version"`
-	Score        int32  `json:"score"`
-	Seq          int32  `json:"seq"`
+	TenantID     int64 `json:"tenant_id"`
+	AssignmentID int64 `json:"assignment_id"`
+	ItemID       int64 `json:"item_id"`
+	Score        int32 `json:"score"`
+	Seq          int32 `json:"seq"`
 }
 
 func (q *Queries) CreateAssignmentItem(ctx context.Context, arg CreateAssignmentItemParams) (AssignmentItem, error) {
 	row := q.db.QueryRow(ctx, createAssignmentItem,
-		arg.ID,
 		arg.TenantID,
 		arg.AssignmentID,
-		arg.ItemCode,
-		arg.ItemVersion,
+		arg.ItemID,
 		arg.Score,
 		arg.Seq,
 	)
 	var i AssignmentItem
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.AssignmentID,
-		&i.ItemCode,
-		&i.ItemVersion,
+		&i.ItemID,
 		&i.Score,
 		&i.Seq,
-		&i.CreatedAt,
 	)
 	return i, err
 }
 
 const createChapter = `-- name: CreateChapter :one
-INSERT INTO chapter (id, tenant_id, course_id, title, sort, created_at, updated_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, now(), now(), NULL)
-RETURNING id, tenant_id, course_id, title, sort, created_at, updated_at, deleted_at
+INSERT INTO chapter (id, tenant_id, course_id, title, sort, is_deleted)
+VALUES ($1, $2, $3, $4, $5, FALSE)
+RETURNING id, tenant_id, course_id, title, sort, is_deleted
 `
 
 type CreateChapterParams struct {
@@ -1143,17 +1182,15 @@ func (q *Queries) CreateChapter(ctx context.Context, arg CreateChapterParams) (C
 		&i.CourseID,
 		&i.Title,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const createCourse = `-- name: CreateCourse :one
-INSERT INTO course (id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::numeric, $11, $12, $13, $14, $15, $16, now(), now(), NULL)
-RETURNING id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at
+INSERT INTO course (id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::text::numeric, $11, $12, $13, $14, $15, $16, now(), now())
+RETURNING id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at
 `
 
 type CreateCourseParams struct {
@@ -1165,7 +1202,7 @@ type CreateCourseParams struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
-	Semester    string             `json:"semester"`
+	SemesterID  int64              `json:"semester_id"`
 	Column10    string             `json:"column_10"`
 	Schedule    []byte             `json:"schedule"`
 	StartAt     pgtype.Timestamptz `json:"start_at"`
@@ -1184,6 +1221,7 @@ type CreateCourseRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -1194,7 +1232,6 @@ type CreateCourseRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) CreateCourse(ctx context.Context, arg CreateCourseParams) (CreateCourseRow, error) {
@@ -1207,7 +1244,7 @@ func (q *Queries) CreateCourse(ctx context.Context, arg CreateCourseParams) (Cre
 		arg.Type,
 		arg.Difficulty,
 		arg.CoverRef,
-		arg.Semester,
+		arg.SemesterID,
 		arg.Column10,
 		arg.Schedule,
 		arg.StartAt,
@@ -1226,6 +1263,7 @@ func (q *Queries) CreateCourse(ctx context.Context, arg CreateCourseParams) (Cre
 		&i.Type,
 		&i.Difficulty,
 		&i.CoverRef,
+		&i.SemesterID,
 		&i.Semester,
 		&i.Credits,
 		&i.Schedule,
@@ -1236,70 +1274,41 @@ func (q *Queries) CreateCourse(ctx context.Context, arg CreateCourseParams) (Cre
 		&i.Visibility,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
-	)
-	return i, err
-}
-
-const createCourseGradeExportRequest = `-- name: CreateCourseGradeExportRequest :one
-INSERT INTO course_grade_export_request (transfer_task_id, tenant_id, account_id, course_id, next_check_at, created_at, updated_at)
-VALUES ($1, $2, $3, $4, now(), now(), now())
-RETURNING transfer_task_id, tenant_id, account_id, course_id, next_check_at, created_at, updated_at
-`
-
-type CreateCourseGradeExportRequestParams struct {
-	TransferTaskID int64 `json:"transfer_task_id"`
-	TenantID       int64 `json:"tenant_id"`
-	AccountID      int64 `json:"account_id"`
-	CourseID       int64 `json:"course_id"`
-}
-
-func (q *Queries) CreateCourseGradeExportRequest(ctx context.Context, arg CreateCourseGradeExportRequestParams) (CourseGradeExportRequest, error) {
-	row := q.db.QueryRow(ctx, createCourseGradeExportRequest,
-		arg.TransferTaskID,
-		arg.TenantID,
-		arg.AccountID,
-		arg.CourseID,
-	)
-	var i CourseGradeExportRequest
-	err := row.Scan(
-		&i.TransferTaskID,
-		&i.TenantID,
-		&i.AccountID,
-		&i.CourseID,
-		&i.NextCheckAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const createCourseMember = `-- name: CreateCourseMember :one
-INSERT INTO course_member (id, tenant_id, course_id, student_id, joined_at, join_mode)
-VALUES ($1, $2, $3, $4, now(), $5)
+INSERT INTO course_member (tenant_id, course_id, student_id, joined_at, join_mode)
+VALUES ($1, $2, $3, now(), $4)
 ON CONFLICT (tenant_id, course_id, student_id) DO UPDATE SET joined_at = course_member.joined_at
-RETURNING id, tenant_id, course_id, student_id, joined_at, join_mode
+RETURNING tenant_id, course_id, student_id, joined_at, join_mode
 `
 
 type CreateCourseMemberParams struct {
-	ID        int64 `json:"id"`
 	TenantID  int64 `json:"tenant_id"`
 	CourseID  int64 `json:"course_id"`
 	StudentID int64 `json:"student_id"`
 	JoinMode  int16 `json:"join_mode"`
 }
 
-func (q *Queries) CreateCourseMember(ctx context.Context, arg CreateCourseMemberParams) (CourseMember, error) {
+type CreateCourseMemberRow struct {
+	TenantID  int64              `json:"tenant_id"`
+	CourseID  int64              `json:"course_id"`
+	StudentID int64              `json:"student_id"`
+	JoinedAt  pgtype.Timestamptz `json:"joined_at"`
+	JoinMode  int16              `json:"join_mode"`
+}
+
+func (q *Queries) CreateCourseMember(ctx context.Context, arg CreateCourseMemberParams) (CreateCourseMemberRow, error) {
 	row := q.db.QueryRow(ctx, createCourseMember,
-		arg.ID,
 		arg.TenantID,
 		arg.CourseID,
 		arg.StudentID,
 		arg.JoinMode,
 	)
-	var i CourseMember
+	var i CreateCourseMemberRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.CourseID,
 		&i.StudentID,
@@ -1310,9 +1319,9 @@ func (q *Queries) CreateCourseMember(ctx context.Context, arg CreateCourseMember
 }
 
 const createDiscussionPost = `-- name: CreateDiscussionPost :one
-INSERT INTO discussion_post (id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, $6, false, 0, now(), NULL)
-RETURNING id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, deleted_at
+INSERT INTO discussion_post (id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, is_deleted)
+VALUES ($1, $2, $3, $4, $5, $6, false, 0, now(), FALSE)
+RETURNING id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, is_deleted
 `
 
 type CreateDiscussionPostParams struct {
@@ -1344,120 +1353,76 @@ func (q *Queries) CreateDiscussionPost(ctx context.Context, arg CreateDiscussion
 		&i.IsPinned,
 		&i.LikeCount,
 		&i.CreatedAt,
-		&i.DeletedAt,
-	)
-	return i, err
-}
-
-const createGradeWeight = `-- name: CreateGradeWeight :one
-INSERT INTO grade_weight (id, tenant_id, course_id, source_type, source_ref, weight, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6::text::numeric, now(), now())
-RETURNING id, tenant_id, course_id, source_type, source_ref, weight::float8 AS weight, created_at, updated_at
-`
-
-type CreateGradeWeightParams struct {
-	ID         int64  `json:"id"`
-	TenantID   int64  `json:"tenant_id"`
-	CourseID   int64  `json:"course_id"`
-	SourceType int16  `json:"source_type"`
-	SourceRef  string `json:"source_ref"`
-	Column6    string `json:"column_6"`
-}
-
-type CreateGradeWeightRow struct {
-	ID         int64              `json:"id"`
-	TenantID   int64              `json:"tenant_id"`
-	CourseID   int64              `json:"course_id"`
-	SourceType int16              `json:"source_type"`
-	SourceRef  string             `json:"source_ref"`
-	Weight     float64            `json:"weight"`
-	CreatedAt  pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
-}
-
-func (q *Queries) CreateGradeWeight(ctx context.Context, arg CreateGradeWeightParams) (CreateGradeWeightRow, error) {
-	row := q.db.QueryRow(ctx, createGradeWeight,
-		arg.ID,
-		arg.TenantID,
-		arg.CourseID,
-		arg.SourceType,
-		arg.SourceRef,
-		arg.Column6,
-	)
-	var i CreateGradeWeightRow
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.CourseID,
-		&i.SourceType,
-		&i.SourceRef,
-		&i.Weight,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const createJudgeOutbox = `-- name: CreateJudgeOutbox :one
-INSERT INTO submission_judge_outbox (id, tenant_id, submission_id, assignment_item_id, assignment_id, source_owner_id, source_course_id, source_scope, student_id, item_code, item_version, extra_input, source_ref, status, retry_count, last_error, score, completed_at, created_at, updated_at, lease_token, lease_until)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, 0, NULL, NULL, NULL, now(), now(), '', NULL)
-RETURNING id, tenant_id, submission_id, assignment_item_id, assignment_id, source_owner_id, source_course_id, source_scope, student_id, item_code, item_version, extra_input, source_ref, status, retry_count, last_error, score, completed_at, created_at, updated_at, lease_token, lease_until
+WITH inserted AS (
+    INSERT INTO submission_judge_outbox (tenant_id, submission_id, assignment_item_seq, assignment_id, status, retry_count, last_error, score, completed_at, next_attempt_at, lease_token, lease_until)
+    VALUES ($1, $2, $3, $4, 1, 0, NULL, NULL, NULL, now(), '', NULL)
+    RETURNING tenant_id, submission_id, assignment_item_seq, assignment_id, status, retry_count, last_error, score, completed_at, next_attempt_at, lease_token, lease_until
+)
+SELECT t.tenant_id, t.submission_id, t.assignment_item_seq, t.assignment_id, c.teacher_id AS source_owner_id, a.course_id AS source_course_id, s.student_id, ai.item_id, ('teaching:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || t.submission_id || '-' || t.assignment_item_seq)::text AS source_ref, t.status, t.retry_count, t.last_error, t.score, t.completed_at, t.next_attempt_at, t.lease_token, t.lease_until
+FROM inserted t, submission s, assignment a, course c, assignment_item ai
+WHERE t.tenant_id = s.tenant_id AND t.submission_id = s.id AND t.assignment_id = s.assignment_id
+  AND a.tenant_id = t.tenant_id AND a.id = t.assignment_id
+  AND c.tenant_id = a.tenant_id AND c.id = a.course_id
+  AND ai.tenant_id = t.tenant_id AND ai.seq = t.assignment_item_seq AND ai.assignment_id = t.assignment_id
 `
 
 type CreateJudgeOutboxParams struct {
-	ID               int64  `json:"id"`
-	TenantID         int64  `json:"tenant_id"`
-	SubmissionID     int64  `json:"submission_id"`
-	AssignmentItemID int64  `json:"assignment_item_id"`
-	AssignmentID     int64  `json:"assignment_id"`
-	SourceOwnerID    int64  `json:"source_owner_id"`
-	SourceCourseID   int64  `json:"source_course_id"`
-	SourceScope      string `json:"source_scope"`
-	StudentID        int64  `json:"student_id"`
-	ItemCode         string `json:"item_code"`
-	ItemVersion      string `json:"item_version"`
-	ExtraInput       []byte `json:"extra_input"`
-	SourceRef        string `json:"source_ref"`
+	TenantID          int64 `json:"tenant_id"`
+	SubmissionID      int64 `json:"submission_id"`
+	AssignmentItemSeq int32 `json:"assignment_item_seq"`
+	AssignmentID      int64 `json:"assignment_id"`
 }
 
-func (q *Queries) CreateJudgeOutbox(ctx context.Context, arg CreateJudgeOutboxParams) (SubmissionJudgeOutbox, error) {
+type CreateJudgeOutboxRow struct {
+	TenantID          int64              `json:"tenant_id"`
+	SubmissionID      int64              `json:"submission_id"`
+	AssignmentItemSeq int32              `json:"assignment_item_seq"`
+	AssignmentID      int64              `json:"assignment_id"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	StudentID         int64              `json:"student_id"`
+	ItemID            int64              `json:"item_id"`
+	SourceRef         string             `json:"source_ref"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	LastError         pgtype.Text        `json:"last_error"`
+	Score             pgtype.Int4        `json:"score"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) CreateJudgeOutbox(ctx context.Context, arg CreateJudgeOutboxParams) (CreateJudgeOutboxRow, error) {
 	row := q.db.QueryRow(ctx, createJudgeOutbox,
-		arg.ID,
 		arg.TenantID,
 		arg.SubmissionID,
-		arg.AssignmentItemID,
+		arg.AssignmentItemSeq,
 		arg.AssignmentID,
-		arg.SourceOwnerID,
-		arg.SourceCourseID,
-		arg.SourceScope,
-		arg.StudentID,
-		arg.ItemCode,
-		arg.ItemVersion,
-		arg.ExtraInput,
-		arg.SourceRef,
 	)
-	var i SubmissionJudgeOutbox
+	var i CreateJudgeOutboxRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.SubmissionID,
-		&i.AssignmentItemID,
+		&i.AssignmentItemSeq,
 		&i.AssignmentID,
 		&i.SourceOwnerID,
 		&i.SourceCourseID,
-		&i.SourceScope,
 		&i.StudentID,
-		&i.ItemCode,
-		&i.ItemVersion,
-		&i.ExtraInput,
+		&i.ItemID,
 		&i.SourceRef,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
 		&i.Score,
 		&i.CompletedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.NextAttemptAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -1465,9 +1430,9 @@ func (q *Queries) CreateJudgeOutbox(ctx context.Context, arg CreateJudgeOutboxPa
 }
 
 const createLesson = `-- name: CreateLesson :one
-INSERT INTO lesson (id, tenant_id, chapter_id, title, content_type, content_ref, sort, created_at, updated_at, deleted_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now(), NULL)
-RETURNING id, tenant_id, chapter_id, title, content_type, content_ref, sort, created_at, updated_at, deleted_at
+INSERT INTO lesson (id, tenant_id, chapter_id, title, content_type, content_ref, sort, is_deleted)
+VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE)
+RETURNING id, tenant_id, chapter_id, title, content_type, content_ref, sort, is_deleted
 `
 
 type CreateLessonParams struct {
@@ -1499,32 +1464,27 @@ func (q *Queries) CreateLesson(ctx context.Context, arg CreateLessonParams) (Les
 		&i.ContentType,
 		&i.ContentRef,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const createSubmission = `-- name: CreateSubmission :one
-INSERT INTO submission (id, tenant_id, assignment_id, student_id, attempt_no, content_ref, auto_score, manual_score, final_score, comment, is_late, status, submitted_at)
-VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, NULL, $8, $9, now())
-RETURNING id, tenant_id, assignment_id, student_id, attempt_no, content_ref, auto_score, manual_score, final_score, comment, is_late, status, submitted_at
+INSERT INTO submission(id,tenant_id,assignment_id,student_id,attempt_no,content_ref,submitted_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id
 `
 
 type CreateSubmissionParams struct {
-	ID           int64       `json:"id"`
-	TenantID     int64       `json:"tenant_id"`
-	AssignmentID int64       `json:"assignment_id"`
-	StudentID    int64       `json:"student_id"`
-	AttemptNo    int32       `json:"attempt_no"`
-	ContentRef   []byte      `json:"content_ref"`
-	FinalScore   pgtype.Int4 `json:"final_score"`
-	IsLate       bool        `json:"is_late"`
-	Status       int16       `json:"status"`
+	ID           int64              `json:"id"`
+	TenantID     int64              `json:"tenant_id"`
+	AssignmentID int64              `json:"assignment_id"`
+	StudentID    int64              `json:"student_id"`
+	AttemptNo    int32              `json:"attempt_no"`
+	ContentRef   []byte             `json:"content_ref"`
+	SubmittedAt  pgtype.Timestamptz `json:"submitted_at"`
 }
 
-func (q *Queries) CreateSubmission(ctx context.Context, arg CreateSubmissionParams) (Submission, error) {
+func (q *Queries) CreateSubmission(ctx context.Context, arg CreateSubmissionParams) (int64, error) {
 	row := q.db.QueryRow(ctx, createSubmission,
 		arg.ID,
 		arg.TenantID,
@@ -1532,39 +1492,22 @@ func (q *Queries) CreateSubmission(ctx context.Context, arg CreateSubmissionPara
 		arg.StudentID,
 		arg.AttemptNo,
 		arg.ContentRef,
-		arg.FinalScore,
-		arg.IsLate,
-		arg.Status,
+		arg.SubmittedAt,
 	)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.AssignmentID,
-		&i.StudentID,
-		&i.AttemptNo,
-		&i.ContentRef,
-		&i.AutoScore,
-		&i.ManualScore,
-		&i.FinalScore,
-		&i.Comment,
-		&i.IsLate,
-		&i.Status,
-		&i.SubmittedAt,
-	)
-	return i, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const createTeachingGradeEventOutbox = `-- name: CreateTeachingGradeEventOutbox :one
-INSERT INTO teaching_grade_event_outbox (id, tenant_id, course_id, student_id, trace_id, event_updated_at, lock_revision, status, retry_count, next_attempt_at, last_error, created_at, updated_at, lease_token, lease_until)
-SELECT $1, $2, $3, $4, $5, $6, c.grade_lock_revision, 1, 0, now(), NULL, now(), now(), '', NULL
+INSERT INTO teaching_grade_event_outbox (tenant_id, course_id, student_id, trace_id, event_updated_at, lock_revision, status, retry_count, next_attempt_at, last_error, lease_token, lease_until)
+SELECT $1, $2, $3, $4, $5, c.grade_lock_revision, 1, 0, now(), NULL, '', NULL
 FROM course AS c
-WHERE c.tenant_id = $2 AND c.id = $3 AND c.deleted_at IS NULL AND NOT c.grades_locked
-RETURNING id, revision, lock_revision, tenant_id, course_id, student_id, trace_id, event_updated_at, status, retry_count, next_attempt_at, last_error, created_at, updated_at, lease_token, lease_until
+WHERE c.tenant_id = $1 AND c.id = $2  AND NOT c.grades_locked
+RETURNING revision, lock_revision, tenant_id, course_id, student_id, trace_id, event_updated_at, status, retry_count, next_attempt_at, last_error, lease_token, lease_until
 `
 
 type CreateTeachingGradeEventOutboxParams struct {
-	ID             int64              `json:"id"`
 	TenantID       int64              `json:"tenant_id"`
 	CourseID       int64              `json:"course_id"`
 	StudentID      int64              `json:"student_id"`
@@ -1574,7 +1517,6 @@ type CreateTeachingGradeEventOutboxParams struct {
 
 func (q *Queries) CreateTeachingGradeEventOutbox(ctx context.Context, arg CreateTeachingGradeEventOutboxParams) (TeachingGradeEventOutbox, error) {
 	row := q.db.QueryRow(ctx, createTeachingGradeEventOutbox,
-		arg.ID,
 		arg.TenantID,
 		arg.CourseID,
 		arg.StudentID,
@@ -1583,7 +1525,6 @@ func (q *Queries) CreateTeachingGradeEventOutbox(ctx context.Context, arg Create
 	)
 	var i TeachingGradeEventOutbox
 	err := row.Scan(
-		&i.ID,
 		&i.Revision,
 		&i.LockRevision,
 		&i.TenantID,
@@ -1595,8 +1536,6 @@ func (q *Queries) CreateTeachingGradeEventOutbox(ctx context.Context, arg Create
 		&i.RetryCount,
 		&i.NextAttemptAt,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -1632,23 +1571,8 @@ func (q *Queries) DeleteCourseExperimentScoresBeforeRevision(ctx context.Context
 	return err
 }
 
-const deleteCourseGradeExportRequest = `-- name: DeleteCourseGradeExportRequest :exec
-DELETE FROM course_grade_export_request
-WHERE transfer_task_id = $1 AND tenant_id = $2
-`
-
-type DeleteCourseGradeExportRequestParams struct {
-	TransferTaskID int64 `json:"transfer_task_id"`
-	TenantID       int64 `json:"tenant_id"`
-}
-
-func (q *Queries) DeleteCourseGradeExportRequest(ctx context.Context, arg DeleteCourseGradeExportRequestParams) error {
-	_, err := q.db.Exec(ctx, deleteCourseGradeExportRequest, arg.TransferTaskID, arg.TenantID)
-	return err
-}
-
 const deleteCourseMember = `-- name: DeleteCourseMember :exec
-DELETE FROM course_member WHERE tenant_id = $1 AND course_id = $2 AND student_id = $3
+DELETE FROM course_member WHERE tenant_id = $1 AND course_id = $2 AND student_id = $3 AND reviewed_at IS NULL
 `
 
 type DeleteCourseMemberParams struct {
@@ -1659,20 +1583,6 @@ type DeleteCourseMemberParams struct {
 
 func (q *Queries) DeleteCourseMember(ctx context.Context, arg DeleteCourseMemberParams) error {
 	_, err := q.db.Exec(ctx, deleteCourseMember, arg.TenantID, arg.CourseID, arg.StudentID)
-	return err
-}
-
-const deleteGradeWeights = `-- name: DeleteGradeWeights :exec
-DELETE FROM grade_weight WHERE tenant_id = $1 AND course_id = $2
-`
-
-type DeleteGradeWeightsParams struct {
-	TenantID int64 `json:"tenant_id"`
-	CourseID int64 `json:"course_id"`
-}
-
-func (q *Queries) DeleteGradeWeights(ctx context.Context, arg DeleteGradeWeightsParams) error {
-	_, err := q.db.Exec(ctx, deleteGradeWeights, arg.TenantID, arg.CourseID)
 	return err
 }
 
@@ -1695,7 +1605,6 @@ const exhaustExpiredJudgeOutbox = `-- name: ExhaustExpiredJudgeOutbox :execrows
 UPDATE submission_judge_outbox
 SET status = 4,
     last_error = 'dispatch lease expired after retry limit',
-    updated_at = now(),
     lease_token = '',
     lease_until = NULL
 WHERE tenant_id = $1
@@ -1722,7 +1631,6 @@ const exhaustExpiredJudgeOutboxAcrossTenants = `-- name: ExhaustExpiredJudgeOutb
 UPDATE submission_judge_outbox
 SET status = 4,
     last_error = 'dispatch lease expired after retry limit',
-    updated_at = now(),
     lease_token = '',
     lease_until = NULL
 WHERE status = 2
@@ -1744,9 +1652,9 @@ func (q *Queries) ExhaustExpiredJudgeOutboxAcrossTenants(ctx context.Context, ar
 }
 
 const getAssignment = `-- name: GetAssignment :one
-SELECT id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty, status, created_at, updated_at, deleted_at
+SELECT id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty_kind, late_penalty_value, status, created_at
 FROM assignment
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2
 `
 
 type GetAssignmentParams struct {
@@ -1766,19 +1674,18 @@ func (q *Queries) GetAssignment(ctx context.Context, arg GetAssignmentParams) (A
 		&i.DueAt,
 		&i.MaxAttempts,
 		&i.LatePolicy,
-		&i.LatePenalty,
+		&i.LatePenaltyKind,
+		&i.LatePenaltyValue,
 		&i.Status,
 		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const getChapter = `-- name: GetChapter :one
-SELECT id, tenant_id, course_id, title, sort, created_at, updated_at, deleted_at
+SELECT id, tenant_id, course_id, title, sort, is_deleted
 FROM chapter
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
 `
 
 type GetChapterParams struct {
@@ -1795,17 +1702,15 @@ func (q *Queries) GetChapter(ctx context.Context, arg GetChapterParams) (Chapter
 		&i.CourseID,
 		&i.Title,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const getCloneableCourseByID = `-- name: GetCloneableCourseByID :one
-SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at
+SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at
 FROM course
-WHERE id = $1 AND deleted_at IS NULL AND (tenant_id = $2 OR visibility = 2)
+WHERE id = $1  AND (tenant_id = $2 OR visibility = 2)
 FOR SHARE
 `
 
@@ -1823,6 +1728,7 @@ type GetCloneableCourseByIDRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -1833,7 +1739,6 @@ type GetCloneableCourseByIDRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) GetCloneableCourseByID(ctx context.Context, arg GetCloneableCourseByIDParams) (GetCloneableCourseByIDRow, error) {
@@ -1848,6 +1753,7 @@ func (q *Queries) GetCloneableCourseByID(ctx context.Context, arg GetCloneableCo
 		&i.Type,
 		&i.Difficulty,
 		&i.CoverRef,
+		&i.SemesterID,
 		&i.Semester,
 		&i.Credits,
 		&i.Schedule,
@@ -1858,15 +1764,14 @@ func (q *Queries) GetCloneableCourseByID(ctx context.Context, arg GetCloneableCo
 		&i.Visibility,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const getCourseByID = `-- name: GetCourseByID :one
-SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at
+SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at
 FROM course
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2
 `
 
 type GetCourseByIDParams struct {
@@ -1883,6 +1788,7 @@ type GetCourseByIDRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -1893,7 +1799,6 @@ type GetCourseByIDRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) GetCourseByID(ctx context.Context, arg GetCourseByIDParams) (GetCourseByIDRow, error) {
@@ -1908,6 +1813,7 @@ func (q *Queries) GetCourseByID(ctx context.Context, arg GetCourseByIDParams) (G
 		&i.Type,
 		&i.Difficulty,
 		&i.CoverRef,
+		&i.SemesterID,
 		&i.Semester,
 		&i.Credits,
 		&i.Schedule,
@@ -1918,15 +1824,14 @@ func (q *Queries) GetCourseByID(ctx context.Context, arg GetCourseByIDParams) (G
 		&i.Visibility,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const getCourseByInviteCode = `-- name: GetCourseByInviteCode :one
-SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at
+SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at
 FROM course
-WHERE invite_code = $1 AND deleted_at IS NULL
+WHERE invite_code = $1
 `
 
 type GetCourseByInviteCodeRow struct {
@@ -1938,6 +1843,7 @@ type GetCourseByInviteCodeRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -1948,7 +1854,6 @@ type GetCourseByInviteCodeRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) GetCourseByInviteCode(ctx context.Context, inviteCode string) (GetCourseByInviteCodeRow, error) {
@@ -1963,6 +1868,7 @@ func (q *Queries) GetCourseByInviteCode(ctx context.Context, inviteCode string) 
 		&i.Type,
 		&i.Difficulty,
 		&i.CoverRef,
+		&i.SemesterID,
 		&i.Semester,
 		&i.Credits,
 		&i.Schedule,
@@ -1973,7 +1879,6 @@ func (q *Queries) GetCourseByInviteCode(ctx context.Context, inviteCode string) 
 		&i.Visibility,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
@@ -1995,9 +1900,9 @@ func (q *Queries) GetCourseExperimentScoreRevision(ctx context.Context, arg GetC
 }
 
 const getCourseForUpdate = `-- name: GetCourseForUpdate :one
-SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at
+SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at
 FROM course
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2
 FOR UPDATE
 `
 
@@ -2015,6 +1920,7 @@ type GetCourseForUpdateRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -2025,7 +1931,6 @@ type GetCourseForUpdateRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) GetCourseForUpdate(ctx context.Context, arg GetCourseForUpdateParams) (GetCourseForUpdateRow, error) {
@@ -2040,6 +1945,7 @@ func (q *Queries) GetCourseForUpdate(ctx context.Context, arg GetCourseForUpdate
 		&i.Type,
 		&i.Difficulty,
 		&i.CoverRef,
+		&i.SemesterID,
 		&i.Semester,
 		&i.Credits,
 		&i.Schedule,
@@ -2050,13 +1956,12 @@ func (q *Queries) GetCourseForUpdate(ctx context.Context, arg GetCourseForUpdate
 		&i.Visibility,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const getCourseGrade = `-- name: GetCourseGrade :one
-SELECT g.id, g.tenant_id, g.course_id, g.student_id, g.auto_total::float8 AS auto_total, COALESCE(g.override_total::float8, 0)::float8 AS override_total, g.is_overridden, c.grades_locked AS is_locked, g.updated_at
+SELECT g.tenant_id, g.course_id, g.student_id, g.auto_total::float8 AS auto_total, COALESCE(g.override_total::float8, 0)::float8 AS override_total, (g.override_total IS NOT NULL)::boolean AS is_overridden, c.grades_locked AS is_locked, g.updated_at
 FROM course_grade g
 JOIN course c ON c.tenant_id = g.tenant_id AND c.id = g.course_id
 WHERE g.tenant_id = $1 AND g.course_id = $2 AND g.student_id = $3
@@ -2069,7 +1974,6 @@ type GetCourseGradeParams struct {
 }
 
 type GetCourseGradeRow struct {
-	ID            int64              `json:"id"`
 	TenantID      int64              `json:"tenant_id"`
 	CourseID      int64              `json:"course_id"`
 	StudentID     int64              `json:"student_id"`
@@ -2084,7 +1988,6 @@ func (q *Queries) GetCourseGrade(ctx context.Context, arg GetCourseGradeParams) 
 	row := q.db.QueryRow(ctx, getCourseGrade, arg.TenantID, arg.CourseID, arg.StudentID)
 	var i GetCourseGradeRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.CourseID,
 		&i.StudentID,
@@ -2098,7 +2001,7 @@ func (q *Queries) GetCourseGrade(ctx context.Context, arg GetCourseGradeParams) 
 }
 
 const getCourseMember = `-- name: GetCourseMember :one
-SELECT id, tenant_id, course_id, student_id, joined_at, join_mode
+SELECT tenant_id, course_id, student_id, joined_at, join_mode
 FROM course_member
 WHERE tenant_id = $1 AND course_id = $2 AND student_id = $3
 `
@@ -2109,11 +2012,18 @@ type GetCourseMemberParams struct {
 	StudentID int64 `json:"student_id"`
 }
 
-func (q *Queries) GetCourseMember(ctx context.Context, arg GetCourseMemberParams) (CourseMember, error) {
+type GetCourseMemberRow struct {
+	TenantID  int64              `json:"tenant_id"`
+	CourseID  int64              `json:"course_id"`
+	StudentID int64              `json:"student_id"`
+	JoinedAt  pgtype.Timestamptz `json:"joined_at"`
+	JoinMode  int16              `json:"join_mode"`
+}
+
+func (q *Queries) GetCourseMember(ctx context.Context, arg GetCourseMemberParams) (GetCourseMemberRow, error) {
 	row := q.db.QueryRow(ctx, getCourseMember, arg.TenantID, arg.CourseID, arg.StudentID)
-	var i CourseMember
+	var i GetCourseMemberRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.CourseID,
 		&i.StudentID,
@@ -2124,9 +2034,9 @@ func (q *Queries) GetCourseMember(ctx context.Context, arg GetCourseMemberParams
 }
 
 const getCourseReview = `-- name: GetCourseReview :one
-SELECT id, tenant_id, course_id, student_id, rating, comment, created_at
-FROM course_review
-WHERE tenant_id = $1 AND course_id = $2 AND student_id = $3
+SELECT tenant_id, course_id, student_id, review_rating AS rating, review_comment AS comment, reviewed_at AS created_at
+FROM course_member
+WHERE tenant_id = $1 AND course_id = $2 AND student_id = $3 AND review_rating IS NOT NULL
 `
 
 type GetCourseReviewParams struct {
@@ -2135,11 +2045,19 @@ type GetCourseReviewParams struct {
 	StudentID int64 `json:"student_id"`
 }
 
-func (q *Queries) GetCourseReview(ctx context.Context, arg GetCourseReviewParams) (CourseReview, error) {
+type GetCourseReviewRow struct {
+	TenantID  int64              `json:"tenant_id"`
+	CourseID  int64              `json:"course_id"`
+	StudentID int64              `json:"student_id"`
+	Rating    pgtype.Int2        `json:"rating"`
+	Comment   pgtype.Text        `json:"comment"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) GetCourseReview(ctx context.Context, arg GetCourseReviewParams) (GetCourseReviewRow, error) {
 	row := q.db.QueryRow(ctx, getCourseReview, arg.TenantID, arg.CourseID, arg.StudentID)
-	var i CourseReview
+	var i GetCourseReviewRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.CourseID,
 		&i.StudentID,
@@ -2150,10 +2068,28 @@ func (q *Queries) GetCourseReview(ctx context.Context, arg GetCourseReviewParams
 	return i, err
 }
 
+const getCourseStatusForShare = `-- name: GetCourseStatusForShare :one
+SELECT status FROM course
+WHERE tenant_id = $1 AND id = $2
+FOR SHARE
+`
+
+type GetCourseStatusForShareParams struct {
+	TenantID int64 `json:"tenant_id"`
+	ID       int64 `json:"id"`
+}
+
+func (q *Queries) GetCourseStatusForShare(ctx context.Context, arg GetCourseStatusForShareParams) (int16, error) {
+	row := q.db.QueryRow(ctx, getCourseStatusForShare, arg.TenantID, arg.ID)
+	var status int16
+	err := row.Scan(&status)
+	return status, err
+}
+
 const getDiscussionPost = `-- name: GetDiscussionPost :one
-SELECT id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, deleted_at
+SELECT id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, is_deleted
 FROM discussion_post
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
 FOR UPDATE
 `
 
@@ -2175,15 +2111,32 @@ func (q *Queries) GetDiscussionPost(ctx context.Context, arg GetDiscussionPostPa
 		&i.IsPinned,
 		&i.LikeCount,
 		&i.CreatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
+const getGradeWeights = `-- name: GetGradeWeights :one
+SELECT grade_weights FROM course
+WHERE tenant_id = $1 AND id = $2
+`
+
+type GetGradeWeightsParams struct {
+	TenantID int64 `json:"tenant_id"`
+	ID       int64 `json:"id"`
+}
+
+func (q *Queries) GetGradeWeights(ctx context.Context, arg GetGradeWeightsParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getGradeWeights, arg.TenantID, arg.ID)
+	var grade_weights []byte
+	err := row.Scan(&grade_weights)
+	return grade_weights, err
+}
+
 const getLesson = `-- name: GetLesson :one
-SELECT id, tenant_id, chapter_id, title, content_type, content_ref, sort, created_at, updated_at, deleted_at
+SELECT id, tenant_id, chapter_id, title, content_type, content_ref, sort, is_deleted
 FROM lesson
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
 `
 
 type GetLessonParams struct {
@@ -2202,17 +2155,15 @@ func (q *Queries) GetLesson(ctx context.Context, arg GetLessonParams) (Lesson, e
 		&i.ContentType,
 		&i.ContentRef,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const getLessonForUpdate = `-- name: GetLessonForUpdate :one
-SELECT id, tenant_id, chapter_id, title, content_type, content_ref, sort, created_at, updated_at, deleted_at
+SELECT id, tenant_id, chapter_id, title, content_type, content_ref, sort, is_deleted
 FROM lesson
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
 FOR UPDATE
 `
 
@@ -2232,46 +2183,34 @@ func (q *Queries) GetLessonForUpdate(ctx context.Context, arg GetLessonForUpdate
 		&i.ContentType,
 		&i.ContentRef,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
-const getLessonProgress = `-- name: GetLessonProgress :one
-SELECT id, tenant_id, lesson_id, student_id, status, video_pos, duration_sec, updated_at
-FROM lesson_progress
-WHERE tenant_id = $1 AND lesson_id = $2 AND student_id = $3
+const getSemesterByID = `-- name: GetSemesterByID :one
+SELECT id, name FROM semester WHERE tenant_id = $1::bigint AND id = $2::bigint
 `
 
-type GetLessonProgressParams struct {
-	TenantID  int64 `json:"tenant_id"`
-	LessonID  int64 `json:"lesson_id"`
-	StudentID int64 `json:"student_id"`
+type GetSemesterByIDParams struct {
+	TenantID int64 `json:"tenant_id"`
+	ID       int64 `json:"id"`
 }
 
-func (q *Queries) GetLessonProgress(ctx context.Context, arg GetLessonProgressParams) (LessonProgress, error) {
-	row := q.db.QueryRow(ctx, getLessonProgress, arg.TenantID, arg.LessonID, arg.StudentID)
-	var i LessonProgress
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.LessonID,
-		&i.StudentID,
-		&i.Status,
-		&i.VideoPos,
-		&i.DurationSec,
-		&i.UpdatedAt,
-	)
+type GetSemesterByIDRow struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+func (q *Queries) GetSemesterByID(ctx context.Context, arg GetSemesterByIDParams) (GetSemesterByIDRow, error) {
+	row := q.db.QueryRow(ctx, getSemesterByID, arg.TenantID, arg.ID)
+	var i GetSemesterByIDRow
+	err := row.Scan(&i.ID, &i.Name)
 	return i, err
 }
 
 const getSubmission = `-- name: GetSubmission :one
-SELECT id, tenant_id, assignment_id, student_id, attempt_no, content_ref, auto_score, manual_score, final_score, comment, is_late, status, submitted_at
-FROM submission
-WHERE tenant_id = $1 AND id = $2
-FOR UPDATE
+SELECT id FROM submission WHERE tenant_id=$1 AND id=$2 FOR UPDATE
 `
 
 type GetSubmissionParams struct {
@@ -2279,63 +2218,42 @@ type GetSubmissionParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) GetSubmission(ctx context.Context, arg GetSubmissionParams) (Submission, error) {
+func (q *Queries) GetSubmission(ctx context.Context, arg GetSubmissionParams) (int64, error) {
 	row := q.db.QueryRow(ctx, getSubmission, arg.TenantID, arg.ID)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.AssignmentID,
-		&i.StudentID,
-		&i.AttemptNo,
-		&i.ContentRef,
-		&i.AutoScore,
-		&i.ManualScore,
-		&i.FinalScore,
-		&i.Comment,
-		&i.IsLate,
-		&i.Status,
-		&i.SubmittedAt,
-	)
-	return i, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getSubmissionBySourceRef = `-- name: GetSubmissionBySourceRef :one
-SELECT s.id, s.tenant_id, s.assignment_id, s.student_id, s.attempt_no, s.content_ref, s.auto_score, s.manual_score, s.final_score, s.comment, s.is_late, s.status, s.submitted_at
-FROM submission s
-JOIN submission_judge_outbox o ON o.tenant_id = s.tenant_id AND o.submission_id = s.id
-WHERE o.tenant_id = $1 AND o.source_ref = $2
+SELECT s.id FROM submission s JOIN submission_judge_outbox t ON t.tenant_id=s.tenant_id AND t.submission_id=s.id
+WHERE t.tenant_id=$1::bigint AND t.submission_id=$2::bigint
+  AND t.assignment_item_seq=$3::integer
+  AND ('teaching:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || t.submission_id || '-' || t.assignment_item_seq)::text=$4::text
 FOR UPDATE OF s
 `
 
 type GetSubmissionBySourceRefParams struct {
-	TenantID  int64  `json:"tenant_id"`
-	SourceRef string `json:"source_ref"`
+	TenantID          int64  `json:"tenant_id"`
+	SubmissionID      int64  `json:"submission_id"`
+	AssignmentItemSeq int32  `json:"assignment_item_seq"`
+	SourceRef         string `json:"source_ref"`
 }
 
-func (q *Queries) GetSubmissionBySourceRef(ctx context.Context, arg GetSubmissionBySourceRefParams) (Submission, error) {
-	row := q.db.QueryRow(ctx, getSubmissionBySourceRef, arg.TenantID, arg.SourceRef)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.AssignmentID,
-		&i.StudentID,
-		&i.AttemptNo,
-		&i.ContentRef,
-		&i.AutoScore,
-		&i.ManualScore,
-		&i.FinalScore,
-		&i.Comment,
-		&i.IsLate,
-		&i.Status,
-		&i.SubmittedAt,
+func (q *Queries) GetSubmissionBySourceRef(ctx context.Context, arg GetSubmissionBySourceRefParams) (int64, error) {
+	row := q.db.QueryRow(ctx, getSubmissionBySourceRef,
+		arg.TenantID,
+		arg.SubmissionID,
+		arg.AssignmentItemSeq,
+		arg.SourceRef,
 	)
-	return i, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getSubmissionDraft = `-- name: GetSubmissionDraft :one
-SELECT id, tenant_id, assignment_id, student_id, content, updated_at
+SELECT tenant_id, assignment_id, student_id, content, updated_at
 FROM submission_draft
 WHERE tenant_id = $1 AND assignment_id = $2 AND student_id = $3
 `
@@ -2350,7 +2268,6 @@ func (q *Queries) GetSubmissionDraft(ctx context.Context, arg GetSubmissionDraft
 	row := q.db.QueryRow(ctx, getSubmissionDraft, arg.TenantID, arg.AssignmentID, arg.StudentID)
 	var i SubmissionDraft
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.AssignmentID,
 		&i.StudentID,
@@ -2363,8 +2280,8 @@ func (q *Queries) GetSubmissionDraft(ctx context.Context, arg GetSubmissionDraft
 const likeDiscussionPost = `-- name: LikeDiscussionPost :one
 UPDATE discussion_post
 SET like_count = like_count + 1
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, deleted_at
+WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
+RETURNING id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, is_deleted
 `
 
 type LikeDiscussionPostParams struct {
@@ -2385,15 +2302,15 @@ func (q *Queries) LikeDiscussionPost(ctx context.Context, arg LikeDiscussionPost
 		&i.IsPinned,
 		&i.LikeCount,
 		&i.CreatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const listAnnouncements = `-- name: ListAnnouncements :many
-SELECT id, tenant_id, course_id, title, content, is_pinned, created_at, deleted_at
+SELECT id, tenant_id, course_id, title, content, is_pinned, created_at
 FROM announcement
-WHERE tenant_id = $1 AND course_id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND course_id = $2
 ORDER BY is_pinned DESC, created_at DESC, id DESC
 LIMIT $4::int OFFSET $3::int
 `
@@ -2427,7 +2344,6 @@ func (q *Queries) ListAnnouncements(ctx context.Context, arg ListAnnouncementsPa
 			&i.Content,
 			&i.IsPinned,
 			&i.CreatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2441,7 +2357,7 @@ func (q *Queries) ListAnnouncements(ctx context.Context, arg ListAnnouncementsPa
 
 const listAssignmentGradeSourceScores = `-- name: ListAssignmentGradeSourceScores :many
 SELECT student_id, MAX(final_score)::float8 AS score, bool_or(status <> 3) AS pending
-FROM submission WHERE tenant_id = $1 AND assignment_id = $2 GROUP BY student_id ORDER BY student_id
+FROM submission_projection WHERE tenant_id = $1 AND assignment_id = $2 GROUP BY student_id ORDER BY student_id
 `
 
 type ListAssignmentGradeSourceScoresParams struct {
@@ -2477,7 +2393,7 @@ func (q *Queries) ListAssignmentGradeSourceScores(ctx context.Context, arg ListA
 }
 
 const listAssignmentItems = `-- name: ListAssignmentItems :many
-SELECT id, tenant_id, assignment_id, item_code, item_version, score, seq, created_at
+SELECT tenant_id, assignment_id, item_id, score, seq
 FROM assignment_item
 WHERE tenant_id = $1 AND assignment_id = $2
 ORDER BY seq ASC
@@ -2498,14 +2414,11 @@ func (q *Queries) ListAssignmentItems(ctx context.Context, arg ListAssignmentIte
 	for rows.Next() {
 		var i AssignmentItem
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.AssignmentID,
-			&i.ItemCode,
-			&i.ItemVersion,
+			&i.ItemID,
 			&i.Score,
 			&i.Seq,
-			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2518,11 +2431,11 @@ func (q *Queries) ListAssignmentItems(ctx context.Context, arg ListAssignmentIte
 }
 
 const listAssignmentsByCourse = `-- name: ListAssignmentsByCourse :many
-SELECT id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty, status, created_at, updated_at, deleted_at
+SELECT id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty_kind, late_penalty_value, status, created_at
 FROM assignment
 WHERE tenant_id = $1
   AND course_id = $2
-  AND deleted_at IS NULL
+
   AND ($3::boolean = false OR status = 2)
 ORDER BY due_at DESC, id DESC
 LIMIT $5::int OFFSET $4::int
@@ -2562,11 +2475,10 @@ func (q *Queries) ListAssignmentsByCourse(ctx context.Context, arg ListAssignmen
 			&i.DueAt,
 			&i.MaxAttempts,
 			&i.LatePolicy,
-			&i.LatePenalty,
+			&i.LatePenaltyKind,
+			&i.LatePenaltyValue,
 			&i.Status,
 			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2579,9 +2491,9 @@ func (q *Queries) ListAssignmentsByCourse(ctx context.Context, arg ListAssignmen
 }
 
 const listChapters = `-- name: ListChapters :many
-SELECT id, tenant_id, course_id, title, sort, created_at, updated_at, deleted_at
+SELECT id, tenant_id, course_id, title, sort, is_deleted
 FROM chapter
-WHERE tenant_id = $1 AND course_id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND course_id = $2 AND is_deleted = false
 ORDER BY sort ASC, id ASC
 `
 
@@ -2605,9 +2517,7 @@ func (q *Queries) ListChapters(ctx context.Context, arg ListChaptersParams) ([]C
 			&i.CourseID,
 			&i.Title,
 			&i.Sort,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.DeletedAt,
+			&i.IsDeleted,
 		); err != nil {
 			return nil, err
 		}
@@ -2623,12 +2533,12 @@ const listCourseGradeSources = `-- name: ListCourseGradeSources :many
 WITH assignment_sources AS (
     SELECT a.id, a.title, sum(i.score)::float8 AS max_score
     FROM assignment a JOIN assignment_item i ON i.tenant_id = a.tenant_id AND i.assignment_id = a.id
-    WHERE a.tenant_id = $1 AND a.course_id = $2 AND a.status = 2 AND a.deleted_at IS NULL
+    WHERE a.tenant_id = $1 AND a.course_id = $2 AND a.status = 2
     GROUP BY a.id, a.title HAVING sum(i.score) > 0
 )
 SELECT 1::smallint AS source_type, a.id AS source_id, a.title, a.max_score FROM assignment_sources a
 UNION ALL SELECT 3::smallint, a.id, a.title, a.max_score FROM assignment_sources a
-UNION ALL SELECT 2::smallint, e.experiment_id, e.title, e.max_score FROM course_experiment_source e
+UNION ALL SELECT 2::smallint, e.experiment_id, e.title, e.max_score::float8 FROM course_experiment_source e
 WHERE e.tenant_id = $1 AND e.course_id = $2 AND e.available AND e.max_score > 0
 ORDER BY source_type, title, source_id
 `
@@ -2671,8 +2581,43 @@ func (q *Queries) ListCourseGradeSources(ctx context.Context, arg ListCourseGrad
 	return items, nil
 }
 
+const listCourseGradeStudents = `-- name: ListCourseGradeStudents :many
+SELECT DISTINCT student_id
+FROM course_grade
+WHERE tenant_id = $1::bigint
+  AND course_id = ANY($2::bigint[])
+  AND ($3::bigint = 0 OR student_id = $3::bigint)
+ORDER BY student_id
+`
+
+type ListCourseGradeStudentsParams struct {
+	TenantID  int64   `json:"tenant_id"`
+	CourseIds []int64 `json:"course_ids"`
+	StudentID int64   `json:"student_id"`
+}
+
+func (q *Queries) ListCourseGradeStudents(ctx context.Context, arg ListCourseGradeStudentsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listCourseGradeStudents, arg.TenantID, arg.CourseIds, arg.StudentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var student_id int64
+		if err := rows.Scan(&student_id); err != nil {
+			return nil, err
+		}
+		items = append(items, student_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCourseGrades = `-- name: ListCourseGrades :many
-SELECT g.id, g.tenant_id, g.course_id, c.semester, g.student_id, g.auto_total::float8 AS auto_total, COALESCE(g.override_total::float8, 0)::float8 AS override_total, g.is_overridden, c.grades_locked AS is_locked, g.updated_at, c.credits::float8 AS credits
+SELECT g.tenant_id, g.course_id, c.semester_id, semester_name(c.tenant_id, c.semester_id) AS semester, g.student_id, g.auto_total::float8 AS auto_total, COALESCE(g.override_total::float8, 0)::float8 AS override_total, (g.override_total IS NOT NULL)::boolean AS is_overridden, c.grades_locked AS is_locked, g.updated_at, c.credits::float8 AS credits
 FROM course_grade g
 JOIN course c ON c.tenant_id = g.tenant_id AND c.id = g.course_id
 WHERE g.tenant_id = $1 AND g.course_id = $2
@@ -2688,9 +2633,9 @@ type ListCourseGradesParams struct {
 }
 
 type ListCourseGradesRow struct {
-	ID            int64              `json:"id"`
 	TenantID      int64              `json:"tenant_id"`
 	CourseID      int64              `json:"course_id"`
+	SemesterID    int64              `json:"semester_id"`
 	Semester      string             `json:"semester"`
 	StudentID     int64              `json:"student_id"`
 	AutoTotal     float64            `json:"auto_total"`
@@ -2716,9 +2661,9 @@ func (q *Queries) ListCourseGrades(ctx context.Context, arg ListCourseGradesPara
 	for rows.Next() {
 		var i ListCourseGradesRow
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.CourseID,
+			&i.SemesterID,
 			&i.Semester,
 			&i.StudentID,
 			&i.AutoTotal,
@@ -2739,10 +2684,10 @@ func (q *Queries) ListCourseGrades(ctx context.Context, arg ListCourseGradesPara
 }
 
 const listCourseMembers = `-- name: ListCourseMembers :many
-SELECT id, tenant_id, course_id, student_id, joined_at, join_mode
+SELECT tenant_id, course_id, student_id, joined_at, join_mode
 FROM course_member
 WHERE tenant_id = $1 AND course_id = $2
-ORDER BY joined_at DESC, id DESC
+ORDER BY joined_at DESC, student_id DESC
 LIMIT $3 OFFSET $4
 `
 
@@ -2753,7 +2698,15 @@ type ListCourseMembersParams struct {
 	Offset   int32 `json:"offset"`
 }
 
-func (q *Queries) ListCourseMembers(ctx context.Context, arg ListCourseMembersParams) ([]CourseMember, error) {
+type ListCourseMembersRow struct {
+	TenantID  int64              `json:"tenant_id"`
+	CourseID  int64              `json:"course_id"`
+	StudentID int64              `json:"student_id"`
+	JoinedAt  pgtype.Timestamptz `json:"joined_at"`
+	JoinMode  int16              `json:"join_mode"`
+}
+
+func (q *Queries) ListCourseMembers(ctx context.Context, arg ListCourseMembersParams) ([]ListCourseMembersRow, error) {
 	rows, err := q.db.Query(ctx, listCourseMembers,
 		arg.TenantID,
 		arg.CourseID,
@@ -2764,11 +2717,10 @@ func (q *Queries) ListCourseMembers(ctx context.Context, arg ListCourseMembersPa
 		return nil, err
 	}
 	defer rows.Close()
-	items := []CourseMember{}
+	items := []ListCourseMembersRow{}
 	for rows.Next() {
-		var i CourseMember
+		var i ListCourseMembersRow
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.CourseID,
 			&i.StudentID,
@@ -2787,13 +2739,13 @@ func (q *Queries) ListCourseMembers(ctx context.Context, arg ListCourseMembersPa
 
 const listDiscussionPosts = `-- name: ListDiscussionPosts :many
 SELECT post.id, post.tenant_id, post.course_id, post.parent_id, post.author_id, post.content,
-       post.is_pinned, post.like_count, post.created_at, post.deleted_at,
+       post.is_pinned, post.like_count, post.created_at, post.is_deleted,
        parent.content AS parent_content
 FROM discussion_post AS post
 LEFT JOIN discussion_post AS parent ON parent.id = post.parent_id
     AND parent.tenant_id = post.tenant_id AND parent.course_id = post.course_id
-    AND parent.deleted_at IS NULL
-WHERE post.tenant_id = $1 AND post.course_id = $2 AND post.deleted_at IS NULL
+    AND parent.is_deleted = false
+WHERE post.tenant_id = $1 AND post.course_id = $2 AND post.is_deleted = false
 ORDER BY post.is_pinned DESC, post.created_at DESC, post.id DESC
 LIMIT $3 OFFSET $4
 `
@@ -2815,7 +2767,7 @@ type ListDiscussionPostsRow struct {
 	IsPinned      bool               `json:"is_pinned"`
 	LikeCount     int32              `json:"like_count"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
-	DeletedAt     pgtype.Timestamptz `json:"deleted_at"`
+	IsDeleted     bool               `json:"is_deleted"`
 	ParentContent pgtype.Text        `json:"parent_content"`
 }
 
@@ -2843,49 +2795,8 @@ func (q *Queries) ListDiscussionPosts(ctx context.Context, arg ListDiscussionPos
 			&i.IsPinned,
 			&i.LikeCount,
 			&i.CreatedAt,
-			&i.DeletedAt,
+			&i.IsDeleted,
 			&i.ParentContent,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listDueCourseGradeExportRequests = `-- name: ListDueCourseGradeExportRequests :many
-SELECT transfer_task_id, tenant_id, account_id, course_id, next_check_at, created_at, updated_at
-FROM course_grade_export_request
-WHERE next_check_at <= $1
-ORDER BY next_check_at ASC, created_at ASC
-LIMIT $2
-`
-
-type ListDueCourseGradeExportRequestsParams struct {
-	NextCheckAt pgtype.Timestamptz `json:"next_check_at"`
-	Limit       int32              `json:"limit"`
-}
-
-func (q *Queries) ListDueCourseGradeExportRequests(ctx context.Context, arg ListDueCourseGradeExportRequestsParams) ([]CourseGradeExportRequest, error) {
-	rows, err := q.db.Query(ctx, listDueCourseGradeExportRequests, arg.NextCheckAt, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []CourseGradeExportRequest{}
-	for rows.Next() {
-		var i CourseGradeExportRequest
-		if err := rows.Scan(
-			&i.TransferTaskID,
-			&i.TenantID,
-			&i.AccountID,
-			&i.CourseID,
-			&i.NextCheckAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2933,117 +2844,10 @@ func (q *Queries) ListExperimentGradeSourceScores(ctx context.Context, arg ListE
 	return items, nil
 }
 
-const listGradeWeights = `-- name: ListGradeWeights :many
-SELECT id, tenant_id, course_id, source_type, source_ref, weight::float8 AS weight, created_at, updated_at
-FROM grade_weight
-WHERE tenant_id = $1 AND course_id = $2
-ORDER BY source_type ASC, source_ref ASC
-`
-
-type ListGradeWeightsParams struct {
-	TenantID int64 `json:"tenant_id"`
-	CourseID int64 `json:"course_id"`
-}
-
-type ListGradeWeightsRow struct {
-	ID         int64              `json:"id"`
-	TenantID   int64              `json:"tenant_id"`
-	CourseID   int64              `json:"course_id"`
-	SourceType int16              `json:"source_type"`
-	SourceRef  string             `json:"source_ref"`
-	Weight     float64            `json:"weight"`
-	CreatedAt  pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
-}
-
-func (q *Queries) ListGradeWeights(ctx context.Context, arg ListGradeWeightsParams) ([]ListGradeWeightsRow, error) {
-	rows, err := q.db.Query(ctx, listGradeWeights, arg.TenantID, arg.CourseID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []ListGradeWeightsRow{}
-	for rows.Next() {
-		var i ListGradeWeightsRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.TenantID,
-			&i.CourseID,
-			&i.SourceType,
-			&i.SourceRef,
-			&i.Weight,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listJudgeOutboxBySubmission = `-- name: ListJudgeOutboxBySubmission :many
-SELECT id, tenant_id, submission_id, assignment_item_id, assignment_id, source_owner_id, source_course_id, source_scope, student_id, item_code, item_version, extra_input, source_ref, status, retry_count, last_error, score, completed_at, created_at, updated_at, lease_token, lease_until
-FROM submission_judge_outbox
-WHERE tenant_id = $1 AND submission_id = $2
-ORDER BY id ASC
-`
-
-type ListJudgeOutboxBySubmissionParams struct {
-	TenantID     int64 `json:"tenant_id"`
-	SubmissionID int64 `json:"submission_id"`
-}
-
-func (q *Queries) ListJudgeOutboxBySubmission(ctx context.Context, arg ListJudgeOutboxBySubmissionParams) ([]SubmissionJudgeOutbox, error) {
-	rows, err := q.db.Query(ctx, listJudgeOutboxBySubmission, arg.TenantID, arg.SubmissionID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []SubmissionJudgeOutbox{}
-	for rows.Next() {
-		var i SubmissionJudgeOutbox
-		if err := rows.Scan(
-			&i.ID,
-			&i.TenantID,
-			&i.SubmissionID,
-			&i.AssignmentItemID,
-			&i.AssignmentID,
-			&i.SourceOwnerID,
-			&i.SourceCourseID,
-			&i.SourceScope,
-			&i.StudentID,
-			&i.ItemCode,
-			&i.ItemVersion,
-			&i.ExtraInput,
-			&i.SourceRef,
-			&i.Status,
-			&i.RetryCount,
-			&i.LastError,
-			&i.Score,
-			&i.CompletedAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.LeaseToken,
-			&i.LeaseUntil,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listLessonsByChapter = `-- name: ListLessonsByChapter :many
-SELECT id, tenant_id, chapter_id, title, content_type, content_ref, sort, created_at, updated_at, deleted_at
+SELECT id, tenant_id, chapter_id, title, content_type, content_ref, sort, is_deleted
 FROM lesson
-WHERE tenant_id = $1 AND chapter_id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND chapter_id = $2 AND is_deleted = false
 ORDER BY sort ASC, id ASC
 `
 
@@ -3069,9 +2873,7 @@ func (q *Queries) ListLessonsByChapter(ctx context.Context, arg ListLessonsByCha
 			&i.ContentType,
 			&i.ContentRef,
 			&i.Sort,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.DeletedAt,
+			&i.IsDeleted,
 		); err != nil {
 			return nil, err
 		}
@@ -3084,10 +2886,10 @@ func (q *Queries) ListLessonsByChapter(ctx context.Context, arg ListLessonsByCha
 }
 
 const listLessonsByCourse = `-- name: ListLessonsByCourse :many
-SELECT l.id, l.tenant_id, l.chapter_id, l.title, l.content_type, l.content_ref, l.sort, l.created_at, l.updated_at, l.deleted_at
+SELECT l.id, l.tenant_id, l.chapter_id, l.title, l.content_type, l.content_ref, l.sort, l.is_deleted
 FROM lesson l
 JOIN chapter c ON c.tenant_id = l.tenant_id AND c.id = l.chapter_id
-WHERE c.tenant_id = $1 AND c.course_id = $2 AND c.deleted_at IS NULL AND l.deleted_at IS NULL
+WHERE c.tenant_id = $1 AND c.course_id = $2 AND c.is_deleted = false AND l.is_deleted = false
 ORDER BY c.sort ASC, l.sort ASC, l.id ASC
 `
 
@@ -3113,9 +2915,7 @@ func (q *Queries) ListLessonsByCourse(ctx context.Context, arg ListLessonsByCour
 			&i.ContentType,
 			&i.ContentRef,
 			&i.Sort,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.DeletedAt,
+			&i.IsDeleted,
 		); err != nil {
 			return nil, err
 		}
@@ -3128,11 +2928,11 @@ func (q *Queries) ListLessonsByCourse(ctx context.Context, arg ListLessonsByCour
 }
 
 const listProgressByCourse = `-- name: ListProgressByCourse :many
-SELECT p.id, p.tenant_id, p.lesson_id, p.student_id, p.status, p.video_pos, p.duration_sec, p.updated_at
+SELECT p.tenant_id, p.lesson_id, p.student_id, p.status, p.video_pos, p.duration_sec, p.updated_at
 FROM lesson_progress p
 JOIN lesson l ON l.tenant_id = p.tenant_id AND l.id = p.lesson_id
 JOIN chapter c ON c.tenant_id = l.tenant_id AND c.id = l.chapter_id
-WHERE p.tenant_id = $1 AND c.course_id = $2 AND c.deleted_at IS NULL AND l.deleted_at IS NULL
+WHERE p.tenant_id = $1 AND c.course_id = $2 AND c.is_deleted = false AND l.is_deleted = false
 `
 
 type ListProgressByCourseParams struct {
@@ -3150,7 +2950,6 @@ func (q *Queries) ListProgressByCourse(ctx context.Context, arg ListProgressByCo
 	for rows.Next() {
 		var i LessonProgress
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.LessonID,
 			&i.StudentID,
@@ -3170,9 +2969,9 @@ func (q *Queries) ListProgressByCourse(ctx context.Context, arg ListProgressByCo
 }
 
 const listSharedCourses = `-- name: ListSharedCourses :many
-SELECT id, name, description, type, difficulty, semester, credits::float8 AS credits, updated_at
+SELECT id, name, description, type, difficulty, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, updated_at
 FROM course
-WHERE tenant_id <> $1::bigint AND visibility = 2 AND status <> 1 AND deleted_at IS NULL
+WHERE tenant_id <> $1::bigint AND visibility = 2 AND status <> 1
   AND ($2::text = '' OR strpos(lower(name), lower($2)) > 0 OR strpos(lower(description), lower($2)) > 0)
 ORDER BY updated_at DESC, id DESC
 LIMIT $4 OFFSET $3
@@ -3191,6 +2990,7 @@ type ListSharedCoursesRow struct {
 	Description string             `json:"description"`
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
@@ -3216,6 +3016,7 @@ func (q *Queries) ListSharedCourses(ctx context.Context, arg ListSharedCoursesPa
 			&i.Description,
 			&i.Type,
 			&i.Difficulty,
+			&i.SemesterID,
 			&i.Semester,
 			&i.Credits,
 			&i.UpdatedAt,
@@ -3231,10 +3032,10 @@ func (q *Queries) ListSharedCourses(ctx context.Context, arg ListSharedCoursesPa
 }
 
 const listStudentCourses = `-- name: ListStudentCourses :many
-SELECT c.id, c.tenant_id, c.teacher_id, c.name, c.description, c.type, c.difficulty, c.cover_ref, c.semester, c.credits::float8 AS credits, c.schedule, c.start_at, c.end_at, c.invite_code, c.status, c.visibility, c.created_at, c.updated_at, c.deleted_at
+SELECT c.id, c.tenant_id, c.teacher_id, c.name, c.description, c.type, c.difficulty, c.cover_ref, c.semester_id, semester_name(c.tenant_id, c.semester_id) AS semester, c.credits::float8 AS credits, c.schedule, c.start_at, c.end_at, c.invite_code, c.status, c.visibility, c.created_at, c.updated_at
 FROM course c
 JOIN course_member m ON m.tenant_id = c.tenant_id AND m.course_id = c.id
-WHERE c.tenant_id = $1::bigint AND m.student_id = $2::bigint AND c.deleted_at IS NULL
+WHERE c.tenant_id = $1::bigint AND m.student_id = $2::bigint
   AND ($3::smallint = 0 OR c.status = $3::smallint)
   AND ($4::smallint = 0
     OR ($4::smallint = 1 AND c.visibility = 2)
@@ -3261,6 +3062,7 @@ type ListStudentCoursesRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -3271,7 +3073,6 @@ type ListStudentCoursesRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) ListStudentCourses(ctx context.Context, arg ListStudentCoursesParams) ([]ListStudentCoursesRow, error) {
@@ -3299,6 +3100,7 @@ func (q *Queries) ListStudentCourses(ctx context.Context, arg ListStudentCourses
 			&i.Type,
 			&i.Difficulty,
 			&i.CoverRef,
+			&i.SemesterID,
 			&i.Semester,
 			&i.Credits,
 			&i.Schedule,
@@ -3309,7 +3111,6 @@ func (q *Queries) ListStudentCourses(ctx context.Context, arg ListStudentCourses
 			&i.Visibility,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -3322,26 +3123,28 @@ func (q *Queries) ListStudentCourses(ctx context.Context, arg ListStudentCourses
 }
 
 const listStudentGrades = `-- name: ListStudentGrades :many
-SELECT g.id, g.tenant_id, g.course_id, c.semester, g.student_id, g.auto_total::float8 AS auto_total, COALESCE(g.override_total::float8, 0)::float8 AS override_total, g.is_overridden, c.grades_locked AS is_locked, g.updated_at, c.credits::float8 AS credits
+SELECT g.tenant_id, g.course_id, c.semester_id, s.name AS semester, g.student_id, g.auto_total::float8 AS auto_total, COALESCE(g.override_total::float8, 0)::float8 AS override_total, (g.override_total IS NOT NULL)::boolean AS is_overridden, c.grades_locked AS is_locked, g.updated_at, c.credits::float8 AS credits
 FROM course_grade g
 JOIN course c ON c.tenant_id = g.tenant_id AND c.id = g.course_id
-WHERE g.tenant_id = $1 AND g.student_id = $2 AND ($3::text = '' OR c.semester = $3::text)
-ORDER BY c.semester DESC, g.course_id ASC
+JOIN semester s ON s.tenant_id = c.tenant_id AND s.id = c.semester_id
+WHERE g.tenant_id = $1::bigint AND g.student_id = $2::bigint
+  AND ($3::bigint = 0 OR c.semester_id = $3::bigint)
+ORDER BY lower(s.date_range) DESC, g.course_id ASC
 LIMIT $5::int OFFSET $4::int
 `
 
 type ListStudentGradesParams struct {
-	TenantID   int64  `json:"tenant_id"`
-	StudentID  int64  `json:"student_id"`
-	Semester   string `json:"semester"`
-	PageOffset int32  `json:"page_offset"`
-	PageLimit  int32  `json:"page_limit"`
+	TenantID   int64 `json:"tenant_id"`
+	StudentID  int64 `json:"student_id"`
+	SemesterID int64 `json:"semester_id"`
+	PageOffset int32 `json:"page_offset"`
+	PageLimit  int32 `json:"page_limit"`
 }
 
 type ListStudentGradesRow struct {
-	ID            int64              `json:"id"`
 	TenantID      int64              `json:"tenant_id"`
 	CourseID      int64              `json:"course_id"`
+	SemesterID    int64              `json:"semester_id"`
 	Semester      string             `json:"semester"`
 	StudentID     int64              `json:"student_id"`
 	AutoTotal     float64            `json:"auto_total"`
@@ -3356,7 +3159,7 @@ func (q *Queries) ListStudentGrades(ctx context.Context, arg ListStudentGradesPa
 	rows, err := q.db.Query(ctx, listStudentGrades,
 		arg.TenantID,
 		arg.StudentID,
-		arg.Semester,
+		arg.SemesterID,
 		arg.PageOffset,
 		arg.PageLimit,
 	)
@@ -3368,9 +3171,9 @@ func (q *Queries) ListStudentGrades(ctx context.Context, arg ListStudentGradesPa
 	for rows.Next() {
 		var i ListStudentGradesRow
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.CourseID,
+			&i.SemesterID,
 			&i.Semester,
 			&i.StudentID,
 			&i.AutoTotal,
@@ -3391,11 +3194,11 @@ func (q *Queries) ListStudentGrades(ctx context.Context, arg ListStudentGradesPa
 }
 
 const listStudentProgressByCourse = `-- name: ListStudentProgressByCourse :many
-SELECT p.id, p.tenant_id, p.lesson_id, p.student_id, p.status, p.video_pos, p.duration_sec, p.updated_at
+SELECT p.tenant_id, p.lesson_id, p.student_id, p.status, p.video_pos, p.duration_sec, p.updated_at
 FROM lesson_progress p
 JOIN lesson l ON l.tenant_id = p.tenant_id AND l.id = p.lesson_id
 JOIN chapter c ON c.tenant_id = l.tenant_id AND c.id = l.chapter_id
-WHERE p.tenant_id = $1 AND c.course_id = $2 AND p.student_id = $3 AND c.deleted_at IS NULL AND l.deleted_at IS NULL
+WHERE p.tenant_id = $1 AND c.course_id = $2 AND p.student_id = $3 AND c.is_deleted = false AND l.is_deleted = false
 `
 
 type ListStudentProgressByCourseParams struct {
@@ -3414,7 +3217,6 @@ func (q *Queries) ListStudentProgressByCourse(ctx context.Context, arg ListStude
 	for rows.Next() {
 		var i LessonProgress
 		if err := rows.Scan(
-			&i.ID,
 			&i.TenantID,
 			&i.LessonID,
 			&i.StudentID,
@@ -3433,15 +3235,52 @@ func (q *Queries) ListStudentProgressByCourse(ctx context.Context, arg ListStude
 	return items, nil
 }
 
+const listSubmissionJudgeInputs = `-- name: ListSubmissionJudgeInputs :many
+SELECT id,COALESCE(content_ref->'answers','{}'::jsonb)::jsonb AS answers FROM submission
+WHERE tenant_id=$1::bigint AND id=ANY($2::bigint[])
+`
+
+type ListSubmissionJudgeInputsParams struct {
+	TenantID      int64   `json:"tenant_id"`
+	SubmissionIds []int64 `json:"submission_ids"`
+}
+
+type ListSubmissionJudgeInputsRow struct {
+	ID      int64  `json:"id"`
+	Answers []byte `json:"answers"`
+}
+
+func (q *Queries) ListSubmissionJudgeInputs(ctx context.Context, arg ListSubmissionJudgeInputsParams) ([]ListSubmissionJudgeInputsRow, error) {
+	rows, err := q.db.Query(ctx, listSubmissionJudgeInputs, arg.TenantID, arg.SubmissionIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSubmissionJudgeInputsRow{}
+	for rows.Next() {
+		var i ListSubmissionJudgeInputsRow
+		if err := rows.Scan(&i.ID, &i.Answers); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSubmissionsByAssignment = `-- name: ListSubmissionsByAssignment :many
-SELECT id, tenant_id, assignment_id, student_id, attempt_no, content_ref, auto_score, manual_score, final_score, comment, is_late, status, submitted_at
-FROM submission
-WHERE tenant_id = $1
-  AND assignment_id = $2
-  AND ($5::bigint = 0 OR submission.student_id = $5::bigint)
-  AND ($6::smallint = 0 OR submission.status = $6::smallint)
-  AND ($7::smallint = 0 OR submission.is_late = ($7::smallint = 1))
-ORDER BY submitted_at DESC, id DESC
+SELECT s.id, s.tenant_id, s.assignment_id, s.student_id, s.attempt_no, s.content_ref, s.auto_score, s.manual_score,
+       s.final_score, s.comment, s.manual_max_score, s.submitted_at > a.due_at AS is_late, s.status, s.submitted_at
+FROM submission_projection s
+JOIN assignment a ON a.tenant_id = s.tenant_id AND a.id = s.assignment_id
+WHERE s.tenant_id = $1
+  AND s.assignment_id = $2
+  AND ($5::bigint = 0 OR s.student_id = $5::bigint)
+  AND ($6::smallint = 0 OR s.status = $6::smallint)
+  AND ($7::smallint = 0 OR (s.submitted_at > a.due_at) = ($7::smallint = 1))
+ORDER BY s.submitted_at DESC, s.id DESC
 LIMIT $3 OFFSET $4
 `
 
@@ -3455,10 +3294,27 @@ type ListSubmissionsByAssignmentParams struct {
 	IsLate       int16 `json:"is_late"`
 }
 
+type ListSubmissionsByAssignmentRow struct {
+	ID             int64              `json:"id"`
+	TenantID       int64              `json:"tenant_id"`
+	AssignmentID   int64              `json:"assignment_id"`
+	StudentID      int64              `json:"student_id"`
+	AttemptNo      int32              `json:"attempt_no"`
+	ContentRef     []byte             `json:"content_ref"`
+	AutoScore      pgtype.Int4        `json:"auto_score"`
+	ManualScore    pgtype.Int4        `json:"manual_score"`
+	FinalScore     pgtype.Int4        `json:"final_score"`
+	Comment        pgtype.Text        `json:"comment"`
+	ManualMaxScore int32              `json:"manual_max_score"`
+	IsLate         bool               `json:"is_late"`
+	Status         int16              `json:"status"`
+	SubmittedAt    pgtype.Timestamptz `json:"submitted_at"`
+}
+
 // student_id 传 0 回该作业全部学生提交(授课教师批改视角);传具体学生只回其本人提交
 // (学生自读视角,student_id 由服务端填会话账号,不接受客户端传参)。
 // status 传 0 不按状态过滤;传具体状态供批改台按「待批改/已出分」取数与计数。
-func (q *Queries) ListSubmissionsByAssignment(ctx context.Context, arg ListSubmissionsByAssignmentParams) ([]Submission, error) {
+func (q *Queries) ListSubmissionsByAssignment(ctx context.Context, arg ListSubmissionsByAssignmentParams) ([]ListSubmissionsByAssignmentRow, error) {
 	rows, err := q.db.Query(ctx, listSubmissionsByAssignment,
 		arg.TenantID,
 		arg.AssignmentID,
@@ -3472,9 +3328,9 @@ func (q *Queries) ListSubmissionsByAssignment(ctx context.Context, arg ListSubmi
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Submission{}
+	items := []ListSubmissionsByAssignmentRow{}
 	for rows.Next() {
-		var i Submission
+		var i ListSubmissionsByAssignmentRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
@@ -3486,6 +3342,7 @@ func (q *Queries) ListSubmissionsByAssignment(ctx context.Context, arg ListSubmi
 			&i.ManualScore,
 			&i.FinalScore,
 			&i.Comment,
+			&i.ManualMaxScore,
 			&i.IsLate,
 			&i.Status,
 			&i.SubmittedAt,
@@ -3503,7 +3360,7 @@ func (q *Queries) ListSubmissionsByAssignment(ctx context.Context, arg ListSubmi
 const listTeacherCourseIDs = `-- name: ListTeacherCourseIDs :many
 SELECT id
 FROM course
-WHERE tenant_id = $1 AND teacher_id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND teacher_id = $2
 ORDER BY id
 `
 
@@ -3533,9 +3390,9 @@ func (q *Queries) ListTeacherCourseIDs(ctx context.Context, arg ListTeacherCours
 }
 
 const listTeacherCourses = `-- name: ListTeacherCourses :many
-SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at
+SELECT id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at
 FROM course
-WHERE tenant_id = $1::bigint AND teacher_id = $2::bigint AND deleted_at IS NULL
+WHERE tenant_id = $1::bigint AND teacher_id = $2::bigint
   AND ($3::smallint = 0 OR status = $3::smallint)
   AND ($4::smallint = 0
     OR ($4::smallint = 1 AND visibility = 2)
@@ -3562,6 +3419,7 @@ type ListTeacherCoursesRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -3572,7 +3430,6 @@ type ListTeacherCoursesRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) ListTeacherCourses(ctx context.Context, arg ListTeacherCoursesParams) ([]ListTeacherCoursesRow, error) {
@@ -3600,6 +3457,7 @@ func (q *Queries) ListTeacherCourses(ctx context.Context, arg ListTeacherCourses
 			&i.Type,
 			&i.Difficulty,
 			&i.CoverRef,
+			&i.SemesterID,
 			&i.Semester,
 			&i.Credits,
 			&i.Schedule,
@@ -3610,7 +3468,6 @@ func (q *Queries) ListTeacherCourses(ctx context.Context, arg ListTeacherCourses
 			&i.Visibility,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -3624,7 +3481,7 @@ func (q *Queries) ListTeacherCourses(ctx context.Context, arg ListTeacherCourses
 
 const lockCourseGradeWrites = `-- name: LockCourseGradeWrites :one
 SELECT grades_locked FROM course
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2
 FOR UPDATE
 `
 
@@ -3659,49 +3516,73 @@ func (q *Queries) MarkCourseEndedEventPublished(ctx context.Context, arg MarkCou
 }
 
 const markJudgeOutboxFailedResult = `-- name: MarkJudgeOutboxFailedResult :one
-UPDATE submission_judge_outbox
-SET last_error = $3, completed_at = $4, status = 3, updated_at = now(), lease_token = '', lease_until = NULL
-WHERE tenant_id = $1 AND source_ref = $2 AND status IN (2, 3, 4)
-  AND (completed_at IS NULL OR completed_at < $4 OR (completed_at = $4 AND last_error = $3))
-RETURNING id, tenant_id, submission_id, assignment_item_id, assignment_id, source_owner_id, source_course_id, source_scope, student_id, item_code, item_version, extra_input, source_ref, status, retry_count, last_error, score, completed_at, created_at, updated_at, lease_token, lease_until
+UPDATE submission_judge_outbox AS t
+SET last_error = $1::text, completed_at = $2::timestamptz, status = 3, lease_token = '', lease_until = NULL
+FROM submission s, assignment a, course c, assignment_item ai
+WHERE t.tenant_id = $3::bigint AND t.submission_id=$4::bigint AND t.assignment_item_seq=$5::integer AND ('teaching:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || t.submission_id || '-' || t.assignment_item_seq)::text=$6::text AND t.status IN (2, 3, 4)
+  AND (completed_at IS NULL OR completed_at < $2::timestamptz OR (completed_at = $2::timestamptz AND last_error = $1::text))
+  AND t.tenant_id = s.tenant_id AND t.submission_id = s.id AND t.assignment_id = s.assignment_id
+  AND a.tenant_id = t.tenant_id AND a.id = t.assignment_id
+  AND c.tenant_id = a.tenant_id AND c.id = a.course_id
+  AND ai.tenant_id = t.tenant_id AND ai.seq = t.assignment_item_seq AND ai.assignment_id = t.assignment_id
+RETURNING t.tenant_id, t.submission_id, t.assignment_item_seq, t.assignment_id, c.teacher_id AS source_owner_id, a.course_id AS source_course_id, s.student_id, ai.item_id, ('teaching:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || t.submission_id || '-' || t.assignment_item_seq)::text AS source_ref, t.status, t.retry_count, t.last_error, t.score, t.completed_at, t.next_attempt_at, t.lease_token, t.lease_until
 `
 
 type MarkJudgeOutboxFailedResultParams struct {
-	TenantID    int64              `json:"tenant_id"`
-	SourceRef   string             `json:"source_ref"`
-	LastError   pgtype.Text        `json:"last_error"`
-	CompletedAt pgtype.Timestamptz `json:"completed_at"`
+	LastError         string             `json:"last_error"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	TenantID          int64              `json:"tenant_id"`
+	SubmissionID      int64              `json:"submission_id"`
+	AssignmentItemSeq int32              `json:"assignment_item_seq"`
+	SourceRef         string             `json:"source_ref"`
 }
 
-func (q *Queries) MarkJudgeOutboxFailedResult(ctx context.Context, arg MarkJudgeOutboxFailedResultParams) (SubmissionJudgeOutbox, error) {
+type MarkJudgeOutboxFailedResultRow struct {
+	TenantID          int64              `json:"tenant_id"`
+	SubmissionID      int64              `json:"submission_id"`
+	AssignmentItemSeq int32              `json:"assignment_item_seq"`
+	AssignmentID      int64              `json:"assignment_id"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	StudentID         int64              `json:"student_id"`
+	ItemID            int64              `json:"item_id"`
+	SourceRef         string             `json:"source_ref"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	LastError         pgtype.Text        `json:"last_error"`
+	Score             pgtype.Int4        `json:"score"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) MarkJudgeOutboxFailedResult(ctx context.Context, arg MarkJudgeOutboxFailedResultParams) (MarkJudgeOutboxFailedResultRow, error) {
 	row := q.db.QueryRow(ctx, markJudgeOutboxFailedResult,
-		arg.TenantID,
-		arg.SourceRef,
 		arg.LastError,
 		arg.CompletedAt,
+		arg.TenantID,
+		arg.SubmissionID,
+		arg.AssignmentItemSeq,
+		arg.SourceRef,
 	)
-	var i SubmissionJudgeOutbox
+	var i MarkJudgeOutboxFailedResultRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.SubmissionID,
-		&i.AssignmentItemID,
+		&i.AssignmentItemSeq,
 		&i.AssignmentID,
 		&i.SourceOwnerID,
 		&i.SourceCourseID,
-		&i.SourceScope,
 		&i.StudentID,
-		&i.ItemCode,
-		&i.ItemVersion,
-		&i.ExtraInput,
+		&i.ItemID,
 		&i.SourceRef,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
 		&i.Score,
 		&i.CompletedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.NextAttemptAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -3709,49 +3590,73 @@ func (q *Queries) MarkJudgeOutboxFailedResult(ctx context.Context, arg MarkJudge
 }
 
 const markJudgeOutboxResult = `-- name: MarkJudgeOutboxResult :one
-UPDATE submission_judge_outbox
-SET score = $3, last_error = NULL, completed_at = $4, status = 3, updated_at = now(), lease_token = '', lease_until = NULL
-WHERE tenant_id = $1 AND source_ref = $2 AND status IN (2, 3, 4)
-  AND (completed_at IS NULL OR completed_at < $4 OR (completed_at = $4 AND score = $3 AND last_error IS NULL))
-RETURNING id, tenant_id, submission_id, assignment_item_id, assignment_id, source_owner_id, source_course_id, source_scope, student_id, item_code, item_version, extra_input, source_ref, status, retry_count, last_error, score, completed_at, created_at, updated_at, lease_token, lease_until
+UPDATE submission_judge_outbox AS t
+SET score = $1::integer, last_error = NULL, completed_at = $2::timestamptz, status = 3, lease_token = '', lease_until = NULL
+FROM submission s, assignment a, course c, assignment_item ai
+WHERE t.tenant_id = $3::bigint AND t.submission_id=$4::bigint AND t.assignment_item_seq=$5::integer AND ('teaching:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || t.submission_id || '-' || t.assignment_item_seq)::text=$6::text AND t.status IN (2, 3, 4)
+  AND (completed_at IS NULL OR completed_at < $2::timestamptz OR (completed_at = $2::timestamptz AND t.score = $1::integer AND last_error IS NULL))
+  AND t.tenant_id = s.tenant_id AND t.submission_id = s.id AND t.assignment_id = s.assignment_id
+  AND a.tenant_id = t.tenant_id AND a.id = t.assignment_id
+  AND c.tenant_id = a.tenant_id AND c.id = a.course_id
+  AND ai.tenant_id = t.tenant_id AND ai.seq = t.assignment_item_seq AND ai.assignment_id = t.assignment_id
+RETURNING t.tenant_id, t.submission_id, t.assignment_item_seq, t.assignment_id, c.teacher_id AS source_owner_id, a.course_id AS source_course_id, s.student_id, ai.item_id, ('teaching:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || t.submission_id || '-' || t.assignment_item_seq)::text AS source_ref, t.status, t.retry_count, t.last_error, t.score, t.completed_at, t.next_attempt_at, t.lease_token, t.lease_until
 `
 
 type MarkJudgeOutboxResultParams struct {
-	TenantID    int64              `json:"tenant_id"`
-	SourceRef   string             `json:"source_ref"`
-	Score       pgtype.Int4        `json:"score"`
-	CompletedAt pgtype.Timestamptz `json:"completed_at"`
+	Score             int32              `json:"score"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	TenantID          int64              `json:"tenant_id"`
+	SubmissionID      int64              `json:"submission_id"`
+	AssignmentItemSeq int32              `json:"assignment_item_seq"`
+	SourceRef         string             `json:"source_ref"`
 }
 
-func (q *Queries) MarkJudgeOutboxResult(ctx context.Context, arg MarkJudgeOutboxResultParams) (SubmissionJudgeOutbox, error) {
+type MarkJudgeOutboxResultRow struct {
+	TenantID          int64              `json:"tenant_id"`
+	SubmissionID      int64              `json:"submission_id"`
+	AssignmentItemSeq int32              `json:"assignment_item_seq"`
+	AssignmentID      int64              `json:"assignment_id"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	StudentID         int64              `json:"student_id"`
+	ItemID            int64              `json:"item_id"`
+	SourceRef         string             `json:"source_ref"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	LastError         pgtype.Text        `json:"last_error"`
+	Score             pgtype.Int4        `json:"score"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) MarkJudgeOutboxResult(ctx context.Context, arg MarkJudgeOutboxResultParams) (MarkJudgeOutboxResultRow, error) {
 	row := q.db.QueryRow(ctx, markJudgeOutboxResult,
-		arg.TenantID,
-		arg.SourceRef,
 		arg.Score,
 		arg.CompletedAt,
+		arg.TenantID,
+		arg.SubmissionID,
+		arg.AssignmentItemSeq,
+		arg.SourceRef,
 	)
-	var i SubmissionJudgeOutbox
+	var i MarkJudgeOutboxResultRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.SubmissionID,
-		&i.AssignmentItemID,
+		&i.AssignmentItemSeq,
 		&i.AssignmentID,
 		&i.SourceOwnerID,
 		&i.SourceCourseID,
-		&i.SourceScope,
 		&i.StudentID,
-		&i.ItemCode,
-		&i.ItemVersion,
-		&i.ExtraInput,
+		&i.ItemID,
 		&i.SourceRef,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
 		&i.Score,
 		&i.CompletedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.NextAttemptAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -3760,36 +3665,35 @@ func (q *Queries) MarkJudgeOutboxResult(ctx context.Context, arg MarkJudgeOutbox
 
 const markTeachingGradeEventOutboxFailed = `-- name: MarkTeachingGradeEventOutboxFailed :one
 WITH current_lease AS MATERIALIZED (
-    SELECT owned.id, owned.lease_until
+    SELECT owned.revision, owned.lease_until
     FROM teaching_grade_event_outbox AS owned
-    WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $4
+    WHERE owned.tenant_id = $2 AND owned.revision = $3 AND owned.status = 2 AND owned.lease_token = $4
     FOR UPDATE OF owned
 )
 UPDATE teaching_grade_event_outbox AS t
-SET status = 4, last_error = $3, updated_at = now(), lease_token = '', lease_until = NULL,
+SET status = 4, last_error = $1, lease_token = '', lease_until = NULL,
     next_attempt_at = now() + LEAST(interval '1 hour', power(2::numeric, LEAST(retry_count, 10)) * interval '1 second')
 FROM current_lease l
-WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.revision, t.lock_revision, t.tenant_id, t.course_id, t.student_id, t.trace_id, t.event_updated_at, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+WHERE t.revision = l.revision AND l.lease_until > clock_timestamp()
+RETURNING t.revision, t.lock_revision, t.tenant_id, t.course_id, t.student_id, t.trace_id, t.event_updated_at, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.lease_token, t.lease_until
 `
 
 type MarkTeachingGradeEventOutboxFailedParams struct {
-	TenantID   int64       `json:"tenant_id"`
-	ID         int64       `json:"id"`
 	LastError  pgtype.Text `json:"last_error"`
+	TenantID   int64       `json:"tenant_id"`
+	Revision   int64       `json:"revision"`
 	LeaseToken string      `json:"lease_token"`
 }
 
 func (q *Queries) MarkTeachingGradeEventOutboxFailed(ctx context.Context, arg MarkTeachingGradeEventOutboxFailedParams) (TeachingGradeEventOutbox, error) {
 	row := q.db.QueryRow(ctx, markTeachingGradeEventOutboxFailed,
-		arg.TenantID,
-		arg.ID,
 		arg.LastError,
+		arg.TenantID,
+		arg.Revision,
 		arg.LeaseToken,
 	)
 	var i TeachingGradeEventOutbox
 	err := row.Scan(
-		&i.ID,
 		&i.Revision,
 		&i.LockRevision,
 		&i.TenantID,
@@ -3801,8 +3705,6 @@ func (q *Queries) MarkTeachingGradeEventOutboxFailed(ctx context.Context, arg Ma
 		&i.RetryCount,
 		&i.NextAttemptAt,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -3811,29 +3713,28 @@ func (q *Queries) MarkTeachingGradeEventOutboxFailed(ctx context.Context, arg Ma
 
 const markTeachingGradeEventOutboxPublished = `-- name: MarkTeachingGradeEventOutboxPublished :one
 WITH current_lease AS MATERIALIZED (
-    SELECT owned.id, owned.lease_until
+    SELECT owned.revision, owned.lease_until
     FROM teaching_grade_event_outbox AS owned
-    WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $3
+    WHERE owned.tenant_id = $1 AND owned.revision = $2 AND owned.status = 2 AND owned.lease_token = $3
     FOR UPDATE OF owned
 )
 UPDATE teaching_grade_event_outbox AS t
-SET status = 3, last_error = NULL, updated_at = now(), lease_token = '', lease_until = NULL
+SET status = 3, last_error = NULL, lease_token = '', lease_until = NULL
 FROM current_lease l
-WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.revision, t.lock_revision, t.tenant_id, t.course_id, t.student_id, t.trace_id, t.event_updated_at, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+WHERE t.revision = l.revision AND l.lease_until > clock_timestamp()
+RETURNING t.revision, t.lock_revision, t.tenant_id, t.course_id, t.student_id, t.trace_id, t.event_updated_at, t.status, t.retry_count, t.next_attempt_at, t.last_error, t.lease_token, t.lease_until
 `
 
 type MarkTeachingGradeEventOutboxPublishedParams struct {
 	TenantID   int64  `json:"tenant_id"`
-	ID         int64  `json:"id"`
+	Revision   int64  `json:"revision"`
 	LeaseToken string `json:"lease_token"`
 }
 
 func (q *Queries) MarkTeachingGradeEventOutboxPublished(ctx context.Context, arg MarkTeachingGradeEventOutboxPublishedParams) (TeachingGradeEventOutbox, error) {
-	row := q.db.QueryRow(ctx, markTeachingGradeEventOutboxPublished, arg.TenantID, arg.ID, arg.LeaseToken)
+	row := q.db.QueryRow(ctx, markTeachingGradeEventOutboxPublished, arg.TenantID, arg.Revision, arg.LeaseToken)
 	var i TeachingGradeEventOutbox
 	err := row.Scan(
-		&i.ID,
 		&i.Revision,
 		&i.LockRevision,
 		&i.TenantID,
@@ -3845,8 +3746,6 @@ func (q *Queries) MarkTeachingGradeEventOutboxPublished(ctx context.Context, arg
 		&i.RetryCount,
 		&i.NextAttemptAt,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
 	)
@@ -3855,9 +3754,9 @@ func (q *Queries) MarkTeachingGradeEventOutboxPublished(ctx context.Context, arg
 
 const overrideCourseGrade = `-- name: OverrideCourseGrade :one
 UPDATE course_grade
-SET override_total = $4::text::numeric, is_overridden = true, updated_at = now()
+SET override_total = $4::text::numeric, updated_at = now()
 WHERE tenant_id = $1 AND course_id = $2 AND student_id = $3
-RETURNING id, tenant_id, course_id, student_id, auto_total::float8 AS auto_total, COALESCE(override_total::float8, 0)::float8 AS override_total, is_overridden, false::boolean AS is_locked, updated_at
+RETURNING tenant_id, course_id, student_id, auto_total::float8 AS auto_total, COALESCE(override_total::float8, 0)::float8 AS override_total, (override_total IS NOT NULL)::boolean AS is_overridden, false::boolean AS is_locked, updated_at
 `
 
 type OverrideCourseGradeParams struct {
@@ -3868,7 +3767,6 @@ type OverrideCourseGradeParams struct {
 }
 
 type OverrideCourseGradeRow struct {
-	ID            int64              `json:"id"`
 	TenantID      int64              `json:"tenant_id"`
 	CourseID      int64              `json:"course_id"`
 	StudentID     int64              `json:"student_id"`
@@ -3888,7 +3786,6 @@ func (q *Queries) OverrideCourseGrade(ctx context.Context, arg OverrideCourseGra
 	)
 	var i OverrideCourseGradeRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.CourseID,
 		&i.StudentID,
@@ -3904,8 +3801,8 @@ func (q *Queries) OverrideCourseGrade(ctx context.Context, arg OverrideCourseGra
 const pinAnnouncement = `-- name: PinAnnouncement :one
 UPDATE announcement
 SET is_pinned = $3
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, course_id, title, content, is_pinned, created_at, deleted_at
+WHERE tenant_id = $1 AND id = $2
+RETURNING id, tenant_id, course_id, title, content, is_pinned, created_at
 `
 
 type PinAnnouncementParams struct {
@@ -3925,7 +3822,6 @@ func (q *Queries) PinAnnouncement(ctx context.Context, arg PinAnnouncementParams
 		&i.Content,
 		&i.IsPinned,
 		&i.CreatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
@@ -3933,8 +3829,8 @@ func (q *Queries) PinAnnouncement(ctx context.Context, arg PinAnnouncementParams
 const pinDiscussionPost = `-- name: PinDiscussionPost :one
 UPDATE discussion_post
 SET is_pinned = $3
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, deleted_at
+WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
+RETURNING id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, is_deleted
 `
 
 type PinDiscussionPostParams struct {
@@ -3956,16 +3852,16 @@ func (q *Queries) PinDiscussionPost(ctx context.Context, arg PinDiscussionPostPa
 		&i.IsPinned,
 		&i.LikeCount,
 		&i.CreatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const publishAssignment = `-- name: PublishAssignment :one
 UPDATE assignment
-SET status = 2, updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND status = 1 AND deleted_at IS NULL
-RETURNING id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty, status, created_at, updated_at, deleted_at
+SET status = 2
+WHERE tenant_id = $1 AND id = $2 AND status = 1
+RETURNING id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty_kind, late_penalty_value, status, created_at
 `
 
 type PublishAssignmentParams struct {
@@ -3985,17 +3881,19 @@ func (q *Queries) PublishAssignment(ctx context.Context, arg PublishAssignmentPa
 		&i.DueAt,
 		&i.MaxAttempts,
 		&i.LatePolicy,
-		&i.LatePenalty,
+		&i.LatePenaltyKind,
+		&i.LatePenaltyValue,
 		&i.Status,
 		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const readSubmission = `-- name: ReadSubmission :one
-SELECT s.id, s.tenant_id, s.assignment_id, s.student_id, s.attempt_no, s.content_ref, s.auto_score, s.manual_score, s.final_score, s.comment, s.is_late, s.status, s.submitted_at FROM submission s
+SELECT s.id, s.tenant_id, s.assignment_id, s.student_id, s.attempt_no, s.content_ref, s.auto_score, s.manual_score,
+       s.final_score, s.comment, s.manual_max_score, s.submitted_at > a.due_at AS is_late, s.status, s.submitted_at
+FROM submission_projection s
+JOIN assignment a ON a.tenant_id = s.tenant_id AND a.id = s.assignment_id
 WHERE s.tenant_id = $1 AND s.id = $2
 `
 
@@ -4004,9 +3902,26 @@ type ReadSubmissionParams struct {
 	ID       int64 `json:"id"`
 }
 
-func (q *Queries) ReadSubmission(ctx context.Context, arg ReadSubmissionParams) (Submission, error) {
+type ReadSubmissionRow struct {
+	ID             int64              `json:"id"`
+	TenantID       int64              `json:"tenant_id"`
+	AssignmentID   int64              `json:"assignment_id"`
+	StudentID      int64              `json:"student_id"`
+	AttemptNo      int32              `json:"attempt_no"`
+	ContentRef     []byte             `json:"content_ref"`
+	AutoScore      pgtype.Int4        `json:"auto_score"`
+	ManualScore    pgtype.Int4        `json:"manual_score"`
+	FinalScore     pgtype.Int4        `json:"final_score"`
+	Comment        pgtype.Text        `json:"comment"`
+	ManualMaxScore int32              `json:"manual_max_score"`
+	IsLate         bool               `json:"is_late"`
+	Status         int16              `json:"status"`
+	SubmittedAt    pgtype.Timestamptz `json:"submitted_at"`
+}
+
+func (q *Queries) ReadSubmission(ctx context.Context, arg ReadSubmissionParams) (ReadSubmissionRow, error) {
 	row := q.db.QueryRow(ctx, readSubmission, arg.TenantID, arg.ID)
-	var i Submission
+	var i ReadSubmissionRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
@@ -4018,6 +3933,7 @@ func (q *Queries) ReadSubmission(ctx context.Context, arg ReadSubmissionParams) 
 		&i.ManualScore,
 		&i.FinalScore,
 		&i.Comment,
+		&i.ManualMaxScore,
 		&i.IsLate,
 		&i.Status,
 		&i.SubmittedAt,
@@ -4028,8 +3944,8 @@ func (q *Queries) ReadSubmission(ctx context.Context, arg ReadSubmissionParams) 
 const refreshCourseInviteCode = `-- name: RefreshCourseInviteCode :one
 UPDATE course
 SET invite_code = $3, updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at
+WHERE tenant_id = $1 AND id = $2
+RETURNING id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at
 `
 
 type RefreshCourseInviteCodeParams struct {
@@ -4047,6 +3963,7 @@ type RefreshCourseInviteCodeRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -4057,7 +3974,6 @@ type RefreshCourseInviteCodeRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) RefreshCourseInviteCode(ctx context.Context, arg RefreshCourseInviteCodeParams) (RefreshCourseInviteCodeRow, error) {
@@ -4072,6 +3988,7 @@ func (q *Queries) RefreshCourseInviteCode(ctx context.Context, arg RefreshCourse
 		&i.Type,
 		&i.Difficulty,
 		&i.CoverRef,
+		&i.SemesterID,
 		&i.Semester,
 		&i.Credits,
 		&i.Schedule,
@@ -4082,129 +3999,110 @@ func (q *Queries) RefreshCourseInviteCode(ctx context.Context, arg RefreshCourse
 		&i.Visibility,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
+const replaceGradeWeights = `-- name: ReplaceGradeWeights :one
+UPDATE course
+SET grade_weights = $1::jsonb, updated_at = now()
+WHERE tenant_id = $2 AND id = $3
+RETURNING grade_weights
+`
+
+type ReplaceGradeWeightsParams struct {
+	GradeWeights []byte `json:"grade_weights"`
+	TenantID     int64  `json:"tenant_id"`
+	CourseID     int64  `json:"course_id"`
+}
+
+func (q *Queries) ReplaceGradeWeights(ctx context.Context, arg ReplaceGradeWeightsParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, replaceGradeWeights, arg.GradeWeights, arg.TenantID, arg.CourseID)
+	var grade_weights []byte
+	err := row.Scan(&grade_weights)
+	return grade_weights, err
+}
+
 const retryJudgeOutbox = `-- name: RetryJudgeOutbox :one
 WITH current_lease AS MATERIALIZED (
-    SELECT owned.id, owned.lease_until
-    FROM submission_judge_outbox AS owned
-    WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $4
+    SELECT owned.tenant_id, owned.submission_id, owned.assignment_item_seq, owned.lease_until
+    FROM submission_judge_outbox AS owned JOIN submission owner_sub ON owner_sub.tenant_id=owned.tenant_id AND owner_sub.id=owned.submission_id
+    WHERE owned.tenant_id = $3::bigint AND owned.submission_id=$4::bigint AND owned.assignment_item_seq=$5::integer AND ('teaching:' || extract(year FROM owner_sub.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || owned.submission_id || '-' || owned.assignment_item_seq)::text=$6::text AND owned.status = 2 AND owned.lease_token = $7::text
     FOR UPDATE OF owned
 )
 UPDATE submission_judge_outbox AS t
-SET status = CASE WHEN t.retry_count >= $5 THEN 4 ELSE 1 END,
-    last_error = $3, updated_at = now(), lease_token = '', lease_until = NULL
-FROM current_lease l
-WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.submission_id, t.assignment_item_id, t.assignment_id, t.source_owner_id, t.source_course_id, t.source_scope, t.student_id, t.item_code, t.item_version, t.extra_input, t.source_ref, t.status, t.retry_count, t.last_error, t.score, t.completed_at, t.created_at, t.updated_at, t.lease_token, t.lease_until
+SET status = CASE WHEN t.retry_count >= $1 THEN 4 ELSE 1 END,
+    next_attempt_at = clock_timestamp() + LEAST(interval '1 hour', power(2::numeric, LEAST(t.retry_count, 12)) * interval '1 second'),
+    last_error = $2::text, lease_token = '', lease_until = NULL
+FROM current_lease l, submission s, assignment a, course c, assignment_item ai
+WHERE t.tenant_id = l.tenant_id AND t.submission_id=l.submission_id AND t.assignment_item_seq=l.assignment_item_seq
+  AND l.lease_until > clock_timestamp()
+  AND t.tenant_id = s.tenant_id AND t.submission_id = s.id AND t.assignment_id = s.assignment_id
+  AND a.tenant_id = t.tenant_id AND a.id = t.assignment_id
+  AND c.tenant_id = a.tenant_id AND c.id = a.course_id
+  AND ai.tenant_id = t.tenant_id AND ai.seq = t.assignment_item_seq AND ai.assignment_id = t.assignment_id
+RETURNING t.tenant_id, t.submission_id, t.assignment_item_seq, t.assignment_id, c.teacher_id AS source_owner_id, a.course_id AS source_course_id, s.student_id, ai.item_id, ('teaching:' || extract(year FROM s.submitted_at AT TIME ZONE 'UTC')::int || ':submission-item:' || t.submission_id || '-' || t.assignment_item_seq)::text AS source_ref, t.status, t.retry_count, t.last_error, t.score, t.completed_at, t.next_attempt_at, t.lease_token, t.lease_until
 `
 
 type RetryJudgeOutboxParams struct {
-	TenantID    int64       `json:"tenant_id"`
-	ID          int64       `json:"id"`
-	LastError   pgtype.Text `json:"last_error"`
-	LeaseToken  string      `json:"lease_token"`
-	MaxAttempts int32       `json:"max_attempts"`
+	MaxAttempts       int32  `json:"max_attempts"`
+	LastError         string `json:"last_error"`
+	TenantID          int64  `json:"tenant_id"`
+	SubmissionID      int64  `json:"submission_id"`
+	AssignmentItemSeq int32  `json:"assignment_item_seq"`
+	SourceRef         string `json:"source_ref"`
+	LeaseToken        string `json:"lease_token"`
 }
 
-func (q *Queries) RetryJudgeOutbox(ctx context.Context, arg RetryJudgeOutboxParams) (SubmissionJudgeOutbox, error) {
+type RetryJudgeOutboxRow struct {
+	TenantID          int64              `json:"tenant_id"`
+	SubmissionID      int64              `json:"submission_id"`
+	AssignmentItemSeq int32              `json:"assignment_item_seq"`
+	AssignmentID      int64              `json:"assignment_id"`
+	SourceOwnerID     int64              `json:"source_owner_id"`
+	SourceCourseID    int64              `json:"source_course_id"`
+	StudentID         int64              `json:"student_id"`
+	ItemID            int64              `json:"item_id"`
+	SourceRef         string             `json:"source_ref"`
+	Status            int16              `json:"status"`
+	RetryCount        int32              `json:"retry_count"`
+	LastError         pgtype.Text        `json:"last_error"`
+	Score             pgtype.Int4        `json:"score"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	LeaseToken        string             `json:"lease_token"`
+	LeaseUntil        pgtype.Timestamptz `json:"lease_until"`
+}
+
+func (q *Queries) RetryJudgeOutbox(ctx context.Context, arg RetryJudgeOutboxParams) (RetryJudgeOutboxRow, error) {
 	row := q.db.QueryRow(ctx, retryJudgeOutbox,
-		arg.TenantID,
-		arg.ID,
-		arg.LastError,
-		arg.LeaseToken,
 		arg.MaxAttempts,
+		arg.LastError,
+		arg.TenantID,
+		arg.SubmissionID,
+		arg.AssignmentItemSeq,
+		arg.SourceRef,
+		arg.LeaseToken,
 	)
-	var i SubmissionJudgeOutbox
+	var i RetryJudgeOutboxRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.SubmissionID,
-		&i.AssignmentItemID,
+		&i.AssignmentItemSeq,
 		&i.AssignmentID,
 		&i.SourceOwnerID,
 		&i.SourceCourseID,
-		&i.SourceScope,
 		&i.StudentID,
-		&i.ItemCode,
-		&i.ItemVersion,
-		&i.ExtraInput,
+		&i.ItemID,
 		&i.SourceRef,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
 		&i.Score,
 		&i.CompletedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.NextAttemptAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
-	)
-	return i, err
-}
-
-const revokeSubmissionAutoScore = `-- name: RevokeSubmissionAutoScore :one
-UPDATE submission
-SET auto_score = NULL,
-    final_score = NULL,
-    status = 1
-WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, assignment_id, student_id, attempt_no, content_ref, auto_score, manual_score, final_score, comment, is_late, status, submitted_at
-`
-
-type RevokeSubmissionAutoScoreParams struct {
-	TenantID int64 `json:"tenant_id"`
-	ID       int64 `json:"id"`
-}
-
-func (q *Queries) RevokeSubmissionAutoScore(ctx context.Context, arg RevokeSubmissionAutoScoreParams) (Submission, error) {
-	row := q.db.QueryRow(ctx, revokeSubmissionAutoScore, arg.TenantID, arg.ID)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.AssignmentID,
-		&i.StudentID,
-		&i.AttemptNo,
-		&i.ContentRef,
-		&i.AutoScore,
-		&i.ManualScore,
-		&i.FinalScore,
-		&i.Comment,
-		&i.IsLate,
-		&i.Status,
-		&i.SubmittedAt,
-	)
-	return i, err
-}
-
-const setCourseGradeExportRequestNextCheck = `-- name: SetCourseGradeExportRequestNextCheck :one
-UPDATE course_grade_export_request
-SET next_check_at = $3, updated_at = now()
-WHERE transfer_task_id = $1 AND tenant_id = $2
-RETURNING transfer_task_id, tenant_id, account_id, course_id, next_check_at, created_at, updated_at
-`
-
-type SetCourseGradeExportRequestNextCheckParams struct {
-	TransferTaskID int64              `json:"transfer_task_id"`
-	TenantID       int64              `json:"tenant_id"`
-	NextCheckAt    pgtype.Timestamptz `json:"next_check_at"`
-}
-
-func (q *Queries) SetCourseGradeExportRequestNextCheck(ctx context.Context, arg SetCourseGradeExportRequestNextCheckParams) (CourseGradeExportRequest, error) {
-	row := q.db.QueryRow(ctx, setCourseGradeExportRequestNextCheck, arg.TransferTaskID, arg.TenantID, arg.NextCheckAt)
-	var i CourseGradeExportRequest
-	err := row.Scan(
-		&i.TransferTaskID,
-		&i.TenantID,
-		&i.AccountID,
-		&i.CourseID,
-		&i.NextCheckAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -4212,7 +4110,7 @@ func (q *Queries) SetCourseGradeExportRequestNextCheck(ctx context.Context, arg 
 const setCourseGradesLock = `-- name: SetCourseGradesLock :execrows
 UPDATE course
 SET grades_locked = $3, grade_lock_revision = $4
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+WHERE tenant_id = $1 AND id = $2
   AND $4::bigint > 0 AND grade_lock_revision < $4
 `
 
@@ -4240,8 +4138,8 @@ const setCourseStatus = `-- name: SetCourseStatus :one
 UPDATE course
 SET status = $3, updated_at = now(),
     ended_event_pending_at = CASE WHEN status <> $3 AND $3 IN (4, 5) THEN now() ELSE ended_event_pending_at END
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at
+WHERE tenant_id = $1 AND id = $2
+RETURNING id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at
 `
 
 type SetCourseStatusParams struct {
@@ -4259,6 +4157,7 @@ type SetCourseStatusRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -4269,7 +4168,6 @@ type SetCourseStatusRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) SetCourseStatus(ctx context.Context, arg SetCourseStatusParams) (SetCourseStatusRow, error) {
@@ -4284,6 +4182,7 @@ func (q *Queries) SetCourseStatus(ctx context.Context, arg SetCourseStatusParams
 		&i.Type,
 		&i.Difficulty,
 		&i.CoverRef,
+		&i.SemesterID,
 		&i.Semester,
 		&i.Credits,
 		&i.Schedule,
@@ -4294,7 +4193,6 @@ func (q *Queries) SetCourseStatus(ctx context.Context, arg SetCourseStatusParams
 		&i.Visibility,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
@@ -4302,8 +4200,8 @@ func (q *Queries) SetCourseStatus(ctx context.Context, arg SetCourseStatusParams
 const setCourseVisibility = `-- name: SetCourseVisibility :one
 UPDATE course
 SET visibility = $3, updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at
+WHERE tenant_id = $1 AND id = $2
+RETURNING id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at
 `
 
 type SetCourseVisibilityParams struct {
@@ -4321,6 +4219,7 @@ type SetCourseVisibilityRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -4331,7 +4230,6 @@ type SetCourseVisibilityRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) SetCourseVisibility(ctx context.Context, arg SetCourseVisibilityParams) (SetCourseVisibilityRow, error) {
@@ -4346,6 +4244,7 @@ func (q *Queries) SetCourseVisibility(ctx context.Context, arg SetCourseVisibili
 		&i.Type,
 		&i.Difficulty,
 		&i.CoverRef,
+		&i.SemesterID,
 		&i.Semester,
 		&i.Credits,
 		&i.Schedule,
@@ -4356,16 +4255,15 @@ func (q *Queries) SetCourseVisibility(ctx context.Context, arg SetCourseVisibili
 		&i.Visibility,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const softDeleteChapter = `-- name: SoftDeleteChapter :one
 UPDATE chapter
-SET deleted_at = now(), updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, course_id, title, sort, created_at, updated_at, deleted_at
+SET is_deleted = true
+WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
+RETURNING id, tenant_id, course_id, title, sort, is_deleted
 `
 
 type SoftDeleteChapterParams struct {
@@ -4382,18 +4280,16 @@ func (q *Queries) SoftDeleteChapter(ctx context.Context, arg SoftDeleteChapterPa
 		&i.CourseID,
 		&i.Title,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const softDeleteDiscussionPost = `-- name: SoftDeleteDiscussionPost :one
 UPDATE discussion_post
-SET deleted_at = now()
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, deleted_at
+SET is_deleted = true
+WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
+RETURNING id, tenant_id, course_id, parent_id, author_id, content, is_pinned, like_count, created_at, is_deleted
 `
 
 type SoftDeleteDiscussionPostParams struct {
@@ -4414,16 +4310,16 @@ func (q *Queries) SoftDeleteDiscussionPost(ctx context.Context, arg SoftDeleteDi
 		&i.IsPinned,
 		&i.LikeCount,
 		&i.CreatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const softDeleteLesson = `-- name: SoftDeleteLesson :one
 UPDATE lesson
-SET deleted_at = now(), updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, chapter_id, title, content_type, content_ref, sort, created_at, updated_at, deleted_at
+SET is_deleted = true
+WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
+RETURNING id, tenant_id, chapter_id, title, content_type, content_ref, sort, is_deleted
 `
 
 type SoftDeleteLessonParams struct {
@@ -4442,9 +4338,7 @@ func (q *Queries) SoftDeleteLesson(ctx context.Context, arg SoftDeleteLessonPara
 		&i.ContentType,
 		&i.ContentRef,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
@@ -4454,7 +4348,7 @@ SELECT DISTINCT ON (assignment_id)
 assignment_id,
        COUNT(*) OVER (PARTITION BY assignment_id)::bigint AS attempts,
        status AS latest_status
-FROM submission
+FROM submission_projection
 WHERE tenant_id = $1::bigint
   AND student_id = $2::bigint
   AND assignment_id = ANY($3::bigint[])
@@ -4500,7 +4394,7 @@ SELECT
     COUNT(*) FILTER (WHERE status IN (2, 3))::bigint AS active_course_count,
     COALESCE((SELECT SUM(p.duration_sec)::bigint FROM lesson_progress p WHERE p.tenant_id = $1), 0)::bigint AS learning_duration_sec
 FROM course c
-WHERE c.tenant_id = $1 AND c.deleted_at IS NULL
+WHERE c.tenant_id = $1
 `
 
 type TeachingStatsRow struct {
@@ -4523,21 +4417,21 @@ SET title = $3,
     due_at = $5,
     max_attempts = $6,
     late_policy = $7,
-    late_penalty = $8,
-    updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND status = 1 AND deleted_at IS NULL
-RETURNING id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty, status, created_at, updated_at, deleted_at
+    late_penalty_kind = $8, late_penalty_value = $9
+WHERE tenant_id = $1 AND id = $2 AND status = 1
+RETURNING id, tenant_id, course_id, title, chapter_id, due_at, max_attempts, late_policy, late_penalty_kind, late_penalty_value, status, created_at
 `
 
 type UpdateAssignmentParams struct {
-	TenantID    int64              `json:"tenant_id"`
-	ID          int64              `json:"id"`
-	Title       string             `json:"title"`
-	ChapterID   pgtype.Int8        `json:"chapter_id"`
-	DueAt       pgtype.Timestamptz `json:"due_at"`
-	MaxAttempts int32              `json:"max_attempts"`
-	LatePolicy  int16              `json:"late_policy"`
-	LatePenalty []byte             `json:"late_penalty"`
+	TenantID         int64              `json:"tenant_id"`
+	ID               int64              `json:"id"`
+	Title            string             `json:"title"`
+	ChapterID        pgtype.Int8        `json:"chapter_id"`
+	DueAt            pgtype.Timestamptz `json:"due_at"`
+	MaxAttempts      int32              `json:"max_attempts"`
+	LatePolicy       int16              `json:"late_policy"`
+	LatePenaltyKind  pgtype.Int2        `json:"late_penalty_kind"`
+	LatePenaltyValue pgtype.Numeric     `json:"late_penalty_value"`
 }
 
 func (q *Queries) UpdateAssignment(ctx context.Context, arg UpdateAssignmentParams) (Assignment, error) {
@@ -4549,7 +4443,8 @@ func (q *Queries) UpdateAssignment(ctx context.Context, arg UpdateAssignmentPara
 		arg.DueAt,
 		arg.MaxAttempts,
 		arg.LatePolicy,
-		arg.LatePenalty,
+		arg.LatePenaltyKind,
+		arg.LatePenaltyValue,
 	)
 	var i Assignment
 	err := row.Scan(
@@ -4561,20 +4456,19 @@ func (q *Queries) UpdateAssignment(ctx context.Context, arg UpdateAssignmentPara
 		&i.DueAt,
 		&i.MaxAttempts,
 		&i.LatePolicy,
-		&i.LatePenalty,
+		&i.LatePenaltyKind,
+		&i.LatePenaltyValue,
 		&i.Status,
 		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const updateChapter = `-- name: UpdateChapter :one
 UPDATE chapter
-SET title = $3, sort = $4, updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, course_id, title, sort, created_at, updated_at, deleted_at
+SET title = $3, sort = $4
+WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
+RETURNING id, tenant_id, course_id, title, sort, is_deleted
 `
 
 type UpdateChapterParams struct {
@@ -4598,9 +4492,7 @@ func (q *Queries) UpdateChapter(ctx context.Context, arg UpdateChapterParams) (C
 		&i.CourseID,
 		&i.Title,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
@@ -4612,14 +4504,14 @@ SET name = $3,
     type = $5,
     difficulty = $6,
     cover_ref = $7,
-    semester = $8,
+    semester_id = $8,
     credits = $9::text::numeric,
     schedule = $10,
     start_at = $11,
     end_at = $12,
     updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at, deleted_at
+WHERE tenant_id = $1 AND id = $2
+RETURNING id, tenant_id, teacher_id, name, description, type, difficulty, cover_ref, semester_id, semester_name(tenant_id, semester_id) AS semester, credits::float8 AS credits, schedule, start_at, end_at, invite_code, status, visibility, created_at, updated_at
 `
 
 type UpdateCourseParams struct {
@@ -4630,7 +4522,7 @@ type UpdateCourseParams struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
-	Semester    string             `json:"semester"`
+	SemesterID  int64              `json:"semester_id"`
 	Column9     string             `json:"column_9"`
 	Schedule    []byte             `json:"schedule"`
 	StartAt     pgtype.Timestamptz `json:"start_at"`
@@ -4646,6 +4538,7 @@ type UpdateCourseRow struct {
 	Type        int16              `json:"type"`
 	Difficulty  int16              `json:"difficulty"`
 	CoverRef    pgtype.Text        `json:"cover_ref"`
+	SemesterID  int64              `json:"semester_id"`
 	Semester    string             `json:"semester"`
 	Credits     float64            `json:"credits"`
 	Schedule    []byte             `json:"schedule"`
@@ -4656,7 +4549,6 @@ type UpdateCourseRow struct {
 	Visibility  int16              `json:"visibility"`
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt   pgtype.Timestamptz `json:"deleted_at"`
 }
 
 func (q *Queries) UpdateCourse(ctx context.Context, arg UpdateCourseParams) (UpdateCourseRow, error) {
@@ -4668,7 +4560,7 @@ func (q *Queries) UpdateCourse(ctx context.Context, arg UpdateCourseParams) (Upd
 		arg.Type,
 		arg.Difficulty,
 		arg.CoverRef,
-		arg.Semester,
+		arg.SemesterID,
 		arg.Column9,
 		arg.Schedule,
 		arg.StartAt,
@@ -4684,6 +4576,7 @@ func (q *Queries) UpdateCourse(ctx context.Context, arg UpdateCourseParams) (Upd
 		&i.Type,
 		&i.Difficulty,
 		&i.CoverRef,
+		&i.SemesterID,
 		&i.Semester,
 		&i.Credits,
 		&i.Schedule,
@@ -4694,16 +4587,15 @@ func (q *Queries) UpdateCourse(ctx context.Context, arg UpdateCourseParams) (Upd
 		&i.Visibility,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const updateLesson = `-- name: UpdateLesson :one
 UPDATE lesson
-SET title = $3, content_type = $4, content_ref = $5, sort = $6, updated_at = now()
-WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
-RETURNING id, tenant_id, chapter_id, title, content_type, content_ref, sort, created_at, updated_at, deleted_at
+SET title = $3, content_type = $4, content_ref = $5, sort = $6
+WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
+RETURNING id, tenant_id, chapter_id, title, content_type, content_ref, sort, is_deleted
 `
 
 type UpdateLessonParams struct {
@@ -4733,116 +4625,51 @@ func (q *Queries) UpdateLesson(ctx context.Context, arg UpdateLessonParams) (Les
 		&i.ContentType,
 		&i.ContentRef,
 		&i.Sort,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.DeletedAt,
-	)
-	return i, err
-}
-
-const updateSubmissionAutoScore = `-- name: UpdateSubmissionAutoScore :one
-UPDATE submission
-SET auto_score = $1,
-    final_score = $2::integer,
-    status = CASE WHEN $2::integer IS NULL THEN 2 ELSE 3 END
-WHERE tenant_id = $3 AND id = $4
-RETURNING id, tenant_id, assignment_id, student_id, attempt_no, content_ref, auto_score, manual_score, final_score, comment, is_late, status, submitted_at
-`
-
-type UpdateSubmissionAutoScoreParams struct {
-	AutoScore    pgtype.Int4 `json:"auto_score"`
-	FinalScore   pgtype.Int4 `json:"final_score"`
-	TenantID     int64       `json:"tenant_id"`
-	SubmissionID int64       `json:"submission_id"`
-}
-
-func (q *Queries) UpdateSubmissionAutoScore(ctx context.Context, arg UpdateSubmissionAutoScoreParams) (Submission, error) {
-	row := q.db.QueryRow(ctx, updateSubmissionAutoScore,
-		arg.AutoScore,
-		arg.FinalScore,
-		arg.TenantID,
-		arg.SubmissionID,
-	)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.AssignmentID,
-		&i.StudentID,
-		&i.AttemptNo,
-		&i.ContentRef,
-		&i.AutoScore,
-		&i.ManualScore,
-		&i.FinalScore,
-		&i.Comment,
-		&i.IsLate,
-		&i.Status,
-		&i.SubmittedAt,
+		&i.IsDeleted,
 	)
 	return i, err
 }
 
 const updateSubmissionManualGrade = `-- name: UpdateSubmissionManualGrade :one
-UPDATE submission
-SET manual_score = $1,
-    final_score = $2::integer,
-    comment = $3,
-    status = CASE WHEN $2::integer IS NULL THEN status ELSE 3 END
-WHERE tenant_id = $4 AND id = $5
-RETURNING id, tenant_id, assignment_id, student_id, attempt_no, content_ref, auto_score, manual_score, final_score, comment, is_late, status, submitted_at
+UPDATE submission SET manual_score=$1::integer,comment=$2::text
+WHERE tenant_id=$3::bigint AND id=$4::bigint RETURNING id
 `
 
 type UpdateSubmissionManualGradeParams struct {
-	ManualScore  pgtype.Int4 `json:"manual_score"`
-	FinalScore   pgtype.Int4 `json:"final_score"`
-	Comment      pgtype.Text `json:"comment"`
-	TenantID     int64       `json:"tenant_id"`
-	SubmissionID int64       `json:"submission_id"`
+	ManualScore  int32  `json:"manual_score"`
+	Comment      string `json:"comment"`
+	TenantID     int64  `json:"tenant_id"`
+	SubmissionID int64  `json:"submission_id"`
 }
 
-func (q *Queries) UpdateSubmissionManualGrade(ctx context.Context, arg UpdateSubmissionManualGradeParams) (Submission, error) {
+func (q *Queries) UpdateSubmissionManualGrade(ctx context.Context, arg UpdateSubmissionManualGradeParams) (int64, error) {
 	row := q.db.QueryRow(ctx, updateSubmissionManualGrade,
 		arg.ManualScore,
-		arg.FinalScore,
 		arg.Comment,
 		arg.TenantID,
 		arg.SubmissionID,
 	)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.AssignmentID,
-		&i.StudentID,
-		&i.AttemptNo,
-		&i.ContentRef,
-		&i.AutoScore,
-		&i.ManualScore,
-		&i.FinalScore,
-		&i.Comment,
-		&i.IsLate,
-		&i.Status,
-		&i.SubmittedAt,
-	)
-	return i, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const upsertCourseExperimentScore = `-- name: UpsertCourseExperimentScore :exec
 INSERT INTO course_experiment_score (tenant_id, experiment_id, instance_id, student_id, score, max_score, score_revision, pending)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+VALUES ($1, $2, $3, $4, $5::numeric, $6::numeric, $7, $8)
 ON CONFLICT (tenant_id, instance_id, student_id) DO UPDATE SET score = EXCLUDED.score, max_score = EXCLUDED.max_score, score_revision = EXCLUDED.score_revision, pending = EXCLUDED.pending
 WHERE course_experiment_score.experiment_id = EXCLUDED.experiment_id AND EXCLUDED.score_revision > course_experiment_score.score_revision
 `
 
 type UpsertCourseExperimentScoreParams struct {
-	TenantID      int64   `json:"tenant_id"`
-	ExperimentID  int64   `json:"experiment_id"`
-	InstanceID    int64   `json:"instance_id"`
-	StudentID     int64   `json:"student_id"`
-	Score         float64 `json:"score"`
-	MaxScore      float64 `json:"max_score"`
-	ScoreRevision int64   `json:"score_revision"`
-	Pending       bool    `json:"pending"`
+	TenantID      int64          `json:"tenant_id"`
+	ExperimentID  int64          `json:"experiment_id"`
+	InstanceID    int64          `json:"instance_id"`
+	StudentID     int64          `json:"student_id"`
+	Score         pgtype.Numeric `json:"score"`
+	MaxScore      pgtype.Numeric `json:"max_score"`
+	ScoreRevision int64          `json:"score_revision"`
+	Pending       bool           `json:"pending"`
 }
 
 func (q *Queries) UpsertCourseExperimentScore(ctx context.Context, arg UpsertCourseExperimentScoreParams) error {
@@ -4861,20 +4688,20 @@ func (q *Queries) UpsertCourseExperimentScore(ctx context.Context, arg UpsertCou
 
 const upsertCourseExperimentSource = `-- name: UpsertCourseExperimentSource :exec
 INSERT INTO course_experiment_source (tenant_id, experiment_id, course_id, title, max_score, available, source_revision)
-VALUES ($1, $2, $3, $4, $5, $6, $7)
+VALUES ($1, $2, $3, $4, $5::numeric, $6, $7)
 ON CONFLICT (tenant_id, experiment_id) DO UPDATE SET course_id = EXCLUDED.course_id, title = EXCLUDED.title,
     max_score = EXCLUDED.max_score, available = EXCLUDED.available, source_revision = EXCLUDED.source_revision
 WHERE EXCLUDED.source_revision > course_experiment_source.source_revision
 `
 
 type UpsertCourseExperimentSourceParams struct {
-	TenantID       int64       `json:"tenant_id"`
-	ExperimentID   int64       `json:"experiment_id"`
-	CourseID       pgtype.Int8 `json:"course_id"`
-	Title          string      `json:"title"`
-	MaxScore       float64     `json:"max_score"`
-	Available      bool        `json:"available"`
-	SourceRevision int64       `json:"source_revision"`
+	TenantID       int64          `json:"tenant_id"`
+	ExperimentID   int64          `json:"experiment_id"`
+	CourseID       pgtype.Int8    `json:"course_id"`
+	Title          string         `json:"title"`
+	MaxScore       pgtype.Numeric `json:"max_score"`
+	Available      bool           `json:"available"`
+	SourceRevision int64          `json:"source_revision"`
 }
 
 // 来源修订按定义单调递增；乱序得分事件不能恢复已下架或改绑的来源。
@@ -4892,23 +4719,21 @@ func (q *Queries) UpsertCourseExperimentSource(ctx context.Context, arg UpsertCo
 }
 
 const upsertCourseGrade = `-- name: UpsertCourseGrade :one
-INSERT INTO course_grade (id, tenant_id, course_id, student_id, auto_total, override_total, is_overridden, updated_at)
-VALUES ($1, $2, $3, $4, $5::text::numeric, NULL, false, now())
+INSERT INTO course_grade (tenant_id, course_id, student_id, auto_total, override_total, updated_at)
+VALUES ($1, $2, $3, $4::text::numeric, NULL, now())
 ON CONFLICT (tenant_id, course_id, student_id) DO UPDATE
 SET auto_total = EXCLUDED.auto_total, updated_at = now()
-RETURNING id, tenant_id, course_id, student_id, auto_total::float8 AS auto_total, COALESCE(override_total::float8, 0)::float8 AS override_total, is_overridden, false::boolean AS is_locked, updated_at
+RETURNING tenant_id, course_id, student_id, auto_total::float8 AS auto_total, COALESCE(override_total::float8, 0)::float8 AS override_total, (override_total IS NOT NULL)::boolean AS is_overridden, false::boolean AS is_locked, updated_at
 `
 
 type UpsertCourseGradeParams struct {
-	ID        int64  `json:"id"`
 	TenantID  int64  `json:"tenant_id"`
 	CourseID  int64  `json:"course_id"`
 	StudentID int64  `json:"student_id"`
-	Column5   string `json:"column_5"`
+	Column4   string `json:"column_4"`
 }
 
 type UpsertCourseGradeRow struct {
-	ID            int64              `json:"id"`
 	TenantID      int64              `json:"tenant_id"`
 	CourseID      int64              `json:"course_id"`
 	StudentID     int64              `json:"student_id"`
@@ -4921,15 +4746,13 @@ type UpsertCourseGradeRow struct {
 
 func (q *Queries) UpsertCourseGrade(ctx context.Context, arg UpsertCourseGradeParams) (UpsertCourseGradeRow, error) {
 	row := q.db.QueryRow(ctx, upsertCourseGrade,
-		arg.ID,
 		arg.TenantID,
 		arg.CourseID,
 		arg.StudentID,
-		arg.Column5,
+		arg.Column4,
 	)
 	var i UpsertCourseGradeRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.CourseID,
 		&i.StudentID,
@@ -4943,33 +4766,39 @@ func (q *Queries) UpsertCourseGrade(ctx context.Context, arg UpsertCourseGradePa
 }
 
 const upsertCourseReview = `-- name: UpsertCourseReview :one
-INSERT INTO course_review (id, tenant_id, course_id, student_id, rating, comment, created_at)
-VALUES ($1, $2, $3, $4, $5, $6, now())
-ON CONFLICT (tenant_id, course_id, student_id) DO UPDATE SET rating = EXCLUDED.rating, comment = EXCLUDED.comment, created_at = now()
-RETURNING id, tenant_id, course_id, student_id, rating, comment, created_at
+UPDATE course_member
+SET review_rating = $4, review_comment = $5, reviewed_at = COALESCE(reviewed_at, now())
+WHERE tenant_id = $1 AND course_id = $2 AND student_id = $3
+RETURNING tenant_id, course_id, student_id, review_rating AS rating, review_comment AS comment, reviewed_at AS created_at
 `
 
 type UpsertCourseReviewParams struct {
-	ID        int64       `json:"id"`
-	TenantID  int64       `json:"tenant_id"`
-	CourseID  int64       `json:"course_id"`
-	StudentID int64       `json:"student_id"`
-	Rating    int16       `json:"rating"`
-	Comment   pgtype.Text `json:"comment"`
+	TenantID      int64       `json:"tenant_id"`
+	CourseID      int64       `json:"course_id"`
+	StudentID     int64       `json:"student_id"`
+	ReviewRating  pgtype.Int2 `json:"review_rating"`
+	ReviewComment pgtype.Text `json:"review_comment"`
 }
 
-func (q *Queries) UpsertCourseReview(ctx context.Context, arg UpsertCourseReviewParams) (CourseReview, error) {
+type UpsertCourseReviewRow struct {
+	TenantID  int64              `json:"tenant_id"`
+	CourseID  int64              `json:"course_id"`
+	StudentID int64              `json:"student_id"`
+	Rating    pgtype.Int2        `json:"rating"`
+	Comment   pgtype.Text        `json:"comment"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) UpsertCourseReview(ctx context.Context, arg UpsertCourseReviewParams) (UpsertCourseReviewRow, error) {
 	row := q.db.QueryRow(ctx, upsertCourseReview,
-		arg.ID,
 		arg.TenantID,
 		arg.CourseID,
 		arg.StudentID,
-		arg.Rating,
-		arg.Comment,
+		arg.ReviewRating,
+		arg.ReviewComment,
 	)
-	var i CourseReview
+	var i UpsertCourseReviewRow
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.CourseID,
 		&i.StudentID,
@@ -4981,18 +4810,17 @@ func (q *Queries) UpsertCourseReview(ctx context.Context, arg UpsertCourseReview
 }
 
 const upsertLessonProgress = `-- name: UpsertLessonProgress :one
-INSERT INTO lesson_progress (id, tenant_id, lesson_id, student_id, status, video_pos, duration_sec, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+INSERT INTO lesson_progress (tenant_id, lesson_id, student_id, status, video_pos, duration_sec, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, now())
 ON CONFLICT (tenant_id, lesson_id, student_id) DO UPDATE
 SET status = GREATEST(lesson_progress.status, EXCLUDED.status),
     video_pos = EXCLUDED.video_pos,
     duration_sec = lesson_progress.duration_sec + EXCLUDED.duration_sec,
     updated_at = now()
-RETURNING id, tenant_id, lesson_id, student_id, status, video_pos, duration_sec, updated_at
+RETURNING tenant_id, lesson_id, student_id, status, video_pos, duration_sec, updated_at
 `
 
 type UpsertLessonProgressParams struct {
-	ID          int64       `json:"id"`
 	TenantID    int64       `json:"tenant_id"`
 	LessonID    int64       `json:"lesson_id"`
 	StudentID   int64       `json:"student_id"`
@@ -5003,7 +4831,6 @@ type UpsertLessonProgressParams struct {
 
 func (q *Queries) UpsertLessonProgress(ctx context.Context, arg UpsertLessonProgressParams) (LessonProgress, error) {
 	row := q.db.QueryRow(ctx, upsertLessonProgress,
-		arg.ID,
 		arg.TenantID,
 		arg.LessonID,
 		arg.StudentID,
@@ -5013,7 +4840,6 @@ func (q *Queries) UpsertLessonProgress(ctx context.Context, arg UpsertLessonProg
 	)
 	var i LessonProgress
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.LessonID,
 		&i.StudentID,
@@ -5026,14 +4852,13 @@ func (q *Queries) UpsertLessonProgress(ctx context.Context, arg UpsertLessonProg
 }
 
 const upsertSubmissionDraft = `-- name: UpsertSubmissionDraft :one
-INSERT INTO submission_draft (id, tenant_id, assignment_id, student_id, content, updated_at)
-VALUES ($1, $2, $3, $4, $5, now())
+INSERT INTO submission_draft (tenant_id, assignment_id, student_id, content, updated_at)
+VALUES ($1, $2, $3, $4, now())
 ON CONFLICT (tenant_id, assignment_id, student_id) DO UPDATE SET content = EXCLUDED.content, updated_at = now()
-RETURNING id, tenant_id, assignment_id, student_id, content, updated_at
+RETURNING tenant_id, assignment_id, student_id, content, updated_at
 `
 
 type UpsertSubmissionDraftParams struct {
-	ID           int64  `json:"id"`
 	TenantID     int64  `json:"tenant_id"`
 	AssignmentID int64  `json:"assignment_id"`
 	StudentID    int64  `json:"student_id"`
@@ -5042,7 +4867,6 @@ type UpsertSubmissionDraftParams struct {
 
 func (q *Queries) UpsertSubmissionDraft(ctx context.Context, arg UpsertSubmissionDraftParams) (SubmissionDraft, error) {
 	row := q.db.QueryRow(ctx, upsertSubmissionDraft,
-		arg.ID,
 		arg.TenantID,
 		arg.AssignmentID,
 		arg.StudentID,
@@ -5050,7 +4874,6 @@ func (q *Queries) UpsertSubmissionDraft(ctx context.Context, arg UpsertSubmissio
 	)
 	var i SubmissionDraft
 	err := row.Scan(
-		&i.ID,
 		&i.TenantID,
 		&i.AssignmentID,
 		&i.StudentID,

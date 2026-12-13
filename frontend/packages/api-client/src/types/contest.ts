@@ -71,6 +71,9 @@ export interface Contest {
   end_at: string
   freeze_minutes: number
   status: ContestStatus
+  safety_paused: boolean
+  safety_pause_started_at?: string
+  safety_pause_reason?: string
   created_at: string
   updated_at: string
 }
@@ -87,8 +90,15 @@ export interface ContestRequest {
   freeze_minutes: number
 }
 
+export interface ContestSafetyResolutionRequest {
+  mode: 'compensate' | 'replay'
+}
+
+export interface ContestSafetyNotificationRetryResult {
+  retried_count: number
+}
+
 export interface ContestProblem {
-  id: SnowflakeID
   contest_id: SnowflakeID
   title?: string
   item_code: string
@@ -122,17 +132,13 @@ export interface ContestTeam {
   name: string
   invite_code?: string
   status: TeamStatus
-  created_at: string
   members: TeamMember[]
 }
 
 interface TeamMember {
-  id: SnowflakeID
-  team_id: SnowflakeID
   account_id: SnowflakeID
   member_tenant_id: SnowflakeID
   is_leader: boolean
-  joined_at: string
 }
 
 export interface SignupRequest {
@@ -146,7 +152,7 @@ export interface JoinTeamRequest {
 export interface ContestSubmission {
   id: SnowflakeID
   contest_id: SnowflakeID
-  problem_id: SnowflakeID
+  problem_seq: number
   team_id: SnowflakeID
   submitter_id: SnowflakeID
   content_ref: Record<string, unknown>
@@ -180,7 +186,7 @@ export interface EnvSummary {
 }
 
 export interface BattleEntryRequest {
-  problem_id: SnowflakeID
+  problem_seq: number
   sandbox_id: SnowflakeID
   role: BattleRole
 }
@@ -188,7 +194,7 @@ export interface BattleEntryRequest {
 export interface BattleEntry {
   id: SnowflakeID
   contest_id: SnowflakeID
-  problem_id: SnowflakeID
+  problem_seq: number
   team_id: SnowflakeID
   role: BattleRole
   artifact_ref: string
@@ -201,7 +207,7 @@ export interface BattleEntry {
 export interface BattleMatch {
   id: SnowflakeID
   contest_id: SnowflakeID
-  problem_id: SnowflakeID
+  problem_seq: number
   entry_a_id: SnowflakeID
   entry_b_id: SnowflakeID
   source_ref: string
@@ -282,7 +288,7 @@ export interface BattleReplayArchive {
 
 interface BattleReplayInitialState {
   contest_id: SnowflakeID
-  problem_id: SnowflakeID
+  problem_seq: number
   battle_rule: BattleRule
   entry_a: BattleReplayEntryState
   entry_b: BattleReplayEntryState
@@ -328,11 +334,9 @@ export interface LadderRank {
   solved_count: number
   last_solve_at?: string
   rank: number
-  updated_at: string
 }
 
 export interface ResultSnapshot {
-  id: SnowflakeID
   tenant_id?: SnowflakeID
   contest_id: SnowflakeID
   final_ranking: LadderSnapshotEntry[]
@@ -347,7 +351,6 @@ interface LadderSnapshotEntry {
   solved_count: number
   last_solve_at?: string
   rank: number
-  updated_at: string
 }
 
 export interface CheatRecordRequest {

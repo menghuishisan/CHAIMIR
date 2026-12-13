@@ -11,7 +11,7 @@ import (
 
 // CreateBackupRecord 写入真实运维备份执行结果。
 func (t *txStore) CreateBackupRecord(ctx context.Context, id int64, req BackupRecordCreate) (BackupRecordDTO, error) {
-	row, err := t.q.CreateBackupRecord(ctx, sqlcgen.CreateBackupRecordParams{ID: id, Type: req.Type, StorageRef: req.StorageRef, SizeBytes: req.SizeBytes, Status: req.Status, StartedAt: timex.RequiredTimestamptz(req.StartedAt), FinishedAt: timex.RequiredTimestamptz(req.FinishedAt)})
+	row, err := t.q.CreateBackupRecord(ctx, sqlcgen.CreateBackupRecordParams{ID: id, StorageRef: req.StorageRef, SizeBytes: req.SizeBytes, Status: req.Status, StartedAt: timex.RequiredTimestamptz(req.StartedAt), FinishedAt: timex.RequiredTimestamptz(req.FinishedAt)})
 	if err != nil {
 		return BackupRecordDTO{}, err
 	}

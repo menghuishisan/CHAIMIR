@@ -25,8 +25,10 @@ upstream:
 data_driven: true
 capabilities:
   provides:
-    - judger
-    - fisco-contract-testcase-runner
+    - name: judger
+      version: "1"
+    - name: fisco-contract-testcase-runner
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

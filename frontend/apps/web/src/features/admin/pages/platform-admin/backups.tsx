@@ -21,7 +21,7 @@ import {
 } from '../../../../hooks'
 import { segmentCounts } from '../../../../utils/facets'
 import { formatDateTimeSeconds, formatDuration, formatFileSize } from '../../../../utils/formatters'
-import { backupStatusLabel, backupTypeLabel } from '../../../../utils/labels/admin'
+import { backupStatusLabel } from '../../../../utils/labels/admin'
 import { backupFreshness } from '../../backupFreshness'
 import { backupStatusTone } from '../../statusPresentation'
 
@@ -66,11 +66,6 @@ export default function PlatformBackupsPage() {
           {formatDateTimeSeconds(record.started_at)}
         </span>
       ),
-    },
-    {
-      key: 'type',
-      header: '类型',
-      render: (record) => <span className="text-ink">{backupTypeLabel(record.type)}</span>,
     },
     {
       key: 'status',
@@ -139,7 +134,7 @@ export default function PlatformBackupsPage() {
               // <md 换行卡:开始时间一行;类型、耗时与大小一行;状态在右
               mobileCard={(item) => ({
                 title: formatDateTimeSeconds(item.started_at),
-                meta: `${backupTypeLabel(item.type)} · ${durationText(item)}${item.status === BackupStatus.SUCCEEDED ? ` · ${formatFileSize(item.size_bytes)}` : ''}`,
+                meta: `${durationText(item)}${item.status === BackupStatus.SUCCEEDED ? ` · ${formatFileSize(item.size_bytes)}` : ''}`,
                 badge: (
                   <StatusIndicator
                     tone={backupStatusTone(item.status)}

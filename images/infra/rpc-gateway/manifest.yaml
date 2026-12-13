@@ -18,9 +18,12 @@ description: DApp 多节点 RPC 网关教学镜像。
 source:
   type: thin-wrapper
 upstream:
-  image: envoyproxy/envoy:v1.32.3
-  version: v1.32.3
-  digest: sha256:127e33c48c60be9a148cf9256d52e734ceda28aa344145023933116c7e524beb
+  image: envoyproxy/envoy:v1.40.2
+  version: v1.40.2
+  digest: sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
+  runtime_packages:
+    - apt=2.4.15ubuntu0.1
+    - libapt-pkg6.0=2.4.15ubuntu0.1
   reuse_policy: thin-wrapper
 env_keys:
   config:
@@ -29,10 +32,15 @@ env_keys:
 data_driven: true
 capabilities:
   provides:
-    - rpc-gateway
-    - evm-json-rpc
+    - name: rpc-gateway
+      version: "1"
+    - name: evm-json-rpc
+      version: "1"
+      operations: [eth_blockNumber, eth_call, eth_chainId, eth_estimateGas, eth_gasPrice, eth_getBalance, eth_getBlockByHash, eth_getBlockByNumber, eth_getCode, eth_getLogs, eth_getStorageAt, eth_getTransactionByHash, eth_getTransactionCount, eth_getTransactionReceipt, eth_sendRawTransaction]
   requires:
-    - evm-json-rpc
+    - name: evm-json-rpc
+      version: "1"
+      operations: [eth_blockNumber, eth_call, eth_chainId, eth_estimateGas, eth_gasPrice, eth_getBalance, eth_getBlockByHash, eth_getBlockByNumber, eth_getCode, eth_getLogs, eth_getStorageAt, eth_getTransactionByHash, eth_getTransactionCount, eth_getTransactionReceipt, eth_sendRawTransaction]
   conflicts: []
   cardinality: many
   placement: sandbox
@@ -77,7 +85,7 @@ infra:
             protocol: TCP
   bindings:
     - name: upstream
-      capability: evm-json-rpc
+      capability: {name: evm-json-rpc, version: "1", operations: [eth_blockNumber, eth_call, eth_chainId, eth_estimateGas, eth_gasPrice, eth_getBalance, eth_getBlockByHash, eth_getBlockByNumber, eth_getCode, eth_getLogs, eth_getStorageAt, eth_getTransactionByHash, eth_getTransactionCount, eth_getTransactionReceipt, eth_sendRawTransaction]}
       source_component: infra
       endpoint: rpc
       protocol: HTTP

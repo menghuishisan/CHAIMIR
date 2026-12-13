@@ -17,11 +17,11 @@ func (t *txStore) CreateLevelConfig(ctx context.Context, id, tenantID int64, req
 	if err != nil {
 		return LevelConfigDTO{}, err
 	}
-	warnings, err := jsonx.AnyBytes(req.WarningRules, apperr.ErrGradeConfigInvalid)
+	minGPA, err := pgtypex.NumericFloat64(req.WarningRules.MinGPA)
 	if err != nil {
 		return LevelConfigDTO{}, err
 	}
-	row, err := t.q.CreateLevelConfig(ctx, sqlcgen.CreateLevelConfigParams{ID: id, TenantID: tenantID, Name: req.Name, Mapping: mapping, WarningRules: warnings, IsDefault: req.IsDefault})
+	row, err := t.q.CreateLevelConfig(ctx, sqlcgen.CreateLevelConfigParams{ID: id, TenantID: tenantID, Name: req.Name, Mapping: mapping, FailCount: req.WarningRules.FailCount, MinGpa: minGPA, IsDefault: req.IsDefault})
 	if err != nil {
 		return LevelConfigDTO{}, err
 	}
@@ -56,7 +56,7 @@ func (t *txStore) GetDefaultLevelConfig(ctx context.Context) (LevelConfigDTO, er
 
 // LockGradeLevelDefaultScope 串行化当前租户默认等级切换。
 func (t *txStore) LockGradeLevelDefaultScope(ctx context.Context, lockKey int64) error {
-	return t.q.LockGradeLevelDefaultScope(ctx, lockKey)
+	return t.q.LockGradeConfigScope(ctx, lockKey)
 }
 
 // ClearDefaultLevelConfigs 清除当前租户既有默认等级标记。
@@ -70,11 +70,11 @@ func (t *txStore) UpdateLevelConfig(ctx context.Context, id int64, req LevelConf
 	if err != nil {
 		return LevelConfigDTO{}, err
 	}
-	warnings, err := jsonx.AnyBytes(req.WarningRules, apperr.ErrGradeConfigInvalid)
+	minGPA, err := pgtypex.NumericFloat64(req.WarningRules.MinGPA)
 	if err != nil {
 		return LevelConfigDTO{}, err
 	}
-	row, err := t.q.UpdateLevelConfig(ctx, sqlcgen.UpdateLevelConfigParams{ID: id, Name: req.Name, Mapping: mapping, WarningRules: warnings, IsDefault: req.IsDefault})
+	row, err := t.q.UpdateLevelConfig(ctx, sqlcgen.UpdateLevelConfigParams{ID: id, Name: req.Name, Mapping: mapping, FailCount: req.WarningRules.FailCount, MinGpa: minGPA, IsDefault: req.IsDefault})
 	if err != nil {
 		return LevelConfigDTO{}, err
 	}
@@ -83,19 +83,19 @@ func (t *txStore) UpdateLevelConfig(ctx context.Context, id int64, req LevelConf
 
 // UpdateDefaultWarningRules 只更新默认配置的预警字段，保留其余配置。
 func (t *txStore) UpdateDefaultWarningRules(ctx context.Context, rules WarningRules) (WarningRules, error) {
-	warnings, err := jsonx.AnyBytes(rules, apperr.ErrGradeConfigInvalid)
+	minGPA, err := pgtypex.NumericFloat64(rules.MinGPA)
 	if err != nil {
 		return WarningRules{}, err
 	}
-	row, err := t.q.UpdateDefaultWarningRules(ctx, warnings)
+	row, err := t.q.UpdateDefaultWarningRules(ctx, sqlcgen.UpdateDefaultWarningRulesParams{FailCount: rules.FailCount, MinGpa: minGPA})
 	if err != nil {
 		return WarningRules{}, err
 	}
-	var out WarningRules
-	if err := jsonx.DecodeStrictKnownFields(row, &out); err != nil {
+	value, err := pgtypex.NumericValue(row.MinGpa)
+	if err != nil {
 		return WarningRules{}, apperr.ErrGradeConfigInvalid.WithCause(err)
 	}
-	return out, nil
+	return WarningRules{FailCount: row.FailCount, MinGPA: value}, nil
 }
 
 // CreateSemester 创建学期。
@@ -112,7 +112,7 @@ func (t *txStore) CreateSemester(ctx context.Context, id, tenantID int64, req Se
 	if err != nil {
 		return SemesterDTO{}, err
 	}
-	return semesterDTO(row), nil
+	return semesterDTO(row.ID, row.TenantID, row.Name, row.StartDate, row.EndDate, row.IsCurrent), nil
 }
 
 // ListSemesters 查询学期列表。
@@ -123,14 +123,14 @@ func (t *txStore) ListSemesters(ctx context.Context) ([]SemesterDTO, error) {
 	}
 	out := make([]SemesterDTO, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, semesterDTO(row))
+		out = append(out, semesterDTO(row.ID, row.TenantID, row.Name, row.StartDate, row.EndDate, row.IsCurrent))
 	}
 	return out, nil
 }
 
-// LockSemesterCurrentScope 串行化租户内学期区间校验、创建与当前标记切换。
+// LockSemesterCurrentScope 串行化租户内当前学期标记切换。
 func (t *txStore) LockSemesterCurrentScope(ctx context.Context, lockKey int64) error {
-	return t.q.LockSemesterCurrentScope(ctx, lockKey)
+	return t.q.LockGradeConfigScope(ctx, lockKey)
 }
 
 // ClearCurrentSemesters 清除当前租户既有当前学期标记。
@@ -144,5 +144,5 @@ func (t *txStore) GetCurrentSemester(ctx context.Context) (SemesterDTO, error) {
 	if err != nil {
 		return SemesterDTO{}, err
 	}
-	return semesterDTO(row), nil
+	return semesterDTO(row.ID, row.TenantID, row.Name, row.StartDate, row.EndDate, row.IsCurrent), nil
 }

@@ -52,8 +52,8 @@ func (s *Service) CreateItem(ctx context.Context, actor auditActorSnapshot, req 
 	if err := actor.validate(id); err != nil {
 		return ItemSnapshotDTO{}, err
 	}
-	item := ItemWithBody{Item: Item{ID: s.ids.Generate(), TenantID: id.TenantID, Code: req.Code, Version: req.Version, Type: req.Type, Title: req.Title, CategoryID: req.CategoryID.Int64(), Difficulty: req.Difficulty, Tags: req.Tags, KnowledgePoints: req.KnowledgePoints, AuthorID: id.AccountID, AuthorType: AuthorTeacher, Visibility: req.Visibility, Status: StatusDraft}, Body: body, SensitiveFields: req.SensitiveFields}
-	item.VersionHash, err = versionHash(item.Item, item.Body, item.SensitiveFields)
+	item := ItemWithBody{ID: s.ids.Generate(), TenantID: id.TenantID, Code: req.Code, Version: req.Version, Type: req.Type, Title: req.Title, CategoryID: req.CategoryID.Int64(), Difficulty: req.Difficulty, Tags: req.Tags, KnowledgePoints: req.KnowledgePoints, AuthorID: id.AccountID, AuthorType: AuthorTeacher, Visibility: req.Visibility, Status: StatusDraft, Body: body, SensitiveFields: req.SensitiveFields}
+	item.VersionHash, err = VersionHash(item.Item, item.Body, item.SensitiveFields)
 	if err != nil {
 		return ItemSnapshotDTO{}, apperr.ErrContentBodyInvalid.WithCause(err)
 	}
@@ -185,7 +185,7 @@ func (s *Service) UpdateDraftItem(ctx context.Context, actor auditActorSnapshot,
 		}
 		current.Body = body
 		current.SensitiveFields = req.SensitiveFields
-		current.VersionHash, err = versionHash(current.Item, current.Body, current.SensitiveFields)
+		current.VersionHash, err = VersionHash(current.Item, current.Body, current.SensitiveFields)
 		if err != nil {
 			return apperr.ErrContentBodyInvalid.WithCause(err)
 		}
@@ -332,7 +332,7 @@ func (s *Service) CreateNewVersion(ctx context.Context, actor auditActorSnapshot
 		if err != nil {
 			return err
 		}
-		source.VersionHash, err = versionHash(source.Item, source.Body, source.SensitiveFields)
+		source.VersionHash, err = VersionHash(source.Item, source.Body, source.SensitiveFields)
 		if err != nil {
 			return apperr.ErrContentBodyInvalid.WithCause(err)
 		}

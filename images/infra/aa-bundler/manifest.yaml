@@ -42,9 +42,11 @@ secrets_required:
 data_driven: true
 capabilities:
   provides:
-    - erc4337-bundler
+    - name: erc4337-bundler
+      version: "1"
   requires:
-    - evm-json-rpc
+    - name: evm-json-rpc
+      version: "1"
   conflicts: []
   cardinality: one
   placement: sandbox
@@ -114,7 +116,7 @@ infra:
             protocol: TCP
   bindings:
     - name: execution_chain
-      capability: evm-json-rpc
+      capability: {name: evm-json-rpc, version: "1"}
       source_component: infra
       endpoint: rpc
       protocol: HTTP

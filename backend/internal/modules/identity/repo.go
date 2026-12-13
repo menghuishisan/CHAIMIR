@@ -44,14 +44,14 @@ type TxStore interface {
 	ListTenants(ctx context.Context, query TenantListQuery) ([]Tenant, error)
 	CountTenantsByStatus(ctx context.Context, keyword string) (pagex.FacetGroup, error)
 	CreateTenant(ctx context.Context, input CreateTenantInput) (Tenant, error)
-	CreateTenantProvisionOutbox(ctx context.Context, item TenantProvisionOutbox) error
+	CreateTenantProvisionOutbox(ctx context.Context, tenantID int64, traceID string) error
 	ClaimTenantProvisionOutbox(ctx context.Context, maxAttempts int32, lease time.Duration) (TenantProvisionOutbox, error)
-	MarkTenantProvisionOutboxPublished(ctx context.Context, id int64, leaseToken string) error
-	MarkTenantProvisionOutboxFailed(ctx context.Context, id int64, lastError, leaseToken string, maxAttempts int32, retryDelay time.Duration) error
+	MarkTenantProvisionOutboxPublished(ctx context.Context, tenantID int64, leaseToken string) error
+	MarkTenantProvisionOutboxFailed(ctx context.Context, tenantID int64, lastError, leaseToken string, maxAttempts int32, retryDelay time.Duration) error
 	UpdateTenantConfig(ctx context.Context, input UpdateTenantConfigInput) (Tenant, error)
 	UpdateTenantStatus(ctx context.Context, input UpdateTenantStatusInput) (Tenant, error)
-	CreateTenantApplication(ctx context.Context, input CreateApplicationRequest, id int64) (TenantApplication, error)
-	HasPendingTenantApplication(ctx context.Context, phone, email string) (bool, error)
+	CreateTenantApplication(ctx context.Context, input TenantApplicationInput, id int64) (TenantApplication, error)
+	HasPendingTenantApplication(ctx context.Context, phoneHash, emailHash []byte) (bool, error)
 	GetTenantApplication(ctx context.Context, id int64) (TenantApplication, error)
 	ListTenantApplications(ctx context.Context, status int16) ([]TenantApplication, error)
 	ApproveTenantApplication(ctx context.Context, id, reviewerID, tenantID int64) (TenantApplication, error)
@@ -62,44 +62,46 @@ type TxStore interface {
 	LockSchoolAdministrationScope(ctx context.Context, tenantID int64) error
 	BatchGetAccounts(ctx context.Context, ids []int64) ([]Account, error)
 	PlatformAccountNames(ctx context.Context, ids []int64) (map[int64]string, error)
-	ListAccountsByPhoneHash(ctx context.Context, phoneHash string) ([]LoginCandidate, error)
-	GetAccountByPhoneHash(ctx context.Context, tenantID int64, phoneHash string) (Account, error)
+	ListAccountsByPhoneHash(ctx context.Context, phoneHash []byte) ([]LoginCandidate, error)
+	GetAccountByPhoneHash(ctx context.Context, tenantID int64, phoneHash []byte) (Account, error)
 	GetAccountByNo(ctx context.Context, no string) (Account, error)
 	ListAccounts(ctx context.Context, query AccountQuery) ([]Account, error)
 	CountAccountsByStatus(ctx context.Context, query AccountQuery) (pagex.FacetGroup, error)
 	ListClassStudents(ctx context.Context, tenantID, classID int64, page, size int) ([]Account, int64, error)
 	UpdateAccountEditable(ctx context.Context, tenantID, accountID int64, req UpdateAccountRequest) (Account, error)
-	UpdateAccountStatus(ctx context.Context, accountID, tenantID int64, status int16, deleted bool) (Account, error)
+	UpdateAccountStatus(ctx context.Context, accountID, tenantID int64, status int16) (Account, error)
 	UpdateAccountPassword(ctx context.Context, accountID, tenantID int64, passwordHash string, mustChange bool, status int16) (Account, error)
 	ActivateSSOAccount(ctx context.Context, accountID, tenantID int64) (Account, error)
-	UpdateAccountPhone(ctx context.Context, tenantID, accountID int64, phoneEnc []byte, phoneHash string) (Account, error)
+	UpdateAccountPhone(ctx context.Context, tenantID, accountID int64, phoneEnc, phoneHash []byte) (Account, error)
 	RecordPasswordFailure(ctx context.Context, accountID, tenantID int64, maxFailures int16, lockedUntil *time.Time) error
 	ClearPasswordFailure(ctx context.Context, accountID, tenantID int64) error
-	GrantRole(ctx context.Context, tenantID, accountID int64, role int16, roleID int64) error
-	RevokeRole(ctx context.Context, tenantID, accountID int64, role int16) error
-	CountActiveRoleAccounts(ctx context.Context, tenantID int64, role int16) (int64, error)
+	SetSchoolAdmin(ctx context.Context, tenantID, accountID int64, enabled bool) error
+	CountActiveSchoolAdmins(ctx context.Context, tenantID int64) (int64, error)
 	RevokeAccountSessions(ctx context.Context, tenantID, accountID int64) error
 	RevokeOtherAccountSessions(ctx context.Context, tenantID, accountID, keepSessionID int64) error
 	CreateAuthSession(ctx context.Context, input CreateSessionInput) (AuthSession, error)
-	GetAuthSessionByRefreshHash(ctx context.Context, hash string) (AuthSession, error)
+	GetAuthSessionByRefreshHash(ctx context.Context, hash []byte) (AuthSession, error)
 	GetAuthSessionByID(ctx context.Context, tenantID, sessionID int64) (AuthSession, error)
 	GetActiveAuthSessionByLogin(ctx context.Context, tenantID, accountID, loginID int64) (AuthSession, error)
 	ListAuthSessionsByAccount(ctx context.Context, tenantID, accountID int64) ([]AuthSession, error)
 	RevokeAuthSession(ctx context.Context, tenantID, sessionID int64) error
 	CreatePlatformAuthSession(ctx context.Context, input CreatePlatformSessionInput) (PlatformAuthSession, error)
-	GetPlatformAuthSessionByRefreshHash(ctx context.Context, hash string) (PlatformAuthSession, error)
+	GetPlatformAuthSessionByRefreshHash(ctx context.Context, hash []byte) (PlatformAuthSession, error)
 	GetPlatformAuthSessionByID(ctx context.Context, sessionID int64) (PlatformAuthSession, error)
 	ListPlatformAuthSessionsByAdmin(ctx context.Context, platformAdminID int64) ([]PlatformAuthSession, error)
 	RevokePlatformSessions(ctx context.Context, platformAdminID int64) error
 	RevokeOtherPlatformSessions(ctx context.Context, platformAdminID, keepSessionID int64) error
 	RevokePlatformAuthSession(ctx context.Context, sessionID int64) error
 	CreateSMSCode(ctx context.Context, input CreateSMSCodeInput) (SMSCode, error)
-	GetLatestSMSCode(ctx context.Context, tenantID int64, phoneHash string, scene int16) (SMSCode, error)
-	MarkSMSCodeUsed(ctx context.Context, tenantID, id int64) error
-	IncrementSMSVerifyAttempts(ctx context.Context, tenantID, id int64) error
+	GetSMSCode(ctx context.Context, tenantID int64, phoneHash []byte, scene int16) (SMSCode, error)
+	ConsumeSMSCode(ctx context.Context, tenantID int64, phoneHash []byte, scene int16) (int64, error)
+	IncrementSMSVerifyAttempts(ctx context.Context, tenantID int64, phoneHash []byte, scene int16) error
+	DeleteExpiredSMSCodes(ctx context.Context, batchSize int32) (int64, error)
 	CreateActivationCode(ctx context.Context, input CreateActivationInput) (ActivationCode, error)
-	GetActivationCodeByHash(ctx context.Context, codeHash string) (ActivationCode, error)
-	UseActivationCode(ctx context.Context, tenantID, id int64) error
+	GetActivationCodeByHash(ctx context.Context, codeHash []byte) (ActivationCode, error)
+	ConsumeActivationCode(ctx context.Context, tenantID, accountID int64, codeHash []byte) (int64, error)
+	DeleteActivationCodesForAccount(ctx context.Context, tenantID, accountID int64) error
+	DeleteExpiredActivationCodes(ctx context.Context, batchSize int32) (int64, error)
 	UpsertSSOConfig(ctx context.Context, input UpsertSSOInput) (SSOConfig, error)
 	GetSSOConfig(ctx context.Context, tenantID int64, typ int16) (SSOConfig, error)
 	ListSSOConfigs(ctx context.Context, tenantID int64) ([]SSOConfig, error)
@@ -107,8 +109,7 @@ type TxStore interface {
 	GetImportPreview(ctx context.Context, tenantID, operatorID, id int64) (ImportPreview, error)
 	ListPendingImportPreviews(ctx context.Context, tenantID, operatorID int64, targetType int16, page, size int) ([]ImportPreview, int64, error)
 	DiscardImportPreview(ctx context.Context, tenantID, operatorID, id int64) error
-	MarkImportPreviewSubmitted(ctx context.Context, tenantID, operatorID, id int64) error
-	CreateImportBatch(ctx context.Context, input CreateImportBatchInput) (ImportBatch, error)
+	CompleteImportBatch(ctx context.Context, input CompleteImportBatchInput) (ImportBatch, error)
 	ListImportBatches(ctx context.Context, tenantID int64) ([]ImportBatch, error)
 	WriteAudit(ctx context.Context, input WriteAuditInput) error
 	QueryAuditLogs(ctx context.Context, query AuditQueryInput) ([]AuditLogRow, error)
@@ -134,7 +135,6 @@ type TxStore interface {
 	ArchiveStudentAccountsByEnrollmentYear(ctx context.Context, tenantID int64, enrollmentYear int16) error
 	RevokeStudentSessionsByEnrollmentYear(ctx context.Context, tenantID int64, enrollmentYear int16) error
 	PromoteClasses(ctx context.Context, tenantID int64, classIDs []int64, targetYear int16) (int64, error)
-	PromoteClassStudentProfiles(ctx context.Context, tenantID int64, classIDs []int64, targetYear int16) error
 }
 
 // store 使用 platform/db 统一事务入口实现 identity 自有表访问。

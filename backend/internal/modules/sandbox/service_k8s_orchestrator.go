@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -253,7 +254,7 @@ func (o *K8sOrchestrator) cleanupSupersededSnapshots(ctx context.Context, sb San
 	for index := range snapshots.Items {
 		snapshot := &snapshots.Items[index]
 		domain := snapshot.GetLabels()["chaimir.io/volume"]
-		desired := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Name: snapshot.GetName(), Namespace: sb.Namespace, Labels: managed}}
+		desired := &metav1.PartialObjectMetadata{Name: snapshot.GetName(), Namespace: sb.Namespace, Labels: managed}
 		if platformk8s.VerifyManagedLabels(snapshot, desired) != nil || domain == "" {
 			continue
 		}
@@ -473,9 +474,9 @@ func (o *K8sOrchestrator) PrepareWorkspaceArchive(ctx context.Context, plan Crea
 	if err != nil {
 		return fmt.Errorf("读取原工作区卷失败: %w", err)
 	}
-	expectedPVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: VolumeDomainWorkspace, Labels: map[string]string{
+	expectedPVC := &corev1.PersistentVolumeClaim{Name: VolumeDomainWorkspace, Labels: map[string]string{
 		"app": "chaimir", "module": "sandbox", "chaimir.io/sandbox-id": ids.Format(plan.Sandbox.ID), "chaimir.io/volume": VolumeDomainWorkspace,
-	}}}
+	}}
 	if err := platformk8s.VerifyManagedLabels(pvc, expectedPVC); err != nil {
 		return err
 	}
@@ -491,7 +492,7 @@ func (o *K8sOrchestrator) PrepareWorkspaceArchive(ctx context.Context, plan Crea
 	podName, containerName = splitExecTarget(workspaceArchiveExecTarget(plan.Sandbox))
 	automount, serviceLinks := false, false
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: plan.Sandbox.Namespace, Labels: sandboxPodRoleLabels(plan.Sandbox, podName)},
+		Name: podName, Namespace: plan.Sandbox.Namespace, Labels: sandboxPodRoleLabels(plan.Sandbox, podName),
 		Spec: corev1.PodSpec{
 			AutomountServiceAccountToken: &automount, EnableServiceLinks: &serviceLinks,
 			ImagePullSecrets: imagePullSecrets(o.cfg.ImagePullSecretNames),
@@ -504,9 +505,8 @@ func (o *K8sOrchestrator) PrepareWorkspaceArchive(ctx context.Context, plan Crea
 				SecurityContext: containerSecurityContext(true),
 				VolumeMounts:    []corev1.VolumeMount{{Name: VolumeDomainWorkspace, MountPath: workspace.directory, ReadOnly: true}},
 			}},
-			Volumes: []corev1.Volume{{Name: VolumeDomainWorkspace, VolumeSource: corev1.VolumeSource{
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: VolumeDomainWorkspace},
-			}}},
+			Volumes: []corev1.Volume{{Name: VolumeDomainWorkspace,
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: VolumeDomainWorkspace}}},
 		},
 	}
 	created, err := createOrVerifyPod(ctx, cs, pod)
@@ -526,8 +526,7 @@ func metricsUnavailableError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var statusErr *apierrors.StatusError
-	if errors.As(err, &statusErr) {
+	if statusErr, ok := errors.AsType[*apierrors.StatusError](err); ok {
 		details := statusErr.ErrStatus.Details
 		if details != nil && strings.EqualFold(details.Group, "metrics.k8s.io") {
 			return fmt.Errorf("%w: %w", errMetricsUnavailable, err)
@@ -1160,14 +1159,12 @@ func (o *K8sOrchestrator) applySandboxServiceAccount(ctx context.Context, cs kub
 	automount := false
 	refs := imagePullSecrets(o.cfg.ImagePullSecretNames)
 	sa := &corev1.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      sandboxWorkloadServiceAccount,
-			Namespace: plan.Sandbox.Namespace,
-			Labels: map[string]string{
-				"app":                   "chaimir",
-				"module":                "sandbox",
-				"chaimir.io/sandbox-id": ids.Format(plan.Sandbox.ID),
-			},
+		Name:      sandboxWorkloadServiceAccount,
+		Namespace: plan.Sandbox.Namespace,
+		Labels: map[string]string{
+			"app":                   "chaimir",
+			"module":                "sandbox",
+			"chaimir.io/sandbox-id": ids.Format(plan.Sandbox.ID),
 		},
 		AutomountServiceAccountToken: &automount,
 		ImagePullSecrets:             refs,
@@ -1292,7 +1289,7 @@ func (o *K8sOrchestrator) applyResourceQuota(ctx context.Context, cs kubernetes.
 // resourceQuotaForPlan 构造 Namespace 级资源硬限,避免工具 sidecar 被单容器默认 request 误拒。
 func (o *K8sOrchestrator) resourceQuotaForPlan(plan CreateSandboxPlan) *corev1.ResourceQuota {
 	return &corev1.ResourceQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "sandbox-quota", Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox)},
+		Name: "sandbox-quota", Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox),
 		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
 			corev1.ResourceRequestsCPU:    resource.MustParse(o.cfg.MaxCPU),
 			corev1.ResourceRequestsMemory: resource.MustParse(o.cfg.MaxMemory),
@@ -1306,7 +1303,7 @@ func (o *K8sOrchestrator) resourceQuotaForPlan(plan CreateSandboxPlan) *corev1.R
 // applyLimitRange 创建容器默认 requests/limits。
 func (o *K8sOrchestrator) applyLimitRange(ctx context.Context, cs kubernetes.Interface, plan CreateSandboxPlan) error {
 	lr := &corev1.LimitRange{
-		ObjectMeta: metav1.ObjectMeta{Name: "sandbox-limits", Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox)},
+		Name: "sandbox-limits", Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox),
 		Spec: corev1.LimitRangeSpec{Limits: []corev1.LimitRangeItem{{
 			Type: corev1.LimitTypeContainer,
 			Default: corev1.ResourceList{
@@ -1325,7 +1322,7 @@ func (o *K8sOrchestrator) applyLimitRange(ctx context.Context, cs kubernetes.Int
 // applyNetworkPolicies 创建默认拒绝、控制面入口和清单声明的同沙箱 Pod 互通策略。
 func (o *K8sOrchestrator) applyNetworkPolicies(ctx context.Context, cs kubernetes.Interface, plan CreateSandboxPlan) error {
 	deny := &netv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "sandbox-deny-all", Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox)},
+		Name: "sandbox-deny-all", Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox),
 		Spec: netv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{},
 			PolicyTypes: []netv1.PolicyType{netv1.PolicyTypeIngress, netv1.PolicyTypeEgress},
@@ -1381,11 +1378,9 @@ func createOrVerifyNetworkPolicy(ctx context.Context, cs kubernetes.Interface, d
 // dnsEgressPolicy 允许沙箱内 Pod 解析集群 Service DNS,但不放开其他出站目标。
 func (o *K8sOrchestrator) dnsEgressPolicy(sb Sandbox) *netv1.NetworkPolicy {
 	return &netv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "sandbox-allow-dns-egress",
-			Namespace: sb.Namespace,
-			Labels:    sandboxManagedLabels(sb),
-		},
+		Name:      "sandbox-allow-dns-egress",
+		Namespace: sb.Namespace,
+		Labels:    sandboxManagedLabels(sb),
 		Spec: netv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{},
 			PolicyTypes: []netv1.PolicyType{netv1.PolicyTypeEgress},
@@ -1439,7 +1434,7 @@ func (o *K8sOrchestrator) allowControlPlanePolicies(plan CreateSandboxPlan) []*n
 // controlPlaneIngressPolicy 构造控制面到单个 Pod 角色的最小入口策略。
 func (o *K8sOrchestrator) controlPlaneIngressPolicy(sb Sandbox, name, role string, ports []netv1.NetworkPolicyPort) *netv1.NetworkPolicy {
 	return &netv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: sb.Namespace, Labels: sandboxManagedLabels(sb)},
+		Name: name, Namespace: sb.Namespace, Labels: sandboxManagedLabels(sb),
 		Spec: netv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{MatchLabels: sandboxPodRoleLabels(sb, role)},
 			PolicyTypes: []netv1.PolicyType{netv1.PolicyTypeIngress},
@@ -1473,7 +1468,7 @@ func (o *K8sOrchestrator) allowSandboxPodLinkPolicies(plan CreateSandboxPlan) []
 // sandboxPodIngressPolicy 允许来源 Pod 访问目标 Pod 的声明端口。
 func sandboxPodIngressPolicy(plan CreateSandboxPlan, rule workload.NetworkRuleSpec, ports []netv1.NetworkPolicyPort) *netv1.NetworkPolicy {
 	return &netv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: networkPolicyRuleName("sandbox-allow", rule, "ingress"), Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox)},
+		Name: networkPolicyRuleName("sandbox-allow", rule, "ingress"), Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox),
 		Spec: netv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{MatchLabels: sandboxPodRoleLabels(plan.Sandbox, rule.To)},
 			PolicyTypes: []netv1.PolicyType{netv1.PolicyTypeIngress},
@@ -1488,7 +1483,7 @@ func sandboxPodIngressPolicy(plan CreateSandboxPlan, rule workload.NetworkRuleSp
 // sandboxPodEgressPolicy 允许来源 Pod 出站访问目标 Pod 的声明端口。
 func sandboxPodEgressPolicy(plan CreateSandboxPlan, rule workload.NetworkRuleSpec, ports []netv1.NetworkPolicyPort) *netv1.NetworkPolicy {
 	return &netv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: networkPolicyRuleName("sandbox-allow", rule, "egress"), Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox)},
+		Name: networkPolicyRuleName("sandbox-allow", rule, "egress"), Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox),
 		Spec: netv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{MatchLabels: sandboxPodRoleLabels(plan.Sandbox, rule.From)},
 			PolicyTypes: []netv1.PolicyType{netv1.PolicyTypeEgress},
@@ -1520,7 +1515,7 @@ func toolPodIngressPolicy(plan CreateSandboxPlan, tool Tool, rule workload.Netwo
 	fromRole := toolComponentPodName(tool.Code, rule.From)
 	toRole := toolNetworkRuleTargetRole(tool, rule.To)
 	return &netv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: networkPolicyRuleName("sandbox-allow-tool", workload.NetworkRuleSpec{Name: rule.Name, From: fromRole, To: toRole, Ports: rule.Ports}, "ingress"), Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox)},
+		Name: networkPolicyRuleName("sandbox-allow-tool", workload.NetworkRuleSpec{Name: rule.Name, From: fromRole, To: toRole, Ports: rule.Ports}, "ingress"), Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox),
 		Spec: netv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{MatchLabels: sandboxPodRoleLabels(plan.Sandbox, toRole)},
 			PolicyTypes: []netv1.PolicyType{netv1.PolicyTypeIngress},
@@ -1537,7 +1532,7 @@ func toolPodEgressPolicy(plan CreateSandboxPlan, tool Tool, rule workload.Networ
 	fromRole := toolComponentPodName(tool.Code, rule.From)
 	toRole := toolNetworkRuleTargetRole(tool, rule.To)
 	return &netv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: networkPolicyRuleName("sandbox-allow-tool", workload.NetworkRuleSpec{Name: rule.Name, From: fromRole, To: toRole, Ports: rule.Ports}, "egress"), Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox)},
+		Name: networkPolicyRuleName("sandbox-allow-tool", workload.NetworkRuleSpec{Name: rule.Name, From: fromRole, To: toRole, Ports: rule.Ports}, "egress"), Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox),
 		Spec: netv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{MatchLabels: sandboxPodRoleLabels(plan.Sandbox, fromRole)},
 			PolicyTypes: []netv1.PolicyType{netv1.PolicyTypeEgress},
@@ -1632,15 +1627,13 @@ func (o *K8sOrchestrator) applyWorkspacePVC(ctx context.Context, cs kubernetes.I
 
 func (o *K8sOrchestrator) volumeDomainPVC(plan CreateSandboxPlan, name string, source *corev1.TypedLocalObjectReference) *corev1.PersistentVolumeClaim {
 	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: plan.Sandbox.Namespace,
-			Labels: map[string]string{
-				"app":                   "chaimir",
-				"module":                "sandbox",
-				"chaimir.io/sandbox-id": ids.Format(plan.Sandbox.ID),
-				"chaimir.io/volume":     name,
-			},
+		Name:      name,
+		Namespace: plan.Sandbox.Namespace,
+		Labels: map[string]string{
+			"app":                   "chaimir",
+			"module":                "sandbox",
+			"chaimir.io/sandbox-id": ids.Format(plan.Sandbox.ID),
+			"chaimir.io/volume":     name,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
@@ -1885,11 +1878,9 @@ func (o *K8sOrchestrator) podFromSpec(plan CreateSandboxPlan, spec workload.PodS
 	automount := false
 	enableServiceLinks := false
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      spec.Name,
-			Namespace: plan.Sandbox.Namespace,
-			Labels:    sandboxPodRoleLabels(plan.Sandbox, spec.Name),
-		},
+		Name:      spec.Name,
+		Namespace: plan.Sandbox.Namespace,
+		Labels:    sandboxPodRoleLabels(plan.Sandbox, spec.Name),
 		Spec: corev1.PodSpec{
 			AutomountServiceAccountToken: &automount,
 			EnableServiceLinks:           &enableServiceLinks,
@@ -1923,11 +1914,9 @@ func (o *K8sOrchestrator) toolPodForPlan(plan CreateSandboxPlan, tool Tool, comp
 		return nil, err
 	}
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      podName,
-			Namespace: plan.Sandbox.Namespace,
-			Labels:    sandboxPodRoleLabels(plan.Sandbox, podName),
-		},
+		Name:      podName,
+		Namespace: plan.Sandbox.Namespace,
+		Labels:    sandboxPodRoleLabels(plan.Sandbox, podName),
 		Spec: corev1.PodSpec{
 			AutomountServiceAccountToken: &automount,
 			EnableServiceLinks:           &enableServiceLinks,
@@ -2046,7 +2035,7 @@ func podVolumesForPlan(plan CreateSandboxPlan, owner string, containers []corev1
 			seen[mount.Name] = struct{}{}
 			volume, declared := domains[volumeClaimName(owner, mount.Name)]
 			if !declared {
-				volume = corev1.Volume{Name: mount.Name, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+				volume = corev1.Volume{Name: mount.Name, EmptyDir: &corev1.EmptyDirVolumeSource{}}
 			}
 			volume.Name = mount.Name
 			volumes = append(volumes, volume)
@@ -2061,8 +2050,8 @@ func podVolumesForTool(plan CreateSandboxPlan, tool Tool, component workload.Com
 	seen := map[string]struct{}{}
 	if shouldMountWorkspace(component) {
 		volumes = append(volumes, corev1.Volume{
-			Name:         VolumeDomainWorkspace,
-			VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: VolumeDomainWorkspace}},
+			Name:                  VolumeDomainWorkspace,
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: VolumeDomainWorkspace},
 		})
 		seen[VolumeDomainWorkspace] = struct{}{}
 	}
@@ -2100,8 +2089,8 @@ func podVolumesForTool(plan CreateSandboxPlan, tool Tool, component workload.Com
 	}
 	for _, mount := range component.EphemeralMounts {
 		volumes = append(volumes, corev1.Volume{
-			Name:         toolEphemeralVolumeName(tool.Code, component.Name, mount.Name),
-			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			Name:     toolEphemeralVolumeName(tool.Code, component.Name, mount.Name),
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
 		})
 	}
 	return volumes, nil
@@ -2298,8 +2287,8 @@ func servicesForPlan(plan CreateSandboxPlan) ([]*corev1.Service, error) {
 		}
 		seen[name] = true
 		services = append(services, &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox)},
-			Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, Selector: sandboxPodRoleLabels(plan.Sandbox, role), Ports: ports},
+			Name: name, Namespace: plan.Sandbox.Namespace, Labels: sandboxManagedLabels(plan.Sandbox),
+			Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeClusterIP, Selector: sandboxPodRoleLabels(plan.Sandbox, role), Ports: ports},
 		})
 		return nil
 	}
@@ -2506,9 +2495,7 @@ func copyStringMap(in map[string]string) map[string]string {
 		return nil
 	}
 	out := make(map[string]string, len(in))
-	for key, value := range in {
-		out[key] = value
-	}
+	maps.Copy(out, in)
 	return out
 }
 
@@ -2585,8 +2572,8 @@ func envVarsWithSecrets(items []workload.EnvVarSpec, secrets []workload.SecretEn
 	out := envVars(items)
 	for _, item := range secrets {
 		out = append(out, corev1.EnvVar{Name: item.Name, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-			LocalObjectReference: corev1.LocalObjectReference{Name: item.SecretName},
-			Key:                  item.SecretKey,
+			Name: item.SecretName,
+			Key:  item.SecretKey,
 		}}})
 	}
 	return out

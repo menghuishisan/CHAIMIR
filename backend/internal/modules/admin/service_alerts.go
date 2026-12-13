@@ -36,7 +36,7 @@ type AlertObservation struct {
 // AlertNotification 是告警原记录的租约快照，不复制通知业务状态。
 type AlertNotification struct {
 	ID, TenantID, LeaseToken int64
-	Message, TraceID         string
+	Message                  string
 	CreatedAt                time.Time
 }
 
@@ -126,8 +126,9 @@ func (s *Service) RunAlertNotificationsOnce(ctx context.Context) error {
 	}
 	var result error
 	for _, item := range items {
+		traceID := alertNotificationTraceID(item.ID)
 		if err := s.publishAlertNotification(ctx, item); err != nil {
-			logging.ErrorContext(logging.WithTrace(ctx, item.TraceID), "admin alert delivery failed", apperr.AsAppError(err), slog.Int64("tenant_id", item.TenantID), slog.Int64("alert_id", item.ID))
+			logging.ErrorContext(logging.WithTrace(ctx, traceID), "admin alert delivery failed", apperr.AsAppError(err), slog.Int64("tenant_id", item.TenantID), slog.Int64("alert_id", item.ID))
 			result = errors.Join(result, err)
 		}
 	}
@@ -136,13 +137,14 @@ func (s *Service) RunAlertNotificationsOnce(ctx context.Context) error {
 
 // publishAlertNotification 重试使用同一请求编号；失去租约不能确认新 worker 的结果。
 func (s *Service) publishAlertNotification(ctx context.Context, item AlertNotification) error {
-	ctx = logging.WithTrace(ctx, item.TraceID)
+	traceID := alertNotificationTraceID(item.ID)
+	ctx = logging.WithTrace(ctx, traceID)
 	receivers, sendErr := s.recipients.AlertRecipients(ctx, item.TenantID)
 	if sendErr == nil && len(receivers) == 0 {
 		sendErr = fmt.Errorf("tenant has no active alert recipients: %d", item.TenantID)
 	}
 	if sendErr == nil {
-		sendErr = s.bus.Publish(ctx, contracts.SubjectNotifySendRequested, contracts.NotifySendRequestedEvent{RequestID: fmt.Sprintf("admin:%04d:alert:%d", item.CreatedAt.Year(), item.ID), TenantID: item.TenantID, TraceID: item.TraceID, Type: "system.alert", Receivers: receivers, Params: map[string]string{"message": item.Message}, Link: "/school-admin/system-alerts"})
+		sendErr = s.bus.Publish(ctx, contracts.SubjectNotifySendRequested, contracts.NotifySendRequestedEvent{RequestID: fmt.Sprintf("admin:%04d:alert:%d", item.CreatedAt.Year(), item.ID), TenantID: item.TenantID, TraceID: traceID, Type: "system.alert", Receivers: receivers, Params: map[string]string{"message": item.Message}, Link: "/school-admin/system-alerts"})
 	}
 	reason := ""
 	if sendErr != nil {
@@ -154,26 +156,22 @@ func (s *Service) publishAlertNotification(ctx context.Context, item AlertNotifi
 	return errors.Join(sendErr, markErr)
 }
 
+func alertNotificationTraceID(eventID int64) string {
+	return fmt.Sprintf("admin-alert-%d", eventID)
+}
+
 // ListAlertRules 查询告警规则。
-func (s *Service) ListAlertRules(ctx context.Context, scope int16) ([]AlertRuleDTO, error) {
+func (s *Service) ListAlertRules(ctx context.Context) ([]AlertRuleDTO, error) {
 	id, err := s.currentAdminIdentity(ctx)
 	if err != nil {
 		return nil, err
 	}
 	tenantID := int64(0)
-	if id.IsPlatform {
-		if scope == 0 {
-			scope = ScopeGlobal
-		}
-		if scope != ScopeGlobal {
-			return nil, apperr.ErrAdminAlertInvalid
-		}
-	} else {
-		scope = ScopeTenant
+	if !id.IsPlatform {
 		tenantID = id.TenantID
 	}
 	return runAdminRead(ctx, s.store, tenantID, func(ctx context.Context, tx TxStore) ([]AlertRuleDTO, error) {
-		return tx.ListAlertRules(ctx, scope, tenantID)
+		return tx.ListAlertRules(ctx, tenantID)
 	})
 }
 
@@ -183,20 +181,17 @@ func (s *Service) CreateAlertRule(ctx context.Context, req AlertRuleRequest) (Al
 	if err != nil {
 		return AlertRuleDTO{}, err
 	}
-	if !id.IsPlatform {
-		req.Scope = ScopeTenant
-		req.TenantID = ids.ID(id.TenantID)
-	}
-	if id.IsPlatform && req.Scope == ScopeTenant {
-		return AlertRuleDTO{}, apperr.ErrAdminAlertInvalid
-	}
 	if err := validateAlertRule(req); err != nil {
 		return AlertRuleDTO{}, err
 	}
 	var out AlertRuleDTO
-	err = s.runWrite(ctx, req.TenantID.Int64(), func(ctx context.Context, tx TxStore) error {
+	tenantID := int64(0)
+	if !id.IsPlatform {
+		tenantID = id.TenantID
+	}
+	err = s.runWrite(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
-		out, err = tx.CreateAlertRule(ctx, s.ids.Generate(), req)
+		out, err = tx.CreateAlertRule(ctx, s.ids.Generate(), tenantID, req)
 		if err != nil {
 			return apperr.ErrAdminAlertInvalid.WithCause(err)
 		}
@@ -214,20 +209,17 @@ func (s *Service) UpdateAlertRule(ctx context.Context, ruleID int64, req AlertRu
 	if err != nil {
 		return AlertRuleDTO{}, err
 	}
-	if !id.IsPlatform {
-		req.Scope = ScopeTenant
-		req.TenantID = ids.ID(id.TenantID)
-	}
-	if id.IsPlatform && req.Scope == ScopeTenant {
-		return AlertRuleDTO{}, apperr.ErrAdminAlertInvalid
-	}
 	if err := validateAlertRule(req); err != nil {
 		return AlertRuleDTO{}, err
 	}
 	var out AlertRuleDTO
-	err = s.runWrite(ctx, req.TenantID.Int64(), func(ctx context.Context, tx TxStore) error {
+	tenantID := int64(0)
+	if !id.IsPlatform {
+		tenantID = id.TenantID
+	}
+	err = s.runWrite(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
-		out, err = tx.UpdateAlertRule(ctx, ruleID, req)
+		out, err = tx.UpdateAlertRule(ctx, ruleID, tenantID, req)
 		if err != nil {
 			return apperr.ErrAdminAlertNotFound.WithCause(err)
 		}

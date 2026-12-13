@@ -40,10 +40,13 @@ secrets_required:
     runtime_value: secret-or-kms
 capabilities:
   provides:
-    - database-viewer
-    - state-inspection
+    - name: database-viewer
+      version: "1"
+    - name: state-inspection
+      version: "1"
   requires:
-    - postgres-compatible
+    - name: postgres-compatible
+      version: "1"
   conflicts: []
   cardinality: one
   placement: sandbox
@@ -72,7 +75,7 @@ tool:
   runtime_config_required: true
   bindings:
     - name: database
-      capability: postgres-compatible
+      capability: {name: postgres-compatible, version: "1"}
       source_component: web
       endpoint: postgres
       protocol: TCP

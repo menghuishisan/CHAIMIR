@@ -41,7 +41,7 @@ function GroupMembers({ group }: { group: ExperimentGroup }) {
         {members.map((member) => {
           const mine = member.student_id === me.account.id
           return (
-            <li key={member.id} className="flex items-center gap-2.5">
+            <li key={member.student_id} className="flex items-center gap-2.5">
               <span
                 aria-hidden="true"
                 className="grid size-8 shrink-0 place-items-center rounded-full bg-primary-soft text-sm font-medium text-primary"

@@ -29,11 +29,6 @@ const (
 )
 
 const (
-	// BackupTypeFull 表示全量备份。
-	BackupTypeFull int16 = 1
-)
-
-const (
 	// BackupStatusSucceeded 表示备份任务成功。
 	BackupStatusSucceeded int16 = 1
 	// BackupStatusFailed 表示备份任务失败。

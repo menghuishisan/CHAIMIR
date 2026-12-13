@@ -15,6 +15,7 @@ import (
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+	pkgcrypto "chaimir/pkg/crypto"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -51,28 +52,34 @@ type TxStore interface {
 	RetryJudgeTask(ctx context.Context, tenantID, taskID int64, reason, leaseToken string) (JudgeTask, error)
 	FailJudgeTask(ctx context.Context, tenantID, taskID int64, reason, leaseToken string) (JudgeTask, error)
 	CompleteManualJudgeTask(ctx context.Context, tenantID, taskID int64) (JudgeTask, error)
-	UpsertJudgeResult(ctx context.Context, result JudgeResult) (JudgeResult, error)
+	AppendJudgeResult(ctx context.Context, result JudgeResult) (JudgeResult, error)
 	CreateOutbox(ctx context.Context, id int64, tenantID, taskID int64, subject string, payload any) (JudgeEventOutbox, error)
 	ClaimPendingOutbox(ctx context.Context, limit, maxAttempts int32, staleBefore, leaseUntil time.Time, leaseToken string) ([]JudgeEventOutbox, error)
 	ExhaustExpiredEventOutbox(ctx context.Context, maxAttempts int32, staleBefore time.Time) (int64, error)
 	MarkOutboxPublished(ctx context.Context, tenantID, id int64, leaseToken string) (JudgeEventOutbox, error)
 	MarkOutboxFailed(ctx context.Context, tenantID, id int64, reason, leaseToken string) (JudgeEventOutbox, error)
-	CreateFingerprint(ctx context.Context, fp SubmissionFingerprint) (SubmissionFingerprint, error)
 	FindExactFingerprints(ctx context.Context, tenantID int64, problemRef, codeHash string) ([]SubmissionFingerprint, error)
 	ListFingerprintsForProblem(ctx context.Context, tenantID int64, problemRef, excludeSourceRef string, sourceRefs []string) ([]SubmissionFingerprint, error)
 }
 
+type compositionReader interface {
+	contracts.SandboxCompositionReadService
+	contracts.SandboxPlatformCompositionReadService
+}
+
 type store struct {
-	database *db.DB
+	database     *db.DB
+	compositions compositionReader
 }
 
 type txStore struct {
-	q *sqlcgen.Queries
+	q            *sqlcgen.Queries
+	compositions compositionReader
 }
 
 // NewStore 创建 judge 模块持久化入口,仅装配层应调用。
-func NewStore(database *db.DB) Store {
-	return &store{database: database}
+func NewStore(database *db.DB, compositions compositionReader) Store {
+	return &store{database: database, compositions: compositions}
 }
 
 // PlatformTx 以 M3 维护角色操作平台判题器目录，并允许同事务追加审计。
@@ -81,7 +88,7 @@ func (s *store) PlatformTx(ctx context.Context, fn func(context.Context, TxStore
 		return fmt.Errorf("judge store 未初始化")
 	}
 	return s.database.WithPlatformTx(ctx, "judge", func(ctx context.Context, tx pgx.Tx) error {
-		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
+		return fn(ctx, &txStore{q: sqlcgen.New(tx), compositions: s.compositions})
 	})
 }
 
@@ -91,7 +98,7 @@ func (s *store) TenantTx(ctx context.Context, tenantID int64, fn func(context.Co
 		return fmt.Errorf("judge store 未初始化")
 	}
 	return s.database.WithTenantTxID(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
-		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
+		return fn(ctx, &txStore{q: sqlcgen.New(tx), compositions: s.compositions})
 	})
 }
 
@@ -103,7 +110,7 @@ func (s *store) GetJudgeTaskInfo(ctx context.Context, tenantID, taskID int64) (J
 	var info JudgeTaskInfo
 	err := s.database.WithTenantReadTxID(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
 		var err error
-		info, err = (&txStore{q: sqlcgen.New(tx)}).GetJudgeTaskInfo(ctx, tenantID, taskID)
+		info, err = (&txStore{q: sqlcgen.New(tx), compositions: s.compositions}).GetJudgeTaskInfo(ctx, tenantID, taskID)
 		return err
 	})
 	return info, err
@@ -115,7 +122,7 @@ func (s *store) PrivilegedTx(ctx context.Context, fn func(context.Context, TxSto
 		return fmt.Errorf("judge store 未初始化")
 	}
 	return s.database.WithPrivilegedModuleTx(ctx, "judge", func(ctx context.Context, tx pgx.Tx) error {
-		return fn(ctx, &txStore{q: sqlcgen.New(tx)})
+		return fn(ctx, &txStore{q: sqlcgen.New(tx), compositions: s.compositions})
 	})
 }
 
@@ -125,7 +132,7 @@ func (s *txStore) GetJudgerByCode(ctx context.Context, code string) (Judger, err
 	if err != nil {
 		return Judger{}, err
 	}
-	return judgerFromRow(row)
+	return s.loadJudger(ctx, row)
 }
 
 // GetJudgerByID 按 ID 查询判题器。
@@ -134,7 +141,7 @@ func (s *txStore) GetJudgerByID(ctx context.Context, id int64) (Judger, error) {
 	if err != nil {
 		return Judger{}, err
 	}
-	return judgerFromRow(row)
+	return s.loadJudger(ctx, row)
 }
 
 // ListJudgers 查询判题器列表。
@@ -143,20 +150,12 @@ func (s *txStore) ListJudgers(ctx context.Context) ([]Judger, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Judger, 0, len(rows))
-	for _, row := range rows {
-		item, err := judgerFromRow(row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, nil
+	return s.loadJudgers(ctx, rows)
 }
 
 // UpsertJudger 新建或更新判题器定义。
 func (s *txStore) UpsertJudger(ctx context.Context, id int64, req JudgerRequest, spec JudgerResourceSpec, selftestStatus int16) (Judger, error) {
-	raw, err := jsonx.AnyBytes(spec, apperr.ErrJudgerConfigInvalid)
+	raw, err := spec.StorageJSON()
 	if err != nil {
 		return Judger{}, err
 	}
@@ -165,40 +164,63 @@ func (s *txStore) UpsertJudger(ctx context.Context, id int64, req JudgerRequest,
 		Code:              req.Code,
 		Name:              req.Name,
 		Type:              req.Type,
-		ExecutorRef:       req.ExecutorRef,
 		RuntimeRequired:   req.RuntimeRequired,
-		DefaultTimeoutSec: req.DefaultTimeoutSec,
+		TimeoutSec:        req.TimeoutSec,
 		ResourceSpec:      raw,
+		CompositionDigest: pgtypex.Text(spec.CompositionSnapshot.Digest),
 		SelftestStatus:    selftestStatus,
 		Status:            req.Status,
 	})
 	if err != nil {
 		return Judger{}, err
 	}
-	return judgerFromRow(row)
+	return s.loadJudger(ctx, row)
 }
 
 // UpdateJudgerExecutionState 仅回写所验证配置的执行状态,拒绝覆盖并发管理修改。
 func (s *txStore) UpdateJudgerExecutionState(ctx context.Context, original Judger, spec JudgerResourceSpec, selftestStatus, status int16) (Judger, error) {
-	raw, err := jsonx.AnyBytes(spec, apperr.ErrJudgerConfigInvalid)
+	raw, err := spec.StorageJSON()
 	if err != nil {
 		return Judger{}, err
 	}
 	row, err := s.q.UpdateJudgerExecutionState(ctx, sqlcgen.UpdateJudgerExecutionStateParams{
 		ID: original.ID, ExpectedUpdatedAt: timex.RequiredTimestamptz(original.UpdatedAt),
-		ResourceSpec: raw, SelftestStatus: selftestStatus, Status: status,
+		ResourceSpec: raw, CompositionDigest: pgtypex.Text(spec.CompositionSnapshot.Digest), SelftestStatus: selftestStatus, Status: status,
 	})
 	if err != nil {
 		return Judger{}, err
 	}
-	return judgerFromRow(row)
+	return s.loadJudger(ctx, row)
 }
 
 // CreateJudgeTask 创建判题任务。
 func (s *txStore) CreateJudgeTask(ctx context.Context, task JudgeTask) (JudgeTask, error) {
+	sourceScope, err := judgeSourceScopeCode(task.SourceScope)
+	if err != nil {
+		return JudgeTask{}, apperr.ErrJudgeSubmitInvalid.WithCause(err)
+	}
+	targetSandboxID := pgtypex.Int8When(0, false)
+	if task.TargetSandboxRef != "" {
+		id, err := parseSandboxRef(task.TargetSandboxRef)
+		if err != nil {
+			return JudgeTask{}, err
+		}
+		targetSandboxID = pgtypex.Int8(id)
+	}
 	raw, err := jsonx.AnyBytes(task.InputSnapshot, apperr.ErrJudgeSubmitInvalid)
 	if err != nil {
 		return JudgeTask{}, err
+	}
+	var features []byte
+	if task.codeFeatures != nil {
+		features, err = jsonx.AnyBytes(task.codeFeatures, apperr.ErrFingerprintRequestInvalid)
+		if err != nil {
+			return JudgeTask{}, err
+		}
+	}
+	codeHash, err := optionalSHA256Digest(task.CodeHash)
+	if err != nil {
+		return JudgeTask{}, apperr.ErrJudgeSubmitInvalid.WithCause(err)
 	}
 	row, err := s.q.CreateJudgeTask(ctx, sqlcgen.CreateJudgeTaskParams{
 		ID:                task.ID,
@@ -207,15 +229,16 @@ func (s *txStore) CreateJudgeTask(ctx context.Context, task JudgeTask) (JudgeTas
 		SourceRef:         task.SourceRef,
 		SourceOwnerID:     task.SourceOwnerID,
 		SourceCourseID:    task.SourceCourseID,
-		SourceScope:       task.SourceScope,
+		SourceScope:       sourceScope,
 		SubmitterID:       task.SubmitterID,
 		SubmitterTenantID: task.SubmitterTenantID,
 		ProblemRef:        task.ProblemRef,
 		CodeStorageKey:    task.CodeStorageKey,
-		CodeHash:          task.CodeHash,
+		CodeHash:          codeHash,
 		InputSnapshot:     raw,
-		SandboxMode:       task.SandboxMode,
-		TargetSandboxRef:  pgtypex.Text(task.TargetSandboxRef),
+		CompositionDigest: pgtypex.Text(task.InputSnapshot.CompositionSnapshot.Digest),
+		SimVector:         features,
+		TargetSandboxID:   targetSandboxID,
 		Priority:          task.Priority,
 		Status:            task.Status,
 		MaxRetries:        task.MaxRetries,
@@ -223,7 +246,7 @@ func (s *txStore) CreateJudgeTask(ctx context.Context, task JudgeTask) (JudgeTas
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromRow(sqlcgen.JudgeTask(row))
+	return s.loadTask(ctx, sqlcgen.GetJudgeTaskRow(row))
 }
 
 // GetJudgeTask 查询任务。
@@ -232,7 +255,7 @@ func (s *txStore) GetJudgeTask(ctx context.Context, tenantID, taskID int64) (Jud
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromRow(row)
+	return s.loadTask(ctx, sqlcgen.GetJudgeTaskRow(row))
 }
 
 // GetJudgeTaskBySourceRef 按来源和题目读取已存在任务,允许实验实例下多个检查点各自幂等。
@@ -241,7 +264,7 @@ func (s *txStore) GetJudgeTaskBySourceRef(ctx context.Context, tenantID int64, s
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromRow(row)
+	return s.loadTask(ctx, sqlcgen.GetJudgeTaskRow(row))
 }
 
 // GetJudgeTaskInfo 查询任务及其结果。
@@ -250,7 +273,7 @@ func (s *txStore) GetJudgeTaskInfo(ctx context.Context, tenantID, taskID int64) 
 	if err != nil {
 		return JudgeTaskInfo{}, err
 	}
-	return taskInfoFromJoined(row)
+	return s.loadTaskInfo(ctx, row)
 }
 
 // ListJudgeTasksBySourceRef 查询来源下所有任务。
@@ -259,7 +282,9 @@ func (s *txStore) ListJudgeTasksBySourceRef(ctx context.Context, tenantID int64,
 	if err != nil {
 		return nil, err
 	}
-	return tasksFromRows(rows)
+	return loadTasksFromRows(ctx, s, rows, func(row sqlcgen.ListJudgeTasksBySourceRefRow) sqlcgen.GetJudgeTaskRow {
+		return sqlcgen.GetJudgeTaskRow(row)
+	})
 }
 
 // ListRecentJudgeTasksBySubmitterProblem 查询同账号同题限频窗口内的提交任务。
@@ -268,7 +293,9 @@ func (s *txStore) ListRecentJudgeTasksBySubmitterProblem(ctx context.Context, te
 	if err != nil {
 		return nil, err
 	}
-	return tasksFromRows(rows)
+	return loadTasksFromRows(ctx, s, rows, func(row sqlcgen.ListRecentJudgeTasksBySubmitterProblemRow) sqlcgen.GetJudgeTaskRow {
+		return sqlcgen.GetJudgeTaskRow(row)
+	})
 }
 
 // ListJudgeTasks 查询任务分页列表。
@@ -283,7 +310,7 @@ func (s *txStore) ListJudgeTasks(ctx context.Context, tenantID int64, sourceRef 
 	if err != nil {
 		return nil, 0, err
 	}
-	items, err := taskInfosFromRows(rows)
+	items, err := s.loadTaskInfos(ctx, rows)
 	return items, total, err
 }
 
@@ -310,7 +337,7 @@ func (s *txStore) CancelQueuedJudgeTask(ctx context.Context, tenantID, taskID in
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromRow(row)
+	return s.loadTask(ctx, sqlcgen.GetJudgeTaskRow(row))
 }
 
 // ResetJudgeTaskForRejudge 重置任务进入重判队列。
@@ -319,11 +346,11 @@ func (s *txStore) ResetJudgeTaskForRejudge(ctx context.Context, tenantID, taskID
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	row, err := s.q.ResetJudgeTaskForRejudge(ctx, sqlcgen.ResetJudgeTaskForRejudgeParams{TenantID: tenantID, ID: taskID, InputSnapshot: raw})
+	row, err := s.q.ResetJudgeTaskForRejudge(ctx, sqlcgen.ResetJudgeTaskForRejudgeParams{TenantID: tenantID, ID: taskID, InputSnapshot: raw, CompositionDigest: pgtypex.Text(snapshot.CompositionSnapshot.Digest)})
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromRow(row)
+	return s.loadTask(ctx, sqlcgen.GetJudgeTaskRow(row))
 }
 
 // DequeueJudgeTasks 跨租户领取队列任务。
@@ -332,7 +359,9 @@ func (s *txStore) DequeueJudgeTasks(ctx context.Context, limit int32, staleBefor
 	if err != nil {
 		return nil, err
 	}
-	return tasksFromRows(rows)
+	return loadTasksFromRows(ctx, s, rows, func(row sqlcgen.DequeueJudgeTasksRow) sqlcgen.GetJudgeTaskRow {
+		return sqlcgen.GetJudgeTaskRow(row)
+	})
 }
 
 // FailExpiredJudgeTasks 终止已耗尽重试次数的过期执行租约,避免任务永久停留 judging。
@@ -341,7 +370,9 @@ func (s *txStore) FailExpiredJudgeTasks(ctx context.Context, limit int32, staleB
 	if err != nil {
 		return nil, err
 	}
-	return tasksFromRows(rows)
+	return loadTasksFromRows(ctx, s, rows, func(row sqlcgen.FailExpiredJudgeTasksRow) sqlcgen.GetJudgeTaskRow {
+		return sqlcgen.GetJudgeTaskRow(row)
+	})
 }
 
 // RenewJudgeTaskLease 延长当前 worker 的执行租约,未命中表示租约已被收回或任务已终态。
@@ -361,7 +392,7 @@ func (s *txStore) CompleteJudgeTask(ctx context.Context, tenantID, taskID int64,
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromRow(row)
+	return s.loadTask(ctx, sqlcgen.GetJudgeTaskRow(row))
 }
 
 // RetryJudgeTask 标记任务重试入队。
@@ -370,7 +401,7 @@ func (s *txStore) RetryJudgeTask(ctx context.Context, tenantID, taskID int64, re
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromRow(row)
+	return s.loadTask(ctx, sqlcgen.GetJudgeTaskRow(row))
 }
 
 // FailJudgeTask 标记任务失败终态。
@@ -379,7 +410,7 @@ func (s *txStore) FailJudgeTask(ctx context.Context, tenantID, taskID int64, rea
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromRow(row)
+	return s.loadTask(ctx, sqlcgen.GetJudgeTaskRow(row))
 }
 
 // CompleteManualJudgeTask 由人工评分路径在无 worker 租约时完成任务。
@@ -388,11 +419,11 @@ func (s *txStore) CompleteManualJudgeTask(ctx context.Context, tenantID, taskID 
 	if err != nil {
 		return JudgeTask{}, err
 	}
-	return taskFromRow(row)
+	return s.loadTask(ctx, sqlcgen.GetJudgeTaskRow(row))
 }
 
-// UpsertJudgeResult 保存判题结果。
-func (s *txStore) UpsertJudgeResult(ctx context.Context, result JudgeResult) (JudgeResult, error) {
+// AppendJudgeResult 保存下一版本判题结果。
+func (s *txStore) AppendJudgeResult(ctx context.Context, result JudgeResult) (JudgeResult, error) {
 	raw, err := jsonx.AnyBytes(result.Details, apperr.ErrJudgeTaskPersistFailed)
 	if err != nil {
 		return JudgeResult{}, err
@@ -401,17 +432,24 @@ func (s *txStore) UpsertJudgeResult(ctx context.Context, result JudgeResult) (Ju
 	if err != nil {
 		return JudgeResult{}, err
 	}
-	row, err := s.q.UpsertJudgeResult(ctx, sqlcgen.UpsertJudgeResultParams{
-		ID:              result.ID,
-		TaskID:          result.TaskID,
-		TenantID:        result.TenantID,
-		Passed:          result.Passed,
-		Score:           result.Score,
-		MaxScore:        result.MaxScore,
-		Details:         raw,
-		ReplayTrace:     replayRaw,
-		JudgeSandboxRef: result.JudgeSandboxRef,
-		IsRejudge:       result.IsRejudge,
+	judgeSandboxID := pgtypex.Int8When(0, false)
+	if result.JudgeSandboxRef != "" {
+		id, err := parseJudgeSandboxRef(result.JudgeSandboxRef)
+		if err != nil {
+			return JudgeResult{}, apperr.ErrJudgeTaskPersistFailed.WithCause(err)
+		}
+		judgeSandboxID = pgtypex.Int8(id)
+	}
+	row, err := s.q.AppendJudgeResult(ctx, sqlcgen.AppendJudgeResultParams{
+		TaskID:         result.TaskID,
+		TenantID:       result.TenantID,
+		Passed:         result.Passed,
+		Score:          result.Score,
+		MaxScore:       result.MaxScore,
+		Details:        raw,
+		ReplayTrace:    replayRaw,
+		JudgeSandboxID: judgeSandboxID,
+		IsRejudge:      result.IsRejudge,
 	})
 	if err != nil {
 		return JudgeResult{}, err
@@ -424,7 +462,15 @@ func (s *txStore) UpsertJudgeResult(ctx context.Context, result JudgeResult) (Ju
 	if err != nil {
 		return JudgeResult{}, err
 	}
-	return JudgeResult{ID: row.ID, TaskID: row.TaskID, TenantID: row.TenantID, Version: row.Version, Passed: row.Passed, Score: row.Score, MaxScore: row.MaxScore, Details: details, Replay: replay, JudgeSandboxRef: row.JudgeSandboxRef, JudgedAt: timex.FromTimestamptz(row.JudgedAt), IsRejudge: row.IsRejudge}, nil
+	return JudgeResult{TaskID: row.TaskID, TenantID: row.TenantID, Version: row.Version, Passed: row.Passed, Score: row.Score, MaxScore: row.MaxScore, Details: details, Replay: replay, JudgeSandboxRef: judgeSandboxRef(pgtypex.Int8Value(row.JudgeSandboxID)), JudgedAt: timex.FromTimestamptz(row.JudgedAt), IsRejudge: row.IsRejudge}, nil
+}
+
+func parseJudgeSandboxRef(ref string) (int64, error) {
+	const prefix = "sandbox:"
+	if !strings.HasPrefix(ref, prefix) {
+		return 0, fmt.Errorf("判题沙箱引用格式无效")
+	}
+	return parseSandboxRef(strings.TrimPrefix(ref, prefix))
 }
 
 // CreateOutbox 写入终态事件 outbox。
@@ -433,32 +479,38 @@ func (s *txStore) CreateOutbox(ctx context.Context, id int64, tenantID, taskID i
 	if err != nil {
 		return JudgeEventOutbox{}, err
 	}
-	if err := validateJudgeOutboxPayload(payload, tenantID); err != nil {
+	if err := validateJudgeOutboxPayload(payload, tenantID, subject); err != nil {
 		return JudgeEventOutbox{}, err
 	}
-	row, err := s.q.CreateJudgeOutbox(ctx, sqlcgen.CreateJudgeOutboxParams{ID: id, TenantID: tenantID, TaskID: taskID, Subject: subject, Payload: raw})
+	subjectCode, err := judgeEventSubjectCode(subject)
+	if err != nil {
+		return JudgeEventOutbox{}, apperr.ErrJudgeEventPublishFailed.WithCause(err)
+	}
+	row, err := s.q.CreateJudgeOutbox(ctx, sqlcgen.CreateJudgeOutboxParams{ID: id, TenantID: tenantID, TaskID: taskID, Subject: subjectCode, Payload: raw})
 	if err != nil {
 		return JudgeEventOutbox{}, err
 	}
-	return outboxFromRow(row), nil
+	return outboxFromRow(row)
 }
 
 // validateJudgeOutboxPayload 校验跨模块事件的定位字段,与 contracts 中的 JSON 数字 ID 契约保持一致。
-func validateJudgeOutboxPayload(payload any, tenantID int64) error {
+func validateJudgeOutboxPayload(payload any, tenantID int64, subject string) error {
 	var eventTenantID int64
-	var traceID string
+	var traceID, eventSubject string
 	switch event := payload.(type) {
 	case contracts.JudgeCompletedEvent:
+		eventSubject = contracts.SubjectJudgeCompleted
 		eventTenantID = event.TenantID
 		traceID = event.TraceID
 	case contracts.JudgeFailedEvent:
+		eventSubject = contracts.SubjectJudgeFailed
 		eventTenantID = event.TenantID
 		traceID = event.TraceID
 	default:
 		return apperr.ErrJudgeEventPublishFailed.WithCause(fmt.Errorf("判题终态事件类型不受支持: %T", payload))
 	}
-	if eventTenantID != tenantID || strings.TrimSpace(traceID) == "" {
-		return apperr.ErrJudgeEventPublishFailed.WithCause(fmt.Errorf("判题终态事件缺少真实 tenant_id 或 trace_id"))
+	if eventTenantID != tenantID || strings.TrimSpace(traceID) == "" || eventSubject != subject {
+		return apperr.ErrJudgeEventPublishFailed.WithCause(fmt.Errorf("判题终态事件的租户、追踪号或主题不匹配"))
 	}
 	return nil
 }
@@ -471,7 +523,11 @@ func (s *txStore) ClaimPendingOutbox(ctx context.Context, limit, maxAttempts int
 	}
 	out := make([]JudgeEventOutbox, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, outboxFromRow(row))
+		item, err := outboxFromRow(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
 	}
 	return out, nil
 }
@@ -487,7 +543,7 @@ func (s *txStore) MarkOutboxPublished(ctx context.Context, tenantID, id int64, l
 	if err != nil {
 		return JudgeEventOutbox{}, err
 	}
-	return outboxFromRow(row), nil
+	return outboxFromRow(row)
 }
 
 // MarkOutboxFailed 标记 outbox 发布失败。
@@ -496,29 +552,27 @@ func (s *txStore) MarkOutboxFailed(ctx context.Context, tenantID, id int64, reas
 	if err != nil {
 		return JudgeEventOutbox{}, err
 	}
-	return outboxFromRow(row), nil
-}
-
-// CreateFingerprint 保存提交特征。
-func (s *txStore) CreateFingerprint(ctx context.Context, fp SubmissionFingerprint) (SubmissionFingerprint, error) {
-	raw, err := jsonx.AnyBytes(fp.SimVector, apperr.ErrFingerprintRequestInvalid)
-	if err != nil {
-		return SubmissionFingerprint{}, err
-	}
-	row, err := s.q.CreateSubmissionFingerprint(ctx, sqlcgen.CreateSubmissionFingerprintParams{ID: fp.ID, TenantID: fp.TenantID, SourceRef: fp.SourceRef, ProblemRef: fp.ProblemRef, SubmitterID: fp.SubmitterID, SubmitterTenantID: fp.SubmitterTenantID, CodeHash: fp.CodeHash, SimVector: raw})
-	if err != nil {
-		return SubmissionFingerprint{}, err
-	}
-	return fingerprintFromRow(row)
+	return outboxFromRow(row)
 }
 
 // FindExactFingerprints 查询完全相同提交。
 func (s *txStore) FindExactFingerprints(ctx context.Context, tenantID int64, problemRef, codeHash string) ([]SubmissionFingerprint, error) {
-	rows, err := s.q.FindExactFingerprints(ctx, sqlcgen.FindExactFingerprintsParams{TenantID: tenantID, ProblemRef: problemRef, CodeHash: codeHash})
+	digest, err := pkgcrypto.DecodeSHA256Hex(codeHash)
+	if err != nil {
+		return nil, apperr.ErrFingerprintRequestInvalid.WithCause(err)
+	}
+	rows, err := s.q.FindExactFingerprints(ctx, sqlcgen.FindExactFingerprintsParams{TenantID: tenantID, ProblemRef: problemRef, CodeHash: digest})
 	if err != nil {
 		return nil, err
 	}
 	return fingerprintsFromRows(rows)
+}
+
+func optionalSHA256Digest(value string) ([]byte, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	return pkgcrypto.DecodeSHA256Hex(value)
 }
 
 // ListFingerprintsForProblem 仅查询已授权来源集合中的同题指纹。
@@ -527,5 +581,9 @@ func (s *txStore) ListFingerprintsForProblem(ctx context.Context, tenantID int64
 	if err != nil {
 		return nil, err
 	}
-	return fingerprintsFromRows(rows)
+	features := make([]sqlcgen.FindExactFingerprintsRow, 0, len(rows))
+	for _, row := range rows {
+		features = append(features, sqlcgen.FindExactFingerprintsRow(row))
+	}
+	return fingerprintsFromRows(features)
 }

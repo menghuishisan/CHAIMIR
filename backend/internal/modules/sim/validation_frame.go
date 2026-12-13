@@ -105,7 +105,7 @@ func validateBackendDescriptor(descriptor BackendDescriptor, code, version strin
 		return frameError(fmt.Sprintf("编码包描述失败: %v", err))
 	}
 	var value any
-	if err := jsonx.DecodeStrict(raw, &value); err != nil {
+	if err := jsonvalue.Decode(raw, &value); err != nil {
 		return frameError(fmt.Sprintf("读取包描述失败: %v", err))
 	}
 	if err := validateRuntimeProtocol("SimPackageDescriptor", value); err != nil {
@@ -121,7 +121,7 @@ func validateBackendDescriptor(descriptor BackendDescriptor, code, version strin
 			LabelTag      string `json:"labelTag"`
 		} `json:"interactions"`
 	}
-	if err := jsonx.DecodeStrict(raw, &controls); err != nil {
+	if err := jsonvalue.Decode(raw, &controls); err != nil {
 		return frameError(fmt.Sprintf("读取控件声明失败: %v", err))
 	}
 	if len(controls.Interactions) != len(schema.Events) {

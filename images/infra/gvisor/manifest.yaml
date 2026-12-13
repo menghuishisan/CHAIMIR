@@ -1,0 +1,80 @@
+schema_version: 1
+category: infra
+name: gvisor
+image: infra/gvisor
+labels:
+  app.kubernetes.io/name: gvisor
+  app.kubernetes.io/component: node-runtime-artifact
+  app.kubernetes.io/part-of: chaimir
+  chaimir.io/category: infra
+  chaimir.io/image: infra/gvisor
+  chaimir.io/data-driven: "false"
+  chaimir.io/student-access: "false"
+  chaimir.io/sensitivity: node-isolation
+  chaimir.io/scope: cluster
+  chaimir.io/source: platform-built
+description: gVisor 完整节点运行时交付包，仅由部署层提取安装，不运行工作负载。
+source:
+  type: platform-built
+upstream:
+  source_repository: https://github.com/gvisor/gvisor
+  version: release-20261130.0
+  source_commit: 9ad4efe6c12ee65ef8a6103dc84beee7ade14cbe
+  generated_source_commit: f39412928ae8f0b84806dd97dfd5c19ed5ec9abf
+  source_assets:
+    - name: native-go-source
+      url: https://codeload.github.com/gvisor/gvisor/tar.gz/f39412928ae8f0b84806dd97dfd5c19ed5ec9abf
+      sha256: 73c314756424d296af4da36809e486c7a1eb655b66230662677d9098c4405573
+  components:
+    - image: library/alpine
+      registry: docker.io
+      version: "3.25"
+      digest: sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  reuse_policy: fixed-source-security-rebuild
+  license: Apache-2.0
+private_delivery:
+  offline_bundle: true
+  import_project: infra
+build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
+  context: images/infra/gvisor
+  dockerfile: Dockerfile
+data_driven: false
+capabilities:
+  provides:
+    - name: node-sandbox-isolation
+      version: "1"
+env_keys:
+  config: []
+  secret: []
+secrets_required: []
+ports: []
+security:
+  run_as_non_root: true
+  read_only_root_filesystem: true
+  allow_privilege_escalation: false
+  privileged: false
+  host_network: false
+  automount_service_account_token: false
+  drop_capabilities:
+    - ALL
+  network_policy: deny-all
+student_access:
+  enabled: false
+data_volumes: []
+backup:
+  required: false
+  mode: declarative-config-only
+selftest:
+  commands:
+    - name: version
+      command:
+        - /usr/local/bin/runsc
+        - --version
+supply_chain:
+  deployable: true
+  sbom: true
+  trivy_required: true
+  cosign_required: true
+  pull_by_digest: true

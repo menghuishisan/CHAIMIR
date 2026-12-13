@@ -30,9 +30,13 @@ private_delivery:
   import_project: infra
 data_driven: false
 capabilities:
-  - cni-agent
-  - ebpf-datapath
-  - network-policy-enforcement
+  provides:
+    - name: cni-agent
+      version: "1"
+    - name: ebpf-datapath
+      version: "1"
+    - name: network-policy-enforcement
+      version: "1"
 ports:
   - name: health
     container_port: 9879

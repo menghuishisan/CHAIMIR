@@ -21,10 +21,15 @@ upstream:
   reuse_policy: multi-stage-build
 data_driven: false
 capabilities:
-  - platform-service
-  - cron-runner
-  - database-backup
-  - object-storage-backup
+  provides:
+    - name: platform-service
+      version: "1"
+    - name: cron-runner
+      version: "1"
+    - name: database-backup
+      version: "1"
+    - name: object-storage-backup
+      version: "1"
 ports: []
 security:
   run_as_non_root: true

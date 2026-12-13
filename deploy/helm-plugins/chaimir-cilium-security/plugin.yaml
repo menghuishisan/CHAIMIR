@@ -1,0 +1,10 @@
+apiVersion: v1
+name: chaimir-cilium-security
+version: 1.0.0
+type: postrenderer/v1
+runtime: subprocess
+runtimeConfig:
+  platformCommand:
+    - command: /bin/sh
+      args:
+        - /workspace/deploy/scripts/cilium-security-post-renderer.sh

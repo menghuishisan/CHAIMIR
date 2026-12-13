@@ -380,12 +380,6 @@ const groups = [
   ],
   [
     "backend/internal/modules/identity/enum.go",
-    "ImportBatch",
-    "frontend/packages/api-client/src/constants/identity.ts",
-    "ImportBatchStatus",
-  ],
-  [
-    "backend/internal/modules/identity/enum.go",
     "ClassStatus",
     "frontend/packages/api-client/src/constants/identity.ts",
     "ClassStatus",
@@ -755,12 +749,6 @@ const groups = [
   ],
   [
     "backend/internal/modules/admin/enum.go",
-    "BackupType",
-    "frontend/packages/api-client/src/constants/admin.ts",
-    "BackupType",
-  ],
-  [
-    "backend/internal/modules/admin/enum.go",
     "BackupStatus",
     "frontend/packages/api-client/src/constants/admin.ts",
     "BackupStatus",
@@ -834,12 +822,6 @@ const stringGroups = [
     "Status",
     "frontend/packages/api-client/src/constants/transfer.ts",
     "TRANSFER_STATUS",
-  ],
-  [
-    "backend/internal/platform/transfer/transfer.go",
-    "Channel",
-    "frontend/packages/api-client/src/constants/transfer.ts",
-    "TRANSFER_CHANNEL",
   ],
   [
     "backend/internal/modules/sandbox/enum.go",

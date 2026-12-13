@@ -13,24 +13,22 @@ labels:
   chaimir.io/student-access: "false"
   chaimir.io/sensitivity: sandbox-infra
   chaimir.io/scope: sandbox
-  chaimir.io/source: thin-wrapper
+  chaimir.io/source: platform-built
 description: The Graph subgraph 索引节点镜像。
 source:
-  type: thin-wrapper
+  type: platform-built
 upstream:
-  image: graphprotocol/graph-node:0.44.0
-  version: "0.44.0"
-  digest: sha256:c14c6d8e2b2b1ed89f6a89babf48d807b18a43e372fda7fb495d3a9050b65b8b
-  runtime: gcr.io/distroless/cc-debian12:nonroot
-  runtime_digest: sha256:777e96cf322c46bc32aca926c263624c4dc8d7cf37e2fa65ba2c7e697318ebbb
-  build_bases:
-    - image: registry.chaimir.io/base/go-builder
-      digest: sha256:46d92c9696e24102dd211235153b05362a58a9f3d2068a5384f8dde7c1bccfac
-      role: entrypoint-builder
-    - image: docker.io/library/alpine
-      digest: sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40
-      role: runtime-state-stage
-  reuse_policy: thin-wrapper
+  source_repo: https://github.com/graphprotocol/graph-node
+  source_ref: v0.45.0
+  version: "0.45.0"
+  source_commit: 5973cd995c235ff12fe1fc1b60ca21de589486b2
+  source_archive: https://codeload.github.com/graphprotocol/graph-node/tar.gz/5973cd995c235ff12fe1fc1b60ca21de589486b2
+  source_sha256: 358fda522841d39862ad6ea1e5deef51dd8219a88efa63c91494e8170c1e313d
+  builder: rust:1.100.1-slim-trixie
+  builder_digest: sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578
+  runtime: gcr.io/distroless/cc-debian13:nonroot
+  runtime_digest: sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea
+  reuse_policy: rebuild-official-release-source
 data_driven: true
 env_keys:
   config:
@@ -56,12 +54,17 @@ secrets_required:
     runtime_value: secret-or-kms
 capabilities:
   provides:
-    - chain-indexer
-    - subgraph-runner
+    - name: chain-indexer
+      version: "1"
+    - name: subgraph-runner
+      version: "1"
   requires:
-    - evm-json-rpc
-    - graph-datastore
-    - ipfs-http-api
+    - name: evm-json-rpc
+      version: "1"
+    - name: graph-datastore
+      version: "1"
+    - name: ipfs-http-api
+      version: "1"
   conflicts: []
   cardinality: one
   placement: sandbox
@@ -90,21 +93,21 @@ infra:
     - evm
   bindings:
     - name: chain_rpc
-      capability: evm-json-rpc
+      capability: {name: evm-json-rpc, version: "1"}
       source_component: infra
       endpoint: rpc
       protocol: HTTP
       required_at_start: true
       config_binding: env:CHAIMIR_GRAPH_RPC_URL
     - name: graph_database
-      capability: graph-datastore
+      capability: {name: graph-datastore, version: "1"}
       source_component: infra
       endpoint: postgres
       protocol: TCP
       required_at_start: true
       config_binding: env:CHAIMIR_GRAPH_POSTGRES_ADDRESS
     - name: content_store
-      capability: ipfs-http-api
+      capability: {name: ipfs-http-api, version: "1"}
       source_component: infra
       endpoint: api
       protocol: HTTP
@@ -114,7 +117,6 @@ infra:
     - indexer
     - subgraph
   resource_spec:
-    volume_source: self
     components:
       - name: infra
         image_url: "@self"
@@ -150,12 +152,11 @@ infra:
           port: graphql
           period_seconds: 2
           failure_threshold: 30
-        read_only_root_filesystem: false
+        read_only_root_filesystem: true
         mount_workspace: false
-        mount_domains:
-          - runtime-state
-        writable_mount_domains:
-          - runtime-state
+        ephemeral_mounts:
+          - name: graph-tmp
+            mount_path: /tmp
     services:
       - name: infra-thegraph-graphql
         component: infra
@@ -196,7 +197,7 @@ ports:
     purpose: Subgraph indexing status API
 security:
   run_as_non_root: true
-  read_only_root_filesystem: false
+  read_only_root_filesystem: true
   allow_privilege_escalation: false
   privileged: false
   host_network: false
@@ -204,11 +205,6 @@ security:
   drop_capabilities:
     - ALL
   network_policy: deny-all
-security_exceptions:
-  - field: read_only_root_filesystem
-    reason: graph-node 上游服务需要写运行缓存;索引数据必须写入 postgres-graph 或受控数据库。
-    writable_mounts:
-      - runtime-state
 student_access:
   enabled: false
 resources:
@@ -229,6 +225,8 @@ selftest:
         - graph-node
         - --version
 supply_chain:
+  deployable: false
+  block_reason: amd64 Docker 实际 subgraph、TLS、事件精度与恢复验收及 Cargo/OS/Go 漏洞扫描已通过；仍须完成 arm64 构建与扫描、Kubernetes 真实组合、正式 SBOM/Cosign/摘要晋升和 M7/M8 业务入口联动。
   sbom: true
   trivy_required: true
   cosign_required: true

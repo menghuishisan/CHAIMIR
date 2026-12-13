@@ -78,7 +78,7 @@ func (s *checkpointJudgeStore) ListCheckpoints(context.Context, int64, int64) ([
 	if !s.locked {
 		return nil, errors.New("checkpoint binding read before instance lock")
 	}
-	if s.result.ID == 0 {
+	if s.result.SubmissionID == 0 {
 		return nil, nil
 	}
 	return []CheckpointResult{s.result}, nil
@@ -92,7 +92,7 @@ func (s *checkpointJudgeStore) UpsertCheckpoint(_ context.Context, result Checkp
 	if s.upsertErr != nil {
 		return CheckpointResult{}, s.upsertErr
 	}
-	if result.CheckpointID == s.result.CheckpointID && result.ID < s.result.ID {
+	if result.CheckpointID == s.result.CheckpointID && result.SubmissionID < s.result.SubmissionID {
 		return CheckpointResult{}, pgx.ErrNoRows
 	}
 	s.upserts++
@@ -196,7 +196,7 @@ func TestJudgeCheckpointBindingFailureRollsBackTask(t *testing.T) {
 				}
 			}}
 			_, err = (&Service{store: store, judge: judge, ids: generator}).JudgeCheckpoint(ctx, 21, "cp", JudgeCheckpointRequest{})
-			if !errors.Is(err, wantErr) || len(judge.tasks) != 0 || store.result.ID != 0 {
+			if !errors.Is(err, wantErr) || len(judge.tasks) != 0 || store.result.SubmissionID != 0 {
 				t.Fatalf("err=%v, tasks=%v, binding=%+v", err, judge.tasks, store.result)
 			}
 		})
@@ -250,9 +250,9 @@ func TestCheckpointTerminalEventsUseCurrentSubmission(t *testing.T) {
 		for _, stale := range []bool{false, true} {
 			t.Run(kind+map[bool]string{false: " current", true: " stale"}[stale], func(t *testing.T) {
 				source := "experiment:2026:judge:21-101-cp"
-				store := &checkpointJudgeStore{inst: ExperimentInstance{ID: 21, TenantID: 5, ExperimentID: 9, SourceRef: "experiment:2026:instance:21", Status: InstanceStatusRunning}, cp: CheckpointComponent{ID: "cp", Score: 40}, result: CheckpointResult{ID: 101, TenantID: 5, InstanceID: 21, CheckpointID: "cp", JudgeTaskRef: "31", Score: 7, BindingOutput: map[string]any{"height": 8}}}
+			store := &checkpointJudgeStore{inst: ExperimentInstance{ID: 21, TenantID: 5, ExperimentID: 9, SourceRef: "experiment:2026:instance:21", Status: InstanceStatusRunning}, cp: CheckpointComponent{ID: "cp", Score: 40}, result: CheckpointResult{SubmissionID: 101, TenantID: 5, InstanceID: 21, CheckpointID: "cp", JudgeTaskRef: "31", Score: 7, BindingOutput: map[string]any{"height": 8}}}
 				if stale {
-					store.result.ID = 102
+					store.result.SubmissionID = 102
 					store.result.JudgeTaskRef = "32"
 				}
 				status := contracts.JudgeTaskStatusDone
@@ -293,7 +293,7 @@ func TestDelayedFailureDoesNotOverwriteRejudgedSuccess(t *testing.T) {
 	store := &checkpointJudgeStore{
 		inst:   ExperimentInstance{ID: 21, TenantID: 5, ExperimentID: 9, SourceRef: "experiment:2026:instance:21", Status: InstanceStatusRunning},
 		cp:     CheckpointComponent{ID: "cp", Score: 40},
-		result: CheckpointResult{ID: 101, TenantID: 5, InstanceID: 21, CheckpointID: "cp", JudgeTaskRef: "31"},
+		result: CheckpointResult{SubmissionID: 101, TenantID: 5, InstanceID: 21, CheckpointID: "cp", JudgeTaskRef: "31"},
 	}
 	judge := &checkpointInputJudge{tasks: map[int64]contracts.JudgeTaskInfo{31: {
 		TaskID: 31, TenantID: 5, SourceRef: source, Status: contracts.JudgeTaskStatusFailed,
@@ -323,7 +323,7 @@ func TestCheckpointTaskCannotFinishBeforeBindingCommit(t *testing.T) {
 			t.Fatal(err)
 		}
 		judge := &checkpointInputJudge{store: store, beforeCommit: func(info contracts.JudgeTaskInfo) {
-			if len(store.operations) == 0 || store.result.JudgeTaskRef != ids.Format(info.TaskID) || store.result.ID <= 0 {
+			if len(store.operations) == 0 || store.result.JudgeTaskRef != ids.Format(info.TaskID) || store.result.SubmissionID <= 0 {
 				t.Fatalf("task committed without binding: %+v", store.result)
 			}
 		}}

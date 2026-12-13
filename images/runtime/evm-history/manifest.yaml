@@ -18,8 +18,8 @@ source:
   type: platform-built
 upstream:
   source_repository: https://github.com/ethereum/go-ethereum
-  version: v1.17.4
-  source_sha256: 80b4dee3b89ea40bedc808132befd605208089fdb8fde7981fc3c530596d3a9e
+  version: v1.17.11
+  source_sha256: 01e6eca1495911838b4af64ba99facfa0245206d5c4e61425c5189178ad53610
   reuse_policy: source-build
 data_driven: true
 env_keys:
@@ -33,7 +33,8 @@ env_keys:
   secret: []
 capabilities:
   provides:
-    - evm-history-state
+    - name: evm-history-state
+      version: "1"
   requires: []
   conflicts: []
   cardinality: many

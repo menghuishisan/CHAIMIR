@@ -24,6 +24,7 @@ ipv6:
 
 operator:
   replicas: 2
+  hostNetwork: true
   securityContext:
     runAsNonRoot: true
     runAsUser: 1000
@@ -36,6 +37,16 @@ operator:
 
 envoy:
   enabled: true
+  securityContext:
+    privileged: false
+    capabilities:
+      envoy:
+        - NET_ADMIN
+        - BPF
+
+serviceAccounts:
+  envoy:
+    automount: false
 
 hubble:
   enabled: false

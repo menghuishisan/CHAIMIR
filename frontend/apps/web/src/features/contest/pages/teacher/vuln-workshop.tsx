@@ -51,7 +51,7 @@ import { isVulnPrevalidateDetailConsistent, VulnPrevalidateModal } from './vuln-
 
 /** 地址参数:status 草稿状态,check 验证结果,source 来源(空为全部);页码在 page */
 const WORKSHOP_QUERY = {
-  status: { defaultValue: 'all', allowed: ['all', 'draft', 'finalized', 'discarded'] },
+  status: { defaultValue: 'all', allowed: ['all', 'draft', 'finalized'] },
   check: { defaultValue: 'all', allowed: ['all', 'pending', 'passed', 'failed'] },
   source: { defaultValue: '' },
 } as const
@@ -60,7 +60,6 @@ const STATUS_SEGMENTS = [
   { value: 'all', label: '全部' },
   { value: 'draft', label: '草稿', status: VulnProblemStatus.DRAFT },
   { value: 'finalized', label: '已固化', status: VulnProblemStatus.FINALIZED },
-  { value: 'discarded', label: '已弃用', status: VulnProblemStatus.DISCARDED },
 ] as const
 
 const CHECK_SEGMENTS = [

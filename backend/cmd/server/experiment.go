@@ -6,7 +6,6 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/modules/experiment"
-	"chaimir/internal/modules/teaching"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/background"
@@ -22,28 +21,29 @@ import (
 
 // ExperimentModuleDeps 是 M7 装配所需的依赖。
 type ExperimentModuleDeps struct {
-	Router       gin.IRouter
-	Database     *db.DB
-	IDs          snowflake.Generator
-	Config       config.ExperimentConfig
-	Content      contracts.ContentReadService
-	ContentClone contracts.ContentCloneService
-	Sandbox      contracts.SandboxService
-	SandboxClone contracts.SandboxCompositionCloneService
-	Judge        contracts.JudgeService
-	Sim          contracts.SimService
-	Audit        audit.Writer
-	EventBus     eventbus.Bus
-	Storage      *storage.Storage
-	Upload       config.UploadConfig
-	FileService  storage.Service
-	Auth         *auth.Manager
-	Roles        contracts.IdentityService
+	Router          gin.IRouter
+	Database        *db.DB
+	IDs             snowflake.Generator
+	Config          config.ExperimentConfig
+	Content         contracts.ContentReadService
+	ContentClone    contracts.ContentCloneService
+	CourseAdmission contracts.CourseExperimentAdmission
+	Sandbox         contracts.SandboxService
+	SandboxClone    contracts.SandboxCompositionCloneService
+	Judge           contracts.JudgeService
+	Sim             contracts.SimService
+	Audit           audit.Writer
+	EventBus        eventbus.Bus
+	Storage         *storage.Storage
+	Upload          config.UploadConfig
+	FileService     storage.Service
+	Auth            *auth.Manager
+	Roles           contracts.IdentityService
 }
 
 // RegisterExperimentModule 构造实验 store/service,注册路由、事件和生命周期后台任务。
 func RegisterExperimentModule(addTasks func(...background.Task), deps ExperimentModuleDeps) (*experiment.Service, error) {
-	store := experiment.NewStore(deps.Database)
+	store := experiment.NewStore(deps.Database, deps.Sandbox, deps.Content)
 	svc, err := experiment.NewService(experiment.ServiceDeps{
 		CleanupTimeout:   time.Duration(deps.Upload.CleanupTimeoutSeconds) * time.Second,
 		Store:            store,
@@ -53,7 +53,7 @@ func RegisterExperimentModule(addTasks func(...background.Task), deps Experiment
 		Roles:            deps.Roles,
 		Content:          deps.Content,
 		ContentClone:     deps.ContentClone,
-		CourseAdmission:  teaching.NewCourseExperimentAdmission(teaching.NewStore(deps.Database)),
+		CourseAdmission:  deps.CourseAdmission,
 		Sandbox:          deps.Sandbox,
 		SandboxClone:     deps.SandboxClone,
 		Judge:            deps.Judge,

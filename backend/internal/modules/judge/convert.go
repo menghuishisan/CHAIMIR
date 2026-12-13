@@ -125,16 +125,15 @@ func judgerDTOFromModel(j Judger) (JudgerDTO, error) {
 		return JudgerDTO{}, err
 	}
 	return JudgerDTO{
-		ID:                ids.ID(j.ID),
-		Code:              j.Code,
-		Name:              j.Name,
-		Type:              j.Type,
-		ExecutorRef:       j.ExecutorRef,
-		RuntimeRequired:   j.RuntimeRequired,
-		DefaultTimeoutSec: j.DefaultTimeoutSec,
-		ResourceSpec:      spec,
-		SelftestStatus:    j.SelftestStatus,
-		Status:            j.Status,
+		ID:              ids.ID(j.ID),
+		Code:            j.Code,
+		Name:            j.Name,
+		Type:            j.Type,
+		RuntimeRequired: j.RuntimeRequired,
+		TimeoutSec:      j.TimeoutSec,
+		ResourceSpec:    spec,
+		SelftestStatus:  j.SelftestStatus,
+		Status:          j.Status,
 	}, nil
 }
 

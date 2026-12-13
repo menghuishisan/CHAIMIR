@@ -2,22 +2,63 @@
 package teaching
 
 import (
+	"chaimir/internal/contracts"
 	"context"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"chaimir/internal/modules/teaching/internal/sqlcgen"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
+	"chaimir/pkg/apperr"
 )
+
+func (penalty AssignmentLatePenalty) storage() (pgtype.Int2, pgtype.Numeric, error) {
+	if penalty.Points == nil && penalty.Percent == nil {
+		return pgtype.Int2{}, pgtype.Numeric{}, nil
+	}
+	if !validLatePenaltyRule(penalty) {
+		return pgtype.Int2{}, pgtype.Numeric{}, apperr.ErrTeachingAssignmentInvalid
+	}
+	kind, value := int16(2), penalty.Percent
+	if penalty.Points != nil {
+		kind, value = 1, penalty.Points
+	}
+	number, err := pgtypex.NumericFloat64(*value)
+	return pgtype.Int2{Int16: kind, Valid: true}, number, err
+}
+
+func assignmentLatePenaltyFromStorage(kind pgtype.Int2, number pgtype.Numeric) (AssignmentLatePenalty, error) {
+	if !kind.Valid && !number.Valid {
+		return AssignmentLatePenalty{}, nil
+	}
+	if !kind.Valid || !number.Valid {
+		return AssignmentLatePenalty{}, apperr.ErrTeachingAssignmentInvalid
+	}
+	value, err := pgtypex.NumericValue(number)
+	if err != nil {
+		return AssignmentLatePenalty{}, apperr.ErrTeachingAssignmentInvalid.WithCause(err)
+	}
+	switch kind.Int16 {
+	case 1:
+		return AssignmentLatePenalty{Points: &value}, nil
+	case 2:
+		return AssignmentLatePenalty{Percent: &value}, nil
+	default:
+		return AssignmentLatePenalty{}, apperr.ErrTeachingAssignmentInvalid
+	}
+}
 
 // CreateAssignment 创建作业草稿。
 func (s *txStore) CreateAssignment(ctx context.Context, assignment Assignment) (Assignment, error) {
-	penalty, err := encodeMap(assignment.LatePenalty)
+	penaltyKind, penaltyValue, err := assignment.LatePenalty.storage()
 	if err != nil {
 		return Assignment{}, err
 	}
-	row, err := s.q.CreateAssignment(ctx, sqlcgen.CreateAssignmentParams{ID: assignment.ID, TenantID: assignment.TenantID, CourseID: assignment.CourseID, Title: assignment.Title, ChapterID: pgtypex.Int8(assignment.ChapterID), DueAt: timex.Timestamptz(assignment.DueAt), MaxAttempts: assignment.MaxAttempts, LatePolicy: assignment.LatePolicy, LatePenalty: penalty, Status: assignment.Status})
+	row, err := s.q.CreateAssignment(ctx, sqlcgen.CreateAssignmentParams{ID: assignment.ID, TenantID: assignment.TenantID, CourseID: assignment.CourseID, Title: assignment.Title, ChapterID: pgtypex.Int8(assignment.ChapterID), DueAt: timex.Timestamptz(assignment.DueAt), MaxAttempts: assignment.MaxAttempts, LatePolicy: assignment.LatePolicy, LatePenaltyKind: penaltyKind, LatePenaltyValue: penaltyValue, Status: assignment.Status})
 	if err != nil {
 		return Assignment{}, err
 	}
@@ -58,11 +99,11 @@ func (s *txStore) ListAssignmentsByCourse(ctx context.Context, tenantID, courseI
 
 // UpdateAssignment 更新草稿作业。
 func (s *txStore) UpdateAssignment(ctx context.Context, assignment Assignment) (Assignment, error) {
-	penalty, err := encodeMap(assignment.LatePenalty)
+	penaltyKind, penaltyValue, err := assignment.LatePenalty.storage()
 	if err != nil {
 		return Assignment{}, err
 	}
-	row, err := s.q.UpdateAssignment(ctx, sqlcgen.UpdateAssignmentParams{TenantID: assignment.TenantID, ID: assignment.ID, Title: assignment.Title, ChapterID: pgtypex.Int8(assignment.ChapterID), DueAt: timex.Timestamptz(assignment.DueAt), MaxAttempts: assignment.MaxAttempts, LatePolicy: assignment.LatePolicy, LatePenalty: penalty})
+	row, err := s.q.UpdateAssignment(ctx, sqlcgen.UpdateAssignmentParams{TenantID: assignment.TenantID, ID: assignment.ID, Title: assignment.Title, ChapterID: pgtypex.Int8(assignment.ChapterID), DueAt: timex.Timestamptz(assignment.DueAt), MaxAttempts: assignment.MaxAttempts, LatePolicy: assignment.LatePolicy, LatePenaltyKind: penaltyKind, LatePenaltyValue: penaltyValue})
 	if err != nil {
 		return Assignment{}, err
 	}
@@ -80,16 +121,27 @@ func (s *txStore) PublishAssignment(ctx context.Context, tenantID, id int64) (As
 
 // ReplaceAssignmentItems 覆盖作业题目引用。
 func (s *txStore) ReplaceAssignmentItems(ctx context.Context, tenantID, assignmentID int64, items []AssignmentItem) ([]AssignmentItem, error) {
+	refs := make([]contracts.ContentItemRef, 0, len(items))
+	for _, item := range items {
+		refs = append(refs, contracts.ContentItemRef{ItemCode: item.ItemCode, ItemVersion: item.ItemVersion})
+	}
+	ids, err := s.references.ResolveContentReferences(ctx, tenantID, refs)
+	if err != nil {
+		return nil, err
+	}
+
 	if err := s.q.DeleteAssignmentItems(ctx, sqlcgen.DeleteAssignmentItemsParams{TenantID: tenantID, AssignmentID: assignmentID}); err != nil {
 		return nil, err
 	}
 	out := make([]AssignmentItem, 0, len(items))
 	for _, item := range items {
-		row, err := s.q.CreateAssignmentItem(ctx, sqlcgen.CreateAssignmentItemParams{ID: item.ID, TenantID: tenantID, AssignmentID: assignmentID, ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, Seq: item.Seq})
+		row, err := s.q.CreateAssignmentItem(ctx, sqlcgen.CreateAssignmentItemParams{TenantID: tenantID, AssignmentID: assignmentID, ItemID: ids[contracts.ContentItemRef{ItemCode: item.ItemCode, ItemVersion: item.ItemVersion}], Score: item.Score, Seq: item.Seq})
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, assignmentItemFromRow(row))
+		loaded := assignmentItemFromRow(row)
+		loaded.ItemCode, loaded.ItemVersion = item.ItemCode, item.ItemVersion
+		out = append(out, loaded)
 	}
 	return out, nil
 }
@@ -104,12 +156,20 @@ func (s *txStore) ListAssignmentItems(ctx context.Context, tenantID, assignmentI
 	for _, row := range rows {
 		out = append(out, assignmentItemFromRow(row))
 	}
-	return out, nil
-}
 
-// CountAssignmentSubmissions 统计作业提交数量。
-func (s *txStore) CountAssignmentSubmissions(ctx context.Context, tenantID, assignmentID int64) (int64, error) {
-	return s.q.CountAssignmentSubmissions(ctx, sqlcgen.CountAssignmentSubmissionsParams{TenantID: tenantID, AssignmentID: assignmentID})
+	ids := make([]int64, 0, len(out))
+	for _, item := range out {
+		ids = append(ids, item.ItemID)
+	}
+	refs, err := s.references.ReadContentReferences(ctx, tenantID, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		ref := refs[out[i].ItemID]
+		out[i].ItemCode, out[i].ItemVersion = ref.ItemCode, ref.ItemVersion
+	}
+	return out, nil
 }
 
 // CountStudentAttempts 统计学生作业提交次数。
@@ -149,11 +209,11 @@ func (s *txStore) CreateSubmission(ctx context.Context, sub Submission) (Submiss
 	if err != nil {
 		return Submission{}, err
 	}
-	row, err := s.q.CreateSubmission(ctx, sqlcgen.CreateSubmissionParams{ID: sub.ID, TenantID: sub.TenantID, AssignmentID: sub.AssignmentID, StudentID: sub.StudentID, AttemptNo: sub.AttemptNo, ContentRef: content, FinalScore: pgtypex.Int4Ptr(sub.FinalScore), IsLate: sub.IsLate, Status: sub.Status})
+	row, err := s.q.CreateSubmission(ctx, sqlcgen.CreateSubmissionParams{ID: sub.ID, TenantID: sub.TenantID, AssignmentID: sub.AssignmentID, StudentID: sub.StudentID, AttemptNo: sub.AttemptNo, ContentRef: content, SubmittedAt: timex.RequiredTimestamptz(sub.SubmittedAt)})
 	if err != nil {
 		return Submission{}, err
 	}
-	return submissionFromRow(row)
+	return s.ReadSubmission(ctx, sub.TenantID, row)
 }
 
 // GetSubmission 锁定并读取待批改提交。
@@ -162,7 +222,7 @@ func (s *txStore) GetSubmission(ctx context.Context, tenantID, id int64) (Submis
 	if err != nil {
 		return Submission{}, err
 	}
-	return submissionFromRow(row)
+	return s.ReadSubmission(ctx, tenantID, row)
 }
 
 func (s *txStore) ReadSubmission(ctx context.Context, tenantID, id int64) (Submission, error) {
@@ -170,33 +230,21 @@ func (s *txStore) ReadSubmission(ctx context.Context, tenantID, id int64) (Submi
 	if err != nil {
 		return Submission{}, err
 	}
-	return submissionFromRow(row)
+	return submissionFromValues(row.ID, row.TenantID, row.AssignmentID, row.StudentID, row.AttemptNo,
+		row.ContentRef, row.AutoScore, row.ManualScore, row.FinalScore, row.Comment, row.ManualMaxScore, row.IsLate, row.Status, row.SubmittedAt)
 }
 
 // GetSubmissionBySourceRef 按判题来源锁定并读取提交。
 func (s *txStore) GetSubmissionBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (Submission, error) {
-	row, err := s.q.GetSubmissionBySourceRef(ctx, sqlcgen.GetSubmissionBySourceRefParams{TenantID: tenantID, SourceRef: sourceRef})
+	submissionID, itemSeq, ok := parseSubmissionItemSource(sourceRef)
+	if !ok {
+		return Submission{}, pgx.ErrNoRows
+	}
+	row, err := s.q.GetSubmissionBySourceRef(ctx, sqlcgen.GetSubmissionBySourceRefParams{TenantID: tenantID, SourceRef: sourceRef, SubmissionID: submissionID, AssignmentItemSeq: itemSeq})
 	if err != nil {
 		return Submission{}, err
 	}
-	return submissionFromRow(row)
-}
-
-// ListJudgeOutboxBySubmission 查询同一次提交的所有自动判题派发记录。
-func (s *txStore) ListJudgeOutboxBySubmission(ctx context.Context, tenantID, submissionID int64) ([]JudgeOutbox, error) {
-	rows, err := s.q.ListJudgeOutboxBySubmission(ctx, sqlcgen.ListJudgeOutboxBySubmissionParams{TenantID: tenantID, SubmissionID: submissionID})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]JudgeOutbox, 0, len(rows))
-	for _, row := range rows {
-		item, err := outboxFromRow(row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, nil
+	return s.ReadSubmission(ctx, tenantID, row)
 }
 
 // ListSubmissionsByAssignment 查询作业提交分页。
@@ -213,7 +261,8 @@ func (s *txStore) ListSubmissionsByAssignment(ctx context.Context, query Submiss
 	}
 	out := make([]Submission, 0, len(rows))
 	for _, row := range rows {
-		item, err := submissionFromRow(row)
+		item, err := submissionFromValues(row.ID, row.TenantID, row.AssignmentID, row.StudentID, row.AttemptNo,
+			row.ContentRef, row.AutoScore, row.ManualScore, row.FinalScore, row.Comment, row.ManualMaxScore, row.IsLate, row.Status, row.SubmittedAt)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -236,34 +285,21 @@ func (s *txStore) CountSubmissionsByStatusAndLate(ctx context.Context, tenantID,
 }
 
 // UpdateSubmissionManualGrade 更新教师批改分。
-func (s *txStore) UpdateSubmissionManualGrade(ctx context.Context, tenantID, id int64, manual int32, final *int32, comment string) (Submission, error) {
-	row, err := s.q.UpdateSubmissionManualGrade(ctx, sqlcgen.UpdateSubmissionManualGradeParams{TenantID: tenantID, SubmissionID: id, ManualScore: pgtypex.Int4(manual), FinalScore: pgtypex.Int4Ptr(final), Comment: pgtypex.Text(comment)})
+func (s *txStore) UpdateSubmissionManualGrade(ctx context.Context, tenantID, id int64, manual int32, comment string) (Submission, error) {
+	row, err := s.q.UpdateSubmissionManualGrade(ctx, sqlcgen.UpdateSubmissionManualGradeParams{TenantID: tenantID, SubmissionID: id, ManualScore: manual, Comment: comment})
 	if err != nil {
 		return Submission{}, err
 	}
-	return submissionFromRow(row)
-}
-
-// UpdateSubmissionAutoScore 按提交聚合自动分和迟交处理后的最终分。
-func (s *txStore) UpdateSubmissionAutoScore(ctx context.Context, tenantID, submissionID int64, score int32, final *int32) (Submission, error) {
-	row, err := s.q.UpdateSubmissionAutoScore(ctx, sqlcgen.UpdateSubmissionAutoScoreParams{TenantID: tenantID, SubmissionID: submissionID, AutoScore: pgtypex.Int4(score), FinalScore: pgtypex.Int4Ptr(final)})
-	if err != nil {
-		return Submission{}, err
-	}
-	return submissionFromRow(row)
+	return s.ReadSubmission(ctx, tenantID, row)
 }
 
 // CreateJudgeOutbox 创建自动判题 outbox。
 func (s *txStore) CreateJudgeOutbox(ctx context.Context, outbox JudgeOutbox) (JudgeOutbox, error) {
-	extra, err := encodeMap(outbox.ExtraInput)
+	row, err := s.q.CreateJudgeOutbox(ctx, sqlcgen.CreateJudgeOutboxParams{TenantID: outbox.TenantID, SubmissionID: outbox.SubmissionID, AssignmentItemSeq: outbox.AssignmentItemSeq, AssignmentID: outbox.AssignmentID})
 	if err != nil {
 		return JudgeOutbox{}, err
 	}
-	row, err := s.q.CreateJudgeOutbox(ctx, sqlcgen.CreateJudgeOutboxParams{ID: outbox.ID, TenantID: outbox.TenantID, SubmissionID: outbox.SubmissionID, AssignmentItemID: outbox.AssignmentItemID, AssignmentID: outbox.AssignmentID, SourceOwnerID: outbox.SourceOwnerID, SourceCourseID: outbox.SourceCourseID, SourceScope: outbox.SourceScope, StudentID: outbox.StudentID, ItemCode: outbox.ItemCode, ItemVersion: outbox.ItemVersion, ExtraInput: extra, SourceRef: outbox.SourceRef})
-	if err != nil {
-		return JudgeOutbox{}, err
-	}
-	return outboxFromRow(row)
+	return s.loadJudgeOutbox(ctx, sqlcgen.CreateJudgeOutboxRow(row))
 }
 
 // ClaimJudgeOutbox 声明待派发判题任务。
@@ -274,13 +310,13 @@ func (s *txStore) ClaimJudgeOutbox(ctx context.Context, tenantID int64, limit, m
 	}
 	out := make([]JudgeOutbox, 0, len(rows))
 	for _, row := range rows {
-		item, err := outboxFromRow(row)
+		item, err := outboxFromRow(sqlcgen.CreateJudgeOutboxRow(row))
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, item)
 	}
-	return out, nil
+	return s.loadJudgeOutboxReferences(ctx, out)
 }
 
 // ClaimJudgeOutboxAcrossTenants 声明所有租户待派发判题任务,仅供模块后台任务使用。
@@ -291,13 +327,13 @@ func (s *txStore) ClaimJudgeOutboxAcrossTenants(ctx context.Context, limit, maxA
 	}
 	out := make([]JudgeOutbox, 0, len(rows))
 	for _, row := range rows {
-		item, err := outboxFromRow(row)
+		item, err := outboxFromRow(sqlcgen.CreateJudgeOutboxRow(row))
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, item)
 	}
-	return out, nil
+	return s.loadJudgeOutboxReferences(ctx, out)
 }
 
 // ExhaustExpiredJudgeOutbox 终止已耗尽派发次数的过期租约。
@@ -311,48 +347,55 @@ func (s *txStore) ExhaustExpiredJudgeOutboxAcrossTenants(ctx context.Context, ma
 }
 
 // CompleteJudgeOutbox 标记判题派发完成。
-func (s *txStore) CompleteJudgeOutbox(ctx context.Context, tenantID, id int64, leaseToken string) (JudgeOutbox, error) {
-	row, err := s.q.CompleteJudgeOutbox(ctx, sqlcgen.CompleteJudgeOutboxParams{TenantID: tenantID, ID: id, LeaseToken: leaseToken})
+func (s *txStore) CompleteJudgeOutbox(ctx context.Context, tenantID int64, sourceRef, leaseToken string) (JudgeOutbox, error) {
+	submissionID, itemSeq, ok := parseSubmissionItemSource(sourceRef)
+	if !ok {
+		return JudgeOutbox{}, pgx.ErrNoRows
+	}
+	row, err := s.q.CompleteJudgeOutbox(ctx, sqlcgen.CompleteJudgeOutboxParams{TenantID: tenantID, SourceRef: sourceRef, SubmissionID: submissionID, AssignmentItemSeq: itemSeq, LeaseToken: leaseToken})
 	if err != nil {
 		return JudgeOutbox{}, err
 	}
-	return outboxFromRow(row)
+	return s.loadJudgeOutbox(ctx, sqlcgen.CreateJudgeOutboxRow(row))
 }
 
 // RetryJudgeOutbox 在本次派发失败后回退 outbox;尝试次数已在认领时递增。
-func (s *txStore) RetryJudgeOutbox(ctx context.Context, tenantID, id int64, maxAttempts int32, lastError, leaseToken string) (JudgeOutbox, error) {
-	row, err := s.q.RetryJudgeOutbox(ctx, sqlcgen.RetryJudgeOutboxParams{TenantID: tenantID, ID: id, MaxAttempts: maxAttempts, LastError: pgtypex.Text(lastError), LeaseToken: leaseToken})
+func (s *txStore) RetryJudgeOutbox(ctx context.Context, tenantID int64, sourceRef string, maxAttempts int32, lastError, leaseToken string) (JudgeOutbox, error) {
+	submissionID, itemSeq, ok := parseSubmissionItemSource(sourceRef)
+	if !ok {
+		return JudgeOutbox{}, pgx.ErrNoRows
+	}
+	row, err := s.q.RetryJudgeOutbox(ctx, sqlcgen.RetryJudgeOutboxParams{TenantID: tenantID, SourceRef: sourceRef, SubmissionID: submissionID, AssignmentItemSeq: itemSeq, MaxAttempts: maxAttempts, LastError: lastError, LeaseToken: leaseToken})
 	if err != nil {
 		return JudgeOutbox{}, err
 	}
-	return outboxFromRow(row)
-}
-
-// RevokeSubmissionAutoScore 判题执行失败时撤销本次提交的自动分与最终分,保留人工分,回到已提交(等待判题恢复)。
-func (s *txStore) RevokeSubmissionAutoScore(ctx context.Context, tenantID, submissionID int64) (Submission, error) {
-	row, err := s.q.RevokeSubmissionAutoScore(ctx, sqlcgen.RevokeSubmissionAutoScoreParams{TenantID: tenantID, ID: submissionID})
-	if err != nil {
-		return Submission{}, err
-	}
-	return submissionFromRow(row)
+	return s.loadJudgeOutbox(ctx, sqlcgen.CreateJudgeOutboxRow(row))
 }
 
 // MarkJudgeOutboxResult 回写单题判题结果。
 func (s *txStore) MarkJudgeOutboxResult(ctx context.Context, tenantID int64, sourceRef string, score int32, completedAt time.Time) (JudgeOutbox, error) {
-	row, err := s.q.MarkJudgeOutboxResult(ctx, sqlcgen.MarkJudgeOutboxResultParams{TenantID: tenantID, SourceRef: sourceRef, Score: pgtypex.Int4(score), CompletedAt: timex.Timestamptz(completedAt)})
+	submissionID, itemSeq, ok := parseSubmissionItemSource(sourceRef)
+	if !ok {
+		return JudgeOutbox{}, pgx.ErrNoRows
+	}
+	row, err := s.q.MarkJudgeOutboxResult(ctx, sqlcgen.MarkJudgeOutboxResultParams{TenantID: tenantID, SourceRef: sourceRef, SubmissionID: submissionID, AssignmentItemSeq: itemSeq, Score: score, CompletedAt: timex.RequiredTimestamptz(completedAt)})
 	if err != nil {
 		return JudgeOutbox{}, err
 	}
-	return outboxFromRow(row)
+	return s.loadJudgeOutbox(ctx, sqlcgen.CreateJudgeOutboxRow(row))
 }
 
 // MarkJudgeOutboxFailedResult 记录 M3 判题终态失败原因。
 func (s *txStore) MarkJudgeOutboxFailedResult(ctx context.Context, tenantID int64, sourceRef, reason string, failedAt time.Time) (JudgeOutbox, error) {
-	row, err := s.q.MarkJudgeOutboxFailedResult(ctx, sqlcgen.MarkJudgeOutboxFailedResultParams{TenantID: tenantID, SourceRef: sourceRef, LastError: pgtypex.Text(reason), CompletedAt: timex.Timestamptz(failedAt)})
+	submissionID, itemSeq, ok := parseSubmissionItemSource(sourceRef)
+	if !ok {
+		return JudgeOutbox{}, pgx.ErrNoRows
+	}
+	row, err := s.q.MarkJudgeOutboxFailedResult(ctx, sqlcgen.MarkJudgeOutboxFailedResultParams{TenantID: tenantID, SourceRef: sourceRef, SubmissionID: submissionID, AssignmentItemSeq: itemSeq, LastError: reason, CompletedAt: timex.RequiredTimestamptz(failedAt)})
 	if err != nil {
 		return JudgeOutbox{}, err
 	}
-	return outboxFromRow(row)
+	return s.loadJudgeOutbox(ctx, sqlcgen.CreateJudgeOutboxRow(row))
 }
 
 // UpsertDraft 保存作答草稿。
@@ -361,7 +404,7 @@ func (s *txStore) UpsertDraft(ctx context.Context, draft SubmissionDraft) (Submi
 	if err != nil {
 		return SubmissionDraft{}, err
 	}
-	row, err := s.q.UpsertSubmissionDraft(ctx, sqlcgen.UpsertSubmissionDraftParams{ID: draft.ID, TenantID: draft.TenantID, AssignmentID: draft.AssignmentID, StudentID: draft.StudentID, Content: content})
+	row, err := s.q.UpsertSubmissionDraft(ctx, sqlcgen.UpsertSubmissionDraftParams{TenantID: draft.TenantID, AssignmentID: draft.AssignmentID, StudentID: draft.StudentID, Content: content})
 	if err != nil {
 		return SubmissionDraft{}, err
 	}

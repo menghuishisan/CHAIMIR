@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -195,12 +196,7 @@ func sessionAccountAuthorized(session Session, accountID int64) bool {
 	if session.OwnerAccountID == accountID {
 		return true
 	}
-	for _, sharedAccountID := range session.SharedAccountIDs {
-		if sharedAccountID == accountID {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(session.SharedAccountIDs, accountID)
 }
 
 // validateAction 校验客户端上报的操作序列内容。
@@ -240,7 +236,7 @@ func validateApprovalReport(report ValidationReport, pkg Package) error {
 		return apperr.ErrSimPackageValidationFailed
 	}
 	var frames []BackendSnapshot
-	if err := jsonx.DecodeStrictKnownFields(report.PreviewFrames, &frames); err != nil {
+	if err := jsonvalue.DecodeKnownFields(report.PreviewFrames, &frames); err != nil {
 		return apperr.ErrSimPackageValidationFailed.WithCause(err)
 	}
 	if err := validatePreviewFrames(frames, pkg.ScaleLimit); err != nil {
@@ -344,12 +340,7 @@ func payloadValueMatchesParam(value any, param InteractionParam) bool {
 		if text == "" {
 			return false
 		}
-		for _, option := range param.Options {
-			if text == option {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(param.Options, text)
 	default:
 		return false
 	}
@@ -424,8 +415,5 @@ func publicReplayKey(key string) bool {
 
 // shareUsable 判断分享码是否仍可公开读取。
 func shareUsable(share Share, now time.Time) bool {
-	if share.Status != ShareActive {
-		return false
-	}
 	return share.ExpireAt.IsZero() || now.Before(share.ExpireAt)
 }

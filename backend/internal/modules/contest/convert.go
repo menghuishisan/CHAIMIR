@@ -11,7 +11,11 @@ import (
 
 // contestDTOFromModel 转换竞赛定义为 HTTP 输出。
 func contestDTOFromModel(item Contest) ContestDTO {
-	return ContestDTO{ID: ids.ID(item.ID), OrganizerID: ids.ID(item.OrganizerID), LeaderboardTopic: leaderboardTopic(item.TenantID, item.ID), Name: item.Name, Mode: item.Mode, MatchMode: item.MatchMode, TeamMode: item.TeamMode, SignupStart: item.SignupStart, SignupEnd: item.SignupEnd, StartAt: item.StartAt, EndAt: item.EndAt, FreezeMinutes: item.FreezeMinutes, Status: item.Status, CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt}
+	reason := ""
+	if item.SafetyPaused {
+		reason = "image_security_revoked"
+	}
+	return ContestDTO{ID: ids.ID(item.ID), OrganizerID: ids.ID(item.OrganizerID), LeaderboardTopic: leaderboardTopic(item.TenantID, item.ID), Name: item.Name, Mode: item.Mode, MatchMode: item.MatchMode, TeamMode: item.TeamMode, SignupStart: item.SignupStart, SignupEnd: item.SignupEnd, StartAt: item.StartAt, EndAt: item.EndAt, FreezeMinutes: item.FreezeMinutes, Status: item.Status, SafetyPaused: item.SafetyPaused, SafetyPauseStartedAt: item.SafetyPauseStartedAt, SafetyPauseReason: reason, CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt}
 }
 
 // leaderboardTopic 使用数据所属主办方，跨校队员不改变主题前缀。
@@ -21,21 +25,21 @@ func leaderboardTopic(tenantID, contestID int64) string {
 
 // problemDTOFromModel 转换竞赛题引用为 HTTP 输出。
 func problemDTOFromModel(item ContestProblem) ProblemDTO {
-	return ProblemDTO{ID: ids.ID(item.ID), ContestID: ids.ID(item.ContestID), ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, DynamicScore: item.DynamicScore, BattleRule: item.BattleRule, Seq: item.Seq, CompositionDigest: item.CompositionDigest}
+	return ProblemDTO{ContestID: ids.ID(item.ContestID), ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, Score: item.Score, DynamicScore: item.DynamicScore, BattleRule: item.BattleRule, Seq: item.Seq, CompositionDigest: item.CompositionDigest}
 }
 
 // teamDTOFromModel 转换队伍及成员为 HTTP 输出。
 func teamDTOFromModel(item Team) TeamDTO {
-	out := TeamDTO{ID: ids.ID(item.ID), ContestID: ids.ID(item.ContestID), Name: item.Name, InviteCode: item.InviteCode, Status: item.Status, CreatedAt: item.CreatedAt}
+	out := TeamDTO{ID: ids.ID(item.ID), ContestID: ids.ID(item.ContestID), Name: item.Name, InviteCode: item.InviteCode, Status: item.Status}
 	out.Members = make([]TeamMemberDTO, 0, len(item.Members))
 	for _, member := range item.Members {
-		out.Members = append(out.Members, TeamMemberDTO{ID: ids.ID(member.ID), TeamID: ids.ID(member.TeamID), AccountID: ids.ID(member.AccountID), MemberTenantID: ids.ID(member.MemberTenantID), IsLeader: member.IsLeader, JoinedAt: member.JoinedAt})
+		out.Members = append(out.Members, TeamMemberDTO{AccountID: ids.ID(member.AccountID), MemberTenantID: ids.ID(member.MemberTenantID), IsLeader: member.IsLeader})
 	}
 	return out
 }
 
 func submissionDTOFromModel(item SolveSubmission, task contracts.JudgeTaskInfo, maxScore int32) SubmissionDTO {
-	out := SubmissionDTO{ID: ids.ID(item.ID), ContestID: ids.ID(item.ContestID), ProblemID: ids.ID(item.ProblemID), TeamID: ids.ID(item.TeamID), SubmitterTenantID: ids.ID(item.SubmitterTenantID), SubmitterID: ids.ID(item.SubmitterID), ContentRef: item.ContentRef, SourceRef: item.SourceRef, JudgeTaskRef: item.JudgeTaskRef, JudgeStatus: task.Status, SandboxRef: item.SandboxRef, SubmittedAt: item.SubmittedAt}
+	out := SubmissionDTO{ID: ids.ID(item.ID), ContestID: ids.ID(item.ContestID), ProblemSeq: item.ProblemSeq, TeamID: ids.ID(item.TeamID), SubmitterTenantID: ids.ID(item.SubmitterTenantID), SubmitterID: ids.ID(item.SubmitterID), ContentRef: item.ContentRef, SourceRef: item.SourceRef, JudgeTaskRef: item.JudgeTaskRef, JudgeStatus: task.Status, SandboxRef: item.SandboxRef, SubmittedAt: item.SubmittedAt}
 	if task.Status == contracts.JudgeTaskStatusDone {
 		out.Passed = task.Result.Passed
 		if !out.Passed {
@@ -52,23 +56,23 @@ func submissionDTOFromModel(item SolveSubmission, task contracts.JudgeTaskInfo, 
 // contestSandboxResponseFromInfo 投影 M2 摘要到 M8 学生网关响应，禁止把组织方 Namespace 透传给浏览器。
 func contestSandboxResponseFromInfo(info contracts.SandboxInfo) ContestSandboxResponse {
 	return ContestSandboxResponse{
-		SandboxID:           ids.ID(info.SandboxID),
-		SourceRef:           info.SourceRef,
-		OwnerAccountID:      ids.ID(info.OwnerAccountID),
+		SandboxID:      ids.ID(info.SandboxID),
+		SourceRef:      info.SourceRef,
+		OwnerAccountID: ids.ID(info.OwnerAccountID),
 
-		RuntimeInstances:    append([]string{}, info.RuntimeInstances...),
-		Phase:               info.Phase,
-		Status:              info.Status,
-		ToolAccess:          append([]contracts.SandboxToolAccess(nil), info.ToolAccess...),
-		Capabilities:        info.Capabilities,
-		ResourceUsage:       info.ResourceUsage,
-		WorkspaceRevision:   info.WorkspaceRevision,
+		RuntimeInstances:  append([]string{}, info.RuntimeInstances...),
+		Phase:             info.Phase,
+		Status:            info.Status,
+		ToolAccess:        append([]contracts.SandboxToolAccess(nil), info.ToolAccess...),
+		Capabilities:      info.Capabilities,
+		ResourceUsage:     info.ResourceUsage,
+		WorkspaceRevision: info.WorkspaceRevision,
 	}
 }
 
 // battleEntryDTOFromModel 转换对抗参战物为 HTTP 输出。
 func battleEntryDTOFromModel(item BattleEntry) BattleEntryDTO {
-	return BattleEntryDTO{ID: ids.ID(item.ID), ContestID: ids.ID(item.ContestID), ProblemID: ids.ID(item.ProblemID), TeamID: ids.ID(item.TeamID), Role: item.Role, ArtifactRef: item.ArtifactRef, CodeHash: item.ArtifactHash, VersionNo: item.VersionNo, IsActive: item.IsActive, SubmittedAt: item.SubmittedAt}
+	return BattleEntryDTO{ID: ids.ID(item.ID), ContestID: ids.ID(item.ContestID), ProblemSeq: item.ProblemSeq, TeamID: ids.ID(item.TeamID), Role: item.Role, ArtifactRef: item.ArtifactRef, CodeHash: item.ArtifactHash, VersionNo: item.VersionNo, IsActive: item.IsActive, SubmittedAt: item.SubmittedAt}
 }
 
 // battleMatchDTOFromModel 转换对局为 HTTP 输出。
@@ -77,7 +81,7 @@ func battleMatchDTOFromModel(item BattleMatch) BattleMatchDTO {
 	if item.ScoreDelta != nil {
 		scoreDelta = &BattleScoreDeltaDTO{TeamAID: ids.ID(item.ScoreDelta.TeamAID), TeamBID: ids.ID(item.ScoreDelta.TeamBID), RatingABefore: item.ScoreDelta.RatingABefore, RatingBBefore: item.ScoreDelta.RatingBBefore, RatingAAfter: item.ScoreDelta.RatingAAfter, RatingBAfter: item.ScoreDelta.RatingBAfter, DeltaA: item.ScoreDelta.DeltaA, DeltaB: item.ScoreDelta.DeltaB, KFactor: item.ScoreDelta.KFactor, Result: item.ScoreDelta.Result}
 	}
-	return BattleMatchDTO{ID: ids.ID(item.ID), ContestID: ids.ID(item.ContestID), ProblemID: ids.ID(item.ProblemID), EntryAID: ids.ID(item.EntryAID), EntryBID: ids.ID(item.EntryBID), SourceRef: item.SourceRef, SandboxRef: item.SandboxRef, JudgeTaskRef: item.JudgeTaskRef, Result: item.Result, ScoreDelta: scoreDelta, ReplayAvailable: item.ReplayRef != "", Status: item.Status, MatchedAt: item.MatchedAt, FinishedAt: item.FinishedAt}
+	return BattleMatchDTO{ID: ids.ID(item.ID), ContestID: ids.ID(item.ContestID), ProblemSeq: item.ProblemSeq, EntryAID: ids.ID(item.EntryAID), EntryBID: ids.ID(item.EntryBID), SourceRef: item.SourceRef, SandboxRef: item.SandboxRef, JudgeTaskRef: item.JudgeTaskRef, Result: item.Result, ScoreDelta: scoreDelta, ReplayAvailable: item.ReplayRef != "", Status: item.Status, MatchedAt: item.MatchedAt, FinishedAt: item.FinishedAt}
 }
 
 // battleScoreDeltaAuditDetail 将固定结算结构转换为审计 JSON 字段,ID 仍按字符串保存。
@@ -90,7 +94,7 @@ func battleScoreDeltaAuditDetail(item *BattleScoreDelta) map[string]any {
 
 // ladderDTOFromModel 转换排行投影为 HTTP 输出。
 func ladderDTOFromModel(item LadderRank) LadderDTO {
-	return LadderDTO{TeamID: ids.ID(item.TeamID), Score: item.Score, SolvedCount: item.SolvedCount, LastSolveAt: optionalTime(item.LastSolveAt), Rank: item.Rank, UpdatedAt: item.UpdatedAt}
+	return LadderDTO{TeamID: ids.ID(item.TeamID), Score: item.Score, SolvedCount: item.SolvedCount, LastSolveAt: optionalTime(item.LastSolveAt), Rank: item.Rank}
 }
 
 // withLadderTeamNames 把队名合并进榜单行(返回新切片,不改动传入的列表);读不到的留空。
@@ -120,9 +124,9 @@ func resultSnapshotDTOFromModel(item LadderSnapshot, mode int16, names map[int64
 		if mode == ContestModeBattle {
 			solvedCount, lastSolveAt = 0, nil
 		}
-		ranking = append(ranking, LadderSnapshotEntryDTO{TeamID: ids.ID(entry.TeamID), TeamName: names[entry.TeamID], Score: entry.Score, SolvedCount: solvedCount, LastSolveAt: lastSolveAt, Rank: entry.Rank, UpdatedAt: entry.UpdatedAt})
+		ranking = append(ranking, LadderSnapshotEntryDTO{TeamID: ids.ID(entry.TeamID), TeamName: names[entry.TeamID], Score: entry.Score, SolvedCount: solvedCount, LastSolveAt: lastSolveAt, Rank: entry.Rank})
 	}
-	return ResultSnapshotDTO{ID: ids.ID(item.ID), TenantID: ids.ID(item.TenantID), ContestID: ids.ID(item.ContestID), FinalRanking: ranking, GeneratedAt: item.GeneratedAt}
+	return ResultSnapshotDTO{TenantID: ids.ID(item.TenantID), ContestID: ids.ID(item.ContestID), FinalRanking: ranking, GeneratedAt: item.GeneratedAt}
 }
 
 // ladderDTOsFromSnapshot 把内部榜单快照转换为列表接口使用的公开排行 DTO。
@@ -133,7 +137,7 @@ func ladderDTOsFromSnapshot(snapshot LadderSnapshot, mode int16) []LadderDTO {
 		if mode == ContestModeBattle {
 			solvedCount, lastSolveAt = 0, nil
 		}
-		out = append(out, LadderDTO{TeamID: ids.ID(entry.TeamID), Score: entry.Score, SolvedCount: solvedCount, LastSolveAt: lastSolveAt, Rank: entry.Rank, UpdatedAt: entry.UpdatedAt})
+		out = append(out, LadderDTO{TeamID: ids.ID(entry.TeamID), Score: entry.Score, SolvedCount: solvedCount, LastSolveAt: lastSolveAt, Rank: entry.Rank})
 	}
 	return out
 }

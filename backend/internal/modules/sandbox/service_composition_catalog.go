@@ -37,12 +37,18 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 		if runtime.Status != RuntimeStatusAvailable || runtime.SelftestStatus != RuntimeSelftestPassed {
 			return compositionCatalog{}, fmt.Errorf("运行时 %s 尚未通过平台自检", runtime.Code)
 		}
+		if err := runtime.AdapterSpec.Capabilities.Normalize(); err != nil {
+			return compositionCatalog{}, fmt.Errorf("运行时 %s 能力无效: %w", runtime.Code, err)
+		}
 		if err := validateComponentParams(ref.Params, runtime.AdapterSpec.Capabilities.ConfigSchema); err != nil {
 			return compositionCatalog{}, fmt.Errorf("运行时 %s 参数无效: %w", runtime.Code, err)
 		}
 		image, err := tx.GetRuntimeImageByVersionForShare(ctx, runtime.ID, ref.ImageVersion)
 		if err != nil {
 			return compositionCatalog{}, apperr.ErrSandboxRuntimeImageNotFound.WithCause(err)
+		}
+		if image.SelftestStatus != RuntimeSelftestPassed || image.ExecutionDigest != runtime.ExecutionDigest {
+			return compositionCatalog{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("运行时 %s 的镜像版本 %s 尚未通过当前执行契约自检", runtime.Code, image.Version))
 		}
 		runtimePlans = append(runtimePlans, RuntimePlan{InstanceCode: instance, Runtime: runtime, Image: image})
 		runtimeAdapters[instance] = runtime.AdapterSpec
@@ -59,6 +65,9 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 	}
 	toolByCode := make(map[string]Tool, len(tools))
 	for _, item := range tools {
+		if err := item.ResourceSpec.Capabilities.Normalize(); err != nil {
+			return compositionCatalog{}, fmt.Errorf("组件 %s 能力无效: %w", item.Code, err)
+		}
 		toolByCode[item.Code] = item
 	}
 	var selected []contracts.CompositionComponentRef
@@ -84,8 +93,7 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 			continue
 		}
 		for _, cap := range caps.Provides {
-			cap = strings.TrimSpace(cap)
-			providers[cap] = append(providers[cap], tool.Code)
+			providers[cap.Name+"@"+cap.Version] = append(providers[cap.Name+"@"+cap.Version], tool.Code)
 		}
 	}
 	for cap, codes := range providers {
@@ -93,15 +101,14 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 		providers[cap] = slices.Compact(codes)
 	}
 	var unresolved []CompositionRequirement
-	expandDependencies := func(owner string, required []string) error {
+	expandDependencies := func(owner string, required []CapabilityRef) error {
 		for _, capability := range required {
-			capability = strings.TrimSpace(capability)
 			if capabilityProvided(runtimesByInstance, selected, toolByCode, capability, owner) {
 				continue
 			}
 			candidates := []string{}
-			for _, code := range providers[capability] {
-				if _, alias := runtimeAdapters[code]; code != owner && !alias {
+			for _, code := range providers[capability.Name+"@"+capability.Version] {
+				if _, alias := runtimeAdapters[code]; code != owner && !alias && providesCapability(toolByCode[code].ResourceSpec.Capabilities.Provides, capability) {
 					candidates = append(candidates, code)
 				}
 			}
@@ -111,8 +118,7 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 			}
 			provider := candidates[0]
 			if err := validateComponentParams(nil, toolByCode[provider].ResourceSpec.Capabilities.ConfigSchema); err != nil {
-				var needsParams *jsonschema.ValidationError
-				if !errors.As(err, &needsParams) {
+				if _, ok := errors.AsType[*jsonschema.ValidationError](err); !ok {
 					return err
 				}
 				unresolved = append(unresolved, CompositionRequirement{SourceComponent: owner, Capability: capability, Candidates: candidates})

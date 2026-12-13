@@ -1,0 +1,117 @@
+schema_version: 1
+category: infra
+name: kind-node
+image: infra/kind-node
+labels:
+  app.kubernetes.io/name: kind-node
+  app.kubernetes.io/component: cluster-node
+  app.kubernetes.io/part-of: chaimir
+  chaimir.io/category: infra
+  chaimir.io/image: infra/kind-node
+  chaimir.io/data-driven: "false"
+  chaimir.io/student-access: "false"
+  chaimir.io/sensitivity: cluster-host
+  chaimir.io/scope: cluster
+  chaimir.io/source: platform-built
+description: 自管 Kind 的原生节点镜像，仅由部署层创建，不能作为沙箱组件或业务 Pod。
+source:
+  type: platform-built
+upstream:
+  preload_lock: preload-images.lock
+  components:
+    - image: library/ubuntu
+      registry: docker.io
+      version: "26.04"
+      digest: sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+  source_assets:
+    - name: kind
+      version: v0.33.0
+      url: https://codeload.github.com/kubernetes-sigs/kind/tar.gz/refs/tags/v0.33.0
+      sha256: 8b00b127eb567f30b028cb032d236d990404e9fd83ce7798db7f9c7a305fab34
+    - name: kubernetes
+      version: v1.36.8
+      url: https://codeload.github.com/kubernetes/kubernetes/tar.gz/refs/tags/v1.36.8
+      sha256: 82fb67ec4ecba138357b456ac8ba0c3f5720dc50d3367a4a3a6c5a8a4ceb353a
+    - name: containerd
+      version: v2.3.8
+      url: https://codeload.github.com/containerd/containerd/tar.gz/refs/tags/v2.3.8
+      sha256: e57da2563c8cc40134cf0123c1acfa50eac33f564159baef1e0e3603f9280191
+    - name: fuse-overlayfs-snapshotter
+      version: v2.1.7
+      url: https://codeload.github.com/containerd/fuse-overlayfs-snapshotter/tar.gz/refs/tags/v2.1.7
+      sha256: 333aa97470d8d81ca89ad2da456fa9685c310b64787f46347bcd6d2bc518f0a9
+    - name: runc
+      version: v1.6.0
+      url: https://codeload.github.com/opencontainers/runc/tar.gz/refs/tags/v1.6.0
+      sha256: e3ee6cd56e1a7ce9c21620d9a3dd04c18211ba369a8bc958c4c546d41f580ed5
+    - name: libpathrs
+      version: v0.2.6
+      url: https://github.com/cyphar/libpathrs/releases/download/v0.2.6/libpathrs-0.2.6.tar.xz
+      sha256: 7b1e3a2c3cc0bd9f94187edbb6d1ba9737deb2bf7f724df1ee37653ea405b2b0
+    - name: cri-tools
+      version: v1.36.0
+      url: https://codeload.github.com/kubernetes-sigs/cri-tools/tar.gz/refs/tags/v1.36.0
+      sha256: e0433207c55e08ab9e42e2fa3b3df3769ebae7695c145b600d79878be599e08f
+    - name: cni-plugins
+      version: v1.10.0
+      url: https://codeload.github.com/containernetworking/plugins/tar.gz/refs/tags/v1.10.0
+      sha256: 15a36f0a88e90704126d2d523a9704c4cab2439a4a19c9ac23961b31c2a311c6
+  reuse_policy: native-kind-node-security-rebuild
+  license: Apache-2.0
+private_delivery:
+  offline_bundle: true
+  import_project: infra
+build:
+  sources:
+    GO_BUILDER_IMAGE: base/go-builder
+  context: images/infra/kind-node
+  dockerfile: Dockerfile
+data_driven: false
+capabilities:
+  provides:
+    - name: kind-cluster-node
+      version: "1"
+env_keys:
+  config: []
+  secret: []
+secrets_required: []
+ports: []
+security:
+  run_as_non_root: false
+  read_only_root_filesystem: false
+  allow_privilege_escalation: true
+  privileged: true
+  host_network: false
+  automount_service_account_token: false
+  drop_capabilities: []
+  network_policy: cluster-host
+security_exceptions:
+  - field: run_as_non_root
+    reason: Kind 原生节点需以 root 启动 systemd、kubelet 与容器运行时；不是业务 Pod。
+  - field: read_only_root_filesystem
+    reason: Kind 原生节点持有 kubelet、containerd 及集群控制面状态。
+  - field: allow_privilege_escalation
+    reason: 仅由 Kind Docker provider 创建受控嵌套节点，不能授予学生或应用容器。
+  - field: privileged
+    reason: Kind 原生 provider 的嵌套节点要求；业务负载仍由 Kubernetes 与 gVisor 单独隔离。
+student_access:
+  enabled: false
+data_volumes: []
+backup:
+  required: false
+  mode: declarative-config-only
+selftest:
+  commands:
+    - name: native-node-tools
+      command:
+        - sh
+        - -ec
+        - containerd --version && ctr --version && kubeadm version -o short | grep -Fx v1.36.8-chaimir.1 && kubelet --version | grep -Fx 'Kubernetes v1.36.8-chaimir.1' && test -s /kind/preload-images.lock && grep -q '@sha256:' /kind/manifests/default-storage.yaml && test ! -e /kind/manifests/default-cni.yaml
+supply_chain:
+  preload_inventory: /kind/preload-images.lock
+  deployable: false
+  block_reason: "amd64 整节点与预载扫描、三节点创建和恢复已通过；仍缺 arm64 构建与验证、正式 Cilium 产物及标准 Up/Start/Watcher 全链路证据。"
+  sbom: true
+  trivy_required: true
+  cosign_required: true
+  pull_by_digest: true

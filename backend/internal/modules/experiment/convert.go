@@ -25,26 +25,24 @@ func teacherComponentConfigDTOFromModel(cfg ComponentConfig) TeacherComponentCon
 	for _, env := range cfg.Envs {
 		spec := env.CompositionSnapshot.Spec
 		out.Envs = append(out.Envs, TeacherEnvComponentDTO{
-			EnvComponentRequest: EnvComponentRequest{
-				ID:       env.ID,
-				Runtimes: cloneRuntimeRefs(spec.Runtimes),
+			ID:       env.ID,
+			Runtimes: cloneRuntimeRefs(spec.Runtimes),
 
-				Infra:                    cloneComponentRefs(spec.Infra),
-				Tools:                    cloneComponentRefs(spec.Tools),
-				Links:                    cloneCompositionLinks(spec.Links),
-				AccessProfile:            spec.AccessProfile,
-				ResourceProfile:          maps.Clone(spec.ResourceProfile),
-				NetworkProfile:           maps.Clone(spec.NetworkProfile),
-				InitAssets:               cloneCompositionInitAssets(spec.InitAssets),
-				InitChainSteps:           cloneCompositionChainSteps(spec.InitChainSteps),
-				InitCodeRef:              env.InitCodeRef,
-				InitScriptRef:            env.InitScriptRef,
-				KeepAlive:                env.KeepAlive,
-				SnapshotEnabled:          env.SnapshotEnabled,
-				KeepAliveMinutes:         env.KeepAliveMinutes,
-				SnapshotRetentionMinutes: env.SnapshotRetentionMinutes,
-			},
-			CompositionDigest: env.CompositionSnapshot.Digest,
+			Infra:                    cloneComponentRefs(spec.Infra),
+			Tools:                    cloneComponentRefs(spec.Tools),
+			Links:                    cloneCompositionLinks(spec.Links),
+			AccessProfile:            spec.AccessProfile,
+			ResourceProfile:          maps.Clone(spec.ResourceProfile),
+			NetworkProfile:           maps.Clone(spec.NetworkProfile),
+			InitAssets:               cloneCompositionInitAssets(spec.InitAssets),
+			InitChainSteps:           cloneCompositionChainSteps(spec.InitChainSteps),
+			InitCodeRef:              env.InitCodeRef,
+			InitScriptRef:            env.InitScriptRef,
+			KeepAlive:                env.KeepAlive,
+			SnapshotEnabled:          env.SnapshotEnabled,
+			KeepAliveMinutes:         env.KeepAliveMinutes,
+			SnapshotRetentionMinutes: env.SnapshotRetentionMinutes,
+			CompositionDigest:        env.CompositionSnapshot.Digest,
 		})
 	}
 	return out
@@ -189,14 +187,14 @@ func checkpointDTOFromModel(cp CheckpointResult) CheckpointDTO {
 }
 
 func groupDTOFromModel(item ExperimentGroup, profiles map[int64]contracts.AccountInfo) GroupDTO {
-	out := GroupDTO{ID: ids.ID(item.ID), ExperimentID: ids.ID(item.ExperimentID), Name: item.Name, CreatedAt: item.CreatedAt}
+	out := GroupDTO{ID: ids.ID(item.ID), ExperimentID: ids.ID(item.ExperimentID), Name: item.Name}
 	out.Members = make([]GroupMemberDTO, 0, len(item.Members))
 	for _, member := range item.Members {
 		profile, ok := profiles[member.StudentID]
 		if !ok {
 			profile = contracts.AccountInfo{Name: "已离校学生"}
 		}
-		out.Members = append(out.Members, GroupMemberDTO{ID: ids.ID(member.ID), GroupID: ids.ID(member.GroupID), StudentID: ids.ID(member.StudentID), StudentName: profile.Name, StudentNo: profile.No, Role: member.Role, CreatedAt: member.CreatedAt})
+		out.Members = append(out.Members, GroupMemberDTO{StudentID: ids.ID(member.StudentID), StudentName: profile.Name, StudentNo: profile.No, Role: member.Role})
 	}
 	return out
 }
@@ -217,12 +215,12 @@ func reportDTOFromModel(item ExperimentReport, profiles map[int64]contracts.Acco
 		profile = contracts.AccountInfo{Name: "已离校学生"}
 	}
 	score, comment := reportGrade(item)
-	return ReportDTO{ID: ids.ID(item.ID), InstanceID: ids.ID(item.InstanceID), StudentID: ids.ID(item.StudentID), StudentName: profile.Name, StudentNo: profile.No, ManualScore: score, Comment: comment, Status: item.Status, SubmittedAt: item.SubmittedAt}
+	return ReportDTO{InstanceID: ids.ID(item.InstanceID), StudentID: ids.ID(item.StudentID), StudentName: profile.Name, StudentNo: profile.No, ManualScore: score, Comment: comment, Status: item.Status, SubmittedAt: item.SubmittedAt}
 }
 
 func studentReportDTOFromModel(item ExperimentReport) StudentReportDTO {
 	score, comment := reportGrade(item)
-	return StudentReportDTO{ID: ids.ID(item.ID), InstanceID: ids.ID(item.InstanceID), ManualScore: score, Comment: comment, Status: item.Status, SubmittedAt: item.SubmittedAt}
+	return StudentReportDTO{InstanceID: ids.ID(item.InstanceID), ManualScore: score, Comment: comment, Status: item.Status, SubmittedAt: item.SubmittedAt}
 }
 
 func reportGrade(item ExperimentReport) (*float64, string) {

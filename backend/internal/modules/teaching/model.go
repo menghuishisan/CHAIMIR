@@ -14,9 +14,10 @@ type Course struct {
 	Type        int16
 	Difficulty  int16
 	CoverRef    string
+	SemesterID  int64
 	Semester    string
 	Credits     float64
-	Schedule    map[string]any
+	Schedule    []CourseScheduleSlot
 	StartAt     time.Time
 	EndAt       time.Time
 	InviteCode  string
@@ -27,13 +28,11 @@ type Course struct {
 }
 
 type Chapter struct {
-	ID        int64
-	TenantID  int64
-	CourseID  int64
-	Title     string
-	Sort      int32
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID       int64
+	TenantID int64
+	CourseID int64
+	Title    string
+	Sort     int32
 }
 
 type Lesson struct {
@@ -44,12 +43,9 @@ type Lesson struct {
 	ContentType int16
 	ContentRef  map[string]any
 	Sort        int32
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
 }
 
 type CourseMember struct {
-	ID        int64
 	TenantID  int64
 	CourseID  int64
 	StudentID int64
@@ -66,21 +62,19 @@ type Assignment struct {
 	DueAt       time.Time
 	MaxAttempts int32
 	LatePolicy  int16
-	LatePenalty map[string]any
+	LatePenalty AssignmentLatePenalty
 	Status      int16
 	CreatedAt   time.Time
-	UpdatedAt   time.Time
 }
 
 type AssignmentItem struct {
-	ID           int64
 	TenantID     int64
 	AssignmentID int64
+	ItemID       int64
 	ItemCode     string
 	ItemVersion  string
 	Score        int32
 	Seq          int32
-	CreatedAt    time.Time
 }
 
 type AssignmentDetail struct {
@@ -97,48 +91,45 @@ type AssignmentItemFace struct {
 }
 
 type Submission struct {
-	ID           int64
-	TenantID     int64
-	AssignmentID int64
-	StudentID    int64
-	AttemptNo    int32
-	ContentRef   map[string]any
-	AutoScore    *int32
-	ManualScore  *int32
-	FinalScore   *int32
-	Comment      string
-	IsLate       bool
-	Status       int16
-	SubmittedAt  time.Time
+	ID             int64
+	TenantID       int64
+	AssignmentID   int64
+	StudentID      int64
+	AttemptNo      int32
+	ContentRef     map[string]any
+	ManualMaxScore int32
+	AutoScore      *int32
+	ManualScore    *int32
+	FinalScore     *int32
+	Comment        string
+	IsLate         bool
+	Status         int16
+	SubmittedAt    time.Time
 }
 
 type JudgeOutbox struct {
-	ID               int64
-	TenantID         int64
-	SubmissionID     int64
-	AssignmentItemID int64
-	AssignmentID     int64
-	SourceOwnerID    int64
-	SourceCourseID   int64
-	SourceScope      string
-	StudentID        int64
-	ItemCode         string
-	ItemVersion      string
-	ExtraInput       map[string]any
-	SourceRef        string
-	Status           int16
-	RetryCount       int32
-	LastError        string
-	Score            int32
-	CompletedAt      time.Time
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
-	LeaseToken       string
-	LeaseUntil       time.Time
+	TenantID          int64
+	SubmissionID      int64
+	AssignmentItemSeq int32
+	AssignmentID      int64
+	SourceOwnerID     int64
+	SourceCourseID    int64
+	StudentID         int64
+	ItemID            int64
+	ItemCode          string
+	ItemVersion       string
+	ExtraInput        map[string]any
+	SourceRef         string
+	Status            int16
+	RetryCount        int32
+	LastError         string
+	Score             int32
+	CompletedAt       time.Time
+	LeaseToken        string
+	LeaseUntil        time.Time
 }
 
 type SubmissionDraft struct {
-	ID           int64
 	TenantID     int64
 	AssignmentID int64
 	StudentID    int64
@@ -147,7 +138,6 @@ type SubmissionDraft struct {
 }
 
 type LessonProgress struct {
-	ID          int64
 	TenantID    int64
 	LessonID    int64
 	StudentID   int64
@@ -182,7 +172,6 @@ type Announcement struct {
 }
 
 type CourseReview struct {
-	ID        int64
 	TenantID  int64
 	CourseID  int64
 	StudentID int64
@@ -191,19 +180,9 @@ type CourseReview struct {
 	CreatedAt time.Time
 }
 
-type GradeWeight struct {
-	ID         int64
-	TenantID   int64
-	CourseID   int64
-	SourceType int16
-	SourceRef  string
-	Weight     float64
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
-}
+type GradeWeight = GradeWeightInput
 
 type CourseGrade struct {
-	ID            int64
 	TenantID      int64
 	CourseID      int64
 	Semester      string
@@ -216,24 +195,10 @@ type CourseGrade struct {
 	UpdatedAt     time.Time
 }
 
-// CourseGradeExportRequest 是 M6 持久化的可重放成绩导出请求。
-type CourseGradeExportRequest struct {
-	TransferTaskID int64
-	TenantID       int64
-	AccountID      int64
-	CourseID       int64
-	NextCheckAt    time.Time
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-	LeaseToken     string
-	LeaseUntil     time.Time
-}
-
 // TeachingGradeEventOutbox 是成绩变更事件的生产者 outbox 记录。
 type TeachingGradeEventOutbox struct {
 	Revision       int64
 	LockRevision   int64
-	ID             int64
 	TenantID       int64
 	CourseID       int64
 	StudentID      int64
@@ -243,8 +208,6 @@ type TeachingGradeEventOutbox struct {
 	RetryCount     int32
 	NextAttemptAt  time.Time
 	LastError      string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
 	LeaseToken     string
 	LeaseUntil     time.Time
 }

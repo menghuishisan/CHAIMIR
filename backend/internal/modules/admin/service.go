@@ -40,7 +40,8 @@ type Service struct {
 // transferService 描述 M9 调用统一导入导出中心所需能力。
 type transferService interface {
 	CreateTask(context.Context, transfer.NewTaskRequest) (transfer.Task, error)
-	ProcessExport(context.Context, int64, int64, func(context.Context) ([]byte, error)) (transfer.ExportSchedule, error)
+	ListDueExports(context.Context, string, int32) ([]transfer.Task, error)
+	ProcessExport(context.Context, int64, int64, func(context.Context, transfer.Task) ([]byte, error)) error
 }
 
 // ServiceDeps 是 M9 服务装配依赖。

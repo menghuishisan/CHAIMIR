@@ -49,9 +49,12 @@ toolchain:
       managed_executable: /opt/solcx/solc-v0.8.26
 capabilities:
   provides:
-    - security-scan
-    - symbolic-execution
-    - solc-compile
+    - name: security-scan
+      version: "1"
+    - name: symbolic-execution
+      version: "1"
+    - name: solc-compile
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

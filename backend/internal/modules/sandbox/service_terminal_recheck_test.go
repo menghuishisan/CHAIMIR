@@ -31,22 +31,54 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5"
 )
 
 type terminalRecheckTx struct {
 	TxStore
-	sandbox        Sandbox
-	runtime        Runtime
-	image          RuntimeImage
-	active         int
-	activeAttempts int
-	events         int
-	eventErr       error
-	runtimeReads   int
+	sandbox                   Sandbox
+	runtime                   Runtime
+	image                     RuntimeImage
+	active                    int
+	activeAttempts            int
+	runtimeReads              int
+	leaseReleaseCalls         int
+	leaseReleaseSawReadyState bool
+	leaseReleaseErr           error
 }
 
 func (tx *terminalRecheckTx) GetSandbox(context.Context, int64, int64) (Sandbox, error) {
 	return tx.sandbox, nil
+}
+func (tx *terminalRecheckTx) GetSandboxForUpdate(context.Context, int64, int64) (Sandbox, error) {
+	return tx.sandbox, nil
+}
+func (tx *terminalRecheckTx) UpdateSandboxPhaseStatus(_ context.Context, _, _ int64, phase, status int16) (Sandbox, error) {
+	tx.sandbox.Phase, tx.sandbox.Status = phase, status
+	if tx.sandbox.PreparationOutcome == 0 && (status == SandboxStatusFailed || phase == SandboxPhaseReady || phase == SandboxPhaseFullyReady) {
+		if status == SandboxStatusFailed {
+			tx.sandbox.PreparationOutcome = SandboxPreparationFailed
+		} else {
+			tx.sandbox.PreparationOutcome = SandboxPreparationSucceeded
+		}
+		tx.sandbox.PreparationFinishedAt = time.Now()
+	}
+	return tx.sandbox, nil
+}
+func (tx *terminalRecheckTx) ReleaseSandboxResourceLease(_ context.Context, _, _ int64, token string) (bool, error) {
+	tx.leaseReleaseCalls++
+	if tx.leaseReleaseErr != nil {
+		return false, tx.leaseReleaseErr
+	}
+	tx.leaseReleaseSawReadyState = token == tx.sandbox.resourceLeaseToken &&
+		(tx.sandbox.Phase == SandboxPhaseReady || tx.sandbox.Phase == SandboxPhaseFullyReady) &&
+		(tx.sandbox.Status == SandboxStatusReady || tx.sandbox.Status == SandboxStatusRunning)
+	if !tx.leaseReleaseSawReadyState {
+		return false, nil
+	}
+	tx.sandbox.resourceLeaseToken = ""
+	tx.sandbox.resourceLeaseUntil = time.Time{}
+	return true, nil
 }
 func (tx *terminalRecheckTx) GetRuntimeByID(context.Context, int64) (Runtime, error) {
 	tx.runtimeReads++
@@ -54,6 +86,12 @@ func (tx *terminalRecheckTx) GetRuntimeByID(context.Context, int64) (Runtime, er
 }
 func (tx *terminalRecheckTx) GetRuntimeImageByID(context.Context, int64, int64) (RuntimeImage, error) {
 	return tx.image, nil
+}
+func (tx *terminalRecheckTx) GetRuntimeVerification(_ context.Context, runtimeID, imageID int64, digest string) (RuntimeVerification, error) {
+	if runtimeID != tx.runtime.ID || imageID != tx.image.ID || digest != tx.image.ExecutionDigest {
+		return RuntimeVerification{}, pgx.ErrNoRows
+	}
+	return RuntimeVerification{RuntimeID: runtimeID, ImageID: imageID, ExecutionDigest: digest, SelftestStatus: tx.image.SelftestStatus}, nil
 }
 func (tx *terminalRecheckTx) LockSandboxChain(context.Context, int64, int64) error { return nil }
 func (tx *terminalRecheckTx) MarkSandboxActive(context.Context, int64, int64) (Sandbox, error) {
@@ -69,13 +107,6 @@ func (tx *terminalRecheckTx) ClaimSandboxWorkspaceRevision(_ context.Context, _,
 	tx.sandbox.WorkspaceRevision++
 	return tx.sandbox.WorkspaceRevision, nil
 }
-func (tx *terminalRecheckTx) CreateSandboxEvent(context.Context, int64, int64, int64, string, []byte) error {
-	if tx.eventErr != nil {
-		return tx.eventErr
-	}
-	tx.events++
-	return nil
-}
 
 type terminalRecheckStore struct {
 	Store
@@ -83,14 +114,12 @@ type terminalRecheckStore struct {
 }
 
 func (s terminalRecheckStore) TenantTx(ctx context.Context, _ int64, fn func(context.Context, TxStore) error) error {
-	active, events := s.tx.active, s.tx.events
-	status := s.tx.sandbox.Status
-	revision := s.tx.sandbox.WorkspaceRevision
+	active := s.tx.active
+	sandbox := s.tx.sandbox
 	err := fn(ctx, s.tx)
 	if err != nil {
-		s.tx.active, s.tx.events = active, events
-		s.tx.sandbox.Status = status
-		s.tx.sandbox.WorkspaceRevision = revision
+		s.tx.active = active
+		s.tx.sandbox = sandbox
 	}
 	return err
 }
@@ -143,16 +172,21 @@ func terminalRecheckFixture(t *testing.T) (*Service, *terminalRecheckTx, contrac
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot := contracts.SandboxCompositionSnapshot{
-		Workspace:  testFrozenWorkspace(t),
-		Spec:       contracts.SandboxCompositionSpec{ID: "terminal-test", AccessProfile: contracts.SandboxAccessExperiment, Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: "evm", ImageVersion: "1"}}},
-		Runtimes:   []contracts.CompiledRuntimeSnapshot{{InstanceCode: "chain", RuntimeID: 1, ImageID: 2, Code: "evm", ImageVersion: "1", ImageURL: imageURL, AdapterSpec: adapter}},
-		Components: []contracts.CompiledComponentSnapshot{{ComponentID: 3, Category: "tool", Code: "checker", Kind: SandboxToolKindCommand, ResourceSpec: json.RawMessage(`{"components":[{"name":"checker"}]}`)}},
+	var original AdapterSpec
+	if err := json.Unmarshal(adapter, &original); err != nil {
+		t.Fatal(err)
 	}
-	snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
+	executionDigest, err := RuntimeExecutionDigest("", 0, original, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	snapshot := contracts.SandboxCompositionSnapshot{
+		Workspace:  testFrozenWorkspace(t),
+		Spec:       contracts.SandboxCompositionSpec{ID: "terminal-test", AccessProfile: contracts.SandboxAccessExperiment, Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "chain", Code: "evm", ImageVersion: "1"}}},
+		Runtimes:   []contracts.CompiledRuntimeSnapshot{{InstanceCode: "chain", RuntimeID: 1, ImageID: 2, Code: "evm", ImageVersion: "1", ImageURL: imageURL, ExecutionDigest: executionDigest, AdapterSpec: adapter}},
+		Components: []contracts.CompiledComponentSnapshot{{ComponentID: 3, Category: "tool", Code: "checker", Kind: SandboxToolKindCommand, ResourceSpec: json.RawMessage(`{"components":[{"name":"checker","image_url":"` + imageURL + `"}]}`)}},
+	}
+	sealTestComposition(t, &snapshot)
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
 		t.Fatal(err)
@@ -163,13 +197,13 @@ func terminalRecheckFixture(t *testing.T) (*Service, *terminalRecheckTx, contrac
 		t.Fatal(err)
 	}
 	runtime.Status, runtime.SelftestStatus = RuntimeStatusAvailable, RuntimeSelftestPassed
-	image.Status = RuntimeImageStatusAvailable
+	image.Status, image.SelftestStatus = RuntimeImageStatusAvailable, RuntimeSelftestPassed
 	tx := &terminalRecheckTx{sandbox: sb, runtime: runtime, image: image}
 	node, err := snowflake.NewNode(1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := &Service{cfg: testEnvironmentConfig(), store: terminalRecheckStore{tx: tx}, identity: terminalRecheckIdentity{}, orchestrator: &terminalRecheckOrchestrator{}, ids: node}
+	svc := &Service{cfg: runtimeSelftestConfig(imageURL), store: terminalRecheckStore{tx: tx}, identity: terminalRecheckIdentity{}, orchestrator: &terminalRecheckOrchestrator{}, ids: node}
 	access := contracts.SandboxPrincipalRequest{
 		TenantID: sb.TenantID, SandboxID: sb.ID, SourceRef: sb.SourceRef,
 		Principal: contracts.SandboxAccessPrincipal{AuthorizationID: 8, AuthorizationRevision: 1, SubjectTenantID: 9, SubjectAccountID: 10, SourceRef: sb.SourceRef},
@@ -259,8 +293,8 @@ func TestTerminalTargetsDoNotUpdateActivity(t *testing.T) {
 			if (err == nil) != allowed {
 				t.Fatalf("principal=%v container=%q error=%v", principal, container, err)
 			}
-			if tx.active != 0 || tx.events != 0 {
-				t.Fatalf("target lookup wrote state: principal=%v container=%q active=%d events=%d", principal, container, tx.active, tx.events)
+			if tx.active != 0 {
+				t.Fatalf("target lookup wrote state: principal=%v container=%q active=%d", principal, container, tx.active)
 			}
 		}
 	}
@@ -321,14 +355,14 @@ func TestTerminalAttachRechecksOwnerAndPrincipalBeforeSideEffects(t *testing.T) 
 	if err := svc.AttachTerminalForOwner(context.Background(), 5, 7, ownerTarget, nil, io.Discard, nil); !errors.Is(err, apperr.ErrSandboxOwnershipInvalid) {
 		t.Fatalf("revoked member attached: %v", err)
 	}
-	if tx.active != 0 || tx.events != 0 || svc.orchestrator.(*terminalRecheckOrchestrator).streams != 0 {
-		t.Fatalf("rejected target changed state: active=%d events=%d", tx.active, tx.events)
+	if tx.active != 0 || svc.orchestrator.(*terminalRecheckOrchestrator).streams != 0 {
+		t.Fatalf("rejected target changed state: active=%d", tx.active)
 	}
 	if err := svc.AttachTerminalForOwner(context.Background(), 5, 6, ownerTarget, nil, io.Discard, nil); err != nil {
 		t.Fatalf("owner attach failed: %v", err)
 	}
-	if tx.active != 1 || tx.events != 1 || svc.orchestrator.(*terminalRecheckOrchestrator).streams != 1 {
-		t.Fatalf("valid attach side effects mismatch: active=%d events=%d streams=%d", tx.active, tx.events, svc.orchestrator.(*terminalRecheckOrchestrator).streams)
+	if tx.active != 1 || svc.orchestrator.(*terminalRecheckOrchestrator).streams != 1 {
+		t.Fatalf("valid attach side effects mismatch: active=%d streams=%d", tx.active, svc.orchestrator.(*terminalRecheckOrchestrator).streams)
 	}
 }
 
@@ -340,7 +374,7 @@ func TestToolProxyValidatesTargetBeforeMarkingActive(t *testing.T) {
 			if err := json.Unmarshal(tx.sandbox.CompositionSnapshot, &snapshot); err != nil {
 				t.Fatal(err)
 			}
-			spec := ToolResourceSpec{Components: []workload.ComponentSpec{{Name: "browser"}}}
+			spec := ToolResourceSpec{Components: []workload.ComponentSpec{{Name: "browser", ImageURL: tx.image.ImageURL}}}
 			if validRoute {
 				spec.Components[0].Ports = []workload.PortSpec{{Name: "http", ContainerPort: 9000, Protocol: "TCP"}}
 				spec.Services = []workload.ServiceSpec{{Name: "browser", Component: "browser", Ports: []workload.ServicePortSpec{{Name: "http", Port: 8080, TargetPort: "http", Protocol: "TCP"}}}}
@@ -352,10 +386,7 @@ func TestToolProxyValidatesTargetBeforeMarkingActive(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
-			if err != nil {
-				t.Fatal(err)
-			}
+			sealTestComposition(t, &snapshot)
 			tx.sandbox.CompositionDigest = snapshot.Digest
 			tx.sandbox.CompositionSnapshot, err = json.Marshal(snapshot)
 			if err != nil {
@@ -389,7 +420,7 @@ func proxyRouteFixture(t *testing.T, routes []workload.RouteSpec) (*Service, *te
 	}
 	spec := ToolResourceSpec{Routes: routes}
 	for _, name := range []string{"web", "api", "v2"} {
-		spec.Components = append(spec.Components, workload.ComponentSpec{Name: name, Ports: []workload.PortSpec{{Name: "http", ContainerPort: 9000, Protocol: "TCP"}}})
+		spec.Components = append(spec.Components, workload.ComponentSpec{Name: name, ImageURL: tx.image.ImageURL, Ports: []workload.PortSpec{{Name: "http", ContainerPort: 9000, Protocol: "TCP"}}})
 		spec.Services = append(spec.Services, workload.ServiceSpec{Name: "service-" + name, Component: name,
 			Ports: []workload.ServicePortSpec{{Name: "http", Port: 8000, TargetPort: "http", Protocol: "TCP"}}})
 	}
@@ -399,10 +430,7 @@ func proxyRouteFixture(t *testing.T, routes []workload.RouteSpec) (*Service, *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sealTestComposition(t, &snapshot)
 	tx.sandbox.CompositionDigest = snapshot.Digest
 	tx.sandbox.CompositionSnapshot, err = json.Marshal(snapshot)
 	if err != nil {
@@ -512,19 +540,6 @@ func TestToolProxyOwnerAndPrincipalUseSamePathRules(t *testing.T) {
 	}
 }
 
-func TestTerminalEventFailureRollsBackActivityBeforeExec(t *testing.T) {
-	svc, tx, access := terminalRecheckFixture(t)
-	target, err := svc.TerminalTargetForPrincipal(context.Background(), access, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tx.eventErr = errors.New("event write failed")
-	err = svc.AttachSandboxTerminal(context.Background(), access, target, nil, io.Discard, nil)
-	if err == nil || tx.active != 0 || tx.events != 0 || tx.sandbox.Status != SandboxStatusIdle || svc.orchestrator.(*terminalRecheckOrchestrator).streams != 0 {
-		t.Fatalf("event failure did not roll back before exec: err=%v active=%d events=%d status=%d streams=%d", err, tx.active, tx.events, tx.sandbox.Status, svc.orchestrator.(*terminalRecheckOrchestrator).streams)
-	}
-}
-
 type terminalSessionCloser struct {
 	sessions []ws.SessionKey
 	err      error
@@ -551,7 +566,8 @@ func TestSandboxRevocationFanoutClosesExactSessions(t *testing.T) {
 	}
 }
 
-type terminalFanoutBus struct {
+type sessionRevocationBus struct {
+	eventbus.Bus
 	event   any
 	subject string
 	ctxErr  error
@@ -583,7 +599,7 @@ func (s *sandboxRevocationStore) RevokeSandboxSharedAccount(_ context.Context, t
 func TestSandboxHistoricalRevocationNotifiesOnlyAfterCommit(t *testing.T) {
 	for _, commit := range []bool{false, true} {
 		store := &sandboxRevocationStore{changed: []int64{4, 7}}
-		bus := &terminalFanoutBus{}
+		bus := &sessionRevocationBus{}
 		svc := &Service{store: store, bus: bus}
 		ctx := context.Background()
 		if err := svc.RevokeSandboxSharedAccount(ctx, 5, 6, []string{"experiment:2026:instance:2", "experiment:2026:instance:3"}); err != nil || store.commit == nil || bus.event != nil {
@@ -602,21 +618,12 @@ func TestSandboxHistoricalRevocationNotifiesOnlyAfterCommit(t *testing.T) {
 	}
 }
 
-func (b *terminalFanoutBus) Publish(context.Context, string, any) error { return nil }
-func (b *terminalFanoutBus) Subscribe(string, string, eventbus.Handler) error {
-	return nil
-}
-func (b *terminalFanoutBus) Close() error { return nil }
-func (b *terminalFanoutBus) PublishFanout(ctx context.Context, subject string, event any) error {
+func (b *sessionRevocationBus) Publish(ctx context.Context, subject string, event any) error {
 	b.event, b.subject, b.ctxErr = event, subject, ctx.Err()
 	return b.err
 }
-func (b *terminalFanoutBus) SubscribeFanout(string, eventbus.Handler) error {
-	return nil
-}
-
 func TestSandboxRevocationBroadcastSurvivesRequestCancellation(t *testing.T) {
-	bus := &terminalFanoutBus{}
+	bus := &sessionRevocationBus{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := publishSandboxSessionsRevoked(ctx, bus, 5, 4, []int64{6, 8}); err != nil {
@@ -648,22 +655,18 @@ func TestWorkspaceWritesValidateAndRecordBeforeExec(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		expected   int64
-		eventErr   error
 		execErr    error
 		wantExecs  int
-		wantEvents int
 		wantActive int
 		wantRev    int64
 		wantError  error
 	}{
 		{name: "conflict", expected: 99, wantRev: 1, wantError: apperr.ErrConflict},
-		{name: "event-failure", expected: 1, eventErr: failure, wantRev: 1, wantError: failure},
 		{name: "exec-failure", expected: 1, execErr: failure, wantExecs: 1, wantRev: 1, wantError: failure},
-		{name: "success", expected: 1, wantExecs: 1, wantEvents: 1, wantActive: 1, wantRev: 2},
+		{name: "success", expected: 1, wantExecs: 1, wantActive: 1, wantRev: 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			svc, tx, access := terminalRecheckFixture(t)
-			tx.eventErr = tt.eventErr
 			o := &workspaceWriteOrchestrator{err: tt.execErr}
 			svc.orchestrator = o
 			_, err := svc.PutSandboxFile(context.Background(), contracts.SandboxFileWriteRequest{
@@ -673,8 +676,8 @@ func TestWorkspaceWritesValidateAndRecordBeforeExec(t *testing.T) {
 			if !errors.Is(err, tt.wantError) {
 				t.Fatalf("unexpected result: got=%v want=%v", err, tt.wantError)
 			}
-			if o.execs != tt.wantExecs || tx.active != tt.wantActive || tx.events != tt.wantEvents || tx.sandbox.WorkspaceRevision != tt.wantRev {
-				t.Fatalf("execution/activity/event/revision mismatch: %d/%d/%d/%d", o.execs, tx.active, tx.events, tx.sandbox.WorkspaceRevision)
+			if o.execs != tt.wantExecs || tx.active != tt.wantActive || tx.sandbox.WorkspaceRevision != tt.wantRev {
+				t.Fatalf("execution/activity/revision mismatch: %d/%d/%d", o.execs, tx.active, tx.sandbox.WorkspaceRevision)
 			}
 		})
 	}
@@ -689,8 +692,8 @@ func TestInvalidExecTargetDoesNotUpdateActivity(t *testing.T) {
 		TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef,
 		Command: []string{"echo"}, Container: "bad//container",
 	})
-	if !errors.Is(err, apperr.ErrSandboxContractRequestInvalid) || tx.active != 0 || tx.events != 0 || o.execs != 0 {
-		t.Fatalf("invalid exec target changed activity: err=%v activity=%d events=%d execs=%d", err, tx.active, tx.events, o.execs)
+	if !errors.Is(err, apperr.ErrSandboxContractRequestInvalid) || tx.active != 0 || o.execs != 0 {
+		t.Fatalf("invalid exec target changed activity: err=%v activity=%d execs=%d", err, tx.active, o.execs)
 	}
 }
 
@@ -1021,8 +1024,8 @@ func TestWorkspaceSourceRejectsBeforeCatalogAccess(t *testing.T) {
 					TenantID: 5, SandboxID: 4, SourceRef: source, Command: []string{"true"},
 				})
 			}
-			if !errors.Is(err, apperr.ErrSandboxOwnershipInvalid) || tx.runtimeReads != 0 || tx.active != 0 || tx.events != 0 {
-				t.Fatalf("wrong source reached catalog or side effects: err=%v reads=%d active=%d events=%d", err, tx.runtimeReads, tx.active, tx.events)
+			if !errors.Is(err, apperr.ErrSandboxOwnershipInvalid) || tx.runtimeReads != 0 || tx.active != 0 {
+				t.Fatalf("wrong source reached catalog or side effects: err=%v reads=%d active=%d", err, tx.runtimeReads, tx.active)
 			}
 		})
 	}
@@ -1093,9 +1096,6 @@ func TestInitScriptKeepsBoundedTenantReadAndPrivateExecution(t *testing.T) {
 				}
 			} else if orchestrator.target != "" {
 				t.Fatal("invalid object reached execution")
-			}
-			if (tx.events != 0) != (tt.want == nil) {
-				t.Fatal("script success event does not match execution outcome")
 			}
 			if err != nil && (strings.Contains(err.Error(), "private stdout") || strings.Contains(err.Error(), "private stderr")) {
 				t.Fatal("execution error exposed private script output")
@@ -1238,6 +1238,12 @@ func freezeTestCapability(t *testing.T, tx *terminalRecheckTx, level int16, impl
 	tx.runtime.PluginRef = plugin
 	snapshot.Runtimes[0].CapabilityImpl = impl
 	tx.runtime.CapabilityImpl = impl
+	digest, err := RuntimeExecutionDigest(tx.runtime.Eco, level, adapter, impl, plugin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.runtime.ExecutionDigest, tx.image.ExecutionDigest = digest, digest
+	snapshot.Runtimes[0].ExecutionDigest = digest
 	snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
 	if err != nil {
 		t.Fatal(err)
@@ -1279,7 +1285,7 @@ func TestReadOnlySandboxOperations(t *testing.T) {
 	}
 }
 
-func TestChainCapabilityRejectsChangedFrozenIdentityBeforeExecution(t *testing.T) {
+func TestChainCapabilityUsesFrozenIdentityAfterCatalogChange(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
 		mutate func(*Runtime)
@@ -1299,11 +1305,8 @@ func TestChainCapabilityRejectsChangedFrozenIdentityBeforeExecution(t *testing.T
 			_, err := s.ChainQuery(t.Context(), contracts.SandboxChainQueryRequest{
 				TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef, RuntimeInstance: "chain", Target: "chainId",
 			})
-			if !errors.Is(err, apperr.ErrSandboxCapabilityUnavailable) {
-				t.Fatalf("changed frozen runtime identity was admitted: %v", err)
-			}
-			if s.orchestrator.(*workspaceWriteOrchestrator).execs != 0 || tx.activeAttempts != 0 {
-				t.Fatalf("identity rejection crossed execution boundary: execs=%d active=%d", s.orchestrator.(*workspaceWriteOrchestrator).execs, tx.activeAttempts)
+			if err != nil || s.orchestrator.(*workspaceWriteOrchestrator).execs != 1 || tx.activeAttempts != 1 {
+				t.Fatalf("catalog change replaced or blocked the verified frozen capability: err=%v execs=%d active=%d", err, s.orchestrator.(*workspaceWriteOrchestrator).execs, tx.activeAttempts)
 			}
 		})
 	}
@@ -1316,7 +1319,7 @@ func TestPluginResetUsesRegisteredCapability(t *testing.T) {
 	freezeTestCapability(t, tx, RuntimeAdapterLevelPlugin, "", "registered-plugin", adapter)
 	cap := &resetCapability{}
 	s.capabilities = chainCapabilityRegistry{{level: RuntimeAdapterLevelPlugin, ref: "registered-plugin"}: func(Orchestrator) chainCapabilityHandler { return cap }}
-	s.cfg = config.SandboxConfig{ReadyTimeoutSeconds: 2, ReadyPollIntervalSeconds: 1, ChainRPCTimeoutSeconds: 1}
+	s.cfg.ReadyTimeoutSeconds, s.cfg.ReadyPollIntervalSeconds, s.cfg.ChainRPCTimeoutSeconds = 2, 1, 1
 	if err := s.ChainReset(context.Background(), contracts.SandboxChainResetRequest{
 		TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef, RuntimeInstance: "chain",
 	}); err != nil {
@@ -1539,9 +1542,45 @@ func TestWorkspaceFileConsumersRejectUnsafeFrozenTarget(t *testing.T) {
 				sb.resourceLeaseToken = "archive-owner"
 				_, err = svc.persistSandboxFiles(context.Background(), sb)
 			}
-			if !errors.Is(err, apperr.ErrSandboxWorkspaceOpsInvalid) || o.execs != 0 || tx.active != 0 || tx.events != 0 || tx.sandbox.WorkspaceRevision != 1 {
-				t.Fatalf("unsafe workspace produced side effects: err=%v execs=%d active=%d events=%d revision=%d", err, o.execs, tx.active, tx.events, tx.sandbox.WorkspaceRevision)
+			if !errors.Is(err, apperr.ErrSandboxWorkspaceOpsInvalid) || o.execs != 0 || tx.active != 0 || tx.sandbox.WorkspaceRevision != 1 {
+				t.Fatalf("unsafe workspace produced side effects: err=%v execs=%d active=%d revision=%d", err, o.execs, tx.active, tx.sandbox.WorkspaceRevision)
 			}
 		})
+	}
+}
+
+func TestStartupPublishesExecutableStateOnlyAfterAtomicLeaseRelease(t *testing.T) {
+	svc, tx, _ := terminalRecheckFixture(t)
+	tx.sandbox.Phase = SandboxPhaseAllocating
+	tx.sandbox.Status = SandboxStatusCreating
+	tx.sandbox.resourceLeaseToken = "startup-lease"
+	tx.sandbox.resourceLeaseUntil = time.Now().Add(time.Minute)
+
+	advanced, err := svc.advanceStartupState(context.Background(), tx.sandbox,
+		SandboxPhaseReady, SandboxStatusReady, SandboxStatusCreating)
+	if err != nil || !advanced {
+		t.Fatalf("atomic startup completion advanced=%v err=%v", advanced, err)
+	}
+	if tx.leaseReleaseCalls != 1 || !tx.leaseReleaseSawReadyState || tx.sandbox.resourceLeaseToken != "" ||
+		!sandboxExecAllowed(tx.sandbox) || tx.sandbox.PreparationOutcome != SandboxPreparationSucceeded || tx.sandbox.PreparationFinishedAt.IsZero() {
+		t.Fatalf("startup published an unusable ready state: sandbox=%+v release_calls=%d release_saw_ready=%v",
+			tx.sandbox, tx.leaseReleaseCalls, tx.leaseReleaseSawReadyState)
+	}
+}
+
+func TestStartupCompletionRollsBackWhenLeaseReleaseFails(t *testing.T) {
+	svc, tx, _ := terminalRecheckFixture(t)
+	tx.sandbox.Phase = SandboxPhaseAllocating
+	tx.sandbox.Status = SandboxStatusCreating
+	tx.sandbox.resourceLeaseToken = "startup-lease"
+	tx.sandbox.resourceLeaseUntil = time.Now().Add(time.Minute)
+	failure := errors.New("lease release failed")
+	tx.leaseReleaseErr = failure
+	advanced, err := svc.advanceStartupState(context.Background(), tx.sandbox,
+		SandboxPhaseReady, SandboxStatusReady, SandboxStatusCreating)
+	if advanced || !errors.Is(err, failure) || tx.sandbox.Phase != SandboxPhaseAllocating ||
+		tx.sandbox.Status != SandboxStatusCreating || tx.sandbox.resourceLeaseToken != "startup-lease" {
+		t.Fatalf("failed lease release published readiness: advanced=%v err=%v phase=%d status=%d lease=%q",
+			advanced, err, tx.sandbox.Phase, tx.sandbox.Status, tx.sandbox.resourceLeaseToken)
 	}
 }

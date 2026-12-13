@@ -4,40 +4,95 @@
   "chart": {
     "repository": "https://helm.goharbor.io",
     "name": "harbor",
-    "version": "1.19.2",
-    "application_version": "2.15.2",
-    "archive_sha256": "sha256:36d8eeb41b4df1aeff18c9af7709110a2fac2194b491d37957822b3359cd5e9a"
+    "version": "1.20.0",
+    "application_version": "2.16.0",
+    "archive_sha256": "sha256:6b7caf06c86ea94ef00aa6519769b48f634ecc3375ac68db4af724638bd03ae2"
   },
-  "sources": {
-    "harbor": {
-      "repository": "https://github.com/goharbor/harbor.git",
-      "ref": "v2.15.2",
-      "commit": "080b0220574cc853ae1e2946ce7a5610ba855757"
-    },
-    "distribution": {
-      "repository": "https://github.com/goharbor/distribution.git",
-      "ref": "v2.8.3-harbor.1",
-      "commit": "493dca9a81a8e9e15d739141c5c5cfd9ad21b18d"
-    },
-    "runtime_base": {
-      "registry": "docker.io",
-      "image": "library/photon",
-      "version": "5.0-20260214",
-      "digest": "sha256:1c4f1a00f97a3d5276c6a4f6e1fe1e4372e5b5c4107e813030f716666dd2fb5a"
-    }
-  },
+  "platform": "linux/amd64",
   "topology": {
     "expose_type": "ingress",
     "metrics_enabled": false,
     "components": [
-      { "id": "core", "image": "middleware/harbor-core", "values_path": "core.image" },
-      { "id": "jobservice", "image": "middleware/harbor-jobservice", "values_path": "jobservice.image" },
-      { "id": "portal", "image": "middleware/harbor-portal", "values_path": "portal.image" },
-      { "id": "registry", "image": "middleware/registry-photon", "values_path": "registry.registry.image" },
-      { "id": "registryctl", "image": "middleware/harbor-registryctl", "values_path": "registry.controller.image" },
-      { "id": "database", "image": "middleware/harbor-db", "values_path": "database.internal.image" },
-      { "id": "valkey", "image": "middleware/valkey-photon", "values_path": "redis.internal.image" },
-      { "id": "trivy", "image": "middleware/trivy-adapter-photon", "values_path": "trivy.image" }
+      {
+        "id": "core",
+        "image": "middleware/harbor-core",
+        "values_path": "core.image",
+        "source": {
+          "repository": "docker.io/goharbor/harbor-core",
+          "tag": "v2.16.0",
+          "digest": "sha256:9174a38ef7de02a6b2aa228906465e0e46426ba6f3e6c900cd6090ceaec1c3e7"
+        }
+      },
+      {
+        "id": "jobservice",
+        "image": "middleware/harbor-jobservice",
+        "values_path": "jobservice.image",
+        "source": {
+          "repository": "docker.io/goharbor/harbor-jobservice",
+          "tag": "v2.16.0",
+          "digest": "sha256:0f55399b8b8316f30976a5474c4cecb3641ee988496e68f3c218ecc7e1324ab4"
+        }
+      },
+      {
+        "id": "portal",
+        "image": "middleware/harbor-portal",
+        "values_path": "portal.image",
+        "source": {
+          "repository": "docker.io/goharbor/harbor-portal",
+          "tag": "v2.16.0",
+          "digest": "sha256:60411e3b273d9b27aa8e95871c7f8f3e6b4de512e72e19f40fca910e60518c3c"
+        }
+      },
+      {
+        "id": "registry",
+        "image": "middleware/registry-photon",
+        "values_path": "registry.registry.image",
+        "source": {
+          "repository": "docker.io/goharbor/registry-photon",
+          "tag": "v2.16.0",
+          "digest": "sha256:c9c4f8a9376c7ae24f32e9212e56064f524cd8f0a23755618f2df99767b0ac3e"
+        }
+      },
+      {
+        "id": "registryctl",
+        "image": "middleware/harbor-registryctl",
+        "values_path": "registry.controller.image",
+        "source": {
+          "repository": "docker.io/goharbor/harbor-registryctl",
+          "tag": "v2.16.0",
+          "digest": "sha256:f2b22ddb6d65e91c676d9bf5e28ecd50ef22d5430d9941eb51a57f6e33c0d3bc"
+        }
+      },
+      {
+        "id": "database",
+        "image": "middleware/harbor-db",
+        "values_path": "database.internal.image",
+        "source": {
+          "repository": "docker.io/goharbor/harbor-db",
+          "tag": "v2.16.0",
+          "digest": "sha256:c488ba5d4c27bd8cdf74dae6948f38babce318320c6b7c0b93466561709e8ab6"
+        }
+      },
+      {
+        "id": "valkey",
+        "image": "middleware/valkey-photon",
+        "values_path": "redis.internal.image",
+        "source": {
+          "repository": "docker.io/goharbor/valkey-photon",
+          "tag": "v2.16.0",
+          "digest": "sha256:44fa260f5bbe7b47dbf52c57120f1cdf155edfba5a036e1591934f65ddf89f55"
+        }
+      },
+      {
+        "id": "trivy",
+        "image": "middleware/trivy-adapter-photon",
+        "values_path": "trivy.image",
+        "source": {
+          "repository": "docker.io/goharbor/trivy-adapter-photon",
+          "tag": "v2.16.0",
+          "digest": "sha256:36ab1b63ba2ac230e7f9f5d2725fe999a27b1fc270b7b5ae1419fd8f46b0b969"
+        }
+      }
     ],
     "disabled_components": [
       "nginx",
@@ -50,7 +105,21 @@
     "max_high": 0,
     "max_critical": 0,
     "require_sbom": true,
-    "require_signed_oci_bundle": true,
+    "require_signed_component_archives": true,
     "require_node_preload": true
+  },
+  "candidate_sources": {
+    "harbor": {
+      "commit": "e69b1bfab9c945cdbddf74d04d19200011108af0",
+      "tree": "11856f4cd9ce36935590dc4fb7e138447eb618c9"
+    },
+    "distribution": {
+      "commit": "873b8f7e76d92426f3d8fec1fb56d9ed3bd5ce6e",
+      "tree": "2050fbcc1cdb63e5d5df3a4fa13e4670d693b451"
+    },
+    "harbor-scanner-trivy": {
+      "commit": "13c8134a56ddb58aa8a02f0f146cd345df0bdf2e",
+      "tree": "40c1dc98d227c828c155bea6518d4350ada1f3d3"
+    }
   }
 }

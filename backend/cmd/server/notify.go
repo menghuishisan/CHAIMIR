@@ -2,7 +2,6 @@
 package main
 
 import (
-	"fmt"
 	"time"
 
 	"chaimir/internal/contracts"
@@ -39,12 +38,8 @@ type NotifyModuleDeps struct {
 
 // RegisterNotifyModule 构造通知 store/service,注册路由和事件订阅。
 func RegisterNotifyModule(addTasks func(...background.Task), deps NotifyModuleDeps) (*notify.Service, error) {
-	bus, ok := deps.EventBus.(notify.EventBus)
-	if !ok {
-		return nil, fmt.Errorf("notify requires event bus fanout")
-	}
 	store := notify.NewStore(deps.Database)
-	svc, err := notify.NewService(notify.ServiceDeps{Store: store, IDs: deps.IDs, Redis: deps.Redis, Hub: deps.Hub, EventBus: bus, Roles: deps.Roles, Logins: deps.Logins, Contests: deps.Contests, Experiments: deps.Experiments, Audit: deps.Audit, Config: deps.Config})
+	svc, err := notify.NewService(notify.ServiceDeps{Store: store, IDs: deps.IDs, Redis: deps.Redis, Hub: deps.Hub, EventBus: deps.EventBus, Roles: deps.Roles, Logins: deps.Logins, Contests: deps.Contests, Experiments: deps.Experiments, Audit: deps.Audit, Config: deps.Config})
 	if err != nil {
 		return nil, err
 	}

@@ -58,8 +58,11 @@ private_delivery:
   import_project: infra
 data_driven: false
 capabilities:
-  - cni-runtime-base
-  - bpf-toolchain-runtime
+  provides:
+    - name: cni-runtime-base
+      version: "1"
+    - name: bpf-toolchain-runtime
+      version: "1"
 ports: []
 security:
   run_as_non_root: false

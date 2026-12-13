@@ -12,6 +12,7 @@ import (
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+	pkgcrypto "chaimir/pkg/crypto"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -48,7 +49,7 @@ type TxStore interface {
 	MergeValidationReport(ctx context.Context, reviewID, packageID int64, leaseToken string, report ValidationReport) (Review, error)
 	ReleasePreviewLease(ctx context.Context, reviewID, packageID int64, leaseToken string) (int64, error)
 	RenewPreviewLease(ctx context.Context, reviewID, packageID int64, leaseToken string, leaseUntil time.Time) (bool, error)
-	ExhaustPreviewAttempts(ctx context.Context, maxAttempts int32, staleBefore time.Time, report ValidationReport) ([]Review, error)
+	ExhaustPreviewAttempts(ctx context.Context, limit, maxAttempts int32, staleBefore time.Time, report ValidationReport) error
 	ClaimPackagesForPreview(ctx context.Context, limit, maxAttempts int32, staleBefore, leaseUntil time.Time, leaseToken string) ([]Package, error)
 	CompleteReview(ctx context.Context, id int64, result int16, reviewerID int64, comment string) (Review, error)
 	CreateSession(ctx context.Context, session Session) (Session, error)
@@ -57,13 +58,13 @@ type TxStore interface {
 	CountActiveIsolatedSessions(ctx context.Context, tenantID int64) (int64, error)
 	LockIsolatedSessionCreation(ctx context.Context, tenantID int64) error
 	ArchiveSession(ctx context.Context, tenantID, sessionID int64) (Session, error)
-	UpdateSessionAuthorizedAccounts(ctx context.Context, tenantID, sessionID int64, sourceRef string, accountIDs []int64) (Session, error)
+	ReplaceSessionAuthorizedAccounts(ctx context.Context, tenantID, sessionID int64, accountIDs []int64) error
 	RevokeSessionSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) ([]int64, error)
 	ArchiveSessionsByScopeRef(ctx context.Context, tenantID int64, scopeRef, sourceRef string) ([]Session, error)
 	GetLastAction(ctx context.Context, tenantID, sessionID int64) (Action, error)
 	LockSessionActions(ctx context.Context, tenantID, sessionID int64) error
 	GetActionBySeq(ctx context.Context, tenantID, sessionID int64, seq int32) (Action, error)
-	CreateAction(ctx context.Context, action Action) (Action, error)
+	CreateAction(ctx context.Context, tenantID, sessionID int64, action Action) (Action, error)
 	ListActions(ctx context.Context, tenantID, sessionID int64) ([]Action, error)
 	CreateShare(ctx context.Context, share Share) (Share, error)
 	GetShareByCode(ctx context.Context, code string) (Share, error)
@@ -198,11 +199,11 @@ func (s *txStore) ListPackageVersions(ctx context.Context, code string) ([]Packa
 
 // CreatePackage 新建仿真包版本。
 func (s *txStore) CreatePackage(ctx context.Context, pkg Package) (Package, error) {
-	scale, err := jsonx.AnyBytes(pkg.ScaleLimit, apperr.ErrSimPackageInvalid)
+	bundleHash, err := pkgcrypto.DecodeSHA256Hex(pkg.BundleHash)
 	if err != nil {
-		return Package{}, err
+		return Package{}, apperr.ErrSimPackageInvalid.WithCause(err)
 	}
-	backend, err := jsonx.AnyBytes(pkg.BackendConfig, apperr.ErrSimPackageInvalid)
+	maxNodes, maxTick, maxEvents, err := scaleLimitStorage(pkg.ScaleLimit)
 	if err != nil {
 		return Package{}, err
 	}
@@ -210,11 +211,7 @@ func (s *txStore) CreatePackage(ctx context.Context, pkg Package) (Package, erro
 	if err != nil {
 		return Package{}, err
 	}
-	codeTrace, err := jsonx.AnyBytes(pkg.CodeTrace, apperr.ErrSimPackageInvalid)
-	if err != nil {
-		return Package{}, err
-	}
-	row, err := s.q.CreateSimPackage(ctx, sqlcgen.CreateSimPackageParams{ID: pkg.ID, Code: pkg.Code, Version: pkg.Version, Name: pkg.Name, Category: pkg.Category, ScaleLimit: scale, BundleKey: pkg.BundleKey, BundleHash: pkg.BundleHash, Entry: pgtypex.Text(pkg.Entry), BackendAdapter: pgtypex.Text(pkg.BackendAdapter), BackendConfig: backend, InteractionSchema: interactionSchema, CodeTrace: codeTrace, AuthorType: pkg.AuthorType, AuthorID: pgtypex.Int8(pkg.AuthorID), Status: pkg.Status})
+	row, err := s.q.CreateSimPackage(ctx, sqlcgen.CreateSimPackageParams{ID: pkg.ID, Code: pkg.Code, Version: pkg.Version, Name: pkg.Name, Category: pkg.Category, MaxNodes: maxNodes, MaxTick: maxTick, MaxEvents: maxEvents, BundleKey: pkg.BundleKey, BundleHash: bundleHash, Entry: pgtypex.Text(pkg.Entry), BackendAdapter: pgtypex.Text(pkg.BackendAdapter), InteractionSchema: interactionSchema, AuthorType: pkg.AuthorType, AuthorID: pgtypex.Int8(pkg.AuthorID), Status: pkg.Status})
 	if err != nil {
 		return Package{}, err
 	}
@@ -225,7 +222,11 @@ func (s *txStore) CreatePackage(ctx context.Context, pkg Package) (Package, erro
 // 内置包由平台标准库随版本交付,不经审核流程,故 author_type/status 由 SQL 固定,
 // 调用方只提供协议字段;重复部署按 (code, version) 覆盖,不新建行。
 func (s *txStore) UpsertBuiltinPackage(ctx context.Context, pkg Package) (Package, error) {
-	scale, err := jsonx.AnyBytes(pkg.ScaleLimit, apperr.ErrSimPackageInvalid)
+	bundleHash, err := pkgcrypto.DecodeSHA256Hex(pkg.BundleHash)
+	if err != nil {
+		return Package{}, apperr.ErrSimPackageInvalid.WithCause(err)
+	}
+	maxNodes, maxTick, maxEvents, err := scaleLimitStorage(pkg.ScaleLimit)
 	if err != nil {
 		return Package{}, err
 	}
@@ -233,11 +234,7 @@ func (s *txStore) UpsertBuiltinPackage(ctx context.Context, pkg Package) (Packag
 	if err != nil {
 		return Package{}, err
 	}
-	codeTrace, err := jsonx.AnyBytes(pkg.CodeTrace, apperr.ErrSimPackageInvalid)
-	if err != nil {
-		return Package{}, err
-	}
-	row, err := s.q.UpsertBuiltinSimPackage(ctx, sqlcgen.UpsertBuiltinSimPackageParams{ID: pkg.ID, Code: pkg.Code, Version: pkg.Version, Name: pkg.Name, Category: pkg.Category, ScaleLimit: scale, BundleKey: pkg.BundleKey, BundleHash: pkg.BundleHash, InteractionSchema: interactionSchema, CodeTrace: codeTrace})
+	row, err := s.q.UpsertBuiltinSimPackage(ctx, sqlcgen.UpsertBuiltinSimPackageParams{ID: pkg.ID, Code: pkg.Code, Version: pkg.Version, Name: pkg.Name, Category: pkg.Category, MaxNodes: maxNodes, MaxTick: maxTick, MaxEvents: maxEvents, BundleKey: pkg.BundleKey, BundleHash: bundleHash, InteractionSchema: interactionSchema})
 	if err != nil {
 		return Package{}, err
 	}
@@ -264,7 +261,11 @@ func (s *txStore) ArchiveRetiredBuiltinPackages(ctx context.Context, liveKeys []
 // UpdatePackageDraft 更新草稿或退回包。
 // 不更新 compute/backend_adapter/author_type:它们按作者类型派生,更新包不改变作者。
 func (s *txStore) UpdatePackageDraft(ctx context.Context, pkg Package) (Package, error) {
-	scale, err := jsonx.AnyBytes(pkg.ScaleLimit, apperr.ErrSimPackageInvalid)
+	bundleHash, err := pkgcrypto.DecodeSHA256Hex(pkg.BundleHash)
+	if err != nil {
+		return Package{}, apperr.ErrSimPackageInvalid.WithCause(err)
+	}
+	maxNodes, maxTick, maxEvents, err := scaleLimitStorage(pkg.ScaleLimit)
 	if err != nil {
 		return Package{}, err
 	}
@@ -272,11 +273,7 @@ func (s *txStore) UpdatePackageDraft(ctx context.Context, pkg Package) (Package,
 	if err != nil {
 		return Package{}, err
 	}
-	codeTrace, err := jsonx.AnyBytes(pkg.CodeTrace, apperr.ErrSimPackageInvalid)
-	if err != nil {
-		return Package{}, err
-	}
-	row, err := s.q.UpdateSimPackageDraft(ctx, sqlcgen.UpdateSimPackageDraftParams{ID: pkg.ID, Name: pkg.Name, Category: pkg.Category, ScaleLimit: scale, BundleKey: pkg.BundleKey, BundleHash: pkg.BundleHash, Entry: pgtypex.Text(pkg.Entry), InteractionSchema: interactionSchema, CodeTrace: codeTrace, Status: pkg.Status})
+	row, err := s.q.UpdateSimPackageDraft(ctx, sqlcgen.UpdateSimPackageDraftParams{ID: pkg.ID, Name: pkg.Name, Category: pkg.Category, MaxNodes: maxNodes, MaxTick: maxTick, MaxEvents: maxEvents, BundleKey: pkg.BundleKey, BundleHash: bundleHash, Entry: pgtypex.Text(pkg.Entry), InteractionSchema: interactionSchema, Status: pkg.Status})
 	if err != nil {
 		return Package{}, err
 	}
@@ -302,7 +299,7 @@ func (s *txStore) CreateReview(ctx context.Context, id, packageID, submitterID i
 	if err != nil {
 		return Review{}, err
 	}
-	return reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.CreatedAt, row.UpdatedAt)
+	return reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.SubmittedAt, row.ReviewedAt)
 }
 
 // GetReview 按 ID 查询审核记录。
@@ -311,7 +308,7 @@ func (s *txStore) GetReview(ctx context.Context, id int64) (Review, error) {
 	if err != nil {
 		return Review{}, err
 	}
-	return reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.CreatedAt, row.UpdatedAt)
+	return reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.SubmittedAt, row.ReviewedAt)
 }
 
 // GetLatestReviewForPackage 查询包的最新审核记录。
@@ -320,7 +317,7 @@ func (s *txStore) GetLatestReviewForPackage(ctx context.Context, packageID int64
 	if err != nil {
 		return Review{}, err
 	}
-	return reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.CreatedAt, row.UpdatedAt)
+	return reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.SubmittedAt, row.ReviewedAt)
 }
 
 // LatestRejections 返回每个包最近一次退回的审核意见;没有退回记录的包不在结果里。
@@ -396,7 +393,7 @@ func (s *txStore) MergeValidationReport(ctx context.Context, reviewID, packageID
 	if err != nil {
 		return Review{}, err
 	}
-	return reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.CreatedAt, row.UpdatedAt)
+	return reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.SubmittedAt, row.ReviewedAt)
 }
 
 // ReleasePreviewLease 仅释放仍属于本 worker 的预览租约,避免基础设施故障被误判为包内容问题。
@@ -413,24 +410,13 @@ func (s *txStore) RenewPreviewLease(ctx context.Context, reviewID, packageID int
 }
 
 // ExhaustPreviewAttempts 将最后一次预览在 worker 崩溃后遗留的过期租约收敛为受控终态报告。
-func (s *txStore) ExhaustPreviewAttempts(ctx context.Context, maxAttempts int32, staleBefore time.Time, report ValidationReport) ([]Review, error) {
+func (s *txStore) ExhaustPreviewAttempts(ctx context.Context, limit, maxAttempts int32, staleBefore time.Time, report ValidationReport) error {
 	raw, err := dynamicValidationReportJSON(report)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	rows, err := s.q.ExhaustSimPreviewAttempts(ctx, sqlcgen.ExhaustSimPreviewAttemptsParams{MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore), PreviewReport: raw})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Review, 0, len(rows))
-	for _, row := range rows {
-		item, err := reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.CreatedAt, row.UpdatedAt)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, item)
-	}
-	return out, nil
+	_, err = s.q.ExhaustSimPreviewAttempts(ctx, sqlcgen.ExhaustSimPreviewAttemptsParams{PageLimit: limit, MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore), PreviewReport: raw})
+	return err
 }
 
 // ClaimPackagesForPreview 认领待隔离预览的包,SKIP LOCKED 保证多副本认领互不重复。
@@ -456,7 +442,7 @@ func (s *txStore) CompleteReview(ctx context.Context, id int64, result int16, re
 	if err != nil {
 		return Review{}, err
 	}
-	return reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.CreatedAt, row.UpdatedAt)
+	return reviewFromFields(row.ID, row.PackageID, row.SubmitterID, row.PreviewReport, row.ReviewerID, row.Result, row.Comment, row.SubmittedAt, row.ReviewedAt)
 }
 
 // CreateSession 新建仿真会话。
@@ -465,11 +451,22 @@ func (s *txStore) CreateSession(ctx context.Context, session Session) (Session, 
 	if err != nil {
 		return Session{}, err
 	}
-	row, err := s.q.CreateSimSession(ctx, sqlcgen.CreateSimSessionParams{ID: session.ID, TenantID: session.TenantID, PackageID: session.PackageID, SourceRef: session.SourceRef, ScopeRef: session.ScopeRef, OwnerAccountID: session.OwnerAccountID, SharedAccountIds: session.SharedAccountIDs, Seed: session.Seed, InitParams: raw, Compute: session.Compute})
+	row, err := s.q.CreateSimSession(ctx, sqlcgen.CreateSimSessionParams{ID: session.ID, TenantID: session.TenantID, PackageID: session.PackageID, SourceRef: session.SourceRef, ScopeRef: session.ScopeRef, OwnerAccountID: session.OwnerAccountID, Seed: session.Seed, InitParams: raw})
 	if err != nil {
+		if db.IsForeignKeyViolation(err) {
+			return Session{}, apperr.ErrSimSessionInvalid.WithCause(err)
+		}
 		return Session{}, err
 	}
-	return sessionFromRow(row)
+	if err := s.q.InsertSimSessionAccessGrants(ctx, sqlcgen.InsertSimSessionAccessGrantsParams{
+		TenantID: session.TenantID, SessionID: session.ID, AccountIds: session.SharedAccountIDs,
+	}); err != nil {
+		if db.IsForeignKeyViolation(err) {
+			return Session{}, apperr.ErrSimSessionInvalid.WithCause(err)
+		}
+		return Session{}, err
+	}
+	return sessionFromRow(sqlcgen.GetSimSessionRow(row), session.SharedAccountIDs)
 }
 
 // GetSession 查询仿真会话。
@@ -478,7 +475,7 @@ func (s *txStore) GetSession(ctx context.Context, tenantID, sessionID int64) (Se
 	if err != nil {
 		return Session{}, err
 	}
-	return sessionFromRow(row)
+	return s.loadSession(ctx, row)
 }
 
 // GetSessionWithPackage 查询回放需要的会话和包摘要。
@@ -487,7 +484,11 @@ func (s *txStore) GetSessionWithPackage(ctx context.Context, tenantID, sessionID
 	if err != nil {
 		return SessionWithPackage{}, err
 	}
-	return sessionWithPackageFromRow(row)
+	accounts, err := s.q.ListSimSessionAccessGrants(ctx, sqlcgen.ListSimSessionAccessGrantsParams{TenantID: row.TenantID, SessionID: row.ID})
+	if err != nil {
+		return SessionWithPackage{}, err
+	}
+	return sessionWithPackageFromRow(row, accounts)
 }
 
 // CountActiveIsolatedSessions 统计本租户预留并发额度的可用隔离会话。
@@ -505,7 +506,7 @@ func (s *txStore) ArchiveSession(ctx context.Context, tenantID, sessionID int64)
 	if err != nil {
 		return Session{}, err
 	}
-	return sessionFromRow(row)
+	return s.loadSession(ctx, sqlcgen.GetSimSessionRow(row))
 }
 
 func (s *txStore) LockSessionActions(ctx context.Context, tenantID, sessionID int64) error {
@@ -513,13 +514,17 @@ func (s *txStore) LockSessionActions(ctx context.Context, tenantID, sessionID in
 	return err
 }
 
-// UpdateSessionAuthorizedAccounts 替换仿真会话共享账号,同时再次校验稳定来源归属。
-func (s *txStore) UpdateSessionAuthorizedAccounts(ctx context.Context, tenantID, sessionID int64, sourceRef string, accountIDs []int64) (Session, error) {
-	row, err := s.q.UpdateSimSessionAuthorizedAccounts(ctx, sqlcgen.UpdateSimSessionAuthorizedAccountsParams{TenantID: tenantID, ID: sessionID, SharedAccountIds: accountIDs, SourceRef: sourceRef})
-	if err != nil {
-		return Session{}, err
+// ReplaceSessionAuthorizedAccounts 在调用方已锁定并校验会话后替换共享账号。
+func (s *txStore) ReplaceSessionAuthorizedAccounts(ctx context.Context, tenantID, sessionID int64, accountIDs []int64) error {
+	if err := s.q.ReplaceSimSessionAccessGrants(ctx, sqlcgen.ReplaceSimSessionAccessGrantsParams{
+		TenantID: tenantID, SessionID: sessionID, AccountIds: accountIDs,
+	}); err != nil {
+		if db.IsForeignKeyViolation(err) {
+			return apperr.ErrSimSessionInvalid.WithCause(err)
+		}
+		return err
 	}
-	return sessionFromRow(row)
+	return nil
 }
 
 func (s *txStore) RevokeSessionSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) ([]int64, error) {
@@ -532,9 +537,39 @@ func (s *txStore) ArchiveSessionsByScopeRef(ctx context.Context, tenantID int64,
 	if err != nil {
 		return nil, err
 	}
+	return s.loadSessions(ctx, rows)
+}
+
+func (s *txStore) loadSession(ctx context.Context, row sqlcgen.GetSimSessionRow) (Session, error) {
+	accounts, err := s.q.ListSimSessionAccessGrants(ctx, sqlcgen.ListSimSessionAccessGrantsParams{
+		TenantID: row.TenantID, SessionID: row.ID,
+	})
+	if err != nil {
+		return Session{}, err
+	}
+	return sessionFromRow(row, accounts)
+}
+
+func (s *txStore) loadSessions(ctx context.Context, rows []sqlcgen.ArchiveSimSessionsByScopeRefRow) ([]Session, error) {
+	if len(rows) == 0 {
+		return []Session{}, nil
+	}
+	ids := make([]int64, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	grants, err := s.q.ListSimSessionAccessGrantsForSessions(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	accountsBySession := make(map[[2]int64][]int64, len(rows))
+	for _, grant := range grants {
+		key := [2]int64{grant.TenantID, grant.SessionID}
+		accountsBySession[key] = append(accountsBySession[key], grant.AccountID)
+	}
 	items := make([]Session, 0, len(rows))
 	for _, row := range rows {
-		item, err := sessionFromRow(row)
+		item, err := sessionFromRow(sqlcgen.GetSimSessionRow(row), accountsBySession[[2]int64{row.TenantID, row.ID}])
 		if err != nil {
 			return nil, err
 		}
@@ -562,12 +597,12 @@ func (s *txStore) GetActionBySeq(ctx context.Context, tenantID, sessionID int64,
 }
 
 // CreateAction 创建操作序列项。
-func (s *txStore) CreateAction(ctx context.Context, action Action) (Action, error) {
+func (s *txStore) CreateAction(ctx context.Context, tenantID, sessionID int64, action Action) (Action, error) {
 	raw, err := jsonx.AnyBytes(action.Payload, apperr.ErrSimActionSeqInvalid)
 	if err != nil {
 		return Action{}, err
 	}
-	row, err := s.q.CreateSimAction(ctx, sqlcgen.CreateSimActionParams{ID: action.ID, TenantID: action.TenantID, SessionID: action.SessionID, Seq: action.Seq, AtTick: action.AtTick, EventType: action.EventType, Payload: raw})
+	row, err := s.q.CreateSimAction(ctx, sqlcgen.CreateSimActionParams{TenantID: tenantID, SessionID: sessionID, Seq: action.Seq, AtTick: action.AtTick, EventType: action.EventType, Payload: raw})
 	if err != nil {
 		return Action{}, err
 	}
@@ -592,7 +627,7 @@ func (s *txStore) ListActions(ctx context.Context, tenantID, sessionID int64) ([
 }
 
 func (s *txStore) CreateShare(ctx context.Context, share Share) (Share, error) {
-	row, err := s.q.CreateSimShare(ctx, sqlcgen.CreateSimShareParams{ID: share.ID, TenantID: share.TenantID, SessionID: share.SessionID, Code: share.Code, CreatedBy: share.CreatedBy, ExpireAt: timex.Timestamptz(share.ExpireAt)})
+	row, err := s.q.CreateSimShare(ctx, sqlcgen.CreateSimShareParams{TenantID: share.TenantID, SessionID: share.SessionID, Code: share.Code, ExpireAt: timex.Timestamptz(share.ExpireAt)})
 	if err != nil {
 		return Share{}, err
 	}
@@ -633,4 +668,11 @@ func dynamicValidationReportJSON(report ValidationReport) ([]byte, error) {
 		payload["preview_frames"] = report.PreviewFrames
 	}
 	return jsonx.AnyBytes(payload, apperr.ErrSimPackageValidationFailed)
+}
+
+func scaleLimitStorage(scale map[string]any) (int32, int32, int32, error) {
+	if !validManifestScaleLimit(scale) {
+		return 0, 0, 0, apperr.ErrSimPackageInvalid
+	}
+	return int32(jsonx.IntFromAny(scale["nodes"])), int32(jsonx.IntFromAny(scale["max_tick"])), int32(jsonx.IntFromAny(scale["max_events"])), nil
 }

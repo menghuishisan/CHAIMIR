@@ -36,8 +36,10 @@ env_keys:
 data_driven: true
 capabilities:
   provides:
-    - wallet-simulator
-    - transaction-signing
+    - name: wallet-simulator
+      version: "1"
+    - name: transaction-signing
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

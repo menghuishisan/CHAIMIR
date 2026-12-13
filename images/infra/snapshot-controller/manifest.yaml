@@ -31,7 +31,9 @@ build:
   dockerfile: Dockerfile
 data_driven: false
 capabilities:
-  - csi-volume-snapshot-reconciliation
+  provides:
+    - name: csi-volume-snapshot-reconciliation
+      version: "1"
 env_keys:
   config: []
   secret: []

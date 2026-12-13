@@ -49,12 +49,6 @@ const (
 )
 
 const (
-	ActivationStatusActive  int16 = 1
-	ActivationStatusUsed    int16 = 2
-	ActivationStatusRevoked int16 = 3
-)
-
-const (
 	SSOTypeCAS  int16 = 1
 	SSOTypeLDAP int16 = 2
 )
@@ -70,17 +64,7 @@ const (
 	ImportTargetOrg     int16 = 3
 )
 
-const (
-	ImportPreviewPending   int16 = 1
-	ImportPreviewSubmitted int16 = 2
-	ImportPreviewExpired   int16 = 3
-)
-
-const (
-	ImportBatchProcessing int16 = 1
-	ImportBatchCompleted  int16 = 2
-	ImportBatchFailed     int16 = 3
-)
+const ImportPreviewPending int16 = 1
 
 const (
 	ClassStatusActive   int16 = 1

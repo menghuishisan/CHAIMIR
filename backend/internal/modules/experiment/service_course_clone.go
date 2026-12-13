@@ -8,10 +8,10 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 )
 
 // PrepareExperimentClone 仅供 M6 复制已授权课程，来源读取先于依赖准备与对象复制。
@@ -93,7 +93,7 @@ func (s *Service) PrepareExperimentClone(ctx context.Context, req contracts.Expe
 			return plan, err
 		}
 		item.Components = ComponentConfig{}
-		if err := jsonx.DecodeStrictKnownFields(raw, &item.Components); err != nil {
+		if err := jsonvalue.DecodeKnownFields(raw, &item.Components); err != nil {
 			return plan, err
 		}
 		item.GroupConfig.Roles = append([]string(nil), source.GroupConfig.Roles...)

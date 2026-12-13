@@ -22,7 +22,7 @@ WHERE tenant_id = $3
   AND snapshot_expire_at IS NOT NULL
   AND snapshot_expire_at <= now()
   AND (resource_lease_token = '' OR resource_lease_until IS NULL OR resource_lease_until <= now())
-RETURNING id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+RETURNING id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 `
 
 type ClaimExpiredSandboxSnapshotCleanupParams struct {
@@ -43,21 +43,20 @@ func (q *Queries) ClaimExpiredSandboxSnapshotCleanup(ctx context.Context, arg Cl
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
-		&i.Namespace,
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 		&i.AccessProfile,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Phase,
 		&i.Status,
-		&i.KeepAlive,
+		&i.PreparationOutcome,
+		&i.PreparationFinishedAt,
 		&i.SnapshotEnabled,
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.RecycleSaved,
+		&i.ImageSecurityRevoked,
 		&i.WorkspaceRevision,
 		&i.InitCodeRef,
 		&i.InitScriptRef,
@@ -76,29 +75,31 @@ func (q *Queries) ClaimExpiredSandboxSnapshotCleanup(ctx context.Context, arg Cl
 	return i, err
 }
 
-const claimPendingSandboxRecycleOutbox = `-- name: ClaimPendingSandboxRecycleOutbox :many
+const claimPendingSandboxLifecycleOutbox = `-- name: ClaimPendingSandboxLifecycleOutbox :many
 WITH exhausted AS (
-    UPDATE sandbox_recycle_outbox AS expired
-    SET status = 4, last_error = 'recycle lease expired after retry limit', updated_at = now(), lease_token = '', lease_until = NULL
+    UPDATE sandbox_lifecycle_outbox AS expired
+    SET status = 4, last_error = 'recycle lease expired after retry limit', lease_token = '', lease_until = NULL
     WHERE expired.status = 2 AND expired.lease_until <= $3::timestamptz AND expired.retry_count >= $4
     RETURNING expired.id
 ), candidates AS (
     SELECT o.id
-    FROM sandbox_recycle_outbox o
+    FROM sandbox_lifecycle_outbox o
     WHERE (o.status IN (1, 4) OR (o.status = 2 AND o.lease_until <= $3::timestamptz))
       AND o.retry_count < $4
-    ORDER BY o.created_at ASC, o.id ASC
+    ORDER BY o.occurred_at ASC, o.id ASC
     LIMIT $5
     FOR UPDATE SKIP LOCKED
 )
-UPDATE sandbox_recycle_outbox AS outbox
-SET status = 2, retry_count = outbox.retry_count + 1, updated_at = now(), lease_token = $1, lease_until = $2::timestamptz
+UPDATE sandbox_lifecycle_outbox AS outbox
+SET status = 2, retry_count = outbox.retry_count + 1, lease_token = $1, lease_until = $2::timestamptz
 FROM candidates
 WHERE outbox.id = candidates.id
-RETURNING outbox.id, outbox.tenant_id, outbox.sandbox_id, outbox.source_ref, outbox.scope_ref, outbox.reason, outbox.trace_id, outbox.recycled_at, outbox.status, outbox.retry_count, outbox.last_error, outbox.created_at, outbox.updated_at, outbox.lease_token, outbox.lease_until
+RETURNING outbox.id, outbox.tenant_id, outbox.sandbox_id, outbox.reason, outbox.trace_id, outbox.event_type, outbox.occurred_at, outbox.status, outbox.retry_count, outbox.last_error, outbox.lease_token, outbox.lease_until,
+    (SELECT sb.source_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (outbox.tenant_id, outbox.sandbox_id))::varchar AS source_ref,
+    (SELECT sb.scope_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (outbox.tenant_id, outbox.sandbox_id))::varchar AS scope_ref
 `
 
-type ClaimPendingSandboxRecycleOutboxParams struct {
+type ClaimPendingSandboxLifecycleOutboxParams struct {
 	LeaseToken  string             `json:"lease_token"`
 	LeaseUntil  pgtype.Timestamptz `json:"lease_until"`
 	StaleBefore pgtype.Timestamptz `json:"stale_before"`
@@ -106,8 +107,25 @@ type ClaimPendingSandboxRecycleOutboxParams struct {
 	PageLimit   int32              `json:"page_limit"`
 }
 
-func (q *Queries) ClaimPendingSandboxRecycleOutbox(ctx context.Context, arg ClaimPendingSandboxRecycleOutboxParams) ([]SandboxRecycleOutbox, error) {
-	rows, err := q.db.Query(ctx, claimPendingSandboxRecycleOutbox,
+type ClaimPendingSandboxLifecycleOutboxRow struct {
+	ID         int64              `json:"id"`
+	TenantID   int64              `json:"tenant_id"`
+	SandboxID  int64              `json:"sandbox_id"`
+	Reason     string             `json:"reason"`
+	TraceID    string             `json:"trace_id"`
+	EventType  int16              `json:"event_type"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+	Status     int16              `json:"status"`
+	RetryCount int32              `json:"retry_count"`
+	LastError  pgtype.Text        `json:"last_error"`
+	LeaseToken string             `json:"lease_token"`
+	LeaseUntil pgtype.Timestamptz `json:"lease_until"`
+	SourceRef  string             `json:"source_ref"`
+	ScopeRef   string             `json:"scope_ref"`
+}
+
+func (q *Queries) ClaimPendingSandboxLifecycleOutbox(ctx context.Context, arg ClaimPendingSandboxLifecycleOutboxParams) ([]ClaimPendingSandboxLifecycleOutboxRow, error) {
+	rows, err := q.db.Query(ctx, claimPendingSandboxLifecycleOutbox,
 		arg.LeaseToken,
 		arg.LeaseUntil,
 		arg.StaleBefore,
@@ -118,25 +136,24 @@ func (q *Queries) ClaimPendingSandboxRecycleOutbox(ctx context.Context, arg Clai
 		return nil, err
 	}
 	defer rows.Close()
-	items := []SandboxRecycleOutbox{}
+	items := []ClaimPendingSandboxLifecycleOutboxRow{}
 	for rows.Next() {
-		var i SandboxRecycleOutbox
+		var i ClaimPendingSandboxLifecycleOutboxRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
 			&i.SandboxID,
-			&i.SourceRef,
-			&i.ScopeRef,
 			&i.Reason,
 			&i.TraceID,
-			&i.RecycledAt,
+			&i.EventType,
+			&i.OccurredAt,
 			&i.Status,
 			&i.RetryCount,
 			&i.LastError,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 			&i.LeaseToken,
 			&i.LeaseUntil,
+			&i.SourceRef,
+			&i.ScopeRef,
 		); err != nil {
 			return nil, err
 		}
@@ -148,22 +165,98 @@ func (q *Queries) ClaimPendingSandboxRecycleOutbox(ctx context.Context, arg Clai
 	return items, nil
 }
 
+const claimSandboxLifecycleOutboxByID = `-- name: ClaimSandboxLifecycleOutboxByID :one
+WITH candidate AS MATERIALIZED (
+    SELECT id
+    FROM sandbox_lifecycle_outbox
+    WHERE tenant_id = $3::bigint
+      AND id = $4::bigint
+      AND (status IN (1, 4) OR (status = 2 AND lease_until <= $5::timestamptz))
+      AND retry_count < $6::int
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE sandbox_lifecycle_outbox AS outbox
+SET status = 2, retry_count = outbox.retry_count + 1, lease_token = $1::text, lease_until = $2::timestamptz
+FROM candidate
+WHERE outbox.id = candidate.id
+RETURNING outbox.id, outbox.tenant_id, outbox.sandbox_id, outbox.reason, outbox.trace_id, outbox.event_type, outbox.occurred_at, outbox.status, outbox.retry_count, outbox.last_error, outbox.lease_token, outbox.lease_until,
+    (SELECT sb.source_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (outbox.tenant_id, outbox.sandbox_id))::varchar AS source_ref,
+    (SELECT sb.scope_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (outbox.tenant_id, outbox.sandbox_id))::varchar AS scope_ref
+`
+
+type ClaimSandboxLifecycleOutboxByIDParams struct {
+	LeaseToken  string             `json:"lease_token"`
+	LeaseUntil  pgtype.Timestamptz `json:"lease_until"`
+	TenantID    int64              `json:"tenant_id"`
+	ID          int64              `json:"id"`
+	StaleBefore pgtype.Timestamptz `json:"stale_before"`
+	MaxAttempts int32              `json:"max_attempts"`
+}
+
+type ClaimSandboxLifecycleOutboxByIDRow struct {
+	ID         int64              `json:"id"`
+	TenantID   int64              `json:"tenant_id"`
+	SandboxID  int64              `json:"sandbox_id"`
+	Reason     string             `json:"reason"`
+	TraceID    string             `json:"trace_id"`
+	EventType  int16              `json:"event_type"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+	Status     int16              `json:"status"`
+	RetryCount int32              `json:"retry_count"`
+	LastError  pgtype.Text        `json:"last_error"`
+	LeaseToken string             `json:"lease_token"`
+	LeaseUntil pgtype.Timestamptz `json:"lease_until"`
+	SourceRef  string             `json:"source_ref"`
+	ScopeRef   string             `json:"scope_ref"`
+}
+
+func (q *Queries) ClaimSandboxLifecycleOutboxByID(ctx context.Context, arg ClaimSandboxLifecycleOutboxByIDParams) (ClaimSandboxLifecycleOutboxByIDRow, error) {
+	row := q.db.QueryRow(ctx, claimSandboxLifecycleOutboxByID,
+		arg.LeaseToken,
+		arg.LeaseUntil,
+		arg.TenantID,
+		arg.ID,
+		arg.StaleBefore,
+		arg.MaxAttempts,
+	)
+	var i ClaimSandboxLifecycleOutboxByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.SandboxID,
+		&i.Reason,
+		&i.TraceID,
+		&i.EventType,
+		&i.OccurredAt,
+		&i.Status,
+		&i.RetryCount,
+		&i.LastError,
+		&i.LeaseToken,
+		&i.LeaseUntil,
+		&i.SourceRef,
+		&i.ScopeRef,
+	)
+	return i, err
+}
+
 const claimSandboxRecycle = `-- name: ClaimSandboxRecycle :one
 UPDATE sandbox
 SET status = CASE WHEN status = 6 THEN 6 ELSE 4 END,
+    image_security_revoked = image_security_revoked OR $1::boolean,
     recycle_saved = CASE WHEN status IN (4, 6) THEN recycle_saved ELSE false END,
-    resource_lease_token = $1::varchar,
-    resource_lease_until = now() + $2::bigint * interval '1 second',
+    resource_lease_token = $2::varchar,
+    resource_lease_until = now() + $3::bigint * interval '1 second',
     updated_at = now()
-WHERE tenant_id = $3
-  AND id = $4
-  AND (status = $5::smallint OR (status = 4 AND $5::smallint <> 5))
+WHERE tenant_id = $4
+  AND id = $5
+  AND (status = $6::smallint OR (status = 4 AND $6::smallint <> 5))
   AND status <> 5
   AND (resource_lease_until IS NULL OR resource_lease_until <= now())
-RETURNING id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+RETURNING id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 `
 
 type ClaimSandboxRecycleParams struct {
+	ImageRevoked   bool   `json:"image_revoked"`
 	LeaseToken     string `json:"lease_token"`
 	LeaseSeconds   int64  `json:"lease_seconds"`
 	TenantID       int64  `json:"tenant_id"`
@@ -173,6 +266,7 @@ type ClaimSandboxRecycleParams struct {
 
 func (q *Queries) ClaimSandboxRecycle(ctx context.Context, arg ClaimSandboxRecycleParams) (Sandbox, error) {
 	row := q.db.QueryRow(ctx, claimSandboxRecycle,
+		arg.ImageRevoked,
 		arg.LeaseToken,
 		arg.LeaseSeconds,
 		arg.TenantID,
@@ -183,21 +277,20 @@ func (q *Queries) ClaimSandboxRecycle(ctx context.Context, arg ClaimSandboxRecyc
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
-		&i.Namespace,
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 		&i.AccessProfile,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Phase,
 		&i.Status,
-		&i.KeepAlive,
+		&i.PreparationOutcome,
+		&i.PreparationFinishedAt,
 		&i.SnapshotEnabled,
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.RecycleSaved,
+		&i.ImageSecurityRevoked,
 		&i.WorkspaceRevision,
 		&i.InitCodeRef,
 		&i.InitScriptRef,
@@ -235,7 +328,7 @@ WHERE target.id = claim_time.id
   AND (target.status = 1 OR target.phase IN (2, 4))
   AND (target.status <> 1 OR LEAST(target.expire_at, target.keep_alive_until) > claim_time.checked_at)
   AND (target.resource_lease_until IS NULL OR target.resource_lease_until <= claim_time.checked_at)
-RETURNING target.id, target.tenant_id, target.namespace, target.source_ref, target.scope_ref, target.composition_digest, target.composition_snapshot, target.access_profile, target.owner_account_id, target.shared_account_ids, target.phase, target.status, target.keep_alive, target.snapshot_enabled, target.code_storage_key, target.code_hash, target.recycle_saved, target.workspace_revision, target.init_code_ref, target.init_script_ref, target.snapshot_ref, target.snapshot_domains, target.snapshot_created_at, target.snapshot_expire_at, target.keep_alive_until, target.last_active_at, target.expire_at, target.resource_lease_token, target.resource_lease_until, target.created_at, target.updated_at
+RETURNING target.id, target.tenant_id, target.source_ref, target.scope_ref, target.composition_digest, target.access_profile, target.owner_account_id, target.phase, target.status, target.preparation_outcome, target.preparation_finished_at, target.snapshot_enabled, target.code_storage_key, target.code_hash, target.recycle_saved, target.image_security_revoked, target.workspace_revision, target.init_code_ref, target.init_script_ref, target.snapshot_ref, target.snapshot_domains, target.snapshot_created_at, target.snapshot_expire_at, target.keep_alive_until, target.last_active_at, target.expire_at, target.resource_lease_token, target.resource_lease_until, target.created_at, target.updated_at
 `
 
 type ClaimSandboxResourcesParams struct {
@@ -258,21 +351,20 @@ func (q *Queries) ClaimSandboxResources(ctx context.Context, arg ClaimSandboxRes
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
-		&i.Namespace,
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 		&i.AccessProfile,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Phase,
 		&i.Status,
-		&i.KeepAlive,
+		&i.PreparationOutcome,
+		&i.PreparationFinishedAt,
 		&i.SnapshotEnabled,
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.RecycleSaved,
+		&i.ImageSecurityRevoked,
 		&i.WorkspaceRevision,
 		&i.InitCodeRef,
 		&i.InitScriptRef,
@@ -364,7 +456,12 @@ WITH current_lease AS MATERIALIZED (
     FOR UPDATE OF owned
 )
 UPDATE sandbox AS t
-SET status = 5, resource_lease_token = '', resource_lease_until = NULL, updated_at = now()
+SET status = 5,
+    snapshot_ref = CASE WHEN t.image_security_revoked AND (t.snapshot_ref IS NULL OR t.snapshot_ref = '' OR t.snapshot_expire_at IS NULL OR t.snapshot_expire_at <= now()) THEN NULL ELSE t.snapshot_ref END,
+    snapshot_domains = CASE WHEN t.image_security_revoked AND (t.snapshot_ref IS NULL OR t.snapshot_ref = '' OR t.snapshot_expire_at IS NULL OR t.snapshot_expire_at <= now()) THEN '[]'::jsonb ELSE t.snapshot_domains END,
+    snapshot_created_at = CASE WHEN t.image_security_revoked AND (t.snapshot_ref IS NULL OR t.snapshot_ref = '' OR t.snapshot_expire_at IS NULL OR t.snapshot_expire_at <= now()) THEN NULL ELSE t.snapshot_created_at END,
+    snapshot_expire_at = CASE WHEN t.image_security_revoked AND (t.snapshot_ref IS NULL OR t.snapshot_ref = '' OR t.snapshot_expire_at IS NULL OR t.snapshot_expire_at <= now()) THEN NULL ELSE t.snapshot_expire_at END,
+    resource_lease_token = '', resource_lease_until = NULL, updated_at = now()
 FROM current_lease l
 WHERE t.id = l.id AND l.resource_lease_until > clock_timestamp()
 `
@@ -383,67 +480,11 @@ func (q *Queries) CompleteSandboxRecycle(ctx context.Context, arg CompleteSandbo
 	return result.RowsAffected(), nil
 }
 
-const compositionHasActiveStartupForComponent = `-- name: CompositionHasActiveStartupForComponent :one
-SELECT EXISTS (
-    SELECT 1
-    FROM sandbox s
-    JOIN sandbox_composition c ON c.composition_digest = s.composition_digest
-    WHERE s.resource_lease_token <> ''
-      AND (s.status = 1 OR (s.phase = 3 AND s.status IN (2, 7)))
-      AND c.snapshot->'components' @> jsonb_build_array(jsonb_build_object('code', $1::text))
-)::boolean AS active
-`
-
-func (q *Queries) CompositionHasActiveStartupForComponent(ctx context.Context, dollar_1 string) (bool, error) {
-	row := q.db.QueryRow(ctx, compositionHasActiveStartupForComponent, dollar_1)
-	var active bool
-	err := row.Scan(&active)
-	return active, err
-}
-
-const compositionHasActiveStartupForImage = `-- name: CompositionHasActiveStartupForImage :one
-SELECT EXISTS (
-    SELECT 1
-    FROM sandbox s
-    JOIN sandbox_composition c ON c.composition_digest = s.composition_digest
-    WHERE s.resource_lease_token <> ''
-      AND (s.status = 1 OR (s.phase = 3 AND s.status IN (2, 7)))
-      AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('image_id', $1::bigint))
-)::boolean AS active
-`
-
-func (q *Queries) CompositionHasActiveStartupForImage(ctx context.Context, dollar_1 int64) (bool, error) {
-	row := q.db.QueryRow(ctx, compositionHasActiveStartupForImage, dollar_1)
-	var active bool
-	err := row.Scan(&active)
-	return active, err
-}
-
-const compositionHasActiveStartupForRuntime = `-- name: CompositionHasActiveStartupForRuntime :one
-SELECT EXISTS (
-    SELECT 1
-    FROM sandbox s
-    JOIN sandbox_composition c ON c.composition_digest = s.composition_digest
-    WHERE s.resource_lease_token <> ''
-      AND (s.status = 1 OR (s.phase = 3 AND s.status IN (2, 7)))
-      AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('runtime_id', $1::bigint))
-)::boolean AS active
-`
-
-// 启动资源租约是证明消费的短生命周期门禁。目录变更若观察到它，必须回滚并让当前启动完成；目录变更先提交时，后续启动会在快照计划校验处失败。
-func (q *Queries) CompositionHasActiveStartupForRuntime(ctx context.Context, dollar_1 int64) (bool, error) {
-	row := q.db.QueryRow(ctx, compositionHasActiveStartupForRuntime, dollar_1)
-	var active bool
-	err := row.Scan(&active)
-	return active, err
-}
-
 const compositionPrepullReady = `-- name: CompositionPrepullReady :one
 WITH locked_proofs AS MATERIALIZED (
     SELECT status
     FROM sandbox_composition_prepull
-    WHERE composition_digest = $1 AND target_key = $2
-    ORDER BY id
+    WHERE composition_digest = $1 AND target_key = decode($2::text, 'hex')
     FOR SHARE
 )
 SELECT coalesce(bool_and(status = 2), false)::boolean AS ready
@@ -452,12 +493,12 @@ FROM locked_proofs
 
 type CompositionPrepullReadyParams struct {
 	CompositionDigest string `json:"composition_digest"`
-	TargetKey         string `json:"target_key"`
+	Column2           string `json:"column_2"`
 }
 
 // 在子查询锁定证明后聚合，防止创建事务内证明被并发撤销。
 func (q *Queries) CompositionPrepullReady(ctx context.Context, arg CompositionPrepullReadyParams) (bool, error) {
-	row := q.db.QueryRow(ctx, compositionPrepullReady, arg.CompositionDigest, arg.TargetKey)
+	row := q.db.QueryRow(ctx, compositionPrepullReady, arg.CompositionDigest, arg.Column2)
 	var ready bool
 	err := row.Scan(&ready)
 	return ready, err
@@ -477,10 +518,7 @@ func (q *Queries) CountActiveSandboxes(ctx context.Context, tenantID int64) (int
 }
 
 const countAvailableRuntimeImagesByRuntime = `-- name: CountAvailableRuntimeImagesByRuntime :many
-SELECT runtime_id, COUNT(*)::bigint AS count
-FROM runtime_image
-WHERE status = 1
-GROUP BY runtime_id
+SELECT runtime_id, COUNT(*)::bigint AS count FROM runtime_image WHERE status = 1 GROUP BY runtime_id
 `
 
 type CountAvailableRuntimeImagesByRuntimeRow struct {
@@ -488,7 +526,6 @@ type CountAvailableRuntimeImagesByRuntimeRow struct {
 	Count     int64 `json:"count"`
 }
 
-// 运行时列表的接入进度要知道每个运行时有几个可用镜像版本:一次分组计数,不逐个运行时取镜像列表。
 func (q *Queries) CountAvailableRuntimeImagesByRuntime(ctx context.Context) ([]CountAvailableRuntimeImagesByRuntimeRow, error) {
 	rows, err := q.db.Query(ctx, countAvailableRuntimeImagesByRuntime)
 	if err != nil {
@@ -510,96 +547,78 @@ func (q *Queries) CountAvailableRuntimeImagesByRuntime(ctx context.Context) ([]C
 }
 
 const createRuntimeImage = `-- name: CreateRuntimeImage :one
-INSERT INTO runtime_image (id, runtime_id, image_url, version, status, genesis_baked, created_at)
-VALUES ($1, $2, $3, $4, 1, $5, now())
-RETURNING id, runtime_id, image_url, version, status, genesis_baked, created_at
+INSERT INTO runtime_image (id, runtime_id, image_url, version, status)
+VALUES ($1, $2, $3, $4, 1)
+RETURNING id
 `
 
 type CreateRuntimeImageParams struct {
-	ID           int64  `json:"id"`
-	RuntimeID    int64  `json:"runtime_id"`
-	ImageUrl     string `json:"image_url"`
-	Version      string `json:"version"`
-	GenesisBaked bool   `json:"genesis_baked"`
+	ID        int64  `json:"id"`
+	RuntimeID int64  `json:"runtime_id"`
+	ImageUrl  string `json:"image_url"`
+	Version   string `json:"version"`
 }
 
-func (q *Queries) CreateRuntimeImage(ctx context.Context, arg CreateRuntimeImageParams) (RuntimeImage, error) {
+func (q *Queries) CreateRuntimeImage(ctx context.Context, arg CreateRuntimeImageParams) (int64, error) {
 	row := q.db.QueryRow(ctx, createRuntimeImage,
 		arg.ID,
 		arg.RuntimeID,
 		arg.ImageUrl,
 		arg.Version,
-		arg.GenesisBaked,
 	)
-	var i RuntimeImage
-	err := row.Scan(
-		&i.ID,
-		&i.RuntimeID,
-		&i.ImageUrl,
-		&i.Version,
-		&i.Status,
-		&i.GenesisBaked,
-		&i.CreatedAt,
-	)
-	return i, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const createSandbox = `-- name: CreateSandbox :one
 INSERT INTO sandbox (
-    id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status,
-    keep_alive, snapshot_enabled, code_storage_key, code_hash, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains,
+    id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status,
+    snapshot_enabled, code_storage_key, code_hash, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains,
     snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, created_at, updated_at
 )
 VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-    $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
-    $22, $23, now(), $24, now(), now()
+    $1, $2, $3, $4, $5, $6, $7, $8, $9,
+    $10, $11, $12, $13, $14, $15, $16, $17,
+    $18, $19, now(), $20, now(), now()
 )
-RETURNING id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+RETURNING id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 `
 
 type CreateSandboxParams struct {
-	ID                  int64              `json:"id"`
-	TenantID            int64              `json:"tenant_id"`
-	Namespace           string             `json:"namespace"`
-	SourceRef           string             `json:"source_ref"`
-	ScopeRef            string             `json:"scope_ref"`
-	CompositionDigest   string             `json:"composition_digest"`
-	CompositionSnapshot []byte             `json:"composition_snapshot"`
-	AccessProfile       string             `json:"access_profile"`
-	OwnerAccountID      int64              `json:"owner_account_id"`
-	SharedAccountIds    []int64            `json:"shared_account_ids"`
-	Phase               int16              `json:"phase"`
-	Status              int16              `json:"status"`
-	KeepAlive           bool               `json:"keep_alive"`
-	SnapshotEnabled     bool               `json:"snapshot_enabled"`
-	CodeStorageKey      string             `json:"code_storage_key"`
-	CodeHash            pgtype.Text        `json:"code_hash"`
-	InitCodeRef         pgtype.Text        `json:"init_code_ref"`
-	InitScriptRef       pgtype.Text        `json:"init_script_ref"`
-	SnapshotRef         pgtype.Text        `json:"snapshot_ref"`
-	SnapshotDomains     []byte             `json:"snapshot_domains"`
-	SnapshotCreatedAt   pgtype.Timestamptz `json:"snapshot_created_at"`
-	SnapshotExpireAt    pgtype.Timestamptz `json:"snapshot_expire_at"`
-	KeepAliveUntil      pgtype.Timestamptz `json:"keep_alive_until"`
-	ExpireAt            pgtype.Timestamptz `json:"expire_at"`
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	SourceRef         string             `json:"source_ref"`
+	ScopeRef          string             `json:"scope_ref"`
+	CompositionDigest string             `json:"composition_digest"`
+	AccessProfile     int16              `json:"access_profile"`
+	OwnerAccountID    int64              `json:"owner_account_id"`
+	Phase             int16              `json:"phase"`
+	Status            int16              `json:"status"`
+	SnapshotEnabled   bool               `json:"snapshot_enabled"`
+	CodeStorageKey    string             `json:"code_storage_key"`
+	CodeHash          []byte             `json:"code_hash"`
+	InitCodeRef       pgtype.Text        `json:"init_code_ref"`
+	InitScriptRef     pgtype.Text        `json:"init_script_ref"`
+	SnapshotRef       pgtype.Text        `json:"snapshot_ref"`
+	SnapshotDomains   []byte             `json:"snapshot_domains"`
+	SnapshotCreatedAt pgtype.Timestamptz `json:"snapshot_created_at"`
+	SnapshotExpireAt  pgtype.Timestamptz `json:"snapshot_expire_at"`
+	KeepAliveUntil    pgtype.Timestamptz `json:"keep_alive_until"`
+	ExpireAt          pgtype.Timestamptz `json:"expire_at"`
 }
 
 func (q *Queries) CreateSandbox(ctx context.Context, arg CreateSandboxParams) (Sandbox, error) {
 	row := q.db.QueryRow(ctx, createSandbox,
 		arg.ID,
 		arg.TenantID,
-		arg.Namespace,
 		arg.SourceRef,
 		arg.ScopeRef,
 		arg.CompositionDigest,
-		arg.CompositionSnapshot,
 		arg.AccessProfile,
 		arg.OwnerAccountID,
-		arg.SharedAccountIds,
 		arg.Phase,
 		arg.Status,
-		arg.KeepAlive,
 		arg.SnapshotEnabled,
 		arg.CodeStorageKey,
 		arg.CodeHash,
@@ -616,21 +635,20 @@ func (q *Queries) CreateSandbox(ctx context.Context, arg CreateSandboxParams) (S
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
-		&i.Namespace,
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 		&i.AccessProfile,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Phase,
 		&i.Status,
-		&i.KeepAlive,
+		&i.PreparationOutcome,
+		&i.PreparationFinishedAt,
 		&i.SnapshotEnabled,
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.RecycleSaved,
+		&i.ImageSecurityRevoked,
 		&i.WorkspaceRevision,
 		&i.InitCodeRef,
 		&i.InitScriptRef,
@@ -649,94 +667,73 @@ func (q *Queries) CreateSandbox(ctx context.Context, arg CreateSandboxParams) (S
 	return i, err
 }
 
-const createSandboxEvent = `-- name: CreateSandboxEvent :one
-INSERT INTO sandbox_event (id, tenant_id, sandbox_id, event_type, detail, created_at)
-VALUES ($1, $2, $3, $4, $5, now())
-RETURNING id, tenant_id, sandbox_id, event_type, detail, created_at
+const createSandboxLifecycleOutbox = `-- name: CreateSandboxLifecycleOutbox :one
+INSERT INTO sandbox_lifecycle_outbox AS outbox (id, tenant_id, sandbox_id, reason, trace_id, event_type, occurred_at, status, retry_count, last_error, lease_token, lease_until)
+VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 0, NULL, '', NULL)
+RETURNING outbox.id, outbox.tenant_id, outbox.sandbox_id, outbox.reason, outbox.trace_id, outbox.event_type, outbox.occurred_at, outbox.status, outbox.retry_count, outbox.last_error, outbox.lease_token, outbox.lease_until,
+    (SELECT sb.source_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (outbox.tenant_id, outbox.sandbox_id))::varchar AS source_ref,
+    (SELECT sb.scope_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (outbox.tenant_id, outbox.sandbox_id))::varchar AS scope_ref
 `
 
-type CreateSandboxEventParams struct {
-	ID        int64  `json:"id"`
-	TenantID  int64  `json:"tenant_id"`
-	SandboxID int64  `json:"sandbox_id"`
-	EventType string `json:"event_type"`
-	Detail    []byte `json:"detail"`
-}
-
-func (q *Queries) CreateSandboxEvent(ctx context.Context, arg CreateSandboxEventParams) (SandboxEvent, error) {
-	row := q.db.QueryRow(ctx, createSandboxEvent,
-		arg.ID,
-		arg.TenantID,
-		arg.SandboxID,
-		arg.EventType,
-		arg.Detail,
-	)
-	var i SandboxEvent
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.SandboxID,
-		&i.EventType,
-		&i.Detail,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const createSandboxRecycleOutbox = `-- name: CreateSandboxRecycleOutbox :one
-INSERT INTO sandbox_recycle_outbox (id, tenant_id, sandbox_id, source_ref, scope_ref, reason, trace_id, recycled_at, status, retry_count, last_error, created_at, updated_at, lease_token, lease_until)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, 0, NULL, now(), now(), '', NULL)
-RETURNING id, tenant_id, sandbox_id, source_ref, scope_ref, reason, trace_id, recycled_at, status, retry_count, last_error, created_at, updated_at, lease_token, lease_until
-`
-
-type CreateSandboxRecycleOutboxParams struct {
+type CreateSandboxLifecycleOutboxParams struct {
 	ID         int64              `json:"id"`
 	TenantID   int64              `json:"tenant_id"`
 	SandboxID  int64              `json:"sandbox_id"`
-	SourceRef  string             `json:"source_ref"`
-	ScopeRef   string             `json:"scope_ref"`
 	Reason     string             `json:"reason"`
 	TraceID    string             `json:"trace_id"`
-	RecycledAt pgtype.Timestamptz `json:"recycled_at"`
+	EventType  int16              `json:"event_type"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
 }
 
-func (q *Queries) CreateSandboxRecycleOutbox(ctx context.Context, arg CreateSandboxRecycleOutboxParams) (SandboxRecycleOutbox, error) {
-	row := q.db.QueryRow(ctx, createSandboxRecycleOutbox,
+type CreateSandboxLifecycleOutboxRow struct {
+	ID         int64              `json:"id"`
+	TenantID   int64              `json:"tenant_id"`
+	SandboxID  int64              `json:"sandbox_id"`
+	Reason     string             `json:"reason"`
+	TraceID    string             `json:"trace_id"`
+	EventType  int16              `json:"event_type"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+	Status     int16              `json:"status"`
+	RetryCount int32              `json:"retry_count"`
+	LastError  pgtype.Text        `json:"last_error"`
+	LeaseToken string             `json:"lease_token"`
+	LeaseUntil pgtype.Timestamptz `json:"lease_until"`
+	SourceRef  string             `json:"source_ref"`
+	ScopeRef   string             `json:"scope_ref"`
+}
+
+func (q *Queries) CreateSandboxLifecycleOutbox(ctx context.Context, arg CreateSandboxLifecycleOutboxParams) (CreateSandboxLifecycleOutboxRow, error) {
+	row := q.db.QueryRow(ctx, createSandboxLifecycleOutbox,
 		arg.ID,
 		arg.TenantID,
 		arg.SandboxID,
-		arg.SourceRef,
-		arg.ScopeRef,
 		arg.Reason,
 		arg.TraceID,
-		arg.RecycledAt,
+		arg.EventType,
+		arg.OccurredAt,
 	)
-	var i SandboxRecycleOutbox
+	var i CreateSandboxLifecycleOutboxRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.SandboxID,
-		&i.SourceRef,
-		&i.ScopeRef,
 		&i.Reason,
 		&i.TraceID,
-		&i.RecycledAt,
+		&i.EventType,
+		&i.OccurredAt,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
+		&i.SourceRef,
+		&i.ScopeRef,
 	)
 	return i, err
 }
 
-const disableRuntimeImage = `-- name: DisableRuntimeImage :one
-UPDATE runtime_image
-SET status = 2
-WHERE id = $1 AND runtime_id = $2
-RETURNING id, runtime_id, image_url, version, status, genesis_baked, created_at
+const disableRuntimeImage = `-- name: DisableRuntimeImage :exec
+UPDATE runtime_image SET status = 2 WHERE id = $1 AND runtime_id = $2
 `
 
 type DisableRuntimeImageParams struct {
@@ -744,24 +741,14 @@ type DisableRuntimeImageParams struct {
 	RuntimeID int64 `json:"runtime_id"`
 }
 
-func (q *Queries) DisableRuntimeImage(ctx context.Context, arg DisableRuntimeImageParams) (RuntimeImage, error) {
-	row := q.db.QueryRow(ctx, disableRuntimeImage, arg.ID, arg.RuntimeID)
-	var i RuntimeImage
-	err := row.Scan(
-		&i.ID,
-		&i.RuntimeID,
-		&i.ImageUrl,
-		&i.Version,
-		&i.Status,
-		&i.GenesisBaked,
-		&i.CreatedAt,
-	)
-	return i, err
+func (q *Queries) DisableRuntimeImage(ctx context.Context, arg DisableRuntimeImageParams) error {
+	_, err := q.db.Exec(ctx, disableRuntimeImage, arg.ID, arg.RuntimeID)
+	return err
 }
 
 const ensureRuntime = `-- name: EnsureRuntime :exec
-INSERT INTO runtime (id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, selftest_status, selftest_detail, status, created_at, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, '{}', COALESCE(NULLIF($9::smallint, 0), 2), now(), now())
+INSERT INTO runtime (id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, execution_digest, status)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, decode($9::text, 'hex'), $10)
 ON CONFLICT (code) DO NOTHING
 `
 
@@ -774,6 +761,7 @@ type EnsureRuntimeParams struct {
 	AdapterSpec    []byte      `json:"adapter_spec"`
 	CapabilityImpl pgtype.Text `json:"capability_impl"`
 	PluginRef      pgtype.Text `json:"plugin_ref"`
+	Column9        string      `json:"column_9"`
 	Status         int16       `json:"status"`
 }
 
@@ -787,14 +775,33 @@ func (q *Queries) EnsureRuntime(ctx context.Context, arg EnsureRuntimeParams) er
 		arg.AdapterSpec,
 		arg.CapabilityImpl,
 		arg.PluginRef,
+		arg.Column9,
 		arg.Status,
 	)
 	return err
 }
 
+const ensureRuntimeVerifications = `-- name: EnsureRuntimeVerifications :exec
+INSERT INTO runtime_verification (runtime_id, image_id, execution_digest, selftest_detail)
+SELECT r.id, i.id, r.execution_digest, $2
+FROM runtime r JOIN runtime_image i ON i.runtime_id = r.id AND i.status = 1
+WHERE r.id = $1
+ON CONFLICT DO NOTHING
+`
+
+type EnsureRuntimeVerificationsParams struct {
+	ID             int64  `json:"id"`
+	SelftestDetail []byte `json:"selftest_detail"`
+}
+
+func (q *Queries) EnsureRuntimeVerifications(ctx context.Context, arg EnsureRuntimeVerificationsParams) error {
+	_, err := q.db.Exec(ctx, ensureRuntimeVerifications, arg.ID, arg.SelftestDetail)
+	return err
+}
+
 const ensureTenantQuota = `-- name: EnsureTenantQuota :exec
-INSERT INTO tenant_quota (tenant_id, max_concurrent_sandbox, max_cpu, max_memory_mb, idle_timeout_min, max_lifetime_min, max_keepalive_min, max_snapshot_retention_min, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+INSERT INTO tenant_quota (tenant_id, max_concurrent_sandbox, max_cpu, max_memory_mb, idle_timeout_min, max_lifetime_min, max_keepalive_min, max_snapshot_retention_min)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 ON CONFLICT (tenant_id) DO NOTHING
 `
 
@@ -824,19 +831,19 @@ func (q *Queries) EnsureTenantQuota(ctx context.Context, arg EnsureTenantQuotaPa
 }
 
 const ensureTool = `-- name: EnsureTool :exec
-INSERT INTO tool (id, code, name, category, kind, eco_tags, resource_spec, status, created_at, updated_at)
-VALUES ($1, $2, $3, 'tool', $4, $5, $6, $7, now(), now())
+INSERT INTO tool (id, code, name, kind, eco_tags, resource_spec, status)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
 ON CONFLICT (code) DO NOTHING
 `
 
 type EnsureToolParams struct {
-	ID           int64  `json:"id"`
-	Code         string `json:"code"`
-	Name         string `json:"name"`
-	Kind         int16  `json:"kind"`
-	EcoTags      string `json:"eco_tags"`
-	ResourceSpec []byte `json:"resource_spec"`
-	Status       int16  `json:"status"`
+	ID           int64    `json:"id"`
+	Code         string   `json:"code"`
+	Name         string   `json:"name"`
+	Kind         int16    `json:"kind"`
+	EcoTags      []string `json:"eco_tags"`
+	ResourceSpec []byte   `json:"resource_spec"`
+	Status       int16    `json:"status"`
 }
 
 func (q *Queries) EnsureTool(ctx context.Context, arg EnsureToolParams) error {
@@ -853,114 +860,117 @@ func (q *Queries) EnsureTool(ctx context.Context, arg EnsureToolParams) error {
 }
 
 const finishRuntimeSelftest = `-- name: FinishRuntimeSelftest :one
-UPDATE runtime
-SET selftest_status = $2, selftest_detail = $3, status = $4, updated_at = now()
-WHERE id = $1
-  AND selftest_status = 1
-  AND status = 2
-  AND selftest_detail->>'attempt_id' = $5::text
-RETURNING id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, selftest_status, selftest_detail, status, created_at, updated_at
+UPDATE runtime_verification v
+SET selftest_status = $4, selftest_detail = $5, updated_at = now()
+WHERE v.runtime_id = $1 AND v.image_id = $2 AND v.execution_digest = decode($3::text, 'hex')
+  AND v.selftest_detail->>'result' = 'running'
+  AND v.selftest_detail->>'attempt_id' = $6::text
+RETURNING v.runtime_id, v.image_id, encode(v.execution_digest, 'hex') AS execution_digest,
+          v.selftest_status, v.selftest_detail, v.updated_at
 `
 
 type FinishRuntimeSelftestParams struct {
-	ID             int64  `json:"id"`
+	RuntimeID      int64  `json:"runtime_id"`
+	ImageID        int64  `json:"image_id"`
+	Column3        string `json:"column_3"`
 	SelftestStatus int16  `json:"selftest_status"`
 	SelftestDetail []byte `json:"selftest_detail"`
-	Status         int16  `json:"status"`
 	AttemptID      string `json:"attempt_id"`
 }
 
-// 只允许仍处于接入中的同一自检批次写回,防止旧结果覆盖并发配置更新或停用。
-func (q *Queries) FinishRuntimeSelftest(ctx context.Context, arg FinishRuntimeSelftestParams) (Runtime, error) {
+type FinishRuntimeSelftestRow struct {
+	RuntimeID       int64              `json:"runtime_id"`
+	ImageID         int64              `json:"image_id"`
+	ExecutionDigest string             `json:"execution_digest"`
+	SelftestStatus  int16              `json:"selftest_status"`
+	SelftestDetail  []byte             `json:"selftest_detail"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) FinishRuntimeSelftest(ctx context.Context, arg FinishRuntimeSelftestParams) (FinishRuntimeSelftestRow, error) {
 	row := q.db.QueryRow(ctx, finishRuntimeSelftest,
-		arg.ID,
+		arg.RuntimeID,
+		arg.ImageID,
+		arg.Column3,
 		arg.SelftestStatus,
 		arg.SelftestDetail,
-		arg.Status,
 		arg.AttemptID,
 	)
-	var i Runtime
+	var i FinishRuntimeSelftestRow
 	err := row.Scan(
-		&i.ID,
-		&i.Code,
-		&i.Name,
-		&i.Eco,
-		&i.AdapterLevel,
-		&i.AdapterSpec,
-		&i.CapabilityImpl,
-		&i.PluginRef,
+		&i.RuntimeID,
+		&i.ImageID,
+		&i.ExecutionDigest,
 		&i.SelftestStatus,
 		&i.SelftestDetail,
-		&i.Status,
-		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getCompositionPrepullForUpdate = `-- name: GetCompositionPrepullForUpdate :one
-SELECT id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
-       desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
-FROM sandbox_composition_prepull
-WHERE target_key = $1 AND composition_digest = $2
-FOR UPDATE
+SELECT encode(p.target_key, 'hex') AS target_key, p.composition_digest, p.status, p.attempt_id,
+       c.snapshot->'image_closure' AS image_closure, p.desired_nodes, p.ready_nodes, p.detail, p.started_at
+FROM sandbox_composition_prepull p
+JOIN sandbox_composition c ON c.composition_digest = p.composition_digest
+WHERE p.target_key = decode($1::text, 'hex') AND p.composition_digest = $2
+FOR UPDATE OF p
 `
 
 type GetCompositionPrepullForUpdateParams struct {
-	TargetKey         string `json:"target_key"`
+	Column1           string `json:"column_1"`
 	CompositionDigest string `json:"composition_digest"`
 }
 
-func (q *Queries) GetCompositionPrepullForUpdate(ctx context.Context, arg GetCompositionPrepullForUpdateParams) (SandboxCompositionPrepull, error) {
-	row := q.db.QueryRow(ctx, getCompositionPrepullForUpdate, arg.TargetKey, arg.CompositionDigest)
-	var i SandboxCompositionPrepull
+type GetCompositionPrepullForUpdateRow struct {
+	TargetKey         string             `json:"target_key"`
+	CompositionDigest string             `json:"composition_digest"`
+	Status            int16              `json:"status"`
+	AttemptID         string             `json:"attempt_id"`
+	ImageClosure      interface{}        `json:"image_closure"`
+	DesiredNodes      int32              `json:"desired_nodes"`
+	ReadyNodes        int32              `json:"ready_nodes"`
+	Detail            []byte             `json:"detail"`
+	StartedAt         pgtype.Timestamptz `json:"started_at"`
+}
+
+func (q *Queries) GetCompositionPrepullForUpdate(ctx context.Context, arg GetCompositionPrepullForUpdateParams) (GetCompositionPrepullForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getCompositionPrepullForUpdate, arg.Column1, arg.CompositionDigest)
+	var i GetCompositionPrepullForUpdateRow
 	err := row.Scan(
-		&i.ID,
 		&i.TargetKey,
 		&i.CompositionDigest,
 		&i.Status,
 		&i.AttemptID,
-		&i.DaemonsetName,
 		&i.ImageClosure,
 		&i.DesiredNodes,
 		&i.ReadyNodes,
 		&i.Detail,
 		&i.StartedAt,
-		&i.CompletedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getCompositionSnapshot = `-- name: GetCompositionSnapshot :one
-SELECT composition_digest, snapshot, status, created_at, updated_at
+SELECT snapshot
 FROM sandbox_composition
-WHERE composition_digest = $1 AND status = 1
+WHERE composition_digest = $1
 `
 
-func (q *Queries) GetCompositionSnapshot(ctx context.Context, compositionDigest string) (SandboxComposition, error) {
+func (q *Queries) GetCompositionSnapshot(ctx context.Context, compositionDigest string) ([]byte, error) {
 	row := q.db.QueryRow(ctx, getCompositionSnapshot, compositionDigest)
-	var i SandboxComposition
-	err := row.Scan(
-		&i.CompositionDigest,
-		&i.Snapshot,
-		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+	var snapshot []byte
+	err := row.Scan(&snapshot)
+	return snapshot, err
 }
 
 const getRuntimeByCode = `-- name: GetRuntimeByCode :one
-SELECT id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, selftest_status, selftest_detail, status, created_at, updated_at
-FROM runtime
-WHERE code = $1
+SELECT id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, execution_digest, selftest_status, status FROM runtime_readiness WHERE code = $1
 `
 
-func (q *Queries) GetRuntimeByCode(ctx context.Context, code string) (Runtime, error) {
+func (q *Queries) GetRuntimeByCode(ctx context.Context, code string) (RuntimeReadiness, error) {
 	row := q.db.QueryRow(ctx, getRuntimeByCode, code)
-	var i Runtime
+	var i RuntimeReadiness
 	err := row.Scan(
 		&i.ID,
 		&i.Code,
@@ -970,52 +980,31 @@ func (q *Queries) GetRuntimeByCode(ctx context.Context, code string) (Runtime, e
 		&i.AdapterSpec,
 		&i.CapabilityImpl,
 		&i.PluginRef,
+		&i.ExecutionDigest,
 		&i.SelftestStatus,
-		&i.SelftestDetail,
 		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getRuntimeByCodeForUpdate = `-- name: GetRuntimeByCodeForUpdate :one
-SELECT id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, selftest_status, selftest_detail, status, created_at, updated_at
-FROM runtime
-WHERE code = $1
-FOR UPDATE
+SELECT id FROM runtime WHERE code = $1 FOR UPDATE
 `
 
-func (q *Queries) GetRuntimeByCodeForUpdate(ctx context.Context, code string) (Runtime, error) {
+func (q *Queries) GetRuntimeByCodeForUpdate(ctx context.Context, code string) (int64, error) {
 	row := q.db.QueryRow(ctx, getRuntimeByCodeForUpdate, code)
-	var i Runtime
-	err := row.Scan(
-		&i.ID,
-		&i.Code,
-		&i.Name,
-		&i.Eco,
-		&i.AdapterLevel,
-		&i.AdapterSpec,
-		&i.CapabilityImpl,
-		&i.PluginRef,
-		&i.SelftestStatus,
-		&i.SelftestDetail,
-		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getRuntimeByID = `-- name: GetRuntimeByID :one
-SELECT id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, selftest_status, selftest_detail, status, created_at, updated_at
-FROM runtime
-WHERE id = $1
+SELECT id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, execution_digest, selftest_status, status FROM runtime_readiness WHERE id = $1
 `
 
-func (q *Queries) GetRuntimeByID(ctx context.Context, id int64) (Runtime, error) {
+func (q *Queries) GetRuntimeByID(ctx context.Context, id int64) (RuntimeReadiness, error) {
 	row := q.db.QueryRow(ctx, getRuntimeByID, id)
-	var i Runtime
+	var i RuntimeReadiness
 	err := row.Scan(
 		&i.ID,
 		&i.Code,
@@ -1025,48 +1014,25 @@ func (q *Queries) GetRuntimeByID(ctx context.Context, id int64) (Runtime, error)
 		&i.AdapterSpec,
 		&i.CapabilityImpl,
 		&i.PluginRef,
+		&i.ExecutionDigest,
 		&i.SelftestStatus,
-		&i.SelftestDetail,
 		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getRuntimeByIDForUpdate = `-- name: GetRuntimeByIDForUpdate :one
-SELECT id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, selftest_status, selftest_detail, status, created_at, updated_at
-FROM runtime
-WHERE id = $1
-FOR UPDATE
+SELECT id FROM runtime WHERE id = $1 FOR UPDATE
 `
 
-// 运行时更新必须在同一事务内比较旧执行契约并写入新状态,防止并发更新覆盖自检结论。
-func (q *Queries) GetRuntimeByIDForUpdate(ctx context.Context, id int64) (Runtime, error) {
+func (q *Queries) GetRuntimeByIDForUpdate(ctx context.Context, id int64) (int64, error) {
 	row := q.db.QueryRow(ctx, getRuntimeByIDForUpdate, id)
-	var i Runtime
-	err := row.Scan(
-		&i.ID,
-		&i.Code,
-		&i.Name,
-		&i.Eco,
-		&i.AdapterLevel,
-		&i.AdapterSpec,
-		&i.CapabilityImpl,
-		&i.PluginRef,
-		&i.SelftestStatus,
-		&i.SelftestDetail,
-		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getRuntimeImageByID = `-- name: GetRuntimeImageByID :one
-SELECT id, runtime_id, image_url, version, status, genesis_baked, created_at
-FROM runtime_image
-WHERE id = $1 AND runtime_id = $2
+SELECT id, runtime_id, image_url, version, status, execution_digest, selftest_status FROM runtime_image_readiness WHERE id = $1 AND runtime_id = $2
 `
 
 type GetRuntimeImageByIDParams struct {
@@ -1074,26 +1040,23 @@ type GetRuntimeImageByIDParams struct {
 	RuntimeID int64 `json:"runtime_id"`
 }
 
-func (q *Queries) GetRuntimeImageByID(ctx context.Context, arg GetRuntimeImageByIDParams) (RuntimeImage, error) {
+func (q *Queries) GetRuntimeImageByID(ctx context.Context, arg GetRuntimeImageByIDParams) (RuntimeImageReadiness, error) {
 	row := q.db.QueryRow(ctx, getRuntimeImageByID, arg.ID, arg.RuntimeID)
-	var i RuntimeImage
+	var i RuntimeImageReadiness
 	err := row.Scan(
 		&i.ID,
 		&i.RuntimeID,
 		&i.ImageUrl,
 		&i.Version,
 		&i.Status,
-		&i.GenesisBaked,
-		&i.CreatedAt,
+		&i.ExecutionDigest,
+		&i.SelftestStatus,
 	)
 	return i, err
 }
 
 const getRuntimeImageByIDForUpdate = `-- name: GetRuntimeImageByIDForUpdate :one
-SELECT id, runtime_id, image_url, version, status, genesis_baked, created_at
-FROM runtime_image
-WHERE id = $1 AND runtime_id = $2
-FOR UPDATE
+SELECT id FROM runtime_image WHERE id = $1 AND runtime_id = $2 FOR UPDATE
 `
 
 type GetRuntimeImageByIDForUpdateParams struct {
@@ -1101,53 +1064,15 @@ type GetRuntimeImageByIDForUpdateParams struct {
 	RuntimeID int64 `json:"runtime_id"`
 }
 
-// 镜像停用在同一事务内锁定准入记录并撤销引用它的组合证明。
-func (q *Queries) GetRuntimeImageByIDForUpdate(ctx context.Context, arg GetRuntimeImageByIDForUpdateParams) (RuntimeImage, error) {
+func (q *Queries) GetRuntimeImageByIDForUpdate(ctx context.Context, arg GetRuntimeImageByIDForUpdateParams) (int64, error) {
 	row := q.db.QueryRow(ctx, getRuntimeImageByIDForUpdate, arg.ID, arg.RuntimeID)
-	var i RuntimeImage
-	err := row.Scan(
-		&i.ID,
-		&i.RuntimeID,
-		&i.ImageUrl,
-		&i.Version,
-		&i.Status,
-		&i.GenesisBaked,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const getRuntimeImageByVersion = `-- name: GetRuntimeImageByVersion :one
-SELECT id, runtime_id, image_url, version, status, genesis_baked, created_at
-FROM runtime_image
-WHERE runtime_id = $1 AND version = $2 AND status = 1
-`
-
-type GetRuntimeImageByVersionParams struct {
-	RuntimeID int64  `json:"runtime_id"`
-	Version   string `json:"version"`
-}
-
-func (q *Queries) GetRuntimeImageByVersion(ctx context.Context, arg GetRuntimeImageByVersionParams) (RuntimeImage, error) {
-	row := q.db.QueryRow(ctx, getRuntimeImageByVersion, arg.RuntimeID, arg.Version)
-	var i RuntimeImage
-	err := row.Scan(
-		&i.ID,
-		&i.RuntimeID,
-		&i.ImageUrl,
-		&i.Version,
-		&i.Status,
-		&i.GenesisBaked,
-		&i.CreatedAt,
-	)
-	return i, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const getRuntimeImageByVersionForShare = `-- name: GetRuntimeImageByVersionForShare :one
-SELECT id, runtime_id, image_url, version, status, genesis_baked, created_at
-FROM runtime_image
-WHERE runtime_id = $1 AND version = $2 AND status = 1
-FOR SHARE
+SELECT id FROM runtime_image WHERE runtime_id = $1 AND version = $2 AND status = 1 FOR SHARE
 `
 
 type GetRuntimeImageByVersionForShareParams struct {
@@ -1155,23 +1080,52 @@ type GetRuntimeImageByVersionForShareParams struct {
 	Version   string `json:"version"`
 }
 
-func (q *Queries) GetRuntimeImageByVersionForShare(ctx context.Context, arg GetRuntimeImageByVersionForShareParams) (RuntimeImage, error) {
+func (q *Queries) GetRuntimeImageByVersionForShare(ctx context.Context, arg GetRuntimeImageByVersionForShareParams) (int64, error) {
 	row := q.db.QueryRow(ctx, getRuntimeImageByVersionForShare, arg.RuntimeID, arg.Version)
-	var i RuntimeImage
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const getRuntimeVerification = `-- name: GetRuntimeVerification :one
+SELECT runtime_id, image_id, encode(execution_digest, 'hex') AS execution_digest,
+       selftest_status, selftest_detail, updated_at
+FROM runtime_verification
+WHERE runtime_id = $1 AND image_id = $2 AND execution_digest = decode($3::text, 'hex')
+FOR SHARE
+`
+
+type GetRuntimeVerificationParams struct {
+	RuntimeID int64  `json:"runtime_id"`
+	ImageID   int64  `json:"image_id"`
+	Column3   string `json:"column_3"`
+}
+
+type GetRuntimeVerificationRow struct {
+	RuntimeID       int64              `json:"runtime_id"`
+	ImageID         int64              `json:"image_id"`
+	ExecutionDigest string             `json:"execution_digest"`
+	SelftestStatus  int16              `json:"selftest_status"`
+	SelftestDetail  []byte             `json:"selftest_detail"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) GetRuntimeVerification(ctx context.Context, arg GetRuntimeVerificationParams) (GetRuntimeVerificationRow, error) {
+	row := q.db.QueryRow(ctx, getRuntimeVerification, arg.RuntimeID, arg.ImageID, arg.Column3)
+	var i GetRuntimeVerificationRow
 	err := row.Scan(
-		&i.ID,
 		&i.RuntimeID,
-		&i.ImageUrl,
-		&i.Version,
-		&i.Status,
-		&i.GenesisBaked,
-		&i.CreatedAt,
+		&i.ImageID,
+		&i.ExecutionDigest,
+		&i.SelftestStatus,
+		&i.SelftestDetail,
+		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getSandbox = `-- name: GetSandbox :one
-SELECT id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+SELECT id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 FROM sandbox
 WHERE tenant_id = $1 AND id = $2
 `
@@ -1187,21 +1141,20 @@ func (q *Queries) GetSandbox(ctx context.Context, arg GetSandboxParams) (Sandbox
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
-		&i.Namespace,
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 		&i.AccessProfile,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Phase,
 		&i.Status,
-		&i.KeepAlive,
+		&i.PreparationOutcome,
+		&i.PreparationFinishedAt,
 		&i.SnapshotEnabled,
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.RecycleSaved,
+		&i.ImageSecurityRevoked,
 		&i.WorkspaceRevision,
 		&i.InitCodeRef,
 		&i.InitScriptRef,
@@ -1221,7 +1174,7 @@ func (q *Queries) GetSandbox(ctx context.Context, arg GetSandboxParams) (Sandbox
 }
 
 const getSandboxForUpdate = `-- name: GetSandboxForUpdate :one
-SELECT id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+SELECT id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 FROM sandbox
 WHERE tenant_id = $1 AND id = $2
 FOR UPDATE
@@ -1239,21 +1192,20 @@ func (q *Queries) GetSandboxForUpdate(ctx context.Context, arg GetSandboxForUpda
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
-		&i.Namespace,
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 		&i.AccessProfile,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Phase,
 		&i.Status,
-		&i.KeepAlive,
+		&i.PreparationOutcome,
+		&i.PreparationFinishedAt,
 		&i.SnapshotEnabled,
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.RecycleSaved,
+		&i.ImageSecurityRevoked,
 		&i.WorkspaceRevision,
 		&i.InitCodeRef,
 		&i.InitScriptRef,
@@ -1272,14 +1224,71 @@ func (q *Queries) GetSandboxForUpdate(ctx context.Context, arg GetSandboxForUpda
 	return i, err
 }
 
+const getSandboxImageRevocationOutbox = `-- name: GetSandboxImageRevocationOutbox :one
+SELECT outbox.id, outbox.tenant_id, outbox.sandbox_id, outbox.reason, outbox.trace_id, outbox.event_type, outbox.occurred_at, outbox.status, outbox.retry_count, outbox.last_error, outbox.lease_token, outbox.lease_until,
+    (SELECT sb.source_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (outbox.tenant_id, outbox.sandbox_id))::varchar AS source_ref,
+    (SELECT sb.scope_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (outbox.tenant_id, outbox.sandbox_id))::varchar AS scope_ref
+FROM sandbox_lifecycle_outbox outbox
+WHERE outbox.tenant_id = $1::bigint
+  AND outbox.sandbox_id = $2::bigint
+  AND outbox.event_type = 1
+ORDER BY outbox.occurred_at DESC, outbox.id DESC
+LIMIT 1
+`
+
+type GetSandboxImageRevocationOutboxParams struct {
+	TenantID  int64 `json:"tenant_id"`
+	SandboxID int64 `json:"sandbox_id"`
+}
+
+type GetSandboxImageRevocationOutboxRow struct {
+	ID         int64              `json:"id"`
+	TenantID   int64              `json:"tenant_id"`
+	SandboxID  int64              `json:"sandbox_id"`
+	Reason     string             `json:"reason"`
+	TraceID    string             `json:"trace_id"`
+	EventType  int16              `json:"event_type"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+	Status     int16              `json:"status"`
+	RetryCount int32              `json:"retry_count"`
+	LastError  pgtype.Text        `json:"last_error"`
+	LeaseToken string             `json:"lease_token"`
+	LeaseUntil pgtype.Timestamptz `json:"lease_until"`
+	SourceRef  string             `json:"source_ref"`
+	ScopeRef   string             `json:"scope_ref"`
+}
+
+func (q *Queries) GetSandboxImageRevocationOutbox(ctx context.Context, arg GetSandboxImageRevocationOutboxParams) (GetSandboxImageRevocationOutboxRow, error) {
+	row := q.db.QueryRow(ctx, getSandboxImageRevocationOutbox, arg.TenantID, arg.SandboxID)
+	var i GetSandboxImageRevocationOutboxRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.SandboxID,
+		&i.Reason,
+		&i.TraceID,
+		&i.EventType,
+		&i.OccurredAt,
+		&i.Status,
+		&i.RetryCount,
+		&i.LastError,
+		&i.LeaseToken,
+		&i.LeaseUntil,
+		&i.SourceRef,
+		&i.ScopeRef,
+	)
+	return i, err
+}
+
 const getSavedWorkspaceKey = `-- name: GetSavedWorkspaceKey :one
-SELECT code_storage_key
-FROM sandbox
-WHERE tenant_id = $1 AND source_ref = $2
-    AND (CASE WHEN $3::text = '' THEN scope_ref = source_ref
-              ELSE scope_ref <> source_ref AND composition_snapshot->'spec'->>'id' = $3::text END)
-    AND code_storage_key <> '' AND code_hash IS NOT NULL AND code_hash <> ''
-ORDER BY created_at DESC, id DESC LIMIT 1
+SELECT s.code_storage_key
+FROM sandbox s
+JOIN sandbox_composition c ON c.composition_digest = s.composition_digest
+WHERE s.tenant_id = $1 AND s.source_ref = $2
+    AND (CASE WHEN $3::text = '' THEN s.scope_ref = s.source_ref
+              ELSE s.scope_ref <> s.source_ref AND c.snapshot->'spec'->>'id' = $3::text END)
+    AND s.code_storage_key <> '' AND s.code_hash IS NOT NULL
+ORDER BY s.created_at DESC, s.id DESC LIMIT 1
 `
 
 type GetSavedWorkspaceKeyParams struct {
@@ -1296,31 +1305,8 @@ func (q *Queries) GetSavedWorkspaceKey(ctx context.Context, arg GetSavedWorkspac
 	return code_storage_key, err
 }
 
-const getTenantQuota = `-- name: GetTenantQuota :one
-SELECT tenant_id, max_concurrent_sandbox, max_cpu, max_memory_mb, idle_timeout_min, max_lifetime_min, max_keepalive_min, max_snapshot_retention_min, updated_at
-FROM tenant_quota
-WHERE tenant_id = $1
-`
-
-func (q *Queries) GetTenantQuota(ctx context.Context, tenantID int64) (TenantQuotum, error) {
-	row := q.db.QueryRow(ctx, getTenantQuota, tenantID)
-	var i TenantQuotum
-	err := row.Scan(
-		&i.TenantID,
-		&i.MaxConcurrentSandbox,
-		&i.MaxCpu,
-		&i.MaxMemoryMb,
-		&i.IdleTimeoutMin,
-		&i.MaxLifetimeMin,
-		&i.MaxKeepaliveMin,
-		&i.MaxSnapshotRetentionMin,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
 const getTenantQuotaForUpdate = `-- name: GetTenantQuotaForUpdate :one
-SELECT tenant_id, max_concurrent_sandbox, max_cpu, max_memory_mb, idle_timeout_min, max_lifetime_min, max_keepalive_min, max_snapshot_retention_min, updated_at
+SELECT tenant_id, max_concurrent_sandbox, max_cpu, max_memory_mb, idle_timeout_min, max_lifetime_min, max_keepalive_min, max_snapshot_retention_min
 FROM tenant_quota
 WHERE tenant_id = $1
 FOR UPDATE
@@ -1338,20 +1324,30 @@ func (q *Queries) GetTenantQuotaForUpdate(ctx context.Context, tenantID int64) (
 		&i.MaxLifetimeMin,
 		&i.MaxKeepaliveMin,
 		&i.MaxSnapshotRetentionMin,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getToolByCode = `-- name: GetToolByCode :one
-SELECT id, code, name, category, kind, eco_tags, resource_spec, status, created_at, updated_at
+SELECT id, code, name, CASE WHEN kind = 5 THEN 'infra' ELSE 'tool' END::text AS category, kind, eco_tags, resource_spec, status
 FROM tool
 WHERE code = $1
 `
 
-func (q *Queries) GetToolByCode(ctx context.Context, code string) (Tool, error) {
+type GetToolByCodeRow struct {
+	ID           int64    `json:"id"`
+	Code         string   `json:"code"`
+	Name         string   `json:"name"`
+	Category     string   `json:"category"`
+	Kind         int16    `json:"kind"`
+	EcoTags      []string `json:"eco_tags"`
+	ResourceSpec []byte   `json:"resource_spec"`
+	Status       int16    `json:"status"`
+}
+
+func (q *Queries) GetToolByCode(ctx context.Context, code string) (GetToolByCodeRow, error) {
 	row := q.db.QueryRow(ctx, getToolByCode, code)
-	var i Tool
+	var i GetToolByCodeRow
 	err := row.Scan(
 		&i.ID,
 		&i.Code,
@@ -1361,22 +1357,31 @@ func (q *Queries) GetToolByCode(ctx context.Context, code string) (Tool, error) 
 		&i.EcoTags,
 		&i.ResourceSpec,
 		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
 const getToolByCodeForUpdate = `-- name: GetToolByCodeForUpdate :one
-SELECT id, code, name, category, kind, eco_tags, resource_spec, status, created_at, updated_at
+SELECT id, code, name, CASE WHEN kind = 5 THEN 'infra' ELSE 'tool' END::text AS category, kind, eco_tags, resource_spec, status
 FROM tool
 WHERE code = $1
 FOR UPDATE
 `
 
-func (q *Queries) GetToolByCodeForUpdate(ctx context.Context, code string) (Tool, error) {
+type GetToolByCodeForUpdateRow struct {
+	ID           int64    `json:"id"`
+	Code         string   `json:"code"`
+	Name         string   `json:"name"`
+	Category     string   `json:"category"`
+	Kind         int16    `json:"kind"`
+	EcoTags      []string `json:"eco_tags"`
+	ResourceSpec []byte   `json:"resource_spec"`
+	Status       int16    `json:"status"`
+}
+
+func (q *Queries) GetToolByCodeForUpdate(ctx context.Context, code string) (GetToolByCodeForUpdateRow, error) {
 	row := q.db.QueryRow(ctx, getToolByCodeForUpdate, code)
-	var i Tool
+	var i GetToolByCodeForUpdateRow
 	err := row.Scan(
 		&i.ID,
 		&i.Code,
@@ -1386,95 +1391,24 @@ func (q *Queries) GetToolByCodeForUpdate(ctx context.Context, code string) (Tool
 		&i.EcoTags,
 		&i.ResourceSpec,
 		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
-const invalidateCompositionPrepullByComponent = `-- name: InvalidateCompositionPrepullByComponent :exec
-UPDATE sandbox_composition_prepull p
-SET status = 1, detail = $1, completed_at = NULL, updated_at = now()
-FROM sandbox_composition c
-WHERE c.composition_digest = p.composition_digest AND p.status <> 1
-  AND c.snapshot->'components' @> jsonb_build_array(jsonb_build_object('code', $2::text))
+const insertSandboxAccessGrants = `-- name: InsertSandboxAccessGrants :exec
+INSERT INTO sandbox_access_grant (tenant_id, sandbox_id, account_id)
+SELECT $1::bigint, $2::bigint, unnest($3::bigint[])
 `
 
-type InvalidateCompositionPrepullByComponentParams struct {
-	Detail        []byte `json:"detail"`
-	ComponentCode string `json:"component_code"`
+type InsertSandboxAccessGrantsParams struct {
+	TenantID   int64   `json:"tenant_id"`
+	SandboxID  int64   `json:"sandbox_id"`
+	AccountIds []int64 `json:"account_ids"`
 }
 
-func (q *Queries) InvalidateCompositionPrepullByComponent(ctx context.Context, arg InvalidateCompositionPrepullByComponentParams) error {
-	_, err := q.db.Exec(ctx, invalidateCompositionPrepullByComponent, arg.Detail, arg.ComponentCode)
+func (q *Queries) InsertSandboxAccessGrants(ctx context.Context, arg InsertSandboxAccessGrantsParams) error {
+	_, err := q.db.Exec(ctx, insertSandboxAccessGrants, arg.TenantID, arg.SandboxID, arg.AccountIds)
 	return err
-}
-
-const invalidateCompositionPrepullByRuntime = `-- name: InvalidateCompositionPrepullByRuntime :exec
-UPDATE sandbox_composition_prepull p
-SET status = 1, detail = $1, completed_at = NULL, updated_at = now()
-FROM sandbox_composition c
-WHERE c.composition_digest = p.composition_digest AND p.status <> 1
-  AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('runtime_id', $2::bigint))
-`
-
-type InvalidateCompositionPrepullByRuntimeParams struct {
-	Detail    []byte `json:"detail"`
-	RuntimeID int64  `json:"runtime_id"`
-}
-
-func (q *Queries) InvalidateCompositionPrepullByRuntime(ctx context.Context, arg InvalidateCompositionPrepullByRuntimeParams) error {
-	_, err := q.db.Exec(ctx, invalidateCompositionPrepullByRuntime, arg.Detail, arg.RuntimeID)
-	return err
-}
-
-const invalidateCompositionPrepullByRuntimeImage = `-- name: InvalidateCompositionPrepullByRuntimeImage :many
-UPDATE sandbox_composition_prepull p
-SET status = 1, detail = $1, completed_at = NULL, updated_at = now()
-FROM sandbox_composition c
-WHERE c.composition_digest = p.composition_digest
-  AND c.snapshot->'runtimes' @> jsonb_build_array(jsonb_build_object('image_id', $2::bigint))
-RETURNING p.id, p.target_key, p.composition_digest, p.status, p.attempt_id, p.daemonset_name, p.image_closure, p.desired_nodes, p.ready_nodes, p.detail, p.started_at, p.completed_at, p.created_at, p.updated_at
-`
-
-type InvalidateCompositionPrepullByRuntimeImageParams struct {
-	Detail  []byte `json:"detail"`
-	ImageID int64  `json:"image_id"`
-}
-
-func (q *Queries) InvalidateCompositionPrepullByRuntimeImage(ctx context.Context, arg InvalidateCompositionPrepullByRuntimeImageParams) ([]SandboxCompositionPrepull, error) {
-	rows, err := q.db.Query(ctx, invalidateCompositionPrepullByRuntimeImage, arg.Detail, arg.ImageID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []SandboxCompositionPrepull{}
-	for rows.Next() {
-		var i SandboxCompositionPrepull
-		if err := rows.Scan(
-			&i.ID,
-			&i.TargetKey,
-			&i.CompositionDigest,
-			&i.Status,
-			&i.AttemptID,
-			&i.DaemonsetName,
-			&i.ImageClosure,
-			&i.DesiredNodes,
-			&i.ReadyNodes,
-			&i.Detail,
-			&i.StartedAt,
-			&i.CompletedAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
 }
 
 const listCatalogRuntimes = `-- name: ListCatalogRuntimes :many
@@ -1484,7 +1418,8 @@ FROM runtime r
 JOIN runtime_image i
   ON i.runtime_id = r.id
  AND i.status = 1
-WHERE r.status = 1 AND r.selftest_status = 2
+JOIN runtime_verification v ON v.runtime_id = r.id AND v.image_id = i.id AND v.execution_digest = r.execution_digest
+WHERE r.status = 1 AND v.selftest_status = 2
 ORDER BY r.code, i.version DESC
 `
 
@@ -1532,19 +1467,19 @@ func (q *Queries) ListCatalogRuntimes(ctx context.Context) ([]ListCatalogRuntime
 }
 
 const listCatalogTools = `-- name: ListCatalogTools :many
-SELECT category, code, name, kind, eco_tags, resource_spec
+SELECT CASE WHEN kind = 5 THEN 'infra' ELSE 'tool' END::text AS category, code, name, kind, eco_tags, resource_spec
 FROM tool
 WHERE status = 1
-ORDER BY category, code
+ORDER BY kind, code
 `
 
 type ListCatalogToolsRow struct {
-	Category     string `json:"category"`
-	Code         string `json:"code"`
-	Name         string `json:"name"`
-	Kind         int16  `json:"kind"`
-	EcoTags      string `json:"eco_tags"`
-	ResourceSpec []byte `json:"resource_spec"`
+	Category     string   `json:"category"`
+	Code         string   `json:"code"`
+	Name         string   `json:"name"`
+	Kind         int16    `json:"kind"`
+	EcoTags      []string `json:"eco_tags"`
+	ResourceSpec []byte   `json:"resource_spec"`
 }
 
 // eco_tags 只在服务端计算各运行时兼容组件,不会直接下发给编排端。
@@ -1575,8 +1510,117 @@ func (q *Queries) ListCatalogTools(ctx context.Context) ([]ListCatalogToolsRow, 
 	return items, nil
 }
 
+const listCompositionSnapshots = `-- name: ListCompositionSnapshots :many
+SELECT composition_digest, snapshot
+FROM sandbox_composition
+WHERE composition_digest = ANY($1::varchar[])
+`
+
+func (q *Queries) ListCompositionSnapshots(ctx context.Context, compositionDigests []string) ([]SandboxComposition, error) {
+	rows, err := q.db.Query(ctx, listCompositionSnapshots, compositionDigests)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SandboxComposition{}
+	for rows.Next() {
+		var i SandboxComposition
+		if err := rows.Scan(&i.CompositionDigest, &i.Snapshot); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listImageRevocationCandidates = `-- name: ListImageRevocationCandidates :many
+SELECT s.id, s.tenant_id, s.source_ref, s.scope_ref, s.composition_digest, s.access_profile, s.owner_account_id, s.phase, s.status, s.preparation_outcome, s.preparation_finished_at, s.snapshot_enabled, s.code_storage_key, s.code_hash, s.recycle_saved, s.image_security_revoked, s.workspace_revision, s.init_code_ref, s.init_script_ref, s.snapshot_ref, s.snapshot_domains, s.snapshot_created_at, s.snapshot_expire_at, s.keep_alive_until, s.last_active_at, s.expire_at, s.resource_lease_token, s.resource_lease_until, s.created_at, s.updated_at
+FROM sandbox s
+JOIN sandbox_composition c ON c.composition_digest = s.composition_digest
+WHERE s.id > $1::bigint
+  AND s.status <> 5
+  AND (s.resource_lease_until IS NULL OR s.resource_lease_until <= now())
+  AND (
+      s.image_security_revoked
+      OR c.snapshot->>'composition_digest' IS DISTINCT FROM s.composition_digest
+      OR CASE
+          WHEN jsonb_typeof(c.snapshot->'image_closure') = 'array' THEN
+              jsonb_array_length(c.snapshot->'image_closure') = 0
+              OR EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(c.snapshot->'image_closure') AS item
+                  WHERE COALESCE(item->>'image_url', '') = ''
+                     OR COALESCE(item->>'image_url', '') <> ALL($2::text[])
+              )
+          ELSE true
+      END
+  )
+ORDER BY s.id
+LIMIT $3::int
+`
+
+type ListImageRevocationCandidatesParams struct {
+	AfterID           int64    `json:"after_id"`
+	AdmittedImageUrls []string `json:"admitted_image_urls"`
+	PageLimit         int32    `json:"page_limit"`
+}
+
+func (q *Queries) ListImageRevocationCandidates(ctx context.Context, arg ListImageRevocationCandidatesParams) ([]Sandbox, error) {
+	rows, err := q.db.Query(ctx, listImageRevocationCandidates, arg.AfterID, arg.AdmittedImageUrls, arg.PageLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Sandbox{}
+	for rows.Next() {
+		var i Sandbox
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.SourceRef,
+			&i.ScopeRef,
+			&i.CompositionDigest,
+			&i.AccessProfile,
+			&i.OwnerAccountID,
+			&i.Phase,
+			&i.Status,
+			&i.PreparationOutcome,
+			&i.PreparationFinishedAt,
+			&i.SnapshotEnabled,
+			&i.CodeStorageKey,
+			&i.CodeHash,
+			&i.RecycleSaved,
+			&i.ImageSecurityRevoked,
+			&i.WorkspaceRevision,
+			&i.InitCodeRef,
+			&i.InitScriptRef,
+			&i.SnapshotRef,
+			&i.SnapshotDomains,
+			&i.SnapshotCreatedAt,
+			&i.SnapshotExpireAt,
+			&i.KeepAliveUntil,
+			&i.LastActiveAt,
+			&i.ExpireAt,
+			&i.ResourceLeaseToken,
+			&i.ResourceLeaseUntil,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPendingSandboxStarts = `-- name: ListPendingSandboxStarts :many
-SELECT id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at FROM sandbox
+SELECT id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at FROM sandbox
 WHERE (status = 1 OR (phase = 3 AND status IN (2, 7)) OR (resource_lease_token <> '' AND status IN (2, 7, 8))) AND updated_at <= $1
   AND (status <> 1 OR LEAST(expire_at, keep_alive_until) > now())
   AND (resource_lease_until IS NULL OR resource_lease_until <= now())
@@ -1601,21 +1645,20 @@ func (q *Queries) ListPendingSandboxStarts(ctx context.Context, arg ListPendingS
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
-			&i.Namespace,
 			&i.SourceRef,
 			&i.ScopeRef,
 			&i.CompositionDigest,
-			&i.CompositionSnapshot,
 			&i.AccessProfile,
 			&i.OwnerAccountID,
-			&i.SharedAccountIds,
 			&i.Phase,
 			&i.Status,
-			&i.KeepAlive,
+			&i.PreparationOutcome,
+			&i.PreparationFinishedAt,
 			&i.SnapshotEnabled,
 			&i.CodeStorageKey,
 			&i.CodeHash,
 			&i.RecycleSaved,
+			&i.ImageSecurityRevoked,
 			&i.WorkspaceRevision,
 			&i.InitCodeRef,
 			&i.InitScriptRef,
@@ -1642,27 +1685,27 @@ func (q *Queries) ListPendingSandboxStarts(ctx context.Context, arg ListPendingS
 }
 
 const listRecycleCandidates = `-- name: ListRecycleCandidates :many
-SELECT s.id, s.tenant_id, s.namespace, s.source_ref, s.scope_ref, s.composition_digest, s.composition_snapshot, s.access_profile, s.owner_account_id, s.shared_account_ids, s.phase, s.status, s.keep_alive, s.snapshot_enabled, s.code_storage_key, s.code_hash, s.recycle_saved, s.workspace_revision, s.init_code_ref, s.init_script_ref, s.snapshot_ref, s.snapshot_domains, s.snapshot_created_at, s.snapshot_expire_at, s.keep_alive_until, s.last_active_at, s.expire_at, s.resource_lease_token, s.resource_lease_until, s.created_at, s.updated_at
+SELECT s.id, s.tenant_id, s.source_ref, s.scope_ref, s.composition_digest, s.access_profile, s.owner_account_id, s.phase, s.status, s.preparation_outcome, s.preparation_finished_at, s.snapshot_enabled, s.code_storage_key, s.code_hash, s.recycle_saved, s.image_security_revoked, s.workspace_revision, s.init_code_ref, s.init_script_ref, s.snapshot_ref, s.snapshot_domains, s.snapshot_created_at, s.snapshot_expire_at, s.keep_alive_until, s.last_active_at, s.expire_at, s.resource_lease_token, s.resource_lease_until, s.created_at, s.updated_at
 FROM sandbox s
 JOIN tenant_quota tq ON tq.tenant_id = s.tenant_id
 WHERE (s.resource_lease_until IS NULL OR s.resource_lease_until <= now())
   AND (
       s.status IN (4, 6)
-      OR (s.status = 7 AND s.last_active_at <= $1)
-      OR (s.status = 8 AND s.keep_alive = false AND s.last_active_at <= now() - make_interval(mins => tq.idle_timeout_min))
+      OR (s.status = 7 AND s.last_active_at <= $1::timestamptz)
+      OR (s.status = 8 AND s.keep_alive_until IS NULL AND s.last_active_at <= now() - make_interval(mins => tq.idle_timeout_min))
       OR (s.status IN (1, 2, 3, 7, 8) AND LEAST(s.expire_at, s.keep_alive_until) <= now())
   )
-ORDER BY s.updated_at ASC, s.id ASC
-LIMIT $2
+ORDER BY s.updated_at, s.id
+LIMIT $2::int
 `
 
 type ListRecycleCandidatesParams struct {
-	LastActiveAt pgtype.Timestamptz `json:"last_active_at"`
-	Limit        int32              `json:"limit"`
+	ReadyDeadline pgtype.Timestamptz `json:"ready_deadline"`
+	PageLimit     int32              `json:"page_limit"`
 }
 
 func (q *Queries) ListRecycleCandidates(ctx context.Context, arg ListRecycleCandidatesParams) ([]Sandbox, error) {
-	rows, err := q.db.Query(ctx, listRecycleCandidates, arg.LastActiveAt, arg.Limit)
+	rows, err := q.db.Query(ctx, listRecycleCandidates, arg.ReadyDeadline, arg.PageLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -1673,21 +1716,20 @@ func (q *Queries) ListRecycleCandidates(ctx context.Context, arg ListRecycleCand
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
-			&i.Namespace,
 			&i.SourceRef,
 			&i.ScopeRef,
 			&i.CompositionDigest,
-			&i.CompositionSnapshot,
 			&i.AccessProfile,
 			&i.OwnerAccountID,
-			&i.SharedAccountIds,
 			&i.Phase,
 			&i.Status,
-			&i.KeepAlive,
+			&i.PreparationOutcome,
+			&i.PreparationFinishedAt,
 			&i.SnapshotEnabled,
 			&i.CodeStorageKey,
 			&i.CodeHash,
 			&i.RecycleSaved,
+			&i.ImageSecurityRevoked,
 			&i.WorkspaceRevision,
 			&i.InitCodeRef,
 			&i.InitScriptRef,
@@ -1714,29 +1756,26 @@ func (q *Queries) ListRecycleCandidates(ctx context.Context, arg ListRecycleCand
 }
 
 const listRuntimeImages = `-- name: ListRuntimeImages :many
-SELECT id, runtime_id, image_url, version, status, genesis_baked, created_at
-FROM runtime_image
-WHERE runtime_id = $1
-ORDER BY created_at DESC, id DESC
+SELECT id, runtime_id, image_url, version, status, execution_digest, selftest_status FROM runtime_image_readiness WHERE runtime_id = $1 ORDER BY id DESC
 `
 
-func (q *Queries) ListRuntimeImages(ctx context.Context, runtimeID int64) ([]RuntimeImage, error) {
+func (q *Queries) ListRuntimeImages(ctx context.Context, runtimeID int64) ([]RuntimeImageReadiness, error) {
 	rows, err := q.db.Query(ctx, listRuntimeImages, runtimeID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []RuntimeImage{}
+	items := []RuntimeImageReadiness{}
 	for rows.Next() {
-		var i RuntimeImage
+		var i RuntimeImageReadiness
 		if err := rows.Scan(
 			&i.ID,
 			&i.RuntimeID,
 			&i.ImageUrl,
 			&i.Version,
 			&i.Status,
-			&i.GenesisBaked,
-			&i.CreatedAt,
+			&i.ExecutionDigest,
+			&i.SelftestStatus,
 		); err != nil {
 			return nil, err
 		}
@@ -1748,34 +1787,40 @@ func (q *Queries) ListRuntimeImages(ctx context.Context, runtimeID int64) ([]Run
 	return items, nil
 }
 
-const listRuntimes = `-- name: ListRuntimes :many
-SELECT id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, selftest_status, selftest_detail, status, created_at, updated_at
-FROM runtime
-ORDER BY created_at DESC, id DESC
+const listRuntimeSelftestCandidates = `-- name: ListRuntimeSelftestCandidates :many
+SELECT v.runtime_id, v.image_id, encode(v.execution_digest, 'hex') AS execution_digest,
+       v.selftest_status, v.selftest_detail, v.updated_at
+FROM runtime_verification v
+JOIN runtime r ON r.id = v.runtime_id AND r.execution_digest = v.execution_digest AND r.status = 1
+JOIN runtime_image i ON i.id = v.image_id AND i.runtime_id = v.runtime_id AND i.status = 1
+WHERE v.selftest_status = 1 OR v.selftest_detail->>'result' = 'running'
+ORDER BY v.updated_at, v.runtime_id, v.image_id
 `
 
-func (q *Queries) ListRuntimes(ctx context.Context) ([]Runtime, error) {
-	rows, err := q.db.Query(ctx, listRuntimes)
+type ListRuntimeSelftestCandidatesRow struct {
+	RuntimeID       int64              `json:"runtime_id"`
+	ImageID         int64              `json:"image_id"`
+	ExecutionDigest string             `json:"execution_digest"`
+	SelftestStatus  int16              `json:"selftest_status"`
+	SelftestDetail  []byte             `json:"selftest_detail"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListRuntimeSelftestCandidates(ctx context.Context) ([]ListRuntimeSelftestCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, listRuntimeSelftestCandidates)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Runtime{}
+	items := []ListRuntimeSelftestCandidatesRow{}
 	for rows.Next() {
-		var i Runtime
+		var i ListRuntimeSelftestCandidatesRow
 		if err := rows.Scan(
-			&i.ID,
-			&i.Code,
-			&i.Name,
-			&i.Eco,
-			&i.AdapterLevel,
-			&i.AdapterSpec,
-			&i.CapabilityImpl,
-			&i.PluginRef,
+			&i.RuntimeID,
+			&i.ImageID,
+			&i.ExecutionDigest,
 			&i.SelftestStatus,
 			&i.SelftestDetail,
-			&i.Status,
-			&i.CreatedAt,
 			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -1788,8 +1833,103 @@ func (q *Queries) ListRuntimes(ctx context.Context) ([]Runtime, error) {
 	return items, nil
 }
 
+const listRuntimes = `-- name: ListRuntimes :many
+SELECT id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, execution_digest, selftest_status, status FROM runtime_readiness ORDER BY code
+`
+
+func (q *Queries) ListRuntimes(ctx context.Context) ([]RuntimeReadiness, error) {
+	rows, err := q.db.Query(ctx, listRuntimes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RuntimeReadiness{}
+	for rows.Next() {
+		var i RuntimeReadiness
+		if err := rows.Scan(
+			&i.ID,
+			&i.Code,
+			&i.Name,
+			&i.Eco,
+			&i.AdapterLevel,
+			&i.AdapterSpec,
+			&i.CapabilityImpl,
+			&i.PluginRef,
+			&i.ExecutionDigest,
+			&i.SelftestStatus,
+			&i.Status,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSandboxAccessGrants = `-- name: ListSandboxAccessGrants :many
+SELECT account_id
+FROM sandbox_access_grant
+WHERE tenant_id = $1::bigint AND sandbox_id = $2::bigint
+ORDER BY account_id
+`
+
+type ListSandboxAccessGrantsParams struct {
+	TenantID  int64 `json:"tenant_id"`
+	SandboxID int64 `json:"sandbox_id"`
+}
+
+func (q *Queries) ListSandboxAccessGrants(ctx context.Context, arg ListSandboxAccessGrantsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listSandboxAccessGrants, arg.TenantID, arg.SandboxID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var account_id int64
+		if err := rows.Scan(&account_id); err != nil {
+			return nil, err
+		}
+		items = append(items, account_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSandboxAccessGrantsForSandboxes = `-- name: ListSandboxAccessGrantsForSandboxes :many
+SELECT grant_row.tenant_id, grant_row.sandbox_id, grant_row.account_id
+FROM sandbox_access_grant AS grant_row
+WHERE grant_row.sandbox_id = ANY($1::bigint[])
+ORDER BY grant_row.tenant_id, grant_row.sandbox_id, grant_row.account_id
+`
+
+func (q *Queries) ListSandboxAccessGrantsForSandboxes(ctx context.Context, sandboxIds []int64) ([]SandboxAccessGrant, error) {
+	rows, err := q.db.Query(ctx, listSandboxAccessGrantsForSandboxes, sandboxIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SandboxAccessGrant{}
+	for rows.Next() {
+		var i SandboxAccessGrant
+		if err := rows.Scan(&i.TenantID, &i.SandboxID, &i.AccountID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSandboxesByScopeRef = `-- name: ListSandboxesByScopeRef :many
-SELECT id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+SELECT id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 FROM sandbox
 WHERE tenant_id = $1 AND scope_ref = $2 AND status <> 5
 ORDER BY created_at DESC, id DESC
@@ -1812,21 +1952,20 @@ func (q *Queries) ListSandboxesByScopeRef(ctx context.Context, arg ListSandboxes
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
-			&i.Namespace,
 			&i.SourceRef,
 			&i.ScopeRef,
 			&i.CompositionDigest,
-			&i.CompositionSnapshot,
 			&i.AccessProfile,
 			&i.OwnerAccountID,
-			&i.SharedAccountIds,
 			&i.Phase,
 			&i.Status,
-			&i.KeepAlive,
+			&i.PreparationOutcome,
+			&i.PreparationFinishedAt,
 			&i.SnapshotEnabled,
 			&i.CodeStorageKey,
 			&i.CodeHash,
 			&i.RecycleSaved,
+			&i.ImageSecurityRevoked,
 			&i.WorkspaceRevision,
 			&i.InitCodeRef,
 			&i.InitScriptRef,
@@ -1853,7 +1992,7 @@ func (q *Queries) ListSandboxesByScopeRef(ctx context.Context, arg ListSandboxes
 }
 
 const listSandboxesBySourceRef = `-- name: ListSandboxesBySourceRef :many
-SELECT id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+SELECT id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 FROM sandbox
 WHERE tenant_id = $1 AND source_ref = $2 AND status <> 5
 ORDER BY created_at DESC, id DESC
@@ -1876,21 +2015,20 @@ func (q *Queries) ListSandboxesBySourceRef(ctx context.Context, arg ListSandboxe
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
-			&i.Namespace,
 			&i.SourceRef,
 			&i.ScopeRef,
 			&i.CompositionDigest,
-			&i.CompositionSnapshot,
 			&i.AccessProfile,
 			&i.OwnerAccountID,
-			&i.SharedAccountIds,
 			&i.Phase,
 			&i.Status,
-			&i.KeepAlive,
+			&i.PreparationOutcome,
+			&i.PreparationFinishedAt,
 			&i.SnapshotEnabled,
 			&i.CodeStorageKey,
 			&i.CodeHash,
 			&i.RecycleSaved,
+			&i.ImageSecurityRevoked,
 			&i.WorkspaceRevision,
 			&i.InitCodeRef,
 			&i.InitScriptRef,
@@ -1917,7 +2055,7 @@ func (q *Queries) ListSandboxesBySourceRef(ctx context.Context, arg ListSandboxe
 }
 
 const listSnapshotCleanupCandidates = `-- name: ListSnapshotCleanupCandidates :many
-SELECT id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+SELECT id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 FROM sandbox
 WHERE status = 5 AND snapshot_expire_at IS NOT NULL AND snapshot_expire_at <= now()
   AND (resource_lease_token = '' OR resource_lease_until IS NULL OR resource_lease_until <= now())
@@ -1937,21 +2075,20 @@ func (q *Queries) ListSnapshotCleanupCandidates(ctx context.Context, limit int32
 		if err := rows.Scan(
 			&i.ID,
 			&i.TenantID,
-			&i.Namespace,
 			&i.SourceRef,
 			&i.ScopeRef,
 			&i.CompositionDigest,
-			&i.CompositionSnapshot,
 			&i.AccessProfile,
 			&i.OwnerAccountID,
-			&i.SharedAccountIds,
 			&i.Phase,
 			&i.Status,
-			&i.KeepAlive,
+			&i.PreparationOutcome,
+			&i.PreparationFinishedAt,
 			&i.SnapshotEnabled,
 			&i.CodeStorageKey,
 			&i.CodeHash,
 			&i.RecycleSaved,
+			&i.ImageSecurityRevoked,
 			&i.WorkspaceRevision,
 			&i.InitCodeRef,
 			&i.InitScriptRef,
@@ -1978,20 +2115,31 @@ func (q *Queries) ListSnapshotCleanupCandidates(ctx context.Context, limit int32
 }
 
 const listTools = `-- name: ListTools :many
-SELECT id, code, name, category, kind, eco_tags, resource_spec, status, created_at, updated_at
+SELECT id, code, name, CASE WHEN kind = 5 THEN 'infra' ELSE 'tool' END::text AS category, kind, eco_tags, resource_spec, status
 FROM tool
-ORDER BY created_at DESC, id DESC
+ORDER BY kind, code
 `
 
-func (q *Queries) ListTools(ctx context.Context) ([]Tool, error) {
+type ListToolsRow struct {
+	ID           int64    `json:"id"`
+	Code         string   `json:"code"`
+	Name         string   `json:"name"`
+	Category     string   `json:"category"`
+	Kind         int16    `json:"kind"`
+	EcoTags      []string `json:"eco_tags"`
+	ResourceSpec []byte   `json:"resource_spec"`
+	Status       int16    `json:"status"`
+}
+
+func (q *Queries) ListTools(ctx context.Context) ([]ListToolsRow, error) {
 	rows, err := q.db.Query(ctx, listTools)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Tool{}
+	items := []ListToolsRow{}
 	for rows.Next() {
-		var i Tool
+		var i ListToolsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.Code,
@@ -2001,8 +2149,6 @@ func (q *Queries) ListTools(ctx context.Context) ([]Tool, error) {
 			&i.EcoTags,
 			&i.ResourceSpec,
 			&i.Status,
-			&i.CreatedAt,
-			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2102,7 +2248,7 @@ WITH candidates AS MATERIALIZED (
     FROM sandbox AS s
     JOIN tenant_quota AS tq ON tq.tenant_id = s.tenant_id
     WHERE s.status = 2
-      AND s.keep_alive = false
+      AND s.keep_alive_until IS NULL
       AND s.phase IN (2, 4)
       AND (s.resource_lease_until IS NULL OR s.resource_lease_until <= now())
       AND s.last_active_at <= now() - make_interval(mins => tq.idle_timeout_min)
@@ -2129,7 +2275,7 @@ WHERE tenant_id = $1 AND id = $2
   AND status IN (2, 7, 8)
   AND phase IN (2, 4)
   AND resource_lease_token = ''
-RETURNING id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+RETURNING id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 `
 
 type MarkSandboxActiveParams struct {
@@ -2143,21 +2289,20 @@ func (q *Queries) MarkSandboxActive(ctx context.Context, arg MarkSandboxActivePa
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
-		&i.Namespace,
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 		&i.AccessProfile,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Phase,
 		&i.Status,
-		&i.KeepAlive,
+		&i.PreparationOutcome,
+		&i.PreparationFinishedAt,
 		&i.SnapshotEnabled,
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.RecycleSaved,
+		&i.ImageSecurityRevoked,
 		&i.WorkspaceRevision,
 		&i.InitCodeRef,
 		&i.InitScriptRef,
@@ -2176,94 +2321,130 @@ func (q *Queries) MarkSandboxActive(ctx context.Context, arg MarkSandboxActivePa
 	return i, err
 }
 
-const markSandboxRecycleOutboxFailed = `-- name: MarkSandboxRecycleOutboxFailed :one
+const markSandboxLifecycleOutboxFailed = `-- name: MarkSandboxLifecycleOutboxFailed :one
 WITH current_lease AS MATERIALIZED (
     SELECT owned.id, owned.lease_until
-    FROM sandbox_recycle_outbox AS owned
+    FROM sandbox_lifecycle_outbox AS owned
     WHERE owned.tenant_id = $2 AND owned.id = $3 AND owned.status = 2 AND owned.lease_token = $4
     FOR UPDATE OF owned
 )
-UPDATE sandbox_recycle_outbox AS t
-SET status = 4, last_error = $1, updated_at = now(), lease_token = '', lease_until = NULL
+UPDATE sandbox_lifecycle_outbox AS t
+SET status = 4, last_error = $1, lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.sandbox_id, t.source_ref, t.scope_ref, t.reason, t.trace_id, t.recycled_at, t.status, t.retry_count, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+RETURNING t.id, t.tenant_id, t.sandbox_id, t.reason, t.trace_id, t.event_type, t.occurred_at, t.status, t.retry_count, t.last_error, t.lease_token, t.lease_until,
+    (SELECT sb.source_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (t.tenant_id, t.sandbox_id))::varchar AS source_ref,
+    (SELECT sb.scope_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (t.tenant_id, t.sandbox_id))::varchar AS scope_ref
 `
 
-type MarkSandboxRecycleOutboxFailedParams struct {
+type MarkSandboxLifecycleOutboxFailedParams struct {
 	LastError  pgtype.Text `json:"last_error"`
 	TenantID   int64       `json:"tenant_id"`
 	ID         int64       `json:"id"`
 	LeaseToken string      `json:"lease_token"`
 }
 
-func (q *Queries) MarkSandboxRecycleOutboxFailed(ctx context.Context, arg MarkSandboxRecycleOutboxFailedParams) (SandboxRecycleOutbox, error) {
-	row := q.db.QueryRow(ctx, markSandboxRecycleOutboxFailed,
+type MarkSandboxLifecycleOutboxFailedRow struct {
+	ID         int64              `json:"id"`
+	TenantID   int64              `json:"tenant_id"`
+	SandboxID  int64              `json:"sandbox_id"`
+	Reason     string             `json:"reason"`
+	TraceID    string             `json:"trace_id"`
+	EventType  int16              `json:"event_type"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+	Status     int16              `json:"status"`
+	RetryCount int32              `json:"retry_count"`
+	LastError  pgtype.Text        `json:"last_error"`
+	LeaseToken string             `json:"lease_token"`
+	LeaseUntil pgtype.Timestamptz `json:"lease_until"`
+	SourceRef  string             `json:"source_ref"`
+	ScopeRef   string             `json:"scope_ref"`
+}
+
+func (q *Queries) MarkSandboxLifecycleOutboxFailed(ctx context.Context, arg MarkSandboxLifecycleOutboxFailedParams) (MarkSandboxLifecycleOutboxFailedRow, error) {
+	row := q.db.QueryRow(ctx, markSandboxLifecycleOutboxFailed,
 		arg.LastError,
 		arg.TenantID,
 		arg.ID,
 		arg.LeaseToken,
 	)
-	var i SandboxRecycleOutbox
+	var i MarkSandboxLifecycleOutboxFailedRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.SandboxID,
-		&i.SourceRef,
-		&i.ScopeRef,
 		&i.Reason,
 		&i.TraceID,
-		&i.RecycledAt,
+		&i.EventType,
+		&i.OccurredAt,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
+		&i.SourceRef,
+		&i.ScopeRef,
 	)
 	return i, err
 }
 
-const markSandboxRecycleOutboxPublished = `-- name: MarkSandboxRecycleOutboxPublished :one
+const markSandboxLifecycleOutboxPublished = `-- name: MarkSandboxLifecycleOutboxPublished :one
 WITH current_lease AS MATERIALIZED (
     SELECT owned.id, owned.lease_until
-    FROM sandbox_recycle_outbox AS owned
+    FROM sandbox_lifecycle_outbox AS owned
     WHERE owned.tenant_id = $1 AND owned.id = $2 AND owned.status = 2 AND owned.lease_token = $3
     FOR UPDATE OF owned
 )
-UPDATE sandbox_recycle_outbox AS t
-SET status = 3, last_error = NULL, updated_at = now(), lease_token = '', lease_until = NULL
+UPDATE sandbox_lifecycle_outbox AS t
+SET status = 3, last_error = NULL, lease_token = '', lease_until = NULL
 FROM current_lease l
 WHERE t.id = l.id AND l.lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.sandbox_id, t.source_ref, t.scope_ref, t.reason, t.trace_id, t.recycled_at, t.status, t.retry_count, t.last_error, t.created_at, t.updated_at, t.lease_token, t.lease_until
+RETURNING t.id, t.tenant_id, t.sandbox_id, t.reason, t.trace_id, t.event_type, t.occurred_at, t.status, t.retry_count, t.last_error, t.lease_token, t.lease_until,
+    (SELECT sb.source_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (t.tenant_id, t.sandbox_id))::varchar AS source_ref,
+    (SELECT sb.scope_ref FROM sandbox sb WHERE (sb.tenant_id, sb.id) = (t.tenant_id, t.sandbox_id))::varchar AS scope_ref
 `
 
-type MarkSandboxRecycleOutboxPublishedParams struct {
+type MarkSandboxLifecycleOutboxPublishedParams struct {
 	TenantID   int64  `json:"tenant_id"`
 	ID         int64  `json:"id"`
 	LeaseToken string `json:"lease_token"`
 }
 
-func (q *Queries) MarkSandboxRecycleOutboxPublished(ctx context.Context, arg MarkSandboxRecycleOutboxPublishedParams) (SandboxRecycleOutbox, error) {
-	row := q.db.QueryRow(ctx, markSandboxRecycleOutboxPublished, arg.TenantID, arg.ID, arg.LeaseToken)
-	var i SandboxRecycleOutbox
+type MarkSandboxLifecycleOutboxPublishedRow struct {
+	ID         int64              `json:"id"`
+	TenantID   int64              `json:"tenant_id"`
+	SandboxID  int64              `json:"sandbox_id"`
+	Reason     string             `json:"reason"`
+	TraceID    string             `json:"trace_id"`
+	EventType  int16              `json:"event_type"`
+	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
+	Status     int16              `json:"status"`
+	RetryCount int32              `json:"retry_count"`
+	LastError  pgtype.Text        `json:"last_error"`
+	LeaseToken string             `json:"lease_token"`
+	LeaseUntil pgtype.Timestamptz `json:"lease_until"`
+	SourceRef  string             `json:"source_ref"`
+	ScopeRef   string             `json:"scope_ref"`
+}
+
+func (q *Queries) MarkSandboxLifecycleOutboxPublished(ctx context.Context, arg MarkSandboxLifecycleOutboxPublishedParams) (MarkSandboxLifecycleOutboxPublishedRow, error) {
+	row := q.db.QueryRow(ctx, markSandboxLifecycleOutboxPublished, arg.TenantID, arg.ID, arg.LeaseToken)
+	var i MarkSandboxLifecycleOutboxPublishedRow
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.SandboxID,
-		&i.SourceRef,
-		&i.ScopeRef,
 		&i.Reason,
 		&i.TraceID,
-		&i.RecycledAt,
+		&i.EventType,
+		&i.OccurredAt,
 		&i.Status,
 		&i.RetryCount,
 		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.LeaseToken,
 		&i.LeaseUntil,
+		&i.SourceRef,
+		&i.ScopeRef,
 	)
 	return i, err
 }
@@ -2296,11 +2477,10 @@ func (q *Queries) QueueSandboxRecycle(ctx context.Context, arg QueueSandboxRecyc
 const readSandboxAlertMetrics = `-- name: ReadSandboxAlertMetrics :one
 SELECT (SELECT count(*)::bigint FROM sandbox WHERE status=2) AS active_count,
  (SELECT COALESCE(max(GREATEST(EXTRACT(EPOCH FROM ($1::timestamptz-created_at)),0)),0)::float8 FROM sandbox WHERE status=1) AS pending_seconds,
- (SELECT COALESCE(count(*) FILTER (WHERE detail->>'status'='6')::float8 / NULLIF(count(*),0),0)::float8
-  FROM (SELECT DISTINCT ON (sandbox_id) sandbox_id,detail FROM sandbox_event
-        WHERE created_at BETWEEN $2::timestamptz AND $1::timestamptz
-          AND event_type IN ('phase_change','error') AND detail->>'status' IN ('2','6')
-        ORDER BY sandbox_id,created_at DESC,id DESC) outcomes) AS failed_rate
+ (SELECT COALESCE(count(*) FILTER (WHERE preparation_outcome = 2)::float8 / NULLIF(count(*),0),0)::float8
+  FROM sandbox
+  WHERE preparation_outcome IS NOT NULL
+    AND preparation_finished_at BETWEEN $2::timestamptz AND $1::timestamptz) AS failed_rate
 `
 
 type ReadSandboxAlertMetricsParams struct {
@@ -2319,6 +2499,22 @@ func (q *Queries) ReadSandboxAlertMetrics(ctx context.Context, arg ReadSandboxAl
 	var i ReadSandboxAlertMetricsRow
 	err := row.Scan(&i.ActiveCount, &i.PendingSeconds, &i.FailedRate)
 	return i, err
+}
+
+const registerCompositionSnapshot = `-- name: RegisterCompositionSnapshot :exec
+INSERT INTO sandbox_composition (composition_digest, snapshot)
+VALUES ($1, $2)
+ON CONFLICT (composition_digest) DO NOTHING
+`
+
+type RegisterCompositionSnapshotParams struct {
+	CompositionDigest string `json:"composition_digest"`
+	Snapshot          []byte `json:"snapshot"`
+}
+
+func (q *Queries) RegisterCompositionSnapshot(ctx context.Context, arg RegisterCompositionSnapshotParams) error {
+	_, err := q.db.Exec(ctx, registerCompositionSnapshot, arg.CompositionDigest, arg.Snapshot)
+	return err
 }
 
 const releaseSandboxResourceLease = `-- name: ReleaseSandboxResourceLease :execrows
@@ -2377,30 +2573,62 @@ func (q *Queries) RenewSandboxResourceLease(ctx context.Context, arg RenewSandbo
 	return result.RowsAffected(), nil
 }
 
+const replaceSandboxAccessGrants = `-- name: ReplaceSandboxAccessGrants :exec
+WITH removed AS (
+    DELETE FROM sandbox_access_grant
+    WHERE tenant_id = $1::bigint
+      AND sandbox_id = $2::bigint
+      AND NOT (account_id = ANY(COALESCE($3::bigint[], '{}'::bigint[])))
+)
+INSERT INTO sandbox_access_grant (tenant_id, sandbox_id, account_id)
+SELECT $1::bigint, $2::bigint, unnest(COALESCE($3::bigint[], '{}'::bigint[]))
+ON CONFLICT (tenant_id, sandbox_id, account_id) DO NOTHING
+`
+
+type ReplaceSandboxAccessGrantsParams struct {
+	TenantID   int64   `json:"tenant_id"`
+	SandboxID  int64   `json:"sandbox_id"`
+	AccountIds []int64 `json:"account_ids"`
+}
+
+func (q *Queries) ReplaceSandboxAccessGrants(ctx context.Context, arg ReplaceSandboxAccessGrantsParams) error {
+	_, err := q.db.Exec(ctx, replaceSandboxAccessGrants, arg.TenantID, arg.SandboxID, arg.AccountIds)
+	return err
+}
+
 const revokeSandboxSharedAccount = `-- name: RevokeSandboxSharedAccount :many
 WITH locked AS MATERIALIZED (
     SELECT candidate.id FROM sandbox AS candidate
-    WHERE candidate.tenant_id = $2
-      AND candidate.source_ref = ANY($3::varchar[])
-      AND $1::bigint = ANY(candidate.shared_account_ids)
+    JOIN sandbox_access_grant AS access
+      ON access.tenant_id = candidate.tenant_id AND access.sandbox_id = candidate.id
+    WHERE candidate.tenant_id = $1
+      AND candidate.source_ref = ANY($2::varchar[])
+      AND access.account_id = $3::bigint
     ORDER BY candidate.id
     FOR UPDATE OF candidate
+), revoked AS (
+    DELETE FROM sandbox_access_grant AS access
+    USING locked
+    WHERE access.tenant_id = $1::bigint
+      AND access.sandbox_id = locked.id
+      AND access.account_id = $3::bigint
+    RETURNING access.tenant_id, access.sandbox_id
 )
 UPDATE sandbox AS target
-SET shared_account_ids = array_remove(target.shared_account_ids, $1::bigint), updated_at = now()
-FROM locked
-WHERE target.tenant_id = $2 AND target.id = locked.id
+SET updated_at = now()
+FROM revoked
+WHERE target.tenant_id = revoked.tenant_id AND target.id = revoked.sandbox_id
 RETURNING target.id
 `
 
 type RevokeSandboxSharedAccountParams struct {
-	AccountID  int64    `json:"account_id"`
 	TenantID   int64    `json:"tenant_id"`
 	SourceRefs []string `json:"source_refs"`
+	AccountID  int64    `json:"account_id"`
 }
 
 func (q *Queries) RevokeSandboxSharedAccount(ctx context.Context, arg RevokeSandboxSharedAccountParams) ([]int64, error) {
-	rows, err := q.db.Query(ctx, revokeSandboxSharedAccount, arg.AccountID, arg.TenantID, arg.SourceRefs)
+	rows, err := q.db.Query(ctx, revokeSandboxSharedAccount, arg.TenantID, arg.SourceRefs, arg.AccountID)
 	if err != nil {
 		return nil, err
 	}
@@ -2421,54 +2649,57 @@ func (q *Queries) RevokeSandboxSharedAccount(ctx context.Context, arg RevokeSand
 
 const startCompositionPrepull = `-- name: StartCompositionPrepull :one
 INSERT INTO sandbox_composition_prepull (
-    id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
-    desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
+    target_key, composition_digest, status, attempt_id, desired_nodes, ready_nodes, detail, started_at
 )
-VALUES ($1, $2, $3, 4, $4, '', $5, 0, 0, $6, now(), NULL, now(), now())
+VALUES (decode($1::text, 'hex'), $2, 4, $3, 0, 0, $4, now())
 ON CONFLICT (target_key, composition_digest) DO UPDATE
-SET status = 4, attempt_id = EXCLUDED.attempt_id, daemonset_name = '', image_closure = EXCLUDED.image_closure,
-    desired_nodes = 0, ready_nodes = 0, detail = EXCLUDED.detail, started_at = now(), completed_at = NULL, updated_at = now()
-WHERE sandbox_composition_prepull.status <> 4 OR sandbox_composition_prepull.started_at <= $7::timestamptz
-RETURNING id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
-          desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
+SET status = 4, attempt_id = EXCLUDED.attempt_id, desired_nodes = 0, ready_nodes = 0, detail = EXCLUDED.detail, started_at = now()
+WHERE sandbox_composition_prepull.status <> 4 OR sandbox_composition_prepull.started_at <= $5::timestamptz
+RETURNING encode(target_key, 'hex') AS target_key, composition_digest, status, attempt_id,
+          (SELECT c.snapshot->'image_closure' FROM sandbox_composition c
+           WHERE c.composition_digest = sandbox_composition_prepull.composition_digest)::jsonb AS image_closure,
+          desired_nodes, ready_nodes, detail, started_at
 `
 
 type StartCompositionPrepullParams struct {
-	ID                int64              `json:"id"`
-	TargetKey         string             `json:"target_key"`
+	Column1           string             `json:"column_1"`
 	CompositionDigest string             `json:"composition_digest"`
 	AttemptID         string             `json:"attempt_id"`
-	ImageClosure      []byte             `json:"image_closure"`
 	Detail            []byte             `json:"detail"`
 	StaleBefore       pgtype.Timestamptz `json:"stale_before"`
 }
 
-func (q *Queries) StartCompositionPrepull(ctx context.Context, arg StartCompositionPrepullParams) (SandboxCompositionPrepull, error) {
+type StartCompositionPrepullRow struct {
+	TargetKey         string             `json:"target_key"`
+	CompositionDigest string             `json:"composition_digest"`
+	Status            int16              `json:"status"`
+	AttemptID         string             `json:"attempt_id"`
+	ImageClosure      []byte             `json:"image_closure"`
+	DesiredNodes      int32              `json:"desired_nodes"`
+	ReadyNodes        int32              `json:"ready_nodes"`
+	Detail            []byte             `json:"detail"`
+	StartedAt         pgtype.Timestamptz `json:"started_at"`
+}
+
+func (q *Queries) StartCompositionPrepull(ctx context.Context, arg StartCompositionPrepullParams) (StartCompositionPrepullRow, error) {
 	row := q.db.QueryRow(ctx, startCompositionPrepull,
-		arg.ID,
-		arg.TargetKey,
+		arg.Column1,
 		arg.CompositionDigest,
 		arg.AttemptID,
-		arg.ImageClosure,
 		arg.Detail,
 		arg.StaleBefore,
 	)
-	var i SandboxCompositionPrepull
+	var i StartCompositionPrepullRow
 	err := row.Scan(
-		&i.ID,
 		&i.TargetKey,
 		&i.CompositionDigest,
 		&i.Status,
 		&i.AttemptID,
-		&i.DaemonsetName,
 		&i.ImageClosure,
 		&i.DesiredNodes,
 		&i.ReadyNodes,
 		&i.Detail,
 		&i.StartedAt,
-		&i.CompletedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
@@ -2484,6 +2715,7 @@ SET status = 1,
 FROM resume_time
 WHERE target.tenant_id = $1
   AND target.id = $2
+  AND NOT target.image_security_revoked
   AND (target.status = 3 OR (target.status = 5 AND target.snapshot_ref IS NOT NULL AND target.snapshot_ref <> '' AND target.snapshot_expire_at > resume_time.checked_at))
   AND LEAST(target.expire_at, target.keep_alive_until) > resume_time.checked_at
   AND (target.resource_lease_token = '' OR target.resource_lease_until IS NULL OR target.resource_lease_until <= resume_time.checked_at)
@@ -2503,34 +2735,46 @@ func (q *Queries) StartRetainedSandbox(ctx context.Context, arg StartRetainedSan
 }
 
 const startRuntimeSelftest = `-- name: StartRuntimeSelftest :one
-UPDATE runtime
-SET selftest_status = 1, selftest_detail = $2, status = 2, updated_at = now()
-WHERE id = $1 AND status <> 3
-RETURNING id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, selftest_status, selftest_detail, status, created_at, updated_at
+INSERT INTO runtime_verification (runtime_id, image_id, execution_digest, selftest_status, selftest_detail)
+VALUES ($1, $2, decode($3::text, 'hex'), 1, $4)
+ON CONFLICT (runtime_id, image_id, execution_digest) DO UPDATE
+SET selftest_detail = EXCLUDED.selftest_detail, updated_at = now()
+WHERE runtime_verification.selftest_detail->>'result' IS DISTINCT FROM 'running'
+   OR (runtime_verification.selftest_detail->>'retry_after_unix')::bigint <= extract(epoch FROM now())::bigint
+RETURNING runtime_id, image_id, encode(execution_digest, 'hex') AS execution_digest,
+          selftest_status, selftest_detail, updated_at
 `
 
 type StartRuntimeSelftestParams struct {
-	ID             int64  `json:"id"`
+	RuntimeID      int64  `json:"runtime_id"`
+	ImageID        int64  `json:"image_id"`
+	Column3        string `json:"column_3"`
 	SelftestDetail []byte `json:"selftest_detail"`
 }
 
-// 自检启动时写入唯一批次并退回接入中,并发契约更新或停用可使旧批次自然失效。
-func (q *Queries) StartRuntimeSelftest(ctx context.Context, arg StartRuntimeSelftestParams) (Runtime, error) {
-	row := q.db.QueryRow(ctx, startRuntimeSelftest, arg.ID, arg.SelftestDetail)
-	var i Runtime
+type StartRuntimeSelftestRow struct {
+	RuntimeID       int64              `json:"runtime_id"`
+	ImageID         int64              `json:"image_id"`
+	ExecutionDigest string             `json:"execution_digest"`
+	SelftestStatus  int16              `json:"selftest_status"`
+	SelftestDetail  []byte             `json:"selftest_detail"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) StartRuntimeSelftest(ctx context.Context, arg StartRuntimeSelftestParams) (StartRuntimeSelftestRow, error) {
+	row := q.db.QueryRow(ctx, startRuntimeSelftest,
+		arg.RuntimeID,
+		arg.ImageID,
+		arg.Column3,
+		arg.SelftestDetail,
+	)
+	var i StartRuntimeSelftestRow
 	err := row.Scan(
-		&i.ID,
-		&i.Code,
-		&i.Name,
-		&i.Eco,
-		&i.AdapterLevel,
-		&i.AdapterSpec,
-		&i.CapabilityImpl,
-		&i.PluginRef,
+		&i.RuntimeID,
+		&i.ImageID,
+		&i.ExecutionDigest,
 		&i.SelftestStatus,
 		&i.SelftestDetail,
-		&i.Status,
-		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
 	return i, err
@@ -2580,17 +2824,18 @@ func (q *Queries) StatsByTenant(ctx context.Context, tenantID int64) (StatsByTen
 }
 
 const updateCompositionPrepull = `-- name: UpdateCompositionPrepull :one
-UPDATE sandbox_composition_prepull
-SET status = $1::smallint, daemonset_name = $2::text, desired_nodes = $3::int, ready_nodes = $4::int, detail = $5,
-    completed_at = CASE WHEN $1::smallint = 2 OR $1::smallint = 3 THEN now() ELSE NULL END, updated_at = now()
-WHERE target_key = $6::text AND composition_digest = $7::text AND status = 4 AND attempt_id = $8::text
-RETURNING id, target_key, composition_digest, status, attempt_id, daemonset_name, image_closure,
-          desired_nodes, ready_nodes, detail, started_at, completed_at, created_at, updated_at
+UPDATE sandbox_composition_prepull p
+SET status = $1::smallint, desired_nodes = $2::int,
+    ready_nodes = $3::int, detail = $4
+FROM sandbox_composition c
+WHERE p.target_key = decode($5::text, 'hex') AND p.composition_digest = $6::text
+  AND p.status = 4 AND p.attempt_id = $7::text AND c.composition_digest = p.composition_digest
+RETURNING encode(p.target_key, 'hex') AS target_key, p.composition_digest, p.status, p.attempt_id,
+          c.snapshot->'image_closure' AS image_closure, p.desired_nodes, p.ready_nodes, p.detail, p.started_at
 `
 
 type UpdateCompositionPrepullParams struct {
 	Status            int16  `json:"status"`
-	DaemonsetName     string `json:"daemonset_name"`
 	DesiredNodes      int32  `json:"desired_nodes"`
 	ReadyNodes        int32  `json:"ready_nodes"`
 	Detail            []byte `json:"detail"`
@@ -2599,10 +2844,21 @@ type UpdateCompositionPrepullParams struct {
 	AttemptID         string `json:"attempt_id"`
 }
 
-func (q *Queries) UpdateCompositionPrepull(ctx context.Context, arg UpdateCompositionPrepullParams) (SandboxCompositionPrepull, error) {
+type UpdateCompositionPrepullRow struct {
+	TargetKey         string             `json:"target_key"`
+	CompositionDigest string             `json:"composition_digest"`
+	Status            int16              `json:"status"`
+	AttemptID         string             `json:"attempt_id"`
+	ImageClosure      interface{}        `json:"image_closure"`
+	DesiredNodes      int32              `json:"desired_nodes"`
+	ReadyNodes        int32              `json:"ready_nodes"`
+	Detail            []byte             `json:"detail"`
+	StartedAt         pgtype.Timestamptz `json:"started_at"`
+}
+
+func (q *Queries) UpdateCompositionPrepull(ctx context.Context, arg UpdateCompositionPrepullParams) (UpdateCompositionPrepullRow, error) {
 	row := q.db.QueryRow(ctx, updateCompositionPrepull,
 		arg.Status,
-		arg.DaemonsetName,
 		arg.DesiredNodes,
 		arg.ReadyNodes,
 		arg.Detail,
@@ -2610,40 +2866,26 @@ func (q *Queries) UpdateCompositionPrepull(ctx context.Context, arg UpdateCompos
 		arg.CompositionDigest,
 		arg.AttemptID,
 	)
-	var i SandboxCompositionPrepull
+	var i UpdateCompositionPrepullRow
 	err := row.Scan(
-		&i.ID,
 		&i.TargetKey,
 		&i.CompositionDigest,
 		&i.Status,
 		&i.AttemptID,
-		&i.DaemonsetName,
 		&i.ImageClosure,
 		&i.DesiredNodes,
 		&i.ReadyNodes,
 		&i.Detail,
 		&i.StartedAt,
-		&i.CompletedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
-const updateRuntime = `-- name: UpdateRuntime :one
+const updateRuntime = `-- name: UpdateRuntime :exec
 UPDATE runtime
-SET name = $2,
-    eco = $3,
-    adapter_level = $4,
-    adapter_spec = $5,
-    capability_impl = $6,
-    plugin_ref = $7,
-    selftest_status = $8,
-    selftest_detail = $9,
-    status = $10,
-    updated_at = now()
+SET name = $2, eco = $3, adapter_level = $4, adapter_spec = $5,
+    capability_impl = $6, plugin_ref = $7, execution_digest = decode($8::text, 'hex'), status = $9
 WHERE id = $1
-RETURNING id, code, name, eco, adapter_level, adapter_spec, capability_impl, plugin_ref, selftest_status, selftest_detail, status, created_at, updated_at
 `
 
 type UpdateRuntimeParams struct {
@@ -2654,13 +2896,12 @@ type UpdateRuntimeParams struct {
 	AdapterSpec    []byte      `json:"adapter_spec"`
 	CapabilityImpl pgtype.Text `json:"capability_impl"`
 	PluginRef      pgtype.Text `json:"plugin_ref"`
-	SelftestStatus int16       `json:"selftest_status"`
-	SelftestDetail []byte      `json:"selftest_detail"`
+	Column8        string      `json:"column_8"`
 	Status         int16       `json:"status"`
 }
 
-func (q *Queries) UpdateRuntime(ctx context.Context, arg UpdateRuntimeParams) (Runtime, error) {
-	row := q.db.QueryRow(ctx, updateRuntime,
+func (q *Queries) UpdateRuntime(ctx context.Context, arg UpdateRuntimeParams) error {
+	_, err := q.db.Exec(ctx, updateRuntime,
 		arg.ID,
 		arg.Name,
 		arg.Eco,
@@ -2668,65 +2909,43 @@ func (q *Queries) UpdateRuntime(ctx context.Context, arg UpdateRuntimeParams) (R
 		arg.AdapterSpec,
 		arg.CapabilityImpl,
 		arg.PluginRef,
-		arg.SelftestStatus,
-		arg.SelftestDetail,
+		arg.Column8,
 		arg.Status,
 	)
-	var i Runtime
-	err := row.Scan(
-		&i.ID,
-		&i.Code,
-		&i.Name,
-		&i.Eco,
-		&i.AdapterLevel,
-		&i.AdapterSpec,
-		&i.CapabilityImpl,
-		&i.PluginRef,
-		&i.SelftestStatus,
-		&i.SelftestDetail,
-		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+	return err
 }
 
 const updateSandboxAuthorizedAccounts = `-- name: UpdateSandboxAuthorizedAccounts :one
-WITH updated AS (
-    UPDATE sandbox SET shared_account_ids = $3, updated_at = now()
-    WHERE sandbox.tenant_id = $1 AND sandbox.id = $2 RETURNING sandbox.id
-)
-SELECT s.id, s.tenant_id, s.namespace, s.source_ref, s.scope_ref, s.composition_digest, s.composition_snapshot, s.access_profile, s.owner_account_id, s.shared_account_ids, s.phase, s.status, s.keep_alive, s.snapshot_enabled, s.code_storage_key, s.code_hash, s.recycle_saved, s.workspace_revision, s.init_code_ref, s.init_script_ref, s.snapshot_ref, s.snapshot_domains, s.snapshot_created_at, s.snapshot_expire_at, s.keep_alive_until, s.last_active_at, s.expire_at, s.resource_lease_token, s.resource_lease_until, s.created_at, s.updated_at
-FROM sandbox s JOIN updated u ON u.id = s.id
+UPDATE sandbox SET updated_at = now()
+WHERE tenant_id = $1 AND id = $2
+RETURNING id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 `
 
 type UpdateSandboxAuthorizedAccountsParams struct {
-	TenantID         int64   `json:"tenant_id"`
-	ID               int64   `json:"id"`
-	SharedAccountIds []int64 `json:"shared_account_ids"`
+	TenantID int64 `json:"tenant_id"`
+	ID       int64 `json:"id"`
 }
 
 func (q *Queries) UpdateSandboxAuthorizedAccounts(ctx context.Context, arg UpdateSandboxAuthorizedAccountsParams) (Sandbox, error) {
-	row := q.db.QueryRow(ctx, updateSandboxAuthorizedAccounts, arg.TenantID, arg.ID, arg.SharedAccountIds)
+	row := q.db.QueryRow(ctx, updateSandboxAuthorizedAccounts, arg.TenantID, arg.ID)
 	var i Sandbox
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
-		&i.Namespace,
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 		&i.AccessProfile,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Phase,
 		&i.Status,
-		&i.KeepAlive,
+		&i.PreparationOutcome,
+		&i.PreparationFinishedAt,
 		&i.SnapshotEnabled,
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.RecycleSaved,
+		&i.ImageSecurityRevoked,
 		&i.WorkspaceRevision,
 		&i.InitCodeRef,
 		&i.InitScriptRef,
@@ -2749,14 +2968,14 @@ const updateSandboxCode = `-- name: UpdateSandboxCode :one
 UPDATE sandbox SET code_storage_key = $3, code_hash = $4,
     recycle_saved = (status = 4), updated_at = now()
 WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+RETURNING id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 `
 
 type UpdateSandboxCodeParams struct {
-	TenantID       int64       `json:"tenant_id"`
-	ID             int64       `json:"id"`
-	CodeStorageKey string      `json:"code_storage_key"`
-	CodeHash       pgtype.Text `json:"code_hash"`
+	TenantID       int64  `json:"tenant_id"`
+	ID             int64  `json:"id"`
+	CodeStorageKey string `json:"code_storage_key"`
+	CodeHash       []byte `json:"code_hash"`
 }
 
 func (q *Queries) UpdateSandboxCode(ctx context.Context, arg UpdateSandboxCodeParams) (Sandbox, error) {
@@ -2770,21 +2989,20 @@ func (q *Queries) UpdateSandboxCode(ctx context.Context, arg UpdateSandboxCodePa
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
-		&i.Namespace,
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 		&i.AccessProfile,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Phase,
 		&i.Status,
-		&i.KeepAlive,
+		&i.PreparationOutcome,
+		&i.PreparationFinishedAt,
 		&i.SnapshotEnabled,
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.RecycleSaved,
+		&i.ImageSecurityRevoked,
 		&i.WorkspaceRevision,
 		&i.InitCodeRef,
 		&i.InitScriptRef,
@@ -2804,10 +3022,22 @@ func (q *Queries) UpdateSandboxCode(ctx context.Context, arg UpdateSandboxCodePa
 }
 
 const updateSandboxPhaseStatus = `-- name: UpdateSandboxPhaseStatus :one
-UPDATE sandbox
-SET phase = $3, status = $4, updated_at = now()
-WHERE tenant_id = $1 AND id = $2
-RETURNING id, tenant_id, namespace, source_ref, scope_ref, composition_digest, composition_snapshot, access_profile, owner_account_id, shared_account_ids, phase, status, keep_alive, snapshot_enabled, code_storage_key, code_hash, recycle_saved, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
+UPDATE sandbox AS target
+SET phase = $3,
+    status = $4,
+    preparation_outcome = CASE
+        WHEN target.preparation_outcome IS NULL AND ($4::smallint = 6::smallint OR $3::smallint IN (2::smallint, 4::smallint))
+            THEN CASE WHEN $4::smallint = 6::smallint THEN 2::smallint ELSE 1::smallint END
+        ELSE target.preparation_outcome
+    END,
+    preparation_finished_at = CASE
+        WHEN target.preparation_outcome IS NULL AND ($4::smallint = 6::smallint OR $3::smallint IN (2::smallint, 4::smallint))
+            THEN clock_timestamp()
+        ELSE target.preparation_finished_at
+    END,
+    updated_at = now()
+WHERE target.tenant_id = $1 AND target.id = $2
+RETURNING id, tenant_id, source_ref, scope_ref, composition_digest, access_profile, owner_account_id, phase, status, preparation_outcome, preparation_finished_at, snapshot_enabled, code_storage_key, code_hash, recycle_saved, image_security_revoked, workspace_revision, init_code_ref, init_script_ref, snapshot_ref, snapshot_domains, snapshot_created_at, snapshot_expire_at, keep_alive_until, last_active_at, expire_at, resource_lease_token, resource_lease_until, created_at, updated_at
 `
 
 type UpdateSandboxPhaseStatusParams struct {
@@ -2828,21 +3058,20 @@ func (q *Queries) UpdateSandboxPhaseStatus(ctx context.Context, arg UpdateSandbo
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
-		&i.Namespace,
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 		&i.AccessProfile,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Phase,
 		&i.Status,
-		&i.KeepAlive,
+		&i.PreparationOutcome,
+		&i.PreparationFinishedAt,
 		&i.SnapshotEnabled,
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.RecycleSaved,
+		&i.ImageSecurityRevoked,
 		&i.WorkspaceRevision,
 		&i.InitCodeRef,
 		&i.InitScriptRef,
@@ -2872,7 +3101,7 @@ WITH current_lease AS MATERIALIZED (
 UPDATE sandbox AS t SET snapshot_ref = $3, snapshot_domains = $4, snapshot_created_at = $5, snapshot_expire_at = $6, updated_at = now()
 FROM current_lease l
 WHERE t.id = l.id AND l.resource_lease_until > clock_timestamp()
-RETURNING t.id, t.tenant_id, t.namespace, t.source_ref, t.scope_ref, t.composition_digest, t.composition_snapshot, t.access_profile, t.owner_account_id, t.shared_account_ids, t.phase, t.status, t.keep_alive, t.snapshot_enabled, t.code_storage_key, t.code_hash, t.recycle_saved, t.workspace_revision, t.init_code_ref, t.init_script_ref, t.snapshot_ref, t.snapshot_domains, t.snapshot_created_at, t.snapshot_expire_at, t.keep_alive_until, t.last_active_at, t.expire_at, t.resource_lease_token, t.resource_lease_until, t.created_at, t.updated_at
+RETURNING t.id, t.tenant_id, t.source_ref, t.scope_ref, t.composition_digest, t.access_profile, t.owner_account_id, t.phase, t.status, t.preparation_outcome, t.preparation_finished_at, t.snapshot_enabled, t.code_storage_key, t.code_hash, t.recycle_saved, t.image_security_revoked, t.workspace_revision, t.init_code_ref, t.init_script_ref, t.snapshot_ref, t.snapshot_domains, t.snapshot_created_at, t.snapshot_expire_at, t.keep_alive_until, t.last_active_at, t.expire_at, t.resource_lease_token, t.resource_lease_until, t.created_at, t.updated_at
 `
 
 type UpdateSandboxSnapshotParams struct {
@@ -2899,21 +3128,20 @@ func (q *Queries) UpdateSandboxSnapshot(ctx context.Context, arg UpdateSandboxSn
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
-		&i.Namespace,
 		&i.SourceRef,
 		&i.ScopeRef,
 		&i.CompositionDigest,
-		&i.CompositionSnapshot,
 		&i.AccessProfile,
 		&i.OwnerAccountID,
-		&i.SharedAccountIds,
 		&i.Phase,
 		&i.Status,
-		&i.KeepAlive,
+		&i.PreparationOutcome,
+		&i.PreparationFinishedAt,
 		&i.SnapshotEnabled,
 		&i.CodeStorageKey,
 		&i.CodeHash,
 		&i.RecycleSaved,
+		&i.ImageSecurityRevoked,
 		&i.WorkspaceRevision,
 		&i.InitCodeRef,
 		&i.InitScriptRef,
@@ -2938,22 +3166,32 @@ SET name = $2,
     kind = $3,
     eco_tags = $4,
     resource_spec = $5,
-    status = $6,
-    updated_at = now()
+    status = $6
 WHERE id = $1
-RETURNING id, code, name, category, kind, eco_tags, resource_spec, status, created_at, updated_at
+RETURNING id, code, name, CASE WHEN kind = 5 THEN 'infra' ELSE 'tool' END::text AS category, kind, eco_tags, resource_spec, status
 `
 
 type UpdateToolParams struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Kind         int16  `json:"kind"`
-	EcoTags      string `json:"eco_tags"`
-	ResourceSpec []byte `json:"resource_spec"`
-	Status       int16  `json:"status"`
+	ID           int64    `json:"id"`
+	Name         string   `json:"name"`
+	Kind         int16    `json:"kind"`
+	EcoTags      []string `json:"eco_tags"`
+	ResourceSpec []byte   `json:"resource_spec"`
+	Status       int16    `json:"status"`
 }
 
-func (q *Queries) UpdateTool(ctx context.Context, arg UpdateToolParams) (Tool, error) {
+type UpdateToolRow struct {
+	ID           int64    `json:"id"`
+	Code         string   `json:"code"`
+	Name         string   `json:"name"`
+	Category     string   `json:"category"`
+	Kind         int16    `json:"kind"`
+	EcoTags      []string `json:"eco_tags"`
+	ResourceSpec []byte   `json:"resource_spec"`
+	Status       int16    `json:"status"`
+}
+
+func (q *Queries) UpdateTool(ctx context.Context, arg UpdateToolParams) (UpdateToolRow, error) {
 	row := q.db.QueryRow(ctx, updateTool,
 		arg.ID,
 		arg.Name,
@@ -2962,7 +3200,7 @@ func (q *Queries) UpdateTool(ctx context.Context, arg UpdateToolParams) (Tool, e
 		arg.ResourceSpec,
 		arg.Status,
 	)
-	var i Tool
+	var i UpdateToolRow
 	err := row.Scan(
 		&i.ID,
 		&i.Code,
@@ -2972,34 +3210,13 @@ func (q *Queries) UpdateTool(ctx context.Context, arg UpdateToolParams) (Tool, e
 		&i.EcoTags,
 		&i.ResourceSpec,
 		&i.Status,
-		&i.CreatedAt,
-		&i.UpdatedAt,
 	)
 	return i, err
 }
 
-const upsertCompositionSnapshot = `-- name: UpsertCompositionSnapshot :exec
-INSERT INTO sandbox_composition (composition_digest, snapshot, status, created_at, updated_at)
-VALUES ($1, $2, 1, now(), now())
-ON CONFLICT (composition_digest) DO UPDATE
-SET snapshot = EXCLUDED.snapshot,
-    status = 1,
-    updated_at = now()
-`
-
-type UpsertCompositionSnapshotParams struct {
-	CompositionDigest string `json:"composition_digest"`
-	Snapshot          []byte `json:"snapshot"`
-}
-
-func (q *Queries) UpsertCompositionSnapshot(ctx context.Context, arg UpsertCompositionSnapshotParams) error {
-	_, err := q.db.Exec(ctx, upsertCompositionSnapshot, arg.CompositionDigest, arg.Snapshot)
-	return err
-}
-
 const upsertTenantQuota = `-- name: UpsertTenantQuota :one
-INSERT INTO tenant_quota (tenant_id, max_concurrent_sandbox, max_cpu, max_memory_mb, idle_timeout_min, max_lifetime_min, max_keepalive_min, max_snapshot_retention_min, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
+INSERT INTO tenant_quota (tenant_id, max_concurrent_sandbox, max_cpu, max_memory_mb, idle_timeout_min, max_lifetime_min, max_keepalive_min, max_snapshot_retention_min)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 ON CONFLICT (tenant_id) DO UPDATE
 SET max_concurrent_sandbox = EXCLUDED.max_concurrent_sandbox,
     max_cpu = EXCLUDED.max_cpu,
@@ -3007,9 +3224,8 @@ SET max_concurrent_sandbox = EXCLUDED.max_concurrent_sandbox,
     idle_timeout_min = EXCLUDED.idle_timeout_min,
     max_lifetime_min = EXCLUDED.max_lifetime_min,
     max_keepalive_min = EXCLUDED.max_keepalive_min,
-    max_snapshot_retention_min = EXCLUDED.max_snapshot_retention_min,
-    updated_at = now()
-RETURNING tenant_id, max_concurrent_sandbox, max_cpu, max_memory_mb, idle_timeout_min, max_lifetime_min, max_keepalive_min, max_snapshot_retention_min, updated_at
+    max_snapshot_retention_min = EXCLUDED.max_snapshot_retention_min
+RETURNING tenant_id, max_concurrent_sandbox, max_cpu, max_memory_mb, idle_timeout_min, max_lifetime_min, max_keepalive_min, max_snapshot_retention_min
 `
 
 type UpsertTenantQuotaParams struct {
@@ -3044,7 +3260,6 @@ func (q *Queries) UpsertTenantQuota(ctx context.Context, arg UpsertTenantQuotaPa
 		&i.MaxLifetimeMin,
 		&i.MaxKeepaliveMin,
 		&i.MaxSnapshotRetentionMin,
-		&i.UpdatedAt,
 	)
 	return i, err
 }

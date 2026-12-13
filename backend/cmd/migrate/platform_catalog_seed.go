@@ -16,6 +16,7 @@ import (
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/workload"
+	"chaimir/pkg/jsonvalue"
 	"github.com/jackc/pgx/v5"
 	"sigs.k8s.io/yaml"
 )
@@ -58,29 +59,29 @@ type platformRuntimeManifest struct {
 			Actions        map[string][]string `json:"actions"`
 		} `json:"native"`
 	} `json:"runtime"`
-	SupplyChain        map[string]any              `json:"supply_chain"`
-	SecretsRequired    []manifestSecretRequirement `json:"secrets_required"`
-	Capabilities       manifestCapabilities        `json:"capabilities"`
-	Ports              []toolManifestPort          `json:"ports"`
-	Security           toolManifestSecurity        `json:"security"`
-	Resources          toolManifestResources       `json:"resources"`
-	Selftest           map[string]any              `json:"selftest"`
-	CapabilitySelftest map[string]any              `json:"capability_selftest"`
+	SupplyChain        map[string]any                `json:"supply_chain"`
+	SecretsRequired    []manifestSecretRequirement   `json:"secrets_required"`
+	Capabilities       sandbox.CapabilityConstraints `json:"capabilities"`
+	Ports              []toolManifestPort            `json:"ports"`
+	Security           toolManifestSecurity          `json:"security"`
+	Resources          toolManifestResources         `json:"resources"`
+	Selftest           map[string]any                `json:"selftest"`
+	CapabilitySelftest map[string]any                `json:"capability_selftest"`
 }
 type platformJudgerManifest struct {
 	SchemaVersion                      int `json:"schema_version"`
 	Category, Name, Image, Description string
-	Labels                             map[string]string    `json:"labels"`
-	Source                             map[string]any       `json:"source"`
-	Upstream                           map[string]any       `json:"upstream"`
-	DataDriven                         bool                 `json:"data_driven"`
-	Toolchain                          manifestToolchain    `json:"toolchain"`
-	Capabilities                       manifestCapabilities `json:"capabilities"`
-	Ports                              []toolManifestPort   `json:"ports"`
-	SecurityExceptions                 []map[string]any     `json:"security_exceptions"`
-	StudentAccess                      map[string]any       `json:"student_access"`
-	Build                              map[string]any       `json:"build"`
-	SupplyChain                        map[string]any       `json:"supply_chain"`
+	Labels                             map[string]string             `json:"labels"`
+	Source                             map[string]any                `json:"source"`
+	Upstream                           map[string]any                `json:"upstream"`
+	DataDriven                         bool                          `json:"data_driven"`
+	Toolchain                          manifestToolchain             `json:"toolchain"`
+	Capabilities                       sandbox.CapabilityConstraints `json:"capabilities"`
+	Ports                              []toolManifestPort            `json:"ports"`
+	SecurityExceptions                 []map[string]any              `json:"security_exceptions"`
+	StudentAccess                      map[string]any                `json:"student_access"`
+	Build                              map[string]any                `json:"build"`
+	SupplyChain                        map[string]any                `json:"supply_chain"`
 	Judger                             struct {
 		Type                string                `json:"type"`
 		RuntimeCode         string                `json:"runtime_code"`
@@ -102,19 +103,19 @@ type platformJudgerManifest struct {
 type platformInfraManifest struct {
 	SchemaVersion                      int `json:"schema_version"`
 	Category, Name, Image, Description string
-	Labels                             map[string]string    `json:"labels"`
-	Source                             map[string]any       `json:"source"`
-	Upstream                           map[string]any       `json:"upstream"`
-	DataDriven                         bool                 `json:"data_driven"`
-	EnvKeys                            map[string]any       `json:"env_keys"`
-	SecurityExceptions                 []map[string]any     `json:"security_exceptions"`
-	StudentAccess                      map[string]any       `json:"student_access"`
-	Build                              map[string]any       `json:"build"`
-	PrivateDelivery                    map[string]any       `json:"private_delivery"`
-	DataVolumes                        []map[string]any     `json:"data_volumes"`
-	Backup                             map[string]any       `json:"backup"`
-	Network                            map[string]any       `json:"network"`
-	Capabilities                       manifestCapabilities `json:"capabilities"`
+	Labels                             map[string]string             `json:"labels"`
+	Source                             map[string]any                `json:"source"`
+	Upstream                           map[string]any                `json:"upstream"`
+	DataDriven                         bool                          `json:"data_driven"`
+	EnvKeys                            map[string]any                `json:"env_keys"`
+	SecurityExceptions                 []map[string]any              `json:"security_exceptions"`
+	StudentAccess                      map[string]any                `json:"student_access"`
+	Build                              map[string]any                `json:"build"`
+	PrivateDelivery                    map[string]any                `json:"private_delivery"`
+	DataVolumes                        []map[string]any              `json:"data_volumes"`
+	Backup                             map[string]any                `json:"backup"`
+	Network                            map[string]any                `json:"network"`
+	Capabilities                       sandbox.CapabilityConstraints `json:"capabilities"`
 	Infra                              struct {
 		EcoTags               []string          `json:"eco_tags"`
 		Bindings              []manifestBinding `json:"bindings"`
@@ -156,7 +157,7 @@ func seedPlatformCatalog(ctx context.Context, database *db.DB, sandboxConfig con
 		if err := syncPlatformInfra(ctx, tx, root, sandboxConfig); err != nil {
 			return err
 		}
-		return invalidatePlatformCompositionPrepull(ctx, tx)
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -191,6 +192,18 @@ func readPlatformManifest(path string, out any) error {
 	if err := yaml.UnmarshalStrict(raw, out); err != nil {
 		return fmt.Errorf("解析 manifest 失败 %s: %w", path, err)
 	}
+	var capabilities *sandbox.CapabilityConstraints
+	switch manifest := out.(type) {
+	case *platformRuntimeManifest:
+		capabilities = &manifest.Capabilities
+	case *platformJudgerManifest:
+		capabilities = &manifest.Capabilities
+	}
+	if capabilities != nil {
+		if err := capabilities.Normalize(); err != nil {
+			return fmt.Errorf("manifest 能力无效 %s: %w", path, err)
+		}
+	}
 	return nil
 }
 
@@ -212,6 +225,9 @@ func readSandboxInfraManifest(path string) (*platformInfraManifest, error) {
 	var manifest platformInfraManifest
 	if err := yaml.UnmarshalStrict(raw, &manifest); err != nil {
 		return nil, fmt.Errorf("解析沙箱基础设施 manifest 失败 %s: %w", path, err)
+	}
+	if err := manifest.Capabilities.Normalize(); err != nil {
+		return nil, fmt.Errorf("沙箱基础设施能力无效 %s: %w", path, err)
 	}
 	return &manifest, nil
 }
@@ -258,13 +274,11 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 			return fmt.Errorf("运行时 manifest 标识不一致: %s", path)
 		}
 		imageURL, proven := sandboxConfig.AttestedImage(m.Image)
-		status := int16(2)
-		selftestStatus := int16(1)
+		status := sandbox.RuntimeStatusAvailable
 		reason := "运行时镜像尚未完成平台自检"
 		var adapterSpec map[string]any
 		if !manifestDeployable(m.SupplyChain) {
 			status = 3
-			selftestStatus = 3
 			reason = manifestBlockReason(m.SupplyChain)
 			if reason == "" {
 				reason = "镜像 manifest 已声明不可部署"
@@ -272,7 +286,7 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 		} else if !proven {
 			reason = "运行时镜像缺少当前环境不可变证明"
 		} else {
-			archiveImage, archiveProven := sandboxConfig.AttestedImage("base/judge-min")
+			archiveImage, archiveProven := sandboxConfig.AttestedImage("tool/workspace")
 			if !archiveProven {
 				reason = "平台私有归档能力镜像缺少不可变证明"
 			} else {
@@ -288,44 +302,46 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 				}
 			}
 		}
-		queueSelftest := adapterSpec != nil && status == sandbox.RuntimeStatusOnboarding
+		queueSelftest := adapterSpec != nil && status == sandbox.RuntimeStatusAvailable
 		if adapterSpec == nil {
+			status = sandbox.RuntimeStatusDisabled
 			adapterSpec = map[string]any{"disabled_reason": reason}
 		}
 		spec, err := json.Marshal(adapterSpec)
 		if err != nil {
 			return fmt.Errorf("编码运行时适配器状态失败: %w", err)
 		}
-		result := "pending"
-		if queueSelftest {
-			result = sandbox.RuntimeSelftestResultQueued
-		} else if status == sandbox.RuntimeStatusDisabled {
-			result = "blocked"
-		}
-		detail, err := json.Marshal(map[string]any{"result": result, "reason": reason})
-		if err != nil {
-			return fmt.Errorf("编码运行时接入详情失败: %w", err)
-		}
 		runtimeID := platformCatalogRuntimeID(m.Name)
-		imageID := platformCatalogRuntimeImageID(m.Name)
 		capabilityImpl := runtimeCapabilityImpl(m)
-		if err := execJSON(ctx, tx, `INSERT INTO runtime (id,code,name,eco,adapter_level,adapter_spec,capability_impl,selftest_status,selftest_detail,status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (code) DO UPDATE SET name=EXCLUDED.name,eco=EXCLUDED.eco,adapter_level=EXCLUDED.adapter_level,adapter_spec=EXCLUDED.adapter_spec,capability_impl=EXCLUDED.capability_impl,selftest_status=CASE WHEN runtime.adapter_spec IS DISTINCT FROM EXCLUDED.adapter_spec OR runtime.adapter_level IS DISTINCT FROM EXCLUDED.adapter_level OR runtime.capability_impl IS DISTINCT FROM EXCLUDED.capability_impl THEN EXCLUDED.selftest_status ELSE runtime.selftest_status END,selftest_detail=CASE WHEN runtime.adapter_spec IS DISTINCT FROM EXCLUDED.adapter_spec OR runtime.adapter_level IS DISTINCT FROM EXCLUDED.adapter_level OR runtime.capability_impl IS DISTINCT FROM EXCLUDED.capability_impl THEN EXCLUDED.selftest_detail ELSE runtime.selftest_detail END,status=CASE WHEN runtime.adapter_spec IS DISTINCT FROM EXCLUDED.adapter_spec OR runtime.adapter_level IS DISTINCT FROM EXCLUDED.adapter_level OR runtime.capability_impl IS DISTINCT FROM EXCLUDED.capability_impl THEN EXCLUDED.status ELSE runtime.status END,updated_at=now()`, runtimeID, m.Name, m.Description, m.Runtime.Eco, m.Runtime.AdapterLevel, spec, capabilityImpl, selftestStatus, detail, status); err != nil {
+		var typedSpec sandbox.AdapterSpec
+		if err := jsonvalue.DecodeKnownFields(spec, &typedSpec); err != nil {
+			return err
+		}
+		executionDigest, err := sandbox.RuntimeExecutionDigest(m.Runtime.Eco, m.Runtime.AdapterLevel, typedSpec, capabilityImpl, "")
+		if err != nil {
+			return err
+		}
+		if err := execJSON(ctx, tx, `INSERT INTO runtime (id,code,name,eco,adapter_level,adapter_spec,capability_impl,execution_digest,status)
+VALUES ($1,$2,$3,$4,$5,$6,$7,decode($8::text,'hex'),$9)
+ON CONFLICT (code) DO UPDATE SET name=EXCLUDED.name,eco=EXCLUDED.eco,adapter_level=EXCLUDED.adapter_level,adapter_spec=EXCLUDED.adapter_spec,capability_impl=EXCLUDED.capability_impl,execution_digest=EXCLUDED.execution_digest,
+status=CASE WHEN runtime.execution_digest IS DISTINCT FROM EXCLUDED.execution_digest THEN EXCLUDED.status ELSE runtime.status END`,
+			runtimeID, m.Name, m.Description, m.Runtime.Eco, m.Runtime.AdapterLevel, spec, capabilityImpl, executionDigest, status); err != nil {
 			return fmt.Errorf("同步运行时 %s 失败: %w", m.Name, err)
 		}
 		if !proven {
-			if err := execJSON(ctx, tx, `DELETE FROM runtime_image WHERE id=$1 AND runtime_id=$2`, imageID, runtimeID); err != nil {
-				return fmt.Errorf("删除未证明的运行时镜像 %s 失败: %w", m.Name, err)
-			}
 			continue
 		}
-		imageStatus := int16(1)
-		if status == 3 {
-			imageStatus = 2
-		}
-		genesisBaked := m.GenesisBaked
-		// 镜像 digest 更新会改变 version,稳定主键冲突时必须整体更新原记录。
-		if err := execJSON(ctx, tx, `INSERT INTO runtime_image (id,runtime_id,image_url,version,status,genesis_baked) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO UPDATE SET runtime_id=EXCLUDED.runtime_id,image_url=EXCLUDED.image_url,version=EXCLUDED.version,status=EXCLUDED.status,genesis_baked=EXCLUDED.genesis_baked`, imageID, runtimeID, imageURL, workload.ImageDisplayVersion(imageURL), imageStatus, genesisBaked); err != nil {
+		imageID := platformCatalogRuntimeImageID(m.Name, imageURL)
+		if err := execJSON(ctx, tx, `INSERT INTO runtime_image (id,runtime_id,image_url,version,status)
+VALUES ($1,$2,$3,$4,1) ON CONFLICT DO NOTHING`,
+			imageID, runtimeID, imageURL, workload.ImageDisplayVersion(imageURL)); err != nil {
 			return fmt.Errorf("同步运行时镜像 %s 失败: %w", m.Name, err)
+		}
+		if queueSelftest {
+			if err := execJSON(ctx, tx, `INSERT INTO runtime_verification (runtime_id,image_id,execution_digest,selftest_status,selftest_detail)
+VALUES ($1,$2,decode($3::text,'hex'),1,'{"result":"queued"}') ON CONFLICT DO NOTHING`, runtimeID, imageID, executionDigest); err != nil {
+				return fmt.Errorf("登记运行时镜像自检 %s 失败: %w", m.Name, err)
+			}
 		}
 	}
 	return nil
@@ -368,7 +384,7 @@ func syncPlatformTools(ctx context.Context, tx pgx.Tx, root string, sandboxConfi
 		if err != nil {
 			return err
 		}
-		if err := execJSON(ctx, tx, `INSERT INTO tool (id,code,name,category,kind,eco_tags,resource_spec,status) VALUES ($1,$2,$3,'tool',$4,$5,$6,$7) ON CONFLICT (code) DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,kind=EXCLUDED.kind,eco_tags=EXCLUDED.eco_tags,resource_spec=EXCLUDED.resource_spec,status=EXCLUDED.status,updated_at=now()`, platformCatalogToolID(m.Name), m.Name, manifestDisplayName(m), toolKindOrDisabled(m), strings.Join(m.Tool.EcoTags, ","), resourceJSON, status); err != nil {
+		if err := execJSON(ctx, tx, `INSERT INTO tool (id,code,name,kind,eco_tags,resource_spec,status) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (code) DO UPDATE SET name=EXCLUDED.name,kind=EXCLUDED.kind,eco_tags=EXCLUDED.eco_tags,resource_spec=EXCLUDED.resource_spec,status=EXCLUDED.status`, platformCatalogToolID(m.Name), m.Name, manifestDisplayName(m), toolKindOrDisabled(m), m.Tool.EcoTags, resourceJSON, status); err != nil {
 			return fmt.Errorf("同步工具 %s 失败: %w", m.Name, err)
 		}
 	}
@@ -416,7 +432,7 @@ func syncPlatformInfra(ctx context.Context, tx pgx.Tx, root string, sandboxConfi
 		if err != nil {
 			return fmt.Errorf("编码基础设施 %s 工作负载失败: %w", manifest.Name, err)
 		}
-		if err := execJSON(ctx, tx, `INSERT INTO tool (id,code,name,category,kind,eco_tags,resource_spec,status) VALUES ($1,$2,$3,'infra',$4,$5,$6,$7) ON CONFLICT (code) DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,kind=EXCLUDED.kind,eco_tags=EXCLUDED.eco_tags,resource_spec=EXCLUDED.resource_spec,status=EXCLUDED.status,updated_at=now()`, platformCatalogInfraID(manifest.Name), manifest.Name, manifest.Description, contracts.SandboxToolKindInfra, strings.Join(manifest.Infra.EcoTags, ","), resourceJSON, status); err != nil {
+		if err := execJSON(ctx, tx, `INSERT INTO tool (id,code,name,kind,eco_tags,resource_spec,status) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (code) DO UPDATE SET name=EXCLUDED.name,kind=EXCLUDED.kind,eco_tags=EXCLUDED.eco_tags,resource_spec=EXCLUDED.resource_spec,status=EXCLUDED.status`, platformCatalogInfraID(manifest.Name), manifest.Name, manifest.Description, contracts.SandboxToolKindInfra, manifest.Infra.EcoTags, resourceJSON, status); err != nil {
 			return fmt.Errorf("同步基础设施 %s 失败: %w", manifest.Name, err)
 		}
 	}
@@ -434,15 +450,7 @@ func infraResourceSpecFromManifest(sandboxConfig config.SandboxConfig, manifest 
 		return nil, err
 	}
 	spec["bindings"] = manifest.Infra.Bindings
-	spec["capabilities"] = map[string]any{
-		"provides":       append([]string(nil), manifest.Capabilities.Provides...),
-		"requires":       append([]string(nil), manifest.Capabilities.Requires...),
-		"conflicts":      append([]string(nil), manifest.Capabilities.Conflicts...),
-		"cardinality":    manifest.Capabilities.Cardinality,
-		"placement":      manifest.Capabilities.Placement,
-		"config_schema":  manifest.Capabilities.ConfigSchema,
-		"student_access": manifest.Capabilities.StudentAccess,
-	}
+	spec["capabilities"] = manifest.Capabilities
 	if err := validateGeneratedToolResourceSpec(spec, contracts.SandboxToolKindInfra); err != nil {
 		return nil, err
 	}
@@ -461,7 +469,7 @@ func platformManifestSelftestCommand(raw map[string]any) ([]string, error) {
 		return nil, fmt.Errorf("编码 selftest.commands 失败: %w", err)
 	}
 	var commands []toolManifestSelftestCommand
-	if err := json.Unmarshal(data, &commands); err != nil {
+	if err := jsonvalue.Decode(data, &commands); err != nil {
 		return nil, fmt.Errorf("selftest.commands 结构非法: %w", err)
 	}
 	if len(commands) == 0 {
@@ -509,28 +517,6 @@ func toolKindOrDisabled(m toolManifest) int16 {
 	return kind
 }
 
-// invalidatePlatformCompositionPrepull 仅撤销与已发布快照闭包不一致的组合证明。
-func invalidatePlatformCompositionPrepull(ctx context.Context, tx pgx.Tx) error {
-	detail, err := json.Marshal(map[string]any{"stage": "invalidated", "reason": "platform_catalog_changed", "subject": "platform-catalog-seed"})
-	if err != nil {
-		return fmt.Errorf("编码组合预拉取失效原因失败: %w", err)
-	}
-	if _, err := tx.Exec(ctx, `
-UPDATE sandbox_composition_prepull AS prepull
-SET status=1, detail=$1, completed_at=NULL, updated_at=now()
-WHERE prepull.status<>1
-  AND NOT EXISTS (
-    SELECT 1
-    FROM sandbox_composition AS composition
-    WHERE composition.composition_digest=prepull.composition_digest
-      AND composition.status=1
-      AND composition.snapshot->'image_closure' = prepull.image_closure
-  )`, detail); err != nil {
-		return fmt.Errorf("撤销组合预拉取证明失败: %w", err)
-	}
-	return nil
-}
-
 // syncPlatformJudgers 通过 M2 唯一编译器冻结平台判题器环境，绝不在迁移中手写快照。
 func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sandboxConfig config.SandboxConfig) error {
 	entries, err := os.ReadDir(filepath.Join(root, "judger"))
@@ -538,14 +524,13 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 		return fmt.Errorf("读取判题器目录失败: %w", err)
 	}
 	type catalogJudger struct {
-		id             int64
-		code           string
-		name           string
-		typ            int16
-		executorRef    string
-		runtimeNeeded  bool
-		defaultTimeout int32
-		resource       judge.JudgerResourceSpec
+		id            int64
+		code          string
+		name          string
+		typ           int16
+		runtimeNeeded bool
+		timeout       int32
+		resource      judge.JudgerResourceSpec
 	}
 	store := sandbox.NewStore(database)
 	var items []catalogJudger
@@ -580,7 +565,7 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 				return fmt.Errorf("读取判题器 %s 运行时状态失败: %w", m.Name, readyErr)
 			}
 			if pending == "" {
-				snapshot, compileErr := sandbox.CompilePlatformSandboxComposition(ctx, store, sandboxConfig, composition, platformPrivateSidecars(execution.ExecutionSidecars))
+				snapshot, compileErr := sandbox.CompilePlatformSandboxComposition(ctx, store, sandboxConfig, composition, execution.CompositionSnapshot.PrivateSidecars)
 				if compileErr != nil {
 					return fmt.Errorf("编译判题器 %s 组合快照失败: %w", m.Name, compileErr)
 				}
@@ -593,12 +578,12 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 		} else {
 			resource.DisabledReason = "判题器镜像缺少当前环境不可变证明"
 		}
-		items = append(items, catalogJudger{id: platformJudgerID(m.Name), code: m.Name, name: m.Description, typ: platformJudgerType(m.Judger.Type), executorRef: m.Name, runtimeNeeded: strings.TrimSpace(m.Judger.RuntimeCode) != "", defaultTimeout: m.Resources.TimeoutSeconds, resource: resource})
+		items = append(items, catalogJudger{id: platformJudgerID(m.Name), code: m.Name, name: m.Description, typ: platformJudgerType(m.Judger.Type), runtimeNeeded: strings.TrimSpace(m.Judger.RuntimeCode) != "", timeout: m.Resources.TimeoutSeconds, resource: resource})
 	}
 	items = append(items, catalogJudger{
 		id: platformJudgerID(contracts.JudgerCodeTheoryQuestion), code: contracts.JudgerCodeTheoryQuestion, name: "理论题判分",
-		typ: 7, executorRef: "m3-backend-strategy", defaultTimeout: 30,
-		resource: judge.JudgerResourceSpec{TimeoutSec: 30},
+		typ: 7, timeout: 30,
+		resource: judge.JudgerResourceSpec{},
 	})
 	onchainResource := judge.JudgerResourceSpec{}
 	onchainComposition := contracts.SandboxCompositionSpec{ID: "judge:onchain-assert", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: platformRuntimeImageVersion(sandboxConfig, "evm-foundry")}}, AccessProfile: contracts.SandboxAccessJudgePrivate}
@@ -608,7 +593,7 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 	}
 	onchainResource = judge.JudgerResourceSpec{
 		CompositionSnapshot: contracts.SandboxCompositionSnapshot{Spec: onchainComposition},
-		GenesisRef:          genesisRef, TimeoutSec: 60, MaxRetries: 1,
+		GenesisRef:          genesisRef, MaxRetries: 1,
 		DisabledReason: "判题环境尚未准备完成",
 	}
 	pending, err := pendingJudgerRuntime(ctx, database, onchainComposition.Runtimes)
@@ -623,26 +608,27 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 		onchainResource.CompositionSnapshot = snapshot
 		onchainResource.DisabledReason = "判题器等待平台自检"
 	}
-	items = append(items, catalogJudger{id: platformJudgerID("onchain-assert"), code: "onchain-assert", name: "链上状态断言判题器", typ: 2, executorRef: "m3-backend-strategy", runtimeNeeded: true, defaultTimeout: 60, resource: onchainResource})
+	items = append(items, catalogJudger{id: platformJudgerID("onchain-assert"), code: "onchain-assert", name: "链上状态断言判题器", typ: 2, runtimeNeeded: true, timeout: 60, resource: onchainResource})
 	return database.WithPrivilegedModuleTx(ctx, "judge", func(ctx context.Context, tx pgx.Tx) error {
 		for _, item := range items {
-			resourceJSON, marshalErr := json.Marshal(item.resource)
+			resourceJSON, marshalErr := item.resource.StorageJSON()
 			if marshalErr != nil {
 				return fmt.Errorf("编码判题器 %s 执行事实失败: %w", item.code, marshalErr)
 			}
 			if err := execJSON(ctx, tx, `
-INSERT INTO judger (id,code,name,type,executor_ref,runtime_required,default_timeout_sec,resource_spec,selftest_status,status)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,2)
+INSERT INTO judger (id,code,name,type,runtime_required,timeout_sec,resource_spec,composition_digest,selftest_status,status)
+VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),1,2)
 ON CONFLICT (code) DO UPDATE SET
-  name=EXCLUDED.name, type=EXCLUDED.type, executor_ref=EXCLUDED.executor_ref,
-  runtime_required=EXCLUDED.runtime_required, default_timeout_sec=EXCLUDED.default_timeout_sec,
-  (resource_spec, selftest_status, status) = (
+  name=EXCLUDED.name, type=EXCLUDED.type,
+  runtime_required=EXCLUDED.runtime_required, timeout_sec=EXCLUDED.timeout_sec,
+  (resource_spec, composition_digest, selftest_status, status) = (
     SELECT CASE WHEN changed THEN EXCLUDED.resource_spec ELSE judger.resource_spec END,
+           CASE WHEN changed THEN EXCLUDED.composition_digest ELSE judger.composition_digest END,
            CASE WHEN changed THEN EXCLUDED.selftest_status ELSE judger.selftest_status END,
            CASE WHEN changed THEN EXCLUDED.status ELSE judger.status END
-    FROM (SELECT (judger.type, judger.executor_ref, judger.runtime_required, judger.default_timeout_sec, judger.resource_spec - 'disabled_reason')
-      IS DISTINCT FROM (EXCLUDED.type, EXCLUDED.executor_ref, EXCLUDED.runtime_required, EXCLUDED.default_timeout_sec, EXCLUDED.resource_spec - 'disabled_reason') AS changed) AS execution
-  ), updated_at=now()`, item.id, item.code, item.name, item.typ, item.executorRef, item.runtimeNeeded, item.defaultTimeout, resourceJSON); err != nil {
+    FROM (SELECT (judger.type, judger.runtime_required, judger.timeout_sec, judger.resource_spec - 'disabled_reason', judger.composition_digest)
+      IS DISTINCT FROM (EXCLUDED.type, EXCLUDED.runtime_required, EXCLUDED.timeout_sec, EXCLUDED.resource_spec - 'disabled_reason', EXCLUDED.composition_digest) AS changed) AS execution
+  ), updated_at=now()`, item.id, item.code, item.name, item.typ, item.runtimeNeeded, item.timeout, resourceJSON, item.resource.CompositionSnapshot.Digest); err != nil {
 				return fmt.Errorf("同步判题器 %s 失败: %w", item.code, err)
 			}
 		}
@@ -659,7 +645,7 @@ func pendingJudgerRuntime(ctx context.Context, database *db.DB, runtimes []contr
 	err := database.WithPrivilegedModuleTx(ctx, "sandbox", func(ctx context.Context, tx pgx.Tx) error {
 		for _, runtime := range runtimes {
 			var ready bool
-			if err := tx.QueryRow(ctx, `SELECT status=1 AND selftest_status=2 FROM runtime WHERE code=$1`, runtime.Code).Scan(&ready); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runtime r JOIN runtime_image i ON i.runtime_id=r.id AND i.status=1 JOIN runtime_verification v ON (v.runtime_id,v.image_id,v.execution_digest)=(r.id,i.id,r.execution_digest) WHERE r.code=$1 AND i.version=$2 AND r.status=1 AND v.selftest_status=2)`, runtime.Code, runtime.ImageVersion).Scan(&ready); err != nil {
 				return err
 			}
 			if !ready {
@@ -706,20 +692,23 @@ func platformJudgerResourceSpec(sandboxConfig config.SandboxConfig, manifest pla
 	if suiteName == "" {
 		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("manifest 未声明 judger.suite_archive_name")
 	}
-	env := append([]workload.EnvVarSpec(nil), manifest.Judger.Env...)
+	env := make([]contracts.SandboxEnvVarSpec, len(manifest.Judger.Env))
+	for i, value := range manifest.Judger.Env {
+		env[i] = contracts.SandboxEnvVarSpec{Name: value.Name, Value: value.Value}
+	}
 	readOnly := manifest.Security.ReadOnlyRootFilesystem
-	component := workload.ComponentSpec{
+	component := contracts.SandboxPrivateSidecarSpec{
 		Name:                   manifest.Name,
 		ImageURL:               imageURL,
 		Command:                append([]string(nil), manifest.Judger.SidecarCommand...),
 		Env:                    env,
 		Workdir:                "/judge",
-		Resources:              workload.ResourceSpec{Requests: map[string]string{"cpu": manifest.Resources.CPURequest, "memory": manifest.Resources.MemoryRequest}, Limits: map[string]string{"cpu": manifest.Resources.CPULimit, "memory": manifest.Resources.MemoryLimit}},
+		Resources:              contracts.SandboxResourceSpec{Requests: map[string]string{"cpu": manifest.Resources.CPURequest, "memory": manifest.Resources.MemoryRequest}, Limits: map[string]string{"cpu": manifest.Resources.CPULimit, "memory": manifest.Resources.MemoryLimit}},
 		ReadOnlyRootFilesystem: &readOnly,
 		Labels:                 map[string]string{"chaimir.io/student-access": "false", "chaimir.io/sensitivity": "judge-private"},
 		MountWorkspace:         func() *bool { value := true; return &value }(),
 		MountDomains:           []string{sandbox.VolumeDomainJudgePrivate},
-		EphemeralMounts:        []workload.EphemeralMountSpec{{Name: "judge-workdir", MountPath: "/judge"}, {Name: "judge-tmp", MountPath: "/tmp"}},
+		EphemeralMounts:        []contracts.SandboxEphemeralMountSpec{{Name: "judge-workdir", MountPath: "/judge"}, {Name: "judge-tmp", MountPath: "/tmp"}},
 		PrepullCommand:         prepullCommand,
 	}
 	composition := contracts.SandboxCompositionSpec{ID: "judge:" + manifest.Name, AccessProfile: contracts.SandboxAccessJudgePrivate}
@@ -727,51 +716,14 @@ func platformJudgerResourceSpec(sandboxConfig config.SandboxConfig, manifest pla
 		composition.Runtimes = []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: runtimeCode, ImageVersion: platformRuntimeImageVersion(sandboxConfig, runtimeCode)}}
 	}
 	return composition, judge.JudgerResourceSpec{
-		CompositionSnapshot: contracts.SandboxCompositionSnapshot{Spec: composition},
+		CompositionSnapshot: contracts.SandboxCompositionSnapshot{Spec: composition, PrivateSidecars: []contracts.SandboxPrivateSidecarSpec{component}},
 		GenesisRef:          genesisRef,
 		Command:             append([]string(nil), manifest.Judger.Command...),
 		ExecTarget:          execTarget,
-		ExecutionSidecars:   []workload.ComponentSpec{component},
-		TimeoutSec:          manifest.Resources.TimeoutSeconds,
 		MaxRetries:          1,
 		SuiteArchiveName:    suiteName,
 		Selftest:            manifest.Selftest,
 	}, nil
-}
-
-// platformPrivateSidecars 将迁移生成的判题 workload 固化到组合快照,使镜像闭包和运行时创建使用同一事实源。
-func platformPrivateSidecars(items []workload.ComponentSpec) []contracts.SandboxPrivateSidecarSpec {
-	out := make([]contracts.SandboxPrivateSidecarSpec, 0, len(items))
-	for _, item := range items {
-		env := make([]contracts.SandboxEnvVarSpec, 0, len(item.Env))
-		for _, value := range item.Env {
-			env = append(env, contracts.SandboxEnvVarSpec{Name: value.Name, Value: value.Value})
-		}
-		mounts := make([]contracts.SandboxEphemeralMountSpec, 0, len(item.EphemeralMounts))
-		for _, mount := range item.EphemeralMounts {
-			mounts = append(mounts, contracts.SandboxEphemeralMountSpec{Name: mount.Name, MountPath: mount.MountPath})
-		}
-		out = append(out, contracts.SandboxPrivateSidecarSpec{
-			Name: item.Name, ImageURL: item.ImageURL, Command: append([]string(nil), item.Command...), Args: append([]string(nil), item.Args...),
-			PrepullCommand: append([]string(nil), item.PrepullCommand...), PrepullHold: item.PrepullHold, Env: env,
-			Resources: contracts.SandboxResourceSpec{Requests: clonePlatformStringMap(item.Resources.Requests), Limits: clonePlatformStringMap(item.Resources.Limits)},
-			Workdir:   item.Workdir, ReadOnlyRootFilesystem: item.ReadOnlyRootFilesystem, Labels: clonePlatformStringMap(item.Labels),
-			MountWorkspace: item.MountWorkspace, MountDomains: append([]string(nil), item.MountDomains...), EphemeralMounts: mounts,
-		})
-	}
-	return out
-}
-
-// clonePlatformStringMap 复制字符串映射,避免种子结构共用同一个底层 map;nil 原样返回。
-func clonePlatformStringMap(input map[string]string) map[string]string {
-	if input == nil {
-		return nil
-	}
-	out := make(map[string]string, len(input))
-	for key, value := range input {
-		out[key] = value
-	}
-	return out
 }
 
 // platformJudgerType 把清单里的判题器类型换成库里的编号:static-scan 为静态扫描(4),其余为测试用例判题(1)。

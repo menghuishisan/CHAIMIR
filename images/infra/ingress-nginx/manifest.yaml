@@ -36,8 +36,11 @@ private_delivery:
   import_project: infra
 data_driven: false
 capabilities:
-  - ingress-controller
-  - authenticated-routing
+  provides:
+    - name: ingress-controller
+      version: "1"
+    - name: authenticated-routing
+      version: "1"
 env_keys:
   config:
     - WS_ALLOWED_ORIGINS

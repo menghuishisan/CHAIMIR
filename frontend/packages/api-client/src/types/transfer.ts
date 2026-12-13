@@ -1,9 +1,8 @@
-import type { TransferChannel, TransferStatus } from '../constants/transfer'
+import type { TransferStatus } from '../constants/transfer'
 import type { SnowflakeID } from './common'
 
 export interface TransferTask {
   task_id: SnowflakeID
-  channel: TransferChannel
   subject: string
   status: TransferStatus
   content_type?: string
@@ -14,7 +13,6 @@ export interface TransferTask {
   artifact_content_type?: string
   artifact_file_name?: string
   created_at: string
-  updated_at: string
   completed_at?: string
   next_attempt_after?: string
 }

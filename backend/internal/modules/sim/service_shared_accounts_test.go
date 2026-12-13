@@ -1,4 +1,4 @@
-// sim service_shared_accounts_test 文件验证共享仿真会话账号的跨模块身份边界。
+// sim service_shared_accounts_test 文件验证仿真会话授权和执行边界。
 package sim
 
 import (
@@ -27,8 +27,6 @@ import (
 // simIdentityStub 为共享账号校验提供最小身份契约桩。
 type simIdentityStub struct {
 	contracts.IdentityService
-	accounts []contracts.AccountInfo
-	err      error
 }
 
 // RequireTenantModules 不参与本组共享账号测试。
@@ -44,11 +42,6 @@ func (s simIdentityStub) GetAccount(context.Context, int64, int64) (contracts.Ac
 	return contracts.AccountInfo{}, nil
 }
 
-// BatchGetAccounts 返回测试指定的账号摘要或错误。
-func (s simIdentityStub) BatchGetAccounts(context.Context, int64, []int64) ([]contracts.AccountInfo, error) {
-	return s.accounts, s.err
-}
-
 // HasRole 不参与本组测试。
 func (s simIdentityStub) HasRole(context.Context, int64, string) (bool, error) {
 	return false, nil
@@ -59,32 +52,8 @@ func (s simIdentityStub) ListClassStudents(context.Context, int64, int64, int, i
 	return nil, nil
 }
 
-// TestValidateSessionSharedAccounts 固化共享账号必须真实存在且属于目标租户的规则。
-func TestValidateSessionSharedAccounts(t *testing.T) {
-	tests := []struct {
-		name     string
-		accounts []contracts.AccountInfo
-		err      error
-		wantErr  bool
-	}{
-		{name: "same tenant", accounts: []contracts.AccountInfo{{AccountID: 11, TenantID: 7}, {AccountID: 12, TenantID: 7}}},
-		{name: "missing account", accounts: []contracts.AccountInfo{{AccountID: 11, TenantID: 7}}, wantErr: true},
-		{name: "cross tenant", accounts: []contracts.AccountInfo{{AccountID: 11, TenantID: 7}, {AccountID: 12, TenantID: 8}}, wantErr: true},
-		{name: "identity failure", err: errors.New("identity unavailable"), wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			svc := &Service{identity: simIdentityStub{accounts: tt.accounts, err: tt.err}}
-			err := svc.validateSessionSharedAccounts(context.Background(), 7, []int64{11, 12})
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("validateSessionSharedAccounts() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-}
-
 func TestConcurrentIsolatedSessionCreationHonorsTenantQuota(t *testing.T) {
-	store := &simQuotaStore{unlockedReadsReady: make(chan struct{}), pkg: Package{ID: 9, Code: "teacher_7__sample", Version: "1.0.0", Compute: ComputeIsolated, BackendAdapter: "runner", BackendConfig: map[string]any{}, Status: PackageStatusPublished}}
+	store := &simQuotaStore{unlockedReadsReady: make(chan struct{}), pkg: Package{ID: 9, Code: "teacher_7__sample", Version: "1.0.0", Compute: ComputeIsolated, BackendAdapter: "runner", Status: PackageStatusPublished}}
 	adapter := &simTestBackendAdapter{}
 	ids, err := snowflake.NewNode(1)
 	if err != nil {
@@ -98,7 +67,7 @@ func TestConcurrentIsolatedSessionCreationHonorsTenantQuota(t *testing.T) {
 	ctx = logging.WithTrace(ctx, "sim-quota-test")
 	start := make(chan struct{})
 	results := make(chan error, 2)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		go func(i int) {
 			<-start
 			err := store.TenantTx(ctx, 7, func(ctx context.Context, _ TxStore) error {
@@ -110,7 +79,7 @@ func TestConcurrentIsolatedSessionCreationHonorsTenantQuota(t *testing.T) {
 	}
 	close(start)
 	var succeeded, rejected int
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		err := <-results
 		switch {
 		case err == nil:
@@ -275,6 +244,7 @@ func (tx *simQuotaTx) CreateSession(_ context.Context, session Session) (Session
 	tx.pending++
 	tx.store.sessionWrites++
 	session.Status = SessionAvailable
+	session.Compute = tx.store.pkg.Compute
 	return session, nil
 }
 
@@ -287,8 +257,6 @@ type simTestBackendAdapter struct {
 func (*simTestBackendAdapter) Descriptor() BackendAdapterDescriptor {
 	return BackendAdapterDescriptor{Code: "runner", Name: "运行器", Protocol: "stdio-json"}
 }
-
-func (*simTestBackendAdapter) ValidateConfig(map[string]any) error { return nil }
 
 func (*simTestBackendAdapter) Serve(context.Context, SessionWithPackage, *ExecutionBundle, BackendConn) error {
 	return nil
@@ -310,10 +278,11 @@ func (a *simTestBackendAdapter) Release(_ context.Context, session SessionWithPa
 type simTestAudit struct{ audit.Writer }
 
 type simControlBus struct {
+	eventbus.Bus
 	handlers []eventbus.Handler
 }
 
-func (*simControlBus) PublishFanout(context.Context, string, any) error { return nil }
+func (*simControlBus) Publish(context.Context, string, any) error { return nil }
 func (b *simControlBus) SubscribeFanout(_ string, handler eventbus.Handler) error {
 	b.handlers = append(b.handlers, handler)
 	return nil
@@ -483,7 +452,7 @@ func (tx *simActionTx) GetSessionWithPackage(context.Context, int64, int64) (Ses
 	if scale == nil {
 		scale = map[string]any{"nodes": 50, "max_tick": 5000, "max_events": 10000}
 	}
-	return SessionWithPackage{Session: Session{ID: 91, TenantID: 7, OwnerAccountID: 11, Status: status, Compute: tx.store.compute}, BackendAdapter: tx.store.backendAdapter, ScaleLimit: scale, InteractionSchema: InteractionSchema{Events: map[string]InteractionEventSchema{"select": {Kind: "event", Target: "none"}}}}, nil
+	return SessionWithPackage{ID: 91, TenantID: 7, OwnerAccountID: 11, Status: status, Compute: tx.store.compute, BackendAdapter: tx.store.backendAdapter, ScaleLimit: scale, InteractionSchema: InteractionSchema{Events: map[string]InteractionEventSchema{"select": {Kind: "event", Target: "none"}}}}, nil
 }
 
 func TestBrowserActionsStayWithinReplayLimits(t *testing.T) {
@@ -539,16 +508,12 @@ func TestShareCreationRetriesOnlySkippedCodeCollisions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &simActionStore{shareErrors: tc.failures}
-			ids, err := snowflake.NewNode(1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			service := &Service{store: store, ids: ids, identity: simIdentityStub{}}
+			service := &Service{store: store, identity: simIdentityStub{}}
 			result, err := service.ShareSession(context.Background(), 7, 11, 91, time.Time{})
 			if store.shares != tc.attempts || !errors.Is(err, tc.want) {
 				t.Fatalf("wrong collision handling: error=%v attempts=%d want=%v/%d", err, store.shares, tc.want, tc.attempts)
 			}
-			if tc.want == nil && (result.Code == "" || result.Status != "active") || tc.want != nil && result.Code != "" {
+			if tc.want == nil && result.Code == "" || tc.want != nil && result.Code != "" {
 				t.Fatalf("share result does not match persistence: %+v", result)
 			}
 		})
@@ -635,7 +600,7 @@ func TestArchivedSessionRemainsReplayable(t *testing.T) {
 func TestReplayProjectionDeclaresReadOnly(t *testing.T) {
 	for _, status := range []int16{SessionAvailable, SessionArchived} {
 		for _, public := range []bool{false, true} {
-			session := SessionWithPackage{Session: Session{Status: status}}
+			session := SessionWithPackage{Status: status}
 			value := replayToResponse(session, nil)
 			if public {
 				value = replayToPublicResponse(session, nil)
@@ -787,7 +752,7 @@ func TestReplayActionsCannotMoveBackwardInTime(t *testing.T) {
 	}
 }
 
-func (tx *simActionTx) CreateAction(_ context.Context, action Action) (Action, error) {
+func (tx *simActionTx) CreateAction(_ context.Context, _ int64, _ int64, action Action) (Action, error) {
 	tx.store.mu.Lock()
 	defer tx.store.mu.Unlock()
 	if tx.store.actions == nil {

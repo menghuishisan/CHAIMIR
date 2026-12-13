@@ -7,6 +7,7 @@ import type {
   Course,
   SharedCourse,
   CourseRequest,
+  CloneCourseRequest,
   CourseOutline,
   Chapter,
   ChapterRequest,
@@ -88,7 +89,7 @@ export class TeachingApi {
     return this.client.post(`/teaching/courses/${encodePathSegment(courseId)}/archive`)
   }
 
-  async cloneCourse(courseId: string, data: { name: string }): Promise<Course> {
+  async cloneCourse(courseId: string, data: CloneCourseRequest): Promise<Course> {
     return this.client.post(`/teaching/courses/${encodePathSegment(courseId)}/clone`, data)
   }
 

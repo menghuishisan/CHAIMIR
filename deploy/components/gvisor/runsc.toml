@@ -1,0 +1,4 @@
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runsc]
+  runtime_type = "io.containerd.runsc.v1"
+  runtime_path = "/usr/local/bin/containerd-shim-runsc-v1"
+  base_runtime_spec = "/etc/containerd/chaimir-gvisor-base.json"

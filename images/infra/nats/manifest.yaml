@@ -23,14 +23,23 @@ upstream:
   version: "2.15.3-alpine"
   digest: sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
   reuse_policy: security-thin-wrapper
+  runtime_packages:
+    - busybox=1.37.0-r21
+    - busybox-binsh=1.37.0-r21
+    - ssl_client=1.37.0-r21
+    - libcrypto3=3.5.10-r0
+    - libssl3=3.5.10-r0
   license: Apache-2.0
 private_delivery:
   offline_bundle: true
   import_project: infra
 data_driven: false
 capabilities:
-  - event-bus
-  - jetstream
+  provides:
+    - name: event-bus
+      version: "1"
+    - name: jetstream
+      version: "1"
 env_keys:
   config:
     - NATS_URL
@@ -62,11 +71,6 @@ security:
   drop_capabilities:
     - ALL
   network_policy: deny-all
-security_exceptions:
-  - field: read_only_root_filesystem
-    reason: JetStream 需要写事件持久化数据。
-    writable_mounts:
-      - runtime-state
 student_access:
   enabled: false
 data_volumes:

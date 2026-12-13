@@ -9,11 +9,10 @@ import (
 	"runtime/debug"
 	"sync"
 	"time"
+	"uuid"
 
 	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
-
-	"github.com/google/uuid"
 )
 
 // Task 描述一个可按固定间隔运行的后台任务。
@@ -146,7 +145,7 @@ func run(ctx context.Context, task Task) {
 }
 
 func runOnce(ctx context.Context, task Task) {
-	traceID := uuid.NewString()
+	traceID := uuid.New().String()
 	ctx = logging.WithTrace(ctx, traceID)
 	ctx = logging.WithAttrs(ctx,
 		slog.Int64("tenant_id", 0),

@@ -4,7 +4,6 @@ import type {
   GradeAppealStatus,
   GradeReviewStatus,
   GradeWarningStatus,
-  TranscriptScope,
 } from '../constants/grade'
 import type { PaginatedResponse, SnowflakeID } from '../types/common'
 import type {
@@ -146,8 +145,8 @@ export class GradeApi {
     return this.client.get('/grade-center/warnings', params)
   }
 
-  async ackWarning(id: string): Promise<GradeWarning> {
-    return this.client.post(`/grade-center/warnings/${encodePathSegment(id)}/ack`)
+  async ackWarning(semesterId: string, type: GradeWarning['type']): Promise<GradeWarning> {
+    return this.client.post(`/grade-center/warnings/${encodePathSegment(semesterId)}/${encodePathSegment(String(type))}/ack`)
   }
 
   async scanWarnings(data: {
@@ -163,7 +162,6 @@ export class GradeApi {
 
   async generateTranscriptBatch(data: {
     student_ids: SnowflakeID[]
-    scope: TranscriptScope
     semester_id?: SnowflakeID
   }): Promise<GradeTranscript[]> {
     return this.client.post('/grade-center/transcripts/batch', data)

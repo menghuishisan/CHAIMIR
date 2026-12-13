@@ -18,9 +18,9 @@ description: DApp 登录和签名教学钱包后端镜像。
 source:
   type: platform-built
 upstream:
-  image: node:24-alpine3.23
-  version: 24-alpine3.23
-  digest: sha256:595398b0081eacda8e1c4c5b97b76cd1020e4d58a8ebcb4843b9bca1e79e7436
+  image: node:26.14.0-alpine3.25
+  version: 26.14.0-alpine3.25
+  digest: sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb
   reuse_policy: runtime-base
 env_keys:
   config:
@@ -44,7 +44,8 @@ secrets_required:
 data_driven: true
 capabilities:
   provides:
-    - wallet-backend
+    - name: wallet-backend
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

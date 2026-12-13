@@ -78,7 +78,9 @@ export class ExperimentApi {
   }
 
   async publishExperiment(experimentId: string): Promise<Experiment> {
-    return this.client.post(`/experiment/experiments/${encodePathSegment(experimentId)}/publish`)
+    return this.client.postWithoutClientTimeout(
+      `/experiment/experiments/${encodePathSegment(experimentId)}/publish`
+    )
   }
 
   async unpublishExperiment(experimentId: string): Promise<Experiment> {
@@ -103,12 +105,17 @@ export class ExperimentApi {
   /**
    * 教师换取实验报告的一次性下载授权。
    */
-  async issueReportAccess(reportId: string): Promise<ReportAccessDTO> {
-    return this.client.post(`/experiment/reports/${encodePathSegment(reportId)}/access`)
+  async issueReportAccess(instanceId: string, studentId: string): Promise<ReportAccessDTO> {
+    return this.client.post(
+      `/experiment/instances/${encodePathSegment(instanceId)}/reports/${encodePathSegment(studentId)}/access`
+    )
   }
 
-  async gradeReport(reportId: string, data: GradeReportRequest): Promise<ReportDTO> {
-    return this.client.post(`/experiment/reports/${encodePathSegment(reportId)}/grade`, data)
+  async gradeReport(instanceId: string, studentId: string, data: GradeReportRequest): Promise<ReportDTO> {
+    return this.client.post(
+      `/experiment/instances/${encodePathSegment(instanceId)}/reports/${encodePathSegment(studentId)}/grade`,
+      data
+    )
   }
 
   async createGroup(experimentId: string, data: ExperimentGroupRequest): Promise<ExperimentGroup> {
@@ -188,7 +195,9 @@ export class ExperimentApi {
   }
 
   async pauseInstance(instanceId: string): Promise<ExperimentInstance> {
-    return this.client.post(`/experiment/instances/${encodePathSegment(instanceId)}/pause`)
+    return this.client.postWithoutClientTimeout(
+      `/experiment/instances/${encodePathSegment(instanceId)}/pause`
+    )
   }
 
   async resumeInstance(instanceId: string): Promise<ExperimentInstance> {
@@ -202,6 +211,8 @@ export class ExperimentApi {
   }
 
   async finishInstance(instanceId: string): Promise<ExperimentInstance> {
-    return this.client.post(`/experiment/instances/${encodePathSegment(instanceId)}/finish`)
+    return this.client.postWithoutClientTimeout(
+      `/experiment/instances/${encodePathSegment(instanceId)}/finish`
+    )
   }
 }

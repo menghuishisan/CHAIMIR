@@ -297,7 +297,6 @@ export interface CheckpointJudgeRequest {
 }
 
 export interface ReportDTO {
-  id: SnowflakeID
   instance_id: SnowflakeID
   student_id: SnowflakeID
   student_name: string
@@ -310,7 +309,6 @@ export interface ReportDTO {
 
 /** 学生读取本人报告批改结果的安全投影,不包含对象存储引用。 */
 export interface StudentReportDTO {
-  id: SnowflakeID
   instance_id: SnowflakeID
   manual_score?: number
   comment?: string
@@ -344,15 +342,11 @@ export interface ExperimentGroup {
   name: string
   members: ExperimentGroupMember[]
   shared_instance?: ExperimentInstance
-  created_at: string
 }
 
 interface ExperimentGroupMember {
-  id: SnowflakeID
-  group_id: SnowflakeID
   student_id: SnowflakeID
   student_name: string
   student_no?: string
   role: string
-  created_at: string
 }

@@ -8,16 +8,16 @@ import (
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/apperr"
+	"chaimir/pkg/jsonvalue"
 )
 
 // importPreviewResponse只解码服务端校验结果,不把账号资料及密码哈希送入响应。
 func importPreviewResponse(preview ImportPreview) (ImportPreviewResponse, error) {
 	var rows []ImportRowResult
-	if err := jsonx.DecodeStrictKnownFields(preview.PreviewResult, &rows); err != nil {
+	if err := jsonvalue.DecodeKnownFields(preview.PreviewResult, &rows); err != nil {
 		return ImportPreviewResponse{}, apperr.ErrInternal.WithCause(err)
 	}
 	if rows == nil {
@@ -29,7 +29,7 @@ func importPreviewResponse(preview ImportPreview) (ImportPreviewResponse, error)
 			valid++
 		}
 	}
-	return ImportPreviewResponse{ImportPreviewSummaryDTO: ImportPreviewSummaryDTO{PreviewID: ids.ID(preview.ID), TargetType: preview.TargetType, FileName: preview.FileName, ExpireAt: timex.RFC3339OrEmpty(preview.ExpireAt), Total: len(rows), Valid: valid, Invalid: len(rows) - valid}, Rows: rows}, nil
+	return ImportPreviewResponse{PreviewID: ids.ID(preview.ID), TargetType: preview.TargetType, FileName: preview.FileName, ExpireAt: timex.RFC3339OrEmpty(preview.ExpireAt), Total: len(rows), Valid: valid, Invalid: len(rows) - valid, Rows: rows}, nil
 }
 
 // ListPendingImportPreviews按当前租户/本人和目标分页发现尚未提交的预览。
@@ -100,7 +100,7 @@ func (s *Service) DiscardImportPreviewByAdmin(ctx context.Context, previewID int
 		if err := tx.DiscardImportPreview(ctx, id.TenantID, id.AccountID, previewID); err != nil {
 			return apperr.AsAppError(err)
 		}
-		entry, err := audit.BuildEntry(ctx, id.TenantID, id.AccountID, contracts.RoleNumSchoolAdmin, "import.preview.discard", "identity.import_preview", previewID, map[string]any{})
+		entry, err := audit.BuildEntry(ctx, id.TenantID, id.AccountID, contracts.RoleNumSchoolAdmin, "import.preview.discard", "identity.import_batch", previewID, map[string]any{})
 		if err != nil {
 			return err
 		}

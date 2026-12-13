@@ -19,18 +19,16 @@ source:
   type: platform-built
 upstream:
   source_repository: https://github.com/prometheus/prometheus
-  version: v3.12.0
-  source_commit: 9f27dffc1f93ca23287972f632025879f2d1c658
-  source_archive: https://github.com/prometheus/prometheus/archive/refs/tags/v3.12.0.tar.gz
-  source_sha256: ca7a8dd2c57048bb952a493a2957811c6f380089c2b158c2def484b874c3b6d7
-  runtime_image: cgr.dev/chainguard/wolfi-base
-  runtime_version: "2026-08-26"
-  runtime_digest: sha256:6677ae802613d558c16d8bbb2ef2ec89e2e33089bbf78c8f3090ac159bf02d4c
-  runtime_packages:
-    - ca-certificates=20260413-r0
-    - tzdata=2026c-r0
+  version: v3.16.0
+  source_commit: e2e28adeee2c5883d000fc82aca6008cfbf7e96d
+  source_archive: https://github.com/prometheus/prometheus/archive/refs/tags/v3.16.0.tar.gz
+  source_sha256: 2709a3bd43f9d15e0cecfc33ab473d011e2a69ab29265b91398cc1b8561403c0
   security_overrides:
-    golang.org/x/crypto: v0.52.0
+    github.com/klauspost/compress: v1.20.5
+    golang.org/x/crypto: v0.60.0
+    golang.org/x/net: v0.63.0
+    golang.org/x/text: v0.44.0
+    google.golang.org/grpc: v1.85.0
   reuse_policy: rebuild-official-release-source
   license: Apache-2.0
 private_delivery:
@@ -38,8 +36,11 @@ private_delivery:
   import_project: infra
 data_driven: false
 capabilities:
-  - metrics
-  - alerting-source
+  provides:
+    - name: metrics
+      version: "1"
+    - name: alerting-source
+      version: "1"
 env_keys:
   config:
     - MONITORING_PANELS_JSON
@@ -93,6 +94,7 @@ build:
   sources:
     GO_BUILDER_IMAGE: base/go-builder
     NODE_BUILDER_IMAGE: base/node-builder
+    RUNTIME_IMAGE: base/runtime-min
   context: images/infra/prometheus
   dockerfile: Dockerfile
 supply_chain:

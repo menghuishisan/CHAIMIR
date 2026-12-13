@@ -8,43 +8,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-type BattleEntry struct {
-	ID           int64              `json:"id"`
-	TenantID     int64              `json:"tenant_id"`
-	ContestID    int64              `json:"contest_id"`
-	ProblemID    int64              `json:"problem_id"`
-	TeamID       int64              `json:"team_id"`
-	Role         int16              `json:"role"`
-	ArtifactRef  string             `json:"artifact_ref"`
-	ArtifactHash string             `json:"artifact_hash"`
-	VersionNo    int32              `json:"version_no"`
-	IsActive     bool               `json:"is_active"`
-	SubmittedAt  pgtype.Timestamptz `json:"submitted_at"`
-}
-
-type BattleMatch struct {
-	ID           int64              `json:"id"`
-	TenantID     int64              `json:"tenant_id"`
-	ContestID    int64              `json:"contest_id"`
-	ProblemID    int64              `json:"problem_id"`
-	EntryAID     int64              `json:"entry_a_id"`
-	EntryBID     int64              `json:"entry_b_id"`
-	SourceRef    string             `json:"source_ref"`
-	ScopeRef     string             `json:"scope_ref"`
-	SandboxRef   pgtype.Text        `json:"sandbox_ref"`
-	JudgeTaskRef pgtype.Text        `json:"judge_task_ref"`
-	Result       pgtype.Int2        `json:"result"`
-	ScoreDelta   []byte             `json:"score_delta"`
-	ReplayRef    pgtype.Text        `json:"replay_ref"`
-	Status       int16              `json:"status"`
-	MatchedAt    pgtype.Timestamptz `json:"matched_at"`
-	FinishedAt   pgtype.Timestamptz `json:"finished_at"`
-	LeaseToken   string             `json:"lease_token"`
-	LeaseUntil   pgtype.Timestamptz `json:"lease_until"`
-	AttemptCount int32              `json:"attempt_count"`
-	FinalizedAt  pgtype.Timestamptz `json:"finalized_at"`
-}
-
 type CheatRecord struct {
 	ID         int64              `json:"id"`
 	TenantID   int64              `json:"tenant_id"`
@@ -57,28 +20,6 @@ type CheatRecord struct {
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
-type Contest struct {
-	ID                       int64              `json:"id"`
-	TenantID                 int64              `json:"tenant_id"`
-	OrganizerID              int64              `json:"organizer_id"`
-	Name                     string             `json:"name"`
-	Mode                     int16              `json:"mode"`
-	MatchMode                pgtype.Int2        `json:"match_mode"`
-	TeamMode                 int16              `json:"team_mode"`
-	SignupStart              pgtype.Timestamptz `json:"signup_start"`
-	SignupEnd                pgtype.Timestamptz `json:"signup_end"`
-	StartAt                  pgtype.Timestamptz `json:"start_at"`
-	EndAt                    pgtype.Timestamptz `json:"end_at"`
-	FreezeMinutes            int32              `json:"freeze_minutes"`
-	Status                   int16              `json:"status"`
-	IsLeaderboardPushPending bool               `json:"is_leaderboard_push_pending"`
-	ArchiveLeaseToken        string             `json:"archive_lease_token"`
-	ArchiveLeaseUntil        pgtype.Timestamptz `json:"archive_lease_until"`
-	CreatedAt                pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
-	DeletedAt                pgtype.Timestamptz `json:"deleted_at"`
-}
-
 type ContestAccessGrant struct {
 	ID              int64              `json:"id"`
 	TenantID        int64              `json:"tenant_id"`
@@ -87,94 +28,83 @@ type ContestAccessGrant struct {
 	SandboxID       int64              `json:"sandbox_id"`
 	MemberTenantID  int64              `json:"member_tenant_id"`
 	MemberAccountID int64              `json:"member_account_id"`
-	Capabilities    []byte             `json:"capabilities"`
+	Capabilities    []string           `json:"capabilities"`
 	SourceRef       string             `json:"source_ref"`
 	GrantVersion    int64              `json:"grant_version"`
 	Status          int16              `json:"status"`
 	ExpiresAt       pgtype.Timestamptz `json:"expires_at"`
-	CreatedAt       pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
 }
 
-type ContestLadderSnapshot struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	ContestID      int64              `json:"contest_id"`
-	SnapshotStatus int16              `json:"snapshot_status"`
-	Ranking        []byte             `json:"ranking"`
-	GeneratedAt    pgtype.Timestamptz `json:"generated_at"`
+type ContestLadder struct {
+	TenantID    int64              `json:"tenant_id"`
+	ContestID   int64              `json:"contest_id"`
+	TeamID      int64              `json:"team_id"`
+	Score       float64            `json:"score"`
+	SolvedCount int32              `json:"solved_count"`
+	LastSolveAt pgtype.Timestamptz `json:"last_solve_at"`
+	Rank        int32              `json:"rank"`
 }
 
 type ContestProblem struct {
-	ID                  int64       `json:"id"`
-	TenantID            int64       `json:"tenant_id"`
-	ContestID           int64       `json:"contest_id"`
-	ItemCode            string      `json:"item_code"`
-	ItemVersion         string      `json:"item_version"`
-	Score               int32       `json:"score"`
-	DynamicScore        []byte      `json:"dynamic_score"`
-	BattleRule          pgtype.Int2 `json:"battle_rule"`
-	Seq                 int32       `json:"seq"`
-	CompositionDigest   pgtype.Text `json:"composition_digest"`
-	CompositionSnapshot []byte      `json:"composition_snapshot"`
+	TenantID          int64       `json:"tenant_id"`
+	ContestID         int64       `json:"contest_id"`
+	ItemID            int64       `json:"item_id"`
+	Score             int32       `json:"score"`
+	MinScore          pgtype.Int4 `json:"min_score"`
+	DecayPerSolve     pgtype.Int4 `json:"decay_per_solve"`
+	BattleRule        pgtype.Int2 `json:"battle_rule"`
+	Seq               int32       `json:"seq"`
+	CompositionDigest pgtype.Text `json:"composition_digest"`
 }
 
 type SolveSubmission struct {
 	ID                int64              `json:"id"`
 	TenantID          int64              `json:"tenant_id"`
 	ContestID         int64              `json:"contest_id"`
-	ProblemID         int64              `json:"problem_id"`
+	ProblemSeq        int32              `json:"problem_seq"`
 	TeamID            int64              `json:"team_id"`
 	SubmitterTenantID int64              `json:"submitter_tenant_id"`
 	SubmitterID       int64              `json:"submitter_id"`
 	ContentRef        []byte             `json:"content_ref"`
-	SourceRef         string             `json:"source_ref"`
-	ScopeRef          string             `json:"scope_ref"`
-	JudgeTaskRef      pgtype.Text        `json:"judge_task_ref"`
+	JudgeTaskID       pgtype.Int8        `json:"judge_task_id"`
+	JudgeStatus       int16              `json:"judge_status"`
 	Passed            bool               `json:"passed"`
 	Score             int32              `json:"score"`
-	SandboxRef        pgtype.Text        `json:"sandbox_ref"`
+	SandboxID         pgtype.Int8        `json:"sandbox_id"`
 	SubmittedAt       pgtype.Timestamptz `json:"submitted_at"`
 }
 
 type Team struct {
-	ID         int64              `json:"id"`
-	TenantID   int64              `json:"tenant_id"`
-	ContestID  int64              `json:"contest_id"`
-	Name       string             `json:"name"`
-	InviteCode pgtype.Text        `json:"invite_code"`
-	Status     int16              `json:"status"`
-	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+	ID         int64       `json:"id"`
+	TenantID   int64       `json:"tenant_id"`
+	ContestID  int64       `json:"contest_id"`
+	Name       string      `json:"name"`
+	InviteCode pgtype.Text `json:"invite_code"`
+	Status     int16       `json:"status"`
 }
 
 type TeamMember struct {
-	ID             int64              `json:"id"`
-	TenantID       int64              `json:"tenant_id"`
-	TeamID         int64              `json:"team_id"`
-	AccountID      int64              `json:"account_id"`
-	MemberTenantID int64              `json:"member_tenant_id"`
-	IsLeader       bool               `json:"is_leader"`
-	JoinedAt       pgtype.Timestamptz `json:"joined_at"`
+	TenantID       int64 `json:"tenant_id"`
+	TeamID         int64 `json:"team_id"`
+	AccountID      int64 `json:"account_id"`
+	MemberTenantID int64 `json:"member_tenant_id"`
+	IsLeader       bool  `json:"is_leader"`
 }
 
 type VulnProblem struct {
-	ID                  int64              `json:"id"`
-	TenantID            int64              `json:"tenant_id"`
-	SourceID            pgtype.Int8        `json:"source_id"`
-	ExternalRef         pgtype.Text        `json:"external_ref"`
-	Title               string             `json:"title"`
-	Level               int16              `json:"level"`
-	RuntimeMode         int16              `json:"runtime_mode"`
-	DraftBody           []byte             `json:"draft_body"`
-	PrevalidateStatus   int16              `json:"prevalidate_status"`
-	PrevalidateDetail   []byte             `json:"prevalidate_detail"`
-	CompositionDigest   pgtype.Text        `json:"composition_digest"`
-	CompositionSnapshot []byte             `json:"composition_snapshot"`
-	ContentItemCode     pgtype.Text        `json:"content_item_code"`
-	ContentItemVersion  pgtype.Text        `json:"content_item_version"`
-	Status              int16              `json:"status"`
-	CreatedAt           pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+	ID                int64              `json:"id"`
+	TenantID          int64              `json:"tenant_id"`
+	SourceID          pgtype.Int8        `json:"source_id"`
+	ExternalRef       pgtype.Text        `json:"external_ref"`
+	Title             string             `json:"title"`
+	Level             int16              `json:"level"`
+	RuntimeMode       int16              `json:"runtime_mode"`
+	DraftBody         []byte             `json:"draft_body"`
+	PrevalidateStatus int16              `json:"prevalidate_status"`
+	PrevalidateDetail []byte             `json:"prevalidate_detail"`
+	CompositionDigest pgtype.Text        `json:"composition_digest"`
+	ContentItemID     pgtype.Int8        `json:"content_item_id"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 }
 
 type VulnSource struct {
@@ -186,6 +116,4 @@ type VulnSource struct {
 	DefaultLevel int16              `json:"default_level"`
 	Enabled      bool               `json:"enabled"`
 	LastSyncAt   pgtype.Timestamptz `json:"last_sync_at"`
-	CreatedAt    pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }

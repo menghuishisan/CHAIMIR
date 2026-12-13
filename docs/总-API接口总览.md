@@ -1,7 +1,7 @@
 # API 接口总览
 
 > 汇总 11 模块 API 的 Base 路径、错误码段与全局规范。详细接口见各模块"接口设计"文档。
-> 最后更新:2026-11-30
+> 最后更新:2026-12-13
 
 **本文结构**
 - 一、API 规范:基础路径/响应信封/ID 契约/鉴权/接口分类/错误码段/跨模块调用约定
@@ -16,7 +16,7 @@
 - 基础路径:`/api/v1`,各模块在其下有子前缀(见第二节)。
 - 风格:RESTful;资源名词,非 CRUD 用动词子路径;路径嵌套 ≤2 层。
 - 协议:HTTPS;实时用 WebSocket。
-- JSON 请求统一由 `httpx.BindJSON`/`BindJSONWithError` 绑定：只接收一个完整值，拒绝结构体未声明字段和尾随内容，并执行 Gin 的字段校验。显式声明的 map 字段仍按各自业务契约接收动态键；业务校验和租户、资源归属校验由所属模块负责。
+- JSON 请求统一由 `httpx.BindJSON`/`BindJSONWithError` 绑定：使用 Go 原生 JSON v2 流式解码，只接收一个完整值，拒绝重复键、非法 UTF-8、结构体未声明字段、大小写不符的字段名和尾随内容，并执行 Gin 的字段校验。显式声明的 map 字段仍按各自业务契约接收动态键；业务校验和租户、资源归属校验由所属模块负责。
 - 动态 JSON 数值在请求、JSONB、深拷贝和链查询边界统一保留为 `json.Number`；领域需要浮点运算时才显式转换。结构比较按十进制数值判等，区分相邻大整数、不同小数，等价的整数、小数及指数写法相等。资源 ID 仍遵守字符串契约。
 
 ### 2. 统一响应体
@@ -104,7 +104,7 @@ M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引�
 - 审计:M1 只持有并写入 `audit_log`,不注册查询路由;对外查询与导出统一在 M9 `/admin/audit`、`/admin/audit/export`。
 
 ### 基础横切 transfer `/api/v1/transfer`
-- `GET /tasks`:查询当前账号导入/导出任务,支持 `channel`、`status`、分页过滤;平台管理员只访问 `tenant_id=0` 的平台任务,租户账号只访问本租户任务。
+- `GET /tasks`:查询当前账号的异步导出任务，支持 `status` 和分页过滤；平台管理员只访问平台任务，租户账号只访问本租户任务。导入预览、提交与结果沿用 M1 `import_batch` 资源，不在 transfer 中另建副本或预留通道。
 - `GET /tasks/{id}`:读取当前账号、学校管理员或平台管理员可见的任务快照。
 - `POST /tasks/{id}/download-grant`:对已完成任务签发统一文件服务短时下载授权,响应只暴露 `{ token, task, expires_at }`,平台任务和租户任务都必须走统一 storage 对象前缀校验。
 
@@ -112,7 +112,7 @@ M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引�
 
 > transfer 只暴露通用任务状态和下载授权,不承载模块业务预览、业务结果或业务审批数据。模块导出接口应返回 transfer 任务快照；Web 调用 `api.transfer.downloadArtifact(taskId)`，由 SDK 每次重新签发授权并经统一文件服务取件，不向页面暴露待消费的授权。禁止模块接口直接返回对象存储直链或 base64 文件体。
 
-> 任务快照的 `file_name` 是契约必填字段(创建任务时缺失即拒绝),任务成功后原样登记为 `artifact_file_name`。浏览器保存时使用统一文件服务在 `Content-Disposition` 中下发的名称，不从任务快照另取名称或自造默认值。
+> 任务快照的 `file_name` 是契约必填字段，缺失时拒绝创建。产物登记只保存对象引用和字节数，成功任务的 `artifact_file_name`、`artifact_content_type` 从任务唯一的名称与内容类型投影。浏览器使用统一文件服务在 `Content-Disposition` 中下发的名称保存文件。
 
 ### 统一文件服务 `/api/v1/storage`
 - `GET /download?token=...`:登录账号消费与本人账号、租户和资源边界绑定的短时授权,成功响应直接流式返回文件,不使用 JSON 信封。普通授权在确认对象可以打开后、写出响应前原子消费。对象打开失败时授权仍可重试；开始发送后发生传输失败需重新签发。
@@ -126,7 +126,8 @@ M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引�
 
 `stream` 之所以不能沿用一次性消费:播放器为拖动进度会对同一资源发多个分段请求,首个请求就会烧掉一次性令牌。它以更短有效期(`STORAGE_STREAM_GRANT_TTL_SECONDS`)与同样的租户+账号+资源前缀绑定换取可重复性,不放宽任何一项边界校验。两种 mode 共用同一端点、同一 grant 构造器与签名器,不新增第二条投放路由。
 
-一次性消费以已验签授权的规范化内容摘要为标识；同一授权的等价外层编码共享同一个原子消费记录。
+每次签发都生成独立的 JWT ID（`jti`）。普通下载按已验签的 JWT ID 在 Redis 原子消费一次。同一授权重新编码后仍共用消费记录，同一账号在同一秒重新申请的授权可以分别取件。
+授权 token 使用 HS256 JWT，签发方固定为 `chaimir-storage`、受众固定为 `download`，强制 `exp` 并按秒统一有效期；它与 access token、路径票据用途隔离。客户端只传递该不透明字符串，不解析或拼接声明。
 
 **鉴权载体**:`<video src>`、`<img src>` 这类由浏览器自身发起的请求发不出 `Authorization` 头,故本入口接受 **Bearer 头**(XHR 取件)**或路径受限 Cookie**(浏览器直连),沿用 M2 浏览器工具代理已有的 `chaimir_access` 机制。两个入口共用 Cookie 与会话校验底座,但首次建链方式不同:M2 工具代理只接受 `/auth/browser-ticket` 签发的短时路径票据,统一文件服务由签发 `mode=stream` 授权的业务接口直接写 Cookie。文件服务**不接受任何 query 形式的 access token** —— `token` 参数位只表示投放授权,同名两义会让验签路径产生歧义。Cookie 作用域限定 `storage.DownloadCookiePath`(`/api/v1/storage`)、`HttpOnly`,有效期与 access token 一致;授权仍绑定租户、账号与资源前缀,`authorizeDownloadGrant` 的会话比对不因载体变化而放宽。
 
@@ -209,7 +210,7 @@ M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引�
 ### M10 通知与实时推送 `/api/v1/notify`
 - `/internal/send` `[内部]`:统一站内信发送，传递原业务请求编号保证幂等。
 - `WS /api/ws`:统一实时通道(订阅 topic)`[租户用户]`;topic 以 `tenant:{tenant_id}` 为根,平台管理员不订阅。
-- `/inbox/*`、`/preferences`:站内信/偏好 `[租户用户]`;`notification`、`notification_preference` 表 `tenant_id NOT NULL`,平台管理员无收件箱。`GET /preferences` 返回 `notification_template` 全量类型与本人设置的合并结果(`type/enabled/force`),不返回模板正文。
+- `/inbox/*`、`/preferences`:站内信/偏好 `[租户用户]`;`notification`、`notification_preference` 表 `tenant_id NOT NULL`,平台管理员无收件箱。`GET /preferences` 返回 M10 静态通知目录与本人关闭关系的合并结果(`type/enabled/force`),不返回模板正文。
 - `POST /announcements`:发布公告 `[平台管理员/学校管理员]`;`GET /announcements`:公告列表 `[租户用户/平台管理员]`,`facets` 带 `scope`(发布范围)与 `is_read`(本人是否已读),口径为当前身份可见的全部公告;`POST /announcements/{id}/read`:标记已读 `[租户用户]`。
 
 ### M11 成绩中心 `/api/v1/grade-center`

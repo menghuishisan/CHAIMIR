@@ -61,7 +61,7 @@ if (Test-Path -LiteralPath $projectConfigPath) {
     }
 }
 if (-not [string]::IsNullOrWhiteSpace($env:GO_MODULE_PROXY)) {
-    $env:GO_MODULE_PROXY = $env:GO_MODULE_PROXY -replace '\|', ','
+    $env:GO_MODULE_PROXY = $env:GO_MODULE_PROXY.Trim()
 }
 
 # 供应链 Registry 使用项目维护的 canonical CA;客户端必须显式校验证书链,不得退回 insecure。
@@ -121,9 +121,11 @@ function Invoke-DockerBuildWithRetry {
         [string]$Context
     )
     $exitCode = 1
+    $metadataDirectory = Join-Path $repoRoot '.tmp/image-build-metadata'
+    [void][IO.Directory]::CreateDirectory($metadataDirectory)
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         Write-Host "Docker build attempt [$attempt/$MaxAttempts] $Image"
-        $metadataPath = Join-Path ([IO.Path]::GetTempPath()) ('chaimir-build-' + [guid]::NewGuid().ToString('N') + '.json')
+        $metadataPath = Join-Path $metadataDirectory ('chaimir-build-' + [guid]::NewGuid().ToString('N') + '.json')
         try {
             $buildArgs = $Arguments + @('--metadata-file', $metadataPath, $Context)
             $buildResult = Invoke-DockerCliWithTimeout -Arguments $buildArgs -TimeoutSeconds $BuildTimeoutSeconds

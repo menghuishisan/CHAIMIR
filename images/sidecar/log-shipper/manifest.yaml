@@ -18,22 +18,28 @@ description: 沙箱日志采集 sidecar 镜像。
 source:
   type: platform-built
 upstream:
-  image: python:3.13-alpine
-  version: 3.13-alpine
-  digest: sha256:399babc8b49529dabfd9c922f2b5eea81d611e4512e3ed250d75bd2e7683f4b0
+  image: python:3.15.2-alpine3.24
+  version: 3.15.2-alpine3.24
+  digest: sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
   reuse_policy: self-developed-sidecar
   runtime_packages:
+    - busybox=1.37.0-r32
+    - busybox-binsh=1.37.0-r32
+    - ssl_client=1.37.0-r32
     - libuuid=2.42.3-r1
-    - libcrypto3=3.5.8-r0
-    - libssl3=3.5.8-r0
+    - libcrypto3=3.5.10-r0
+    - libssl3=3.5.10-r0
 env_keys:
   config:
     - CHAIMIR_LOG_PATH
   secret: []
 data_driven: false
 capabilities:
-  - sidecar
-  - log-shipping
+  provides:
+    - name: sidecar
+      version: "1"
+    - name: log-shipping
+      version: "1"
 sidecar:
   purpose: sandbox-log-shipping
 ports: []

@@ -1,15 +1,47 @@
 """Run the manifest's independent checks before publishing the candidate image."""
 
+from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import uuid
-from pathlib import Path
 
 import yaml
 
 
+def behavioral_acceptance_specs(manifest):
+    spec = manifest.get("selftest")
+    if not isinstance(spec, dict):
+        raise ValueError("manifest selftest must be an object")
+    checks = spec.get("behavioral", [])
+    if not isinstance(checks, list):
+        raise ValueError("selftest.behavioral must be a list")
+    root = Path(__file__).resolve().parents[3]
+    names = set()
+    resolved = []
+    for check in checks:
+        if not isinstance(check, dict):
+            raise ValueError("behavioral acceptance must be an object")
+        name, script, timeout = check.get("name"), check.get("script"), check.get("timeout_seconds")
+        if (not isinstance(name, str) or not name or name in names
+                or not isinstance(script, str) or not script or Path(script).is_absolute()
+                or not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0):
+            raise ValueError("behavioral acceptance requires a unique name, relative script and positive timeout")
+        names.add(name)
+        script_path = (root / script).resolve()
+        try:
+            script_path.relative_to(root)
+        except ValueError as error:
+            raise ValueError(f"behavioral acceptance script escapes repository: {script}") from error
+        if not script_path.is_file():
+            raise ValueError(f"behavioral acceptance script does not exist: {script}")
+        resolved.append((name, script_path, timeout))
+    return resolved
+
+
 def selftest_commands(manifest):
     spec = manifest["selftest"]
+    behavioral_acceptance_specs(manifest)
     commands = spec.get("commands")
     if commands == [] and manifest["source"]["type"] == "build-base" and spec.get("note"):
         return []
@@ -57,8 +89,22 @@ def run_checks(manifest, image):
             subprocess.run(["docker", "rm", "--force", "--volumes", name], check=True, stdout=subprocess.DEVNULL, timeout=60)
 
 
+def run_behavioral_acceptances(manifest, image):
+    root = Path(__file__).resolve().parents[3]
+    for name, script_path, timeout in behavioral_acceptance_specs(manifest):
+        evidence_parent = root / ".tmp" / "image-acceptance"
+        evidence_parent.mkdir(parents=True, exist_ok=True)
+        evidence_dir = Path(tempfile.mkdtemp(prefix=f"chaimir-{name}-", dir=evidence_parent))
+        print(f"{manifest['image']}: behavioral acceptance {name} ({evidence_dir})", flush=True)
+        subprocess.run(
+            [sys.executable, str(script_path), "--image", image, "--evidence-dir", str(evidence_dir)],
+            check=True, cwd=root, timeout=timeout,
+        )
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 3 or not sys.argv[2] or sys.argv[2].startswith("-"):
         raise SystemExit("usage: selftest.py MANIFEST CANDIDATE_IMAGE")
     manifest = yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
     run_checks(manifest, sys.argv[2])
+    run_behavioral_acceptances(manifest, sys.argv[2])

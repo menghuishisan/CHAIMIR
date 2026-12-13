@@ -32,8 +32,11 @@ private_delivery:
   import_project: infra
 data_driven: false
 capabilities:
-  - fabric-state-database
-  - rich-query
+  provides:
+    - name: fabric-state-database
+      version: "1"
+    - name: rich-query
+      version: "1"
 env_keys:
   config: []
   secret:

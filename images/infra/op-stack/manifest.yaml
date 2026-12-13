@@ -57,11 +57,15 @@ secrets_required:
 data_driven: true
 capabilities:
   provides:
-    - l2-stack
+    - name: l2-stack
+      version: "1"
   requires:
-    - evm-json-rpc
-    - evm-engine-api
-    - ethereum-beacon-api
+    - name: evm-json-rpc
+      version: "1"
+    - name: evm-engine-api
+      version: "1"
+    - name: ethereum-beacon-api
+      version: "1"
   conflicts: []
   cardinality: one
   placement: sandbox
@@ -138,21 +142,21 @@ infra:
             protocol: TCP
   bindings:
     - name: l1_execution
-      capability: evm-json-rpc
+      capability: {name: evm-json-rpc, version: "1"}
       source_component: infra
       endpoint: rpc
       protocol: HTTP
       required_at_start: true
       config_binding: env:OP_NODE_L1_ETH_RPC
     - name: l2_engine
-      capability: evm-engine-api
+      capability: {name: evm-engine-api, version: "1"}
       source_component: infra
       endpoint: engine
       protocol: HTTP
       required_at_start: true
       config_binding: env:OP_NODE_L2_ENGINE_RPC
     - name: l1_beacon
-      capability: ethereum-beacon-api
+      capability: {name: ethereum-beacon-api, version: "1"}
       source_component: infra
       endpoint: http
       protocol: HTTP

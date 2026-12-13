@@ -20,20 +20,35 @@ func (s *Service) Send(ctx context.Context, req contracts.NotifySendRequest) err
 	if err != nil {
 		return err
 	}
+	template, ok := notificationTemplateForType(input.Type)
+	if !ok {
+		return apperr.ErrNotifyTemplateUnavailable
+	}
 	delivered := make([]int64, 0, len(input.Receivers))
 	err = s.store.TenantTx(ctx, input.TenantID, func(ctx context.Context, tx TxStore) error {
-		tpl, err := tx.GetNotificationTemplate(ctx, input.Type)
+		persisted, err := tx.ListNotificationReceiversBySource(ctx, input.TenantID, input.RequestID, input.Receivers)
 		if err != nil {
-			return apperr.ErrNotifyTemplateUnavailable.WithCause(err)
+			return apperr.ErrNotifySendFailed.WithCause(err)
 		}
-		title, content, err := renderNotificationTemplate(tpl, input.Params)
+		delivered = append(delivered, persisted...)
+		if len(persisted) == len(input.Receivers) {
+			return nil
+		}
+		persistedSet := make(map[int64]struct{}, len(persisted))
+		for _, receiverID := range persisted {
+			persistedSet[receiverID] = struct{}{}
+		}
+		title, content, err := renderNotificationTemplate(template, input.Params)
 		if err != nil {
 			return err
 		}
 		rows := make([]notificationRecord, 0, len(input.Receivers))
 		for _, receiverID := range input.Receivers {
+			if _, exists := persistedSet[receiverID]; exists {
+				continue
+			}
 			enabled := true
-			if !tpl.Force {
+			if !template.Force {
 				enabled, err = tx.PreferenceEnabled(ctx, input.TenantID, receiverID, input.Type)
 				if err != nil {
 					return apperr.ErrNotifySendFailed.WithCause(err)
@@ -48,19 +63,14 @@ func (s *Service) Send(ctx context.Context, req contracts.NotifySendRequest) err
 		if len(rows) == 0 {
 			return nil
 		}
-		if input.RequestID != "" {
-			persisted, err := tx.CountNotificationsBySource(ctx, input.TenantID, input.RequestID, delivered)
-			if err != nil {
-				return apperr.ErrNotifySendFailed.WithCause(err)
-			}
-			if persisted == int64(len(rows)) {
-				return nil
-			}
+		inserted, err := tx.CreateNotifications(ctx, rows)
+		if err != nil {
+			return apperr.ErrNotifySendFailed.WithCause(err)
 		}
-		if err := s.checkRateLimit(ctx, input.TenantID, input.Type); err != nil {
-			return err
+		if inserted == 0 {
+			return nil
 		}
-		return tx.CreateNotifications(ctx, rows)
+		return s.checkRateLimit(ctx, input.TenantID, input.Type)
 	})
 	if err != nil {
 		return err

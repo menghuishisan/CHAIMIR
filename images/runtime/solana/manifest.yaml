@@ -38,9 +38,12 @@ env_keys:
   secret: []
 capabilities:
   provides:
-    - chain-runtime
-    - solana-validator
-    - solana-pubsub
+    - name: chain-runtime
+      version: "1"
+    - name: solana-validator
+      version: "1"
+    - name: solana-pubsub
+      version: "1"
   requires: []
   conflicts: []
   cardinality: one

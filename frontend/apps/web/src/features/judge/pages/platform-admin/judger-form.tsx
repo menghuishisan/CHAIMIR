@@ -3,7 +3,7 @@
 // 后端把判题器拆成三部分:声明式判题环境组合、受控执行策略、自检样例。
 //   - 组合(composition):命名 runtime 实例 + 镜像版本 + 组件,访问边界固定为判题私有环境;
 //     服务端编译后冻结成快照,前端只提交声明,不提交也不回填镜像地址、digest 与工作负载。
-//   - 执行策略(resource_spec):初始链状态、判题命令、执行目标、超时与重试。
+//   - 执行策略(resource_spec):初始链状态、判题命令、执行目标与重试；超时为目录唯一字段。
 //   - 自检样例:随判题器镜像由平台目录同步提供,表单不改动。
 //
 // 需要私有执行容器的类型(测试用例 / 静态扫描)其容器声明来自判题器镜像 manifest,
@@ -90,9 +90,8 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
   const [code, setCode] = useState(judger?.code ?? '')
   const [name, setName] = useState(judger?.name ?? '')
   const [type, setType] = useState(String(judger?.type ?? JudgerType.TESTCASE))
-  const [executorRef, setExecutorRef] = useState(judger?.executor_ref ?? '')
   const [runtimeRequired, setRuntimeRequired] = useState(judger?.runtime_required ?? false)
-  const [defaultTimeout, setDefaultTimeout] = useState(String(judger?.default_timeout_sec ?? 120))
+  const [timeoutSec, setTimeoutSec] = useState(String(judger?.timeout_sec ?? 120))
   const [status, setStatus] = useState(String(judger?.status ?? JudgerStatus.AVAILABLE))
 
   // 判题环境每次都要重新声明:已冻结快照是服务端事实,不作为输入回填(§8.3)
@@ -102,7 +101,6 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
   const [command, setCommand] = useState((spec?.command ?? []).join(' '))
   const [execTarget, setExecTarget] = useState(spec?.exec_target ?? '')
   const [suiteArchiveName, setSuiteArchiveName] = useState(spec?.suite_archive_name ?? '')
-  const [timeoutSec, setTimeoutSec] = useState(String(spec?.timeout_sec ?? 0))
   const [maxRetries, setMaxRetries] = useState(String(spec?.max_retries ?? 0))
 
   const [formError, setFormError] = useState<string>()
@@ -116,7 +114,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
   const isManual = typeValue === JudgerType.MANUAL
 
   // 私有执行容器由判题器镜像 manifest 提供,表单只带回不编辑
-  const sidecars = useMemo(() => spec?.execution_sidecars ?? [], [spec?.execution_sidecars])
+  const sidecars = useMemo(() => spec?.composition_snapshot?.private_sidecars ?? [], [spec?.composition_snapshot?.private_sidecars])
   const snapshot = getFrozenJudgerSnapshot(spec)
 
   const commandList = useMemo(
@@ -131,23 +129,17 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
   /** validate 按类型逐项校验,口径与后端 parseJudgerExecutionSpec 一致。 */
   const { errors, validate } = useFormValidation(
     useCallback(() => {
-      const timeoutValue = Number(timeoutSec)
       const retriesValue = Number(maxRetries)
-      const defaultTimeoutValue = Number(defaultTimeout)
+      const timeoutValue = Number(timeoutSec)
 
       const next: Record<string, string | null> = {
         code: CODE_PATTERN.test(code.trim())
           ? null
           : '以小写字母或数字开头,只含小写字母、数字与连字符,长度 3 到 64 位',
         name: name.trim() === '' ? '请输入判题器名称' : null,
-        executorRef: executorRef.trim() === '' ? '请填写判题实现名称' : null,
-        defaultTimeout:
-          !Number.isInteger(defaultTimeoutValue) || defaultTimeoutValue <= 0
-            ? '默认超时要是大于 0 的整数秒'
-            : null,
         timeoutSec:
-          !Number.isInteger(timeoutValue) || timeoutValue < 0
-            ? '覆盖超时要是 0 或更大的整数秒'
+          !Number.isInteger(timeoutValue) || timeoutValue <= 0
+            ? '判题超时要是大于 0 的整数秒'
             : null,
         maxRetries:
           !Number.isInteger(retriesValue) || retriesValue < 0
@@ -188,9 +180,8 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
       code,
       commandList,
       declaration,
-      defaultTimeout,
+      timeoutSec,
       execTarget,
-      executorRef,
       genesisRef,
       isManual,
       maxRetries,
@@ -198,7 +189,6 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
       needsCommand,
       needsSandbox,
       sidecars.length,
-      timeoutSec,
     ])
   )
 
@@ -214,7 +204,6 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
       out.execution_sidecars = sidecars
     }
     if (suiteArchiveName.trim() !== '') out.suite_archive_name = suiteArchiveName.trim()
-    if (Number(timeoutSec) > 0) out.timeout_sec = Number(timeoutSec)
     if (Number(maxRetries) > 0) out.max_retries = Number(maxRetries)
     // 自测样例由部署侧随判题器镜像提供,表单不改动;修改时原样带回,避免保存一次就丢
     if (spec?.selftest) out.selftest = spec.selftest
@@ -230,7 +219,6 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
     sidecars,
     spec?.selftest,
     suiteArchiveName,
-    timeoutSec,
   ])
 
   const submit = useCallback(
@@ -244,9 +232,8 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
           code: code.trim(),
           name: name.trim(),
           type: typeValue,
-          executor_ref: executorRef.trim(),
           runtime_required: hasChain,
-          default_timeout_sec: Number(defaultTimeout),
+          timeout_sec: Number(timeoutSec),
           // 不需要沙箱的判题方式提交空组合:后端要求这几项一律留空
           composition: needsSandbox
             ? compositionSpecFromDeclaration({
@@ -272,9 +259,8 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
       buildExecutionSpec,
       code,
       declaration,
-      defaultTimeout,
+      timeoutSec,
       editing,
-      executorRef,
       judger?.id,
       name,
       needsSandbox,
@@ -345,53 +331,20 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                   onValueChange={setType}
                 />
               </FormField>
-              <FormField
-                label="判题实现名称"
-                htmlFor={`${fieldId}-executor`}
-                required
-                error={errors.executorRef}
-                helper="平台会按这个名称找到对应的判题实现"
-              >
-                <Input
-                  id={`${fieldId}-executor`}
-                  className="font-mono text-sm"
-                  value={executorRef}
-                  placeholder="builtin-testcase"
-                  invalid={Boolean(errors.executorRef)}
-                  onBlur={() => validate(['executorRef'])}
-                  onChange={(event) => setExecutorRef(event.target.value)}
-                />
-              </FormField>
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-3">
+            <div className="grid gap-4 sm:grid-cols-2">
               <FormField
-                label="默认超时(秒)"
-                htmlFor={`${fieldId}-default-timeout`}
-                required
-                error={errors.defaultTimeout}
-                helper="单个判题任务的时间上限"
-              >
-                <Input
-                  id={`${fieldId}-default-timeout`}
-                  type="number"
-                  min={1}
-                  value={defaultTimeout}
-                  invalid={Boolean(errors.defaultTimeout)}
-                  onBlur={() => validate(['defaultTimeout'])}
-                  onChange={(event) => setDefaultTimeout(event.target.value)}
-                />
-              </FormField>
-              <FormField
-                label="覆盖超时(秒)"
+                label="判题超时(秒)"
                 htmlFor={`${fieldId}-timeout`}
+                required
                 error={errors.timeoutSec}
-                helper="填 0 表示用上面的默认超时"
+                helper="单个判题任务的时间上限"
               >
                 <Input
                   id={`${fieldId}-timeout`}
                   type="number"
-                  min={0}
+                  min={1}
                   value={timeoutSec}
                   invalid={Boolean(errors.timeoutSec)}
                   onBlur={() => validate(['timeoutSec'])}

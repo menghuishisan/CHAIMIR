@@ -2,8 +2,10 @@
 package transfer
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -42,16 +44,6 @@ const (
 	StatusFailed Status = "failed"
 )
 
-// Channel 表示统一导入导出中心处理的通道类型。
-type Channel string
-
-const (
-	// ChannelImport 表示导入任务。
-	ChannelImport Channel = "import"
-	// ChannelExport 表示导出任务。
-	ChannelExport Channel = "export"
-)
-
 // Config 描述统一导入导出中心的重试边界。
 type Config struct {
 	MaxAttempts   int
@@ -69,10 +61,10 @@ type Artifact struct {
 
 // Task 表示统一导入导出中心在服务端持久化和流转的任务快照。
 type Task struct {
+	Input            []byte
 	TaskID           int64
 	TenantID         int64
 	AccountID        int64
-	Channel          Channel
 	Subject          string
 	Status           Status
 	ContentType      string
@@ -82,7 +74,6 @@ type Task struct {
 	LastError        string
 	Artifact         Artifact
 	CreatedAt        time.Time
-	UpdatedAt        time.Time
 	CompletedAt      time.Time
 	NextAttemptAfter time.Time
 	LeaseToken       string
@@ -96,10 +87,10 @@ type Manager struct {
 
 // NewTaskRequest 描述创建统一导入导出任务所需的通用字段。
 type NewTaskRequest struct {
+	Input       []byte
 	TaskID      int64
 	TenantID    int64
 	AccountID   int64
-	Channel     Channel
 	Subject     string
 	FileName    string
 	ContentType string
@@ -116,30 +107,33 @@ func (m Manager) NewTask(req NewTaskRequest) (Task, error) {
 	if req.TenantID < 0 || req.AccountID <= 0 {
 		return Task{}, fmt.Errorf("导入导出任务缺少租户或账号边界")
 	}
-	if err := validateChannel(req.Channel); err != nil {
-		return Task{}, err
-	}
 	if strings.TrimSpace(req.Subject) == "" {
 		return Task{}, fmt.Errorf("导入导出任务缺少 subject")
 	}
-	// 文件名是下载中心的契约字段:CompleteTask 把它复制给产物,客户端据此命名保存的文件。
+	// 文件名是下载中心的契约字段，成功产物从同一字段投影，客户端据此命名保存的文件。
 	// 允许为空会让下载端拿到空文件名,只能靠客户端硬编码兜底,故在任务入口处拒绝。
 	if strings.TrimSpace(req.FileName) == "" {
 		return Task{}, fmt.Errorf("导入导出任务缺少 file_name")
 	}
+	input := bytes.TrimSpace(req.Input)
+	if len(input) == 0 {
+		input = []byte("{}")
+	}
+	if !jsontext.Value(input).IsValid() || input[0] != '{' {
+		return Task{}, fmt.Errorf("导入导出任务输入必须为 JSON 对象")
+	}
 	now := timex.Now()
 	return Task{
+		Input:        bytes.Clone(input),
 		TaskID:       req.TaskID,
 		TenantID:     req.TenantID,
 		AccountID:    req.AccountID,
-		Channel:      req.Channel,
 		Subject:      strings.TrimSpace(req.Subject),
 		Status:       StatusPending,
 		ContentType:  strings.TrimSpace(req.ContentType),
 		FileName:     strings.TrimSpace(req.FileName),
 		MaxAttempts:  m.Config.MaxAttempts,
 		CreatedAt:    now,
-		UpdatedAt:    now,
 		AttemptCount: 0,
 	}, nil
 }
@@ -156,14 +150,4 @@ func (m Manager) validateConfig() error {
 		return fmt.Errorf("统一导入导出中心任务租约时长必须至少为 3 秒")
 	}
 	return nil
-}
-
-// validateChannel 限制统一导入导出中心只接收导入和导出两类通道。
-func validateChannel(channel Channel) error {
-	switch channel {
-	case ChannelImport, ChannelExport:
-		return nil
-	default:
-		return fmt.Errorf("导入导出任务通道非法")
-	}
 }

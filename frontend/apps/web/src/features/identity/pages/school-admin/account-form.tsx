@@ -1,10 +1,10 @@
 // 账号抽屉(账号管理页):新增与编辑同一处,编辑时就是账号详情(设计 §7.5 整行打开账号抽屉)。
 //
 // 新增与编辑共用一个表单,但后端字段不同:创建要手机号/学工号/基础身份/开通方式,
-// 编辑只改姓名、归属组织、入学年份与职称(手机号由本人换绑,学工号与身份不可改)。
+// 编辑只改姓名、归属组织与职称(手机号由本人换绑,学工号与身份不可改)。
 //
-// 归属组织按基础身份分叉:教师挂院系、学生挂班级 —— 后端 validateAccountOrgForProfile
-// 分别校验院系与班级存在性,学生还要求入学年份。故这里按身份切换选择器,不给一个笼统的「组织」。
+// 归属组织按基础身份分叉:教师挂院系、学生挂班级。学生入学年份由所属班级决定,不重复输入。
+// 故这里按身份切换选择器,不给一个笼统的「组织」。
 
 import { useCallback, useId, useMemo, useState } from 'react'
 import { Network } from 'lucide-react'
@@ -44,9 +44,6 @@ import { baseIdentityLabel } from '../../../../utils/labels/identity'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { isPasswordStrong, isPhoneNumber } from '../../authForm'
 
-/** 入学年份的合理范围:上限给到明年,便于提前建下一届。 */
-const MIN_ENROLLMENT_YEAR = 1990
-
 export interface AccountFormModalProps {
   /** 传入即为编辑模式;缺省为新建 */
   account?: Account
@@ -66,9 +63,6 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
   const [no, setNo] = useState(account?.no ?? '')
   const [baseIdentity, setBaseIdentity] = useState(String(account?.base_identity ?? BaseIdentity.STUDENT))
   const [orgId, setOrgId] = useState(account?.org_id ?? '')
-  const [enrollmentYear, setEnrollmentYear] = useState(
-    account ? String(account.enrollment_year ?? '') : String(new Date().getFullYear()),
-  )
   const [title, setTitle] = useState(account?.title ?? '')
   const [useActivation, setUseActivation] = useState(true)
   const [initialPassword, setInitialPassword] = useState('')
@@ -93,12 +87,11 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
     if (!org.data) return []
     return isTeacher
       ? org.data.departments.map((item: Department) => ({ value: item.id, label: item.name }))
-      : org.data.classes.map((item: Class) => ({ value: item.id, label: item.name }))
+      : org.data.classes.map((item: Class) => ({ value: item.id, label: `${item.name} · ${item.enrollment_year} 级` }))
   }, [isTeacher, org.data])
 
   /** validate 按后端 CreateAccountByAdmin 的要求校验必填项。 */
   const { errors, validate } = useFormValidation(useCallback(() => {
-    const year = Number(enrollmentYear)
     const next: Record<string, string | null> = {
       name: name.trim() === '' ? '请输入姓名' : null,
       orgId: orgId === '' ? (isTeacher ? '请选择所属院系' : '请选择所属班级') : null,
@@ -114,15 +107,8 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
       }
     }
 
-    if (!isTeacher) {
-      next.enrollmentYear =
-        !Number.isInteger(year) || year < MIN_ENROLLMENT_YEAR || year > new Date().getFullYear() + 1
-          ? '请输入有效的入学年份'
-          : null
-    }
-
     return next
-  }, [editing, enrollmentYear, initialPassword, isTeacher, name, no, orgId, phone, useActivation]))
+  }, [editing, initialPassword, isTeacher, name, no, orgId, phone, useActivation]))
 
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
@@ -136,7 +122,6 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
           await api.identity.updateAccount(account.id, {
             name: name.trim(),
             org_id: orgId,
-            enrollment_year: isTeacher ? undefined : Number(enrollmentYear),
             title: title.trim() || undefined,
           })
           toast.success('账号资料已更新')
@@ -150,7 +135,6 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
           no: no.trim(),
           base_identity: Number(baseIdentity) as BaseIdentity,
           org_id: orgId,
-          enrollment_year: isTeacher ? undefined : Number(enrollmentYear),
           title: title.trim() || undefined,
           initial_password: useActivation ? undefined : initialPassword,
           use_activation: useActivation,
@@ -173,9 +157,7 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
       account?.id,
       baseIdentity,
       editing,
-      enrollmentYear,
       initialPassword,
-      isTeacher,
       name,
       no,
       onSaved,
@@ -352,24 +334,6 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
                       onValueChange={setOrgId}
                     />
                   </FormField>
-                  {isTeacher ? null : (
-                    <FormField
-                      label="入学年份"
-                      htmlFor={`${fieldId}-year`}
-                      required
-                      error={errors.enrollmentYear}
-                      helper="用于升届与归档"
-                    >
-                      <Input
-                        id={`${fieldId}-year`}
-                        type="number"
-                        min={MIN_ENROLLMENT_YEAR}
-                        value={enrollmentYear}
-                        invalid={Boolean(errors.enrollmentYear)}
-                        onChange={(event) => setEnrollmentYear(event.target.value)}
-                      />
-                    </FormField>
-                  )}
                 </div>
               )}
             </ResourceState>

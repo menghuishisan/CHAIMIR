@@ -13,6 +13,8 @@ const (
 	SubjectJudgeFailed = "judge.failed"
 	// SubjectSandboxRecycled 表示沙箱回收完成事件,由 M2 发布供来源模块订阅。
 	SubjectSandboxRecycled = "sandbox.recycled"
+	// SubjectSandboxImageRevoked 表示 M2 已原子确认镜像撤销,供来源模块在资源清理前处置安全影响。
+	SubjectSandboxImageRevoked = "sandbox.image_revoked"
 	// SubjectSandboxFailed 表示沙箱启动或个性化初始化失败事件,由 M2 发布供来源模块完成实例对账。
 	SubjectSandboxFailed = "sandbox.failed"
 	// SubjectSandboxRuntimeSelftestCompleted 表示平台运行时自检状态已落库,由 M3 刷新依赖判题器目录。
@@ -82,10 +84,22 @@ type SandboxRecycledEvent struct {
 	RecycledAt time.Time `json:"recycled_at"`
 }
 
+// SandboxImageRevokedEvent 是 M2 原子标记安全撤销后的事件载荷,不表示资源已回收。
+type SandboxImageRevokedEvent struct {
+	EventID   string    `json:"event_id"`
+	TenantID  int64     `json:"tenant_id"`
+	TraceID   string    `json:"trace_id"`
+	SandboxID int64     `json:"sandbox_id"`
+	SourceRef string    `json:"source_ref"`
+	ScopeRef  string    `json:"scope_ref"`
+	Reason    string    `json:"reason"`
+	RevokedAt time.Time `json:"revoked_at"`
+}
+
 // SandboxFailedEvent 是沙箱启动或个性化初始化失败事件载荷。
 //
 // 来源模块据此把仍处于创建或运行态的业务实例推进到错误态并补偿回收;
-// 失败原因只进入 M2 结构化日志和 sandbox_event,不跨模块传播内部细节。
+// 失败原因只进入 M2 结构化日志,不跨模块传播内部细节。
 type SandboxFailedEvent struct {
 	TenantID  int64     `json:"tenant_id"`
 	TraceID   string    `json:"trace_id"`
@@ -97,13 +111,15 @@ type SandboxFailedEvent struct {
 
 // SandboxRuntimeSelftestCompletedEvent 是运行时自检完成后的平台目录刷新事件。
 type SandboxRuntimeSelftestCompletedEvent struct {
-	TenantID       int64     `json:"tenant_id"`
-	TraceID        string    `json:"trace_id"`
-	RuntimeID      int64     `json:"runtime_id"`
-	RuntimeCode    string    `json:"runtime_code"`
-	SelftestStatus int16     `json:"selftest_status"`
-	RuntimeStatus  int16     `json:"runtime_status"`
-	FinishedAt     time.Time `json:"finished_at"`
+	TenantID        int64     `json:"tenant_id"`
+	TraceID         string    `json:"trace_id"`
+	RuntimeID       int64     `json:"runtime_id"`
+	ImageID         int64     `json:"image_id"`
+	ExecutionDigest string    `json:"execution_digest"`
+	RuntimeCode     string    `json:"runtime_code"`
+	SelftestStatus  int16     `json:"selftest_status"`
+	RuntimeStatus   int16     `json:"runtime_status"`
+	FinishedAt      time.Time `json:"finished_at"`
 }
 
 // ExperimentScoredEvent 是实验实例得分落定后的事件载荷,修订号来自同一持久化 outbox。
@@ -221,7 +237,7 @@ type TenantProvisionedEvent struct {
 
 // NotifySendRequestedEvent 是业务模块经事件总线异步请求 M10 写站内信的唯一载荷。
 type NotifySendRequestedEvent struct {
-	RequestID string            `json:"request_id,omitempty"`
+	RequestID string            `json:"request_id"`
 	TenantID  int64             `json:"tenant_id"`
 	TraceID   string            `json:"trace_id"`
 	Type      string            `json:"type"`

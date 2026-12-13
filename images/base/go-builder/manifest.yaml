@@ -26,11 +26,18 @@ upstream:
   release_url: https://hub.docker.com/_/golang
   sha256: 70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
   version: go1.27.4
+  runtime_packages:
+    - busybox=1.37.0-r32
+    - busybox-binsh=1.37.0-r32
+    - ssl_client=1.37.0-r32
   reuse_policy: official-docker-builder
 data_driven: false
 capabilities:
-  - build-base
-  - go-build-toolchain
+  provides:
+    - name: build-base
+      version: "1"
+    - name: go-build-toolchain
+      version: "1"
 ports: []
 security:
   run_as_non_root: true

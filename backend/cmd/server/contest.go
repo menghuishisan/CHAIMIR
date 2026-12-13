@@ -48,7 +48,7 @@ type ContestModuleDeps struct {
 
 // RegisterContestModule 构造竞赛 store/service,注册路由、事件和撮合后台任务。
 func RegisterContestModule(addTasks func(...background.Task), deps ContestModuleDeps) (*contest.Service, error) {
-	store := contest.NewStore(deps.Database)
+	store := contest.NewStore(deps.Database, deps.Sandbox, deps.Content)
 	key, err := base64.StdEncoding.DecodeString(deps.AuthConfig.EncryptionKey)
 	if err != nil {
 		return nil, fmt.Errorf("contest module 解析 APP_ENCRYPTION_KEY 失败: %w", err)
@@ -90,6 +90,11 @@ func RegisterContestModule(addTasks func(...background.Task), deps ContestModule
 	}
 	// 赛事状态推进与自动归档共用轮询间隔。
 	addTasks(
+		background.Task{
+			Name:     "contest.safety_notifications",
+			Interval: time.Duration(deps.Config.MatchmakerPollIntervalSeconds) * time.Second,
+			Run:      svc.RunSafetyNotificationsOnce,
+		},
 		background.Task{
 			Name:     "contest.leaderboard",
 			Interval: time.Duration(deps.Config.MatchmakerPollIntervalSeconds) * time.Second,

@@ -20,9 +20,7 @@ type Package struct {
 	BundleHash          string
 	Entry               string
 	BackendAdapter      string
-	BackendConfig       map[string]any
 	InteractionSchema   InteractionSchema
-	CodeTrace           CodeTraceAudit
 	AuthorType          int16
 	AuthorID            int64
 	Status              int16
@@ -42,8 +40,8 @@ type Review struct {
 	ReviewerID    int64
 	Result        int16
 	Comment       string
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	SubmittedAt   time.Time
+	ReviewedAt    time.Time
 }
 
 // ReviewInfo 是审核列表中附带包摘要的只读投影。
@@ -70,8 +68,6 @@ type Session struct {
 	InitParams       map[string]any
 	Compute          int16
 	Status           int16
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
 }
 
 // SessionWithPackage 是回放、分享和隔离执行需要的会话加包摘要。
@@ -86,21 +82,16 @@ type SessionWithPackage struct {
 	BundleHash        string
 	Entry             string
 	BackendAdapter    string
-	BackendConfig     map[string]any
 	InteractionSchema InteractionSchema
 	PackageStatus     int16
 }
 
 // Action 是仿真会话的确定性操作序列项。
 type Action struct {
-	ID        int64
-	TenantID  int64
-	SessionID int64
 	Seq       int32
 	AtTick    int32
 	EventType string
 	Payload   map[string]any
-	CreatedAt time.Time
 }
 
 // InteractionSchema 是后端从 sim-package.json 提取的交互白名单,用于操作上报校验。
@@ -127,26 +118,12 @@ type InteractionParam struct {
 	Options  []string `json:"options,omitempty"`
 }
 
-// CodeTraceAudit 保存代码追踪协议审核摘要,源码正文仍只存在 bundle 对象内。
-type CodeTraceAudit struct {
-	Enabled       bool   `json:"enabled"`
-	Language      string `json:"language,omitempty"`
-	LineCount     int    `json:"line_count,omitempty"`
-	MappingCount  int    `json:"mapping_count,omitempty"`
-	VariableCount int    `json:"variable_count,omitempty"`
-}
-
 // Share 是公开分享码全局索引,正文仍由租户会话与操作序列重建。
 type Share struct {
-	ID        int64
 	TenantID  int64
 	SessionID int64
 	Code      string
-	CreatedBy int64
-	Status    int16
 	ExpireAt  time.Time
-	CreatedAt time.Time
-	UpdatedAt time.Time
 }
 
 // ValidationReport 保存上架审核所需的静态与隔离预览结论。

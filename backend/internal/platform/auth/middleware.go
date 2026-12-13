@@ -5,7 +5,6 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -67,6 +66,7 @@ const (
 
 var serviceSourcePattern = regexp.MustCompile(`^[a-z]+:[0-9]{4}:[a-z][a-z0-9_-]*:[0-9A-Za-z_-]+$`)
 var serviceScopePattern = regexp.MustCompile(`^[a-z]+:[0-9]{4}:[a-z][a-z0-9_-]*:[0-9A-Za-z_-]+(?::[A-Za-z0-9_-]+)*$`)
+var browserAccessOrigins http.CrossOriginProtection
 
 // ValidSourceRef 校验 source_ref 是否符合全局四段规范。
 func ValidSourceRef(sourceRef string) bool {
@@ -165,7 +165,7 @@ func (m *Manager) WebSocketMiddleware(requiredModules ...string) gin.HandlerFunc
 }
 
 // browserAccessCSRFBlocked 拒绝路径 Cookie 对非安全方法的跨站调用。
-// 工具代理不能统一改造上游页面,因此用浏览器 Fetch Metadata 优先、Origin/Referer 兜底建立同源边界。
+// 原生来源策略负责 Fetch Metadata 和 Origin，Cookie 写请求额外拒绝两者都缺失。
 func browserAccessCSRFBlocked(c *gin.Context) bool {
 	if c == nil || c.Request == nil {
 		return true
@@ -174,29 +174,10 @@ func browserAccessCSRFBlocked(c *gin.Context) bool {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return false
 	}
-	if site := strings.ToLower(strings.TrimSpace(c.GetHeader("Sec-Fetch-Site"))); site != "" {
-		switch site {
-		case "same-origin", "none":
-			return false
-		case "same-site":
-			// same-site 仍可能来自不同子域,继续精确校验 Origin/Referer 主机。
-		default:
-			return true
-		}
+	if c.GetHeader("Sec-Fetch-Site") == "" && c.GetHeader("Origin") == "" {
+		return true
 	}
-	if rawOrigin := strings.TrimSpace(c.GetHeader("Origin")); rawOrigin != "" {
-		return !sameRequestHost(rawOrigin, c.Request.Host)
-	}
-	if rawReferer := strings.TrimSpace(c.GetHeader("Referer")); rawReferer != "" {
-		return !sameRequestHost(rawReferer, c.Request.Host)
-	}
-	return true
-}
-
-// sameRequestHost 校验 Origin/Referer 只有合法 HTTP(S) 地址且主机精确匹配当前请求。
-func sameRequestHost(raw, requestHost string) bool {
-	parsed, err := url.Parse(raw)
-	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host == requestHost && parsed.User == nil
+	return browserAccessOrigins.Check(c.Request) != nil
 }
 
 // BrowserAccessMiddleware 校验浏览器内嵌工具入口的 Bearer、短时路径票据或路径受限 Cookie。

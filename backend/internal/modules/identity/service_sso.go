@@ -2,11 +2,13 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -72,7 +74,7 @@ func (s *Service) UpsertSSOConfig(ctx context.Context, req SSOConfigRequest) (SS
 		if err != nil {
 			return err
 		}
-		row, err := tx.UpsertSSOConfig(ctx, UpsertSSOInput{ID: s.ids.Generate(), TenantID: id.TenantID, Type: req.Type, Config: raw, MatchField: req.MatchField, Enabled: req.Enabled})
+		row, err := tx.UpsertSSOConfig(ctx, UpsertSSOInput{TenantID: id.TenantID, Type: req.Type, Config: raw, MatchField: req.MatchField, Enabled: req.Enabled})
 		if err != nil {
 			return err
 		}
@@ -80,7 +82,7 @@ func (s *Service) UpsertSSOConfig(ctx context.Context, req SSOConfigRequest) (SS
 		if err != nil {
 			return err
 		}
-		return s.auditTenantOperation(ctx, id, "tenant.sso.update", "identity.sso_config", row.ID, map[string]any{"type": req.Type, "enabled": req.Enabled})
+		return s.auditTenantOperation(ctx, id, "tenant.sso.update", "identity.sso_config", int64(req.Type), map[string]any{"type": req.Type, "enabled": req.Enabled})
 	}); err != nil {
 		return SSOConfigDTO{}, apperr.AsAppError(err)
 	}
@@ -199,9 +201,7 @@ func (s *Service) validateSSOConfig(req SSOConfigRequest) error {
 // stored 是已保存的配置(LDAP 修改时用于沿用留空的绑定密码,首次配置为 nil)。
 func (s *Service) secureSSOConfig(req SSOConfigRequest, stored map[string]any) (map[string]any, error) {
 	out := make(map[string]any, len(req.Config))
-	for key, value := range req.Config {
-		out[key] = value
-	}
+	maps.Copy(out, req.Config)
 	if req.Type != SSOTypeLDAP {
 		return out, nil
 	}
@@ -520,7 +520,7 @@ func (s *Service) finishSSOLogin(ctx context.Context, tenantID int64, account Ac
 		if err != nil {
 			return err
 		}
-		if current.No != account.No || current.PhoneHash != account.PhoneHash {
+		if current.No != account.No || !bytes.Equal(current.PhoneHash, account.PhoneHash) {
 			return apperr.ErrIdentityInvalidCredentials
 		}
 		account = current

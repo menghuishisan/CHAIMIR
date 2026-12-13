@@ -9,17 +9,19 @@ import (
 )
 
 type AlertEvaluation struct {
-	RuleID      int64              `json:"rule_id"`
-	TenantID    int64              `json:"tenant_id"`
-	Revision    int64              `json:"revision"`
-	ObservedAt  pgtype.Timestamptz `json:"observed_at"`
-	BreachSince pgtype.Timestamptz `json:"breach_since"`
-	Fired       bool               `json:"fired"`
+	RuleID        int64              `json:"rule_id"`
+	TenantID      int64              `json:"tenant_id"`
+	RuleTenantKey int64              `json:"rule_tenant_key"`
+	Revision      int64              `json:"revision"`
+	ObservedAt    pgtype.Timestamptz `json:"observed_at"`
+	BreachSince   pgtype.Timestamptz `json:"breach_since"`
+	Fired         bool               `json:"fired"`
 }
 
 type AlertEvent struct {
 	ID                int64              `json:"id"`
 	RuleID            int64              `json:"rule_id"`
+	RuleTenantKey     int64              `json:"rule_tenant_key"`
 	TenantID          pgtype.Int8        `json:"tenant_id"`
 	Level             int16              `json:"level"`
 	Message           string             `json:"message"`
@@ -27,7 +29,6 @@ type AlertEvent struct {
 	HandlerID         pgtype.Int8        `json:"handler_id"`
 	TriggeredAt       pgtype.Timestamptz `json:"triggered_at"`
 	HandledAt         pgtype.Timestamptz `json:"handled_at"`
-	NotifyTraceID     string             `json:"notify_trace_id"`
 	NotifyAttempts    int32              `json:"notify_attempts"`
 	NotifyLeaseToken  int64              `json:"notify_lease_token"`
 	NotifyNextAt      pgtype.Timestamptz `json:"notify_next_at"`
@@ -36,32 +37,21 @@ type AlertEvent struct {
 }
 
 type AlertRule struct {
-	ID        int64              `json:"id"`
-	Scope     int16              `json:"scope"`
-	TenantID  pgtype.Int8        `json:"tenant_id"`
-	Name      string             `json:"name"`
-	Metric    string             `json:"metric"`
-	Condition []byte             `json:"condition"`
-	Level     int16              `json:"level"`
-	Enabled   bool               `json:"enabled"`
-	Revision  int64              `json:"revision"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
-}
-
-type AuditExportRequest struct {
-	TransferTaskID int64              `json:"transfer_task_id"`
-	TenantID       int64              `json:"tenant_id"`
-	AccountID      int64              `json:"account_id"`
-	QuerySnapshot  []byte             `json:"query_snapshot"`
-	NextCheckAt    pgtype.Timestamptz `json:"next_check_at"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	ID              int64       `json:"id"`
+	TenantID        pgtype.Int8 `json:"tenant_id"`
+	RuleTenantKey   pgtype.Int8 `json:"rule_tenant_key"`
+	Name            string      `json:"name"`
+	Metric          string      `json:"metric"`
+	Operator        string      `json:"operator"`
+	Threshold       float64     `json:"threshold"`
+	DurationSeconds int32       `json:"duration_seconds"`
+	Level           int16       `json:"level"`
+	Enabled         bool        `json:"enabled"`
+	Revision        int64       `json:"revision"`
 }
 
 type BackupRecord struct {
 	ID         int64              `json:"id"`
-	Type       int16              `json:"type"`
 	StorageRef string             `json:"storage_ref"`
 	SizeBytes  int64              `json:"size_bytes"`
 	Status     int16              `json:"status"`
@@ -70,10 +60,17 @@ type BackupRecord struct {
 }
 
 type PlatformStatistic struct {
-	ID        int64              `json:"id"`
-	Scope     int16              `json:"scope"`
-	TenantID  pgtype.Int8        `json:"tenant_id"`
-	StatDate  pgtype.Date        `json:"stat_date"`
-	Metrics   []byte             `json:"metrics"`
-	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	TenantID            pgtype.Int8 `json:"tenant_id"`
+	StatDate            pgtype.Date `json:"stat_date"`
+	TenantCount         pgtype.Int8 `json:"tenant_count"`
+	AccountCount        int64       `json:"account_count"`
+	ActiveAccountCount  int64       `json:"active_account_count"`
+	CourseCount         int64       `json:"course_count"`
+	ActiveCourseCount   int64       `json:"active_course_count"`
+	ExperimentCount     int64       `json:"experiment_count"`
+	ActiveInstanceCount int64       `json:"active_instance_count"`
+	ContestCount        int64       `json:"contest_count"`
+	ActiveContestCount  int64       `json:"active_contest_count"`
+	ActiveSandboxCount  int64       `json:"active_sandbox_count"`
+	LearningDurationSec int64       `json:"learning_duration_sec"`
 }

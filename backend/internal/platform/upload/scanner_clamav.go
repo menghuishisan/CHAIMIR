@@ -2,17 +2,15 @@ package upload
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"time"
-
-	"chaimir/internal/platform/intx"
 )
 
 const clamAVResponseMaxBytes = 4096
@@ -56,7 +54,7 @@ func (s *ClamAVScanner) Scan(ctx context.Context, req ScanRequest) (result ScanR
 	dialer := &net.Dialer{}
 	conn, err := dialer.DialContext(scanCtx, s.network, s.address)
 	if err != nil {
-		return ScanResult{}, fmt.Errorf("连接 ClamAV 失败: %w", err)
+		return ScanResult{}, fmt.Errorf("连接 ClamAV 失败: %w", errors.Join(err, context.Cause(scanCtx)))
 	}
 	// DialContext 只负责建连；取消请求还必须中断已建立连接上的读写。
 	closed := make(chan error, 1)
@@ -68,68 +66,37 @@ func (s *ClamAVScanner) Scan(ctx context.Context, req ScanRequest) (result ScanR
 		} else {
 			closeErr = <-closed
 		}
-		if cause := scanCtx.Err(); cause != nil {
+		if cause := context.Cause(scanCtx); cause != nil {
 			err = errors.Join(err, fmt.Errorf("ClamAV 扫描已取消: %w", cause))
 		}
 		if closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("关闭 ClamAV 连接失败: %w", closeErr))
 		}
 	}()
-	// 第一步:按 clamd 协议发送 INSTREAM 命令和长度分块,避免一次性拼巨大内存。
 	if _, err := io.WriteString(conn, "zINSTREAM\x00"); err != nil {
 		return ScanResult{}, fmt.Errorf("发送 ClamAV 指令失败: %w", err)
 	}
-	reader := bytes.NewReader(req.Content)
-	buf := make([]byte, 32*1024)
-	for {
-		n, readErr := reader.Read(buf)
-		if n > 0 {
-			chunkLength, ok := intx.Uint32(n)
-			if !ok {
-				return ScanResult{}, fmt.Errorf("ClamAV 数据块长度超出协议范围")
-			}
-			if err := binary.Write(conn, binary.BigEndian, chunkLength); err != nil {
-				return ScanResult{}, fmt.Errorf("发送 ClamAV 数据块长度失败: %w", err)
-			}
-			if _, err := conn.Write(buf[:n]); err != nil {
-				return ScanResult{}, fmt.Errorf("发送 ClamAV 数据块失败: %w", err)
-			}
+	for chunk := range slices.Chunk(req.Content, 32*1024) {
+		if err := binary.Write(conn, binary.BigEndian, uint32(len(chunk))); err != nil {
+			return ScanResult{}, fmt.Errorf("发送 ClamAV 数据块长度失败: %w", err)
 		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return ScanResult{}, fmt.Errorf("读取待扫描内容失败: %w", readErr)
+		if _, err := conn.Write(chunk); err != nil {
+			return ScanResult{}, fmt.Errorf("发送 ClamAV 数据块失败: %w", err)
 		}
 	}
 	if err := binary.Write(conn, binary.BigEndian, uint32(0)); err != nil {
 		return ScanResult{}, fmt.Errorf("结束 ClamAV 数据流失败: %w", err)
 	}
 
-	// 第二步:解析扫描结果,把 FOUND/OK 收敛到统一 Verdict。
 	responseReader := bufio.NewReaderSize(conn, clamAVResponseMaxBytes)
-	line, err := readClamAVResponse(responseReader)
+	line, err := responseReader.ReadSlice(0)
+	if errors.Is(err, bufio.ErrBufferFull) {
+		return ScanResult{}, fmt.Errorf("ClamAV 响应超出大小上限")
+	}
 	if err != nil {
 		return ScanResult{}, fmt.Errorf("读取 ClamAV 结果失败: %w", err)
 	}
-	return parseClamAVResponse(line)
-}
-
-func readClamAVResponse(reader *bufio.Reader) (string, error) {
-	var response []byte
-	for {
-		chunk, err := reader.ReadSlice('\x00')
-		response = append(response, chunk...)
-		if len(response) > clamAVResponseMaxBytes {
-			return "", fmt.Errorf("ClamAV 响应超出大小上限")
-		}
-		if err == nil {
-			return string(response), nil
-		}
-		if err != bufio.ErrBufferFull {
-			return "", err
-		}
-	}
+	return parseClamAVResponse(string(line))
 }
 
 func parseClamAVResponse(raw string) (ScanResult, error) {

@@ -108,18 +108,18 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 			bootstrapPhase = SandboxPhaseFullyReady
 		}
 	}
-	advanced, err := s.advanceStartupState(ctx, plan.Sandbox, bootstrapPhase, bootstrapStatus, map[string]any{"phase": bootstrapPhase, "status": bootstrapStatus}, SandboxStatusCreating)
-	if err != nil {
-		return err
-	}
-	if !advanced {
-		return apperr.ErrSandboxStateInvalid
-	}
-	plan.Sandbox.Phase, plan.Sandbox.Status = bootstrapPhase, bootstrapStatus
 	if needsInitialization {
+		advanced, err := s.advanceStartupState(ctx, plan.Sandbox, bootstrapPhase, bootstrapStatus, SandboxStatusCreating)
+		if err != nil {
+			return err
+		}
+		if !advanced {
+			return apperr.ErrSandboxStateInvalid
+		}
+		plan.Sandbox.Phase, plan.Sandbox.Status = bootstrapPhase, bootstrapStatus
 		s.broadcastProgress(ctx, current.TenantID, current.ID, bootstrapPhase, SandboxStatusReady, logging.TraceFromContext(ctx))
 		stage = "init"
-		advanced, err = s.advanceStartupState(ctx, plan.Sandbox, SandboxPhaseInitializing, SandboxStatusRunning, map[string]any{"phase": SandboxPhaseInitializing}, SandboxStatusReady)
+		advanced, err = s.advanceStartupState(ctx, plan.Sandbox, SandboxPhaseInitializing, SandboxStatusRunning, SandboxStatusReady)
 		if err != nil {
 			return err
 		}
@@ -146,7 +146,7 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 		if err := s.orchestrator.CreateSandboxResources(ctx, plan, nil); err != nil {
 			return apperr.ErrSandboxCreateFailed.WithCause(err)
 		}
-		advanced, err = s.advanceStartupState(ctx, plan.Sandbox, SandboxPhaseFullyReady, SandboxStatusRunning, map[string]any{"phase": SandboxPhaseFullyReady}, SandboxStatusRunning)
+		advanced, err = s.advanceStartupState(ctx, plan.Sandbox, SandboxPhaseFullyReady, SandboxStatusRunning, SandboxStatusRunning)
 		if err != nil {
 			return err
 		}
@@ -154,21 +154,19 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 			return apperr.ErrSandboxStateInvalid
 		}
 		plan.Sandbox.Phase = SandboxPhaseFullyReady
-	}
-	persistCtx, cancelPersist := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
-	defer cancelPersist()
-	if err := s.store.TenantTx(persistCtx, current.TenantID, func(ctx context.Context, tx TxStore) error {
-		released, err := tx.ReleaseSandboxResourceLease(ctx, current.TenantID, current.ID, current.resourceLeaseToken)
+		plan.Sandbox.Status = SandboxStatusRunning
+	} else {
+		advanced, err := s.advanceStartupState(ctx, plan.Sandbox, bootstrapPhase, bootstrapStatus, SandboxStatusCreating)
 		if err != nil {
 			return err
 		}
-		if !released {
-			return errSandboxResourceLeaseLost
+		if !advanced {
+			return apperr.ErrSandboxStateInvalid
 		}
-		return nil
-	}); err != nil {
-		return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+		plan.Sandbox.Phase, plan.Sandbox.Status = bootstrapPhase, bootstrapStatus
 	}
+	persistCtx, cancelPersist := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.ReadyTimeoutSeconds))
+	defer cancelPersist()
 	s.broadcastProgress(persistCtx, current.TenantID, current.ID, plan.Sandbox.Phase, plan.Sandbox.Status, logging.TraceFromContext(ctx))
 	return nil
 }
@@ -209,7 +207,7 @@ func (s *Service) cleanupStartupResources(ctx context.Context, expected Sandbox)
 	return nil
 }
 
-func (s *Service) advanceStartupState(ctx context.Context, expected Sandbox, phase, status int16, detail map[string]any, expectedStatuses ...int16) (bool, error) {
+func (s *Service) advanceStartupState(ctx context.Context, expected Sandbox, phase, status int16, expectedStatuses ...int16) (bool, error) {
 	advanced := false
 	tenantID, sandboxID := expected.TenantID, expected.ID
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
@@ -229,13 +227,14 @@ func (s *Service) advanceStartupState(ctx context.Context, expected Sandbox, pha
 		if _, err := tx.UpdateSandboxPhaseStatus(ctx, tenantID, sandboxID, phase, status); err != nil {
 			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 		}
-		detail["status"] = status
-		rawDetail, err := jsonBytes(detail)
-		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), tenantID, sandboxID, EventTypePhaseChange, rawDetail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+		if phase == SandboxPhaseReady || phase == SandboxPhaseFullyReady {
+			released, err := tx.ReleaseSandboxResourceLease(ctx, tenantID, sandboxID, expected.resourceLeaseToken)
+			if err != nil {
+				return apperr.ErrSandboxStatePersistFailed.WithCause(err)
+			}
+			if !released {
+				return errSandboxResourceLeaseLost
+			}
 		}
 		advanced = true
 		return nil
@@ -288,13 +287,6 @@ func (s *Service) markStartupFailed(ctx context.Context, sb Sandbox, stage strin
 			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
 		}
 		broadcastPhase = current.Phase
-		detail, err := jsonBytes(map[string]any{"status": SandboxStatusFailed, "stage": stage, "error": logging.ErrorText(cause)})
-		if err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
-		if err := tx.CreateSandboxEvent(ctx, s.ids.Generate(), sb.TenantID, sb.ID, EventTypeError, detail); err != nil {
-			return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-		}
 		shouldBroadcast = true
 		return nil
 	}); err != nil {

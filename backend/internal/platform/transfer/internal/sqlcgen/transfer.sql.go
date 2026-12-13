@@ -17,16 +17,15 @@ WITH locked AS MATERIALIZED (
     FROM transfer_task AS owned
     WHERE (owned.tenant_id = $3::bigint OR ($3::bigint = 0 AND owned.tenant_id IS NULL))
       AND owned.id = $4
-      AND owned.status IN ('pending', 'retrying', 'running')
+      AND owned.status IN (1, 2, 3)
     FOR UPDATE OF owned
 ), claim_time AS MATERIALIZED (
     SELECT locked.id, locked.status, locked.attempt_count, locked.max_attempts, locked.next_attempt_after, locked.lease_until, clock_timestamp() AS at FROM locked
 )
 UPDATE transfer_task AS task
-SET status = CASE WHEN task.attempt_count < task.max_attempts THEN 'running' ELSE 'failed' END,
+SET status = CASE WHEN task.attempt_count < task.max_attempts THEN 2 ELSE 5 END,
     attempt_count = CASE WHEN task.attempt_count < task.max_attempts THEN task.attempt_count + 1 ELSE task.attempt_count END,
     last_error = CASE WHEN task.attempt_count < task.max_attempts THEN '' ELSE '执行租约已过期' END,
-    updated_at = claim_time.at,
     completed_at = CASE WHEN task.attempt_count < task.max_attempts THEN NULL ELSE claim_time.at END,
     next_attempt_after = NULL,
     lease_token = CASE WHEN task.attempt_count < task.max_attempts THEN $1::text ELSE '' END,
@@ -34,10 +33,10 @@ SET status = CASE WHEN task.attempt_count < task.max_attempts THEN 'running' ELS
 FROM claim_time
 WHERE task.id = claim_time.id
   AND (
-      (claim_time.status IN ('pending', 'retrying') AND claim_time.attempt_count < claim_time.max_attempts AND (claim_time.next_attempt_after IS NULL OR claim_time.next_attempt_after <= claim_time.at))
-      OR (claim_time.status = 'running' AND claim_time.lease_until <= claim_time.at)
+      (claim_time.status IN (1, 3) AND claim_time.attempt_count < claim_time.max_attempts AND (claim_time.next_attempt_after IS NULL OR claim_time.next_attempt_after <= claim_time.at))
+      OR (claim_time.status = 2 AND claim_time.lease_until <= claim_time.at)
   )
-RETURNING task.id, task.tenant_id, task.account_id, task.channel, task.subject, task.status, task.content_type, task.file_name, task.attempt_count, task.max_attempts, task.last_error, task.artifact_ref, task.artifact_size, task.artifact_content_type, task.artifact_file_name, task.created_at, task.updated_at, task.completed_at, task.next_attempt_after, task.lease_token, task.lease_until
+RETURNING task.id, task.tenant_id, task.account_id, task.platform_admin_id, task.subject, task.status, task.content_type, task.file_name, task.attempt_count, task.max_attempts, task.last_error, task.artifact_ref, task.artifact_size, task.created_at, task.completed_at, task.next_attempt_after, task.lease_token, task.lease_until, task.input
 `
 
 type ClaimTransferTaskParams struct {
@@ -59,7 +58,7 @@ func (q *Queries) ClaimTransferTask(ctx context.Context, arg ClaimTransferTaskPa
 		&i.ID,
 		&i.TenantID,
 		&i.AccountID,
-		&i.Channel,
+		&i.PlatformAdminID,
 		&i.Subject,
 		&i.Status,
 		&i.ContentType,
@@ -69,14 +68,12 @@ func (q *Queries) ClaimTransferTask(ctx context.Context, arg ClaimTransferTaskPa
 		&i.LastError,
 		&i.ArtifactRef,
 		&i.ArtifactSize,
-		&i.ArtifactContentType,
-		&i.ArtifactFileName,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.NextAttemptAfter,
 		&i.LeaseToken,
 		&i.LeaseUntil,
+		&i.Input,
 	)
 	return i, err
 }
@@ -85,48 +82,41 @@ const completeTransferTask = `-- name: CompleteTransferTask :one
 WITH current_lease AS MATERIALIZED (
     SELECT owned.id, owned.lease_until
     FROM transfer_task AS owned
-    WHERE (owned.tenant_id = $5::bigint OR ($5::bigint = 0 AND owned.tenant_id IS NULL))
-      AND owned.id = $6
-      AND owned.status = 'running'
-      AND owned.lease_token = $7
+    WHERE (owned.tenant_id = $3::bigint OR ($3::bigint = 0 AND owned.tenant_id IS NULL))
+      AND owned.id = $4
+      AND owned.status = 2
+      AND owned.lease_token = $5
     FOR UPDATE OF owned
 )
 UPDATE transfer_task AS t
-SET status = 'succeeded',
+SET status = 4,
     last_error = '',
     artifact_ref = $1,
     artifact_size = $2,
-    artifact_content_type = $3,
-    artifact_file_name = $4,
-    updated_at = updated.at,
     completed_at = updated.at,
     next_attempt_after = NULL,
     lease_token = '',
     lease_until = NULL
 FROM (SELECT id, lease_until, clock_timestamp() AS at FROM current_lease) AS updated
 WHERE t.id = updated.id AND updated.lease_until > updated.at
-RETURNING t.id, t.tenant_id, t.account_id, t.channel, t.subject, t.status, t.content_type, t.file_name,
+RETURNING t.id, t.tenant_id, t.account_id, t.platform_admin_id, t.subject, t.status, t.content_type, t.file_name,
           t.attempt_count, t.max_attempts, t.last_error, t.artifact_ref, t.artifact_size,
-          t.artifact_content_type, t.artifact_file_name, t.created_at, t.updated_at,
-          t.completed_at, t.next_attempt_after, t.lease_token, t.lease_until
+          t.created_at,
+          t.completed_at, t.next_attempt_after, t.lease_token, t.lease_until, t.input
 `
 
 type CompleteTransferTaskParams struct {
-	ArtifactRef         string `json:"artifact_ref"`
-	ArtifactSize        int64  `json:"artifact_size"`
-	ArtifactContentType string `json:"artifact_content_type"`
-	ArtifactFileName    string `json:"artifact_file_name"`
-	TenantID            int64  `json:"tenant_id"`
-	ID                  int64  `json:"id"`
-	LeaseToken          string `json:"lease_token"`
+	ArtifactRef  string `json:"artifact_ref"`
+	ArtifactSize int64  `json:"artifact_size"`
+	TenantID     int64  `json:"tenant_id"`
+	ID           int64  `json:"id"`
+	LeaseToken   string `json:"lease_token"`
 }
 
 func (q *Queries) CompleteTransferTask(ctx context.Context, arg CompleteTransferTaskParams) (TransferTask, error) {
 	row := q.db.QueryRow(ctx, completeTransferTask,
 		arg.ArtifactRef,
 		arg.ArtifactSize,
-		arg.ArtifactContentType,
-		arg.ArtifactFileName,
 		arg.TenantID,
 		arg.ID,
 		arg.LeaseToken,
@@ -136,7 +126,7 @@ func (q *Queries) CompleteTransferTask(ctx context.Context, arg CompleteTransfer
 		&i.ID,
 		&i.TenantID,
 		&i.AccountID,
-		&i.Channel,
+		&i.PlatformAdminID,
 		&i.Subject,
 		&i.Status,
 		&i.ContentType,
@@ -146,14 +136,12 @@ func (q *Queries) CompleteTransferTask(ctx context.Context, arg CompleteTransfer
 		&i.LastError,
 		&i.ArtifactRef,
 		&i.ArtifactSize,
-		&i.ArtifactContentType,
-		&i.ArtifactFileName,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.NextAttemptAfter,
 		&i.LeaseToken,
 		&i.LeaseUntil,
+		&i.Input,
 	)
 	return i, err
 }
@@ -161,7 +149,7 @@ func (q *Queries) CompleteTransferTask(ctx context.Context, arg CompleteTransfer
 const countFailedTransfers = `-- name: CountFailedTransfers :one
 SELECT count(*)::bigint FROM transfer_task
 WHERE (tenant_id = $1::bigint OR ($1::bigint = 0 AND tenant_id IS NULL))
-  AND status = 'failed' AND completed_at BETWEEN $2 AND $3
+  AND status = 5 AND completed_at BETWEEN $2 AND $3
 `
 
 type CountFailedTransfersParams struct {
@@ -182,112 +170,61 @@ SELECT count(*)::bigint
 FROM transfer_task
 WHERE (tenant_id = $1::bigint OR ($1::bigint = 0 AND tenant_id IS NULL))
   AND account_id = $2
-  AND ($3::varchar = '' OR channel = $3::varchar)
-  AND ($4::varchar = '' OR status = $4::varchar)
+  AND ($3::smallint = 0 OR status = $3::smallint)
 `
 
 type CountTransferTasksParams struct {
-	TenantID  int64  `json:"tenant_id"`
-	AccountID int64  `json:"account_id"`
-	Channel   string `json:"channel"`
-	Status    string `json:"status"`
+	TenantID  int64 `json:"tenant_id"`
+	AccountID int64 `json:"account_id"`
+	Status    int16 `json:"status"`
 }
 
 func (q *Queries) CountTransferTasks(ctx context.Context, arg CountTransferTasksParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countTransferTasks,
-		arg.TenantID,
-		arg.AccountID,
-		arg.Channel,
-		arg.Status,
-	)
+	row := q.db.QueryRow(ctx, countTransferTasks, arg.TenantID, arg.AccountID, arg.Status)
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
 }
 
-const countTransferTasksByChannel = `-- name: CountTransferTasksByChannel :many
-SELECT channel, count(*)::bigint AS count
-FROM transfer_task
-WHERE (tenant_id = $1::bigint OR ($1::bigint = 0 AND tenant_id IS NULL))
-  AND account_id = $2::bigint
-  AND ($3::varchar = '' OR status = $3::varchar)
-GROUP BY channel
-`
-
-type CountTransferTasksByChannelParams struct {
-	TenantID  int64  `json:"tenant_id"`
-	AccountID int64  `json:"account_id"`
-	Status    string `json:"status"`
-}
-
-type CountTransferTasksByChannelRow struct {
-	Channel string `json:"channel"`
-	Count   int64  `json:"count"`
-}
-
-// 任务与下载「全部 / 导入 / 导出」分段计数:本人任务,套用状态筛选,不套用类型筛选。
-func (q *Queries) CountTransferTasksByChannel(ctx context.Context, arg CountTransferTasksByChannelParams) ([]CountTransferTasksByChannelRow, error) {
-	rows, err := q.db.Query(ctx, countTransferTasksByChannel, arg.TenantID, arg.AccountID, arg.Status)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []CountTransferTasksByChannelRow{}
-	for rows.Next() {
-		var i CountTransferTasksByChannelRow
-		if err := rows.Scan(&i.Channel, &i.Count); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const createTransferTask = `-- name: CreateTransferTask :one
 INSERT INTO transfer_task (
-    id, tenant_id, account_id, channel, subject, status, content_type, file_name,
+    id, tenant_id, account_id, subject, status, content_type, file_name,
     attempt_count, max_attempts, last_error, artifact_ref, artifact_size,
-    artifact_content_type, artifact_file_name, created_at, updated_at,
-    completed_at, next_attempt_after, lease_token, lease_until
+    created_at,
+    completed_at, next_attempt_after, lease_token, lease_until, input
 ) VALUES (
-    $1, NULLIF($2::bigint, 0), $3, $4,
-    $5, $6, $7, $8,
-    $9, $10, $11, $12,
+    $1, NULLIF($2::bigint, 0), $3,
+    $4, $5::smallint, $6, $7,
+    $8, $9, $10, $11,
+    $12,
     $13, $14, $15,
-    $16, $17, $18, $19,
-    $20, $21
+    $16, $17, $18
 )
-RETURNING id, tenant_id, account_id, channel, subject, status, content_type, file_name,
+RETURNING id, tenant_id, account_id, platform_admin_id, subject, status, content_type, file_name,
           attempt_count, max_attempts, last_error, artifact_ref, artifact_size,
-          artifact_content_type, artifact_file_name, created_at, updated_at,
-          completed_at, next_attempt_after, lease_token, lease_until
+          created_at,
+          completed_at, next_attempt_after, lease_token, lease_until, input
 `
 
 type CreateTransferTaskParams struct {
-	ID                  int64              `json:"id"`
-	TenantID            int64              `json:"tenant_id"`
-	AccountID           int64              `json:"account_id"`
-	Channel             string             `json:"channel"`
-	Subject             string             `json:"subject"`
-	Status              string             `json:"status"`
-	ContentType         string             `json:"content_type"`
-	FileName            string             `json:"file_name"`
-	AttemptCount        int32              `json:"attempt_count"`
-	MaxAttempts         int32              `json:"max_attempts"`
-	LastError           string             `json:"last_error"`
-	ArtifactRef         string             `json:"artifact_ref"`
-	ArtifactSize        int64              `json:"artifact_size"`
-	ArtifactContentType string             `json:"artifact_content_type"`
-	ArtifactFileName    string             `json:"artifact_file_name"`
-	CreatedAt           pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
-	CompletedAt         pgtype.Timestamptz `json:"completed_at"`
-	NextAttemptAfter    pgtype.Timestamptz `json:"next_attempt_after"`
-	LeaseToken          string             `json:"lease_token"`
-	LeaseUntil          pgtype.Timestamptz `json:"lease_until"`
+	ID               int64              `json:"id"`
+	TenantID         int64              `json:"tenant_id"`
+	AccountID        int64              `json:"account_id"`
+	Subject          string             `json:"subject"`
+	Status           int16              `json:"status"`
+	ContentType      string             `json:"content_type"`
+	FileName         string             `json:"file_name"`
+	AttemptCount     int32              `json:"attempt_count"`
+	MaxAttempts      int32              `json:"max_attempts"`
+	LastError        string             `json:"last_error"`
+	ArtifactRef      string             `json:"artifact_ref"`
+	ArtifactSize     int64              `json:"artifact_size"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	CompletedAt      pgtype.Timestamptz `json:"completed_at"`
+	NextAttemptAfter pgtype.Timestamptz `json:"next_attempt_after"`
+	LeaseToken       string             `json:"lease_token"`
+	LeaseUntil       pgtype.Timestamptz `json:"lease_until"`
+	Input            []byte             `json:"input"`
 }
 
 func (q *Queries) CreateTransferTask(ctx context.Context, arg CreateTransferTaskParams) (TransferTask, error) {
@@ -295,7 +232,6 @@ func (q *Queries) CreateTransferTask(ctx context.Context, arg CreateTransferTask
 		arg.ID,
 		arg.TenantID,
 		arg.AccountID,
-		arg.Channel,
 		arg.Subject,
 		arg.Status,
 		arg.ContentType,
@@ -305,21 +241,19 @@ func (q *Queries) CreateTransferTask(ctx context.Context, arg CreateTransferTask
 		arg.LastError,
 		arg.ArtifactRef,
 		arg.ArtifactSize,
-		arg.ArtifactContentType,
-		arg.ArtifactFileName,
 		arg.CreatedAt,
-		arg.UpdatedAt,
 		arg.CompletedAt,
 		arg.NextAttemptAfter,
 		arg.LeaseToken,
 		arg.LeaseUntil,
+		arg.Input,
 	)
 	var i TransferTask
 	err := row.Scan(
 		&i.ID,
 		&i.TenantID,
 		&i.AccountID,
-		&i.Channel,
+		&i.PlatformAdminID,
 		&i.Subject,
 		&i.Status,
 		&i.ContentType,
@@ -329,14 +263,12 @@ func (q *Queries) CreateTransferTask(ctx context.Context, arg CreateTransferTask
 		&i.LastError,
 		&i.ArtifactRef,
 		&i.ArtifactSize,
-		&i.ArtifactContentType,
-		&i.ArtifactFileName,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.NextAttemptAfter,
 		&i.LeaseToken,
 		&i.LeaseUntil,
+		&i.Input,
 	)
 	return i, err
 }
@@ -347,24 +279,23 @@ WITH current_lease AS MATERIALIZED (
     FROM transfer_task AS owned
     WHERE (owned.tenant_id = $3::bigint OR ($3::bigint = 0 AND owned.tenant_id IS NULL))
       AND owned.id = $4
-      AND owned.status = 'running'
+      AND owned.status = 2
       AND owned.lease_token = $5
     FOR UPDATE OF owned
 )
 UPDATE transfer_task AS t
-SET status = CASE WHEN attempt_count < max_attempts THEN 'retrying' ELSE 'failed' END,
+SET status = CASE WHEN attempt_count < max_attempts THEN 3 ELSE 5 END,
     last_error = $1,
-    updated_at = updated.at,
     completed_at = CASE WHEN attempt_count < max_attempts THEN NULL ELSE updated.at END,
     next_attempt_after = CASE WHEN attempt_count < max_attempts THEN updated.at + $2::bigint * interval '1 ms' ELSE NULL END,
     lease_token = '',
     lease_until = NULL
 FROM (SELECT id, lease_until, clock_timestamp() AS at FROM current_lease) AS updated
 WHERE t.id = updated.id AND updated.lease_until > updated.at
-RETURNING t.id, t.tenant_id, t.account_id, t.channel, t.subject, t.status, t.content_type, t.file_name,
+RETURNING t.id, t.tenant_id, t.account_id, t.platform_admin_id, t.subject, t.status, t.content_type, t.file_name,
           t.attempt_count, t.max_attempts, t.last_error, t.artifact_ref, t.artifact_size,
-          t.artifact_content_type, t.artifact_file_name, t.created_at, t.updated_at,
-          t.completed_at, t.next_attempt_after, t.lease_token, t.lease_until
+          t.created_at,
+          t.completed_at, t.next_attempt_after, t.lease_token, t.lease_until, t.input
 `
 
 type FailTransferTaskParams struct {
@@ -388,7 +319,7 @@ func (q *Queries) FailTransferTask(ctx context.Context, arg FailTransferTaskPara
 		&i.ID,
 		&i.TenantID,
 		&i.AccountID,
-		&i.Channel,
+		&i.PlatformAdminID,
 		&i.Subject,
 		&i.Status,
 		&i.ContentType,
@@ -398,23 +329,21 @@ func (q *Queries) FailTransferTask(ctx context.Context, arg FailTransferTaskPara
 		&i.LastError,
 		&i.ArtifactRef,
 		&i.ArtifactSize,
-		&i.ArtifactContentType,
-		&i.ArtifactFileName,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.NextAttemptAfter,
 		&i.LeaseToken,
 		&i.LeaseUntil,
+		&i.Input,
 	)
 	return i, err
 }
 
 const getTransferTask = `-- name: GetTransferTask :one
-SELECT id, tenant_id, account_id, channel, subject, status, content_type, file_name,
+SELECT id, tenant_id, account_id, platform_admin_id, subject, status, content_type, file_name,
        attempt_count, max_attempts, last_error, artifact_ref, artifact_size,
-       artifact_content_type, artifact_file_name, created_at, updated_at,
-       completed_at, next_attempt_after, lease_token, lease_until
+       created_at,
+       completed_at, next_attempt_after, lease_token, lease_until, input
 FROM transfer_task
 WHERE (tenant_id = $1::bigint OR ($1::bigint = 0 AND tenant_id IS NULL))
   AND id = $2
@@ -432,7 +361,7 @@ func (q *Queries) GetTransferTask(ctx context.Context, arg GetTransferTaskParams
 		&i.ID,
 		&i.TenantID,
 		&i.AccountID,
-		&i.Channel,
+		&i.PlatformAdminID,
 		&i.Subject,
 		&i.Status,
 		&i.ContentType,
@@ -442,46 +371,98 @@ func (q *Queries) GetTransferTask(ctx context.Context, arg GetTransferTaskParams
 		&i.LastError,
 		&i.ArtifactRef,
 		&i.ArtifactSize,
-		&i.ArtifactContentType,
-		&i.ArtifactFileName,
 		&i.CreatedAt,
-		&i.UpdatedAt,
 		&i.CompletedAt,
 		&i.NextAttemptAfter,
 		&i.LeaseToken,
 		&i.LeaseUntil,
+		&i.Input,
 	)
 	return i, err
 }
 
-const listTransferTasks = `-- name: ListTransferTasks :many
-SELECT id, tenant_id, account_id, channel, subject, status, content_type, file_name,
+const listDueExportTasks = `-- name: ListDueExportTasks :many
+SELECT id, tenant_id, account_id, platform_admin_id, subject, status, content_type, file_name,
        attempt_count, max_attempts, last_error, artifact_ref, artifact_size,
-       artifact_content_type, artifact_file_name, created_at, updated_at,
-       completed_at, next_attempt_after, lease_token, lease_until
+       created_at,
+       completed_at, next_attempt_after, lease_token, lease_until, input
+FROM transfer_task
+WHERE subject = $1 AND status IN (1, 2, 3)
+  AND (CASE WHEN status = 2 THEN lease_until ELSE COALESCE(next_attempt_after, created_at) END) <= now()
+ORDER BY (CASE WHEN status = 2 THEN lease_until ELSE COALESCE(next_attempt_after, created_at) END), id
+LIMIT $2
+`
+
+type ListDueExportTasksParams struct {
+	Subject string `json:"subject"`
+	Limit   int32  `json:"limit"`
+}
+
+func (q *Queries) ListDueExportTasks(ctx context.Context, arg ListDueExportTasksParams) ([]TransferTask, error) {
+	rows, err := q.db.Query(ctx, listDueExportTasks, arg.Subject, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TransferTask{}
+	for rows.Next() {
+		var i TransferTask
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.AccountID,
+			&i.PlatformAdminID,
+			&i.Subject,
+			&i.Status,
+			&i.ContentType,
+			&i.FileName,
+			&i.AttemptCount,
+			&i.MaxAttempts,
+			&i.LastError,
+			&i.ArtifactRef,
+			&i.ArtifactSize,
+			&i.CreatedAt,
+			&i.CompletedAt,
+			&i.NextAttemptAfter,
+			&i.LeaseToken,
+			&i.LeaseUntil,
+			&i.Input,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTransferTasks = `-- name: ListTransferTasks :many
+SELECT id, tenant_id, account_id, platform_admin_id, subject, status, content_type, file_name,
+       attempt_count, max_attempts, last_error, artifact_ref, artifact_size,
+       created_at,
+       completed_at, next_attempt_after, lease_token, lease_until, input
 FROM transfer_task
 WHERE (tenant_id = $1::bigint OR ($1::bigint = 0 AND tenant_id IS NULL))
   AND account_id = $2
-  AND ($3::varchar = '' OR channel = $3::varchar)
-  AND ($4::varchar = '' OR status = $4::varchar)
+  AND ($3::smallint = 0 OR status = $3::smallint)
 ORDER BY created_at DESC
-LIMIT $6 OFFSET $5
+LIMIT $5 OFFSET $4
 `
 
 type ListTransferTasksParams struct {
-	TenantID   int64  `json:"tenant_id"`
-	AccountID  int64  `json:"account_id"`
-	Channel    string `json:"channel"`
-	Status     string `json:"status"`
-	PageOffset int32  `json:"page_offset"`
-	PageLimit  int32  `json:"page_limit"`
+	TenantID   int64 `json:"tenant_id"`
+	AccountID  int64 `json:"account_id"`
+	Status     int16 `json:"status"`
+	PageOffset int32 `json:"page_offset"`
+	PageLimit  int32 `json:"page_limit"`
 }
 
 func (q *Queries) ListTransferTasks(ctx context.Context, arg ListTransferTasksParams) ([]TransferTask, error) {
 	rows, err := q.db.Query(ctx, listTransferTasks,
 		arg.TenantID,
 		arg.AccountID,
-		arg.Channel,
 		arg.Status,
 		arg.PageOffset,
 		arg.PageLimit,
@@ -497,7 +478,7 @@ func (q *Queries) ListTransferTasks(ctx context.Context, arg ListTransferTasksPa
 			&i.ID,
 			&i.TenantID,
 			&i.AccountID,
-			&i.Channel,
+			&i.PlatformAdminID,
 			&i.Subject,
 			&i.Status,
 			&i.ContentType,
@@ -507,14 +488,12 @@ func (q *Queries) ListTransferTasks(ctx context.Context, arg ListTransferTasksPa
 			&i.LastError,
 			&i.ArtifactRef,
 			&i.ArtifactSize,
-			&i.ArtifactContentType,
-			&i.ArtifactFileName,
 			&i.CreatedAt,
-			&i.UpdatedAt,
 			&i.CompletedAt,
 			&i.NextAttemptAfter,
 			&i.LeaseToken,
 			&i.LeaseUntil,
+			&i.Input,
 		); err != nil {
 			return nil, err
 		}
@@ -531,7 +510,7 @@ WITH current_lease AS MATERIALIZED (
     SELECT owned.id, owned.lease_until
     FROM transfer_task AS owned
     WHERE (owned.tenant_id = $2::bigint OR ($2::bigint = 0 AND owned.tenant_id IS NULL)) AND owned.id = $3
-      AND owned.status = 'running' AND owned.lease_token = $4
+      AND owned.status = 2 AND owned.lease_token = $4
     FOR UPDATE OF owned
 )
 UPDATE transfer_task AS t

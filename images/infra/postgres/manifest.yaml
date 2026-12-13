@@ -22,6 +22,11 @@ upstream:
   image: library/postgres
   version: "19.0-alpine"
   digest: sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+  runtime_packages:
+    - busybox=1.37.0-r32
+    - busybox-binsh=1.37.0-r32
+    - ssl_client=1.37.0-r32
+    - libxml2=2.13.9-r5
   reuse_policy: security-thin-wrapper
   license: PostgreSQL
 private_delivery:
@@ -29,8 +34,11 @@ private_delivery:
   import_project: infra
 data_driven: false
 capabilities:
-  - relational-database
-  - rls-tenant-store
+  provides:
+    - name: relational-database
+      version: "1"
+    - name: rls-tenant-store
+      version: "1"
 env_keys:
   config:
     - PG_DATABASE

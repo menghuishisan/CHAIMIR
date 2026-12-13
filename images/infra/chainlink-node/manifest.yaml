@@ -80,11 +80,15 @@ secrets_required:
 data_driven: true
 capabilities:
   provides:
-    - oracle-service
-    - chainlink-node
+    - name: oracle-service
+      version: "1"
+    - name: chainlink-node
+      version: "1"
   requires:
-    - evm-json-rpc
-    - postgres-compatible
+    - name: evm-json-rpc
+      version: "1"
+    - name: postgres-compatible
+      version: "1"
   conflicts: []
   cardinality: one
   placement: sandbox
@@ -170,14 +174,14 @@ infra:
             protocol: TCP
   bindings:
     - name: execution_chain
-      capability: evm-json-rpc
+      capability: {name: evm-json-rpc, version: "1"}
       source_component: infra
       endpoint: rpc
       protocol: HTTP
       required_at_start: true
       config_binding: env:ETH_URL
     - name: database
-      capability: postgres-compatible
+      capability: {name: postgres-compatible, version: "1"}
       source_component: infra
       endpoint: postgres
       protocol: TCP

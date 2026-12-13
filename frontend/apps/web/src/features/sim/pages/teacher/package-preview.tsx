@@ -117,7 +117,7 @@ function PreviewBody({ review }: { review: SimPackageReview }) {
           label={simReviewResultLabel(review.result)}
         />
         <span className="font-mono text-xs tabular-nums text-ink-sub">
-          提交于 {formatDateTime(review.created_at)}
+          提交于 {formatDateTime(review.submitted_at)}
         </span>
       </div>
 

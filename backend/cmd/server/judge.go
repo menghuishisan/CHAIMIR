@@ -38,7 +38,7 @@ type JudgeModuleDeps struct {
 
 // RegisterJudgeModule 装配评测服务、路由、订阅与周期任务声明。
 func RegisterJudgeModule(addTasks func(...background.Task), deps JudgeModuleDeps) (*judge.Service, error) {
-	store := judge.NewStore(deps.Database)
+	store := judge.NewStore(deps.Database, deps.Sandbox)
 	svc, err := judge.NewService(judge.ServiceDeps{
 		Store:    store,
 		IDs:      deps.IDs,

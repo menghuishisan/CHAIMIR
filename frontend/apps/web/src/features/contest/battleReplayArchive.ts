@@ -61,7 +61,7 @@ export function parseBattleReplayArchive(text: string): BattleReplayArchive {
     source_ref: readString(raw.source_ref),
     initial_state: {
       contest_id: readSnowflakeID(initial.contest_id),
-      problem_id: readSnowflakeID(initial.problem_id),
+      problem_seq: readPositiveInt32(initial.problem_seq),
       battle_rule: battleRule,
       entry_a: entryA,
       entry_b: entryB,
@@ -162,6 +162,12 @@ function readPositiveInteger(value: unknown): number {
   const number = readFiniteNumber(value)
   if (Number.isInteger(number) && number > 0) return number
   throw new Error('轨迹归档里的序号格式不正确。')
+}
+
+function readPositiveInt32(value: unknown): number {
+  const number = readPositiveInteger(value)
+  if (number <= 2_147_483_647) return number
+  throw new Error('轨迹归档里的题目序号超出范围。')
 }
 
 function readOptionalObject(value: unknown): Record<string, unknown> | undefined {

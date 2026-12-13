@@ -1,5 +1,5 @@
 import { ApiClient, encodePathSegment } from '../client'
-import type { AdminScope, AlertLevel, AlertStatus, BackupStatus } from '../constants/admin'
+import type { AlertLevel, AlertStatus, BackupStatus } from '../constants/admin'
 import type { PaginatedResponse } from '../types/common'
 import type {
   AlertEvent,
@@ -41,8 +41,8 @@ export class AdminApi {
   async exportAudit(params?: AuditQueryParams): Promise<TransferTask> {
     return this.client.get('/admin/audit/export', params)
   }
-  async listAlertRules(params?: { scope?: AdminScope }): Promise<AlertRule[]> {
-    return this.client.get('/admin/alert-rules', params)
+  async listAlertRules(): Promise<AlertRule[]> {
+    return this.client.get('/admin/alert-rules')
   }
   async createAlertRule(data: AlertRuleRequest): Promise<AlertRule> {
     return this.client.post('/admin/alert-rules', data)
