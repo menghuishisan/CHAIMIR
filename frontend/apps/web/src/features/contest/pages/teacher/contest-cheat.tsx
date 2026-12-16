@@ -21,13 +21,13 @@ import {
   Empty,
   FormField,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   DataPanel,
   PageBody,
   PageSection,
@@ -166,14 +166,7 @@ export function ContestCheat({ contest, problems, readOnly = false }: ContestChe
         ) : null}
         <DataPanel
           label="违规处理记录"
-          footer={
-            <Pagination
-              page={records.page}
-              pageSize={records.pageSize}
-              total={records.total}
-              onPageChange={records.setPage}
-            />
-          }
+          footer={<Pagination {...records.pagination} />}
         >
           <ResourceState
             resource={records}
@@ -236,7 +229,7 @@ function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardPro
   const [searching, setSearching] = useState(false)
   const searchSequence = useRef(0)
   const thresholdValue = Number(threshold)
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     problemSeq: problemSeq === '' ? '请选择要查重的赛题' : null,
     threshold: !Number.isFinite(thresholdValue) || thresholdValue <= 0 || thresholdValue >= 1
       ? '相似度阈值需要在 0 与 1 之间,例如 0.8'
@@ -263,7 +256,7 @@ function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardPro
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
       if (readOnly) return
-      if (!validate()) return
+      if (!validateSubmit()) return
       const sequence = ++searchSequence.current
       setSuspects(undefined)
       setSearchError(undefined)
@@ -283,7 +276,7 @@ function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardPro
         if (sequence === searchSequence.current) setSearching(false)
       }
     },
-    [codeHash, contest.id, problemSeq, readOnly, thresholdValue, validate]
+    [codeHash, contest.id, problemSeq, readOnly, thresholdValue, validateSubmit]
   )
 
   return (
@@ -307,7 +300,7 @@ function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardPro
           skeleton={<Skeleton variant="line" lines={3} />}
         >
           {() => (
-            <form onSubmit={search} noValidate className="flex flex-col gap-4">
+            <form ref={validationRef} onSubmit={search} noValidate className="flex flex-col gap-4">
               <FormField label="赛题" htmlFor="cheat-problem" required error={errors.problemSeq}>
                 <Select
                   id="cheat-problem"
@@ -315,7 +308,6 @@ function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardPro
                   value={problemSeq}
                   placeholder="选择赛题"
                   disabled={readOnly}
-                  invalid={Boolean(errors.problemSeq)}
                   onValueChange={(value) => {
                     clearSearch()
                     setProblemSeq(value)
@@ -357,7 +349,6 @@ function SuspectsCard({ contest, problems, readOnly, onHandle }: SuspectsCardPro
                   step="0.05"
                   value={threshold}
                   disabled={readOnly}
-                  invalid={Boolean(errors.threshold)}
                   onChange={(event) => {
                     clearSearch()
                     setThreshold(event.target.value)
@@ -459,7 +450,7 @@ function CheatRecordModal({ contest, sourceRef, onClose, onSaved }: CheatRecordM
   )
 
   const actionValue = Number(action) as CheatAction
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     team: teamId === '' ? '请选择要处理的队伍' : null,
     note: note.trim() === '' ? '请写下判定依据,处理记录会留档并计入审计' : null,
     penalty: actionValue === CheatAction.PENALTY && (
@@ -470,7 +461,7 @@ function CheatRecordModal({ contest, sourceRef, onClose, onSaved }: CheatRecordM
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (submitting || !validate()) return
+      if (submitting || !validateSubmit()) return
       const penalty = Number(penaltyScore)
       setFormError(undefined)
       setSubmitting(true)
@@ -494,20 +485,20 @@ function CheatRecordModal({ contest, sourceRef, onClose, onSaved }: CheatRecordM
         setSubmitting(false)
       }
     },
-    [actionValue, contest.id, note, onSaved, penaltyScore, sourceRef, submitting, teamId, type, validate]
+    [actionValue, contest.id, note, onSaved, penaltyScore, sourceRef, submitting, teamId, type, validateSubmit]
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>登记违规处理</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>登记违规处理</DialogTitle>
+          <DialogDescription>
             处理结果会记入审计并影响榜单。请先确认证据充分,再选择处理方式。
-          </ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <ResourceState
               resource={ladder}
               emptyIcon={Trophy}
@@ -527,7 +518,6 @@ function CheatRecordModal({ contest, sourceRef, onClose, onSaved }: CheatRecordM
                     id="cheat-team"
                     options={teamOptions}
                     value={teamId}
-                    invalid={Boolean(errors.team)}
                     onBlur={() => validate(['team'])}
                     placeholder={teamOptions.length > 0 ? '选择队伍' : '暂无上榜队伍'}
                     disabled={teamOptions.length === 0}
@@ -537,7 +527,7 @@ function CheatRecordModal({ contest, sourceRef, onClose, onSaved }: CheatRecordM
               )}
             </ResourceState>
 
-            <FormField label="违规类型" required>
+            <FormField group label="违规类型" required>
               <SegmentedControl
                 aria-label="违规类型"
                 options={CHEAT_TYPES.map((item) => ({
@@ -549,7 +539,7 @@ function CheatRecordModal({ contest, sourceRef, onClose, onSaved }: CheatRecordM
               />
             </FormField>
 
-            <FormField label="处理方式" required helper={ACTION_HINTS[actionValue]}>
+            <FormField group label="处理方式" required helper={ACTION_HINTS[actionValue]}>
               <SegmentedControl
                 aria-label="处理方式"
                 options={CHEAT_ACTIONS.map((item) => ({
@@ -568,7 +558,6 @@ function CheatRecordModal({ contest, sourceRef, onClose, onSaved }: CheatRecordM
                   type="number"
                   min="1"
                   value={penaltyScore}
-                  invalid={Boolean(errors.penalty)}
                   onBlur={() => validate(['penalty'])}
                   onChange={(event) => setPenaltyScore(event.target.value)}
                 />
@@ -585,7 +574,6 @@ function CheatRecordModal({ contest, sourceRef, onClose, onSaved }: CheatRecordM
               <Textarea
                 id="cheat-note"
                 value={note}
-                invalid={Boolean(errors.note)}
                 onBlur={() => validate(['note'])}
                 rows={4}
                 onChange={(event) => setNote(event.target.value)}
@@ -597,8 +585,8 @@ function CheatRecordModal({ contest, sourceRef, onClose, onSaved }: CheatRecordM
             ) : null}
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
@@ -609,9 +597,9 @@ function CheatRecordModal({ contest, sourceRef, onClose, onSaved }: CheatRecordM
             >
               确认登记
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }

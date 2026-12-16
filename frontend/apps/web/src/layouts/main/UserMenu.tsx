@@ -14,6 +14,7 @@ import {
   cn,
 } from '@chaimir/ui'
 import { api } from '../../app/api'
+import { useShellOverlay } from '../../hooks/shellNavigation'
 import { useSession } from '../../components/RoleGuard'
 import { clearLoginTokens } from '../../utils/authSession'
 import { errorDiagnostics } from '../../utils/userFacingError'
@@ -32,6 +33,7 @@ export interface UserMenuProps {
  */
 export function UserMenu({ profilePath, loginPath }: UserMenuProps) {
   const navigate = useNavigate()
+  const { open, onOpenChange, onCloseAutoFocus } = useShellOverlay()
   const { me } = useSession()
   const [signingOut, setSigningOut] = useState(false)
   const account = me.account
@@ -57,12 +59,11 @@ export function UserMenu({ profilePath, loginPath }: UserMenuProps) {
   }, [loginPath, navigate, signingOut])
 
   return (
-    <Menu>
+    <Menu open={open} onOpenChange={onOpenChange}>
       <MenuTrigger
         className={cn(
           'pressable flex max-w-56 items-center gap-2 rounded-md px-2 py-1.5 text-left',
           'text-on-dark hover:bg-dark-elevated',
-          'outline-hidden focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
         )}
         aria-label={`当前账号 ${account.name},展开账号菜单`}
       >
@@ -81,7 +82,7 @@ export function UserMenu({ profilePath, loginPath }: UserMenuProps) {
         <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-on-dark-sub" />
       </MenuTrigger>
 
-      <MenuContent align="end" className="min-w-52 max-w-72">
+      <MenuContent align="end" className="w-52" onCloseAutoFocus={onCloseAutoFocus}>
         {/* 菜单顶部:姓名、角色、学校(设计 §7.8);一个手机号可以属于多所学校,写明这次登录的是哪所 */}
         <MenuLabel className="flex flex-col gap-0.5">
           <span className="truncate text-sm font-medium text-ink">

@@ -3,6 +3,7 @@ package experiment
 import (
 	"fmt"
 	"maps"
+	"slices"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
@@ -23,46 +24,32 @@ func teacherComponentConfigDTOFromModel(cfg ComponentConfig) TeacherComponentCon
 		Stages:      cloneStageConfigs(cfg.Stages),
 	}
 	for _, env := range cfg.Envs {
-		spec := env.CompositionSnapshot.Spec
-		out.Envs = append(out.Envs, TeacherEnvComponentDTO{
-			ID:       env.ID,
-			Runtimes: cloneRuntimeRefs(spec.Runtimes),
-
-			Infra:                    cloneComponentRefs(spec.Infra),
-			Tools:                    cloneComponentRefs(spec.Tools),
-			Links:                    cloneCompositionLinks(spec.Links),
-			AccessProfile:            spec.AccessProfile,
-			ResourceProfile:          maps.Clone(spec.ResourceProfile),
-			NetworkProfile:           maps.Clone(spec.NetworkProfile),
-			InitAssets:               cloneCompositionInitAssets(spec.InitAssets),
-			InitChainSteps:           cloneCompositionChainSteps(spec.InitChainSteps),
-			InitCodeRef:              env.InitCodeRef,
-			InitScriptRef:            env.InitScriptRef,
-			KeepAlive:                env.KeepAlive,
-			SnapshotEnabled:          env.SnapshotEnabled,
-			KeepAliveMinutes:         env.KeepAliveMinutes,
-			SnapshotRetentionMinutes: env.SnapshotRetentionMinutes,
-			CompositionDigest:        env.CompositionSnapshot.Digest,
-		})
+		out.Envs = append(out.Envs, TeacherEnvComponentDTO{EnvComponentRequest: env.declaration(), CompositionDigest: env.CompositionSnapshot.Digest})
 	}
 	return out
 }
 
-// cloneCompositionInitAssets 返回教师可见的组合材料声明副本,学生投影不会调用该函数。
-func cloneCompositionInitAssets(items []contracts.CompositionInitAsset) []contracts.CompositionInitAsset {
-	if len(items) == 0 {
-		return nil
+// 发布校验和教师回显共用同一份冻结声明，初始化引用与保留策略由实验提供。
+func (env EnvComponent) declaration() EnvComponentRequest {
+	spec := env.CompositionSnapshot.Spec
+	return EnvComponentRequest{
+		ID:                       env.ID,
+		Runtimes:                 cloneRuntimeRefs(spec.Runtimes),
+		Infra:                    cloneComponentRefs(spec.Infra),
+		Tools:                    cloneComponentRefs(spec.Tools),
+		Links:                    cloneCompositionLinks(spec.Links),
+		AccessProfile:            spec.AccessProfile,
+		ResourceProfile:          maps.Clone(spec.ResourceProfile),
+		NetworkProfile:           maps.Clone(spec.NetworkProfile),
+		InitAssets:               slices.Clone(spec.InitAssets),
+		InitChainSteps:           slices.Clone(spec.InitChainSteps),
+		InitCodeRef:              env.InitCodeRef,
+		InitScriptRef:            env.InitScriptRef,
+		KeepAlive:                env.KeepAlive,
+		SnapshotEnabled:          env.SnapshotEnabled,
+		KeepAliveMinutes:         env.KeepAliveMinutes,
+		SnapshotRetentionMinutes: env.SnapshotRetentionMinutes,
 	}
-	return append([]contracts.CompositionInitAsset(nil), items...)
-}
-
-func cloneCompositionChainSteps(items []contracts.CompositionChainStep) []contracts.CompositionChainStep {
-	if len(items) == 0 {
-		return nil
-	}
-	out := make([]contracts.CompositionChainStep, len(items))
-	copy(out, items)
-	return out
 }
 
 // applyStudentProgress 把本人进度合并到学生实验列表(返回新切片,不改动传入的列表);没开始过的实验不带进度。
@@ -232,11 +219,7 @@ func reportGrade(item ExperimentReport) (*float64, string) {
 
 // sandboxRefFromContract 提取 M2 沙箱摘要中工作台需要的稳定字段。
 func sandboxRefFromContract(componentID string, info contracts.SandboxInfo) SandboxRef {
-	tools := make([]SandboxToolDTO, 0, len(info.ToolAccess))
-	for _, tool := range info.ToolAccess {
-		tools = append(tools, SandboxToolDTO{Code: tool.ToolCode, Kind: tool.Kind, Endpoint: tool.Endpoint, Status: tool.Status})
-	}
-	return SandboxRef{ComponentID: componentID, SandboxID: ids.ID(info.SandboxID), RuntimeInstances: append([]string{}, info.RuntimeInstances...), Tools: tools}
+	return SandboxRef{ComponentID: componentID, SandboxID: ids.ID(info.SandboxID), RuntimeInstances: append([]string{}, info.RuntimeInstances...)}
 }
 
 // simRefFromContract 提取 M4 仿真摘要中工作台需要的稳定字段。
@@ -244,7 +227,7 @@ func simRefFromContract(componentID string, info contracts.SimSessionInfo) SimSe
 	return SimSessionRef{ComponentID: componentID, SessionID: ids.ID(info.SessionID), PackageCode: info.PackageCode, Version: info.Version, Compute: info.Compute}
 }
 
-// scoreSnapshotFromInstance 转换 M7 得分快照为跨模块只读契约。
-func scoreSnapshotFromInstance(item ExperimentInstance) contracts.ExperimentScoreSnapshot {
-	return contracts.ExperimentScoreSnapshot{TenantID: item.TenantID, ExperimentID: item.ExperimentID, InstanceID: item.ID, StudentID: item.OwnerAccountID, Score: item.Score}
+// scoreSnapshotDTOFromInstance 转换实例为得分接口响应。
+func scoreSnapshotDTOFromInstance(item ExperimentInstance) ExperimentScoreSnapshotDTO {
+	return ExperimentScoreSnapshotDTO{TenantID: item.TenantID, ExperimentID: item.ExperimentID, InstanceID: item.ID, StudentID: item.OwnerAccountID, Score: item.Score}
 }

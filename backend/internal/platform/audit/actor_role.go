@@ -5,8 +5,8 @@ import (
 	"slices"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 const (
@@ -14,14 +14,8 @@ const (
 	ActorRoleSystem int16 = 5
 )
 
-// IdentityReader 是解析审计主体时所需的最小只读身份契约。
-type IdentityReader interface {
-	// GetAccount 读取指定账号摘要,用于确定审计角色。
-	GetAccount(context.Context, int64, int64) (contracts.AccountInfo, error)
-}
-
 // ResolveActor 从服务端身份上下文与账号摘要解析操作者 ID 和审计角色。
-func ResolveActor(ctx context.Context, identity IdentityReader) (int64, int16, error) {
+func ResolveActor(ctx context.Context, identity contracts.AccountReader) (int64, int16, error) {
 	id, ok := tenant.FromContext(ctx)
 	if !ok {
 		return 0, 0, apperr.ErrUnauthorized
@@ -32,12 +26,15 @@ func ResolveActor(ctx context.Context, identity IdentityReader) (int64, int16, e
 	if id.IsPlatform {
 		return id.AccountID, contracts.RoleNumPlatformAdmin, nil
 	}
-	if identity == nil {
+	if id.TenantID <= 0 || id.AccountID <= 0 || identity == nil {
 		return 0, 0, apperr.ErrAuditActorResolveFailed
 	}
 	account, err := identity.GetAccount(ctx, id.TenantID, id.AccountID)
 	if err != nil {
 		return 0, 0, apperr.ErrAuditActorResolveFailed.WithCause(err)
+	}
+	if account.TenantID != id.TenantID || account.AccountID != id.AccountID {
+		return 0, 0, apperr.ErrAuditActorResolveFailed
 	}
 	return id.AccountID, ActorRoleFromAccount(account), nil
 }

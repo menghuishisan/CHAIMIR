@@ -32,7 +32,9 @@ type SimModuleDeps struct {
 	WSHub           *ws.Hub
 	EventBus        eventbus.Bus
 	Auth            *auth.Manager
-	Roles           contracts.IdentityService
+	Roles           contracts.AccountRoleReader
+	Identity        contracts.SimulationIdentity
+	AuditAccounts   contracts.AccountReader
 	BackendAdapters sim.BackendRegistry
 }
 
@@ -46,8 +48,9 @@ func RegisterSimModule(addTasks func(...background.Task), deps SimModuleDeps) (*
 		Storage:         deps.Storage,
 		FileService:     deps.FileService,
 		Audit:           deps.Audit,
-		Identity:        deps.Roles,
-		WSHub:           deps.WSHub,
+		AuditAccounts:   deps.AuditAccounts,
+		Identity:        deps.Identity,
+		RetainSessions:  deps.WSHub.RetainScopeSessions,
 		EventBus:        deps.EventBus,
 		BackendAdapters: deps.BackendAdapters,
 		SimBackend:      deps.SimBackend,
@@ -55,7 +58,7 @@ func RegisterSimModule(addTasks func(...background.Task), deps SimModuleDeps) (*
 	if err != nil {
 		return nil, err
 	}
-	if err := sim.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles); err != nil {
+	if err := sim.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles, deps.WSHub); err != nil {
 		return nil, err
 	}
 	if err := sim.RegisterEventSubscriptions(svc); err != nil {

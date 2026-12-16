@@ -1,22 +1,26 @@
 package notify
 
 import (
+	"context"
+	"strings"
+
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
+	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 
 	"github.com/gin-gonic/gin"
 )
 
 // RegisterRoutes 注册通知模块 HTTP API。
-func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.IdentityService) error {
-	if r == nil || svc == nil || authn == nil {
+func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.AccountRoleReader, logins contracts.RealtimeLoginReader, hub *ws.Hub) error {
+	if r == nil || svc == nil || roles == nil || logins == nil || hub == nil || authn == nil {
 		return apperr.ErrHTTPServiceMissing
 	}
-	api := notifyAPI{svc: svc}
+	api := notifyAPI{hub: hub, logins: logins, svc: svc}
 	g := r.Group("/api/v1/notify")
 	user := g.Group("", authn.Middleware(), auth.RequireTenantAnyRole(roles, contracts.RoleStudent, contracts.RoleTeacher, contracts.RoleSchoolAdmin))
 	announcementReader := g.Group("", authn.Middleware(), auth.RequirePlatformOrAnyRole(roles, contracts.RoleStudent, contracts.RoleTeacher, contracts.RoleSchoolAdmin))
@@ -37,20 +41,23 @@ func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles cont
 	return nil
 }
 
-type notifyAPI struct{ svc *Service }
+type notifyAPI struct {
+	logins contracts.RealtimeLoginReader
+	hub    *ws.Hub
+	svc    *Service
+}
 
 func (a notifyAPI) inbox(c *gin.Context) {
 	page, size, ok := httpx.Page(c)
 	if !ok {
 		return
 	}
-	var isRead *bool
-	if raw := c.Query("is_read"); raw == "true" || raw == "false" {
-		v := raw == "true"
-		isRead = &v
+	isRead, ok := httpx.QueryBool(c, "is_read")
+	if !ok {
+		return
 	}
 	items, total, facets, err := a.svc.Inbox(c.Request.Context(), isRead, c.Query("type"), page, size)
-	httpx.WritePageWithFacets(c, items, total, page, size, facets.Map(), err)
+	httpx.WritePageWithFacets(c, items, total, page, size, facets, err)
 }
 
 func (a notifyAPI) unread(c *gin.Context) {
@@ -136,7 +143,7 @@ func (a notifyAPI) send(c *gin.Context) {
 func serviceTenantMatches(c *gin.Context, bodyTenantID int64) bool {
 	tenantID, err := tenant.RequireServiceTenant(c.Request.Context())
 	if err != nil || bodyTenantID != tenantID {
-		httpx.Write(c, struct{}{}, apperr.ErrServiceUnauthorized)
+		response.Fail(c, apperr.ErrServiceUnauthorized)
 		return false
 	}
 	return true
@@ -144,10 +151,48 @@ func serviceTenantMatches(c *gin.Context, bodyTenantID int64) bool {
 
 func (a notifyAPI) websocket(c *gin.Context) {
 	sessionID := auth.AccessSessionID(c)
-	err := a.svc.hub.ServeInteractive(c.Writer, c.Request, func(conn *ws.Conn) error {
-		return a.svc.HandleSubscribe(conn.Context(), conn, sessionID)
+	err := a.hub.ServeInteractive(c.Writer, c.Request, func(conn *ws.Conn) error {
+		return a.subscribe(conn, sessionID)
 	})
 	if err != nil {
 		httpx.Write(c, struct{}{}, apperr.ErrNotifyChannelUnavailable.WithCause(err))
+	}
+}
+
+func (a notifyAPI) subscribe(conn *ws.Conn, sessionID int64) error {
+	ctx := conn.Context()
+	id, err := tenant.RequireTenantUser(ctx)
+	if err != nil {
+		return err
+	}
+	loginID, err := a.logins.ResolveRealtimeLogin(ctx, id.TenantID, id.AccountID, sessionID)
+	if err != nil {
+		return err
+	}
+	if err := conn.BindAuthorizedSession(ws.SessionKey{TenantID: id.TenantID, AccountID: id.AccountID, LoginID: loginID}, func(ctx context.Context) error {
+		return a.logins.ValidateRealtimeLogin(ctx, id.TenantID, id.AccountID, loginID)
+	}); err != nil {
+		return apperr.ErrNotifyChannelUnavailable.WithCause(err)
+	}
+	inbox := personalNotifyTopic(id.TenantID, id.AccountID)
+	if err := conn.Subscribe([]string{inbox}, map[string]string{"type": "ready", "inbox_topic": inbox}); err != nil {
+		return apperr.ErrNotifyChannelUnavailable.WithCause(err)
+	}
+	for {
+		var msg SubscribeMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			return err
+		}
+		if strings.TrimSpace(msg.Action) != "subscribe" || len(msg.Topics) == 0 {
+			return apperr.ErrNotifySubscribeInvalid
+		}
+		for _, topic := range msg.Topics {
+			if err := a.svc.authorizeTopic(ctx, id, topic); err != nil {
+				return err
+			}
+		}
+		if err := conn.Subscribe(msg.Topics, map[string]any{"type": "subscribed", "topics": msg.Topics}); err != nil {
+			return apperr.ErrNotifyChannelUnavailable.WithCause(err)
+		}
 	}
 }

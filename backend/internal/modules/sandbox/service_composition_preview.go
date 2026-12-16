@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 )
 
 // PreviewComposition 在同一目录事务内校验选择、展开依赖并生成可明确选择的连接。
@@ -16,9 +16,12 @@ func (s *Service) PreviewComposition(ctx context.Context, req CompositionPreview
 	if err := contracts.ValidateCompositionRuntimeSelection(req.Runtimes); err != nil {
 		return CompositionPreviewResponse{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
 	}
+	if _, err := newWorkspaceSpec(s.cfg); err != nil {
+		return CompositionPreviewResponse{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
+	}
 	var out CompositionPreviewResponse
 	err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		catalog, err := loadCompositionCatalog(ctx, tx, contracts.SandboxCompositionSpec{
+		catalog, err := loadCompositionCatalog(ctx, tx, s.cfg, contracts.SandboxCompositionSpec{
 			Runtimes: req.Runtimes,
 			Infra:    req.Infra, Tools: req.Tools, Links: req.Links,
 		})

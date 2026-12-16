@@ -3,16 +3,15 @@
  * 无可见文字,类型上强制要求 aria-label(无障碍铁律);
  * 变体 ghost / outline / on-dark,尺寸 sm/md,按压反馈走 pressable。
  */
-import { forwardRef } from "react";
-import type { ButtonHTMLAttributes } from "react";
+import type { ComponentPropsWithRef } from "react";
 import { cva, type VariantProps } from "class-variance-authority";
 import type { LucideIcon } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { Icon, type IconSize } from "../../lib/icon";
 
-/** 变体与尺寸样式(方形等宽高,图标居中;hit-target 把命中区扩到 44×44 达标) */
+/** 图标按钮在触屏用实际盒尺寸，避免覆盖旁边的操作。 */
 const iconButtonVariants = cva(
-  "hit-target pressable inline-flex shrink-0 select-none items-center justify-center rounded-md focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50",
+  "pressable inline-flex pointer-coarse:min-h-11 pointer-coarse:min-w-11 shrink-0 select-none items-center justify-center rounded-md disabled:pointer-events-none disabled:opacity-50",
   {
     variants: {
       variant: {
@@ -33,7 +32,7 @@ const iconButtonVariants = cva(
 const ICON_SIZE_BY_BUTTON: Record<"sm" | "md", IconSize> = { sm: "sm", md: "md" };
 
 export interface IconButtonProps
-  extends ButtonHTMLAttributes<HTMLButtonElement>,
+  extends ComponentPropsWithRef<"button">,
     VariantProps<typeof iconButtonVariants> {
   /** 无障碍名称:纯图标按钮必填,读屏用户依赖它理解用途 */
   "aria-label": string;
@@ -41,18 +40,17 @@ export interface IconButtonProps
   icon: LucideIcon;
 }
 
-export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(function IconButton(
-  { className, variant, size, icon, type = "button", ...rest },
-  ref,
-) {
+export function IconButton({
+  children, className, variant, size, icon, type = "button", ...rest
+}: IconButtonProps) {
   return (
     <button
-      ref={ref}
       type={type}
       className={cn(iconButtonVariants({ variant, size }), className)}
       {...rest}
     >
       <Icon icon={icon} size={ICON_SIZE_BY_BUTTON[size ?? "md"]} />
+      {children}
     </button>
   );
-});
+}

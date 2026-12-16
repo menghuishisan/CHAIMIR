@@ -1,4 +1,4 @@
-// sim service_contract 文件实现 M4 对业务模块开放的会话、回放与检查点契约。
+// sim service_contract 实现 M4 的业务会话绑定、授权与回收。
 package sim
 
 import (
@@ -8,8 +8,9 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/tenant"
 )
 
 // ValidatePackage 供业务发布前检查锁定包版本，不产生执行资源。
@@ -81,31 +82,25 @@ func (s *Service) CreateBoundSession(ctx context.Context, req contracts.SimCreat
 	return out, nil
 }
 
-// GetReplay 返回可复现的 seed、参数与操作序列。
-func (s *Service) GetReplay(ctx context.Context, tenantID, sessionID int64) (contracts.SimReplayInfo, error) {
-	session, actions, err := s.loadReplay(ctx, tenantID, sessionID)
+func (s *Service) destroySession(ctx context.Context, sessionID int64) error {
+	tenantID, err := tenant.RequireServiceTenant(ctx)
 	if err != nil {
-		return contracts.SimReplayInfo{}, err
+		return err
 	}
-	return replayToContract(session, actions), nil
-}
-
-// DestroySession 回收单个仿真会话,并强制来源标识与目标会话一致。
-func (s *Service) DestroySession(ctx context.Context, req contracts.SimDestroySessionRequest) error {
-	req.SourceRef = strings.TrimSpace(req.SourceRef)
-	if req.TenantID <= 0 || req.SessionID <= 0 || !auth.ValidSourceRef(req.SourceRef) {
-		return apperr.ErrSimSessionInvalid
-	}
-	if !auth.ServiceSourceRefAuthorized(ctx, req.SourceRef) {
+	sourceRef, ok := auth.ServiceSourceRefFromContext(ctx)
+	if !ok {
 		return apperr.ErrServiceUnauthorized
 	}
+	if sessionID <= 0 || !auth.ValidSourceRef(sourceRef) {
+		return apperr.ErrSimSessionInvalid
+	}
 	var archived Session
-	if err := s.store.TenantTx(ctx, req.TenantID, func(ctx context.Context, tx TxStore) error {
-		session, err := tx.GetSession(ctx, req.TenantID, req.SessionID)
+	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		session, err := tx.GetSession(ctx, tenantID, sessionID)
 		if err != nil {
 			return lookupError(err, apperr.ErrSimSessionNotFound, apperr.ErrSimSessionQueryFailed)
 		}
-		if session.SourceRef != req.SourceRef {
+		if session.SourceRef != sourceRef {
 			return apperr.ErrServiceUnauthorized
 		}
 		if session.Status == SessionArchived {
@@ -113,16 +108,16 @@ func (s *Service) DestroySession(ctx context.Context, req contracts.SimDestroySe
 		} else if session.Status != SessionAvailable {
 			return apperr.ErrSimSessionStateInvalid
 		} else {
-			archived, err = tx.ArchiveSession(ctx, req.TenantID, req.SessionID)
+			archived, err = tx.ArchiveSession(ctx, tenantID, sessionID)
 			if err != nil {
 				return apperr.ErrSimSessionStateInvalid.WithCause(err)
 			}
 		}
-		return s.writeSystemAudit(ctx, req.TenantID, "sim.session.archive", "sim_session", archived.ID, map[string]any{"source_ref": archived.SourceRef})
+		return s.writeSystemAudit(ctx, tenantID, "sim.session.archive", "sim_session", archived.ID, map[string]any{"source_ref": archived.SourceRef})
 	}); err != nil {
 		return err
 	}
-	return s.releaseBackendSessions(ctx, req.TenantID, []Session{archived})
+	return s.releaseBackendSessions(ctx, tenantID, []Session{archived})
 }
 
 // UpdateSessionAuthorizedAccounts 原子替换仿真会话共享账号,并精确关闭已撤销账号的在线流。

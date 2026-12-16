@@ -11,9 +11,9 @@ import (
 	"uuid"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/textx"
 )

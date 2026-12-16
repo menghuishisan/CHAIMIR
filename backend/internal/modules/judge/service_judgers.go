@@ -9,14 +9,13 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/contracts/chainassert"
+	"chaimir/internal/contracts/resultsafety"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/jsonx"
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/chainassert"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/jsonvalue"
-	"chaimir/pkg/privacy"
-	"chaimir/pkg/question"
 )
 
 // executeJudgerStrategy 执行不需要容器命令的后端内置判题策略。
@@ -358,13 +357,11 @@ func snapshotExpectationForJudger(typ int16, expectation map[string]any) (map[st
 	maps.Copy(out, expectation)
 	switch typ {
 	case JudgerTypeTheoryQuestion:
-		definition, err := question.Decode(out, true)
-		if err != nil || !definition.Automatic() {
+		definition, err := contracts.DecodeTheoryKey(out)
+		if err != nil || definition.Kind == contracts.TheoryShortAnswer {
 			return nil, apperr.ErrJudgerConfigInvalid.WithCause(err)
 		}
-		snapshot := definition.Face()
-		snapshot["answer"] = out["answer"]
-		return snapshot, nil
+		return definition.Expectation(), nil
 	case JudgerTypeFlag:
 		hash := strings.TrimSpace(jsonx.StringFromAny(out["flag_hash"]))
 		if !pkgcrypto.ValidSHA256Hex(hash) {
@@ -536,7 +533,7 @@ func containsSensitiveExpectationMaterial(v any) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return privacy.ContainsResultSensitiveText(string(raw)), nil
+	return resultsafety.ContainsResultSensitiveText(string(raw)), nil
 }
 
 // flagActualText 返回用户向 flag 判题实际状态。

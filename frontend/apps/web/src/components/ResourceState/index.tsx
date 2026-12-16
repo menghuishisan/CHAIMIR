@@ -1,12 +1,13 @@
 import type { ReactNode } from 'react'
 import { RefreshCw, type LucideIcon } from 'lucide-react'
-import { Button, Empty, Skeleton, cn } from '@chaimir/ui'
+import { Button, Empty, Skeleton, cn, type ButtonProps } from '@chaimir/ui'
 import type { AsyncResourceState } from '../../hooks/useAsyncResource'
+import { handOffRemovedFocus } from '../../utils/handOffRemovedFocus'
 import { RESOURCE_LOAD_FAILED_MESSAGE, traceHintText } from '../../utils/userFacingError'
 
 export interface ResourceStateProps<T> {
   /** 只消费资源展示状态,刷新次数由列表与统计自行绑定。 */
-  resource: Pick<AsyncResourceState<T>, 'status' | 'data' | 'error' | 'reload'>
+  resource: Pick<AsyncResourceState<T>, 'status' | 'data' | 'error' | 'reload' | 'retrying'>
   /** 空态图标(Lucide) */
   emptyIcon: LucideIcon
   /** 空态标题:说明这里本该有什么 */
@@ -71,13 +72,36 @@ const ERROR_SURFACE = {
   immersive: { layout: 'gap-2 py-3', message: 'text-sm text-on-dark' },
 }
 
+type RetryResource = Pick<AsyncResourceState<unknown>, 'reload' | 'retrying'>
+
 interface ResourceErrorProps {
-  resource: Pick<AsyncResourceState<unknown>, 'error' | 'reload'>
+  resource: RetryResource & Pick<AsyncResourceState<unknown>, 'error'>
   surface?: keyof typeof ERROR_SURFACE
 }
 
-/** ResourceError 展示读取失败原因、服务端报障编号和重试入口。 */
-export function ResourceError({ resource: { error, reload }, surface = 'page' }: ResourceErrorProps) {
+export function ResourceRetry({
+  resource,
+  children = '重新加载',
+  leftIcon = RefreshCw,
+  variant = 'outline',
+  size,
+}: Pick<ButtonProps, 'children' | 'leftIcon' | 'variant' | 'size'> & { resource: RetryResource }) {
+  return (
+    <Button
+      ref={handOffRemovedFocus}
+      loading={resource.retrying}
+      variant={variant}
+      size={size}
+      leftIcon={leftIcon}
+      onClick={resource.reload}
+    >
+      {children}
+    </Button>
+  )
+}
+
+export function ResourceError({ resource, surface = 'page' }: ResourceErrorProps) {
+  const { error } = resource
   const onDark = surface === 'immersive'
   const style = ERROR_SURFACE[surface]
   const traceId = error?.traceId
@@ -91,14 +115,7 @@ export function ResourceError({ resource: { error, reload }, surface = 'page' }:
       {traceId ? (
         <p className={'break-all font-mono text-xs ' + (onDark ? 'text-on-dark-sub' : 'text-ink-sub')}>{traceHintText(traceId)}</p>
       ) : null}
-      <Button
-        variant={onDark ? 'on-dark' : 'outline'}
-        size={surface === 'compact' ? 'sm' : undefined}
-        leftIcon={RefreshCw}
-        onClick={reload}
-      >
-        重新加载
-      </Button>
+      <ResourceRetry resource={resource} variant={onDark ? 'on-dark' : 'outline'} size={surface === 'compact' ? 'sm' : undefined} />
     </div>
   )
 }

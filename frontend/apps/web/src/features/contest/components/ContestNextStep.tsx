@@ -6,13 +6,13 @@ import type { Contest } from '@chaimir/api-client'
 import {
   Button,
   Callout,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   cn,
   toast,
 } from '@chaimir/ui'
@@ -146,26 +146,26 @@ export function ContestNextStepButton({ contest, placement, onDone, publishBlock
           <span className={cn('text-ink-sub', placement === 'row' ? 'max-w-48 text-xs' : 'text-sm')}>{step.reason}</span>
         </span>
       )}
-      <Modal open={open} onOpenChange={(next) => !working && setOpen(next)}>
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>{copy.title}</ModalTitle>
-            <ModalDescription>{copy.description}</ModalDescription>
-          </ModalHeader>
-          <ModalBody className="flex flex-col gap-3">
+      <Dialog open={open} onOpenChange={(next) => !working && setOpen(next)}>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>{copy.title}</DialogTitle>
+            <DialogDescription>{copy.description}</DialogDescription>
+          </DialogHeader>
+          <DialogBody className="flex flex-col gap-3">
             <p className="text-base font-medium text-ink">{contest.name}</p>
             {error ? <Callout tone="danger">{error}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button variant="outline" disabled={working} onClick={() => setOpen(false)}>
               取消
             </Button>
             <Button variant={copy.seal ? 'seal' : 'primary'} loading={working} onClick={() => void confirm()}>
               {copy.confirm}
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   )
 }

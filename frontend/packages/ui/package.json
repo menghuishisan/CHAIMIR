@@ -7,16 +7,11 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./styles": "./src/tokens/index.css",
-    "./components/*": "./src/components/*/index.tsx",
-    "./brand": "./src/brand/index.ts",
-    "./charts": "./src/charts/index.ts",
-    "./biz": "./src/biz/index.ts"
+    "./styles": "./src/tokens/index.css"
   },
   "scripts": {
-    "dev": "tsc --watch --noEmit",
     "test": "node --test \"src/**/*.test.ts\"",
-    "type-check": "tsc --noEmit"
+    "type-check": "tsc"
   },
   "dependencies": {
     "@chaimir/sim-sdk": "workspace:*",

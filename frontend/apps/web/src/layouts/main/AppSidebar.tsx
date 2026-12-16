@@ -6,7 +6,6 @@ import { NavLink } from 'react-router'
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react'
 import { BrandMark, Icon, IconButton, Tooltip, cn } from '@chaimir/ui'
 import type { RoleNavigationConfig, RoleNavigationItem } from './navigation'
-import { useOnlineStatus } from '../../hooks'
 
 export interface AppSidebarProps {
   config: RoleNavigationConfig
@@ -20,7 +19,6 @@ export interface AppSidebarProps {
  * AppSidebar 渲染品牌与分组导航;当前位置高亮由 NavLink 判定。
  */
 export function AppSidebar({ config, collapsed = false, onToggleCollapsed }: AppSidebarProps) {
-  const online = useOnlineStatus()
   return (
     <div className="flex h-full min-h-0 flex-col px-3 py-4">
       {/* 品牌:锁定组合 = 主标志 + Chaimir,旁边不加角色名/端名(规范 §1.3);角色由分组导航与头像菜单表达 */}
@@ -49,56 +47,17 @@ export function AppSidebar({ config, collapsed = false, onToggleCollapsed }: App
         ))}
       </nav>
 
-      {/* 底部:连通状态一行(底层「账本活着」的常驻微表达,静态非动画)+ 桌面折叠开关 */}
-      <div className="mt-3 border-t border-dark-line pt-3">
-        <ConnectionRow collapsed={collapsed} online={online} />
-        {onToggleCollapsed ? (
-          <div className={cn('mt-2 flex', collapsed ? 'justify-center' : 'justify-end pr-1')}>
-            <IconButton
-              variant="on-dark"
-              size="sm"
-              icon={collapsed ? PanelLeftOpen : PanelLeftClose}
-              aria-label={collapsed ? '展开导航' : '收起导航'}
-              onClick={onToggleCollapsed}
-            />
-          </div>
-        ) : null}
-      </div>
-    </div>
-  )
-}
-
-/**
- * ConnectionRow 侧栏底部连通状态行:等宽字体一行,点色承载语义但文字才是信息载体。
- * 折叠态只留点,状态文字经 Tooltip 提供。
- */
-function ConnectionRow({ collapsed, online }: { collapsed: boolean; online: boolean }) {
-  const label = online ? '已同步' : '网络已断开'
-  const dot = (
-    <span
-      aria-hidden="true"
-      className={cn('size-1.5 shrink-0 rounded-full', online ? 'bg-accent' : 'bg-on-dark-faint')}
-    />
-  )
-
-  if (collapsed) {
-    return (
-      <Tooltip content={label} side="right">
-        <div className="flex justify-center py-1" role="status">
-          {dot}
-          <span className="sr-only">{label}</span>
+      {onToggleCollapsed ? (
+        <div className={cn('mt-3 flex border-t border-dark-line pt-3', collapsed ? 'justify-center' : 'justify-end pr-1')}>
+          <IconButton
+            variant="on-dark"
+            size="sm"
+            icon={collapsed ? PanelLeftOpen : PanelLeftClose}
+            aria-label={collapsed ? '展开导航' : '收起导航'}
+            onClick={onToggleCollapsed}
+          />
         </div>
-      </Tooltip>
-    )
-  }
-
-  return (
-    <div
-      role="status"
-      className="flex items-center gap-2 px-2.5 font-mono text-xs text-on-dark-sub"
-    >
-      {dot}
-      {label}
+      ) : null}
     </div>
   )
 }
@@ -122,7 +81,7 @@ function SidebarLink({ item, collapsed }: { item: RoleNavigationItem; collapsed:
       }
     >
       <Icon icon={item.icon} size="sm" />
-      {!collapsed && <span className="truncate">{item.name}</span>}
+      <span className={collapsed ? "sr-only" : "truncate"}>{item.name}</span>
     </NavLink>
   )
 

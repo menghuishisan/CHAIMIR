@@ -221,6 +221,55 @@ def verify_paper_references(http, sql, require, tenant, teacher_token, peer_toke
     print('M5 HTTP manual/random papers, exact version references, private faces, rollback and deprecated history passed', flush=True)
 
 
+def verify_class_enrollment(http, sql, require, tenant, course, teacher_token, peer_token, student_token, invited):
+    course_id = course["id"]
+    invited_id = invited["student_id"]
+    batch_path = f"/api/v1/teaching/courses/{course_id}/members/batch"
+    class_id = sql(f"SELECT org_unit_id FROM account WHERE tenant_id={tenant} AND id={invited_id}")
+    roster_path = f"/api/v1/org/classes/{class_id}/students"
+    base_id = 980000000000089000
+    empty_class = base_id + 200
+    course_key = f"tenant_id={tenant} AND course_id={course_id}"
+    sql(f"""BEGIN;
+INSERT INTO organization_unit(id,tenant_id,kind,parent_id,name,enrollment_year,status)
+SELECT {empty_class},tenant_id,kind,parent_id,'Roster acceptance',enrollment_year,status FROM organization_unit
+WHERE tenant_id={tenant} AND id={class_id};
+INSERT INTO account(id,tenant_id,phone_enc,phone_hash,name,no,base_identity,status,org_unit_id)
+SELECT {base_id}+n,tenant_id,phone_enc,sha256(convert_to('roster-' || n,'UTF8')),'Roster ' || n,
+       'ROSTER-' || lpad(n::text,3,'0'),1,CASE WHEN n=102 THEN 3 ELSE 2 END,org_unit_id
+FROM account CROSS JOIN generate_series(1,102) AS n WHERE tenant_id={tenant} AND id={invited_id};
+COMMIT;""")
+    try:
+        http("POST", batch_path, {"class_id": str(empty_class)}, token=peer_token, expected="61003")
+        http("POST", batch_path, {"class_id": str(empty_class)}, token=teacher_token, expected="61010")
+        http("POST", batch_path, {"class_id": str(empty_class + 1)}, token=teacher_token, expected="61007")
+        http("GET", roster_path, token=student_token, expected="11002")
+        expected = sql(f"SELECT id FROM account WHERE tenant_id={tenant} AND org_unit_id={class_id} "
+                       "AND base_identity=1 AND status=2 ORDER BY no,id").splitlines()
+        require(100 < len(expected) <= 200, "the class must span two directory pages")
+        pages = [http("GET", roster_path + f"?page={n}&size=100", token=teacher_token) for n in (1, 2, 3)]
+        directory = [row for page in pages for row in page["list"]]
+        require(all(page["total"] == len(expected) for page in pages) and not pages[-1]["list"] and
+                [row["id"] for row in directory] == expected and all(set(row) == {"id", "name", "no"} for row in directory),
+                "class directory must retain exact totals, order and minimal display fields even past the last page")
+        def enroll():
+            return http("POST", batch_path, {"class_id": class_id}, token=teacher_token)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = [pool.submit(enroll) for _ in range(2)]
+            members, repeated = first.result(), second.result()
+        require(members == repeated and [row["student_id"] for row in members] == expected and
+                [(m["student_name"], m["student_no"]) for m in members] == [(s["name"], s["no"]) for s in directory] and
+                all((row == invited if row["student_id"] == invited_id else row["join_mode"] == 2) for row in members),
+                "concurrent class enrollment must return the entire ordered roster with original invitation membership")
+        require(sql(f"SELECT count(*) FROM course_member WHERE {course_key}") == str(len(expected)),
+                "retries must leave one membership per eligible student")
+    finally:
+        sql(f"BEGIN; DELETE FROM course_member WHERE {course_key} AND student_id<>{invited_id}; "
+            f"DELETE FROM account WHERE tenant_id={tenant} AND id BETWEEN {base_id+1} AND {base_id+102}; "
+            f"DELETE FROM organization_unit WHERE tenant_id={tenant} AND id={empty_class}; COMMIT;")
+    print(f"M1/M6 HTTP class roster and enrollment passed for {len(expected)} students, including concurrent retries, role checks and empty-class handling", flush=True)
+
+
 def verify_submission_facts(cfg, http, sql, require, wait_for, tenant, semester_id, teacher_token, student_token, restart_server):
     content_root = '/api/v1/content'
     teaching_root = '/api/v1/teaching'
@@ -258,7 +307,8 @@ def verify_submission_facts(cfg, http, sql, require, wait_for, tenant, semester_
                     {'percent': -1}, {'percent': 100.01}, {'points': 2147483648},
                     {'points': 1, 'percent': 1}, {'unknown': 0}):
         http('PATCH', assignment_path, {**update_body, 'late_penalty': penalty}, token=teacher_token, expected='62002')
-    for penalty in ({'points': 0}, {'points': 12.125}, {'percent': 12.5}, {'percent': 0}):
+    for penalty in ({'points': 0}, {'points': 12.125}, {'points': 2147483647},
+                    {'percent': 12.5}, {'percent': 1e-7}, {'percent': 0}):
         updated = http('PATCH', assignment_path, {**update_body, 'late_penalty': penalty}, token=teacher_token)['assignment']
         require(updated['late_penalty'] == penalty, 'native penalty lost a zero, decimal or selected mode')
         detail = http('GET', assignment_path, token=teacher_token)
@@ -473,24 +523,215 @@ def verify_experiment_locked_score(http, sql, require, wait_for, connection, ten
     print("M7 real HTTP row-lock wait, fresh score snapshot, single outbox revision and unchanged activity passed", flush=True)
 
 
+def isolated_kubeconfig(tmp):
+    # An unreachable, credential-free cluster keeps this fixture independent of every real kubeconfig.
+    kubeconfig = tmp / "kubeconfig.json"
+    kubeconfig.write_text(json.dumps({"apiVersion": "v1", "kind": "Config", "current-context": "fixture",
+                                     "clusters": [{"name": "fixture", "cluster": {"server": "https://127.0.0.1:1"}}],
+                                     "contexts": [{"name": "fixture", "context": {"cluster": "fixture", "user": "fixture"}}],
+                                     "users": [{"name": "fixture", "user": {}}]}), encoding="utf-8")
+    return kubeconfig
+
+
+def verify_contest_env_recovery(http, sql, require, tenant, contest_id, student_token):
+    seq, team, year, member = sql(
+        "SELECT s.problem_seq,s.team_id,extract(year FROM c.created_at AT TIME ZONE 'UTC')::int,s.submitter_id "
+        "FROM solve_submission s JOIN contest c ON (c.tenant_id,c.id)=(s.tenant_id,s.contest_id) "
+        f"WHERE s.tenant_id={tenant} AND s.contest_id={contest_id}").split("|")
+    ref = f"contest-problem:{seq}"
+    source = f"contest:{year}:solve-env:{contest_id}-{seq}-{team}-" + hashlib.sha256(ref.encode()).hexdigest()[:16]
+    path = f"/api/v1/contest/contests/{contest_id}/problems/{seq}/env?request_ref={ref}"
+    http("GET", path, token=student_token, expected="11005")
+    sql("REVOKE SELECT ON sandbox FROM chaimir_app")
+    try:
+        http("GET", path, token=student_token, expected="83004")
+    finally:
+        sql("GRANT SELECT ON sandbox TO chaimir_app")
+
+    # The leased, failed row exercises recovery reads only. No Pod is claimed as ready.
+    sandbox = secrets.randbits(60) + 1
+    sql(f"INSERT INTO sandbox (id,tenant_id,source_ref,scope_ref,composition_digest,access_profile,owner_account_id,"
+        "phase,status,code_storage_key,expire_at,resource_lease_token,resource_lease_until) "
+        f"SELECT {sandbox},c.tenant_id,'{source}','{source}',p.composition_digest,2,c.organizer_id,1,6,'',"
+        "c.end_at,'fixture-recovery',now()+interval '2 minutes' FROM contest c JOIN contest_problem p "
+        f"ON (p.tenant_id,p.contest_id)=(c.tenant_id,c.id) WHERE c.tenant_id={tenant} AND c.id={contest_id} AND p.seq={seq}")
+    try:
+        http("GET", path, token=student_token, expected="11005")
+        sql("INSERT INTO contest_access_grant (id,tenant_id,contest_id,team_id,sandbox_id,member_tenant_id,"
+            "member_account_id,source_ref,grant_version,status,expires_at) "
+            f"VALUES ({sandbox},{tenant},{contest_id},{team},{sandbox},{tenant},{member},'{source}',1,1,now()+interval '1 hour')")
+        env = http("GET", path, token=student_token)
+        require(env == {"sandbox_id": str(sandbox), "source_ref": source, "status": 6},
+                "M8 did not restore the exact failed sandbox for its authorized member")
+        sql(f"UPDATE contest_access_grant SET status=2,grant_version=2 WHERE tenant_id={tenant} AND sandbox_id={sandbox}")
+        http("GET", path, token=student_token, expected="82003")
+        sql(f"UPDATE sandbox SET status=5 WHERE tenant_id={tenant} AND id={sandbox}")
+        http("GET", path, token=student_token, expected="11005")
+    finally:
+        sql(f"DELETE FROM contest_access_grant WHERE tenant_id={tenant} AND sandbox_id={sandbox}; "
+            f"DELETE FROM sandbox WHERE tenant_id={tenant} AND id={sandbox}")
+    print("M8 HTTP environment recovery: missing, unavailable, ungranted, failed, revoked and destroyed passed", flush=True)
+    return seq
+
+
+def editor_gateway(args, tmp, host_env, run, cfg, upstream, proxy):
+    # Resolve the two deployment hosts only in this disposable Chrome profile. The native
+    # backend reaches exactly the frozen Service through kubectl's loopback tunnel.
+    key, cert = tmp / "tls.key", tmp / "tls.crt"
+    run(args.openssl, "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1", "-subj", "/CN=www.chaimir.io",
+        "-addext", "subjectAltName=DNS:www.chaimir.io,DNS:tools.chaimir.io", "-keyout", key, "-out", cert, env=host_env)
+    pub = run(args.openssl, "x509", "-in", cert, "-pubkey", "-noout", env=host_env)
+    der = base64.b64decode(''.join(pub.splitlines()[1:-1]), validate=True)
+    pin = base64.b64encode(hashlib.sha256(der).digest()).decode()
+    mounts = [v for f in (cert, key) for v in ("--mount", f"type=bind,source={f},target=/etc/nginx/{f.name},readonly")]
+    web_port = cfg["editor_https"]
+    gateway_port = cfg["editor_gateway"]
+    bind = "" if os.name == "nt" else "127.0.0.1:"
+    if os.name == "nt":
+        mounts.extend(["-p", f"127.0.0.1:{web_port}:8443", "-p", f"127.0.0.1:{gateway_port}:8081"])
+        web_port, gateway_port = 8443, 8081
+    ssl = f"listen {bind}{web_port} ssl; ssl_certificate /etc/nginx/tls.crt; ssl_certificate_key /etc/nginx/tls.key;"
+    servers = f"""
+    server {{ {ssl} server_name tools.chaimir.io;
+        {proxy.replace('location /api/', 'location ' + cfg['editor_path'])}
+        location / {{ return 404; }}
+    }}
+    server {{ listen {bind}{gateway_port};
+        if ($host != {cfg['editor_host']}) {{ return 403; }}
+        location / {{ proxy_http_version 1.1; proxy_set_header Host $http_host;
+            proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection $api_connection;
+            proxy_pass http://{upstream}:{cfg['editor_forward']}; }}
+    }}
+    """
+    rules = ','.join(f"MAP {host}.chaimir.io:443 127.0.0.1:{cfg['editor_https']}" for host in ('www', 'tools'))
+    return ssl, servers, mounts, ["--no-proxy-server", f"--host-resolver-rules={rules}", f"--ignore-certificate-errors-spki-list={pin}"]
+
+
+def browser_runner(args, clean, tmp, cfg, host_env, run, require, unused_port, wait_for, docker, *, stage="browser"):
+    root = Path(__file__).resolve().parents[2]
+    config = tmp / "nginx.conf"
+    nginx = (root / "images/service/frontend/nginx.conf").read_text(encoding="utf-8")
+    port = unused_port()
+    upstream = "host.docker.internal" if os.name == "nt" else "127.0.0.1"
+    network = ["-p", "127.0.0.1::8080"] if os.name == "nt" else ["--network=host"]
+    if os.name != "nt":
+        nginx = nginx.replace("listen 8080;", f"listen 127.0.0.1:{port};")
+    nginx = nginx.replace("http {", "http {\n"
+                          f"    upstream acceptance_api {{ server {upstream}:{cfg['HTTP_PORT']}; keepalive 16; }}\n"
+                          "    map $http_upgrade $api_connection { default upgrade; '' ''; }\n"
+                          "    log_format acceptance '$request_method $uri $status $request_time "
+                          "$upstream_connect_time $upstream_header_time $upstream_response_time';", 1)
+    nginx = nginx.replace("access_log /dev/stdout;", "access_log /dev/stdout acceptance;")
+    proxy = ("location /api/ { proxy_http_version 1.1; "
+             "proxy_set_header Host $http_host; "
+             "proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection $api_connection; "
+             "proxy_pass http://acceptance_api; }\n")
+    nginx = nginx.replace("location / {", proxy + "location / {", 1)
+    editor = stage == "chain" and args.release_editor_image
+    browser_flags = []
+    tool_origin = "https://tools.example.invalid"
+    if editor:
+        tool_origin = "https://tools.chaimir.io"
+        ssl, servers, mounts, browser_flags = editor_gateway(args, tmp, host_env, run, cfg, upstream, proxy)
+        network = ([] if os.name == "nt" else ["--network=host"]) + mounts
+        nginx = re.sub(r"listen (?:127\.0\.0\.1:)?\d+;", ssl, nginx, count=1)
+        nginx = nginx.replace("server_name _;", "server_name www.chaimir.io;")
+        nginx = nginx.replace("    server {", servers + "    server {", 1)
+    config.write_text(nginx, encoding="utf-8")
+    runtime = tmp / "runtime-config.json"
+    runtime.write_text(json.dumps({
+        "deploymentMode": cfg["DEPLOY_MODE"], "sandboxToolOrigin": tool_origin}), encoding="utf-8")
+    frontend_image = run(*docker, "image", "inspect", "--format", "{{.Id}}", args.frontend_image, env=host_env)
+    print(f"{cfg['DEPLOY_MODE']}: frontend image {args.frontend_image} {frontend_image}", flush=True)
+    frontend = run(*docker, "create", "--pull=never", "--read-only", "--cap-drop=ALL",
+                   "--security-opt=no-new-privileges", "--memory=128m", "--cpus=0.5",
+                   "--tmpfs", "/var/run:rw,uid=101,gid=101,mode=0755",
+                   "--tmpfs", "/var/cache/nginx:rw,uid=101,gid=101,mode=0755",
+                   "--mount", f"type=bind,source={config},target=/etc/nginx/nginx.conf,readonly",
+                   "--mount", f"type=bind,source={runtime},target=/usr/share/nginx/html/runtime-config.json,readonly",
+                   *network, frontend_image, env=host_env)
+    clean.callback(run, *docker, "rm", "--force", frontend, env=host_env)
+    run(*docker, "start", frontend, env=host_env)
+    if os.name == "nt" and not editor:
+        port = run(*docker, "port", frontend, "8080/tcp", env=host_env).removeprefix("127.0.0.1:")
+    debug_port = unused_port()
+    browser_evidence = args.evidence_dir / f"{stage}-{cfg['DEPLOY_MODE']}"
+    browser_evidence.mkdir(exist_ok=True)
+    def save_frontend_requests():
+        raw = subprocess.run([*docker, "logs", frontend], env=host_env, capture_output=True, timeout=15, text=True)
+        require(raw.returncode == 0, "Could not read the browser acceptance proxy log")
+        rows = [line for line in raw.stdout.splitlines() if re.fullmatch(r"[A-Z]+ /api/[^?\s]+ [0-9]{3} [0-9.]+ [0-9., -]+", line)]
+        (browser_evidence / "proxy-requests.log").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    clean.callback(save_frontend_requests)
+    chrome_log = clean.enter_context((tmp / "chrome.log").open("ab"))
+    clean.callback(lambda: (browser_evidence / "chrome.log").write_bytes((tmp / "chrome.log").read_bytes()))
+    chrome_env = {**host_env, "HOME": str(tmp), "USERPROFILE": str(tmp)}
+    if os.name == "nt":
+        for key, path in (("LOCALAPPDATA", tmp / "AppData/Local"), ("APPDATA", tmp / "AppData/Roaming")):
+            path.mkdir(parents=True, exist_ok=True)
+            chrome_env[key] = str(path)
+    chrome = subprocess.Popen([args.browser, *browser_flags, "--headless=new", "--no-first-run", "--no-default-browser-check",
+                               "--disable-background-networking", "--window-size=1440,1000",
+                               f"--user-data-dir={tmp / 'chrome'}", f"--remote-debugging-port={debug_port}", "about:blank"],
+                              env=chrome_env, stdout=chrome_log, stderr=chrome_log,
+                              **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}))
+    def stop_browser():
+        try:
+            chrome.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(chrome.pid), "/T", "/F"],
+                               env=host_env, capture_output=True, timeout=15)
+            chrome.kill()
+            chrome.wait(timeout=15)
+    clean.callback(stop_browser)
+
+    opener = build_opener(ProxyHandler({}))
+
+    def debugger_ready():
+        if chrome.poll() is not None:
+            raise RuntimeError(f"Chrome exited before debugging startup: {chrome.returncode}")
+        try:
+            with opener.open(f"http://127.0.0.1:{debug_port}/json/version", timeout=1) as response:
+                return json.load(response)["webSocketDebuggerUrl"]
+        except (URLError, TimeoutError):
+            return None
+
+    debugger = wait_for("Chrome debugging endpoint", debugger_ready)
+    browser_env = {**host_env, "ACCEPTANCE_PASSWORD": cfg["BOOTSTRAP_ADMIN_PASSWORD"]}
+    return ["node", root / "deploy/tests/business-browser.mjs", debugger,
+            "https://www.chaimir.io" if editor else f"http://127.0.0.1:{port}", browser_evidence], browser_env
+
+
 def verify(args, host_env, cfg, sql, run, require, unused_port, connection):
+    linked = args.business_scope == "experiment-contest"
+    release_only = args.business_scope == "experiment-release"
     grade_only = args.business_scope == "grade-projection"
     tenant = cfg["SCHOOL_TENANT_ID"] or "910000000000000001"
     if not grade_only:
-        contest_id, source, scope, sandbox_id = sql(
-            f"SELECT contest_id,('contest:' || extract(year FROM submitted_at AT TIME ZONE 'UTC')::int || ':submission:' || id)::text,('contest:' || extract(year FROM submitted_at AT TIME ZONE 'UTC')::int || ':submission:' || id)::text,sandbox_id FROM solve_submission WHERE tenant_id={tenant}").split("|")
-        revoked_image = sql(
-            f"SELECT closure.item->>'image_url' FROM sandbox s "
+        if release_only:
+            instance_id, sandbox_id, source, scope = sql(
+                "SELECT i.id, b.id, b.source_ref, b.scope_ref FROM experiment_instance i "
+                "JOIN sandbox b ON i.tenant_id=b.tenant_id AND b.id=(i.sandbox_refs->0->>'sandbox_id')::bigint "
+                f"WHERE i.tenant_id={tenant} AND i.status=4 AND b.status=5").split("|")
+            require(scope == source + ":scope:" + instance_id and source.endswith(":instance:" + instance_id),
+                    "unexpected experiment fixture generation")
+        else:
+            contest_id, source, scope, sandbox_id = sql(
+                f"SELECT contest_id,('contest:' || extract(year FROM submitted_at AT TIME ZONE 'UTC')::int || ':submission:' || id)::text,('contest:' || extract(year FROM submitted_at AT TIME ZONE 'UTC')::int || ':submission:' || id)::text,sandbox_id FROM solve_submission WHERE tenant_id={tenant}").split("|")
+        frozen_sandbox = json.loads(sql(
+            "SELECT c.snapshot FROM sandbox s "
             "JOIN sandbox_composition c ON c.composition_digest=s.composition_digest "
-            "CROSS JOIN LATERAL jsonb_array_elements(c.snapshot->'image_closure') AS closure(item) "
-            f"WHERE s.tenant_id={tenant} AND s.id={sandbox_id} AND closure.item->>'category'='runtime' "
-            "ORDER BY closure.item->>'code' LIMIT 1")
-        require(revoked_image, "acceptance contest sandbox has no runtime image to revoke")
+            f"WHERE s.tenant_id={tenant} AND s.id={sandbox_id}"))
+        frozen_runtime, = frozen_sandbox["runtimes"]
+        revoked_image = frozen_runtime["image_url"]
         proofs = json.loads(cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"])
         removed_proofs = [proof for proof in proofs if proof["image_url"] == revoked_image]
-        require(removed_proofs, "acceptance contest runtime image is absent from the admitted image proof set")
-        cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"] = json.dumps(
-            [proof for proof in proofs if proof["image_url"] != revoked_image], separators=(",", ":"))
+        require(removed_proofs, "acceptance runtime image is absent from the admitted image proof set")
+        after_revocation = json.dumps([proof for proof in proofs if proof["image_url"] != revoked_image],
+                                      separators=(",", ":"))
+        if not release_only:
+            cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"] = after_revocation
         cfg["SANDBOX_RECYCLE_POLL_INTERVAL_SECONDS"] = "2"
     teacher, student, peer = (int(sql("SELECT id FROM account "
                                f"WHERE tenant_id={tenant} AND no='{number}'"))
@@ -500,7 +741,7 @@ def verify(args, host_env, cfg, sql, run, require, unused_port, connection):
     rate_key = f"tenant:{tenant}:notify:send:{typ}"
     docker_host = "npipe:////./pipe/dockerDesktopLinuxEngine" if os.name == "nt" else "unix:///var/run/docker.sock"
     docker = ("docker", "--host", docker_host)
-    cfg = {**cfg, "REDIS_HOST": "127.0.0.1", "REDIS_PASSWORD": secrets.token_hex(24),
+    cfg = {**cfg, "SNOWFLAKE_NODE_ID": "0", "REDIS_HOST": "127.0.0.1", "REDIS_PASSWORD": secrets.token_hex(24),
            "NATS_TOKEN": secrets.token_hex(24), "HTTP_ADDR": "127.0.0.1", "HTTP_PORT": str(unused_port()),
            "JWT_SIGNING_KEY": secrets.token_hex(32), "GRADE_TRANSCRIPT_SIGNING_KEY": secrets.token_hex(32),
            "SMS_HTTP_ENDPOINT": "https://sms.example.invalid/send", "SMS_HTTP_TOKEN": secrets.token_hex(24),
@@ -508,13 +749,26 @@ def verify(args, host_env, cfg, sql, run, require, unused_port, connection):
            "SMS_TEMPLATE_CHANGE_PHONE": "fixture-phone", "NOTIFY_SEND_RATE_WINDOW_SECONDS": "3600",
            "NOTIFY_SEND_RATE_MAX": "2", "NATS_CONSUMER_RETRY_MAX": "3",
            "NATS_CONSUMER_RETRY_DELAY_MS": "2000", "NATS_CONSUMER_ACK_WAIT_SECONDS": "10",
+           "CONTEST_AUTO_ARCHIVE_POLL_INTERVAL_SECONDS": "2",
            "ADMIN_AUDIT_EXPORT_WORKER_POLL_INTERVAL_MS": "200",
            "ADMIN_ALERT_POLL_INTERVAL_SECONDS": "1",
            "ADMIN_STATISTICS_SNAPSHOT_INTERVAL_SECONDS": "2",
            "TEACHING_GRADE_EXPORT_WORKER_POLL_INTERVAL_MS": "200",
            "TRANSFER_TASK_RETRY_DELAY_MS": "1000", "TRANSFER_TASK_MAX_ATTEMPTS": "3",
            "TRANSFER_TASK_LEASE_DURATION_MS": "5000"}
-    env = {**host_env, **cfg, "REDISCLI_AUTH": cfg["REDIS_PASSWORD"]}
+    editor = release_only and args.release_editor_image
+    if editor:
+        web, = [c["resource_spec"] for c in frozen_sandbox["components"] if c["code"] == "code-server"]
+        service, = web["services"]
+        web_component, = web["components"]
+        web_name = service["name"]
+        require(web_name == "tool-code-server-web", "Unexpected editor Service")
+        cfg.update(editor_https=unused_port(), editor_gateway=unused_port(), editor_forward=unused_port(),
+                   editor_path=f"/api/v1/sandbox/sandboxes/{sandbox_id}/tools/code-server/",
+                   editor_host=f"{web_name}.sbx-{sandbox_id}.svc.cluster.local", WS_ALLOWED_ORIGINS="https://www.chaimir.io")
+    env = {**host_env, **{k: v for k, v in cfg.items() if not k.startswith("editor_")}, "REDISCLI_AUTH": cfg["REDIS_PASSWORD"]}
+    if editor:
+        env.update(HTTP_PROXY=f"http://127.0.0.1:{cfg['editor_gateway']}", NO_PROXY="localhost,127.0.0.1")
     opener = build_opener(ProxyHandler({}))
     base = f"http://127.0.0.1:{cfg['HTTP_PORT']}"
 
@@ -527,9 +781,8 @@ def verify(args, host_env, cfg, sql, run, require, unused_port, connection):
             time.sleep(0.1)
         raise RuntimeError(f"Business acceptance timed out: {label}")
 
-    def kubectl(*command, check=True, data=None, identity=None):
-        context = ["--context", args.kube_context] if identity is None else []
-        result = subprocess.run(["kubectl", "--kubeconfig", str(identity or args.kubeconfig), *context, *command],
+    def kubectl(*command, check=True, data=None):
+        result = subprocess.run(["kubectl", "--kubeconfig", str(args.kubeconfig), "--context", args.kube_context, *command],
                                 input=data, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
         if check and result.returncode:
             raise RuntimeError(f"Kubernetes acceptance command failed: {command[:2]}: {result.stderr[-900:]}")
@@ -541,7 +794,7 @@ def verify(args, host_env, cfg, sql, run, require, unused_port, connection):
             headers["Authorization"] = "Bearer " + token
         if internal:
             source, timestamp = prefix + "http", str(int(time.time()))
-            fields = ("notify-acceptance", method, path, tenant, source, timestamp, headers["X-Trace-Id"])
+            fields = ("notify-acceptance", method, urlsplit(path).path, tenant, source, timestamp, headers["X-Trace-Id"])
             signature = hmac.new(cfg["APP_HMAC_KEY"].encode(), "\n".join(fields).encode(), hashlib.sha256).hexdigest()
             headers.update({"X-Chaimir-Service": fields[0], "X-Chaimir-Tenant-Id": tenant,
                             "X-Chaimir-Source-Ref": source, "X-Chaimir-Timestamp": timestamp,
@@ -604,19 +857,8 @@ def verify(args, host_env, cfg, sql, run, require, unused_port, connection):
 
     with tempfile.TemporaryDirectory(prefix="chaimir-notify-") as temporary, ExitStack() as clean:
         tmp = Path(temporary)
-        # An unreachable, credential-free cluster keeps this fixture independent of every real kubeconfig.
-        kubeconfig = tmp / "kubeconfig.json"
-        kubeconfig.write_text(json.dumps({"apiVersion": "v1", "kind": "Config", "current-context": "fixture",
-                                         "clusters": [{"name": "fixture", "cluster": {"server": "https://127.0.0.1:1"}}],
-                                         "contexts": [{"name": "fixture", "context": {"cluster": "fixture", "user": "fixture"}}],
-                                         "users": [{"name": "fixture", "user": {}}]}), encoding="utf-8")
-        business = None
-        if args.provisioner:
-            business = runpy.run_path(str(Path(__file__).with_name("kubernetes-business.py")))
-            kubeconfig = business["prepare"](args, clean, tmp, host_env, kubectl, require)
-            env.update(SANDBOX_NODE_SELECTOR="chaimir.io/runtime-gvisor=true",
-                       SANDBOX_READY_TIMEOUT_SECONDS="300", SANDBOX_PREPULL_TIMEOUT_SECONDS="900")
-        elif args.kube_context:
+        kubeconfig = isolated_kubeconfig(tmp)
+        if args.kube_context:
             sandbox_namespace = sql(f"SELECT 'sbx-' || id::text FROM sandbox WHERE tenant_id={tenant} AND id={sandbox_id}")
             require(re.fullmatch(r"sbx-[0-9]+", sandbox_namespace) is not None,
                     "Kubernetes acceptance must target its own fixture namespace")
@@ -715,6 +957,7 @@ def verify(args, host_env, cfg, sql, run, require, unused_port, connection):
         evidence = args.evidence_dir / f"notification-{cfg['DEPLOY_MODE']}-server.log"
         clean.callback(lambda: evidence.write_bytes(log_path.read_bytes()))
         server_image = None
+        server_container = None
         if args.server_image:
             server_image = run(*docker, "image", "inspect", "--format", "{{.Id}}", args.server_image, env=host_env)
             print(f"{cfg['DEPLOY_MODE']}: backend image {args.server_image} {server_image}", flush=True)
@@ -725,6 +968,7 @@ def verify(args, host_env, cfg, sql, run, require, unused_port, connection):
             process.wait(timeout=15)
 
         def start():
+            nonlocal server_container
             def broker_ready():
                 try:
                     return "error" not in rpc("$JS.API.INFO")
@@ -753,6 +997,7 @@ def verify(args, host_env, cfg, sql, run, require, unused_port, connection):
                                    "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
                                    "--mount", f"type=bind,source={kubeconfig},target=/fixture/kubeconfig.json,readonly",
                                    *network, *environment, server_image, env=process_env)
+                server_container = container_id
                 clean.callback(run, *docker, "rm", "--force", container_id, env=host_env)
                 command = [*docker, "start", "--attach", container_id]
             process = subprocess.Popen(command, env=process_env, cwd=tmp, stdout=log, stderr=log)
@@ -777,76 +1022,22 @@ def verify(args, host_env, cfg, sql, run, require, unused_port, connection):
             wait_for("real M10 durable registration", consumer)
             return stop
 
-        def start_browser(contest_id):
+        def start_browser(contest_id, practical_seq):
             if not args.browser:
                 return None
-            root = Path(__file__).resolve().parents[2]
-            config = tmp / "nginx.conf"
-            nginx = (root / "images/service/frontend/nginx.conf").read_text(encoding="utf-8")
-            port = unused_port()
-            upstream = "host.docker.internal" if os.name == "nt" else "127.0.0.1"
-            network = ["-p", "127.0.0.1::8080"] if os.name == "nt" else ["--network=host"]
-            if os.name != "nt":
-                nginx = nginx.replace("listen 8080;", f"listen 127.0.0.1:{port};")
-            proxy = ("location /api/ { proxy_http_version 1.1; "
-                     "proxy_set_header Host $http_host; "
-                     "proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection upgrade; "
-                     f"proxy_pass http://{upstream}:{cfg['HTTP_PORT']}; " + "}\n")
-            config.write_text(nginx.replace("location / {", proxy + "location / {"), encoding="utf-8")
-            runtime = tmp / "runtime-config.js"
-            runtime.write_text("window.__CHAIMIR_RUNTIME_CONFIG__ = " + json.dumps({
-                "deploymentMode": cfg["DEPLOY_MODE"], "sandboxToolOrigin": "https://tools.example.invalid"}) + ";", encoding="utf-8")
-            frontend_image = run(*docker, "image", "inspect", "--format", "{{.Id}}", args.frontend_image, env=host_env)
-            print(f"{cfg['DEPLOY_MODE']}: frontend image {args.frontend_image} {frontend_image}", flush=True)
-            frontend = run(*docker, "create", "--pull=never", "--read-only", "--cap-drop=ALL",
-                           "--security-opt=no-new-privileges", "--memory=128m", "--cpus=0.5",
-                           "--tmpfs", "/var/run:rw,uid=101,gid=101,mode=0755",
-                           "--tmpfs", "/var/cache/nginx:rw,uid=101,gid=101,mode=0755",
-                           "--mount", f"type=bind,source={config},target=/etc/nginx/nginx.conf,readonly",
-                           "--mount", f"type=bind,source={runtime},target=/usr/share/nginx/html/runtime-config.js,readonly",
-                           *network, frontend_image, env=host_env)
-            clean.callback(run, *docker, "rm", "--force", frontend, env=host_env)
-            run(*docker, "start", frontend, env=host_env)
-            if os.name == "nt":
-                port = run(*docker, "port", frontend, "8080/tcp", env=host_env).removeprefix("127.0.0.1:")
-            debug_port = unused_port()
-            browser_evidence = args.evidence_dir / f"browser-{cfg['DEPLOY_MODE']}"
-            browser_evidence.mkdir(exist_ok=True)
-            chrome_log = clean.enter_context((tmp / "chrome.log").open("ab"))
-            clean.callback(lambda: (browser_evidence / "chrome.log").write_bytes((tmp / "chrome.log").read_bytes()))
-            chrome_env = {**host_env, "HOME": str(tmp), "USERPROFILE": str(tmp)}
-            if os.name == "nt":
-                for key, path in (("LOCALAPPDATA", tmp / "AppData/Local"), ("APPDATA", tmp / "AppData/Roaming")):
-                    path.mkdir(parents=True)
-                    chrome_env[key] = str(path)
-            chrome = subprocess.Popen([args.browser, "--headless=new", "--no-first-run", "--no-default-browser-check",
-                                       "--disable-background-networking", "--window-size=1440,1000",
-                                       f"--user-data-dir={tmp / 'chrome'}", f"--remote-debugging-port={debug_port}", "about:blank"],
-                                      env=chrome_env, stdout=chrome_log, stderr=chrome_log,
-                                      **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}))
-            clean.callback(kill, chrome)
-
-            def debugger_ready():
-                if chrome.poll() is not None:
-                    raise RuntimeError(f"Chrome exited before debugging startup: {chrome.returncode}")
-                try:
-                    with opener.open(f"http://127.0.0.1:{debug_port}/json/version", timeout=1) as response:
-                        return json.load(response)["webSocketDebuggerUrl"]
-                except (URLError, TimeoutError):
-                    return None
-
-            debugger = wait_for("Chrome debugging endpoint", debugger_ready)
-            browser_env = {**host_env, "ACCEPTANCE_PASSWORD": cfg["BOOTSTRAP_ADMIN_PASSWORD"]}
+            command, browser_env = browser_runner(args, clean, tmp, cfg, host_env, run, require, unused_port, wait_for, docker)
             problem_seq = sql(f"SELECT seq FROM contest_problem WHERE tenant_id={tenant} AND contest_id={contest_id} "
                              f"AND item_id=(SELECT id FROM content_item WHERE tenant_id={tenant} AND code='quiz-bft-safety-liveness' AND version='1.0.0')")
-            browser = subprocess.Popen(["node", root / "deploy/tests/business-browser.mjs", debugger,
-                                        f"http://127.0.0.1:{port}", contest_id, problem_seq, browser_evidence],
-                                       env=browser_env, stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8")
+            browser = subprocess.Popen([*command, "experiment-contest" if linked else "business", contest_id, problem_seq, practical_seq],
+                                       env=browser_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8")
             clean.callback(kill, browser)
             ready = queue.Queue()
 
             def await_browser_ready():
                 for line in browser.stdout:
+                    if line.strip() == "WAITING_FOR_ENV_READ_RETRY":
+                        ready.put("retry")
+                        continue
                     if line.strip() == "WAITING_FOR_SAFETY_EVENT":
                         ready.put(True)
                         return
@@ -854,12 +1045,757 @@ def verify(args, host_env, cfg, sql, run, require, unused_port, connection):
                 ready.put(False)
 
             threading.Thread(target=await_browser_ready, daemon=True).start()
-            require(ready.get(timeout=50),
+            sql("REVOKE SELECT ON sandbox FROM chaimir_app")
+            try:
+                require(ready.get(timeout=50) == "retry", "browser did not report the environment read failure")
+            finally:
+                sql("GRANT SELECT ON sandbox TO chaimir_app")
+            browser.stdin.write("RETRY_ENV_READ\n")
+            browser.stdin.flush()
+            require(ready.get(timeout=50) is True,
                     "browser did not log in and prepare an unsubmitted student answer")
             return browser
 
+        def create_revocation_namespace():
+            sandbox_namespace = "sbx-" + sandbox_id
+            if args.kube_context:
+                require(re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", sandbox_namespace) is not None,
+                        "acceptance sandbox namespace is not a valid Kubernetes name")
+                existing = kubectl("get", "namespace", sandbox_namespace, "--ignore-not-found", "-o", "name")
+                require(not existing.stdout.strip(), "acceptance sandbox namespace already exists outside this test")
+                namespace_object = {"apiVersion": "v1", "kind": "Namespace", "metadata": {
+                    "name": sandbox_namespace, "labels": {
+                        "app": "chaimir", "module": "sandbox", "app.kubernetes.io/part-of": "chaimir",
+                        "chaimir.io/managed-by": "chaimir-backend", "chaimir.io/sandbox": "true",
+                        "chaimir.io/tenant-id": tenant, "chaimir.io/sandbox-id": sandbox_id,
+                        "policy.sigstore.dev/include": "true", "pod-security.kubernetes.io/enforce": "restricted",
+                        "chaimir.io/purpose": "m2-revocation-acceptance"}}}
+                kubectl("create", "-f", "-", data=json.dumps(namespace_object))
+                clean.callback(kubectl, "delete", "namespace", sandbox_namespace, "--ignore-not-found=true",
+                               "--wait=true", "--timeout=120s", check=False)
+            return sandbox_namespace
+
+        def activate_revocation_probe():
+            sandbox_namespace = create_revocation_namespace()
+            if args.kube_context:
+                pod = {
+                    "apiVersion": "v1", "kind": "Pod",
+                    "metadata": {"name": "m2-revocation-probe", "namespace": sandbox_namespace,
+                                 "labels": {"app.kubernetes.io/name": "m2-revocation-probe"}},
+                    "spec": {
+                        "automountServiceAccountToken": False,
+                        "restartPolicy": "Never",
+                        "securityContext": {"runAsNonRoot": True, "runAsUser": 65532,
+                                            "seccompProfile": {"type": "RuntimeDefault"}},
+                        "containers": [{"name": "probe", "image": "registry.k8s.io/pause:3.10",
+                                        "imagePullPolicy": "IfNotPresent",
+                                        "securityContext": {"allowPrivilegeEscalation": False,
+                                                            "readOnlyRootFilesystem": True,
+                                                            "capabilities": {"drop": ["ALL"]}},
+                                        "resources": {"requests": {"cpu": "10m", "memory": "16Mi"},
+                                                      "limits": {"cpu": "100m", "memory": "64Mi"}}}],
+                    },
+                }
+                kubectl("apply", "-f", "-", data=json.dumps(pod))
+                def probe_ready():
+                    result = kubectl("get", "pod", "m2-revocation-probe", "-n", sandbox_namespace,
+                                     "-o", "json", check=False)
+                    if result.returncode:
+                        if "NotFound" in result.stderr:
+                            return False
+                        raise RuntimeError(f"Kubernetes probe Pod read failed: {result.stderr[-900:]}")
+                    pod_state = json.loads(result.stdout)
+                    statuses = pod_state.get("status", {}).get("containerStatuses", [])
+                    return (pod_state.get("status", {}).get("phase") == "Running" and len(statuses) == 1
+                            and statuses[0].get("ready") and statuses[0].get("imageID"))
+                image_id = wait_for("restricted Kubernetes sandbox probe Pod", probe_ready, timeout=120)
+                print(f"{sandbox_namespace} restricted probe Ready {image_id}", flush=True)
+            restore_paused_sandbox()
+
+        def restore_paused_sandbox():
+            require(sql(f"UPDATE sandbox SET status=3,phase=4,last_active_at=now(),expire_at=now()+interval '1 hour' "
+                        f"WHERE tenant_id={tenant} AND id={sandbox_id} AND status=5 RETURNING id").splitlines()[0] == sandbox_id,
+                    "acceptance historical sandbox could not be restored as an isolated paused fixture")
+
+        def login(number):
+            return http("POST", "/api/v1/auth/login/no", {"tenant_code": "acceptance-chainlab", "no": number,
+                        "password": cfg["BOOTSTRAP_ADMIN_PASSWORD"]})["access_token"]
+
+        def verify_student_chain(namespace, kube, owner):
+            from evm_runtime import deploy_named_pair, kube_pods, manifest, runtime_environment, start_chains, verify_receipt, verify_summary
+
+            commands = frozen_runtime["adapter_spec"]["capability_commands"]
+            target, = {commands[op]["exec_target"] for op in ("deploy", "tx", "query")}
+            pod_name, container = target.split("/")
+            runtime = manifest("runtime/" + frozen_runtime["code"])
+            runtimes = {pod_name: runtime}
+            refs = {pod_name: args.release_runtime_image}
+            if args.browser:
+                gas = manifest("tool/gas-profiler")
+                spec, = [c["resource_spec"] for c in frozen_sandbox["components"] if c["code"] == gas["name"]]
+                component, = spec["components"]
+                gas_pod = f"tool-{gas['name']}-{component['name']}"
+                refs[gas_pod] = args.release_gas_image
+                refs["workspace"] = args.release_workspace_image
+            if editor:
+                refs[web_name] = args.release_editor_image
+            create, pod, ready = kube_pods(namespace, kube, refs, workspace_claim="workspace" if editor else None)
+            if editor:
+                create("PersistentVolumeClaim", "workspace", spec={"accessModes": ["ReadWriteOnce"],
+                       "resources": {"requests": {"storage": "128Mi"}}})
+                port, = web_component["ports"]
+                svc_port, = service["ports"]
+                probe = web_component["readiness_probe"]
+                pod(web_name, manifest("tool/code-server"), [], ["tmp", "workspace"], container=web_component["name"],
+                    ports=[{"name": port["name"], "containerPort": port["container_port"]}],
+                    readinessProbe={"httpGet": {"path": probe["path"], "port": probe["port"]},
+                                    "periodSeconds": probe["period_seconds"], "failureThreshold": probe["failure_threshold"]})
+                create("Service", web_name, spec={"selector": {"app": web_name}, "ports": [{"name": svc_port["name"],
+                       "port": svc_port["port"], "targetPort": svc_port["target_port"], "protocol": svc_port["protocol"]}]})
+            if args.browser:
+                pod(gas_pod, gas, [], ["tmp", "workspace"], container=component["name"],
+                    command=gas["tool"]["keepalive_command"])
+                workspace = frozen_sandbox["workspace"]
+                ops = workspace["workload"]["ops"]
+                require(ops["exec_target"] == "workspace/student-shell" and ops["script_exec_target"] == "workspace/init-script",
+                        "Unexpected workspace targets")
+                pod("workspace", manifest("tool/workspace"), [], ["tmp", "workspace"], container="student-shell",
+                    initializer="init-script", command=["sleep", "2147483647"])
+            start_chains(pod, runtimes, runtime_environment(runtimes), container=container)
+            images = ready()
+            if args.browser:
+                prepare = [part.replace("{{workspace}}", workspace["directory"]) for part in ops["prepare_workspace"]]
+                kube("exec", "workspace", "-c", "init-script", "--", *prepare)
+                entries = kube("exec", "workspace", "-c", "student-shell", "--", "ls", "-A", workspace["directory"]).stdout
+                require(".chaimir-check." not in entries, "Workspace preparation left temporary probe files")
+                print(f"{cfg['DEPLOY_MODE']}: frozen workspace preparation passed on the mounted volume", flush=True)
+            metadata = {"name": "chain-exec", "namespace": namespace}
+            role = {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": metadata,
+                    "rules": [{"apiGroups": [""], "resources": ["pods/exec"], "resourceNames": [name for name in refs if not editor or name != web_name],
+                               "verbs": ["create"]}]}
+            kube("create", "-f", "-", obj=role)
+            kube("create", "-f", "-", obj={"apiVersion": role["apiVersion"], "kind": "RoleBinding", "metadata": metadata,
+                 "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": metadata["name"]},
+                 "subjects": binding["subjects"]})
+            restore_paused_sandbox()
+            shared, outsider = login("S20260002"), login("S20260003")
+            endpoint = f"/api/v1/sandbox/sandboxes/{sandbox_id}/chain/"
+            instance = frozen_runtime["instance_code"]
+            query = endpoint + f"query?runtime_instance={instance}&target=blockNumber"
+            http("GET", query, token=outsider, expected="22023")
+            http("GET", query, token=owner, expected="22004")
+            require(sql(f"UPDATE sandbox SET status=7 WHERE tenant_id={tenant} AND id={sandbox_id} AND status=3 "
+                        "RETURNING id").splitlines()[0] == sandbox_id, "Paused fixture did not enter Ready")
+            height = int(http("GET", query, token=owner)["block_number"])
+            require(sql(f"SELECT status FROM sandbox WHERE tenant_id={tenant} AND id={sandbox_id}") == "2",
+                    "First student action did not activate the Ready sandbox")
+            addresses = deploy_named_pair(http, endpoint + "deploy", instance, runtime, owner, outsider)
+            request = {"runtime_instance": instance, "payload": {"target_ref": "sample", "data": "0x1234"}}
+            http("POST", endpoint + "tx", request, token=outsider, expected="22023")
+            transaction = http("POST", endpoint + "tx", request, token=shared, timeout=90)
+            receipt = transaction["receipt"]
+            require(receipt["to"].lower() == addresses[0] and
+                    int(receipt["blockNumber"], 16) == height + 3 == int(http("GET", query, token=shared)["block_number"]),
+                    "Shared student did not reach the named contract on the experiment ledger")
+
+            def check_receipt(result):
+                ledger = kube("exec", pod_name, "-c", container, "--", "cast", "rpc", "--rpc-url", "http://127.0.0.1:8545",
+                              "eth_getTransactionReceipt", result["transactionHash"])
+                verify_receipt(result, json.loads(ledger.stdout))
+
+            check_receipt(receipt)
+            if args.browser:
+                sandbox_path = f"/api/v1/sandbox/sandboxes/{sandbox_id}"
+                files = sandbox_path + "/files"
+                instance_detail = http("GET", f"/api/v1/experiment/instances/{instance_id}", token=owner)
+                ref, = instance_detail["sandboxes"]
+                require(set(ref) == {"component_id", "stage", "sandbox_id", "runtime_instances"}
+                        and ref["sandbox_id"] == sandbox_id and ref["runtime_instances"] == [instance],
+                        "Experiment reference drifted from its stable sandbox binding")
+                def tool_status():
+                    state = http("GET", sandbox_path, token=shared)
+                    return {t["tool_code"]: t["status"] for t in state["tool_access"]}
+
+                run_path = sandbox_path + "/command-tools/gas-profiler/run"
+                argv, = gas["tool"]["command_policy"]["allowed_argv"]
+                analysis = {"command": argv, "stdin_base64": base64.b64encode(json.dumps(transaction).encode()).decode()}
+                require(tool_status()["gas-profiler"] == 4, "Missing Pod read access must close command execution")
+                http("POST", run_path, analysis, token=shared, expected="23003")
+                role["rules"].append({"apiGroups": [""], "resources": ["pods"], "resourceNames": [gas_pod], "verbs": ["get"]})
+                kube("patch", "role", metadata["name"], "--type=merge", "-p", json.dumps({"rules": role["rules"]}))
+                wait_for("Gas tool readiness after restoring scoped read access",
+                         lambda: tool_status() == {"gas-profiler": 1, "code-server": 4})
+                http("POST", run_path, analysis, token=outsider, expected="22023")
+                http("POST", run_path, {"command": [*argv, "extra"]}, token=owner, expected="23006")
+                result = http("POST", run_path, analysis, token=shared)
+                require(result["exit_code"] == 0, "Shared student's Gas analysis failed")
+                summary = json.loads(base64.b64decode(result["stdout_base64"], validate=True))
+                verify_summary(receipt, summary)
+                revision = http("GET", sandbox_path, token=shared)["workspace_revision"]
+                written = http("PUT", files, {"relative_path": "contract.txt", "expected_revision": revision,
+                               "expected_content_sha256": "",
+                               "content_base64": base64.b64encode(addresses[0].encode()).decode()}, token=shared)
+                require(written["content_sha256"] == hashlib.sha256(addresses[0].encode()).hexdigest(), "File write digest mismatch")
+                http("PUT", files, {"relative_path": "contract.txt", "expected_revision": written["workspace_revision"],
+                     "expected_content_sha256": "", "content_base64": ""}, token=shared, expected="11006")
+                http("GET", files + "?path=contract.txt", token=outsider, expected="22023")
+                experiment_id = sql(f"SELECT experiment_id FROM experiment_instance WHERE tenant_id={tenant} AND id={instance_id}")
+                with ExitStack() as session:
+                    work = tmp / "student-chain"
+                    work.mkdir()
+                    command, browser_env = browser_runner(args, session, work, cfg, host_env, run, require, unused_port,
+                                                          wait_for, docker, stage="chain")
+                    if editor:
+                        tunnel = subprocess.Popen(["kubectl", "--kubeconfig", str(args.kubeconfig), "--context", args.kube_context,
+                            "-n", namespace, "port-forward", "--address=127.0.0.1", "svc/" + web_name,
+                            f"{cfg['editor_forward']}:{svc_port['port']}"], stdout=log, stderr=log)
+                        session.callback(kill, tunnel)
+                        marker = work / "editor-waiting"
+                        browser_env["ACCEPTANCE_EDITOR"] = str(marker)
+                    browser = subprocess.Popen([*command, "student-chain", experiment_id, instance_id, instance], env=browser_env)
+                    session.callback(kill, browser)
+
+                    def check_owner_write():
+                        receipt = json.loads((command[-1] / "receipt.json").read_text(encoding="utf-8"))
+                        saved = http("GET", files + "?path=contract.txt", token=shared)
+                        require(base64.b64decode(saved["content_base64"], validate=True) == receipt["transactionHash"].encode()
+                                and int(saved["workspace_revision"]) == int(written["workspace_revision"]) + 1,
+                                "Shared student could not read the transaction written by the owner in the browser")
+                        return receipt
+
+                    if editor:
+                        wait_for("student opened the unavailable editor", lambda: marker.exists()
+                                 or browser.poll() is not None, timeout=110)
+                        require(browser.poll() is None and tunnel.poll() is None, "Browser or editor tunnel exited early")
+                        browser_receipt = check_owner_write()
+                        role["rules"].extend([{"apiGroups": [""], "resources": ["pods", "services"],
+                                               "resourceNames": [web_name], "verbs": ["get"]},
+                                              {"apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"], "verbs": ["list"]}])
+                        kube("patch", "role", metadata["name"], "--type=merge", "-p", json.dumps({"rules": role["rules"]}))
+                        wait_for("editor Service ready", lambda: tool_status()["code-server"] == 1)
+                    require(browser.wait(timeout=120) == 0, "Student workspace browser failed")
+                    if editor:
+                        saved = http("GET", files + "?path=contract.txt", token=shared)
+                        expected = "editor-" + browser_receipt["transactionHash"]
+                        require(base64.b64decode(saved["content_base64"], validate=True) == expected.encode()
+                                and saved["content_sha256"] == hashlib.sha256(expected.encode()).hexdigest()
+                                and int(saved["workspace_revision"]) == int(written["workspace_revision"]) + 1,
+                                "Stale write changed the code-server edit or the workspace revision")
+                        print(f"{cfg['DEPLOY_MODE']}: shared student verified code-server save through M2", flush=True)
+                    else:
+                        browser_receipt = check_owner_write()
+                require(browser_receipt["to"].lower() == addresses[0] and int(browser_receipt["blockNumber"], 16) == height + 4,
+                        "Browser did not reach the first named contract")
+                check_receipt(browser_receipt)
+                browser_summary = json.loads((command[-1] / "gas.json").read_text(encoding="utf-8"))
+                verify_summary(browser_receipt, browser_summary)
+                print(f"{cfg['DEPLOY_MODE']}: shared Gas {summary['total']}, browser Gas {browser_summary['total']}, scoped read recovered", flush=True)
+            print(f"{cfg['DEPLOY_MODE']}: M2 student owner and shared member verified {target}, outsider denied", flush=True)
+            return {"target": target, "images": images, "addresses": addresses, "receipt": receipt}
+
+        def verify_experiment_release():
+            nonlocal stop_server
+            teacher_token = login("T20260002")
+            catalog_path = "/api/v1/sandbox/catalog"
+            catalog = http("GET", catalog_path, token=teacher_token)
+            require(any(tool["code"] == "gas-profiler" for tool in catalog["tools"]),
+                    "Teacher catalog lacks the independent Gas tool")
+            code, version = frozen_runtime["code"], frozen_runtime["image_version"]
+            course_id = sql(f"SELECT e.course_id FROM experiment e JOIN experiment_instance i "
+                            f"ON e.id=i.experiment_id AND e.tenant_id=i.tenant_id WHERE i.tenant_id={tenant} AND i.id={instance_id}")
+            selection = {"infra": [], "tools": [{"code": "gas-profiler", "selection": "explicit"}], "links": [],
+                         "runtimes": [{"instance_code": "ledger", "runtime_code": code, "image_version": version}]}
+            draft = {"name": "实验准入 " + secrets.token_hex(5), "course_id": course_id, "wizard_step": 2,
+                     "collab_mode": 1, "components": {"envs": [{"id": "admission", "access_profile": "experiment", **selection}]}}
+            experiments = "/api/v1/experiment/experiments"
+
+            def listed(items):
+                return any(r["code"] == code and any(i["version"] == version for i in r["images"])
+                           for r in items["runtimes"] or [])
+
+            def check_new_registration(token, runtime, image):
+                # A disabled runtime keeps its new proof queued until the operator enables it.
+                path = "/api/v1/sandbox/runtimes"
+                fields = ("eco", "adapter_level", "adapter_spec", "capability_impl", "plugin_ref")
+                spec = {key: runtime[key] for key in fields}
+                registered = http("POST", path, {**spec, "code": "foundry-" + secrets.token_hex(5),
+                                  "name": "实验待接入链", "status": 3}, token=token)
+                path += f"/{registered['id']}/images"
+                request = {"image_url": image["image_url"], "version": "teacher-release-v1"}
+                created = http("POST", path, request, token=token)
+                require(created["runtime_id"] == registered["id"] and created["id"] != image["id"] and
+                        created["version"] == request["version"] and created["image_url"] == request["image_url"] and
+                        created["execution_digest"] == registered["execution_digest"] and created["status"] == 1 and
+                        created["selftest_status"] == 1 and http("GET", path, token=token) == [created],
+                        "New registration did not acquire an independent pending image identity")
+                entry = path + "/" + created["id"]
+                proof = http("GET", entry + "/selftest", token=token)
+                require(proof["runtime_id"] == registered["id"] and proof["image_id"] == created["id"] and
+                        proof["execution_digest"] == registered["execution_digest"] and proof["selftest_status"] == 1 and
+                        proof["detail"].get("result") == "queued", "Registration reused another runtime's proof")
+                require(all(r["code"] != registered["code"] for r in http("GET", catalog_path, token=teacher_token)["runtimes"] or []),
+                        "Unverified registration appeared in teacher catalog")
+                http("POST", path, {**request, "version": "teacher-release-v2"}, token=token, expected="21025")
+                disabled = http("DELETE", entry, token=token)
+                require(disabled == {**created, "status": 2} and http("GET", path, token=token) == [disabled],
+                        "Image delisting changed the registered identity or verification result")
+                print("saas: platform registration, independent queued selftest, teacher exclusion and image delisting passed", flush=True)
+
+            def check_platform_versions(expected):
+                if cfg["DEPLOY_MODE"] != "saas":
+                    return
+                token = http("POST", "/api/v1/auth/login/platform", {
+                    "username": cfg["BOOTSTRAP_PLATFORM_ADMIN_USERNAME"],
+                    "password": cfg["BOOTSTRAP_PLATFORM_ADMIN_PASSWORD"],
+                })["access_token"]
+                path = "/api/v1/sandbox/runtimes"
+                runtime, = [r for r in http("GET", path, token=token) if r["code"] == code]
+                path += f"/{runtime['id']}/images"
+                images = http("GET", path, token=token)
+                image, = [i for i in images if i["version"] == version]
+                require(image["image_url"] == revoked_image and image["runtime_id"] == runtime["id"] and
+                        image["execution_digest"] == runtime["execution_digest"] and image["selftest_status"] == 2,
+                        "Platform did not preserve the exact runtime selftest result")
+                require(listed(http("GET", catalog_path, token=token)) == expected,
+                        "Platform and teacher catalogs disagree on the admitted version")
+                request = {"image_url": revoked_image, "version": version}
+                if expected:
+                    check_new_registration(token, runtime, image)
+                    for invalid in (" " + version, version + " ", "x" * 65, "a\nb"):
+                        http("POST", path, {**request, "version": invalid}, token=token, expected="22015")
+                    http("POST", path, {**request, "digest": revoked_image.partition("@")[2]}, token=token, expected="22015")
+                http("POST", path, request, token=token, expected="21025" if expected else "22015")
+                require(http("GET", path, token=token) == images, "Rejected registrations changed the image list")
+                print(f"saas: platform and teacher catalog agreement, preserved selftest, registration checks, listed={expected}", flush=True)
+
+            check_platform_versions(True)
+            require(listed(catalog), "Verified runtime version missing before revocation")
+            require(http("POST", catalog_path + "/composition-preview", selection, token=teacher_token)["complete"],
+                    "Admitted runtime and Gas tool failed preview")
+            linked_draft = http("POST", experiments, draft, token=teacher_token)
+            digest = linked_draft["components"]["envs"][0]["composition_digest"]
+            snapshot = json.loads(sql(f"SELECT snapshot FROM sandbox_composition WHERE composition_digest='{digest}'"))
+            frozen, = snapshot["runtimes"]
+            tool_repos = {cfg["IMAGE_REGISTRY"] + "/tool/" + name for name in ("workspace", "gas-profiler")}
+            tool_images = {p["image_url"] for p in proofs if p["image_url"].split("@")[0] in tool_repos}
+            require(len(tool_images) == 2, "Expected one approved workspace image and one Gas image")
+            require(all(frozen[key] == frozen_runtime[key] for key in ("runtime_id", "image_id", "code", "image_url", "image_version")) and
+                    not frozen["adapter_spec"]["runtime_container"].get("image_url") and
+                    not {"workspace_ops", "private_archive_ops"}.intersection(frozen["adapter_spec"]) and
+                    {i["image_url"] for i in snapshot["image_closure"]} == tool_images | {revoked_image},
+                    "Teacher selection differs from frozen runtime, workspace or Gas image")
+            first, = selection["runtimes"]
+            pair = {**selection, "runtimes": [first, {**first, "instance_code": "peer"}]}
+            preview_path = catalog_path + "/composition-preview"
+            require(http("POST", preview_path, pair, token=teacher_token)["complete"],
+                    "Two named instances of the same image did not pass preview")
+            pair_env = {**draft["components"]["envs"][0], **pair}
+            pair_draft = {**draft, "name": draft["name"] + " 双实例", "components": {"envs": [pair_env]}}
+            twins = http("POST", experiments, pair_draft, token=teacher_token)
+            twin_digest = twins["components"]["envs"][0]["composition_digest"]
+            twin_snapshot = json.loads(sql(f"SELECT snapshot FROM sandbox_composition WHERE composition_digest='{twin_digest}'"))
+            sources = sorted((i["code"], i["version"], i["image_url"]) for i in snapshot["image_closure"]
+                             if i["category"] == "runtime")
+            expected_sources = sorted((alias + "/" + key.removeprefix("ledger/"), v, image)
+                                      for key, v, image in sources for alias in ("ledger", "peer"))
+            actual_sources = sorted((i["code"], i["version"], i["image_url"]) for i in twin_snapshot["image_closure"]
+                                    if i["category"] == "runtime")
+            require(twin_digest != digest and ("ledger/" + code, version, revoked_image) in sources and
+                    all(key.startswith("ledger/") for key, _, _ in sources) and actual_sources == expected_sources,
+                    f"Expected both named runtimes and their dependencies {expected_sources}, got {actual_sources}")
+            targets = {r["instance_code"]: r["adapter_spec"]["capability_commands"]["query"]["exec_target"]
+                       for r in twin_snapshot["runtimes"]}
+            require(set(targets) == {"ledger", "peer"} and len(set(targets.values())) == 2,
+                    "Named chain instances do not have separate query targets")
+            invalid_env = {**pair_env, "runtimes": [first, first]}
+            before = sql("SELECT count(*) FROM sandbox_composition")
+            http("POST", experiments, {**pair_draft, "name": draft["name"] + " 别名冲突",
+                 "components": {"envs": [invalid_env]}}, token=teacher_token, expected="72005")
+            require(sql("SELECT count(*) FROM sandbox_composition") == before,
+                    "Duplicate aliases created a composition snapshot")
+            route = "/api/v1/experiment/instances"
+            target = f"tenant_id={tenant} AND id={instance_id}"
+
+            def running_fixture():
+                sql(f"UPDATE experiment_instance SET status=2,finished_at=NULL,last_active_at=now() WHERE {target}")
+
+            def status():
+                return sql(f"SELECT status FROM experiment_instance WHERE {target}")
+
+            def recycle_event(run_scope):
+                seq = publish({"event_id": str(secrets.randbits(60)+1), "tenant_id": int(tenant),
+                               "trace_id": secrets.token_hex(16), "sandbox_id": int(sandbox_id), "source_ref": source,
+                               "scope_ref": run_scope, "reason": "idle", "recycled_at": datetime.now(timezone.utc).isoformat()},
+                              "sandbox.recycled")
+                wait_for("M7 recycled event ACK", lambda: acknowledged(seq, "sandbox.recycled"))
+
+            student_token = login("S20260001")
+            running_fixture()
+            recycle_event(source + ":scope:1")
+            require(status() == "2", "stale recycled event released the current experiment")
+            require(http("GET", route + "/" + instance_id, token=student_token)["status"] == 7 and status() == "7",
+                    "workbench did not reconcile missing sandbox.recycled")
+            running_fixture()
+            page = http("GET", route + "?status=2", token=teacher_token)
+            require(not page["list"] and page["total"] == 0 and page["facets"]["status"].get("7") == 1
+                    and status() == "7", "teacher filter or counts retained a released experiment")
+            running_fixture()
+            if args.kube_context:
+                from evm_runtime import verify_live_runtimes
+                require(code == "evm-foundry", "Release fixture must select the Foundry runtime")
+                namespace = create_revocation_namespace()
+
+                def kube(*command, obj=None, data=None, check=True):
+                    return kubectl("-n", namespace, *command, data=json.dumps(obj) if obj else data, check=check)
+
+                live = verify_live_runtimes(namespace, kube, twins["components"]["envs"][0]["runtimes"], args.release_runtime_image)
+                live.update(namespace=namespace, catalog_image=revoked_image, draft_digest=twin_digest,
+                            student_chain=verify_student_chain(namespace, kube, student_token))
+                (args.evidence_dir / f"release-{cfg['DEPLOY_MODE']}.json").write_text(
+                    json.dumps(live, indent=2), encoding="utf-8")
+                print(f"{cfg['DEPLOY_MODE']}: before withdrawal Foundry deployment and transaction passed, "
+                      f"Pods={list(live['images'])}, catalog={revoked_image}", flush=True)
+                require(status() == "2", "Experiment was released before withdrawal")
+            stop_server()
+            cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"] = env["PLATFORM_IMAGE_ATTESTATIONS_JSON"] = after_revocation
+            stop_server = start()
+            teacher_token = login("T20260002")
+            catalog = http("GET", catalog_path, token=teacher_token)
+            require(any(tool["code"] == "gas-profiler" for tool in catalog["tools"]),
+                    "Runtime revocation removed the independent Gas tool")
+            historical = http("GET", experiments + "/" + linked_draft["id"], token=teacher_token)
+            require(historical["components"]["envs"][0]["composition_digest"] == digest,
+                    "Reading a historical draft after revocation changed its composition")
+            twin_read = http("GET", experiments + "/" + twins["id"], token=teacher_token)["components"]["envs"][0]
+            require(twin_read["composition_digest"] == twin_digest and
+                    {(r["instance_code"], r["runtime_code"], r["image_version"]) for r in twin_read["runtimes"]} ==
+                    {("ledger", code, version), ("peer", code, version)}, "Historical named runtimes changed on withdrawal")
+            http("POST", preview_path, pair, token=teacher_token, expected="22017")
+            print(f"{cfg['DEPLOY_MODE']}: same-image named chain pair {targets}, duplicate rejection and historical read passed {twin_digest}", flush=True)
+            check_platform_versions(False)
+            require(not listed(catalog), "Teacher catalog still offers a revoked image version")
+            print(f"{cfg['DEPLOY_MODE']}: teacher preview, {code} + Gas freeze and historical read passed {digest}, "
+                  "revoked version absent from catalog", flush=True)
+            draft["name"] += " 新草稿"
+            before = sql("SELECT count(*) FROM sandbox_composition")
+            http("POST", catalog_path + "/composition-preview", selection, token=teacher_token, expected="22017")
+            http("POST", experiments, draft, token=teacher_token, expected="72005")
+            require(sql("SELECT count(*) FROM sandbox_composition") == before, "Rejected draft registered a snapshot")
+            selection["runtimes"] = []
+            draft["components"]["envs"][0]["runtimes"] = []
+            preview = http("POST", catalog_path + "/composition-preview", selection, token=teacher_token)
+            require(preview["complete"], "Gas tool preview still requires a revoked chain")
+            created = http("POST", experiments, draft, token=teacher_token)
+            restored = http("GET", experiments + "/" + created["id"], token=teacher_token)
+            gas_env = restored["components"]["envs"][0]
+            require(gas_env["composition_digest"] == created["components"]["envs"][0]["composition_digest"] and
+                    not gas_env["runtimes"] and [tool["code"] for tool in gas_env["tools"]] == ["gas-profiler"],
+                    "Teacher draft did not restore the frozen Gas-only environment")
+            images = json.loads(sql("SELECT json_agg(DISTINCT item->>'image_url') FROM sandbox_composition c "
+                                    "CROSS JOIN LATERAL jsonb_array_elements(c.snapshot->'image_closure') AS item "
+                                    f"WHERE c.composition_digest='{gas_env['composition_digest']}'"))
+            require(set(images) == tool_images,
+                    "Unexpected workspace and Gas image closure")
+            print(f"{cfg['DEPLOY_MODE']}: M2 rejected revoked preview, M7 rejected draft without snapshot, "
+                  f"Gas-only preview, freeze and teacher read passed {gas_env['composition_digest']}", flush=True)
+            if args.kube_context:
+                wait_for("M2 removing the experiment namespace", lambda: not kubectl(
+                    "get", "namespace", "sbx-" + sandbox_id, "--ignore-not-found", "-o", "name").stdout.strip(), timeout=90)
+                wait_for("M2 real recycle and image revocation ACKs", lambda: sql(
+                    f"SELECT count(DISTINCT event_type) FROM sandbox_lifecycle_outbox WHERE tenant_id={tenant} "
+                    f"AND sandbox_id={sandbox_id} AND status=3 AND event_type IN (1,2)") == "2")
+                subject = "sandbox.image_revoked"
+                stream = cfg["NATS_STREAM_NAME"]
+                message = rpc(f"$JS.API.STREAM.MSG.GET.{stream}", {"last_by_subj": subject})["message"]
+                revoked = json.loads(base64.b64decode(message["data"]))
+                require(revoked["source_ref"] == source and revoked["scope_ref"] == scope and
+                        str(revoked["sandbox_id"]) == sandbox_id, "Unexpected image revocation source")
+                wait_for("M8 acknowledgement of experiment revocation", lambda: acknowledged(message["seq"], subject))
+                dead = rpc(f"$JS.API.STREAM.MSG.GET.{stream}_DEAD",
+                           {"last_by_subj": cfg["NATS_DEAD_LETTER_PREFIX"] + "." + subject})
+                require(dead.get("error", {}).get("err_code") == 10037,
+                        "Experiment image revocation reached dead letters or could not be verified")
+                print(f"{cfg['DEPLOY_MODE']}: experiment revocation seq={message['seq']} acknowledged without dead letter", flush=True)
+            else:
+                recycle_event(scope)
+            wait_for("M7 release without a workbench read", lambda: status() == "7")
+            require(sql(f"SELECT status FROM sandbox WHERE tenant_id={tenant} AND id={sandbox_id}") == "5",
+                    "M7 released a live sandbox")
+            recycle_event(scope)
+            require(status() == "7", "duplicate recycle changed the release")
+            print(f"{cfg['DEPLOY_MODE']}: M7 stale event ignored, student and teacher recovery, filtered totals, "
+                  f"event release and duplicate ACK passed, Kubernetes={bool(args.kube_context)}", flush=True)
+
+            if args.browser:
+                command, browser_env = browser_runner(args, clean, tmp, cfg, host_env, run, require, unused_port, wait_for, docker)
+                subprocess.run([*command, "experiment-release", twins["id"], code, version],
+                               env=browser_env, check=True, timeout=150)
+                reopened = http("GET", experiments + "/" + twins["id"], token=login("T20260002"))
+                updated, = reopened["components"]["envs"]
+                require(updated["id"] == gas_env["id"] and not updated["runtimes"] and
+                        updated["composition_digest"] == gas_env["composition_digest"],
+                        "Browser repair did not freeze the same workspace and Gas composition as the teacher API")
+                require(json.loads(sql(f"SELECT snapshot FROM sandbox_composition WHERE composition_digest='{twin_digest}'")) == twin_snapshot,
+                        "Repairing the draft changed its original frozen snapshot")
+                print(f"{cfg['DEPLOY_MODE']}: teacher repaired revoked draft, original snapshot preserved, "
+                      f"Gas-only digest {updated['composition_digest']}", flush=True)
+
+        inbox_path = "/api/v1/notify/inbox"
+
+        def enable_experiment_modules(admin_token, school):
+            modules = list(dict.fromkeys([*school["enabled_modules"], "grade", "sim"]))
+            return http("PATCH", "/api/v1/tenant/config",
+                 {"display_name": school["display_name"], "enabled_modules": modules,
+                  "auth_mode": school["auth_mode"], "enable_activation_code": school["enable_activation_code"]},
+                 token=admin_token)
+
+        def verify_experiment_contest(teacher_token, student_token):
+            redis("DEL", f"tenant:{tenant}:notify:send:experiment.completed")
+            practical_seq = verify_contest_env_recovery(http, sql, require, tenant, contest_id, student_token)
+            browser = start_browser(contest_id, practical_seq)
+            sql("CREATE FUNCTION fixture_safety_ack_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                f"IF NEW.published_at IS NOT NULL AND EXISTS (SELECT 1 FROM sandbox_lifecycle_outbox "
+                f"WHERE id::text=NEW.event_id AND sandbox_id={sandbox_id} AND event_type=1) THEN "
+                "RAISE EXCEPTION 'fixture safety ACK commit failure'; END IF; RETURN NEW; END $$; "
+                "CREATE TRIGGER fixture_safety_ack_failure BEFORE UPDATE ON contest_safety_notification "
+                "FOR EACH ROW EXECUTE FUNCTION fixture_safety_ack_failure()")
+            sandbox_namespace, sandbox_source, sandbox_scope = sql(
+                f"SELECT 'sbx-' || id::text,source_ref,scope_ref FROM sandbox WHERE tenant_id={tenant} AND id={sandbox_id}").split("|")
+            require((sandbox_source, sandbox_scope) == (source, scope),
+                    "acceptance contest sandbox and submitted contest scope do not match")
+            activate_revocation_probe()
+
+            def revoked_event():
+                row = sql(f"SELECT o.id::text || '|' || o.tenant_id::text || '|' || o.trace_id || '|' || o.sandbox_id::text "
+                          "|| '|' || s.source_ref || '|' || s.scope_ref || '|' || o.reason || '|' || "
+                          "to_char(o.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') "
+                          "|| '|' || o.status::text FROM sandbox_lifecycle_outbox o "
+                          "JOIN sandbox s ON (s.tenant_id,s.id)=(o.tenant_id,o.sandbox_id) "
+                          f"WHERE o.tenant_id={tenant} AND o.sandbox_id={sandbox_id} AND o.event_type=1 "
+                          "ORDER BY o.id DESC LIMIT 1")
+                if not row:
+                    return False
+                event_id, event_tenant, trace_id, event_sandbox, event_source, event_scope, reason, revoked_at, outbox_status = row.split("|")
+                if int(outbox_status) != 3:
+                    return False
+                return {"event_id": event_id, "tenant_id": int(event_tenant), "trace_id": trace_id,
+                        "sandbox_id": int(event_sandbox), "source_ref": event_source, "scope_ref": event_scope,
+                        "reason": reason, "revoked_at": revoked_at, "outbox_status": int(outbox_status)}
+
+            security = wait_for("M2 actual image-revocation scan and broker-confirmed event", revoked_event)
+            require(security["outbox_status"] == 3 and security["source_ref"] == source and
+                    security["scope_ref"] == scope and security["reason"] == "image_security_revoked",
+                    "M2 lifecycle outbox lost its committed contest identity or broker acknowledgement")
+            safety_rows = f"tenant_id={tenant} AND event_id='{security['event_id']}'"
+            safety_inbox = (f"tenant_id={tenant} AND source_ref IN (SELECT payload->>'request_id' "
+                            f"FROM contest_safety_notification WHERE {safety_rows})")
+            if args.kube_context:
+                wait_for("M2 deleting the actual Kubernetes sandbox namespace", lambda: not kubectl(
+                    "get", "namespace", sandbox_namespace, "--ignore-not-found", "-o", "name").stdout.strip(), timeout=60)
+                wait_for("M2 terminal state after Kubernetes cleanup", lambda: sql(
+                    f"SELECT status::text || '|' || image_security_revoked::text FROM sandbox "
+                    f"WHERE tenant_id={tenant} AND id={sandbox_id}") == "5|true")
+                wait_for("M2 recycled outbox after Kubernetes cleanup", lambda: sql(
+                    f"SELECT count(*) FROM sandbox_lifecycle_outbox WHERE tenant_id={tenant} "
+                    f"AND sandbox_id={sandbox_id} AND event_type=2") == "1")
+                print(f"{cfg['DEPLOY_MODE']}: M2 deleted Kubernetes namespace {sandbox_namespace} and its ready probe Pod after broker-acked image_revoked", flush=True)
+            else:
+                require(sql(f"SELECT status::text || '|' || image_security_revoked::text FROM sandbox "
+                            f"WHERE tenant_id={tenant} AND id={sandbox_id}") == "4|true" and
+                        sql(f"SELECT count(*) FROM sandbox_lifecycle_outbox WHERE tenant_id={tenant} "
+                            f"AND sandbox_id={sandbox_id} AND event_type=2") == "0",
+                        "failed Kubernetes cleanup must preserve the revoked recycling state without emitting a terminal event")
+            wait_for("M8 consuming M2 image-revocation event", lambda: sql(
+                f"SELECT count(*) FROM contest_safety_incident WHERE {safety_rows}") == "1")
+            wait_for("M8 safety requests reaching the real M10 handler", lambda: sql(
+                f"SELECT count(*) FROM notification WHERE {safety_inbox}") == "2")
+            require(sql(f"SELECT count(*) FROM contest_safety_notification WHERE {safety_rows} AND published_at IS NULL") == "2",
+                    "M8 acceptance did not exercise the post-ACK transaction failure")
+            sql("DROP TRIGGER fixture_safety_ack_failure ON contest_safety_notification; DROP FUNCTION fixture_safety_ack_failure()")
+            wait_for("M8 same frozen request recovery", lambda: sql(
+                f"SELECT count(*) FROM contest_safety_notification WHERE {safety_rows} AND published_at IS NOT NULL") == "2")
+            sequence = publish({key: value for key, value in security.items() if key != "outbox_status"},
+                               "sandbox.image_revoked")
+            wait_for("duplicate M8 security event ACK", lambda: acknowledged(sequence, "sandbox.image_revoked"))
+            require(sql(f"SELECT count(*) FROM contest_safety_incident WHERE {safety_rows}") == "1" and
+                    sql(f"SELECT count(*) FROM contest_safety_notification WHERE {safety_rows}") == "2" and
+                    sql(f"SELECT count(*) FROM notification WHERE {safety_inbox}") == "2",
+                    "M8 retry duplicated its incident, frozen requests or M10 inbox rows")
+            print(f"{cfg['DEPLOY_MODE']}: M2 image revocation {security['event_id']} broker-acked before cleanup; "
+                  "M8 consumed the same event, M10 notifications recovered, and duplicate delivery stayed idempotent",
+                  flush=True)
+            if browser:
+                output, _ = browser.communicate(timeout=120)
+                if browser.returncode:
+                    activity = sql("SELECT pid, state, wait_event_type, wait_event, "
+                                   "round(extract(epoch FROM clock_timestamp()-xact_start)), "
+                                   "substring(query from '^-- name: ([A-Za-z0-9_]+)') "
+                                   "FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() ORDER BY pid")
+                    (args.evidence_dir / f"browser-{cfg['DEPLOY_MODE']}" / "database-activity.txt").write_text(activity, encoding="utf-8")
+                    if server_container:
+                        run(*docker, "kill", "--signal=QUIT", server_container, env=host_env)
+                        run(*docker, "wait", server_container, env=host_env, timeout=15)
+                require(browser.returncode == 0, "real business browser acceptance failed")
+                print(output.strip(), flush=True)
+                # Real browser logins rotate the same accounts' earlier HTTP sessions.
+                teacher_token, student_token = login("T20260002"), login("S20260001")
+                m7 = json.loads((args.evidence_dir / f"browser-{cfg['DEPLOY_MODE']}" / "m7-experiment.json").read_text(encoding="utf-8"))
+                experiment_id = int(m7["experiment_id"])
+                instance_id = int(m7["instance_id"])
+                sim_session_id = int(m7["sim_session_id"])
+                report_instance_id = int(m7["report_instance_id"])
+                report_student_id = int(m7["report_student_id"])
+                require(all(m7["flow"].values()), "browser M7 workflow did not record every completed UI action")
+                course_id = int(sql(f"SELECT id FROM course WHERE tenant_id={tenant} AND name='区块链系统设计与安全实践'"))
+                require(sql(f"SELECT status::text || '|' || require_report::text || '|' || course_id::text "
+                            f"FROM experiment WHERE tenant_id={tenant} AND id={experiment_id}") == f"2|true|{course_id}",
+                        "teacher UI did not publish a report-required course experiment")
+                require(sql(f"SELECT name FROM course WHERE tenant_id={tenant} AND id={course_id}") ==
+                        "区块链系统设计与安全实践", "browser-created experiment course binding changed")
+                instance_row = sql(f"SELECT owner_account_id::text || '|' || status::text || '|' || 'experiment:' || extract(year FROM started_at AT TIME ZONE 'UTC')::int || ':instance:' || id || '|' || 'experiment:' || extract(year FROM started_at AT TIME ZONE 'UTC')::int || ':instance:' || id || ':scope:' || generation_id "
+                                   f"|| '|' || sim_session_refs::text FROM experiment_instance "
+                                   f"WHERE tenant_id={tenant} AND id={instance_id} AND experiment_id={experiment_id}")
+                owner_id, instance_status, instance_source, instance_scope, refs_raw = instance_row.split("|", 4)
+                require(int(owner_id) == student and instance_status == "5",
+                        "student UI finish did not recycle its actual experiment instance")
+                instance_refs = json.loads(refs_raw)
+                require(any(str(ref["session_id"]) == str(sim_session_id) and
+                            ref["package_code"] == "builtin__runtime-gas-metering" and
+                            ref["version"] == "1.0.0" for ref in instance_refs),
+                        "M7 instance did not retain the UI-created M4 session reference")
+                session_row = sql(f"SELECT s.owner_account_id::text || '|' || CASE p.author_type WHEN 1 THEN '1' ELSE '2' END || '|' || s.status::text "
+                                  f"|| '|' || s.source_ref || '|' || s.scope_ref || '|' || p.code || '|' || p.version "
+                                  f"FROM sim_session s JOIN sim_package p ON p.id=s.package_id "
+                                  f"WHERE s.tenant_id={tenant} AND s.id={sim_session_id}")
+                session_owner, compute, session_status, session_source, session_scope, package_code, package_version = session_row.split("|")
+                require((int(session_owner), compute, session_status, session_source, session_scope, package_code, package_version) ==
+                        (student, "1", "2", instance_source, instance_scope,
+                         "builtin__runtime-gas-metering", "1.0.0"),
+                        "M7 recycle did not archive the correctly scoped browser M4 session")
+                replay_path = f"/api/v1/sim/sessions/{sim_session_id}/replay"
+                replay = http("GET", replay_path, token=student_token)
+                actions = json.loads(sql("SELECT jsonb_agg(jsonb_build_object('seq',seq,'at_tick',at_tick,"
+                                         "'event_type',event_type,'payload',payload) ORDER BY seq) FROM sim_action_log "
+                                         f"WHERE tenant_id={tenant} AND session_id={sim_session_id}"))
+                require(replay["read_only"] and replay["package_code"] == package_code and replay["version"] == package_version
+                        and replay["actions"] == actions and any(row["event_type"] == "attack" for row in actions),
+                        "the session owner must receive the archived browser actions in their original order")
+                http("GET", replay_path, token=teacher_token, expected="11002")
+                print(f"{cfg['DEPLOY_MODE']}: archived M4 replay matched persisted actions; nonmember read was denied", flush=True)
+                report_row = sql(f"SELECT student_id::text || '|' || CASE WHEN manual_score IS NULL THEN '1' ELSE '2' END || '|' || manual_score::text "
+                                 f"|| '|' || comment || '|' || content_ref FROM experiment_report "
+                                 f"WHERE tenant_id={tenant} AND instance_id={report_instance_id} AND student_id={report_student_id}")
+                report_student, report_status, report_score, report_comment, content_ref = report_row.split("|", 4)
+                require(int(report_student) == student and report_status == "2" and float(report_score) == 91.5 and
+                        report_comment == m7["teacher_comment"],
+                        "real teacher UI did not grade the student's uploaded report")
+                report_prefix = (f"s3://{cfg['OBJECT_STORAGE_BUCKET_REPORT']}/{tenant}/experiment/report/"
+                                 f"{instance_id}/{student}/")
+                require(content_ref.startswith(report_prefix),
+                        "uploaded report object is outside its tenant/instance/student ownership path")
+
+                def m7_score_delivered():
+                    outbox_row = sql(f"SELECT id::text || '|' || status::text || '|' || payload::text "
+                                     f"FROM experiment_event_outbox WHERE tenant_id={tenant} AND experiment_id={experiment_id} "
+                                     f"AND aggregate_id={instance_id} AND subject=1 "
+                                     "ORDER BY event_revision DESC LIMIT 1")
+                    if not outbox_row:
+                        return False
+                    event_id, status, payload_raw = outbox_row.split("|", 2)
+                    if status != "3":
+                        return False
+                    payload = json.loads(payload_raw)
+                    if (float(payload["score"]) != 91.5 or float(payload["max_score"]) != 100 or
+                            payload["pending"] or student not in payload["student_ids"]):
+                        return False
+                    projected = sql(f"SELECT count(*) FROM course_experiment_score WHERE tenant_id={tenant} "
+                                    f"AND experiment_id={experiment_id} AND instance_id={instance_id} AND student_id={student} "
+                                    f"AND score=91.5 AND max_score=100 AND score_revision={int(payload['score_revision'])} AND NOT pending")
+                    notified = sql(f"SELECT count(*) FROM notification WHERE tenant_id={tenant} "
+                                   f"AND source_ref='experiment:2026:score:{event_id}'")
+                    return projected == "1" and notified == "1"
+
+                wait_for("browser-created M7 score outbox to M6 and M10", m7_score_delivered)
+                student_notices = http("GET", "/api/v1/notify/inbox?type=experiment.completed&page=1&size=100",
+                                       token=student_token)["list"]
+                require(any(row["link"] == f"/student/experiments/{experiment_id}" for row in student_notices),
+                        "M7 UI grading event did not reach the actual student's M10 inbox")
+                print(f"{cfg['DEPLOY_MODE']}: real M7/M4 browser workflow, report object ownership, recycled instance, M6 score projection and M10 student inbox passed", flush=True)
+            contest_path = f"/api/v1/contest/contests/{contest_id}"
+            require(http("GET", contest_path, token=teacher_token)["safety_paused"], "teacher did not observe the safety pause")
+            require(http("GET", f"/api/v1/contest/student/contests/{contest_id}", token=student_token)["safety_paused"],
+                    "student did not observe the safety pause")
+            counts = (f"SELECT (SELECT count(*) FROM solve_submission WHERE tenant_id={tenant}),"
+                      f"(SELECT count(*) FROM judge_task WHERE tenant_id={tenant} AND source_scope=3),"
+                      f"(SELECT count(*) FROM sandbox WHERE tenant_id={tenant} AND access_profile=2)")
+            before = sql(counts)
+            practical_id, content = sql(
+                f"SELECT problem_seq,content_ref FROM solve_submission WHERE tenant_id={tenant} AND contest_id={contest_id}").split("|", 1)
+            theory_seq = sql(f"SELECT seq FROM contest_problem WHERE tenant_id={tenant} AND contest_id={contest_id} "
+                             f"AND item_id=(SELECT id FROM content_item WHERE tenant_id={tenant} AND code='quiz-bft-safety-liveness' AND version='1.0.0')")
+            for problem_seq, body in ((practical_id, {"content_ref": json.loads(content), "sandbox_ref": sandbox_id}),
+                                     (theory_seq, {"content_ref": {"student_answer": "在部分节点作恶时仍保持一致性"}})):
+                http("POST", contest_path + f"/problems/{problem_seq}/submit", body,
+                     token=student_token, expected="81003")
+            http("POST", contest_path + f"/problems/{practical_id}/env",
+                 {"request_ref": "contest:2026:env:paused-acceptance"}, token=student_token, expected="81003")
+            require(sql(counts) == before, "paused HTTP requests created a submission, judge task or sandbox")
+            require(http("POST", contest_path + "/safety-notifications/retry", token=teacher_token)["retried_count"] == 0,
+                    "teacher retry requeued already acknowledged safety requests")
+            http("POST", contest_path + "/safety-notifications/retry", token=student_token, expected="11002")
+            for token, role in ((teacher_token, "teacher"), (student_token, "student")):
+                notices = http("GET", inbox_path + "?type=contest.safety_paused", token=token)["list"]
+                require(len(notices) == 1 and notices[0]["link"] == f"/{role}/contests/{contest_id}",
+                        "M8 safety notice crossed its frozen recipient or role boundary")
+            require(sql(f"SELECT count(*) FROM audit_log WHERE tenant_id={tenant} AND target_id={contest_id} "
+                        "AND action IN ('contest.safety.pause','contest.safety.notifications.retry')") == "2",
+                    "M8 safety pause or teacher retry audit was missing or duplicated")
+            print(f"{cfg['DEPLOY_MODE']}: M8 real safety transaction/outbox, ACK commit failure recovery, duplicate event, paused submission/environment rejection and teacher/student HTTP inbox passed", flush=True)
+            theory = runpy.run_path(str(Path(__file__).with_name("contest-theory.py")))
+            theory["verify"](cfg, http, sql, require, wait_for, teacher_token, student_token)
+
+            experiment_id, instance_id, course_id = sql(
+                "SELECT e.id::text || '|' || i.id::text || '|' || e.course_id::text FROM experiment e "
+                "JOIN experiment_instance i ON i.tenant_id=e.tenant_id AND i.experiment_id=e.id "
+                f"WHERE e.tenant_id={tenant} AND i.owner_account_id={student} "
+                "ORDER BY e.created_at DESC, i.id DESC LIMIT 1").split("|")
+            teaching_stats = http("GET", "/api/v1/teaching/internal/stats", internal=True)
+            require(int(teaching_stats["tenant_id"]) == int(tenant) and teaching_stats["course_count"] > 0,
+                    "signed M6 statistics lost the service tenant or its course data")
+            experiment_stats = http(
+                "GET", f"/api/v1/experiment/internal/stats?course_id={course_id}&tenant_id=9223372036854775807",
+                internal=True)
+            require(int(experiment_stats["tenant_id"]) == int(tenant) and
+                    int(experiment_stats["course_id"]) == int(course_id) and experiment_stats["experiment_count"] > 0,
+                    "M7 statistics trusted the query tenant instead of the signed tenant")
+            contest_stats = http("GET", "/api/v1/contest/internal/stats", internal=True)
+            require(int(contest_stats["tenant_id"]) == int(tenant) and contest_stats["contest_count"] > 0,
+                    "signed M8 statistics lost the service tenant or its contest data")
+            grades = http("GET", f"/api/v1/teaching/internal/courses/{course_id}/grades", internal=True)
+            require(isinstance(grades, list) and all(
+                int(row["tenant_id"]) == int(tenant) and int(row["course_id"]) == int(course_id) for row in grades),
+                "M6 internal grades escaped the signed tenant or requested course")
+            score = http("GET", f"/api/v1/experiment/internal/instances/{instance_id}/score", internal=True)
+            require(int(score["tenant_id"]) == int(tenant) and int(score["experiment_id"]) == int(experiment_id) and
+                    int(score["instance_id"]) == int(instance_id) and int(score["student_id"]) == int(student),
+                    "M7 internal score did not preserve the signed tenant and instance identity")
+            achievements = http(
+                "GET", f"/api/v1/contest/internal/students/{student}/contest-achievements", internal=True)
+            require(isinstance(achievements, list) and all(
+                int(row["tenant_id"]) == int(tenant) and int(row["student_id"]) == int(student) for row in achievements),
+                "M8 internal achievements escaped the signed tenant or requested student")
+            print(f"{cfg['DEPLOY_MODE']}: signed M6/M7/M8 internal stats, grade, score and achievement routes passed", flush=True)
+
         try:
             stop_server = start()
+            if linked:
+                admin_token = login("T20260001")
+                enable_experiment_modules(admin_token, http("GET", "/api/v1/tenant/config", token=admin_token))
+                verify_experiment_contest(login("T20260002"), login("S20260001"))
+                return
+            if release_only:
+                verify_experiment_release()
+                return
             if grade_only:
                 sql(f"UPDATE tenant SET enabled_modules="
                     f"ARRAY['teaching','experiment','contest','grade'] WHERE id={tenant}")
@@ -1187,7 +2123,6 @@ VALUES ({review_id},{review_package_id},{teacher},1,'2001-01-01T00:00:00Z');
             http("PUT", "/api/v1/notify/preferences", {"type": "contest.started", "enabled": False}, token=teacher_token, expected="A0005")
             print(f"{cfg['DEPLOY_MODE']}: M10 event identity rejection and forced preference boundary passed", flush=True)
 
-            inbox_path = "/api/v1/notify/inbox"
             inbox = http("GET", inbox_path + f"?type={typ}&page=1&size=100", token=teacher_token)
             restart = next(row for row in inbox["list"] if row["type"] == typ and "restart" in row["content"])
             require(restart["title"] == "新作业已发布", "M10 restart recovery did not use the catalog title")
@@ -1330,10 +2265,16 @@ VALUES ({review_id},{review_package_id},{teacher},1,'2001-01-01T00:00:00Z');
             for number, identity, organization, phone, roles in (
                     ("CI-T-REF", 2, department, "13800009991", [3]),
                     ("CI-S-REF", 1, student_class, "13800009992", [4])):
-                body = {"phone": phone, "name": "database account fixture", "no": number,
+                body = {"phone": "\t" + phone + "\u3000", "name": "database account fixture", "no": number,
                         "base_identity": identity, "org_id": organization,
                         "initial_password": cfg["BOOTSTRAP_ADMIN_PASSWORD"], "use_activation": False}
                 created = http("POST", "/api/v1/accounts", body, token=admin_token)["account"]
+                directory = http("GET", "/api/v1/accounts?keyword=" + phone, token=admin_token)
+                signed_in = http("POST", "/api/v1/auth/login/phone", {"phone": phone, "password": cfg["BOOTSTRAP_ADMIN_PASSWORD"]})
+                require(directory["total"] == 1 and directory["list"][0]["id"] == created["id"] and
+                        created["phone_masked"] == signed_in["account"]["phone_masked"] == phone[:3] + "****" + phone[7:] and
+                        signed_in["account"]["id"] == created["id"],
+                        "account creation, directory lookup, display masking and phone login must share canonical digits")
                 require(created["roles"] == roles and created["org_id"] == organization and created["no"] == number and
                         (created.get("enrollment_year") == int(student_enrollment_year) if identity == 1 else "enrollment_year" not in created),
                         "new account did not return its stored organization and derived base role")
@@ -1354,7 +2295,15 @@ VALUES ({review_id},{review_package_id},{teacher},1,'2001-01-01T00:00:00Z');
             require(http("GET", f"/api/v1/accounts/{peer}", token=admin_token)["roles"] == [3],
                     "school administration revoke removed the teacher base role")
             http("POST", f"/api/v1/accounts/{student}/grant-admin", token=admin_token, expected="12013")
-            print(f"{cfg['DEPLOY_MODE']}: M1 HTTP teacher/student creation, details update, derived roles and administration grant/revoke passed", flush=True)
+            shared_phone = {"phone": "13900002001", "password": cfg["BOOTSTRAP_ADMIN_PASSWORD"]}
+            # Selecting tenants returns no credentials; avoid rotating the student's ongoing session here.
+            if cfg["DEPLOY_MODE"] == "saas":
+                options = http("POST", "/api/v1/auth/login/phone", shared_phone)
+                require(options["need_select_tenant"] and not options.get("access_token") and
+                        {t["code"] for t in options["tenants"]} == {"acceptance-chainlab", "acceptance-isolation"},
+                        "the shared phone must offer its two schools before password login")
+            http("POST", "/api/v1/auth/login/phone", {**shared_phone, "tenant_id": "9223372036854775807"}, expected="12004")
+            print(f"{cfg['DEPLOY_MODE']}: M1 HTTP normalized account creation, phone search/login, tenant selection, derived roles and administration grant/revoke passed", flush=True)
             import_records = [
                 ["phone", "name", "no", "org_id", "title", "initial_password"],
                 ["13800009993", "Imported teacher", "CI-IMPORT-REF", department, "fixture", cfg["BOOTSTRAP_ADMIN_PASSWORD"]],
@@ -1407,11 +2356,7 @@ VALUES ({review_id},{review_package_id},{teacher},1,'2001-01-01T00:00:00Z');
                  token=admin_token, expected="11011")
             require(http("GET", "/api/v1/tenant/config", token=admin_token)["enabled_modules"] == school["enabled_modules"],
                     "invalid module configuration changed tenant authorization")
-            modules = list(dict.fromkeys([*school["enabled_modules"], "grade", "sim"]))
-            saved_modules = http("PATCH", "/api/v1/tenant/config",
-                 {"display_name": school["display_name"], "enabled_modules": modules,
-                  "auth_mode": school["auth_mode"], "enable_activation_code": school["enable_activation_code"]},
-                 token=admin_token)
+            saved_modules = enable_experiment_modules(admin_token, school)
             require(saved_modules['enabled_modules'] == ['teaching','experiment','contest','sim','grade'],
                     'native tenant module update did not normalize the closed set')
             require(http('GET', '/api/v1/me', token=admin_token)['enabled_modules'] == saved_modules['enabled_modules'],
@@ -1442,16 +2387,22 @@ VALUES ({review_id},{review_package_id},{teacher},1,'2001-01-01T00:00:00Z');
             grade_export = http("GET", f"/api/v1/teaching/courses/{course_id}/grades/export", token=teacher_token)
             wait_for("course grade XLSX export", lambda: sql(f"SELECT status FROM transfer_task WHERE id={grade_export['task_id']}") == "4")
             for exported, token, signature in ((audit_export, admin_token, b"id,tenant_id"), (grade_export, teacher_token, b"PK")):
-                task_path = "/api/v1/transfer/tasks/" + exported["task_id"]
+                task_id = exported["task_id"]
+                require(isinstance(task_id, str) and task_id.isdecimal(), "public export ID must be a decimal string")
+                require(sql(f"SELECT count(*) FROM audit_log WHERE action IN ('admin.audit.export', 'teaching.grade.export') "
+                            f"AND detail->'transfer_task_id' = to_jsonb({task_id}::bigint)") == "1",
+                        "export audit must retain the exact numeric task ID")
+                task_path = "/api/v1/transfer/tasks/" + task_id
                 task = http("GET", task_path, token=token)
-                require(task["status"] == "succeeded" and "input" not in task, "public task exposed its input or lost its terminal state")
+                require(task["task_id"] == task_id and task["status"] == "succeeded" and "input" not in task, "public task exposed its input or lost its terminal state")
                 http("GET", task_path, token=student_token, expected="11603")
-                grant = http("POST", task_path + "/download-grant", token=token)
-                download_request = Request(base + "/api/v1/storage/download?token=" + grant["token"],
-                                  headers={"Authorization": "Bearer " + token})
-                with opener.open(download_request, timeout=15) as response:
-                    artifact = response.read()
-                require(artifact.startswith(signature), "downloaded export was not the real CSV or XLSX artifact")
+                grants = [http("POST", task_path + "/download-grant", token=token)["token"] for _ in range(2)]
+                require(grants[0] != grants[1], "independent export grants share a token")
+                for grant in grants:
+                    download = "/api/v1/storage/download?token=" + grant
+                    with opener.open(Request(base + download, headers={"Authorization": "Bearer " + token}), timeout=15) as response:
+                        require(response.read().startswith(signature), "downloaded export was not the real CSV or XLSX artifact")
+                    http("GET", download, token=token, expected="11702")
             print(f"{cfg['DEPLOY_MODE']}: M9 export rollback/retry/process restart and M6 XLSX export, private input, ownership and real artifact downloads passed", flush=True)
             teaching_path = "/api/v1/teaching"
             schedule = [{"weekday": 2, "period": "13:30–15:05", "room": "实验室 A302"},
@@ -1507,6 +2458,7 @@ VALUES ({review_id},{review_package_id},{teacher},1,'2001-01-01T00:00:00Z');
             again = http("POST", teaching_path + "/courses/join", {"invite_code": new_course["invite_code"]}, token=student_token)
             require("id" not in member and member == again and member["student_id"] == str(student),
                     "repeat enrollment changed its business identity or join time")
+            verify_class_enrollment(http, sql, require, tenant, new_course, teacher_token, peer_token, student_token, member)
             http("POST", teaching_path + f"/lessons/{lesson['id']}/progress",
                  {"status": 2, "video_pos": 10, "duration_sec": 4}, token=student_token)
             http("POST", teaching_path + f"/lessons/{lesson['id']}/progress",
@@ -1680,249 +2632,7 @@ VALUES ({review_id},{review_package_id},{teacher},1,'2001-01-01T00:00:00Z');
                     "M7 score notification did not reach the authorized student inbox")
             print(f"{cfg['DEPLOY_MODE']}: M7 HTTP grading, broker outage/outbox recovery, M6 group scores and M10 student inbox passed", flush=True)
 
-            redis("DEL", f"tenant:{tenant}:notify:send:experiment.completed")
-            if business:
-                business["verify"](args, cfg, http, sql, require, wait_for, teacher_token, student_token, kubectl, clean, kubeconfig)
-            browser = start_browser(contest_id)
-            sql("CREATE FUNCTION fixture_safety_ack_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
-                f"IF NEW.published_at IS NOT NULL AND EXISTS (SELECT 1 FROM sandbox_lifecycle_outbox "
-                f"WHERE id::text=NEW.event_id AND sandbox_id={sandbox_id} AND event_type=1) THEN "
-                "RAISE EXCEPTION 'fixture safety ACK commit failure'; END IF; RETURN NEW; END $$; "
-                "CREATE TRIGGER fixture_safety_ack_failure BEFORE UPDATE ON contest_safety_notification "
-                "FOR EACH ROW EXECUTE FUNCTION fixture_safety_ack_failure()")
-            sandbox_namespace, sandbox_source, sandbox_scope = sql(
-                f"SELECT 'sbx-' || id::text,source_ref,scope_ref FROM sandbox WHERE tenant_id={tenant} AND id={sandbox_id}").split("|")
-            require((sandbox_source, sandbox_scope) == (source, scope),
-                    "acceptance contest sandbox and submitted contest scope do not match")
-            if args.kube_context:
-                require(re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", sandbox_namespace) is not None,
-                        "acceptance sandbox namespace is not a valid Kubernetes name")
-                existing = kubectl("get", "namespace", sandbox_namespace, "--ignore-not-found", "-o", "name")
-                require(not existing.stdout.strip(), "acceptance sandbox namespace already exists outside this test")
-                fixture_identity = kubeconfig if business else None
-                namespace_object = {"apiVersion": "v1", "kind": "Namespace", "metadata": {
-                    "name": sandbox_namespace, "labels": {
-                        "app": "chaimir", "module": "sandbox", "app.kubernetes.io/part-of": "chaimir",
-                        "chaimir.io/managed-by": "chaimir-backend", "chaimir.io/sandbox": "true",
-                        "chaimir.io/tenant-id": tenant, "chaimir.io/sandbox-id": sandbox_id,
-                        "policy.sigstore.dev/include": "true", "pod-security.kubernetes.io/enforce": "restricted",
-                        "chaimir.io/purpose": "m2-revocation-acceptance"}}}
-                kubectl("create", "-f", "-", data=json.dumps(namespace_object), identity=fixture_identity)
-                clean.callback(kubectl, "delete", "namespace", sandbox_namespace, "--ignore-not-found=true",
-                               "--wait=true", "--timeout=120s", check=False, identity=fixture_identity)
-                if business:
-                    wait_for("production namespace workload binding", lambda: kubectl("get", "rolebinding",
-                             "chaimir-backend-sandbox-workload", "-n", sandbox_namespace,
-                             "--ignore-not-found", "-o", "name").stdout.strip())
-                pod = {
-                    "apiVersion": "v1", "kind": "Pod",
-                    "metadata": {"name": "m2-revocation-probe", "namespace": sandbox_namespace,
-                                 "labels": {"app.kubernetes.io/name": "m2-revocation-probe"}},
-                    "spec": {
-                        "automountServiceAccountToken": False,
-                        "restartPolicy": "Never",
-                        "securityContext": {"runAsNonRoot": True, "runAsUser": 65532,
-                                            "seccompProfile": {"type": "RuntimeDefault"}},
-                        "containers": [{"name": "probe", "image": "registry.k8s.io/pause:3.10",
-                                        "imagePullPolicy": "IfNotPresent",
-                                        "securityContext": {"allowPrivilegeEscalation": False,
-                                                            "readOnlyRootFilesystem": True,
-                                                            "capabilities": {"drop": ["ALL"]}},
-                                        "resources": {"requests": {"cpu": "10m", "memory": "16Mi"},
-                                                      "limits": {"cpu": "100m", "memory": "64Mi"}}}],
-                    },
-                }
-                kubectl("apply", "-f", "-", data=json.dumps(pod), identity=fixture_identity)
-                def probe_ready():
-                    result = kubectl("get", "pod", "m2-revocation-probe", "-n", sandbox_namespace,
-                                     "-o", "json", check=False)
-                    if result.returncode:
-                        if "NotFound" in result.stderr:
-                            return False
-                        raise RuntimeError(f"Kubernetes probe Pod read failed: {result.stderr[-900:]}")
-                    pod_state = json.loads(result.stdout)
-                    return pod_state.get("status", {}).get("phase") == "Running" and all(
-                        item.get("ready") for item in pod_state.get("status", {}).get("containerStatuses", []))
-                wait_for("restricted Kubernetes sandbox probe Pod", probe_ready, timeout=120)
-            require(sql(f"UPDATE sandbox SET status=3,phase=4,last_active_at=now(),expire_at=now()+interval '1 hour' "
-                        f"WHERE tenant_id={tenant} AND id={sandbox_id} AND status=5 RETURNING id").splitlines()[0] == sandbox_id,
-                    "acceptance historical contest sandbox could not be restored as an isolated active fixture")
-
-            def revoked_event():
-                row = sql(f"SELECT o.id::text || '|' || o.tenant_id::text || '|' || o.trace_id || '|' || o.sandbox_id::text "
-                          "|| '|' || s.source_ref || '|' || s.scope_ref || '|' || o.reason || '|' || "
-                          "to_char(o.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') "
-                          "|| '|' || o.status::text FROM sandbox_lifecycle_outbox o "
-                          "JOIN sandbox s ON (s.tenant_id,s.id)=(o.tenant_id,o.sandbox_id) "
-                          f"WHERE o.tenant_id={tenant} AND o.sandbox_id={sandbox_id} AND o.event_type=1 "
-                          "ORDER BY o.id DESC LIMIT 1")
-                if not row:
-                    return False
-                event_id, event_tenant, trace_id, event_sandbox, event_source, event_scope, reason, revoked_at, outbox_status = row.split("|")
-                if int(outbox_status) != 3:
-                    return False
-                return {"event_id": event_id, "tenant_id": int(event_tenant), "trace_id": trace_id,
-                        "sandbox_id": int(event_sandbox), "source_ref": event_source, "scope_ref": event_scope,
-                        "reason": reason, "revoked_at": revoked_at, "outbox_status": int(outbox_status)}
-
-            security = wait_for("M2 actual image-revocation scan and broker-confirmed event", revoked_event)
-            require(security["outbox_status"] == 3 and security["source_ref"] == source and
-                    security["scope_ref"] == scope and security["reason"] == "image_security_revoked",
-                    "M2 lifecycle outbox lost its committed contest identity or broker acknowledgement")
-            safety_rows = f"tenant_id={tenant} AND event_id='{security['event_id']}'"
-            safety_inbox = (f"tenant_id={tenant} AND source_ref IN (SELECT payload->>'request_id' "
-                            f"FROM contest_safety_notification WHERE {safety_rows})")
-            if args.kube_context:
-                wait_for("M2 deleting the actual Kubernetes sandbox namespace", lambda: not kubectl(
-                    "get", "namespace", sandbox_namespace, "--ignore-not-found", "-o", "name").stdout.strip(), timeout=60)
-                wait_for("M2 terminal state after Kubernetes cleanup", lambda: sql(
-                    f"SELECT status::text || '|' || image_security_revoked::text FROM sandbox "
-                    f"WHERE tenant_id={tenant} AND id={sandbox_id}") == "5|true")
-                wait_for("M2 recycled outbox after Kubernetes cleanup", lambda: sql(
-                    f"SELECT count(*) FROM sandbox_lifecycle_outbox WHERE tenant_id={tenant} "
-                    f"AND sandbox_id={sandbox_id} AND event_type=2") == "1")
-                print(f"{cfg['DEPLOY_MODE']}: M2 deleted Kubernetes namespace {sandbox_namespace} and its ready probe Pod after broker-acked image_revoked", flush=True)
-            else:
-                require(sql(f"SELECT status::text || '|' || image_security_revoked::text FROM sandbox "
-                            f"WHERE tenant_id={tenant} AND id={sandbox_id}") == "4|true" and
-                        sql(f"SELECT count(*) FROM sandbox_lifecycle_outbox WHERE tenant_id={tenant} "
-                            f"AND sandbox_id={sandbox_id} AND event_type=2") == "0",
-                        "failed Kubernetes cleanup must preserve the revoked recycling state without emitting a terminal event")
-            wait_for("M8 consuming M2 image-revocation event", lambda: sql(
-                f"SELECT count(*) FROM contest_safety_incident WHERE {safety_rows}") == "1")
-            wait_for("M8 safety requests reaching the real M10 handler", lambda: sql(
-                f"SELECT count(*) FROM notification WHERE {safety_inbox}") == "2")
-            require(sql(f"SELECT count(*) FROM contest_safety_notification WHERE {safety_rows} AND published_at IS NULL") == "2",
-                    "M8 acceptance did not exercise the post-ACK transaction failure")
-            sql("DROP TRIGGER fixture_safety_ack_failure ON contest_safety_notification; DROP FUNCTION fixture_safety_ack_failure()")
-            wait_for("M8 same frozen request recovery", lambda: sql(
-                f"SELECT count(*) FROM contest_safety_notification WHERE {safety_rows} AND published_at IS NOT NULL") == "2")
-            sequence = publish({key: value for key, value in security.items() if key != "outbox_status"},
-                               "sandbox.image_revoked")
-            wait_for("duplicate M8 security event ACK", lambda: acknowledged(sequence, "sandbox.image_revoked"))
-            require(sql(f"SELECT count(*) FROM contest_safety_incident WHERE {safety_rows}") == "1" and
-                    sql(f"SELECT count(*) FROM contest_safety_notification WHERE {safety_rows}") == "2" and
-                    sql(f"SELECT count(*) FROM notification WHERE {safety_inbox}") == "2",
-                    "M8 retry duplicated its incident, frozen requests or M10 inbox rows")
-            print(f"{cfg['DEPLOY_MODE']}: M2 image revocation {security['event_id']} broker-acked before cleanup; "
-                  "M8 consumed the same event, M10 notifications recovered, and duplicate delivery stayed idempotent",
-                  flush=True)
-            if browser:
-                output, _ = browser.communicate(timeout=120)
-                require(browser.returncode == 0, "real business browser acceptance failed")
-                print(output.strip(), flush=True)
-                # Real browser logins rotate the same accounts' earlier HTTP sessions.
-                teacher_token, student_token = (http("POST", "/api/v1/auth/login/no",
-                    {"tenant_code": "acceptance-chainlab", "no": number,
-                     "password": cfg["BOOTSTRAP_ADMIN_PASSWORD"]})["access_token"]
-                    for number in ("T20260002", "S20260001"))
-                m7 = json.loads((args.evidence_dir / f"browser-{cfg['DEPLOY_MODE']}" / "m7-experiment.json").read_text(encoding="utf-8"))
-                experiment_id = int(m7["experiment_id"])
-                instance_id = int(m7["instance_id"])
-                sim_session_id = int(m7["sim_session_id"])
-                report_instance_id = int(m7["report_instance_id"])
-                report_student_id = int(m7["report_student_id"])
-                require(all(m7["flow"].values()), "browser M7 workflow did not record every completed UI action")
-                course_id = int(sql(f"SELECT id FROM course WHERE tenant_id={tenant} AND name='区块链系统设计与安全实践'"))
-                require(sql(f"SELECT status::text || '|' || require_report::text || '|' || course_id::text "
-                            f"FROM experiment WHERE tenant_id={tenant} AND id={experiment_id}") == f"2|true|{course_id}",
-                        "teacher UI did not publish a report-required course experiment")
-                require(sql(f"SELECT name FROM course WHERE tenant_id={tenant} AND id={course_id}") ==
-                        "区块链系统设计与安全实践", "browser-created experiment course binding changed")
-                instance_row = sql(f"SELECT owner_account_id::text || '|' || status::text || '|' || 'experiment:' || extract(year FROM started_at AT TIME ZONE 'UTC')::int || ':instance:' || id || '|' || 'experiment:' || extract(year FROM started_at AT TIME ZONE 'UTC')::int || ':instance:' || id || ':scope:' || generation_id "
-                                   f"|| '|' || sim_session_refs::text FROM experiment_instance "
-                                   f"WHERE tenant_id={tenant} AND id={instance_id} AND experiment_id={experiment_id}")
-                owner_id, instance_status, instance_source, instance_scope, refs_raw = instance_row.split("|", 4)
-                require(int(owner_id) == student and instance_status == "5",
-                        "student UI finish did not recycle its actual experiment instance")
-                instance_refs = json.loads(refs_raw)
-                require(any(str(ref["session_id"]) == str(sim_session_id) and
-                            ref["package_code"] == "builtin__runtime-gas-metering" and
-                            ref["version"] == "1.0.0" for ref in instance_refs),
-                        "M7 instance did not retain the UI-created M4 session reference")
-                session_row = sql(f"SELECT s.owner_account_id::text || '|' || CASE p.author_type WHEN 1 THEN '1' ELSE '2' END || '|' || s.status::text "
-                                  f"|| '|' || s.source_ref || '|' || s.scope_ref || '|' || p.code || '|' || p.version "
-                                  f"FROM sim_session s JOIN sim_package p ON p.id=s.package_id "
-                                  f"WHERE s.tenant_id={tenant} AND s.id={sim_session_id}")
-                session_owner, compute, session_status, session_source, session_scope, package_code, package_version = session_row.split("|")
-                require((int(session_owner), compute, session_status, session_source, session_scope, package_code, package_version) ==
-                        (student, "1", "2", instance_source, instance_scope,
-                         "builtin__runtime-gas-metering", "1.0.0"),
-                        "M7 recycle did not archive the correctly scoped browser M4 session")
-                require(int(sql(f"SELECT count(*) FROM sim_action_log WHERE tenant_id={tenant} AND session_id={sim_session_id} "
-                                "AND event_type='attack'")) > 0,
-                        "student simulation workbench action did not reach the M4 action log")
-                report_row = sql(f"SELECT student_id::text || '|' || CASE WHEN manual_score IS NULL THEN '1' ELSE '2' END || '|' || manual_score::text "
-                                 f"|| '|' || comment || '|' || content_ref FROM experiment_report "
-                                 f"WHERE tenant_id={tenant} AND instance_id={report_instance_id} AND student_id={report_student_id}")
-                report_student, report_status, report_score, report_comment, content_ref = report_row.split("|", 4)
-                require(int(report_student) == student and report_status == "2" and float(report_score) == 91.5 and
-                        report_comment == m7["teacher_comment"],
-                        "real teacher UI did not grade the student's uploaded report")
-                report_prefix = (f"s3://{cfg['OBJECT_STORAGE_BUCKET_REPORT']}/{tenant}/experiment/report/"
-                                 f"{instance_id}/{student}/")
-                require(content_ref.startswith(report_prefix),
-                        "uploaded report object is outside its tenant/instance/student ownership path")
-
-                def m7_score_delivered():
-                    outbox_row = sql(f"SELECT id::text || '|' || status::text || '|' || payload::text "
-                                     f"FROM experiment_event_outbox WHERE tenant_id={tenant} AND experiment_id={experiment_id} "
-                                     f"AND aggregate_id={instance_id} AND subject=1 "
-                                     "ORDER BY event_revision DESC LIMIT 1")
-                    if not outbox_row:
-                        return False
-                    event_id, status, payload_raw = outbox_row.split("|", 2)
-                    if status != "3":
-                        return False
-                    payload = json.loads(payload_raw)
-                    if (float(payload["score"]) != 91.5 or float(payload["max_score"]) != 100 or
-                            payload["pending"] or student not in payload["student_ids"]):
-                        return False
-                    projected = sql(f"SELECT count(*) FROM course_experiment_score WHERE tenant_id={tenant} "
-                                    f"AND experiment_id={experiment_id} AND instance_id={instance_id} AND student_id={student} "
-                                    f"AND score=91.5 AND max_score=100 AND score_revision={int(payload['score_revision'])} AND NOT pending")
-                    notified = sql(f"SELECT count(*) FROM notification WHERE tenant_id={tenant} "
-                                   f"AND source_ref='experiment:2026:score:{event_id}'")
-                    return projected == "1" and notified == "1"
-
-                wait_for("browser-created M7 score outbox to M6 and M10", m7_score_delivered)
-                student_notices = http("GET", "/api/v1/notify/inbox?type=experiment.completed&page=1&size=100",
-                                       token=student_token)["list"]
-                require(any(row["link"] == f"/student/experiments/{experiment_id}" for row in student_notices),
-                        "M7 UI grading event did not reach the actual student's M10 inbox")
-                print(f"{cfg['DEPLOY_MODE']}: real M7/M4 browser workflow, report object ownership, recycled instance, M6 score projection and M10 student inbox passed", flush=True)
-            contest_path = f"/api/v1/contest/contests/{contest_id}"
-            require(http("GET", contest_path, token=teacher_token)["safety_paused"], "teacher did not observe the safety pause")
-            require(http("GET", f"/api/v1/contest/student/contests/{contest_id}", token=student_token)["safety_paused"],
-                    "student did not observe the safety pause")
-            counts = (f"SELECT (SELECT count(*) FROM solve_submission WHERE tenant_id={tenant}),"
-                      f"(SELECT count(*) FROM judge_task WHERE tenant_id={tenant} AND source_scope=3),"
-                      f"(SELECT count(*) FROM sandbox WHERE tenant_id={tenant} AND access_profile=2)")
-            before = sql(counts)
-            practical_id, content = sql(
-                f"SELECT problem_seq,content_ref FROM solve_submission WHERE tenant_id={tenant} AND contest_id={contest_id}").split("|", 1)
-            theory_seq = sql(f"SELECT seq FROM contest_problem WHERE tenant_id={tenant} AND contest_id={contest_id} "
-                             f"AND item_id=(SELECT id FROM content_item WHERE tenant_id={tenant} AND code='quiz-bft-safety-liveness' AND version='1.0.0')")
-            for problem_seq, body in ((practical_id, {"content_ref": json.loads(content), "sandbox_ref": sandbox_id}),
-                                     (theory_seq, {"content_ref": {"student_answer": "在部分节点作恶时仍保持一致性"}})):
-                http("POST", contest_path + f"/problems/{problem_seq}/submit", body,
-                     token=student_token, expected="81003")
-            http("POST", contest_path + f"/problems/{practical_id}/env",
-                 {"request_ref": "contest:2026:env:paused-acceptance"}, token=student_token, expected="81003")
-            require(sql(counts) == before, "paused HTTP requests created a submission, judge task or sandbox")
-            require(http("POST", contest_path + "/safety-notifications/retry", token=teacher_token)["retried_count"] == 0,
-                    "teacher retry requeued already acknowledged safety requests")
-            http("POST", contest_path + "/safety-notifications/retry", token=student_token, expected="11002")
-            for token, role in ((teacher_token, "teacher"), (student_token, "student")):
-                notices = http("GET", inbox_path + "?type=contest.safety_paused", token=token)["list"]
-                require(len(notices) == 1 and notices[0]["link"] == f"/{role}/contests/{contest_id}",
-                        "M8 safety notice crossed its frozen recipient or role boundary")
-            require(sql(f"SELECT count(*) FROM audit_log WHERE tenant_id={tenant} AND target_id={contest_id} "
-                        "AND action IN ('contest.safety.pause','contest.safety.notifications.retry')") == "2",
-                    "M8 safety pause or teacher retry audit was missing or duplicated")
-            print(f"{cfg['DEPLOY_MODE']}: M8 real safety transaction/outbox, ACK commit failure recovery, duplicate event, paused submission/environment rejection and teacher/student HTTP inbox passed", flush=True)
-            theory = runpy.run_path(str(Path(__file__).with_name("contest-theory.py")))
-            theory["verify"](cfg, http, sql, require, wait_for, teacher_token, student_token)
+            verify_experiment_contest(teacher_token, student_token)
         except BaseException:
             lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
             print("\n".join(lines)[-10000:], flush=True)

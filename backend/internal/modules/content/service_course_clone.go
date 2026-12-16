@@ -4,10 +4,10 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 // PrepareContentClone 只为已授权课程准备自包含版本，不向调用方暴露隐藏正文。

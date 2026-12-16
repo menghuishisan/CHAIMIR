@@ -12,6 +12,8 @@
 
 import { lazy } from 'react'
 import { Navigate, Route } from 'react-router'
+import type { AuthRouteHandle } from '../layouts/auth/authFooter'
+import { AUTH_PATHS } from '../utils/roleRouting'
 
 /* 懒加载:未登录用户只下载认证域代码,不触碰任何角色端代码碎片 */
 const LoginPage = lazy(() => import('../features/identity/pages/auth/login'))
@@ -31,15 +33,15 @@ const SsoCallbackPage = lazy(() => import('../features/identity/pages/auth/sso')
 export function authRoutes(platformEnabled: boolean) {
   return (
     <>
-      <Route index element={<Navigate to="login" replace />} />
-      <Route path="login" element={<LoginPage />} />
+      <Route index element={<Navigate to={AUTH_PATHS.schoolLogin} replace />} />
+      <Route path={AUTH_PATHS.schoolLogin} element={<LoginPage />} />
       <Route path="tenant-select" element={<TenantSelectPage />} />
       <Route path="change-pwd" element={<ChangePasswordPage />} />
       <Route path="forgot" element={<ForgotPasswordPage />} />
       <Route path="activate" element={<ActivatePage />} />
       <Route path="sso/:tenantCode" element={<SsoCallbackPage />} />
-      {platformEnabled ? <Route path="platform-login" element={<PlatformLoginPage />} /> : null}
-      {platformEnabled ? <Route path="apply" element={<ApplyPage />} /> : null}
+      {platformEnabled ? <Route path={AUTH_PATHS.platformLogin} handle={{ authAudience: 'platform' } satisfies AuthRouteHandle} element={<PlatformLoginPage />} /> : null}
+      {platformEnabled ? <Route path={AUTH_PATHS.apply} handle={{ authAudience: 'applicant' } satisfies AuthRouteHandle} element={<ApplyPage />} /> : null}
     </>
   )
 }

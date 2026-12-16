@@ -2,7 +2,6 @@
 package sim
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -13,14 +12,13 @@ import (
 	"time"
 	"uuid"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	platformk8s "chaimir/internal/platform/k8s"
 	platformredis "chaimir/internal/platform/redis"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
-	"chaimir/pkg/limitio"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -799,18 +797,17 @@ func (a *StdioJSONAdapter) execRunnerRaw(ctx context.Context, execution *stdioJS
 	if err := a.verifyExecution(execCtx, execution); err != nil {
 		return nil, err
 	}
-	stdout := limitio.NewBuffer(a.profile.MaxOutputBytes)
-	stderr := limitio.NewBuffer(a.profile.MaxOutputBytes)
-	if err := a.k8s.Exec(execCtx, execution.namespace.Name, stdioJSONPod, stdioJSONContainer, a.profile.Command, bytes.NewReader(input), stdout, stderr, false); err != nil {
-		return nil, fmt.Errorf("隔离执行镜像执行失败: %w: %s", err, stderr.String())
+	stdout, stderr, err := a.k8s.Exec(execCtx, execution.namespace.Name, stdioJSONPod, stdioJSONContainer, a.profile.Command, input, false, a.profile.MaxOutputBytes)
+	if err != nil {
+		return nil, fmt.Errorf("隔离执行镜像执行失败: %w: %s", err, stderr)
 	}
 	if err := a.verifyExecution(execCtx, execution); err != nil {
 		return nil, err
 	}
-	if stdout.Len() == 0 {
+	if len(stdout) == 0 {
 		return nil, fmt.Errorf("隔离执行镜像没有输出")
 	}
-	return stdout.Bytes(), nil
+	return stdout, nil
 }
 
 func (a *StdioJSONAdapter) verifyExecution(ctx context.Context, execution *stdioJSONExecution) error {

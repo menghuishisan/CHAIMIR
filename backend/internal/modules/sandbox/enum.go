@@ -133,6 +133,8 @@ const (
 	SandboxToolStatusStarting int16 = 2
 	// SandboxToolStatusFailed 表示沙箱工具启动失败。
 	SandboxToolStatusFailed int16 = 3
+	// SandboxToolStatusUnknown 表示当前无法确认工具状态，访问保持关闭。
+	SandboxToolStatusUnknown int16 = 4
 )
 
 const (

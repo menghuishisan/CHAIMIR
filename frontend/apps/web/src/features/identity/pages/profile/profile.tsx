@@ -137,7 +137,7 @@ function PasswordCard() {
   const [oldPassword, setOldPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
-  const { errors, validate, reset } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef, reset } = useFormValidation(() => ({
     old: requiredError(oldPassword, '请输入当前密码'),
     new: passwordRuleError(newPassword, '新密码'),
     confirm: confirmPasswordError(confirmPassword, newPassword, '新密码'),
@@ -149,7 +149,7 @@ function PasswordCard() {
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
 
       setSubmitting(true)
       setFormError(null)
@@ -167,7 +167,7 @@ function PasswordCard() {
         setSubmitting(false)
       }
     },
-    [newPassword, oldPassword, reset, validate],
+    [newPassword, oldPassword, reset, validateSubmit],
   )
 
   return (
@@ -187,14 +187,13 @@ function PasswordCard() {
             请在其他设备上使用新密码重新登录。
           </Callout>
         ) : null}
-        <form onSubmit={submit} noValidate className={done ? 'mt-3' : undefined}>
+        <form ref={validationRef} onSubmit={submit} noValidate className={done ? 'mt-3' : undefined}>
           <FormField label="当前密码" htmlFor={`${fieldId}-old`} required error={errors.old}>
             <Input
               id={`${fieldId}-old`}
               type="password"
               autoComplete="current-password"
               value={oldPassword}
-              invalid={Boolean(errors.old)}
               onChange={(event) => setOldPassword(event.target.value)}
               onBlur={() => validate(['old'])}
             />
@@ -211,7 +210,6 @@ function PasswordCard() {
               type="password"
               autoComplete="new-password"
               value={newPassword}
-              invalid={Boolean(errors.new)}
               onChange={(event) => setNewPassword(event.target.value)}
               onBlur={() => validate(['new'])}
             />
@@ -228,7 +226,6 @@ function PasswordCard() {
               type="password"
               autoComplete="new-password"
               value={confirmPassword}
-              invalid={Boolean(errors.confirm)}
               onChange={(event) => setConfirmPassword(event.target.value)}
               onBlur={() => validate(['confirm'])}
             />
@@ -255,7 +252,7 @@ function PhoneCard({ onChanged }: { onChanged: () => void }) {
   const fieldId = useId()
   const [phone, setPhone] = useState('')
   const [smsCode, setSmsCode] = useState('')
-  const { errors, validate, reset } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef, reset } = useFormValidation(() => ({
     phone: phoneError(phone, '新手机号'),
     code: requiredError(smsCode, '请输入验证码'),
   }))
@@ -266,7 +263,7 @@ function PhoneCard({ onChanged }: { onChanged: () => void }) {
 
   /** sendSms 发送换绑场景验证码。 */
   const sendSms = useCallback(async () => {
-    if (!validate(['phone'])) return
+    if (!validateSubmit(['phone'])) return
     setSendingSms(true)
     setFormError(null)
     try {
@@ -277,12 +274,12 @@ function PhoneCard({ onChanged }: { onChanged: () => void }) {
     } finally {
       setSendingSms(false)
     }
-  }, [phone, startCooldown, validate])
+  }, [phone, startCooldown, validateSubmit])
 
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
 
       setSubmitting(true)
       setFormError(null)
@@ -299,7 +296,7 @@ function PhoneCard({ onChanged }: { onChanged: () => void }) {
         setSubmitting(false)
       }
     },
-    [onChanged, phone, reset, smsCode, validate],
+    [onChanged, phone, reset, smsCode, validateSubmit],
   )
 
   return (
@@ -314,7 +311,7 @@ function PhoneCard({ onChanged }: { onChanged: () => void }) {
         description="手机号用于登录和找回密码,换绑需要新手机号的验证码。"
       />
       <CardBody>
-        <form onSubmit={submit} noValidate>
+        <form ref={validationRef} onSubmit={submit} noValidate>
           <FormField label="新手机号" htmlFor={`${fieldId}-phone`} required error={errors.phone}>
             <Input
               id={`${fieldId}-phone`}
@@ -322,32 +319,36 @@ function PhoneCard({ onChanged }: { onChanged: () => void }) {
               inputMode="numeric"
               autoComplete="tel"
               value={phone}
-              invalid={Boolean(errors.phone)}
               onChange={(event) => setPhone(event.target.value)}
               onBlur={() => validate(['phone'])}
             />
           </FormField>
-          <FormField label="验证码" htmlFor={`${fieldId}-code`} required error={errors.code} className="mt-4">
-            <div className="flex items-center gap-2">
-              <Input
-                id={`${fieldId}-code`}
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                value={smsCode}
-                invalid={Boolean(errors.code)}
-                onChange={(event) => setSmsCode(event.target.value)}
-                onBlur={() => validate(['code'])}
-              />
+          <FormField
+            label="验证码"
+            htmlFor={`${fieldId}-code`}
+            required
+            error={errors.code}
+            className="mt-4"
+            action={
               <Button
                 type="button"
                 variant="outline"
                 loading={sendingSms}
                 disabled={cooldown > 0}
                 onClick={() => void sendSms()}
+                className="shrink-0"
               >
                 {cooldown > 0 ? `${cooldown} 秒后重发` : '获取验证码'}
               </Button>
-            </div>
+            }
+          >
+            <Input
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              value={smsCode}
+              onChange={(event) => setSmsCode(event.target.value)}
+              onBlur={() => validate(['code'])}
+            />
           </FormField>
           {formError ? (
             <Callout tone="danger" className="mt-3">
@@ -416,7 +417,7 @@ function SessionsSection() {
                 type="button"
                 aria-expanded={showEnded}
                 onClick={() => setShowEnded((value) => !value)}
-                className="flex items-center gap-1.5 rounded-md text-sm font-medium text-ink-sub hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                className="flex items-center gap-1.5 rounded-md text-sm font-medium text-ink-sub hover:text-ink"
               >
                 <ChevronDown aria-hidden="true" className={cn('size-4 transition-transform duration-fast', showEnded ? '' : '-rotate-90')} />
                 已退出的设备({ended.length})

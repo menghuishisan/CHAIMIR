@@ -10,14 +10,14 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/transfer"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
 )
 
@@ -35,14 +35,14 @@ type Service struct {
 	store              Store
 	ids                snowflake.Generator
 	audit              audit.Writer
-	identity           contracts.IdentityService
-	content            contracts.ContentReadService
+	identity           contracts.ClassRosterReader
+	content            contracts.TeachingContentService
 	contentClone       contracts.ContentCloneService
 	experimentClone    contracts.ExperimentCloneService
-	sim                contracts.SimService
-	judge              contracts.JudgeService
+	sim                contracts.SimPackageValidator
+	judge              contracts.TeachingJudgeService
 	bus                eventbus.Bus
-	transfers          transferService
+	transfers          transfer.Exporter
 	storage            objectStorage
 	files              fileService
 	cfg                config.TeachingConfig
@@ -66,27 +66,20 @@ type fileService interface {
 	IssueDownloadGrant(req storage.IssueDownloadGrantRequest) (string, storage.DownloadGrant, error)
 }
 
-// transferService 描述 M6 调用统一导入导出中心所需能力。
-type transferService interface {
-	CreateTask(context.Context, transfer.NewTaskRequest) (transfer.Task, error)
-	ListDueExports(context.Context, string, int32) ([]transfer.Task, error)
-	ProcessExport(context.Context, int64, int64, func(context.Context, transfer.Task) ([]byte, error)) error
-}
-
 // ServiceDeps 是 teaching service 的装配依赖集合。
 type ServiceDeps struct {
 	CleanupTimeout         time.Duration
 	Store                  Store
 	IDs                    snowflake.Generator
 	Audit                  audit.Writer
-	Identity               contracts.IdentityService
-	Content                contracts.ContentReadService
+	Identity               contracts.ClassRosterReader
+	Content                contracts.TeachingContentService
 	ContentClone           contracts.ContentCloneService
 	ExperimentClone        contracts.ExperimentCloneService
-	Sim                    contracts.SimService
-	Judge                  contracts.JudgeService
+	Sim                    contracts.SimPackageValidator
+	Judge                  contracts.TeachingJudgeService
 	Bus                    eventbus.Bus
-	Transfers              transferService
+	Transfers              transfer.Exporter
 	Storage                objectStorage
 	FileService            fileService
 	Config                 config.TeachingConfig
@@ -139,10 +132,10 @@ func mapCourseError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := apperr.As(err); ok {
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
 		return err
 	}
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return apperr.ErrTeachingCourseNotFound
 	}
 	return apperr.ErrTeachingCourseInvalid.WithCause(err)
@@ -157,7 +150,7 @@ func mapAssignmentError(err error) error {
 	if errors.Is(err, apperr.ErrContentVersionNotPublished) {
 		return err
 	}
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return apperr.ErrTeachingAssignmentNotFound
 	}
 	return apperr.ErrTeachingAssignmentInvalid.WithCause(err)
@@ -168,7 +161,7 @@ func mapGradeError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := apperr.As(err); ok {
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
 		return err
 	}
 	return apperr.ErrTeachingGradeInvalid.WithCause(err)

@@ -22,7 +22,7 @@ export function roleBundleBoundary(): Plugin {
         for (const id of chunk.moduleIds) {
           if (!id.startsWith(src)) continue
           const local = id.slice(src.length)
-          const section = /^routes\/sections\/(.+?)(?:Section|Navigation|ImmersiveRoutes)\.tsx?$/.exec(local)
+          const section = /^routes\/sections\/(.+?)(?:Section|Navigation)\.tsx?$/.exec(local)
           const page = /^features\/[^/]+\/pages\/(student|teacher|school-admin|platform-admin)\//.exec(local)
           const owner = section ? roleName(section[1]) : page?.[1]
           if ((owner && owner !== role) || (!role && local.startsWith('routes/sections/'))) {

@@ -1,5 +1,6 @@
 import { ApiClient, encodePathSegment } from '../client'
 import { API_BASE_PATH } from '../constants'
+import { normalizeProxyPath } from '../toolProxyUrl'
 import type { IdentityApi } from './identity'
 import type {
   CompositionInitAsset,
@@ -14,7 +15,7 @@ import type {
   SandboxFileListResponse,
   SandboxFileReadResponse,
   SandboxFileSaveResponse,
-  SandboxFileWriteRequest,
+  SandboxFileWriteRequest, SandboxFileWriteResponse,
   SandboxInstance,
   SandboxOrchestrationCatalog,
   SandboxPrepullStatus,
@@ -164,7 +165,7 @@ export class SandboxApi {
   async writeFile(
     instanceId: string,
     data: SandboxFileWriteRequest
-  ): Promise<{ workspace_revision: number }> {
+  ): Promise<SandboxFileWriteResponse> {
     return this.client.put(`/sandbox/sandboxes/${encodePathSegment(instanceId)}/files`, data)
   }
 
@@ -214,49 +215,11 @@ export class SandboxApi {
   ): Promise<string> {
     const normalizedPath = normalizeProxyPath(proxyPath)
     const encodedTool = encodePathSegment(toolCode)
-    const pathPrefix = `${API_BASE_PATH}/sandbox/sandboxes/${encodePathSegment(instanceId)}/tools/${encodedTool}`
-    const path = `${API_BASE_PATH}/sandbox/sandboxes/${encodePathSegment(instanceId)}/tools/${encodedTool}/${normalizedPath}`
+    const pathPrefix: `/${string}` = `${API_BASE_PATH}/sandbox/sandboxes/${encodePathSegment(instanceId)}/tools/${encodedTool}`
+    const path: `/${string}` = `${pathPrefix}/${normalizedPath}`
+    const url = this.client.browserURLAtOrigin(toolOrigin, path)
     const { ticket } = await this.identity.issueBrowserAccessTicket(pathPrefix)
-    return this.client.browserURLAtOrigin(toolOrigin, path, { ticket })
+    url.searchParams.set('ticket', ticket)
+    return url.href
   }
-}
-
-/** 只接受无查询、片段、控制字符或路径逃逸的代理路径。 */
-function normalizeProxyPath(proxyPath: string): string {
-  const normalized = proxyPath.trim().replace(/^\/+/, '')
-  if (/[?#\\]/.test(normalized) || hasControlCharacter(normalized)) {
-    throw new Error('工具代理路径包含不允许的字符')
-  }
-  const segments = normalized
-    .split('/')
-    .filter(Boolean)
-    .map((segment) => {
-      let decoded: string
-      try {
-        decoded = decodeURIComponent(segment)
-      } catch {
-        throw new Error('工具代理路径包含无效编码')
-      }
-      if (
-        decoded === '.' ||
-        decoded === '..' ||
-        /[\\/?#]/.test(decoded) ||
-        hasControlCharacter(decoded)
-      ) {
-        throw new Error('工具代理路径包含不允许的路径段')
-      }
-      return encodeURIComponent(decoded)
-    })
-  if (segments.length === 0) {
-    return ''
-  }
-  return segments.join('/')
-}
-
-function hasControlCharacter(value: string): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index)
-    if (code <= 0x1f || code === 0x7f) return true
-  }
-  return false
 }

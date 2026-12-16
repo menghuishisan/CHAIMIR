@@ -135,7 +135,7 @@ runtime-kubeconfig-check:
 .PHONY: existing-workloads-wait
 existing-workloads-wait: runtime-kubeconfig-check ## 等待本地生产安全组件与平台工作负载恢复,不修改资源
 	$(MAKE) policy-controller-check $(with-runtime-kubeconfig)
-	@$(runtime-file-kubectl) -n chaimir-system get deployment/chaimir-backend deployment/chaimir-frontend deployment/chaimir-sandbox-rbac-provisioner >/dev/null 2>&1 || { echo "平台工作负载尚未完成首次部署;请执行 make dev-up"; exit 1; }
+	@$(runtime-file-kubectl) -n chaimir-system get statefulset/chaimir-backend deployment/chaimir-frontend deployment/chaimir-sandbox-rbac-provisioner >/dev/null 2>&1 || { echo "平台工作负载尚未完成首次部署;请执行 make dev-up"; exit 1; }
 	$(MAKE) external-secrets-check $(with-runtime-kubeconfig)
 	$(runtime-file-kubectl) -n ingress-nginx rollout status deployment/ingress-nginx-controller --timeout=180s
 	$(runtime-file-kubectl) -n kube-system rollout status deployment/metrics-server --timeout=180s
@@ -145,7 +145,7 @@ existing-workloads-wait: runtime-kubeconfig-check ## 等待本地生产安全组
 	$(runtime-file-kubectl) -n chaimir-data rollout status statefulset/nats --timeout=120s
 	$(runtime-file-kubectl) -n chaimir-data rollout status statefulset/rustfs --timeout=120s
 	$(runtime-file-kubectl) -n chaimir-data rollout status statefulset/clamav --timeout=300s
-	$(runtime-file-kubectl) -n chaimir-system rollout status deployment/chaimir-backend --timeout=180s
+	$(runtime-file-kubectl) -n chaimir-system rollout status statefulset/chaimir-backend --timeout=180s
 	$(runtime-file-kubectl) -n chaimir-system rollout status deployment/chaimir-frontend --timeout=180s
 	$(runtime-file-kubectl) -n chaimir-system rollout status deployment/chaimir-sandbox-rbac-provisioner --timeout=180s
 	@daemonsets=$$($(runtime-file-kubectl) -n chaimir-prepull get daemonset -o name) || exit; \
@@ -361,7 +361,7 @@ supply-chain-image-input-check: ## 校验并解析容器化供应链工具的不
 supply-chain-tools-pull: supply-chain-image-input-check ## 拉取容器化 Trivy/Cosign/Helm 工具镜像
 	@set -e; \
 	for attempt in 1 2 3; do \
-		$(SUPPLY_CHAIN_COMPOSE) pull --policy missing trivy cosign skopeo helm && exit 0; \
+		$(SUPPLY_CHAIN_COMPOSE) pull --policy missing trivy cosign helm && exit 0; \
 		if [ $$attempt -eq 3 ]; then echo "固定摘要工具镜像拉取失败,已完成 3 次尝试。"; exit 1; fi; \
 		echo "工具镜像拉取失败,5 秒后进行第 $$((attempt + 1)) 次尝试..."; \
 		sleep 5; \
@@ -371,11 +371,10 @@ supply-chain-tools-pull: supply-chain-image-input-check ## 拉取容器化 Trivy
 supply-chain-tools-check: supply-chain-image-input-check ## 通过 Docker 容器检查 Trivy/Cosign/Helm 可执行
 	$(SUPPLY_CHAIN_COMPOSE) run --rm trivy --version
 	$(SUPPLY_CHAIN_COMPOSE) run --rm cosign version
-	$(SUPPLY_CHAIN_COMPOSE) run --rm skopeo --version
 	$(SUPPLY_CHAIN_COMPOSE) run --rm helm version
 
 .PHONY: harbor-sources
-harbor-sources: ## 重放并核验 Harbor 候选源码，退出时回收暂存目录
+harbor-sources: ## 重放并核验 Harbor 构建源码，退出时回收暂存目录
 	python scripts/prepare-harbor-sources.py
 
 .PHONY: harbor-up
@@ -383,7 +382,7 @@ harbor-sources: ## 重放并核验 Harbor 候选源码，退出时回收暂存�
 harbor-bootstrap: supply-chain-image-input-check supply-chain-secret-check ## 生成、扫描、签名并验签 Harbor 固定版本 OCI 引导证据
 	@set -e; \
 	for attempt in 1 2 3; do \
-		$(SUPPLY_CHAIN_COMPOSE) pull --policy missing trivy cosign skopeo && exit 0; \
+		$(SUPPLY_CHAIN_COMPOSE) pull --policy missing trivy cosign && exit 0; \
 		if [ $$attempt -eq 3 ]; then echo "Harbor 引导工具镜像拉取失败,已完成 3 次尝试。"; exit 1; fi; \
 		echo "Harbor 引导工具镜像拉取失败,5 秒后重试..."; sleep 5; \
 	done
@@ -414,7 +413,7 @@ harbor-up: supply-chain-image-input-check supply-chain-secret-check ## 验证已
 		MSYS2_ARG_CONV_EXCL='*' \
 		$(call helm-install,$$kubeconfig) --env HARBOR_ADMIN_PASSWORD --env HARBOR_DATABASE_PASSWORD --volume "$$host_work/chart:/bootstrap:ro" \
 			--env SUPPLY_CHAIN_HARBOR_EXTERNAL_URL --entrypoint sh helm -lc 'set -eu; \
-			helm upgrade --install --server-side=true --force-conflicts harbor /bootstrap/harbor \
+			helm upgrade --install --wait=watcher --timeout 5m --server-side=true --force-conflicts harbor /bootstrap/harbor \
 				--namespace harbor -f /workspace/deploy/charts/harbor/values.yaml \
 				-f /bootstrap/bootstrap-images.values.yaml --set-string externalURL="$$SUPPLY_CHAIN_HARBOR_EXTERNAL_URL" \
 				--set-string harborAdminPassword="$$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$$HARBOR_DATABASE_PASSWORD"'

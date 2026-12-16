@@ -6,12 +6,12 @@
 export const API_BASE_PATH = '/api/v1'
 
 /**
- * 后端统一信封的成功码（对齐 backend/pkg/apperr/codes.go 的 CodeOK）。
+ * 后端统一信封的成功码（对齐 backend/internal/contracts/apperr/codes.go 的 CodeOK）。
  */
 export const API_SUCCESS_CODE = '0'
 
 /**
- * 后端统一信封中前端需要据以决定交互的平台错误码（对齐 backend/pkg/apperr/codes.go）。
+ * 后端统一信封中前端需要据以决定交互的平台错误码（对齐 backend/internal/contracts/apperr/codes.go）。
  * 业务面 HTTP 状态码恒为 200，登录态判定只认 code，不看状态码。
  */
 export const API_ERROR_CODES = {

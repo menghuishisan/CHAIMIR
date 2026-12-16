@@ -16,6 +16,11 @@ from urllib.parse import quote
 
 import yaml
 
+from kubernetes_image_identity import matches_manifest_digest
+
+
+EXPERIMENT_RUNTIMES = {"first": "evm-foundry", "second": "evm-hardhat"}
+
 
 def contract_matches(expected, actual):
     metadata = actual.get("metadata", {})
@@ -398,8 +403,7 @@ def prepare(args, clean, tmp, host_env, kubectl, require, mode, runtime_mnemonic
     return backend
 
 
-def verify(args, cfg, http, sql, require, wait_for, teacher_token, student_token, school_admin_token, kubectl, clean,
-           backend_kubeconfig, public_material):
+def verify(args, cfg, http, sql, require, wait_for, teacher_token, student_token, school_admin_token, peer, kubectl, public_material, images, versions):
     tenant = http("GET", "/api/v1/me", token=student_token)["account"]["tenant_id"]
     print(f"{cfg['DEPLOY_MODE']}: starting real M7 Kubernetes workspace acceptance", flush=True)
     now = datetime.now(timezone.utc)
@@ -426,10 +430,132 @@ def verify(args, cfg, http, sql, require, wait_for, teacher_token, student_token
     }, token=teacher_token)
     published_course = http("POST", course_path + "/publish", token=teacher_token)
     http("POST", "/api/v1/teaching/courses/join", {"invite_code": published_course["invite_code"]}, token=student_token)
+    for scenario, chains in (("workspace", {}), ("evm-gas", EXPERIMENT_RUNTIMES),
+                             ("evm-twins", {"ledger": "evm-foundry", "peer": "evm-foundry"})):
+        verify_environment(args, cfg, http, sql, require, wait_for, teacher_token, student_token, peer,
+                           kubectl, public_material, tenant, course_id, scenario, chains, images, versions)
+
+
+def evm_declaration(http, teacher, require, wait_for, versions, chains):
+    require(all(code in versions for code in chains.values()),
+            "Missing runtime selftest for selected chain")
+    path = "/api/v1/sandbox/catalog"
+
+    def selection():
+        catalog = http("GET", path, token=teacher)
+        available = {item["code"]: item for item in catalog["runtimes"] or []}
+        if not any(item["code"] == "gas-profiler" for item in catalog["tools"] or []):
+            return None
+        runtimes = []
+        for instance, code in chains.items():
+            runtime = available.get(code)
+            if not runtime or versions[code] not in {image["version"] for image in runtime["images"]}:
+                return None
+            require({"deploy", "transaction", "query"} <= set(runtime["chain_operations"]),
+                    f"{code} does not offer all required actions to the teacher")
+            runtimes.append({"instance_code": instance, "runtime_code": code,
+                             "image_version": versions[code]})
+        return runtimes
+
+    runtimes = wait_for(f"M2 teacher catalog admission of {chains} and gas-profiler", selection, timeout=300)
+    declaration = {"runtimes": runtimes, "tools": [{"code": "gas-profiler", "selection": "explicit"}],
+                   "infra": [], "links": []}
+    preview = http("POST", path + "/composition-preview", declaration, token=teacher)
+    require(preview["complete"], "M2 preview did not resolve the receipt analysis environment")
+    return declaration
+
+
+def ready_containers(pods, image):
+    return [(pod["metadata"]["name"], container["name"]) for pod in pods for container in pod["spec"]["containers"]
+            if container["image"] == image and pod["status"]["phase"] == "Running" and
+            pod["spec"].get("runtimeClassName") == "gvisor" and
+            any(status["name"] == container["name"] and status["ready"] and
+                matches_manifest_digest(status["imageID"], image)
+                for status in pod["status"].get("containerStatuses", []))]
+
+
+def verify_chain_tools(http, student, peer, require, kubectl, namespace, sb_path, state, declaration, proof, previous=None):
+    from evm_runtime import deploy_named_pair, ledger_identities, manifest, verify_receipt, verify_summary
+
+    closure = {item["code"]: item["image_url"] for item in proof["image_closure"] if item["category"] == "runtime"}
+    tools = {tool["tool_code"]: tool for tool in state["tool_access"]}
+    require(["gas-profiler"] in tools["gas-profiler"]["allowed_argv"], "Student cannot use the declared command")
+    pods = json.loads(kubectl("get", "pods", "-n", namespace, "-o", "json").stdout)["items"]
+    gas, = {item["image_url"] for item in proof["image_closure"]
+            if item["category"] == "tool" and item["code"] == "gas-profiler"}
+    require(len(ready_containers(pods, gas)) == 1, "Missing ready Gas tool with the frozen digest")
+    claims = {name: f"runtime-{name}-runtime-state" for name in proof["query_targets"]}
+    ledgers = ledger_identities(lambda *args: kubectl(*args, "-n", namespace), claims)
+    actions = state["capabilities"]["chain_operations"]
+    results = {}
+    targets = {}
+    for index, runtime in enumerate(declaration["runtimes"], 1):
+        name, code = runtime["instance_code"], runtime["runtime_code"]
+        require({"deploy", "transaction", "query"} <= set(actions[name]), f"{name} lost student operations")
+        image = closure[name + "/" + code]
+        role, container = proof["query_targets"][name].split("/")
+        selected = [p for p in pods if p["metadata"]["labels"].get("chaimir.io/pod-role") == role]
+        matches = [(pod, c) for pod, c in ready_containers(selected, image) if c == container]
+        require(len(matches) == 1 and matches[0] not in targets.values(),
+                f"Expected a distinct ready gVisor target for {name} at {role}/{container} with the frozen digest")
+        targets[name] = matches[0]
+        pod, = [p for p in selected if p["metadata"]["name"] == matches[0][0]]
+        uid = pod["metadata"]["uid"]
+        require(any(volume["name"] == "runtime-state" and
+                    volume.get("persistentVolumeClaim", {}).get("claimName") == claims[name]
+                    for volume in pod["spec"]["volumes"]), f"{name} did not mount the expected ledger")
+        query = sb_path + "/chain/query?runtime_instance=" + name + "&target="
+        http("GET", query + "chainId", token=peer, expected="22023")
+        chain_id = int(http("GET", query + "chainId", token=student)["chain_id"])
+        if previous:
+            old = previous[name]
+            require(uid != old["pod_uid"] and ledgers[name] == old["ledger"], f"{name} did not resume on its original volume")
+            height = int(http("GET", query + "blockNumber", token=student)["block_number"])
+            require(height == int(old["receipt"]["blockNumber"], 16), f"{name} resumed at the wrong block")
+            address = old["address"]
+        else:
+            address, _ = deploy_named_pair(http, sb_path + "/chain/deploy", name, manifest("runtime/" + code), student, peer)
+        contract = http("GET", query + quote("code:" + address, safe=""), token=student)
+        require(chain_id == 31337 and contract["code"].lower() == "0x6000600055", "Wrong chain or contract code")
+        tx = {"runtime_instance": name, "payload": {"target_ref": "sample", "data": "0x" + ("02" if previous else "01") * index}}
+        http("POST", sb_path + "/chain/tx", tx, token=peer, expected="22023")
+        transaction = http("POST", sb_path + "/chain/tx", tx, token=student, timeout=90)
+        receipt = transaction["receipt"]
+        require(receipt["to"].lower() == address.lower(), "Wrong transaction target")
+        if previous:
+            require(int(receipt["blockNumber"], 16) == height + 1, f"{name} did not extend the restored chain")
+        command = {"command": ["gas-profiler"], "stdin_base64": base64.b64encode(json.dumps(transaction).encode()).decode()}
+        endpoint = sb_path + "/command-tools/gas-profiler/run"
+        http("POST", endpoint, command, token=peer, expected="22023")
+        response = http("POST", endpoint, command, token=student, timeout=90)
+        require(response["exit_code"] == 0, "Analysis command failed")
+        results[name] = {"image": image, "chain_id": chain_id, "receipt": receipt, "address": address,
+                         "pod_uid": uid, "ledger": ledgers[name],
+                         "summary": json.loads(base64.b64decode(response["stdout_base64"], validate=True))}
+    for name, result in [*results.items(), *(previous or {}).items()]:
+        receipt = result["receipt"]
+        for target, (pod, container) in targets.items():
+            ledger = json.loads(kubectl("exec", pod, "-n", namespace, "-c", container, "--", "cast", "rpc",
+                               "--rpc-url", "http://127.0.0.1:8545", "eth_getTransactionReceipt", receipt["transactionHash"]).stdout)
+            if target == name:
+                verify_receipt(receipt, ledger)
+                verify_summary(ledger, result["summary"])
+            else:
+                require(ledger is None, f"{name} transaction appeared on {target}")
+    return results
+
+
+def verify_environment(args, cfg, http, sql, require, wait_for, teacher_token, student_token, peer,
+                       kubectl, public_material, tenant, course_id, scenario, chains, images, versions):
+    linked = bool(chains)
+    declaration = evm_declaration(http, teacher_token, require, wait_for, versions, chains) if linked else {
+        "runtimes": [], "infra": [], "tools": [], "links": []}
+    title = "双链交易与 Gas 分析" if linked else "真实零链工作区"
+    evidence_key = cfg["DEPLOY_MODE"] + "-" + scenario
     experiment = http("POST", "/api/v1/experiment/experiments", {
-        "course_id": course_id, "name": "真实零链工作区 " + secrets.token_hex(4), "description": "原生归档、保存和回收",
+        "course_id": course_id, "name": title + " " + secrets.token_hex(4), "description": "原生归档、保存和回收",
         "collab_mode": 1, "require_report": False, "wizard_step": 4,
-        "components": {"envs": [{"id": "workspace", "runtimes": [], "infra": [], "tools": [], "links": [],
+        "components": {"envs": [{"id": scenario, **declaration,
                                   "init_assets": [public_material["asset"]],
                                   "access_profile": "experiment", "keep_alive": False, "snapshot_enabled": False}],
                        "sims": [], "checkpoints": [], "stages": []},
@@ -441,9 +567,23 @@ def verify(args, cfg, http, sql, require, wait_for, teacher_token, student_token
     published = http("POST", path + "/publish", token=teacher_token, timeout=240)
     require(published["status"] == 2, "Real prepared experiment was not published")
     proof = json.loads(sql("SELECT json_build_object('status',p.status,'detail',p.detail,'target_key',encode(p.target_key,'hex'),"
+                          "'query_targets',(SELECT json_object_agg(r->>'instance_code',r#>>'{adapter_spec,capability_commands,query,exec_target}') "
+                          "FROM jsonb_array_elements(NULLIF(c.snapshot->'runtimes','null'::jsonb)) AS r),"
                           "'desired_nodes',p.desired_nodes,'ready_nodes',p.ready_nodes,'image_closure',c.snapshot->'image_closure') "
                           "FROM sandbox_composition_prepull p JOIN sandbox_composition c USING (composition_digest) "
                           f"WHERE p.composition_digest='{digest}' ORDER BY p.started_at DESC LIMIT 1"))
+    expected = {images["tool/workspace"]}
+    if linked:
+        expected.add(images["tool/gas-profiler"])
+        for runtime in declaration["runtimes"]:
+            code = runtime["runtime_code"]
+            image = images["runtime/" + code]
+            expected.add(image)
+            require(any(item["category"] == "runtime" and item["code"] == runtime["instance_code"] + "/" + code
+                        and item["image_url"] == image and item["version"] == versions[code]
+                        for item in proof["image_closure"]), f"Frozen version or image changed for {code}")
+    require({item["image_url"] for item in proof["image_closure"]} == expected,
+            "Published experiment image closure differs from the admitted images")
     require(proof["status"] == 2 and proof["desired_nodes"] > 0 and proof["ready_nodes"] == proof["desired_nodes"],
             "Publication did not persist real readiness on every target-cluster node")
     print(f"{cfg['DEPLOY_MODE']}: M7 published after real prepull on {proof['ready_nodes']} target nodes", flush=True)
@@ -477,7 +617,7 @@ def verify(args, cfg, http, sql, require, wait_for, teacher_token, student_token
             for resource in ("pods", "events"):
                 captured = kubectl("get", resource, "-n", namespace, "-o", "json", check=False)
                 evidence[resource] = json.loads(captured.stdout) if captured.returncode == 0 else captured.stderr
-            (args.evidence_dir / ("kubernetes-failed-" + cfg["DEPLOY_MODE"] + ".json")).write_text(
+            (args.evidence_dir / ("kubernetes-failed-" + evidence_key + ".json")).write_text(
                 json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
             raise
 
@@ -486,7 +626,7 @@ def verify(args, cfg, http, sql, require, wait_for, teacher_token, student_token
     require(pod["spec"]["runtimeClassName"] == "gvisor" and not pod["spec"].get("automountServiceAccountToken", True),
             "Business Pod lost gVisor or token isolation")
     require(len(pod["spec"]["containers"]) == 3 and
-            len({item["image"] for item in pod["spec"]["containers"]}) == 1,
+            {item["image"] for item in pod["spec"]["containers"]} == {images["tool/workspace"]},
             "Base workspace did not reuse one admitted image across isolated containers")
     runtime_class = json.loads(kubectl("get", "runtimeclass", "gvisor", "-o", "json").stdout)
     require(runtime_class["handler"] == "runsc", "Business RuntimeClass does not select the isolated runsc handler")
@@ -515,15 +655,19 @@ def verify(args, cfg, http, sql, require, wait_for, teacher_token, student_token
             runtime_containers.append({"name": item["name"], "container_id": container_id,
                                        "runtime_type": actual_runtime["info"]["runtimeType"]})
     print(f"{cfg['DEPLOY_MODE']}: M7 business Pod is ready with the isolated runsc handler", flush=True)
-    peer = http("POST", "/api/v1/auth/login/no", {"tenant_code": cfg["BOOTSTRAP_SCHOOL_TENANT_CODE"], "no": "S20260002",
-                "password": cfg["BOOTSTRAP_ADMIN_PASSWORD"]})["access_token"]
     http("GET", sb_path + "/files?path=proof.txt", token=peer, expected="22023")
+    analysis = {}
+    if linked:
+        analysis = verify_chain_tools(http, student_token, peer, require, kubectl, namespace, sb_path,
+                                      initial, declaration, proof)
+        initial = http("GET", sb_path, token=student_token)
     payload = ("业务工作区原文 " + secrets.token_hex(16) + "\n").encode()
-    (args.evidence_dir / ("workspace-ready-" + cfg["DEPLOY_MODE"] + ".json")).write_text(
+    (args.evidence_dir / ("workspace-ready-" + evidence_key + ".json")).write_text(
         json.dumps({"state": initial, "sandbox": json.loads(sql(
             f"SELECT row_to_json(s) FROM sandbox s WHERE tenant_id={tenant} AND id={sandbox_id}")),
             "runtime_containers": runtime_containers}, ensure_ascii=False, indent=2), encoding="utf-8")
-    written = http("PUT", sb_path + "/files", {"relative_path": "proof.txt", "expected_revision": initial["workspace_revision"],
+    written = http("PUT", sb_path + "/files", {"relative_path": "proof.txt", "expected_content_sha256": "",
+                   "expected_revision": initial["workspace_revision"],
                    "content_base64": base64.b64encode(payload).decode()}, token=student_token)
     actual = http("GET", sb_path + "/files?path=proof.txt", token=student_token)
     require(base64.b64decode(actual["content_base64"]) == payload and
@@ -552,7 +696,11 @@ def verify(args, cfg, http, sql, require, wait_for, teacher_token, student_token
             "M7 did not pause its actual sandbox")
     require(http("POST", instance_path + "/resume", token=student_token, timeout=240)["status"] == 2,
             "M7 did not resume its actual sandbox")
-    wait_for("resumed M7 sandbox", ready, timeout=180)
+    resumed = wait_for("resumed M7 sandbox", ready, timeout=180)
+    resumed_analysis = {}
+    if linked:
+        resumed_analysis = verify_chain_tools(http, student_token, peer, require, kubectl, namespace, sb_path,
+                                              resumed, declaration, proof, previous=analysis)
     restored = http("GET", sb_path + "/files?path=proof.txt", token=student_token)
     require(base64.b64decode(restored["content_base64"]) == payload, "Pause/resume lost saved workspace content")
     finished = http("POST", instance_path + "/finish", token=student_token, timeout=240)
@@ -562,7 +710,8 @@ def verify(args, cfg, http, sql, require, wait_for, teacher_token, student_token
     require(sql(f"SELECT status FROM sandbox WHERE tenant_id={tenant} AND id={sandbox_id}") == "5",
             "M2 terminal state did not follow actual cleanup")
     evidence = {"status": "PASS", "mode": cfg["DEPLOY_MODE"], "tenant_id": tenant, "course_id": course_id, "experiment_id": experiment_id,
-        "instance_id": instance_id, "sandbox_id": sandbox_id, "composition_digest": digest, "prepull": proof,
+        "instance_id": instance_id, "sandbox_id": sandbox_id, "composition_digest": digest, "prepull": proof, "scenario": scenario, "analysis": analysis,
+        "resumed_analysis": resumed_analysis,
         "public_material": {"path": material_path, "expected_sha256": public_material["asset"]["expected_sha256"],
                             "student_read_matches_upload": True},
         "pod_uid": pod["metadata"]["uid"], "node": pod["spec"]["nodeName"],
@@ -570,6 +719,6 @@ def verify(args, cfg, http, sql, require, wait_for, teacher_token, student_token
         "images": [{"name": item["name"], "imageID": item["imageID"]} for item in pod["status"]["containerStatuses"]],
         "file_sha256": hashlib.sha256(payload).hexdigest(), "saved": saved, "namespace_removed": True,
         "not_verified": ["browser", "signature admission", "fully cold image pull", "arm64"]}
-    (args.evidence_dir / ("kubernetes-business-" + cfg["DEPLOY_MODE"] + ".json")).write_text(
+    (args.evidence_dir / ("kubernetes-business-" + evidence_key + ".json")).write_text(
         json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"{cfg['DEPLOY_MODE']}: M7 author/publish, real prepull, gVisor workspace, API files/save, pause/resume and recycle passed", flush=True)
+    print(f"{cfg['DEPLOY_MODE']}: M7 {scenario} author/publish, real prepull, gVisor workspace, API files/save, pause/resume and recycle passed", flush=True)

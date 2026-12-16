@@ -3,16 +3,124 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
+
+func (s *Service) GetSandboxLifecycle(ctx context.Context, tenantID, sandboxID int64) (contracts.SandboxLifecycle, error) {
+	var state contracts.SandboxLifecycle
+	err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		var err error
+		state, err = tx.GetSandboxLifecycle(ctx, tenantID, sandboxID)
+		return err
+	})
+	if err != nil {
+		return contracts.SandboxLifecycle{}, err
+	}
+	return state, nil
+}
+
+func (s *Service) ConfirmSandboxesDestroyed(ctx context.Context, tenantID int64, sourceRef, scopeRef string, sandboxIDs []int64) (bool, error) {
+	if tenantID <= 0 || sourceRef == "" || scopeRef == "" || len(sandboxIDs) == 0 {
+		return false, apperr.ErrSandboxContractRequestInvalid
+	}
+	ordered := slices.Clone(sandboxIDs)
+	slices.Sort(ordered)
+	if ordered[0] <= 0 {
+		return false, apperr.ErrSandboxContractRequestInvalid
+	}
+	destroyed := true
+	err := s.store.JoinTenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		for _, id := range slices.Compact(ordered) {
+			state, err := tx.LockSandboxLifecycle(ctx, tenantID, id, sourceRef, scopeRef)
+			if err != nil {
+				return err
+			}
+			if state.Status != SandboxStatusDestroyed {
+				destroyed = false
+				return nil
+			}
+		}
+		return nil
+	})
+	return destroyed && err == nil, err
+}
+
+func (s *Service) GetActiveSandboxLifecycle(ctx context.Context, tenantID int64, sourceRef string) (contracts.SandboxLifecycle, error) {
+	sourceRef = strings.TrimSpace(sourceRef)
+	if tenantID <= 0 || sourceRef == "" {
+		return contracts.SandboxLifecycle{}, apperr.ErrSandboxContractRequestInvalid
+	}
+	var state contracts.SandboxLifecycle
+	err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		var err error
+		state, err = tx.GetActiveSandboxLifecycle(ctx, tenantID, sourceRef)
+		return err
+	})
+	if err != nil {
+		return contracts.SandboxLifecycle{}, err
+	}
+	return state, nil
+}
+
+func (s *Service) WaitSandboxReady(ctx context.Context, tenantID, sandboxID int64, pollInterval time.Duration) error {
+	if _, bounded := ctx.Deadline(); !bounded || pollInterval <= 0 {
+		return errors.New("等待沙箱就绪需要截止时间和正轮询间隔")
+	}
+	var last contracts.SandboxLifecycle
+	observed := false
+	interval := pollInterval
+	failure := func(cause error) error {
+		return fmt.Errorf("等待沙箱就绪结束; last_status=%d last_phase=%d: %w", last.Status, last.Phase, cause)
+	}
+	for ctx.Err() == nil {
+		state, err := s.GetSandboxLifecycle(ctx, tenantID, sandboxID)
+		if ctx.Err() != nil {
+			return failure(errors.Join(err, ctx.Err()))
+		}
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			return failure(err)
+		}
+		progressed := err == nil && (!observed || state != last)
+		if err == nil {
+			last, observed = state, true
+			switch state.Status {
+			case contracts.SandboxStatusRecycling, contracts.SandboxStatusFailed, contracts.SandboxStatusDestroyed:
+				return failure(errors.New("沙箱启动已终止"))
+			}
+			if contracts.SandboxExecutionReady(state.Phase, state.Status) {
+				return nil
+			}
+		}
+		interval = nextSandboxReadinessPollInterval(pollInterval, interval, progressed)
+		select {
+		case <-ctx.Done():
+			return failure(ctx.Err())
+		case <-time.After(interval):
+		}
+	}
+	return failure(ctx.Err())
+}
+
+func nextSandboxReadinessPollInterval(base, current time.Duration, progressed bool) time.Duration {
+	if progressed {
+		return base
+	}
+	maximum := max(base, 5*time.Second)
+	if current >= maximum/2 {
+		return maximum
+	}
+	return current * 2
+}
 
 // PauseSandbox 暂停单个沙箱。
 func (s *Service) PauseSandbox(ctx context.Context, req contracts.SandboxControlRequest) (resultErr error) {
@@ -74,7 +182,7 @@ func (s *Service) PauseSandbox(ctx context.Context, req contracts.SandboxControl
 		if err != nil {
 			return apperr.ErrSandboxFilePersistFailed.WithCause(err)
 		}
-		if _, err := s.saveSandboxFiles(ctx, sb); err != nil {
+		if _, err := s.saveSandboxFiles(ctx, sb, saveBeforeRelease, 0); err != nil {
 			return err
 		}
 		if err := s.orchestrator.StopSandboxCompute(ctx, sb); err != nil {

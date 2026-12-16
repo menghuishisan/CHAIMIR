@@ -4,11 +4,11 @@ package grade
 import (
 	"context"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/grade/internal/sqlcgen"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // CreateLevelConfig 创建等级映射配置。

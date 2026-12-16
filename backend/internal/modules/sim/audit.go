@@ -4,8 +4,8 @@ package sim
 import (
 	"context"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
-	"chaimir/pkg/apperr"
 )
 
 // writeAudit 写入 M1 共享 audit_log,禁止 M4 自建审计表。
@@ -25,7 +25,7 @@ func (s *Service) writeAudit(ctx context.Context, tenantID, actorID int64, actor
 
 // writeAuditFromContext 使用统一审计 actor 解析能力记录平台或租户用户操作。
 func (s *Service) writeAuditFromContext(ctx context.Context, tenantID int64, action, targetType string, targetID int64, detail map[string]any) error {
-	actorID, actorRole, err := audit.ResolveActor(ctx, s.identity)
+	actorID, actorRole, err := audit.ResolveActor(ctx, s.auditAccounts)
 	if err != nil {
 		return apperr.ErrAuditActorResolveFailed.WithCause(err)
 	}

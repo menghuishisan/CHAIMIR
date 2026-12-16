@@ -35,12 +35,17 @@ test('runtime contract accepts seven visual modes and rejects incomplete snapsho
 })
 
 class TestWorker {
-  static response: 'accepted' | 'rejected' | 'pending' = 'accepted'
+  static response: 'accepted' | 'rejected' | 'pending' | 'uncloneable' = 'accepted'
+  static current: TestWorker
+  onmessageerror?: () => void
+  terminated = 0
+  constructor() { TestWorker.current = this }
   onmessage?: (event: { data: unknown }) => void
   onerror?: (event: unknown) => void
-  terminate() {}
+  terminate() { this.terminated++ }
   postMessage(request: { requestId: number }) {
     const response = TestWorker.response
+    if (response === 'uncloneable') throw new DOMException('cannot clone', 'DataCloneError')
     if (response === 'pending') return
     queueMicrotask(() => this.onmessage?.({ data: response === 'rejected'
       ? { type: 'error', requestId: request.requestId, message: '当前阶段不允许这个操作' }
@@ -50,10 +55,10 @@ class TestWorker {
   }
 }
 
-function client(t: TestContext) {
+function client(t: TestContext, onError?: (message: string) => void) {
   const original = globalThis.Worker
   globalThis.Worker = TestWorker as unknown as typeof Worker
-  const runtime = new SimWorkerClient({ builtinCode: 'builtin__test', seed: 1, initParams: {} })
+  const runtime = new SimWorkerClient({ builtinCode: 'builtin__test', seed: 1, initParams: {}, onError })
   t.after(() => { runtime.destroy(); globalThis.Worker = original })
   return runtime
 }
@@ -79,3 +84,26 @@ test('destroy rejects pending commands and prevents commands against a terminate
   assert.equal(await Promise.race([result, delay(50).then(() => 'pending')]), 'rejected')
   await assert.rejects(runtime.inject('select'))
 })
+
+
+for (const failure of ['send', 'decode'] as const) {
+  test('Worker ' + failure + ' failure rejects all outstanding commands and ends the transport once', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    TestWorker.response = 'pending'
+    const errors: string[] = []
+    const runtime = client(t, (message) => errors.push(message))
+    const pendingError = assert.rejects(runtime.step(), /仿真运行环境异常/)
+    if (failure === 'send') {
+      TestWorker.response = 'uncloneable'
+      await assert.rejects(runtime.inject('select'), /仿真运行环境异常/)
+    } else {
+      TestWorker.current.onmessageerror?.()
+    }
+    t.mock.timers.tick(2_000)
+    await pendingError
+    await assert.rejects(runtime.reset(), /仿真运行环境异常/)
+    runtime.destroy()
+    assert.equal(TestWorker.current.terminated, 1)
+    assert.deepEqual(errors, ['仿真运行环境异常,请刷新后重试'])
+  })
+}

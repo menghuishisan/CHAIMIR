@@ -14,7 +14,7 @@
  */
 import { useMemo } from "react";
 import { cn } from "../lib/cn";
-import { useChartColors, type ChartContext } from "./palette";
+import { chartColors, type ChartContext } from "./palette";
 
 /** 节点状态语义:决定颜色**与形状**,不只决定颜色 */
 export type TopologyTone = "normal" | "primary" | "warning" | "danger";
@@ -68,7 +68,7 @@ export function TopologyGraph({
   context = "paper",
   className,
 }: TopologyGraphProps) {
-  const colors = useChartColors(context);
+  const colors = chartColors[context];
 
   if (nodes.length === 0) {
     throw new Error("TopologyGraph 至少需要 1 个节点:空拓扑应由 ChartContainer 的空态承担。");

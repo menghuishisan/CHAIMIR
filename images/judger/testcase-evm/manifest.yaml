@@ -53,6 +53,14 @@ capabilities:
 judger:
   type: testcase
   runtime_code: evm-foundry
+  runtime_binding:
+    runtime_instance: source-chain
+    target_endpoint: rpc
+    protocol: HTTP
+    config_binding: env:CHAIMIR_EVM_RPC_URL
+  runtime_selftest:
+    name: private-chain-rpc
+    command: [sh, -ec, 'cast chain-id --rpc-url "$CHAIMIR_EVM_RPC_URL" --rpc-timeout 5 | grep -Eq "^[1-9][0-9]*$"']
   genesis_ref: genesis/evm-foundry/platform-selftest.json
   command:
     - run-evm-tests

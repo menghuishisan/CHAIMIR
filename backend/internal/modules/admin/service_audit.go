@@ -5,8 +5,8 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 // QueryAudit 查询统一审计日志。

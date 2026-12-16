@@ -4,15 +4,18 @@ import { useMemo, useState, type ReactNode } from 'react'
 import { Download, FileText } from 'lucide-react'
 import type { AuditLogEntry } from '@chaimir/api-client'
 import {
+  FilterField,
+  FilterBar,
+  DataPanel,
   Button,
   Callout,
   DescriptionList,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
   Input,
   PageHeader,
   PageScaffold,
@@ -159,7 +162,7 @@ export function AuditLogPage({
 
   // 动作下拉:接口按当前筛选返回各动作的全量条数,按条数从多到少排;当前选中但不在分组里的动作也保留
   const actionCounts = facetGroup(
-    logs.total === undefined ? undefined : logs.data?.facets,
+    logs.status === 'success' || logs.status === 'empty' ? logs.data?.facets : undefined,
     'action'
   )
   const actionOptions = useMemo(() => {
@@ -263,84 +266,101 @@ export function AuditLogPage({
         }
       />
 
-      <div className="mb-4 flex flex-wrap items-center gap-3">
-        <Select
-          aria-label="按对象类型筛选"
-          value={target ?? AUDIT_ALL}
-          onValueChange={(value) => setQuery({ target: value })}
-          options={[{ value: AUDIT_ALL, label: '全部对象' }, ...targetOptions]}
-          className="w-full sm:w-40"
-        />
-        <Select
-          aria-label="按动作筛选"
-          value={action ?? AUDIT_ALL}
-          onValueChange={(value) => setQuery({ action: value })}
-          options={actionOptions}
-          className="w-full sm:w-56"
-        />
-        {schoolFilter ? (
-          <div className="w-full sm:w-56">
-            {schoolFilter.render(school ?? '', (tenantId) => setQuery({ school: tenantId }))}
-          </div>
-        ) : null}
-        {actorFilter ? (
-          <div className="w-full sm:w-56">
-            {actorFilter.render(actor ?? '', (accountId) => setQuery({ actor: accountId }))}
-          </div>
-        ) : null}
-        <div className="flex w-full items-center gap-2 sm:w-auto">
-          <Input
-            type="date"
-            aria-label="开始日期"
-            value={range.from}
-            max={range.to || undefined}
-            onChange={(event) => setQuery({ from: event.target.value })}
-            className="sm:w-40"
-          />
-          <span className="shrink-0 text-sm text-ink-sub">至</span>
-          <Input
-            type="date"
-            aria-label="结束日期"
-            value={range.to}
-            min={range.from || undefined}
-            onChange={(event) => setQuery({ to: event.target.value })}
-            className="sm:w-40"
-          />
-        </div>
-        {filtered ? (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() =>
-              setQuery({ target: AUDIT_ALL, action: AUDIT_ALL, actor: '', school: '', from: '', to: '' })
-            }
-          >
-            清空筛选
-          </Button>
-        ) : null}
-      </div>
-
       {exportError ? (
         <Callout tone="danger" className="mb-4">
           {exportError}
         </Callout>
       ) : null}
 
-      <ResourceState
-        resource={logs}
-        emptyIcon={FileText}
-        emptyTitle={filtered ? '没有符合条件的记录' : '还没有审计记录'}
-        emptyDescription={
-          filtered
-            ? '换个条件再试,或清空筛选查看全部记录。'
-            : '账号、配置、成绩等敏感操作发生后会记录在这里。'
+      <DataPanel
+        label="审计记录"
+        filter={
+          <FilterBar label="审计记录筛选">
+            <FilterField label="对象类型" htmlFor="audit-target">
+              <Select
+                id="audit-target"
+                value={target ?? AUDIT_ALL}
+                onValueChange={(value) => setQuery({ target: value })}
+                options={[{ value: AUDIT_ALL, label: '全部对象' }, ...targetOptions]}
+                className="w-full sm:w-40"
+              />
+            </FilterField>
+            <FilterField label="动作" htmlFor="audit-action">
+              <Select
+                id="audit-action"
+                value={action ?? AUDIT_ALL}
+                onValueChange={(value) => setQuery({ action: value })}
+                options={actionOptions}
+                className="w-full sm:w-56"
+              />
+            </FilterField>
+            {schoolFilter ? (
+              <div className="w-full sm:w-56">
+                {schoolFilter.render(school ?? '', (tenantId) => setQuery({ school: tenantId }))}
+              </div>
+            ) : null}
+            {actorFilter ? (
+              <div className="w-full sm:w-56">
+                {actorFilter.render(actor ?? '', (accountId) => setQuery({ actor: accountId }))}
+              </div>
+            ) : null}
+            <FilterField label="开始日期" htmlFor="audit-from">
+              <Input
+                id="audit-from"
+                type="date"
+                value={range.from}
+                max={range.to || undefined}
+                onChange={(event) => setQuery({ from: event.target.value })}
+                className="w-40"
+              />
+            </FilterField>
+            <FilterField label="结束日期" htmlFor="audit-to">
+              <Input
+                id="audit-to"
+                type="date"
+                value={range.to}
+                min={range.from || undefined}
+                onChange={(event) => setQuery({ to: event.target.value })}
+                className="w-40"
+              />
+            </FilterField>
+            {filtered ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() =>
+                  setQuery({ target: AUDIT_ALL, action: AUDIT_ALL, actor: '', school: '', from: '', to: '' })
+                }
+              >
+                清空筛选
+              </Button>
+            ) : null}
+          </FilterBar>
         }
-        skeleton={<Table columns={columns} data={[]} rowKey={() => ''} loading />}
+        footer={
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <Pagination {...logs.pagination} />
+            <Link to={taskPath} className="text-sm text-ink-sub underline-offset-4 hover:text-ink hover:underline">
+              导出的文件在「任务与下载」
+            </Link>
+          </div>
+        }
       >
-        {(page) => (
-          <>
+        <ResourceState
+          resource={logs}
+          emptyIcon={FileText}
+          emptyTitle={filtered ? '没有符合条件的记录' : '还没有审计记录'}
+          emptyDescription={
+            filtered
+              ? '换个条件再试,或清空筛选查看全部记录。'
+              : '账号、配置、成绩等敏感操作发生后会记录在这里。'
+          }
+          skeleton={<Table columns={columns} data={[]} rowKey={() => ''} elevated={false} loading />}
+        >
+          {(page) => (
             <Table
               columns={columns}
+              elevated={false}
               data={page.list}
               rowKey={(entry) => entry.id}
               onRowClick={openDetail}
@@ -350,23 +370,9 @@ export function AuditLogPage({
                 meta: `${formatDateTimeSeconds(entry.created_at)} · ${actorText(entry)} · ${auditTargetTypeLabel(entry.target_type)}`,
               })}
             />
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-              <Pagination
-                page={logs.page}
-                pageSize={logs.pageSize}
-                total={logs.total}
-                onPageChange={logs.setPage}
-              />
-              <Link
-                to={taskPath}
-                className="text-sm text-ink-sub underline-offset-4 hover:text-ink hover:underline"
-              >
-                导出的文件在「任务与下载」
-              </Link>
-            </div>
-          </>
-        )}
-      </ResourceState>
+          )}
+        </ResourceState>
+      </DataPanel>
 
       {detail ? (
         <AuditDetailDrawer
@@ -417,18 +423,18 @@ function AuditDetailDrawer({
     { term: '追踪编号', description: <TraceIdCell traceId={entry.trace_id} full /> },
   ]
   return (
-    <Drawer open onOpenChange={(open) => !open && onClose()}>
-      <DrawerContent>
-        <DrawerHeader>
-          <DrawerTitle>{auditActionLabel(entry.action)}</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent variant="right">
+        <DialogHeader>
+          <DialogTitle>{auditActionLabel(entry.action)}</DialogTitle>
+          <DialogDescription>
             审计记录只能查看,不能修改或删除。报障时请提供追踪编号。
-          </DrawerDescription>
-        </DrawerHeader>
-        <DrawerBody>
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody>
           <DescriptionList items={items} />
-        </DrawerBody>
-      </DrawerContent>
-    </Drawer>
+        </DialogBody>
+      </DialogContent>
+    </Dialog>
   )
 }

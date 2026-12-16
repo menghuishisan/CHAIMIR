@@ -9,7 +9,7 @@
 // 绑定密码由后端加密保存且不回显(响应里是「已配置」占位)。修改已有配置时绑定密码留空表示不修改,
 // 服务端沿用已保存的密文;首次配置必须填写(docs/01-身份与租户/03-接口设计.md)。
 
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useId, useState } from 'react'
 import { Link } from 'react-router'
 import { CircleCheck, Shield, ShieldCheck } from 'lucide-react'
 import { SsoMatchField, SsoType, type SSOConfig } from '@chaimir/api-client'
@@ -33,6 +33,7 @@ import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
 import { useAsyncResource } from '../../../../hooks'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
+import { handOffRemovedFocus } from '../../../../utils/handOffRemovedFocus'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 
 /** CAS 配置里的键(后端 validateSSOConfig 读 server_url)。 */
@@ -60,12 +61,6 @@ const MATCH_FIELD_LABELS: Record<SsoMatchField, string> = {
 export default function SchoolAdminAuthConfigPage() {
   const configs = useAsyncResource(() => api.identity.listSSOConfigs(), [], () => false)
 
-  const byType = useMemo(() => {
-    const map = new Map<SsoType, SSOConfig>()
-    for (const item of configs.data ?? []) map.set(item.type, item)
-    return map
-  }, [configs.data])
-
   return (
     <PageScaffold>
       <PageHeader title="认证配置" />
@@ -84,11 +79,10 @@ export default function SchoolAdminAuthConfigPage() {
         emptyDescription="下面两种方式各配一套即可。只用平台账号密码登录的学校不需要配置。"
         skeleton={<Skeleton variant="line" lines={5} />}
       >
-        {/* 表单只在权威快照就绪后挂载；重新读取时卸载，避免空初值或旧编辑态覆盖已保存配置。 */}
-        {() => (
+        {(saved) => (
           <div className="flex flex-col gap-6">
-            <CasConfigCard config={byType.get(SsoType.CAS)} onSaved={configs.reload} />
-            <LdapConfigCard config={byType.get(SsoType.LDAP)} onSaved={configs.reload} />
+            <CasConfigCard initialConfig={saved.find(({ type }) => type === SsoType.CAS)} />
+            <LdapConfigCard initialConfig={saved.find(({ type }) => type === SsoType.LDAP)} />
           </div>
         )}
       </ResourceState>
@@ -97,8 +91,7 @@ export default function SchoolAdminAuthConfigPage() {
 }
 
 interface ConfigCardProps {
-  config?: SSOConfig
-  onSaved: () => void
+  initialConfig: SSOConfig | undefined
 }
 
 /**
@@ -119,14 +112,16 @@ function GroupStatus({ config, enabled, onEnabledChange, label }: { config?: SSO
  * CasConfigCard 维护 CAS 配置。
  * 服务器地址必须是公网可达的 https 地址(后端 ValidatePublicHTTPURL 会拒绝内网地址)。
  */
-function CasConfigCard({ config, onSaved }: ConfigCardProps) {
+function CasConfigCard({ initialConfig }: ConfigCardProps) {
+  const [config, setConfig] = useState(initialConfig)
+  const formTitleId = useId()
   const [serverUrl, setServerUrl] = useState(readString(config?.config, CAS_SERVER_URL))
   const [matchField, setMatchField] = useState(String(config?.match_field ?? SsoMatchField.NO))
   const [enabled, setEnabled] = useState(config?.enabled ?? false)
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
 
-  const { errors, validate } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(useCallback(() => ({
     serverUrl: isHttpsUrl(serverUrl)
       ? null
       : '统一认证服务器地址要以 https:// 开头,且必须是公网可访问的地址',
@@ -135,25 +130,25 @@ function CasConfigCard({ config, onSaved }: ConfigCardProps) {
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (working || !validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
-        await api.identity.upsertSSOConfig({
+        const saved = await api.identity.upsertSSOConfig({
           type: SsoType.CAS,
           config: { [CAS_SERVER_URL]: serverUrl.trim() },
           match_field: Number(matchField) as SsoMatchField,
           enabled,
         })
+        setConfig(saved)
         toast.success('统一认证配置已保存')
-        onSaved()
       } catch (error) {
         setFormError(userFacingErrorMessage(error, '保存没有成功,请检查服务器地址后重试。'))
       } finally {
         setWorking(false)
       }
     },
-    [enabled, matchField, onSaved, serverUrl, validate],
+    [enabled, matchField, serverUrl, validateSubmit, working],
   )
 
   /** 未保存改动数:逐项与服务端配置比对(§6.5.3 第 ③ 族的保存态要「改了几处」) */
@@ -166,12 +161,12 @@ function CasConfigCard({ config, onSaved }: ConfigCardProps) {
   return (
     <Card>
       <CardHeader
-        title="学校统一认证(CAS)"
+        title={<span id={formTitleId}>学校统一认证(CAS)</span>}
         description="师生跳转到学校的统一认证页登录,回跳后按名单匹配到平台账号。"
         actions={<GroupStatus config={config} enabled={enabled} onEnabledChange={setEnabled} label="学校统一认证" />}
       />
       <CardBody>
-        <form onSubmit={submit} noValidate className="flex flex-col gap-4">
+        <form ref={validationRef} onSubmit={submit} noValidate tabIndex={-1} aria-labelledby={formTitleId} className="flex flex-col gap-4">
           <FormField
             label="统一认证服务器地址"
             htmlFor="cas-server"
@@ -185,11 +180,10 @@ function CasConfigCard({ config, onSaved }: ConfigCardProps) {
               placeholder="https://sso.example.edu/cas"
               onChange={(event) => setServerUrl(event.target.value)}
               onBlur={() => validate(['serverUrl'])}
-              invalid={!!errors.serverUrl}
             />
           </FormField>
 
-          <FormField
+          <FormField group
             label="名单匹配方式"
             required
             helper="统一认证返回的账号信息按这个字段对应到平台账号"
@@ -208,6 +202,7 @@ function CasConfigCard({ config, onSaved }: ConfigCardProps) {
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
 
           <StickySaveBar
+            ref={handOffRemovedFocus}
             dirtyCount={dirtyCount}
             saving={working}
             hint="保存后可以在登录页的统一认证入口自测一次。"
@@ -227,7 +222,9 @@ function CasConfigCard({ config, onSaved }: ConfigCardProps) {
  * LdapConfigCard 维护 LDAP 配置。
  * 绑定密码不回显:修改已有配置时留空表示沿用已保存的密码,填写即替换;首次配置必须填写。
  */
-function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
+function LdapConfigCard({ initialConfig }: ConfigCardProps) {
+  const [config, setConfig] = useState(initialConfig)
+  const formTitleId = useId()
   const configured = config !== undefined
   const [url, setUrl] = useState(readString(config?.config, LDAP_FIELDS.url))
   const [bindDn, setBindDn] = useState(readString(config?.config, LDAP_FIELDS.bindDn))
@@ -242,7 +239,7 @@ function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
 
-  const { errors, validate, reset: resetValidation } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef, reset: resetValidation } = useFormValidation(useCallback(() => ({
     url: url.trim().startsWith('ldaps://')
       ? null
       : '目录服务地址要以 ldaps:// 开头 —— 明文 LDAP 不被接受',
@@ -260,11 +257,11 @@ function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (working || !validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
-        await api.identity.upsertSSOConfig({
+        const saved = await api.identity.upsertSSOConfig({
           type: SsoType.LDAP,
           config: {
             [LDAP_FIELDS.url]: url.trim(),
@@ -277,17 +274,17 @@ function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
           match_field: Number(matchField) as SsoMatchField,
           enabled,
         })
-        toast.success('目录服务配置已保存')
-        setBindPassword('')
+        setConfig(saved)
+        setBindPassword((current) => current === bindPassword ? '' : current)
         resetValidation()
-        onSaved()
+        toast.success('目录服务配置已保存')
       } catch (error) {
         setFormError(userFacingErrorMessage(error, '保存没有成功,请检查服务器参数后重试。'))
       } finally {
         setWorking(false)
       }
     },
-    [baseDn, bindDn, bindPassword, enabled, matchAttribute, matchField, onSaved, resetValidation, url, userFilter, validate],
+    [baseDn, bindDn, bindPassword, enabled, matchAttribute, matchField, resetValidation, url, userFilter, validateSubmit, working],
   )
 
   /**
@@ -308,12 +305,12 @@ function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
   return (
     <Card>
       <CardHeader
-        title="目录服务(LDAP)"
+        title={<span id={formTitleId}>目录服务(LDAP)</span>}
         description="在平台登录页输入校内账号密码,由平台用绑定账号连接目录服务查到用户后校验密码。"
         actions={<GroupStatus config={config} enabled={enabled} onEnabledChange={setEnabled} label="目录服务" />}
       />
       <CardBody>
-        <form onSubmit={submit} noValidate className="flex flex-col gap-4">
+        <form ref={validationRef} onSubmit={submit} noValidate tabIndex={-1} aria-labelledby={formTitleId} className="flex flex-col gap-4">
           <FormField
             label="目录服务地址"
             htmlFor="ldap-url"
@@ -327,7 +324,6 @@ function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
               placeholder="ldaps://ldap.example.edu:636"
               onChange={(event) => setUrl(event.target.value)}
               onBlur={() => validate(['url'])}
-              invalid={!!errors.url}
             />
           </FormField>
 
@@ -345,7 +341,6 @@ function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
                 placeholder="cn=svc,dc=example,dc=edu"
                 onChange={(event) => setBindDn(event.target.value)}
                 onBlur={() => validate(['bindDn'])}
-                invalid={!!errors.bindDn}
               />
             </FormField>
             <FormField
@@ -366,7 +361,6 @@ function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
                 autoComplete="new-password"
                 onChange={(event) => setBindPassword(event.target.value)}
                 onBlur={() => validate(['bindPassword'])}
-                invalid={!!errors.bindPassword}
               />
             </FormField>
           </div>
@@ -385,7 +379,6 @@ function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
                 placeholder="ou=people,dc=example,dc=edu"
                 onChange={(event) => setBaseDn(event.target.value)}
                 onBlur={() => validate(['baseDn'])}
-                invalid={!!errors.baseDn}
               />
             </FormField>
             <FormField
@@ -401,7 +394,6 @@ function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
                 placeholder="(uid={username})"
                 onChange={(event) => setUserFilter(event.target.value)}
                 onBlur={() => validate(['userFilter'])}
-                invalid={!!errors.userFilter}
               />
             </FormField>
           </div>
@@ -420,10 +412,9 @@ function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
                 placeholder="employeeNumber"
                 onChange={(event) => setMatchAttribute(event.target.value)}
                 onBlur={() => validate(['matchAttribute'])}
-                invalid={!!errors.matchAttribute}
               />
             </FormField>
-            <FormField label="名单匹配方式" required helper="匹配属性的值按这个字段对应到平台账号">
+            <FormField group label="名单匹配方式" required helper="匹配属性的值按这个字段对应到平台账号">
               <SegmentedControl
                 aria-label="LDAP 名单匹配方式"
                 options={[
@@ -440,6 +431,7 @@ function LdapConfigCard({ config, onSaved }: ConfigCardProps) {
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
 
           <StickySaveBar
+            ref={handOffRemovedFocus}
             dirtyCount={ldapDirtyCount}
             saving={working}
             hint="平台只向目录服务发起加密连接,不会把师生密码保存下来。"

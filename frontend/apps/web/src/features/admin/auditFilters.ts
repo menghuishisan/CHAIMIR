@@ -1,6 +1,6 @@
 // 校验审计地址筛选，按本地自然日生成完整起止时间；无效参数不进入请求。
 
-import { parseDateInput } from '../../utils/dateInput.ts'
+import { localDateInputRange } from '../../utils/dateInput.ts'
 
 /** 动作标识:点分的小写短词,如 auth.login;与 audit_log.action 的列宽一致,最长 64 */
 const ACTION_PATTERN = /^[a-z_]+(?:\.[a-z_]+)+$/
@@ -18,17 +18,14 @@ export interface AuditDayRange {
 
 /** auditDayRange 把地址里的起止日期换成查询时间;无效的一端忽略,开始晚于结束时对调 */
 export function auditDayRange(rawFrom: string, rawTo: string): AuditDayRange {
-  let start = parseDateInput(rawFrom) ? rawFrom.trim() : ''
-  let end = parseDateInput(rawTo) ? rawTo.trim() : ''
-  // 同为 YYYY-MM-DD 时字符串顺序就是日期顺序
-  if (start && end && start > end) [start, end] = [end, start]
-  const params: AuditDayRange['params'] = {}
-  const first = start ? parseDateInput(start) : undefined
-  const last = end ? parseDateInput(end) : undefined
-  if (first)
-    params.from = new Date(first.year, first.month - 1, first.day, 0, 0, 0, 0).toISOString()
-  if (last) params.to = new Date(last.year, last.month - 1, last.day, 23, 59, 59, 999).toISOString()
-  return { from: start, to: end, params }
+  let first = localDateInputRange(rawFrom)
+  let last = localDateInputRange(rawTo)
+  if (first && last && first.date > last.date) [first, last] = [last, first]
+  return {
+    from: first?.date ?? '',
+    to: last?.date ?? '',
+    params: { ...(first && { from: first.start }), ...(last && { to: last.end }) },
+  }
 }
 
 /** auditActionFilter 校验地址里的动作参数;不是动作标识时返回 undefined(不筛选) */

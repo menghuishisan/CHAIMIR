@@ -15,10 +15,10 @@ import {
   SegmentedControl,
   Skeleton,
   StatusIndicator,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceError } from '../../../../components/ResourceState'
-import { SearchBox } from '../../../../components/SearchBox'
 import { useAsyncResource, useClientPagination, useUrlState } from '../../../../hooks'
 import { collectAllPages } from '../../../../utils/allPages'
 import { CONTEST_STATUS_OPTIONS, contestModeLabel, contestStatusLabel, teamModeLabel } from '../../../../utils/labels/contest'

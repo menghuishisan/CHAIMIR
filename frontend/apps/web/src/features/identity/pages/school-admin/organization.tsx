@@ -25,13 +25,13 @@ import {
   MenuItem,
   MenuSeparator,
   MenuTrigger,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   SegmentedControl,
@@ -329,7 +329,7 @@ function OrgManager({ view, onChanged }: { view: OrganizationView; onChanged: ()
         />
       ) : null}
 
-      <Modal
+      <Dialog
         open={deleteTarget !== undefined}
         onOpenChange={(open) => {
           if (!open && !working) {
@@ -338,25 +338,25 @@ function OrgManager({ view, onChanged }: { view: OrganizationView; onChanged: ()
           }
         }}
       >
-        <ModalContent size="sm">
+        <DialogContent size="sm">
           {deleteTarget ? (
             <>
-              <ModalHeader>
-                <ModalTitle>{blocker ? `暂时不能删除「${deleteTarget.item.name}」` : DELETE_TITLES[deleteTarget.kind]}</ModalTitle>
-                <ModalDescription>
+              <DialogHeader>
+                <DialogTitle>{blocker ? `暂时不能删除「${deleteTarget.item.name}」` : DELETE_TITLES[deleteTarget.kind]}</DialogTitle>
+                <DialogDescription>
                   {blocker ??
                     (deleteTarget.kind === 'class'
                       ? '班级里还有学生时不能删除,可以改为归档。删除不能撤销。'
                       : '删除不能撤销。')}
-                </ModalDescription>
-              </ModalHeader>
+                </DialogDescription>
+              </DialogHeader>
               {blocker ? null : (
-                <ModalBody className="flex flex-col gap-3">
+                <DialogBody className="flex flex-col gap-3">
                   <p className="text-base font-medium text-ink">{deleteTarget.item.name}</p>
                   {deleteError ? <Callout tone="danger">{deleteError}</Callout> : null}
-                </ModalBody>
+                </DialogBody>
               )}
-              <ModalFooter>
+              <DialogFooter>
                 <Button variant="outline" disabled={working} onClick={() => setDeleteTarget(undefined)}>
                   {blocker ? '知道了' : '取消'}
                 </Button>
@@ -365,11 +365,11 @@ function OrgManager({ view, onChanged }: { view: OrganizationView; onChanged: ()
                     确认删除
                   </Button>
                 )}
-              </ModalFooter>
+              </DialogFooter>
             </>
           ) : null}
-        </ModalContent>
-      </Modal>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
@@ -534,7 +534,7 @@ function DepartmentFormModal({ department, onClose, onSaved }: DepartmentFormMod
   const editing = department !== undefined
   const [name, setName] = useState(department?.name ?? '')
   const [code, setCode] = useState(department?.code ?? '')
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     name: name.trim() ? null : '请输入院系名称',
     code: code.trim() ? null : '请输入院系代码',
   }))
@@ -544,7 +544,7 @@ function DepartmentFormModal({ department, onClose, onSaved }: DepartmentFormMod
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -559,23 +559,22 @@ function DepartmentFormModal({ department, onClose, onSaved }: DepartmentFormMod
         setWorking(false)
       }
     },
-    [code, department?.id, editing, name, onSaved, validate],
+    [code, department?.id, editing, name, onSaved, validateSubmit],
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>{editing ? '编辑院系' : '新建院系'}</ModalTitle>
-          <ModalDescription>院系是组织结构的第一层,下设专业。</ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑院系' : '新建院系'}</DialogTitle>
+          <DialogDescription>院系是组织结构的第一层,下设专业。</DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField label="院系名称" htmlFor="dept-name" required error={errors.name}>
               <Input
                 id="dept-name"
                 value={name}
-                invalid={Boolean(errors.name)}
                 onChange={(event) => setName(event.target.value)}
                 onBlur={() => validate(['name'])}
               />
@@ -584,24 +583,23 @@ function DepartmentFormModal({ department, onClose, onSaved }: DepartmentFormMod
               <Input
                 id="dept-code"
                 value={code}
-                invalid={Boolean(errors.code)}
                 onChange={(event) => setCode(event.target.value)}
                 onBlur={() => validate(['code'])}
               />
             </FormField>
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               {editing ? '保存修改' : '创建院系'}
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -621,7 +619,7 @@ function MajorFormModal({ major, departments, initialDepartmentId, onClose, onSa
   const editing = major !== undefined
   const [name, setName] = useState(major?.name ?? '')
   const [departmentId, setDepartmentId] = useState(major?.department_id ?? initialDepartmentId ?? '')
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     name: name.trim() ? null : '请输入专业名称',
     department: departmentId ? null : '请选择所属院系',
   }))
@@ -631,7 +629,7 @@ function MajorFormModal({ major, departments, initialDepartmentId, onClose, onSa
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -646,24 +644,23 @@ function MajorFormModal({ major, departments, initialDepartmentId, onClose, onSa
         setWorking(false)
       }
     },
-    [departmentId, editing, major?.id, name, onSaved, validate],
+    [departmentId, editing, major?.id, name, onSaved, validateSubmit],
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>{editing ? '编辑专业' : '新建专业'}</ModalTitle>
-          <ModalDescription>专业挂在院系下,班级挂在专业下。</ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑专业' : '新建专业'}</DialogTitle>
+          <DialogDescription>专业挂在院系下,班级挂在专业下。</DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField label="所属院系" htmlFor="major-dept" required error={errors.department}>
               <Select
                 id="major-dept"
                 options={departments.map((item) => ({ value: item.id, label: item.name }))}
                 value={departmentId}
-                invalid={Boolean(errors.department)}
                 placeholder="选择院系"
                 onValueChange={setDepartmentId}
                 onBlur={() => validate(['department'])}
@@ -673,24 +670,23 @@ function MajorFormModal({ major, departments, initialDepartmentId, onClose, onSa
               <Input
                 id="major-name"
                 value={name}
-                invalid={Boolean(errors.name)}
                 onChange={(event) => setName(event.target.value)}
                 onBlur={() => validate(['name'])}
               />
             </FormField>
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               {editing ? '保存修改' : '创建专业'}
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -712,7 +708,7 @@ function ClassFormModal({ item, majors, initialMajorId, onClose, onSaved }: Clas
   const [majorId, setMajorId] = useState(item?.major_id ?? initialMajorId ?? '')
   const [year, setYear] = useState(String(item?.enrollment_year ?? new Date().getFullYear()))
   const [status, setStatus] = useState(String(item?.status ?? ClassStatus.ACTIVE))
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     name: name.trim() ? null : '请输入班级名称',
     major: majorId ? null : '请选择所属专业',
     year: Number.isInteger(Number(year)) && Number(year) >= 1990 ? null : '请输入有效的入学年份',
@@ -723,7 +719,7 @@ function ClassFormModal({ item, majors, initialMajorId, onClose, onSaved }: Clas
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
       const yearValue = Number(year)
       setFormError(undefined)
       setWorking(true)
@@ -744,24 +740,23 @@ function ClassFormModal({ item, majors, initialMajorId, onClose, onSaved }: Clas
         setWorking(false)
       }
     },
-    [editing, item?.id, majorId, name, onSaved, status, validate, year],
+    [editing, item?.id, majorId, name, onSaved, status, validateSubmit, year],
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>{editing ? '编辑班级' : '新建班级'}</ModalTitle>
-          <ModalDescription>学生账号按班级归属,入学年份用于升届与归档。</ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑班级' : '新建班级'}</DialogTitle>
+          <DialogDescription>学生账号按班级归属,入学年份用于升届与归档。</DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField label="所属专业" htmlFor="class-major" required error={errors.major}>
               <Select
                 id="class-major"
                 options={majors.map((major) => ({ value: major.id, label: major.name }))}
                 value={majorId}
-                invalid={Boolean(errors.major)}
                 placeholder="选择专业"
                 onValueChange={setMajorId}
                 onBlur={() => validate(['major'])}
@@ -772,7 +767,6 @@ function ClassFormModal({ item, majors, initialMajorId, onClose, onSaved }: Clas
                 <Input
                   id="class-name"
                   value={name}
-                  invalid={Boolean(errors.name)}
                   onChange={(event) => setName(event.target.value)}
                   onBlur={() => validate(['name'])}
                 />
@@ -783,13 +777,12 @@ function ClassFormModal({ item, majors, initialMajorId, onClose, onSaved }: Clas
                   type="number"
                   min="1990"
                   value={year}
-                  invalid={Boolean(errors.year)}
                   onChange={(event) => setYear(event.target.value)}
                   onBlur={() => validate(['year'])}
                 />
               </FormField>
             </div>
-            <FormField label="状态" required helper="已归档的班级不出现在常规名单里">
+            <FormField group label="状态" required helper="已归档的班级不出现在常规名单里">
               <SegmentedControl
                 aria-label="班级状态"
                 options={[
@@ -801,18 +794,18 @@ function ClassFormModal({ item, majors, initialMajorId, onClose, onSaved }: Clas
               />
             </FormField>
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               {editing ? '保存修改' : '创建班级'}
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -831,7 +824,7 @@ function PromoteClassesModal({ classes, onClose, onDone }: PromoteClassesModalPr
   // 从专业页勾选进入:传入的班级默认全选,在这里还可以再去掉几个
   const [selected, setSelected] = useState<Set<string>>(() => new Set(classes.map((item) => item.id)))
   const [targetYear, setTargetYear] = useState(String(new Date().getFullYear()))
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     classes: selected.size > 0 ? null : '请至少勾选一个班级',
     year: Number.isInteger(Number(targetYear)) && Number(targetYear) >= 1990 ? null : '请输入有效的目标年份',
   }))
@@ -844,7 +837,7 @@ function PromoteClassesModal({ classes, onClose, onDone }: PromoteClassesModalPr
   )
 
   const submit = useCallback(async () => {
-    if (!validate()) return
+    if (!validateSubmit()) return
     const year = Number(targetYear)
     setFormError(undefined)
     setWorking(true)
@@ -857,25 +850,24 @@ function PromoteClassesModal({ classes, onClose, onDone }: PromoteClassesModalPr
     } finally {
       setWorking(false)
     }
-  }, [onDone, selected, targetYear, validate])
+  }, [onDone, selected, targetYear, validateSubmit])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>批量升届</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>批量升届</DialogTitle>
+          <DialogDescription>
             把选中班级的入学年份统一改成目标年份(须晚于原来的入学年份),班里学生的入学年份一并更新;学生归属不变。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <FormField label="目标入学年份" htmlFor="promote-year" required error={errors.year}>
             <Input
               id="promote-year"
               type="number"
               min="1990"
               value={targetYear}
-              invalid={Boolean(errors.year)}
               onChange={(event) => setTargetYear(event.target.value)}
               onBlur={() => validate(['year'])}
             />
@@ -884,7 +876,7 @@ function PromoteClassesModal({ classes, onClose, onDone }: PromoteClassesModalPr
           {activeClasses.length === 0 ? (
             <Empty icon={Users} title="没有在读班级" description="只有在读班级可以升届。" />
           ) : (
-            <FormField label="选择班级" required error={errors.classes}>
+            <FormField group label="选择班级" required error={errors.classes}>
               <div className="flex max-h-72 flex-col gap-2 overflow-y-auto rounded-md bg-surface-hover p-3">
                 {activeClasses.map((item) => (
                   <Checkbox
@@ -906,17 +898,17 @@ function PromoteClassesModal({ classes, onClose, onDone }: PromoteClassesModalPr
           )}
 
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" loading={working} onClick={() => void submit()}>
             确认升届 {selected.size > 0 ? `${selected.size} 个班级` : ''}
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -933,7 +925,7 @@ interface ArchiveClassesModalProps {
  */
 function ArchiveClassesModal({ classes, onClose, onDone }: ArchiveClassesModalProps) {
   const [year, setYear] = useState('')
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     year: year ? null : '请选择要归档的入学年份',
   }))
   const [formError, setFormError] = useState<string>()
@@ -953,7 +945,7 @@ function ArchiveClassesModal({ classes, onClose, onDone }: ArchiveClassesModalPr
   }, [classes])
 
   const submit = useCallback(async () => {
-    if (!validate()) return
+    if (!validateSubmit()) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -965,18 +957,18 @@ function ArchiveClassesModal({ classes, onClose, onDone }: ArchiveClassesModalPr
     } finally {
       setWorking(false)
     }
-  }, [onDone, validate, year])
+  }, [onDone, validateSubmit, year])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>批量归档班级</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>批量归档班级</DialogTitle>
+          <DialogDescription>
             整届毕业时用这个:该年份的所有在读班级转为已归档,该届学生账号也一并归档并立即下线。历史数据保留,账号可以在账号管理里恢复。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           {yearOptions.length === 0 ? (
             <Empty icon={Archive} title="没有可归档的年份" description="所有班级都已归档。" />
           ) : (
@@ -985,7 +977,6 @@ function ArchiveClassesModal({ classes, onClose, onDone }: ArchiveClassesModalPr
                 id="archive-year"
                 options={yearOptions}
                 value={year}
-                invalid={Boolean(errors.year)}
                 placeholder="选择年份"
                 onValueChange={setYear}
                 onBlur={() => validate(['year'])}
@@ -993,8 +984,8 @@ function ArchiveClassesModal({ classes, onClose, onDone }: ArchiveClassesModalPr
             </FormField>
           )}
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
@@ -1006,8 +997,8 @@ function ArchiveClassesModal({ classes, onClose, onDone }: ArchiveClassesModalPr
           >
             确认归档
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

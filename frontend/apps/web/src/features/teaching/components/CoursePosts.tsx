@@ -11,13 +11,13 @@ import {
   Card,
   CardBody,
   IconButton,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Pagination,
   Skeleton,
   toast,
@@ -50,7 +50,7 @@ export function CoursePosts({ courseId, canModerate = false }: CoursePostsProps)
   /** publishComplete 回到第一页并刷新,不以本地拼接记录替代服务端结果。 */
   function publishComplete() {
     setReplyTarget(undefined)
-    posts.setPage(1)
+    posts.pagination.onPageChange(1)
     posts.reload()
   }
 
@@ -75,9 +75,6 @@ export function CoursePosts({ courseId, canModerate = false }: CoursePostsProps)
     <section aria-labelledby="course-posts-title">
       <h2 id="course-posts-title" className="mb-3 text-lg font-semibold text-ink">
         讨论与答疑
-        {posts.total ? (
-          <span className="ml-2 text-sm font-normal text-ink-sub">{posts.total} 条</span>
-        ) : null}
       </h2>
       <div className="flex flex-col gap-4">
         <Card>
@@ -107,27 +104,22 @@ export function CoursePosts({ courseId, canModerate = false }: CoursePostsProps)
                   }}
                 />
               ))}
-              <Pagination
-                page={posts.page}
-                pageSize={posts.pageSize}
-                total={posts.total}
-                onPageChange={posts.setPage}
-              />
             </div>
           )}
         </ResourceState>
+        <Pagination {...posts.pagination} label="讨论分页" />
       </div>
 
-      <Modal
+      <Dialog
         open={replyTarget !== undefined}
         onOpenChange={(open) => !replySubmitting && !open && setReplyTarget(undefined)}
       >
-        <ModalContent size="lg">
-          <ModalHeader>
-            <ModalTitle>回复讨论</ModalTitle>
-            <ModalDescription>回复发布后,课程里的老师和同学都能看到。</ModalDescription>
-          </ModalHeader>
-          <ModalBody>
+        <DialogContent size="lg">
+          <DialogHeader>
+            <DialogTitle>回复讨论</DialogTitle>
+            <DialogDescription>回复发布后,课程里的老师和同学都能看到。</DialogDescription>
+          </DialogHeader>
+          <DialogBody>
             {replyTarget ? (
               <CoursePostComposer
                 key={replyTarget.id}
@@ -137,35 +129,35 @@ export function CoursePosts({ courseId, canModerate = false }: CoursePostsProps)
                 onSubmittingChange={setReplySubmitting}
               />
             ) : null}
-          </ModalBody>
-        </ModalContent>
-      </Modal>
+          </DialogBody>
+        </DialogContent>
+      </Dialog>
 
-      <Modal
+      <Dialog
         open={deleteTarget !== undefined}
         onOpenChange={(open) => !working && !open && setDeleteTarget(undefined)}
       >
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>确认删除这条讨论</ModalTitle>
-            <ModalDescription>删除后无法恢复。已有回复会保留,但不再显示这条原文。</ModalDescription>
-          </ModalHeader>
-          <ModalBody>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>确认删除这条讨论</DialogTitle>
+            <DialogDescription>删除后无法恢复。已有回复会保留,但不再显示这条原文。</DialogDescription>
+          </DialogHeader>
+          <DialogBody>
             <p className="line-clamp-4 whitespace-pre-wrap break-words text-base text-ink">
               {deleteTarget?.content}
             </p>
             {actionError ? <Callout tone="danger">{actionError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button variant="outline" disabled={working} onClick={() => setDeleteTarget(undefined)}>
               取消
             </Button>
             <Button variant="danger" loading={working} onClick={() => void deletePost()}>
               确认删除
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </section>
   )
 }

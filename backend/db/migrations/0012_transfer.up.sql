@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS transfer_task (
 );
 
 CREATE INDEX IF NOT EXISTS idx_transfer_task_tenant_account_status ON transfer_task(tenant_id, account_id, status);
-CREATE INDEX IF NOT EXISTS idx_transfer_task_tenant_created ON transfer_task(tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_transfer_task_account_created ON transfer_task(tenant_id, account_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_transfer_task_failed_window ON transfer_task(tenant_id, completed_at DESC) WHERE status = 5;
 
 CREATE INDEX IF NOT EXISTS idx_transfer_task_export_due ON transfer_task(subject,

@@ -19,10 +19,10 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/pkg/jsonvalue"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/limitio"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/snowflake"
@@ -110,9 +110,10 @@ type Service struct {
 	objectStorage        objectStorage
 	orchestrator         Orchestrator
 	audit                audit.Writer
-	identity             contracts.IdentityService
+	auditAccounts        contracts.AccountReader
+	identity             contracts.TenantModuleChecker
 	bus                  eventbus.Bus
-	wsHub                *ws.Hub
+	sessions             ws.SessionCloser
 	capabilities         chainCapabilityRegistry
 	asyncMu              sync.Mutex
 	saveTimers           map[int64]*time.Timer
@@ -138,9 +139,10 @@ type ServiceDeps struct {
 	Storage              *storage.Storage
 	Orchestrator         Orchestrator
 	Audit                audit.Writer
-	Identity             contracts.IdentityService
+	AuditAccounts        contracts.AccountReader
+	Identity             contracts.TenantModuleChecker
 	EventBus             eventbus.Bus
-	WSHub                *ws.Hub
+	Sessions             ws.SessionCloser
 }
 
 // NewService 构造 sandbox 服务,不接收数据库连接,由装配层传入 Store。
@@ -161,7 +163,10 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		return nil, fmt.Errorf("sandbox service 缺少审计写入器")
 	}
 	if deps.Identity == nil {
-		return nil, fmt.Errorf("sandbox service 缺少身份读取契约")
+		return nil, fmt.Errorf("sandbox service 缺少租户模块授权")
+	}
+	if deps.AuditAccounts == nil {
+		return nil, fmt.Errorf("sandbox service 缺少审计账号读取器")
 	}
 	if deps.EventBus == nil {
 		return nil, fmt.Errorf("sandbox service 缺少事件总线")
@@ -175,9 +180,10 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		materialScanRequired: deps.MaterialScanRequired,
 		orchestrator:         deps.Orchestrator,
 		audit:                deps.Audit,
+		auditAccounts:        deps.AuditAccounts,
 		identity:             deps.Identity,
 		bus:                  deps.EventBus,
-		wsHub:                deps.WSHub,
+		sessions:             deps.Sessions,
 		capabilities:         builtInChainCapabilities(),
 		saveTimers:           map[int64]*time.Timer{},
 	}, nil
@@ -538,47 +544,75 @@ func adapterSpecForPrivateSidecarValidation(plan CreateSandboxPlan) AdapterSpec 
 	return out
 }
 
-// runtimePlanAuditCodes 把运行时计划写成「实例编码:运行时编码」列表,审计记录这次创建用了哪些运行时。
-func runtimePlanAuditCodes(plans []RuntimePlan) []string {
-	out := make([]string, 0, len(plans))
-	for _, plan := range plans {
-		out = append(out, plan.InstanceCode+":"+plan.Runtime.Code)
-	}
-	return out
+func (s *Service) sandboxRecord(ctx context.Context, tenantID, sandboxID int64) (Sandbox, error) {
+	var sb Sandbox
+	err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		var err error
+		sb, err = tx.GetSandbox(ctx, tenantID, sandboxID)
+		if err != nil {
+			return apperr.ErrSandboxNotFound.WithCause(err)
+		}
+		return nil
+	})
+	return sb, err
 }
 
-// GetSandboxBySourceRef 按稳定来源引用读取仍未销毁的沙箱,用于业务页面刷新后的状态恢复。
-func (s *Service) GetSandboxBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (contracts.SandboxInfo, error) {
-	if tenantID <= 0 || strings.TrimSpace(sourceRef) == "" {
-		return contracts.SandboxInfo{}, apperr.ErrSandboxNotFound
+func (s *Service) sandboxForSource(ctx context.Context, tenantID, sandboxID int64, source string) (Sandbox, error) {
+	sb, err := s.sandboxRecord(ctx, tenantID, sandboxID)
+	if err != nil {
+		return Sandbox{}, err
 	}
-	var items []Sandbox
-	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		var err error
-		items, err = tx.ListSandboxesBySourceRef(ctx, tenantID, strings.TrimSpace(sourceRef))
-		return err
-	}); err != nil {
-		return contracts.SandboxInfo{}, apperr.ErrSandboxNotFound.WithCause(err)
+	if sb.SourceRef != strings.TrimSpace(source) {
+		return Sandbox{}, apperr.ErrSandboxOwnershipInvalid
 	}
-	if len(items) == 0 {
-		return contracts.SandboxInfo{}, apperr.ErrSandboxNotFound
+	return sb, nil
+}
+
+func (s *Service) sandboxForOwner(ctx context.Context, tenantID, accountID, sandboxID int64) (Sandbox, error) {
+	sb, err := s.sandboxRecord(ctx, tenantID, sandboxID)
+	if err != nil {
+		return Sandbox{}, err
 	}
-	if len(items) != 1 {
-		return contracts.SandboxInfo{}, apperr.ErrSandboxCreateFailed
+	if !sandboxAccountAuthorized(sb, accountID) {
+		return Sandbox{}, apperr.ErrSandboxOwnershipInvalid
 	}
-	return s.GetSandbox(ctx, tenantID, items[0].ID)
+	if err := s.requireSandboxModule(ctx, sb); err != nil {
+		return Sandbox{}, err
+	}
+	return sb, nil
+}
+
+func (s *Service) requireSandboxModule(ctx context.Context, sb Sandbox) error {
+	module := contracts.TenantModuleFromSourceRef(sb.SourceRef)
+	if module == "" {
+		return apperr.ErrSandboxOwnershipInvalid
+	}
+	return s.identity.RequireTenantModules(ctx, sb.TenantID, module)
+}
+
+// 只读入口没有执行时的活跃登记，需在跨模块校验后复核来源和成员资格。
+func (s *Service) sandboxForObservation(ctx context.Context, tenantID, accountID, sandboxID int64) (Sandbox, error) {
+	initial, err := s.sandboxForOwner(ctx, tenantID, accountID, sandboxID)
+	if err != nil {
+		return Sandbox{}, err
+	}
+	current, err := s.sandboxForSource(ctx, tenantID, sandboxID, initial.SourceRef)
+	if err != nil {
+		return Sandbox{}, err
+	}
+	if !sandboxAccountAuthorized(current, accountID) {
+		return Sandbox{}, apperr.ErrSandboxOwnershipInvalid
+	}
+	return current, nil
 }
 
 // GetSandboxForOwner 查询用户自己的沙箱,防止同租户内横向访问。
 func (s *Service) GetSandboxForOwner(ctx context.Context, tenantID, accountID, sandboxID int64) (contracts.SandboxInfo, error) {
-	if _, err := s.sandboxForOwner(ctx, tenantID, accountID, sandboxID); err != nil {
-		return contracts.SandboxInfo{}, err
-	}
-	info, err := s.GetSandbox(ctx, tenantID, sandboxID)
+	sb, err := s.sandboxForObservation(ctx, tenantID, accountID, sandboxID)
 	if err != nil {
 		return contracts.SandboxInfo{}, err
 	}
-	return info, nil
+	return s.sandboxInfo(ctx, sb)
 }
 
 func (s *Service) planForExistingSandbox(ctx context.Context, sb Sandbox) (CreateSandboxPlan, error) {
@@ -694,16 +728,14 @@ func (s *Service) loadSnapshotPlan(ctx context.Context, tx TxStore, snapshot con
 }
 
 func compositionPlanFromSnapshot(snapshot contracts.SandboxCompositionSnapshot) (CreateSandboxPlan, error) {
-	plan := CreateSandboxPlan{
-
-		InitChainSteps:  snapshot.Spec.InitChainSteps,
-		PrivateSidecars: privateSidecarsFromContract(snapshot.PrivateSidecars),
-	}
+	plan := CreateSandboxPlan{InitChainSteps: snapshot.Spec.InitChainSteps}
+	adapters := make(map[string]AdapterSpec, len(snapshot.Runtimes))
 	for _, frozen := range snapshot.Runtimes {
 		runtime, image, err := runtimeFromSnapshot(frozen)
 		if err != nil {
 			return CreateSandboxPlan{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
 		}
+		adapters[frozen.InstanceCode] = runtime.AdapterSpec
 		plan.Runtimes = append(plan.Runtimes, RuntimePlan{InstanceCode: frozen.InstanceCode, Runtime: runtime, Image: image})
 	}
 	var err error
@@ -712,6 +744,10 @@ func compositionPlanFromSnapshot(snapshot contracts.SandboxCompositionSnapshot) 
 		return CreateSandboxPlan{}, err
 	}
 	plan.Workspace, err = workspaceFromSnapshot(snapshot)
+	if err != nil {
+		return CreateSandboxPlan{}, err
+	}
+	plan.PrivateSidecars, plan.PrivateLinks, err = compilePrivateSidecars(snapshot.Spec.AccessProfile, snapshot.PrivateSidecars, plan.Workspace, adapters)
 	if err != nil {
 		return CreateSandboxPlan{}, err
 	}
@@ -850,15 +886,8 @@ func renderBuiltinToolEndpoint(sandboxID int64, spec ToolResourceSpec) string {
 
 // GetSandbox 读取当前生命周期、冻结能力及可用的资源观测。
 func (s *Service) GetSandbox(ctx context.Context, tenantID, sandboxID int64) (contracts.SandboxInfo, error) {
-	var sb Sandbox
-	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		var err error
-		sb, err = tx.GetSandbox(ctx, tenantID, sandboxID)
-		if err != nil {
-			return apperr.ErrSandboxNotFound.WithCause(err)
-		}
-		return nil
-	}); err != nil {
+	sb, err := s.sandboxRecord(ctx, tenantID, sandboxID)
+	if err != nil {
 		return contracts.SandboxInfo{}, err
 	}
 	return s.sandboxInfo(ctx, sb)
@@ -944,7 +973,7 @@ func (s *Service) workspaceForSandbox(sb Sandbox) (workspaceExecution, error) {
 	if err != nil {
 		return workspaceExecution{}, err
 	}
-	return workspaceExecutionFromAdapter(w.adapter())
+	return w.execution()
 }
 
 func (s *Service) workspaceSpecForSandbox(sb Sandbox) (WorkspaceSpec, error) {

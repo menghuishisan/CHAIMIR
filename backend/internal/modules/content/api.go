@@ -3,19 +3,17 @@ package content
 
 import (
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
 	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/tenant"
-	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/logging"
 
 	"github.com/gin-gonic/gin"
 )
 
 // RegisterRoutes 注册题库与模板中心 HTTP API。
-func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.IdentityService) error {
+func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.AccountRoleReader) error {
 	if r == nil {
 		return apperr.ErrHTTPRouterMissing
 	}
@@ -25,7 +23,7 @@ func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles cont
 	if authn == nil {
 		return apperr.ErrHTTPAuthMissing
 	}
-	api := contentAPI{svc: svc, roles: roles}
+	api := contentAPI{svc: svc}
 	g := r.Group("/api/v1/content")
 	api.registerTeacherRoutes(g.Group("", authn.Middleware(), auth.RequireTenantAnyRole(roles, contracts.RoleTeacher, contracts.RoleSchoolAdmin)))
 	api.registerInternalRoutes(g.Group("/internal", authn.ServiceMiddleware()))
@@ -34,8 +32,7 @@ func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles cont
 }
 
 type contentAPI struct {
-	svc   *Service
-	roles contracts.IdentityService
+	svc *Service
 }
 
 // registerTeacherRoutes 注册教师/学校管理员题库管理接口。
@@ -253,36 +250,15 @@ func (a contentAPI) unshareItem(c *gin.Context) {
 
 // uploadAttachment 通过统一文件服务上传题库附件并返回受控对象引用。
 func (a contentAPI) uploadAttachment(c *gin.Context) {
-	file, err := c.FormFile("file")
-	if err != nil {
-		response.Fail(c, apperr.ErrContentAttachmentUploadInvalid.WithCause(err))
-		return
-	}
-	maxBytes := a.svc.contentAttachmentMaxBytes
-	if file.Size > maxBytes {
-		response.Fail(c, apperr.ErrContentAttachmentUploadInvalid)
-		return
-	}
-	opened, err := file.Open()
-	if err != nil {
-		response.Fail(c, apperr.ErrContentAttachmentInvalid.WithCause(err))
-		return
-	}
-	defer logging.CloseContext(c.Request.Context(), "关闭题库附件上传文件失败", opened)
-	data, result, err := upload.ReadBounded(opened, maxBytes)
-	if err != nil {
-		response.Fail(c, apperr.ErrContentAttachmentInvalid.WithCause(err))
-		return
-	}
-	if result != upload.SizeOK {
-		response.Fail(c, apperr.ErrContentAttachmentUploadInvalid)
+	file, ok := httpx.BindFile(c, a.svc.contentAttachmentMaxBytes, httpx.FileErrors{Invalid: apperr.ErrContentAttachmentUploadInvalid, Unavailable: apperr.ErrContentAttachmentInvalid})
+	if !ok {
 		return
 	}
 	actor, ok := a.writeActor(c)
 	if !ok {
 		return
 	}
-	out, err := a.svc.UploadAttachment(c.Request.Context(), actor, UploadAttachmentRequest{ResourceID: c.PostForm("resource_id"), FileName: file.Filename, ContentType: file.Header.Get("Content-Type"), Content: data})
+	out, err := a.svc.UploadAttachment(c.Request.Context(), actor, c.PostForm("resource_id"), file)
 	httpx.Write(c, out, err)
 }
 
@@ -307,7 +283,7 @@ func (a contentAPI) listShared(c *gin.Context) {
 		return
 	}
 	items, total, page, size, facets, err := a.svc.ListShared(c.Request.Context(), filter)
-	httpx.WritePageWithFacets(c, items, total, page, size, facets.Map(), err)
+	httpx.WritePageWithFacets(c, items, total, page, size, facets, err)
 }
 
 // batchItems 绑定内部批量题面读取。
@@ -444,7 +420,7 @@ func itemListFilterFromQuery(c *gin.Context) (ItemListFilter, bool) {
 	if !ok {
 		return ItemListFilter{}, false
 	}
-	typeValue, ok := httpx.QueryInt16(c, "type", httpx.QueryIntRule{Default: 0, Min: 0, Max: 3, HasMax: true})
+	typeValue, ok := httpx.QueryInt16(c, "type", 3)
 	if !ok {
 		return ItemListFilter{}, false
 	}
@@ -452,15 +428,15 @@ func itemListFilterFromQuery(c *gin.Context) (ItemListFilter, bool) {
 	if !ok {
 		return ItemListFilter{}, false
 	}
-	difficulty, ok := httpx.QueryInt16(c, "difficulty", httpx.QueryIntRule{Default: 0, Min: 0, Max: 4, HasMax: true})
+	difficulty, ok := httpx.QueryInt16(c, "difficulty", 4)
 	if !ok {
 		return ItemListFilter{}, false
 	}
-	visibility, ok := httpx.QueryInt16(c, "visibility", httpx.QueryIntRule{Default: 0, Min: 0, Max: 3, HasMax: true})
+	visibility, ok := httpx.QueryInt16(c, "visibility", 3)
 	if !ok {
 		return ItemListFilter{}, false
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: 3, HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", 3)
 	if !ok {
 		return ItemListFilter{}, false
 	}
@@ -486,7 +462,7 @@ func (a contentAPI) writeActor(c *gin.Context) (auditActorSnapshot, bool) {
 	if _, ok := currentHTTPIdentity(c); !ok {
 		return auditActorSnapshot{}, false
 	}
-	actor, err := resolveAuditActor(c.Request.Context(), a.roles)
+	actor, err := a.svc.resolveAuditActor(c.Request.Context())
 	if err != nil {
 		response.Fail(c, apperr.AsAppError(err))
 		return auditActorSnapshot{}, false

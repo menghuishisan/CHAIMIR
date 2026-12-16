@@ -12,13 +12,13 @@ import {
   Button,
   Callout,
   DescriptionList,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   StatusIndicator,
   toast,
 } from '@chaimir/ui'
@@ -83,15 +83,15 @@ export function VulnPrevalidateModal({ problem, onClose, onDone }: VulnPrevalida
       : result.prevalidate_status
 
   return (
-    <Drawer open onOpenChange={(open) => !open && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>预验证漏洞题</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>预验证漏洞题</DialogTitle>
+          <DialogDescription>
             在隔离环境里跑两遍:执行攻击步骤时断言应全部成立,不执行时应全部不成立。
-          </DrawerDescription>
-        </DrawerHeader>
-        <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-4">
           <DescriptionList
             dense
             columns={2}
@@ -156,8 +156,8 @@ export function VulnPrevalidateModal({ problem, onClose, onDone }: VulnPrevalida
               />
             </div>
           )}
-        </DrawerBody>
-        <DrawerFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             关闭
           </Button>
@@ -171,9 +171,9 @@ export function VulnPrevalidateModal({ problem, onClose, onDone }: VulnPrevalida
               {Object.keys(result.prevalidate_detail).length === 0 ? '开始验证' : '重新验证'}
             </Button>
           ) : null}
-        </DrawerFooter>
-      </DrawerContent>
-    </Drawer>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

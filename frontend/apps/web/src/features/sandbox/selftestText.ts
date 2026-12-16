@@ -3,6 +3,7 @@ const RESULT_TEXT: Record<string, string> = {
   failed: '未通过',
   running: '正在自检',
   pending: '待自检',
+  queued: '等待执行',
   blocked: '被阻断,暂时不能自检',
 }
 

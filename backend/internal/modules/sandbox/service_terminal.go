@@ -10,11 +10,12 @@ import (
 	"slices"
 	"strings"
 
+	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/workload"
 	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/terminal"
 
 	k8sexec "k8s.io/client-go/util/exec"
@@ -31,17 +32,13 @@ func sandboxProgressSessionScope(sandboxID int64) string {
 }
 
 func (s *Service) closeSandboxSessions(tenantID, accountID, sandboxID int64) error {
-	if s.wsHub == nil {
+	if s.sessions == nil {
 		return nil
 	}
-	return closeSandboxSessionsFor(s.wsHub, tenantID, accountID, sandboxID)
+	return closeSandboxSessionsFor(s.sessions, tenantID, accountID, sandboxID)
 }
 
-type sandboxSessionCloser interface {
-	CloseSession(ws.SessionKey) error
-}
-
-func closeSandboxSessionsFor(hub sandboxSessionCloser, tenantID, accountID, sandboxID int64) error {
+func closeSandboxSessionsFor(hub ws.SessionCloser, tenantID, accountID, sandboxID int64) error {
 	if tenantID <= 0 || accountID <= 0 || sandboxID <= 0 {
 		return apperr.ErrSandboxContractRequestInvalid
 	}
@@ -54,77 +51,79 @@ func closeSandboxSessionsFor(hub sandboxSessionCloser, tenantID, accountID, sand
 	)
 }
 
-// TerminalTarget 描述一次终端连接允许进入的沙箱命名空间和容器。
-type TerminalTarget struct {
-	TenantID  int64
-	SandboxID int64
-	Namespace string
-	Container string
-	Command   []string
+// TerminalTargetForOwner 校验用户归属并解析允许进入的终端容器。
+func (s *Service) TerminalTargetForOwner(ctx context.Context, tenantID, accountID, sandboxID int64, container string) (contracts.SandboxTerminalTarget, error) {
+	sb, err := s.sandboxForOwner(ctx, tenantID, accountID, sandboxID)
+	if err != nil {
+		return contracts.SandboxTerminalTarget{}, err
+	}
+	return s.terminalTarget(sb, container)
 }
 
-// TerminalTargetForOwner 校验用户归属并解析允许进入的终端容器。
-func (s *Service) TerminalTargetForOwner(ctx context.Context, tenantID, accountID, sandboxID int64, container string) (TerminalTarget, error) {
-	sb, workspace, err := s.sandboxWorkspaceForOwner(ctx, tenantID, accountID, sandboxID)
+func (s *Service) terminalTarget(sb Sandbox, container string) (contracts.SandboxTerminalTarget, error) {
+	workspace, err := s.workspaceForSandbox(sb)
 	if err != nil {
-		return TerminalTarget{}, err
+		return contracts.SandboxTerminalTarget{}, err
 	}
 	if !sandboxExecAllowed(sb) {
-		return TerminalTarget{}, apperr.ErrSandboxStateInvalid
+		return contracts.SandboxTerminalTarget{}, apperr.ErrSandboxStateInvalid
 	}
-	targetContainer, err := workspace.terminalTarget(container)
+	target, err := workspace.terminalTarget(container)
 	if err != nil {
-		return TerminalTarget{}, err
+		return contracts.SandboxTerminalTarget{}, err
 	}
-	command := workspaceCommand(workspace.ops.Terminal, workspace.directory, workspace.directory)
-	return TerminalTarget{TenantID: sb.TenantID, SandboxID: sb.ID, Namespace: sb.Namespace, Container: targetContainer, Command: command}, nil
+	return contracts.SandboxTerminalTarget{
+		TenantID: sb.TenantID, SandboxID: sb.ID, Namespace: sb.Namespace, Container: target,
+		Command: workspaceCommand(workspace.ops.Terminal, workspace.directory, workspace.directory),
+	}, nil
 }
 
-// AttachTerminal 把已鉴权输入输出流代理到 Kubernetes exec PTY。
-func (s *Service) AttachTerminal(ctx context.Context, target TerminalTarget, stdin io.Reader, stdout io.Writer, sizes terminal.SizeQueue) error {
-	if target.TenantID <= 0 || target.SandboxID <= 0 || strings.TrimSpace(target.Namespace) == "" || strings.TrimSpace(target.Container) == "" || len(target.Command) == 0 {
-		return apperr.ErrSandboxToolProxyUnavailable
-	}
-	if err := s.recordTerminalOpen(ctx, target); err != nil {
+// AttachTerminalForOwner 在连接时复核当前账号和终端目标。
+func (s *Service) AttachTerminalForOwner(ctx context.Context, tenantID, accountID int64, target contracts.SandboxTerminalTarget, stdin io.Reader, stdout io.Writer, sizes terminal.SizeQueue) error {
+	sb, err := s.sandboxForOwner(ctx, tenantID, accountID, target.SandboxID)
+	if err != nil {
 		return err
 	}
-	return s.orchestrator.ExecStream(ctx, target.Namespace, target.Container, target.Command, stdin, stdout, stdout, true, sizes)
+	return s.attachTerminal(ctx, sb, accountID, target, stdin, stdout, sizes)
 }
 
-func (s *Service) AttachTerminalForOwner(ctx context.Context, tenantID, accountID int64, target TerminalTarget, stdin io.Reader, stdout io.Writer, sizes terminal.SizeQueue) error {
-	expected, err := s.TerminalTargetForOwner(ctx, tenantID, accountID, target.SandboxID, target.Container)
+func (s *Service) attachTerminal(ctx context.Context, sb Sandbox, accountID int64, target contracts.SandboxTerminalTarget, stdin io.Reader, stdout io.Writer, sizes terminal.SizeQueue) error {
+	expected, err := s.terminalTarget(sb, target.Container)
 	if err != nil {
 		return err
 	}
 	if expected.TenantID != target.TenantID || expected.SandboxID != target.SandboxID || expected.Namespace != target.Namespace || expected.Container != target.Container || !slices.Equal(expected.Command, target.Command) {
 		return apperr.ErrSandboxOwnershipInvalid
 	}
-	return s.AttachTerminal(ctx, expected, stdin, stdout, sizes)
+	if err := s.markSandboxExecutionActive(ctx, sb, accountID); err != nil {
+		return err
+	}
+	return s.orchestrator.ExecStream(ctx, expected.Namespace, expected.Container, expected.Command, stdin, stdout, stdout, true, sizes)
 }
 
 // ToolProxyTargetForOwner 校验用户归属并解析 Web 工具代理目标。
-func (s *Service) ToolProxyTargetForOwner(ctx context.Context, tenantID, accountID, sandboxID int64, toolCode, proxyPath string) (Sandbox, *url.URL, error) {
+func (s *Service) ToolProxyTargetForOwner(ctx context.Context, tenantID, accountID, sandboxID int64, toolCode, proxyPath string) (contracts.SandboxToolProxy, error) {
 	sb, err := s.sandboxForOwner(ctx, tenantID, accountID, sandboxID)
 	if err != nil {
-		return Sandbox{}, nil, err
+		return contracts.SandboxToolProxy{}, err
 	}
-	target, err := s.toolProxyTarget(ctx, sb, toolCode, proxyPath)
-	return sb, target, err
+	return s.toolProxyTarget(ctx, sb, accountID, toolCode, proxyPath)
 }
 
-func (s *Service) toolProxyTarget(ctx context.Context, sb Sandbox, toolCode, proxyPath string) (*url.URL, error) {
+func (s *Service) toolProxyTarget(ctx context.Context, sb Sandbox, accountID int64, toolCode, proxyPath string) (contracts.SandboxToolProxy, error) {
 	tool, err := s.readySandboxTool(ctx, sb, SandboxToolKindWebEmbed, toolCode)
 	if err != nil {
-		return nil, err
+		return contracts.SandboxToolProxy{}, err
 	}
 	target, err := toolProxyURL(sb, tool, proxyPath)
 	if err != nil {
-		return nil, err
+		return contracts.SandboxToolProxy{}, err
 	}
-	if err := s.markSandboxExecutionActive(ctx, sb); err != nil {
-		return nil, err
+	if err := s.markSandboxExecutionActive(ctx, sb, accountID); err != nil {
+		return contracts.SandboxToolProxy{}, err
 	}
-	return target, nil
+	tenantID, sandboxID := sb.TenantID, sb.ID
+	return contracts.SandboxToolProxy{Target: target, ScheduleSave: func(ctx context.Context) { s.scheduleDebouncedSave(ctx, tenantID, sandboxID) }}, nil
 }
 
 // toolProxyURL 保持最长路径段匹配；不得因声明顺序把请求发往其他组件。
@@ -161,43 +160,43 @@ func toolProxyURL(sb Sandbox, tool SandboxTool, proxyPath string) (*url.URL, err
 }
 
 // RunCommandToolForOwner 在命令工具容器中执行一次受控 argv 命令。
-func (s *Service) RunCommandToolForOwner(ctx context.Context, tenantID, accountID, sandboxID int64, toolCode string, req ToolRunRequest) (ToolRunResponse, error) {
+func (s *Service) RunCommandToolForOwner(ctx context.Context, tenantID, accountID, sandboxID int64, toolCode string, req contracts.SandboxCommandToolRequest) (contracts.SandboxCommandToolResult, error) {
 	if tenantID <= 0 || accountID <= 0 || sandboxID <= 0 || strings.TrimSpace(toolCode) == "" || !workload.ValidNonShellCommand(req.Command) {
-		return ToolRunResponse{}, apperr.ErrSandboxToolRunRequestInvalid
+		return contracts.SandboxCommandToolResult{}, apperr.ErrSandboxToolRunRequestInvalid
 	}
 	sb, err := s.sandboxForOwner(ctx, tenantID, accountID, sandboxID)
 	if err != nil {
-		return ToolRunResponse{}, err
+		return contracts.SandboxCommandToolResult{}, err
 	}
-	tool, err := s.readySandboxTool(ctx, sb, SandboxToolKindCommand, toolCode)
-	if err != nil {
-		return ToolRunResponse{}, err
-	}
-	return s.runCommandTool(ctx, sb, tool, req)
+	return s.runCommandTool(ctx, sb, accountID, toolCode, req)
 }
 
-func (s *Service) runCommandTool(ctx context.Context, sb Sandbox, tool SandboxTool, req ToolRunRequest) (ToolRunResponse, error) {
+func (s *Service) runCommandTool(ctx context.Context, sb Sandbox, accountID int64, toolCode string, req contracts.SandboxCommandToolRequest) (contracts.SandboxCommandToolResult, error) {
+	tool, err := s.readySandboxTool(ctx, sb, SandboxToolKindCommand, toolCode)
+	if err != nil {
+		return contracts.SandboxCommandToolResult{}, err
+	}
 	stdin, err := decodeOptionalBase64(req.StdinBase64)
 	if err != nil {
-		return ToolRunResponse{}, apperr.ErrSandboxToolRunRequestInvalid.WithCause(err)
+		return contracts.SandboxCommandToolResult{}, apperr.ErrSandboxToolRunRequestInvalid.WithCause(err)
 	}
 	target := commandToolExecTarget(tool)
 	if target == "" {
-		return ToolRunResponse{}, apperr.ErrSandboxToolProxyUnavailable
+		return contracts.SandboxCommandToolResult{}, apperr.ErrSandboxToolProxyUnavailable
 	}
 	if !commandToolCommandAllowed(tool.ResourceSpec.CommandPolicy, req.Command) {
-		return ToolRunResponse{}, apperr.ErrSandboxToolRunRequestInvalid
+		return contracts.SandboxCommandToolResult{}, apperr.ErrSandboxToolRunRequestInvalid
 	}
 	defaultTimeout, ok := intx.Int32(s.cfg.ExecTimeoutSeconds)
 	if !ok || defaultTimeout <= 0 {
-		return ToolRunResponse{}, apperr.ErrSandboxToolRunRequestInvalid
+		return contracts.SandboxCommandToolResult{}, apperr.ErrSandboxToolRunRequestInvalid
 	}
 	timeoutSec := commandToolTimeoutSeconds(tool.ResourceSpec.CommandPolicy, req.TimeoutSec, defaultTimeout)
 	if timeoutSec <= 0 {
-		return ToolRunResponse{}, apperr.ErrSandboxToolRunRequestInvalid
+		return contracts.SandboxCommandToolResult{}, apperr.ErrSandboxToolRunRequestInvalid
 	}
-	if err := s.markSandboxExecutionActive(ctx, sb); err != nil {
-		return ToolRunResponse{}, err
+	if err := s.markSandboxExecutionActive(ctx, sb, accountID); err != nil {
+		return contracts.SandboxCommandToolResult{}, err
 	}
 	execCtx, cancel := context.WithTimeout(ctx, timeDurationSeconds(int(timeoutSec)))
 	defer cancel()
@@ -207,10 +206,10 @@ func (s *Service) runCommandTool(ctx context.Context, sb Sandbox, tool SandboxTo
 		var exited bool
 		exitCode, exited = commandToolExitCode(execErr)
 		if !exited {
-			return ToolRunResponse{}, sandboxExecFailure(apperr.ErrSandboxExecFailed, execErr, stderr)
+			return contracts.SandboxCommandToolResult{}, sandboxExecFailure(apperr.ErrSandboxExecFailed, execErr, stderr)
 		}
 	}
-	return ToolRunResponse{StdoutBase64: base64.StdEncoding.EncodeToString(stdout), StderrBase64: base64.StdEncoding.EncodeToString(stderr), ExitCode: exitCode}, nil
+	return contracts.SandboxCommandToolResult{StdoutBase64: base64.StdEncoding.EncodeToString(stdout), StderrBase64: base64.StdEncoding.EncodeToString(stderr), ExitCode: exitCode}, nil
 }
 
 func commandToolExitCode(err error) (int, bool) {
@@ -266,25 +265,6 @@ func decodeOptionalBase64(raw string) ([]byte, error) {
 		return nil, nil
 	}
 	return base64.StdEncoding.DecodeString(raw)
-}
-
-func (s *Service) recordTerminalOpen(ctx context.Context, target TerminalTarget) error {
-	return s.store.TenantTx(ctx, target.TenantID, func(ctx context.Context, tx TxStore) error {
-		sb, err := tx.GetSandbox(ctx, target.TenantID, target.SandboxID)
-		if err != nil {
-			return apperr.ErrSandboxNotFound.WithCause(err)
-		}
-		if sb.Namespace != target.Namespace {
-			return apperr.ErrSandboxOwnershipInvalid
-		}
-		if _, err := s.admittedCompositionSnapshot(sb); err != nil {
-			return err
-		}
-		if err := markSandboxExecutionActiveTx(ctx, tx, sb); err != nil {
-			return err
-		}
-		return nil
-	})
 }
 
 func runtimeExecTarget(runtime Runtime) string {

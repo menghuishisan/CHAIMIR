@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
@@ -30,7 +32,6 @@ import (
 	platformredis "chaimir/internal/platform/redis"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/snowflake"
 
@@ -45,6 +46,16 @@ import (
 )
 
 type executionLockFunc func(context.Context, string, time.Duration, func(context.Context) error) error
+
+func TestSimulationActionRejectsTickOutsideStorageRange(t *testing.T) {
+	session := SessionWithPackage{Status: SessionAvailable}
+	for _, tick := range []int64{-1, math.MaxInt32 + 1, 1 << 32} {
+		conn := backendValidatedConn{session: session, tick: tick}
+		if _, err := conn.persist(t.Context(), BackendEvent{}); !errors.Is(err, apperr.ErrSimActionSeqInvalid) {
+			t.Errorf("persist(tick=%d) returned %v", tick, err)
+		}
+	}
+}
 
 type previewRenewalBoundaryStore struct {
 	Store
@@ -74,6 +85,9 @@ func (s *previewRenewalBoundaryStore) ReleasePreviewLease(context.Context, int64
 }
 
 func TestEncodeLineBytesUsesDeterministicJSONV2Line(t *testing.T) {
+	if partial, err := jsonx.MarshalDeterministic([]any{"first", make(chan int)}); err == nil || partial != nil {
+		t.Fatalf("failed frame returned partial bytes %q, error %v", partial, err)
+	}
 	event := runnerEvent{Type: runnerNextTick, Source: runnerSourceUser, Seq: 1}
 	first := map[string]any{"z": []string(nil), "unsafe": "<&>", "events": []runnerEvent{event}, "a": map[string]any(nil)}
 	second := map[string]any{}
@@ -613,7 +627,7 @@ func (a streamAdapter) Serve(ctx context.Context, session SessionWithPackage, _ 
 }
 
 func TestStreamCommandJSON(t *testing.T) {
-	hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: 2 * time.Second, WriteTimeout: time.Second, PingInterval: time.Second, ReadLimit: 1024})
+	hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: 2 * time.Second, WriteTimeout: time.Second, PingInterval: time.Second / 2, ReadLimit: 1024})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -674,7 +688,7 @@ func TestStreamCommandJSON(t *testing.T) {
 func TestStreamReadCancellationPreservesCause(t *testing.T) {
 	for _, beforeRead := range []bool{false, true} {
 		t.Run(fmt.Sprintf("before_read=%v", beforeRead), func(t *testing.T) {
-			hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: time.Second, WriteTimeout: time.Second, PingInterval: time.Second, ReadLimit: 1024})
+			hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: time.Second, WriteTimeout: time.Second, PingInterval: time.Second / 2, ReadLimit: 1024})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -754,15 +768,14 @@ func TestStreamModeAndFrameAreDerivedFromCurrentSession(t *testing.T) {
 				_, err := conn.ReadCommand(ctx)
 				return err
 			}}
-			hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: time.Second, WriteTimeout: time.Second, PingInterval: time.Second, ReadLimit: 1024})
+			hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: time.Second, WriteTimeout: time.Second, PingInterval: time.Second / 2, ReadLimit: 1024})
 			if err != nil {
 				t.Fatal(err)
 			}
-			service.wsHub = hub
 			result := make(chan error, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				result <- hub.ServeInteractive(w, r, func(socket *ws.Conn) error {
-					return service.ServeBackendStream(socket.Context(), socket, 7, 11, 91)
+					return service.serveBackendStream(socket.Context(), streamSocket{socket}, 7, 11, 91)
 				})
 			}))
 			defer server.Close()
@@ -851,14 +864,14 @@ func TestArchivedStreamRejectsNewEventsAndChangedMode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &simActionStore{status: tc.status}
 			service := &Service{store: store, identity: simIdentityStub{}}
-			hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: time.Second, WriteTimeout: time.Second, PingInterval: time.Second, ReadLimit: 1024})
+			hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: time.Second, WriteTimeout: time.Second, PingInterval: time.Second / 2, ReadLimit: 1024})
 			if err != nil {
 				t.Fatal(err)
 			}
 			result := make(chan error, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if err := hub.ServeInteractive(w, r, func(socket *ws.Conn) error {
-					conn := &backendValidatedConn{svc: service, conn: socket, session: SessionWithPackage{Session: Session{ID: 91, Status: SessionArchived}}, tenantID: 7, accountID: tc.accountID}
+					conn := &backendValidatedConn{svc: service, stream: streamSocket{socket}, session: SessionWithPackage{Session: Session{ID: 91, Status: SessionArchived}}, tenantID: 7, accountID: tc.accountID}
 					_, err := conn.ReadCommand(socket.Context())
 					result <- err
 					return nil
@@ -1184,6 +1197,7 @@ func TestSessionChangesCloseStreamsAcrossReplicasUsingCurrentState(t *testing.T)
 	cfg := config.NATSConfig{URL: server.ClientURL(), ReconnectWaitSeconds: 1, RequestTimeoutMs: 1000, ConsumerAckWaitSeconds: 2, ConsumerRetryMax: 2, ConsumerRetryDelayMs: 10, StreamMaxBytes: 1 << 20, StreamMaxAgeSeconds: 60, DeadLetterMaxBytes: 1 << 20, StreamReplicas: 1, StreamName: "SIM_TEST", StreamSubjects: []string{"sim.>"}, DeadLetterPrefix: "dead"}
 	store := &simSignalStore{session: Session{ID: 91, TenantID: 7, OwnerAccountID: 11, SharedAccountIDs: []int64{12, 13}, Status: SessionAvailable}}
 	var services []*Service
+	var hubs []*ws.Hub
 	for range 2 {
 		bus, err := eventbus.New(cfg)
 		if err != nil {
@@ -1194,15 +1208,16 @@ func TestSessionChangesCloseStreamsAcrossReplicasUsingCurrentState(t *testing.T)
 				t.Error(err)
 			}
 		})
-		hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: 5 * time.Second, WriteTimeout: time.Second, PingInterval: time.Second, ReadLimit: 1024})
+		hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: 5 * time.Second, WriteTimeout: time.Second, PingInterval: time.Second / 2, ReadLimit: 1024})
 		if err != nil {
 			t.Fatal(err)
 		}
-		svc := &Service{store: store, bus: bus, wsHub: hub}
+		svc := &Service{store: store, bus: bus, retainSessions: hub.RetainScopeSessions}
 		if err := RegisterEventSubscriptions(svc); err != nil {
 			t.Fatal(err)
 		}
 		services = append(services, svc)
+		hubs = append(hubs, hub)
 	}
 	open := func(hub *ws.Hub, tenantID, accountID int64, scope string) *websocket.Conn {
 		t.Helper()
@@ -1269,12 +1284,12 @@ func TestSessionChangesCloseStreamsAcrossReplicasUsingCurrentState(t *testing.T)
 		}
 	}
 	scope := simSessionSessionScope(91)
-	owner := open(services[0].wsHub, 7, 11, scope)
-	revokedA := open(services[0].wsHub, 7, 12, scope)
-	revokedB := open(services[1].wsHub, 7, 12, scope)
-	retained := open(services[1].wsHub, 7, 13, scope)
-	otherTenant := open(services[0].wsHub, 8, 12, scope)
-	otherScope := open(services[1].wsHub, 7, 12, simSessionSessionScope(92))
+	owner := open(hubs[0], 7, 11, scope)
+	revokedA := open(hubs[0], 7, 12, scope)
+	revokedB := open(hubs[1], 7, 12, scope)
+	retained := open(hubs[1], 7, 13, scope)
+	otherTenant := open(hubs[0], 8, 12, scope)
+	otherScope := open(hubs[1], 7, 12, simSessionSessionScope(92))
 	store.set(Session{ID: 91, TenantID: 7, OwnerAccountID: 11, SharedAccountIDs: []int64{13}, Status: SessionAvailable})
 	ctx := logging.WithTrace(context.Background(), "sim-control-test")
 	if err := services[0].publishSessionChanged(ctx, 7, 91); err != nil {
@@ -1287,7 +1302,7 @@ func TestSessionChangesCloseStreamsAcrossReplicasUsingCurrentState(t *testing.T)
 	assertOpen(otherTenant)
 	assertOpen(otherScope)
 	store.set(Session{ID: 91, TenantID: 7, OwnerAccountID: 11, SharedAccountIDs: []int64{12, 13}, Status: SessionAvailable})
-	rejoined := open(services[1].wsHub, 7, 12, scope)
+	rejoined := open(hubs[1], 7, 12, scope)
 	if err := services[0].publishSessionChanged(ctx, 7, 91); err != nil {
 		t.Fatal(err)
 	}
@@ -1301,8 +1316,8 @@ func TestSessionChangesCloseStreamsAcrossReplicasUsingCurrentState(t *testing.T)
 	assertClosed(rejoined)
 	assertOpen(otherTenant)
 	assertOpen(otherScope)
-	reader := open(services[1].wsHub, 7, 11, simReplaySessionScope(91))
-	formerMember := open(services[0].wsHub, 7, 12, simReplaySessionScope(91))
+	reader := open(hubs[1], 7, 11, simReplaySessionScope(91))
+	formerMember := open(hubs[0], 7, 12, simReplaySessionScope(91))
 	if err := services[0].publishSessionChanged(ctx, 7, 91); err != nil {
 		t.Fatal(err)
 	}

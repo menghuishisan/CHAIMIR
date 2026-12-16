@@ -4,11 +4,12 @@ package notify
 import (
 	"context"
 	"log/slog"
+	"slices"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
@@ -57,7 +58,7 @@ func (s *Service) CreateAnnouncement(ctx context.Context, req AnnouncementReques
 }
 
 // ListAnnouncements 查询可见公告分页,并带回范围与本人已读两组计数(当前身份可见的全部公告)。
-func (s *Service) ListAnnouncements(ctx context.Context, page, size int) ([]AnnouncementDTO, int64, int, int, map[string]map[string]int64, error) {
+func (s *Service) ListAnnouncements(ctx context.Context, page, size int) ([]AnnouncementDTO, int64, int, int, pagex.Facets, error) {
 	id, err := currentIdentityAllowPlatform(ctx)
 	if err != nil {
 		return nil, 0, page, size, nil, err
@@ -78,7 +79,7 @@ func (s *Service) ListAnnouncements(ctx context.Context, page, size int) ([]Anno
 		if err != nil {
 			return nil, 0, page, size, nil, err
 		}
-		return out, total, page, size, facets.Map(), nil
+		return out, total, page, size, facets, nil
 	}
 	roleNumbers, err := s.currentRoleNumbers(ctx, id.AccountID)
 	if err != nil {
@@ -95,7 +96,7 @@ func (s *Service) ListAnnouncements(ctx context.Context, page, size int) ([]Anno
 	if err != nil {
 		return nil, 0, page, size, nil, err
 	}
-	return out, total, page, size, facets.Map(), nil
+	return out, total, page, size, facets, nil
 }
 
 // MarkAnnouncementRead 标记公告已读。
@@ -120,12 +121,12 @@ func (s *Service) MarkAnnouncementRead(ctx context.Context, announcementID int64
 func (s *Service) currentRoleNumbers(ctx context.Context, accountID int64) ([]int16, error) {
 	candidates := []string{contracts.RoleSchoolAdmin, contracts.RoleTeacher, contracts.RoleStudent}
 	out := make([]int16, 0, len(candidates))
+	roles, err := s.roles.AccountRoles(ctx, accountID)
+	if err != nil {
+		return nil, apperr.ErrNotifyAnnouncementNotFound.WithCause(err)
+	}
 	for _, role := range candidates {
-		has, err := s.roles.HasRole(ctx, accountID, role)
-		if err != nil {
-			return nil, apperr.ErrNotifyAnnouncementNotFound.WithCause(err)
-		}
-		if !has {
+		if !slices.Contains(roles, role) {
 			continue
 		}
 		if n, ok := contracts.RoleNumber(role); ok {

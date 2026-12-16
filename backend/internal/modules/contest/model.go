@@ -311,3 +311,16 @@ type StudentContestRecord struct {
 	ContestName   string
 	ContestStatus int16
 }
+
+func (record *StudentContestRecord) applyFrozenRanking(ranking []LadderSnapshotEntry) {
+	// 封榜后才首次提交的队伍尚无公开名次。
+	var frozen LadderSnapshotEntry
+	for _, row := range ranking {
+		if row.TeamID == record.TeamID {
+			frozen = row
+			break
+		}
+	}
+	record.Score, record.Rank = frozen.Score, frozen.Rank
+	record.SolvedCount, record.LastSolveAt = frozen.SolvedCount, frozen.LastSolveAt
+}

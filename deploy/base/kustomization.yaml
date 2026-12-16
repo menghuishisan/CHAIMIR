@@ -11,7 +11,7 @@ kind: Kustomization
 resources:
   - namespaces/namespaces.yaml
   - rbac/backend-sa.yaml
-  - backend/deployment.yaml
+  - backend/statefulset.yaml
   - backend/pdb.yaml
   - backend/rbac-provisioner-deployment.yaml
   - frontend/deployment.yaml
@@ -37,7 +37,7 @@ replacements:
       fieldPath: data.HTTP_READINESS_PROBE_TIMEOUT_SECONDS
     targets:
       - select:
-          kind: Deployment
+          kind: StatefulSet
           name: chaimir-backend
         fieldPaths:
           - spec.template.spec.containers.[name=server].readinessProbe.timeoutSeconds
@@ -48,7 +48,7 @@ replacements:
       fieldPath: data.HTTP_READINESS_PROBE_PERIOD_SECONDS
     targets:
       - select:
-          kind: Deployment
+          kind: StatefulSet
           name: chaimir-backend
         fieldPaths:
           - spec.template.spec.containers.[name=server].readinessProbe.periodSeconds
@@ -59,7 +59,7 @@ replacements:
       fieldPath: data.HTTP_READINESS_PROBE_FAILURE_THRESHOLD
     targets:
       - select:
-          kind: Deployment
+          kind: StatefulSet
           name: chaimir-backend
         fieldPaths:
           - spec.template.spec.containers.[name=server].readinessProbe.failureThreshold

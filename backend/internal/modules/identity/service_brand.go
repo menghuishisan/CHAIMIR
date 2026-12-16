@@ -26,16 +26,16 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
 // UploadTenantLogo 校验校徽、写入对象并在同一请求内更新租户配置,返回更新后的租户视图。
-func (s *Service) UploadTenantLogo(ctx context.Context, req TenantLogoUploadRequest) (TenantDTO, error) {
+func (s *Service) UploadTenantLogo(ctx context.Context, req upload.File) (TenantDTO, error) {
 	id, err := requireTenantRole(ctx, s, contracts.RoleSchoolAdmin)
 	if err != nil {
 		return TenantDTO{}, err
@@ -101,7 +101,7 @@ func (s *Service) UploadTenantLogo(ctx context.Context, req TenantLogoUploadRequ
 		}
 		return nil
 	}); err != nil {
-		return TenantDTO{}, apperr.ErrInternal.WithCause(storage.CompensateUpload(ctx, time.Duration(s.uploadCfg.CleanupTimeoutSeconds)*time.Second, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
+		return TenantDTO{}, apperr.ErrInternal.WithCause(storage.CompensateUpload(ctx, time.Duration(s.uploadCfg.CleanupTimeoutSeconds)*time.Second, err, errors.Is(err, storeerr.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 			return s.objects.Delete(ctx, plan.Bucket, plan.Key)
 		}))
 	}

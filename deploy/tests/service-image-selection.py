@@ -168,8 +168,8 @@ def main():
         commit('revise cron recipe')
         check('backend', ('cron',))
 
-        scenario('unrelated source and ignored projection', paths=(
-            'frontend/source.ts', 'images/service/cron/fixture', 'backend/.env.example', 'backend/vendor/fixture',
+        scenario('unrelated source and ignored local environment', paths=(
+            'frontend/source.ts', 'images/service/cron/fixture', 'backend/.env', 'backend/vendor/fixture',
         ))
         check('backend')
         check('frontend')

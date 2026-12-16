@@ -5,8 +5,8 @@ import (
 	"context"
 
 	"chaimir/internal/modules/grade/internal/sqlcgen"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pgtypex"
+	"chaimir/internal/platform/storeerr"
 )
 
 // LockGradeStudentScope 串行化同一学生跨课程GPA聚合,与课程锁使用独立命名空间。
@@ -17,7 +17,7 @@ func (t *txStore) LockGradeStudentScope(ctx context.Context, tenantID, studentID
 // ApplyGradeEventRevision 仅推进更大的权威成绩修订,重复或迟到事件不重新改变状态。
 func (t *txStore) ApplyGradeEventRevision(ctx context.Context, tenantID, courseID, studentID, revision int64) (bool, error) {
 	_, err := t.q.ApplyGradeEventRevision(ctx, sqlcgen.ApplyGradeEventRevisionParams{TenantID: tenantID, CourseID: courseID, StudentID: studentID, Revision: revision})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return false, nil
 	}
 	return err == nil, err

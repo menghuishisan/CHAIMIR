@@ -12,13 +12,13 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/background"
 	"chaimir/internal/platform/config"
-	platformdb "chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	platformk8s "chaimir/internal/platform/k8s"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -354,11 +354,8 @@ func TestRetainedResumeChecksCapacityBeforeStateChange(t *testing.T) {
 			digest := "sha256:" + strings.Repeat("a", 64)
 			image := "registry.example/runtime@" + digest
 			snapshot.Runtimes[0].ImageURL = image
+			sealTestComposition(t, &snapshot)
 			var err error
-			snapshot.Digest, err = contracts.CanonicalSnapshotDigest(snapshot)
-			if err != nil {
-				t.Fatal(err)
-			}
 			base.sandbox.CompositionSnapshot, err = json.Marshal(snapshot)
 			if err != nil {
 				t.Fatal(err)
@@ -951,7 +948,7 @@ func TestSandboxSnapshotRegistrationCompensatesOnlyDefiniteRollback(t *testing.T
 		wantCause error
 	}{
 		{name: "update rollback", updateErr: rootErr, wantCalls: 1, wantCause: rootErr},
-		{name: "commit outcome unknown", commitErr: errors.Join(platformdb.ErrCommitOutcomeUnknown, rootErr), wantCalls: 0, wantCause: platformdb.ErrCommitOutcomeUnknown},
+		{name: "commit outcome unknown", commitErr: errors.Join(storeerr.ErrCommitOutcomeUnknown, rootErr), wantCalls: 0, wantCause: storeerr.ErrCommitOutcomeUnknown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1383,5 +1380,150 @@ func TestRecycleSavedSkipsOnlyFinalArchiveOnRetry(t *testing.T) {
 	ready.recycleSaved = false
 	if !shouldPersistBeforeRecycle(ready) {
 		t.Fatal("missing recycle_saved skipped required final archive")
+	}
+}
+
+func TestSandboxReadinessPollBackoffResetsWhenLifecycleProgresses(t *testing.T) {
+	base := time.Second
+	for _, tc := range []struct {
+		name      string
+		current   time.Duration
+		progress  bool
+		wantDelay time.Duration
+	}{
+		{name: "state changed", current: 4 * time.Second, progress: true, wantDelay: time.Second},
+		{name: "first unchanged observation", current: time.Second, wantDelay: 2 * time.Second},
+		{name: "grows to cap", current: 4 * time.Second, wantDelay: 5 * time.Second},
+		{name: "stays at cap", current: 5 * time.Second, wantDelay: 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nextSandboxReadinessPollInterval(base, tc.current, tc.progress); got != tc.wantDelay {
+				t.Fatalf("nextSandboxReadinessPollInterval()=%s, want %s", got, tc.wantDelay)
+			}
+		})
+	}
+}
+
+type lifecycleReadStore struct {
+	lock func(int64) (contracts.SandboxLifecycle, error)
+	Store
+	TxStore
+	read func() (contracts.SandboxLifecycle, error)
+}
+
+func (s lifecycleReadStore) TenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	if tenantID != 5 {
+		return errors.New("unexpected tenant")
+	}
+	return fn(ctx, s)
+}
+
+func (tx lifecycleReadStore) GetSandboxLifecycle(_ context.Context, tenantID, sandboxID int64) (contracts.SandboxLifecycle, error) {
+	if tenantID != 5 || sandboxID != 17 {
+		return contracts.SandboxLifecycle{}, errors.New("unexpected scope")
+	}
+	return tx.read()
+}
+
+func (s lifecycleReadStore) JoinTenantTx(ctx context.Context, tenantID int64, fn func(context.Context, TxStore) error) error {
+	if tenantID != 5 {
+		return errors.New("wrong tenant")
+	}
+	return fn(ctx, s)
+}
+func (s lifecycleReadStore) LockSandboxLifecycle(_ context.Context, tenantID, id int64, source, scope string) (contracts.SandboxLifecycle, error) {
+	if tenantID != 5 || source != "experiment:2026:instance:21" || scope != source+":scope:21" {
+		return contracts.SandboxLifecycle{}, errors.New("wrong scope")
+	}
+	return s.lock(id)
+}
+func TestConfirmSandboxesDestroyed(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int16
+		failure error
+		want    bool
+	}{
+		{"all destroyed", SandboxStatusDestroyed, nil, true}, {"snapshot resumed", SandboxStatusCreating, nil, false}, {"scope mismatch", 0, apperr.ErrSandboxOwnershipInvalid, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var order []int64
+			svc := Service{store: lifecycleReadStore{lock: func(id int64) (contracts.SandboxLifecycle, error) {
+				order = append(order, id)
+				if id == 17 {
+					return contracts.SandboxLifecycle{Status: SandboxStatusDestroyed}, nil
+				}
+				return contracts.SandboxLifecycle{Status: tc.status}, tc.failure
+			}}}
+			ids := []int64{81, 17, 17}
+			ok, err := svc.ConfirmSandboxesDestroyed(t.Context(), 5, "experiment:2026:instance:21", "experiment:2026:instance:21:scope:21", ids)
+			if ok != tc.want || !errors.Is(err, tc.failure) || !slices.Equal(order, []int64{17, 81}) || !slices.Equal(ids, []int64{81, 17, 17}) {
+				t.Fatalf("destroyed=%v error=%v order=%v source=%v", ok, err, order, ids)
+			}
+		})
+	}
+}
+
+func TestWaitSandboxReadyUsesCommittedLifecycle(t *testing.T) {
+	ready := contracts.SandboxLifecycle{Status: contracts.SandboxStatusReady, Phase: contracts.SandboxPhaseReady}
+	initializing := contracts.SandboxLifecycle{Status: contracts.SandboxStatusRunning, Phase: contracts.SandboxPhaseInitializing}
+	initialized := contracts.SandboxLifecycle{Status: contracts.SandboxStatusRunning, Phase: contracts.SandboxPhaseFullyReady}
+	for _, tc := range []struct {
+		name     string
+		states   []contracts.SandboxLifecycle
+		firstErr error
+		failure  bool
+	}{
+		{"no initialization", []contracts.SandboxLifecycle{ready}, nil, false},
+		{"initialization", []contracts.SandboxLifecycle{initializing, initialized}, nil, false},
+		{"transient deadline", []contracts.SandboxLifecycle{{}, ready}, context.DeadlineExceeded, false},
+		{"read failure", []contracts.SandboxLifecycle{{}}, apperr.ErrSandboxNotFound, true},
+		{"failed", []contracts.SandboxLifecycle{{Status: contracts.SandboxStatusFailed}}, nil, true},
+		{"recycling", []contracts.SandboxLifecycle{{Phase: contracts.SandboxPhaseReady, Status: contracts.SandboxStatusRecycling}}, nil, true},
+		{"destroyed", []contracts.SandboxLifecycle{{Status: contracts.SandboxStatusDestroyed}}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			svc := Service{store: lifecycleReadStore{read: func() (contracts.SandboxLifecycle, error) {
+				if calls >= len(tc.states) {
+					t.Fatal("unexpected poll")
+				}
+				state := tc.states[calls]
+				calls++
+				if calls == 1 {
+					return state, tc.firstErr
+				}
+				return state, nil
+			}}}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err := svc.WaitSandboxReady(ctx, 5, 17, time.Millisecond)
+			if (err != nil) != tc.failure || calls != len(tc.states) || (tc.failure && tc.firstErr != nil && !errors.Is(err, tc.firstErr)) {
+				t.Fatalf("polls=%d error=%v", calls, err)
+			}
+		})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	calls := 0
+	svc := Service{store: lifecycleReadStore{read: func() (contracts.SandboxLifecycle, error) {
+		calls++
+		if calls == 1 {
+			return initializing, nil
+		}
+		cancel()
+		return ready, nil
+	}}}
+	err := svc.WaitSandboxReady(ctx, 5, 17, time.Millisecond)
+	want := fmt.Sprintf("last_status=%d last_phase=%d", initializing.Status, initializing.Phase)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), want) {
+		t.Fatalf("late Ready overrode cancellation: %v", err)
+	}
+	deadline, stop := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer stop()
+	calls = 0
+	err = svc.WaitSandboxReady(deadline, 5, 17, time.Second)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), want) {
+		t.Fatalf("lost final observation: %v", err)
 	}
 }

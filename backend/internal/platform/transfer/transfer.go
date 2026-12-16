@@ -2,25 +2,27 @@
 package transfer
 
 import (
-	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json/jsontext"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"chaimir/internal/platform/timex"
+	"chaimir/internal/platform/storage"
 )
 
 // leaseArtifactFileName 为每次任务租约生成稳定且不暴露租约值的内部产物文件名。
 // 任务资源前缀仍保持 taskID,因此下载授权契约不变;租约摘要避免过期 worker 与新 worker 竞写同一对象。
 func leaseArtifactFileName(fileName, leaseToken string) (string, error) {
-	fileName = strings.TrimSpace(fileName)
-	leaseToken = strings.TrimSpace(leaseToken)
-	if fileName == "" || fileName == "." || fileName == ".." || strings.Contains(fileName, "/") || strings.Contains(fileName, "\\") || filepath.Base(fileName) != fileName || leaseToken == "" {
-		return "", fmt.Errorf("导入导出任务租约产物文件名参数非法")
+	fileName, err := storage.UploadFileName(fileName)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(leaseToken) == "" {
+		return "", fmt.Errorf("导出任务缺少执行租约")
 	}
 	digest := sha256.Sum256([]byte(leaseToken))
 	ext := filepath.Ext(fileName)
@@ -51,16 +53,21 @@ type Config struct {
 	LeaseDuration time.Duration
 }
 
-// Artifact 表示任务成功后产出的统一文件服务对象引用。
-type Artifact struct {
-	ObjectRef   string
-	Size        int64
-	ContentType string
-	FileName    string
+// Exporter 供模块在授权事务中创建任务并按自身计划运行一批导出。
+type Exporter interface {
+	CreateTask(context.Context, NewTaskRequest) (TaskDTO, error)
+	RunDueExports(context.Context, string, int, func(context.Context, ExportInput) ([]byte, error)) error
 }
 
-// Task 表示统一导入导出中心在服务端持久化和流转的任务快照。
-type Task struct {
+// ExportInput 仅向生成函数提供已领取任务的发起身份和输入。
+type ExportInput struct {
+	TenantID, AccountID int64
+	Input               []byte
+}
+
+type taskKey struct{ TenantID, TaskID int64 }
+
+type taskSnapshot struct {
 	Input            []byte
 	TaskID           int64
 	TenantID         int64
@@ -71,82 +78,30 @@ type Task struct {
 	FileName         string
 	AttemptCount     int
 	MaxAttempts      int
-	LastError        string
-	Artifact         Artifact
+	artifactRef      string
+	ArtifactSize     int64
 	CreatedAt        time.Time
 	CompletedAt      time.Time
 	NextAttemptAfter time.Time
-	LeaseToken       string
-	LeaseUntil       time.Time
-}
-
-// Manager 负责统一导入导出中心的通用状态流转。
-type Manager struct {
-	Config Config
+	leaseToken       string
 }
 
 // NewTaskRequest 描述创建统一导入导出任务所需的通用字段。
 type NewTaskRequest struct {
 	Input       []byte
-	TaskID      int64
-	TenantID    int64
-	AccountID   int64
 	Subject     string
 	FileName    string
 	ContentType string
 }
 
-// NewTask 创建统一 pending 任务快照,为后续模块化执行器提供同一状态机起点。
-func (m Manager) NewTask(req NewTaskRequest) (Task, error) {
-	if err := m.validateConfig(); err != nil {
-		return Task{}, err
+func (c Config) validate() error {
+	if c.MaxAttempts <= 0 || c.MaxAttempts > math.MaxInt32 {
+		return fmt.Errorf("统一导入导出中心最大尝试次数必须为正 int32")
 	}
-	if req.TaskID <= 0 {
-		return Task{}, fmt.Errorf("导入导出任务缺少 task_id")
+	if c.RetryDelay < time.Millisecond {
+		return fmt.Errorf("统一导入导出中心重试间隔必须至少为 1 毫秒")
 	}
-	if req.TenantID < 0 || req.AccountID <= 0 {
-		return Task{}, fmt.Errorf("导入导出任务缺少租户或账号边界")
-	}
-	if strings.TrimSpace(req.Subject) == "" {
-		return Task{}, fmt.Errorf("导入导出任务缺少 subject")
-	}
-	// 文件名是下载中心的契约字段，成功产物从同一字段投影，客户端据此命名保存的文件。
-	// 允许为空会让下载端拿到空文件名,只能靠客户端硬编码兜底,故在任务入口处拒绝。
-	if strings.TrimSpace(req.FileName) == "" {
-		return Task{}, fmt.Errorf("导入导出任务缺少 file_name")
-	}
-	input := bytes.TrimSpace(req.Input)
-	if len(input) == 0 {
-		input = []byte("{}")
-	}
-	if !jsontext.Value(input).IsValid() || input[0] != '{' {
-		return Task{}, fmt.Errorf("导入导出任务输入必须为 JSON 对象")
-	}
-	now := timex.Now()
-	return Task{
-		Input:        bytes.Clone(input),
-		TaskID:       req.TaskID,
-		TenantID:     req.TenantID,
-		AccountID:    req.AccountID,
-		Subject:      strings.TrimSpace(req.Subject),
-		Status:       StatusPending,
-		ContentType:  strings.TrimSpace(req.ContentType),
-		FileName:     strings.TrimSpace(req.FileName),
-		MaxAttempts:  m.Config.MaxAttempts,
-		CreatedAt:    now,
-		AttemptCount: 0,
-	}, nil
-}
-
-// validateConfig 校验统一导入导出中心的全局运行边界。
-func (m Manager) validateConfig() error {
-	if m.Config.MaxAttempts <= 0 {
-		return fmt.Errorf("统一导入导出中心最大尝试次数必须大于 0")
-	}
-	if m.Config.RetryDelay <= 0 {
-		return fmt.Errorf("统一导入导出中心重试间隔必须大于 0")
-	}
-	if m.Config.LeaseDuration < 3*time.Second {
+	if c.LeaseDuration < 3*time.Second {
 		return fmt.Errorf("统一导入导出中心任务租约时长必须至少为 3 秒")
 	}
 	return nil

@@ -9,7 +9,8 @@
 import { lazy } from 'react'
 import { Navigate, Route, Routes } from 'react-router'
 import { AdminScope } from '@chaimir/api-client'
-import { MainLayout } from '../../layouts/main/MainLayout'
+import { RoleLayout } from '../RoleLayout'
+import { TaskCenterButton } from '../../features/transfer/components/TaskCenterButton'
 import { RoleNotFoundPage } from '../../components/StatusPages'
 import { platformAdminNavigation } from './platformAdminNavigation'
 
@@ -71,7 +72,7 @@ const ProfilePage = lazy(() => import('../../features/identity/pages/profile/pro
 export default function PlatformAdminSection() {
   return (
     <Routes>
-      <Route element={<MainLayout config={platformAdminNavigation} />}>
+      <Route element={<RoleLayout config={platformAdminNavigation} taskCenter={<TaskCenterButton tasksPath="/platform-admin/tasks" />} />}>
         {/* 区根落到侧栏第一个功能页(FE-5:无仪表盘落地页) */}
         <Route index element={<Navigate to={platformAdminNavigation.homePath} replace />} />
 
@@ -94,7 +95,7 @@ export default function PlatformAdminSection() {
         <Route path="backups" element={<PlatformBackupsPage />} />
         <Route path="audit" element={<PlatformAuditPage />} />
 
-        {/* 顶栏派生的共享路径:平台端无收件箱,故只有这两条 */}
+        {/* 顶栏入口:平台端没有收件箱 */}
         <Route path="tasks" element={<TransferTasksPage />} />
         {/* 平台账号无手机号列,不渲染换绑手机号(后端 ChangeMyPhone 拒平台身份) */}
         <Route path="profile" element={<ProfilePage canChangePhone={false} statusKind="platform" />} />

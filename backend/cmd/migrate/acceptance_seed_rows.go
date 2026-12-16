@@ -465,7 +465,10 @@ func acceptanceExperimentTemplateComposition(foundryVersion string) contracts.Sa
 			ImageVersion: foundryVersion,
 		}},
 
-		Tools:         []contracts.CompositionComponentRef{{Code: "code-server", Selection: "explicit"}},
+		Tools: []contracts.CompositionComponentRef{
+			{Code: "code-server", Selection: "explicit"},
+			{Code: "gas-profiler", Selection: "explicit"},
+		},
 		AccessProfile: contracts.SandboxAccessExperiment,
 	}
 }
@@ -832,12 +835,6 @@ ON CONFLICT (tenant_id, group_id, student_id) DO UPDATE SET role=EXCLUDED.role`,
 		Stage:            1,
 		SandboxID:        ids.ID(acceptanceIDs.Sandbox),
 		RuntimeInstances: envComposition.Spec.RuntimeInstances(),
-		Tools: []experiment.SandboxToolDTO{{
-			Code:     "code-server",
-			Kind:     3,
-			Endpoint: "/api/v1/sandbox/sandboxes/910000000000001021/tools/code-server/",
-			Status:   1,
-		}},
 	}})
 	if err != nil {
 		return fmt.Errorf("编码实验沙箱引用失败: %w", err)

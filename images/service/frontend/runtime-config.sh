@@ -1,5 +1,5 @@
 #!/bin/sh
-# 从统一非敏感环境变量生成浏览器运行时配置,拒绝未校验内容进入 JavaScript。
+# 从统一部署配置生成浏览器读取的公开 JSON。
 set -eu
 
 case "${DEPLOY_MODE:-}" in
@@ -18,5 +18,5 @@ case "$host" in
 esac
 
 umask 022
-printf "window.__CHAIMIR_RUNTIME_CONFIG__ = { deploymentMode: '%s', sandboxToolOrigin: '%s' };\n" \
-  "$DEPLOY_MODE" "$origin" > /runtime-config/runtime-config.js
+printf '{"deploymentMode":"%s","sandboxToolOrigin":"%s"}\n' \
+  "$DEPLOY_MODE" "$origin" > /runtime-config/runtime-config.json

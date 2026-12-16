@@ -23,7 +23,6 @@ type RuntimeRequest struct {
 type RuntimeImageRequest struct {
 	ImageURL string `json:"image_url"`
 	Version  string `json:"version"`
-	Digest   string `json:"digest"`
 }
 
 // ToolRequest 是平台管理员注册或更新沙箱工具的请求。
@@ -127,34 +126,6 @@ type RecycleRequest struct {
 	Reason   string `json:"reason"`
 }
 
-// FileWriteRequest 是账号写入授权工作区的请求，租户取服务端会话。
-type FileWriteRequest struct {
-	RelativePath string `json:"relative_path"`
-	// 指针区分未提供内容与合法的零字节文件,不把空字符串判作缺字段。
-	ContentBase64    *string `json:"content_base64" binding:"required"`
-	ExpectedRevision int64   `json:"expected_revision"`
-}
-
-// ChainRequest 是链部署或交易的请求体，归属取会话或已验证的服务身份。
-type ChainRequest struct {
-	RuntimeInstance string         `json:"runtime_instance"`
-	Payload         map[string]any `json:"payload"`
-}
-
-// ToolRunRequest 是用户触发命令类工具的一次受控执行请求。
-type ToolRunRequest struct {
-	Command     []string `json:"command"`
-	StdinBase64 string   `json:"stdin_base64"`
-	TimeoutSec  int32    `json:"timeout_sec"`
-}
-
-// ToolRunResponse 是命令类工具执行后的脱敏输出。
-type ToolRunResponse struct {
-	StdoutBase64 string `json:"stdout_base64"`
-	StderrBase64 string `json:"stderr_base64"`
-	ExitCode     int    `json:"exit_code"`
-}
-
 // QuotaRequest 是配额调整请求。
 type QuotaRequest struct {
 	TenantID                ids.ID `json:"tenant_id"`
@@ -214,34 +185,4 @@ type SandboxResponse struct {
 	Capabilities      contracts.SandboxCapabilities   `json:"capabilities"`
 	ResourceUsage     *contracts.SandboxResourceUsage `json:"resource_usage"`
 	WorkspaceRevision int64                           `json:"workspace_revision"`
-}
-
-// FileSaveResponse 描述立即保存工作区后的对象引用和内容哈希。
-type FileSaveResponse struct {
-	CodeStorageKey    string `json:"code_storage_key"`
-	CodeHash          string `json:"code_hash"`
-	WorkspaceRevision int64  `json:"workspace_revision"`
-}
-
-// FileReadResponse 描述工作区文件读取响应。
-type FileReadResponse struct {
-	RelativePath      string `json:"relative_path"`
-	ContentBase64     string `json:"content_base64"`
-	ContentSHA256     string `json:"content_sha256"`
-	ContentSize       int64  `json:"content_size"`
-	WorkspaceRevision int64  `json:"workspace_revision"`
-}
-
-// FileEntryResponse 描述工作区目录列表中的单个安全条目。
-type FileEntryResponse struct {
-	Name         string `json:"name"`
-	RelativePath string `json:"relative_path"`
-	IsDir        bool   `json:"is_dir"`
-	Size         int64  `json:"size"`
-}
-
-// FileListResponse 描述工作区目录列表响应。
-type FileListResponse struct {
-	RelativePath string              `json:"relative_path"`
-	Entries      []FileEntryResponse `json:"entries"`
 }

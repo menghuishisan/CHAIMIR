@@ -6,7 +6,6 @@ param(
     [string]$SecretPath = "",
     [string]$DigestLock = "",
     [string[]]$Images = @(),
-    [string]$BackendEnvPath = "",
     [string]$DeployEnvPath = "",
     [string]$EvidenceDir = "",
     [string]$DigestFragmentsDir = "",
@@ -25,8 +24,8 @@ if ($RefreshEnv.IsPresent -eq $deliverFragments) {
 if ($RefreshEnv -and ($PSBoundParameters.ContainsKey('DigestLock') -or $PSBoundParameters.ContainsKey('Images'))) {
     throw "-RefreshEnv 只允许按正式 digest lock 全量重证；-DigestLock 和 -Images 仅用于片段交付"
 }
-if ($deliverFragments -and ($PSBoundParameters.ContainsKey('DeployEnvPath') -or $PSBoundParameters.ContainsKey('BackendEnvPath'))) {
-    throw "-DeployEnvPath 和 -BackendEnvPath 仅用于 -RefreshEnv"
+if ($deliverFragments -and $PSBoundParameters.ContainsKey('DeployEnvPath')) {
+    throw "-DeployEnvPath 仅用于 -RefreshEnv"
 }
 $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
 Import-Module (Join-Path $RepoRoot "images\lib\ImageMetadata.psm1") -Force
@@ -53,18 +52,12 @@ if ([string]::IsNullOrWhiteSpace($DigestLock)) {
     $DigestLock = Join-Path $RepoRoot "images\image-digests.lock"
 }
 if ($RefreshEnv) {
-    if ([string]::IsNullOrWhiteSpace($BackendEnvPath)) {
-        $BackendEnvPath = Join-Path $RepoRoot "backend\.env"
-    }
     if ([string]::IsNullOrWhiteSpace($DeployEnvPath)) {
         $DeployEnvPath = $ConfigPath
     }
-    foreach ($envPath in @($DeployEnvPath, $BackendEnvPath)) {
-        if (-not (Test-Path -LiteralPath $envPath -PathType Leaf)) { throw "缺少 env 文件: $envPath" }
-    }
+    if (-not (Test-Path -LiteralPath $DeployEnvPath -PathType Leaf)) { throw "缺少 deploy env 文件: $DeployEnvPath" }
     $DeployEnvPath = (Resolve-Path -LiteralPath $DeployEnvPath).ProviderPath
-    $BackendEnvPath = (Resolve-Path -LiteralPath $BackendEnvPath).ProviderPath
-    $refreshPaths = @($DeployEnvPath, $BackendEnvPath) | Select-Object -Unique
+    $refreshPaths = @($DeployEnvPath)
 }
 if ([string]::IsNullOrWhiteSpace($EvidenceDir)) {
     $EvidenceDir = Join-Path $RepoRoot ".tmp\backend-functional-test\evidence"
@@ -504,7 +497,7 @@ if ($blockedItems.Count -eq 0) {
                 Write-ChaimirProjectionDocument -Document $document
             }
         }
-        $summary += @("deploy_env=$DeployEnvPath", "backend_env=$BackendEnvPath")
+        $summary += "deploy_env=$DeployEnvPath"
     }
 }
 if ($blockedItems.Count -eq 0 -and $deliverFragments) {

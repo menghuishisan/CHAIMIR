@@ -6,9 +6,9 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 // CreateChapter 创建课程章节。
@@ -261,12 +261,16 @@ func (s *Service) JoinCourseByInvite(ctx context.Context, req JoinCourseRequest)
 		if err := ensureCourseJoinable(course); err != nil {
 			return err
 		}
-		member, err = tx.CreateCourseMember(ctx, CourseMember{TenantID: id.TenantID, CourseID: course.ID, StudentID: id.AccountID, JoinMode: JoinModeInvite})
-		return err
+		members, err := tx.EnrollCourseMembers(ctx, id.TenantID, course.ID, []int64{id.AccountID}, JoinModeInvite)
+		if err != nil {
+			return err
+		}
+		member = members[id.AccountID]
+		return nil
 	}); err != nil {
 		return MemberDTO{}, err
 	}
-	return memberDTO(member, profile), nil
+	return memberDTO(member, profile.Name, profile.No), nil
 }
 
 // AddCourseMembers 按班级批量添加课程成员。
@@ -281,25 +285,7 @@ func (s *Service) AddCourseMembers(ctx context.Context, courseID int64, req Batc
 	if classID <= 0 {
 		return nil, apperr.ErrTeachingMemberInvalid
 	}
-	students := make([]contracts.AccountInfo, 0)
-	for page := 1; ; page++ {
-		batch, listErr := s.identity.ListClassStudents(ctx, id.TenantID, classID, page, pagex.MaximumSize())
-		if listErr != nil {
-			return nil, apperr.ErrTeachingMemberInvalid.WithCause(listErr)
-		}
-		students = append(students, batch...)
-		if len(batch) < pagex.MaximumSize() {
-			break
-		}
-	}
-	if len(students) == 0 {
-		return nil, apperr.ErrTeachingMemberClassEmpty
-	}
-	profiles := make(map[int64]contracts.AccountInfo, len(students))
-	for _, student := range students {
-		profiles[student.AccountID] = student
-	}
-	var members []CourseMember
+	var result []MemberDTO
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		course, err := tx.GetCourseForUpdate(ctx, id.TenantID, courseID)
 		if err != nil {
@@ -311,19 +297,30 @@ func (s *Service) AddCourseMembers(ctx context.Context, courseID int64, req Batc
 		if err := ensureCanManageMembers(course); err != nil {
 			return err
 		}
-		members = make([]CourseMember, 0, len(students))
-		for _, student := range students {
-			member, err := tx.CreateCourseMember(ctx, CourseMember{TenantID: id.TenantID, CourseID: courseID, StudentID: student.AccountID, JoinMode: JoinModeTeacher})
-			if err != nil {
-				return err
-			}
-			members = append(members, member)
+		students, err := s.identity.ListClassStudents(ctx, id.TenantID, classID)
+		if err != nil {
+			return apperr.ErrTeachingMemberInvalid.WithCause(err)
+		}
+		if len(students) == 0 {
+			return apperr.ErrTeachingMemberClassEmpty
+		}
+		studentIDs := make([]int64, len(students))
+		for i, student := range students {
+			studentIDs[i] = student.AccountID
+		}
+		members, err := tx.EnrollCourseMembers(ctx, id.TenantID, courseID, studentIDs, JoinModeTeacher)
+		if err != nil {
+			return err
+		}
+		result = make([]MemberDTO, len(students))
+		for i, student := range students {
+			result[i] = memberDTO(members[student.AccountID], student.Name, student.No)
 		}
 		return nil
 	}); err != nil {
 		return nil, mapCourseError(err)
 	}
-	return memberDTOs(members, profiles), nil
+	return result, nil
 }
 
 // ListCourseMembers 查询课程成员。
@@ -481,8 +478,16 @@ func (s *Service) courseReadAccess(ctx context.Context, tx TxStore, tenantID, co
 	if course.TeacherID == accountID {
 		return true, nil
 	}
-	if _, err := tx.GetCourseMember(ctx, tenantID, courseID, accountID); err != nil {
-		return false, apperr.ErrTeachingCourseForbidden.WithCause(err)
+	return false, requireCourseMember(ctx, tx, tenantID, courseID, accountID)
+}
+
+func requireCourseMember(ctx context.Context, tx TxStore, tenantID, courseID, studentID int64) error {
+	member, err := tx.IsCourseMember(ctx, tenantID, courseID, studentID)
+	if err != nil {
+		return apperr.ErrTeachingCourseForbidden.WithCause(err)
 	}
-	return false, nil
+	if !member {
+		return apperr.ErrTeachingCourseForbidden
+	}
+	return nil
 }

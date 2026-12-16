@@ -5,7 +5,7 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 )
 
 // compileEnvironmentComponents 把教师声明编译为仅含完整快照的持久化组件。
@@ -20,17 +20,16 @@ func (s *Service) compileEnvironmentComponents(ctx context.Context, tenantID int
 	for idx := range config.Envs {
 		env := &config.Envs[idx]
 		snapshot, err := s.sandbox.CompileSandboxComposition(ctx, tenantID, contracts.SandboxCompositionSpec{
-			ID:                       env.ID,
-			Runtimes:                 env.Runtimes,
-
-			Infra:                    env.Infra,
-			Tools:                    env.Tools,
-			Links:                    env.Links,
-			AccessProfile:            env.AccessProfile,
-			ResourceProfile:          env.ResourceProfile,
-			NetworkProfile:           env.NetworkProfile,
-			InitAssets:               env.InitAssets,
-			InitChainSteps:           env.InitChainSteps,
+			ID:              env.ID,
+			Runtimes:        env.Runtimes,
+			Infra:           env.Infra,
+			Tools:           env.Tools,
+			Links:           env.Links,
+			AccessProfile:   env.AccessProfile,
+			ResourceProfile: env.ResourceProfile,
+			NetworkProfile:  env.NetworkProfile,
+			InitAssets:      env.InitAssets,
+			InitChainSteps:  env.InitChainSteps,
 		})
 		if err != nil {
 			return ComponentConfig{}, apperr.ErrExperimentSandboxUnavailable.WithCause(err)

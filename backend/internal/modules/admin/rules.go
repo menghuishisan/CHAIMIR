@@ -6,8 +6,8 @@ import (
 	"net/url"
 	"strings"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 

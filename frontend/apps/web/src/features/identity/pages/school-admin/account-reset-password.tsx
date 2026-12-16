@@ -11,13 +11,13 @@ import {
   Checkbox,
   FormField,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
@@ -40,14 +40,14 @@ export function ResetPasswordModal({ account, onClose, onDone }: ResetPasswordMo
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
 
-  const { errors, validate } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(useCallback(() => ({
     password: isPasswordStrong(password) ? null : '密码至少 8 位,且要同时包含字母和数字',
   }), [password]))
 
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -63,21 +63,21 @@ export function ResetPasswordModal({ account, onClose, onDone }: ResetPasswordMo
         setWorking(false)
       }
     },
-    [account.id, mustChange, onDone, password, validate],
+    [account.id, mustChange, onDone, password, validateSubmit],
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>重置密码</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>重置密码</DialogTitle>
+          <DialogDescription>
             为 {account.name}
             {account.no ? ` · ${account.no}` : ''} 设置新密码。设置后原密码立即失效。
-          </ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField
               label="新密码"
               htmlFor="reset-password"
@@ -90,7 +90,6 @@ export function ResetPasswordModal({ account, onClose, onDone }: ResetPasswordMo
                 type="password"
                 value={password}
                 autoComplete="new-password"
-                invalid={!!errors.password}
                 onChange={(event) => setPassword(event.target.value)}
                 onBlur={() => validate(['password'])}
               />
@@ -106,17 +105,17 @@ export function ResetPasswordModal({ account, onClose, onDone }: ResetPasswordMo
               新密码请通过本人可信的渠道转交。你也知道这个密码,建议保持勾选上面的选项。
             </Callout>
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               重置密码
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }

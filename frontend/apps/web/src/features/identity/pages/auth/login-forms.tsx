@@ -4,18 +4,18 @@
 // 布局(设计 §7.1):主表单为手机号登录,顶部分段切换「密码 / 验证码」;一条分隔线引出「其他登录方式」,
 // 并列「校内账号」「学校统一认证」两个次要按钮;最下方一行「首次使用?激活账号 · 忘记密码 · 学校申请入驻」。
 
+import { AUTH_PATHS } from '../../../../utils/roleRouting'
 import { useId } from 'react'
 import { Link } from 'react-router'
 import { ArrowLeft, Building2, IdCard } from 'lucide-react'
-import { Button, Checkbox } from '@chaimir/ui'
-import { platformLayerEnabled } from '../../../../app/config'
+import { Button, Checkbox, SegmentedControl } from '@chaimir/ui'
+import { useAppConfig } from '../../../../app/config'
 import {
   AUTH_TEXT_LINK_CLASS,
   AuthFormError,
   AuthHeading,
   AuthLinkRow,
   AuthQuietAction,
-  AuthSegmented,
   AuthSmsField,
   AuthSubmit,
   AuthTextField,
@@ -74,6 +74,7 @@ function OtherMethods({ login }: { login: LoginController }) {
  * 这些通路都对应后端免认证接口,若不在登录页给出落点,用户就只能靠手输地址进入。
  */
 function EntryLinks() {
+  const { platformLayerEnabled } = useAppConfig()
   return (
     <AuthLinkRow lead="首次使用?">
       <Link to="/auth/activate" className={AUTH_TEXT_LINK_CLASS}>
@@ -83,7 +84,7 @@ function EntryLinks() {
         忘记密码
       </Link>
       {platformLayerEnabled ? (
-        <Link to="/auth/apply" className={AUTH_TEXT_LINK_CLASS}>
+        <Link to={AUTH_PATHS.apply} className={AUTH_TEXT_LINK_CLASS}>
           学校申请入驻
         </Link>
       ) : null}
@@ -97,10 +98,17 @@ function EntryLinks() {
 export function PhoneLoginForm({ login }: { login: LoginController }) {
   const fieldId = useId()
   return (
-    <form onSubmit={login.submitPhone} noValidate>
+    <form ref={login.validationRef} onSubmit={login.submitPhone} noValidate>
       <AuthHeading title="登录 Chaimir" description="用绑定的手机号登录" />
 
-      <AuthSegmented label="登录凭据" options={PHONE_METHODS} value={login.phoneMethod} onChange={login.setPhoneMethod} />
+      <SegmentedControl
+        onDark
+        aria-label="登录凭据"
+        className="mt-6 grid grid-cols-2"
+        options={PHONE_METHODS}
+        value={login.phoneMethod}
+        onValueChange={login.setPhoneMethod}
+      />
 
       <AuthTextField
         label="手机号"
@@ -157,7 +165,7 @@ export function PhoneLoginForm({ login }: { login: LoginController }) {
 export function AccountLoginForm({ login }: { login: LoginController }) {
   const fieldId = useId()
   return (
-    <form onSubmit={login.submitAccount} noValidate>
+    <form ref={login.validationRef} onSubmit={login.submitAccount} noValidate>
       <AuthHeading title="校内账号登录" description="用学校下发的学号或工号登录" />
 
       <AuthTextField
@@ -213,7 +221,7 @@ export function AccountLoginForm({ login }: { login: LoginController }) {
 export function SsoLoginForm({ login }: { login: LoginController }) {
   const fieldId = useId()
   return (
-    <form onSubmit={login.submitSso} noValidate>
+    <form ref={login.validationRef} onSubmit={login.submitSso} noValidate>
       <AuthHeading title="学校统一认证" description="输入学校代号后,前往本校的认证系统登录" />
 
       <AuthTextField

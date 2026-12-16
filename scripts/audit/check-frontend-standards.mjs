@@ -19,13 +19,12 @@ const violations = []
 
 /**
  * 边框圈盒规则的豁免组件(规范 §6.5.1,纸面 + 白卡两档):
- * - 浮层(Modal/Drawer/Menu/Popover/Toast)不在光面容器层次里,可用发丝边把自己从未知背景上分离;
+ * - 浮层(Dialog/Menu/Popover/Toast)不在光面容器层次里,可用发丝边把自己从未知背景上分离;
  * - 输入控件(Input/Textarea/Select/Checkbox/Radio/Switch/SegmentedControl)的边框是控件自身的形,
  *   规则本来就只禁止「用边框圈出一个容器」。
  */
 const BORDER_EXEMPT_COMPONENTS = [
-  'Modal',
-  'Drawer',
+  'Dialog',
   'Menu',
   'Popover',
   'Toast',
@@ -217,13 +216,13 @@ for (const root of roots) {
  * 逐文件而非逐行:两条规则都要看整份文件的结构。
  */
 /**
- * floatingLayerViolations 定位浮层(Modal / Drawer)内部出现的分页与指标带(§6.5.5 A 禁止)。
+ * floatingLayerViolations 定位浮层(Dialog)内部出现的分页与指标带(§6.5.5 A 禁止)。
  * 用配对深度判定所处层级:深度 > 0 即在浮层内。
  */
 function floatingLayerViolations(source) {
   const out = []
   let depth = 0
-  const token = /<(?:Modal|Drawer)\b|<\/(?:Modal|Drawer)>|<(Pagination|MetricStrip|Stat)\b/g
+  const token = /<Dialog\b|<\/Dialog>|<(Pagination|MetricStrip|Stat)\b/g
   let match = token.exec(source)
   while (match !== null) {
     if (match[1] !== undefined) {
@@ -282,7 +281,7 @@ function checkPageFamilyRules(file, lines) {
 
   // ① §6.5.4 A:浮层里不出现分页与指标带 —— 需要这两样说明它其实是一页,应当改成整页。
   //    典型误用是给弹窗里的下拉配一条分页(等于让用户先翻页才能选到人),
-  //    以及把分页历史塞进弹窗。判定按 Modal/Drawer 的配对深度逐处做。
+  //    以及把分页历史塞进弹窗。判定按 Dialog 的配对深度逐处做。
   for (const hit of floatingLayerViolations(source)) {
     const lineNumber = source.slice(0, hit.index).split('\n').length
     addViolation(
@@ -295,11 +294,11 @@ function checkPageFamilyRules(file, lines) {
 
   // ② §6.5.1「白卡里不再套卡」:落在白卡内部的 Table 必须传 elevated={false},
   //    否则它自己再画一层底色与落影 —— 卡里套卡。判定按同文件的配对深度做;
-  //    「组件根节点是井、而包住它的 ModalBody 在调用方」那种跨文件情形静态判不了,留走查
+  //    「组件根节点是井、而包住它的 DialogBody 在调用方」那种跨文件情形静态判不了,留走查
   //    (本轮 ImportPreviewPanel 就是这么查出来的)。
   for (const t of elementAttrs(source, 'Table')) {
     if (/elevated=\{false\}/.test(t.attrs)) continue
-    if (!enclosedBy(source, t.index, ['CardBody', 'ModalBody', 'DataPanel'])) continue
+    if (!enclosedBy(source, t.index, ['CardBody', 'DialogBody', 'DataPanel'])) continue
     const lineNumber = source.slice(0, t.index).split('\n').length
     addViolation(
       file,

@@ -5,6 +5,9 @@ import { Link, useNavigate } from 'react-router'
 import { Bug, Plus, Trophy } from 'lucide-react'
 import { ContestStatus, type Contest } from '@chaimir/api-client'
 import {
+  Empty,
+  FilterBar,
+  DataPanel,
   Button,
   buttonVariants,
   Icon,
@@ -16,11 +19,11 @@ import {
   Table,
   cn,
   type TableColumn,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { useSession } from '../../../../components/RoleGuard/session'
 import { ResourceError } from '../../../../components/ResourceState'
-import { SearchBox } from '../../../../components/SearchBox'
 import { useAsyncResource, useClientPagination, useUrlState } from '../../../../hooks'
 import { collectAllPages } from '../../../../utils/allPages'
 import { formatDateTime } from '../../../../utils/formatters'
@@ -144,43 +147,50 @@ export default function TeacherContestsPage() {
         }
       />
 
-      <div className="mb-5 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <SegmentedControl
-          aria-label="按赛事状态筛选"
-          options={STATUS_OPTIONS.map((option) => ({
-            ...option,
-            count: loaded ? counts[option.value] ?? 0 : undefined,
-          }))}
-          value={query.status}
-          onValueChange={(value) => setQuery({ status: value })}
-          className="max-w-full overflow-x-auto"
-        />
-        <SearchBox label="搜索赛事" placeholder="搜索赛事名称" value={query.q} onSearch={(value) => setQuery({ q: value })} />
-      </div>
-
-      {contests.status === 'error' ? (
-        <ResourceError resource={contests} />
-      ) : loaded && pageItems.length === 0 ? (
-        <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
-          <Icon icon={Trophy} size="lg" className="text-ink-faint" />
-          <p className="mt-3 text-md font-semibold text-ink">{filtered ? '没有符合条件的赛事' : '还没有赛事'}</p>
-          <p className="mt-1.5 text-sm text-ink-sub">
-            {filtered ? '换个状态或关键词试试。' : '新建赛事后编排赛题,发布即可开放报名。'}
-          </p>
-          {filtered ? (
-            <Button variant="outline" className="mt-5" onClick={() => setQuery({ status: 'all', q: '' })}>
-              看全部赛事
-            </Button>
-          ) : (
-            <Button variant="primary" leftIcon={Plus} className="mt-5" onClick={() => setCreateOpen(true)}>
-              新建赛事
-            </Button>
-          )}
-        </div>
-      ) : (
-        <>
+      <DataPanel
+        label="赛事列表"
+        filter={
+          <FilterBar label="赛事列表筛选">
+            <SegmentedControl
+              aria-label="按赛事状态筛选"
+              options={STATUS_OPTIONS.map((option) => ({
+                ...option,
+                count: loaded ? counts[option.value] ?? 0 : undefined,
+              }))}
+              value={query.status}
+              onValueChange={(value) => setQuery({ status: value })}
+              className="max-w-full overflow-x-auto"
+            />
+            <SearchBox label="搜索赛事" placeholder="搜索赛事名称" value={query.q} onSearch={(value) => setQuery({ q: value })} />
+          </FilterBar>
+        }
+        footer={
+          contests.status === 'success' && (
+            <Pagination page={page} pageSize={PAGE_SIZE} total={total} onPageChange={setPage} />
+          )
+        }
+      >
+        {contests.status === 'error' ? (
+          <ResourceError resource={contests} />
+        ) : loaded && pageItems.length === 0 ? (
+          <Empty
+            icon={Trophy}
+            title={filtered ? '没有符合条件的赛事' : '还没有赛事'}
+            description={filtered ? '换个状态或关键词试试。' : '新建赛事后编排赛题,发布即可开放报名。'}
+            action={filtered ? (
+              <Button variant="outline" onClick={() => setQuery({ status: 'all', q: '' })}>
+                看全部赛事
+              </Button>
+            ) : (
+              <Button variant="primary" leftIcon={Plus} onClick={() => setCreateOpen(true)}>
+                新建赛事
+              </Button>
+            )}
+          />
+        ) : (
           <Table
             columns={columns}
+            elevated={false}
             data={pageItems}
             rowKey={(contest) => contest.id}
             loading={!loaded}
@@ -195,13 +205,8 @@ export default function TeacherContestsPage() {
               ),
             })}
           />
-          {loaded ? (
-            <div className="mt-4">
-              <Pagination page={page} pageSize={PAGE_SIZE} total={total} onPageChange={setPage} />
-            </div>
-          ) : null}
-        </>
-      )}
+        )}
+      </DataPanel>
 
       {createOpen ? (
         <ContestFormModal

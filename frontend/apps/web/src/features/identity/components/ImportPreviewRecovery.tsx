@@ -2,6 +2,7 @@
 // 它放在抽屉里,而浮层里不出现分页(规范 §6.5.4 A):未完成的预览只属于当前操作人、通常只有一两份,
 // 所以按页取完后一次列出;没有未完成的预览时不占位。以服务端预览为权威,不依赖本机文件或缓存。
 
+import { ResourceRetry } from '../../../components/ResourceState'
 import { useEffect, useRef, useState } from 'react'
 import {
   type ImportPreviewResponse,
@@ -73,9 +74,7 @@ export function ImportPreviewRecovery({ target, disabled, onRestore }: ImportPre
     return (
       <p className="flex flex-wrap items-center gap-2 text-sm text-ink-sub">
         未完成的导入暂时读不到。
-        <Button variant="ghost" size="sm" onClick={previews.reload}>
-          重新读取
-        </Button>
+        <ResourceRetry resource={previews} variant="ghost" size="sm">重新读取</ResourceRetry>
       </p>
     )
   }

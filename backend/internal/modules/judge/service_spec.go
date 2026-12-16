@@ -6,10 +6,10 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/jsonvalue"
 )

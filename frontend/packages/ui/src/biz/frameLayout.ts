@@ -42,18 +42,6 @@ function patternIndex(frame: TeachingFrame): Map<string, PatternBinding> {
 }
 
 /**
- * pickPatterns:按编号列表取回模式本体。
- * `validateFrame`(sim-sdk)已双向校验 layout 引用与 patterns 声明,取不到即协议非法、
- * 该帧不会进入渲染;此处的类型收窄只为满足 Map 的可空返回,不承担纠错职责。
- */
-export function pickPatterns(frame: TeachingFrame, ids: string[]): PatternBinding[] {
-  const byId = patternIndex(frame);
-  return ids
-    .map((id) => byId.get(id))
-    .filter((pattern): pattern is PatternBinding => pattern !== undefined);
-}
-
-/**
  * asidePanels:左辅助区面板序列。
  * 同一模式可被多个区同时引用(如既是 primary 又是 evidence),此处按首次出现的职责收敛一次;
  * 主舞台已渲染的模式、以及被声明为 timeline 的模式(那是右侧事件流)都不在辅助区重复出现。

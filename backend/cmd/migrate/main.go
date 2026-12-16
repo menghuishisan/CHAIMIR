@@ -370,6 +370,12 @@ func seed(ctx context.Context, cfg *config.InitializationConfig) error {
 		return err
 	}
 	defer database.Close()
+	return database.WithMaintenanceNode(ctx, config.MigrationNodeID, time.Duration(cfg.Postgres.StartupTimeoutSeconds)*time.Second, func(ctx context.Context) error {
+		return seedCatalogAndIdentity(ctx, cfg, database)
+	})
+}
+
+func seedCatalogAndIdentity(ctx context.Context, cfg *config.InitializationConfig, database *db.DB) error {
 	objectStore, err := storage.New(ctx, cfg.ObjectStorage)
 	if err != nil {
 		return err
@@ -377,7 +383,7 @@ func seed(ctx context.Context, cfg *config.InitializationConfig) error {
 	if err := objectStore.EnsureBuckets(ctx, cfg.TemporaryUploadRetentionDays); err != nil {
 		return err
 	}
-	ids, err := snowflake.NewNode(cfg.NodeID)
+	ids, err := snowflake.NewNode(config.MigrationNodeID)
 	if err != nil {
 		return err
 	}

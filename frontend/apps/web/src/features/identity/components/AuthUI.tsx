@@ -1,77 +1,26 @@
-// AuthUI 是 identity 领域内认证页共用的深色呈现原语:字段(标签 + 有底色的深色输入框)、就近错误、
-// 表单级错误条、验证码字段、密码规则清单、步骤条、方式切换、主落点按钮、页尾弱化通路与成功态。
-// 八个认证页共处同一块墨色底层(FE-6 底层全裸露),同一种元素在各页必须是同一个写法 ——
-// 各页各抄一遍类名的后果是间距、强调级别与焦点态慢慢长成八套。
-// 校验规则与就近错误状态在 authForm.ts,本文件只管呈现。
-// 仅认证域使用;日常光面表单走 @chaimir/ui 的 FormField(浅色语境)。
-
 import React from 'react'
-import { Link } from 'react-router'
+import { Link, useOutletContext } from 'react-router'
+import type { TenantBrand } from '@chaimir/api-client'
 import { Check, CircleAlert } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
-import { Button, BrandSeal, Icon, Input, buttonVariants, cn } from '@chaimir/ui'
+import { Button, BrandSeal, FormField, Icon, Input, buttonVariants, cn } from '@chaimir/ui'
 import type { InputProps } from '@chaimir/ui'
 import { AuthBrandMark, SchoolBrandLine } from '../../../components/AuthBrand'
 import { PASSWORD_RULE_TEXT, passwordRuleStates } from '../passwordRules'
-import { useTenantBrand } from '../useTenantBrand'
 
 /** 页尾弱化通路的统一样式:返回登录、切换登录方式、退出登录共用一套(层级靠留白密度,不画分隔线) */
 const QUIET_ACTION_CLASS =
-  'mt-5 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-md text-sm text-on-dark-sub transition-colors duration-fast hover:text-on-dark focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2'
+  'mt-5 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-md text-sm text-on-dark-sub transition-colors duration-fast hover:text-on-dark'
 
 /** 主落点的统一样式:通栏,与表单末字段保持一个呼吸 */
 const PRIMARY_ACTION_CLASS = 'mt-7 w-full'
 
 /** 次要文字链接(忘记密码、激活账号等)的统一样式:可点区触屏达标 */
 export const AUTH_TEXT_LINK_CLASS =
-  'hit-target relative rounded-sm text-sm text-on-dark-sub transition-colors duration-fast hover:text-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2'
-
-export interface AuthPanelProps {
-  children: React.ReactNode
-}
-
-/**
- * AuthPanel 认证页的内容容器(已由 AuthLayout 居中,本组件不再负责布局)。
- * 内容宽度归内层自己(常规表单 max-w-sm,字段更多的入驻申请 max-w-md)。
- * AuthLayout 已统一处理左右分栏、居中对齐与路由切换动画,本容器只包裹内容。
- */
-export function AuthPanel({ children }: AuthPanelProps) {
-  return <div className="w-full">{children}</div>
-}
-
-export interface AuthFieldProps {
-  label: string
-  htmlFor: string
-  /** 就近错误(blur 校验产物);出现时读屏经 role=alert 感知 */
-  error?: string | null
-  children: React.ReactNode
-}
-
-/**
- * AuthField 渲染标签 + 控件 + 就近错误,保持认证页的纵向节奏。
- * 直接使用它的只有非文本控件(如入驻申请页的机构类型下拉);文本输入走 AuthTextField。
- */
-export function AuthField({ label, htmlFor, error, children }: AuthFieldProps) {
-  return (
-    <div className="mt-6">
-      <label
-        htmlFor={htmlFor}
-        className="text-sm font-medium text-on-dark-sub"
-      >
-        {label}
-      </label>
-      <div className="mt-2">{children}</div>
-      {error ? (
-        <p role="alert" className="mt-1.5 text-xs text-on-dark-danger">
-          {error}
-        </p>
-      ) : null}
-    </div>
-  )
-}
+  'hit-target relative rounded-sm text-sm text-on-dark-sub transition-colors duration-fast hover:text-accent'
 
 export interface AuthTextFieldProps
-  extends Omit<InputProps, 'id' | 'variant' | 'invalid' | 'onChange'> {
+  extends Omit<InputProps, 'id' | 'variant' | 'onChange'> {
   label: string
   id: string
   error?: string | null
@@ -85,16 +34,14 @@ export interface AuthTextFieldProps
  */
 export function AuthTextField({ label, id, error, onValueChange, ...rest }: AuthTextFieldProps) {
   return (
-    <AuthField label={label} htmlFor={id} error={error}>
+    <FormField onDark className="mt-6" label={label} htmlFor={id} error={error}>
       <Input
-        id={id}
         variant="dark"
         className="h-11"
-        invalid={Boolean(error)}
         onChange={(event) => onValueChange(event.target.value)}
         {...rest}
       />
-    </AuthField>
+    </FormField>
   )
 }
 
@@ -125,19 +72,13 @@ export function AuthSmsField({
   onSend,
 }: AuthSmsFieldProps) {
   return (
-    <AuthField label="验证码" htmlFor={id} error={error}>
-      <div className="flex items-stretch gap-3">
-        <Input
-          id={id}
-          variant="dark"
-        className="h-11"
-          inputMode="numeric"
-          autoComplete="one-time-code"
-          value={value}
-          invalid={Boolean(error)}
-          onChange={(event) => onValueChange(event.target.value)}
-          onBlur={onBlur}
-        />
+    <FormField
+      onDark
+      className="mt-6"
+      label="验证码"
+      htmlFor={id}
+      error={error}
+      action={
         <Button
           type="button"
           variant="on-dark"
@@ -148,8 +89,18 @@ export function AuthSmsField({
         >
           {cooldownSeconds > 0 ? `${cooldownSeconds} 秒后可重发` : '发送验证码'}
         </Button>
-      </div>
-    </AuthField>
+      }
+    >
+      <Input
+        variant="dark"
+        className="h-11"
+        inputMode="numeric"
+        autoComplete="one-time-code"
+        value={value}
+        onChange={(event) => onValueChange(event.target.value)}
+        onBlur={onBlur}
+      />
+    </FormField>
   )
 }
 
@@ -295,7 +246,7 @@ export function AuthSuccess({ title, description, children }: AuthSuccessProps) 
  * 学校私有部署在品牌下方多一行校徽与校名。always 用于特权通道:无论宽窄都显示,标明通道用途。
  */
 export function AuthFormBrand({ subtitle, always = false }: { subtitle?: string; always?: boolean }) {
-  const brand = useTenantBrand()
+  const brand = useOutletContext<TenantBrand | undefined>()
   return (
     <div className={cn('mb-10 flex flex-col gap-3', !always && 'lg:hidden')}>
       <AuthBrandMark subtitle={subtitle} />
@@ -370,47 +321,6 @@ export function AuthSteps({ steps, current }: { steps: string[]; current: number
         )
       })}
     </ol>
-  )
-}
-
-export interface AuthSegmentedOption<T extends string> {
-  value: T
-  label: string
-}
-
-/**
- * AuthSegmented 深色底层上的分段切换(密码 / 验证码):一组互斥的按钮,aria-pressed 表达选中。
- * 不用设计系统 SegmentedControl:它是纸面配色,放到墨色底层上对比关系会反过来。
- */
-export function AuthSegmented<T extends string>({
-  label,
-  options,
-  value,
-  onChange,
-}: {
-  label: string
-  options: AuthSegmentedOption<T>[]
-  value: T
-  onChange: (next: T) => void
-}) {
-  return (
-    <div className="mt-6 flex gap-1 rounded-md bg-dark-elevated p-1" role="group" aria-label={label}>
-      {options.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          aria-pressed={value === option.value}
-          onClick={() => onChange(option.value)}
-          className={cn(
-            'flex min-h-9 flex-1 items-center justify-center rounded-sm text-sm transition-colors duration-fast pointer-coarse:min-h-11',
-            'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
-            value === option.value ? 'bg-dark-surface font-semibold text-accent' : 'text-on-dark-sub hover:text-on-dark',
-          )}
-        >
-          {option.label}
-        </button>
-      ))}
-    </div>
   )
 }
 

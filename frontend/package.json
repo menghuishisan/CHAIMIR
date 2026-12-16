@@ -7,11 +7,9 @@
     "build": "turbo run build",
     "lint": "oxlint -c oxlint.config.mjs .",
     "test": "pnpm -r --if-present run test",
-    "lint:frontend-standards": "node ../scripts/audit/check-frontend-standards.mjs",
-    "audit:repo": "node ../scripts/audit/index.mjs",
     "type-check": "turbo run type-check",
     "clean:artifacts": "rimraf --glob .turbo apps/*/.turbo apps/*/dist packages/*/.turbo packages/*/dist",
-    "clean:deps": "node -e \"const fs=require('node:fs');const path=require('node:path');for(const root of ['apps','packages'])if(fs.existsSync(root))for(const name of fs.readdirSync(root))fs.rmSync(path.join(root,name,'node_modules'),{recursive:true,force:true});fs.rmSync('node_modules',{recursive:true,force:true});\"",
+    "clean:deps": "rimraf --glob node_modules apps/*/node_modules packages/*/node_modules",
     "clean": "pnpm clean:artifacts && pnpm clean:deps"
   },
   "devDependencies": {
@@ -21,7 +19,6 @@
     "esbuild": "0.28.2",
     "json-schema-to-typescript": "16.0.0",
     "oxlint": "1.96.0",
-    "prettier": "3.10.2",
     "rimraf": "6.1.4",
     "turbo": "2.11.13",
     "typescript": "catalog:"

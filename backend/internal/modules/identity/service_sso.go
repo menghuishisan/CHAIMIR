@@ -16,13 +16,13 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/netx"
 	"chaimir/internal/platform/secretmap"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 	ldap "github.com/go-ldap/ldap/v3"
 )
@@ -62,7 +62,7 @@ func (s *Service) UpsertSSOConfig(ctx context.Context, req SSOConfigRequest) (SS
 				if stored, err = jsonx.ObjectMapStrict(current.Config); err != nil {
 					return apperr.ErrIdentitySSOConfigInvalid.WithCause(err)
 				}
-			case !db.IsNoRows(err):
+			case !storeerr.IsMissing(err):
 				return err
 			}
 		}
@@ -178,7 +178,7 @@ func (s *Service) validateSSOConfig(req SSOConfigRequest) error {
 		}
 	case SSOTypeLDAP:
 		raw, _ := req.Config["url"].(string)
-		if _, err := netx.ValidatePublicLDAPSURL(raw); err != nil {
+		if _, err := netx.ValidateDirectoryLDAPSURL(raw); err != nil {
 			return apperr.ErrIdentityLDAPServerInsecure
 		}
 		// 绑定密码不在这里要求:修改已有配置时留空表示不修改,是否必填由 resolveBindPassword 按有无已保存密码判定
@@ -483,9 +483,6 @@ func (s *Service) matchSSOAccount(ctx context.Context, tenantID int64, matchFiel
 			}
 			account = row
 		case SSOMatchPhone:
-			if err := ValidatePhone(value); err != nil {
-				return err
-			}
 			hash, err := s.phoneHash(value)
 			if err != nil {
 				return err
@@ -501,7 +498,7 @@ func (s *Service) matchSSOAccount(ctx context.Context, tenantID int64, matchFiel
 		return nil
 	})
 	if err != nil {
-		if _, ok := apperr.As(err); ok {
+		if _, ok := errors.AsType[*apperr.Error](err); ok {
 			return Account{}, err
 		}
 		return Account{}, apperr.ErrIdentitySSOAccountNotMatched.WithCause(fmt.Errorf("match sso account: %w", err))
@@ -523,23 +520,13 @@ func (s *Service) finishSSOLogin(ctx context.Context, tenantID int64, account Ac
 		if current.No != account.No || !bytes.Equal(current.PhoneHash, account.PhoneHash) {
 			return apperr.ErrIdentityInvalidCredentials
 		}
-		account = current
-		t, err := tx.GetTenantByID(ctx, tenantID)
-		if err != nil {
-			return err
-		}
-		if err := EnsureTenantCanLogin(t, timex.Now()); err != nil {
-			return err
-		}
-		if account.Status == AccountStatusPending {
-			// SSO 首登只证明已导入名单账号完成外部认证,不创建账号或补组织档案。
-			activated, err := tx.ActivateSSOAccount(ctx, account.ID, tenantID)
-			if err != nil {
+		if current.Status == AccountStatusPending {
+			if err := tx.UpdateAccountStatus(ctx, current, AccountStatusActive); err != nil {
 				return err
 			}
-			account = activated
+			current.Status = AccountStatusActive
 		}
-		out, err = s.issueTenantLoginInTx(ctx, tx, account, device, ip)
+		out, err = s.issueLockedTenantLogin(ctx, tx, current, device, ip)
 		return err
 	}); err != nil {
 		return LoginResponse{}, apperr.AsAppError(err)

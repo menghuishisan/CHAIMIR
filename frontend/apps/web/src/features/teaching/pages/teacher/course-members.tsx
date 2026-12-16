@@ -15,13 +15,13 @@ import {
   DataPanel,
   FormField,
   IconButton,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageSection,
   Pagination,
   Select,
@@ -29,11 +29,11 @@ import {
   Table,
   toast,
   type TableColumn,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
 import { useAsyncResource, useClientPagination, useUrlState } from '../../../../hooks'
-import { SearchBox } from '../../../../components/SearchBox'
 import { collectAllPages } from '../../../../utils/allPages'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { formatShortDateTime } from '../../../../utils/formatters'
@@ -219,24 +219,24 @@ export function CourseMembers({ courseId }: CourseMembersProps) {
         />
       ) : null}
 
-      <Modal open={removeTarget !== undefined} onOpenChange={(open) => !open && setRemoveTarget(undefined)}>
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>把「{removeTarget?.student_name ?? ''}」移出课程?</ModalTitle>
-            <ModalDescription>
+      <Dialog open={removeTarget !== undefined} onOpenChange={(open) => !open && setRemoveTarget(undefined)}>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>把「{removeTarget?.student_name ?? ''}」移出课程?</DialogTitle>
+            <DialogDescription>
               移出后这名学生看不到这门课程,已有的作业提交与成绩记录仍保留。
-            </ModalDescription>
-          </ModalHeader>
-          <ModalFooter>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
             <Button variant="outline" onClick={() => setRemoveTarget(undefined)}>
               取消
             </Button>
             <Button variant="danger" loading={working} onClick={() => void removeMember()}>
               移出课程
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </PageSection>
   )
 }
@@ -257,7 +257,7 @@ function AddMembersModal({ courseId, onClose, onAdded }: AddMembersModalProps) {
   const [classId, setClassId] = useState<string>('')
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(useCallback(() => ({
     classId: classId === '' ? '请选择要加入课程的班级' : null,
   }), [classId]))
 
@@ -269,7 +269,7 @@ function AddMembersModal({ courseId, onClose, onAdded }: AddMembersModalProps) {
   )
 
   const submit = useCallback(async () => {
-    if (!validate()) return
+    if (!validateSubmit()) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -281,18 +281,18 @@ function AddMembersModal({ courseId, onClose, onAdded }: AddMembersModalProps) {
     } finally {
       setWorking(false)
     }
-  }, [classId, courseId, onAdded, validate])
+  }, [classId, courseId, onAdded, validateSubmit])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="md">
-        <ModalHeader>
-          <ModalTitle>按班级添加学生</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="md">
+        <DialogHeader>
+          <DialogTitle>按班级添加学生</DialogTitle>
+          <DialogDescription>
             选定班级后,该班在读学生会全部加入本课程;已在课程里的学生不会重复添加。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <ResourceState
             resource={classes}
             emptyIcon={Users}
@@ -306,7 +306,6 @@ function AddMembersModal({ courseId, onClose, onAdded }: AddMembersModalProps) {
                   id="add-members-class"
                   options={classOptions}
                   value={classId}
-                  invalid={Boolean(errors.classId)}
                   onBlur={() => validate(['classId'])}
                   placeholder="选择班级"
                   onValueChange={setClassId}
@@ -316,16 +315,16 @@ function AddMembersModal({ courseId, onClose, onAdded }: AddMembersModalProps) {
           </ResourceState>
 
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" loading={working} onClick={() => void submit()}>
             添加学生
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

@@ -9,6 +9,8 @@ import { Link, useNavigate } from 'react-router'
 import { Building, Inbox } from 'lucide-react'
 import { ApplicationStatus, TenantStatus, type Tenant } from '@chaimir/api-client'
 import {
+  FilterBar,
+  DataPanel,
   Button,
   buttonVariants,
   PageHeader,
@@ -18,10 +20,10 @@ import {
   StatusIndicator,
   Table,
   type TableColumn,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
-import { SearchBox } from '../../../../components/SearchBox'
 import {
   useAsyncResource,
   usePagedResource,
@@ -156,53 +158,58 @@ export default function PlatformSchoolsPage() {
         }
       />
 
-      <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <SegmentedControl
-          aria-label="按学校状态筛选"
-          options={STATUS_SEGMENTS.map((item) => ({
-            value: item.value,
-            label: item.label,
-            count: counts[item.value],
-          }))}
-          value={query.status}
-          onValueChange={(value) => setQuery({ status: value })}
-          className="max-w-full self-start overflow-x-auto"
-        />
-        <SearchBox
-          label="搜索学校"
-          placeholder="搜索学校名或短码"
-          value={query.q}
-          onSearch={(value) => setQuery({ q: value })}
-        />
-      </div>
-
-      <ResourceState
-        resource={tenants}
-        emptyIcon={filtered ? Building : Inbox}
-        emptyTitle={filtered ? '没有符合条件的学校' : '还没有开通学校'}
-        emptyDescription={
-          filtered ? '换个状态或关键词再试。' : '入驻申请审核通过后,学校会出现在这里。'
+      <DataPanel
+        label="学校列表"
+        filter={
+          <FilterBar label="学校列表筛选">
+            <SegmentedControl
+              aria-label="按学校状态筛选"
+              options={STATUS_SEGMENTS.map((item) => ({
+                value: item.value,
+                label: item.label,
+                count: counts[item.value],
+              }))}
+              value={query.status}
+              onValueChange={(value) => setQuery({ status: value })}
+              className="max-w-full self-start overflow-x-auto"
+            />
+            <SearchBox
+              label="搜索学校"
+              placeholder="搜索学校名或短码"
+              value={query.q}
+              onSearch={(value) => setQuery({ q: value })}
+            />
+          </FilterBar>
         }
-        emptyAction={
-          filtered ? (
-            <Button variant="outline" onClick={() => setQuery({ status: 'all', q: '' })}>
-              清空筛选
-            </Button>
-          ) : (
-            <Link
-              to="/platform-admin/applications"
-              className={buttonVariants({ variant: 'primary' })}
-            >
-              去看入驻申请
-            </Link>
-          )
-        }
-        skeleton={<Table columns={columns} data={[]} rowKey={() => ''} loading />}
+        footer={<Pagination {...tenants.pagination} />}
       >
-        {(page) => (
-          <>
+        <ResourceState
+          resource={tenants}
+          emptyIcon={filtered ? Building : Inbox}
+          emptyTitle={filtered ? '没有符合条件的学校' : '还没有开通学校'}
+          emptyDescription={
+            filtered ? '换个状态或关键词再试。' : '入驻申请审核通过后,学校会出现在这里。'
+          }
+          emptyAction={
+            filtered ? (
+              <Button variant="outline" onClick={() => setQuery({ status: 'all', q: '' })}>
+                清空筛选
+              </Button>
+            ) : (
+              <Link
+                to="/platform-admin/applications"
+                className={buttonVariants({ variant: 'primary' })}
+              >
+                去看入驻申请
+              </Link>
+            )
+          }
+          skeleton={<Table columns={columns} data={[]} rowKey={() => ''} elevated={false} loading />}
+        >
+          {(page) => (
             <Table
               columns={columns}
+              elevated={false}
               data={page.list}
               rowKey={(tenant) => tenant.id}
               getRowHref={(tenant) => `/platform-admin/schools/${tenant.id}`}
@@ -230,17 +237,9 @@ export default function PlatformSchoolsPage() {
                 ),
               })}
             />
-            <div className="mt-4">
-              <Pagination
-                page={tenants.page}
-                pageSize={tenants.pageSize}
-                total={tenants.total}
-                onPageChange={tenants.setPage}
-              />
-            </div>
-          </>
-        )}
-      </ResourceState>
+          )}
+        </ResourceState>
+      </DataPanel>
 
       {target ? (
         <TenantStatusModal

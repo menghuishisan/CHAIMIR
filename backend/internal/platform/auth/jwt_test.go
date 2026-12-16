@@ -2,13 +2,21 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/config"
+	"chaimir/internal/platform/response"
+	"chaimir/internal/platform/tenant"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
@@ -22,6 +30,12 @@ func TestBrowserCookieNativeCrossOriginProtection(t *testing.T) {
 		{"same origin", "POST", "same-origin", "https://school.example", "", false},
 		{"browser direct", "POST", "none", "", "", false},
 		{"origin present", "POST", "", "https://school.example", "", false},
+		{"credentials", "POST", "", "https://user@school.example", "", true},
+		{"path", "POST", "", "https://school.example/path", "", true},
+		{"query delimiter", "POST", "", "https://school.example?", "", true},
+		{"fragment delimiter", "POST", "", "https://school.example#", "", true},
+		{"non web origin", "POST", "", "ftp://school.example", "", true},
+		{"duplicate origin", "POST", "", "https://school.example, https://other.example", "", true},
 		{"cross site", "POST", "cross-site", "https://evil.example", "", true},
 		{"sibling subdomain", "POST", "same-site", "https://other.example", "", true},
 		{"conflicting metadata", "POST", "cross-site", "https://school.example", "", true},
@@ -37,7 +51,9 @@ func TestBrowserCookieNativeCrossOriginProtection(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(tc.method, "https://school.example/tool", nil)
 			c.Request.Header.Set("Sec-Fetch-Site", tc.site)
-			c.Request.Header.Set("Origin", tc.origin)
+			if tc.origin != "" {
+				c.Request.Header.Set("Origin", tc.origin)
+			}
 			c.Request.Header.Set("Referer", tc.referer)
 			if got := browserAccessCSRFBlocked(c); got != tc.blocked {
 				t.Fatalf("blocked=%v want=%v", got, tc.blocked)
@@ -137,6 +153,78 @@ func TestSessionClaimsJSON(t *testing.T) {
 	for _, raw := range []string{`{"tid":1,"tid":2}`, `{"TID":1}`, `{"tenant":1}`, `{"tid":"1"}`} {
 		if err := json.Unmarshal([]byte(raw), &Claims{}); err == nil {
 			t.Errorf("accepted invalid claims %s", raw)
+		}
+	}
+}
+
+type roleLookup struct {
+	calls int
+	err   error
+}
+
+func (r *roleLookup) AccountRoles(context.Context, int64) ([]string, error) {
+	r.calls++
+	return []string{contracts.RoleTeacher, contracts.RoleSchoolAdmin}, r.err
+}
+
+func TestSchoolAdminRequiresCurrentRoleCheck(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	id := tenant.Identity{TenantID: 3, AccountID: 7}
+	bind := func(id tenant.Identity) {
+		c.Request = httptest.NewRequestWithContext(tenant.WithContext(t.Context(), id), "GET", "/", nil)
+	}
+	bind(id)
+	roles := &roleLookup{}
+	if IsSchoolAdmin(c.Request.Context()) || !AuthorizePlatformOrAnyRole(c, roles, contracts.RoleTeacher) || !IsSchoolAdmin(c.Request.Context()) || roles.calls != 1 {
+		t.Fatal("expected one role lookup bound to current account")
+	}
+	verified := c.Request.Context()
+	for _, other := range []tenant.Identity{{TenantID: 4, AccountID: 7}, {TenantID: 3, AccountID: 8}, {TenantID: 3, AccountID: 7, IsPlatform: true}, {TenantID: 3, AccountID: 7, IsSystem: true}} {
+		c.Request = c.Request.WithContext(tenant.WithContext(verified, other))
+		if IsSchoolAdmin(c.Request.Context()) {
+			t.Fatal("role result crossed identity boundary")
+		}
+	}
+	c.Request = c.Request.WithContext(verified)
+	roles.err = errors.New("role lookup failed")
+	if AuthorizeTenantAnyRole(c, roles, contracts.RoleTeacher) || IsSchoolAdmin(c.Request.Context()) || !c.IsAborted() {
+		t.Fatal("failed recheck retained previous authorization")
+	}
+}
+
+type failedSessionCheck struct{ err error }
+
+func (f failedSessionCheck) ValidateAccessSession(context.Context, SessionIdentity) error {
+	return f.err
+}
+
+func TestSessionFailureKeepsDiagnosticsPrivate(t *testing.T) {
+	var output strings.Builder
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+	for _, tc := range []struct {
+		cause error
+		want  *apperr.Error
+	}{
+		{fmt.Errorf("session lookup: %w", errors.Join(apperr.ErrForbidden.WithCause(errors.New("role check token=private-value")), errors.New("rollback failed"))), apperr.ErrForbidden},
+		{errors.New("session lookup: role check token=private-value; rollback failed"), apperr.ErrUnauthorized},
+	} {
+		output.Reset()
+		m := Manager{sessions: failedSessionCheck{tc.cause}}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "/session", nil)
+		if m.validateAccessSession(c, &Claims{}) || !c.IsAborted() {
+			t.Fatal("invalid session was accepted")
+		}
+		var got response.Envelope
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.Code != tc.want.UserCode() || got.Message != tc.want.UserMessage() || got.Data != nil || strings.Contains(w.Body.String(), "private-value") {
+			t.Fatalf("unexpected response %v %s", err, w.Body.String())
+		}
+		logText := output.String()
+		if strings.Contains(logText, "private-value") || !strings.Contains(logText, "session lookup") || !strings.Contains(logText, "role check") || !strings.Contains(logText, "rollback failed") {
+			t.Fatalf("session diagnostics incomplete or not redacted %s", logText)
 		}
 	}
 }

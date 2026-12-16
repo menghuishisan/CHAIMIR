@@ -3,19 +3,22 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
+	"chaimir/internal/platform/netx"
 	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
 
@@ -31,8 +34,8 @@ const (
 	RefreshRequestHeader = "X-Chaimir-Refresh"
 	// RefreshRequestHeaderValue 是刷新接口要求的固定请求头值,仅用于确认请求来自受控客户端。
 	RefreshRequestHeaderValue = "1"
-	// BrowserAccessTicketQuery 是浏览器无法设置 Authorization 头时使用的短时入口票据参数。
-	BrowserAccessTicketQuery = "ticket"
+	// browserAccessTicketQuery 是浏览器无法设置 Authorization 头时使用的短时入口票据参数。
+	browserAccessTicketQuery = "ticket"
 	// ServiceNameHeader 标识内部服务调用方。
 	ServiceNameHeader = "X-Chaimir-Service"
 	// ServiceTenantHeader 显式携带内部服务请求绑定的租户边界。
@@ -174,7 +177,11 @@ func browserAccessCSRFBlocked(c *gin.Context) bool {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return false
 	}
-	if c.GetHeader("Sec-Fetch-Site") == "" && c.GetHeader("Origin") == "" {
+	origins := c.Request.Header.Values("Origin")
+	if len(origins) > 1 || (len(origins) == 1 && !netx.ValidHTTPOrigin(origins[0])) {
+		return true
+	}
+	if len(origins) == 0 && c.GetHeader("Sec-Fetch-Site") == "" {
 		return true
 	}
 	return browserAccessOrigins.Check(c.Request) != nil
@@ -235,7 +242,7 @@ func (m *Manager) ServiceMiddleware() gin.HandlerFunc {
 }
 
 // ServiceOrTenantAnyRoleMiddleware 允许内部服务签名或指定租户角色访问同一路由,用于同一 API 同时服务业务回调和教师操作。
-func (m *Manager) ServiceOrTenantAnyRoleMiddleware(identity contracts.IdentityService, roles ...string) gin.HandlerFunc {
+func (m *Manager) ServiceOrTenantAnyRoleMiddleware(identity contracts.AccountRoleReader, roles ...string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if hasServiceAuthHeaders(c) {
 			if !m.injectServiceIdentity(c) {
@@ -278,7 +285,7 @@ func RequirePlatformIdentity() gin.HandlerFunc {
 }
 
 // RequirePlatformOrAnyRole 要求平台身份或租户账号具备任一指定角色。
-func RequirePlatformOrAnyRole(identity contracts.IdentityService, roles ...string) gin.HandlerFunc {
+func RequirePlatformOrAnyRole(identity contracts.AccountRoleReader, roles ...string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if !AuthorizePlatformOrAnyRole(c, identity, roles...) {
 			return
@@ -288,7 +295,7 @@ func RequirePlatformOrAnyRole(identity contracts.IdentityService, roles ...strin
 }
 
 // RequireTenantAnyRole 要求租户账号具备任一指定角色,平台身份不会被视为租户角色。
-func RequireTenantAnyRole(identity contracts.IdentityService, roles ...string) gin.HandlerFunc {
+func RequireTenantAnyRole(identity contracts.AccountRoleReader, roles ...string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if !AuthorizeTenantAnyRole(c, identity, roles...) {
 			return
@@ -298,7 +305,7 @@ func RequireTenantAnyRole(identity contracts.IdentityService, roles ...string) g
 }
 
 // AuthorizePlatformOrAnyRole 执行平台或任一租户角色校验,并在失败时写统一响应。
-func AuthorizePlatformOrAnyRole(c *gin.Context, identity contracts.IdentityService, roles ...string) bool {
+func AuthorizePlatformOrAnyRole(c *gin.Context, identity contracts.AccountRoleReader, roles ...string) bool {
 	id, ok := tenant.FromContext(c.Request.Context())
 	if !ok {
 		response.Fail(c, apperr.ErrUnauthorized)
@@ -308,11 +315,11 @@ func AuthorizePlatformOrAnyRole(c *gin.Context, identity contracts.IdentityServi
 	if id.IsPlatform {
 		return true
 	}
-	return authorizeAccountRoles(c, identity, id.AccountID, roles)
+	return authorizeAccountRoles(c, identity, id, roles)
 }
 
 // AuthorizeTenantAnyRole 执行租户角色校验,并拒绝平台身份绕过租户范围。
-func AuthorizeTenantAnyRole(c *gin.Context, identity contracts.IdentityService, roles ...string) bool {
+func AuthorizeTenantAnyRole(c *gin.Context, identity contracts.AccountRoleReader, roles ...string) bool {
 	id, ok := tenant.FromContext(c.Request.Context())
 	if !ok {
 		response.Fail(c, apperr.ErrUnauthorized)
@@ -324,25 +331,44 @@ func AuthorizeTenantAnyRole(c *gin.Context, identity contracts.IdentityService, 
 		c.Abort()
 		return false
 	}
-	return authorizeAccountRoles(c, identity, id.AccountID, roles)
+	return authorizeAccountRoles(c, identity, id, roles)
 }
 
-func authorizeAccountRoles(c *gin.Context, identity contracts.IdentityService, accountID int64, roles []string) bool {
+type schoolAdminKey struct{}
+
+// IsSchoolAdmin 只复用本次请求角色守卫核实的当前学校账号。
+func IsSchoolAdmin(ctx context.Context) bool {
+	id, ok := tenant.FromContext(ctx)
+	verified, _ := ctx.Value(schoolAdminKey{}).(tenant.Identity)
+	return ok && !id.IsPlatform && !id.IsSystem && id.TenantID > 0 && id.AccountID > 0 && verified == id
+}
+
+func authorizeAccountRoles(c *gin.Context, identity contracts.AccountRoleReader, id tenant.Identity, roles []string) bool {
+	ctx := c.Request.Context()
+	if ctx.Value(schoolAdminKey{}) != nil {
+		c.Request = c.Request.WithContext(context.WithValue(ctx, schoolAdminKey{}, nil))
+	}
 	if identity == nil {
 		response.Fail(c, apperr.ErrHTTPServiceMissing)
 		c.Abort()
 		return false
 	}
-	for _, role := range roles {
-		has, err := identity.HasRole(c.Request.Context(), accountID, role)
-		if err != nil {
-			response.Fail(c, err)
-			c.Abort()
-			return false
+	if len(roles) == 0 {
+		response.Fail(c, apperr.ErrForbidden)
+		c.Abort()
+		return false
+	}
+	accountRoles, err := identity.AccountRoles(c.Request.Context(), id.AccountID)
+	if err != nil {
+		response.Fail(c, err)
+		c.Abort()
+		return false
+	}
+	if slices.ContainsFunc(accountRoles, func(role string) bool { return slices.Contains(roles, role) }) {
+		if slices.Contains(accountRoles, contracts.RoleSchoolAdmin) {
+			c.Request = c.Request.WithContext(context.WithValue(ctx, schoolAdminKey{}, id))
 		}
-		if has {
-			return true
-		}
+		return true
 	}
 	response.Fail(c, apperr.ErrForbidden)
 	c.Abort()
@@ -376,7 +402,7 @@ func (m *Manager) browserAccessClaims(c *gin.Context, allowBrowserTicket bool) (
 		return claims, token, browserAccessSourceHeader, ok
 	}
 	if allowBrowserTicket {
-		if ticket := strings.TrimSpace(c.Query(BrowserAccessTicketQuery)); ticket != "" {
+		if ticket := strings.TrimSpace(c.Query(browserAccessTicketQuery)); ticket != "" {
 			if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
 				response.Fail(c, apperr.ErrUnauthorized)
 				c.Abort()
@@ -422,10 +448,8 @@ func (m *Manager) verifyAccessClaims(c *gin.Context, token string) (*Claims, boo
 	return claims, true
 }
 
-// VerifiedAccessToken 返回本次请求已通过校验的原始 access token。
-// 供需要把同一凭据下传给浏览器直连入口的场景复用(工具代理 Cookie、文件服务 Cookie),
-// 调用方不得自行从 Header/Cookie 再解一遍 —— 那会绕过中间件的会话有效性校验。
-func VerifiedAccessToken(c *gin.Context) (string, bool) {
+// verifiedAccessToken returns the access token validated for this request.
+func verifiedAccessToken(c *gin.Context) (string, bool) {
 	token, ok := c.Get(verifiedAccessContextKey)
 	if !ok {
 		return "", false
@@ -434,16 +458,51 @@ func VerifiedAccessToken(c *gin.Context) (string, bool) {
 	return raw, ok && strings.TrimSpace(raw) != ""
 }
 
-// BrowserAccessFromTicket 判断当前请求是否通过短时浏览器路径票据完成鉴权。
-func BrowserAccessFromTicket(c *gin.Context) bool {
+func browserAccessFromTicket(c *gin.Context) bool {
 	source, ok := c.Get(browserAccessSourceKey)
 	return ok && source == string(browserAccessSourceTicket)
 }
 
-// SetBrowserAccessCookie 写入路径受限 HttpOnly access cookie,供浏览器直连入口
-// (内嵌工具代理、统一文件服务流式投放)在发不出 Authorization 头时复用同一会话凭据。
-// 有效期与 access token 一致,由 platform/config 保证 JWT_ACCESS_TTL_MIN 为正数。
-func (m *Manager) SetBrowserAccessCookie(c *gin.Context, pathPrefix, token string) {
+// SetVerifiedBrowserAccessCookie forwards the token already validated by browser authentication middleware.
+func (m *Manager) SetVerifiedBrowserAccessCookie(c *gin.Context, pathPrefix string) bool {
+	token, ok := verifiedAccessToken(c)
+	if !ok || m == nil {
+		response.Fail(c, apperr.ErrUnauthorized)
+		return false
+	}
+	m.setBrowserAccessCookie(c, pathPrefix, token)
+	return true
+}
+
+// PrepareBrowserProxyRequest writes the scoped cookie and removes entry and service-auth headers before proxying.
+func (m *Manager) PrepareBrowserProxyRequest(c *gin.Context, pathPrefix string) (*http.Request, bool) {
+	if !m.SetVerifiedBrowserAccessCookie(c, pathPrefix) {
+		return nil, false
+	}
+	request := c.Request.Clone(c.Request.Context())
+	for _, key := range []string{
+		ServiceNameHeader,
+		ServiceTenantHeader,
+		ServiceSourceRefHeader,
+		ServiceTimestampHeader,
+		ServiceSignatureHeader,
+	} {
+		request.Header.Del(key)
+	}
+	if _, present := c.GetQueryArray(browserAccessTicketQuery); present {
+		query := request.URL.Query()
+		query.Del(browserAccessTicketQuery)
+		request.URL.RawQuery = query.Encode()
+	}
+	if browserAccessFromTicket(c) {
+		c.Redirect(http.StatusFound, request.URL.RequestURI())
+		return nil, false
+	}
+	return request, true
+}
+
+// setBrowserAccessCookie writes the HttpOnly access cookie scoped to a browser resource path.
+func (m *Manager) setBrowserAccessCookie(c *gin.Context, pathPrefix, token string) {
 	pathPrefix = "/" + strings.Trim(strings.TrimSpace(pathPrefix), "/")
 	if pathPrefix == "/" || strings.TrimSpace(token) == "" {
 		return
@@ -555,8 +614,8 @@ func (m *Manager) validateAccessSession(c *gin.Context, claims *Claims, required
 	if err == nil {
 		return true
 	}
-	if appErr, ok := apperr.As(err); ok {
-		response.Fail(c, appErr)
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
+		response.Fail(c, err)
 	} else {
 		response.Fail(c, apperr.ErrUnauthorized.WithCause(err))
 	}

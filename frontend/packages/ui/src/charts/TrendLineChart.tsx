@@ -1,6 +1,6 @@
 /**
  * TrendLineChart:趋势折线图(规范 §8.1「连续时间序列」)。
- * 系列色经 useChartColors 从令牌派生;多系列默认自动加虚线线型,保证颜色不是唯一区分手段(§8.2);
+ * 系列色经 chartColors 从令牌派生;多系列默认自动加虚线线型,保证颜色不是唯一区分手段(§8.2);
  * 图例可点切换系列显隐(§8.2 强制);reduced-motion 时关闭入场动画,数据立即可读。
  *
  * 同时承担 §8.1「时间序列但要找离群点」一档:传 threshold 画阈值参照线、传 anomalies 标出离群点。
@@ -21,7 +21,7 @@ import {
   YAxis,
 } from "recharts";
 import { InteractiveLegend } from "./InteractiveLegend";
-import { useChartColors, type ChartContext } from "./palette";
+import { chartColors, type ChartContext } from "./palette";
 
 /** 折线系列定义 */
 export interface TrendSeries {
@@ -93,7 +93,7 @@ export function TrendLineChart({
   threshold,
   anomalies,
 }: TrendLineChartProps) {
-  const colors = useChartColors(context);
+  const colors = chartColors[context];
   // 图例点击切换系列显隐(§8.2 强制):隐藏集合按 dataKey 记录,Line 传 hide 保留图例项
   const [hiddenKeys, setHiddenKeys] = useState<Set<string>>(new Set());
   const toggleSeries = (key: string) => {
@@ -143,6 +143,7 @@ export function TrendLineChart({
         content={
           <InteractiveLegend
             context={context}
+            colors={colors.series}
             hiddenKeys={hiddenKeys}
             onToggle={toggleSeries}
             series={series}

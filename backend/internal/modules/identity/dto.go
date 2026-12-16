@@ -290,13 +290,6 @@ type BatchAccountIDsRequest struct {
 	AccountIDs []ids.ID `json:"account_ids"`
 }
 
-type ImportPreviewRequest struct {
-	TargetType  int16
-	FileName    string
-	ContentType string
-	Content     []byte
-}
-
 type ImportCommitRequest struct {
 	PreviewID ids.ID `json:"preview_id"`
 }
@@ -357,13 +350,6 @@ type SSOConfigRequest struct {
 type LDAPLoginRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
-}
-
-// TenantLogoUploadRequest 描述 API 层已读取并校验大小后的校徽文件。
-type TenantLogoUploadRequest struct {
-	FileName    string
-	ContentType string
-	Content     []byte
 }
 
 // TenantBrandDTO 是登录页面读取的学校品牌信息。

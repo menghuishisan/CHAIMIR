@@ -46,7 +46,6 @@ type Lesson struct {
 }
 
 type CourseMember struct {
-	TenantID  int64
 	CourseID  int64
 	StudentID int64
 	JoinedAt  time.Time

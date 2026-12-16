@@ -4,8 +4,8 @@ package teaching
 import (
 	"context"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
-	"chaimir/pkg/apperr"
 )
 
 // writeAudit 写入 M1 共享 audit_log,禁止 M6 自建审计表。

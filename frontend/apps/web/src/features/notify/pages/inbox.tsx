@@ -1,7 +1,7 @@
 // 租户用户的消息、公告与提醒设置；与顶栏共享未读刷新。
 
 import { useCallback, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router'
+import { Link } from 'react-router'
 import { Bell, CheckCheck, Inbox, Lock, Megaphone, Settings2, Trash2 } from 'lucide-react'
 import type { Announcement, Notification, NotificationPreference } from '@chaimir/api-client'
 import {
@@ -9,12 +9,12 @@ import {
   Button,
   Callout,
   cn,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
   Icon,
   IconButton,
   PageHeader,
@@ -34,8 +34,9 @@ import { useNotificationInbox } from '../NotificationInboxProvider'
 import { ResourceError, ResourceState } from '../../../components/ResourceState'
 import { useAsyncResource, usePagedResource, usePageLocation, useUrlState, type PagedResourceState } from '../../../hooks'
 import { facetCount, facetSum } from '../../../utils/facets'
+import { calendarDayDiff } from '../../../utils/dateInput'
 import { formatDateTime, formatRelativeOccurrence } from '../../../utils/formatters'
-import { safeInternalNavigation } from '../../../utils/safeNavigation'
+import { safeInternalNavigation } from '../../../utils/browserUrl'
 import { FORCED_PREFERENCE_HINT, announcementScopeLabel, notificationTypeLabel } from '../../../utils/labels/notify'
 import { userFacingErrorMessage } from '../../../utils/userFacingError'
 
@@ -128,17 +129,17 @@ export default function NotificationInboxPage() {
         </Tabs>
       </div>
 
-      <Drawer open={settingsOpen} onOpenChange={setSettingsOpen}>
-        <DrawerContent>
-          <DrawerHeader>
-            <DrawerTitle>提醒设置</DrawerTitle>
-            <DrawerDescription>关掉不想收到的提醒类型。</DrawerDescription>
-          </DrawerHeader>
-          <DrawerBody>
+      <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+        <DialogContent variant="right">
+          <DialogHeader>
+            <DialogTitle>提醒设置</DialogTitle>
+            <DialogDescription>关掉不想收到的提醒类型。</DialogDescription>
+          </DialogHeader>
+          <DialogBody>
             <PreferenceList />
-          </DrawerBody>
-        </DrawerContent>
-      </Drawer>
+          </DialogBody>
+        </DialogContent>
+      </Dialog>
     </PageScaffold>
   )
 }
@@ -147,8 +148,7 @@ export default function NotificationInboxPage() {
 function dayLabel(value: string, now: Date): string {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return '时间未知'
-  const startOf = (input: Date) => new Date(input.getFullYear(), input.getMonth(), input.getDate()).getTime()
-  const days = Math.round((startOf(now) - startOf(date)) / 86_400_000)
+  const days = calendarDayDiff(date, now)
   if (days === 0) return '今天'
   if (days === 1) return '昨天'
   return date.getFullYear() === now.getFullYear()
@@ -160,33 +160,13 @@ function dayLabel(value: string, now: Date): string {
  * MessageList 站内消息:分段「全部 / 未读」+ 按天分组的列表行 + 分页。
  */
 function MessageList({ filter, onFilterChange }: { filter: string; onFilterChange: (value: string) => void }) {
-  const navigate = useNavigate()
-  const { markRead, messageRevision, remove } = useNotificationInbox()
+  const { markOpened, messageRevision, remove } = useNotificationInbox()
   const [expandedId, setExpandedId] = useState<string>()
   const [actionError, setActionError] = useState<string>()
   const notifications = usePagedResource<Notification>(
     (params) => api.notify.getNotifications({ is_read: filter === 'unread' ? false : undefined, ...params }),
     [filter],
     { urlPageKey: 'page', refreshKey: messageRevision },
-  )
-
-  /** openMessage 标为已读;有站内链接的跳转,没有的就地展开或收起全文 */
-  const openMessage = useCallback(
-    async (item: Notification) => {
-      setActionError(undefined)
-      if (!item.is_read) {
-        try {
-          await markRead(item.id)
-        } catch (error) {
-          setActionError(userFacingErrorMessage(error, '标记已读没有成功,请稍后重试。'))
-          return
-        }
-      }
-      const link = safeInternalNavigation(item.link)
-      if (link) navigate(link)
-      else setExpandedId((current) => (current === item.id ? undefined : item.id))
-    },
-    [markRead, navigate],
   )
 
   const removeMessage = useCallback(async (item: Notification) => {
@@ -255,7 +235,8 @@ function MessageList({ filter, onFilterChange }: { filter: string; onFilterChang
                     <MessageRow
                       item={item}
                       expanded={expandedId === item.id}
-                      onOpen={() => void openMessage(item)}
+                      onRead={() => markOpened(item)}
+                      onToggle={() => setExpandedId((current) => current === item.id ? undefined : item.id)}
                       onRemove={() => void removeMessage(item)}
                     />
                   </li>
@@ -263,14 +244,9 @@ function MessageList({ filter, onFilterChange }: { filter: string; onFilterChang
               </ul>
             </section>
           ))}
-          <Pagination
-            page={notifications.page}
-            pageSize={notifications.pageSize}
-            total={notifications.total}
-            onPageChange={notifications.setPage}
-          />
         </>
       )}
+      <Pagination {...notifications.pagination} label="站内消息分页" />
     </div>
   )
 }
@@ -279,35 +255,45 @@ function MessageList({ filter, onFilterChange }: { filter: string; onFilterChang
 function MessageRow({
   item,
   expanded,
-  onOpen,
+  onRead,
+  onToggle,
   onRemove,
 }: {
   item: Notification
   expanded: boolean
-  onOpen: () => void
+  onRead: () => void
+  onToggle: () => void
   onRemove: () => void
 }) {
-  const hasLink = Boolean(safeInternalNavigation(item.link))
+  const link = safeInternalNavigation(item.link)
+  const classes = "row-hit min-w-0 flex-1 text-left"
+  const content = (
+    <>
+      <span className={cn('block truncate text-base', item.is_read ? 'text-ink' : 'font-semibold text-ink')}>
+        {item.title}
+        {!item.is_read ? <span className="sr-only">(未读)</span> : null}
+      </span>
+      <span className={cn('mt-0.5 block text-sm text-ink-sub', expanded ? 'whitespace-pre-wrap' : 'truncate')}>
+        {notificationTypeLabel(item.type)} · {item.content}
+      </span>
+    </>
+  )
   return (
     <div className="group relative flex items-start gap-3 px-4 py-3 transition-colors duration-fast hover:bg-surface-hover">
       <span
         aria-hidden="true"
         className={cn('mt-2 size-2 shrink-0 rounded-full', item.is_read ? 'bg-transparent' : 'bg-primary')}
       />
-      <button
-        type="button"
-        onClick={onOpen}
-        aria-expanded={hasLink ? undefined : expanded}
-        className="min-w-0 flex-1 text-left outline-hidden before:absolute before:inset-0 focus-visible:before:outline-2 focus-visible:before:-outline-offset-2 focus-visible:before:outline-accent"
-      >
-        <span className={cn('block truncate text-base', item.is_read ? 'text-ink' : 'font-semibold text-ink')}>
-          {item.title}
-          {!item.is_read ? <span className="sr-only">(未读)</span> : null}
-        </span>
-        <span className={cn('mt-0.5 block text-sm text-ink-sub', expanded ? 'whitespace-pre-wrap' : 'truncate')}>
-          {notificationTypeLabel(item.type)} · {item.content}
-        </span>
-      </button>
+      {link ? (
+        <Link to={link} onClick={onRead} className={classes}>{content}</Link>
+      ) : (
+        <button type="button" aria-expanded={expanded} className={classes} onClick={() => {
+          onRead()
+          onToggle()
+        }}>
+          {content}
+        </button>
+      )}
       <span className="flex shrink-0 items-center gap-1">
         <time dateTime={item.created_at} title={formatDateTime(item.created_at)} className="text-xs text-ink-sub">
           {formatRelativeOccurrence(item.created_at)}
@@ -370,7 +356,7 @@ function AnnouncementList({ announcements }: { announcements: PagedResourceState
                       type="button"
                       aria-expanded={expanded}
                       onClick={() => void toggle(announcement)}
-                      className="flex w-full items-start gap-3 text-left outline-hidden before:absolute before:inset-0 focus-visible:before:outline-2 focus-visible:before:-outline-offset-2 focus-visible:before:outline-accent"
+                      className="row-hit flex w-full items-start gap-3 text-left"
                     >
                       <span
                         aria-hidden="true"
@@ -400,15 +386,10 @@ function AnnouncementList({ announcements }: { announcements: PagedResourceState
                 )
               })}
             </ul>
-            <Pagination
-              page={announcements.page}
-              pageSize={announcements.pageSize}
-              total={announcements.total}
-              onPageChange={announcements.setPage}
-            />
           </>
         )}
       </ResourceState>
+      <Pagination {...announcements.pagination} label="收件箱公告分页" />
     </div>
   )
 }

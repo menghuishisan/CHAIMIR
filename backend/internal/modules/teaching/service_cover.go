@@ -9,12 +9,12 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 )
 
 // 文件名由实际内容类型决定，上传编号负责隔离不同表单。
@@ -25,7 +25,7 @@ var coverCanonicalNames = map[string]string{
 }
 
 // UploadCourseCover 校验封面并写入上传教师的暂存位,只返回对象引用,不改课程记录。
-func (s *Service) UploadCourseCover(ctx context.Context, req CourseCoverUploadRequest) (CourseCoverUploadDTO, error) {
+func (s *Service) UploadCourseCover(ctx context.Context, req upload.File) (CourseCoverUploadDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return CourseCoverUploadDTO{}, err

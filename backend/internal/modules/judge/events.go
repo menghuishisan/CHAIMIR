@@ -6,8 +6,8 @@ import (
 	"fmt"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/eventbus"
-	"chaimir/pkg/apperr"
 )
 
 // RegisterEventSubscriptions 注册判题目录对运行时自检结果的唯一刷新入口。

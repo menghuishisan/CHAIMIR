@@ -11,11 +11,10 @@ import (
 	"chaimir/pkg/jsonvalue"
 	"time"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/teaching/internal/sqlcgen"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -315,7 +314,7 @@ func (s *txStore) SetCourseGradesLock(ctx context.Context, tenantID, courseID in
 
 // CreateTeachingGradeEventOutbox 在成绩写入事务内保存成绩变更事件。
 func (s *txStore) CreateTeachingGradeEventOutbox(ctx context.Context, tenantID, courseID, studentID int64, traceID string, updatedAt time.Time) (TeachingGradeEventOutbox, error) {
-	row, err := s.q.CreateTeachingGradeEventOutbox(ctx, sqlcgen.CreateTeachingGradeEventOutboxParams{TenantID: tenantID, CourseID: courseID, StudentID: studentID, TraceID: traceID, EventUpdatedAt: timex.RequiredTimestamptz(updatedAt)})
+	row, err := s.q.CreateTeachingGradeEventOutbox(ctx, sqlcgen.CreateTeachingGradeEventOutboxParams{TenantID: tenantID, CourseID: courseID, StudentID: studentID, TraceID: traceID, EventUpdatedAt: pgtypex.RequiredTimestamptz(updatedAt)})
 	if err != nil {
 		return TeachingGradeEventOutbox{}, err
 	}
@@ -324,7 +323,7 @@ func (s *txStore) CreateTeachingGradeEventOutbox(ctx context.Context, tenantID, 
 
 // ClaimPendingTeachingGradeEventOutbox 跨租户领取待发布或失败待重试的成绩事件。
 func (s *txStore) ClaimPendingTeachingGradeEventOutbox(ctx context.Context, limit int32, staleBefore time.Time, leaseToken string, leaseUntil time.Time) ([]TeachingGradeEventOutbox, error) {
-	rows, err := s.q.ClaimPendingTeachingGradeEventOutbox(ctx, sqlcgen.ClaimPendingTeachingGradeEventOutboxParams{LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil), StaleBefore: timex.RequiredTimestamptz(staleBefore), PageLimit: limit})
+	rows, err := s.q.ClaimPendingTeachingGradeEventOutbox(ctx, sqlcgen.ClaimPendingTeachingGradeEventOutboxParams{LeaseToken: leaseToken, LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil), StaleBefore: pgtypex.RequiredTimestamptz(staleBefore), PageLimit: limit})
 	if err != nil {
 		return nil, err
 	}

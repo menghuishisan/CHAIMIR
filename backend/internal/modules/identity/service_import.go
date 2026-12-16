@@ -14,13 +14,13 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
 	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
@@ -28,30 +28,48 @@ import (
 )
 
 const (
+	importSheetAccounts      = "accounts"
 	importTemplateFormatCSV  = "csv"
 	importTemplateFormatXLSX = "xlsx"
-	importSheetAccounts      = "accounts"
 )
 
-// ImportTemplate 生成账号导入模板文件,默认 Excel,也支持文档声明的 CSV。
-func (s *Service) ImportTemplate(targetType int16, format string) (ImportTemplateFile, error) {
-	normalizedFormat := strings.ToLower(strings.TrimSpace(format))
-	if normalizedFormat == "" {
-		normalizedFormat = importTemplateFormatXLSX
-	}
-	records, filePrefix, err := importTemplateRecords(targetType)
-	if err != nil {
-		return ImportTemplateFile{}, err
-	}
-	switch normalizedFormat {
-	case importTemplateFormatCSV:
-		content, err := encodeImportCSV(records)
-		if err != nil {
-			return ImportTemplateFile{}, err
+func importTemplate(targetType int16, format string) (ImportTemplateFile, error) {
+	var records [][]string
+	var filePrefix string
+	sheetName := importSheetAccounts
+	switch targetType {
+	case ImportTargetTeacher:
+		filePrefix = "teacher_import_template"
+		records = [][]string{
+			{"phone", "name", "no", "org_id", "title", "initial_password"},
+			{"13800000000", "张老师", "T001", "1001", "讲师", ""},
 		}
-		return ImportTemplateFile{FileName: filePrefix + ".csv", ContentType: "text/csv; charset=utf-8", Content: content}, nil
-	case importTemplateFormatXLSX:
-		content, err := encodeNamedXLSX(importSheetAccounts, records)
+	case ImportTargetStudent:
+		filePrefix = "student_import_template"
+		records = [][]string{
+			{"phone", "name", "no", "org_id", "initial_password"},
+			{"13800000001", "张三", "20240001", "2001", ""},
+		}
+	case ImportTargetOrg:
+		filePrefix, sheetName = "org_import_template", importSheetOrg
+		records = [][]string{
+			{"kind", "name", "code_or_parent_id", "enrollment_year"},
+			{"department", "计算机学院", "CS", ""},
+			{"major", "区块链工程", "1001", ""},
+			{"class", "区块链 2024-1 班", "2001", "2024"},
+		}
+	default:
+		return ImportTemplateFile{}, apperr.ErrIdentityImportTypeInvalid
+	}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case importTemplateFormatCSV:
+		var buf bytes.Buffer
+		if err := csv.NewWriter(&buf).WriteAll(records); err != nil {
+			return ImportTemplateFile{}, apperr.ErrInternal.WithCause(err)
+		}
+		return ImportTemplateFile{FileName: filePrefix + ".csv", ContentType: "text/csv; charset=utf-8", Content: buf.Bytes()}, nil
+	case "", importTemplateFormatXLSX:
+		content, err := encodeNamedXLSX(sheetName, records)
 		if err != nil {
 			return ImportTemplateFile{}, err
 		}
@@ -59,34 +77,6 @@ func (s *Service) ImportTemplate(targetType int16, format string) (ImportTemplat
 	default:
 		return ImportTemplateFile{}, apperr.ErrIdentityImportFormatInvalid
 	}
-}
-
-// importTemplateRecords 返回不同导入目标的模板表头和示例行。
-func importTemplateRecords(targetType int16) ([][]string, string, error) {
-	switch targetType {
-	case ImportTargetTeacher:
-		return [][]string{
-			{"phone", "name", "no", "org_id", "title", "initial_password"},
-			{"13800000000", "张老师", "T001", "1001", "讲师", ""},
-		}, "teacher_import_template", nil
-	case ImportTargetStudent:
-		return [][]string{
-			{"phone", "name", "no", "org_id", "initial_password"},
-			{"13800000001", "张三", "20240001", "2001", ""},
-		}, "student_import_template", nil
-	default:
-		return nil, "", apperr.ErrIdentityImportTypeInvalid
-	}
-}
-
-// encodeImportCSV 使用标准库生成 CSV 模板,避免手写转义遗漏。
-func encodeImportCSV(records [][]string) ([]byte, error) {
-	var buf bytes.Buffer
-	writer := csv.NewWriter(&buf)
-	if err := writer.WriteAll(records); err != nil {
-		return nil, apperr.ErrInternal.WithCause(err)
-	}
-	return buf.Bytes(), nil
 }
 
 // encodeNamedXLSX 使用指定工作表名生成账号与组织导入模板。
@@ -102,14 +92,8 @@ func encodeNamedXLSX(sheetName string, records [][]string) (content []byte, err 
 		return nil, apperr.ErrInternal.WithCause(err)
 	}
 	for rowIndex, record := range records {
-		for colIndex, value := range record {
-			cell, err := excelize.CoordinatesToCellName(colIndex+1, rowIndex+1)
-			if err != nil {
-				return nil, apperr.ErrInternal.WithCause(err)
-			}
-			if err := workbook.SetCellValue(sheetName, cell, value); err != nil {
-				return nil, apperr.ErrInternal.WithCause(err)
-			}
+		if err := workbook.SetSheetRow(sheetName, fmt.Sprintf("A%d", rowIndex+1), &record); err != nil {
+			return nil, apperr.ErrInternal.WithCause(err)
 		}
 	}
 	var buf bytes.Buffer
@@ -134,15 +118,15 @@ type importRow struct {
 }
 
 // PreviewAccountImport 解析上传文件并把预览行和校验结果持久化到 import_batch。
-func (s *Service) PreviewAccountImport(ctx context.Context, req ImportPreviewRequest) (ImportPreviewResponse, error) {
+func (s *Service) PreviewAccountImport(ctx context.Context, targetType int16, req upload.File) (ImportPreviewResponse, error) {
 	id, err := requireTenantRole(ctx, s, contracts.RoleSchoolAdmin)
 	if err != nil {
 		return ImportPreviewResponse{}, err
 	}
-	if req.TargetType != ImportTargetTeacher && req.TargetType != ImportTargetStudent {
+	if targetType != ImportTargetTeacher && targetType != ImportTargetStudent {
 		return ImportPreviewResponse{}, apperr.ErrIdentityImportTypeInvalid
 	}
-	rows, results, err := s.parseImportFile(ctx, req.Content, req.FileName, req.ContentType, req.TargetType)
+	rows, results, err := s.parseImportFile(ctx, req.Content, req.FileName, req.ContentType, targetType)
 	if err != nil {
 		return ImportPreviewResponse{}, err
 	}
@@ -167,7 +151,7 @@ func (s *Service) PreviewAccountImport(ctx context.Context, req ImportPreviewReq
 			ID:            previewID,
 			TenantID:      id.TenantID,
 			OperatorID:    id.AccountID,
-			TargetType:    req.TargetType,
+			TargetType:    targetType,
 			FileName:      req.FileName,
 			Rows:          rowsJSON,
 			PreviewResult: resultJSON,
@@ -320,7 +304,7 @@ func (s *Service) applyAccountImportOpeningRules(ctx context.Context, tenantID i
 			}
 			seenNo[no] = rows[i].Line
 			existing, err := tx.GetAccountByNo(ctx, no)
-			if err != nil && !db.IsNoRows(err) {
+			if err != nil && !storeerr.IsMissing(err) {
 				return err
 			}
 			if err == nil && existing.ID > 0 {
@@ -379,7 +363,7 @@ func accountImportOrgExists(ctx context.Context, tx TxStore, tenantID int64, row
 	if err == nil {
 		return true, nil
 	}
-	if _, ok := apperr.As(err); ok {
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
 		return false, nil
 	}
 	return false, err

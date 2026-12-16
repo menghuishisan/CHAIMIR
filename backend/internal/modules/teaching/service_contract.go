@@ -5,7 +5,6 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
 )
 
 // GetCourse 实现 M6 对 M11 的课程归属只读契约。
@@ -69,16 +68,15 @@ func (s *Service) GetCourseGrade(ctx context.Context, tenantID, courseID, studen
 
 // IsCourseMember 实现 M6 对 M11 的课程成员只读契约。
 func (s *Service) IsCourseMember(ctx context.Context, tenantID, courseID, studentID int64) (bool, error) {
-	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		_, err := tx.GetCourseMember(ctx, tenantID, courseID, studentID)
+	var member bool
+	if err := s.store.TenantReadTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		var err error
+		member, err = tx.IsCourseMember(ctx, tenantID, courseID, studentID)
 		return err
 	}); err != nil {
-		if db.IsNoRows(err) {
-			return false, nil
-		}
 		return false, mapCourseError(err)
 	}
-	return true, nil
+	return member, nil
 }
 
 // ListCourseGrades 实现 M6 对 M11 的只读成绩契约。

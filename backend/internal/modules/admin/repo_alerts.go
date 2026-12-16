@@ -9,7 +9,6 @@ import (
 	"chaimir/internal/modules/admin/internal/sqlcgen"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
 	"chaimir/pkg/textx"
 )
 
@@ -70,18 +69,18 @@ func nextAlertEvaluation(state sqlcgen.AlertEvaluation, o AlertObservation) (*sq
 	if err := validateAlertCondition(o.Rule.Metric, o.Rule.Condition); err != nil {
 		return nil, false, err
 	}
-	last := timex.FromTimestamptz(state.ObservedAt)
+	last := pgtypex.FromTimestamptz(state.ObservedAt)
 	if state.Revision > o.Rule.revision || (state.Revision == o.Rule.revision && !o.At.After(last)) {
 		return nil, false, nil
 	}
-	next := &sqlcgen.SaveAlertEvaluationParams{RuleID: o.Rule.ID.Int64(), TenantID: o.TenantID, Revision: o.Rule.revision, ObservedAt: timex.RequiredTimestamptz(o.At), BreachSince: state.BreachSince, Fired: state.Fired}
+	next := &sqlcgen.SaveAlertEvaluationParams{RuleID: o.Rule.ID.Int64(), TenantID: o.TenantID, Revision: o.Rule.revision, ObservedAt: pgtypex.RequiredTimestamptz(o.At), BreachSince: state.BreachSince, Fired: state.Fired}
 	if state.Revision != o.Rule.revision {
-		next.BreachSince = timex.Timestamptz(time.Time{})
+		next.BreachSince = pgtypex.Timestamptz(time.Time{})
 		next.Fired = false
 	}
 	if o.Missing {
 		if !next.Fired {
-			next.BreachSince = timex.Timestamptz(time.Time{})
+			next.BreachSince = pgtypex.Timestamptz(time.Time{})
 		}
 		return next, false, nil
 	}
@@ -89,28 +88,28 @@ func nextAlertEvaluation(state sqlcgen.AlertEvaluation, o AlertObservation) (*sq
 	operator := o.Rule.Condition.Operator
 	breach := operator == "gt" && o.Value > threshold || operator == "gte" && o.Value >= threshold || operator == "lt" && o.Value < threshold || operator == "lte" && o.Value <= threshold
 	if !breach {
-		next.BreachSince = timex.Timestamptz(time.Time{})
+		next.BreachSince = pgtypex.Timestamptz(time.Time{})
 		next.Fired = false
 		return next, false, nil
 	}
 	if !next.BreachSince.Valid || (!next.Fired && o.At.Sub(last) > o.MaxGap) {
-		next.BreachSince = timex.RequiredTimestamptz(o.At)
+		next.BreachSince = pgtypex.RequiredTimestamptz(o.At)
 	}
 	duration := time.Duration(o.Rule.Condition.DurationSeconds) * time.Second
-	fire := !next.Fired && o.At.Sub(timex.FromTimestamptz(next.BreachSince)) >= duration
+	fire := !next.Fired && o.At.Sub(pgtypex.FromTimestamptz(next.BreachSince)) >= duration
 	next.Fired = next.Fired || fire
 	return next, fire, nil
 }
 
 // ClaimAlertNotifications 使用跳过锁定行的批量领取，租约过期后可重试。
 func (t *txStore) ClaimAlertNotifications(ctx context.Context, limit, attempts int32, token int64, until time.Time) ([]AlertNotification, error) {
-	rows, err := t.q.ClaimAlertNotifications(ctx, sqlcgen.ClaimAlertNotificationsParams{BatchSize: limit, MaxAttempts: attempts, LeaseToken: token, LeaseUntil: timex.RequiredTimestamptz(until)})
+	rows, err := t.q.ClaimAlertNotifications(ctx, sqlcgen.ClaimAlertNotificationsParams{BatchSize: limit, MaxAttempts: attempts, LeaseToken: token, LeaseUntil: pgtypex.RequiredTimestamptz(until)})
 	if err != nil {
 		return nil, err
 	}
 	out := make([]AlertNotification, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, AlertNotification{ID: row.ID, TenantID: pgtypex.Int8Value(row.TenantID), LeaseToken: row.NotifyLeaseToken, Message: row.Message, CreatedAt: timex.FromTimestamptz(row.TriggeredAt)})
+		out = append(out, AlertNotification{ID: row.ID, TenantID: pgtypex.Int8Value(row.TenantID), LeaseToken: row.NotifyLeaseToken, Message: row.Message, CreatedAt: pgtypex.FromTimestamptz(row.TriggeredAt)})
 	}
 	return out, nil
 }

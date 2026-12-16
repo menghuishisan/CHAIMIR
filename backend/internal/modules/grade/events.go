@@ -5,8 +5,8 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/eventbus"
-	"chaimir/pkg/apperr"
 )
 
 // SubscribeEvents 注册 M11 事件订阅。

@@ -20,14 +20,16 @@ body {
   text-rendering: optimizeLegibility;
 }
 
-/* 焦点可见(§3.2):全局 focus-visible 焦点环,绝不裸 outline:none */
-:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-  border-radius: var(--radius-sm);
-}
-:focus:not(:focus-visible) {
-  outline: none;
+/* 让控件的内轮廓与整卡/整行替代轮廓优先于默认样式。 */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+
+  :focus:not(:focus-visible) {
+    outline: none;
+  }
 }
 
 /* 文字选中:玉色浅底 */

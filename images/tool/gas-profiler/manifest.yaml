@@ -26,6 +26,7 @@ upstream:
     - busybox=1.37.0-r32
     - busybox-binsh=1.37.0-r32
     - ssl_client=1.37.0-r32
+    - sqlite-libs=3.54.1-r0
     - libuuid=2.42.3-r1
     - libcrypto3=3.5.10-r0
     - libssl3=3.5.10-r0
@@ -92,16 +93,14 @@ selftest:
       command:
         - python
         - -c
-        - |
-          import json, subprocess
-          def run(payload):
-              return subprocess.run(["gas-profiler"], input=json.dumps(payload), capture_output=True, text=True)
-          receipt = {"gasUsed": "0x5208"}
-          result = {"receipt": receipt}
-          assert json.loads(run(result).stdout)["total"] == 21000
-          assert json.loads(run([receipt, result]).stdout)["count"] == 2
-          invalid = run([result, {"receipt": None}])
-          assert invalid.returncode != 0 and not invalid.stdout
+        - >-
+          import json, subprocess;
+          run=lambda payload: subprocess.run(["gas-profiler"], input=json.dumps(payload), capture_output=True, text=True);
+          receipt=dict(gasUsed="0x5208"); result=dict(receipt=receipt);
+          assert json.loads(run(result).stdout)["total"]==21000;
+          assert json.loads(run([receipt,result]).stdout)["count"]==2;
+          invalid=run([result,dict(receipt=None)]);
+          assert invalid.returncode!=0 and not invalid.stdout
 supply_chain:
   sbom: true
   trivy_required: true

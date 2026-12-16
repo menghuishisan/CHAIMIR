@@ -15,9 +15,9 @@ import (
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/textx"
 )

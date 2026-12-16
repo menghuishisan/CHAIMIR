@@ -2,10 +2,9 @@
 package identity
 
 import (
-	"time"
-
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
+	"chaimir/internal/platform/response"
 
 	"github.com/gin-gonic/gin"
 )
@@ -16,10 +15,10 @@ type platformAPI struct {
 }
 
 // registerPlatformRoutes 注册平台管理员入口路由。
-func registerPlatformRoutes(r gin.IRouter, svc *Service, authn *auth.Manager) {
+func registerPlatformRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, rateLimit gin.HandlerFunc) {
 	api := platformAPI{svc: svc}
 	g := r.Group("/platform")
-	g.POST("/applications", httpx.RateLimitMiddleware(svc.redis, "identity:application-rate", svc.cfg.ApplicationRateMax, time.Duration(svc.cfg.ApplicationRateWindowSeconds)*time.Second), api.createApplication)
+	g.POST("/applications", rateLimit, api.createApplication)
 	g.GET("/applications", authn.Middleware(), auth.RequirePlatformIdentity(), api.listApplications)
 	g.GET("/applications/:id", authn.Middleware(), auth.RequirePlatformIdentity(), api.getApplication)
 	g.POST("/applications/:id/approve", authn.Middleware(), auth.RequirePlatformIdentity(), api.approveApplication)
@@ -37,7 +36,7 @@ func (a platformAPI) getApplication(c *gin.Context) {
 	}
 	out, err := a.svc.GetApplicationByPlatform(c.Request.Context(), id)
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	httpx.Write(c, ToTenantApplicationDTO(out), nil)
@@ -51,7 +50,7 @@ func (a platformAPI) createApplication(c *gin.Context) {
 	}
 	out, err := a.svc.CreateApplication(c.Request.Context(), req)
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	httpx.Write(c, ToTenantApplicationDTO(out), nil)
@@ -59,13 +58,13 @@ func (a platformAPI) createApplication(c *gin.Context) {
 
 // listApplications 读取平台入驻申请列表,状态过滤仅在 service/repo 中使用。
 func (a platformAPI) listApplications(c *gin.Context) {
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Min: 0, Max: 3, HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", 3)
 	if !ok {
 		return
 	}
 	out, err := a.svc.ListApplicationsByPlatform(c.Request.Context(), status)
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	httpx.Write(c, ToTenantApplicationDTOs(out), nil)
@@ -83,7 +82,7 @@ func (a platformAPI) approveApplication(c *gin.Context) {
 	}
 	tenant, activation, err := a.svc.ApproveApplication(c.Request.Context(), id, req)
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	httpx.Write(c, TenantApprovalResponse{Tenant: tenant, ActivationCode: activation}, nil)
@@ -99,11 +98,7 @@ func (a platformAPI) rejectApplication(c *gin.Context) {
 	if !httpx.BindJSON(c, &req) {
 		return
 	}
-	if err := a.svc.RejectApplication(c.Request.Context(), id, req.Reason); err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, struct{}{}, nil)
+	httpx.Write(c, struct{}{}, a.svc.RejectApplication(c.Request.Context(), id, req.Reason))
 }
 
 // listTenants 读取平台租户列表,API 层不直接访问 repo。
@@ -113,12 +108,12 @@ func (a platformAPI) listTenants(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(TenantStatusExpired), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", TenantStatusExpired)
 	if !ok {
 		return
 	}
 	out, total, p, s, facets, err := a.svc.ListTenantsByPlatform(c.Request.Context(), status, c.Query("keyword"), page, size)
-	httpx.WritePageWithFacets(c, out, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out, total, p, s, facets, err)
 }
 
 // getTenant 读取单个租户详情,路径 ID 解析失败时返回统一用户向错误。
@@ -128,11 +123,7 @@ func (a platformAPI) getTenant(c *gin.Context) {
 		return
 	}
 	out, err := a.svc.GetTenantByPlatform(c.Request.Context(), id)
-	if err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, out, nil)
+	httpx.Write(c, out, err)
 }
 
 // updateTenant 绑定平台租户状态更新请求,状态机校验由 service 执行。
@@ -146,9 +137,5 @@ func (a platformAPI) updateTenant(c *gin.Context) {
 		return
 	}
 	out, err := a.svc.UpdateTenantStatusByPlatform(c.Request.Context(), id, req)
-	if err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, out, nil)
+	httpx.Write(c, out, err)
 }

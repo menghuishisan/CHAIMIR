@@ -19,13 +19,13 @@ import {
   FormField,
   IconButton,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   SegmentedControl,
   Select,
   Textarea,
@@ -73,7 +73,7 @@ export function WizardStagesStep({ draft, errors, onChange }: WizardStagesStepPr
 
   return (
     <div className="flex flex-col gap-4">
-      {errors.stages ? <Callout tone="danger">{errors.stages}</Callout> : null}
+      {errors.stages ? <Callout tone="danger" tabIndex={-1}>{errors.stages}</Callout> : null}
 
       <Card>
         <CardHeader
@@ -271,7 +271,7 @@ function StageFormModal({ stage, stageNumber, draft, onClose, onSave }: StageFor
     return { value, error: null }
   }, [bindings, simIds])
 
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     title: title.trim() ? null : '请输入阶段名称',
     components: envIds.length === 0 && simIds.length === 0
       ? '请至少启用一个环境或场景,否则这个阶段没有内容'
@@ -284,7 +284,7 @@ function StageFormModal({ stage, stageNumber, draft, onClose, onSave }: StageFor
   }))
 
   const submit = useCallback(() => {
-    if (!validate()) return
+    if (!validateSubmit()) return
 
     const unlock: UnlockCondition | undefined =
       unlockType === 'none'
@@ -316,26 +316,25 @@ function StageFormModal({ stage, stageNumber, draft, onClose, onSave }: StageFor
     title,
     unlockCheckpoint,
     unlockType,
-    validate,
+    validateSubmit,
   ])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="xl">
-        <ModalHeader>
-          <ModalTitle>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="xl">
+        <DialogHeader>
+          <DialogTitle>
             {editing ? `编辑第 ${stageNumber} 阶段` : `添加第 ${stageNumber} 阶段`}
-          </ModalTitle>
-          <ModalDescription>
+          </DialogTitle>
+          <DialogDescription>
             选择这个阶段启用哪些组件、什么条件下解锁,以及是否把上一阶段的判分结果作为参数传入。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <FormField label="阶段名称" htmlFor="stage-title" required error={errors.title}>
             <Input
               id="stage-title"
               value={title}
-              invalid={Boolean(errors.title)}
               onBlur={() => validate(['title'])}
               onChange={(event) => setTitle(event.target.value)}
             />
@@ -354,8 +353,8 @@ function StageFormModal({ stage, stageNumber, draft, onClose, onSave }: StageFor
             />
           </FormField>
 
-          {errors.components ? <Callout tone="danger">{errors.components}</Callout> : null}
-          <FormField label="启用的代码环境" helper="不勾选表示这个阶段不用代码环境">
+          {errors.components ? <Callout tone="danger" tabIndex={-1}>{errors.components}</Callout> : null}
+          <FormField group label="启用的代码环境" helper="不勾选表示这个阶段不用代码环境">
             {draft.components.envs.length === 0 ? (
               <Callout tone="info">上一步还没有配置代码环境。</Callout>
             ) : (
@@ -379,7 +378,7 @@ function StageFormModal({ stage, stageNumber, draft, onClose, onSave }: StageFor
             )}
           </FormField>
 
-          <FormField label="启用的仿真场景" helper="不勾选表示这个阶段不用仿真">
+          <FormField group label="启用的仿真场景" helper="不勾选表示这个阶段不用仿真">
             {draft.components.sims.length === 0 ? (
               <Callout tone="info">上一步还没有配置仿真场景。</Callout>
             ) : (
@@ -403,7 +402,7 @@ function StageFormModal({ stage, stageNumber, draft, onClose, onSave }: StageFor
             )}
           </FormField>
 
-          <FormField label="进入条件" required>
+          <FormField group label="进入条件" required>
             <SegmentedControl
               aria-label="阶段进入条件"
               options={[
@@ -418,12 +417,14 @@ function StageFormModal({ stage, stageNumber, draft, onClose, onSave }: StageFor
 
           {unlockType === 'checkpoint' ? (
             <div className="grid gap-4 rounded-md bg-surface-hover p-4 sm:grid-cols-2">
-              <FormField label="作为条件的检查点" htmlFor="stage-unlock-checkpoint" required error={errors.checkpoint}>
-                {draft.components.checkpoints.length === 0 ? (
+              {draft.components.checkpoints.length === 0 ? (
+                <FormField group label="作为条件的检查点" required error={errors.checkpoint}>
                   <Callout tone="warning">
                     还没有检查点。请先完成第 4 步的检查点配置,再回来设置进入条件。
                   </Callout>
-                ) : (
+                </FormField>
+              ) : (
+                <FormField label="作为条件的检查点" htmlFor="stage-unlock-checkpoint" required error={errors.checkpoint}>
                   <Select
                     id="stage-unlock-checkpoint"
                     options={draft.components.checkpoints.map((checkpoint, index) => ({
@@ -431,13 +432,12 @@ function StageFormModal({ stage, stageNumber, draft, onClose, onSave }: StageFor
                       label: `检查点 ${index + 1} · ${checkpoint.score} 分`,
                     }))}
                     value={unlockCheckpoint}
-                    invalid={Boolean(errors.checkpoint)}
                     onBlur={() => validate(['checkpoint'])}
                     placeholder="选择检查点"
                     onValueChange={setUnlockCheckpoint}
                   />
-                )}
-              </FormField>
+                </FormField>
+              )}
               <FormField
                 label="最低得分"
                 htmlFor="stage-unlock-score"
@@ -449,7 +449,6 @@ function StageFormModal({ stage, stageNumber, draft, onClose, onSave }: StageFor
                   type="number"
                   min="0"
                   value={minScore}
-                  invalid={Boolean(errors.minScore)}
                   onBlur={() => validate(['minScore'])}
                   onChange={(event) => setMinScore(event.target.value)}
                 />
@@ -464,18 +463,18 @@ function StageFormModal({ stage, stageNumber, draft, onClose, onSave }: StageFor
             onChange={setBindings}
           />
 
-          {errors.bindings ? <Callout tone="danger">{errors.bindings}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+          {errors.bindings ? <Callout tone="danger" tabIndex={-1}>{errors.bindings}</Callout> : null}
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" onClick={submit}>
             {editing ? '保存阶段' : '添加阶段'}
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -542,7 +541,12 @@ function ParamBindingsEditor({ draft, bindings, simIds, onChange }: ParamBinding
       {bindings.map((binding, index) => (
         <div key={index} className="flex flex-col gap-3 rounded-md bg-surface-hover p-3">
           <div className="grid gap-3 sm:grid-cols-2">
-            <FormField label="传给哪个仿真场景" htmlFor={`binding-target-${index}`} required>
+            <FormField
+              label="传给哪个仿真场景"
+              htmlFor={`binding-target-${index}`}
+              required
+              helper={componentOptions.length === 0 ? '请先在本阶段启用仿真场景，参数才能传入该场景。' : undefined}
+            >
               <Select
                 id={`binding-target-${index}`}
                 size="sm"
@@ -550,11 +554,6 @@ function ParamBindingsEditor({ draft, bindings, simIds, onChange }: ParamBinding
                 value={binding.target_component}
                 onValueChange={(value) => update(index, { target_component: value })}
               />
-              {componentOptions.length === 0 ? (
-                <p className="mt-1 text-xs text-ink-sub">
-                  请先在本阶段启用仿真场景,参数才能传入该场景。
-                </p>
-              ) : null}
             </FormField>
             <FormField
               label="配置项名称"
@@ -570,7 +569,7 @@ function ParamBindingsEditor({ draft, bindings, simIds, onChange }: ParamBinding
             </FormField>
           </div>
 
-          <FormField label="取值来源" required>
+          <FormField group label="取值来源" required>
             <SegmentedControl
               aria-label="取值来源"
               size="sm"
@@ -587,10 +586,12 @@ function ParamBindingsEditor({ draft, bindings, simIds, onChange }: ParamBinding
 
           {binding.source_type === 'checkpoint' ? (
             <div className="grid gap-3 sm:grid-cols-2">
-              <FormField label="来源检查点" htmlFor={`binding-source-${index}`} required>
-                {draft.components.checkpoints.length === 0 ? (
+              {draft.components.checkpoints.length === 0 ? (
+                <FormField group label="来源检查点" required>
                   <Callout tone="warning">还没有检查点,请先完成第 4 步。</Callout>
-                ) : (
+                </FormField>
+              ) : (
+                <FormField label="来源检查点" htmlFor={`binding-source-${index}`} required>
                   <Select
                     id={`binding-source-${index}`}
                     size="sm"
@@ -601,8 +602,8 @@ function ParamBindingsEditor({ draft, bindings, simIds, onChange }: ParamBinding
                     value={binding.source_ref ?? ''}
                     onValueChange={(value) => update(index, { source_ref: value })}
                   />
-                )}
-              </FormField>
+                </FormField>
+              )}
               <FormField
                 label="提取哪项数据"
                 htmlFor={`binding-path-${index}`}

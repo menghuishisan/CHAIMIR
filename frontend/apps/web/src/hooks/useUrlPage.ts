@@ -1,14 +1,15 @@
 import { useCallback, useEffect } from 'react'
-import { useSearchParams } from 'react-router'
+import { useLocation } from 'react-router'
+import { useRouteSearch } from './useRouteSearch'
 import type { PaginatedResponse } from '@chaimir/api-client'
 import { readPage, writePage } from '../utils/urlQuery'
 
 /** An absent key leaves the address untouched for lists with local page state. */
 export function useUrlPage(key?: string): readonly [number, (page: number) => void] {
-  const [params, setParams] = useSearchParams()
+  const [params, editSearch] = useRouteSearch()
   const setPage = useCallback((page: number) => {
-    if (key) setParams((previous) => writePage(previous, key, page), { replace: true })
-  }, [key, setParams])
+    if (key) editSearch((draft) => writePage(draft, key, page))
+  }, [key, editSearch])
   return [key ? readPage(params, key) : 1, setPage]
 }
 
@@ -18,13 +19,15 @@ export function useConfirmedPage(
   setPage: (page: number) => void,
   result: Pick<PaginatedResponse<unknown>, 'page' | 'size' | 'total'> | null,
 ): number {
+  const { key } = useLocation()
   const page = result === null
     ? requestedPage
     : Math.min(requestedPage, result.page, Math.max(1, Math.ceil(result.total / result.size)))
 
+  // A sibling list may have committed a query change before this correction was applied.
   useEffect(() => {
     if (page !== requestedPage) setPage(page)
-  }, [page, requestedPage, setPage])
+  }, [key, page, requestedPage, setPage])
   return page
 }
 

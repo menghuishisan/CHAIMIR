@@ -6,12 +6,12 @@ import (
 	"path"
 	"strings"
 
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
 )
 
@@ -35,7 +35,7 @@ func (s *Service) CloneItem(ctx context.Context, actor auditActorSnapshot, itemI
 		source, err = tx.GetVisibleItemWithBodyByID(ctx, id.TenantID, itemID)
 		return err
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return ItemSnapshotDTO{}, apperr.ErrContentSharedNotFound
 		}
 		return ItemSnapshotDTO{}, apperr.AsAppError(err)
@@ -87,36 +87,55 @@ func (s *Service) CloneItem(ctx context.Context, actor auditActorSnapshot, itemI
 		}
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error { return s.cleanupAttachments(ctx, copied) })
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, storeerr.ErrCommitOutcomeUnknown), func(ctx context.Context) error { return s.cleanupAttachments(ctx, copied) })
 		return ItemSnapshotDTO{}, apperr.AsAppError(err)
 	}
 	return out, nil
 }
 
-// cloneBodyAttachments 复制正文及隐藏配置中的租户对象，平台素材保留原引用。
+// cloneBodyAttachments 复制正文对象，并让 M2 归档沙箱公共材料。
 func (s *Service) cloneBodyAttachments(ctx context.Context, body map[string]any, sourceTenantID, targetTenantID, targetItemID int64, targetCode, targetVersion string) (map[string]any, []storage.ObjectRef, error) {
 	cloned, err := jsonx.CloneObjectStrict(body)
 	if err != nil {
 		return nil, nil, apperr.ErrContentBodyInvalid.WithCause(err)
 	}
-	var copied []storage.ObjectRef
-	refs := make(map[storage.ObjectRef]string)
-	_, err = storage.RewriteObjectRefs(cloned, func(ref storage.ObjectRef) (string, error) {
-		if err := storage.ValidateDraftObjectRef(ref, sourceTenantID, s.storage.BucketAttach(), s.codeBucket); err != nil {
+	refs := make([]string, 0)
+	seen := make(map[string]struct{})
+	if _, err = storage.RewriteObjectRefs(cloned, func(ref storage.ObjectRef) (string, error) {
+		if err := validateContentObjectRef(ref, sourceTenantID, s.storage.BucketAttach(), s.codeBucket); err != nil {
 			return "", apperr.ErrContentCloneInvalid.WithCause(err)
 		}
-		if strings.HasPrefix(ref.Key, "0/") {
-			return storage.ObjectRefString(ref.Bucket, ref.Key)
+		canonical, err := storage.ObjectRefString(ref.Bucket, ref.Key)
+		if err != nil {
+			return "", apperr.ErrContentCloneInvalid.WithCause(err)
 		}
-		if target, ok := refs[ref]; ok {
+		if _, ok := seen[canonical]; !ok {
+			seen[canonical] = struct{}{}
+			refs = append(refs, canonical)
+		}
+		return canonical, nil
+	}); err != nil {
+		return nil, nil, apperr.AsAppError(err)
+	}
+	materials, err := s.sandboxMaterials.PrepareSandboxPublicMaterials(ctx, sourceTenantID, targetTenantID, refs)
+	if err != nil {
+		return nil, nil, apperr.ErrContentCloneInvalid.WithCause(err)
+	}
+	var copied []storage.ObjectRef
+	copiedRefs := make(map[string]string)
+	if _, err = storage.RewriteObjectRefs(cloned, func(ref storage.ObjectRef) (string, error) {
+		canonical, err := storage.ObjectRefString(ref.Bucket, ref.Key)
+		if err != nil {
+			return "", apperr.ErrContentCloneInvalid.WithCause(err)
+		}
+		if target, ok := materials[canonical]; ok {
 			return target, nil
 		}
-		if storage.PublicMaterialDigest(ref, sourceTenantID, s.storage.BucketAttach()) != "" {
-			dest, err := storage.CopyPublicMaterial(ctx, s.storage, ref, sourceTenantID, targetTenantID, s.storage.BucketAttach(), s.initArchiveMaxBytes)
-			if err == nil {
-				refs[ref] = dest
-			}
-			return dest, err
+		if strings.HasPrefix(ref.Key, "0/") {
+			return canonical, nil
+		}
+		if target, ok := copiedRefs[canonical]; ok {
+			return target, nil
 		}
 		target, object, err := s.copyAttachmentObject(ctx, ref, targetTenantID, targetItemID, targetCode+"-"+targetVersion)
 		if object.Key != "" {
@@ -125,10 +144,9 @@ func (s *Service) cloneBodyAttachments(ctx context.Context, body map[string]any,
 		if err != nil {
 			return "", err
 		}
-		refs[ref] = target
+		copiedRefs[canonical] = target
 		return target, nil
-	})
-	if err != nil {
+	}); err != nil {
 		return nil, copied, apperr.AsAppError(err)
 	}
 	return cloned, copied, nil

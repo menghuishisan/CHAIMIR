@@ -5,11 +5,11 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
 	"chaimir/internal/platform/pagex"
-	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/response"
 
 	"github.com/gin-gonic/gin"
 )
@@ -56,7 +56,7 @@ func (a accountAPI) listAccounts(c *gin.Context) {
 		return
 	}
 	list, total, page, size, facets, err := a.svc.ListAccountsByAdmin(c.Request.Context(), query)
-	httpx.WritePageWithFacets(c, list, total, page, size, facets.Map(), err)
+	httpx.WritePageWithFacets(c, list, total, page, size, facets, err)
 }
 
 // getAccount 读取本校单个账号。
@@ -77,7 +77,7 @@ func (a accountAPI) createAccount(c *gin.Context) {
 	}
 	dto, activation, err := a.svc.CreateAccountByAdmin(c.Request.Context(), req)
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	httpx.Write(c, AccountCreateResponse{Account: dto, ActivationCode: activation}, nil)
@@ -94,11 +94,7 @@ func (a accountAPI) updateAccount(c *gin.Context) {
 		return
 	}
 	out, err := a.svc.UpdateAccountByAdmin(c.Request.Context(), id, req)
-	if err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, out, nil)
+	httpx.Write(c, out, err)
 }
 
 // disableAccount 停用账号并吊销会话。
@@ -132,11 +128,7 @@ func (a accountAPI) updateStatus(c *gin.Context, status int16) {
 	if !ok {
 		return
 	}
-	if err := a.svc.UpdateAccountStatusByAdmin(c.Request.Context(), id, status); err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, struct{}{}, nil)
+	httpx.Write(c, struct{}{}, a.svc.UpdateAccountStatusByAdmin(c.Request.Context(), id, status))
 }
 
 // forceLogout 强制吊销指定账号所有会话。
@@ -145,11 +137,7 @@ func (a accountAPI) forceLogout(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := a.svc.ForceLogoutAccountByAdmin(c.Request.Context(), id); err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, struct{}{}, nil)
+	httpx.Write(c, struct{}{}, a.svc.ForceLogoutAccountByAdmin(c.Request.Context(), id))
 }
 
 // resetPassword 绑定管理员重置密码请求。
@@ -162,11 +150,7 @@ func (a accountAPI) resetPassword(c *gin.Context) {
 	if !httpx.BindJSON(c, &req) {
 		return
 	}
-	if err := a.svc.ResetAccountPasswordByAdmin(c.Request.Context(), id, req); err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, struct{}{}, nil)
+	httpx.Write(c, struct{}{}, a.svc.ResetAccountPasswordByAdmin(c.Request.Context(), id, req))
 }
 
 // grantAdmin 授予教师学校管理员角色。
@@ -175,11 +159,7 @@ func (a accountAPI) grantAdmin(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := a.svc.GrantSchoolAdmin(c.Request.Context(), id); err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, struct{}{}, nil)
+	httpx.Write(c, struct{}{}, a.svc.GrantSchoolAdmin(c.Request.Context(), id))
 }
 
 // revokeAdmin 撤销学校管理员角色。
@@ -188,11 +168,7 @@ func (a accountAPI) revokeAdmin(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := a.svc.RevokeSchoolAdmin(c.Request.Context(), id); err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, struct{}{}, nil)
+	httpx.Write(c, struct{}{}, a.svc.RevokeSchoolAdmin(c.Request.Context(), id))
 }
 
 // batchDisable 批量停用账号。
@@ -211,81 +187,32 @@ func (a accountAPI) batchStatus(c *gin.Context, status int16) {
 	if !httpx.BindJSON(c, &req) {
 		return
 	}
-	if err := a.svc.BatchUpdateAccountStatusByAdmin(c.Request.Context(), req, status); err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, struct{}{}, nil)
+	httpx.Write(c, struct{}{}, a.svc.BatchUpdateAccountStatusByAdmin(c.Request.Context(), req, status))
 }
 
 // importPreview 绑定账号导入预览请求。
 func (a accountAPI) importPreview(c *gin.Context) {
 	targetType, ok := parseImportTarget(c.PostForm("type"))
 	if !ok {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentityImportTypeInvalid)
+		response.Fail(c, apperr.ErrIdentityImportTypeInvalid)
 		return
 	}
-	fileHeader, err := c.FormFile("file")
-	if err != nil {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentityImportContentInvalid.WithCause(err))
+	file, ok := httpx.BindFile(c, a.svc.uploadCfg.ImportMaxBytes, httpx.FileErrors{Invalid: apperr.ErrIdentityImportContentInvalid, TooLarge: apperr.ErrIdentityImportFileTooLarge})
+	if !ok {
 		return
 	}
-	if maxBytes := a.svc.uploadCfg.ImportMaxBytes; maxBytes > 0 && fileHeader.Size > maxBytes {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentityImportFileTooLarge)
-		return
-	}
-	// API 层只做上传边界检查和读取,文件类型与逐行校验交给 service 统一处理。
-	file, err := fileHeader.Open()
-	if err != nil {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentityImportContentInvalid.WithCause(err))
-		return
-	}
-	content, sizeResult, readErr := upload.ReadBounded(file, a.svc.uploadCfg.ImportMaxBytes)
-	closeErr := file.Close()
-	if readErr != nil {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentityImportContentInvalid.WithCause(readErr))
-		return
-	}
-	if sizeResult == upload.SizeTooLarge {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentityImportFileTooLarge)
-		return
-	}
-	if sizeResult == upload.SizeEmpty {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentityImportContentInvalid)
-		return
-	}
-	if closeErr != nil {
-		httpx.Write(c, struct{}{}, apperr.ErrInternal.WithCause(closeErr))
-		return
-	}
-	// 组装最小预览请求,避免 API 层理解导入业务状态机。
-	req := ImportPreviewRequest{
-		TargetType:  targetType,
-		FileName:    fileHeader.Filename,
-		ContentType: fileHeader.Header.Get("Content-Type"),
-		Content:     content,
-	}
-	out, err := a.svc.PreviewAccountImport(c.Request.Context(), req)
-	if err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, out, nil)
+	out, err := a.svc.PreviewAccountImport(c.Request.Context(), targetType, file)
+	httpx.Write(c, out, err)
 }
 
 // importTemplate 绑定模板类型和格式查询参数并返回下载文件。
 func (a accountAPI) importTemplate(c *gin.Context) {
 	targetType, ok := parseImportTarget(c.Query("type"))
 	if !ok {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentityImportTypeInvalid)
+		response.Fail(c, apperr.ErrIdentityImportTypeInvalid)
 		return
 	}
-	tpl, err := a.svc.ImportTemplate(targetType, c.Query("format"))
-	if err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.WriteAttachment(c, tpl.FileName, tpl.ContentType, tpl.Content)
+	writeImportTemplate(c, targetType)
 }
 
 // importCommit 绑定账号导入提交请求。
@@ -295,32 +222,24 @@ func (a accountAPI) importCommit(c *gin.Context) {
 		return
 	}
 	out, err := a.svc.CommitAccountImport(c.Request.Context(), req)
-	if err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, out, nil)
+	httpx.Write(c, out, err)
 }
 
 // importBatches 读取账号导入批次历史。
 func (a accountAPI) importBatches(c *gin.Context) {
 	out, err := a.svc.ListImportBatchesByAdmin(c.Request.Context())
-	if err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, out, nil)
+	httpx.Write(c, out, err)
 }
 
 // bindAccountQuery 解析账号列表过滤和分页查询参数。
 func bindAccountQuery(c *gin.Context) (AccountQuery, bool) {
 	query := AccountQuery{}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Min: 0})
+	status, ok := httpx.QueryInt16(c, "status", AccountStatusArchived)
 	if !ok {
 		return AccountQuery{}, false
 	}
 	query.Status = status
-	baseIdentity, ok := httpx.QueryInt16(c, "role", httpx.QueryIntRule{Min: 0})
+	baseIdentity, ok := httpx.QueryInt16(c, "role", BaseIdentityTeacher)
 	if !ok {
 		return AccountQuery{}, false
 	}

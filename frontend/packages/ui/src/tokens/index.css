@@ -8,3 +8,5 @@
  */
 @import "./theme.css";
 @import "./base.css";
+
+@custom-variant field-invalid (&[aria-invalid]:not([aria-invalid="false"]));

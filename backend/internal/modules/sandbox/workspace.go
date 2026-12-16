@@ -8,9 +8,9 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 
@@ -49,7 +49,7 @@ func (w WorkspaceSpec) adapter() AdapterSpec {
 	components = append(components, w.Archive)
 	pod := w.Workload.Pod
 	pod.Containers = append(append([]workload.ComponentSpec(nil), pod.Containers...), workload.ComponentSpec{Name: w.Archive.Name})
-	return AdapterSpec{WorkspaceDir: w.Directory, VolumeDomains: w.Domains, InfraSidecars: components, Pods: []workload.PodSpec{pod}, WorkspaceOps: w.Workload.Ops, PrivateArchiveOps: w.ArchiveOps}
+	return AdapterSpec{WorkspaceDir: w.Directory, VolumeDomains: w.Domains, InfraSidecars: components, Pods: []workload.PodSpec{pod}}
 }
 
 func workspaceFromSnapshot(snapshot contracts.SandboxCompositionSnapshot) (WorkspaceSpec, error) {
@@ -57,7 +57,7 @@ func workspaceFromSnapshot(snapshot contracts.SandboxCompositionSnapshot) (Works
 	if err := jsonvalue.DecodeKnownFields(snapshot.Workspace, &w); err != nil {
 		return w, err
 	}
-	if _, err := workspaceExecutionFromAdapter(w.adapter()); err != nil {
+	if _, err := w.execution(); err != nil {
 		return WorkspaceSpec{}, err
 	}
 	adapter := w.adapter()
@@ -108,8 +108,9 @@ type workspaceExecution struct {
 	pods      []workload.PodSpec
 }
 
-func workspaceExecutionFromAdapter(adapter AdapterSpec) (workspaceExecution, error) {
-	w := workspaceExecution{directory: adapter.WorkspaceDir, ops: adapter.WorkspaceOps, pods: podTopologyForAdapter(adapter)}
+func (spec WorkspaceSpec) execution() (workspaceExecution, error) {
+	adapter := spec.adapter()
+	w := workspaceExecution{directory: spec.Directory, ops: spec.Workload.Ops, pods: podTopologyForAdapter(adapter)}
 	domain, ok := volumeDomainByName(adapter, VolumeDomainWorkspace)
 	if !ok || !path.IsAbs(w.directory) || w.directory == "/" || path.Clean(w.directory) != w.directory || domain.MountPath != w.directory {
 		return workspaceExecution{}, apperr.ErrSandboxWorkspaceOpsInvalid
@@ -135,11 +136,11 @@ func workspaceExecutionSnapshot(sb Sandbox) (workspaceExecution, error) {
 	if err != nil {
 		return workspaceExecution{}, err
 	}
-	return workspaceExecutionFromAdapter(w.adapter())
+	return w.execution()
 }
 
 func workspaceForPlan(plan CreateSandboxPlan) (workspaceExecution, error) {
-	return workspaceExecutionFromAdapter(plan.Workspace.adapter())
+	return plan.Workspace.execution()
 }
 
 func (w workspaceExecution) terminalTarget(requested string) (string, error) {
@@ -210,14 +211,14 @@ func NewWorkspaceWorkload(imageURL string) WorkspaceWorkload {
 		Pod:        workload.PodSpec{Name: "workspace", Containers: []workload.ComponentSpec{{Name: student.Name}, {Name: initializer.Name}}},
 		Ops: WorkspaceOps{
 			ExecTarget: "workspace/student-shell", ScriptExecTarget: "workspace/init-script",
-			CleanWorkspace: command("clean", "{{workspace}}"),
-			ReadFile:       command("read", "{{workspace}}", "{{path}}"),
-			WriteFile:      command("write", "{{workspace}}", "{{path}}"),
-			ListFiles:      command("list", "{{workspace}}", "{{path}}"),
-			PackTar:        command("pack", "{{workspace}}", "{{path}}"),
-			UnpackTar:      command("unpack", "{{workspace}}", "{{path}}"),
-			RunScript:      command("run", "{{workspace}}", "{{workspace}}"),
-			Terminal:       command("terminal", "{{workspace}}"), Selftest: command("selftest"),
+			PrepareWorkspace: command("prepare", "{{workspace}}"),
+			ReadFile:         command("read", "{{workspace}}", "{{path}}"),
+			WriteFile:        command("write", "{{workspace}}", "{{path}}"),
+			ListFiles:        command("list", "{{workspace}}", "{{path}}"),
+			PackTar:          command("pack", "{{workspace}}", "{{path}}"),
+			UnpackTar:        command("unpack", "{{workspace}}", "{{path}}"),
+			RunScript:        command("run", "{{workspace}}", "{{workspace}}"),
+			Terminal:         command("terminal", "{{workspace}}"), Selftest: command("selftest"),
 		},
 	}
 }

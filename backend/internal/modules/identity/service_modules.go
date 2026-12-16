@@ -6,8 +6,8 @@ import (
 	"slices"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // enabledTenantModules 校验启用集合并按协议顺序返回独立快照。

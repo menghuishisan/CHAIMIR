@@ -1,6 +1,6 @@
-// env.mjs 是本地联调脚本的唯一环境变量入口。
-// 它按后端启动脚本完全一致的顺序加载同一批环境文件，
-// 保证短信 mock、探活脚本与后端进程读到的是同一份配置，杜绝各自定义默认值造成的漂移。
+// env.mjs 是短信联调探活的环境配置入口。
+// 非敏感运行项从 deploy/config/chaimir.env 读取，短信令牌从独立 Secret 源读取，
+// 不依赖应用目录里的环境文件副本。
 
 import fs from 'node:fs'
 import path from 'node:path'
@@ -9,11 +9,9 @@ import { fileURLToPath } from 'node:url'
 // 仓库根目录由脚本自身位置推导，避免调用方传入的工作目录影响解析结果。
 export const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 
-// 环境文件加载顺序与 backend 启动脚本一致：后加载的文件覆盖先加载的同名键，
-// 因此密钥类配置以 deploy/config/secret.env 为准。
+// 非敏感运行配置与密钥分别从部署配置和 Secret 源读取，不依赖应用目录里的副本。
 const ENV_FILES = [
-  'backend/.env.example',
-  'backend/.env',
+  'deploy/config/chaimir.env',
   'deploy/config/secret.env',
 ]
 
@@ -47,7 +45,7 @@ export function loadE2EEnv() {
   for (const relativePath of ENV_FILES) {
     const absolutePath = path.join(repoRoot, relativePath)
     if (!fs.existsSync(absolutePath)) {
-      throw new Error(`联调环境文件缺失: ${absolutePath}（请先按 ${relativePath}.example 准备该文件）`)
+      throw new Error(`联调环境文件缺失: ${absolutePath}；密钥模板见 deploy/config/secret.env.example`)
     }
     for (const [key, value] of parseEnvFile(absolutePath)) {
       merged.set(key, value)

@@ -4,15 +4,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
 )
 
@@ -43,13 +44,13 @@ type Service struct {
 	ids              snowflake.Generator
 	cfg              config.ExperimentConfig
 	audit            audit.Writer
-	roles            contracts.IdentityService
-	content          contracts.ContentReadService
+	roles            contracts.AccountDirectory
+	content          contracts.ExperimentContentService
 	contentClone     contracts.ContentCloneService
 	courseAdmission  contracts.CourseExperimentAdmission
-	sandbox          contracts.SandboxService
+	sandbox          contracts.ExperimentSandboxService
 	sandboxClone     contracts.SandboxCompositionCloneService
-	judge            contracts.JudgeService
+	judge            contracts.ExperimentJudgeService
 	sim              contracts.SimService
 	bus              eventbus.Bus
 	storage          objectStorage
@@ -66,13 +67,13 @@ type ServiceDeps struct {
 	IDs              snowflake.Generator
 	Config           config.ExperimentConfig
 	Audit            audit.Writer
-	Roles            contracts.IdentityService
-	Content          contracts.ContentReadService
+	Roles            contracts.AccountDirectory
+	Content          contracts.ExperimentContentService
 	ContentClone     contracts.ContentCloneService
 	CourseAdmission  contracts.CourseExperimentAdmission
-	Sandbox          contracts.SandboxService
+	Sandbox          contracts.ExperimentSandboxService
 	SandboxClone     contracts.SandboxCompositionCloneService
-	Judge            contracts.JudgeService
+	Judge            contracts.ExperimentJudgeService
 	Sim              contracts.SimService
 	Bus              eventbus.Bus
 	Storage          *storage.Storage
@@ -149,11 +150,11 @@ func (s *Service) admitCourseExperiment(ctx context.Context, exp Experiment) err
 
 // isSchoolAdmin 判断当前账号是否具备学校管理员权限,并显式保留角色服务错误链。
 func (s *Service) isSchoolAdmin(ctx context.Context, accountID int64) (bool, error) {
-	ok, err := s.roles.HasRole(ctx, accountID, contracts.RoleSchoolAdmin)
+	roles, err := s.roles.AccountRoles(ctx, accountID)
 	if err != nil {
 		return false, apperr.ErrForbidden.WithCause(err)
 	}
-	return ok, nil
+	return slices.Contains(roles, contracts.RoleSchoolAdmin), nil
 }
 
 // ensureTeacherCanManage 校验教师作者或学校管理员权限,统一处理角色查询失败。

@@ -5,10 +5,10 @@ import (
 	"context"
 	"strings"
 
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 // ListItems 查询教师侧内容分页。
@@ -112,7 +112,7 @@ func (s *Service) GetSharedItemFace(ctx context.Context, itemID int64) (ItemSnap
 		item, err = tx.GetVisibleItemWithBodyByID(ctx, id.TenantID, itemID)
 		return err
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return ItemSnapshotDTO{}, apperr.ErrContentSharedNotFound
 		}
 		return ItemSnapshotDTO{}, apperr.AsAppError(err)

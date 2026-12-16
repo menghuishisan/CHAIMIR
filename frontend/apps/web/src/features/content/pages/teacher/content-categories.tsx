@@ -13,13 +13,13 @@ import {
   FormField,
   IconButton,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageSection,
   Select,
   Table,
@@ -183,27 +183,27 @@ export function ContentCategories({ onChanged }: { onChanged?: () => void }) {
         />
       ) : null}
 
-      <Modal open={deleteTarget !== undefined} onOpenChange={(open) => !open && setDeleteTarget(undefined)}>
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>确认删除分类</ModalTitle>
-            <ModalDescription>
+      <Dialog open={deleteTarget !== undefined} onOpenChange={(open) => !open && setDeleteTarget(undefined)}>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>确认删除分类</DialogTitle>
+            <DialogDescription>
               仅可删除没有子分类、没有题目引用的空分类。
-            </ModalDescription>
-          </ModalHeader>
-          <ModalBody>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody>
             <p className="text-base text-ink">{deleteTarget?.category.name}</p>
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button variant="outline" onClick={() => setDeleteTarget(undefined)}>
               取消
             </Button>
             <Button variant="danger" loading={working} onClick={() => void removeCategory()}>
               确认删除
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </PageSection>
   )
 }
@@ -261,7 +261,7 @@ function CategoryFormModal({
   const [submitError, setSubmitError] = useState<string>()
   const [working, setWorking] = useState(false)
   const sortValue = sort.trim() === '' ? nextSort : Number(sort)
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     name: !name.trim() ? '请输入分类名称' : null,
     sort: !Number.isInteger(sortValue) || sortValue < -2147483648 || sortValue > 2147483647
       ? '排序请填写有效范围内的整数'
@@ -276,7 +276,7 @@ function CategoryFormModal({
   // 保存失败保留表单输入,不清除用户选择的父分类。
   async function submit(event: React.FormEvent<HTMLFormElement>) {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
       setSubmitError(undefined)
       setWorking(true)
       try {
@@ -301,19 +301,18 @@ function CategoryFormModal({
   }
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>{editing ? '编辑分类' : '新建分类'}</ModalTitle>
-          <ModalDescription>可在已有分类下继续分层,不能将分类移入自己的下级。</ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑分类' : '新建分类'}</DialogTitle>
+          <DialogDescription>可在已有分类下继续分层,不能将分类移入自己的下级。</DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField label="分类名称" htmlFor="category-name" required error={errors.name}>
               <Input
                 id="category-name"
                 value={name}
-                invalid={Boolean(errors.name)}
                 onChange={(event) => setName(event.target.value)}
                 onBlur={() => validate(['name'])}
               />
@@ -333,23 +332,22 @@ function CategoryFormModal({
                 min="-2147483648"
                 max="2147483647"
                 value={sort}
-                invalid={Boolean(errors.sort)}
                 onChange={(event) => setSort(event.target.value)}
                 onBlur={() => validate(['sort'])}
               />
             </FormField>
             {submitError ? <Callout tone="danger">{submitError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               {editing ? '保存修改' : '创建分类'}
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }

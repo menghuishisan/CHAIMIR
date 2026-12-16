@@ -33,7 +33,7 @@ $lockDigest = Get-FileSha256 $LockPath
 $lock = Get-Content -LiteralPath $LockPath -Raw | ConvertFrom-Json
 $chart = $lock.chart
 $components = @($lock.topology.components)
-if ([int]$lock.schema_version -ne 1 -or [string]$lock.kind -cne 'supply-chain-bootstrap' -or
+if ([int]$lock.schema_version -ne 2 -or [string]$lock.kind -cne 'supply-chain-bootstrap' -or
     [string]$lock.platform -cne 'linux/amd64' -or [string]$chart.name -cne 'harbor' -or
     [string]$chart.application_version -cnotmatch '^\d+\.\d+\.\d+$' -or
     [string]$chart.version -cnotmatch '^\d+\.\d+\.\d+$' -or
@@ -42,6 +42,8 @@ if ([int]$lock.schema_version -ne 1 -or [string]$lock.kind -cne 'supply-chain-bo
     [int]$lock.admission.max_high -ne 0 -or [int]$lock.admission.max_critical -ne 0 -or
     $lock.admission.require_sbom -ne $true -or $lock.admission.require_signed_component_archives -ne $true -or
     $lock.admission.require_node_preload -ne $true -or
+    $lock.build.node -cnotmatch '\Adocker\.io/library/node@sha256:[a-f0-9]{64}\z' -or
+    $lock.build.go -cnotmatch '\Ago\d+\.\d+\.\d+\z' -or $lock.build.swagger -cnotmatch '\Av\d+\.\d+\.\d+\z' -or
     $components.Count -ne 8) {
     throw 'Harbor bootstrap lock 必须是完整、固定平台且匹配官方 Chart 拓扑的稳定发布契约'
 }
@@ -49,10 +51,7 @@ $componentIDs = [System.Collections.Generic.HashSet[string]]::new([System.String
 foreach ($component in $components) {
     if ([string]$component.id -cnotmatch '^[a-z][a-z0-9-]*$' -or -not $componentIDs.Add([string]$component.id) -or
         [string]$component.image -cnotmatch '^middleware/[a-z0-9-]+$' -or
-        [string]$component.values_path -cnotmatch '^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*)+$' -or
-        [string]$component.source.repository -cnotmatch '^docker\.io/goharbor/[a-z0-9-]+$' -or
-        [string]$component.source.tag -cne "v$($chart.application_version)" -or
-        [string]$component.source.digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
+        [string]$component.values_path -cnotmatch '^[a-z][a-zA-Z0-9]*(\.[a-z][a-zA-Z0-9]*)+$' -or $component.PSObject.Properties['source']) {
         throw "Harbor bootstrap lock 的组件来源非法: $($component.id)"
     }
 }
@@ -266,53 +265,58 @@ try {
     [void][IO.Directory]::CreateDirectory($sbomDirectory)
     [void][IO.Directory]::CreateDirectory($scanDirectory)
 
+    $builder = Join-Path $deployRoot 'scripts/prepare-harbor-sources.py'
+    $builderDigest = Get-FileSha256 $builder
+    $scanner = $toolRuntimeEnvironment.SUPPLY_CHAIN_TRIVY_IMAGE
+    & python $builder --lock $LockPath --output $scanDirectory --scanner $scanner
+    if ($LASTEXITCODE -ne 0) { throw 'Harbor source build failed' }
     foreach ($component in $components) {
-        $source = $component.source
-        $indexJSON = Invoke-Docker -Arguments @('buildx','imagetools','inspect','--raw',"$($source.repository):$($source.tag)") -Context "解析 $($component.id) 官方发布 digest"
-        $index = $indexJSON | ConvertFrom-Json
-        $platformDigests = @($index.manifests | Where-Object {
-            [string]$_.platform.os -ceq 'linux' -and [string]$_.platform.architecture -ceq 'amd64' -and
-            [string]$_.platform.variant -notmatch '\S'
-        } | ForEach-Object { [string]$_.digest })
-        if ($platformDigests.Count -ne 1 -or $platformDigests[0] -cne [string]$source.digest) {
-            throw "官方 Harbor $($component.id) $($source.tag) 的 linux/amd64 manifest digest 与 lock 不匹配"
-        }
-        $reference = "$($source.repository)@$($source.digest)"
         $layoutPath = Join-Path $scanDirectory ([string]$component.id)
         $archivePath = Join-Path $scanDirectory "$($component.id).oci.tar"
         $archiveTag = "$importTagPrefix-$($component.id)"
-        if (Test-Path -LiteralPath $layoutPath) { throw "本轮 Harbor OCI layout 路径已存在: $layoutPath" }
-        $layoutReference = "oci:/evidence/oci/components/$($component.id):$archiveTag"
-        [void](Invoke-SupplyChainTool -Tool 'skopeo' -Arguments @('copy','--retry-times','5','--preserve-digests',"docker://$reference",$layoutReference) `
-            -Context "复制 Harbor $($component.id) OCI 内容并保留 manifest digest")
+        $buildPath = Join-Path $scanDirectory "$($component.id).json"
+        $build = Get-Content -LiteralPath $buildPath -Raw | ConvertFrom-Json
+        $digest = $build.'containerimage.digest'
+        if ($digest -cnotmatch '\Asha256:[a-f0-9]{64}\z' -or $build.'image.name' -cne "${importRepository}:$archiveTag") {
+            throw "Harbor build output mismatch: $($component.id)"
+        }
         $layoutEntries = @(Get-ChildItem -LiteralPath $layoutPath -Recurse -Force)
         if (([IO.File]::GetAttributes($layoutPath) -band [IO.FileAttributes]::ReparsePoint) -or
             @($layoutEntries | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -ne 0) {
-            throw "Skopeo 为 Harbor $($component.id) OCI layout 创建了链接路径: $layoutPath"
+            throw "Buildx 为 Harbor $($component.id) OCI layout 创建了链接路径: $layoutPath"
         }
         $layoutIndexPath = Join-Path $layoutPath 'index.json'
         $layoutVersionPath = Join-Path $layoutPath 'oci-layout'
-        $manifestBlobPath = Join-Path $layoutPath ("blobs/sha256/" + ([string]$source.digest).Substring(7))
+        $manifestBlobPath = Join-Path $layoutPath ("blobs/sha256/" + $digest.Substring(7))
         if (-not (Test-Path -LiteralPath $layoutIndexPath -PathType Leaf) -or
             -not (Test-Path -LiteralPath $layoutVersionPath -PathType Leaf) -or
             -not (Test-Path -LiteralPath (Join-Path $layoutPath 'blobs') -PathType Container) -or
-            (Get-FileSha256 $manifestBlobPath) -cne [string]$source.digest) {
-            throw "Skopeo 未生成 Harbor $($component.id) OCI layout，或 manifest blob 与锁定 digest 不符: $layoutPath"
+            (Get-FileSha256 $manifestBlobPath) -cne $digest) {
+            throw "Buildx 未生成 Harbor $($component.id) OCI layout，或 manifest blob 与锁定 digest 不符: $layoutPath"
         }
         $ociLayout = Get-Content -LiteralPath $layoutVersionPath -Raw | ConvertFrom-Json
         $layoutIndex = Get-Content -LiteralPath $layoutIndexPath -Raw | ConvertFrom-Json
         $layoutDigests = @($layoutIndex.manifests | ForEach-Object { [string]$_.digest })
         if ([string]$ociLayout.imageLayoutVersion -cne '1.0.0' -or $layoutDigests.Count -ne 1 -or
-            $layoutDigests[0] -cne [string]$source.digest) {
+            $layoutDigests[0] -cne $digest -or
+            $layoutIndex.manifests[0].annotations.'io.containerd.image.name' -cne $build.'image.name' -or
+            $layoutIndex.manifests[0].annotations.'org.opencontainers.image.ref.name' -cne $archiveTag) {
             throw "Harbor $($component.id) OCI layout 未准确绑定锁定 manifest digest"
         }
         $manifest = [IO.File]::ReadAllText($manifestBlobPath) | ConvertFrom-Json
         $configDigest = [string]$manifest.config.digest
-        if ($configDigest -cnotmatch '\Asha256:[0-9a-f]{64}\z' -or
+        if ($configDigest -cne $build.'containerimage.config.digest' -or $configDigest -cnotmatch '\Asha256:[0-9a-f]{64}\z' -or
             (Get-FileSha256 (Join-Path $layoutPath ("blobs/sha256/" + $configDigest.Substring(7)))) -cne $configDigest) {
             throw "Invalid config blob for Harbor $($component.id)"
         }
 
+        $imageConfig = Get-Content -LiteralPath (Join-Path $layoutPath ("blobs/sha256/" + $configDigest.Substring(7))) -Raw | ConvertFrom-Json
+        if ($imageConfig.os -cne 'linux' -or $imageConfig.architecture -cne 'amd64' -or
+            $imageConfig.config.Labels.'io.chaimir.harbor.component' -cne $component.id -or
+            $imageConfig.config.Labels.'org.opencontainers.image.revision' -cne $lock.sources.harbor.commit) {
+            throw "Harbor build identity mismatch: $($component.id)"
+        }
+        [IO.File]::Delete($buildPath)
         $reportPath = Join-Path $reportDirectory "$($component.id).json"
         $sbomPath = Join-Path $sbomDirectory "$($component.id).cdx.json"
         $layoutContainerPath = "/evidence/oci/components/$($component.id)"
@@ -359,12 +363,13 @@ try {
         if ($tarExitCode -ne 0 -or -not (Test-Path -LiteralPath $archivePath -PathType Leaf) -or
             (Get-Item -LiteralPath $archivePath).Length -eq 0 -or $archiveIndexExitCode -ne 0 -or
             $archiveLayoutExitCode -ne 0 -or [string]$archiveLayout.imageLayoutVersion -cne '1.0.0' -or
-            $archiveIndexDigests.Count -ne 1 -or $archiveIndexDigests[0] -cne [string]$source.digest) {
+            $archiveIndexDigests.Count -ne 1 -or $archiveIndexDigests[0] -cne $digest) {
             throw "Harbor $($component.id) OCI layout 打包失败或归档 manifest digest 不匹配: $($tarOutput -join ' ')"
         }
         Remove-GeneratedDirectory -Path $layoutPath -Boundary $scanDirectory
         $scanReports.Add([pscustomobject]@{
             component = $component
+            digest = $digest
             config_digest = $configDigest
             archive_path = $archivePath
             report_path = $reportPath
@@ -384,7 +389,7 @@ try {
         $evidenceComponents.Add([ordered]@{
             id = [string]$component.id
             repository = "$registry/$($component.image)"
-            digest = [string]$component.source.digest
+            digest = $record.digest
             config_digest = $record.config_digest
             oci_file = "runs/$runID/oci/components/$($component.id).oci.tar"
             oci_sha256 = Get-FileSha256 $record.archive_path
@@ -396,7 +401,9 @@ try {
         })
     }
     $evidence = [ordered]@{
-        schema_version = 1
+        schema_version = 2
+        builder_sha256 = $builderDigest
+        scanner = $scanner
         lock_sha256 = $lockDigest
         chart_archive_sha256 = [string]$chart.archive_sha256
         platform = [string]$lock.platform
@@ -426,6 +433,7 @@ try {
         }
     }
     if ((Get-FileSha256 $chartArchive) -cne [string]$chart.archive_sha256 -or
+        (Get-FileSha256 $builder) -cne $builderDigest -or
         (Get-FileSha256 $LockPath) -cne $lockDigest -or
         [IO.File]::ReadAllText($bootstrapEvidencePath) -cne $evidenceJSON -or
         @($evidence.components).Count -ne $components.Count -or -not $artifactsValid) {
@@ -446,5 +454,5 @@ try {
     }
     throw
 } finally {
-    try { [void](Invoke-Docker -Arguments @('volume','rm',$cacheVolume) -Context '清理本轮 Trivy 缓存卷' -Budget 120) } catch { Write-Warning $_.Exception.Message }
+    try { [void](Invoke-Docker -Arguments @('volume','rm','--force',$cacheVolume) -Context '清理本轮 Trivy 缓存卷' -Budget 120) } catch { Write-Warning $_.Exception.Message }
 }

@@ -1,52 +1,64 @@
-// Package limitio 限制输出缓冲可接收的字节数。
+// Package limitio 为并发输出流提供有界捕获。
 package limitio
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
+	"sync"
 )
 
-// ErrLimitExceeded 表示输出流已达到调用方配置的字节上限。
+// ErrLimitExceeded 表示输出流超过调用方配置的字节上限。
 var ErrLimitExceeded = errors.New("stream output limit exceeded")
 
-// Buffer 是达到字节上限后立即拒绝后续写入的内存缓冲区。
-type Buffer struct {
+type buffer struct {
+	mu     sync.Mutex
 	buffer bytes.Buffer
 	limit  int64
+	cancel context.CancelCauseFunc
 }
 
-// NewBuffer 创建具有显式字节上限的输出缓冲区;非正上限会拒绝所有写入。
-func NewBuffer(limit int64) *Buffer {
-	return &Buffer{limit: limit}
-}
-
-// Write 保留当前剩余容量内的内容,首次超限即返回 ErrLimitExceeded 以中止上游流。
-func (b *Buffer) Write(data []byte) (int, error) {
-	remaining := b.limit - int64(b.buffer.Len())
-	if remaining <= 0 {
-		return 0, ErrLimitExceeded
+// Capture 分别限制两个输出流的字节数，并在任一路超限时取消执行。
+// run 须使用传入的上下文停止执行。
+func Capture(parent context.Context, limit int64, run func(context.Context, io.Writer, io.Writer) error) ([]byte, []byte, error) {
+	if limit <= 0 {
+		return nil, nil, ErrLimitExceeded
 	}
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	if err := context.Cause(ctx); err != nil {
+		return nil, nil, err
+	}
+	out := buffer{limit: limit, cancel: cancel}
+	errOut := buffer{limit: limit, cancel: cancel}
+	err := run(ctx, &out, &errOut)
+	stdout, stderr := out.finish(), errOut.finish()
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(err, cause) {
+		err = errors.Join(err, cause)
+	}
+	return stdout, stderr, err
+}
+
+func (b *buffer) Write(data []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancel == nil {
+		return 0, io.ErrClosedPipe
+	}
+	remaining := b.limit - int64(b.buffer.Len())
 	if int64(len(data)) > remaining {
-		written, err := b.buffer.Write(data[:int(remaining)])
-		if err != nil {
-			return written, err
-		}
+		written, _ := b.buffer.Write(data[:remaining])
+		b.cancel(ErrLimitExceeded)
 		return written, ErrLimitExceeded
 	}
 	return b.buffer.Write(data)
 }
 
-// Bytes 返回缓冲区的底层字节切片，有效期截至下次写入。
-func (b *Buffer) Bytes() []byte {
+// client-go 在取消时可先返回，随后才退出复制协程。交出字节前封住后续写入。
+func (b *buffer) finish() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.cancel = nil
 	return b.buffer.Bytes()
-}
-
-// Len 返回已收集的输出字节数。
-func (b *Buffer) Len() int {
-	return b.buffer.Len()
-}
-
-// String 返回已在上限内收集的文本输出。
-func (b *Buffer) String() string {
-	return b.buffer.String()
 }

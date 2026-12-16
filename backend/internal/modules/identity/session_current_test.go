@@ -6,17 +6,184 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"mime"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
+	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/upload"
 	"chaimir/pkg/crypto"
+
+	"github.com/gin-gonic/gin"
+	"github.com/xuri/excelize/v2"
 )
+
+func TestAccountFilterBounds(t *testing.T) {
+	for _, tc := range []struct {
+		query  string
+		status int16
+		valid  bool
+	}{
+		{"", 0, true}, {"status=4&role=2&page=2&size=10", AccountStatusArchived, true},
+		{"status=5&role=2&page=2&size=10", 0, false}, {"status=6", 0, false}, {"role=3", 0, false},
+		{"status=-1", 0, false}, {"role=65537", 0, false}, {"page=-1", 0, false}, {"size=9223372036854775808", 0, false},
+	} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/accounts?"+tc.query, nil)
+		q, ok := bindAccountQuery(c)
+		if ok != tc.valid || !ok && recorder.Body.Len() == 0 {
+			t.Fatalf("account filters %q valid=%v body=%q", tc.query, ok, recorder.Body.String())
+		}
+		if ok && tc.query != "" && (q.Status != tc.status || q.BaseIdentity != BaseIdentityTeacher || q.Page != 2 || q.Size != 10) {
+			t.Fatalf("filters lost: %+v", q)
+		}
+	}
+}
+
+func TestImportTemplateDownloads(t *testing.T) {
+	router := gin.New()
+	router.GET("/accounts/import/template", accountAPI{}.importTemplate)
+	router.GET("/org/import/template", orgAPI{}.importOrgTemplate)
+	for _, tc := range []struct {
+		name, path, sheet, prefix string
+		columns                   []string
+		rows                      int
+	}{
+		{"student", "/accounts/import/template?type=student", "accounts", "student", []string{"phone", "name", "no", "org_id", "initial_password"}, 2},
+		{"teacher", "/accounts/import/template?type=teacher", "accounts", "teacher", []string{"phone", "name", "no", "org_id", "title", "initial_password"}, 2},
+		{"organization", "/org/import/template", "org", "org", []string{"kind", "name", "code_or_parent_id", "enrollment_year"}, 4},
+	} {
+		for _, format := range []string{"", "csv"} {
+			t.Run(tc.name+"/"+format, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+				if format != "" {
+					q := req.URL.Query()
+					q.Set("format", format)
+					req.URL.RawQuery = q.Encode()
+				}
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, req)
+				kind, params, err := mime.ParseMediaType(w.Header().Get("Content-Disposition"))
+				ext, contentType := ".xlsx", upload.XLSXContentType
+				if format == "csv" {
+					ext, contentType = ".csv", "text/csv; charset=utf-8"
+				}
+				if err != nil || kind != "attachment" || params["filename"] != tc.prefix+"_import_template"+ext || w.Header().Get("Content-Type") != contentType || w.Header().Get("X-Content-Type-Options") != "nosniff" {
+					t.Fatalf("template headers: %v, %v", w.Header(), err)
+				}
+				var records [][]string
+				if format == "csv" {
+					records, err = readImportCSV(w.Body.Bytes(), 10)
+				} else {
+					book, openErr := excelize.OpenReader(bytes.NewReader(w.Body.Bytes()))
+					if openErr != nil {
+						t.Fatal(openErr)
+					}
+					sheets := book.GetSheetList()
+					if closeErr := book.Close(); closeErr != nil || !slices.Equal(sheets, []string{tc.sheet}) {
+						t.Fatalf("template sheets: %q, %v", sheets, closeErr)
+					}
+					records, err = readImportXLSX(t.Context(), w.Body.Bytes(), tc.sheet, 10)
+				}
+				if err != nil || len(records) != tc.rows || !slices.Equal(records[0], tc.columns) {
+					t.Fatalf("template rows: %q, %v", records, err)
+				}
+			})
+		}
+	}
+}
+
+func TestAccountRoleNumbers(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		baseIdentity  int16
+		isSchoolAdmin bool
+		want          []int16
+	}{
+		{name: "student", baseIdentity: BaseIdentityStudent, want: []int16{contracts.RoleNumStudent}},
+		{name: "teacher", baseIdentity: BaseIdentityTeacher, want: []int16{contracts.RoleNumTeacher}},
+		{name: "school administrator remains a teacher", baseIdentity: BaseIdentityTeacher, isSchoolAdmin: true, want: []int16{contracts.RoleNumSchoolAdmin, contracts.RoleNumTeacher}},
+		{name: "unknown identity", baseIdentity: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := accountRoleNumbers(tc.baseIdentity, tc.isSchoolAdmin); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("accountRoleNumbers(%d, %t) = %v, want %v", tc.baseIdentity, tc.isSchoolAdmin, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPhoneBindingForPasswordLogin(t *testing.T) {
+	store, svc := newLoginFlow(t, "existing password hash")
+	const digits = "13800138000"
+	enc, digest, err := svc.protectPhone("\t" + digits + "\u3000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := svc.decryptPhone(enc)
+	if err != nil || plain != digits {
+		t.Fatal("stored phone was not normalized")
+	}
+	for _, input := range []string{digits, " " + digits, digits + "\n"} {
+		lookup, err := svc.phoneHash(input)
+		if err != nil || !bytes.Equal(lookup, digest) {
+			t.Fatal("phone lookup does not match the saved number")
+		}
+	}
+	for _, invalid := range []string{"13 800138000", "1380013800１", "138001380001"} {
+		if _, err := svc.phoneHash(invalid); !errors.Is(err, apperr.ErrIdentityInvalidPhone) {
+			t.Fatal("invalid phone reached credential lookup")
+		}
+	}
+	prior := store.account
+	prior.PhoneHash = digest
+	store.account.PhoneHash, err = svc.phoneHash("13900139000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := svc.finishPasswordLogin(ctx, 3, 7, digest, "unused", "device", "127.0.0.1"); !errors.Is(err, apperr.ErrIdentityInvalidCredentials) {
+		t.Fatal("stale phone candidate reached password login")
+	}
+	if _, err := svc.issueTenantLogin(ctx, prior, digest, "device", "127.0.0.1"); !errors.Is(err, apperr.ErrIdentityInvalidCredentials) {
+		t.Fatal("changed phone binding reached session issuance")
+	}
+	if len(store.sessions) != 1 || store.sessions[9].Status != SessionStatusActive || len(store.audits) != 0 {
+		t.Fatal("stale credentials changed the existing session or audit")
+	}
+}
+
+type auditAccount struct{ contracts.AccountInfo }
+
+func (a auditAccount) GetAccount(context.Context, int64, int64) (contracts.AccountInfo, error) {
+	return a.AccountInfo, nil
+}
+
+func TestAuditActorRequiresMatchingTenantAndAccount(t *testing.T) {
+	ctx := tenant.WithContext(t.Context(), tenant.Identity{TenantID: 3, AccountID: 7})
+	account := contracts.AccountInfo{TenantID: 3, AccountID: 7, Roles: []string{contracts.RoleTeacher, contracts.RoleSchoolAdmin}}
+	if id, role, err := audit.ResolveActor(ctx, auditAccount{account}); err != nil || id != 7 || role != contracts.RoleNumSchoolAdmin {
+		t.Fatalf("school administrator attribution: %d, %d, %v", id, role, err)
+	}
+	for _, other := range []tenant.Identity{{TenantID: 4, AccountID: 7}, {TenantID: 3, AccountID: 8}} {
+		if _, _, err := audit.ResolveActor(tenant.WithContext(ctx, other), auditAccount{account}); !errors.Is(err, apperr.ErrAuditActorResolveFailed) {
+			t.Fatalf("accepted mismatched account summary for %+v: %v", other, err)
+		}
+	}
+}
 
 func TestSessionAndAuditRejectInvalidClientAddressesBeforeWriting(t *testing.T) {
 	t.Parallel()
@@ -338,6 +505,46 @@ func TestRefreshCredentialsAndRollback(t *testing.T) {
 	}
 }
 
+func (tx *loginFlowTx) UpdateAccountStatus(_ context.Context, current Account, next int16) error {
+	if current.ID != tx.store.account.ID || current.TenantID != tx.store.account.TenantID || current.Status != tx.store.account.Status {
+		return apperr.ErrIdentityAccountUpdateInvalid
+	}
+	tx.store.account.Status = next
+	return nil
+}
+
+func TestSSOFirstLoginUsesLockedAccount(t *testing.T) {
+	for _, scenario := range []string{"success", "audit failure", "changed binding", "disabled tenant"} {
+		t.Run(scenario, func(t *testing.T) {
+			store, svc := newLoginFlow(t, "")
+			store.account.Status = AccountStatusPending
+			store.account.No = "T008"
+			matched := store.account
+			store.account.Name = "current"
+			store.account.BaseIdentity = BaseIdentityTeacher
+			store.account.Roles = accountRoleNumbers(BaseIdentityTeacher, true)
+			switch scenario {
+			case "audit failure":
+				store.auditErr = errors.New("audit unavailable")
+			case "changed binding":
+				store.account.No = "T009"
+			case "disabled tenant":
+				store.tenant.Status = TenantStatusDisabled
+			}
+			out, err := svc.finishSSOLogin(t.Context(), 3, matched, "device", "127.0.0.1")
+			if scenario != "success" {
+				if err == nil || out.AccessToken != "" || store.account.Status != AccountStatusPending || len(store.sessions) != 1 || store.sessions[9].Status != SessionStatusActive || len(store.audits) != 0 {
+					t.Fatalf("failed SSO committed activation, session or audit changes: %v", err)
+				}
+				return
+			}
+			if err != nil || out.Account == nil || out.Account.Status != AccountStatusActive || store.account.Status != AccountStatusActive || out.Account.Name != store.account.Name || out.Account.PhoneMasked == "" || !reflect.DeepEqual(out.Account.Roles, store.account.Roles) || store.sessions[9].Status != SessionStatusRevoked || len(store.audits) != 1 {
+				t.Fatalf("SSO did not commit the locked account and login together: %v", err)
+			}
+		})
+	}
+}
+
 func TestPasswordLoginCommitsFailureResetWithSession(t *testing.T) {
 	const password = "Password123"
 	hash, err := crypto.HashPassword(password)
@@ -357,7 +564,7 @@ func TestPasswordLoginCommitsFailureResetWithSession(t *testing.T) {
 				store.account.PhoneEnc = []byte("broken ciphertext")
 			}
 			before := store.account
-			out, err := svc.finishPasswordLogin(context.Background(), 3, 7, password, "device", "127.0.0.1")
+			out, err := svc.finishPasswordLogin(context.Background(), 3, 7, nil, password, "device", "127.0.0.1")
 			if scenario != "success" {
 				if err == nil || out.AccessToken != "" || out.RefreshToken != "" {
 					t.Fatalf("failed login returned credentials: %v", err)

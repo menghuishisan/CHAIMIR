@@ -31,20 +31,32 @@ release="$("${render[@]}" |
         and .metadata.labels["app.kubernetes.io/component"] == "migration" then "migration"
       elif .kind == "StatefulSet" and .metadata.namespace == "chaimir-data" then "data"
       elif .metadata.namespace == "chaimir-system" and
-        (.kind | IN("Deployment", "CronJob", "HorizontalPodAutoscaler")) then "app"
+        (.kind | IN("Deployment", "StatefulSet", "CronJob", "HorizontalPodAutoscaler")) then "app"
       elif .kind == "ClusterImagePolicy" and .apiVersion == "policy.sigstore.dev/v1beta1" then "policy"
       elif (.kind | IN("Namespace", "ServiceAccount", "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding",
         "ConfigMap", "Service", "PodDisruptionBudget", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding",
         "CiliumNetworkPolicy", "ExternalSecret", "SecretStore", "Ingress", "NetworkPolicy")) then "foundation"
       else error("unclassified release resource: \(.apiVersion)/\(.kind)/\(.metadata.name)") end;
     reduce .[] as $object ({policy: [], foundation: [], data: [], migration: [], app: []}; .[$object | phase] += [$object])
-    | if (.policy | length) == 0 or (.migration | length) != 1 or (.app | map(select(.kind == "Deployment")) | length) == 0 or (.foundation | length) == 0
+    | if (.policy | length) == 0 or (.migration | length) != 1 or (.app | map(select(.kind | IN("Deployment", "StatefulSet"))) | length) == 0 or (.foundation | length) == 0
       then error("expected one initialization Job template, application and prerequisite resources") else . end
   ')"
 
 if command -v pwsh >/dev/null; then powershell=pwsh; else powershell=powershell; fi
 jq -c '.[][]' <<< "$release" | "$powershell" -NoProfile -File "$scripts_dir/verify-overlay-image-lock.ps1" -OverlayPath "$overlay" >/dev/null
 jq -er -f "$scripts_dir/release-pg-budget.jq" <<< "$release"
+
+old_backend="$(kube --request-timeout=10s -n chaimir-system get deployment.apps/chaimir-backend --ignore-not-found -o name)"
+if [[ -n $old_backend ]]; then
+  echo '请在维护窗口退役 chaimir-system/chaimir-backend Deployment，并等待其 Pod 退出后发布。' >&2
+  exit 1
+fi
+if ! kube --request-timeout=10s -n chaimir-system get pods -l app.kubernetes.io/name=chaimir-backend -o json |
+  jq -e '(.items | type) == "array" and all(.items[]; any(.metadata.ownerReferences[]?;
+    .controller == true and .apiVersion == "apps/v1" and .kind == "StatefulSet" and .name == "chaimir-backend"))' >/dev/null; then
+  echo '无法确认后端 Service 选择的全部 Pod 归属当前 StatefulSet，请检查旧副本是否已经退出。' >&2
+  exit 1
+fi
 
 template="$(jq -ce '.migration[0] | select(.metadata.namespace == "chaimir-system" and
   (.spec.template.spec.containers | length) == 1 and .spec.template.spec.containers[0].args == ["migrate-and-seed"] and
@@ -134,7 +146,7 @@ fi
 run_job migrate-and-seed
 bash "$scripts_dir/wait-tls-secret.sh" "$context" "$tls_binding"
 manifest '.app' | kube --request-timeout=60s apply -f -
-manifest '.app | map(select(.kind == "Deployment"))' | kube rollout status --timeout=600s -f -
+manifest '.app | map(select(.kind | IN("Deployment", "StatefulSet")))' | kube rollout status --timeout=600s -f -
 if [[ -n "$seed" ]]; then
   run_job seed-acceptance
 fi

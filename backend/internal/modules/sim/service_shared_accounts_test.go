@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/snowflake"
 
@@ -25,31 +25,16 @@ import (
 )
 
 // simIdentityStub 为共享账号校验提供最小身份契约桩。
-type simIdentityStub struct {
-	contracts.IdentityService
+type simIdentityStub struct{}
+
+func (simIdentityStub) RequireTenantModules(context.Context, int64, ...string) error { return nil }
+
+func (simIdentityStub) GetAccount(_ context.Context, tenantID, accountID int64) (contracts.AccountInfo, error) {
+	return contracts.AccountInfo{TenantID: tenantID, AccountID: accountID}, nil
 }
 
-// RequireTenantModules 不参与本组共享账号测试。
-func (s simIdentityStub) RequireTenantModules(context.Context, int64, ...string) error { return nil }
-
-// EnabledTenantModules 不参与本组共享账号测试。
-func (s simIdentityStub) EnabledTenantModules(context.Context, int64) ([]string, error) {
-	return contracts.TenantModules(), nil
-}
-
-// GetAccount 不参与本组测试。
-func (s simIdentityStub) GetAccount(context.Context, int64, int64) (contracts.AccountInfo, error) {
-	return contracts.AccountInfo{}, nil
-}
-
-// HasRole 不参与本组测试。
-func (s simIdentityStub) HasRole(context.Context, int64, string) (bool, error) {
-	return false, nil
-}
-
-// ListClassStudents 不参与本组测试。
-func (s simIdentityStub) ListClassStudents(context.Context, int64, int64, int, int) ([]contracts.AccountInfo, error) {
-	return nil, nil
+func (simIdentityStub) PlatformAccountNames(context.Context, []int64) (map[int64]string, error) {
+	return nil, errors.New("unexpected platform identity lookup")
 }
 
 func TestConcurrentIsolatedSessionCreationHonorsTenantQuota(t *testing.T) {
@@ -290,8 +275,6 @@ func (b *simControlBus) SubscribeFanout(_ string, handler eventbus.Handler) erro
 
 func (simTestAudit) Write(context.Context, audit.Entry) error { return nil }
 
-var _ contracts.IdentityService = simIdentityStub{}
-
 func TestArchivedIsolatedSessionCleanupCanResumeAfterReleaseFailure(t *testing.T) {
 	store := &simCleanupStore{sessions: map[int64]SessionWithPackage{
 		91: {Session: Session{ID: 91, TenantID: 7, SourceRef: "experiment:2026:instance:55", ScopeRef: "experiment:2026:instance:55:run:1", Compute: ComputeIsolated, Status: SessionArchived}, BackendAdapter: "runner"},
@@ -328,11 +311,10 @@ func TestArchivedSingleSessionCleanupCanResumeAfterReleaseFailure(t *testing.T) 
 		t.Fatal(err)
 	}
 	ctx = logging.WithTrace(ctx, "sim-destroy-test")
-	req := contracts.SimDestroySessionRequest{TenantID: 7, SessionID: 91, SourceRef: "experiment:2026:instance:55"}
-	if err := service.DestroySession(ctx, req); err == nil {
+	if err := service.destroySession(ctx, 91); err == nil {
 		t.Fatal("first release should fail")
 	}
-	if err := service.DestroySession(ctx, req); err != nil {
+	if err := service.destroySession(ctx, 91); err != nil {
 		t.Fatalf("archived session cleanup did not retry: %v", err)
 	}
 	if store.statusUpdates != 0 || len(adapter.released) != 2 {

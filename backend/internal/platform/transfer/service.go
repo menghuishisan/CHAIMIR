@@ -3,22 +3,27 @@ package transfer
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"time"
-	"uuid"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/background"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
+	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
+	"chaimir/pkg/logging"
 	"chaimir/pkg/snowflake"
 )
 
@@ -26,9 +31,9 @@ var errTaskNotClaimable = errors.New("导入导出任务当前不可领取")
 
 // Service 是统一导入导出中心对模块和 HTTP 层暴露的生产服务。
 type Service struct {
-	store          Store
+	store          *store
 	ids            snowflake.Generator
-	manager        Manager
+	config         Config
 	files          fileService
 	objects        exportObjects
 	cleanupTimeout time.Duration
@@ -47,25 +52,16 @@ type exportObjects interface {
 
 // ServiceDeps 描述统一导入导出中心服务的装配依赖。
 type ServiceDeps struct {
-	Store          Store
+	Store          *store
 	IDs            snowflake.Generator
-	Manager        Manager
+	Config         Config
 	Files          fileService
 	Storage        exportObjects
 	CleanupTimeout time.Duration
 }
 
-// TaskListQuery 描述 HTTP/API 查询任务列表的条件。
-type TaskListQuery struct {
-	TenantID  int64
-	AccountID int64
-	Status    Status
-	Page      int
-	Size      int
-}
-
-// DownloadGrantDTO 是签发给前端的统一下载授权响应。
-type DownloadGrantDTO struct {
+// downloadGrantDTO 是签发给前端的统一下载授权响应。
+type downloadGrantDTO struct {
 	Token     string  `json:"token"`
 	Task      TaskDTO `json:"task"`
 	ExpiresAt string  `json:"expires_at"`
@@ -73,9 +69,9 @@ type DownloadGrantDTO struct {
 
 // TaskDTO 是统一导入导出任务的用户向快照。
 type TaskDTO struct {
-	TaskID              string `json:"task_id"`
+	TaskID              ids.ID `json:"task_id"`
 	Subject             string `json:"subject"`
-	Status              string `json:"status"`
+	Status              Status `json:"status"`
 	ContentType         string `json:"content_type,omitempty"`
 	FileName            string `json:"file_name"`
 	AttemptCount        int    `json:"attempt_count"`
@@ -91,81 +87,92 @@ type TaskDTO struct {
 // NewService 构造统一导入导出中心服务。
 func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.Store == nil {
-		return nil, fmt.Errorf("transfer service 缺少 store")
+		return nil, fmt.Errorf("transfer service 缺少任务仓储")
 	}
 	if deps.IDs == nil {
 		return nil, fmt.Errorf("transfer service 缺少 ID 生成器")
 	}
-	if err := deps.Manager.validateConfig(); err != nil {
+	if err := deps.Config.validate(); err != nil {
 		return nil, err
 	}
 	if deps.Files == nil || deps.Storage == nil || deps.CleanupTimeout <= 0 {
 		return nil, fmt.Errorf("transfer service 缺少文件服务、对象存储或有效的清理超时")
 	}
-	return &Service{store: deps.Store, ids: deps.IDs, manager: deps.Manager, files: deps.Files, objects: deps.Storage, cleanupTimeout: deps.CleanupTimeout}, nil
+	return &Service{store: deps.Store, ids: deps.IDs, config: deps.Config, files: deps.Files, objects: deps.Storage, cleanupTimeout: deps.CleanupTimeout}, nil
 }
 
-// CreateTask 在调用方同作用域的业务事务中持久化导入导出任务。
-func (s *Service) CreateTask(ctx context.Context, req NewTaskRequest) (Task, error) {
-	if req.TaskID == 0 {
-		req.TaskID = s.ids.Generate()
-	}
-	task, err := s.manager.NewTask(req)
+// CreateTask 在调用方同作用域的业务事务中创建任务，只返回公开快照。
+func (s *Service) CreateTask(ctx context.Context, req NewTaskRequest) (TaskDTO, error) {
+	id, err := taskIdentity(ctx)
 	if err != nil {
-		return Task{}, apperr.ErrTransferTaskInvalid.WithCause(err)
+		return TaskDTO{}, err
 	}
-	created, err := s.store.CreateTask(ctx, task)
+	if strings.TrimSpace(req.Subject) == "" {
+		return TaskDTO{}, apperr.ErrTransferTaskInvalid.WithCause(fmt.Errorf("导入导出任务缺少 subject"))
+	}
+	fileName, err := storage.UploadFileName(req.FileName)
 	if err != nil {
-		return Task{}, err
+		return TaskDTO{}, apperr.ErrTransferTaskInvalid.WithCause(err)
 	}
-	return created, nil
-}
+	input := bytes.TrimSpace(req.Input)
+	if len(input) == 0 || input[0] != '{' || !jsontext.Value(input).IsValid() {
+		return TaskDTO{}, apperr.ErrTransferTaskInvalid.WithCause(fmt.Errorf("导入导出任务输入必须为 JSON 对象"))
+	}
 
-// GetTask 读取单个任务。
-func (s *Service) GetTask(ctx context.Context, tenantID, taskID int64) (Task, error) {
-	if tenantID < 0 || taskID <= 0 {
-		return Task{}, apperr.ErrTransferTaskInvalid
-	}
-	return s.store.GetTask(ctx, tenantID, taskID)
-}
-
-// ListTasks 查询当前账号的导入导出任务,返回当前页、总记录数与规范化后的分页参数。
-func (s *Service) ListTasks(ctx context.Context, query TaskListQuery) ([]Task, int64, int, int, error) {
-	if query.TenantID < 0 || query.AccountID <= 0 {
-		return nil, 0, 0, 0, apperr.ErrTransferTaskInvalid
-	}
-	if query.Status != "" && !validStatus(query.Status) {
-		return nil, 0, 0, 0, apperr.ErrTransferTaskInvalid
-	}
-	page, size := pagex.Normalize(query.Page, query.Size)
-	limit, offset := pagex.LimitOffset(page, size)
-	items, total, err := s.store.ListTasks(ctx, ListTasksQuery{
-		TenantID:  query.TenantID,
-		AccountID: query.AccountID,
-		Status:    query.Status,
-		Limit:     limit,
-		Offset:    offset,
+	task, err := s.store.createTask(ctx, taskSnapshot{
+		Input:       input,
+		TaskID:      s.ids.Generate(),
+		TenantID:    id.TenantID,
+		AccountID:   id.AccountID,
+		Subject:     strings.TrimSpace(req.Subject),
+		Status:      StatusPending,
+		ContentType: strings.TrimSpace(req.ContentType),
+		FileName:    fileName,
+		MaxAttempts: s.config.MaxAttempts,
 	})
 	if err != nil {
-		return nil, 0, 0, 0, err
+		return TaskDTO{}, err
 	}
-	return items, total, page, size, nil
+	return task.dto(), nil
 }
 
-// ListDueExports 只扫描本类可领取任务，终态和有效租约不会占据后续扫描批次。
-func (s *Service) ListDueExports(ctx context.Context, subject string, limit int32) ([]Task, error) {
-	if strings.TrimSpace(subject) == "" || limit <= 0 {
-		return nil, apperr.ErrTransferTaskInvalid
+func (s *Service) listTasks(ctx context.Context, status Status, page, size int) ([]TaskDTO, int64, error) {
+	id, err := taskIdentity(ctx)
+	if err != nil {
+		return nil, 0, err
 	}
-	return s.store.ListDueExports(ctx, subject, limit)
+	limit, offset := pagex.LimitOffset(page, size)
+	return s.store.listTasks(ctx, id.TenantID, id.AccountID, status, limit, offset)
 }
 
-// ProcessExport 领取后使用同一任务的输入执行；竞争失败由后续权威任务扫描自然处理。
-func (s *Service) ProcessExport(ctx context.Context, tenantID, taskID int64, build func(context.Context, Task) ([]byte, error)) error {
-	if tenantID < 0 || taskID <= 0 || build == nil {
+// RunDueExports 只扫描本类到期任务，单项失败不阻断本轮后续任务。
+func (s *Service) RunDueExports(ctx context.Context, subject string, batchSize int, build func(context.Context, ExportInput) ([]byte, error)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	limit, ok := intx.Int32(batchSize)
+	subject = strings.TrimSpace(subject)
+	if !ok || limit <= 0 || subject == "" || build == nil {
 		return apperr.ErrTransferTaskInvalid
 	}
-	task, err := s.store.ClaimTask(ctx, tenantID, taskID, uuid.New().String(), s.manager.Config.LeaseDuration)
+	keys, err := s.store.listDueExports(ctx, subject, limit)
+	if err != nil {
+		return errors.Join(err, ctx.Err())
+	}
+	var failures error
+	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(failures, err)
+		}
+		if err := s.processExport(ctx, subject, key, build); err != nil {
+			failures = errors.Join(failures, fmt.Errorf("导出失败 subject=%s tenant_id=%d task_id=%d: %w", subject, key.TenantID, key.TaskID, err))
+		}
+	}
+	return errors.Join(failures, ctx.Err())
+}
+
+func (s *Service) processExport(ctx context.Context, subject string, key taskKey, build func(context.Context, ExportInput) ([]byte, error)) error {
+	task, err := s.store.claimTask(ctx, subject, key, rand.Text(), s.config.LeaseDuration)
 	if errors.Is(err, errTaskNotClaimable) {
 		return nil
 	}
@@ -173,22 +180,22 @@ func (s *Service) ProcessExport(ctx context.Context, tenantID, taskID int64, bui
 		return err
 	}
 	if err := s.runExport(ctx, task, build); err != nil {
-		_, writeErr := s.store.FailTask(ctx, task, strings.TrimSpace(err.Error()), s.manager.Config.RetryDelay)
+		writeErr := s.store.failTask(ctx, task, logging.ErrorText(err), s.config.RetryDelay)
 		return errors.Join(err, writeErr)
 	}
 	return nil
 }
 
-func (s *Service) runWithLease(ctx context.Context, task Task, run func(context.Context) error) error {
-	if task.TenantID < 0 || task.TaskID <= 0 || task.Status != StatusRunning || strings.TrimSpace(task.LeaseToken) == "" || run == nil {
+func (s *Service) runWithLease(ctx context.Context, task taskSnapshot, run func(context.Context) error) error {
+	if task.TenantID < 0 || task.TaskID <= 0 || task.Status != StatusRunning || strings.TrimSpace(task.leaseToken) == "" || run == nil {
 		return apperr.ErrTransferTaskInvalid
 	}
-	leaseDuration := s.manager.Config.LeaseDuration
+	leaseDuration := s.config.LeaseDuration
 	if leaseDuration < 3*time.Second {
 		return apperr.ErrTransferTaskInvalid
 	}
 	started, lost, err := background.WithRenewal(ctx, leaseDuration, func(ctx context.Context) (bool, error) {
-		return s.store.RenewTaskLease(ctx, task.TenantID, task.TaskID, task.LeaseToken, leaseDuration)
+		return s.store.renewTaskLease(ctx, task.TenantID, task.TaskID, task.leaseToken, leaseDuration)
 	}, run)
 	if !started {
 		if err != nil {
@@ -202,17 +209,17 @@ func (s *Service) runWithLease(ctx context.Context, task Task, run func(context.
 	return err
 }
 
-func (s *Service) runExport(ctx context.Context, task Task, build func(context.Context, Task) ([]byte, error)) error {
+func (s *Service) runExport(ctx context.Context, task taskSnapshot, build func(context.Context, ExportInput) ([]byte, error)) error {
 	if task.AccountID <= 0 {
 		return apperr.ErrTransferTaskInvalid
 	}
 	var plan storage.UploadPlan
 	err := s.runWithLease(ctx, task, func(workCtx context.Context) error {
-		data, err := build(workCtx, task)
+		data, err := build(workCtx, ExportInput{TenantID: task.TenantID, AccountID: task.AccountID, Input: task.Input})
 		if err != nil {
 			return err
 		}
-		name, err := leaseArtifactFileName(task.FileName, task.LeaseToken)
+		name, err := leaseArtifactFileName(task.FileName, task.leaseToken)
 		if err != nil {
 			return err
 		}
@@ -234,8 +241,8 @@ func (s *Service) runExport(ctx context.Context, task Task, build func(context.C
 	})
 	registrationUncertain := false
 	if err == nil {
-		_, err = s.store.completeTask(ctx, task, Artifact{ObjectRef: plan.ObjectRef, Size: plan.Size})
-		registrationUncertain = errors.Is(err, db.ErrCommitOutcomeUnknown)
+		err = s.store.completeTask(ctx, task, plan.ObjectRef, plan.Size)
+		registrationUncertain = errors.Is(err, storeerr.ErrCommitOutcomeUnknown)
 	}
 	if err == nil || plan.Key == "" {
 		return err
@@ -245,86 +252,66 @@ func (s *Service) runExport(ctx context.Context, task Task, build func(context.C
 	})
 }
 
-// BuildDownloadGrant 校验任务归属，并把下载授权绑定到申请账号。
-func (s *Service) BuildDownloadGrant(ctx context.Context, tenantID, taskID, accountID int64, tenantAdmin bool) (DownloadGrantDTO, error) {
-	task, err := s.GetTask(ctx, tenantID, taskID)
+func taskIdentity(ctx context.Context) (tenant.Identity, error) {
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
 	if err != nil {
-		return DownloadGrantDTO{}, err
+		return tenant.Identity{}, err
 	}
-	if err := EnsureTaskOwner(task, tenantID, accountID, tenantAdmin); err != nil {
-		return DownloadGrantDTO{}, err
+	if id.IsSystem || (!id.IsPlatform && id.TenantID <= 0) {
+		return tenant.Identity{}, apperr.ErrUnauthorized
 	}
-	if task.Status != StatusSucceeded || strings.TrimSpace(task.Artifact.ObjectRef) == "" {
-		return DownloadGrantDTO{}, apperr.ErrTransferTaskNotDownloadable
+	if id.IsPlatform {
+		id.TenantID = 0
+	}
+	return id, nil
+}
+
+func (s *Service) accessibleTask(ctx context.Context, taskID int64) (taskSnapshot, int64, error) {
+	id, err := taskIdentity(ctx)
+	if err != nil {
+		return taskSnapshot{}, 0, err
+	}
+	if taskID <= 0 {
+		return taskSnapshot{}, 0, apperr.ErrTransferTaskInvalid
+	}
+	task, err := s.store.getTask(ctx, id.TenantID, taskID)
+	if err != nil {
+		return taskSnapshot{}, 0, err
+	}
+	if task.AccountID != id.AccountID && !auth.IsSchoolAdmin(ctx) {
+		return taskSnapshot{}, 0, apperr.ErrTransferTaskForbidden
+	}
+	return task, id.AccountID, nil
+}
+
+func (s *Service) downloadGrant(ctx context.Context, taskID int64) (downloadGrantDTO, error) {
+	task, viewerID, err := s.accessibleTask(ctx, taskID)
+	if err != nil {
+		return downloadGrantDTO{}, err
+	}
+
+	if task.Status != StatusSucceeded || strings.TrimSpace(task.artifactRef) == "" {
+		return downloadGrantDTO{}, apperr.ErrTransferTaskNotDownloadable
 	}
 	token, grant, err := s.files.IssueDownloadGrant(storage.IssueDownloadGrantRequest{
 		TenantID:           task.TenantID,
 		ResourceTenantID:   task.TenantID,
-		AccountID:          accountID,
+		AccountID:          viewerID,
 		AllowPlatformScope: task.TenantID == 0,
-		ObjectRef:          task.Artifact.ObjectRef,
+		ObjectRef:          task.artifactRef,
 		Module:             "transfer",
 		ResourceType:       "export",
 		ResourceID:         ids.Format(task.TaskID),
 	})
 	if err != nil {
-		return DownloadGrantDTO{}, apperr.AsAppError(err)
+		return downloadGrantDTO{}, apperr.AsAppError(err)
 	}
-	return DownloadGrantDTO{Token: token, Task: TaskToDTO(task), ExpiresAt: timex.RFC3339OrEmpty(grant.ExpiresAt)}, nil
-}
-
-// EnsureTaskOwner 校验任务访问者必须在同租户内,且只能读本人任务或由租户管理员读取。
-func EnsureTaskOwner(task Task, tenantID, accountID int64, tenantAdmin bool) error {
-	if task.TenantID != tenantID {
-		return apperr.ErrTransferTaskForbidden
-	}
-	if task.AccountID != accountID && !tenantAdmin {
-		return apperr.ErrTransferTaskForbidden
-	}
-	return nil
-}
-
-// TaskToDTO 把基础层任务快照转换成外部 JSON 安全 ID。
-func TaskToDTO(task Task) TaskDTO {
-	return TaskDTO{
-		TaskID:              ids.Format(task.TaskID),
-		Subject:             task.Subject,
-		Status:              string(task.Status),
-		ContentType:         task.ContentType,
-		FileName:            task.FileName,
-		AttemptCount:        task.AttemptCount,
-		MaxAttempts:         task.MaxAttempts,
-		ArtifactSize:        task.Artifact.Size,
-		ArtifactContentType: task.Artifact.ContentType,
-		ArtifactFileName:    task.Artifact.FileName,
-		CreatedAt:           timex.RFC3339OrEmpty(task.CreatedAt),
-		CompletedAt:         timex.RFC3339OrEmpty(task.CompletedAt),
-		NextAttemptAfter:    timex.RFC3339OrEmpty(task.NextAttemptAfter),
-	}
-}
-
-// TasksToDTO 批量转换任务快照。
-func TasksToDTO(tasks []Task) []TaskDTO {
-	out := make([]TaskDTO, 0, len(tasks))
-	for _, task := range tasks {
-		out = append(out, TaskToDTO(task))
-	}
-	return out
-}
-
-// validStatus 限制统一导入导出任务的公开过滤状态。
-func validStatus(status Status) bool {
-	switch status {
-	case StatusPending, StatusRunning, StatusRetrying, StatusSucceeded, StatusFailed:
-		return true
-	default:
-		return false
-	}
+	return downloadGrantDTO{Token: token, Task: task.dto(), ExpiresAt: timex.RFC3339OrEmpty(grant.ExpiresAt)}, nil
 }
 
 // AlertMetrics 为运维告警读取导入导出最终失败数量。
 func (s *Service) AlertMetrics(ctx context.Context, q contracts.AlertMetricQuery) (map[string]float64, error) {
-	n, err := s.store.CountFailures(ctx, q)
+	n, err := s.store.countFailures(ctx, q)
 	if err != nil {
 		return nil, err
 	}

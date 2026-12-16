@@ -28,6 +28,7 @@ import {
   Button,
   Card,
   CardHeader,
+  DataPanel,
   Empty,
   Icon,
   ListRow,
@@ -45,7 +46,7 @@ import {
   cn,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
-import { ResourceState } from '../../../../components/ResourceState'
+import { ResourceError, ResourceState } from '../../../../components/ResourceState'
 import {
   locationLabel,
   useAsyncResource,
@@ -393,12 +394,7 @@ function UpcomingAssignments({ courseId, onShowAll }: { courseId: string; onShow
             <Skeleton variant="line" lines={2} />
           </div>
         ) : assignments.status === 'error' ? (
-          <p className="px-2 pb-2 text-sm text-ink-sub">
-            作业暂时读不到。
-            <button type="button" onClick={assignments.reload} className="ml-1 text-primary hover:underline">
-              重试
-            </button>
-          </p>
+          <ResourceError resource={assignments} surface="compact" />
         ) : upcoming.length === 0 ? (
           <p className="px-2 pb-2 text-sm text-ink-sub">没有待完成的作业。</p>
         ) : (
@@ -454,12 +450,7 @@ function LatestAnnouncements({ courseId, onShowAll }: { courseId: string; onShow
         {announcements.status === 'loading' ? (
           <Skeleton variant="line" lines={2} />
         ) : announcements.status === 'error' ? (
-          <p className="text-sm text-ink-sub">
-            公告暂时读不到。
-            <button type="button" onClick={announcements.reload} className="ml-1 text-primary hover:underline">
-              重试
-            </button>
-          </p>
+          <ResourceError resource={announcements} surface="compact" />
         ) : list.length === 0 ? (
           <p className="text-sm text-ink-sub">老师还没有发布公告。</p>
         ) : (
@@ -493,7 +484,7 @@ function DiscussionEntry({ onOpen }: { onOpen: () => void }) {
     <button
       type="button"
       onClick={onOpen}
-      className="pressable flex items-center gap-3 rounded-lg bg-surface px-5 py-4 text-left shadow-xs transition-shadow hover:shadow-sm focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+      className="pressable flex items-center gap-3 rounded-lg bg-surface px-5 py-4 text-left shadow-xs transition-shadow hover:shadow-sm"
     >
       <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-primary-soft text-primary">
         <Icon icon={MessageSquare} size="sm" />
@@ -521,7 +512,7 @@ function AllAssignments({ courseId }: { courseId: string }) {
   )
 
   return (
-    <div className="overflow-hidden rounded-lg bg-surface shadow-xs">
+    <DataPanel label="课程作业" footer={<Pagination {...assignments.pagination} />}>
       <ResourceState
         resource={assignments}
         emptyIcon={ClipboardList}
@@ -542,57 +533,47 @@ function AllAssignments({ courseId }: { courseId: string }) {
             return new Date(a.due_at).getTime() - new Date(b.due_at).getTime()
           })
           return (
-            <>
-              <ul className="divide-y divide-line">
-                {sorted.map((assignment) => {
-                  const deadline = formatRelativeDeadline(assignment.due_at)
-                  const overdue = deadline.urgency === 'overdue'
-                  const attempts = assignment.my_submission?.attempts ?? 0
-                  const usedUp = attempts >= assignment.max_attempts
-                  const closed = overdue || usedUp
-                  const base = `/student/courses/${courseId}/assignments/${assignment.id}`
-                  return (
-                    <li key={assignment.id}>
-                      <ListRow
-                        href={closed ? `${base}/submissions` : base}
-                        onNavigate={navigate}
-                        leading={
-                          <Icon icon={ClipboardList} size="md" className={cn(closed ? 'text-ink-faint' : 'text-primary')} />
-                        }
-                        title={assignment.title}
-                        meta={`${formatDateTime(assignment.due_at)} 截止 · 已交 ${attempts}/${assignment.max_attempts} 次 · ${latePolicyLabel(assignment.late_policy)}`}
-                        trailing={
-                          <>
-                            {assignment.my_submission && assignment.my_submission.latest_status !== 0 ? (
-                              <span className="whitespace-nowrap text-sm text-ink-sub">
-                                {submissionStatusLabel(assignment.my_submission.latest_status)}
-                              </span>
-                            ) : null}
-                            <Badge tone={ASSIGNMENT_DUE_TONE[deadline.urgency]}>{deadline.text}</Badge>
-                            {closed || attempts === 0 ? null : (
-                              <Button variant="ghost" size="sm" onClick={() => navigate(`${base}/submissions`)}>
-                                看结果
-                              </Button>
-                            )}
-                          </>
-                        }
-                      />
-                    </li>
-                  )
-                })}
-              </ul>
-              <div className="border-t border-line px-4 py-3">
-                <Pagination
-                  page={assignments.page}
-                  pageSize={assignments.pageSize}
-                  total={assignments.total}
-                  onPageChange={assignments.setPage}
-                />
-              </div>
-            </>
+            <ul className="divide-y divide-line">
+              {sorted.map((assignment) => {
+                const deadline = formatRelativeDeadline(assignment.due_at)
+                const overdue = deadline.urgency === 'overdue'
+                const attempts = assignment.my_submission?.attempts ?? 0
+                const usedUp = attempts >= assignment.max_attempts
+                const closed = overdue || usedUp
+                const base = `/student/courses/${courseId}/assignments/${assignment.id}`
+                return (
+                  <li key={assignment.id}>
+                    <ListRow
+                      href={closed ? `${base}/submissions` : base}
+                      onNavigate={navigate}
+                      leading={
+                        <Icon icon={ClipboardList} size="md" className={cn(closed ? 'text-ink-faint' : 'text-primary')} />
+                      }
+                      title={assignment.title}
+                      meta={`${formatDateTime(assignment.due_at)} 截止 · 已交 ${attempts}/${assignment.max_attempts} 次 · ${latePolicyLabel(assignment.late_policy)}`}
+                      trailing={
+                        <>
+                          {assignment.my_submission && assignment.my_submission.latest_status !== 0 ? (
+                            <span className="whitespace-nowrap text-sm text-ink-sub">
+                              {submissionStatusLabel(assignment.my_submission.latest_status)}
+                            </span>
+                          ) : null}
+                          <Badge tone={ASSIGNMENT_DUE_TONE[deadline.urgency]}>{deadline.text}</Badge>
+                          {closed || attempts === 0 ? null : (
+                            <Button variant="ghost" size="sm" onClick={() => navigate(`${base}/submissions`)}>
+                              看结果
+                            </Button>
+                          )}
+                        </>
+                      }
+                    />
+                  </li>
+                )
+              })}
+            </ul>
           )
         }}
       </ResourceState>
-    </div>
+    </DataPanel>
   )
 }

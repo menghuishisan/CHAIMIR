@@ -1,33 +1,33 @@
-import axios, {
-  type AxiosError,
-  type AxiosInstance,
-  type AxiosRequestConfig,
-  type InternalAxiosRequestConfig,
-} from 'axios'
+import axios, { type AxiosRequestConfig, type AxiosResponse } from 'axios'
 import {
   API_BASE_PATH,
   API_ERROR_CODES,
   API_SUCCESS_CODE,
   API_TRANSPORT_ERROR_MESSAGES,
 } from './constants'
+import { sandboxToolOrigin } from './toolProxyUrl'
 
-const REQUEST_TIMEOUT_MS = 30_000
+const transportOptions = {
+  timeout: 30_000,
+  withCredentials: true,
+  validateStatus: () => true,
+} satisfies AxiosRequestConfig
 
-export interface ApiConfig {
-  getToken?: () => string | null
-  hasRefreshSession?: () => boolean
-  onTokensRefreshed?: (tokens: TokenRefreshResponse) => void
-  onUnauthorized?: () => void
+export interface ApiSession {
+  getAccessToken: () => string | null
+  setAccessToken: (token: string) => void
+  expire: () => void
 }
 
-export interface ApiResponse<T = unknown> {
-  /** 后端信封业务码，成功恒为 '0'（对齐 apperr.CodeOK） */
+interface ApiEnvelope {
   code: string
-  /** 用户向文案，后端每个错误码都带，前端不改写 */
   message: string
-  data?: T
+  data?: unknown
   trace_id?: string
 }
+
+type Outcome<T> = { value: T } | { error: ApiEnvelope }
+type Decode<T> = (response: AxiosResponse<unknown>) => Outcome<T> | Promise<Outcome<T>>
 
 /**
  * ApiError 是 API 客户端唯一对外抛出的错误类型。
@@ -49,170 +49,73 @@ export class ApiError extends Error {
   }
 }
 
-export interface TokenRefreshResponse {
-  access_token: string
-  must_change_pwd?: boolean
-}
-
-interface RetriableRequestConfig extends InternalAxiosRequestConfig {
-  chaimirRetried?: boolean
-}
-
 export class ApiClient {
-  private readonly client: AxiosInstance
-  private readonly config: ApiConfig
-  private refreshPromise: Promise<void> | null = null
+  private readonly client = axios.create({
+    ...transportOptions,
+    baseURL: API_BASE_PATH,
+    allowAbsoluteUrls: false,
+  })
+  private refreshing?: { from: string | null; result: Promise<string | undefined> }
+  private rotation?: { from: string | null; to: string }
 
-  constructor(config: ApiConfig) {
-    this.config = config
-    this.client = axios.create({
-      baseURL: API_BASE_PATH,
-      timeout: REQUEST_TIMEOUT_MS,
-      withCredentials: true,
-    })
+  constructor(private readonly session?: ApiSession) {}
 
-    this.setupInterceptors()
-  }
+  private async request<T>(config: AxiosRequestConfig, decode: Decode<T> = readJSON<T>): Promise<T> {
+    const send = async (token: string | null) => decode(await receive(this.client.request<unknown>({
+      ...config,
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    })))
 
-  private setupInterceptors() {
-    this.client.interceptors.request.use(
-      (config: InternalAxiosRequestConfig) => {
-        const token = this.config.getToken?.()
-        if (token && config.headers) {
-          config.headers.Authorization = `Bearer ${token}`
-        }
-        if (config.headers) {
-          // FormData 的 boundary 必须由浏览器生成;固定 JSON 头会让 multipart 请求缺少 boundary。
-          if (typeof FormData !== 'undefined' && config.data instanceof FormData) {
-            delete config.headers['Content-Type']
-          } else if (!config.headers['Content-Type']) {
-            config.headers['Content-Type'] = 'application/json'
-          }
-        }
-        return config
-      },
-      (error) => {
-        return Promise.reject(transformTransportError(error))
+    const session = this.session
+    let token = session?.getAccessToken() ?? null
+    let outcome = await send(token)
+    if ('error' in outcome && session && outcome.error.code === API_ERROR_CODES.UNAUTHORIZED) {
+      const renewed = await this.refreshFor(session, token)
+      if (renewed && renewed === session.getAccessToken()) {
+        token = renewed
+        outcome = await send(token)
       }
-    )
-
-    // HTTP 200 仅表示收到业务响应，具体结果由信封的 code 决定。
-    this.client.interceptors.response.use(
-      async (response) => {
-        const requestConfig = response.config as RetriableRequestConfig
-
-        // 成功下载按原样透出;失败仍是平台统一 JSON 信封,必须复用同一错误和刷新链路。
-        if (requestConfig.responseType === 'blob') {
-          const disposition = response.headers['content-disposition']
-          if (typeof disposition === 'string' && disposition.trim() !== '') {
-            return { blob: response.data, disposition } as never
-          }
-          const apiResponse = await envelopeFromBlob(response.data)
-          if (!apiResponse || apiResponse.code === API_SUCCESS_CODE) {
-            return Promise.reject(new ApiError(API_TRANSPORT_ERROR_MESSAGES.MALFORMED_RESPONSE))
-          }
-          return this.handleEnvelope(apiResponse, requestConfig) as never
-        }
-
-        if (!isEnvelope(response.data)) {
-          return Promise.reject(new ApiError(API_TRANSPORT_ERROR_MESSAGES.MALFORMED_RESPONSE))
-        }
-
-        return this.handleEnvelope(response.data, requestConfig) as never
-      },
-      async (error: AxiosError) => {
-        const requestConfig = error.config as RetriableRequestConfig | undefined
-        if (requestConfig?.responseType === 'blob' && error.response) {
-          const apiResponse = await envelopeFromBlob(error.response.data)
-          if (apiResponse && apiResponse.code !== API_SUCCESS_CODE) {
-            try {
-              return await this.handleEnvelope(apiResponse, requestConfig)
-            } catch (cause) {
-              return Promise.reject(cause)
-            }
-          }
-        }
-        return Promise.reject(transformTransportError(error))
-      }
-    )
-  }
-
-  /** handleEnvelope 统一处理普通 JSON 请求与 Blob 失败响应中的平台信封。 */
-  private async handleEnvelope(
-    apiResponse: ApiResponse,
-    requestConfig: RetriableRequestConfig
-  ): Promise<unknown> {
-    if (apiResponse.code === API_SUCCESS_CODE) {
-      return apiResponse.data !== undefined ? apiResponse.data : apiResponse
     }
 
-    // 登录态失效：用 Refresh Token 轮转一次并重放原请求。
-    if (this.shouldRefresh(apiResponse, requestConfig)) {
-      requestConfig.chaimirRetried = true
-      // 刷新错误保留自己的类别和报障编号，临时网络故障不能被改写为原请求的登录失效。
-      await this.refreshAccessToken()
-      return this.request(requestConfig)
+    if ('value' in outcome) return outcome.value
+    if (session && session.getAccessToken() === token && requiresReauthentication(outcome.error.code)) {
+      session.expire()
     }
-
-    if (requiresReauthentication(apiResponse.code)) {
-      this.config.onUnauthorized?.()
-    }
-    throw transformApiError(apiResponse)
+    throw toApiError(outcome.error)
   }
 
-  /** shouldRefresh 只对后端明确的登录失效错误触发一次令牌轮转。 */
-  private shouldRefresh(response: ApiResponse, requestConfig: RetriableRequestConfig): boolean {
-    return (
-      response.code === API_ERROR_CODES.UNAUTHORIZED &&
-      Boolean(this.config.hasRefreshSession?.()) &&
-      !requestConfig.chaimirRetried &&
-      !requestConfig.url?.endsWith('/auth/refresh')
-    )
-  }
-
-  /** refreshAccessToken 单飞轮转 Refresh Token，并让并发失败请求等待同一结果。 */
-  private refreshAccessToken(): Promise<void> {
-    if (this.refreshPromise) return this.refreshPromise
-
-    this.refreshPromise = this.performTokenRefresh().finally(() => {
-      this.refreshPromise = null
+  private refreshFor(session: ApiSession, from: string | null) {
+    const current = session.getAccessToken()
+    if (current !== from) {
+      // 旧响应可能迟于轮转完成；只能重用由该令牌轮转得到的当前凭据。
+      return this.rotation?.from === from && this.rotation.to === current ? current : undefined
+    }
+    if (this.refreshing) return this.refreshing.from === from ? this.refreshing.result : undefined
+    const result = this.rotateAccessToken(session, from).finally(() => {
+      this.refreshing = undefined
     })
-    return this.refreshPromise
+    this.refreshing = { from, result }
+    return result
   }
 
-  /** performTokenRefresh 使用独立客户端完成轮转，避免刷新请求进入业务响应拦截器。 */
-  private async performTokenRefresh(): Promise<void> {
-    const response = await axios
-      .post<ApiResponse<TokenRefreshResponse>>(
-        `${API_BASE_PATH}/auth/refresh`,
-        {},
-        {
-          timeout: REQUEST_TIMEOUT_MS,
-          withCredentials: true,
-          headers: { 'Content-Type': 'application/json', 'X-Chaimir-Refresh': '1' },
-        }
-      )
-      .catch((error: AxiosError) => {
-        throw transformTransportError(error)
-      })
-    const envelope = response.data
-    if (!isEnvelope(envelope)) {
-      throw new ApiError(API_TRANSPORT_ERROR_MESSAGES.MALFORMED_RESPONSE)
+  private async rotateAccessToken(session: ApiSession, from: string | null): Promise<string | undefined> {
+    const response = await receive(axios.post<unknown>(
+      `${API_BASE_PATH}/auth/refresh`,
+      {},
+      { ...transportOptions, headers: { 'X-Chaimir-Refresh': '1' } }
+    ))
+    const outcome = readJSON<unknown>(response)
+    if ('error' in outcome) {
+      if (session.getAccessToken() === from && requiresReauthentication(outcome.error.code)) session.expire()
+      throw toApiError(outcome.error)
     }
-    if (envelope.code !== API_SUCCESS_CODE) {
-      // 仅服务端明确拒绝当前会话时清除登录态；其他业务失败仍保留原信封。
-      if (requiresReauthentication(envelope.code)) this.config.onUnauthorized?.()
-      throw transformApiError(envelope)
-    }
-    if (typeof envelope.data?.access_token !== 'string' || !envelope.data.access_token.trim()) {
-      throw new ApiError(API_TRANSPORT_ERROR_MESSAGES.MALFORMED_RESPONSE)
-    }
-    this.config.onTokensRefreshed?.(envelope.data)
-  }
-
-  private request<T>(config: AxiosRequestConfig): Promise<T> {
-    // 响应拦截器已取出业务数据，Axios 类型仍声明为原始响应。
-    return this.client.request(config) as Promise<unknown> as Promise<T>
+    const data = outcome.value
+    const token = data && typeof data === 'object' && 'access_token' in data ? data.access_token : undefined
+    if (typeof token !== 'string' || !token.trim()) throw malformedResponse()
+    if (session.getAccessToken() !== from) return undefined
+    session.setAccessToken(token)
+    this.rotation = { from, to: token }
+    return token
   }
 
   get<T = unknown>(url: string, params?: object): Promise<T> {
@@ -254,32 +157,9 @@ export class ApiClient {
     return `${API_BASE_PATH}${normalizePath(path)}${queryString(query)}`
   }
 
-  /**
-   * 基于独立工具 origin 生成浏览器工具代理入口地址;鉴权 query 由上层短时票据接口显式传入。
-   * 工具页必须与平台页面分 origin，避免被嵌入页面读取平台 DOM 或同源凭据。
-   */
-  public browserURLAtOrigin(
-    origin: string,
-    path: string,
-    query?: Record<string, string | undefined>
-  ): string {
-    let parsedOrigin: URL
-    try {
-      parsedOrigin = new URL(origin.trim())
-    } catch {
-      throw new Error('工具代理 origin 必须配置为有效的 HTTPS origin')
-    }
-    if (
-      parsedOrigin.protocol !== 'https:' ||
-      parsedOrigin.username ||
-      parsedOrigin.password ||
-      parsedOrigin.pathname !== '/' ||
-      parsedOrigin.search ||
-      parsedOrigin.hash
-    ) {
-      throw new Error('工具代理 origin 必须使用 HTTPS')
-    }
-    return `${parsedOrigin.origin}${normalizePath(path)}${queryString(query)}`
+  /** 由模块提供已编码的工具代理路径，票据由同一模块按前缀换取。 */
+  browserURLAtOrigin(origin: string, path: `/${string}`): URL {
+    return new URL(sandboxToolOrigin(origin, window.location.origin) + path)
   }
 
   // === 文件上传 ===
@@ -320,14 +200,8 @@ export class ApiClient {
    * (`httpx.WriteAttachment*` 经单段化后使用标准 MIME 序列化),
    * 客户端不自造名字、不按多个业务字段依次取值。
    */
-  async getAttachment(url: string, params?: object): Promise<AttachmentResponse> {
-    const response = await this.request<AttachmentResult>({
-      method: 'GET',
-      url,
-      params,
-      responseType: 'blob',
-    })
-    return { blob: response.blob, fileName: attachmentFileName(response.disposition) }
+  getAttachment(url: string, params?: object): Promise<AttachmentResponse> {
+    return this.request({ method: 'GET', url, params, responseType: 'blob' }, readAttachment)
   }
 }
 
@@ -344,12 +218,6 @@ export interface AttachmentResponse {
   fileName: string
 }
 
-/** AttachmentResult 是响应拦截器为附件请求透出的内部载荷。 */
-interface AttachmentResult {
-  blob: Blob
-  disposition: unknown
-}
-
 /**
  * attachmentFileName 从 Content-Disposition 解析保存文件名。
  * 只接收统一出口经安全文件名处理后的标准库序列化形式，UTF-8 扩展值使用原生解码。
@@ -360,12 +228,12 @@ function attachmentFileName(disposition: unknown): string {
     ? /^attachment; filename(?:\*=utf-8''([^;]+)|="([^"]+)"|=([^;\s"]+))$/.exec(disposition)
     : null
   if (!matched) {
-    throw new ApiError(API_TRANSPORT_ERROR_MESSAGES.MALFORMED_RESPONSE)
+    throw malformedResponse()
   }
   try {
     return matched[1] ? decodeURIComponent(matched[1]) : matched[2] ?? matched[3]
   } catch {
-    throw new ApiError(API_TRANSPORT_ERROR_MESSAGES.MALFORMED_RESPONSE)
+    throw malformedResponse()
   }
 }
 
@@ -378,59 +246,52 @@ function requiresReauthentication(code: string): boolean {
   )
 }
 
-/**
- * isEnvelope 判断 200 响应体是否为平台统一信封。
- * 后端所有业务出口都写信封(见 internal/platform/response),拿到非信封的 200
- * 说明响应来自网关或代理而不是后端,不能当业务结果解读。
- */
-function isEnvelope(data: unknown): data is ApiResponse {
-  if (!data || typeof data !== 'object') return false
-  const candidate = data as Record<string, unknown>
-  return typeof candidate.code === 'string' && typeof candidate.message === 'string'
+function isEnvelope(data: unknown): data is ApiEnvelope {
+  return typeof data === 'object' && data !== null &&
+    'code' in data && typeof data.code === 'string' &&
+    'message' in data && typeof data.message === 'string' &&
+    (!('trace_id' in data) || typeof data.trace_id === 'string')
 }
 
-/** envelopeFromBlob 从无附件响应头的响应体中恢复平台错误信封。 */
-async function envelopeFromBlob(data: unknown): Promise<ApiResponse | undefined> {
-  let text: string
-  if (typeof data === 'string') {
-    text = data
-  } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
-    text = await data.text()
-  } else if (data instanceof ArrayBuffer) {
-    text = new TextDecoder().decode(data)
-  } else if (ArrayBuffer.isView(data)) {
-    text = new TextDecoder().decode(data)
-  } else {
-    return undefined
+function isSuccessfulHTTP(status: number): boolean {
+  return status >= 200 && status < 300
+}
+
+function readJSON<T>({ data, status }: AxiosResponse<unknown>): Outcome<T> {
+  if (!isSuccessfulHTTP(status) || !isEnvelope(data)) throw malformedResponse()
+  return data.code === API_SUCCESS_CODE ? { value: data.data as T } : { error: data }
+}
+
+async function readAttachment({ data, headers, status }: AxiosResponse<unknown>): Promise<Outcome<AttachmentResponse>> {
+  if (!(data instanceof Blob)) throw malformedResponse()
+  const disposition = headers['content-disposition']
+  if (isSuccessfulHTTP(status) && typeof disposition === 'string' && disposition.trim()) {
+    return { value: { blob: data, fileName: attachmentFileName(disposition) } }
   }
+
+  const text = await data.text()
+  let body: unknown
   try {
-    const parsed: unknown = JSON.parse(text)
-    return isEnvelope(parsed) ? parsed : undefined
+    body = JSON.parse(text)
   } catch {
-    return undefined
+    throw malformedResponse()
   }
+  if (isEnvelope(body) && body.code !== API_SUCCESS_CODE) return { error: body }
+  throw malformedResponse()
 }
 
-/**
- * transformTransportError 处理「拿不到后端信封」的传输层失败。
- * 后端业务面恒返回 200 信封,所以进入 axios error 分支只有两种情况:
- * 请求根本没拿到响应(断网/DNS/超时/连接被拒),或网关直接写了非 2xx 响应。
- * 这两种情况下后端 message 与 trace_id 都不存在,只能用客户端固定文案表达。
- */
-function transformTransportError(error: AxiosError): ApiError {
-  return new ApiError(
-    error.response
-      ? API_TRANSPORT_ERROR_MESSAGES.MALFORMED_RESPONSE
-      : API_TRANSPORT_ERROR_MESSAGES.NETWORK
-  )
+/** Axios 负责 HTTP、超时和取消；读取成功后再按平台契约解包。 */
+function receive(request: Promise<AxiosResponse<unknown>>): Promise<AxiosResponse<unknown>> {
+  return request.catch(() => {
+    throw new ApiError(API_TRANSPORT_ERROR_MESSAGES.NETWORK)
+  })
 }
 
-/**
- * transformApiError 把后端业务错误信封转换为统一 ApiError。
- * message 与 trace_id 由后端签发(apperr 每个错误码都带用户向文案),前端原样透出,
- * 不改写、不补编号(§8 错误暴露分层)。
- */
-function transformApiError(response: ApiResponse): ApiError {
+function malformedResponse(): ApiError {
+  return new ApiError(API_TRANSPORT_ERROR_MESSAGES.MALFORMED_RESPONSE)
+}
+
+function toApiError(response: ApiEnvelope): ApiError {
   return new ApiError(response.message, response.code, response.trace_id)
 }
 

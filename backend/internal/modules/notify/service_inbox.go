@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 

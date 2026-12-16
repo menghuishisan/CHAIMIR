@@ -5,6 +5,8 @@ import (
 	"crypto/cipher"
 	"encoding/base64"
 	"fmt"
+
+	"chaimir/pkg/privacy"
 )
 
 // Cipher 封装 AES-GCM 所需的 AEAD 实例。
@@ -36,8 +38,12 @@ func (c *Cipher) Encrypt(plaintext []byte) ([]byte, error) {
 	return c.gcm.Seal(nil, nil, plaintext, nil), nil
 }
 
-// ProtectPhone 返回手机号密文和检索用 HMAC。
+// ProtectPhone 对同一个规范手机号加密并计算检索 HMAC。
 func ProtectPhone(cipher *Cipher, hmacKey []byte, phone string) (enc []byte, hash []byte, err error) {
+	phone, ok := privacy.NormalizePhone(phone)
+	if !ok {
+		return nil, nil, fmt.Errorf("手机号格式无效")
+	}
 	enc, err = cipher.Encrypt([]byte(phone))
 	if err != nil {
 		return nil, nil, err

@@ -7,10 +7,10 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 

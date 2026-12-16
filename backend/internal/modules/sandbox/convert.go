@@ -6,10 +6,10 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 
@@ -197,7 +197,7 @@ func orchestrationCatalogResponse(registry chainCapabilityRegistry, runtimes []C
 	for _, runtime := range runtimes {
 		images := make([]CatalogRuntimeImageResponse, 0, len(runtime.Images))
 		for _, image := range runtime.Images {
-			images = append(images, CatalogRuntimeImageResponse(image))
+			images = append(images, CatalogRuntimeImageResponse{Version: image.Version})
 		}
 		ops := registry.runtimeChainOperations(runtime.Runtime)
 		_, readinessErr := runtimeReadinessQueryTarget(runtime.Runtime)

@@ -10,6 +10,7 @@ import {
   ContestStatus,
   ExperimentInstanceStatus,
   JUDGE_TASK_STATE,
+  JUDGE_TASK_STATUS,
   type BattleMatch,
   type Contest,
   type Experiment,
@@ -30,13 +31,13 @@ import {
   FilterField,
   Icon,
   IconButton,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   SegmentedControl,
@@ -55,7 +56,7 @@ import { useSession } from '../../../../components/RoleGuard/session'
 import { ResourceState } from '../../../../components/ResourceState'
 import { isJudgeTaskAbnormal, isJudgeTaskActive } from '../../../judge/rules'
 import { judgeTaskStatusTone } from '../../../judge/statusPresentation'
-import { canRejudgeTask, useRejudgeTask } from '../../../judge/useRejudgeTask'
+import { canRejudgeTask, contestSolveSubmissionId, useRejudgeTask } from '../../../judge/useRejudgeTask'
 import { useAsyncResource, useUrlState, type AsyncResourceState } from '../../../../hooks'
 import { facetCount, segmentCounts } from '../../../../utils/facets'
 import { collectAllPages } from '../../../../utils/allPages'
@@ -324,7 +325,7 @@ function MonitoringBoard({ experimentsEnabled, contestsEnabled }: MonitoringBoar
         ) : null}
       </Tabs>
 
-      {detailTask ? <JudgeTaskDetailModal task={detailTask} onClose={() => setDetailTask(undefined)} /> : null}
+      {detailTask ? <JudgeTaskDetailModal task={detailTask} onChanged={refresh} onClose={() => setDetailTask(undefined)} /> : null}
     </PageScaffold>
   )
 }
@@ -473,7 +474,7 @@ function AttentionCard({
                   <button
                     type="button"
                     onClick={() => onOpenTask(task)}
-                    className="rounded-sm text-left underline-offset-2 hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                    className="rounded-sm text-left underline-offset-2 hover:text-primary hover:underline"
                   >
                     {judgeSourceLabel(task.source_ref)}
                   </button>
@@ -1036,6 +1037,7 @@ function BattleMatches({
 
 interface JudgeTaskDetailModalProps {
   task: JudgeTask
+  onChanged: () => void
   onClose: () => void
 }
 
@@ -1048,17 +1050,21 @@ interface JudgeTaskDetailModalProps {
  * 判定详情里不显示测试用例内容或答案(后端 detail 已按 privacy 规则过滤),
  * 只呈现用例名、期望说明与提示。
  */
-function JudgeTaskDetailModal({ task, onClose }: JudgeTaskDetailModalProps) {
+function JudgeTaskDetailModal({ task, onClose, onChanged }: JudgeTaskDetailModalProps) {
   const detail = useAsyncResource(() => api.judge.getTask(task.task_id), [task.task_id], () => false)
+  const { rejudge, rejudgingId, actionError } = useRejudgeTask(() => {
+    onChanged()
+    onClose()
+  })
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="xl">
-        <ModalHeader>
-          <ModalTitle>判题详情</ModalTitle>
-          <ModalDescription>逐项判定结果。判题是异步的,打开时会重新读一次最新状态。</ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="xl">
+        <DialogHeader>
+          <DialogTitle>判题详情</DialogTitle>
+          <DialogDescription>逐项判定结果。判题是异步的,打开时会重新读一次最新状态。</DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-4">
           <ResourceState
             resource={detail}
             emptyIcon={RefreshCw}
@@ -1066,19 +1072,39 @@ function JudgeTaskDetailModal({ task, onClose }: JudgeTaskDetailModalProps) {
             emptyDescription="任务可能已被清理。回列表刷新看看。"
             skeleton={<Skeleton variant="line" lines={5} />}
           >
-            {(current) => <JudgeTaskDetailBody task={current} />}
+            {(current) => {
+              const submissionId = contestSolveSubmissionId(current.source_ref)
+              return (
+                <>
+                  <JudgeTaskDetailBody task={current} />
+                  {submissionId && current.status === JUDGE_TASK_STATUS.DONE ? (
+                    <div className="flex flex-col items-start gap-2">
+                      <p className="text-sm text-ink-sub">
+                        竞赛提交编号 {submissionId}。重判期间会暂时撤回本次得分，完成后重新计算排名。
+                      </p>
+                      {actionError ? <Callout tone="danger">{actionError}</Callout> : null}
+                      <Button variant="outline" leftIcon={RotateCcw} loading={Boolean(rejudgingId)} onClick={() => void rejudge(current)}>
+                        重判这次提交
+                      </Button>
+                    </div>
+                  ) : null}
+                </>
+              )
+            }}
           </ResourceState>
-        </ModalBody>
-        <ModalFooter>
-          <Button variant="ghost" leftIcon={RefreshCw} onClick={detail.reload}>
-            重新读取
-          </Button>
+        </DialogBody>
+        <DialogFooter>
+          {detail.status !== 'error' ? (
+            <Button variant="ghost" leftIcon={RefreshCw} loading={detail.status === 'loading'} onClick={detail.reload}>
+              重新读取
+            </Button>
+          ) : null}
           <Button variant="outline" onClick={onClose}>
             关闭
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -1147,6 +1173,7 @@ function JudgeTaskDetailBody({ task }: { task: JudgeTask }) {
  */
 function judgeSourceLabel(sourceRef: string): string {
   const [scope, , resourceType] = sourceRef.split(':')
+  if (scope === 'contest' && resourceType === 'submission') return '竞赛提交'
   const scopeName =
     scope === 'teaching'
       ? '课程作业'

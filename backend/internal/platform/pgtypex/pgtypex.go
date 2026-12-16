@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"chaimir/internal/platform/timex"
-
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -125,7 +123,7 @@ func BoolPtr(v *bool) pgtype.Bool {
 	return pgtype.Bool{Bool: *v, Valid: true}
 }
 
-// NumericScale 按显式小数位构造 PostgreSQL numeric,非法浮点值必须显式返回错误。
+// NumericScale 按指定小数位写入有限数值，-1 保留 float64 往返所需的精度。
 func NumericScale(v float64, scale int) (pgtype.Numeric, error) {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return pgtype.Numeric{}, fmt.Errorf("数值不是有限数字: %v", v)
@@ -137,16 +135,9 @@ func NumericScale(v float64, scale int) (pgtype.Numeric, error) {
 	return n, nil
 }
 
-// NumericFloat64 converts a finite number at a JSON or Go boundary to PostgreSQL numeric without imposing a scale.
+// NumericFloat64 将有限业务数值写入无固定小数位的 numeric。
 func NumericFloat64(v float64) (pgtype.Numeric, error) {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return pgtype.Numeric{}, fmt.Errorf("数值不是有限数字: %v", v)
-	}
-	var n pgtype.Numeric
-	if err := n.Scan(strconv.FormatFloat(v, 'g', -1, 64)); err != nil {
-		return pgtype.Numeric{}, err
-	}
-	return n, nil
+	return NumericScale(v, -1)
 }
 
 // NumericValue 读取必填 PostgreSQL numeric,数据库 NULL 或非法值显式返回错误。
@@ -169,7 +160,7 @@ func Date(v time.Time) pgtype.Date {
 	if v.IsZero() {
 		return pgtype.Date{}
 	}
-	return pgtype.Date{Time: timex.UTC(v), Valid: true}
+	return pgtype.Date{Time: v.UTC(), Valid: true}
 }
 
 // DateValue 读取 PostgreSQL date,数据库 NULL 统一转为零值时间。
@@ -177,7 +168,34 @@ func DateValue(v pgtype.Date) time.Time {
 	if !v.Valid {
 		return time.Time{}
 	}
-	return timex.UTC(v.Time)
+	return v.Time.UTC()
+}
+
+// Timestamptz 构造可空 PostgreSQL timestamptz,写库前统一剥离本地时区影响。
+func Timestamptz(t time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: t.UTC(), Valid: !t.IsZero()}
+}
+
+// RequiredTimestamptz 构造必填 PostgreSQL timestamptz,用于业务已校验非空的时间字段。
+func RequiredTimestamptz(t time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: t.UTC(), Valid: true}
+}
+
+// FromTimestamptz 将数据库 timestamptz 转为 Go 时间;无效值返回零值。
+func FromTimestamptz(v pgtype.Timestamptz) time.Time {
+	if !v.Valid {
+		return time.Time{}
+	}
+	return v.Time.UTC()
+}
+
+// PtrFromTimestamptz 将数据库 timestamptz 转为时间指针;无效值返回 nil。
+func PtrFromTimestamptz(v pgtype.Timestamptz) *time.Time {
+	if !v.Valid {
+		return nil
+	}
+	t := v.Time.UTC()
+	return &t
 }
 
 // TimestamptzPtr 从可选时间指针构造 PostgreSQL timestamptz,保持 nil 与零值时间的空值语义一致。
@@ -185,5 +203,5 @@ func TimestamptzPtr(v *time.Time) pgtype.Timestamptz {
 	if v == nil {
 		return pgtype.Timestamptz{}
 	}
-	return timex.Timestamptz(*v)
+	return Timestamptz(*v)
 }

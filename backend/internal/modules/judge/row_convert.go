@@ -8,7 +8,6 @@ import (
 	"chaimir/internal/modules/judge/internal/sqlcgen"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/jsonvalue"
 
@@ -57,7 +56,7 @@ func judgerFromRow(row sqlcgen.Judger, snapshot contracts.SandboxCompositionSnap
 		ResourceSpec:    spec,
 		SelftestStatus:  row.SelftestStatus,
 		Status:          row.Status,
-		UpdatedAt:       timex.FromTimestamptz(row.UpdatedAt),
+		UpdatedAt:       pgtypex.FromTimestamptz(row.UpdatedAt),
 	}, nil
 }
 
@@ -104,10 +103,10 @@ func taskFromRow(row sqlcgen.GetJudgeTaskRow, composition contracts.SandboxCompo
 		RetryCount:        row.RetryCount,
 		MaxRetries:        row.MaxRetries,
 		LastError:         pgtypex.TextValue(row.LastError),
-		CreatedAt:         timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:         timex.FromTimestamptz(row.UpdatedAt),
+		CreatedAt:         pgtypex.FromTimestamptz(row.CreatedAt),
+		UpdatedAt:         pgtypex.FromTimestamptz(row.UpdatedAt),
 		LeaseToken:        row.LeaseToken,
-		LeaseUntil:        timex.FromTimestamptz(row.LeaseUntil),
+		LeaseUntil:        pgtypex.FromTimestamptz(row.LeaseUntil),
 	}, nil
 }
 
@@ -169,7 +168,7 @@ func taskInfoFromJoined(row sqlcgen.GetJudgeTaskWithResultRow, composition contr
 			Details:         details,
 			Replay:          replay,
 			JudgeSandboxRef: judgeSandboxRef(row.JudgeSandboxID),
-			JudgedAt:        timex.FromTimestamptz(row.JudgedAt),
+			JudgedAt:        pgtypex.FromTimestamptz(row.JudgedAt),
 			IsRejudge:       row.IsRejudge,
 		}
 	}
@@ -197,7 +196,7 @@ func fingerprintFromRow(row sqlcgen.FindExactFingerprintsRow) (SubmissionFingerp
 		SubmitterID:       row.SubmitterID,
 		CodeHash:          codeHash,
 		SimVector:         vector,
-		CreatedAt:         timex.FromTimestamptz(row.CreatedAt),
+		CreatedAt:         pgtypex.FromTimestamptz(row.CreatedAt),
 	}, nil
 }
 
@@ -242,8 +241,8 @@ func outboxFromRow(row sqlcgen.JudgeEventOutbox) (JudgeEventOutbox, error) {
 	}
 	return JudgeEventOutbox{
 		ID: row.ID, TenantID: row.TenantID, TaskID: row.TaskID, Subject: subject, Payload: row.Payload,
-		Status: row.Status, RetryCount: row.RetryCount, NextAttemptAt: timex.FromTimestamptz(row.NextAttemptAt),
-		LastError: pgtypex.TextValue(row.LastError), LeaseToken: row.LeaseToken, LeaseUntil: timex.FromTimestamptz(row.LeaseUntil),
+		Status: row.Status, RetryCount: row.RetryCount, NextAttemptAt: pgtypex.FromTimestamptz(row.NextAttemptAt),
+		LastError: pgtypex.TextValue(row.LastError), LeaseToken: row.LeaseToken, LeaseUntil: pgtypex.FromTimestamptz(row.LeaseUntil),
 	}, nil
 }
 

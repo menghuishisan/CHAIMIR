@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 const battleReplayArchiveVersion = 1

@@ -66,3 +66,8 @@ test('浏览器标题取最后一个有名字的层级', () => {
   assert.equal(pageTitle([{ label: undefined }]), 'Chaimir')
   assert.equal(pageTitle([]), 'Chaimir')
 })
+
+test('当前位置与路由器使用相同的路径匹配规则', () => {
+  assert.deepEqual(resolvePageTrail(student, '/STUDENT/%63ourses/', null), [{ label: '我的课程' }])
+  assert.deepEqual(resolvePageTrail(student, '/student/courses-file', null), [])
+})

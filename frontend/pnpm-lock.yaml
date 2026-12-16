@@ -224,9 +224,6 @@ importers:
       oxlint:
         specifier: 1.96.0
         version: 1.96.0
-      prettier:
-        specifier: 3.10.2
-        version: 3.10.2
       rimraf:
         specifier: 6.1.4
         version: 6.1.4

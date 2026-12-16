@@ -7,11 +7,12 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/upload"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
 )
@@ -107,7 +108,7 @@ func (s *Service) prepareInitArchives(ctx context.Context, sb Sandbox, public []
 				return apperr.ErrSandboxInitObjectRefInvalid.WithCause(err)
 			}
 			ownerID := sb.TenantID
-			if instance == "" && storage.PublicMaterialDigest(ref, ownerID, s.objectStorage.BucketAttach()) != asset.ExpectedSHA256 {
+			if instance == "" && PublicMaterialDigest(ref, ownerID, s.objectStorage.BucketAttach()) != asset.ExpectedSHA256 {
 				return apperr.ErrSandboxInitObjectRefInvalid
 			}
 			// 共享素材由已自检目录带入；教师追加引用在组合编译时限定为本租户。
@@ -237,14 +238,14 @@ func (s *Service) restoreArchiveToWorkspace(ctx context.Context, sb Sandbox, wor
 
 // 公开归档只恢复到当前租户的工作区，不承载判题私有材料。
 func (s *Service) RestoreSandboxArchive(ctx context.Context, req contracts.SandboxArchiveRestoreRequest) error {
-	if req.TenantID <= 0 || req.SandboxID <= 0 || !validSourceRef(req.SourceRef) || strings.TrimSpace(req.ObjectRef) == "" {
+	if req.TenantID <= 0 || req.SandboxID <= 0 || !auth.ValidSourceRef(req.SourceRef) || strings.TrimSpace(req.ObjectRef) == "" {
 		return apperr.ErrSandboxCreateRequestInvalid
 	}
 	sb, workspace, err := s.sandboxWorkspaceForSource(ctx, req.TenantID, req.SandboxID, req.SourceRef)
 	if err != nil {
 		return err
 	}
-	if err := s.markSandboxExecutionActive(ctx, sb); err != nil {
+	if err := s.markSandboxExecutionActive(ctx, sb, 0); err != nil {
 		return err
 	}
 	return s.restoreArchiveToWorkspace(ctx, sb, workspace, req.ObjectRef, req.ExpectedHash, req.TargetDir)
@@ -281,7 +282,7 @@ func initScriptExecTarget(workspace workspaceExecution) (string, error) {
 	if !explicitExecTarget(target) || target == strings.TrimSpace(workspace.ops.ExecTarget) {
 		return "", apperr.ErrSandboxWorkspaceOpsInvalid
 	}
-	if !workload.ValidNonShellCommand(workspace.ops.RunScript) || !workload.ValidNonShellCommand(workspace.ops.CleanWorkspace) {
+	if !workload.ValidNonShellCommand(workspace.ops.RunScript) || !workload.ValidNonShellCommand(workspace.ops.PrepareWorkspace) {
 		return "", apperr.ErrSandboxWorkspaceOpsInvalid
 	}
 	for _, pod := range workspace.pods {
@@ -308,13 +309,13 @@ func initScriptExecTarget(workspace workspaceExecution) (string, error) {
 	return "", apperr.ErrSandboxWorkspaceOpsInvalid
 }
 
-// cleanWorkspaceBeforeAccess 在工作台开放前经非学生容器清除历史平台副本,失败保持不可操作。
-func (s *Service) cleanWorkspaceBeforeAccess(ctx context.Context, sb Sandbox, workspace workspaceExecution) error {
+// prepareWorkspaceBeforeAccess 通过非学生容器清理保留文件并在挂载卷上验证条件写入。
+func (s *Service) prepareWorkspaceBeforeAccess(ctx context.Context, sb Sandbox, workspace workspaceExecution) error {
 	target, err := initScriptExecTarget(workspace)
 	if err != nil {
 		return err
 	}
-	command := workspaceCommand(workspace.ops.CleanWorkspace, workspace.directory, workspace.directory)
+	command := workspaceCommand(workspace.ops.PrepareWorkspace, workspace.directory, workspace.directory)
 	if _, stderr, err := s.orchestrator.Exec(ctx, sb.Namespace, target, command, nil, false); err != nil {
 		return sandboxExecFailure(apperr.ErrSandboxInitExecFailed, err, stderr)
 	}

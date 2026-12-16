@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate, useParams, useSearchParams } from 'react-router'
+import { useNavigate, useParams } from 'react-router'
 import { History, LoaderCircle, Send, Swords, Trophy, TriangleAlert } from 'lucide-react'
 import {
   API_ERROR_CODES,
@@ -31,9 +31,9 @@ import {
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
-import { AppStatusScreen } from '../../../../components/AppStatusScreen'
+import { ImmersiveStatusScreen } from '../../../../layouts/immersive/ImmersiveStatusScreen'
 import { TheoryAnswerControl } from '../../../../components/TheoryAnswerControl'
-import { ResourceError } from '../../../../components/ResourceState'
+import { ResourceError, ResourceRetry } from '../../../../components/ResourceState'
 import {
   SandboxIdeWorkspace,
   type SandboxWorkspaceApi,
@@ -42,7 +42,8 @@ import {
 import { useWorkspaceActions } from '../../../sandbox/components/workspace/useWorkspaceActions'
 import type { SandboxAvailability } from '../../../sandbox/rules'
 import { useAsyncResource, usePagedResource, useVisiblePolling, type PagedResourceState } from '../../../../hooks'
-import { useEventSubscription } from '../../../notify/useEventSubscription'
+import { useRouteSearch } from '../../../../hooks/useRouteSearch'
+import { useEventSubscription } from '../../../../hooks/useEventSubscription'
 import type { AsyncResourceState } from '../../../../hooks/useAsyncResource'
 import { useImmersive } from '../../../../layouts/immersive/context'
 import { ContestCountdown } from '../../components/ContestCountdown'
@@ -52,7 +53,7 @@ import { battleRoleLabel, contestStatusLabel } from '../../../../utils/labels/co
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { isAutomaticTheoryQuestion, isTheoryAnswerEmpty } from '../../../../utils/theoryAnswers'
 import { CONTEST_LADDER_PREVIEW_SIZE } from '../../queryLimits'
-import { battleEntryRoles, isContestAnswerable, isContestLeaderboardFrozen } from '../../rules'
+import { battleEntryRoles, isContestAnswerable, isContestLeaderboardFrozen, shouldRefreshContest } from '../../rules'
 
 /** 竞赛工作区只通过 M8 授权网关访问沙箱,不复用 M2 租户内路径。 */
 const contestWorkspaceApi: SandboxWorkspaceApi = {
@@ -76,7 +77,6 @@ const contestWorkspaceApi: SandboxWorkspaceApi = {
 
 export default function StudentContestWorkspacePage() {
   const { contestId = '' } = useParams<{ contestId: string }>()
-  const { exit } = useImmersive()
 
   const contest = useAsyncResource(
     () => api.contest.getStudentContest(contestId),
@@ -85,47 +85,37 @@ export default function StudentContestWorkspacePage() {
   )
   const problems = useAsyncResource(() => api.contest.getProblems(contestId), [contestId])
   useVisiblePolling(
-    contest.status === 'success' &&
-      (contest.data?.status === ContestStatus.RUNNING || contest.data?.status === ContestStatus.FROZEN || contest.data?.status === ContestStatus.ENDED),
+    contest.status === 'success' && contest.data !== null && shouldRefreshContest(contest.data.status),
     contest.refreshInBackground,
     5000,
   )
 
   if (contest.status === 'loading' || problems.status === 'loading') {
-    return <AppStatusScreen icon={LoaderCircle} spinning title="正在进入赛场" fullScreen={false} />
+    return <ImmersiveStatusScreen icon={LoaderCircle} spinning title="正在进入赛场" />
   }
 
   if (contest.status === 'error' || !contest.data) {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={TriangleAlert}
         tone="danger"
         title="进不去这场比赛"
         description={contest.error?.message}
         traceId={contest.error?.traceId}
-        fullScreen={false}
-        actions={
-          <Button variant="on-dark" onClick={exit}>
-            返回竞赛详情
-          </Button>
-        }
       />
     )
   }
 
   if (problems.status === 'error') {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={TriangleAlert}
         tone="danger"
         title="赛题暂时无法读取"
         description={problems.error?.message}
         traceId={problems.error?.traceId}
-        fullScreen={false}
         actions={
-          <Button variant="on-dark" onClick={problems.reload}>
-            重新读取
-          </Button>
+          <ResourceRetry resource={problems} variant="on-dark">重新读取</ResourceRetry>
         }
       />
     )
@@ -133,16 +123,10 @@ export default function StudentContestWorkspacePage() {
 
   if (problems.status === 'empty' || !problems.data || problems.data.length === 0) {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={Swords}
         title="赛题还没有公布"
         description="开赛后赛题会出现在这里。"
-        fullScreen={false}
-        actions={
-          <Button variant="on-dark" onClick={exit}>
-            返回竞赛详情
-          </Button>
-        }
       />
     )
   }
@@ -160,20 +144,12 @@ interface ContestWorkbenchProps {
  * 参数不属于本场赛题时回到第一题(地址可被手改,属外部输入)。
  */
 function ContestWorkbench({ contest, problems }: ContestWorkbenchProps) {
-  const [searchParams, setSearchParams] = useSearchParams()
+  const [searchParams, editSearch] = useRouteSearch()
   const requested = searchParams.get('problem')
   const problemSeq = problems.find((item) => String(item.seq) === requested)?.seq ?? problems[0].seq
   const setProblemSeq = useCallback(
-    (next: number) =>
-      setSearchParams(
-        (previous) => {
-          const params = new URLSearchParams(previous)
-          params.set('problem', String(next))
-          return params
-        },
-        { replace: true }
-      ),
-    [setSearchParams]
+    (next: number) => editSearch((params) => params.set('problem', String(next))),
+    [editSearch]
   )
   const problem = useAsyncResource(
     () => api.contest.getProblem(contest.id, problemSeq),
@@ -181,29 +157,22 @@ function ContestWorkbench({ contest, problems }: ContestWorkbenchProps) {
   )
   const ladder = useAsyncResource(
     () => api.contest.getLadder(contest.id, { page: 1, size: CONTEST_LADDER_PREVIEW_SIZE }),
-    [contest.id],
+    [contest.id, contest.status],
     () => false
   )
-  const ladderFeed = useEventSubscription(
-    contest.status === ContestStatus.RUNNING && contest.leaderboard_topic
-      ? { kind: 'topic', topic: contest.leaderboard_topic }
-      : undefined,
-    ladder.reload
-  )
-
   if (problem.status === 'loading' || (problem.data && problem.data.seq !== problemSeq)) {
-    return <AppStatusScreen icon={LoaderCircle} spinning title="正在读取题面" fullScreen={false} />
+    return <ImmersiveStatusScreen icon={LoaderCircle} spinning title="正在读取题面" />
   }
 
   if (problem.status === 'error' || !problem.data) {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={TriangleAlert}
         tone="danger"
         title="题面暂时无法读取"
         description={problem.error?.message}
         traceId={problem.error?.traceId}
-        fullScreen={false}
+        actions={<ResourceRetry resource={problem} variant="on-dark">重新读取</ResourceRetry>}
       />
     )
   }
@@ -216,7 +185,6 @@ function ContestWorkbench({ contest, problems }: ContestWorkbenchProps) {
       problem={problem.data}
       onProblemChange={setProblemSeq}
       ladder={ladder}
-      ladderFeed={ladderFeed}
     />
   )
 }
@@ -226,7 +194,6 @@ interface ContestWorkbenchSessionProps {
   problem: ContestProblem
   onProblemChange: (problemSeq: number) => void
   ladder: LadderPanelProps['resource']
-  ladderFeed: ReturnType<typeof useEventSubscription>
 }
 
 function ContestWorkbenchSession({
@@ -235,29 +202,28 @@ function ContestWorkbenchSession({
   problem,
   onProblemChange,
   ladder,
-  ladderFeed,
 }: ContestWorkbenchSessionProps) {
   const { title, exit } = useImmersive()
   const navigate = useNavigate()
   const spec = problemSpec(problem)
 
-  const [environment, setEnvironment] = useState<{
-    id: string
-    refreshKey: number
-    availability?: SandboxAvailability
-  }>()
-  const sandboxId = environment?.id
-  const sandboxReady = environment?.availability === 'ready'
-  const acceptEnvironment = useCallback((id: string) => {
-    setEnvironment((current) => current?.id === id
-      ? { ...current, refreshKey: current.refreshKey + 1 }
-      : { id, refreshKey: 0 })
-  }, [])
-  const onAvailabilityChange = useCallback((id: string, availability: SandboxAvailability) => {
-    setEnvironment((current) => current?.id === id && current.availability !== availability
-      ? { ...current, availability }
-      : current)
-  }, [])
+  const envRequestRef = `contest-problem:${problem.seq}`
+  const restored = useAsyncResource(async () => {
+    if (!spec.hasEnvironment) return null
+    try {
+      return (await api.contest.getEnv(contest.id, problem.seq, envRequestRef)).sandbox_id
+    } catch (error) {
+      if (error instanceof ApiError && error.code === API_ERROR_CODES.RESOURCE_NOT_FOUND) return null
+      throw error
+    }
+  }, [contest.id, problem.seq, envRequestRef, spec.hasEnvironment])
+  const [created, setCreated] = useState<{ id: string; refreshKey: number }>()
+  const sandboxId = created?.id ?? restored.data ?? undefined
+  const [availability, setAvailability] = useState<SandboxAvailability>()
+  const sandboxReady = availability === 'ready'
+  const onAvailabilityChange = useCallback((id: string, value: SandboxAvailability) => {
+    if (id === sandboxId) setAvailability(value)
+  }, [sandboxId])
   const [answer, setAnswer] = useState('')
   const [theoryAnswer, setTheoryAnswer] = useState<TheoryAnswer>()
   const [role, setRole] = useState<BattleRole | undefined>(() =>
@@ -277,11 +243,10 @@ function ContestWorkbenchSession({
               records.find((record) => record.contest_id === contest.id)
             )
         : Promise.resolve(undefined),
-    [contest.id, contest.mode],
+    [contest.id, contest.mode, contest.status],
     () => false
   )
   const allowedBattleRoles = spec.battleRule === undefined ? [] : battleEntryRoles(spec.battleRule)
-  const envRequestRef = `contest-problem:${problem.seq}`
   const answerable = !contest.safety_paused && isContestAnswerable(contest.status)
   const submissionReady =
     spec.kind === 'environment'
@@ -300,39 +265,15 @@ function ContestWorkbenchSession({
     [contest.id, spec.kind]
   )
 
-  // 页面刷新或关闭重开时先读取服务端仍存活的环境,不把浏览器本地状态当作权威。
-  const restoreEnv = useCallback(async () => {
-    if (!spec.hasEnvironment) return
-    const request = ++environmentRequestRef.current
-    try {
-      const env = await api.contest.getEnv(contest.id, problem.seq, envRequestRef)
-      if (request !== environmentRequestRef.current) return
-      acceptEnvironment(env.sandbox_id)
-    } catch (error) {
-      if (request !== environmentRequestRef.current) return
-      if (error instanceof ApiError && error.code === API_ERROR_CODES.RESOURCE_NOT_FOUND) return
-      setActionError(userFacingErrorMessage(error, '实操环境状态暂时读不到,请稍后重试。'))
-    }
-  }, [acceptEnvironment, contest.id, envRequestRef, problem.seq, setActionError, spec.hasEnvironment])
-
-  useEffect(() => {
-    // oxlint-disable-next-line react/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
-    void restoreEnv()
-    return () => {
-      environmentRequestRef.current += 1
-      submissionRequestRef.current += 1
-    }
-  }, [restoreEnv])
-
   function createEnv() {
-    if (!spec.hasEnvironment) return
+    if (!answerable || !spec.hasEnvironment || restored.status !== 'success') return
     return perform(async () => {
       const request = ++environmentRequestRef.current
       const env = await api.contest.createEnv(contest.id, problem.seq, {
         request_ref: envRequestRef,
       })
       if (request !== environmentRequestRef.current) return
-      acceptEnvironment(env.sandbox_id)
+      setCreated((current) => ({ id: env.sandbox_id, refreshKey: (current?.refreshKey ?? 0) + 1 }))
       toast.success('实操环境已开始准备')
     })
   }
@@ -357,10 +298,7 @@ function ContestWorkbenchSession({
       })
       submissionRequestRef.current += 1
       setSubmission(result)
-      if (result.passed) {
-        ladder.reload()
-        ownRecord.reload()
-      }
+      if (result.score !== null) refreshScores()
       toast.success('已提交')
     })
   }
@@ -386,6 +324,11 @@ function ContestWorkbenchSession({
     })
   }
 
+  function refreshScores() {
+    ladder.refreshInBackground()
+    if (contest.mode === ContestMode.SOLVE) ownRecord.refreshInBackground()
+  }
+
   /** refreshSubmission 读取服务端最近一次提交:刷新与关闭重开都恢复真实历史。 */
   const refreshSubmission = useCallback(async () => {
     if (spec.kind === 'battle' || spec.kind === 'undeclared') return
@@ -394,6 +337,7 @@ function ContestWorkbenchSession({
       const latest = await api.contest.getLatestSubmission(contest.id, problem.seq)
       if (request !== submissionRequestRef.current) return
       setSubmission(latest)
+      return latest
     } catch (error) {
       if (request !== submissionRequestRef.current) return
       if (error instanceof ApiError && error.code === CONTEST_SUBMISSION_ERROR_CODES.NOT_FOUND) {
@@ -407,7 +351,32 @@ function ContestWorkbenchSession({
   useEffect(() => {
     // oxlint-disable-next-line react/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
     void refreshSubmission()
-  }, [refreshSubmission])
+    return () => {
+      submissionRequestRef.current += 1
+    }
+  }, [refreshSubmission, contest.status])
+
+  const awaitingResult = submission?.judge_status === JudgeTaskStatusCode.QUEUED ||
+    submission?.judge_status === JudgeTaskStatusCode.JUDGING ||
+    (submission?.judge_status === JudgeTaskStatusCode.DONE && submission.score === null)
+  async function refreshResult() {
+    const latest = await refreshSubmission()
+    if (latest && latest.score !== null) refreshScores()
+  }
+  useVisiblePolling(awaitingResult && !busy, refreshResult, 2000)
+  const ladderFeed = useEventSubscription(
+    contest.status === ContestStatus.RUNNING && contest.leaderboard_topic
+      ? { kind: 'topic', topic: contest.leaderboard_topic }
+      : undefined,
+    () => {
+      refreshScores()
+      if (submission && !busy) void refreshSubmission()
+    }
+  )
+
+  useEffect(() => () => {
+    environmentRequestRef.current += 1
+  }, [])
 
   // 主操作的快捷键(设计 §7.3):与顶栏按钮同一个动作、同样的可用条件;提交中不重复发出
   const submitShortcuts: WorkbenchShortcut[] =
@@ -452,7 +421,7 @@ function ContestWorkbenchSession({
               <ChainProgress
                 onDark
                 size="sm"
-                label="已解题数"
+                label={isContestLeaderboardFrozen(contest.status) ? '封榜时已解题数' : '已解题数'}
                 total={problems.length}
                 done={Math.min(ownRecord.data.solved_count, problems.length)}
               />
@@ -513,7 +482,8 @@ function ContestWorkbenchSession({
           workspaceRef={workspaceRef}
           spec={spec}
           sandboxId={sandboxId}
-          sandboxRefreshKey={environment?.refreshKey}
+          restored={restored}
+          sandboxRefreshKey={created?.refreshKey}
           busy={busy}
           answerable={answerable}
           answer={answer}
@@ -538,7 +508,7 @@ function ContestWorkbenchSession({
               }
             />
           ) : (
-            <SubmissionPanel submission={submission} onRefresh={() => void refreshSubmission()} />
+            <SubmissionPanel submission={submission} onRefresh={() => void refreshResult()} />
           )}
           <LadderPanel
             resource={ladder}
@@ -586,7 +556,7 @@ function ContestWorkbenchSession({
             ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <Button variant="on-dark" size="sm" leftIcon={Trophy} onClick={ladder.reload}>
+            <Button variant="on-dark" size="sm" leftIcon={Trophy} loading={ladder.status === 'loading' || ladder.retrying} onClick={ladder.reload}>
               刷新榜单
             </Button>
           </div>
@@ -667,7 +637,7 @@ function ProblemBrief({ problems, currentSeq, onPick, spec }: ProblemBriefProps)
                 type="button"
                 onClick={() => onPick(item.seq)}
                 className={
-                  'hit-target relative flex w-full items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 ' +
+                  'hit-target relative flex w-full items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left focus-visible:-outline-offset-2 ' +
                   (item.seq === currentSeq
                     ? 'border-accent bg-dark-elevated'
                     : 'border-dark-line bg-dark-surface hover:bg-dark-elevated')
@@ -704,6 +674,7 @@ interface ProblemStageProps {
   workspaceRef: React.Ref<SandboxWorkspaceHandle>
   spec: ProblemSpec
   sandboxId?: string
+  restored: AsyncResourceState<string | null>
   sandboxRefreshKey?: number
   busy: boolean
   answerable: boolean
@@ -719,6 +690,7 @@ function ProblemStage({
   workspaceRef,
   spec,
   sandboxId,
+  restored,
   sandboxRefreshKey,
   busy,
   answerable,
@@ -777,7 +749,11 @@ function ProblemStage({
         </div>
       ) : null}
       {spec.hasEnvironment || (spec.kind !== 'answer' && spec.kind !== 'theory') ? (
-        sandboxId ? (
+        spec.hasEnvironment && restored.status === 'loading' ? (
+          <p role="status" className="m-auto text-sm text-on-dark-sub">正在读取实操环境…</p>
+        ) : restored.status === 'error' ? (
+          <ResourceError resource={restored} surface="immersive" />
+        ) : sandboxId ? (
           <div className="min-h-0 flex-1">
             <SandboxIdeWorkspace
               ref={workspaceRef}
@@ -943,14 +919,9 @@ function BattlePanel({
                 </li>
               ))}
             </ul>
-            <Pagination
-              page={entries.page}
-              pageSize={entries.pageSize}
-              total={entries.total}
-              onPageChange={entries.setPage}
-            />
           </>
         )}
+        <Pagination {...entries.pagination} onDark />
         <Button variant="on-dark" size="sm" leftIcon={History} onClick={onOpenReplay}>
           看对局回放
         </Button>

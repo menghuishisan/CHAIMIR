@@ -16,13 +16,13 @@ import {
   FormField,
   IconButton,
   Input,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   SegmentedControl,
   Select,
   Textarea,
@@ -55,6 +55,7 @@ import {
   type VulnChainOp,
 } from '../../options'
 export interface VulnProblemFormModalProps {
+  editorSearchKey: string
   problemId: string
   sources: VulnSource[]
   onClose: () => void
@@ -69,12 +70,12 @@ export function VulnProblemFormModal(props: VulnProblemFormModalProps) {
     return problem
   }, [props.problemId])
   if (resource.status !== 'success' || !resource.data) return (
-    <Drawer open onOpenChange={(open) => !open && props.onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader><DrawerTitle>编辑漏洞题</DrawerTitle><DrawerDescription>继续编辑前需读取已保存的草稿。</DrawerDescription></DrawerHeader>
-        <DrawerBody><ResourceState resource={resource} emptyIcon={Bug} emptyTitle="没有找到漏洞题" emptyDescription="请返回工坊重新选择。">{() => null}</ResourceState></DrawerBody>
-      </DrawerContent>
-    </Drawer>
+    <Dialog open onOpenChange={(open) => !open && props.onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader><DialogTitle>编辑漏洞题</DialogTitle><DialogDescription>继续编辑前需读取已保存的草稿。</DialogDescription></DialogHeader>
+        <DialogBody><ResourceState resource={resource} emptyIcon={Bug} emptyTitle="没有找到漏洞题" emptyDescription="请返回工坊重新选择。">{() => null}</ResourceState></DialogBody>
+      </DialogContent>
+    </Dialog>
   )
   if (resource.data.status !== VulnProblemStatus.DRAFT) return (
     <VulnPrevalidateModal problem={resource.data} onClose={props.onClose} onDone={props.onSaved} />
@@ -83,7 +84,7 @@ export function VulnProblemFormModal(props: VulnProblemFormModalProps) {
 }
 
 /** 编辑完整服务端草稿，半成品自动暂存，关闭前等待当前写回。 */
-function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemFormModalProps & { problem: VulnProblem }) {
+function VulnProblemForm({ problem, sources, onClose, onSaved, editorSearchKey }: VulnProblemFormModalProps & { problem: VulnProblem }) {
   const fieldId = useId()
   const [uploading, setUploading] = useState(false)
   const uploadActive = useRef(false)
@@ -136,17 +137,22 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
   }
 
   return (
-    <Drawer open onOpenChange={(open) => !open && void close()}>
-      <UnsavedChangesGuard when={draft.dirty || uploading} description="尚未同步的编辑仅保留在本机，保存后可在其他设备继续。" onSave={uploading ? undefined : saveWithMaterials} />
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>编辑漏洞题</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && void close()}>
+      <UnsavedChangesGuard
+        when={draft.dirty || uploading}
+        editorSearchKey={editorSearchKey}
+        description={draft.cacheError ?? '尚未同步的编辑仅保留在本机，保存后可在其他设备继续。'}
+        onSave={uploading ? undefined : saveWithMaterials}
+      />
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>编辑漏洞题</DialogTitle>
+          <DialogDescription>
             编辑会自动保存，未填完也可暂存。修改后需要重新预验证，通过后才能固化到题库。
-          </DrawerDescription>
-        </DrawerHeader>
+          </DialogDescription>
+        </DialogHeader>
         <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
-          <DrawerBody className="flex flex-col gap-4">
+          <DialogBody className="flex flex-col gap-4">
             <p role="status" className="text-sm text-ink-sub">{uploading ? '正在上传材料' : draft.status === 'saved' ? '已保存到服务器' : draft.status === 'saving' ? '正在保存' : '还有编辑尚未同步到服务器'}</p>
             {draft.error ? <Callout tone="danger">{draft.error}</Callout> : null}
             {draft.cacheError ? <Callout tone="warning">{draft.cacheError}</Callout> : null}
@@ -162,17 +168,16 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
               <Input
                 id={`${fieldId}-title`}
                 value={title}
-                invalid={Boolean(errors.title)}
                 onChange={(event) => setTitle(event.target.value)}
               />
             </FormField>
 
             <div className="grid gap-4 sm:grid-cols-2">
               <FormField label="判题器编码" htmlFor={`${fieldId}-judger`} required error={errors.judgerCode} helper="填写平台已注册的判题器编码">
-                <Input id={`${fieldId}-judger`} value={judgerCode} invalid={Boolean(errors.judgerCode)} onChange={(event) => setJudgerCode(event.target.value)} />
+                <Input id={`${fieldId}-judger`} value={judgerCode} onChange={(event) => setJudgerCode(event.target.value)} />
               </FormField>
               <FormField label="题目满分" htmlFor={`${fieldId}-max-score`} required error={errors.maxScore}>
-                <Input id={`${fieldId}-max-score`} type="number" min={1} step={1} value={maxScore} invalid={Boolean(errors.maxScore)} onChange={(event) => setMaxScore(event.target.value)} />
+                <Input id={`${fieldId}-max-score`} type="number" min={1} step={1} value={maxScore} onChange={(event) => setMaxScore(event.target.value)} />
               </FormField>
             </div>
 
@@ -202,7 +207,7 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
               </FormField>
             </div>
 
-            <FormField label="可复现性分级" required helper="A 级可自动转链上题,C 级只作理论素材">
+            <FormField group label="可复现性分级" required helper="A 级可自动转链上题,C 级只作理论素材">
               <SegmentedControl
                 aria-label="可复现性分级"
                 options={VULN_LEVELS.map((item) => ({
@@ -214,7 +219,7 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
               />
             </FormField>
 
-            <FormField
+            <FormField group
               label="复现方式"
               required
               helper="干净测试链适合可本地重建的漏洞;主网分叉适合依赖历史链状态的真实事件"
@@ -243,7 +248,6 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
                   type="number"
                   min="1"
                   value={forkBlock}
-                  invalid={Boolean(errors.forkBlock)}
                   onChange={(event) => setForkBlock(event.target.value)}
                 />
               </FormField>
@@ -260,7 +264,6 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
                 id={`${fieldId}-desc`}
                 value={description}
                 rows={4}
-                invalid={Boolean(errors.description)}
                 onChange={(event) => setDescription(event.target.value)}
               />
             </FormField>
@@ -303,8 +306,8 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
 
             {errors.steps ? <Callout tone="danger">{errors.steps}</Callout> : null}
             </fieldset>
-          </DrawerBody>
-          <DrawerFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" disabled={uploading} onClick={() => void close()}>
               保存并关闭
             </Button>
@@ -312,10 +315,10 @@ function VulnProblemForm({ problem, sources, onClose, onSaved }: VulnProblemForm
               保存草稿
             </Button>
             {draft.dirty ? <Button type="button" variant="ghost" disabled={uploading} onClick={() => { onSaved(); onClose() }}>稍后继续</Button> : null}
-          </DrawerFooter>
+          </DialogFooter>
         </form>
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -376,7 +379,7 @@ function ChainStepEditor({ title, description, steps, onChange, targets, implici
                         ...operations.map((op) => ({ value: op, label: vulnChainOpLabel(op) })),
                         ...(!supported ? [{ value: step.op, label: `${vulnChainOpLabel(step.op)}（当前不可用）`, disabled: true }] : []),
                       ]}
-                      disabled={!operations.length} invalid={!supported}
+                      disabled={!operations.length} aria-invalid={!supported}
                       value={step.op}
                       onValueChange={(value) =>
                         onChange(steps.map((item, i) => (i === index ? { ...item, op: value as VulnChainOp } : item)))
@@ -418,7 +421,7 @@ function ChainStepEditor({ title, description, steps, onChange, targets, implici
                       value={step.payload}
                       rows={3}
                       className="font-mono text-xs"
-                      invalid={!isValidStep(step)}
+                      aria-invalid={!isValidStep(step)}
                       onChange={(event) =>
                         onChange(
                           steps.map((item, i) => (i === index ? { ...item, payload: event.target.value } : item)),
@@ -513,7 +516,7 @@ function AssertionEditor({ assertions, error, onChange }: AssertionEditorProps) 
                   <Input
                     id={`${fieldId}-target-${index}`}
                     value={assertion.target}
-                    invalid={assertion.target.trim() === ''}
+                    aria-invalid={assertion.target.trim() === ''}
                     onChange={(event) => patch(onChange, assertions, index, { target: event.target.value })}
                   />
                 </FormField>

@@ -8,22 +8,14 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
+	"chaimir/pkg/privacy"
 )
-
-// accountSearchPhoneHash 搜索词是完整手机号时返回它的哈希,否则不增加手机号筛选。
-func accountSearchPhoneHash(keyword string, hash func(string) ([]byte, error)) ([]byte, error) {
-	phone := strings.TrimSpace(keyword)
-	if ValidatePhone(phone) != nil {
-		return nil, nil
-	}
-	return hash(phone)
-}
 
 // ListAccountsByAdmin 分页读取租户账号列表并做手机号脱敏;搜索词可以是姓名、学工号或完整手机号。
 func (s *Service) ListAccountsByAdmin(ctx context.Context, query AccountQuery) ([]AccountDTO, int64, int, int, pagex.Facets, error) {
@@ -35,9 +27,13 @@ func (s *Service) ListAccountsByAdmin(ctx context.Context, query AccountQuery) (
 	query.Page, query.Size = pagex.Int32(page, size)
 	// 手机号加密存储,只能按完整号码的哈希精确匹配;姓名与学工号照常模糊匹配
 	query.Keyword = strings.TrimSpace(query.Keyword)
-	query.PhoneHash, err = accountSearchPhoneHash(query.Keyword, s.phoneHash)
-	if err != nil {
-		return nil, 0, page, size, nil, apperr.ErrInternal.WithCause(err)
+	if phone, ok := privacy.NormalizePhone(query.Keyword); ok {
+		query.PhoneHash, err = s.hashSecret(phone)
+		if err != nil {
+			return nil, 0, page, size, nil, apperr.ErrInternal.WithCause(err)
+		}
+	} else {
+		query.PhoneHash = nil
 	}
 	var rows []Account
 	var byStatus pagex.FacetGroup
@@ -81,7 +77,7 @@ func (s *Service) GetAccountByAdmin(ctx context.Context, accountID int64) (Accou
 		account, err = tx.GetAccount(ctx, accountID)
 		return err
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return AccountDTO{}, apperr.ErrNotFound.WithCause(err)
 		}
 		return AccountDTO{}, apperr.ErrInternal.WithCause(err)
@@ -231,7 +227,7 @@ func (s *Service) ResetAccountPasswordByAdmin(ctx context.Context, accountID int
 		if account.Status != AccountStatusActive {
 			return apperr.ErrIdentityAccountDisabled
 		}
-		if _, err := tx.UpdateAccountPassword(ctx, accountID, id.TenantID, hash, req.MustChange, AccountStatusActive); err != nil {
+		if err := tx.UpdateAccountPassword(ctx, accountID, id.TenantID, hash, req.MustChange); err != nil {
 			return err
 		}
 		if err := tx.RevokeAccountSessions(ctx, id.TenantID, accountID); err != nil {
@@ -291,7 +287,7 @@ func (s *Service) RevokeSchoolAdmin(ctx context.Context, accountID int64) error 
 		if err != nil {
 			return err
 		}
-		if !hasRoleNumber(account.Roles, contracts.RoleNumSchoolAdmin) {
+		if !slices.Contains(account.Roles, contracts.RoleNumSchoolAdmin) {
 			return apperr.ErrForbidden
 		}
 		if err := validateSchoolAdminRemoval(ctx, tx, id.TenantID, account); err != nil {
@@ -338,7 +334,7 @@ func (s *Service) updateAccountStatusInTx(ctx context.Context, tx TxStore, id te
 			return err
 		}
 	}
-	if _, err := tx.UpdateAccountStatus(ctx, accountID, id.TenantID, status); err != nil {
+	if err := tx.UpdateAccountStatus(ctx, current, status); err != nil {
 		return err
 	}
 	if status == AccountStatusDisabled || status == AccountStatusCancelled || status == AccountStatusArchived {
@@ -357,7 +353,7 @@ func lockAccountAdministration(ctx context.Context, tx TxStore, tenantID, accoun
 }
 
 func validateSchoolAdminRemoval(ctx context.Context, tx TxStore, tenantID int64, account Account) error {
-	if account.Status != AccountStatusActive || !hasRoleNumber(account.Roles, contracts.RoleNumSchoolAdmin) {
+	if account.Status != AccountStatusActive || !slices.Contains(account.Roles, contracts.RoleNumSchoolAdmin) {
 		return nil
 	}
 	count, err := tx.CountActiveSchoolAdmins(ctx, tenantID)
@@ -464,21 +460,14 @@ func requireTenantAnyRole(ctx context.Context, s *Service, roles ...string) (ten
 	if err != nil {
 		return tenant.Identity{}, err
 	}
-	for _, role := range roles {
-		has, err := s.HasRole(ctx, id.AccountID, role)
-		if err != nil {
-			return tenant.Identity{}, err
-		}
-		if has {
-			return id, nil
-		}
+	accountRoles, err := s.AccountRoles(ctx, id.AccountID)
+	if err != nil {
+		return tenant.Identity{}, err
+	}
+	if slices.ContainsFunc(accountRoles, func(role string) bool { return slices.Contains(roles, role) }) {
+		return id, nil
 	}
 	return tenant.Identity{}, apperr.ErrForbidden
-}
-
-// hasRoleNumber 判断账号角色快照是否包含目标数字角色,用于状态变更前的服务端约束。
-func hasRoleNumber(roles []int16, want int16) bool {
-	return slices.Contains(roles, want)
 }
 
 // createActivationCodeInTx 统一单账号、导入与首管开通的激活码签发,明文只返回一次。

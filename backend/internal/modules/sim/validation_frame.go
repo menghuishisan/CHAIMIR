@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"slices"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/jsonx"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 

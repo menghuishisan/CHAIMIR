@@ -52,13 +52,14 @@ export interface CalloutProps {
   title?: ReactNode;
   children: ReactNode;
   className?: string;
+  tabIndex?: -1;
 }
 
 /** Callout 段落级提示块 */
-export function Callout({ tone, title, children, className }: CalloutProps) {
+export function Callout({ tone, title, children, className, tabIndex }: CalloutProps) {
   const { icon, className: iconClassName } = TONE_ICON[tone];
   return (
-    <div role={TONE_ROLE[tone]} className={cn(calloutVariants({ tone }), className)}>
+    <div role={TONE_ROLE[tone]} tabIndex={tabIndex} className={cn(calloutVariants({ tone }), className)}>
       <Icon icon={icon} size="md" className={cn("mt-0.5", iconClassName)} />
       <div className="min-w-0 text-sm">
         {title !== undefined && title !== null && (

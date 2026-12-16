@@ -6,14 +6,14 @@
 import React from 'react'
 import { TriangleAlert } from 'lucide-react'
 import { Button } from '@chaimir/ui'
-import { AppStatusScreen, type AppStatusSurface } from '../AppStatusScreen'
+import { AppStatusScreen, type AppStatusPlacement } from '../AppStatusScreen'
 import { errorDiagnostics, traceIdOf } from '../../utils/userFacingError'
 
 interface RouteErrorBoundaryProps {
   /** 路由标识:变化即重置错误态 */
   routeKey: string
-  /** 失败提示铺在哪一层:默认墨色底层;日常壳只换掉内容区,铺在纸面上 */
-  surface?: AppStatusSurface
+  placement?: AppStatusPlacement
+  recoveryAction?: React.ReactNode
   children: React.ReactNode
 }
 
@@ -56,36 +56,37 @@ export class RenderErrorBoundary extends React.Component<RouteErrorBoundaryProps
 
   render(): React.ReactNode {
     if (this.state.failed) {
-      return <RenderFailureScreen traceId={this.state.traceId} surface={this.props.surface} />
+      return <RenderFailureScreen traceId={this.state.traceId} placement={this.props.placement} recoveryAction={this.props.recoveryAction} />
     }
     return this.props.children
   }
 }
 
-/**
- * RenderFailureScreen 是渲染失败时的提示:不展示错误原文,只给后端签发的报障编号。
- * 墨色底层上占满视口;纸面上只填满内容区,不把整页撑出滚动条。
- */
+/** 渲染失败只展示通用说明与服务端报障编号。 */
 export function RenderFailureScreen({
   traceId,
-  surface = 'substrate',
+  placement,
+  recoveryAction,
 }: {
   traceId?: string
-  surface?: AppStatusSurface
+  placement?: AppStatusPlacement
+  recoveryAction?: React.ReactNode
 }) {
   return (
     <AppStatusScreen
-      surface={surface}
-      fullScreen={surface === 'substrate'}
+      placement={placement}
       icon={TriangleAlert}
       tone="danger"
       title="页面加载出现问题"
       description="这个页面暂时无法显示,可以重新加载再试一次。"
       traceId={traceId}
       actions={
-        <Button variant="primary" onClick={() => window.location.reload()}>
-          重新加载
-        </Button>
+        <>
+          <Button variant="primary" onClick={() => window.location.reload()}>
+            重新加载
+          </Button>
+          {recoveryAction}
+        </>
       }
     />
   )

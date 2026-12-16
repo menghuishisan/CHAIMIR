@@ -1,6 +1,6 @@
 // AnswerSheet 答题卡(设计 §7.2 作业作答):每题一个格子,已作答为玉色实底,当前题描边,点格子跳到那题。
 // ≥lg 是左侧吸顶的方格网;更窄时是题目区上方一行可横向滚动的格子。
-// 「当前题」由页面按滚动位置给出(hooks/useActiveAnchor),点格子时立即更新。
+// 「当前题」由页面按内容区的滚动位置给出。
 
 import { cn } from '@chaimir/ui'
 
@@ -41,7 +41,6 @@ export function AnswerSheet({ items, currentId, onJump, className }: AnswerSheet
                 className={cn(
                   'flex size-10 items-center justify-center rounded-md text-sm font-medium tabular-nums transition-colors duration-fast',
                   'lg:aspect-square lg:size-auto lg:w-full',
-                  'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
                   item.answered
                     ? 'bg-primary text-on-solid hover:bg-primary-hover'
                     : 'bg-surface-hover text-ink-sub hover:text-ink',

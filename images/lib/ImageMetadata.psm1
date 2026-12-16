@@ -280,7 +280,6 @@ function Get-ChaimirImagePromotionPaths {
     [ordered]@{
         DigestLock = 'images/image-digests.lock'
         Kustomizations = @('deploy/base/kustomization.yaml', 'deploy/components/middleware/kustomization.yaml')
-        BackendExample = 'backend/.env.example'
         DeployEnv = 'deploy/config/chaimir.env'
     }
 }
@@ -506,7 +505,7 @@ function Read-ChaimirDeploymentToolLock {
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
 
     return Read-ChaimirToolImageLock -Path (Join-Path $RepoRoot 'deploy/config/supply-chain-tools.env') -Keys @(
-        'SUPPLY_CHAIN_COSIGN_IMAGE', 'SUPPLY_CHAIN_HELM_IMAGE', 'SUPPLY_CHAIN_SKOPEO_IMAGE'
+        'SUPPLY_CHAIN_COSIGN_IMAGE', 'SUPPLY_CHAIN_HELM_IMAGE'
     )
 }
 

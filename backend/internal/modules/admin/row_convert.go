@@ -20,12 +20,12 @@ func alertRuleDTO(row sqlcgen.AlertRule) AlertRuleDTO {
 
 // alertEventDTO 转换告警事件行。
 func alertEventDTO(row sqlcgen.AlertEvent) AlertEventDTO {
-	return AlertEventDTO{ID: ids.ID(row.ID), RuleID: ids.ID(row.RuleID), TenantID: ids.ID(pgtypex.Int8Value(row.TenantID)), Level: row.Level, Message: row.Message, Status: row.Status, HandlerID: ids.ID(pgtypex.Int8Value(row.HandlerID)), TriggeredAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.TriggeredAt)), HandledAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.HandledAt))}
+	return AlertEventDTO{ID: ids.ID(row.ID), RuleID: ids.ID(row.RuleID), TenantID: ids.ID(pgtypex.Int8Value(row.TenantID)), Level: row.Level, Message: row.Message, Status: row.Status, HandlerID: ids.ID(pgtypex.Int8Value(row.HandlerID)), TriggeredAt: timex.RFC3339OrEmpty(pgtypex.FromTimestamptz(row.TriggeredAt)), HandledAt: timex.RFC3339OrEmpty(pgtypex.FromTimestamptz(row.HandledAt))}
 }
 
 // backupDTO 转换备份记录行。
 func backupDTO(row sqlcgen.BackupRecord) BackupRecordDTO {
-	return BackupRecordDTO{ID: ids.ID(row.ID), SizeBytes: row.SizeBytes, Status: row.Status, StartedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.StartedAt)), FinishedAt: timex.RFC3339OrEmpty(timex.FromTimestamptz(row.FinishedAt))}
+	return BackupRecordDTO{ID: ids.ID(row.ID), SizeBytes: row.SizeBytes, Status: row.Status, StartedAt: timex.RFC3339OrEmpty(pgtypex.FromTimestamptz(row.StartedAt)), FinishedAt: timex.RFC3339OrEmpty(pgtypex.FromTimestamptz(row.FinishedAt))}
 }
 
 func statisticsDTO(row sqlcgen.PlatformStatistic) StatisticsDTO {

@@ -29,20 +29,20 @@ func (d *DB) JoinTenantMutationTx(ctx context.Context, tenantID int64, fn TxFunc
 		return false, fmt.Errorf("租户写事务缺少操作或提交通知")
 	}
 	return d.WithTenantTxIfPresent(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
-		current := ctx.Value(transactionContextKey{}).(transactionContext)
-		if current.notifications == nil {
-			return fmt.Errorf("调用方事务缺少提交通知队列")
+		current := currentTx(ctx)
+		if current.readOnly {
+			return fmt.Errorf("只读事务不能登记写操作")
 		}
 		if err := fn(ctx, tx); err != nil {
 			return err
 		}
-		*current.notifications = append(*current.notifications, notify)
+		current.notifications = append(current.notifications, notify)
 		return nil
 	})
 }
 
 func notificationContext(ctx context.Context) context.Context {
-	return context.WithValue(context.WithoutCancel(ctx), transactionContextKey{}, false)
+	return context.WithValue(context.WithoutCancel(ctx), transactionContextKey{}, (*transactionContext)(nil))
 }
 
 func notifyTenantCommit(ctx context.Context, tenantID int64, notifications []func(context.Context) error) {

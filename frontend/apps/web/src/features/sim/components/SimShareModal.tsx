@@ -11,13 +11,13 @@ import { Link2, Share2 } from 'lucide-react'
 import {
   Button,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../app/api'
@@ -57,16 +57,16 @@ export function SimShareModal({ sessionId, onClose }: SimShareModalProps) {
   const link = code ? `${window.location.origin}/sim/shared/${code}` : ''
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>分享这次推演</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>分享这次推演</DialogTitle>
+          <DialogDescription>
             分享的是这次推演的过程本身:场景、随机条件与你的操作序列。任何人打开都能看到同一过程,
             链接里不含你的账号与学校信息。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-4">
           {code ? (
             <div className="flex flex-col gap-2 rounded-md bg-surface-hover p-3">
               <span className="text-sm text-ink-sub">公开回放链接</span>
@@ -100,8 +100,8 @@ export function SimShareModal({ sessionId, onClose }: SimShareModalProps) {
           )}
 
           {formError ? <p className="text-sm text-danger">{formError}</p> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             {code ? '关闭' : '取消'}
           </Button>
@@ -110,8 +110,8 @@ export function SimShareModal({ sessionId, onClose }: SimShareModalProps) {
               生成分享码
             </Button>
           )}
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

@@ -706,11 +706,13 @@
     parameters:
       - name: role
         in: query
-        schema: { type: string }
+        schema: { type: integer, enum: [0, 1, 2] }
       - name: class_id
         in: query
         schema: { $ref: "#/components/schemas/SnowflakeID" }
-      - $ref: "#/components/parameters/StatusQuery"
+      - name: status
+        in: query
+        schema: { type: integer, minimum: 0, maximum: 4 }
       - $ref: "#/components/parameters/KeywordQuery"
       - $ref: "#/components/parameters/PageQuery"
       - $ref: "#/components/parameters/SizeQuery"

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -251,16 +252,21 @@ func newRouter(cfg *config.Config, infra *infrastructure) *gin.Engine {
 // maxMultipartBodyBytes 返回所有已注册 multipart 路由允许的最大请求体。
 // 业务 handler 仍逐项校验自己的文件额度；此处只确保 Gin 解析前存在硬上限。
 func maxMultipartBodyBytes(cfg *config.Config) int64 {
-	// 为 multipart 边界和非文件字段预留开销，避免误拒绝额度内的文件。
-	return max(
+	const formOverhead = 1 << 20
+	if cfg.Upload.SimBundleMaxBytes > math.MaxInt64-cfg.Upload.SimBundleMetadataMaxBytes {
+		return math.MaxInt64
+	}
+	largest := max(
 		cfg.Upload.ImportMaxBytes,
 		cfg.Upload.ContentAttachmentMaxBytes,
 		cfg.Upload.ExperimentReportMaxBytes,
 		cfg.Upload.CourseMaterialMaxBytes,
 		cfg.Upload.TenantLogoMaxBytes,
 		cfg.Upload.CourseCoverMaxBytes,
+		cfg.Sandbox.InitArchiveMaxBytes,
 		cfg.Upload.SimBundleMaxBytes+cfg.Upload.SimBundleMetadataMaxBytes,
-	) + 1<<20
+	)
+	return min(largest, math.MaxInt64-formOverhead) + formOverhead
 }
 
 // 探针用 HTTP 状态码向 kubelet 和网关报告结果。
@@ -346,33 +352,40 @@ func assembleModules(router gin.IRouter, cfg *config.Config, infra *infrastructu
 	if err != nil {
 		return nil, err
 	}
-	if err := storage.RegisterDownloadRoutes(router, infra.storage, infra.redis, infra.files, infra.auth); err != nil {
-		return nil, err
-	}
-	contentSvc, err := RegisterContentModule(ContentModuleDeps{InitArchiveMaxBytes: cfg.Sandbox.InitArchiveMaxBytes, Router: router, Database: infra.database, IDs: infra.ids, Upload: cfg.Upload, FileService: infra.files, Storage: infra.storage, Audit: auditWriter, Auth: infra.auth, Roles: identitySvc})
+	downloads, err := infra.files.NewDownloadService(infra.storage, infra.redis)
 	if err != nil {
 		return nil, err
 	}
+	if err := storage.RegisterDownloadRoutes(router, downloads, infra.auth); err != nil {
+		return nil, err
+	}
 	sandboxSvc, err := RegisterSandboxModule(addTasks, SandboxModuleDeps{
-		Router:       router,
-		Database:     infra.database,
-		IDs:          infra.ids,
-		Config:       cfg.Sandbox,
-		Files:        infra.files,
-		ScanRequired: cfg.Upload.VirusScanRequired,
-		Storage:      infra.storage,
-		K8s:          infra.k8s,
-		Audit:        auditWriter,
-		EventBus:     infra.bus,
-		WSHub:        infra.wsHub,
-		Auth:         infra.auth,
-		Roles:        identitySvc,
+		Router:        router,
+		Database:      infra.database,
+		IDs:           infra.ids,
+		Config:        cfg.Sandbox,
+		Files:         infra.files,
+		ScanRequired:  cfg.Upload.VirusScanRequired,
+		Storage:       infra.storage,
+		K8s:           infra.k8s,
+		Redis:         infra.redis,
+		Audit:         auditWriter,
+		EventBus:      infra.bus,
+		WSHub:         infra.wsHub,
+		Auth:          infra.auth,
+		Roles:         identitySvc,
+		Identity:      identitySvc,
+		AuditAccounts: identitySvc,
 	})
 	if err != nil {
 		return nil, err
 	}
 	infra.sandbox = sandboxSvc
-	judgeSvc, err := RegisterJudgeModule(addTasks, JudgeModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Judge, AuthCfg: cfg.Auth, Storage: infra.storage, Sandbox: sandboxSvc, Content: contentSvc, Audit: auditWriter, EventBus: infra.bus, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc})
+	contentSvc, err := RegisterContentModule(ContentModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Upload: cfg.Upload, FileService: infra.files, Storage: infra.storage, SandboxMaterials: sandboxSvc, Audit: auditWriter, Auth: infra.auth, Roles: identitySvc})
+	if err != nil {
+		return nil, err
+	}
+	judgeSvc, err := RegisterJudgeModule(addTasks, JudgeModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Judge, AuthCfg: cfg.Auth, Storage: infra.storage, Sandbox: sandboxSvc, SandboxCompositions: sandboxSvc, Content: contentSvc, Audit: auditWriter, EventBus: infra.bus, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc, Identity: identitySvc, AuditAccounts: identitySvc})
 	if err != nil {
 		return nil, err
 	}
@@ -380,21 +393,21 @@ func assembleModules(router gin.IRouter, cfg *config.Config, infra *infrastructu
 	if err != nil {
 		return nil, fmt.Errorf("装配 M4 stdio-json 后端计算能力失败: %w", err)
 	}
-	simSvc, err := RegisterSimModule(addTasks, SimModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Upload: cfg.Upload, FileService: infra.files, SimBackend: cfg.SimBackend, Storage: infra.storage, Audit: auditWriter, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc, EventBus: infra.bus, BackendAdapters: stdioJSONAdapters})
+	simSvc, err := RegisterSimModule(addTasks, SimModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Upload: cfg.Upload, FileService: infra.files, SimBackend: cfg.SimBackend, Storage: infra.storage, Audit: auditWriter, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc, Identity: identitySvc, AuditAccounts: identitySvc, EventBus: infra.bus, BackendAdapters: stdioJSONAdapters})
 	if err != nil {
 		return nil, err
 	}
 	teachingStore := teaching.NewStore(infra.database, contentSvc)
 	courseAdmission := teaching.NewCourseExperimentAdmission(teachingStore)
-	experimentSvc, err := RegisterExperimentModule(addTasks, ExperimentModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Experiment, Content: contentSvc, ContentClone: contentSvc, CourseAdmission: courseAdmission, Sandbox: sandboxSvc, SandboxClone: sandboxSvc, Judge: judgeSvc, Sim: simSvc, Audit: auditWriter, EventBus: infra.bus, Storage: infra.storage, Upload: cfg.Upload, FileService: infra.files, Auth: infra.auth, Roles: identitySvc})
+	experimentSvc, err := RegisterExperimentModule(addTasks, ExperimentModuleDeps{Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Experiment, Content: contentSvc, ContentReferences: contentSvc, ContentClone: contentSvc, CourseAdmission: courseAdmission, Sandbox: sandboxSvc, SandboxCompositions: sandboxSvc, SandboxClone: sandboxSvc, Judge: judgeSvc, Sim: simSvc, Audit: auditWriter, EventBus: infra.bus, Storage: infra.storage, Upload: cfg.Upload, FileService: infra.files, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
 		return nil, err
 	}
-	teachingSvc, err := RegisterTeachingModule(addTasks, TeachingModuleDeps{Router: router, Store: teachingStore, IDs: infra.ids, Config: cfg.Teaching, Upload: cfg.Upload, FileService: infra.files, Content: contentSvc, ContentClone: contentSvc, ExperimentClone: experimentSvc, Sim: simSvc, Judge: judgeSvc, Transfer: transferSvc, Storage: infra.storage, Audit: auditWriter, EventBus: infra.bus, Auth: infra.auth, Roles: identitySvc})
+	teachingSvc, err := RegisterTeachingModule(addTasks, TeachingModuleDeps{Router: router, Store: teachingStore, IDs: infra.ids, Config: cfg.Teaching, Upload: cfg.Upload, FileService: infra.files, Content: contentSvc, ContentReferences: contentSvc, ContentClone: contentSvc, ExperimentClone: experimentSvc, Sim: simSvc, Judge: judgeSvc, Transfer: transferSvc, Storage: infra.storage, Audit: auditWriter, EventBus: infra.bus, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
 		return nil, err
 	}
-	contestSvc, err := RegisterContestModule(addTasks, ContestModuleDeps{InitArchiveMaxBytes: cfg.Sandbox.InitArchiveMaxBytes, CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Contest, AuthConfig: cfg.Auth, FileService: infra.files, Storage: infra.storage, Content: contentSvc, ContentImport: contentSvc, Sandbox: sandboxSvc, Judge: judgeSvc, Fingerprint: judgeSvc, Audit: auditWriter, EventBus: infra.bus, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc})
+	contestSvc, err := RegisterContestModule(addTasks, ContestModuleDeps{SandboxMaterials: sandboxSvc, CleanupTimeout: time.Duration(cfg.Upload.CleanupTimeoutSeconds) * time.Second, Router: router, Database: infra.database, IDs: infra.ids, Config: cfg.Contest, AuthConfig: cfg.Auth, FileService: infra.files, Storage: infra.storage, Content: contentSvc, ContentReferences: contentSvc, ContentImport: contentSvc, Sandbox: sandboxSvc, SandboxCompositions: sandboxSvc, Judge: judgeSvc, Fingerprint: judgeSvc, Audit: auditWriter, EventBus: infra.bus, WSHub: infra.wsHub, Auth: infra.auth, Roles: identitySvc})
 	if err != nil {
 		return nil, err
 	}

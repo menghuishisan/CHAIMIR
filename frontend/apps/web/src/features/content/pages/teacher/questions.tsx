@@ -16,6 +16,10 @@ import {
   type ContentItem,
 } from '@chaimir/api-client'
 import {
+  Empty,
+  FilterField,
+  FilterBar,
+  DataPanel,
   Button,
   Callout,
   IconButton,
@@ -24,13 +28,13 @@ import {
   MenuItem,
   MenuSeparator,
   MenuTrigger,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Pagination,
@@ -43,11 +47,11 @@ import {
   TabsTrigger,
   toast,
   type TableColumn,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { useSession } from '../../../../components/RoleGuard/session'
 import { ResourceError } from '../../../../components/ResourceState'
-import { SearchBox } from '../../../../components/SearchBox'
 import { useAsyncResource, usePagedResource, useUrlState } from '../../../../hooks'
 import { formatDateTime, formatRelativeOccurrence } from '../../../../utils/formatters'
 import { contentStatusLabel, contentTypeLabel } from '../../../../utils/labels/content'
@@ -247,7 +251,7 @@ export default function TeacherQuestionsPage() {
 
       <Tabs value={query.tab} onValueChange={(value) => setQuery({ tab: value })}>
         <TabsList aria-label="题库">
-          <TabsTrigger value="items" count={items.total}>
+          <TabsTrigger value="items">
             题目
           </TabsTrigger>
           <TabsTrigger value="categories" count={categories.status === 'success' ? categories.data?.length : undefined}>
@@ -256,77 +260,87 @@ export default function TeacherQuestionsPage() {
         </TabsList>
 
         <TabsContent value="items">
-          <div className="mb-4 flex flex-wrap items-center gap-3">
-            <Select
-              aria-label="按题型筛选"
-              value={query.type}
-              onValueChange={(value) => setQuery({ type: value })}
-              options={[
-                { value: 'all', label: '全部题型' },
-                ...CONTENT_TYPES.map((type) => ({ value: String(type), label: contentTypeLabel(type) })),
-              ]}
-              className="w-full sm:w-40"
-            />
-            <Select
-              aria-label="按状态筛选"
-              value={query.status}
-              onValueChange={(value) => setQuery({ status: value })}
-              options={STATUS_OPTIONS.map((option) => ({ value: option.value, label: option.label }))}
-              className="w-full sm:w-36"
-            />
-            <Select
-              aria-label="按分类筛选"
-              value={query.category || ALL_CATEGORIES}
-              onValueChange={(value) => setQuery({ category: value === ALL_CATEGORIES ? '' : value })}
-              options={[
-                { value: ALL_CATEGORIES, label: '全部分类' },
-                ...(categories.data ?? []).map((category) => ({ value: category.id, label: category.name })),
-              ]}
-              className="w-full sm:w-40"
-            />
-            <Select
-              aria-label="按共享筛选"
-              value={query.shared}
-              onValueChange={(value) => setQuery({ shared: value })}
-              options={SHARED_OPTIONS.map((option) => ({ value: option.value, label: option.label }))}
-              className="w-full sm:w-36"
-            />
-            <SearchBox
-              label="搜索题目"
-              placeholder="搜索题目名或短名"
-              value={query.q}
-              onSearch={(value) => setQuery({ q: value })}
-              className="sm:ml-auto"
-            />
-          </div>
-
-          {items.status === 'error' ? (
-            <ResourceError resource={items} />
-          ) : items.status === 'empty' ? (
-            <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
-              <Database aria-hidden className="size-8 text-ink-faint" />
-              <p className="mt-3 text-md font-semibold text-ink">{filtered ? '没有符合条件的题目' : '题库还是空的'}</p>
-              <p className="mt-1.5 text-sm text-ink-sub">
-                {filtered ? '换个条件试试。' : '新建题目并发布后,可以在作业、实验与竞赛里引用。'}
-              </p>
-              {filtered ? (
-                <Button
-                  variant="outline"
-                  className="mt-5"
-                  onClick={() => setQuery({ type: 'all', status: 'all', category: '', shared: 'all', q: '' })}
-                >
-                  清空筛选
-                </Button>
-              ) : (
-                <Button variant="primary" leftIcon={Plus} className="mt-5" onClick={() => setEditor({})}>
-                  新建题目
-                </Button>
-              )}
-            </div>
-          ) : (
-            <>
+          <DataPanel
+            label="题目列表"
+            filter={
+              <FilterBar label="题目列表筛选">
+                <FilterField label="题型" htmlFor="question-type">
+                  <Select
+                    id="question-type"
+                    value={query.type}
+                    onValueChange={(value) => setQuery({ type: value })}
+                    options={[
+                      { value: 'all', label: '全部题型' },
+                      ...CONTENT_TYPES.map((type) => ({ value: String(type), label: contentTypeLabel(type) })),
+                    ]}
+                    className="w-full sm:w-40"
+                  />
+                </FilterField>
+                <FilterField label="状态" htmlFor="question-status">
+                  <Select
+                    id="question-status"
+                    value={query.status}
+                    onValueChange={(value) => setQuery({ status: value })}
+                    options={STATUS_OPTIONS.map((option) => ({ value: option.value, label: option.label }))}
+                    className="w-full sm:w-36"
+                  />
+                </FilterField>
+                <FilterField label="分类" htmlFor="question-category">
+                  <Select
+                    id="question-category"
+                    value={query.category || ALL_CATEGORIES}
+                    onValueChange={(value) => setQuery({ category: value === ALL_CATEGORIES ? '' : value })}
+                    options={[
+                      { value: ALL_CATEGORIES, label: '全部分类' },
+                      ...(categories.data ?? []).map((category) => ({ value: category.id, label: category.name })),
+                    ]}
+                    className="w-full sm:w-40"
+                  />
+                </FilterField>
+                <FilterField label="共享" htmlFor="question-shared">
+                  <Select
+                    id="question-shared"
+                    value={query.shared}
+                    onValueChange={(value) => setQuery({ shared: value })}
+                    options={SHARED_OPTIONS.map((option) => ({ value: option.value, label: option.label }))}
+                    className="w-full sm:w-36"
+                  />
+                </FilterField>
+                <SearchBox
+                  label="搜索题目"
+                  placeholder="搜索题目名或短名"
+                  value={query.q}
+                  onSearch={(value) => setQuery({ q: value })}
+                  className="sm:ml-auto"
+                />
+              </FilterBar>
+            }
+            footer={<Pagination {...items.pagination} />}
+          >
+            {items.status === 'error' ? (
+              <ResourceError resource={items} />
+            ) : items.status === 'empty' ? (
+              <Empty
+                icon={Database}
+                title={filtered ? '没有符合条件的题目' : '题库还是空的'}
+                description={filtered ? '换个条件试试。' : '新建题目并发布后,可以在作业、实验与竞赛里引用。'}
+                action={filtered ? (
+                  <Button
+                    variant="outline"
+                    onClick={() => setQuery({ type: 'all', status: 'all', category: '', shared: 'all', q: '' })}
+                  >
+                    清空筛选
+                  </Button>
+                ) : (
+                  <Button variant="primary" leftIcon={Plus} onClick={() => setEditor({})}>
+                    新建题目
+                  </Button>
+                )}
+              />
+            ) : (
               <Table
                 columns={columns}
+                elevated={false}
                 data={items.data?.list ?? []}
                 rowKey={(item) => item.id}
                 loading={items.status === 'loading' && !items.data}
@@ -339,11 +353,8 @@ export default function TeacherQuestionsPage() {
                   action: menuFor(item),
                 })}
               />
-              <div className="mt-4">
-                <Pagination page={items.page} pageSize={items.pageSize} total={items.total} onPageChange={items.setPage} />
-              </div>
-            </>
-          )}
+            )}
+          </DataPanel>
         </TabsContent>
 
         <TabsContent value="categories">
@@ -387,27 +398,27 @@ export default function TeacherQuestionsPage() {
         />
       ) : null}
 
-      <Modal open={confirm !== undefined} onOpenChange={(open) => !open && !working && setConfirm(undefined)}>
-        <ModalContent size="sm">
+      <Dialog open={confirm !== undefined} onOpenChange={(open) => !open && !working && setConfirm(undefined)}>
+        <DialogContent size="sm">
           {confirm ? (
             <>
-              <ModalHeader>
-                <ModalTitle>
+              <DialogHeader>
+                <DialogTitle>
                   {confirm.action === 'publish' ? '发布这道题?' : confirm.action === 'deprecate' ? '弃用这道题?' : '删除这道题?'}
-                </ModalTitle>
-                <ModalDescription>
+                </DialogTitle>
+                <DialogDescription>
                   {confirm.action === 'publish'
                     ? '发布后可以在作业、实验与竞赛里引用,这个版本就不能再改了;以后要改题会建出新版本。'
                     : confirm.action === 'deprecate'
                       ? '弃用后不能再被新的作业或实验引用,已经引用它的不受影响。'
                       : '删除不能撤销。只有没被引用过的草稿可以删除。'}
-                </ModalDescription>
-              </ModalHeader>
-              <ModalBody>
+                </DialogDescription>
+              </DialogHeader>
+              <DialogBody>
                 <p className="text-base font-medium text-ink">{confirm.item.title}</p>
                 <p className="mt-1 text-sm text-ink-sub">版本 {confirm.item.version}</p>
-              </ModalBody>
-              <ModalFooter>
+              </DialogBody>
+              <DialogFooter>
                 <Button variant="outline" disabled={working} onClick={() => setConfirm(undefined)}>
                   取消
                 </Button>
@@ -418,11 +429,11 @@ export default function TeacherQuestionsPage() {
                 >
                   {confirm.action === 'publish' ? '确认发布' : confirm.action === 'deprecate' ? '确认弃用' : '确认删除'}
                 </Button>
-              </ModalFooter>
+              </DialogFooter>
             </>
           ) : null}
-        </ModalContent>
-      </Modal>
+        </DialogContent>
+      </Dialog>
     </PageScaffold>
   )
 }
@@ -459,32 +470,32 @@ function ReviseModal({ item, onClose, onCreated }: ReviseModalProps) {
   }, [item.code, item.version, onCreated])
 
   return (
-    <Modal open onOpenChange={(open) => !open && !working && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>建新版本再修改</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>建新版本再修改</DialogTitle>
+          <DialogDescription>
             「{item.title}」的版本 {item.version} 已{item.status === ContentStatus.DEPRECATED ? '弃用' : '发布'},不能直接修改。会复制出下一个版本的草稿供你修改。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-3">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-3">
           <p className="text-sm text-ink">
             {item.usage_count > 0
               ? `修改会生成新版本,已布置的作业和实验(${item.usage_count} 处)仍然使用版本 ${item.version},不受影响。`
               : `版本 ${item.version} 保持不变,新版本发布后才会被新的引用用到。`}
           </p>
           {error ? <Callout tone="danger">{error}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" disabled={working} onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" leftIcon={GitBranch} loading={working} onClick={() => void create()}>
             建新版本并编辑
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

@@ -66,4 +66,4 @@ WORKDIR /workspace
 EXPOSE 8080
 
 # code-server 只监听容器内端口,外部访问由平台代理鉴权。
-CMD ["code-server", "--bind-addr", "0.0.0.0:8080", "--auth", "none", "/workspace"]
+CMD ["code-server", "--bind-addr", "0.0.0.0:8080", "--auth", "none", "--disable-telemetry", "--disable-update-check", "/workspace"]

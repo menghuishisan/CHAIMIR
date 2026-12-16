@@ -16,7 +16,7 @@ import { Pause, Play } from "lucide-react";
 import { Area, AreaChart, CartesianGrid, ReferenceLine, Tooltip, XAxis, YAxis } from "recharts";
 import { Button } from "../components/Button";
 import { cn } from "../lib/cn";
-import { useChartColors, type ChartContext } from "./palette";
+import { chartColors, type ChartContext } from "./palette";
 
 export interface StreamAreaChartProps {
   /** 时间序列点,按时间升序;调用方持续追加 */
@@ -53,7 +53,7 @@ export function StreamAreaChart({
   context = "paper",
   className,
 }: StreamAreaChartProps) {
-  const colors = useChartColors(context);
+  const colors = chartColors[context];
   const styles = STYLES[context];
 
   // 暂停:冻结的是**视图**,不是数据源。按下时把当前序列存成快照,恢复时丢掉快照回到实时。

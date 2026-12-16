@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
@@ -16,8 +17,8 @@ import (
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
+	"chaimir/pkg/privacy"
 	"chaimir/pkg/snowflake"
 )
 
@@ -72,21 +73,6 @@ type Service struct {
 	sms         SMSSender
 	auditWriter *AuditWriter
 	bus         eventbus.Bus
-}
-
-// filterLoginCandidatesForDeployment 将私有化部署的预认证候选收敛到固定学校租户。
-// 私有化实例只对外提供一个租户边界，不能把共享数据库中的同手机号账号暴露给登录选择器。
-func filterLoginCandidatesForDeployment(candidates []LoginCandidate, deploy config.DeployConfig) []LoginCandidate {
-	if !deploy.IsSchool() {
-		return candidates
-	}
-	filtered := make([]LoginCandidate, 0, len(candidates))
-	for _, candidate := range candidates {
-		if tenantAllowedForDeployment(candidate.TenantID, deploy) {
-			filtered = append(filtered, candidate)
-		}
-	}
-	return filtered
 }
 
 func tenantAllowedForDeployment(tenantID int64, deploy config.DeployConfig) bool {
@@ -188,12 +174,15 @@ func (s *Service) hashSecret(value string) ([]byte, error) {
 
 // phoneHash 计算手机号查询哈希。
 func (s *Service) phoneHash(phone string) ([]byte, error) {
-	return crypto.HMACSHA256(s.hmacKey, phone)
-}
-
-// encryptPhone 加密手机号明文。
-func (s *Service) encryptPhone(phone string) ([]byte, error) {
-	return s.cipher.Encrypt([]byte(phone))
+	phone, ok := privacy.NormalizePhone(phone)
+	if !ok {
+		return nil, apperr.ErrIdentityInvalidPhone
+	}
+	hash, err := crypto.HMACSHA256(s.hmacKey, phone)
+	if err != nil {
+		return nil, apperr.ErrInternal.WithCause(err)
+	}
+	return hash, nil
 }
 
 // protectPhone 生成手机号存储所需的密文与检索哈希,统一走 crypto.ProtectPhone,与验收种子共享唯一实现。

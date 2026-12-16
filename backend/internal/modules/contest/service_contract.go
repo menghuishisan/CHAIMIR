@@ -2,12 +2,12 @@
 package contest
 
 import (
-	"chaimir/internal/platform/tenant"
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/tenant"
 )
 
 // AuthorizeLeaderboardSubscription 只授予当前队员指定已发布赛事的榜单订阅权。
@@ -37,13 +37,6 @@ func (s *Service) AuthorizeLeaderboardSubscription(ctx context.Context, organize
 
 // Stats 读取租户级竞赛统计,供 M9 学校看板聚合。
 func (s *Service) Stats(ctx context.Context, tenantID int64) (contracts.ContestStats, error) {
-	if tenantID <= 0 {
-		var err error
-		tenantID, err = tenant.RequireServiceTenant(ctx)
-		if err != nil {
-			return contracts.ContestStats{}, err
-		}
-	}
 	var stats ContestStatsSnapshot
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
@@ -55,26 +48,15 @@ func (s *Service) Stats(ctx context.Context, tenantID int64) (contracts.ContestS
 	return contracts.ContestStats{TenantID: tenantID, ContestCount: stats.ContestCount, ActiveContestCount: stats.ActiveContestCount, ParticipantCount: stats.ParticipantCount}, nil
 }
 
-// ListStudentAchievements 读取学生竞赛成就,供 M11 与 GPA 分离展示。
-func (s *Service) ListStudentAchievements(ctx context.Context, tenantID, studentID int64) ([]contracts.ContestAchievement, error) {
-	if tenantID <= 0 {
-		var err error
-		tenantID, err = tenant.RequireServiceTenant(ctx)
-		if err != nil {
-			return nil, err
-		}
-	}
-	var records []StudentContestRecord
-	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		var err error
-		records, err = tx.ListStudentContestRecords(ctx, tenantID, studentID)
-		return err
-	}); err != nil {
+// listStudentAchievements 读取学生个人战绩摘要。
+func (s *Service) listStudentAchievements(ctx context.Context, tenantID, studentID int64) ([]ContestAchievementDTO, error) {
+	records, err := s.studentContestRecords(ctx, tenantID, studentID, false)
+	if err != nil {
 		return nil, err
 	}
-	out := make([]contracts.ContestAchievement, 0, len(records))
+	out := make([]ContestAchievementDTO, 0, len(records))
 	for _, item := range records {
-		out = append(out, contestAchievementFromRecord(tenantID, studentID, item))
+		out = append(out, contestAchievementDTOFromRecord(tenantID, studentID, item))
 	}
 	return out, nil
 }
@@ -85,12 +67,8 @@ func (s *Service) ListMyContestRecords(ctx context.Context) ([]ContestRecordDTO,
 	if err != nil {
 		return nil, err
 	}
-	var records []StudentContestRecord
-	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		var err error
-		records, err = tx.ListStudentContestRecords(ctx, id.TenantID, id.AccountID)
-		return err
-	}); err != nil {
+	records, err := s.studentContestRecords(ctx, id.TenantID, id.AccountID, true)
+	if err != nil {
 		return nil, err
 	}
 	out := make([]ContestRecordDTO, 0, len(records))
@@ -98,4 +76,53 @@ func (s *Service) ListMyContestRecords(ctx context.Context) ([]ContestRecordDTO,
 		out = append(out, ContestRecordDTO{ContestID: ids.ID(item.ContestID), TeamID: ids.ID(item.TeamID), Score: item.Score, Rank: item.Rank, SolvedCount: item.SolvedCount, LastSolveAt: item.LastSolveAt, ContestName: item.ContestName, ContestStatus: item.ContestStatus})
 	}
 	return out, nil
+}
+
+// 学生本人可聚合跨校参赛记录，校内成就保持调用方的租户范围。
+func (s *Service) studentContestRecords(ctx context.Context, tenantID, studentID int64, crossSchool bool) ([]StudentContestRecord, error) {
+	var records []StudentContestRecord
+	load := func(ctx context.Context, tx TxStore) error {
+		var err error
+		records, err = tx.ListStudentContestRecords(ctx, tenantID, studentID)
+		return err
+	}
+	if crossSchool {
+		if err := s.store.PrivilegedTx(ctx, load); err != nil {
+			return nil, err
+		}
+	} else if err := s.store.TenantTx(ctx, tenantID, load); err != nil {
+		return nil, err
+	}
+	for i := range records {
+		record := &records[i]
+		if record.ContestStatus != ContestStatusFrozen {
+			continue
+		}
+		organizer := tenantID
+		if crossSchool {
+			var err error
+			organizer, err = s.resolvePublishedContestTenant(ctx, record.ContestID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := s.store.TenantTx(ctx, organizer, func(ctx context.Context, tx TxStore) error {
+			team, err := tx.GetTeamForAccount(ctx, organizer, record.ContestID, tenantID, studentID)
+			if err != nil {
+				return err
+			}
+			if team.ID != record.TeamID {
+				return apperr.ErrContestTeamAccessDenied
+			}
+			snapshot, err := tx.GetLadderSnapshot(ctx, organizer, record.ContestID, ContestStatusFrozen)
+			if err != nil {
+				return err
+			}
+			record.applyFrozenRanking(snapshot.Ranking)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return records, nil
 }

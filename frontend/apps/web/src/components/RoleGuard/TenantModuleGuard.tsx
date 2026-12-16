@@ -5,6 +5,7 @@ import { ShieldAlert } from 'lucide-react'
 import { Button } from '@chaimir/ui'
 import { AppStatusScreen } from '../AppStatusScreen'
 import { useSession } from './session'
+import { exactRoutePath } from '../../utils/routeMatch'
 import {
   availableRoleNavigation,
   requiredNavigationModule,
@@ -17,17 +18,16 @@ export function TenantModuleGuard({
   children,
 }: {
   config: RoleNavigationConfig
-  children: ReactNode
+  children: (navigation: RoleNavigationConfig) => ReactNode
 }) {
   const { me } = useSession()
   const { pathname } = useLocation()
   const navigate = useNavigate()
   const required = requiredNavigationModule(config, pathname)
-  if (!required || me.enabled_modules.includes(required)) return children
-
   const available = availableRoleNavigation(config, me.enabled_modules)
+  if (!required || me.enabled_modules.includes(required)) return children(available)
   // 登录使用规范角色首页，模块关闭时统一选择首个可用入口，避免首页重定向循环。
-  if (pathname === config.homePath) return <Navigate to={available.homePath} replace />
+  if (exactRoutePath(config.homePath, pathname)) return <Navigate to={available.homePath} replace />
   return (
     <AppStatusScreen
       icon={ShieldAlert}

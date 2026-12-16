@@ -10,8 +10,8 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 )
@@ -92,7 +92,7 @@ func (s *Service) reconcileCatalogJudger(ctx context.Context, judgerID int64, ru
 		item, err = tx.GetJudgerByID(ctx, judgerID)
 		return err
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return nil
 		}
 		return err
@@ -204,7 +204,7 @@ func (s *Service) persistJudgerExecutionState(ctx context.Context, original Judg
 		}
 		return writeAudit(ctx, out)
 	})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return Judger{}, false, nil
 	}
 	if err != nil {

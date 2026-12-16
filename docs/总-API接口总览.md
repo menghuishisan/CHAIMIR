@@ -1,7 +1,7 @@
 # API 接口总览
 
 > 汇总 11 模块 API 的 Base 路径、错误码段与全局规范。详细接口见各模块"接口设计"文档。
-> 最后更新:2026-12-13
+> 最后更新:2026-12-15
 
 **本文结构**
 - 一、API 规范:基础路径/响应信封/ID 契约/鉴权/接口分类/错误码段/跨模块调用约定
@@ -16,7 +16,7 @@
 - 基础路径:`/api/v1`,各模块在其下有子前缀(见第二节)。
 - 风格:RESTful;资源名词,非 CRUD 用动词子路径;路径嵌套 ≤2 层。
 - 协议:HTTPS;实时用 WebSocket。
-- JSON 请求统一由 `httpx.BindJSON`/`BindJSONWithError` 绑定：使用 Go 原生 JSON v2 流式解码，只接收一个完整值，拒绝重复键、非法 UTF-8、结构体未声明字段、大小写不符的字段名和尾随内容，并执行 Gin 的字段校验。显式声明的 map 字段仍按各自业务契约接收动态键；业务校验和租户、资源归属校验由所属模块负责。
+- JSON 请求使用 `Content-Type: application/json`，可带 `charset=utf-8` 等参数。`httpx.BindJSON`/`BindJSONWithError` 校验媒体类型，按 JSON 正文额度读取一个完整值，再执行 Gin 字段校验。Go 原生 JSON v2 拒绝重复键、非法 UTF-8、结构体未声明字段、大小写不符的字段名和尾随内容。显式声明的 map 字段可接收业务契约规定的动态键。业务校验与租户、资源归属校验由所属模块负责。
 - 动态 JSON 数值在请求、JSONB、深拷贝和链查询边界统一保留为 `json.Number`；领域需要浮点运算时才显式转换。结构比较按十进制数值判等，区分相邻大整数、不同小数，等价的整数、小数及指数写法相等。资源 ID 仍遵守字符串契约。
 
 ### 2. 统一响应体
@@ -27,7 +27,7 @@
 - `message`:用户向友好文案;技术原因只进入日志,不进入响应体。
 - 分页：请求使用 `page` 和 `size`，响应 `data: { list, total, page, size }`。默认值及单页上限以 [OpenAPI](../backend/api/openapi.yaml) 的 `PageQuery`、`SizeQuery` 为准。修改后在 `backend/` 执行 `go run ../scripts/codegen/pagination-contract.go` 更新 Go 和 TypeScript 生成物；源码门禁核对产物不漂移。
 - 分段计数:列表页上方有状态分段(或类别分段)的接口,在同一事务、同一权限范围里另返回 `data.facets`:`{ <键>: { <取值>: 条数 } }`;键名与该分段的筛选参数同名(如 `status`、`is_read`、`channel`、`state`),取值与筛选参数的取值一致,数字按十进制字符串、布尔为 `"true"`/`"false"`。每组分段的计数套用本次请求里的其他全部筛选(含其他分段组),只不套用本组自己的筛选 —— 选中某个分段后,同组其他分段的数字仍然可见;一组分段可以由多列构成(如批改台「待批改 / 已出分 / 迟交」由状态与是否迟交两列构成),这时两列的计数都不套用这一组的筛选;没有记录的取值不返回,前端按 0 显示。前端不得为每个分段各发一次只取总数的请求,也不得对没有该契约的接口猜测 `facets`。
-- JSON 业务响应统一使用 HTTP 200，客户端按 `code` 判定业务结果；网络或协议失败由传输层处理。
+- JSON 业务响应统一使用 HTTP 200，SDK 按 `code` 判定业务结果，成功时仅返回 `data`；网络或协议失败由传输层处理，业务错误保留服务端文案、错误码和报障编号。
 - 文件下载/分段流、WebSocket 升级及交互流、受控工具反向代理和运维探针遵守各自传输协议，不套 JSON 信封。授权和业务校验仍执行；普通业务 JSON 入口不得借此绕过统一响应。探针见[部署规范](总-部署架构设计.md)。
 
 #### 2.1 资源 ID 传输契约
@@ -51,7 +51,7 @@
 
 ### 4. 接口分类
 - **`[用户]`**:前端调用,JWT + 角色鉴权。
-- **`[内部]`**:模块间(服务间)调用,服务间鉴权 + 强制带 `tenant_id`;不对前端开放。在模块化单体中表现为 `internal/contracts` 接口调用,对外暴露时走内网鉴权,并携带调用方模块、`source_ref` 与 trace 上下文。
+- **`[内部]`** 模块间调用经 `internal/contracts` 传入明确的租户。内网 HTTP 路由从验签后的服务身份获取租户、调用方模块、`source_ref` 和追踪编号。教学、实验和竞赛聚合的查询参数只承载业务筛选条件，租户由服务身份确定。
 - HTTP 入口生成服务端追踪编号并在响应头 `X-Trace-Id` 和统一响应信封中回传。只有内部服务签名通过后才沿用请求头中的追踪编号；该值须为 1–64 个 ASCII 字母、数字或 `-_.:`。
 - 内部 HTTP 服务鉴权统一使用 HMAC-SHA256 签名,签名输入绑定调用方 service、method、path、tenant_id、source_ref、timestamp 与 trace_id;`timestamp` 必须落在 `SERVICE_AUTH_MAX_SKEW_SECONDS` 环境变量声明的时间窗口内,超出窗口直接拒绝。时间窗口不消除窗口内重放，写入口仍按来源与业务标识执行幂等校验，不把验签当作业务恰好一次。
 
@@ -71,13 +71,13 @@
 | 8xxxx | M8 竞赛(81 赛事/82 报名/83 解题/84 对抗/85 漏洞源) |
 | 9xxxx | M9 管理(91 看板/92 审计/93 监控与备份/94 告警) |
 | A0xxx | M10 通知 |
-| B0xxx | M11 成绩 |
+| B0xxx | M11 成绩（`B0012` 当前学期未设置 / `B0013` 课程无实际成绩 / `B0014` 课程学期不匹配） |
 
-补充:生产代码不得用同一错误码动态替换多种用户文案;新增场景应在对应段落补稳定错误码。未分类错误统一返回 `11000`；`11503–11508` 只用于服务端装配依赖缺失。详细技术原因只进入脱敏日志。
+公开错误统一由 `internal/contracts/apperr` 定义。每个错误码固定对应唯一公开文案；相同错误码不得按调用场景返回不同提示。调用方只能选用模板并用 `WithCause` 保存内部原因，不得动态拼写提示。报告重交、fork 历史身份无效、当前学期未设置、报送成绩为空和学期不匹配分别使用各自固定错误模板；新增公开结果使用所属码段内未占用的错误码。未分类错误统一返回 `11000`；`11503–11508` 只用于服务端装配依赖缺失。详细技术原因只进入脱敏日志。
 
 M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引用,删除被拒绝;仅空分类可删除。
 
-身份会话错误补充:`12015` 表示 Refresh 或服务端会话无效,`12017` 表示已鉴权请求缺少服务端会话上下文；二者都要求客户端清除本地 access token 并重新登录。仅通用 `11001` 在存在 Refresh Cookie 时触发一次令牌轮转。
+身份会话错误补充:`12015` 表示 Refresh 或服务端会话无效,`12017` 表示已鉴权请求缺少服务端会话上下文；二者都要求客户端清除本地 access token 并重新登录。首次收到通用 `11001` 时，已装配会话的浏览器 SDK 由服务端判断 Cookie 是否存在及有效。同一页面中使用同一旧令牌的并发请求共享轮转结果，成功后每条原请求最多重放一次；迟到的失败复用该次轮转的新令牌。会话在等待期间变化时，不得改用另一登录会话重放。轮转的临时失败保留其错误分类，不清除登录态。
 
 组织错误补充:`13025` 表示院系编码在本校已被使用;`13026` 表示组织仍被下级组织或账号引用,需先调整归属后删除。组织变更和师生档案挂靠共用租户组织事务锁,软删除不依赖物理外键阻止引用。
 
@@ -99,7 +99,7 @@ M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引�
 - `/platform/applications`、`/platform/tenants`:入驻审核、租户管理 `[平台管理员]`。
 - `/tenant/config`、`/tenant/sso`:租户配置。`POST /tenant/logo` 上传校徽(multipart,**上传即生效**,同一请求内落 `logo_ref` 并返回新的配置视图),`DELETE /tenant/logo` 移除;`PATCH /tenant/config` 不接受 `logo_ref`。`GET /tenant/brand` 是**免鉴权且无参数**的品牌读取口,返回 `{ display_name, logo_image }`,仅 `deploy_mode=school` 下有内容 —— SaaS 登录页面对未确定租户,本无校徽可显示,而带 `tenant_code` 的公开端点会成为廉价的租户枚举通道。校徽以 data URI 内联下发而不签发投放授权:登录页没有会话,授权绑不到账号(详见 M1 接口设计 §4)。
 - `/org/*`:院系/专业/班级。读对教师/学校管理员开放,写只对学校管理员开放;`GET /org/classes/{id}/students?page=&size=` 是教师侧挑选学生的唯一入口,只出编号/姓名/学号并返回 `{list,total,page,size}`。
-- `/accounts/*`:账号导入(预览+提交)、单个读取(`GET /accounts/{id}`,供按编号恢复的筛选条件显示是谁)、增改停用、授予管理员。**只对学校管理员开放** —— 它是账号目录(带手机号掩码、状态、角色),业务模块与教师端取学生一律走 `/org/classes/{id}/students` 或 `contracts.IdentityService`。账号与组织的未完成导入统一使用`GET /import-previews?type=student|teacher|org&page=&size=`发现、`GET /import-previews/{id}`恢复、`DELETE /import-previews/{id}`明确放弃,仅当前租户本人可用,公开DTO不含原始导入行或初始密码。
+- `/accounts/*`:账号导入(预览+提交)、单个读取(`GET /accounts/{id}`,供按编号恢复的筛选条件显示是谁)、增改停用、授予管理员。**只对学校管理员开放** —— 它是账号目录(带手机号掩码、状态、角色),业务模块与教师端取学生一律走 `/org/classes/{id}/students` 或 `contracts.ClassRosterReader`。账号与组织的未完成导入统一使用`GET /import-previews?type=student|teacher|org&page=&size=`发现、`GET /import-previews/{id}`恢复、`DELETE /import-previews/{id}`明确放弃,仅当前租户本人可用,公开DTO不含原始导入行或初始密码。
 - `/me/*`:个人中心。`GET /me`、`POST /me/password`、`GET /me/sessions` 对租户账号与平台管理员都开放(平台身份走独立分支,只返回姓名/状态/角色);`GET /me` 另返回所属学校名称 `tenant_name`(平台账号为空串),`GET /me/sessions` 在发起本次请求的会话上标 `current: true`;`POST /me/phone` 只对租户账号开放,平台账号无手机号字段。
 - 审计:M1 只持有并写入 `audit_log`,不注册查询路由;对外查询与导出统一在 M9 `/admin/audit`、`/admin/audit/export`。
 
@@ -172,7 +172,7 @@ M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引�
 ### M6 教学 `/api/v1/teaching`
 - `/courses/*`:课程 CRUD/发布/克隆/共享/邀请码。`GET /courses` 每门课带授课教师姓名 `teacher_name`,教师视角另带选课人数 `member_count`,学生视角另带本人进度 `my_progress`;都按当前页一次聚合,前端不逐门课取统计。`POST /courses/cover` 上传封面(multipart,返回 `object_ref`,不绑课程 id —— 先落上传教师的暂存位,随创建/编辑课程提交后由服务端搬到该课程正式位);`POST /courses/{id}/cover/access` 换取封面投放授权(`mode=stream`)。封面只对能看到该课程的人可见,不设公开路径;课程列表缩略图用平台纸材质,不逐行换授权。
 - `/chapters`、`/lessons`:章节课时**写入口**(课时关联 M7 实验/M4 仿真);只读一律走 `GET /courses/{id}/outline`,它一次返回课程 + 章节 + 课时 + 本人进度,不再另设章节/课时列表接口。`POST /lessons/{id}/material` 上传视频或附件、`POST /lessons/{id}/material/access` 换取投放授权(视频 `mode=stream` 可续播,附件 `mode=download` 一次性取件)。
-- `/courses/join`、`/members`:选课成员。`POST /courses/{id}/members/batch` 的粒度是一个班级(请求体 `{ class_id }`),学生由 M6 经 `contracts.IdentityService.ListClassStudents` 解析;成员响应带 `student_name`/`student_no`,客户端不再另取账号目录。
+- `/courses/join`、`/members`:选课成员。`POST /courses/{id}/members/batch` 的粒度是一个班级(请求体 `{ class_id }`),学生由 M6 经 `contracts.ClassRosterReader.ListClassStudents` 解析;成员响应带 `student_name`/`student_no`,客户端不再另取账号目录。
 - `/assignments/*`、`/submissions/*`:作业/提交/批改(判题调 M3)。`GET /courses/{id}/assignments?page=&size=` 与 `GET /assignments/{id}/submissions` 师生同路由按身份分视角:授课教师见含草稿全量与全班提交(作业清单每份带 `submission_stats` 已交/待批改人数),课程内学生只见已发布作业与本人提交(每份带 `my_submission` 已用次数与最近一次提交状态);列表统一返回 `{list,total,page,size}` —— 这两条是学生取得作业编号与提交编号的唯一入口。
 - `/posts`、`/announcements`、`/review`:讨论/公告/评价。`GET /courses/{id}/announcements?page=&size=` 返回分页信封;学生本人评价使用`GET /courses/{id}/review`读取、`POST`创建或更新,均要求已加入且课程结课或归档;未评价返回`review:null`。
 - `/courses/{id}/grades/*`:单课程成绩;`GET /courses/{id}/grades?page=&size=` 返回分页信封,`/grades` 只读契约供 M11 聚合;M6 改分后发布 `teaching.grade.updated` 事件。
@@ -196,7 +196,7 @@ M5 错误补充:`51014` 表示分类仍有活动子分类或未删除题目引�
 - `/cheat-*`:防作弊。
 - `/vuln-sources/*`、`/vuln-problems/*`:租户漏洞源与漏洞题转化 `[出题教师/学校管理员]`(finalize 调 M5 system-import)。
 - `/platform/vuln-sources`:全局漏洞源目录(`tenant_id=0`)`[平台管理员]`,只查看与新增/更新,不代租户同步、不生成租户草稿。
-- `/internal/stats`、`/students/{id}/contest-achievements` `[内部]`。
+- `/internal/stats`、`/internal/students/{id}/contest-achievements` `[内部]`。
 
 ### M9 管理后台 `/api/v1/admin`
 - `/platform/dashboard`、`/platform/statistics`:平台看板与统计聚合 `[平台管理员]`。租户列表与入驻申请审核不在 M9,统一走 M1 `/platform/tenants`、`/platform/applications`。

@@ -12,7 +12,7 @@ const PASSED = 2
 const FAILED = 3
 
 test('可用且自检通过时四步走完,没有下一步', () => {
-  assert.deepEqual(runtimeOnboarding({ status: AVAILABLE, selftest: PASSED, availableImages: 2 }), {
+  assert.deepEqual(runtimeOnboarding({ status: AVAILABLE, selftest: PASSED, availableImages: 2, catalogVersions: [{ version: 'v1' }] }), {
     done: 4,
   })
 })
@@ -99,4 +99,17 @@ test('已有可用状态与自检证明不能覆盖当前的不可用原因', ()
     }),
     { done: 3, next: '缺少链能力实现' }
   )
+})
+
+test('目录未确认或通过自检的版本已撤销时，不能借用另一个待检版本', () => {
+  const runtime = { status: AVAILABLE, selftest: PASSED, availableImages: 2 }
+  const common = { runtime_id: '1', execution_digest: 'current', image_url: 'registry/example', status: 1 as const }
+  const currentImages = [
+    { ...common, id: '2', version: 'old', selftest_status: 2 as const },
+    { ...common, id: '3', version: 'new', selftest_status: 1 as const },
+  ]
+  for (const catalogVersions of [undefined, [], [{ version: 'new' }]]) {
+    assert.equal(runtimeOnboarding({ ...runtime, currentImages, catalogVersions }).done, 3)
+  }
+  assert.equal(runtimeOnboarding({ ...runtime, currentImages, catalogVersions: [{ version: 'old' }] }).done, 4)
 })

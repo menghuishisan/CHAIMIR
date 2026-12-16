@@ -6,11 +6,10 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/experiment/internal/sqlcgen"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -44,7 +43,7 @@ func experimentFromRow(row sqlcgen.Experiment, components ComponentConfig, templ
 	if err != nil {
 		return Experiment{}, err
 	}
-	return Experiment{ID: row.ID, TenantID: row.TenantID, CourseID: pgtypex.Int8Value(row.CourseID), AuthorID: row.AuthorID, TemplateRef: template.ItemCode, TemplateVersion: template.ItemVersion, Name: row.Name, Description: row.Description, Components: components, CollabMode: row.CollabMode, GroupConfig: groupConfig, RequireReport: row.RequireReport, WizardStep: row.WizardStep, Status: row.Status, CreatedAt: timex.FromTimestamptz(row.CreatedAt), UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}, nil
+	return Experiment{ID: row.ID, TenantID: row.TenantID, CourseID: pgtypex.Int8Value(row.CourseID), AuthorID: row.AuthorID, TemplateRef: template.ItemCode, TemplateVersion: template.ItemVersion, Name: row.Name, Description: row.Description, Components: components, CollabMode: row.CollabMode, GroupConfig: groupConfig, RequireReport: row.RequireReport, WizardStep: row.WizardStep, Status: row.Status, CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt), UpdatedAt: pgtypex.FromTimestamptz(row.UpdatedAt)}, nil
 }
 
 func instanceFromRow(row sqlcgen.ExperimentInstance) (ExperimentInstance, error) {
@@ -56,7 +55,7 @@ func instanceFromRow(row sqlcgen.ExperimentInstance) (ExperimentInstance, error)
 	if err != nil {
 		return ExperimentInstance{}, err
 	}
-	return ExperimentInstance{ID: row.ID, TenantID: row.TenantID, ExperimentID: row.ExperimentID, OwnerAccountID: row.OwnerAccountID, GroupID: pgtypex.Int8Value(row.GroupID), GenerationID: row.GenerationID, SandboxRefs: sandboxes, SimSessionRefs: sims, Status: row.Status, StartedAt: timex.FromTimestamptz(row.StartedAt), FinishedAt: timex.FromTimestamptz(row.FinishedAt), LastActiveAt: timex.FromTimestamptz(row.LastActiveAt)}.withResourceIdentity(), nil
+	return ExperimentInstance{ID: row.ID, TenantID: row.TenantID, ExperimentID: row.ExperimentID, OwnerAccountID: row.OwnerAccountID, GroupID: pgtypex.Int8Value(row.GroupID), GenerationID: row.GenerationID, SandboxRefs: sandboxes, SimSessionRefs: sims, Status: row.Status, StartedAt: pgtypex.FromTimestamptz(row.StartedAt), FinishedAt: pgtypex.FromTimestamptz(row.FinishedAt), LastActiveAt: pgtypex.FromTimestamptz(row.LastActiveAt)}.withResourceIdentity(), nil
 }
 
 // groupFromRows 组合小组和成员列表。
@@ -80,7 +79,7 @@ func checkpointFromRow(row sqlcgen.ListCheckpointResultsRow) (CheckpointResult, 
 	if err != nil {
 		return CheckpointResult{}, err
 	}
-	return CheckpointResult{SubmissionID: row.SubmissionID, TenantID: row.TenantID, InstanceID: row.InstanceID, CheckpointID: row.CheckpointID, JudgeTaskRef: optionalDatabaseIDRef(row.JudgeTaskID), Passed: row.Passed, Score: row.Score, DetailRef: pgtypex.TextValue(row.DetailRef), BindingOutput: bindingOutput, JudgedAt: timex.FromTimestamptz(row.JudgedAt)}, nil
+	return CheckpointResult{SubmissionID: row.SubmissionID, TenantID: row.TenantID, InstanceID: row.InstanceID, CheckpointID: row.CheckpointID, JudgeTaskRef: optionalDatabaseIDRef(row.JudgeTaskID), Passed: row.Passed, Score: row.Score, DetailRef: pgtypex.TextValue(row.DetailRef), BindingOutput: bindingOutput, JudgedAt: pgtypex.FromTimestamptz(row.JudgedAt)}, nil
 }
 
 // checkpointFromUpsertRow 转换检查点 upsert 返回行。
@@ -89,7 +88,7 @@ func checkpointFromUpsertRow(row sqlcgen.UpsertCheckpointResultRow) (CheckpointR
 	if err != nil {
 		return CheckpointResult{}, err
 	}
-	return CheckpointResult{SubmissionID: row.SubmissionID, TenantID: row.TenantID, InstanceID: row.InstanceID, CheckpointID: row.CheckpointID, JudgeTaskRef: optionalDatabaseIDRef(row.JudgeTaskID), Passed: row.Passed, Score: row.Score, DetailRef: pgtypex.TextValue(row.DetailRef), BindingOutput: bindingOutput, JudgedAt: timex.FromTimestamptz(row.JudgedAt)}, nil
+	return CheckpointResult{SubmissionID: row.SubmissionID, TenantID: row.TenantID, InstanceID: row.InstanceID, CheckpointID: row.CheckpointID, JudgeTaskRef: optionalDatabaseIDRef(row.JudgeTaskID), Passed: row.Passed, Score: row.Score, DetailRef: pgtypex.TextValue(row.DetailRef), BindingOutput: bindingOutput, JudgedAt: pgtypex.FromTimestamptz(row.JudgedAt)}, nil
 }
 
 func optionalDatabaseIDRef(value pgtype.Int8) string {
@@ -101,17 +100,17 @@ func optionalDatabaseIDRef(value pgtype.Int8) string {
 
 // reportFromUpsertRow 转换报告提交返回行。
 func reportFromUpsertRow(row sqlcgen.UpsertExperimentReportRow) ExperimentReport {
-	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}
+	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: pgtypex.FromTimestamptz(row.SubmittedAt)}
 }
 
 // reportFromGradeRow 转换报告批改返回行。
 func reportFromGradeRow(row sqlcgen.GradeExperimentReportRow) ExperimentReport {
-	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}
+	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: pgtypex.FromTimestamptz(row.SubmittedAt)}
 }
 
 // reportFromListRow 转换报告列表返回行。
 func reportFromListRow(row sqlcgen.ListExperimentReportsRow) ExperimentReport {
-	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}
+	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: pgtypex.FromTimestamptz(row.SubmittedAt)}
 }
 
 // experimentEventOutbox 只转换持久化事件元数据，载荷由生产事务固化。
@@ -129,7 +128,7 @@ func experimentEventOutbox(row sqlcgen.ExperimentEventOutbox) (ExperimentEventOu
 	if strings.TrimSpace(header.TraceID) == "" {
 		return ExperimentEventOutbox{}, apperr.ErrExperimentEventFailed.WithCause(fmt.Errorf("实验事件载荷缺少有效追踪号: outbox_id=%d", row.ID))
 	}
-	return ExperimentEventOutbox{ID: row.ID, TenantID: row.TenantID, ExperimentID: row.ExperimentID, AggregateID: row.AggregateID, EventRevision: row.EventRevision, Subject: subject, Payload: row.Payload, TraceID: header.TraceID, Status: row.Status, RetryCount: row.RetryCount, LastError: pgtypex.TextValue(row.LastError), LeaseToken: row.LeaseToken, LeaseUntil: timex.FromTimestamptz(row.LeaseUntil)}, nil
+	return ExperimentEventOutbox{ID: row.ID, TenantID: row.TenantID, ExperimentID: row.ExperimentID, AggregateID: row.AggregateID, EventRevision: row.EventRevision, Subject: subject, Payload: row.Payload, TraceID: header.TraceID, Status: row.Status, RetryCount: row.RetryCount, LastError: pgtypex.TextValue(row.LastError), LeaseToken: row.LeaseToken, LeaseUntil: pgtypex.FromTimestamptz(row.LeaseUntil)}, nil
 }
 
 // decodeGroupConfig 解析协作配置 JSON。

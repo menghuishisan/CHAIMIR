@@ -24,13 +24,13 @@ import {
   Callout,
   Card,
   Checkbox,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Empty,
   FormField,
   Icon,
@@ -74,7 +74,7 @@ export default function TeacherExamsPage() {
   })
 
   // 组卷方式分布取后端 facets.gen_mode:全量分组计数,不用当前页切片去数
-  const facets = papers.total === undefined ? undefined : papers.data?.facets
+  const facets = papers.status === 'success' || papers.status === 'empty' ? papers.data?.facets : undefined
   const manualCount = facetCount(facets, 'gen_mode', PaperMode.MANUAL)
   const randomCount = facetCount(facets, 'gen_mode', PaperMode.RANDOM)
 
@@ -94,15 +94,10 @@ export default function TeacherExamsPage() {
     <PageScaffold>
       <PageHeader
         title="试卷组卷"
-        meta={
-          papers.total
-            ? [
-                { value: `共 ${papers.total} 份` },
-                { label: '手动选题', value: manualCount },
-                { label: '按条件抽题', value: randomCount },
-              ]
-            : undefined
-        }
+        meta={papers.status === 'success' ? [
+          { label: '手动选题', value: manualCount },
+          { label: '按条件抽题', value: randomCount },
+        ] : undefined}
         actions={
           <Button variant="primary" leftIcon={Plus} onClick={() => setCreateOpen(true)}>
             新建试卷
@@ -139,11 +134,9 @@ export default function TeacherExamsPage() {
               </li>
             ))}
           </ul>
-          <div className="mt-6">
-            <Pagination page={papers.page} pageSize={papers.pageSize} total={papers.total} onPageChange={papers.setPage} />
-          </div>
         </>
       )}
+      <Pagination {...papers.pagination} className="mt-6" />
 
       {detailTarget ? (
         <PaperDetailDrawer paper={detailTarget} onClose={() => setDetailTarget(undefined)} onChanged={papers.reload} />
@@ -218,7 +211,7 @@ function PaperFormPage({ onClose, onSaved }: PaperFormPageProps) {
   const [working, setWorking] = useState(false)
 
   const isRandom = Number(mode) === PaperMode.RANDOM
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     name: name.trim() === '' ? '请输入试卷名称' : null,
     items: !isRandom && items.length === 0 ? '手动选题需要至少添加一道题目' : null,
     count: isRandom && (!Number.isInteger(Number(criteriaCount)) || Number(criteriaCount) <= 0)
@@ -235,7 +228,7 @@ function PaperFormPage({ onClose, onSaved }: PaperFormPageProps) {
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (working || !validate()) return
+      if (working || !validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -273,7 +266,7 @@ function PaperFormPage({ onClose, onSaved }: PaperFormPageProps) {
       mode,
       name,
       onSaved,
-      validate,
+      validateSubmit,
       working,
     ]
   )
@@ -302,19 +295,18 @@ function PaperFormPage({ onClose, onSaved }: PaperFormPageProps) {
           }}
         />
       ) : (
-        <form onSubmit={submit} noValidate>
+        <form ref={validationRef} onSubmit={submit} noValidate>
           <div className="flex flex-col gap-4 rounded-lg bg-surface p-5 shadow-xs">
             <FormField label="试卷名称" htmlFor="paper-name" required error={errors.name}>
               <Input
                 id="paper-name"
                 value={name}
-                invalid={Boolean(errors.name)}
                 onBlur={() => validate(['name'])}
                 onChange={(event) => setName(event.target.value)}
               />
             </FormField>
 
-            <FormField label="组卷方式" required>
+            <FormField group label="组卷方式" required>
               <SegmentedControl
                 aria-label="组卷方式"
                 options={[
@@ -348,14 +340,13 @@ function PaperFormPage({ onClose, onSaved }: PaperFormPageProps) {
                       type="number"
                       min="1"
                       value={criteriaCount}
-                      invalid={Boolean(errors.count)}
                       onBlur={() => validate(['count'])}
                       onChange={(event) => setCriteriaCount(event.target.value)}
                     />
                   </FormField>
                 </div>
 
-                <FormField label="难度范围" required helper="可以多选,系统在选中的难度里抽题">
+                <FormField group label="难度范围" required helper="可以多选,系统在选中的难度里抽题">
                   <div className="flex flex-wrap gap-3">
                     {CONTENT_DIFFICULTIES.map((value) => (
                       <Checkbox
@@ -392,7 +383,6 @@ function PaperFormPage({ onClose, onSaved }: PaperFormPageProps) {
                       type="number"
                       min="1"
                       value={criteriaScore}
-                      invalid={Boolean(errors.score)}
                       onBlur={() => validate(['score'])}
                       onChange={(event) => setCriteriaScore(event.target.value)}
                     />
@@ -416,7 +406,7 @@ function PaperFormPage({ onClose, onSaved }: PaperFormPageProps) {
                   </Button>
                 </div>
 
-                {errors.items ? <Callout tone="danger">{errors.items}</Callout> : null}
+                {errors.items ? <Callout tone="danger" tabIndex={-1}>{errors.items}</Callout> : null}
 
                 {items.length === 0 ? (
                   <Empty
@@ -451,7 +441,6 @@ function PaperFormPage({ onClose, onSaved }: PaperFormPageProps) {
                             type="number"
                             min="1"
                             value={item.score}
-                            invalid={Boolean(errors[`item-score-${index}`])}
                             onBlur={() => validate([`item-score-${index}`])}
                             onChange={(event) =>
                               setItems((current) =>
@@ -531,16 +520,16 @@ function PaperDetailDrawer({ paper, onClose, onChanged }: PaperDetailDrawerProps
   const isRandom = paper.gen_mode === PaperMode.RANDOM
 
   return (
-    <Drawer open onOpenChange={(open) => !open && !working && onClose()}>
-      <DrawerContent>
-        <DrawerHeader>
-          <DrawerTitle>{paper.name}</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent variant="right">
+        <DialogHeader>
+          <DialogTitle>{paper.name}</DialogTitle>
+          <DialogDescription>
             {paperModeLabel(paper.gen_mode)}
             {isRandom ? ` · ${criteriaSummary(paper.gen_criteria)}` : ''}
-          </DrawerDescription>
-        </DrawerHeader>
-        <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-4">
           {actionError ? <Callout tone="danger">{actionError}</Callout> : null}
           <ResourceState
             resource={detail}
@@ -584,8 +573,8 @@ function PaperDetailDrawer({ paper, onClose, onChanged }: PaperDetailDrawerProps
           {isRandom ? (
             <p className="text-sm text-ink-sub">重新抽题会按同样的条件抽取一批新题目,替换当前题目列表。</p>
           ) : null}
-        </DrawerBody>
-        <DrawerFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" disabled={working} onClick={onClose}>
             关闭
           </Button>
@@ -594,9 +583,9 @@ function PaperDetailDrawer({ paper, onClose, onChanged }: PaperDetailDrawerProps
               重新抽题
             </Button>
           ) : null}
-        </DrawerFooter>
-      </DrawerContent>
-    </Drawer>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

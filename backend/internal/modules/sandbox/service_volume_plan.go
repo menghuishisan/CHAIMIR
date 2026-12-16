@@ -103,8 +103,8 @@ func persistentVolumeDomains(plan CreateSandboxPlan) []planVolumeDomain {
 	var domains []planVolumeDomain
 	for _, domain := range allVolumeDomainsForPlan(plan) {
 		spec := domain.Spec
-		snapshot := plan.Sandbox.SnapshotEnabled && spec.Name != VolumeDomainJudgePrivate && (spec.SnapshotScope == VolumeSnapshotAlways || spec.SnapshotScope == VolumeSnapshotEnabled)
-		if shared[domain.claimName()] || snapshot || spec.Name == VolumeDomainWorkspace || spec.Persistence == VolumePersistenceObjectStorageCode || spec.Persistence == VolumePersistenceSnapshot {
+		snapshot := plan.Sandbox.SnapshotEnabled && domain.snapshotEligible(true)
+		if shared[domain.claimName()] || snapshot || spec.Name == VolumeDomainRuntimeState || spec.Name == VolumeDomainWorkspace || spec.Persistence == VolumePersistenceObjectStorageCode || spec.Persistence == VolumePersistenceSnapshot {
 			domains = append(domains, domain)
 		}
 	}

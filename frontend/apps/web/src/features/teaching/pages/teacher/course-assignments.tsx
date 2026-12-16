@@ -24,13 +24,13 @@ import {
   FormField,
   IconButton,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Menu,
   MenuContent,
   MenuItem,
@@ -210,14 +210,7 @@ export function CourseAssignments({ courseId, outline, onOpenGrading }: CourseAs
         {/* 列表型页内子视图走 DataPanel 片段(§6.5.5 B):数据表与分页同处一块抬起片 */}
         <DataPanel
           label="课程作业"
-          footer={
-            <Pagination
-              page={assignments.page}
-              pageSize={assignments.pageSize}
-              total={assignments.total}
-              onPageChange={assignments.setPage}
-            />
-          }
+          footer={<Pagination {...assignments.pagination} />}
         >
           <ResourceState
             resource={assignments}
@@ -272,35 +265,35 @@ export function CourseAssignments({ courseId, outline, onOpenGrading }: CourseAs
         </DataPanel>
       </div>
 
-      <Modal
+      <Dialog
         open={publishTarget !== undefined}
         onOpenChange={(open) => !open && setPublishTarget(undefined)}
       >
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>确认发布作业</ModalTitle>
-            <ModalDescription>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>确认发布作业</DialogTitle>
+            <DialogDescription>
               发布后学生可以看到题目并开始作答,题目与分值不能再修改。
-            </ModalDescription>
-          </ModalHeader>
-          <ModalBody>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody>
             <p className="text-base text-ink">{publishTarget?.title}</p>
             {publishTarget ? (
               <p className="mt-1 text-sm text-ink-sub">
                 截止时间 {formatDateTime(publishTarget.due_at)}
               </p>
             ) : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button variant="outline" onClick={() => setPublishTarget(undefined)}>
               再检查一下
             </Button>
             <Button variant="seal" loading={working} onClick={() => void publishAssignment()}>
               确认发布
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </PageSection>
   )
 }
@@ -375,7 +368,7 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
   const [working, setWorking] = useState(false)
 
   // 必填提示由当前输入计算,与全站表单共用展示规则;请求失败独立保存在formError。
-  const { errors, validate } = useFormValidation(useCallback(() => ({
+  const { errors, validateSubmit, validationRef } = useFormValidation(useCallback(() => ({
     title: title.trim() === '' ? '请输入作业标题' : null,
     dueAt: dueAt === '' ? '请选择截止时间' : null,
     maxAttempts: !Number.isInteger(Number(maxAttempts)) || Number(maxAttempts) < 1 || Number(maxAttempts) > 2147483647 ? '提交次数须为 1 到 2147483647 的整数' : null,
@@ -410,7 +403,7 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -451,7 +444,7 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
       maxAttempts,
       onSaved,
       title,
-      validate,
+      validateSubmit,
     ]
   )
 
@@ -504,14 +497,13 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
       title={editing ? '编辑作业' : '新建作业'}
       description="从题库选择理论题。选择、判断和填空题自动判分,简答题由你批改。"
     >
-      <form onSubmit={submit} noValidate>
+      <form ref={validationRef} onSubmit={submit} noValidate>
         <div className="flex flex-col gap-4 rounded-lg bg-surface p-5 shadow-xs">
           <FormField label="作业标题" htmlFor="assignment-title" required error={errors.title}>
             <Input
               id="assignment-title"
               value={title}
               onChange={(event) => setTitle(event.target.value)}
-              invalid={Boolean(errors.title)}
             />
           </FormField>
 
@@ -530,7 +522,6 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
                 type="datetime-local"
                 value={dueAt}
                 onChange={(event) => setDueAt(event.target.value)}
-                invalid={Boolean(errors.dueAt)}
               />
             </FormField>
           </div>
@@ -551,7 +542,6 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
                 step="1"
                 value={maxAttempts}
                 onChange={(event) => setMaxAttempts(event.target.value)}
-                invalid={Boolean(errors.maxAttempts)}
               />
             </FormField>
             <FormField label="迟交规则" htmlFor="assignment-late" required>
@@ -585,7 +575,6 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
                 <Input id="assignment-penalty-value" type="number" min="0"
                   max={penaltyKind === 'percent' ? '100' : '2147483647'} step="any"
                   value={penaltyValue} onChange={(event) => setPenaltyValue(event.target.value)}
-                  invalid={Boolean(errors.penalty)}
                 />
               </FormField>
             </div>
@@ -597,7 +586,7 @@ function AssignmentForm({ courseId, assignment, outline, onClose, onSaved }: Ass
             onOpenPicker={() => setPickerOpen(true)}
           />
 
-          {errors.items ? <Callout tone="danger">{errors.items}</Callout> : null}
+          {errors.items ? <Callout tone="danger" tabIndex={-1}>{errors.items}</Callout> : null}
 
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
         </div>

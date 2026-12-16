@@ -2,9 +2,10 @@
 package identity
 
 import (
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/response"
 
 	"github.com/gin-gonic/gin"
 )
@@ -32,11 +33,7 @@ func (a meAPI) register(g gin.IRouter) {
 // getMe 返回当前登录账号个人信息。
 func (a meAPI) getMe(c *gin.Context) {
 	out, err := a.svc.GetMe(c.Request.Context())
-	if err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, out, nil)
+	httpx.Write(c, out, err)
 }
 
 // changePassword 绑定改密请求并委托 service 校验旧密码。
@@ -49,11 +46,7 @@ func (a meAPI) changePassword(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := a.svc.ChangeMyPassword(c.Request.Context(), sessionID, req); err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, struct{}{}, nil)
+	httpx.Write(c, struct{}{}, a.svc.ChangeMyPassword(c.Request.Context(), sessionID, req))
 }
 
 // changePhone 绑定换绑手机号请求并委托 service 校验短信验证码。
@@ -62,11 +55,7 @@ func (a meAPI) changePhone(c *gin.Context) {
 	if !httpx.BindJSON(c, &req) {
 		return
 	}
-	if err := a.svc.ChangeMyPhone(c.Request.Context(), req); err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, struct{}{}, nil)
+	httpx.Write(c, struct{}{}, a.svc.ChangeMyPhone(c.Request.Context(), req))
 }
 
 // sessions 返回当前账号服务端会话列表,并标出发起本次请求的会话。
@@ -76,18 +65,14 @@ func (a meAPI) sessions(c *gin.Context) {
 		return
 	}
 	out, err := a.svc.ListMySessions(c.Request.Context(), sessionID)
-	if err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, out, nil)
+	httpx.Write(c, out, err)
 }
 
 // currentSessionID 读取鉴权中间件写入的服务端会话 ID。
 func currentSessionID(c *gin.Context) (int64, bool) {
 	id := auth.AccessSessionID(c)
 	if id <= 0 {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentitySessionContextMissing)
+		response.Fail(c, apperr.ErrIdentitySessionContextMissing)
 		return 0, false
 	}
 	return id, true

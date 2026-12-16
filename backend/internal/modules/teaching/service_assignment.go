@@ -3,22 +3,21 @@ package teaching
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"time"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
-	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
-	"chaimir/pkg/question"
 )
 
 // CreateAssignment 创建作业草稿并锁定 M5 题目版本。
@@ -318,7 +317,7 @@ func (s *Service) GetDraft(ctx context.Context, assignmentID int64) (DraftDTO, e
 			return err
 		}
 		draft, err = tx.GetDraft(ctx, id.TenantID, assignmentID, id.AccountID)
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			draft = SubmissionDraft{TenantID: id.TenantID, AssignmentID: assignmentID, StudentID: id.AccountID, Content: map[string]any{}}
 			return nil
 		}
@@ -387,7 +386,7 @@ func (s *Service) SubmitAssignment(ctx context.Context, assignmentID int64, req 
 			return err
 		}
 		contentRef := map[string]any{"answers": req.Answers}
-		attemptNo, attemptOK := intx.Int64ToInt32(attempts + 1)
+		attemptNo, attemptOK := intx.Int32(attempts + 1)
 		if !attemptOK || attemptNo <= 0 {
 			return apperr.ErrTeachingSubmissionLimitExceeded
 		}
@@ -396,14 +395,14 @@ func (s *Service) SubmitAssignment(ctx context.Context, assignmentID int64, req 
 			return err
 		}
 		for _, item := range items {
-			if jsonx.StringValue(faces[item.ItemID].Body["q_type"]) == "short_answer" {
+			if jsonx.StringValue(faces[item.ItemID].Body["q_type"]) == contracts.TheoryShortAnswer {
 				continue
 			}
 			if _, err := tx.CreateJudgeOutbox(ctx, JudgeOutbox{TenantID: id.TenantID, SubmissionID: sub.ID, AssignmentItemSeq: item.Seq, AssignmentID: assignmentID}); err != nil {
 				return err
 			}
 		}
-		if err := tx.DeleteDraft(ctx, id.TenantID, assignmentID, id.AccountID); err != nil && !db.IsNoRows(err) {
+		if err := tx.DeleteDraft(ctx, id.TenantID, assignmentID, id.AccountID); err != nil && !storeerr.IsMissing(err) {
 			return err
 		}
 		sub, err = tx.ReadSubmission(ctx, id.TenantID, sub.ID)
@@ -575,10 +574,7 @@ func (s *Service) RunJudgeOutboxOnce(ctx context.Context, tenantID int64) error 
 	if leaseDuration <= 0 {
 		return apperr.ErrTeachingJudgeOutboxInvalid
 	}
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return apperr.ErrTeachingJudgeOutboxInvalid.WithCause(err)
-	}
+	leaseToken := rand.Text()
 	staleBefore := now
 	leaseUntil := now.Add(leaseDuration)
 	maxAttempts, ok := intx.Int32(s.cfg.JudgeOutboxMaxAttempts)
@@ -659,7 +655,7 @@ func (s *Service) HandleJudgeCompleted(ctx context.Context, event contracts.Judg
 		}
 		if _, err := tx.MarkJudgeOutboxResult(ctx, event.TenantID, event.SourceRef, event.Score, event.FinishedAt); err != nil {
 			// 完成时间早于已记录结果的过期事件不写入,也不重新结算
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return nil
 			}
 			return err
@@ -702,7 +698,7 @@ func (s *Service) HandleJudgeFailed(ctx context.Context, event contracts.JudgeFa
 		}
 		if _, err := tx.MarkJudgeOutboxFailedResult(ctx, event.TenantID, event.SourceRef, event.Reason, event.FailedAt); err != nil {
 			// 完成时间早于已记录结果的过期失败事件不覆盖较新的结果
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return nil
 			}
 			return err
@@ -762,7 +758,7 @@ func validateTheoryQuestionFace(face contracts.ContentItemSnapshot) error {
 	if face.Type != contracts.ContentTypeTheoryQuestion {
 		return apperr.ErrTeachingAssignmentInvalid
 	}
-	if _, err := question.Decode(face.Body, false); err != nil {
+	if _, err := contracts.DecodeTheoryFace(face.Body); err != nil {
 		return apperr.ErrTeachingAssignmentInvalid.WithCause(err)
 	}
 	return nil

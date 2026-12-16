@@ -6,18 +6,16 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
 	"chaimir/internal/platform/response"
-	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/logging"
 
 	"github.com/gin-gonic/gin"
 )
 
 // RegisterRoutes 注册实验模块 HTTP API。
-func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.IdentityService) error {
+func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.AccountRoleReader) error {
 	if r == nil {
 		return apperr.ErrHTTPRouterMissing
 	}
@@ -65,7 +63,7 @@ func (a experimentAPI) registerTeacherRoutes(g gin.IRouter) {
 
 // listTeacherInstances 查询教师可见的活跃实验实例。
 func (a experimentAPI) listTeacherInstances(c *gin.Context) {
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(InstanceStatusRecycling), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", InstanceStatusRecycling)
 	if !ok {
 		return
 	}
@@ -78,7 +76,7 @@ func (a experimentAPI) listTeacherInstances(c *gin.Context) {
 		return
 	}
 	out, total, p, s, facets, err := a.svc.ListTeacherInstances(c.Request.Context(), status, page, size)
-	httpx.WritePageWithFacets(c, out, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out, total, p, s, facets, err)
 }
 
 // getExperiment 读取教师可管理的实验定义,只允许作者或学校管理员访问。
@@ -152,7 +150,7 @@ func (a experimentAPI) listExperiments(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: 3, HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", 3)
 	if !ok {
 		return
 	}
@@ -162,7 +160,7 @@ func (a experimentAPI) listExperiments(c *gin.Context) {
 	}
 	keyword := strings.TrimSpace(c.Query("keyword"))
 	out, total, p, s, facets, err := a.svc.ListExperiments(c.Request.Context(), courseID, status, keyword, page, size)
-	httpx.WritePageWithFacets(c, out, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out, total, p, s, facets, err)
 }
 
 // createExperiment 绑定创建实验草稿请求。
@@ -312,26 +310,11 @@ func (a experimentAPI) submitReport(c *gin.Context) {
 	if !ok {
 		return
 	}
-	file, err := c.FormFile("file")
-	if err != nil || file.Size <= 0 || file.Size > a.svc.reportMaxBytes {
-		httpx.Write(c, nil, apperr.ErrExperimentReportInvalid)
+	file, ok := httpx.BindFile(c, a.svc.reportMaxBytes, httpx.FileErrors{Invalid: apperr.ErrExperimentReportInvalid})
+	if !ok {
 		return
 	}
-	opened, err := file.Open()
-	if err != nil {
-		httpx.Write(c, nil, apperr.ErrExperimentReportInvalid.WithCause(err))
-		return
-	}
-	defer logging.CloseContext(c.Request.Context(), "关闭实验报告上传文件失败", opened)
-	content, result, err := upload.ReadBounded(opened, a.svc.reportMaxBytes)
-	if err != nil || result != upload.SizeOK {
-		if err == nil {
-			err = apperr.ErrExperimentReportInvalid
-		}
-		httpx.Write(c, nil, apperr.ErrExperimentReportInvalid.WithCause(err))
-		return
-	}
-	out, err := a.svc.SubmitReport(c.Request.Context(), id, ReportUploadRequest{FileName: file.Filename, ContentType: file.Header.Get("Content-Type"), Content: content})
+	out, err := a.svc.SubmitReport(c.Request.Context(), id, file)
 	httpx.Write(c, out, err)
 }
 
@@ -356,12 +339,12 @@ func (a experimentAPI) listReports(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(ReportStatusGraded), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", ReportStatusGraded)
 	if !ok {
 		return
 	}
 	out, total, p, s, facets, err := a.svc.ListReports(c.Request.Context(), id, status, page, size)
-	httpx.WritePageWithFacets(c, out, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out, total, p, s, facets, err)
 }
 
 // issueReportAccess 按报告自然键签发教师一次性下载授权。
@@ -464,7 +447,11 @@ func (a experimentAPI) internalScore(c *gin.Context) {
 	if !ok {
 		return
 	}
-	out, err := a.svc.GetInstanceScore(c.Request.Context(), 0, id)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
+	if !ok {
+		return
+	}
+	out, err := a.svc.getInstanceScore(c.Request.Context(), tenantID, id)
 	httpx.Write(c, out, err)
 }
 
@@ -474,6 +461,10 @@ func (a experimentAPI) internalStats(c *gin.Context) {
 	if !ok {
 		return
 	}
-	out, err := a.svc.Stats(c.Request.Context(), contracts.ExperimentStatsQuery{CourseID: courseID})
+	tenantID, ok := auth.CurrentServiceTenantID(c)
+	if !ok {
+		return
+	}
+	out, err := a.svc.Stats(c.Request.Context(), contracts.ExperimentStatsQuery{TenantID: tenantID, CourseID: courseID})
 	httpx.Write(c, out, err)
 }

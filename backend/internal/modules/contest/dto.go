@@ -53,6 +53,16 @@ type ContestDTO struct {
 	UpdatedAt            time.Time `json:"updated_at"`
 }
 
+// ContestAchievementDTO 是学生个人战绩接口的竞赛摘要。
+type ContestAchievementDTO struct {
+	TenantID  int64   `json:"tenant_id"`
+	StudentID int64   `json:"student_id"`
+	ContestID int64   `json:"contest_id"`
+	TeamID    int64   `json:"team_id"`
+	Score     float64 `json:"score"`
+	Rank      int32   `json:"rank"`
+}
+
 // ProblemRequest 是竞赛题目编排请求。
 type ProblemRequest struct {
 	ItemCode     string              `json:"item_code"`
@@ -114,37 +124,6 @@ type EnvDTO struct {
 	SandboxID ids.ID `json:"sandbox_id"`
 	SourceRef string `json:"source_ref"`
 	Status    int16  `json:"status"`
-}
-
-// ContestSandboxFileWriteRequest 是 M8 授权网关写入竞赛工作区的请求。
-type ContestSandboxFileWriteRequest struct {
-	RelativePath string `json:"relative_path"`
-	// 内容字段必须存在,空字符串仍是可写入的零字节文件。
-	ContentBase64    *string `json:"content_base64" binding:"required"`
-	ExpectedRevision int64   `json:"expected_revision"`
-}
-
-// ContestSandboxFileWriteResponse 返回原子写入后新的工作区 revision。
-type ContestSandboxFileWriteResponse struct {
-	WorkspaceRevision int64 `json:"workspace_revision"`
-}
-
-// ContestSandboxFileSaveResponse 仅向学生返回修订号,不暴露内部对象存储引用或内容哈希。
-type ContestSandboxFileSaveResponse struct {
-	WorkspaceRevision int64 `json:"workspace_revision"`
-}
-
-// ContestSandboxToolRunRequest 是 M8 授权网关执行命令工具的请求。
-type ContestSandboxToolRunRequest struct {
-	Command     []string `json:"command"`
-	StdinBase64 string   `json:"stdin_base64"`
-	TimeoutSec  int32    `json:"timeout_sec"`
-}
-
-// ContestSandboxChainRequest 是 M8 授权网关的统一链操作请求。
-type ContestSandboxChainRequest struct {
-	RuntimeInstance string         `json:"runtime_instance"`
-	Payload         map[string]any `json:"payload"`
 }
 
 // ContestSandboxResponse 是 M8 网关对学生暴露的沙箱摘要，不泄露组织租户的 Namespace。

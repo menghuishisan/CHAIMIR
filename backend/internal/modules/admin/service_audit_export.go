@@ -5,17 +5,16 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
-	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/transfer"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 
@@ -33,12 +32,10 @@ func (s *Service) ExportAuditCSV(ctx context.Context, query contracts.AuditQuery
 		return transfer.TaskDTO{}, apperr.ErrAdminAuditExportTaskCreateFailed.WithCause(err)
 	}
 	fileName := "audit.csv"
-	var task transfer.Task
+	var task transfer.TaskDTO
 	if err := s.runWrite(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
 		task, err = s.transfers.CreateTask(ctx, transfer.NewTaskRequest{
-			TenantID:    id.TenantID,
-			AccountID:   id.AccountID,
 			Subject:     auditExportSubject,
 			FileName:    fileName,
 			ContentType: "text/csv; charset=utf-8",
@@ -47,51 +44,31 @@ func (s *Service) ExportAuditCSV(ctx context.Context, query contracts.AuditQuery
 		if err != nil {
 			return err
 		}
-		return s.writeAudit(ctx, id, "admin.audit.export", "audit_log", 0, map[string]any{"transfer_task_id": task.TaskID})
+		return s.writeAudit(ctx, id, "admin.audit.export", "audit_log", 0, map[string]any{"transfer_task_id": task.TaskID.Int64()})
 	}); err != nil {
 		return transfer.TaskDTO{}, apperr.ErrAdminAuditExportTaskCreateFailed.WithCause(err)
 	}
-	return transfer.TaskToDTO(task), nil
+	return task, nil
 }
 
 // RunAuditExportOnce 执行一次 M9 审计导出请求扫描，供统一 background runner 调用。
 func (s *Service) RunAuditExportOnce(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	limit, ok := intx.Int32(s.cfg.AuditExportWorkerBatchSize)
-	if !ok || limit <= 0 {
-		return apperr.ErrAdminAuditExportTaskCreateFailed
-	}
-	requests, err := s.transfers.ListDueExports(ctx, auditExportSubject, limit)
-	if err != nil {
-		return errors.Join(apperr.ErrAdminAuditExportTaskCreateFailed.WithCause(err), ctx.Err())
-	}
-	var failures error
-	for _, req := range requests {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(failures, err)
-		}
-		if err := s.transfers.ProcessExport(ctx, req.TenantID, req.TaskID, s.buildAuditExportCSV); err != nil {
-			failures = errors.Join(failures, fmt.Errorf("导出审计失败 tenant_id=%d task_id=%d: %w", req.TenantID, req.TaskID, err))
-		}
-	}
-	return errors.Join(failures, ctx.Err())
+	return s.transfers.RunDueExports(ctx, auditExportSubject, s.cfg.AuditExportWorkerBatchSize, s.buildAuditExportCSV)
 }
 
 // buildAuditExportCSV restores the persisted, already-authorized audit query for worker execution.
-func (s *Service) buildAuditExportCSV(ctx context.Context, req transfer.Task) ([]byte, error) {
+func (s *Service) buildAuditExportCSV(ctx context.Context, req transfer.ExportInput) ([]byte, error) {
 	var query contracts.AuditQuery
 	if err := jsonvalue.DecodeKnownFields(req.Input, &query); err != nil {
 		return nil, apperr.ErrAdminAuditExportCSVFailed.WithCause(err)
 	}
 	workerCtx := tenant.WithContext(ctx, tenant.Identity{TenantID: req.TenantID, AccountID: req.AccountID, IsPlatform: req.TenantID == 0})
 	if req.TenantID > 0 {
-		hasRole, err := s.roles.HasRole(workerCtx, req.AccountID, contracts.RoleSchoolAdmin)
+		roles, err := s.accounts.AccountRoles(workerCtx, req.AccountID)
 		if err != nil {
 			return nil, apperr.AsAppError(err)
 		}
-		if !hasRole {
+		if !slices.Contains(roles, contracts.RoleSchoolAdmin) {
 			return nil, apperr.ErrForbidden
 		}
 	}

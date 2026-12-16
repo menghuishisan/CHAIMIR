@@ -24,23 +24,22 @@ export interface FrameStreamEntry extends ElementListItem {
 
 /**
  * frameStreamEntries:抽取本帧的全部事件流条目,按时刻升序、同刻按出现顺序。
- * 返回空数组表示这一帧还没有任何消息 —— 由调用方决定空态文案。
+ * 未声明消息模式时不占消息栏；已声明但目前没有消息时返回空列表，保留栏位。
  */
-export function frameStreamEntries(frame: TeachingFrame): FrameStreamEntry[] {
+export function frameStreamEntries(frame: TeachingFrame): FrameStreamEntry[] | undefined {
   // 编号 → 条目;泳道后写覆盖图的同编号条目(泳道带准确的 at)
   const byId = new Map<string, FrameStreamEntry>();
-  const order: string[] = [];
+  let hasStream = false;
 
   const remember = (entry: FrameStreamEntry, override: boolean) => {
-    if (!byId.has(entry.id)) order.push(entry.id);
-    else if (!override) return;
-    byId.set(entry.id, entry);
+    if (override || !byId.has(entry.id)) byId.set(entry.id, entry);
   };
 
   for (const pattern of frame.patterns) {
     if (pattern.mode === "graph") {
-      const nodeLabel = (id: string) =>
-        pattern.data.nodes.find((node) => node.id === id)?.label ?? id;
+      hasStream = true;
+      const labels = new Map(pattern.data.nodes.map(({ id, label }) => [id, label]));
+      const nodeLabel = (id: string) => labels.get(id) ?? id;
       for (const edge of pattern.data.edges) {
         remember(
           {
@@ -63,6 +62,7 @@ export function frameStreamEntries(frame: TeachingFrame): FrameStreamEntry[] {
       continue;
     }
     if (pattern.mode === "lane") {
+      hasStream = true;
       for (const message of pattern.data.messages) {
         remember(
           {
@@ -84,20 +84,6 @@ export function frameStreamEntries(frame: TeachingFrame): FrameStreamEntry[] {
     }
   }
 
-  const entries = order.map((id) => byId.get(id)).filter((entry): entry is FrameStreamEntry => entry !== undefined);
-  // 稳定排序:同一时刻内保留作者给出的先后
-  return entries
-    .map((entry, index) => ({ entry, index }))
-    .sort((left, right) => left.entry.at - right.entry.at || left.index - right.index)
-    .map((item) => item.entry);
-}
-
-/**
- * frameHasStream:本帧是否声明了可承载消息的模式(graph 的边 / lane 的消息)。
- * 页面据此决定要不要挂出事件流栏 —— 判据是「模式声明」而不是「当前有没有消息」:
- * 共识类场景开局那一刻消息为零,但它一定会有,栏位不能等到第一条消息才出现(布局会跳);
- * 而默克尔树、UTXO 集这类只有有界元素的场景永远不会有消息,给它留一条空栏是占着屏幕撒谎。
- */
-export function frameHasStream(frame: TeachingFrame): boolean {
-  return frame.patterns.some((pattern) => pattern.mode === "graph" || pattern.mode === "lane");
+  // Map 遍历与稳定排序保留同一时刻的首次出现顺序。
+  return hasStream ? [...byId.values()].sort((left, right) => left.at - right.at) : undefined;
 }

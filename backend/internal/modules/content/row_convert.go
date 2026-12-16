@@ -2,11 +2,10 @@
 package content
 
 import (
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/content/internal/sqlcgen"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 
@@ -29,8 +28,8 @@ func itemFromRow(row sqlcgen.ListContentItemsRow) Item {
 		Status:          row.Status,
 		UsageCount:      row.UsageCount,
 		VersionHash:     row.VersionHash,
-		CreatedAt:       timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:       timex.FromTimestamptz(row.UpdatedAt),
+		CreatedAt:       pgtypex.FromTimestamptz(row.CreatedAt),
+		UpdatedAt:       pgtypex.FromTimestamptz(row.UpdatedAt),
 	}
 }
 
@@ -55,7 +54,7 @@ func paperFromRow(row sqlcgen.Paper) (Paper, error) {
 	if err != nil {
 		return Paper{}, err
 	}
-	return Paper{ID: row.ID, TenantID: row.TenantID, Name: row.Name, AuthorID: row.AuthorID, GenMode: row.GenMode, GenCriteria: criteria, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}, nil
+	return Paper{ID: row.ID, TenantID: row.TenantID, Name: row.Name, AuthorID: row.AuthorID, GenMode: row.GenMode, GenCriteria: criteria, CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt)}, nil
 }
 
 // paperItemFromRow 转换卷题关联行。

@@ -23,23 +23,27 @@ import (
 
 // TeachingModuleDeps 是 M6 装配所需的依赖。
 type TeachingModuleDeps struct {
-	Router          gin.IRouter
-	Store           teaching.Store
-	IDs             snowflake.Generator
-	Config          config.TeachingConfig
-	Upload          config.UploadConfig
-	FileService     storage.Service
-	Content         contracts.ContentReadService
-	ContentClone    contracts.ContentCloneService
-	ExperimentClone contracts.ExperimentCloneService
-	Sim             contracts.SimService
-	Judge           contracts.JudgeService
-	Transfer        *transfer.Service
-	Storage         *storage.Storage
-	Audit           audit.Writer
-	EventBus        eventbus.Bus
-	Auth            *auth.Manager
-	Roles           contracts.IdentityService
+	Router            gin.IRouter
+	Store             teaching.Store
+	IDs               snowflake.Generator
+	Config            config.TeachingConfig
+	Upload            config.UploadConfig
+	FileService       storage.Service
+	Content           contracts.TeachingContentService
+	ContentReferences contracts.ContentReferenceReadService
+	ContentClone      contracts.ContentCloneService
+	ExperimentClone   contracts.ExperimentCloneService
+	Sim               contracts.SimPackageValidator
+	Judge             contracts.TeachingJudgeService
+	Transfer          *transfer.Service
+	Storage           *storage.Storage
+	Audit             audit.Writer
+	EventBus          eventbus.Bus
+	Auth              *auth.Manager
+	Roles             interface {
+		contracts.AccountRoleReader
+		contracts.ClassRosterReader
+	}
 }
 
 // RegisterTeachingModule 构造教学 service,注册路由、事件和 outbox worker。

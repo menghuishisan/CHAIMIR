@@ -48,7 +48,7 @@ Chaimir 支持两种部署形态：
 ## 技术架构
 
 - **后端**：Go 模块化单体（11 模块强边界），通过 `internal/contracts` 进行接口化交互
-- **前端**：React + TypeScript + pnpm monorepo，四端共享 `@chaimir/ui`、`@chaimir/shared`、`@chaimir/sim-sdk`、`@chaimir/charts` 等包
+- **前端**：React + TypeScript + pnpm monorepo，单一 Web 应用承载四个角色区，[前端工作区](frontend/README.md)按 UI、IDE、仿真和公开 API 客户端划分共享能力
 - **沙箱与执行**：Kubernetes + 容器隔离 + NetworkPolicy + 资源硬限
 - **数据与多租户**：PostgreSQL + RLS + sqlc
 - **事件与通知**：NATS 事件总线 + 统一通知模块
@@ -62,7 +62,7 @@ Chaimir 支持两种部署形态：
 ### 环境要求
 
 - Go：使用 [go.mod](backend/go.mod) 声明的语言与 toolchain 版本。
-- Node.js 与 pnpm：遵循 [package.json](frontend/package.json) 的 engines 和 packageManager；安装依赖使用锁文件。
+- Node.js 与 pnpm：使用[前端工作区](frontend/README.md#安装与检查)声明的 Node 和 pnpm，安装依赖使用锁文件。
 - 完整运行环境：Docker、Kubernetes 和固定版本的中间件，准备步骤见 [部署指南](deploy/README.md)。
 
 ### 后端
@@ -76,15 +76,7 @@ go test ./...
 
 ### 前端
 
-```bash
-cd frontend
-pnpm install --frozen-lockfile
-pnpm build
-pnpm lint
-pnpm type-check
-```
-
-完整环境准备、空库初始化、镜像构建与部署流程见[部署指南](deploy/README.md)。
+依赖安装、lint、类型检查、测试与生产构建见[前端工作区](frontend/README.md#安装与检查)。完整环境和空库初始化见[部署指南](deploy/README.md)。
 
 ### 本地启动
 
@@ -136,7 +128,7 @@ make dev-up
 ### 贡献流程
 
 1. 阅读[开发规范](docs/总-开发规范与要求.md)及对应模块契约。
-2. 改动涉及设计时，先在对应模块的 `docs/` 目录下补充或修改设计文档。
+2. 改动涉及设计时，先在 `docs/` 的权威文档原位修改；跨功能页面、布局和组件改[前端设计规范](docs/总-前端设计规范.md)，模块业务规则改所属模块设计。
 3. 提交 Pull Request 前确保文档与实现一致。
 4. 按[评审与验收](docs/总-开发规范与要求.md#评审与验收)提供证据；全项目重构按正式规范验证已确认的目标行为。
 

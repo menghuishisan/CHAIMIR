@@ -4,6 +4,7 @@ package contest
 import (
 	"chaimir/internal/platform/tenant"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"reflect"
@@ -11,14 +12,13 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/background"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
-	pkgcrypto "chaimir/pkg/crypto"
 )
 
 // ListContests 查询当前租户竞赛列表。
@@ -424,10 +424,7 @@ func (s *Service) ArchiveContest(ctx context.Context, contestID int64) (ResultSn
 	}); err != nil {
 		return ResultSnapshotDTO{}, err
 	}
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return ResultSnapshotDTO{}, apperr.ErrContestStateInvalid.WithCause(err)
-	}
+	leaseToken := rand.Text()
 	leaseUntil := time.Now().Add(time.Duration(s.cfg.AutoArchiveLeaseDurationMs) * time.Millisecond)
 	var claim ContestArchiveClaim
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
@@ -459,10 +456,7 @@ func (s *Service) RunAutoArchiveOnce(ctx context.Context) error {
 		return err
 	}
 	var items []ContestArchiveClaim
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return apperr.ErrContestStateInvalid.WithCause(err)
-	}
+	leaseToken := rand.Text()
 	staleBefore := time.Now()
 	leaseUntil := staleBefore.Add(time.Duration(s.cfg.AutoArchiveLeaseDurationMs) * time.Millisecond)
 	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {

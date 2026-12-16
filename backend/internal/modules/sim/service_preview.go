@@ -3,16 +3,16 @@ package sim
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/background"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/jsonx"
-	"chaimir/pkg/apperr"
-	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/textx"
 )
 
@@ -32,10 +32,7 @@ func (s *Service) RunPackagePreviewOnce(ctx context.Context) error {
 		return apperr.ErrSimPackageQueryFailed
 	}
 	var pending []Package
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return apperr.ErrSimPackageQueryFailed.WithCause(err)
-	}
+	leaseToken := rand.Text()
 	leaseUntil := time.Now().Add(leaseDuration)
 	maxAttempts, ok := intx.Int32(s.previewMaxAttempts)
 	if !ok || maxAttempts <= 0 {

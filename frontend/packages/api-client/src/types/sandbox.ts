@@ -92,7 +92,11 @@ export interface SandboxFileWriteRequest {
   /** 必须提供;空字符串表示写入零字节文件。 */
   content_base64: string
   expected_revision: number
+  /** 原始字节的 SHA-256，空字符串仅允许新建。 */
+  expected_content_sha256: string
 }
+
+export type SandboxFileWriteResponse = Pick<SandboxFileReadResponse, 'workspace_revision' | 'content_sha256'>
 
 export interface SandboxFileSaveResponse {
   code_storage_key: string
@@ -133,21 +137,13 @@ export interface SandboxRuntime extends Omit<SandboxRuntimeRequest, 'status'> {
 export interface SandboxRuntimeImageRequest {
   image_url: string
   version: string
-  digest: string
 }
 
-/**
- * SandboxRuntimeImage 是镜像版本的读取投影。
- * 它刻意不继承登记请求:digest 只在登记时提交(服务端按镜像地址二次校验),
- * 读取时不回显 —— 前端也就无法把它当编辑输入再送回去(§7.5)。
- */
-export interface SandboxRuntimeImage {
+export interface SandboxRuntimeImage extends SandboxRuntimeImageRequest {
   execution_digest: string
   selftest_status: RuntimeSelftestStatus
   id: SnowflakeID
   runtime_id: SnowflakeID
-  image_url: string
-  version: string
   status: RuntimeImageStatus
 }
 

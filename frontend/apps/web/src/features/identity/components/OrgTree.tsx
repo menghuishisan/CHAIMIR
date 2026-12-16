@@ -5,8 +5,7 @@
 import type { ReactNode } from 'react'
 import { Building2, GraduationCap } from 'lucide-react'
 import type { Department, Major } from '@chaimir/api-client'
-import { cn, Icon } from '@chaimir/ui'
-import { SearchBox } from '../../../components/SearchBox'
+import { cn, Icon, SearchBox } from '@chaimir/ui'
 import type { DepartmentNode, OrgSelection } from '../organizationTree'
 
 export interface OrgTreeProps {
@@ -27,7 +26,7 @@ export interface OrgTreeProps {
 
 /** 节点按钮的共同样式:整行可点,悬停有底色,选中时玉浅底 */
 const NODE_CLASS =
-  'flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors duration-fast focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent'
+  'flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors duration-fast focus-visible:-outline-offset-2'
 
 /** OrgTree 渲染搜索框与院系→专业树 */
 export function OrgTree({

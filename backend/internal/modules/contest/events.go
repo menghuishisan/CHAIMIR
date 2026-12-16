@@ -6,9 +6,9 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/eventbus"
-	"chaimir/pkg/apperr"
 )
 
 const contestEventQueue = "contest-workers"
@@ -50,7 +50,7 @@ func handleSandboxImageRevokedEvent(svc *Service) eventbus.Handler {
 // handleContestSandboxSessionsRevoked 关闭当前副本上绑定到撤销授权的连接。
 func handleContestSandboxSessionsRevoked(svc *Service) eventbus.Handler {
 	return func(ctx context.Context, data []byte) error {
-		if svc == nil || svc.wsHub == nil {
+		if svc == nil || svc.sessions == nil {
 			return apperr.ErrSandboxToolProxyUnavailable
 		}
 		var event contracts.ContestSandboxSessionsRevokedEvent
@@ -60,7 +60,7 @@ func handleContestSandboxSessionsRevoked(svc *Service) eventbus.Handler {
 		if event.TenantID <= 0 || len(event.Sessions) == 0 {
 			return apperr.ErrContestEventPayloadInvalid
 		}
-		return closeContestSandboxSessions(svc.wsHub, event.Sessions)
+		return closeContestSandboxSessions(svc.sessions, event.Sessions)
 	}
 }
 

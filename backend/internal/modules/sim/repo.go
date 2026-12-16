@@ -6,12 +6,11 @@ import (
 	"fmt"
 	"time"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/sim/internal/sqlcgen"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 
 	"github.com/jackc/pgx/v5"
@@ -404,7 +403,7 @@ func (s *txStore) ReleasePreviewLease(ctx context.Context, reviewID, packageID i
 // RenewPreviewLease 延长仍由当前 worker 持有的预览租约。
 func (s *txStore) RenewPreviewLease(ctx context.Context, reviewID, packageID int64, leaseToken string, leaseUntil time.Time) (bool, error) {
 	updated, err := s.q.RenewSimPreviewLease(ctx, sqlcgen.RenewSimPreviewLeaseParams{
-		ReviewID: reviewID, PackageID: packageID, LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil),
+		ReviewID: reviewID, PackageID: packageID, LeaseToken: leaseToken, LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil),
 	})
 	return updated == 1, err
 }
@@ -415,13 +414,13 @@ func (s *txStore) ExhaustPreviewAttempts(ctx context.Context, limit, maxAttempts
 	if err != nil {
 		return err
 	}
-	_, err = s.q.ExhaustSimPreviewAttempts(ctx, sqlcgen.ExhaustSimPreviewAttemptsParams{PageLimit: limit, MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore), PreviewReport: raw})
+	_, err = s.q.ExhaustSimPreviewAttempts(ctx, sqlcgen.ExhaustSimPreviewAttemptsParams{PageLimit: limit, MaxAttempts: maxAttempts, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore), PreviewReport: raw})
 	return err
 }
 
 // ClaimPackagesForPreview 认领待隔离预览的包,SKIP LOCKED 保证多副本认领互不重复。
 func (s *txStore) ClaimPackagesForPreview(ctx context.Context, limit, maxAttempts int32, staleBefore, leaseUntil time.Time, leaseToken string) ([]Package, error) {
-	rows, err := s.q.ClaimSimPackagesForPreview(ctx, sqlcgen.ClaimSimPackagesForPreviewParams{PageLimit: limit, MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore), LeaseUntil: timex.RequiredTimestamptz(leaseUntil), LeaseToken: leaseToken})
+	rows, err := s.q.ClaimSimPackagesForPreview(ctx, sqlcgen.ClaimSimPackagesForPreviewParams{PageLimit: limit, MaxAttempts: maxAttempts, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore), LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil), LeaseToken: leaseToken})
 	if err != nil {
 		return nil, err
 	}
@@ -627,7 +626,7 @@ func (s *txStore) ListActions(ctx context.Context, tenantID, sessionID int64) ([
 }
 
 func (s *txStore) CreateShare(ctx context.Context, share Share) (Share, error) {
-	row, err := s.q.CreateSimShare(ctx, sqlcgen.CreateSimShareParams{TenantID: share.TenantID, SessionID: share.SessionID, Code: share.Code, ExpireAt: timex.Timestamptz(share.ExpireAt)})
+	row, err := s.q.CreateSimShare(ctx, sqlcgen.CreateSimShareParams{TenantID: share.TenantID, SessionID: share.SessionID, Code: share.Code, ExpireAt: pgtypex.Timestamptz(share.ExpireAt)})
 	if err != nil {
 		return Share{}, err
 	}

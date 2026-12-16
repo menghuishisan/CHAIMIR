@@ -8,12 +8,10 @@
 /* 工具与钩子 */
 export { cn } from "./lib/cn";
 export { Icon, type IconProps, type IconSize } from "./lib/icon";
-export { linkActivation, type LinkActivation, type PointerActivation } from "./lib/linkActivation";
 export * from "./hooks";
 
 /* 基础组件(每个目录单组件,全部命名导出) */
 export * from "./components/AnchorNav";
-export * from "./components/Autosave";
 export * from "./components/Badge";
 export * from "./components/Button";
 export * from "./components/Callout";
@@ -22,7 +20,7 @@ export * from "./components/ChainProgress";
 export * from "./components/Checkbox";
 export * from "./components/DataPanel";
 export * from "./components/DescriptionList";
-export * from "./components/Drawer";
+export * from "./components/Dialog";
 export * from "./components/Empty";
 export * from "./components/FilterBar";
 export * from "./components/FormField";
@@ -31,7 +29,6 @@ export * from "./components/Input";
 export * from "./components/ListRow";
 export * from "./components/Menu";
 export * from "./components/MetricStrip";
-export * from "./components/Modal";
 export * from "./components/PageScaffold";
 export * from "./components/Pagination";
 export * from "./components/Popover";
@@ -39,7 +36,7 @@ export * from "./components/Progress";
 export * from "./components/ProgressRing";
 export * from "./components/QueueDetailLayout";
 export * from "./components/Radio";
-export * from "./components/ReadingLayout";
+export * from "./components/SearchBox";
 export * from "./components/SegmentedControl";
 export * from "./components/Select";
 export * from "./components/Skeleton";

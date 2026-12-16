@@ -8,8 +8,7 @@
  * 原生 disabled 会让浏览器把焦点甩回 body,读屏用户丢失上下文;
  * 改用 aria-disabled + aria-busy + onClick 守卫拦截,元素保持可聚焦。
  */
-import { forwardRef } from "react";
-import type { ButtonHTMLAttributes, MouseEvent } from "react";
+import type { ComponentPropsWithRef, MouseEvent } from "react";
 import { cva, type VariantProps } from "class-variance-authority";
 import { LoaderCircle } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -20,7 +19,7 @@ import { Icon, type IconSize } from "../../lib/icon";
  * 对外导出:少数必须是链接的按钮(如认证页成功态的「前往登录」)需要同一套视觉,
  * 由调用方把它套到 <Link> 上,避免把类名再抄一遍写出第二套落印按钮。 */
 export const buttonVariants = cva(
-  "pressable inline-flex pointer-coarse:min-h-11 select-none items-center justify-center gap-2 whitespace-nowrap rounded-md font-medium focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50",
+  "pressable inline-flex pointer-coarse:min-h-11 select-none items-center justify-center gap-2 whitespace-nowrap rounded-md font-medium disabled:pointer-events-none disabled:opacity-50",
   {
     variants: {
       variant: {
@@ -55,7 +54,7 @@ const ICON_SIZE_BY_BUTTON: Record<"sm" | "md" | "lg", IconSize> = {
 };
 
 export interface ButtonProps
-  extends ButtonHTMLAttributes<HTMLButtonElement>,
+  extends ComponentPropsWithRef<"button">,
     VariantProps<typeof buttonVariants> {
   /** 异步进行中:旋转图标替换左图标,点击被守卫拦截(aria-disabled/aria-busy,不设原生 disabled 以保持可聚焦) */
   loading?: boolean;
@@ -63,26 +62,24 @@ export interface ButtonProps
   leftIcon?: LucideIcon;
 }
 
-export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
-  {
-    className,
-    variant,
-    size,
-    loading = false,
-    leftIcon,
-    disabled,
-    type = "button",
-    onClick,
-    children,
-    ...rest
-  },
+export function Button({
+  className,
+  variant,
+  size,
+  loading = false,
+  leftIcon,
   ref,
-) {
+  disabled,
+  "aria-disabled": ariaDisabled,
+  "aria-busy": ariaBusy,
+  type = "button",
+  onClick,
+  children,
+  ...rest
+}: ButtonProps) {
   const iconSize = ICON_SIZE_BY_BUTTON[size ?? "md"];
-  const blocked = disabled || loading;
-  // 点击守卫:loading/disabled 时拦截并不调用用户 onClick。
-  // loading 不设原生 disabled(保持可聚焦,焦点不被浏览器甩回 body),故必须在这里拦截;
-  // 键盘 Enter/Space 触发的也是 click 事件,同样被拦截
+  const blocked = disabled || loading || ariaDisabled === true || ariaDisabled === "true";
+  // 保留焦点的禁用状态由点击入口拦截，包含 Enter 和空格产生的点击。
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
     if (blocked) {
       event.preventDefault();
@@ -96,15 +93,12 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       type={type}
       disabled={disabled}
       aria-disabled={blocked || undefined}
-      aria-busy={loading || undefined}
+      aria-busy={loading || ariaBusy}
       onClick={handleClick}
       className={cn(
         buttonVariants({ variant, size }),
-        // loading 复用禁用视觉(opacity-50)但不加 pointer-events-none:
-        // 保持元素可聚焦可命中,拦截交由 handleClick;
-        // pressable 的按压缩放由 :active:not(:disabled) 控制,loading 非原生禁用仍会缩,
-        // 用 active:transform-none! 抑制(pressable 的 :active 规则特异性更高,需 important 压过)
-        loading && "opacity-50 active:transform-none!",
+        // 非原生禁用仍匹配 pressable 的按压规则，单独取消缩放。
+        blocked && !disabled && "opacity-50 active:transform-none!",
         className,
       )}
       {...rest}
@@ -118,4 +112,4 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       {children}
     </button>
   );
-});
+}

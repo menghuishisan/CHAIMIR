@@ -6,13 +6,13 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 // 来源读取成功后再保存目标，避免把特权来源事务借给其他模块。
@@ -42,7 +42,7 @@ func (s *Service) CloneCourse(ctx context.Context, courseID int64, req CloneCour
 	sourceMissing := false
 	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		if _, err := tx.GetCourse(ctx, id.TenantID, courseID); err != nil {
-			sourceMissing = db.IsNoRows(err)
+			sourceMissing = storeerr.IsMissing(err)
 			return err
 		}
 		current, err := tx.GetCloneableCourse(ctx, courseID, id.TenantID)
@@ -86,7 +86,7 @@ func (s *Service) CloneCourse(ctx context.Context, courseID int64, req CloneCour
 			}
 			return nil
 		})
-		targetCommitUnknown = errors.Is(err, db.ErrCommitOutcomeUnknown)
+		targetCommitUnknown = errors.Is(err, storeerr.ErrCommitOutcomeUnknown)
 	}
 	if err != nil {
 		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, targetCommitUnknown, func(ctx context.Context) error {
@@ -239,7 +239,7 @@ func (s *Service) prepareClonedLessons(ctx context.Context, tx TxStore, source C
 
 func (s *Service) prepareClonedAssignments(ctx context.Context, tx TxStore, source Course, clone *courseClone, chapters map[int64]int64) error {
 	for page := 1; ; page++ {
-		assignments, total, err := tx.ListAssignmentsByCourse(ctx, source.TenantID, source.ID, false, page, pagex.MaximumSize())
+		assignments, total, err := tx.ListAssignmentsByCourse(ctx, source.TenantID, source.ID, false, page, pagex.MaxSize)
 		if err != nil {
 			return err
 		}
@@ -258,7 +258,7 @@ func (s *Service) prepareClonedAssignments(ctx context.Context, tx TxStore, sour
 			}
 			clone.assignments = append(clone.assignments, cloned)
 		}
-		if int64(page*pagex.MaximumSize()) >= total || len(assignments) == 0 {
+		if int64(page)*pagex.MaxSize >= total || len(assignments) == 0 {
 			return nil
 		}
 	}

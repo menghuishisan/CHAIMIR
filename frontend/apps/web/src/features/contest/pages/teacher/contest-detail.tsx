@@ -13,13 +13,13 @@ import {
   MenuContent,
   MenuItem,
   MenuTrigger,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   PageSection,
@@ -261,25 +261,25 @@ function ContestSafetyResolution({ contest, onResolved }: { contest: Contest; on
         </div>
       </Callout>
       {mode ? (
-        <Modal open onOpenChange={(open) => !open && !working && setMode(null)}>
-          <ModalContent size="sm">
-            <ModalHeader>
-              <ModalTitle>{mode === 'compensate' ? '补时并恢复赛事' : '重放未完成对局'}</ModalTitle>
-              <ModalDescription>
+        <Dialog open onOpenChange={(open) => !open && !working && setMode(null)}>
+          <DialogContent size="sm">
+            <DialogHeader>
+              <DialogTitle>{mode === 'compensate' ? '补时并恢复赛事' : '重放未完成对局'}</DialogTitle>
+              <DialogDescription>
                 {mode === 'compensate'
                   ? `系统会重新验证本场全部冻结镜像，通过后按暂停实际时长延长结束时间。${contest.mode === ContestMode.BATTLE ? '未完成对局将使用原参战物重新安排，已结算成绩保留。' : ''}`
                   : '系统会重新验证本场全部冻结镜像，通过后保留原截止时间及已结算成绩，使用原参战物重新安排未完成对局，并保留旧对局证据。'}
-              </ModalDescription>
-            </ModalHeader>
-            <ModalBody className="flex flex-col gap-4">
+              </DialogDescription>
+            </DialogHeader>
+            <DialogBody className="flex flex-col gap-4">
               {error ? <Callout tone="danger">{error}</Callout> : null}
-            </ModalBody>
-            <ModalFooter>
+            </DialogBody>
+            <DialogFooter>
               <Button variant="outline" disabled={working} onClick={() => setMode(null)}>取消</Button>
               <Button variant="primary" loading={working} onClick={() => void submit()}>确认处理</Button>
-            </ModalFooter>
-          </ModalContent>
-        </Modal>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       ) : null}
     </>
   )

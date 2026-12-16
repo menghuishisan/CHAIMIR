@@ -3,14 +3,14 @@ package contest
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
-	pkgcrypto "chaimir/pkg/crypto"
 )
 
 // finalizeBattleMatch 仅确认外部交付进度,失败或崩溃后按租约恢复,不重新结算积分。
@@ -22,10 +22,7 @@ func (s *Service) finalizeBattleMatch(ctx context.Context, match BattleMatch) er
 	if duration <= 0 {
 		return apperr.ErrContestBattleMatchFailed
 	}
-	token, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return apperr.ErrContestBattleMatchFailed.WithCause(err)
-	}
+	token := rand.Text()
 	until := timex.Now().Add(duration)
 	var claimed bool
 	if err := s.store.TenantTx(ctx, match.TenantID, func(ctx context.Context, tx TxStore) error {

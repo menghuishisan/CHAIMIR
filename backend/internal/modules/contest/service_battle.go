@@ -3,6 +3,7 @@ package contest
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,16 +13,15 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/background"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
-	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
 )
 
@@ -381,10 +381,7 @@ func (s *Service) RunMatchmakerOnce(ctx context.Context) error {
 	}
 	var exhausted []BattleMatch
 	var matches []BattleMatch
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return errors.Join(failures, apperr.ErrContestBattleMatchFailed.WithCause(err))
-	}
+	leaseToken := rand.Text()
 	leaseUntil := time.Now().Add(time.Duration(s.cfg.MatchmakerLeaseDurationMs) * time.Millisecond)
 	staleBefore := time.Now()
 	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
@@ -655,7 +652,7 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 	if err := s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.LockBattleMatchByJudgeTask(ctx, event.TenantID, ids.Format(event.TaskID))
 		if err != nil {
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return apperr.ErrContestBattleMatchNotFound
 			}
 			return err
@@ -685,7 +682,7 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 	err = s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.LockBattleMatchByJudgeTask(ctx, event.TenantID, ids.Format(event.TaskID))
 		if err != nil {
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return apperr.ErrContestBattleMatchNotFound
 			}
 			return err
@@ -754,7 +751,7 @@ func (s *Service) HandleBattleJudgeCompleted(ctx context.Context, event contract
 		return nil
 	})
 	if candidateRef != "" && (!adopted || err != nil) {
-		uncertain := adopted && errors.Is(err, db.ErrCommitOutcomeUnknown)
+		uncertain := adopted && errors.Is(err, storeerr.ErrCommitOutcomeUnknown)
 		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, uncertain, func(ctx context.Context) error {
 			return s.deleteBattleReplay(ctx, candidateRef)
 		})
@@ -778,7 +775,7 @@ func (s *Service) HandleBattleJudgeFailed(ctx context.Context, event contracts.J
 	if err := s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 		current, err := tx.LockBattleMatchByJudgeTask(ctx, event.TenantID, ids.Format(event.TaskID))
 		if err != nil {
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return apperr.ErrContestBattleMatchNotFound
 			}
 			return err
@@ -818,7 +815,7 @@ func (s *Service) HandleBattleJudgeFailed(ctx context.Context, event contracts.J
 func (s *Service) battleRatingForTeam(ctx context.Context, tx TxStore, tenantID, contestID, teamID int64) (float64, error) {
 	score, err := tx.GetBattleRating(ctx, tenantID, contestID, teamID)
 	if err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return s.cfg.BattleELOInitialScore, nil
 		}
 		return 0, err

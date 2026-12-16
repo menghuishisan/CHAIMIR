@@ -38,9 +38,6 @@ export async function mountTerminal(
   const observer = new ResizeObserver(fit)
   observer.observe(container)
   fit()
-  if (options.initialText) {
-    terminal.write(options.initialText)
-  }
   const dataSubscription = terminal.onData((data) => {
     options.onData?.(data)
   })
@@ -56,7 +53,6 @@ export async function mountTerminal(
   return {
     write: (data) => terminal.write(data),
     clear: () => terminal.clear(),
-    focus: () => terminal.focus(),
     getSize: () => ({ cols: terminal.cols, rows: terminal.rows }),
     dispose: () => {
       disposed = true

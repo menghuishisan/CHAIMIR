@@ -145,7 +145,7 @@ function CourseReviewForm({ courseId, initialReview, onCancel, onSaved }: Course
   return (
     <form onSubmit={submit} noValidate>
       <fieldset disabled={submitting} className="flex flex-col gap-4">
-        <FormField label="评分" required>
+        <FormField group label="评分" required>
           <SegmentedControl
             aria-label="课程评分"
             size="sm"

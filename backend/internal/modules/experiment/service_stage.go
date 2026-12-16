@@ -13,8 +13,8 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/jsonx"
-	"chaimir/pkg/apperr"
 )
 
 const (

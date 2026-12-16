@@ -14,9 +14,9 @@ import (
 // genericRuntimeAdapterSpec 从 runtime manifest 生成统一的可执行适配器。
 // 运行时镜像自己提供链能力 helper;平台只声明平台私有工作区 sidecar,
 // 不把教师可选工具或 base/chain-tools 伪装成链适配器。
-func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL, archiveImageURL string, cfg config.SandboxConfig) (map[string]any, error) {
-	if strings.TrimSpace(runtimeImageURL) == "" || strings.TrimSpace(archiveImageURL) == "" {
-		return nil, fmt.Errorf("运行时、工作区和私有归档镜像地址不能为空")
+func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, archiveImageURL string, cfg config.SandboxConfig) (map[string]any, error) {
+	if strings.TrimSpace(archiveImageURL) == "" {
+		return nil, fmt.Errorf("私有归档镜像地址不能为空")
 	}
 	selftest, err := platformManifestSelftestCommand(manifest.Selftest)
 	if err != nil {
@@ -68,7 +68,7 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 	if err != nil {
 		return nil, err
 	}
-	initContainers, err := normalizeRuntimeInitContainers(manifest.Runtime.Workload.InitContainers, runtimeImageURL)
+	initContainers, err := normalizeRuntimeInitContainers(manifest.Runtime.Workload.InitContainers)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +83,7 @@ func genericRuntimeAdapterSpec(manifest platformRuntimeManifest, runtimeImageURL
 	initAssets := append([]sandbox.InitAssetSpec(nil), manifest.Runtime.InitAssets...)
 	infraSidecars := []any{initAssetSidecar}
 	runtimeContainer := map[string]any{
-		"name": "runtime", "image_url": runtimeImageURL, "ports": ports,
+		"name": "runtime", "ports": ports,
 		"env":                       env,
 		"secret_env":                secretEnv,
 		"resources":                 map[string]any{"requests": map[string]string{"cpu": manifest.Resources.CPURequest, "memory": manifest.Resources.MemoryRequest}, "limits": map[string]string{"cpu": manifest.Resources.CPULimit, "memory": manifest.Resources.MemoryLimit}},
@@ -153,8 +153,8 @@ func mergeRuntimeWorkloadEnv(base, extra []workload.EnvVarSpec) ([]workload.EnvV
 	return out, nil
 }
 
-// normalizeRuntimeInitContainers 只接受 manifest 显式声明、使用已证明 digest 的初始化容器。
-func normalizeRuntimeInitContainers(items []workload.ComponentSpec, runtimeImageURL string) ([]workload.ComponentSpec, error) {
+// normalizeRuntimeInitContainers 保留 @self，选定运行时版本后再绑定镜像。
+func normalizeRuntimeInitContainers(items []workload.ComponentSpec) ([]workload.ComponentSpec, error) {
 	out := make([]workload.ComponentSpec, 0, len(items))
 	seen := map[string]struct{}{}
 	for _, item := range items {
@@ -165,15 +165,9 @@ func normalizeRuntimeInitContainers(items []workload.ComponentSpec, runtimeImage
 		if _, exists := seen[item.Name]; exists {
 			return nil, fmt.Errorf("runtime.workload.init_containers 名称重复: %s", item.Name)
 		}
-		switch strings.TrimSpace(item.ImageURL) {
-		case "@self":
-			item.ImageURL = runtimeImageURL
-		case "":
-			return nil, fmt.Errorf("runtime.workload.init_containers %s 缺少 image_url", item.Name)
-		default:
-			if !strings.Contains(item.ImageURL, "@sha256:") {
-				return nil, fmt.Errorf("runtime.workload.init_containers %s 必须使用不可变镜像 digest", item.Name)
-			}
+		item.ImageURL = strings.TrimSpace(item.ImageURL)
+		if item.ImageURL != "@self" && workload.ImageDigest(item.ImageURL) == "" {
+			return nil, fmt.Errorf("runtime.workload.init_containers %s 必须引用 @self 或不可变镜像 digest", item.Name)
 		}
 		if item.MountWorkspace == nil || *item.MountWorkspace {
 			return nil, fmt.Errorf("runtime.workload.init_containers %s 不得挂载学生工作区", item.Name)

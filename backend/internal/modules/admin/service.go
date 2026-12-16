@@ -4,14 +4,15 @@ package admin
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/transfer"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
 )
 
@@ -22,26 +23,18 @@ type Service struct {
 	store      Store
 	ids        snowflake.Generator
 	audit      audit.Writer
-	roles      roleReader
 	identity   contracts.IdentityTenantReadService
-	accounts   accountReader
+	accounts   contracts.AccountDirectory
 	stats      contracts.IdentityStatsService
 	auditRead  contracts.IdentityAuditReadService
-	teaching   contracts.TeachingReadService
+	teaching   contracts.TeachingStatsReader
 	sandbox    contracts.SandboxReadService
 	experiment contracts.ExperimentReadService
-	contest    contracts.ContestReadService
+	contest    contracts.ContestStatsReader
 	bus        eventbus.Bus
 	monitoring config.MonitoringConfig
-	transfers  transferService
+	transfers  transfer.Exporter
 	cfg        config.AdminConfig
-}
-
-// transferService 描述 M9 调用统一导入导出中心所需能力。
-type transferService interface {
-	CreateTask(context.Context, transfer.NewTaskRequest) (transfer.Task, error)
-	ListDueExports(context.Context, string, int32) ([]transfer.Task, error)
-	ProcessExport(context.Context, int64, int64, func(context.Context, transfer.Task) ([]byte, error)) error
 }
 
 // ServiceDeps 是 M9 服务装配依赖。
@@ -51,25 +44,24 @@ type ServiceDeps struct {
 	Store      Store
 	IDs        snowflake.Generator
 	Audit      audit.Writer
-	Roles      roleReader
 	Identity   contracts.IdentityTenantReadService
-	// Accounts 解析学校审计记录的操作人姓名。
-	Accounts   accountReader
+	// Accounts 提供学校角色和审计操作人姓名。
+	Accounts   contracts.AccountDirectory
 	Stats      contracts.IdentityStatsService
 	AuditRead  contracts.IdentityAuditReadService
-	Teaching   contracts.TeachingReadService
+	Teaching   contracts.TeachingStatsReader
 	Sandbox    contracts.SandboxReadService
 	Experiment contracts.ExperimentReadService
-	Contest    contracts.ContestReadService
+	Contest    contracts.ContestStatsReader
 	Bus        eventbus.Bus
 	Monitoring config.MonitoringConfig
 	Config     config.AdminConfig
-	Transfers  transferService
+	Transfers  transfer.Exporter
 }
 
 // NewService 构造 M9 服务。
 func NewService(deps ServiceDeps) (*Service, error) {
-	if deps.Store == nil || deps.IDs == nil || deps.Audit == nil || deps.Roles == nil || deps.Identity == nil || deps.Accounts == nil || deps.Stats == nil || deps.AuditRead == nil || deps.Teaching == nil || deps.Sandbox == nil || deps.Experiment == nil || deps.Contest == nil || deps.Bus == nil {
+	if deps.Store == nil || deps.IDs == nil || deps.Audit == nil || deps.Identity == nil || deps.Accounts == nil || deps.Stats == nil || deps.AuditRead == nil || deps.Teaching == nil || deps.Sandbox == nil || deps.Experiment == nil || deps.Contest == nil || deps.Bus == nil {
 		return nil, fmt.Errorf("admin service 依赖不完整")
 	}
 	if len(deps.Metrics) != 5 || deps.Recipients == nil {
@@ -89,7 +81,7 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.Config.AuditExportWorkerBatchSize <= 0 || deps.Config.AuditExportWorkerPollMs <= 0 {
 		return nil, fmt.Errorf("admin audit export worker 配置不完整")
 	}
-	return &Service{metrics: deps.Metrics, recipients: deps.Recipients, store: deps.Store, ids: deps.IDs, audit: deps.Audit, roles: deps.Roles, identity: deps.Identity, accounts: deps.Accounts, stats: deps.Stats, auditRead: deps.AuditRead, teaching: deps.Teaching, sandbox: deps.Sandbox, experiment: deps.Experiment, contest: deps.Contest, bus: deps.Bus, monitoring: deps.Monitoring, transfers: deps.Transfers, cfg: deps.Config}, nil
+	return &Service{metrics: deps.Metrics, recipients: deps.Recipients, store: deps.Store, ids: deps.IDs, audit: deps.Audit, identity: deps.Identity, accounts: deps.Accounts, stats: deps.Stats, auditRead: deps.AuditRead, teaching: deps.Teaching, sandbox: deps.Sandbox, experiment: deps.Experiment, contest: deps.Contest, bus: deps.Bus, monitoring: deps.Monitoring, transfers: deps.Transfers, cfg: deps.Config}, nil
 }
 
 // MonitoringPanels 返回外部监控面板入口。
@@ -154,11 +146,11 @@ func (s *Service) requireTenantAdmin(ctx context.Context) (tenant.Identity, erro
 	if err != nil || id.TenantID <= 0 || id.IsPlatform {
 		return tenant.Identity{}, apperr.ErrForbidden
 	}
-	has, err := s.roles.HasRole(ctx, id.AccountID, contracts.RoleSchoolAdmin)
+	roles, err := s.accounts.AccountRoles(ctx, id.AccountID)
 	if err != nil {
 		return tenant.Identity{}, apperr.ErrForbidden.WithCause(err)
 	}
-	if !has {
+	if !slices.Contains(roles, contracts.RoleSchoolAdmin) {
 		return tenant.Identity{}, apperr.ErrForbidden
 	}
 	return id, nil

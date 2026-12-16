@@ -8,7 +8,7 @@
 // 解锁把已通过的成绩重新打开(通常是申诉受理后的补救),故各自确认并说明。
 
 import { useCallback, useMemo, useState, type ReactNode } from 'react'
-import { ChevronLeft, CircleCheck, CircleX, FileText, LockOpen, Send } from 'lucide-react'
+import { CircleCheck, CircleX, FileText, LockOpen, Send } from 'lucide-react'
 import {
   BOOL_FILTER,
   type BoolFilter,
@@ -19,21 +19,21 @@ import {
 import {
   Button,
   Callout,
-  cn,
   DataPanel,
   DescriptionList,
   FormField,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Pagination,
   QueueDetailLayout,
+  ReviewQueueList,
   SegmentedControl,
   Select,
   Skeleton,
@@ -149,7 +149,6 @@ export default function SchoolAdminApprovalsPage() {
   const selected = list.find((item) => item.id === selectedId) ?? list[0]
   const selectedIndex = selected ? list.findIndex((item) => item.id === selected.id) : -1
 
-  // 上下方向键切条、处理完进下一条待处理:四处审阅队列共用同一套规则(useReviewQueue)
   const queue = useReviewQueue({
     items: list,
     currentId: selected?.id,
@@ -204,30 +203,13 @@ export default function SchoolAdminApprovalsPage() {
 
       <QueueDetailLayout
         view={mobileView}
-        detailHeader={
-          selected ? (
-            <div className="flex items-center gap-2">
-              <Button variant="ghost" size="sm" leftIcon={ChevronLeft} onClick={() => setMobileView('queue')}>
-                返回队列
-              </Button>
-              <span className="text-sm text-ink-sub tabular-nums">
-                第 {selectedIndex + 1} 条 / 共 {reviews.total ?? '—'} 条
-              </span>
-            </div>
-          ) : undefined
-        }
+        onBack={() => setMobileView('queue')}
+        position={selected ? { index: selectedIndex, pagination: reviews.pagination } : undefined}
         queue={
           <DataPanel
             label="报送队列"
             className="min-h-0 flex-1"
-            footer={
-              <Pagination
-                page={reviews.page}
-                pageSize={reviews.pageSize}
-                total={reviews.total}
-                onPageChange={reviews.setPage}
-              />
-            }
+            footer={<Pagination {...reviews.pagination} />}
           >
             <ResourceState
               resource={reviews}
@@ -239,49 +221,33 @@ export default function SchoolAdminApprovalsPage() {
               skeleton={<Skeleton variant="line" lines={5} />}
             >
               {(page) => (
-                <div
-                  role="listbox"
-                  aria-label="报送队列"
-                  aria-activedescendant={selected ? `review-${selected.id}` : undefined}
-                  tabIndex={0}
-                  onKeyDown={queue.onListKeyDown}
-                  className="focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
-                >
-                  {page.list.map((review) => {
-                    const isActive = review.id === selected?.id
-                    return (
-                      <div
-                        key={review.id}
-                        id={`review-${review.id}`}
-                        role="option"
-                        aria-selected={isActive}
-                        onClick={() => {
-                          setSelectedId(review.id)
-                          setMobileView('detail')
-                        }}
-                        className={cn(
-                          'cursor-pointer border-t border-line px-4 py-3 first:border-t-0',
-                          isActive ? 'bg-primary-soft' : 'hover:bg-surface-hover',
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-sm font-medium text-ink">
-                            {review.course_name ?? '已删除的课程'}
-                          </span>
-                          <GradeReviewStatusCell review={review} />
-                        </div>
-                        <p className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-ink-sub">
-                          <AccountNameText name={review.submitter_name} compact />
-                        </p>
-                        <p className="mt-1 text-xs text-ink-sub" title={formatDateTime(review.submitted_at)}>
-                          {formatRelativeOccurrence(review.submitted_at)}报送 ·{' '}
-                          {review.semester_id ? (semesterNameById.get(review.semester_id) ?? '未登记学期') : '按课程学期'}
-                        </p>
-                      </div>
-                    )
-                  })}
-                  <p className="hidden border-t border-line px-4 py-2 text-xs text-ink-sub lg:block">↑↓ 切换条目</p>
-                </div>
+                <ReviewQueueList
+                  label="报送队列"
+                  items={page.list}
+                  getId={(review) => review.id}
+                  selectedId={selected?.id}
+                  onOpen={(id) => {
+                    setSelectedId(id)
+                    setMobileView('detail')
+                  }}
+                  renderItem={(review) => (
+                    <>
+                      <span className="flex items-center justify-between gap-2">
+                        <span className="truncate text-sm font-medium text-ink">
+                          {review.course_name ?? '已删除的课程'}
+                        </span>
+                        <GradeReviewStatusCell review={review} />
+                      </span>
+                      <span className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-ink-sub">
+                        <AccountNameText name={review.submitter_name} compact />
+                      </span>
+                      <span className="mt-1 block text-xs text-ink-sub" title={formatDateTime(review.submitted_at)}>
+                        {formatRelativeOccurrence(review.submitted_at)}报送 ·{' '}
+                        {review.semester_id ? (semesterNameById.get(review.semester_id) ?? '未登记学期') : '按课程学期'}
+                      </span>
+                    </>
+                  )}
+                />
               )}
             </ResourceState>
           </DataPanel>
@@ -357,7 +323,7 @@ function ReviewDecisionModal({
 
   const copy = ACTION_COPY[action]
   const needsComment = action !== 'approve'
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     semester: action === 'approve' && semesters.status !== 'success'
       ? '请先完成学期信息读取,再通过审核' : null,
     comment: needsComment && comment.trim() === ''
@@ -366,7 +332,7 @@ function ReviewDecisionModal({
   }))
 
   const submit = useCallback(async () => {
-    if (working || !validate()) return
+    if (working || !validateSubmit()) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -386,16 +352,16 @@ function ReviewDecisionModal({
     } finally {
       setWorking(false)
     }
-  }, [action, comment, onSaved, review.id, semesterId, validate, working])
+  }, [action, comment, onSaved, review.id, semesterId, validateSubmit, working])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>{copy.title}</ModalTitle>
-          <ModalDescription>{copy.description}</ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{copy.title}</DialogTitle>
+          <DialogDescription>{copy.description}</DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <DescriptionList
             dense
             items={[
@@ -406,19 +372,19 @@ function ReviewDecisionModal({
           />
 
           {action === 'approve' ? (
-            <FormField
-              label="归档学期"
-              htmlFor="approve-semester"
-              error={errors.semester}
-              helper="不选则沿用报送学期；未登记时按课程学期核对,不自动转换名称"
+            <ResourceState
+              resource={semesters}
+              emptyIcon={CircleCheck}
+              emptyTitle="学校尚未登记学期"
+              emptyDescription="请先在成绩配置中登记课程所属学期,再通过审核。"
             >
-              <ResourceState
-                resource={semesters}
-                emptyIcon={CircleCheck}
-                emptyTitle="学校尚未登记学期"
-                emptyDescription="请先在成绩配置中登记课程所属学期,再通过审核。"
-              >
-                {(items) => (
+              {(items) => (
+                <FormField
+                  label="归档学期"
+                  htmlFor="approve-semester"
+                  error={errors.semester}
+                  helper="不选则沿用报送学期；未登记时按课程学期核对,不自动转换名称"
+                >
                   <Select
                     id="approve-semester"
                     options={[
@@ -426,15 +392,13 @@ function ReviewDecisionModal({
                       ...items.map((semester) => ({ value: semester.id, label: semester.name })),
                     ]}
                     value={semesterId}
-                    invalid={Boolean(errors.semester)}
                     onBlur={() => validate(['semester'])}
-                    placeholder="按报送时的学期"
                     disabled={working}
                     onValueChange={setSemesterId}
                   />
-                )}
-              </ResourceState>
-            </FormField>
+                </FormField>
+              )}
+            </ResourceState>
           ) : null}
 
           <FormField
@@ -454,7 +418,6 @@ function ReviewDecisionModal({
               id="review-comment"
               value={comment}
               rows={4}
-              invalid={Boolean(errors.comment)}
               onBlur={() => validate(['comment'])}
               onChange={(event) => setComment(event.target.value)}
             />
@@ -467,8 +430,8 @@ function ReviewDecisionModal({
               解锁后学生的成绩中心会暂时看不到这门课的最终成绩,教师重新报送并通过后恢复。
             </Callout>
           ) : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
@@ -480,9 +443,9 @@ function ReviewDecisionModal({
           >
             {copy.confirm}
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

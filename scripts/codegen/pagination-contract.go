@@ -69,7 +69,8 @@ package pagex
 const (
 	defaultPage = %d
 	defaultSize = %d
-	maxSize = %d
+	// MaxSize is the single-page limit declared by the API.
+	MaxSize = %d
 )
 `, page.Schema.Default, size.Schema.Default, *max))
 	if err != nil {

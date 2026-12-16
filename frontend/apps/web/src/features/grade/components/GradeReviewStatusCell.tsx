@@ -12,12 +12,12 @@ export interface GradeReviewStatusCellProps {
 /** GradeReviewStatusCell 展示审核状态,并显式标记已锁定的成绩。 */
 export function GradeReviewStatusCell({ review }: GradeReviewStatusCellProps) {
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
+    <span className="flex flex-wrap items-center gap-1.5">
       <StatusIndicator
         tone={gradeReviewStatusTone(review.status)}
         label={gradeReviewStatusLabel(review.status)}
       />
       {review.is_locked ? <Badge tone="neutral">已锁定</Badge> : null}
-    </div>
+    </span>
   )
 }

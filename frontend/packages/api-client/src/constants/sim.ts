@@ -49,5 +49,3 @@ export const SIM_STREAM_FRAME = {
   READY: 'ready',
   SNAPSHOT: 'snapshot',
 } as const
-
-export type SimStreamFrame = (typeof SIM_STREAM_FRAME)[keyof typeof SIM_STREAM_FRAME]

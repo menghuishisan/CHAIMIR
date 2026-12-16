@@ -12,11 +12,11 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/jsonvalue"
 
@@ -77,7 +77,7 @@ func validateCreateRequest(req contracts.SandboxCreateRequest) error {
 	if _, err := normalizeSandboxSharedAccountIDs(req.OwnerAccountID, req.AuthorizedAccountIDs); err != nil {
 		return err
 	}
-	if !validSourceRef(req.SourceRef) {
+	if !auth.ValidSourceRef(req.SourceRef) {
 		return apperr.ErrSandboxCreateRequestInvalid
 	}
 	if !auth.ValidScopeRef(req.ScopeRef) {
@@ -126,11 +126,6 @@ func sandboxAccountAuthorized(sb Sandbox, accountID int64) bool {
 	return slices.Contains(sb.SharedAccountIDs, accountID)
 }
 
-// validSourceRef 复用平台服务鉴权的来源标识规则,避免 HTTP 与 contract 调用出现两套口径。
-func validSourceRef(sourceRef string) bool {
-	return auth.ValidSourceRef(sourceRef)
-}
-
 // validateRuntimeRequest 校验运行时声明式清单满足控制面可执行边界。
 func validateRuntimeRequest(req RuntimeRequest, cfg config.SandboxConfig) (AdapterSpec, error) {
 	if !codePattern.MatchString(req.Code) || strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.Eco) == "" {
@@ -150,7 +145,7 @@ func validateRuntimeRequest(req RuntimeRequest, cfg config.SandboxConfig) (Adapt
 		if spec.WorkspaceDir != "" || len(spec.VolumeDomains) > 0 || spec.RuntimeContainer.Name != "" ||
 			len(spec.InfraSidecars) > 0 || len(spec.Pods) > 0 || len(spec.Services) > 0 || len(spec.Routes) > 0 ||
 			len(spec.NetworkRules) > 0 || len(spec.InitAssets) > 0 ||
-			len(spec.ProtocolSelftest) > 0 || len(spec.WorkspaceOps.ReadFile) > 0 || !reflect.ValueOf(spec.CapabilityCommands).IsZero() {
+			len(spec.ProtocolSelftest) > 0 || !reflect.ValueOf(spec.CapabilityCommands).IsZero() {
 			return AdapterSpec{}, apperr.ErrSandboxRuntimeCreateInvalid
 		}
 		return spec, nil
@@ -207,14 +202,26 @@ func validateToolRequest(req ToolRequest, cfg config.SandboxConfig) (ToolResourc
 		if err := validateToolEphemeralMounts(component.EphemeralMounts); err != nil {
 			return ToolResourceSpec{}, err
 		}
-		if cfg.AttestedDigest(component.ImageURL) == "" || (req.Kind != SandboxToolKindInfra && component.MountWorkspace == nil) {
+		if req.Kind != SandboxToolKindInfra && component.MountWorkspace == nil {
 			return ToolResourceSpec{}, apperr.ErrSandboxToolCreateInvalid
 		}
 		if req.Kind == SandboxToolKindCommand && (len(component.Ports) != 0 || !workload.ValidNonShellCommand(component.Command)) {
 			return ToolResourceSpec{}, apperr.ErrSandboxToolCreateInvalid
 		}
 	}
+	if !spec.imagesAdmitted(cfg) {
+		return ToolResourceSpec{}, apperr.ErrSandboxToolCreateInvalid
+	}
 	return spec, nil
+}
+
+func (spec ToolResourceSpec) imagesAdmitted(cfg config.SandboxConfig) bool {
+	for _, component := range spec.Components {
+		if cfg.AttestedDigest(component.ImageURL) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateToolResourceSpecDefinition 校验工具 WorkloadSpec 的类型形态,供运行期注册和迁移 seed 共用同一套领域规则。
@@ -303,7 +310,7 @@ func validateToolResourceSpecShape(spec *ToolResourceSpec, kind int16) error {
 		if component.PrepullHold {
 			return apperr.ErrSandboxToolCreateInvalid
 		}
-		if len(component.PrepullCommand) == 0 || validatePrepullCommand(component.PrepullCommand) != nil {
+		if !workload.ValidCommand(component.PrepullCommand) {
 			return apperr.ErrSandboxToolCreateInvalid
 		}
 	}
@@ -377,16 +384,6 @@ func validateCommandToolPolicy(policy *CommandToolPolicy) error {
 // commandPolicyConfigured 判断非命令工具是否误带命令策略。
 func commandPolicyConfigured(policy CommandToolPolicy) bool {
 	return len(policy.AllowedArgv) > 0 || policy.DefaultTimeoutSeconds != 0 || policy.MaxTimeoutSeconds != 0
-}
-
-func validatePrepullCommand(command []string) error {
-	if len(command) == 0 {
-		return nil
-	}
-	if !workload.ValidCommand(command) {
-		return apperr.ErrSandboxToolCreateInvalid
-	}
-	return nil
 }
 
 // validateQuota 校验租户沙箱配额均为显式正数,快照和保活上限允许为零表示禁用。
@@ -673,11 +670,11 @@ func validateWorkspaceListPath(relativePath string) (string, error) {
 
 // normalizeAndValidateAdapterSpec 为探针补配置默认值并校验容器、端口、环境变量安全边界。
 func normalizeAndValidateAdapterSpec(spec *AdapterSpec, cfg config.SandboxConfig) error {
+	if spec == nil || !strings.HasPrefix(spec.WorkspaceDir, "/") {
+		return apperr.ErrSandboxAdapterSpecInvalid
+	}
 	if err := spec.Capabilities.Normalize(); err != nil {
 		return apperr.ErrSandboxAdapterSpecInvalid.WithCause(err)
-	}
-	if spec == nil || strings.TrimSpace(spec.WorkspaceDir) == "" || !strings.HasPrefix(spec.WorkspaceDir, "/") {
-		return apperr.ErrSandboxAdapterSpecInvalid
 	}
 	if err := normalizeAndValidateVolumeDomains(spec); err != nil {
 		return err
@@ -708,9 +705,6 @@ func normalizeAndValidateAdapterSpec(spec *AdapterSpec, cfg config.SandboxConfig
 		}
 		if err := validateInfraSidecarImage(spec.InfraSidecars[i], cfg); err != nil {
 			return err
-		}
-		if err := validatePrepullCommand(spec.InfraSidecars[i].PrepullCommand); err != nil || len(spec.InfraSidecars[i].PrepullCommand) == 0 {
-			return apperr.ErrSandboxAdapterSpecInvalid
 		}
 		for _, port := range spec.InfraSidecars[i].Ports {
 			if _, exists := ports[port.Name]; exists {
@@ -772,7 +766,7 @@ func validateInitAssets(spec AdapterSpec) error {
 
 // validateRuntimeContainerSpec 校验运行时组件声明;主容器必须有服务端口,执行类 sidecar 可无端口但仍受同一安全边界约束。
 func validateRuntimeContainerSpec(spec *workload.ComponentSpec, cfg config.SandboxConfig, requirePort bool) error {
-	if spec.PrepullHold {
+	if spec.PrepullHold || !workload.ValidCommand(spec.PrepullCommand) {
 		return apperr.ErrSandboxAdapterSpecInvalid
 	}
 	spec.Name = strings.TrimSpace(spec.Name)
@@ -823,11 +817,11 @@ func validateRuntimePodInitContainers(spec *AdapterSpec, cfg config.SandboxConfi
 				return apperr.ErrSandboxPodTopologyInvalid
 			}
 			containerNames[container.Name] = struct{}{}
+			if container.ImageURL == "@self" {
+				continue
+			}
 			if err := validateInfraSidecarImage(*container, cfg); err != nil {
 				return err
-			}
-			if len(container.PrepullCommand) == 0 || validatePrepullCommand(container.PrepullCommand) != nil {
-				return apperr.ErrSandboxAdapterSpecInvalid
 			}
 		}
 	}
@@ -863,6 +857,9 @@ func validateRuntimeContainerNames(spec *AdapterSpec) error {
 
 // validatePodTopology 校验显式 Pod 组拓扑,缺省时使用单 Pod 多容器口径。
 func validatePodTopology(spec *AdapterSpec) error {
+	if spec.RuntimeContainer.ImageURL != "" {
+		return apperr.ErrSandboxAdapterSpecInvalid
+	}
 	if len(spec.Pods) == 0 {
 		return validatePodPortConflicts(podTopologyForAdapter(*spec))
 	}
@@ -1256,11 +1253,6 @@ func validateAdapterComponentMountDomains(spec AdapterSpec) error {
 	components = append(components, spec.InfraSidecars...)
 	for _, pod := range spec.Pods {
 		components = append(components, pod.InitContainers...)
-		for _, component := range pod.Containers {
-			if !podContainerIsReferenceOnly(component) {
-				components = append(components, component)
-			}
-		}
 	}
 	for _, component := range components {
 		mounted := map[string]struct{}{}
@@ -1343,7 +1335,17 @@ func validatePrivateSidecars(items []workload.ComponentSpec, cfg config.SandboxC
 	return nil
 }
 
-func validateRuntimeSelftestImages(cfg config.SandboxConfig, runtime Runtime, image RuntimeImage) error {
+func runtimeInitComponent(component workload.ComponentSpec, selectedImage string) workload.ComponentSpec {
+	if component.ImageURL == "@self" {
+		component.ImageURL = selectedImage
+	}
+	return component
+}
+
+func validateRuntimeImages(cfg config.SandboxConfig, runtime Runtime, image RuntimeImage) error {
+	if runtime.AdapterSpec.RuntimeContainer.ImageURL != "" {
+		return apperr.ErrSandboxAdapterSpecInvalid
+	}
 	if cfg.AttestedDigest(image.ImageURL) == "" {
 		return apperr.ErrSandboxImageAttestationInvalid
 	}
@@ -1354,16 +1356,13 @@ func validateRuntimeSelftestImages(cfg config.SandboxConfig, runtime Runtime, im
 	}
 	for _, pod := range runtime.AdapterSpec.Pods {
 		for _, component := range pod.InitContainers {
-			if err := validateInfraSidecarImage(component, cfg); err != nil {
+			if err := validateInfraSidecarImage(runtimeInitComponent(component, image.ImageURL), cfg); err != nil {
 				return err
 			}
 		}
-		for _, component := range pod.Containers {
-			if component.ImageURL == "" || component.Name == runtime.AdapterSpec.RuntimeContainer.Name {
-				continue
-			}
-			if err := validateInfraSidecarImage(component, cfg); err != nil {
-				return err
+		for _, ref := range pod.Containers {
+			if !podContainerIsReferenceOnly(ref) {
+				return apperr.ErrSandboxPodTopologyInvalid
 			}
 		}
 	}
@@ -1376,7 +1375,7 @@ func validateWorkspaceOps(ops WorkspaceOps) error {
 		return apperr.ErrSandboxWorkspaceOpsInvalid
 	}
 	helperCommands := [][]string{
-		ops.CleanWorkspace,
+		ops.PrepareWorkspace,
 		ops.ReadFile,
 		ops.WriteFile,
 		ops.ListFiles,
@@ -1662,7 +1661,7 @@ func shouldMountWorkspace(spec workload.ComponentSpec) bool {
 
 // validateSandboxControlRequest 校验内部生命周期控制请求必须绑定租户、沙箱和来源。
 func validateSandboxControlRequest(req contracts.SandboxControlRequest) error {
-	if req.TenantID <= 0 || req.SandboxID <= 0 || !validSourceRef(req.SourceRef) {
+	if req.TenantID <= 0 || req.SandboxID <= 0 || !auth.ValidSourceRef(req.SourceRef) {
 		return apperr.ErrSandboxContractRequestInvalid
 	}
 	return nil

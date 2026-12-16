@@ -2,7 +2,7 @@
 
 import { CircleCheck, FileSpreadsheet, Upload } from 'lucide-react'
 import type { ImportPreviewResponse } from '@chaimir/api-client'
-import { Button, DrawerFooter } from '@chaimir/ui'
+import { Button, DialogFooter } from '@chaimir/ui'
 
 interface ImportActionFooterProps {
   preview?: ImportPreviewResponse
@@ -25,7 +25,7 @@ export function ImportActionFooter({
   onCommit,
 }: ImportActionFooterProps) {
   return (
-    <DrawerFooter>
+    <DialogFooter>
       <Button variant="outline" disabled={working} onClick={onClose}>
         取消
       </Button>
@@ -55,7 +55,7 @@ export function ImportActionFooter({
           上传并校验
         </Button>
       )}
-    </DrawerFooter>
+    </DialogFooter>
   )
 }
 

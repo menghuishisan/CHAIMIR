@@ -1,8 +1,8 @@
 // authSession 管理前端登录会话存储和经过角色边界校验的入口恢复。
 
-import type { LoginResponse, TokenRefreshResponse, UserRole } from '@chaimir/api-client'
-import { ROLE_ROUTES, roleRouteForRoles } from './roleRouting'
-import { safeInternalNavigation } from './safeNavigation'
+import type { LoginResponse, UserRole } from '@chaimir/api-client'
+import { AUTH_PATHS, roleRouteForPath, roleRouteForRoles } from './roleRouting'
+import { safeInternalNavigation } from './browserUrl'
 import { errorDiagnostics } from './userFacingError'
 
 const MUST_CHANGE_PASSWORD_KEY = 'chaimir.must_change_password'
@@ -101,10 +101,8 @@ function clearEntryPath(): void {
 export function rememberCurrentEntryPath(): void {
   const { pathname, search, hash } = window.location
   const currentPath = `${pathname}${search}${hash}`
-  const target = Object.values(ROLE_ROUTES)
-    .map((route) => safeInternalPath(currentPath, route.pathPrefix))
-    .find(Boolean)
-  if (target) persistEntryPath(target)
+  const target = safeInternalNavigation(currentPath)
+  if (target && roleRouteForPath(target)) persistEntryPath(target)
 }
 
 /** persistPasswordChangeState 保留已校验的目标，改密完成前不开放角色页面。 */
@@ -175,27 +173,16 @@ export function getStoredAccessToken(): string | null {
   return accessToken
 }
 
-/**
- * persistRefreshedTokens 接收轮转后新的短期 access token。
- */
-export function persistRefreshedTokens(response: TokenRefreshResponse): void {
-  accessToken = response.access_token
+export function setStoredAccessToken(token: string): void {
+  accessToken = token
 }
 
 function entryPathForRoles(roles: UserRole[], requestedPath: unknown): string {
-  for (const role of roles) {
-    const route = roleRouteForRoles([role])
-    const target = route && safeInternalPath(requestedPath, route.pathPrefix)
-    if (target) return target
-  }
-  return roleRouteForRoles(roles)?.homePath ?? '/auth/login'
-}
-
-/** safeInternalPath 只接受站内绝对路径，阻止登录回跳被构造成外部地址。 */
-function safeInternalPath(value: unknown, rolePrefix: string): string | null {
-  if (typeof value !== 'string' || /\p{Cc}/u.test(value)) return null
-  const target = safeInternalNavigation(value)
-  return target?.startsWith(`${rolePrefix}/`) ? target : null
+  const target = safeInternalNavigation(requestedPath)
+  const route = target ? roleRouteForPath(target) : undefined
+  return target && route && roles.includes(route.role)
+    ? target
+    : roleRouteForRoles(roles)?.homePath ?? AUTH_PATHS.schoolLogin
 }
 
 /**

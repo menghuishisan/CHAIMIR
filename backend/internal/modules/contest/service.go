@@ -5,67 +5,68 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
 	"chaimir/pkg/snowflake"
 )
 
 // Service 承载 contest 模块业务编排,依赖 repo 接口和跨模块 contracts。
 type Service struct {
-	cleanupTimeout      time.Duration
-	store               Store
-	ids                 snowflake.Generator
-	cfg                 config.ContestConfig
-	audit               audit.Writer
-	roles               contracts.IdentityService
-	content             contracts.ContentReadService
-	contentImport       contracts.ContentImportService
-	sandbox             contracts.SandboxService
-	judge               contracts.JudgeService
-	fingerprint         contracts.FingerprintService
-	files               fileService
-	draftStore          storage.DraftMaterialStore
-	codeBucket          string
-	initArchiveMaxBytes int64
-	replayStore         replayObjectStore
-	replayBucket        string
-	bus                 eventbus.Bus
-	wsHub               *ws.Hub
-	cipher              *crypto.Cipher
+	cleanupTimeout   time.Duration
+	store            Store
+	ids              snowflake.Generator
+	cfg              config.ContestConfig
+	audit            audit.Writer
+	roles            contracts.ContestIdentity
+	content          contracts.ContestContentService
+	contentImport    contracts.ContentImportService
+	sandbox          contracts.ContestSandboxService
+	judge            contracts.ContestJudgeService
+	fingerprint      contracts.FingerprintService
+	files            fileService
+	sandboxMaterials contracts.SandboxPublicMaterialService
+	codeBucket       string
+	attachBucket     string
+	replayStore      replayObjectStore
+	replayBucket     string
+	bus              eventbus.Bus
+	sessions         ws.SessionCloser
+	cipher           *crypto.Cipher
 }
 
 // ServiceDeps 是 contest service 的装配依赖集合。
 type ServiceDeps struct {
-	CleanupTimeout      time.Duration
-	Store               Store
-	IDs                 snowflake.Generator
-	Config              config.ContestConfig
-	Audit               audit.Writer
-	Roles               contracts.IdentityService
-	Content             contracts.ContentReadService
-	ContentImport       contracts.ContentImportService
-	Sandbox             contracts.SandboxService
-	Judge               contracts.JudgeService
-	Fingerprint         contracts.FingerprintService
-	FileService         fileService
-	DraftStore          storage.DraftMaterialStore
-	CodeBucket          string
-	InitArchiveMaxBytes int64
-	ReplayStore         replayObjectStore
-	ReplayBucket        string
-	Bus                 eventbus.Bus
-	WSHub               *ws.Hub
-	Cipher              *crypto.Cipher
+	CleanupTimeout   time.Duration
+	Store            Store
+	IDs              snowflake.Generator
+	Config           config.ContestConfig
+	Audit            audit.Writer
+	Roles            contracts.ContestIdentity
+	Content          contracts.ContestContentService
+	ContentImport    contracts.ContentImportService
+	Sandbox          contracts.ContestSandboxService
+	Judge            contracts.ContestJudgeService
+	Fingerprint      contracts.FingerprintService
+	FileService      fileService
+	SandboxMaterials contracts.SandboxPublicMaterialService
+	CodeBucket       string
+	AttachBucket     string
+	ReplayStore      replayObjectStore
+	ReplayBucket     string
+	Bus              eventbus.Bus
+	Sessions         ws.SessionCloser
+	Cipher           *crypto.Cipher
 }
 
 // NewService 构造 contest 服务,不接收数据库连接,由装配层传入 Store。
@@ -103,8 +104,8 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.FileService == nil {
 		return nil, fmt.Errorf("contest service 缺少统一文件服务")
 	}
-	if deps.DraftStore == nil || deps.CodeBucket == "" || deps.InitArchiveMaxBytes <= 0 {
-		return nil, fmt.Errorf("contest service 缺少草稿材料存储配置")
+	if deps.SandboxMaterials == nil || deps.CodeBucket == "" || deps.AttachBucket == "" {
+		return nil, fmt.Errorf("contest service 缺少草稿材料能力")
 	}
 	if deps.ReplayStore == nil {
 		return nil, fmt.Errorf("contest service 缺少共享回放对象存储")
@@ -115,7 +116,7 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.Bus == nil {
 		return nil, fmt.Errorf("contest service 缺少事件总线")
 	}
-	if deps.WSHub == nil {
+	if deps.Sessions == nil {
 		return nil, fmt.Errorf("contest service 缺少 WebSocket Hub")
 	}
 	if deps.Cipher == nil {
@@ -124,7 +125,7 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.Config.VulnSourceMaxResponseBytes <= 0 || deps.Config.VulnSourceTimeoutSeconds <= 0 || deps.Config.MatchmakerPollIntervalSeconds <= 0 || deps.Config.AutoArchivePollIntervalSeconds <= 0 || deps.Config.BattleSandboxReadyTimeoutSeconds <= 0 || deps.Config.BattleSandboxReadyPollIntervalMs <= 0 || deps.Config.MatchmakerBatchSize <= 0 || deps.Config.SubmitRateLimitSeconds <= 0 || deps.Config.FailedCooldownSeconds <= 0 || deps.Config.MatchmakerLeaseDurationMs <= 0 || deps.Config.AutoArchiveLeaseDurationMs <= 0 || deps.Config.AsyncMaxAttempts <= 0 || deps.Config.BattleELOInitialScore <= 0 || deps.Config.BattleELOKFactor <= 0 {
 		return nil, fmt.Errorf("contest service 配置不完整")
 	}
-	return &Service{cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, cfg: deps.Config, audit: deps.Audit, roles: deps.Roles, content: deps.Content, contentImport: deps.ContentImport, sandbox: deps.Sandbox, judge: deps.Judge, fingerprint: deps.Fingerprint, files: deps.FileService, draftStore: deps.DraftStore, codeBucket: deps.CodeBucket, initArchiveMaxBytes: deps.InitArchiveMaxBytes, replayStore: deps.ReplayStore, replayBucket: deps.ReplayBucket, bus: deps.Bus, wsHub: deps.WSHub, cipher: deps.Cipher}, nil
+	return &Service{cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, cfg: deps.Config, audit: deps.Audit, roles: deps.Roles, content: deps.Content, contentImport: deps.ContentImport, sandbox: deps.Sandbox, judge: deps.Judge, fingerprint: deps.Fingerprint, files: deps.FileService, sandboxMaterials: deps.SandboxMaterials, codeBucket: deps.CodeBucket, attachBucket: deps.AttachBucket, replayStore: deps.ReplayStore, replayBucket: deps.ReplayBucket, bus: deps.Bus, sessions: deps.Sessions, cipher: deps.Cipher}, nil
 }
 
 // fileService 描述竞赛复用统一文件服务签发受控下载授权所需能力。
@@ -169,15 +170,11 @@ func (s *Service) resolveContestTenantForProblemRead(ctx context.Context, id ten
 	if !errors.Is(err, apperr.ErrContestNotFound) {
 		return 0, err
 	}
-	teacher, err := s.roles.HasRole(ctx, id.AccountID, contracts.RoleTeacher)
+	roles, err := s.roles.AccountRoles(ctx, id.AccountID)
 	if err != nil {
 		return 0, apperr.ErrForbidden.WithCause(err)
 	}
-	schoolAdmin, err := s.isSchoolAdmin(ctx, id.AccountID)
-	if err != nil {
-		return 0, err
-	}
-	if !teacher && !schoolAdmin {
+	if !slices.Contains(roles, contracts.RoleTeacher) && !slices.Contains(roles, contracts.RoleSchoolAdmin) {
 		return 0, apperr.ErrContestNotFound
 	}
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
@@ -200,7 +197,7 @@ func (s *Service) ensurePublishedContestReadAccess(ctx context.Context, tx TxSto
 		return nil
 	}
 	if _, err := tx.GetTeamForAccount(ctx, organizerTenantID, contestID, id.TenantID, id.AccountID); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return apperr.ErrContestNotFound
 		}
 		return err
@@ -267,11 +264,11 @@ func (s *Service) resolveBattleMatchTenant(ctx context.Context, matchID int64) (
 
 // isSchoolAdmin 判断当前账号是否具备学校管理员权限,并显式保留角色服务错误链。
 func (s *Service) isSchoolAdmin(ctx context.Context, accountID int64) (bool, error) {
-	ok, err := s.roles.HasRole(ctx, accountID, contracts.RoleSchoolAdmin)
+	roles, err := s.roles.AccountRoles(ctx, accountID)
 	if err != nil {
 		return false, apperr.ErrForbidden.WithCause(err)
 	}
-	return ok, nil
+	return slices.Contains(roles, contracts.RoleSchoolAdmin), nil
 }
 
 // loadContestForManage 读取竞赛并校验教师或学校管理员管理权限。

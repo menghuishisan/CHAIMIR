@@ -7,16 +7,6 @@ RESULT_STDOUT="/tmp/chaimir-judge-stdout.txt"
 : "${HOME:?HOME is required}"
 export FOUNDRY_OFFLINE=true
 
-# 工作卷可能禁止执行;缓存只链接只读镜像内的固定编译器,不写私有输入。
-for version in 0.8.20 0.8.24 0.8.26; do
-  compiler="/usr/local/bin/solc-${version}"
-  target="${HOME}/.svm/${version}/solc-${version}"
-  test -x "${compiler}"
-  mkdir -p "${HOME}/.svm/${version}"
-  rm -f "${target}"
-  ln -s "${compiler}" "${target}"
-done
-
 # 私有归档只读挂载;判题编译产物必须落在 judger 自有工作目录,不能回写隐藏输入。
 test -d "${CHAIMIR_SUBMISSION_DIR}"
 rm -rf /judge/input
@@ -25,22 +15,25 @@ cp -R "${CHAIMIR_SUBMISSION_DIR}/." /judge/input/
 CHAIMIR_WORK_DIR=/judge/input
 
 # 判题进入编译/测试前必须确认实际连接到组合提供的 EVM runtime。
-if [ -n "${CHAIMIR_EVM_RPC_URL:-}" ]; then
-  rpc_body='{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
-  rpc_response="$(node /opt/chaimir/testcase-evm/rpc-probe.mjs "${CHAIMIR_EVM_RPC_URL}")"
-  case "${rpc_response}" in
-    *'"result"'*) ;;
-    *) echo "EVM runtime RPC 未返回有效 chainId" >&2; exit 66 ;;
-  esac
+: "${CHAIMIR_EVM_RPC_URL:?CHAIMIR_EVM_RPC_URL is required}"
+if ! response=$(cast rpc --rpc-url "$CHAIMIR_EVM_RPC_URL" --rpc-timeout 5 eth_chainId) ||
+   ! printf '%s' "$response" | jq -es 'length == 1 and (.[0] | test("^0x[1-9a-fA-F][0-9a-fA-F]*$"))' >/dev/null; then
+  echo "EVM runtime RPC 未返回有效 chainId" >&2
+  exit 66
 fi
 
 cd "${CHAIMIR_WORK_DIR}"
 
 if [ -f foundry.toml ]; then
-  if ! grep -Eq '^[[:space:]]*(solc|solc_version)[[:space:]]*=' foundry.toml; then
-    echo "Foundry 项目必须显式声明 solc 或 solc_version" >&2
+  config=$(forge config --json)
+  compiler=$(printf '%s' "$config" | jq -r '.solc // empty')
+  version=${compiler#/usr/local/bin/solc-}
+  if ! printf '%s' "$version" | jq -Res 'test("^[0-9]+\\.[0-9]+\\.[0-9]+\\z")' >/dev/null ||
+     [ ! -x "/usr/local/bin/solc-$version" ]; then
+    echo "Foundry 项目必须显式声明镜像内的 Solidity 编译器版本或固定路径" >&2
     exit 64
   fi
+  /usr/local/bin/chaimir-init-svm
   set +e
   forge test >"${RESULT_STDOUT}" 2>&1
   status=$?

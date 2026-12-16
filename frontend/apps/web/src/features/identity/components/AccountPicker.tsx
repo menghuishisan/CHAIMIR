@@ -1,3 +1,4 @@
+import type { AriaAttributes } from 'react'
 // AccountPicker 在本校账号里按姓名、学工号或完整手机号挑一个人(审计的操作人筛选、学业预警的学生筛选与扫描范围)。
 // 查找交给 SearchPicker:输入停顿后由服务端按关键词查账号目录,不把全校账号一次取回;
 // 第一项「不限」用于清除选择。地址里恢复的选择按编号单独读取一次,用来在触发器上显示是谁。
@@ -8,6 +9,8 @@ import { SearchPicker } from '../../../components/SearchPicker'
 import { useAsyncResource, type AsyncResourceState } from '../../../hooks'
 
 export interface AccountPickerProps {
+  'aria-describedby'?: string
+  'aria-invalid'?: AriaAttributes['aria-invalid']
   /** 当前选中的账号编号;空串表示不限 */
   value: string
   onChange: (accountId: string) => void
@@ -47,6 +50,8 @@ export function AccountPicker({
   allLabel,
   label,
   id,
+  'aria-describedby': describedBy,
+  'aria-invalid': invalid,
   className,
 }: AccountPickerProps) {
   // 当前选中的人按编号读一次:从地址恢复的筛选也能显示是谁
@@ -59,6 +64,8 @@ export function AccountPicker({
   return (
     <SearchPicker<Account>
       id={id}
+      aria-describedby={describedBy}
+      aria-invalid={invalid}
       label={label}
       triggerText={pickedText(value, picked, allLabel)}
       empty={!value}

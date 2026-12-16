@@ -1,5 +1,7 @@
 """Run the manifest's independent checks before publishing the candidate image."""
 
+import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -23,7 +25,7 @@ def behavioral_acceptance_specs(manifest):
         if not isinstance(check, dict):
             raise ValueError("behavioral acceptance must be an object")
         name, script, timeout = check.get("name"), check.get("script"), check.get("timeout_seconds")
-        if (not isinstance(name, str) or not name or name in names
+        if (not isinstance(name, str) or not name.strip() or name in names
                 or not isinstance(script, str) or not script or Path(script).is_absolute()
                 or not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0):
             raise ValueError("behavioral acceptance requires a unique name, relative script and positive timeout")
@@ -53,10 +55,11 @@ def selftest_commands(manifest):
     for check in commands:
         name = check["name"]
         argv = check["command"]
-        if not isinstance(name, str) or not name or name in names:
+        if not isinstance(name, str) or not name.strip() or name in names:
             raise ValueError("selftest names must be nonempty and unique")
         names.add(name)
-        if not isinstance(argv, list) or not argv or any(not isinstance(v, str) or not v or "\x00" in v for v in argv):
+        if not isinstance(argv, list) or not argv or any(
+                not isinstance(v, str) or not v.strip() or any(c in v for c in "\x00\r\n") for v in argv):
             raise ValueError(f"selftest {name}: expected a nonempty argv")
     return commands
 
@@ -91,13 +94,22 @@ def run_checks(manifest, image):
 
 def run_behavioral_acceptances(manifest, image):
     root = Path(__file__).resolve().parents[3]
+    runtime_args = []
+    judger = manifest.get("judger", {})
+    if "runtime_binding" in judger:
+        ref = os.environ.get("SELFTEST_RUNTIME_IMAGE", "")
+        if not re.fullmatch(r"[^@]+/runtime/" + re.escape(judger["runtime_code"]) + r"@sha256:[0-9a-f]{64}", ref):
+            raise ValueError("behavioral acceptance requires the declared runtime by immutable digest")
+        runtime_args = ["--runtime-image", ref]
+    elif manifest.get("category") == "runtime":
+        runtime_args = ["--runtime-code", manifest["name"]]
     for name, script_path, timeout in behavioral_acceptance_specs(manifest):
         evidence_parent = root / ".tmp" / "image-acceptance"
         evidence_parent.mkdir(parents=True, exist_ok=True)
         evidence_dir = Path(tempfile.mkdtemp(prefix=f"chaimir-{name}-", dir=evidence_parent))
         print(f"{manifest['image']}: behavioral acceptance {name} ({evidence_dir})", flush=True)
         subprocess.run(
-            [sys.executable, str(script_path), "--image", image, "--evidence-dir", str(evidence_dir)],
+            [sys.executable, str(script_path), "--image", image, "--evidence-dir", str(evidence_dir), *runtime_args],
             check=True, cwd=root, timeout=timeout,
         )
 

@@ -8,7 +8,7 @@ LABEL org.opencontainers.image.description="Chaimir gas profiler command line to
 RUN apk add --no-cache --timeout 300 busybox=1.37.0-r32 \
     busybox-binsh=1.37.0-r32 \
     ssl_client=1.37.0-r32 \
-    \
+    sqlite-libs=3.54.1-r0 \
     libuuid=2.42.3-r1 \
     libcrypto3=3.5.10-r0 \
     libssl3=3.5.10-r0 \

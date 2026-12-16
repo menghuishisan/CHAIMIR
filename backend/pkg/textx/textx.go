@@ -11,9 +11,10 @@ func TruncateRunes(text string, limit int) string {
 	count := 0
 	for offset := range text {
 		if count == limit {
-			return strings.ToValidUTF8(text[:offset], "�")
+			text = text[:offset]
+			break
 		}
 		count++
 	}
-	return text
+	return strings.ToValidUTF8(text, "�")
 }

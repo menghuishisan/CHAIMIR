@@ -5,10 +5,10 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 func publishedCourseSemesters(rows []gradePublication) map[int64]int64 {
@@ -27,7 +27,7 @@ func (s *Service) walkPublishedGrades(ctx context.Context, tenantID, studentID i
 		return nil
 	}
 	for page := 1; ; page++ {
-		rows, _, err := s.teaching.ListStudentGrades(ctx, tenantID, studentID, 0, page, pagex.MaximumSize())
+		rows, _, err := s.teaching.ListStudentGrades(ctx, tenantID, studentID, 0, page, pagex.MaxSize)
 		if err != nil {
 			return apperr.ErrGradeAggregationFailed.WithCause(err)
 		}
@@ -40,7 +40,7 @@ func (s *Service) walkPublishedGrades(ctx context.Context, tenantID, studentID i
 				return err
 			}
 		}
-		if len(rows) < pagex.MaximumSize() {
+		if len(rows) < pagex.MaxSize {
 			return nil
 		}
 	}

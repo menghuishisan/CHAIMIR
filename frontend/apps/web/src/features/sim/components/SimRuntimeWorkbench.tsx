@@ -1,14 +1,13 @@
 // SimRuntimeWorkbench 统一渲染浏览器 Worker 与服务端隔离容器的仿真工作台。
 // 两种执行位置只负责状态推进和底栏控制,舞台、说明、交互区、消息流与分享入口只有一套。
 
-import type { ReactNode } from 'react'
+import { useMemo, type ReactNode } from 'react'
 import {
   ChainProgress,
   TeachingFrameStage,
   TeachingFrameStream,
   WorkbenchShell,
   WorkbenchTopbar,
-  frameHasStream,
   frameStreamEntries,
 } from '@chaimir/ui'
 import type {
@@ -17,16 +16,15 @@ import type {
   RuntimeFrame,
   SimPackageDescriptor,
 } from '@chaimir/sim-sdk'
+import { useImmersive } from '../../../layouts/immersive/context'
 import { narrativeProgress } from '../playback'
 import { SimWorkbenchAside } from './SimWorkbenchAside'
 import { InteractionPanel } from './WorkbenchPanels'
 
 interface SimRuntimeWorkbenchProps {
-  title: string
   version: string
   descriptor: SimPackageDescriptor
   snapshot: RuntimeFrame
-  onExit: () => void
   action?: ReactNode
   /** 场景名旁的小控件:本机推演的「换一组条件」与版本切换 */
   titleExtra?: ReactNode
@@ -37,27 +35,26 @@ interface SimRuntimeWorkbenchProps {
 
 /** SimRuntimeWorkbench 装配仿真工作台的共享可视区域。 */
 export function SimRuntimeWorkbench({
-  title,
   version,
   descriptor,
   snapshot,
-  onExit,
   action,
   titleExtra,
   onSelectElement,
   onInteract,
   footer,
 }: SimRuntimeWorkbenchProps) {
+  const { title, exit, exitLabel } = useImmersive()
   const frame = snapshot.view
-  const hasStream = frameHasStream(frame)
+  const entries = useMemo(() => frameStreamEntries(frame), [frame])
 
   return (
     <WorkbenchShell
       workbench="sim"
       topbar={
         <WorkbenchTopbar
-          onExit={onExit}
-          exitLabel="退出推演"
+          onExit={exit}
+          exitLabel={exitLabel}
           title={title}
           subtitle={version ? `${descriptor.meta.name} · ${version}` : descriptor.meta.name}
           titleExtra={titleExtra}
@@ -101,16 +98,16 @@ export function SimRuntimeWorkbench({
         />
       }
       right={
-        hasStream ? (
+        entries ? (
           <TeachingFrameStream
-            frame={frame}
+            entries={entries}
             selectedElementId={snapshot.state.selectedElementId}
             onSelectElement={onSelectElement}
           />
         ) : undefined
       }
       rightLabel="消息流"
-      rightCount={frameStreamEntries(frame).length}
+      rightCount={entries?.length}
       footer={footer}
     />
   )

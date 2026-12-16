@@ -12,13 +12,13 @@ import {
   Callout,
   FormField,
   Input,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   SegmentedControl,
   Select,
   toast,
@@ -89,7 +89,7 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
 
   const kindValue = Number(kind) as SandboxToolKind
 
-  const { errors, validate } = useFormValidation(() => {
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => {
     const next: Record<string, string | null> = {
       code: CODE_PATTERN.test(code.trim())
         ? null
@@ -165,7 +165,7 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (submitting || blocker || !validate()) return
+    if (submitting || blocker || !validateSubmit()) return
     setFormError(undefined)
     setSubmitting(true)
     try {
@@ -194,18 +194,18 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
   }
 
   return (
-    <Drawer open onOpenChange={(open) => !open && !submitting && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>{editing ? tool.name : '登记工具'}</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && !submitting && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>{editing ? tool.name : '登记工具'}</DialogTitle>
+          <DialogDescription>
             {editing
               ? `${sandboxToolKindLabel(tool.kind)} · 改动对之后创建的环境生效,已在运行的不受影响。不再使用的工具改成停用,不删除,历史环境还引用着它。`
               : '短名在平台内唯一。改动对之后创建的环境生效。'}
-          </DrawerDescription>
-        </DrawerHeader>
-        <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
-          <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
+          <DialogBody className="flex flex-col gap-4">
             {blocker ? <Callout tone="info">{blocker}。</Callout> : null}
             {tool?.resource_spec.disabled_reason ? (
               <Callout tone="warning" title="当前不可部署">
@@ -226,7 +226,6 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
                     value={code}
                     disabled={editing}
                     placeholder="code-server"
-                    invalid={Boolean(errors.code)}
                     onBlur={() => validate(['code'])}
                     onChange={(event) => setField('code', event.target.value)}
                   />
@@ -241,7 +240,6 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
                     id={`${fieldId}-name`}
                     value={name}
                     placeholder="在线代码编辑器"
-                    invalid={Boolean(errors.name)}
                     onBlur={() => validate(['name'])}
                     onChange={(event) => setField('name', event.target.value)}
                   />
@@ -279,7 +277,7 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
                     onChange={(event) => setField('ecoTags', event.target.value)}
                   />
                 </FormField>
-                <FormField label="登记状态" required helper="停用的工具不会出现在学生工作台">
+                <FormField group label="登记状态" required helper="停用的工具不会出现在学生工作台">
                   <SegmentedControl
                     aria-label="登记状态"
                     options={TOOL_STATUSES.map((item) => ({
@@ -304,7 +302,6 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
                     id={`${fieldId}-endpoint`}
                     className="font-mono text-sm"
                     value={builtinEndpoint}
-                    invalid={Boolean(errors.builtinEndpoint)}
                     onBlur={() => validate(['builtinEndpoint'])}
                     onChange={(event) => setField('builtinEndpoint', event.target.value)}
                   />
@@ -441,7 +438,6 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
                         type="number"
                         min={1}
                         value={defaultTimeout}
-                        invalid={Boolean(errors.timeout)}
                         onBlur={() => validate(['timeout'])}
                         onChange={(event) => setField('defaultTimeout', event.target.value)}
                       />
@@ -457,7 +453,7 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
                         type="number"
                         min={1}
                         value={maxTimeout}
-                        invalid={Boolean(errors.timeout)}
+                        aria-invalid={Boolean(errors.timeout)}
                         onBlur={() => validate(['timeout'])}
                         onChange={(event) => setField('maxTimeout', event.target.value)}
                       />
@@ -475,7 +471,6 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
                       <Input
                         id={`${fieldId}-component-name`}
                         value={componentName}
-                        invalid={Boolean(errors.components)}
                         onBlur={() => validate(['components'])}
                         onChange={(event) => setField('componentName', event.target.value)}
                       />
@@ -513,7 +508,6 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
                       <Input
                         id={`${fieldId}-web-component`}
                         value={webComponentName}
-                        invalid={Boolean(errors.webSpec)}
                         onBlur={() => validate(['webSpec'])}
                         onChange={(event) => setField('webComponentName', event.target.value)}
                       />
@@ -593,8 +587,8 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
               ) : null}
             </fieldset>
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </DrawerBody>
-          <DrawerFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" disabled={submitting} onClick={onClose}>
               {blocker ? '关闭' : '取消'}
             </Button>
@@ -603,10 +597,10 @@ export function ToolFormModal({ tool, onClose, onSaved }: ToolFormModalProps) {
                 {editing ? '保存' : '登记工具'}
               </Button>
             )}
-          </DrawerFooter>
+          </DialogFooter>
         </form>
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }
 

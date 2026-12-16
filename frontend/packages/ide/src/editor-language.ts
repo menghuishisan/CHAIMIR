@@ -2,11 +2,6 @@ import { StreamLanguage } from '@codemirror/language'
 import { linter } from '@codemirror/lint'
 import type { Extension } from '@codemirror/state'
 
-interface EditorLanguage {
-  extensions: Extension
-  dispose?: () => void
-}
-
 const languages = new Map<string, () => Promise<Extension>>([
   ['css', async () => (await import('@codemirror/lang-css')).css()],
   ['go', async () => (await import('@codemirror/lang-go')).go()],
@@ -31,14 +26,14 @@ const languages = new Map<string, () => Promise<Extension>>([
   ['yaml', async () => (await import('@codemirror/lang-yaml')).yaml()],
 ])
 
-export async function editorLanguage(path: string, signal?: AbortSignal): Promise<EditorLanguage> {
+export async function editorLanguage(path: string, onServiceError?: (error: unknown) => void): Promise<Extension> {
   const name = path.slice(path.lastIndexOf('/') + 1)
   const dot = name.lastIndexOf('.')
   const suffix = dot < 0 ? '' : name.slice(dot + 1).toLowerCase()
   if (suffix === 'ts' || suffix === 'tsx' || suffix === 'js' || suffix === 'jsx' || suffix === 'mjs' || suffix === 'mts' || suffix === 'cts' || suffix === 'cjs') {
     const { javascriptLanguage } = await import('./javascript-language')
-    return javascriptLanguage(suffix, signal)
+    return javascriptLanguage(suffix, onServiceError)
   }
   const load = languages.get(suffix === 'yml' ? 'yaml' : suffix)
-  return { extensions: load ? await load() : [] }
+  return load ? load() : []
 }

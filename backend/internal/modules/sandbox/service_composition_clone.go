@@ -6,11 +6,11 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 
@@ -68,11 +68,11 @@ func (s *Service) PrepareCompositionClone(ctx context.Context, sourceTenantID in
 		if err := validateInitObjectRef(sourceTenantID, ref, s.objectStorage.BucketCode(), s.objectStorage.BucketAttach()); err != nil {
 			return "", err
 		}
-		if storage.PublicMaterialDigest(ref, sourceTenantID, s.objectStorage.BucketAttach()) != "" {
+		if PublicMaterialDigest(ref, sourceTenantID, s.objectStorage.BucketAttach()) != "" {
 			if dest, ok := materials[ref]; ok {
 				return dest, nil
 			}
-			dest, err := storage.CopyPublicMaterial(ctx, s.objectStorage, ref, sourceTenantID, id.TenantID, s.objectStorage.BucketAttach(), s.cfg.InitArchiveMaxBytes)
+			dest, err := s.copyPublicMaterial(ctx, ref, sourceTenantID, id.TenantID)
 			if err == nil {
 				materials[ref] = dest
 			}

@@ -15,8 +15,8 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/textx"
 )

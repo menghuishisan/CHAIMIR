@@ -1,6 +1,6 @@
 // 运营统计的自然日范围与指标分组。
 
-import { parseDateInput } from '../../utils/dateInput.ts'
+import { parseDateInput, toDateInputValue } from '../../utils/dateInput.ts'
 import type { StatisticsMetrics } from '@chaimir/api-client'
 
 /** 自定义范围必须为有效闭区间；预设包含今天，无效地址回到近30天。 */
@@ -14,15 +14,7 @@ export function statisticsDateRange(
     return { from, to }
   }
   const days = ['7', '30', '90'].includes(query.range) ? Number(query.range) : 30
-  return { from: isoDate(1 - days, now), to: isoDate(0, now) }
-}
-
-/** 按本地自然日偏移，避免夏令时和 UTC 转换改变日期。 */
-function isoDate(offsetDays: number, now: Date): string {
-  const date = new Date(now)
-  date.setDate(date.getDate() + offsetDays)
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  return { from: toDateInputValue(now, 1 - days), to: toDateInputValue(now) }
 }
 
 /** StatisticsMetricGroup 描述一张趋势图展示的一组指标。 */

@@ -202,6 +202,19 @@ kubectl() {
     'wait --for=condition=Available')
       [[ $namespace == cert-manager && $request_timeout =~ ^([1-9]|10)s$ && $4 =~ ^--timeout=[1-9][0-9]*s$ &&
         $3 =~ ^deployment/(cert-manager|cert-manager-cainjector|cert-manager-webhook)$ && $FAIL != issuer-controller-unavailable ]] ;;
+    'get deployment.apps/chaimir-backend')
+      [[ $namespace == chaimir-system && $request_timeout == 10s && $# == 5 && $3 == --ignore-not-found && $4 == -o && $5 == name ]] || return 1
+      case $FAIL in
+        old-backend) echo deployment.apps/chaimir-backend ;;
+        old-backend-read) return 1 ;;
+      esac ;;
+    'get pods')
+      [[ $namespace == chaimir-system && $request_timeout == 10s && $* == 'get pods -l app.kubernetes.io/name=chaimir-backend -o json' ]] || return 1
+      case $FAIL in
+        old-replica) echo '{"items":[{"metadata":{"ownerReferences":[{"controller":true,"apiVersion":"apps/v1","kind":"ReplicaSet","name":"chaimir-backend-old"}]}}]}' ;;
+        pods-read) return 1 ;;
+        *) echo '{"items":[]}' ;;
+      esac ;;
     'get deployment.apps/'*)
       [[ $namespace == cert-manager && $request_timeout =~ ^([1-9]|10)s$ && $3 == -o && $4 == json ]] || return 1
       [[ $2 =~ ^deployment.apps/(cert-manager|cert-manager-cainjector|cert-manager-webhook)$ ]] || return 1
@@ -306,7 +319,7 @@ kubectl() {
         return
       fi
       jq -er --arg op "$1" '.items | map(.kind) | unique | ($op + ":" + join(","))' | tr -d '\r' >> "$trace"
-      if [[ $FAIL == app-rollout ]] && grep -Fxq 'rollout:Deployment' "$trace"; then return 1; fi ;;
+      if [[ $FAIL == app-rollout ]] && grep -Fxq 'rollout:Deployment,StatefulSet' "$trace"; then return 1; fi ;;
     'create -n')
       [[ $3 == chaimir-system ]] || { printf 'invalid namespace: %q\n' "$3" >&2; return 1; }
       if [[ $FAIL == secret-old-multiround ]]; then
@@ -436,7 +449,7 @@ budget_mutation() {
   local env=$1 mutation=$2 expected=$3 message=$4
   cp "$tmp/$env" "$tmp/budget-original"
   jq -cs "
-    def backend: .[] | select(.kind == \"Deployment\" and .metadata.name == \"chaimir-backend\");
+    def backend: .[] | select(.kind == \"StatefulSet\" and .metadata.name == \"chaimir-backend\");
     def server: backend | .spec.template.spec.containers[] | select(.name == \"server\");
     def hpa: .[] | select(.kind == \"HorizontalPodAutoscaler\" and .spec.scaleTargetRef.name == \"chaimir-backend\");
     def backend_config:
@@ -454,11 +467,11 @@ budget_mutation acceptance '(backend | .spec.replicas) = 24' error "$over_budget
 budget_mutation staging '(backend_config | .data.PG_DATABASE_MAX_CONNECTIONS) = "35"' error "$over_budget replicas=2,"
 budget_mutation prod-saas '(hpa | .spec.maxReplicas) = 24' error "$over_budget replicas=24,"
 budget_mutation prod-saas '(backend | .spec.replicas) = 24' error "$over_budget replicas=24,"
-budget_mutation prod-school '(backend_config | .data.PG_PRIV_MAX_CONNS) = "69"' error "$over_budget replicas=1,"
-budget_mutation prod-school '(backend_config | .data.PG_DATABASE_MAX_CONNECTIONS) = "33"' ok 'replicas=1, total=33/33'
+budget_mutation prod-school '(backend_config | .data.PG_PRIV_MAX_CONNS) = "69"' error "$over_budget replicas=2,"
+budget_mutation prod-school '(backend_config | .data.PG_DATABASE_MAX_CONNECTIONS) = "36"' ok 'replicas=2, total=36/36'
 budget_mutation prod-saas 'hpa |= (.spec.scaleTargetRef.name = "other-deployment" | .spec.maxReplicas = 999)' ok 'replicas=3, total=39/100'
-budget_mutation prod-saas '. + [hpa | .metadata.name = "duplicate-autoscaler"]' error 'expected exactly one HPA targeting the backend Deployment'
-budget_mutation acceptance 'del(backend | .spec.replicas)' error 'invalid integer: backend Deployment replicas'
+budget_mutation prod-saas '. + [hpa | .metadata.name = "duplicate-autoscaler"]' error 'expected exactly one HPA targeting the backend StatefulSet'
+budget_mutation acceptance 'del(backend | .spec.replicas)' error 'invalid integer: backend StatefulSet replicas'
 budget_mutation acceptance '(server | .envFrom[0].configMapRef.name) = "missing"' error 'expected exactly one referenced backend ConfigMap'
 budget_mutation acceptance '. + [backend_config]' error 'expected exactly one referenced backend ConfigMap'
 budget_mutation acceptance '(server | .envFrom) += [{secretRef: {name: "other"}}]' error 'expected exactly one backend envFrom source'
@@ -469,7 +482,15 @@ budget_mutation acceptance 'del(backend_config | .data.PG_RESERVED_CONNECTIONS)'
 budget_mutation acceptance '(backend_config | .data.PG_CONNECTION_SAFETY_MARGIN) = "10\n"' error 'invalid integer: PG_CONNECTION_SAFETY_MARGIN'
 budget_mutation acceptance '(backend_config | .data.PG_APP_MAX_CONNS) = "2147483648"' error 'invalid integer: PG_APP_MAX_CONNS'
 budget_mutation acceptance '(backend_config | .data) |= (.PG_APP_MAX_CONNS = "0" | .PG_PRIV_MAX_CONNS = "0")' error 'invalid integer: PG_APP_MAX_CONNS'
-budget_mutation acceptance '(backend | .spec.replicas) = 2147483647 | (backend_config | .data.PG_APP_MAX_CONNS) = "2147483647"' error "$over_budget replicas=2147483647,"
+budget_mutation acceptance '(backend | .spec.replicas) = 1022 | (backend_config | .data.PG_APP_MAX_CONNS) = "2147483647"' error "$over_budget replicas=1022,"
+budget_mutation acceptance '(backend | .spec.ordinals.start) = 1022' error 'overlap reserved Snowflake nodes'
+budget_mutation prod-saas '(hpa | .spec.scaleTargetRef.kind) = "Deployment"' error 'invalid backend HPA target'
+budget_mutation staging '(server | .env[] | select(.name == "SNOWFLAKE_NODE_ID")) |= {name: .name, value: "1"}' error 'Snowflake node must use the Pod index'
+budget_mutation staging '(backend_config | .data.SNOWFLAKE_NODE_ID) = "1"' error 'shared ConfigMap contains a Snowflake node'
+for failure in old-backend old-backend-read old-replica pods-read; do
+  scenario staging error "$failure"
+  [[ ! -s $trace ]]
+done
 
 for failure in issuer-read issuer-stale issuer-missing-generation issuer-not-ready issuer-conflicting-status issuer-deleting \
   issuer-ingress-class issuer-controller-unavailable issuer-controller-image issuer-controller-stale; do
@@ -521,13 +542,13 @@ cp "$tmp/prod-saas-original" "$tmp/prod-saas"
 for env in acceptance staging prod-saas prod-school; do
   scenario "$env" ok ''
   case "$env" in
-    acceptance|prod-school) budget_summary='replicas=1, total=33/100' ;;
-    staging) budget_summary='replicas=2, total=36/100' ;;
+    acceptance) budget_summary='replicas=1, total=33/100' ;;
+    staging|prod-school) budget_summary='replicas=2, total=36/100' ;;
     prod-saas) budget_summary='replicas=20, total=90/100' ;;
   esac
   grep -Fq "PostgreSQL connection budget: $budget_summary" "$tmp/output"
   check_jobs "$init"
-  [[ $(tail -1 "$trace") == rollout:Deployment ]]
+  [[ $(tail -1 "$trace") == rollout:Deployment,StatefulSet ]]
   expected_start='policy:webhook policy:dryrun apply:ClusterImagePolicy'
   if [[ $env == prod-saas ]]; then expected_start="issuer:$expected_issuer $expected_start"; fi
   [[ $(head -n "$(wc -w <<< "$expected_start")" "$trace" | paste -sd ' ' -) == "$expected_start" ]]
@@ -648,13 +669,13 @@ done
 cp "$tmp/secret-preflight-original" "$tmp/staging"
 scenario acceptance ok '' --seed-acceptance
 check_jobs "$init $seed"
-[[ $(grep -E '^(rollout:Deployment|create:seed-acceptance|wait:seed-acceptance)$' "$trace" | paste -sd ' ' -) == "rollout:Deployment $seed" ]]
+[[ $(grep -E '^(rollout:Deployment,StatefulSet|create:seed-acceptance|wait:seed-acceptance)$' "$trace" | paste -sd ' ' -) == "rollout:Deployment,StatefulSet $seed" ]]
 scenario acceptance error app-rollout --seed-acceptance
 check_jobs "$init"
 for failure in migrate-and-seed tls tls-late tls-deleting wrong-tls-namespace wrong-secret-type wrong-san wrong-key expiring future-cert encrypted-key seed-acceptance; do
   scenario acceptance error "$failure" --seed-acceptance
   if [[ $failure == seed-acceptance ]]; then
-    grep -Fxq 'rollout:Deployment' "$trace"
+    grep -Fxq 'rollout:Deployment,StatefulSet' "$trace"
     check_jobs "$init $seed"
   else
     no_app

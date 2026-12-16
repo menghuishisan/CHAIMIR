@@ -67,3 +67,44 @@ func TestFrozenStateAndAncestors(t *testing.T) {
 		t.Fatal("accepted missing ancestor")
 	}
 }
+
+func TestFrozenReceipts(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	config := params.TestChainConfig
+	genesis := &core.Genesis{Config: config, Alloc: types.GenesisAlloc{sender: {Balance: big.NewInt(1e18)}}}
+	signer := types.LatestSigner(config)
+	db, chain, receipts := core.GenerateChainWithGenesis(genesis, ethash.NewFaker(), 2, func(i int, b *core.BlockGen) {
+		b.AddTx(types.MustSignNewTx(key, signer, &types.LegacyTx{Nonce: uint64(i), To: &common.Address{1}, Value: big.NewInt(1), Gas: 21000, GasPrice: big.NewInt(2e9)}))
+	})
+	for i, b := range chain {
+		rawdb.WriteBlock(db, b)
+		rawdb.WriteCanonicalHash(db, b.Hash(), b.NumberU64())
+		rawdb.WriteTxLookupEntriesByBlock(db, b)
+		rawdb.WriteReceipts(db, b.Hash(), b.NumberU64(), receipts[i])
+	}
+	frozen := chain[0]
+	api, err := newHistoryAPI(db, historyManifest{BlockHash: frozen.Hash(), BlockNumber: "1", StateRoot: frozen.Root(), ChainID: config.ChainID.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer api.close()
+	hash := frozen.Transactions()[0].Hash()
+	receipt, err := api.GetTransactionReceipt(hash)
+	if err != nil || receipt["transactionHash"] != hash || receipt["blockHash"] != frozen.Hash() {
+		t.Fatalf("receipt %v: %v", receipt, err)
+	}
+	for _, unknown := range []common.Hash{{}, chain[1].Transactions()[0].Hash()} {
+		if got, err := api.GetTransactionReceipt(unknown); err != nil || got != nil {
+			t.Fatalf("unexpected receipt %v: %v", got, err)
+		}
+	}
+	receipts[0][0].CumulativeGasUsed++
+	rawdb.WriteReceipts(db, frozen.Hash(), 1, receipts[0])
+	if _, err := api.GetTransactionReceipt(hash); err == nil {
+		t.Fatal("accepted altered receipt")
+	}
+}

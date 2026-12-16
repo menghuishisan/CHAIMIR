@@ -4,21 +4,21 @@ package sim
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/upload"
-	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/snowflake"
@@ -94,16 +94,17 @@ type BackendRegistry map[string]BackendAdapter
 
 // Service 承载 sim 模块业务编排,依赖 repo 接口和平台横切能力。
 type Service struct {
-	store    Store
-	ids      snowflake.Generator
-	upload   config.UploadConfig
-	storage  objectStorage
-	files    fileService
-	audit    audit.Writer
-	identity contracts.IdentityService
-	wsHub    *ws.Hub
-	bus      eventbus.Bus
-	backends BackendRegistry
+	store          Store
+	ids            snowflake.Generator
+	upload         config.UploadConfig
+	storage        objectStorage
+	files          fileService
+	audit          audit.Writer
+	auditAccounts  contracts.AccountReader
+	identity       contracts.SimulationIdentity
+	retainSessions func(int64, string, []int64) error
+	bus            eventbus.Bus
+	backends       BackendRegistry
 	// packageRunnerCode 是扩展包通用运行器能力编号,服务端按作者类型自动绑定给教师/第三方包。
 	packageRunnerCode string
 	// previewFrameCount 是隔离预览渲制的样例帧数量,供平台管理员判断算法实现是否正确。
@@ -124,8 +125,9 @@ type ServiceDeps struct {
 	Storage         *storage.Storage
 	FileService     fileService
 	Audit           audit.Writer
-	Identity        contracts.IdentityService
-	WSHub           *ws.Hub
+	AuditAccounts   contracts.AccountReader
+	Identity        contracts.SimulationIdentity
+	RetainSessions  func(int64, string, []int64) error
 	EventBus        eventbus.Bus
 	BackendAdapters BackendRegistry
 	SimBackend      config.SimBackendConfig
@@ -139,7 +141,7 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.Store == nil {
 		return nil, fmt.Errorf("sim service 缺少 store")
 	}
-	if deps.EventBus == nil || deps.WSHub == nil {
+	if deps.EventBus == nil || deps.RetainSessions == nil {
 		return nil, fmt.Errorf("sim service 缺少在线会话控制依赖")
 	}
 	if deps.IDs == nil {
@@ -155,7 +157,10 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		return nil, fmt.Errorf("sim service 缺少审计写入器")
 	}
 	if deps.Identity == nil {
-		return nil, fmt.Errorf("sim service 缺少身份读取契约")
+		return nil, fmt.Errorf("sim service 缺少租户模块授权")
+	}
+	if deps.AuditAccounts == nil {
+		return nil, fmt.Errorf("sim service 缺少审计账号读取器")
 	}
 	if deps.BackendAdapters == nil {
 		return nil, fmt.Errorf("sim service 缺少隔离执行能力注册表")
@@ -189,7 +194,7 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	}
 	return &Service{
 		store: deps.Store, ids: deps.IDs, upload: deps.Upload, storage: deps.Storage,
-		files: deps.FileService, audit: deps.Audit, identity: deps.Identity, wsHub: deps.WSHub, bus: deps.EventBus,
+		files: deps.FileService, audit: deps.Audit, auditAccounts: deps.AuditAccounts, identity: deps.Identity, retainSessions: deps.RetainSessions, bus: deps.EventBus,
 		backends: deps.BackendAdapters, packageRunnerCode: runnerCode,
 		previewFrameCount:            deps.SimBackend.PreviewFrameCount,
 		previewBatchSize:             deps.SimBackend.PreviewBatchSize,
@@ -360,10 +365,10 @@ func lookupError(err error, notFound, queryFailed *apperr.Error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := apperr.As(err); ok {
-		return apperr.AsAppError(err)
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
+		return err
 	}
-	if db.IsNoRows(err) && notFound != nil {
+	if storeerr.IsMissing(err) && notFound != nil {
 		return notFound.WithCause(err)
 	}
 	if queryFailed != nil {

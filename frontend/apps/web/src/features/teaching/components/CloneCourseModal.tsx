@@ -1,4 +1,5 @@
 // CloneCourseModal统一本人课程与跨校课程库的克隆表单、校验和请求互斥。
+import { ResourceRetry } from '../../../components/ResourceState'
 import { useCallback, useMemo, useRef, useState } from 'react'
 import type { Course } from '@chaimir/api-client'
 import {
@@ -6,13 +7,13 @@ import {
   Callout,
   FormField,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Select,
   toast,
 } from '@chaimir/ui'
@@ -43,7 +44,7 @@ export function CloneCourseModal({ course, onClose, onCloned }: CloneCourseModal
   const [actionError, setActionError] = useState<string>()
   const [working, setWorking] = useState(false)
   const workingRef = useRef(false)
-  const { errors, validate } = useFormValidation(
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(
     () => ({
       name: name.trim() ? null : '请输入新课程名称',
       semester: selectedSemester ? null : '请选择本校已登记的目标学期',
@@ -53,7 +54,7 @@ export function CloneCourseModal({ course, onClose, onCloned }: CloneCourseModal
 
   /** submit校验当前输入并只发起一次克隆；失败保留已填名称。 */
   const submit = useCallback(async () => {
-    if (workingRef.current || !validate()) return
+    if (workingRef.current || !validateSubmit()) return
     workingRef.current = true
     setWorking(true)
     setActionError(undefined)
@@ -70,63 +71,63 @@ export function CloneCourseModal({ course, onClose, onCloned }: CloneCourseModal
       workingRef.current = false
       setWorking(false)
     }
-  }, [course.id, name, onCloned, selectedSemester, validate])
+  }, [course.id, name, onCloned, selectedSemester, validateSubmit])
 
   return (
-    <Modal open onOpenChange={(open) => !open && !workingRef.current && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>克隆课程</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && !workingRef.current && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>克隆课程</DialogTitle>
+          <DialogDescription>
             会复制章节课时与作业设置,不复制学生、提交与成绩。新课程为草稿状态。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody>
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef}>
           {actionError ? <Callout tone="danger">{actionError}</Callout> : null}
           <FormField label="新课程名称" htmlFor="clone-course-name" required error={errors.name}>
             <Input
               id="clone-course-name"
               value={name}
-              invalid={Boolean(errors.name)}
               disabled={working}
               onChange={(event) => setName(event.target.value)}
             />
           </FormField>
-          <FormField
-            label="目标学期"
-            htmlFor="clone-course-semester"
-            required
-            error={errors.semester}
-            helper={semesters.status === 'error'
-              ? '读取学校学期失败，可重试后继续克隆'
-              : semesters.status === 'empty'
-                ? '学校尚未登记学期'
-                : '默认匹配来源学期；没有同名学期时默认选择本校当前学期'}
-          >
-            <Select
-              id="clone-course-semester"
-              options={semesterOptions}
-              value={semesterId}
-              placeholder={semesters.status === 'empty' ? '请先登记学期' : '请选择目标学期'}
-              disabled={working || semesters.status === 'loading' || semesterOptions.length === 0}
-              invalid={Boolean(errors.semester)}
-              onValueChange={setSemesterChoice}
-              onBlur={() => validate(['semester'])}
-            />
+          <div className="flex flex-col gap-1.5">
+            <FormField
+              label="目标学期"
+              htmlFor="clone-course-semester"
+              required
+              error={errors.semester}
+              helper={semesters.status === 'error'
+                ? '读取学校学期失败，可重试后继续克隆'
+                : semesters.status === 'empty'
+                  ? '学校尚未登记学期'
+                  : '默认匹配来源学期；没有同名学期时默认选择本校当前学期'}
+            >
+              <Select
+                id="clone-course-semester"
+                options={semesterOptions}
+                value={semesterId}
+                placeholder={semesters.status === 'empty' ? '请先登记学期' : '请选择目标学期'}
+                disabled={working || semesters.status === 'loading' || semesterOptions.length === 0}
+                onValueChange={setSemesterChoice}
+                onBlur={() => validate(['semester'])}
+              />
+            </FormField>
             {semesters.status === 'error' ? (
-              <Button variant="ghost" size="sm" onClick={semesters.reload}>重新读取学期</Button>
+              <ResourceRetry resource={semesters} variant="ghost" size="sm">重新读取学期</ResourceRetry>
             ) : null}
-          </FormField>
-        </ModalBody>
-        <ModalFooter>
+          </div>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" disabled={working} onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" loading={working} onClick={() => void submit()}>
             确认克隆
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

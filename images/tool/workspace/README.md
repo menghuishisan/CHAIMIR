@@ -9,5 +9,8 @@
 
 ## command / args 语义
 
+- `write <workspace> <path> <expected>` 从 stdin 接收原始字节。`expected` 为 `new` 时用同目录硬链接发布，仅允许新建。更新时传入原文件的 SHA-256，临时文件完成后核对原内容再原子替换。冲突返回 `workspace_file_conflict`。
+
+- `unpack <workspace> <path>` 恢复文件和新目录，保留挂载根目录和已有目录的属主与权限。文件解包失败时返回错误。
 - `run <workspace> <workdir>` 只从 stdin 接收原始脚本,在非学生容器的私有 `/tmp` 中执行并清理;不接受脚本文件路径,不得在学生入口调用。文件、终端、归档入口清除根 `.chaimir-init-script` 私有保留条目,保留其他工作区数据。
-- `clean <workspace>` 供首次启动、暂停/快照恢复和平台自检在非学生容器中显式清理精确根副本;失败时不得开放工作台。
+- `prepare <workspace>` 供首次启动、暂停或快照恢复和平台自检在非学生容器中清理精确根副本，并在实际卷的独立临时目录复用条件写入自检。准备失败不得开放工作台。

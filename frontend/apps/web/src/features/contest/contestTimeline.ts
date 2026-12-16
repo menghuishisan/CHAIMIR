@@ -1,4 +1,6 @@
 import { ContestStatus } from '@chaimir/api-client'
+import { calendarDayDiff } from '../../utils/dateInput.ts'
+import { formatDotDate } from '../../utils/formatters.ts'
 
 /** 计算赛程用到的赛事字段 */
 export interface TimelineContest {
@@ -96,15 +98,7 @@ function durationText(from: Date, to: Date): string {
   const minutes = Math.max(1, Math.ceil(ms / 60_000))
   if (minutes < 60) return `${minutes} 分钟`
   if (ms < 86_400_000) return `${Math.floor(minutes / 60)} 小时`
-  const fromDay = new Date(from.getFullYear(), from.getMonth(), from.getDate()).getTime()
-  const toDay = new Date(to.getFullYear(), to.getMonth(), to.getDate()).getTime()
-  return `${Math.round((toDay - fromDay) / 86_400_000)} 天`
-}
-
-/** dotDate 把日期写成 2026.11.15 */
-function dotDate(date: Date): string {
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return `${date.getFullYear()}.${pad(date.getMonth() + 1)}.${pad(date.getDate())}`
+  return `${calendarDayDiff(from, to)} 天`
 }
 
 /**
@@ -142,7 +136,7 @@ export function contestTimeHint(contest: TimelineContest, now: Date = new Date()
     case ContestStatus.ENDED:
     case ContestStatus.ARCHIVED: {
       const end = ms(contest.end_at)
-      return end === undefined ? undefined : `${dotDate(new Date(end))} 结束`
+      return end === undefined ? undefined : `${formatDotDate(contest.end_at)} 结束`
     }
     default:
       return undefined

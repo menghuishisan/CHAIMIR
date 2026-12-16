@@ -8,11 +8,11 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/pkg/privacy"
 )
 
 var (
-	phoneRe      = regexp.MustCompile(`^1[3-9]\d{9}$`)
 	tenantCodeRe = regexp.MustCompile(`^[a-z][a-z0-9-]{1,30}[a-z0-9]$`)
 	emailRe      = regexp.MustCompile(`^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$`)
 )
@@ -29,7 +29,7 @@ func refreshReplayReason(status int16, expireAt, now time.Time) string {
 
 // ValidatePhone 校验国内高校场景使用的中国大陆手机号。
 func ValidatePhone(phone string) error {
-	if !phoneRe.MatchString(strings.TrimSpace(phone)) {
+	if _, ok := privacy.NormalizePhone(phone); !ok {
 		return apperr.ErrIdentityInvalidPhone
 	}
 	return nil
@@ -144,16 +144,4 @@ func EnsureTenantCanLogin(tenant Tenant, now time.Time) error {
 		return apperr.ErrIdentityTenantExpired
 	}
 	return nil
-}
-
-// ValidateBaseIdentity 校验基础身份取值,角色契约映射由 service 边界负责。
-func ValidateBaseIdentity(baseIdentity int16) error {
-	switch baseIdentity {
-	case BaseIdentityTeacher:
-		return nil
-	case BaseIdentityStudent:
-		return nil
-	default:
-		return apperr.ErrIdentityBaseRoleInvalid
-	}
 }

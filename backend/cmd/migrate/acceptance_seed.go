@@ -177,7 +177,11 @@ func seedAcceptance(ctx context.Context, cfg *config.AcceptanceSeedConfig) error
 	if err != nil {
 		return err
 	}
-	materialRefs.FoundryVersion = platformRuntimeImageVersion(cfg.Sandbox, "evm-foundry")
+	runtimes, err := platformRuntimeVersions(ctx, database, cfg.Sandbox)
+	if err != nil {
+		return err
+	}
+	materialRefs.FoundryVersion = runtimes["evm-foundry"].version
 	env, err := prepareAcceptanceEnvironments(ctx, database, cfg.Sandbox, materialRefs)
 	if err != nil {
 		return err
@@ -1156,9 +1160,9 @@ func ensureAcceptanceAccount(ctx context.Context, database *db.DB, tenantID int6
 	}
 	return database.WithTenantTxID(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `
-			INSERT INTO account (id,tenant_id,phone_enc,phone_hash,password_hash,name,base_identity,status,must_change_pwd,activated_at,is_school_admin,no,org_unit_id,title)
-VALUES ($1,$2,$3,$4,$5,$6,$7::smallint,2,false,now(),$8,$9,$10,CASE WHEN $7::smallint=2 THEN $11::text END)
-ON CONFLICT (id) DO UPDATE SET phone_enc=EXCLUDED.phone_enc,phone_hash=EXCLUDED.phone_hash,password_hash=EXCLUDED.password_hash,name=EXCLUDED.name,base_identity=EXCLUDED.base_identity,status=EXCLUDED.status,must_change_pwd=EXCLUDED.must_change_pwd,activated_at=EXCLUDED.activated_at,is_school_admin=EXCLUDED.is_school_admin,no=EXCLUDED.no,org_unit_id=EXCLUDED.org_unit_id,title=EXCLUDED.title`,
+			INSERT INTO account (id,tenant_id,phone_enc,phone_hash,password_hash,name,base_identity,status,must_change_pwd,is_school_admin,no,org_unit_id,title)
+VALUES ($1,$2,$3,$4,$5,$6,$7::smallint,2,false,$8,$9,$10,CASE WHEN $7::smallint=2 THEN $11::text END)
+ON CONFLICT (id) DO UPDATE SET phone_enc=EXCLUDED.phone_enc,phone_hash=EXCLUDED.phone_hash,password_hash=EXCLUDED.password_hash,name=EXCLUDED.name,base_identity=EXCLUDED.base_identity,status=EXCLUDED.status,must_change_pwd=EXCLUDED.must_change_pwd,is_school_admin=EXCLUDED.is_school_admin,no=EXCLUDED.no,org_unit_id=EXCLUDED.org_unit_id,title=EXCLUDED.title`,
 			account.ID, tenantID, phoneEnc, phoneHash, passwordHash, account.Name, account.BaseIdentity, slices.Contains(account.Roles, contracts.RoleNumSchoolAdmin), account.No, account.OrgID, pgtypex.Text(account.Title))
 		return err
 	})

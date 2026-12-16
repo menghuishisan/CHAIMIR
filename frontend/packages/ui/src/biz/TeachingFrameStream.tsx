@@ -14,17 +14,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown } from 'lucide-react'
 import { cn } from '../lib/cn'
 import { Icon } from '../lib/icon'
-import { useReducedMotion } from '../hooks/useReducedMotion'
+import { useReducedMotion } from '../hooks/useMediaQuery'
 import { Checkbox } from '../components/Checkbox'
-import { frameStreamEntries, type FrameStreamEntry } from './frameStream'
+import type { FrameStreamEntry } from './frameStream'
 import { ElementList } from './patterns/ElementList'
-import type { TeachingFrame } from '@chaimir/sim-sdk'
 
 /** 判定「已在底部」的容差:浏览器缩放与分数像素会让 scrollTop 差几个像素 */
 const BOTTOM_SLACK = 24
 
 export interface TeachingFrameStreamProps {
-  frame: TeachingFrame
+  entries: FrameStreamEntry[]
   selectedElementId?: string
   /** 元素选择回调;不传则条目只读(如公开回放) */
   onSelectElement?: (elementId: string) => void
@@ -50,7 +49,7 @@ function groupByTick(entries: FrameStreamEntry[]): TickGroup[] {
 
 /** TeachingFrameStream 右侧事件流:一帧里的消息与调用按时刻分组的时间序清单 */
 export function TeachingFrameStream({
-  frame,
+  entries,
   selectedElementId,
   onSelectElement,
   className,
@@ -62,7 +61,6 @@ export function TeachingFrameStream({
   // 停止跟随那一刻的条数:之后新增多少条就是「跳到最新」要提示的数量
   const [pausedAtCount, setPausedAtCount] = useState(0)
 
-  const entries = useMemo(() => frameStreamEntries(frame), [frame])
   const adverseCount = useMemo(() => entries.filter((entry) => entry.adverse).length, [entries])
   const visible = useMemo(
     () => (adverseOnly ? entries.filter((entry) => entry.adverse) : entries),
@@ -140,7 +138,7 @@ export function TeachingFrameStream({
               type="button"
               onClick={() => setFollowing(true)}
               // pressable 已含颜色过渡契约(theme.css),不再叠加 transition-colors
-              className="pressable pointer-events-auto flex items-center gap-1.5 rounded-full border border-accent bg-dark-elevated px-3 py-1 text-xs text-on-dark shadow-lg hover:bg-dark-surface focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+              className="pressable pointer-events-auto flex items-center gap-1.5 rounded-full border border-accent bg-dark-elevated px-3 py-1 text-xs text-on-dark shadow-lg hover:bg-dark-surface"
             >
               <Icon icon={ArrowDown} size="xs" className="text-accent" />
               跳到最新({pending})

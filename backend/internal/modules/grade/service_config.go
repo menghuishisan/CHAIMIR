@@ -3,12 +3,13 @@ package grade
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 
@@ -223,7 +224,7 @@ func mapGradeConfigErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := apperr.As(err); ok {
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
 		return err
 	}
 	return apperr.ErrGradeConfigInvalid.WithCause(err)

@@ -5,9 +5,9 @@ import (
 	"regexp"
 	"strings"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
 	"chaimir/pkg/jsonvalue"
 )

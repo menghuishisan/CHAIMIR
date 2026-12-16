@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,7 +21,6 @@ import (
 	platformk8s "chaimir/internal/platform/k8s"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/limitio"
 	"chaimir/pkg/terminal"
 
 	corev1 "k8s.io/api/core/v1"
@@ -540,22 +538,8 @@ func metricsUnavailableError(err error) error {
 
 // Exec 在沙箱容器中执行受控命令,stdout/stderr 分别受配置上限约束。
 func (o *K8sOrchestrator) Exec(ctx context.Context, namespace, container string, command []string, stdin []byte, tty bool) ([]byte, []byte, error) {
-	if o.cfg.ExecOutputMaxBytes <= 0 {
-		return nil, nil, fmt.Errorf("SANDBOX_EXEC_OUTPUT_MAX_BYTES 未配置")
-	}
 	podName, containerName := splitExecTarget(container)
-	stdout := limitio.NewBuffer(o.cfg.ExecOutputMaxBytes)
-	stderr := limitio.NewBuffer(o.cfg.ExecOutputMaxBytes)
-	err := o.client.Exec(ctx, namespace, podName, containerName, command, execInputReader(stdin), stdout, stderr, tty)
-	return stdout.Bytes(), stderr.Bytes(), err
-}
-
-// execInputReader 把可选 stdin 转为真正的 io.Reader,避免把带类型的 nil 传给 client-go exec。
-func execInputReader(stdin []byte) io.Reader {
-	if stdin == nil {
-		return nil
-	}
-	return bytes.NewReader(stdin)
+	return o.client.Exec(ctx, namespace, podName, containerName, command, stdin, tty, o.cfg.ExecOutputMaxBytes)
 }
 
 // ExecStream 在沙箱容器中执行交互式命令并透传标准流。
@@ -1449,18 +1433,20 @@ func (o *K8sOrchestrator) controlPlaneIngressPolicy(sb Sandbox, name, role strin
 	}
 }
 
-// allowSandboxPodLinkPolicies 仅为 adapter_spec.network_rules 声明的 Pod 访问生成 ingress/egress 放行。
+// allowSandboxPodLinkPolicies 为冻结的运行时与私有执行容器连接生成 ingress/egress 放行。
 func (o *K8sOrchestrator) allowSandboxPodLinkPolicies(plan CreateSandboxPlan) []*netv1.NetworkPolicy {
 	var policies []*netv1.NetworkPolicy
+	rules := slices.Clone(plan.PrivateLinks)
 	for _, runtimePlan := range plan.Runtimes {
-		for _, rule := range runtimePlan.Runtime.AdapterSpec.NetworkRules {
-			ports := networkPolicyPortsForRefs(rule.Ports)
-			// deny-all 同时限制入站和出站,因此显式互通需要为源 Pod 出站和目标 Pod 入站各建一条策略。
-			policies = append(policies,
-				sandboxPodIngressPolicy(plan, rule, ports),
-				sandboxPodEgressPolicy(plan, rule, ports),
-			)
-		}
+		rules = append(rules, runtimePlan.Runtime.AdapterSpec.NetworkRules...)
+	}
+	for _, rule := range rules {
+		ports := networkPolicyPortsForRefs(rule.Ports)
+		// deny-all 同时限制入站和出站,因此显式互通需要为源 Pod 出站和目标 Pod 入站各建一条策略。
+		policies = append(policies,
+			sandboxPodIngressPolicy(plan, rule, ports),
+			sandboxPodEgressPolicy(plan, rule, ports),
+		)
 	}
 	return policies
 }
@@ -1795,17 +1781,7 @@ func createPodsInStartupOrder(plan CreateSandboxPlan, pods []*corev1.Pod, create
 func podGroupForPlan(plan CreateSandboxPlan) []workload.PodSpec {
 	var pods []workload.PodSpec
 	for _, runtimePlan := range plan.Runtimes {
-		items := runtimePodSpecs(runtimePlan)
-		for itemIndex := range items {
-			for containerIndex := range items[itemIndex].Containers {
-				container := &items[itemIndex].Containers[containerIndex]
-				if container.Name == runtimePlan.Runtime.AdapterSpec.RuntimeContainer.Name && container.ImageURL == "" {
-					container.ImageURL = runtimePlan.Image.ImageURL
-				}
-			}
-		}
-
-		pods = append(pods, items...)
+		pods = append(pods, runtimePodSpecs(runtimePlan)...)
 	}
 	workspacePods := podTopologyForAdapter(plan.Workspace.adapter())
 	if len(workspacePods) > 0 {
@@ -1816,8 +1792,14 @@ func podGroupForPlan(plan CreateSandboxPlan) []workload.PodSpec {
 
 // runtimePodSpecs 返回带实例前缀的运行时 Pod 拓扑,确保未编译的自检计划也不会回退到共享 sandbox 名称。
 func runtimePodSpecs(plan RuntimePlan) []workload.PodSpec {
-	pods := podTopologyForAdapter(plan.Runtime.AdapterSpec)
+	adapter := plan.Runtime.AdapterSpec
+	adapter.RuntimeContainer.ImageURL = plan.Image.ImageURL
+	pods := podTopologyForAdapter(adapter)
 	for i := range pods {
+		pods[i].InitContainers = slices.Clone(pods[i].InitContainers)
+		for j, component := range pods[i].InitContainers {
+			pods[i].InitContainers[j] = runtimeInitComponent(component, plan.Image.ImageURL)
+		}
 		pods[i].Name = runtimePodName(plan.InstanceCode, pods[i].Name)
 	}
 	return pods
@@ -1867,13 +1849,11 @@ func (o *K8sOrchestrator) podFromSpec(plan CreateSandboxPlan, spec workload.PodS
 	}
 	containers := make([]corev1.Container, 0, len(spec.Containers))
 	for _, container := range spec.Containers {
-		image := container.ImageURL
-
-		containers = append(containers, o.containerFromRuntime(container, image, adapter))
+		containers = append(containers, o.containerFromRuntime(container, adapter))
 	}
 	initContainers := make([]corev1.Container, 0, len(spec.InitContainers))
 	for _, container := range spec.InitContainers {
-		initContainers = append(initContainers, o.containerFromRuntime(container, container.ImageURL, adapter))
+		initContainers = append(initContainers, o.containerFromRuntime(container, adapter))
 	}
 	automount := false
 	enableServiceLinks := false
@@ -1953,13 +1933,10 @@ func applySandboxVolumeAffinity(sb Sandbox, pod *corev1.Pod) {
 }
 
 // containerFromRuntime 构造运行时或 infra sidecar 容器。
-func (o *K8sOrchestrator) containerFromRuntime(spec workload.ComponentSpec, image string, adapter AdapterSpec) corev1.Container {
-	if image == "" {
-		image = spec.ImageURL
-	}
+func (o *K8sOrchestrator) containerFromRuntime(spec workload.ComponentSpec, adapter AdapterSpec) corev1.Container {
 	return corev1.Container{
 		Name:            spec.Name,
-		Image:           image,
+		Image:           spec.ImageURL,
 		ImagePullPolicy: corev1.PullIfNotPresent,
 		Command:         spec.Command,
 		Args:            spec.Args,

@@ -10,7 +10,7 @@
 import { BookOpen, Braces, Trophy } from 'lucide-react'
 import { Icon } from '@chaimir/ui'
 import { AuthBrandMark, SchoolBrandLine } from '../../components/AuthBrand'
-import { useTenantBrand } from '../../features/identity/useTenantBrand'
+import type { TenantBrand } from '@chaimir/api-client'
 
 /** 平台能力点:三条对应三位一体(教学 · 实验 · 竞赛),与首页宣传口径同源 */
 const FEATURES = [
@@ -20,16 +20,14 @@ const FEATURES = [
 ] as const
 
 /**
- * AuthIntro 渲染品牌锁定组合与平台介绍;内容自足,不接受任何入参。
- * 对所有认证页可见(登录/忘记密码/入驻申请/激活/SSO 共享),路由切换时不重新渲染。
+ * AuthIntro 渲染品牌与平台介绍，学校品牌由认证壳提供。
+ * 对所有认证页可见(登录/忘记密码/入驻申请/激活/SSO 共享),路由切换时不重新挂载。
  * 学校私有部署会在品牌区下方多一行学校身份 —— 那台部署只服务这一所学校。
  * 与右区表单垂直居中对齐(justify-center),建立视觉锚点。
  */
-export function AuthIntro() {
-  const brand = useTenantBrand()
-
+export function AuthIntro({ brand }: { brand?: TenantBrand }) {
   return (
-    <section className="auth-intro-glow relative hidden basis-3/5 flex-col justify-center px-16 pb-16 pt-12 lg:flex">
+    <aside aria-label="平台介绍" className="auth-intro-glow relative hidden basis-3/5 flex-col justify-center px-16 pb-16 pt-12 lg:flex">
       {/* 品牌锁定组合(规范 §1.3:移到内容区最上方,与整体垂直居中配合) */}
       <div className="mb-12 space-y-5">
         <AuthBrandMark large />
@@ -42,14 +40,14 @@ export function AuthIntro() {
 
       {/* 大标题 + 价值主张:合并为一个视觉单元,垂直间距收紧 */}
       <div className="max-w-2xl space-y-6">
-        <h1
+        <p
           className="font-display text-6xl font-normal leading-tight text-on-dark animate-develop"
           style={{ animationDelay: 'calc(var(--t-stagger) * 2)' }}
         >
           从课堂，
           <br />
           到链上实战
-        </h1>
+        </p>
         <p
           className="max-w-xl text-lg leading-relaxed text-on-dark-sub animate-rise"
           style={{ animationDelay: 'calc(var(--t-stagger) * 3)' }}
@@ -78,6 +76,6 @@ export function AuthIntro() {
           </li>
         ))}
       </ul>
-    </section>
+    </aside>
   )
 }

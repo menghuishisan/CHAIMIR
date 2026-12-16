@@ -40,6 +40,15 @@ type ExperimentDTO struct {
 	UpdatedAt       time.Time                 `json:"updated_at"`
 }
 
+// ExperimentScoreSnapshotDTO 是实验实例得分查询的响应。
+type ExperimentScoreSnapshotDTO struct {
+	TenantID     int64   `json:"tenant_id"`
+	ExperimentID int64   `json:"experiment_id"`
+	InstanceID   int64   `json:"instance_id"`
+	StudentID    int64   `json:"student_id"`
+	Score        float64 `json:"score"`
+}
+
 // TeacherComponentConfigDTO 是教师读取实验定义时的安全投影,不暴露编译快照中的镜像和适配器细节。
 type TeacherComponentConfigDTO struct {
 	Envs        []TeacherEnvComponentDTO `json:"envs"`
@@ -161,14 +170,6 @@ type InstanceDTO struct {
 	Stages         []StageDTO      `json:"stages,omitempty"`
 }
 
-// SandboxToolDTO 是工作台展示的沙箱工具入口。
-type SandboxToolDTO struct {
-	Code     string `json:"code"`
-	Kind     int16  `json:"kind"`
-	Endpoint string `json:"endpoint"`
-	Status   int16  `json:"status"`
-}
-
 // CheckpointDTO 是工作台展示的检查点状态。
 type CheckpointDTO struct {
 	ID            string         `json:"id"`
@@ -202,13 +203,6 @@ type JudgeCheckpointRequest struct {
 	CodeHash       string         `json:"code_hash"`
 	ExtraInput     map[string]any `json:"extra_input"`
 	BindingOutput  map[string]any `json:"binding_output"`
-}
-
-// ReportUploadRequest 是 API 边界读取报告文件后交给服务层的受控输入。
-type ReportUploadRequest struct {
-	FileName    string
-	ContentType string
-	Content     []byte
 }
 
 // GradeReportRequest 是教师批改实验报告的请求。

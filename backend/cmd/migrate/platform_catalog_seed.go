@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -83,17 +84,19 @@ type platformJudgerManifest struct {
 	Build                              map[string]any                `json:"build"`
 	SupplyChain                        map[string]any                `json:"supply_chain"`
 	Judger                             struct {
-		Type                string                `json:"type"`
-		RuntimeCode         string                `json:"runtime_code"`
-		GenesisRef          string                `json:"genesis_ref"`
-		Command             []string              `json:"command"`
-		SidecarCommand      []string              `json:"sidecar_command"`
-		ExecTarget          string                `json:"exec_target"`
-		Env                 []workload.EnvVarSpec `json:"env"`
-		SuiteArchiveName    string                `json:"suite_archive_name"`
-		Modes               []string              `json:"modes"`
-		OutputContract      map[string]any        `json:"output_contract"`
-		LeaksExpectedValues bool                  `json:"leaks_expected_values"`
+		Type                string                           `json:"type"`
+		RuntimeSelftest     *toolManifestSelftestCommand     `json:"runtime_selftest"`
+		RuntimeBinding      *contracts.SandboxRuntimeBinding `json:"runtime_binding"`
+		RuntimeCode         string                           `json:"runtime_code"`
+		GenesisRef          string                           `json:"genesis_ref"`
+		Command             []string                         `json:"command"`
+		SidecarCommand      []string                         `json:"sidecar_command"`
+		ExecTarget          string                           `json:"exec_target"`
+		Env                 []workload.EnvVarSpec            `json:"env"`
+		SuiteArchiveName    string                           `json:"suite_archive_name"`
+		Modes               []string                         `json:"modes"`
+		OutputContract      map[string]any                   `json:"output_contract"`
+		LeaksExpectedValues bool                             `json:"leaks_expected_values"`
 	} `json:"judger"`
 	Security  toolManifestSecurity  `json:"security"`
 	Selftest  map[string]any        `json:"selftest"`
@@ -290,7 +293,7 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 			if !archiveProven {
 				reason = "平台私有归档能力镜像缺少不可变证明"
 			} else {
-				adapterSpec, err = genericRuntimeAdapterSpec(m, imageURL, archiveImage, sandboxConfig)
+				adapterSpec, err = genericRuntimeAdapterSpec(m, archiveImage, sandboxConfig)
 				if err != nil {
 					return fmt.Errorf("生成运行时 %s 适配器失败: %w", m.Name, err)
 				}
@@ -321,25 +324,25 @@ func syncPlatformRuntime(ctx context.Context, tx pgx.Tx, root string, sandboxCon
 		if err != nil {
 			return err
 		}
-		if err := execJSON(ctx, tx, `INSERT INTO runtime (id,code,name,eco,adapter_level,adapter_spec,capability_impl,execution_digest,status)
+		if err := tx.QueryRow(ctx, `INSERT INTO runtime (id,code,name,eco,adapter_level,adapter_spec,capability_impl,execution_digest,status)
 VALUES ($1,$2,$3,$4,$5,$6,$7,decode($8::text,'hex'),$9)
 ON CONFLICT (code) DO UPDATE SET name=EXCLUDED.name,eco=EXCLUDED.eco,adapter_level=EXCLUDED.adapter_level,adapter_spec=EXCLUDED.adapter_spec,capability_impl=EXCLUDED.capability_impl,execution_digest=EXCLUDED.execution_digest,
-status=CASE WHEN runtime.execution_digest IS DISTINCT FROM EXCLUDED.execution_digest THEN EXCLUDED.status ELSE runtime.status END`,
-			runtimeID, m.Name, m.Description, m.Runtime.Eco, m.Runtime.AdapterLevel, spec, capabilityImpl, executionDigest, status); err != nil {
+status=CASE WHEN runtime.execution_digest IS DISTINCT FROM EXCLUDED.execution_digest THEN EXCLUDED.status ELSE runtime.status END RETURNING id`,
+			runtimeID, m.Name, m.Description, m.Runtime.Eco, m.Runtime.AdapterLevel, spec, capabilityImpl, executionDigest, status).Scan(&runtimeID); err != nil {
 			return fmt.Errorf("同步运行时 %s 失败: %w", m.Name, err)
 		}
 		if !proven {
 			continue
 		}
-		imageID := platformCatalogRuntimeImageID(m.Name, imageURL)
 		if err := execJSON(ctx, tx, `INSERT INTO runtime_image (id,runtime_id,image_url,version,status)
-VALUES ($1,$2,$3,$4,1) ON CONFLICT DO NOTHING`,
-			imageID, runtimeID, imageURL, workload.ImageDisplayVersion(imageURL)); err != nil {
+VALUES ($1,$2,$3,$4,1) ON CONFLICT (runtime_id,image_url) DO NOTHING`,
+			platformCatalogRuntimeImageID(m.Name, imageURL), runtimeID, imageURL, workload.ImageDisplayVersion(imageURL)); err != nil {
 			return fmt.Errorf("同步运行时镜像 %s 失败: %w", m.Name, err)
 		}
 		if queueSelftest {
 			if err := execJSON(ctx, tx, `INSERT INTO runtime_verification (runtime_id,image_id,execution_digest,selftest_status,selftest_detail)
-VALUES ($1,$2,decode($3::text,'hex'),1,'{"result":"queued"}') ON CONFLICT DO NOTHING`, runtimeID, imageID, executionDigest); err != nil {
+SELECT r.id,i.id,r.execution_digest,1,'{"result":"queued"}' FROM runtime r JOIN runtime_image i ON i.runtime_id=r.id
+WHERE r.id=$1 AND i.image_url=$2 AND r.status=1 AND i.status=1 ON CONFLICT DO NOTHING`, runtimeID, imageURL); err != nil {
 				return fmt.Errorf("登记运行时镜像自检 %s 失败: %w", m.Name, err)
 			}
 		}
@@ -347,7 +350,7 @@ VALUES ($1,$2,decode($3::text,'hex'),1,'{"result":"queued"}') ON CONFLICT DO NOT
 	return nil
 }
 
-// syncPlatformTools 复用已有 manifest 规范化逻辑，证明或契约缺失时明确停用。
+// syncPlatformTools 缺少镜像证明时停用对应工具，配置错误须在同步时暴露。
 func syncPlatformTools(ctx context.Context, tx pgx.Tx, root string, sandboxConfig config.SandboxConfig) error {
 	entries, err := os.ReadDir(filepath.Join(root, "tool"))
 	if err != nil {
@@ -364,27 +367,32 @@ func syncPlatformTools(ctx context.Context, tx pgx.Tx, root string, sandboxConfi
 		if strings.EqualFold(strings.TrimSpace(m.Labels["chaimir.io/exposure"]), "platform-private") {
 			continue
 		}
-		status := int16(2)
+		kind, err := toolKindFromManifest(m.Tool.Kind)
+		if err != nil {
+			return fmt.Errorf("工具 %s 类型无效: %w", m.Name, err)
+		}
+		status := sandbox.ToolStatusDisabled
 		reason := manifestBlockReason(m.SupplyChain)
 		if reason == "" {
 			reason = "镜像证明尚未通过平台门禁"
 		}
 		resource := map[string]any{"disabled_reason": reason}
 		if imageURL, proven := sandboxConfig.AttestedImage(m.Image); proven && manifestDeployable(m.SupplyChain) {
-			kind, kindErr := toolKindFromManifest(m.Tool.Kind)
-			if kindErr == nil {
-				if generated, generateErr := toolResourceSpecFromManifest(sandboxConfig, m, imageURL, kind); generateErr == nil {
-					resource, status = generated, toolStatusFromManifest(m)
-				} else {
-					resource = map[string]any{"disabled_reason": "工具工作负载声明不符合当前契约"}
-				}
+			generated, err := toolResourceSpecFromManifest(sandboxConfig, m, imageURL, kind)
+			switch {
+			case errors.Is(err, errComponentImageUnavailable):
+				resource["disabled_reason"] = err.Error()
+			case err != nil:
+				return fmt.Errorf("生成工具 %s 工作负载失败: %w", m.Name, err)
+			default:
+				resource, status = generated, sandbox.ToolStatusAvailable
 			}
 		}
 		resourceJSON, err := json.Marshal(resource)
 		if err != nil {
 			return err
 		}
-		if err := execJSON(ctx, tx, `INSERT INTO tool (id,code,name,kind,eco_tags,resource_spec,status) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (code) DO UPDATE SET name=EXCLUDED.name,kind=EXCLUDED.kind,eco_tags=EXCLUDED.eco_tags,resource_spec=EXCLUDED.resource_spec,status=EXCLUDED.status`, platformCatalogToolID(m.Name), m.Name, manifestDisplayName(m), toolKindOrDisabled(m), m.Tool.EcoTags, resourceJSON, status); err != nil {
+		if err := execJSON(ctx, tx, `INSERT INTO tool (id,code,name,kind,eco_tags,resource_spec,status) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (code) DO UPDATE SET name=EXCLUDED.name,kind=EXCLUDED.kind,eco_tags=EXCLUDED.eco_tags,resource_spec=EXCLUDED.resource_spec,status=EXCLUDED.status`, platformCatalogToolID(m.Name), m.Name, manifestDisplayName(m), kind, m.Tool.EcoTags, resourceJSON, status); err != nil {
 			return fmt.Errorf("同步工具 %s 失败: %w", m.Name, err)
 		}
 	}
@@ -457,28 +465,33 @@ func infraResourceSpecFromManifest(sandboxConfig config.SandboxConfig, manifest 
 	return spec, nil
 }
 
-// platformManifestSelftestCommand 取清单 selftest.commands 的第一条命令作为自检与预拉取命令;
-// 没有声明时返回空,结构不合法或带空参数时报错。
 func platformManifestSelftestCommand(raw map[string]any) ([]string, error) {
-	commandsRaw, ok := raw["commands"]
-	if !ok {
+	checks, err := manifestChecks(raw)
+	if err != nil || len(checks) == 0 {
+		return nil, err
+	}
+	return slices.Clone(checks[0].Command), nil
+}
+
+// behavioral 脚本只供 CI 使用，不进入平台执行命令。
+func manifestChecks(raw map[string]any) ([]toolManifestSelftestCommand, error) {
+	if raw["commands"] == nil {
 		return nil, nil
 	}
-	data, err := json.Marshal(commandsRaw)
+	data, err := json.Marshal(raw["commands"])
 	if err != nil {
-		return nil, fmt.Errorf("编码 selftest.commands 失败: %w", err)
+		return nil, err
 	}
-	var commands []toolManifestSelftestCommand
-	if err := jsonvalue.Decode(data, &commands); err != nil {
+	var checks []toolManifestSelftestCommand
+	if err := jsonvalue.DecodeKnownFields(data, &checks); err != nil {
 		return nil, fmt.Errorf("selftest.commands 结构非法: %w", err)
 	}
-	if len(commands) == 0 {
-		return nil, nil
+	for _, check := range checks {
+		if strings.TrimSpace(check.Name) == "" || !workload.ValidCommand(check.Command) {
+			return nil, fmt.Errorf("selftest.commands 命令无效")
+		}
 	}
-	if !workload.ValidCommand(commands[0].Command) {
-		return nil, fmt.Errorf("selftest.commands 首条命令无效")
-	}
-	return slices.Clone(commands[0].Command), nil
+	return checks, nil
 }
 
 // secretEnvFromManifest 将 manifest 的密钥需求转换为受控 SecretKeyRef 声明。
@@ -507,16 +520,6 @@ func secretEnvFromManifest(requirements []manifestSecretRequirement, component s
 	return out, nil
 }
 
-// toolKindOrDisabled 取清单声明的工具类型;认不出时该工具按停用写入(调用处写明停用原因),
-// 但 kind 列仍要一个合法取值,记为命令行工具。
-func toolKindOrDisabled(m toolManifest) int16 {
-	kind, err := toolKindFromManifest(m.Tool.Kind)
-	if err != nil {
-		return contracts.SandboxToolKindCommand
-	}
-	return kind
-}
-
 // syncPlatformJudgers 通过 M2 唯一编译器冻结平台判题器环境，绝不在迁移中手写快照。
 func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sandboxConfig config.SandboxConfig) error {
 	entries, err := os.ReadDir(filepath.Join(root, "judger"))
@@ -533,6 +536,10 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 		resource      judge.JudgerResourceSpec
 	}
 	store := sandbox.NewStore(database)
+	runtimes, err := platformRuntimeVersions(ctx, database, sandboxConfig)
+	if err != nil {
+		return err
+	}
 	var items []catalogJudger
 	genesisRefs := map[string]string{}
 	for _, entry := range entries {
@@ -553,17 +560,14 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 			return fmt.Errorf("判题器 %s 已声明不可部署,必须先完成安全替代实现", m.Name)
 		}
 		resource := judge.JudgerResourceSpec{}
-		composition, execution, resourceErr := platformJudgerResourceSpec(sandboxConfig, m, imageURL)
+		composition, execution, resourceErr := platformJudgerResourceSpec(runtimes, m, imageURL)
 		if resourceErr != nil {
 			return fmt.Errorf("生成判题器 %s 执行契约失败: %w", m.Name, resourceErr)
 		}
 		// 未就绪记录仅在唯一快照的 Spec 保留声明,无摘要时不得执行。
 		resource = execution
 		if proven {
-			pending, readyErr := pendingJudgerRuntime(ctx, database, composition.Runtimes)
-			if readyErr != nil {
-				return fmt.Errorf("读取判题器 %s 运行时状态失败: %w", m.Name, readyErr)
-			}
+			pending := runtimes.pending(composition.Runtimes)
 			if pending == "" {
 				snapshot, compileErr := sandbox.CompilePlatformSandboxComposition(ctx, store, sandboxConfig, composition, execution.CompositionSnapshot.PrivateSidecars)
 				if compileErr != nil {
@@ -586,7 +590,7 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 		resource: judge.JudgerResourceSpec{},
 	})
 	onchainResource := judge.JudgerResourceSpec{}
-	onchainComposition := contracts.SandboxCompositionSpec{ID: "judge:onchain-assert", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: platformRuntimeImageVersion(sandboxConfig, "evm-foundry")}}, AccessProfile: contracts.SandboxAccessJudgePrivate}
+	onchainComposition := contracts.SandboxCompositionSpec{ID: "judge:onchain-assert", Runtimes: []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: "evm-foundry", ImageVersion: runtimes["evm-foundry"].version}}, AccessProfile: contracts.SandboxAccessJudgePrivate}
 	genesisRef := strings.TrimSpace(genesisRefs["testcase-evm"])
 	if genesisRef == "" {
 		return fmt.Errorf("onchain-assert 缺少 testcase-evm manifest 的 genesis_ref")
@@ -596,11 +600,7 @@ func syncPlatformJudgers(ctx context.Context, database *db.DB, root string, sand
 		GenesisRef:          genesisRef, MaxRetries: 1,
 		DisabledReason: "判题环境尚未准备完成",
 	}
-	pending, err := pendingJudgerRuntime(ctx, database, onchainComposition.Runtimes)
-	if err != nil {
-		return fmt.Errorf("读取链上断言运行时状态失败: %w", err)
-	}
-	if pending == "" {
+	if runtimes.pending(onchainComposition.Runtimes) == "" {
 		snapshot, compileErr := sandbox.CompilePlatformSandboxComposition(ctx, store, sandboxConfig, onchainComposition, nil)
 		if compileErr != nil {
 			return fmt.Errorf("编译链上断言组合快照失败: %w", compileErr)
@@ -636,30 +636,49 @@ ON CONFLICT (code) DO UPDATE SET
 	})
 }
 
-// pendingJudgerRuntime 返回首个待自检的链实例。零链组合可以直接编译。
-func pendingJudgerRuntime(ctx context.Context, database *db.DB, runtimes []contracts.CompositionRuntimeRef) (string, error) {
-	if len(runtimes) == 0 {
-		return "", nil
-	}
-	var pending string
+type runtimeVersions map[string]runtimeVersion
+
+type runtimeVersion struct {
+	version string
+	ready   bool
+}
+
+// 同一地址可能已由管理员登记。版本必须取自已保存的记录，不能重新推算。
+func platformRuntimeVersions(ctx context.Context, database *db.DB, cfg config.SandboxConfig) (runtimeVersions, error) {
+	versions := make(runtimeVersions)
 	err := database.WithPrivilegedModuleTx(ctx, "sandbox", func(ctx context.Context, tx pgx.Tx) error {
-		for _, runtime := range runtimes {
-			var ready bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runtime r JOIN runtime_image i ON i.runtime_id=r.id AND i.status=1 JOIN runtime_verification v ON (v.runtime_id,v.image_id,v.execution_digest)=(r.id,i.id,r.execution_digest) WHERE r.code=$1 AND i.version=$2 AND r.status=1 AND v.selftest_status=2)`, runtime.Code, runtime.ImageVersion).Scan(&ready); err != nil {
+		rows, err := tx.Query(ctx, `SELECT r.code, i.image_url, i.version, r.status=1 AND i.status=1 AND i.selftest_status=2
+FROM runtime r JOIN runtime_image_readiness i ON i.runtime_id=r.id WHERE i.image_url=ANY($1::text[])`, cfg.AdmittedImageURLs())
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var code, url string
+			var item runtimeVersion
+			if err := rows.Scan(&code, &url, &item.version, &item.ready); err != nil {
 				return err
 			}
-			if !ready {
-				pending = runtime.Code
-				break
+			if selected, ok := cfg.AttestedImage("runtime/" + code); ok && selected == url {
+				versions[code] = item
 			}
 		}
-		return nil
+		return rows.Err()
 	})
-	return pending, err
+	return versions, err
+}
+
+func (versions runtimeVersions) pending(refs []contracts.CompositionRuntimeRef) string {
+	for _, ref := range refs {
+		if !versions[ref.Code].ready {
+			return ref.Code
+		}
+	}
+	return ""
 }
 
 // platformJudgerResourceSpec 把判题器 manifest 转成待编译的组合声明和受控执行策略。
-func platformJudgerResourceSpec(sandboxConfig config.SandboxConfig, manifest platformJudgerManifest, imageURL string) (contracts.SandboxCompositionSpec, judge.JudgerResourceSpec, error) {
+func platformJudgerResourceSpec(runtimes runtimeVersions, manifest platformJudgerManifest, imageURL string) (contracts.SandboxCompositionSpec, judge.JudgerResourceSpec, error) {
 	if strings.TrimSpace(manifest.Judger.Type) == "" {
 		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("manifest 未声明 judger.type")
 	}
@@ -670,12 +689,20 @@ func platformJudgerResourceSpec(sandboxConfig config.SandboxConfig, manifest pla
 	if !workload.ValidNonShellCommand(manifest.Judger.SidecarCommand) {
 		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("manifest 未声明有效 judger.sidecar_command")
 	}
-	prepullCommand, err := platformManifestSelftestCommand(manifest.Selftest)
+	checks, err := manifestChecks(manifest.Selftest)
 	if err != nil {
-		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("判题器预拉取自检命令无效: %w", err)
+		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, err
 	}
-	if len(prepullCommand) == 0 {
+	if len(checks) == 0 {
 		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("判题器必须声明 selftest.commands")
+	}
+	prepullCommand := slices.Clone(checks[0].Command)
+	binding, probe := manifest.Judger.RuntimeBinding, manifest.Judger.RuntimeSelftest
+	if (binding == nil) != (probe == nil) || binding != nil && (runtimeCode == "" || binding.RuntimeInstance != "source-chain" || strings.TrimSpace(probe.Name) == "" || !workload.ValidCommand(probe.Command)) {
+		return contracts.SandboxCompositionSpec{}, judge.JudgerResourceSpec{}, fmt.Errorf("judger.runtime_binding 必须与具名运行时和 runtime_selftest 一起声明")
+	}
+	if probe != nil {
+		checks = append(checks, *probe)
 	}
 	genesisRef := strings.TrimSpace(manifest.Judger.GenesisRef)
 	if (genesisRef == "") != (runtimeCode == "") {
@@ -698,6 +725,7 @@ func platformJudgerResourceSpec(sandboxConfig config.SandboxConfig, manifest pla
 	}
 	readOnly := manifest.Security.ReadOnlyRootFilesystem
 	component := contracts.SandboxPrivateSidecarSpec{
+		RuntimeBinding:         manifest.Judger.RuntimeBinding,
 		Name:                   manifest.Name,
 		ImageURL:               imageURL,
 		Command:                append([]string(nil), manifest.Judger.SidecarCommand...),
@@ -713,7 +741,7 @@ func platformJudgerResourceSpec(sandboxConfig config.SandboxConfig, manifest pla
 	}
 	composition := contracts.SandboxCompositionSpec{ID: "judge:" + manifest.Name, AccessProfile: contracts.SandboxAccessJudgePrivate}
 	if runtimeCode != "" {
-		composition.Runtimes = []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: runtimeCode, ImageVersion: platformRuntimeImageVersion(sandboxConfig, runtimeCode)}}
+		composition.Runtimes = []contracts.CompositionRuntimeRef{{InstanceCode: "source-chain", Code: runtimeCode, ImageVersion: runtimes[runtimeCode].version}}
 	}
 	return composition, judge.JudgerResourceSpec{
 		CompositionSnapshot: contracts.SandboxCompositionSnapshot{Spec: composition, PrivateSidecars: []contracts.SandboxPrivateSidecarSpec{component}},
@@ -722,7 +750,7 @@ func platformJudgerResourceSpec(sandboxConfig config.SandboxConfig, manifest pla
 		ExecTarget:          execTarget,
 		MaxRetries:          1,
 		SuiteArchiveName:    suiteName,
-		Selftest:            manifest.Selftest,
+		Selftest:            map[string]any{"commands": checks},
 	}, nil
 }
 

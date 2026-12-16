@@ -4,27 +4,18 @@ package pagex
 import "math"
 
 // maxPage 保证任意规范化 page/size 计算出的 SQL int32 offset 不会溢出。
-const maxPage = math.MaxInt32 / maxSize
+const maxPage = math.MaxInt32 / MaxSize
 
 // Normalize 按公开分页契约补默认值并限制 SQL 分页范围。
-func Normalize(page, size int) (int, int) {
+func Normalize[T ~int | ~int32 | ~int64](page, size T) (int, int) {
 	if page <= 0 {
 		page = defaultPage
 	}
 	if size <= 0 {
 		size = defaultSize
 	}
-	if size > maxSize {
-		size = maxSize
-	}
-	if page > maxPage {
-		page = maxPage
-	}
-	return page, size
+	return int(min(page, maxPage)), int(min(size, MaxSize))
 }
-
-// MaximumSize 返回平台统一单页上限,供内部批处理复用同一分页口径。
-func MaximumSize() int { return maxSize }
 
 // Int32 将规范化分页参数安全收窄为 sqlc 使用的 int32 类型。
 func Int32(page, size int) (int32, int32) {

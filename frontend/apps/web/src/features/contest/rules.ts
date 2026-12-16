@@ -18,6 +18,10 @@ export function canManageContest(contest: Pick<Contest, 'organizer_id'>, account
   return contest.organizer_id === account.id || account.roles.includes(UserRole.SCHOOL_ADMIN)
 }
 
+export function shouldRefreshContest(status: ContestStatus): boolean {
+  return status === ContestStatus.SIGNUP || isContestAnswerable(status) || status === ContestStatus.ENDED
+}
+
 /** 进行中和封榜期均可提交;封榜只影响榜单的公开更新。 */
 export function isContestAnswerable(status: ContestStatus): boolean {
   return status === ContestStatus.RUNNING || status === ContestStatus.FROZEN

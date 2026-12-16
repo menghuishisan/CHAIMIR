@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
 	"chaimir/pkg/snowflake"
 )
@@ -334,7 +334,7 @@ func (s *Service) GetTenantByPlatform(ctx context.Context, tenantID int64) (Tena
 		row = item
 		return nil
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return TenantDTO{}, apperr.ErrNotFound.WithCause(err)
 		}
 		return TenantDTO{}, apperr.ErrInternal.WithCause(err)
@@ -411,7 +411,7 @@ func Bootstrap(ctx context.Context, store Store, ids snowflake.Generator, deploy
 			}
 			return nil
 		}
-		if !db.IsNoRows(err) {
+		if !storeerr.IsMissing(err) {
 			return err
 		}
 		// 私有化初始化直接创建学校租户,不经过 SaaS 入驻申请状态机。
@@ -441,7 +441,6 @@ func Bootstrap(ctx context.Context, store Store, ids snowflake.Generator, deploy
 			BaseIdentity:  BaseIdentityTeacher,
 			Status:        AccountStatusActive,
 			MustChangePwd: true,
-			ActivatedAt:   new(timex.Now()),
 			IsSchoolAdmin: true,
 		}); err != nil {
 			return err
@@ -532,13 +531,6 @@ func validateBootstrapConfig(cfg config.BootstrapConfig) error {
 		return err
 	}
 	return nil
-}
-
-// ptrTime 返回时间指针,用于明确表达账号已激活时间字段。
-//
-//go:fix inline
-func ptrTime(t time.Time) *time.Time {
-	return new(t)
 }
 
 // activationExpireAt 计算激活码配置化过期时间。

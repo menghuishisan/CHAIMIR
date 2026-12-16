@@ -122,7 +122,7 @@ export function DashboardKeyFigures({ dashboard }: { dashboard: Dashboard }) {
 interface AttentionItem {
   key: string
   label: string
-  resource: Pick<AsyncResourceState<number>, 'status' | 'data' | 'error' | 'reload'>
+  resource: Pick<AsyncResourceState<number>, 'status' | 'data' | 'error' | 'reload' | 'retrying'>
   to: string
 }
 
@@ -144,7 +144,7 @@ export function DashboardAttention({ items }: { items: AttentionItem[] }) {
             <li key={key} className="rounded-lg bg-surface shadow-xs transition-shadow duration-fast hover:shadow-sm">
               <Link
                 to={to}
-                className={cn('group flex items-center justify-between gap-3 rounded-lg p-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent', !failed && 'h-full')}
+                className={cn('group flex items-center justify-between gap-3 rounded-lg p-4', !failed && 'h-full')}
               >
                 <div className="min-w-0" aria-busy={loading || undefined}>
                   <span className="block text-sm text-ink-sub">{label}</span>

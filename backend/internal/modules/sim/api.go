@@ -2,18 +2,19 @@
 package sim
 
 import (
+	"context"
 	"errors"
 	"io"
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
 	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/upload"
 	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 
 	"github.com/gin-gonic/gin"
 )
@@ -28,17 +29,17 @@ var simPackageMultipartValues = map[string]struct{}{
 }
 
 // RegisterRoutes 注册仿真引擎 HTTP 与 WebSocket API。
-func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.IdentityService) error {
+func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.AccountRoleReader, hub *ws.Hub) error {
 	if r == nil {
 		return apperr.ErrHTTPRouterMissing
 	}
-	if svc == nil {
+	if svc == nil || roles == nil || hub == nil {
 		return apperr.ErrHTTPServiceMissing
 	}
 	if authn == nil {
 		return apperr.ErrHTTPAuthMissing
 	}
-	api := simAPI{svc: svc}
+	api := simAPI{hub: hub, svc: svc}
 	g := r.Group("/api/v1/sim")
 	api.registerPublicRoutes(g)
 	api.registerUserRoutes(g.Group("", authn.Middleware(contracts.TenantModuleSim), auth.RequireTenantAnyRole(roles, contracts.RoleStudent, contracts.RoleTeacher, contracts.RoleSchoolAdmin)))
@@ -50,6 +51,7 @@ func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles cont
 }
 
 type simAPI struct {
+	hub *ws.Hub
 	svc *Service
 }
 
@@ -97,11 +99,11 @@ func (a simAPI) listPackages(c *gin.Context) {
 	if !ok {
 		return
 	}
-	mine, err := mineFlagFromQuery(c.Query("mine"))
-	if err != nil {
-		response.Fail(c, err)
+	mineFilter, ok := httpx.QueryBool(c, "mine")
+	if !ok {
 		return
 	}
+	mine := mineFilter != nil && *mineFilter
 	status, err := packageListStatus(c.Query("status"), mine)
 	if err != nil {
 		response.Fail(c, err)
@@ -178,7 +180,7 @@ func (a simAPI) listReviews(c *gin.Context) {
 		return
 	}
 	items, total, p, s, facets, err := a.svc.ListReviews(c.Request.Context(), result, page, size)
-	httpx.WritePageWithFacets(c, items, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, items, total, p, s, facets, err)
 }
 
 func (a simAPI) approveReview(c *gin.Context) {
@@ -264,17 +266,7 @@ func (a simAPI) destroySession(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tenantID, ok := auth.CurrentServiceTenantID(c)
-	if !ok {
-		return
-	}
-	sourceRef, ok := auth.ServiceSourceRefFromContext(c.Request.Context())
-	if !ok {
-		response.Fail(c, apperr.ErrServiceUnauthorized)
-		return
-	}
-	err := a.svc.DestroySession(c.Request.Context(), contracts.SimDestroySessionRequest{TenantID: tenantID, SessionID: id, SourceRef: sourceRef})
-	httpx.Write(c, struct{}{}, err)
+	httpx.Write(c, struct{}{}, a.svc.destroySession(c.Request.Context(), id))
 }
 
 func (a simAPI) recycleSessions(c *gin.Context) {
@@ -326,12 +318,8 @@ func (a simAPI) streamSession(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if a.svc.wsHub == nil {
-		response.Fail(c, apperr.ErrSimBackendComputeUnavailable)
-		return
-	}
-	if err := a.svc.wsHub.ServeInteractive(c.Writer, c.Request, func(conn *ws.Conn) error {
-		return a.svc.ServeBackendStream(conn.Context(), conn, current.TenantID, current.AccountID, id)
+	if err := a.hub.ServeInteractive(c.Writer, c.Request, func(conn *ws.Conn) error {
+		return a.svc.serveBackendStream(conn.Context(), streamSocket{conn}, current.TenantID, current.AccountID, id)
 	}); err != nil {
 		response.Fail(c, apperr.ErrSimBackendComputeUnavailable.WithCause(err))
 	}
@@ -424,3 +412,19 @@ func currentPlatformIdentity(c *gin.Context) (tenant.Identity, bool) {
 	}
 	return id, true
 }
+
+type streamSocket struct {
+	conn *ws.Conn
+}
+
+func (s streamSocket) bind(tenantID, accountID int64, scope string) error {
+	return s.conn.BindSession(s.conn.Context(), ws.SessionKey{TenantID: tenantID, AccountID: accountID, Scope: scope})
+}
+
+func (s streamSocket) read(ctx context.Context) (BackendClientMessage, error) {
+	var msg BackendClientMessage
+	err := s.conn.ReadJSONContext(ctx, &msg)
+	return msg, err
+}
+
+func (s streamSocket) send(frame BackendStreamMessage) error { return s.conn.SendJSON(frame) }

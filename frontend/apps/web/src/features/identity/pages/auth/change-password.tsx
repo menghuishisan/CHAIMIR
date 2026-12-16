@@ -2,6 +2,7 @@
 // 必须先完成改密才能进入功能区(RoleGuard 会把此类会话统一拦到本页)。
 // 校验在 blur 就近进行;完成后跳转登录时暂存的角色入口。
 
+import { AUTH_PATHS } from '../../../../utils/roleRouting'
 import React, { useCallback, useId, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { api } from '../../../../app/api'
@@ -20,7 +21,6 @@ import {
   AuthFormError,
   AuthFormBrand,
   AuthHeading,
-  AuthPanel,
   AuthQuietAction,
   AuthSubmit,
   AuthTextField,
@@ -46,7 +46,7 @@ export default function ChangePasswordPage() {
   const [oldPassword, setOldPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     old: passwordRequiredError(oldPassword, '请输入当前密码'),
     new: newPasswordError(newPassword, oldPassword),
     confirm: confirmPasswordError(confirmPassword, newPassword, '新密码'),
@@ -58,7 +58,7 @@ export default function ChangePasswordPage() {
   const handleSubmit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
 
       setSubmitting(true)
       setFormError(null)
@@ -72,7 +72,7 @@ export default function ChangePasswordPage() {
         setSubmitting(false)
       }
     },
-    [navigate, newPassword, oldPassword, validate],
+    [navigate, newPassword, oldPassword, validateSubmit],
   )
 
   /** handleLogout 尽力吊销服务端会话,并始终清除本地凭证返回登录页 */
@@ -86,14 +86,14 @@ export default function ChangePasswordPage() {
       })
     } finally {
       clearLoginTokens()
-      navigate('/auth/login', { replace: true })
+      navigate(AUTH_PATHS.schoolLogin, { replace: true })
     }
   }, [navigate])
 
   return (
-    <AuthPanel>
+    <>
       <AuthFormBrand />
-      <form className="w-full max-w-sm" onSubmit={handleSubmit} noValidate>
+      <form ref={validationRef} className="w-full max-w-sm" onSubmit={handleSubmit} noValidate>
         <AuthHeading
           title="先把初始密码改掉"
           description="初始密码由学校或平台下发,别人可能知道。改成只有你知道的密码后即可进入平台。"
@@ -139,6 +139,6 @@ export default function ChangePasswordPage() {
 
         <AuthQuietAction onClick={handleLogout}>退出登录</AuthQuietAction>
       </form>
-    </AuthPanel>
+    </>
   )
 }

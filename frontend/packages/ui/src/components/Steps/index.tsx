@@ -106,7 +106,7 @@ function StepWrapper({
       type="button"
       onClick={onSelect}
       aria-label={label}
-      className="flex items-center gap-2 rounded-md text-left transition-opacity duration-fast hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+      className="flex items-center gap-2 rounded-md text-left transition-opacity duration-fast hover:opacity-80"
     >
       {children}
     </button>

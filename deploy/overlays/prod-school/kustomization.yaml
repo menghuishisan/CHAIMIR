@@ -17,6 +17,11 @@ resources:
 components:
   - ../../components/middleware
 
+# 滚动替换一个带固定节点号的副本时，另一副本继续接收请求。
+replicas:
+  - name: chaimir-backend
+    count: 2
+
 # 私有化密钥由统一 ExternalSecret 组件从学校配置的密钥提供方同步。
 
 # 私有化形态:school 单租户 + 关平台层。

@@ -7,12 +7,12 @@ import {
   Badge,
   Button,
   Callout,
-  Modal,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Skeleton,
   StatusIndicator,
   toast,
@@ -148,24 +148,24 @@ function TeamDetail({ team, onChanged }: { team: ContestTeam; onChanged: () => v
         <p className="text-sm text-ink-sub">队长可以提前锁定队伍;开赛时系统也会自动锁定。</p>
       )}
 
-      <Modal open={confirmOpen} onOpenChange={setConfirmOpen}>
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>锁定「{team.name}」?</ModalTitle>
-            <ModalDescription>
+      <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>锁定「{team.name}」?</DialogTitle>
+            <DialogDescription>
               现在队里有 {team.members.length} 人。锁定后不能再加入新成员,邀请码随之失效;开赛时系统也会自动锁定。
-            </ModalDescription>
-          </ModalHeader>
-          <ModalFooter>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
             <Button variant="outline" onClick={() => setConfirmOpen(false)}>
               先不锁定
             </Button>
             <Button variant="danger" loading={locking} onClick={() => void lockTeam()}>
               锁定队伍
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

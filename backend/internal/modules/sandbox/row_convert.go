@@ -12,7 +12,6 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/jsonvalue"
 )
@@ -138,7 +137,7 @@ func compositionPrepullFromValues(targetKey, compositionDigest string, status in
 		DesiredNodes:      desiredNodes,
 		ReadyNodes:        readyNodes,
 		Detail:            jsonx.RawMessage(detail),
-		StartedAt:         timex.FromTimestamptz(startedAt),
+		StartedAt:         pgtypex.FromTimestamptz(startedAt),
 	}, nil
 }
 
@@ -194,7 +193,7 @@ func sandboxFromRow(row sqlcgen.Sandbox, compositionSnapshot []byte, sharedAccou
 		Phase:                 row.Phase,
 		Status:                row.Status,
 		PreparationOutcome:    pgtypex.Int2Value(row.PreparationOutcome),
-		PreparationFinishedAt: timex.FromTimestamptz(row.PreparationFinishedAt),
+		PreparationFinishedAt: pgtypex.FromTimestamptz(row.PreparationFinishedAt),
 		SnapshotEnabled:       row.SnapshotEnabled,
 		CodeStorageKey:        row.CodeStorageKey,
 		CodeHash:              codeHash,
@@ -205,15 +204,15 @@ func sandboxFromRow(row sqlcgen.Sandbox, compositionSnapshot []byte, sharedAccou
 		InitScriptRef:         pgtypex.TextValue(row.InitScriptRef),
 		SnapshotRef:           pgtypex.TextValue(row.SnapshotRef),
 		SnapshotDomains:       domains,
-		SnapshotCreatedAt:     timex.FromTimestamptz(row.SnapshotCreatedAt),
-		SnapshotExpireAt:      timex.FromTimestamptz(row.SnapshotExpireAt),
-		KeepAliveUntil:        timex.FromTimestamptz(row.KeepAliveUntil),
-		LastActiveAt:          timex.FromTimestamptz(row.LastActiveAt),
-		ExpireAt:              timex.FromTimestamptz(row.ExpireAt),
-		CreatedAt:             timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:             timex.FromTimestamptz(row.UpdatedAt),
+		SnapshotCreatedAt:     pgtypex.FromTimestamptz(row.SnapshotCreatedAt),
+		SnapshotExpireAt:      pgtypex.FromTimestamptz(row.SnapshotExpireAt),
+		KeepAliveUntil:        pgtypex.FromTimestamptz(row.KeepAliveUntil),
+		LastActiveAt:          pgtypex.FromTimestamptz(row.LastActiveAt),
+		ExpireAt:              pgtypex.FromTimestamptz(row.ExpireAt),
+		CreatedAt:             pgtypex.FromTimestamptz(row.CreatedAt),
+		UpdatedAt:             pgtypex.FromTimestamptz(row.UpdatedAt),
 		resourceLeaseToken:    row.ResourceLeaseToken,
-		resourceLeaseUntil:    timex.FromTimestamptz(row.ResourceLeaseUntil),
+		resourceLeaseUntil:    pgtypex.FromTimestamptz(row.ResourceLeaseUntil),
 	}, nil
 }
 
@@ -237,7 +236,7 @@ func sandboxLifecycleOutbox(row sqlcgen.CreateSandboxLifecycleOutboxRow) (Sandbo
 	if err != nil {
 		return SandboxLifecycleOutbox{}, err
 	}
-	return SandboxLifecycleOutbox{ID: row.ID, TenantID: row.TenantID, SandboxID: row.SandboxID, SourceRef: row.SourceRef, ScopeRef: row.ScopeRef, Reason: row.Reason, TraceID: row.TraceID, EventType: eventType, OccurredAt: timex.FromTimestamptz(row.OccurredAt), Status: row.Status, RetryCount: row.RetryCount, LastError: pgtypex.TextValue(row.LastError), LeaseToken: row.LeaseToken, LeaseUntil: timex.FromTimestamptz(row.LeaseUntil)}, nil
+	return SandboxLifecycleOutbox{ID: row.ID, TenantID: row.TenantID, SandboxID: row.SandboxID, SourceRef: row.SourceRef, ScopeRef: row.ScopeRef, Reason: row.Reason, TraceID: row.TraceID, EventType: eventType, OccurredAt: pgtypex.FromTimestamptz(row.OccurredAt), Status: row.Status, RetryCount: row.RetryCount, LastError: pgtypex.TextValue(row.LastError), LeaseToken: row.LeaseToken, LeaseUntil: pgtypex.FromTimestamptz(row.LeaseUntil)}, nil
 }
 
 // toolResourceSpecFromJSON 解析已入库工具 WorkloadSpec,失败时显式交给调用链处理。

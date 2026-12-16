@@ -50,7 +50,6 @@ export function WizardBasicStep({ draft, courses, errors, onChange }: WizardBasi
           <Input
             id="wizard-name"
             value={draft.name}
-            invalid={Boolean(errors.name)}
             onChange={(event) => onChange({ name: event.target.value })}
           />
         </FormField>
@@ -65,7 +64,6 @@ export function WizardBasicStep({ draft, courses, errors, onChange }: WizardBasi
             id="wizard-description"
             value={draft.description}
             rows={4}
-            invalid={Boolean(errors.description)}
             onChange={(event) => onChange({ description: event.target.value })}
           />
         </FormField>
@@ -79,7 +77,7 @@ export function WizardBasicStep({ draft, courses, errors, onChange }: WizardBasi
           />
         </FormField>
 
-        <FormField label="完成方式" required>
+        <FormField group label="完成方式" required>
           <SegmentedControl
             aria-label="实验完成方式"
             options={[
@@ -113,7 +111,6 @@ export function WizardBasicStep({ draft, courses, errors, onChange }: WizardBasi
                 type="number"
                 min="2"
                 value={String(draft.group_config.size)}
-                invalid={Boolean(errors.groupSize)}
                 onChange={(event) =>
                   onChange({
                     group_config: { ...draft.group_config, size: Number(event.target.value) || 0 },

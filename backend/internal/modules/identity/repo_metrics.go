@@ -7,12 +7,11 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/modules/identity/internal/sqlcgen"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
 )
 
 // ReadAlertMetrics 只读取本模块自有表。
 func (t *txStore) ReadAlertMetrics(ctx context.Context, q contracts.AlertMetricQuery) (map[string]float64, error) {
-	row, err := t.q.CountLoginFailures(ctx, sqlcgen.CountLoginFailuresParams{TenantID: pgtypex.Int8(q.TenantID), CreatedAt: timex.RequiredTimestamptz(q.From), CreatedAt_2: timex.RequiredTimestamptz(q.To)})
+	row, err := t.q.CountLoginFailures(ctx, sqlcgen.CountLoginFailuresParams{TenantID: pgtypex.Int8(q.TenantID), CreatedAt: pgtypex.RequiredTimestamptz(q.From), CreatedAt_2: pgtypex.RequiredTimestamptz(q.To)})
 	if err != nil {
 		return nil, err
 	}

@@ -56,7 +56,6 @@ type CreateAccountInput struct {
 	BaseIdentity  int16
 	Status        int16
 	MustChangePwd bool
-	ActivatedAt   *time.Time
 	IsSchoolAdmin bool
 	Profile       *CreateProfileInput
 }

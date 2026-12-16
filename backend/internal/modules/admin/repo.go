@@ -6,24 +6,12 @@ import (
 	"fmt"
 	"time"
 
-	"chaimir/internal/contracts"
 	"chaimir/internal/modules/admin/internal/sqlcgen"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
 
 	"github.com/jackc/pgx/v5"
 )
-
-// roleReader 定义 M9 service 层复用的角色查询契约。
-type roleReader interface {
-	// HasRole 判断账号是否具备指定角色。
-	HasRole(ctx context.Context, accountID int64, role string) (bool, error)
-}
-
-// accountReader 批量解析本校账号姓名(审计操作人)。
-type accountReader interface {
-	BatchGetAccounts(ctx context.Context, tenantID int64, accountIDs []int64) ([]contracts.AccountInfo, error)
-}
 
 // Store 定义 M9 service 使用的持久化入口。
 type Store interface {

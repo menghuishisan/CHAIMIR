@@ -26,10 +26,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 
 ROOT = Path(__file__).resolve().parents[2]
-RUNTIME_CODES = (
-    "bitcoin", "cosmos", "edu-chain", "evm-besu", "evm-foundry", "evm-geth", "evm-hardhat", "evm-history",
-    "fabric", "fisco-bcos", "move-aptos", "move-sui", "near", "op-geth", "solana", "substrate",
-)
+RUNTIME_CODES = tuple(sorted(p.parent.name for p in (ROOT / "images/runtime").glob("*/manifest.yaml")))
 INFRA = runpy.run_path(str(Path(__file__).with_name("database-bootstrap.py")))
 run, require, unused_port = (INFRA[name] for name in ("run", "require", "unused_port"))
 
@@ -106,98 +103,34 @@ def wait_for(label, check, timeout=30):
     raise RuntimeError("Business acceptance timed out: " + label)
 
 
-def verify_local_runtime_attestation(cfg, proof_path, cosign_image, evidence_dir):
-    proof_path = proof_path.resolve(strict=True)
-    proof = json.loads(proof_path.read_text(encoding="utf-8-sig"))
-
-    def evidence_file(name):
-        require(isinstance(name, str) and Path(name).name == name,
-                "Local runtime proof must reference files in its evidence directory")
-        return (proof_path.parent / name).resolve(strict=True)
-
-    payload_path = evidence_file(proof["payload"])
-    signature_path = evidence_file(proof["signature"])
-    public_key_path = evidence_file(proof["public_key"])
-    report_path = evidence_file(proof["trivy_report"])
-    payload = json.loads(payload_path.read_text(encoding="utf-8-sig"))
-    report_bytes = report_path.read_bytes()
-    report = json.loads(report_bytes.decode("utf-8-sig"))
-    image_url = proof["image_url"]
-    digest = proof["digest"]
-    expected_prefix = cfg["IMAGE_REGISTRY"].rstrip("/") + "/runtime/evm-foundry@"
-    require(image_url == expected_prefix + digest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest),
-            "Local runtime proof does not identify the exact configured evm-foundry image")
-    require(payload.get("image_url") == image_url and payload.get("digest") == digest and
-            payload.get("trivy_report_sha256") == "sha256:" + hashlib.sha256(report_bytes).hexdigest(),
-            "Signed local runtime statement does not bind the image and current Trivy report")
-    require(report.get("ArtifactName") == proof.get("build_tag") and
-            (report.get("Metadata") or {}).get("ImageID") == digest,
-            "Trivy report does not identify the exact locally built runtime digest")
-    results = report.get("Results") or []
-    high_critical = sum(1 for result in results for item in result.get("Vulnerabilities") or []
-                        if str(item.get("Severity", "")).upper() in ("HIGH", "CRITICAL"))
-    secrets_found = sum(len(result.get("Secrets") or []) for result in results)
-    misconfigurations = sum(len(result.get("Misconfigurations") or []) for result in results)
-    require(results and high_critical == 0 and secrets_found == 0 and misconfigurations == 0,
-            "Local runtime Trivy evidence does not pass the required vulnerability, secret and configuration gates")
-
-    docker = ("docker", "--host", "npipe:////./pipe/dockerDesktopLinuxEngine" if os.name == "nt"
-              else "unix:///var/run/docker.sock")
-    mount = "type=bind,source=" + proof_path.parent.resolve().as_posix() + ",target=/proof,readonly"
-    verified = subprocess.run([
-        *docker, "run", "--rm", "--network", "none", "--read-only", "--cap-drop=ALL",
-        "--security-opt=no-new-privileges", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
-        "--mount", mount, "--env", "HOME=/tmp", "--entrypoint", "cosign", cosign_image,
-        "verify-blob", "--insecure-ignore-tlog", "--key", "/proof/" + public_key_path.name,
-        "--signature", "/proof/" + signature_path.name, "/proof/" + payload_path.name,
-    ], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
-    require(verified.returncode == 0,
-            "Local evm-foundry candidate signature verification failed: " + verified.stderr[-800:])
-
-    attestations = json.loads(cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"])
-    require(isinstance(attestations, list), "Platform image attestations must be a JSON array")
-    repository = cfg["IMAGE_REGISTRY"].rstrip("/") + "/runtime/evm-foundry@"
-    attestations = [item for item in attestations
-                    if not str(item.get("image_url", "")).startswith(repository)]
-    attestations.append({"image_url": image_url, "digest": digest,
-                         "cosign_verified": True, "trivy_status": "passed"})
-    cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"] = json.dumps(attestations, separators=(",", ":"))
-    proof["verification"] = {"cosign": "passed", "transparency_log": "not_used_for_ephemeral_local_key",
-                             "trivy": "passed",
-                             "high_critical": high_critical, "secrets": secrets_found,
-                             "misconfigurations": misconfigurations,
-                             "trivy_version": (report.get("Trivy") or {}).get("Version")}
-    (evidence_dir / "local-runtime-attestation-verification.json").write_text(
-        json.dumps({key: proof[key] for key in ("image_url", "digest", "build_tag", "verification")},
-                   ensure_ascii=False, indent=2), encoding="utf-8")
-    return proof["build_tag"]
+def admitted_images(cfg, candidates=None):
+    registry = cfg["IMAGE_REGISTRY"].rstrip("/") + "/"
+    images = {}
+    if candidates is None:
+        candidates = json.loads(cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"])
+    for proof in candidates:
+        if not isinstance(proof, dict):
+            raise ValueError("Invalid platform image proof")
+        url = proof.get("image_url")
+        repository, _, digest = url.partition("@") if isinstance(url, str) else ("", "", "")
+        if (repository.startswith(registry) and repository != registry and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                and digest == proof.get("digest") and proof.get("cosign_verified") is True
+                and str(proof.get("trivy_status")).lower() == "passed"):
+            images.setdefault(repository.removeprefix(registry), url)
+    return images
 
 
 def add_candidate_image_attestations(cfg, attestations_path, evidence_dir):
     candidates = json.loads(attestations_path.read_text(encoding="utf-8-sig"))
     if not isinstance(candidates, list) or not candidates:
         raise ValueError("Candidate image attestation file must contain a non-empty JSON array")
-
-    registry = cfg["IMAGE_REGISTRY"].rstrip("/")
-    repositories = set()
-    for proof in candidates:
-        image_url = proof.get("image_url", "") if isinstance(proof, dict) else ""
-        digest = proof.get("digest", "") if isinstance(proof, dict) else ""
-        repository, separator, image_digest = image_url.partition("@")
-        if (not separator or not repository.startswith(registry + "/") or
-                not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or image_digest != digest or
-                proof.get("cosign_verified") is not True or
-                str(proof.get("trivy_status", "")).lower() != "passed"):
-            raise ValueError("Candidate image attestation is incomplete or does not pass the image gate")
-        repositories.add(repository + "@")
-    if len(repositories) != len(candidates):
-        raise ValueError("Candidate image attestations contain duplicate repositories")
-
-    current = json.loads(cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"])
-    current = [proof for proof in current
-               if not any(str(proof.get("image_url", "")).startswith(prefix) for prefix in repositories)]
-    cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"] = json.dumps(
-        current + candidates, separators=(",", ":"))
+    images = admitted_images(cfg, candidates)
+    if len(images) != len(candidates):
+        raise ValueError("Candidate proofs must pass admission and identify distinct repositories")
+    replaced = {url.partition("@")[0] for url in images.values()}
+    current = [proof for proof in json.loads(cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"])
+               if proof["image_url"].partition("@")[0] not in replaced]
+    cfg["PLATFORM_IMAGE_ATTESTATIONS_JSON"] = json.dumps(current + candidates, separators=(",", ":"))
     (evidence_dir / "candidate-platform-image-attestations.json").write_text(
         json.dumps(candidates, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -221,73 +154,86 @@ def disposable_runtime_mnemonic(docker, image):
     return " ".join(words)
 
 
-def ensure_runtime_selftest(cfg, http, sql, require, wait_for, platform_token, args, runtime_code=None):
-    runtime_code = runtime_code or args.runtime_selftest_code
+def ensure_runtime_selftest(cfg, http, sql, platform_token, args, runtime_code, image_url):
     request_timeout = int(cfg["HTTP_WRITE_TIMEOUT_SECONDS"])
-    digest = cfg["LOCAL_EVM_DIGEST"] if runtime_code == "evm-foundry" else next(
-        (line.split()[1] for line in (ROOT / "images/image-digests.lock").read_text(encoding="utf-8").splitlines()
-         if line.startswith("runtime/" + runtime_code + " ")), None)
-    require(bool(digest), f"No locked digest exists for runtime {runtime_code}")
-    pair = sql("SELECT r.id::text || ':' || i.id::text || '|' || i.image_url "
+    rows = sql("SELECT json_build_array(r.id::text,i.id::text,i.image_url,i.version,encode(r.execution_digest,'hex')) "
                "FROM runtime r JOIN runtime_image i ON i.runtime_id=r.id "
-               f"WHERE r.code='{runtime_code}' AND i.image_url LIKE '%@{digest}' AND i.status=1")
-    require(bool(pair and "|" in pair), f"Pinned {runtime_code} image was not seeded into M2 catalog")
-    runtime_image, image_url = pair.split("|", 1)
-    runtime_id, image_id = runtime_image.split(":", 1)
+               f"WHERE r.code='{runtime_code}' AND i.status=1")
+    selected = [row for row in map(json.loads, rows.splitlines()) if row[2] == image_url]
+    require(len(selected) == 1, f"Expected one active {runtime_code} image matching the admitted digest")
+    runtime_id, image_id, _, version, execution_digest = selected[0]
     endpoint = f"/api/v1/sandbox/runtimes/{runtime_id}/images/{image_id}/selftest"
-    current = http("GET", endpoint, token=platform_token)
-    if current["selftest_status"] != 2 and current.get("detail", {}).get("result") != "running":
-        try:
-            current = http("POST", endpoint, token=platform_token, timeout=request_timeout)
-        except RuntimeError:
-            current = http("GET", endpoint, token=platform_token)
-            if current["selftest_status"] != 2 and current.get("detail", {}).get("result") != "running":
-                raise
-    if current["selftest_status"] != 2:
-        current = wait_for("M2 runtime selftest API", lambda: (
-            lambda state: state if state["selftest_status"] in (2, 3) else None
-        )(http("GET", endpoint, token=platform_token)), timeout=request_timeout)
+    def completed(state):
+        if not state:
+            return None
+        require(state["execution_digest"] == execution_digest, "M2 selftest execution contract changed")
+        if platform_token is not None:
+            require((state["runtime_id"], state["image_id"]) == (runtime_id, image_id),
+                    "M2 selftest returned another runtime or image")
+        # A retest retains the previous conclusion while the new attempt is running.
+        result = state["detail"].get("result")
+        return state if (state["selftest_status"], result) in ((2, "passed"), (3, "failed")) else None
+
+    if platform_token is None:
+        # School installations have no platform login. Only the background reconciler can run the check.
+        def school_result():
+            state = sql("SELECT json_build_object('selftest_status',v.selftest_status,'runtime_status',r.status,"
+                        "'execution_digest',encode(v.execution_digest,'hex'),'detail',v.selftest_detail) "
+                        "FROM runtime_verification v JOIN runtime_readiness r ON r.id=v.runtime_id "
+                        f"AND r.execution_digest=encode(v.execution_digest,'hex') WHERE r.id={runtime_id} AND v.image_id={image_id}")
+            return completed(json.loads(state)) if state else None
+        current = wait_for(f"school catalog selftest for {runtime_code}", school_result, timeout=900)
+        endpoint = None
+    else:
+        def read():
+            return http("GET", endpoint, token=platform_token)
+
+        current = read()
+        final = completed(current)
+        if current["detail"].get("result") != "running" and (not final or final["selftest_status"] != 2):
+            try:
+                current = http("POST", endpoint, token=platform_token, timeout=request_timeout)
+            except RuntimeError:
+                current = read()
+                if current["detail"].get("result") not in ("running", "passed"):
+                    raise
+            final = completed(current)
+        current = final or wait_for("M2 runtime selftest API", lambda: completed(read()), timeout=request_timeout)
     require(current["selftest_status"] == 2 and current["runtime_status"] == 1,
-            f"M2 API did not admit the pinned {runtime_code} image after its real Kubernetes selftest")
+            f"M2 did not admit the pinned {runtime_code} image after its real Kubernetes selftest")
     (args.evidence_dir / (cfg["DEPLOY_MODE"] + "-m2-runtime-selftest-" + runtime_code + ".json")).write_text(
         json.dumps({"status": "PASS", "mode": cfg["DEPLOY_MODE"], "api": endpoint,
                     "runtime_id": runtime_id, "image_id": image_id,
-                    "image_url": image_url,
+                    "image_url": image_url, "image_version": version,
                     "execution_digest": current["execution_digest"],
                     "runtime_status": current["runtime_status"],
                     "selftest_status": current["selftest_status"],
                     "detail": {"result": current.get("detail", {}).get("result"),
                                "stage": current.get("detail", {}).get("stage")}},
                    ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"{cfg['DEPLOY_MODE']}: pinned {runtime_code} image passed the real M2 runtime selftest API", flush=True)
+    print(f"{cfg['DEPLOY_MODE']}: pinned {runtime_code} image passed the real M2 runtime selftest", flush=True)
+    return version
 
 
-def onboard(cfg, http):
-    password = cfg["BOOTSTRAP_ADMIN_PASSWORD"]
-    if cfg["DEPLOY_MODE"] == "school":
-        login = http("POST", "/api/v1/auth/login/phone", {
-            "phone": cfg["BOOTSTRAP_ADMIN_PHONE"], "password": password, "tenant_id": cfg["SCHOOL_TENANT_ID"],
-        })
-        platform_admin = None
-    else:
-        login = http("POST", "/api/v1/auth/login/platform", {
-            "username": cfg["BOOTSTRAP_PLATFORM_ADMIN_USERNAME"],
-            "password": cfg["BOOTSTRAP_PLATFORM_ADMIN_PASSWORD"],
-        })
-        platform_admin = login["access_token"]
-    admin = login["access_token"]
+def bootstrap_admin(cfg, http):
+    school = cfg["DEPLOY_MODE"] == "school"
+    password_key = "BOOTSTRAP_ADMIN_PASSWORD" if school else "BOOTSTRAP_PLATFORM_ADMIN_PASSWORD"
+    path = "/api/v1/auth/login/phone" if school else "/api/v1/auth/login/platform"
+    identity = ({"phone": cfg["BOOTSTRAP_ADMIN_PHONE"], "tenant_id": cfg["SCHOOL_TENANT_ID"]} if school
+                else {"username": cfg["BOOTSTRAP_PLATFORM_ADMIN_USERNAME"]})
+    login = http("POST", path, {**identity, "password": cfg[password_key]})
     if login.get("must_change_pwd"):
         changed_password = "Rotated!7" + secrets.token_hex(16)
         http("POST", "/api/v1/me/password", {
-            "old_password": password if cfg["DEPLOY_MODE"] == "school" else cfg["BOOTSTRAP_PLATFORM_ADMIN_PASSWORD"],
-            "new_password": changed_password,
-        }, token=admin)
-        if cfg["DEPLOY_MODE"] == "saas":
-            cfg["BOOTSTRAP_PLATFORM_ADMIN_PASSWORD"] = changed_password
-            platform_admin = http("POST", "/api/v1/auth/login/platform", {
-                "username": cfg["BOOTSTRAP_PLATFORM_ADMIN_USERNAME"],
-                "password": changed_password,
-            })["access_token"]
+            "old_password": cfg[password_key], "new_password": changed_password,
+        }, token=login["access_token"])
+        login = http("POST", path, {**identity, "password": changed_password})
+    return login["access_token"]
+
+
+def onboard(cfg, http, platform_admin):
+    password = cfg["BOOTSTRAP_ADMIN_PASSWORD"]
+    admin = platform_admin or bootstrap_admin(cfg, http)
     if cfg["DEPLOY_MODE"] == "saas":
         application = http("POST", "/api/v1/platform/applications", {
             "school_name": "真实业务验收学校", "school_type": 1, "contact_name": "验收负责人",
@@ -329,7 +275,7 @@ def onboard(cfg, http):
             "tenant_code": cfg["BOOTSTRAP_SCHOOL_TENANT_CODE"], "no": number, "password": password,
         })["access_token"])
     print(f"{cfg['DEPLOY_MODE']}: first-use organization, teacher and students created and activated through real APIs", flush=True)
-    return tokens[0], tokens[1], tokens[2], platform_admin, admin
+    return tokens[0], tokens[1], tokens[2], admin
 
 
 def verify_mode(args, host_env, base_cfg, psql, mode, tmp):
@@ -346,12 +292,12 @@ def verify_mode(args, host_env, base_cfg, psql, mode, tmp):
         cfg[f"OBJECT_STORAGE_BUCKET_{key}"] += "-" + mode + "-" + secrets.token_hex(4)
     docker = ("docker", "--host", "npipe:////./pipe/dockerDesktopLinuxEngine" if os.name == "nt"
               else "unix:///var/run/docker.sock")
-    require(args.local_runtime_build_tag is not None,
-            "M2/M3/M8 acceptance requires the verified local evm-foundry image")
-    cfg["LOCAL_EVM_IMAGE_URL"] = base_cfg["LOCAL_EVM_IMAGE_URL"]
-    cfg["LOCAL_EVM_DIGEST"] = base_cfg["LOCAL_EVM_DIGEST"]
-    cfg["CHAIMIR_EVM_DEPLOYER_MNEMONIC"] = disposable_runtime_mnemonic(
-        docker, args.local_runtime_build_tag)
+    cfg["CONTEST_AUTO_ARCHIVE_POLL_INTERVAL_SECONDS"] = "2"
+    if args.only_theory:
+        cfg.update(CONTEST_SUBMIT_RATE_LIMIT_SECONDS="2", CONTEST_FAILED_COOLDOWN_SECONDS="5")
+    else:
+        images = admitted_images(cfg)
+        cfg["CHAIMIR_EVM_DEPLOYER_MNEMONIC"] = disposable_runtime_mnemonic(docker, images["runtime/evm-foundry"])
 
     def sql(query, *, database=None):
         return run(*psql, "-XqAtw", "-h", "127.0.0.1", "-p", "5432", "-U", cfg["PG_PRIV_USER"],
@@ -372,9 +318,13 @@ def verify_mode(args, host_env, base_cfg, psql, mode, tmp):
         return result
 
     with ExitStack() as clean:
-        business = runpy.run_path(str(Path(__file__).with_name("kubernetes-business.py")))
-        backend_identity = business["prepare"](args, clean, tmp, host_env, kubectl, require,
-                                                mode, cfg["CHAIMIR_EVM_DEPLOYER_MNEMONIC"])
+        if args.only_theory:
+            isolated = runpy.run_path(str(Path(__file__).with_name("notification-delivery.py")))
+            backend_identity = isolated["isolated_kubeconfig"](tmp)
+        else:
+            business = runpy.run_path(str(Path(__file__).with_name("kubernetes-business.py")))
+            backend_identity = business["prepare"](args, clean, tmp, host_env, kubectl, require,
+                                                    mode, cfg["CHAIMIR_EVM_DEPLOYER_MNEMONIC"])
         cfg["KUBECONFIG_PATH"] = str(backend_identity)
 
         def dependency(name, image, port, credential):
@@ -558,22 +508,31 @@ def verify_mode(args, host_env, base_cfg, psql, mode, tmp):
             headers = {"Content-Type": "multipart/form-data; boundary=" + boundary}
             return exchange("POST", "/api/v1/sandbox/public-materials", body, headers, token=token, timeout=60)
 
-        teacher, student, opponent, platform_admin, school_admin = onboard(cfg, http)
+        platform_admin = bootstrap_admin(cfg, http) if mode == "saas" else None
         failures = []
         battle_session = None
         battle = None
-        if not args.only_experiment:
-            if platform_admin is not None and not args.only_theory:
-                runtime_codes = RUNTIME_CODES if args.runtime_selftest_code == "all" else (args.runtime_selftest_code,)
-                for runtime_code in runtime_codes:
-                    try:
-                        ensure_runtime_selftest(cfg, http, sql, require, wait_for, platform_admin, args, runtime_code)
-                    except Exception as error:
-                        failures.append(error)
-                        print(f"{mode}: M2 {runtime_code} runtime selftest API FAILED: {error}", flush=True)
+        versions = {}
+        if not args.only_theory:
+            if args.only_runtime_selftest:
+                codes = ([code for code in RUNTIME_CODES if "runtime/" + code in images]
+                         if args.runtime_selftest_code == "all" else [args.runtime_selftest_code])
             else:
-                if args.only_theory:
-                    require(platform_admin is None, "Focused theory acceptance requires school mode")
+                codes = ["evm-foundry"] if args.only_battle else list(business["EXPERIMENT_RUNTIMES"].values())
+            require(codes, "No admitted runtime found for selftest")
+            for code in codes:
+                try:
+                    versions[code] = ensure_runtime_selftest(cfg, http, sql, platform_admin, args, code, images["runtime/" + code])
+                except Exception as error:
+                    failures.append(error)
+                    print(f"{mode}: M2 {code} runtime selftest FAILED: {error}", flush=True)
+        if args.only_runtime_selftest:
+            if failures:
+                raise ExceptionGroup(mode + " runtime selftest failed", failures)
+            return
+        teacher, student, opponent, school_admin = onboard(cfg, http, platform_admin)
+        if not args.only_experiment:
+            if args.only_theory or platform_admin is None:
                 wait_for("native theory judger completed its real platform selftest", lambda: sql(
                     "SELECT status=1 AND selftest_status=2 FROM judger WHERE code='theory-question'") == "t", timeout=60)
                 item = http("POST", "/api/v1/content/items", {
@@ -586,13 +545,27 @@ def verify_mode(args, host_env, base_cfg, psql, mode, tmp):
                 http("POST", f"/api/v1/content/items/{item['id']}/publish", token=teacher)
                 contest = runpy.run_path(str(Path(__file__).with_name("contest-theory.py")))
                 try:
-                    result = contest["verify"](cfg, http, sql, require, wait_for, teacher, student)
+                    play = rpc = None
+                    if args.browser:
+                        command, browser_env = isolated["browser_runner"](
+                            args, clean, tmp, cfg, host_env, run, require, unused_port, wait_for, docker)
+
+                        def play(contest_id, seq):
+                            subprocess.run([*command, "theory", str(contest_id), str(seq)], env={
+                                **browser_env, "THEORY_RETRY_SECONDS": cfg["JUDGE_SUBMIT_RATE_LIMIT_SECONDS"],
+                            }, check=True, timeout=75)
+
+                    elif args.only_theory:
+                        def rpc(subject, payload):
+                            return isolated["nats_request"](nats_port, cfg["NATS_TOKEN"], subject, payload)
+
+                    result = contest["verify"](cfg, http, sql, require, wait_for, teacher, student, play, rpc, opponent if args.only_theory else None)
                     (args.evidence_dir / ("contest-theory-" + mode + ".json")).write_text(
                         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
                 except Exception as error:
                     failures.append(error)
                     print(f"{mode}: M8 theory FAILED: {error}", flush=True)
-            if not (args.only_theory or args.only_runtime_selftest):
+            if not args.only_theory:
                 battle = runpy.run_path(str(Path(__file__).with_name("contest-battle.py")))
                 try:
                     battle_session = battle["start"](cfg, http, download, sql, require, wait_for,
@@ -600,7 +573,7 @@ def verify_mode(args, host_env, base_cfg, psql, mode, tmp):
                 except Exception as error:
                     failures.append(error)
                     print(f"{mode}: M8 battle FAILED: {error}", flush=True)
-        if not (args.only_battle or args.only_theory or args.only_runtime_selftest):
+        if not (args.only_battle or args.only_theory):
             public_material = None
             try:
                 eicar = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
@@ -630,7 +603,7 @@ def verify_mode(args, host_env, base_cfg, psql, mode, tmp):
                 if public_material is None:
                     raise RuntimeError("M7 runtime material verification requires successful ClamAV archive scans")
                 business["verify"](args, cfg, http, sql, require, wait_for, teacher, student,
-                                    school_admin, kubectl, clean, backend_identity, public_material)
+                                    school_admin, opponent, kubectl, public_material, images, versions)
             except Exception as error:
                 failures.append(error)
                 print(f"{mode}: M7 FAILED: {error}", flush=True)
@@ -648,9 +621,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("migrate", type=lambda p: Path(p).resolve(strict=True))
     for name in ("server", "provisioner", "kubeconfig"):
-        parser.add_argument("--" + name, required=True, type=lambda p: Path(p).resolve(strict=True))
-    parser.add_argument("--kube-context", required=True)
-    parser.add_argument("--kind-cluster", required=True,
+        parser.add_argument("--" + name, required=name == "server", type=lambda p: Path(p).resolve(strict=True))
+    parser.add_argument("--browser", type=lambda p: Path(p).resolve(strict=True), help="Chrome executable for the theory contest")
+    parser.add_argument("--frontend-image", help="local web image for the theory contest")
+    parser.add_argument("--kube-context")
+    parser.add_argument("--kind-cluster",
                         help="Require the selected Kubernetes context to match this local Kind cluster")
     parser.add_argument("--evidence-dir", required=True, type=lambda p: Path(p).resolve())
     for name in ("nats-image", "redis-image"):
@@ -663,28 +638,40 @@ def main():
     parser.add_argument("--only-battle", action="store_true",
                         help="run the focused real M2 selftest and M8 battle flow")
     parser.add_argument("--only-theory", action="store_true",
-                        help="run the focused school-mode M8 theory contest flow")
+                        help="run native M8 theory contests without a Kubernetes cluster or runtime image")
     parser.add_argument("--only-experiment", action="store_true",
                         help="run the focused real M7 experiment flow")
     parser.add_argument("--only-runtime-selftest", action="store_true",
-                        help="run one pinned M2 runtime selftest through the platform API")
-    parser.add_argument("--runtime-selftest-code", choices=(*RUNTIME_CODES, "all"), default="evm-foundry",
-                        help="runtime tested by --only-runtime-selftest, or all locked runtime images")
-    parser.add_argument("--local-runtime-proof", type=lambda p: Path(p).resolve(strict=True),
-                        help="test-only signed proof for the locally built evm-foundry candidate")
+                        help="verify the pinned M2 runtime through the school reconciler or SaaS platform API")
+    parser.add_argument("--runtime-selftest-code", choices=(*RUNTIME_CODES, "all"), default=None,
+                        help="runtime tested by --only-runtime-selftest, or all admitted runtime images")
     parser.add_argument("--candidate-image-attestations", type=lambda p: Path(p).resolve(strict=True),
                         help="successful image-attestations-generate JSON for temporary candidate catalog seeding")
-    parser.add_argument("--local-runtime-cosign-image",
-                        default="sha256:c77247c92f4dfea851c70555738226498393e34e2f9ca83cb959e51c230e4ad7",
-                        help="local cosign image used only to verify the supplied proof")
     parser.add_argument("--openssl", default=None,
                         help="OpenSSL executable used for the disposable PostgreSQL TLS certificate")
     args = parser.parse_args()
+    if bool(args.browser) != bool(args.frontend_image) or (args.browser and not args.only_theory):
+        parser.error("browser acceptance requires --only-theory, --browser and --frontend-image together")
     selected_modes = sum((args.only_battle, args.only_theory, args.only_experiment, args.only_runtime_selftest))
     if selected_modes > 1:
         parser.error("--only-battle, --only-theory, --only-experiment and --only-runtime-selftest are mutually exclusive")
     if not (args.only_battle or args.only_theory or args.only_runtime_selftest) and not (args.clamav_image or args.clamav_address):
         parser.error("full experiment and contest acceptance requires --clamav-image or --clamav-address")
+    cluster_args = ("provisioner", "kubeconfig", "kube_context", "kind_cluster")
+    if args.only_theory:
+        if any(getattr(args, name) for name in cluster_args) or args.candidate_image_attestations:
+            parser.error("--only-theory does not use cluster or image proof inputs")
+    else:
+        missing = ["--" + name.replace("_", "-") for name in cluster_args if not getattr(args, name)]
+        if missing:
+            parser.error("cluster acceptance requires " + ", ".join(missing))
+    if args.only_battle:
+        if args.deploy_mode not in (None, ["saas"]):
+            parser.error("focused battle acceptance requires SaaS platform administration")
+        args.deploy_mode = ["saas"]
+    if args.runtime_selftest_code and not args.only_runtime_selftest:
+        parser.error("--runtime-selftest-code requires --only-runtime-selftest")
+    args.runtime_selftest_code = args.runtime_selftest_code or "evm-foundry"
     if args.openssl is None:
         args.openssl = shutil.which("openssl")
     if not args.openssl or not Path(args.openssl).is_file():
@@ -694,7 +681,7 @@ def main():
     args.evidence_dir.mkdir(parents=True, exist_ok=True)
     (args.evidence_dir / "binaries.json").write_text(json.dumps({
         name: {"path": str(getattr(args, name)), "sha256": hashlib.sha256(getattr(args, name).read_bytes()).hexdigest()}
-        for name in ("migrate", "server", "provisioner")}, indent=2), encoding="utf-8")
+        for name in ("migrate", "server", "provisioner") if getattr(args, name)}, indent=2), encoding="utf-8")
     cfg = dict(line.split("=", 1) for line in (ROOT / "deploy/config/chaimir.env").read_text(encoding="utf-8-sig").splitlines()
                if line.strip() and not line.startswith("#"))
     if args.candidate_image_attestations:
@@ -703,28 +690,11 @@ def main():
         cfg[key] = secrets.token_hex(16)
     for key in ("PG_PRIV_PASSWORD", "PG_PASSWORD"):
         cfg[key] = "Fixture!7" + secrets.token_hex(16)
-    cfg.update(PG_HOST="127.0.0.1", PG_PRIV_USER="fixture", APP_ENV="test", BOOTSTRAP_SCHOOL_TENANT_CODE="acceptance-chainlab",
+    cfg.update(PG_HOST="127.0.0.1", PG_PRIV_USER="fixture", APP_ENV="test", SNOWFLAKE_NODE_ID="0", BOOTSTRAP_SCHOOL_TENANT_CODE="acceptance-chainlab",
                BOOTSTRAP_ADMIN_NAME="bootstrap", BOOTSTRAP_ADMIN_PHONE="13800000001",
                BOOTSTRAP_ADMIN_PASSWORD="Sq!7" + secrets.token_hex(16), BOOTSTRAP_PLATFORM_ADMIN_USERNAME="bootstrap",
                BOOTSTRAP_PLATFORM_ADMIN_PASSWORD="Sq!7" + secrets.token_hex(16),
                APP_ENCRYPTION_KEY=base64.b64encode(secrets.token_bytes(32)).decode())
-    if args.local_runtime_proof is None:
-        parser.error("M2/M3/M8 acceptance requires --local-runtime-proof")
-    if args.only_battle:
-        if args.deploy_mode not in (None, ["saas"]):
-            raise SystemExit("--only-battle uses SaaS mode because runtime selftest is a platform-admin API")
-    if args.only_runtime_selftest and args.deploy_mode not in (None, ["saas"]):
-        raise SystemExit("--only-runtime-selftest uses SaaS mode because runtime selftest is a platform-admin API")
-    if args.runtime_selftest_code == "all" and not args.only_runtime_selftest:
-        parser.error("--runtime-selftest-code all requires --only-runtime-selftest")
-    if args.only_theory and args.deploy_mode not in (None, ["school"]):
-        raise SystemExit("--only-theory uses school mode because its native theory selftest is school-owned")
-    if args.local_runtime_proof is not None:
-        local_proof = json.loads(args.local_runtime_proof.read_text(encoding="utf-8-sig"))
-        cfg["LOCAL_EVM_IMAGE_URL"] = local_proof["image_url"]
-        cfg["LOCAL_EVM_DIGEST"] = local_proof["digest"]
-        args.local_runtime_build_tag = verify_local_runtime_attestation(
-            cfg, args.local_runtime_proof, args.local_runtime_cosign_image, args.evidence_dir)
     with tempfile.TemporaryDirectory(prefix="working-", dir=args.evidence_dir) as temporary, ExitStack() as clean:
         tmp = Path(temporary)
         host_env = {key: value for key, value in os.environ.items() if key.upper() in
@@ -745,7 +715,7 @@ def main():
         psql, cfg["PG_PORT"], _ = INFRA["start_postgres"](args, clean, tmp, host_env, cfg["PG_PRIV_PASSWORD"])
         cfg["OBJECT_STORAGE_ENDPOINT"] = INFRA["start_rustfs"](args, clean, tmp, host_env, cfg)
         failures = []
-        modes = args.deploy_mode or (("school",) if args.only_theory else ("school", "saas"))
+        modes = args.deploy_mode or ("school", "saas")
         for mode in modes:
             directory = tmp / mode
             directory.mkdir()

@@ -6,7 +6,7 @@ import (
 	"slices"
 
 	"chaimir/internal/contracts"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 )
 
 // ResolveContentReferences 将确切版本批量解析为同租户内容编号。

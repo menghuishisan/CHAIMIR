@@ -62,7 +62,7 @@ func RegisterIdentityModule(addTasks func(...background.Task), deps IdentityModu
 	if err != nil {
 		return nil, err
 	}
-	if err := identity.RegisterRoutes(deps.Router, svc, deps.Auth); err != nil {
+	if err := identity.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Redis.IncrWithTTL); err != nil {
 		return nil, err
 	}
 	addTasks(background.Task{

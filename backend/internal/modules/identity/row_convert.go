@@ -4,7 +4,6 @@ package identity
 import (
 	"chaimir/internal/modules/identity/internal/sqlcgen"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -23,9 +22,9 @@ func tenantProvisionOutboxFromRow(row sqlcgen.ClaimTenantProvisionOutboxRow) Ten
 		Status:     row.Status,
 		RetryCount: row.RetryCount,
 		LastError:  pgtypex.TextValue(row.LastError),
-		CreatedAt:  timex.FromTimestamptz(row.CreatedAt),
+		CreatedAt:  pgtypex.FromTimestamptz(row.CreatedAt),
 		LeaseToken: row.LeaseToken,
-		LeaseUntil: timex.FromTimestamptz(row.LeaseUntil),
+		LeaseUntil: pgtypex.FromTimestamptz(row.LeaseUntil),
 	}
 }
 
@@ -38,14 +37,14 @@ func tenantFields(id int64, code, name string, typ, status, deployMode int16, ex
 		Type:                 typ,
 		Status:               status,
 		DeployMode:           deployMode,
-		ExpireAt:             timex.PtrFromTimestamptz(expireAt),
+		ExpireAt:             pgtypex.PtrFromTimestamptz(expireAt),
 		LogoRef:              pgtypex.TextValue(logoRef),
 		DisplayName:          pgtypex.TextValue(displayName),
 		EnabledModules:       enabledModules,
 		AuthMode:             authMode,
 		EnableActivationCode: enableActivationCode,
-		CreatedAt:            timex.FromTimestamptz(createdAt),
-		UpdatedAt:            timex.FromTimestamptz(updatedAt),
+		CreatedAt:            pgtypex.FromTimestamptz(createdAt),
+		UpdatedAt:            pgtypex.FromTimestamptz(updatedAt),
 	}
 }
 
@@ -64,8 +63,8 @@ func applicationFromRow(row sqlcgen.TenantApplication) TenantApplication {
 		RejectReason:     pgtypex.TextValue(row.RejectReason),
 		ReviewedBy:       pgtypex.Int8Value(row.ReviewedBy),
 		TenantID:         pgtypex.Int8Value(row.TenantID),
-		SubmittedAt:      timex.FromTimestamptz(row.SubmittedAt),
-		ReviewedAt:       timex.PtrFromTimestamptz(row.ReviewedAt),
+		SubmittedAt:      pgtypex.FromTimestamptz(row.SubmittedAt),
+		ReviewedAt:       pgtypex.PtrFromTimestamptz(row.ReviewedAt),
 	}
 }
 
@@ -79,41 +78,16 @@ func accountFromRow(row sqlcgen.GetAccountByIDRow) Account {
 		PasswordHash:   pgtypex.TextValue(row.PasswordHash),
 		Name:           row.Name,
 		BaseIdentity:   row.BaseIdentity,
+		Roles:          accountRoleNumbers(row.BaseIdentity, row.IsSchoolAdmin),
 		Status:         row.Status,
 		MustChangePwd:  row.MustChangePwd,
 		PwdFailedCount: row.PwdFailedCount,
-		LockedUntil:    timex.PtrFromTimestamptz(row.LockedUntil),
-		ActivatedAt:    timex.PtrFromTimestamptz(row.ActivatedAt),
+		LockedUntil:    pgtypex.PtrFromTimestamptz(row.LockedUntil),
 		No:             pgtypex.TextValue(row.No),
 		OrgID:          row.OrgID,
 		EnrollmentYear: pgtypex.Int2Value(row.EnrollmentYear),
 		Title:          pgtypex.TextValue(row.Title),
-		Roles:          row.Roles,
-		CreatedAt:      timex.FromTimestamptz(row.CreatedAt),
-	}
-}
-
-// accountFromBatchRow 转换批量账号查询行为领域模型。
-func accountFromBatchRow(row sqlcgen.BatchGetAccountsRow) Account {
-	return Account{
-		ID:             row.ID,
-		TenantID:       row.TenantID,
-		PhoneEnc:       row.PhoneEnc,
-		PhoneHash:      row.PhoneHash,
-		PasswordHash:   pgtypex.TextValue(row.PasswordHash),
-		Name:           row.Name,
-		BaseIdentity:   row.BaseIdentity,
-		Status:         row.Status,
-		MustChangePwd:  row.MustChangePwd,
-		PwdFailedCount: row.PwdFailedCount,
-		LockedUntil:    timex.PtrFromTimestamptz(row.LockedUntil),
-		ActivatedAt:    timex.PtrFromTimestamptz(row.ActivatedAt),
-		No:             pgtypex.TextValue(row.No),
-		OrgID:          row.OrgID,
-		EnrollmentYear: pgtypex.Int2Value(row.EnrollmentYear),
-		Title:          pgtypex.TextValue(row.Title),
-		Roles:          row.Roles,
-		CreatedAt:      timex.FromTimestamptz(row.CreatedAt),
+		CreatedAt:      pgtypex.FromTimestamptz(row.CreatedAt),
 	}
 }
 
@@ -128,8 +102,8 @@ func authSessionFromRow(row sqlcgen.AuthSession) AuthSession {
 		DeviceInfo:       pgtypex.TextValue(row.DeviceInfo),
 		IP:               pgtypex.IPValue(row.Ip),
 		Status:           row.Status,
-		ExpireAt:         timex.FromTimestamptz(row.ExpireAt),
-		CreatedAt:        timex.FromTimestamptz(row.CreatedAt),
+		ExpireAt:         pgtypex.FromTimestamptz(row.ExpireAt),
+		CreatedAt:        pgtypex.FromTimestamptz(row.CreatedAt),
 	}
 }
 

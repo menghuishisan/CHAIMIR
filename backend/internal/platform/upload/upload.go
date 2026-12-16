@@ -15,6 +15,13 @@ import (
 // ErrInvalidFile 标记文件本身未通过统一校验,由业务模块映射用户提示并保留内部原因链。
 var ErrInvalidFile = errors.New("上传文件校验未通过")
 
+// File 是已读取的文件，ContentType 来自声明，业务仍须校验实际内容。
+type File struct {
+	FileName    string
+	ContentType string
+	Content     []byte
+}
+
 // SizeResult 是上传大小校验的通用结果,由调用模块映射为自己的错误码。
 type SizeResult int
 
@@ -206,26 +213,32 @@ func looksLikeText(content []byte) bool {
 
 // SafeArchiveEntryName 标准化归档条目路径,拒绝目录穿越、绝对路径、Windows 盘符和同名覆盖。
 func SafeArchiveEntryName(name string, existing map[string]struct{}) (string, bool) {
-	raw := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
-	clean := path.Clean(raw)
-	if raw == "" || clean == "." || !fs.ValidPath(clean) || strings.Contains(clean, ":") {
+	clean, ok := archivePath(name)
+	if !ok || clean == "." {
 		return "", false
 	}
-	if _, ok := existing[clean]; ok {
+	if _, exists := existing[clean]; exists {
 		return "", false
 	}
 	return clean, true
 }
 
-// SafeArchiveDirectoryName 校验归档目录条目,允许 tar -C dir . 产生的根目录占位。
+// SafeArchiveDirectoryName 允许 tar -C dir . 产生的根目录占位。
 func SafeArchiveDirectoryName(name string) bool {
-	raw := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	_, ok := archivePath(name)
+	return ok
+}
+
+func archivePath(name string) (string, bool) {
+	raw := strings.ReplaceAll(name, "\\", "/")
+	if raw == "" || strings.ContainsAny(raw, ":\x00") {
+		return "", false
+	}
+	for segment := range strings.SplitSeq(raw, "/") {
+		if segment == ".." {
+			return "", false
+		}
+	}
 	clean := path.Clean(raw)
-	if raw == "" {
-		return false
-	}
-	if clean == "." {
-		return true
-	}
-	return fs.ValidPath(clean) && !strings.Contains(clean, ":")
+	return clean, fs.ValidPath(clean)
 }

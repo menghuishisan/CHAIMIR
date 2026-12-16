@@ -5,12 +5,12 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 
@@ -82,7 +82,7 @@ func (s *Service) GetImportPreviewByAdmin(ctx context.Context, previewID int64) 
 		result, err = importPreviewResponse(preview)
 		return err
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return ImportPreviewResponse{}, apperr.ErrIdentityImportPreviewExpired
 		}
 		return ImportPreviewResponse{}, apperr.AsAppError(err)

@@ -15,13 +15,13 @@ import {
   FormField,
   Input,
   ListRow,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Pagination,
@@ -78,7 +78,7 @@ export default function AnnouncementsPage({ publisher }: AnnouncementsPageProps)
   )
 
   // 按范围分桶取后端 facets.scope:全量分组计数,不用当前页切片去数(§6.5.4)
-  const facets = announcements.total === undefined ? undefined : announcements.data?.facets
+  const facets = announcements.status === 'success' || announcements.status === 'empty' ? announcements.data?.facets : undefined
   const platformCount = facetCount(
     facets,
     'scope',
@@ -91,16 +91,11 @@ export default function AnnouncementsPage({ publisher }: AnnouncementsPageProps)
     <PageScaffold>
       <PageHeader
         title="系统公告"
-        meta={
-          announcements.total
-            ? [
-                { value: `共 ${announcements.total} 条` },
-                { label: '全平台', value: platformCount || undefined },
-                { label: '全校', value: tenantCount || undefined },
-                { label: '指定角色', value: roleCount || undefined },
-              ]
-            : undefined
-        }
+        meta={announcements.status === 'success' ? [
+          { label: '全平台', value: platformCount || undefined },
+          { label: '全校', value: tenantCount || undefined },
+          { label: '指定角色', value: roleCount || undefined },
+        ] : undefined}
         actions={
           <Button variant="primary" leftIcon={Plus} onClick={() => setCreateOpen(true)}>
             发布公告
@@ -155,17 +150,10 @@ export default function AnnouncementsPage({ publisher }: AnnouncementsPageProps)
                 )
               })}
             </ul>
-            <div className="mt-4">
-              <Pagination
-                page={announcements.page}
-                pageSize={announcements.pageSize}
-                total={announcements.total}
-                onPageChange={announcements.setPage}
-              />
-            </div>
           </>
         )}
       </ResourceState>
+      <Pagination {...announcements.pagination} className="mt-4" />
 
       {createOpen ? (
         <AnnouncementFormModal
@@ -210,7 +198,7 @@ function AnnouncementFormModal({ publisher, onClose, onPublished }: Announcement
         ? `本校的${roles.map((role) => userRoleLabel(role)).join('、')}`
         : '(请先选择角色)'
       : '本校全部师生与管理员'
-  const { errors, validate } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(useCallback(() => ({
     title: title.trim() === '' ? '请输入公告标题' : null,
     content: content.trim() === '' ? '请输入公告内容' : null,
     roles: isRoleScoped && roles.length === 0 ? '定向公告要选至少一个角色' : null,
@@ -219,7 +207,7 @@ function AnnouncementFormModal({ publisher, onClose, onPublished }: Announcement
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (working || !validate()) return
+      if (working || !validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -239,24 +227,24 @@ function AnnouncementFormModal({ publisher, onClose, onPublished }: Announcement
         setWorking(false)
       }
     },
-    [content, expireAt, isRoleScoped, onPublished, roles, scopeValue, title, validate, working],
+    [content, expireAt, isRoleScoped, onPublished, roles, scopeValue, title, validateSubmit, working],
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="xl">
-        <ModalHeader>
-          <ModalTitle>发布公告</ModalTitle>
-          <ModalDescription>公告会显示在对应人员通知收件箱的公告列表。</ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="xl">
+        <DialogHeader>
+          <DialogTitle>发布公告</DialogTitle>
+          <DialogDescription>公告会显示在对应人员通知收件箱的公告列表。</DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             {isPlatform ? (
               <Callout tone="info" title="这条公告对全平台可见">
                 所有学校的师生与管理员都能查看。平台公告不支持只发给某些角色。
               </Callout>
             ) : (
-              <FormField label="可见范围" required>
+              <FormField group label="可见范围" required>
                 <SegmentedControl
                   aria-label="公告可见范围"
                   options={SCHOOL_SCOPE_OPTIONS.map((item) => ({
@@ -273,12 +261,9 @@ function AnnouncementFormModal({ publisher, onClose, onPublished }: Announcement
             )}
 
             {isRoleScoped ? (
-              <FormField label="定向角色" required helper="只有选中角色的人能看到这条公告" error={errors.roles}>
+              <FormField group label="定向角色" required helper="只有选中角色的人能看到这条公告" error={errors.roles}>
                 <div
                   className="flex flex-col gap-2"
-                  role="group"
-                  aria-label="定向角色"
-                  aria-invalid={Boolean(errors.roles)}
                   onBlur={() => validate(['roles'])}
                 >
                   {TARGET_ROLE_OPTIONS.map((role) => (
@@ -301,7 +286,6 @@ function AnnouncementFormModal({ publisher, onClose, onPublished }: Announcement
               <Input
                 id="announcement-title"
                 value={title}
-                invalid={Boolean(errors.title)}
                 onBlur={() => validate(['title'])}
                 onChange={(event) => setTitle(event.target.value)}
               />
@@ -318,7 +302,6 @@ function AnnouncementFormModal({ publisher, onClose, onPublished }: Announcement
                 id="announcement-content"
                 value={content}
                 rows={8}
-                invalid={Boolean(errors.content)}
                 onBlur={() => validate(['content'])}
                 onChange={(event) => setContent(event.target.value)}
               />
@@ -342,17 +325,17 @@ function AnnouncementFormModal({ publisher, onClose, onPublished }: Announcement
             </p>
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="seal" leftIcon={Send} loading={working}>
               确认发布
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }

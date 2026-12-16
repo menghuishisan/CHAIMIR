@@ -48,7 +48,7 @@ export function QuestionCard({ item, seq, value, onChange, onBlur, disabled }: Q
       <h2
         id={headingId}
         tabIndex={-1}
-        className="flex flex-wrap items-baseline gap-x-2 text-md font-semibold text-ink outline-hidden"
+        className="flex flex-wrap items-baseline gap-x-2 text-md font-semibold text-ink"
       >
         <span className="tabular-nums">第 {seq} 题</span>
         {item.title ? <span className="min-w-0 break-words">{item.title}</span> : null}

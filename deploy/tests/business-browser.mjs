@@ -3,8 +3,11 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
-const [debuggerUrl, origin, contestId, problemId, evidence] = process.argv.slice(2)
-assert(debuggerUrl && origin && contestId && problemId && evidence && process.env.ACCEPTANCE_PASSWORD)
+const [debuggerUrl, origin, evidence, workflow, ...inputs] = process.argv.slice(2)
+const [contestId, problemId, practicalSeq] = inputs
+assert(debuggerUrl && origin && evidence && process.env.ACCEPTANCE_PASSWORD)
+assert(['business', 'theory', 'experiment-contest', 'experiment-release', 'student-chain'].includes(workflow))
+assert(inputs.length === (workflow === 'theory' ? 2 : 3) && inputs.every(Boolean))
 const socket = new WebSocket(debuggerUrl)
 await new Promise((resolve, reject) => {
   socket.addEventListener('open', resolve, { once: true })
@@ -23,8 +26,22 @@ const outbound = []
 const clicks = []
 const browserErrors = []
 const apiReads = new Map()
+const networkHeadersReady = new Set()
+const editorContexts = new Set()
+const editorSockets = new Set()
+const editorAccess = { redirected: false, connected: false }
 socket.addEventListener('message', ({ data }) => {
   const message = JSON.parse(data)
+  if (process.env.ACCEPTANCE_EDITOR) {
+    const { context, executionContextId, requestId, request, redirectResponse, response, url } = message.params ?? {}
+    if (message.method === 'Runtime.executionContextCreated' && context.origin === 'https://tools.chaimir.io' && context.auxData?.isDefault) editorContexts.add(context.id)
+    if (message.method === 'Runtime.executionContextDestroyed') editorContexts.delete(executionContextId)
+    if (message.method === 'Network.requestWillBeSent' && redirectResponse?.status === 302 &&
+      request.url.startsWith('https://tools.chaimir.io/') && new URL(redirectResponse.url).searchParams.has('ticket') &&
+      !new URL(request.url).searchParams.has('ticket')) editorAccess.redirected = true
+    if (message.method === 'Network.webSocketCreated' && url.startsWith('wss://tools.chaimir.io/')) editorSockets.add(requestId)
+    if (message.method === 'Network.webSocketHandshakeResponseReceived' && editorSockets.has(requestId) && response.status === 101) editorAccess.connected = true
+  }
   if (message.id) {
     const call = pending.get(message.id)
     if (!call) return
@@ -36,10 +53,16 @@ socket.addEventListener('message', ({ data }) => {
     requestMethods.set(message.sessionId + ':' + message.params.requestId, message.params.request.method)
     const path = new URL(message.params.request.url).pathname
     if (path.startsWith('/api/')) {
-      const request = { role: roles.get(message.sessionId), path, method: message.params.request.method, state: 'sent' }
+      const key = message.sessionId + ':' + message.params.requestId
+      const request = { role: roles.get(message.sessionId), path, method: message.params.request.method, state: 'started', started: message.params.timestamp, headersReady: networkHeadersReady.has(key) }
       outbound.push(request)
-      apiReads.set(message.sessionId + ':' + message.params.requestId, request)
+      apiReads.set(key, request)
     }
+  } else if (message.method === 'Network.requestWillBeSentExtraInfo') {
+    const key = message.sessionId + ':' + message.params.requestId
+    networkHeadersReady.add(key)
+    const request = apiReads.get(key)
+    if (request) request.headersReady = true
   } else if (message.method === 'Network.responseReceived') {
     const response = message.params.response
     const path = new URL(response.url).pathname
@@ -101,7 +124,8 @@ async function inboxFrame(role, kind, after = 0) {
     if (frame) return frame
     await delay(100)
   }
-  throw new Error(`Missing real inbox WebSocket ${role} ${kind}; handshakes=${JSON.stringify(handshakes)}`)
+  const tickets = outbound.filter(request => request.role === role && request.path === '/api/v1/auth/ws-ticket')
+  throw new Error(`Missing real inbox WebSocket ${role} ${kind}; tickets=${JSON.stringify(tickets)}; handshakes=${JSON.stringify(handshakes)}`)
 }
 async function evaluate(session, expression) {
   const result = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, session)
@@ -174,7 +198,7 @@ async function login(session, account, role) {
   await click(session, `document.querySelector('button[type="submit"]')`)
   await until(session, role + ' password login', `location.pathname.startsWith('/${role}/')`)
   await until(session, role + ' navigation shell', "Boolean(document.querySelector('nav[aria-label=主导航]'))")
-  await inboxFrame(role, 'ready', beforeLogin)
+  await inboxFrame(roles.get(session), 'ready', beforeLogin)
 }
 async function inbox(session, role) {
   const beforeNavigation = frames.length
@@ -195,6 +219,25 @@ async function inbox(session, role) {
   assert.equal(hint.connection, ready.connection, 'Inbox read hint arrived through a replacement connection')
   assert(!connections.some(item => item.connection === ready.connection && item.kind === 'closed'), 'Page navigation released the shared inbox connection')
   assert(await evaluate(session, "document.querySelector('nav[aria-label=主导航]') === window.acceptanceSidebar && Boolean(window.acceptanceSidebar)"), 'Page navigation replaced the daily navigation shell')
+}
+async function contestEnvironmentRecovery(session) {
+  const path = `/api/v1/contest/contests/${contestId}/problems/${practicalSeq}/env`
+  const before = outbound.length
+  const prepare = "Array.from(document.querySelectorAll('button')).find(button => button.textContent.includes('准备实操环境'))"
+  await navigate(session, `/student/contests/${contestId}/workspace?problem=${practicalSeq}`)
+  await until(session, 'contest environment read failure', `Boolean(document.querySelector('[role=alert] button') && document.body.innerText.includes('重新加载'))`)
+  assert(!await evaluate(session, `Boolean(${prepare})`), 'A failed read offered environment creation')
+  await screenshot(session, 'student-environment-read-failed')
+  console.log('WAITING_FOR_ENV_READ_RETRY')
+  const retry = await new Promise(resolve => process.stdin.once('data', resolve))
+  process.stdin.pause()
+  assert.equal(retry.toString().trim(), 'RETRY_ENV_READ')
+  await clickText(session, '[role=alert] button', '重新加载')
+  await until(session, 'missing environment after retry', `Boolean(${prepare} && !(${prepare}).disabled)`)
+  const attempts = outbound.slice(before).filter(row => row.role === 'student' && row.path === path)
+  assert.deepEqual(attempts.map(row => row.method), ['GET', 'GET'])
+  await screenshot(session, 'student-environment-recovered')
+  console.log('PASS M8 environment read failure and retry without creating a sandbox')
 }
 async function authorizationGate(session) {
   const intercepted = Promise.withResolvers()
@@ -230,8 +273,13 @@ async function authorizationGate(session) {
   }
 }
 async function revokedImageBlocksRecovery(session, contestId) {
-  await navigate(session, `/teacher/contests/${contestId}`)
-  await until(session, 'paused teacher contest detail', `document.body.innerText.includes('赛事因镜像安全撤销而暂停') && Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '补时恢复')`)
+  const path = `/teacher/contests/${contestId}`
+  for (let visit = 0; visit < 3; visit++) {
+    const before = requests.length
+    await navigate(session, path)
+    await until(session, 'paused teacher contest detail', `document.body.innerText.includes('赛事因镜像安全撤销而暂停') && Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '补时恢复')`)
+    assert(requests.slice(before).some(row => row.role === 'teacher' && row.path === '/api/v1/me' && row.status === 200), 'Reopening the teacher page must verify its session')
+  }
   const before = requests.length
   await click(session, `Array.from(document.querySelectorAll('button')).find(button => button.textContent.trim() === '补时恢复')`)
   await until(session, 'compensation confirmation dialog', `document.body.innerText.includes('补时并恢复赛事') && Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === '确认处理')`)
@@ -249,12 +297,20 @@ async function clickText(session, selector, text, exact = true) {
   const expression = 'Array.from(document.querySelectorAll(' + JSON.stringify(selector) + ')).find(element => !element.disabled && element.getClientRects().length > 0 && (' + match + '))'
   await click(session, expression)
 }
+async function controlKey(session, key) {
+  const code = key.toUpperCase()
+  for (const type of ['rawKeyDown', 'keyUp']) {
+    await call('Input.dispatchKeyEvent', { type, key, code: 'Key' + code, windowsVirtualKeyCode: code.charCodeAt(0), modifiers: 2 }, session)
+  }
+}
 async function replaceText(session, selector, text) {
   await click(session, 'document.querySelector(' + JSON.stringify(selector) + ')')
-  await call('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 2 }, session)
-  await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, modifiers: 2 }, session)
+  await controlKey(session, 'a')
   await call('Input.insertText', { text }, session)
-  assert(await evaluate(session, 'document.querySelector(' + JSON.stringify(selector) + ').value === ' + JSON.stringify(text)), 'Browser text replacement failed in ' + selector)
+  await until(session, 'text replacement in ' + selector, `(() => {
+    const element = document.querySelector(${JSON.stringify(selector)})
+    return (element?.value ?? element?.textContent) === ${JSON.stringify(text)}
+  })()`)
 }
 async function waitRequest(method, path, label, timeout = 30000, session) {
   const deadline = Date.now() + timeout
@@ -266,6 +322,164 @@ async function waitRequest(method, path, label, timeout = 30000, session) {
   const page = session ? await evaluate(session, "JSON.stringify({url: location.href, alerts: Array.from(document.querySelectorAll('[role=alert]')).map(element => element.textContent.trim()), values: ['#wizard-name','#wizard-description','#wizard-course'].map(selector => { const element=document.querySelector(selector); return element ? {selector,value:element.value || element.textContent.trim()} : null }), buttons: Array.from(document.querySelectorAll('button')).filter(button => button.textContent.includes('保存并进入下一步')).map(button => ({text:button.textContent.trim(),disabled:button.disabled,focused:document.activeElement===button}))})") : ''
   throw new Error('Browser request timed out: ' + label + '; ' + JSON.stringify(requests.slice(-30)) + '; page=' + page)
 }
+async function verifyEditor(student, hash) {
+  await clickText(student, '[role=tab]', 'code-server')
+  await writeFile(process.env.ACCEPTANCE_EDITOR, '')
+  let state
+  let editing
+  const deadline = Date.now() + 75000
+  while (Date.now() < deadline) {
+    for (const contextId of editorContexts) {
+      if (editing && editing !== contextId) continue
+      const result = await call('Runtime.evaluate', { contextId, returnByValue: true, expression: `(() => {
+        if (!document.querySelector('.monaco-workbench')) return
+        const file = Array.from(document.querySelectorAll('.monaco-list-row')).find(row => row.innerText.includes('contract.txt'))
+        const editor = document.querySelector('.monaco-editor')
+        if (file && !editor?.querySelector('.view-lines')?.textContent) file.click()
+        const text = editor?.querySelector('.view-lines')?.textContent
+        const match = document.title.includes('contract.txt') && text === ${JSON.stringify(hash)}
+        const line = editor?.querySelector('.view-line')?.getBoundingClientRect()
+        const point = line && { x: line.left + 10, y: line.top + line.height / 2 }
+        return { file: !!file, title: document.title, point, match, modified: text === ${JSON.stringify('editor-' + hash)},
+          dirty: !!document.querySelector('.tab.active.dirty'), focused: !!editor?.contains(document.activeElement) }
+      })()` }, student).catch(error => {
+        if (!error.message.includes('Cannot find context')) throw error
+      })
+      if (!result) continue
+      assert(!result.exceptionDetails, result.exceptionDetails?.exception?.description)
+      if (!result.result.value) continue
+      state = result.result.value
+      if (!editing && state.match && state.point && editorAccess.redirected && editorAccess.connected) {
+        const frame = await evaluate(student, `document.querySelector('[role=tabpanel][data-state=active] iframe').getBoundingClientRect().toJSON()`)
+        for (const type of ['mousePressed', 'mouseReleased']) {
+          await call('Input.dispatchMouseEvent', { type, x: frame.x + state.point.x, y: frame.y + state.point.y, button: 'left', clickCount: 1 }, student)
+        }
+        editing = contextId
+        await screenshot(student, 'student-editor')
+        await controlKey(student, 'a')
+        await call('Input.insertText', { text: 'editor-' + hash }, student)
+        await controlKey(student, 's')
+      } else if (editing && state.modified && !state.dirty) {
+        await screenshot(student, 'student-editor-saved')
+        await writeFile(join(evidence, 'editor.json'), JSON.stringify({ ...editorAccess, opened: true, ...state }, null, 2))
+        console.log('PASS code-server recovery, ticket redirect, WebSocket, opened shared transaction and saved edit')
+        return
+      }
+    }
+    await delay(300)
+  }
+  await screenshot(student, 'editor-failed')
+  throw new Error('Editor recovery failed ' + JSON.stringify({state, editorAccess, contexts: editorContexts.size, requests: requests.slice(-6)}))
+}
+
+async function studentChain(experimentId, instanceId, runtime) {
+  const student = await page('student')
+  await login(student, 'S20260001', 'student')
+  await navigate(student, `/student/experiments/${experimentId}/workspace?instance=${instanceId}`)
+  await until(student, 'student sandbox', `Array.from(document.querySelectorAll('[role=tab]')).some(t => t.textContent.includes('链操作'))`)
+  await clickText(student, '[role=tab]', 'code-server')
+  await until(student, 'unavailable web tool', `document.body.innerText.includes('暂时读不到工具状态')`)
+  assert(!await evaluate(student, `document.querySelector('[role=tabpanel][data-state=active] iframe') !== null`))
+  await clickText(student, '[role=tab]', '链操作')
+  const panel = '[role=tabpanel][data-state=active]'
+  await until(student, 'frozen runtime', `document.querySelector('${panel} [role=combobox]')?.textContent.trim() === ${JSON.stringify(runtime)}`)
+  await clickText(student, panel + ' button', '发起交易')
+  const payload = JSON.stringify({ target_ref: 'sample', data: '0x4321' })
+  await replaceText(student, panel + ' textarea', payload)
+  await clickText(student, panel + ' button', '部署合约')
+  assert.deepEqual(JSON.parse(await evaluate(student, `document.querySelector('${panel} textarea').value`)), {})
+  await clickText(student, panel + ' button', '查询链上状态')
+  await replaceText(student, panel + ' input', 'blockNumber')
+  await clickText(student, panel + ' button', '执行')
+  const query = await until(student, 'block number', `document.querySelector('${panel} pre')?.textContent`)
+  await clickText(student, panel + ' button', '发起交易')
+  assert.equal(await evaluate(student, `document.querySelector('${panel} textarea').value`), payload)
+  await clickText(student, panel + ' button', '执行')
+  const transaction = await until(student, 'named transaction', `document.querySelector('${panel} pre')?.textContent`)
+  const { receipt } = JSON.parse(transaction)
+  assert.equal(parseInt(receipt.blockNumber, 16), Number(JSON.parse(query).block_number) + 1)
+  await screenshot(student, 'student-chain')
+  await clickText(student, '[role=tab]', '工具命令')
+  await clickText(student, panel + ' button', `填入 ${runtime} 的发起交易结果`)
+  const stdin = `document.querySelector('${panel} textarea').value`
+  assert.equal(await evaluate(student, stdin), transaction)
+  await clickText(student, panel + ' button', '执行')
+  const output = await until(student, 'Gas summary', `document.querySelector('${panel} pre')?.textContent`)
+  assert(output.endsWith('[结束状态 0]'), output)
+  const summary = JSON.parse(output.slice(0, output.lastIndexOf('[')))
+  const gas = parseInt(receipt.gasUsed, 16)
+  assert.deepEqual(summary, {count: 1, total: gas, min: gas, max: gas, mean: gas})
+  await screenshot(student, 'student-gas')
+  await writeFile(join(evidence, 'gas.json'), JSON.stringify(summary, null, 2))
+  await replaceText(student, panel + ' textarea', '{}')
+  assert(!await evaluate(student, `document.querySelector('${panel} pre') !== null`))
+  await clickText(student, panel + ' button', '执行')
+  const invalid = await until(student, 'rejected receipt', `document.querySelector('${panel} pre')?.textContent`)
+  assert(invalid.includes('gasUsed') && !invalid.endsWith('[结束状态 0]'), invalid)
+  await clickText(student, panel + ' button', `填入 ${runtime} 的发起交易结果`)
+  assert.equal(await evaluate(student, stdin), transaction)
+  assert(!await evaluate(student, `document.querySelector('${panel} pre') !== null`))
+  await clickText(student, '[role=tab]', '代码')
+  await clickText(student, '[aria-label="工作区目录"] button', 'contract.txt', false)
+  const editor = '[aria-label="contract.txt"]'
+  await until(student, 'shared contract address', `document.querySelector('${editor}')?.textContent === ${JSON.stringify(receipt.to.toLowerCase())}`)
+  await replaceText(student, editor, receipt.transactionHash)
+  await clickText(student, panel + ' button', '写入')
+  await until(student, 'transaction written', `document.body.innerText.includes('已写入工作区')`)
+  await screenshot(student, 'student-workspace')
+  await writeFile(join(evidence, 'receipt.json'), JSON.stringify(receipt, null, 2))
+  if (process.env.ACCEPTANCE_EDITOR) {
+    await verifyEditor(student, receipt.transactionHash)
+    await clickText(student, '[role=tab]', '代码')
+    await replaceText(student, editor, 'stale draft')
+    await clickText(student, panel + ' button', '写入')
+    await until(student, 'stale write rejected', `document.body.innerText.includes('工作区已更新，当前修改已保留')`)
+    assert.equal(await evaluate(student, `document.querySelector('${editor}').textContent`), 'stale draft')
+    await screenshot(student, 'student-conflict')
+    await clickText(student, panel + ' button', '重新读取文件')
+    await clickText(student, 'button', '放弃修改并重新读取')
+    await until(student, 'editor edit after reload', `document.querySelector('${editor}')?.textContent === ${JSON.stringify('editor-' + receipt.transactionHash)}`)
+    console.log('PASS stale draft retained on conflict and explicit reload restored code-server edit')
+  }
+  console.log('PASS student workspace query, per-action drafts, named transaction and shared file write')
+}
+
+async function repairExperimentDraft(experimentId, code, version) {
+  const teacher = await page('teacher')
+  await login(teacher, 'T20260002', 'teacher')
+  const path = `/teacher/experiments/${experimentId}`
+  const api = `/api/v1/experiment/experiments/${experimentId}`
+  const original = JSON.stringify(`ledger: ${code} · ${version}`)
+  const peer = JSON.stringify(`peer: ${code} · ${version}`)
+  await navigate(teacher, path)
+  await until(teacher, 'frozen version in historical draft', `document.body.innerText.includes(${original}) && document.body.innerText.includes(${peer}) && document.body.innerText.includes('gas-profiler')`)
+  const opened = outbound.length
+  const preview = '/api/v1/sandbox/catalog/composition-preview'
+  await clickText(teacher, 'button', '编辑')
+  const unavailable = [`原运行时 ${code} 已不可选`, `原镜像版本 ${version} 已不可选`]
+  await until(teacher, 'unavailable version in editor', `${JSON.stringify(unavailable)}.some(text => document.querySelector('[role=dialog]')?.innerText.includes(text))`)
+  await until(teacher, 'invalid environment cannot be saved', `[...document.querySelectorAll('[role=dialog] button')].some(b => b.innerText === '保存环境' && b.disabled)`)
+  await screenshot(teacher, 'teacher-unavailable-version')
+  assert(!outbound.slice(opened).some(r => r.path === preview), 'Editor previewed a known revoked version')
+  await click(teacher, `document.querySelector('button[aria-label="移除运行时实例 ledger"]')`)
+  await until(teacher, 'remaining revoked peer blocks save', `document.querySelector('#env-runtime-0-instance')?.value === 'peer' && !document.querySelector('#env-runtime-1-instance') && [...document.querySelectorAll('[role=dialog] button')].some(b => b.innerText === '保存环境' && b.disabled)`)
+  await screenshot(teacher, 'teacher-remaining-peer')
+  assert(!outbound.slice(opened).some(r => r.path === preview), 'Editor previewed the remaining revoked peer')
+  const before = requests.length
+  await click(teacher, `document.querySelector('button[aria-label="移除运行时实例 peer"]')`)
+  await until(teacher, 'workspace and Gas preview', `document.querySelector('[role=dialog]')?.innerText.includes('当前组件无需额外连接') && !document.querySelector('#env-runtime-0-instance')`)
+  assert.equal(requests.slice(before).filter(r => r.path === preview && r.method === 'POST' && r.status === 200).length, 1)
+  await clickText(teacher, '[role=dialog] button', '保存环境')
+  await until(teacher, 'chain removed from draft', `!document.querySelector('[role=dialog]') && !document.body.innerText.includes(${original}) && !document.body.innerText.includes(${peer})`)
+  await clickText(teacher, 'button', '保存草稿')
+  await waitRequest('PATCH', api, 'save repaired draft', 30000, teacher)
+  await navigate(teacher, path)
+  await until(teacher, 'saved environment after reload', `location.search.includes('step=2') && document.body.innerText.includes('gas-profiler') && !document.body.innerText.includes(${original}) && !document.body.innerText.includes(${peer})`)
+  assert(requests.filter(r => r.path === api && r.method === 'GET' && r.status === 200).length >= 2)
+  await screenshot(teacher, 'teacher-repaired-draft')
+  console.log('PASS teacher reopens revoked draft, removes both unavailable chains separately, previews, saves and reloads Gas tool')
+}
+
 async function m7ExperimentWorkflow(teacher, student) {
   const courseName = '区块链系统设计与安全实践'
   const experimentName = 'M7 UI 联动验收 ' + Date.now()
@@ -459,19 +673,30 @@ async function courseScheduleWorkflow(teacher) {
   await replaceText(teacher, credits, '1.23456789')
   await clickText(teacher, 'button', '保存修改')
   await until(teacher, 'course schedule saved', '!document.querySelector(' + JSON.stringify(period(0)) + ') && document.body.innerText.includes("1.23456789 学分")')
-  await openEdit()
-  await expectWeekday(0, '周二')
-  await expectWeekday(1, '周五')
-  assert.equal(await evaluate(teacher, 'document.querySelector(' + JSON.stringify(period(0)) + ').value'), '13:30-15:05')
-  assert.equal(await evaluate(teacher, 'document.querySelector(' + JSON.stringify(room(0)) + ').value'), '链安实验室 A302')
-  assert.equal(await evaluate(teacher, 'document.querySelector(' + JSON.stringify(period(1)) + ').value'), '第 5–6 节')
-  assert.equal(await evaluate(teacher, 'document.querySelector(' + JSON.stringify(room(1)) + ').value'), '实验楼 B205')
-  assert.equal(await evaluate(teacher, 'document.querySelector(' + JSON.stringify(credits) + ').value'), '1.23456789')
-  await screenshot(teacher, 'teacher-typed-course-schedule')
-  await click(teacher, "document.querySelector('button[aria-label=" + JSON.stringify('移除上课时段 2') + " ]')")
-  await replaceText(teacher, credits, '0')
-  await clickText(teacher, 'button', '保存修改')
-  await until(teacher, 'zero credit and schedule removal saved', '!document.querySelector(' + JSON.stringify(period(0)) + ') && document.body.innerText.includes("0 学分")')
+  const semesterPath = '/api/v1/grade-center/semesters'
+  await call('Fetch.enable', { patterns: [{ urlPattern: origin + semesterPath, requestStage: 'Request' }] }, teacher)
+  try {
+    const beforeEdit = requests.length
+    await openEdit()
+    await expectWeekday(0, '周二')
+    await expectWeekday(1, '周五')
+    assert.equal(await evaluate(teacher, 'document.querySelector(' + JSON.stringify(period(0)) + ').value'), '13:30-15:05')
+    assert.equal(await evaluate(teacher, 'document.querySelector(' + JSON.stringify(room(0)) + ').value'), '链安实验室 A302')
+    assert.equal(await evaluate(teacher, 'document.querySelector(' + JSON.stringify(period(1)) + ').value'), '第 5–6 节')
+    assert.equal(await evaluate(teacher, 'document.querySelector(' + JSON.stringify(room(1)) + ').value'), '实验楼 B205')
+    assert.equal(await evaluate(teacher, 'document.querySelector(' + JSON.stringify(credits) + ').value'), '1.23456789')
+    await until(teacher, 'registered semester remains visible while the directory is pending', "document.querySelector('button[id$=-semester]')?.textContent.includes('2026-2027-1')")
+    await screenshot(teacher, 'teacher-typed-course-schedule')
+    await click(teacher, "document.querySelector('button[aria-label=" + JSON.stringify('移除上课时段 2') + " ]')")
+    await replaceText(teacher, credits, '0')
+    await clickText(teacher, 'button', '保存修改')
+    await until(teacher, 'zero credit and schedule removal saved', '!document.querySelector(' + JSON.stringify(period(0)) + ') && document.body.innerText.includes("0 学分")')
+    const editRequests = requests.slice(beforeEdit).filter((row) => row.role === 'teacher')
+    assert(editRequests.some((row) => row.method === 'PATCH' && row.path.startsWith('/api/v1/teaching/courses/') && row.status === 200))
+    assert(!editRequests.some((row) => row.path === semesterPath))
+  } finally {
+    await call('Fetch.disable', {}, teacher)
+  }
   await openEdit()
   await expectWeekday(0, '周二')
   assert.equal(await evaluate(teacher, 'Boolean(document.querySelector(' + JSON.stringify(period(1)) + '))'), false)
@@ -484,8 +709,27 @@ async function courseScheduleWorkflow(teacher) {
     added_slot_removed: true,
     decimal_credits: 1.23456789,
     zero_credits: true,
+    saved_with_semester_directory_pending: true,
   }, null, 2))
   console.log('PASS teacher course weekday preservation and selection, add/remove slots, exact decimal and zero credits')
+}
+
+async function classEnrollmentWorkflow(teacher) {
+  const courseId = await evaluate(teacher, "location.pathname.split('/').at(-1)")
+  const before = requests.length
+  await clickText(teacher, '[role=tab]', '成员', false)
+  await clickText(teacher, 'button', '按班级添加')
+  await click(teacher, "document.querySelector('#add-members-class')")
+  await clickText(teacher, '[role=option]', '区块链工程 2026-1 班')
+  await clickText(teacher, 'button', '添加学生')
+  await until(teacher, 'enrolled class members visible', "!document.querySelector('#add-members-class') && ['S20260001', 'S20260002'].every(no => Array.from(document.querySelectorAll('tr')).some(row => row.textContent.includes(no)))")
+  const calls = requests.slice(before).filter((row) => row.role === 'teacher' && row.status === 200)
+  const path = '/api/v1/teaching/courses/' + courseId + '/members'
+  assert(calls.some((row) => row.path === '/api/v1/org/classes' && row.method === 'GET'))
+  assert(calls.some((row) => row.path === path + '/batch' && row.method === 'POST'))
+  assert(!calls.some((row) => row.path === '/api/v1/accounts'))
+  await screenshot(teacher, 'teacher-class-enrollment')
+  console.log('PASS teacher selected a class, submitted it and viewed the enrolled students in the course')
 }
 
 async function assignmentPenaltyWorkflow(teacher) {
@@ -559,10 +803,73 @@ async function adminDatabaseWorkflow() {
   console.log('PASS school-admin historical typed trend and native alert create/edit with zero values')
 }
 
-try {
-  await adminDatabaseWorkflow()
+async function theoryWorkflow() {
   const student = await page('student')
   await login(student, 'S20260001', 'student')
+  await navigate(student, `/student/contests/${contestId}`)
+  await until(student, 'registered before scheduled start', `document.body.innerText.includes('已报名,开赛后可以进入答题')`)
+  await screenshot(student, 'student-theory-signup')
+  await until(student, 'automatic start on contest detail', `Boolean(document.querySelector('a[href="/student/contests/${contestId}/workspace"]'))`)
+  await clickText(student, 'a', '进入答题')
+  await until(student, 'four answer choices', `document.querySelectorAll('button[role=radio]').length === 4`)
+  await click(student, `document.querySelectorAll('button[role=radio]')[1]`)
+  await clickText(student, 'button', '提交答案', false)
+  await until(student, 'accepted submission', `document.body.innerText.includes('重读判定结果')`)
+  await until(student, 'J7 score, progress and ranking', `
+    document.body.innerText.includes('已通过') &&
+    document.body.innerText.includes('100 分 · 通过 1 题') &&
+    Boolean(document.querySelector('[aria-label="已解题数:1/1 已完成"]'))`)
+  await screenshot(student, 'student-theory-result')
+  const teacher = await page('teacher')
+  await login(teacher, 'T20260002', 'teacher')
+  await navigate(teacher, '/teacher/monitoring?tab=judge&judge=all')
+  await clickText(teacher, 'td span', '竞赛提交', false)
+  const id = await until(teacher, 'completed contest submission', `document.querySelector('[role=dialog]')?.innerText.match(/竞赛提交编号 ([0-9]+)/)?.[1]`)
+  await screenshot(teacher, 'teacher-theory-judgement')
+  await clickText(teacher, 'button', '重判这次提交')
+  await until(teacher, 'M8 rejudge accepted', `!document.querySelector('[role=dialog]')`)
+  const opponent = await page('opponent')
+  await login(opponent, 'S20260002', 'student')
+  const workspace = `/student/contests/${contestId}/workspace?problem=${problemId}`
+  await navigate(opponent, workspace)
+  await click(opponent, `document.querySelectorAll('button[role=radio]')[0]`)
+  await clickText(opponent, 'button', '提交答案', false)
+  const wrong = `document.body.innerText.includes('未通过') &&
+    Array.from(document.querySelectorAll('span')).some(el => el.textContent === '0 分') &&
+    document.body.innerText.includes('0 分 · 通过 0 题')`
+  await until(opponent, 'second team zero score', wrong)
+  const retryAt = Date.now() + Number(process.env.THEORY_RETRY_SECONDS) * 1000
+  await navigate(opponent, workspace)
+  await until(opponent, 'restored incorrect answer result', wrong)
+  await screenshot(opponent, 'opponent-theory-zero')
+  await click(opponent, `document.querySelectorAll('button[role=radio]')[1]`)
+  await clickText(opponent, 'button', '提交答案', false)
+  await until(opponent, 'rate limited without clearing answer', `document.body.innerText.includes('提交过于频繁') &&
+    document.querySelectorAll('button[role=radio]')[1]?.getAttribute('aria-checked') === 'true'`)
+  await delay(Math.max(0, retryAt - Date.now()))
+  await clickText(opponent, 'button', '提交答案', false)
+  const standings = `document.body.innerText.includes('第 2 名 · 理论赛第二队') &&
+    document.body.innerText.includes('90 分 · 通过 1 题') && document.body.innerText.includes('100 分 · 通过 1 题')`
+  await until(opponent, 'dynamic score after retry', `${standings} && document.body.innerText.includes('已通过') &&
+    Boolean(document.querySelector('[aria-label="已解题数:1/1 已完成"]'))`)
+  await screenshot(opponent, 'opponent-theory-retry')
+  await call('Page.bringToFront', {}, student)
+  await until(student, 'first team sees second team score', standings)
+  await screenshot(student, 'student-theory-standings')
+  const submit = `/api/v1/contest/contests/${contestId}/problems/${problemId}/submit`
+  const writes = requests.filter(row => row.method === 'POST' && (row.path.endsWith('/submit') || row.path.endsWith('/rejudge')))
+  assert.deepEqual(writes.map(row => [row.role, row.path]), [
+    ['student', submit], ['teacher', `/api/v1/contest/submissions/${id}/rejudge`],
+    ['opponent', submit], ['opponent', submit], ['opponent', submit],
+  ])
+  console.log('PASS teacher rejudge, restored zero, rate limit, dynamic scoring and live ranking across two teams')
+}
+
+async function businessWorkflow() {
+  if (workflow === 'business') await adminDatabaseWorkflow()
+  const student = await page('student')
+  await login(student, 'S20260001', 'student')
+  await contestEnvironmentRecovery(student)
   const beforeWorkspace = frames.length
   await navigate(student, `/student/contests/${contestId}/workspace?problem=${problemId}`)
   const answerSelector = 'button[role="radio"]'
@@ -585,14 +892,24 @@ try {
   await inbox(teacher, 'teacher')
   await authorizationGate(teacher)
   await revokedImageBlocksRecovery(teacher, contestId)
-  await transferTasksWorkflow(teacher)
-  await courseScheduleWorkflow(teacher)
-  await assignmentPenaltyWorkflow(teacher)
+  if (workflow === 'business') {
+    await transferTasksWorkflow(teacher)
+    await courseScheduleWorkflow(teacher)
+    await classEnrollmentWorkflow(teacher)
+    await assignmentPenaltyWorkflow(teacher)
+  }
   await m7ExperimentWorkflow(teacher, student)
-  assert.deepEqual(browserErrors.filter(error => !error.type), [], 'Business workflow raised an uncaught browser exception')
   assert(requests.some(row => row.path === '/api/v1/auth/login/no' && row.status === 200))
   assert(requests.some(row => row.path.endsWith('/read') && row.path.startsWith('/api/v1/notify/inbox/')))
   console.log('PASS browser password logins, student input retention, disabled submit, persistent inbox WebSocket hints, role-specific safety navigation, route authorization denial/retry, and real M7/M4 report grading flow')
+}
+
+try {
+  if (workflow === 'student-chain') await studentChain(...inputs)
+  else if (workflow === 'experiment-release') await repairExperimentDraft(...inputs)
+  else if (workflow === 'theory') await theoryWorkflow()
+  else await businessWorkflow()
+  assert.deepEqual(browserErrors.filter(error => !error.type), [], 'Business workflow raised an uncaught browser exception')
 } catch (error) {
   await Promise.allSettled([...roles.entries()].map(([session, role]) => screenshot(session, 'failure-' + role)))
   throw error
@@ -602,6 +919,11 @@ try {
   await writeFile(join(evidence, 'browser-requests.json'), JSON.stringify(outbound, null, 2))
   await writeFile(join(evidence, 'browser-api-paths.json'), JSON.stringify(requests, null, 2))
   await writeFile(join(evidence, 'browser-websocket.json'), JSON.stringify({ handshakes, frames, connections }, null, 2))
-  socket.close()
-  for (const call of pending.values()) clearTimeout(call.timer)
+  const closed = new Promise(resolve => socket.addEventListener('close', resolve, { once: true }))
+  try {
+    await Promise.race([call('Browser.close'), closed])
+  } finally {
+    socket.close()
+    for (const call of pending.values()) clearTimeout(call.timer)
+  }
 }

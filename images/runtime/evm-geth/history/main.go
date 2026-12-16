@@ -317,6 +317,31 @@ func (a *historyAPI) GetBlockByHash(hash common.Hash, full bool) (map[string]any
 	}
 	return a.GetBlockByNumber(rpc.BlockNumber(n), full)
 }
+
+// Anvil 轮询本地待打包交易时也会查历史库。未索引或晚于冻结点的交易返回 null。
+func (a *historyAPI) GetTransactionReceipt(hash common.Hash) (map[string]any, error) {
+	number := rawdb.ReadTxLookupEntry(a.db, hash)
+	if number == nil || *number > a.head.NumberU64() {
+		return nil, nil
+	}
+	blockHash := rawdb.ReadCanonicalHash(a.db, *number)
+	block, err := readHistoryBlock(a.db, blockHash, *number)
+	if err != nil {
+		return nil, err
+	}
+	receipts := rawdb.ReadReceipts(a.db, blockHash, *number, block.Time(), a.config)
+	if len(receipts) != len(block.Transactions()) || types.DeriveSha(receipts, trie.NewStackTrie(nil)) != block.ReceiptHash() {
+		return nil, errors.New("history receipt commitment mismatch")
+	}
+	for i, tx := range block.Transactions() {
+		if tx.Hash() == hash {
+			signer := types.MakeSigner(a.config, block.Number(), block.Time())
+			return ethapi.MarshalReceipt(receipts[i], blockHash, *number, signer, tx, i), nil
+		}
+	}
+	return nil, errors.New("history transaction index mismatch")
+}
+
 func (a *historyAPI) blockNumber(number rpc.BlockNumber) (uint64, error) {
 	if number == rpc.EarliestBlockNumber {
 		return 0, nil

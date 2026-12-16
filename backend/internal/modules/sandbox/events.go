@@ -6,13 +6,14 @@ import (
 	"fmt"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/eventbus"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/ws"
 )
 
 // RegisterEventSubscriptions 订阅租户配额初始化及各副本的沙箱会话撤权事件。
 func RegisterEventSubscriptions(bus eventbus.Bus, svc *Service) error {
-	if bus == nil || svc == nil || svc.wsHub == nil {
+	if bus == nil || svc == nil || svc.sessions == nil {
 		return fmt.Errorf("sandbox event subscriptions require initialized bus and service")
 	}
 	err := bus.Subscribe(contracts.SubjectTenantProvisioned, "sandbox-tenant-provision", func(ctx context.Context, data []byte) error {
@@ -25,7 +26,7 @@ func RegisterEventSubscriptions(bus eventbus.Bus, svc *Service) error {
 	if err != nil {
 		return fmt.Errorf("sandbox subscribe tenant provision: %w", err)
 	}
-	if err := bus.SubscribeFanout(contracts.SubjectSandboxSessionsRevoked, handleSandboxSessionsRevoked(svc.wsHub)); err != nil {
+	if err := bus.SubscribeFanout(contracts.SubjectSandboxSessionsRevoked, handleSandboxSessionsRevoked(svc.sessions)); err != nil {
 		return fmt.Errorf("sandbox subscribe session revocation: %w", err)
 	}
 	return nil
@@ -48,7 +49,7 @@ func publishSandboxSessionsRevoked(ctx context.Context, bus eventbus.Bus, tenant
 	return bus.Publish(context.WithoutCancel(ctx), contracts.SubjectSandboxSessionsRevoked, contracts.SandboxSessionsRevokedEvent{TenantID: tenantID, Sessions: sessions})
 }
 
-func handleSandboxSessionsRevoked(hub sandboxSessionCloser) eventbus.Handler {
+func handleSandboxSessionsRevoked(hub ws.SessionCloser) eventbus.Handler {
 	return func(_ context.Context, data []byte) error {
 		if hub == nil {
 			return apperr.ErrSandboxToolProxyUnavailable

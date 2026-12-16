@@ -145,6 +145,12 @@ interface ImageClosureItem {
 
 /** 平台判题私有容器与 M2 编译输入使用同一明确契约。 */
 export interface SandboxPrivateSidecarSpec {
+  runtime_binding?: {
+    runtime_instance: string
+    target_endpoint: string
+    protocol: string
+    config_binding: string
+  }
   name: string
   image_url: string
   command: string[] | null

@@ -9,9 +9,9 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
@@ -67,7 +67,7 @@ func (s *Service) GetExperimentForTeacher(ctx context.Context, experimentID int6
 }
 
 // ListPublishedExperiments 查询学生可发现的已发布实验，并返回最小安全投影。
-func (s *Service) ListPublishedExperiments(ctx context.Context, courseID int64, keyword string, page, size int) ([]StudentExperimentDTO, int64, int, int, map[string]map[string]int64, error) {
+func (s *Service) ListPublishedExperiments(ctx context.Context, courseID int64, keyword string, page, size int) ([]StudentExperimentDTO, int64, int, int, pagex.Facets, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, nil, err
@@ -78,7 +78,7 @@ func (s *Service) ListPublishedExperiments(ctx context.Context, courseID int64, 
 	var total int64
 	groupByExperiment := map[int64]int64{}
 	progress := map[int64]StudentExperimentProgressDTO{}
-	var facets map[string]map[string]int64
+	var facets pagex.Facets
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		items, total, err = tx.ListExperiments(ctx, id.TenantID, courseID, ExperimentStatusPublished, keyword, page, size)
 		if err != nil {

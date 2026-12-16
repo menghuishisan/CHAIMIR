@@ -14,13 +14,13 @@ import {
   Button,
   Callout,
   Checkbox,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   FormField,
   Input,
   SegmentedControl,
@@ -119,37 +119,37 @@ export function ContentItemFormModal({
 
   if (editing && snapshot.status === 'loading') {
     return (
-      <Drawer open onOpenChange={(open) => !open && onClose()}>
-        <DrawerContent size="wide">
-          <DrawerHeader>
-            <DrawerTitle>{item.title}</DrawerTitle>
-            <DrawerDescription>正在读取题目正文…</DrawerDescription>
-          </DrawerHeader>
-          <DrawerBody>
+      <Dialog open onOpenChange={(open) => !open && onClose()}>
+        <DialogContent variant="right" size="wide">
+          <DialogHeader>
+            <DialogTitle>{item.title}</DialogTitle>
+            <DialogDescription>正在读取题目正文…</DialogDescription>
+          </DialogHeader>
+          <DialogBody>
             <Skeleton variant="line" lines={8} />
-          </DrawerBody>
-        </DrawerContent>
-      </Drawer>
+          </DialogBody>
+        </DialogContent>
+      </Dialog>
     )
   }
 
   if (editing && snapshot.status === 'error') {
     return (
-      <Drawer open onOpenChange={(open) => !open && onClose()}>
-        <DrawerContent size="wide" aria-describedby={undefined}>
-          <DrawerHeader>
-            <DrawerTitle>暂时打不开这道题</DrawerTitle>
-          </DrawerHeader>
-          <DrawerBody>
+      <Dialog open onOpenChange={(open) => !open && onClose()}>
+        <DialogContent variant="right" size="wide" aria-describedby={undefined}>
+          <DialogHeader>
+            <DialogTitle>暂时打不开这道题</DialogTitle>
+          </DialogHeader>
+          <DialogBody>
             <ResourceError resource={snapshot} surface="compact" />
-          </DrawerBody>
-          <DrawerFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button variant="outline" onClick={onClose}>
               关闭
             </Button>
-          </DrawerFooter>
-        </DrawerContent>
-      </Drawer>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     )
   }
 
@@ -306,7 +306,7 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
     typeValue,
   ])
 
-  const { errors, validate } = useFormValidation(
+  const { errors, validateSubmit, validationRef } = useFormValidation(
     useCallback(() => {
       const next: Record<string, string | null> = {
         code: editing
@@ -390,7 +390,7 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
    */
   const save = useCallback(
     async (mode: 'draft' | 'publish') => {
-      if (submitting !== undefined || !validate()) return
+      if (submitting !== undefined || !validateSubmit()) return
 
       setSubmitting(mode)
       setFormError(undefined)
@@ -466,7 +466,7 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
       title,
       typeValue,
       submitting,
-      validate,
+      validateSubmit,
       version,
       visibility,
     ]
@@ -486,16 +486,16 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
     compositionDeclarationError(declaration) !== undefined
 
   return (
-    <Drawer open onOpenChange={(open) => !open && submitting === undefined && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>{editing ? item.title || '编辑题目' : '新建题目'}</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && submitting === undefined && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>{editing ? item.title || '编辑题目' : '新建题目'}</DialogTitle>
+          <DialogDescription>
             {editing ? `${item.code} · 版本 ${item.version} · 草稿。` : ''}
             答案与判题配置对学生不可见;发布后这个版本就不能再改了。
-          </DrawerDescription>
-        </DrawerHeader>
-        <form
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef}
           onSubmit={(event) => {
             event.preventDefault()
             void save('draft')
@@ -503,7 +503,7 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
           noValidate
           className="flex min-h-0 flex-1 flex-col"
         >
-          <DrawerBody className="flex flex-col gap-4">
+          <DialogBody className="flex flex-col gap-4">
             {derivedFrom ? (
               <Callout tone="info">
                 {derivedFrom.usageCount > 0
@@ -524,7 +524,6 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
                   <Input
                     id={`${fieldId}-code`}
                     value={code}
-                    invalid={Boolean(errors.code)}
                     onChange={(event) => setCode(event.target.value)}
                   />
                 </FormField>
@@ -538,7 +537,6 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
                   <Input
                     id={`${fieldId}-version`}
                     value={version}
-                    invalid={Boolean(errors.version)}
                     onChange={(event) => setVersion(event.target.value)}
                   />
                 </FormField>
@@ -549,13 +547,12 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
               <Input
                 id={`${fieldId}-title`}
                 value={title}
-                invalid={Boolean(errors.title)}
                 onChange={(event) => setTitle(event.target.value)}
               />
             </FormField>
 
             {!editing ? (
-              <FormField label="题目类型" required helper="类型决定正文结构,创建后不可修改">
+              <FormField group label="题目类型" required helper="类型决定正文结构,创建后不可修改">
                 <SegmentedControl
                   aria-label="题目类型"
                   options={CONTENT_TYPES.map((value) => ({
@@ -585,7 +582,7 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
                   id={`${fieldId}-category`}
                   options={categoryOptions}
                   value={categoryId}
-                  placeholder={categories.status === 'loading' ? '正在读取分类' : '不归入分类'}
+                  placeholder={categories.status === 'loading' ? '正在读取分类' : undefined}
                   onValueChange={setCategoryId}
                 />
               </FormField>
@@ -612,7 +609,7 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
               </FormField>
             </div>
 
-            <FormField label="可见范围" required>
+            <FormField group label="可见范围" required>
               <SegmentedControl
                 aria-label="可见范围"
                 options={CONTENT_VISIBILITIES.map((value) => ({
@@ -638,7 +635,6 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
                       id={`${fieldId}-summary`}
                       value={summary}
                       rows={3}
-                      invalid={Boolean(errors.summary)}
                       onChange={(event) => setSummary(event.target.value)}
                     />
                   </FormField>
@@ -674,7 +670,6 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
                       id={`${fieldId}-statement`}
                       value={statement}
                       rows={6}
-                      invalid={Boolean(errors.statement)}
                       onChange={(event) => setStatement(event.target.value)}
                     />
                   </FormField>
@@ -739,7 +734,6 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
                       id={`${fieldId}-statement`}
                       value={statement}
                       rows={4}
-                      invalid={Boolean(errors.statement)}
                       onChange={(event) => setStatement(event.target.value)}
                     />
                   </FormField>
@@ -764,7 +758,6 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
                         min="1"
                         step="1"
                         value={maxScore}
-                        invalid={Boolean(errors.maxScore)}
                         onChange={(event) => setMaxScore(event.target.value)}
                       />
                     </FormField>
@@ -781,7 +774,6 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
                         id={`${fieldId}-options`}
                         value={options}
                         rows={4}
-                        invalid={Boolean(errors.options)}
                         onChange={(event) => setOptions(event.target.value)}
                       />
                     </FormField>
@@ -799,7 +791,6 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
                         min="1"
                         step="1"
                         value={blankCount}
-                        invalid={Boolean(errors.blankCount)}
                         onChange={(event) => setBlankCount(event.target.value)}
                       />
                     </FormField>
@@ -835,49 +826,47 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
                         onValueChange={setAnswer}
                       />
                     </FormField>
+                  ) : questionType === 'multiple_choice' ? (
+                    <FormField group label="标准答案" required error={errors.answer} helper="学生看不到标准答案">
+                      <div className="flex flex-col gap-2">
+                        {splitLines(options).map((option) => (
+                          <Checkbox
+                            key={option}
+                            label={option}
+                            checked={splitLines(answer).includes(option)}
+                            onCheckedChange={(checked) => {
+                              const selected = new Set(splitLines(answer))
+                              if (checked === true) selected.add(option)
+                              else selected.delete(option)
+                              setAnswer([...selected].join('\n'))
+                            }}
+                          />
+                        ))}
+                      </div>
+                    </FormField>
                   ) : (
                     <FormField
                       label="标准答案"
                       htmlFor={`${fieldId}-answer`}
                       required
                       error={errors.answer}
-                      helper={
-                        questionType === 'multiple_choice' || questionType === 'fill_blank'
-                          ? '每行填写一个答案,学生看不到标准答案'
-                          : questionType === 'short_answer'
-                            ? '简答题由教师批改,学生看不到参考答案'
-                            : '学生看不到标准答案'
-                      }
+                      helper={questionType === 'fill_blank'
+                        ? '每行填写一个答案,学生看不到标准答案'
+                        : questionType === 'short_answer'
+                          ? '简答题由教师批改,学生看不到参考答案'
+                          : '学生看不到标准答案'}
                     >
-                      {questionType === 'multiple_choice' ? (
-                        <div className="flex flex-col gap-2">
-                          {splitLines(options).map((option) => (
-                            <Checkbox
-                              key={option}
-                              label={option}
-                              checked={splitLines(answer).includes(option)}
-                              onCheckedChange={(checked) => {
-                                const selected = new Set(splitLines(answer))
-                                if (checked === true) selected.add(option)
-                                else selected.delete(option)
-                                setAnswer([...selected].join('\n'))
-                              }}
-                            />
-                          ))}
-                        </div>
-                      ) : questionType === 'fill_blank' ? (
+                      {questionType === 'fill_blank' ? (
                         <Textarea
                           id={`${fieldId}-answer`}
                           value={answer}
                           rows={Math.min(Math.max(Number(blankCount) || 2, 2), 8)}
-                          invalid={Boolean(errors.answer)}
                           onChange={(event) => setAnswer(event.target.value)}
                         />
                       ) : (
                         <Input
                           id={`${fieldId}-answer`}
                           value={answer}
-                          invalid={Boolean(errors.answer)}
                           onChange={(event) => setAnswer(event.target.value)}
                         />
                       )}
@@ -903,6 +892,7 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
             <div className="flex flex-col gap-4">
               {/* 附件三种类型共用:题面配图、说明文档、示例数据都走这里,学生取题面时可见 */}
               <FormField
+                group
                 label="正文附件"
                 helper={
                   editing
@@ -922,8 +912,8 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
             </div>
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </DrawerBody>
-          <DrawerFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button
               type="button"
               variant="ghost"
@@ -949,10 +939,10 @@ function ItemForm({ item, derivedFrom, snapshot, onClose, onSaved }: ItemFormPro
             >
               保存并发布
             </Button>
-          </DrawerFooter>
+          </DialogFooter>
         </form>
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }
 

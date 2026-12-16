@@ -7,7 +7,7 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 )
 
 // courseFacts 是一页课程的补充事实,键为课程或教师编号。

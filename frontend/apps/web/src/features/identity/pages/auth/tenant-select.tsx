@@ -1,6 +1,7 @@
 // TenantSelectPage 多学校选择页:手机号绑定多校时,选校后携 tenant_id 重新完成登录。
 // 凭证来自内存暂存(pendingLogin),刷新即失效——此时如实引导重新登录,凭证绝不持久化。
 
+import { AUTH_PATHS } from '../../../../utils/roleRouting'
 import { useCallback, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { ArrowLeft, ChevronRight, LoaderCircle } from 'lucide-react'
@@ -8,7 +9,7 @@ import { Button, Icon, TenantCrest } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { completeLogin } from '../../../../utils/authSession'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
-import { AuthFormBrand, AuthFormError, AuthHeading, AuthPanel, AuthQuietAction } from '../../components/AuthUI'
+import { AuthFormBrand, AuthFormError, AuthHeading, AuthQuietAction } from '../../components/AuthUI'
 import { clearPendingTenantLogin, getPendingTenantLogin } from './pendingLogin'
 
 /**
@@ -24,7 +25,7 @@ export default function TenantSelectPage() {
   /** backToLogin 清除暂存凭证并返回登录页 */
   const backToLogin = useCallback(() => {
     clearPendingTenantLogin()
-    navigate('/auth/login', { replace: true })
+    navigate(AUTH_PATHS.schoolLogin, { replace: true })
   }, [navigate])
 
   /** handleSelect 携所选租户重新提交登录 */
@@ -62,7 +63,7 @@ export default function TenantSelectPage() {
   // 直接访问本页或刷新后凭证已失效:如实引导重新登录
   if (!pending || pending.tenants.length === 0) {
     return (
-      <AuthPanel>
+      <>
         <AuthFormBrand />
         <div className="w-full max-w-sm">
           <AuthHeading
@@ -73,12 +74,12 @@ export default function TenantSelectPage() {
             返回登录
           </Button>
         </div>
-      </AuthPanel>
+      </>
     )
   }
 
   return (
-    <AuthPanel>
+    <>
       <AuthFormBrand />
       <div className="w-full max-w-sm">
         <AuthHeading
@@ -98,7 +99,7 @@ export default function TenantSelectPage() {
                   disabled={submittingTenantId !== null}
                   onClick={() => handleSelect(tenant.tenant_id)}
                   aria-busy={submitting || undefined}
-                  className="pressable flex w-full items-center gap-3 rounded-lg bg-dark-elevated px-4 py-3.5 text-left hover:bg-dark-surface focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-60"
+                  className="pressable flex w-full items-center gap-3 rounded-lg bg-dark-elevated px-4 py-3.5 text-left hover:bg-dark-surface disabled:pointer-events-none disabled:opacity-60"
                 >
                   <TenantCrest name={tenant.name} size="sm" onDark />
                   <span className="min-w-0 flex-1">
@@ -120,6 +121,6 @@ export default function TenantSelectPage() {
           换个账号登录
         </AuthQuietAction>
       </div>
-    </AuthPanel>
+    </>
   )
 }

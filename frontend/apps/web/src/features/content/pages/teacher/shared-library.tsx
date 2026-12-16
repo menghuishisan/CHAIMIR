@@ -9,23 +9,16 @@ import {
   Button,
   Callout,
   Card,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   FormField,
   Icon,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
   PageHeader,
   PageScaffold,
   Pagination,
@@ -36,11 +29,11 @@ import {
   TabsList,
   TabsTrigger,
   toast,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { useSession } from '../../../../components/RoleGuard/session'
 import { ResourceError, ResourceState } from '../../../../components/ResourceState'
-import { SearchBox } from '../../../../components/SearchBox'
 import { useAsyncResource, usePagedResource, useUrlState } from '../../../../hooks'
 import { facetCount, facetSum } from '../../../../utils/facets'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
@@ -190,16 +183,9 @@ function SharedQuestionLibrary({
               </li>
             ))}
           </ul>
-          <div className="mt-6">
-            <Pagination
-              page={shared.page}
-              pageSize={shared.pageSize}
-              total={shared.total}
-              onPageChange={shared.setPage}
-            />
-          </div>
         </>
       )}
+      <Pagination {...shared.pagination} className="mt-6" />
 
       {previewTarget ? (
         <SharedQuestionDrawer
@@ -256,17 +242,17 @@ function SharedQuestionDrawer({ item, onClose }: { item: ContentItem; onClose: (
   )
 
   return (
-    <Drawer open onOpenChange={(open) => !open && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>{item.title}</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>{item.title}</DialogTitle>
+          <DialogDescription>
             {contentTypeLabel(item.type)} · {contentDifficultyLabel(item.difficulty)} ·{' '}
             {contentAuthorTypeLabel(item.author_type)}。
             答案与判题配置不在共享范围内,这里只显示题面。
-          </DrawerDescription>
-        </DrawerHeader>
-        <DrawerBody className="flex flex-col gap-5">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-5">
           {cloned ? (
             <Callout tone="success" title="已克隆到本校题库">
               <p>
@@ -340,16 +326,16 @@ function SharedQuestionDrawer({ item, onClose }: { item: ContentItem; onClose: (
               )
             }}
           </ResourceState>
-        </DrawerBody>
-        <DrawerFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             关闭
           </Button>
           <Button variant="primary" leftIcon={Copy} onClick={() => setCloneOpen(true)}>
             {cloned ? '再克隆一份' : '克隆到本校'}
           </Button>
-        </DrawerFooter>
-      </DrawerContent>
+        </DialogFooter>
+      </DialogContent>
       {cloneOpen ? (
         <CloneSharedModal
           item={item}
@@ -360,7 +346,7 @@ function SharedQuestionDrawer({ item, onClose }: { item: ContentItem; onClose: (
           }}
         />
       ) : null}
-    </Drawer>
+    </Dialog>
   )
 }
 
@@ -393,13 +379,13 @@ function CloneSharedModal({ item, onClose, onCloned }: CloneSharedModalProps) {
   const [newVersion, setNewVersion] = useState('1.0.0')
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     code: /^[a-z0-9-]{3,}$/.test(newCode.trim()) ? null : '短名用小写字母、数字与连字符,至少 3 位',
     version: /^\d+\.\d+\.\d+$/.test(newVersion.trim()) ? null : '版本号形如 1.0.0',
   }))
 
   const submit = useCallback(async () => {
-    if (working || !validate()) return
+    if (working || !validateSubmit()) return
     const code = newCode.trim()
     const version = newVersion.trim()
     setFormError(undefined)
@@ -413,18 +399,18 @@ function CloneSharedModal({ item, onClose, onCloned }: CloneSharedModalProps) {
     } finally {
       setWorking(false)
     }
-  }, [item.id, newCode, newVersion, onCloned, validate, working])
+  }, [item.id, newCode, newVersion, onCloned, validateSubmit, working])
 
   return (
-    <Modal open onOpenChange={(open) => !open && !working && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>克隆到本校题库</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>克隆到本校题库</DialogTitle>
+          <DialogDescription>
             克隆得到的是本校的独立草稿,你可以自由修改;源学校后续改动不会影响你的副本,你的修改也不会回传给源学校。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <p className="text-base font-medium text-ink">{item.title}</p>
           <div className="grid gap-4 sm:grid-cols-2">
             <FormField
@@ -436,7 +422,6 @@ function CloneSharedModal({ item, onClose, onCloned }: CloneSharedModalProps) {
               <Input
                 id="shared-clone-code"
                 value={newCode}
-                invalid={Boolean(errors.code)}
                 onBlur={() => validate(['code'])}
                 onChange={(event) => setNewCode(event.target.value)}
               />
@@ -450,23 +435,22 @@ function CloneSharedModal({ item, onClose, onCloned }: CloneSharedModalProps) {
               <Input
                 id="shared-clone-version"
                 value={newVersion}
-                invalid={Boolean(errors.version)}
                 onBlur={() => validate(['version'])}
                 onChange={(event) => setNewVersion(event.target.value)}
               />
             </FormField>
           </div>
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" disabled={working} onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" leftIcon={Copy} loading={working} onClick={() => void submit()}>
             确认克隆
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

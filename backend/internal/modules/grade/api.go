@@ -5,15 +5,15 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
-	"chaimir/pkg/apperr"
 
 	"github.com/gin-gonic/gin"
 )
 
 // RegisterRoutes 注册成绩中心 HTTP API。
-func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.IdentityService) error {
+func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.AccountRoleReader) error {
 	if r == nil || svc == nil || authn == nil {
 		return apperr.ErrHTTPServiceMissing
 	}
@@ -61,7 +61,7 @@ func (a gradeAPI) listOwnReviews(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(ReviewStatusRejected), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", ReviewStatusRejected)
 	if !ok {
 		return
 	}
@@ -133,11 +133,11 @@ func (a gradeAPI) listReviews(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(ReviewStatusRejected), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", ReviewStatusRejected)
 	if !ok {
 		return
 	}
-	isLocked, ok := httpx.QueryInt16(c, "is_locked", httpx.QueryIntRule{Default: 0, Min: 0, Max: 2, HasMax: true})
+	isLocked, ok := httpx.QueryInt16(c, "is_locked", 2)
 	if !ok {
 		return
 	}
@@ -147,7 +147,7 @@ func (a gradeAPI) listReviews(c *gin.Context) {
 		return
 	}
 	out5, total, p, s, facets, err := a.svc.ListReviews(c.Request.Context(), status, isLocked, semesterID, page, size)
-	httpx.WritePageWithFacets(c, out5, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out5, total, p, s, facets, err)
 }
 
 // approveReview 绑定审核通过操作。
@@ -230,12 +230,12 @@ func (a gradeAPI) listAppeals(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(AppealStatusRejected), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", AppealStatusRejected)
 	if !ok {
 		return
 	}
 	out9, total, p, s, facets, err := a.svc.ListAppeals(c.Request.Context(), status, page, size)
-	httpx.WritePageWithFacets(c, out9, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out9, total, p, s, facets, err)
 }
 
 // acceptAppeal 绑定申诉受理操作。
@@ -285,7 +285,7 @@ func (a gradeAPI) listWarnings(c *gin.Context) {
 		return
 	}
 	// status=0 表示不过滤;只接受学生确认状态,投递状态不进入公开筛选。
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(WarningStatusAcknowledged), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", WarningStatusAcknowledged)
 	if !ok {
 		return
 	}
@@ -294,7 +294,7 @@ func (a gradeAPI) listWarnings(c *gin.Context) {
 		return
 	}
 	out11, total, p, s, facets, err := a.svc.ListWarnings(c.Request.Context(), studentID, status, semesterID, page, size)
-	httpx.WritePageWithFacets(c, out11, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out11, total, p, s, facets, err)
 }
 
 // ackWarning 绑定学生确认预警操作。

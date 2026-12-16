@@ -1,14 +1,14 @@
 // 实验编排向导页(教师深页,/teacher/experiments/:experimentId 与 /teacher/experiments/new)。设计 §7.4:
-// 页头为实验名 + 状态 + 保存状态;下方步骤条(已完成的步骤可点回去,当前步骤写进地址 ?step=);
+// 页头为实验名 + 状态;下方步骤条(已完成的步骤可点回去,当前步骤写进地址 ?step=);
 // 主体左边是当前步骤的表单,≥1280px 时右边是「编排摘要」(各步已配置的内容,点一步跳过去);
-// 底部固定操作条「上一步 / 保存并进入下一步」,最后一步为「校验并发布」。离开时有未保存内容要拦一下。
+// 底部操作区负责保存反馈与步骤切换，最后一步校验后发布。
 //
 // FE-7:进入先拉服务端草稿(新建时先建草稿再进入),每步「下一步」即整体保存并推进
 // wizard_step;刷新或换设备回到上次所在步骤(地址里没有 step 时以服务端 wizard_step 为准)。
 // 步进用 Steps 组件,不做成手填数字输入(规范 §6.6)。
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useNavigate, useParams, useSearchParams } from 'react-router'
+import { useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { useNavigate, useParams } from 'react-router'
 import { ArrowLeft, ArrowRight, CircleCheck, Copy, LayoutTemplate, Send } from 'lucide-react'
 import {
   ExperimentCollabMode,
@@ -18,17 +18,16 @@ import {
   type ValidationResult,
 } from '@chaimir/api-client'
 import {
-  Autosave,
   Button,
   Callout,
   DescriptionList,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   PageSection,
@@ -38,6 +37,8 @@ import {
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { collectAllPages } from '../../../../utils/allPages'
+import { formatTime } from '../../../../utils/formatters'
+import { useRouteSearch } from '../../../../hooks/useRouteSearch'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { ResourceState } from '../../../../components/ResourceState'
 import { useAsyncResource, usePageLocation, locationLabel } from '../../../../hooks'
@@ -182,7 +183,7 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
   const [publishing, setPublishing] = useState(false)
   const [actionError, setActionError] = useState<string>()
 
-  const [searchParams, setSearchParams] = useSearchParams()
+  const [searchParams, editSearch] = useRouteSearch()
   const urlStep = Number(searchParams.get('step'))
   // 地址里的 step 从 1 起;没有或不合法时用服务端记录的 wizard_step。
   // 地址只能回到服务端记录过的步骤之内,不能靠改地址跳过未完成的步骤
@@ -196,15 +197,10 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
   useEffect(() => {
     const step = String(persistence.stepIndex + 1)
     if (searchParams.get('step') === step) return
-    setSearchParams(
-      (previous) => {
-        const params = new URLSearchParams(previous)
-        params.set('step', step)
-        return params
-      },
-      { replace: true },
-    )
-  }, [persistence.stepIndex, searchParams, setSearchParams])
+    editSearch((params) => {
+      params.set('step', step)
+    })
+  }, [persistence.stepIndex, searchParams, editSearch])
 
   // 未保存改动:与最近一次保存(或进入时)的草稿快照比对
   const [savedSnapshot, setSavedSnapshot] = useState(() => JSON.stringify(draftFromExperiment(experiment)))
@@ -219,7 +215,7 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
   }, [])
 
   /** validateStep 校验当前步的必填项,返回是否可以进入下一步。 */
-  const { errors, validate: validateStep } = useFormValidation(useCallback(() => {
+  const { errors, validateSubmit: validateStep, validationRef } = useFormValidation(useCallback(() => {
     const stepKey = WIZARD_STEPS[persistence.stepIndex].key
     const next: Record<string, string | null> = {}
 
@@ -299,6 +295,8 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
 
   const stepKey = WIZARD_STEPS[persistence.stepIndex].key
   const isLastStep = persistence.stepIndex === WIZARD_STEP_COUNT - 1
+  const saveErrorId = useId()
+  const savedAt = persistence.savedAt?.toISOString()
 
   const steps = useMemo(
     () =>
@@ -316,24 +314,6 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
         title={draft.name || '未命名实验'}
         status={<StatusIndicator tone={experimentStatusTone(experiment.status)} label={experimentStatusLabel(experiment.status)} />}
         meta={[{ label: '课程', value: courses.find((course) => course.id === draft.course_id)?.name }]}
-        actions={
-          <div className="flex items-center gap-2">
-            {dirty && !persistence.saving ? <span className="text-sm text-ink-sub">有改动未保存</span> : null}
-            <Autosave
-              state={
-                persistence.saving
-                  ? 'saving'
-                  : persistence.saveError
-                    ? 'error'
-                    : persistence.savedAt
-                      ? 'saved'
-                      : 'idle'
-              }
-              savedAt={persistence.savedAt}
-              onRetry={() => void saveCurrent()}
-            />
-          </div>
-        }
       />
 
       <div className="mb-6">
@@ -341,8 +321,7 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
       </div>
 
       <div className="flex flex-col gap-6 xl:flex-row xl:items-start">
-        <div className="flex min-w-0 flex-1 flex-col gap-4">
-          {persistence.saveError ? <Callout tone="danger">{persistence.saveError}</Callout> : null}
+        <div ref={validationRef} className="flex min-w-0 flex-1 flex-col gap-4">
           {actionError ? <Callout tone="danger">{actionError}</Callout> : null}
 
           {stepKey === 'basic' ? (
@@ -373,11 +352,27 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
 
       <UnsavedChangesGuard
         when={dirty}
-        description="不保存就离开,这一步里改动的内容会丢失。"
-        onSave={saveCurrent}
+        description={persistence.saving
+          ? '正在保存草稿。保存成功后将前往所选页面。'
+          : '不保存就离开,这一步里改动的内容会丢失。'}
+        onSave={persistence.saving ? undefined : saveCurrent}
       />
 
-      <div className="sticky bottom-4 z-sticky mt-6 rounded-lg bg-surface px-4 py-3 shadow-md">
+      <div className="sticky bottom-4 z-sticky mt-6 flex flex-col gap-3 rounded-lg bg-surface px-4 py-3 shadow-md">
+        {persistence.saveError ? (
+          <Callout tone="danger"><span id={saveErrorId}>{persistence.saveError}</span></Callout>
+        ) : null}
+        <p role="status" className="text-sm text-ink-sub empty:sr-only">
+          {persistence.saving
+            ? '正在保存…'
+            : persistence.saveError
+              ? null
+              : dirty
+                ? '有改动未保存'
+                : savedAt
+                  ? <>已保存 <time dateTime={savedAt}>{formatTime(savedAt)}</time></>
+                  : null}
+        </p>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <Button
             variant="outline"
@@ -388,7 +383,12 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
             上一步
           </Button>
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="ghost" loading={persistence.saving} onClick={() => void saveCurrent()}>
+            <Button
+              variant="ghost"
+              loading={persistence.saving}
+              aria-describedby={persistence.saveError ? saveErrorId : undefined}
+              onClick={() => void saveCurrent()}
+            >
               保存草稿
             </Button>
             {isLastStep ? (
@@ -414,18 +414,18 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
         </div>
       </div>
 
-      <Modal
+      <Dialog
         open={validateResult !== undefined}
         onOpenChange={(open) => !open && setValidateResult(undefined)}
       >
-        <ModalContent size="lg">
-          <ModalHeader>
-            <ModalTitle>发布前校验结果</ModalTitle>
-            <ModalDescription>
+        <DialogContent size="lg">
+          <DialogHeader>
+            <DialogTitle>发布前校验结果</DialogTitle>
+            <DialogDescription>
               校验会检查运行时是否可用、题目版本是否锁定、检查点与阶段引用是否完整。
-            </ModalDescription>
-          </ModalHeader>
-          <ModalBody className="flex flex-col gap-3">
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody className="flex flex-col gap-3">
             {validateResult?.ok ? (
               <Callout tone="success" title="校验通过">
                 依赖完整,可以发布给学生。
@@ -436,8 +436,8 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
               </Callout>
             )}
             <ExperimentValidationIssues issues={validateResult?.issues ?? []} />
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button variant="outline" onClick={() => setValidateResult(undefined)}>
               继续修改
             </Button>
@@ -450,9 +450,9 @@ function WizardContent({ experiment, courses }: WizardContentProps) {
             >
               确认发布
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   )
 }
@@ -491,7 +491,7 @@ function WizardSummary({ draft, current, reached, onJump }: WizardSummaryProps) 
                 disabled={index > reached}
                 aria-current={index === current ? 'step' : undefined}
                 className={
-                  'w-full rounded-md px-2 py-2 text-left transition-colors duration-fast focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent disabled:cursor-default disabled:opacity-60 ' +
+                  'w-full rounded-md px-2 py-2 text-left transition-colors duration-fast focus-visible:-outline-offset-2 disabled:cursor-default disabled:opacity-60 ' +
                   (index === current ? 'bg-primary-soft' : 'enabled:hover:bg-surface-hover')
                 }
               >

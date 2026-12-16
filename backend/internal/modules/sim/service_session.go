@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // ReportAction 保存用户操作序列,同 seq 同内容幂等,同 seq 不同内容拒绝。
@@ -62,14 +62,14 @@ func (s *Service) ReportAction(ctx context.Context, tenantID, accountID, session
 			}
 			return apperr.ErrSimActionSeqInvalid
 		}
-		if !db.IsNoRows(err) {
+		if !storeerr.IsMissing(err) {
 			return apperr.ErrSimActionSeqInvalid.WithCause(err)
 		}
 		last, err := tx.GetLastAction(ctx, tenantID, sessionID)
-		if err != nil && !db.IsNoRows(err) {
+		if err != nil && !storeerr.IsMissing(err) {
 			return apperr.ErrSimActionSeqInvalid.WithCause(err)
 		}
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			if req.Seq != 1 {
 				return apperr.ErrSimActionSeqInvalid
 			}
@@ -135,7 +135,7 @@ func (s *Service) ShareSession(ctx context.Context, tenantID, accountID, session
 			if err == nil {
 				return nil
 			}
-			if !db.IsNoRows(err) {
+			if !storeerr.IsMissing(err) {
 				return apperr.ErrSimShareCodeInvalid.WithCause(err)
 			}
 			lastErr = err

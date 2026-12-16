@@ -1,7 +1,18 @@
-// Package privacy 提供数据脱敏和敏感字段识别。
+// Package privacy 提供手机号和凭据数据脱敏。
 package privacy
 
-import "strings"
+import (
+	"regexp"
+	"slices"
+	"strings"
+)
+
+const mainlandMobile = "1[3-9][0-9]{9}"
+
+var (
+	phoneNumber = regexp.MustCompile("^" + mainlandMobile + "$")
+	phoneInText = regexp.MustCompile(`\b` + mainlandMobile + `\b`)
+)
 
 var keySeparators = strings.NewReplacer("-", "", "_", "")
 
@@ -11,7 +22,6 @@ var credentialKeyMarkers = []string{
 	"privatekey",
 	"accesskey",
 	"signingkey",
-	"sessionsecret",
 	"secret",
 	"token",
 	"credential",
@@ -20,50 +30,40 @@ var credentialKeyMarkers = []string{
 	"cookie",
 }
 
-var resultSensitiveKeyMarkers = []string{
-	"answer",
-	"solution",
-	"judgeconfig",
-	"testcases",
-	"flag",
-	"suitesource",
+// NormalizePhone 返回去除首尾空白的大陆手机号，格式无效时返回空串和 false。
+func NormalizePhone(raw string) (string, bool) {
+	phone := strings.TrimSpace(raw)
+	if !phoneNumber.MatchString(phone) {
+		return "", false
+	}
+	return phone, true
 }
 
-// MaskPhone 对中国大陆手机号做用户向掩码展示,输入须为 11 位数字。
-func MaskPhone(phone string) string {
-	phone = strings.TrimSpace(phone)
-	if len(phone) != 11 || phone[0] != '1' || phone[1] < '3' || phone[1] > '9' {
+// MaskPhone 为完整手机号字段保留前三位与末四位。
+func MaskPhone(raw string) string {
+	phone, ok := NormalizePhone(raw)
+	if !ok {
 		return ""
 	}
-	for i := range len(phone) {
-		if phone[i] < '0' || phone[i] > '9' {
-			return ""
-		}
-	}
+	return maskPhoneDigits(phone)
+}
+
+// MaskPhonesInText 遮盖日志文本中具有词边界的完整手机号。
+func MaskPhonesInText(text string) string {
+	return phoneInText.ReplaceAllStringFunc(text, maskPhoneDigits)
+}
+
+func maskPhoneDigits(phone string) string {
 	return phone[:3] + "****" + phone[7:]
 }
 
 // IsCredentialKey 判断字段名是否携带密码、token、密钥等凭据语义。
 func IsCredentialKey(key string) bool {
-	return containsKeyMarker(key, credentialKeyMarkers)
+	return containsKeyMarker(normalizeKey(key), credentialKeyMarkers)
 }
 
-// IsResultSensitiveKey 判断用户可见结果字段是否可能携带答案、flag 或凭据。
-func IsResultSensitiveKey(key string) bool {
-	return IsCredentialKey(key) || containsKeyMarker(key, resultSensitiveKeyMarkers)
-}
-
-// ContainsResultSensitiveText 判断用户可见文本中是否包含明显答案、flag 或私钥片段。
-func ContainsResultSensitiveText(value string) bool {
-	return strings.Contains(strings.ToLower(value), "-----begin") || IsResultSensitiveKey(value)
-}
+func normalizeKey(key string) string { return keySeparators.Replace(strings.ToLower(key)) }
 
 func containsKeyMarker(key string, markers []string) bool {
-	normalized := keySeparators.Replace(strings.ToLower(strings.TrimSpace(key)))
-	for _, marker := range markers {
-		if strings.Contains(normalized, marker) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(markers, func(marker string) bool { return strings.Contains(key, marker) })
 }

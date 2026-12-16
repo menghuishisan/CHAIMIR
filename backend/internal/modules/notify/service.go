@@ -7,12 +7,11 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/tenant"
-	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
 )
 
@@ -21,11 +20,10 @@ type Service struct {
 	store       Store
 	ids         snowflake.Generator
 	redis       RateLimiter
-	hub         *ws.Hub
+	broadcast   func(string, []byte) int
 	bus         eventbus.Bus
-	roles       RoleReader
-	logins      contracts.RealtimeLoginReader
-	contests    contracts.ContestReadService
+	roles       contracts.AccountRoleReader
+	contests    contracts.ContestLeaderboardAuthorizer
 	experiments contracts.ExperimentProgressReadService
 	audit       audit.Writer
 	cfg         config.NotifyConfig
@@ -36,21 +34,15 @@ type RateLimiter interface {
 	IncrWithTTL(ctx context.Context, key string, ttl time.Duration) (int64, error)
 }
 
-// RoleReader 定义 M10 使用的账号角色只读契约。
-type RoleReader interface {
-	HasRole(ctx context.Context, accountID int64, role string) (bool, error)
-}
-
 // ServiceDeps 是 M10 服务装配依赖。
 type ServiceDeps struct {
 	Store       Store
 	IDs         snowflake.Generator
 	Redis       RateLimiter
-	Hub         *ws.Hub
+	Broadcast   func(string, []byte) int
 	EventBus    eventbus.Bus
-	Roles       RoleReader
-	Logins      contracts.RealtimeLoginReader
-	Contests    contracts.ContestReadService
+	Roles       contracts.AccountRoleReader
+	Contests    contracts.ContestLeaderboardAuthorizer
 	Experiments contracts.ExperimentProgressReadService
 	Audit       audit.Writer
 	Config      config.NotifyConfig
@@ -58,13 +50,13 @@ type ServiceDeps struct {
 
 // NewService 构造 M10 服务。
 func NewService(deps ServiceDeps) (*Service, error) {
-	if deps.Store == nil || deps.IDs == nil || deps.Redis == nil || deps.Hub == nil || deps.EventBus == nil || deps.Roles == nil || deps.Logins == nil || deps.Contests == nil || deps.Experiments == nil || deps.Audit == nil {
+	if deps.Store == nil || deps.IDs == nil || deps.Redis == nil || deps.Broadcast == nil || deps.EventBus == nil || deps.Roles == nil || deps.Contests == nil || deps.Experiments == nil || deps.Audit == nil {
 		return nil, fmt.Errorf("notify service 依赖不完整")
 	}
 	if deps.Config.SendRateWindowSeconds <= 0 || deps.Config.SendRateMax <= 0 {
 		return nil, fmt.Errorf("notify service 配置不完整")
 	}
-	return &Service{store: deps.Store, ids: deps.IDs, redis: deps.Redis, hub: deps.Hub, bus: deps.EventBus, roles: deps.Roles, logins: deps.Logins, contests: deps.Contests, experiments: deps.Experiments, audit: deps.Audit, cfg: deps.Config}, nil
+	return &Service{store: deps.Store, ids: deps.IDs, redis: deps.Redis, broadcast: deps.Broadcast, bus: deps.EventBus, roles: deps.Roles, contests: deps.Contests, experiments: deps.Experiments, audit: deps.Audit, cfg: deps.Config}, nil
 }
 
 // currentIdentityAllowPlatform 读取公告发布需要的租户或平台身份。

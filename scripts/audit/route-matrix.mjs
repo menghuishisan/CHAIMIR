@@ -87,9 +87,20 @@ function parsePackage(dir) {
   )
   if (!files.length) return []
 
+  const sources = files.map(file => ({ file, lines: readFileSync(file, 'utf8').split(/\r?\n/) }))
+  const pathConstants = new Map()
+  function pathValue(expr) {
+    const literal = /^"([^"\\]*)"$/.exec(expr)
+    return literal ? literal[1] : (pathConstants.get(expr) ?? `?{${expr}}`)
+  }
   const blocks = []
-  for (const f of files) {
-    const lines = readFileSync(f, 'utf8').split(/\r?\n/)
+  for (const { lines } of sources) {
+    for (const line of lines) {
+      const match = /^const\s+(\w+)(?:\s+string)?\s*=\s*"([^"\\]*)"\s*(?:\/\/.*)?$/.exec(line)
+      if (match) pathConstants.set(match[1], match[2])
+    }
+  }
+  for (const { file: f, lines } of sources) {
     for (const fn of splitFuncs(lines)) {
       const routerParam = (/(\w+)\s+gin\.IRouter/.exec(fn.params) || [])[1] || null
       const groupDefs = new Map()
@@ -101,8 +112,7 @@ function parsePackage(dir) {
         if (gm) {
           const ca = callArgs(t, new RegExp(`${gm[2]}\\.Group\\(`))
           if (ca) {
-            const suffix = /^"([^"]*)"$/.exec(ca.args[0] || '""')
-            groupDefs.set(gm[1], { base: gm[2], suffix: suffix ? suffix[1] : '', mw: ca.args.slice(1).join(', ') })
+            groupDefs.set(gm[1], { base: gm[2], suffix: pathValue(ca.args[0]), mw: ca.args.slice(1).join(', ') })
             continue
           }
         }
@@ -112,10 +122,9 @@ function parsePackage(dir) {
         if (rm) {
           const ca = callArgs(t.slice(rm[1].length), new RegExp(`^\\.${rm[2]}\\(`))
           if (ca && ca.args.length >= 2) {
-            const sub = /^"([^"]*)"$/.exec(ca.args[0])
             registrations.push({
               line, groupVar: rm[1], method: rm[2],
-              sub: sub ? sub[1] : ca.args[0],
+              sub: pathValue(ca.args[0]),
               inlineMw: ca.args.slice(1, -1).join(', '),
               handler: ca.args[ca.args.length - 1],
             })
@@ -127,13 +136,12 @@ function parsePackage(dir) {
         if (mm2) {
           const ca = callArgs(t, new RegExp(`${mm2[1]}\\.Match\\(`))
           if (ca && ca.args.length >= 3) {
-            const sub = /^"([^"]*)"$/.exec(ca.args[1])
             for (const meth of ca.args[0].matchAll(/http\.Method(\w+)|"([A-Z]+)"/g)) {
               const m = (meth[1] ?? meth[2]).toUpperCase()
               if (!HTTP_METHODS.has(m)) continue
               registrations.push({
                 line, groupVar: mm2[1], method: m,
-                sub: sub ? sub[1] : ca.args[1],
+                sub: pathValue(ca.args[1]),
                 inlineMw: ca.args.slice(2, -1).join(', '),
                 handler: ca.args[ca.args.length - 1],
               })
@@ -155,7 +163,7 @@ function parsePackage(dir) {
     const inline = /^(\w+)\.Group\(/.exec(expr)
     if (inline) {
       const ca = callArgs(expr, new RegExp(`^${inline[1]}\\.Group\\(`))
-      const suffix = ca ? (/^"([^"]*)"$/.exec(ca.args[0] || '""') || ['', ''])[1] : ''
+      const suffix = ca ? pathValue(ca.args[0]) : '?'
       const mw = ca ? ca.args.slice(1).join(', ') : ''
       return resolveExpr(block, inline[1], depth + 1).map((p) => ({ prefix: p.prefix + suffix, guards: [...p.guards, ...guardsOf(mw)] }))
     }

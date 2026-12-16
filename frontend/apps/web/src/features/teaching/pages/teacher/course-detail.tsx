@@ -16,12 +16,12 @@ import {
   MenuContent,
   MenuItem,
   MenuTrigger,
-  Modal,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Skeleton,
@@ -241,27 +241,27 @@ function CourseDetailContent({
         />
       ) : null}
 
-      <Modal open={publishOpen} onOpenChange={(open) => (publishing ? undefined : setPublishOpen(open))}>
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>发布「{course.name}」?</ModalTitle>
-            <ModalDescription>发布后学生可以用邀请码加入,课程基础信息将不能再随意修改。</ModalDescription>
-          </ModalHeader>
+      <Dialog open={publishOpen} onOpenChange={(open) => (publishing ? undefined : setPublishOpen(open))}>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>发布「{course.name}」?</DialogTitle>
+            <DialogDescription>发布后学生可以用邀请码加入,课程基础信息将不能再随意修改。</DialogDescription>
+          </DialogHeader>
           {outline.lessons.length === 0 ? (
             <div className="px-6">
               <Callout tone="warning">这门课还没有课时,学生加入后会看到一门空课。建议先在「章节课时」里加上内容。</Callout>
             </div>
           ) : null}
-          <ModalFooter>
+          <DialogFooter>
             <Button variant="outline" disabled={publishing} onClick={() => setPublishOpen(false)}>
               取消
             </Button>
             <Button variant="seal" loading={publishing} onClick={() => void publish()}>
               发布课程
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   )
 }

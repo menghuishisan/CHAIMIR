@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/pkg/logging"
 )
 
 var (
@@ -41,16 +43,17 @@ func (s *Service) currentSandboxTools(ctx context.Context, sb Sandbox, snapshot 
 	if err != nil {
 		return nil, err
 	}
-	var failures []error
-	for index := range tools {
-		status, err := s.sandboxToolStatus(ctx, sb, tools[index])
+	for index, tool := range tools {
+		status, err := s.sandboxToolStatus(ctx, sb, tool)
 		if err != nil {
-			failures = append(failures, fmt.Errorf("读取工具状态失败: tool_code=%s: %w", tools[index].ToolCode, err))
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			logging.ErrorContext(ctx, "sandbox tool status unavailable", apperr.ErrSandboxToolProxyUnavailable.WithCause(err),
+				slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID), slog.String("tool_code", tool.ToolCode))
+			status = SandboxToolStatusUnknown
 		}
 		tools[index].Status = status
-	}
-	if err := errors.Join(failures...); err != nil {
-		return nil, apperr.ErrSandboxToolProxyUnavailable.WithCause(err)
 	}
 	return tools, nil
 }

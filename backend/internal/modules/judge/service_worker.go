@@ -3,6 +3,7 @@ package judge
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -14,14 +15,13 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/background"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
-	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 )
@@ -48,10 +48,7 @@ func (s *Service) RunWorkerOnce(ctx context.Context) error {
 	}
 	var expired []JudgeTask
 	var tasks []JudgeTask
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return errors.Join(failures, apperr.ErrJudgeTaskPersistFailed.WithCause(err))
-	}
+	leaseToken := rand.Text()
 	now := time.Now()
 	leaseUntil := now.Add(time.Duration(s.cfg.TaskLeaseDurationMs) * time.Millisecond)
 	staleBefore := now
@@ -376,31 +373,13 @@ func (s *Service) waitSandboxReady(ctx context.Context, task JudgeTask, sandboxI
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	waitError := func(err error) error {
+	if err := s.sandbox.WaitSandboxReady(waitCtx, task.TenantID, sandboxID, interval); err != nil {
 		if ctx.Err() == nil && errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
 			return apperr.ErrJudgeTimeout.WithCause(err)
 		}
 		return apperr.ErrJudgeWorkerFailed.WithCause(err)
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		info, err := s.sandbox.GetSandbox(waitCtx, task.TenantID, sandboxID)
-		if err != nil || waitCtx.Err() != nil {
-			return waitError(errors.Join(err, waitCtx.Err()))
-		}
-		if info.Status == contracts.SandboxStatusFailed || info.Status == contracts.SandboxStatusDestroyed {
-			return apperr.ErrJudgeWorkerFailed
-		}
-		if contracts.SandboxExecutionReady(info.Phase, info.Status) {
-			return nil
-		}
-		select {
-		case <-waitCtx.Done():
-			return waitError(waitCtx.Err())
-		case <-ticker.C:
-		}
-	}
+	return nil
 }
 
 // injectPrivateSuite 读取 M5 套件对象并通过 M2 私有卷域安全注入。
@@ -588,10 +567,7 @@ func (s *Service) publishPendingOutbox(ctx context.Context) error {
 	if limit <= 0 {
 		return apperr.ErrJudgeEventPublishFailed
 	}
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return apperr.ErrJudgeEventPublishFailed.WithCause(err)
-	}
+	leaseToken := rand.Text()
 	leaseUntil := time.Now().Add(time.Duration(s.cfg.OutboxLeaseDurationMs) * time.Millisecond)
 	maxAttempts := s.cfg.OutboxMaxAttempts
 	if maxAttempts <= 0 {

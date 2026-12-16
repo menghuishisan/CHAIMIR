@@ -15,19 +15,13 @@ import {
   Callout,
   FormField,
   Input,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogFooter,
   Progress,
   SegmentedControl,
   Steps,
@@ -76,7 +70,7 @@ export function AccountImportModal({ onClose, onCommitted }: AccountImportModalP
   const [activationCodes, setActivationCodes] = useState<ImportActivationCode[]>()
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     file: file ? null : '请选择要导入的文件',
   }), target)
   // 导入时按组织名称匹配归属:教师要有院系、学生要有班级,还没建时先提示去建组织架构
@@ -99,7 +93,7 @@ export function AccountImportModal({ onClose, onCommitted }: AccountImportModalP
   }, [target])
 
   const runPreview = useCallback(async () => {
-    if (working || !validate() || !file) return
+    if (working || !validateSubmit() || !file) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -111,7 +105,7 @@ export function AccountImportModal({ onClose, onCommitted }: AccountImportModalP
       setWorking(false)
       setUploadProgress(undefined)
     }
-  }, [file, target, validate, working])
+  }, [file, target, validateSubmit, working])
 
   const commit = useCallback(async () => {
     if (!preview) return
@@ -148,15 +142,15 @@ export function AccountImportModal({ onClose, onCommitted }: AccountImportModalP
   // 激活码清单态:必须让管理员先记录,关闭即刷新列表
   if (activationCodes) {
     return (
-      <Modal open onOpenChange={() => onCommitted()}>
-        <ModalContent size="xl">
-          <ModalHeader>
-            <ModalTitle>导入完成,请转交激活码</ModalTitle>
-            <ModalDescription>
+      <Dialog open onOpenChange={() => onCommitted()}>
+        <DialogContent size="xl">
+          <DialogHeader>
+            <DialogTitle>导入完成,请转交激活码</DialogTitle>
+            <DialogDescription>
               每个账号的激活码只显示这一次。请导出或抄录后分发给本人,关闭后无法再次查看。
-            </ModalDescription>
-          </ModalHeader>
-          <ModalBody className="flex flex-col gap-4">
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody className="flex flex-col gap-4">
             <Callout tone="warning">
               激活码等同于首次登录凭据,请通过本人可信的渠道转交,不要在群聊里公开。
             </Callout>
@@ -172,27 +166,27 @@ export function AccountImportModal({ onClose, onCommitted }: AccountImportModalP
                 badge: <span className="font-mono text-sm text-ink">{item.activation_code}</span>,
               })}
             />
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button variant="primary" onClick={() => onCommitted()}>
               我已记录,关闭
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     )
   }
 
   return (
-    <Drawer open onOpenChange={(open) => !open && !working && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>批量导入账号</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>批量导入账号</DialogTitle>
+          <DialogDescription>
             先上传文件做校验预览,确认无误后提交开通。预览结果保存在服务器,中途离开也不会丢。
-          </DrawerDescription>
-        </DrawerHeader>
-        <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <Steps steps={IMPORT_STEPS} current={preview ? 2 : file ? 1 : 0} />
           {orgMissing ? (
             <Callout tone="warning" title={target === 'teacher' ? '还没有院系' : '还没有班级'}>
@@ -204,7 +198,7 @@ export function AccountImportModal({ onClose, onCommitted }: AccountImportModalP
               </p>
             </Callout>
           ) : null}
-          <FormField label="导入对象" required helper="教师与学生的模板列不同,请选对再下载模板和上传">
+          <FormField group label="导入对象" required helper="教师与学生的模板列不同,请选对再下载模板和上传">
             <SegmentedControl
               aria-label="导入对象"
               options={IMPORT_TARGETS.map((item) => ({ value: item.value, label: item.label }))}
@@ -238,7 +232,6 @@ export function AccountImportModal({ onClose, onCommitted }: AccountImportModalP
               disabled={working}
               type="file"
               accept=".xlsx,.csv"
-              invalid={Boolean(errors.file)}
               onBlur={() => validate(['file'])}
               onChange={(event) => {
                 const selected = event.target.files?.[0]
@@ -263,7 +256,7 @@ export function AccountImportModal({ onClose, onCommitted }: AccountImportModalP
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
 
           {!preview ? <AccountImportBatches /> : null}
-        </DrawerBody>
+        </DialogBody>
         <ImportActionFooter
           preview={preview}
           fileSelected={Boolean(file)}
@@ -273,7 +266,7 @@ export function AccountImportModal({ onClose, onCommitted }: AccountImportModalP
           onPreview={() => void runPreview()}
           onCommit={() => void commit()}
         />
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }

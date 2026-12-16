@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/ids"
-	"chaimir/pkg/apperr"
 )
 
 // SubscribeEvents registers M10 consumers, which the managed bus closes on shutdown.

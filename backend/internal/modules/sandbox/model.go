@@ -90,17 +90,10 @@ type Tool struct {
 	Status       int16
 }
 
-// CatalogRuntime 是编排目录里的运行时投影,只保留业务模块选运行时所需的字段。
-// 它不是 RuntimeResponse 的子集别名:适配器清单、镜像地址、自检详情属平台运维资产,
-// 这里刻意不携带,避免编排面拿到只有平台面该看的内容。
+// CatalogRuntime 的镜像地址只供服务端校验准入，业务接口仅返回版本。
 type CatalogRuntime struct {
 	Runtime
-	Images []CatalogRuntimeImage
-}
-
-// CatalogRuntimeImage 是编排目录中的可用镜像版本。
-type CatalogRuntimeImage struct {
-	Version string
+	Images []RuntimeImage
 }
 
 // CatalogTool 是编排目录的内部工具投影;生态标签和资源声明只用于服务端兼容计算,不会下发。
@@ -206,8 +199,6 @@ type AdapterSpec struct {
 	Capabilities       CapabilityConstraints      `json:"capabilities"`
 	ProtocolSelftest   []string                   `json:"protocol_selftest,omitempty"`
 	Selftest           map[string]any             `json:"selftest"`
-	WorkspaceOps       WorkspaceOps               `json:"workspace_ops"`
-	PrivateArchiveOps  PrivateArchiveOps          `json:"private_archive_ops"`
 	InitAssetOps       PrivateArchiveOps          `json:"init_asset_ops"`
 	CapabilityCommands CapabilityCommandSet       `json:"capability_commands"`
 }
@@ -229,11 +220,11 @@ type InitAssetSpec struct {
 	ExpectedSHA256 string `json:"expected_sha256"`
 }
 
-// WorkspaceOps 声明受控工作区命令,学生文件/终端与私有脚本/清理分别使用独立执行目标。
+// WorkspaceOps 声明受控工作区命令,学生文件/终端与私有脚本/准备分别使用独立执行目标。
 type WorkspaceOps struct {
 	ExecTarget       string   `json:"exec_target"`
 	ScriptExecTarget string   `json:"script_exec_target"`
-	CleanWorkspace   []string `json:"clean_workspace"`
+	PrepareWorkspace []string `json:"prepare_workspace"`
 	ReadFile         []string `json:"read_file"`
 	WriteFile        []string `json:"write_file"`
 	ListFiles        []string `json:"list_files"`
@@ -333,6 +324,7 @@ type CreateSandboxPlan struct {
 	Runtimes        []RuntimePlan
 	Tools           []Tool
 	PrivateSidecars []workload.ComponentSpec
+	PrivateLinks    []workload.NetworkRuleSpec
 	// DeferTools 延后非运行时前置的工具,直到工作区初始化完成。
 	DeferTools bool
 }

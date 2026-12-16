@@ -3,8 +3,8 @@ package sandbox
 import (
 	"context"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
-	"chaimir/pkg/apperr"
 )
 
 func (s *Service) writeAudit(ctx context.Context, tenantID, actorID int64, actorRole int16, action, targetType string, targetID int64, detail map[string]any) error {
@@ -19,7 +19,7 @@ func (s *Service) writeAudit(ctx context.Context, tenantID, actorID int64, actor
 }
 
 func (s *Service) writeAuditFromContext(ctx context.Context, tenantID int64, action, targetType string, targetID int64, detail map[string]any) error {
-	actorID, actorRole, err := audit.ResolveActor(ctx, s.identity)
+	actorID, actorRole, err := audit.ResolveActor(ctx, s.auditAccounts)
 	if err != nil {
 		return apperr.ErrSandboxAuditFailed.WithCause(err)
 	}

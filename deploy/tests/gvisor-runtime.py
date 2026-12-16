@@ -12,6 +12,8 @@ import subprocess
 import tarfile
 from contextlib import ExitStack
 
+from kubernetes_image_identity import matches_manifest_digest
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -76,7 +78,10 @@ def main():
             kube("-n", namespace, "wait", "--for=condition=Ready", "pod/workspace", "--timeout=180s", timeout=190)
             status = json.loads(kube("-n", namespace, "get", "pod/workspace", "-o", "json").stdout)
             node = status["spec"]["nodeName"]
-            assert status["status"]["containerStatuses"][0]["imageID"] == args.image
+            image_id = status["status"]["containerStatuses"][0]["imageID"]
+            assert matches_manifest_digest(image_id, args.image), (
+                f"CRI imageID does not prove the requested manifest digest: {image_id!r}"
+            )
             node_config = json.loads(kube("get", "--raw", f"/api/v1/nodes/{node}/proxy/configz").stdout)["kubeletconfig"]
             assert type(node_config["podPidsLimit"]) is int and node_config["podPidsLimit"] >= limits["RLIMIT_NPROC"] * 4
             assert all(int(node_config[k]["pid"]) > 0 for k in ("systemReserved", "kubeReserved"))
@@ -89,7 +94,7 @@ def main():
                 assert re.search(r"^" + label + r"\s+" + str(value) + r"\s+" + str(value) + r"\s+", initial, re.M), initial
             assert execute("/usr/local/bin/chaimir-workspace", "selftest").stdout.strip() == b"workspace_selftest_ok"
             content = ("真实隔离工作区验证\n" + secrets.token_hex(32) + "\n").encode()
-            execute("/usr/local/bin/chaimir-workspace", "write", "/workspace", "src/contract.txt", data=content)
+            execute("/usr/local/bin/chaimir-workspace", "write", "/workspace", "src/contract.txt", "new", data=content)
             assert execute("/usr/local/bin/chaimir-workspace", "read", "/workspace", "src/contract.txt").stdout == content
             assert b"/workspace\n1000\nterminal_ok" in execute("/usr/local/bin/chaimir-workspace", "terminal", "/workspace", data=b"pwd; id -u; printf terminal_ok; exit\n").stdout
             for path in ("../etc/passwd", "/etc/passwd"):

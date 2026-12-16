@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 

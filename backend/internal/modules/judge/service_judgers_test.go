@@ -9,15 +9,58 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/ids"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 )
+
+func TestTheoryAnswerBoundary(t *testing.T) {
+	body := map[string]any{"q_type": "fill_blank", "blank_count": 2, "max_score": 10, "answer": []string{"one", "two"}, "explanation": "private"}
+	key, err := contracts.DecodeTheoryKey(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, public := range []any{key.TheoryFace, key} {
+		data, err := json.Marshal(public)
+		var fields map[string]any
+		if err != nil || json.Unmarshal(data, &fields) != nil || len(fields) != 3 || fields["q_type"] != "fill_blank" || fields["blank_count"] != float64(2) || fields["max_score"] != float64(10) {
+			t.Fatalf("unexpected public theory fields: %s, %v", data, err)
+		}
+	}
+	frozen, err := snapshotExpectationForJudger(JudgerTypeTheoryQuestion, body)
+	if err != nil || len(frozen) != 4 || frozen["explanation"] != nil {
+		t.Fatalf("unexpected private snapshot: %v, %v", frozen, err)
+	}
+	body["answer"].([]string)[0] = "changed"
+	for _, tc := range []struct {
+		answer  any
+		score   int32
+		invalid bool
+	}{
+		{[]string{" one ", "two"}, 10, false}, {[]string{"", "two"}, 0, false}, {[]any{nil, "two"}, 0, true}, {[]string{"two"}, 0, true},
+	} {
+		result, err := judgeTheoryQuestion(JudgeTask{InputSnapshot: JudgeInputSnapshot{MaxScore: 10, Expectation: frozen, ExtraInput: map[string]any{"student_answer": tc.answer}}})
+		if tc.invalid {
+			if !errors.Is(err, apperr.ErrJudgeSubmitInvalid) {
+				t.Fatalf("malformed answer: %v", err)
+			}
+			continue
+		}
+		if err != nil || result.Score != tc.score {
+			t.Fatalf("score %d, expected %d: %v", result.Score, tc.score, err)
+		}
+	}
+	body["answer"] = []string{"", "two"}
+	if _, err := snapshotExpectationForJudger(JudgerTypeTheoryQuestion, body); !errors.Is(err, apperr.ErrJudgerConfigInvalid) {
+		t.Fatalf("incomplete private answer: %v", err)
+	}
+}
 
 type catalogStartupStore struct {
 	Store
@@ -71,7 +114,7 @@ type catalogStartupAudit struct{}
 func (catalogStartupAudit) Write(context.Context, audit.Entry) error { return nil }
 
 type catalogStartupSandbox struct {
-	contracts.SandboxService
+	contracts.JudgeSandboxService
 	store *catalogStartupStore
 	t     *testing.T
 }
@@ -102,7 +145,7 @@ func TestCatalogStartupMakesNativeTheoryReadyBeforeExternalImages(t *testing.T) 
 }
 
 type catalogSerializingSandbox struct {
-	contracts.SandboxService
+	contracts.JudgeSandboxService
 	started  chan int
 	release  chan struct{}
 	prepares atomic.Int32
@@ -171,7 +214,7 @@ func TestJudgerCatalogSerializesSameItemPeriodicAndRuntimeEventTriggers(t *testi
 }
 
 type catalogIndependentSandbox struct {
-	contracts.SandboxService
+	contracts.JudgeSandboxService
 	started chan string
 	release map[string]chan struct{}
 }
@@ -322,7 +365,7 @@ func TestOnchainAssertionRejectsMissingValue(t *testing.T) {
 }
 
 type chainStepSandbox struct {
-	contracts.SandboxService
+	contracts.JudgeSandboxService
 	queries  []contracts.SandboxChainQueryRequest
 	response map[string]any
 	err      error
@@ -1215,5 +1258,73 @@ func TestJudgerUsesSinglePositiveTimeoutAndRejectsUnusedComposition(t *testing.T
 		if _, err := parseJudgerResourceSpec([]byte(`{"pending_composition":{}}`), typ, false, contracts.SandboxCompositionSnapshot{}); err == nil {
 			t.Fatalf("native judger %d accepted pending sandbox declaration", typ)
 		}
+	}
+}
+
+type judgeStartupSandbox struct {
+	contracts.JudgeSandboxService
+	created   contracts.SandboxCreateRequest
+	destroyed []contracts.SandboxControlRequest
+	wait      func(context.Context, int64, int64, time.Duration) error
+}
+
+func (s *judgeStartupSandbox) CreateSandbox(_ context.Context, req contracts.SandboxCreateRequest) (contracts.SandboxInfo, error) {
+	s.created = req
+	return contracts.SandboxInfo{SandboxID: 17}, nil
+}
+
+func (s *judgeStartupSandbox) WaitSandboxReady(ctx context.Context, tenantID, sandboxID int64, interval time.Duration) error {
+	return s.wait(ctx, tenantID, sandboxID, interval)
+}
+
+func (s *judgeStartupSandbox) DestroySandbox(ctx context.Context, req contracts.SandboxControlRequest) error {
+	if _, ok := ctx.Deadline(); ok && ctx.Err() == nil {
+		s.destroyed = append(s.destroyed, req)
+	}
+	return nil
+}
+
+func TestFreshJudgeStartupFailureReclaimsOnlyThisAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cause, want error
+	}{
+		{"startup deadline", context.DeadlineExceeded, apperr.ErrJudgeTimeout},
+		{"worker canceled", context.Canceled, apperr.ErrJudgeWorkerFailed},
+		{"sandbox failed", errors.New("initialization failed"), apperr.ErrJudgeWorkerFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				sb := &judgeStartupSandbox{wait: func(waitCtx context.Context, tenantID, sandboxID int64, interval time.Duration) error {
+					deadline, ok := waitCtx.Deadline()
+					if !ok || time.Until(deadline) != 3*time.Second || interval != 250*time.Millisecond || tenantID != 5 || sandboxID != 17 {
+						t.Fatal("incorrect scope or startup budget")
+					}
+					switch tc.cause {
+					case context.Canceled:
+						cancel()
+					case context.DeadlineExceeded:
+						<-waitCtx.Done()
+					default:
+						return tc.cause
+					}
+					return waitCtx.Err()
+				}}
+				service := Service{sandbox: sb, cfg: config.JudgeConfig{SandboxReadyGraceSeconds: 2, SandboxReadyPollIntervalMs: 250, InputTimeoutSeconds: 1}}
+				task := JudgeTask{ID: 23, TenantID: 5, SourceRef: "contest:2026:submission:9", LeaseToken: "attempt-a", SandboxMode: JudgeSandboxModeFresh, InputSnapshot: JudgeInputSnapshot{JudgerType: JudgerTypeTestcase, TimeoutSec: 1}}
+				_, err := service.executeTask(ctx, task)
+				if !errors.Is(err, tc.want) || !errors.Is(err, tc.cause) {
+					t.Fatalf("incorrect startup error %v", err)
+				}
+				if sb.created.ScopeRef != task.SourceRef || sb.created.SourceRef == "" || sb.created.SourceRef == task.SourceRef || len(sb.destroyed) != 1 {
+					t.Fatalf("unexpected sandbox creation or cleanup count %d", len(sb.destroyed))
+				}
+				if got := sb.destroyed[0]; got.TenantID != 5 || got.SandboxID != 17 || got.SourceRef != sb.created.SourceRef {
+					t.Fatalf("wrong cleanup scope %+v", got)
+				}
+			})
+		})
 	}
 }

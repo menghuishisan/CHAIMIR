@@ -16,7 +16,8 @@ mkdir "$tmp/bin"
 mkdir "$fixture"
 (
   cd "$repo"
-  git ls-files -z -- deploy images/lib/ImageMetadata.psm1 images/infra/external-secrets/manifest.yaml |
+  git ls-files --cached --others --exclude-standard -z -- deploy images/lib/ImageMetadata.psm1 images/infra/external-secrets/manifest.yaml |
+    while IFS= read -r -d '' file; do [[ ! -f $file ]] || printf '%s\0' "$file"; done |
     xargs -0 cp --parents -t "$fixture" --
 )
 (cd "$repo" && cp --parents -t "$fixture" -- deploy/Makefile deploy/config/supply-chain-tools.env deploy/image-supply-chain.compose.yaml deploy/charts/harbor/bootstrap.lock.json deploy/scripts/gvisor-runtime.ps1 deploy/scripts/gvisor-check.ps1 deploy/scripts/prepare-harbor-bootstrap.ps1 deploy/scripts/lib/GvisorRuntime.psm1 deploy/tests/gvisor-lifecycle.ps1 deploy/scripts/extract-gvisor-bundle.py deploy/scripts/lib/KindNodeImage.psm1 deploy/tests/kind-node-image.ps1 deploy/components/gvisor/process-limits.json deploy/components/gvisor/runsc.toml deploy/scripts/cilium-security-post-renderer.sh deploy/helm-plugins/chaimir-cilium-security/plugin.yaml images/lib/ImageMetadata.psm1 images/infra/gvisor/manifest.yaml images/infra/kind-node/manifest.yaml)
@@ -39,7 +40,7 @@ dry_run() { make -n "$@" > "$tmp/render" 2>&1; }
   docker() {
     [[ $1 == compose && $8 == run && $9 == --rm ]] || return 97
     local key expected
-    for key in SUPPLY_CHAIN_HELM_IMAGE SUPPLY_CHAIN_COSIGN_IMAGE SUPPLY_CHAIN_SKOPEO_IMAGE SUPPLY_CHAIN_TRIVY_IMAGE \
+    for key in SUPPLY_CHAIN_HELM_IMAGE SUPPLY_CHAIN_COSIGN_IMAGE SUPPLY_CHAIN_TRIVY_IMAGE \
         SUPPLY_CHAIN_TRIVY_DB_REPOSITORY SUPPLY_CHAIN_TRIVY_JAVA_DB_REPOSITORY; do
       expected="EXPECTED_$key"
       [[ ${!key} == "${!expected}" ]] || return 98
@@ -50,12 +51,11 @@ dry_run() { make -n "$@" > "$tmp/render" 2>&1; }
   run_tools() {
     make '.SHELLFLAGS=--noprofile -c' supply-chain-tools-check \
       SUPPLY_CHAIN_HELM_IMAGE=ignored.example.test/helm:command-line \
-      SUPPLY_CHAIN_SKOPEO_IMAGE=ignored.example.test/skopeo:command-line \
       SUPPLY_CHAIN_TRIVY_IMAGE=ignored.example.test/trivy:command-line \
       compose-tool-env=ignored SUPPLY_CHAIN_COMPOSE=false > "$tmp/render" 2>&1
   }
   run_tools || { cat "$tmp/render" >&2; exit 1; }
-  [[ $(tr -d '\r' < "$tmp/render" | sed -n '/^tool:/p' | paste -sd ' ' -) == 'tool:trivy tool:cosign tool:skopeo tool:helm' ]]
+  [[ $(tr -d '\r' < "$tmp/render" | sed -n '/^tool:/p' | paste -sd ' ' -) == 'tool:trivy tool:cosign tool:helm' ]]
   for lock_file in "$tool_lock" "$scanner_lock"; do
     mv -- "$lock_file" "$lock_file.saved"
     for invalid in missing mutable; do
@@ -333,7 +333,7 @@ if [[ -n ${RECOVERY_TRACE:-} ]]; then
       [[ $# == 6 && $6 == --timeout=900s ]]
       printf '%s\n' "$5" >> "$RECOVERY_TRACE"
       if [[ $RECOVERY_CASE == rollout-error ]]; then exit 43; fi ;;
-    '-n chaimir-system get deployment/chaimir-backend deployment/chaimir-frontend deployment/chaimir-sandbox-rbac-provisioner'|'get runtimeclass gvisor') ;;
+    '-n chaimir-system get statefulset/chaimir-backend deployment/chaimir-frontend deployment/chaimir-sandbox-rbac-provisioner'|'get runtimeclass gvisor') ;;
     '-n '*\ rollout\ status\ *--timeout=*) [[ $2 != chaimir-prepull ]] ;;
     *) printf 'Unexpected recovery kubectl call: %s\n' "$*" >&2; exit 1 ;;
   esac
@@ -451,7 +451,7 @@ grep -Fq -- '--namespace harbor -f /workspace/deploy/charts/harbor/values.yaml' 
 grep -Fq -- '--set-string harborAdminPassword="$HARBOR_ADMIN_PASSWORD" --set-string database.internal.password="$HARBOR_DATABASE_PASSWORD"' "$tmp/render"
 export HARBOR_INSTALL_RECIPE="$(sed -n '/^set -eu;/,$p' "$tmp/render")"
 dry_run harbor-bootstrap
-grep -Fq 'pull --policy missing trivy cosign skopeo' "$tmp/render"
+grep -Fq 'pull --policy missing trivy cosign' "$tmp/render"
 grep -Fq 'scripts/prepare-harbor-bootstrap.ps1 ' "$tmp/render"
 if grep -Eq 'pull --policy missing .*helm|image-supply-chain\.helm\.compose\.yaml' "$tmp/render"; then
   echo 'Harbor bootstrap producer pulls or invokes the unrelated Helm image' >&2
@@ -1064,6 +1064,13 @@ def check_harbor_bootstrap():
         lock['chart']['version'] = '99.4.3'
         lock_path.write_text(json.dumps(lock), encoding='ascii')
 
+        builder = fixture / 'deploy/scripts/prepare-harbor-sources.py'
+        builder.parent.mkdir()
+        builder.write_bytes((root / 'deploy/scripts/prepare-harbor-sources.py').read_bytes())
+        scanner_lock = fixture / 'deploy/ci/trivy.env'
+        scanner_lock.parent.mkdir()
+        scanner_lock.write_bytes((root / 'deploy/ci/trivy.env').read_bytes())
+        scanner = next(row.split('=', 1)[1] for row in scanner_lock.read_text().splitlines() if row.startswith('SUPPLY_CHAIN_TRIVY_IMAGE='))
         module_path = fixture / 'images/lib/ImageMetadata.psm1'
         module_path.parent.mkdir(parents=True)
         source = (root / 'images/lib/ImageMetadata.psm1').read_text(encoding='utf-8-sig')
@@ -1092,7 +1099,7 @@ function Invoke-ChaimirDocker {
     $text = switch -Regex ($Arguments -join ' ') {
         '^inspect ' { 'fixture|true'; break }
         '^exec harbor-node sha256sum ' { "$env:NODE_ARCHIVE_HASH  $($Arguments[-1])"; break }
-        ' ctr .* images list -q$' { if ($env:IMPORTED -and -not $env:REMOVED) { "$($env:IMPORT_REPOSITORY):$($env:IMPORT_TAG_PREFIX)-core" }; if ($env:TAGGED) { $env:REF }; break }
+        ' ctr .* images list -q$' { if ($env:IMPORTED -and -not $env:REMOVED) { "$($env:IMPORT_REPOSITORY):$($env:IMPORT_TAG_PREFIX)-core" }; if ($env:STALE_TEMP -eq '1' -and -not $env:REMOVED) { "$($env:IMPORT_REPOSITORY):b-00000000000000000000000000000000-core"; "$($env:IMPORT_REPOSITORY)@sha256:$('b' * 64)" }; if ($env:TAGGED) { $env:REF }; break }
         ' ctr .* images list$' {
             $rows = @()
             if ($env:IMPORTED) {
@@ -1106,9 +1113,8 @@ function Invoke-ChaimirDocker {
         ' ctr .* images import ' { $env:IMPORTED = '1'; break }
         ' ctr .* images tag ' { $env:TAGGED = '1'; break }
         ' ctr .* images rm ' { $env:REMOVED = '1'; break }
-        ' systemctl is-active containerd$' { 'active'; break }
-        ' crictl inspecti ' { @{status = @{repoDigests = @($(if ($env:TAGGED) { $env:REF })); repoTags = @()}} | ConvertTo-Json -Compress; break }
-        '^(cp |exec harbor-node (mkdir |rm |ctr .* images import |systemctl restart ))' { ''; break }
+        ' crictl inspecti ' { @{status = @{id = $env:CRI_CONFIG; repoDigests = @($env:REF; if ($env:EXTRA_ALIAS) { $env:EXTRA_ALIAS }); repoTags = @()}} | ConvertTo-Json -Compress; break }
+        '^(cp |exec harbor-node (mkdir |rm |ctr .* images import ))' { ''; break }
         default { throw "Unexpected Docker operation: $Arguments" }
     }
     return @{ Code = 0; Text = ($text -join "`n") }
@@ -1129,8 +1135,7 @@ function Invoke-ChaimirDocker {
         tool_lock = fixture / 'deploy/config/supply-chain-tools.env'
         tool_lock.parent.mkdir()
         tool_lock.write_text(f'SUPPLY_CHAIN_COSIGN_IMAGE={registry}/cosign@{digest}\n'
-                             f'SUPPLY_CHAIN_HELM_IMAGE={registry}/helm@{digest}\n'
-                             f'SUPPLY_CHAIN_SKOPEO_IMAGE={registry}/skopeo@{digest}\n', encoding='ascii')
+                             f'SUPPLY_CHAIN_HELM_IMAGE={registry}/helm@{digest}\n', encoding='ascii')
         key = fixture / 'deploy/cosign/cosign.pub'
         key.parent.mkdir()
         key.touch()
@@ -1157,9 +1162,10 @@ function Invoke-ChaimirDocker {
                 'metadata': {'component': {'properties': [{'name': 'aquasecurity:trivy:ImageID', 'value': config_digest}]}}
             }).encode())
             components.append(dict(id=item['id'], repository=f"{registry}/{item['image']}",
-                digest=item['source']['digest'], config_digest=config_digest, oci_file=archive_name, oci_sha256=archive['sha256'],
+                digest='sha256:' + hashlib.sha256(archive_name.encode()).hexdigest(), config_digest=config_digest, oci_file=archive_name, oci_sha256=archive['sha256'],
                 trivy_high=0, trivy_critical=0, trivy_secrets=0, trivy_report=report, sbom=sbom))
-        signed_evidence = json.dumps(dict(schema_version=1,
+        signed_evidence = json.dumps(dict(schema_version=2, scanner=scanner,
+            builder_sha256='sha256:' + hashlib.sha256(builder.read_bytes()).hexdigest(),
             lock_sha256='sha256:' + hashlib.sha256(lock_path.read_bytes()).hexdigest(),
             chart_archive_sha256=lock['chart']['archive_sha256'], platform=lock['platform'],
             import_repository='docker.io/library/chaimir-harbor-bootstrap', import_tag_prefix=f'b-{run_id}', components=components))
@@ -1177,8 +1183,8 @@ function Invoke-ChaimirDocker {
                 env=os.environ | dict(BOOTSTRAP_SCRIPT=str(script), SIGNED_EVIDENCE=signed_evidence,
                     EXPECTED_PUBLIC_KEY=str(key), EXPECTED_COSIGN_IMAGE=f'{registry}/cosign@{digest}',
                     SUPPLY_CHAIN_COSIGN_IMAGE='ignored.example.test/cosign:environment',
-                    NODE_OPERATIONS=str(operations), REF=f"{registry}/{lock['topology']['components'][0]['image']}@{lock['topology']['components'][0]['source']['digest']}",
-                    EXPECTED_COMPONENT_DIGEST=lock['topology']['components'][0]['source']['digest'],
+                    NODE_OPERATIONS=str(operations), REF=f"{registry}/{lock['topology']['components'][0]['image']}@{components[0]['digest']}",
+                    EXPECTED_COMPONENT_DIGEST=components[0]['digest'], EXPECTED_CONFIG=components[0]['config_digest'], CRI_CONFIG=components[0]['config_digest'],
                     IMPORT_REPOSITORY='docker.io/library/chaimir-harbor-bootstrap', IMPORT_TAG_PREFIX=f'b-{run_id}') | env,
                 capture_output=True, timeout=30)
 
@@ -1202,10 +1208,14 @@ function Invoke-ChaimirDocker {
         first_sbom = evidence / components[0]['sbom']['file']
         original_sbom = first_sbom.read_bytes()
         foreign_run = 'b' * 32
-        for ref in ('trivy_report', 'sbom', 'oci_file', 'import_tag_prefix', 'config_digest', 'other_sbom'):
+        for ref in ('builder_sha256', 'scanner', 'digest', 'trivy_report', 'sbom', 'oci_file', 'import_tag_prefix', 'config_digest', 'other_sbom'):
             mixed = json.loads(signed_evidence)
             component = mixed['components'][0]
-            if ref == 'config_digest':
+            if ref in ('builder_sha256', 'scanner'):
+                mixed[ref] += 'changed'
+            elif ref == 'digest':
+                component[ref] = 'latest'
+            elif ref == 'config_digest':
                 component[ref] = mixed['components'][1][ref]
             elif ref == 'other_sbom':
                 data = (evidence / mixed['components'][1]['sbom']['file']).read_bytes()
@@ -1248,7 +1258,7 @@ foreach ($definition in $tree.FindAll({param($node) $node -is [System.Management
     . ([scriptblock]::Create($definition.Extent.Text))
 }
 Import-HarborBootstrapImages -KubeconfigPath (Join-Path $PWD.Path harbor.kubeconfig) `
-    -VerifiedComponents @(@{id = 'core'; repository = 'registry.example.test/middleware/harbor-core'; digest = $env:EXPECTED_COMPONENT_DIGEST;
+    -VerifiedComponents @(@{id = 'core'; repository = 'registry.example.test/middleware/harbor-core'; digest = $env:EXPECTED_COMPONENT_DIGEST; config_digest = $env:EXPECTED_CONFIG;
         oci_path = (Join-Path $PWD.Path 'evidence/runs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/oci/components/core.oci.tar'); oci_sha256 = $env:EXPECTED_ARCHIVE_HASH}) `
     -ImportRepository $env:IMPORT_REPOSITORY -ImportTagPrefix $env:IMPORT_TAG_PREFIX -DockerTimeoutSeconds 10
 '''
@@ -1262,14 +1272,26 @@ Import-HarborBootstrapImages -KubeconfigPath (Join-Path $PWD.Path harbor.kubecon
         assert wrong_cluster.returncode != 0 and b'Harbor' in wrong_cluster.stderr and b'inspect' in operations.read_bytes()
         assert b'cp ' not in operations.read_bytes() and b'images import' not in operations.read_bytes()
         operations.unlink()
+        stale_alias = run(preload, EXPECTED_ARCHIVE_HASH='sha256:' + expected_archive_hash, NODE_ARCHIVE_HASH=expected_archive_hash,
+                          IMPORTED_MANIFEST_DIGEST=components[0]['digest'], STALE_TEMP='1')
+        assert stale_alias.returncode == 0 and b'preloaded_node=harbor-node components=1' in stale_alias.stdout, stale_alias
+        stale_log = operations.read_bytes()
+        assert stale_log.count(b'images rm') == 3 and b'b-00000000000000000000000000000000-core' in stale_log
+        operations.unlink()
+        for mismatch in [dict(CRI_CONFIG='sha256:' + '0' * 64), dict(EXTRA_ALIAS='docker.io/library/chaimir-harbor-bootstrap@sha256:' + 'b' * 64)]:
+            refused = run(preload.replace('-DockerTimeoutSeconds 10', '-DockerTimeoutSeconds 1'),
+                          EXPECTED_ARCHIVE_HASH='sha256:' + expected_archive_hash, TAGGED='1',
+                          IMPORTED_MANIFEST_DIGEST=components[0]['digest'], **mismatch)
+            assert refused.returncode != 0 and b'CRI' in refused.stderr and b'preloaded_node' not in refused.stdout, refused
+            operations.unlink()
         correct = run(preload, EXPECTED_ARCHIVE_HASH='sha256:' + expected_archive_hash, NODE_ARCHIVE_HASH=expected_archive_hash,
-                      IMPORTED_MANIFEST_DIGEST=lock['topology']['components'][0]['source']['digest'])
+                      IMPORTED_MANIFEST_DIGEST=components[0]['digest'])
         assert correct.returncode == 0 and b'preloaded_node=harbor-node components=1' in correct.stdout, correct
         log = operations.read_bytes()
         assert log.index(b'sha256sum') < log.index(b'images import') < log.index(b'images tag') < log.index(b'crictl inspecti') < log.index(b'rm -rf')
         operations.unlink()
         repeated = run(preload, EXPECTED_ARCHIVE_HASH='sha256:' + expected_archive_hash, NODE_ARCHIVE_HASH=expected_archive_hash,
-                       IMPORTED_MANIFEST_DIGEST=lock['topology']['components'][0]['source']['digest'], TAGGED='1')
+                       IMPORTED_MANIFEST_DIGEST=components[0]['digest'], TAGGED='1')
         assert repeated.returncode == 0 and b'preloaded_node=harbor-node components=1' in repeated.stdout, repeated
         assert b'images tag' not in operations.read_bytes() and b'images import' not in operations.read_bytes() and b'cp ' not in operations.read_bytes()
         operations.unlink()
@@ -1356,7 +1378,7 @@ if ($failure) { throw $failure }
         secret_blocked = assert_report(False)
         assert b'SECRETS=1' in secret_blocked.stderr, secret_blocked
         source_text = script.read_text(encoding='utf-8-sig')
-        assert "'--retry-times','5'" in source_text and 'oci:/evidence/oci/components/' in source_text, source_text
+        assert 'prepare-harbor-sources.py' in source_text and 'imagetools' not in source_text
         redact_command = r'''
 $tree = [System.Management.Automation.Language.Parser]::ParseFile($env:PRODUCER_SCRIPT, [ref]$null, [ref]$null)
 $definition = $tree.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Protect-ExternalToolOutput'}, $false)
@@ -1948,20 +1970,17 @@ def check_promotion_fragments():
                 for name in names)).rstrip('\n').encode('utf-8'))
         config = repo / 'deploy/config/chaimir.env'
         config.parent.mkdir()
-        example = repo / 'backend/.env.example'
-        example.parent.mkdir()
         local_config = repo / 'backend/.env'
         adapter = 'SIM_BACKEND_STDIO_ADAPTERS_JSON'
         adapters = f'{adapter}=[{{"image":"registry.example.test/service/backend@sha256:{"0" * 64}"}}]\n'
         key = 'PLATFORM_IMAGE_ATTESTATIONS_JSON'
         proof_env = f'IMAGE_REGISTRY=registry.example.test\n{key}=[]\n'
         original = proof_env + adapters
-        example.write_bytes(f'{key}=[]\n{adapters}'.encode('ascii'))
 
         def write_config(text):
             config.write_bytes(text.replace('\n', '\r\n').encode('utf-8-sig'))
 
-        required = (lock, base, middleware, example, config)
+        required = (lock, base, middleware, config)
 
         def files_before():
             return {file: file.read_bytes() if file.exists() else None for file in (*required, local_config)}
@@ -2011,12 +2030,12 @@ def check_promotion_fragments():
             assert result.returncode != 0 and missing.name.encode('ascii') in result.stderr, (missing, result)
             assert files_before() == rejected, result
             missing.write_bytes(before[missing])
-        example.write_bytes(b'\xff')
+        config.write_bytes(b'\xff')
         rejected = files_before()
         result = promote()
         assert result.returncode != 0 and b'GetString' in result.stderr, result
         assert files_before() == rejected, result
-        example.write_bytes(before[example])
+        config.write_bytes(before[config])
         for option in ('DigestLockPath', 'KustomizePaths', 'EnvPaths', 'AttestationEnvPaths', 'SimAdapterEnvKey', 'ExpectedDigestLockPath'):
             result = promote(f' -{option} ignored')
             assert result.returncode != 0 and b'NamedParameterNotFound' in result.stderr, (option, result)
@@ -2039,8 +2058,6 @@ def check_promotion_fragments():
         assert config_bytes.startswith(b'\xef\xbb\xbf') and config_bytes.count(b'\r\n') == config_bytes.count(b'\n') == 3
         env = dict(line.split('=', 1) for line in config_bytes.decode('utf-8-sig').splitlines())
         assert json.loads(env[adapter])[0]['image'].endswith('sha256:' + 'a' * 64)
-        example_env = dict(line.split('=', 1) for line in example.read_text(encoding='utf-8').splitlines())
-        assert example_env == {key: '[]', adapter: env[adapter]}, example_env
         assert len(json.loads(env[key])) == 3
 
         upstream = repo / 'images/infra/upstream/manifest.yaml'
@@ -2071,28 +2088,30 @@ def check_promotion_fragments():
             backend_proof[field] = original_value
         backend_proof['trivy_status'] = 'PASSED'
         write_config(config_text.replace(env[key], json.dumps(records)))
-        local_config.write_bytes(proof_env.replace('registry.example.test', 'foreign.example.test').encode('ascii'))
+        write_config(config_text.replace('IMAGE_REGISTRY=registry.example.test',
+                                          'IMAGE_REGISTRY=foreign.example.test'))
         rejected = files_before()
         result = promote()
-        assert result.returncode != 0 and b'IMAGE_REGISTRY' in result.stderr, result
+        assert result.returncode != 0 and b'Verified registry' in result.stderr, result
         assert files_before() == rejected, result
-        local_config.write_bytes(proof_env.replace(f'{key}=[]', f'{key}=[{{').encode('ascii'))
+        write_config(config_text.replace(env[key], f'{key}=[{{'))
         rejected = files_before()
         result = promote()
         assert result.returncode != 0 and b'ConvertFrom-Json' in result.stderr, result
         assert files_before() == rejected, result
-        local_config.write_bytes((proof_env + adapters).encode('ascii'))
+        backend_proof['trivy_status'] = 'passed'
+        write_config(config_text)
         result = promote()
         assert result.returncode == 0 and f'infra/upstream {upstream_digest}'.encode() in lock.read_bytes(), result
         projection, = yaml.safe_load(middleware.read_bytes())['images']
         assert projection['digest'] == upstream_digest, projection
-        proofs = next(line.split('=', 1)[1] for line in config.read_text(encoding='utf-8-sig').splitlines()
-                      if line.startswith('PLATFORM_IMAGE_ATTESTATIONS_JSON='))
+        promoted_env = dict(line.split('=', 1) for line in config.read_text(encoding='utf-8-sig').splitlines())
+        proofs = promoted_env[key]
         proof = {'image_url': f'registry.example.test/infra/upstream@{upstream_digest}', 'digest': upstream_digest,
                  'cosign_verified': True, 'trivy_status': 'passed'}
         assert json.loads(proofs) == sorted([*records, proof], key=lambda item: item['image_url']), proofs
-        local_env = dict(line.split('=', 1) for line in local_config.read_text(encoding='ascii').splitlines())
-        assert json.loads(local_env[key]) == [proof] and local_env[adapter] == adapters.strip().split('=', 1)[1], local_env
+        assert json.loads(promoted_env[adapter])[0]['image'].endswith('sha256:' + 'a' * 64)
+        assert not local_config.exists()
 
         # Isolate the upstream from the build manifests to exercise the strict source contract too.
         source_repo = repo / 'validate-upstream'
@@ -2183,10 +2202,9 @@ def check_hosted_promotion_source():
         base = put('deploy/base/kustomization.yaml', 'images: []\n')
         middleware = put('deploy/components/middleware/kustomization.yaml', 'images: []\n')
         adapters = f'SIM_BACKEND_STDIO_ADAPTERS_JSON=[{{"image":"registry.example.test/{backend}@{digest("a")}"}}]\n'
-        example = put('backend/.env.example', adapters)
         config = put('deploy/config/chaimir.env', 'IMAGE_REGISTRY=registry.example.test\n'
                      'PLATFORM_IMAGE_ATTESTATIONS_JSON=[]\n' + adapters)
-        documents = (lock, base, middleware, example, config, repo / 'backend/.env')
+        documents = (lock, base, middleware, config, repo / 'backend/.env')
 
         def snapshot():
             return {path: path.read_bytes() if path.exists() else None for path in documents}
@@ -2275,7 +2293,9 @@ def check_hosted_promotion_source():
         promote()
         # Replaying an already promoted candidate is allowed.
         promote()
-        local_env = put('backend/.env', 'local workspace file, not a hosted promotion input\n')
+        local_env = repo / 'backend/.env'
+        local_env.parent.mkdir(parents=True, exist_ok=True)
+        local_env.write_text('local workspace file, not a hosted promotion input\n', encoding='utf-8')
         local_contents = local_env.read_bytes()
         promote()
         assert local_env.read_bytes() == local_contents
@@ -2548,7 +2568,7 @@ def check_common_image_selection():
         select(set(), base=base)
         lock_name = 'images/image-digests.lock'
         promoted = (repo / lock_name).read_text(encoding='utf-8')
-        base = change({lock_name: promoted + '# promotion\n', 'backend/.env.example': 'projection\n',
+        base = change({lock_name: promoted + '# promotion\n',
                        'deploy/config/chaimir.env': 'projection\n', 'deploy/base/kustomization.yaml': 'projection\n'})
         select(set(), base=base)
         base = change({'frontend/packages/sim-sdk/src/case.ts': None, 'tools/moved.ts': 'changed\n'})
@@ -2749,7 +2769,6 @@ function Invoke-ChaimirProcess {
     }
     if ($Environment['SUPPLY_CHAIN_COSIGN_IMAGE'] -cne $env:EXPECTED_COSIGN_IMAGE -or
         $Environment['SUPPLY_CHAIN_HELM_IMAGE'] -cne $env:EXPECTED_HELM_IMAGE -or
-        $Environment['SUPPLY_CHAIN_SKOPEO_IMAGE'] -cne $env:EXPECTED_SKOPEO_IMAGE -or
         $Environment.ContainsKey('COSIGN_PRIVATE_KEY_PASSWORD') -or
         $Environment['SUPPLY_CHAIN_TRIVY_CACHE_SCOPE'] -cnotmatch '^[0-9a-f]{64}$' -or
         -not [IO.Path]::IsPathRooted($Environment['SUPPLY_CHAIN_EVIDENCE_HOST_DIR'])) { throw 'Compose invocation lost its scoped environment' }
@@ -2852,11 +2871,11 @@ function Invoke-ChaimirProcess {
         [IO.File]::WriteAllText($lock, $contents)
     }
     if ($verifyingFrontend -and $env:DRIFT_ENV -eq '1') {
-        $target = Join-Path $PWD.Path 'backend/.env'
+        $target = Join-Path $PWD.Path 'config.env'
         [IO.File]::Move($target, "$target.moved")
     }
     if ($verifyingFrontend -and $env:DRIFT_ENV -eq '2') {
-        $target = Join-Path $PWD.Path 'backend/.env'
+        $target = Join-Path $PWD.Path 'config.env'
         $contents = [IO.File]::ReadAllText($target) -creplace '(?m)^IMAGE_REGISTRY=.*$', 'IMAGE_REGISTRY=foreign.example.test'
         [IO.File]::WriteAllText($target, $contents)
     }
@@ -2887,14 +2906,14 @@ function Invoke-ChaimirProcess {
         digest = 'sha256:' + 'a' * 64
         (repo / 'deploy/config/supply-chain-tools.env').write_text(
             f'SUPPLY_CHAIN_COSIGN_IMAGE={registry}/cosign@{digest}\n'
-            f'SUPPLY_CHAIN_HELM_IMAGE={registry}/helm@{digest}\n'
-            f'SUPPLY_CHAIN_SKOPEO_IMAGE={registry}/skopeo@{digest}\n', encoding='ascii')
+            f'SUPPLY_CHAIN_HELM_IMAGE={registry}/helm@{digest}\n', encoding='ascii')
         config = repo / 'config.env'
         config.write_text(f'IMAGE_REGISTRY={registry}\nSUPPLY_CHAIN_REGISTRY={registry}\n'
                           f'SUPPLY_CHAIN_REGISTRY_ENDPOINT={registry}\nSUPPLY_CHAIN_HARBOR_EXTERNAL_URL=https://{registry}\n'
                           'SUPPLY_CHAIN_COSIGN_IMAGE=ignored.example.test/cosign:config\n'
                           'SUPPLY_CHAIN_HELM_IMAGE=ignored.example.test/helm:config\n'
                           'SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR=config/local cosign\n', encoding='ascii')
+        config_source = config.read_text(encoding='ascii')
         (repo / 'secret.env').write_text('COSIGN_PRIVATE_KEY_PASSWORD=fixture\n', encoding='ascii')
         candidates = repo / 'candidate.lock'
         tool_log = repo / 'calls.log'
@@ -2914,7 +2933,6 @@ function Invoke-ChaimirProcess {
                                     env=os.environ | {'ATTEST': str(script), 'TOOL_LOG': str(tool_log), 'EXPECTED_CONFIG': str(config),
                                                       'EXPECTED_KEY_DIR': str(key_path), 'EXPECTED_COSIGN_IMAGE': f'{registry}/cosign@{digest}',
                                                       'EXPECTED_HELM_IMAGE': f'{registry}/helm@{digest}',
-                                                      'EXPECTED_SKOPEO_IMAGE': f'{registry}/skopeo@{digest}',
                                                       'SUPPLY_CHAIN_COSIGN_IMAGE': 'ignored.example.test/cosign:mutable',
                                                       'SUPPLY_CHAIN_HELM_IMAGE': 'ignored.example.test/helm:mutable',
                                                       'ATTESTATION_SIGN_GATE': sign_gate,
@@ -3087,10 +3105,7 @@ function Invoke-ChaimirProcess {
         formal_lock = repo / 'images/image-digests.lock'
         formal_lock.write_bytes(b''.join(lock_entries))
         candidates.write_bytes(f'service/backend {upstream_digest}\n'.encode('ascii'))
-        backend = repo / 'backend/.env'
-        backend.parent.mkdir()
         old_proofs = 'PLATFORM_IMAGE_ATTESTATIONS_JSON=[{"fixture":"old"}]\n'
-        backend_before = f'IMAGE_REGISTRY={registry}\n' + old_proofs
         config_before = config.read_text(encoding='ascii') + old_proofs
         base = ('& $env:ATTEST -RepoRoot $PWD.Path -ConfigPath ./config.env -SecretPath ./secret.env '
                 '-EvidenceDir refresh-proof -ToolMaxAttempts 1 -ToolTimeoutSeconds 17')
@@ -3099,77 +3114,79 @@ function Invoke-ChaimirProcess {
                          '-RefreshEnv -DigestLock ./candidate.lock', '-RefreshEnv -Images @("service/backend")',
                          '-RefreshEnv -DigestFragmentsDir another-delivery', '-NoEnvWrite',
                          '-DigestFragmentsDir another-delivery -DeployEnvPath ./config.env',
-                         '-RefreshEnv -BackendEnvPath ./missing.env')
+                         '-RefreshEnv -DeployEnvPath ./missing.env', '-RefreshEnv -BackendEnvPath ./missing.env')
         bypasses = []
         for options in invalid_modes:
             config.write_text(config_before, encoding='ascii')
-            backend.write_text(backend_before, encoding='ascii')
             result = attest(invocation=f'{base} {options}')
-            deploy_after, backend_after = config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')
-            if result.returncode == 0 or (deploy_after, backend_after) != (config_before, backend_before):
-                bypasses.append((options, result.returncode, deploy_after.splitlines()[-1], backend_after.strip()))
+            deploy_after = config.read_text(encoding='ascii')
+            if result.returncode == 0 or deploy_after != config_before or (repo / 'backend/.env').exists():
+                bypasses.append((options, result.returncode, deploy_after.splitlines()[-1]))
         assert not bypasses, bypasses
         assert tool_log.read_bytes() == calls and not (repo / 'refresh-proof').exists()
 
         result = attest(invocation=f'{base} -DigestFragmentsDir candidate-delivery -DigestLock ./candidate.lock')
         assert result.returncode == 0, result
         assert (repo / 'refresh-proof/candidate-delivery/service_backend.lock').read_bytes() == f'{registry}/service/backend@{upstream_digest}\n'.encode('ascii')
-        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, backend_before)
+        assert config.read_text(encoding='ascii') == config_before
         calls = tool_log.read_bytes()
-        for path, contents, options in (
-            (backend, backend_before.replace(registry, 'foreign.example.test'), ''),
-            (backend, old_proofs, ''),
-            (backend, f'IMAGE_REGISTRY={registry}\n' + backend_before, ''),
-            (repo / 'foreign.env', 'IMAGE_REGISTRY=foreign.example.test\n' + old_proofs, '-DeployEnvPath ./foreign.env'),
-        ):
+        foreign = repo / 'foreign.env'
+        invalid_configs = (
+            (config, config_before.replace(f'IMAGE_REGISTRY={registry}', 'IMAGE_REGISTRY=foreign.example.test', 1), ''),
+            (config, old_proofs, ''),
+            (config, f'IMAGE_REGISTRY={registry}\n' + config_before, ''),
+            (foreign, 'IMAGE_REGISTRY=foreign.example.test\n' + old_proofs, '-DeployEnvPath ./foreign.env'),
+        )
+        for path, contents, options in invalid_configs:
             path.write_text(contents, encoding='ascii')
-            before = {file: file.read_bytes() for file in (path, config, backend)}
+            before = {file: file.read_bytes() for file in (path, config)}
             result = attest(invocation=f'{base} -RefreshEnv {options}')
-            assert result.returncode != 0 and b'IMAGE_REGISTRY' in result.stderr, result
+            assert result.returncode != 0 and result.stderr, result
             assert tool_log.read_bytes() == calls and all(file.read_bytes() == data for file, data in before.items()), result
-            backend.write_text(backend_before, encoding='ascii')
+            if path == config:
+                config.write_text(config_before, encoding='ascii')
+            else:
+                path.unlink()
         result = attest(fail=True, invocation=f'{base} -RefreshEnv')
         assert result.returncode != 0 and tool_log.read_bytes().count(b' verify-attestation ') == calls.count(b' verify-attestation ') + 2, result
-        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, backend_before)
+        assert config.read_text(encoding='ascii') == config_before
         result = attest(drift=True, invocation=f'{base} -RefreshEnv')
         assert result.returncode != 0 and f'service/frontend {upstream_digest}'.encode('ascii') in formal_lock.read_bytes(), result
-        assert (config.read_text(encoding='ascii'), backend.read_text(encoding='ascii')) == (config_before, backend_before)
+        assert config.read_text(encoding='ascii') == config_before
         formal_lock.write_bytes(b''.join(lock_entries))
         config_bytes = config.read_bytes()
         result = attest(env_drift=1, invocation=f'{base} -RefreshEnv')
-        assert result.returncode != 0 and not backend.exists(), result
-        assert config.read_bytes() == config_bytes, 'refresh rewrote deploy config after the backend target disappeared'
-        backend.with_name('.env.moved').rename(backend)
+        assert result.returncode != 0 and not config.exists(), result
+        assert config.with_name('config.env.moved').read_bytes() == config_bytes, 'refresh rewrote deploy config after the target disappeared'
+        config.with_name('config.env.moved').rename(config)
         result = attest(env_drift=2, invocation=f'{base} -RefreshEnv')
         assert result.returncode != 0 and b'IMAGE_REGISTRY' in result.stderr, result
-        assert config.read_bytes() == config_bytes
-        assert backend.read_text(encoding='ascii') == backend_before.replace(registry, 'foreign.example.test')
+        assert config.read_text(encoding='ascii') == config_before.replace(f'IMAGE_REGISTRY={registry}', 'IMAGE_REGISTRY=foreign.example.test', 1)
+        config.write_bytes(config_bytes)
 
-        backend.write_text(backend_before + old_proofs, encoding='ascii')
-        backend_bytes = backend.read_bytes()
+        config.write_text(config_before + old_proofs, encoding='ascii')
+        duplicate_before = config.read_bytes()
         result = attest(invocation=f'{base} -RefreshEnv')
         assert result.returncode != 0 and b'PLATFORM_IMAGE_ATTESTATIONS_JSON' in result.stderr, result
-        assert (config.read_bytes(), backend.read_bytes()) == (config_bytes, backend_bytes)
+        assert config.read_bytes() == duplicate_before
 
-        backend_header = '# preuve v\u00e9rifi\u00e9e\r\nIMAGE_REGISTRY=' + registry
-        backend.write_bytes(backend_header.encode('utf-8'))
+        config_header = '# preuve vérifiée\r\n' + config_source.replace('\n', '\r\n').rstrip('\r\n')
+        config.write_bytes(config_header.encode('utf-8'))
         result = attest(invocation=f'{base} -RefreshEnv')
         assert result.returncode == 0 and b'digest_fragments_dir=' not in result.stdout, result
         proofs = [{"image_url": f'{registry}/{name}@{digest}', "digest": digest,
                    "cosign_verified": True, "trivy_status": "passed"} for name in names]
-        backend_after = backend.read_bytes()
-        assert backend_after.startswith((backend_header + '\r\n').encode('utf-8')) and not backend_after.endswith(b'\n')
-        for env_file in (config, backend):
-            entries = [line.split('=', 1)[1] for line in env_file.read_text(encoding='utf-8').splitlines()
-                       if line.startswith('PLATFORM_IMAGE_ATTESTATIONS_JSON=')]
-            assert len(entries) == 1 and json.loads(entries[0]) == proofs, entries
+        config_after = config.read_bytes()
+        assert config_after.startswith((config_header + '\r\n').encode('utf-8')) and not config_after.endswith(b'\n')
+        entries = [line.split('=', 1)[1] for line in config.read_text(encoding='utf-8').splitlines()
+                   if line.startswith('PLATFORM_IMAGE_ATTESTATIONS_JSON=')]
+        assert len(entries) == 1 and json.loads(entries[0]) == proofs, entries
+        assert not (repo / 'backend/.env').exists()
 
-        # Pause refresh after its final digest check, but before either projection write.
+        # Pause refresh after its final digest check, before the single deploy configuration write.
         deployed_config = repo / 'deploy/config/chaimir.env'
         adapters = f'SIM_BACKEND_STDIO_ADAPTERS_JSON=[{{"image":"{registry}/service/backend@{digest}"}}]\n'
         deployed_config.write_bytes(config.read_bytes() + adapters.encode('ascii'))
-        example = repo / 'backend/.env.example'
-        example.write_text(adapters, encoding='ascii')
         projections = tuple(repo / path for path in ('deploy/base/kustomization.yaml', 'deploy/components/middleware/kustomization.yaml'))
         for path in projections:
             path.parent.mkdir(parents=True)
@@ -3191,7 +3208,7 @@ function Invoke-ChaimirProcess {
 
         gate = repo / 'projection'
         refresh = f'{base} -RefreshEnv -DeployEnvPath ./deploy/config/chaimir.env'
-        files = (formal_lock, deployed_config, backend, example, *projections)
+        files = (formal_lock, deployed_config, *projections)
         before = {file: file.read_bytes() for file in files}
         with start_attestation(invocation=refresh, projection_gate=gate) as process:
             try:
@@ -3206,13 +3223,13 @@ function Invoke-ChaimirProcess {
             stdout, stderr = process.communicate(timeout=10)
             assert process.returncode == 0, (stdout, stderr)
         assert concurrent.returncode != 0 and b'image metadata write lease' in concurrent.stderr, (
-            concurrent, formal_lock.read_text(encoding='ascii'), frontend_proof(deployed_config), frontend_proof(backend))
+            concurrent, formal_lock.read_text(encoding='ascii'), frontend_proof(deployed_config))
         assert before == after, 'refused promotion must not change any formal file'
-        assert all(frontend_proof(path) == digest for path in (deployed_config, backend))
+        assert frontend_proof(deployed_config) == digest
         result = promote_concurrently()
         assert result.returncode == 0, result
         assert f'service/frontend {upstream_digest}' in formal_lock.read_text(encoding='ascii')
-        assert all(frontend_proof(path) == upstream_digest for path in (deployed_config, backend))
+        assert frontend_proof(deployed_config) == upstream_digest
     print('PASS local attestation publishes only a new, complete verified fragment directory')
     print('PASS Cosign key generation, signing and verification receive only their operation inputs')
     print('PASS local env refresh rejects candidate and partial inputs and writes only full verified proofs')
@@ -3938,22 +3955,19 @@ if (-not $rejected) { throw 'Accepted an Ingress rule not covered by TLS' }
 $registryCAPath = Join-Path $PSScriptRoot 'staged/tls.crt'
 $registryHost = 'registry-test.invalid'
 $digest = 'sha256:' + ('a' * 64)
-$chainToolsImage = "$registryHost/base/chain-tools@$digest"
-function Invoke-Native([string]$FilePath, [string[]]$Arguments) {
-    if ($FilePath -cne 'docker') { throw 'Unexpected native process' }
-    $Arguments
-}
-$actual = Invoke-CanonicalTlsTool -Hosts @($registryHost, $edge.hosts[0], $runtime.hosts[1])
-$expected = @(
-    'run', '--rm', '--pull', 'never', '--network', 'none', '--entrypoint', 'bash',
-    '--mount', "type=bind,source=$(Split-Path -Parent $registryCAPath),target=/out",
-    '--mount', "type=bind,source=$sourceRoot,target=/scripts,readonly",
-    "$registryHost/base/chain-tools@$digest", '/scripts/ensure-local-tls-certificate.sh', '/out',
-    'registry-test.invalid', 'tools.chaimir.io', 'www.chaimir.io'
-)
-if (($actual -join "`n") -cne ($expected -join "`n")) { throw 'Local TLS generation boundary drift' }
-
 $registryKeyPath = Join-Path $PSScriptRoot 'staged/tls.key'
+function Invoke-Native([string]$FilePath, [string[]]$Arguments) {
+    if ((Split-Path -Leaf $FilePath) -cne 'bash.exe') { throw 'Expected Git Bash' }
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) { throw 'TLS script failed' }
+}
+$hostsToCheck = @($registryHost, $edge.hosts[0], $runtime.hosts[1])
+Invoke-CanonicalTlsTool -Hosts $hostsToCheck
+$originalKeyHash = (Get-FileHash $registryKeyPath).Hash
+Invoke-CanonicalTlsTool -Hosts $hostsToCheck -CheckOnly
+$refused = $false
+try { Invoke-CanonicalTlsTool -Hosts @('other.invalid') -CheckOnly } catch { $refused = $true }
+if (-not $refused -or (Get-FileHash $registryKeyPath).Hash -cne $originalKeyHash) { throw 'TLS check changed key or accepted wrong SAN' }
 $tmpRoot = Join-Path $PSScriptRoot 'must-not-exist'
 $script:writes = @()
 $script:failRender = $false
@@ -4158,6 +4172,7 @@ with tempfile.TemporaryDirectory(prefix='cilium-tls-actions-') as directory:
     # Exercise the production action with only synthetic local material and no cluster or Docker.
     for rel in (
         'deploy/scripts/cilium-cluster.ps1', 'deploy/scripts/ingress-tls-binding.jq',
+        'deploy/scripts/check-tls-certificate.sh', 'deploy/scripts/ensure-local-tls-certificate.sh',
         'deploy/scripts/lib/CiliumEndpointState.psm1', 'deploy/scripts/lib/HarborPullSecret.psm1',
         'deploy/scripts/lib/KindNodeImage.psm1', 'images/infra/kind-node/manifest.yaml',
         'deploy/scripts/lib/GvisorRuntime.psm1', 'images/infra/gvisor/manifest.yaml',
@@ -4171,6 +4186,16 @@ with tempfile.TemporaryDirectory(prefix='cilium-tls-actions-') as directory:
         shutil.copyfile(root / rel, target)
     tls_dir = fixture / 'deploy/config/chaimir-tls'
     tls_dir.mkdir()
+    for name in ('check-tls-certificate.sh', 'ensure-local-tls-certificate.sh'):
+        (fixture / 'deploy/scripts' / name).write_text('''set -eu
+case $0 in
+ *check-tls-certificate.sh) test "$1" = "$CERT_DIR/tls.crt" && test "$2" = "$CERT_DIR/tls.key" || exit 1; shift 2;;
+ *) test "$1" = "$CERT_DIR"; shift;;
+esac
+test "$*" = 'registry.chaimir.io tools.chaimir.io www.chaimir.io'
+echo ok >> "$CERT_DIR/checks"
+test "${FAIL_CHECK:-}" != yes
+''', encoding='ascii', newline='\n')
     for name in ('tls.crt', 'tls.key'):
         (tls_dir / name).write_bytes(b'fixture')
     auth = fixture / 'deploy/config/docker-auth'
@@ -4185,34 +4210,20 @@ $ErrorActionPreference = 'Stop'
 $realKubectl = (Get-Command kubectl -CommandType Application).Source
 if ($realKubectl -is [array]) { $realKubectl = $realKubectl[0] }
 $certDirectory = Join-Path $PSScriptRoot 'deploy/config/chaimir-tls'
+$env:CERT_DIR = $certDirectory.Replace('\', '/')
+$checks = Join-Path $certDirectory 'checks'
+function Get-CheckCount { if (Test-Path $checks) { return @(Get-Content $checks).Count }; return 0 }
 $scriptPath = Join-Path $PSScriptRoot 'deploy/scripts/cilium-cluster.ps1'
 $runtimePath = Join-Path $PSScriptRoot 'deploy/config/supply-chain.kubeconfig'
-$probe = @{ failCheck = $false; checkCount = 0; writes = @(); harborPath = ''; exports = 0 }
+$probe = @{ writes = @(); harborPath = ''; exports = 0 }
 function Assert-ActionStops([string]$Action, [string]$Expected) {
     $failure = ''
     try { & $scriptPath -Action $Action } catch { $failure = $_.Exception.Message }
-    if (-not $failure.Contains($Expected) -or $probe.checkCount -ne 0 -or $probe.writes.Count -ne 0) {
+    if (-not $failure.Contains($Expected) -or (Get-CheckCount) -ne 0 -or $probe.writes.Count -ne 0) {
         throw "Unexpected ${Action} stop: $failure"
     }
 }
-function docker {
-    $harbor = $probe.harborPath -ne ''
-    $expectedMount = "type=bind,source=$certDirectory,target=/out"
-    $expectedTool = '/scripts/ensure-local-tls-certificate.sh /out'
-    if (-not $harbor) {
-        $expectedMount += ',readonly'
-        $expectedTool = '/scripts/check-tls-certificate.sh /out/tls.crt /out/tls.key'
-    }
-    if (($args[0..8] -join ' ') -cne 'run --rm --pull never --network none --entrypoint bash --mount' -or
-        $args[9] -cne $expectedMount -or
-        $args[10] -cne '--mount' -or $args[11] -cnotlike 'type=bind,source=*,target=/scripts,readonly' -or
-        $args[12] -cnotmatch '^registry\.chaimir\.io/base/chain-tools@sha256:[0-9a-f]{64}$' -or
-        ($args[13..($args.Count - 1)] -join ' ') -cne "$expectedTool registry.chaimir.io tools.chaimir.io www.chaimir.io") {
-        throw 'Unsafe TLS tool invocation'
-    }
-    $probe.checkCount++
-    $global:LASTEXITCODE = [int]$probe.failCheck
-}
+function docker { throw 'Local certificate preparation must be independent of Docker' }
 function kubectl {
     if ($args[0] -ceq 'kustomize' -and (Split-Path -Leaf $args[1]) -ceq 'acceptance') {
         & $realKubectl kustomize (Join-Path $Repository 'deploy/overlays/acceptance')
@@ -4240,7 +4251,7 @@ function kubectl {
     if ($args[0] -cne '--kubeconfig' -or $args[1] -cne $targetFile) { throw 'TLS sync must use its selected kubeconfig' }
     $args = $args[2..($args.Count - 1)]
     if (($args[0..2] -join ' ') -cne "--context $context --request-timeout=30s" -or
-        $probe.checkCount -ne 1 -or $probe.failCheck) { throw "Unexpected kubectl invocation: $($args -join ' ')" }
+        (Get-CheckCount) -ne 1 -or $env:FAIL_CHECK) { throw "Unexpected kubectl invocation: $($args -join ' ')" }
     $global:LASTEXITCODE = 0
     switch -CaseSensitive ($args[3]) {
         'create' {
@@ -4301,22 +4312,22 @@ Assert-ActionStops -Action Start -Expected 'runtime-step:Ensure'
 @(($cilium + 'infra/kind-node' + 'infra/gvisor') | ForEach-Object { "$_ $digest" }) |
     Set-Content -LiteralPath $lock -Encoding Ascii
 Assert-ActionStops -Action Check -Expected 'tool/workspace'
-[IO.File]::WriteAllBytes($lock, $originalLock)
+Remove-Item -LiteralPath $lock
 & $scriptPath -Action RuntimeTls
 if (($probe.writes -join '|') -cne 'namespace-render|secret-render') { throw 'Missing fixed-target sync' }
 $probe.writes = @()
-$probe.checkCount = 0
+if (Test-Path $checks) { Remove-Item -LiteralPath $checks }
 $rejected = $false
 try { & $scriptPath -Action RuntimeTls -ClusterName 'other' } catch [System.Management.Automation.ParameterBindingException] {
     $rejected = $true
 }
-if (-not $rejected -or $probe.checkCount -ne 0 -or $probe.writes.Count -ne 0) {
+if (-not $rejected -or (Get-CheckCount) -ne 0 -or $probe.writes.Count -ne 0) {
     throw 'Runtime TLS accepted a different Kind cluster'
 }
-$probe.failCheck = $true
+$env:FAIL_CHECK = 'yes'
 $rejected = $false
 try { & $scriptPath -Action RuntimeTls } catch { $rejected = $_.Exception.Message.Contains('make dev-start') }
-if (-not $rejected -or $probe.checkCount -ne 1 -or $probe.writes.Count -ne 0) {
+if (-not $rejected -or (Get-CheckCount) -ne 1 -or $probe.writes.Count -ne 0) {
     throw 'Failed certificate check did not stop before cluster contact'
 }
 $source = Join-Path $PSScriptRoot 'source.kubeconfig'
@@ -4330,8 +4341,8 @@ $source = Join-Path $PSScriptRoot 'source.kubeconfig'
 } | ConvertTo-Json -Depth 8 | Set-Content -Encoding Ascii -LiteralPath $source
 $env:KUBECONFIG = $source
 $sourceHash = (Get-FileHash -LiteralPath $source).Hash
-$probe.checkCount = 0
-$probe.failCheck = $false
+if (Test-Path $checks) { Remove-Item -LiteralPath $checks }
+$env:FAIL_CHECK = ''
 $probe.harborPath = Join-Path $PSScriptRoot 'invocation.kubeconfig'
 & $scriptPath -Action HarborTls -HarborKubeconfigPath $probe.harborPath
 $export = Get-Content -LiteralPath $probe.harborPath -Raw | ConvertFrom-Json
@@ -4345,7 +4356,7 @@ if ($probe.exports -ne 1 -or ($probe.writes -join '|') -cne 'namespace-render|se
 }
 $rejected = $false
 try { & $scriptPath -Action HarborTls -HarborKubeconfigPath $probe.harborPath } catch { $rejected = $true }
-if (-not $rejected -or $probe.exports -ne 1 -or $probe.checkCount -ne 1 -or $probe.writes.Count -ne 2) {
+if (-not $rejected -or $probe.exports -ne 1 -or (Get-CheckCount) -ne 1 -or $probe.writes.Count -ne 2) {
     throw 'Harbor accepted a reused invocation file'
 }
 ''', encoding='utf-8')
@@ -4486,14 +4497,16 @@ def check_frontend_runtime_config(objects, config_map, overlay):
     reader = next(item for item in nginx['volumeMounts'] if item['name'] == volume)
     assert writer == {'name': volume, 'mountPath': '/runtime-config'}, overlay + ': config writer mount changed'
     assert reader == {
-        'name': volume, 'mountPath': '/usr/share/nginx/html/runtime-config.js',
-        'subPath': 'runtime-config.js', 'readOnly': True,
+        'name': volume, 'mountPath': '/usr/share/nginx/html/runtime-config.json',
+        'subPath': 'runtime-config.json', 'readOnly': True,
     }, overlay + ': generated config must be served from a read-only mount'
 
 def check_backend_server_inputs(objects, config_map, overlay):
     target = overlay + ': backend server'
-    deployment = next(obj for obj in objects if obj['kind'] == 'Deployment' and obj['metadata']['name'] == 'chaimir-backend')
-    server = next(item for item in deployment['spec']['template']['spec']['containers'] if item['name'] == 'server')
+    workload = next(obj for obj in objects if obj['kind'] == 'StatefulSet' and obj['metadata']['name'] == 'chaimir-backend')
+    peer = next(obj for obj in objects if obj['kind'] == 'Service' and obj['metadata']['name'] == workload['spec']['serviceName'])
+    assert peer['spec']['clusterIP'] == 'None' and peer['spec']['selector'] == workload['spec']['selector']['matchLabels'], target
+    server = next(item for item in workload['spec']['template']['spec']['containers'] if item['name'] == 'server')
     assert 'command' not in server and 'args' not in server, target + ': must use the default no-argument image entrypoint'
     assert server['envFrom'] == [{'configMapRef': {'name': config_map['metadata']['name']}}], target + ': must import only the ConfigMap'
     keys = {
@@ -4506,6 +4519,7 @@ def check_backend_server_inputs(objects, config_map, overlay):
     assert secret['target']['name'] == 'chaimir-secret', target + ': managed Secret target changed'
     assert keys <= {entry['secretKey'] for entry in secret['data']}, target + ': projected Secret keys absent'
     expected = {key: {'name': key, 'valueFrom': {'secretKeyRef': {'name': 'chaimir-secret', 'key': key}}} for key in keys}
+    expected['SNOWFLAKE_NODE_ID'] = {'name': 'SNOWFLAKE_NODE_ID', 'valueFrom': {'fieldRef': {'fieldPath': "metadata.labels['apps.kubernetes.io/pod-index']"}}}
     fields = server.get('env', [])
     assert len(fields) == len(expected) and {item['name']: item for item in fields} == expected, target + ': Secret projection drift'
 
@@ -4528,7 +4542,7 @@ def backup_budget(objects, config_map, overlay):
             'OBJECT_STORAGE_ENDPOINT', 'OBJECT_STORAGE_REGION', 'OBJECT_STORAGE_BUCKET_CODE',
             'OBJECT_STORAGE_BUCKET_ATTACHMENT', 'OBJECT_STORAGE_BUCKET_REPORT',
             'OBJECT_STORAGE_BUCKET_BACKUP', 'OBJECT_STORAGE_PING_TIMEOUT_SECONDS',
-            'LOG_LEVEL', 'LOG_FORMAT', 'CRON_SNOWFLAKE_NODE_ID',
+            'LOG_LEVEL', 'LOG_FORMAT',
             'ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES', 'ADMIN_BACKUP_TIMEOUT_SECONDS',
             'ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS',
         }),
@@ -4561,8 +4575,8 @@ print('PASS backend server entrypoint and Secret projection across four overlays
 check_generated_config_gc()
 with tempfile.TemporaryDirectory(prefix='chaimir-deploy-render-') as directory:
     copy = Path(directory)
-    tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', 'deploy'], cwd=root).decode('utf-8').split('\0')
-    for relative in filter(None, tracked):
+    candidates = subprocess.check_output(['git', 'ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', 'deploy'], cwd=root).decode('utf-8').split('\0')
+    for relative in filter(None, candidates):
         source = root / relative
         if source.is_file():
             target = copy / relative

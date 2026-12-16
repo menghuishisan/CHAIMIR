@@ -5,28 +5,28 @@ import (
 	"fmt"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
 	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 
 	"github.com/gin-gonic/gin"
 )
 
 // RegisterRoutes 注册评测引擎 HTTP 与 WebSocket API。
-func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.IdentityService) error {
+func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.AccountRoleReader, hub *ws.Hub) error {
 	if r == nil {
 		return fmt.Errorf("judge routes 缺少 HTTP router")
 	}
-	if svc == nil {
-		return fmt.Errorf("judge routes 缺少 service")
+	if svc == nil || roles == nil || hub == nil {
+		return fmt.Errorf("judge routes 缺少服务、角色读取或 WebSocket 入口")
 	}
 	if authn == nil {
 		return fmt.Errorf("judge routes 缺少 auth manager")
 	}
-	api := judgeAPI{svc: svc}
+	api := judgeAPI{hub: hub, svc: svc}
 	g := r.Group("/api/v1/judge")
 	api.registerPlatformRoutes(g.Group("", authn.Middleware(), auth.RequirePlatformIdentity()))
 	api.registerInternalRoutes(g.Group("/internal", authn.ServiceMiddleware()))
@@ -37,6 +37,7 @@ func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles cont
 }
 
 type judgeAPI struct {
+	hub *ws.Hub
 	svc *Service
 }
 
@@ -171,7 +172,7 @@ func (a judgeAPI) rejudgeBatch(c *gin.Context) {
 	if !ok {
 		return
 	}
-	httpx.Write(c, struct{}{}, a.svc.RejudgeBySourceRef(c.Request.Context(), tenantID, req.SourceRef))
+	httpx.Write(c, struct{}{}, a.svc.rejudgeBySourceRef(c.Request.Context(), tenantID, req.SourceRef))
 }
 
 // exactFingerprints 绑定精确哈希查重查询。
@@ -180,7 +181,7 @@ func (a judgeAPI) exactFingerprints(c *gin.Context) {
 	if !ok {
 		return
 	}
-	out, err := a.svc.FindExactMatch(c.Request.Context(), tenantID, c.Query("problem_ref"), c.Query("code_hash"))
+	out, err := a.svc.findExactMatch(c.Request.Context(), tenantID, c.Query("problem_ref"), c.Query("code_hash"))
 	httpx.Write(c, out, err)
 }
 
@@ -209,8 +210,12 @@ func (a judgeAPI) listTasks(c *gin.Context) {
 	if !ok {
 		return
 	}
-	items, total, p, s, facets, err := a.svc.ListTasks(c.Request.Context(), current.TenantID, current.AccountID, c.Query("source_ref"), c.Query("pending_manual") == "true", c.Query("state"), page, size)
-	httpx.WritePageWithFacets(c, items, total, p, s, facets.Map(), err)
+	pendingManual, ok := httpx.QueryBool(c, "pending_manual")
+	if !ok {
+		return
+	}
+	items, total, p, s, facets, err := a.svc.ListTasks(c.Request.Context(), current.TenantID, current.AccountID, c.Query("source_ref"), pendingManual != nil && *pendingManual, c.Query("state"), page, size)
+	httpx.WritePageWithFacets(c, items, total, p, s, facets, err)
 }
 
 // getTask 查询单个判题任务状态和结果。
@@ -255,12 +260,15 @@ func (a judgeAPI) progress(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if a.svc.wsHub == nil {
-		response.Fail(c, apperr.ErrJudgeTaskStateInvalid)
-		return
-	}
-	if err := a.svc.wsHub.Serve(c.Writer, c.Request, func(conn *ws.Conn) error {
-		return a.svc.bindProgressConn(c.Request.Context(), conn, current.TenantID, current.AccountID, id)
+	if err := a.hub.Serve(c.Writer, c.Request, func(conn *ws.Conn) error {
+		topic, initial, err := a.svc.ProgressSubscription(conn.Context(), current.TenantID, current.AccountID, id)
+		if err != nil {
+			return err
+		}
+		if err := conn.BindSession(conn.Context(), ws.SessionKey{TenantID: current.TenantID, AccountID: current.AccountID}); err != nil {
+			return apperr.ErrJudgeTaskStateInvalid.WithCause(err)
+		}
+		return conn.Subscribe([]string{topic}, ws.TopicMessage[ProgressMessage]{Topic: topic, Payload: initial})
 	}); err != nil {
 		response.Fail(c, apperr.ErrJudgeTaskStateInvalid.WithCause(err))
 	}

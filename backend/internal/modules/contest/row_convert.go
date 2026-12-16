@@ -9,19 +9,18 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/pkg/jsonvalue"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/contest/internal/sqlcgen"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // contestFromRow 转换竞赛定义行。
 func contestFromRow(row sqlcgen.GetContestRow) Contest {
-	return Contest{ID: row.ID, TenantID: row.TenantID, OrganizerID: row.OrganizerID, Name: row.Name, Mode: row.Mode, MatchMode: pgtypex.Int2Value(row.MatchMode), TeamMode: row.TeamMode, SignupStart: timex.FromTimestamptz(row.SignupStart), SignupEnd: timex.FromTimestamptz(row.SignupEnd), StartAt: timex.FromTimestamptz(row.StartAt), EndAt: timex.FromTimestamptz(row.EndAt), FreezeMinutes: row.FreezeMinutes, Status: row.Status, SafetyPaused: row.SafetyPaused, SafetyPauseStartedAt: timex.FromTimestamptz(row.SafetyPauseStartedAt), SafetyPauseEventID: row.SafetyPauseEventID, ArchiveLeaseToken: row.ArchiveLeaseToken, ArchiveLeaseUntil: timex.FromTimestamptz(row.ArchiveLeaseUntil), CreatedAt: timex.FromTimestamptz(row.CreatedAt), UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}
+	return Contest{ID: row.ID, TenantID: row.TenantID, OrganizerID: row.OrganizerID, Name: row.Name, Mode: row.Mode, MatchMode: pgtypex.Int2Value(row.MatchMode), TeamMode: row.TeamMode, SignupStart: pgtypex.FromTimestamptz(row.SignupStart), SignupEnd: pgtypex.FromTimestamptz(row.SignupEnd), StartAt: pgtypex.FromTimestamptz(row.StartAt), EndAt: pgtypex.FromTimestamptz(row.EndAt), FreezeMinutes: row.FreezeMinutes, Status: row.Status, SafetyPaused: row.SafetyPaused, SafetyPauseStartedAt: pgtypex.FromTimestamptz(row.SafetyPauseStartedAt), SafetyPauseEventID: row.SafetyPauseEventID, ArchiveLeaseToken: row.ArchiveLeaseToken, ArchiveLeaseUntil: pgtypex.FromTimestamptz(row.ArchiveLeaseUntil), CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt), UpdatedAt: pgtypex.FromTimestamptz(row.UpdatedAt)}
 }
 
 // problemFromRow 转换竞赛题目行。
@@ -60,7 +59,7 @@ func teamMemberFromRow(row sqlcgen.TeamMember) TeamMember {
 
 // contestAccessGrantFromRow 转换跨校竞赛授权行。
 func contestAccessGrantFromRow(row sqlcgen.ContestAccessGrant) ContestAccessGrant {
-	return ContestAccessGrant{ID: row.ID, TenantID: row.TenantID, ContestID: row.ContestID, TeamID: row.TeamID, SandboxID: row.SandboxID, MemberTenantID: row.MemberTenantID, MemberAccountID: row.MemberAccountID, Capabilities: row.Capabilities, SourceRef: row.SourceRef, GrantVersion: row.GrantVersion, Status: row.Status, ExpiresAt: timex.FromTimestamptz(row.ExpiresAt)}
+	return ContestAccessGrant{ID: row.ID, TenantID: row.TenantID, ContestID: row.ContestID, TeamID: row.TeamID, SandboxID: row.SandboxID, MemberTenantID: row.MemberTenantID, MemberAccountID: row.MemberAccountID, Capabilities: row.Capabilities, SourceRef: row.SourceRef, GrantVersion: row.GrantVersion, Status: row.Status, ExpiresAt: pgtypex.FromTimestamptz(row.ExpiresAt)}
 }
 
 // submissionFromRow 转换解题提交行。
@@ -69,7 +68,7 @@ func submissionFromRow(row sqlcgen.SolveSubmission) (SolveSubmission, error) {
 	if err != nil {
 		return SolveSubmission{}, err
 	}
-	return SolveSubmission{ID: row.ID, TenantID: row.TenantID, ContestID: row.ContestID, ProblemSeq: row.ProblemSeq, TeamID: row.TeamID, SubmitterTenantID: row.SubmitterTenantID, SubmitterID: row.SubmitterID, ContentRef: content, SourceRef: submissionSourceRef(row.ID, timex.FromTimestamptz(row.SubmittedAt)), ScopeRef: submissionSourceRef(row.ID, timex.FromTimestamptz(row.SubmittedAt)), JudgeTaskRef: optionalDatabaseIDRef(row.JudgeTaskID), JudgeStatus: row.JudgeStatus, Passed: row.Passed, Score: row.Score, SandboxRef: optionalDatabaseIDRef(row.SandboxID), SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}, nil
+	return SolveSubmission{ID: row.ID, TenantID: row.TenantID, ContestID: row.ContestID, ProblemSeq: row.ProblemSeq, TeamID: row.TeamID, SubmitterTenantID: row.SubmitterTenantID, SubmitterID: row.SubmitterID, ContentRef: content, SourceRef: submissionSourceRef(row.ID, pgtypex.FromTimestamptz(row.SubmittedAt)), ScopeRef: submissionSourceRef(row.ID, pgtypex.FromTimestamptz(row.SubmittedAt)), JudgeTaskRef: optionalDatabaseIDRef(row.JudgeTaskID), JudgeStatus: row.JudgeStatus, Passed: row.Passed, Score: row.Score, SandboxRef: optionalDatabaseIDRef(row.SandboxID), SubmittedAt: pgtypex.FromTimestamptz(row.SubmittedAt)}, nil
 }
 
 // battleEntryFromFields 转换参战物查询投影。
@@ -78,7 +77,7 @@ func battleEntryFromFields(id, tenantID, contestID int64, problemSeq int32, team
 	if err != nil {
 		return BattleEntry{}, fmt.Errorf("参战物 %d 的 artifact_hash 数据异常: %w", id, err)
 	}
-	return BattleEntry{ID: id, TenantID: tenantID, ContestID: contestID, ProblemSeq: problemSeq, TeamID: teamID, Role: role, ArtifactRef: artifactRef, ArtifactHash: artifactHash, VersionNo: versionNo, IsActive: isActive, SubmittedAt: timex.FromTimestamptz(submittedAt)}, nil
+	return BattleEntry{ID: id, TenantID: tenantID, ContestID: contestID, ProblemSeq: problemSeq, TeamID: teamID, Role: role, ArtifactRef: artifactRef, ArtifactHash: artifactHash, VersionNo: versionNo, IsActive: isActive, SubmittedAt: pgtypex.FromTimestamptz(submittedAt)}, nil
 }
 
 // battleMatchFromRow 转换对局行。
@@ -96,8 +95,8 @@ func battleMatchFromFields(id, tenantID, contestID int64, problemSeq int32, entr
 		}
 		delta = &BattleScoreDelta{TeamAID: teamAID, TeamBID: teamBID, RatingABefore: ratingA.Float64, RatingBBefore: ratingB.Float64, RatingAAfter: ratingA.Float64 + ratingDelta.Float64, RatingBAfter: ratingB.Float64 - ratingDelta.Float64, DeltaA: ratingDelta.Float64, DeltaB: -ratingDelta.Float64, KFactor: kFactor.Float64, Result: result.Int16}
 	}
-	sourceRef := battleSourceRef(id, timex.FromTimestamptz(matchedAt))
-	return BattleMatch{ID: id, TenantID: tenantID, ContestID: contestID, ProblemSeq: problemSeq, EntryAID: entryAID, EntryBID: entryBID, SourceRef: sourceRef, ScopeRef: sourceRef, SandboxRef: optionalDatabaseIDRef(sandboxID), JudgeTaskRef: optionalDatabaseIDRef(judgeTaskID), Result: pgtypex.Int2Value(result), ScoreDelta: delta, ReplayRef: pgtypex.TextValue(replayRef), Status: status, MatchedAt: timex.FromTimestamptz(matchedAt), FinishedAt: timex.FromTimestamptz(finishedAt), LeaseToken: leaseToken, LeaseUntil: timex.FromTimestamptz(leaseUntil), AttemptCount: attemptCount}, nil
+	sourceRef := battleSourceRef(id, pgtypex.FromTimestamptz(matchedAt))
+	return BattleMatch{ID: id, TenantID: tenantID, ContestID: contestID, ProblemSeq: problemSeq, EntryAID: entryAID, EntryBID: entryBID, SourceRef: sourceRef, ScopeRef: sourceRef, SandboxRef: optionalDatabaseIDRef(sandboxID), JudgeTaskRef: optionalDatabaseIDRef(judgeTaskID), Result: pgtypex.Int2Value(result), ScoreDelta: delta, ReplayRef: pgtypex.TextValue(replayRef), Status: status, MatchedAt: pgtypex.FromTimestamptz(matchedAt), FinishedAt: pgtypex.FromTimestamptz(finishedAt), LeaseToken: leaseToken, LeaseUntil: pgtypex.FromTimestamptz(leaseUntil), AttemptCount: attemptCount}, nil
 }
 
 // battleMatchFromReplayRow 转换回放时间窗行,与普通对局转换共享同一事实投影。
@@ -114,7 +113,7 @@ func optionalDatabaseIDRef(value pgtype.Int8) string {
 
 // ladderFromRow 转换排行榜行。
 func ladderFromRow(row sqlcgen.ContestLadder) LadderRank {
-	return LadderRank{TenantID: row.TenantID, ContestID: row.ContestID, TeamID: row.TeamID, Score: row.Score, SolvedCount: row.SolvedCount, LastSolveAt: timex.FromTimestamptz(row.LastSolveAt), Rank: row.Rank}
+	return LadderRank{TenantID: row.TenantID, ContestID: row.ContestID, TeamID: row.TeamID, Score: row.Score, SolvedCount: row.SolvedCount, LastSolveAt: pgtypex.FromTimestamptz(row.LastSolveAt), Rank: row.Rank}
 }
 
 // ladderSnapshotFromRow 转换封榜或归档排行榜快照行。
@@ -123,7 +122,7 @@ func ladderSnapshotFromRow(row sqlcgen.GetLadderSnapshotRow) (LadderSnapshot, er
 	if err != nil {
 		return LadderSnapshot{}, err
 	}
-	return LadderSnapshot{TenantID: row.TenantID, ContestID: row.ContestID, SnapshotStatus: row.SnapshotStatus, Ranking: items, GeneratedAt: timex.FromTimestamptz(row.GeneratedAt)}, nil
+	return LadderSnapshot{TenantID: row.TenantID, ContestID: row.ContestID, SnapshotStatus: row.SnapshotStatus, Ranking: items, GeneratedAt: pgtypex.FromTimestamptz(row.GeneratedAt)}, nil
 }
 
 // ladderSnapshotEntryJSON 是 JSONB 中保存的快照结构,雪花 ID 使用字符串。
@@ -170,7 +169,7 @@ func cheatFromRow(row sqlcgen.CheatRecord) (CheatRecord, error) {
 	if err != nil {
 		return CheatRecord{}, err
 	}
-	return CheatRecord{ID: row.ID, TenantID: row.TenantID, ContestID: row.ContestID, TeamID: row.TeamID, Type: row.Type, Evidence: evidence, Action: row.Action, OperatorID: pgtypex.Int8Value(row.OperatorID), CreatedAt: timex.FromTimestamptz(row.CreatedAt)}, nil
+	return CheatRecord{ID: row.ID, TenantID: row.TenantID, ContestID: row.ContestID, TeamID: row.TeamID, Type: row.Type, Evidence: evidence, Action: row.Action, OperatorID: pgtypex.Int8Value(row.OperatorID), CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt)}, nil
 }
 
 // vulnSourceFromRow 转换漏洞源行。
@@ -179,7 +178,7 @@ func vulnSourceFromRow(row sqlcgen.VulnSource) (VulnSource, error) {
 	if err != nil {
 		return VulnSource{}, err
 	}
-	return VulnSource{ID: row.ID, TenantID: pgtypex.Int8Value(row.TenantID), Type: row.Type, Name: row.Name, Config: cfg, DefaultLevel: row.DefaultLevel, Enabled: row.Enabled, LastSyncAt: timex.FromTimestamptz(row.LastSyncAt)}, nil
+	return VulnSource{ID: row.ID, TenantID: pgtypex.Int8Value(row.TenantID), Type: row.Type, Name: row.Name, Config: cfg, DefaultLevel: row.DefaultLevel, Enabled: row.Enabled, LastSyncAt: pgtypex.FromTimestamptz(row.LastSyncAt)}, nil
 }
 
 // vulnProblemFromRow 转换漏洞题草稿行。
@@ -206,12 +205,12 @@ func vulnProblemFromRow(row sqlcgen.VulnProblem, snapshot *contracts.SandboxComp
 	if row.ContentItemID.Valid {
 		status = VulnProblemStatusFinalized
 	}
-	return VulnProblem{ID: row.ID, TenantID: row.TenantID, SourceID: pgtypex.Int8Value(row.SourceID), ExternalRef: pgtypex.TextValue(row.ExternalRef), Title: row.Title, Level: row.Level, RuntimeMode: row.RuntimeMode, DraftBody: body, PrevalidateStatus: row.PrevalidateStatus, PrevalidateDetail: detail, CompositionDigest: digest, CompositionSnapshot: snapshot, ContentItemID: pgtypex.Int8Value(row.ContentItemID), Status: status, UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}, nil
+	return VulnProblem{ID: row.ID, TenantID: row.TenantID, SourceID: pgtypex.Int8Value(row.SourceID), ExternalRef: pgtypex.TextValue(row.ExternalRef), Title: row.Title, Level: row.Level, RuntimeMode: row.RuntimeMode, DraftBody: body, PrevalidateStatus: row.PrevalidateStatus, PrevalidateDetail: detail, CompositionDigest: digest, CompositionSnapshot: snapshot, ContentItemID: pgtypex.Int8Value(row.ContentItemID), Status: status, UpdatedAt: pgtypex.FromTimestamptz(row.UpdatedAt)}, nil
 }
 
 // recordFromRow 转换个人竞赛记录行。
 func recordFromRow(row sqlcgen.ListStudentContestRecordsRow) StudentContestRecord {
-	return StudentContestRecord{ContestID: row.ContestID, TeamID: row.TeamID, Score: row.Score, Rank: row.Rank, SolvedCount: row.SolvedCount, LastSolveAt: timex.PtrFromTimestamptz(row.LastSolveAt), ContestName: row.ContestName, ContestStatus: row.ContestStatus}
+	return StudentContestRecord{ContestID: row.ContestID, TeamID: row.TeamID, Score: row.Score, Rank: row.Rank, SolvedCount: row.SolvedCount, LastSolveAt: pgtypex.PtrFromTimestamptz(row.LastSolveAt), ContestName: row.ContestName, ContestStatus: row.ContestStatus}
 }
 
 // decodeMap 解析 JSONB 对象,空值按空对象处理。

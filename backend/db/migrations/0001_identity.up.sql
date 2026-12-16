@@ -157,7 +157,6 @@ CREATE TABLE IF NOT EXISTS account (
     must_change_pwd BOOLEAN NOT NULL DEFAULT false,
     pwd_failed_count SMALLINT NOT NULL DEFAULT 0 CHECK (pwd_failed_count >= 0),
     locked_until TIMESTAMPTZ,
-    activated_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, id),
     CONSTRAINT account_details_shape CHECK (

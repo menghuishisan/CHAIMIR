@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { ChevronLeft, ChevronRight, MonitorPlay } from 'lucide-react'
 import type { SimTeachingSnapshot } from '@chaimir/api-client'
 import { isTeachingFrame } from '@chaimir/sim-sdk'
-import { Button, Callout, TeachingFrameStage, TeachingFrameStream, frameHasStream } from '@chaimir/ui'
+import { Button, Callout, TeachingFrameStage, TeachingFrameStream, frameStreamEntries } from '@chaimir/ui'
 
 export interface SimPreviewFramesProps {
   frames?: SimTeachingSnapshot[]
@@ -17,6 +17,7 @@ export function SimPreviewFrames({ frames }: SimPreviewFramesProps) {
   const current = Math.min(index, frames.length - 1)
   const frame = frames[current]
   const view = isTeachingFrame(frame.view) ? frame.view : undefined
+  const entries = view ? frameStreamEntries(view) : undefined
 
   return (
     <section className="flex flex-col gap-2">
@@ -53,13 +54,13 @@ export function SimPreviewFrames({ frames }: SimPreviewFramesProps) {
         <p className="border-b border-dark-line px-4 py-2 text-xs text-on-dark-sub">
           {view.summary}
         </p>
-        {frameHasStream(view) ? (
+        {entries ? (
           <div className="grid gap-2 md:grid-cols-3">
             <div className="h-96 md:col-span-2">
               <TeachingFrameStage frame={view} />
             </div>
             <div className="h-96 border-t border-dark-line md:border-l md:border-t-0">
-              <TeachingFrameStream frame={view} />
+              <TeachingFrameStream entries={entries} />
             </div>
           </div>
         ) : (

@@ -16,20 +16,13 @@ import {
   DescriptionList,
   FormField,
   Input,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   SegmentedControl,
   Select,
   Skeleton,
@@ -91,7 +84,7 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
   }, [isTeacher, org.data])
 
   /** validate 按后端 CreateAccountByAdmin 的要求校验必填项。 */
-  const { errors, validate } = useFormValidation(useCallback(() => {
+  const { errors, validateSubmit, validationRef } = useFormValidation(useCallback(() => {
     const next: Record<string, string | null> = {
       name: name.trim() === '' ? '请输入姓名' : null,
       orgId: orgId === '' ? (isTeacher ? '请选择所属院系' : '请选择所属班级') : null,
@@ -113,7 +106,7 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
 
       setFormError(undefined)
       setSubmitting(true)
@@ -165,22 +158,22 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
       phone,
       title,
       useActivation,
-      validate,
+      validateSubmit,
     ],
   )
 
   // 激活码展示态:关闭即刷新列表,不让管理员误以为没开通成功
   if (activationCode) {
     return (
-      <Modal open onOpenChange={() => onSaved()}>
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>账号已开通</ModalTitle>
-            <ModalDescription>
+      <Dialog open onOpenChange={() => onSaved()}>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>账号已开通</DialogTitle>
+            <DialogDescription>
               把这个激活码交给本人。本人用激活码设置密码后即可登录。关闭后无法再次查看。
-            </ModalDescription>
-          </ModalHeader>
-          <ModalBody className="flex flex-col gap-4">
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody className="flex flex-col gap-4">
             <DescriptionList
               dense
               items={[
@@ -192,32 +185,32 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
             <Callout tone="warning">
               激活码等同于首次登录凭据,请通过本人可信的渠道转交,不要在群聊里公开。
             </Callout>
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button variant="primary" onClick={() => onSaved()}>
               我已记录,关闭
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     )
   }
 
   return (
-    <Drawer open onOpenChange={(open) => !open && !submitting && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>{editing ? account.name : '新增账号'}</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && !submitting && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>{editing ? account.name : '新增账号'}</DialogTitle>
+          <DialogDescription>
             {editing
               ? '手机号由本人在个人中心换绑;学工号与身份创建后不可修改。'
               : '开通后本人用激活码或初始密码首次登录,首次登录会要求改密。'}
-          </DrawerDescription>
-        </DrawerHeader>
-        <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
-          <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
+          <DialogBody className="flex flex-col gap-4">
             {!editing ? (
-              <FormField label="身份" required helper="身份决定归属组织与可用功能,创建后不可修改">
+              <FormField group label="身份" required helper="身份决定归属组织与可用功能,创建后不可修改">
                 <SegmentedControl
                   aria-label="账号身份"
                   options={[
@@ -238,7 +231,6 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
                 <Input
                   id={`${fieldId}-name`}
                   value={name}
-                  invalid={Boolean(errors.name)}
                   onChange={(event) => setName(event.target.value)}
                 />
               </FormField>
@@ -269,7 +261,6 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
                     value={phone}
                     inputMode="numeric"
                     autoComplete="off"
-                    invalid={Boolean(errors.phone)}
                     onChange={(event) => setPhone(event.target.value)}
                   />
                 </FormField>
@@ -284,7 +275,6 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
                     id={`${fieldId}-no`}
                     value={no}
                     autoComplete="off"
-                    invalid={Boolean(errors.no)}
                     onChange={(event) => setNo(event.target.value)}
                   />
                 </FormField>
@@ -362,7 +352,6 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
                       type="password"
                       value={initialPassword}
                       autoComplete="new-password"
-                      invalid={Boolean(errors.initialPassword)}
                       onChange={(event) => setInitialPassword(event.target.value)}
                     />
                   </FormField>
@@ -371,17 +360,17 @@ export function AccountFormModal({ account, onClose, onSaved }: AccountFormModal
             ) : null}
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </DrawerBody>
-          <DrawerFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" disabled={submitting} onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={submitting}>
               {editing ? '保存资料' : '开通账号'}
             </Button>
-          </DrawerFooter>
+          </DialogFooter>
         </form>
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }

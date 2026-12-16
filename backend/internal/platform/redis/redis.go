@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"time"
 
 	"chaimir/internal/platform/config"
@@ -33,7 +35,7 @@ func New(ctx context.Context, cfg config.RedisConfig) (*Client, error) {
 		return nil, fmt.Errorf("REDIS_PING_TIMEOUT_SECONDS 必须大于 0")
 	}
 	rdb := goredis.NewClient(&goredis.Options{
-		Addr:                  fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+		Addr:                  net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
 		Password:              cfg.Password,
 		DB:                    cfg.DB,
 		ContextTimeoutEnabled: true,
@@ -108,6 +110,9 @@ func (c *Client) IncrWithTTL(ctx context.Context, key string, ttl time.Duration)
 
 // ReserveQuota 原子检查窗口限额；同一占用标识可安全重试。
 func (c *Client) ReserveQuota(ctx context.Context, key, token string, limit int, ttl time.Duration) (bool, error) {
+	if c == nil || c.rdb == nil {
+		return false, fmt.Errorf("redis 客户端未初始化")
+	}
 	if key == "" || token == "" || limit <= 0 || ttl < time.Millisecond {
 		return false, fmt.Errorf("redis 限额占用参数非法")
 	}
@@ -120,6 +125,12 @@ func (c *Client) ReserveQuota(ctx context.Context, key, token string, limit int,
 
 // RefundQuota 仅删除本次占用；窗口过期或占用已退还时无副作用。
 func (c *Client) RefundQuota(ctx context.Context, key, token string) error {
+	if c == nil || c.rdb == nil {
+		return fmt.Errorf("redis 客户端未初始化")
+	}
+	if key == "" || token == "" {
+		return fmt.Errorf("redis 限额退还参数非法")
+	}
 	if err := c.rdb.SRem(ctx, key, token).Err(); err != nil {
 		return fmt.Errorf("退还 Redis 限额失败: %w", err)
 	}

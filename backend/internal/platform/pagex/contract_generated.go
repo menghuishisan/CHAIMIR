@@ -5,5 +5,6 @@ package pagex
 const (
 	defaultPage = 1
 	defaultSize = 20
-	maxSize     = 100
+	// MaxSize is the single-page limit declared by the API.
+	MaxSize = 100
 )

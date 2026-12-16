@@ -5,8 +5,8 @@ import (
 	"context"
 	"slices"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/pagex"
-	"chaimir/pkg/apperr"
 )
 
 // StudentGradePage 只向本人学生和校管返回已发布课程的当前页与学期/累计汇总。

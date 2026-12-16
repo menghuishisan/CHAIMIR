@@ -5,19 +5,19 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 
 	"github.com/gin-gonic/gin"
 )
 
 // RegisterRoutes 注册管理后台 HTTP API。
-func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.IdentityService) error {
+func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.AccountRoleReader) error {
 	if r == nil || svc == nil || authn == nil {
 		return apperr.ErrHTTPServiceMissing
 	}
@@ -79,7 +79,7 @@ func (a adminAPI) queryAudit(c *gin.Context) {
 		return
 	}
 	result, actors, err := a.svc.QueryAuditPage(c.Request.Context(), query)
-	httpx.WritePageWithFacets(c, auditLogEntryDTOs(result.List, actors), result.Total, int(result.Page), int(result.Size), result.Facets, err)
+	httpx.WritePageWithFacets(c, auditLogEntryDTOs(result.List, actors), result.Total, int(result.Page), int(result.Size), pagex.Facets{"action": result.ActionCounts}, err)
 }
 
 // exportAudit 导出审计 CSV。
@@ -128,16 +128,16 @@ func (a adminAPI) listAlertEvents(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: 3, HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", 3)
 	if !ok {
 		return
 	}
-	level, ok := httpx.QueryInt16(c, "level", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(AlertLevelCritical), HasMax: true})
+	level, ok := httpx.QueryInt16(c, "level", AlertLevelCritical)
 	if !ok {
 		return
 	}
 	out9, total, p, s, facets, err := a.svc.ListAlertEvents(c.Request.Context(), status, level, page, size)
-	httpx.WritePageWithFacets(c, out9, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out9, total, p, s, facets, err)
 }
 
 // handleAlertEvent 处理告警事件。
@@ -167,12 +167,12 @@ func (a adminAPI) listBackups(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(BackupStatusFailed), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", BackupStatusFailed)
 	if !ok {
 		return
 	}
 	out11, total, p, s, facets, err := a.svc.ListBackups(c.Request.Context(), status, page, size)
-	httpx.WritePageWithFacets(c, out11, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out11, total, p, s, facets, err)
 }
 
 // auditQuery 解析审计中心文档定义的过滤条件。

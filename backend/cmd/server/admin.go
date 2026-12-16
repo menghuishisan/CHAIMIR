@@ -29,16 +29,16 @@ type AdminModuleDeps struct {
 	Identity   contracts.IdentityTenantReadService
 	Stats      contracts.IdentityStatsService
 	AuditRead  contracts.IdentityAuditReadService
-	Teaching   contracts.TeachingReadService
+	Teaching   contracts.TeachingStatsReader
 	Sandbox    contracts.SandboxReadService
 	Experiment contracts.ExperimentReadService
-	Contest    contracts.ContestReadService
+	Contest    contracts.ContestStatsReader
 	EventBus   eventbus.Bus
 	Monitoring config.MonitoringConfig
 	Config     config.AdminConfig
 	Transfer   *transfer.Service
 	Auth       *auth.Manager
-	Roles      contracts.IdentityService
+	Roles      contracts.AccountDirectory
 }
 
 // RegisterAdminModule 构造管理后台 store/service 并注册 HTTP 路由。
@@ -50,7 +50,6 @@ func RegisterAdminModule(addTasks func(...background.Task), deps AdminModuleDeps
 		Recipients: deps.Recipients,
 		IDs:        deps.IDs,
 		Audit:      deps.Audit,
-		Roles:      deps.Roles,
 		Identity:   deps.Identity,
 		Accounts:   deps.Roles,
 		Stats:      deps.Stats,

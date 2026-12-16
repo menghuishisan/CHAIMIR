@@ -7,11 +7,11 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // CreateAppeal 创建成绩申诉。
@@ -228,7 +228,7 @@ func mapGradeAppealErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return apperr.ErrGradeAppealInvalid.WithCause(err)
 	}
 	return apperr.AsAppError(err)

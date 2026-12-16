@@ -23,16 +23,12 @@ func ObjectRefString(bucket, key string) (string, error) {
 
 // ParseObjectRef 解析 s3://bucket/key 引用,并拒绝会混淆 bucket/key 边界的非法片段。
 func ParseObjectRef(raw string) (ObjectRef, error) {
-	if !strings.HasPrefix(raw, "s3://") {
+	rest, ok := strings.CutPrefix(raw, "s3://")
+	if !ok {
 		return ObjectRef{}, ErrObjectRefInvalid
 	}
-	trimmed := strings.TrimPrefix(raw, "s3://")
-	idx := strings.Index(trimmed, "/")
-	if idx <= 0 || idx == len(trimmed)-1 {
-		return ObjectRef{}, ErrObjectRefInvalid
-	}
-	bucket, key := trimmed[:idx], trimmed[idx+1:]
-	if !safeObjectRefBucket(bucket) || !safeObjectRefKey(key) {
+	bucket, key, ok := strings.Cut(rest, "/")
+	if !ok || !safeObjectRefBucket(bucket) || !safeObjectRefKey(key) {
 		return ObjectRef{}, ErrObjectRefInvalid
 	}
 	return ObjectRef{Bucket: bucket, Key: key}, nil
@@ -45,9 +41,13 @@ func safeObjectRefBucket(bucket string) bool {
 // safeObjectRefKey 校验 key 的每一段,禁止空段、首尾空白、当前目录和上级目录。
 func safeObjectRefKey(key string) bool {
 	for seg := range strings.SplitSeq(key, "/") {
-		if seg != strings.TrimSpace(seg) || seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "\\") {
+		if !validObjectSegment(seg) {
 			return false
 		}
 	}
 	return true
+}
+
+func validObjectSegment(seg string) bool {
+	return seg != "" && seg != "." && seg != ".." && seg == strings.TrimSpace(seg) && !strings.ContainsAny(seg, "/\\\x00")
 }

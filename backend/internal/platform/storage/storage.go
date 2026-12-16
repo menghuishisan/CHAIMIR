@@ -124,8 +124,8 @@ func ObjectKey(tenantID int64, module, resourceType string, parts ...string) (st
 	}
 	segs := append([]string{ids.Format(tenantID), module, resourceType}, parts...)
 	for _, seg := range segs {
-		if seg != strings.TrimSpace(seg) || seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "/") || strings.Contains(seg, "\\") {
-			return "", fmt.Errorf("对象 key 段不安全: %q", seg)
+		if !validObjectSegment(seg) {
+			return "", fmt.Errorf("对象 key 段不安全")
 		}
 	}
 	return strings.Join(segs, "/"), nil
@@ -162,6 +162,14 @@ func (s *Storage) put(ctx context.Context, bucket, key string, r io.Reader, size
 
 // Get 打开对象读取流。
 func (s *Storage) Get(ctx context.Context, bucket, key string) (io.ReadCloser, error) {
+	obj, err := s.openObject(ctx, bucket, key)
+	if err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+func (s *Storage) openObject(ctx context.Context, bucket, key string) (*minio.Object, error) {
 	if s == nil || s.client == nil {
 		return nil, fmt.Errorf("对象存储客户端未初始化")
 	}
@@ -177,15 +185,9 @@ func (s *Storage) Get(ctx context.Context, bucket, key string) (io.ReadCloser, e
 
 // OpenDownload 打开下载对象并读取可信长度和内容类型,供统一下载入口流式响应。
 func (s *Storage) OpenDownload(ctx context.Context, bucket, key string) (io.ReadSeekCloser, int64, string, error) {
-	if s == nil || s.client == nil {
-		return nil, 0, "", fmt.Errorf("对象存储客户端未初始化")
-	}
-	if !safeObjectRefBucket(bucket) || !safeObjectRefKey(key) {
-		return nil, 0, "", ErrObjectRefInvalid
-	}
-	obj, err := s.client.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+	obj, err := s.openObject(ctx, bucket, key)
 	if err != nil {
-		return nil, 0, "", fmt.Errorf("打开下载对象 %s/%s 失败: %w", bucket, key, err)
+		return nil, 0, "", err
 	}
 	info, err := obj.Stat()
 	if err != nil {

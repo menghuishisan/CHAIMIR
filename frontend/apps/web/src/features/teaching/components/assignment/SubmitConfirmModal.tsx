@@ -5,13 +5,13 @@ import { useRef } from 'react'
 import {
   Button,
   Callout,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
 } from '@chaimir/ui'
 
 export interface SubmitConfirmModalProps {
@@ -49,8 +49,8 @@ export function SubmitConfirmModal({
   const pendingJump = useRef<string | null>(null)
 
   return (
-    <Modal open={open} onOpenChange={(next) => (submitting ? undefined : onOpenChange(next))}>
-      <ModalContent
+    <Dialog open={open} onOpenChange={(next) => (submitting ? undefined : onOpenChange(next))}>
+      <DialogContent
         size="sm"
         onCloseAutoFocus={(event) => {
           const target = pendingJump.current
@@ -60,16 +60,16 @@ export function SubmitConfirmModal({
           onJump(target)
         }}
       >
-        <ModalHeader>
-          <ModalTitle>提交作业</ModalTitle>
-          <ModalDescription>
+        <DialogHeader>
+          <DialogTitle>提交作业</DialogTitle>
+          <DialogDescription>
             已作答 {total - unanswered.length} / {total} 题。
             {remainingAfter > 0
               ? `提交后还能再交 ${remainingAfter} 次。`
               : '这是最后一次提交机会,交了就不能再改。'}
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-3">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-3">
           {unanswered.length > 0 ? (
             <div>
               <p className="text-sm text-ink">这些题还没有作答,提交后按零分计:</p>
@@ -82,7 +82,7 @@ export function SubmitConfirmModal({
                       pendingJump.current = item.id
                       onOpenChange(false)
                     }}
-                    className="rounded-md bg-surface-hover px-2.5 py-1 text-sm tabular-nums text-ink transition-colors duration-fast hover:bg-primary-soft hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                    className="rounded-md bg-surface-hover px-2.5 py-1 text-sm tabular-nums text-ink transition-colors duration-fast hover:bg-primary-soft hover:text-primary"
                   >
                     第 {item.seq} 题
                   </button>
@@ -94,16 +94,16 @@ export function SubmitConfirmModal({
             <Callout tone="warning">已过截止时间,这次提交算迟交({latePolicyText})。</Callout>
           ) : null}
           {error ? <Callout tone="danger">{error}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" disabled={submitting} onClick={() => onOpenChange(false)}>
             再检查一下
           </Button>
           <Button variant="seal" loading={submitting} onClick={onConfirm}>
             确认提交
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

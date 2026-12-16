@@ -734,8 +734,6 @@
     x-chaimir-audience: internal
     x-chaimir-internal: true
     security: [{ serviceAuth: [] }]
-    parameters:
-      - { name: tenant_id, in: query, schema: { $ref: "#/components/schemas/SnowflakeID" } }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/teaching/internal/courses/{id}/grades:
   get:

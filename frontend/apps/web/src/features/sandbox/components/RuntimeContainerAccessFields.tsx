@@ -73,7 +73,7 @@ export function RuntimeContainerAccessFields({ label, value, onChange }: {
         onChange={(mountDomains) => onChange({ ...value, mountDomains })} />
       <DomainFields label={`${label}允许写入的数据域`} values={value.writableMountDomains}
         onChange={(writableMountDomains) => onChange({ ...value, writableMountDomains })} />
-      <FormField label="容器私有临时目录" helper="脚本执行容器必须独享 /tmp,不能用共享工作区代替。">
+      <FormField group label="容器私有临时目录" helper="脚本执行容器必须独享 /tmp,不能用共享工作区代替。">
         <div className="flex flex-col gap-2">
           {value.ephemeralMounts.map((mount, index) => (
             <div key={mount.clientId} className="flex flex-wrap gap-2">
@@ -99,7 +99,7 @@ function DomainFields({ label, values, onChange }: {
   label: string; values: string[]; onChange: (values: string[]) => void
 }) {
   return (
-    <FormField label={label}>
+    <FormField group label={label}>
       <div className="flex flex-col gap-2">
         {values.map((value, index) => (
           <div key={index} className="flex gap-2">

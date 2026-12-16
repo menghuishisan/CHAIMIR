@@ -4,8 +4,8 @@ package identity
 import (
 	"context"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/intx"
-	"chaimir/pkg/apperr"
 )
 
 // RunCredentialCleanupOnce 批量清理已过期短信和激活码,不触碰仍有效的凭据。

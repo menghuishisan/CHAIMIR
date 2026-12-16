@@ -49,8 +49,8 @@ read_file() {
 }
 
 # write_file 从标准输入原子写入工作区文件。
-write_file() {
-  local root path parent temporary
+write_file() (
+  local root path parent temporary expected="$3" current
   root="$(workspace_root "$1")"
   path="$(workspace_path "$root" "$2")"
   parent="$(dirname "$path")"
@@ -58,9 +58,20 @@ write_file() {
   temporary="$(mktemp "$parent/.chaimir-write.XXXXXX")"
   trap 'rm -f -- "$temporary"' EXIT
   cat >"$temporary"
-  mv -f -- "$temporary" "$path"
-  trap - EXIT
-}
+  if [[ "$expected" == new ]]; then
+    if ! ln -T -- "$temporary" "$path" 2>/dev/null; then
+      [[ ! -e "$path" && ! -L "$path" ]] || fail "workspace_file_conflict"
+      fail "workspace_create_failed"
+    fi
+  else
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail "workspace_invalid_arguments"
+    [[ -f "$path" ]] || fail "workspace_file_conflict"
+    current="$(sha256sum <"$path")"
+    [[ "${current%% *}" == "$expected" ]] || fail "workspace_file_conflict"
+    mv -fT -- "$temporary" "$path"
+    trap - EXIT
+  fi
+)
 
 # relative_path 返回目标相对工作区根目录的规范路径。
 relative_path() {
@@ -116,22 +127,21 @@ pack_tar() {
 }
 
 # unpack_tar 从标准输入解包到工作区指定目录,并拒绝绝对路径和上级目录条目。
-unpack_tar() {
-  local root destination
+unpack_tar() (
+  local root destination archive
   root="$(workspace_root "$1")"
   destination="$(workspace_path "$root" "${2:-.}")"
   mkdir -p -- "$destination"
-  chaimir_unpack_archive="$(mktemp /tmp/chaimir-unpack.XXXXXX.tar)"
-  trap 'rm -f -- "${chaimir_unpack_archive:-}"; rm -rf -- "${chaimir_selftest_root:-}" "${chaimir_selftest_archive:-}"' EXIT
-  cat >"$chaimir_unpack_archive"
-  if tar -tf "$chaimir_unpack_archive" | awk 'BEGIN { bad=0 } /(^|\/)\.\.($|\/)|^\// { bad=1 } END { exit bad ? 0 : 1 }'; then
+  archive="$(mktemp /tmp/chaimir-unpack.XXXXXX.tar)"
+  trap 'rm -f -- "$archive"' EXIT
+  cat >"$archive"
+  if tar -tf "$archive" | awk 'BEGIN { bad=0 } /(^|\/)\.\.($|\/)|^\// { bad=1 } END { exit bad ? 0 : 1 }'; then
     fail "workspace_archive_invalid_path"
   fi
-  tar -C "$destination" --no-same-owner --no-same-permissions -xf "$chaimir_unpack_archive"
+  # 仅跳过挂载根目录条目，保留其子项。fsGroup 允许写入，但不授予 chmod 权限。
+  tar -C "$destination" --no-recursion --anchored --exclude=. --no-overwrite-dir --no-same-owner --no-same-permissions -xf "$archive"
   remove_init_script_copy "$root"
-  rm -f -- "$chaimir_unpack_archive"
-  chaimir_unpack_archive=""
-}
+)
 
 # run_script 仅由非学生容器调用,把 stdin 脚本放入其私有临时目录,保留公开工作区产物。
 run_script() {
@@ -160,27 +170,51 @@ terminal() {
   exec bash --noprofile --norc
 }
 
-# selftest 验证目录、写入、读取、列举、归档和越界拒绝能力。
-selftest() {
-  local root archive
-  root="$(mktemp -d /tmp/chaimir-workspace.XXXXXX)"
-  archive="$(mktemp /tmp/chaimir-workspace.XXXXXX.tar)"
-  chaimir_selftest_root="$root"
-  chaimir_selftest_archive="$archive"
-  trap 'rm -rf -- "${chaimir_selftest_root:-}" "${chaimir_selftest_archive:-}"' EXIT
-  printf 'ok\n' | write_file "$root" "src/main.txt"
+check_writes() {
+  local root="$1" digest
+  printf 'ok\n' | write_file "$root" "src/main.txt" new
   [[ "$(read_file "$root" "src/main.txt")" == "ok" ]] || fail "workspace_selftest_read_failed"
   [[ "$(list_files "$root" "src" | jq -r '.[0].name')" == "main.txt" ]] || fail "workspace_selftest_list_failed"
-  pack_tar "$root" "src" >"$archive"
+  if "$0" write "$root" src/main.txt new </dev/null 2>/dev/null; then
+    fail "workspace_selftest_overwrite_failed"
+  fi
+  digest="$(sha256sum <"$root/src/main.txt")"
+  "$0" write "$root" src/main.txt "${digest%% *}" </dev/null
+  [[ -f "$root/src/main.txt" && ! -s "$root/src/main.txt" ]] || fail "workspace_selftest_empty_failed"
+  if "$0" write "$root" src/main.txt "${digest%% *}" </dev/null 2>/dev/null; then
+    fail "workspace_selftest_stale_failed"
+  fi
+  digest="$(sha256sum </dev/null)"
+  printf 'ok\n' | write_file "$root" src/main.txt "${digest%% *}"
+  [[ "$(read_file "$root" src/main.txt)" == ok ]] || fail "workspace_selftest_update_failed"
+}
+
+prepare_workspace() (
+  local probe
+  probe="$(mktemp -d "$1/.chaimir-check.XXXXXX")"
+  trap 'rm -rf -- "$probe"' EXIT
+  check_writes "$probe"
+)
+
+# selftest 验证目录、写入、读取、列举、归档和越界拒绝能力。
+selftest() (
+  local root archive
+  root="$(mktemp -d /tmp/chaimir-workspace.XXXXXX)"
+  trap 'rm -rf -- "$root"' EXIT
+  archive="$(mktemp /tmp/chaimir-workspace.XXXXXX.tar)"
+  trap 'rm -rf -- "$root"; rm -f -- "$archive"' EXIT
+  check_writes "$root"
+  pack_tar "$root" "." >"$archive"
   rm -rf -- "$root/src"
+  chmod 2750 "$root"
   unpack_tar "$root" "." <"$archive"
-  trap 'rm -rf -- "${chaimir_selftest_root:-}" "${chaimir_selftest_archive:-}"' EXIT
+  [[ "$(stat -c %a "$root")" == 2750 ]] || fail "workspace_selftest_directory_mode_failed"
   [[ "$(read_file "$root" "src/main.txt")" == "ok" ]] || fail "workspace_selftest_unpack_failed"
   if "$0" read "$root" "../outside" >/dev/null 2>&1; then
     fail "workspace_selftest_traversal_failed"
   fi
   printf 'workspace_selftest_ok\n'
-}
+)
 
 # main 只接受平台声明的固定动作,不解释任意子命令。
 main() {
@@ -189,9 +223,9 @@ main() {
     remove_init_script_copy "$2"
   fi
   case "$action" in
-    clean) [[ $# -eq 2 ]] || fail "workspace_invalid_arguments" ;;
+    prepare) [[ $# -eq 2 ]] || fail "workspace_invalid_arguments"; prepare_workspace "$2" ;;
     read) [[ $# -eq 3 ]] || fail "workspace_invalid_arguments"; read_file "$2" "$3" ;;
-    write) [[ $# -eq 3 ]] || fail "workspace_invalid_arguments"; write_file "$2" "$3" ;;
+    write) [[ $# -eq 4 ]] || fail "workspace_invalid_arguments"; write_file "$2" "$3" "$4" ;;
     list) [[ $# -ge 2 && $# -le 3 ]] || fail "workspace_invalid_arguments"; list_files "$2" "${3:-.}" ;;
     pack) [[ $# -ge 2 && $# -le 3 ]] || fail "workspace_invalid_arguments"; pack_tar "$2" "${3:-.}" ;;
     unpack) [[ $# -ge 2 && $# -le 3 ]] || fail "workspace_invalid_arguments"; unpack_tar "$2" "${3:-.}" ;;

@@ -1,5 +1,6 @@
 // NotFoundPage(全局 404):角色区之外的未知路径落点(角色区内另有保留导航壳的 404 页)。
 
+import { AUTH_PATHS } from '../../utils/roleRouting'
 import { useNavigate } from 'react-router'
 import { Compass } from 'lucide-react'
 import { Button } from '@chaimir/ui'
@@ -21,7 +22,7 @@ export function NotFoundPage() {
       actions={
         <Button
           variant="primary"
-          onClick={() => navigate(hasSession ? '/' : '/auth/login', { replace: true })}
+          onClick={() => navigate(hasSession ? '/' : AUTH_PATHS.schoolLogin, { replace: true })}
         >
           {hasSession ? '回到我的首页' : '去登录'}
         </Button>

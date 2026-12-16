@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Play, RefreshCw } from 'lucide-react'
 import { SandboxToolStatus, type SandboxToolAccess } from '@chaimir/api-client'
 import { Button, FormField, Select, Textarea } from '@chaimir/ui'
-import { appConfig } from '../../../../app/config'
+import { useAppConfig } from '../../../../app/config'
 import { sandboxChainOperationLabel } from '../../../../utils/labels/sandbox'
 import { decodeUtf8Base64, encodeUtf8Base64 } from '../../../../utils/base64'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
@@ -30,9 +30,9 @@ export function CommandPanel({
 }: CommandPanelProps) {
   const [selectedToolCode, setToolCode] = useState(tools[0]?.tool_code ?? '')
   const [selectedCommand, setSelectedCommand] = useState('')
-  const [stdin, setStdin] = useState('')
+  const [inputs, setInputs] = useState<Record<string, string>>({})
   const [execution, setExecution] = useState<{
-    toolCode: string
+    key: string
     output?: string
     error?: string
   }>()
@@ -40,10 +40,18 @@ export function CommandPanel({
   const selectedTool = tools.find((tool) => tool.tool_code === selectedToolCode) ?? tools[0]
   const toolCode = selectedTool?.tool_code ?? ''
   const toolReady = available && selectedTool?.status === SandboxToolStatus.READY
-  const currentExecution = execution?.toolCode === toolCode ? execution : undefined
 
   const commands = selectedTool?.allowed_argv ?? []
   const command = commands.find((argv) => JSON.stringify(argv) === selectedCommand) ?? commands[0]
+
+  const key = JSON.stringify([toolCode, command])
+  const stdin = inputs[key] ?? ''
+  const currentExecution = execution?.key === key ? execution : undefined
+
+  function updateInput(value: string) {
+    setInputs((current) => ({ ...current, [key]: value }))
+    setExecution(undefined)
+  }
 
   async function run() {
     if (busy || !toolReady || !command) return
@@ -57,14 +65,14 @@ export function CommandPanel({
       const stdout = decodeUtf8Base64(response.stdout_base64)
       const stderr = decodeUtf8Base64(response.stderr_base64)
       setExecution({
-        toolCode,
+        key,
         output: [stdout, stderr ? `\n${stderr}` : '', `\n[结束状态 ${response.exit_code}]`].join(
           ''
         ),
       })
     } catch (error) {
       setExecution({
-        toolCode,
+        key,
         error: userFacingErrorMessage(error, '命令执行或结果读取没有成功，请检查参数后重试。'),
       })
     } finally {
@@ -82,7 +90,10 @@ export function CommandPanel({
               variant={tool.tool_code === toolCode ? 'primary' : 'on-dark'}
               size="sm"
               disabled={busy}
-              onClick={() => setToolCode(tool.tool_code)}
+              onClick={() => {
+                setToolCode(tool.tool_code)
+                setSelectedCommand('')
+              }}
             >
               {tool.tool_code}
             </Button>
@@ -119,7 +130,7 @@ export function CommandPanel({
       >
         <Textarea
           value={stdin}
-          onChange={(event) => setStdin(event.target.value)}
+          onChange={(event) => updateInput(event.target.value)}
           disabled={!toolReady || busy}
           onDark
         />
@@ -130,7 +141,7 @@ export function CommandPanel({
           variant="on-dark"
           size="sm"
           disabled={!toolReady || busy}
-          onClick={() => setStdin(lastChainResult.result)}
+          onClick={() => updateInput(lastChainResult.result)}
         >
           填入 {lastChainResult.runtimeInstance} 的{sandboxChainOperationLabel(lastChainResult.operation)}结果
         </Button>
@@ -178,6 +189,7 @@ export function WebToolPanel({
   status: SandboxToolStatus | undefined
   onReload: () => void
 }) {
+  const { sandboxToolOrigin } = useAppConfig()
   const [loadAttempt, setLoadAttempt] = useState(0)
 
   const [loadState, setLoadState] = useState<{ key: string; src?: string; error?: string }>({
@@ -202,7 +214,7 @@ export function WebToolPanel({
         sandboxId,
         toolCode,
         '',
-        appConfig.sandboxToolOrigin
+        sandboxToolOrigin
       )
       if (active) setLoadState({ key: loadKey, src: url })
     })().catch((error) => {
@@ -215,7 +227,7 @@ export function WebToolPanel({
     return () => {
       active = false
     }
-  }, [loadAttempt, loadKey, onReload, sandboxId, status, toolCode, workspaceApi])
+  }, [loadAttempt, loadKey, onReload, sandboxId, sandboxToolOrigin, status, toolCode, workspaceApi])
 
   if (status !== SandboxToolStatus.READY) {
     return (
@@ -284,7 +296,9 @@ function ToolReadinessNotice({
       <p role="alert" className="text-sm text-on-dark-danger">
         {status === SandboxToolStatus.FAILED
           ? '工具没有准备成功,请重新读取状态。'
-          : '当前工具暂时无法使用,请重新读取状态。'}
+          : status === SandboxToolStatus.UNKNOWN
+            ? '暂时读不到工具状态，请重新读取。'
+            : '当前工具暂时无法使用,请重新读取状态。'}
       </p>
       <Button variant="on-dark" size="sm" leftIcon={RefreshCw} onClick={onReload}>
         重新读取状态

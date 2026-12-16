@@ -17,7 +17,7 @@
 //            学校自建场景不能从浏览器直接进入,说明请在课程的实验任务里打开
 // 材料地址一律经统一文件服务,页面不拼接对象存储地址。
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router'
 import {
   BookOpen,
@@ -46,16 +46,16 @@ import {
   Card,
   CardBody,
   cn,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
   Icon,
-  IconButton,
   PageScaffold,
-  ReadingLayout,
+  useLayoutPreference,
   Skeleton,
   toast,
 } from '@chaimir/ui'
@@ -73,34 +73,6 @@ import { isLessonMaterialType } from '../../rules'
 /** 平台内置仿真场景的 code 前缀:内置场景在浏览器里运行,可从课时直接进入;
  *  学校自建场景在服务端隔离容器里运行,只能从课程的实验任务进入(与仿真工作台同一判定) */
 const BUILTIN_SIM_PREFIX = 'builtin__'
-
-/** 目录收起偏好:只是界面偏好,全站一个键 */
-const TOC_COLLAPSED_KEY = 'chaimir.lesson_toc_collapsed'
-
-/** readTocCollapsed 读取目录收起偏好;存储不可用时默认展开 */
-function readTocCollapsed(): boolean {
-  try {
-    return window.localStorage.getItem(TOC_COLLAPSED_KEY) === 'true'
-  } catch (error) {
-    console.warn('lesson_toc_preference_read_failed', {
-      operation: 'read_toc_collapsed',
-      error: errorDiagnostics(error),
-    })
-    return false
-  }
-}
-
-/** writeTocCollapsed 保存目录收起偏好;失败不影响当前交互 */
-function writeTocCollapsed(collapsed: boolean): void {
-  try {
-    window.localStorage.setItem(TOC_COLLAPSED_KEY, String(collapsed))
-  } catch (error) {
-    console.warn('lesson_toc_preference_write_failed', {
-      operation: 'write_toc_collapsed',
-      error: errorDiagnostics(error),
-    })
-  }
-}
 
 /** LessonView 是课时页的静态部分:课时本体 + 课程大纲(供目录)。进度另取,见下。 */
 interface LessonView {
@@ -193,7 +165,8 @@ function LessonContent({ courseId, view, progressList, onProgressChanged }: Less
   const progress = progressList.find((item) => item.lesson_id === lesson.id)
   const status = progress ? progress.status : ProgressStatus.NOT_STARTED
   const chapter = outline.chapters.find((item) => item.id === lesson.chapter_id)
-  const [tocCollapsed, setTocCollapsed] = useState(readTocCollapsed)
+  const [tocCollapsed, setTocCollapsed] = useLayoutPreference('chaimir.lesson_toc_collapsed')
+  const tocId = useId()
   const [drawerOpen, setDrawerOpen] = useState(false)
 
   const path = useMemo(
@@ -208,38 +181,25 @@ function LessonContent({ courseId, view, progressList, onProgressChanged }: Less
 
   useAutoStartProgress(lesson, progress, progressList, onProgressChanged)
 
-  const toggleToc = () => {
-    setTocCollapsed((previous) => {
-      writeTocCollapsed(!previous)
-      return !previous
-    })
-  }
-
   return (
-    <ReadingLayout
-      toc={
-        tocCollapsed ? undefined : (
-          <div className="rounded-lg bg-surface p-3 shadow-xs">
-            <div className="mb-2 flex items-center justify-between gap-2 px-2">
-              <span className="text-sm font-semibold text-ink">课程目录</span>
-              <IconButton
-                icon={PanelLeftClose}
-                size="sm"
-                aria-label="收起课程目录"
-                onClick={toggleToc}
-              />
-            </div>
-            <LessonToc
-              courseId={courseId}
-              outline={outline}
-              progressList={progressList}
-              currentLessonId={lesson.id}
-            />
-          </div>
-        )
-      }
-    >
-      <div className="flex flex-col gap-5">
+    <div className="flex min-w-0 flex-col xl:flex-row xl:gap-8">
+      <aside
+        id={tocId}
+        aria-label="课程目录"
+        className={cn(
+          'hidden min-w-0 rounded-lg bg-surface p-3 shadow-xs xl:sticky xl:top-6 xl:w-68 xl:shrink-0 xl:self-start',
+          !tocCollapsed && 'xl:block',
+        )}
+      >
+        <h2 className="px-2 pb-2 text-sm font-semibold text-ink">课程目录</h2>
+        <LessonToc
+          courseId={courseId}
+          outline={outline}
+          progressList={progressList}
+          currentLessonId={lesson.id}
+        />
+      </aside>
+      <div className="mx-auto flex w-full min-w-0 max-w-160 flex-col gap-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="flex min-w-0 items-center gap-2 text-sm text-ink-sub">
             <span className="truncate">{chapter?.title ?? '未分章'}</span>
@@ -252,27 +212,45 @@ function LessonContent({ courseId, view, progressList, onProgressChanged }: Less
             </span>
           </p>
           <div className="flex items-center gap-1">
-            {/* ≥xl 目录收起后的展开入口;更窄时一律走抽屉 */}
-            {tocCollapsed ? (
-              <Button
-                variant="ghost"
-                size="sm"
-                leftIcon={PanelLeftOpen}
-                onClick={toggleToc}
-                className="hidden xl:inline-flex"
-              >
-                课程目录
-              </Button>
-            ) : null}
             <Button
               variant="ghost"
               size="sm"
-              leftIcon={ListTree}
-              onClick={() => setDrawerOpen(true)}
-              className="xl:hidden"
+              leftIcon={tocCollapsed ? PanelLeftOpen : PanelLeftClose}
+              aria-label={tocCollapsed ? '展开课程目录' : '收起课程目录'}
+              aria-expanded={!tocCollapsed}
+              aria-controls={tocId}
+              onClick={() => setTocCollapsed(!tocCollapsed)}
+              className="hidden xl:inline-flex"
             >
               课程目录
             </Button>
+            <Dialog open={drawerOpen} onOpenChange={setDrawerOpen}>
+              <DialogTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  leftIcon={ListTree}
+                  className="xl:hidden"
+                >
+                  课程目录
+                </Button>
+              </DialogTrigger>
+              <DialogContent variant="left">
+                <DialogHeader>
+                  <DialogTitle>课程目录</DialogTitle>
+                  <DialogDescription>选一节继续学习,已学完的课时带对勾。</DialogDescription>
+                </DialogHeader>
+                <DialogBody>
+                  <LessonToc
+                    courseId={courseId}
+                    outline={outline}
+                    progressList={progressList}
+                    currentLessonId={lesson.id}
+                    onNavigate={() => setDrawerOpen(false)}
+                  />
+                </DialogBody>
+              </DialogContent>
+            </Dialog>
           </div>
         </div>
 
@@ -303,25 +281,7 @@ function LessonContent({ courseId, view, progressList, onProgressChanged }: Less
           />
         </nav>
       </div>
-
-      <Drawer open={drawerOpen} onOpenChange={setDrawerOpen}>
-        <DrawerContent side="bottom">
-          <DrawerHeader>
-            <DrawerTitle>课程目录</DrawerTitle>
-            <DrawerDescription>选一节继续学习,已学完的课时带对勾。</DrawerDescription>
-          </DrawerHeader>
-          <DrawerBody>
-            <LessonToc
-              courseId={courseId}
-              outline={outline}
-              progressList={progressList}
-              currentLessonId={lesson.id}
-              onNavigate={() => setDrawerOpen(false)}
-            />
-          </DrawerBody>
-        </DrawerContent>
-      </Drawer>
-    </ReadingLayout>
+    </div>
   )
 }
 
@@ -413,7 +373,7 @@ function LessonToc({
                   aria-current={isCurrent ? 'page' : undefined}
                   className={cn(
                     'flex min-h-9 items-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors duration-fast pointer-coarse:min-h-11',
-                    'focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2',
+                    'focus-visible:-outline-offset-2',
                     isCurrent
                       ? 'bg-primary-soft font-semibold text-primary'
                       : 'text-ink-sub hover:bg-surface-hover hover:text-ink'
@@ -448,7 +408,6 @@ function AdjacentLessonCard({
       to={`/student/courses/${courseId}/lessons/${lesson.id}`}
       className={cn(
         'pressable flex items-center gap-3 rounded-lg bg-surface px-4 py-3.5 shadow-xs transition-shadow duration-fast hover:shadow-sm',
-        'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
         next && 'sm:flex-row-reverse sm:text-right'
       )}
     >

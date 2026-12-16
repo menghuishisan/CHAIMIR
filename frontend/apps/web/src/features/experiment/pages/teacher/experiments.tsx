@@ -9,6 +9,9 @@ import { Link, useNavigate } from 'react-router'
 import { CircleCheck, ClipboardCheck, Eye, LayoutTemplate, MoreVertical, Pencil, Plus, Undo2 } from 'lucide-react'
 import { ExperimentStatus, type Experiment, type ValidationResult } from '@chaimir/api-client'
 import {
+  Empty,
+  FilterBar,
+  DataPanel,
   Button,
   buttonVariants,
   Callout,
@@ -18,13 +21,13 @@ import {
   MenuContent,
   MenuItem,
   MenuTrigger,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Pagination,
@@ -32,11 +35,11 @@ import {
   Table,
   toast,
   type TableColumn,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { collectAllPages } from '../../../../utils/allPages'
 import { ResourceError } from '../../../../components/ResourceState'
-import { SearchBox } from '../../../../components/SearchBox'
 import { useAsyncResource, usePagedResource, useUrlState } from '../../../../hooks'
 import { formatDateTime, formatRelativeOccurrence } from '../../../../utils/formatters'
 import { experimentCollabModeLabel } from '../../../../utils/labels/experiment'
@@ -228,45 +231,48 @@ export default function TeacherExperimentsPage() {
         }
       />
 
-      <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <SegmentedControl
-          aria-label="按实验状态筛选"
-          options={STATUS_SEGMENTS.map((segment) => ({ value: segment.value, label: segment.label }))}
-          value={query.status}
-          onValueChange={(value) => setQuery({ status: value })}
-        />
-        <SearchBox label="搜索实验" placeholder="搜索实验名称或说明" value={query.q} onSearch={(value) => setQuery({ q: value })} />
-      </div>
-
       {actionError ? (
         <Callout tone="danger" className="mb-4">
           {actionError}
         </Callout>
       ) : null}
 
-      {experiments.status === 'error' ? (
-        <ResourceError resource={experiments} />
-      ) : experiments.status === 'empty' ? (
-        <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
-          <Icon icon={LayoutTemplate} size="lg" className="text-ink-faint" />
-          <p className="mt-3 text-md font-semibold text-ink">{filtered ? '没有符合条件的实验' : '还没有实验'}</p>
-          <p className="mt-1.5 text-sm text-ink-sub">
-            {filtered ? '换个状态或关键词试试。' : '新建实验后配置环境与检查点,校验通过即可发布给学生。'}
-          </p>
-          {filtered ? (
-            <Button variant="outline" className="mt-5" onClick={() => setQuery({ status: 'all', q: '' })}>
-              看全部实验
-            </Button>
-          ) : (
-            <Link to="/teacher/experiments/new" className={`${buttonVariants({ variant: 'primary' })} mt-5`}>
-              新建实验
-            </Link>
-          )}
-        </div>
-      ) : (
-        <>
+      <DataPanel
+        label="实验列表"
+        filter={
+          <FilterBar label="实验列表筛选">
+            <SegmentedControl
+              aria-label="按实验状态筛选"
+              options={STATUS_SEGMENTS.map((segment) => ({ value: segment.value, label: segment.label }))}
+              value={query.status}
+              onValueChange={(value) => setQuery({ status: value })}
+            />
+            <SearchBox label="搜索实验" placeholder="搜索实验名称或说明" value={query.q} onSearch={(value) => setQuery({ q: value })} />
+          </FilterBar>
+        }
+        footer={<Pagination {...experiments.pagination} />}
+      >
+        {experiments.status === 'error' ? (
+          <ResourceError resource={experiments} />
+        ) : experiments.status === 'empty' ? (
+          <Empty
+            icon={LayoutTemplate}
+            title={filtered ? '没有符合条件的实验' : '还没有实验'}
+            description={filtered ? '换个状态或关键词试试。' : '新建实验后配置环境与检查点,校验通过即可发布给学生。'}
+            action={filtered ? (
+              <Button variant="outline" onClick={() => setQuery({ status: 'all', q: '' })}>
+                看全部实验
+              </Button>
+            ) : (
+              <Link to="/teacher/experiments/new" className={buttonVariants({ variant: 'primary' })}>
+                新建实验
+              </Link>
+            )}
+          />
+        ) : (
           <Table
             columns={columns}
+            elevated={false}
             data={list}
             rowKey={(item) => item.id}
             loading={experiments.status === 'loading' && list.length === 0}
@@ -278,24 +284,21 @@ export default function TeacherExperimentsPage() {
               badge: <ExperimentStatusCell experiment={item} />,
             })}
           />
-          <div className="mt-4">
-            <Pagination page={experiments.page} pageSize={experiments.pageSize} total={experiments.total} onPageChange={experiments.setPage} />
-          </div>
-        </>
-      )}
+        )}
+      </DataPanel>
 
-      <Modal
+      <Dialog
         open={validateResult !== undefined}
         onOpenChange={(open) => !open && setValidateResult(undefined)}
       >
-        <ModalContent size="lg">
-          <ModalHeader>
-            <ModalTitle>发布前校验结果</ModalTitle>
-            <ModalDescription>
+        <DialogContent size="lg">
+          <DialogHeader>
+            <DialogTitle>发布前校验结果</DialogTitle>
+            <DialogDescription>
               校验会检查运行时是否可用、题目版本是否锁定、检查点分值是否合理。
-            </ModalDescription>
-          </ModalHeader>
-          <ModalBody className="flex flex-col gap-3">
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody className="flex flex-col gap-3">
             {validateResult ? (
               <>
                 <p className="text-base text-ink">{validateResult.experiment.name}</p>
@@ -313,8 +316,8 @@ export default function TeacherExperimentsPage() {
                 <ExperimentValidationIssues issues={validateResult.result.issues} />
               </>
             ) : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             {validateResult && !validateResult.result.ok ? (
               <Link to={`/teacher/experiments/${validateResult.experiment.id}`} className={buttonVariants({ variant: 'outline' })}>
                 {validateResult.experiment.status === ExperimentStatus.DRAFT ? '去编排里修改' : '查看原编排'}
@@ -331,29 +334,29 @@ export default function TeacherExperimentsPage() {
             >
               确认发布
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
-      <Modal
+      <Dialog
         open={publishTarget !== undefined}
         onOpenChange={(open) => !open && setPublishTarget(undefined)}
       >
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>发布「{publishTarget?.name}」?</ModalTitle>
-            <ModalDescription>发布后学生可以进入实验并创建实验环境,实验配置将锁定。</ModalDescription>
-          </ModalHeader>
-          <ModalFooter>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>发布「{publishTarget?.name}」?</DialogTitle>
+            <DialogDescription>发布后学生可以进入实验并创建实验环境,实验配置将锁定。</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
             <Button variant="outline" onClick={() => setPublishTarget(undefined)}>
               取消
             </Button>
             <Button variant="seal" loading={working} onClick={() => void publishExperiment()}>
               发布实验
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </PageScaffold>
   )
 }

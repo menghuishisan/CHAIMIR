@@ -9,7 +9,7 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/ids"
 
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/pkg/logging"
 )
 

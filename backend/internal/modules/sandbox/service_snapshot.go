@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"slices"
 
-	platformdb "chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // persistSandboxSnapshot 在同一租户事务中登记快照引用。
@@ -30,7 +30,7 @@ func (s *Service) persistSandboxSnapshot(ctx context.Context, sb Sandbox, plan C
 	if err == nil {
 		return saved, nil
 	}
-	if len(result.Created) == 0 || errors.Is(err, platformdb.ErrCommitOutcomeUnknown) {
+	if len(result.Created) == 0 || errors.Is(err, storeerr.ErrCommitOutcomeUnknown) {
 		return Sandbox{}, err
 	}
 

@@ -5,13 +5,13 @@ import { ContestMode, ContestStatus, MatchMode, TeamMode, type Contest, type Con
 import {
   Button,
   Callout,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   FormField,
   Input,
   SegmentedControl,
@@ -60,7 +60,7 @@ export function ContestFormModal({ contest, onClose, onSaved }: ContestFormModal
 
   const isBattle = Number(mode) === ContestMode.BATTLE
 
-  const { errors, validate } = useFormValidation(() => {
+  const { errors, validateSubmit, validationRef } = useFormValidation(() => {
     const minutes = Number(freezeMinutes)
     return {
       name: name.trim() === '' ? '请输入赛事名称' : [...name.trim()].length > 255 ? '赛事名称不能超过 255 个字' : null,
@@ -93,7 +93,7 @@ export function ContestFormModal({ contest, onClose, onSaved }: ContestFormModal
   // submit 保存当前输入，失败时保留表单并恢复操作状态。
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!validate()) return
+    if (!validateSubmit()) return
 
     setSubmitting(true)
     setFormError(undefined)
@@ -124,29 +124,28 @@ export function ContestFormModal({ contest, onClose, onSaved }: ContestFormModal
   }
 
   return (
-    <Drawer open onOpenChange={(open) => !open && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>{editing ? '编辑赛事' : '新建赛事'}</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑赛事' : '新建赛事'}</DialogTitle>
+          <DialogDescription>
             {editing
               ? '修改赛事配置。已发布赛事的时间与赛制变更会影响学生,请谨慎。'
               : '新建后为草稿状态,编排赛题再发布开放报名。'}
-          </DrawerDescription>
-        </DrawerHeader>
-        <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
-          <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
+          <DialogBody className="flex flex-col gap-4">
             <FormSectionTitle>基本信息</FormSectionTitle>
             <FormField label="赛事名称" htmlFor={`${fieldId}-name`} required error={errors.name}>
               <Input
                 id={`${fieldId}-name`}
                 value={name}
-                invalid={Boolean(errors.name)}
                 onChange={(event) => setName(event.target.value)}
               />
             </FormField>
 
-            <FormField
+            <FormField group
               label="赛制"
               required
               helper={
@@ -167,7 +166,7 @@ export function ContestFormModal({ contest, onClose, onSaved }: ContestFormModal
               />
             </FormField>
 
-            <FormField
+            <FormField group
               label="参赛形式"
               required
               helper={structureLocked ? '赛事已发布,参赛形式不能再改' : undefined}
@@ -207,7 +206,6 @@ export function ContestFormModal({ contest, onClose, onSaved }: ContestFormModal
                   id={`${fieldId}-signup-start`}
                   type="datetime-local"
                   value={signupStart}
-                  invalid={Boolean(errors.signupStart)}
                   onChange={(event) => setSignupStart(event.target.value)}
                 />
               </FormField>
@@ -221,7 +219,6 @@ export function ContestFormModal({ contest, onClose, onSaved }: ContestFormModal
                   id={`${fieldId}-signup-end`}
                   type="datetime-local"
                   value={signupEnd}
-                  invalid={Boolean(errors.signupEnd)}
                   onChange={(event) => setSignupEnd(event.target.value)}
                 />
               </FormField>
@@ -233,7 +230,6 @@ export function ContestFormModal({ contest, onClose, onSaved }: ContestFormModal
                   id={`${fieldId}-start`}
                   type="datetime-local"
                   value={startAt}
-                  invalid={Boolean(errors.startAt)}
                   onChange={(event) => setStartAt(event.target.value)}
                 />
               </FormField>
@@ -242,7 +238,6 @@ export function ContestFormModal({ contest, onClose, onSaved }: ContestFormModal
                   id={`${fieldId}-end`}
                   type="datetime-local"
                   value={endAt}
-                  invalid={Boolean(errors.endAt)}
                   onChange={(event) => setEndAt(event.target.value)}
                 />
               </FormField>
@@ -261,24 +256,23 @@ export function ContestFormModal({ contest, onClose, onSaved }: ContestFormModal
                 min="0"
                 step="1"
                 value={freezeMinutes}
-                invalid={Boolean(errors.freezeMinutes)}
                 onChange={(event) => setFreezeMinutes(event.target.value)}
               />
             </FormField>
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </DrawerBody>
-          <DrawerFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={submitting}>
               {editing ? '保存修改' : '创建赛事'}
             </Button>
-          </DrawerFooter>
+          </DialogFooter>
         </form>
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }
 

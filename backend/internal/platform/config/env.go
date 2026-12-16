@@ -68,6 +68,10 @@ func getKeyValueMap(key string, errs *[]string) map[string]string {
 			*errs = append(*errs, fmt.Sprintf("环境变量 %s 需为 key=value 逗号分隔格式,非法项=%q", key, item))
 			continue
 		}
+		if _, exists := out[k]; exists {
+			*errs = append(*errs, fmt.Sprintf("环境变量 %s 包含重复键 %q", key, k))
+			continue
+		}
 		out[k] = v
 	}
 	return out

@@ -25,7 +25,7 @@ type TransferDeps struct {
 	Storage        *storage.Storage
 	CleanupTimeout time.Duration
 	Auth           *auth.Manager
-	Roles          contracts.IdentityService
+	Roles          contracts.AccountRoleReader
 }
 
 // RegisterTransfer 构造统一导入导出中心 store/service 并注册 HTTP 路由。
@@ -40,12 +40,10 @@ func RegisterTransfer(deps TransferDeps) (*transfer.Service, error) {
 		Files:          deps.FileService,
 		Storage:        deps.Storage,
 		CleanupTimeout: deps.CleanupTimeout,
-		Manager: transfer.Manager{
-			Config: transfer.Config{
-				MaxAttempts:   deps.Config.TaskMaxAttempts,
-				RetryDelay:    time.Duration(deps.Config.TaskRetryDelayMs) * time.Millisecond,
-				LeaseDuration: time.Duration(deps.Config.TaskLeaseDurationMs) * time.Millisecond,
-			},
+		Config: transfer.Config{
+			MaxAttempts:   deps.Config.TaskMaxAttempts,
+			RetryDelay:    time.Duration(deps.Config.TaskRetryDelayMs) * time.Millisecond,
+			LeaseDuration: time.Duration(deps.Config.TaskLeaseDurationMs) * time.Millisecond,
 		},
 	})
 	if err != nil {

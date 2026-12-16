@@ -13,11 +13,12 @@ import AuthLayout from '../layouts/auth/AuthLayout'
 import { AppStatusScreen } from '../components/AppStatusScreen'
 import { RootRouteError, RouteErrorBoundary } from '../components/RouteErrorBoundary'
 import { NotFoundPage } from '../components/StatusPages'
-import { ImmersiveLayout } from '../layouts/immersive/ImmersiveLayout'
 import { authRoutes } from '../routes/authRoutes'
-import { PUBLIC_IMMERSIVE_ROUTES, immersiveRoutes } from '../routes/immersiveRoutes'
+import { immersiveRoutes } from '../routes/immersiveRoutes'
 import { roleRoutes } from '../routes/roleRoutes'
-import { platformLayerEnabled } from './config'
+import { AppConfigContext, type AppConfig } from './config'
+import { createSearchNavigation, SearchNavigationContext } from './searchNavigation'
+import { AUTH_PATHS, AUTH_ROOT } from '../utils/roleRouting'
 
 // 根边界处理壳层失败，日常壳自己的边界保留导航。
 function RootFrame() {
@@ -35,28 +36,36 @@ function RootFrame() {
   )
 }
 
-// 配置在入口处加载完毕。数据路由支持用 useBlocker 拦截离开未保存页面。
-const router = createBrowserRouter(
-  createRoutesFromElements(
-    <Route element={<RootFrame />} errorElement={<RootRouteError />}>
-      {/* 站点根进登录页;已登录者由登录页按服务端角色直达首个功能页(FE-5) */}
-      <Route path="/" element={<Navigate to="/auth/login" replace />} />
+export function createApp(config: AppConfig) {
+  // 配置在入口处加载完毕。数据路由支持用 useBlocker 拦截离开未保存页面。
+  const router = createBrowserRouter(
+    createRoutesFromElements(
+      <Route element={<RootFrame />} errorElement={<RootRouteError />}>
+        {/* 站点根进登录页;已登录者由登录页按服务端角色直达首个功能页(FE-5) */}
+        <Route path="/" element={<Navigate to={AUTH_PATHS.schoolLogin} replace />} />
 
-      <Route path="/auth" element={<AuthLayout />}>
-        {authRoutes(platformLayerEnabled)}
-      </Route>
+        <Route path={AUTH_ROOT} element={<AuthLayout />}>
+          {authRoutes(config.platformLayerEnabled)}
+        </Route>
 
-      {roleRoutes(platformLayerEnabled)}
+        {roleRoutes(config.platformLayerEnabled)}
 
-      <Route element={<ImmersiveLayout routes={PUBLIC_IMMERSIVE_ROUTES} />}>
         {immersiveRoutes()}
+
+        <Route path="*" element={<NotFoundPage />} />
       </Route>
-
-      <Route path="*" element={<NotFoundPage />} />
-    </Route>
+    )
   )
-)
 
-export default function App() {
-  return <RouterProvider router={router} />
+  const writeSearch = createSearchNavigation(router)
+
+  return function App() {
+    return (
+      <AppConfigContext.Provider value={config}>
+        <SearchNavigationContext.Provider value={writeSearch}>
+          <RouterProvider router={router} />
+        </SearchNavigationContext.Provider>
+      </AppConfigContext.Provider>
+    )
+  }
 }

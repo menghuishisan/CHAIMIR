@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"path/filepath"
@@ -31,15 +32,6 @@ func platformCatalogRuntimeID(code string) int64 { return platformStableID("runt
 // platformCatalogRuntimeImageID 按运行时编码派生其镜像版本的稳定编号。
 func platformCatalogRuntimeImageID(code, imageURL string) int64 {
 	return platformStableID("runtime-image", code+"@"+imageURL)
-}
-
-// platformRuntimeImageVersion 从当前供应链证明推导组合引用版本,避免旧的固定版本号漂移。
-func platformRuntimeImageVersion(sandboxConfig config.SandboxConfig, code string) string {
-	url, proven := sandboxConfig.AttestedImage("runtime/" + strings.TrimSpace(code))
-	if !proven {
-		return "unverified"
-	}
-	return workload.ImageDisplayVersion(url)
 }
 
 type toolManifest struct {
@@ -206,11 +198,7 @@ func validateToolStudentAccess(manifest toolManifest) error {
 	return nil
 }
 
-// toolStatusFromManifest 返回已通过供应链与 WorkloadSpec 校验的目录状态。
-// 运行时配置由组合编译器根据 config_schema 和 links 生成,不能再作为永久停用理由。
-func toolStatusFromManifest(manifest toolManifest) int16 {
-	return sandbox.ToolStatusAvailable
-}
+var errComponentImageUnavailable = errors.New("缺少组件镜像证明")
 
 // toolResourceSpecFromManifest 读取工具显式 WorkloadSpec;未声明时仅为单组件工具生成默认规格。
 func toolResourceSpecFromManifest(sandboxConfig config.SandboxConfig, manifest toolManifest, imageURL string, kind int16) (map[string]any, error) {
@@ -438,7 +426,7 @@ func resolveManifestComponentImage(sandboxConfig config.SandboxConfig, component
 		}
 		ref, proven := sandboxConfig.AttestedImage(image)
 		if !proven {
-			return fmt.Errorf("缺少 %s 的镜像证明", image)
+			return fmt.Errorf("%w: %s", errComponentImageUnavailable, image)
 		}
 		var err error
 		selftest, err = referencedImageSelftest(image, category, name)

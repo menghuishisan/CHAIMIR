@@ -2,18 +2,20 @@
 package sandbox
 
 import (
-	"chaimir/internal/contracts"
-	"chaimir/pkg/jsonvalue"
 	"context"
+	"crypto/rand"
 	"fmt"
+	"slices"
 	"time"
 
+	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/sandbox/internal/sqlcgen"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/storeerr"
 	pkgcrypto "chaimir/pkg/crypto"
+	"chaimir/pkg/jsonvalue"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -74,11 +76,12 @@ type TxStore interface {
 	UpsertTenantQuota(ctx context.Context, quota TenantQuota) (TenantQuota, error)
 	CountActiveSandboxes(ctx context.Context, tenantID int64) (int64, error)
 	CreateSandbox(ctx context.Context, input CreateSandboxInput) (Sandbox, error)
+	GetSandboxLifecycle(ctx context.Context, tenantID, sandboxID int64) (contracts.SandboxLifecycle, error)
+	LockSandboxLifecycle(ctx context.Context, tenantID, sandboxID int64, sourceRef, scopeRef string) (contracts.SandboxLifecycle, error)
 	GetSandbox(ctx context.Context, tenantID, sandboxID int64) (Sandbox, error)
-	ClaimSandboxWorkspaceRevision(ctx context.Context, tenantID, sandboxID, expectedRevision int64) (int64, error)
 	GetSandboxForUpdate(ctx context.Context, tenantID, sandboxID int64) (Sandbox, error)
 	LockSandboxChain(ctx context.Context, tenantID, sandboxID int64) error
-	ListSandboxesBySourceRef(ctx context.Context, tenantID int64, sourceRef string) ([]Sandbox, error)
+	GetActiveSandboxLifecycle(ctx context.Context, tenantID int64, sourceRef string) (contracts.SandboxLifecycle, error)
 	GetSavedWorkspaceKey(ctx context.Context, tenantID int64, sourceRef, componentID string) (string, error)
 	ListSandboxesByScopeRef(ctx context.Context, tenantID int64, scopeRef string) ([]Sandbox, error)
 	ListImageRevocationCandidates(ctx context.Context, admittedImageURLs []string, afterID int64, limit int32) ([]Sandbox, error)
@@ -96,8 +99,8 @@ type TxStore interface {
 	MarkIdleSandboxes(ctx context.Context) error
 	ListSnapshotCleanupCandidates(ctx context.Context, limit int32) ([]Sandbox, error)
 	UpdateSandboxPhaseStatus(ctx context.Context, tenantID, sandboxID int64, phase, status int16) (Sandbox, error)
-	MarkSandboxActive(ctx context.Context, tenantID, sandboxID int64) (Sandbox, error)
-	UpdateSandboxCode(ctx context.Context, tenantID, sandboxID int64, key, hash string) (Sandbox, error)
+	MarkSandboxActive(ctx context.Context, sb Sandbox, accountID, expectedRevision int64) (int64, error)
+	UpdateSandboxCode(ctx context.Context, tenantID, sandboxID int64, key, hash string) error
 	UpdateSandboxAuthorizedAccounts(ctx context.Context, tenantID, sandboxID int64, accountIDs []int64) (Sandbox, error)
 	RevokeSandboxSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) ([]int64, error)
 	UpdateSandboxSnapshot(ctx context.Context, tenantID, sandboxID int64, leaseToken, ref string, domains []string, createdAt, expireAt time.Time) (Sandbox, error)
@@ -426,6 +429,9 @@ func (s *txStore) CreateRuntimeImage(ctx context.Context, id, runtimeID int64, r
 	if _, err := s.q.CreateRuntimeImage(ctx, sqlcgen.CreateRuntimeImageParams{
 		ID: id, RuntimeID: runtimeID, ImageUrl: req.ImageURL, Version: req.Version,
 	}); err != nil {
+		if db.IsUniqueViolation(err) {
+			return RuntimeImage{}, apperr.ErrSandboxImageConflict.WithCause(err)
+		}
 		return RuntimeImage{}, err
 	}
 	if err := s.ensureRuntimeVerifications(ctx, runtimeID); err != nil {
@@ -480,7 +486,7 @@ func (s *txStore) CompositionPrepullReady(ctx context.Context, compositionDigest
 func (s *txStore) StartCompositionPrepull(ctx context.Context, targetKey, compositionDigest, attemptID string, detail []byte, staleBefore time.Time) (CompositionPrepull, error) {
 	row, err := s.q.StartCompositionPrepull(ctx, sqlcgen.StartCompositionPrepullParams{
 		Column1: targetKey, CompositionDigest: compositionDigest,
-		AttemptID: attemptID, Detail: detail, StaleBefore: timex.RequiredTimestamptz(staleBefore),
+		AttemptID: attemptID, Detail: detail, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore),
 	})
 	if err != nil {
 		return CompositionPrepull{}, err
@@ -543,17 +549,17 @@ func (s *txStore) ListCatalogRuntimes(ctx context.Context) ([]CatalogRuntime, er
 	}
 	out := make([]CatalogRuntime, 0, len(rows))
 	for _, row := range rows {
-		var adapter AdapterSpec
-		if len(row.AdapterSpec) > 0 {
-			if err := jsonvalue.DecodeKnownFields(row.AdapterSpec, &adapter); err != nil {
-				return nil, err
-			}
-		}
 		if len(out) == 0 || out[len(out)-1].Code != row.RuntimeCode {
+			var adapter AdapterSpec
+			if len(row.AdapterSpec) > 0 {
+				if err := jsonvalue.DecodeKnownFields(row.AdapterSpec, &adapter); err != nil {
+					return nil, err
+				}
+			}
 			out = append(out, CatalogRuntime{Code: row.RuntimeCode, Name: row.RuntimeName, Eco: row.Eco, AdapterLevel: row.AdapterLevel, CapabilityImpl: row.CapabilityImpl.String, PluginRef: row.PluginRef.String, AdapterSpec: adapter})
 		}
 		current := &out[len(out)-1]
-		current.Images = append(current.Images, CatalogRuntimeImage{Version: row.ImageVersion})
+		current.Images = append(current.Images, RuntimeImage{Version: row.ImageVersion, ImageURL: row.ImageUrl})
 	}
 	return out, nil
 }
@@ -668,7 +674,7 @@ func (s *txStore) CreateSandbox(ctx context.Context, input CreateSandboxInput) (
 	if err != nil {
 		return Sandbox{}, apperr.ErrSandboxCreateRequestInvalid.WithCause(err)
 	}
-	snapshotDomains, err := jsonStringArray(input.SnapshotDomains)
+	snapshotDomains, err := jsonBytes(input.SnapshotDomains)
 	if err != nil {
 		return Sandbox{}, fmt.Errorf("编码沙箱快照域失败: %w", err)
 	}
@@ -693,10 +699,10 @@ func (s *txStore) CreateSandbox(ctx context.Context, input CreateSandboxInput) (
 		InitScriptRef:     pgtypex.Text(input.InitScriptRef),
 		SnapshotRef:       pgtypex.Text(input.SnapshotRef),
 		SnapshotDomains:   snapshotDomains,
-		SnapshotCreatedAt: timex.Timestamptz(input.SnapshotCreatedAt),
-		SnapshotExpireAt:  timex.Timestamptz(input.SnapshotExpireAt),
-		KeepAliveUntil:    timex.Timestamptz(input.KeepAliveUntil),
-		ExpireAt:          timex.RequiredTimestamptz(input.ExpireAt),
+		SnapshotCreatedAt: pgtypex.Timestamptz(input.SnapshotCreatedAt),
+		SnapshotExpireAt:  pgtypex.Timestamptz(input.SnapshotExpireAt),
+		KeepAliveUntil:    pgtypex.Timestamptz(input.KeepAliveUntil),
+		ExpireAt:          pgtypex.RequiredTimestamptz(input.ExpireAt),
 	})
 	if db.IsUniqueViolation(err) {
 		return Sandbox{}, apperr.ErrConflict.WithCause(err)
@@ -718,29 +724,40 @@ func (s *txStore) CreateSandbox(ctx context.Context, input CreateSandboxInput) (
 	return s.loadSandbox(ctx, row)
 }
 
+// 复用同一租户查询，轮询无需再加载组合快照和访问授权。
+func (s *txStore) GetSandboxLifecycle(ctx context.Context, tenantID, sandboxID int64) (contracts.SandboxLifecycle, error) {
+	row, err := s.q.GetSandbox(ctx, sqlcgen.GetSandboxParams{TenantID: tenantID, ID: sandboxID})
+	if storeerr.IsMissing(err) {
+		return contracts.SandboxLifecycle{}, apperr.ErrSandboxNotFound.WithCause(err)
+	}
+	if err != nil {
+		return contracts.SandboxLifecycle{}, err
+	}
+	return sandboxLifecycle(row), nil
+}
+
+func (s *txStore) LockSandboxLifecycle(ctx context.Context, tenantID, sandboxID int64, sourceRef, scopeRef string) (contracts.SandboxLifecycle, error) {
+	row, err := s.q.GetSandboxForUpdate(ctx, sqlcgen.GetSandboxForUpdateParams{TenantID: tenantID, ID: sandboxID})
+	if err != nil {
+		return contracts.SandboxLifecycle{}, err
+	}
+	if row.SourceRef != sourceRef || row.ScopeRef != scopeRef {
+		return contracts.SandboxLifecycle{}, apperr.ErrSandboxOwnershipInvalid
+	}
+	return sandboxLifecycle(row), nil
+}
+
+func sandboxLifecycle(row sqlcgen.Sandbox) contracts.SandboxLifecycle {
+	return contracts.SandboxLifecycle{SandboxID: row.ID, Phase: row.Phase, Status: row.Status}
+}
+
 // GetSandbox 查询单个沙箱。
 func (s *txStore) GetSandbox(ctx context.Context, tenantID, sandboxID int64) (Sandbox, error) {
 	row, err := s.q.GetSandbox(ctx, sqlcgen.GetSandboxParams{TenantID: tenantID, ID: sandboxID})
 	if err != nil {
 		return Sandbox{}, err
 	}
-	out, err := s.loadSandbox(ctx, row)
-	if err != nil {
-		return Sandbox{}, err
-	}
-	return out, nil
-}
-
-// ClaimSandboxWorkspaceRevision 原子比较并前进工作区 revision,阻止并发学生覆盖彼此修改。
-func (s *txStore) ClaimSandboxWorkspaceRevision(ctx context.Context, tenantID, sandboxID, expectedRevision int64) (int64, error) {
-	row, err := s.q.ClaimSandboxWorkspaceRevision(ctx, sqlcgen.ClaimSandboxWorkspaceRevisionParams{TenantID: tenantID, ID: sandboxID, ExpectedRevision: expectedRevision})
-	if db.IsNoRows(err) {
-		return 0, apperr.ErrConflict.WithCause(err)
-	}
-	if err != nil {
-		return 0, apperr.ErrSandboxStatePersistFailed.WithCause(err)
-	}
-	return row, nil
+	return s.loadSandbox(ctx, row)
 }
 
 // GetSandboxForUpdate 持有沙箱权威行锁，串行化生命周期、文件写入与归档保存。
@@ -759,19 +776,25 @@ func (s *txStore) LockSandboxChain(ctx context.Context, tenantID, sandboxID int6
 
 func (s *txStore) GetSavedWorkspaceKey(ctx context.Context, tenantID int64, sourceRef, componentID string) (string, error) {
 	key, err := s.q.GetSavedWorkspaceKey(ctx, sqlcgen.GetSavedWorkspaceKeyParams{TenantID: tenantID, SourceRef: sourceRef, ComponentID: componentID})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return "", nil
 	}
 	return key, err
 }
 
-// ListSandboxesBySourceRef 查询来源下未销毁沙箱。
-func (s *txStore) ListSandboxesBySourceRef(ctx context.Context, tenantID int64, sourceRef string) ([]Sandbox, error) {
+func (s *txStore) GetActiveSandboxLifecycle(ctx context.Context, tenantID int64, sourceRef string) (contracts.SandboxLifecycle, error) {
 	rows, err := s.q.ListSandboxesBySourceRef(ctx, sqlcgen.ListSandboxesBySourceRefParams{TenantID: tenantID, SourceRef: sourceRef})
 	if err != nil {
-		return nil, err
+		return contracts.SandboxLifecycle{}, err
 	}
-	return s.loadSandboxes(ctx, rows)
+	switch len(rows) {
+	case 0:
+		return contracts.SandboxLifecycle{}, apperr.ErrSandboxNotFound
+	case 1:
+		return sandboxLifecycle(rows[0]), nil
+	default:
+		return contracts.SandboxLifecycle{}, apperr.ErrConflict
+	}
 }
 
 // ListSandboxesByScopeRef 查询生命周期作用域下仍未销毁的沙箱。
@@ -796,7 +819,7 @@ func (s *txStore) ListImageRevocationCandidates(ctx context.Context, admittedIma
 
 func (s *txStore) ListRecycleCandidates(ctx context.Context, readyDeadline time.Time, limit int32) ([]Sandbox, error) {
 	rows, err := s.q.ListRecycleCandidates(ctx, sqlcgen.ListRecycleCandidatesParams{
-		ReadyDeadline: timex.RequiredTimestamptz(readyDeadline), PageLimit: limit,
+		ReadyDeadline: pgtypex.RequiredTimestamptz(readyDeadline), PageLimit: limit,
 	})
 	if err != nil {
 		return nil, err
@@ -806,7 +829,7 @@ func (s *txStore) ListRecycleCandidates(ctx context.Context, readyDeadline time.
 
 func (s *txStore) ListPendingSandboxStarts(ctx context.Context, deadline time.Time, limit int32) ([]Sandbox, error) {
 	rows, err := s.q.ListPendingSandboxStarts(ctx, sqlcgen.ListPendingSandboxStartsParams{
-		UpdatedAt: timex.RequiredTimestamptz(deadline), Limit: limit,
+		UpdatedAt: pgtypex.RequiredTimestamptz(deadline), Limit: limit,
 	})
 	if err != nil {
 		return nil, err
@@ -816,10 +839,7 @@ func (s *txStore) ListPendingSandboxStarts(ctx context.Context, deadline time.Ti
 
 // ClaimSandboxRecycle 原子领取候选沙箱并生成唯一租约令牌。
 func (s *txStore) ClaimSandboxRecycle(ctx context.Context, tenantID, sandboxID int64, expectedStatus int16, leaseDuration time.Duration, imageRevoked bool) (Sandbox, bool, error) {
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return Sandbox{}, false, err
-	}
+	leaseToken := rand.Text()
 	row, err := s.q.ClaimSandboxRecycle(ctx, sqlcgen.ClaimSandboxRecycleParams{
 		TenantID:       tenantID,
 		ID:             sandboxID,
@@ -828,7 +848,7 @@ func (s *txStore) ClaimSandboxRecycle(ctx context.Context, tenantID, sandboxID i
 		LeaseSeconds:   int64(leaseDuration.Seconds()),
 		ImageRevoked:   imageRevoked,
 	})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return Sandbox{}, false, nil
 	}
 	if err != nil {
@@ -840,14 +860,11 @@ func (s *txStore) ClaimSandboxRecycle(ctx context.Context, tenantID, sandboxID i
 
 // ClaimExpiredSandboxSnapshotCleanup 原子领取已过期快照的清理任务。
 func (s *txStore) ClaimExpiredSandboxSnapshotCleanup(ctx context.Context, tenantID, sandboxID int64, leaseDuration time.Duration) (Sandbox, bool, error) {
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return Sandbox{}, false, err
-	}
+	leaseToken := rand.Text()
 	row, err := s.q.ClaimExpiredSandboxSnapshotCleanup(ctx, sqlcgen.ClaimExpiredSandboxSnapshotCleanupParams{
 		TenantID: tenantID, ID: sandboxID, LeaseToken: leaseToken, LeaseSeconds: int64(leaseDuration.Seconds()),
 	})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return Sandbox{}, false, nil
 	}
 	if err != nil {
@@ -902,14 +919,11 @@ func (s *txStore) StartRetainedSandbox(ctx context.Context, tenantID, sandboxID 
 
 // ClaimSandboxResources 与回收共用资源租约，防止跨副本并发创建和删除。
 func (s *txStore) ClaimSandboxResources(ctx context.Context, tenantID, sandboxID int64, expectedStatus int16, leaseDuration time.Duration) (Sandbox, bool, error) {
-	token, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return Sandbox{}, false, err
-	}
+	token := rand.Text()
 	row, err := s.q.ClaimSandboxResources(ctx, sqlcgen.ClaimSandboxResourcesParams{
 		TenantID: tenantID, ID: sandboxID, LeaseToken: token, LeaseSeconds: int64(leaseDuration.Seconds()), ExpectedStatus: expectedStatus,
 	})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return Sandbox{}, false, nil
 	}
 	if err != nil {
@@ -950,26 +964,50 @@ func (s *txStore) UpdateSandboxPhaseStatus(ctx context.Context, tenantID, sandbo
 	return s.loadSandbox(ctx, row)
 }
 
-// MarkSandboxActive 更新沙箱最近活跃时间。
-func (s *txStore) MarkSandboxActive(ctx context.Context, tenantID, sandboxID int64) (Sandbox, error) {
-	row, err := s.q.MarkSandboxActive(ctx, sqlcgen.MarkSandboxActiveParams{TenantID: tenantID, ID: sandboxID})
-	if err != nil {
-		return Sandbox{}, err
+// MarkSandboxActive 返回持锁版本。账号入口传入已验证的账号，文件写入另传正数期望版本。
+func (s *txStore) MarkSandboxActive(ctx context.Context, sb Sandbox, accountID, expectedRevision int64) (int64, error) {
+	row, err := s.q.MarkSandboxActive(ctx, sqlcgen.MarkSandboxActiveParams{
+		TenantID: sb.TenantID, ID: sb.ID, ExpectedRevision: pgtypex.Int8When(expectedRevision, expectedRevision != 0),
+	})
+	if storeerr.IsMissing(err) {
+		if expectedRevision != 0 {
+			return 0, apperr.ErrConflict.WithCause(err)
+		}
+		return 0, apperr.ErrSandboxStateInvalid.WithCause(err)
 	}
-	return s.loadSandbox(ctx, row)
+	if err != nil {
+		return 0, apperr.ErrSandboxStatePersistFailed.WithCause(err)
+	}
+	if row.SourceRef != sb.SourceRef || row.CompositionDigest != sb.CompositionDigest {
+		return 0, apperr.ErrConflict
+	}
+	if accountID != 0 && accountID != row.OwnerAccountID {
+		// 成员变更先锁沙箱行。等锁结束后用下一条语句读取已提交的授权集合。
+		grants, err := s.q.ListSandboxAccessGrants(ctx, sqlcgen.ListSandboxAccessGrantsParams{TenantID: sb.TenantID, SandboxID: sb.ID})
+		if err != nil {
+			return 0, apperr.ErrSandboxStatePersistFailed.WithCause(err)
+		}
+		if !slices.Contains(grants, accountID) {
+			return 0, apperr.ErrSandboxOwnershipInvalid
+		}
+	}
+	return row.WorkspaceRevision, nil
 }
 
-// UpdateSandboxCode 更新沙箱代码对象引用和哈希。
-func (s *txStore) UpdateSandboxCode(ctx context.Context, tenantID, sandboxID int64, key, hash string) (Sandbox, error) {
-	digest, err := optionalSHA256HexBytea(hash)
+// UpdateSandboxCode 持锁更新当前归档指针。
+func (s *txStore) UpdateSandboxCode(ctx context.Context, tenantID, sandboxID int64, key, hash string) error {
+	digest, err := pkgcrypto.DecodeSHA256Hex(hash)
 	if err != nil {
-		return Sandbox{}, apperr.ErrSandboxFilePersistFailed.WithCause(err)
+		return err
 	}
-	row, err := s.q.UpdateSandboxCode(ctx, sqlcgen.UpdateSandboxCodeParams{TenantID: tenantID, ID: sandboxID, CodeStorageKey: key, CodeHash: digest})
+	rows, err := s.q.UpdateSandboxCode(ctx, sqlcgen.UpdateSandboxCodeParams{TenantID: tenantID, ID: sandboxID, CodeStorageKey: key, CodeHash: digest})
 	if err != nil {
-		return Sandbox{}, err
+		return err
 	}
-	return s.loadSandbox(ctx, row)
+	if rows != 1 {
+		return pgx.ErrNoRows
+	}
+	return nil
 }
 
 func optionalSHA256HexBytea(value string) ([]byte, error) {
@@ -1006,7 +1044,7 @@ func (s *txStore) RevokeSandboxSharedAccount(ctx context.Context, tenantID, acco
 
 // UpdateSandboxSnapshot 更新沙箱快照引用和真实覆盖卷域。
 func (s *txStore) UpdateSandboxSnapshot(ctx context.Context, tenantID, sandboxID int64, leaseToken, ref string, domains []string, createdAt, expireAt time.Time) (Sandbox, error) {
-	snapshotDomains, err := jsonStringArray(domains)
+	snapshotDomains, err := jsonBytes(domains)
 	if err != nil {
 		return Sandbox{}, fmt.Errorf("编码沙箱快照域失败: %w", err)
 	}
@@ -1016,8 +1054,8 @@ func (s *txStore) UpdateSandboxSnapshot(ctx context.Context, tenantID, sandboxID
 		LeaseToken:        leaseToken,
 		SnapshotRef:       pgtypex.Text(ref),
 		SnapshotDomains:   snapshotDomains,
-		SnapshotCreatedAt: timex.Timestamptz(createdAt),
-		SnapshotExpireAt:  timex.Timestamptz(expireAt),
+		SnapshotCreatedAt: pgtypex.Timestamptz(createdAt),
+		SnapshotExpireAt:  pgtypex.Timestamptz(expireAt),
 	})
 	if err != nil {
 		return Sandbox{}, err
@@ -1031,7 +1069,7 @@ func (s *txStore) CreateSandboxLifecycleOutbox(ctx context.Context, id int64, sb
 	if err != nil {
 		return SandboxLifecycleOutbox{}, err
 	}
-	row, err := s.q.CreateSandboxLifecycleOutbox(ctx, sqlcgen.CreateSandboxLifecycleOutboxParams{ID: id, TenantID: sb.TenantID, SandboxID: sb.ID, Reason: reason, TraceID: traceID, EventType: eventTypeCode, OccurredAt: timex.RequiredTimestamptz(occurredAt)})
+	row, err := s.q.CreateSandboxLifecycleOutbox(ctx, sqlcgen.CreateSandboxLifecycleOutboxParams{ID: id, TenantID: sb.TenantID, SandboxID: sb.ID, Reason: reason, TraceID: traceID, EventType: eventTypeCode, OccurredAt: pgtypex.RequiredTimestamptz(occurredAt)})
 	if err != nil {
 		return SandboxLifecycleOutbox{}, err
 	}
@@ -1048,12 +1086,9 @@ func (s *txStore) GetSandboxImageRevocationOutbox(ctx context.Context, tenantID,
 
 // ClaimSandboxLifecycleOutboxByID immediately claims a lifecycle event created by the current transition.
 func (s *txStore) ClaimSandboxLifecycleOutboxByID(ctx context.Context, tenantID, id int64, maxAttempts int32, staleBefore, leaseUntil time.Time) (SandboxLifecycleOutbox, bool, error) {
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return SandboxLifecycleOutbox{}, false, err
-	}
-	row, err := s.q.ClaimSandboxLifecycleOutboxByID(ctx, sqlcgen.ClaimSandboxLifecycleOutboxByIDParams{TenantID: tenantID, ID: id, MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore), LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil)})
-	if db.IsNoRows(err) {
+	leaseToken := rand.Text()
+	row, err := s.q.ClaimSandboxLifecycleOutboxByID(ctx, sqlcgen.ClaimSandboxLifecycleOutboxByIDParams{TenantID: tenantID, ID: id, MaxAttempts: maxAttempts, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore), LeaseToken: leaseToken, LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil)})
+	if storeerr.IsMissing(err) {
 		return SandboxLifecycleOutbox{}, false, nil
 	}
 	if err != nil {
@@ -1065,11 +1100,8 @@ func (s *txStore) ClaimSandboxLifecycleOutboxByID(ctx context.Context, tenantID,
 
 // ClaimPendingSandboxLifecycleOutbox 跨租户领取待发布或失败待重试的回收事件。
 func (s *txStore) ClaimPendingSandboxLifecycleOutbox(ctx context.Context, limit, maxAttempts int32, staleBefore, leaseUntil time.Time) ([]SandboxLifecycleOutbox, error) {
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := s.q.ClaimPendingSandboxLifecycleOutbox(ctx, sqlcgen.ClaimPendingSandboxLifecycleOutboxParams{LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil), StaleBefore: timex.RequiredTimestamptz(staleBefore), PageLimit: limit, MaxAttempts: maxAttempts})
+	leaseToken := rand.Text()
+	rows, err := s.q.ClaimPendingSandboxLifecycleOutbox(ctx, sqlcgen.ClaimPendingSandboxLifecycleOutboxParams{LeaseToken: leaseToken, LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil), StaleBefore: pgtypex.RequiredTimestamptz(staleBefore), PageLimit: limit, MaxAttempts: maxAttempts})
 	if err != nil {
 		return nil, err
 	}
@@ -1180,26 +1212,6 @@ func (s *txStore) loadSandboxes(ctx context.Context, rows []sqlcgen.Sandbox) ([]
 		out = append(out, item)
 	}
 	return out, nil
-}
-
-// jsonStringArray 把字符串数组编码为 JSONB 参数,空数组保持可审计的显式空列表。
-func jsonStringArray(values []string) ([]byte, error) {
-	return jsonBytes(values)
-}
-
-// stringsJoin 把生态标签列表写成文档约定的逗号分隔字段。
-func stringsJoin(values []string) string {
-	out := ""
-	for _, value := range values {
-		if value == "" {
-			continue
-		}
-		if out != "" {
-			out += ","
-		}
-		out += value
-	}
-	return out
 }
 
 // LockCompositionCatalog 固定目录锁顺序，保持准入读取与证明写入之间的一致性。

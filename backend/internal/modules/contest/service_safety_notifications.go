@@ -9,13 +9,13 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/textx"
 )
@@ -107,7 +107,7 @@ func (s *Service) publishContestSafetyNotification(ctx context.Context, item Con
 	commitErr := s.store.TenantTx(ctx, item.TenantID, func(ctx context.Context, tx TxStore) error {
 		payload, err := tx.LockPendingContestSafetyNotification(ctx, item.TenantID, item.ID, maxAttempts, timex.Now())
 		if err != nil {
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return nil
 			}
 			return err

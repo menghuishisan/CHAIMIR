@@ -78,7 +78,6 @@ type Account struct {
 	MustChangePwd  bool
 	PwdFailedCount int16
 	LockedUntil    *time.Time
-	ActivatedAt    *time.Time
 	No             string
 	OrgID          int64
 	EnrollmentYear int16
@@ -89,17 +88,10 @@ type Account struct {
 
 // LoginCandidate 表示手机号登录预认证时跨租户定位到的候选账号。
 type LoginCandidate struct {
-	AccountID      int64
-	TenantID       int64
-	TenantCode     string
-	TenantName     string
-	PasswordHash   string
-	Name           string
-	BaseIdentity   int16
-	Status         int16
-	MustChangePwd  bool
-	PwdFailedCount int16
-	LockedUntil    *time.Time
+	AccountID  int64
+	TenantID   int64
+	TenantCode string
+	TenantName string
 }
 
 // PlatformAdmin 是平台管理员账号领域快照。

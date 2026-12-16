@@ -2,26 +2,23 @@
 package judge
 
 import (
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/question"
 	"slices"
+
+	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 )
 
 // judgeTheoryQuestion 使用冻结定义比较答案,未作答及答错均为合法零分。
 func judgeTheoryQuestion(task JudgeTask) (JudgeExecutionResult, error) {
-	definition, err := question.Decode(task.InputSnapshot.Expectation, true)
-	if err != nil || !definition.Automatic() || definition.MaxScore != task.InputSnapshot.MaxScore {
+	definition, err := contracts.DecodeTheoryKey(task.InputSnapshot.Expectation)
+	if err != nil || definition.Kind == contracts.TheoryShortAnswer || definition.MaxScore != task.InputSnapshot.MaxScore {
 		return JudgeExecutionResult{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
 	}
-	expected, err := definition.Normalize(definition.Answer, false)
-	if err != nil {
-		return JudgeExecutionResult{}, apperr.ErrJudgerConfigInvalid.WithCause(err)
-	}
-	actual, err := definition.Normalize(task.InputSnapshot.ExtraInput["student_answer"], true)
+	actual, err := definition.StudentAnswer(task.InputSnapshot.ExtraInput["student_answer"])
 	if err != nil {
 		return JudgeExecutionResult{}, apperr.ErrJudgeSubmitInvalid.WithCause(err)
 	}
-	passed := len(actual) > 0 && slices.Equal(expected, actual)
+	passed := len(actual) > 0 && slices.Equal(definition.Expected, actual)
 	score := int32(0)
 	hint := "答案不正确"
 	if passed {

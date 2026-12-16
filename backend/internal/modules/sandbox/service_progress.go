@@ -5,9 +5,9 @@ import (
 	"log/slog"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
@@ -17,7 +17,7 @@ func progressTopic(tenantID, sandboxID int64) string {
 
 // ProgressSubscription 校验沙箱归属并返回进度主题和当前快照。
 func (s *Service) ProgressSubscription(ctx context.Context, tenantID, accountID, sandboxID int64) (string, contracts.SandboxProgressMessage, error) {
-	sb, err := s.sandboxForOwner(ctx, tenantID, accountID, sandboxID)
+	sb, err := s.sandboxForObservation(ctx, tenantID, accountID, sandboxID)
 	if err != nil {
 		return "", contracts.SandboxProgressMessage{}, err
 	}

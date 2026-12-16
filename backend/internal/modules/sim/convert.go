@@ -5,8 +5,8 @@ import (
 	"fmt"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 
@@ -101,15 +101,6 @@ func sessionToContract(session Session, pkg Package) (contracts.SimSessionInfo, 
 		return contracts.SimSessionInfo{}, err
 	}
 	return contracts.SimSessionInfo{SessionID: session.ID, TenantID: session.TenantID, PackageCode: pkg.Code, Version: pkg.Version, Compute: compute, SourceRef: session.SourceRef, ScopeRef: session.ScopeRef}, nil
-}
-
-// replayToContract 转换回放数据为跨模块契约。
-func replayToContract(session SessionWithPackage, actions []Action) contracts.SimReplayInfo {
-	items := make([]contracts.SimActionInfo, 0, len(actions))
-	for _, action := range actions {
-		items = append(items, contracts.SimActionInfo{Seq: action.Seq, AtTick: action.AtTick, EventType: action.EventType, Payload: action.Payload})
-	}
-	return contracts.SimReplayInfo{PackageCode: session.PackageCode, Version: session.PackageVersion, Seed: session.Seed, InitParams: session.InitParams, Actions: items}
 }
 
 // replayToResponse 转换登录用户回放为公开 HTTP DTO。

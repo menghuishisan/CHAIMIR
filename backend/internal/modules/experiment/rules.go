@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
-	"chaimir/pkg/apperr"
 )
 
 const maxCheckpointBindingOutputBytes = 16 * 1024
@@ -63,7 +63,7 @@ func validateComponentConfig(cfg ComponentConfigRequest, collabMode int16, group
 	simIDs := map[string]bool{}
 	for _, env := range cfg.Envs {
 		id := strings.TrimSpace(env.ID)
-		if !componentIDPattern.MatchString(id) || ids[id] || !env.AccessProfile.Valid() {
+		if !componentIDPattern.MatchString(id) || ids[id] || env.AccessProfile != contracts.SandboxAccessExperiment {
 			return apperr.ErrExperimentInvalid
 		}
 		for _, runtime := range env.Runtimes {
@@ -193,28 +193,13 @@ func componentConfigRequestFromModel(cfg ComponentConfig) ComponentConfigRequest
 		Stages:      append([]StageConfig(nil), cfg.Stages...),
 	}
 	for _, env := range cfg.Envs {
-		spec := env.CompositionSnapshot.Spec
-		out.Envs = append(out.Envs, EnvComponentRequest{
-			ID: env.ID,
-
-			Runtimes:                 append([]contracts.CompositionRuntimeRef(nil), spec.Runtimes...),
-			Infra:                    append([]contracts.CompositionComponentRef(nil), spec.Infra...),
-			Tools:                    append([]contracts.CompositionComponentRef(nil), spec.Tools...),
-			Links:                    append([]contracts.CompositionLink(nil), spec.Links...),
-			AccessProfile:            spec.AccessProfile,
-			ResourceProfile:          spec.ResourceProfile,
-			NetworkProfile:           spec.NetworkProfile,
-			InitAssets:               append([]contracts.CompositionInitAsset(nil), spec.InitAssets...),
-			InitChainSteps:           append([]contracts.CompositionChainStep(nil), spec.InitChainSteps...),
-			InitCodeRef:              env.InitCodeRef,
-			InitScriptRef:            env.InitScriptRef,
-			KeepAlive:                env.KeepAlive,
-			SnapshotEnabled:          env.SnapshotEnabled,
-			KeepAliveMinutes:         env.KeepAliveMinutes,
-			SnapshotRetentionMinutes: env.SnapshotRetentionMinutes,
-		})
+		out.Envs = append(out.Envs, env.declaration())
 	}
 	return out
+}
+
+func isExperimentComposition(snapshot contracts.SandboxCompositionSnapshot) bool {
+	return snapshot.Spec.AccessProfile == contracts.SandboxAccessExperiment && len(snapshot.PrivateSidecars) == 0
 }
 
 // validatePersistedCompositionSnapshot 校验实验持久化的完整快照与 digest 一致。
@@ -223,7 +208,7 @@ func validatePersistedCompositionSnapshot(env EnvComponent) error {
 	if err != nil || strings.TrimSpace(env.CompositionSnapshot.Digest) == "" || digest != env.CompositionSnapshot.Digest {
 		return apperr.ErrExperimentInvalid
 	}
-	if env.ID == "" || env.ID != env.CompositionSnapshot.Spec.ID {
+	if env.ID == "" || env.ID != env.CompositionSnapshot.Spec.ID || !isExperimentComposition(env.CompositionSnapshot) {
 		return apperr.ErrExperimentInvalid
 	}
 	return nil

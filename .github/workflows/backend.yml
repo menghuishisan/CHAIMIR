@@ -89,18 +89,26 @@ jobs:
           benchmark_base="$RUNNER_TEMP/chaimir-benchmark-base"
           git worktree add --detach "$benchmark_base" "${COMPARISON_BASE:?}"
           trap 'git worktree remove --force "$benchmark_base"' EXIT
+          benchmark_base_packages=()
           for source in \
-            pkg/chainassert/chainassert_benchmark_test.go \
+            internal/contracts/chainassert/chainassert_benchmark_test.go \
             pkg/crypto/hash_benchmark_test.go \
             pkg/snowflake/snowflake_benchmark_test.go; do
-            install -D "$source" "$benchmark_base/backend/$source"
+            target="$source"
+            package_dir="${source%/*}"
+            if [ ! -f "$benchmark_base/backend/$package_dir/chainassert.go" ] && [ "$package_dir" = "internal/contracts/chainassert" ] && [ -f "$benchmark_base/backend/pkg/chainassert/chainassert.go" ]; then
+              target="pkg/chainassert/${source##*/}"
+            fi
+            install -D "$source" "$benchmark_base/backend/$target"
+            base_package="./${target%/*}"
+            benchmark_base_packages+=("$base_package")
           done
 
-          benchmark_packages=(./pkg/chainassert ./pkg/crypto ./pkg/snowflake)
+          benchmark_packages=(./internal/contracts/chainassert ./pkg/crypto ./pkg/snowflake)
           benchmark_args=(-run '^$' -bench '^Benchmark' -benchmem -count=6 -benchtime=500ms)
           (
             cd "$benchmark_base/backend"
-            go test "${benchmark_packages[@]}" "${benchmark_args[@]}"
+            go test "${benchmark_base_packages[@]}" "${benchmark_args[@]}"
           ) | tee benchmark-base.txt
           go test "${benchmark_packages[@]}" "${benchmark_args[@]}" | tee benchmark-current.txt
 

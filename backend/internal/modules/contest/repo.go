@@ -9,6 +9,7 @@ import (
 
 	"chaimir/internal/contracts"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/contest/internal/sqlcgen"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
@@ -16,8 +17,7 @@ import (
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/storeerr"
 	pkgcrypto "chaimir/pkg/crypto"
 
 	"github.com/jackc/pgx/v5"
@@ -232,7 +232,7 @@ func (s *store) PrivilegedTx(ctx context.Context, fn func(context.Context, TxSto
 
 // CreateContest 创建竞赛草稿。
 func (tx *txStore) CreateContest(ctx context.Context, item Contest) (Contest, error) {
-	row, err := tx.q.CreateContest(ctx, sqlcgen.CreateContestParams{ID: item.ID, TenantID: item.TenantID, OrganizerID: item.OrganizerID, Name: item.Name, Mode: item.Mode, MatchMode: pgtypex.Int2(item.MatchMode), TeamMode: item.TeamMode, SignupStart: timex.Timestamptz(item.SignupStart), SignupEnd: timex.Timestamptz(item.SignupEnd), StartAt: timex.Timestamptz(item.StartAt), EndAt: timex.Timestamptz(item.EndAt), FreezeMinutes: item.FreezeMinutes})
+	row, err := tx.q.CreateContest(ctx, sqlcgen.CreateContestParams{ID: item.ID, TenantID: item.TenantID, OrganizerID: item.OrganizerID, Name: item.Name, Mode: item.Mode, MatchMode: pgtypex.Int2(item.MatchMode), TeamMode: item.TeamMode, SignupStart: pgtypex.Timestamptz(item.SignupStart), SignupEnd: pgtypex.Timestamptz(item.SignupEnd), StartAt: pgtypex.Timestamptz(item.StartAt), EndAt: pgtypex.Timestamptz(item.EndAt), FreezeMinutes: item.FreezeMinutes})
 	if err != nil {
 		return Contest{}, apperr.ErrContestInvalid.WithCause(err)
 	}
@@ -268,7 +268,7 @@ func (tx *txStore) FindContestForSandboxSecurityRevoke(ctx context.Context, tena
 
 // PauseContestForSandboxSecurityRevoke 只允许第一次安全撤销写入暂停事实。
 func (tx *txStore) PauseContestForSandboxSecurityRevoke(ctx context.Context, tenantID, contestID int64, pausedAt time.Time, eventID string) (Contest, error) {
-	row, err := tx.q.PauseContestForSandboxSecurityRevoke(ctx, sqlcgen.PauseContestForSandboxSecurityRevokeParams{TenantID: tenantID, ContestID: contestID, PausedAt: timex.RequiredTimestamptz(pausedAt), EventID: eventID})
+	row, err := tx.q.PauseContestForSandboxSecurityRevoke(ctx, sqlcgen.PauseContestForSandboxSecurityRevokeParams{TenantID: tenantID, ContestID: contestID, PausedAt: pgtypex.RequiredTimestamptz(pausedAt), EventID: eventID})
 	if err != nil {
 		return Contest{}, apperr.ErrContestStateInvalid.WithCause(err)
 	}
@@ -276,7 +276,7 @@ func (tx *txStore) PauseContestForSandboxSecurityRevoke(ctx context.Context, ten
 }
 
 func (tx *txStore) RecordContestSafetyIncident(ctx context.Context, item ContestSafetyIncident) (bool, error) {
-	rows, err := tx.q.RecordContestSafetyIncident(ctx, sqlcgen.RecordContestSafetyIncidentParams{TenantID: item.TenantID, EventID: item.EventID, ContestID: item.ContestID, SandboxID: item.SandboxID, SourceRef: item.SourceRef, ScopeRef: item.ScopeRef, OccurredAt: timex.RequiredTimestamptz(item.OccurredAt)})
+	rows, err := tx.q.RecordContestSafetyIncident(ctx, sqlcgen.RecordContestSafetyIncidentParams{TenantID: item.TenantID, EventID: item.EventID, ContestID: item.ContestID, SandboxID: item.SandboxID, SourceRef: item.SourceRef, ScopeRef: item.ScopeRef, OccurredAt: pgtypex.RequiredTimestamptz(item.OccurredAt)})
 	return rows == 1, err
 }
 
@@ -287,7 +287,7 @@ func (tx *txStore) ListOpenContestSafetyIncidents(ctx context.Context, tenantID,
 	}
 	items := make([]ContestSafetyIncident, 0, len(rows))
 	for _, row := range rows {
-		items = append(items, ContestSafetyIncident{TenantID: row.TenantID, EventID: row.EventID, ContestID: row.ContestID, SandboxID: row.SandboxID, SourceRef: row.SourceRef, ScopeRef: row.ScopeRef, OccurredAt: timex.FromTimestamptz(row.OccurredAt)})
+		items = append(items, ContestSafetyIncident{TenantID: row.TenantID, EventID: row.EventID, ContestID: row.ContestID, SandboxID: row.SandboxID, SourceRef: row.SourceRef, ScopeRef: row.ScopeRef, OccurredAt: pgtypex.FromTimestamptz(row.OccurredAt)})
 	}
 	return items, nil
 }
@@ -297,7 +297,7 @@ func (tx *txStore) ResolveOpenContestSafetyIncidents(ctx context.Context, tenant
 	if err != nil {
 		return err
 	}
-	rows, err := tx.q.ResolveOpenContestSafetyIncidents(ctx, sqlcgen.ResolveOpenContestSafetyIncidentsParams{TenantID: tenantID, ContestID: contestID, ResolvedAt: timex.RequiredTimestamptz(resolvedAt), Resolution: resolution, ResolvedBy: resolvedBy, PausedSeconds: pausedSecondsValue})
+	rows, err := tx.q.ResolveOpenContestSafetyIncidents(ctx, sqlcgen.ResolveOpenContestSafetyIncidentsParams{TenantID: tenantID, ContestID: contestID, ResolvedAt: pgtypex.RequiredTimestamptz(resolvedAt), Resolution: resolution, ResolvedBy: resolvedBy, PausedSeconds: pausedSecondsValue})
 	if err != nil {
 		return err
 	}
@@ -318,7 +318,7 @@ func (tx *txStore) CreateContestSafetyNotification(ctx context.Context, item Con
 
 // ListPendingContestSafetyNotifications discovers each audience's oldest unpublished request across tenants.
 func (tx *txStore) ListPendingContestSafetyNotifications(ctx context.Context, limit, maxAttempts int32, now time.Time) ([]ContestSafetyNotificationRef, error) {
-	rows, err := tx.q.ListPendingContestSafetyNotifications(ctx, sqlcgen.ListPendingContestSafetyNotificationsParams{PageLimit: limit, MaxAttempts: maxAttempts, NowAt: timex.RequiredTimestamptz(now)})
+	rows, err := tx.q.ListPendingContestSafetyNotifications(ctx, sqlcgen.ListPendingContestSafetyNotificationsParams{PageLimit: limit, MaxAttempts: maxAttempts, NowAt: pgtypex.RequiredTimestamptz(now)})
 	if err != nil {
 		return nil, err
 	}
@@ -331,13 +331,13 @@ func (tx *txStore) ListPendingContestSafetyNotifications(ctx context.Context, li
 
 // LockPendingContestSafetyNotification owns delivery until the tenant transaction commits.
 func (tx *txStore) LockPendingContestSafetyNotification(ctx context.Context, tenantID, id int64, maxAttempts int32, now time.Time) ([]byte, error) {
-	row, err := tx.q.LockPendingContestSafetyNotification(ctx, sqlcgen.LockPendingContestSafetyNotificationParams{TenantID: tenantID, ID: id, MaxAttempts: maxAttempts, NowAt: timex.RequiredTimestamptz(now)})
+	row, err := tx.q.LockPendingContestSafetyNotification(ctx, sqlcgen.LockPendingContestSafetyNotificationParams{TenantID: tenantID, ID: id, MaxAttempts: maxAttempts, NowAt: pgtypex.RequiredTimestamptz(now)})
 	return row.Payload, err
 }
 
 // CompleteContestSafetyNotificationAttempt persists either the broker ACK or a bounded retry.
 func (tx *txStore) CompleteContestSafetyNotificationAttempt(ctx context.Context, tenantID, id int64, published bool, reason string, nextAt time.Time) error {
-	count, err := tx.q.CompleteContestSafetyNotificationAttempt(ctx, sqlcgen.CompleteContestSafetyNotificationAttemptParams{TenantID: tenantID, ID: id, Published: published, LastError: reason, NextAttemptAt: timex.RequiredTimestamptz(nextAt)})
+	count, err := tx.q.CompleteContestSafetyNotificationAttempt(ctx, sqlcgen.CompleteContestSafetyNotificationAttemptParams{TenantID: tenantID, ID: id, Published: published, LastError: reason, NextAttemptAt: pgtypex.RequiredTimestamptz(nextAt)})
 	if err != nil {
 		return err
 	}
@@ -354,7 +354,7 @@ func (tx *txStore) RetryFailedContestSafetyNotifications(ctx context.Context, te
 
 // ResumeContestAfterSafetyPause 按本次判定时刻及选定补时统一恢复赛态。
 func (tx *txStore) ResumeContestAfterSafetyPause(ctx context.Context, tenantID, contestID int64, compensatedSeconds float64, resumedAt time.Time) (Contest, error) {
-	row, err := tx.q.ResumeContestAfterSafetyPause(ctx, sqlcgen.ResumeContestAfterSafetyPauseParams{TenantID: tenantID, ContestID: contestID, CompensatedSeconds: compensatedSeconds, ResumedAt: timex.RequiredTimestamptz(resumedAt)})
+	row, err := tx.q.ResumeContestAfterSafetyPause(ctx, sqlcgen.ResumeContestAfterSafetyPauseParams{TenantID: tenantID, ContestID: contestID, CompensatedSeconds: compensatedSeconds, ResumedAt: pgtypex.RequiredTimestamptz(resumedAt)})
 	if err != nil {
 		return Contest{}, apperr.ErrContestStateInvalid.WithCause(err)
 	}
@@ -420,7 +420,7 @@ func (tx *txStore) ListStudentContests(ctx context.Context, tenantID, accountID 
 
 // UpdateContest 更新草稿竞赛。
 func (tx *txStore) UpdateContest(ctx context.Context, item Contest) (Contest, error) {
-	row, err := tx.q.UpdateContest(ctx, sqlcgen.UpdateContestParams{TenantID: item.TenantID, ID: item.ID, Name: item.Name, Mode: item.Mode, MatchMode: pgtypex.Int2(item.MatchMode), TeamMode: item.TeamMode, SignupStart: timex.Timestamptz(item.SignupStart), SignupEnd: timex.Timestamptz(item.SignupEnd), StartAt: timex.Timestamptz(item.StartAt), EndAt: timex.Timestamptz(item.EndAt), FreezeMinutes: item.FreezeMinutes})
+	row, err := tx.q.UpdateContest(ctx, sqlcgen.UpdateContestParams{TenantID: item.TenantID, ID: item.ID, Name: item.Name, Mode: item.Mode, MatchMode: pgtypex.Int2(item.MatchMode), TeamMode: item.TeamMode, SignupStart: pgtypex.Timestamptz(item.SignupStart), SignupEnd: pgtypex.Timestamptz(item.SignupEnd), StartAt: pgtypex.Timestamptz(item.StartAt), EndAt: pgtypex.Timestamptz(item.EndAt), FreezeMinutes: item.FreezeMinutes})
 	if err != nil {
 		return Contest{}, apperr.ErrContestStateInvalid.WithCause(err)
 	}
@@ -438,12 +438,12 @@ func (tx *txStore) SetContestStatus(ctx context.Context, tenantID, id int64, sta
 
 // ListContestLifecycleTenantIDs 只读定位待推进学校，不在维护事务中修改状态。
 func (tx *txStore) ListContestLifecycleTenantIDs(ctx context.Context, now time.Time) ([]int64, error) {
-	return tx.q.ListContestLifecycleTenantIDs(ctx, timex.Timestamptz(now))
+	return tx.q.ListContestLifecycleTenantIDs(ctx, pgtypex.Timestamptz(now))
 }
 
 // ListContestsDueToRun 查询已经到开始时间且仍在结束时间前的报名中赛事。
 func (tx *txStore) ListContestsDueToRun(ctx context.Context, now time.Time) ([]Contest, error) {
-	rows, err := tx.q.ListContestsDueToRun(ctx, timex.Timestamptz(now))
+	rows, err := tx.q.ListContestsDueToRun(ctx, pgtypex.Timestamptz(now))
 	if err != nil {
 		return nil, err
 	}
@@ -452,7 +452,7 @@ func (tx *txStore) ListContestsDueToRun(ctx context.Context, now time.Time) ([]C
 
 // ListContestsDueToFreeze 查询进入封榜窗口但尚未封榜的赛事。
 func (tx *txStore) ListContestsDueToFreeze(ctx context.Context, now time.Time) ([]Contest, error) {
-	rows, err := tx.q.ListContestsDueToFreeze(ctx, timex.Timestamptz(now))
+	rows, err := tx.q.ListContestsDueToFreeze(ctx, pgtypex.Timestamptz(now))
 	if err != nil {
 		return nil, err
 	}
@@ -461,7 +461,7 @@ func (tx *txStore) ListContestsDueToFreeze(ctx context.Context, now time.Time) (
 
 // ListContestsDueToEnd 查询已经到结束时间且尚未结束的赛事。
 func (tx *txStore) ListContestsDueToEnd(ctx context.Context, now time.Time) ([]Contest, error) {
-	rows, err := tx.q.ListContestsDueToEnd(ctx, timex.Timestamptz(now))
+	rows, err := tx.q.ListContestsDueToEnd(ctx, pgtypex.Timestamptz(now))
 	if err != nil {
 		return nil, err
 	}
@@ -629,7 +629,7 @@ func (tx *txStore) UpsertContestAccessGrant(ctx context.Context, item ContestAcc
 	if capabilities == nil {
 		capabilities = []string{}
 	}
-	row, err := tx.q.UpsertContestAccessGrant(ctx, sqlcgen.UpsertContestAccessGrantParams{ID: item.ID, TenantID: item.TenantID, ContestID: item.ContestID, TeamID: item.TeamID, SandboxID: item.SandboxID, MemberTenantID: item.MemberTenantID, MemberAccountID: item.MemberAccountID, Capabilities: capabilities, SourceRef: item.SourceRef, ExpiresAt: timex.Timestamptz(item.ExpiresAt)})
+	row, err := tx.q.UpsertContestAccessGrant(ctx, sqlcgen.UpsertContestAccessGrantParams{ID: item.ID, TenantID: item.TenantID, ContestID: item.ContestID, TeamID: item.TeamID, SandboxID: item.SandboxID, MemberTenantID: item.MemberTenantID, MemberAccountID: item.MemberAccountID, Capabilities: capabilities, SourceRef: item.SourceRef, ExpiresAt: pgtypex.Timestamptz(item.ExpiresAt)})
 	if err != nil {
 		return ContestAccessGrant{}, apperr.ErrContestTeamAccessDenied.WithCause(err)
 	}
@@ -671,7 +671,7 @@ func (tx *txStore) CreateSolveSubmission(ctx context.Context, item SolveSubmissi
 	if err != nil {
 		return SolveSubmission{}, apperr.ErrContestSubmissionInvalid.WithCause(err)
 	}
-	row, err := tx.q.CreateSolveSubmission(ctx, sqlcgen.CreateSolveSubmissionParams{ID: item.ID, TenantID: item.TenantID, ContestID: item.ContestID, ProblemSeq: item.ProblemSeq, TeamID: item.TeamID, SubmitterTenantID: item.SubmitterTenantID, SubmitterID: item.SubmitterID, ContentRef: content, SubmittedAt: timex.RequiredTimestamptz(item.SubmittedAt), JudgeTaskID: judgeTaskID, SandboxID: sandboxID})
+	row, err := tx.q.CreateSolveSubmission(ctx, sqlcgen.CreateSolveSubmissionParams{ID: item.ID, TenantID: item.TenantID, ContestID: item.ContestID, ProblemSeq: item.ProblemSeq, TeamID: item.TeamID, SubmitterTenantID: item.SubmitterTenantID, SubmitterID: item.SubmitterID, ContentRef: content, SubmittedAt: pgtypex.RequiredTimestamptz(item.SubmittedAt), JudgeTaskID: judgeTaskID, SandboxID: sandboxID})
 	if err != nil {
 		return SolveSubmission{}, apperr.ErrContestSubmissionInvalid.WithCause(err)
 	}
@@ -746,7 +746,7 @@ func (tx *txStore) ListSolveSubmissionsToReconcile(ctx context.Context, limit in
 	if !ok || limit32 <= 0 {
 		return nil, apperr.ErrContestJudgeUnavailable
 	}
-	rows, err := tx.q.ListSolveSubmissionsToReconcile(ctx, sqlcgen.ListSolveSubmissionsToReconcileParams{PageLimit: limit32, AfterID: afterID, SubmittedBefore: timex.Timestamptz(submittedBefore)})
+	rows, err := tx.q.ListSolveSubmissionsToReconcile(ctx, sqlcgen.ListSolveSubmissionsToReconcileParams{PageLimit: limit32, AfterID: afterID, SubmittedBefore: pgtypex.Timestamptz(submittedBefore)})
 	if err != nil {
 		return nil, apperr.ErrContestJudgeUnavailable.WithCause(err)
 	}
@@ -963,7 +963,7 @@ func (tx *txStore) ListActiveBattleOpponents(ctx context.Context, tenantID, cont
 
 // CreateBattleMatch 创建待执行对局。
 func (tx *txStore) CreateBattleMatch(ctx context.Context, item BattleMatch) (BattleMatch, error) {
-	row, err := tx.q.CreateBattleMatch(ctx, sqlcgen.CreateBattleMatchParams{ID: item.ID, TenantID: item.TenantID, ContestID: item.ContestID, ProblemSeq: item.ProblemSeq, EntryAID: item.EntryAID, EntryBID: item.EntryBID, MatchedAt: timex.RequiredTimestamptz(item.MatchedAt)})
+	row, err := tx.q.CreateBattleMatch(ctx, sqlcgen.CreateBattleMatchParams{ID: item.ID, TenantID: item.TenantID, ContestID: item.ContestID, ProblemSeq: item.ProblemSeq, EntryAID: item.EntryAID, EntryBID: item.EntryBID, MatchedAt: pgtypex.RequiredTimestamptz(item.MatchedAt)})
 	if err != nil {
 		return BattleMatch{}, apperr.ErrContestBattleMatchFailed.WithCause(err)
 	}
@@ -1001,7 +1001,7 @@ func (tx *txStore) SupersedeBattleMatchForReplay(ctx context.Context, tenantID, 
 
 // CreateReplayedBattleMatch 创建同一双方、同一题目的新来源,旧判题事件不会再命中新对局。
 func (tx *txStore) CreateReplayedBattleMatch(ctx context.Context, item BattleMatch) (BattleMatch, error) {
-	row, err := tx.q.CreateReplayedBattleMatch(ctx, sqlcgen.CreateReplayedBattleMatchParams{ID: item.ID, TenantID: item.TenantID, ContestID: item.ContestID, ProblemSeq: item.ProblemSeq, EntryAID: item.EntryAID, EntryBID: item.EntryBID, MatchedAt: timex.RequiredTimestamptz(item.MatchedAt)})
+	row, err := tx.q.CreateReplayedBattleMatch(ctx, sqlcgen.CreateReplayedBattleMatchParams{ID: item.ID, TenantID: item.TenantID, ContestID: item.ContestID, ProblemSeq: item.ProblemSeq, EntryAID: item.EntryAID, EntryBID: item.EntryBID, MatchedAt: pgtypex.RequiredTimestamptz(item.MatchedAt)})
 	if err != nil {
 		return BattleMatch{}, apperr.ErrContestBattleMatchFailed.WithCause(err)
 	}
@@ -1015,7 +1015,7 @@ func (tx *txStore) ExhaustUnstartedBattleMatches(ctx context.Context, limit int,
 	if !ok || limit32 <= 0 {
 		return nil, apperr.ErrContestBattleMatchFailed
 	}
-	rows, err := tx.q.ExhaustUnstartedBattleMatches(ctx, sqlcgen.ExhaustUnstartedBattleMatchesParams{PageLimit: limit32, MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore)})
+	rows, err := tx.q.ExhaustUnstartedBattleMatches(ctx, sqlcgen.ExhaustUnstartedBattleMatchesParams{PageLimit: limit32, MaxAttempts: maxAttempts, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore)})
 	if err != nil {
 		return nil, apperr.ErrContestBattleMatchFailed.WithCause(err)
 	}
@@ -1036,7 +1036,7 @@ func (tx *txStore) ClaimPendingBattleMatches(ctx context.Context, limit int, max
 	if !ok || limit32 <= 0 {
 		return nil, apperr.ErrContestBattleMatchFailed
 	}
-	rows, err := tx.q.ClaimPendingBattleMatchesAcrossTenants(ctx, sqlcgen.ClaimPendingBattleMatchesAcrossTenantsParams{PageLimit: limit32, MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore), LeaseUntil: timex.RequiredTimestamptz(leaseUntil), LeaseToken: leaseToken})
+	rows, err := tx.q.ClaimPendingBattleMatchesAcrossTenants(ctx, sqlcgen.ClaimPendingBattleMatchesAcrossTenantsParams{PageLimit: limit32, MaxAttempts: maxAttempts, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore), LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil), LeaseToken: leaseToken})
 	if err != nil {
 		return nil, apperr.ErrContestBattleMatchFailed.WithCause(err)
 	}
@@ -1057,7 +1057,7 @@ func (tx *txStore) ListBattleMatchesToReconcile(ctx context.Context, limit int, 
 	if !ok || limit32 <= 0 {
 		return nil, apperr.ErrContestBattleMatchFailed
 	}
-	rows, err := tx.q.ListBattleMatchesToReconcile(ctx, sqlcgen.ListBattleMatchesToReconcileParams{PageLimit: limit32, AfterID: afterID, MatchedBefore: timex.Timestamptz(matchedBefore)})
+	rows, err := tx.q.ListBattleMatchesToReconcile(ctx, sqlcgen.ListBattleMatchesToReconcileParams{PageLimit: limit32, AfterID: afterID, MatchedBefore: pgtypex.Timestamptz(matchedBefore)})
 	if err != nil {
 		return nil, apperr.ErrContestBattleMatchFailed.WithCause(err)
 	}
@@ -1074,7 +1074,7 @@ func (tx *txStore) ListBattleMatchesToReconcile(ctx context.Context, limit int, 
 
 // ClaimBattleMatchFinalization 复用短租约认领终态交付,防止事件与周期扫描并发交付。
 func (tx *txStore) ClaimBattleMatchFinalization(ctx context.Context, tenantID, id int64, token string, until time.Time) (bool, error) {
-	rows, err := tx.q.ClaimBattleMatchFinalization(ctx, sqlcgen.ClaimBattleMatchFinalizationParams{TenantID: tenantID, ID: id, LeaseToken: token, LeaseUntil: timex.RequiredTimestamptz(until)})
+	rows, err := tx.q.ClaimBattleMatchFinalization(ctx, sqlcgen.ClaimBattleMatchFinalizationParams{TenantID: tenantID, ID: id, LeaseToken: token, LeaseUntil: pgtypex.RequiredTimestamptz(until)})
 	return rows > 0, err
 }
 
@@ -1095,7 +1095,7 @@ func (tx *txStore) StartBattleMatch(ctx context.Context, tenantID, id int64, san
 		return BattleMatch{}, false, apperr.ErrContestBattleMatchFailed.WithCause(err)
 	}
 	row, err := tx.q.StartBattleMatch(ctx, sqlcgen.StartBattleMatchParams{TenantID: tenantID, ID: id, SandboxID: sandboxID, JudgeTaskID: judgeTaskID, LeaseToken: leaseToken})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return BattleMatch{}, false, nil
 	}
 	if err != nil {
@@ -1110,7 +1110,7 @@ func (tx *txStore) StartBattleMatch(ctx context.Context, tenantID, id int64, san
 
 // RenewBattleMatchStartLease 延长当前 worker 的启动租约,未命中表示租约已失效或对局已进入 M3 生命周期。
 func (tx *txStore) RenewBattleMatchStartLease(ctx context.Context, tenantID, id int64, leaseToken string, leaseUntil time.Time) (bool, error) {
-	updated, err := tx.q.RenewBattleMatchStartLease(ctx, sqlcgen.RenewBattleMatchStartLeaseParams{TenantID: tenantID, ID: id, LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil)})
+	updated, err := tx.q.RenewBattleMatchStartLease(ctx, sqlcgen.RenewBattleMatchStartLeaseParams{TenantID: tenantID, ID: id, LeaseToken: leaseToken, LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil)})
 	if err != nil {
 		return false, apperr.ErrContestBattleMatchFailed.WithCause(err)
 	}
@@ -1202,7 +1202,7 @@ func (tx *txStore) ListBattleReplayMatchesForTeam(ctx context.Context, tenantID,
 		item := BattleReplayRow{
 			Match: match, SequenceNo: row.SequenceNo, MySide: row.MySide,
 			EntryID: row.EntryID, EntryRole: row.EntryRole,
-			EntryVersion: row.EntryVersionNo, EntryAt: timex.FromTimestamptz(row.EntrySubmittedAt),
+			EntryVersion: row.EntryVersionNo, EntryAt: pgtypex.FromTimestamptz(row.EntrySubmittedAt),
 		}
 		out = append(out, item)
 	}
@@ -1270,7 +1270,7 @@ func (tx *txStore) FinishBattleMatch(ctx context.Context, item BattleMatch) (Bat
 // FailBattleMatchStart 仅由仍持有启动租约的 worker 标记失败,未命中表示租约已失效。
 func (tx *txStore) FailBattleMatchStart(ctx context.Context, tenantID, id int64, leaseToken string) (BattleMatch, bool, error) {
 	row, err := tx.q.FailBattleMatchStart(ctx, sqlcgen.FailBattleMatchStartParams{TenantID: tenantID, ID: id, LeaseToken: leaseToken})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return BattleMatch{}, false, nil
 	}
 	if err != nil {
@@ -1451,8 +1451,8 @@ func (tx *txStore) UpdateVulnProblem(ctx context.Context, item VulnProblem) (Vul
 	if err != nil {
 		return VulnProblem{}, err
 	}
-	row, err := tx.q.UpdateVulnProblem(ctx, sqlcgen.UpdateVulnProblemParams{ID: item.ID, TenantID: item.TenantID, SourceID: pgtypex.Int8(item.SourceID), ExternalRef: pgtypex.Text(item.ExternalRef), Title: item.Title, Level: item.Level, RuntimeMode: item.RuntimeMode, DraftBody: body, ExpectedUpdatedAt: timex.RequiredTimestamptz(item.UpdatedAt)})
-	if db.IsNoRows(err) {
+	row, err := tx.q.UpdateVulnProblem(ctx, sqlcgen.UpdateVulnProblemParams{ID: item.ID, TenantID: item.TenantID, SourceID: pgtypex.Int8(item.SourceID), ExternalRef: pgtypex.Text(item.ExternalRef), Title: item.Title, Level: item.Level, RuntimeMode: item.RuntimeMode, DraftBody: body, ExpectedUpdatedAt: pgtypex.RequiredTimestamptz(item.UpdatedAt)})
+	if storeerr.IsMissing(err) {
 		return VulnProblem{}, apperr.ErrConflict.WithCause(err)
 	}
 	if db.IsUniqueViolation(err) {
@@ -1523,7 +1523,7 @@ func (tx *txStore) SetVulnProblemPrevalidate(ctx context.Context, item VulnProbl
 	if err != nil {
 		return VulnProblem{}, err
 	}
-	row, err := tx.q.SetVulnProblemPrevalidate(ctx, sqlcgen.SetVulnProblemPrevalidateParams{TenantID: item.TenantID, ID: item.ID, PrevalidateStatus: item.PrevalidateStatus, PrevalidateDetail: raw, CompositionDigest: pgtypex.Text(item.CompositionDigest), ExpectedUpdatedAt: timex.RequiredTimestamptz(item.UpdatedAt)})
+	row, err := tx.q.SetVulnProblemPrevalidate(ctx, sqlcgen.SetVulnProblemPrevalidateParams{TenantID: item.TenantID, ID: item.ID, PrevalidateStatus: item.PrevalidateStatus, PrevalidateDetail: raw, CompositionDigest: pgtypex.Text(item.CompositionDigest), ExpectedUpdatedAt: pgtypex.RequiredTimestamptz(item.UpdatedAt)})
 	if err != nil {
 		return VulnProblem{}, apperr.ErrContestVulnPrevalidateFailed.WithCause(err)
 	}
@@ -1537,7 +1537,7 @@ func (tx *txStore) FinalizeVulnProblem(ctx context.Context, tenantID, id int64, 
 	if err != nil {
 		return VulnProblem{}, err
 	}
-	row, err := tx.q.FinalizeVulnProblem(ctx, sqlcgen.FinalizeVulnProblemParams{TenantID: tenantID, ID: id, ContentItemID: pgtypex.Int8(ids[ref]), ExpectedUpdatedAt: timex.RequiredTimestamptz(expectedUpdatedAt)})
+	row, err := tx.q.FinalizeVulnProblem(ctx, sqlcgen.FinalizeVulnProblemParams{TenantID: tenantID, ID: id, ContentItemID: pgtypex.Int8(ids[ref]), ExpectedUpdatedAt: pgtypex.RequiredTimestamptz(expectedUpdatedAt)})
 	if err != nil {
 		return VulnProblem{}, apperr.ErrContestVulnFinalizeFailed.WithCause(err)
 	}
@@ -1569,7 +1569,7 @@ func (tx *txStore) Stats(ctx context.Context, tenantID int64) (ContestStatsSnaps
 // ClaimManualArchiveContest 为人工归档领取已结束竞赛的归档租约;与自动归档共用同一租约栅栏,
 // 仍有待执行或进行中的对局时不领取,避免并发生成不同的最终快照。
 func (tx *txStore) ClaimManualArchiveContest(ctx context.Context, tenantID, contestID int64, staleBefore, leaseUntil time.Time, leaseToken string) (ContestArchiveClaim, error) {
-	row, err := tx.q.ClaimManualArchiveContest(ctx, sqlcgen.ClaimManualArchiveContestParams{TenantID: tenantID, ContestID: contestID, StaleBefore: timex.RequiredTimestamptz(staleBefore), LeaseUntil: timex.RequiredTimestamptz(leaseUntil), LeaseToken: leaseToken})
+	row, err := tx.q.ClaimManualArchiveContest(ctx, sqlcgen.ClaimManualArchiveContestParams{TenantID: tenantID, ContestID: contestID, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore), LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil), LeaseToken: leaseToken})
 	if err != nil {
 		return ContestArchiveClaim{}, err
 	}
@@ -1582,7 +1582,7 @@ func (tx *txStore) ClaimAutoArchiveContests(ctx context.Context, limit int, stal
 	if !ok || limit32 <= 0 {
 		return nil, apperr.ErrContestStateInvalid
 	}
-	rows, err := tx.q.ClaimAutoArchiveContestsAcrossTenants(ctx, sqlcgen.ClaimAutoArchiveContestsAcrossTenantsParams{PageLimit: limit32, StaleBefore: timex.RequiredTimestamptz(staleBefore), LeaseUntil: timex.RequiredTimestamptz(leaseUntil), LeaseToken: leaseToken})
+	rows, err := tx.q.ClaimAutoArchiveContestsAcrossTenants(ctx, sqlcgen.ClaimAutoArchiveContestsAcrossTenantsParams{PageLimit: limit32, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore), LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil), LeaseToken: leaseToken})
 	if err != nil {
 		return nil, apperr.ErrContestStateInvalid.WithCause(err)
 	}
@@ -1595,7 +1595,7 @@ func (tx *txStore) ClaimAutoArchiveContests(ctx context.Context, limit int, stal
 
 // RenewContestArchiveLease 延长当前仍有效的归档租约；事务提交前持有赛事行锁。
 func (tx *txStore) RenewContestArchiveLease(ctx context.Context, tenantID, contestID int64, leaseToken string, leaseUntil time.Time) (bool, error) {
-	affected, err := tx.q.RenewContestArchiveLease(ctx, sqlcgen.RenewContestArchiveLeaseParams{TenantID: tenantID, ContestID: contestID, LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil)})
+	affected, err := tx.q.RenewContestArchiveLease(ctx, sqlcgen.RenewContestArchiveLeaseParams{TenantID: tenantID, ContestID: contestID, LeaseToken: leaseToken, LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil)})
 	return affected == 1, err
 }
 
@@ -1606,10 +1606,10 @@ func (tx *txStore) CompleteAutoArchiveContest(ctx context.Context, tenantID, con
 
 // contestArchiveClaimFromAutoRow 把自动归档领取到的结果行转成归档租约。
 func contestArchiveClaimFromAutoRow(row sqlcgen.ClaimAutoArchiveContestsAcrossTenantsRow) ContestArchiveClaim {
-	return ContestArchiveClaim{ID: row.ID, TenantID: row.TenantID, CreatedAt: timex.FromTimestamptz(row.CreatedAt), ArchiveLeaseToken: row.ArchiveLeaseToken, ArchiveLeaseUntil: timex.FromTimestamptz(row.ArchiveLeaseUntil)}
+	return ContestArchiveClaim{ID: row.ID, TenantID: row.TenantID, CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt), ArchiveLeaseToken: row.ArchiveLeaseToken, ArchiveLeaseUntil: pgtypex.FromTimestamptz(row.ArchiveLeaseUntil)}
 }
 
 // contestArchiveClaimFromManualRow 把人工归档领取到的结果行转成归档租约。
 func contestArchiveClaimFromManualRow(row sqlcgen.ClaimManualArchiveContestRow) ContestArchiveClaim {
-	return ContestArchiveClaim{ID: row.ID, TenantID: row.TenantID, CreatedAt: timex.FromTimestamptz(row.CreatedAt), ArchiveLeaseToken: row.ArchiveLeaseToken, ArchiveLeaseUntil: timex.FromTimestamptz(row.ArchiveLeaseUntil)}
+	return ContestArchiveClaim{ID: row.ID, TenantID: row.TenantID, CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt), ArchiveLeaseToken: row.ArchiveLeaseToken, ArchiveLeaseUntil: pgtypex.FromTimestamptz(row.ArchiveLeaseUntil)}
 }

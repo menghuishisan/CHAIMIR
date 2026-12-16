@@ -2,7 +2,7 @@
 // 扫描风险保留给人工判断，运行门禁和生命周期准入由后端复核。
 
 import { useState } from 'react'
-import { Archive, ArchiveRestore, ChevronLeft, CircleCheck, CircleX, Shield } from 'lucide-react'
+import { Archive, ArchiveRestore, CircleCheck, CircleX, Shield } from 'lucide-react'
 import {
   SIM_PACKAGE_STATUS,
   SIM_REVIEW_RESULT,
@@ -13,21 +13,21 @@ import {
 import {
   Button,
   Callout,
-  cn,
   DataPanel,
   DescriptionList,
   FormField,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Pagination,
   QueueDetailLayout,
+  ReviewQueueList,
   SegmentedControl,
   Skeleton,
   StatusIndicator,
@@ -151,35 +151,13 @@ export default function PlatformSimulationsPage() {
 
       <QueueDetailLayout
         view={mobileView}
-        detailHeader={
-          selected ? (
-            <div className="flex items-center gap-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                leftIcon={ChevronLeft}
-                onClick={() => setMobileView('queue')}
-              >
-                返回队列
-              </Button>
-              <span className="text-sm tabular-nums text-ink-sub">
-                第 {selectedIndex + 1} 条 / 共 {reviews.total ?? '—'} 条
-              </span>
-            </div>
-          ) : undefined
-        }
+        onBack={() => setMobileView('queue')}
+        position={selected ? { index: selectedIndex, pagination: reviews.pagination } : undefined}
         queue={
           <DataPanel
             label="提交队列"
             className="min-h-0 flex-1"
-            footer={
-              <Pagination
-                page={reviews.page}
-                pageSize={reviews.pageSize}
-                total={reviews.total}
-                onPageChange={reviews.setPage}
-              />
-            }
+            footer={<Pagination {...reviews.pagination} />}
           >
             <ResourceState
               resource={reviews}
@@ -191,33 +169,20 @@ export default function PlatformSimulationsPage() {
               skeleton={<Skeleton variant="line" lines={5} />}
             >
               {(page) => (
-                <div
-                  role="listbox"
-                  aria-label="提交队列"
-                  aria-activedescendant={selected ? `sim-review-${selected.id}` : undefined}
-                  tabIndex={0}
-                  onKeyDown={queue.onListKeyDown}
-                  className="focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
-                >
-                  {page.list.map((review) => {
-                    const active = review.id === selected?.id
+                <ReviewQueueList
+                  label="提交队列"
+                  items={page.list}
+                  getId={(review) => review.id}
+                  selectedId={selected?.id}
+                  onOpen={(id) => {
+                    setSelectedId(id)
+                    setMobileView('detail')
+                  }}
+                  renderItem={(review) => {
                     const pkg = review.package
                     return (
-                      <div
-                        key={review.id}
-                        id={`sim-review-${review.id}`}
-                        role="option"
-                        aria-selected={active}
-                        onClick={() => {
-                          setSelectedId(review.id)
-                          setMobileView('detail')
-                        }}
-                        className={cn(
-                          'cursor-pointer border-t border-line px-4 py-3 first:border-t-0',
-                          active ? 'bg-primary-soft' : 'hover:bg-surface-hover'
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-2">
+                      <>
+                        <span className="flex items-center justify-between gap-2">
                           <span className="truncate text-sm font-medium text-ink">
                             {pkg ? pkg.name : '已删除的场景'}
                           </span>
@@ -226,8 +191,8 @@ export default function PlatformSimulationsPage() {
                             tone={simReviewResultTone(review.result)}
                             label={simReviewResultLabel(review.result)}
                           />
-                        </div>
-                        <p className="mt-1 truncate text-xs text-ink-sub">
+                        </span>
+                        <span className="mt-1 block truncate text-xs text-ink-sub">
                           {pkg
                             ? `${pkg.version} · ${simCategoryLabel(pkg.category)}`
                             : '场景已不存在'}{' '}
@@ -236,14 +201,11 @@ export default function PlatformSimulationsPage() {
                             {review.submitter_name ? `${review.submitter_name} · ` : ''}
                             {formatRelativeOccurrence(review.submitted_at)}提交
                           </span>
-                        </p>
-                      </div>
+                        </span>
+                      </>
                     )
-                  })}
-                  <p className="hidden border-t border-line px-4 py-2 text-xs text-ink-sub lg:block">
-                    ↑↓ 切换条目
-                  </p>
-                </div>
+                  }}
+                />
               )}
             </ResourceState>
           </DataPanel>
@@ -427,13 +389,13 @@ function GovernanceModal({ review, action, onClose, onDone }: GovernanceModalPro
 
   const copy = ACTION_COPY[action]
   const pkg = review.package
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     comment:
       copy.needsComment && comment.trim() === '' ? '请写下退回原因,作者需要知道该改什么' : null,
   }))
 
   const submit = async () => {
-    if (working || !validate()) return
+    if (working || !validateSubmit()) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -464,13 +426,13 @@ function GovernanceModal({ review, action, onClose, onDone }: GovernanceModalPro
   }
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>{copy.title}</ModalTitle>
-          <ModalDescription>{copy.description}</ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{copy.title}</DialogTitle>
+          <DialogDescription>{copy.description}</DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <DescriptionList
             dense
             items={[
@@ -492,7 +454,6 @@ function GovernanceModal({ review, action, onClose, onDone }: GovernanceModalPro
                 id="sim-review-comment"
                 value={comment}
                 rows={4}
-                invalid={Boolean(errors.comment)}
                 onBlur={() => validate(['comment'])}
                 onChange={(event) => setComment(event.target.value)}
               />
@@ -506,8 +467,8 @@ function GovernanceModal({ review, action, onClose, onDone }: GovernanceModalPro
               下架不删除内容。已经在进行的推演不受影响,历史回放仍可查看。
             </Callout>
           ) : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
@@ -518,9 +479,9 @@ function GovernanceModal({ review, action, onClose, onDone }: GovernanceModalPro
           >
             {copy.confirm}
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

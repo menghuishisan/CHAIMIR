@@ -1,8 +1,7 @@
 /**
- * Badge / Dot:语义色徽标与小状态点(§5.1)。
+ * Badge:语义色徽标(§5.1)。
  * Badge 用语义色对(浅底 + 深字 + 同族描边)标注状态/类别;jade/cinnabar 为品牌向色族。
  * 深色面板(沉浸式工作台,§7.1)传 onDark,改用墨底描边 + 墨底语义文字色。
- * Dot 是最小状态点,label 必填 —— 颜色不是唯一信息载体(§3 无障碍)。
  */
 import type { ReactNode } from "react";
 import { cva } from "class-variance-authority";
@@ -63,33 +62,4 @@ export interface BadgeProps {
 /** Badge 语义色徽标 */
 export function Badge({ tone = "neutral", onDark = false, children, className }: BadgeProps) {
   return <span className={cn(badgeVariants({ tone, onDark }), className)}>{children}</span>;
-}
-
-/** 状态点的色映射:点本身仅是视觉强化,信息由 label 文字承载 */
-const DOT_TONE: Record<BadgeTone, string> = {
-  neutral: "bg-ink-faint",
-  success: "bg-success",
-  warning: "bg-warning",
-  danger: "bg-danger",
-  info: "bg-info",
-  jade: "bg-jade-500",
-  cinnabar: "bg-cinnabar-500",
-};
-
-export interface DotProps {
-  /** 语义色族 */
-  tone?: BadgeTone;
-  /** 必填:状态文字,保证色盲/读屏用户也能获取状态 */
-  label: string;
-  className?: string;
-}
-
-/** Dot 语义色小状态点 */
-export function Dot({ tone = "neutral", label, className }: DotProps) {
-  return (
-    <span className={cn("inline-flex items-center gap-1.5 text-sm text-ink-sub", className)}>
-      <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", DOT_TONE[tone])} />
-      {label}
-    </span>
-  );
 }

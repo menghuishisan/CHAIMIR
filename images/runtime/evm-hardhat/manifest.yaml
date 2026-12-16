@@ -34,10 +34,11 @@ upstream:
   runtime_image: cgr.dev/chainguard/glibc-dynamic
   runtime_digest: sha256:68079d27b723c7cb2b4dac40e5307b98aaa7269b4d5e1791fafb024d24473edd
   packages:
-    - hardhat==3.9.0
+    - hardhat==3.25.0
     - adm-zip==0.6.1
     - undici==6.29.2
     - ws==8.23.2
+    - zod==4.6.7
   components:
     - image: ghcr.io/foundry-rs/foundry:v1.7.1
       digest: sha256:bdc584033cefab8be282c7f57c263cda42f04700cd1ec88d64bebe2f645aba72
@@ -115,6 +116,11 @@ runtime:
   eco: evm
   adapter_level: 2
   workload:
+    readiness_probe:
+      type: exec
+      command: [/usr/local/bin/cast, block-number, --rpc-url, 'http://127.0.0.1:8545']
+      period_seconds: 5
+      failure_threshold: 3
     env:
       - name: CHAIMIR_CHAIN_RPC_URL
         value: http://127.0.0.1:8545
@@ -160,8 +166,8 @@ resources:
   memory_limit: 2Gi
   ephemeral_storage_limit: 4Gi
 build:
-  context: images/runtime/evm-hardhat
-  dockerfile: Dockerfile
+  context: images/runtime
+  dockerfile: evm-hardhat/Dockerfile
 selftest:
   commands:
     - name: hardhat-and-anvil
@@ -176,7 +182,7 @@ selftest:
         - 'set -eu; for version in 0.8.20 0.8.24 0.8.26; do case "$(/usr/local/bin/solc-${version} --version)" in *"Version: ${version}"*) ;; *) exit 1 ;; esac; done'
   behavioral:
     - name: native-evm-rpc-actions
-      script: deploy/tests/evm-hardhat-runtime.py
+      script: deploy/tests/evm_runtime.py
       timeout_seconds: 300
 capability_selftest:
   deploy_payload:

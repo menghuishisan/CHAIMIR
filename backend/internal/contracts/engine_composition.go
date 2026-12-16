@@ -210,70 +210,6 @@ func (s SandboxCompositionSnapshot) IsZero() bool {
 	return strings.TrimSpace(s.Digest) == "" && strings.TrimSpace(s.Spec.ID) == ""
 }
 
-// AppendPrivateSidecarImageClosure 将服务端私有执行 sidecar 投影进不可变镜像闭包。
-// 判题 sidecar 不属于教师 CompositionSpec 的公开组件,但它仍必须与快照摘要、预拉取和运行期使用同一份镜像事实。
-func AppendPrivateSidecarImageClosure(snapshot *SandboxCompositionSnapshot) error {
-	if snapshot == nil {
-		return fmt.Errorf("组合快照不能为空")
-	}
-	for _, sidecar := range snapshot.PrivateSidecars {
-		name := strings.TrimSpace(sidecar.Name)
-		imageURL := strings.TrimSpace(sidecar.ImageURL)
-		if name == "" || imageURL == "" {
-			return fmt.Errorf("判题私有 sidecar 必须声明名称和镜像地址")
-		}
-		if sidecar.PrepullHold {
-			return fmt.Errorf("判题私有 sidecar %s 不能作为组合常驻容器", name)
-		}
-		if len(sidecar.PrepullCommand) == 0 {
-			return fmt.Errorf("判题私有 sidecar %s 缺少预拉取命令", name)
-		}
-		item := ImageClosureItem{
-			Category:       "judger",
-			Code:           name,
-			ImageURL:       imageURL,
-			Version:        imageVersionFromURL(imageURL),
-			PrepullCommand: append([]string(nil), sidecar.PrepullCommand...),
-			PrepullHold:    sidecar.PrepullHold,
-		}
-		for _, mount := range sidecar.EphemeralMounts {
-			item.EphemeralMounts = append(item.EphemeralMounts, ImageClosureMount(mount))
-		}
-		if containsImageClosureItem(snapshot.ImageClosure, item) {
-			continue
-		}
-		snapshot.ImageClosure = append(snapshot.ImageClosure, item)
-	}
-	return nil
-}
-
-// imageVersionFromURL 提取不可变镜像引用中的摘要版本,供私有 sidecar 闭包使用。
-func imageVersionFromURL(imageURL string) string {
-	if index := strings.LastIndex(imageURL, "@"); index >= 0 && index+1 < len(imageURL) {
-		return imageURL[index+1:]
-	}
-	return ""
-}
-
-// containsImageClosureItem 只复用相同镜像、命令、常驻用途和挂载集合的自检。
-func containsImageClosureItem(items []ImageClosureItem, incoming ImageClosureItem) bool {
-	for _, current := range items {
-		if current.ImageURL != incoming.ImageURL || current.PrepullHold != incoming.PrepullHold || !slices.Equal(current.PrepullCommand, incoming.PrepullCommand) {
-			continue
-		}
-		if len(current.EphemeralMounts) != len(incoming.EphemeralMounts) {
-			continue
-		}
-		if slices.ContainsFunc(incoming.EphemeralMounts, func(mount ImageClosureMount) bool {
-			return !slices.Contains(current.EphemeralMounts, mount)
-		}) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
 // CanonicalDigest 对规范化组合生成稳定摘要，保证相同声明在不同调用方得到同一 digest。
 func CanonicalDigest(spec SandboxCompositionSpec) (string, error) {
 	if strings.TrimSpace(spec.ID) == "" || !spec.AccessProfile.Valid() {
@@ -291,11 +227,6 @@ func CanonicalDigest(spec SandboxCompositionSpec) (string, error) {
 	return "sha256:" + hex.EncodeToString(h[:]), nil
 }
 
-// ValidateCompositionRuntimeSelection 让连接预览与最终摘要共用实例别名和镜像版本校验。
-func ValidateCompositionRuntimeSelection(runtimes []CompositionRuntimeRef) error {
-	return validateRuntimeRefs(runtimes)
-}
-
 // CanonicalSnapshotDigest 对完整编译结果生成摘要，确保目录变化不能静默改变已发布工作负载。
 func CanonicalSnapshotDigest(snapshot SandboxCompositionSnapshot) (string, error) {
 	if strings.TrimSpace(snapshot.Spec.ID) == "" || !snapshot.Spec.AccessProfile.Valid() {
@@ -304,14 +235,11 @@ func CanonicalSnapshotDigest(snapshot SandboxCompositionSnapshot) (string, error
 	if !bytes.HasPrefix(bytes.TrimSpace(snapshot.Workspace), []byte("{")) || !jsontext.Value(snapshot.Workspace).IsValid() {
 		return "", fmt.Errorf("组合快照缺少独立工作区")
 	}
-	if err := validateRuntimeRefs(snapshot.Spec.Runtimes); err != nil {
+	if err := ValidateCompositionRuntimeSelection(snapshot.Spec.Runtimes); err != nil {
 		return "", fmt.Errorf("组合快照运行时声明无效: %w", err)
 	}
 	refs := make(map[string]CompositionRuntimeRef, len(snapshot.Spec.Runtimes))
 	for _, ref := range snapshot.Spec.Runtimes {
-		if _, exists := refs[ref.InstanceCode]; exists {
-			return "", fmt.Errorf("组合快照运行时声明重复: %s", ref.InstanceCode)
-		}
 		refs[ref.InstanceCode] = ref
 	}
 	seenSnapshots := make(map[string]struct{}, len(snapshot.Runtimes))
@@ -424,9 +352,8 @@ func normalizeComposition(spec SandboxCompositionSpec) SandboxCompositionSpec {
 	return out
 }
 
-// validateRuntimeRefs 校验 runtime 实例别名唯一且每个实例都锁定不可变镜像版本。
-func validateRuntimeRefs(runtimes []CompositionRuntimeRef) error {
-
+// ValidateCompositionRuntimeSelection 校验 runtime 实例别名唯一且每个实例都锁定不可变镜像版本。
+func ValidateCompositionRuntimeSelection(runtimes []CompositionRuntimeRef) error {
 	seen := make(map[string]struct{}, len(runtimes))
 	for _, runtime := range runtimes {
 		for _, value := range []string{runtime.InstanceCode, runtime.Code, runtime.ImageVersion} {

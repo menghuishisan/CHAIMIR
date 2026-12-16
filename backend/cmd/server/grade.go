@@ -25,13 +25,13 @@ type GradeModuleDeps struct {
 	Database       *db.DB
 	IDs            snowflake.Generator
 	Audit          audit.Writer
-	Teaching       contracts.TeachingReadService
+	Teaching       contracts.TeachingGradeReadService
 	EventBus       eventbus.Bus
 	Storage        *storage.Storage
 	FileService    storage.Service
 	Config         config.GradeConfig
 	Auth           *auth.Manager
-	Roles          contracts.IdentityService
+	Roles          contracts.AccountDirectory
 }
 
 // RegisterGradeModule 构造成绩中心 store/service,注册路由、事件订阅和 outbox worker。

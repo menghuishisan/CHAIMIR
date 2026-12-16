@@ -88,8 +88,6 @@ spec:
                   valueFrom: {configMapKeyRef: {name: chaimir-config, key: LOG_LEVEL}}
                 - name: LOG_FORMAT
                   valueFrom: {configMapKeyRef: {name: chaimir-config, key: LOG_FORMAT}}
-                - name: CRON_SNOWFLAKE_NODE_ID
-                  valueFrom: {configMapKeyRef: {name: chaimir-config, key: CRON_SNOWFLAKE_NODE_ID}}
                 - name: ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES
                   valueFrom: {configMapKeyRef: {name: chaimir-config, key: ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES}}
                 - name: ADMIN_BACKUP_TIMEOUT_SECONDS

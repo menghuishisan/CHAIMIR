@@ -5,7 +5,7 @@ import (
 	"chaimir/internal/platform/tenant"
 	"context"
 
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 )
 
 // ListCategories 查询当前租户分类树。

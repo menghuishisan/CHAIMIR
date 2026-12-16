@@ -40,7 +40,7 @@ test('frontend lint enforces React correctness and project boundaries', () => {
     write(`${web}/hooks/ticketedWebSocket.ts`, 'export const connect = (url: string) => new WebSocket(url)')
     write(`${web}/hooks/useTicketedWebSocket.ts`, 'export const ticket = { webSocketTicketProvider: () => null }')
     write(`${web}/features/notify/NotificationInboxProvider.tsx`, 'export const unread = (sdk: { getUnreadCount(): number }) => sdk.getUnreadCount()')
-    write(`${web}/features/notify/useEventSubscription.ts`, 'export const stream = (sdk: { eventWebSocketUrl(): string }) => sdk.eventWebSocketUrl()')
+    write(`${web}/hooks/useEventSubscription.ts`, 'export const stream = (sdk: { eventWebSocketUrl(): string }) => sdk.eventWebSocketUrl()')
     write(`${web}/features/demo/Valid.tsx`, `export const view = <iframe title="Tool" sandbox="allow-scripts" />
       export const stateClass = 'data-[state=open]'
       export const rows = [1, 2].map(id => <div key={id}>{id}</div>)`)
@@ -57,6 +57,7 @@ test('frontend lint enforces React correctness and project boundaries', () => {
       export const connect = (sdk: { eventWebSocketUrl(): string }) => sdk.eventWebSocketUrl()
       export const ticket = (sdk: { webSocketTicketProvider(): string }) => sdk.webSocketTicketProvider()
       export const issue = (sdk: { issueWebSocketTicket(): string }) => sdk.issueWebSocketTicket()`)
+    write(`${web}/layouts/main/BadFeatureDependency.tsx`, "export { view } from '../../features/demo/Valid'")
     write(`${web}/features/demo/BadReact.tsx`, `import { useEffect, useState } from 'react'
       import * as dom from 'react-dom'
       export const legacy = () => dom.flushSync(() => {})
@@ -79,12 +80,13 @@ test('frontend lint enforces React correctness and project boundaries', () => {
       /shared chart components/, /design system components/, /useUrlState/,
       /BadBoundaries\.tsx:4:.*no-restricted-globals/, /BadBoundaries\.tsx:5:.*no-restricted-globals/,
       /CSS color token/, /theme token/, /notification inbox owner/, /useEventSubscription/,
-      /manage path-bound tickets/, /issuing WebSocket tickets/,
+      /manage path-bound tickets/, /issuing WebSocket tickets/, /reusable app layers must not import features/,
       /legacy-react-dom/, /iframe-sandbox/, /no-danger-with-children/, /jsx-children/, /jsx-key/,
       /rules-of-hooks/, /exhaustive-deps/, /set-state-in-effect/, /set-state-in-render/,
     )
     rmSync(join(root, `${web}/features/demo/BadBoundaries.tsx`))
     rmSync(join(root, `${web}/features/demo/BadReact.tsx`))
+    rmSync(join(root, `${web}/layouts/main/BadFeatureDependency.tsx`))
     write(`${web}/features/demo/BadText.tsx`, `import { hydrate as boot } from 'react-dom'
       export const start = boot
       export const strayDollar = <div>Value: \u0024{1}</div>

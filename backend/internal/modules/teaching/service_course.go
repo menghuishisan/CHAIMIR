@@ -7,13 +7,13 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
 )
@@ -152,7 +152,7 @@ func (s *Service) CreateCourse(ctx context.Context, req CourseRequest) (CourseDT
 		}
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, storeerr.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 			return s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, courseID, coverRef)
 		})
 		return CourseDTO{}, mapCourseError(err)
@@ -226,7 +226,7 @@ func (s *Service) UpdateCourse(ctx context.Context, courseID int64, req CourseRe
 		return nil
 	}); err != nil {
 		if coverRef != existing.CoverRef {
-			err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
+			err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, storeerr.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 				return s.discardCourseCoverObject(ctx, id.TenantID, id.AccountID, courseID, coverRef)
 			})
 		}

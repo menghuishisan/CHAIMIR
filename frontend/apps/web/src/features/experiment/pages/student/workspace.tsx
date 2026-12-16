@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate, useParams, useSearchParams } from 'react-router'
+import { ResourceRetry } from '../../../../components/ResourceState'
+import { useNavigate, useParams } from 'react-router'
+import { useRouteSearch } from '../../../../hooks/useRouteSearch'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import {
   FlaskConical,
@@ -39,25 +41,25 @@ import {
   MenuContent,
   MenuItem,
   MenuTrigger,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   WorkbenchShell,
   WorkbenchTopbar,
   type WorkbenchShortcut,
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
-import { AppStatusScreen } from '../../../../components/AppStatusScreen'
+import { ImmersiveStatusScreen } from '../../../../layouts/immersive/ImmersiveStatusScreen'
 import { SandboxIdeWorkspace } from '../../../sandbox/components/SandboxIdeWorkspace'
 import { useWorkspaceActions } from '../../../sandbox/components/workspace/useWorkspaceActions'
 import { useExperimentSandboxAvailability } from '../../sandboxAvailability'
 import { useAsyncResource } from '../../../../hooks'
-import { useEventSubscription } from '../../../notify/useEventSubscription'
+import { useEventSubscription } from '../../../../hooks/useEventSubscription'
 import { useImmersive } from '../../../../layouts/immersive/context'
 import {
   experimentInstanceStatusLabel,
@@ -72,7 +74,7 @@ const INSTANCE_PARAM = 'instance'
 
 export default function StudentExperimentWorkspacePage() {
   const { experimentId = '' } = useParams<{ experimentId: string }>()
-  const [searchParams, setSearchParams] = useSearchParams()
+  const [searchParams, editSearch] = useRouteSearch()
   const { title, exit } = useImmersive()
 
   const [experiment, setExperiment] = useState<StudentExperiment>()
@@ -105,19 +107,14 @@ export default function StudentExperimentWorkspacePage() {
       })
       if (request !== workspaceRequestRef.current) return
       setInstance(created)
-      setSearchParams(
-        (current) => {
-          const next = new URLSearchParams(current)
-          next.set(INSTANCE_PARAM, created.instance_id)
-          return next
-        },
-        { replace: true }
-      )
+      editSearch((next) => {
+        next.set(INSTANCE_PARAM, created.instance_id)
+      })
     } catch (error) {
       if (request !== workspaceRequestRef.current) return
       setFatalError(userFacingErrorMessage(error, '实验环境没能打开,请退出后重试。'))
     }
-  }, [experimentId, instanceId, setSearchParams])
+  }, [experimentId, instanceId, editSearch])
 
   useEffect(() => {
     // oxlint-disable-next-line react/set-state-in-effect -- effect starts an external request; state updates belong to its async callbacks
@@ -161,21 +158,15 @@ export default function StudentExperimentWorkspacePage() {
 
   if (fatalError) {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={TriangleAlert}
         tone="danger"
         title="实验环境没能打开"
         description={fatalError}
-        fullScreen={false}
         actions={
-          <>
-            <Button variant="on-dark" leftIcon={RefreshCw} onClick={() => void openWorkspace()}>
-              重试
-            </Button>
-            <Button variant="on-dark" onClick={exit}>
-              退出实验
-            </Button>
-          </>
+          <Button variant="on-dark" leftIcon={RefreshCw} onClick={() => void openWorkspace()}>
+            重试
+          </Button>
         }
       />
     )
@@ -183,12 +174,11 @@ export default function StudentExperimentWorkspacePage() {
 
   if (!experiment || !instance) {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={LoaderCircle}
         spinning
         title="正在准备实验环境"
         description="第一次进入需要启动环境,通常十几秒。"
-        fullScreen={false}
       />
     )
   }
@@ -560,9 +550,11 @@ function ExperimentWorkbench({
               {progressError ? (
                 <div role="status" className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-on-dark-sub">
                   <span>{progressError}</span>
-                  <Button variant="on-dark" size="sm" leftIcon={RefreshCw} onClick={progress.data ? progressFeed.reconnect : progress.reload}>
-                    重新连接
-                  </Button>
+                  {progress.data ? (
+                    <Button variant="on-dark" size="sm" leftIcon={RefreshCw} onClick={progressFeed.reconnect}>重新连接</Button>
+                  ) : (
+                    <ResourceRetry resource={progress} variant="on-dark" size="sm">重新读取</ResourceRetry>
+                  )}
                 </div>
               ) : null}
             </div>
@@ -670,7 +662,7 @@ function ExperimentBrief({
                   onClick={() => onPickSandbox(sandbox.sandbox_id)}
                   aria-pressed={sandbox.sandbox_id === currentSandboxId}
                   className={
-                    'hit-target relative flex w-full flex-col rounded-md border px-3 py-2 text-left focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 ' +
+                    'hit-target relative flex w-full flex-col rounded-md border px-3 py-2 text-left focus-visible:-outline-offset-2 ' +
                     (sandbox.sandbox_id === currentSandboxId
                       ? 'border-accent bg-dark-elevated shadow-sm'
                       : 'border-dark-line bg-dark-surface hover:bg-dark-elevated')
@@ -696,7 +688,7 @@ function ExperimentBrief({
                 <button
                   type="button"
                   onClick={() => onOpenSimulation(sim)}
-                  className="hit-target flex w-full flex-col rounded-md border border-dark-line bg-dark-surface px-3 py-2 text-left hover:bg-dark-elevated focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
+                  className="hit-target flex w-full flex-col rounded-md border border-dark-line bg-dark-surface px-3 py-2 text-left hover:bg-dark-elevated focus-visible:-outline-offset-2"
                 >
                   <span className="truncate text-sm text-on-dark">{sim.component_id}</span>
                   <span className="truncate font-mono text-xs text-on-dark-sub">
@@ -785,7 +777,7 @@ function ReportModal({ instanceId, onClose, onSubmitted }: ReportModalProps) {
   const [progress, setProgress] = useState<number>()
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(
     useCallback(
       () => ({
         file: file ? null : '请选择实验报告文件',
@@ -795,7 +787,7 @@ function ReportModal({ instanceId, onClose, onSubmitted }: ReportModalProps) {
   )
 
   const submit = useCallback(async () => {
-    if (!validate() || !file) return
+    if (!validateSubmit() || !file) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -808,26 +800,24 @@ function ReportModal({ instanceId, onClose, onSubmitted }: ReportModalProps) {
       setWorking(false)
       setProgress(undefined)
     }
-  }, [file, instanceId, onSubmitted, validate])
+  }, [file, instanceId, onSubmitted, validateSubmit])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="xl">
-        <ModalHeader>
-          <ModalTitle>提交实验报告</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="xl">
+        <DialogHeader>
+          <DialogTitle>提交实验报告</DialogTitle>
+          <DialogDescription>
             选择 PDF、Markdown 或纯文本报告。提交后由老师批改,结果会显示在实验工作台。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-3">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-3">
           <FormField label="实验报告文件" htmlFor="report-file" required error={errors.file}>
             <input
-              id="report-file"
               ref={inputRef}
               type="file"
               accept=".pdf,.md,.markdown,.txt,application/pdf,text/markdown,text/plain"
               aria-label="选择实验报告文件"
-              aria-invalid={Boolean(errors.file)}
               onBlur={() => validate(['file'])}
               className="sr-only"
               onChange={(event) => {
@@ -836,38 +826,38 @@ function ReportModal({ instanceId, onClose, onSubmitted }: ReportModalProps) {
                 if (selected) setFile(selected)
               }}
             />
-            <div className="flex flex-wrap items-center gap-3">
-              <Button
-                type="button"
-                variant="outline"
-                leftIcon={FileUp}
-                aria-hidden="true"
-                tabIndex={-1}
-                onClick={() => inputRef.current?.click()}
-              >
-                {file ? '更换报告' : '选择报告'}
-              </Button>
-              <span role="status" className="min-w-0 text-sm text-ink-sub">
-                {progress !== undefined
-                  ? `已上传 ${progress}%`
-                  : file
-                    ? `${file.name} · ${formatFileSize(file.size)}`
-                    : ''}
-              </span>
-            </div>
           </FormField>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              type="button"
+              variant="outline"
+              leftIcon={FileUp}
+              aria-hidden="true"
+              tabIndex={-1}
+              onClick={() => inputRef.current?.click()}
+            >
+              {file ? '更换报告' : '选择报告'}
+            </Button>
+            <span role="status" className="min-w-0 text-sm text-ink-sub">
+              {progress !== undefined
+                ? `已上传 ${progress}%`
+                : file
+                  ? `${file.name} · ${formatFileSize(file.size)}`
+                  : ''}
+            </span>
+          </div>
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             继续做实验
           </Button>
           <Button variant="seal" leftIcon={Send} loading={working} onClick={() => void submit()}>
             提交报告
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

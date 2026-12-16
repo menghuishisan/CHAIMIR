@@ -160,11 +160,9 @@ export default function TeacherSimulationsPage() {
               </li>
             ))}
           </ul>
-          <div className="mt-4">
-            <Pagination page={packages.page} pageSize={packages.pageSize} total={packages.total} onPageChange={packages.setPage} />
-          </div>
         </>
       )}
+      <Pagination {...packages.pagination} className="mt-4" />
 
       {formTarget ? (
         <SimPackageFormModal

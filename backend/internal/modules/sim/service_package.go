@@ -8,17 +8,17 @@ import (
 	"strings"
 	"time"
 
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/pkg/logging"
 )
 
 // ListPackages 返回仿真包分页列表。
 // authorID > 0 时只返回该教师作者提交的包(教师维护自己的仿真场景),
 // 为 0 时返回全部符合状态过滤的包(学生与教师浏览可用场景)。
-func (s *Service) ListPackages(ctx context.Context, status int16, category, keyword string, authorID int64, page, size int) ([]SimPackageResponse, int64, int, int, map[string]map[string]int64, error) {
+func (s *Service) ListPackages(ctx context.Context, status int16, category, keyword string, authorID int64, page, size int) ([]SimPackageResponse, int64, int, int, pagex.Facets, error) {
 	page, size = pagex.Normalize(page, size)
 	limit, offset := pagex.LimitOffset(page, size)
 	var items []Package
@@ -69,7 +69,7 @@ func (s *Service) ListPackages(ctx context.Context, status int16, category, keyw
 	if err != nil {
 		return nil, 0, page, size, nil, err
 	}
-	return out, total, page, size, map[string]map[string]int64{"category": byCategory, "status": statusGroup}, nil
+	return out, total, page, size, pagex.Facets{"category": byCategory, "status": statusGroup}, nil
 }
 
 // ListPackageVersions 返回指定 code 的全部版本。
@@ -134,7 +134,7 @@ func (s *Service) SubmitPackage(ctx context.Context, tenantID, accountID int64, 
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		if _, err := tx.GetPackageByCodeVersion(ctx, pkg.Code, pkg.Version); err == nil {
 			return apperr.ErrSimPackageVersionConflict
-		} else if !db.IsNoRows(err) {
+		} else if !storeerr.IsMissing(err) {
 			return apperr.ErrSimPackageInvalid.WithCause(err)
 		}
 		created, err := tx.CreatePackage(ctx, pkg)
@@ -158,7 +158,7 @@ func (s *Service) SubmitPackage(ctx context.Context, tenantID, accountID int64, 
 		}
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, time.Duration(s.upload.CleanupTimeoutSeconds)*time.Second, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
+		err = storage.CompensateUpload(ctx, time.Duration(s.upload.CleanupTimeoutSeconds)*time.Second, err, errors.Is(err, storeerr.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 			return s.discardPackageBundle(ctx, tenantID, packageID, stored.ObjectRef)
 		})
 		return SimPackageSubmissionResponse{}, apperr.AsAppError(err)
@@ -227,7 +227,7 @@ func (s *Service) UpdatePackage(ctx context.Context, tenantID, accountID, packag
 		}
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, time.Duration(s.upload.CleanupTimeoutSeconds)*time.Second, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
+		err = storage.CompensateUpload(ctx, time.Duration(s.upload.CleanupTimeoutSeconds)*time.Second, err, errors.Is(err, storeerr.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 			return s.discardPackageBundle(ctx, tenantID, packageID, stored.ObjectRef)
 		})
 		return SimPackageSubmissionResponse{}, apperr.AsAppError(err)
@@ -245,7 +245,7 @@ func (s *Service) ensurePackageVersionAvailable(ctx context.Context, code, versi
 	return s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		if _, err := tx.GetPackageByCodeVersion(ctx, code, version); err == nil {
 			return apperr.ErrSimPackageVersionConflict
-		} else if !db.IsNoRows(err) {
+		} else if !storeerr.IsMissing(err) {
 			return apperr.ErrSimPackageInvalid.WithCause(err)
 		}
 		return nil

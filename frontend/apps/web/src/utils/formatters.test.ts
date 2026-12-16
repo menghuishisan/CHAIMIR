@@ -1,5 +1,6 @@
 // formatters.test.ts 验证截止类与发生类时间的用户向说法;「现在」固定,输入用本地时间构造,与运行机器的时区无关。
 import { test } from 'node:test'
+import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import {
   fileKindLabel,
@@ -18,9 +19,19 @@ test('自然日保持学期和统计所属日期，不接受时间戳或不存�
   assert.equal(formatCalendarDate('2027-01-16'), '2027/01/16')
   assert.equal(formatCalendarDate('2026-11-27'), '2026/11/27')
   assert.equal(formatCalendarDate('2024-02-29'), '2024/02/29')
+  assert.equal(formatCalendarDate('2011-12-30'), '2011/12/30')
   for (const value of ['2026-02-30', '2026-11-27T01:00:00Z', '', 'not-a-date']) {
     assert.equal(formatCalendarDate(value), '时间未知')
   }
+})
+
+test('整日被跳过时仍保留日历日期及实际日历天数差', () => {
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict'
+    import { formatCalendarDate, formatRelativeOccurrence } from ${JSON.stringify(new URL('./formatters.ts', import.meta.url).href)}
+    assert.equal(formatCalendarDate('2011-12-30'), '2011/12/30')
+    assert.equal(formatRelativeOccurrence('2011-12-29T12:00:00-10:00', new Date('2011-12-31T12:00:00+14:00')), '12月29日')
+  `], { env: { ...process.env, TZ: 'Pacific/Apia' } })
 })
 
 /** at 用本地时间构造接口返回的那种 ISO 时间串。 */

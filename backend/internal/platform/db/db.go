@@ -6,13 +6,16 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/pkg/logging"
 
 	"github.com/jackc/pgx/v5"
@@ -29,9 +32,6 @@ type DB struct {
 
 // TxFunc 是在事务内执行的函数签名。
 type TxFunc func(ctx context.Context, tx pgx.Tx) error
-
-// ErrCommitOutcomeUnknown marks a failed commit that may already have taken effect.
-var ErrCommitOutcomeUnknown = errors.New("数据库提交结果不明")
 
 // New 创建独立的应用池和特权池，并在启动阶段检查连通性。
 func New(ctx context.Context, cfg config.PostgresConfig) (*DB, error) {
@@ -100,11 +100,6 @@ func hasPrivilegedCredentials(cfg config.PrivilegedPostgresConfig) bool {
 	return strings.TrimSpace(cfg.PrivUser) != "" && strings.TrimSpace(cfg.PrivPassword) != ""
 }
 
-// IsNoRows 统一识别 pgx 未命中错误,供上层转换为业务错误码。
-func IsNoRows(err error) bool {
-	return errors.Is(err, pgx.ErrNoRows)
-}
-
 // IsUniqueViolation 统一识别 PostgreSQL 唯一约束冲突,供 repo 实现窄重试或业务错误映射。
 func IsUniqueViolation(err error) bool {
 	pgErr, ok := errors.AsType[*pgconn.PgError](err)
@@ -130,6 +125,48 @@ func (d *DB) Close() {
 	}
 }
 
+// WithMaintenanceNode reserves a process's Snowflake node in this database for the entire job.
+// A dedicated session keeps the lock out of the pool. Losing it cancels the job.
+func (d *DB) WithMaintenanceNode(ctx context.Context, nodeID int32, startupTimeout time.Duration, run func(context.Context) error) (resultErr error) {
+	acquireCtx, stop := context.WithTimeout(ctx, startupTimeout)
+	defer stop()
+	conn, err := pgx.ConnectConfig(acquireCtx, d.priv.Config().ConnConfig)
+	if err != nil {
+		return fmt.Errorf("连接运维节点锁失败: %w", err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), startupTimeout)
+		defer cancel()
+		resultErr = errors.Join(resultErr, conn.Close(closeCtx))
+	}()
+	var acquired bool
+	if err := conn.QueryRow(acquireCtx, "SELECT pg_try_advisory_lock(hashtext('chaimir.snowflake.maintenance'), $1::integer)", nodeID).Scan(&acquired); err != nil {
+		return fmt.Errorf("获取运维节点锁失败: %w", err)
+	}
+	if !acquired {
+		return fmt.Errorf("运维节点 %d 已有任务运行", nodeID)
+	}
+	stop()
+	taskCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// No LISTEN is registered on this session. A read ends on disconnect or cancellation.
+		_, err := conn.WaitForNotification(watchCtx)
+		if err != nil && watchCtx.Err() == nil {
+			cancel(fmt.Errorf("运维节点锁连接中断: %w", err))
+		}
+	}()
+	defer func() {
+		stopWatch()
+		<-done
+		resultErr = errors.Join(resultErr, context.Cause(taskCtx))
+	}()
+	return run(taskCtx)
+}
+
 // Ping 检查 app 池连通性。
 func (d *DB) Ping(ctx context.Context) error {
 	if d == nil || d.app == nil {
@@ -140,61 +177,66 @@ func (d *DB) Ping(ctx context.Context) error {
 
 // WithTenantTxID 用显式租户 ID 注入 RLS 会话变量后执行事务。
 func (d *DB) WithTenantTxID(ctx context.Context, tenantID int64, fn TxFunc) error {
-	if d == nil {
-		return fmt.Errorf("数据库未初始化")
-	}
-	if ctx == nil || fn == nil {
-		return fmt.Errorf("租户事务参数不完整")
-	}
 	if tenantID <= 0 {
 		return fmt.Errorf("tenant_id 必须大于 0")
 	}
-	notifications := []func(context.Context) error{}
-	err := runTx(ctx, d.app, func(ctx context.Context, tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", ids.Format(tenantID)); err != nil {
-			return fmt.Errorf("注入 app.tenant_id 失败: %w", err)
-		}
-		return fn(context.WithValue(ctx, transactionContextKey{}, transactionContext{database: d, tenantID: tenantID, tx: tx, notifications: &notifications}), tx)
-	})
-	if err != nil {
-		return err
+	return d.withAppTx(ctx, tenantID, pgx.ReadWrite, fn)
+}
+
+func (d *DB) withAppTx(ctx context.Context, tenantID int64, mode pgx.TxAccessMode, fn TxFunc) error {
+	if d == nil || fn == nil {
+		return fmt.Errorf("应用事务参数不完整")
 	}
-	notifyTenantCommit(ctx, tenantID, notifications)
-	return nil
+	current := &transactionContext{database: d, tenantID: tenantID, readOnly: mode == pgx.ReadOnly}
+	err := runTx(ctx, d.app, pgx.TxOptions{AccessMode: mode}, func(ctx context.Context, tx pgx.Tx) error {
+		if tenantID > 0 {
+			if _, err := tx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true)", ids.Format(tenantID)); err != nil {
+				return fmt.Errorf("注入 app.tenant_id 失败: %w", err)
+			}
+		}
+		current.tx = tx
+		return fn(context.WithValue(ctx, transactionContextKey{}, current), tx)
+	})
+	if err == nil && len(current.notifications) > 0 {
+		notifyTenantCommit(ctx, tenantID, current.notifications)
+	}
+	return err
 }
 
 // WithPlatformTx 以模块角色执行已获授权的平台操作，并允许同事务写入共享审计。
 func (d *DB) WithPlatformTx(ctx context.Context, module string, fn TxFunc) error {
-	return d.withRoleTx(ctx, module, func(ctx context.Context, tx pgx.Tx) error {
-		current := transactionContext{database: d, tx: tx}
-		return fn(context.WithValue(ctx, transactionContextKey{}, current), tx)
-	})
+	return d.withRoleTx(ctx, module, true, fn)
 }
 
 // WithPrivilegedModuleTx 以数据库维护角色强制模块表边界后执行跨租户事务。
 func (d *DB) WithPrivilegedModuleTx(ctx context.Context, module string, fn TxFunc) error {
-	return d.withRoleTx(ctx, module, fn)
+	return d.withRoleTx(ctx, module, false, fn)
 }
 
-func (d *DB) withRoleTx(ctx context.Context, module string, fn TxFunc) error {
+func (d *DB) withRoleTx(ctx context.Context, module string, platform bool, fn TxFunc) error {
 	if d == nil {
 		return fmt.Errorf("数据库未初始化")
 	}
 	if ctx == nil || fn == nil {
 		return fmt.Errorf("特权事务参数不完整")
 	}
-	policy, ok := MaintenancePolicyForModule(module)
+	role, ok := maintenanceRole(module)
 	if !ok {
 		return fmt.Errorf("模块维护特权事务拒绝未知模块: %q", strings.TrimSpace(module))
 	}
 	if d.priv == nil {
 		return fmt.Errorf("未配置特权连接(PG_PRIV_USER),无法执行模块维护任务")
 	}
-	return runTx(context.WithValue(ctx, transactionContextKey{}, maintenanceTransaction{}), d.priv, func(ctx context.Context, tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SET LOCAL ROLE "+pgx.Identifier{policy.Role}.Sanitize()); err != nil {
+	return runTx(ctx, d.priv, pgx.TxOptions{}, func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL ROLE "+pgx.Identifier{role}.Sanitize()); err != nil {
 			return fmt.Errorf("切换模块维护角色失败: %w", err)
 		}
-		return fn(ctx, tx)
+		// 维护操作遮蔽外层事务，只有平台操作允许显式借用。
+		var current *transactionContext
+		if platform {
+			current = &transactionContext{database: d, tx: tx}
+		}
+		return fn(context.WithValue(ctx, transactionContextKey{}, current), tx)
 	})
 }
 
@@ -255,7 +297,7 @@ func postgresURL(cfg config.PrivilegedPostgresConfig, user, password string) *ur
 	return &url.URL{
 		Scheme:   "postgres",
 		User:     url.UserPassword(user, password),
-		Host:     fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+		Host:     net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
 		Path:     cfg.Database,
 		RawQuery: url.Values{"sslmode": {cfg.SSLMode}}.Encode(),
 	}
@@ -277,7 +319,7 @@ func buildPoolConfig(cfg config.PrivilegedPostgresConfig, user, password string,
 }
 
 // runTx 统一开启、提交和回滚事务,并保留完整错误链。
-func runTx(ctx context.Context, pool *pgxpool.Pool, fn TxFunc) error {
+func runTx(ctx context.Context, pool *pgxpool.Pool, options pgx.TxOptions, fn TxFunc) (resultErr error) {
 	if ctx == nil {
 		return fmt.Errorf("事务上下文不能为空")
 	}
@@ -287,21 +329,22 @@ func runTx(ctx context.Context, pool *pgxpool.Pool, fn TxFunc) error {
 	if fn == nil {
 		return fmt.Errorf("事务函数不能为空")
 	}
-	tx, err := pool.Begin(ctx)
+	tx, err := pool.BeginTx(ctx, options)
 	if err != nil {
 		return fmt.Errorf("开启事务失败: %w", err)
 	}
 	// 回调可能被上层恢复或退出 goroutine，仍须归还连接；保留原有 panic。
 	defer func() {
 		if err := tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
-			logging.ErrorContext(ctx, "transaction exit rollback failed", err)
+			if resultErr == nil {
+				logging.ErrorContext(ctx, "transaction exit rollback failed", err)
+			} else {
+				resultErr = errors.Join(resultErr, fmt.Errorf("回滚失败: %w", err))
+			}
 		}
 	}()
 
 	if err := fn(ctx, tx); err != nil {
-		if rollbackErr := tx.Rollback(ctx); rollbackErr != nil {
-			return fmt.Errorf("事务执行失败: %w", errors.Join(err, fmt.Errorf("回滚失败: %w", rollbackErr)))
-		}
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -310,7 +353,7 @@ func runTx(ctx context.Context, pool *pgxpool.Pool, fn TxFunc) error {
 	if err := tx.Commit(ctx); err != nil {
 		// Commit may lose its acknowledgement after the server has committed.
 		if !errors.Is(err, pgx.ErrTxCommitRollback) {
-			return fmt.Errorf("提交事务失败: %w: %w", ErrCommitOutcomeUnknown, err)
+			return fmt.Errorf("提交事务失败: %w: %w", storeerr.ErrCommitOutcomeUnknown, err)
 		}
 		return fmt.Errorf("提交事务失败: %w", err)
 	}

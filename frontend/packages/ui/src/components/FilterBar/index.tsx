@@ -10,7 +10,6 @@
  * 于是在输入框里按回车就等于点按钮,不必每个页面自己再包一层 form。
  */
 import { useId, type ReactNode } from "react";
-import type { LucideIcon } from "lucide-react";
 import { Search } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { Button } from "../Button";
@@ -68,12 +67,8 @@ export interface FilterBarProps {
   onSubmit?: () => void;
   /** 提交按钮文案,默认「查询」 */
   submitLabel?: string;
-  /** 提交按钮图标,默认放大镜 */
-  submitIcon?: LucideIcon;
   /** 提交进行中 */
   submitting?: boolean;
-  /** 重置(可选):排在提交之后,由页面决定清掉哪些状态 */
-  onReset?: () => void;
   className?: string;
 }
 
@@ -89,31 +84,14 @@ export function FilterBar({
   children,
   onSubmit,
   submitLabel = "查询",
-  submitIcon = Search,
   submitting = false,
-  onReset,
   className,
 }: FilterBarProps) {
   const barClass = cn(BAR_LAYOUT, className);
-  const tail = (
-    <>
-      {onSubmit && (
-        <Button type="submit" variant="outline" leftIcon={submitIcon} loading={submitting}>
-          {submitLabel}
-        </Button>
-      )}
-      {onReset && (
-        <Button type="button" variant="ghost" onClick={onReset}>
-          重置筛选
-        </Button>
-      )}
-    </>
-  );
   if (!onSubmit) {
     return (
       <section aria-label={label} className={barClass}>
         {children}
-        {tail}
       </section>
     );
   }
@@ -123,11 +101,13 @@ export function FilterBar({
       className={barClass}
       onSubmit={(event) => {
         event.preventDefault();
-        onSubmit();
+        if (!submitting) onSubmit();
       }}
     >
       {children}
-      {tail}
+      <Button type="submit" variant="outline" leftIcon={Search} loading={submitting}>
+        {submitLabel}
+      </Button>
     </form>
   );
 }

@@ -9,27 +9,31 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
+	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/snowflake"
 	"chaimir/pkg/terminal"
 	"crypto/sha256"
 
+	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -60,6 +64,27 @@ func TestContestIdentityAndSettlementProjectAuthoritativeFacts(t *testing.T) {
 	}
 	if _, err := read(0); err == nil {
 		t.Fatal("settled match accepted an unresolved entry team")
+	}
+}
+
+func TestSubmissionScoresWaitForSettlement(t *testing.T) {
+	for _, passed := range []bool{true, false} {
+		task := contracts.JudgeTaskInfo{Status: contracts.JudgeTaskStatusDone, Result: contracts.JudgeTaskResult{Passed: passed, Score: 100, MaxScore: 100}}
+		sub := SolveSubmission{JudgeStatus: SolveSubmissionJudgeStatusPending}
+		if dto := submissionDTOFromModel(sub, task); dto.Score != nil || dto.Passed != passed {
+			t.Fatalf("pending judgement exposed a score: %+v", dto)
+		}
+		sub.JudgeStatus, sub.Passed = SolveSubmissionJudgeStatusDone, passed
+		if passed {
+			sub.Score = 90
+		}
+		if dto := submissionDTOFromModel(sub, task); dto.Score == nil || *dto.Score != sub.Score {
+			t.Fatalf("settled score replaced by judge output: %+v", dto)
+		}
+		task.Status = contracts.JudgeTaskStatusQueued
+		if dto := submissionDTOFromModel(sub, task); dto.Score != nil || dto.Passed {
+			t.Fatalf("rejudge exposed the old result: %+v", dto)
+		}
 	}
 }
 
@@ -117,145 +142,79 @@ func (s *battleBindingStore) FailBattleMatchStart(context.Context, int64, int64,
 }
 
 type battleBindingSandbox struct {
-	contracts.SandboxService
+	contracts.ContestSandboxService
 	restores int
 	recycled bool
 }
 
-type sandboxReadinessSequence struct {
-	contracts.SandboxService
-	states []contracts.SandboxInfo
-	calls  int
+type contestRecoverySandbox struct {
+	contracts.ContestSandboxService
+	err error
 }
 
-func (s *sandboxReadinessSequence) GetSandbox(context.Context, int64, int64) (contracts.SandboxInfo, error) {
-	index := min(s.calls, len(s.states)-1)
-	s.calls++
-	return s.states[index], nil
-}
-
-type sandboxReadinessOutcome struct {
-	info contracts.SandboxInfo
-	err  error
-}
-
-type sandboxReadinessOutcomes struct {
-	contracts.SandboxService
-	items []sandboxReadinessOutcome
-	calls int
-}
-
-func (s *sandboxReadinessOutcomes) GetSandbox(context.Context, int64, int64) (contracts.SandboxInfo, error) {
-	index := min(s.calls, len(s.items)-1)
-	s.calls++
-	item := s.items[index]
-	return item.info, item.err
-}
-
-func TestBattleAcceptsReadyPhaseWithoutInitialization(t *testing.T) {
-	sandbox := &sandboxReadinessSequence{states: []contracts.SandboxInfo{
-		{Status: contracts.SandboxStatusReady, Phase: contracts.SandboxPhaseReady},
-	}}
-	service := &Service{sandbox: sandbox, cfg: config.ContestConfig{
-		BattleSandboxReadyTimeoutSeconds: 1,
-		BattleSandboxReadyPollIntervalMs: 1,
-	}}
-	if err := service.waitSandboxReady(t.Context(), 5, 17); err != nil {
-		t.Fatalf("battle rejected a sandbox ready without initialization: %v", err)
+func (s contestRecoverySandbox) GetActiveSandboxLifecycle(_ context.Context, tenantID int64, sourceRef string) (contracts.SandboxLifecycle, error) {
+	if tenantID != 5 || sourceRef != "contest:2026:solve-env:21-1-9-example" {
+		return contracts.SandboxLifecycle{}, errors.New("unexpected recovery scope")
 	}
-	if sandbox.calls != 1 {
-		t.Fatalf("battle readiness did not use the committed M2 state: calls=%d", sandbox.calls)
-	}
+	return contracts.SandboxLifecycle{SandboxID: 17, Status: contracts.SandboxStatusReady}, s.err
 }
 
-func TestBattleWaitsUntilSandboxInitializationCompletes(t *testing.T) {
-	sandbox := &sandboxReadinessSequence{states: []contracts.SandboxInfo{
-		{Status: contracts.SandboxStatusRunning, Phase: contracts.SandboxPhaseInitializing},
-		{Status: contracts.SandboxStatusRunning, Phase: contracts.SandboxPhaseFullyReady},
-	}}
-	service := &Service{sandbox: sandbox, cfg: config.ContestConfig{
-		BattleSandboxReadyTimeoutSeconds: 1,
-		BattleSandboxReadyPollIntervalMs: 1,
-	}}
-	if err := service.waitSandboxReady(t.Context(), 5, 17); err != nil {
-		t.Fatalf("battle did not wait for initialization to complete: %v", err)
-	}
-	if sandbox.calls != 2 {
-		t.Fatalf("battle accepted a sandbox before initialization finished: calls=%d", sandbox.calls)
-	}
-}
-
-func TestBattleReadinessRetriesTransientReadDeadline(t *testing.T) {
-	sandbox := &sandboxReadinessOutcomes{items: []sandboxReadinessOutcome{
-		{err: context.DeadlineExceeded},
-		{info: contracts.SandboxInfo{Status: contracts.SandboxStatusReady, Phase: contracts.SandboxPhaseReady}},
-	}}
-	service := &Service{sandbox: sandbox, cfg: config.ContestConfig{
-		BattleSandboxReadyTimeoutSeconds: 1,
-		BattleSandboxReadyPollIntervalMs: 1,
-	}}
-	if err := service.waitSandboxReady(t.Context(), 5, 17); err != nil {
-		t.Fatalf("battle did not recover from a transient readiness read timeout: %v", err)
-	}
-	if sandbox.calls != 2 {
-		t.Fatalf("readiness did not retry exactly once before Ready: calls=%d", sandbox.calls)
-	}
-}
-
-func TestBattleReadinessPollBackoffResetsWhenLifecycleProgresses(t *testing.T) {
-	base := time.Second
-	for _, tc := range []struct {
-		name      string
-		current   time.Duration
-		progress  bool
-		wantDelay time.Duration
-	}{
-		{name: "state changed", current: 4 * time.Second, progress: true, wantDelay: time.Second},
-		{name: "first unchanged observation", current: time.Second, wantDelay: 2 * time.Second},
-		{name: "grows to cap", current: 4 * time.Second, wantDelay: 5 * time.Second},
-		{name: "stays at cap", current: 5 * time.Second, wantDelay: 5 * time.Second},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := nextSandboxReadinessPollInterval(base, tc.current, tc.progress); got != tc.wantDelay {
-				t.Fatalf("nextSandboxReadinessPollInterval()=%s, want %s", got, tc.wantDelay)
+func TestContestRetryRequiresSuccessfulLookupOrConfirmedAbsence(t *testing.T) {
+	env := contestEnvContext{OrganizerTenantID: 5, SourceRef: "contest:2026:solve-env:21-1-9-example"}
+	for _, failure := range []error{nil, apperr.ErrSandboxNotFound, context.DeadlineExceeded, apperr.ErrConflict} {
+		service := Service{sandbox: contestRecoverySandbox{err: failure}}
+		err := service.recycleFailedContestEnv(t.Context(), env)
+		if failure == nil || errors.Is(failure, apperr.ErrSandboxNotFound) {
+			if err != nil {
+				t.Fatalf("unexpected rejection %v", err)
 			}
-		})
+		} else if !errors.Is(err, apperr.ErrContestSandboxUnavailable) || !errors.Is(err, failure) {
+			t.Fatalf("lookup failure %v allowed another create or lost its cause: %v", failure, err)
+		}
 	}
 }
 
-func TestContestPrevalidationAcceptsUsableReadyPhase(t *testing.T) {
-	sandbox := &sandboxReadinessSequence{states: []contracts.SandboxInfo{
-		{Status: contracts.SandboxStatusReady, Phase: contracts.SandboxPhaseReady},
-	}}
-	service := &Service{sandbox: sandbox, cfg: config.ContestConfig{
-		BattleSandboxReadyTimeoutSeconds: 1,
-		BattleSandboxReadyPollIntervalMs: 1,
-	}}
-	if err := service.waitSandboxReady(t.Context(), 5, 17); err != nil {
-		t.Fatalf("contest prevalidation rejected a usable ready sandbox: %v", err)
-	}
-	if sandbox.calls != 1 {
-		t.Fatalf("prevalidation waited beyond its readiness contract: calls=%d", sandbox.calls)
+type contestReadySandbox struct {
+	contracts.ContestSandboxService
+	wait func(context.Context, int64, int64, time.Duration) error
+}
+
+func (s contestReadySandbox) WaitSandboxReady(ctx context.Context, tenantID, sandboxID int64, interval time.Duration) error {
+	return s.wait(ctx, tenantID, sandboxID, interval)
+}
+
+func TestContestWaitUsesBoundedSandboxReadiness(t *testing.T) {
+	for _, failure := range []error{nil, context.DeadlineExceeded, context.Canceled} {
+		called := false
+		sandbox := contestReadySandbox{wait: func(ctx context.Context, tenantID, sandboxID int64, interval time.Duration) error {
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > time.Second || interval != 25*time.Millisecond || tenantID != 5 || sandboxID != 17 {
+				t.Fatal("readiness did not preserve scope or wait budget")
+			}
+			called = true
+			return failure
+		}}
+		service := &Service{sandbox: sandbox, cfg: config.ContestConfig{BattleSandboxReadyTimeoutSeconds: 1, BattleSandboxReadyPollIntervalMs: 25}}
+		err := service.waitSandboxReady(t.Context(), 5, 17)
+		if !called || !errors.Is(err, failure) || (failure != nil && !errors.Is(err, apperr.ErrContestSandboxUnavailable)) {
+			t.Fatalf("wait returned %v for %v", err, failure)
+		}
 	}
 }
 
-func TestBattleReadinessTimeoutReportsLastObservedPhase(t *testing.T) {
-	sandbox := &sandboxReadinessSequence{states: []contracts.SandboxInfo{{
-		Status: contracts.SandboxStatusRunning, Phase: contracts.SandboxPhaseInitializing,
-	}}}
-	service := &Service{sandbox: sandbox, cfg: config.ContestConfig{
-		BattleSandboxReadyTimeoutSeconds: 1,
-		BattleSandboxReadyPollIntervalMs: 1,
-	}}
-	err := service.waitSandboxReady(t.Context(), 5, 17)
-	wantState := fmt.Sprintf("last_status=%d last_phase=%d", contracts.SandboxStatusRunning, contracts.SandboxPhaseInitializing)
-	appErr, ok := apperr.As(err)
-	var detail string
-	if ok && appErr.Unwrap() != nil {
-		detail = appErr.Unwrap().Error()
+func TestSandboxDetailWithoutToolsReturnsAnEmptyToolList(t *testing.T) {
+	data, err := json.Marshal(contestSandboxResponseFromInfo(contracts.SandboxInfo{SandboxID: 21, OwnerAccountID: 7}))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !errors.Is(err, apperr.ErrContestSandboxUnavailable) || !strings.Contains(detail, wantState) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("readiness timeout lost the last M2 lifecycle state: %v", err)
+	var response struct {
+		ToolAccess json.RawMessage `json:"tool_access"`
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		t.Fatal(err)
+	}
+	if string(response.ToolAccess) != "[]" {
+		t.Fatalf("tool_access = %s, want []", response.ToolAccess)
 	}
 }
 
@@ -285,8 +244,8 @@ func (*battleBindingSandbox) CreateSandbox(context.Context, contracts.SandboxCre
 	return contracts.SandboxInfo{SandboxID: 31}, nil
 }
 
-func (*battleBindingSandbox) GetSandbox(context.Context, int64, int64) (contracts.SandboxInfo, error) {
-	return contracts.SandboxInfo{Status: contracts.SandboxStatusReady, Phase: contracts.SandboxPhaseFullyReady}, nil
+func (*battleBindingSandbox) WaitSandboxReady(context.Context, int64, int64, time.Duration) error {
+	return nil
 }
 
 func (s *battleBindingSandbox) RestoreSandboxArchive(context.Context, contracts.SandboxArchiveRestoreRequest) error {
@@ -300,7 +259,7 @@ func (s *battleBindingSandbox) RecycleByScopeRef(context.Context, contracts.Sand
 }
 
 type battleBindingJudge struct {
-	contracts.JudgeService
+	contracts.ContestJudgeService
 	submit func(context.Context, contracts.JudgeSubmitRequest, func(context.Context, contracts.JudgeTaskInfo) error) (contracts.JudgeTaskInfo, error)
 }
 
@@ -338,8 +297,8 @@ func TestBattleJudgeBindingOwnsCompensationDecision(t *testing.T) {
 		{name: "lost lease with rollback error", leaseLost: true, rollback: rollbackErr, wantErr: rollbackErr},
 		{name: "binding write failed", writeErr: writeErr, wantErr: writeErr},
 		{name: "commit explicitly rolled back", commitErr: pgx.ErrTxCommitRollback, wantErr: pgx.ErrTxCommitRollback},
-		{name: "confirmation lost after commit", committed: true, commitErr: db.ErrCommitOutcomeUnknown, wantErr: db.ErrCommitOutcomeUnknown},
-		{name: "confirmation lost without commit", commitErr: db.ErrCommitOutcomeUnknown, wantErr: db.ErrCommitOutcomeUnknown},
+		{name: "confirmation lost after commit", committed: true, commitErr: storeerr.ErrCommitOutcomeUnknown, wantErr: storeerr.ErrCommitOutcomeUnknown},
+		{name: "confirmation lost without commit", commitErr: storeerr.ErrCommitOutcomeUnknown, wantErr: storeerr.ErrCommitOutcomeUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &battleBindingStore{problem: ContestProblem{ItemCode: "battle", ItemVersion: "1", CompositionDigest: digest, CompositionSnapshot: &snapshot}, leaseLost: tc.leaseLost, writeErr: tc.writeErr}
@@ -398,7 +357,8 @@ func (s terminalGrantStore) PrivilegedTx(ctx context.Context, fn func(context.Co
 }
 
 type terminalGrantSandbox struct {
-	contracts.SandboxService
+	proxy contracts.SandboxToolProxy
+	contracts.ContestSandboxService
 	calls               int
 	access              contracts.SandboxPrincipalRequest
 	toolCode, proxyPath string
@@ -410,10 +370,10 @@ func (s *terminalGrantSandbox) AttachSandboxTerminal(_ context.Context, access c
 	return nil
 }
 
-func (s *terminalGrantSandbox) ToolProxyTargetForPrincipal(_ context.Context, access contracts.SandboxPrincipalRequest, toolCode, proxyPath string) (*url.URL, error) {
+func (s *terminalGrantSandbox) ToolProxyTargetForPrincipal(_ context.Context, access contracts.SandboxPrincipalRequest, toolCode, proxyPath string) (contracts.SandboxToolProxy, error) {
 	s.calls++
 	s.access, s.toolCode, s.proxyPath = access, toolCode, proxyPath
-	return &url.URL{Scheme: "http", Host: "service-api.sandbox-4.svc.cluster.local:8000"}, nil
+	return s.proxy, nil
 }
 
 func TestContestToolProxyPassesPathAfterGrantChecks(t *testing.T) {
@@ -429,21 +389,92 @@ func TestContestToolProxyPassesPathAfterGrantChecks(t *testing.T) {
 			case "missing-capability":
 				current.Capabilities = nil
 			}
-			sandbox := &terminalGrantSandbox{}
+			sandbox := &terminalGrantSandbox{proxy: contracts.SandboxToolProxy{Target: &url.URL{Scheme: "http", Host: "service-api.sandbox-4.svc.cluster.local:8000"}}}
 			svc := &Service{store: terminalGrantStore{tx: terminalGrantTx{grant: current}}, sandbox: sandbox}
 			ctx := tenant.WithContext(context.Background(), tenant.Identity{TenantID: grant.MemberTenantID, AccountID: grant.MemberAccountID})
-			access, target, err := svc.ContestSandboxToolProxyTarget(ctx, 4, "browser", "/api/v2/blocks")
+			target, err := svc.ContestSandboxToolProxyTarget(ctx, 4, "browser", "/api/v2/blocks")
 			if mode != "active" {
 				if err == nil || sandbox.calls != 0 {
 					t.Fatalf("invalid grant reached M2: err=%v calls=%d", err, sandbox.calls)
 				}
 				return
 			}
-			if err != nil || target == nil || sandbox.calls != 1 || sandbox.toolCode != "browser" || sandbox.proxyPath != "/api/v2/blocks" || sandbox.access != access {
+			if err != nil || target.Target == nil || sandbox.calls != 1 || sandbox.toolCode != "browser" || sandbox.proxyPath != "/api/v2/blocks" || sandbox.access.Principal.AuthorizationID != grant.ID || sandbox.access.Principal.AuthorizationRevision != grant.GrantVersion || sandbox.access.TenantID != grant.TenantID || sandbox.access.SandboxID != grant.SandboxID {
 				t.Fatalf("proxy request lost its path or access: target=%v err=%v sandbox=%+v", target, err, sandbox)
 			}
 		})
 	}
+}
+
+func TestSuspectQueryRejectsInvalidParametersBeforeLookup(t *testing.T) {
+	router := gin.New()
+	router.GET("/contests/:id/cheat-suspects", contestAPI{}.listCheatSuspects)
+	for _, query := range []string{"", "problem_seq=0", "problem_seq=2147483648", "problem_seq=1&threshold=NaN", "problem_seq=1&threshold=Inf", "problem_seq=1&threshold=0", "problem_seq=1&threshold=1"} {
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/contests/4/cheat-suspects?"+query, nil))
+		var envelope struct{ Code string }
+		if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil || envelope.Code != apperr.ErrQueryParamInvalid.UserCode() {
+			t.Fatalf("query %q: %s", query, recorder.Body.String())
+		}
+	}
+}
+
+type proxySession struct{}
+
+func (proxySession) ValidateAccessSession(_ context.Context, id auth.SessionIdentity) error {
+	if id.TenantID != 5 || id.AccountID != 6 || id.SessionID != 7 {
+		return apperr.ErrUnauthorized
+	}
+	return nil
+}
+
+func TestContestToolProxyTicketAndSave(t *testing.T) {
+	const prefix = "/api/v1/contest/sandboxes/4/tools/browser"
+	const path = prefix + "/api/blocks?q=a%2Fb"
+	manager := auth.NewManager(config.AuthConfig{JWTSigningKey: strings.Repeat("k", 32), JWTIssuer: "test", AccessTTLMin: 5, PathTicketTTLSeconds: 60})
+	manager.SetSessionValidator(proxySession{})
+	ticket, _, err := manager.IssueBrowserAccessTicket(auth.SessionIdentity{TenantID: 5, AccountID: 6, SessionID: 7, Path: prefix})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := ContestAccessGrant{ID: 3, GrantVersion: 7, TenantID: 9, SandboxID: 4, SourceRef: "contest:2026:problem:2:team:5:0123456789abcdef", MemberTenantID: 5, MemberAccountID: 6, Status: contestAccessGrantActive, ExpiresAt: time.Now().Add(time.Hour), Capabilities: []string{contestSandboxCapabilityWebTools}}
+	var saves atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if saves.Load() != 1 || r.URL.RequestURI() != "/api/blocks?q=a%2Fb" || r.Header.Get("Cookie") != "" || r.Header.Get("X-Forwarded-Prefix") != prefix {
+			t.Error("unexpected proxy path, headers or initial save")
+		}
+		w.Header().Set("Location", "/next")
+		w.Header().Set("Set-Cookie", "local=one; Path=/; HttpOnly")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sandbox := &terminalGrantSandbox{proxy: contracts.SandboxToolProxy{Target: target, ScheduleSave: func(context.Context) { saves.Add(1) }}}
+	svc := &Service{store: terminalGrantStore{tx: terminalGrantTx{grant: grant}}, sandbox: sandbox}
+	router := gin.New()
+	router.GET("/api/v1/contest/sandboxes/:id/tools/:tool_code/*proxy_path", manager.BrowserAccessMiddleware(contracts.TenantModuleContest), (contestAPI{svc: svc, authn: manager}).contestSandboxToolProxy)
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path+"&ticket="+ticket, nil))
+	cookies := recorder.Result().Cookies()
+	if recorder.Code != http.StatusFound || recorder.Header().Get("Location") != path || len(cookies) != 1 || cookies[0].Path != prefix || !cookies[0].HttpOnly || saves.Load() != 0 {
+		t.Fatal("ticket exchange forwarded a request, scheduled a save, or lost its cookie scope")
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
+	req.AddCookie(cookies[0])
+	recorder = httptest.NewRecorder()
+	router.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusFound || recorder.Header().Get("Location") != prefix+"/next" || saves.Load() != 2 || sandbox.calls != 2 {
+		t.Fatalf("status=%d saves=%d target resolutions=%d", recorder.Code, saves.Load(), sandbox.calls)
+	}
+	for _, cookie := range recorder.Result().Cookies() {
+		if cookie.Name == "local" && cookie.Path == prefix && cookie.HttpOnly {
+			return
+		}
+	}
+	t.Fatal("missing scoped upstream cookie")
 }
 
 func TestContestTerminalRechecksGrantAfterSessionBinding(t *testing.T) {
@@ -558,7 +589,7 @@ func (s *replaySettlementStore) ClaimBattleMatchFinalization(context.Context, in
 }
 
 type replaySettlementJudge struct {
-	contracts.JudgeService
+	contracts.ContestJudgeService
 	task contracts.JudgeTaskInfo
 }
 
@@ -608,10 +639,10 @@ func TestBattleReplaySettlementOwnsCandidate(t *testing.T) {
 		{name: "confirmed adoption", commit: true},
 		{name: "explicit rollback", settleErr: pgx.ErrTxCommitRollback, wantDelete: true},
 		{name: "cancel before commit", cancel: true, wantDelete: true},
-		{name: "unknown committed", settleErr: db.ErrCommitOutcomeUnknown, commit: true},
-		{name: "unknown uncommitted", settleErr: db.ErrCommitOutcomeUnknown},
+		{name: "unknown committed", settleErr: storeerr.ErrCommitOutcomeUnknown, commit: true},
+		{name: "unknown uncommitted", settleErr: storeerr.ErrCommitOutcomeUnknown},
 		{name: "winner adopted other candidate", concurrentWinner: true, wantDelete: true},
-		{name: "winner with unrelated unknown commit", concurrentWinner: true, settleErr: db.ErrCommitOutcomeUnknown, wantDelete: true},
+		{name: "winner with unrelated unknown commit", concurrentWinner: true, settleErr: storeerr.ErrCommitOutcomeUnknown, wantDelete: true},
 		{name: "already registered", alreadyFinished: true},
 		{name: "already registered recheck failed", alreadyFinished: true, settleErr: rollback},
 		{name: "rank failure rolls back replay", rankErr: rollback, wantDelete: true},
@@ -706,7 +737,7 @@ func TestChainTargetSelectionUsesEnvironmentInstances(t *testing.T) {
 }
 
 type explicitChainSandbox struct {
-	contracts.SandboxService
+	contracts.ContestSandboxService
 	queries []contracts.SandboxChainQueryRequest
 }
 
@@ -834,7 +865,7 @@ func TestForkIdentityUsesDeclaredLinkSource(t *testing.T) {
 				case "conflicting":
 					candidate.Runtimes[1].Params["fork_chain_id"] = "2"
 				}
-				if err := bindVulnForkIdentity(&candidate, map[string]any{"fork_block": 12}); !errors.Is(err, errVulnForkInvalid) {
+				if err := bindVulnForkIdentity(&candidate, map[string]any{"fork_block": 12}); !errors.Is(err, apperr.ErrContestVulnForkInvalid) {
 					t.Fatalf("%s accepted: %v", mode, err)
 				}
 				if len(candidate.Runtimes[1].Params) != 1 && mode != "conflicting" || mode == "conflicting" && len(candidate.Runtimes[1].Params) != 2 {
@@ -861,6 +892,39 @@ func (m draftMaterialObjects) Put(_ context.Context, bucket, key string, r io.Re
 		m[bucket+"/"+key] = string(b)
 	}
 	return err
+}
+
+type draftSandboxMaterials struct {
+	objects draftMaterialObjects
+}
+
+func (m draftSandboxMaterials) PrepareSandboxPublicMaterials(_ context.Context, sourceTenantID, targetTenantID int64, refs []string) (map[string]string, error) {
+	out := make(map[string]string)
+	for _, source := range refs {
+		if _, ok := out[source]; ok {
+			continue
+		}
+		ref, err := storage.ParseObjectRef(source)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.Contains(ref.Key, "/sandbox/public-material") {
+			continue
+		}
+		data, ok := m.objects[ref.Bucket+"/"+ref.Key]
+		if !ok {
+			return nil, errors.New("missing material")
+		}
+		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(data)))
+		parts := strings.Split(ref.Key, "/")
+		if len(parts) < 5 || parts[0] != fmt.Sprint(sourceTenantID) || parts[3] != digest {
+			return nil, errors.New("invalid material digest")
+		}
+		target := fmt.Sprintf("%d/sandbox/public-material/%s/%s", targetTenantID, digest, parts[4])
+		m.objects[ref.Bucket+"/"+target] = data
+		out[source] = "s3://" + ref.Bucket + "/" + target
+	}
+	return out, nil
 }
 
 type materialDraftRepo struct {
@@ -896,7 +960,7 @@ func TestContestDraftKeepsMaterialAfterUploadExpiry(t *testing.T) {
 	staged := "attach/5/sandbox/public-material-upload/" + digest + "/archive.tar"
 	saved := strings.Replace(staged, "public-material-upload", "public-material", 1)
 	objects := draftMaterialObjects{staged: content}
-	svc := Service{ids: node, store: repo, audit: repo, draftStore: objects, codeBucket: "code", initArchiveMaxBytes: 128}
+	svc := Service{ids: node, store: repo, audit: repo, sandboxMaterials: draftSandboxMaterials{objects: objects}, codeBucket: "code", attachBucket: "attach"}
 	asset := map[string]any{"source_ref": "s3://" + staged, "expected_sha256": digest}
 	req := VulnProblemRequest{Title: "material", Level: VulnLevelA, RuntimeMode: VulnRuntimeIsolated, DraftBody: map[string]any{"composition": map[string]any{"init_assets": []any{asset}}}}
 	created, err := svc.CreateVulnProblem(ctx, req)
@@ -978,7 +1042,7 @@ func TestSourceSyncPersistsPublicMaterial(t *testing.T) {
 		"endpoint": "https://vuln.example.edu/cases", "mapping": map[string]any{"external_ref": "id", "title": "title", "draft_body": "body"},
 	}}}
 	objects := draftMaterialObjects{staged: "corrupt"}
-	svc := Service{store: store, audit: store, ids: node, draftStore: objects, codeBucket: "code", initArchiveMaxBytes: 128, cfg: config.ContestConfig{VulnSourceTimeoutSeconds: 2, VulnSourceMaxResponseBytes: 4096}}
+	svc := Service{store: store, audit: store, ids: node, sandboxMaterials: draftSandboxMaterials{objects: objects}, codeBucket: "code", attachBucket: "attach", cfg: config.ContestConfig{VulnSourceTimeoutSeconds: 2, VulnSourceMaxResponseBytes: 4096}}
 	ctx := tenant.WithContext(t.Context(), tenant.Identity{TenantID: 5, AccountID: 7})
 	if _, err := svc.SyncVulnSource(ctx, 13); !errors.Is(err, apperr.ErrContestVulnProblemInvalid) || store.synced || store.saves != 0 {
 		t.Fatalf("corrupt source material was accepted: %v", err)
@@ -1131,16 +1195,19 @@ func (tx *contestSafetyTx) RetryFailedContestSafetyNotifications(context.Context
 }
 
 type contestSafetyRoles struct {
-	contracts.IdentityService
+	contracts.TenantModuleChecker
 	admin bool
 }
 
-func (r contestSafetyRoles) HasRole(context.Context, int64, string) (bool, error) {
-	return r.admin, nil
+func (r contestSafetyRoles) AccountRoles(context.Context, int64) ([]string, error) {
+	if r.admin {
+		return []string{contracts.RoleSchoolAdmin}, nil
+	}
+	return nil, nil
 }
 
 type contestSafetySandbox struct {
-	contracts.SandboxService
+	contracts.ContestSandboxService
 	prepareErr, validateErr error
 }
 
@@ -1149,6 +1216,27 @@ func (s contestSafetySandbox) PrepareCompositions(context.Context, []string) err
 }
 func (s contestSafetySandbox) ValidateCompositionPublication(context.Context, int64, []string) error {
 	return s.validateErr
+}
+
+func TestExperimentImageRevocationIsAcknowledgedWithoutContestMutation(t *testing.T) {
+	store := &contestSafetyStore{state: contestSafetyState{contest: Contest{ID: 17, TenantID: 5, Status: ContestStatusRunning}}}
+	handle := handleSandboxImageRevokedEvent(&Service{store: store, audit: store})
+	event := contracts.SandboxImageRevokedEvent{TenantID: 5, SandboxID: 31, EventID: "41", Reason: "image_security_revoked",
+		SourceRef: "experiment:2026:instance:17", ScopeRef: "experiment:2026:instance:17:scope:32", RevokedAt: time.Now()}
+	deliver := func() error {
+		data, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return handle(t.Context(), data)
+	}
+	if err := deliver(); err != nil || store.state.contest.SafetyPaused || len(store.state.incidents) != 0 {
+		t.Fatalf("experiment revocation reached contest handling: %v %+v", err, store.state)
+	}
+	event.ScopeRef += ":"
+	if err := deliver(); !errors.Is(err, apperr.ErrContestEventPayloadInvalid) {
+		t.Fatalf("invalid scope was acknowledged: %v", err)
+	}
 }
 
 func TestContestSafetyPauseFreezesNoticesAtomically(t *testing.T) {
@@ -1400,7 +1488,7 @@ func (s *replayCleanupStore) CompleteBattleMatchFinalization(_ context.Context, 
 }
 
 type replayCleanupSandbox struct {
-	contracts.SandboxService
+	contracts.ContestSandboxService
 	recycle func(context.Context, contracts.SandboxRecycleRequest) error
 }
 
@@ -1526,12 +1614,12 @@ func (s *failedBattleStartExecutionSandbox) CreateSandbox(context.Context, contr
 	return contracts.SandboxInfo{SandboxID: 31}, nil
 }
 
-func (s *failedBattleStartExecutionSandbox) GetSandbox(context.Context, int64, int64) (contracts.SandboxInfo, error) {
+func (s *failedBattleStartExecutionSandbox) WaitSandboxReady(context.Context, int64, int64, time.Duration) error {
 	if s.cancelReadiness != nil {
 		s.cancelReadiness()
 		s.cancelReadiness = nil
 	}
-	return contracts.SandboxInfo{Status: contracts.SandboxStatusFailed}, nil
+	return errors.New("sandbox failed")
 }
 
 func (*failedBattleStartExecutionSandbox) RestoreSandboxArchive(context.Context, contracts.SandboxArchiveRestoreRequest) error {
@@ -1679,7 +1767,7 @@ func TestContestSafetyDeliveryRetainsFrozenRequestAcrossFailures(t *testing.T) {
 			case "ack then write failure":
 				store.completeErr, wantErr = failure, failure
 			case "ack then uncertain commit":
-				store.commitErr, wantErr = db.ErrCommitOutcomeUnknown, db.ErrCommitOutcomeUnknown
+				store.commitErr, wantErr = storeerr.ErrCommitOutcomeUnknown, storeerr.ErrCommitOutcomeUnknown
 			case "locked elsewhere":
 				store.skipped = true
 			case "invalid payload":

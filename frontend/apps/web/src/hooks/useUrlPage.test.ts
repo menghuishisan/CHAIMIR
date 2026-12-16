@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { MemoryRouter } from 'react-router'
+import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router'
+import { createSearchNavigation, SearchNavigationContext } from '../app/searchNavigation'
+import { writePage } from '../utils/urlQuery'
 import { useClientPagination, useConfirmedPage } from './useUrlPage'
 
 function renderPage(search: string, items: readonly string[] | null, size: number) {
@@ -10,7 +12,13 @@ function renderPage(search: string, items: readonly string[] | null, size: numbe
     const { page, total, pageItems } = useClientPagination(items, size)
     return createElement('p', null, `${page}:${total ?? 'unknown'}:${pageItems.join(',')}`)
   }
-  return renderToStaticMarkup(createElement(MemoryRouter, { initialEntries: [`/list?${search}`] }, createElement(Page)))
+  const router = createMemoryRouter([{ path: '/list', Component: Page }], { initialEntries: [`/list?${search}`] })
+  try {
+    return renderToStaticMarkup(createElement(SearchNavigationContext.Provider, { value: createSearchNavigation(router) },
+      createElement(RouterProvider, { router })))
+  } finally {
+    router.dispose()
+  }
 }
 
 test('a deep link selects the requested slice of the confirmed list', () => {
@@ -40,6 +48,64 @@ test('page correction uses the confirmed response range and actual page', () => 
       const page = useConfirmedPage(requested, () => {}, result)
       return createElement('p', null, page)
     }
-    assert.equal(renderToStaticMarkup(createElement(Page)), `<p>${expected}</p>`)
+    assert.equal(renderToStaticMarkup(createElement(MemoryRouter, null, createElement(Page))), `<p>${expected}</p>`)
   }
+})
+
+test('query edits from two lists are composed into one replace without dropping the hash or route state', async (t) => {
+  const router = createMemoryRouter([{ path: '/list' }], {
+    initialEntries: [{ pathname: '/list', search: '?q=chain&page=8&notice_page=7', hash: '#notice', state: { from: 'home' } }],
+  })
+  t.after(() => router.dispose())
+  const original = router.state.location
+  const originalState = original.state as unknown
+  const write = createSearchNavigation(router)
+  const committedSearches: string[] = []
+  t.after(router.subscribe(({ location }) => { committedSearches.push(location.search) }))
+  write(original, (params) => writePage(params, 'page', 1))
+  write(original, (params) => writePage(params, 'notice_page', 2))
+  await Promise.resolve()
+  assert.deepEqual(committedSearches, ['?q=chain&notice_page=2'])
+  assert.equal(router.state.location.hash, '#notice')
+  assert.deepEqual(router.state.location.state, originalState)
+  assert.equal(router.state.historyAction, 'REPLACE')
+
+  write(original, (params) => params.set('stale', '1'))
+  write(router.state.location, (params) => writePage(params, 'notice_page', 2))
+  await Promise.resolve()
+  assert.equal(committedSearches.length, 1)
+})
+
+test('a queued correction cannot interrupt a pending route loader or a rejected leave prompt', async (t) => {
+  let release!: () => void
+  const gate = new Promise<null>((resolve) => { release = () => resolve(null) })
+  const router = createMemoryRouter([
+    { path: '/list' },
+    { path: '/detail', loader: () => gate },
+  ], { initialEntries: ['/list?page=8'] })
+  t.after(() => { release(); router.dispose() })
+  const write = createSearchNavigation(router)
+  const origin = router.state.location
+  const correct = () => write(origin, (params) => writePage(params, 'page', 1))
+
+  router.getBlocker('unsaved', ({ nextLocation }) => nextLocation.pathname === '/detail')
+  await router.navigate('/detail')
+  const blocker = router.state.blockers.get('unsaved')
+  assert.equal(blocker?.state, 'blocked')
+  correct()
+  await Promise.resolve()
+  assert.equal(router.state.location.search, '?page=8')
+  assert.deepEqual(router.state.blockers.get('unsaved'), blocker)
+  router.deleteBlocker('unsaved')
+
+  correct()
+  const navigation = router.navigate('/detail')
+  await Promise.resolve()
+  correct()
+  await Promise.resolve()
+  assert.equal(router.state.navigation.location?.pathname, '/detail')
+  assert.equal(router.state.location.search, '?page=8')
+  release()
+  await navigation
+  assert.equal(router.state.location.pathname, '/detail')
 })

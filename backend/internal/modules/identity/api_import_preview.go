@@ -2,12 +2,24 @@
 package identity
 
 import (
+	"bytes"
+
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/response"
 	"github.com/gin-gonic/gin"
 )
+
+func writeImportTemplate(c *gin.Context, targetType int16) {
+	tpl, err := importTemplate(targetType, c.Query("format"))
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	httpx.WriteAttachment(c, tpl.FileName, tpl.ContentType, int64(len(tpl.Content)), bytes.NewReader(tpl.Content))
+}
 
 // registerImportPreviewRoutes复用租户角色鉴权,不为账号与组织各造恢复入口。
 func registerImportPreviewRoutes(r gin.IRouter, svc *Service, authn *auth.Manager) {
@@ -25,7 +37,7 @@ func (a accountAPI) listImportPreviews(c *gin.Context) {
 		target, ok = ImportTargetOrg, true
 	}
 	if !ok {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentityImportTypeInvalid)
+		response.Fail(c, apperr.ErrIdentityImportTypeInvalid)
 		return
 	}
 	page, size, ok := httpx.Page(c)

@@ -6,9 +6,9 @@ import (
 	"context"
 	"strings"
 
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 )
 
@@ -34,10 +34,10 @@ func (s *Service) Signup(ctx context.Context, contestID int64, req SignupRequest
 			return err
 		}
 		team, err = tx.GetTeamForAccount(ctx, organizerTenantID, contestID, id.TenantID, id.AccountID)
-		if err != nil && !db.IsNoRows(err) {
+		if err != nil && !storeerr.IsMissing(err) {
 			return err
 		}
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			name, err := validateTeamName(req.TeamName)
 			if err != nil {
 				return err
@@ -96,7 +96,7 @@ func (s *Service) JoinTeam(ctx context.Context, contestID int64, req JoinTeamReq
 		}
 		if _, err := tx.GetTeamForAccount(ctx, organizerTenantID, contestID, id.TenantID, id.AccountID); err == nil {
 			return apperr.ErrContestTeamInvalid
-		} else if !db.IsNoRows(err) {
+		} else if !storeerr.IsMissing(err) {
 			return err
 		}
 		team, err = tx.GetTeamByInviteCode(ctx, organizerTenantID, contestID, code)
@@ -106,7 +106,7 @@ func (s *Service) JoinTeam(ctx context.Context, contestID int64, req JoinTeamReq
 		if team.Status != TeamStatusBuilding {
 			return apperr.ErrContestTeamInvalid
 		}
-			if _, err = tx.AddTeamMember(ctx, TeamMember{TenantID: organizerTenantID, TeamID: team.ID, AccountID: id.AccountID, MemberTenantID: id.TenantID, IsLeader: false}); err != nil {
+		if _, err = tx.AddTeamMember(ctx, TeamMember{TenantID: organizerTenantID, TeamID: team.ID, AccountID: id.AccountID, MemberTenantID: id.TenantID, IsLeader: false}); err != nil {
 			return err
 		}
 		team, err = tx.GetTeam(ctx, organizerTenantID, team.ID)
@@ -189,7 +189,7 @@ func (s *Service) LockTeam(ctx context.Context, teamID int64) (TeamDTO, error) {
 func (s *Service) currentAccountTeam(ctx context.Context, tx TxStore, organizerTenantID, memberTenantID, contestID, accountID int64) (Team, error) {
 	team, err := tx.GetTeamForAccount(ctx, organizerTenantID, contestID, memberTenantID, accountID)
 	if err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return Team{}, apperr.ErrContestTeamNotFound
 		}
 		return Team{}, err

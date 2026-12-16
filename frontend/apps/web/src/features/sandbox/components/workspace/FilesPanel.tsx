@@ -1,13 +1,21 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react'
 import { RefreshCw, Save } from 'lucide-react'
-import type { SandboxFileEntry } from '@chaimir/api-client'
+import { ApiError, type SandboxFileEntry, type SandboxFileWriteResponse } from '@chaimir/api-client'
 import { mountCodeEditor, type DisposableHandle } from '@chaimir/ide'
 import {
-  Button, Modal, ModalContent, ModalDescription, ModalFooter, ModalHeader, ModalTitle,
-  toast, useMediaQuery, useWorkbenchShortcuts,
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  toast,
+  useMediaQuery,
+  useWorkbenchShortcuts,
 } from '@chaimir/ui'
 import { decodeUtf8Base64, encodeUtf8Base64 } from '../../../../utils/base64'
-import { userFacingErrorMessage } from '../../../../utils/userFacingError'
+import { errorDiagnostics, userFacingErrorMessage } from '../../../../utils/userFacingError'
 import type { SandboxWorkspaceApi, SandboxWorkspaceHandle } from './types'
 
 const FINE_POINTER_QUERY = '(any-pointer: fine)'
@@ -24,7 +32,7 @@ type FileSelection = Readonly<{ path: string }>
 interface FileDraft {
   selection: FileSelection
   content: string
-  revision: number
+  base: SandboxFileWriteResponse
 }
 
 // 按需读取单层目录，避免大工程递归请求整棵树。
@@ -40,6 +48,7 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
   const [confirmReload, setConfirmReload] = useState(false)
   const [panelError, setPanelError] = useState<string>()
   const [editorError, setEditorError] = useState<string>()
+  const [languageUnavailable, setLanguageUnavailable] = useState(false)
   // 触屏设备只读，避免编辑器的软键盘及输入法限制损坏文件。
   const editable = useMediaQuery(FINE_POINTER_QUERY)
 
@@ -112,7 +121,11 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
       }
       const nextContent = decodeUtf8Base64(file.content_base64)
       const nextSelection = { path: file.relative_path }
-      draftRef.current = { selection: nextSelection, content: nextContent, revision: file.workspace_revision }
+      draftRef.current = {
+        selection: nextSelection,
+        content: nextContent,
+        base: { workspace_revision: file.workspace_revision, content_sha256: file.content_sha256 },
+      }
       setSelection(nextSelection)
       markDirty(false)
     } catch (error) {
@@ -132,12 +145,18 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
     let mounted: DisposableHandle | undefined
     const ownsDraft = () => !lifetime.signal.aborted && draftRef.current === draft
     setEditorError(undefined)
+    setLanguageUnavailable(false)
 
     void mountCodeEditor(host, {
       path: draft.selection.path,
       value: draft.content,
       signal: lifetime.signal,
       readOnly: !editable,
+      onServiceError: (error) => {
+        if (!ownsDraft()) return
+        console.error('语言分析未能运行', errorDiagnostics(error))
+        setLanguageUnavailable(true)
+      },
       onChange: (value) => {
         if (!ownsDraft()) return
         draft.content = value
@@ -194,10 +213,11 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
         const written = await workspaceApi.writeFile(sandboxId, {
           relative_path: draft.selection.path,
           content_base64: encodeUtf8Base64(draft.content),
-          expected_revision: draft.revision,
+          expected_revision: draft.base.workspace_revision,
+          expected_content_sha256: draft.base.content_sha256,
         })
         if (!isCurrent()) return false
-        draft.revision = written.workspace_revision
+        draft.base = written
         markDirty(editVersionRef.current !== savedEditVersion)
       }
       if (dirtyRef.current) {
@@ -217,7 +237,11 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
       toast.success('工作区已保存')
       return true
     } catch (error) {
-      if (isCurrent()) setPanelError(userFacingErrorMessage(error, '保存没有成功,请稍后重试。'))
+      if (isCurrent()) {
+        setPanelError(error instanceof ApiError && error.code === '11006'
+          ? '工作区已更新，当前修改已保留。请先复制你的修改，再重新读取文件。'
+          : userFacingErrorMessage(error, '保存没有成功,请稍后重试。'))
+      }
       return false
     } finally {
       busyRef.current = false
@@ -277,7 +301,7 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
                       : void openFile(entry.relative_path)
                   }
                   className={
-                    'hit-target relative flex w-full items-center gap-2 truncate rounded-md px-2 py-1 text-left text-sm text-on-dark-sub hover:bg-dark-surface hover:text-on-dark focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2' +
+                    'hit-target relative flex w-full items-center gap-2 truncate rounded-md px-2 py-1 text-left text-sm text-on-dark-sub hover:bg-dark-surface hover:text-on-dark focus-visible:-outline-offset-2' +
                     (openPath === entry.relative_path ? ' bg-dark-surface text-on-dark' : '')
                   }
                 >
@@ -345,6 +369,12 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
           </p>
         ) : null}
 
+        {languageUnavailable ? (
+          <p role="status" className="shrink-0 px-3 py-2 text-xs text-on-dark-sub">
+            语言分析暂不可用，仍可编辑和保存。
+          </p>
+        ) : null}
+
         {editorError ? (
           <div role="alert" className="flex shrink-0 items-center gap-3 px-3 py-2">
             <p className="flex-1 text-sm text-on-dark-danger">{editorError}</p>
@@ -371,15 +401,15 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
           <div ref={editorHost} data-workbench-editor className="min-h-0 min-w-0 flex-1 overflow-hidden" />
         )}
       </div>
-      <Modal open={confirmReload} onOpenChange={setConfirmReload}>
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>放弃未写入的修改并重新读取？</ModalTitle>
-            <ModalDescription>
+      <Dialog open={confirmReload} onOpenChange={setConfirmReload}>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>放弃未写入的修改并重新读取？</DialogTitle>
+            <DialogDescription>
               请先复制需要保留的内容。成功读取后会用工作区里的文件替换当前编辑,读取失败则保留当前内容。
-            </ModalDescription>
-          </ModalHeader>
-          <ModalFooter>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
             <Button variant="outline" onClick={() => setConfirmReload(false)}>
               继续编辑
             </Button>
@@ -392,9 +422,9 @@ export function FilesPanel({ ref, sandboxId, workspaceApi, available }: FilesPan
             >
               放弃修改并重新读取
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

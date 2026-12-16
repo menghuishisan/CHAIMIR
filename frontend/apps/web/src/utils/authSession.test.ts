@@ -13,6 +13,8 @@ import {
   rememberCurrentEntryPath,
 } from './authSession'
 
+import { loginPathForPath } from './roleRouting'
+
 const destination = '/student/contests/55/join?view=team#invite'
 const storage = new Map<string, string>()
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
@@ -129,4 +131,13 @@ test('主动退出清除目标、凭据与改密状态', () => {
   assert.equal(isPasswordChangeRequired(), false)
   assert.equal(storage.size, 0)
   assert.equal(completeLogin(login), '/student/courses')
+})
+
+test('认证入口和回跳跟随路由器匹配路径', () => {
+  assert.equal(loginPathForPath('/PLATFORM-admin/schools'), '/auth/platform-login')
+  assert.equal(loginPathForPath('/platform-admin-snapshot'), '/auth/login')
+  const from = '/STUDENT/%63ontests/55?view=team'
+  setLocation(from)
+  rememberCurrentEntryPath()
+  assert.equal(completeLogin(login), from)
 })

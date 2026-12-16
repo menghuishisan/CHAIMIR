@@ -12,20 +12,21 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/workload"
 	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
+	"chaimir/pkg/limitio"
 	"chaimir/pkg/snowflake"
 	"chaimir/pkg/terminal"
 
@@ -34,6 +35,52 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+func TestSandboxExecOutputLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, stdout, stderr string
+		wantLimit            bool
+	}{
+		{"exact on both streams", "1234", "abcd", false},
+		{"overflow on stdout", "12345", "", true},
+		{"overflow on stderr", "", "abcde", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var late io.Writer
+			out, diagnostic, err := limitio.Capture(t.Context(), 4, func(ctx context.Context, stdout, stderr io.Writer) error {
+				late = stdout
+				_, _ = io.WriteString(stdout, tc.stdout)
+				_, _ = io.WriteString(stderr, tc.stderr)
+				if errors.Is(context.Cause(ctx), limitio.ErrLimitExceeded) != tc.wantLimit {
+					t.Fatalf("executor context cause = %v", context.Cause(ctx))
+				}
+				return nil // A transport can discard the stream copier's write error.
+			})
+			if string(out) != tc.stdout[:min(4, len(tc.stdout))] || string(diagnostic) != tc.stderr[:min(4, len(tc.stderr))] {
+				t.Fatalf("captured stdout=%q stderr=%q", out, diagnostic)
+			}
+			if tc.wantLimit {
+				if !errors.Is(err, limitio.ErrLimitExceeded) || !errors.Is(sandboxExecFailure(apperr.ErrInternal, err, diagnostic), apperr.ErrSandboxExecOutputLimitExceeded) {
+					t.Fatalf("expected sandbox output limit, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := io.WriteString(late, "late"); n != 0 || !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("late write = (%d, %v)", n, err)
+			}
+		})
+	}
+	parent, cancel := context.WithCancelCause(t.Context())
+	failure := errors.New("command failed")
+	_, _, err := limitio.Capture(parent, 4, func(context.Context, io.Writer, io.Writer) error {
+		cancel(context.DeadlineExceeded)
+		return failure
+	})
+	if !errors.Is(err, failure) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("command and cancellation causes = %v", err)
+	}
+}
+
 type terminalRecheckTx struct {
 	TxStore
 	sandbox                   Sandbox
@@ -41,6 +88,7 @@ type terminalRecheckTx struct {
 	image                     RuntimeImage
 	active                    int
 	activeAttempts            int
+	chainLocks                int
 	runtimeReads              int
 	leaseReleaseCalls         int
 	leaseReleaseSawReadyState bool
@@ -93,18 +141,23 @@ func (tx *terminalRecheckTx) GetRuntimeVerification(_ context.Context, runtimeID
 	}
 	return RuntimeVerification{RuntimeID: runtimeID, ImageID: imageID, ExecutionDigest: digest, SelftestStatus: tx.image.SelftestStatus}, nil
 }
-func (tx *terminalRecheckTx) LockSandboxChain(context.Context, int64, int64) error { return nil }
-func (tx *terminalRecheckTx) MarkSandboxActive(context.Context, int64, int64) (Sandbox, error) {
+func (tx *terminalRecheckTx) LockSandboxChain(context.Context, int64, int64) error {
+	tx.chainLocks++
+	return nil
+}
+func (tx *terminalRecheckTx) MarkSandboxActive(_ context.Context, sb Sandbox, accountID, expected int64) (int64, error) {
 	tx.activeAttempts++
+	if accountID != 0 && !sandboxAccountAuthorized(tx.sandbox, accountID) {
+		return 0, apperr.ErrSandboxOwnershipInvalid
+	}
+	if expected != 0 {
+		if tx.sandbox.WorkspaceRevision != expected {
+			return 0, apperr.ErrConflict
+		}
+		tx.sandbox.WorkspaceRevision++
+	}
 	tx.active++
 	tx.sandbox.Status = SandboxStatusRunning
-	return tx.sandbox, nil
-}
-func (tx *terminalRecheckTx) ClaimSandboxWorkspaceRevision(_ context.Context, _, _, expected int64) (int64, error) {
-	if tx.sandbox.WorkspaceRevision != expected {
-		return 0, apperr.ErrConflict
-	}
-	tx.sandbox.WorkspaceRevision++
 	return tx.sandbox.WorkspaceRevision, nil
 }
 
@@ -127,7 +180,7 @@ func (s terminalRecheckStore) PlatformTx(ctx context.Context, fn func(context.Co
 	return fn(ctx, s.tx)
 }
 
-type terminalRecheckIdentity struct{ contracts.IdentityService }
+type terminalRecheckIdentity struct{ contracts.AccountReader }
 
 func (terminalRecheckIdentity) RequireTenantModules(context.Context, int64, ...string) error {
 	return nil
@@ -135,6 +188,7 @@ func (terminalRecheckIdentity) RequireTenantModules(context.Context, int64, ...s
 
 type terminalRecheckOrchestrator struct {
 	Orchestrator
+	toolErr error
 	streams int
 	targets []string
 }
@@ -143,7 +197,9 @@ func (*terminalRecheckOrchestrator) CurrentPrepullTarget(context.Context) (Prepu
 	return testPrepullTarget(), nil
 }
 
-func (o *terminalRecheckOrchestrator) ToolReady(context.Context, Sandbox, Tool) error { return nil }
+func (o *terminalRecheckOrchestrator) ToolReady(context.Context, Sandbox, Tool) error {
+	return o.toolErr
+}
 func (o *terminalRecheckOrchestrator) ExecStream(_ context.Context, _, target string, _ []string, _ io.Reader, _ io.Writer, _ io.Writer, _ bool, _ terminal.SizeQueue) error {
 	o.streams++
 	o.targets = append(o.targets, target)
@@ -164,10 +220,6 @@ func terminalRecheckFixture(t *testing.T) (*Service, *terminalRecheckTx, contrac
 		Pods: []workload.PodSpec{{Name: "sandbox", Containers: []workload.ComponentSpec{
 			{Name: "runtime"}, {Name: "student"}, {Name: "init-script"},
 		}}},
-		WorkspaceOps: WorkspaceOps{ExecTarget: "sandbox/student", ScriptExecTarget: "sandbox/init-script",
-			RunScript: []string{"run"}, CleanWorkspace: []string{"clean"},
-			ReadFile: []string{"read"}, ListFiles: []string{"list"}, PackTar: []string{"pack"}, UnpackTar: []string{"unpack"}, Selftest: []string{"selftest"},
-			Terminal: []string{"terminal", "{workspace}"}, WriteFile: []string{"write-file", "{path}"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -211,6 +263,167 @@ func terminalRecheckFixture(t *testing.T) (*Service, *terminalRecheckTx, contrac
 	return svc, tx, access
 }
 
+func TestWorkspaceWebSocketOriginUsesTransportAndTrustedProxy(t *testing.T) {
+	policy := ws.NewOriginPolicy(nil, []string{"127.0.0.1"})
+	for _, tc := range []struct {
+		name, target, peer, origin string
+		forwarded                  []string
+		allowed                    bool
+	}{
+		{"direct TLS from proxy subnet", "https://school.example/ws", "127.0.0.1:1234", "https://school.example", nil, true},
+		{"direct TLS refuses HTTP origin", "https://school.example/ws", "127.0.0.1:1234", "http://school.example", nil, false},
+		{"TLS terminated at proxy", "http://school.example/ws", "127.0.0.1:1234", "https://school.example", []string{"https"}, true},
+		{"untrusted forwarded scheme", "http://school.example/ws", "192.0.2.1:1234", "https://school.example", []string{"https"}, false},
+		{"ambiguous forwarded scheme", "https://school.example/ws", "127.0.0.1:1234", "https://school.example", []string{"https", "http"}, false},
+		{"invalid forwarded scheme", "http://school.example/ws", "127.0.0.1:1234", "http://school.example", []string{"invalid"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			req.RemoteAddr = tc.peer
+			req.Header.Set("Origin", tc.origin)
+			for _, scheme := range tc.forwarded {
+				req.Header.Add("X-Forwarded-Proto", scheme)
+			}
+			if got := policy.Check(req); got != tc.allowed {
+				t.Fatalf("WebSocket origin accepted = %v, want %v", got, tc.allowed)
+			}
+		})
+	}
+}
+
+func TestWebSocketSubscriptionRegistration(t *testing.T) {
+	hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: time.Minute, WriteTimeout: time.Second, PingInterval: time.Minute / 2, ReadLimit: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		if err := hub.Serve(w, r, func(c *ws.Conn) error {
+			if err := c.Subscribe([]string{"a"}, "unbound"); err == nil || hub.Broadcast("a", []byte("unexpected")) != 0 {
+				return errors.New("unbound subscription was accepted")
+			}
+			if err := c.BindSession(c.Context(), ws.SessionKey{TenantID: 1, AccountID: 2}); err != nil {
+				return err
+			}
+			if err := c.Subscribe([]string{"a", " "}, "invalid"); err == nil || hub.Broadcast("a", []byte("unexpected")) != 0 {
+				return errors.New("partial subscription on invalid batch")
+			}
+			if err := c.Subscribe([]string{"a"}, make(chan int)); err == nil || hub.Broadcast("a", []byte("unexpected")) != 0 {
+				return errors.New("subscription despite encoding failure")
+			}
+			if err := c.Subscribe([]string{"a", "b", "a"}, "ready"); err != nil {
+				return err
+			}
+			for _, topic := range []string{"a", "b"} {
+				if n := hub.Broadcast(topic, []byte(`"`+topic+`"`)); n != 1 {
+					return fmt.Errorf("broadcast reached %d connections", n)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	}))
+	defer server.Close()
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ready", "a", "b"} {
+		var got string
+		if err := client.ReadJSON(&got); err != nil || got != want {
+			t.Fatalf("want %q, received %q, err %v", want, got, err)
+		}
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("subscription did not end")
+	}
+	if hub.Broadcast("a", nil) != 0 || hub.Broadcast("b", nil) != 0 {
+		t.Fatal("closed session still receiving broadcasts")
+	}
+}
+
+func TestWebSocketDrainBeforeBinding(t *testing.T) {
+	for _, interactive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interactive=%t", interactive), func(t *testing.T) {
+			hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{ReadTimeout: time.Minute, WriteTimeout: time.Second, PingInterval: time.Minute / 2, ReadLimit: 1024})
+			if err != nil {
+				t.Fatal(err)
+			}
+			serve := hub.Serve
+			if interactive {
+				serve = hub.ServeInteractive
+			}
+			entered := make(chan struct{}, 2)
+			finished := make(chan struct{}, 2)
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer func() { finished <- struct{}{} }()
+				err := serve(w, r, func(c *ws.Conn) error {
+					entered <- struct{}{}
+					select {
+					case <-c.Context().Done():
+						return c.Context().Err()
+					case <-release:
+						return context.Canceled
+					}
+				})
+				if err != nil {
+					http.Error(w, "draining", http.StatusServiceUnavailable)
+				}
+			}))
+			defer server.Close()
+			defer close(release)
+			dialer := websocket.Dialer{HandshakeTimeout: 2 * time.Second}
+			endpoint := "ws" + strings.TrimPrefix(server.URL, "http")
+			client, _, err := dialer.Dial(endpoint, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handler not entered")
+			}
+			if err := hub.CloseAll("server_draining"); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := client.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseGoingAway) {
+				t.Fatalf("unbound connection was not drained: %v", err)
+			}
+			select {
+			case <-finished:
+			case <-time.After(2 * time.Second):
+				t.Fatal("handler did not exit")
+			}
+			late, resp, err := dialer.Dial(endpoint, nil)
+			if late != nil {
+				late.Close()
+			}
+			if resp != nil {
+				defer resp.Body.Close()
+			}
+			if err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("late handshake was not rejected: %v", err)
+			}
+		})
+	}
+}
+
 func TestSandboxProgressRouteSendsAuthorizedTopicSnapshot(t *testing.T) {
 	for _, test := range []struct {
 		name      string
@@ -224,19 +437,19 @@ func TestSandboxProgressRouteSendsAuthorizedTopicSnapshot(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			svc, _, _ := terminalRecheckFixture(t)
 			hub, err := ws.NewHub(ws.NewOriginPolicy(nil, nil), ws.HubOptions{
-				ReadTimeout: time.Minute, WriteTimeout: time.Second, PingInterval: time.Minute, ReadLimit: 1024,
+				ReadTimeout: time.Minute, WriteTimeout: time.Second, PingInterval: time.Minute / 2, ReadLimit: 1024,
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			svc.wsHub = hub
+			svc.sessions = hub
 			router := gin.New()
 			router.Use(func(c *gin.Context) {
 				c.Request = c.Request.WithContext(tenant.WithContext(c.Request.Context(), tenant.Identity{
 					TenantID: 5, AccountID: test.accountID,
 				}))
 			})
-			(sandboxAPI{svc: svc}).registerInteractiveSocketRoutes(router.Group("/api/v1/sandbox"))
+			(sandboxAPI{svc: svc, hub: hub}).registerInteractiveSocketRoutes(router.Group("/api/v1/sandbox"))
 			server := httptest.NewServer(router)
 			defer server.Close()
 
@@ -274,6 +487,22 @@ func TestSandboxProgressRouteSendsAuthorizedTopicSnapshot(t *testing.T) {
 			if frame.Topic != "tenant:5:sandbox:4:progress" || frame.Payload.Phase != SandboxPhaseFullyReady ||
 				frame.Payload.Status != SandboxStatusIdle || frame.Payload.Stage == "" || frame.Payload.Message == "" {
 				t.Fatalf("invalid first progress snapshot: %s", raw)
+			}
+			const update = `{"progress":75}`
+			if hub.Broadcast(frame.Topic, []byte(update)) != 1 {
+				t.Fatal("progress update did not reach the registered connection")
+			}
+			if kind, message, err := client.ReadMessage(); err != nil || kind != websocket.TextMessage || string(message) != update {
+				t.Fatalf("progress update: %q, %v", message, err)
+			}
+			if err := hub.CloseSession(ws.SessionKey{TenantID: 5, AccountID: test.accountID, Scope: sandboxProgressSessionScope(4)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := client.ReadMessage(); !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+				t.Fatalf("expected revoked progress connection to close: %v", err)
+			}
+			if hub.Broadcast(frame.Topic, []byte(update)) != 0 {
+				t.Fatal("revoked connection retained a subscription")
 			}
 		})
 	}
@@ -395,7 +624,7 @@ func TestToolProxyValidatesTargetBeforeMarkingActive(t *testing.T) {
 			if principal {
 				_, err = svc.ToolProxyTargetForPrincipal(context.Background(), access, "checker", "/")
 			} else {
-				_, _, err = svc.ToolProxyTargetForOwner(context.Background(), 5, 6, 4, "checker", "/")
+				_, err = svc.ToolProxyTargetForOwner(context.Background(), 5, 6, 4, "checker", "/")
 			}
 			if (err == nil) != validRoute {
 				t.Fatalf("principal=%v validRoute=%v error=%v", principal, validRoute, err)
@@ -439,10 +668,54 @@ func proxyRouteFixture(t *testing.T, routes []workload.RouteSpec) (*Service, *te
 	return svc, tx, access
 }
 
+func TestToolObservationFailureClosesOnlyAffectedTool(t *testing.T) {
+	svc, tx, access := proxyRouteFixture(t, []workload.RouteSpec{{PathPrefix: "/", Service: "service-web", Port: "http"}})
+	o := svc.orchestrator.(*terminalRecheckOrchestrator)
+	snapshot, err := verifiedCompositionSnapshot(tx.sandbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int16{SandboxToolStatusReady, SandboxToolStatusUnknown, SandboxToolStatusReady} {
+		o.toolErr = nil
+		if want == SandboxToolStatusUnknown {
+			o.toolErr = errors.New("tool observation unavailable")
+		}
+		tools, err := svc.currentSandboxTools(t.Context(), tx.sandbox, snapshot)
+		if err != nil || len(tools) != 1 || tools[0].Status != want {
+			t.Fatalf("want status %d: tools=%v err=%v", want, tools, err)
+		}
+		if want == SandboxToolStatusUnknown {
+			_, err = svc.ToolProxyTargetForOwner(t.Context(), 5, 6, 4, "checker", "/")
+			if !errors.Is(err, apperr.ErrSandboxToolProxyUnavailable) {
+				t.Fatalf("owner proxy: %v", err)
+			}
+			_, err = svc.ToolProxyTargetForPrincipal(t.Context(), access, "checker", "/")
+			if !errors.Is(err, apperr.ErrSandboxToolProxyUnavailable) || tx.activeAttempts != 0 {
+				t.Fatalf("principal proxy: %v active=%d", err, tx.activeAttempts)
+			}
+		}
+	}
+	if _, err = svc.ToolProxyTargetForOwner(t.Context(), 5, 6, 4, "checker", "/"); err != nil || tx.active != 1 {
+		t.Fatalf("recovered proxy: %v active=%d", err, tx.active)
+	}
+}
+
+type proxySessionValidator struct{}
+
+func (proxySessionValidator) ValidateAccessSession(context.Context, auth.SessionIdentity) error {
+	return nil
+}
+
 func TestOwnerToolProxyUsesLongestDeclaredPath(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
-			t.Error("platform credentials reached the tool")
+		for _, key := range []string{
+			"Authorization", "Cookie", "Proxy-Authorization", "X-Api-Key", "X-CSRF-Token",
+			auth.ServiceNameHeader, auth.ServiceTenantHeader, auth.ServiceSourceRefHeader,
+			auth.ServiceTimestampHeader, auth.ServiceSignatureHeader,
+		} {
+			if value := r.Header.Get(key); value != "" {
+				t.Errorf("platform credential %s reached the tool", key)
+			}
 		}
 		if _, err := io.WriteString(w, r.Host+"|"+r.URL.RequestURI()); err != nil {
 			t.Error(err)
@@ -478,14 +751,28 @@ func TestOwnerToolProxyUsesLongestDeclaredPath(t *testing.T) {
 					slices.Reverse(routes)
 				}
 				svc, tx, _ := proxyRouteFixture(t, routes)
+				manager := auth.NewManager(config.AuthConfig{JWTSigningKey: strings.Repeat("k", 32), JWTIssuer: "test", AccessTTLMin: 5, PathTicketTTLSeconds: 60})
+				manager.SetSessionValidator(proxySessionValidator{})
+				accessToken, err := manager.IssueAccess(5, 6, 7, false)
+				if err != nil {
+					t.Fatal(err)
+				}
 				router := gin.New()
-				router.Any("/api/v1/sandbox/sandboxes/:id/tools/:tool_code/*proxy_path", (sandboxAPI{svc: svc}).toolProxy)
-				req := httptest.NewRequest(http.MethodGet, "/api/v1/sandbox/sandboxes/4/tools/checker"+tc.path+"?q=block%2Fone", nil)
-				req.Header.Set("Authorization", "must-stay-on-platform")
+				router.Any("/api/v1/sandbox/sandboxes/:id/tools/:tool_code/*proxy_path", manager.BrowserAccessMiddleware(), (sandboxAPI{svc: svc, authn: manager}).toolProxy)
+				req := httptest.NewRequest(http.MethodGet, "/api/v1/sandbox/sandboxes/4/tools/checker"+tc.path+"?q=block%2Fone&ticket=entry-only", nil)
+				req.Header.Set("Authorization", "Bearer "+accessToken)
 				req.Header.Set("Cookie", "platform=must-stay-on-platform")
+				req.Header.Set("Proxy-Authorization", "must-stay-on-platform")
+				req.Header.Set("X-Api-Key", "must-stay-on-platform")
+				req.Header.Set("X-CSRF-Token", "must-stay-on-platform")
+				req.Header.Set(auth.ServiceNameHeader, "must-stay-on-platform")
+				req.Header.Set(auth.ServiceTenantHeader, "5")
+				req.Header.Set(auth.ServiceSourceRefHeader, "MUST-STAY-ON-PLATFORM")
+				req.Header.Set(auth.ServiceTimestampHeader, "1")
+				req.Header.Set(auth.ServiceSignatureHeader, "must-stay-on-platform")
 				ctx, cancel := context.WithCancel(req.Context())
 				defer cancel()
-				req = req.WithContext(tenant.WithContext(ctx, tenant.Identity{TenantID: 5, AccountID: 6}))
+				req = req.WithContext(ctx)
 				response := httptest.NewRecorder()
 				router.ServeHTTP(response, req)
 				if tc.service == "" {
@@ -518,13 +805,14 @@ func TestToolProxyOwnerAndPrincipalUseSamePathRules(t *testing.T) {
 			t.Run(fmt.Sprintf("principal=%t,namespace=%s%s", principal, tc.namespace, tc.path), func(t *testing.T) {
 				svc, tx, access := proxyRouteFixture(t, []workload.RouteSpec{{PathPrefix: "/api", Service: "service-api", Port: "http"}})
 				tx.sandbox.Namespace = tc.namespace
-				var target *url.URL
+				var tool contracts.SandboxToolProxy
 				var err error
 				if principal {
-					target, err = svc.ToolProxyTargetForPrincipal(context.Background(), access, "checker", tc.path)
+					tool, err = svc.ToolProxyTargetForPrincipal(context.Background(), access, "checker", tc.path)
 				} else {
-					_, target, err = svc.ToolProxyTargetForOwner(context.Background(), 5, 6, 4, "checker", tc.path)
+					tool, err = svc.ToolProxyTargetForOwner(context.Background(), 5, 6, 4, "checker", tc.path)
 				}
+				target := tool.Target
 				if tc.service == "" {
 					if err == nil || target != nil || tx.active != 0 {
 						t.Fatalf("invalid target wrote activity: target=%v err=%v activity=%d", target, err, tx.active)
@@ -532,7 +820,7 @@ func TestToolProxyOwnerAndPrincipalUseSamePathRules(t *testing.T) {
 					return
 				}
 				want := "http://service-api.sandbox-4.svc.cluster.local:8000"
-				if err != nil || target == nil || target.String() != want || tx.active != 1 {
+				if err != nil || target == nil || tool.ScheduleSave == nil || target.String() != want || tx.active != 1 {
 					t.Fatalf("proxy target mismatch: target=%v err=%v activity=%d want=%s", target, err, tx.active, want)
 				}
 			})
@@ -640,13 +928,21 @@ func TestSandboxRevocationBroadcastSurvivesRequestCancellation(t *testing.T) {
 
 type workspaceWriteOrchestrator struct {
 	Orchestrator
+	onExec func()
+	stdin  []byte
+	target string
 	execs  int
 	err    error
 	stdout []byte
 }
 
-func (o *workspaceWriteOrchestrator) Exec(context.Context, string, string, []string, []byte, bool) ([]byte, []byte, error) {
+func (o *workspaceWriteOrchestrator) Exec(_ context.Context, _, target string, _ []string, stdin []byte, _ bool) ([]byte, []byte, error) {
+	o.stdin = stdin
+	o.target = target
 	o.execs++
+	if o.onExec != nil {
+		o.onExec()
+	}
 	return o.stdout, nil, o.err
 }
 
@@ -669,9 +965,9 @@ func TestWorkspaceWritesValidateAndRecordBeforeExec(t *testing.T) {
 			svc, tx, access := terminalRecheckFixture(t)
 			o := &workspaceWriteOrchestrator{err: tt.execErr}
 			svc.orchestrator = o
-			_, err := svc.PutSandboxFile(context.Background(), contracts.SandboxFileWriteRequest{
-				TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef,
-				RelativePath: "main.txt", ContentBase64: base64.StdEncoding.EncodeToString([]byte("new content")), ExpectedRevision: tt.expected,
+			content := base64.StdEncoding.EncodeToString([]byte("new content"))
+			_, err := svc.WriteSandboxFileForPrincipal(t.Context(), access, contracts.SandboxWorkspaceFileWrite{
+				RelativePath: "main.txt", ContentBase64: &content, ExpectedContentSHA256: new(string), ExpectedRevision: tt.expected,
 			})
 			if !errors.Is(err, tt.wantError) {
 				t.Fatalf("unexpected result: got=%v want=%v", err, tt.wantError)
@@ -680,6 +976,222 @@ func TestWorkspaceWritesValidateAndRecordBeforeExec(t *testing.T) {
 				t.Fatalf("execution/activity/revision mismatch: %d/%d/%d", o.execs, tx.active, tx.sandbox.WorkspaceRevision)
 			}
 		})
+	}
+}
+
+func TestWorkspaceWriteBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		valid      bool
+	}{
+		{"missing", `{"relative_path":"empty.txt","expected_content_sha256":"","expected_revision":1}`, false},
+		{"null", `{"relative_path":"empty.txt","expected_content_sha256":"","expected_revision":1,"content_base64":null}`, false},
+		{"unexpected access", `{"relative_path":"empty.txt","expected_content_sha256":"","expected_revision":1,"content_base64":"","access":{}}`, false},
+		{"missing precondition", `{"relative_path":"empty.txt","expected_revision":1,"content_base64":""}`, false},
+		{"invalid precondition", `{"relative_path":"empty.txt","expected_revision":1,"content_base64":"","expected_content_sha256":"new"}`, false},
+		{"query path only", `{"expected_revision":1,"content_base64":"","expected_content_sha256":""}`, false},
+		{"empty file", `{"relative_path":"empty.txt","expected_content_sha256":"","expected_revision":1,"content_base64":""}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, tx, _ := terminalRecheckFixture(t)
+			o := &workspaceWriteOrchestrator{}
+			svc.orchestrator = o
+			router := gin.New()
+			router.PUT("/sandboxes/:id/files", (sandboxAPI{svc: svc}).writeFile)
+			ctx := tenant.WithContext(t.Context(), tenant.Identity{TenantID: 5, AccountID: 6})
+			req := httptest.NewRequestWithContext(ctx, http.MethodPut, "/sandboxes/4/files?path=empty.txt", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
+			var result struct {
+				Code string
+				Data contracts.SandboxWorkspaceFileWritten
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if tc.valid {
+				if result.Code != apperr.CodeOK || result.Data.WorkspaceRevision != 2 || result.Data.ContentSHA256 != pkgcrypto.SHA256Hex(nil) || o.execs != 1 || tx.active != 1 {
+					t.Fatalf("empty file write: response=%s execs=%d active=%d", response.Body, o.execs, tx.active)
+				}
+			} else if result.Code != apperr.CodeSandboxFileWriteRequestInvalid || o.execs != 0 || tx.active != 0 || tx.sandbox.WorkspaceRevision != 1 {
+				t.Fatalf("invalid file write: response=%s execs=%d active=%d", response.Body, o.execs, tx.active)
+			}
+		})
+	}
+}
+
+func TestWorkspaceSaveFailureRollsBackActivityForEveryEntryPoint(t *testing.T) {
+	failure := errors.New("injected archive failure")
+	for _, entryPoint := range []string{"owner", "principal", "source"} {
+		t.Run(entryPoint, func(t *testing.T) {
+			svc, tx, access := terminalRecheckFixture(t)
+			svc.orchestrator = &workspaceWriteOrchestrator{err: failure}
+			var err error
+			switch entryPoint {
+			case "owner":
+				_, err = svc.SaveSandboxFilesForOwner(t.Context(), access.TenantID, 6, access.SandboxID)
+			case "principal":
+				_, err = svc.SaveSandboxFilesForPrincipal(t.Context(), access)
+			case "source":
+				_, err = svc.SaveSandboxFiles(t.Context(), contracts.SandboxSaveRequest{TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef})
+			}
+			if !errors.Is(err, apperr.ErrSandboxFilePersistFailed) || !errors.Is(err, failure) {
+				t.Fatalf("archive failure was not preserved: %v", err)
+			}
+			if tx.activeAttempts != 1 || tx.active != 0 || tx.sandbox.Status != SandboxStatusIdle {
+				t.Fatalf("failed save committed activity: attempts=%d active=%d status=%d", tx.activeAttempts, tx.active, tx.sandbox.Status)
+			}
+		})
+	}
+}
+
+func (tx *terminalRecheckTx) UpdateSandboxCode(_ context.Context, _, _ int64, key, hash string) error {
+	tx.sandbox.CodeStorageKey, tx.sandbox.CodeHash = key, hash
+	return nil
+}
+
+func (s *initArchiveStorage) Put(_ context.Context, _, _ string, r io.Reader, _ int64, _ string) error {
+	if s.err != nil {
+		return s.err
+	}
+	data, err := io.ReadAll(r)
+	s.data = data
+	return err
+}
+
+type revokeDuringModuleCheck struct {
+	contracts.AccountReader
+	tx *terminalRecheckTx
+}
+
+func (r revokeDuringModuleCheck) RequireTenantModules(context.Context, int64, ...string) error {
+	r.tx.sandbox.SharedAccountIDs = nil
+	return nil
+}
+
+func TestSandboxObservationRechecksSharedMemberAfterModuleCheck(t *testing.T) {
+	svc, tx, access := terminalRecheckFixture(t)
+	member := tx.sandbox.SharedAccountIDs[0]
+	svc.identity = revokeDuringModuleCheck{tx: tx}
+	svc.orchestrator = nil
+	_, err := svc.GetSandboxForOwner(t.Context(), access.TenantID, member, access.SandboxID)
+	if !errors.Is(err, apperr.ErrSandboxOwnershipInvalid) {
+		t.Fatalf("sandbox details after member removal: %v", err)
+	}
+	tx.sandbox.SharedAccountIDs = []int64{member}
+	topic, _, err := svc.ProgressSubscription(t.Context(), access.TenantID, member, access.SandboxID)
+	if !errors.Is(err, apperr.ErrSandboxOwnershipInvalid) || topic != "" {
+		t.Fatalf("progress after member removal: topic=%q err=%v", topic, err)
+	}
+}
+
+func TestWorkspaceRechecksMembershipAtActivation(t *testing.T) {
+	for _, operation := range []string{"read", "write", "list", "save", "terminal"} {
+		t.Run(operation, func(t *testing.T) {
+			svc, tx, access := terminalRecheckFixture(t)
+			tenantID, sandboxID := access.TenantID, access.SandboxID
+			member := tx.sandbox.SharedAccountIDs[0]
+			target, err := svc.TerminalTargetForOwner(t.Context(), tenantID, member, sandboxID, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc.identity = revokeDuringModuleCheck{tx: tx}
+			switch operation {
+			case "read":
+				_, err = svc.ReadSandboxFileForOwner(t.Context(), tenantID, member, sandboxID, "main.txt")
+			case "write":
+				content := ""
+				_, err = svc.PutSandboxFileForOwner(t.Context(), tenantID, member, sandboxID, contracts.SandboxWorkspaceFileWrite{RelativePath: "main.txt", ContentBase64: &content, ExpectedContentSHA256: new(string), ExpectedRevision: 1})
+			case "list":
+				_, err = svc.ListSandboxFilesForOwner(t.Context(), tenantID, member, sandboxID, ".")
+			case "save":
+				_, err = svc.SaveSandboxFilesForOwner(t.Context(), tenantID, member, sandboxID)
+			case "terminal":
+				err = svc.AttachTerminalForOwner(t.Context(), tenantID, member, target, nil, io.Discard, nil)
+			}
+			if !errors.Is(err, apperr.ErrSandboxOwnershipInvalid) || tx.activeAttempts != 1 || tx.active != 0 || tx.sandbox.WorkspaceRevision != 1 {
+				t.Fatalf("membership changed before activation: err=%v attempts=%d activity=%d revision=%d", err, tx.activeAttempts, tx.active, tx.sandbox.WorkspaceRevision)
+			}
+		})
+	}
+}
+
+func TestWorkspaceSaveDuringResourceLease(t *testing.T) {
+	svc, tx, access := terminalRecheckFixture(t)
+	tx.sandbox.resourceLeaseToken = "pause"
+	tx.sandbox.resourceLeaseUntil = time.Now().Add(time.Minute)
+	o := &workspaceWriteOrchestrator{stdout: initArchiveTar(t)}
+	svc.orchestrator, svc.objectStorage = o, &initArchiveStorage{}
+	_, err := svc.SaveSandboxFilesForOwner(t.Context(), access.TenantID, 6, access.SandboxID)
+	if !errors.Is(err, apperr.ErrSandboxStateInvalid) || o.execs != 0 || tx.activeAttempts != 0 {
+		t.Fatalf("ordinary save during pause: err=%v execs=%d active=%d", err, o.execs, tx.activeAttempts)
+	}
+	original := tx.sandbox
+	tx.sandbox.resourceLeaseToken = "recycle"
+	tx.sandbox.Status = SandboxStatusRecycling
+	if _, err := svc.saveSandboxFiles(t.Context(), original, saveBeforeRelease, 0); !errors.Is(err, apperr.ErrSandboxStateInvalid) || o.execs != 0 {
+		t.Fatalf("stale lease used for archive: err=%v execs=%d", err, o.execs)
+	}
+	if _, err := svc.saveSandboxFiles(t.Context(), tx.sandbox, saveBeforeRelease, 0); err != nil || o.execs != 1 || o.target != workspaceArchiveExecTarget(tx.sandbox) || tx.activeAttempts != 0 {
+		t.Fatalf("lease holder archive: err=%v execs=%d target=%s activity=%d", err, o.execs, o.target, tx.activeAttempts)
+	}
+}
+
+func TestWorkspacePendingSaveOnClose(t *testing.T) {
+	for _, scenario := range []string{"automatic", "explicit success", "upload failure", "later edit"} {
+		t.Run(scenario, func(t *testing.T) {
+			svc, tx, access := terminalRecheckFixture(t)
+			svc.saveTimers = make(map[int64]*time.Timer)
+			svc.cfg.FileSaveDebounceMs = 60_000
+			svc.cfg.ExecTimeoutSeconds = 2
+			o := &workspaceWriteOrchestrator{stdout: initArchiveTar(t)}
+			storage := &initArchiveStorage{}
+			svc.orchestrator, svc.objectStorage = o, storage
+			defer svc.Close()
+			svc.scheduleDebouncedSave(t.Context(), tx.sandbox.TenantID, tx.sandbox.ID)
+			wantExecs, wantActive := 1, 0
+			if scenario != "automatic" {
+				if scenario == "upload failure" {
+					storage.err = errors.New("upload failed")
+					wantExecs = 2
+				} else {
+					wantActive = 1
+				}
+				if scenario == "later edit" {
+					wantExecs = 2
+					o.onExec = func() { svc.scheduleDebouncedSave(t.Context(), tx.sandbox.TenantID, tx.sandbox.ID) }
+				}
+				saved, err := svc.SaveSandboxFilesForPrincipal(t.Context(), access)
+				if !errors.Is(err, storage.err) {
+					t.Fatalf("save error = %v", err)
+				}
+				if err != nil && (tx.sandbox.CodeStorageKey != "" || tx.sandbox.Status != SandboxStatusIdle) {
+					t.Fatal("failed upload committed activity or code reference")
+				}
+				if err == nil && (saved.WorkspaceRevision != tx.sandbox.WorkspaceRevision || saved.CodeHash != pkgcrypto.SHA256Hex(storage.data) || saved.CodeStorageKey != "s3://code/"+tx.sandbox.CodeStorageKey) {
+					t.Fatalf("saved revision or content mismatch: %+v", saved)
+				}
+				storage.err = nil
+			}
+			if err := svc.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if o.execs != wantExecs || tx.active != wantActive || tx.sandbox.CodeHash != pkgcrypto.SHA256Hex(o.stdout) {
+				t.Fatalf("archive executions=%d activity=%d hash=%s", o.execs, tx.active, tx.sandbox.CodeHash)
+			}
+		})
+	}
+}
+
+func TestWorkspaceListFailureRollsBackActivity(t *testing.T) {
+	failure := errors.New("injected list failure")
+	svc, tx, access := terminalRecheckFixture(t)
+	o := &workspaceWriteOrchestrator{err: failure}
+	svc.orchestrator = o
+	_, err := svc.ListSandboxFilesForPrincipal(t.Context(), access, ".")
+	if !errors.Is(err, failure) || o.execs != 1 || tx.active != 0 || tx.sandbox.Status != SandboxStatusIdle {
+		t.Fatalf("failed list committed activity: err=%v execs=%d active=%d status=%d", err, o.execs, tx.active, tx.sandbox.Status)
 	}
 }
 
@@ -869,7 +1381,7 @@ func TestTeacherCompositionRejectsUnownedInitAssetsBeforeFreezing(t *testing.T) 
 func initScriptWorkspace() workspaceExecution {
 	mount := true
 	return workspaceExecution{directory: "/workspace", ops: WorkspaceOps{
-		ExecTarget: "node/student", ScriptExecTarget: "node/worker", RunScript: []string{"run"}, CleanWorkspace: []string{"clean"},
+		ExecTarget: "node/student", ScriptExecTarget: "node/worker", RunScript: []string{"run"}, PrepareWorkspace: []string{"prepare"},
 		ReadFile: []string{"read"}, WriteFile: []string{"write"}, ListFiles: []string{"list"}, PackTar: []string{"pack"}, UnpackTar: []string{"unpack"}, Selftest: []string{"selftest"}, Terminal: []string{"terminal"},
 	}, pods: []workload.PodSpec{{Name: "node", Containers: []workload.ComponentSpec{{
 		Name: "worker", MountWorkspace: &mount, EphemeralMounts: []workload.EphemeralMountSpec{{Name: "tmp", MountPath: "/tmp"}},
@@ -877,22 +1389,9 @@ func initScriptWorkspace() workspaceExecution {
 }
 
 func TestWorkspaceWorkloadIsolationAndTopology(t *testing.T) {
-	workspace := NewWorkspaceWorkload("registry.example/workspace@sha256:" + strings.Repeat("a", 64))
-	adapter := AdapterSpec{
-		WorkspaceDir:     "/workspace",
-		VolumeDomains:    []VolumeDomainSpec{{Name: VolumeDomainWorkspace, MountPath: "/workspace"}},
-		RuntimeContainer: workload.ComponentSpec{Name: "chain"},
-		InfraSidecars:    workspace.Containers,
-		Pods:             []workload.PodSpec{{Name: "sandbox", Containers: []workload.ComponentSpec{{Name: "chain"}}}, workspace.Pod},
-		WorkspaceOps:     workspace.Ops,
-	}
-	if err := validatePodTopology(&adapter); err != nil {
-		t.Fatalf("generated workspace cannot enter the catalog: %v", err)
-	}
-	if err := validateWorkspaceOps(workspace.Ops); err != nil {
-		t.Fatal(err)
-	}
-	execution, err := workspaceExecutionFromAdapter(adapter)
+	spec := testWorkspace(t)
+	workspace := spec.Workload
+	execution, err := spec.execution()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -900,7 +1399,7 @@ func TestWorkspaceWorkloadIsolationAndTopology(t *testing.T) {
 		t.Fatalf("private initializer is unreachable: %q %v", target, err)
 	}
 	studentFound := false
-	for _, pod := range podTopologyForAdapter(adapter) {
+	for _, pod := range execution.pods {
 		for _, component := range pod.Containers {
 			if pod.Name+"/"+component.Name == workspace.Ops.ExecTarget {
 				studentFound = true
@@ -1007,13 +1506,15 @@ func TestWorkspacePlanSelectionIsExplicit(t *testing.T) {
 func TestWorkspaceSourceRejectsBeforeCatalogAccess(t *testing.T) {
 	for _, operation := range []string{"write", "restore", "exec"} {
 		t.Run(operation, func(t *testing.T) {
-			svc, tx, _ := terminalRecheckFixture(t)
+			svc, tx, access := terminalRecheckFixture(t)
 			source := "experiment:2026:instance:5"
+			access.SourceRef = source
+			access.Principal.SourceRef = source
 			var err error
 			switch operation {
 			case "write":
-				_, err = svc.PutSandboxFile(context.Background(), contracts.SandboxFileWriteRequest{
-					TenantID: 5, SandboxID: 4, SourceRef: source, ExpectedRevision: 1, RelativePath: "code.txt",
+				_, err = svc.WriteSandboxFileForPrincipal(t.Context(), access, contracts.SandboxWorkspaceFileWrite{
+					ContentBase64: new(string), ExpectedContentSHA256: new(string), ExpectedRevision: 1, RelativePath: "code.txt",
 				})
 			case "restore":
 				err = svc.RestoreSandboxArchive(context.Background(), contracts.SandboxArchiveRestoreRequest{
@@ -1252,6 +1753,54 @@ func freezeTestCapability(t *testing.T, tx *terminalRecheckTx, level int16, impl
 	tx.sandbox.CompositionSnapshot, err = json.Marshal(snapshot)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestChainRoutesRecheckMembershipBeforeExecution(t *testing.T) {
+	for _, tc := range []struct {
+		path, payload, expected string
+		locks                   int
+	}{
+		{"deploy", `{"contract_ref":"sample"}`, `{"contract_ref":"sample"}`, 1},
+		{"tx", `{"data":"0x1234","target_ref":"sample"}`, `{"data":"0x1234","target_ref":"sample"}`, 1},
+		{"query?runtime_instance=chain&target=chainId", "", `{"target":"chainId"}`, 0},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			s, tx, _ := terminalRecheckFixture(t)
+			adapter := tx.runtime.AdapterSpec
+			target := adapter.Pods[0].Name + "/runtime"
+			for name, spec := range map[string]*CapabilityCommandSpec{"deploy": &adapter.CapabilityCommands.Deploy, "tx": &adapter.CapabilityCommands.Tx, "query": &adapter.CapabilityCommands.Query} {
+				*spec = CapabilityCommandSpec{ExecTarget: target, Command: []string{"helper", name}, TimeoutSeconds: 1}
+			}
+			freezeTestCapability(t, tx, RuntimeAdapterLevelStandard, BuiltinExecCapability, "", adapter)
+			o := &workspaceWriteOrchestrator{stdout: []byte(`{"ok":true}`)}
+			s.orchestrator, s.capabilities = o, builtInChainCapabilities()
+			router := gin.New()
+			(sandboxAPI{svc: s}).registerChainRoutes(router)
+			send := func() string {
+				ctx := tenant.WithContext(t.Context(), tenant.Identity{TenantID: 5, AccountID: 7})
+				method, body := http.MethodGet, ""
+				if tc.payload != "" {
+					method, body = http.MethodPost, `{"runtime_instance":"chain","payload":`+tc.payload+`}`
+				}
+				req := httptest.NewRequestWithContext(ctx, method, "/sandboxes/4/chain/"+tc.path, strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, req)
+				var result struct{ Code string }
+				if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+					t.Fatal(err)
+				}
+				return result.Code
+			}
+			if code := send(); code != apperr.CodeOK || o.execs != 1 || o.target != target || string(o.stdin) != tc.expected || tx.chainLocks != tc.locks {
+				t.Fatalf("code=%s execs=%d target=%s stdin=%s locks=%d", code, o.execs, o.target, o.stdin, tx.chainLocks)
+			}
+			s.identity = revokeDuringModuleCheck{tx: tx}
+			if code := send(); code != apperr.CodeSandboxOwnershipInvalid || o.execs != 1 || tx.activeAttempts != 1 {
+				t.Fatalf("revoked member: code=%s execs=%d attempts=%d", code, o.execs, tx.activeAttempts)
+			}
+		})
 	}
 }
 
@@ -1530,17 +2079,17 @@ func TestWorkspaceFileConsumersRejectUnsafeFrozenTarget(t *testing.T) {
 			}
 			switch operation {
 			case "write":
-				_, err = svc.PutSandboxFile(context.Background(), contracts.SandboxFileWriteRequest{TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef, ExpectedRevision: 1, RelativePath: "code.txt"})
+				_, err = svc.WriteSandboxFileForPrincipal(t.Context(), access, contracts.SandboxWorkspaceFileWrite{ContentBase64: new(string), ExpectedContentSHA256: new(string), ExpectedRevision: 1, RelativePath: "code.txt"})
 			case "read":
-				_, err = svc.ReadSandboxFile(context.Background(), access.TenantID, access.SandboxID, "code.txt")
+				_, err = svc.ReadSandboxFileForPrincipal(t.Context(), access, "code.txt")
 			case "list":
-				_, err = svc.ListSandboxFiles(context.Background(), access.TenantID, access.SandboxID, ".")
+				_, err = svc.ListSandboxFilesForPrincipal(t.Context(), access, ".")
 			case "restore":
 				err = svc.RestoreSandboxArchive(context.Background(), contracts.SandboxArchiveRestoreRequest{TenantID: access.TenantID, SandboxID: access.SandboxID, SourceRef: access.SourceRef, ObjectRef: "code/9/input.tar"})
 			case "archive":
 				sb := tx.sandbox
 				sb.resourceLeaseToken = "archive-owner"
-				_, err = svc.persistSandboxFiles(context.Background(), sb)
+				_, err = svc.saveSandboxFiles(t.Context(), sb, saveBeforeRelease, 0)
 			}
 			if !errors.Is(err, apperr.ErrSandboxWorkspaceOpsInvalid) || o.execs != 0 || tx.active != 0 || tx.sandbox.WorkspaceRevision != 1 {
 				t.Fatalf("unsafe workspace produced side effects: err=%v execs=%d active=%d revision=%d", err, o.execs, tx.active, tx.sandbox.WorkspaceRevision)

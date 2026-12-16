@@ -1,5 +1,6 @@
 // auditFilters.test.ts 验证审计页地址里的起止日期换成查询时间:按本地时区取整天,颠倒时对调,格式不对的忽略。
 import { test } from 'node:test'
+import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { auditActionFilter, auditActorFilter, auditDayRange } from './auditFilters.ts'
 
@@ -30,6 +31,16 @@ test('开始晚于结束时对调', () => {
 test('格式不对或不存在的日期忽略', () => {
   assert.deepEqual(auditDayRange('2026/11/01', 'abc'), { from: '', to: '', params: {} })
   assert.deepEqual(auditDayRange('2026-02-30', '2026-13-01'), { from: '', to: '', params: {} })
+})
+
+test('本地查询忽略时区跳过的整日，保留另一端', () => {
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict'
+    import { auditDayRange } from ${JSON.stringify(new URL('./auditFilters.ts', import.meta.url).href)}
+    assert.deepEqual(auditDayRange('2011-12-30', '2011-12-29'), {
+      from: '', to: '2011-12-29', params: { to: '2011-12-30T09:59:59.999Z' },
+    })
+  `], { env: { ...process.env, TZ: 'Pacific/Apia' } })
 })
 
 test('动作参数只接受点分的小写标识', () => {

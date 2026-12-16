@@ -30,13 +30,13 @@ import {
   DescriptionList,
   FormField,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Progress,
@@ -49,7 +49,7 @@ import {
   type TableColumn,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
-import { ResourceState } from '../../../../components/ResourceState'
+import { ResourceError, ResourceState } from '../../../../components/ResourceState'
 import { locationLabel, useAsyncResource, usePageLocation } from '../../../../hooks'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import {
@@ -60,6 +60,7 @@ import {
 } from '../../../../utils/labels/sandbox'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { ONBOARDING_STEPS, runtimeOnboarding } from '../../runtimeOnboarding'
+import { useOrchestrationCatalog } from '../../useOrchestrationCatalog'
 import {
   runtimeContainerName,
   runtimeContainerPortCount,
@@ -111,6 +112,7 @@ function RuntimeDetail({
   runtime: ReturnType<typeof useAsyncResource<SandboxRuntime>>
   images: ReturnType<typeof useAsyncResource<SandboxRuntimeImage[]>>
 }) {
+  const catalog = useOrchestrationCatalog(runtime.refreshVersion)
   const [imageFormOpen, setImageFormOpen] = useState(false)
   const [configOpen, setConfigOpen] = useState(false)
   const reloadAll = () => {
@@ -133,14 +135,19 @@ function RuntimeDetail({
         }
       >
         {(data) => {
-          const imageList = images.data ?? []
+          const imageList = (images.data ?? []).filter((image) =>
+            image.runtime_id === data.id && image.execution_digest === data.execution_digest
+          )
+          const stale = images.status === 'success' && imageList.length !== images.data?.length
           const availableImages = imageList.filter(
             (item) => item.status === RuntimeImageStatus.AVAILABLE
           ).length
-          const imagesKnown = images.status === 'success' || images.status === 'empty'
+          const imagesKnown = !stale && (images.status === 'success' || images.status === 'empty')
           const progress = runtimeOnboarding({
             status: data.status,
             selftest: data.selftest_status,
+            currentImages: imageList,
+            catalogVersions: catalog.versions(data.code),
             availableImages: imagesKnown ? availableImages : undefined,
             disabledReason: runtimeDisabledReason(data.adapter_spec),
           })
@@ -178,6 +185,10 @@ function RuntimeDetail({
                 actions={primary}
               />
 
+              {stale ? (
+                <Callout tone="warning">镜像需要重新确认。<Button variant="ghost" onClick={reloadAll}>重新读取</Button></Callout>
+              ) : null}
+              {catalog.resource.status === 'error' ? <ResourceError resource={catalog.resource} surface="compact" /> : null}
               <OnboardingFlow
                 done={progress.done}
                 reason={progress.next}
@@ -193,9 +204,9 @@ function RuntimeDetail({
                 />
                 <div className="grid gap-6 lg:grid-cols-2">
                   <RuntimeImageSelftest
-                    key={data.execution_digest}
+                    key={`${data.id}:${data.execution_digest}`}
                     runtime={data}
-                    images={imageList}
+                    images={imagesKnown ? imageList : []}
                     onDone={reloadAll}
                   />
                   <ConfigCard runtime={data} onEdit={() => setConfigOpen(true)} />
@@ -409,71 +420,47 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
     }
   }
 
+  const imageStatus = (image: SandboxRuntimeImage) => (
+    <StatusIndicator
+      appearance="text"
+      tone={image.status === RuntimeImageStatus.AVAILABLE ? 'success' : 'neutral'}
+      label={runtimeImageStatusLabel(image.status)}
+    />
+  )
+  const imageSelftest = (image: SandboxRuntimeImage) => (
+    <StatusIndicator
+      appearance="text"
+      tone={runtimeSelftestStatusTone(image.selftest_status)}
+      label={runtimeSelftestStatusLabel(image.selftest_status)}
+    />
+  )
+  const disableAction = (image: SandboxRuntimeImage) =>
+    image.status === RuntimeImageStatus.AVAILABLE ? (
+      <Button
+        variant="ghost"
+        size="sm"
+        leftIcon={CircleSlash}
+        disabled={busyKey !== undefined}
+        onClick={() => setDisableTarget(image)}
+      >
+        下架
+      </Button>
+    ) : null
+
   const columns: TableColumn<SandboxRuntimeImage>[] = [
-    {
-      key: 'version',
-      header: '版本',
-      render: (image) => <span className="font-medium text-ink">{image.version}</span>,
-    },
+    { key: 'version', header: '版本' },
     {
       key: 'digest',
       header: '镜像摘要',
-      render: (image) => {
-        const digest = digestFromImageUrl(image.image_url)
-        return (
-          <span
-            className="block max-w-56 truncate font-mono text-xs text-ink-sub"
-            title={image.image_url}
-          >
-            {digest || '没有摘要'}
-          </span>
-        )
-      },
-    },
-    {
-      key: 'status',
-      header: '状态',
       render: (image) => (
-        <StatusIndicator
-          appearance="text"
-          tone={image.status === RuntimeImageStatus.AVAILABLE ? 'success' : 'neutral'}
-          label={runtimeImageStatusLabel(image.status)}
-        />
+        <span className="block max-w-56 truncate font-mono text-xs text-ink-sub" title={image.image_url}>
+          {digestFromImageUrl(image.image_url) || '没有摘要'}
+        </span>
       ),
     },
-    {
-      key: 'selftest',
-      header: '自检',
-      render: (image) => (
-        <StatusIndicator
-          appearance="text"
-          tone={runtimeSelftestStatusTone(image.selftest_status)}
-          label={runtimeSelftestStatusLabel(image.selftest_status)}
-        />
-      ),
-    },
-    {
-      key: 'actions',
-      header: <span className="sr-only">操作</span>,
-      align: 'right',
-      render: (image) => {
-        return (
-          <span className="flex items-center justify-end gap-1">
-            {image.status === RuntimeImageStatus.AVAILABLE ? (
-              <Button
-                variant="ghost"
-                size="sm"
-                leftIcon={CircleSlash}
-                disabled={busyKey !== undefined}
-                onClick={() => setDisableTarget(image)}
-              >
-                下架
-              </Button>
-            ) : null}
-          </span>
-        )
-      },
-    },
+    { key: 'status', header: '状态', render: imageStatus },
+    { key: 'selftest', header: '自检', render: imageSelftest },
+    { key: 'actions', header: <span className="sr-only">操作</span>, align: 'right', render: disableAction },
   ]
 
   return (
@@ -554,7 +541,16 @@ function ImagesSection({ runtimeId, images, onRegister, onChanged }: ImagesSecti
               data={list}
               rowKey={(item) => item.id}
               elevated={false}
-              className="whitespace-nowrap"
+              mobileCard={(image) => ({
+                title: <>版本 {image.version}</>,
+                meta: <>
+                  <span className="block font-mono text-xs" title={image.image_url}>
+                    {digestFromImageUrl(image.image_url) || '没有摘要'}
+                  </span>
+                  <span className="mt-1 flex flex-wrap gap-x-3 gap-y-1">{imageStatus(image)}{imageSelftest(image)}</span>
+                </>,
+                action: disableAction(image),
+              })}
             />
           )}
         </ResourceState>
@@ -606,10 +602,8 @@ function RuntimeImageSelftest({
   onDone: () => void
 }) {
   const [selectedId, setSelectedId] = useState<string>()
-  const image =
-    images.find((item) => item.id === selectedId) ??
-    images.find((item) => item.status === RuntimeImageStatus.AVAILABLE) ??
-    images[0]
+  const image = images.find((item) => item.id === selectedId)
+  const prompt = images.length ? '请选择要自检的镜像版本' : '请先登记镜像版本'
   return (
     <Card>
       <CardHeader title="镜像版本自检" />
@@ -620,18 +614,19 @@ function RuntimeImageSelftest({
             value={image?.id ?? ''}
             onValueChange={setSelectedId}
             options={images.map((item) => ({ value: item.id, label: item.version }))}
-            placeholder="先登记镜像版本"
+            disabled={!images.length}
+            placeholder={prompt}
           />
         </FormField>
         {image ? (
           <SelectedImageSelftest
-            key={image.id + runtime.execution_digest}
+            key={image.id}
             runtime={runtime}
             image={image}
             onDone={onDone}
           />
         ) : (
-          <p className="text-sm text-ink-sub">登记镜像后可对该版本执行自检。</p>
+          <p className="text-sm text-ink-sub">{prompt}。</p>
         )}
       </CardBody>
     </Card>
@@ -728,7 +723,7 @@ function SelftestCard({
             variant="outline"
             leftIcon={ShieldCheck}
             loading={working}
-            disabled={working || blockers.length > 0}
+            disabled={working || running || blockers.length > 0}
             onClick={onRun}
           >
             {failed || selftestStatus === RuntimeSelftestStatus.PASSED ? '重新自检' : '运行自检'}
@@ -820,49 +815,26 @@ function useRuntimeSelftest(
     onDone()
   }
 
-  const run = async () => {
+  const request = async (action: 'run' | 'load') => {
     if (actionInFlightRef.current) return
     actionInFlightRef.current = true
     setWorking(true)
     setActionError(undefined)
     try {
-      const status = await api.sandbox.runRuntimeSelftest(runtimeId, imageId)
-      if (
-        !mountedRef.current ||
-        status.image_id !== imageId ||
-        status.execution_digest !== executionDigest
-      )
+      const status = action === 'run'
+        ? await api.sandbox.runRuntimeSelftest(runtimeId, imageId)
+        : await api.sandbox.getRuntimeSelftest(runtimeId, imageId)
+      if (!mountedRef.current) return
+      if (status.runtime_id !== runtimeId || status.image_id !== imageId || status.execution_digest !== executionDigest) {
+        setResult(undefined)
+        setActionError('自检结果与当前运行时或镜像版本不一致，请刷新后重新选择。')
         return
-      setResult(status)
-      showSelftestResult(status.selftest_status)
-    } catch (error) {
-      if (mountedRef.current) {
-        setActionError(userFacingErrorMessage(error, '暂时无法确认自检结果,请稍后读取结果。'))
       }
-    } finally {
-      actionInFlightRef.current = false
-      if (mountedRef.current) setWorking(false)
-    }
-  }
-
-  const load = async () => {
-    if (actionInFlightRef.current) return
-    actionInFlightRef.current = true
-    setWorking(true)
-    setActionError(undefined)
-    try {
-      const status = await api.sandbox.getRuntimeSelftest(runtimeId, imageId)
-      if (
-        !mountedRef.current ||
-        status.image_id !== imageId ||
-        status.execution_digest !== executionDigest
-      )
-        return
       setResult(status)
-      if (status.selftest_status === RuntimeSelftestStatus.PENDING) {
+      if (status.detail.result === 'running' || status.selftest_status === RuntimeSelftestStatus.PENDING) {
         toast.info(
           status.detail.result === 'running'
-            ? '自检仍在进行,请稍后读取结果。'
+            ? '自检仍在进行，请稍后读取结果。'
             : '这个镜像版本还没有自检。'
         )
       } else {
@@ -870,7 +842,10 @@ function useRuntimeSelftest(
       }
     } catch (error) {
       if (mountedRef.current) {
-        setActionError(userFacingErrorMessage(error, '没能读到自检结果,请稍后重试。'))
+        const message = action === 'run'
+          ? '暂时无法确认自检结果，请稍后读取结果。'
+          : '没能读到自检结果，请稍后重试。'
+        setActionError(userFacingErrorMessage(error, message))
       }
     } finally {
       actionInFlightRef.current = false
@@ -878,7 +853,7 @@ function useRuntimeSelftest(
     }
   }
 
-  return { result, working, actionError, run, load }
+  return { result, working, actionError, run: () => request('run'), load: () => request('load') }
 }
 
 interface ImageFormModalProps {
@@ -895,22 +870,23 @@ function ImageFormModal({ runtimeId, onClose, onSaved }: ImageFormModalProps) {
 
   const digest = digestFromImageUrl(imageUrl)
 
-  const { errors, validate } = useFormValidation(() => ({
-    imageUrl: digest === '' ? '镜像地址要包含 @sha256 内容摘要' : null,
-    version: version.trim() === '' ? '请填写版本号' : null,
+  const { errors, validateSubmit, validationRef } = useFormValidation(() => ({
+    imageUrl: !digest ? '请填写带完整 SHA-256 摘要的镜像地址，最多 255 个字符' : null,
+    version: !version || version !== version.trim() || Array.from(version).length > 64 || /\p{Cc}/u.test(version)
+      ? '版本号应为 1 至 64 个字符，不能有首尾空白或控制字符'
+      : null,
   }))
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!validate()) return
+    if (!validateSubmit()) return
 
     setFormError(undefined)
     setWorking(true)
     try {
       await api.sandbox.registerRuntimeImage(runtimeId, {
         image_url: imageUrl.trim(),
-        version: version.trim(),
-        digest,
+        version,
       })
       toast.success('镜像版本已登记,接下来运行自检')
       onSaved()
@@ -927,16 +903,16 @@ function ImageFormModal({ runtimeId, onClose, onSaved }: ImageFormModalProps) {
   }
 
   return (
-    <Modal open onOpenChange={(open) => !open && !working && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>登记镜像版本</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>登记镜像版本</DialogTitle>
+          <DialogDescription>
             镜像要来自平台私有仓库,并且已经过签名验证与漏洞扫描,不满足的会被拒绝登记。
-          </ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField
               label="镜像地址"
               htmlFor="image-url"
@@ -949,7 +925,6 @@ function ImageFormModal({ runtimeId, onClose, onSaved }: ImageFormModalProps) {
                 className="font-mono text-sm"
                 value={imageUrl}
                 placeholder="仓库地址@sha256:内容摘要"
-                invalid={Boolean(errors.imageUrl)}
                 onChange={(event) => setImageUrl(event.target.value)}
               />
             </FormField>
@@ -967,23 +942,22 @@ function ImageFormModal({ runtimeId, onClose, onSaved }: ImageFormModalProps) {
                 id="image-version"
                 value={version}
                 placeholder="v1.14.0"
-                invalid={Boolean(errors.version)}
                 onChange={(event) => setVersion(event.target.value)}
               />
             </FormField>
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" disabled={working} onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               登记版本
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -1013,28 +987,28 @@ function DisableImageModal({ runtimeId, image, onClose, onDone }: DisableImageMo
   }
 
   return (
-    <Modal open onOpenChange={(open) => !open && !working && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>下架镜像版本 {image.version}</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>下架镜像版本 {image.version}</DialogTitle>
+          <DialogDescription>
             下架后不能被新组合选用。已发布组合仍按冻结版本核验安全证明,可继续启动或恢复。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-4">
           <p className="break-all font-mono text-xs text-ink-sub">{image.image_url}</p>
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" disabled={working} onClick={onClose}>
             取消
           </Button>
           <Button variant="danger" loading={working} onClick={() => void submit()}>
             确认下架
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -1042,9 +1016,8 @@ function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, milliseconds))
 }
 
-/** digestFromImageUrl 从带摘要的镜像地址里取出摘要,规则与后端 digestFromImageURL 一致。 */
 function digestFromImageUrl(imageUrl: string): string {
-  const parts = imageUrl.trim().split('@')
-  if (parts.length !== 2 || !parts[1].startsWith('sha256:')) return ''
-  return parts[1]
+  const url = imageUrl.trim()
+  if (Array.from(url).length > 255) return ''
+  return /^[^@\s]+@(sha256:[0-9a-f]{64})$/.exec(url)?.[1] ?? ''
 }

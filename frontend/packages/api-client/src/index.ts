@@ -1,29 +1,15 @@
 // @chaimir/api-client 主入口：集中导出后端模块 API、共享类型和统一客户端工厂。
 
 export { ApiClient, ApiError } from './client'
-export type { ApiConfig, ApiResponse, AttachmentResponse, TokenRefreshResponse } from './client'
+export { sandboxToolOrigin } from './toolProxyUrl'
+export type { ApiSession, AttachmentResponse } from './client'
 export * from './constants'
-
-// API 模块
-export { IdentityApi } from './modules/identity'
-export { ContentApi } from './modules/content'
-export { TeachingApi } from './modules/teaching'
-export { SandboxApi } from './modules/sandbox'
-export { JudgeApi } from './modules/judge'
-export { ExperimentApi } from './modules/experiment'
-export { ContestApi } from './modules/contest'
-export { AdminApi } from './modules/admin'
-export { NotifyApi } from './modules/notify'
-export { GradeApi } from './modules/grade'
-export { SimApi } from './modules/sim'
-export { StorageApi } from './modules/storage'
-export { TransferApi } from './modules/transfer'
 
 // 类型导出
 export type * from './types'
 
 // API 工厂：创建完整的 API 实例
-import { ApiClient, ApiConfig } from './client'
+import { ApiClient, type ApiSession } from './client'
 import { IdentityApi } from './modules/identity'
 import { ContentApi } from './modules/content'
 import { TeachingApi } from './modules/teaching'
@@ -38,13 +24,11 @@ import { SimApi } from './modules/sim'
 import { StorageApi } from './modules/storage'
 import { TransferApi } from './modules/transfer'
 
-export type ChaimirApi = ReturnType<typeof createApi>
-
 /**
  * createApi 使用同一个 ApiClient 实例装配所有前端可调用的后端模块。
  */
-export function createApi(config: ApiConfig) {
-  const client = new ApiClient(config)
+export function createApi(session?: ApiSession) {
+  const client = new ApiClient(session)
   const identity = new IdentityApi(client)
   const storage = new StorageApi(client)
 

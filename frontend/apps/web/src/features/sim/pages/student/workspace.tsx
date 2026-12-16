@@ -1,8 +1,9 @@
 // 仿真工作台按权威会话选择继续执行或只读回放。
 // 内置包在 Worker 执行，扩展包只在服务端隔离容器执行；页面只渲染数据帧。
 
+import { ResourceRetry } from '../../../../components/ResourceState'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useNavigate, useParams, useSearchParams } from 'react-router'
+import { useLocation, useParams } from 'react-router'
 import { Dices, LoaderCircle, Lock, Share2, TriangleAlert } from 'lucide-react'
 import {
   Badge,
@@ -22,10 +23,9 @@ import type {
 } from '@chaimir/sim-sdk'
 import type { SimReplay } from '@chaimir/api-client'
 import { api } from '../../../../app/api'
-import { AppStatusScreen } from '../../../../components/AppStatusScreen'
+import { ImmersiveStatusScreen } from '../../../../layouts/immersive/ImmersiveStatusScreen'
 import { useAsyncResource } from '../../../../hooks'
 import { errorDiagnostics } from '../../../../utils/userFacingError'
-import { useImmersive } from '../../../../layouts/immersive/context'
 import { moveCommand, replayMoves } from '../../replayMoves'
 import { createSimActionRecorder } from '../../actionRecorder'
 import { useSimPlayback } from '../../playback'
@@ -44,51 +44,32 @@ const DEFAULT_SEED = 1
  */
 export default function StudentSimWorkspacePage() {
   const { packageCode = '' } = useParams<{ packageCode: string }>()
-  const [searchParams] = useSearchParams()
-  const navigate = useNavigate()
-  const { exit: defaultExit } = useImmersive()
+  const searchParams = new URLSearchParams(useLocation().search)
 
   const version = searchParams.get('version') ?? ''
   const sessionId = searchParams.get('session') ?? undefined
-  const returnExperiment = searchParams.get('return_experiment') ?? ''
-  const returnInstance = searchParams.get('return_instance') ?? ''
-  const exit = useCallback(() => {
-    if (/^[1-9][0-9]*$/.test(returnExperiment) && /^[1-9][0-9]*$/.test(returnInstance)) {
-      navigate(`/student/experiments/${returnExperiment}/workspace?instance=${returnInstance}`)
-      return
-    }
-    defaultExit()
-  }, [defaultExit, navigate, returnExperiment, returnInstance])
 
   if (!sessionId && !isBuiltinSimulationCode(packageCode)) {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={Lock}
         title="这个场景要从课程里进入"
         description="它是本校自建的仿真场景,运行在学校的服务器上,需要由课程实验为你准备好推演环境。请在课程的实验任务里打开它。"
-        fullScreen={false}
-        actions={
-          <Button variant="on-dark" onClick={exit}>
-            返回仿真实验室
-          </Button>
-        }
       />
     )
   }
 
-  return <SimSession packageCode={packageCode} version={version} sessionId={sessionId} onExit={exit} />
+  return <SimSession packageCode={packageCode} version={version} sessionId={sessionId} />
 }
 
 interface SimSessionProps {
   packageCode: string
   version: string
   sessionId?: string
-  onExit: () => void
 }
 
 // 包版本、种子和已有动作由会话决定，不能用地址参数覆盖。
-function SimSession({ packageCode, version, sessionId, onExit }: SimSessionProps) {
-  const { title } = useImmersive()
+function SimSession({ packageCode, version, sessionId }: SimSessionProps) {
   const replay = useAsyncResource(
     () => (sessionId ? api.sim.getReplay(sessionId) : Promise.resolve(undefined)),
     [sessionId],
@@ -97,29 +78,19 @@ function SimSession({ packageCode, version, sessionId, onExit }: SimSessionProps
 
   if (sessionId && replay.status === 'loading') {
     return (
-      <AppStatusScreen icon={LoaderCircle} spinning title="正在恢复上次的推演" fullScreen={false} />
+      <ImmersiveStatusScreen icon={LoaderCircle} spinning title="正在恢复上次的推演" />
     )
   }
 
   if (sessionId && replay.status === 'error') {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={TriangleAlert}
         tone="danger"
         title="上次的推演没能恢复"
         description={replay.error?.message}
         traceId={replay.error?.traceId}
-        fullScreen={false}
-        actions={
-          <>
-            <Button variant="on-dark" onClick={replay.reload}>
-              重试
-            </Button>
-            <Button variant="on-dark" onClick={onExit}>
-              返回仿真实验室
-            </Button>
-          </>
-        }
+        actions={<ResourceRetry resource={replay} variant="on-dark">重试</ResourceRetry>}
       />
     )
   }
@@ -127,10 +98,10 @@ function SimSession({ packageCode, version, sessionId, onExit }: SimSessionProps
   const code = replay.data?.package_code ?? packageCode
   const selectedVersion = replay.data?.version ?? version
   if (sessionId && !isBuiltinSimulationCode(code)) {
-    return <IsolatedRuntime key={sessionId} version={selectedVersion} sessionId={sessionId} onExit={onExit} />
+    return <IsolatedRuntime key={sessionId} version={selectedVersion} sessionId={sessionId} />
   }
   if (replay.data?.read_only) {
-    return <SimReplayRuntime key={sessionId} replay={replay.data} title={title} onExit={onExit} />
+    return <SimReplayRuntime key={sessionId} replay={replay.data} />
   }
   return (
     <SimRuntime
@@ -139,7 +110,6 @@ function SimSession({ packageCode, version, sessionId, onExit }: SimSessionProps
       version={selectedVersion}
       sessionId={sessionId}
       restore={replay.data ?? undefined}
-      onExit={onExit}
     />
   )
 }
@@ -150,7 +120,6 @@ interface SimRuntimeProps {
   sessionId?: string
   /** 带会话时的服务端记录:据此恢复现场并续上上报序号 */
   restore?: SimReplay
-  onExit: () => void
 }
 
 /**
@@ -158,8 +127,7 @@ interface SimRuntimeProps {
  * 推演进度不另存一份:Worker 内的事件日志才是权威(snapshot.events),
  * 页面再记一个游标只会与后退、重播产生漂移。
  */
-function SimRuntime({ packageCode, version, sessionId, restore, onExit }: SimRuntimeProps) {
-  const { title } = useImmersive()
+function SimRuntime({ packageCode, version, sessionId, restore }: SimRuntimeProps) {
   const reducedMotion = useReducedMotion()
 
   // 带会话时随记录走(seed 决定这条过程),否则用默认随机条件
@@ -319,28 +287,21 @@ function SimRuntime({ packageCode, version, sessionId, restore, onExit }: SimRun
   // 运行环境装配失败时没有可看的画面,直接给出说明与唯一出口
   if (error && !client) {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={TriangleAlert}
         tone="danger"
         title="这个场景没能跑起来"
         description={error}
-        fullScreen={false}
-        actions={
-          <Button variant="on-dark" onClick={onExit}>
-            返回仿真实验室
-          </Button>
-        }
       />
     )
   }
 
   if (!client || !descriptor || !snapshot) {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={LoaderCircle}
         spinning
         title={restoreMoves.length ? '正在恢复上次的推演' : '正在装配仿真场景'}
-        fullScreen={false}
       />
     )
   }
@@ -348,11 +309,9 @@ function SimRuntime({ packageCode, version, sessionId, restore, onExit }: SimRun
   return (
     <>
       <SimRuntimeWorkbench
-        title={title}
         version={version}
         descriptor={descriptor}
         snapshot={snapshot}
-        onExit={onExit}
         action={sessionId ? <Button variant="primary" size="sm" leftIcon={Share2} onClick={() => setShareOpen(true)}>分享推演</Button> : undefined}
         titleExtra={
           <>
@@ -428,7 +387,6 @@ function SimRuntime({ packageCode, version, sessionId, restore, onExit }: SimRun
 interface IsolatedRuntimeProps {
   version: string
   sessionId: string
-  onExit: () => void
 }
 
 /**
@@ -438,8 +396,7 @@ interface IsolatedRuntimeProps {
  * 操作由服务端在执行成功后自行登记(前端不重复上报)、随机条件由会话决定(这里不能换)。
  * 舞台、面板与播放控制完全共用 —— 页面不为「跑在哪」写第二套渲染。
  */
-function IsolatedRuntime({ version, sessionId, onExit }: IsolatedRuntimeProps) {
-  const { title } = useImmersive()
+function IsolatedRuntime({ version, sessionId }: IsolatedRuntimeProps) {
   const reducedMotion = useReducedMotion()
   const [shareOpen, setShareOpen] = useState(false)
 
@@ -489,21 +446,15 @@ function IsolatedRuntime({ version, sessionId, onExit }: IsolatedRuntimeProps) {
   // 连接建立不起来时没有可看的画面,给出说明与两个出口
   if (stream.error && !snapshot) {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={TriangleAlert}
         tone="danger"
         title="没能连上服务器上的推演环境"
         description={stream.error}
-        fullScreen={false}
         actions={
-          <>
-            <Button variant="on-dark" onClick={stream.reconnect}>
-              重试
-            </Button>
-            <Button variant="on-dark" onClick={onExit}>
-              返回仿真实验室
-            </Button>
-          </>
+          <Button variant="on-dark" onClick={stream.reconnect}>
+            重试
+          </Button>
         }
       />
     )
@@ -511,12 +462,11 @@ function IsolatedRuntime({ version, sessionId, onExit }: IsolatedRuntimeProps) {
 
   if (!descriptor || !snapshot) {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={LoaderCircle}
         spinning
         title="正在准备服务器上的推演环境"
         description="学校自建场景在服务器的隔离环境里运行,首次进入需要等待环境就绪。"
-        fullScreen={false}
       />
     )
   }
@@ -524,11 +474,9 @@ function IsolatedRuntime({ version, sessionId, onExit }: IsolatedRuntimeProps) {
   return (
     <>
       <SimRuntimeWorkbench
-        title={title}
         version={version}
         descriptor={descriptor}
         snapshot={snapshot}
-        onExit={onExit}
         action={stream.readOnly ? undefined : <Button variant="primary" size="sm" leftIcon={Share2} onClick={() => setShareOpen(true)}>分享推演</Button>}
         titleExtra={stream.readOnly ? <Badge onDark tone="neutral">只读回放</Badge> : undefined}
         onSelectElement={stream.readOnly || stream.status !== 'open' || stream.error ? undefined : selectElement}

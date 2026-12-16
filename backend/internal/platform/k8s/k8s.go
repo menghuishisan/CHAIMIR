@@ -2,12 +2,14 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"strings"
 
 	"chaimir/internal/platform/config"
+	"chaimir/pkg/limitio"
 	"chaimir/pkg/terminal"
 
 	corev1 "k8s.io/api/core/v1"
@@ -89,16 +91,15 @@ func (c *Client) Healthz(ctx context.Context) error {
 	return nil
 }
 
-// Exec 在目标容器中执行命令并透传输入输出流,供受控运行引擎复用。
-func (c *Client) Exec(
-	ctx context.Context,
-	namespace, podName, container string,
-	command []string,
-	stdin io.Reader,
-	stdout, stderr io.Writer,
-	tty bool,
-) error {
-	return c.ExecStream(ctx, namespace, podName, container, command, stdin, stdout, stderr, tty, nil)
+// Exec 收集非交互命令的有界输出。nil 输入省略 stdin 流，非 nil 空输入发送 EOF。
+func (c *Client) Exec(ctx context.Context, namespace, podName, container string, command []string, input []byte, tty bool, maxOutputBytes int64) ([]byte, []byte, error) {
+	var stdin io.Reader
+	if input != nil {
+		stdin = bytes.NewReader(input)
+	}
+	return limitio.Capture(ctx, maxOutputBytes, func(ctx context.Context, stdout, stderr io.Writer) error {
+		return c.ExecStream(ctx, namespace, podName, container, command, stdin, stdout, stderr, tty, nil)
+	})
 }
 
 // ExecStream 在目标容器中执行命令并透传流,供交互式终端和非交互命令统一复用。

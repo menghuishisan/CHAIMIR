@@ -1,21 +1,10 @@
-// 学台区懒加载壳:本文件与 studentNavigation 同属一个打包块,
-// 只有通过 RoleGuard 的学生才会下载(铁律 2)。
-// 沉浸态(实验工作台/仿真推演/竞赛答题/对局回放)与 MainLayout 并列注册 ——
-// 并列而非嵌套,退出沉浸时才能回到本角色区而非站点根(审查 S1),
-// 退出目标已在 layouts/immersive/immersiveRoutes.ts 登记。
-// 并列的另一个后果是沉浸壳独占全屏:光面日常页在沉浸期间完全退场,不做覆盖层
-// (WorkbenchShell 使用契约:覆盖层的背景可被 Tab 穿透与滚动)。
-
 import { lazy } from 'react'
-import { Navigate, Route, Routes } from 'react-router'
-import { MainLayout } from '../../layouts/main/MainLayout'
+import { Navigate, Route, Routes, useLocation } from 'react-router'
+import { RoleLayout } from '../RoleLayout'
 import { ImmersiveLayout } from '../../layouts/immersive/ImmersiveLayout'
 import { RoleNotFoundPage } from '../../components/StatusPages'
 import { studentNavigation } from './studentNavigation'
-import { STUDENT_IMMERSIVE_ROUTES } from './studentImmersiveRoutes'
-import { useSession } from '../../components/RoleGuard/session'
 import { TenantModuleGuard } from '../../components/RoleGuard/TenantModuleGuard'
-import { availableRoleNavigation } from '../../layouts/main/navigation'
 
 /* 日常页:按侧栏入口与其深页组织,路径只存在于本打包块 */
 const StudentCoursesPage = lazy(() => import('../../features/teaching/pages/student/courses'))
@@ -47,7 +36,6 @@ const StudentAlertsPage = lazy(() => import('../../features/grade/pages/student/
 
 /* 共享入口:三端共用同一实现,各区只负责注册路由 */
 const NotificationInboxPage = lazy(() => import('../../features/notify/pages/inbox'))
-const TransferTasksPage = lazy(() => import('../../features/transfer/pages/tasks'))
 const ProfilePage = lazy(() => import('../../features/identity/pages/profile/profile'))
 
 /* 沉浸态路由各自分块，编辑器和终端由工作台按需装配。 */
@@ -65,64 +53,82 @@ const StudentContestReplayPage = lazy(() => import('../../features/contest/pages
  * 区内路径写在后代 Routes 里(父级以 /student/* 挂载),
  * 因此这些路径只存在于本块,不会进入入口包。
  */
+function StudentSimulationRoute() {
+  const search = new URLSearchParams(useLocation().search)
+  const experiment = search.get('return_experiment') ?? ''
+  const instance = search.get('return_instance') ?? ''
+  const fromExperiment = /^[1-9][0-9]*$/.test(experiment) && /^[1-9][0-9]*$/.test(instance)
+  return (
+    <ImmersiveLayout
+      title="仿真推演"
+      exitTo={fromExperiment ? `/student/experiments/${experiment}/workspace?instance=${instance}` : '/student/simulations'}
+      exitLabel={fromExperiment ? '返回实验' : '返回仿真实验室'}
+    >
+      <StudentSimWorkspacePage />
+    </ImmersiveLayout>
+  )
+}
+
 export default function StudentSection() {
-  const { me } = useSession()
-  const navigation = availableRoleNavigation(studentNavigation, me.enabled_modules)
   return (
     <TenantModuleGuard config={studentNavigation}>
-      <Routes>
-        <Route element={<MainLayout config={navigation} />}>
-          {/* 区根落到侧栏第一个功能页(FE-5:无仪表盘落地页) */}
-          <Route index element={<Navigate to={navigation.homePath} replace />} />
+      {(navigation) => (
+        <Routes>
+          <Route element={<RoleLayout config={navigation} />}>
+            {/* 区根落到侧栏第一个功能页(FE-5:无仪表盘落地页) */}
+            <Route index element={<Navigate to={navigation.homePath} replace />} />
 
-          <Route path="courses" element={<StudentCoursesPage />} />
-          <Route path="courses/:courseId" element={<StudentCourseDetailPage />} />
-          <Route path="courses/:courseId/lessons/:lessonId" element={<StudentLessonPage />} />
-          <Route
-            path="courses/:courseId/assignments/:assignmentId"
-            element={<StudentAssignmentPage />}
-          />
-          <Route
-            path="courses/:courseId/assignments/:assignmentId/submissions"
-            element={<StudentSubmissionsPage />}
-          />
+            <Route path="courses" element={<StudentCoursesPage />} />
+            <Route path="courses/:courseId" element={<StudentCourseDetailPage />} />
+            <Route path="courses/:courseId/lessons/:lessonId" element={<StudentLessonPage />} />
+            <Route
+              path="courses/:courseId/assignments/:assignmentId"
+              element={<StudentAssignmentPage />}
+            />
+            <Route
+              path="courses/:courseId/assignments/:assignmentId/submissions"
+              element={<StudentSubmissionsPage />}
+            />
 
-          <Route path="experiments" element={<StudentExperimentsPage />} />
-          <Route path="experiments/:experimentId" element={<StudentExperimentDetailPage />} />
+            <Route path="experiments" element={<StudentExperimentsPage />} />
+            <Route path="experiments/:experimentId" element={<StudentExperimentDetailPage />} />
 
-          <Route path="simulations" element={<StudentSimulationsPage />} />
+            <Route path="simulations" element={<StudentSimulationsPage />} />
 
-          <Route path="contests" element={<StudentContestsPage />} />
-          <Route path="contests/:contestId" element={<StudentContestDetailPage />} />
-          <Route path="contests/:contestId/join" element={<StudentContestJoinPage />} />
-          <Route path="records" element={<StudentRecordsPage />} />
+            <Route path="contests" element={<StudentContestsPage />} />
+            <Route path="contests/:contestId" element={<StudentContestDetailPage />} />
+            <Route path="contests/:contestId/join" element={<StudentContestJoinPage />} />
+            <Route path="records" element={<StudentRecordsPage />} />
 
-          <Route path="grades" element={<StudentGradesPage />} />
-          <Route path="alerts" element={<StudentAlertsPage />} />
+            <Route path="grades" element={<StudentGradesPage />} />
+            <Route path="alerts" element={<StudentAlertsPage />} />
 
-          {/* 顶栏派生的三条共享路径(壳层按 pathPrefix 推导,必须在此注册) */}
-          <Route path="notifications" element={<NotificationInboxPage />} />
-          <Route path="tasks" element={<TransferTasksPage />} />
-          <Route path="profile" element={<ProfilePage canChangePhone />} />
+            {/* 顶栏入口 */}
+            <Route path="notifications" element={<NotificationInboxPage />} />
+            <Route path="profile" element={<ProfilePage canChangePhone />} />
 
-          <Route path="*" element={<RoleNotFoundPage homePath={navigation.homePath} />} />
-        </Route>
+            <Route path="*" element={<RoleNotFoundPage homePath={navigation.homePath} />} />
+          </Route>
 
-        {/*
-          沉浸态与上面的 MainLayout 并列:同一个角色区内的第二个壳。
-          路径写全(不含角色前缀,父级已挂 /student/*),与 immersiveRoutes.ts 的登记逐字对应 ——
-          标题与退出目标由那份登记提供,工作台本身不推断自己该退到哪。
-        */}
-        <Route element={<ImmersiveLayout routes={STUDENT_IMMERSIVE_ROUTES} />}>
+          {/* 沉浸工作台独占视口，与日常壳并列。 */}
           <Route
             path="experiments/:experimentId/workspace"
-            element={<StudentExperimentWorkspacePage />}
+            element={<ImmersiveLayout title="实验工作台" exitTo=".." exitLabel="返回实验详情"><StudentExperimentWorkspacePage /></ImmersiveLayout>}
           />
-          <Route path="simulations/:packageCode/workspace" element={<StudentSimWorkspacePage />} />
-          <Route path="contests/:contestId/workspace" element={<StudentContestWorkspacePage />} />
-          <Route path="contests/:contestId/replay" element={<StudentContestReplayPage />} />
-        </Route>
-      </Routes>
+          <Route
+            path="simulations/:packageCode/workspace"
+            element={<StudentSimulationRoute />}
+          />
+          <Route
+            path="contests/:contestId/workspace"
+            element={<ImmersiveLayout title="竞赛对抗" exitTo=".." exitLabel="返回竞赛详情"><StudentContestWorkspacePage /></ImmersiveLayout>}
+          />
+          <Route
+            path="contests/:contestId/replay"
+            element={<ImmersiveLayout title="对局回放" exitTo=".." exitLabel="返回竞赛详情"><StudentContestReplayPage /></ImmersiveLayout>}
+          />
+        </Routes>
+      )}
     </TenantModuleGuard>
   )
 }

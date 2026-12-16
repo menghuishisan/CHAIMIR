@@ -1,3 +1,2 @@
-/** hooks 出口 */
-export { useMediaQuery } from "./useMediaQuery";
-export { useReducedMotion } from "./useReducedMotion";
+export { useLayoutPreference } from "./useLayoutPreference";
+export { useDesktopLayout, useMediaQuery, useReducedMotion } from "./useMediaQuery";

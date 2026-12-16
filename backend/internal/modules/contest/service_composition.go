@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 

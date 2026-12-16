@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 )
 
 // ComputeGPA 按等级映射和学分计算学分加权 GPA。

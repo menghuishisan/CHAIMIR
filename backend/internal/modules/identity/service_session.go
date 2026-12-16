@@ -5,10 +5,10 @@ import (
 	"context"
 	"net/http"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // ValidateAccessSession 校验 JWT 绑定的服务端会话仍有效,用于强制下线和单端登录即时生效。
@@ -74,7 +74,7 @@ func (s *Service) readTenantSession(ctx context.Context, id auth.SessionIdentity
 		tenant = tenantRow
 		return nil
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return AuthSession{}, apperr.ErrIdentitySessionInvalid
 		}
 		return AuthSession{}, apperr.ErrInternal.WithCause(err)
@@ -118,7 +118,7 @@ func (s *Service) validatePlatformAccessSession(ctx context.Context, id auth.Ses
 		admin = adminRow
 		return nil
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return apperr.ErrIdentitySessionInvalid
 		}
 		return apperr.ErrInternal.WithCause(err)

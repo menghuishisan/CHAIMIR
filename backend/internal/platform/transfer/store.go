@@ -7,185 +7,132 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/db"
-	"chaimir/internal/platform/intx"
-	"chaimir/internal/platform/timex"
+	"chaimir/internal/platform/pgtypex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/transfer/internal/sqlcgen"
-	"chaimir/pkg/apperr"
 
 	"github.com/jackc/pgx/v5"
 )
 
-// Store 描述统一导入导出中心可被服务层使用的持久化契约。
-type Store interface {
-	ListDueExports(context.Context, string, int32) ([]Task, error)
-	CountFailures(context.Context, contracts.AlertMetricQuery) (int64, error)
-	CreateTask(ctx context.Context, task Task) (Task, error)
-	GetTask(ctx context.Context, tenantID, taskID int64) (Task, error)
-	// ListTasks 在同一事务读取当前页与总数。
-	ListTasks(ctx context.Context, query ListTasksQuery) ([]Task, int64, error)
-	ClaimTask(ctx context.Context, tenantID, taskID int64, leaseToken string, leaseDuration time.Duration) (Task, error)
-	RenewTaskLease(ctx context.Context, tenantID, taskID int64, leaseToken string, leaseDuration time.Duration) (bool, error)
-	completeTask(ctx context.Context, task Task, artifact Artifact) (Task, error)
-	FailTask(ctx context.Context, task Task, reason string, retryDelay time.Duration) (Task, error)
-}
+type store struct{ db *db.DB }
 
-// ListTasksQuery 描述当前账号查询统一导入导出任务的分页与过滤条件。
-type ListTasksQuery struct {
-	TenantID  int64
-	AccountID int64
-	Status    Status
-	Limit     int32
-	Offset    int32
-}
-
-type store struct {
-	db *db.DB
-}
-
-// NewStore 构造统一导入导出任务持久化入口。
-func NewStore(database *db.DB) (Store, error) {
+func NewStore(database *db.DB) (*store, error) {
 	if database == nil {
 		return nil, fmt.Errorf("transfer store 缺少数据库")
 	}
 	return &store{db: database}, nil
 }
 
-// taskAttemptCounts 验证任务重试计数可写入数据库 int4 列。
-func taskAttemptCounts(task Task) (int32, int32, error) {
-	attemptCount, attemptOK := intx.Int32(task.AttemptCount)
-	maxAttempts, maxOK := intx.Int32(task.MaxAttempts)
-	if !attemptOK || !maxOK || attemptCount < 0 || maxAttempts <= 0 || attemptCount > maxAttempts {
-		return 0, 0, fmt.Errorf("导入导出任务重试计数非法")
-	}
-	return attemptCount, maxAttempts, nil
-}
-
-// CreateTask 加入业务事务，让任务与请求、审计一起提交。
-func (s *store) CreateTask(ctx context.Context, task Task) (Task, error) {
-	attemptCount, maxAttempts, err := taskAttemptCounts(task)
-	if err != nil {
-		return Task{}, err
-	}
-	var out Task
+// createTask 加入业务事务，让输入、任务和审计一起提交。
+func (s *store) createTask(ctx context.Context, task taskSnapshot) (taskSnapshot, error) {
 	joined, err := s.joinTaskTx(ctx, task.TenantID, func(ctx context.Context, tx pgx.Tx) error {
-		row, err := sqlcgen.New(tx).CreateTransferTask(ctx, sqlcgen.CreateTransferTaskParams{
-			ID:               task.TaskID,
-			Input:            task.Input,
-			TenantID:         task.TenantID,
-			AccountID:        task.AccountID,
-			Subject:          task.Subject,
-			Status:           statusCode(task.Status),
-			ContentType:      task.ContentType,
-			FileName:         task.FileName,
-			AttemptCount:     attemptCount,
-			MaxAttempts:      maxAttempts,
-			LastError:        task.LastError,
-			ArtifactRef:      task.Artifact.ObjectRef,
-			ArtifactSize:     task.Artifact.Size,
-			CreatedAt:        timex.RequiredTimestamptz(task.CreatedAt),
-			CompletedAt:      timex.Timestamptz(task.CompletedAt),
-			NextAttemptAfter: timex.Timestamptz(task.NextAttemptAfter),
-			LeaseToken:       task.LeaseToken,
-			LeaseUntil:       timex.Timestamptz(task.LeaseUntil),
+		created, err := sqlcgen.New(tx).CreateTransferTask(ctx, sqlcgen.CreateTransferTaskParams{
+			ID: task.TaskID, TenantID: task.TenantID, AccountID: task.AccountID, Subject: task.Subject,
+			ContentType: task.ContentType, FileName: task.FileName, MaxAttempts: int32(task.MaxAttempts), Input: task.Input,
 		})
-		if err != nil {
-			return err
-		}
-		out, err = taskFromRow(row)
+		task.CreatedAt = pgtypex.FromTimestamptz(created)
 		return err
 	})
 	if err != nil {
-		return Task{}, mapStoreError(err)
+		return taskSnapshot{}, mapStoreError(err)
 	}
 	if !joined {
-		return Task{}, apperr.ErrTransferTaskInvalid.WithCause(fmt.Errorf("创建传输任务需要业务事务"))
+		return taskSnapshot{}, apperr.ErrTransferTaskInvalid.WithCause(fmt.Errorf("创建传输任务需要业务事务"))
 	}
-	return out, nil
+	return task, nil
 }
 
-// GetTask 读取租户内单个导入导出任务。
-func (s *store) GetTask(ctx context.Context, tenantID, taskID int64) (Task, error) {
-	var out Task
+func (s *store) getTask(ctx context.Context, tenantID, taskID int64) (taskSnapshot, error) {
+	var task taskSnapshot
 	err := s.withTaskTx(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
 		row, err := sqlcgen.New(tx).GetTransferTask(ctx, sqlcgen.GetTransferTaskParams{TenantID: tenantID, ID: taskID})
 		if err != nil {
 			return err
 		}
-		out, err = taskFromRow(row)
-		return err
+		status, err := statusFromCode(row.Status)
+		if err != nil {
+			return err
+		}
+		task = taskSnapshot{TaskID: row.ID, TenantID: tenantID, AccountID: row.AccountID, Subject: row.Subject, Status: status,
+			ContentType: row.ContentType, FileName: row.FileName, AttemptCount: int(row.AttemptCount), MaxAttempts: int(row.MaxAttempts),
+			artifactRef: row.ArtifactRef, ArtifactSize: row.ArtifactSize, CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt),
+			CompletedAt: pgtypex.FromTimestamptz(row.CompletedAt), NextAttemptAfter: pgtypex.FromTimestamptz(row.NextAttemptAfter)}
+		return nil
 	})
 	if err != nil {
-		return Task{}, mapStoreError(err)
+		return taskSnapshot{}, mapStoreError(err)
 	}
-	return out, nil
+	return task, nil
 }
 
-// ListTasks 查询当前账号名下的导入导出任务,并在同一事务内取回符合条件的总数。
-// 总数与当前页在同一事务读取:分两次请求容易在任务状态推进时给出自相矛盾的分页。
-func (s *store) ListTasks(ctx context.Context, query ListTasksQuery) ([]Task, int64, error) {
-	var out []Task
+func (s *store) listTasks(ctx context.Context, tenantID, accountID int64, status Status, limit, offset int32) ([]TaskDTO, int64, error) {
+	code := statusCode(status)
+	if code < 0 {
+		return nil, 0, apperr.ErrTransferTaskInvalid
+	}
+	var items []TaskDTO
 	var total int64
-	err := s.withTaskTx(ctx, query.TenantID, func(ctx context.Context, tx pgx.Tx) error {
-		queries := sqlcgen.New(tx)
-		rows, err := queries.ListTransferTasks(ctx, sqlcgen.ListTransferTasksParams{
-			TenantID:   query.TenantID,
-			AccountID:  query.AccountID,
-			Status:     statusCode(query.Status),
-			PageLimit:  query.Limit,
-			PageOffset: query.Offset,
-		})
+	err := s.withTaskTx(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := sqlcgen.New(tx).ListTransferTasks(ctx, sqlcgen.ListTransferTasksParams{TenantID: tenantID, AccountID: accountID, Status: code, PageLimit: limit, PageOffset: offset})
 		if err != nil {
 			return err
 		}
-		total, err = queries.CountTransferTasks(ctx, sqlcgen.CountTransferTasksParams{
-			TenantID:  query.TenantID,
-			AccountID: query.AccountID,
-			Status:    statusCode(query.Status),
-		})
-		if err != nil {
-			return err
-		}
-		out, err = tasksFromRows(rows)
-		if err != nil {
-			return err
+		items = make([]TaskDTO, 0, len(rows))
+		for _, row := range rows {
+			total = row.Total
+			// 空页只有总数，左连接的任务字段均为 NULL。
+			if !row.ID.Valid {
+				continue
+			}
+			status, err := statusFromCode(row.Status.Int16)
+			if err != nil {
+				return err
+			}
+			items = append(items, taskSnapshot{TaskID: row.ID.Int64, Subject: row.Subject.String, Status: status,
+				ContentType: row.ContentType.String, FileName: row.FileName.String, AttemptCount: int(row.AttemptCount.Int32), MaxAttempts: int(row.MaxAttempts.Int32),
+				ArtifactSize: row.ArtifactSize.Int64, CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt), CompletedAt: pgtypex.FromTimestamptz(row.CompletedAt),
+				NextAttemptAfter: pgtypex.FromTimestamptz(row.NextAttemptAfter)}.dto())
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, 0, mapStoreError(err)
 	}
-	return out, total, nil
+	return items, total, nil
 }
 
-// ClaimTask 使用 task ID 和状态条件原子领取模块 worker 的任务。
-func (s *store) ClaimTask(ctx context.Context, tenantID, taskID int64, leaseToken string, leaseDuration time.Duration) (Task, error) {
-	var out Task
-	err := s.withTaskTx(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
+// claimTask 使用 task ID 和状态条件原子领取模块 worker 的任务。
+func (s *store) claimTask(ctx context.Context, subject string, key taskKey, leaseToken string, leaseDuration time.Duration) (taskSnapshot, error) {
+	var out taskSnapshot
+	err := s.withTaskTx(ctx, key.TenantID, func(ctx context.Context, tx pgx.Tx) error {
 		row, err := sqlcgen.New(tx).ClaimTransferTask(ctx, sqlcgen.ClaimTransferTaskParams{
-			TenantID: tenantID, ID: taskID, LeaseToken: leaseToken, LeaseMs: leaseDuration.Milliseconds(),
+			TenantID: key.TenantID, ID: key.TaskID, Subject: subject, LeaseToken: leaseToken, LeaseMs: leaseDuration.Milliseconds(),
 		})
 		// 未领取也须等事务成功，不能用未命中掩盖提交失败。
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		out, err = taskFromRow(row)
+		status, err := statusFromCode(row.Status)
+		out = taskSnapshot{TenantID: key.TenantID, TaskID: key.TaskID, AccountID: row.AccountID, Status: status,
+			ContentType: row.ContentType, FileName: row.FileName, Input: row.Input, leaseToken: leaseToken}
 		return err
 	})
 	if err != nil {
-		return Task{}, mapTransitionError(err)
+		return taskSnapshot{}, mapTransitionError(err)
 	}
 	if out.Status != StatusRunning {
-		return Task{}, errTaskNotClaimable
+		return taskSnapshot{}, errTaskNotClaimable
 	}
 	return out, nil
 }
 
-// RenewTaskLease 仅允许当前持有者延长仍有效的任务租约。
-func (s *store) RenewTaskLease(ctx context.Context, tenantID, taskID int64, leaseToken string, leaseDuration time.Duration) (bool, error) {
+// renewTaskLease 仅允许当前持有者延长仍有效的任务租约。
+func (s *store) renewTaskLease(ctx context.Context, tenantID, taskID int64, leaseToken string, leaseDuration time.Duration) (bool, error) {
 	var renewed bool
 	err := s.withTaskTx(ctx, tenantID, func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := sqlcgen.New(tx).RenewTransferTaskLease(ctx, sqlcgen.RenewTransferTaskLeaseParams{
@@ -202,43 +149,39 @@ func (s *store) RenewTaskLease(ctx context.Context, tenantID, taskID int64, leas
 }
 
 // completeTask 独立提交，只有本次事务的结果能决定候选产物的保留或清理。
-func (s *store) completeTask(ctx context.Context, task Task, artifact Artifact) (Task, error) {
-	var out Task
+func (s *store) completeTask(ctx context.Context, task taskSnapshot, ref string, size int64) error {
 	err := s.ownTaskTx(ctx, task.TenantID, func(ctx context.Context, tx pgx.Tx) error {
-		row, err := sqlcgen.New(tx).CompleteTransferTask(ctx, sqlcgen.CompleteTransferTaskParams{
-			TenantID: task.TenantID, ID: task.TaskID, LeaseToken: task.LeaseToken,
-			ArtifactRef: artifact.ObjectRef, ArtifactSize: artifact.Size,
+		rows, err := sqlcgen.New(tx).CompleteTransferTask(ctx, sqlcgen.CompleteTransferTaskParams{
+			TenantID: task.TenantID, ID: task.TaskID, LeaseToken: task.leaseToken,
+			ArtifactRef: ref, ArtifactSize: size,
 		})
 		if err != nil {
 			return err
 		}
-		out, err = taskFromRow(row)
-		return err
+		if rows != 1 {
+			return pgx.ErrNoRows
+		}
+		return nil
 	})
-	if err != nil {
-		return Task{}, mapTransitionError(err)
-	}
-	return out, nil
+	return mapTransitionError(err)
 }
 
-// FailTask 仅允许持有有效租约的 worker 进入重试或最终失败状态。
-func (s *store) FailTask(ctx context.Context, task Task, reason string, retryDelay time.Duration) (Task, error) {
-	var out Task
+// failTask 仅允许持有有效租约的 worker 进入重试或最终失败状态。
+func (s *store) failTask(ctx context.Context, task taskSnapshot, reason string, retryDelay time.Duration) error {
 	err := s.withTaskTx(ctx, task.TenantID, func(ctx context.Context, tx pgx.Tx) error {
-		row, err := sqlcgen.New(tx).FailTransferTask(ctx, sqlcgen.FailTransferTaskParams{
-			TenantID: task.TenantID, ID: task.TaskID, LeaseToken: task.LeaseToken, LastError: reason,
+		rows, err := sqlcgen.New(tx).FailTransferTask(ctx, sqlcgen.FailTransferTaskParams{
+			TenantID: task.TenantID, ID: task.TaskID, LeaseToken: task.leaseToken, LastError: reason,
 			RetryMs: retryDelay.Milliseconds(),
 		})
 		if err != nil {
 			return err
 		}
-		out, err = taskFromRow(row)
-		return err
+		if rows != 1 {
+			return pgx.ErrNoRows
+		}
+		return nil
 	})
-	if err != nil {
-		return Task{}, mapTransitionError(err)
-	}
-	return out, nil
+	return mapTransitionError(err)
 }
 
 // withTaskTx 复用同数据库、同作用域的普通事务，无外层事务时自行提交。
@@ -271,7 +214,7 @@ func mapStoreError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return apperr.ErrTransferTaskNotFound
 	}
 	return apperr.ErrTransferTaskInvalid.WithCause(err)
@@ -282,32 +225,35 @@ func mapTransitionError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return apperr.ErrTransferTaskInvalid
 	}
 	return apperr.ErrTransferTaskInvalid.WithCause(err)
 }
 
-// CountFailures 读取单校窗口内最终失败任务，不把待重试任务当作失败。
-func (s *store) CountFailures(ctx context.Context, q contracts.AlertMetricQuery) (int64, error) {
+// countFailures 读取单校窗口内最终失败任务，不把待重试任务当作失败。
+func (s *store) countFailures(ctx context.Context, q contracts.AlertMetricQuery) (int64, error) {
 	var n int64
 	err := s.withTaskTx(ctx, q.TenantID, func(ctx context.Context, tx pgx.Tx) error {
 		var err error
-		n, err = sqlcgen.New(tx).CountFailedTransfers(ctx, sqlcgen.CountFailedTransfersParams{TenantID: q.TenantID, WindowStart: timex.RequiredTimestamptz(q.From), WindowEnd: timex.RequiredTimestamptz(q.To)})
+		n, err = sqlcgen.New(tx).CountFailedTransfers(ctx, sqlcgen.CountFailedTransfersParams{TenantID: q.TenantID, WindowStart: pgtypex.RequiredTimestamptz(q.From), WindowEnd: pgtypex.RequiredTimestamptz(q.To)})
 		return err
 	})
 	return n, err
 }
 
-func (s *store) ListDueExports(ctx context.Context, subject string, limit int32) ([]Task, error) {
-	var items []Task
+func (s *store) listDueExports(ctx context.Context, subject string, limit int32) ([]taskKey, error) {
+	var items []taskKey
 	err := s.db.WithPrivilegedModuleTx(ctx, "transfer", func(ctx context.Context, tx pgx.Tx) error {
 		rows, err := sqlcgen.New(tx).ListDueExportTasks(ctx, sqlcgen.ListDueExportTasksParams{Subject: subject, Limit: limit})
 		if err != nil {
 			return err
 		}
-		items, err = tasksFromRows(rows)
-		return err
+		items = make([]taskKey, 0, len(rows))
+		for _, row := range rows {
+			items = append(items, taskKey{TaskID: row.ID, TenantID: pgtypex.Int8Value(row.TenantID)})
+		}
+		return nil
 	})
 	return items, mapStoreError(err)
 }

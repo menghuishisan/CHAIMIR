@@ -836,7 +836,7 @@ const stringGroups = [
     "VULN_CHAIN_OPERATION",
   ],
   [
-    "backend/pkg/chainassert/chainassert.go",
+    "backend/internal/contracts/chainassert/chainassert.go",
     "Operation",
     "frontend/packages/api-client/src/constants/contest.ts",
     "CHAIN_ASSERT_OPERATION",
@@ -857,19 +857,19 @@ const stringGroups = [
 
 const exactStringGroups = [
   {
-    go: "backend/pkg/apperr/contest_codes.go",
+    go: "backend/internal/contracts/apperr/contest_codes.go",
     ts: "frontend/packages/api-client/src/constants/contest.ts",
     constName: "CONTEST_SUBMISSION_ERROR_CODES",
     members: { CodeContestSubmissionNotFound: "NOT_FOUND" },
   },
   {
-    go: "backend/pkg/apperr/experiment_codes.go",
+    go: "backend/internal/contracts/apperr/experiment_codes.go",
     ts: "frontend/packages/api-client/src/constants/experiment.ts",
     constName: "EXPERIMENT_REPORT_ERROR_CODES",
     members: { CodeExperimentReportNotFound: "NOT_FOUND" },
   },
   {
-    go: "backend/pkg/apperr/experiment_codes.go",
+    go: "backend/internal/contracts/apperr/experiment_codes.go",
     ts: "frontend/packages/api-client/src/constants/experiment.ts",
     constName: "EXPERIMENT_INSTANCE_ERROR_CODES",
     members: { CodeExperimentInstanceAccessDenied: "ACCESS_DENIED" },

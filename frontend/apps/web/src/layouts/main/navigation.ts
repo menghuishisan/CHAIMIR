@@ -6,11 +6,12 @@
 import type { LucideIcon } from 'lucide-react'
 import type { TenantModule } from '@chaimir/api-client'
 import type { RoleRouteConfig } from '../../utils/roleRouting'
+import { routeSectionFor } from '../../utils/routeMatch'
 
 export interface RoleNavigationItem {
   /**
    * 侧栏可见的栏目名(面向用户的自然语言,不用开发术语)。
-   * 名称与顺序的唯一真相源是 `docs/总-前端设计规范.md` §6 四端侧栏契约,必须逐字一致。
+   * 名称与顺序由角色的导航配置声明，前端规范 §6 定义栏目职责。
    */
   name: string
   path: string
@@ -45,8 +46,7 @@ export function requiredNavigationModule(
   pathname: string
 ): TenantModule | undefined {
   const paths = [...config.groups.flatMap((group) => group.items), ...(config.modulePaths ?? [])]
-  return paths.find((item) => pathname === item.path || pathname.startsWith(`${item.path}/`))
-    ?.module
+  return routeSectionFor(paths, pathname)?.module
 }
 
 /** availableRoleNavigation 只使用 /me 的授权结果，隐藏关闭入口及空组并选择可用首页。 */

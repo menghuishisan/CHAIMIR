@@ -2,11 +2,10 @@
 package teaching
 
 import (
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/teaching/internal/sqlcgen"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -74,7 +73,7 @@ func courseFromFields(id, tenantID, teacherID int64, name, description string, t
 	if err != nil {
 		return Course{}, err
 	}
-	return Course{ID: id, TenantID: tenantID, TeacherID: teacherID, Name: name, Description: description, Type: typ, Difficulty: difficulty, CoverRef: pgtypex.TextValue(cover), SemesterID: semesterID, Semester: semester, Credits: credits, Schedule: schedule, StartAt: timex.FromTimestamptz(startAt), EndAt: timex.FromTimestamptz(endAt), InviteCode: invite, Status: status, Visibility: visibility, CreatedAt: timex.FromTimestamptz(createdAt), UpdatedAt: timex.FromTimestamptz(updatedAt)}, nil
+	return Course{ID: id, TenantID: tenantID, TeacherID: teacherID, Name: name, Description: description, Type: typ, Difficulty: difficulty, CoverRef: pgtypex.TextValue(cover), SemesterID: semesterID, Semester: semester, Credits: credits, Schedule: schedule, StartAt: pgtypex.FromTimestamptz(startAt), EndAt: pgtypex.FromTimestamptz(endAt), InviteCode: invite, Status: status, Visibility: visibility, CreatedAt: pgtypex.FromTimestamptz(createdAt), UpdatedAt: pgtypex.FromTimestamptz(updatedAt)}, nil
 }
 
 // chapterFromRow 转换章节表行。
@@ -92,8 +91,8 @@ func lessonFromRow(row sqlcgen.Lesson) (Lesson, error) {
 }
 
 // memberFromRow 转换课程成员表行。
-func memberFromRow(row sqlcgen.GetCourseMemberRow) CourseMember {
-	return CourseMember{TenantID: row.TenantID, CourseID: row.CourseID, StudentID: row.StudentID, JoinedAt: timex.FromTimestamptz(row.JoinedAt), JoinMode: row.JoinMode}
+func memberFromRow(row sqlcgen.ListCourseMembersRow) CourseMember {
+	return CourseMember{CourseID: row.CourseID, StudentID: row.StudentID, JoinedAt: pgtypex.FromTimestamptz(row.JoinedAt), JoinMode: row.JoinMode}
 }
 
 // assignmentFromRow 转换作业表行并投影迟交策略。
@@ -102,7 +101,7 @@ func assignmentFromRow(row sqlcgen.Assignment) (Assignment, error) {
 	if err != nil {
 		return Assignment{}, err
 	}
-	return Assignment{ID: row.ID, TenantID: row.TenantID, CourseID: row.CourseID, Title: row.Title, ChapterID: pgtypex.Int8Value(row.ChapterID), DueAt: timex.FromTimestamptz(row.DueAt), MaxAttempts: row.MaxAttempts, LatePolicy: row.LatePolicy, LatePenalty: penalty, Status: row.Status, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}, nil
+	return Assignment{ID: row.ID, TenantID: row.TenantID, CourseID: row.CourseID, Title: row.Title, ChapterID: pgtypex.Int8Value(row.ChapterID), DueAt: pgtypex.FromTimestamptz(row.DueAt), MaxAttempts: row.MaxAttempts, LatePolicy: row.LatePolicy, LatePenalty: penalty, Status: row.Status, CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt)}, nil
 }
 
 // assignmentItemFromRow 转换作业题目引用表行。
@@ -117,15 +116,15 @@ func submissionFromValues(id, tenantID, assignmentID, studentID int64, attemptNo
 	if err != nil {
 		return Submission{}, err
 	}
-	return Submission{ID: id, TenantID: tenantID, AssignmentID: assignmentID, StudentID: studentID, AttemptNo: attemptNo, ContentRef: ref, ManualMaxScore: manualMaxScore, AutoScore: pgtypex.Int4PtrValue(autoScore), ManualScore: pgtypex.Int4PtrValue(manualScore), FinalScore: pgtypex.Int4PtrValue(finalScore), Comment: pgtypex.TextValue(comment), IsLate: isLate, Status: status, SubmittedAt: timex.FromTimestamptz(submittedAt)}, nil
+	return Submission{ID: id, TenantID: tenantID, AssignmentID: assignmentID, StudentID: studentID, AttemptNo: attemptNo, ContentRef: ref, ManualMaxScore: manualMaxScore, AutoScore: pgtypex.Int4PtrValue(autoScore), ManualScore: pgtypex.Int4PtrValue(manualScore), FinalScore: pgtypex.Int4PtrValue(finalScore), Comment: pgtypex.TextValue(comment), IsLate: isLate, Status: status, SubmittedAt: pgtypex.FromTimestamptz(submittedAt)}, nil
 }
 
 func outboxFromRow(row sqlcgen.CreateJudgeOutboxRow) (JudgeOutbox, error) {
 	return JudgeOutbox{TenantID: row.TenantID, SubmissionID: row.SubmissionID, AssignmentItemSeq: row.AssignmentItemSeq,
 		AssignmentID: row.AssignmentID, SourceOwnerID: row.SourceOwnerID, SourceCourseID: row.SourceCourseID,
 		StudentID: row.StudentID, ItemID: row.ItemID, SourceRef: row.SourceRef, Status: row.Status, RetryCount: row.RetryCount,
-		LastError: pgtypex.TextValue(row.LastError), Score: pgtypex.Int4Value(row.Score), CompletedAt: timex.FromTimestamptz(row.CompletedAt),
-		LeaseToken: row.LeaseToken, LeaseUntil: timex.FromTimestamptz(row.LeaseUntil)}, nil
+		LastError: pgtypex.TextValue(row.LastError), Score: pgtypex.Int4Value(row.Score), CompletedAt: pgtypex.FromTimestamptz(row.CompletedAt),
+		LeaseToken: row.LeaseToken, LeaseUntil: pgtypex.FromTimestamptz(row.LeaseUntil)}, nil
 }
 
 // draftFromRow 转换作答草稿行并解析草稿 JSON。
@@ -134,57 +133,57 @@ func draftFromRow(row sqlcgen.SubmissionDraft) (SubmissionDraft, error) {
 	if err != nil {
 		return SubmissionDraft{}, err
 	}
-	return SubmissionDraft{TenantID: row.TenantID, AssignmentID: row.AssignmentID, StudentID: row.StudentID, Content: content, UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}, nil
+	return SubmissionDraft{TenantID: row.TenantID, AssignmentID: row.AssignmentID, StudentID: row.StudentID, Content: content, UpdatedAt: pgtypex.FromTimestamptz(row.UpdatedAt)}, nil
 }
 
 // progressFromRow 转换学习进度行。
 func progressFromRow(row sqlcgen.LessonProgress) LessonProgress {
-	return LessonProgress{TenantID: row.TenantID, LessonID: row.LessonID, StudentID: row.StudentID, Status: row.Status, VideoPos: pgtypex.Int4Value(row.VideoPos), DurationSec: row.DurationSec, UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}
+	return LessonProgress{TenantID: row.TenantID, LessonID: row.LessonID, StudentID: row.StudentID, Status: row.Status, VideoPos: pgtypex.Int4Value(row.VideoPos), DurationSec: row.DurationSec, UpdatedAt: pgtypex.FromTimestamptz(row.UpdatedAt)}
 }
 
 // postFromRow 转换讨论帖或回复行。
 func postFromRow(row sqlcgen.DiscussionPost) DiscussionPost {
-	return DiscussionPost{ID: row.ID, TenantID: row.TenantID, CourseID: row.CourseID, ParentID: pgtypex.Int8Value(row.ParentID), AuthorID: row.AuthorID, Content: row.Content, IsPinned: row.IsPinned, LikeCount: row.LikeCount, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}
+	return DiscussionPost{ID: row.ID, TenantID: row.TenantID, CourseID: row.CourseID, ParentID: pgtypex.Int8Value(row.ParentID), AuthorID: row.AuthorID, Content: row.Content, IsPinned: row.IsPinned, LikeCount: row.LikeCount, CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt)}
 }
 
 // announcementFromRow 转换公告表行。
 func announcementFromRow(row sqlcgen.Announcement) Announcement {
-	return Announcement{ID: row.ID, TenantID: row.TenantID, CourseID: row.CourseID, Title: row.Title, Content: row.Content, IsPinned: row.IsPinned, CreatedAt: timex.FromTimestamptz(row.CreatedAt)}
+	return Announcement{ID: row.ID, TenantID: row.TenantID, CourseID: row.CourseID, Title: row.Title, Content: row.Content, IsPinned: row.IsPinned, CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt)}
 }
 
 // reviewFromRow 转换课程评价行。
 func reviewFromRow(row sqlcgen.GetCourseReviewRow) CourseReview {
-	return CourseReview{TenantID: row.TenantID, CourseID: row.CourseID, StudentID: row.StudentID, Rating: row.Rating.Int16, Comment: pgtypex.TextValue(row.Comment), CreatedAt: timex.FromTimestamptz(row.CreatedAt)}
+	return CourseReview{TenantID: row.TenantID, CourseID: row.CourseID, StudentID: row.StudentID, Rating: row.Rating.Int16, Comment: pgtypex.TextValue(row.Comment), CreatedAt: pgtypex.FromTimestamptz(row.CreatedAt)}
 }
 
 // gradeFromListRow 转换课程成绩列表行。
 func gradeFromListRow(row sqlcgen.ListCourseGradesRow) CourseGrade {
-	return CourseGrade{TenantID: row.TenantID, CourseID: row.CourseID, Semester: row.Semester, StudentID: row.StudentID, AutoTotal: row.AutoTotal, OverrideTotal: row.OverrideTotal, IsOverridden: row.IsOverridden, IsLocked: row.IsLocked, Credits: row.Credits, UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}
+	return CourseGrade{TenantID: row.TenantID, CourseID: row.CourseID, Semester: row.Semester, StudentID: row.StudentID, AutoTotal: row.AutoTotal, OverrideTotal: row.OverrideTotal, IsOverridden: row.IsOverridden, IsLocked: row.IsLocked, Credits: row.Credits, UpdatedAt: pgtypex.FromTimestamptz(row.UpdatedAt)}
 }
 
 // gradeFromGetRow 转换单个课程成绩读取行。
 func gradeFromGetRow(row sqlcgen.GetCourseGradeRow) CourseGrade {
-	return CourseGrade{TenantID: row.TenantID, CourseID: row.CourseID, StudentID: row.StudentID, AutoTotal: row.AutoTotal, OverrideTotal: row.OverrideTotal, IsOverridden: row.IsOverridden, IsLocked: row.IsLocked, UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}
+	return CourseGrade{TenantID: row.TenantID, CourseID: row.CourseID, StudentID: row.StudentID, AutoTotal: row.AutoTotal, OverrideTotal: row.OverrideTotal, IsOverridden: row.IsOverridden, IsLocked: row.IsLocked, UpdatedAt: pgtypex.FromTimestamptz(row.UpdatedAt)}
 }
 
 // gradeFromStudentRow 转换学生成绩列表行。
 func gradeFromStudentRow(row sqlcgen.ListStudentGradesRow) CourseGrade {
-	return CourseGrade{TenantID: row.TenantID, CourseID: row.CourseID, Semester: row.Semester, StudentID: row.StudentID, AutoTotal: row.AutoTotal, OverrideTotal: row.OverrideTotal, IsOverridden: row.IsOverridden, IsLocked: row.IsLocked, Credits: row.Credits, UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}
+	return CourseGrade{TenantID: row.TenantID, CourseID: row.CourseID, Semester: row.Semester, StudentID: row.StudentID, AutoTotal: row.AutoTotal, OverrideTotal: row.OverrideTotal, IsOverridden: row.IsOverridden, IsLocked: row.IsLocked, Credits: row.Credits, UpdatedAt: pgtypex.FromTimestamptz(row.UpdatedAt)}
 }
 
 // gradeFromOverrideRow 转换手动调分返回行。
 func gradeFromOverrideRow(row sqlcgen.OverrideCourseGradeRow) CourseGrade {
-	return CourseGrade{TenantID: row.TenantID, CourseID: row.CourseID, StudentID: row.StudentID, AutoTotal: row.AutoTotal, OverrideTotal: row.OverrideTotal, IsOverridden: row.IsOverridden, IsLocked: row.IsLocked, UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}
+	return CourseGrade{TenantID: row.TenantID, CourseID: row.CourseID, StudentID: row.StudentID, AutoTotal: row.AutoTotal, OverrideTotal: row.OverrideTotal, IsOverridden: row.IsOverridden, IsLocked: row.IsLocked, UpdatedAt: pgtypex.FromTimestamptz(row.UpdatedAt)}
 }
 
 // gradeFromUpsertRow 转换成绩计算写入返回行。
 func gradeFromUpsertRow(row sqlcgen.UpsertCourseGradeRow) CourseGrade {
-	return CourseGrade{TenantID: row.TenantID, CourseID: row.CourseID, StudentID: row.StudentID, AutoTotal: row.AutoTotal, OverrideTotal: row.OverrideTotal, IsOverridden: row.IsOverridden, IsLocked: row.IsLocked, UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)}
+	return CourseGrade{TenantID: row.TenantID, CourseID: row.CourseID, StudentID: row.StudentID, AutoTotal: row.AutoTotal, OverrideTotal: row.OverrideTotal, IsOverridden: row.IsOverridden, IsLocked: row.IsLocked, UpdatedAt: pgtypex.FromTimestamptz(row.UpdatedAt)}
 }
 
 // teachingGradeEventOutbox 转换成绩变更事件 outbox 行。
 func teachingGradeEventOutboxFromFields(revision, lockRevision, tenantID, courseID, studentID int64, traceID string, eventUpdatedAt, nextAttemptAt pgtype.Timestamptz, status int16, retryCount int32, lastError pgtype.Text, leaseToken string, leaseUntil pgtype.Timestamptz) TeachingGradeEventOutbox {
-	return TeachingGradeEventOutbox{Revision: revision, LockRevision: lockRevision, TenantID: tenantID, CourseID: courseID, StudentID: studentID, TraceID: traceID, EventUpdatedAt: timex.FromTimestamptz(eventUpdatedAt), Status: status, RetryCount: retryCount, NextAttemptAt: timex.FromTimestamptz(nextAttemptAt), LastError: pgtypex.TextValue(lastError), LeaseToken: leaseToken, LeaseUntil: timex.FromTimestamptz(leaseUntil)}
+	return TeachingGradeEventOutbox{Revision: revision, LockRevision: lockRevision, TenantID: tenantID, CourseID: courseID, StudentID: studentID, TraceID: traceID, EventUpdatedAt: pgtypex.FromTimestamptz(eventUpdatedAt), Status: status, RetryCount: retryCount, NextAttemptAt: pgtypex.FromTimestamptz(nextAttemptAt), LastError: pgtypex.TextValue(lastError), LeaseToken: leaseToken, LeaseUntil: pgtypex.FromTimestamptz(leaseUntil)}
 }
 
 // encodeMap 将 JSON 对象编码为 JSONB 参数。

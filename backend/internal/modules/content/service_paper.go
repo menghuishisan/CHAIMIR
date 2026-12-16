@@ -5,14 +5,14 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 // ListPapers 查询试卷分页。
-func (s *Service) ListPapers(ctx context.Context, page, size int) ([]PaperDTO, int64, int, int, map[string]map[string]int64, error) {
+func (s *Service) ListPapers(ctx context.Context, page, size int) ([]PaperDTO, int64, int, int, pagex.Facets, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return nil, 0, 0, 0, nil, err
@@ -36,7 +36,7 @@ func (s *Service) ListPapers(ctx context.Context, page, size int) ([]PaperDTO, i
 	for _, paper := range papers {
 		out = append(out, paperDTO(paper))
 	}
-	return out, total, page, size, map[string]map[string]int64{"gen_mode": byMode}, nil
+	return out, total, page, size, pagex.Facets{"gen_mode": byMode}, nil
 }
 
 // CreatePaper 创建手动或随机试卷。

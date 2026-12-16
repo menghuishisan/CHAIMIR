@@ -7,16 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/terminal"
 )
@@ -39,61 +38,10 @@ func (s *Service) waitSandboxReady(ctx context.Context, tenantID, sandboxID int6
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var lastStatus, lastPhase int16
-	var observed bool
-	interval := baseInterval
-	readinessError := func(cause error) error {
-		return apperr.ErrContestSandboxUnavailable.WithCause(fmt.Errorf("等待沙箱就绪结束; last_status=%d last_phase=%d: %w", lastStatus, lastPhase, cause))
+	if err := s.sandbox.WaitSandboxReady(waitCtx, tenantID, sandboxID, baseInterval); err != nil {
+		return apperr.ErrContestSandboxUnavailable.WithCause(err)
 	}
-	for {
-		info, err := s.sandbox.GetSandbox(waitCtx, tenantID, sandboxID)
-		if err != nil {
-			if waitCtx.Err() != nil || ctx.Err() != nil {
-				return readinessError(errors.Join(err, waitCtx.Err(), ctx.Err()))
-			}
-			if !errors.Is(err, context.DeadlineExceeded) {
-				return readinessError(err)
-			}
-			interval = nextSandboxReadinessPollInterval(baseInterval, interval, false)
-		} else if waitCtx.Err() != nil {
-			return readinessError(errors.Join(err, waitCtx.Err()))
-		} else {
-			progressed := !observed || lastStatus != info.Status || lastPhase != info.Phase
-			lastStatus, lastPhase, observed = info.Status, info.Phase, true
-			if info.Status == contracts.SandboxStatusFailed || info.Status == contracts.SandboxStatusDestroyed {
-				return apperr.ErrContestSandboxUnavailable.WithCause(fmt.Errorf("沙箱进入终止状态: status=%d phase=%d", lastStatus, lastPhase))
-			}
-			if contracts.SandboxExecutionReady(lastPhase, lastStatus) {
-				return nil
-			}
-			interval = nextSandboxReadinessPollInterval(baseInterval, interval, progressed)
-		}
-		if err := waitSandboxReadinessPoll(waitCtx, interval); err != nil {
-			return readinessError(err)
-		}
-	}
-}
-
-func nextSandboxReadinessPollInterval(base, current time.Duration, progressed bool) time.Duration {
-	if progressed {
-		return base
-	}
-	maximum := max(base, 5*time.Second)
-	if current >= maximum/2 {
-		return maximum
-	}
-	return current * 2
-}
-
-func waitSandboxReadinessPoll(ctx context.Context, interval time.Duration) error {
-	timer := time.NewTimer(interval)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return nil
 }
 
 // contestSandboxGrantCapabilities 从 M2 返回的运行时能力快照生成最小授权集合。
@@ -271,34 +219,34 @@ func (s *Service) ListContestSandboxFiles(ctx context.Context, sandboxID int64, 
 }
 
 // WriteContestSandboxFile 写入当前竞赛成员可访问的工作区文件。
-func (s *Service) WriteContestSandboxFile(ctx context.Context, sandboxID int64, relativePath, contentBase64 string, expectedRevision int64) (int64, error) {
+func (s *Service) WriteContestSandboxFile(ctx context.Context, sandboxID int64, req contracts.SandboxWorkspaceFileWrite) (contracts.SandboxWorkspaceFileWritten, error) {
 	resolved, err := s.resolveContestSandboxAccess(ctx, sandboxID, contestSandboxCapabilityWorkspaceWrite)
 	if err != nil {
-		return 0, err
+		return contracts.SandboxWorkspaceFileWritten{}, err
 	}
-	return s.sandbox.WriteSandboxFileForPrincipal(ctx, contracts.SandboxWorkspaceFileWrite{Access: resolved.access, RelativePath: relativePath, ContentBase64: contentBase64, ExpectedRevision: expectedRevision})
+	return s.sandbox.WriteSandboxFileForPrincipal(ctx, resolved.access, req)
 }
 
 // SaveContestSandboxFiles 立即持久化当前竞赛成员可访问的工作区。
-func (s *Service) SaveContestSandboxFiles(ctx context.Context, sandboxID int64) (ContestSandboxFileSaveResponse, error) {
+func (s *Service) SaveContestSandboxFiles(ctx context.Context, sandboxID int64) (contracts.SandboxWorkspaceRevision, error) {
 	resolved, err := s.resolveContestSandboxAccess(ctx, sandboxID, contestSandboxCapabilityWorkspaceWrite)
 	if err != nil {
-		return ContestSandboxFileSaveResponse{}, err
+		return contracts.SandboxWorkspaceRevision{}, err
 	}
 	saved, err := s.sandbox.SaveSandboxFilesForPrincipal(ctx, resolved.access)
 	if err != nil {
-		return ContestSandboxFileSaveResponse{}, err
+		return contracts.SandboxWorkspaceRevision{}, err
 	}
-	return ContestSandboxFileSaveResponse{WorkspaceRevision: saved.WorkspaceRevision}, nil
+	return contracts.SandboxWorkspaceRevision{WorkspaceRevision: saved.WorkspaceRevision}, nil
 }
 
 // RunContestSandboxCommandTool 执行当前竞赛成员已授权的工具白名单命令。
-func (s *Service) RunContestSandboxCommandTool(ctx context.Context, sandboxID int64, toolCode string, command []string, stdinBase64 string, timeoutSec int32) (contracts.SandboxCommandToolResult, error) {
+func (s *Service) RunContestSandboxCommandTool(ctx context.Context, sandboxID int64, toolCode string, req contracts.SandboxCommandToolRequest) (contracts.SandboxCommandToolResult, error) {
 	resolved, err := s.resolveContestSandboxAccess(ctx, sandboxID, contestSandboxCapabilityCommandTools)
 	if err != nil {
 		return contracts.SandboxCommandToolResult{}, err
 	}
-	return s.sandbox.RunCommandToolForPrincipal(ctx, contracts.SandboxCommandToolRequest{Access: resolved.access, ToolCode: toolCode, Command: command, StdinBase64: stdinBase64, TimeoutSec: timeoutSec})
+	return s.sandbox.RunCommandToolForPrincipal(ctx, resolved.access, toolCode, req)
 }
 
 // ContestSandboxTerminalTarget 返回当前竞赛成员可连接的终端目标及绑定授权。
@@ -339,22 +287,13 @@ func (s *Service) ContestSandboxProgressSubscription(ctx context.Context, sandbo
 	return resolved.access, topic, initial, nil
 }
 
-// ContestSandboxToolProxyTarget 返回当前成员可使用的 Web 工具代理目标及授权上下文。
-func (s *Service) ContestSandboxToolProxyTarget(ctx context.Context, sandboxID int64, toolCode, proxyPath string) (contracts.SandboxPrincipalRequest, *url.URL, error) {
+// ContestSandboxToolProxyTarget 在确认当前成员授权后取得工具代理目标。
+func (s *Service) ContestSandboxToolProxyTarget(ctx context.Context, sandboxID int64, toolCode, proxyPath string) (contracts.SandboxToolProxy, error) {
 	resolved, err := s.resolveContestSandboxAccess(ctx, sandboxID, contestSandboxCapabilityWebTools)
 	if err != nil {
-		return contracts.SandboxPrincipalRequest{}, nil, err
+		return contracts.SandboxToolProxy{}, err
 	}
-	target, err := s.sandbox.ToolProxyTargetForPrincipal(ctx, resolved.access, toolCode, proxyPath)
-	if err != nil {
-		return contracts.SandboxPrincipalRequest{}, nil, err
-	}
-	return resolved.access, target, nil
-}
-
-// ObserveContestSandboxToolAccess 延续经 M8 代理的 Web 工具活跃度和防抖保存。
-func (s *Service) ObserveContestSandboxToolAccess(ctx context.Context, access contracts.SandboxPrincipalRequest) error {
-	return s.sandbox.ObserveSandboxToolAccess(ctx, access)
+	return s.sandbox.ToolProxyTargetForPrincipal(ctx, resolved.access, toolCode, proxyPath)
 }
 
 // DeployContestSandboxChain 执行当前竞赛成员可用的链部署。
@@ -428,9 +367,9 @@ func (s *Service) closeRevokedContestSandboxSessions(ctx context.Context, tenant
 		failures = append(failures, fmt.Errorf("竞赛撤权租户非法: tenant_id=%d", tenantID))
 		return errors.Join(failures...)
 	}
-	if s.wsHub == nil {
+	if s.sessions == nil {
 		failures = append(failures, apperr.ErrSandboxToolProxyUnavailable)
-	} else if err := closeContestSandboxSessions(s.wsHub, refs); err != nil {
+	} else if err := closeContestSandboxSessions(s.sessions, refs); err != nil {
 		failures = append(failures, err)
 	}
 	if s.bus == nil {
@@ -443,12 +382,8 @@ func (s *Service) closeRevokedContestSandboxSessions(ctx context.Context, tenant
 	return errors.Join(failures...)
 }
 
-type contestSessionCloser interface {
-	CloseSession(ws.SessionKey) error
-}
-
 // closeContestSandboxSessions 尝试关闭每项授权对应的终端和进度连接。
-func closeContestSandboxSessions(hub contestSessionCloser, refs []contracts.ContestSandboxSessionRef) error {
+func closeContestSandboxSessions(hub ws.SessionCloser, refs []contracts.ContestSandboxSessionRef) error {
 	if len(refs) == 0 {
 		return nil
 	}

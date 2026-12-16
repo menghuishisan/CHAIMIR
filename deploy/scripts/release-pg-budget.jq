@@ -11,29 +11,35 @@ def budget_int($key; $min):
 
 . as $release
 | "chaimir-system" as $namespace
-| [$release.app[] | select(.kind == "Deployment" and .metadata.namespace == $namespace and .metadata.name == "chaimir-backend")]
-| exactly_one("backend Deployment") as $deployment
-| [$deployment.spec.template.spec.containers[]? | select(.name == "server")]
+| [$release.app[] | select(.kind == "StatefulSet" and .metadata.namespace == $namespace and .metadata.name == "chaimir-backend")]
+| exactly_one("backend StatefulSet") as $backend
+| [$backend.spec.template.spec.containers[]? | select(.name == "server")]
 | exactly_one("backend server container") as $server
+| [$server.env[]? | select(.name == "SNOWFLAKE_NODE_ID")] | exactly_one("backend Snowflake pod index") as $node
+| if $node.valueFrom.fieldRef.fieldPath != "metadata.labels['apps.kubernetes.io/pod-index']" or $node.value != null then
+    error("backend Snowflake node must use the Pod index") else . end
 | ($server.envFrom | exactly_one("backend envFrom source")
    | if (.prefix // "") == "" and .secretRef == null and (.configMapRef.optional // false) == false
         and (.configMapRef.name | type == "string" and length > 0)
      then .configMapRef.name else error("expected a required, unprefixed backend ConfigMap reference") end) as $ref
 | [$release.foundation[] | select(.kind == "ConfigMap" and .metadata.namespace == $namespace and .metadata.name == $ref)]
 | (exactly_one("referenced backend ConfigMap") | .data) as $data
+| if $data | has("SNOWFLAKE_NODE_ID") then error("shared ConfigMap contains a Snowflake node") else . end
 | {PG_APP_MAX_CONNS: 1, PG_PRIV_MAX_CONNS: 1, PG_DATABASE_MAX_CONNECTIONS: 1,
    PG_RESERVED_CONNECTIONS: 0, PG_CONNECTION_SAFETY_MARGIN: 0} as $minimums
 | [$server.env[]?.name | strings | select(. as $name | $minimums | has($name))]
 | if length != 0 then error("backend env overrides PostgreSQL budget: \(join(", "))") else . end
 | [$release.app[] | select(.kind == "HorizontalPodAutoscaler" and .metadata.namespace == $namespace and
-     .spec.scaleTargetRef.kind == "Deployment" and .spec.scaleTargetRef.name == $deployment.metadata.name)]
+     .spec.scaleTargetRef.name == $backend.metadata.name)]
 | (if length == 0 then 0 else
-     exactly_one("HPA targeting the backend Deployment")
-     | if .spec.scaleTargetRef.apiVersion == $deployment.apiVersion then
+     exactly_one("HPA targeting the backend StatefulSet")
+     | if .spec.scaleTargetRef.apiVersion == $backend.apiVersion and .spec.scaleTargetRef.kind == $backend.kind then
          .spec.maxReplicas | int32("HPA maxReplicas"; 1)
-       else error("invalid backend HPA target API version") end
+       else error("invalid backend HPA target") end
    end) as $hpa_max
-| [($deployment.spec.replicas | int32("backend Deployment replicas"; 0)), $hpa_max] | max as $replicas
+| [($backend.spec.replicas | int32("backend StatefulSet replicas"; 0)), $hpa_max] | max as $replicas
+| ($backend.spec.ordinals.start // 0 | int32("backend start ordinal"; 0)) as $start
+| if $start + $replicas > 1022 then error("backend pod ordinals overlap reserved Snowflake nodes") else . end
 | ($minimums | with_entries(.key as $key | .value as $min | .value = ($data | budget_int($key; $min)))) as $budget
 | ($budget.PG_APP_MAX_CONNS + $budget.PG_PRIV_MAX_CONNS) as $per_replica
 | $budget.PG_DATABASE_MAX_CONNECTIONS as $database

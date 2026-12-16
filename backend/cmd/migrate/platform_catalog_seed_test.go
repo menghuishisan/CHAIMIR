@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,6 +18,182 @@ import (
 	"chaimir/pkg/jsonvalue"
 	"sigs.k8s.io/yaml"
 )
+
+type experimentManifestCatalog struct {
+	sandbox.TxStore
+	runtimes map[string]sandbox.Runtime
+	images   map[int64]sandbox.RuntimeImage
+	tool     sandbox.Tool
+	digest   string
+}
+
+func (c *experimentManifestCatalog) PlatformTx(ctx context.Context, fn func(context.Context, sandbox.TxStore) error) error {
+	return fn(ctx, c)
+}
+
+func (c *experimentManifestCatalog) GetRuntimeByCode(_ context.Context, code string) (sandbox.Runtime, error) {
+	return c.runtimes[code], nil
+}
+
+func (c *experimentManifestCatalog) GetRuntimeImageByVersionForShare(_ context.Context, id int64, version string) (sandbox.RuntimeImage, error) {
+	image := c.images[id]
+	if image.Version != version {
+		return sandbox.RuntimeImage{}, fmt.Errorf("unexpected version %s", version)
+	}
+	return image, nil
+}
+
+func (c *experimentManifestCatalog) ListTools(context.Context) ([]sandbox.Tool, error) {
+	return []sandbox.Tool{c.tool}, nil
+}
+
+func (c *experimentManifestCatalog) RegisterCompositionSnapshot(_ context.Context, digest string, _ []byte) error {
+	c.digest = digest
+	return nil
+}
+
+func TestExperimentFreezesEVMManifestPairAndGasTool(t *testing.T) {
+	cfg := config.SandboxConfig{ImageRegistry: "registry.example"}
+	images := map[string]string{}
+	for i, repo := range []string{"tool/workspace", "runtime/evm-foundry", "runtime/evm-hardhat", "tool/gas-profiler"} {
+		digest := "sha256:" + strings.Repeat(fmt.Sprintf("%x", i+1), 64)
+		images[repo] = cfg.ImageRegistry + "/" + repo + "@" + digest
+		cfg.PlatformImageAttestations = append(cfg.PlatformImageAttestations, config.PlatformImageAttestation{ImageURL: images[repo], Digest: digest, CosignVerified: true, TrivyStatus: "passed"})
+	}
+	decode := func(data any, target any) {
+		t.Helper()
+		raw, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := jsonvalue.DecodeKnownFields(raw, target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	catalog := &experimentManifestCatalog{runtimes: map[string]sandbox.Runtime{}, images: map[int64]sandbox.RuntimeImage{}}
+	spec := contracts.SandboxCompositionSpec{ID: "evm-gas", AccessProfile: contracts.SandboxAccessExperiment}
+	for i, code := range []string{"evm-foundry", "evm-hardhat"} {
+		var m platformRuntimeManifest
+		if err := readPlatformManifest("../../../images/runtime/"+code+"/manifest.yaml", &m); err != nil {
+			t.Fatal(err)
+		}
+		url := images[m.Image]
+		generated, err := genericRuntimeAdapterSpec(m, images["tool/workspace"], cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := sandbox.Runtime{ID: platformCatalogRuntimeID(code), Code: code, Eco: m.Runtime.Eco, AdapterLevel: m.Runtime.AdapterLevel, CapabilityImpl: runtimeCapabilityImpl(m), Status: sandbox.RuntimeStatusAvailable, SelftestStatus: sandbox.RuntimeSelftestPassed}
+		if _, exists := generated["runtime_container"].(map[string]any)["image_url"]; exists {
+			t.Fatal("runtime declaration overrides the selected image")
+		}
+		decode(generated, &r.AdapterSpec)
+		r.ExecutionDigest, err = sandbox.RuntimeExecutionDigest(r.Eco, r.AdapterLevel, r.AdapterSpec, r.CapabilityImpl, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		catalog.runtimes[code] = r
+		version := workload.ImageDisplayVersion(url)
+		catalog.images[r.ID] = sandbox.RuntimeImage{ID: platformCatalogRuntimeImageID(code, url), RuntimeID: r.ID, ImageURL: url, Version: version, ExecutionDigest: r.ExecutionDigest, SelftestStatus: sandbox.RuntimeSelftestPassed, Status: sandbox.RuntimeImageStatusAvailable}
+		spec.Runtimes = append(spec.Runtimes, contracts.CompositionRuntimeRef{InstanceCode: []string{"first", "second"}[i], Code: code, ImageVersion: version})
+	}
+	m, err := readToolManifest("../../../images/tool/gas-profiler/manifest.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind, err := toolKindFromManifest(m.Tool.Kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, err := toolResourceSpecFromManifest(cfg, m, images[m.Image], kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog.tool = sandbox.Tool{ID: platformCatalogToolID(m.Name), Code: m.Name, Category: "tool", Kind: kind, Status: sandbox.ToolStatusAvailable}
+	decode(tool, &catalog.tool.ResourceSpec)
+	spec.Tools = []contracts.CompositionComponentRef{{Code: m.Name, Selection: "explicit"}}
+	snapshot, err := sandbox.CompilePlatformSandboxComposition(t.Context(), catalog, cfg, spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Runtimes) != 2 || len(snapshot.Components) != 1 || snapshot.Digest == "" || catalog.digest != snapshot.Digest {
+		t.Fatal("missing dual-chain registration")
+	}
+	var gas sandbox.ToolResourceSpec
+	if err := jsonvalue.DecodeKnownFields(snapshot.Components[0].ResourceSpec, &gas); err != nil {
+		t.Fatal(err)
+	}
+	if gas.VolumeSource != "workspace" || len(gas.Components) != 1 || gas.Components[0].MountWorkspace == nil || !*gas.Components[0].MountWorkspace {
+		t.Fatal("Gas did not bind the shared workspace")
+	}
+	for repo, url := range images {
+		if !slices.ContainsFunc(snapshot.ImageClosure, func(item contracts.ImageClosureItem) bool { return item.ImageURL == url }) {
+			t.Errorf("missing %s", repo)
+		}
+	}
+	for _, chain := range spec.Runtimes {
+		t.Run(chain.Code, func(t *testing.T) {
+			pair := spec
+			pair.Runtimes = []contracts.CompositionRuntimeRef{chain, chain}
+			pair.Runtimes[0].InstanceCode, pair.Runtimes[1].InstanceCode = "ledger", "peer"
+			frozen, err := sandbox.CompilePlatformSandboxComposition(t.Context(), catalog, cfg, pair, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if frozen.Digest == snapshot.Digest || len(frozen.Runtimes) != 2 {
+				t.Fatalf("same-image chain pair lost its identity: %s", frozen.Digest)
+			}
+			targets := map[string]bool{}
+			for _, runtime := range frozen.Runtimes {
+				var adapter sandbox.AdapterSpec
+				decode(runtime.AdapterSpec, &adapter)
+				probe := adapter.RuntimeContainer.ReadinessProbe
+				if probe.Type != "exec" || !slices.Contains(probe.Command, "block-number") {
+					t.Fatalf("%s has no frozen block height readiness check", runtime.InstanceCode)
+				}
+				target := adapter.CapabilityCommands.Query.ExecTarget
+				if target == "" || targets[target] || target != adapter.CapabilityCommands.Deploy.ExecTarget || target != adapter.CapabilityCommands.Tx.ExecTarget {
+					t.Fatalf("ambiguous chain execution target for %s: %q", runtime.InstanceCode, target)
+				}
+				targets[target] = true
+				for name, image := range map[string]string{chain.Code: images["runtime/"+chain.Code], "init-assets": images["tool/workspace"]} {
+					code := runtime.InstanceCode + "/" + name
+					if !slices.ContainsFunc(frozen.ImageClosure, func(item contracts.ImageClosureItem) bool {
+						return item.Category == "runtime" && item.Code == code && item.ImageURL == image
+					}) {
+						t.Errorf("missing dependency %s", code)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSandboxToolManifestProjection(t *testing.T) {
+	paths, err := filepath.Glob("../../../images/tool/*/manifest.yaml")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("tool catalog: %v", err)
+	}
+	cfg := config.SandboxConfig{ImageRegistry: "registry.example"}
+	for _, path := range paths {
+		t.Run(filepath.Base(filepath.Dir(path)), func(t *testing.T) {
+			manifest, err := readToolManifest(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if manifest.Labels["chaimir.io/exposure"] == "platform-private" {
+				return
+			}
+			kind, err := toolKindFromManifest(manifest.Tool.Kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+			image := cfg.ImageRegistry + "/" + manifest.Image + "@sha256:" + strings.Repeat("a", 64)
+			if _, err := toolResourceSpecFromManifest(cfg, manifest, image, kind); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func TestImageManifestCapabilityContract(t *testing.T) {
 	paths, err := filepath.Glob(filepath.Join("..", "..", "..", "images", "*", "*", "manifest.yaml"))
@@ -346,7 +523,7 @@ func TestGenericRuntimeAdapterSpecRequiresDeclaredSelftest(t *testing.T) {
 	manifest.Runtime.Native.ExecTarget = "sandbox/runtime"
 	manifest.Runtime.Native.ResetStrategy = "recreate_runtime"
 	manifest.Ports = []toolManifestPort{{Name: "rpc", ContainerPort: 8545}}
-	if _, err := genericRuntimeAdapterSpec(manifest, "registry.example/runtime@sha256:test", "registry.example/judge-min@sha256:test", config.SandboxConfig{}); err == nil {
+	if _, err := genericRuntimeAdapterSpec(manifest, "registry.example/judge-min@sha256:test", config.SandboxConfig{}); err == nil {
 		t.Fatal("缺少 selftest.commands 的运行时不应生成可执行适配器")
 	}
 }
@@ -373,7 +550,6 @@ func TestFoundryCapabilitySelftestUsesInjectedSigner(t *testing.T) {
 
 	spec, err := genericRuntimeAdapterSpec(
 		manifest,
-		"registry.example/runtime@sha256:test",
 		"registry.example/judge-min@sha256:test",
 		config.SandboxConfig{},
 	)
@@ -409,7 +585,7 @@ func TestHistoryManifestCompilesOnlyQuery(t *testing.T) {
 	if reason := runtimeManifestCapabilityReason(manifest); reason != "" || runtimeCapabilityImpl(manifest) != "sandbox-exec" {
 		t.Fatalf("history admission: %s", reason)
 	}
-	spec, err := genericRuntimeAdapterSpec(manifest, "registry.example/runtime@sha256:test", "registry.example/archive@sha256:test", config.SandboxConfig{})
+	spec, err := genericRuntimeAdapterSpec(manifest, "registry.example/archive@sha256:test", config.SandboxConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -437,7 +613,7 @@ func TestRuntimeCatalogPreservesDeclaredLocalRPC(t *testing.T) {
 		if err := yaml.Unmarshal(raw, &manifest); err != nil {
 			t.Fatal(err)
 		}
-		spec, err := genericRuntimeAdapterSpec(manifest, "registry.example/runtime@sha256:test", "registry.example/archive@sha256:test", config.SandboxConfig{})
+		spec, err := genericRuntimeAdapterSpec(manifest, "registry.example/archive@sha256:test", config.SandboxConfig{})
 		if err != nil {
 			t.Fatalf("%s: %v", path, err)
 		}
@@ -497,7 +673,7 @@ func TestGenericRuntimeAdapterSpecAllowsHostedRuntime(t *testing.T) {
 	manifest.Resources.MemoryLimit = "256Mi"
 	manifest.Security.ReadOnlyRootFilesystem = true
 	manifest.Selftest = map[string]any{"commands": []any{map[string]any{"name": "version", "command": []string{"gaiad", "version"}}}}
-	spec, err := genericRuntimeAdapterSpec(manifest, "registry.example/runtime@sha256:test", "registry.example/judge-min@sha256:test", config.SandboxConfig{})
+	spec, err := genericRuntimeAdapterSpec(manifest, "registry.example/judge-min@sha256:test", config.SandboxConfig{})
 	if err != nil {
 		t.Fatalf("L1 runtime 基础工作负载不应被拒绝: %v", err)
 	}
@@ -510,7 +686,7 @@ func TestGenericRuntimeAdapterSpecAllowsHostedRuntime(t *testing.T) {
 	}
 	missingProtocolCheck := manifest
 	missingProtocolCheck.Runtime.ProtocolSelftest.Command = nil
-	if _, err := genericRuntimeAdapterSpec(missingProtocolCheck, "registry.example/runtime@sha256:test", "registry.example/judge-min@sha256:test", config.SandboxConfig{}); err == nil {
+	if _, err := genericRuntimeAdapterSpec(missingProtocolCheck, "registry.example/judge-min@sha256:test", config.SandboxConfig{}); err == nil {
 		t.Fatal("L1 runtime without a protocol check must not enter the catalog")
 	}
 	if _, ok := spec["runtime_container"].(map[string]any); !ok {
@@ -532,8 +708,8 @@ func TestGenericRuntimeAdapterSpecAllowsHostedRuntime(t *testing.T) {
 	}
 	pods := spec["pods"].([]workload.PodSpec)
 	initContainers := pods[0].InitContainers
-	if len(initContainers) != 1 || initContainers[0].ImageURL != "registry.example/runtime@sha256:test" || initContainers[0].MountWorkspace == nil || *initContainers[0].MountWorkspace {
-		t.Fatalf("runtime.workload.init_containers 未按不可变运行时镜像物化: %#v", initContainers)
+	if len(initContainers) != 1 || initContainers[0].ImageURL != "@self" || initContainers[0].MountWorkspace == nil || *initContainers[0].MountWorkspace {
+		t.Fatalf("runtime.workload.init_containers 必须保留所选运行时版本引用: %#v", initContainers)
 	}
 }
 
@@ -605,11 +781,11 @@ func TestPlatformJudgerResourceSpecUsesManifestDeclarations(t *testing.T) {
 		"name": "custom-selftest", "command": selftestCommand,
 	}}}
 
-	composition, resource, err := platformJudgerResourceSpec(config.SandboxConfig{}, manifest, "registry.example/judger/custom@sha256:test")
+	composition, resource, err := platformJudgerResourceSpec(runtimeVersions{"custom-runtime": {version: "manual-v2"}}, manifest, "registry.example/judger/custom@sha256:test")
 	if err != nil {
 		t.Fatalf("manifest 判题器声明不应被拒绝: %v", err)
 	}
-	if len(composition.Runtimes) != 1 || composition.Runtimes[0].Code != "custom-runtime" || composition.Runtimes[0].ImageVersion != "unverified" {
+	if len(composition.Runtimes) != 1 || composition.Runtimes[0].Code != "custom-runtime" || composition.Runtimes[0].ImageVersion != "manual-v2" {
 		t.Fatalf("组合未使用 manifest runtime 声明: %+v", composition.Runtimes)
 	}
 	if resource.SuiteArchiveName != "custom-suite.tar" || resource.ExecTarget != "workspace/custom-judge" {
@@ -632,12 +808,12 @@ func TestPlatformJudgerResourceSpecUsesManifestDeclarations(t *testing.T) {
 		t.Fatal("私有容器驻留命令与 manifest 共享切片")
 	}
 	manifest.Judger.SidecarCommand = nil
-	if _, _, err := platformJudgerResourceSpec(config.SandboxConfig{}, manifest, "registry.example/judger/custom@sha256:test"); err == nil {
+	if _, _, err := platformJudgerResourceSpec(nil, manifest, "registry.example/judger/custom@sha256:test"); err == nil {
 		t.Fatal("缺少驻留命令不应被隐式 sleep 替代")
 	}
 	manifest.Judger.SidecarCommand = []string{"custom-hold", "--foreground"}
 	manifest.Selftest = nil
-	if _, _, err := platformJudgerResourceSpec(config.SandboxConfig{}, manifest, "registry.example/judger/custom@sha256:test"); err == nil {
+	if _, _, err := platformJudgerResourceSpec(nil, manifest, "registry.example/judger/custom@sha256:test"); err == nil {
 		t.Fatal("缺少自检命令不应被隐式预拉取命令替代")
 	}
 }
@@ -647,7 +823,7 @@ func TestPlatformJudgerResourceSpecRejectsIncompleteManifest(t *testing.T) {
 	manifest := platformJudgerManifest{Name: "incomplete"}
 	manifest.Judger.Type = "testcase"
 	manifest.Resources.TimeoutSeconds = 60
-	if _, _, err := platformJudgerResourceSpec(config.SandboxConfig{}, manifest, "registry.example/judger/incomplete@sha256:test"); err == nil {
+	if _, _, err := platformJudgerResourceSpec(nil, manifest, "registry.example/judger/incomplete@sha256:test"); err == nil {
 		t.Fatal("缺少 runtime_code/command 等声明的判题器不应被接受")
 	}
 }
@@ -668,12 +844,21 @@ func TestPlatformJudgerManifestsDeclareProcessCommands(t *testing.T) {
 			if err := readPlatformManifest(filepath.Join(root, "judger", entry.Name(), "manifest.yaml"), &manifest); err != nil {
 				t.Fatal(err)
 			}
-			composition, resource, err := platformJudgerResourceSpec(config.SandboxConfig{}, manifest, "registry.example/judger/"+entry.Name()+"@sha256:test")
+			composition, resource, err := platformJudgerResourceSpec(nil, manifest, "registry.example/judger/"+entry.Name()+"@sha256:test")
 			if err != nil {
 				t.Fatal(err)
 			}
 			if entry.Name() == "static-scan" && (len(composition.Runtimes) != 0 || resource.GenesisRef != "" || resource.ExecTarget != "workspace/static-scan" || composition.AccessProfile != contracts.SandboxAccessJudgePrivate) {
 				t.Fatal("static-scan must run in a private workspace without a chain")
+			}
+			if _, ok := resource.Selftest["behavioral"]; ok {
+				t.Fatal("CI scripts reached the platform selftest")
+			}
+			if entry.Name() == "testcase-evm" {
+				checks := resource.Selftest["commands"].([]toolManifestSelftestCommand)
+				if len(checks) != 2 || checks[1].Name != "private-chain-rpc" || resource.CompositionSnapshot.PrivateSidecars[0].RuntimeBinding == nil {
+					t.Fatal("missing EVM runtime verification")
+				}
 			}
 			command, err := platformManifestSelftestCommand(manifest.Selftest)
 			if err != nil {

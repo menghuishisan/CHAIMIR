@@ -19,16 +19,19 @@ import (
 
 // ContentModuleDeps 汇总组合根装配 M5 需要的基础设施和跨模块契约。
 type ContentModuleDeps struct {
-	Router              gin.IRouter
-	Database            *db.DB
-	IDs                 snowflake.Generator
-	InitArchiveMaxBytes int64
-	Upload              config.UploadConfig
-	FileService         storage.Service
-	Storage             *storage.Storage
-	Audit               audit.Writer
-	Auth                *auth.Manager
-	Roles               contracts.IdentityService
+	Router           gin.IRouter
+	Database         *db.DB
+	IDs              snowflake.Generator
+	SandboxMaterials contracts.SandboxPublicMaterialService
+	Upload           config.UploadConfig
+	FileService      storage.Service
+	Storage          *storage.Storage
+	Audit            audit.Writer
+	Auth             *auth.Manager
+	Roles            interface {
+		contracts.AccountRoleReader
+		contracts.AccountReader
+	}
 }
 
 // RegisterContentModule 构造题库 store/service 并注册 HTTP 路由。
@@ -39,9 +42,10 @@ func RegisterContentModule(deps ContentModuleDeps) (*content.Service, error) {
 		Store:                     store,
 		IDs:                       deps.IDs,
 		Audit:                     deps.Audit,
+		Accounts:                  deps.Roles,
 		Storage:                   deps.Storage,
 		FileService:               deps.FileService,
-		InitArchiveMaxBytes:       deps.InitArchiveMaxBytes,
+		SandboxMaterials:          deps.SandboxMaterials,
 		ContentAttachmentMaxBytes: deps.Upload.ContentAttachmentMaxBytes,
 		AttachmentScanPolicy:      upload.ScanPolicy{Required: deps.Upload.VirusScanRequired},
 	})

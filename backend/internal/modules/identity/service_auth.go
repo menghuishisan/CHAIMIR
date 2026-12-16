@@ -3,19 +3,20 @@ package identity
 
 import (
 	"context"
+	"crypto/hmac"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
 )
 
@@ -77,28 +78,13 @@ func (s *Service) LoginPlatform(ctx context.Context, req LoginPlatformRequest, d
 
 // LoginPhone 用手机号密码登录,一号多校时返回租户选择列表。
 func (s *Service) LoginPhone(ctx context.Context, req LoginPhoneRequest, device, ip string) (LoginResponse, error) {
-	if err := ValidatePhone(req.Phone); err != nil {
+	hash, err := s.phoneHash(req.Phone)
+	if err != nil {
 		return LoginResponse{}, err
 	}
-	hash, err := s.phoneHash(strings.TrimSpace(req.Phone))
+	candidates, err := s.phoneLoginCandidates(ctx, hash)
 	if err != nil {
-		return LoginResponse{}, apperr.ErrInternal.WithCause(err)
-	}
-	var candidates []LoginCandidate
-	// 手机号登录先用特权路径定位候选租户,此时还没有租户上下文可注入 RLS。
-	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		rows, err := tx.ListAccountsByPhoneHash(ctx, hash)
-		if err != nil {
-			return err
-		}
-		candidates = rows
-		return nil
-	}); err != nil {
-		return LoginResponse{}, apperr.ErrIdentityInvalidCredentials.WithCause(err)
-	}
-	candidates = filterLoginCandidatesForDeployment(candidates, s.deploy)
-	if len(candidates) == 0 {
-		return LoginResponse{}, apperr.ErrIdentityInvalidCredentials
+		return LoginResponse{}, err
 	}
 	if req.TenantID == 0 && len(candidates) > 1 {
 		// 一号多校不能默认选租户,必须让前端展示候选学校后再带 tenant_id 登录。
@@ -108,21 +94,35 @@ func (s *Service) LoginPhone(ctx context.Context, req LoginPhoneRequest, device,
 		}
 		return LoginResponse{NeedSelectTenant: true, Tenants: opts}, nil
 	}
-	candidate := candidates[0]
-	if req.TenantID > 0 {
-		found := false
-		for _, c := range candidates {
-			if c.TenantID == req.TenantID.Int64() {
-				candidate = c
-				found = true
-				break
-			}
-		}
-		if !found {
-			return LoginResponse{}, apperr.ErrIdentityInvalidCredentials
+	for _, candidate := range candidates {
+		if req.TenantID == 0 || candidate.TenantID == req.TenantID.Int64() {
+			return s.finishPasswordLogin(ctx, candidate.TenantID, candidate.AccountID, hash, req.Password, device, ip)
 		}
 	}
-	return s.finishPasswordLogin(ctx, candidate.TenantID, candidate.AccountID, req.Password, device, ip)
+	return LoginResponse{}, apperr.ErrIdentityInvalidCredentials
+}
+
+// phoneLoginCandidates 在用户选校前按部署范围定位账号。
+func (s *Service) phoneLoginCandidates(ctx context.Context, phoneHash []byte) ([]LoginCandidate, error) {
+	var schoolTenantID int64
+	if s.deploy.IsSchool() {
+		schoolTenantID = s.deploy.SchoolTenantID
+		if schoolTenantID <= 0 {
+			return nil, apperr.ErrIdentityInvalidCredentials
+		}
+	}
+	var candidates []LoginCandidate
+	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
+		var err error
+		candidates, err = tx.ListAccountsByPhoneHash(ctx, phoneHash, schoolTenantID)
+		return err
+	}); err != nil {
+		return nil, apperr.ErrIdentityInvalidCredentials.WithCause(err)
+	}
+	if len(candidates) == 0 {
+		return nil, apperr.ErrIdentityInvalidCredentials
+	}
+	return candidates, nil
 }
 
 // LoginNo 用学校短码和学号工号完成备用登录。
@@ -152,7 +152,7 @@ func (s *Service) LoginNo(ctx context.Context, req LoginNoRequest, device, ip st
 	}); err != nil {
 		return LoginResponse{}, apperr.ErrIdentityInvalidCredentials.WithCause(err)
 	}
-	return s.finishPasswordLogin(ctx, tenantID, account.ID, req.Password, device, ip)
+	return s.finishPasswordLogin(ctx, tenantID, account.ID, nil, req.Password, device, ip)
 }
 
 // LoginSMS 使用短信验证码登录指定租户账号,验证码只作为认证因子不改变账号状态校验。
@@ -208,7 +208,7 @@ func (s *Service) LoginSMS(ctx context.Context, req LoginSMSRequest, device, ip 
 			authErr = err
 			return s.auditLoginFailure(ctx, a, "sms")
 		}
-		out, err = s.issueTenantLoginInTx(ctx, tx, a, device, ip)
+		out, err = s.issueLockedTenantLogin(ctx, tx, a, device, ip)
 		return err
 	}); err != nil {
 		return LoginResponse{}, apperr.AsAppError(err)
@@ -237,7 +237,7 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken, device, ip str
 	if err == nil {
 		return s.refreshTenantSession(ctx, tenantSession, device, ip)
 	}
-	if !db.IsNoRows(err) {
+	if !storeerr.IsMissing(err) {
 		return LoginResponse{}, apperr.ErrInternal.WithCause(err)
 	}
 	var platformSession PlatformAuthSession
@@ -250,7 +250,7 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken, device, ip str
 		return nil
 	})
 	if err != nil {
-		if !db.IsNoRows(err) {
+		if !storeerr.IsMissing(err) {
 			return LoginResponse{}, apperr.ErrInternal.WithCause(err)
 		}
 		return LoginResponse{}, apperr.ErrIdentitySessionInvalid
@@ -289,7 +289,7 @@ func (s *Service) Logout(ctx context.Context, sessionID int64) error {
 		if err := tx.RevokeAuthSession(ctx, id.TenantID, sessionID); err != nil {
 			return err
 		}
-		return s.auditLogout(ctx, id.TenantID, id.AccountID, audit.ActorRoleFromAccount(ToContractAccount(account, "")))
+		return s.auditLogout(ctx, id.TenantID, id.AccountID, audit.ActorRoleFromAccount(ToContractAccount(account)))
 	}); err != nil {
 		return apperr.ErrInternal.WithCause(err)
 	}
@@ -314,7 +314,7 @@ func (s *Service) Activate(ctx context.Context, req ActivateRequest) (LoginRespo
 		code = row
 		return nil
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return LoginResponse{}, apperr.ErrIdentityActivationInvalid
 		}
 		return LoginResponse{}, apperr.ErrInternal.WithCause(err)
@@ -347,7 +347,7 @@ func (s *Service) Activate(ctx context.Context, req ActivateRequest) (LoginRespo
 		if account.Status != AccountStatusPending {
 			return apperr.ErrIdentityActivationInvalid
 		}
-		if _, err := tx.UpdateAccountPassword(ctx, code.AccountID, code.TenantID, passwordHash, false, AccountStatusActive); err != nil {
+		if err := tx.UpdateAccountPassword(ctx, code.AccountID, code.TenantID, passwordHash, false); err != nil {
 			return err
 		}
 		consumed, err := tx.ConsumeActivationCode(ctx, code.TenantID, code.AccountID, hash)
@@ -422,7 +422,7 @@ func (s *Service) ResetPassword(ctx context.Context, req PasswordResetRequest) e
 			}
 			return err
 		}
-		if _, err := tx.UpdateAccountPassword(ctx, account.ID, tenantID, passwordHash, false, AccountStatusActive); err != nil {
+		if err := tx.UpdateAccountPassword(ctx, account.ID, tenantID, passwordHash, false); err != nil {
 			return err
 		}
 		if err := tx.RevokeAccountSessions(ctx, tenantID, account.ID); err != nil {
@@ -436,7 +436,7 @@ func (s *Service) ResetPassword(ctx context.Context, req PasswordResetRequest) e
 }
 
 // finishPasswordLogin 校验密码和状态后创建单端会话并签发 Token。
-func (s *Service) finishPasswordLogin(ctx context.Context, tenantID, accountID int64, password, device, ip string) (LoginResponse, error) {
+func (s *Service) finishPasswordLogin(ctx context.Context, tenantID, accountID int64, loginPhoneHash []byte, password, device, ip string) (LoginResponse, error) {
 	if !tenantAllowedForDeployment(tenantID, s.deploy) {
 		return LoginResponse{}, apperr.ErrIdentityInvalidCredentials
 	}
@@ -458,6 +458,9 @@ func (s *Service) finishPasswordLogin(ctx context.Context, tenantID, accountID i
 		return LoginResponse{}, apperr.ErrIdentityInvalidCredentials.WithCause(err)
 	}
 	now := timex.Now()
+	if loginPhoneHash != nil && !hmac.Equal(loginPhoneHash, account.PhoneHash) {
+		return LoginResponse{}, apperr.ErrIdentityInvalidCredentials
+	}
 	if err := EnsureTenantCanLogin(tenantSnapshot, now); err != nil {
 		return LoginResponse{}, err
 	}
@@ -471,15 +474,24 @@ func (s *Service) finishPasswordLogin(ctx context.Context, tenantID, accountID i
 		}
 		return LoginResponse{}, apperr.ErrIdentityInvalidCredentials
 	}
-	return s.issueTenantLogin(ctx, account, device, ip)
+	return s.issueTenantLogin(ctx, account, loginPhoneHash, device, ip)
 }
 
 // issueTenantLogin 将密码登录的失败计数清理、会话替换和审计同事务提交。
-func (s *Service) issueTenantLogin(ctx context.Context, account Account, device, ip string) (LoginResponse, error) {
+func (s *Service) issueTenantLogin(ctx context.Context, account Account, loginPhoneHash []byte, device, ip string) (LoginResponse, error) {
 	var out LoginResponse
 	if err := s.store.TenantTx(ctx, account.TenantID, func(ctx context.Context, tx TxStore) error {
-		var err error
-		out, err = s.issueTenantLoginInTx(ctx, tx, account, device, ip)
+		if err := tx.LockAccount(ctx, account.TenantID, account.ID); err != nil {
+			return err
+		}
+		current, err := tx.GetAccount(ctx, account.ID)
+		if err != nil {
+			return err
+		}
+		if current.PasswordHash != account.PasswordHash || (loginPhoneHash != nil && !hmac.Equal(current.PhoneHash, loginPhoneHash)) {
+			return apperr.ErrIdentityInvalidCredentials
+		}
+		out, err = s.issueLockedTenantLogin(ctx, tx, current, device, ip)
 		if err != nil {
 			return err
 		}
@@ -490,23 +502,13 @@ func (s *Service) issueTenantLogin(ctx context.Context, account Account, device,
 	return out, nil
 }
 
-func (s *Service) issueTenantLoginInTx(ctx context.Context, tx TxStore, account Account, device, ip string) (LoginResponse, error) {
+// 调用方必须持有账号锁并已核对该登录方式的身份绑定。
+func (s *Service) issueLockedTenantLogin(ctx context.Context, tx TxStore, account Account, device, ip string) (LoginResponse, error) {
 	if !tenantAllowedForDeployment(account.TenantID, s.deploy) {
 		return LoginResponse{}, apperr.ErrIdentityInvalidCredentials
 	}
-	// 锁账号而非已有会话，首次并发登录也必须串行化。
-	if err := tx.LockAccount(ctx, account.TenantID, account.ID); err != nil {
+	if err := EnsureAccountCanLogin(account, timex.Now()); err != nil {
 		return LoginResponse{}, err
-	}
-	current, err := tx.GetAccount(ctx, account.ID)
-	if err != nil {
-		return LoginResponse{}, err
-	}
-	if err := EnsureAccountCanLogin(current, timex.Now()); err != nil {
-		return LoginResponse{}, err
-	}
-	if current.PasswordHash != account.PasswordHash {
-		return LoginResponse{}, apperr.ErrIdentityInvalidCredentials
 	}
 	t, err := tx.GetTenantByID(ctx, account.TenantID)
 	if err != nil {
@@ -515,7 +517,6 @@ func (s *Service) issueTenantLoginInTx(ctx context.Context, tx TxStore, account 
 	if err := EnsureTenantCanLogin(t, timex.Now()); err != nil {
 		return LoginResponse{}, err
 	}
-	account = current
 	if err := tx.RevokeAccountSessions(ctx, account.TenantID, account.ID); err != nil {
 		return LoginResponse{}, err
 	}
@@ -527,7 +528,7 @@ func (s *Service) issueTenantLoginInTx(ctx context.Context, tx TxStore, account 
 	if err != nil {
 		return LoginResponse{}, err
 	}
-	if err := s.auditLogin(ctx, account.TenantID, account.ID, audit.ActorRoleFromAccount(ToContractAccount(account, phonePlain))); err != nil {
+	if err := s.auditLogin(ctx, account.TenantID, account.ID, audit.ActorRoleFromAccount(ToContractAccount(account))); err != nil {
 		return LoginResponse{}, err
 	}
 	dto := ToAccountDTO(account, phonePlain)
@@ -635,7 +636,7 @@ func (s *Service) refreshTenantSession(ctx context.Context, old AuthSession, dev
 		out, err = s.createTenantSession(ctx, tx, a, device, ip, current.LoginID)
 		return err
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return LoginResponse{}, apperr.ErrIdentitySessionInvalid
 		}
 		return LoginResponse{}, apperr.AsAppError(err)
@@ -685,7 +686,7 @@ func (s *Service) refreshPlatformSession(ctx context.Context, old PlatformAuthSe
 		out, err = s.createPlatformSession(ctx, tx, admin.ID, device, ip)
 		return err
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return LoginResponse{}, apperr.ErrIdentitySessionInvalid
 		}
 		return LoginResponse{}, apperr.AsAppError(err)

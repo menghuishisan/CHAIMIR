@@ -3,6 +3,7 @@ package grade
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"math"
@@ -13,9 +14,8 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/intx"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
-	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/textx"
 )
@@ -29,13 +29,10 @@ func (s *Service) runWarningNotificationsOnce(ctx context.Context) error {
 	if !ok || limit <= 0 || s.cfg.LockOutboxStaleMs <= 0 {
 		return apperr.ErrGradeEventPublishFailed
 	}
-	token, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return apperr.ErrGradeEventPublishFailed.WithCause(err)
-	}
+	token := rand.Text()
 	now := timex.Now()
 	var items []WarningNotification
-	err = s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
+	err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var err error
 		items, err = tx.ClaimGradeWarningNotifications(ctx, limit, now, token, now.Add(time.Duration(s.cfg.LockOutboxStaleMs)*time.Millisecond))
 		return err

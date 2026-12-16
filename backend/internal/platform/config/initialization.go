@@ -31,7 +31,6 @@ type InitializationConfig struct {
 	Bootstrap        BootstrapConfig
 	MigrationTimeout time.Duration
 	GrantTimeout     time.Duration
-	NodeID           int64
 }
 
 type AcceptanceSeedConfig struct {
@@ -45,7 +44,6 @@ func LoadInitialization() (*InitializationConfig, error) {
 	env := requiredEnv{&errs}
 	cfg := &InitializationConfig{
 		seedSettings: loadSeedSettings(env),
-		NodeID:       loadSnowflakeNode(env),
 	}
 	if cfg.Deploy.IsSchool() {
 		cfg.IdentityKeys = loadIdentityKeys(env)
@@ -156,8 +154,8 @@ func loadBucketRetention(env requiredEnv) int {
 
 func loadSnowflakeNode(env requiredEnv) int64 {
 	nodeID := env.int64("SNOWFLAKE_NODE_ID")
-	if nodeID < 0 || nodeID > 1023 {
-		*env.errs = append(*env.errs, "SNOWFLAKE_NODE_ID 必须在 0 到 1023 之间,且同一部署内每个后端副本必须唯一")
+	if nodeID < 0 || nodeID > maxServerNodeID {
+		*env.errs = append(*env.errs, fmt.Sprintf("SNOWFLAKE_NODE_ID 必须为 0 到 %d 之间的独立后端副本编号", maxServerNodeID))
 	}
 	return nodeID
 }

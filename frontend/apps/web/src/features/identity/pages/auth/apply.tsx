@@ -3,9 +3,10 @@
 // 单页表单:当前公开契约没有服务端草稿接口,不拆成会丢失中间状态的前端向导(规范 §9)。
 // 机构类型枚举与 tenantApplicationSchoolTypeLabel 同源,避免前后端两套文案。
 
+import { AUTH_PATHS } from '../../../../utils/roleRouting'
 import React, { useCallback, useId, useState } from 'react'
 import { ArrowLeft, Save } from 'lucide-react'
-import { Icon, Select } from '@chaimir/ui'
+import { FormField, Icon, Select } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import {
   tenantApplicationSchoolTypeLabel,
@@ -18,10 +19,8 @@ import {
   type TenantApplicationSchoolType,
 } from '../../options'
 import {
-  AuthField,
   AuthFormError,
   AuthHeading,
-  AuthPanel,
   AuthQuietLink,
   AuthSubmit,
   AuthSuccess,
@@ -97,7 +96,7 @@ export default function ApplyPage() {
   const fieldId = useId()
   const [draftState, setDraftState] = useState(readApplicationDraft)
   const { schoolName, schoolType, contactName, contactPhone, contactEmail } = draftState.draft
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     schoolName: requiredError(schoolName, '请输入学校名称'),
     contactName: requiredError(contactName, '请输入联系人姓名'),
     contactPhone: phoneError(contactPhone, '联系电话'),
@@ -123,7 +122,7 @@ export default function ApplyPage() {
   const handleSubmit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
 
       setSubmitting(true)
       setFormError(null)
@@ -151,29 +150,29 @@ export default function ApplyPage() {
         setSubmitting(false)
       }
     },
-    [contactEmail, contactName, contactPhone, schoolName, schoolType, validate],
+    [contactEmail, contactName, contactPhone, schoolName, schoolType, validateSubmit],
   )
 
   if (done) {
     return (
-      <AuthPanel>
+      <>
         {/* 尾链是弱化通路:申请人此刻还没有账号,登录不是他的下一步(下一步是等平台联系) */}
         <AuthSuccess
           title="申请已提交"
           description="平台运营人员会通过您留下的电话或邮箱与您联系,确认后为学校开通账号。请留意来电与邮件。"
         >
           <AuthFormError message={draftState.warning} />
-          <AuthQuietLink to="/auth/login" icon={ArrowLeft}>
+          <AuthQuietLink to={AUTH_PATHS.schoolLogin} icon={ArrowLeft}>
             返回登录
           </AuthQuietLink>
         </AuthSuccess>
-      </AuthPanel>
+      </>
     )
   }
 
   return (
-    <AuthPanel>
-      <form className="w-full max-w-md" onSubmit={handleSubmit} noValidate>
+    <>
+      <form ref={validationRef} className="w-full max-w-md" onSubmit={handleSubmit} noValidate>
         <div className="flex items-start justify-between gap-4">
           <AuthHeading
             title="申请学校入驻"
@@ -201,10 +200,9 @@ export default function ApplyPage() {
         />
 
         {/* 机构类型:认证页是墨色底层,用设计系统 Select 的深色变体(不在页面手拼深色控件) */}
-        <AuthField label="机构类型" htmlFor={`${fieldId}-type`}>
+        <FormField onDark className="mt-6" label="机构类型" htmlFor={`${fieldId}-type`}>
           <Select
             onDark
-            id={`${fieldId}-type`}
             value={String(schoolType)}
             options={TENANT_APPLICATION_SCHOOL_TYPES.map((type) => ({
               value: String(type),
@@ -213,7 +211,7 @@ export default function ApplyPage() {
             // 选项只由 TENANT_APPLICATION_SCHOOL_TYPES 渲染,取值必然落在枚举内
             onValueChange={(value) => updateDraft({ schoolType: Number(value) as TenantApplicationSchoolType })}
           />
-        </AuthField>
+        </FormField>
 
         <h2 className="mt-10 text-sm font-semibold text-on-dark">联系人</h2>
 
@@ -255,10 +253,10 @@ export default function ApplyPage() {
 
         <AuthSubmit loading={submitting}>提交申请</AuthSubmit>
 
-        <AuthQuietLink to="/auth/login" icon={ArrowLeft}>
+        <AuthQuietLink to={AUTH_PATHS.schoolLogin} icon={ArrowLeft}>
           返回登录
         </AuthQuietLink>
       </form>
-    </AuthPanel>
+    </>
   )
 }

@@ -23,25 +23,28 @@ import {
 } from 'lucide-react'
 import { AccountStatus, BaseIdentity, UserRole, type Account } from '@chaimir/api-client'
 import {
+  Empty,
+  FilterField,
+  FilterBar,
+  DataPanel,
   Badge,
   Button,
   buttonVariants,
   Callout,
   Checkbox,
-  Icon,
   IconButton,
   Menu,
   MenuContent,
   MenuItem,
   MenuSeparator,
   MenuTrigger,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Pagination,
@@ -51,10 +54,10 @@ import {
   Table,
   toast,
   type TableColumn,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceError } from '../../../../components/ResourceState'
-import { SearchBox } from '../../../../components/SearchBox'
 import { useAsyncResource, usePagedResource, useUrlState } from '../../../../hooks'
 import { segmentCounts } from '../../../../utils/facets'
 import { formatDateTime, formatRelativeOccurrence } from '../../../../utils/formatters'
@@ -151,7 +154,7 @@ export default function SchoolAdminUsersPage() {
   )
 
   // 勾选只属于当前这一页、这组筛选:换筛选或翻页就作废,不对看不见的行做批量操作
-  const selectionScope = `${query.status}|${query.role}|${query.class}|${query.q}|${accounts.page}|${accounts.refreshVersion}`
+  const selectionScope = `${query.status}|${query.role}|${query.class}|${query.q}|${accounts.pagination.page}|${accounts.refreshVersion}`
   const [selection, setSelection] = useState<{ scope: string; ids: Set<string> }>({ scope: '', ids: new Set() })
   const selected = useMemo(
     () => (selection.scope === selectionScope ? selection.ids : new Set<string>()),
@@ -237,18 +240,20 @@ export default function SchoolAdminUsersPage() {
     />
   )
 
+  const selectAccount = (account: Account, className?: string) => (
+    <Checkbox
+      checked={selected.has(account.id)}
+      aria-label={`选择 ${account.name}`}
+      className={className}
+      onCheckedChange={() => toggle(account.id)}
+    />
+  )
+
   const columns: TableColumn<Account>[] = [
     {
       key: 'select',
-      header: (
-        <Checkbox
-          checked={allSelected}
-          aria-label="选择本页全部账号"
-          disabled={list.length === 0}
-          onCheckedChange={(checked) => setSelected(checked === true ? new Set(list.map((account) => account.id)) : new Set())}
-        />
-      ),
-      render: (account) => <Checkbox checked={selected.has(account.id)} aria-label={`选择 ${account.name}`} onCheckedChange={() => toggle(account.id)} />,
+      header: <span className="sr-only">选择账号</span>,
+      render: (account) => selectAccount(account),
     },
     {
       key: 'name',
@@ -322,46 +327,6 @@ export default function SchoolAdminUsersPage() {
         }
       />
 
-      <div className="mb-4 flex flex-col gap-3">
-        <SegmentedControl
-          aria-label="按账号状态筛选"
-          options={STATUS_SEGMENTS.map((segment) => ({ value: segment.value, label: segment.label, count: counts[segment.value] }))}
-          value={query.status}
-          onValueChange={(value) => setQuery({ status: value })}
-          className="max-w-full self-start overflow-x-auto"
-        />
-        <div className="flex flex-wrap items-center gap-3">
-          <Select
-            aria-label="按身份筛选"
-            value={query.role}
-            onValueChange={(value) => setQuery({ role: value })}
-            options={[
-              { value: 'all', label: '全部身份' },
-              { value: 'teacher', label: '教师' },
-              { value: 'student', label: '学生' },
-            ]}
-            className="w-full sm:w-36"
-          />
-          <Select
-            aria-label="按班级筛选"
-            value={query.class || ALL_CLASSES}
-            onValueChange={(value) => setQuery({ class: value === ALL_CLASSES ? '' : value })}
-            options={[
-              { value: ALL_CLASSES, label: '全部班级' },
-              ...(org.data?.classes ?? []).map((entity) => ({ value: entity.id, label: entity.name })),
-            ]}
-            className="w-full sm:w-48"
-          />
-          <SearchBox
-            label="搜索账号"
-            placeholder="搜索姓名、学工号或完整手机号"
-            value={query.q}
-            onSearch={(value) => setQuery({ q: value })}
-            className="sm:ml-auto"
-          />
-        </div>
-      </div>
-
       {actionError ? (
         <Callout tone="danger" className="mb-4">
           {actionError}
@@ -389,36 +354,92 @@ export default function SchoolAdminUsersPage() {
         </div>
       ) : null}
 
-      {accounts.status === 'error' ? (
-        <ResourceError resource={accounts} />
-      ) : accounts.status === 'empty' ? (
-        <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
-          <Icon icon={Users} size="lg" className="text-ink-faint" />
-          <p className="mt-3 text-md font-semibold text-ink">{filtered ? '没有匹配的账号' : '还没有账号'}</p>
-          <p className="mt-1.5 text-sm text-ink-sub">
-            {filtered ? '换个条件再试,或清空筛选查看全部账号。' : '先建立组织架构,再单个新增或批量导入教师与学生账号。'}
-          </p>
-          <div className="mt-5 flex flex-wrap justify-center gap-2">
-            {filtered ? (
+      <DataPanel
+        label="账号列表"
+        filter={
+          <FilterBar label="账号列表筛选">
+            <SegmentedControl
+              aria-label="按账号状态筛选"
+              options={STATUS_SEGMENTS.map((segment) => ({ value: segment.value, label: segment.label, count: counts[segment.value] }))}
+              value={query.status}
+              onValueChange={(value) => setQuery({ status: value })}
+              className="max-w-full self-start overflow-x-auto"
+            />
+            <div className="flex flex-wrap items-center gap-3">
+              <FilterField label="身份" htmlFor="account-role">
+                <Select
+                  id="account-role"
+                  value={query.role}
+                  onValueChange={(value) => setQuery({ role: value })}
+                  options={[
+                    { value: 'all', label: '全部身份' },
+                    { value: 'teacher', label: '教师' },
+                    { value: 'student', label: '学生' },
+                  ]}
+                  className="w-full sm:w-36"
+                />
+              </FilterField>
+              <FilterField label="班级" htmlFor="account-class">
+                <Select
+                  id="account-class"
+                  value={query.class || ALL_CLASSES}
+                  onValueChange={(value) => setQuery({ class: value === ALL_CLASSES ? '' : value })}
+                  options={[
+                    { value: ALL_CLASSES, label: '全部班级' },
+                    ...(org.data?.classes ?? []).map((entity) => ({ value: entity.id, label: entity.name })),
+                  ]}
+                  className="w-full sm:w-48"
+                />
+              </FilterField>
+              <SearchBox
+                label="搜索账号"
+                placeholder="搜索姓名、学工号或完整手机号"
+                value={query.q}
+                onSearch={(value) => setQuery({ q: value })}
+                className="sm:ml-auto"
+              />
+            </div>
+          </FilterBar>
+        }
+        footer={<Pagination {...accounts.pagination} />}
+      >
+        {accounts.status === 'success' && list.length > 0 && (
+          <div className="border-b border-line px-4 py-3">
+            <Checkbox
+              label="选择本页全部账号"
+              checked={allSelected ? true : selected.size > 0 ? 'indeterminate' : false}
+              onCheckedChange={(checked) =>
+                setSelected(checked === true ? new Set(list.map((account) => account.id)) : new Set())
+              }
+            />
+          </div>
+        )}
+        {accounts.status === 'error' ? (
+          <ResourceError resource={accounts} />
+        ) : accounts.status === 'empty' ? (
+          <Empty
+            icon={Users}
+            title={filtered ? '没有匹配的账号' : '还没有账号'}
+            description={filtered ? '换个条件再试,或清空筛选查看全部账号。' : '先建立组织架构,再单个新增或批量导入教师与学生账号。'}
+            action={filtered ? (
               <Button variant="outline" onClick={() => setQuery({ status: 'all', role: 'all', class: '', q: '' })}>
                 清空筛选
               </Button>
             ) : (
-              <>
+              <div className="flex flex-wrap justify-center gap-2">
                 <Button variant="primary" leftIcon={UserPlus} onClick={() => setFormTarget({})}>
                   新增账号
                 </Button>
                 <Link to="/school-admin/organization" className={buttonVariants({ variant: 'outline' })}>
                   先去建组织架构
                 </Link>
-              </>
+              </div>
             )}
-          </div>
-        </div>
-      ) : (
-        <>
+          />
+        ) : (
           <Table
             columns={columns}
+            elevated={false}
             data={list}
             rowKey={(account) => account.id}
             loading={accounts.status === 'loading' && !accounts.data}
@@ -428,14 +449,11 @@ export default function SchoolAdminUsersPage() {
               title: account.name,
               meta: `${account.no ?? '—'} · ${baseIdentityLabel(account.base_identity)}${account.org_id && orgName.get(account.org_id) ? ` · ${orgName.get(account.org_id)}` : ''}`,
               badge: <StatusIndicator tone={accountStatusTone(account.status)} label={accountStatusLabel(account.status)} />,
-              action: menuFor(account),
+              action: <>{selectAccount(account, 'mx-3')}{menuFor(account)}</>,
             })}
           />
-          <div className="mt-4">
-            <Pagination page={accounts.page} pageSize={accounts.pageSize} total={accounts.total} onPageChange={accounts.setPage} />
-          </div>
-        </>
-      )}
+        )}
+      </DataPanel>
 
       {formTarget ? (
         <AccountFormModal
@@ -462,53 +480,53 @@ export default function SchoolAdminUsersPage() {
         <ResetPasswordModal account={resetTarget} onClose={() => setResetTarget(undefined)} onDone={() => setResetTarget(undefined)} />
       ) : null}
 
-      <Modal open={confirm !== undefined} onOpenChange={(open) => !open && !working && setConfirm(undefined)}>
-        <ModalContent size="sm">
+      <Dialog open={confirm !== undefined} onOpenChange={(open) => !open && !working && setConfirm(undefined)}>
+        <DialogContent size="sm">
           {confirm ? (
             <>
-              <ModalHeader>
-                <ModalTitle>{ACTION_COPY[confirm.action].title}</ModalTitle>
-                <ModalDescription>{ACTION_COPY[confirm.action].description}</ModalDescription>
-              </ModalHeader>
-              <ModalBody>
+              <DialogHeader>
+                <DialogTitle>{ACTION_COPY[confirm.action].title}</DialogTitle>
+                <DialogDescription>{ACTION_COPY[confirm.action].description}</DialogDescription>
+              </DialogHeader>
+              <DialogBody>
                 <p className="text-base font-medium text-ink">
                   {confirm.account.name}
                   {confirm.account.no ? <span className="ml-2 font-mono text-sm text-ink-sub">{confirm.account.no}</span> : null}
                 </p>
-              </ModalBody>
-              <ModalFooter>
+              </DialogBody>
+              <DialogFooter>
                 <Button variant="outline" disabled={working} onClick={() => setConfirm(undefined)}>
                   取消
                 </Button>
                 <Button variant={ACTION_COPY[confirm.action].danger ? 'danger' : 'primary'} loading={working} onClick={() => void runAction()}>
                   {ACTION_COPY[confirm.action].confirm}
                 </Button>
-              </ModalFooter>
+              </DialogFooter>
             </>
           ) : null}
-        </ModalContent>
-      </Modal>
+        </DialogContent>
+      </Dialog>
 
-      <Modal open={batchAction !== undefined} onOpenChange={(open) => !open && !working && setBatchAction(undefined)}>
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>{batchAction === 'disable' ? `停用选中的 ${selected.size} 个账号?` : `恢复选中的 ${selected.size} 个账号?`}</ModalTitle>
-            <ModalDescription>
+      <Dialog open={batchAction !== undefined} onOpenChange={(open) => !open && !working && setBatchAction(undefined)}>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>{batchAction === 'disable' ? `停用选中的 ${selected.size} 个账号?` : `恢复选中的 ${selected.size} 个账号?`}</DialogTitle>
+            <DialogDescription>
               {batchAction === 'disable'
                 ? '被选中的账号将无法登录,历史数据保留。可以随时恢复。'
                 : '被选中的账号回到正常状态,可以重新登录。'}
-            </ModalDescription>
-          </ModalHeader>
-          <ModalFooter>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
             <Button variant="outline" disabled={working} onClick={() => setBatchAction(undefined)}>
               取消
             </Button>
             <Button variant="primary" loading={working} onClick={() => void runBatch()}>
               {batchAction === 'disable' ? '确认停用' : '确认恢复'}
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </PageScaffold>
   )
 }

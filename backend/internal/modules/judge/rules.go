@@ -7,8 +7,8 @@ import (
 	"regexp"
 	"strings"
 
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/privacy"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/contracts/resultsafety"
 )
 
 // hasDeterministicExpectation 拒绝已启用的非确定性标记；空标记不启用。
@@ -70,7 +70,7 @@ func validateResultDetails(details []JudgeResultDetail) error {
 
 // containsSensitiveMaterial 以保守关键词防止答案、flag、私钥等进入学生可见结果。
 func containsSensitiveMaterial(value string) bool {
-	return privacy.ContainsResultSensitiveText(value)
+	return resultsafety.ContainsResultSensitiveText(value)
 }
 
 // sanitizeReplayMap 递归过滤答案、凭据和内部字段,保留链交易复现所需的公开参数。
@@ -81,7 +81,7 @@ func sanitizeReplayMap(input map[string]any) map[string]any {
 	out := make(map[string]any, len(input))
 	for key, value := range input {
 		key = strings.TrimSpace(key)
-		if key == "" || strings.HasPrefix(key, "_") || privacy.IsResultSensitiveKey(key) {
+		if key == "" || strings.HasPrefix(key, "_") || resultsafety.IsResultSensitiveKey(key) {
 			continue
 		}
 		if clean, ok := sanitizeReplayValue(value); ok {

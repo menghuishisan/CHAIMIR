@@ -5,7 +5,7 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 )
 
 // GetTenantConfig 读取当前租户配置,仅学校管理员可访问。

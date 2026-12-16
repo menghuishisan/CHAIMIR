@@ -10,13 +10,13 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/contracts/resultsafety"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/jsonvalue"
-	"chaimir/pkg/privacy"
 )
 
 var (
@@ -99,18 +99,6 @@ func packageListStatus(value string, mine bool) (int16, error) {
 		return 0, nil
 	}
 	return packageStatusFromText(normalized)
-}
-
-// mineFlagFromQuery 解析「只看我提交的」过滤开关,非法取值显式报错。
-func mineFlagFromQuery(value string) (bool, error) {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "", "false":
-		return false, nil
-	case "true":
-		return true, nil
-	default:
-		return false, apperr.ErrQueryParamInvalid
-	}
 }
 
 // reviewResultFromQuery 解析审核列表状态过滤条件,非法枚举显式报错。
@@ -407,10 +395,10 @@ func publicValue(value any) (any, bool) {
 	}
 }
 
-// publicReplayKey 统一复用 pkg/privacy 判断用户可见结果敏感字段。
+// publicReplayKey 统一复用 contracts/resultsafety 判断用户可见结果敏感字段。
 func publicReplayKey(key string) bool {
 	key = strings.ToLower(strings.TrimSpace(key))
-	return key != "" && !strings.HasPrefix(key, "_") && !privacy.IsResultSensitiveKey(key) && payloadKeyPattern.MatchString(key)
+	return key != "" && !strings.HasPrefix(key, "_") && !resultsafety.IsResultSensitiveKey(key) && payloadKeyPattern.MatchString(key)
 }
 
 // shareUsable 判断分享码是否仍可公开读取。

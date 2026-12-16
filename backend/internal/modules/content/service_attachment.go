@@ -10,17 +10,17 @@ import (
 	"log/slog"
 	"strings"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
 // UploadAttachment 通过统一文件服务校验并写入附件对象,正文只应保存返回的 object_ref。
-func (s *Service) UploadAttachment(ctx context.Context, actor auditActorSnapshot, req UploadAttachmentRequest) (AttachmentUploadDTO, error) {
+func (s *Service) UploadAttachment(ctx context.Context, actor auditActorSnapshot, resourceID string, req upload.File) (AttachmentUploadDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return AttachmentUploadDTO{}, err
@@ -28,7 +28,7 @@ func (s *Service) UploadAttachment(ctx context.Context, actor auditActorSnapshot
 	if err := actor.validate(id); err != nil {
 		return AttachmentUploadDTO{}, err
 	}
-	resourceID := strings.TrimSpace(req.ResourceID)
+	resourceID = strings.TrimSpace(resourceID)
 	if resourceID == "" {
 		resourceID = "draft"
 	}

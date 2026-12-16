@@ -10,8 +10,8 @@ import (
 
 	"chaimir/internal/contracts"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
@@ -95,7 +95,7 @@ func (s *Service) startSandbox(ctx context.Context, tenantID, sandboxID int64) (
 	if err := s.orchestrator.CreateSandboxResources(ctx, bootstrapPlan, archives); err != nil {
 		return apperr.ErrSandboxCreateFailed.WithCause(err)
 	}
-	if err := s.cleanWorkspaceBeforeAccess(ctx, plan.Sandbox, workspace); err != nil {
+	if err := s.prepareWorkspaceBeforeAccess(ctx, plan.Sandbox, workspace); err != nil {
 		return err
 	}
 	bootstrapPhase := SandboxPhaseReady

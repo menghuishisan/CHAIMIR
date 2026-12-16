@@ -5,7 +5,7 @@
 import { useEffect, useReducer } from 'react'
 import { Link } from 'react-router'
 import { Lock, Stamp } from 'lucide-react'
-import { Button, buttonVariants, Icon, type AutosaveState } from '@chaimir/ui'
+import { Button, buttonVariants, Icon } from '@chaimir/ui'
 import { formatDateTime, formatRelativeOccurrence } from '../../../../utils/formatters'
 
 /** 「N 分钟前」的刷新间隔 */
@@ -15,8 +15,10 @@ const RELATIVE_TIME_REFRESH_MS = 30_000
 const BAR_CLASS =
   'sticky bottom-4 z-sticky mt-6 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-lg bg-dark-surface px-4 py-3 text-sm text-on-dark shadow-lg'
 
+export type AssignmentAutosaveState = 'idle' | 'saving' | 'saved' | 'error'
+
 export interface AssignmentActionBarProps {
-  autosaveState: AutosaveState
+  autosaveState: AssignmentAutosaveState
   /** 与服务器上的作答相比有几题改动未保存 */
   dirtyCount: number
   savedAt: Date | undefined
@@ -113,7 +115,7 @@ function SaveStatus({
   savedAt,
   conflict,
 }: {
-  state: AutosaveState
+  state: AssignmentAutosaveState
   dirtyCount: number
   savedAt: Date | undefined
   conflict: boolean

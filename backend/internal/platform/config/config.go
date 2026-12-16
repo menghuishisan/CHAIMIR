@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"chaimir/internal/platform/netx"
 	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 
@@ -554,6 +555,13 @@ type MonitoringConfig struct {
 	AllowedPanelOrigins []string
 }
 
+// 保留两个独立节点给初始化与备份任务，在线副本使用其余编号。
+const (
+	BackupNodeID    = 1023
+	MigrationNodeID = BackupNodeID - 1
+	maxServerNodeID = MigrationNodeID - 1
+)
+
 // SnowflakeConfig 描述雪花 ID 节点编号。
 type SnowflakeConfig struct {
 	NodeID int64
@@ -899,8 +907,13 @@ func Load() (*Config, error) {
 	if len(c.Monitoring.AllowedPanelOrigins) == 0 {
 		errs = append(errs, "MONITORING_ALLOWED_PANEL_ORIGINS 至少配置一个 HTTPS origin")
 	}
+	for _, origin := range c.Server.WSAllowedOrigins {
+		if !netx.ValidHTTPOrigin(origin) {
+			errs = append(errs, "WS_ALLOWED_ORIGINS 必须是 HTTP(S) origin")
+		}
+	}
 	for _, origin := range c.Monitoring.AllowedPanelOrigins {
-		if !validOrigin(origin) || !strings.HasPrefix(strings.ToLower(origin), "https://") {
+		if !netx.ValidHTTPOrigin(origin) || !strings.HasPrefix(strings.ToLower(origin), "https://") {
 			errs = append(errs, "MONITORING_ALLOWED_PANEL_ORIGINS 只能包含 HTTPS origin")
 		}
 	}
@@ -981,6 +994,9 @@ func Load() (*Config, error) {
 	}
 	if c.Server.WSPingIntervalSeconds <= 0 {
 		errs = append(errs, "WS_PING_INTERVAL_SECONDS 必须大于 0")
+	}
+	if c.Server.WSPingIntervalSeconds > 0 && c.Server.WSReadTimeoutSeconds > 0 && c.Server.WSPingIntervalSeconds >= c.Server.WSReadTimeoutSeconds {
+		errs = append(errs, "WS_PING_INTERVAL_SECONDS 必须短于 WS_READ_TIMEOUT_SECONDS")
 	}
 	if c.Server.WSReadLimitBytes <= 0 {
 		errs = append(errs, "WS_READ_LIMIT_BYTES 必须大于 0")
@@ -1433,7 +1449,7 @@ func Load() (*Config, error) {
 		errs = append(errs, "SMS_PROVIDER 只能为 http")
 	}
 	for _, origin := range c.Identity.SSOAllowedServiceOrigins {
-		if !validOrigin(origin) {
+		if !netx.ValidHTTPOrigin(origin) {
 			errs = append(errs, fmt.Sprintf("IDENTITY_SSO_ALLOWED_SERVICE_ORIGINS 包含非法 origin: %s", origin))
 		}
 	}
@@ -1442,12 +1458,6 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("配置加载失败:\n  - %s", strings.Join(errs, "\n  - "))
 	}
 	return c, nil
-}
-
-// validOrigin 校验 origin 只包含 scheme 和 host,避免把路径误纳入安全白名单。
-func validOrigin(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	return err == nil && u.Scheme != "" && u.Host != "" && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
 }
 
 // parseCIDRPrefixes 解析受控集群出站允许网段,拒绝部分解析或空网段导致的隐式放行。

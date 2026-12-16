@@ -7,12 +7,11 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/question"
 )
 
 // GetContentFace 读取调用租户内锁定版本的题面。
@@ -102,14 +101,13 @@ func (s *Service) GetJudgeSpec(ctx context.Context, tenantID int64, itemCode, it
 	}
 	spec := contracts.ContentJudgeSpec{ItemCode: item.ItemCode, ItemVersion: item.ItemVersion, VersionHash: item.VersionHash}
 	if item.Type == TypeTheoryQuestion {
-		definition, err := question.Decode(item.Body, true)
-		if err != nil || !definition.Automatic() {
+		definition, err := contracts.DecodeTheoryKey(item.Body)
+		if err != nil || definition.Kind == contracts.TheoryShortAnswer {
 			return contracts.ContentJudgeSpec{}, apperr.ErrContentBodyInvalid.WithCause(err)
 		}
 		spec.JudgerCode = contracts.JudgerCodeTheoryQuestion
 		spec.MaxScore = definition.MaxScore
-		spec.Expectation = definition.Face()
-		spec.Expectation["answer"] = item.Body["answer"]
+		spec.Expectation = definition.Expectation()
 		return spec, nil
 	}
 	raw, ok := item.Body["judge_config"].(map[string]any)

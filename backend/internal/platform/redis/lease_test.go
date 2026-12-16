@@ -80,6 +80,40 @@ func TestLeaseRejectsLateConfirmation(t *testing.T) {
 	}
 }
 
+func TestLeaseDeadlineCancelsWorkBeforeRefreshReturns(t *testing.T) {
+	client := leaseClient(t, miniredis.RunT(t))
+	var confirmations atomic.Int32
+	stopped, cleaned := make(chan struct{}), make(chan struct{})
+	client.rdb.AddHook(leaseReplyHook{process: func(ctx context.Context, cmd goredis.Cmder, next goredis.ProcessHook) error {
+		err := next(ctx, cmd)
+		if err == nil && strings.HasPrefix(cmd.Name(), "eval") && confirmations.Add(1) == 2 {
+			<-ctx.Done()
+			select {
+			case <-stopped:
+			case <-time.After(time.Second):
+				t.Error("work continued during expired renewal cleanup")
+			}
+			close(cleaned)
+		}
+		return err
+	}})
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	err := client.WithLease(ctx, "execution", 300*time.Millisecond, func(ctx context.Context) error {
+		<-ctx.Done()
+		close(stopped)
+		return nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("missing renewal deadline: %v", err)
+	}
+	select {
+	case <-cleaned:
+	default:
+		t.Error("returned before refresh cleanup")
+	}
+}
+
 func TestLeaseRenewsWithinRemainingInitialWindow(t *testing.T) {
 	server := miniredis.RunT(t)
 	client := leaseClient(t, server)
@@ -171,6 +205,30 @@ func leaseClient(t *testing.T, server *miniredis.Miniredis) *Client {
 		}
 	})
 	return client
+}
+
+func TestQuotaOperationsRejectMissingClientAndIdentity(t *testing.T) {
+	var client *Client
+	if _, err := client.ReserveQuota(context.Background(), "quota", "token", 1, time.Second); err == nil {
+		t.Fatal("ReserveQuota accepted an uninitialized client")
+	}
+	if err := client.RefundQuota(context.Background(), "quota", "token"); err == nil {
+		t.Fatal("RefundQuota accepted an uninitialized client")
+	}
+	client = &Client{}
+	if _, err := client.ReserveQuota(context.Background(), "quota", "token", 1, time.Second); err == nil {
+		t.Fatal("ReserveQuota accepted a missing Redis connection")
+	}
+	if err := client.RefundQuota(context.Background(), "quota", "token"); err == nil {
+		t.Fatal("RefundQuota accepted a missing Redis connection")
+	}
+	connected := leaseClient(t, miniredis.RunT(t))
+	if _, err := connected.ReserveQuota(context.Background(), "", "token", 1, time.Second); err == nil {
+		t.Fatal("ReserveQuota accepted an empty quota key")
+	}
+	if err := connected.RefundQuota(context.Background(), "quota", ""); err == nil {
+		t.Fatal("RefundQuota accepted an empty reservation token")
+	}
 }
 
 func TestQuotaRefundOnlyRemovesItsOwnReservation(t *testing.T) {

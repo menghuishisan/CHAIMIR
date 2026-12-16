@@ -23,13 +23,13 @@ import {
   Callout,
   Checkbox,
   DataPanel,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Empty,
   FormField,
   SegmentedControl,
@@ -83,7 +83,7 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
 
   const scopeValue = Number(scope) as TranscriptScope
   const needsSemester = scopeValue === TranscriptScope.SEMESTER
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     class: classId === '' ? '请先选择班级' : null,
     students: selected.size === 0 ? '请至少勾选一名学生'
       : selected.size > BATCH_LIMIT ? `一次最多生成 ${BATCH_LIMIT} 份,请分批处理` : null,
@@ -96,7 +96,7 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
   )
 
   const generate = useCallback(async () => {
-    if (working || !validate()) return
+    if (working || !validateSubmit()) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -111,7 +111,7 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
     } finally {
       setWorking(false)
     }
-  }, [needsSemester, selected, semesterId, validate, working])
+  }, [needsSemester, selected, semesterId, validateSubmit, working])
 
   /** download 逐份取件:授权是一次性的,每次点击重新签发。 */
   const download = useCallback(async (transcript: GradeTranscript) => {
@@ -170,15 +170,15 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
   ]
 
   return (
-    <Drawer open onOpenChange={(open) => !open && !working && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>批量生成成绩单</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>批量生成成绩单</DialogTitle>
+          <DialogDescription>
             按班级为学生生成成绩单,一次最多 {BATCH_LIMIT} 份。成绩单只包含已锁定的成绩,未审核通过的课程不计入。
-          </DrawerDescription>
-        </DrawerHeader>
-        <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <div className="flex flex-col gap-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <FormField label="班级" htmlFor="transcript-class" required error={errors.class}>
@@ -189,7 +189,6 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
                     label: `${item.name} · ${item.enrollment_year} 级`,
                   }))}
                   value={classId}
-                  invalid={Boolean(errors.class)}
                   onBlur={() => validate(['class'])}
                   placeholder={(classes.data ?? []).length > 0 ? '选择班级' : '暂无班级'}
                   disabled={(classes.data ?? []).length === 0}
@@ -200,7 +199,7 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
                   }}
                 />
               </FormField>
-              <FormField label="成绩单范围" required>
+              <FormField group label="成绩单范围" required>
                 <SegmentedControl
                   aria-label="成绩单范围"
                   size="sm"
@@ -226,7 +225,6 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
                     label: semester.name,
                   }))}
                   value={semesterId}
-                  invalid={Boolean(errors.semester)}
                   onBlur={() => validate(['semester'])}
                   placeholder="选择学期"
                   onValueChange={setSemesterId}
@@ -243,7 +241,7 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
                 skeleton={<Skeleton variant="line" lines={4} />}
               >
                 {(page) => (
-                  <FormField label="选择学生" required error={errors.students}>
+                  <FormField group label="选择学生" required error={errors.students}>
                     <div className="flex flex-col gap-2">
                       <div className="flex flex-wrap items-center gap-2">
                         <Button
@@ -323,8 +321,8 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
             />
           </DataPanel>
         ) : null}
-        </DrawerBody>
-        <DrawerFooter>
+        </DialogBody>
+        <DialogFooter>
           <span className="mr-auto text-sm text-ink-sub">{selected.size > 0 ? `已选 ${selected.size} 人` : '还没有选学生'}</span>
           <Button variant="outline" disabled={working} onClick={onClose}>
             关闭
@@ -332,8 +330,8 @@ export function TranscriptBatchDrawer({ onClose }: { onClose: () => void }) {
           <Button variant="primary" leftIcon={FileText} loading={working} disabled={selected.size === 0} onClick={() => void generate()}>
             生成 {selected.size > 0 ? `${selected.size} 份` : ''}成绩单
           </Button>
-        </DrawerFooter>
-      </DrawerContent>
-    </Drawer>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

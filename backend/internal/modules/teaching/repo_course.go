@@ -8,12 +8,11 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/teaching/internal/sqlcgen"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/storeerr"
 	"fmt"
 )
 
@@ -28,7 +27,7 @@ func (s *txStore) CreateCourse(ctx context.Context, course Course) (Course, erro
 	if err != nil {
 		return Course{}, err
 	}
-	row, err := s.q.CreateCourse(ctx, sqlcgen.CreateCourseParams{ID: course.ID, TenantID: course.TenantID, TeacherID: course.TeacherID, Name: course.Name, Description: course.Description, Type: course.Type, Difficulty: course.Difficulty, CoverRef: pgtypex.Text(course.CoverRef), SemesterID: course.SemesterID, Column10: formatNumber(course.Credits), Schedule: schedule, StartAt: timex.Timestamptz(course.StartAt), EndAt: timex.Timestamptz(course.EndAt), InviteCode: course.InviteCode, Status: course.Status, Visibility: course.Visibility})
+	row, err := s.q.CreateCourse(ctx, sqlcgen.CreateCourseParams{ID: course.ID, TenantID: course.TenantID, TeacherID: course.TeacherID, Name: course.Name, Description: course.Description, Type: course.Type, Difficulty: course.Difficulty, CoverRef: pgtypex.Text(course.CoverRef), SemesterID: course.SemesterID, Column10: formatNumber(course.Credits), Schedule: schedule, StartAt: pgtypex.Timestamptz(course.StartAt), EndAt: pgtypex.Timestamptz(course.EndAt), InviteCode: course.InviteCode, Status: course.Status, Visibility: course.Visibility})
 	if err != nil {
 		return Course{}, err
 	}
@@ -97,7 +96,7 @@ func (s *txStore) GetCourseByInviteCode(ctx context.Context, code string) (Cours
 func (s *txStore) GetSemesterByID(ctx context.Context, tenantID, semesterID int64) (string, error) {
 	row, err := s.q.GetSemesterByID(ctx, sqlcgen.GetSemesterByIDParams{TenantID: tenantID, ID: semesterID})
 	if err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return "", apperr.ErrTeachingCourseInvalid
 		}
 		return "", err
@@ -229,7 +228,7 @@ func (s *txStore) ListSharedCourses(ctx context.Context, tenantID int64, filter 
 	}
 	out := make([]Course, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, Course{ID: row.ID, Name: row.Name, Description: row.Description, Type: row.Type, Difficulty: row.Difficulty, SemesterID: row.SemesterID, Semester: row.Semester, Credits: row.Credits, UpdatedAt: timex.FromTimestamptz(row.UpdatedAt)})
+		out = append(out, Course{ID: row.ID, Name: row.Name, Description: row.Description, Type: row.Type, Difficulty: row.Difficulty, SemesterID: row.SemesterID, Semester: row.Semester, Credits: row.Credits, UpdatedAt: pgtypex.FromTimestamptz(row.UpdatedAt)})
 	}
 	return out, total, nil
 }
@@ -240,7 +239,7 @@ func (s *txStore) UpdateCourse(ctx context.Context, course Course) (Course, erro
 	if err != nil {
 		return Course{}, err
 	}
-	row, err := s.q.UpdateCourse(ctx, sqlcgen.UpdateCourseParams{TenantID: course.TenantID, ID: course.ID, Name: course.Name, Description: course.Description, Type: course.Type, Difficulty: course.Difficulty, CoverRef: pgtypex.Text(course.CoverRef), SemesterID: course.SemesterID, Column9: formatNumber(course.Credits), Schedule: schedule, StartAt: timex.Timestamptz(course.StartAt), EndAt: timex.Timestamptz(course.EndAt)})
+	row, err := s.q.UpdateCourse(ctx, sqlcgen.UpdateCourseParams{TenantID: course.TenantID, ID: course.ID, Name: course.Name, Description: course.Description, Type: course.Type, Difficulty: course.Difficulty, CoverRef: pgtypex.Text(course.CoverRef), SemesterID: course.SemesterID, Column9: formatNumber(course.Credits), Schedule: schedule, StartAt: pgtypex.Timestamptz(course.StartAt), EndAt: pgtypex.Timestamptz(course.EndAt)})
 	if err != nil {
 		return Course{}, err
 	}
@@ -281,7 +280,7 @@ func (s *txStore) CountCourseLessons(ctx context.Context, tenantID, courseID int
 
 // AdvanceCourseStatuses 在有界锁定批次中推进到期状态并保留结课回收意图。
 func (s *txStore) AdvanceCourseStatuses(ctx context.Context, now time.Time, limit int32) error {
-	return s.q.AdvanceCourseStatuses(ctx, sqlcgen.AdvanceCourseStatusesParams{ObservedAt: timex.RequiredTimestamptz(now), BatchSize: limit})
+	return s.q.AdvanceCourseStatuses(ctx, sqlcgen.AdvanceCourseStatusesParams{ObservedAt: pgtypex.RequiredTimestamptz(now), BatchSize: limit})
 }
 
 // ClaimNextCourseEndedEvent 持有课程行锁直至发布确认和待发位清除一并提交。
@@ -290,7 +289,7 @@ func (s *txStore) ClaimNextCourseEndedEvent(ctx context.Context) (contracts.Teac
 	if err != nil {
 		return contracts.TeachingCourseEndedEvent{}, err
 	}
-	return contracts.TeachingCourseEndedEvent{TenantID: row.TenantID, CourseID: row.CourseID, Status: row.Status, EndedAt: timex.FromTimestamptz(row.EndedEventPendingAt)}, nil
+	return contracts.TeachingCourseEndedEvent{TenantID: row.TenantID, CourseID: row.CourseID, Status: row.Status, EndedAt: pgtypex.FromTimestamptz(row.EndedEventPendingAt)}, nil
 }
 
 // MarkCourseEndedEventPublished 清除当前锁定课程的待发位，保留课程编辑时间。
@@ -440,22 +439,25 @@ func (s *txStore) DeleteLesson(ctx context.Context, tenantID, id int64) (Lesson,
 	return lessonFromRow(row)
 }
 
-// CreateCourseMember 创建课程成员关系。
-func (s *txStore) CreateCourseMember(ctx context.Context, member CourseMember) (CourseMember, error) {
-	row, err := s.q.CreateCourseMember(ctx, sqlcgen.CreateCourseMemberParams{TenantID: member.TenantID, CourseID: member.CourseID, StudentID: member.StudentID, JoinMode: member.JoinMode})
+func (s *txStore) EnrollCourseMembers(ctx context.Context, tenantID, courseID int64, studentIDs []int64, joinMode int16) (map[int64]CourseMember, error) {
+	rows, err := s.q.EnrollCourseMembers(ctx, sqlcgen.EnrollCourseMembersParams{
+		TenantID: tenantID, CourseID: courseID, StudentIds: studentIDs, JoinMode: joinMode,
+	})
 	if err != nil {
-		return CourseMember{}, err
+		return nil, err
 	}
-	return memberFromRow(sqlcgen.GetCourseMemberRow(row)), nil
+	members := make(map[int64]CourseMember, len(rows))
+	for _, row := range rows {
+		members[row.StudentID] = memberFromRow(sqlcgen.ListCourseMembersRow(row))
+	}
+	if len(members) != len(studentIDs) {
+		return nil, fmt.Errorf("入课成员数与请求不一致: %d/%d", len(members), len(studentIDs))
+	}
+	return members, nil
 }
 
-// GetCourseMember 读取课程成员关系。
-func (s *txStore) GetCourseMember(ctx context.Context, tenantID, courseID, studentID int64) (CourseMember, error) {
-	row, err := s.q.GetCourseMember(ctx, sqlcgen.GetCourseMemberParams{TenantID: tenantID, CourseID: courseID, StudentID: studentID})
-	if err != nil {
-		return CourseMember{}, err
-	}
-	return memberFromRow(sqlcgen.GetCourseMemberRow(row)), nil
+func (s *txStore) IsCourseMember(ctx context.Context, tenantID, courseID, studentID int64) (bool, error) {
+	return s.q.IsCourseMember(ctx, sqlcgen.IsCourseMemberParams{TenantID: tenantID, CourseID: courseID, StudentID: studentID})
 }
 
 // ListCourseMembers 查询课程成员分页。
@@ -471,7 +473,7 @@ func (s *txStore) ListCourseMembers(ctx context.Context, tenantID, courseID int6
 	}
 	out := make([]CourseMember, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, memberFromRow(sqlcgen.GetCourseMemberRow(row)))
+		out = append(out, memberFromRow(row))
 	}
 	return out, total, nil
 }

@@ -10,8 +10,8 @@ import type { LucideIcon } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { Icon } from "../../lib/icon";
 
-export interface SegmentedOption {
-  value: string;
+export interface SegmentedOption<T extends string = string> {
+  value: T;
   label: string;
   /** 可选前置图标(Lucide 组件) */
   icon?: LucideIcon;
@@ -19,10 +19,10 @@ export interface SegmentedOption {
   count?: number;
 }
 
-export interface SegmentedControlProps {
-  options: SegmentedOption[];
-  value: string;
-  onValueChange: (value: string) => void;
+export interface SegmentedControlProps<T extends string = string> {
+  options: readonly SegmentedOption<T>[];
+  value: T;
+  onValueChange: (value: T) => void;
   size?: "sm" | "md";
   disabled?: boolean;
   /** 深色面板语境(沉浸式工作台) */
@@ -34,7 +34,7 @@ export interface SegmentedControlProps {
 
 /** 分段项样式:光面语境激活项浮起为白面,墨底语境激活项浮起为深色面板 + 玉色文字 */
 const segmentedItemVariants = cva(
-  "hit-target relative inline-flex min-h-11 select-none items-center gap-1.5 rounded-md font-medium transition-colors duration-fast focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50",
+  "inline-flex min-h-11 pointer-coarse:min-w-11 select-none items-center justify-center gap-1.5 rounded-md font-medium transition-colors duration-fast disabled:pointer-events-none disabled:opacity-50",
   {
     variants: {
       size: {
@@ -53,7 +53,7 @@ const segmentedItemVariants = cva(
 );
 
 /** SegmentedControl 分段切换器(视图或模式切换,可带数量) */
-export function SegmentedControl({
+export function SegmentedControl<T extends string>({
   options,
   value,
   onValueChange,
@@ -62,12 +62,15 @@ export function SegmentedControl({
   onDark = false,
   "aria-label": ariaLabel,
   className,
-}: SegmentedControlProps) {
+}: SegmentedControlProps<T>) {
   return (
     <RadioGroupPrimitive.Root
       orientation="horizontal"
       value={value}
-      onValueChange={onValueChange}
+      onValueChange={(next) => {
+        const option = options.find((item) => item.value === next);
+        if (option) onValueChange(option.value);
+      }}
       disabled={disabled}
       aria-label={ariaLabel}
       className={cn(

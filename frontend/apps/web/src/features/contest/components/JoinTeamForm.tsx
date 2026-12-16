@@ -15,7 +15,7 @@ export function JoinTeamForm({ contestId, onJoined }: { contestId: string; onJoi
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (joining || !validation.validate()) return
+    if (joining || !validation.validateSubmit()) return
     setJoining(true)
     setError(undefined)
     try {
@@ -30,14 +30,13 @@ export function JoinTeamForm({ contestId, onJoined }: { contestId: string; onJoi
   }
 
   return (
-    <form onSubmit={submit} noValidate className="flex flex-col gap-3">
+    <form ref={validation.validationRef} onSubmit={submit} noValidate className="flex flex-col gap-3">
       <FormField label="队伍邀请码" htmlFor="contest-team-invite" required error={validation.errors.inviteCode}>
         <Input
           id="contest-team-invite"
           value={inviteCode}
           autoComplete="off"
           placeholder="队长给你的邀请码"
-          invalid={Boolean(validation.errors.inviteCode)}
           onChange={(event) => setInviteCode(event.target.value)}
           onBlur={() => validation.validate(['inviteCode'])}
         />

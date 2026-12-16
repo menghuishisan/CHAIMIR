@@ -1,3 +1,4 @@
+import type { AriaAttributes } from 'react'
 import {
   useEffect,
   useId,
@@ -13,11 +14,13 @@ import {
   Input,
   Popover,
   PopoverContent,
+  PopoverScrollArea,
   PopoverTrigger,
   Skeleton,
   selectTriggerVariants,
 } from '@chaimir/ui'
 import { useAsyncResource } from '../../hooks'
+import { ResourceError } from '../ResourceState'
 
 const RESULT_LIMIT = 20
 const SEARCH_DELAY_MS = 300
@@ -31,6 +34,8 @@ export interface SearchPickerPage<T> {
 }
 
 export interface SearchPickerProps<T> {
+  'aria-describedby'?: string
+  'aria-invalid'?: AriaAttributes['aria-invalid']
   /** 触发器的 id:表单里传它,由表单标签给触发器命名(读屏连「必填」一起读);筛选栏里不传,改用 label 命名 */
   id?: string
   /** 结果列表与浮层的无障碍名称;没有 id(没有表单标签)时也用它给触发器命名 */
@@ -54,7 +59,6 @@ export interface SearchPickerProps<T> {
   onClear?: () => void
   /** 没有结果时的说法;keyword 为空表示集合本身是空的 */
   emptyText: (keyword: string) => string
-  invalid?: boolean
   disabled?: boolean
   className?: string
 }
@@ -70,8 +74,41 @@ interface PickerOption {
 /** SearchPicker 触发器显示当前选择;点开后输入关键词,由服务端查找并点选一项 */
 export function SearchPicker<T>({
   id,
-  label,
+  'aria-describedby': describedBy,
+  'aria-invalid': invalid,
+  disabled = false,
+  className,
   triggerText,
+  ...results
+}: SearchPickerProps<T>) {
+  const [open, setOpen] = useState(false)
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger
+        id={id}
+        aria-describedby={describedBy}
+        aria-label={id ? undefined : results.label}
+        aria-invalid={invalid}
+        disabled={disabled}
+        data-placeholder={results.empty ? '' : undefined}
+        className={cn(selectTriggerVariants(), className)}
+      >
+        <span className="min-w-0 truncate">{triggerText}</span>
+        <Icon icon={ChevronDown} size="sm" className="shrink-0 text-ink-sub" />
+      </PopoverTrigger>
+      <PopoverContent align="start" aria-label={results.label} className="z-modal w-picker-popover min-w-popover-trigger p-2">
+        {open && <SearchResults {...results} close={() => setOpen(false)} />}
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+type SearchResultsProps<T> = Omit<SearchPickerProps<T>,
+  'id' | 'aria-describedby' | 'aria-invalid' | 'disabled' | 'className' | 'triggerText'
+> & { close: () => void }
+
+function SearchResults<T>({
+  label,
   empty,
   searchPlaceholder,
   search,
@@ -83,44 +120,29 @@ export function SearchPicker<T>({
   clearLabel,
   onClear,
   emptyText,
-  invalid = false,
-  disabled = false,
-  className,
-}: SearchPickerProps<T>) {
+  close,
+}: SearchResultsProps<T>) {
   const listId = useId()
-  const [open, setOpen] = useState(false)
   const [keyword, setKeyword] = useState('')
   const [query, setQuery] = useState('')
-  // 键盘或指针停在哪一项:按键记,结果刷新后找不到这一项就回到第一项
+  const [composing, setComposing] = useState(false)
   const [activeKey, setActiveKey] = useState<string>()
 
-  // 输入停顿后才查找
   useEffect(() => {
+    if (composing) return
     const timer = window.setTimeout(() => setQuery(keyword.trim()), SEARCH_DELAY_MS)
     return () => window.clearTimeout(timer)
-  }, [keyword])
+  }, [keyword, composing])
 
-  // 只在展开时查找;收起后不发请求
-  const results = useAsyncResource<SearchPickerPage<T> | null>(
-    () => (open ? search(query, RESULT_LIMIT) : Promise.resolve(null)),
-    [open, query, ...searchDeps],
-    () => false
-  )
+  const results = useAsyncResource(() => search(query, RESULT_LIMIT), [query, ...searchDeps])
 
-  const close = () => {
-    setOpen(false)
-    setKeyword('')
-    setQuery('')
-    setActiveKey(undefined)
-  }
-
-  const pending = keyword.trim() !== query || results.status === 'loading'
+  const pending = composing || keyword.trim() !== query || results.status === 'loading'
   const ready = !pending && results.status !== 'error'
   const list = ready ? (results.data?.list ?? []) : []
   const more = ready && results.data ? Math.max(0, results.data.total - list.length) : 0
 
   const options: PickerOption[] = []
-  if (ready && clearLabel && onClear) {
+  if (clearLabel && onClear) {
     options.push({
       key: CLEAR_KEY,
       selected: empty,
@@ -142,21 +164,20 @@ export function SearchPicker<T>({
       },
     })
   }
-  const activeIndex = Math.max(
-    0,
-    options.findIndex((option) => option.key === activeKey)
-  )
+  const activeIndex = options.findIndex((option) => option.key === activeKey)
   const optionId = (index: number) => `${listId}-${index}`
 
   const moveActive = (step: number) => {
     if (options.length === 0) return
-    const next = Math.min(options.length - 1, Math.max(0, activeIndex + step))
+    const next = activeIndex < 0
+      ? (step === 1 ? 0 : options.length - 1)
+      : Math.min(options.length - 1, Math.max(0, activeIndex + step))
     setActiveKey(options[next].key)
     document.getElementById(optionId(next))?.scrollIntoView({ block: 'nearest' })
   }
 
   const handleSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.nativeEvent.isComposing) return
+    if (event.defaultPrevented || composing || event.nativeEvent.isComposing) return
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
       moveActive(event.key === 'ArrowDown' ? 1 : -1)
@@ -168,79 +189,74 @@ export function SearchPicker<T>({
   }
 
   return (
-    <Popover open={open} onOpenChange={(next) => (next ? setOpen(true) : close())}>
-      <PopoverTrigger
-        id={id}
+    <>
+      <Input
         role="combobox"
-        aria-label={id ? undefined : label}
-        aria-invalid={invalid || undefined}
-        disabled={disabled}
-        data-placeholder={empty ? '' : undefined}
-        className={cn(selectTriggerVariants({ invalid }), className)}
-      >
-        <span className="min-w-0 truncate">{triggerText}</span>
-        <Icon icon={ChevronDown} size="sm" className="shrink-0 text-ink-sub" />
-      </PopoverTrigger>
-      <PopoverContent
-        align="start"
-        aria-label={label}
-        className="z-modal w-picker-popover min-w-popover-trigger p-2"
-      >
-        <Input
-          role="combobox"
-          aria-label={searchPlaceholder}
-          aria-expanded
-          aria-controls={listId}
-          aria-autocomplete="list"
-          aria-activedescendant={options.length > 0 ? optionId(activeIndex) : undefined}
-          placeholder={searchPlaceholder}
-          leftIcon={Search}
-          value={keyword}
-          onChange={(event) => setKeyword(event.target.value)}
-          onKeyDown={handleSearchKeyDown}
-          autoFocus
-        />
-        <div className="mt-2 max-h-72 overflow-y-auto">
-          <ul id={listId} role="listbox" aria-label={label} className="flex flex-col">
-            {options.map((option, index) => (
-              <li
-                key={option.key}
-                id={optionId(index)}
-                role="option"
-                aria-selected={index === activeIndex}
-                onMouseMove={() => setActiveKey(option.key)}
-                onClick={option.choose}
-                className={cn(
-                  'relative flex cursor-pointer items-center rounded-sm py-1.5 pl-2 pr-8 text-base text-ink transition-colors duration-fast',
-                  index === activeIndex && 'bg-surface-hover'
-                )}
-              >
-                {option.content}
-                {option.selected ? (
-                  <>
-                    <Icon icon={Check} size="sm" className="absolute right-2 text-primary" />
-                    <span className="sr-only">,当前选择</span>
-                  </>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-          {pending ? (
-            <div className="p-2">
-              <Skeleton variant="line" lines={4} />
-            </div>
-          ) : null}
-          {!pending && results.status === 'error' ? (
-            <p className="px-2 py-3 text-sm text-ink-sub">暂时读不到,请稍后重试。</p>
-          ) : null}
-          {ready && list.length === 0 ? (
-            <p className="px-2 py-3 text-sm text-ink-sub">{emptyText(query)}</p>
-          ) : null}
-          {more > 0 ? (
-            <p className="px-2 py-2 text-xs text-ink-sub">还有 {more} 条,继续输入以缩小范围。</p>
-          ) : null}
-        </div>
-      </PopoverContent>
-    </Popover>
+        aria-label={searchPlaceholder}
+        aria-expanded
+        aria-controls={listId}
+        aria-autocomplete="list"
+        aria-activedescendant={activeIndex >= 0 ? optionId(activeIndex) : undefined}
+        placeholder={searchPlaceholder}
+        leftIcon={Search}
+        value={keyword}
+        onChange={(event) => {
+          setKeyword(event.target.value)
+          setActiveKey(undefined)
+        }}
+        onCompositionStart={() => {
+          setComposing(true)
+          setActiveKey(undefined)
+        }}
+        onCompositionEnd={(event) => {
+          setKeyword(event.currentTarget.value)
+          setComposing(false)
+        }}
+        onKeyDown={handleSearchKeyDown}
+      />
+      <p role="status" className="sr-only">
+        {ready ? (list.length ? `已显示 ${list.length} 条结果${more ? `，还有 ${more} 条，继续输入以缩小范围` : ''}。` : emptyText(query)) : ''}
+      </p>
+      <PopoverScrollArea className="mt-2 max-h-72">
+        <ul id={listId} role="listbox" aria-label={label} className="flex flex-col">
+          {options.map((option, index) => (
+            <li
+              key={option.key}
+              id={optionId(index)}
+              role="option"
+              aria-selected={index === activeIndex}
+              onMouseMove={() => setActiveKey(option.key)}
+              onClick={option.choose}
+              className={cn(
+                'relative flex cursor-pointer items-center rounded-sm py-1.5 pl-2 pr-8 text-base text-ink transition-colors duration-fast',
+                index === activeIndex && 'bg-surface-hover outline-2 outline-focus -outline-offset-2'
+              )}
+            >
+              {option.content}
+              {option.selected ? (
+                <>
+                  <Icon icon={Check} size="sm" className="absolute right-2 text-primary" />
+                  <span className="sr-only">,当前选择</span>
+                </>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+        {pending ? (
+          <div className="p-2">
+            <Skeleton variant="line" lines={4} />
+          </div>
+        ) : null}
+        {!pending && results.status === 'error' ? (
+          <ResourceError resource={results} surface="compact" />
+        ) : null}
+        {ready && list.length === 0 ? (
+          <p className="px-2 py-3 text-sm text-ink-sub">{emptyText(query)}</p>
+        ) : null}
+        {more > 0 ? (
+          <p className="px-2 py-2 text-xs text-ink-sub">还有 {more} 条,继续输入以缩小范围。</p>
+        ) : null}
+      </PopoverScrollArea>
+    </>
   )
 }

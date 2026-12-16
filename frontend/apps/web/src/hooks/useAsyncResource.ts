@@ -10,33 +10,19 @@ export interface AsyncResourceState<T> {
   status: ResourceStatus
   data: T | null
   error: ApiError | null
+  retrying: boolean
   reload: () => void
   /** 后台重读原地更新已显示结果；失败时保留旧数据和展示状态。 */
-  refreshInBackground: () => void
+  refreshInBackground: () => Promise<void> | undefined
   /** 仅在显式reload时递增,供同范围统计随列表刷新,不随翻页或筛选变化。 */
   refreshVersion: number
-}
-
-function isDefaultEmpty<T>(value: T): boolean {
-  if (Array.isArray(value)) {
-    return value.length === 0
-  }
-  if (value && typeof value === 'object' && 'items' in value) {
-    const items = (value as { items?: unknown }).items
-    return Array.isArray(items) && items.length === 0
-  }
-  if (value && typeof value === 'object' && 'list' in value) {
-    const list = (value as { list?: unknown }).list
-    return Array.isArray(list) && list.length === 0
-  }
-  return false
 }
 
 /** reload 或 refreshKey 变化时重读同一范围；只有 deps 变化才丢弃旧范围的数据。 */
 export function useAsyncResource<T>(
   loader: () => Promise<T>,
   deps: DependencyList,
-  isEmpty: (value: T) => boolean = isDefaultEmpty,
+  isEmpty: (value: T) => boolean = (value) => Array.isArray(value) && value.length === 0,
   refreshKey?: unknown
 ): AsyncResourceState<T> {
   const [version, setVersion] = useState(0)
@@ -51,14 +37,14 @@ export function useAsyncResource<T>(
     data: T | null
     error: ApiError | null
   }>({ scopeKey, requestKey, status: 'loading', data: null, error: null })
-  const backgroundRequest = useRef<{ key: object; run: () => void } | null>(null)
+  const backgroundRequest = useRef<{ key: object; run: AsyncResourceState<T>['refreshInBackground'] } | null>(null)
 
   const reload = useCallback(() => {
     setVersion((current) => current + 1)
   }, [])
   const refreshInBackground = useCallback(() => {
     const request = backgroundRequest.current
-    if (request?.key === requestKey) request.run()
+    if (request?.key === requestKey) return request.run()
   }, [requestKey])
 
   /* oxlint-disable react/exhaustive-deps -- Request identity includes the caller's dependencies and refresh counters. */
@@ -86,10 +72,13 @@ export function useAsyncResource<T>(
   /* oxlint-enable react/exhaustive-deps */
 
   const current = state.requestKey === requestKey
+  const sameScope = state.scopeKey === scopeKey
+  const retrying = sameScope && !current && state.status === 'error'
   return {
-    status: current ? state.status : 'loading',
-    data: state.scopeKey === scopeKey ? state.data : null,
-    error: current ? state.error : null,
+    status: current || retrying ? state.status : 'loading',
+    data: sameScope ? state.data : null,
+    error: current || retrying ? state.error : null,
+    retrying,
     reload,
     refreshInBackground,
     refreshVersion: version,

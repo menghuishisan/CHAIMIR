@@ -38,7 +38,7 @@
   get:
     tags: [sandbox]
     summary: 运行时列表
-    description: 每条带 available_image_count（可用镜像版本数，一次分组计数取出），供列表卡片算接入进度；单条读取不带该字段。
+    description: available_image_count 仅统计上架版本，教师可选版本以编排目录为准。单条读取不带该字段。
     operationId: sandboxListRuntimes
     x-chaimir-audience: platform-admin
     security: [{ bearerAuth: [] }]
@@ -99,11 +99,30 @@
   post:
     tags: [sandbox]
     summary: 登记运行时镜像版本
+    description: 只提交包含完整 SHA-256 摘要的 image_url 和 version。版本限制为 1 至 64 个字符，拒绝首尾空白和控制字符。
     operationId: sandboxRegisterRuntimeImage
     x-chaimir-audience: platform-admin
     security: [{ bearerAuth: [] }]
     parameters: [{ $ref: "#/components/parameters/IDPath" }]
-    requestBody: { $ref: "#/components/requestBodies/ObjectBody" }
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [image_url, version]
+            properties:
+              image_url:
+                type: string
+                maxLength: 255
+                pattern: '^[^\s@]+@sha256:[0-9a-f]{64}$'
+                description: 必须与平台已准入的不可变镜像地址完全一致。
+              version:
+                type: string
+                minLength: 1
+                maxLength: 64
+                pattern: '^(?!\s)(?!.*\s$)[^\x00-\x1f\x7f-\x9f]+$'
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/sandbox/runtimes/{id}/images/{img}:
   delete:

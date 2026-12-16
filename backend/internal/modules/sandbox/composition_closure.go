@@ -2,22 +2,20 @@ package sandbox
 
 import (
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 
 // BuildImageClosure 从已冻结的工作负载投影镜像闭包。目录准入和快照登记归调用方。
 func BuildImageClosure(snapshot contracts.SandboxCompositionSnapshot) ([]contracts.ImageClosureItem, error) {
 	closure := make([]contracts.ImageClosureItem, 0, len(snapshot.Runtimes)+len(snapshot.Components))
-	seen := map[string]struct{}{}
 	add := func(category, code string, component workload.ComponentSpec, imageURL, version string) error {
 		if component.PrepullHold && category != "workspace" {
 			return fmt.Errorf("组件 %s/%s 无权提供工作区常驻容器", category, code)
@@ -33,19 +31,6 @@ func BuildImageClosure(snapshot contracts.SandboxCompositionSnapshot) ([]contrac
 		for _, mount := range component.EphemeralMounts {
 			item.EphemeralMounts = append(item.EphemeralMounts, contracts.ImageClosureMount{Name: mount.Name, MountPath: mount.MountPath})
 		}
-		keyBytes, err := json.Marshal(struct {
-			URL             string
-			Command         []string
-			Hold            bool
-			EphemeralMounts []contracts.ImageClosureMount
-		}{item.ImageURL, item.PrepullCommand, item.PrepullHold, item.EphemeralMounts})
-		if err != nil {
-			return fmt.Errorf("镜像闭包去重身份编码失败: %w", err)
-		}
-		if _, ok := seen[string(keyBytes)]; ok {
-			return nil
-		}
-		seen[string(keyBytes)] = struct{}{}
 		if item.Version == "" {
 			item.Version = workload.ImageDisplayVersion(url)
 		}
@@ -61,13 +46,16 @@ func BuildImageClosure(snapshot contracts.SandboxCompositionSnapshot) ([]contrac
 			return nil, err
 		}
 	}
-	// 去重保留首个来源。快照摘要允许重排实例和组件，来源也必须保持稳定。
+	// 冻结保留每个来源。仅在生成预拉取任务时合并执行环境相同的自检。
 	runtimes := slices.Clone(snapshot.Runtimes)
 	slices.SortFunc(runtimes, func(a, b contracts.CompiledRuntimeSnapshot) int { return cmp.Compare(a.InstanceCode, b.InstanceCode) })
 	for _, runtime := range runtimes {
 		var adapter AdapterSpec
 		if err := jsonvalue.DecodeKnownFields(runtime.AdapterSpec, &adapter); err != nil {
 			return nil, fmt.Errorf("运行时 %s 适配器快照无效: %w", runtime.InstanceCode, err)
+		}
+		if adapter.RuntimeContainer.ImageURL != "" || strings.TrimSpace(runtime.ImageURL) == "" {
+			return nil, fmt.Errorf("运行时 %s 必须仅使用所选版本的镜像", runtime.InstanceCode)
 		}
 		prefix := runtime.InstanceCode + "/"
 		if err := add("runtime", prefix+runtime.Code, adapter.RuntimeContainer, runtime.ImageURL, runtime.ImageVersion); err != nil {
@@ -80,16 +68,13 @@ func BuildImageClosure(snapshot contracts.SandboxCompositionSnapshot) ([]contrac
 		}
 		for _, pod := range adapter.Pods {
 			for _, component := range pod.InitContainers {
-				if err := add("runtime", prefix+pod.Name+"/init/"+component.Name, component, "", ""); err != nil {
+				if err := add("runtime", prefix+pod.Name+"/init/"+component.Name, runtimeInitComponent(component, runtime.ImageURL), "", ""); err != nil {
 					return nil, err
 				}
 			}
-			for _, component := range pod.Containers {
-				if podContainerIsReferenceOnly(component) {
-					continue
-				}
-				if err := add("runtime", prefix+pod.Name+"/"+component.Name, component, "", ""); err != nil {
-					return nil, err
+			for _, ref := range pod.Containers {
+				if !podContainerIsReferenceOnly(ref) {
+					return nil, apperr.ErrSandboxPodTopologyInvalid
 				}
 			}
 		}
@@ -112,13 +97,22 @@ func BuildImageClosure(snapshot contracts.SandboxCompositionSnapshot) ([]contrac
 			}
 		}
 	}
-	snapshot.PrivateSidecars = slices.Clone(snapshot.PrivateSidecars)
-	slices.SortFunc(snapshot.PrivateSidecars, func(a, b contracts.SandboxPrivateSidecarSpec) int { return cmp.Compare(a.Name, b.Name) })
-	snapshot.ImageClosure = closure
-	if err := contracts.AppendPrivateSidecarImageClosure(&snapshot); err != nil {
-		return nil, err
+	sidecars := privateSidecarsFromContract(snapshot.PrivateSidecars)
+	slices.SortFunc(sidecars, func(a, b workload.ComponentSpec) int { return cmp.Compare(a.Name, b.Name) })
+	for _, sidecar := range sidecars {
+		name := strings.TrimSpace(sidecar.Name)
+		imageURL := strings.TrimSpace(sidecar.ImageURL)
+		if name == "" || imageURL == "" {
+			return nil, fmt.Errorf("判题私有 sidecar 必须声明名称和镜像地址")
+		}
+		if len(sidecar.PrepullCommand) == 0 {
+			return nil, fmt.Errorf("判题私有 sidecar %s 缺少预拉取命令", name)
+		}
+		if err := add("judger", name, sidecar, imageURL, workload.ImageDigest(imageURL)); err != nil {
+			return nil, err
+		}
 	}
-	return snapshot.ImageClosure, nil
+	return closure, nil
 }
 
 func validateCompositionImageClosure(snapshot contracts.SandboxCompositionSnapshot) error {

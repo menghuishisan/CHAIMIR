@@ -787,6 +787,36 @@ ROLLBACK;
                     locker.wait(timeout=5)
         require(scan() == [f"{first_id}|8", f"{second_id}|8"],
                 "next idle scan must process the previously locked sandbox")
+
+        activate = (sqlc_query("sandbox", "MarkSandboxActive")
+                    .replace("sqlc.narg(expected_revision)", "$1")
+                    .replace("sqlc.arg(tenant_id)", "$2").replace("sqlc.arg(id)", "$3"))
+        save = sqlc_query("sandbox", "UpdateSandboxCode")
+        setup = f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{SCHOOL_ID}';
+SET LOCAL statement_timeout = '5s';
+PREPARE activate AS {activate}
+PREPARE save_code AS {save}
+"""
+        sql(f"UPDATE sandbox SET status = 8 WHERE id = {first_id}")
+        write = f"EXECUTE activate(1, {SCHOOL_ID}, {first_id});"
+        sql(f"""{setup}
+{write}
+EXECUTE save_code({SCHOOL_ID}, {first_id}, 'ci/test.tar', decode(repeat('ab', 32), 'hex'));
+ROLLBACK;
+""", application=True)
+        require(sql(f"SELECT status, workspace_revision, code_storage_key FROM sandbox WHERE id={first_id}") == "8|1|",
+                "failed workspace write must roll back activity, revision and archive reference")
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            writes = [workers.submit(sql, f"{setup}{write} COMMIT;", application=True) for _ in range(2)]
+            updated = [line for result in writes for line in result.result().splitlines()
+                       if line.startswith(f"ci-idle-lock-{first_id}|")]
+        require(len(updated) == 1 and updated[0].endswith("|2"), "only one writer may claim the same revision")
+        sql(f"{setup} EXECUTE activate(NULL, {SCHOOL_ID}, {first_id}); COMMIT;", application=True)
+        require(sql(f"SELECT status, workspace_revision FROM sandbox WHERE id={first_id}") == "2|2",
+                "workspace activity without a write must preserve the revision")
+        print("Workspace revision competition, rollback and non-writing activity passed", flush=True)
     finally:
         sql(f"DELETE FROM sandbox WHERE id IN ({ids})")
 
@@ -1806,13 +1836,14 @@ def verify_runtime_attestation_cycle(sql, migrate, cfg, connection):
     require(len(remaining) < len(proofs), "fixture runtime needs an image attestation")
     query = f"""
 SELECT json_build_array(r.id::text, r.status, r.selftest_status, r.adapter_spec, i.id::text, i.image_url)
-  FROM runtime_readiness r LEFT JOIN runtime_image i
-    ON i.runtime_id = r.id AND i.image_url = r.adapter_spec->'runtime_container'->>'image_url'
+  FROM runtime_readiness r LEFT JOIN runtime_verification v
+    ON v.runtime_id = r.id AND encode(v.execution_digest, 'hex') = r.execution_digest
+  LEFT JOIN runtime_image i ON i.runtime_id = r.id AND i.id = v.image_id
  WHERE r.code = '{code}'
 """
     runtime_id, status, selftest, adapter, image_id, url = json.loads(sql(query))
     require((status, selftest) == (2, 1) and image_id and url.startswith(prefix)
-            and adapter["runtime_container"]["image_url"] == url, "initial runtime must await selftest")
+            and "image_url" not in adapter["runtime_container"] and any(p["image_url"] == url for p in proofs), "initial runtime must await selftest")
     require(sql(f"SELECT version FROM runtime_image WHERE id = {int(image_id)}") == "sha256-" + url[len(prefix):][:16],
             "the catalog display version must come from the first 16 digits of the locked digest")
     # Model the result of a successful selftest in the disposable database.
@@ -1844,6 +1875,36 @@ SELECT json_build_array(r.id::text, r.status, r.selftest_status, r.adapter_spec,
     migrate("migrate-and-seed")
     require(json.loads(sql(query)) == [runtime_id, 1, 2, adapter, image_id, url],
             "restoring the exact trusted contract must retain its original image proof")
+    # Simulate a second version registered before the next catalog synchronization.
+    manual_id = 8210000000000000011
+    manual_digest = "sha256:" + ("c" if url.endswith("d" * 64) else "d") * 64
+    manual_url = prefix.partition("@")[0] + "@" + manual_digest
+    proof = {"image_url": manual_url, "digest": manual_digest, "cosign_verified": True, "trivy_status": "passed"}
+    selected = json.dumps([proof, *proofs], separators=(",", ":"))
+    sql(f"INSERT INTO runtime_image(id,runtime_id,image_url,version) VALUES({manual_id},{runtime_id},'{manual_url}','manual-v2')")
+    try:
+        migrate("migrate-and-seed", PLATFORM_IMAGE_ATTESTATIONS_JSON=selected)
+        require(sql(f"SELECT i.version,v.selftest_status FROM runtime_image i JOIN runtime_verification v ON v.image_id=i.id "
+                    f"WHERE i.runtime_id={runtime_id} AND i.id={manual_id}") == "manual-v2|1",
+                "sync must queue the actual registered image without inheriting a passing sibling")
+        require(sql("SELECT count(*) FROM judger WHERE code IN ('testcase-evm','onchain-assert') AND composition_digest IS NULL "
+                    "AND resource_spec #>> '{pending_composition,spec,runtimes,0,image_version}'='manual-v2'") == "2",
+                "pending judges must select the registered image version by address")
+        sql(f"UPDATE runtime_verification SET selftest_status=2,selftest_detail='{{\"result\":\"passed\"}}' WHERE image_id={manual_id}")
+        migrate("migrate-and-seed", PLATFORM_IMAGE_ATTESTATIONS_JSON=selected)
+        require(sql("SELECT count(*) FROM judger j JOIN sandbox_composition c USING(composition_digest) "
+                    "WHERE j.code IN ('testcase-evm','onchain-assert') AND c.snapshot #>> '{runtimes,0,image_version}'='manual-v2' "
+                    f"AND c.snapshot #>> '{{runtimes,0,image_url}}'='{manual_url}'") == "2",
+                "compiled judges must bind the selected image and version")
+        sql(f"UPDATE runtime_image SET status=2 WHERE id={manual_id}")
+        migrate("migrate-and-seed", PLATFORM_IMAGE_ATTESTATIONS_JSON=selected)
+        require(sql(f"SELECT status FROM runtime_image WHERE id={manual_id}") == "2" and
+                sql("SELECT count(*) FROM judger WHERE code IN ('testcase-evm','onchain-assert') AND composition_digest IS NULL") == "2",
+                "sync must respect explicit delisting even when another version passed")
+        print("Runtime image manual-v2: actual ID, pending proof, frozen versions and delisting passed", flush=True)
+    finally:
+        sql(f"DELETE FROM runtime_verification WHERE image_id={manual_id}; DELETE FROM runtime_image WHERE id={manual_id}")
+        migrate("migrate-and-seed")
     verify_runtime_verification_scope(sql, runtime_id, image_id, prefix, connection)
     # Leave a pending manual retest for the later acceptance-seed admission check.
     sql(f"UPDATE runtime_verification SET selftest_status = 1, selftest_detail = '{{\"result\":\"queued\"}}' "
@@ -1899,40 +1960,26 @@ def verify_runtime_verification_scope(sql, runtime_id, image_id, prefix, connect
             for direction in ("publication-first", "delisting-first"):
                 writer = f"UPDATE {table} SET status=status WHERE id={row_id}; SELECT id FROM {table} WHERE id={row_id};"
                 held, blocked = (lock, writer) if direction == "publication-first" else (writer, lock)
-                application_name = f"db-bootstrap-{table}-{direction}-{secrets.token_hex(4)}"
-                hold_transaction = (
-                    f"SET application_name='{application_name}'; BEGIN; "
-                    "SET LOCAL idle_in_transaction_session_timeout='30s'; "
-                    f"{held} SELECT pg_sleep(5); ROLLBACK;"
-                )
-                with subprocess.Popen(
-                    [*command, "-q", "-c", hold_transaction], env=env,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                    text=True, encoding="utf-8",
+                with ThreadPoolExecutor(max_workers=1) as executor, subprocess.Popen(
+                    [*command, "-q"], env=env, text=True, encoding="utf-8", stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 ) as locker:
                     try:
-                        deadline = time.monotonic() + 10
-                        while True:
-                            if locker.poll() is not None:
-                                _, details = locker.communicate()
-                                raise RuntimeError(f"{table} {direction}: lock holder exited early: {details.strip()}")
-                            sleeping = sql(
-                                f"SELECT pid FROM pg_stat_activity WHERE application_name={literal(application_name)} "
-                                "AND state='active' AND wait_event='PgSleep' ORDER BY pid LIMIT 1"
-                            )
-                            if sleeping:
-                                break
-                            require(time.monotonic() < deadline,
-                                    f"{table} {direction}: lock holder did not reach its transaction hold")
-                            time.sleep(0.1)
+                        locker.stdin.write("BEGIN; SET LOCAL idle_in_transaction_session_timeout='30s'; " + held + "\n")
+                        locker.stdin.flush()
+                        locked = executor.submit(locker.stdout.readline).result(timeout=30).strip()
+                        require(locked == str(row_id), f"{table} {direction}: expected locked row {row_id}, got {locked}")
                         sql("BEGIN; SET LOCAL lock_timeout='300ms'; " + blocked, application=True,
                             error="canceling statement due to lock timeout")
+                        locker.stdin.write("ROLLBACK;\n")
+                        locker.stdin.close()
                         require(locker.wait(timeout=10) == 0,
                                 f"{table} {direction}: lock holder transaction must close cleanly")
                     finally:
                         if locker.poll() is None:
                             locker.kill()
                             locker.wait(timeout=5)
+        print("Runtime, image and tool publication/delisting locks passed in both orders", flush=True)
         previous = json.dumps({"result": "running", "attempt_id": "retest", "retry_after_unix": 4102444800})
         sql(statement("StartRuntimeSelftest", str(runtime_id), str(image_id), literal(digest), literal(previous)))
         require(sql(f"SELECT selftest_status FROM runtime_verification WHERE image_id={image_id} "
@@ -2051,7 +2098,7 @@ def verify_database_backup_restore(cron_binary, postgres_image, cfg, host_env, s
         "OBJECT_STORAGE_ENDPOINT", "OBJECT_STORAGE_REGION", "OBJECT_STORAGE_BUCKET_CODE",
         "OBJECT_STORAGE_BUCKET_ATTACHMENT", "OBJECT_STORAGE_BUCKET_REPORT", "OBJECT_STORAGE_BUCKET_BACKUP",
         "OBJECT_STORAGE_PING_TIMEOUT_SECONDS", "OBJECT_STORAGE_ACCESS_KEY", "OBJECT_STORAGE_SECRET_KEY",
-        "LOG_LEVEL", "LOG_FORMAT", "CRON_SNOWFLAKE_NODE_ID", "ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES",
+        "LOG_LEVEL", "LOG_FORMAT", "ADMIN_BACKUP_COMMAND_OUTPUT_MAX_BYTES",
         "ADMIN_BACKUP_TIMEOUT_SECONDS", "ADMIN_BACKUP_SHUTDOWN_TIMEOUT_SECONDS",
     )
     backup_env = {key: cfg[key] for key in backup_keys}
@@ -2108,8 +2155,8 @@ def verify_database_backup_restore(cron_binary, postgres_image, cfg, host_env, s
             "--entrypoint", "/app/cron", *env_flags, postgres_image, "--task=backup",
             env={**host_env, **backup_env}, timeout=240)
 
-        storage_ref = sql("SELECT storage_ref FROM backup_record WHERE storage_ref LIKE 's3://%' "
-                          "ORDER BY started_at DESC, id DESC LIMIT 1")
+        record_id, storage_ref = sql("SELECT id, storage_ref FROM backup_record WHERE storage_ref LIKE 's3://%' "
+                                     "ORDER BY started_at DESC, id DESC LIMIT 1").split("|", 1)
         match = re.fullmatch(r"s3://([^/]+)/(.+)", storage_ref)
         require(match is not None, f"{mode}: successful backup must record a manifest reference: {storage_ref!r}")
 
@@ -2120,7 +2167,7 @@ def verify_database_backup_restore(cron_binary, postgres_image, cfg, host_env, s
         manifest_path = workdir / "manifest.json"
         manifest_bytes = download(match.group(1), match.group(2), manifest_path)
         manifest = json.loads(manifest_bytes)
-        require(manifest.get("version") == 1 and manifest.get("batch", "").startswith("backup-"),
+        require(manifest.get("version") == 1 and manifest.get("batch") == "backup-" + record_id,
                 f"{mode}: backup manifest version or batch identity is invalid")
         database = manifest.get("database", {})
         database_ref = f"s3://{database.get('bucket', '')}/{database.get('key', '')}"
@@ -2217,6 +2264,52 @@ def verify_database(args, host_env, cfg, psql, postgres_image, mode):
     sql(f"CREATE DATABASE {cfg['PG_DATABASE']}", database="postgres")
     require(sql("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()") == "t", "PostgreSQL must use TLS")
     migrate("migrate-and-seed")
+    if args.cron and mode == "school":
+        command, env = sql_connection()
+        with ThreadPoolExecutor(max_workers=1) as workers, subprocess.Popen(
+            [*command, "-q"], env=env, text=True, encoding="utf-8", stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        ) as holder:
+            try:
+                holder.stdin.write("SELECT pg_try_advisory_lock(hashtext('chaimir.snowflake.maintenance'), 1022), "
+                                   "pg_try_advisory_lock(hashtext('chaimir.snowflake.maintenance'), 1023);\n")
+                holder.stdin.flush()
+                require(workers.submit(holder.stdout.readline).result(timeout=10).strip() == "t|t",
+                        "maintenance test must hold both dedicated node locks")
+                migrate("migrate-and-seed", error="运维节点 1022 已有任务运行")
+                run(args.cron, "--task=backup", env={**host_env, **cfg}, error="运维节点 1023 已有任务运行")
+                require(sql("SELECT count(*) FROM backup_record") == "0", "a rejected backup created a result")
+                holder.communicate("\\q\n", timeout=10)
+                require(holder.returncode == 0, "maintenance lock holder failed to close")
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                    holder.wait(timeout=5)
+        # The seed has the node lock before it connects to object storage. Keep that
+        # request pending while PostgreSQL closes only this fixture's lock session.
+        with listen() as objects, subprocess.Popen(
+            [args.migrate, "migrate-and-seed"], env={**host_env, **cfg,
+                "OBJECT_STORAGE_ENDPOINT": f"http://127.0.0.1:{objects.getsockname()[1]}"},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+        ) as seed:
+            try:
+                objects.settimeout(20)
+                with objects.accept()[0]:
+                    lock = ("locktype = 'advisory' AND granted AND objsubid = 2 AND objid = 1022 "
+                            "AND classid = hashtext('chaimir.snowflake.maintenance')::oid "
+                            "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
+                    require(sql(f"SELECT pg_terminate_backend(pid) FROM pg_locks WHERE {lock}") == "t",
+                            "the blocked seed must hold its own PostgreSQL session lock")
+                    output, _ = seed.communicate(timeout=8)
+                    require(seed.returncode != 0 and "运维节点锁连接中断" in output,
+                            "a lost lock must cancel the active seed before the 30-second object storage deadline")
+                    require(sql("SELECT pg_try_advisory_lock(hashtext('chaimir.snowflake.maintenance'), 1022)") == "t",
+                            "the next seed must be able to acquire the released node")
+            finally:
+                if seed.poll() is None:
+                    seed.kill()
+                    seed.wait(timeout=5)
+        print("Concurrent seed and backup were rejected before ID allocation; losing the PostgreSQL lock cancelled the active seed and released its node", flush=True)
     verify_sqlc_queries(sql_connection())
     if mode == "school":
         require(sql("SELECT id, code, deploy_mode FROM tenant") == f"{SCHOOL_ID}|{SCHOOL_CODE}|2", "school tenant")
@@ -3062,7 +3155,23 @@ ROLLBACK;
     decoder = json.JSONDecoder()
     plan = decoder.raw_decode(plan_output[plan_output.index('[\n'):])[0][0]
     require("idx_transfer_task_export_due" in json.dumps(plan), "export scan must use its native due-time index")
-    print(f"{mode}: 60010 export tasks, due index, execution={plan['Execution Time']}ms, rows={plan['Plan']['Actual Rows']}", flush=True)
+    claim = sqlc_query("transfer", "ClaimTransferTask")
+    for key, value in (("id", str(first)), ("tenant_id", str(SCHOOL_ID)), ("lease_token", "'ci-lease'"), ("lease_ms", "60000")):
+        claim = claim.replace(f"sqlc.arg({key})", value)
+    result = sql(f"""
+BEGIN;
+INSERT INTO transfer_task (id,tenant_id,account_id,subject,status,max_attempts,file_name,input)
+VALUES ({first},{SCHOOL_ID},{account_id},'{subject}',1,2,'data.csv','{{"scope":"immutable"}}');
+SET LOCAL ROLE chaimir_maintenance_transfer;
+{claim.replace('sqlc.arg(subject)', "'ci.other'")}
+SELECT 'wrong|' || status || '|' || attempt_count FROM transfer_task WHERE id={first};
+{claim.replace('sqlc.arg(subject)', f"'{subject}'")}
+SELECT 'right|' || status || '|' || attempt_count FROM transfer_task WHERE id={first};
+ROLLBACK;
+""")
+    require("wrong|1|0" in result.splitlines() and "right|2|1" in result.splitlines(),
+            "only a worker for the matching export subject may acquire a lease or spend a retry")
+    print(f"{mode}: 60010 export tasks, due index and subject-bound claim, execution={plan['Execution Time']}ms, rows={plan['Plan']['Actual Rows']}", flush=True)
 
 
 def verify_teaching_compact_storage(sql, mode, connection):
@@ -3196,7 +3305,7 @@ ROLLBACK;
             "teaching relationships must use their actual tenant business keys")
     for name in ("GetCourseByID", "GetCourseForUpdate", "ListTeacherCourses", "ListStudentCourses", "GetCloneableCourseByID"):
         require("grade_weights" not in sqlc_query("teaching", name), "ordinary course reads must exclude weight configuration")
-    for name in ("CreateCourseMember", "GetCourseMember", "ListCourseMembers"):
+    for name in ("EnrollCourseMembers", "IsCourseMember", "ListCourseMembers"):
         require("review_" not in sqlc_query("teaching", name), "ordinary membership reads must exclude reviews")
     for operation in ("SELECT", "UPDATE"):
         require(sql("SELECT has_column_privilege('chaimir_maintenance_teaching','course','grade_weights',"
@@ -4593,8 +4702,11 @@ def verify_retirement_storage(sql, mode):
         query = query.replace('$1', SCHOOL_ID).replace('$2', str(first + number))
         return f"WITH removed AS ({query}) SELECT 'category:{number}|' || count(*) FROM removed;"
 
-    cancel = (sqlc_query('identity', 'UpdateAccountStatus').removesuffix(';')
-              .replace('$1', str(first + 20)).replace('$2', SCHOOL_ID).replace('$3', '5'))
+    def change_status(previous, following):
+        return (sqlc_query('identity', 'UpdateAccountStatus')
+                .replace('sqlc.arg(tenant_id)', SCHOOL_ID).replace('sqlc.arg(id)', str(first + 20))
+                .replace('sqlc.arg(expected_status)', str(previous)).replace('sqlc.arg(next_status)', str(following)))
+
     phone_lookup = (sqlc_query('identity', 'GetAccountByPhoneHash').removesuffix(';')
                     .replace('$1', SCHOOL_ID).replace('$2', "decode(repeat('45',32),'hex')"))
     output = sql(f"""
@@ -4609,7 +4721,11 @@ DO $$ BEGIN
         RAISE EXCEPTION 'archived account released its phone';
     EXCEPTION WHEN unique_violation THEN NULL; END;
 END $$;
-WITH changed AS ({cancel}) SELECT 'account:cancel|' || status FROM changed;
+{change_status(1, 2)}
+SELECT 'account:stale|' || status FROM account WHERE id={first+20};
+{change_status(4, 5)}
+{change_status(5, 2)}
+SELECT 'account:cancel|' || status FROM account WHERE id={first+20};
 SELECT 'account:hidden|' || count(*) FROM ({phone_lookup}) visible;
 INSERT INTO account(id,tenant_id,phone_enc,phone_hash,name,base_identity,status)
 VALUES ({first+21},{SCHOOL_ID},decode('45','hex'),decode(repeat('45',32),'hex'),'retirement replacement',2,2);
@@ -4640,7 +4756,7 @@ SELECT 'category:gone|' || count(*) FROM content_category WHERE id IN ({first+10
 SELECT 'item:retained|' || count(*) FROM content_item WHERE id IN ({first+2},{first+3});
 ROLLBACK;
 """, application=True).splitlines()
-    expected = {'account:cancel|5', 'account:hidden|0', 'account:replacement|true',
+    expected = {'account:stale|4', 'account:cancel|5', 'account:hidden|0', 'account:replacement|true',
                 'item:1|1', 'item:2|0', 'item:3|0', 'item:recreated|1', 'item:retained|2',
                 'category:10|0', 'category:10|1', 'category:11|1', 'category:gone|0'}
     require(expected <= set(output), f'retirement lifecycle, exact draft removal and reference protection: {output}')
@@ -4873,7 +4989,7 @@ def verify_database_model(sql, mode):
     verify_retirement_storage(sql, mode)
     verify_content_identity_storage(sql, mode)
     verify_contest_fact_storage(sql, mode)
-    retired_metadata = "('platform_admin','created_at'),('platform_admin','updated_at'),('account','updated_at'),('experiment_group','created_at'),('group_member','created_at'),('tenant_application','created_at'),('tenant_application','updated_at'),('team','created_at'),('team_member','joined_at'),('vuln_source','created_at'),('vuln_source','updated_at'),('sim_package_review','created_at'),('sim_package_review','updated_at'),('transfer_task','updated_at'),('experiment_instance','score')"
+    retired_metadata = "('platform_admin','created_at'),('platform_admin','updated_at'),('account','updated_at'),('account','activated_at'),('experiment_group','created_at'),('group_member','created_at'),('tenant_application','created_at'),('tenant_application','updated_at'),('team','created_at'),('team_member','joined_at'),('vuln_source','created_at'),('vuln_source','updated_at'),('sim_package_review','created_at'),('sim_package_review','updated_at'),('transfer_task','updated_at'),('experiment_instance','score')"
     require(sql("SELECT count(*) FROM information_schema.columns WHERE table_schema='public' "
                 f"AND (table_name,column_name) IN ({retired_metadata})") == "0",
             "identity and group storage must contain useful business facts rather than generic write metadata")
@@ -5794,15 +5910,17 @@ def main():
     scanner = parser.add_mutually_exclusive_group()
     scanner.add_argument("--clamav-image", help="local ClamAV image for real import/export file scanning (never pulled implicitly)")
     scanner.add_argument("--clamav-address", help="existing native clamd host:port; verify PING and clean/EICAR without managing its lifecycle")
-    parser.add_argument("--business-scope", choices=("all", "grade-projection"), default="all",
-                        help="run all business acceptance or only M11 read/compute/review HTTP behavior without uploads")
+    parser.add_argument("--business-scope", choices=("all", "grade-projection", "experiment-release", "experiment-contest"), default="all",
+                        help="run all business acceptance or one focused workflow")
     parser.add_argument("--browser", type=lambda p: Path(p).resolve(strict=True), help="Chrome executable for real business UI acceptance")
     parser.add_argument("--frontend-image", help="local frontend image for --browser")
+    parser.add_argument("--release-workspace-image", help="preloaded workspace digest for the live experiment-release browser")
+    parser.add_argument("--release-editor-image", help="preloaded code-server digest for the live experiment-release browser")
+    parser.add_argument("--release-gas-image", help="preloaded Gas profiler digest for the live experiment-release browser")
+    parser.add_argument("--release-runtime-image", help="preloaded Foundry image by digest for experiment-release on Kubernetes")
     parser.add_argument("--kube-context", help="also exercise real sandbox revocation in this isolated Kubernetes context")
     parser.add_argument("--kubeconfig", type=lambda p: Path(p).resolve(strict=True),
                         help="acceptance setup kubeconfig; the backend receives only a derived temporary restricted identity")
-    parser.add_argument("--provisioner", type=lambda p: Path(p).resolve(strict=True),
-                        help="also verify real M7 sandbox workloads with the production RBAC and this native provisioner")
     parser.add_argument("--deploy-mode", choices=("school", "saas"), action="append",
                         help="verify only this mode; default verifies both school and SaaS")
     parser.add_argument("--config-only", action="store_true", help="verify rendered Job configuration without starting any dependency")
@@ -5812,20 +5930,34 @@ def main():
     args = parser.parse_args()
     if (args.server or args.server_image) and (not args.nats_image or not args.redis_image):
         parser.error("business acceptance requires --nats-image and --redis-image")
-    if (args.server or args.server_image) and args.business_scope == "all" and not (args.clamav_image or args.clamav_address):
+    linked = args.business_scope == "experiment-contest"
+    if linked and not (args.browser and args.kube_context):
+        parser.error("experiment-contest requires --browser and --kube-context")
+    if (args.server or args.server_image) and (args.business_scope == "all" or linked) and not (args.clamav_image or args.clamav_address):
         parser.error("full business acceptance requires --clamav-image or --clamav-address")
     if args.business_scope != "all" and not (args.server or args.server_image):
         parser.error("--business-scope requires --server or --server-image")
-    if args.business_scope != "all" and (args.browser or args.provisioner):
-        parser.error("browser and provisioner acceptance require --business-scope=all")
+    if args.business_scope == "grade-projection" and args.browser:
+        parser.error("grade projection does not use a browser")
     if args.browser and (not (args.server or args.server_image) or not args.frontend_image):
         parser.error("--browser requires --server or --server-image and --frontend-image")
     if bool(args.kube_context) != bool(args.kubeconfig):
         parser.error("--kube-context and --kubeconfig must be provided together")
+    for name, image in (("runtime", "evm-foundry"), ("workspace", "workspace"), ("gas", "gas-profiler")):
+        ref = getattr(args, f"release_{name}_image")
+        required = args.business_scope == "experiment-release" and args.kube_context and (name == "runtime" or args.browser)
+        if required and not re.fullmatch(rf"[^@\s]+/{image}@sha256:[0-9a-f]{{64}}", ref or ""):
+            parser.error(f"experiment-release requires --release-{name}-image with a pinned {image} digest")
+        if not required and ref:
+            scope = "experiment-release on Kubernetes" + (" with --browser" if name != "runtime" else "")
+            parser.error(f"--release-{name}-image requires {scope}")
+    if args.release_editor_image and (not args.release_workspace_image or not re.fullmatch(
+            r"[^@\s]+/code-server@sha256:[0-9a-f]{64}", args.release_editor_image)):
+        parser.error("--release-editor-image requires a pinned code-server digest and --release-workspace-image")
+    if args.kube_context and args.business_scope == "grade-projection":
+        parser.error("grade projection does not use Kubernetes")
     if args.kube_context and not args.server:
         parser.error("real Kubernetes acceptance requires --server so the process uses the scoped kubeconfig on the host")
-    if args.provisioner and not args.kube_context:
-        parser.error("--provisioner requires --server, --kube-context and --kubeconfig")
     args.evidence_dir = args.evidence_dir or args.migrate.parent
     args.evidence_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="chaimir-bootstrap-") as temp, ExitStack() as clean:
@@ -5853,7 +5985,7 @@ def main():
                    APP_ENCRYPTION_KEY=base64.b64encode(secrets.token_bytes(32)).decode("ascii"))
         psql, cfg["PG_PORT"], postgres_image = start_postgres(args, clean, tmp, host_env, cfg["PG_PRIV_PASSWORD"])
         cfg["OBJECT_STORAGE_ENDPOINT"] = start_rustfs(args, clean, tmp, host_env, cfg)
-        if (args.server or args.server_image) and args.business_scope == "all":
+        if (args.server or args.server_image) and (args.business_scope == "all" or linked):
             scanner_address = args.clamav_address or start_clamav(args, clean, host_env)
             verify_clamav_protocol(scanner_address)
             (args.evidence_dir / "clamav-dependency.json").write_text(json.dumps({

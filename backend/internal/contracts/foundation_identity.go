@@ -11,24 +11,23 @@ type AccountInfo struct {
 	AccountID    int64    `json:"account_id"`
 	TenantID     int64    `json:"tenant_id"`
 	Name         string   `json:"name"`
-	PhoneMasked  string   `json:"phone_masked"`
 	No           string   `json:"no"`
 	BaseIdentity int16    `json:"base_identity"`
 	Roles        []string `json:"roles"`
 	Status       int16    `json:"status"`
 }
 
-// TenantSummary 是聚合层读取租户信息时使用的稳定摘要。
+// ClassStudent 是班内名录和整班选课需要的在校学生资料。
+type ClassStudent struct {
+	AccountID int64
+	Name      string
+	No        string
+}
+
+// TenantSummary 标识参与统计的租户及其告警启用状态。
 type TenantSummary struct {
-	TenantID   int64      `json:"tenant_id"`
-	Code       string     `json:"code"`
-	Name       string     `json:"name"`
-	Type       int16      `json:"type"`
-	Status     int16      `json:"status"`
-	DeployMode int16      `json:"deploy_mode"`
-	ExpireAt   *time.Time `json:"expire_at"`
-	CreatedAt  time.Time  `json:"created_at"`
-	UpdatedAt  time.Time  `json:"updated_at"`
+	TenantID int64 `json:"tenant_id"`
+	Status   int16 `json:"status"`
 }
 
 // AuditLogEntry 是统一审计查询中心读取的共享审计记录视图。
@@ -46,26 +45,53 @@ type AuditLogEntry struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-// IdentityService 是 identity 模块对外提供的最小只读身份契约。
-type IdentityService interface {
-	// EnabledTenantModules 返回当前租户启用的规范模块集合，供共享引擎过滤混合来源。
-	EnabledTenantModules(ctx context.Context, tenantID int64) ([]string, error)
-	// RequireTenantModules 根据租户当前配置校验所需模块，不返回租户私有配置。
-	RequireTenantModules(ctx context.Context, tenantID int64, modules ...string) error
-	// GetAccount 读取单个账号摘要,供平台鉴权、审计与聚合逻辑复用。
-	// 未命中返回NotFound，存储故障返回Internal；应用错误及完整原因链保留。
-	// 普通租户读取复用已有同数据库、同租户事务；无外层事务时走应用连接。
+type AccountRoleReader interface {
+	// AccountRoles 从当前租户上下文读取账号的服务端权威角色集合。
+	AccountRoles(ctx context.Context, accountID int64) ([]string, error)
+}
+
+// AccountReader 在当前学校作用域读取账号，未命中与存储失败分别返回。
+type AccountReader interface {
 	GetAccount(ctx context.Context, tenantID, accountID int64) (AccountInfo, error)
-	// BatchGetAccounts 批量读取账号摘要,避免上层形成 N+1 查询。
+}
+
+type AccountBatchReader interface {
 	BatchGetAccounts(ctx context.Context, tenantID int64, accountIDs []int64) ([]AccountInfo, error)
-	// PlatformAccountNames 只供已认证的平台管理员查看跨校审核提交者姓名。
+}
+
+type AccountDirectory interface {
+	AccountRoleReader
+	AccountBatchReader
+}
+
+// ClassRosterReader 供教学在同一租户事务内解析成员和整班名录。
+type ClassRosterReader interface {
+	AccountReader
+	AccountBatchReader
+	ListClassStudents(ctx context.Context, tenantID, classID int64) ([]ClassStudent, error)
+}
+
+type TenantModuleChecker interface {
+	RequireTenantModules(ctx context.Context, tenantID int64, modules ...string) error
+}
+
+// JudgeIdentity 只提供判题引擎需要的租户模块授权与来源过滤。
+type JudgeIdentity interface {
+	TenantModuleChecker
+	// EnabledTenantModules 在任务分页前按来源过滤租户。
+	EnabledTenantModules(ctx context.Context, tenantID int64) ([]string, error)
+}
+
+// SimulationIdentity 只提供仿真引擎需要的租户模块授权与平台审核人姓名。
+type SimulationIdentity interface {
+	TenantModuleChecker
+	// PlatformAccountNames 仅供已认证的平台管理员查看跨校审核提交者姓名。
 	PlatformAccountNames(ctx context.Context, accountIDs []int64) (map[int64]string, error)
-	// HasRole 判断账号是否具备指定角色,供平台守卫和聚合入口复用。
-	HasRole(ctx context.Context, accountID int64, role string) (bool, error)
-	// ListClassStudents 读取指定班级的在校学生摘要,供 M6 按班级批量选课使用。
-	// 班级是组织维度,教师可读(`/org/classes` 就在教师组);而账号目录 `/accounts` 是
-	// 学校管理员能力,故按班级取学生走本契约,不把账号目录放开给业务模块或教师端。
-	ListClassStudents(ctx context.Context, tenantID, classID int64, page, size int) ([]AccountInfo, error)
+}
+
+type ContestIdentity interface {
+	AccountRoleReader
+	TenantModuleChecker
 }
 
 // RealtimeLoginReader is M1's authority for the lifetime of an admitted M10 connection.
@@ -78,9 +104,6 @@ type RealtimeLoginReader interface {
 type IdentityTenantReadService interface {
 	// ListTenants 读取租户列表,供平台看板聚合使用。
 	ListTenants(ctx context.Context) ([]TenantSummary, error)
-	// GetTenant 读取单个租户摘要,供聚合层按租户投影使用。
-	// 未命中返回NotFound，存储故障返回Internal；应用错误及完整原因链保留。
-	GetTenant(ctx context.Context, tenantID int64) (TenantSummary, error)
 	// PlatformAdminNames 按编号批量解析平台管理员姓名,供平台页面显示操作人;读不到的编号不在结果里。
 	PlatformAdminNames(ctx context.Context, adminIDs []int64) (map[int64]string, error)
 }
@@ -122,11 +145,11 @@ type AuditQuery struct {
 
 // AuditQueryResult 是审计查询中心统一返回的分页结果。
 type AuditQueryResult struct {
-	List   []AuditLogEntry             `json:"list"`
-	Total  int64                       `json:"total"`
-	Page   int32                       `json:"page"`
-	Size   int32                       `json:"size"`
-	Facets map[string]map[string]int64 `json:"facets,omitempty"`
+	List         []AuditLogEntry  `json:"list"`
+	Total        int64            `json:"total"`
+	Page         int32            `json:"page"`
+	Size         int32            `json:"size"`
+	ActionCounts map[string]int64 `json:"action_counts,omitempty"`
 }
 
 // IdentityAuditReadService 是 M1 对 M9 审计中心开放的审计只读契约。

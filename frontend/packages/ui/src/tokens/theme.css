@@ -83,7 +83,8 @@
   --color-on-dark-sub: #96a69e; /* 对 dark-bg ≈6.8:1 */
   --color-on-dark-faint: #51625a; /* 仅装饰,不承载信息 */
   --color-on-dark-danger: #f2a6a8; /* 深底错误文字(crimson 亮档),对 dark-bg ≈8.9:1 */
-  --color-accent: #3fd2a8; /* jade-400:焦点环/指示条/深底点睛,对 dark-bg ≈9:1 */
+  --color-accent: #3fd2a8; /* jade-400:指示条/深底点睛 */
+  --color-focus: #0c946f; /* 浅纸面、浅选中底与深墨底共用的键盘轮廓 */
   /* 深底的玉色薄底与薄边(激活/选中/当前项)。光面侧对应的是 --color-primary-soft,
      深色侧此前各处直接写 jade-400/10~/25,同一个语义出现四档透明度,故统一收成两个令牌。 */
   --color-on-dark-accent-soft: rgb(63 210 168 / 0.15);
@@ -497,13 +498,17 @@
 
 /* ---------- 弹出层不窄于触发器(可搜索选择器展开后与输入框左右对齐) ---------- */
 @utility min-w-popover-trigger {
-  min-width: var(--radix-popover-trigger-width);
+  min-width: min(var(--radix-popover-trigger-width), var(--radix-popover-content-available-width));
 }
 
 /* ---------- 竖排文字(§7.1:侧栏收起为竖向把手时,面板名沿把手竖排) ---------- */
 @utility text-vertical {
   writing-mode: vertical-rl;
   text-orientation: mixed;
+}
+
+@utility max-h-select-popup {
+  max-height: min(18rem, var(--radix-select-content-available-height));
 }
 
 /* ---------- Select 浮层原点(跟随 Radix 触发源,避免业务层写任意值) ---------- */
@@ -585,7 +590,7 @@
     box-shadow: var(--shadow-sm);
   }
   &:has(.card-link:focus-visible) {
-    outline: 2px solid var(--color-accent);
+    outline: 2px solid var(--color-focus);
     outline-offset: 2px;
   }
   &:has(.card-link:active) {
@@ -602,6 +607,23 @@
   }
   &:focus-visible {
     outline: none;
+  }
+}
+
+/* 扩大主链接或按钮到定位行，独立操作叠放在覆盖层上方。 */
+@utility row-hit {
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: var(--radius-md);
+  }
+  &:focus-visible {
+    outline: none;
+    &::before {
+      outline: 2px solid var(--color-focus);
+      outline-offset: -2px;
+    }
   }
 }
 
@@ -624,6 +646,14 @@
 }
 
 /* ---------- 层级工具类(§2.4:z-index 只许引用令牌阶) ---------- */
+@utility max-h-dialog {
+  max-height: 88dvh;
+}
+
+@utility pb-safe-area-bottom {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
 @utility z-below {
   z-index: var(--z-below);
 }

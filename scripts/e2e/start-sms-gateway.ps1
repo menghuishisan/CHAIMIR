@@ -88,12 +88,12 @@ $gatewayImage = "$imageRegistry/base/node-builder@$nodeBuilderDigest"
 Remove-Fixture
 
 # ConfigMap 只包含测试网关代码；SMS_HTTP_TOKEN 由运行时 Secret 注入，不写入文件。
-$backendDeployment = kubectl -n $Namespace get deployment/chaimir-backend -o json | ConvertFrom-Json
-$secretName = ($backendDeployment.spec.template.spec.containers[0].envFrom |
-    Where-Object { $_.PSObject.Properties.Name -contains "secretRef" -and $_.secretRef } |
-    Select-Object -First 1).secretRef.name
+$backend = kubectl -n $Namespace get statefulset/chaimir-backend -o json | ConvertFrom-Json
+$server = $backend.spec.template.spec.containers | Where-Object name -eq 'server'
+$smsToken = $server.env | Where-Object name -eq 'SMS_HTTP_TOKEN'
+$secretName = $smsToken.valueFrom.secretKeyRef.name
 if ([string]::IsNullOrWhiteSpace($secretName)) {
-    throw "无法从 chaimir-backend Deployment 解析当前哈希 Secret 名称"
+    throw "无法从后端 SMS_HTTP_TOKEN 环境变量解析 Secret 名称"
 }
 & kubectl -n $Namespace create configmap sms-gateway-script `
     --from-file="sms-gateway.mjs=$($scriptDir)\sms-gateway.mjs" `

@@ -13,12 +13,12 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // CreateInstance 在事务外预检，再原子登记引擎资源及其引用。
@@ -72,7 +72,7 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 					return nil
 				}
 			}
-		} else if !db.IsNoRows(err) {
+		} else if !storeerr.IsMissing(err) {
 			return err
 		}
 		if err := s.admitCourseExperiment(ctx, exp); err != nil {
@@ -91,13 +91,6 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 	}
 	// 只有本次新建实例的请求负责资源编排;已有 creating 也必须复用,避免重复创建引擎资源。
 	if !created {
-		if shouldReconcileReleasedInstance(inst.Status) {
-			released, err := s.reconcileReleasedInstance(ctx, inst)
-			if err != nil {
-				return InstanceDTO{}, err
-			}
-			inst = released
-		}
 		return s.GetInstance(ctx, inst.ID)
 	}
 	pending, createErr := s.prepareInitialResources(createCtx, exp, inst)
@@ -123,14 +116,14 @@ func (s *Service) CreateInstance(ctx context.Context, experimentID int64, req Cr
 		bound, err = tx.UpdateInstanceResources(ctx, id.TenantID, inst.ID, inst.GenerationID, sandboxes, sims, InstanceStatusRunning)
 		return err
 	}); err != nil {
-		if bound.ID == inst.ID && errors.Is(err, db.ErrCommitOutcomeUnknown) {
+		if bound.ID == inst.ID && errors.Is(err, storeerr.ErrCommitOutcomeUnknown) {
 			return InstanceDTO{}, err
 		}
 		return InstanceDTO{}, errors.Join(err, s.failInstanceCreation(ctx, inst))
 	}
 	inst = bound
 	s.publishInstanceChanged(ctx, inst.TenantID, inst.ID)
-	inst, err = s.reconcileSandboxFailure(ctx, inst)
+	inst, err = s.reconcileInstanceSandboxes(ctx, inst)
 	if err != nil {
 		return InstanceDTO{}, err
 	}
@@ -186,12 +179,8 @@ func shouldReconcileReleasedInstance(status int16) bool {
 	return status == InstanceStatusRunning || status == InstanceStatusPaused
 }
 
-// reconcileReleasedInstance 将实例记录与 M2 沙箱状态对齐,让已销毁资源进入正式 released 状态。
-// 仅在全部引用沙箱都已销毁时变更状态,避免单个阶段资源回收误伤仍在运行的实例。
-func (s *Service) reconcileReleasedInstance(ctx context.Context, inst ExperimentInstance) (ExperimentInstance, error) {
-	if !shouldReconcileReleasedInstance(inst.Status) || len(inst.SandboxRefs) == 0 {
-		return inst, nil
-	}
+// 保留快照时 M2 可以原地恢复，释放判定和实例写入必须共享事务。
+func (s *Service) releaseDestroyedInstance(ctx context.Context, inst ExperimentInstance) (ExperimentInstance, error) {
 	var updated ExperimentInstance
 	changed := false
 	if err := s.store.TenantTx(ctx, inst.TenantID, func(ctx context.Context, tx TxStore) error {
@@ -200,13 +189,19 @@ func (s *Service) reconcileReleasedInstance(ctx context.Context, inst Experiment
 			return err
 		}
 		updated = current
-		// 外部读取可能已过期,不能把新运行代次或已完成的实例改回释放态。
-		if current.ScopeRef != inst.ScopeRef || !shouldReconcileReleasedInstance(current.Status) || len(current.SandboxRefs) == 0 {
+		if !shouldReconcileReleasedInstance(current.Status) || !sameInstanceResources(current, inst) {
 			return nil
 		}
-		allDestroyed, err := s.allInstanceSandboxesDestroyed(ctx, current)
-		if err != nil || !allDestroyed {
-			return err
+		ids := make([]int64, len(current.SandboxRefs))
+		for i, ref := range current.SandboxRefs {
+			ids[i] = ref.SandboxID.Int64()
+		}
+		destroyed, err := s.sandbox.ConfirmSandboxesDestroyed(ctx, current.TenantID, current.SourceRef, current.ScopeRef, ids)
+		if err != nil {
+			return apperr.ErrExperimentRecycleFailed.WithCause(err)
+		}
+		if !destroyed {
+			return nil
 		}
 		updated, err = tx.SetInstanceStatus(ctx, current.TenantID, current.ID, InstanceStatusReleased)
 		changed = err == nil
@@ -274,28 +269,34 @@ func (s *Service) GetInstance(ctx context.Context, instanceID int64) (InstanceDT
 	}); err != nil {
 		return InstanceDTO{}, err
 	}
-	inst, err = s.reconcileSandboxFailure(ctx, inst)
+	inst, err = s.reconcileInstanceSandboxes(ctx, inst)
 	if err != nil {
 		return InstanceDTO{}, err
 	}
 	return s.instanceWithCurrentJudgements(ctx, inst, exp, checkpoints)
 }
 
-// reconcileSandboxFailure 按 M2 权威状态对账实例启动或个性化初始化失败。
-// 事件用于及时推进状态,读取路径负责覆盖事件投递与业务引用落库之间的短暂时间差。
-func (s *Service) reconcileSandboxFailure(ctx context.Context, inst ExperimentInstance) (ExperimentInstance, error) {
-	if inst.Status == InstanceStatusError || !instanceCanReconcileSandboxFailure(inst.Status) || len(inst.SandboxRefs) == 0 || s.sandbox == nil {
+// 工作台与回收事件共用一次生命周期读取，任一沙箱启动失败优先关闭本代。
+func (s *Service) reconcileInstanceSandboxes(ctx context.Context, inst ExperimentInstance) (ExperimentInstance, error) {
+	if len(inst.SandboxRefs) == 0 || (!shouldReconcileReleasedInstance(inst.Status) && inst.Status != InstanceStatusCreating) {
 		return inst, nil
 	}
+	if s.sandbox == nil {
+		return ExperimentInstance{}, apperr.ErrExperimentSandboxUnavailable
+	}
+	allDestroyed := true
 	for _, ref := range inst.SandboxRefs {
-		info, err := s.sandbox.GetSandbox(ctx, inst.TenantID, ref.SandboxID.Int64())
+		info, err := s.sandbox.GetSandboxLifecycle(ctx, inst.TenantID, ref.SandboxID.Int64())
 		if err != nil {
 			return ExperimentInstance{}, apperr.ErrExperimentSandboxUnavailable.WithCause(err)
 		}
-		if info.Status != contracts.SandboxStatusFailed {
-			continue
+		if info.Status == contracts.SandboxStatusFailed {
+			return s.closeAndRecycleSandboxFailure(ctx, inst, ref.SandboxID.Int64())
 		}
-		return s.closeAndRecycleSandboxFailure(ctx, inst, ref.SandboxID.Int64())
+		allDestroyed = allDestroyed && info.Status == contracts.SandboxStatusDestroyed
+	}
+	if allDestroyed && shouldReconcileReleasedInstance(inst.Status) {
+		return s.releaseDestroyedInstance(ctx, inst)
 	}
 	return inst, nil
 }
@@ -358,23 +359,33 @@ func (s *Service) ListTeacherInstances(ctx context.Context, status int16, page, 
 	var items []ExperimentInstance
 	var total int64
 	var byStatus []statusCount
-	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
+	load := func(ctx context.Context, tx TxStore) error {
+		var err error
 		items, total, err = tx.ListTeacherInstances(ctx, id.TenantID, teacherID, status, page, size)
 		if err != nil {
 			return err
 		}
 		byStatus, err = tx.CountTeacherInstancesByStatus(ctx, id.TenantID, teacherID)
 		return err
-	})
-	if err != nil {
+	}
+	if err := s.store.TenantTx(ctx, id.TenantID, load); err != nil {
 		return nil, 0, page, size, nil, err
 	}
-	out := make([]InstanceDTO, 0, len(items))
+	changed := false
 	for _, item := range items {
-		item, err = s.reconcileSandboxFailure(ctx, item)
+		updated, err := s.reconcileInstanceSandboxes(ctx, item)
 		if err != nil {
 			return nil, 0, page, size, nil, err
 		}
+		changed = changed || updated.Status != item.Status || !sameInstanceResources(updated, item)
+	}
+	if changed {
+		if err := s.store.TenantTx(ctx, id.TenantID, load); err != nil {
+			return nil, 0, page, size, nil, err
+		}
+	}
+	out := make([]InstanceDTO, 0, len(items))
+	for _, item := range items {
 		out = append(out, instanceDTOFromModel(item, nil))
 	}
 	return out, total, page, size, statusFacets(byStatus), nil
@@ -787,26 +798,34 @@ func (s *Service) recycleEngines(ctx context.Context, inst ExperimentInstance, r
 	return nil
 }
 
-// HandleSandboxFailed 消费 M2 启动或个性化初始化失败事件。
-func (s *Service) HandleSandboxFailed(ctx context.Context, event contracts.SandboxFailedEvent) error {
-	if event.TenantID <= 0 || event.SandboxID <= 0 || !validExperimentSourceRef(event.SourceRef) || !auth.ValidScopeRef(event.ScopeRef) {
-		return apperr.ErrExperimentSourceRefInvalid
+func (s *Service) sandboxEventInstance(ctx context.Context, tenantID, sandboxID int64, sourceRef, scopeRef string) (ExperimentInstance, error) {
+	if tenantID <= 0 || sandboxID <= 0 || !validExperimentSourceRef(sourceRef) || !auth.ValidScopeRef(scopeRef) {
+		return ExperimentInstance{}, apperr.ErrExperimentSourceRefInvalid
 	}
 	var inst ExperimentInstance
-	if err := s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
+	err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
-		inst, err = tx.GetInstanceBySourceRef(ctx, event.TenantID, event.SourceRef)
-		if db.IsNoRows(err) {
-			return nil
-		}
+		inst, err = tx.GetInstanceBySourceRef(ctx, tenantID, sourceRef)
 		return err
-	}); err != nil {
+	})
+	if storeerr.IsMissing(err) {
+		return ExperimentInstance{}, nil
+	}
+	if err != nil {
+		return ExperimentInstance{}, err
+	}
+	if inst.ScopeRef != scopeRef || !instanceOwnsSandbox(inst, sandboxID) {
+		return ExperimentInstance{}, nil
+	}
+	return inst, nil
+}
+
+func (s *Service) HandleSandboxFailed(ctx context.Context, event contracts.SandboxFailedEvent) error {
+	inst, err := s.sandboxEventInstance(ctx, event.TenantID, event.SandboxID, event.SourceRef, event.ScopeRef)
+	if err != nil || inst.ID == 0 || !instanceCanReconcileSandboxFailure(inst.Status) {
 		return err
 	}
-	if inst.ID == 0 || inst.ScopeRef != event.ScopeRef || !instanceCanReconcileSandboxFailure(inst.Status) || !instanceOwnsSandbox(inst, event.SandboxID) {
-		return nil
-	}
-	_, err := s.closeAndRecycleSandboxFailure(ctx, inst, event.SandboxID)
+	_, err = s.closeAndRecycleSandboxFailure(ctx, inst, event.SandboxID)
 	return err
 }
 
@@ -821,7 +840,7 @@ func instanceOwnerStillInGroup(ctx context.Context, tx TxStore, inst ExperimentI
 // ensureCurrentGroupFailure requires the group lock, shared with entry and removal.
 func ensureCurrentGroupFailure(ctx context.Context, tx TxStore, inst ExperimentInstance) error {
 	current, err := tx.GetEntryInstance(ctx, inst.TenantID, inst.ExperimentID, 0, inst.GroupID)
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return apperr.ErrExperimentInstanceStateInvalid
 	}
 	if err != nil {
@@ -858,75 +877,28 @@ func ensureInstanceAccess(ctx context.Context, tx TxStore, accountID int64, inst
 
 // HandleSandboxRecycled 消费 M2 回收事件,同步进行中实例或续跑已完成实例的整体回收。
 func (s *Service) HandleSandboxRecycled(ctx context.Context, event contracts.SandboxRecycledEvent) error {
-	if event.TenantID <= 0 || !validExperimentSourceRef(event.SourceRef) {
-		return apperr.ErrExperimentSourceRefInvalid
+	inst, err := s.sandboxEventInstance(ctx, event.TenantID, event.SandboxID, event.SourceRef, event.ScopeRef)
+	if err != nil || inst.ID == 0 {
+		return err
 	}
-	var inst ExperimentInstance
-	var finishRecovery bool
-	released := false
-	if err := s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
-		var err error
-		inst, err = tx.GetInstanceBySourceRef(ctx, event.TenantID, event.SourceRef)
+	if inst.Status != InstanceStatusFinished {
+		_, err = s.reconcileInstanceSandboxes(ctx, inst)
+		return err
+	}
+	if s.sandbox == nil {
+		return apperr.ErrExperimentRecycleFailed
+	}
+	for _, ref := range inst.SandboxRefs {
+		info, err := s.sandbox.GetSandboxLifecycle(ctx, inst.TenantID, ref.SandboxID.Int64())
 		if err != nil {
-			return err
+			return apperr.ErrExperimentRecycleFailed.WithCause(err)
 		}
-		inst, err = tx.GetInstanceForUpdate(ctx, event.TenantID, inst.ID)
-		if err != nil {
-			return err
-		}
-		// source_ref 跨重建保持稳定,只有当前引用的沙箱回收事件才能推进本代实例。
-		if !instanceOwnsSandbox(inst, event.SandboxID) {
+		if info.Status != contracts.SandboxStatusDestroyed {
 			return nil
 		}
-		if inst.Status == InstanceStatusRunning || inst.Status == InstanceStatusPaused || inst.Status == InstanceStatusCreating {
-			allDestroyed, err := s.allInstanceSandboxesDestroyed(ctx, inst)
-			if err != nil || !allDestroyed {
-				return err
-			}
-			_, err = tx.SetInstanceStatus(ctx, event.TenantID, inst.ID, InstanceStatusReleased)
-			released = err == nil
-			return err
-		}
-		finishRecovery = inst.Status == InstanceStatusFinished
-		return nil
-	}); err != nil {
-		return err
-	}
-	if released {
-		s.publishInstanceChanged(ctx, inst.TenantID, inst.ID)
-	}
-	if !finishRecovery {
-		return nil
-	}
-	allDestroyed, err := s.allInstanceSandboxesDestroyed(ctx, inst)
-	if err != nil {
-		return err
-	}
-	if !allDestroyed {
-		return nil
 	}
 	_, err = s.recycleInstance(ctx, recycleCandidateFromInstance(inst), recycleFinishedRecovery)
 	return err
-}
-
-// allInstanceSandboxesDestroyed 确认实例引用的全部 M2 沙箱都已销毁,避免单个组件事件提前结束整实例。
-func (s *Service) allInstanceSandboxesDestroyed(ctx context.Context, inst ExperimentInstance) (bool, error) {
-	if len(inst.SandboxRefs) == 0 {
-		return true, nil
-	}
-	if s.sandbox == nil {
-		return false, apperr.ErrExperimentRecycleFailed
-	}
-	for _, ref := range inst.SandboxRefs {
-		info, err := s.sandbox.GetSandbox(ctx, inst.TenantID, ref.SandboxID.Int64())
-		if err != nil {
-			return false, apperr.ErrExperimentRecycleFailed.WithCause(err)
-		}
-		if info.Status != contracts.SandboxStatusDestroyed {
-			return false, nil
-		}
-	}
-	return true, nil
 }
 
 // HandleCourseEnded 回收课程内尚未完成清理的实例；失败返回供事件重投，成功实例不再扫描。

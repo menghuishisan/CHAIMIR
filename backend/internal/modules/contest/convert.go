@@ -38,15 +38,11 @@ func teamDTOFromModel(item Team) TeamDTO {
 	return out
 }
 
-func submissionDTOFromModel(item SolveSubmission, task contracts.JudgeTaskInfo, maxScore int32) SubmissionDTO {
+func submissionDTOFromModel(item SolveSubmission, task contracts.JudgeTaskInfo) SubmissionDTO {
 	out := SubmissionDTO{ID: ids.ID(item.ID), ContestID: ids.ID(item.ContestID), ProblemSeq: item.ProblemSeq, TeamID: ids.ID(item.TeamID), SubmitterTenantID: ids.ID(item.SubmitterTenantID), SubmitterID: ids.ID(item.SubmitterID), ContentRef: item.ContentRef, SourceRef: item.SourceRef, JudgeTaskRef: item.JudgeTaskRef, JudgeStatus: task.Status, SandboxRef: item.SandboxRef, SubmittedAt: item.SubmittedAt}
 	if task.Status == contracts.JudgeTaskStatusDone {
 		out.Passed = task.Result.Passed
-		if !out.Passed {
-			score := scaledContestScore(maxScore, task.Result.Score, task.Result.MaxScore)
-			out.Score = &score
-		} else if item.Passed {
-			// 动态分由 M8 结算；回写到达前不把旧分当成本次得分。
+		if item.JudgeStatus == SolveSubmissionJudgeStatusDone && item.Passed == out.Passed {
 			out.Score = &item.Score
 		}
 	}
@@ -63,7 +59,7 @@ func contestSandboxResponseFromInfo(info contracts.SandboxInfo) ContestSandboxRe
 		RuntimeInstances:  append([]string{}, info.RuntimeInstances...),
 		Phase:             info.Phase,
 		Status:            info.Status,
-		ToolAccess:        append([]contracts.SandboxToolAccess(nil), info.ToolAccess...),
+		ToolAccess:        append([]contracts.SandboxToolAccess{}, info.ToolAccess...),
 		Capabilities:      info.Capabilities,
 		ResourceUsage:     info.ResourceUsage,
 		WorkspaceRevision: info.WorkspaceRevision,
@@ -170,7 +166,7 @@ func vulnProblemDTOFromModel(item VulnProblem) VulnProblemDTO {
 	return VulnProblemDTO{ID: ids.ID(item.ID), SourceID: ids.ID(item.SourceID), ExternalRef: item.ExternalRef, Title: item.Title, Level: item.Level, RuntimeMode: item.RuntimeMode, DraftBody: item.DraftBody, PrevalidateStatus: item.PrevalidateStatus, PrevalidateDetail: item.PrevalidateDetail, CompositionDigest: item.CompositionDigest, ContentItemCode: item.ContentItemCode, ContentItemVersion: item.ContentItemVersion, Status: item.Status, UpdatedAt: item.UpdatedAt}
 }
 
-// contestAchievementFromRecord 转换个人战绩为跨模块竞赛成就契约。
-func contestAchievementFromRecord(tenantID, studentID int64, item StudentContestRecord) contracts.ContestAchievement {
-	return contracts.ContestAchievement{TenantID: tenantID, StudentID: studentID, ContestID: item.ContestID, TeamID: item.TeamID, Score: item.Score, Rank: item.Rank}
+// contestAchievementDTOFromRecord 转换个人战绩为接口响应。
+func contestAchievementDTOFromRecord(tenantID, studentID int64, item StudentContestRecord) ContestAchievementDTO {
+	return ContestAchievementDTO{TenantID: tenantID, StudentID: studentID, ContestID: item.ContestID, TeamID: item.TeamID, Score: item.Score, Rank: item.Rank}
 }

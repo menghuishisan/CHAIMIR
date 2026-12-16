@@ -1,6 +1,7 @@
 // roleRouting 定义角色路径前缀、登录入口和默认功能页的唯一应用契约。
 
 import { UserRole } from '@chaimir/api-client'
+import { routeSectionFor } from './routeMatch'
 
 export interface RoleRouteConfig {
   role: UserRole
@@ -10,11 +11,18 @@ export interface RoleRouteConfig {
   loginPath: string
 }
 
+export const AUTH_ROOT = '/auth'
+export const AUTH_PATHS = {
+  schoolLogin: `${AUTH_ROOT}/login`,
+  platformLogin: `${AUTH_ROOT}/platform-login`,
+  apply: `${AUTH_ROOT}/apply`,
+} as const
+
 export const ROLE_ROUTES = {
-  platformAdmin: { role: UserRole.PLATFORM_ADMIN, pathPrefix: '/platform-admin', homePath: '/platform-admin/schools', loginPath: '/auth/platform-login' },
-  schoolAdmin: { role: UserRole.SCHOOL_ADMIN, pathPrefix: '/school-admin', homePath: '/school-admin/users', loginPath: '/auth/login' },
-  teacher: { role: UserRole.TEACHER, pathPrefix: '/teacher', homePath: '/teacher/courses', loginPath: '/auth/login' },
-  student: { role: UserRole.STUDENT, pathPrefix: '/student', homePath: '/student/courses', loginPath: '/auth/login' },
+  platformAdmin: { role: UserRole.PLATFORM_ADMIN, pathPrefix: '/platform-admin', homePath: '/platform-admin/schools', loginPath: AUTH_PATHS.platformLogin },
+  schoolAdmin: { role: UserRole.SCHOOL_ADMIN, pathPrefix: '/school-admin', homePath: '/school-admin/users', loginPath: AUTH_PATHS.schoolLogin },
+  teacher: { role: UserRole.TEACHER, pathPrefix: '/teacher', homePath: '/teacher/courses', loginPath: AUTH_PATHS.schoolLogin },
+  student: { role: UserRole.STUDENT, pathPrefix: '/student', homePath: '/student/courses', loginPath: AUTH_PATHS.schoolLogin },
 } satisfies Record<string, RoleRouteConfig>
 
 const ROLE_ROUTE_PRIORITY: RoleRouteConfig[] = [
@@ -35,8 +43,9 @@ export function roleRouteForRoles(roles: UserRole[]): RoleRouteConfig | undefine
  * 归属学校登录入口 —— 平台通道是特权入口,不做默认落点。
  */
 export function loginPathForPath(pathname: string): string {
-  const route = ROLE_ROUTE_PRIORITY.find(
-    (config) => pathname === config.pathPrefix || pathname.startsWith(`${config.pathPrefix}/`),
-  )
-  return route ? route.loginPath : ROLE_ROUTES.schoolAdmin.loginPath
+  return roleRouteForPath(pathname)?.loginPath ?? ROLE_ROUTES.schoolAdmin.loginPath
+}
+
+export function roleRouteForPath(pathname: string) {
+  return routeSectionFor(ROLE_ROUTE_PRIORITY.map((role) => ({ path: role.pathPrefix, role })), pathname)?.role
 }

@@ -8,9 +8,8 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "dev": "pnpm -w exec tsc --project packages/ide --watch --noEmit",
     "test": "node --test tests/**/*.test.ts",
-    "type-check": "pnpm -w exec tsc --project packages/ide --noEmit"
+    "type-check": "pnpm -w exec tsc --project packages/ide"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",

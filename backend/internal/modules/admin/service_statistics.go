@@ -7,8 +7,8 @@ import (
 	"fmt"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // PlatformStatistics 读取平台级周期统计快照。

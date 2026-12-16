@@ -1,0 +1,131 @@
+# 后端单体 StatefulSet。Pod 序号是分配给当前副本的雪花节点号。
+# 依据 docs/总-部署架构设计.md §三:无持久卷的多副本，
+# 经 client-go 创建/销毁动态沙箱 Pod;docs/总-工程目录设计:单控制面二进制 cmd/server。
+# 镜像名为逻辑占位 chaimir/backend,由 base 的 images 变换锁定不可变 digest。
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: chaimir-backend
+  namespace: chaimir-system
+  labels:
+    app.kubernetes.io/name: chaimir-backend
+    app.kubernetes.io/component: control-plane
+    app.kubernetes.io/part-of: chaimir
+spec:
+  replicas: 1  # overlay 覆盖:prod-saas 多副本 + HPA。
+  serviceName: chaimir-backend-headless
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: chaimir-backend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: chaimir-backend
+        app.kubernetes.io/component: control-plane
+        app.kubernetes.io/part-of: chaimir
+    spec:
+      terminationGracePeriodSeconds: 60
+      serviceAccountName: chaimir-backend  # 最小 RBAC,管理动态运行命名空间。
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: chaimir/backend:placeholder  # 由 base 的 images 变换锁定 digest。
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: chaimir-config
+          env:
+            - name: SNOWFLAKE_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
+            - {name: PG_PASSWORD, valueFrom: {secretKeyRef: {name: chaimir-secret, key: PG_PASSWORD}}}
+            - {name: PG_PRIV_USER, valueFrom: {secretKeyRef: {name: chaimir-secret, key: PG_PRIV_USER}}}
+            - {name: PG_PRIV_PASSWORD, valueFrom: {secretKeyRef: {name: chaimir-secret, key: PG_PRIV_PASSWORD}}}
+            - {name: REDIS_PASSWORD, valueFrom: {secretKeyRef: {name: chaimir-secret, key: REDIS_PASSWORD}}}
+            - {name: NATS_TOKEN, valueFrom: {secretKeyRef: {name: chaimir-secret, key: NATS_TOKEN}}}
+            - {name: OBJECT_STORAGE_ACCESS_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: OBJECT_STORAGE_ACCESS_KEY}}}
+            - {name: OBJECT_STORAGE_SECRET_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: OBJECT_STORAGE_SECRET_KEY}}}
+            - {name: JWT_SIGNING_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: JWT_SIGNING_KEY}}}
+            - {name: APP_ENCRYPTION_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: APP_ENCRYPTION_KEY}}}
+            - {name: APP_HMAC_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: APP_HMAC_KEY}}}
+            - {name: SMS_HTTP_TOKEN, valueFrom: {secretKeyRef: {name: chaimir-secret, key: SMS_HTTP_TOKEN}}}
+            - {name: GRADE_TRANSCRIPT_SIGNING_KEY, valueFrom: {secretKeyRef: {name: chaimir-secret, key: GRADE_TRANSCRIPT_SIGNING_KEY}}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          # 探针走集群内专用 /-/ 路径,不在任何 Ingress path 内(公网不可达);
+          # /api/healthz 仅保留最小公开 liveness。
+          # 探针以 HTTP 状态码表达结果(就绪 200 / 不就绪 503),不套业务 JSON 信封 ——
+          # 否则恒 200 会让 kubelet 永远判定就绪,依赖故障时仍向本副本送流量。
+          readinessProbe:
+            httpGet:
+              path: /-/readyz
+              port: http
+            initialDelaySeconds: 5
+            # 数值由 base replacements 从 chaimir-config 注入，本文件不维护第二份阈值。
+            periodSeconds: 0
+            timeoutSeconds: 0
+            failureThreshold: 0
+          livenessProbe:
+            httpGet:
+              path: /-/healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp  # readOnlyRootFilesystem 下提供可写临时目录。
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chaimir-backend
+  namespace: chaimir-system
+  labels:
+    app.kubernetes.io/name: chaimir-backend
+    app.kubernetes.io/part-of: chaimir
+spec:
+  selector:
+    app.kubernetes.io/name: chaimir-backend
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chaimir-backend-headless
+  namespace: chaimir-system
+  labels:
+    app.kubernetes.io/part-of: chaimir
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: chaimir-backend
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

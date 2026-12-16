@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/netx"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 

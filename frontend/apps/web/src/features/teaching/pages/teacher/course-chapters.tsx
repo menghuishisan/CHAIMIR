@@ -23,13 +23,13 @@ import {
   FormField,
   IconButton,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageSection,
   Select,
   Table,
@@ -235,33 +235,33 @@ export function CourseChapters({ courseId, outline, onChanged }: CourseChaptersP
         />
       ) : null}
 
-      <Modal open={deleteTarget !== undefined} onOpenChange={(open) => !open && setDeleteTarget(undefined)}>
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>
+      <Dialog open={deleteTarget !== undefined} onOpenChange={(open) => !open && setDeleteTarget(undefined)}>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>
               {deleteTarget?.kind === 'chapter' ? '确认删除章节' : '确认删除课时'}
-            </ModalTitle>
-            <ModalDescription>
+            </DialogTitle>
+            <DialogDescription>
               {deleteTarget?.kind === 'chapter'
                 ? '删除章节会同时删除它下面的全部课时,学生的学习记录将无法再关联到这些课时。'
                 : '删除后学生看不到这个课时,已有的学习记录不再显示。'}
-            </ModalDescription>
-          </ModalHeader>
-          <ModalBody>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogBody>
             <p className="text-base text-ink">
               {deleteTarget?.kind === 'chapter' ? deleteTarget.chapter.title : deleteTarget?.lesson.title}
             </p>
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button variant="outline" onClick={() => setDeleteTarget(undefined)}>
               取消
             </Button>
             <Button variant="danger" loading={working} onClick={() => void removeTarget()}>
               确认删除
             </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </PageSection>
   )
 }
@@ -520,14 +520,14 @@ function ChapterFormModal({ courseId, chapter, nextSort, onClose, onSaved }: Cha
   const [sort, setSort] = useState(String(chapter?.sort ?? nextSort))
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(useCallback(() => ({
     title: title.trim() === '' ? '请输入章节标题' : null,
   }), [title]))
 
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -546,23 +546,22 @@ function ChapterFormModal({ courseId, chapter, nextSort, onClose, onSaved }: Cha
         setWorking(false)
       }
     },
-    [chapter, courseId, nextSort, onSaved, sort, title, validate],
+    [chapter, courseId, nextSort, onSaved, sort, title, validateSubmit],
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>{chapter ? '编辑章节' : '新建章节'}</ModalTitle>
-          <ModalDescription>章节是课时的分组,按序号排列展示给学生。</ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>{chapter ? '编辑章节' : '新建章节'}</DialogTitle>
+          <DialogDescription>章节是课时的分组,按序号排列展示给学生。</DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField label="章节标题" htmlFor="chapter-title" required error={errors.title}>
               <Input
                 id="chapter-title"
                 value={title}
-                invalid={Boolean(errors.title)}
                 onBlur={() => validate(['title'])}
                 onChange={(event) => setTitle(event.target.value)}
               />
@@ -577,18 +576,18 @@ function ChapterFormModal({ courseId, chapter, nextSort, onClose, onSaved }: Cha
               />
             </FormField>
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               {chapter ? '保存修改' : '创建章节'}
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -622,7 +621,7 @@ function LessonFormModal({ chapterId, lesson, nextSort, onClose, onSaved }: Less
   const typeValue = Number(contentType) as LessonContentType
   const isMaterial = isLessonMaterialType(typeValue)
   const materialChanged = isMaterial && (!lesson || lesson.content_type !== typeValue)
-  const { errors, validate } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(useCallback(() => ({
     title: title.trim() === '' ? '请输入课时标题' : null,
     simCode: typeValue === LessonContentType.SIMULATION && simCode.trim() === ''
       ? '请填写仿真场景名称' : null,
@@ -654,7 +653,7 @@ function LessonFormModal({ chapterId, lesson, nextSort, onClose, onSaved }: Less
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -681,23 +680,22 @@ function LessonFormModal({ chapterId, lesson, nextSort, onClose, onSaved }: Less
         setUploadProgress(undefined)
       }
     },
-    [buildContentRef, chapterId, file, isMaterial, lesson, nextSort, onSaved, sort, title, typeValue, validate],
+    [buildContentRef, chapterId, file, isMaterial, lesson, nextSort, onSaved, sort, title, typeValue, validateSubmit],
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>{lesson ? '编辑课时' : '添加课时'}</ModalTitle>
-          <ModalDescription>选择内容形态后填写对应内容,学生按这个形态学习。</ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{lesson ? '编辑课时' : '添加课时'}</DialogTitle>
+          <DialogDescription>选择内容形态后填写对应内容,学生按这个形态学习。</DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField label="课时标题" htmlFor="lesson-title" required error={errors.title}>
               <Input
                 id="lesson-title"
                 value={title}
-                invalid={Boolean(errors.title)}
                 onBlur={() => validate(['title'])}
                 onChange={(event) => setTitle(event.target.value)}
               />
@@ -754,7 +752,6 @@ function LessonFormModal({ chapterId, lesson, nextSort, onClose, onSaved }: Less
                   <Input
                     id="lesson-sim-code"
                     value={simCode}
-                    invalid={Boolean(errors.simCode)}
                     onBlur={() => validate(['simCode'])}
                     onChange={(event) => setSimCode(event.target.value)}
                   />
@@ -783,7 +780,6 @@ function LessonFormModal({ chapterId, lesson, nextSort, onClose, onSaved }: Less
                 <Input
                   id="lesson-file"
                   type="file"
-                  invalid={Boolean(errors.file)}
                   onBlur={() => validate(['file'])}
                   accept={typeValue === LessonContentType.VIDEO ? 'video/mp4,video/webm' : undefined}
                   onChange={(event) => setFile(event.target.files?.[0])}
@@ -805,17 +801,17 @@ function LessonFormModal({ chapterId, lesson, nextSort, onClose, onSaved }: Less
             ) : null}
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               {lesson ? '保存修改' : '创建课时'}
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }

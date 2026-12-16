@@ -3,11 +3,10 @@ package teaching
 
 import (
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/timex"
-	"chaimir/internal/platform/transfer"
-	"chaimir/pkg/apperr"
 )
 
 // courseDTO 将课程领域模型转换为 HTTP 响应结构。
@@ -59,8 +58,8 @@ func lessonContentRefDTO(contentType int16, ref map[string]any) (LessonContentRe
 }
 
 // memberDTO 将课程成员关系转换为 HTTP 响应结构。
-func memberDTO(m CourseMember, profile contracts.AccountInfo) MemberDTO {
-	return MemberDTO{CourseID: ids.ID(m.CourseID), StudentID: ids.ID(m.StudentID), StudentName: profile.Name, StudentNo: profile.No, JoinMode: m.JoinMode, JoinedAt: timex.RFC3339OrEmpty(m.JoinedAt)}
+func memberDTO(m CourseMember, name, no string) MemberDTO {
+	return MemberDTO{CourseID: ids.ID(m.CourseID), StudentID: ids.ID(m.StudentID), StudentName: name, StudentNo: no, JoinMode: m.JoinMode, JoinedAt: timex.RFC3339OrEmpty(m.JoinedAt)}
 }
 
 // memberDTOs 批量转换课程成员,姓名与学号经 M1 账号契约一次批量解析,避免 N+1。
@@ -73,7 +72,7 @@ func memberDTOs(members []CourseMember, profiles map[int64]contracts.AccountInfo
 		if !ok {
 			profile = contracts.AccountInfo{Name: "已离校学生"}
 		}
-		out = append(out, memberDTO(member, profile))
+		out = append(out, memberDTO(member, profile.Name, profile.No))
 	}
 	return out
 }
@@ -164,11 +163,6 @@ func gradeWeightDTO(w GradeWeight) GradeWeightDTO {
 // gradeDTO 将单课程成绩转换为 HTTP 响应结构。
 func gradeDTO(g CourseGrade) GradeDTO {
 	return GradeDTO{CourseID: ids.ID(g.CourseID), StudentID: ids.ID(g.StudentID), AutoTotal: g.AutoTotal, OverrideTotal: g.OverrideTotal, FinalTotal: finalTotal(g), IsOverridden: g.IsOverridden, IsLocked: g.IsLocked, Credits: g.Credits, UpdatedAt: timex.RFC3339OrEmpty(g.UpdatedAt)}
-}
-
-// exportTaskDTO 将统一导入导出中心任务快照转换为课程成绩导出响应。
-func exportTaskDTO(task transfer.Task) transfer.TaskDTO {
-	return transfer.TaskToDTO(task)
 }
 
 // contractGrade 将 M6 单课程成绩转换为 M11 只读聚合契约对象。

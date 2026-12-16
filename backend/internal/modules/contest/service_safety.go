@@ -7,13 +7,13 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/auth"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 const (
@@ -23,14 +23,17 @@ const (
 
 func (s *Service) HandleSandboxImageRevoked(ctx context.Context, event contracts.SandboxImageRevokedEvent) error {
 	eventID, validID := ids.Parse(strings.TrimSpace(event.EventID))
-	if event.TenantID <= 0 || event.SandboxID <= 0 || !validID || eventID <= 0 || !auth.ValidSourceRef(event.SourceRef) || !auth.ValidSourceRef(event.ScopeRef) || event.Reason != "image_security_revoked" || event.RevokedAt.IsZero() {
+	if event.TenantID <= 0 || event.SandboxID <= 0 || !validID || eventID <= 0 || !auth.ValidSourceRef(event.SourceRef) || !auth.ValidScopeRef(event.ScopeRef) || event.Reason != "image_security_revoked" || event.RevokedAt.IsZero() {
 		return apperr.ErrContestEventPayloadInvalid
+	}
+	if contracts.TenantModuleFromSourceRef(strings.TrimSpace(event.SourceRef)) != contracts.TenantModuleContest {
+		return nil
 	}
 	event.EventID = ids.Format(eventID)
 	return s.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 		contest, err := tx.FindContestForSandboxSecurityRevoke(ctx, event.TenantID, event.SourceRef, event.ScopeRef)
 		if err != nil {
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return nil
 			}
 			return err

@@ -10,7 +10,8 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
 	"chaimir/internal/contracts"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/config"
 )
 
 type compositionCatalog struct {
@@ -24,7 +25,7 @@ type compositionCatalog struct {
 
 // loadCompositionCatalog 在调用方事务中共用原目录、参数、兼容性和依赖展开规则。
 // 场景访问边界由最终编译检查,连接预览不替题库或业务调用者选择访问配置。
-func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.SandboxCompositionSpec) (compositionCatalog, error) {
+func loadCompositionCatalog(ctx context.Context, tx TxStore, cfg config.SandboxConfig, spec contracts.SandboxCompositionSpec) (compositionCatalog, error) {
 	runtimePlans := make([]RuntimePlan, 0, len(spec.Runtimes))
 	runtimeAdapters := make(map[string]AdapterSpec, len(spec.Runtimes))
 	runtimeCapabilities := make([]CapabilityConstraints, 0, len(spec.Runtimes))
@@ -50,6 +51,9 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 		if image.SelftestStatus != RuntimeSelftestPassed || image.ExecutionDigest != runtime.ExecutionDigest {
 			return compositionCatalog{}, apperr.ErrSandboxRuntimeUnavailable.WithCause(fmt.Errorf("运行时 %s 的镜像版本 %s 尚未通过当前执行契约自检", runtime.Code, image.Version))
 		}
+		if err := validateRuntimeImages(cfg, runtime, image); err != nil {
+			return compositionCatalog{}, err
+		}
 		runtimePlans = append(runtimePlans, RuntimePlan{InstanceCode: instance, Runtime: runtime, Image: image})
 		runtimeAdapters[instance] = runtime.AdapterSpec
 		runtimeCapabilities = append(runtimeCapabilities, runtime.AdapterSpec.Capabilities)
@@ -65,6 +69,9 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 	}
 	toolByCode := make(map[string]Tool, len(tools))
 	for _, item := range tools {
+		if item.Status != ToolStatusAvailable || !item.ResourceSpec.imagesAdmitted(cfg) {
+			continue
+		}
 		if err := item.ResourceSpec.Capabilities.Normalize(); err != nil {
 			return compositionCatalog{}, fmt.Errorf("组件 %s 能力无效: %w", item.Code, err)
 		}
@@ -87,9 +94,9 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 	}
 	runtimesByInstance := runtimeCapabilitiesByInstance(runtimePlans)
 	providers := make(map[string][]string)
-	for _, tool := range tools {
+	for _, tool := range toolByCode {
 		caps := tool.ResourceSpec.Capabilities
-		if tool.Category != "infra" || tool.Status != ToolStatusAvailable || strings.TrimSpace(caps.Placement) != "sandbox" {
+		if tool.Category != "infra" || strings.TrimSpace(caps.Placement) != "sandbox" {
 			continue
 		}
 		for _, cap := range caps.Provides {
@@ -147,7 +154,7 @@ func loadCompositionCatalog(ctx context.Context, tx TxStore, spec contracts.Sand
 			return compositionCatalog{}, fmt.Errorf("教师声明的组件 %s 必须标记为 explicit", code)
 		}
 		tool, ok := toolByCode[code]
-		if !ok || tool.Status != ToolStatusAvailable {
+		if !ok {
 			return compositionCatalog{}, fmt.Errorf("组件 %s 不可用", code)
 		}
 		expectedCategory := "infra"

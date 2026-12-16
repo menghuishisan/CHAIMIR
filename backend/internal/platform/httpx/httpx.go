@@ -2,6 +2,9 @@
 package httpx
 
 import (
+	"cmp"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -15,14 +18,13 @@ import (
 	"time"
 	"unicode"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
-	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
-	platformredis "chaimir/internal/platform/redis"
 	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/upload"
 	"chaimir/pkg/jsonvalue"
 
 	"github.com/gin-gonic/gin"
@@ -77,9 +79,8 @@ func AuditContextMiddleware() gin.HandlerFunc {
 // multipart 使用平台已声明的最大业务额度，具体路由仍以自身文件限额做更严格校验。
 func RequestBodyLimitMiddleware(maxJSONBytes, maxMultipartBytes int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		contentType := strings.ToLower(c.GetHeader("Content-Type"))
 		limit := maxJSONBytes
-		if strings.HasPrefix(contentType, "multipart/") {
+		if mediaType, _, err := mime.ParseMediaType(c.GetHeader("Content-Type")); err == nil && mediaType == gin.MIMEMultipartPOSTForm {
 			limit = maxMultipartBytes
 		}
 		if limit > 0 && c.Request.Body != nil {
@@ -89,9 +90,11 @@ func RequestBodyLimitMiddleware(maxJSONBytes, maxMultipartBytes int64) gin.Handl
 	}
 }
 
-// RateLimitMiddleware 使用 Redis 原子计数对匿名或高成本入口执行来源限流。
-// Redis 不可用时拒绝请求，避免安全控制在依赖故障时静默失效。
-func RateLimitMiddleware(counter *platformredis.Client, keyPrefix string, max int, window time.Duration) gin.HandlerFunc {
+// RateCounter 原子递增计数，仅首次计数设置过期窗口。
+type RateCounter func(context.Context, string, time.Duration) (int64, error)
+
+// RateLimitMiddleware 按路由和来源限流，计数失败时拒绝请求。
+func RateLimitMiddleware(counter RateCounter, keyPrefix string, max int, window time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if counter == nil || max <= 0 || window <= 0 {
 			response.Fail(c, apperr.ErrInternal.WithCause(fmt.Errorf("限流依赖或配置非法")))
@@ -99,7 +102,7 @@ func RateLimitMiddleware(counter *platformredis.Client, keyPrefix string, max in
 			return
 		}
 		key := strings.Join([]string{strings.TrimSpace(keyPrefix), c.FullPath(), c.ClientIP()}, ":")
-		count, err := counter.IncrWithTTL(c.Request.Context(), key, window)
+		count, err := counter(c.Request.Context(), key, window)
 		if err != nil {
 			response.Fail(c, apperr.ErrInternal.WithCause(err))
 			c.Abort()
@@ -121,6 +124,9 @@ func BindJSON(c *gin.Context, dst any) bool {
 
 // BindJSONWithError 严格解析单个 JSON 请求并执行字段校验，失败时使用指定的业务错误模板。
 func BindJSONWithError(c *gin.Context, dst any, bindErr *apperr.Error) bool {
+	if mediaType, _, err := mime.ParseMediaType(c.GetHeader("Content-Type")); err != nil || mediaType != gin.MIMEJSON {
+		return failJSONBinding(c, bindErr, errors.New("请求须使用 application/json"))
+	}
 	if c.Request.Body == nil {
 		return failJSONBinding(c, bindErr, io.EOF)
 	}
@@ -141,6 +147,58 @@ func failJSONBinding(c *gin.Context, bindErr *apperr.Error, err error) bool {
 	return false
 }
 
+// FileErrors 指定单文件表单的业务错误。省略的分类使用 Invalid。
+type FileErrors struct {
+	Invalid     *apperr.Error
+	TooLarge    *apperr.Error
+	Unavailable *apperr.Error
+}
+
+// BindFile 在交给业务前完成大小检查、读取和关闭，表单的临时文件由 net/http 回收。
+func BindFile(c *gin.Context, maxBytes int64, codes FileErrors) (upload.File, bool) {
+	form, err := c.MultipartForm()
+	if err != nil {
+		response.Fail(c, codes.Invalid.WithCause(err))
+		return upload.File{}, false
+	}
+	parts := form.File["file"]
+	if len(parts) != 1 || parts[0].Size <= 0 {
+		response.Fail(c, codes.Invalid)
+		return upload.File{}, false
+	}
+	part := parts[0]
+	tooLarge := cmp.Or(codes.TooLarge, codes.Invalid)
+	if part.Size > maxBytes {
+		response.Fail(c, tooLarge)
+		return upload.File{}, false
+	}
+	readError := cmp.Or(codes.Unavailable, codes.Invalid)
+	file, err := part.Open()
+	if err != nil {
+		response.Fail(c, readError.WithCause(err))
+		return upload.File{}, false
+	}
+	data, size, readErr := upload.ReadBounded(file, maxBytes)
+	closeErr := file.Close()
+	if readErr != nil {
+		response.Fail(c, readError.WithCause(errors.Join(readErr, closeErr)))
+		return upload.File{}, false
+	}
+	if closeErr != nil {
+		response.Fail(c, apperr.ErrInternal.WithCause(closeErr))
+		return upload.File{}, false
+	}
+	switch size {
+	case upload.SizeEmpty:
+		response.Fail(c, codes.Invalid)
+	case upload.SizeTooLarge:
+		response.Fail(c, tooLarge)
+	default:
+		return upload.File{FileName: part.Filename, ContentType: part.Header.Get("Content-Type"), Content: data}, true
+	}
+	return upload.File{}, false
+}
+
 // Write 把 service 返回值转换成统一 HTTP 响应,让 API 文件不重复写成功/失败分支。
 func Write(c *gin.Context, data any, err error) {
 	if err != nil {
@@ -152,61 +210,52 @@ func Write(c *gin.Context, data any, err error) {
 
 // WritePage 把分页 service 返回值转换成统一响应,分页结构由 internal/platform/response 单一维护。
 func WritePage(c *gin.Context, list any, total int64, page, size int, err error) {
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OKPage(c, list, total, page, size)
+	WritePageWithFacets(c, list, total, page, size, nil, err)
 }
 
 // WritePageWithFacets 写出带聚合分组计数的统一分页响应。
-func WritePageWithFacets(c *gin.Context, list any, total int64, page, size int, facets map[string]map[string]int64, err error) {
-	if err != nil {
-		response.Fail(c, err)
-		return
-	}
-	response.OKPageWithFacets(c, list, total, page, size, facets)
+func WritePageWithFacets(c *gin.Context, list any, total int64, page, size int, facets pagex.Facets, err error) {
+	Write(c, response.Page{List: list, Total: total, Page: page, Size: size, Facets: facets}, err)
 }
 
-// WriteAttachment 统一输出小型附件内容,避免各模块手写不安全的 Content-Disposition。
-func WriteAttachment(c *gin.Context, fileName, contentType string, data []byte) {
-	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": SafeAttachmentName(fileName)}))
-	c.Header("X-Content-Type-Options", "nosniff")
-	c.Data(http.StatusOK, contentType, data)
-}
-
-// WriteAttachmentStream 统一输出对象存储文件流,复用安全文件名与防嗅探响应头。
-func WriteAttachmentStream(c *gin.Context, fileName, contentType string, size int64, reader io.Reader) {
-	if strings.TrimSpace(contentType) == "" {
-		contentType = "application/octet-stream"
-	}
-	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": SafeAttachmentName(fileName)}))
-	c.Header("X-Content-Type-Options", "nosniff")
+// WriteAttachment 顺序发送完整附件，包括一次性授权文件和导入模板。
+func WriteAttachment(c *gin.Context, fileName, contentType string, size int64, reader io.Reader) {
+	setFileHeaders(c, "attachment", fileName, contentType)
 	c.DataFromReader(http.StatusOK, size, contentType, reader, nil)
 }
 
-// PrefixReverseProxyConfig 描述挂在平台代理前缀下的内部 Web 服务。
-type PrefixReverseProxyConfig struct {
-	Target         *url.URL
-	ProxyPath      string
-	ExternalPrefix string
-	ErrorHandler   func(http.ResponseWriter, *http.Request, error)
+// WriteInline 通过标准库发送可重复读取和按 Range 播放的内容。
+func WriteInline(c *gin.Context, fileName, contentType string, reader io.ReadSeeker) {
+	setFileHeaders(c, "inline", fileName, contentType)
+	http.ServeContent(c.Writer, c.Request, fileName, time.Time{}, reader)
 }
 
-// NewPrefixReverseProxy 构造前缀感知反向代理,统一收敛上游跳转、Cookie 作用域和敏感转发头。
-func NewPrefixReverseProxy(cfg PrefixReverseProxyConfig) *httputil.ReverseProxy {
-	target := cfg.Target
-	if target == nil {
-		target = &url.URL{Scheme: "http"}
+func setFileHeaders(c *gin.Context, disposition, fileName, contentType string) {
+	if strings.TrimSpace(contentType) == "" {
+		contentType = "application/octet-stream"
 	}
-	externalPrefix := cleanProxyPrefix(cfg.ExternalPrefix)
-	return &httputil.ReverseProxy{
-		ErrorHandler: cfg.ErrorHandler,
+	c.Header("Content-Type", contentType)
+	c.Header("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": safeAttachmentName(fileName)}))
+	c.Header("X-Content-Type-Options", "nosniff")
+}
+
+// ServeReverseProxy forwards a prepared request to its authorized upstream and applies shared proxy header rules.
+func ServeReverseProxy(c *gin.Context, request *http.Request, target *url.URL, proxyPath, externalPrefix string, unavailable *apperr.Error) {
+	unavailable = cmp.Or(unavailable, apperr.ErrInternal)
+	if request == nil || target == nil {
+		response.Fail(c, unavailable)
+		return
+	}
+	proxy := httputil.ReverseProxy{
+		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
+			response.Fail(c, unavailable.WithCause(err))
+		},
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
-			pr.Out.URL.Path = cleanProxyPath(cfg.ProxyPath)
+			pr.Out.URL.Path = "/" + strings.TrimPrefix(proxyPath, "/")
+			pr.Out.URL.RawPath = ""
 			pr.Out.Host = target.Host
-			SanitizeForwardHeaders(pr.Out.Header)
+			sanitizeForwardHeaders(pr.Out.Header)
 			setProxyForwardedHeaders(pr, externalPrefix)
 		},
 		ModifyResponse: func(resp *http.Response) error {
@@ -215,10 +264,11 @@ func NewPrefixReverseProxy(cfg PrefixReverseProxyConfig) *httputil.ReverseProxy 
 			return nil
 		},
 	}
+	proxy.ServeHTTP(c.Writer, request)
 }
 
-// SanitizeForwardHeaders 删除不能透传给内嵌工具的用户凭据、平台代理头和内部服务签名。
-func SanitizeForwardHeaders(header http.Header) {
+// sanitizeForwardHeaders 删除凭据和平台代理转发头。
+func sanitizeForwardHeaders(header http.Header) {
 	for _, key := range []string{
 		"Authorization",
 		"Cookie",
@@ -230,11 +280,6 @@ func SanitizeForwardHeaders(header http.Header) {
 		"X-Forwarded-Proto",
 		"X-Forwarded-Prefix",
 		"X-Real-IP",
-		auth.ServiceNameHeader,
-		auth.ServiceTenantHeader,
-		auth.ServiceSourceRefHeader,
-		auth.ServiceTimestampHeader,
-		auth.ServiceSignatureHeader,
 	} {
 		header.Del(key)
 	}
@@ -264,10 +309,7 @@ func PathInt32(c *gin.Context, name string) (int32, bool) {
 func PathInt16(c *gin.Context, name string, invalid *apperr.Error) (int16, bool) {
 	value, ok := parsePathInteger(c, name, 16)
 	if !ok {
-		if invalid == nil {
-			invalid = apperr.ErrPathIDInvalid
-		}
-		response.Fail(c, invalid)
+		response.Fail(c, cmp.Or(invalid, apperr.ErrPathIDInvalid))
 		return 0, false
 	}
 	return int16(value), true
@@ -286,17 +328,14 @@ func QueryRFC3339(c *gin.Context, key string, invalid *apperr.Error) (time.Time,
 	}
 	value, err := timex.ParseRFC3339(raw)
 	if err != nil {
-		if invalid == nil {
-			invalid = apperr.ErrQueryParamInvalid
-		}
-		response.Fail(c, invalid)
+		response.Fail(c, cmp.Or(invalid, apperr.ErrQueryParamInvalid))
 		return time.Time{}, false
 	}
 	return value, true
 }
 
 // QueryID 解析查询参数中的 Snowflake 资源 ID，缺失的可选 ID 返回零值。
-// 必填 ID 缺失或任意非规范十进制 ID 均使用 QueryInt 一致的参数错误响应。
+// 必填 ID 缺失或任意非规范十进制 ID 均返回统一的参数错误响应。
 func QueryID(c *gin.Context, key string, required bool) (int64, bool) {
 	raw := c.Query(key)
 	if raw == "" {
@@ -315,91 +354,78 @@ func QueryID(c *gin.Context, key string, required bool) (int64, bool) {
 	return id, true
 }
 
-// QueryIntRule 描述 HTTP 查询整数的统一解析规则,避免每种参数场景各自实现一套函数。
-type QueryIntRule struct {
-	BitSize int
-	Default int64
-	Min     int64
-	Max     int64
-	HasMax  bool
+// QueryBool 解析可选布尔查询，只接受 true/false；缺省返回 nil，非法值写统一参数错误。
+func QueryBool(c *gin.Context, key string) (*bool, bool) {
+	raw := strings.ToLower(strings.TrimSpace(c.Query(key)))
+	switch raw {
+	case "":
+		return nil, true
+	case "true":
+		value := true
+		return &value, true
+	case "false":
+		value := false
+		return &value, true
+	default:
+		response.Fail(c, apperr.ErrQueryParamInvalid)
+		return nil, false
+	}
 }
 
-// QueryInt 按统一规则解析整数查询参数,缺失时使用 Default,非法或越界时写统一用户向错误。
-func QueryInt(c *gin.Context, key string, rule QueryIntRule) (int64, bool) {
+// QueryInt16 解析非负枚举筛选，零表示不筛选。
+func QueryInt16(c *gin.Context, key string, maximum int16) (int16, bool) {
+	value, ok := queryInteger(c, key, 16, 0, int64(maximum))
+	return int16(value), ok
+}
+
+// QueryPositiveInt32 解析必填的正整数序号。
+func QueryPositiveInt32(c *gin.Context, key string) (int32, bool) {
+	value, ok := queryInteger(c, key, 32, 1, math.MaxInt32)
+	return int32(value), ok
+}
+
+func queryInteger(c *gin.Context, key string, bits int, minimum, maximum int64) (int64, bool) {
 	raw := strings.TrimSpace(c.Query(key))
-	if raw == "" {
-		return rule.Default, true
+	if raw == "" && minimum == 0 {
+		return 0, true
 	}
-	bitSize := rule.BitSize
-	if bitSize == 0 {
-		bitSize = 64
-	}
-	value, err := strconv.ParseInt(raw, 10, bitSize)
-	if err != nil || value < rule.Min || (rule.HasMax && value > rule.Max) {
+	value, err := strconv.ParseInt(raw, 10, bits)
+	if err != nil || value < minimum || value > maximum {
 		response.Fail(c, apperr.ErrQueryParamInvalid)
 		return 0, false
 	}
 	return value, true
 }
 
-// QueryInt16 解析并安全收窄状态类查询参数，调用方无需重复写不安全转换。
-func QueryInt16(c *gin.Context, key string, rule QueryIntRule) (int16, bool) {
-	rule.BitSize = 16
-	value, ok := QueryInt(c, key, rule)
-	if !ok {
-		return 0, false
-	}
-	return int16(value), true
-}
-
-// QueryFloatRule 描述 HTTP 浮点查询参数的默认值与开闭区间。
-type QueryFloatRule struct {
-	Default      float64
-	Min          float64
-	Max          float64
-	HasMin       bool
-	HasMax       bool
-	MinExclusive bool
-	MaxExclusive bool
-}
-
-// QueryFloat64 按统一规则解析有限浮点查询参数,非法或越界时写统一参数错误。
-func QueryFloat64(c *gin.Context, key string, rule QueryFloatRule) (float64, bool) {
+// QueryFloat64 parses an optional finite decimal query value; an absent value returns nil.
+func QueryFloat64(c *gin.Context, key string) (*float64, bool) {
 	raw := strings.TrimSpace(c.Query(key))
 	if raw == "" {
-		return rule.Default, true
+		return nil, true
 	}
 	value, err := strconv.ParseFloat(raw, 64)
-	valid := err == nil && !math.IsNaN(value) && !math.IsInf(value, 0)
-	if valid && rule.HasMin {
-		valid = value > rule.Min || !rule.MinExclusive && value == rule.Min
-	}
-	if valid && rule.HasMax {
-		valid = value < rule.Max || !rule.MaxExclusive && value == rule.Max
-	}
-	if !valid {
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 		response.Fail(c, apperr.ErrQueryParamInvalid)
-		return 0, false
+		return nil, false
 	}
-	return value, true
+	return &value, true
 }
 
 // Page 统一解析 page/size 查询参数,具体默认值和上限由 pagex 单一维护。
 func Page(c *gin.Context) (int, int, bool) {
-	page, ok := QueryInt(c, "page", QueryIntRule{Default: 0, Min: 0})
+	page, ok := queryInteger(c, "page", 64, 0, math.MaxInt64)
 	if !ok {
 		return 0, 0, false
 	}
-	size, ok := QueryInt(c, "size", QueryIntRule{Default: 0, Min: 0})
+	size, ok := queryInteger(c, "size", 64, 0, math.MaxInt64)
 	if !ok {
 		return 0, 0, false
 	}
-	p, s := pagex.Normalize(int(page), int(size))
+	p, s := pagex.Normalize(page, size)
 	return p, s, true
 }
 
-// SafeAttachmentName 保留单段可打印文件名,供标准库 MIME 序列化；拒绝路径片段和头注入字符。
-func SafeAttachmentName(fileName string) string {
+func safeAttachmentName(fileName string) string {
 	name := strings.TrimSpace(fileName)
 	name = strings.ReplaceAll(name, "\\", "/")
 	if idx := strings.LastIndex(name, "/"); idx >= 0 {
@@ -419,20 +445,6 @@ func SafeAttachmentName(fileName string) string {
 		return "download"
 	}
 	return out
-}
-
-// cleanProxyPath 将路由通配路径转换为上游服务的绝对路径。
-func cleanProxyPath(proxyPath string) string {
-	return "/" + strings.TrimPrefix(proxyPath, "/")
-}
-
-// cleanProxyPrefix 规范化浏览器可见的代理前缀,防止重写时出现双斜杠。
-func cleanProxyPrefix(prefix string) string {
-	prefix = strings.TrimSpace(prefix)
-	if prefix == "" || prefix == "/" {
-		return ""
-	}
-	return "/" + strings.Trim(strings.TrimPrefix(prefix, "/"), "/")
 }
 
 // setProxyForwardedHeaders 写入平台代理控制的转发头,不信任客户端传入的同名头。

@@ -8,13 +8,12 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/judge/internal/sqlcgen"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"github.com/jackc/pgx/v5"
 )
@@ -62,23 +61,18 @@ type TxStore interface {
 	ListFingerprintsForProblem(ctx context.Context, tenantID int64, problemRef, excludeSourceRef string, sourceRefs []string) ([]SubmissionFingerprint, error)
 }
 
-type compositionReader interface {
-	contracts.SandboxCompositionReadService
-	contracts.SandboxPlatformCompositionReadService
-}
-
 type store struct {
 	database     *db.DB
-	compositions compositionReader
+	compositions contracts.SandboxCompositionLookup
 }
 
 type txStore struct {
 	q            *sqlcgen.Queries
-	compositions compositionReader
+	compositions contracts.SandboxCompositionLookup
 }
 
 // NewStore 创建 judge 模块持久化入口,仅装配层应调用。
-func NewStore(database *db.DB, compositions compositionReader) Store {
+func NewStore(database *db.DB, compositions contracts.SandboxCompositionLookup) Store {
 	return &store{database: database, compositions: compositions}
 }
 
@@ -184,7 +178,7 @@ func (s *txStore) UpdateJudgerExecutionState(ctx context.Context, original Judge
 		return Judger{}, err
 	}
 	row, err := s.q.UpdateJudgerExecutionState(ctx, sqlcgen.UpdateJudgerExecutionStateParams{
-		ID: original.ID, ExpectedUpdatedAt: timex.RequiredTimestamptz(original.UpdatedAt),
+		ID: original.ID, ExpectedUpdatedAt: pgtypex.RequiredTimestamptz(original.UpdatedAt),
 		ResourceSpec: raw, CompositionDigest: pgtypex.Text(spec.CompositionSnapshot.Digest), SelftestStatus: selftestStatus, Status: status,
 	})
 	if err != nil {
@@ -355,7 +349,7 @@ func (s *txStore) ResetJudgeTaskForRejudge(ctx context.Context, tenantID, taskID
 
 // DequeueJudgeTasks 跨租户领取队列任务。
 func (s *txStore) DequeueJudgeTasks(ctx context.Context, limit int32, staleBefore, leaseUntil time.Time, leaseToken string) ([]JudgeTask, error) {
-	rows, err := s.q.DequeueJudgeTasks(ctx, sqlcgen.DequeueJudgeTasksParams{LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil), StaleBefore: timex.RequiredTimestamptz(staleBefore), Limit: limit})
+	rows, err := s.q.DequeueJudgeTasks(ctx, sqlcgen.DequeueJudgeTasksParams{LeaseToken: leaseToken, LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil), StaleBefore: pgtypex.RequiredTimestamptz(staleBefore), Limit: limit})
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +360,7 @@ func (s *txStore) DequeueJudgeTasks(ctx context.Context, limit int32, staleBefor
 
 // FailExpiredJudgeTasks 终止已耗尽重试次数的过期执行租约,避免任务永久停留 judging。
 func (s *txStore) FailExpiredJudgeTasks(ctx context.Context, limit int32, staleBefore time.Time) ([]JudgeTask, error) {
-	rows, err := s.q.FailExpiredJudgeTasks(ctx, sqlcgen.FailExpiredJudgeTasksParams{PageLimit: limit, StaleBefore: timex.RequiredTimestamptz(staleBefore)})
+	rows, err := s.q.FailExpiredJudgeTasks(ctx, sqlcgen.FailExpiredJudgeTasksParams{PageLimit: limit, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore)})
 	if err != nil {
 		return nil, err
 	}
@@ -381,7 +375,7 @@ func (s *txStore) RenewJudgeTaskLease(ctx context.Context, tenantID, taskID int6
 		TenantID:   tenantID,
 		ID:         taskID,
 		LeaseToken: leaseToken,
-		LeaseUntil: timex.RequiredTimestamptz(leaseUntil),
+		LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil),
 	})
 	return updated > 0, err
 }
@@ -462,7 +456,7 @@ func (s *txStore) AppendJudgeResult(ctx context.Context, result JudgeResult) (Ju
 	if err != nil {
 		return JudgeResult{}, err
 	}
-	return JudgeResult{TaskID: row.TaskID, TenantID: row.TenantID, Version: row.Version, Passed: row.Passed, Score: row.Score, MaxScore: row.MaxScore, Details: details, Replay: replay, JudgeSandboxRef: judgeSandboxRef(pgtypex.Int8Value(row.JudgeSandboxID)), JudgedAt: timex.FromTimestamptz(row.JudgedAt), IsRejudge: row.IsRejudge}, nil
+	return JudgeResult{TaskID: row.TaskID, TenantID: row.TenantID, Version: row.Version, Passed: row.Passed, Score: row.Score, MaxScore: row.MaxScore, Details: details, Replay: replay, JudgeSandboxRef: judgeSandboxRef(pgtypex.Int8Value(row.JudgeSandboxID)), JudgedAt: pgtypex.FromTimestamptz(row.JudgedAt), IsRejudge: row.IsRejudge}, nil
 }
 
 func parseJudgeSandboxRef(ref string) (int64, error) {
@@ -517,7 +511,7 @@ func validateJudgeOutboxPayload(payload any, tenantID int64, subject string) err
 
 // ClaimPendingOutbox 原子领取待发布事件并写入租约。
 func (s *txStore) ClaimPendingOutbox(ctx context.Context, limit, maxAttempts int32, staleBefore, leaseUntil time.Time, leaseToken string) ([]JudgeEventOutbox, error) {
-	rows, err := s.q.ClaimPendingJudgeOutbox(ctx, sqlcgen.ClaimPendingJudgeOutboxParams{PageLimit: limit, MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore), LeaseUntil: timex.RequiredTimestamptz(leaseUntil), LeaseToken: leaseToken})
+	rows, err := s.q.ClaimPendingJudgeOutbox(ctx, sqlcgen.ClaimPendingJudgeOutboxParams{PageLimit: limit, MaxAttempts: maxAttempts, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore), LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil), LeaseToken: leaseToken})
 	if err != nil {
 		return nil, err
 	}
@@ -534,7 +528,7 @@ func (s *txStore) ClaimPendingOutbox(ctx context.Context, limit, maxAttempts int
 
 // ExhaustExpiredEventOutbox 将耗尽发布次数的过期事件置为失败终态。
 func (s *txStore) ExhaustExpiredEventOutbox(ctx context.Context, maxAttempts int32, staleBefore time.Time) (int64, error) {
-	return s.q.ExhaustExpiredJudgeEventOutbox(ctx, sqlcgen.ExhaustExpiredJudgeEventOutboxParams{MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore)})
+	return s.q.ExhaustExpiredJudgeEventOutbox(ctx, sqlcgen.ExhaustExpiredJudgeEventOutboxParams{MaxAttempts: maxAttempts, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore)})
 }
 
 // MarkOutboxPublished 标记 outbox 发布成功。

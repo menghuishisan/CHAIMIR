@@ -25,7 +25,7 @@ import (
 
 // ContestModuleDeps 是 M8 装配所需的依赖。
 type ContestModuleDeps struct {
-	InitArchiveMaxBytes int64
+	SandboxMaterials    contracts.SandboxPublicMaterialService
 	CleanupTimeout      time.Duration
 	Router              gin.IRouter
 	Database            *db.DB
@@ -34,21 +34,23 @@ type ContestModuleDeps struct {
 	AuthConfig          config.AuthConfig
 	FileService         storage.Service
 	Storage             *storage.Storage
-	Content             contracts.ContentReadService
+	Content             contracts.ContestContentService
+	ContentReferences   contracts.ContentReferenceReadService
 	ContentImport       contracts.ContentImportService
-	Sandbox             contracts.SandboxService
-	Judge               contracts.JudgeService
+	Sandbox             contracts.ContestSandboxService
+	SandboxCompositions contracts.SandboxCompositionReadService
+	Judge               contracts.ContestJudgeService
 	Fingerprint         contracts.FingerprintService
 	Audit               audit.Writer
 	EventBus            eventbus.Bus
 	WSHub               *ws.Hub
 	Auth                *auth.Manager
-	Roles               contracts.IdentityService
+	Roles               contracts.ContestIdentity
 }
 
 // RegisterContestModule 构造竞赛 store/service,注册路由、事件和撮合后台任务。
 func RegisterContestModule(addTasks func(...background.Task), deps ContestModuleDeps) (*contest.Service, error) {
-	store := contest.NewStore(deps.Database, deps.Sandbox, deps.Content)
+	store := contest.NewStore(deps.Database, deps.SandboxCompositions, deps.ContentReferences)
 	key, err := base64.StdEncoding.DecodeString(deps.AuthConfig.EncryptionKey)
 	if err != nil {
 		return nil, fmt.Errorf("contest module 解析 APP_ENCRYPTION_KEY 失败: %w", err)
@@ -58,31 +60,31 @@ func RegisterContestModule(addTasks func(...background.Task), deps ContestModule
 		return nil, err
 	}
 	svc, err := contest.NewService(contest.ServiceDeps{
-		CleanupTimeout:      deps.CleanupTimeout,
-		Store:               store,
-		IDs:                 deps.IDs,
-		Config:              deps.Config,
-		Audit:               deps.Audit,
-		Roles:               deps.Roles,
-		Content:             deps.Content,
-		ContentImport:       deps.ContentImport,
-		Sandbox:             deps.Sandbox,
-		Judge:               deps.Judge,
-		Fingerprint:         deps.Fingerprint,
-		FileService:         deps.FileService,
-		DraftStore:          deps.Storage,
-		CodeBucket:          deps.Storage.BucketCode(),
-		InitArchiveMaxBytes: deps.InitArchiveMaxBytes,
-		ReplayStore:         deps.Storage,
-		ReplayBucket:        deps.Storage.BucketReport(),
-		Bus:                 deps.EventBus,
-		WSHub:               deps.WSHub,
-		Cipher:              cipher,
+		CleanupTimeout:   deps.CleanupTimeout,
+		Store:            store,
+		IDs:              deps.IDs,
+		Config:           deps.Config,
+		Audit:            deps.Audit,
+		Roles:            deps.Roles,
+		Content:          deps.Content,
+		ContentImport:    deps.ContentImport,
+		Sandbox:          deps.Sandbox,
+		Judge:            deps.Judge,
+		Fingerprint:      deps.Fingerprint,
+		FileService:      deps.FileService,
+		SandboxMaterials: deps.SandboxMaterials,
+		CodeBucket:       deps.Storage.BucketCode(),
+		AttachBucket:     deps.Storage.BucketAttach(),
+		ReplayStore:      deps.Storage,
+		ReplayBucket:     deps.Storage.BucketReport(),
+		Bus:              deps.EventBus,
+		Sessions:         deps.WSHub,
+		Cipher:           cipher,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if err := contest.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles); err != nil {
+	if err := contest.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles, deps.WSHub); err != nil {
 		return nil, err
 	}
 	if err := contest.SubscribeEvents(deps.EventBus, svc); err != nil {

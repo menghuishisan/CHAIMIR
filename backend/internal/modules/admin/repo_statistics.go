@@ -4,10 +4,10 @@ package admin
 import (
 	"context"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/admin/internal/sqlcgen"
 	"chaimir/internal/platform/pgtypex"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // ListPlatformStatistics 查询运营统计时间序列。

@@ -40,7 +40,7 @@ type TxStore interface {
 	GetTenantByCode(ctx context.Context, code string) (Tenant, error)
 	GetTenantByID(ctx context.Context, id int64) (Tenant, error)
 	GetTenantForUpdate(ctx context.Context, id int64) (Tenant, error)
-	ListAllTenants(ctx context.Context) ([]Tenant, error)
+	ListAllTenants(ctx context.Context) ([]contracts.TenantSummary, error)
 	ListTenants(ctx context.Context, query TenantListQuery) ([]Tenant, error)
 	CountTenantsByStatus(ctx context.Context, keyword string) (pagex.FacetGroup, error)
 	CreateTenant(ctx context.Context, input CreateTenantInput) (Tenant, error)
@@ -60,18 +60,18 @@ type TxStore interface {
 	GetAccount(ctx context.Context, id int64) (Account, error)
 	LockAccount(ctx context.Context, tenantID, id int64) error
 	LockSchoolAdministrationScope(ctx context.Context, tenantID int64) error
-	BatchGetAccounts(ctx context.Context, ids []int64) ([]Account, error)
+	BatchGetAccounts(ctx context.Context, ids []int64) ([]contracts.AccountInfo, error)
 	PlatformAccountNames(ctx context.Context, ids []int64) (map[int64]string, error)
-	ListAccountsByPhoneHash(ctx context.Context, phoneHash []byte) ([]LoginCandidate, error)
+	ListAccountsByPhoneHash(ctx context.Context, phoneHash []byte, schoolTenantID int64) ([]LoginCandidate, error)
 	GetAccountByPhoneHash(ctx context.Context, tenantID int64, phoneHash []byte) (Account, error)
 	GetAccountByNo(ctx context.Context, no string) (Account, error)
 	ListAccounts(ctx context.Context, query AccountQuery) ([]Account, error)
 	CountAccountsByStatus(ctx context.Context, query AccountQuery) (pagex.FacetGroup, error)
-	ListClassStudents(ctx context.Context, tenantID, classID int64, page, size int) ([]Account, int64, error)
+	ListClassStudents(ctx context.Context, tenantID, classID int64, limit *int32, offset int32) ([]contracts.ClassStudent, error)
+	CountClassStudents(ctx context.Context, tenantID, classID int64) (int64, error)
 	UpdateAccountEditable(ctx context.Context, tenantID, accountID int64, req UpdateAccountRequest) (Account, error)
-	UpdateAccountStatus(ctx context.Context, accountID, tenantID int64, status int16) (Account, error)
-	UpdateAccountPassword(ctx context.Context, accountID, tenantID int64, passwordHash string, mustChange bool, status int16) (Account, error)
-	ActivateSSOAccount(ctx context.Context, accountID, tenantID int64) (Account, error)
+	UpdateAccountStatus(ctx context.Context, current Account, next int16) error
+	UpdateAccountPassword(ctx context.Context, accountID, tenantID int64, passwordHash string, mustChange bool) error
 	UpdateAccountPhone(ctx context.Context, tenantID, accountID int64, phoneEnc, phoneHash []byte) (Account, error)
 	RecordPasswordFailure(ctx context.Context, accountID, tenantID int64, maxFailures int16, lockedUntil *time.Time) error
 	ClearPasswordFailure(ctx context.Context, accountID, tenantID int64) error

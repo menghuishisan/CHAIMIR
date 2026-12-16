@@ -15,11 +15,11 @@ import {
   Select,
   Skeleton,
   StatusIndicator,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { collectAllPages } from '../../../../utils/allPages'
 import { ResourceError } from '../../../../components/ResourceState'
-import { SearchBox } from '../../../../components/SearchBox'
 import { useAsyncResource, usePagedResource, useUrlState } from '../../../../hooks'
 import { facetCount } from '../../../../utils/facets'
 import { formatScore } from '../../../../utils/formatters'
@@ -96,15 +96,10 @@ export default function StudentExperimentsPage() {
     <PageScaffold>
       <PageHeader
         title="实验实训"
-        meta={
-          experiments.total !== undefined
-            ? [
-                { value: `共 ${experiments.total} 个实验` },
-                { label: '小组实验', value: groupCount },
-                { label: '需交报告', value: reportCount },
-              ]
-            : undefined
-        }
+        meta={experiments.status === 'success' ? [
+          { label: '小组实验', value: groupCount },
+          { label: '需交报告', value: reportCount },
+        ] : undefined}
       />
 
       <div className="mb-5 flex flex-wrap items-center gap-3">
@@ -163,16 +158,9 @@ export default function StudentExperimentsPage() {
               </li>
             ))}
           </ul>
-          <div className="mt-6">
-            <Pagination
-              page={experiments.page}
-              pageSize={experiments.pageSize}
-              total={experiments.total}
-              onPageChange={experiments.setPage}
-            />
-          </div>
         </>
       )}
+      <Pagination {...experiments.pagination} className="mt-6" />
     </PageScaffold>
   )
 }

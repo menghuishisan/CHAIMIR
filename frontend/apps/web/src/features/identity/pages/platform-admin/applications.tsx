@@ -14,10 +14,10 @@ import {
   SegmentedControl,
   Skeleton,
   StatusIndicator,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
-import { SearchBox } from '../../../../components/SearchBox'
 import { useAsyncResource, useUrlState } from '../../../../hooks'
 import { formatDateTime, formatRelativeOccurrence } from '../../../../utils/formatters'
 import { applicationStatusLabel, schoolTypeLabel } from '../../../../utils/labels/identity'

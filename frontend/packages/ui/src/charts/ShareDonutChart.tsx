@@ -16,7 +16,7 @@
  */
 import { Pie, PieChart, Tooltip } from "recharts";
 import { cn } from "../lib/cn";
-import { useChartColors, type ChartContext } from "./palette";
+import { chartColors, type ChartContext } from "./palette";
 
 /** 一个占比分片 */
 export interface ShareSlice {
@@ -65,7 +65,7 @@ export function ShareDonutChart({
     );
   }
 
-  const colors = useChartColors(context);
+  const colors = chartColors[context];
   const chartData = slices.map((slice, index) => ({
     ...slice,
     fill: colors.series[index % colors.series.length],

@@ -2,14 +2,20 @@
 package storage
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"path"
 	"strings"
 	"time"
 	"uuid"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
+	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/pkg/jsonvalue"
+	"chaimir/pkg/logging"
 
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -74,7 +80,7 @@ func (s Service) IssueDownloadGrant(req IssueDownloadGrantRequest) (string, Down
 	}
 	now := timex.Now()
 	grant := DownloadGrant{
-		tokenID: uuid.NewV4(),
+		tokenID:  uuid.NewV4(),
 		TenantID: req.TenantID, ResourceTenantID: req.ResourceTenantID, AccountID: req.AccountID,
 		Module: req.Module, ResourceType: req.ResourceType, ResourceID: req.ResourceID,
 		Mode: mode, Object: object, ExpiresAt: now.Add(ttl).UTC().Truncate(time.Second),
@@ -158,7 +164,7 @@ func (payload downloadGrantTokenPayload) downloadGrant() (DownloadGrant, error) 
 		return DownloadGrant{}, err
 	}
 	return DownloadGrant{
-		tokenID: tokenID,
+		tokenID:  tokenID,
 		TenantID: tenantID, ResourceTenantID: resourceTenantID, AccountID: payload.AccountID.Int64(), Module: payload.Module,
 		ResourceType: payload.ResourceType, ResourceID: payload.ResourceID,
 		Mode: payload.Mode, Object: objectRef, ExpiresAt: payload.ExpiresAt.Time.UTC(),
@@ -212,3 +218,89 @@ const (
 	DownloadModeDownload = "download"
 	DownloadModeStream   = "stream"
 )
+
+type downloadStore interface {
+	OpenDownload(ctx context.Context, bucket, key string) (io.ReadSeekCloser, int64, string, error)
+}
+
+type grantConsumer interface {
+	SetNX(ctx context.Context, key string, ttl time.Duration) (bool, error)
+}
+
+// DownloadService 只向下载入口交付已授权的对象流。
+type DownloadService struct {
+	objects    downloadStore
+	consumer   grantConsumer
+	signingKey string
+}
+
+func (s Service) NewDownloadService(objects downloadStore, consumer grantConsumer) (*DownloadService, error) {
+	if objects == nil || consumer == nil || strings.TrimSpace(s.signingKey) == "" {
+		return nil, fmt.Errorf("下载服务缺少对象读取、消费能力或签名密钥")
+	}
+	return &DownloadService{objects: objects, consumer: consumer, signingKey: s.signingKey}, nil
+}
+
+type downloadFile struct {
+	reader            io.ReadSeekCloser
+	name, contentType string
+	size              int64
+	inline            bool
+}
+
+func (s *DownloadService) open(ctx context.Context, token string) (downloadFile, error) {
+	id, err := tenant.RequireAuthenticatedAccount(ctx)
+	if err != nil {
+		return downloadFile{}, err
+	}
+	grant, err := verifyDownloadGrantToken(strings.TrimSpace(token), s.signingKey, timex.Now())
+	if err != nil {
+		return downloadFile{}, apperr.ErrDownloadGrantInvalid.WithCause(err)
+	}
+	if err := authorizeDownloadGrant(grant, id); err != nil {
+		return downloadFile{}, err
+	}
+	reader, size, contentType, err := s.objects.OpenDownload(ctx, grant.Object.Bucket, grant.Object.Key)
+	if err != nil {
+		return downloadFile{}, apperr.ErrDownloadObjectUnavailable.WithCause(err)
+	}
+	if err := consumeDownloadGrant(ctx, s.consumer, grant, timex.Now()); err != nil {
+		logging.CloseContext(ctx, "close rejected download", reader)
+		return downloadFile{}, err
+	}
+	return downloadFile{reader: reader, name: path.Base(grant.Object.Key), contentType: contentType, size: size, inline: grant.Mode == DownloadModeStream}, nil
+}
+
+// authorizeDownloadGrant 确保授权只能由签发时绑定的租户和账号消费。
+func authorizeDownloadGrant(grant DownloadGrant, id tenant.Identity) error {
+	if grant.TenantID != id.TenantID {
+		return apperr.ErrCrossTenant
+	}
+	if grant.AccountID != id.AccountID {
+		return apperr.ErrForbidden
+	}
+	if (grant.TenantID == 0) != id.IsPlatform {
+		return apperr.ErrForbidden
+	}
+	return nil
+}
+
+// 同一签发的不同外层编码共享 jti，每次重新签发有独立的消费记录。
+func consumeDownloadGrant(ctx context.Context, consumer grantConsumer, grant DownloadGrant, now time.Time) error {
+	ttl := grant.ExpiresAt.Sub(now)
+	if ttl <= 0 {
+		return apperr.ErrDownloadGrantInvalid
+	}
+	if grant.Mode == DownloadModeStream {
+		return nil
+	}
+	key := "storage:download-grant:" + grant.tokenID.String()
+	ok, err := consumer.SetNX(ctx, key, ttl)
+	if err != nil {
+		return fmt.Errorf("记录下载授权消费状态失败: %w", err)
+	}
+	if !ok {
+		return apperr.ErrDownloadGrantConsumed
+	}
+	return nil
+}

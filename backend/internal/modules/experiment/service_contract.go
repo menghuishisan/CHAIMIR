@@ -2,42 +2,27 @@
 package experiment
 
 import (
-	"chaimir/internal/platform/tenant"
 	"context"
 
 	"chaimir/internal/contracts"
 )
 
-// GetInstanceScore 读取单个实验实例的最终得分。
-func (s *Service) GetInstanceScore(ctx context.Context, tenantID, instanceID int64) (contracts.ExperimentScoreSnapshot, error) {
-	if tenantID <= 0 {
-		var err error
-		tenantID, err = tenant.RequireServiceTenant(ctx)
-		if err != nil {
-			return contracts.ExperimentScoreSnapshot{}, err
-		}
-	}
+// getInstanceScore 读取单个实验实例的最终得分。
+func (s *Service) getInstanceScore(ctx context.Context, tenantID, instanceID int64) (ExperimentScoreSnapshotDTO, error) {
 	var inst ExperimentInstance
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
 		inst, err = tx.GetInstance(ctx, tenantID, instanceID)
 		return err
 	}); err != nil {
-		return contracts.ExperimentScoreSnapshot{}, err
+		return ExperimentScoreSnapshotDTO{}, err
 	}
-	return scoreSnapshotFromInstance(inst), nil
+	return scoreSnapshotDTOFromInstance(inst), nil
 }
 
 // Stats 按过滤条件读取实验统计,供 M9 学校看板聚合。
 func (s *Service) Stats(ctx context.Context, query contracts.ExperimentStatsQuery) (contracts.ExperimentStats, error) {
 	tenantID := query.TenantID
-	if tenantID <= 0 {
-		var err error
-		tenantID, err = tenant.RequireServiceTenant(ctx)
-		if err != nil {
-			return contracts.ExperimentStats{}, err
-		}
-	}
 	var stats ExperimentStatsSnapshot
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error

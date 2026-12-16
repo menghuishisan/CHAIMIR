@@ -3,35 +3,33 @@ package contest
 
 import (
 	"context"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/logging"
 
 	"github.com/gin-gonic/gin"
 )
 
 // RegisterRoutes 注册竞赛模块 HTTP API。
-func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.IdentityService) error {
+func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.AccountRoleReader, hub *ws.Hub) error {
 	if r == nil {
 		return apperr.ErrHTTPRouterMissing
 	}
-	if svc == nil {
+	if svc == nil || roles == nil || hub == nil {
 		return apperr.ErrHTTPServiceMissing
 	}
 	if authn == nil {
 		return apperr.ErrHTTPAuthMissing
 	}
-	api := contestAPI{svc: svc, authn: authn}
+	api := contestAPI{hub: hub, svc: svc, authn: authn}
 	g := r.Group("/api/v1/contest")
 	teacher := g.Group("", authn.Middleware(contracts.TenantModuleContest), auth.RequireTenantAnyRole(roles, contracts.RoleTeacher, contracts.RoleSchoolAdmin))
 	student := g.Group("", authn.Middleware(contracts.TenantModuleContest), auth.RequireTenantAnyRole(roles, contracts.RoleStudent))
@@ -50,6 +48,7 @@ func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles cont
 }
 
 type contestAPI struct {
+	hub   *ws.Hub
 	svc   *Service
 	authn *auth.Manager
 }
@@ -170,7 +169,7 @@ func (a contestAPI) listStudentContests(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: 6, HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", 6)
 	if !ok {
 		return
 	}
@@ -223,7 +222,7 @@ func (a contestAPI) registerInternalRoutes(g gin.IRouter) {
 
 // listContests 绑定竞赛列表参数。
 func (a contestAPI) listContests(c *gin.Context) {
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: 6, HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", 6)
 	if !ok {
 		return
 	}
@@ -493,12 +492,12 @@ func (a contestAPI) listBattleMatches(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(BattleMatchStatusReplayed), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", BattleMatchStatusReplayed)
 	if !ok {
 		return
 	}
 	out, total, p, s, facets, err := a.svc.ListBattleMatches(c.Request.Context(), id, status, page, size)
-	httpx.WritePageWithFacets(c, out, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out, total, p, s, facets, err)
 }
 
 // getBattleReplayWindow 返回按完成时间排序的回放时间窗和服务端检查点。
@@ -579,14 +578,21 @@ func (a contestAPI) listCheatSuspects(c *gin.Context) {
 	if !ok {
 		return
 	}
-	problemSeqRaw, ok := httpx.QueryInt(c, "problem_seq", httpx.QueryIntRule{BitSize: 32, Min: 1, Max: 1<<31 - 1, HasMax: true})
+	problemSeq, ok := httpx.QueryPositiveInt32(c, "problem_seq")
 	if !ok {
 		return
 	}
-	problemSeq := int32(problemSeqRaw)
-	threshold, ok := httpx.QueryFloat64(c, "threshold", httpx.QueryFloatRule{Min: 0, Max: 1, HasMin: true, HasMax: true, MinExclusive: true, MaxExclusive: true})
+	parsedThreshold, ok := httpx.QueryFloat64(c, "threshold")
 	if !ok {
 		return
+	}
+	threshold := float64(0)
+	if parsedThreshold != nil {
+		threshold = *parsedThreshold
+		if !(threshold > 0 && threshold < 1) {
+			response.Fail(c, apperr.ErrQueryParamInvalid)
+			return
+		}
 	}
 	out, err := a.svc.ListCheatSuspects(c.Request.Context(), contestID, problemSeq, c.Query("code_hash"), c.Query("exclude_source_ref"), threshold)
 	httpx.Write(c, out, err)
@@ -624,7 +630,7 @@ func (a contestAPI) listVulnProblems(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: 2, HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", 2)
 	if !ok {
 		return
 	}
@@ -632,12 +638,12 @@ func (a contestAPI) listVulnProblems(c *gin.Context) {
 	if !ok {
 		return
 	}
-	prevalidateStatus, ok := httpx.QueryInt16(c, "prevalidate_status", httpx.QueryIntRule{Default: 0, Min: 0, Max: 3, HasMax: true})
+	prevalidateStatus, ok := httpx.QueryInt16(c, "prevalidate_status", 3)
 	if !ok {
 		return
 	}
 	out, total, p, s, facets, err := a.svc.ListVulnProblems(c.Request.Context(), sourceID, status, prevalidateStatus, page, size)
-	httpx.WritePageWithFacets(c, out, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out, total, p, s, facets, err)
 }
 
 // createVulnProblem 新建漏洞题草稿。
@@ -696,7 +702,7 @@ func (a contestAPI) finalizeVulnProblem(c *gin.Context) {
 
 // internalStats 读取内部竞赛统计。
 func (a contestAPI) internalStats(c *gin.Context) {
-	tenantID, ok := httpx.QueryID(c, "tenant_id", true)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
@@ -710,11 +716,11 @@ func (a contestAPI) internalAchievements(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tenantID, ok := httpx.QueryID(c, "tenant_id", true)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
-	out, err := a.svc.ListStudentAchievements(c.Request.Context(), tenantID, studentID)
+	out, err := a.svc.listStudentAchievements(c.Request.Context(), tenantID, studentID)
 	httpx.Write(c, out, err)
 }
 
@@ -726,7 +732,7 @@ func (a contestAPI) getContestSandbox(c *gin.Context) {
 	}
 	out, err := a.svc.GetContestSandbox(c.Request.Context(), sandboxID)
 	if err != nil {
-		httpx.Write(c, nil, err)
+		response.Fail(c, err)
 		return
 	}
 	httpx.Write(c, contestSandboxResponseFromInfo(out), nil)
@@ -753,15 +759,12 @@ func (a contestAPI) writeContestSandboxFile(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req ContestSandboxFileWriteRequest
+	var req contracts.SandboxWorkspaceFileWrite
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxFileWriteRequestInvalid) {
 		return
 	}
-	if strings.TrimSpace(req.RelativePath) == "" {
-		req.RelativePath = c.Query("path")
-	}
-	revision, err := a.svc.WriteContestSandboxFile(c.Request.Context(), sandboxID, req.RelativePath, *req.ContentBase64, req.ExpectedRevision)
-	httpx.Write(c, ContestSandboxFileWriteResponse{WorkspaceRevision: revision}, err)
+	written, err := a.svc.WriteContestSandboxFile(c.Request.Context(), sandboxID, req)
+	httpx.Write(c, written, err)
 }
 
 // saveContestSandboxFiles 立即持久化竞赛工作区。
@@ -780,11 +783,11 @@ func (a contestAPI) runContestSandboxCommandTool(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req ContestSandboxToolRunRequest
+	var req contracts.SandboxCommandToolRequest
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxToolRunRequestInvalid) {
 		return
 	}
-	out, err := a.svc.RunContestSandboxCommandTool(c.Request.Context(), sandboxID, c.Param("tool_code"), req.Command, req.StdinBase64, req.TimeoutSec)
+	out, err := a.svc.RunContestSandboxCommandTool(c.Request.Context(), sandboxID, c.Param("tool_code"), req)
 	httpx.Write(c, out, err)
 }
 
@@ -794,7 +797,7 @@ func (a contestAPI) deployContestSandboxChain(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req ContestSandboxChainRequest
+	var req contracts.SandboxChainAction
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxDeployRequestInvalid) {
 		return
 	}
@@ -808,7 +811,7 @@ func (a contestAPI) sendContestSandboxChainTx(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req ContestSandboxChainRequest
+	var req contracts.SandboxChainAction
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxTxRequestInvalid) {
 		return
 	}
@@ -836,22 +839,15 @@ func (a contestAPI) contestSandboxProgress(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if a.svc.wsHub == nil {
-		response.Fail(c, apperr.ErrSandboxToolProxyUnavailable)
-		return
-	}
-	if err := a.svc.wsHub.Serve(c.Writer, c.Request, func(conn *ws.Conn) error {
-		access, topic, initial, err := a.svc.ContestSandboxProgressSubscription(c.Request.Context(), sandboxID)
+	if err := a.hub.Serve(c.Writer, c.Request, func(conn *ws.Conn) error {
+		access, topic, initial, err := a.svc.ContestSandboxProgressSubscription(conn.Context(), sandboxID)
 		if err != nil {
 			return err
 		}
-		if err := conn.BindSession(c.Request.Context(), ws.SessionKey{TenantID: id.TenantID, AccountID: id.AccountID, Scope: contestSandboxSessionScope(access.Principal.AuthorizationID, sandboxID) + ":progress"}); err != nil {
+		if err := conn.BindSession(conn.Context(), ws.SessionKey{TenantID: id.TenantID, AccountID: id.AccountID, Scope: contestSandboxSessionScope(access.Principal.AuthorizationID, sandboxID) + ":progress"}); err != nil {
 			return apperr.ErrContestTeamAccessDenied.WithCause(err)
 		}
-		if err := a.svc.wsHub.Subscribe(conn, topic); err != nil {
-			return apperr.ErrSandboxToolProxyUnavailable.WithCause(err)
-		}
-		return conn.SendJSON(ws.TopicMessage[contracts.SandboxProgressMessage]{Topic: topic, Payload: initial})
+		return conn.Subscribe([]string{topic}, ws.TopicMessage[contracts.SandboxProgressMessage]{Topic: topic, Payload: initial})
 	}); err != nil {
 		response.Fail(c, apperr.ErrSandboxToolProxyUnavailable.WithCause(err))
 	}
@@ -867,17 +863,13 @@ func (a contestAPI) contestSandboxTerminal(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if a.svc.wsHub == nil {
-		response.Fail(c, apperr.ErrSandboxToolProxyUnavailable)
-		return
-	}
 	access, target, err := a.svc.ContestSandboxTerminalTarget(c.Request.Context(), sandboxID, strings.TrimSpace(c.Query("container")))
 	if err != nil {
 		response.Fail(c, err)
 		return
 	}
-	if err := a.svc.wsHub.ServeInteractive(c.Writer, c.Request, func(conn *ws.Conn) error {
-		if err := conn.BindSession(c.Request.Context(), ws.SessionKey{TenantID: id.TenantID, AccountID: id.AccountID, Scope: contestSandboxSessionScope(access.Principal.AuthorizationID, sandboxID)}); err != nil {
+	if err := a.hub.ServeInteractive(c.Writer, c.Request, func(conn *ws.Conn) error {
+		if err := conn.BindSession(conn.Context(), ws.SessionKey{TenantID: id.TenantID, AccountID: id.AccountID, Scope: contestSandboxSessionScope(access.Principal.AuthorizationID, sandboxID)}); err != nil {
 			return apperr.ErrContestTeamAccessDenied.WithCause(err)
 		}
 		stdin, sizes := conn.TerminalInput()
@@ -893,49 +885,22 @@ func (a contestAPI) contestSandboxToolProxy(c *gin.Context) {
 	if !ok {
 		return
 	}
-	access, target, err := a.svc.ContestSandboxToolProxyTarget(c.Request.Context(), sandboxID, c.Param("tool_code"), c.Param("proxy_path"))
+	tool, err := a.svc.ContestSandboxToolProxyTarget(c.Request.Context(), sandboxID, c.Param("tool_code"), c.Param("proxy_path"))
 	if err != nil {
 		response.Fail(c, err)
 		return
 	}
-	externalPrefix := contestToolProxyExternalPrefix(sandboxID, c.Param("tool_code"))
-	if !a.prepareContestToolBrowserAccess(c, externalPrefix) {
+	prefix := "/api/v1/contest/sandboxes/" + ids.Format(sandboxID) + "/tools/" + url.PathEscape(strings.TrimSpace(c.Param("tool_code")))
+	request, ok := a.authn.PrepareBrowserProxyRequest(c, prefix)
+	if !ok {
 		return
 	}
-	proxy := httpx.NewPrefixReverseProxy(httpx.PrefixReverseProxyConfig{
-		Target: target, ProxyPath: c.Param("proxy_path"), ExternalPrefix: externalPrefix,
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			response.Fail(c, apperr.ErrSandboxToolProxyUnavailable.WithCause(err))
-		},
-	})
-	proxy.ServeHTTP(c.Writer, c.Request)
-	if err := a.svc.ObserveContestSandboxToolAccess(c.Request.Context(), access); err != nil {
-		// 代理响应已经结束,观察失败只进日志,不再向响应追加错误信封。
-		logging.ErrorContext(c.Request.Context(), "contest sandbox tool access observation failed", apperr.AsAppError(err),
-			slog.Int64("tenant_id", access.TenantID), slog.Int64("sandbox_id", sandboxID), slog.String("tool_code", c.Param("tool_code")))
+	if scheduleSave := tool.ScheduleSave; scheduleSave != nil {
+		ctx := request.Context()
+		scheduleSave(ctx)
+		defer scheduleSave(ctx)
 	}
-}
-
-// prepareContestToolBrowserAccess 将浏览器入口票据收敛为路径受限 Cookie，避免令牌进入上游工具日志。
-func (a contestAPI) prepareContestToolBrowserAccess(c *gin.Context, externalPrefix string) bool {
-	token, ok := auth.VerifiedAccessToken(c)
-	if ok && a.authn != nil {
-		a.authn.SetBrowserAccessCookie(c, externalPrefix, token)
-	}
-	if !auth.BrowserAccessFromTicket(c) {
-		return true
-	}
-	u := *c.Request.URL
-	query := u.Query()
-	query.Del(auth.BrowserAccessTicketQuery)
-	u.RawQuery = query.Encode()
-	c.Redirect(http.StatusFound, u.RequestURI())
-	return false
-}
-
-// contestToolProxyExternalPrefix 返回 M8 网关对浏览器暴露的工具代理前缀。
-func contestToolProxyExternalPrefix(sandboxID int64, toolCode string) string {
-	return "/api/v1/contest/sandboxes/" + ids.Format(sandboxID) + "/tools/" + url.PathEscape(strings.TrimSpace(toolCode))
+	httpx.ServeReverseProxy(c, request, tool.Target, c.Param("proxy_path"), prefix, apperr.ErrSandboxToolProxyUnavailable)
 }
 
 // contestProblemPath 统一解析竞赛和题目路径 ID。

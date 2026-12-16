@@ -150,28 +150,27 @@ type FingerprintMatch struct {
 	CodeHash    string  `json:"code_hash"`
 }
 
-// JudgeService 是 M3 评测引擎对 M6/M7/M8 暴露的标准判题契约。
-type JudgeService interface {
-	// SubmitJudgeTask 创建判题任务并返回初始任务摘要。JudgerCode 为空时必须使用 M5 锁定题目版本的 judge_config.judger_code,业务模块不得硬编码题目判题器别名。
+// TeachingJudgeService 仅允许 M6 提交普通作业判题任务。
+type TeachingJudgeService interface {
 	SubmitJudgeTask(ctx context.Context, req JudgeSubmitRequest) (JudgeTaskInfo, error)
-	// SubmitBoundJudgeTask 为实验检查点、解题提交或私有对局创建新任务。bind 必须借用当前普通租户事务写入业务绑定，不执行事务外副作用。
-	SubmitBoundJudgeTask(ctx context.Context, req JudgeSubmitRequest, bind func(context.Context, JudgeTaskInfo) error) (JudgeTaskInfo, error)
-	// GetJudgeInputRequirements 校验锁定题目的输入要求；执行权限仍以 M2 真实沙箱为准。
+}
+
+// ExperimentJudgeService 提供 M7 检查点所需的判题输入校验、绑定提交和结果读取。
+type ExperimentJudgeService interface {
 	GetJudgeInputRequirements(ctx context.Context, tenantID int64, itemCode, itemVersion string, input JudgeInputContext) (JudgeInputRequirements, error)
-	// GetJudgeTask 读取任务状态与结果摘要。
+	SubmitBoundJudgeTask(ctx context.Context, req JudgeSubmitRequest, bind func(context.Context, JudgeTaskInfo) error) (JudgeTaskInfo, error)
 	GetJudgeTask(ctx context.Context, tenantID, taskID int64) (JudgeTaskInfo, error)
-	// Rejudge 按原输入快照重新判题,用于申诉或判题器修复后的回溯。
-	Rejudge(ctx context.Context, tenantID, taskID int64) (JudgeTaskInfo, error)
-	// RejudgeBoundJudgeTask 在判题任务重置事务内借用业务事务更新拥有者状态。
+}
+
+// ContestJudgeService 仅开放 M8 对抗、解题和赛事重判实际使用的能力。
+type ContestJudgeService interface {
+	GetJudgeInputRequirements(ctx context.Context, tenantID int64, itemCode, itemVersion string, input JudgeInputContext) (JudgeInputRequirements, error)
+	SubmitBoundJudgeTask(ctx context.Context, req JudgeSubmitRequest, bind func(context.Context, JudgeTaskInfo) error) (JudgeTaskInfo, error)
+	GetJudgeTask(ctx context.Context, tenantID, taskID int64) (JudgeTaskInfo, error)
 	RejudgeBoundJudgeTask(ctx context.Context, tenantID, taskID int64, bind func(context.Context, JudgeTaskInfo) error) (JudgeTaskInfo, error)
-	// RejudgeBySourceRef 按来源标识批量重判任务,供题目修复后的整链路回溯使用。
-	RejudgeBySourceRef(ctx context.Context, tenantID int64, sourceRef string) error
 }
 
 // FingerprintService 是 M3 对 M8 防作弊场景暴露的查重能力契约。
 type FingerprintService interface {
-	// FindExactMatch 按题目与代码哈希查找完全相同的提交。
-	FindExactMatch(ctx context.Context, tenantID int64, problemRef, codeHash string) ([]FingerprintMatch, error)
-	// FindSimilarity 在已授权来源集合内选择已存指纹基准和候选，返回达到阈值的提交。
 	FindSimilarity(ctx context.Context, req FingerprintSimilarityRequest) ([]FingerprintMatch, error)
 }

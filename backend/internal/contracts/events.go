@@ -43,13 +43,6 @@ const (
 	SubjectNotifyPushRequested = "notify.push.requested"
 )
 
-const (
-	// SandboxRuntimeStatusAvailable 是运行时通过平台自检后可供组合编译使用的事件状态值。
-	SandboxRuntimeStatusAvailable int16 = 1
-	// SandboxRuntimeSelftestPassed 是运行时平台自检通过的事件状态值。
-	SandboxRuntimeSelftestPassed int16 = 2
-)
-
 // JudgeCompletedEvent 是判题完成事件载荷。
 type JudgeCompletedEvent struct {
 	TenantID   int64     `json:"tenant_id"`

@@ -3,11 +3,11 @@ package identity
 
 import (
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/secretmap"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/privacy"
 )
 
@@ -114,20 +114,37 @@ func ToTenantApplicationDTOs(apps []TenantApplication) []TenantApplicationDTO {
 }
 
 // ToContractAccount 把账号领域快照转换为跨模块最小账号摘要。
-func ToContractAccount(a Account, phonePlain string) contracts.AccountInfo {
-	roles := make([]string, 0, len(a.Roles))
-	for _, role := range a.Roles {
-		roles = append(roles, contracts.RoleCode(role))
-	}
+func ToContractAccount(a Account) contracts.AccountInfo {
 	return contracts.AccountInfo{
 		AccountID:    a.ID,
 		TenantID:     a.TenantID,
 		Name:         a.Name,
-		PhoneMasked:  privacy.MaskPhone(phonePlain),
 		No:           a.No,
 		BaseIdentity: a.BaseIdentity,
-		Roles:        roles,
+		Roles:        contractRoleCodes(a.Roles),
 		Status:       a.Status,
+	}
+}
+
+func contractRoleCodes(roles []int16) []string {
+	codes := make([]string, 0, len(roles))
+	for _, role := range roles {
+		codes = append(codes, contracts.RoleCode(role))
+	}
+	return codes
+}
+
+func accountRoleNumbers(baseIdentity int16, isSchoolAdmin bool) []int16 {
+	if isSchoolAdmin {
+		return []int16{contracts.RoleNumSchoolAdmin, contracts.RoleNumTeacher}
+	}
+	switch baseIdentity {
+	case BaseIdentityStudent:
+		return []int16{contracts.RoleNumStudent}
+	case BaseIdentityTeacher:
+		return []int16{contracts.RoleNumTeacher}
+	default:
+		return nil
 	}
 }
 

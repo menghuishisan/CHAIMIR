@@ -8,10 +8,10 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 )
 
@@ -46,7 +46,7 @@ func (s *Service) UploadPublicMaterial(ctx context.Context, name string, file io
 	if ext == ".zip" {
 		contentType = "application/zip"
 	}
-	plan, err := s.materialFiles.PlanUpload(ctx, storage.PlanUploadRequest{TenantID: id.TenantID, AccountID: id.AccountID, Module: "sandbox", ResourceType: storage.PublicMaterialUploadResource, ResourceID: digest, FileName: "archive" + ext, MaxBytes: s.cfg.InitArchiveMaxBytes, ExpectedBucket: s.objectStorage.BucketAttach(), ContentType: contentType, Content: data, ScanPolicy: upload.ScanPolicy{Required: s.materialScanRequired}})
+	plan, err := s.materialFiles.PlanUpload(ctx, storage.PlanUploadRequest{TenantID: id.TenantID, AccountID: id.AccountID, Module: "sandbox", ResourceType: publicMaterialUploadResource, ResourceID: digest, FileName: "archive" + ext, MaxBytes: s.cfg.InitArchiveMaxBytes, ExpectedBucket: s.objectStorage.BucketAttach(), ContentType: contentType, Content: data, ScanPolicy: upload.ScanPolicy{Required: s.materialScanRequired}})
 	if err != nil {
 		return asset, apperr.ErrSandboxInitArchiveInvalid.WithCause(err)
 	}

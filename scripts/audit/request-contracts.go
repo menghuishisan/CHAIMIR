@@ -30,17 +30,17 @@ var mappings = []requestMapping{
 	{module: "grade", name: "LevelConfigRequest", operations: []string{"gradeCreateLevelConfig", "gradeUpdateLevelConfig"}},
 	{module: "grade", name: "WarningRulesRequest", operations: []string{"gradeUpdateWarningRules"}},
 	{module: "teaching", name: "AssignmentRequest", operations: []string{"teachingCreateAssignment", "teachingUpdateAssignment"}},
-	{module: "content", name: "UploadAttachmentRequest", operations: []string{"contentUploadAttachment"}, formFields: []string{"resource_id", "file"}},
+	{module: "content", name: "uploadAttachment", operations: []string{"contentUploadAttachment"}, formFields: []string{"resource_id", "file"}},
 	{module: "content", name: "BatchItemsRequest", operations: []string{"contentBatchItems"}},
 	{module: "content", name: "SystemImportRequest", operations: []string{"contentSystemImport"}},
-	{module: "experiment", name: "ReportUploadRequest", operations: []string{"experimentSubmitReport"}, formFields: []string{"file"}},
+	{module: "experiment", name: "submitReport", operations: []string{"experimentSubmitReport"}, formFields: []string{"file"}},
 	{module: "grade", name: "AppealDecisionRequest", operations: []string{"gradeAcceptAppeal", "gradeRejectAppeal"}},
 	{module: "grade", name: "TranscriptBatchRequest", operations: []string{"gradeGenerateTranscriptBatch"}},
 	{module: "grade", name: "RecomputeRequest", operations: []string{"gradeRecomputeStudentGrade"}},
 	{module: "grade", name: "WarningScanRequest", operations: []string{"gradeScanWarnings"}},
-	{module: "identity", name: "ImportPreviewRequest", operations: []string{"identityPreviewAccountImport"}, formFields: []string{"type", "file"}},
-	{module: "identity", name: "ImportPreviewRequest", operations: []string{"identityPreviewOrgImport"}, formFields: []string{"file"}},
-	{module: "identity", name: "TenantLogoUploadRequest", operations: []string{"identityUploadTenantLogo"}, formFields: []string{"file"}},
+	{module: "identity", name: "importPreview", operations: []string{"identityPreviewAccountImport"}, formFields: []string{"type", "file"}},
+	{module: "identity", name: "importOrgPreview", operations: []string{"identityPreviewOrgImport"}, formFields: []string{"file"}},
+	{module: "identity", name: "uploadLogo", operations: []string{"identityUploadTenantLogo"}, formFields: []string{"file"}},
 	{module: "judge", name: "SubmitTaskRequest", operations: []string{"judgeSubmitTask"}},
 	{module: "judge", name: "RejudgeBatchRequest", operations: []string{"judgeRejudgeBatch"}},
 	{module: "judge", name: "FingerprintSimilarityRequest", operations: []string{"judgeSimilarity"}},
@@ -51,8 +51,10 @@ var mappings = []requestMapping{
 	{module: "sim", name: "ReportActionRequest", operations: []string{"simReportAction"}},
 	{module: "sim", name: "RecycleRequest", operations: []string{"simRecycleSessions"}},
 	{module: "sim", name: "CreateShareRequest", operations: []string{"simShareSession"}},
-	{module: "teaching", name: "CourseCoverUploadRequest", operations: []string{"teachingUploadCourseCover"}, formFields: []string{"file"}},
-	{module: "teaching", name: "LessonMaterialUploadRequest", operations: []string{"teachingUploadLessonMaterial"}, formFields: []string{"file"}},
+	{module: "teaching", name: "uploadCourseCover", operations: []string{"teachingUploadCourseCover"}, formFields: []string{"file"}},
+	{module: "teaching", name: "uploadLessonMaterial", operations: []string{"teachingUploadLessonMaterial"}, formFields: []string{"file"}},
+	{module: "sandbox", name: "RuntimeImageRequest", operations: []string{"sandboxRegisterRuntimeImage"}},
+	{module: "sandbox", name: "uploadPublicMaterial", operations: []string{"sandboxUploadPublicMaterial"}, formFields: []string{"file"}},
 	{module: "teaching", name: "CloneCourseRequest", operations: []string{"teachingCloneCourse"}},
 	{module: "teaching", name: "DraftRequest", operations: []string{"teachingSaveDraft"}},
 	{module: "teaching", name: "GradeSubmissionRequest", operations: []string{"teachingGradeSubmission"}},
@@ -249,6 +251,35 @@ func (a *audit) fieldsMatch(schema map[string]any, fields map[string]ast.Expr, m
 	return true
 }
 
+func formInputs(fn *ast.FuncDecl) []string {
+	var fields []string
+	for node := range ast.Preorder(fn.Body) {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			continue
+		}
+		method, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || len(call.Args) == 0 {
+			continue
+		}
+		receiver, ok := method.X.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		switch {
+		case receiver.Name == "httpx" && method.Sel.Name == "BindFile":
+			fields = append(fields, "file")
+		case receiver.Name == "c" && (method.Sel.Name == "PostForm" || method.Sel.Name == "FormFile"):
+			if field, ok := call.Args[0].(*ast.BasicLit); ok && field.Kind == token.STRING {
+				name, _ := strconv.Unquote(field.Value)
+				fields = append(fields, name)
+			}
+		}
+	}
+	slices.Sort(fields)
+	return slices.Compact(fields)
+}
+
 func (a *audit) run() error {
 	root, err := a.readYAML("backend/api/openapi.yaml")
 	if err != nil {
@@ -256,6 +287,7 @@ func (a *audit) run() error {
 	}
 	a.components = object(root["components"])
 	modules := filepath.Join(a.root, "backend/internal/modules")
+	formHandlers := map[string][]string{}
 	if err := filepath.WalkDir(modules, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -275,6 +307,9 @@ func (a *audit) run() error {
 		}
 		module := filepath.Base(filepath.Dir(path))
 		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && strings.HasPrefix(entry.Name(), "api") && fn.Recv != nil {
+				formHandlers[module+":"+fn.Name.Name] = formInputs(fn)
+			}
 			gen, ok := decl.(*ast.GenDecl)
 			if !ok {
 				continue
@@ -334,11 +369,19 @@ func (a *audit) run() error {
 	for _, mapping := range mappings {
 		key := mapping.module + ":" + mapping.name
 		body := a.types[key]
-		if body == nil {
+		var fields map[string]ast.Expr
+		if body != nil {
+			fields = jsonFields(body)
+		} else if mapping.formFields != nil {
+			want := slices.Clone(mapping.formFields)
+			slices.Sort(want)
+			if !slices.Equal(formHandlers[key], want) {
+				a.fail("%s: actual form fields %v differ from %v", key, formHandlers[key], want)
+			}
+		} else {
 			a.fail("missing DTO %s", key)
 			continue
 		}
-		fields := jsonFields(body)
 		for name, typ := range fields {
 			// request_id 是业务幂等来源标识，不是雪花 ID。
 			if mapping.module == "notify" && name == "request_id" {

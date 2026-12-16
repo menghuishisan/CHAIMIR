@@ -7,7 +7,7 @@
  */
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { cn } from "../../lib/cn";
-import { useReducedMotion } from "../../hooks/useReducedMotion";
+import { useReducedMotion } from "../../hooks/useMediaQuery";
 
 export interface ChainProgressProps {
   /** 区块总数 */

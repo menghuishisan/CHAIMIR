@@ -28,13 +28,13 @@ import {
   FormField,
   IconButton,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Select,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
@@ -114,7 +114,7 @@ export function WizardComponentsStep({ draft, errors, onChange }: WizardComponen
 
   return (
     <div className="flex flex-col gap-4">
-      {errors.components ? <Callout tone="danger">{errors.components}</Callout> : null}
+      {errors.components ? <Callout tone="danger" tabIndex={-1}>{errors.components}</Callout> : null}
 
       <Card>
         <CardHeader
@@ -295,7 +295,7 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
   const [snapshotRetentionMinutes, setSnapshotRetentionMinutes] = useState(
     String(env?.snapshot_retention_minutes ?? 30)
   )
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     id: id.trim() === '' ? '请填写环境标识,后面的阶段与检查点会引用它'
       : !COMPONENT_ID_PATTERN.test(id.trim()) ? '环境标识需为 1 至 64 位小写英文字母、数字或连字符,且首尾为字母或数字,例如 attack-node'
         : !editing && usedIds.includes(id.trim()) ? '这个环境标识已被使用,请换一个' : null,
@@ -307,7 +307,7 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
   }))
 
   const submit = useCallback(() => {
-    if (uploadingMaterial || !validate()) return
+    if (uploadingMaterial || !validateSubmit()) return
     const keepAliveDuration = Number(keepAliveMinutes)
     const snapshotRetention = Number(snapshotRetentionMinutes)
     const spec = compositionSpecFromDeclaration({
@@ -318,11 +318,11 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
     })
     onSave({
       id: spec.id,
-		runtimes: spec.runtimes,
+      runtimes: spec.runtimes,
       infra: spec.infra ?? [],
       tools: spec.tools ?? [],
       links: spec.links ?? [],
-      access_profile: spec.access_profile,
+      access_profile: SANDBOX_ACCESS_PROFILE.EXPERIMENT,
       resource_profile: spec.resource_profile,
       network_profile: spec.network_profile,
       init_assets: spec.init_assets,
@@ -344,19 +344,19 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
     onSave,
     snapshotEnabled,
     snapshotRetentionMinutes,
-    validate,
+    validateSubmit,
   ])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>{editing ? '编辑代码环境' : '添加代码环境'}</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑代码环境' : '添加代码环境'}</DialogTitle>
+          <DialogDescription>
             运行时决定学生拿到什么链与工具链;工具决定他们能用终端、网页 IDE 还是命令工具。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <FormField
             label="环境标识"
             htmlFor="env-id"
@@ -367,7 +367,6 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
             <Input
               id="env-id"
               value={id}
-              invalid={Boolean(errors.id)}
               onBlur={() => validate(['id'])}
               disabled={editing}
               onChange={(event) => setId(event.target.value)}
@@ -381,7 +380,7 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
             toolsHelper="学生在这个环境里能打开哪些工具"
           />
           <PublicMaterialsField id="env-public-material" declaration={declaration} setDeclaration={setDeclaration} busy={uploadingMaterial} onBusyChange={setUploadingMaterial} />
-          {errors.declaration ? <Callout tone="danger">{errors.declaration}</Callout> : null}
+          {errors.declaration ? <Callout tone="danger" tabIndex={-1}>{errors.declaration}</Callout> : null}
 
           <div className="flex flex-col gap-3 rounded-md bg-surface-hover p-4">
             <Checkbox
@@ -401,7 +400,6 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
                   type="number"
                   min="1"
                   value={keepAliveMinutes}
-                  invalid={Boolean(errors.keepAlive)}
                   onBlur={() => validate(['keepAlive'])}
                   onChange={(event) => setKeepAliveMinutes(event.target.value)}
                 />
@@ -424,7 +422,6 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
                   type="number"
                   min="1"
                   value={snapshotRetentionMinutes}
-                  invalid={Boolean(errors.snapshot)}
                   onBlur={() => validate(['snapshot'])}
                   onChange={(event) => setSnapshotRetentionMinutes(event.target.value)}
                 />
@@ -432,17 +429,17 @@ function EnvFormModal({ env, usedIds, onClose, onSave }: EnvFormModalProps) {
             ) : null}
           </div>
 
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" onClick={submit} disabled={uploadingMaterial || compositionDeclarationError(declaration) !== undefined}>
             {editing ? '保存环境' : '添加环境'}
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -464,7 +461,7 @@ function SimFormModal({ sim, usedIds, onClose, onSave }: SimFormModalProps) {
   const [packageCode, setPackageCode] = useState(sim?.package_code ?? '')
   const [version, setVersion] = useState(sim?.version ?? '')
   const [seed, setSeed] = useState(String(sim?.seed ?? 1))
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     id: id.trim() === '' ? '请填写仿真场景标识'
       : !COMPONENT_ID_PATTERN.test(id.trim()) ? '仿真场景标识需为 1 至 64 位小写英文字母、数字或连字符,且首尾为字母或数字,例如 mining-stage'
         : !editing && usedIds.includes(id.trim()) ? '这个仿真场景标识已被使用,请换一个' : null,
@@ -488,7 +485,7 @@ function SimFormModal({ sim, usedIds, onClose, onSave }: SimFormModalProps) {
   )
 
   const submit = useCallback(() => {
-    if (!validate()) return
+    if (!validateSubmit()) return
     onSave({
       id: id.trim(),
       package_code: packageCode,
@@ -498,18 +495,18 @@ function SimFormModal({ sim, usedIds, onClose, onSave }: SimFormModalProps) {
       // 需要按阶段传参时用阶段的参数绑定(第 3 步)表达
       params: sim?.params ?? {},
     })
-  }, [id, onSave, packageCode, seed, sim?.params, validate, version])
+  }, [id, onSave, packageCode, seed, sim?.params, validateSubmit, version])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>{editing ? '编辑仿真场景' : '添加仿真场景'}</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑仿真场景' : '添加仿真场景'}</DialogTitle>
+          <DialogDescription>
             场景按固定随机种子运行,同一种子每次推演结果一致,便于课堂讲解与批改。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <FormField
             label="仿真场景标识"
             htmlFor="sim-id"
@@ -520,7 +517,6 @@ function SimFormModal({ sim, usedIds, onClose, onSave }: SimFormModalProps) {
             <Input
               id="sim-id"
               value={id}
-              invalid={Boolean(errors.id)}
               onBlur={() => validate(['id'])}
               disabled={editing}
               onChange={(event) => setId(event.target.value)}
@@ -534,7 +530,6 @@ function SimFormModal({ sim, usedIds, onClose, onSave }: SimFormModalProps) {
                 label="仿真场景"
                 value={packageCode}
                 selectedName={versions.data?.[0]?.name}
-                invalid={Boolean(errors.package)}
                 onChange={(code) => {
                   setPackageCode(code)
                   setVersion('')
@@ -546,7 +541,6 @@ function SimFormModal({ sim, usedIds, onClose, onSave }: SimFormModalProps) {
                 id="sim-version"
                 options={versionOptions}
                 value={version}
-                invalid={Boolean(errors.version)}
                 onBlur={() => validate(['version'])}
                 placeholder={
                   packageCode === ''
@@ -573,22 +567,21 @@ function SimFormModal({ sim, usedIds, onClose, onSave }: SimFormModalProps) {
               type="number"
               min="1"
               value={seed}
-              invalid={Boolean(errors.seed)}
               onBlur={() => validate(['seed'])}
               onChange={(event) => setSeed(event.target.value)}
             />
           </FormField>
 
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" onClick={submit}>
             {editing ? '保存场景' : '添加场景'}
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

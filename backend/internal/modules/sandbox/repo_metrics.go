@@ -6,12 +6,12 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/modules/sandbox/internal/sqlcgen"
-	"chaimir/internal/platform/timex"
+	"chaimir/internal/platform/pgtypex"
 )
 
 // ReadAlertMetrics 只读取本模块自有表。
 func (t *txStore) ReadAlertMetrics(ctx context.Context, q contracts.AlertMetricQuery) (map[string]float64, error) {
-	row, err := t.q.ReadSandboxAlertMetrics(ctx, sqlcgen.ReadSandboxAlertMetricsParams{ObservedAt: timex.RequiredTimestamptz(q.To), WindowFrom: timex.RequiredTimestamptz(q.From)})
+	row, err := t.q.ReadSandboxAlertMetrics(ctx, sqlcgen.ReadSandboxAlertMetricsParams{ObservedAt: pgtypex.RequiredTimestamptz(q.To), WindowFrom: pgtypex.RequiredTimestamptz(q.From)})
 	if err != nil {
 		return nil, err
 	}

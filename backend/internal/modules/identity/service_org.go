@@ -10,12 +10,12 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 
@@ -121,17 +121,6 @@ func (s *Service) DeleteDepartmentByAdmin(ctx context.Context, departmentID int6
 		return apperr.AsAppError(err)
 	}
 	return nil
-}
-
-// mapPromoteClassesError 保留事务内已判定的业务错误,仅把未知数据库/基础设施错误收敛为内部错误。
-func mapPromoteClassesError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if _, ok := apperr.As(err); ok {
-		return apperr.AsAppError(err)
-	}
-	return apperr.ErrInternal.WithCause(err)
 }
 
 // ListMajorsForViewer 为教师和学校管理员读取专业列表,可按院系过滤。
@@ -252,37 +241,48 @@ func (s *Service) ListClassesForViewer(ctx context.Context, majorID int64) ([]Cl
 }
 
 // ListClassStudentsForViewer 供教师/学校管理员在浏览器里按班级挑选学生。
-// 组织结构本就对教师只读开放(`/org/classes`),班内学生名录是同一维度的下一层;
-// 账号目录 `/accounts` 仍只对学校管理员开放,教师拿不到全校账号与其手机号、状态、角色。
-// 实现直接复用契约方法,租户边界取自服务端会话 —— 同一份查询不写两遍。
 func (s *Service) ListClassStudentsForViewer(ctx context.Context, classID int64, page, size int) ([]ClassStudentDTO, int64, int, int, error) {
 	page, size = pagex.Normalize(page, size)
 	id, err := requireTenantAnyRole(ctx, s, contracts.RoleTeacher, contracts.RoleSchoolAdmin)
 	if err != nil {
 		return nil, 0, page, size, err
 	}
-	var students []Account
+	limit, offset := pagex.LimitOffset(page, size)
+	students, total, err := s.classStudents(ctx, id.TenantID, classID, &limit, offset)
+	if err != nil {
+		return nil, 0, page, size, err
+	}
+	out := make([]ClassStudentDTO, 0, len(students))
+	for _, student := range students {
+		out = append(out, ClassStudentDTO{ID: ids.ID(student.AccountID), Name: student.Name, No: student.No})
+	}
+	return out, total, page, size, nil
+}
+
+func (s *Service) classStudents(ctx context.Context, tenantID, classID int64, limit *int32, offset int32) ([]contracts.ClassStudent, int64, error) {
+	if tenantID <= 0 || classID <= 0 {
+		return nil, 0, apperr.ErrIdentityOrgInvalidInput
+	}
+	var students []contracts.ClassStudent
 	var total int64
-	err = s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
-		var exists bool
-		exists, err = tx.ClassExists(ctx, id.TenantID, classID)
+	err := s.tenantReadTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
+		exists, err := tx.ClassExists(ctx, tenantID, classID)
 		if err != nil {
 			return err
 		}
 		if !exists {
 			return apperr.ErrIdentityOrgInvalidInput
 		}
-		students, total, err = tx.ListClassStudents(ctx, id.TenantID, classID, page, size)
+		students, err = tx.ListClassStudents(ctx, tenantID, classID, limit, offset)
+		if err == nil && limit != nil {
+			total, err = tx.CountClassStudents(ctx, tenantID, classID)
+		}
 		return err
 	})
 	if err != nil {
-		return nil, 0, page, size, err
+		return nil, 0, apperr.AsAppError(err)
 	}
-	out := make([]ClassStudentDTO, 0, len(students))
-	for _, student := range students {
-		out = append(out, ClassStudentDTO{ID: ids.ID(student.ID), Name: student.Name, No: student.No})
-	}
-	return out, total, page, size, nil
+	return students, total, nil
 }
 
 // CreateClassByAdmin 创建班级并绑定专业和入学年份。
@@ -354,38 +354,8 @@ func (s *Service) DeleteClassByAdmin(ctx context.Context, classID int64) error {
 	return nil
 }
 
-// OrgImportTemplate 生成组织结构导入模板文件,默认 Excel,也支持 CSV。
-func (s *Service) OrgImportTemplate(format string) (ImportTemplateFile, error) {
-	normalizedFormat := strings.ToLower(strings.TrimSpace(format))
-	if normalizedFormat == "" {
-		normalizedFormat = importTemplateFormatXLSX
-	}
-	records := [][]string{
-		{"kind", "name", "code_or_parent_id", "enrollment_year"},
-		{"department", "计算机学院", "CS", ""},
-		{"major", "区块链工程", "1001", ""},
-		{"class", "区块链 2024-1 班", "2001", "2024"},
-	}
-	switch normalizedFormat {
-	case importTemplateFormatCSV:
-		content, err := encodeImportCSV(records)
-		if err != nil {
-			return ImportTemplateFile{}, err
-		}
-		return ImportTemplateFile{FileName: "org_import_template.csv", ContentType: "text/csv; charset=utf-8", Content: content}, nil
-	case importTemplateFormatXLSX:
-		content, err := encodeNamedXLSX(importSheetOrg, records)
-		if err != nil {
-			return ImportTemplateFile{}, err
-		}
-		return ImportTemplateFile{FileName: "org_import_template.xlsx", ContentType: upload.XLSXContentType, Content: content}, nil
-	default:
-		return ImportTemplateFile{}, apperr.ErrIdentityImportFormatInvalid
-	}
-}
-
 // PreviewOrgImportByAdmin 解析组织导入文件并把预览结果持久化到服务端。
-func (s *Service) PreviewOrgImportByAdmin(ctx context.Context, req ImportPreviewRequest) (ImportPreviewResponse, error) {
+func (s *Service) PreviewOrgImportByAdmin(ctx context.Context, req upload.File) (ImportPreviewResponse, error) {
 	id, err := requireTenantRole(ctx, s, contracts.RoleSchoolAdmin)
 	if err != nil {
 		return ImportPreviewResponse{}, err
@@ -655,7 +625,7 @@ func (s *Service) PromoteClassesByAdmin(ctx context.Context, req PromoteClassesR
 		// 班级升级会批量改变组织口径,必须与变更一起写审计,避免后续无法追踪批量来源。
 		return s.writeTenantAuditInTx(ctx, tx, id, "org.class.promote", "identity.class", 0, map[string]any{"class_ids": classIDs, "target_year": req.TargetYear})
 	}); err != nil {
-		return mapPromoteClassesError(err)
+		return apperr.AsAppError(err)
 	}
 	return nil
 }

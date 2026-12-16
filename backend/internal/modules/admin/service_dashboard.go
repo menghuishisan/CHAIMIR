@@ -5,9 +5,9 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // operationsStats 保存 M9 从下层只读契约汇总出的运营指标。

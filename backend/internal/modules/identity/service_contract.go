@@ -3,46 +3,28 @@ package identity
 
 import (
 	"context"
-	"slices"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 // GetAccount 读取账号摘要,供审计、鉴权和聚合只读调用。
 func (s *Service) GetAccount(ctx context.Context, tenantID, accountID int64) (contracts.AccountInfo, error) {
-	account, err := s.readAccount(ctx, tenantID, accountID)
+	accounts, err := s.BatchGetAccounts(ctx, tenantID, []int64{accountID})
 	if err != nil {
 		return contracts.AccountInfo{}, err
 	}
-	phone, err := s.decryptPhone(account.PhoneEnc)
-	if err != nil {
-		return contracts.AccountInfo{}, apperr.ErrInternal.WithCause(err)
+	if len(accounts) == 0 {
+		return contracts.AccountInfo{}, apperr.ErrNotFound
 	}
-	return ToContractAccount(account, phone), nil
-}
-
-func (s *Service) readAccount(ctx context.Context, tenantID, accountID int64) (Account, error) {
-	var account Account
-	if err := s.tenantReadTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		var err error
-		account, err = tx.GetAccount(ctx, accountID)
-		if err != nil {
-			return err
-		}
-		return ensureAccountVisibleInContext(ctx, account.TenantID)
-	}); err != nil {
-		return Account{}, mapIdentityLookupError(err)
-	}
-	return account, nil
+	return accounts[0], nil
 }
 
 // BatchGetAccounts 批量读取账号摘要,避免高层模块形成 N+1 查询。
 func (s *Service) BatchGetAccounts(ctx context.Context, tenantID int64, accountIDs []int64) ([]contracts.AccountInfo, error) {
-	var accounts []Account
+	var accounts []contracts.AccountInfo
 	if err := s.tenantReadTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		rows, err := tx.BatchGetAccounts(ctx, accountIDs)
 		if err != nil {
@@ -58,15 +40,7 @@ func (s *Service) BatchGetAccounts(ctx context.Context, tenantID int64, accountI
 	}); err != nil {
 		return nil, apperr.AsAppError(err)
 	}
-	out := make([]contracts.AccountInfo, 0, len(accounts))
-	for _, account := range accounts {
-		phone, err := s.decryptPhone(account.PhoneEnc)
-		if err != nil {
-			return nil, apperr.ErrInternal.WithCause(err)
-		}
-		out = append(out, ToContractAccount(account, phone))
-	}
-	return out, nil
+	return accounts, nil
 }
 
 // PlatformAccountNames 为已认证的平台管理员解析跨校审核提交者姓名。
@@ -93,72 +67,36 @@ func (s *Service) PlatformAccountNames(ctx context.Context, accountIDs []int64) 
 	return names, nil
 }
 
-// ListClassStudents 读取指定班级的在校学生摘要,实现 M6 按班级批量选课所需的契约。
-// 走租户事务(RLS 生效)并显式传 tenant_id:调用方是同租户业务模块,不需要跨租户视角。
-func (s *Service) ListClassStudents(ctx context.Context, tenantID, classID int64, page, size int) ([]contracts.AccountInfo, error) {
-	if tenantID <= 0 || classID <= 0 {
-		return nil, apperr.ErrIdentityOrgInvalidInput
-	}
-	var students []Account
-	if err := s.tenantReadTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		// 先确认班级确属本租户,再取学生 —— 否则拿到空列表分不清「班级不存在」和「班里没人」。
-		// 班级归档本身不需要在这里判:归档班级是整届毕业动作,同事务已把该学年学生账号一并
-		// 归档(ArchiveClassesByAdmin),而查询只回 status=在用 的学生,已覆盖这一情形。
-		exists, err := tx.ClassExists(ctx, tenantID, classID)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			return apperr.ErrIdentityOrgInvalidInput
-		}
-		students, _, err = tx.ListClassStudents(ctx, tenantID, classID, page, size)
-		return err
-	}); err != nil {
-		return nil, apperr.AsAppError(err)
-	}
-	out := make([]contracts.AccountInfo, 0, len(students))
-	for _, student := range students {
-		// 本契约不下发手机号:选课只需要姓名与学号,查询也没有取回手机号密文。
-		out = append(out, ToContractAccount(student, ""))
-	}
-	return out, nil
+// ListClassStudents 一次读取整个班的在校学生，复用课程操作所在的租户事务。
+func (s *Service) ListClassStudents(ctx context.Context, tenantID, classID int64) ([]contracts.ClassStudent, error) {
+	students, _, err := s.classStudents(ctx, tenantID, classID, nil, 0)
+	return students, err
 }
 
-// HasRole 判断账号是否具备指定角色。
-func (s *Service) HasRole(ctx context.Context, accountID int64, role string) (bool, error) {
-	want, ok := contracts.RoleNumber(role)
-	if !ok {
-		return false, nil
-	}
+// AccountRoles 返回当前租户内账号由基础身份和学校管理授权投影出的角色集合。
+func (s *Service) AccountRoles(ctx context.Context, accountID int64) ([]string, error) {
 	id, ok := tenant.FromContext(ctx)
 	if !ok {
-		return false, apperr.ErrUnauthorized
+		return nil, apperr.ErrUnauthorized
 	}
-	account, err := s.readAccount(ctx, id.TenantID, accountID)
+	account, err := s.GetAccount(ctx, id.TenantID, accountID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return slices.Contains(account.Roles, want), nil
+	return account.Roles, nil
 }
 
 // ListTenants 读取租户列表供聚合层只读使用。
 func (s *Service) ListTenants(ctx context.Context) ([]contracts.TenantSummary, error) {
-	var tenants []Tenant
+	var tenants []contracts.TenantSummary
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		rows, err := tx.ListAllTenants(ctx)
-		if err != nil {
-			return err
-		}
-		tenants = rows
-		return nil
+		var err error
+		tenants, err = tx.ListAllTenants(ctx)
+		return err
 	}); err != nil {
 		return nil, apperr.ErrInternal.WithCause(err)
 	}
-	out := make([]contracts.TenantSummary, 0, len(tenants))
-	for _, t := range tenants {
-		out = append(out, contracts.TenantSummary{TenantID: t.ID, Code: t.Code, Name: t.Name, Type: t.Type, Status: t.Status, DeployMode: t.DeployMode, ExpireAt: t.ExpireAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt})
-	}
-	return out, nil
+	return tenants, nil
 }
 
 // PlatformAdminNames 按编号批量解析平台管理员姓名;只在平台事务里读,空列表不读库。
@@ -184,22 +122,6 @@ func platformAdminNameMap(rows []PlatformAdmin) map[int64]string {
 		out[row.ID] = row.Name
 	}
 	return out
-}
-
-// GetTenant 读取单个租户摘要供聚合层只读使用。
-func (s *Service) GetTenant(ctx context.Context, tenantID int64) (contracts.TenantSummary, error) {
-	var t Tenant
-	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		row, err := tx.GetTenantByID(ctx, tenantID)
-		if err != nil {
-			return err
-		}
-		t = row
-		return nil
-	}); err != nil {
-		return contracts.TenantSummary{}, mapIdentityLookupError(err)
-	}
-	return contracts.TenantSummary{TenantID: t.ID, Code: t.Code, Name: t.Name, Type: t.Type, Status: t.Status, DeployMode: t.DeployMode, ExpireAt: t.ExpireAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt}, nil
 }
 
 // PlatformStats 返回平台身份统计。
@@ -244,8 +166,7 @@ func (s *Service) QueryAuditLogs(ctx context.Context, query contracts.AuditQuery
 		return contracts.AuditQueryResult{}, apperr.ErrCrossTenant
 	}
 	allTenants := id.IsPlatform && query.TenantID == 0
-	page, size := pagex.Normalize(int(query.Page), int(query.Size))
-	query.Page, query.Size = pagex.Int32(page, size)
+	query.Page, query.Size = pagex.Int32(int(query.Page), int(query.Size))
 	filter := AuditQueryInput{TenantID: query.TenantID, AllTenants: allTenants, ActorID: query.ActorID, Action: query.Action, TargetType: query.TargetType, From: query.From, To: query.To, Page: query.Page, Size: query.Size}
 	var rows []AuditLogRow
 	var facetRows []AuditFacetRow
@@ -274,7 +195,7 @@ func (s *Service) QueryAuditLogs(ctx context.Context, query contracts.AuditQuery
 	for _, row := range facetRows {
 		byAction.Add(row.Action, row.Count)
 	}
-	return contracts.AuditQueryResult{List: out, Total: byAction.Total(query.Action), Page: query.Page, Size: query.Size, Facets: pagex.Facets{"action": byAction}.Map()}, nil
+	return contracts.AuditQueryResult{List: out, Total: byAction.Total(query.Action), Page: query.Page, Size: query.Size, ActionCounts: byAction}, nil
 }
 
 func (s *Service) tenantReadTx(ctx context.Context, tenantID int64, read func(context.Context, TxStore) error) error {
@@ -286,16 +207,6 @@ func (s *Service) tenantReadTx(ctx context.Context, tenantID int64, read func(co
 		return err
 	}
 	return s.store.TenantTx(ctx, tenantID, read)
-}
-
-func mapIdentityLookupError(err error) error {
-	if _, ok := apperr.As(err); ok {
-		return apperr.AsAppError(err)
-	}
-	if db.IsNoRows(err) {
-		return apperr.ErrNotFound.WithCause(err)
-	}
-	return apperr.ErrInternal.WithCause(err)
 }
 
 // ensureAccountVisibleInContext 用调用方上下文收敛账号摘要读取范围,避免跨租户 ID 枚举。

@@ -9,11 +9,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/teaching/internal/sqlcgen"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 func (penalty AssignmentLatePenalty) storage() (pgtype.Int2, pgtype.Numeric, error) {
@@ -58,7 +57,7 @@ func (s *txStore) CreateAssignment(ctx context.Context, assignment Assignment) (
 	if err != nil {
 		return Assignment{}, err
 	}
-	row, err := s.q.CreateAssignment(ctx, sqlcgen.CreateAssignmentParams{ID: assignment.ID, TenantID: assignment.TenantID, CourseID: assignment.CourseID, Title: assignment.Title, ChapterID: pgtypex.Int8(assignment.ChapterID), DueAt: timex.Timestamptz(assignment.DueAt), MaxAttempts: assignment.MaxAttempts, LatePolicy: assignment.LatePolicy, LatePenaltyKind: penaltyKind, LatePenaltyValue: penaltyValue, Status: assignment.Status})
+	row, err := s.q.CreateAssignment(ctx, sqlcgen.CreateAssignmentParams{ID: assignment.ID, TenantID: assignment.TenantID, CourseID: assignment.CourseID, Title: assignment.Title, ChapterID: pgtypex.Int8(assignment.ChapterID), DueAt: pgtypex.Timestamptz(assignment.DueAt), MaxAttempts: assignment.MaxAttempts, LatePolicy: assignment.LatePolicy, LatePenaltyKind: penaltyKind, LatePenaltyValue: penaltyValue, Status: assignment.Status})
 	if err != nil {
 		return Assignment{}, err
 	}
@@ -103,7 +102,7 @@ func (s *txStore) UpdateAssignment(ctx context.Context, assignment Assignment) (
 	if err != nil {
 		return Assignment{}, err
 	}
-	row, err := s.q.UpdateAssignment(ctx, sqlcgen.UpdateAssignmentParams{TenantID: assignment.TenantID, ID: assignment.ID, Title: assignment.Title, ChapterID: pgtypex.Int8(assignment.ChapterID), DueAt: timex.Timestamptz(assignment.DueAt), MaxAttempts: assignment.MaxAttempts, LatePolicy: assignment.LatePolicy, LatePenaltyKind: penaltyKind, LatePenaltyValue: penaltyValue})
+	row, err := s.q.UpdateAssignment(ctx, sqlcgen.UpdateAssignmentParams{TenantID: assignment.TenantID, ID: assignment.ID, Title: assignment.Title, ChapterID: pgtypex.Int8(assignment.ChapterID), DueAt: pgtypex.Timestamptz(assignment.DueAt), MaxAttempts: assignment.MaxAttempts, LatePolicy: assignment.LatePolicy, LatePenaltyKind: penaltyKind, LatePenaltyValue: penaltyValue})
 	if err != nil {
 		return Assignment{}, err
 	}
@@ -209,7 +208,7 @@ func (s *txStore) CreateSubmission(ctx context.Context, sub Submission) (Submiss
 	if err != nil {
 		return Submission{}, err
 	}
-	row, err := s.q.CreateSubmission(ctx, sqlcgen.CreateSubmissionParams{ID: sub.ID, TenantID: sub.TenantID, AssignmentID: sub.AssignmentID, StudentID: sub.StudentID, AttemptNo: sub.AttemptNo, ContentRef: content, SubmittedAt: timex.RequiredTimestamptz(sub.SubmittedAt)})
+	row, err := s.q.CreateSubmission(ctx, sqlcgen.CreateSubmissionParams{ID: sub.ID, TenantID: sub.TenantID, AssignmentID: sub.AssignmentID, StudentID: sub.StudentID, AttemptNo: sub.AttemptNo, ContentRef: content, SubmittedAt: pgtypex.RequiredTimestamptz(sub.SubmittedAt)})
 	if err != nil {
 		return Submission{}, err
 	}
@@ -304,7 +303,7 @@ func (s *txStore) CreateJudgeOutbox(ctx context.Context, outbox JudgeOutbox) (Ju
 
 // ClaimJudgeOutbox 声明待派发判题任务。
 func (s *txStore) ClaimJudgeOutbox(ctx context.Context, tenantID int64, limit, maxAttempts int32, staleBefore time.Time, leaseToken string, leaseUntil time.Time) ([]JudgeOutbox, error) {
-	rows, err := s.q.ClaimJudgeOutbox(ctx, sqlcgen.ClaimJudgeOutboxParams{TenantID: tenantID, Limit: limit, MaxAttempts: maxAttempts, LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil), StaleBefore: timex.RequiredTimestamptz(staleBefore)})
+	rows, err := s.q.ClaimJudgeOutbox(ctx, sqlcgen.ClaimJudgeOutboxParams{TenantID: tenantID, Limit: limit, MaxAttempts: maxAttempts, LeaseToken: leaseToken, LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil), StaleBefore: pgtypex.RequiredTimestamptz(staleBefore)})
 	if err != nil {
 		return nil, err
 	}
@@ -321,7 +320,7 @@ func (s *txStore) ClaimJudgeOutbox(ctx context.Context, tenantID int64, limit, m
 
 // ClaimJudgeOutboxAcrossTenants 声明所有租户待派发判题任务,仅供模块后台任务使用。
 func (s *txStore) ClaimJudgeOutboxAcrossTenants(ctx context.Context, limit, maxAttempts int32, staleBefore time.Time, leaseToken string, leaseUntil time.Time) ([]JudgeOutbox, error) {
-	rows, err := s.q.ClaimJudgeOutboxAcrossTenants(ctx, sqlcgen.ClaimJudgeOutboxAcrossTenantsParams{Limit: limit, MaxAttempts: maxAttempts, LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil), StaleBefore: timex.RequiredTimestamptz(staleBefore)})
+	rows, err := s.q.ClaimJudgeOutboxAcrossTenants(ctx, sqlcgen.ClaimJudgeOutboxAcrossTenantsParams{Limit: limit, MaxAttempts: maxAttempts, LeaseToken: leaseToken, LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil), StaleBefore: pgtypex.RequiredTimestamptz(staleBefore)})
 	if err != nil {
 		return nil, err
 	}
@@ -338,12 +337,12 @@ func (s *txStore) ClaimJudgeOutboxAcrossTenants(ctx context.Context, limit, maxA
 
 // ExhaustExpiredJudgeOutbox 终止已耗尽派发次数的过期租约。
 func (s *txStore) ExhaustExpiredJudgeOutbox(ctx context.Context, tenantID int64, maxAttempts int32, staleBefore time.Time) (int64, error) {
-	return s.q.ExhaustExpiredJudgeOutbox(ctx, sqlcgen.ExhaustExpiredJudgeOutboxParams{TenantID: tenantID, MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore)})
+	return s.q.ExhaustExpiredJudgeOutbox(ctx, sqlcgen.ExhaustExpiredJudgeOutboxParams{TenantID: tenantID, MaxAttempts: maxAttempts, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore)})
 }
 
 // ExhaustExpiredJudgeOutboxAcrossTenants 终止所有租户中已耗尽派发次数的过期租约。
 func (s *txStore) ExhaustExpiredJudgeOutboxAcrossTenants(ctx context.Context, maxAttempts int32, staleBefore time.Time) (int64, error) {
-	return s.q.ExhaustExpiredJudgeOutboxAcrossTenants(ctx, sqlcgen.ExhaustExpiredJudgeOutboxAcrossTenantsParams{MaxAttempts: maxAttempts, StaleBefore: timex.RequiredTimestamptz(staleBefore)})
+	return s.q.ExhaustExpiredJudgeOutboxAcrossTenants(ctx, sqlcgen.ExhaustExpiredJudgeOutboxAcrossTenantsParams{MaxAttempts: maxAttempts, StaleBefore: pgtypex.RequiredTimestamptz(staleBefore)})
 }
 
 // CompleteJudgeOutbox 标记判题派发完成。
@@ -378,7 +377,7 @@ func (s *txStore) MarkJudgeOutboxResult(ctx context.Context, tenantID int64, sou
 	if !ok {
 		return JudgeOutbox{}, pgx.ErrNoRows
 	}
-	row, err := s.q.MarkJudgeOutboxResult(ctx, sqlcgen.MarkJudgeOutboxResultParams{TenantID: tenantID, SourceRef: sourceRef, SubmissionID: submissionID, AssignmentItemSeq: itemSeq, Score: score, CompletedAt: timex.RequiredTimestamptz(completedAt)})
+	row, err := s.q.MarkJudgeOutboxResult(ctx, sqlcgen.MarkJudgeOutboxResultParams{TenantID: tenantID, SourceRef: sourceRef, SubmissionID: submissionID, AssignmentItemSeq: itemSeq, Score: score, CompletedAt: pgtypex.RequiredTimestamptz(completedAt)})
 	if err != nil {
 		return JudgeOutbox{}, err
 	}
@@ -391,7 +390,7 @@ func (s *txStore) MarkJudgeOutboxFailedResult(ctx context.Context, tenantID int6
 	if !ok {
 		return JudgeOutbox{}, pgx.ErrNoRows
 	}
-	row, err := s.q.MarkJudgeOutboxFailedResult(ctx, sqlcgen.MarkJudgeOutboxFailedResultParams{TenantID: tenantID, SourceRef: sourceRef, SubmissionID: submissionID, AssignmentItemSeq: itemSeq, LastError: reason, CompletedAt: timex.RequiredTimestamptz(failedAt)})
+	row, err := s.q.MarkJudgeOutboxFailedResult(ctx, sqlcgen.MarkJudgeOutboxFailedResultParams{TenantID: tenantID, SourceRef: sourceRef, SubmissionID: submissionID, AssignmentItemSeq: itemSeq, LastError: reason, CompletedAt: pgtypex.RequiredTimestamptz(failedAt)})
 	if err != nil {
 		return JudgeOutbox{}, err
 	}

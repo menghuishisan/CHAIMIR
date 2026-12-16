@@ -166,13 +166,12 @@ func (inst ExperimentInstance) isSettled() bool {
 	return !inst.FinishedAt.IsZero()
 }
 
-// SandboxRef 保存 M7 对 M2 沙箱资源的稳定引用和工具接入摘要。
+// SandboxRef 保存 M7 对 M2 沙箱资源的稳定引用。
 type SandboxRef struct {
-	ComponentID      string           `json:"component_id"`
-	Stage            int32            `json:"stage"`
-	SandboxID        ids.ID           `json:"sandbox_id"`
-	RuntimeInstances []string         `json:"runtime_instances"`
-	Tools            []SandboxToolDTO `json:"tools"`
+	ComponentID      string   `json:"component_id"`
+	Stage            int32    `json:"stage"`
+	SandboxID        ids.ID   `json:"sandbox_id"`
+	RuntimeInstances []string `json:"runtime_instances"`
 }
 
 // SimSessionRef 保存 M7 对 M4 仿真会话的稳定引用。

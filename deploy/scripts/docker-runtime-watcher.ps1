@@ -227,14 +227,15 @@ function Get-WatcherHealth {
         }
         $health.cluster_ready = $true
         $health.failure_stage = 'application'
-        $deployments = @((Read-ClusterJson -Arguments @('-n', 'chaimir-system', 'get', 'deployments')).items)
-        $unready = @(@('chaimir-backend', 'chaimir-frontend', 'chaimir-sandbox-rbac-provisioner') | Where-Object {
+        $workloads = @((Read-ClusterJson -Arguments @('-n', 'chaimir-system', 'get', 'statefulsets,deployments')).items)
+        $expectedKinds = @{'chaimir-backend' = 'StatefulSet'; 'chaimir-frontend' = 'Deployment'; 'chaimir-sandbox-rbac-provisioner' = 'Deployment'}
+        $unready = @($expectedKinds.Keys | Where-Object {
             $name = $_
-            $deployment = @($deployments | Where-Object { $_.metadata.name -eq $name })
-            $deployment.Count -ne 1 -or $deployment[0].spec.replicas -lt 1 -or
-                $deployment[0].status.observedGeneration -lt $deployment[0].metadata.generation -or
-                $deployment[0].status.updatedReplicas -ne $deployment[0].spec.replicas -or
-                $deployment[0].status.availableReplicas -ne $deployment[0].spec.replicas
+            $matched = @($workloads | Where-Object { $_.metadata.name -eq $name -and $_.kind -eq $expectedKinds[$name] })
+            $matched.Count -ne 1 -or $matched[0].spec.replicas -lt 1 -or
+                $matched[0].status.observedGeneration -lt $matched[0].metadata.generation -or
+                $matched[0].status.updatedReplicas -ne $matched[0].spec.replicas -or
+                $matched[0].status.availableReplicas -ne $matched[0].spec.replicas
         })
         $health.application_ready = $unready.Count -eq 0
         if (-not $health.application_ready) {

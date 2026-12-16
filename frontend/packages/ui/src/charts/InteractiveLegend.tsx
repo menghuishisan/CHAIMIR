@@ -14,6 +14,7 @@ interface InteractiveLegendSeries {
 
 export interface InteractiveLegendProps {
   series: InteractiveLegendSeries[]
+  colors: readonly string[]
   hiddenKeys: ReadonlySet<string>
   onToggle: (key: string) => void
   context?: ChartContext
@@ -22,16 +23,13 @@ export interface InteractiveLegendProps {
 /** InteractiveLegend 渲染可键盘操作的系列显示开关。 */
 export function InteractiveLegend({
   series,
+  colors,
   hiddenKeys,
   onToggle,
   context = 'paper',
 }: InteractiveLegendProps) {
   const textClass = context === 'dark' ? 'text-on-dark-sub' : 'text-ink-sub'
   const activeClass = context === 'dark' ? 'text-on-dark' : 'text-ink'
-  const markerClasses =
-    context === 'dark'
-      ? ['bg-accent', 'bg-on-dark-amber', 'bg-on-dark-blue', 'bg-on-dark-violet']
-      : ['bg-primary', 'bg-warning', 'bg-info', 'bg-success']
 
   return (
     <div
@@ -48,17 +46,16 @@ export function InteractiveLegend({
             aria-pressed={visible}
             onClick={() => onToggle(seriesItem.key)}
             className={cn(
-              'inline-flex min-h-8 items-center gap-1.5 rounded-sm px-1 text-xs outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-surface',
-              context === 'dark' && 'focus-visible:ring-accent focus-visible:ring-offset-dark-bg',
-              visible ? activeClass : textClass,
-              !visible && 'opacity-55'
+              'inline-flex min-h-8 items-center gap-1.5 rounded-sm px-1 text-xs',
+              visible ? activeClass : textClass
             )}
           >
             <span
               aria-hidden="true"
-              className={cn('size-2 rounded-full', markerClasses[index % markerClasses.length])}
+              className="size-2 rounded-full"
+              style={{ backgroundColor: colors[index % colors.length] }}
             />
-            <span>{seriesItem.name}</span>
+            <span className={cn(!visible && "line-through")}>{seriesItem.name}</span>
           </button>
         )
       })}

@@ -12,23 +12,27 @@ import {
   type LadderRank,
 } from '@chaimir/api-client'
 import {
+  Badge,
   Button,
+  DataPanel,
   buttonVariants,
   Callout,
   FormField,
   Icon,
   Input,
   ListRow,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Pagination,
   Skeleton,
+  Table,
+  type TableColumn,
   StatusIndicator,
   Tabs,
   TabsContent,
@@ -37,7 +41,7 @@ import {
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
-import { ResourceError, ResourceState } from '../../../../components/ResourceState'
+import { ResourceState } from '../../../../components/ResourceState'
 import { useAsyncResource, usePagedResource, usePageLocation, locationLabel, useUrlState, useVisiblePolling } from '../../../../hooks'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { formatDateTime, formatScore } from '../../../../utils/formatters'
@@ -46,7 +50,7 @@ import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { ContestTimeline } from '../../components/ContestTimeline'
 import { JoinTeamForm } from '../../components/JoinTeamForm'
 import { contestSignupState } from '../../contestTimeline'
-import { isContestAnswerable, isContestLeaderboardFrozen } from '../../rules'
+import { isContestAnswerable, isContestLeaderboardFrozen, shouldRefreshContest } from '../../rules'
 import { contestStatusTone } from '../../statusPresentation'
 import { ContestTeamCard } from './contest-team'
 import { useSession } from '../../../../components/RoleGuard/session'
@@ -71,7 +75,7 @@ export default function StudentContestDetailPage() {
   )
   useVisiblePolling(
     view.status === 'success' && view.data !== null &&
-      (isContestAnswerable(view.data.contest.status) || view.data.contest.status === ContestStatus.ENDED),
+      shouldRefreshContest(view.data.contest.status),
     view.refreshInBackground,
     5000,
   )
@@ -189,7 +193,7 @@ function ContestDetailContent({ contest, record, onRefresh }: ContestDetailConte
               <ContestProblems contest={contest} canAnswer={canAnswer} joined={joined} />
             </TabsContent>
             <TabsContent value="ladder">
-              <ContestLadder contestId={contest.id} mode={contest.mode} myTeamId={record?.team_id} />
+              <ContestLadder contest={contest} myTeamId={record?.team_id} />
             </TabsContent>
           </Tabs>
         </div>
@@ -370,7 +374,7 @@ function SignupModal({
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (signupHint || !validation.validate()) return
+      if (signupHint || !validation.validateSubmit()) return
       setSubmitting(true)
       setError(undefined)
       try {
@@ -387,16 +391,16 @@ function SignupModal({
   )
 
   return (
-    <Modal open={open} onOpenChange={(next) => (submitting ? undefined : onOpenChange(next))}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>报名「{contest.name}」</ModalTitle>
-          <ModalDescription>
+    <Dialog open={open} onOpenChange={(next) => (submitting ? undefined : onOpenChange(next))}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>报名「{contest.name}」</DialogTitle>
+          <DialogDescription>
             {solo ? '这场赛事个人参赛,排行榜上显示你填写的参赛名称。' : '报名会同时创建你的队伍,之后把邀请码发给队友。'}
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody>
-          <form id="contest-signup-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody>
+          <form ref={validation.validationRef} id="contest-signup-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
             <FormField
               label={solo ? '参赛名称' : '队伍名称'}
               htmlFor="contest-team-name"
@@ -408,7 +412,6 @@ function SignupModal({
                 id="contest-team-name"
                 value={teamName}
                 placeholder={solo ? '填写参赛名称' : '给队伍起个名字'}
-                invalid={Boolean(validation.errors.teamName)}
                 onChange={(event) => setTeamName(event.target.value)}
                 onBlur={() => validation.validate(['teamName'])}
               />
@@ -424,9 +427,9 @@ function SignupModal({
               </Button>
             </div>
           </form>
-        </ModalBody>
-      </ModalContent>
-    </Modal>
+        </DialogBody>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -506,69 +509,67 @@ function ListRowLink(props: { href: string; title: string; meta: string; leading
   return <ListRow {...props} onNavigate={(href: string) => navigate(href)} />
 }
 
-function ContestLadder({ contestId, mode, myTeamId }: { contestId: string; mode: ContestMode; myTeamId: string | undefined }) {
-  const ladder = usePagedResource<LadderRank>((params) => api.contest.getLadder(contestId, params), [contestId])
-  const solve = mode === ContestMode.SOLVE
-
-  if (ladder.status === 'error') {
-    return (
-      <div className="rounded-lg bg-surface shadow-xs">
-        <ResourceError resource={ladder} />
-      </div>
+function ContestLadder({ contest, myTeamId }: { contest: Contest; myTeamId: string | undefined }) {
+  const ladder = usePagedResource<LadderRank>(
+    (params) => api.contest.getLadder(contest.id, params),
+    [contest.id, contest.status],
+    { urlPageKey: 'ladderPage' },
+  )
+  useVisiblePolling(contest.status === ContestStatus.RUNNING, ladder.refreshInBackground, 5000)
+  const solve = contest.mode === ContestMode.SOLVE
+  const scoreLabel = solve ? '得分' : '对抗积分'
+  const lastSolve = (rank: LadderRank) => rank.last_solve_at ? formatDateTime(rank.last_solve_at) : '—'
+  const teamBadge = (rank: LadderRank) =>
+    rank.team_id === myTeamId ? <Badge tone="jade">我的队伍</Badge> : null
+  const columns: TableColumn<LadderRank>[] = [
+    { key: 'rank', header: '名次', mono: true },
+    {
+      key: 'team_name',
+      header: '队伍',
+      render: (rank) => (
+        <span className="flex flex-wrap items-center gap-2 wrap-anywhere">
+          {rank.team_name}{teamBadge(rank)}
+        </span>
+      ),
+    },
+    { key: 'score', header: scoreLabel, align: 'right', mono: true, render: (rank) => formatScore(rank.score) },
+  ]
+  if (solve) {
+    columns.push(
+      { key: 'solved_count', header: '通过题数', align: 'right', mono: true },
+      { key: 'last_solve_at', header: '最近通过', render: lastSolve },
     )
   }
 
   return (
-    <div className="overflow-hidden rounded-lg bg-surface shadow-xs">
-      {ladder.status === 'loading' && !ladder.data ? (
-        <div aria-busy="true" className="flex flex-col gap-3 p-4">
-          <Skeleton variant="line" lines={5} />
-        </div>
-      ) : (ladder.data?.list.length ?? 0) === 0 ? (
-        <div className="flex flex-col items-center px-6 py-12 text-center">
-          <Icon icon={ListOrdered} size="lg" className="text-ink-faint" />
-          <p className="mt-3 text-md font-semibold text-ink">榜单还是空的</p>
-          <p className="mt-1 text-sm text-ink-sub">{solve ? '有队伍通过赛题后榜单就会出现。' : '有队伍完成对局后榜单就会出现。'}</p>
-        </div>
-      ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-line text-left text-sm text-ink-sub">
-                <th scope="col" className="px-4 py-3 font-normal">名次</th>
-                <th scope="col" className="px-4 py-3 font-normal">队伍</th>
-                <th scope="col" className="px-4 py-3 text-right font-normal">{solve ? '得分' : '对抗积分'}</th>
-                {solve ? <th scope="col" className="px-4 py-3 text-right font-normal">通过题数</th> : null}
-                {solve ? <th scope="col" className="hidden px-4 py-3 font-normal sm:table-cell">最近通过</th> : null}
-              </tr>
-            </thead>
-            <tbody>
-              {ladder.data?.list.map((rank) => {
-                const mine = rank.team_id === myTeamId
-                return (
-                  <tr key={rank.team_id} className={mine ? 'bg-primary-soft' : 'border-b border-line last:border-b-0'}>
-                    <td className="px-4 py-3 font-semibold tabular-nums text-ink">{rank.rank}</td>
-                    <td className="px-4 py-3 text-ink">
-                      <span className={mine ? 'font-semibold text-primary' : undefined}>{rank.team_name}</span>
-                      {mine ? <span className="ml-2 text-xs text-primary">我的队伍</span> : null}
-                    </td>
-                    <td className="px-4 py-3 text-right font-semibold tabular-nums text-ink">{formatScore(rank.score)}</td>
-                    {solve ? <td className="px-4 py-3 text-right tabular-nums text-ink">{rank.solved_count}</td> : null}
-                    {solve ? (
-                      <td className="hidden px-4 py-3 font-mono text-xs tabular-nums text-ink-sub sm:table-cell">
-                        {rank.last_solve_at ? formatDateTime(rank.last_solve_at) : '—'}
-                      </td>
-                    ) : null}
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
-      <div className="border-t border-line px-4 py-3 empty:hidden">
-        <Pagination page={ladder.page} pageSize={ladder.pageSize} total={ladder.total} onPageChange={ladder.setPage} />
-      </div>
-    </div>
+    <DataPanel
+      label="榜单"
+      footer={<Pagination {...ladder.pagination} />}
+    >
+      <ResourceState
+        resource={ladder}
+        emptyIcon={ListOrdered}
+        emptyTitle="榜单还是空的"
+        emptyDescription={solve ? '有队伍提交答案后榜单就会出现。' : '有队伍完成对局后榜单就会出现。'}
+        skeleton={<Table columns={columns} data={[]} rowKey={() => ''} elevated={false} loading />}
+      >
+        {(page) => (
+          <Table
+            columns={columns}
+            data={page.list}
+            rowKey={(rank) => rank.team_id}
+            elevated={false}
+            mobileCard={(rank) => ({
+              title: <>第 {rank.rank} 名 · {rank.team_name}</>,
+              meta: <>
+                {scoreLabel} {formatScore(rank.score)}
+                {solve && <> · 通过 {rank.solved_count} 题<br />最近通过 {lastSolve(rank)}</>}
+              </>,
+              badge: teamBadge(rank),
+            })}
+          />
+        )}
+      </ResourceState>
+    </DataPanel>
   )
 }

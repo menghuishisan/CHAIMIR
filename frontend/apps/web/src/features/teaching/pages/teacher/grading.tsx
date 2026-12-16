@@ -10,8 +10,7 @@
 // 成绩申诉是「学生对判分有异议」的下游动作,作为本页标签(对齐清单 §3.2)。
 
 import { useCallback, useState } from 'react'
-import { useSearchParams } from 'react-router'
-import { CheckCheck, ChevronLeft, ClipboardCheck, RefreshCw, RotateCcw } from 'lucide-react'
+import { CheckCheck, ClipboardCheck, RefreshCw, RotateCcw } from 'lucide-react'
 import {
   BOOL_FILTER,
   SubmissionStatus,
@@ -24,22 +23,22 @@ import {
   Badge,
   Button,
   Callout,
-  cn,
   FormField,
   Icon,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   PageSection,
   Pagination,
   QueueDetailLayout,
+  ReviewQueueList,
   SegmentedControl,
   Select,
   Skeleton,
@@ -54,13 +53,17 @@ import {
 import { api } from '../../../../app/api'
 import { collectAllPages } from '../../../../utils/allPages'
 import { useSession } from '../../../../components/RoleGuard/session'
-import { ResourceState } from '../../../../components/ResourceState'
+import { ResourceError, ResourceState } from '../../../../components/ResourceState'
 import {
   useAsyncResource,
   usePagedResource,
+  handleReviewSubmitKey,
+  type ReviewSubmission,
   useReviewQueue,
+  useReviewSubmission,
   useUrlState,
 } from '../../../../hooks'
+import { useRouteSearch } from '../../../../hooks/useRouteSearch'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { GradeAppeals } from '../../../grade/components/GradeAppeals'
 import { isJudgeTaskActive } from '../../../judge/rules'
@@ -138,7 +141,7 @@ function viewFilter(view: string): { status?: SubmissionStatus; is_late?: typeof
  */
 function SubmissionsQueue() {
   const [query, setQuery] = useUrlState(GRADING_QUERY)
-  const [searchParams, setSearchParams] = useSearchParams()
+  const [searchParams, editSearch] = useRouteSearch()
   const selectedParam = searchParams.get(SELECTED_PARAM) ?? undefined
   const [mobileView, setMobileView] = useState<'queue' | 'detail'>('queue')
   const [finished, setFinished] = useState(false)
@@ -193,22 +196,18 @@ function SubmissionsQueue() {
     ? undefined
     : (list.find((item) => item.id === selectedParam) ?? list[0])
   const selectedIndex = selected ? list.findIndex((item) => item.id === selected.id) : -1
+  const review = useReviewSubmission(selected?.id)
 
   /** select 把当前选中的提交写进地址(替换历史记录,不清页码) */
   const select = useCallback(
     (id: string | undefined) => {
       setFinished(false)
-      setSearchParams(
-        (previous) => {
-          const params = new URLSearchParams(previous)
-          if (id) params.set(SELECTED_PARAM, id)
-          else params.delete(SELECTED_PARAM)
-          return params
-        },
-        { replace: true }
-      )
+      editSearch((params) => {
+        if (id) params.set(SELECTED_PARAM, id)
+        else params.delete(SELECTED_PARAM)
+      })
     },
-    [setSearchParams]
+    [editSearch]
   )
   const queue = useReviewQueue({
     items: list,
@@ -271,18 +270,7 @@ function SubmissionsQueue() {
       </div>
 
       {courses.status === 'error' || assignments.status === 'error' ? (
-        <Callout tone="danger" className="mb-4">
-          <span className="flex flex-wrap items-center gap-3">
-            {courses.status === 'error' ? '课程列表暂时读不到。' : '作业列表暂时读不到。'}
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={courses.status === 'error' ? courses.reload : assignments.reload}
-            >
-              重新读取
-            </Button>
-          </span>
-        </Callout>
+        <ResourceError resource={courses.status === 'error' ? courses : assignments} surface="compact" />
       ) : null}
       {actionError ? (
         <Callout tone="danger" className="mb-4">
@@ -301,23 +289,8 @@ function SubmissionsQueue() {
       ) : (
         <QueueDetailLayout
           view={mobileView}
-          detailHeader={
-            selected ? (
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  leftIcon={ChevronLeft}
-                  onClick={() => setMobileView('queue')}
-                >
-                  返回队列
-                </Button>
-                <span className="text-sm tabular-nums text-ink-sub">
-                  第 {selectedIndex + 1} 份 / 共 {submissions.total ?? '—'} 份
-                </span>
-              </div>
-            ) : undefined
-          }
+          onBack={() => setMobileView('queue')}
+          position={selected ? { index: selectedIndex, pagination: submissions.pagination, unit: "份" } : undefined}
           queue={
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg bg-surface shadow-xs">
               <ResourceState
@@ -336,63 +309,41 @@ function SubmissionsQueue() {
                 }
               >
                 {(page) => (
-                  <div
-                    role="listbox"
-                    aria-label="提交队列"
-                    aria-activedescendant={selected ? `submission-${selected.id}` : undefined}
-                    tabIndex={0}
-                    onKeyDown={queue.onListKeyDown}
-                    className="min-h-0 flex-1 overflow-y-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
-                  >
-                    {page.list.map((submission) => {
-                      const active = submission.id === selected?.id
-                      return (
-                        <div
-                          key={submission.id}
-                          id={`submission-${submission.id}`}
-                          role="option"
-                          aria-selected={active}
-                          onClick={() => {
-                            select(submission.id)
-                            setMobileView('detail')
-                          }}
-                          className={cn(
-                            'cursor-pointer border-t border-line px-4 py-3 first:border-t-0',
-                            active ? 'bg-primary-soft' : 'hover:bg-surface-hover'
-                          )}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <StudentName member={names.lookup(submission.student_id)} compact />
-                            <StatusIndicator
-                              tone={submissionStatusTone(submission.status)}
-                              label={submissionStatusLabel(submission.status)}
-                            />
-                          </div>
-                          <p className="mt-1 truncate text-xs text-ink-sub">
-                            第 {submission.attempt_no} 次 ·{' '}
-                            {formatRelativeOccurrence(submission.submitted_at)}
-                            {submission.is_late ? ' · 迟交' : ''}
-                            {submission.status === SubmissionStatus.GRADED
-                              ? ` · ${formatScore(submission.final_score)} 分`
-                              : ''}
-                          </p>
-                        </div>
-                      )
-                    })}
-                  </div>
+                  <ReviewQueueList
+                    label="提交队列"
+                    items={page.list}
+                    getId={(submission) => submission.id}
+                    selectedId={selected?.id}
+                    onOpen={(id) => {
+                      select(id)
+                      setMobileView('detail')
+                    }}
+                    submitLabel="提交批改"
+                    renderItem={(submission) => (
+                      <>
+                        <span className="flex items-center justify-between gap-2">
+                          <StudentName member={names.lookup(submission.student_id)} compact />
+                          <StatusIndicator
+                            tone={submissionStatusTone(submission.status)}
+                            label={submissionStatusLabel(submission.status)}
+                          />
+                        </span>
+                        <span className="mt-1 block truncate text-xs text-ink-sub">
+                          第 {submission.attempt_no} 次 ·{' '}
+                          {formatRelativeOccurrence(submission.submitted_at)}
+                          {submission.is_late ? ' · 迟交' : ''}
+                          {submission.status === SubmissionStatus.GRADED
+                            ? ` · ${formatScore(submission.final_score)} 分`
+                            : ''}
+                        </span>
+                      </>
+                    )}
+                  />
                 )}
               </ResourceState>
               <div className="border-t border-line px-4 py-2 empty:hidden">
-                <Pagination
-                  page={submissions.page}
-                  pageSize={submissions.pageSize}
-                  total={submissions.total}
-                  onPageChange={submissions.setPage}
-                />
+                <Pagination {...submissions.pagination} />
               </div>
-              <p className="hidden border-t border-line px-4 py-2 text-xs text-ink-sub lg:block">
-                ↑↓ 切换 · Ctrl/⌘ + 回车提交批改
-              </p>
             </div>
           }
           detail={
@@ -406,14 +357,16 @@ function SubmissionsQueue() {
               <SubmissionGradePane
                 key={selected.id}
                 submission={selected}
+                review={review}
                 detail={detail.data}
                 student={<StudentName member={names.lookup(selected.student_id)} />}
-                submitShortcut={queue.submitShortcut}
-                onSaved={() => {
-                  setActionError(undefined)
-                  if (!queue.advance()) {
-                    setFinished(true)
-                    setMobileView('queue')
+                onSaved={(isCurrent) => {
+                  if (isCurrent) {
+                    setActionError(undefined)
+                    if (!queue.advance()) {
+                      setFinished(true)
+                      setMobileView('queue')
+                    }
                   }
                   submissions.reload()
                 }}
@@ -439,9 +392,8 @@ interface SubmissionGradePaneProps {
   detail: AssignmentDetail
   /** 学生姓名与学号的显示 */
   student: React.ReactNode
-  /** Ctrl/⌘ + 回车提交的键盘处理 */
-  submitShortcut: (submit: () => void) => (event: React.KeyboardEvent<HTMLElement>) => void
-  onSaved: () => void
+  review: ReviewSubmission
+  onSaved: (isCurrent: boolean) => void
   onError: (message: string) => void
 }
 
@@ -459,15 +411,15 @@ function SubmissionGradePane({
   submission,
   detail,
   student,
-  submitShortcut,
+  review,
   onSaved,
   onError,
 }: SubmissionGradePaneProps) {
   const [score, setScore] = useState(String(submission.manual_score ?? ''))
   const [comment, setComment] = useState(submission.comment ?? '')
   const [formError, setFormError] = useState<string>()
-  const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(
+  const canGrade = submission.manual_max_score > 0
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(
     useCallback(
       () => ({
         score:
@@ -483,28 +435,28 @@ function SubmissionGradePane({
     )
   )
 
-  const submit = useCallback(async () => {
-    if (working || !validate()) return
+  const submit = () => review.run(validateSubmit, async (isCurrent) => {
     const value = Number(score)
     setFormError(undefined)
-    setWorking(true)
     try {
       await api.teaching.gradeSubmission(submission.id, { score: value, comment: comment.trim() })
       toast.success('已提交批改结果')
-      onSaved()
+      onSaved(isCurrent())
     } catch (error) {
       const message = userFacingErrorMessage(error, '批改没有保存成功,请稍后重试。')
-      setFormError(message)
-      onError(message)
-    } finally {
-      setWorking(false)
+      if (isCurrent()) {
+        setFormError(message)
+        onError(message)
+      } else {
+        toast.error(message)
+      }
     }
-  }, [comment, onError, onSaved, score, submission.id, validate, working])
+  })
 
   return (
-    <div
+    <div ref={validationRef}
       className="flex min-h-0 flex-1 flex-col gap-4 rounded-lg bg-surface p-5 shadow-xs"
-      onKeyDown={submitShortcut(() => void submit())}
+      onKeyDown={canGrade ? (event) => handleReviewSubmitKey(event, submit) : undefined}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
@@ -558,7 +510,7 @@ function SubmissionGradePane({
         </section>
       )}
 
-      {submission.manual_max_score > 0 ? (
+      {canGrade ? (
         <>
           <FormField
             label="简答题评分"
@@ -574,7 +526,6 @@ function SubmissionGradePane({
               max={submission.manual_max_score}
               step="1"
               value={score}
-              invalid={Boolean(errors.score)}
               onBlur={() => validate(['score'])}
               onChange={(event) => setScore(event.target.value)}
             />
@@ -591,7 +542,6 @@ function SubmissionGradePane({
               id="grade-comment"
               value={comment}
               rows={6}
-              invalid={Boolean(errors.comment)}
               onBlur={() => validate(['comment'])}
               onChange={(event) => setComment(event.target.value)}
             />
@@ -604,7 +554,7 @@ function SubmissionGradePane({
             <span className="mr-auto text-sm text-ink-sub">
               简答题评分将与自动判分合并,再按迟交规则计分。
             </span>
-            <Button variant="primary" loading={working} onClick={() => void submit()}>
+            <Button variant="primary" loading={review.working} onClick={() => void submit()}>
               提交批改并看下一份
             </Button>
           </div>
@@ -732,7 +682,7 @@ function ManualScoreModal({ task, onClose, onSaved }: ManualScoreModalProps) {
   const [comment, setComment] = useState('')
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(
     useCallback(() => {
       const scoreValue = Number(score)
       const maxValue = Number(maxScore)
@@ -751,7 +701,7 @@ function ManualScoreModal({ task, onClose, onSaved }: ManualScoreModalProps) {
   )
 
   const submit = useCallback(async () => {
-    if (!validate()) return
+    if (!validateSubmit()) return
     const scoreValue = Number(score)
     const maxValue = Number(maxScore)
     setFormError(undefined)
@@ -770,18 +720,18 @@ function ManualScoreModal({ task, onClose, onSaved }: ManualScoreModalProps) {
     } finally {
       setWorking(false)
     }
-  }, [comment, maxScore, onSaved, passed, score, task.task_id, validate])
+  }, [comment, maxScore, onSaved, passed, score, task.task_id, validateSubmit])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>人工评分</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>人工评分</DialogTitle>
+          <DialogDescription>
             这道题由教师判分。提交后判题任务完成,分数会回流到学生的提交记录。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <FormField label="得分" htmlFor="manual-score" required error={errors.score}>
               <Input
@@ -790,7 +740,6 @@ function ManualScoreModal({ task, onClose, onSaved }: ManualScoreModalProps) {
                 min="0"
                 step="0.5"
                 value={score}
-                invalid={Boolean(errors.score)}
                 onBlur={() => validate(['score'])}
                 onChange={(event) => setScore(event.target.value)}
               />
@@ -807,14 +756,13 @@ function ManualScoreModal({ task, onClose, onSaved }: ManualScoreModalProps) {
                 type="number"
                 min="1"
                 value={maxScore}
-                invalid={Boolean(errors.maxScore)}
                 onBlur={() => validate(['maxScore'])}
                 onChange={(event) => setMaxScore(event.target.value)}
               />
             </FormField>
           </div>
 
-          <FormField label="判定结论" required helper="决定这次提交记为通过还是未通过">
+          <FormField group label="判定结论" required helper="决定这次提交记为通过还是未通过">
             <SegmentedControl
               aria-label="判定结论"
               options={[
@@ -837,23 +785,22 @@ function ManualScoreModal({ task, onClose, onSaved }: ManualScoreModalProps) {
               id="manual-comment"
               value={comment}
               rows={4}
-              invalid={Boolean(errors.comment)}
               onBlur={() => validate(['comment'])}
               onChange={(event) => setComment(event.target.value)}
             />
           </FormField>
 
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" loading={working} onClick={() => void submit()}>
             提交评分
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

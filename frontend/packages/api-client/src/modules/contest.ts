@@ -1,5 +1,6 @@
 import { ApiClient, encodePathSegment } from '../client'
 import { API_BASE_PATH } from '../constants'
+import { normalizeProxyPath } from '../toolProxyUrl'
 import type { IdentityApi } from './identity'
 import type {
   BattleMatchStatus,
@@ -342,10 +343,12 @@ export class ContestApi {
     const normalizedPath = normalizeProxyPath(proxyPath)
     const encodedSandbox = encodePathSegment(sandboxId)
     const encodedTool = encodePathSegment(toolCode)
-    const pathPrefix = `${API_BASE_PATH}/contest/sandboxes/${encodedSandbox}/tools/${encodedTool}`
-    const path = `${pathPrefix}/${normalizedPath}`
+    const pathPrefix: `/${string}` = `${API_BASE_PATH}/contest/sandboxes/${encodedSandbox}/tools/${encodedTool}`
+    const path: `/${string}` = `${pathPrefix}/${normalizedPath}`
+    const url = this.client.browserURLAtOrigin(toolOrigin, path)
     const { ticket } = await this.identity.issueBrowserAccessTicket(pathPrefix)
-    return this.client.browserURLAtOrigin(toolOrigin, path, { ticket })
+    url.searchParams.set('ticket', ticket)
+    return url.href
   }
 
   /**
@@ -556,38 +559,4 @@ export class ContestApi {
   async finalizeVulnProblem(problemId: string): Promise<VulnProblem> {
     return this.client.post(`/contest/vuln-problems/${encodePathSegment(problemId)}/finalize`)
   }
-}
-
-/** 将浏览器代理路径约束为不含查询、片段或路径逃逸的编码路径。 */
-function normalizeProxyPath(proxyPath: string): string {
-  const normalized = proxyPath.trim().replace(/^\/+/, '')
-  if (/[?#\\]/.test(normalized) || hasControlCharacter(normalized)) {
-    throw new Error('工具代理路径包含不允许的字符')
-  }
-  const segments = normalized
-    .split('/')
-    .filter(Boolean)
-    .map((segment) => {
-      let decoded: string
-      try {
-        decoded = decodeURIComponent(segment)
-      } catch {
-        throw new Error('工具代理路径包含无效编码')
-      }
-      if (
-        decoded === '.' ||
-        decoded === '..' ||
-        /[\\/?#]/.test(decoded) ||
-        hasControlCharacter(decoded)
-      ) {
-        throw new Error('工具代理路径包含不允许的路径段')
-      }
-      return encodeURIComponent(decoded)
-    })
-  return segments.join('/')
-}
-
-/** hasControlCharacter 是否含控制字符(路径里出现就拒绝,防止伪造路径段) */
-function hasControlCharacter(value: string): boolean {
-  return [...value].some((char) => char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f)
 }

@@ -3,12 +3,14 @@ package grade
 
 import (
 	"context"
+	"errors"
+	"slices"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 // ListWarnings 查询学业预警分页列表;status 传 0 表示不按确认状态过滤。
@@ -18,20 +20,16 @@ func (s *Service) ListWarnings(ctx context.Context, studentID int64, status int1
 		return nil, 0, page, size, nil, err
 	}
 	page, size = pagex.Normalize(page, size)
-	isAdmin, err := s.roles.HasRole(ctx, id.AccountID, contracts.RoleSchoolAdmin)
+	roles, err := s.roles.AccountRoles(ctx, id.AccountID)
 	if err != nil {
 		return nil, 0, page, size, nil, apperr.ErrGradeForbidden.WithCause(err)
 	}
-	if !isAdmin {
-		isStudent, err := s.roles.HasRole(ctx, id.AccountID, contracts.RoleStudent)
-		if err != nil {
-			return nil, 0, page, size, nil, apperr.ErrGradeForbidden.WithCause(err)
-		}
+	if !slices.Contains(roles, contracts.RoleSchoolAdmin) {
 		// 学生缺省为本人;校管保留 0 作为本租户全校查询范围。
 		if studentID == 0 {
 			studentID = id.AccountID
 		}
-		if !isStudent || studentID != id.AccountID {
+		if !slices.Contains(roles, contracts.RoleStudent) || studentID != id.AccountID {
 			return nil, 0, page, size, nil, apperr.ErrGradeForbidden
 		}
 	}
@@ -88,8 +86,8 @@ func (s *Service) ScanWarnings(ctx context.Context, req WarningScanRequest) (War
 		if req.SemesterID == 0 {
 			semester, err := tx.GetCurrentSemester(ctx)
 			if err != nil {
-				if db.IsNoRows(err) {
-					return apperr.New(apperr.CodeGradeConfigInvalid, "学校尚未设置当前学期,请先在成绩配置中设置").WithCause(err)
+				if storeerr.IsMissing(err) {
+					return apperr.ErrGradeSemesterUnset.WithCause(err)
 				}
 				return apperr.ErrGradeConfigInvalid.WithCause(err)
 			}
@@ -172,7 +170,7 @@ func mapGradeWarningErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := apperr.As(err); ok {
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
 		return err
 	}
 	return apperr.ErrGradeWarningInvalid.WithCause(err)

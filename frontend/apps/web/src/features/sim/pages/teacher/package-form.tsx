@@ -8,13 +8,13 @@ import {
   Callout,
   FormField,
   Input,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
@@ -40,18 +40,18 @@ export interface SimPackageFormModalProps {
 
 export function SimPackageFormModal({ item, onClose, onSaved }: SimPackageFormModalProps) {
   return (
-    <Drawer open onOpenChange={(open) => !open && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>{item ? '更新仿真场景' : '提交仿真场景'}</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>{item ? '更新仿真场景' : '提交仿真场景'}</DialogTitle>
+          <DialogDescription>
             表单里的编号、版本、名称、分类与规模上限必须与场景包内的声明完全一致,否则平台会拒收。
             场景提交后由平台在隔离环境里试跑并审核,通过后才能被课程使用。
-          </DrawerDescription>
-        </DrawerHeader>
+          </DialogDescription>
+        </DialogHeader>
         <PackageForm item={item} onClose={onClose} onSaved={onSaved} />
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -77,7 +77,7 @@ function PackageForm({ item, onClose, onSaved }: PackageFormProps) {
 
   const codePrefix = `teacher_${me.account.id}__`
 
-  const { errors, validate } = useFormValidation(useCallback(() => {
+  const { errors, validateSubmit, validationRef } = useFormValidation(useCallback(() => {
     const next: Record<string, string | null> = {
       code: /^[a-z][a-z0-9_]{1,31}__[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/.test(code.trim())
         ? code.trim().startsWith(codePrefix)
@@ -103,7 +103,7 @@ function PackageForm({ item, onClose, onSaved }: PackageFormProps) {
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate() || !file) return
+      if (!validateSubmit() || !file) return
 
       setSubmitting(true)
       setFormError(undefined)
@@ -140,12 +140,12 @@ function PackageForm({ item, onClose, onSaved }: PackageFormProps) {
         setProgress(undefined)
       }
     },
-    [category, code, editing, file, item?.id, name, onSaved, scale, validate, version],
+    [category, code, editing, file, item?.id, name, onSaved, scale, validateSubmit, version],
   )
 
   return (
-    <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
-      <DrawerBody className="flex flex-col gap-4">
+    <form ref={validationRef} onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
+      <DialogBody className="flex flex-col gap-4">
         <div className="grid gap-4 sm:grid-cols-2">
           <FormField
             label="场景短名"
@@ -158,7 +158,6 @@ function PackageForm({ item, onClose, onSaved }: PackageFormProps) {
               id="sim-code"
               value={code}
               readOnly={editing}
-              invalid={Boolean(errors.code)}
               onChange={(event) => setCode(event.target.value)}
             />
           </FormField>
@@ -167,7 +166,6 @@ function PackageForm({ item, onClose, onSaved }: PackageFormProps) {
               id="sim-version"
               value={version}
               readOnly={editing}
-              invalid={Boolean(errors.version)}
               onChange={(event) => setVersion(event.target.value)}
             />
           </FormField>
@@ -178,7 +176,6 @@ function PackageForm({ item, onClose, onSaved }: PackageFormProps) {
             <Input
               id="sim-name"
               value={name}
-              invalid={Boolean(errors.name)}
               onChange={(event) => setName(event.target.value)}
             />
           </FormField>
@@ -192,7 +189,6 @@ function PackageForm({ item, onClose, onSaved }: PackageFormProps) {
             <Input
               id="sim-category"
               value={category}
-              invalid={Boolean(errors.category)}
               onChange={(event) => setCategory(event.target.value)}
             />
           </FormField>
@@ -235,7 +231,7 @@ function PackageForm({ item, onClose, onSaved }: PackageFormProps) {
               />
             </FormField>
           </div>
-          {errors.scale ? <Callout tone="danger">{errors.scale}</Callout> : null}
+          {errors.scale ? <Callout tone="danger" tabIndex={-1}>{errors.scale}</Callout> : null}
         </div>
 
         <FormField
@@ -249,7 +245,6 @@ function PackageForm({ item, onClose, onSaved }: PackageFormProps) {
             id="sim-bundle"
             type="file"
             accept=".zip,.tar,.tar.gz,.tgz"
-            invalid={Boolean(errors.file)}
             onChange={(event) => setFile(event.target.files?.[0])}
           />
         </FormField>
@@ -259,15 +254,15 @@ function PackageForm({ item, onClose, onSaved }: PackageFormProps) {
         ) : null}
 
         {formError ? <Callout tone="danger">{formError}</Callout> : null}
-      </DrawerBody>
-      <DrawerFooter>
+      </DialogBody>
+      <DialogFooter>
         <Button type="button" variant="outline" onClick={onClose}>
           取消
         </Button>
         <Button type="submit" variant="primary" leftIcon={Upload} loading={submitting}>
           {editing ? '重新提交审核' : '提交审核'}
         </Button>
-      </DrawerFooter>
+      </DialogFooter>
     </form>
   )
 }

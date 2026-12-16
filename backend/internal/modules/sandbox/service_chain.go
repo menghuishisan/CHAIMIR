@@ -5,32 +5,106 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/auth"
 )
 
-// ChainDeploy 调用统一链部署能力。
+type chainRequestIdentity struct {
+	TenantID  int64
+	AccountID int64
+	SourceRef string
+	IsSystem  bool
+}
+
+func (id chainRequestIdentity) valid() bool {
+	if id.IsSystem {
+		return id.TenantID > 0 && id.AccountID == 0 && auth.ValidSourceRef(id.SourceRef)
+	}
+	return id.TenantID > 0 && id.AccountID > 0 && id.SourceRef == ""
+}
+
+type chainAction struct {
+	operation       string
+	runtimeInstance string
+	payload         map[string]any
+	target          string
+}
+
 func (s *Service) ChainDeploy(ctx context.Context, req contracts.SandboxChainDeployRequest) (map[string]any, error) {
-	if req.TenantID <= 0 || req.SandboxID <= 0 || strings.TrimSpace(req.RuntimeInstance) == "" || len(req.Payload) == 0 || !validSourceRef(req.SourceRef) {
-		return nil, apperr.ErrSandboxDeployRequestInvalid
+	return s.runChainAction(ctx, chainRequestIdentity{TenantID: req.TenantID, SourceRef: req.SourceRef, IsSystem: true}, req.SandboxID, chainAction{
+		operation: ChainOperationDeploy, runtimeInstance: req.RuntimeInstance, payload: req.Payload,
+	})
+}
+
+func (s *Service) ChainSendTx(ctx context.Context, req contracts.SandboxChainTxRequest) (map[string]any, error) {
+	return s.runChainAction(ctx, chainRequestIdentity{TenantID: req.TenantID, SourceRef: req.SourceRef, IsSystem: true}, req.SandboxID, chainAction{
+		operation: ChainOperationTransaction, runtimeInstance: req.RuntimeInstance, payload: req.Payload,
+	})
+}
+
+func (s *Service) ChainQuery(ctx context.Context, req contracts.SandboxChainQueryRequest) (map[string]any, error) {
+	return s.runChainAction(ctx, chainRequestIdentity{TenantID: req.TenantID, SourceRef: req.SourceRef, IsSystem: true}, req.SandboxID, chainAction{
+		operation: ChainOperationQuery, runtimeInstance: req.RuntimeInstance, target: req.Target,
+	})
+}
+
+func (s *Service) runChainAction(ctx context.Context, id chainRequestIdentity, sandboxID int64, action chainAction) (map[string]any, error) {
+	valid := id.valid() && sandboxID > 0 && strings.TrimSpace(action.runtimeInstance) != ""
+	switch action.operation {
+	case ChainOperationDeploy:
+		if !valid || len(action.payload) == 0 {
+			return nil, apperr.ErrSandboxDeployRequestInvalid
+		}
+	case ChainOperationTransaction:
+		if !valid || len(action.payload) == 0 {
+			return nil, apperr.ErrSandboxTxRequestInvalid
+		}
+	case ChainOperationQuery:
+		if !valid || strings.TrimSpace(action.target) == "" {
+			return nil, apperr.ErrSandboxContractRequestInvalid
+		}
+	default:
+		return nil, apperr.ErrSandboxCapabilityUnavailable
+	}
+	if !id.IsSystem {
+		sb, err := s.sandboxForOwner(ctx, id.TenantID, id.AccountID, sandboxID)
+		if err != nil {
+			return nil, err
+		}
+		// 事务内同时复核模块检查所依据的来源和当前成员资格。
+		id.SourceRef = sb.SourceRef
 	}
 	var out map[string]any
-	err := s.withSandboxChainLock(ctx, req.TenantID, req.SandboxID, func(ctx context.Context, tx TxStore) error {
-		sb, runtime, cap, err := s.chainCapability(ctx, tx, req.TenantID, req.SandboxID, req.SourceRef, req.RuntimeInstance)
+	execute := func(ctx context.Context, tx TxStore) error {
+		sb, runtime, cap, err := s.chainCapability(ctx, tx, id, sandboxID, action.runtimeInstance)
 		if err != nil {
 			return err
 		}
-		if err := ensureRuntimeAction(runtime, ChainOperationDeploy); err != nil {
+		if err := ensureRuntimeAction(runtime, action.operation); err != nil {
 			return err
 		}
-		if err := markSandboxExecutionActiveTx(ctx, tx, sb); err != nil {
+		if _, err := activateSandbox(ctx, tx, sb, id.AccountID); err != nil {
 			return err
 		}
-		out, err = cap.Deploy(ctx, sb, runtime, req.Payload)
+		switch action.operation {
+		case ChainOperationDeploy:
+			out, err = cap.Deploy(ctx, sb, runtime, action.payload)
+		case ChainOperationTransaction:
+			out, err = cap.SendTx(ctx, sb, runtime, action.payload)
+		case ChainOperationQuery:
+			out, err = cap.Query(ctx, sb, runtime, action.target)
+		}
 		if err != nil {
 			return apperr.ErrSandboxChainFailed.WithCause(err)
 		}
 		return nil
-	})
+	}
+	var err error
+	if action.operation == ChainOperationQuery {
+		err = s.store.TenantTx(ctx, id.TenantID, execute)
+	} else {
+		err = s.withSandboxChainLock(ctx, id.TenantID, sandboxID, execute)
+	}
 	return out, err
 }
 
@@ -55,65 +129,14 @@ func (s *Service) runtimeForSandboxInstance(ctx context.Context, tx TxStore, sb 
 	return runtime, nil
 }
 
-// ChainSendTx 调用统一链交易能力。
-func (s *Service) ChainSendTx(ctx context.Context, req contracts.SandboxChainTxRequest) (map[string]any, error) {
-	if req.TenantID <= 0 || req.SandboxID <= 0 || strings.TrimSpace(req.RuntimeInstance) == "" || len(req.Payload) == 0 || !validSourceRef(req.SourceRef) {
-		return nil, apperr.ErrSandboxTxRequestInvalid
-	}
-	var out map[string]any
-	err := s.withSandboxChainLock(ctx, req.TenantID, req.SandboxID, func(ctx context.Context, tx TxStore) error {
-		sb, runtime, cap, err := s.chainCapability(ctx, tx, req.TenantID, req.SandboxID, req.SourceRef, req.RuntimeInstance)
-		if err != nil {
-			return err
-		}
-		if err := ensureRuntimeAction(runtime, ChainOperationTransaction); err != nil {
-			return err
-		}
-		if err := markSandboxExecutionActiveTx(ctx, tx, sb); err != nil {
-			return err
-		}
-		out, err = cap.SendTx(ctx, sb, runtime, req.Payload)
-		if err != nil {
-			return apperr.ErrSandboxChainFailed.WithCause(err)
-		}
-		return nil
-	})
-	return out, err
-}
-
-// ChainQuery 调用统一链查询能力。
-func (s *Service) ChainQuery(ctx context.Context, req contracts.SandboxChainQueryRequest) (map[string]any, error) {
-	if req.TenantID <= 0 || req.SandboxID <= 0 || strings.TrimSpace(req.RuntimeInstance) == "" || req.Target == "" || !validSourceRef(req.SourceRef) {
-		return nil, apperr.ErrSandboxContractRequestInvalid
-	}
-	var out map[string]any
-	err := s.store.TenantTx(ctx, req.TenantID, func(ctx context.Context, tx TxStore) error {
-		sb, runtime, cap, err := s.chainCapability(ctx, tx, req.TenantID, req.SandboxID, req.SourceRef, req.RuntimeInstance)
-		if err != nil {
-			return err
-		}
-		if err := ensureRuntimeAction(runtime, ChainOperationQuery); err != nil {
-			return err
-		}
-		if err := markSandboxExecutionActiveTx(ctx, tx, sb); err != nil {
-			return err
-		}
-		out, err = cap.Query(ctx, sb, runtime, req.Target)
-		if err != nil {
-			return apperr.ErrSandboxChainFailed.WithCause(err)
-		}
-		return nil
-	})
-	return out, err
-}
-
 // ChainReset 调用统一链重置能力。
 func (s *Service) ChainReset(ctx context.Context, req contracts.SandboxChainResetRequest) error {
-	if req.TenantID <= 0 || req.SandboxID <= 0 || strings.TrimSpace(req.RuntimeInstance) == "" || !validSourceRef(req.SourceRef) {
+	id := chainRequestIdentity{TenantID: req.TenantID, SourceRef: req.SourceRef, IsSystem: true}
+	if !id.valid() || req.SandboxID <= 0 || strings.TrimSpace(req.RuntimeInstance) == "" {
 		return apperr.ErrSandboxContractRequestInvalid
 	}
 	return s.withSandboxChainLock(ctx, req.TenantID, req.SandboxID, func(ctx context.Context, tx TxStore) error {
-		sb, runtime, cap, err := s.chainCapability(ctx, tx, req.TenantID, req.SandboxID, req.SourceRef, req.RuntimeInstance)
+		sb, runtime, cap, err := s.chainCapability(ctx, tx, id, req.SandboxID, req.RuntimeInstance)
 		if err != nil {
 			return err
 		}
@@ -134,7 +157,7 @@ func (s *Service) ChainReset(ctx context.Context, req contracts.SandboxChainRese
 			}
 			plan.Sandbox = sb
 		}
-		if err := markSandboxExecutionActiveTx(ctx, tx, sb); err != nil {
+		if _, err := activateSandbox(ctx, tx, sb, 0); err != nil {
 			return err
 		}
 		if err := s.resetRuntimeForPlan(ctx, plan, instance, cap); err != nil {
@@ -154,103 +177,13 @@ func (s *Service) withSandboxChainLock(ctx context.Context, tenantID, sandboxID 
 	})
 }
 
-// ChainDeployForOwner 校验用户归属后调用统一链部署能力,供用户工作台使用。
-func (s *Service) ChainDeployForOwner(ctx context.Context, tenantID, accountID, sandboxID int64, runtimeInstance string, payload map[string]any) (map[string]any, error) {
-	if tenantID <= 0 || accountID <= 0 || sandboxID <= 0 || strings.TrimSpace(runtimeInstance) == "" || len(payload) == 0 {
-		return nil, apperr.ErrSandboxDeployRequestInvalid
-	}
-	if _, err := s.sandboxForOwner(ctx, tenantID, accountID, sandboxID); err != nil {
-		return nil, err
-	}
-
-	var out map[string]any
-	err := s.withSandboxChainLock(ctx, tenantID, sandboxID, func(ctx context.Context, tx TxStore) error {
-		sb, runtime, cap, err := s.chainCapabilityForOwner(ctx, tx, tenantID, accountID, sandboxID, runtimeInstance)
-		if err != nil {
-			return err
-		}
-		if err := ensureRuntimeAction(runtime, ChainOperationDeploy); err != nil {
-			return err
-		}
-		if err := markSandboxExecutionActiveTx(ctx, tx, sb); err != nil {
-			return err
-		}
-		out, err = cap.Deploy(ctx, sb, runtime, payload)
-		if err != nil {
-			return apperr.ErrSandboxChainFailed.WithCause(err)
-		}
-		return nil
-	})
-	return out, err
-}
-
-// ChainSendTxForOwner 校验用户归属后调用统一链交易能力,避免工具容器直连链节点。
-func (s *Service) ChainSendTxForOwner(ctx context.Context, tenantID, accountID, sandboxID int64, runtimeInstance string, payload map[string]any) (map[string]any, error) {
-	if tenantID <= 0 || accountID <= 0 || sandboxID <= 0 || strings.TrimSpace(runtimeInstance) == "" || len(payload) == 0 {
-		return nil, apperr.ErrSandboxTxRequestInvalid
-	}
-	if _, err := s.sandboxForOwner(ctx, tenantID, accountID, sandboxID); err != nil {
-		return nil, err
-	}
-
-	var out map[string]any
-	err := s.withSandboxChainLock(ctx, tenantID, sandboxID, func(ctx context.Context, tx TxStore) error {
-		sb, runtime, cap, err := s.chainCapabilityForOwner(ctx, tx, tenantID, accountID, sandboxID, runtimeInstance)
-		if err != nil {
-			return err
-		}
-		if err := ensureRuntimeAction(runtime, ChainOperationTransaction); err != nil {
-			return err
-		}
-		if err := markSandboxExecutionActiveTx(ctx, tx, sb); err != nil {
-			return err
-		}
-		out, err = cap.SendTx(ctx, sb, runtime, payload)
-		if err != nil {
-			return apperr.ErrSandboxChainFailed.WithCause(err)
-		}
-		return nil
-	})
-	return out, err
-}
-
-// ChainQueryForOwner 校验用户归属后调用统一链查询能力,返回前由能力实现负责结果脱敏。
-func (s *Service) ChainQueryForOwner(ctx context.Context, tenantID, accountID, sandboxID int64, runtimeInstance, target string) (map[string]any, error) {
-	if tenantID <= 0 || accountID <= 0 || sandboxID <= 0 || strings.TrimSpace(runtimeInstance) == "" || target == "" {
-		return nil, apperr.ErrSandboxContractRequestInvalid
-	}
-	if _, err := s.sandboxForOwner(ctx, tenantID, accountID, sandboxID); err != nil {
-		return nil, err
-	}
-
-	var out map[string]any
-	err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
-		sb, runtime, cap, err := s.chainCapabilityForOwner(ctx, tx, tenantID, accountID, sandboxID, runtimeInstance)
-		if err != nil {
-			return err
-		}
-		if err := ensureRuntimeAction(runtime, ChainOperationQuery); err != nil {
-			return err
-		}
-		if err := markSandboxExecutionActiveTx(ctx, tx, sb); err != nil {
-			return err
-		}
-		out, err = cap.Query(ctx, sb, runtime, target)
-		if err != nil {
-			return apperr.ErrSandboxChainFailed.WithCause(err)
-		}
-		return nil
-	})
-	return out, err
-}
-
 // chainCapability 查询沙箱运行时并解析链能力实现器。
-func (s *Service) chainCapability(ctx context.Context, tx TxStore, tenantID, sandboxID int64, sourceRef, runtimeInstance string) (Sandbox, Runtime, chainCapabilityHandler, error) {
-	sb, err := tx.GetSandbox(ctx, tenantID, sandboxID)
+func (s *Service) chainCapability(ctx context.Context, tx TxStore, id chainRequestIdentity, sandboxID int64, runtimeInstance string) (Sandbox, Runtime, chainCapabilityHandler, error) {
+	sb, err := tx.GetSandbox(ctx, id.TenantID, sandboxID)
 	if err != nil {
 		return Sandbox{}, Runtime{}, nil, apperr.ErrSandboxNotFound.WithCause(err)
 	}
-	if sb.SourceRef != strings.TrimSpace(sourceRef) {
+	if sb.SourceRef != strings.TrimSpace(id.SourceRef) || (!id.IsSystem && !sandboxAccountAuthorized(sb, id.AccountID)) {
 		return Sandbox{}, Runtime{}, nil, apperr.ErrSandboxOwnershipInvalid
 	}
 	if !sandboxExecAllowed(sb) {
@@ -267,44 +200,18 @@ func (s *Service) chainCapability(ctx context.Context, tx TxStore, tenantID, san
 	return sb, runtime, cap, nil
 }
 
-// chainCapabilityForOwner 查询用户自己的沙箱运行时并解析链能力实现器。
-func (s *Service) chainCapabilityForOwner(ctx context.Context, tx TxStore, tenantID, accountID, sandboxID int64, runtimeInstance string) (Sandbox, Runtime, chainCapabilityHandler, error) {
-	sb, err := tx.GetSandbox(ctx, tenantID, sandboxID)
-	if err != nil {
-		return Sandbox{}, Runtime{}, nil, apperr.ErrSandboxNotFound.WithCause(err)
-	}
-	if !sandboxAccountAuthorized(sb, accountID) {
-		return Sandbox{}, Runtime{}, nil, apperr.ErrSandboxOwnershipInvalid
-	}
-	if !sandboxExecAllowed(sb) {
-		return Sandbox{}, Runtime{}, nil, apperr.ErrSandboxStateInvalid
-	}
-	runtime, err := s.runtimeForSandboxInstance(ctx, tx, sb, runtimeInstance)
-	if err != nil {
-		return Sandbox{}, Runtime{}, nil, err
-	}
-	cap, err := s.resolveCapability(runtime)
-	if err != nil {
-		return Sandbox{}, Runtime{}, nil, err
-	}
-	return sb, runtime, cap, nil
-}
-
-// markSandboxExecutionActive 记录链能力调用活跃度,并把 ready/idle 沙箱切回 running。
-func (s *Service) markSandboxExecutionActive(ctx context.Context, sb Sandbox) error {
+func (s *Service) markSandboxExecutionActive(ctx context.Context, sb Sandbox, accountID int64) error {
 	return s.store.TenantTx(ctx, sb.TenantID, func(ctx context.Context, tx TxStore) error {
-		return markSandboxExecutionActiveTx(ctx, tx, sb)
+		_, err := activateSandbox(ctx, tx, sb, accountID)
+		return err
 	})
 }
 
-func markSandboxExecutionActiveTx(ctx context.Context, tx TxStore, sb Sandbox) error {
+func activateSandbox(ctx context.Context, tx TxStore, sb Sandbox, accountID int64) (int64, error) {
 	if !sandboxExecAllowed(sb) {
-		return apperr.ErrSandboxStateInvalid
+		return 0, apperr.ErrSandboxStateInvalid
 	}
-	if _, err := tx.MarkSandboxActive(ctx, sb.TenantID, sb.ID); err != nil {
-		return apperr.ErrSandboxStatePersistFailed.WithCause(err)
-	}
-	return nil
+	return tx.MarkSandboxActive(ctx, sb, accountID, 0)
 }
 
 // sandboxCapabilitiesFromSnapshot 按工作区归属和命名实例投影能力，不合并不同实例的执行入口。

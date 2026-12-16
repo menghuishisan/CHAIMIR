@@ -10,6 +10,7 @@ import (
 	"chaimir/internal/modules/teaching/internal/sqlcgen"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -64,8 +65,9 @@ type TxStore interface {
 	ListLessonsByCourse(context.Context, int64, int64) ([]Lesson, error)
 	UpdateLesson(context.Context, Lesson) (Lesson, error)
 	DeleteLesson(context.Context, int64, int64) (Lesson, error)
-	CreateCourseMember(context.Context, CourseMember) (CourseMember, error)
-	GetCourseMember(context.Context, int64, int64, int64) (CourseMember, error)
+	// EnrollCourseMembers 在课程行锁内按不重复的学生编号入课，返回每位学生的实际成员记录。
+	EnrollCourseMembers(ctx context.Context, tenantID, courseID int64, studentIDs []int64, joinMode int16) (map[int64]CourseMember, error)
+	IsCourseMember(ctx context.Context, tenantID, courseID, studentID int64) (bool, error)
 	ListCourseMembers(context.Context, int64, int64, int, int) ([]CourseMember, int64, error)
 	DeleteCourseMember(context.Context, int64, int64, int64) error
 	CreateAssignment(context.Context, Assignment) (Assignment, error)
@@ -200,7 +202,7 @@ func (s *store) FindCourseForUpdateInCallerTx(ctx context.Context, tenantID, cou
 		course, err = (&txStore{q: sqlcgen.New(tx), references: s.references, database: s.database}).GetCourseForUpdate(ctx, tenantID, courseID)
 		return err
 	})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return Course{}, false, nil
 	}
 	if err == nil && !joined {

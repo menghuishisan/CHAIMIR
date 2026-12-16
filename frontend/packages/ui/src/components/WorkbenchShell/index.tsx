@@ -13,13 +13,14 @@ import {
 } from "lucide-react";
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
   useId,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { cn } from "../../lib/cn";
 import { Icon } from "../../lib/icon";
@@ -34,13 +35,8 @@ import {
 } from "../../lib/workbenchShortcuts";
 import { Popover, PopoverContent, PopoverTrigger } from "../Popover";
 import { IconButton } from "../IconButton";
-import { useMediaQuery } from "../../hooks/useMediaQuery";
-
-/** 横排断点:与 Tailwind lg(1024px)一致,禁止另造魔法断点 */
-const DESKTOP_QUERY = "(min-width: 64rem)";
-
-/** 折叠偏好键前缀(规范 §7.1:折叠状态本机持久化,键名 chaimir.workbench.*) */
-const STORAGE_PREFIX = "chaimir.workbench.";
+import { useLayoutPreference } from "../../hooks/useLayoutPreference";
+import { useDesktopLayout } from "../../hooks/useMediaQuery";
 
 /**
  * 四个工作台的栏位构成各不相同(§7.1「栏位构成按各台主体而定」):
@@ -98,12 +94,14 @@ function readShortcutTarget(target: EventTarget | null): ShortcutTarget {
   };
 }
 
-/** useShortcutListener 在窗口上按登记处监听按键,整台只挂一个监听器;交给谁由 resolveShortcut 决定 */
-function useShortcutListener(registry: ShortcutRegistry) {
+/** 保留页面暂无焦点时的快捷键；DOM 归属排除壳外控件和 Portal。 */
+function useShortcutListener(registry: ShortcutRegistry, root: RefObject<HTMLDivElement | null>) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       // 输入法组字中的回车与方向键属于输入法,不是快捷键
-      if (event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || event.isComposing || !root.current) return;
+      const target = event.target;
+      if (!(target instanceof Element) || (target !== document.body && !root.current.contains(target))) return;
       const keyEvent = {
         key: event.key,
         ctrlKey: event.ctrlKey,
@@ -111,7 +109,7 @@ function useShortcutListener(registry: ShortcutRegistry) {
         shiftKey: event.shiftKey,
         altKey: event.altKey,
         repeat: event.repeat,
-        focus: classifyShortcutFocus(readShortcutTarget(event.target)),
+        focus: classifyShortcutFocus(readShortcutTarget(target)),
       };
       const { claimed, run } = resolveShortcut(registry.all(), keyEvent);
       if (!claimed) return;
@@ -120,7 +118,7 @@ function useShortcutListener(registry: ShortcutRegistry) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [registry]);
+  }, [registry, root]);
 }
 
 /** isMacPlatform 判断是否在 Mac 上(快捷键写 ⌘ 还是 Ctrl) */
@@ -143,7 +141,7 @@ function ShortcutsButton() {
       <Popover>
         <PopoverTrigger
           aria-label="快捷键"
-          className="pressable flex h-8 items-center gap-1.5 rounded-md px-2 text-sm text-on-dark-sub hover:bg-dark-surface hover:text-on-dark focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          className="pressable flex h-8 items-center gap-1.5 rounded-md px-2 text-sm text-on-dark-sub hover:bg-dark-surface hover:text-on-dark"
         >
           <Icon icon={Keyboard} size="sm" />
           <span className="hidden xl:inline">快捷键</span>
@@ -213,7 +211,7 @@ export function WorkbenchTopbar({
       <button
         type="button"
         onClick={onExit}
-        className="pressable flex h-14 shrink-0 items-center gap-1.5 border-r border-dark-line px-4 text-sm text-on-dark-sub hover:bg-dark-surface hover:text-on-dark focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
+        className="pressable flex h-14 shrink-0 items-center gap-1.5 border-r border-dark-line px-4 text-sm text-on-dark-sub hover:bg-dark-surface hover:text-on-dark focus-visible:-outline-offset-2"
       >
         <Icon icon={ChevronLeft} size="sm" />
         {exitLabel}
@@ -240,47 +238,6 @@ export function WorkbenchTopbar({
 
 /* ---------------------------------------------------------------- 侧栏面板(内部) */
 
-/**
- * storageKey:某台某一侧的折叠偏好键。
- * 键里同时带工作台标识与侧位,四台互不影响(见 WorkbenchId)。
- */
-function storageKey(workbench: WorkbenchId, side: "left" | "right"): string {
-  return `${STORAGE_PREFIX}${workbench}.${side}_collapsed`;
-}
-
-/**
- * readStoredCollapsed:读取用户显式收放过的偏好。
- * 返回 undefined 表示「没表达过」—— 那时按视口给默认值,并随视口变化,
- * 免得窄屏默认收起的状态被带进宽屏后一直是两条把手。
- */
-function readStoredCollapsed(key: string): boolean | undefined {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (raw === "true") return true;
-    if (raw === "false") return false;
-    return undefined;
-  } catch (error) {
-    // 折叠偏好不是业务草稿;存储被策略禁用时按当前视口默认值继续可用。
-    console.warn("workbench_preference_read_failed", {
-      operation: "read_collapsed_preference",
-      error: { kind: error instanceof Error ? error.name : typeof error },
-    });
-    return undefined;
-  }
-}
-
-/** writeStoredCollapsed 持久化可选布局偏好,存储不可用不影响当前交互。 */
-function writeStoredCollapsed(key: string, collapsed: boolean): void {
-  try {
-    window.localStorage.setItem(key, String(collapsed));
-  } catch (error) {
-    console.warn("workbench_preference_write_failed", {
-      operation: "write_collapsed_preference",
-      error: { kind: error instanceof Error ? error.name : typeof error },
-    });
-  }
-}
-
 interface WorkbenchPanelProps {
   workbench: WorkbenchId;
   side: "left" | "right";
@@ -301,20 +258,16 @@ interface WorkbenchPanelProps {
  * 内容区是定高 flex 列且不自带滚动:滚动归内容自己(见文件头)。
  */
 function WorkbenchPanel({ workbench, side, label, count, wide, children }: WorkbenchPanelProps) {
-  const key = storageKey(workbench, side);
-  const [choice, setChoice] = useState<boolean | undefined>(() => readStoredCollapsed(key));
-  // 收起时的条数基线:之后新增多少条就是把手上的未读数
+  const [collapsed, setCollapsed] = useLayoutPreference(`chaimir.workbench.${workbench}.${side}_collapsed`, !wide);
   const [seen, setSeen] = useState(count ?? 0);
   const contentId = useId();
-  const collapsed = choice ?? !wide;
   const unread = collapsed && count !== undefined ? Math.max(0, count - seen) : 0;
+  const rail = wide && collapsed;
 
-  const toggle = useCallback(() => {
-    const next = !collapsed;
-    if (next) setSeen(count ?? 0);
-    setChoice(next);
-    writeStoredCollapsed(key, next);
-  }, [collapsed, count, key]);
+  const toggle = () => {
+    if (!collapsed) setSeen(count ?? 0);
+    setCollapsed(!collapsed);
+  };
 
   const isLeft = side === "left";
   const edgeClass = wide
@@ -325,81 +278,55 @@ function WorkbenchPanel({ workbench, side, label, count, wide, children }: Workb
       ? "border-b border-dark-line"
       : "border-t border-dark-line";
 
-  // 宽屏收起态:整条把手就是那个按钮,面板名竖排,未读数贴在名字前面
-  if (wide && collapsed) {
-    return (
-      <aside className={cn("flex w-wb-rail shrink-0 flex-col bg-dark-bg", edgeClass)}>
-        <button
-          type="button"
-          aria-expanded={false}
-          aria-controls={contentId}
-          onClick={toggle}
-          // pressable 已含颜色过渡契约(theme.css),不再叠加 transition-colors
-          className="pressable flex h-full w-full flex-col items-center gap-2 py-3 text-on-dark-sub hover:bg-dark-surface hover:text-on-dark focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
-        >
-          <Icon icon={isLeft ? ChevronRight : ChevronLeft} size="sm" className="shrink-0" />
-          {unread > 0 ? (
-            <span className="shrink-0 rounded-full bg-accent px-1.5 font-mono text-xs tabular-nums text-substrate">
-              {unread}
-            </span>
-          ) : null}
-          <span className="text-vertical min-h-0 flex-1 overflow-hidden text-xs">{label}</span>
-        </button>
-        <div id={contentId} hidden>
-          {children}
-        </div>
-      </aside>
-    );
-  }
+  const icon = rail
+    ? (isLeft ? ChevronRight : ChevronLeft)
+    : wide
+      ? (isLeft ? PanelLeftClose : PanelRightClose)
+      : collapsed === isLeft ? ChevronDown : ChevronUp;
+  const countBadge = unread > 0 && (
+    <span className="shrink-0 rounded-full bg-accent px-1.5 font-mono text-xs tabular-nums text-substrate">
+      {unread}
+    </span>
+  );
 
   return (
     <aside
       className={cn(
         "flex min-h-0 shrink-0 flex-col bg-dark-bg",
         edgeClass,
-        wide && (isLeft ? "w-wb-aside" : "w-wb-stream"),
+        wide && (rail ? "w-wb-rail" : isLeft ? "w-wb-aside" : "w-wb-stream"),
       )}
     >
-      <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5">
-        <span className="min-w-0 truncate text-xs font-medium text-on-dark-sub">{label}</span>
-        {unread > 0 ? (
-          <span className="shrink-0 rounded-full bg-accent px-1.5 font-mono text-xs tabular-nums text-substrate">
-            {unread}
-          </span>
-        ) : null}
+      <div className={cn("flex", rail ? "min-h-0 flex-1" : "shrink-0 items-center justify-between gap-2 px-3 py-1.5")}>
+        {!rail && <span className="min-w-0 truncate text-xs font-medium text-on-dark-sub">{label}</span>}
+        {!rail && countBadge}
         <IconButton
           variant="on-dark"
           size="sm"
-          aria-label={collapsed ? `展开${label}` : `收起${label}`}
+          aria-label={`${collapsed ? "展开" : "收起"}${label}`}
           aria-expanded={!collapsed}
           aria-controls={contentId}
           onClick={toggle}
-          icon={wide ? (isLeft ? PanelLeftClose : PanelRightClose) : collapsed ? panelOpenIcon(isLeft) : panelCloseIcon(isLeft)}
-        />
+          icon={icon}
+          className={rail ? "h-full w-full flex-col justify-start gap-2 rounded-none border-0 py-3 focus-visible:-outline-offset-2" : undefined}
+        >
+          {rail && (
+            <>
+              {countBadge}
+              <span className="text-vertical min-h-0 flex-1 overflow-hidden text-xs">{label}</span>
+            </>
+          )}
+        </IconButton>
       </div>
       <div
         id={contentId}
         hidden={collapsed}
-        className={cn(
-          "flex min-h-0 flex-col",
-          // 窄屏给限高,保证舞台仍有空间;宽屏吃满剩余高度
-          wide ? "flex-1" : "max-h-52",
-        )}
+        className={cn("flex min-h-0 flex-col", wide ? "flex-1" : "max-h-52")}
       >
         {children}
       </div>
     </aside>
   );
-}
-
-/** 窄屏折叠方向:上方面板向上收、下方面板向下收,箭头指向内容去处 */
-function panelCloseIcon(isLeft: boolean) {
-  return isLeft ? ChevronUp : ChevronDown;
-}
-
-/** 窄屏展开方向:与收起相反 */
-function panelOpenIcon(isLeft: boolean) {
-  return isLeft ? ChevronDown : ChevronUp;
 }
 
 /* ---------------------------------------------------------------- 壳 */
@@ -446,25 +373,27 @@ export function WorkbenchShell({
   rightCount,
   className,
 }: WorkbenchShellProps) {
-  const wide = useMediaQuery(DESKTOP_QUERY);
+  const wide = useDesktopLayout();
   // 登记处随壳同生共死:换一台工作台就是一份新的快捷键
   const [registry] = useState(createShortcutRegistry);
-  useShortcutListener(registry);
+  const root = useRef<HTMLDivElement>(null);
+  useShortcutListener(registry, root);
 
   return (
     <ShortcutRegistryContext.Provider value={registry}>
-      <div className={cn("flex min-h-0 flex-1 flex-col bg-substrate text-on-dark", className)}>
+      <div ref={root} className={cn("flex min-h-0 flex-1 flex-col bg-substrate text-on-dark", className)}>
         {topbar}
         {/* 三区:宽屏横排(辅助区-舞台-右栏),窄屏纵排,舞台始终 flex-1 优先 */}
         <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
           {left && (
-            <WorkbenchPanel workbench={workbench} side="left" label={leftLabel} wide={wide}>
+            <WorkbenchPanel key={`${workbench}.left`} workbench={workbench} side="left" label={leftLabel} wide={wide}>
               {left}
             </WorkbenchPanel>
           )}
           <main className="flex min-h-0 min-w-0 flex-1 flex-col">{stage}</main>
           {right && (
             <WorkbenchPanel
+              key={`${workbench}.right`}
               workbench={workbench}
               side="right"
               label={rightLabel}

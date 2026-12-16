@@ -79,17 +79,10 @@ function CourseAnnouncements({ courseId }: CourseDiscussionProps) {
                 )
               })}
             </ul>
-            <div className="mt-3">
-              <Pagination
-                page={announcements.page}
-                pageSize={announcements.pageSize}
-                total={announcements.total}
-                onPageChange={announcements.setPage}
-              />
-            </div>
           </>
         )}
       </ResourceState>
+      <Pagination {...announcements.pagination} label="课程公告分页" className="mt-3" />
     </section>
   )
 }

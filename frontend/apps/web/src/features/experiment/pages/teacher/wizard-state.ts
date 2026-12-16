@@ -110,7 +110,7 @@ export interface WizardPersistence {
   saving: boolean
   /** 上一次保存失败的用户向文案 */
   saveError: string | undefined
-  /** 最近一次成功保存的时刻,供 Autosave 展示 */
+  /** 最近一次成功保存的时刻,供保存操作区展示 */
   savedAt: Date | undefined
   /** saveStep 保存当前草稿并把步骤推进到目标下标;返回是否成功 */
   saveStep: (draft: ExperimentDraft, nextIndex: number) => Promise<boolean>

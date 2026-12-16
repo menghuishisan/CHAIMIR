@@ -11,14 +11,14 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
@@ -47,7 +47,7 @@ func (s *Service) GetStudentReport(ctx context.Context, instanceID int64) (Stude
 }
 
 // SubmitReport 校验并上传实验报告,对象引用只由服务端生成后写入报告记录。
-func (s *Service) SubmitReport(ctx context.Context, instanceID int64, req ReportUploadRequest) (ReportDTO, error) {
+func (s *Service) SubmitReport(ctx context.Context, instanceID int64, req upload.File) (ReportDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return ReportDTO{}, err
@@ -130,7 +130,7 @@ func (s *Service) SubmitReport(ctx context.Context, instanceID int64, req Report
 		}
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error { return s.storage.Delete(ctx, plan.Bucket, plan.Key) })
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, storeerr.ErrCommitOutcomeUnknown), func(ctx context.Context) error { return s.storage.Delete(ctx, plan.Bucket, plan.Key) })
 		return ReportDTO{}, err
 	}
 	if shouldPublish {
@@ -383,7 +383,7 @@ func (s *Service) GradeReport(ctx context.Context, instanceID, studentID int64, 
 			return err
 		}
 		if !req.SubmittedAt.Equal(current.SubmittedAt) {
-			return apperr.New(apperr.CodeConflict, "报告已重新提交,请刷新并审阅最新报告后再批改")
+			return apperr.ErrExperimentReportResubmitted
 		}
 		report, err = tx.GradeReport(ctx, id.TenantID, instanceID, studentID, manualScore, req.Comment)
 		if err != nil {

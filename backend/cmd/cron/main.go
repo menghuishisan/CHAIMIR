@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -92,23 +93,19 @@ func run() error {
 		return err
 	}
 	defer database.Close()
-	ids, err := snowflake.NewNode(cfg.NodeID)
-	if err != nil {
-		return err
-	}
-	recorder, err := admin.NewBackupRecorderFromDatabase(database, ids)
-	if err != nil {
-		return err
-	}
-	return runBackup(ctx, cfg, ids, recorder)
+	recorder := admin.NewBackupRecorder(admin.NewStore(database))
+	return database.WithMaintenanceNode(ctx, config.BackupNodeID, time.Duration(cfg.Postgres.StartupTimeoutSeconds)*time.Second, func(ctx context.Context) error {
+		node, err := snowflake.NewNode(config.BackupNodeID)
+		if err != nil {
+			return err
+		}
+		return runBackup(ctx, cfg, node.Generate(), recorder)
+	})
 }
 
 // runBackup 执行数据库与对象存储备份,最终把结果写入 M9 backup_record。
-func runBackup(ctx context.Context, cfg *config.BackupConfig, ids snowflake.Generator, recorder *admin.BackupRecorder) (resultErr error) {
-	if cfg == nil || ids == nil || recorder == nil {
-		return fmt.Errorf("备份任务依赖不完整")
-	}
-	batch := "backup-" + platformids.Format(ids.Generate())
+func runBackup(ctx context.Context, cfg *config.BackupConfig, runID int64, recorder *admin.BackupRecorder) (resultErr error) {
+	batch := "backup-" + platformids.Format(runID)
 	result := admin.BackupRecordCreate{Status: admin.BackupStatusFailed, StartedAt: timex.Now()}
 	// 失败结果只依赖数据库，不能要求已故障的对象存储再写标记。
 	defer func() {
@@ -120,7 +117,7 @@ func runBackup(ctx context.Context, cfg *config.BackupConfig, ids snowflake.Gene
 		result.FinishedAt = timex.Now()
 		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(cfg.ShutdownTimeoutSeconds)*time.Second/3)
 		defer cancel()
-		if err := errors.Join(recorder.RecordResult(recordCtx, result), recordCtx.Err()); err != nil {
+		if err := errors.Join(recorder.RecordResult(recordCtx, runID, result), recordCtx.Err()); err != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("记录备份结果失败: %w", err))
 			return
 		}
@@ -219,37 +216,26 @@ func dumpPostgres(ctx context.Context, cfg *config.BackupConfig, outPath string)
 		"--no-password",
 		"--file", outPath,
 	}
-	cmd := exec.CommandContext(ctx, pgDumpPath, args...)
-	cmd.WaitDelay = time.Duration(cfg.ShutdownTimeoutSeconds) * time.Second / 3
-	// The backup process also holds object storage credentials; libpq only needs these fields.
-	cmd.Env = []string{
-		"PGHOST=" + cfg.Postgres.Host,
-		"PGPORT=" + fmt.Sprint(cfg.Postgres.Port),
-		"PGUSER=" + cfg.Postgres.PrivUser,
-		"PGDATABASE=" + cfg.Postgres.Database,
-		"PGPASSWORD=" + cfg.Postgres.PrivPassword,
-		"PGSSLMODE=" + cfg.Postgres.SSLMode,
-	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("pg_dump 上下文已取消: %w", err)
-	}
-	stdout := limitio.NewBuffer(cfg.CommandOutputMaxBytes)
-	stderr := limitio.NewBuffer(cfg.CommandOutputMaxBytes)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("启动 pg_dump 失败: %w", err)
-	}
-	err = cmd.Wait()
-	if ctx.Err() != nil {
-		err = errors.Join(err, ctx.Err())
-	}
-	out := append(stdout.Bytes(), stderr.Bytes()...)
+	stdout, stderr, err := limitio.Capture(ctx, cfg.CommandOutputMaxBytes, func(ctx context.Context, out, errOut io.Writer) error {
+		cmd := exec.CommandContext(ctx, pgDumpPath, args...)
+		cmd.WaitDelay = time.Duration(cfg.ShutdownTimeoutSeconds) * time.Second / 3
+		// libpq only needs the database credentials.
+		cmd.Env = []string{
+			"PGHOST=" + cfg.Postgres.Host,
+			"PGPORT=" + fmt.Sprint(cfg.Postgres.Port),
+			"PGUSER=" + cfg.Postgres.PrivUser,
+			"PGDATABASE=" + cfg.Postgres.Database,
+			"PGPASSWORD=" + cfg.Postgres.PrivPassword,
+			"PGSSLMODE=" + cfg.Postgres.SSLMode,
+		}
+		cmd.Stdout, cmd.Stderr = out, errOut
+		return cmd.Run()
+	})
 	if err != nil {
 		if errors.Is(err, limitio.ErrLimitExceeded) {
 			return fmt.Errorf("pg_dump 输出超过配置上限: %w", err)
 		}
-		return fmt.Errorf("pg_dump 执行失败: %w: %s", err, logging.SanitizeError(string(out)))
+		return fmt.Errorf("pg_dump 执行失败: %w: %s", err, logging.SanitizeError(string(append(stdout, stderr...))))
 	}
 	return nil
 }

@@ -273,19 +273,26 @@ SET is_deleted = true
 WHERE tenant_id = $1 AND id = $2 AND is_deleted = false
 RETURNING id, tenant_id, chapter_id, title, content_type, content_ref, sort, is_deleted;
 
--- name: CreateCourseMember :one
-INSERT INTO course_member (tenant_id, course_id, student_id, joined_at, join_mode)
-VALUES ($1, $2, $3, now(), $4)
-ON CONFLICT (tenant_id, course_id, student_id) DO UPDATE SET joined_at = course_member.joined_at
-RETURNING tenant_id, course_id, student_id, joined_at, join_mode;
+-- name: EnrollCourseMembers :many
+-- 入课和移除成员先锁同一课程行。此语句快照包含已入课成员，新成员由 RETURNING 提供。
+WITH added AS (
+    INSERT INTO course_member (tenant_id, course_id, student_id, join_mode)
+    SELECT sqlc.arg(tenant_id)::bigint, sqlc.arg(course_id)::bigint,
+           unnest(sqlc.arg(student_ids)::bigint[]), sqlc.arg(join_mode)::smallint
+    ON CONFLICT (tenant_id, course_id, student_id) DO NOTHING
+    RETURNING course_id, student_id, joined_at, join_mode
+)
+SELECT course_id, student_id, joined_at, join_mode FROM added
+UNION ALL
+SELECT m.course_id, m.student_id, m.joined_at, m.join_mode FROM course_member AS m
+WHERE m.tenant_id = sqlc.arg(tenant_id) AND m.course_id = sqlc.arg(course_id)
+  AND m.student_id = ANY(sqlc.arg(student_ids)::bigint[]);
 
--- name: GetCourseMember :one
-SELECT tenant_id, course_id, student_id, joined_at, join_mode
-FROM course_member
-WHERE tenant_id = $1 AND course_id = $2 AND student_id = $3;
+-- name: IsCourseMember :one
+SELECT EXISTS (SELECT 1 FROM course_member WHERE tenant_id = $1 AND course_id = $2 AND student_id = $3);
 
 -- name: ListCourseMembers :many
-SELECT tenant_id, course_id, student_id, joined_at, join_mode
+SELECT course_id, student_id, joined_at, join_mode
 FROM course_member
 WHERE tenant_id = $1 AND course_id = $2
 ORDER BY joined_at DESC, student_id DESC

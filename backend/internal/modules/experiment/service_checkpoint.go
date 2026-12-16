@@ -2,17 +2,18 @@ package experiment
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 // JudgeCheckpoint 按当前输入创建独立判题任务，并在实例锁内绑定检查点结果。
@@ -102,7 +103,7 @@ func (s *Service) JudgeCheckpoint(ctx context.Context, instanceID int64, checkpo
 		return bindErr
 	})
 	if err != nil {
-		if bindErr == nil {
+		if bindErr == nil && !errors.Is(err, apperr.ErrJudgeSubmitRateLimited) {
 			err = apperr.ErrExperimentJudgeUnavailable.WithCause(err)
 		}
 		return CheckpointDTO{}, err
@@ -283,11 +284,11 @@ func (s *Service) resolveJudgeCodeSnapshot(ctx context.Context, inst ExperimentI
 		if s.sandbox == nil {
 			return "", "", apperr.ErrExperimentSandboxUnavailable
 		}
-		codeKey, codeHash, err := s.sandbox.SaveSandboxFiles(ctx, contracts.SandboxSaveRequest{TenantID: inst.TenantID, SandboxID: sandboxID.Int64(), SourceRef: inst.SourceRef})
+		saved, err := s.sandbox.SaveSandboxFiles(ctx, contracts.SandboxSaveRequest{TenantID: inst.TenantID, SandboxID: sandboxID.Int64(), SourceRef: inst.SourceRef})
 		if err != nil {
 			return "", "", apperr.ErrExperimentSandboxUnavailable.WithCause(err)
 		}
-		return codeKey, codeHash, nil
+		return saved.CodeStorageKey, saved.CodeHash, nil
 	}
 	if req.CodeStorageKey == "" || req.CodeHash == "" {
 		return "", "", apperr.ErrExperimentCheckpointInvalid

@@ -4,28 +4,31 @@ import { tmpdir } from 'node:os'
 import { join, posix } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { build, loadConfigFromFile } from 'vite'
+import { build, resolveConfig } from 'vite'
 import { fontAssetsPlugin } from './fontAssets'
 import { webJavaScriptBudget, workerJavaScriptBudget } from './javascriptBudget'
 
 const configFile = fileURLToPath(new URL('../vite.config.ts', import.meta.url))
 
-test('only Vite preview loads the production frontend security headers, without HSTS', async () => {
-  const build = await loadConfigFromFile({ command: 'build', mode: 'production', isPreview: false }, configFile, undefined, undefined, undefined, 'native')
-  const dev = await loadConfigFromFile({ command: 'serve', mode: 'development', isPreview: false }, configFile, undefined, undefined, undefined, 'native')
-  const preview = await loadConfigFromFile({ command: 'serve', mode: 'production', isPreview: true }, configFile, undefined, undefined, undefined, 'native')
+test('Web ignores application env files and does not expose the host VITE_ variables', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'chaimir-web-env-'))
+  t.after(() => rmSync(root, { recursive: true }))
+  writeFileSync(join(root, '.env'), 'BROWSER=chaimir-env-file-probe\n')
 
-  assert.ok(build)
-  assert.ok(dev)
-  assert.equal(build.config.preview, undefined)
-  assert.equal(dev.config.preview, undefined)
+  const publicKey = 'VITE_CHAIMIR_BUILD_ENV_PROBE'
+  for (const key of ['BROWSER', publicKey]) {
+    const previous = process.env[key]
+    t.after(() => {
+      if (previous === undefined) delete process.env[key]
+      else process.env[key] = previous
+    })
+  }
+  delete process.env.BROWSER
+  process.env[publicKey] = 'build'
 
-  const headers = preview?.config.preview?.headers
-  assert.ok(headers?.['Content-Security-Policy'])
-  assert.ok(headers['Permissions-Policy'])
-  assert.ok(headers['Referrer-Policy'])
-  assert.ok(headers['X-Content-Type-Options'])
-  assert.equal(headers['Strict-Transport-Security'], undefined)
+  const config = await resolveConfig({ root, configFile, configLoader: 'native' }, 'build', 'production')
+  assert.equal(process.env.BROWSER, undefined)
+  assert.equal(config.env[publicKey], undefined)
 })
 
 test('the editor loads only through its mount and obeys the ordinary chunk budget', async () => {

@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 
+	"chaimir/internal/modules/sandbox"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/storage"
@@ -56,7 +57,7 @@ func runMaterialGC(ctx context.Context, tenantID int64, apply bool) error {
 	if err != nil {
 		return err
 	}
-	prefix, err := storage.ObjectKey(tenantID, "sandbox", storage.PublicMaterialResource)
+	prefix, err := sandbox.PublicMaterialKeyPrefix(tenantID)
 	if err != nil {
 		return err
 	}
@@ -65,7 +66,7 @@ func runMaterialGC(ctx context.Context, tenantID int64, apply bool) error {
 	candidates := make(map[string]int64)
 	if err := objects.WalkObjects(ctx, bucket, prefix, func(_ context.Context, obj storage.ObjectInfo) error {
 		ref := storage.ObjectRef{Bucket: obj.Bucket, Key: obj.Key}
-		if storage.PublicMaterialDigest(ref, tenantID, bucket) != "" {
+		if sandbox.PublicMaterialDigest(ref, tenantID, bucket) != "" {
 			candidates[obj.Key] = obj.Size
 		}
 		return nil

@@ -3,7 +3,7 @@
 Chaimir 区块链「教学·实验·竞赛」平台的部署清单。双形态:SaaS 公网多租户 + 学校私有化。
 编排用 **Kustomize**(base + overlays),依据 `docs/总-部署架构设计.md` 与 `docs/总-镜像与容器设计.md`。
 
-> 更新：2026-12-01。应用镜像由正式供应链晋升到 `images/image-digests.lock`，同步至 `base/` 或资源所属 component；overlay 继承引用。缺少已验证 digest 时阻断部署。
+> 更新：2026-12-16。应用镜像由正式供应链晋升到 `images/image-digests.lock`，同步至 `base/` 或资源所属 component；overlay 继承引用。缺少已验证 digest 时阻断部署。
 
 ## 目录结构
 
@@ -22,7 +22,7 @@ deploy/
 ├── base/                    通用资源(命名空间/RBAC/应用/入口/策略/定时任务)
 │   ├── namespaces/          chaimir-system / chaimir-data / monitoring + PodSecurity
 │   ├── rbac/                后端 SA + 最小 ClusterRole(动态运行命名空间管理)
-│   ├── backend/             后端单体 Deployment + Service
+│   ├── backend/             后端单体 StatefulSet、业务 Service 和副本 headless Service
 │   ├── frontend/            前端 Nginx Deployment + Service
 │   ├── migrate/             迁移 + RLS 初始化 + seed Job
 │   ├── ingress/             Ingress(/ 前端、/api 后端与统一实时通道)
@@ -62,7 +62,7 @@ Kustomize component 同时生成两个命名空间的 ConfigMap:
 各 overlay 仅用 `behavior: merge` 覆盖差异键(如 `DEPLOY_MODE`、`SCHOOL_TENANT_ID`、
 中间件外接端点),不重写整份配置。
 
-`backend/.env` 与 `config/secret.env` 都是被 Git 忽略的私有文件,不得提交。Kubernetes 运行中的后端不直接读取这些工作区文件:非密配置只由 `config/chaimir.env` 生成 ConfigMap,密钥统一由 External Secrets Operator 从受控 SecretStore 同步。`config/secret.env` 是私有化和验收密钥源的受控运维输入,也供浏览器验收读取账号凭据;它只更新 `chaimir-secrets/chaimir` 源 Secret,不会直接生成或注入应用 Secret。前端构建不读取客户端环境配置，同一产物用于各部署形态。前端部署形态和工具 origin 由初始化容器从同一个 `chaimir-config` 生成 `/runtime-config.js`,不再维护 overlay 专用配置文件。
+前后端均不读取应用目录下的环境文件。应用进程从部署环境接收配置；非密值由 `config/chaimir.env` 生成 ConfigMap，密钥由 External Secrets Operator 从受控 SecretStore 同步。`config/secret.env` 是私有化和验收密钥源的受控运维输入,也供浏览器验收读取账号凭据;它只更新 `chaimir-secrets/chaimir` 源 Secret,不会直接生成或注入应用 Secret。各形态使用同一前端产物；部署从 `chaimir-config` 生成浏览器运行配置，字段、挂载与缺失行为见[部署架构](../docs/总-部署架构设计.md#四环境分层kustomize)。
 
 **密钥**统一走 ExternalSecret + SecretStore/KMS。`secret.env.example` 仅列出受控验收账号需要的键名,实际部署值必须先写入环境对应的密钥提供方:
 
@@ -107,7 +107,7 @@ bash deploy/scripts/release.sh deploy/overlays/prod-school --school-profile /sch
 
 本地生命周期在 Cilium 引导或恢复后按[部署发布契约](../docs/总-部署架构设计.md#六cicd)固定运行集群。直接发布不使用本地 Make 入口的默认目标。
 
-本地 Cilium 引导需要 `docker`、`kubectl`（内置 Kustomize）、`jq` 和 Windows PowerShell；可选 `kubeconform`（校验）。`dev-up` 和 `dev-refresh` 还需要 PATH 中的 Python 3，在所用虚拟环境中执行 `python -m pip install -r requirements-render.txt` 安装离线预检依赖。Trivy、Cosign、Helm 不要求安装到宿主机，统一通过 `image-supply-chain.compose.yaml` 的容器化工具入口运行。项目脚本按 [`cilium-cluster.ps1`](scripts/cilium-cluster.ps1) 的声明下载固定 Kind 到被忽略的 `.tmp/tools`，校验官方 SHA256 后执行；不使用宿主机上的未知 Kind 版本。
+本地 Cilium 引导需要 Git for Windows 自带的 Bash、OpenSSL、`docker`、`kubectl`（内置 Kustomize）、`jq` 和 Windows PowerShell；可选 `kubeconform`（校验）。`dev-up` 和 `dev-refresh` 还需要 PATH 中的 Python 3，在所用虚拟环境中执行 `python -m pip install -r requirements-render.txt` 安装离线预检依赖。Trivy、Cosign、Helm 不要求安装到宿主机，统一通过 `image-supply-chain.compose.yaml` 的容器化工具入口运行。项目脚本按 [`cilium-cluster.ps1`](scripts/cilium-cluster.ps1) 的声明下载固定 Kind 到被忽略的 `.tmp/tools`，校验官方 SHA256 后执行；不使用宿主机上的未知 Kind 版本。
 
 Sigstore policy-controller 的 webhook 控制器会在运行期维护 CA 与 `namespaceSelector` 排除条件。容器化 Helm 4 安装该 chart 时固定使用客户端三方补丁模式,避免 Server-Side Apply 与控制器对同一 webhook 字段争夺所有权;这不改变 chart 声明的 `policy.sigstore.dev/include=true`、`failurePolicy=Fail` 或超时配置。canonical Harbor 使用受控 CA 时,部署入口把同一 CA 写入 `cosign-system/chaimir-registry-ca` ConfigMap,并通过 chart 原生 `webhook.registryCaBundle` 只读挂载;不得使用跳过 TLS 校验参数。
 
@@ -196,6 +196,7 @@ Harbor 是供应链启动根，不是平台的 `images/` 运行期镜像。按 [
 cd deploy
 make supply-chain-tools-pull
 make supply-chain-tools-check
+make harbor-bootstrap
 make harbor-up
 make harbor-projects-ensure
 ```
@@ -223,8 +224,7 @@ make image-attestations-generate
 ```
 
 该目标在 Windows 使用 `powershell`，在其他宿主使用 `pwsh`，以 `-RefreshEnv` 运行。通过容器化 Trivy/Cosign 扫描、生成 CycloneDX SBOM、签名镜像、签署 SBOM 证明并分别验证正式锁中的全部镜像，再把
-`PLATFORM_IMAGE_ATTESTATIONS_JSON` 同步回写到 `deploy/config/chaimir.env` 与
-`backend/.env`。`SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR` 是私有化重证、Harbor 引导和本地准入控制器共同使用的密钥目录。首次初始化要求目标目录尚不存在；`-GenerateKeyIfMissing` 只在同一父目录下的独立临时目录生成一次，成功退出且生成两个非空密钥文件后无覆盖发布。并发调用中只有一个能发布，已有完整密钥对直接复用；已有不完整目录必须人工核对并恢复，不自动覆盖。签名和证明只读挂载私钥并传入口令。重证验签和 Harbor 引导验签只读挂载公钥，不注入口令；`make policy-controller-up` 只将该目录中的公钥交给集群。通用 Compose 工具不挂载仓库根目录，不接收 Cosign 密钥或口令。重证的 Trivy 从 Harbor 按 digest 扫描，不连接宿主 Docker socket；证明签署只读挂载本次 SBOM。Helm 只读挂载部署工件和目标 kubeconfig，Harbor 安装额外挂载本次验证后的引导目录。Docker registry 认证目录由 `SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR`
+`PLATFORM_IMAGE_ATTESTATIONS_JSON` 同步回写到 `deploy/config/chaimir.env`。`SUPPLY_CHAIN_COSIGN_KEY_HOST_DIR` 是私有化重证、Harbor 引导和本地准入控制器共同使用的密钥目录。首次初始化要求目标目录尚不存在；`-GenerateKeyIfMissing` 只在同一父目录下的独立临时目录生成一次，成功退出且生成两个非空密钥文件后无覆盖发布。并发调用中只有一个能发布，已有完整密钥对直接复用；已有不完整目录必须人工核对并恢复，不自动覆盖。签名和证明只读挂载私钥并传入口令。重证验签和 Harbor 引导验签只读挂载公钥，不注入口令；`make policy-controller-up` 只将该目录中的公钥交给集群。通用 Compose 工具不挂载仓库根目录，不接收 Cosign 密钥或口令。重证的 Trivy 从 Harbor 按 digest 扫描，不连接宿主 Docker socket；证明签署只读挂载本次 SBOM。Helm 只读挂载部署工件和目标 kubeconfig，Harbor 安装额外挂载本次验证后的引导目录。Docker registry 认证目录由 `SUPPLY_CHAIN_DOCKER_CONFIG_HOST_DIR`
 指向,默认是 `deploy/config/docker-auth/`。这两个目录只保存本地/私有化凭据,已被 Git 忽略,
 不得提交到仓库。Trivy/Cosign 使用 Docker host 网络直接复用受控 Harbor 443 入口,
 不依赖本机代理或 host-gateway 转发。Helm 使用宿主网络访问目标 Kubernetes API，不直接拉取 Harbor 工作负载镜像。生产/预发布环境应由

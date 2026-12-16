@@ -170,7 +170,7 @@ ORDER BY kind, code;
 -- 一次 JOIN 平铺取回后由 repo 按运行时分组,既避免按运行时逐个查镜像的 N+1,
 -- 也不用 jsonb_agg —— 那会让生成的行类型退化成 interface{},把解码负担推给业务层。
 SELECT r.code AS runtime_code, r.name AS runtime_name, r.eco, r.adapter_level, r.capability_impl, r.plugin_ref, r.adapter_spec,
-       i.version AS image_version
+       i.version AS image_version, i.image_url
 FROM runtime r
 JOIN runtime_image i
   ON i.runtime_id = r.id
@@ -280,17 +280,6 @@ ORDER BY grant_row.tenant_id, grant_row.sandbox_id, grant_row.account_id;
 SELECT *
 FROM sandbox
 WHERE tenant_id = $1 AND id = $2;
-
--- name: ClaimSandboxWorkspaceRevision :one
--- 用户写入必须携带最近一次读取到的 revision;不一致时不更新,由 service 返回冲突。
-UPDATE sandbox
-SET workspace_revision = workspace_revision + 1,
-    updated_at = now()
-WHERE tenant_id = $1 AND id = $2
-  AND workspace_revision = sqlc.arg(expected_revision)::bigint
-  AND phase IN (2, 4) AND status IN (2, 7, 8)
-  AND resource_lease_token = ''
-RETURNING workspace_revision;
 
 -- name: GetSandboxForUpdate :one
 -- 沙箱生命周期、公开文件和归档共用权威行锁，跨副本串行化状态与版本写入。
@@ -555,21 +544,24 @@ WHERE target.id = claim_time.id
 RETURNING target.*;
 
 -- name: MarkSandboxActive :one
+-- 仅文件写入携带期望版本，版本比较与活跃登记共用一次条件更新。
 UPDATE sandbox
 SET last_active_at = now(),
     status = CASE WHEN status IN (7, 8) THEN 2 ELSE status END,
+    workspace_revision = CASE WHEN sqlc.narg(expected_revision)::bigint IS NULL
+                              THEN workspace_revision ELSE workspace_revision + 1 END,
     updated_at = now()
-WHERE tenant_id = $1 AND id = $2
+WHERE tenant_id = sqlc.arg(tenant_id) AND id = sqlc.arg(id)
   AND status IN (2, 7, 8)
   AND phase IN (2, 4)
   AND resource_lease_token = ''
-RETURNING *;
+  AND (sqlc.narg(expected_revision)::bigint IS NULL OR workspace_revision = sqlc.narg(expected_revision)::bigint)
+RETURNING source_ref, composition_digest, owner_account_id, workspace_revision;
 
--- name: UpdateSandboxCode :one
+-- name: UpdateSandboxCode :execrows
 UPDATE sandbox SET code_storage_key = $3, code_hash = $4,
     recycle_saved = (status = 4), updated_at = now()
-WHERE tenant_id = $1 AND id = $2
-RETURNING *;
+WHERE tenant_id = $1 AND id = $2;
 
 -- name: UpdateSandboxAuthorizedAccounts :one
 UPDATE sandbox SET updated_at = now()

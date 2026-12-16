@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
-import { Button, Callout, FormField, Input } from '@chaimir/ui'
+import { Button, FormField, Input } from '@chaimir/ui'
 import { api } from '../../../app/api'
 import { userFacingErrorMessage } from '../../../utils/userFacingError'
 import type { CompositionDeclaration } from '../composition'
@@ -47,20 +47,21 @@ export function PublicMaterialsField({ id, declaration, setDeclaration, busy, on
   }
 
   return (
-    <FormField label="学生公开材料" htmlFor={id} helper="选择 ZIP 或 TAR，学生进入环境后可只读使用。同名文件将替换草稿中的材料。">
-      <Input id={id} type="file" accept=".zip,.tar" disabled={busy} onChange={(event) => {
-        const file = event.currentTarget.files?.[0]
-        event.currentTarget.value = ''
-        if (file) void upload(file)
-      }} />
-      {error && <Callout tone="danger">{error}</Callout>}
-      {materials.map((asset) => (
-        <div className="flex items-center justify-between gap-2" key={asset.name}>
-          <span>{asset.name}</span>
-          <Button type="button" size="sm" variant="ghost" disabled={busy} aria-label={`移除 ${asset.name}`}
-            onClick={() => setDeclaration((current) => ({ ...current, initAssets: current.initAssets?.filter((item) => item.target_runtime_instance || item.name !== asset.name) }))}>移除</Button>
-        </div>
-      ))}
-    </FormField>
+    <div className="flex flex-col gap-1.5">
+      <FormField label="学生公开材料" htmlFor={id} error={error} helper="选择 ZIP 或 TAR，学生进入环境后可只读使用。同名文件将替换草稿中的材料。">
+        <Input id={id} type="file" accept=".zip,.tar" disabled={busy} onChange={(event) => {
+          const file = event.currentTarget.files?.[0]
+          event.currentTarget.value = ''
+          if (file) void upload(file)
+        }} />
+      </FormField>
+        {materials.map((asset) => (
+          <div className="flex items-center justify-between gap-2" key={asset.name}>
+            <span>{asset.name}</span>
+            <Button type="button" size="sm" variant="ghost" disabled={busy} aria-label={`移除 ${asset.name}`}
+              onClick={() => setDeclaration((current) => ({ ...current, initAssets: current.initAssets?.filter((item) => item.target_runtime_instance || item.name !== asset.name) }))}>移除</Button>
+          </div>
+        ))}
+    </div>
   )
 }

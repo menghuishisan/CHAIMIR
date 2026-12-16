@@ -1,7 +1,7 @@
 import { lazy, StrictMode, Suspense } from 'react'
 import { createRoot } from 'react-dom/client'
 import { LoaderCircle } from 'lucide-react'
-import { loadRuntimeConfiguration } from './app/bootstrap'
+import { loadAppConfig } from './app/config'
 import { AppStatusScreen } from './components/AppStatusScreen'
 import { RenderErrorBoundary } from './components/RouteErrorBoundary/render'
 
@@ -9,8 +9,9 @@ import './styles/app.css'
 
 // 延后加载配置与路由，启动失败由已挂载的错误边界呈现。
 const App = lazy(async () => {
-  await loadRuntimeConfiguration()
-  return import('./app/App')
+  const config = await loadAppConfig()
+  const { createApp } = await import('./app/App')
+  return { default: createApp(config) }
 })
 
 createRoot(document.getElementById('root')!).render(

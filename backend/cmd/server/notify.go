@@ -29,9 +29,9 @@ type NotifyModuleDeps struct {
 	Config      config.NotifyConfig
 	EventBus    eventbus.Bus
 	Auth        *auth.Manager
-	Roles       contracts.IdentityService
+	Roles       contracts.AccountRoleReader
 	Logins      contracts.RealtimeLoginReader
-	Contests    contracts.ContestReadService
+	Contests    contracts.ContestLeaderboardAuthorizer
 	Experiments contracts.ExperimentProgressReadService
 	Audit       audit.Writer
 }
@@ -39,11 +39,11 @@ type NotifyModuleDeps struct {
 // RegisterNotifyModule 构造通知 store/service,注册路由和事件订阅。
 func RegisterNotifyModule(addTasks func(...background.Task), deps NotifyModuleDeps) (*notify.Service, error) {
 	store := notify.NewStore(deps.Database)
-	svc, err := notify.NewService(notify.ServiceDeps{Store: store, IDs: deps.IDs, Redis: deps.Redis, Hub: deps.Hub, EventBus: deps.EventBus, Roles: deps.Roles, Logins: deps.Logins, Contests: deps.Contests, Experiments: deps.Experiments, Audit: deps.Audit, Config: deps.Config})
+	svc, err := notify.NewService(notify.ServiceDeps{Store: store, IDs: deps.IDs, Redis: deps.Redis, Broadcast: deps.Hub.Broadcast, EventBus: deps.EventBus, Roles: deps.Roles, Contests: deps.Contests, Experiments: deps.Experiments, Audit: deps.Audit, Config: deps.Config})
 	if err != nil {
 		return nil, err
 	}
-	if err := notify.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles); err != nil {
+	if err := notify.RegisterRoutes(deps.Router, svc, deps.Auth, deps.Roles, deps.Logins, deps.Hub); err != nil {
 		return nil, err
 	}
 	if err := svc.SubscribeEvents(); err != nil {

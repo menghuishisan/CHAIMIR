@@ -21,12 +21,12 @@ import {
   MenuItem,
   MenuSeparator,
   MenuTrigger,
-  Modal,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Pagination,
@@ -275,11 +275,9 @@ export default function TeacherCoursesPage() {
               </li>
             ))}
           </ul>
-          <div className="mt-6">
-            <Pagination page={courses.page} pageSize={courses.pageSize} total={courses.total} onPageChange={courses.setPage} />
-          </div>
         </>
       )}
+      <Pagination {...courses.pagination} className="mt-6" />
 
       {createOpen ? (
         <CourseFormModal
@@ -302,17 +300,17 @@ export default function TeacherCoursesPage() {
         />
       ) : null}
 
-      <Modal open={confirm !== undefined} onOpenChange={(open) => !open && setConfirm(undefined)}>
-        <ModalContent size="sm">
+      <Dialog open={confirm !== undefined} onOpenChange={(open) => !open && setConfirm(undefined)}>
+        <DialogContent size="sm">
           {confirm ? (
             <>
-              <ModalHeader>
-                <ModalTitle>
+              <DialogHeader>
+                <DialogTitle>
                   {CONFIRM_COPY[confirm.action].title}「{confirm.course.name}」?
-                </ModalTitle>
-                <ModalDescription>{CONFIRM_COPY[confirm.action].description}</ModalDescription>
-              </ModalHeader>
-              <ModalFooter>
+                </DialogTitle>
+                <DialogDescription>{CONFIRM_COPY[confirm.action].description}</DialogDescription>
+              </DialogHeader>
+              <DialogFooter>
                 <Button variant="outline" onClick={() => setConfirm(undefined)}>
                   取消
                 </Button>
@@ -323,11 +321,11 @@ export default function TeacherCoursesPage() {
                 >
                   {CONFIRM_COPY[confirm.action].confirm}
                 </Button>
-              </ModalFooter>
+              </DialogFooter>
             </>
           ) : null}
-        </ModalContent>
-      </Modal>
+        </DialogContent>
+      </Dialog>
     </PageScaffold>
   )
 }

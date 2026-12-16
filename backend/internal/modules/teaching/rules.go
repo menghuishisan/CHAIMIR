@@ -2,7 +2,6 @@
 package teaching
 
 import (
-	"chaimir/pkg/jsonvalue"
 	"encoding/json"
 	"math"
 	"strconv"
@@ -10,10 +9,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/question"
+	"chaimir/pkg/jsonvalue"
 )
 
 // validateCourseRequest 校验课程创建和编辑输入。
@@ -177,11 +177,11 @@ func validateSubmissionRequest(req SubmitAssignmentRequest) (SubmitAssignmentReq
 
 // validateTheoryStudentAnswer 使用锁定题面的唯一定义校验作答,保留未填完的空格。
 func validateTheoryStudentAnswer(answer any, body map[string]any) bool {
-	definition, err := question.Decode(body, false)
+	definition, err := contracts.DecodeTheoryFace(body)
 	if err != nil {
 		return false
 	}
-	_, err = definition.Normalize(answer, true)
+	_, err = definition.StudentAnswer(answer)
 	return err == nil
 }
 

@@ -1,6 +1,6 @@
 import { useEffect, type ReactNode } from 'react'
 import { useLocation, useRouteError } from 'react-router'
-import type { AppStatusSurface } from '../AppStatusScreen'
+import type { AppStatusPlacement } from '../AppStatusScreen'
 import { errorDiagnostics, traceIdOf } from '../../utils/userFacingError'
 import { RenderErrorBoundary, RenderFailureScreen } from './render'
 
@@ -13,10 +13,10 @@ export function RootRouteError() {
   return <RenderFailureScreen traceId={traceIdOf(error)} />
 }
 
-export function RouteErrorBoundary({ surface, children }: { surface?: AppStatusSurface; children: ReactNode }) {
+export function RouteErrorBoundary({ placement, recoveryAction, children }: { placement?: AppStatusPlacement; recoveryAction?: ReactNode; children: ReactNode }) {
   const { pathname } = useLocation()
   return (
-    <RenderErrorBoundary routeKey={pathname} surface={surface}>
+    <RenderErrorBoundary routeKey={pathname} placement={placement} recoveryAction={recoveryAction}>
       {children}
     </RenderErrorBoundary>
   )

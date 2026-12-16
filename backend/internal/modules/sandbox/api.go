@@ -7,30 +7,30 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 
 	"github.com/gin-gonic/gin"
 )
 
 // RegisterRoutes 注册 sandbox 模块 HTTP 与 WebSocket API。
-func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.IdentityService) error {
+func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.AccountRoleReader, hub *ws.Hub) error {
 	if r == nil {
 		return fmt.Errorf("sandbox routes 缺少 HTTP router")
 	}
-	if svc == nil {
-		return fmt.Errorf("sandbox routes 缺少 service")
+	if svc == nil || roles == nil || hub == nil {
+		return fmt.Errorf("sandbox routes 缺少服务、角色读取或 WebSocket 入口")
 	}
 	if authn == nil {
 		return fmt.Errorf("sandbox routes 缺少 auth manager")
 	}
-	api := sandboxAPI{svc: svc, authn: authn}
+	api := sandboxAPI{hub: hub, svc: svc, authn: authn}
 	g := r.Group("/api/v1/sandbox")
 	g.POST("/public-materials", authn.Middleware(), auth.RequireTenantAnyRole(roles, contracts.RoleTeacher, contracts.RoleSchoolAdmin), api.uploadPublicMaterial)
 	api.registerPlatformRoutes(g.Group("", authn.Middleware(), auth.RequirePlatformIdentity()))
@@ -45,6 +45,7 @@ func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles cont
 }
 
 type sandboxAPI struct {
+	hub   *ws.Hub
 	svc   *Service
 	authn *auth.Manager
 }
@@ -180,7 +181,7 @@ func (a sandboxAPI) registerToolProxyRoutes(g gin.IRouter) {
 	g.Match([]string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead, http.MethodOptions}, "/sandboxes/:id/tools/:tool_code/*proxy_path", a.toolProxy)
 }
 
-func (a sandboxAPI) registerQuotaRoutes(g gin.IRouter, authn *auth.Manager, roles contracts.IdentityService) {
+func (a sandboxAPI) registerQuotaRoutes(g gin.IRouter, authn *auth.Manager, roles contracts.AccountRoleReader) {
 	g.GET("/quota", authn.Middleware(), auth.RequirePlatformOrAnyRole(roles, contracts.RoleSchoolAdmin), a.quotaStats)
 	g.PATCH("/quota", authn.Middleware(), auth.RequirePlatformOrAnyRole(roles, contracts.RoleSchoolAdmin), a.upsertQuota)
 }
@@ -323,7 +324,7 @@ func (a sandboxAPI) getSandbox(c *gin.Context) {
 	}
 	out, err := a.svc.GetSandboxForOwner(c.Request.Context(), current.TenantID, current.AccountID, id)
 	if err != nil {
-		httpx.Write(c, nil, err)
+		response.Fail(c, err)
 		return
 	}
 	httpx.Write(c, sandboxResponseFromInfo(out), nil)
@@ -420,17 +421,12 @@ func (a sandboxAPI) writeFile(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req FileWriteRequest
+	var req contracts.SandboxWorkspaceFileWrite
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxFileWriteRequestInvalid) {
 		return
 	}
-	if strings.TrimSpace(req.RelativePath) == "" {
-		req.RelativePath = c.Query("path")
-	}
-	revision, err := a.svc.PutSandboxFileForOwner(c.Request.Context(), current.TenantID, current.AccountID, id, req)
-	httpx.Write(c, struct {
-		WorkspaceRevision int64 `json:"workspace_revision"`
-	}{WorkspaceRevision: revision}, err)
+	written, err := a.svc.PutSandboxFileForOwner(c.Request.Context(), current.TenantID, current.AccountID, id, req)
+	httpx.Write(c, written, err)
 }
 
 func (a sandboxAPI) saveFiles(c *gin.Context) {
@@ -456,22 +452,15 @@ func (a sandboxAPI) progress(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if a.svc.wsHub == nil {
-		response.Fail(c, apperr.ErrSandboxToolProxyUnavailable)
-		return
-	}
-	if err := a.svc.wsHub.Serve(c.Writer, c.Request, func(conn *ws.Conn) error {
-		topic, initial, err := a.svc.ProgressSubscription(c.Request.Context(), current.TenantID, current.AccountID, id)
+	if err := a.hub.Serve(c.Writer, c.Request, func(conn *ws.Conn) error {
+		topic, initial, err := a.svc.ProgressSubscription(conn.Context(), current.TenantID, current.AccountID, id)
 		if err != nil {
 			return err
 		}
-		if err := conn.BindSession(c.Request.Context(), ws.SessionKey{TenantID: current.TenantID, AccountID: current.AccountID, Scope: sandboxProgressSessionScope(id)}); err != nil {
+		if err := conn.BindSession(conn.Context(), ws.SessionKey{TenantID: current.TenantID, AccountID: current.AccountID, Scope: sandboxProgressSessionScope(id)}); err != nil {
 			return apperr.ErrSandboxOwnershipInvalid.WithCause(err)
 		}
-		if err := a.svc.wsHub.Subscribe(conn, topic); err != nil {
-			return apperr.ErrSandboxToolProxyUnavailable.WithCause(err)
-		}
-		return conn.SendJSON(ws.TopicMessage[contracts.SandboxProgressMessage]{Topic: topic, Payload: initial})
+		return conn.Subscribe([]string{topic}, ws.TopicMessage[contracts.SandboxProgressMessage]{Topic: topic, Payload: initial})
 	}); err != nil {
 		response.Fail(c, apperr.ErrSandboxToolProxyUnavailable.WithCause(err))
 	}
@@ -487,18 +476,14 @@ func (a sandboxAPI) terminal(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if a.svc.wsHub == nil {
-		response.Fail(c, apperr.ErrSandboxToolProxyUnavailable)
-		return
-	}
 	container := strings.TrimSpace(c.Query("container"))
 	target, err := a.svc.TerminalTargetForOwner(c.Request.Context(), current.TenantID, current.AccountID, id, container)
 	if err != nil {
 		response.Fail(c, err)
 		return
 	}
-	if err := a.svc.wsHub.ServeInteractive(c.Writer, c.Request, func(conn *ws.Conn) error {
-		if err := conn.BindSession(c.Request.Context(), ws.SessionKey{TenantID: current.TenantID, AccountID: current.AccountID, Scope: sandboxTerminalSessionScope(id)}); err != nil {
+	if err := a.hub.ServeInteractive(c.Writer, c.Request, func(conn *ws.Conn) error {
+		if err := conn.BindSession(conn.Context(), ws.SessionKey{TenantID: current.TenantID, AccountID: current.AccountID, Scope: sandboxTerminalSessionScope(id)}); err != nil {
 			return apperr.ErrSandboxOwnershipInvalid.WithCause(err)
 		}
 		stdin, sizes := conn.TerminalInput()
@@ -518,39 +503,22 @@ func (a sandboxAPI) toolProxy(c *gin.Context) {
 	if !ok {
 		return
 	}
-	sb, target, err := a.svc.ToolProxyTargetForOwner(c.Request.Context(), current.TenantID, current.AccountID, id, c.Param("tool_code"), c.Param("proxy_path"))
+	tool, err := a.svc.ToolProxyTargetForOwner(c.Request.Context(), current.TenantID, current.AccountID, id, c.Param("tool_code"), c.Param("proxy_path"))
 	if err != nil {
 		response.Fail(c, err)
 		return
 	}
-	a.svc.ObserveToolAccess(c.Request.Context(), sb)
-	externalPrefix := toolProxyExternalPrefix(id, c.Param("tool_code"))
-	if !a.prepareToolBrowserAccess(c, externalPrefix) {
+	prefix := "/api/v1/sandbox/sandboxes/" + ids.Format(id) + "/tools/" + url.PathEscape(strings.TrimSpace(c.Param("tool_code")))
+	request, ok := a.authn.PrepareBrowserProxyRequest(c, prefix)
+	if !ok {
 		return
 	}
-	proxy := httpx.NewPrefixReverseProxy(httpx.PrefixReverseProxyConfig{
-		Target:         target,
-		ProxyPath:      c.Param("proxy_path"),
-		ExternalPrefix: externalPrefix,
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			response.Fail(c, apperr.ErrSandboxToolProxyUnavailable.WithCause(err))
-		},
-	})
-	proxy.ServeHTTP(c.Writer, c.Request)
-	a.svc.ObserveToolAccess(c.Request.Context(), sb)
-}
-
-// prepareToolBrowserAccess 为浏览器工具写入路径受限 Cookie,并清除短时入口票据后再进入上游代理。
-func (a sandboxAPI) prepareToolBrowserAccess(c *gin.Context, externalPrefix string) bool {
-	token, ok := auth.VerifiedAccessToken(c)
-	if ok && a.authn != nil {
-		a.authn.SetBrowserAccessCookie(c, externalPrefix, token)
+	if scheduleSave := tool.ScheduleSave; scheduleSave != nil {
+		ctx := request.Context()
+		scheduleSave(ctx)
+		defer scheduleSave(ctx)
 	}
-	if !auth.BrowserAccessFromTicket(c) {
-		return true
-	}
-	c.Redirect(http.StatusFound, toolProxyCleanRequestURI(c))
-	return false
+	httpx.ServeReverseProxy(c, request, tool.Target, c.Param("proxy_path"), prefix, apperr.ErrSandboxToolProxyUnavailable)
 }
 
 func (a sandboxAPI) runCommandTool(c *gin.Context) {
@@ -562,7 +530,7 @@ func (a sandboxAPI) runCommandTool(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req ToolRunRequest
+	var req contracts.SandboxCommandToolRequest
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxToolRunRequestInvalid) {
 		return
 	}
@@ -575,7 +543,7 @@ func (a sandboxAPI) chainDeploy(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req ChainRequest
+	var req contracts.SandboxChainAction
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxDeployRequestInvalid) {
 		return
 	}
@@ -583,13 +551,9 @@ func (a sandboxAPI) chainDeploy(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var out map[string]any
-	var err error
-	if identity.IsSystem {
-		out, err = a.svc.ChainDeploy(c.Request.Context(), contracts.SandboxChainDeployRequest{TenantID: identity.TenantID, SandboxID: id, SourceRef: identity.SourceRef, RuntimeInstance: req.RuntimeInstance, Payload: req.Payload})
-	} else {
-		out, err = a.svc.ChainDeployForOwner(c.Request.Context(), identity.TenantID, identity.AccountID, id, req.RuntimeInstance, req.Payload)
-	}
+	out, err := a.svc.runChainAction(c.Request.Context(), identity, id, chainAction{
+		operation: ChainOperationDeploy, runtimeInstance: req.RuntimeInstance, payload: req.Payload,
+	})
 	httpx.Write(c, out, err)
 }
 
@@ -598,7 +562,7 @@ func (a sandboxAPI) chainSendTx(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req ChainRequest
+	var req contracts.SandboxChainAction
 	if !httpx.BindJSONWithError(c, &req, apperr.ErrSandboxTxRequestInvalid) {
 		return
 	}
@@ -606,13 +570,9 @@ func (a sandboxAPI) chainSendTx(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var out map[string]any
-	var err error
-	if identity.IsSystem {
-		out, err = a.svc.ChainSendTx(c.Request.Context(), contracts.SandboxChainTxRequest{TenantID: identity.TenantID, SandboxID: id, SourceRef: identity.SourceRef, RuntimeInstance: req.RuntimeInstance, Payload: req.Payload})
-	} else {
-		out, err = a.svc.ChainSendTxForOwner(c.Request.Context(), identity.TenantID, identity.AccountID, id, req.RuntimeInstance, req.Payload)
-	}
+	out, err := a.svc.runChainAction(c.Request.Context(), identity, id, chainAction{
+		operation: ChainOperationTransaction, runtimeInstance: req.RuntimeInstance, payload: req.Payload,
+	})
 	httpx.Write(c, out, err)
 }
 
@@ -625,13 +585,9 @@ func (a sandboxAPI) chainQuery(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var out map[string]any
-	var err error
-	if identity.IsSystem {
-		out, err = a.svc.ChainQuery(c.Request.Context(), contracts.SandboxChainQueryRequest{TenantID: identity.TenantID, SandboxID: id, SourceRef: identity.SourceRef, RuntimeInstance: c.Query("runtime_instance"), Target: c.Query("target")})
-	} else {
-		out, err = a.svc.ChainQueryForOwner(c.Request.Context(), identity.TenantID, identity.AccountID, id, c.Query("runtime_instance"), c.Query("target"))
-	}
+	out, err := a.svc.runChainAction(c.Request.Context(), identity, id, chainAction{
+		operation: ChainOperationQuery, runtimeInstance: c.Query("runtime_instance"), target: c.Query("target"),
+	})
 	httpx.Write(c, out, err)
 }
 
@@ -697,13 +653,6 @@ func quotaScopeTenantID(c *gin.Context) (int64, bool) {
 	return httpx.QueryID(c, "tenant_id", true)
 }
 
-type chainRequestIdentity struct {
-	TenantID  int64
-	AccountID int64
-	SourceRef string
-	IsSystem  bool
-}
-
 // currentChainIdentity 解析链能力调用身份,内部服务走 source_ref 边界,用户工作台走 owner 边界。
 func currentChainIdentity(c *gin.Context) (chainRequestIdentity, bool) {
 	id, ok := tenant.FromContext(c.Request.Context())
@@ -732,18 +681,4 @@ func serviceSourceRef(c *gin.Context) (string, bool) {
 	}
 	response.Fail(c, apperr.ErrServiceUnauthorized)
 	return "", false
-}
-
-// toolProxyExternalPrefix 返回浏览器可见的工具代理前缀,用于保持 Web 工具重定向不跳出鉴权入口。
-func toolProxyExternalPrefix(sandboxID int64, toolCode string) string {
-	return "/api/v1/sandbox/sandboxes/" + ids.Format(sandboxID) + "/tools/" + url.PathEscape(strings.TrimSpace(toolCode))
-}
-
-// toolProxyCleanRequestURI 删除浏览器入口短时票据,确保票据不进入上游工具日志或重定向。
-func toolProxyCleanRequestURI(c *gin.Context) string {
-	u := *c.Request.URL
-	query := u.Query()
-	query.Del(auth.BrowserAccessTicketQuery)
-	u.RawQuery = query.Encode()
-	return u.RequestURI()
 }

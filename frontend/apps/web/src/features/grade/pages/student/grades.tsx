@@ -3,35 +3,32 @@
 import { useCallback, useMemo, useState } from 'react'
 import { Download, GraduationCap, MessageSquareWarning } from 'lucide-react'
 import {
-  PAGINATION_DEFAULT_SIZE,
   TranscriptScope,
   GradeAppealStatus,
   type CourseGrade,
   type GradeAppeal,
   type GradeSummary,
   type Semester,
+  type StudentGradePage,
 } from '@chaimir/api-client'
 import {
   Button,
   Callout,
   ChartContainer,
   CompareBarChart,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   FormField,
-  Icon,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  DataPanel,
+  Empty,
+  FilterBar,
+  FilterField,
+  PageSection,
   PageHeader,
   PageScaffold,
   Pagination,
@@ -48,7 +45,7 @@ import { api } from '../../../../app/api'
 import { collectAllPages } from '../../../../utils/allPages'
 import { ResourceError } from '../../../../components/ResourceState'
 import { useSession } from '../../../../components/RoleGuard'
-import { useAsyncResource, useUrlState } from '../../../../hooks'
+import { useAsyncResource, usePagedResource, useUrlState } from '../../../../hooks'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { downloadAttachment } from '../../../../utils/downloadAttachment'
 import { formatGpa, formatScore } from '../../../../utils/formatters'
@@ -56,10 +53,8 @@ import { gradeAppealStatusLabel, transcriptScopeLabel } from '../../../../utils/
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { levelForScore } from '../../gradeLevel'
 
-/** 地址参数:semester 是学期编号(空为全部学期),page 是成绩表页码 */
 const GRADES_QUERY = {
   semester: { defaultValue: '' },
-  page: { defaultValue: '1' },
 } as const
 
 /** 学期筛选里「全部学期」的取值(Select 不接受空串) */
@@ -72,21 +67,15 @@ export default function StudentGradesPage() {
   const { me } = useSession()
   const studentId = me.account.id
   const [query, setQuery] = useUrlState(GRADES_QUERY)
-  const page = /^[1-9]\d*$/.test(query.page) ? Number(query.page) : 1
   const [transcriptOpen, setTranscriptOpen] = useState(false)
   const [appealCourse, setAppealCourse] = useState<CourseGrade>()
 
   const semesters = useAsyncResource(() => api.grade.listSemesters(), [], () => false)
   const history = useAsyncResource(() => api.grade.studentGPA(studentId), [studentId], () => false)
-  const grades = useAsyncResource(
-    () =>
-      api.grade.studentGrades(studentId, {
-        semester: query.semester || undefined,
-        page,
-        size: PAGINATION_DEFAULT_SIZE,
-      }),
-    [page, query.semester, studentId],
-    () => false,
+  const grades = usePagedResource<CourseGrade, StudentGradePage>(
+    (params) => api.grade.studentGrades(studentId, { ...params, semester: query.semester || undefined }),
+    [query.semester, studentId],
+    { urlPageKey: 'page' },
   )
   // 课程名与等级映射:读不到时课程列显示通用名、等级与绩点列显示「—」,不影响分数
   const courses = useAsyncResource(
@@ -172,37 +161,40 @@ export default function StudentGradesPage() {
         loading={grades.status === 'loading' && !summary}
       />
 
-      <section aria-labelledby="course-grades-title" className="mt-8">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-          <h2 id="course-grades-title" className="text-md font-semibold text-ink">
-            课程成绩
-            {summary ? (
-              <span className="ml-2 text-sm font-normal text-ink-sub">
-                {filtered ? '本学期' : '全部'}绩点 {formatGpa(summary.gpa)} · {summary.total_credits} 学分
-              </span>
-            ) : null}
-          </h2>
-          <Select
-            aria-label="按学期筛选"
-            options={semesterOptions}
-            value={query.semester || ALL_SEMESTERS}
-            onValueChange={(value) => setQuery({ semester: value === ALL_SEMESTERS ? '' : value, page: '1' })}
-            className="w-full sm:w-56"
-          />
-        </div>
-
-        {grades.status === 'error' ? (
-          <ResourceError resource={grades} />
-        ) : (summary?.list.length ?? 0) === 0 && grades.status !== 'loading' ? (
-          <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
-            <Icon icon={GraduationCap} size="lg" className="text-ink-faint" />
-            <p className="mt-3 text-md font-semibold text-ink">{filtered ? '这个学期还没有成绩' : '还没有成绩'}</p>
-            <p className="mt-1.5 text-sm text-ink-sub">课程结课并由学校审核通过后,成绩会显示在这里。</p>
-          </div>
-        ) : (
-          <>
+      <PageSection
+        className="mt-8"
+        title="课程成绩"
+        description={summary ? `${filtered ? '本学期' : '全部'}绩点 ${formatGpa(summary.gpa)} · ${summary.total_credits} 学分` : undefined}
+      >
+        <DataPanel
+          label="课程成绩列表"
+          filter={
+            <FilterBar label="课程成绩筛选">
+              <FilterField label="学期" htmlFor="course-grades-semester">
+                <Select
+                  id="course-grades-semester"
+                  options={semesterOptions}
+                  value={query.semester || ALL_SEMESTERS}
+                  onValueChange={(value) => setQuery({ semester: value === ALL_SEMESTERS ? '' : value })}
+                  className="w-full sm:w-56"
+                />
+              </FilterField>
+            </FilterBar>
+          }
+          footer={<Pagination {...grades.pagination} />}
+        >
+          {grades.status === 'error' ? (
+            <ResourceError resource={grades} />
+          ) : (summary?.list.length ?? 0) === 0 && grades.status !== 'loading' ? (
+            <Empty
+              icon={GraduationCap}
+              title={filtered ? '这个学期还没有成绩' : '还没有成绩'}
+              description="课程结课并由学校审核通过后,成绩会显示在这里。"
+            />
+          ) : (
             <Table
               columns={columns}
+              elevated={false}
               data={summary?.list ?? []}
               rowKey={(grade) => grade.course_id}
               loading={grades.status === 'loading' && !summary}
@@ -217,19 +209,9 @@ export default function StudentGradesPage() {
                 }
               }}
             />
-            {summary ? (
-              <div className="mt-4">
-                <Pagination
-                  page={page}
-                  pageSize={summary.size}
-                  total={summary.total}
-                  onPageChange={(next) => setQuery({ page: String(next) })}
-                />
-              </div>
-            ) : null}
-          </>
-        )}
-      </section>
+          )}
+        </DataPanel>
+      </PageSection>
 
       <TranscriptModal open={transcriptOpen} onOpenChange={setTranscriptOpen} studentId={studentId} semesters={semesters.data ?? []} />
       <AppealDrawer
@@ -319,13 +301,13 @@ function TranscriptModal({
   const [working, setWorking] = useState(false)
   const [actionError, setActionError] = useState<string>()
   const needsSemester = Number(scope) === TranscriptScope.SEMESTER
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     semesterId: needsSemester && !semesterId ? '请选择要生成的学期' : null,
   }))
 
   /** generateAndDownload 生成成绩单后立即取件(一次性授权,经统一文件服务) */
   const generateAndDownload = useCallback(async () => {
-    if (!validate()) return
+    if (!validateSubmit()) return
     setWorking(true)
     setActionError(undefined)
     try {
@@ -342,17 +324,17 @@ function TranscriptModal({
     } finally {
       setWorking(false)
     }
-  }, [needsSemester, onOpenChange, semesterId, studentId, validate])
+  }, [needsSemester, onOpenChange, semesterId, studentId, validateSubmit])
 
   return (
-    <Modal open={open} onOpenChange={(next) => (working ? undefined : onOpenChange(next))}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>生成成绩单</ModalTitle>
-          <ModalDescription>成绩单带学校电子签章,生成后会自动下载。</ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
-          <FormField label="范围" required>
+    <Dialog open={open} onOpenChange={(next) => (working ? undefined : onOpenChange(next))}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>生成成绩单</DialogTitle>
+          <DialogDescription>成绩单带学校电子签章,生成后会自动下载。</DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
+          <FormField group label="范围" required>
             <SegmentedControl
               aria-label="成绩单范围"
               size="sm"
@@ -372,23 +354,22 @@ function TranscriptModal({
                 value={semesterId}
                 placeholder="选择学期"
                 onValueChange={setSemesterId}
-                invalid={Boolean(errors.semesterId)}
                 onBlur={() => validate(['semesterId'])}
               />
             </FormField>
           ) : null}
           {actionError ? <Callout tone="danger">{actionError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" disabled={working} onClick={() => onOpenChange(false)}>
             取消
           </Button>
           <Button variant="primary" leftIcon={Download} loading={working} onClick={() => void generateAndDownload()}>
             生成并下载
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -410,7 +391,7 @@ function AppealDrawer({
   const [reason, setReason] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string>()
-  const { errors, validate } = useFormValidation(() => ({ reason: !reason.trim() ? '请说明申诉理由' : null }))
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({ reason: !reason.trim() ? '请说明申诉理由' : null }))
 
   const close = () => {
     if (submitting) return
@@ -420,7 +401,7 @@ function AppealDrawer({
   }
 
   const submit = useCallback(async () => {
-    if (!grade || !validate()) return
+    if (!grade || !validateSubmit()) return
     setSubmitting(true)
     setSubmitError(undefined)
     try {
@@ -434,16 +415,16 @@ function AppealDrawer({
     } finally {
       setSubmitting(false)
     }
-  }, [grade, onClose, onSubmitted, reason, validate])
+  }, [grade, onClose, onSubmitted, reason, validateSubmit])
 
   return (
-    <Drawer open={grade !== undefined} onOpenChange={(open) => (open ? undefined : close())}>
-      <DrawerContent>
-        <DrawerHeader>
-          <DrawerTitle>申诉成绩</DrawerTitle>
-          <DrawerDescription>任课老师会核查你的成绩,处理结果会显示在这门课的成绩旁,也会发站内通知。</DrawerDescription>
-        </DrawerHeader>
-        <DrawerBody className="flex flex-col gap-4">
+    <Dialog open={grade !== undefined} onOpenChange={(open) => (open ? undefined : close())}>
+      <DialogContent variant="right">
+        <DialogHeader>
+          <DialogTitle>申诉成绩</DialogTitle>
+          <DialogDescription>任课老师会核查你的成绩,处理结果会显示在这门课的成绩旁,也会发站内通知。</DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           {grade ? (
             <div className="rounded-md bg-surface-hover p-4">
               <p className="text-base font-semibold text-ink">{courseName ?? '已结束的课程'}</p>
@@ -464,23 +445,22 @@ function AppealDrawer({
               value={reason}
               rows={6}
               placeholder="例如:第三次作业已按时提交,成绩里显示为缺交"
-              invalid={Boolean(errors.reason)}
               onChange={(event) => setReason(event.target.value)}
               onBlur={() => validate(['reason'])}
             />
           </FormField>
           {submitError ? <Callout tone="danger">{submitError}</Callout> : null}
-        </DrawerBody>
-        <DrawerFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" disabled={submitting} onClick={close}>
             取消
           </Button>
           <Button variant="primary" leftIcon={MessageSquareWarning} loading={submitting} onClick={() => void submit()}>
             提交申诉
           </Button>
-        </DrawerFooter>
-      </DrawerContent>
-    </Drawer>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 

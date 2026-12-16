@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/eventbus"
-	"chaimir/pkg/apperr"
 )
 
 const teachingEventQueue = "teaching-workers"

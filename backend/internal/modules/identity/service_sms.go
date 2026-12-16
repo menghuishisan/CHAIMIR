@@ -9,12 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	platformredis "chaimir/internal/platform/redis"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
 )
 
@@ -101,7 +101,7 @@ func (s *Service) SendSMS(ctx context.Context, req SendSMSRequest) (sendErr erro
 func (s *Service) verifySMSCodeInTx(ctx context.Context, tx TxStore, tenantID int64, phoneHash []byte, scene int16, codeHash []byte) error {
 	row, err := tx.GetSMSCode(ctx, tenantID, phoneHash, scene)
 	if err != nil {
-		if !db.IsNoRows(err) {
+		if !storeerr.IsMissing(err) {
 			return apperr.ErrInternal.WithCause(err)
 		}
 		return apperr.ErrIdentitySMSInvalid
@@ -208,24 +208,13 @@ func (s *Service) ensureTenantAcceptsCredentials(ctx context.Context, tenantID i
 
 // resolveSMSCredentialTenant 根据手机号和可选 tenant_id 定位短信凭证归属租户。
 func (s *Service) resolveSMSCredentialTenant(ctx context.Context, phone string, requestedTenantID int64, multiTenantErr *apperr.Error, mismatchErr *apperr.Error) (int64, error) {
-	phoneHash, err := s.phoneHash(strings.TrimSpace(phone))
+	phoneHash, err := s.phoneHash(phone)
 	if err != nil {
-		return 0, apperr.ErrInternal.WithCause(err)
+		return 0, err
 	}
-	var candidates []LoginCandidate
-	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
-		rows, err := tx.ListAccountsByPhoneHash(ctx, phoneHash)
-		if err != nil {
-			return err
-		}
-		candidates = rows
-		return nil
-	}); err != nil {
-		return 0, apperr.ErrIdentityInvalidCredentials.WithCause(err)
-	}
-	candidates = filterLoginCandidatesForDeployment(candidates, s.deploy)
-	if len(candidates) == 0 {
-		return 0, apperr.ErrIdentityInvalidCredentials
+	candidates, err := s.phoneLoginCandidates(ctx, phoneHash)
+	if err != nil {
+		return 0, err
 	}
 	if requestedTenantID > 0 {
 		for _, candidate := range candidates {

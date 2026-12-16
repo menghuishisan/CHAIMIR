@@ -5,11 +5,10 @@ import (
 	"math"
 	"strings"
 
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
-	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/storeerr"
 )
 
 func simSessionSessionScope(sessionID int64) string {
@@ -31,8 +30,13 @@ func validateBackendAdapterAvailable(compute int16, adapterCode string, registry
 	return nil
 }
 
-// ServeBackendStream 校验会话归属和能力后,把 WebSocket 交给 M4 自有隔离执行适配器。
-func (s *Service) ServeBackendStream(ctx context.Context, conn *ws.Conn, tenantID, accountID, sessionID int64) error {
+type backendStream interface {
+	bind(tenantID, accountID int64, scope string) error
+	read(context.Context) (BackendClientMessage, error)
+	send(BackendStreamMessage) error
+}
+
+func (s *Service) serveBackendStream(ctx context.Context, stream backendStream, tenantID, accountID, sessionID int64) error {
 	var session SessionWithPackage
 	if err := s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
@@ -50,14 +54,12 @@ func (s *Service) ServeBackendStream(ctx context.Context, conn *ws.Conn, tenantI
 	}); err != nil {
 		return err
 	}
-	if s.wsHub != nil {
-		scope := simSessionSessionScope(sessionID)
-		if session.Status == SessionArchived {
-			scope = simReplaySessionScope(sessionID)
-		}
-		if err := conn.BindSession(ctx, ws.SessionKey{TenantID: tenantID, AccountID: accountID, Scope: scope}); err != nil {
-			return apperr.ErrSimBackendComputeUnavailable.WithCause(err)
-		}
+	scope := simSessionSessionScope(sessionID)
+	if session.Status == SessionArchived {
+		scope = simReplaySessionScope(sessionID)
+	}
+	if err := stream.bind(tenantID, accountID, scope); err != nil {
+		return apperr.ErrSimBackendComputeUnavailable.WithCause(err)
 	}
 	if session.Compute != ComputeIsolated || (session.Status != SessionAvailable && session.Status != SessionArchived) || strings.TrimSpace(session.BackendAdapter) == "" {
 		return apperr.ErrSimBackendComputeUnavailable
@@ -70,7 +72,7 @@ func (s *Service) ServeBackendStream(ctx context.Context, conn *ws.Conn, tenantI
 	if err != nil {
 		return err
 	}
-	guarded := &backendValidatedConn{svc: s, conn: conn, session: session, tenantID: tenantID, accountID: accountID}
+	guarded := &backendValidatedConn{svc: s, stream: stream, session: session, tenantID: tenantID, accountID: accountID}
 	if err := adapter.Serve(ctx, session, bundle, guarded); err != nil {
 		return apperr.ErrSimBackendComputeUnavailable.WithCause(err)
 	}
@@ -79,7 +81,7 @@ func (s *Service) ServeBackendStream(ctx context.Context, conn *ws.Conn, tenantI
 
 type backendValidatedConn struct {
 	svc       *Service
-	conn      *ws.Conn
+	stream    backendStream
 	session   SessionWithPackage
 	tenantID  int64
 	accountID int64
@@ -121,8 +123,8 @@ func (c *backendValidatedConn) authorizeExecution(ctx context.Context, session S
 
 // ReadCommand 复核当前访问权并校验命令；执行成功后才允许登记，避免污染回放。
 func (c *backendValidatedConn) ReadCommand(ctx context.Context) (BackendCommand, error) {
-	var message BackendClientMessage
-	if err := c.conn.ReadJSONContext(ctx, &message); err != nil {
+	message, err := c.stream.read(ctx)
+	if err != nil {
 		return BackendCommand{}, err
 	}
 	if err := c.svc.store.TenantTx(ctx, c.tenantID, func(ctx context.Context, tx TxStore) error {
@@ -190,7 +192,7 @@ func (c *backendValidatedConn) SendFrame(ctx context.Context, message BackendStr
 	}
 	message.ReadOnly = c.session.Status == SessionArchived
 	c.tick = message.Snapshot.Tick
-	return c.conn.SendJSON(message)
+	return c.stream.send(message)
 }
 
 func (c *backendValidatedConn) persist(ctx context.Context, event BackendEvent) (Action, error) {
@@ -198,7 +200,7 @@ func (c *backendValidatedConn) persist(ctx context.Context, event BackendEvent) 
 		return Action{}, apperr.ErrSimSessionStateInvalid
 	}
 	var out Action
-	atTick, tickOK := intx.Int64ToInt32(c.tick)
+	atTick, tickOK := intx.Int32(c.tick)
 	if !tickOK || atTick < 0 {
 		return Action{}, apperr.ErrSimActionSeqInvalid
 	}
@@ -214,11 +216,11 @@ func (c *backendValidatedConn) persist(ctx context.Context, event BackendEvent) 
 			return err
 		}
 		last, err := tx.GetLastAction(ctx, c.tenantID, c.session.ID)
-		if err != nil && !db.IsNoRows(err) {
+		if err != nil && !storeerr.IsMissing(err) {
 			return apperr.ErrSimActionSeqInvalid.WithCause(err)
 		}
 		lastSeq := int32(0)
-		if !db.IsNoRows(err) {
+		if !storeerr.IsMissing(err) {
 			lastSeq = last.Seq
 		}
 		if lastSeq != c.lastSeq || lastSeq == math.MaxInt32 || atTick < last.AtTick {

@@ -1,9 +1,3 @@
-/**
- * Pagination:分页控件(§5.1 / §6.5.4 跨族元件规则)。
- * 上一页/下一页 + 窗口化页码(首末页常显、中间省略),当前页玉实底;右侧展示总条数。
- * 总页数 ≤1 时只渲染总条数、不渲染翻页控件(§6.5.4)——
- * 一页装得下时页码是噪声,但「一共多少条」仍是有效信息。
- */
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { Icon } from "../../lib/icon";
@@ -15,7 +9,9 @@ export interface PaginationProps {
   /** 总记录数(非总页数);undefined 表示尚未取得当前查询的总数。 */
   total: number | undefined;
   onPageChange: (page: number) => void;
+  label?: string;
   className?: string;
+  onDark?: boolean;
 }
 
 /** 省略号占位:左右两侧最多各一个,用不同标记保证 React key 稳定 */
@@ -42,68 +38,54 @@ function buildPageItems(page: number, totalPages: number): PageItem[] {
   return items;
 }
 
-/** 页码/翻页按钮共用的基础类:固定高度、可按压、焦点环、禁用态、命中区扩到 44×44(hit-target) */
 const BUTTON_BASE =
-  "hit-target inline-flex h-8 min-w-8 items-center justify-center rounded-md px-1 text-sm tabular-nums pressable focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50 disabled:pointer-events-none";
+  "inline-flex h-8 min-w-8 pointer-coarse:min-h-11 pointer-coarse:min-w-11 items-center justify-center rounded-md px-1 text-sm tabular-nums pressable aria-disabled:opacity-50";
 
-/** Pagination 分页控件:总数未知时不给翻页操作,页码过多时折叠 */
-export function Pagination({ page, pageSize, total, onPageChange, className }: PaginationProps) {
-  // 未知数量独立于成功空结果,也不根据上一次查询的页数提供翻页操作。
-  if (total === undefined) {
-    return (
-      <p className={cn("flex items-center justify-end text-sm text-ink-sub tabular-nums", className)}>
-        共 — 条
-      </p>
-    );
-  }
-
-  // pageSize 防御:<=0 或小数会算出 Infinity/NaN 页,先夹到至少 1 的整数
-  const safePageSize = Math.max(1, Math.floor(pageSize));
-  // 至少 1 页:total 为 0 时也按 1 页算,分支走下方的「只给总条数」
-  const totalPages = Math.max(1, Math.ceil(total / safePageSize));
-
-  // 总页数 ≤1:不渲染翻页控件(§6.5.4)。此时页码只有一个「1」,前后箭头都是禁用态,
-  // 三个控件加起来不提供任何可用操作;总条数保留,它回答的是「一共多少条」而非「怎么翻页」。
+export function Pagination({ page, pageSize, total, onPageChange, label = "分页", className, onDark = false }: PaginationProps) {
+  const totalPages = total === undefined ? 1 : Math.max(1, Math.ceil(total / pageSize));
+  const count = `共 ${total ?? "—"} 条`;
+  const tone = onDark ? "text-on-dark-sub" : "text-ink-sub";
   if (totalPages <= 1) {
-    return (
-      <p className={cn("flex items-center justify-end text-sm text-ink-sub tabular-nums", className)}>
-        共 {total} 条
-      </p>
-    );
+    return <p className={cn("text-right text-sm tabular-nums", tone, className)}>{count}</p>;
   }
 
-  const items = buildPageItems(page, totalPages);
+  const previous = Math.min(page - 1, totalPages);
+  const next = page + 1;
+  const arrowClass = cn(
+    BUTTON_BASE,
+    tone,
+    onDark ? "aria-[disabled=false]:hover:bg-dark-surface" : "aria-[disabled=false]:hover:bg-surface-hover",
+  );
+  const enabledClass = onDark
+    ? "text-on-dark-sub hover:bg-dark-surface hover:text-on-dark"
+    : "text-ink-sub hover:bg-surface-hover hover:text-ink";
 
   return (
-    <nav aria-label="分页" className={cn("flex flex-wrap items-center gap-1", className)}>
+    <nav aria-label={label} className={cn("flex flex-wrap items-center gap-1", className)}>
+      {/* Native disabled would blur the focused arrow as soon as the edge page is selected. */}
       <button
         type="button"
         aria-label="上一页"
-        disabled={page <= 1}
-        onClick={() => onPageChange(page - 1)}
-        className={cn(BUTTON_BASE, "text-ink-sub hover:bg-surface-hover hover:text-ink")}
+        aria-disabled={previous < 1}
+        tabIndex={previous < 1 ? -1 : undefined}
+        onClick={previous >= 1 ? () => onPageChange(previous) : undefined}
+        className={arrowClass}
       >
         <Icon icon={ChevronLeft} size="sm" />
       </button>
-      {items.map((item) =>
+      {buildPageItems(Math.min(page, totalPages), totalPages).map((item) =>
         typeof item === "number" ? (
           <button
             key={item}
             type="button"
             aria-current={item === page ? "page" : undefined}
-            onClick={() => onPageChange(item)}
-            className={cn(
-              BUTTON_BASE,
-              item === page
-                ? "bg-primary text-on-solid"
-                : "text-ink-sub hover:bg-surface-hover hover:text-ink",
-            )}
+            onClick={item === page ? undefined : () => onPageChange(item)}
+            className={cn(BUTTON_BASE, item === page ? "bg-primary text-on-solid" : enabledClass)}
           >
             {item}
           </button>
         ) : (
-          // 省略号仅视觉提示,读屏跳过
-          <span key={item} aria-hidden="true" className="px-1 text-sm text-ink-faint">
+          <span key={item} aria-hidden="true" className={cn("px-1 text-sm", tone)}>
             …
           </span>
         ),
@@ -111,13 +93,14 @@ export function Pagination({ page, pageSize, total, onPageChange, className }: P
       <button
         type="button"
         aria-label="下一页"
-        disabled={page >= totalPages}
-        onClick={() => onPageChange(page + 1)}
-        className={cn(BUTTON_BASE, "text-ink-sub hover:bg-surface-hover hover:text-ink")}
+        aria-disabled={next > totalPages}
+        tabIndex={next > totalPages ? -1 : undefined}
+        onClick={next <= totalPages ? () => onPageChange(next) : undefined}
+        className={arrowClass}
       >
         <Icon icon={ChevronRight} size="sm" />
       </button>
-      <span className="ml-auto pl-3 text-sm text-ink-sub tabular-nums">共 {total} 条</span>
+      <span className={cn("ml-auto pl-3 text-sm tabular-nums", tone)}>{count}</span>
     </nav>
   );
 }

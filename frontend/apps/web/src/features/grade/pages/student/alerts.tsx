@@ -54,18 +54,14 @@ export default function StudentAlertsPage() {
     [acknowledged, pending],
   )
 
-  const loading = pending.status === 'loading' && !pending.data
-  const pendingList = pending.data?.list ?? []
-  const acknowledgedTotal = acknowledged.total ?? 0
+  const acknowledgedTotal = acknowledged.pagination.total ?? 0
+  const acknowledgedOpen = acknowledgedTotal > 0 && showAcknowledged
   const nothing = pending.status === 'empty' && acknowledged.status === 'empty'
 
   return (
     <PageScaffold>
       <div className="max-w-3xl">
-        <PageHeader
-          title="学业预警"
-          meta={pending.total !== undefined && pending.total > 0 ? [{ value: `${pending.total} 条待确认` }] : undefined}
-        />
+        <PageHeader title="学业预警" />
 
         {actionError ? (
           <Callout tone="danger" className="mb-4">
@@ -73,17 +69,7 @@ export default function StudentAlertsPage() {
           </Callout>
         ) : null}
 
-        {acknowledged.status === 'error' ? (
-          <ResourceError resource={acknowledged} />
-        ) : null}
-
-        {pending.status === 'error' ? (
-          <ResourceError resource={pending} />
-        ) : loading ? (
-          <div aria-busy="true" className="flex flex-col gap-4">
-            <Skeleton variant="block" />
-          </div>
-        ) : nothing ? (
+        {nothing ? (
           <div className="flex flex-col items-center rounded-lg bg-surface px-6 py-14 text-center shadow-xs">
             <Icon icon={ShieldCheck} size="lg" className="text-primary" />
             <p className="mt-3 text-md font-semibold text-ink">目前没有学业预警</p>
@@ -91,10 +77,19 @@ export default function StudentAlertsPage() {
           </div>
         ) : (
           <div className="flex flex-col gap-4">
-            {pendingList.length > 0 ? (
+            {pending.status === 'error' ? (
+              <ResourceError resource={pending} />
+            ) : pending.status === 'loading' ? (
+              <div aria-busy="true"><Skeleton variant="block" /></div>
+            ) : pending.status === 'empty' ? (
+              <p className="flex items-center gap-2 text-sm text-ink-sub">
+                <Icon icon={ShieldCheck} size="sm" className="text-primary" />
+                没有待确认的预警。
+              </p>
+            ) : (
               <>
                 <GuidanceCard />
-                {pendingList.map((warning) => (
+                {pending.data?.list.map((warning) => (
                   <WarningCard
                     key={warning.student_id + ':' + warning.semester_id + ':' + warning.type}
                     warning={warning}
@@ -103,38 +98,33 @@ export default function StudentAlertsPage() {
                     onAck={() => void ackWarning(warning)}
                   />
                 ))}
-                <Pagination page={pending.page} pageSize={pending.pageSize} total={pending.total} onPageChange={pending.setPage} />
               </>
-            ) : (
-              <p className="flex items-center gap-2 text-sm text-ink-sub">
-                <Icon icon={ShieldCheck} size="sm" className="text-primary" />
-                没有待确认的预警。
-              </p>
             )}
+            {pending.pagination.total ? <Pagination {...pending.pagination} label="待确认预警分页" /> : null}
 
+            {acknowledged.status === 'error' && !acknowledgedOpen ? <ResourceError resource={acknowledged} /> : null}
             {acknowledgedTotal > 0 ? (
               <section aria-labelledby="acknowledged-title" className="mt-4">
                 <button
                   type="button"
                   id="acknowledged-title"
-                  aria-expanded={showAcknowledged}
+                  aria-expanded={acknowledgedOpen}
                   onClick={() => setShowAcknowledged((value) => !value)}
-                  className="flex items-center gap-1.5 rounded-md text-sm font-medium text-ink-sub hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+                  className="flex items-center gap-1.5 rounded-md text-sm font-medium text-ink-sub hover:text-ink"
                 >
-                  <Icon icon={ChevronDown} size="sm" className={cn('transition-transform duration-fast', showAcknowledged ? '' : '-rotate-90')} />
-                  已确认({acknowledgedTotal})
+                  <Icon icon={ChevronDown} size="sm" className={cn('transition-transform duration-fast', acknowledgedOpen ? '' : '-rotate-90')} />
+                  {acknowledgedOpen ? '已确认' : `已确认（${acknowledgedTotal}）`}
                 </button>
-                {showAcknowledged ? (
+                {acknowledgedOpen ? (
                   <div className="mt-3 flex flex-col gap-3">
-                    {(acknowledged.data?.list ?? []).map((warning) => (
+                    {acknowledged.status === 'loading' ? (
+                      <div aria-busy="true"><Skeleton variant="block" /></div>
+                    ) : acknowledged.status === 'error' ? (
+                      <ResourceError resource={acknowledged} />
+                    ) : acknowledged.data?.list.map((warning) => (
                       <WarningCard key={warning.student_id + ':' + warning.semester_id + ':' + warning.type} warning={warning} semester={semesterName.get(warning.semester_id)} />
                     ))}
-                    <Pagination
-                      page={acknowledged.page}
-                      pageSize={acknowledged.pageSize}
-                      total={acknowledged.total}
-                      onPageChange={acknowledged.setPage}
-                    />
+                    <Pagination {...acknowledged.pagination} label="已确认预警分页" />
                   </div>
                 ) : null}
               </section>

@@ -25,8 +25,8 @@ import {
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
-import { AppStatusScreen } from '../../../../components/AppStatusScreen'
-import { ResourceError } from '../../../../components/ResourceState'
+import { ImmersiveStatusScreen } from '../../../../layouts/immersive/ImmersiveStatusScreen'
+import { ResourceError, ResourceRetry } from '../../../../components/ResourceState'
 import { useAsyncResource, usePagedResource } from '../../../../hooks'
 import type { AsyncResourceState } from '../../../../hooks/useAsyncResource'
 import { useImmersive } from '../../../../layouts/immersive/context'
@@ -46,7 +46,6 @@ import { CONTEST_LADDER_PREVIEW_SIZE } from '../../queryLimits'
 /** StudentContestReplayPage 加载本队回放时间窗与当前榜单。 */
 export default function StudentContestReplayPage() {
   const { contestId = '' } = useParams<{ contestId: string }>()
-  const { exit } = useImmersive()
 
   const replay = usePagedResource<BattleReplayWindowItem, BattleReplayWindow>(
     (params) => api.contest.getBattleReplayWindow(contestId, params),
@@ -63,77 +62,67 @@ export default function StudentContestReplayPage() {
     () => false
   )
 
+  let content: ReactNode
   if (replay.status === 'loading') {
-    return (
-      <AppStatusScreen icon={LoaderCircle} spinning title="正在取回对局记录" fullScreen={false} />
+    content = (
+      <ImmersiveStatusScreen icon={LoaderCircle} spinning title="正在取回对局记录" />
     )
-  }
-
-  if (replay.status === 'error') {
-    return (
-      <AppStatusScreen
+  } else if (replay.status === 'error') {
+    content = (
+      <ImmersiveStatusScreen
         icon={TriangleAlert}
         tone="danger"
         title="对局记录暂时读不到"
         description="对局记录加载失败,请重新加载后再试。"
         traceId={replay.error?.traceId}
-        fullScreen={false}
-        actions={
-          <>
-            <Button variant="on-dark" onClick={replay.reload}>
-              重新加载
-            </Button>
-            <Button variant="on-dark" onClick={exit}>
-              返回竞赛详情
-            </Button>
-          </>
-        }
+        actions={<ResourceRetry resource={replay} variant="on-dark" />}
       />
     )
-  }
-
-  if (replay.status === 'empty' || !replay.data) {
-    return (
-      <AppStatusScreen
+  } else if (replay.status === 'empty' || !replay.data) {
+    content = (
+      <ImmersiveStatusScreen
         icon={Swords}
         title="还没有对局"
         description="提交参战物后平台会自动匹配对手,打完的对局会出现在这条时间轴上。"
-        fullScreen={false}
-        actions={
-          <Button variant="on-dark" onClick={exit}>
-            返回竞赛详情
-          </Button>
-        }
+      />
+    )
+  } else {
+    content = (
+      <Rewinder
+        key={replay.data.page}
+        window={replay.data}
+        ladder={<LadderSection resource={ladder} pending={replay.data.pending} />}
+        onPageChange={replay.pagination.onPageChange}
       />
     )
   }
 
   return (
-    <Rewinder
-      key={replay.page}
-      window={replay.data}
-      ladder={<LadderSection resource={ladder} pending={replay.data.pending} />}
-      page={replay.page}
-      pageSize={replay.pageSize}
-      onPageChange={replay.setPage}
-    />
+    <>
+      {content}
+      {replay.pagination.total !== undefined && replay.pagination.total > replay.pagination.pageSize && (
+        <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-dark-line bg-dark-bg px-4 py-2">
+          <span className="text-xs text-on-dark-faint">历史窗口</span>
+          <Pagination {...replay.pagination} onDark />
+        </div>
+      )}
+    </>
   )
 }
 
 interface RewinderProps {
   window: BattleReplayWindow
   ladder: ReactNode
-  page: number
-  pageSize: number
   onPageChange: (page: number) => void
 }
 
 /** Rewinder 按游标展示历史战绩和选定对局的轨迹。 */
-function Rewinder({ window, ladder, page, pageSize, onPageChange }: RewinderProps) {
+function Rewinder({ window, ladder, onPageChange }: RewinderProps) {
   const { title, exit } = useImmersive()
 
-  const timeline = window.list
-  const timelineStart = (page - 1) * pageSize
+  const { list: timeline, page, size, total } = window
+  const lastPage = Math.max(1, Math.ceil(total / size))
+  const timelineStart = (page - 1) * size
 
   // 游标为零时显示当前窗口之前的检查点。
   const [cursor, setCursor] = useState(timeline.length)
@@ -336,11 +325,8 @@ function Rewinder({ window, ladder, page, pageSize, onPageChange }: RewinderProp
               variant="on-dark"
               size="sm"
               leftIcon={History}
-              disabled={
-                cursor >= timeline.length && page >= Math.max(1, Math.ceil(window.total / pageSize))
-              }
+              disabled={cursor >= timeline.length && page === lastPage}
               onClick={() => {
-                const lastPage = Math.max(1, Math.ceil(window.total / pageSize))
                 if (page !== lastPage) {
                   onPageChange(lastPage)
                   return
@@ -350,15 +336,6 @@ function Rewinder({ window, ladder, page, pageSize, onPageChange }: RewinderProp
             >
               回到最新
             </Button>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="text-xs text-on-dark-faint">历史窗口</span>
-            <Pagination
-              page={page}
-              pageSize={pageSize}
-              total={window.total}
-              onPageChange={onPageChange}
-            />
           </div>
         </div>
       }
@@ -613,7 +590,7 @@ function TimelineStage({
                   onClick={() => onCursorChange(index + 1)}
                   aria-label={`回溯到第 ${item.sequence} 局${anchored ? ',这一局攻方得手' : ''}`}
                   className={
-                    'hit-target relative rounded-md border px-2 py-1 font-mono text-xs tabular-nums focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2 ' +
+                    'hit-target relative rounded-md border px-2 py-1 font-mono text-xs tabular-nums focus-visible:-outline-offset-2 ' +
                     outcomeClass(outcome, reached)
                   }
                 >

@@ -77,6 +77,7 @@ export enum SandboxToolStatus {
   READY = 1,
   STARTING = 2,
   FAILED = 3,
+  UNKNOWN = 4,
 }
 
 /** SandboxChainOperation 是运行时能力声明使用的公开链操作值。 */

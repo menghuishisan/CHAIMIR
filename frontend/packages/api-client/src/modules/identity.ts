@@ -196,7 +196,7 @@ export class IdentityApi {
    * 查询当前租户账号列表，供学校管理员按状态、角色、班级和关键词筛选。
    */
   async getAccounts(params?: {
-    status?: AccountStatus
+    status?: Exclude<AccountStatus, AccountStatus.CANCELLED>
     /** 基础身份筛选:与后端 /accounts 的 role 参数一致,不是 RBAC 角色编号。 */
     role?: BaseIdentity
     class_id?: string

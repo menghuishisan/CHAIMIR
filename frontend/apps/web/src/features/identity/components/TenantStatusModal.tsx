@@ -11,17 +11,18 @@ import {
   Callout,
   FormField,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   SegmentedControl,
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../app/api'
+import { localDateInputRange, toDateInputValue } from '../../../utils/dateInput'
 import { tenantStatusLabel } from '../../../utils/labels/identity'
 import { userFacingErrorMessage } from '../../../utils/userFacingError'
 import { TENANT_STATUSES } from '../options'
@@ -35,15 +36,6 @@ const STATUS_CONSEQUENCE: Record<TenantStatus, string> = {
     '会立即影响该校师生登录,效果与停用相同,原因记为服务期结束。续期时改回正常并延长到期日。',
 }
 
-/** localDay 把接口时间换成日期控件需要的本地 YYYY-MM-DD */
-function localDay(value: string | undefined): string {
-  if (!value) return ''
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return ''
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-}
-
 export interface TenantStatusModalProps {
   tenant: Tenant
   onClose: () => void
@@ -54,25 +46,31 @@ export interface TenantStatusModalProps {
 /** TenantStatusModal 选择状态与到期日,写明后果后保存 */
 export function TenantStatusModal({ tenant, onClose, onSaved }: TenantStatusModalProps) {
   const [status, setStatus] = useState(String(tenant.status))
-  const [expireDay, setExpireDay] = useState(localDay(tenant.expire_at))
+  const currentExpiryDay = toDateInputValue(tenant.expire_at)
+  const [expireDay, setExpireDay] = useState(currentExpiryDay)
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
 
   const next = Number(status) as TenantStatus
   const blocking = next !== TenantStatus.ACTIVE
-  const unchanged = next === tenant.status && expireDay === localDay(tenant.expire_at)
+  const unchanged = next === tenant.status && expireDay === currentExpiryDay
   // 正常状态配一个已过去的到期日,保存后依然登录不了 —— 先挡住
-  const today = localDay(new Date().toISOString())
+  const today = toDateInputValue(new Date())
   const pastExpiry = next === TenantStatus.ACTIVE && expireDay !== '' && expireDay < today
 
-  /** submit 保存状态与到期日;到期日取所选那天的 23:59:59(本地时间) */
+  const expiry = localDateInputRange(expireDay)
+  const expiryError = expireDay && !expiry
+    ? '请选择有效的服务到期日'
+    : pastExpiry ? '这个日期已经过去,保存后该校仍然无法登录;续期请选今天或之后' : undefined
+
+  /** 到期时刻沿用整秒精度。 */
   const submit = async () => {
     setFormError(undefined)
     setWorking(true)
     try {
       const saved = await api.identity.updateTenant(tenant.id, {
         status: next,
-        expire_at: expireDay ? new Date(`${expireDay}T23:59:59`).toISOString() : undefined,
+        expire_at: expiry?.end.replace('.999Z', 'Z'),
       })
       toast.success(`已更新「${tenant.display_name || tenant.name}」的状态`)
       onSaved(saved)
@@ -84,16 +82,16 @@ export function TenantStatusModal({ tenant, onClose, onSaved }: TenantStatusModa
   }
 
   return (
-    <Modal open onOpenChange={(open) => !open && !working && onClose()}>
-      <ModalContent size="md">
-        <ModalHeader>
-          <ModalTitle>调整状态</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent size="md">
+        <DialogHeader>
+          <DialogTitle>调整状态</DialogTitle>
+          <DialogDescription>
             {tenant.display_name || tenant.name},当前{tenantStatusLabel(tenant.status)}。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
-          <FormField label="状态" required>
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-4">
+          <FormField group label="状态" required>
             <SegmentedControl
               aria-label="学校状态"
               options={TENANT_STATUSES.map((item) => ({
@@ -108,25 +106,20 @@ export function TenantStatusModal({ tenant, onClose, onSaved }: TenantStatusModa
             label="服务到期日"
             htmlFor="tenant-expire"
             helper="留空表示长期有效。到了这一天的 23:59 之后,该校师生无法登录"
-            error={
-              pastExpiry
-                ? '这个日期已经过去,保存后该校仍然无法登录;续期请选今天以后的日期'
-                : undefined
-            }
+            error={expiryError}
           >
             <Input
               id="tenant-expire"
               type="date"
               value={expireDay}
-              invalid={pastExpiry}
               onChange={(event) => setExpireDay(event.target.value)}
               className="sm:w-48"
             />
           </FormField>
           <Callout tone={blocking ? 'warning' : 'info'}>{STATUS_CONSEQUENCE[next]}</Callout>
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={working}>
             取消
           </Button>
@@ -134,13 +127,13 @@ export function TenantStatusModal({ tenant, onClose, onSaved }: TenantStatusModa
             variant={blocking ? 'danger' : 'primary'}
             leftIcon={blocking ? CircleSlash : ShieldCheck}
             loading={working}
-            disabled={unchanged || pastExpiry}
+            disabled={unchanged || Boolean(expiryError)}
             onClick={() => void submit()}
           >
             {blocking ? `确认${tenantStatusLabel(next)}` : '保存'}
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

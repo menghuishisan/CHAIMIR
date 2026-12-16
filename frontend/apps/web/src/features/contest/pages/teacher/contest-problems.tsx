@@ -17,13 +17,13 @@ import {
   DescriptionList,
   FormField,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageSection,
   SegmentedControl,
   Table,
@@ -57,15 +57,16 @@ export function ContestProblems({ contest, problems, readOnly = false }: Contest
     {
       key: 'title',
       header: '赛题',
+      primary: true,
       render: (problem) => (
-        <div className="min-w-0">
-          <div className="truncate font-medium text-ink">
+        <span className="block min-w-0">
+          <span className="block truncate font-medium text-ink">
             {problem.title || `第 ${problem.seq} 题`}
-          </div>
-          <div className="truncate font-mono text-xs text-ink-sub">
+          </span>
+          <span className="block truncate font-mono text-xs text-ink-sub">
             {problem.item_code} · {problem.item_version}
-          </div>
-        </div>
+          </span>
+        </span>
       ),
     },
     { key: 'score', header: '分值', align: 'right', mono: true },
@@ -92,19 +93,6 @@ export function ContestProblems({ contest, problems, readOnly = false }: Contest
           <Badge tone="neutral">解题</Badge>
         ),
     },
-    {
-      key: 'actions',
-      header: '操作',
-      align: 'right',
-      render: (problem) =>
-        readOnly ? (
-          <Badge tone="neutral">只读</Badge>
-        ) : (
-          <Button variant="ghost" size="sm" onClick={() => setModal({ problem })}>
-            编辑
-          </Button>
-        ),
-    },
   ]
 
   return (
@@ -118,6 +106,7 @@ export function ContestProblems({ contest, problems, readOnly = false }: Contest
       actions={
         <div className="flex flex-wrap items-center gap-2">
           <Badge tone="neutral">合计 {totalScore} 分</Badge>
+          {readOnly ? <Badge tone="neutral">只读</Badge> : null}
           {!readOnly ? (
             <Button variant="primary" leftIcon={Plus} onClick={() => setModal({})}>
               添加赛题
@@ -157,11 +146,6 @@ export function ContestProblems({ contest, problems, readOnly = false }: Contest
                   <Badge tone="cinnabar">{battleRuleLabel(item.battle_rule)}</Badge>
                 ) : (
                   <Badge tone="neutral">解题</Badge>
-                ),
-                action: readOnly ? undefined : (
-                  <Button variant="ghost" size="sm" onClick={() => setModal({ problem: item })}>
-                    编辑
-                  </Button>
                 ),
               })}
             />
@@ -209,7 +193,7 @@ function ProblemFormModal({ contest, problem, nextSeq, onClose, onSaved }: Probl
   const [formError, setFormError] = useState<string>()
   const [submitting, setSubmitting] = useState(false)
   const useDynamicScore = !isBattle && dynamicEnabled
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     item: itemRef === '' ? '请选择这道赛题引用的题目' : null,
     score: Number.isInteger(Number(score)) && Number(score) > 0
       ? null : '分值需要是大于 0 的整数',
@@ -232,7 +216,7 @@ function ProblemFormModal({ contest, problem, nextSeq, onClose, onSaved }: Probl
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (submitting || !validate()) return
+      if (submitting || !validateSubmit()) return
       const scoreValue = Number(score)
       const seqValue = Number(seq)
 
@@ -274,23 +258,23 @@ function ProblemFormModal({ contest, problem, nextSeq, onClose, onSaved }: Probl
       score,
       seq,
       submitting,
-      validate,
+      validateSubmit,
     ]
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="xl">
-        <ModalHeader>
-          <ModalTitle>{editing ? '编辑赛题' : '添加赛题'}</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="xl">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑赛题' : '添加赛题'}</DialogTitle>
+          <DialogDescription>
             {isBattle
               ? '对抗题的题目提供背景与判定标准,执行环境决定参战程序在什么链与工具链上运行。'
               : '题目从题库里选并锁定版本,之后题库改动不影响已开赛的赛题。'}
-          </ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField
               label="引用题目"
               htmlFor="problem-item"
@@ -303,7 +287,6 @@ function ProblemFormModal({ contest, problem, nextSeq, onClose, onSaved }: Probl
                 label="引用题目"
                 value={itemRef === '' ? undefined : { code: itemRef.split('|')[0], version: itemRef.split('|')[1] }}
                 types={itemTypes}
-                invalid={Boolean(errors.item)}
                 disabled={editing}
                 onChange={(item) => setItemRef(`${item.code}|${item.version}`)}
               />
@@ -317,7 +300,6 @@ function ProblemFormModal({ contest, problem, nextSeq, onClose, onSaved }: Probl
                   min="1"
                   step="1"
                   value={score}
-                  invalid={Boolean(errors.score)}
                   onBlur={() => validate(['score'])}
                   onChange={(event) => setScore(event.target.value)}
                 />
@@ -334,7 +316,6 @@ function ProblemFormModal({ contest, problem, nextSeq, onClose, onSaved }: Probl
                   min="1"
                   step="1"
                   value={seq}
-                  invalid={Boolean(errors.seq)}
                   onBlur={() => validate(['seq'])}
                   onChange={(event) => setSeq(event.target.value)}
                 />
@@ -363,7 +344,6 @@ function ProblemFormModal({ contest, problem, nextSeq, onClose, onSaved }: Probl
                         min="1"
                         step="1"
                         value={decay}
-                        invalid={Boolean(errors.decay)}
                         onBlur={() => validate(['decay'])}
                         onChange={(event) => setDecay(event.target.value)}
                       />
@@ -381,7 +361,6 @@ function ProblemFormModal({ contest, problem, nextSeq, onClose, onSaved }: Probl
                         min="1"
                         step="1"
                         value={minScore}
-                        invalid={Boolean(errors.minScore)}
                         onBlur={() => validate(['minScore'])}
                         onChange={(event) => setMinScore(event.target.value)}
                       />
@@ -395,7 +374,7 @@ function ProblemFormModal({ contest, problem, nextSeq, onClose, onSaved }: Probl
 
             {isBattle ? (
               <div className="flex flex-col gap-4 rounded-md bg-surface-hover p-4">
-                <FormField label="对抗规则" required helper="决定这道题怎么判胜负">
+                <FormField group label="对抗规则" required helper="决定这道题怎么判胜负">
                   <SegmentedControl
                     aria-label="对抗规则"
                     options={BATTLE_RULES.map((rule) => ({
@@ -428,17 +407,17 @@ function ProblemFormModal({ contest, problem, nextSeq, onClose, onSaved }: Probl
             ) : null}
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={submitting}>
               {editing ? '保存赛题' : '添加赛题'}
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }

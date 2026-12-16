@@ -11,22 +11,21 @@ import {
 import {
   Button,
   Callout,
-  Checkbox,
   FormField,
   Input,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   SegmentedControl,
   Select,
   toast,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
-import { FormGroup } from '../../../../components/FormGroup'
+import { RuntimeFormGroup } from '../../components/RuntimeFormGroup'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { CommandArgvFields } from '../../components/CommandArgvFields'
 import { runtimeStatusLabel } from '../../../../utils/labels/sandbox'
@@ -65,30 +64,6 @@ const ADAPTER_LEVELS = [
 ] as const
 
 const SUBMITTABLE_STATUSES = [RuntimeStatus.ONBOARDING, RuntimeStatus.DISABLED] as const
-const WORKSPACE_OP_KEYS = [
-  'read_file',
-  'write_file',
-  'list_files',
-  'pack_tar',
-  'unpack_tar',
-  'run_script',
-  'terminal',
-  'selftest',
-  'clean_workspace',
-] as const
-type WorkspaceOpKey = (typeof WORKSPACE_OP_KEYS)[number]
-const WORKSPACE_OP_LABELS: Record<WorkspaceOpKey, string> = {
-  read_file: '读文件',
-  write_file: '写文件',
-  list_files: '列目录',
-  pack_tar: '打包工作区',
-  unpack_tar: '解包到工作区',
-  run_script: '执行脚本',
-  terminal: '打开终端',
-  selftest: '自检',
-  clean_workspace: '开放前清理工作区',
-}
-
 interface PortState {
   clientId: string
   name: string
@@ -102,7 +77,6 @@ interface SidecarState {
   name: string
   imageUrl: string
   prepullCommand: string[]
-  prepullHold: boolean
   command: string[]
   access: RuntimeContainerAccess
   raw?: Record<string, unknown>
@@ -125,25 +99,16 @@ interface FormSpec {
   baseSpec: Record<string, unknown>
   workspaceDir: string
   containerName: string
-  imageUrl: string
+  prepullCommand: string[]
   containerAccess: RuntimeContainerAccess
   ports: PortState[]
   sidecars: SidecarState[]
   volumes: VolumeState[]
-  workspaceOps: Record<WorkspaceOpKey, string[]>
-  workspaceExecTarget: string
-  scriptExecTarget: string
-  privateArchive: { execTarget: string; unpackTar: string[] }
   resetStrategy: string
   capabilities: Record<'deploy' | 'tx' | 'query' | 'reset', CapabilityState>
   protocolSelftest: string[]
 }
 
-const emptyWorkspaceOps = (): Record<WorkspaceOpKey, string[]> =>
-  Object.fromEntries(WORKSPACE_OP_KEYS.map((key) => [key, ['']])) as Record<
-    WorkspaceOpKey,
-    string[]
-  >
 const capabilityKeys = ['deploy', 'tx', 'query', 'reset'] as const
 
 function hasCapabilityInput(item: CapabilityState) {
@@ -163,10 +128,7 @@ function readFormSpec(runtime?: SandboxRuntime): FormSpec {
   const ports = Array.isArray(container.ports) ? container.ports : []
   const sidecars = Array.isArray(spec.infra_sidecars) ? spec.infra_sidecars : []
   const volumes = Array.isArray(spec.volume_domains) ? spec.volume_domains : []
-  const ops = recordOrEmpty(spec.workspace_ops)
   const capability = recordOrEmpty(spec.capability_commands)
-  const workspaceOps = emptyWorkspaceOps()
-  for (const key of WORKSPACE_OP_KEYS) workspaceOps[key] = stringArray(ops[key])
   const capabilities = emptyCapabilities()
   for (const key of capabilityKeys) {
     const item = recordOrEmpty(capability[key])
@@ -180,7 +142,7 @@ function readFormSpec(runtime?: SandboxRuntime): FormSpec {
     baseSpec: spec,
     workspaceDir: stringValue(spec.workspace_dir) || '/workspace',
     containerName: stringValue(container.name),
-    imageUrl: stringValue(container.image_url),
+    prepullCommand: stringArray(container.prepull_command),
     containerAccess: readRuntimeContainerAccess(container),
     ports: ports.map((item) => {
       const port = recordOrEmpty(item)
@@ -200,7 +162,6 @@ function readFormSpec(runtime?: SandboxRuntime): FormSpec {
         name: stringValue(sidecar.name),
         imageUrl: stringValue(sidecar.image_url),
         prepullCommand: stringArray(sidecar.prepull_command),
-        prepullHold: sidecar.prepull_hold === true,
         command: stringArray(sidecar.command),
         access: readRuntimeContainerAccess(sidecar),
         raw: sidecar,
@@ -218,13 +179,6 @@ function readFormSpec(runtime?: SandboxRuntime): FormSpec {
         raw: volume,
       }
     }),
-    workspaceOps,
-    workspaceExecTarget: stringValue(ops.exec_target),
-    scriptExecTarget: stringValue(ops.script_exec_target),
-    privateArchive: {
-      execTarget: stringValue(recordOrEmpty(spec.private_archive_ops).exec_target),
-      unpackTar: stringArray(recordOrEmpty(spec.private_archive_ops).unpack_tar),
-    },
     resetStrategy: stringValue(capability.reset_strategy),
     capabilities,
     protocolSelftest: stringArray(spec.protocol_selftest),
@@ -247,7 +201,7 @@ function buildAdapterSpec(form: FormSpec, adapterLevel: number): SandboxAdapterS
         form.containerAccess
       ),
       name: form.containerName.trim(),
-      image_url: form.imageUrl.trim(),
+      prepull_command: form.prepullCommand,
       ports: form.ports.map((port) => ({
         ...port.raw,
         name: port.name.trim(),
@@ -262,7 +216,6 @@ function buildAdapterSpec(form: FormSpec, adapterLevel: number): SandboxAdapterS
       name: sidecar.name.trim(),
       image_url: sidecar.imageUrl.trim(),
       prepull_command: sidecar.prepullCommand,
-      prepull_hold: sidecar.prepullHold,
       command: sidecar.command,
     })),
     volume_domains: form.volumes.map((volume) => ({
@@ -273,15 +226,6 @@ function buildAdapterSpec(form: FormSpec, adapterLevel: number): SandboxAdapterS
       persistence: volume.persistence.trim(),
       snapshot_scope: volume.snapshotScope.trim(),
     })),
-    workspace_ops: {
-      ...Object.fromEntries(WORKSPACE_OP_KEYS.map((key) => [key, form.workspaceOps[key]])),
-      exec_target: form.workspaceExecTarget.trim(),
-      script_exec_target: form.scriptExecTarget.trim(),
-    },
-    private_archive_ops: {
-      exec_target: form.privateArchive.execTarget.trim(),
-      unpack_tar: form.privateArchive.unpackTar,
-    },
     capability_commands: {
       ...Object.fromEntries(
         capabilityKeys.filter((key) => (key !== 'reset' || form.resetStrategy !== 'recreate_runtime') && hasCapabilityInput(form.capabilities[key])).map((key) => [
@@ -335,11 +279,6 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
   const [submitting, setSubmitting] = useState(false)
   const updateForm = <K extends keyof FormSpec>(key: K, value: FormSpec[K]) =>
     setForm((current) => ({ ...current, [key]: value }))
-  const updateOp = (key: WorkspaceOpKey, value: string[]) =>
-    setForm((current) => ({
-      ...current,
-      workspaceOps: { ...current.workspaceOps, [key]: value },
-    }))
   const updateCapability = (
     key: keyof FormSpec['capabilities'],
     field: keyof CapabilityState,
@@ -359,13 +298,14 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
     capabilityKey === 'sandbox-exec' ||
     (Number(adapterLevel) === RuntimeAdapterLevel.STANDARD && capabilityKey === '')
 
-  const { errors, validate } = useFormValidation(() => {
+  const { errors, validateSubmit, validationRef } = useFormValidation(() => {
     const next: Record<string, string | null> = {
       code: CODE_PATTERN.test(code.trim()) ? null : '短名只能使用小写字母、数字和连字符。',
       name: name.trim() === '' ? '请输入运行时名称。' : null,
       eco: eco.trim() === '' ? '请输入所属生态。' : null,
       workspaceDir: form.workspaceDir.startsWith('/') ? null : '工作区目录必须是环境内的绝对路径。',
       container: form.containerName.trim() === '' ? '请填写主环境名称。' : null,
+      prepullCommand: validCommand(form.prepullCommand) ? null : '请填写主镜像的预拉取命令。',
       containerAccess: validRuntimeContainerAccess(form.containerAccess)
         ? null
         : '请检查主环境的数据域与临时目录。',
@@ -398,21 +338,9 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
             sidecar.imageUrl.trim() !== '' &&
             validRuntimeContainerAccess(sidecar.access) &&
             validCommand(sidecar.prepullCommand)
-        ) && form.sidecars.filter((sidecar) => sidecar.prepullHold).length === 1
+        )
           ? null
-          : '附加组件必须填写名称、镜像和预拉取命令,并且只能选择一个保持容器。',
-      workspaceOps:
-        EXEC_TARGET_PATTERN.test(form.workspaceExecTarget.trim()) &&
-        EXEC_TARGET_PATTERN.test(form.scriptExecTarget.trim()) &&
-        form.workspaceExecTarget.trim() !== form.scriptExecTarget.trim() &&
-        WORKSPACE_OP_KEYS.every((key) => validCommand(form.workspaceOps[key]))
-          ? null
-          : '请明确不同的学生与私有脚本执行目标,并补齐工作区操作命令。',
-      privateArchive:
-        EXEC_TARGET_PATTERN.test(form.privateArchive.execTarget.trim()) &&
-        validCommand(form.privateArchive.unpackTar)
-          ? null
-          : '请填写私有归档的执行目标与解包命令。',
+          : '请填写附加组件的名称、镜像和预拉取命令，并检查访问权限。',
       pluginRef:
         Number(adapterLevel) === RuntimeAdapterLevel.PLUGIN && capabilityKey === ''
           ? '请输入已注册的链能力插件名称。'
@@ -438,7 +366,7 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!validate()) return
+    if (!validateSubmit()) return
     setFormError(undefined)
     setSubmitting(true)
     try {
@@ -470,16 +398,16 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
 
   const levelHint = ADAPTER_LEVELS.find((item) => item.value === adapterLevel)?.hint
   return (
-    <Drawer open onOpenChange={(open) => !open && !submitting && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>{editing ? `修改运行时配置 · ${runtime.name}` : '登记链运行时'}</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && !submitting && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>{editing ? `修改运行时配置 · ${runtime.name}` : '登记链运行时'}</DialogTitle>
+          <DialogDescription>
             登记后进入接入中:还要在详情里登记镜像版本并通过自检,才会开放给学校。修改影响启动方式的配置后需要重新自检。
-          </DrawerDescription>
-        </DrawerHeader>
-        <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
-          <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
+          <DialogBody className="flex flex-col gap-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <FormField
                 label="运行时短名"
@@ -491,7 +419,6 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
                   id={`${fieldId}-code`}
                   value={code}
                   disabled={editing}
-                  invalid={Boolean(errors.code)}
                   onChange={(event) => setCode(event.target.value)}
                 />
               </FormField>
@@ -504,7 +431,6 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
                 <Input
                   id={`${fieldId}-name`}
                   value={name}
-                  invalid={Boolean(errors.name)}
                   onChange={(event) => setName(event.target.value)}
                 />
               </FormField>
@@ -512,7 +438,6 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
                 <Input
                   id={`${fieldId}-eco`}
                   value={eco}
-                  invalid={Boolean(errors.eco)}
                   onChange={(event) => setEco(event.target.value)}
                 />
               </FormField>
@@ -543,7 +468,7 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
                 />
               </FormField>
             </div>
-            <FormField
+            <FormField group
               label="登记状态"
               required
               helper={
@@ -572,32 +497,24 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
                 onValueChange={setStatus}
               />
             </FormField>
-            <FormGroup
+            <RuntimeFormGroup
               title="主环境"
               invalid={Boolean(
-                errors.workspaceDir || errors.container || errors.containerAccess || errors.ports
+                errors.workspaceDir || errors.container || errors.prepullCommand || errors.containerAccess || errors.ports
               )}
               defaultOpen
             >
-              <div className="grid gap-3 sm:grid-cols-3">
+              <div className="grid gap-3 sm:grid-cols-2">
                 <FormField label="工作区目录" error={errors.workspaceDir}>
                   <Input
                     value={form.workspaceDir}
-                    invalid={Boolean(errors.workspaceDir)}
                     onChange={(event) => updateForm('workspaceDir', event.target.value)}
                   />
                 </FormField>
                 <FormField label="容器名称" error={errors.container}>
                   <Input
                     value={form.containerName}
-                    invalid={Boolean(errors.container)}
                     onChange={(event) => updateForm('containerName', event.target.value)}
-                  />
-                </FormField>
-                <FormField label="镜像地址">
-                  <Input
-                    value={form.imageUrl}
-                    onChange={(event) => updateForm('imageUrl', event.target.value)}
                   />
                 </FormField>
               </div>
@@ -607,16 +524,23 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
                 onChange={(value) => updateForm('containerAccess', value)}
               />
               {errors.containerAccess ? (
-                <Callout tone="danger">{errors.containerAccess}</Callout>
+                <Callout tone="danger" tabIndex={-1}>{errors.containerAccess}</Callout>
               ) : null}
+              <CommandArgvFields
+                label="主镜像预拉取命令"
+                value={form.prepullCommand}
+                onChange={(value) => updateForm('prepullCommand', value)}
+                error={errors.prepullCommand}
+                required
+              />
               <PortEditor
                 ports={form.ports}
                 error={errors.ports}
                 onChange={(ports) => updateForm('ports', ports)}
               />
-            </FormGroup>
+            </RuntimeFormGroup>
             {Number(adapterLevel) === RuntimeAdapterLevel.HOSTED ? (
-              <FormGroup title="基础协议自检" invalid={Boolean(errors.protocolSelftest)}>
+              <RuntimeFormGroup title="基础协议自检" invalid={Boolean(errors.protocolSelftest)}>
                 <p className="text-sm text-ink-sub">
                   环境启动并通过 Kubernetes 就绪等待后，在运行时主容器中执行。命令必须实际调用本地 RPC、peer 或 REST 接口并验证响应；版本、进程存活或端口连通不能替代协议验证。
                 </p>
@@ -627,96 +551,16 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
                   error={errors.protocolSelftest}
                   required
                 />
-              </FormGroup>
+              </RuntimeFormGroup>
             ) : null}
-            <FormGroup title="附加组件" invalid={Boolean(errors.sidecars)}>
+            <RuntimeFormGroup title="附加组件" invalid={Boolean(errors.sidecars)}>
               <SidecarEditor
                 sidecars={form.sidecars}
                 error={errors.sidecars}
                 onChange={(sidecars) => updateForm('sidecars', sidecars)}
               />
-            </FormGroup>
-            <FormGroup title="工作区操作" invalid={Boolean(errors.workspaceOps)}>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <FormField
-                  label="学生工作区执行目标"
-                  htmlFor={`${fieldId}-workspace-target`}
-                  helper="填写已声明的 Pod/容器,学生终端与文件操作使用此处。"
-                >
-                  <Input
-                    id={`${fieldId}-workspace-target`}
-                    value={form.workspaceExecTarget}
-                    onChange={(event) => updateForm('workspaceExecTarget', event.target.value)}
-                  />
-                </FormField>
-                <FormField
-                  label="私有脚本执行目标"
-                  htmlFor={`${fieldId}-script-target`}
-                  helper="必须与学生入口分开,挂载工作区并独享临时目录。"
-                >
-                  <Input
-                    id={`${fieldId}-script-target`}
-                    value={form.scriptExecTarget}
-                    onChange={(event) => updateForm('scriptExecTarget', event.target.value)}
-                  />
-                </FormField>
-              </div>
-              <fieldset
-                className="flex flex-col gap-3"
-                aria-describedby={
-                  errors.workspaceOps ? `${fieldId}-workspace-ops-error` : undefined
-                }
-                aria-invalid={errors.workspaceOps ? true : undefined}
-              >
-                <legend className="sr-only">工作区操作命令列表</legend>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {WORKSPACE_OP_KEYS.map((key) => (
-                    <CommandArgvFields
-                      key={key}
-                      label={WORKSPACE_OP_LABELS[key]}
-                      value={form.workspaceOps[key]}
-                      onChange={(value) => updateOp(key, value)}
-                    />
-                  ))}
-                </div>
-                {errors.workspaceOps ? (
-                  <p
-                    id={`${fieldId}-workspace-ops-error`}
-                    role="alert"
-                    className="text-xs text-danger"
-                  >
-                    {errors.workspaceOps}
-                  </p>
-                ) : null}
-              </fieldset>
-            </FormGroup>
-            <FormGroup title="私有判题归档" invalid={Boolean(errors.privateArchive)}>
-              <FormField
-                label="私有归档执行目标"
-                htmlFor={`${fieldId}-archive-target`}
-                error={errors.privateArchive}
-              >
-                <Input
-                  id={`${fieldId}-archive-target`}
-                  value={form.privateArchive.execTarget}
-                  invalid={Boolean(errors.privateArchive)}
-                  onChange={(event) =>
-                    updateForm('privateArchive', {
-                      ...form.privateArchive,
-                      execTarget: event.target.value,
-                    })
-                  }
-                />
-              </FormField>
-              <CommandArgvFields
-                label="私有归档解包命令"
-                value={form.privateArchive.unpackTar}
-                onChange={(unpackTar) =>
-                  updateForm('privateArchive', { ...form.privateArchive, unpackTar })
-                }
-              />
-            </FormGroup>
-            <FormGroup title="标准链能力命令" invalid={Boolean(errors.capabilities)}>
+            </RuntimeFormGroup>
+            <RuntimeFormGroup title="标准链能力命令" invalid={Boolean(errors.capabilities)}>
               <FormField label="重置方式" htmlFor={`${fieldId}-reset-strategy`}>
                 <Select
                   id={`${fieldId}-reset-strategy`}
@@ -781,27 +625,27 @@ export function RuntimeFormModal({ runtime, onClose, onSaved }: RuntimeFormModal
                   {errors.capabilities}
                 </p>
               ) : null}
-            </FormGroup>
-            <FormGroup title="数据卷域" invalid={Boolean(errors.volumes)}>
+            </RuntimeFormGroup>
+            <RuntimeFormGroup title="数据卷域" invalid={Boolean(errors.volumes)}>
               <VolumeEditor
                 volumes={form.volumes}
                 onChange={(volumes) => updateForm('volumes', volumes)}
               />
-              {errors.volumes ? <Callout tone="danger">{errors.volumes}</Callout> : null}
-            </FormGroup>
+              {errors.volumes ? <Callout tone="danger" tabIndex={-1}>{errors.volumes}</Callout> : null}
+            </RuntimeFormGroup>
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </DrawerBody>
-          <DrawerFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" disabled={submitting} onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={submitting}>
               {editing ? '保存配置' : '登记运行时'}
             </Button>
-          </DrawerFooter>
+          </DialogFooter>
         </form>
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -947,7 +791,6 @@ function SidecarEditor({
                 name: '',
                 imageUrl: '',
                 prepullCommand: [''],
-                prepullHold: false,
                 command: [],
                 access: readRuntimeContainerAccess({}),
               },
@@ -1003,18 +846,6 @@ function SidecarEditor({
                 sidecars.map((item, i) =>
                   i === index ? { ...item, imageUrl: event.target.value } : item
                 )
-              )
-            }
-          />
-          <Checkbox
-            checked={sidecar.prepullHold}
-            label="保持预拉取就绪"
-            onCheckedChange={(checked) =>
-              onChange(
-                sidecars.map((item, i) => ({
-                  ...item,
-                  prepullHold: i === index ? checked === true : false,
-                }))
               )
             }
           />

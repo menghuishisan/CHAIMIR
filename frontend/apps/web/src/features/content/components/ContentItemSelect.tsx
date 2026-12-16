@@ -1,3 +1,4 @@
+import type { AriaAttributes } from 'react'
 // ContentItemSelect 在已发布题目里按关键词搜索并挑一道题的一个版本(实验检查点、竞赛赛题的「引用题目」字段)。
 // 题库可能有成百上千道题,查找交给 SearchPicker 由服务端完成,不只列第一页;
 // 限定多个题型时各查一页后合并。当前选中的题目按编码与版本单独读一次标题,编辑已有记录时也能显示是哪道题。
@@ -17,6 +18,8 @@ export interface ContentItemRef {
 }
 
 export interface ContentItemSelectProps {
+  'aria-describedby'?: string
+  'aria-invalid'?: AriaAttributes['aria-invalid']
   /** 当前选中的题目版本;未选时不传 */
   value?: ContentItemRef
   onChange: (item: ContentItemRef) => void
@@ -26,7 +29,6 @@ export interface ContentItemSelectProps {
   id?: string
   /** 无障碍名称 */
   label: string
-  invalid?: boolean
   disabled?: boolean
 }
 
@@ -59,8 +61,9 @@ export function ContentItemSelect({
   onChange,
   types,
   id,
+  'aria-describedby': describedBy,
+  'aria-invalid': invalid,
   label,
-  invalid = false,
   disabled = false,
 }: ContentItemSelectProps) {
   // 本次在结果里点选的题目:标题已知,不必再读
@@ -88,6 +91,7 @@ export function ContentItemSelect({
   return (
     <SearchPicker<ContentItem>
       id={id}
+      aria-describedby={describedBy}
       label={label}
       triggerText={triggerText()}
       empty={!value}
@@ -106,7 +110,7 @@ export function ContentItemSelect({
       emptyText={(keyword) =>
         keyword ? '没有匹配的已发布题目,换个关键词试试。' : '题库里还没有可选的已发布题目。'
       }
-      invalid={invalid}
+      aria-invalid={invalid}
       disabled={disabled}
     />
   )

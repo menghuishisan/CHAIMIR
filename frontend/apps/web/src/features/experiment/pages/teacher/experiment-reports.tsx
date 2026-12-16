@@ -9,7 +9,6 @@
 import { useCallback, useMemo, useState } from 'react'
 import { useParams } from 'react-router'
 import {
-  ChevronLeft,
   Download,
   FileText,
   LayoutTemplate,
@@ -31,25 +30,25 @@ import {
   Badge,
   Button,
   Callout,
-  cn,
   DataPanel,
   Empty,
   FilterBar,
   FilterField,
   FormField,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   PageSection,
   Pagination,
   QueueDetailLayout,
+  ReviewQueueList,
   SegmentedControl,
   Select,
   Skeleton,
@@ -63,7 +62,10 @@ import {
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
-import { locationLabel, useAsyncResource, usePageLocation, usePagedResource, useReviewQueue, useUrlState } from '../../../../hooks'
+import {
+  handleReviewSubmitKey, locationLabel, type ReviewSubmission,
+  useAsyncResource, usePageLocation, usePagedResource, useReviewQueue, useReviewSubmission, useUrlState,
+} from '../../../../hooks'
 import { facetCount, facetSum } from '../../../../utils/facets'
 import { collectAllPages } from '../../../../utils/allPages'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
@@ -248,8 +250,9 @@ function ReportsQueue({
   const reportKey = (item: ReportDTO) => item.instance_id + ':' + item.student_id
   const selected = list.find((item) => reportKey(item) === selectedId) ?? list[0]
   const selectedIndex = selected ? list.findIndex((item) => reportKey(item) === reportKey(selected)) : -1
+  const submissionKey = selected ? reportKey(selected) + ':' + selected.submitted_at : undefined
+  const review = useReviewSubmission(submissionKey)
 
-  // 上下方向键切条、处理完进下一条待处理:四处审阅队列共用同一套规则(useReviewQueue)
   const queue = useReviewQueue({
     items: list,
     currentId: selected ? reportKey(selected) : undefined,
@@ -265,23 +268,8 @@ function ReportsQueue({
   return (
     <QueueDetailLayout
       view={mobileView}
-      detailHeader={
-        selected ? (
-          <div className="flex items-center gap-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              leftIcon={ChevronLeft}
-              onClick={() => setMobileView('queue')}
-            >
-              返回队列
-            </Button>
-            <span className="text-sm text-ink-sub tabular-nums">
-              第 {selectedIndex + 1} 份 / 共 {reports.total ?? '—'} 份
-            </span>
-          </div>
-        ) : undefined
-      }
+      onBack={() => setMobileView('queue')}
+      position={selected ? { index: selectedIndex, pagination: reports.pagination, unit: "份" } : undefined}
       queue={
         <DataPanel
           label="报告队列"
@@ -306,14 +294,7 @@ function ReportsQueue({
               </FilterField>
             </FilterBar>
           }
-          footer={
-            <Pagination
-              page={reports.page}
-              pageSize={reports.pageSize}
-              total={reports.total}
-              onPageChange={reports.setPage}
-            />
-          }
+          footer={<Pagination {...reports.pagination} />}
         >
           <ResourceState
             resource={reports}
@@ -325,54 +306,38 @@ function ReportsQueue({
             skeleton={<Skeleton variant="line" lines={5} />}
           >
             {(page) => (
-              <div
-                role="listbox"
-                aria-label="报告队列"
-                aria-activedescendant={selected ? 'report-' + reportKey(selected) : undefined}
-                tabIndex={0}
-                onKeyDown={queue.onListKeyDown}
-                className="focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
-              >
-                {page.list.map((report) => {
-                  const key = reportKey(report)
-                  const isActive = key === (selected ? reportKey(selected) : undefined)
-                  return (
-                    <div
-                      key={key}
-                      id={'report-' + key}
-                      role="option"
-                      aria-selected={isActive}
-                      onClick={() => {
-                        setSelectedId(key)
-                        setMobileView('detail')
-                      }}
-                      className={cn(
-                        'cursor-pointer border-t border-line px-4 py-3 first:border-t-0',
-                        isActive ? 'bg-primary-soft' : 'hover:bg-surface-hover',
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-sm font-medium text-ink">
-                          {report.student_name}
-                        </span>
-                        <StatusIndicator
-                          tone={experimentReportStatusTone(report.status)}
-                          label={experimentReportStatusLabel(report.status)}
-                        />
-                      </div>
-                      {report.student_no ? (
-                        <p className="mt-1 truncate font-mono text-xs text-ink-sub">
-                          {report.student_no}
-                        </p>
-                      ) : null}
-                      <p className="mt-1 font-mono text-xs text-ink-sub">
-                        {formatDateTime(report.submitted_at)}
-                      </p>
-                    </div>
-                  )
-                })}
-                <p className="hidden border-t border-line px-4 py-2 text-xs text-ink-sub lg:block">↑↓ 切换 · Ctrl/⌘ + 回车提交批阅</p>
-              </div>
+              <ReviewQueueList
+                label="报告队列"
+                items={page.list}
+                getId={(report) => reportKey(report)}
+                selectedId={selected ? reportKey(selected) : undefined}
+                onOpen={(id) => {
+                  setSelectedId(id)
+                  setMobileView('detail')
+                }}
+                submitLabel="提交批阅"
+                renderItem={(report) => (
+                  <>
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="truncate text-sm font-medium text-ink">
+                        {report.student_name}
+                      </span>
+                      <StatusIndicator
+                        tone={experimentReportStatusTone(report.status)}
+                        label={experimentReportStatusLabel(report.status)}
+                      />
+                    </span>
+                    {report.student_no ? (
+                      <span className="mt-1 block truncate font-mono text-xs text-ink-sub">
+                        {report.student_no}
+                      </span>
+                    ) : null}
+                    <span className="mt-1 block font-mono text-xs text-ink-sub">
+                      {formatDateTime(report.submitted_at)}
+                    </span>
+                  </>
+                )}
+              />
             )}
           </ResourceState>
         </DataPanel>
@@ -380,12 +345,12 @@ function ReportsQueue({
       detail={
         selected ? (
           <ReportGradePane
-            key={reportKey(selected) + ':' + selected.submitted_at}
+            key={submissionKey}
             report={selected}
-            submitShortcut={queue.submitShortcut}
+            review={review}
             onDownload={() => onDownload(selected)}
-            onSaved={() => {
-              advanceToNext()
+            onSaved={(isCurrent) => {
+              if (isCurrent) advanceToNext()
               onSaved()
             }}
           />
@@ -402,28 +367,24 @@ function ReportsQueue({
 interface ReportGradePaneProps {
   report: ReportDTO
   onDownload: () => void
-  onSaved: () => void
-  /** Ctrl/⌘ + 回车提交的键盘处理(审阅队列共用) */
-  submitShortcut: (submit: () => void) => (event: React.KeyboardEvent<HTMLElement>) => void
+  review: ReviewSubmission
+  onSaved: (isCurrent: boolean) => void
 }
 
 // 提交时间参与 key；同一学生重交后重建表单，避免沿用上一份的评分。
-function ReportGradePane({ report, onDownload, onSaved, submitShortcut }: ReportGradePaneProps) {
+function ReportGradePane({ report, onDownload, onSaved, review }: ReportGradePaneProps) {
   const [score, setScore] = useState(String(report.manual_score ?? ''))
   const [comment, setComment] = useState(report.comment ?? '')
   const [formError, setFormError] = useState<string>()
-  const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(useCallback(() => ({
     score: score.trim() === '' || !Number.isFinite(Number(score)) || Number(score) < 0 || Number(score) > 100
       ? '分数需要在 0 到 100 之间' : null,
     comment: comment.trim() === '' ? '请写下批改意见,让学生知道得分依据' : null,
   }), [comment, score]))
 
-  const submit = useCallback(async () => {
-    if (!validate()) return
+  const submit = () => review.run(validateSubmit, async (isCurrent) => {
     const value = Number(score)
     setFormError(undefined)
-    setWorking(true)
     try {
       await api.experiment.gradeReport(report.instance_id, report.student_id, {
         manual_score: value,
@@ -431,18 +392,18 @@ function ReportGradePane({ report, onDownload, onSaved, submitShortcut }: Report
         submitted_at: report.submitted_at,
       })
       toast.success('已提交批改结果')
-      onSaved()
+      onSaved(isCurrent())
     } catch (error) {
-      setFormError(userFacingErrorMessage(error, '批改没有保存成功,请稍后重试。'))
-    } finally {
-      setWorking(false)
+      const message = userFacingErrorMessage(error, '批改没有保存成功,请稍后重试。')
+      if (isCurrent()) setFormError(message)
+      else toast.error(message)
     }
-  }, [comment, onSaved, report.instance_id, report.student_id, report.submitted_at, score, validate])
+  })
 
   return (
-    <div
+    <div ref={validationRef}
       className="flex min-h-0 flex-1 flex-col gap-4 rounded-lg bg-surface p-5 shadow-xs"
-      onKeyDown={submitShortcut(() => void submit())}
+      onKeyDown={(event) => handleReviewSubmitKey(event, submit)}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
@@ -472,7 +433,6 @@ function ReportGradePane({ report, onDownload, onSaved, submitShortcut }: Report
           max="100"
           step="0.5"
           value={score}
-          invalid={Boolean(errors.score)}
           onBlur={() => validate(['score'])}
           onChange={(event) => setScore(event.target.value)}
         />
@@ -489,7 +449,6 @@ function ReportGradePane({ report, onDownload, onSaved, submitShortcut }: Report
           id="report-comment"
           value={comment}
           rows={6}
-          invalid={Boolean(errors.comment)}
           onBlur={() => validate(['comment'])}
           onChange={(event) => setComment(event.target.value)}
         />
@@ -500,7 +459,7 @@ function ReportGradePane({ report, onDownload, onSaved, submitShortcut }: Report
       {/* 动作条贴详情片底边;<lg 由 QueueDetailLayout 钉到屏幕底部 */}
       <div className="mt-auto flex flex-wrap items-center justify-end gap-2 border-t border-line pt-4">
         <span className="mr-auto text-sm text-ink-sub">报告分与检查点得分相加成为实验总分。</span>
-        <Button variant="primary" loading={working} onClick={() => void submit()}>
+        <Button variant="primary" loading={review.working} onClick={() => void submit()}>
           提交批阅并看下一份
         </Button>
       </div>
@@ -724,27 +683,27 @@ function RemoveMemberModal({ group, studentId, studentName, onClose, onRemoved }
   }, [group.id, onRemoved, studentId])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>确认移除成员</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>确认移除成员</DialogTitle>
+          <DialogDescription>
             将从「{group.name}」移除 {studentName},并立即收回其共享实验环境和仿真会话权限。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody>
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody>
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button type="button" variant="outline" onClick={onClose} disabled={working}>
             取消
           </Button>
           <Button type="button" variant="danger" onClick={() => void remove()} loading={working}>
             移除成员
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -761,14 +720,14 @@ function CreateGroupModal({ experimentId, onClose, onCreated }: CreateGroupModal
   const [name, setName] = useState('')
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(useCallback(() => ({
     name: name.trim() === '' ? '请给小组起一个名字' : null,
   }), [name]))
 
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -781,41 +740,40 @@ function CreateGroupModal({ experimentId, onClose, onCreated }: CreateGroupModal
         setWorking(false)
       }
     },
-    [experimentId, name, onCreated, validate],
+    [experimentId, name, onCreated, validateSubmit],
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>新建小组</ModalTitle>
-          <ModalDescription>创建后再加入成员并分配角色。</ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>新建小组</DialogTitle>
+          <DialogDescription>创建后再加入成员并分配角色。</DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody>
             <FormField label="小组名称" htmlFor="group-name" required error={errors.name}>
               <Input
                 id="group-name"
                 value={name}
                 placeholder="例如 第一组"
-                invalid={Boolean(errors.name)}
                 onBlur={() => validate(['name'])}
                 onChange={(event) => setName(event.target.value)}
               />
             </FormField>
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               创建小组
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -838,7 +796,7 @@ function AddMemberModal({ group, roles, onClose, onSaved }: AddMemberModalProps)
   const [role, setRole] = useState(roles[0] ?? '')
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(useCallback(() => ({
     classId: classId === '' ? '请选择学生所在的班级' : null,
     studentId: studentId === '' ? '请选择要加入的学生' : null,
     role: role.trim() === '' ? '请填写这名学生在组内的角色' : null,
@@ -877,7 +835,7 @@ function AddMemberModal({ group, roles, onClose, onSaved }: AddMemberModalProps)
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -893,20 +851,20 @@ function AddMemberModal({ group, roles, onClose, onSaved }: AddMemberModalProps)
         setWorking(false)
       }
     },
-    [group.id, onSaved, role, studentId, validate],
+    [group.id, onSaved, role, studentId, validateSubmit],
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>加入 {group.name}</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>加入 {group.name}</DialogTitle>
+          <DialogDescription>
             已在组内的学生再次提交会更新其角色。组满后无法继续加入。
-          </ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <ResourceState
               resource={classes}
               emptyIcon={Users}
@@ -919,7 +877,6 @@ function AddMemberModal({ group, roles, onClose, onSaved }: AddMemberModalProps)
                     id="member-class"
                     options={classOptions}
                     value={classId}
-                    invalid={Boolean(errors.classId)}
                     onBlur={() => validate(['classId'])}
                     placeholder="选择班级"
                     onValueChange={(value) => {
@@ -946,7 +903,6 @@ function AddMemberModal({ group, roles, onClose, onSaved }: AddMemberModalProps)
                       id="member-student"
                       options={studentOptions}
                       value={studentId}
-                      invalid={Boolean(errors.studentId)}
                       onBlur={() => validate(['studentId'])}
                       placeholder="选择学生"
                       onValueChange={setStudentId}
@@ -962,7 +918,6 @@ function AddMemberModal({ group, roles, onClose, onSaved }: AddMemberModalProps)
                   id="member-role"
                   options={roles.map((item) => ({ value: item, label: item }))}
                   value={role}
-                  invalid={Boolean(errors.role)}
                   onBlur={() => validate(['role'])}
                   placeholder="选择角色"
                   onValueChange={setRole}
@@ -979,7 +934,6 @@ function AddMemberModal({ group, roles, onClose, onSaved }: AddMemberModalProps)
                 <Input
                   id="member-role-free"
                   value={role}
-                  invalid={Boolean(errors.role)}
                   onBlur={() => validate(['role'])}
                   placeholder="例如 攻击方"
                   onChange={(event) => setRole(event.target.value)}
@@ -996,17 +950,17 @@ function AddMemberModal({ group, roles, onClose, onSaved }: AddMemberModalProps)
             )}
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               加入小组
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }

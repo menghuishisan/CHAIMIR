@@ -3,11 +3,11 @@
 import { Link } from 'react-router'
 import { ExternalLink, Monitor } from 'lucide-react'
 import type { MonitoringPanel } from '@chaimir/api-client'
-import { Button, buttonVariants, Card, PageHeader, PageScaffold, Skeleton } from '@chaimir/ui'
+import { buttonVariants, Card, Icon, PageHeader, PageScaffold, Skeleton } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
 import { useAsyncResource } from '../../../../hooks'
-import { safeMonitoringUrl } from '../../../../utils/safeNavigation'
+import { parseHttpsUrl } from '../../../../utils/browserUrl'
 
 /** 相关入口:基础设施之外的事在平台里的去处 */
 const RELATED_LINKS = [
@@ -71,8 +71,8 @@ export default function PlatformMonitoringPage() {
 
 /** PanelCard 一个监控面板:名称、所在站点、「在新窗口打开」;地址不安全时说明并不给打开 */
 function PanelCard({ panel }: { panel: MonitoringPanel }) {
-  const safeUrl = safeMonitoringUrl(panel.url)
-  const host = safeUrl ? new URL(safeUrl).host : undefined
+  const url = parseHttpsUrl(panel.url)
+  const safeUrl = url && url.href === url.origin + url.pathname ? url : undefined
   return (
     <Card className="flex h-full flex-col gap-3 p-5">
       <span className="flex items-start gap-3">
@@ -80,23 +80,23 @@ function PanelCard({ panel }: { panel: MonitoringPanel }) {
         <span className="min-w-0">
           <span className="block text-lg font-bold text-ink">{panel.name}</span>
           <span className="block truncate font-mono text-xs text-ink-sub">
-            {host ?? '监控地址暂不可用，请联系运维检查'}
+            {safeUrl?.host ?? '监控地址暂不可用，请联系运维检查'}
           </span>
         </span>
       </span>
-      <div className="mt-auto pt-2">
-        <Button
-          variant="outline"
-          size="sm"
-          leftIcon={ExternalLink}
-          disabled={!safeUrl}
-          onClick={() => {
-            if (safeUrl) window.open(safeUrl, '_blank', 'noopener,noreferrer')
-          }}
-        >
-          在新窗口打开
-        </Button>
-      </div>
+      {safeUrl && (
+        <div className="mt-auto pt-2">
+          <a
+            href={safeUrl.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={buttonVariants({ variant: 'outline', size: 'sm' })}
+          >
+            <Icon icon={ExternalLink} size="sm" />
+            在新窗口打开
+          </a>
+        </div>
+      )}
     </Card>
   )
 }

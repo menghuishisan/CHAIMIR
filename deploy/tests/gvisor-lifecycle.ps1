@@ -234,8 +234,10 @@ try {
             }
             'ciliumendpoints' { return @{ items = @() } }
             'chaimir-system' {
+                if ($Arguments[-1] -cne 'statefulsets,deployments') { throw 'Expected application controllers' }
                 return @{ items = @('chaimir-backend','chaimir-frontend','chaimir-sandbox-rbac-provisioner') | ForEach-Object {
-                    @{ metadata = @{ name = $_; generation = 1 }; spec = @{ replicas = 1 };
+                    $kind = if ($_ -ceq 'chaimir-backend' -and $watcherCase -cne 'wrong-backend-kind') { 'StatefulSet' } else { 'Deployment' }
+                    @{ kind = $kind; metadata = @{ name = $_; generation = 1 }; spec = @{ replicas = 1 };
                         status = @{ observedGeneration = 1; updatedReplicas = 1; availableReplicas = 1 } }
                 } }
             }
@@ -248,6 +250,9 @@ try {
         if ($health.cluster_ready -or $health.gvisor_ready -or $health.failure_stage -cne 'gvisor' -or
             $health.repair_reason -notin @('gvisor_unready','probe_failed')) { throw "Watcher accepted runtime drift: $case" }
     }
+    $watcherCase = 'wrong-backend-kind'
+    $health = Get-WatcherHealth
+    if ($health.application_ready -or $health.failure_stage -cne 'application') { throw 'Watcher accepted a backend with the wrong controller' }
     $watcherCase = ''
     $health = Get-WatcherHealth
     if (-not $health.cluster_ready -or -not $health.gvisor_ready -or -not $health.https_ready -or $health.repair_reason) {

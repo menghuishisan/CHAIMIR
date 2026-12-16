@@ -10,12 +10,12 @@
  * 这也是 §8 里「图表库统一 Recharts」的例外之一 —— Recharts 无热力图元,
  * 且此处不需要坐标系与比例尺,引第二个图表库不合算(CLAUDE.md §4 自研需说明取舍)。
  *
- * 底色由 useChartColors 的玉色派生透明度,不引入新裸色(FE-1);
+ * 底色由 chartColors 的玉色派生透明度,不引入新裸色(FE-1);
  * 图例给出刻度条与最小/最大值,单元格 title 给精确值(§8.2 hover 出精确值)。
  * 应包在 ChartContainer 内使用。
  */
 import { cn } from "../lib/cn";
-import { useChartColors, type ChartContext } from "./palette";
+import { chartColors, type ChartContext } from "./palette";
 
 export interface DensityMatrixProps {
   /** 行标题(纵向维度),如班级 */
@@ -70,7 +70,7 @@ export function DensityMatrix({
   context = "paper",
   className,
 }: DensityMatrixProps) {
-  const colors = useChartColors(context);
+  const colors = chartColors[context];
   const styles = STYLES[context];
 
   // 维度与形状校验前置:形状不对时静默补空会让读者以为那些格子「值为 0」

@@ -29,6 +29,7 @@ import type {
   SandboxFileListResponse,
   SandboxFileReadResponse,
   SandboxFileWriteRequest,
+  SandboxFileWriteResponse,
   SandboxChainRequest,
   SandboxChainResponse,
 } from './sandbox'
@@ -50,7 +51,7 @@ export type ContestSandboxResponse = {
 export type ContestSandboxFileReadResponse = SandboxFileReadResponse
 export type ContestSandboxFileListResponse = SandboxFileListResponse
 export type ContestSandboxFileWriteRequest = SandboxFileWriteRequest
-export type ContestSandboxFileWriteResponse = { workspace_revision: number }
+export type ContestSandboxFileWriteResponse = SandboxFileWriteResponse
 export type ContestSandboxFileSaveResponse = { workspace_revision: number }
 export type ContestSandboxCommandToolRunRequest = SandboxCommandToolRunRequest
 export type ContestSandboxCommandToolRunResponse = SandboxCommandToolRunResponse

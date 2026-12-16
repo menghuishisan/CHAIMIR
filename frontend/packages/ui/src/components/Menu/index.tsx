@@ -7,37 +7,36 @@
  */
 import { DropdownMenu as DropdownMenuPrimitive } from 'radix-ui'
 import type { LucideIcon } from 'lucide-react'
-import { forwardRef, type ComponentPropsWithoutRef, type ElementRef } from 'react'
+import type { ComponentPropsWithRef } from 'react'
 import { cn } from '../../lib/cn'
 import { Icon } from '../../lib/icon'
 
 export const Menu = DropdownMenuPrimitive.Root
 export const MenuTrigger = DropdownMenuPrimitive.Trigger
 
-export type MenuContentProps = ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content>
+export type MenuContentProps = ComponentPropsWithRef<typeof DropdownMenuPrimitive.Content>
 
-export const MenuContent = forwardRef<
-  ElementRef<typeof DropdownMenuPrimitive.Content>,
-  MenuContentProps
->(({ className, style, sideOffset = 6, ...props }, ref) => (
-  <DropdownMenuPrimitive.Portal>
-    <DropdownMenuPrimitive.Content
-      ref={ref}
-      sideOffset={sideOffset}
-      className={cn(
-        'z-dropdown min-w-44 rounded-lg border border-line bg-surface p-1 shadow-md',
-        'animate-pop-in data-[state=closed]:animate-pop-out',
-        className
-      )}
-      /* 动态定位值:缩放原点跟随触发源(Radix 计算),属定位计算允许内联 */
-      style={{ transformOrigin: 'var(--radix-dropdown-menu-content-transform-origin)', ...style }}
-      {...props}
-    />
-  </DropdownMenuPrimitive.Portal>
-))
-MenuContent.displayName = 'MenuContent'
+export function MenuContent({ ref, className, style, sideOffset = 6, collisionPadding = 8, ...props }: MenuContentProps) {
+  return (
+    <DropdownMenuPrimitive.Portal>
+      <DropdownMenuPrimitive.Content
+        ref={ref}
+        sideOffset={sideOffset}
+        collisionPadding={collisionPadding}
+        className={cn(
+          'z-dropdown min-w-44 max-h-(--radix-dropdown-menu-content-available-height) max-w-(--radix-dropdown-menu-content-available-width) overflow-y-auto overscroll-contain rounded-lg border border-line bg-surface p-1 shadow-md',
+          'animate-pop-in data-[state=closed]:animate-pop-out',
+          className
+        )}
+        /* 动态定位值:缩放原点跟随触发源(Radix 计算),属定位计算允许内联 */
+        style={{ transformOrigin: 'var(--radix-dropdown-menu-content-transform-origin)', ...style }}
+        {...props}
+      />
+    </DropdownMenuPrimitive.Portal>
+  )
+}
 
-export interface MenuItemProps extends ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Item> {
+export interface MenuItemProps extends ComponentPropsWithRef<typeof DropdownMenuPrimitive.Item> {
   /** 项前置图标(Lucide),统一经 Icon 封装渲染 */
   icon?: LucideIcon
   /**
@@ -47,14 +46,13 @@ export interface MenuItemProps extends ComponentPropsWithoutRef<typeof DropdownM
   danger?: boolean
 }
 
-export const MenuItem = forwardRef<ElementRef<typeof DropdownMenuPrimitive.Item>, MenuItemProps>(
-  ({ icon, danger = false, className, children, ...props }, ref) => (
+export function MenuItem({ ref, icon, danger = false, className, children, ...props }: MenuItemProps) {
+  return (
     <DropdownMenuPrimitive.Item
       ref={ref}
       className={cn(
         'flex cursor-default select-none items-center gap-2 rounded-md px-2.5 py-1.5 text-sm',
-        // 焦点反馈用高亮底色承担;outline-hidden 保留强制对比色模式下的系统焦点可见性
-        'outline-hidden transition-colors duration-fast',
+        'transition-colors duration-fast focus-visible:-outline-offset-2',
         'data-[disabled]:pointer-events-none data-[disabled]:opacity-50',
         danger
           ? 'text-danger data-[highlighted]:bg-danger-bg'
@@ -67,31 +65,26 @@ export const MenuItem = forwardRef<ElementRef<typeof DropdownMenuPrimitive.Item>
       {children}
     </DropdownMenuPrimitive.Item>
   )
-)
-MenuItem.displayName = 'MenuItem'
+}
 
 /** MenuLabel:分组标签,不可交互 */
-export const MenuLabel = forwardRef<
-  ElementRef<typeof DropdownMenuPrimitive.Label>,
-  ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Label>
->(({ className, ...props }, ref) => (
-  <DropdownMenuPrimitive.Label
-    ref={ref}
-    className={cn('px-2.5 py-1.5 text-xs text-ink-sub', className)}
-    {...props}
-  />
-))
-MenuLabel.displayName = 'MenuLabel'
+export function MenuLabel({ ref, className, ...props }: ComponentPropsWithRef<typeof DropdownMenuPrimitive.Label>) {
+  return (
+    <DropdownMenuPrimitive.Label
+      ref={ref}
+      className={cn('px-2.5 py-1.5 text-xs text-ink-sub', className)}
+      {...props}
+    />
+  )
+}
 
 /** MenuSeparator:分组分隔线;危险项组与普通项组之间必用 */
-export const MenuSeparator = forwardRef<
-  ElementRef<typeof DropdownMenuPrimitive.Separator>,
-  ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Separator>
->(({ className, ...props }, ref) => (
-  <DropdownMenuPrimitive.Separator
-    ref={ref}
-    className={cn('my-1 h-px bg-line', className)}
-    {...props}
-  />
-))
-MenuSeparator.displayName = 'MenuSeparator'
+export function MenuSeparator({ ref, className, ...props }: ComponentPropsWithRef<typeof DropdownMenuPrimitive.Separator>) {
+  return (
+    <DropdownMenuPrimitive.Separator
+      ref={ref}
+      className={cn('my-1 h-px bg-line', className)}
+      {...props}
+    />
+  )
+}

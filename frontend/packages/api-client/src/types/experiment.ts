@@ -7,7 +7,7 @@ import type {
   CompositionRuntimeRef,
 } from './composition'
 import type { ContentType } from '../constants/content'
-import type { SandboxAccessProfile } from '../constants/composition'
+import type { SANDBOX_ACCESS_PROFILE } from '../constants/composition'
 import type { JudgeSandboxMode, JudgeTaskStatusCode } from '../constants/judge'
 import type {
   ExperimentCollabMode,
@@ -17,7 +17,6 @@ import type {
   ExperimentStatus,
   ExperimentValidationLevel,
 } from '../constants/experiment'
-import type { SandboxToolKind, SandboxToolStatus } from '../constants/sandbox'
 import type { SimCompute } from '../constants/sim'
 
 export interface Experiment {
@@ -76,7 +75,7 @@ interface StudentEnvComponent {
   infra: CompositionComponentRef[]
   tools: CompositionComponentRef[]
   links: CompositionLink[]
-  access_profile: SandboxAccessProfile
+  access_profile: typeof SANDBOX_ACCESS_PROFILE.EXPERIMENT
   composition_digest: string
 }
 
@@ -126,7 +125,7 @@ export interface EnvComponentRequest {
   infra: CompositionComponentRef[]
   tools: CompositionComponentRef[]
   links: CompositionLink[]
-  access_profile: SandboxAccessProfile
+  access_profile: typeof SANDBOX_ACCESS_PROFILE.EXPERIMENT
   resource_profile?: Record<string, string>
   network_profile?: Record<string, unknown>
   init_assets?: CompositionInitAsset[]
@@ -246,14 +245,6 @@ export interface SandboxRef {
   stage: number
   sandbox_id: SnowflakeID
   runtime_instances: string[]
-  tools: SandboxTool[]
-}
-
-interface SandboxTool {
-  code: string
-  kind: SandboxToolKind
-  endpoint: string
-  status: SandboxToolStatus
 }
 
 export interface SimSessionRef {

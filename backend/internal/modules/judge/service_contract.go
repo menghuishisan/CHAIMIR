@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/pkg/logging"
 )
 
@@ -161,7 +161,7 @@ func (s *Service) submitJudgeTask(ctx context.Context, req contracts.JudgeSubmit
 	}); err != nil {
 		if archiveRef != "" {
 			publicErr := apperr.AsAppError(err)
-			err = publicErr.WithCause(s.compensateStoredCodeArchive(ctx, archiveRef, err, adopted && errors.Is(err, db.ErrCommitOutcomeUnknown)))
+			err = publicErr.WithCause(s.compensateStoredCodeArchive(ctx, archiveRef, err, adopted && errors.Is(err, storeerr.ErrCommitOutcomeUnknown)))
 		}
 		return contracts.JudgeTaskInfo{}, err
 	}
@@ -248,15 +248,6 @@ func (s *Service) GetJudgeInputRequirements(ctx context.Context, tenantID int64,
 // GetJudgeTask 读取任务状态与结果摘要。
 func (s *Service) GetJudgeTask(ctx context.Context, tenantID, taskID int64) (contracts.JudgeTaskInfo, error) {
 	info, err := s.getTaskInfo(ctx, tenantID, taskID)
-	if err != nil {
-		return contracts.JudgeTaskInfo{}, err
-	}
-	return contractTaskInfoFromModel(info), nil
-}
-
-// Rejudge 按原输入快照重新判题。
-func (s *Service) Rejudge(ctx context.Context, tenantID, taskID int64) (contracts.JudgeTaskInfo, error) {
-	info, err := s.RejudgeTask(ctx, tenantID, taskID)
 	if err != nil {
 		return contracts.JudgeTaskInfo{}, err
 	}

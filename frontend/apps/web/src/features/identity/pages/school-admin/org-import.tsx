@@ -9,12 +9,12 @@ import type { ImportPreviewResponse } from '@chaimir/api-client'
 import {
   Button,
   Callout,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
   FormField,
   Input,
   Progress,
@@ -50,7 +50,7 @@ export function OrgImportModal({ onClose, onCommitted }: OrgImportModalProps) {
   const [preview, setPreview] = useState<ImportPreviewResponse>()
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     file: file ? null : '请选择要导入的文件',
   }))
 
@@ -65,7 +65,7 @@ export function OrgImportModal({ onClose, onCommitted }: OrgImportModalProps) {
   }, [])
 
   const runPreview = useCallback(async () => {
-    if (working || !validate() || !file) return
+    if (working || !validateSubmit() || !file) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -77,7 +77,7 @@ export function OrgImportModal({ onClose, onCommitted }: OrgImportModalProps) {
       setWorking(false)
       setUploadProgress(undefined)
     }
-  }, [file, validate, working])
+  }, [file, validateSubmit, working])
 
   const commit = useCallback(async () => {
     if (!preview) return
@@ -95,15 +95,15 @@ export function OrgImportModal({ onClose, onCommitted }: OrgImportModalProps) {
   }, [onCommitted, preview])
 
   return (
-    <Drawer open onOpenChange={(open) => !open && !working && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>批量导入组织架构</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>批量导入组织架构</DialogTitle>
+          <DialogDescription>
             一份表里同时建院系、专业与班级。先上传做校验预览,确认无误后提交。
-          </DrawerDescription>
-        </DrawerHeader>
-        <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <Steps steps={IMPORT_STEPS} current={preview ? 2 : file ? 1 : 0} />
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" size="sm" leftIcon={Download} onClick={() => void downloadTemplate()}>
@@ -124,7 +124,6 @@ export function OrgImportModal({ onClose, onCommitted }: OrgImportModalProps) {
               disabled={working}
               type="file"
               accept=".xlsx,.csv"
-              invalid={Boolean(errors.file)}
               onBlur={() => validate(['file'])}
               onChange={(event) => {
                 const selected = event.target.files?.[0]
@@ -147,7 +146,7 @@ export function OrgImportModal({ onClose, onCommitted }: OrgImportModalProps) {
           />
 
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </DrawerBody>
+        </DialogBody>
         <ImportActionFooter
           preview={preview}
           fileSelected={Boolean(file)}
@@ -157,7 +156,7 @@ export function OrgImportModal({ onClose, onCommitted }: OrgImportModalProps) {
           onPreview={() => void runPreview()}
           onCommit={() => void commit()}
         />
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }

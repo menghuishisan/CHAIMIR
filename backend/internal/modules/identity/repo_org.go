@@ -4,10 +4,10 @@ package identity
 import (
 	"context"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/identity/internal/sqlcgen"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/storeerr"
 )
 
 // lockOrganizationScope 串行化同租户组织变更与档案挂靠,阻止检查后父级被并发软删除。
@@ -21,7 +21,7 @@ func (t *txStore) CreateDepartment(ctx context.Context, tenantID, id int64, req 
 		return Department{}, err
 	}
 	row, err := t.q.CreateDepartment(ctx, sqlcgen.CreateDepartmentParams{ID: id, TenantID: tenantID, Name: req.Name, Code: pgtypex.Text(req.Code)})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return Department{}, apperr.ErrIdentityOrgCodeConflict.WithCause(err)
 	}
 	if err != nil {
@@ -61,7 +61,7 @@ func (t *txStore) UpdateDepartment(ctx context.Context, tenantID, id int64, req 
 		return Department{}, apperr.ErrNotFound
 	}
 	row, err := t.q.UpdateDepartment(ctx, sqlcgen.UpdateDepartmentParams{ID: id, TenantID: tenantID, Name: req.Name, Code: pgtypex.Text(req.Code)})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return Department{}, apperr.ErrIdentityOrgCodeConflict.WithCause(err)
 	}
 	if err != nil {

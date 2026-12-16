@@ -15,21 +15,19 @@ import (
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/jsonx"
+	"chaimir/internal/platform/storeerr"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
 	"chaimir/internal/platform/workload"
-	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
-	"chaimir/pkg/question"
 	"chaimir/pkg/snowflake"
 )
 
@@ -56,27 +54,27 @@ type Service struct {
 	cfg              config.JudgeConfig
 	hmacKey          []byte
 	objectStorage    objectStorage
-	sandbox          contracts.SandboxService
+	sandbox          contracts.JudgeSandboxService
 	content          contracts.ContentJudgeReadService
 	audit            audit.Writer
-	identity         contracts.IdentityService
+	auditAccounts    contracts.AccountReader
+	identity         contracts.JudgeIdentity
 	bus              eventbus.Bus
-	wsHub            *ws.Hub
 }
 
 // ServiceDeps 是 judge service 的装配依赖集合。
 type ServiceDeps struct {
-	Store    Store
-	IDs      snowflake.Generator
-	Config   config.JudgeConfig
-	Auth     config.AuthConfig
-	Storage  *storage.Storage
-	Sandbox  contracts.SandboxService
-	Content  contracts.ContentJudgeReadService
-	Audit    audit.Writer
-	Identity contracts.IdentityService
-	EventBus eventbus.Bus
-	WSHub    *ws.Hub
+	Store         Store
+	IDs           snowflake.Generator
+	Config        config.JudgeConfig
+	Auth          config.AuthConfig
+	Storage       *storage.Storage
+	Sandbox       contracts.JudgeSandboxService
+	Content       contracts.ContentJudgeReadService
+	Audit         audit.Writer
+	AuditAccounts contracts.AccountReader
+	Identity      contracts.JudgeIdentity
+	EventBus      eventbus.Bus
 }
 
 // NewService 构造 judge 服务,不接收数据库连接,由装配层传入 Store。
@@ -103,7 +101,10 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		return nil, fmt.Errorf("judge service 缺少审计写入器")
 	}
 	if deps.Identity == nil {
-		return nil, fmt.Errorf("judge service 缺少身份读取契约")
+		return nil, fmt.Errorf("judge service 缺少租户模块授权")
+	}
+	if deps.AuditAccounts == nil {
+		return nil, fmt.Errorf("judge service 缺少审计账号读取器")
 	}
 	if deps.EventBus == nil {
 		return nil, fmt.Errorf("judge service 缺少事件总线")
@@ -117,9 +118,9 @@ func NewService(deps ServiceDeps) (*Service, error) {
 		sandbox:       deps.Sandbox,
 		content:       deps.Content,
 		audit:         deps.Audit,
+		auditAccounts: deps.AuditAccounts,
 		identity:      deps.Identity,
 		bus:           deps.EventBus,
-		wsHub:         deps.WSHub,
 	}, nil
 }
 
@@ -318,14 +319,14 @@ func (s *Service) findExistingTaskBySourceRef(ctx context.Context, tenantID int6
 	if err == nil {
 		return existing, true, nil
 	}
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return JudgeTask{}, false, nil
 	}
 	return JudgeTask{}, false, apperr.ErrJudgeTaskEnqueueFailed.WithCause(err)
 }
 
-// FindExactMatch 查询完全相同提交。
-func (s *Service) FindExactMatch(ctx context.Context, tenantID int64, problemRef, codeHash string) ([]contracts.FingerprintMatch, error) {
+// findExactMatch 查询完全相同提交。
+func (s *Service) findExactMatch(ctx context.Context, tenantID int64, problemRef, codeHash string) ([]contracts.FingerprintMatch, error) {
 	if tenantID <= 0 || strings.TrimSpace(problemRef) == "" || !pkgcrypto.ValidSHA256Hex(codeHash) {
 		return nil, apperr.ErrFingerprintRequestInvalid
 	}
@@ -554,11 +555,11 @@ func (s *Service) snapshotExtraInputForJudger(typ int16, expectation map[string]
 		if !exists {
 			return out, nil
 		}
-		definition, err := question.Decode(expectation, false)
+		definition, err := contracts.DecodeTheoryFace(expectation)
 		if err != nil {
 			return nil, apperr.ErrJudgerConfigInvalid.WithCause(err)
 		}
-		if _, err := definition.Normalize(answer, true); err != nil {
+		if _, err := definition.StudentAnswer(answer); err != nil {
 			return nil, apperr.ErrJudgeSubmitInvalid.WithCause(err)
 		}
 		out["student_answer"] = answer

@@ -5,9 +5,9 @@ import (
 	"fmt"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
-	"chaimir/pkg/apperr"
 )
 
 // contractSubmitFromDTO 把内部 HTTP 请求转换为跨模块判题契约,来源标识只取服务签名上下文。

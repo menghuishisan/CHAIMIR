@@ -14,27 +14,5 @@ export {
 } from "./TeachingFrameStage";
 export { TeachingFrameStream, type TeachingFrameStreamProps } from "./TeachingFrameStream";
 export { CodeTracePanel, type CodeTracePanelProps } from "./CodeTracePanel";
-export {
-  asidePanels,
-  frameHasAside,
-  partitionAnnotations,
-  pickPatterns,
-  type AnnotationPartition,
-  type AsidePanel,
-} from "./frameLayout";
-export {
-  frameHasStream,
-  frameStreamEntries,
-  type FrameStreamEntry,
-} from "./frameStream";
-export {
-  EMPHASIS_LABEL,
-  LIFECYCLE_LABEL,
-  matrixCellId,
-  patternElementIds,
-  progressPercent,
-  resolveEmphasis,
-  shortLabel,
-  type FrameEmphasis,
-  type PatternDensity,
-} from "./frameVisual";
+export { frameHasAside } from "./frameLayout";
+export { frameStreamEntries } from "./frameStream";

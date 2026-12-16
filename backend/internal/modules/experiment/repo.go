@@ -3,21 +3,20 @@ package experiment
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
-	"strconv"
 	"time"
 
 	"chaimir/internal/contracts"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/experiment/internal/sqlcgen"
 	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
-	pkgcrypto "chaimir/pkg/crypto"
+	"chaimir/internal/platform/storeerr"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -38,7 +37,7 @@ type TxStore interface {
 	CreateExperiment(context.Context, Experiment) (Experiment, error)
 	GetExperiment(context.Context, int64, int64) (Experiment, error)
 	ListExperiments(context.Context, int64, int64, int16, string, int, int) ([]Experiment, int64, error)
-	CountPublishedExperimentsByShape(context.Context, int64, int64) (map[string]map[string]int64, error)
+	CountPublishedExperimentsByShape(context.Context, int64, int64) (pagex.Facets, error)
 	UpdateExperiment(context.Context, Experiment) (Experiment, error)
 	UnpublishExperiment(context.Context, int64, int64) (Experiment, error)
 	PublishExperimentIfUnchanged(context.Context, int64, int64, time.Time) (Experiment, error)
@@ -141,7 +140,7 @@ func (s *store) PrivilegedTx(ctx context.Context, fn func(context.Context, TxSto
 }
 
 func mapLookupError(err error, notFound *apperr.Error) error {
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return notFound.WithCause(err)
 	}
 	return apperr.AsAppError(err)
@@ -202,15 +201,15 @@ func (tx *txStore) ListExperiments(ctx context.Context, tenantID, courseID int64
 }
 
 // CountPublishedExperimentsByShape 统计学生可见已发布实验的协作与报告形态。
-func (tx *txStore) CountPublishedExperimentsByShape(ctx context.Context, tenantID, courseID int64) (map[string]map[string]int64, error) {
+func (tx *txStore) CountPublishedExperimentsByShape(ctx context.Context, tenantID, courseID int64) (pagex.Facets, error) {
 	rows, err := tx.q.CountPublishedExperimentsByShape(ctx, sqlcgen.CountPublishedExperimentsByShapeParams{TenantID: tenantID, PublishedStatus: ExperimentStatusPublished, CourseID: courseID})
 	if err != nil {
 		return nil, apperr.ErrExperimentInvalid.WithCause(err)
 	}
-	out := map[string]map[string]int64{"collab_mode": {}, "require_report": {"true": 0, "false": 0}}
+	out := pagex.Facets{"collab_mode": {}, "require_report": {"true": 0, "false": 0}}
 	for _, row := range rows {
-		out["collab_mode"][strconv.Itoa(int(row.CollabMode))] += row.Count
-		out["require_report"][strconv.FormatBool(row.RequireReport)] += row.Count
+		out["collab_mode"].Add(row.CollabMode, row.Count)
+		out["require_report"].Add(row.RequireReport, row.Count)
 	}
 	return out, nil
 }
@@ -248,7 +247,7 @@ func (tx *txStore) UnpublishExperiment(ctx context.Context, tenantID, id int64) 
 // PublishExperimentIfUnchanged 仅发布预拉取期间未被编辑的草稿版本。
 func (tx *txStore) PublishExperimentIfUnchanged(ctx context.Context, tenantID, id int64, expectedUpdatedAt time.Time) (Experiment, error) {
 	row, err := tx.q.PublishExperimentIfUnchanged(ctx, sqlcgen.PublishExperimentIfUnchangedParams{
-		TenantID: tenantID, ID: id, ExpectedUpdatedAt: timex.RequiredTimestamptz(expectedUpdatedAt),
+		TenantID: tenantID, ID: id, ExpectedUpdatedAt: pgtypex.RequiredTimestamptz(expectedUpdatedAt),
 	})
 	if err != nil {
 		return Experiment{}, apperr.ErrExperimentStateInvalid.WithCause(err)
@@ -412,7 +411,7 @@ func (tx *txStore) ListGroupInstanceSources(ctx context.Context, tenantID, group
 	}
 	out := make([]string, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, InstanceSourceRef(row.ID, timex.FromTimestamptz(row.StartedAt).UTC().Year()))
+		out = append(out, InstanceSourceRef(row.ID, pgtypex.FromTimestamptz(row.StartedAt).UTC().Year()))
 	}
 	return out, nil
 }
@@ -427,7 +426,7 @@ func (tx *txStore) GetEntryInstance(ctx context.Context, tenantID, experimentID,
 
 // CreateInstance 创建实验实例控制记录。
 func (tx *txStore) CreateInstance(ctx context.Context, item ExperimentInstance) (ExperimentInstance, error) {
-	row, err := tx.q.CreateExperimentInstance(ctx, sqlcgen.CreateExperimentInstanceParams{ID: item.ID, TenantID: item.TenantID, ExperimentID: item.ExperimentID, OwnerAccountID: item.OwnerAccountID, GroupID: pgtypex.Int8(item.GroupID), GenerationID: item.GenerationID, StartedAt: timex.RequiredTimestamptz(item.StartedAt)})
+	row, err := tx.q.CreateExperimentInstance(ctx, sqlcgen.CreateExperimentInstanceParams{ID: item.ID, TenantID: item.TenantID, ExperimentID: item.ExperimentID, OwnerAccountID: item.OwnerAccountID, GroupID: pgtypex.Int8(item.GroupID), GenerationID: item.GenerationID, StartedAt: pgtypex.RequiredTimestamptz(item.StartedAt)})
 	if err != nil {
 		return ExperimentInstance{}, apperr.ErrExperimentInstanceInvalid.WithCause(err)
 	}
@@ -535,7 +534,7 @@ func (tx *txStore) ClaimRecyclableInstances(ctx context.Context, pausedTimeoutSe
 	}
 	out := make([]instanceRecycleCandidate, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, instanceRecycleCandidate{ID: row.ID, TenantID: row.TenantID, GenerationID: row.GenerationID, Status: row.Status, LastActiveAt: timex.FromTimestamptz(row.LastActiveAt)})
+		out = append(out, instanceRecycleCandidate{ID: row.ID, TenantID: row.TenantID, GenerationID: row.GenerationID, Status: row.Status, LastActiveAt: pgtypex.FromTimestamptz(row.LastActiveAt)})
 	}
 	return out, nil
 }
@@ -548,7 +547,7 @@ func (tx *txStore) ListLiveInstancesByCourse(ctx context.Context, tenantID, cour
 	}
 	out := make([]instanceRecycleCandidate, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, instanceRecycleCandidate{ID: row.ID, TenantID: row.TenantID, GenerationID: row.GenerationID, Status: row.Status, LastActiveAt: timex.FromTimestamptz(row.LastActiveAt)})
+		out = append(out, instanceRecycleCandidate{ID: row.ID, TenantID: row.TenantID, GenerationID: row.GenerationID, Status: row.Status, LastActiveAt: pgtypex.FromTimestamptz(row.LastActiveAt)})
 	}
 	return out, nil
 }
@@ -606,7 +605,7 @@ func (tx *txStore) UpsertCheckpoint(ctx context.Context, item CheckpointResult) 
 		judgeTaskID = pgtypex.Int8(id)
 	}
 	row, err := tx.q.UpsertCheckpointResult(ctx, sqlcgen.UpsertCheckpointResultParams{SubmissionID: item.SubmissionID, TenantID: item.TenantID, InstanceID: item.InstanceID, CheckpointID: item.CheckpointID, JudgeTaskID: judgeTaskID, Passed: item.Passed, Column7: fmt.Sprintf("%.2f", item.Score), DetailRef: pgtypex.Text(item.DetailRef), BindingOutput: bindingOutput})
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return CheckpointResult{}, apperr.ErrExperimentInstanceStateInvalid.WithCause(err)
 	}
 	if err != nil {
@@ -656,7 +655,7 @@ func (tx *txStore) GetReportByInstanceStudent(ctx context.Context, tenantID, ins
 	if err != nil {
 		return ExperimentReport{}, mapLookupError(err, apperr.ErrExperimentReportNotFound)
 	}
-	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: timex.FromTimestamptz(row.SubmittedAt)}, nil
+	return ExperimentReport{TenantID: row.TenantID, InstanceID: row.InstanceID, StudentID: row.StudentID, ContentRef: row.ContentRef, ManualScore: row.ManualScore, Comment: pgtypex.TextValue(row.Comment), Status: row.Status, SubmittedAt: pgtypex.FromTimestamptz(row.SubmittedAt)}, nil
 }
 
 // CountExperimentsByStatus 按状态聚合教师实验列表(套用课程与关键词,不套用状态)。
@@ -779,11 +778,8 @@ func (tx *txStore) CreateExperimentEventOutbox(ctx context.Context, item Experim
 
 // ClaimPendingExperimentEventOutbox 跨租户领取待发布、失败待重试或卡住超时的得分事件。
 func (tx *txStore) ClaimPendingExperimentEventOutbox(ctx context.Context, limit, maxAttempts int32, staleBefore, leaseUntil time.Time) ([]ExperimentEventOutbox, error) {
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return nil, apperr.ErrExperimentEventFailed.WithCause(err)
-	}
-	rows, err := tx.q.ClaimPendingExperimentEventOutbox(ctx, sqlcgen.ClaimPendingExperimentEventOutboxParams{LeaseToken: leaseToken, LeaseUntil: timex.RequiredTimestamptz(leaseUntil), StaleBefore: timex.RequiredTimestamptz(staleBefore), PageLimit: limit, MaxAttempts: maxAttempts})
+	leaseToken := rand.Text()
+	rows, err := tx.q.ClaimPendingExperimentEventOutbox(ctx, sqlcgen.ClaimPendingExperimentEventOutboxParams{LeaseToken: leaseToken, LeaseUntil: pgtypex.RequiredTimestamptz(leaseUntil), StaleBefore: pgtypex.RequiredTimestamptz(staleBefore), PageLimit: limit, MaxAttempts: maxAttempts})
 	if err != nil {
 		return nil, apperr.ErrExperimentEventFailed.WithCause(err)
 	}

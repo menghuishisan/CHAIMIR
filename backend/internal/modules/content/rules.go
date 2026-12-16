@@ -5,9 +5,9 @@ import (
 	"regexp"
 	"strings"
 
+	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/storage"
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/question"
 )
 
 const contentBodyMaxInlineStringBytes = 16 * 1024
@@ -63,7 +63,7 @@ func validateTheoryQuestionBody(body map[string]any) error {
 	if _, exists := body["judge_config"]; exists {
 		return apperr.ErrContentBodyInvalid
 	}
-	if _, err := question.Decode(body, true); err != nil {
+	if _, err := contracts.DecodeTheoryKey(body); err != nil {
 		return apperr.ErrContentBodyInvalid.WithCause(err)
 	}
 	return nil

@@ -26,13 +26,13 @@ import {
   FormField,
   IconButton,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   PageSection,
@@ -45,9 +45,10 @@ import {
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
-import { useActiveAnchor, useAsyncResource } from '../../../../hooks'
+import { useAnchorNavigation, useAsyncResource } from '../../../../hooks'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { formatCalendarDate, formatGpa } from '../../../../utils/formatters'
+import { handOffRemovedFocus } from '../../../../utils/handOffRemovedFocus'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 
 /** 三个分组的锚点(左侧目录与外部链接共用,如学业预警页的「调整预警规则」) */
@@ -56,7 +57,6 @@ const GRADE_GROUPS = [
   { id: 'semesters', label: '学期' },
   { id: 'warning-rules', label: '预警规则' },
 ]
-const GRADE_GROUP_IDS = GRADE_GROUPS.map((group) => group.id)
 
 /**
  * SchoolAdminGradeSettingsPage 承载等级规则、学期与预警规则三项配置。设计 §7.5:
@@ -64,7 +64,7 @@ const GRADE_GROUP_IDS = GRADE_GROUPS.map((group) => group.id)
  * 三项配置各有自己的提交动作;配置项不多,一页看完更方便对照(不再用标签页把它们隔开)。
  */
 export default function SchoolAdminGradeSettingsPage() {
-  const [active, setActive] = useActiveAnchor(GRADE_GROUP_IDS)
+  const anchors = useAnchorNavigation(GRADE_GROUPS)
   return (
     <PageScaffold>
       <PageHeader title="成绩配置" description="等级换算、学期与学业预警阈值,影响全校成绩的计算与预警。" />
@@ -72,21 +72,17 @@ export default function SchoolAdminGradeSettingsPage() {
         <AnchorNav
           label="成绩配置分组"
           items={GRADE_GROUPS}
-          activeId={active}
-          onSelect={(id) => {
-            setActive(id)
-            document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-          }}
+          {...anchors}
           className="lg:w-48 lg:shrink-0"
         />
         <div className="flex min-w-0 flex-1 flex-col">
-          <section id="level-rules" className="scroll-mt-6">
+          <section id="level-rules" tabIndex={-1} className="scroll-mt-6">
             <LevelConfigsSection />
           </section>
-          <section id="semesters" className="scroll-mt-6">
+          <section id="semesters" tabIndex={-1} className="scroll-mt-6">
             <SemestersSection />
           </section>
-          <section id="warning-rules" className="scroll-mt-6">
+          <section id="warning-rules" tabIndex={-1} className="scroll-mt-6">
             <WarningRulesSection />
           </section>
         </div>
@@ -200,7 +196,7 @@ function LevelConfigCard({ config, onEdit }: LevelConfigCardProps) {
           不给 mobileCard:这是 3 列短值对照表(不低于 / 等级 / 绩点),375 下不溢出,
           而它的意义正在于逐行横向对照 —— 摊成卡片会把对照关系拆散(§6.4.1 规则 3 的例外)。
         */}
-        <Table columns={columns} data={sorted} rowKey={(rule) => rule.grade} elevated={false} />
+        <Table columns={columns} data={sorted} rowKey={(rule) => rule.grade} elevated={false} compact />
         <div className="flex flex-wrap gap-1.5">
           <Badge tone="neutral">不及格上限 {config.warning_rules.fail_count} 门</Badge>
           <Badge tone="neutral">绩点下限 {formatGpa(config.warning_rules.min_gpa)}</Badge>
@@ -240,7 +236,7 @@ function LevelConfigFormModal({ config, onClose, onSaved }: LevelConfigFormModal
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
 
-  const { errors, validate } = useFormValidation(() => {
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => {
     const next: Record<string, string | null> = {
       name: name.trim() ? null : '请输入规则名称',
       failCount: failCount.trim() === '' || !Number.isInteger(Number(failCount)) || Number(failCount) < 0
@@ -266,7 +262,7 @@ function LevelConfigFormModal({ config, onClose, onSaved }: LevelConfigFormModal
   })
 
   const submit = useCallback(async () => {
-    if (working || !validate()) return
+    if (working || !validateSubmit()) return
     const fail = Number(failCount)
     const gpa = Number(minGpa)
 
@@ -289,21 +285,21 @@ function LevelConfigFormModal({ config, onClose, onSaved }: LevelConfigFormModal
     } finally {
       setWorking(false)
     }
-  }, [config?.id, editing, failCount, isDefault, minGpa, name, onSaved, rules, validate, working])
+  }, [config?.id, editing, failCount, isDefault, minGpa, name, onSaved, rules, validateSubmit, working])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="xl">
-        <ModalHeader>
-          <ModalTitle>{editing ? '编辑等级规则' : '新建等级规则'}</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="xl">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑等级规则' : '新建等级规则'}</DialogTitle>
+          <DialogDescription>
             每一档声明「不低于多少分即为某等级」。系统按分数从高到低匹配,最低一档要覆盖到 0 分。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <FormField label="规则名称" htmlFor="level-name" required error={errors.name}>
-              <Input id="level-name" value={name} invalid={Boolean(errors.name)} onBlur={() => validate(['name'])} onChange={(event) => setName(event.target.value)} />
+              <Input id="level-name" value={name} onBlur={() => validate(['name'])} onChange={(event) => setName(event.target.value)} />
             </FormField>
             <FormField label="是否默认" helper="默认规则用于新课程的成绩换算">
               <Checkbox
@@ -341,7 +337,6 @@ function LevelConfigFormModal({ config, onClose, onSaved }: LevelConfigFormModal
                         min="0"
                         max="100"
                         value={rule.min}
-                        invalid={Boolean(errors[`min-${index}`])}
                         onBlur={() => validate([`min-${index}`])}
                         onChange={(event) =>
                           patchRule(setRules, index, { min: event.target.value })
@@ -352,7 +347,6 @@ function LevelConfigFormModal({ config, onClose, onSaved }: LevelConfigFormModal
                       <Input
                         id={`rule-grade-${index}`}
                         value={rule.grade}
-                        invalid={Boolean(errors[`grade-${index}`])}
                         onBlur={() => validate([`grade-${index}`])}
                         placeholder="优"
                         onChange={(event) => patchRule(setRules, index, { grade: event.target.value })}
@@ -366,7 +360,6 @@ function LevelConfigFormModal({ config, onClose, onSaved }: LevelConfigFormModal
                         max="4"
                         step="0.1"
                         value={rule.gpa}
-                        invalid={Boolean(errors[`gpa-${index}`])}
                         onBlur={() => validate([`gpa-${index}`])}
                         onChange={(event) =>
                           patchRule(setRules, index, { gpa: event.target.value })
@@ -386,7 +379,7 @@ function LevelConfigFormModal({ config, onClose, onSaved }: LevelConfigFormModal
             )}
           </div>
 
-          {errors.mapping ? <Callout tone="danger">{errors.mapping}</Callout> : null}
+          {errors.mapping ? <Callout tone="danger" tabIndex={-1}>{errors.mapping}</Callout> : null}
           <div className="grid gap-4 rounded-md bg-surface-hover p-4 sm:grid-cols-2">
             <FormField
               label="不及格门数上限"
@@ -400,7 +393,6 @@ function LevelConfigFormModal({ config, onClose, onSaved }: LevelConfigFormModal
                 type="number"
                 min="0"
                 value={failCount}
-                invalid={Boolean(errors.failCount)}
                 onBlur={() => validate(['failCount'])}
                 onChange={(event) => setFailCount(event.target.value)}
               />
@@ -419,7 +411,6 @@ function LevelConfigFormModal({ config, onClose, onSaved }: LevelConfigFormModal
                 max="4"
                 step="0.1"
                 value={minGpa}
-                invalid={Boolean(errors.minGpa)}
                 onBlur={() => validate(['minGpa'])}
                 onChange={(event) => setMinGpa(event.target.value)}
               />
@@ -427,17 +418,17 @@ function LevelConfigFormModal({ config, onClose, onSaved }: LevelConfigFormModal
           </div>
 
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" loading={working} onClick={() => void submit()}>
             {editing ? '保存规则' : '创建规则'}
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -582,7 +573,7 @@ function SemesterFormModal({ onClose, onSaved }: SemesterFormModalProps) {
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
 
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     name: name.trim() ? null : '请输入学期名称',
     startDate: startDate ? null : '请选择开始日期',
     endDate: !endDate ? '请选择结束日期' : startDate && endDate < startDate ? '结束日期不能早于开始日期' : null,
@@ -591,7 +582,7 @@ function SemesterFormModal({ onClose, onSaved }: SemesterFormModalProps) {
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (working || !validate()) return
+      if (working || !validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -609,23 +600,22 @@ function SemesterFormModal({ onClose, onSaved }: SemesterFormModalProps) {
         setWorking(false)
       }
     },
-    [endDate, isCurrent, name, onSaved, startDate, validate, working],
+    [endDate, isCurrent, name, onSaved, startDate, validateSubmit, working],
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>新建学期</ModalTitle>
-          <ModalDescription>学期建立后不可修改,请确认名称与区间无误。</ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>新建学期</DialogTitle>
+          <DialogDescription>学期建立后不可修改,请确认名称与区间无误。</DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField label="学期名称" htmlFor="semester-name" required helper="如 2026 春季学期" error={errors.name}>
               <Input
                 id="semester-name"
                 value={name}
-                invalid={Boolean(errors.name)}
                 onBlur={() => validate(['name'])}
                 onChange={(event) => setName(event.target.value)}
               />
@@ -636,7 +626,6 @@ function SemesterFormModal({ onClose, onSaved }: SemesterFormModalProps) {
                   id="semester-start"
                   type="date"
                   value={startDate}
-                  invalid={Boolean(errors.startDate)}
                   onBlur={() => validate(['startDate'])}
                   onChange={(event) => setStartDate(event.target.value)}
                 />
@@ -646,7 +635,6 @@ function SemesterFormModal({ onClose, onSaved }: SemesterFormModalProps) {
                   id="semester-end"
                   type="date"
                   value={endDate}
-                  invalid={Boolean(errors.endDate)}
                   onBlur={() => validate(['endDate'])}
                   onChange={(event) => setEndDate(event.target.value)}
                 />
@@ -658,18 +646,18 @@ function SemesterFormModal({ onClose, onSaved }: SemesterFormModalProps) {
               onCheckedChange={(checked) => setIsCurrent(checked === true)}
             />
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               创建学期
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -705,7 +693,7 @@ function WarningRulesForm({ rules, onSaved }: WarningRulesFormProps) {
   const [minGpa, setMinGpa] = useState(String(rules.min_gpa))
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     failCount: failCount.trim() === '' || !Number.isInteger(Number(failCount)) || Number(failCount) < 0
       ? '不及格门数上限要填写 0 或更大的整数' : null,
     minGpa: minGpa.trim() === '' || !Number.isFinite(Number(minGpa)) || Number(minGpa) < 0 || Number(minGpa) > 4
@@ -715,7 +703,7 @@ function WarningRulesForm({ rules, onSaved }: WarningRulesFormProps) {
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (working || !validate()) return
+      if (working || !validateSubmit()) return
       const fail = Number(failCount)
       const gpa = Number(minGpa)
       setFormError(undefined)
@@ -730,14 +718,14 @@ function WarningRulesForm({ rules, onSaved }: WarningRulesFormProps) {
         setWorking(false)
       }
     },
-    [failCount, minGpa, onSaved, validate, working],
+    [failCount, minGpa, onSaved, validateSubmit, working],
   )
 
   return (
     <Card>
       <CardHeader title="阈值设置" description="修改后对下一次扫描生效,已产生的预警不受影响。" />
       <CardBody>
-        <form onSubmit={submit} noValidate className="flex flex-col gap-4">
+        <form ref={validationRef} onSubmit={submit} noValidate className="flex flex-col gap-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <FormField
               label="不及格门数上限"
@@ -751,7 +739,6 @@ function WarningRulesForm({ rules, onSaved }: WarningRulesFormProps) {
                 type="number"
                 min="0"
                 value={failCount}
-                invalid={Boolean(errors.failCount)}
                 onBlur={() => validate(['failCount'])}
                 onChange={(event) => setFailCount(event.target.value)}
               />
@@ -770,7 +757,6 @@ function WarningRulesForm({ rules, onSaved }: WarningRulesFormProps) {
                 max="4"
                 step="0.1"
                 value={minGpa}
-                invalid={Boolean(errors.minGpa)}
                 onBlur={() => validate(['minGpa'])}
                 onChange={(event) => setMinGpa(event.target.value)}
               />
@@ -781,6 +767,7 @@ function WarningRulesForm({ rules, onSaved }: WarningRulesFormProps) {
 
           {/* 保存态常显(§6.5.3 第 ③ 族):两项阈值改了几处、存没存,在任何滚动位置都看得见 */}
           <StickySaveBar
+            ref={handOffRemovedFocus}
             dirtyCount={
               [
                 failCount.trim() !== String(rules.fail_count),

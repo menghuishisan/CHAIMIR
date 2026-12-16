@@ -7,10 +7,10 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
-	"chaimir/pkg/apperr"
 )
 
 // CreateCheatRecord 创建教师确认后的违规处理记录。

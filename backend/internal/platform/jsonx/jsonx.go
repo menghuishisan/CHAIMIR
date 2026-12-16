@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/intx"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 
@@ -25,16 +25,16 @@ func RawMessage(data []byte) json.RawMessage {
 
 // MarshalDeterministic 使用平台统一选项编码确定性 JSON 字节。
 func MarshalDeterministic(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	if err := jsonv2.MarshalWrite(&buf, v,
+	data, err := jsonv2.Marshal(v,
 		jsonv2.Deterministic(true),
 		jsonv2.FormatNilMapAsNull(true),
 		jsonv2.FormatNilSliceAsNull(true),
 		jsontext.EscapeForHTML(true),
-	); err != nil {
+	)
+	if err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	return data, nil
 }
 
 // EncodeLineBytes 将结构化输入编码为确定性单行 JSON,用于受控命令 stdin。
@@ -126,7 +126,7 @@ func IntFromAny(v any) int {
 // Int32FromAny 把 JSON 数字或数字字符串转换为 int32,无效值返回默认值。
 func Int32FromAny(v any, defaultValue int32) int32 {
 	if n, ok := int64Scalar(v); ok {
-		converted, fits := intx.Int64ToInt32(n)
+		converted, fits := intx.Int32(n)
 		if !fits {
 			return defaultValue
 		}
@@ -138,7 +138,7 @@ func Int32FromAny(v any, defaultValue int32) int32 {
 // Int16FromAny 把 JSON 数字或数字字符串转换为 int16,无效值返回默认值。
 func Int16FromAny(v any, defaultValue int16) int16 {
 	if n, ok := int64Scalar(v); ok {
-		converted, fits := intx.Int64ToInt16(n)
+		converted, fits := intx.Int16(n)
 		if !fits {
 			return defaultValue
 		}
@@ -292,20 +292,4 @@ func ValueFromPath(root map[string]any, path string) any {
 // StringFromPath 按点路径读取 JSON 标量字符串。
 func StringFromPath(root map[string]any, path string) string {
 	return StringFromAny(ValueFromPath(root, path))
-}
-
-// StringMapFromAny 把 JSON 对象转换为字符串映射,空键和空值会被丢弃。
-func StringMapFromAny(v any) map[string]string {
-	raw, ok := v.(map[string]any)
-	if !ok {
-		return map[string]string{}
-	}
-	out := make(map[string]string, len(raw))
-	for key, value := range raw {
-		s := strings.TrimSpace(StringFromAny(value))
-		if strings.TrimSpace(key) != "" && s != "" {
-			out[key] = s
-		}
-	}
-	return out
 }

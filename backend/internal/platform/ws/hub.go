@@ -10,14 +10,14 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/jsonx"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/netx"
 	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/terminal"
@@ -29,6 +29,7 @@ import (
 type Hub struct {
 	mu           sync.RWMutex
 	topics       map[string]map[*Conn]struct{}
+	connections  map[*Conn]SessionKey // nil 表示已停止接收连接。
 	sessions     map[SessionKey]*Conn
 	originPolicy OriginPolicy
 	options      HubOptions
@@ -39,13 +40,11 @@ type Conn struct {
 	socket    *websocket.Conn
 	send      chan outboundMessage
 	topics    map[string]struct{}
-	done      <-chan struct{}
 	ctx       context.Context
 	cancel    context.CancelCauseFunc
 	closeOnce sync.Once
 	closeErr  error
 	hub       *Hub
-	session   SessionKey
 	guard     atomic.Pointer[func(context.Context) error]
 }
 
@@ -70,6 +69,11 @@ type SessionKey struct {
 	LoginID   int64 // Set only when replacement is local to one logical login.
 }
 
+// SessionCloser 只允许按已授权的会话标识关闭连接。
+type SessionCloser interface {
+	CloseSession(SessionKey) error
+}
+
 // HubOptions 描述 WebSocket 连接的统一生命周期边界。
 type HubOptions struct {
 	ReadTimeout  time.Duration
@@ -88,8 +92,8 @@ type OriginPolicy struct {
 func NewOriginPolicy(origins []string, trustedProxies []string) OriginPolicy {
 	allowed := make(map[string]struct{}, len(origins))
 	for _, raw := range origins {
-		if origin, present, valid := normalizeOrigin(raw); present && valid {
-			allowed[origin] = struct{}{}
+		if netx.ValidHTTPOrigin(raw) {
+			allowed[strings.ToLower(raw)] = struct{}{}
 		}
 	}
 	trusted := make([]*net.IPNet, 0, len(trustedProxies))
@@ -103,31 +107,38 @@ func NewOriginPolicy(origins []string, trustedProxies []string) OriginPolicy {
 
 // Check 判断请求 Origin 是否为同源或白名单内来源。
 func (p OriginPolicy) Check(r *http.Request) bool {
-	origin, present, valid := normalizeOrigin(r.Header.Get("Origin"))
-	if !present {
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
 		return true
 	}
-	if !valid {
+	if len(origins) != 1 || !netx.ValidHTTPOrigin(origins[0]) {
 		return false
 	}
-	if origin == p.requestOrigin(r) {
+	origin := strings.ToLower(origins[0])
+	requestOrigin := p.requestOrigin(r)
+	if requestOrigin == "" {
+		return false
+	}
+	if strings.EqualFold(origin, requestOrigin) {
 		return true
 	}
 	_, ok := p.allowed[origin]
 	return ok
 }
 
-// requestOrigin 根据受信代理头、URL 和 TLS 推导当前请求的同源 origin。
+// requestOrigin 以实际连接为准，仅接受可信代理给出的单一外部协议。
 func (p OriginPolicy) requestOrigin(r *http.Request) string {
 	scheme := "http"
-	if p.isTrustedProxy(r) {
-		if forwarded := r.Header.Get("X-Forwarded-Proto"); forwarded == "http" || forwarded == "https" {
-			scheme = forwarded
-		}
-	} else if r.URL != nil && (r.URL.Scheme == "http" || r.URL.Scheme == "https") {
-		scheme = r.URL.Scheme
-	} else if r.TLS != nil {
+	if r.TLS != nil {
 		scheme = "https"
+	}
+	if p.isTrustedProxy(r) {
+		if forwarded := r.Header.Values("X-Forwarded-Proto"); len(forwarded) > 0 {
+			if len(forwarded) != 1 || (forwarded[0] != "http" && forwarded[0] != "https") {
+				return ""
+			}
+			scheme = forwarded[0]
+		}
 	}
 	return scheme + "://" + r.Host
 }
@@ -181,6 +192,7 @@ func NewHub(policy OriginPolicy, options HubOptions) (*Hub, error) {
 	}
 	return &Hub{
 		topics:       make(map[string]map[*Conn]struct{}),
+		connections:  make(map[*Conn]SessionKey),
 		sessions:     make(map[SessionKey]*Conn),
 		originPolicy: policy,
 		options:      options,
@@ -287,95 +299,70 @@ func (c *Conn) checkAuthorization() error {
 	return c.ctx.Err()
 }
 
-// Serve 建立固定订阅型连接,由业务回调完成鉴权和初始订阅。
-func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, subscribe func(c *Conn) error) error {
-	if h == nil {
-		return fmt.Errorf("WebSocket Hub 未初始化")
-	}
+// Serve 建立固定订阅型连接，订阅成功后由 Hub 读取直到客户端断开。
+func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, subscribe func(*Conn) error) error {
 	if subscribe == nil {
 		return fmt.Errorf("WebSocket 订阅回调不能为空")
 	}
-	if !websocket.IsWebSocketUpgrade(r) {
-		return fmt.Errorf("WebSocket 协议升级请求不完整")
-	}
-	upgrader := h.upgrader()
-	socket, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return err
-	}
-	conn := h.newConn(r.Context(), socket)
-	if err := conn.initializeReadLifecycle(); err != nil {
-		conn.close(err)
-		logging.ErrorContext(r.Context(), "WebSocket 读生命周期初始化失败", apperr.ErrInternal.WithCause(errors.Join(err, conn.closeErr)))
-		return nil
-	}
-	// 第一步:升级成功后立即建立发送队列和订阅容器,避免业务回调期间并发写 socket。
-	if err := subscribe(conn); err != nil {
-		// 回调可能已经登记会话或订阅,初始化失败不能留下指向已关闭连接的索引。
-		conn.close(err)
-		logging.ErrorContext(r.Context(), "WebSocket 订阅初始化失败", apperr.ErrInternal.WithCause(errors.Join(err, conn.closeErr)))
-		return nil
-	}
-	// 第二步:写循环负责服务端推送;读循环只用于感知客户端断开并触发清理。
-	go conn.writeLoop()
-	go conn.pingLoop()
-	readErr := conn.readLoop()
-	conn.close(readErr)
-	logConnectionError(r, "WebSocket 连接异常结束", readErr)
-	return nil
+	return h.serve(w, r, subscribe, (*Conn).readLoop)
 }
 
-// ServeInteractive 建立由业务层主动处理读循环的交互式连接。
-func (h *Hub) ServeInteractive(w http.ResponseWriter, r *http.Request, handle func(c *Conn) error) error {
-	if h == nil {
-		return fmt.Errorf("WebSocket Hub 未初始化")
-	}
-	if handle == nil {
-		return fmt.Errorf("WebSocket 处理回调不能为空")
+// ServeInteractive 由业务回调负责读取交互消息。
+func (h *Hub) ServeInteractive(w http.ResponseWriter, r *http.Request, handle func(*Conn) error) error {
+	return h.serve(w, r, nil, handle)
+}
+
+func (h *Hub) serve(w http.ResponseWriter, r *http.Request, subscribe, handle func(*Conn) error) error {
+	if h == nil || handle == nil {
+		return fmt.Errorf("WebSocket Hub 或处理回调未初始化")
 	}
 	if !websocket.IsWebSocketUpgrade(r) {
 		return fmt.Errorf("WebSocket 协议升级请求不完整")
 	}
-	upgrader := h.upgrader()
+	h.mu.RLock()
+	draining := h.connections == nil
+	h.mu.RUnlock()
+	if draining {
+		return fmt.Errorf("WebSocket Hub 正在退出")
+	}
+	upgrader := websocket.Upgrader{CheckOrigin: h.originPolicy.Check}
 	socket, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return err
 	}
-	conn := h.newConn(r.Context(), socket)
-	if err := conn.initializeReadLifecycle(); err != nil {
-		conn.close(err)
-		logging.ErrorContext(r.Context(), "WebSocket 交互读生命周期初始化失败", apperr.ErrInternal.WithCause(errors.Join(err, conn.closeErr)))
+	// 升级后 HTTP 已移交连接，后续错误只写日志。
+	ctx, cancel := context.WithCancelCause(r.Context())
+	conn := &Conn{socket: socket, send: make(chan outboundMessage, 32), topics: make(map[string]struct{}), ctx: ctx, cancel: cancel, hub: h}
+	h.mu.Lock()
+	if h.connections == nil {
+		h.mu.Unlock()
+		logConnectionError(r, "WebSocket 下线关闭失败", conn.closeWithControl(websocket.CloseGoingAway, "server_draining"))
 		return nil
 	}
-	go conn.writeLoop()
-	go conn.pingLoop()
-	handleErr := handle(conn)
-	if handleErr == nil && conn.ctx.Err() == nil {
-		// 正常执行结束时先发关闭控制帧,避免直接断开底层连接被浏览器视为传输失败。
-		handleErr = conn.closeWithControl(websocket.CloseNormalClosure, "")
+	h.connections[conn] = SessionKey{}
+	h.mu.Unlock()
+	stop := context.AfterFunc(r.Context(), func() { conn.close(context.Cause(r.Context())) })
+	var loops sync.WaitGroup
+	defer func() { stop(); conn.close(nil); loops.Wait() }()
+	err = conn.initializeReadLifecycle()
+	if err == nil && subscribe != nil {
+		err = subscribe(conn)
+	}
+	if err != nil {
+		conn.close(err)
+		logConnectionError(r, "WebSocket 初始化失败", errors.Join(err, conn.closeErr))
+		return nil
+	}
+	loops.Go(conn.writeLoop)
+	loops.Go(conn.pingLoop)
+	err = handle(conn)
+	if subscribe == nil && err == nil && ctx.Err() == nil {
+		err = conn.closeWithControl(websocket.CloseNormalClosure, "")
 	} else {
-		conn.close(handleErr)
+		conn.close(err)
 	}
-	// 协议升级成功后连接已被 hijack,业务流结束或断开不能再返回给 HTTP handler 写 JSON 响应。
-	// 升级前的错误仍由调用方按统一错误结构返回给客户端;升级后错误在这里进入结构化日志。
-	logConnectionError(r, "WebSocket 交互连接异常结束", errors.Join(handleErr, context.Cause(conn.ctx)))
+	logConnectionError(r, "WebSocket 连接异常结束", errors.Join(err, context.Cause(ctx)))
 	return nil
-}
-
-// newConn 为两类入口建立同一队列与连接context,父请求结束时终止底层I/O。
-func (h *Hub) newConn(parent context.Context, socket *websocket.Conn) *Conn {
-	ctx, cancel := context.WithCancelCause(parent)
-	conn := &Conn{
-		socket: socket,
-		send:   make(chan outboundMessage, 32),
-		topics: make(map[string]struct{}),
-		done:   ctx.Done(),
-		ctx:    ctx,
-		cancel: cancel,
-		hub:    h,
-	}
-	context.AfterFunc(ctx, func() { conn.close(context.Cause(ctx)) })
-	return conn
 }
 
 // close 幂等结束连接并保留首个原因,关闭错误仅记内部日志,不包含任何负载。
@@ -386,7 +373,7 @@ func (c *Conn) close(cause error) {
 		}
 		c.cancel(cause)
 		c.closeErr = c.socket.Close()
-		c.hub.Unsubscribe(c)
+		c.hub.unregister(c)
 		if c.closeErr != nil {
 			logging.ErrorContext(c.ctx, "WebSocket 连接关闭失败", apperr.ErrInternal.WithCause(c.closeErr))
 		}
@@ -418,7 +405,7 @@ func expectedConnectionEnd(err error) bool {
 	if err == nil {
 		return true
 	}
-	if _, isAppError := apperr.As(err); isAppError {
+	if _, isAppError := errors.AsType[*apperr.Error](err); isAppError {
 		return false
 	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
@@ -436,49 +423,58 @@ func expectedConnectionEnd(err error) bool {
 		websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived)
 }
 
-// Subscribe 把连接加入指定 topic,并维护反向索引供断连时清理。
-func (h *Hub) Subscribe(c *Conn, topic string) error {
-	if h == nil {
-		return fmt.Errorf("WebSocket Hub 未初始化")
+// Subscribe 在广播可见前排入首帧。编码与权限检查不占用 Hub 锁。
+func (c *Conn) Subscribe(topics []string, initial any) error {
+	if c == nil || c.hub == nil || len(topics) == 0 {
+		return fmt.Errorf("WebSocket 连接或订阅主题无效")
 	}
-	if c == nil {
-		return fmt.Errorf("WebSocket 连接为空")
+	for _, topic := range topics {
+		if strings.TrimSpace(topic) == "" {
+			return fmt.Errorf("WebSocket topic 不能为空")
+		}
 	}
-	topic = strings.TrimSpace(topic)
-	if topic == "" {
-		return fmt.Errorf("WebSocket topic 不能为空")
+	data, err := jsonx.MarshalDeterministic(initial)
+	if err != nil {
+		return err
 	}
+	h := c.hub
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if c.ctx.Err() != nil {
+	session, registered := h.connections[c]
+	if !registered || c.ctx.Err() != nil {
 		return c.connectionError()
 	}
-	if h.topics[topic] == nil {
-		h.topics[topic] = make(map[*Conn]struct{})
+	if h.sessions[session] != c {
+		return fmt.Errorf("WebSocket 连接未绑定当前会话")
 	}
-	h.topics[topic][c] = struct{}{}
-	c.topics[topic] = struct{}{}
+	if !c.enqueue(websocket.TextMessage, data) {
+		return c.connectionError()
+	}
+	for _, topic := range topics {
+		topic = strings.TrimSpace(topic)
+		if h.topics[topic] == nil {
+			h.topics[topic] = make(map[*Conn]struct{})
+		}
+		h.topics[topic][c] = struct{}{}
+		c.topics[topic] = struct{}{}
+	}
 	return nil
 }
 
-// Unsubscribe 把连接从所有 topic 中移除。
-func (h *Hub) Unsubscribe(c *Conn) {
-	if h == nil || c == nil {
-		return
-	}
+func (h *Hub) unregister(c *Conn) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	session := h.connections[c]
+	delete(h.connections, c)
+	if h.sessions[session] == c {
+		delete(h.sessions, session)
+	}
 	for topic := range c.topics {
 		if set := h.topics[topic]; set != nil {
 			delete(set, c)
 			if len(set) == 0 {
 				delete(h.topics, topic)
 			}
-		}
-	}
-	if c.session.TenantID > 0 && c.session.AccountID > 0 {
-		if current, ok := h.sessions[c.session]; ok && current == c {
-			delete(h.sessions, c.session)
 		}
 	}
 }
@@ -538,21 +534,11 @@ func (h *Hub) CloseAll(reason string) error {
 	if h == nil {
 		return nil
 	}
-	h.mu.RLock()
-	connections := make(map[*Conn]SessionKey)
-	for _, conn := range h.sessions {
-		if conn != nil {
-			connections[conn] = conn.session
-		}
-	}
-	for _, topicConnections := range h.topics {
-		for conn := range topicConnections {
-			if conn != nil {
-				connections[conn] = conn.session
-			}
-		}
-	}
-	h.mu.RUnlock()
+	h.mu.Lock()
+	connections := h.connections
+	h.connections = nil
+	clear(h.sessions)
+	h.mu.Unlock()
 	return closeConnections(connections, websocket.CloseGoingAway, reason)
 }
 
@@ -578,7 +564,7 @@ func (c *Conn) writeLoop() {
 	for {
 		var msg outboundMessage
 		select {
-		case <-c.done:
+		case <-c.ctx.Done():
 			return
 		case msg = <-c.send:
 		}
@@ -608,7 +594,11 @@ func (c *Conn) writeLoop() {
 // readLoop 持续读取直到客户端断开;当前固定订阅场景不解析消息体。
 func (c *Conn) readLoop() error {
 	for {
-		if _, _, err := c.socket.ReadMessage(); err != nil {
+		_, reader, err := c.socket.NextReader()
+		if err == nil {
+			_, err = io.Copy(io.Discard, reader)
+		}
+		if err != nil {
 			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
 				return nil
 			}
@@ -659,15 +649,10 @@ func (c *Conn) pingLoop() {
 				logging.ErrorContext(c.ctx, "WebSocket 心跳写入失败", apperr.ErrInternal.WithCause(errors.Join(err, c.closeErr)))
 				return
 			}
-		case <-c.done:
+		case <-c.ctx.Done():
 			return
 		}
 	}
-}
-
-// upgrader 构造带统一 Origin 校验策略的 WebSocket upgrader。
-func (h *Hub) upgrader() websocket.Upgrader {
-	return websocket.Upgrader{CheckOrigin: h.originPolicy.Check}
 }
 
 // bindSession 在锁内转移唯一索引,旧连接关闭失败不回滚也不传给新连接。
@@ -677,9 +662,18 @@ func (h *Hub) bindSession(ctx context.Context, conn *Conn, session SessionKey) e
 		h.mu.Unlock()
 		return conn.connectionError()
 	}
+	current, registered := h.connections[conn]
+	if !registered {
+		h.mu.Unlock()
+		return io.ErrClosedPipe
+	}
+	if current != (SessionKey{}) && current != session {
+		h.mu.Unlock()
+		return fmt.Errorf("WebSocket 连接已绑定其他会话")
+	}
 	previous := h.sessions[session]
 	h.sessions[session] = conn
-	conn.session = session
+	h.connections[conn] = session
 	h.mu.Unlock()
 
 	if previous != nil && previous != conn {
@@ -706,7 +700,7 @@ func (c *Conn) closeWithControl(code int, reason string) error {
 
 type terminalReader struct {
 	conn  *Conn
-	buf   *bytes.Reader
+	buf   bytes.Reader
 	sizes chan terminal.Size
 }
 
@@ -715,8 +709,12 @@ func (r *terminalReader) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	for {
-		if r.buf != nil && r.buf.Len() > 0 {
-			return r.buf.Read(p)
+		if r.buf.Len() > 0 {
+			n, err := r.buf.Read(p)
+			if r.buf.Len() == 0 {
+				r.buf.Reset(nil)
+			}
+			return n, err
 		}
 		messageType, data, err := r.conn.socket.ReadMessage()
 		if err != nil {
@@ -750,7 +748,7 @@ func (r *terminalReader) Read(p []byte) (int, error) {
 			if len(data) == 0 {
 				continue
 			}
-			r.buf = bytes.NewReader(data)
+			r.buf.Reset(data)
 		}
 	}
 }
@@ -762,7 +760,7 @@ func (r *terminalReader) Next() *terminal.Size {
 	select {
 	case size := <-r.sizes:
 		return &size
-	case <-r.conn.done:
+	case <-r.conn.ctx.Done():
 		return nil
 	}
 }
@@ -779,11 +777,11 @@ func (w connWriter) Write(p []byte) (int, error) {
 	if w.conn.ctx.Err() != nil {
 		return 0, w.conn.connectionError()
 	}
-	data := append([]byte(nil), p...)
+	data := bytes.Clone(p)
 	written := make(chan error, 1)
 	select {
 	case w.conn.send <- outboundMessage{messageType: websocket.BinaryMessage, payload: data, written: written}:
-	case <-w.conn.done:
+	case <-w.conn.ctx.Done():
 		return 0, w.conn.connectionError()
 	}
 	select {
@@ -792,7 +790,7 @@ func (w connWriter) Write(p []byte) (int, error) {
 			return 0, err
 		}
 		return len(p), nil
-	case <-w.conn.done:
+	case <-w.conn.ctx.Done():
 		return 0, w.conn.connectionError()
 	}
 }
@@ -805,7 +803,7 @@ func (c *Conn) enqueue(messageType int, data []byte) bool {
 	select {
 	case c.send <- outboundMessage{messageType: messageType, payload: data}:
 		return true
-	case <-c.done:
+	case <-c.ctx.Done():
 		return false
 	default:
 		return false
@@ -823,21 +821,11 @@ func validateHubOptions(options HubOptions) error {
 	if options.PingInterval <= 0 {
 		return fmt.Errorf("WebSocket ping 间隔必须大于 0")
 	}
+	if options.PingInterval >= options.ReadTimeout {
+		return fmt.Errorf("WebSocket ping 间隔必须短于读超时")
+	}
 	if options.ReadLimit <= 0 {
 		return fmt.Errorf("WebSocket 单消息读取上限必须大于 0")
 	}
 	return nil
-}
-
-// normalizeOrigin 解析 Origin 为 scheme://host,并区分缺失与格式非法。
-func normalizeOrigin(raw string) (origin string, present bool, valid bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", false, true
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return "", true, false
-	}
-	return parsed.Scheme + "://" + parsed.Host, true, true
 }

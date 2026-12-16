@@ -1,4 +1,4 @@
-import { Download, FileDown, ListChecks, LoaderCircle } from 'lucide-react'
+import { Download, FileDown, ListChecks } from 'lucide-react'
 import { TRANSFER_STATUS, type TransferTask } from '@chaimir/api-client'
 import {
   Button,
@@ -14,8 +14,7 @@ import { api } from '../../../app/api'
 import { ResourceError } from '../../../components/ResourceState'
 import { usePagedResource, usePageLocation, useVisiblePolling } from '../../../hooks'
 import { formatDateTime, formatFileSize, formatRelativeOccurrence } from '../../../utils/formatters'
-import { transferTaskStatusLabel, transferTaskSubjectLabel } from '../../../utils/labels/transfer'
-import { TRANSFER_ACTIVE_STATUSES, transferTaskStatusTone } from '../../../utils/transfer'
+import { canDownloadTask, taskStatus, taskSubjectLabel } from '../taskPresentation'
 import { useTaskArtifactDownload } from '../useTaskArtifactDownload'
 
 /** 有进行中的任务时的自动读取间隔 */
@@ -26,13 +25,13 @@ const ACTIVE_POLL_MS = 5_000
  */
 export default function TransferTasksPage() {
   usePageLocation([{ label: '任务与下载' }])
-  const { downloadingId, downloadError, download } = useTaskArtifactDownload()
+  const { downloadingIds, downloadError, download } = useTaskArtifactDownload()
 
   const tasks = usePagedResource<TransferTask>((params) => api.transfer.listTasks(params), [], {
     urlPageKey: 'page',
   })
   const list = tasks.data?.list ?? []
-  const hasActive = list.some((task) => TRANSFER_ACTIVE_STATUSES.has(task.status))
+  const hasActive = list.some((task) => taskStatus[task.status].active)
   // 有进行中的任务且页面可见时每 5 秒重读当前页;全部结束即停
   useVisiblePolling(hasActive, tasks.refreshInBackground, ACTIVE_POLL_MS)
 
@@ -71,25 +70,18 @@ export default function TransferTasksPage() {
                 <li key={task.task_id}>
                   <TaskRow
                     task={task}
-                    downloading={downloadingId === task.task_id}
+                    downloading={downloadingIds.has(task.task_id)}
                     onDownload={() => void download(task)}
                   />
                 </li>
               ))}
             </ul>
-            <div className="mt-4">
-              <Pagination
-                page={tasks.page}
-                pageSize={tasks.pageSize}
-                total={tasks.total}
-                onPageChange={tasks.setPage}
-              />
-            </div>
             {hasActive ? (
               <p className="mt-3 text-sm text-ink-sub">有任务在处理,页面会每 5 秒更新一次状态。</p>
             ) : null}
           </>
         )}
+        <Pagination {...tasks.pagination} className="mt-4" />
       </div>
     </PageScaffold>
   )
@@ -105,7 +97,7 @@ function TaskRow({
   downloading: boolean
   onDownload: () => void
 }) {
-  const active = TRANSFER_ACTIVE_STATUSES.has(task.status)
+  const { label, tone } = taskStatus[task.status]
   const failed = task.status === TRANSFER_STATUS.FAILED
   const done = task.status === TRANSFER_STATUS.SUCCEEDED
   return (
@@ -115,7 +107,7 @@ function TaskRow({
       </span>
       <div className="min-w-0 flex-1">
         <p className="truncate text-base font-medium text-ink">
-          {transferTaskSubjectLabel(task.subject)}
+          {taskSubjectLabel(task.subject)}
         </p>
         <p className="truncate text-sm text-ink-sub">
           <span title={task.file_name}>{task.file_name}</span>
@@ -138,18 +130,8 @@ function TaskRow({
         ) : null}
       </div>
       <div className="flex shrink-0 items-center gap-3">
-        {active ? (
-          <span className="flex items-center gap-1.5 text-sm text-ink-sub">
-            <Icon icon={LoaderCircle} size="sm" className="animate-spin text-primary" />
-            {transferTaskStatusLabel(task.status)}
-          </span>
-        ) : (
-          <StatusIndicator
-            tone={transferTaskStatusTone(task.status)}
-            label={transferTaskStatusLabel(task.status)}
-          />
-        )}
-        {done && task.artifact_file_name ? (
+        <StatusIndicator tone={tone} label={label} loading={task.status === TRANSFER_STATUS.RUNNING} />
+        {canDownloadTask(task) ? (
           <Button
             variant="secondary"
             size="sm"

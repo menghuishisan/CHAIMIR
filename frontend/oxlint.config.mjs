@@ -9,7 +9,7 @@ const owners = [
     message: 'Use the notification inbox owner to keep the unread count and message views in sync.',
   },
   {
-    files: ['apps/web/src/features/notify/useEventSubscription.ts', 'apps/web/src/app/transport.test.ts'],
+    files: ['apps/web/src/hooks/useEventSubscription.ts', 'apps/web/src/app/transport.test.ts'],
     properties: ['eventWebSocketUrl'],
     message: 'Use useEventSubscription to subscribe to M10 topics.',
   },
@@ -31,6 +31,10 @@ const deepRadix = { regex: '^(?:radix-ui/|@radix-ui/)', message: 'Import the nam
 const listURL = {
   regex: '(?:^|/)(?:utils/urlQuery|hooks/useUrlPage)(?:\\.ts)?$',
   message: 'Use useUrlState, usePagedResource, or useClientPagination for list URL state.',
+}
+const featureImports = {
+  regex: '^(?:\\.\\./)+features(?:/|$)',
+  message: 'Assemble feature components at the route boundary; reusable app layers must not import features.',
 }
 const restrictedImports = (...patterns) => ['error', { patterns }]
 const restrictedProperties = (allowed) => ['error', ...owners.flatMap(({ files, properties, message }) =>
@@ -130,6 +134,10 @@ export default defineConfig({
     },
     { files: [`${ui}/charts/**/*.{ts,tsx}`], rules: { 'no-restricted-imports': restrictedImports(radix) } },
     { files: [`${ui}/components/**/*.{ts,tsx}`], rules: { 'no-restricted-imports': restrictedImports(chart, deepRadix) } },
+    {
+      files: ['apps/web/src/{components,hooks,layouts,utils}/**/*.{ts,tsx}'],
+      rules: { 'no-restricted-imports': restrictedImports(chart, radix, featureImports) },
+    },
     {
       files: ['apps/web/src/features/**/*.{ts,tsx}'],
       rules: { 'no-restricted-imports': restrictedImports(chart, radix, listURL) },

@@ -51,6 +51,15 @@ class SelftestTests(unittest.TestCase):
                 self.assertEqual(run.call_count, 3)
                 self.assertEqual(run.call_args.args[0][:2], ["docker", "rm"])
 
+    def test_invalid_second_command_stops_before_docker(self):
+        for value in (" ", "a\nb", "a\rb", "a\x00b"):
+            manifest = self.manifest()
+            manifest["selftest"]["commands"][1]["command"][1] = value
+            with self.subTest(value=value), patch.object(runner.subprocess, "run") as run:
+                with self.assertRaises(ValueError):
+                    runner.run_checks(manifest, "registry/image:candidate")
+                run.assert_not_called()
+
     def test_catalog_has_valid_independent_checks_or_explicit_exemption(self):
         root = Path(__file__).resolve().parents[3]
         for path in sorted((root / "images").glob("*/*/manifest.yaml")):

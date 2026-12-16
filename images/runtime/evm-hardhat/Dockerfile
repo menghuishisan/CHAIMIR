@@ -21,7 +21,7 @@ COPY --from=foundry /usr/local/bin/forge /usr/local/bin/forge
 COPY --from=foundry /usr/local/bin/anvil /usr/local/bin/anvil
 COPY --from=foundry /usr/local/bin/cast /usr/local/bin/cast
 COPY --from=foundry /usr/local/bin/chisel /usr/local/bin/chisel
-COPY package.json package-lock.json /opt/chaimir/evm-hardhat/
+COPY evm-hardhat/package.json evm-hardhat/package-lock.json /opt/chaimir/evm-hardhat/
 ADD --checksum=sha256:0479d44fdf9c501c25337fdc540419f1593b884a87b47f023da4f1c700fda782 https://github.com/ethereum/solidity/releases/download/v0.8.20/solc-static-linux /tmp/solc-0.8.20
 ADD --checksum=sha256:fb03a29a517452b9f12bcf459ef37d0a543765bb3bbc911e70a87d6a37c30d5f https://github.com/ethereum/solidity/releases/download/v0.8.24/solc-static-linux /tmp/solc-0.8.24
 ADD --checksum=sha256:d5f23436f443edb85d8e76906d12f0a86ce0490e7663a9e608efeb7a93f149ef https://github.com/ethereum/solidity/releases/download/v0.8.26/solc-static-linux /tmp/solc-0.8.26
@@ -41,10 +41,8 @@ RUN echo "${SOLC_0_8_20_SHA256}  /tmp/solc-0.8.20" | sha256sum -c - \
     && mkdir -p /workspace /runtime-state/hardhat-home \
     && chown -R 1000:1000 /workspace /runtime-state
 
-COPY entrypoint.sh /usr/local/bin/chaimir-hardhat-entrypoint
-COPY chaimir-hardhat-adapter /usr/local/bin/chaimir-hardhat-adapter
 RUN printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/node /opt/chaimir/evm-hardhat/node_modules/hardhat/dist/src/cli.js "$@"' > /usr/local/bin/hardhat-wrapper \
-    && chmod +x /usr/local/bin/chaimir-hardhat-entrypoint /usr/local/bin/chaimir-hardhat-adapter /usr/local/bin/hardhat-wrapper
+    && chmod +x /usr/local/bin/hardhat-wrapper
 
 FROM cgr.dev/chainguard/glibc-dynamic@sha256:68079d27b723c7cb2b4dac40e5307b98aaa7269b4d5e1791fafb024d24473edd
 
@@ -65,6 +63,7 @@ COPY --from=build /usr/bin/cp /usr/bin/cp
 COPY --from=build /usr/bin/grep /usr/bin/grep
 COPY --from=build /usr/bin/ln /usr/bin/ln
 COPY --from=build /usr/bin/mkdir /usr/bin/mkdir
+COPY --from=build /usr/bin/mv /usr/bin/mv
 COPY --from=build /usr/bin/rm /usr/bin/rm
 COPY --from=build /usr/bin/sleep /usr/bin/sleep
 COPY --from=build /usr/bin/timeout /usr/bin/timeout
@@ -84,13 +83,16 @@ COPY --from=build /usr/local/bin/solc-0.8.24 /usr/local/bin/solc-0.8.24
 COPY --from=build /usr/local/bin/solc-0.8.26 /usr/local/bin/solc-0.8.26
 COPY --from=build /usr/local/bin/jq /usr/local/bin/jq
 COPY --from=build /usr/local/bin/hardhat-wrapper /usr/local/bin/hardhat
-COPY --from=build /usr/local/bin/chaimir-hardhat-entrypoint /usr/local/bin/chaimir-hardhat-entrypoint
-COPY --from=build /usr/local/bin/chaimir-hardhat-adapter /usr/local/bin/chaimir-hardhat-adapter
 COPY --from=build --chown=1000:1000 /opt/chaimir/evm-hardhat /opt/chaimir/evm-hardhat
 COPY --from=build --chown=1000:1000 /workspace /workspace
 COPY --from=build --chown=1000:1000 /runtime-state /runtime-state
 
+COPY --chmod=0644 anvil-actions.sh /usr/local/lib/anvil-actions.sh
+COPY --chmod=0755 anvil-entrypoint.sh /usr/local/bin/chaimir-anvil
+COPY --chmod=0755 anvil-init-svm.sh /usr/local/bin/chaimir-init-svm
+COPY --chmod=0755 evm-hardhat/chaimir-hardhat-adapter /usr/local/bin/chaimir-hardhat-adapter
+
 USER 1000:1000
 WORKDIR /workspace
 EXPOSE 8545
-ENTRYPOINT ["/usr/local/bin/chaimir-hardhat-entrypoint"]
+ENTRYPOINT ["/usr/local/bin/chaimir-anvil", "empty"]

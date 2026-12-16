@@ -5,9 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "vite build --configLoader native",
-    "type-check": "tsc --noEmit && tsc --project tsconfig.node.json",
-    "test": "tsx --tsconfig ../../tsconfig.base.json --test \"src/**/*.test.ts\" \"tooling/*.test.ts\"",
-    "preview": "vite preview --configLoader native"
+    "type-check": "tsc && tsc --project tsconfig.node.json",
+    "test": "tsx --tsconfig ../../tsconfig.base.json --test \"src/**/*.test.ts\" \"tooling/*.test.ts\""
   },
   "dependencies": {
     "@chaimir/api-client": "workspace:*",

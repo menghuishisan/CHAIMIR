@@ -4,11 +4,11 @@ package grade
 import (
 	"context"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/grade/internal/sqlcgen"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/pkg/logging"
 )
 
@@ -20,7 +20,7 @@ func (t *txStore) CreateAcademicWarning(ctx context.Context, tenantID, studentID
 	}
 	row, err := t.q.CreateAcademicWarning(ctx, sqlcgen.CreateAcademicWarningParams{TenantID: tenantID, StudentID: studentID, SemesterID: semesterID, Type: typ, FailedCount: pgtypex.Int4Ptr(detail.FailedCount), Gpa: gpa, NotifyTraceID: logging.TraceFromContext(ctx)})
 	inserted := err == nil
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		row, err = t.q.UpdateAcademicWarningMetrics(ctx, sqlcgen.UpdateAcademicWarningMetricsParams{TenantID: tenantID, StudentID: studentID, SemesterID: semesterID, Type: typ, FailedCount: pgtypex.Int4Ptr(detail.FailedCount), Gpa: gpa})
 	}
 	if err != nil {

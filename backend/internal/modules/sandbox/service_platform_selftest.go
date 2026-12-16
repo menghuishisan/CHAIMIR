@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
@@ -28,6 +28,10 @@ func (s *Service) RunPlatformSelftest(ctx context.Context, req contracts.Sandbox
 		return apperr.ErrSandboxCreateRequestInvalid
 	}
 	plan, err := s.planForSnapshot(ctx, req.CompositionSnapshot)
+	if err != nil {
+		return err
+	}
+	workspace, err := workspaceForPlan(plan)
 	if err != nil {
 		return err
 	}
@@ -55,6 +59,9 @@ func (s *Service) RunPlatformSelftest(ctx context.Context, req contracts.Sandbox
 	archives, runErr := s.prepareInitArchives(operationCtx, sb, plan.Workspace.PublicAssets, plan.Runtimes)
 	if runErr == nil {
 		runErr = s.orchestrator.CreateSandboxResources(operationCtx, plan, archives)
+	}
+	if runErr == nil {
+		runErr = s.prepareWorkspaceBeforeAccess(operationCtx, sb, workspace)
 	}
 	if runErr == nil {
 		runErr = operationCtx.Err()

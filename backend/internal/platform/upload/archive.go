@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
+
 	"math"
 	"strings"
 )
@@ -54,7 +54,7 @@ func ZIPEntryNames(r *zip.Reader, limits ArchiveLimits) ([]string, error) {
 			}
 			// 拒绝链接等非普通文件，避免解包后逃逸或覆盖。
 			mode := file.Mode()
-			if mode&fs.ModeSymlink != 0 || !mode.IsRegular() {
+			if !mode.IsRegular() {
 				return fmt.Errorf("ZIP 归档包含不受支持的成员类型: %s", file.Name)
 			}
 			size, err := archiveSizeFromUint64(file.UncompressedSize64)
@@ -134,15 +134,17 @@ func WalkArchiveFiles(name string, data []byte, limits ArchiveLimits, visit func
 		if err != nil {
 			return err
 		}
-		if _, err := ZIPEntryNames(zr, limits); err != nil {
+		names, err := ZIPEntryNames(zr, limits)
+		if err != nil {
 			return err
 		}
-		return walkSafeZIPFiles(zr, visit)
+		return walkSafeZIPFiles(zr, names, visit)
 	case ArchiveFormatTAR:
-		if _, err := TAREntryNames(tar.NewReader(bytes.NewReader(data)), limits); err != nil {
+		names, err := TAREntryNames(tar.NewReader(bytes.NewReader(data)), limits)
+		if err != nil {
 			return err
 		}
-		return walkSafeTARFiles(tar.NewReader(bytes.NewReader(data)), visit)
+		return walkSafeTARFiles(tar.NewReader(bytes.NewReader(data)), names, visit)
 	default:
 		return fmt.Errorf("归档格式不支持")
 	}
@@ -178,28 +180,22 @@ func ReadArchiveFileContent(file ArchiveFile, maxBytes int64) ([]byte, error) {
 	return out, nil
 }
 
-func walkSafeZIPFiles(zr *zip.Reader, visit func(ArchiveFile) error) error {
-	seen := map[string]struct{}{}
+func walkSafeZIPFiles(zr *zip.Reader, names []string, visit func(ArchiveFile) error) error {
 	for _, file := range zr.File {
-		name, ok := SafeArchiveEntryName(file.Name, seen)
-		if !ok || file.FileInfo().IsDir() {
+		if file.FileInfo().IsDir() {
 			continue
 		}
-		seen[name] = struct{}{}
 		rc, err := file.Open()
 		if err != nil {
 			return err
 		}
-		size, sizeErr := archiveSizeFromUint64(file.UncompressedSize64)
-		if sizeErr != nil {
-			return errors.Join(sizeErr, rc.Close())
-		}
-		err = visit(ArchiveFile{Name: name, Size: size, Reader: rc})
+		// 成员大小已由 ZIPEntryNames 在任何回调前检查。
+		err = visit(ArchiveFile{Name: names[0], Size: int64(file.UncompressedSize64), Reader: rc})
+		names = names[1:]
 		if err == nil {
 			_, err = io.Copy(io.Discard, rc)
 		}
-		err = errors.Join(err, closeArchiveReader(rc))
-		if err != nil {
+		if err = errors.Join(err, rc.Close()); err != nil {
 			return err
 		}
 	}
@@ -213,11 +209,10 @@ func archiveSizeFromUint64(size uint64) (int64, error) {
 	return int64(size), nil
 }
 
-func walkSafeTARFiles(tr *tar.Reader, visit func(ArchiveFile) error) error {
-	seen := map[string]struct{}{}
+func walkSafeTARFiles(tr *tar.Reader, names []string, visit func(ArchiveFile) error) error {
 	for {
 		header, err := tr.Next()
-		if err == io.EOF {
+		if err == io.EOF && len(names) == 0 {
 			return nil
 		}
 		if err != nil {
@@ -226,22 +221,14 @@ func walkSafeTARFiles(tr *tar.Reader, visit func(ArchiveFile) error) error {
 		if header.Typeflag == tar.TypeDir {
 			continue
 		}
-		name, ok := SafeArchiveEntryName(header.Name, seen)
-		if !ok {
-			return fmt.Errorf("TAR 归档成员路径非法: %s", header.Name)
+		if len(names) == 0 || header.Typeflag != tar.TypeReg {
+			return fmt.Errorf("TAR 归档成员与预检不一致")
 		}
-		seen[name] = struct{}{}
-		if err := visit(ArchiveFile{Name: name, Size: header.Size, Reader: tr}); err != nil {
+		if err := visit(ArchiveFile{Name: names[0], Size: header.Size, Reader: tr}); err != nil {
 			return err
 		}
+		names = names[1:]
 	}
-}
-
-func closeArchiveReader(reader io.Closer) error {
-	if err := reader.Close(); err != nil {
-		return fmt.Errorf("关闭归档成员读取流失败: %w", err)
-	}
-	return nil
 }
 
 // copyExactArchiveEntry 按归档头声明大小精确复制内容,防止重打包阶段绕过展开大小限制。
@@ -275,7 +262,6 @@ func walkEntries(hintCount int, limits ArchiveLimits, iter func(func(name string
 	seen := make(map[string]struct{}, capacity)
 	names := make([]string, 0, capacity)
 	var total int64
-	count := 0
 	err := iter(func(name string, size int64) error {
 		clean, ok := SafeArchiveEntryName(name, seen)
 		if !ok {
@@ -284,8 +270,7 @@ func walkEntries(hintCount int, limits ArchiveLimits, iter func(func(name string
 		if size < 0 {
 			return fmt.Errorf("归档成员大小非法: %s", name)
 		}
-		count++
-		if count > limits.MaxFiles {
+		if len(names) >= limits.MaxFiles {
 			return fmt.Errorf("归档成员数量超出上限")
 		}
 		if size > limits.MaxUnpackedBytes-total {

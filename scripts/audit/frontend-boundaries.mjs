@@ -30,22 +30,6 @@ function requireMatch(relativePath, source, pattern, message) {
   if (!pattern.test(source)) failures.push(`${relativePath}: ${message}`);
 }
 
-/** parseEnv 解析受控环境文件,只用于比较键和值是否漂移,不会输出敏感值。 */
-function parseEnv(source) {
-  const values = new Map();
-  for (const rawLine of source.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line === "" || line.startsWith("#")) continue;
-    const separator = line.indexOf("=");
-    if (separator <= 0) continue;
-    values.set(
-      line.slice(0, separator).trim(),
-      line.slice(separator + 1).trim(),
-    );
-  }
-  return values;
-}
-
 /** escapeRegex 将固定配置值转为可安全拼接的正则片段。 */
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -87,6 +71,11 @@ requireMatch(
   `工具 origin 必须为 ${TOOL_ORIGIN}`,
 );
 
+const runtimeFile = "runtime-config.json";
+const runtimePath = "/" + runtimeFile;
+const frontendConfigPath = "frontend/apps/web/src/app/config.ts";
+const mountManifestPath = "deploy/base/frontend/deployment.yaml";
+const nginxConfigPath = "images/service/frontend/nginx.conf";
 const runtimeScriptPath = "images/service/frontend/runtime-config.sh";
 const runtimeScript = read(runtimeScriptPath);
 for (const [pattern, message] of [
@@ -94,20 +83,29 @@ for (const [pattern, message] of [
   [/saas\|school/, "必须只允许 saas 或 school"],
   [/origin="\$\{SANDBOX_TOOL_ORIGIN:-\}"/, "必须读取 SANDBOX_TOOL_ORIGIN"],
   [/https:\/\/\*/, "工具 origin 必须只允许 HTTPS"],
-  [/window\.__CHAIMIR_RUNTIME_CONFIG__/, "必须生成浏览器运行时配置对象"],
-  [/> \/runtime-config\/runtime-config\.js/, "必须写入挂载的运行时配置卷"],
+  [new RegExp(`> /runtime-config/${escapeRegex(runtimeFile)}\\s*$`), "必须写入运行时配置卷"],
 ])
   requireMatch(runtimeScriptPath, runtimeScript, pattern, message);
 
-for (const name of ["acceptance", "staging", "prod-saas", "prod-school"]) {
-  const stalePath = path.join(
-    ROOT,
-    `deploy/overlays/${name}/frontend-runtime-config.js`,
-  );
-  if (fs.existsSync(stalePath))
-    failures.push(
-      `deploy/overlays/${name}/frontend-runtime-config.js: 不得恢复 overlay 专用运行时配置`,
-    );
+for (const [file, reference] of [
+  [frontendConfigPath, runtimePath],
+  [mountManifestPath, `mountPath: /usr/share/nginx/html${runtimePath}`],
+  [mountManifestPath, `subPath: ${runtimeFile}`],
+  [nginxConfigPath, `location = ${runtimePath}`],
+]) {
+  requireMatch(file, read(file), new RegExp(escapeRegex(reference)), "必须与运行时 JSON 配置路径一致");
+}
+
+for (const directory of [
+  "frontend/apps/web/public",
+  ...["acceptance", "staging", "prod-saas", "prod-school"].map((overlay) => `deploy/overlays/${overlay}`),
+]) {
+  if (!fs.existsSync(path.join(ROOT, directory))) continue;
+  for (const name of fs.readdirSync(path.join(ROOT, directory))) {
+    if (/^(frontend-)?runtime-config\./.test(name)) {
+      failures.push(`${directory}/${name}: 运行时配置由部署生成，不得保存副本`);
+    }
+  }
 }
 
 const schoolOverlayPath = "deploy/overlays/prod-school/kustomization.yaml";
@@ -121,35 +119,36 @@ requireMatch(
 if (/^\s*- SCHOOL_TENANT_ID=/m.test(schoolOverlay))
   failures.push(`${schoolOverlayPath}: 学校租户编号必须从站点配置注入`);
 
-for (const relativePath of ["backend/.env.example", deployConfigPath]) {
-  const source = read(relativePath);
-  requireMatch(
-    relativePath,
-    source,
-    new RegExp(
-      `^IDENTITY_SSO_ALLOWED_SERVICE_ORIGINS=https://${escapeRegex(PUBLIC_HOST)}\\s*$`,
-      "m",
-    ),
-    `CAS service origin 默认必须为 https://${PUBLIC_HOST}`,
-  );
+requireMatch(
+  deployConfigPath,
+  deployConfigSource,
+  new RegExp(
+    `^IDENTITY_SSO_ALLOWED_SERVICE_ORIGINS=https://${escapeRegex(PUBLIC_HOST)}\\s*$`,
+    "m",
+  ),
+  `CAS service origin 默认必须为 https://${PUBLIC_HOST}`,
+);
+
+// 应用目录不保存 deploy 配置副本，避免本地后端或前端 env 与发布配置漂移。
+for (const relativePath of ["backend/.env.example", "frontend/.env.example"]) {
+  if (fs.existsSync(path.join(ROOT, relativePath))) {
+    failures.push(`${relativePath}: 运行配置统一维护在 ${deployConfigPath}`);
+  }
+}
+if (/^CHAIMIR_AA_BUNDLER_CONFIG=/m.test(deployConfigSource)) {
+  failures.push(`${deployConfigPath}: 存在没有代码或脚本消费者的 CHAIMIR_AA_BUNDLER_CONFIG`);
 }
 
-// deploy/config 是 Kubernetes 运行时权威源;后端示例只登记后端实际读取的同名非密配置。
-const deployConfig = parseEnv(deployConfigSource);
-const backendExample = parseEnv(read("backend/.env.example"));
-for (const [key, value] of backendExample) {
-  if (!deployConfig.has(key)) {
-    failures.push(
-      `backend/.env.example: ${key} 未在 deploy/config/chaimir.env 定义`,
-    );
-  } else if (
-    key !== "PLATFORM_IMAGE_ATTESTATIONS_JSON" &&
-    deployConfig.get(key) !== value
-  ) {
-    failures.push(
-      `backend/.env.example: ${key} 与 deploy/config/chaimir.env 不一致`,
-    );
-  }
+const e2eEnvPath = "scripts/e2e/env.mjs";
+const e2eEnv = read(e2eEnvPath);
+requireMatch(
+  e2eEnvPath,
+  e2eEnv,
+  /const ENV_FILES = \[\s*'deploy\/config\/chaimir\.env',\s*'deploy\/config\/secret\.env',\s*\]/,
+  "短信联调必须只读取 deploy 的运行配置与 Secret 源",
+);
+if (/(?:backend|frontend)\/\.env(?:\.example)?/.test(e2eEnv)) {
+  failures.push(`${e2eEnvPath}: 联调不得加载应用目录中的 env 副本`);
 }
 
 const headersPath = "images/service/frontend/security-headers.conf";

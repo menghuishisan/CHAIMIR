@@ -233,7 +233,12 @@
     operationId: contestListCheatSuspects
     x-chaimir-audience: teacher
     security: [{ bearerAuth: [] }]
-    parameters: [{ $ref: "#/components/parameters/IDPath" }]
+    parameters:
+      - { $ref: "#/components/parameters/IDPath" }
+      - { name: problem_seq, in: query, required: true, schema: { type: integer, format: int32, minimum: 1 } }
+      - { name: code_hash, in: query, schema: { type: string } }
+      - { name: exclude_source_ref, in: query, schema: { type: string } }
+      - { name: threshold, in: query, schema: { type: number, minimum: 0, maximum: 1, exclusiveMinimum: true, exclusiveMaximum: true } }
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/contest/contests/{id}/cheat-records:
   get:
@@ -621,7 +626,6 @@
     x-chaimir-audience: internal
     x-chaimir-internal: true
     security: [{ serviceAuth: [] }]
-    parameters: [{ name: tenant_id, in: query, schema: { $ref: "#/components/schemas/SnowflakeID" } }]
     responses: { "200": { $ref: "#/components/responses/Standard" }, default: { $ref: "#/components/responses/Error" } }
 /api/v1/contest/internal/students/{id}/contest-achievements:
   get:

@@ -36,9 +36,10 @@ import {
 import { api } from '../../../../app/api'
 import { ImageUploadField } from '../../../../components/ImageUploadField'
 import { ResourceState } from '../../../../components/ResourceState'
-import { useActiveAnchor, useAsyncResource } from '../../../../hooks'
+import { useAnchorNavigation, useAsyncResource } from '../../../../hooks'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import { formatDate } from '../../../../utils/formatters'
+import { handOffRemovedFocus } from '../../../../utils/handOffRemovedFocus'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { authModeLabel, deployModeLabel } from '../../../../utils/labels/identity'
 import { TENANT_MODULE_OPTIONS } from '../../options'
@@ -50,7 +51,6 @@ const SETTINGS_GROUPS = [
   { id: 'settings-modules', label: '业务模块' },
   { id: 'settings-auth', label: '登录与开通' },
 ]
-const SETTINGS_GROUP_IDS = SETTINGS_GROUPS.map((group) => group.id)
 
 /**
  * SchoolAdminSettingsPage 维护学校展示信息与开通策略。
@@ -95,7 +95,7 @@ interface SettingsContentProps {
 function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
   const navigate = useNavigate()
   const { reload: reloadSession } = useSession()
-  const [activeGroup, setActiveGroup] = useActiveAnchor(SETTINGS_GROUP_IDS)
+  const anchors = useAnchorNavigation(SETTINGS_GROUPS)
 
   const [displayName, setDisplayName] = useState(tenant.display_name ?? tenant.name)
   // 校徽是即时生效的:上传或移除当场落库,响应就是新的配置视图,故这里只存可显示的图。
@@ -111,7 +111,7 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
   const needsSsoConfig = authModeValue !== AuthMode.LOCAL
 
   // 字段错误随当前输入重算,提交失败的服务端提示单独保留。
-  const { errors, validate, reset: resetValidation } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef, reset: resetValidation } = useFormValidation(useCallback(() => ({
     displayName: displayName.trim() === '' ? '请输入学校显示名' : null,
     modules: modules.length === 0 ? '至少启用一个业务模块,否则师生进入后没有可用功能' : null,
   }), [displayName, modules]))
@@ -133,7 +133,7 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
       setFormError(undefined)
       setWorking(true)
       try {
@@ -152,7 +152,7 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
         setWorking(false)
       }
     },
-    [authModeValue, displayName, enableActivation, modules, onSaved, reloadSession, validate]
+    [authModeValue, displayName, enableActivation, modules, onSaved, reloadSession, validateSubmit]
   )
 
   /**
@@ -203,16 +203,12 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
           <AnchorNav
             label="学校配置分组"
             items={SETTINGS_GROUPS}
-            activeId={activeGroup}
-            onSelect={(id) => {
-              setActiveGroup(id)
-              document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-            }}
+            {...anchors}
           />
         </div>
 
-        <form onSubmit={submit} noValidate className="flex min-w-0 flex-1 flex-col gap-4">
-          <Card id="settings-display" className="scroll-mt-20">
+        <form ref={validationRef} onSubmit={submit} noValidate className="flex min-w-0 flex-1 flex-col gap-4">
+          <Card id="settings-display" tabIndex={-1} className="scroll-mt-20">
             <CardHeader
               title="展示信息"
               description="显示名与校徽出现在登录页与顶栏。学校名称与短码由平台开通时设定,校内不可修改。"
@@ -236,16 +232,13 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
                     value={displayName}
                     onChange={(event) => setDisplayName(event.target.value)}
                     onBlur={() => validate(['displayName'])}
-                    invalid={!!errors.displayName}
                   />
                 </FormField>
                 <FormField
                   label="校徽"
-                  htmlFor="tenant-logo"
                   helper="选好即刻生效,不用再点保存;留空时显示学校名称的第一个字。"
                 >
                   <ImageUploadField
-                    inputId="tenant-logo"
                     hasImage={logoImage !== ''}
                     failureMessage="校徽这次没有更新成功,请稍后重试。"
                     preview={
@@ -272,14 +265,14 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
             </CardBody>
           </Card>
 
-          <Card id="settings-modules" className="scroll-mt-20">
+          <Card id="settings-modules" tabIndex={-1} className="scroll-mt-20">
             <CardHeader
               title="业务模块"
               description="关闭后师生看不到,数据不删除;重新开启即恢复。"
             />
             <CardBody>
-              <FormField label="启用的业务模块" required error={errors.modules}>
-                <div role="group" aria-label="启用的业务模块" className="flex flex-col gap-3">
+              <FormField group label="启用的业务模块" required error={errors.modules}>
+                <div className="flex flex-col gap-3">
                   {TENANT_MODULE_OPTIONS.map((option) => (
                     <div key={option.value} className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
@@ -292,7 +285,6 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
                       <Switch
                         checked={modules.includes(option.value)}
                         aria-label={`启用${option.label}模块`}
-                        aria-invalid={!!errors.modules}
                         onBlur={() => validate(['modules'])}
                         onCheckedChange={(checked) =>
                           setModules((current) =>
@@ -309,13 +301,13 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
             </CardBody>
           </Card>
 
-          <Card id="settings-auth" className="scroll-mt-20">
+          <Card id="settings-auth" tabIndex={-1} className="scroll-mt-20">
             <CardHeader
               title="登录与开通"
               description="师生用哪种方式登录,以及新账号怎么首次进入系统。"
             />
             <CardBody className="flex flex-col gap-4">
-              <FormField
+              <FormField group
                 label="登录方式"
                 required
                 helper="选了统一认证或目录服务后,还要在认证配置页填服务器参数"
@@ -378,6 +370,7 @@ function SettingsContent({ tenant, onSaved }: SettingsContentProps) {
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
 
           <StickySaveBar
+            ref={handOffRemovedFocus}
             dirtyCount={dirtyCount}
             saving={working}
             hint="修改会记入审计日志。"

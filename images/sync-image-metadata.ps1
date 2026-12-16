@@ -236,27 +236,13 @@ Invoke-ChaimirImageMetadataWrite -RepoRoot $RepoRoot -Operation {
             Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot $path)
         }
     )
-    $backendExample = Read-ChaimirProjectionDocument -Path (Join-Path $RepoRoot $promotionPaths.BackendExample)
-    $backendEnvPath = Join-Path $RepoRoot 'backend/.env'
-    $documents = $kustomizations + @($backendExample, $deployEnv)
-    if (-not $SourceCommit -and (Test-Path -LiteralPath $backendEnvPath)) {
-        $backendEnv = Read-ChaimirProjectionDocument -Path $backendEnvPath
-        $backendProof = Read-ChaimirAttestationEnv -Document $backendEnv -ExpectedRegistry $deployProof.Registry
-        $documents += $backendEnv
-    } else {
-        $backendEnv = $null
-    }
+    $documents = $kustomizations + @($deployEnv)
 
     foreach ($document in $kustomizations) {
         Update-KustomizeDigests -Document $document -Digests $merged
     }
-    foreach ($document in @($backendExample, $deployEnv)) {
-        Update-SimAdapterDigests -Document $document -Digests $merged
-    }
+    Update-SimAdapterDigests -Document $deployEnv -Digests $merged
     Update-ImageAttestations -Document $deployEnv -AttestationEnv $deployProof -Digests $merged -VerifiedDigests $fragments
-    if ($null -ne $backendEnv) {
-        Update-ImageAttestations -Document $backendEnv -AttestationEnv $backendProof -Digests $merged -VerifiedDigests $fragments
-    }
 
     Write-ChaimirDigestLock -Path $lockPath -Items $merged
     foreach ($document in $documents) {

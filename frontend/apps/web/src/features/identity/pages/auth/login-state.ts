@@ -36,6 +36,7 @@ const LOGIN_QUERY = {
 } as const
 
 export interface LoginController {
+  validationRef: (element: HTMLElement | null) => void
   view: LoginView
   /** switchView 换登录方式:清空错误但保留已填内容 */
   switchView: (next: LoginView) => void
@@ -96,7 +97,7 @@ export function useLoginController(): LoginController {
   const [submitting, setSubmitting] = useState(false)
   const [sendingSms, setSendingSms] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
-  const { errors, validate, reset: resetValidation } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef, reset: resetValidation } = useFormValidation(() => ({
     phone: phoneError(phone, '手机号'),
     password: passwordRequiredError(password, '请输入密码'),
     smsCode: requiredError(smsCode, '请输入验证码'),
@@ -150,7 +151,7 @@ export function useLoginController(): LoginController {
 
   /** sendSms 发送登录验证码并启动重发倒计时 */
   const sendSms = useCallback(async () => {
-    if (!validate(['phone'])) return
+    if (!validateSubmit(['phone'])) return
     setSendingSms(true)
     setFormError(null)
     try {
@@ -161,13 +162,13 @@ export function useLoginController(): LoginController {
     } finally {
       setSendingSms(false)
     }
-  }, [phone, startSmsCooldown, validate])
+  }, [phone, startSmsCooldown, validateSubmit])
 
   /** submitPhone 手机号登录(密码或验证码两种凭据);一号多校时转入选校页 */
   const submitPhone = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate(['phone', phoneMethod === 'password' ? 'password' : 'smsCode'])) return
+      if (!validateSubmit(['phone', phoneMethod === 'password' ? 'password' : 'smsCode'])) return
 
       setSubmitting(true)
       setFormError(null)
@@ -198,14 +199,14 @@ export function useLoginController(): LoginController {
         setSubmitting(false)
       }
     },
-    [finishLogin, enterTenantSelect, password, phone, phoneMethod, remember, smsCode, validate],
+    [finishLogin, enterTenantSelect, password, phone, phoneMethod, remember, smsCode, validateSubmit],
   )
 
   /** submitAccount 学校代号 + 学号/工号登录(学校已定,不存在选校分支) */
   const submitAccount = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate(['tenantCode', 'accountNo', 'password'])) return
+      if (!validateSubmit(['tenantCode', 'accountNo', 'password'])) return
 
       setSubmitting(true)
       setFormError(null)
@@ -223,17 +224,17 @@ export function useLoginController(): LoginController {
         setSubmitting(false)
       }
     },
-    [accountNo, finishLogin, password, remember, tenantCode, validate],
+    [accountNo, finishLogin, password, remember, tenantCode, validateSubmit],
   )
 
   /** submitSso 进入该学校的统一认证中转页(认证由学校侧完成) */
   const submitSso = useCallback(
     (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate(['tenantCode'])) return
+      if (!validateSubmit(['tenantCode'])) return
       navigate(`/auth/sso/${encodeURIComponent(tenantCode.trim())}`)
     },
-    [navigate, tenantCode, validate],
+    [navigate, tenantCode, validateSubmit],
   )
 
   /** switchView 切换登录方式表单,清空上一种方式留下的错误 */
@@ -247,6 +248,7 @@ export function useLoginController(): LoginController {
   )
 
   return {
+    validationRef,
     view,
     switchView,
     phoneMethod,

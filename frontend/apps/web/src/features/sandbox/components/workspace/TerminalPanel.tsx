@@ -16,9 +16,11 @@ function encodeSize({ cols, rows }: TerminalDimensions) {
 export function TerminalPanel({
   sandboxId,
   workspaceApi,
+  available,
 }: {
   sandboxId: string
   workspaceApi: SandboxWorkspaceApi
+  available: boolean
 }) {
   const host = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<MountedTerminal | undefined>(undefined)
@@ -26,16 +28,13 @@ export function TerminalPanel({
   const [mountAttempt, setMountAttempt] = useState(0)
   const [mountError, setMountError] = useState<string>()
 
-  const url = workspaceApi.getTerminalWsUrl(sandboxId)
-
   const socket = useTicketedWebSocket({
-    url: ready ? url : undefined,
+    url: available && ready ? workspaceApi.getTerminalWsUrl(sandboxId) : undefined,
     onBinaryMessage: (data) => terminalRef.current?.write(data),
     onOpen: () => {
       const terminal = terminalRef.current
       if (!terminal) return
       socket.send(encodeSize(terminal.getSize()))
-      terminal.focus()
     },
   })
   const send = socket.send

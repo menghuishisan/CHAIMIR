@@ -5,11 +5,12 @@ import (
 	"errors"
 	"time"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
+	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 
 	"github.com/gin-gonic/gin"
 )
@@ -21,10 +22,9 @@ type authAPI struct {
 }
 
 // registerAuthRoutes 注册登录、刷新、短信、激活、找回密码、SSO 入口和登出路由。
-func registerAuthRoutes(r gin.IRouter, svc *Service, authn *auth.Manager) {
+func registerAuthRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, rateLimit, ssoRateLimit gin.HandlerFunc) {
 	api := authAPI{svc: svc, authn: authn}
 	g := r.Group("/auth")
-	rateLimit := httpx.RateLimitMiddleware(svc.redis, "identity:auth-rate", svc.cfg.AuthRateMax, time.Duration(svc.cfg.AuthRateWindowSeconds)*time.Second)
 	g.POST("/login/platform", rateLimit, api.loginPlatform)
 	g.POST("/login/phone", rateLimit, api.loginPhone)
 	g.POST("/login/no", rateLimit, api.loginNo)
@@ -36,7 +36,6 @@ func registerAuthRoutes(r gin.IRouter, svc *Service, authn *auth.Manager) {
 	g.POST("/password/reset", rateLimit, api.resetPassword)
 	g.POST("/activate", rateLimit, api.activate)
 	g.POST("/logout", authn.Middleware(), api.logout)
-	ssoRateLimit := httpx.RateLimitMiddleware(svc.redis, "identity:sso-rate", svc.cfg.AuthRateMax, time.Duration(svc.cfg.AuthRateWindowSeconds)*time.Second)
 	g.GET("/sso/:tenant_code/login", ssoRateLimit, api.casLoginURL)
 	g.GET("/sso/:tenant_code/callback", ssoRateLimit, api.casCallback)
 	g.POST("/sso/:tenant_code/ldap", rateLimit, api.ldapLogin)
@@ -50,7 +49,7 @@ func (a authAPI) loginPlatform(c *gin.Context) {
 	}
 	out, err := a.svc.LoginPlatform(c.Request.Context(), req, c.GetHeader("User-Agent"), c.ClientIP())
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	a.writeLoginResponse(c, out, req.Remember)
@@ -64,7 +63,7 @@ func (a authAPI) loginPhone(c *gin.Context) {
 	}
 	out, err := a.svc.LoginPhone(c.Request.Context(), req, c.GetHeader("User-Agent"), c.ClientIP())
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	a.writeLoginResponse(c, out, req.Remember)
@@ -78,7 +77,7 @@ func (a authAPI) loginNo(c *gin.Context) {
 	}
 	out, err := a.svc.LoginNo(c.Request.Context(), req, c.GetHeader("User-Agent"), c.ClientIP())
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	a.writeLoginResponse(c, out, req.Remember)
@@ -92,7 +91,7 @@ func (a authAPI) loginSMS(c *gin.Context) {
 	}
 	out, err := a.svc.LoginSMS(c.Request.Context(), req, c.GetHeader("User-Agent"), c.ClientIP())
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	a.writeLoginResponse(c, out, req.Remember)
@@ -107,22 +106,18 @@ func (a authAPI) sendSMS(c *gin.Context) {
 	if req.Scene == SMSSceneChangePhone && !a.authn.AuthenticateAccess(c) {
 		return
 	}
-	if err := a.svc.SendSMS(c.Request.Context(), req); err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, struct{}{}, nil)
+	httpx.Write(c, struct{}{}, a.svc.SendSMS(c.Request.Context(), req))
 }
 
 // refreshToken 从 HttpOnly cookie 读取并轮转 Refresh Token，令牌不接受 JSON 输入。
 func (a authAPI) refreshToken(c *gin.Context) {
 	if !auth.ValidRefreshRequestHeader(c.GetHeader(auth.RefreshRequestHeader)) {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentitySessionInvalid)
+		response.Fail(c, apperr.ErrIdentitySessionInvalid)
 		return
 	}
 	refreshToken, persistent, ok := auth.RefreshCookieFromRequest(c)
 	if !ok {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentitySessionInvalid)
+		response.Fail(c, apperr.ErrIdentitySessionInvalid)
 		return
 	}
 	out, err := a.svc.RefreshToken(c.Request.Context(), refreshToken, c.GetHeader("User-Agent"), c.ClientIP())
@@ -130,7 +125,7 @@ func (a authAPI) refreshToken(c *gin.Context) {
 		if errors.Is(err, apperr.ErrIdentitySessionInvalid) {
 			a.authn.ClearRefreshCookie(c)
 		}
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	a.writeLoginResponse(c, out, persistent)
@@ -154,7 +149,7 @@ func (a authAPI) issuePathTicket(c *gin.Context, issue func(auth.SessionIdentity
 	}
 	id, ok := tenant.FromContext(c.Request.Context())
 	if !ok {
-		httpx.Write(c, struct{}{}, apperr.ErrIdentitySessionContextMissing)
+		response.Fail(c, apperr.ErrIdentitySessionContextMissing)
 		return
 	}
 	sessionID, ok := currentSessionID(c)
@@ -169,7 +164,7 @@ func (a authAPI) issuePathTicket(c *gin.Context, issue func(auth.SessionIdentity
 		Path:       req.Path,
 	})
 	if err != nil {
-		httpx.Write(c, struct{}{}, apperr.ErrUnauthorized.WithCause(err))
+		response.Fail(c, apperr.ErrUnauthorized.WithCause(err))
 		return
 	}
 	httpx.Write(c, PathTicketResponse{Ticket: ticket, ExpiresAt: timex.RFC3339OrEmpty(expiresAt)}, nil)
@@ -181,11 +176,7 @@ func (a authAPI) resetPassword(c *gin.Context) {
 	if !httpx.BindJSON(c, &req) {
 		return
 	}
-	if err := a.svc.ResetPassword(c.Request.Context(), req); err != nil {
-		httpx.Write(c, struct{}{}, err)
-		return
-	}
-	httpx.Write(c, struct{}{}, nil)
+	httpx.Write(c, struct{}{}, a.svc.ResetPassword(c.Request.Context(), req))
 }
 
 // activate 绑定激活码开通请求,激活码明文只进入 service 校验不落库。
@@ -196,7 +187,7 @@ func (a authAPI) activate(c *gin.Context) {
 	}
 	out, err := a.svc.Activate(c.Request.Context(), req)
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	a.writeLoginResponse(c, out, false)
@@ -209,7 +200,7 @@ func (a authAPI) logout(c *gin.Context) {
 		return
 	}
 	if err := a.svc.Logout(c.Request.Context(), id); err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	a.authn.ClearRefreshCookie(c)
@@ -220,7 +211,7 @@ func (a authAPI) logout(c *gin.Context) {
 func (a authAPI) casLoginURL(c *gin.Context) {
 	out, err := a.svc.CASLoginURL(c.Request.Context(), c.Param("tenant_code"), c.Query("service"))
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	httpx.Write(c, CASLoginURLResponse{RedirectURL: out}, nil)
@@ -230,7 +221,7 @@ func (a authAPI) casLoginURL(c *gin.Context) {
 func (a authAPI) casCallback(c *gin.Context) {
 	out, err := a.svc.CASCallback(c.Request.Context(), c.Param("tenant_code"), c.Query("ticket"), c.Query("service"), c.GetHeader("User-Agent"), c.ClientIP())
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	a.writeLoginResponse(c, out, false)
@@ -244,7 +235,7 @@ func (a authAPI) ldapLogin(c *gin.Context) {
 	}
 	out, err := a.svc.LDAPLogin(c.Request.Context(), c.Param("tenant_code"), req, c.GetHeader("User-Agent"), c.ClientIP())
 	if err != nil {
-		httpx.Write(c, struct{}{}, err)
+		response.Fail(c, err)
 		return
 	}
 	a.writeLoginResponse(c, out, false)

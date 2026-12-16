@@ -24,12 +24,3 @@ func (g FacetGroup) Total(value string) int64 {
 
 // Facets 是一个列表的全部分段计数,键是分段的筛选参数名。
 type Facets map[string]FacetGroup
-
-// Map 转成响应信封使用的映射。
-func (f Facets) Map() map[string]map[string]int64 {
-	out := make(map[string]map[string]int64, len(f))
-	for key, group := range f {
-		out[key] = map[string]int64(group)
-	}
-	return out
-}

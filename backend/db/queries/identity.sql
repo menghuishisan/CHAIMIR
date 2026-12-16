@@ -59,7 +59,7 @@ WHERE (sqlc.arg(keyword)::text = '' OR name ILIKE '%' || sqlc.arg(keyword)::text
 GROUP BY status;
 
 -- name: ListTenants :many
-SELECT id, code, name, type, status, deploy_mode, expire_at, logo_ref, display_name, enabled_modules, auth_mode, enable_activation_code, created_at, updated_at
+SELECT id, status
 FROM tenant
 ORDER BY created_at DESC, id DESC;
 
@@ -311,22 +311,20 @@ WHERE tenant_id = sqlc.arg(tenant_id)
 
 -- name: CreateAccount :one
 WITH created AS (
-    INSERT INTO account AS a (id,tenant_id,phone_enc,phone_hash,password_hash,name,base_identity,status,must_change_pwd,activated_at,is_school_admin,no,org_unit_id,title)
-    VALUES (sqlc.arg(id),sqlc.arg(tenant_id),sqlc.arg(phone_enc),sqlc.arg(phone_hash),sqlc.narg(password_hash),sqlc.arg(name),sqlc.arg(base_identity),sqlc.arg(status),sqlc.arg(must_change_pwd),sqlc.narg(activated_at),sqlc.arg(is_school_admin),sqlc.narg(no),sqlc.narg(org_id),sqlc.narg(title))
+    INSERT INTO account AS a (id,tenant_id,phone_enc,phone_hash,password_hash,name,base_identity,status,must_change_pwd,is_school_admin,no,org_unit_id,title)
+    VALUES (sqlc.arg(id),sqlc.arg(tenant_id),sqlc.arg(phone_enc),sqlc.arg(phone_hash),sqlc.narg(password_hash),sqlc.arg(name),sqlc.arg(base_identity),sqlc.arg(status),sqlc.arg(must_change_pwd),sqlc.arg(is_school_admin),sqlc.narg(no),sqlc.narg(org_id),sqlc.narg(title))
     RETURNING a.*
 )
 SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
-       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
-       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
+       a.is_school_admin,
+       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.created_at,
+       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title
 FROM created a
 LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3;
 
 -- name: SetSchoolAdmin :exec
 UPDATE account SET is_school_admin = sqlc.arg(is_school_admin)
 WHERE tenant_id = sqlc.arg(tenant_id) AND id = sqlc.arg(id) AND status <> 5;
-
-
 
 -- name: CountActiveSchoolAdmins :one
 SELECT COUNT(*) FROM account WHERE tenant_id = $1 AND is_school_admin AND status = 2;
@@ -338,20 +336,16 @@ FOR UPDATE;
 
 -- name: GetAccountByID :one
 SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
-       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
-       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
+       a.is_school_admin,
+       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.created_at,
+       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title
 FROM account a
 LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3
 WHERE a.id = $1 AND a.tenant_id = $2 AND a.status <> 5;
 
 -- name: BatchGetAccounts :many
-SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
-       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
-       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
+SELECT a.id, a.tenant_id, a.name, a.base_identity, a.status, a.is_school_admin, a.no
 FROM account a
-LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3
 WHERE a.id = ANY(sqlc.arg(account_ids)::bigint[]) AND a.tenant_id = sqlc.arg(tenant_id) AND a.status <> 5;
 
 -- name: PlatformAccountNames :many
@@ -359,37 +353,34 @@ SELECT id, name FROM account
 WHERE id = ANY(sqlc.arg(account_ids)::bigint[]) AND status <> 5;
 
 -- name: ListAccountsByPhoneHashPrivileged :many
-SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
-       t.code AS tenant_code, t.name AS tenant_name
+SELECT a.id, a.tenant_id, t.code AS tenant_code, t.name AS tenant_name
 FROM account a
 JOIN tenant t ON t.id = a.tenant_id
-WHERE a.phone_hash = $1 AND a.status <> 5
+WHERE a.phone_hash = sqlc.arg(phone_hash) AND a.status <> 5
+  AND (sqlc.arg(school_tenant_id)::bigint = 0 OR a.tenant_id = sqlc.arg(school_tenant_id))
 ORDER BY t.name, a.id;
 
 -- name: GetAccountByPhoneHash :one
 SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
-       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
-       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
+       a.is_school_admin,
+       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.created_at,
+       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title
 FROM account a
 LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3
 WHERE a.tenant_id = $1 AND a.phone_hash = $2 AND a.status <> 5;
 
 -- name: GetAccountByNo :one
 SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
-       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
-       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
+       a.is_school_admin,
+       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.created_at,
+       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title
 FROM account a
 LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3
 WHERE a.no = $1 AND a.tenant_id = $2 AND a.status <> 5;
 
 -- name: ListAccounts :many
-SELECT a.id, a.tenant_id, a.phone_enc, a.phone_hash, a.password_hash, a.name, a.base_identity, a.status,
-       a.must_change_pwd, a.pwd_failed_count, a.locked_until, a.activated_at, a.created_at,
-       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title,
-       (CASE WHEN a.is_school_admin THEN ARRAY[2,3]::smallint[] WHEN a.base_identity = 2 THEN ARRAY[3]::smallint[] ELSE ARRAY[4]::smallint[] END)::smallint[] AS roles
+SELECT a.id, a.tenant_id, a.phone_enc, a.name, a.base_identity, a.status, a.is_school_admin,
+       a.no, COALESCE(a.org_unit_id, 0)::bigint AS org_id, class.enrollment_year, a.title, a.created_at
 FROM account a
 LEFT JOIN organization_unit AS class ON class.tenant_id = a.tenant_id AND class.id = a.org_unit_id AND class.kind = 3
 WHERE a.tenant_id = $8 AND a.status <> 5
@@ -413,17 +404,14 @@ WHERE a.tenant_id = sqlc.arg(tenant_id) AND a.status <> 5
 GROUP BY a.status;
 
 -- name: ListClassStudents :many
--- 按账号班级外键取在校学生摘要，供 M6 按班级批量选课。
--- 只回在用学生:停用/归档/注销账号不该被加进新课程。
-SELECT a.id, a.tenant_id, a.name, a.base_identity, a.status, a.no
+SELECT a.id, a.name, a.no
 FROM account a
 WHERE a.tenant_id = $1
   AND a.org_unit_id = $2
   AND a.base_identity = 1
   AND a.status = 2
-  AND a.status <> 5
 ORDER BY a.no, a.id
-LIMIT sqlc.arg(page_limit)::int OFFSET sqlc.arg(page_offset)::int;
+LIMIT sqlc.narg(page_limit)::int OFFSET sqlc.arg(page_offset)::int;
 
 -- name: CountClassStudents :one
 SELECT count(*)
@@ -431,14 +419,13 @@ FROM account a
 WHERE a.tenant_id = $1
   AND a.org_unit_id = $2
   AND a.base_identity = 1
-  AND a.status = 2
-  AND a.status <> 5;
+  AND a.status = 2;
 
--- name: UpdateAccountStatus :one
+-- name: UpdateAccountStatus :execrows
 UPDATE account
-SET status = $3
-WHERE id = $1 AND tenant_id = $2 AND status <> 5
-RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, created_at;
+SET status = sqlc.arg(next_status)::smallint
+WHERE tenant_id = sqlc.arg(tenant_id) AND id = sqlc.arg(id)
+  AND status = sqlc.arg(expected_status)::smallint AND status <> 5;
 
 -- name: UpdateAccountEditable :exec
 UPDATE account SET name = sqlc.arg(name),
@@ -446,32 +433,26 @@ UPDATE account SET name = sqlc.arg(name),
     title = CASE WHEN base_identity = 2 THEN sqlc.narg(title)::text ELSE NULL END
 WHERE id = sqlc.arg(id) AND tenant_id = sqlc.arg(tenant_id) AND status <> 5;
 
-
-
--- name: UpdateAccountPassword :one
+-- name: UpdateAccountPassword :execrows
 UPDATE account
-SET password_hash = $3, must_change_pwd = $4, status = $5, activated_at = $6, pwd_failed_count = 0, locked_until = NULL
-WHERE id = $1 AND tenant_id = $2 AND status <> 5 AND status IN (1, 2)
-RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, created_at;
-
--- name: ActivateSSOAccount :one
-UPDATE account
-SET status = 2, activated_at = COALESCE(activated_at, now())
-WHERE id = $1 AND tenant_id = $2 AND status = 1
-RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, created_at;
+SET password_hash = $3,
+    must_change_pwd = $4,
+    status = 2,
+    pwd_failed_count = 0,
+    locked_until = NULL
+WHERE id = $1 AND tenant_id = $2 AND status IN (1, 2);
 
 -- name: UpdateAccountPhone :exec
 UPDATE account
 SET phone_enc = $3, phone_hash = $4
 WHERE id = $1 AND tenant_id = $2 AND status <> 5;
 
--- name: RecordPasswordFailure :one
+-- name: RecordPasswordFailure :execrows
 UPDATE account
 SET pwd_failed_count = LEAST(pwd_failed_count::integer + 1, sqlc.arg(max_failures)::smallint)::smallint,
     locked_until = CASE WHEN pwd_failed_count::integer + 1 >= sqlc.arg(max_failures)::smallint
                         THEN sqlc.narg(lock_until)::timestamptz ELSE locked_until END
-WHERE id = sqlc.arg(account_id)::bigint AND tenant_id = sqlc.arg(tenant_id)::bigint AND status <> 5
-RETURNING id, tenant_id, phone_enc, phone_hash, password_hash, name, base_identity, status, must_change_pwd, pwd_failed_count, locked_until, activated_at, created_at;
+WHERE id = sqlc.arg(account_id)::bigint AND tenant_id = sqlc.arg(tenant_id)::bigint AND status <> 5;
 
 -- name: ClearPasswordFailure :exec
 UPDATE account SET pwd_failed_count = 0, locked_until = NULL
@@ -734,6 +715,6 @@ WHERE tenant_id = $1;
 SELECT count(*)::bigint FROM audit_log WHERE tenant_id=$1 AND action='auth.login.failed' AND created_at BETWEEN $2 AND $3;
 
 -- name: ListAlertRecipients :many
-SELECT a.id FROM account a WHERE a.tenant_id=$1 AND a.status=2 AND a.status <> 5
+SELECT a.id FROM account a WHERE a.tenant_id=$1 AND a.status=2
 AND a.is_school_admin
 ORDER BY a.id;

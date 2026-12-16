@@ -105,7 +105,7 @@ func (s Service) PlanUpload(ctx context.Context, req PlanUploadRequest) (UploadP
 	if strings.TrimSpace(req.ExpectedBucket) == "" {
 		return UploadPlan{}, fmt.Errorf("上传规划缺少目标 bucket")
 	}
-	fileName, err := validateUploadFileName(req.FileName)
+	fileName, err := UploadFileName(req.FileName)
 	if err != nil {
 		return UploadPlan{}, fmt.Errorf("%w: %w", upload.ErrInvalidFile, err)
 	}
@@ -153,16 +153,10 @@ func (s Service) PlanUpload(ctx context.Context, req PlanUploadRequest) (UploadP
 	}, nil
 }
 
-// validateUploadFileName 统一校验文件名只能是单段名称,禁止把路径语义留给业务层兜底。
-func validateUploadFileName(fileName string) (string, error) {
+// UploadFileName 统一校验文件名只能是单段名称,禁止把路径语义留给业务层兜底。
+func UploadFileName(fileName string) (string, error) {
 	clean := strings.TrimSpace(fileName)
-	if clean == "" {
-		return "", fmt.Errorf("上传文件名不能为空")
-	}
-	if strings.Contains(clean, "/") || strings.Contains(clean, "\\") || filepath.Base(clean) != clean {
-		return "", fmt.Errorf("上传文件名非法")
-	}
-	if clean == "." || clean == ".." {
+	if !validObjectSegment(clean) || filepath.Base(clean) != clean {
 		return "", fmt.Errorf("上传文件名非法")
 	}
 	return clean, nil

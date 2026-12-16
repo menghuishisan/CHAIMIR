@@ -13,10 +13,11 @@ import {
   StatusIndicator,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
-import { ResourceState } from '../../../../components/ResourceState'
+import { ResourceError, ResourceState } from '../../../../components/ResourceState'
 import { useAsyncResource, useUrlState } from '../../../../hooks'
 import { runtimeSelftestStatusLabel, runtimeStatusLabel } from '../../../../utils/labels/sandbox'
 import { ONBOARDING_STEPS, runtimeOnboarding } from '../../runtimeOnboarding'
+import { useOrchestrationCatalog } from '../../useOrchestrationCatalog'
 import { runtimeDisabledReason } from '../../runtimeSpec'
 import { runtimeSelftestStatusTone, runtimeStatusTone } from '../../statusPresentation'
 import { RuntimeFormModal } from './runtime-form'
@@ -40,6 +41,7 @@ export default function PlatformRuntimesPage() {
     [],
     (list) => list.length === 0
   )
+  const catalog = useOrchestrationCatalog(runtimes.refreshVersion)
   const all = runtimes.data ?? []
   const counts = Object.fromEntries(STATUS_SEGMENTS.map((segment) => [
     segment.value,
@@ -73,6 +75,9 @@ export default function PlatformRuntimesPage() {
         className="mb-4 max-w-full overflow-x-auto"
       />
 
+      {catalog.resource.status === 'error' ? (
+        <ResourceError resource={catalog.resource} surface="compact" />
+      ) : null}
       <ResourceState
         resource={runtimes}
         emptyIcon={Server}
@@ -94,7 +99,7 @@ export default function PlatformRuntimesPage() {
             <ul className="card-grid gap-4">
               {visible.map((runtime) => (
                 <li key={runtime.id}>
-                  <RuntimeCard runtime={runtime} />
+                  <RuntimeCard runtime={runtime} catalogVersions={catalog.versions(runtime.code)} />
                 </li>
               ))}
             </ul>
@@ -115,11 +120,12 @@ export default function PlatformRuntimesPage() {
   )
 }
 
-function RuntimeCard({ runtime }: { runtime: SandboxRuntime }) {
+function RuntimeCard({ runtime, catalogVersions }: { runtime: SandboxRuntime; catalogVersions?: readonly { version: string }[] }) {
   const progress = runtimeOnboarding({
     status: runtime.status,
     selftest: runtime.selftest_status,
     availableImages: runtime.available_image_count,
+    catalogVersions,
     disabledReason: runtimeDisabledReason(runtime.adapter_spec),
   })
   return (

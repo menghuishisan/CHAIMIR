@@ -77,7 +77,6 @@ spec:
             - {name: BOOTSTRAP_PLATFORM_ADMIN_USERNAME, valueFrom: {secretKeyRef: {name: chaimir-secret, key: BOOTSTRAP_PLATFORM_ADMIN_USERNAME}}}
             - {name: BOOTSTRAP_PLATFORM_ADMIN_NAME, valueFrom: {configMapKeyRef: {name: chaimir-config, key: BOOTSTRAP_PLATFORM_ADMIN_NAME}}}
             - {name: BOOTSTRAP_PLATFORM_ADMIN_PASSWORD, valueFrom: {secretKeyRef: {name: chaimir-secret, key: BOOTSTRAP_PLATFORM_ADMIN_PASSWORD}}}
-            - {name: SNOWFLAKE_NODE_ID, valueFrom: {configMapKeyRef: {name: chaimir-config, key: SNOWFLAKE_NODE_ID}}}
             - {name: IMAGE_REGISTRY, valueFrom: {configMapKeyRef: {name: chaimir-config, key: IMAGE_REGISTRY}}}
             - {name: PLATFORM_IMAGE_ATTESTATIONS_JSON, valueFrom: {configMapKeyRef: {name: chaimir-config, key: PLATFORM_IMAGE_ATTESTATIONS_JSON}}}
             - {name: SANDBOX_PROBE_DEFAULT_PERIOD_SECONDS, valueFrom: {configMapKeyRef: {name: chaimir-config, key: SANDBOX_PROBE_DEFAULT_PERIOD_SECONDS}}}

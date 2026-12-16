@@ -120,6 +120,11 @@ runtime:
   eco: evm
   adapter_level: 2
   workload:
+    readiness_probe:
+      type: exec
+      command: [/usr/local/bin/cast, block-number, --rpc-url, 'http://127.0.0.1:8545']
+      period_seconds: 5
+      failure_threshold: 3
     env:
       - name: CHAIMIR_CHAIN_RPC_URL
         value: http://127.0.0.1:8545
@@ -166,8 +171,8 @@ resources:
   memory_limit: 2Gi
   ephemeral_storage_limit: 4Gi
 build:
-  context: images/runtime/evm-foundry
-  dockerfile: Dockerfile
+  context: images/runtime
+  dockerfile: evm-foundry/Dockerfile
 selftest:
   commands:
     - name: foundry-tools
@@ -180,6 +185,10 @@ selftest:
         - sh
         - -lc
         - 'set -eu; for version in 0.8.15 0.8.19 0.8.20 0.8.24 0.8.25 0.8.26; do case "$(/usr/local/bin/solc-${version} --version)" in *"Version: ${version}"*) ;; *) exit 1 ;; esac; done'
+  behavioral:
+    - name: native-evm-rpc-actions
+      script: deploy/tests/evm_runtime.py
+      timeout_seconds: 300
 capability_selftest:
   deploy_payload:
     bytecode: "0x6005600c60003960056000f3600060005500"

@@ -5,9 +5,9 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 const auditTargetAnnouncement = "notify.announcement"

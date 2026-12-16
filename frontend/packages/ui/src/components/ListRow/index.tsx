@@ -31,12 +31,14 @@ export type ListRowProps = {
   trailing?: ReactNode;
   /** 当前选中(队列当前项):玉浅底 + aria-current */
   selected?: boolean;
+  /** 允许标题和说明换行，如窄屏表格行卡。 */
+  wrap?: boolean;
   className?: string;
 } & ListRowAction;
 
 /** 主链接/按钮的共同样式:::before 铺满整行作点击区,焦点环画在 ::before 上 */
 const PRIMARY_HIT_CLASS =
-  "block w-full min-w-0 truncate text-left text-base font-medium text-ink outline-hidden before:absolute before:inset-0 before:rounded-md focus-visible:before:outline-2 focus-visible:before:-outline-offset-2 focus-visible:before:outline-accent";
+  "block w-full min-w-0 text-left text-base font-medium text-ink row-hit";
 
 /** ListRow 渲染一行;有 href 或 onSelect 时整行可点,悬停有底色,链接行右侧有箭头。 */
 export function ListRow({
@@ -45,12 +47,14 @@ export function ListRow({
   leading,
   trailing,
   selected = false,
+  wrap = false,
   className,
   href,
   onNavigate,
   onSelect,
 }: ListRowProps) {
   const interactive = href !== undefined || onSelect !== undefined;
+  const textFlow = wrap ? "wrap-anywhere" : "truncate";
 
   /** 普通左键交给路由做本页跳转;修饰键与中键保留浏览器默认行为(新标签页打开) */
   const handleLinkClick = (event: MouseEvent<HTMLAnchorElement>) => {
@@ -67,19 +71,19 @@ export function ListRow({
         href={href}
         onClick={handleLinkClick}
         aria-current={selected ? "true" : undefined}
-        className={PRIMARY_HIT_CLASS}
+        className={cn(PRIMARY_HIT_CLASS, textFlow)}
       >
         {title}
       </a>
     );
   } else if (onSelect !== undefined) {
     primary = (
-      <button type="button" onClick={onSelect} aria-current={selected ? "true" : undefined} className={PRIMARY_HIT_CLASS}>
+      <button type="button" onClick={onSelect} aria-current={selected ? "true" : undefined} className={cn(PRIMARY_HIT_CLASS, textFlow)}>
         {title}
       </button>
     );
   } else {
-    primary = <div className="truncate text-base font-medium text-ink">{title}</div>;
+    primary = <div className={cn("text-base font-medium text-ink", textFlow)}>{title}</div>;
   }
 
   return (
@@ -94,7 +98,7 @@ export function ListRow({
       {leading && <div className="flex shrink-0 items-center">{leading}</div>}
       <div className="min-w-0 flex-1">
         {primary}
-        {meta !== undefined && meta !== null && <div className="mt-0.5 truncate text-sm text-ink-sub">{meta}</div>}
+        {meta !== undefined && meta !== null && <div className={cn("mt-0.5 text-sm text-ink-sub", textFlow)}>{meta}</div>}
       </div>
       {trailing !== undefined && trailing !== null && (
         <div className="relative z-base flex shrink-0 items-center gap-2">{trailing}</div>

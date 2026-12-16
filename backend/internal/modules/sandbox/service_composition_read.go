@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"chaimir/internal/contracts"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 )
 
 type CompositionReader struct{ store Store }

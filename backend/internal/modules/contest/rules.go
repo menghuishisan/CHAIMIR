@@ -14,17 +14,14 @@ import (
 	"golang.org/x/net/http/httpguts"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/contracts/chainassert"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/netx"
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/chainassert"
 	"chaimir/pkg/jsonvalue"
-	"chaimir/pkg/question"
 )
-
-var errVulnForkInvalid = apperr.New(apperr.CodeContestVulnPrevalidateFailed, "请配置完整历史状态、固定链身份及工作区私有连接后重试")
 
 func validateContestRequest(req ContestRequest) (ContestRequest, error) {
 	req.Name = strings.TrimSpace(req.Name)
@@ -84,29 +81,29 @@ func contestContentTypeAllowed(mode, contentType int16) bool {
 	}
 }
 
-func validateContestContent(mode int16, item contracts.ContentItemSnapshot) (*question.Definition, error) {
+func validateContestContent(mode int16, item contracts.ContentItemSnapshot) (*contracts.TheoryFace, error) {
 	if !contestContentTypeAllowed(mode, item.Type) {
 		return nil, apperr.ErrContestProblemInvalid.WithCause(fmt.Errorf("内容类型与赛制不匹配 mode=%d content_type=%d", mode, item.Type))
 	}
 	if item.Type != contentTypeTheoryQuestion {
 		return nil, nil
 	}
-	definition, err := question.Decode(item.Body, false)
+	definition, err := contracts.DecodeTheoryFace(item.Body)
 	if err != nil {
 		return nil, apperr.ErrContestProblemInvalid.WithCause(err)
 	}
-	if !definition.Automatic() {
+	if definition.Kind == contracts.TheoryShortAnswer {
 		return nil, apperr.ErrContestProblemInvalid
 	}
 	return &definition, nil
 }
 
-func validateContestTheoryRequest(req SubmitRequest, definition question.Definition) error {
+func validateContestTheoryRequest(req SubmitRequest, definition contracts.TheoryFace) error {
 	answer, exists := req.ContentRef["student_answer"]
 	if !exists || len(req.ContentRef) != 1 || strings.TrimSpace(req.SandboxRef) != "" {
 		return apperr.ErrContestSubmissionInvalid
 	}
-	if _, err := definition.Normalize(answer, true); err != nil {
+	if _, err := definition.StudentAnswer(answer); err != nil {
 		return apperr.ErrContestSubmissionInvalid.WithCause(err)
 	}
 	return nil
@@ -541,11 +538,11 @@ func bindVulnForkIdentity(spec *contracts.SandboxCompositionSpec, body map[strin
 	switch body["fork_block"].(type) {
 	case int, int32, int64, float32, float64, json.Number:
 	default:
-		return errVulnForkInvalid
+		return apperr.ErrContestVulnForkInvalid
 	}
 	block := jsonx.Int64FromAny(body["fork_block"], -1)
 	if block < 0 {
-		return errVulnForkInvalid
+		return apperr.ErrContestVulnForkInvalid
 	}
 	var selected *contracts.CompositionLink
 	for index := range spec.Links {
@@ -554,12 +551,12 @@ func bindVulnForkIdentity(spec *contracts.SandboxCompositionSpec, body map[strin
 			continue
 		}
 		if selected != nil || link.SourceEndpoint != "rpc" || link.TargetEndpoint != "rpc" || link.Protocol != "http" || !link.RequiredAtStart || link.AccessScope != "sandbox" || link.TargetComponent == link.SourceComponent {
-			return errVulnForkInvalid
+			return apperr.ErrContestVulnForkInvalid
 		}
 		selected = link
 	}
 	if selected == nil {
-		return errVulnForkInvalid
+		return apperr.ErrContestVulnForkInvalid
 	}
 	var fork, history *contracts.CompositionRuntimeRef
 	for index := range spec.Runtimes {
@@ -572,31 +569,31 @@ func bindVulnForkIdentity(spec *contracts.SandboxCompositionSpec, body map[strin
 		}
 	}
 	if fork == nil || history == nil {
-		return errVulnForkInvalid
+		return apperr.ErrContestVulnForkInvalid
 	}
 	identity := make(map[string]string, 4)
 	for _, key := range []string{"block_number", "block_hash", "state_root", "chain_id"} {
 		value, ok := history.Params["history_"+key].(string)
 		if !ok || value == "" {
-			return errVulnForkInvalid
+			return apperr.ErrContestVulnForkInvalid
 		}
 		identity[key] = value
 	}
 	if identity["block_number"] != strconv.FormatUint(uint64(block), 10) {
-		return errVulnForkInvalid
+		return apperr.ErrContestVulnForkInvalid
 	}
 	chain, ok := new(big.Int).SetString(identity["chain_id"], 10)
 	if !ok || chain.Sign() <= 0 || chain.BitLen() > 256 || chain.String() != identity["chain_id"] {
-		return errVulnForkInvalid
+		return apperr.ErrContestVulnForkInvalid
 	}
 	for _, key := range []string{"block_hash", "state_root"} {
 		value := identity[key]
 		if len(value) != 66 || !strings.HasPrefix(value, "0x") || strings.Trim(value[2:], "0") == "" {
-			return errVulnForkInvalid
+			return apperr.ErrContestVulnForkInvalid
 		}
 		for _, ch := range value[2:] {
 			if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
-				return errVulnForkInvalid
+				return apperr.ErrContestVulnForkInvalid
 			}
 		}
 	}
@@ -606,7 +603,7 @@ func bindVulnForkIdentity(spec *contracts.SandboxCompositionSpec, body map[strin
 	for key, value := range identity {
 		name := "fork_" + key
 		if stored, exists := fork.Params[name]; exists && stored != value {
-			return errVulnForkInvalid
+			return apperr.ErrContestVulnForkInvalid
 		}
 	}
 	for key, value := range identity {
@@ -617,11 +614,11 @@ func bindVulnForkIdentity(spec *contracts.SandboxCompositionSpec, body map[strin
 
 func validateVulnForkSnapshot(item VulnProblem) error {
 	if item.CompositionSnapshot == nil || item.CompositionDigest == "" || item.CompositionSnapshot.Digest != item.CompositionDigest {
-		return errVulnForkInvalid
+		return apperr.ErrContestVulnForkInvalid
 	}
 	expected, err := vulnPrevalidateSpec(item.DraftBody)
 	if err != nil {
-		return errVulnForkInvalid.WithCause(err)
+		return apperr.ErrContestVulnForkInvalid.WithCause(err)
 	}
 	if err := bindVulnForkIdentity(&expected, item.DraftBody); err != nil {
 		return err
@@ -629,7 +626,7 @@ func validateVulnForkSnapshot(item VulnProblem) error {
 	expected.ID = item.CompositionSnapshot.Spec.ID
 	want, err := contracts.CanonicalDigest(expected)
 	if err != nil {
-		return errVulnForkInvalid.WithCause(err)
+		return apperr.ErrContestVulnForkInvalid.WithCause(err)
 	}
 	actualSpec := item.CompositionSnapshot.Spec
 	actualSpec.Infra = nil
@@ -640,11 +637,11 @@ func validateVulnForkSnapshot(item VulnProblem) error {
 	}
 	actual, err := contracts.CanonicalDigest(actualSpec)
 	if err != nil || actual != want {
-		return errVulnForkInvalid.WithCause(err)
+		return apperr.ErrContestVulnForkInvalid.WithCause(err)
 	}
 	digest, err := contracts.CanonicalSnapshotDigest(*item.CompositionSnapshot)
 	if err != nil || digest != item.CompositionDigest {
-		return errVulnForkInvalid.WithCause(err)
+		return apperr.ErrContestVulnForkInvalid.WithCause(err)
 	}
 	return nil
 }

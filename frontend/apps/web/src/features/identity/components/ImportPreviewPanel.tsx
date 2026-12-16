@@ -22,13 +22,13 @@ export function ImportPreviewPanel({ preview, emptyDescription }: ImportPreviewP
     {
       key: 'error',
       header: '问题',
-      render: (row) => <span className="text-sm text-danger">{row.error}</span>,
+      render: (row) => <span className="wrap-anywhere text-sm text-danger">{row.error}</span>,
     },
   ]
 
   return (
     <div className="flex flex-col gap-3 rounded-md bg-surface-hover p-4">
-      <p className="text-sm text-ink-sub">已保存文件:{preview.file_name} · 有效期至{formatDateTime(preview.expire_at)}</p>
+      <p className="wrap-anywhere text-sm text-ink-sub">已保存文件:{preview.file_name} · 有效期至{formatDateTime(preview.expire_at)}</p>
       <div className="flex flex-wrap items-center gap-2">
         <Badge tone="neutral">共 {preview.total} 行</Badge>
         <Badge tone="success">可导入 {preview.valid} 行</Badge>
@@ -46,6 +46,7 @@ export function ImportPreviewPanel({ preview, emptyDescription }: ImportPreviewP
             data={errorRows}
             rowKey={(row) => String(row.line)}
             elevated={false}
+            mobileCard={(row) => ({ title: <>第 {row.line} 行</>, meta: <span className="text-danger">{row.error}</span> })}
           />
         </>
       ) : (

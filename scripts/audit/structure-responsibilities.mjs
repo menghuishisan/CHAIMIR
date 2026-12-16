@@ -75,7 +75,7 @@ for (const moduleName of expectedDomains) {
         violations.push(`${rel}: numeric path parameters must use a typed httpx parser`)
       }
       if (/strconv\.ParseFloat\s*\(/.test(source)) {
-        violations.push(`${rel}: floating-point query parameters must use httpx.QueryFloat64`)
+        violations.push(`${rel}: floating-point query parameters must use a typed httpx parser`)
       }
       if (/timex\.ParseRFC3339\s*\(/.test(source)) {
         violations.push(`${rel}: RFC3339 query parameters must use httpx.QueryRFC3339`)
@@ -171,6 +171,7 @@ const webSource = path.join(ROOT, 'frontend/apps/web/src')
 const routesSource = path.join(webSource, 'routes')
 const featuresSource = path.join(webSource, 'features')
 const attachmentDownloadHelper = path.join(webSource, 'utils/downloadAttachment.ts')
+const appConfig = path.join(webSource, 'app/config.ts')
 for (const file of collectFiles(routesSource, new Set(['.ts', '.tsx']))) {
   const source = fs.readFileSync(file, 'utf8')
   if (/from ['"].*app\/api['"]|\bapi\.[A-Za-z]/.test(source)) {
@@ -180,8 +181,15 @@ for (const file of collectFiles(routesSource, new Set(['.ts', '.tsx']))) {
 
 for (const file of collectFiles(webSource, new Set(['.ts', '.tsx']))) {
   const source = fs.readFileSync(file, 'utf8')
-  if (/\bfetch\(|\baxios\.|XMLHttpRequest/.test(source)) {
-    violations.push(`${relative(file)}: 页面不得绕过 api-client 直接发起 HTTP 请求`)
+  // 组合根可直接读取唯一的静态部署资源；此文件的其他请求也要走业务客户端。
+  const httpSource = file === appConfig
+    ? source.replace(/\bfetch\(\s*['"]\/runtime-config\.json['"]\s*,/, '')
+    : source
+  if (/\buseSearchParams\b/.test(source)) {
+    violations.push(`${relative(file)}: 查询参数写入必须通过 useRouteSearch；只读使用 useLocation`)
+  }
+  if (/\bfetch\s*\(|\baxios\.|XMLHttpRequest/.test(httpSource)) {
+    violations.push(`${relative(file)}: 业务 HTTP 请求必须通过 api-client`)
   }
   if (
     file !== attachmentDownloadHelper &&
@@ -212,13 +220,13 @@ if (featureDomains.join(',') !== expectedFeatureDomains.join(',')) {
   violations.push(`frontend/apps/web/src/features: 应为 11 个业务域加 transfer,当前 ${featureDomains.join(',')}`)
 }
 
-const labelDomains = fs
+const unknownLabelDomains = fs
   .readdirSync(path.join(webSource, 'utils/labels'))
   .filter((name) => name.endsWith('.ts'))
   .map((name) => path.basename(name, '.ts'))
-  .sort()
-if (labelDomains.join(',') !== expectedFeatureDomains.join(',')) {
-  violations.push(`frontend/apps/web/src/utils/labels: 必须按业务域拆分,当前 ${labelDomains.join(',')}`)
+  .filter((domain) => !expectedDomains.includes(domain))
+if (unknownLabelDomains.length > 0) {
+  violations.push(`frontend/apps/web/src/utils/labels: 只存放后端业务域的共用文案,未知域 ${unknownLabelDomains.sort().join(',')}`)
 }
 
 if (violations.length > 0) {

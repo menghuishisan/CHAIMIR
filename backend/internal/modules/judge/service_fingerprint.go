@@ -7,8 +7,8 @@ import (
 	"regexp"
 	"strings"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 )
 
 var tokenPattern = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*|[0-9]+|==|!=|<=|>=|&&|\|\||[{}()[\];,.:+\-*/%<>]`)

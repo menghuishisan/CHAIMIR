@@ -101,8 +101,8 @@ spec:
             - name: nginx-run
               mountPath: /var/run
             - name: frontend-runtime-config
-              mountPath: /usr/share/nginx/html/runtime-config.js
-              subPath: runtime-config.js
+              mountPath: /usr/share/nginx/html/runtime-config.json
+              subPath: runtime-config.json
               readOnly: true
       volumes:
         - name: nginx-cache

@@ -14,20 +14,19 @@ import (
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/auth"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/netx"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/pkg/jsonvalue"
 
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/contracts/chainassert"
 	"chaimir/internal/platform/secretmap"
-	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/chainassert"
 	"chaimir/pkg/logging"
 )
 
@@ -141,7 +140,7 @@ func (s *Service) ListVulnSources(ctx context.Context) ([]VulnSourceDTO, error) 
 }
 
 func (s *Service) prepareDraftBody(ctx context.Context, tenantID int64, body map[string]any) (map[string]any, error) {
-	prepared, err := storage.SaveDraftBody(ctx, s.draftStore, body, tenantID, s.codeBucket, s.initArchiveMaxBytes)
+	prepared, err := s.prepareDraftObjectBody(ctx, tenantID, body)
 	if err != nil {
 		return nil, apperr.ErrContestVulnProblemInvalid.WithCause(err)
 	}
@@ -187,7 +186,7 @@ func (s *Service) SyncVulnSource(ctx context.Context, sourceID int64) ([]VulnPro
 			item.TenantID = id.TenantID
 			item.SourceID = source.ID
 			item, err = tx.UpsertVulnProblem(ctx, item)
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				continue // 非草稿冲突由 SQL 拒绝，不能因来源同步重新打开。
 			}
 			if err != nil {

@@ -225,13 +225,24 @@ def start(cfg, http, download, sql, require, wait_for, teacher, attacker, defend
         return {"sandbox_id": int(sandbox_id), **state, "containers": records}
 
     def create_workspace(token, role, filename, source):
-        env = http("POST", f"{path}/problems/{problem['seq']}/env", {"request_ref": "battle-" + secrets.token_hex(16)},
-                   token=token, timeout=240)
+        env_path = f"{path}/problems/{problem['seq']}/env"
+        ref = {"request_ref": f"contest-problem:{problem['seq']}"}
+        restore_path = env_path + "?" + urlencode(ref)
+        http("GET", restore_path, token=token, expected="11005")
+        env = http("POST", env_path, ref, token=token, timeout=240)
         sandbox_id = str(env["sandbox_id"])
         sandbox_path = f"/api/v1/contest/sandboxes/{sandbox_id}"
-        ready = wait_for("battle student gVisor sandbox readiness", lambda: (
-            lambda state: state if state["status"] in (2, 7) and state["phase"] in (2, 4) else None
-        )(http("GET", sandbox_path, token=token)), timeout=480)
+
+        def workspace_ready():
+            state = http("GET", sandbox_path, token=token)
+            require(state["status"] not in (4, 5, 6),
+                    f"M8 workspace {sandbox_id} stopped at status={state['status']} phase={state['phase']}")
+            return state if state["status"] in (2, 7, 8) and state["phase"] in (2, 4) else None
+
+        ready = wait_for("battle student gVisor sandbox readiness", workspace_ready, timeout=480)
+        restored = http("GET", restore_path, token=token)
+        require(restored["sandbox_id"] == env["sandbox_id"] and restored["source_ref"] == env["source_ref"]
+                and restored["status"] in (2, 7, 8), "M8 did not restore this team's active workspace")
         try:
             runtime = wait_for("battle student sandbox actual runsc container identity",
                                lambda: inspect_runsc(sandbox_id), timeout=240)
@@ -245,7 +256,7 @@ def start(cfg, http, download, sql, require, wait_for, teacher, attacker, defend
         files = {"foundry.toml": FOUNDRY, "src/" + filename: source}
         for relative_path, content in files.items():
             written = http("PUT", sandbox_path + "/files", {
-                "relative_path": relative_path, "expected_revision": revision,
+                "relative_path": relative_path, "expected_content_sha256": "", "expected_revision": revision,
                 "content_base64": base64.b64encode(content.encode()).decode(),
             }, token=token)
             revision = written["workspace_revision"]
@@ -259,7 +270,7 @@ def start(cfg, http, download, sql, require, wait_for, teacher, attacker, defend
         }, token=token, timeout=120)
         require(entry["code_hash"] and entry["version_no"] == 1, "Battle entry did not persist a versioned code archive")
         return {"sandbox_id": sandbox_id, "team_id": entry["team_id"], "entry_id": entry["id"],
-                "role": role, "code_hash": entry["code_hash"], "ready": ready, "runsc": runtime}
+                "role": role, "code_hash": entry["code_hash"], "ready": ready, "restored": restored, "runsc": runtime}
 
     attack_entry = create_workspace(attacker, 2, "MatchCounter.sol", COUNTER_SOURCE + "// role: attack\n")
     defense_entry = create_workspace(defender, 1, "MatchCounter.sol", COUNTER_SOURCE + "// role: defense\n")
@@ -274,6 +285,9 @@ def start(cfg, http, download, sql, require, wait_for, teacher, attacker, defend
         if not matches:
             return None
         match = matches[0]
+        if match["status"] in (4, 5):
+            evidence = {key: match.get(key) for key in ("id", "status", "sandbox_ref", "judge_task_ref")}
+            raise RuntimeError(f"M8 battle ended before settlement {evidence}")
         if not match.get("sandbox_ref"):
             return None
         if runsc_evidence.get("phase") != 2:
@@ -307,7 +321,7 @@ def start(cfg, http, download, sql, require, wait_for, teacher, attacker, defend
             "Authorized replay download did not contain the actual private battle execution")
 
     blocks = [int(str(action["output"]["receipt"]["blockNumber"]), 0) for action in actions[:4]]
-    require(blocks == sorted(set(blocks)) and actions[-1]["output"]["block_number"] >= blocks[-1],
+    require(blocks == sorted(set(blocks)) and int(actions[-1]["output"]["block_number"]) >= blocks[-1],
             "Replay receipts and chain height did not describe ordered, confirmed transactions")
 
     tenant_id = teacher_identity["tenant_id"]

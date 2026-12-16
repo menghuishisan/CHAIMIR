@@ -1,4 +1,4 @@
-import { parseDateInput } from './dateInput.ts'
+import { calendarDayDiff, parseDateInput, toDateInputValue } from './dateInput.ts'
 
 const SHORT_DATE_TIME_FORMAT = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit',
@@ -7,11 +7,9 @@ const SHORT_DATE_TIME_FORMAT = new Intl.DateTimeFormat('zh-CN', {
   minute: '2-digit',
 })
 
-const DATE_FORMAT = new Intl.DateTimeFormat('zh-CN', {
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-})
+const DATE_FIELDS = { year: 'numeric', month: '2-digit', day: '2-digit' } as const
+const DATE_FORMAT = new Intl.DateTimeFormat('zh-CN', DATE_FIELDS)
+const CALENDAR_DATE_FORMAT = new Intl.DateTimeFormat('zh-CN', { ...DATE_FIELDS, timeZone: 'UTC' })
 
 const DATE_TIME_FORMAT = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric',
@@ -55,8 +53,7 @@ export function formatShortDateTime(value: string): string {
 /** formatCalendarDate 展示自然日，拒绝时间戳和不存在的日期。 */
 export function formatCalendarDate(value: string): string {
   const day = parseDateInput(value)
-  if (!day) return UNKNOWN_TIME
-  return DATE_FORMAT.format(new Date(day.year, day.month - 1, day.day))
+  return day ? CALENDAR_DATE_FORMAT.format(day) : UNKNOWN_TIME
 }
 
 /** formatDate 按本地时区展示时间戳所属日期。 */
@@ -65,16 +62,14 @@ export function formatDate(value: string): string {
   return Number.isNaN(date.getTime()) ? UNKNOWN_TIME : DATE_FORMAT.format(date)
 }
 
-/** dotDate 把日期写成 2026.09.01;读不出时给用户向占位。 */
-function dotDate(value: string): string {
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return UNKNOWN_TIME
-  return `${date.getFullYear()}.${pad2(date.getMonth() + 1)}.${pad2(date.getDate())}`
+export function formatDotDate(value: string | Date): string {
+  const day = toDateInputValue(value)
+  return day ? day.replace(/-/g, '.') : UNKNOWN_TIME
 }
 
 /** formatDateRange 把日期区间统一写成「2026.09.01 – 2027.01.16」(规范 §6.5.0 通则 7)。 */
 export function formatDateRange(start: string, end: string): string {
-  return `${dotDate(start)} – ${dotDate(end)}`
+  return `${formatDotDate(start)} – ${formatDotDate(end)}`
 }
 
 /** formatTime 只展示时刻(HH:mm),给按天分组的事件轴当左列用(§6.5.3 第 ⑥ 族)。 */
@@ -112,17 +107,6 @@ export function formatDuration(seconds: number): string {
 /** 发生类时间里,服务器时钟略快于本机时仍算「刚刚」的容差(毫秒)。 */
 const CLOCK_SKEW_TOLERANCE_MS = 5 * 60_000
 
-function pad2(value: number): string {
-  return String(value).padStart(2, '0')
-}
-
-/** calendarDayDiff 返回从 from 到 to 跨过的日历天数(按本地日期算,不按 24 小时算)。 */
-function calendarDayDiff(from: Date, to: Date): number {
-  const fromDay = new Date(from.getFullYear(), from.getMonth(), from.getDate()).getTime()
-  const toDay = new Date(to.getFullYear(), to.getMonth(), to.getDate()).getTime()
-  return Math.round((toDay - fromDay) / 86_400_000)
-}
-
 /**
  * formatRelativeDeadline 表达截止时间与当前的关系,并给出紧迫程度(规范 §6.5.0 通则 7)。
  * 当天写「今天 23:59 截止」、次日写「明天 09:00 截止」,其余写「还剩 N 天」;三天内为 urgent。
@@ -159,7 +143,7 @@ export function formatRelativeOccurrence(value: string, now: Date = new Date()):
   if (days === 0) return `今天 ${TIME_FORMAT.format(date)}`
   if (days === 1) return `昨天 ${TIME_FORMAT.format(date)}`
   if (Math.abs(days) < 365) return `${date.getMonth() + 1}月${date.getDate()}日`
-  return `${date.getFullYear()}.${pad2(date.getMonth() + 1)}.${pad2(date.getDate())}`
+  return formatDotDate(date)
 }
 
 /** formatScore 展示分数:整数不带小数,小数保留一位,缺失给「—」。 */

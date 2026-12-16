@@ -6,17 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"chaimir/internal/contracts"
 	"chaimir/internal/platform/audit"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/workload"
 	"chaimir/pkg/jsonvalue"
 
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/pkg/logging"
 )
 
@@ -125,13 +128,15 @@ func (s *Service) GetRuntime(ctx context.Context, runtimeID int64) (Runtime, err
 
 // RegisterRuntimeImage 登记运行时镜像版本并校验受控证明清单。
 func (s *Service) RegisterRuntimeImage(ctx context.Context, runtimeID int64, req RuntimeImageRequest) (RuntimeImage, error) {
-	if runtimeID <= 0 || req.Digest == "" || strings.TrimSpace(req.Version) == "" || s.cfg.AttestedDigest(req.ImageURL) != req.Digest {
+	if runtimeID <= 0 || req.Version == "" || req.Version != strings.TrimSpace(req.Version) ||
+		utf8.RuneCountInString(req.Version) > 64 || strings.IndexFunc(req.Version, unicode.IsControl) >= 0 ||
+		utf8.RuneCountInString(req.ImageURL) > 255 || s.cfg.AttestedDigest(req.ImageURL) == "" {
 		return RuntimeImage{}, apperr.ErrSandboxImageCreateInvalid
 	}
 	var image RuntimeImage
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		if _, err := tx.GetRuntimeByIDForUpdate(ctx, runtimeID); err != nil {
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return apperr.ErrSandboxRuntimeNotFound.WithCause(err)
 			}
 			return apperr.ErrSandboxImagePersistFailed.WithCause(err)
@@ -139,9 +144,8 @@ func (s *Service) RegisterRuntimeImage(ctx context.Context, runtimeID int64, req
 		var err error
 		image, err = tx.CreateRuntimeImage(ctx, s.ids.Generate(), runtimeID, req)
 		if err != nil {
-			// 唯一约束统一裁决并发重复,不在写入前维护另一套查重逻辑。
-			if db.IsUniqueViolation(err) {
-				return apperr.ErrSandboxImageConflict.WithCause(err)
+			if errors.Is(err, apperr.ErrSandboxImageConflict) {
+				return err
 			}
 			return apperr.ErrSandboxImagePersistFailed.WithCause(err)
 		}
@@ -247,6 +251,7 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID, imageID int
 	attemptID := ids.Format(s.ids.Generate())
 	var runtime Runtime
 	var image RuntimeImage
+	var workspaceSpec WorkspaceSpec
 	var proof RuntimeVerification
 	if err := s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var txErr error
@@ -274,8 +279,12 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID, imageID int
 		if image.Status != RuntimeImageStatusAvailable {
 			return apperr.ErrSandboxRuntimeUnavailable
 		}
-		if err := validateRuntimeSelftestImages(s.cfg, runtime, image); err != nil {
+		if err := validateRuntimeImages(s.cfg, runtime, image); err != nil {
 			return err
+		}
+		workspaceSpec, txErr = newWorkspaceSpec(s.cfg)
+		if txErr != nil {
+			return apperr.ErrSandboxImageAttestationInvalid.WithCause(txErr)
 		}
 		detail := runtimeSelftestStoredDetail{Result: "running", Stage: "selftest", AttemptID: attemptID}
 		budget := timeDurationSeconds(s.cfg.SelftestTimeoutSeconds) + timeDurationSeconds(s.cfg.SelftestRecycleTimeoutSeconds) + timeDurationSeconds(s.cfg.ReadyTimeoutSeconds)
@@ -303,7 +312,6 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID, imageID int
 		Status:         SandboxStatusCreating,
 		OwnerAccountID: 0,
 	}
-	workspaceSpec, workspaceErr := newWorkspaceSpec(s.cfg)
 	plan := CreateSandboxPlan{Workspace: workspaceSpec, Sandbox: sb, Runtimes: []RuntimePlan{{InstanceCode: instance, Runtime: runtime, Image: image}}}
 	ctx = logging.WithAttrs(ctx, slog.Int64("runtime_id", runtimeID), slog.Int64("sandbox_id", sb.ID), slog.String("namespace", sb.Namespace), slog.String("attempt_id", attemptID))
 	operationCtx, operationCancel := asyncPersistenceContext(ctx, timeDurationSeconds(s.cfg.SelftestTimeoutSeconds))
@@ -345,9 +353,6 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID, imageID int
 			if err := validateRuntimeProtocolSelftest(runtime); err != nil {
 				return err
 			}
-			if workspaceErr != nil {
-				return workspaceErr
-			}
 			var err error
 			workspace, err = workspaceForPlan(plan)
 			if err != nil {
@@ -372,9 +377,9 @@ func (s *Service) runRuntimeSelftest(ctx context.Context, runtimeID, imageID int
 		})
 	}
 	if err == nil {
-		// 私有执行目标必须真实支持清理命令,不能用旧工作区镜像的普通自检代替。
-		err = runStage("workspace", strings.TrimSpace(plan.Workspace.Workload.Ops.ExecTarget), 0, func() error {
-			return s.cleanWorkspaceBeforeAccess(operationCtx, sb, workspace)
+		// 私有准备命令验证挂载卷，学生容器的普通自检仅验证临时目录。
+		err = runStage("workspace", strings.TrimSpace(plan.Workspace.Workload.Ops.ScriptExecTarget), 0, func() error {
+			return s.prepareWorkspaceBeforeAccess(operationCtx, sb, workspace)
 		})
 	}
 	commands := runtimeSelftestCommands(runtime, workspace.ops)
@@ -740,7 +745,7 @@ func (s *Service) GetRuntimeSelftest(ctx context.Context, runtimeID, imageID int
 			return apperr.ErrSandboxRuntimeImageNotFound.WithCause(err)
 		}
 		proof, err = tx.GetRuntimeVerification(ctx, runtimeID, imageID, runtime.ExecutionDigest)
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			proof = RuntimeVerification{
 				RuntimeID: runtimeID, ImageID: imageID, ExecutionDigest: runtime.ExecutionDigest,
 				SelftestStatus: RuntimeSelftestPending, SelftestDetail: json.RawMessage(`{}`),
@@ -823,6 +828,16 @@ func (s *Service) ListOrchestrationCatalog(ctx context.Context) (OrchestrationCa
 	}); err != nil {
 		return OrchestrationCatalogResponse{}, err
 	}
+	for i := range runtimes {
+		runtime := &runtimes[i]
+		runtime.Images = slices.DeleteFunc(runtime.Images, func(image RuntimeImage) bool {
+			return validateRuntimeImages(s.cfg, runtime.Runtime, image) != nil
+		})
+	}
+	runtimes = slices.DeleteFunc(runtimes, func(runtime CatalogRuntime) bool { return len(runtime.Images) == 0 })
+	tools = slices.DeleteFunc(tools, func(tool CatalogTool) bool {
+		return !tool.ResourceSpec.imagesAdmitted(s.cfg)
+	})
 	return orchestrationCatalogResponse(s.capabilities, runtimes, tools), nil
 }
 
@@ -831,7 +846,7 @@ func (s *Service) UpsertQuota(ctx context.Context, quota TenantQuota) (TenantQuo
 	if err := validateQuota(quota); err != nil {
 		return TenantQuota{}, err
 	}
-	actorID, actorRole, err := audit.ResolveActor(ctx, s.identity)
+	actorID, actorRole, err := audit.ResolveActor(ctx, s.auditAccounts)
 	if err != nil {
 		return TenantQuota{}, apperr.ErrSandboxAuditFailed.WithCause(err)
 	}

@@ -12,13 +12,13 @@ import {
   Badge,
   Button,
   Callout,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Skeleton,
   StatusIndicator,
   type StatusTone,
@@ -71,34 +71,34 @@ export function SimPackagePreviewModal({ item, onClose }: SimPackagePreviewModal
   )
 
   return (
-    <Drawer open onOpenChange={(open) => !open && onClose()}>
-      <DrawerContent>
-        <DrawerHeader>
-          <DrawerTitle>审核报告</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent variant="right">
+        <DialogHeader>
+          <DialogTitle>审核报告</DialogTitle>
+          <DialogDescription>
             {item.name} · 版本 {item.version}。平台将结合运行校验、风险提示与预览画面审核。
-          </DrawerDescription>
-        </DrawerHeader>
+          </DialogDescription>
+        </DialogHeader>
         <ResourceState
           resource={preview}
           emptyIcon={FileSearch}
           emptyTitle="还没有审核报告"
           emptyDescription="提交场景后平台会生成校验报告。"
           skeleton={
-            <DrawerBody>
+            <DialogBody>
               <Skeleton variant="line" lines={5} />
-            </DrawerBody>
+            </DialogBody>
           }
         >
           {(data) => <PreviewBody review={data.review} />}
         </ResourceState>
-        <DrawerFooter>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             关闭
           </Button>
-        </DrawerFooter>
-      </DrawerContent>
-    </Drawer>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -110,7 +110,7 @@ function PreviewBody({ review }: { review: SimPackageReview }) {
   const scanFindings = report.static_scan?.findings ?? []
 
   return (
-    <DrawerBody className="flex flex-col gap-4">
+    <DialogBody className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
         <StatusIndicator
           tone={simReviewResultTone(review.result)}
@@ -164,7 +164,7 @@ function PreviewBody({ review }: { review: SimPackageReview }) {
       {report.bundle_hash ? (
         <p className="font-mono text-xs text-ink-sub">场景包校验值 {report.bundle_hash}</p>
       ) : null}
-    </DrawerBody>
+    </DialogBody>
   )
 }
 

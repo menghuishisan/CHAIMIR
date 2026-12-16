@@ -1,7 +1,7 @@
 // 平台与学校看板共用的日期筛选、趋势图和等价数据表。
 
+import { ResourceError } from '../../../components/ResourceState'
 import { useMemo, useState } from 'react'
-import { CalendarRange } from 'lucide-react'
 import type { Statistics } from '@chaimir/api-client'
 import {
   ChartContainer,
@@ -17,7 +17,6 @@ import {
 import { useAsyncResource, useUrlState } from '../../../hooks'
 import { formatCalendarDate } from '../../../utils/formatters'
 import { statisticsMetricLabel } from '../../../utils/labels/admin'
-import { userFacingErrorMessage } from '../../../utils/userFacingError'
 import {
   STATISTICS_METRIC_GROUPS,
   statisticsDateRange,
@@ -75,9 +74,6 @@ export function StatisticsTrendSection({ load, idPrefix, description }: Statisti
   const groups = useMemo(() => trendGroups(snapshots), [snapshots])
   const latest = snapshots.length > 0 ? snapshots[snapshots.length - 1] : undefined
   const loading = statistics.status === 'loading'
-  const error = statistics.error
-    ? userFacingErrorMessage(statistics.error, '统计数据没有读到,请重试。')
-    : undefined
 
   return (
     <section aria-labelledby={`${idPrefix}-trend-title`} className="mt-2">
@@ -104,7 +100,6 @@ export function StatisticsTrendSection({ load, idPrefix, description }: Statisti
       <div className="flex flex-col gap-4">
         {query.range === 'custom' ? (
           <StatisticsRangeForm
-            key={`${range.from}:${range.to}`}
             range={range}
             idPrefix={idPrefix}
             loading={loading}
@@ -112,35 +107,36 @@ export function StatisticsTrendSection({ load, idPrefix, description }: Statisti
           />
         ) : null}
 
-        {/* 没有已登记指标时也保留加载、失败和空态。 */}
-        <div className={groups.length > 1 ? 'grid gap-4 lg:grid-cols-2' : 'grid gap-4'}>
-          {(groups.length > 0 ? groups : [emptyGroup()]).map((item) => (
-            <ChartContainer
-              key={item.group.id}
-              title={item.group.title}
-              description={groupDescription(item)}
-              loading={loading}
-              error={error}
-              onRetry={statistics.reload}
-              isEmpty={item.data.length === 0}
-              emptyHint="这个区间内还没有统计数据。统计每日生成,新开通的租户需要等一天。"
-              ariaSummary={trendSummary(item)}
-              dataTable={groupDataTable(item)}
-            >
-              {item.data.length < 4 ? (
-                <DescriptionList items={item.series.map((series) => {
-                  const value = item.data[item.data.length - 1]?.[series.key]
-                  return {
-                    term: series.name,
-                    description: typeof value === 'number' ? value.toLocaleString('zh-CN') : '没有数据',
-                  }
-                })} />
-              ) : (
-                <TrendLineChart data={item.data} xKey="date" series={item.series} />
-              )}
-            </ChartContainer>
-          ))}
-        </div>
+        {statistics.status === 'error' ? (
+          <ResourceError resource={statistics} />
+        ) : (
+          <div className={groups.length > 1 ? 'grid gap-4 lg:grid-cols-2' : 'grid gap-4'}>
+            {(groups.length > 0 ? groups : [emptyGroup()]).map((item) => (
+              <ChartContainer
+                key={item.group.id}
+                title={item.group.title}
+                description={groupDescription(item)}
+                loading={loading}
+                isEmpty={item.data.length === 0}
+                emptyHint="这个区间内还没有统计数据。统计每日生成,新开通的租户需要等一天。"
+                ariaSummary={trendSummary(item)}
+                dataTable={groupDataTable(item)}
+              >
+                {item.data.length < 4 ? (
+                  <DescriptionList items={item.series.map((series) => {
+                    const value = item.data[item.data.length - 1]?.[series.key]
+                    return {
+                      term: series.name,
+                      description: typeof value === 'number' ? value.toLocaleString('zh-CN') : '没有数据',
+                    }
+                  })} />
+                ) : (
+                  <TrendLineChart data={item.data} xKey="date" series={item.series} />
+                )}
+              </ChartContainer>
+            ))}
+          </div>
+        )}
       </div>
     </section>
   )
@@ -222,21 +218,22 @@ function trendSummary(item: TrendGroup): string {
   return `${item.group.title},${span}:${parts.join(';')}。`
 }
 
-/** 未提交日期留在表单；地址范围变化时通过 key 重建，不另存已应用范围。 */
+/** 未提交日期留在表单；应用范围变化时更新日期，保留原控件焦点。 */
 function StatisticsRangeForm({ range, idPrefix, loading, onSubmit }: {
   range: { from: string; to: string }
   idPrefix: string
   loading: boolean
   onSubmit: (range: { from: string; to: string }) => void
 }) {
-  const [from, setFrom] = useState(range.from)
-  const [to, setTo] = useState(range.to)
+  const applied = `${range.from}:${range.to}`
+  const [stored, setDraft] = useState({ ...range, applied })
+  const draft = stored.applied === applied ? stored : { ...range, applied }
+  if (draft !== stored) setDraft(draft)
+  const { from, to } = draft
   return (
     <FilterBar
       label="自定义统计区间"
       onSubmit={() => onSubmit({ from, to })}
-      submitLabel="查询"
-      submitIcon={CalendarRange}
       submitting={loading}
     >
       <FilterField label="开始日期" htmlFor={`${idPrefix}-stats-from`}>
@@ -246,7 +243,7 @@ function StatisticsRangeForm({ range, idPrefix, loading, onSubmit }: {
           required
           max={to || undefined}
           value={from}
-          onChange={(event) => setFrom(event.target.value)}
+          onChange={(event) => setDraft({ ...draft, from: event.target.value })}
         />
       </FilterField>
       <FilterField label="结束日期" htmlFor={`${idPrefix}-stats-to`}>
@@ -256,7 +253,7 @@ function StatisticsRangeForm({ range, idPrefix, loading, onSubmit }: {
           required
           min={from || undefined}
           value={to}
-          onChange={(event) => setTo(event.target.value)}
+          onChange={(event) => setDraft({ ...draft, to: event.target.value })}
         />
       </FilterField>
     </FilterBar>

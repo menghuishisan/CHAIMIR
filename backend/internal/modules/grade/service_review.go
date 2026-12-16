@@ -3,13 +3,14 @@ package grade
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 )
 
 // SubmitReview 提交课程成绩审核。
@@ -39,7 +40,7 @@ func (s *Service) SubmitReview(ctx context.Context, req ReviewRequest) (ReviewDT
 		return ReviewDTO{}, apperr.ErrGradeReviewInvalid.WithCause(fmt.Errorf("read review course grades: tenant_id=%d course_id=%d: %w", id.TenantID, course.CourseID, err))
 	}
 	if len(grades) == 0 {
-		return ReviewDTO{}, apperr.New(apperr.CodeGradeReviewInvalid, "课程尚无可报送的成绩,请先完成成绩结算").WithCause(fmt.Errorf("review course has no grades: tenant_id=%d course_id=%d", id.TenantID, course.CourseID))
+		return ReviewDTO{}, apperr.ErrGradeReviewEmpty.WithCause(fmt.Errorf("review course has no grades: tenant_id=%d course_id=%d", id.TenantID, course.CourseID))
 	}
 	// 待审记录保存实际归档学期，不把缺省选择留给后续审核猜测。
 	req.SemesterID = ids.ID(semesterID)
@@ -271,8 +272,8 @@ func mapGradeReviewErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := apperr.As(err); ok {
-		return apperr.AsAppError(err)
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
+		return err
 	}
 	return apperr.ErrGradeReviewStateInvalid.WithCause(err)
 }
@@ -283,7 +284,7 @@ func (s *Service) resolveReviewSemester(course contracts.TeachingCourseInfo, req
 		return 0, apperr.ErrGradeReviewInvalid.WithCause(fmt.Errorf("review course semester is missing: course_id=%d", course.CourseID))
 	}
 	if requestedID < 0 || requestedID > 0 && requestedID != course.SemesterID {
-		return 0, apperr.New(apperr.CodeGradeReviewInvalid, "所选学期与课程学期不一致,请先核对课程信息").WithCause(fmt.Errorf("review semester mismatch: course_id=%d course_semester_id=%d requested_semester_id=%d", course.CourseID, course.SemesterID, requestedID))
+		return 0, apperr.ErrGradeReviewSemesterMismatch.WithCause(fmt.Errorf("review semester mismatch: course_id=%d course_semester_id=%d requested_semester_id=%d", course.CourseID, course.SemesterID, requestedID))
 	}
 	return course.SemesterID, nil
 }

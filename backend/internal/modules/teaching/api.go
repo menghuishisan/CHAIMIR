@@ -5,18 +5,17 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/httpx"
+	"chaimir/internal/platform/response"
 	"chaimir/internal/platform/storage"
-	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
-	"chaimir/pkg/logging"
 
 	"github.com/gin-gonic/gin"
 )
 
 // RegisterRoutes 注册教学模块 HTTP API。
-func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.IdentityService) error {
+func RegisterRoutes(r gin.IRouter, svc *Service, authn *auth.Manager, roles contracts.AccountRoleReader) error {
 	if r == nil {
 		return apperr.ErrHTTPRouterMissing
 	}
@@ -132,7 +131,7 @@ func (a teachingAPI) registerInternalRoutes(g gin.IRouter) {
 
 // listCourses 绑定课程列表过滤参数。
 func (a teachingAPI) listCourses(c *gin.Context) {
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: 5, HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", 5)
 	if !ok {
 		return
 	}
@@ -140,12 +139,12 @@ func (a teachingAPI) listCourses(c *gin.Context) {
 	if !ok {
 		return
 	}
-	isShared, ok := httpx.QueryInt16(c, "is_shared", httpx.QueryIntRule{Default: 0, Min: 0, Max: 2, HasMax: true})
+	isShared, ok := httpx.QueryInt16(c, "is_shared", 2)
 	if !ok {
 		return
 	}
 	out, total, p, s, facets, err := a.svc.ListCourses(c.Request.Context(), CourseListFilter{Role: c.Query("role"), Status: status, IsShared: isShared, Page: page, Size: size})
-	httpx.WritePageWithFacets(c, out, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out, total, p, s, facets, err)
 }
 
 // listSharedCourses只接受目录关键词与分页，不接受调用方指定租户范围。
@@ -311,26 +310,11 @@ func (a teachingAPI) uploadLessonMaterial(c *gin.Context) {
 	if !ok {
 		return
 	}
-	file, err := c.FormFile("file")
-	if err != nil || file.Size <= 0 || file.Size > a.svc.materialMaxBytes {
-		httpx.Write(c, nil, apperr.ErrTeachingLessonInvalid)
+	file, ok := httpx.BindFile(c, a.svc.materialMaxBytes, httpx.FileErrors{Invalid: apperr.ErrTeachingLessonInvalid})
+	if !ok {
 		return
 	}
-	opened, err := file.Open()
-	if err != nil {
-		httpx.Write(c, nil, apperr.ErrTeachingLessonInvalid.WithCause(err))
-		return
-	}
-	defer logging.CloseContext(c.Request.Context(), "关闭课时材料上传文件失败", opened)
-	content, result, err := upload.ReadBounded(opened, a.svc.materialMaxBytes)
-	if err != nil || result != upload.SizeOK {
-		if err == nil {
-			err = apperr.ErrTeachingLessonInvalid
-		}
-		httpx.Write(c, nil, apperr.ErrTeachingLessonInvalid.WithCause(err))
-		return
-	}
-	out, err := a.svc.UploadLessonMaterial(c.Request.Context(), id, LessonMaterialUploadRequest{FileName: file.Filename, ContentType: file.Header.Get("Content-Type"), Content: content})
+	out, err := a.svc.UploadLessonMaterial(c.Request.Context(), id, file)
 	httpx.Write(c, out, err)
 }
 
@@ -345,56 +329,24 @@ func (a teachingAPI) issueLessonMaterialAccess(c *gin.Context) {
 	}
 	out, err := a.svc.IssueLessonMaterialAccess(c.Request.Context(), id)
 	if err != nil {
-		httpx.Write(c, nil, err)
+		response.Fail(c, err)
 		return
 	}
 	if out.Mode == storage.DownloadModeStream {
-		token, ok := auth.VerifiedAccessToken(c)
-		if !ok {
-			httpx.Write(c, nil, apperr.ErrUnauthorized)
+		if !a.authn.SetVerifiedBrowserAccessCookie(c, storage.DownloadCookiePath) {
 			return
 		}
-		a.authn.SetBrowserAccessCookie(c, storage.DownloadCookiePath, token)
 	}
 	httpx.Write(c, out, nil)
 }
 
 // uploadCourseCover 绑定课程封面 multipart 上传并委托 service 做安全校验和持久化。
 func (a teachingAPI) uploadCourseCover(c *gin.Context) {
-	maxBytes := a.svc.coverMaxBytes
-	file, err := c.FormFile("file")
-	if err != nil {
-		httpx.Write(c, nil, apperr.ErrTeachingCourseCoverInvalid.WithCause(err))
+	file, ok := httpx.BindFile(c, a.svc.coverMaxBytes, httpx.FileErrors{Invalid: apperr.ErrTeachingCourseCoverInvalid, TooLarge: apperr.ErrTeachingCourseCoverTooLarge})
+	if !ok {
 		return
 	}
-	if file.Size <= 0 {
-		httpx.Write(c, nil, apperr.ErrTeachingCourseCoverInvalid)
-		return
-	}
-	if file.Size > maxBytes {
-		httpx.Write(c, nil, apperr.ErrTeachingCourseCoverTooLarge)
-		return
-	}
-	opened, err := file.Open()
-	if err != nil {
-		httpx.Write(c, nil, apperr.ErrTeachingCourseCoverInvalid.WithCause(err))
-		return
-	}
-	defer logging.CloseContext(c.Request.Context(), "关闭课程封面上传文件失败", opened)
-	content, result, err := upload.ReadBounded(opened, maxBytes)
-	if err != nil {
-		httpx.Write(c, nil, apperr.ErrTeachingCourseCoverInvalid.WithCause(err))
-		return
-	}
-	if result != upload.SizeOK {
-		httpx.Write(c, nil, apperr.ErrTeachingCourseCoverTooLarge)
-		return
-	}
-	out, err := a.svc.UploadCourseCover(c.Request.Context(), CourseCoverUploadRequest{
-		FileName:    file.Filename,
-		ContentType: file.Header.Get("Content-Type"),
-		Content:     content,
-	})
+	out, err := a.svc.UploadCourseCover(c.Request.Context(), file)
 	httpx.Write(c, out, err)
 }
 
@@ -409,15 +361,12 @@ func (a teachingAPI) issueCourseCoverAccess(c *gin.Context) {
 	}
 	out, err := a.svc.IssueCourseCoverAccess(c.Request.Context(), id)
 	if err != nil {
-		httpx.Write(c, nil, err)
+		response.Fail(c, err)
 		return
 	}
-	token, ok := auth.VerifiedAccessToken(c)
-	if !ok {
-		httpx.Write(c, nil, apperr.ErrUnauthorized)
+	if !a.authn.SetVerifiedBrowserAccessCookie(c, storage.DownloadCookiePath) {
 		return
 	}
-	a.authn.SetBrowserAccessCookie(c, storage.DownloadCookiePath, token)
 	httpx.Write(c, out, nil)
 }
 
@@ -624,16 +573,16 @@ func (a teachingAPI) listSubmissions(c *gin.Context) {
 	if !ok {
 		return
 	}
-	status, ok := httpx.QueryInt16(c, "status", httpx.QueryIntRule{Default: 0, Min: 0, Max: int64(SubmissionStatusGraded), HasMax: true})
+	status, ok := httpx.QueryInt16(c, "status", SubmissionStatusGraded)
 	if !ok {
 		return
 	}
-	isLate, ok := httpx.QueryInt16(c, "is_late", httpx.QueryIntRule{Default: 0, Min: 0, Max: 2, HasMax: true})
+	isLate, ok := httpx.QueryInt16(c, "is_late", 2)
 	if !ok {
 		return
 	}
 	out, total, p, s, facets, err := a.svc.ListSubmissions(c.Request.Context(), id, status, isLate, page, size)
-	httpx.WritePageWithFacets(c, out, total, p, s, facets.Map(), err)
+	httpx.WritePageWithFacets(c, out, total, p, s, facets, err)
 }
 
 // gradeSubmission 绑定教师批改请求。
@@ -909,7 +858,7 @@ func (a teachingAPI) exportGrades(c *gin.Context) {
 
 // internalStats 读取租户级教学统计。
 func (a teachingAPI) internalStats(c *gin.Context) {
-	tenantID, ok := httpx.QueryID(c, "tenant_id", true)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}
@@ -923,7 +872,7 @@ func (a teachingAPI) internalCourseGrades(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tenantID, ok := httpx.QueryID(c, "tenant_id", true)
+	tenantID, ok := auth.CurrentServiceTenantID(c)
 	if !ok {
 		return
 	}

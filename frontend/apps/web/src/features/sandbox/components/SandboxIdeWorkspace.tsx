@@ -1,12 +1,14 @@
 // 实验与竞赛共用的沙箱状态装配；面板管理各自的输入与外部资源。
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react'
+import { useCallback, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from 'react'
 import {
   FileCode, FolderOpen, Link2, RefreshCw, SquareTerminal, TriangleAlert, Wrench,
 } from 'lucide-react'
+import type { LucideIcon } from 'lucide-react'
 import {
   SandboxStatus, SandboxToolKind,
 } from '@chaimir/api-client'
 import { Button, ChainProgress, Tabs, TabsContent, TabsList, TabsTrigger } from '@chaimir/ui'
+import { startResourceReads } from '../../../hooks/resourceReads'
 import { useTicketedWebSocket } from '../../../hooks/useTicketedWebSocket'
 import { useVisiblePolling } from '../../../hooks/useVisiblePolling'
 import { sandboxPhaseLabel } from '../../../utils/labels/sandbox'
@@ -48,34 +50,38 @@ function SandboxIdeWorkspaceSession({
   onRebuild,
   rebuilding,
 }: SandboxIdeWorkspaceProps) {
-  const [instance, setInstance] = useState<SandboxWorkspaceInstance>()
-  const [loadError, setLoadError] = useState<string>()
+  const [{ instance, loadError }, setDetails] = useState<{
+    instance?: SandboxWorkspaceInstance
+    loadError?: string
+  }>({})
   const [progress, setProgress] = useState<SandboxProgress>()
   const [lastChainResult, setLastChainResult] = useState<WorkspaceChainResult>()
-  // 同一沙箱已访问面板保留挂载,切标签不丢编辑、终端或嵌入工具状态。
-  const [visitedTabs, setVisitedTabs] = useState<Set<string>>(() => new Set())
-  const instanceRequestRef = useRef(0)
+  const detailReads = useRef<ReturnType<typeof startResourceReads<SandboxWorkspaceInstance>>>(undefined)
+  const handledRefresh = useRef(refreshKey)
   const filesRef = useRef<SandboxWorkspaceHandle>(null)
 
-  const loadInstance = useCallback(async () => {
-    const request = ++instanceRequestRef.current
-    try {
-      const current = await workspace.getInstance(sandboxId)
-      if (request !== instanceRequestRef.current) return
-      setInstance(current)
-      setLoadError(undefined)
-    } catch (error) {
-      if (request !== instanceRequestRef.current) return
-      setLoadError(userFacingErrorMessage(error, '实验环境的状态读不到,请稍后重试。'))
+  const loadInstance = useCallback(() => detailReads.current?.refresh(), [])
+
+  useLayoutEffect(() => {
+    const reads = startResourceReads(
+      () => workspace.getInstance(sandboxId),
+      (current) => setDetails({ instance: current }),
+      (error) => setDetails((current) => ({
+        ...current,
+        loadError: userFacingErrorMessage(error, '暂时读不到环境状态，请稍后重试。'),
+      })),
+    )
+    detailReads.current = reads
+    return () => {
+      detailReads.current = undefined
+      reads.dispose()
     }
   }, [sandboxId, workspace])
 
-  useEffect(() => {
-    // oxlint-disable-next-line react/set-state-in-effect -- starts the sandbox detail request; updates occur in its callbacks
+  useLayoutEffect(() => {
+    if (handledRefresh.current === refreshKey) return
+    handledRefresh.current = refreshKey
     void loadInstance()
-    return () => {
-      instanceRequestRef.current += 1
-    }
   }, [loadInstance, refreshKey])
 
   const availability = sandboxAvailability(instance, loadError !== undefined)
@@ -106,8 +112,8 @@ function SandboxIdeWorkspaceSession({
 
   const progressSocket = useTicketedWebSocket({
     url: progressUrl,
-    onOpen: () => void loadInstance(),
-    onEnd: () => void loadInstance(),
+    onOpen: loadInstance,
+    onEnd: loadInstance,
     onMessage: (data) => {
       const message = parseProgress(data)
       if (!message) return
@@ -117,11 +123,10 @@ function SandboxIdeWorkspaceSession({
     },
   })
 
-  const toolAccess = instance?.tool_access ?? []
   // 推送可能丢失；连接已打开和一次就绪均不能代替当前授权详情。
   useVisiblePolling(!terminal, loadInstance, pollDelay ?? 0)
 
-  if (loadError && !instance) {
+  if (loadError && !isSandboxReadyForOperation(instance)) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
         <TriangleAlert aria-hidden="true" className="size-6 text-on-dark-danger" />
@@ -130,7 +135,7 @@ function SandboxIdeWorkspaceSession({
           variant="on-dark"
           size="sm"
           leftIcon={RefreshCw}
-          onClick={() => void loadInstance()}
+          onClick={loadInstance}
         >
           重新读取
         </Button>
@@ -141,7 +146,7 @@ function SandboxIdeWorkspaceSession({
   if (!instance) {
     return (
       <div className="flex h-full items-center justify-center p-6">
-        <p className="text-sm text-on-dark-sub">正在连接实验环境…</p>
+        <p className="text-sm text-on-dark-sub">正在连接环境…</p>
       </div>
     )
   }
@@ -150,7 +155,7 @@ function SandboxIdeWorkspaceSession({
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
         <TriangleAlert aria-hidden="true" className="size-6 text-on-dark-danger" />
-        <p className="text-base text-on-dark">实验环境没能准备好</p>
+        <p className="text-base text-on-dark">环境没能准备好</p>
         <p className="max-w-md text-sm text-on-dark-sub">
           {matchingProgress?.message ?? '环境准备失败，请重新准备环境后继续。'}
         </p>
@@ -168,7 +173,7 @@ function SandboxIdeWorkspaceSession({
           variant="on-dark"
           size="sm"
           leftIcon={RefreshCw}
-          onClick={() => void loadInstance()}
+          onClick={loadInstance}
         >
           重新读取状态
         </Button>
@@ -179,15 +184,15 @@ function SandboxIdeWorkspaceSession({
   if (instance.status === SandboxStatus.DESTROYED) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
-        <p className="text-base text-on-dark">实验环境已回收</p>
+        <p className="text-base text-on-dark">环境已回收</p>
         <p className="max-w-md text-sm text-on-dark-sub">
-          已保存的代码和实验进度仍然保留。返回实验详情后重新进入,系统会按最新状态准备环境。
+          已保存的工作区内容仍然保留。请返回详情页后重新进入。
         </p>
         <Button
           variant="on-dark"
           size="sm"
           leftIcon={RefreshCw}
-          onClick={() => void loadInstance()}
+          onClick={loadInstance}
         >
           重新读取状态
         </Button>
@@ -199,10 +204,10 @@ function SandboxIdeWorkspaceSession({
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
         <p className="text-base text-on-dark">
-          {instance.status === SandboxStatus.PAUSED ? '实验环境已暂停' : '实验环境正在释放'}
+          {instance.status === SandboxStatus.PAUSED ? '环境已暂停' : '环境正在释放'}
         </p>
         <p className="max-w-md text-sm text-on-dark-sub">
-          已保存的代码和实验进度仍然保留,当前环境暂时无法操作。
+          已保存的工作区内容仍然保留，当前环境暂时无法操作。
         </p>
       </div>
     )
@@ -223,7 +228,7 @@ function SandboxIdeWorkspaceSession({
           done={SANDBOX_PHASES.indexOf(phase) + 1}
         />
         <p className="max-w-md text-sm text-on-dark-sub">
-          第一次进入要拉起容器,通常十几秒。就绪后代码、终端与链操作会自动出现。
+          环境就绪后，可用工具会自动显示。
         </p>
         {progressSocket.status === 'error' || progressSocket.status === 'closed' ? (
           <div className="flex items-center gap-2">
@@ -232,7 +237,7 @@ function SandboxIdeWorkspaceSession({
               variant="on-dark"
               size="sm"
               leftIcon={RefreshCw}
-              onClick={() => void loadInstance()}
+              onClick={loadInstance}
             >
               刷新状态
             </Button>
@@ -242,38 +247,87 @@ function SandboxIdeWorkspaceSession({
     )
   }
 
-  const capabilities = instance.capabilities
-  const hasChainOperations = Object.keys(capabilities.chain_operations).length > 0
-  const webTools = toolAccess.filter((tool) => tool.kind === SandboxToolKind.WEB_EMBED)
-  const commandTools = toolAccess.filter((tool) => tool.kind === SandboxToolKind.COMMAND)
+  const { capabilities, tool_access: tools } = instance
+  const panels: WorkspacePanel[] = []
+  if (capabilities.file_workspace) {
+    panels.push({
+      id: 'files',
+      label: '代码',
+      icon: FileCode,
+      content: <FilesPanel ref={filesRef} sandboxId={sandboxId} workspaceApi={workspace} available={ready} />,
+    })
+  }
+  if (capabilities.terminal) {
+    panels.push({
+      id: 'terminal',
+      label: '终端',
+      icon: SquareTerminal,
+      content: <TerminalPanel sandboxId={sandboxId} workspaceApi={workspace} available={ready} />,
+    })
+  }
+  if (Object.keys(capabilities.chain_operations).length > 0) {
+    panels.push({
+      id: 'chain',
+      label: '链操作',
+      icon: Link2,
+      content: (
+        <ChainPanel
+          sandboxId={sandboxId}
+          workspaceApi={workspace}
+          operations={capabilities.chain_operations}
+          onResult={setLastChainResult}
+        />
+      ),
+    })
+  }
+  const commandTools = tools.filter((tool) => tool.kind === SandboxToolKind.COMMAND)
+  if (capabilities.command_tools && commandTools.length > 0) {
+    panels.push({
+      id: 'commands',
+      label: '工具命令',
+      icon: Wrench,
+      content: (
+        <CommandPanel
+          sandboxId={sandboxId}
+          workspaceApi={workspace}
+          tools={commandTools}
+          lastChainResult={lastChainResult}
+          available={ready}
+          onReload={loadInstance}
+        />
+      ),
+    })
+  }
+  for (const tool of tools) {
+    if (tool.kind !== SandboxToolKind.WEB_EMBED) continue
+    const status = ready ? tool.status : undefined
+    panels.push({
+      id: `web:${tool.tool_code}`,
+      label: tool.tool_code,
+      icon: FolderOpen,
+      content: (
+        <WebToolPanel
+          key={status}
+          sandboxId={sandboxId}
+          workspaceApi={workspace}
+          toolCode={tool.tool_code}
+          status={status}
+          onReload={loadInstance}
+        />
+      ),
+    })
+  }
 
-  const hasAnyPanel =
-    capabilities.file_workspace ||
-    capabilities.terminal ||
-    (capabilities.command_tools && commandTools.length > 0) ||
-    hasChainOperations ||
-    webTools.length > 0
-
-  if (!hasAnyPanel) {
+  if (panels.length === 0) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
         <p className="text-base text-on-dark">这个环境没有可交互的工作面</p>
         <p className="max-w-sm text-sm text-on-dark-sub">
-          它按老师的编排只在后台运行。按下面的检查点判分即可,不需要在这里操作。
+          此环境只在后台运行，无需在工作台操作。
         </p>
       </div>
     )
   }
-
-  const defaultTab = capabilities.file_workspace
-    ? 'files'
-    : capabilities.terminal
-      ? 'terminal'
-      : hasChainOperations
-        ? 'chain'
-        : capabilities.command_tools && commandTools.length > 0
-          ? 'commands'
-          : `web:${webTools[0].tool_code}`
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -292,120 +346,59 @@ function SandboxIdeWorkspaceSession({
             variant="on-dark"
             size="sm"
             leftIcon={RefreshCw}
-            onClick={() => void loadInstance()}
+            onClick={loadInstance}
           >
             重新读取状态
           </Button>
         </div>
       ) : null}
-      <Tabs
-        inert={loadError !== undefined}
-        defaultValue={defaultTab}
-        onValueChange={(tab) => setVisitedTabs((current) => new Set([...current, tab]))}
-        className="flex min-h-0 flex-1 flex-col"
-      >
-        <TabsList className="shrink-0">
-          {capabilities.file_workspace ? (
-            <TabsTrigger value="files" icon={FileCode}>
-              代码
-            </TabsTrigger>
-          ) : null}
-          {capabilities.terminal ? (
-            <TabsTrigger value="terminal" icon={SquareTerminal}>
-              终端
-            </TabsTrigger>
-          ) : null}
-          {hasChainOperations ? (
-            <TabsTrigger value="chain" icon={Link2}>
-              链操作
-            </TabsTrigger>
-          ) : null}
-          {capabilities.command_tools && commandTools.length > 0 ? (
-            <TabsTrigger value="commands" icon={Wrench}>
-              工具命令
-            </TabsTrigger>
-          ) : null}
-          {webTools.map((tool) => (
-            <TabsTrigger key={tool.tool_code} value={`web:${tool.tool_code}`} icon={FolderOpen}>
-              {tool.tool_code}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-
-        {capabilities.file_workspace ? (
-          <TabsContent
-            value="files"
-            forceMount={defaultTab === 'files' || visitedTabs.has('files') ? true : undefined}
-            className="min-h-0 flex-1 data-[state=inactive]:hidden"
-          >
-            <FilesPanel ref={filesRef} sandboxId={sandboxId} workspaceApi={workspace} available={ready} />
-          </TabsContent>
-        ) : null}
-
-        {capabilities.terminal ? (
-          <TabsContent
-            value="terminal"
-            forceMount={defaultTab === 'terminal' || visitedTabs.has('terminal') ? true : undefined}
-            className="min-h-0 flex-1 data-[state=inactive]:hidden"
-          >
-            <TerminalPanel sandboxId={sandboxId} workspaceApi={workspace} />
-          </TabsContent>
-        ) : null}
-
-        {hasChainOperations ? (
-          <TabsContent
-            value="chain"
-            forceMount={defaultTab === 'chain' || visitedTabs.has('chain') ? true : undefined}
-            className="min-h-0 flex-1 data-[state=inactive]:hidden"
-          >
-            <ChainPanel
-              sandboxId={sandboxId}
-              workspaceApi={workspace}
-              operations={capabilities.chain_operations}
-              onResult={setLastChainResult}
-            />
-          </TabsContent>
-        ) : null}
-
-        {capabilities.command_tools && commandTools.length > 0 ? (
-          <TabsContent
-            value="commands"
-            forceMount={defaultTab === 'commands' || visitedTabs.has('commands') ? true : undefined}
-            className="min-h-0 flex-1 data-[state=inactive]:hidden"
-          >
-            <CommandPanel
-              sandboxId={sandboxId}
-              workspaceApi={workspace}
-              tools={commandTools}
-              lastChainResult={lastChainResult}
-              available={ready}
-              onReload={() => void loadInstance()}
-            />
-          </TabsContent>
-        ) : null}
-
-        {webTools.map((tool) => (
-          <TabsContent
-            key={tool.tool_code}
-            value={`web:${tool.tool_code}`}
-            forceMount={
-              defaultTab === `web:${tool.tool_code}` || visitedTabs.has(`web:${tool.tool_code}`)
-                ? true
-                : undefined
-            }
-            className="min-h-0 flex-1 data-[state=inactive]:hidden"
-          >
-            <WebToolPanel
-              key={ready ? tool.status : 'unavailable'}
-              sandboxId={sandboxId}
-              workspaceApi={workspace}
-              toolCode={tool.tool_code}
-              status={ready ? tool.status : undefined}
-              onReload={loadInstance}
-            />
-          </TabsContent>
-        ))}
-      </Tabs>
+      <WorkspaceTabs panels={panels} unavailable={!ready} />
     </div>
+  )
+}
+
+interface WorkspacePanel {
+  id: string
+  label: string
+  icon: LucideIcon
+  content: ReactNode
+}
+
+function WorkspaceTabs({ panels, unavailable }: { panels: WorkspacePanel[]; unavailable: boolean }) {
+  const [selection, setSelection] = useState(() => ({
+    active: panels[0].id,
+    visited: new Set([panels[0].id]),
+  }))
+  const availableIds = new Set(panels.map(({ id }) => id))
+  const active = availableIds.has(selection.active) ? selection.active : panels[0].id
+  const visited = [...selection.visited].filter((id) => availableIds.has(id))
+  if (active !== selection.active || visited.length !== selection.visited.size) {
+    setSelection({ active, visited: new Set([...visited, active]) })
+  }
+
+  return (
+    <Tabs
+      inert={unavailable}
+      value={active}
+      onValueChange={(id) => setSelection({ active: id, visited: new Set([...selection.visited, id]) })}
+      activationMode="manual"
+      className="flex min-h-0 flex-1 flex-col"
+    >
+      <TabsList onDark aria-label="环境工具" className="shrink-0">
+        {panels.map(({ id, label, icon }) => (
+          <TabsTrigger key={id} value={id} icon={icon}>{label}</TabsTrigger>
+        ))}
+      </TabsList>
+      {panels.map(({ id, content }) => (
+        <TabsContent
+          key={id}
+          value={id}
+          forceMount={selection.visited.has(id) ? true : undefined}
+          className="min-h-0 flex-1 data-[state=inactive]:hidden"
+        >
+          {content}
+        </TabsContent>
+      ))}
+    </Tabs>
   )
 }

@@ -20,8 +20,6 @@ export interface SelectProps extends Pick<AriaAttributes, "aria-describedby" | "
   placeholder?: string;
   options: SelectOption[];
   disabled?: boolean;
-  /** 校验错误态:置 aria-invalid 并转危险色边框 */
-  invalid?: boolean;
   size?: "sm" | "md";
   /** 深色面板语境(沉浸式工作台):改用墨底语义令牌 */
   onDark?: boolean;
@@ -34,18 +32,16 @@ export interface SelectProps extends Pick<AriaAttributes, "aria-describedby" | "
 
 /** 可搜索选择器与单选下拉框复用同一触发器外观。 */
 export const selectTriggerVariants = cva(
-  "inline-flex pointer-coarse:min-h-11 w-full items-center justify-between gap-2 rounded-md border px-3 transition-colors duration-fast focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:pointer-events-none disabled:opacity-50",
+  "inline-flex pointer-coarse:min-h-11 w-full items-center justify-between gap-2 rounded-md border px-3 transition-colors duration-fast disabled:pointer-events-none disabled:opacity-50",
   {
     variants: {
       tone: {
-        light: "border-line-control bg-surface text-ink data-[placeholder]:text-ink-sub hover:border-ink-sub",
-        dark: "border-dark-control bg-dark-elevated text-on-dark data-[placeholder]:text-on-dark-sub hover:border-on-dark-sub",
+        light: "border-line-control bg-surface text-ink data-[placeholder]:text-ink-sub hover:border-ink-sub field-invalid:border-danger",
+        dark: "border-dark-control bg-dark-elevated text-on-dark data-[placeholder]:text-on-dark-sub hover:border-on-dark-sub field-invalid:border-on-dark-danger",
       },
       size: { sm: "h-8 text-sm", md: "h-9 text-base" },
-      // 错误态:hover 同样保持危险色(显式覆盖基类 hover),避免误导为已修复
-      invalid: { true: "border-danger hover:border-danger", false: "" },
     },
-    defaultVariants: { tone: "light", size: "md", invalid: false },
+    defaultVariants: { tone: "light", size: "md" },
   },
 );
 
@@ -57,7 +53,6 @@ export function Select({
   placeholder,
   options,
   disabled,
-  invalid = false,
   size = "md",
   onDark = false,
   "aria-label": ariaLabel,
@@ -66,7 +61,6 @@ export function Select({
   id,
   className,
 }: SelectProps) {
-  const hasError = invalid || (ariaInvalid !== undefined && ariaInvalid !== false && ariaInvalid !== "false");
   return (
     <SelectPrimitive.Root value={value} onValueChange={onValueChange} disabled={disabled}>
       {/* 触发器:与盒式 Input 同视觉,占位态用弱化文字色 */}
@@ -75,10 +69,10 @@ export function Select({
         onBlur={onBlur}
         aria-label={ariaLabel}
         aria-describedby={ariaDescribedBy}
-        aria-invalid={invalid || ariaInvalid || undefined}
-        className={cn(selectTriggerVariants({ tone: onDark ? "dark" : "light", size, invalid: hasError }), className)}
+        aria-invalid={ariaInvalid}
+        className={cn(selectTriggerVariants({ tone: onDark ? "dark" : "light", size }), className)}
       >
-        <SelectPrimitive.Value placeholder={placeholder} />
+        <SelectPrimitive.Value placeholder={placeholder ?? options.find((option) => option.value === "")?.label} />
         <SelectPrimitive.Icon className={onDark ? "text-on-dark-sub" : "text-ink-sub"}>
           <Icon icon={ChevronDown} size="sm" />
         </SelectPrimitive.Icon>
@@ -87,8 +81,9 @@ export function Select({
         <SelectPrimitive.Content
           position="popper"
           sideOffset={4}
+          collisionPadding={8}
           className={cn(
-            "z-modal max-h-72 overflow-hidden rounded-lg border shadow-md origin-radix-select data-[state=open]:animate-pop-in data-[state=closed]:animate-pop-out",
+            "z-modal max-h-select-popup max-w-(--radix-select-content-available-width) overflow-hidden rounded-lg border shadow-md origin-radix-select data-[state=open]:animate-pop-in data-[state=closed]:animate-pop-out",
             onDark ? "border-dark-line bg-dark-elevated" : "border-line bg-surface",
           )}
         >
@@ -105,15 +100,14 @@ export function Select({
                 value={option.value}
                 disabled={option.disabled}
                 className={cn(
-                  // outline-hidden:高亮底色承担焦点反馈,强制对比色模式下仍保留系统焦点
-                  "relative flex cursor-default select-none items-center rounded-sm py-1.5 pl-2 pr-8 outline-hidden transition-colors duration-fast data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+                  "relative flex min-w-0 cursor-default select-none items-center rounded-sm py-1.5 pl-2 pr-8 focus-visible:-outline-offset-2 transition-colors duration-fast data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
                   onDark
                     ? "text-on-dark data-[highlighted]:bg-dark-surface"
                     : "text-ink data-[highlighted]:bg-surface-hover",
                   size === "sm" ? "text-sm" : "text-base",
                 )}
               >
-                <SelectPrimitive.ItemText>{option.label}</SelectPrimitive.ItemText>
+                <SelectPrimitive.ItemText className="min-w-0 wrap-anywhere">{option.label}</SelectPrimitive.ItemText>
                 {/* 选中指示:右侧玉色对勾 */}
                 <SelectPrimitive.ItemIndicator
                   className={cn("absolute right-2 flex items-center", onDark ? "text-accent" : "text-primary")}

@@ -128,15 +128,14 @@ func MaintenancePolicies() []MaintenancePolicy {
 	return out
 }
 
-// MaintenancePolicyForModule 返回规范化模块名对应的维护策略副本。
-func MaintenancePolicyForModule(module string) (MaintenancePolicy, bool) {
+func maintenanceRole(module string) (string, bool) {
 	module = strings.TrimSpace(module)
 	for _, policy := range maintenancePolicies {
 		if policy.Module == module {
-			return policy.clone(), true
+			return policy.Role, true
 		}
 	}
-	return MaintenancePolicy{}, false
+	return "", false
 }
 
 func (p MaintenancePolicy) clone() MaintenancePolicy {

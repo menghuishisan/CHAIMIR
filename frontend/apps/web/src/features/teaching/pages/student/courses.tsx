@@ -10,12 +10,12 @@ import {
   FormField,
   Icon,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Pagination,
@@ -72,7 +72,7 @@ export default function StudentCoursesPage() {
 
   const hasJoinedPage =
     query.status === 'all' &&
-    courses.page === 1 &&
+    courses.pagination.page === 1 &&
     refreshVersion === highlightRefreshVersion &&
     (courses.status === 'success' || courses.status === 'empty')
 
@@ -154,7 +154,7 @@ export default function StudentCoursesPage() {
               <button
                 type="button"
                 onClick={() => setJoinOpen(true)}
-                className="pressable flex size-full min-h-40 flex-col items-center justify-center gap-2 rounded-lg bg-surface-hover text-ink-sub transition-colors duration-fast hover:bg-primary-soft hover:text-primary focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                className="pressable flex size-full min-h-40 flex-col items-center justify-center gap-2 rounded-lg bg-surface-hover text-ink-sub transition-colors duration-fast hover:bg-primary-soft hover:text-primary"
               >
                 <Icon icon={Plus} size="lg" />
                 <span className="text-base font-medium">加入新课程</span>
@@ -162,30 +162,23 @@ export default function StudentCoursesPage() {
               </button>
             </li>
           </ul>
-          <div className="mt-6">
-            <Pagination
-              page={courses.page}
-              pageSize={courses.pageSize}
-              total={courses.total}
-              onPageChange={courses.setPage}
-            />
-          </div>
         </>
       ) : (
         <CourseGridSkeleton />
       )}
+      <Pagination {...courses.pagination} className="mt-6" />
 
-      <Modal open={joinOpen} onOpenChange={setJoinOpen}>
-        <ModalContent size="sm">
-          <ModalHeader>
-            <ModalTitle>加入新课程</ModalTitle>
-            <ModalDescription>老师会给出一串课程邀请码,填入后即可加入。</ModalDescription>
-          </ModalHeader>
-          <ModalBody>
+      <Dialog open={joinOpen} onOpenChange={setJoinOpen}>
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>加入新课程</DialogTitle>
+            <DialogDescription>老师会给出一串课程邀请码,填入后即可加入。</DialogDescription>
+          </DialogHeader>
+          <DialogBody>
             <JoinCourseForm onJoined={handleJoined} />
-          </ModalBody>
-        </ModalContent>
-      </Modal>
+          </DialogBody>
+        </DialogContent>
+      </Dialog>
     </PageScaffold>
   )
 }
@@ -220,7 +213,7 @@ function CourseCard({ course, highlighted }: CourseCardProps) {
       interactive
       className={cn(
         'flex h-full flex-col overflow-hidden',
-        highlighted && 'outline-2 outline-offset-2 outline-accent'
+        highlighted && 'outline-2 outline-offset-2 outline-focus'
       )}
     >
       <CoverImage
@@ -320,7 +313,7 @@ function JoinCourseForm({ onJoined }: JoinCourseFormProps) {
   const [inviteCode, setInviteCode] = useState('')
   const [submitError, setSubmitError] = useState<string>()
   const [submitting, setSubmitting] = useState(false)
-  const { errors, validate, reset } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef, reset } = useFormValidation(() => ({
     inviteCode: !inviteCode.trim() ? '请输入课程邀请码' : null,
   }))
 
@@ -328,7 +321,7 @@ function JoinCourseForm({ onJoined }: JoinCourseFormProps) {
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
       const code = inviteCode.trim()
-      if (!validate()) return
+      if (!validateSubmit()) return
       setSubmitError(undefined)
       setSubmitting(true)
       try {
@@ -343,11 +336,11 @@ function JoinCourseForm({ onJoined }: JoinCourseFormProps) {
         setSubmitting(false)
       }
     },
-    [inviteCode, onJoined, reset, validate]
+    [inviteCode, onJoined, reset, validateSubmit]
   )
 
   return (
-    <form onSubmit={handleSubmit} noValidate>
+    <form ref={validationRef} onSubmit={handleSubmit} noValidate>
       <FormField label="课程邀请码" htmlFor={fieldId} required error={errors.inviteCode}>
         <Input
           id={fieldId}
@@ -355,7 +348,6 @@ function JoinCourseForm({ onJoined }: JoinCourseFormProps) {
           autoComplete="off"
           spellCheck={false}
           placeholder="输入老师给的邀请码"
-          invalid={Boolean(errors.inviteCode)}
           onChange={(event) => setInviteCode(event.target.value)}
           onBlur={() => validate(['inviteCode'])}
         />

@@ -14,13 +14,13 @@ import {
   Callout,
   FormField,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   SegmentedControl,
   StatusIndicator,
   Table,
@@ -109,15 +109,15 @@ export function ContentVersionsModal({ item, onClose, onCreated }: ContentVersio
   ]
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="xl">
-        <ModalHeader>
-          <ModalTitle>版本与复用</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="xl">
+        <DialogHeader>
+          <DialogTitle>版本与复用</DialogTitle>
+          <DialogDescription>
             {item.title} · 编号 {item.code}
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-4">
           <SegmentedControl
             aria-label="选择要做的操作"
             options={[
@@ -169,14 +169,14 @@ export function ContentVersionsModal({ item, onClose, onCreated }: ContentVersio
           ) : null}
 
           {mode === 'clone' ? <CloneForm item={item} onDone={onCreated} /> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             关闭
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -202,7 +202,7 @@ function NewVersionForm({ item, versions, onDone }: NewVersionFormProps) {
   const [working, setWorking] = useState(false)
 
   const existingVersions = useMemo(() => new Set(versions.map((one) => one.version)), [versions])
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     source: sourceVersion.trim() ? null : '请输入原版本号',
     target: !/^\d+\.\d+\.\d+$/.test(newVersion.trim())
       ? '版本号形如 1.0.1'
@@ -212,7 +212,7 @@ function NewVersionForm({ item, versions, onDone }: NewVersionFormProps) {
   }))
 
   const submit = useCallback(async () => {
-    if (working || !validate()) return
+    if (working || !validateSubmit()) return
     const target = newVersion.trim()
     setFormError(undefined)
     setWorking(true)
@@ -228,7 +228,7 @@ function NewVersionForm({ item, versions, onDone }: NewVersionFormProps) {
     } finally {
       setWorking(false)
     }
-  }, [item.code, newVersion, onDone, sourceVersion, validate, working])
+  }, [item.code, newVersion, onDone, sourceVersion, validateSubmit, working])
 
   return (
     <div className="flex flex-col gap-4">
@@ -237,12 +237,11 @@ function NewVersionForm({ item, versions, onDone }: NewVersionFormProps) {
         建新版本可以放心修改,旧版本继续为历史引用服务。
       </Callout>
 
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div ref={validationRef} className="grid gap-4 sm:grid-cols-2">
         <FormField label="基于哪个版本" htmlFor="new-version-source" required error={errors.source}>
           <Input
             id="new-version-source"
             value={sourceVersion}
-            invalid={Boolean(errors.source)}
             onBlur={() => validate(['source'])}
             onChange={(event) => setSourceVersion(event.target.value)}
           />
@@ -257,7 +256,6 @@ function NewVersionForm({ item, versions, onDone }: NewVersionFormProps) {
           <Input
             id="new-version-target"
             value={newVersion}
-            invalid={Boolean(errors.target)}
             onBlur={() => validate(['target'])}
             onChange={(event) => setNewVersion(event.target.value)}
           />
@@ -292,13 +290,13 @@ function CloneForm({ item, onDone }: CloneFormProps) {
   const [newVersion, setNewVersion] = useState('1.0.0')
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     code: /^[a-z0-9-]{3,}$/.test(newCode.trim()) ? null : '编号用小写字母、数字与连字符,至少 3 位',
     version: /^\d+\.\d+\.\d+$/.test(newVersion.trim()) ? null : '版本号形如 1.0.0',
   }))
 
   const submit = useCallback(async () => {
-    if (working || !validate()) return
+    if (working || !validateSubmit()) return
     const code = newCode.trim()
     setFormError(undefined)
     setWorking(true)
@@ -314,7 +312,7 @@ function CloneForm({ item, onDone }: CloneFormProps) {
     } finally {
       setWorking(false)
     }
-  }, [item.id, newCode, newVersion, onDone, validate, working])
+  }, [item.id, newCode, newVersion, onDone, validateSubmit, working])
 
   return (
     <div className="flex flex-col gap-4">
@@ -323,12 +321,11 @@ function CloneForm({ item, onDone }: CloneFormProps) {
         适合「参考这道题出一道新题」或复用其他学校共享库里的题目。
       </Callout>
 
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div ref={validationRef} className="grid gap-4 sm:grid-cols-2">
         <FormField label="新题目编号" htmlFor="clone-code" required error={errors.code}>
           <Input
             id="clone-code"
             value={newCode}
-            invalid={Boolean(errors.code)}
             onBlur={() => validate(['code'])}
             onChange={(event) => setNewCode(event.target.value)}
           />
@@ -337,7 +334,6 @@ function CloneForm({ item, onDone }: CloneFormProps) {
           <Input
             id="clone-version"
             value={newVersion}
-            invalid={Boolean(errors.version)}
             onBlur={() => validate(['version'])}
             onChange={(event) => setNewVersion(event.target.value)}
           />

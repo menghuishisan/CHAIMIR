@@ -19,13 +19,13 @@ import {
   CardHeader,
   FormField,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   DataPanel,
   PageSection,
   Pagination,
@@ -205,7 +205,7 @@ export function CourseGrades({ courseId }: CourseGradesProps) {
 
       <PageSection
         title="全班成绩"
-        description={`共 ${grades.total ?? '—'} 名学生。调分只影响总评,不改变各项得分。`}
+        description="调分只影响总评，不改变各项得分。"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" leftIcon={Calculator} loading={working} onClick={() => void computeGrades()}>
@@ -223,14 +223,7 @@ export function CourseGrades({ courseId }: CourseGradesProps) {
           {/* 列表型页内子视图走 DataPanel 片段(§6.5.5 B):数据表与分页同处一块抬起片 */}
           <DataPanel
             label="全班成绩"
-            footer={
-              <Pagination
-                page={grades.page}
-                pageSize={grades.pageSize}
-                total={grades.total}
-                onPageChange={grades.setPage}
-              />
-            }
+            footer={<Pagination {...grades.pagination} />}
           >
             <ResourceState
               resource={grades}
@@ -324,7 +317,7 @@ function WeightFormModal({ courseId, current, onClose, onSaved }: WeightFormModa
   const sourcesReady = sources.status === 'success' || sources.status === 'empty'
 
   const total = rows.reduce((sum, row) => sum + (Number.isFinite(Number(row.weight)) ? Number(row.weight) : 0), 0)
-  const { errors, validate } = useFormValidation(() => {
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => {
     const next: Record<string, string | null> = {}
     const selected = new Set<string>()
     rows.forEach((row, index) => {
@@ -347,7 +340,7 @@ function WeightFormModal({ courseId, current, onClose, onSaved }: WeightFormModa
   }, [])
 
   const submit = useCallback(async () => {
-    if (working || !sourcesReady || !validate()) return
+    if (working || !sourcesReady || !validateSubmit()) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -361,16 +354,16 @@ function WeightFormModal({ courseId, current, onClose, onSaved }: WeightFormModa
     } finally {
       setWorking(false)
     }
-  }, [courseId, onSaved, rows, sourcesReady, validate, working])
+  }, [courseId, onSaved, rows, sourcesReady, validateSubmit, working])
 
   return (
-    <Modal open onOpenChange={(open) => !open && !working && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>配置成绩权重</ModalTitle>
-          <ModalDescription>各项占比合计需要等于 100%,系统按此计算总评。</ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>配置成绩权重</DialogTitle>
+          <DialogDescription>各项占比合计需要等于 100%,系统按此计算总评。</DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           {sources.status === 'loading' ? <Skeleton variant="line" lines={1} /> : null}
           {sources.status === 'error' ? (
             <ResourceError resource={sources} surface="compact" />
@@ -405,7 +398,7 @@ function WeightFormModal({ courseId, current, onClose, onSaved }: WeightFormModa
                   disabled={!sourcesReady || working}
                   options={(sourcesReady ? sources.data ?? [] : []).filter((item) => item.source_type === row.source_type).map((item) => ({ value: item.source_ref, label: `${item.title}（满分 ${item.max_score}）` }))}
                   value={row.source_ref}
-                  invalid={Boolean(errors[`source-${index}`]) || (sourcesReady && row.source_ref !== '' && !sources.data?.some((item) => item.source_type === row.source_type && item.source_ref === row.source_ref))}
+                  aria-invalid={Boolean(errors[`source-${index}`]) || (sourcesReady && row.source_ref !== '' && !sources.data?.some((item) => item.source_type === row.source_type && item.source_ref === row.source_ref))}
                   onBlur={() => validate([`source-${index}`])}
                   placeholder="选择成绩来源"
                   onValueChange={(value) => updateRow(index, { source_ref: value })}
@@ -419,7 +412,6 @@ function WeightFormModal({ courseId, current, onClose, onSaved }: WeightFormModa
                   max="100"
                   disabled={working}
                   value={row.weight}
-                  invalid={Boolean(errors[`weight-${index}`])}
                   onBlur={() => validate([`weight-${index}`])}
                   onChange={(event) => updateRow(index, { weight: event.target.value })}
                 />
@@ -456,19 +448,19 @@ function WeightFormModal({ courseId, current, onClose, onSaved }: WeightFormModa
             <Badge tone={total === 100 ? 'success' : 'warning'}>合计 {total}%</Badge>
           </div>
 
-          {errors.total ? <Callout tone="danger">{errors.total}</Callout> : null}
+          {errors.total ? <Callout tone="danger" tabIndex={-1}>{errors.total}</Callout> : null}
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" disabled={working} onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" disabled={!sourcesReady} loading={working} onClick={() => void submit()}>
             保存权重
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -487,13 +479,13 @@ function OverrideGradeModal({ courseId, grade, onClose, onSaved }: OverrideGrade
   const [total, setTotal] = useState(String(grade.final_total))
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     total: total.trim() === '' || !Number.isFinite(Number(total)) || Number(total) < 0 || Number(total) > 100
       ? '总评需要填写 0 到 100 之间的数字' : null,
   }))
 
   const submit = useCallback(async () => {
-    if (working || !validate()) return
+    if (working || !validateSubmit()) return
     const value = Number(total)
     setFormError(undefined)
     setWorking(true)
@@ -506,18 +498,18 @@ function OverrideGradeModal({ courseId, grade, onClose, onSaved }: OverrideGrade
     } finally {
       setWorking(false)
     }
-  }, [courseId, grade.student_id, onSaved, total, validate, working])
+  }, [courseId, grade.student_id, onSaved, total, validateSubmit, working])
 
   return (
-    <Modal open onOpenChange={(open) => !open && !working && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>人工调整总评</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>人工调整总评</DialogTitle>
+          <DialogDescription>
             调整后以人工分为最终总评。按权重计算的分数仍然保留,便于对照。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <div className="rounded-md bg-surface-hover p-3 text-sm text-ink-sub">
             按权重计算:{formatScore(grade.auto_total)} 分
           </div>
@@ -530,22 +522,21 @@ function OverrideGradeModal({ courseId, grade, onClose, onSaved }: OverrideGrade
               step="0.5"
               disabled={working}
               value={total}
-              invalid={Boolean(errors.total)}
               onBlur={() => validate(['total'])}
               onChange={(event) => setTotal(event.target.value)}
             />
           </FormField>
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" disabled={working} onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" loading={working} onClick={() => void submit()}>
             保存调分
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

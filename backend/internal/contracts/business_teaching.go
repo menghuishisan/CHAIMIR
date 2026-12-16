@@ -36,8 +36,8 @@ type TeachingStats struct {
 	LearningDurationSec int64 `json:"learning_duration_sec"`
 }
 
-// TeachingReadService 是 M6 对 M9/M11 开放的只读教学契约。
-type TeachingReadService interface {
+// TeachingGradeReadService 是 M6 对 M11 开放的成绩与课程校验能力。
+type TeachingGradeReadService interface {
 	// GetCourse 读取课程归属摘要,供 M11 审核和申诉流程校验课程边界。
 	GetCourse(ctx context.Context, tenantID, courseID int64) (TeachingCourseInfo, error)
 	// BatchGetCourses 按编号一次读取本租户未删除课程的摘要(含课程名),供 M11 列表随记录下发课程名;已删除的课程不在结果里。
@@ -54,6 +54,9 @@ type TeachingReadService interface {
 	ListStudentGrades(ctx context.Context, tenantID, studentID, semesterID int64, page, size int) ([]TeachingCourseGrade, int64, error)
 	// ListCourseGradeStudents 从指定课程的真实成绩记录中返回学生编号，供 M11 预警扫描确定候选集。
 	ListCourseGradeStudents(ctx context.Context, tenantID int64, courseIDs []int64, studentID int64) ([]int64, error)
-	// Stats 读取租户级教学统计,供 M9 学校看板聚合。
+}
+
+// TeachingStatsReader 仅向 M9 暴露租户级教学统计。
+type TeachingStatsReader interface {
 	Stats(ctx context.Context, tenantID int64) (TeachingStats, error)
 }

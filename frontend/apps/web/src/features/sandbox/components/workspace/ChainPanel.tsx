@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Play } from 'lucide-react'
 import type { SandboxChainOperation } from '@chaimir/api-client'
 import { Button, Input, Select, Textarea } from '@chaimir/ui'
@@ -20,6 +20,19 @@ interface ChainPanelProps {
   operations: Record<string, SandboxChainOperation[]>
 }
 
+function parsePayload(text: string) {
+  try {
+    const value: unknown = JSON.parse(text)
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      return { error: '请用大括号包裹参数。' }
+    }
+    if (Object.keys(value).length === 0) return { error: '请至少填写一个参数。' }
+    return { value: value as Record<string, unknown> }
+  } catch {
+    return { error: '内容格式不正确,请检查是否漏了逗号或引号。' }
+  }
+}
+
 // 部署与交易保留运行时定义的对象参数，查询只传目标标识。
 export function ChainPanel({ sandboxId, workspaceApi, operations: operationsByInstance, onResult }: ChainPanelProps) {
   const runtimeInstances = Object.keys(operationsByInstance)
@@ -33,8 +46,14 @@ export function ChainPanel({ sandboxId, workspaceApi, operations: operationsByIn
   const operations = operationsByInstance[runtimeInstance] ?? []
   const operation =
     selectedOperation && operations.includes(selectedOperation) ? selectedOperation : operations[0]
-  const [payloadText, setPayloadText] = useState('{\n  \n}')
-  const [target, setTarget] = useState('')
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const draftKey = `${runtimeInstance}:${operation}`
+  const draft = drafts[draftKey] ?? (operation === 'query' ? '' : '{\n  \n}')
+  const payload = useMemo(() => operation === 'query' ? undefined : parsePayload(draft), [draft, operation])
+  function updateDraft(value: string) {
+    setDrafts((current) => ({ ...current, [draftKey]: value }))
+    setExecution(undefined)
+  }
   const [execution, setExecution] = useState<{
     operation: SandboxChainOperation
     runtimeInstance: string
@@ -45,42 +64,25 @@ export function ChainPanel({ sandboxId, workspaceApi, operations: operationsByIn
   const currentExecution = execution?.operation === operation && execution?.runtimeInstance === runtimeInstance
     ? execution : undefined
 
-  const { errors, validate } = useFormValidation(() => {
-    let payloadError: string | null = null
-    if (operation && operation !== 'query') {
-      try {
-        const parsed: unknown = JSON.parse(payloadText)
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-          payloadError = '内容格式不正确,最外层应当是大括号包裹的内容。'
-        }
-      } catch {
-        payloadError = '内容格式不正确,请检查是否漏了逗号或引号。'
-      }
-    }
-    return {
-      target:
-        operation === 'query' && !target.trim()
-          ? '请填写要查询的目标,例如合约地址或状态键。'
-          : null,
-      runtimeInstance:
-        operation === 'query' && !runtimeInstance ? '当前环境没有可用的运行时实例。' : null,
-      payloadText: payloadError,
-    }
-  }, operation)
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
+    target: operation === 'query' && !draft.trim() ? '请填写要查询的目标,例如合约地址或状态键。' : null,
+    runtimeInstance: !runtimeInstance ? '当前环境没有可用的运行时实例。' : null,
+    payloadText: payload?.error ?? null,
+  }), draftKey)
 
   async function run() {
-    if (busy || !operation || !runtimeInstance || !validate()) return
+    if (busy || !operation || !runtimeInstance || !validateSubmit()) return
     setBusy(true)
     setExecution(undefined)
     try {
       let response
       if (operation === 'query') {
-        response = await workspaceApi.chainQuery(sandboxId, runtimeInstance, target.trim())
+        response = await workspaceApi.chainQuery(sandboxId, runtimeInstance, draft.trim())
       } else {
-        // 校验已确认参数为对象，接口继续接收运行时规定的原对象。
+        if (!payload?.value) return
         const request = {
           runtime_instance: runtimeInstance,
-          payload: JSON.parse(payloadText) as Record<string, unknown>,
+          payload: payload.value,
         }
         response = operation === 'deploy'
           ? await workspaceApi.chainDeploy(sandboxId, request)
@@ -100,7 +102,7 @@ export function ChainPanel({ sandboxId, workspaceApi, operations: operationsByIn
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3">
+    <div ref={validationRef} className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-3">
       <div className="flex flex-wrap items-center gap-2">
         <Select
           onDark
@@ -110,7 +112,7 @@ export function ChainPanel({ sandboxId, workspaceApi, operations: operationsByIn
           value={runtimeInstance}
           placeholder="选择运行时实例"
           disabled={busy || runtimeInstances.length === 0}
-          invalid={Boolean(errors.runtimeInstance)}
+          aria-invalid={Boolean(errors.runtimeInstance)}
           aria-describedby={errors.runtimeInstance ? `${sandboxId}-chain-runtime-error` : undefined}
           onBlur={() => validate(['runtimeInstance'])}
           onValueChange={setRuntimeInstance}
@@ -146,13 +148,13 @@ export function ChainPanel({ sandboxId, workspaceApi, operations: operationsByIn
           <span className="text-xs text-on-dark-sub">查询目标</span>
           <Input
             variant="dark"
-            value={target}
+            value={draft}
             disabled={busy}
             placeholder="合约地址或状态键"
             className="font-mono text-sm"
-            invalid={Boolean(errors.target)}
+            aria-invalid={Boolean(errors.target)}
             aria-describedby={errors.target ? `${sandboxId}-chain-input-error` : undefined}
-            onChange={(event) => setTarget(event.target.value)}
+            onChange={(event) => updateDraft(event.target.value)}
             onBlur={() => validate(['target'])}
           />
         </label>
@@ -163,14 +165,14 @@ export function ChainPanel({ sandboxId, workspaceApi, operations: operationsByIn
           </span>
           <Textarea
             onDark
-            value={payloadText}
+            value={draft}
             disabled={busy}
             rows={8}
             spellCheck={false}
             className="font-mono text-sm"
-            invalid={Boolean(errors.payloadText)}
+            aria-invalid={Boolean(errors.payloadText)}
             aria-describedby={errors.payloadText ? `${sandboxId}-chain-input-error` : undefined}
-            onChange={(event) => setPayloadText(event.target.value)}
+            onChange={(event) => updateDraft(event.target.value)}
             onBlur={() => validate(['payloadText'])}
           />
         </label>

@@ -78,25 +78,16 @@ function Read-CiliumTlsBinding([string[]]$Manifest) {
 
 function Invoke-CanonicalTlsTool([string[]]$Hosts, [switch]$CheckOnly) {
     $tlsDirectory = Split-Path -Parent $registryCAPath
-    $mount = "type=bind,source=$tlsDirectory,target=/out"
+    $shell = & git var GIT_SHELL_PATH
+    if ($LASTEXITCODE -ne 0 -or -not $shell) { throw 'Cannot locate Git Bash' }
+    $bash = Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $shell))) 'bin/bash.exe'
     if ($CheckOnly) {
-        if (-not (Test-Path -LiteralPath $registryCAPath -PathType Leaf) -or
-            -not (Test-Path -LiteralPath $registryKeyPath -PathType Leaf)) {
-            throw '缺少本地 TLS 证书或私钥'
-        }
-        $mount += ',readonly'
-        $tool = @('/scripts/check-tls-certificate.sh', '/out/tls.crt', '/out/tls.key')
+        $tool = @((Join-Path $PSScriptRoot 'check-tls-certificate.sh'), $registryCAPath, $registryKeyPath)
     } else {
-        New-Item -ItemType Directory -Force -Path $tlsDirectory | Out-Null
-        $tool = @('/scripts/ensure-local-tls-certificate.sh', '/out')
+        $tool = @((Join-Path $PSScriptRoot 'ensure-local-tls-certificate.sh'), $tlsDirectory)
     }
-    $arguments = @(
-        'run', '--rm', '--pull', 'never', '--network', 'none', '--entrypoint', 'bash',
-        '--mount', $mount,
-        '--mount', "type=bind,source=$PSScriptRoot,target=/scripts,readonly",
-        $chainToolsImage
-    ) + $tool + $Hosts
-    Invoke-Native -FilePath 'docker' -Arguments $arguments
+    $paths = @($tool | ForEach-Object { $_.Replace('\','/') })
+    Invoke-Native -FilePath $bash -Arguments (@('--noprofile','--norc') + $paths + $Hosts)
 }
 
 # Sync-CanonicalTlsSecret 将同一份 canonical 证书写入显式目标 Secret,不产生第二份证书材料。
@@ -1373,7 +1364,9 @@ $projectConfig = Read-ChaimirEnvFile -Path $composeEnvPath -RequiredKeys @(
     "SUPPLY_CHAIN_REGISTRY", "SUPPLY_CHAIN_REGISTRY_ENDPOINT", "SUPPLY_CHAIN_HARBOR_EXTERNAL_URL", "IMAGE_REGISTRY"
 )
 $registryHost = Get-ChaimirCanonicalRegistry -Config $projectConfig
-$digestItems = Read-ChaimirDigestLock -Path $digestLockPath -Required
+if ($Action -notin @('HarborTls', 'RuntimeTls')) {
+    $digestItems = Read-ChaimirDigestLock -Path $digestLockPath -Required
+}
 if ($Action -in @('Up', 'Start', 'Check', 'Edge', 'Gvisor', 'GvisorCheck')) {
     $nodeImage = Resolve-ChaimirKindNodeImage -RepoRoot $repoRoot
     [void](Resolve-ChaimirGvisorImage -RepoRoot $repoRoot)
@@ -1386,7 +1379,7 @@ if ($Action -in @('Up', 'Start', 'Check', 'Edge')) {
         Envoy = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'infra/cilium-envoy'
     }
 }
-if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls')) {
+if ($Action -in @('Up', 'Start')) {
     $chainToolsImage = Resolve-ChaimirLockedImageReference $digestItems $registryHost 'base/chain-tools'
 }
 if ($Action -in @('Up', 'Start', 'Check', 'Gvisor')) {
@@ -1419,7 +1412,7 @@ if ($Action -in @('Up', 'Start', 'HarborTls', 'RuntimeTls')) {
         try {
             Invoke-CanonicalTlsTool -Hosts $tlsHosts -CheckOnly
         } catch {
-            throw "无法校验现有 TLS 证书。请确认锁定的链工具镜像可用；证书缺失或失效时使用 make dev-up 或 make dev-start。$($_.Exception.Message)"
+            throw "无法校验现有 TLS 证书。请确认 Git Bash 和 OpenSSL 可用；证书缺失或失效时使用 make dev-up 或 make dev-start。$($_.Exception.Message)"
         }
         Sync-CanonicalTlsSecret -Context $runtimeContext -KubeconfigPath $runtimeKubeconfigPath -Namespace $runtimeTls.namespace -Name $runtimeTls.secret -CreateNamespace
         return

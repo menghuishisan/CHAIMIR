@@ -26,13 +26,13 @@ import {
   DataPanel,
   FormField,
   Icon,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Pagination,
@@ -208,14 +208,7 @@ export default function SchoolAdminAlertsPage() {
 
       <DataPanel
         label="预警记录"
-        footer={
-          <Pagination
-            page={warnings.page}
-            pageSize={warnings.pageSize}
-            total={warnings.total}
-            onPageChange={warnings.setPage}
-          />
-        }
+        footer={<Pagination {...warnings.pagination} />}
       >
           <ResourceState
             resource={warnings}
@@ -336,15 +329,15 @@ function ScanWarningsModal({ semesters, onClose, onDone }: ScanWarningsModalProp
   }, [onDone, semesterId, studentId])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>执行预警扫描</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>执行预警扫描</DialogTitle>
+          <DialogDescription>
             按当前预警规则重新评估学生的学业状况。达到条件的会产生预警并通知学生。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-4">
           <FormField label="学生范围" htmlFor="scan-student" helper="不选则扫描全校学生">
             <AccountPicker
               id="scan-student"
@@ -364,7 +357,6 @@ function ScanWarningsModal({ semesters, onClose, onDone }: ScanWarningsModalProp
                 ...semesters.map((semester) => ({ value: semester.id, label: semester.name })),
               ]}
               value={semesterId}
-              placeholder="当前学期"
               onValueChange={setSemesterId}
             />
           </FormField>
@@ -374,8 +366,8 @@ function ScanWarningsModal({ semesters, onClose, onDone }: ScanWarningsModalProp
           </Callout>
 
           {formError ? <Callout tone="danger">{formError}</Callout> : null}
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
@@ -387,8 +379,8 @@ function ScanWarningsModal({ semesters, onClose, onDone }: ScanWarningsModalProp
           >
             开始扫描
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

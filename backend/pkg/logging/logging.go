@@ -4,12 +4,13 @@ package logging
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/privacy"
 )
 
@@ -33,10 +34,6 @@ func TraceFromContext(ctx context.Context) string {
 	return ""
 }
 
-type errorCloser interface {
-	Close() error
-}
-
 type Settings struct {
 	level slog.Level
 	text  bool
@@ -46,16 +43,8 @@ type Settings struct {
 func ParseSettings(level, format string) (Settings, error) {
 	var cfg Settings
 	var levelErr, formatErr error
-	switch strings.ToLower(strings.TrimSpace(level)) {
-	case "debug":
-		cfg.level = slog.LevelDebug
-	case "info":
-		cfg.level = slog.LevelInfo
-	case "warn":
-		cfg.level = slog.LevelWarn
-	case "error":
-		cfg.level = slog.LevelError
-	default:
+	level = strings.TrimSpace(level)
+	if err := cfg.level.UnmarshalText([]byte(level)); err != nil || !strings.EqualFold(level, cfg.level.String()) {
 		levelErr = errors.New("LOG_LEVEL 必须为 debug、info、warn 或 error")
 	}
 	switch strings.ToLower(strings.TrimSpace(format)) {
@@ -95,12 +84,7 @@ func AttrsFromContext(ctx context.Context, extra ...slog.Attr) []slog.Attr {
 		index := -1
 		// 空名字用于展开 slog 的匿名分组，允许重复。
 		if attr.Key != "" {
-			for i := range out {
-				if out[i].Key == attr.Key {
-					index = i
-					break
-				}
-			}
+			index = slices.IndexFunc(out, func(current slog.Attr) bool { return current.Key == attr.Key })
 		}
 		if index >= 0 {
 			out[index] = attr
@@ -119,7 +103,7 @@ func ErrorContext(ctx context.Context, msg string, err error, attrs ...slog.Attr
 }
 
 // CloseContext 关闭带错误返回的资源并记录失败,避免 defer Close() 静默吞掉生产诊断信号。
-func CloseContext(ctx context.Context, msg string, closer errorCloser, attrs ...slog.Attr) {
+func CloseContext(ctx context.Context, msg string, closer io.Closer, attrs ...slog.Attr) {
 	if closer == nil {
 		return
 	}
@@ -141,11 +125,6 @@ func ErrorText(err error) string {
 func errorChain(err error) string {
 	outer := err.Error()
 	switch wrapped := err.(type) {
-	case *apperr.Error:
-		// Application error messages intentionally omit the internal cause.
-		if cause := wrapped.Unwrap(); cause != nil {
-			return outer + ": " + errorChain(cause)
-		}
 	case interface{ Unwrap() []error }:
 		var messages, causes []string
 		for _, cause := range wrapped.Unwrap() {
@@ -186,13 +165,11 @@ var (
 	connectionFieldPattern  = regexp.MustCompile(`(?i)[,;]'?` + assignmentKey + `'?[=:]`)
 )
 
-var phonePattern = regexp.MustCompile(`\b1[3-9]\d{9}\b`)
-
 // SanitizeError 对日志错误文本做强制脱敏,覆盖 key/value、JSON 和常见连接串凭据形态。
 func SanitizeError(raw string) string {
 	masked := redactConnectionSecrets(raw)
 	masked = redactCredentialAssignments(masked)
-	return phonePattern.ReplaceAllStringFunc(masked, privacy.MaskPhone)
+	return privacy.MaskPhonesInText(masked)
 }
 
 func redactConnectionSecrets(raw string) string {
@@ -259,8 +236,8 @@ func redactCredentialAssignments(raw string) string {
 }
 
 // redactAttr 在 handler 输出前按字段名兜底脱敏,避免非字符串结构化字段绕过字符串规则。
-func redactAttr(_ []string, attr slog.Attr) slog.Attr {
-	if privacy.IsCredentialKey(attr.Key) {
+func redactAttr(groups []string, attr slog.Attr) slog.Attr {
+	if privacy.IsCredentialKey(attr.Key) || slices.ContainsFunc(groups, privacy.IsCredentialKey) {
 		attr.Value = slog.StringValue("***")
 		return attr
 	}

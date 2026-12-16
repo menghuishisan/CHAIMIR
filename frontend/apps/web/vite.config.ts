@@ -5,9 +5,8 @@ import { webJavaScriptBudget, workerJavaScriptBudget } from './tooling/javascrip
 import { roleBundleBoundary } from './tooling/roleBundleBoundary.ts'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import fs from 'node:fs'
 import { createRequire } from 'node:module'
-import path from 'path'
+import path from 'node:path'
 
 const resolveUI = createRequire(path.resolve(import.meta.dirname, '../../packages/ui/package.json')).resolve
 const ideSource = path.resolve(import.meta.dirname, '../../packages/ide/src')
@@ -16,23 +15,6 @@ const fonts = [
   { name: 'jetbrains-mono', stylesheet: resolveUI('@fontsource-variable/jetbrains-mono') },
   { name: 'zcool-qingke-huangyou', stylesheet: resolveUI('@fontsource/zcool-qingke-huangyou/400.css') },
 ]
-
-/**
- * readFrontendSecurityHeaders 从生产前端 Nginx 的唯一安全头配置读取本地入口策略。
- * Vite preview 入口承载构建产物，复用生产 Nginx 的 CSP、Referrer-Policy 与防嗅探头；
- * dev 入口保留 Vite React 预注入与 HMR 所需的开发协议，正式验收使用 HTTPS Ingress。
- */
-function readFrontendSecurityHeaders(): Record<string, string> {
-  const configPath = path.resolve(import.meta.dirname, '../../../images/service/frontend/security-headers.conf')
-  const config = fs.readFileSync(configPath, 'utf8')
-  const headers: Record<string, string> = {}
-  const declaration = /^\s*add_header\s+([A-Za-z0-9-]+)\s+"([^"]*)"\s+always;\s*$/gm
-  for (const match of config.matchAll(declaration)) {
-    headers[match[1]] = match[2]
-  }
-  delete headers['Strict-Transport-Security']
-  return headers
-}
 
 /**
  * tailwindAppStylesPlugins 只让 Tailwind 处理应用的唯一 CSS 入口。
@@ -55,14 +37,13 @@ function tailwindAppStylesPlugins(): Plugin[] {
   })
 }
 
-export default defineConfig(({ isPreview }) => ({
+export default defineConfig({
   envDir: false,
   envPrefix: [],
   // Tailwind 插件的 Lightning CSS 优化与 Vite 生产 CSS 处理重复;
   // 关闭前者,保留 Vite 单一 CSS 产物链,避免 Alpine 构建基座重复执行原生优化。
   plugins: [roleBundleBoundary(), webJavaScriptBudget(ideSource), fontAssetsPlugin(fonts), react(), ...tailwindAppStylesPlugins()],
   worker: { plugins: () => [workerJavaScriptBudget(ideSource)] },
-  ...(isPreview && { preview: { headers: readFrontendSecurityHeaders() } }),
   // 路径别名不设:tsconfig 未声明对应 paths,只在 Vite 侧配别名会让 tsc 与打包解析结果不一致;
   // 全站统一用相对路径导入,单一解析规则。
   build: {
@@ -70,4 +51,4 @@ export default defineConfig(({ isPreview }) => ({
     // 不改变产物内容或运行期压缩策略。
     reportCompressedSize: false,
   },
-}))
+})

@@ -270,45 +270,27 @@ function Invoke-DockerBounded {
     return $result.Text
 }
 
-# Restart-ContainerdAndAssertCanonicalIdentity 刷新 CRI 对 OCI 导入记录的缓存，拒绝旧 import 别名作为运行时身份。
-function Restart-ContainerdAndAssertCanonicalIdentity {
-    param(
-        [string]$Node,
-        [string[]]$ExpectedRefs,
-        [int]$TimeoutSeconds
-    )
-    [void](Invoke-DockerBounded -Arguments @("exec", $Node, "systemctl", "restart", "containerd") -TimeoutSeconds $TimeoutSeconds)
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    $lastReason = "containerd 尚未返回 canonical 镜像身份"
-    do {
-        try {
-            $active = Invoke-DockerBounded -Arguments @("exec", $Node, "systemctl", "is-active", "containerd") -TimeoutSeconds 30
-            if ($active.Trim() -ne "active") {
-                $lastReason = "containerd 状态不是 active: $active"
-            }
-            else {
-                $valid = $true
-                foreach ($expectedRef in $ExpectedRefs) {
-                    $image = (Invoke-DockerBounded -Arguments @("exec", $Node, "crictl", "inspecti", $expectedRef) -TimeoutSeconds 30 | ConvertFrom-Json).status
-                    $repoDigests = @($image.repoDigests)
-                    $repoTags = @($image.repoTags)
-                    if ($repoDigests -notcontains $expectedRef -or $repoTags.Count -ne 0) {
-                        $valid = $false
-                        $lastReason = "CRI 镜像身份未闭合: node=$Node image=$expectedRef repoDigests=$($repoDigests -join ',') repoTags=$($repoTags -join ',')"
-                        break
-                    }
+function Wait-HarborImageIdentity {
+    param([string]$Node, [object[]]$Components, [int]$TimeoutSeconds)
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    foreach ($component in $Components) {
+        $ref = "$($component.repository)@$($component.digest)"
+        do {
+            $remaining = [int][Math]::Ceiling(($deadline - [DateTime]::UtcNow).TotalSeconds)
+            if ($remaining -le 0) { throw "Harbor CRI 身份确认超时: node=$Node image=$ref reason=$reason" }
+            try {
+                $image = (Invoke-DockerBounded -Arguments @("exec", $Node, "crictl", "inspecti", $ref) -TimeoutSeconds $remaining | ConvertFrom-Json).status
+                if ($image.id -cne $component.config_digest) {
+                    throw "CRI config digest 不符: actual=$($image.id) expected=$($component.config_digest)"
                 }
-                if ($valid) {
-                    return
-                }
+                if (@($image.repoDigests).Count -eq 1 -and $image.repoDigests[0] -ceq $ref -and @($image.repoTags).Count -eq 0) { break }
+                $reason = "repoDigests=$($image.repoDigests -join ',') repoTags=$($image.repoTags -join ',')"
+            } catch {
+                $reason = $_.Exception.Message
             }
-        }
-        catch {
-            $lastReason = $_.Exception.Message
-        }
-        Start-Sleep -Seconds 2
-    } while ((Get-Date) -lt $deadline)
-    throw "Harbor 节点 CRI canonical 身份刷新超时: node=$Node reason=$lastReason"
+            Start-Sleep -Milliseconds 500
+        } while ($true)
+    }
 }
 
 function Get-ContainerdImageDigest {
@@ -410,7 +392,7 @@ function Import-HarborBootstrapImages {
                         if ("sha256:$(($received.Trim() -split '\s+', 2)[0])" -cne $archiveDigest) {
                             throw "Harbor 节点 $componentID OCI archive 摘要不匹配: node=$node"
                         }
-                        [void](Invoke-DockerBounded -Arguments @("exec", $node, "ctr", "-n", "k8s.io", "images", "import", "--digests", "--all-platforms", "--base-name", $ImportRepository, $nodeArchivePath) -TimeoutSeconds $DockerTimeoutSeconds)
+                        [void](Invoke-DockerBounded -Arguments @("exec", $node, "ctr", "-n", "k8s.io", "images", "import", "--base-name", $ImportRepository, $nodeArchivePath) -TimeoutSeconds $DockerTimeoutSeconds)
                     }
                     $temporaryRefs.Add($sourceRef)
                     $actualManifestDigest = Get-ContainerdImageDigest -Node $node -Reference $sourceRef -TimeoutSeconds $DockerTimeoutSeconds
@@ -437,16 +419,22 @@ function Import-HarborBootstrapImages {
                     throw "Harbor OCI 引导临时引用缺失，拒绝跳过清理: node=$node image=$temporaryRef"
                 }
             }
-            foreach ($temporaryRef in $temporaryRefs) {
+            $bootstrapTemporaryPattern = '^' + [regex]::Escape($ImportRepository) + '(?::b-[0-9a-f]{32}-[a-z0-9-]+|@sha256:[0-9a-f]{64})$'
+            $bootstrapTemporaryRefs = @($availableRefs | Where-Object { $_ -cmatch $bootstrapTemporaryPattern })
+            foreach ($temporaryRef in $bootstrapTemporaryRefs) {
                 [void](Invoke-DockerBounded -Arguments @("exec", $node, "ctr", "-n", "k8s.io", "images", "rm", $temporaryRef) -TimeoutSeconds $DockerTimeoutSeconds)
             }
+            $temporaryRefs.Clear()
             $availableRefs = @((Invoke-DockerBounded -Arguments @("exec", $node, "ctr", "-n", "k8s.io", "images", "list", "-q") -TimeoutSeconds $DockerTimeoutSeconds) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
             foreach ($expectedRef in $expectedRefs) {
                 if ($availableRefs -notcontains $expectedRef) {
                     throw "清理引导临时引用后丢失 Harbor 组件: node=$node image=$expectedRef"
                 }
             }
-            Restart-ContainerdAndAssertCanonicalIdentity -Node $node -ExpectedRefs $expectedRefs -TimeoutSeconds $DockerTimeoutSeconds
+            if (@($availableRefs | Where-Object { $_ -cmatch $bootstrapTemporaryPattern }).Count -ne 0) {
+                throw "Harbor 引导临时引用清理后仍有残留: node=$node"
+            }
+            Wait-HarborImageIdentity -Node $node -Components $VerifiedComponents -TimeoutSeconds $DockerTimeoutSeconds
             Write-Output "preloaded_node=$node components=$($expectedRefs.Count)"
         }
         finally {
@@ -525,7 +513,10 @@ finally {
     [System.IO.Directory]::Delete($snapshotDirectory)
 }
 $actualLockDigest = "sha256:" + (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash.ToLowerInvariant()
-if ([int]$evidence.schema_version -ne 1 -or [string]$evidence.chart_archive_sha256 -cne [string]$lock.chart.archive_sha256 -or
+$builderPath = Join-Path $RepoRoot 'deploy/scripts/prepare-harbor-sources.py'
+Assert-Sha256 -Path $builderPath -Expected $evidence.builder_sha256 -Description 'Harbor source builder'
+if ($evidence.scanner -cne (Read-ChaimirTrivyLock -RepoRoot $RepoRoot)['SUPPLY_CHAIN_TRIVY_IMAGE'] -or
+    $lock.schema_version -ne 2 -or $evidence.schema_version -ne 2 -or [string]$evidence.chart_archive_sha256 -cne [string]$lock.chart.archive_sha256 -or
     [string]$evidence.lock_sha256 -cne $actualLockDigest -or [string]$evidence.platform -cne [string]$lock.platform -or
     [string]$lock.platform -cne 'linux/amd64' -or [int]$lock.admission.max_high -ne 0 -or
     [int]$lock.admission.max_critical -ne 0 -or $lock.admission.require_sbom -ne $true -or
@@ -562,18 +553,14 @@ $generatedValues.Add("  enabled: false")
 $verifiedComponents = [System.Collections.Generic.List[object]]::new()
 foreach ($expected in $expectedComponents) {
     $id = [string]$expected.id
-    $sourceDigest = [string]$expected.source.digest
-    if ($id -cnotmatch '\A[a-z0-9-]+\z' -or -not $evidenceByID.ContainsKey($id) -or
-        [string]$expected.source.repository -cnotmatch '\Adocker\.io/goharbor/[a-z0-9-]+\z' -or
-        [string]$expected.source.tag -cne "v$([string]$lock.chart.application_version)" -or
-        $sourceDigest -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
+    if ($id -cnotmatch '\A[a-z0-9-]+\z' -or -not $evidenceByID.ContainsKey($id)) {
         throw "Harbor bootstrap 证据缺少组件: $id"
     }
     $actual = $evidenceByID[$id]
     $repository = [string]$actual.repository
     $digest = [string]$actual.digest
     $expectedRepository = "$registry/$([string]$expected.image)"
-    if ([string]$actual.id -cne $id -or $repository -cne $expectedRepository -or $digest -cne $sourceDigest) {
+    if ([string]$actual.id -cne $id -or $repository -cne $expectedRepository -or $digest -cnotmatch '\Asha256:[0-9a-f]{64}\z') {
         throw "Harbor bootstrap 组件引用非法: $id"
     }
     if ([int]$actual.trivy_high -ne 0 -or [int]$actual.trivy_critical -ne 0 -or [int]$actual.trivy_secrets -ne 0) {
@@ -597,10 +584,27 @@ foreach ($expected in $expectedComponents) {
         id = $id
         repository = $repository
         digest = $digest
+        config_digest = [string]$actual.config_digest
         oci_path = $ociPath
         oci_sha256 = [string]$actual.oci_sha256
     })
     Add-ImageValues -Lines $generatedValues -DeclaredPaths $declaredPaths -ValuesPath ([string]$expected.values_path) -Repository $repository -Digest $digest
+    if ($id -ceq 'jobservice') {
+        $generatedValues.Add(@"
+  initContainers:
+    - name: wait-for-core
+      image: $repository@$digest
+      imagePullPolicy: IfNotPresent
+      env:
+        - name: CORE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: harbor-jobservice-env
+              key: CORE_URL
+      command: ["curl"]
+      args: ["-fsS", "--retry", "60", "--retry-all-errors", "--retry-delay", "2", "--retry-max-time", "120", "--max-time", "5", "`$(CORE_URL)/api/v2.0/ping"]
+"@)
+    }
 }
 
 $archiveDirectory = Join-Path $bootstrapRoot "chart"

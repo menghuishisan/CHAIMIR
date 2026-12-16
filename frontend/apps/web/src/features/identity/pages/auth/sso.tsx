@@ -5,20 +5,20 @@
 // service 参数固定为本页自身地址(去掉 ticket 查询串),后端按来源白名单校验,
 // 前端不拼接任何外部地址,避免开放重定向。
 
+import { AUTH_PATHS } from '../../../../utils/roleRouting'
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { useNavigate, useParams, useSearchParams } from 'react-router'
+import { useNavigate, useParams, useLocation } from 'react-router'
 import { Button, Icon } from '@chaimir/ui'
 import { ArrowLeft, LoaderCircle } from 'lucide-react'
 import { api } from '../../../../app/api'
 import { completeLogin } from '../../../../utils/authSession'
-import { safeExternalHttpsUrl } from '../../../../utils/safeNavigation'
+import { parseHttpsUrl } from '../../../../utils/browserUrl'
 import { userFacingErrorMessage } from '../../../../utils/userFacingError'
 import { passwordRequiredError, requiredError } from '../../authForm'
 import { useFormValidation } from '../../../../hooks/useFormValidation'
 import {
   AuthFormError,
   AuthHeading,
-  AuthPanel,
   AuthQuietLink,
   AuthTextField,
 } from '../../components/AuthUI'
@@ -35,7 +35,7 @@ export default function SsoCallbackPage() {
   const navigate = useNavigate()
   const fieldId = useId()
   const { tenantCode = '' } = useParams<{ tenantCode: string }>()
-  const [searchParams] = useSearchParams()
+  const searchParams = new URLSearchParams(useLocation().search)
   const ticket = searchParams.get('ticket')
 
   const [settledVerification, setSettledVerification] = useState<{ tenantCode: string; ticket: string } | null>(null)
@@ -44,7 +44,7 @@ export default function SsoCallbackPage() {
   const [redirecting, setRedirecting] = useState(false)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     username: requiredError(username, '请输入统一认证账号'),
     password: passwordRequiredError(password, '请输入统一认证密码'),
   }))
@@ -91,9 +91,9 @@ export default function SsoCallbackPage() {
     setFormError(null)
     try {
       const { redirect_url } = await api.identity.getCASLoginUrl(tenantCode, ssoServiceUrl(tenantCode))
-      const safeRedirectUrl = safeExternalHttpsUrl(redirect_url)
+      const safeRedirectUrl = parseHttpsUrl(redirect_url)
       if (!safeRedirectUrl) throw new Error('认证地址无效')
-      window.location.assign(safeRedirectUrl)
+      window.location.assign(safeRedirectUrl.href)
     } catch (redirectError) {
       setFormError(userFacingErrorMessage(redirectError, '暂时无法前往学校统一认证,请稍后重试。'))
       setRedirecting(false)
@@ -104,7 +104,7 @@ export default function SsoCallbackPage() {
   const handleLdapSubmit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
 
       setSubmitting(true)
       setFormError(null)
@@ -117,23 +117,23 @@ export default function SsoCallbackPage() {
         setSubmitting(false)
       }
     },
-    [navigate, password, tenantCode, username, validate],
+    [navigate, password, tenantCode, username, validateSubmit],
   )
 
   if (verifying) {
     return (
-      <AuthPanel>
+      <>
         <div className="flex flex-col items-center gap-4">
           <Icon icon={LoaderCircle} size="lg" className="animate-spin text-accent" />
           <p className="text-base text-on-dark">正在完成学校统一认证</p>
           <p className="text-sm text-on-dark-sub">认证通过后会自动进入平台,请稍候。</p>
         </div>
-      </AuthPanel>
+      </>
     )
   }
 
   return (
-    <AuthPanel>
+    <>
       <div className="w-full max-w-sm">
         <AuthHeading title="学校统一认证" description={`学校代号 ${tenantCode} · 用本校的统一身份认证账号登录`} />
 
@@ -154,7 +154,7 @@ export default function SsoCallbackPage() {
           <span aria-hidden="true" className="h-px flex-1 bg-dark-line" />
         </div>
 
-        <form onSubmit={handleLdapSubmit} noValidate>
+        <form ref={validationRef} onSubmit={handleLdapSubmit} noValidate>
           <AuthTextField
             label="统一认证账号"
             id={`${fieldId}-username`}
@@ -183,10 +183,10 @@ export default function SsoCallbackPage() {
           </Button>
         </form>
 
-        <AuthQuietLink to="/auth/login" icon={ArrowLeft}>
+        <AuthQuietLink to={AUTH_PATHS.schoolLogin} icon={ArrowLeft}>
           用手机号登录
         </AuthQuietLink>
       </div>
-    </AuthPanel>
+    </>
   )
 }

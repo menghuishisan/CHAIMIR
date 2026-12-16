@@ -4,8 +4,8 @@ import (
 	"context"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // NewCourseExperimentAdmission supplies the M6 admission rule independently of teaching's other services.

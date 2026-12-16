@@ -6,14 +6,14 @@ import (
 	"fmt"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/eventbus"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/platform/storeerr"
 )
 
 // RegisterEventSubscriptions 让每个在线副本复核变更会话，延迟信号不携带过期授权。
 func RegisterEventSubscriptions(svc *Service) error {
-	if svc == nil || svc.bus == nil || svc.wsHub == nil {
+	if svc == nil || svc.bus == nil || svc.retainSessions == nil {
 		return apperr.ErrEventBusMissing
 	}
 	err := svc.bus.SubscribeFanout(contracts.SubjectSimSessionChanged, func(ctx context.Context, data []byte) error {
@@ -27,7 +27,7 @@ func RegisterEventSubscriptions(svc *Service) error {
 		var allowed, executing []int64
 		if err := svc.store.TenantTx(ctx, event.TenantID, func(ctx context.Context, tx TxStore) error {
 			session, err := tx.GetSession(ctx, event.TenantID, event.SessionID)
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return nil
 			}
 			if err != nil {
@@ -45,8 +45,8 @@ func RegisterEventSubscriptions(svc *Service) error {
 			return err
 		}
 		return errors.Join(
-			svc.wsHub.RetainScopeSessions(event.TenantID, simSessionSessionScope(event.SessionID), executing),
-			svc.wsHub.RetainScopeSessions(event.TenantID, simReplaySessionScope(event.SessionID), allowed),
+			svc.retainSessions(event.TenantID, simSessionSessionScope(event.SessionID), executing),
+			svc.retainSessions(event.TenantID, simReplaySessionScope(event.SessionID), allowed),
 		)
 	})
 	if err != nil {

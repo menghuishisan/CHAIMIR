@@ -1,7 +1,7 @@
 // 教师同步漏洞案例、预验证并固化为本校题目；共享来源配置只读。
 
 import { useCallback, useMemo, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router'
+import { useNavigate } from 'react-router'
 import { Bug, Database, FlaskConical, Plus, RefreshCw, Settings2, ShieldCheck } from 'lucide-react'
 import {
   VulnProblemStatus,
@@ -33,6 +33,7 @@ import {
 import { api } from '../../../../app/api'
 import { ResourceError, ResourceState } from '../../../../components/ResourceState'
 import { useAsyncResource, usePagedResource, usePageLocation, useUrlState } from '../../../../hooks'
+import { useRouteSearch } from '../../../../hooks/useRouteSearch'
 import { segmentCounts } from '../../../../utils/facets'
 import { formatDateTime, formatRelativeOccurrence } from '../../../../utils/formatters'
 import {
@@ -88,15 +89,14 @@ function canFinalize(problem: VulnProblem): boolean {
   )
 }
 
-/**
- * TeacherVulnWorkshopPage 承载漏洞源维护与漏洞题转化。
- */
+const DRAFT_SEARCH_KEY = 'draft'
+
 export default function TeacherVulnWorkshopPage() {
   const [query, setQuery] = useUrlState(WORKSHOP_QUERY)
   const [sourceForm, setSourceForm] = useState<{ source?: VulnSource } | undefined>()
-  const [searchParams, setSearchParams] = useSearchParams()
+  const [searchParams, editSearch] = useRouteSearch()
   const navigate = useNavigate()
-  const problemId = searchParams.get('draft') ?? ''
+  const problemId = searchParams.get(DRAFT_SEARCH_KEY) ?? ''
   const [creating, setCreating] = useState(false)
   const [prevalidateTarget, setPrevalidateTarget] = useState<VulnProblem>()
   const [finalizingId, setFinalizingId] = useState<string>()
@@ -104,12 +104,10 @@ export default function TeacherVulnWorkshopPage() {
 
   // 编辑记录进地址；不改变列表筛选和页码。
   function editProblem(id?: string) {
-    setSearchParams((previous) => {
-      const next = new URLSearchParams(previous)
-      if (id) next.set('draft', id)
-      else next.delete('draft')
-      return next
-    }, { replace: true })
+    editSearch((next) => {
+      if (id) next.set(DRAFT_SEARCH_KEY, id)
+      else next.delete(DRAFT_SEARCH_KEY)
+    })
   }
 
   async function createProblem() {
@@ -306,9 +304,7 @@ export default function TeacherVulnWorkshopPage() {
               ) : null}
             </FilterBar>
           }
-          footer={
-            <Pagination page={problems.page} pageSize={problems.pageSize} total={problems.total} onPageChange={problems.setPage} />
-          }
+          footer={<Pagination {...problems.pagination} />}
         >
           <ResourceState
             resource={problems}
@@ -332,7 +328,7 @@ export default function TeacherVulnWorkshopPage() {
                 data={page.list}
                 rowKey={(item) => item.id}
                 elevated={false}
-                getRowHref={(item) => { const next = new URLSearchParams(searchParams); next.set('draft', item.id); return `?${next.toString()}` }}
+                getRowHref={(item) => { const next = new URLSearchParams(searchParams.toString()); next.set(DRAFT_SEARCH_KEY, item.id); return `?${next.toString()}` }}
                 onNavigate={navigate}
                 // <md 换行卡(§6.4.1 规则 3):题名一行、状态与验证结果一行,下一步在右
                 mobileCard={(item) => ({
@@ -359,6 +355,7 @@ export default function TeacherVulnWorkshopPage() {
 
       {problemId ? (
         <VulnProblemFormModal
+          editorSearchKey={DRAFT_SEARCH_KEY}
           key={problemId}
           problemId={problemId}
           sources={sourceList}

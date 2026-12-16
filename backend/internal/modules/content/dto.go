@@ -3,14 +3,6 @@ package content
 
 import "chaimir/internal/platform/ids"
 
-// UploadAttachmentRequest 是 API 层已读取并校验大小后的题库附件请求。
-type UploadAttachmentRequest struct {
-	ResourceID  string
-	FileName    string
-	ContentType string
-	Content     []byte
-}
-
 // AttachmentUploadDTO 是附件上传后的受控对象引用。
 type AttachmentUploadDTO struct {
 	ObjectRef string `json:"object_ref"`

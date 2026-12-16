@@ -2,6 +2,7 @@
 package eventbus
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -13,8 +14,8 @@ import (
 	"time"
 	"uuid"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/config"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 
@@ -66,7 +67,7 @@ func (b *natsBus) startConsumer(consumer jetstream.Consumer, subject, queue stri
 		b.handleMessage(subCtx, subject, queue, msg, handler)
 	}, jetstream.PullMaxMessages(1), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
 		message := "持久事件消费连接异常"
-		if queue == "fanout" {
+		if cleanup != nil {
 			message = "广播消费连接异常"
 		}
 		logging.ErrorContext(subCtx, message, err, slog.String("subject", subject), slog.String("queue", queue))
@@ -144,7 +145,7 @@ func (b *natsBus) Publish(ctx context.Context, subject string, payload any) erro
 		return fmt.Errorf("事件总线未初始化")
 	}
 	subject = strings.TrimSpace(subject)
-	if !concreteSubject(subject) || subject == b.cfg.deadPrefix || strings.HasPrefix(subject, b.cfg.deadPrefix+".") {
+	if !b.businessSubject(subject) {
 		return fmt.Errorf("业务事件主题非法")
 	}
 	data, eventID, err := marshalEventPayload(ctx, payload)
@@ -165,16 +166,25 @@ func (b *natsBus) Publish(ctx context.Context, subject string, payload any) erro
 
 // Subscribe 使用主题和队列的稳定摘要创建durable,从保留事件最早处恢复。
 func (b *natsBus) Subscribe(subject, queue string, handler Handler) error {
+	queue = strings.TrimSpace(queue)
+	if queue == "" {
+		return fmt.Errorf("持久事件订阅必须提供稳定队列标识")
+	}
+	return b.subscribe(subject, queue, handler)
+}
+
+// SubscribeFanout 为每次注册创建独立的临时消费，只接收新信号。
+func (b *natsBus) SubscribeFanout(subject string, handler Handler) error {
+	return b.subscribe(subject, "", handler)
+}
+
+func (b *natsBus) subscribe(subject, queue string, handler Handler) error {
 	if b == nil || b.js == nil {
 		return fmt.Errorf("事件总线未初始化")
 	}
 	subject = strings.TrimSpace(subject)
-	queue = strings.TrimSpace(queue)
-	if !concreteSubject(subject) {
-		return fmt.Errorf("事件主题非法")
-	}
-	if queue == "" {
-		return fmt.Errorf("持久事件订阅必须提供稳定队列标识")
+	if !b.businessSubject(subject) {
+		return fmt.Errorf("业务事件主题非法")
 	}
 	if handler == nil {
 		return fmt.Errorf("事件处理器不能为空")
@@ -184,51 +194,28 @@ func (b *natsBus) Subscribe(subject, queue string, handler Handler) error {
 	if b.stopping {
 		return fmt.Errorf("事件总线已停止接收订阅")
 	}
-	name := durableName(subject, queue)
-	requestCtx, requestCancel := b.requestContext(b.ctx)
-	consumer, err := b.js.CreateOrUpdateConsumer(requestCtx, b.cfg.stream, jetstream.ConsumerConfig{
-		Durable: name, FilterSubject: subject, DeliverPolicy: jetstream.DeliverAllPolicy, AckPolicy: jetstream.AckExplicitPolicy,
-		AckWait: b.cfg.ackWait, MaxDeliver: -1, MaxAckPending: 1,
-	})
-	requestCancel()
+	cfg := jetstream.ConsumerConfig{FilterSubject: subject, AckPolicy: jetstream.AckExplicitPolicy, AckWait: b.cfg.ackWait, MaxDeliver: -1}
+	create := b.js.CreateOrUpdateConsumer
+	var cleanup func() error
+	if queue == "" {
+		queue = "fanout"
+		cfg.Name = uuid.New().String()
+		cfg.DeliverPolicy = jetstream.DeliverNewPolicy
+		cfg.InactiveThreshold = b.cfg.inactiveThreshold
+		create = b.js.CreateConsumer
+		cleanup = func() error { return b.deleteFanoutConsumer(cfg.Name) }
+	} else {
+		cfg.Durable = durableName(subject, queue)
+		cfg.DeliverPolicy = jetstream.DeliverAllPolicy
+		cfg.MaxAckPending = 1
+	}
+	ctx, cancel := b.requestContext(b.ctx)
+	defer cancel()
+	consumer, err := create(ctx, b.cfg.stream, cfg)
 	if err != nil {
-		return fmt.Errorf("建立持久订阅 %s/%s 失败: %w", subject, queue, err)
+		return fmt.Errorf("建立事件订阅 %s/%s 失败: %w", subject, queue, err)
 	}
-	return b.startConsumer(consumer, subject, queue, handler, nil)
-}
-
-// SubscribeFanout 为当前进程建立独立临时消费,确保所有在线进程都收到信号。
-func (b *natsBus) SubscribeFanout(subject string, handler Handler) error {
-	if b == nil || b.js == nil {
-		return fmt.Errorf("事件总线未初始化")
-	}
-	subject = strings.TrimSpace(subject)
-	if !concreteSubject(subject) {
-		return fmt.Errorf("广播主题非法")
-	}
-	if handler == nil {
-		return fmt.Errorf("广播处理器不能为空")
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.stopping {
-		return fmt.Errorf("事件总线已停止接收订阅")
-	}
-	requestCtx, requestCancel := b.requestContext(b.ctx)
-	consumer, err := b.js.CreateConsumer(requestCtx, b.cfg.stream, jetstream.ConsumerConfig{
-		FilterSubject: subject, DeliverPolicy: jetstream.DeliverNewPolicy, AckPolicy: jetstream.AckExplicitPolicy,
-		AckWait: b.cfg.ackWait, MaxDeliver: -1, InactiveThreshold: b.cfg.inactiveThreshold,
-	})
-	requestCancel()
-	if err != nil {
-		return fmt.Errorf("建立广播消费 %s 失败: %w", subject, err)
-	}
-	info := consumer.CachedInfo()
-	if info == nil || info.Name == "" {
-		return fmt.Errorf("广播消费 %s 缺少服务端名称", subject)
-	}
-	name := info.Name
-	return b.startConsumer(consumer, subject, "fanout", handler, func() error { return b.deleteFanoutConsumer(name) })
+	return b.startConsumer(consumer, subject, queue, handler, cleanup)
 }
 
 func (b *natsBus) deleteFanoutConsumer(name string) error {
@@ -288,6 +275,10 @@ func durableName(subject, queue string) string {
 	return fmt.Sprintf("c_%x", sha256.Sum256([]byte(subject+"\x00"+queue)))
 }
 
+func (b *natsBus) businessSubject(subject string) bool {
+	return concreteSubject(subject) && subject != b.cfg.deadPrefix && !strings.HasPrefix(subject, b.cfg.deadPrefix+".")
+}
+
 // concreteSubject 限定发布/订阅为单个业务主题,拒绝系统主题与通配注入。
 func concreteSubject(subject string) bool {
 	if subject == "" || strings.HasPrefix(subject, "$") || strings.ContainsAny(subject, " \t\r\n*>") {
@@ -309,11 +300,8 @@ func Decode[T any](data []byte, dst *T, invalid *apperr.Error) error {
 	if dst == nil {
 		return invalid.WithCause(errors.New("事件解码目标不能为空"))
 	}
-	if err := jsonvalue.DecodeKnownFields(data, &dst); err != nil {
+	if err := jsonvalue.DecodeRead(bytes.NewReader(data), dst); err != nil {
 		return invalid.WithCause(err)
-	}
-	if dst == nil {
-		return invalid.WithCause(errors.New("事件不能为 null"))
 	}
 	return nil
 }

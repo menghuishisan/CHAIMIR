@@ -2,17 +2,18 @@ package content
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
 )
 
@@ -38,12 +39,13 @@ type fileService interface {
 type Service struct {
 	cleanupTimeout            time.Duration
 	store                     Store
+	accounts                  contracts.AccountReader
 	ids                       snowflake.Generator
 	audit                     audit.Writer
 	storage                   objectStorage
 	codeBucket                string
 	files                     fileService
-	initArchiveMaxBytes       int64
+	sandboxMaterials          contracts.SandboxPublicMaterialService
 	contentAttachmentMaxBytes int64
 	attachmentScanPolicy      upload.ScanPolicy
 }
@@ -52,11 +54,12 @@ type Service struct {
 type ServiceDeps struct {
 	CleanupTimeout            time.Duration
 	Store                     Store
+	Accounts                  contracts.AccountReader
 	IDs                       snowflake.Generator
 	Audit                     audit.Writer
 	Storage                   *storage.Storage
 	FileService               fileService
-	InitArchiveMaxBytes       int64
+	SandboxMaterials          contracts.SandboxPublicMaterialService
 	ContentAttachmentMaxBytes int64
 	AttachmentScanPolicy      upload.ScanPolicy
 }
@@ -65,6 +68,9 @@ type ServiceDeps struct {
 func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.CleanupTimeout <= 0 {
 		return nil, fmt.Errorf("上传清理超时必须大于 0")
+	}
+	if deps.Accounts == nil {
+		return nil, fmt.Errorf("content service 缺少账号读取能力")
 	}
 	if deps.Store == nil {
 		return nil, fmt.Errorf("content service 缺少 store")
@@ -81,17 +87,17 @@ func NewService(deps ServiceDeps) (*Service, error) {
 	if deps.FileService == nil {
 		return nil, fmt.Errorf("content service 缺少统一文件服务")
 	}
-	if deps.InitArchiveMaxBytes <= 0 {
-		return nil, fmt.Errorf("content service 缺少环境材料大小配置")
+	if deps.SandboxMaterials == nil {
+		return nil, fmt.Errorf("content service 缺少沙箱公共材料能力")
 	}
 	if deps.ContentAttachmentMaxBytes <= 0 {
 		return nil, fmt.Errorf("content service 缺少附件大小配置")
 	}
-	return &Service{initArchiveMaxBytes: deps.InitArchiveMaxBytes, cleanupTimeout: deps.CleanupTimeout, store: deps.Store, ids: deps.IDs, audit: deps.Audit, storage: deps.Storage, codeBucket: deps.Storage.BucketCode(), files: deps.FileService, contentAttachmentMaxBytes: deps.ContentAttachmentMaxBytes, attachmentScanPolicy: deps.AttachmentScanPolicy}, nil
+	return &Service{sandboxMaterials: deps.SandboxMaterials, cleanupTimeout: deps.CleanupTimeout, store: deps.Store, accounts: deps.Accounts, ids: deps.IDs, audit: deps.Audit, storage: deps.Storage, codeBucket: deps.Storage.BucketCode(), files: deps.FileService, contentAttachmentMaxBytes: deps.ContentAttachmentMaxBytes, attachmentScanPolicy: deps.AttachmentScanPolicy}, nil
 }
 
 func (s *Service) prepareContentBody(ctx context.Context, body map[string]any, tenantID int64) (map[string]any, error) {
-	prepared, err := storage.SaveDraftBody(ctx, s.storage, body, tenantID, s.codeBucket, s.initArchiveMaxBytes)
+	prepared, err := s.prepareObjectBody(ctx, body, tenantID, tenantID)
 	if err != nil {
 		return nil, apperr.ErrContentBodyInvalid.WithCause(err)
 	}
@@ -103,10 +109,10 @@ func mapContentReadError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := apperr.As(err); ok {
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
 		return err
 	}
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return apperr.ErrContentNotFound
 	}
 	return apperr.AsAppError(err)
@@ -117,10 +123,10 @@ func mapContentMutationError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := apperr.As(err); ok {
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
 		return err
 	}
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return apperr.ErrContentStateInvalid
 	}
 	return apperr.AsAppError(err)
@@ -131,10 +137,10 @@ func mapPaperError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := apperr.As(err); ok {
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
 		return err
 	}
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return apperr.ErrPaperNotFound
 	}
 	return apperr.AsAppError(err)

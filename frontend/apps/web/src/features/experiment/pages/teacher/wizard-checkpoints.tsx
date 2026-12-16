@@ -14,13 +14,13 @@ import {
   FormField,
   IconButton,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Select,
   Table,
   type TableColumn,
@@ -105,7 +105,7 @@ export function WizardCheckpointsStep({ draft, errors, onChange }: WizardCheckpo
 
   return (
     <div className="flex flex-col gap-4">
-      {errors.checkpoints ? <Callout tone="danger">{errors.checkpoints}</Callout> : null}
+      {errors.checkpoints ? <Callout tone="danger" tabIndex={-1}>{errors.checkpoints}</Callout> : null}
 
       <Card>
         <CardHeader
@@ -239,7 +239,7 @@ function CheckpointFormModal({
     })),
   ]
 
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     id:
       id.trim() === ''
         ? '请给这个检查点起一个名称,阶段解锁与参数传递会引用它'
@@ -254,7 +254,7 @@ function CheckpointFormModal({
   }))
 
   const submit = () => {
-    if (!validate()) return
+    if (!validateSubmit()) return
     const scoreValue = Number(score)
 
     const [bindKind, bindId] = bindTarget === '' ? ['', ''] : bindTarget.split(':')
@@ -272,13 +272,13 @@ function CheckpointFormModal({
   }
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>{editing ? '编辑检查点' : '添加检查点'}</ModalTitle>
-          <ModalDescription>选择判分依据的题目和分值，判题方式沿用题目配置。</ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑检查点' : '添加检查点'}</DialogTitle>
+          <DialogDescription>选择判分依据的题目和分值，判题方式沿用题目配置。</DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <FormField
             label="检查点名称"
             htmlFor="checkpoint-id"
@@ -289,7 +289,6 @@ function CheckpointFormModal({
             <Input
               id="checkpoint-id"
               value={id}
-              invalid={Boolean(errors.id)}
               onBlur={() => validate(['id'])}
               disabled={editing}
               onChange={(event) => setId(event.target.value)}
@@ -307,7 +306,6 @@ function CheckpointFormModal({
               id="checkpoint-item"
               label="判分依据题目"
               value={itemCode === '' ? undefined : { code: itemCode, version: itemVersion }}
-              invalid={Boolean(errors.item)}
               onChange={(item) => {
                 setItemCode(item.code)
                 setItemVersion(item.version)
@@ -322,7 +320,6 @@ function CheckpointFormModal({
                 type="number"
                 min="1"
                 value={score}
-                invalid={Boolean(errors.score)}
                 onBlur={() => validate(['score'])}
                 onChange={(event) => setScore(event.target.value)}
               />
@@ -340,16 +337,16 @@ function CheckpointFormModal({
               />
             </FormField>
           </div>
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" onClick={submit}>
             {editing ? '保存检查点' : '添加检查点'}
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

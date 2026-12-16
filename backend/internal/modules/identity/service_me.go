@@ -6,12 +6,12 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/crypto"
 )
 
@@ -38,7 +38,7 @@ func (s *Service) GetMe(ctx context.Context) (MeResponse, error) {
 		current, err = tx.GetTenantByID(ctx, id.TenantID)
 		return err
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return MeResponse{}, apperr.ErrIdentitySessionInvalid.WithCause(err)
 		}
 		return MeResponse{}, apperr.ErrInternal.WithCause(err)
@@ -83,7 +83,7 @@ func (s *Service) ChangeMyPassword(ctx context.Context, currentSessionID int64, 
 		// 改密前必须读取服务端账号状态并校验旧密码,不能只依赖当前 access token。
 		session, err := tx.GetAuthSessionByID(ctx, id.TenantID, currentSessionID)
 		if err != nil {
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return apperr.ErrIdentitySessionInvalid
 			}
 			return err
@@ -105,15 +105,14 @@ func (s *Service) ChangeMyPassword(ctx context.Context, currentSessionID int64, 
 		if !ok {
 			return apperr.ErrIdentityInvalidCredentials
 		}
-		updated, err := tx.UpdateAccountPassword(ctx, id.AccountID, id.TenantID, passwordHash, false, AccountStatusActive)
-		if err != nil {
+		if err := tx.UpdateAccountPassword(ctx, id.AccountID, id.TenantID, passwordHash, false); err != nil {
 			return err
 		}
 		// 密码变更后保留当前已校验会话,吊销其他设备降低凭据泄露面且不打断首登改密。
 		if err := tx.RevokeOtherAccountSessions(ctx, id.TenantID, id.AccountID, currentSessionID); err != nil {
 			return err
 		}
-		return s.auditSelfAccount(ctx, id, updated, "account.password.change")
+		return s.auditSelfAccount(ctx, id, row, "account.password.change")
 	}); err != nil {
 		return apperr.AsAppError(err)
 	}
@@ -134,7 +133,7 @@ func (s *Service) ChangeMyPhone(ctx context.Context, req ChangePhoneRequest) err
 	if err != nil {
 		return err
 	}
-	phoneEnc, err := s.encryptPhone(phone)
+	phoneEnc, err := s.cipher.Encrypt([]byte(phone))
 	if err != nil {
 		return apperr.ErrInternal.WithCause(err)
 	}
@@ -206,7 +205,7 @@ func (s *Service) getPlatformMe(ctx context.Context, accountID int64) (MeRespons
 		admin = row
 		return nil
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return MeResponse{}, apperr.ErrIdentitySessionInvalid.WithCause(err)
 		}
 		return MeResponse{}, apperr.ErrInternal.WithCause(err)
@@ -229,7 +228,7 @@ func (s *Service) changePlatformPassword(ctx context.Context, accountID, current
 		}
 		session, err := tx.GetPlatformAuthSessionByID(ctx, currentSessionID)
 		if err != nil {
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return apperr.ErrIdentitySessionInvalid
 			}
 			return err
@@ -287,7 +286,7 @@ func (s *Service) listPlatformSessions(ctx context.Context, accountID, currentSe
 // ensurePhoneAvailableInTx 确认新手机号未被同租户其他账号占用。
 func ensurePhoneAvailableInTx(ctx context.Context, tx TxStore, id tenant.Identity, phoneHash []byte) error {
 	account, err := tx.GetAccountByPhoneHash(ctx, id.TenantID, phoneHash)
-	if db.IsNoRows(err) {
+	if storeerr.IsMissing(err) {
 		return nil
 	}
 	if err != nil {
@@ -328,7 +327,7 @@ func requireTenantSession(ctx context.Context) (tenant.Identity, error) {
 
 // auditSelfAccount 写入个人中心敏感操作审计,角色来自服务端账号快照。
 func (s *Service) auditSelfAccount(ctx context.Context, id tenant.Identity, account Account, action string) error {
-	entry, err := audit.BuildEntry(ctx, id.TenantID, id.AccountID, audit.ActorRoleFromAccount(ToContractAccount(account, "")), action, "identity.account", id.AccountID, map[string]any{})
+	entry, err := audit.BuildEntry(ctx, id.TenantID, id.AccountID, audit.ActorRoleFromAccount(ToContractAccount(account)), action, "identity.account", id.AccountID, map[string]any{})
 	if err != nil {
 		return err
 	}

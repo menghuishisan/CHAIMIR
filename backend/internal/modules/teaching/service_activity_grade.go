@@ -4,6 +4,7 @@ package teaching
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,19 +12,18 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/pkg/jsonvalue"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/transfer"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
-	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/textx"
 
@@ -350,8 +350,8 @@ func ensureCourseReviewAccess(ctx context.Context, tx TxStore, tenantID, courseI
 	if err != nil {
 		return err
 	}
-	if _, err := tx.GetCourseMember(ctx, tenantID, courseID, studentID); err != nil {
-		return apperr.ErrTeachingCourseForbidden.WithCause(err)
+	if err := requireCourseMember(ctx, tx, tenantID, courseID, studentID); err != nil {
+		return err
 	}
 
 	if status != CourseStatusEnded && status != CourseStatusArchived {
@@ -372,7 +372,7 @@ func (s *Service) GetMyCourseReview(ctx context.Context, courseID int64) (MyCour
 			return err
 		}
 		review, err := tx.GetReview(ctx, id.TenantID, courseID, id.AccountID)
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return nil
 		}
 		if err != nil {
@@ -557,7 +557,7 @@ func (s *Service) ComputeCourseGrades(ctx context.Context, courseID int64) ([]Gr
 		grades = make([]CourseGrade, 0)
 		// 全部成员均在本事务内写入成绩及 outbox,任一页失败都不得提交部分结果。
 		for page := 1; ; page++ {
-			members, total, err := tx.ListCourseMembers(ctx, id.TenantID, courseID, page, pagex.MaximumSize())
+			members, total, err := tx.ListCourseMembers(ctx, id.TenantID, courseID, page, pagex.MaxSize)
 			if err != nil {
 				return err
 			}
@@ -572,7 +572,7 @@ func (s *Service) ComputeCourseGrades(ctx context.Context, courseID int64) ([]Gr
 				grade.Credits = course.Credits
 				grades = append(grades, grade)
 			}
-			if int64(page)*int64(pagex.MaximumSize()) >= total || len(members) == 0 {
+			if int64(page)*pagex.MaxSize >= total || len(members) == 0 {
 				break
 			}
 		}
@@ -673,7 +673,7 @@ func (s *Service) ExportGrades(ctx context.Context, courseID int64) (transfer.Ta
 	if err != nil {
 		return transfer.TaskDTO{}, err
 	}
-	var task transfer.Task
+	var task transfer.TaskDTO
 	if err := s.store.TenantTx(ctx, id.TenantID, func(ctx context.Context, tx TxStore) error {
 		course, err := tx.GetCourse(ctx, id.TenantID, courseID)
 		if err != nil {
@@ -683,8 +683,6 @@ func (s *Service) ExportGrades(ctx context.Context, courseID int64) (transfer.Ta
 			return err
 		}
 		task, err = s.transfers.CreateTask(ctx, transfer.NewTaskRequest{
-			TenantID:    id.TenantID,
-			AccountID:   id.AccountID,
 			Subject:     gradeExportSubject,
 			FileName:    "course-" + ids.Format(courseID) + "-grades.xlsx",
 			ContentType: upload.XLSXContentType,
@@ -693,36 +691,16 @@ func (s *Service) ExportGrades(ctx context.Context, courseID int64) (transfer.Ta
 		if err != nil {
 			return err
 		}
-		return s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "teaching.grade.export", auditTargetCourse, courseID, map[string]any{"transfer_task_id": task.TaskID})
+		return s.writeAudit(ctx, id.TenantID, id.AccountID, contracts.RoleNumTeacher, "teaching.grade.export", auditTargetCourse, courseID, map[string]any{"transfer_task_id": task.TaskID.Int64()})
 	}); err != nil {
 		return transfer.TaskDTO{}, apperr.ErrTeachingGradeExportFailed.WithCause(err)
 	}
-	return exportTaskDTO(task), nil
+	return task, nil
 }
 
 // RunGradeExportOnce 执行一次 M6 成绩导出请求扫描，供统一 background runner 调用。
 func (s *Service) RunGradeExportOnce(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	limit, ok := intx.Int32(s.cfg.GradeExportWorkerBatchSize)
-	if !ok || limit <= 0 {
-		return apperr.ErrTeachingGradeExportFailed
-	}
-	requests, err := s.transfers.ListDueExports(ctx, gradeExportSubject, limit)
-	if err != nil {
-		return errors.Join(apperr.ErrTeachingGradeExportFailed.WithCause(err), ctx.Err())
-	}
-	var failures error
-	for _, req := range requests {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(failures, err)
-		}
-		if err := s.transfers.ProcessExport(ctx, req.TenantID, req.TaskID, s.buildGradeExportXLSX); err != nil {
-			failures = errors.Join(failures, fmt.Errorf("导出课程成绩失败 tenant_id=%d task_id=%d: %w", req.TenantID, req.TaskID, err))
-		}
-	}
-	return errors.Join(failures, ctx.Err())
+	return s.transfers.RunDueExports(ctx, gradeExportSubject, s.cfg.GradeExportWorkerBatchSize, s.buildGradeExportXLSX)
 }
 
 // buildGradeExportXLSX reads the authorized course grades and encodes the immutable worker artifact.
@@ -730,7 +708,7 @@ type gradeExportInput struct {
 	CourseID ids.ID `json:"course_id"`
 }
 
-func (s *Service) buildGradeExportXLSX(ctx context.Context, req transfer.Task) ([]byte, error) {
+func (s *Service) buildGradeExportXLSX(ctx context.Context, req transfer.ExportInput) ([]byte, error) {
 	var input gradeExportInput
 	if err := jsonvalue.DecodeKnownFields(req.Input, &input); err != nil {
 		return nil, apperr.ErrTeachingGradeExportFailed.WithCause(err)
@@ -865,10 +843,7 @@ func (s *Service) RunTeachingGradeEventOutboxOnce(ctx context.Context) error {
 	var items []TeachingGradeEventOutbox
 	if err := s.store.PrivilegedTx(ctx, func(ctx context.Context, tx TxStore) error {
 		var err error
-		leaseToken, tokenErr := pkgcrypto.RandomToken(48)
-		if tokenErr != nil {
-			return tokenErr
-		}
+		leaseToken := rand.Text()
 		leaseUntil := staleBefore.Add(time.Duration(s.cfg.GradeEventOutboxStaleMs) * time.Millisecond)
 		items, err = tx.ClaimPendingTeachingGradeEventOutbox(ctx, limit, staleBefore, leaseToken, leaseUntil)
 		if err != nil {

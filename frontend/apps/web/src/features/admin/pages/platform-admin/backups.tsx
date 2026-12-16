@@ -3,6 +3,8 @@
 import { Save } from 'lucide-react'
 import { BackupStatus, type BackupRecord } from '@chaimir/api-client'
 import {
+  FilterBar,
+  DataPanel,
   PageHeader,
   PageScaffold,
   Pagination,
@@ -104,31 +106,38 @@ export default function PlatformBackupsPage() {
       <PageHeader title="备份记录" />
       <LatestBackupLine resource={latestSucceeded} />
 
-      <SegmentedControl
-        aria-label="按备份状态筛选"
-        options={STATUS_SEGMENTS.map((item) => ({
-          value: item.value,
-          label: item.label,
-          count: counts[item.value],
-        }))}
-        value={query.status}
-        onValueChange={(value) => setQuery({ status: value })}
-        className="mb-4 max-w-full overflow-x-auto"
-      />
-
-      <ResourceState
-        resource={backups}
-        emptyIcon={Save}
-        emptyTitle={query.status === 'all' ? '还没有备份记录' : '这个状态下没有记录'}
-        emptyDescription={
-          query.status === 'all' ? '备份任务执行后会在这里留下记录。' : '换个状态看看。'
+      <DataPanel
+        label="备份记录"
+        filter={
+          <FilterBar label="备份记录筛选">
+            <SegmentedControl
+              aria-label="按备份状态筛选"
+              options={STATUS_SEGMENTS.map((item) => ({
+                value: item.value,
+                label: item.label,
+                count: counts[item.value],
+              }))}
+              value={query.status}
+              onValueChange={(value) => setQuery({ status: value })}
+              className="max-w-full overflow-x-auto"
+            />
+          </FilterBar>
         }
-        skeleton={<Table columns={columns} data={[]} rowKey={() => ''} loading />}
+        footer={<Pagination {...backups.pagination} />}
       >
-        {(page) => (
-          <>
+        <ResourceState
+          resource={backups}
+          emptyIcon={Save}
+          emptyTitle={query.status === 'all' ? '还没有备份记录' : '这个状态下没有记录'}
+          emptyDescription={
+            query.status === 'all' ? '备份任务执行后会在这里留下记录。' : '换个状态看看。'
+          }
+          skeleton={<Table columns={columns} data={[]} rowKey={() => ''} elevated={false} loading />}
+        >
+          {(page) => (
             <Table
               columns={columns}
+              elevated={false}
               data={page.list}
               rowKey={(item) => item.id}
               // <md 换行卡:开始时间一行;类型、耗时与大小一行;状态在右
@@ -143,17 +152,9 @@ export default function PlatformBackupsPage() {
                 ),
               })}
             />
-            <div className="mt-4">
-              <Pagination
-                page={backups.page}
-                pageSize={backups.pageSize}
-                total={backups.total}
-                onPageChange={backups.setPage}
-              />
-            </div>
-          </>
-        )}
-      </ResourceState>
+          )}
+        </ResourceState>
+      </DataPanel>
     </PageScaffold>
   )
 }

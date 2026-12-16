@@ -362,7 +362,7 @@ function QuotaForm({ quota, tenantId, onSaved }: QuotaFormProps) {
               inputMode="numeric"
               min={field.allowZero ? 0 : 1}
               value={values[field.key]}
-              invalid={dirty && Boolean(errors[field.key])}
+              aria-invalid={dirty && Boolean(errors[field.key])}
               onChange={(event) =>
                 setValues((current) => ({ ...current, [field.key]: event.target.value }))
               }

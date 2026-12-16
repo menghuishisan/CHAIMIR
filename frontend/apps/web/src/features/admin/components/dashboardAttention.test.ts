@@ -15,10 +15,10 @@ function renderItems(items: Items) {
 test('each failing attention item keeps its link and shows its own error and retry', () => {
   const markup = renderItems([
     { key: 'reviews', label: '待审核成绩', to: '/approvals', resource: {
-      status: 'error', data: null, error: new ApiError('成绩读取失败'), reload() {},
+      status: 'error', data: null, error: new ApiError('成绩读取失败'), reload() {}, retrying: false,
     } },
     { key: 'appeals', label: '待处理申诉', to: '/appeals', resource: {
-      status: 'error', data: null, error: new ApiError('申诉读取失败'), reload() {},
+      status: 'error', data: null, error: new ApiError('申诉读取失败'), reload() {}, retrying: false,
     } },
   ])
 
@@ -32,13 +32,13 @@ test('each failing attention item keeps its link and shows its own error and ret
 test('attention counts hide retained data during loading and only confirmed zero is empty', () => {
   const markup = renderItems([
     { key: 'reviews', label: '待审核成绩', to: '/approvals', resource: {
-      status: 'loading', data: 4321, error: null, reload() {},
+      status: 'loading', data: 4321, error: null, reload() {}, retrying: false,
     } },
     { key: 'appeals', label: '待处理申诉', to: '/appeals', resource: {
-      status: 'success', data: 0, error: null, reload() {},
+      status: 'success', data: 0, error: null, reload() {}, retrying: false,
     } },
     { key: 'alerts', label: '待处理告警', to: '/alerts', resource: {
-      status: 'success', data: 3, error: null, reload() {},
+      status: 'success', data: 3, error: null, reload() {}, retrying: false,
     } },
   ])
 

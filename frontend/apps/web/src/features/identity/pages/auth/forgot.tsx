@@ -5,6 +5,7 @@
 // 学校由服务端按手机号归属判定:一号多校时返回「请选择正确的学校」的用户向错误,
 // 本页不要求用户填写任何内部标识。重置成功后服务端会吊销该账号全部会话,故引导回登录页。
 
+import { AUTH_PATHS } from '../../../../utils/roleRouting'
 import React, { useCallback, useId, useState } from 'react'
 import { SmsScene } from '@chaimir/api-client'
 import { ArrowLeft } from 'lucide-react'
@@ -22,7 +23,6 @@ import {
   AuthFormBrand,
   AuthFormError,
   AuthHeading,
-  AuthPanel,
   AuthPrimaryLink,
   AuthQuietAction,
   AuthQuietLink,
@@ -47,7 +47,7 @@ export default function ForgotPasswordPage() {
   const [smsCode, setSmsCode] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
-  const { errors, validate } = useFormValidation(
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(
     () => ({
       phone: phoneError(phone, '手机号'),
       smsCode: requiredError(smsCode, '请输入验证码'),
@@ -64,7 +64,7 @@ export default function ForgotPasswordPage() {
 
   /** handleSendSms 发送重置场景验证码并启动重发倒计时 */
   const handleSendSms = useCallback(async () => {
-    if (!validate(['phone'])) return
+    if (!validateSubmit(['phone'])) return
     setSendingSms(true)
     setFormError(null)
     try {
@@ -75,24 +75,24 @@ export default function ForgotPasswordPage() {
     } finally {
       setSendingSms(false)
     }
-  }, [phone, startSmsCooldown, validate])
+  }, [phone, startSmsCooldown, validateSubmit])
 
   /** handleNext 第一步只校验手机号与验证码是否填写,通过后进入设置新密码 */
   const handleNext = useCallback(
     (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate(['phone', 'smsCode'])) return
+      if (!validateSubmit(['phone', 'smsCode'])) return
       setFormError(null)
       setStep(1)
     },
-    [validate],
+    [validateSubmit],
   )
 
   /** handleSubmit 提交重置;成功后引导重新登录(服务端已吊销该账号全部会话) */
   const handleSubmit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate(['new', 'confirm'])) return
+      if (!validateSubmit(['new', 'confirm'])) return
 
       setSubmitting(true)
       setFormError(null)
@@ -109,31 +109,31 @@ export default function ForgotPasswordPage() {
         setSubmitting(false)
       }
     },
-    [newPassword, phone, smsCode, validate],
+    [newPassword, phone, smsCode, validateSubmit],
   )
 
   if (done) {
     return (
-      <AuthPanel>
+      <>
         <AuthSuccess
           title="新密码已生效"
           description="为保护账号安全,其他设备上的登录已全部退出,请用新密码重新登录。"
         >
-          <AuthPrimaryLink to="/auth/login">去登录</AuthPrimaryLink>
+          <AuthPrimaryLink to={AUTH_PATHS.schoolLogin}>去登录</AuthPrimaryLink>
         </AuthSuccess>
-      </AuthPanel>
+      </>
     )
   }
 
   return (
-    <AuthPanel>
+    <>
       <AuthFormBrand />
       <div className="w-full max-w-sm">
         <AuthHeading title="找回密码" description="用账号绑定的手机号验证身份,然后设置新密码。" />
         <AuthSteps steps={STEPS} current={step} />
 
         {step === 0 ? (
-          <form onSubmit={handleNext} noValidate>
+          <form ref={validationRef} onSubmit={handleNext} noValidate>
             <AuthTextField
               label="手机号"
               id={`${fieldId}-phone`}
@@ -161,12 +161,12 @@ export default function ForgotPasswordPage() {
 
             <AuthSubmit>下一步</AuthSubmit>
 
-            <AuthQuietLink to="/auth/login" icon={ArrowLeft}>
+            <AuthQuietLink to={AUTH_PATHS.schoolLogin} icon={ArrowLeft}>
               返回登录
             </AuthQuietLink>
           </form>
         ) : (
-          <form onSubmit={handleSubmit} noValidate>
+          <form ref={validationRef} onSubmit={handleSubmit} noValidate>
             <p className="mt-6 text-sm text-on-dark-sub">
               为手机号 <span className="font-mono text-on-dark">{phone.trim()}</span> 的账号设置新密码
             </p>
@@ -210,6 +210,6 @@ export default function ForgotPasswordPage() {
           </form>
         )}
       </div>
-    </AuthPanel>
+    </>
   )
 }

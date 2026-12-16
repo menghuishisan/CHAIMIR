@@ -30,13 +30,13 @@ import {
   DescriptionList,
   FormField,
   Input,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   SegmentedControl,
   Select,
   toast,
@@ -127,7 +127,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
   )
 
   /** validate 按类型逐项校验,口径与后端 parseJudgerExecutionSpec 一致。 */
-  const { errors, validate } = useFormValidation(
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(
     useCallback(() => {
       const retriesValue = Number(maxRetries)
       const timeoutValue = Number(timeoutSec)
@@ -224,7 +224,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (submitting || !validate()) return
+      if (submitting || !validateSubmit()) return
       setFormError(undefined)
       setSubmitting(true)
       try {
@@ -269,21 +269,21 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
       status,
       submitting,
       typeValue,
-      validate,
+      validateSubmit,
     ]
   )
 
   return (
-    <Drawer open onOpenChange={(open) => !open && !submitting && !selftest?.running && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>{editing ? judger.name : '登记判题器'}</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && !submitting && !selftest?.running && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>{editing ? judger.name : '登记判题器'}</DialogTitle>
+          <DialogDescription>
             判题器决定一道题怎么判分。不同类型需要的声明不同,选好类型后表单会跟着变。
-          </DrawerDescription>
-        </DrawerHeader>
-        <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
-          <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
+          <DialogBody className="flex flex-col gap-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <FormField
                 label="判题器短名"
@@ -297,7 +297,6 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                   value={code}
                   disabled={editing}
                   placeholder="solidity-testcase"
-                  invalid={Boolean(errors.code)}
                   onBlur={() => validate(['code'])}
                   onChange={(event) => setCode(event.target.value)}
                 />
@@ -312,7 +311,6 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                   id={`${fieldId}-name`}
                   value={name}
                   placeholder="Solidity 测试用例判题"
-                  invalid={Boolean(errors.name)}
                   onBlur={() => validate(['name'])}
                   onChange={(event) => setName(event.target.value)}
                 />
@@ -346,7 +344,6 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                   type="number"
                   min={1}
                   value={timeoutSec}
-                  invalid={Boolean(errors.timeoutSec)}
                   onBlur={() => validate(['timeoutSec'])}
                   onChange={(event) => setTimeoutSec(event.target.value)}
                 />
@@ -362,14 +359,13 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                   type="number"
                   min={0}
                   value={maxRetries}
-                  invalid={Boolean(errors.maxRetries)}
                   onBlur={() => validate(['maxRetries'])}
                   onChange={(event) => setMaxRetries(event.target.value)}
                 />
               </FormField>
             </div>
 
-            <FormField label="登记状态" required helper="停用后不再分配新任务">
+            <FormField group label="登记状态" required helper="停用后不再分配新任务">
               <SegmentedControl
                 aria-label="登记状态"
                 options={JUDGER_STATUSES.map((item) => ({
@@ -403,7 +399,7 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                   </p>
                 </div>
 
-                {errors.composition ? <Callout tone="danger">{errors.composition}</Callout> : null}
+                {errors.composition ? <Callout tone="danger" tabIndex={-1}>{errors.composition}</Callout> : null}
 
                 <CompositionDeclarationFields
                   idPrefix={`${fieldId}-composition`}
@@ -424,7 +420,6 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                     className="font-mono text-sm"
                     value={genesisRef}
                     placeholder="genesis-default"
-                    invalid={Boolean(errors.genesisRef)}
                     onBlur={() => validate(['genesisRef'])}
                     onChange={(event) => setGenesisRef(event.target.value)}
                   />
@@ -496,7 +491,6 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                     className="font-mono text-sm"
                     value={command}
                     placeholder="run-evm-tests"
-                    invalid={Boolean(errors.command)}
                     onBlur={() => validate(['command'])}
                     onChange={(event) => setCommand(event.target.value)}
                   />
@@ -515,7 +509,6 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
                       className="font-mono text-sm"
                       value={execTarget}
                       placeholder="workspace/testcase-evm"
-                      invalid={Boolean(errors.execTarget)}
                       onBlur={() => validate(['execTarget'])}
                       onChange={(event) => setExecTarget(event.target.value)}
                     />
@@ -572,8 +565,8 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
             ) : null}
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </DrawerBody>
-          <DrawerFooter>
+          </DialogBody>
+          <DialogFooter>
             {selftest ? (
               <Button
                 type="button"
@@ -599,10 +592,10 @@ export function JudgerFormModal({ judger, onClose, onSaved, selftest }: JudgerFo
             >
               {editing ? '保存配置' : '登记判题器'}
             </Button>
-          </DrawerFooter>
+          </DialogFooter>
         </form>
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }
 

@@ -4,11 +4,10 @@ package sim
 import (
 	"fmt"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/sim/internal/sqlcgen"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/jsonvalue"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -44,8 +43,8 @@ func packageFromRow(row sqlcgen.SimPackage) (Package, error) {
 		AuthorType:        row.AuthorType,
 		AuthorID:          pgtypex.Int8Value(row.AuthorID),
 		Status:            row.Status,
-		CreatedAt:         timex.FromTimestamptz(row.CreatedAt),
-		UpdatedAt:         timex.FromTimestamptz(row.UpdatedAt),
+		CreatedAt:         pgtypex.FromTimestamptz(row.CreatedAt),
+		UpdatedAt:         pgtypex.FromTimestamptz(row.UpdatedAt),
 	}, nil
 }
 
@@ -81,8 +80,8 @@ func reviewFromFields(id, packageID, submitterID int64, previewReport []byte, re
 		ReviewerID:    pgtypex.Int8Value(reviewerID),
 		Result:        result,
 		Comment:       pgtypex.TextValue(comment),
-		SubmittedAt:   timex.FromTimestamptz(submittedAt),
-		ReviewedAt:    timex.FromTimestamptz(reviewedAt),
+		SubmittedAt:   pgtypex.FromTimestamptz(submittedAt),
+		ReviewedAt:    pgtypex.FromTimestamptz(reviewedAt),
 	}, nil
 }
 
@@ -158,7 +157,7 @@ func actionFromRow(row sqlcgen.SimActionLog) (Action, error) {
 
 // shareFromRow 转换分享码索引。
 func shareFromRow(row sqlcgen.SimShare) Share {
-	return Share{TenantID: row.TenantID, SessionID: row.SessionID, Code: row.Code, ExpireAt: timex.FromTimestamptz(row.ExpireAt)}
+	return Share{TenantID: row.TenantID, SessionID: row.SessionID, Code: row.Code, ExpireAt: pgtypex.FromTimestamptz(row.ExpireAt)}
 }
 
 // reportFromJSON 解码审核报告。

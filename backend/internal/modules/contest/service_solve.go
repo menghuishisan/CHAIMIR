@@ -13,12 +13,12 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/pagex"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
@@ -147,14 +147,14 @@ func (s *Service) CreateEnv(ctx context.Context, contestID int64, problemSeq int
 
 // recycleFailedContestEnv 仅在用户重新准备时回收确切失败沙箱，避免稳定作用域误伤并发新环境。
 func (s *Service) recycleFailedContestEnv(ctx context.Context, env contestEnvContext) error {
-	info, err := s.sandbox.GetSandboxBySourceRef(ctx, env.OrganizerTenantID, env.SourceRef)
+	state, err := s.sandbox.GetActiveSandboxLifecycle(ctx, env.OrganizerTenantID, env.SourceRef)
 	if errors.Is(err, apperr.ErrSandboxNotFound) {
 		return nil
 	}
 	if err != nil {
 		return apperr.ErrContestSandboxUnavailable.WithCause(err)
 	}
-	if info.Status != contracts.SandboxStatusFailed {
+	if state.Status != contracts.SandboxStatusFailed {
 		return nil
 	}
 	var revoked []ContestAccessGrant
@@ -164,18 +164,18 @@ func (s *Service) recycleFailedContestEnv(ctx context.Context, env contestEnvCon
 			return err
 		}
 		for _, grant := range grants {
-			if grant.SandboxID == info.SandboxID {
+			if grant.SandboxID == state.SandboxID {
 				revoked = append(revoked, grant)
 			}
 		}
-		return tx.RevokeContestAccessGrantsForSandbox(ctx, env.OrganizerTenantID, info.SandboxID)
+		return tx.RevokeContestAccessGrantsForSandbox(ctx, env.OrganizerTenantID, state.SandboxID)
 	}); err != nil {
 		return apperr.ErrContestSandboxUnavailable.WithCause(err)
 	}
 	if err := s.closeRevokedContestSandboxSessions(ctx, env.OrganizerTenantID, revoked); err != nil {
 		return apperr.ErrContestSandboxUnavailable.WithCause(err)
 	}
-	if err := s.sandbox.DestroySandbox(ctx, contracts.SandboxControlRequest{TenantID: env.OrganizerTenantID, SandboxID: info.SandboxID, SourceRef: info.SourceRef}); err != nil {
+	if err := s.sandbox.DestroySandbox(ctx, contracts.SandboxControlRequest{TenantID: env.OrganizerTenantID, SandboxID: state.SandboxID, SourceRef: env.SourceRef}); err != nil {
 		return apperr.ErrContestSandboxUnavailable.WithCause(err)
 	}
 	return nil
@@ -187,7 +187,7 @@ func (s *Service) GetEnv(ctx context.Context, contestID int64, problemSeq int32,
 	if err != nil {
 		return EnvDTO{}, err
 	}
-	info, err := s.sandbox.GetSandboxBySourceRef(ctx, env.OrganizerTenantID, env.SourceRef)
+	state, err := s.sandbox.GetActiveSandboxLifecycle(ctx, env.OrganizerTenantID, env.SourceRef)
 	if err != nil {
 		if errors.Is(err, apperr.ErrSandboxNotFound) {
 			return EnvDTO{}, apperr.ErrNotFound.WithCause(err)
@@ -197,19 +197,19 @@ func (s *Service) GetEnv(ctx context.Context, contestID int64, problemSeq int32,
 	var grant ContestAccessGrant
 	if err := s.store.TenantTx(ctx, env.OrganizerTenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
-		grant, err = tx.GetContestAccessGrantForSubject(ctx, env.OrganizerTenantID, info.SandboxID, env.MemberTenantID, env.MemberAccountID)
+		grant, err = tx.GetContestAccessGrantForSubject(ctx, env.OrganizerTenantID, state.SandboxID, env.MemberTenantID, env.MemberAccountID)
 		return err
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			// 首次授权事务失败时仍显示准备入口,由同一POST和幂等键恢复授权。
 			return EnvDTO{}, apperr.ErrNotFound.WithCause(err)
 		}
 		return EnvDTO{}, apperr.ErrContestSandboxUnavailable.WithCause(err)
 	}
-	if grant.ContestID != env.Contest.ID || grant.TeamID != env.Team.ID || grant.SourceRef != info.SourceRef || grant.Status != contestAccessGrantActive || !grant.ExpiresAt.After(timex.Now()) {
+	if grant.ContestID != env.Contest.ID || grant.TeamID != env.Team.ID || grant.SourceRef != env.SourceRef || grant.Status != contestAccessGrantActive || !grant.ExpiresAt.After(timex.Now()) {
 		return EnvDTO{}, apperr.ErrContestTeamAccessDenied
 	}
-	return EnvDTO{SandboxID: ids.ID(info.SandboxID), SourceRef: info.SourceRef, Status: info.Status}, nil
+	return EnvDTO{SandboxID: ids.ID(state.SandboxID), SourceRef: env.SourceRef, Status: state.Status}, nil
 }
 
 // SubmitSolve 提交解题赛答案或当前授权沙箱,并创建 M3 判题任务。
@@ -363,18 +363,7 @@ func (s *Service) SubmitSolve(ctx context.Context, contestID int64, problemSeq i
 				return err
 			}
 			if terminal {
-				passed := judgeStatus == SolveSubmissionJudgeStatusDone && task.Result.Passed
-				score := int32(0)
-				if judgeStatus == SolveSubmissionJudgeStatusDone {
-					score = scaledContestScore(problem.Score, task.Result.Score, task.Result.MaxScore)
-					if passed {
-						score, err = s.dynamicSolveScore(ctx, tx, organizerTenantID, contestID, problemSeq, problem)
-						if err != nil {
-							return err
-						}
-					}
-				}
-				item, err = tx.UpdateSolveSubmissionResult(ctx, item.TenantID, item.ID, judgeStatus, passed, score)
+				item, err = settleSolveSubmission(ctx, tx, item, problem, judgeStatus, task.Result)
 				if err != nil {
 					return err
 				}
@@ -387,12 +376,15 @@ func (s *Service) SubmitSolve(ctx context.Context, contestID int64, problemSeq i
 		return bindErr
 	})
 	if err != nil {
-		if bindErr == nil && !errors.Is(err, db.ErrCommitOutcomeUnknown) {
+		if errors.Is(err, apperr.ErrJudgeSubmitRateLimited) {
+			return SubmissionDTO{}, apperr.ErrContestSubmitRateLimited.WithCause(err)
+		}
+		if bindErr == nil && !errors.Is(err, storeerr.ErrCommitOutcomeUnknown) {
 			err = apperr.ErrContestJudgeUnavailable.WithCause(err)
 		}
 		return SubmissionDTO{}, err
 	}
-	return submissionDTOFromModel(item, task, problem.Score), nil
+	return submissionDTOFromModel(item, task), nil
 }
 
 func solveSubmissionJudgeStatus(taskStatus int16) (int16, bool, error) {
@@ -445,7 +437,6 @@ func (s *Service) GetSubmission(ctx context.Context, submissionID int64) (Submis
 		return SubmissionDTO{}, err
 	}
 	var item SolveSubmission
-	var problem ContestProblem
 	if err := s.store.TenantTx(ctx, organizerTenantID, func(ctx context.Context, tx TxStore) error {
 		var err error
 		item, err = tx.GetSolveSubmission(ctx, organizerTenantID, submissionID)
@@ -456,15 +447,11 @@ func (s *Service) GetSubmission(ctx context.Context, submissionID int64) (Submis
 		if err != nil {
 			return err
 		}
-		if err := ensureTeamAccess(id.TenantID, id.AccountID, team); err != nil {
-			return err
-		}
-		problem, err = tx.GetContestProblem(ctx, organizerTenantID, item.ContestID, item.ProblemSeq)
-		return err
+		return ensureTeamAccess(id.TenantID, id.AccountID, team)
 	}); err != nil {
 		return SubmissionDTO{}, err
 	}
-	return s.submissionDTO(ctx, item, problem.Score)
+	return s.submissionDTO(ctx, item)
 }
 
 // GetLatestSubmission 读取当前学生队伍在指定题目下的最近一次提交。
@@ -479,13 +466,12 @@ func (s *Service) GetLatestSubmission(ctx context.Context, contestID int64, prob
 		return SubmissionDTO{}, err
 	}
 	var item SolveSubmission
-	var problem ContestProblem
 	if err := s.store.TenantTx(ctx, organizerTenantID, func(ctx context.Context, tx TxStore) error {
 		contest, err := tx.GetContest(ctx, organizerTenantID, contestID)
 		if err != nil {
 			return err
 		}
-		problem, err = tx.GetContestProblem(ctx, organizerTenantID, contestID, problemSeq)
+		problem, err := tx.GetContestProblem(ctx, organizerTenantID, contestID, problemSeq)
 		if err != nil {
 			return err
 		}
@@ -501,10 +487,10 @@ func (s *Service) GetLatestSubmission(ctx context.Context, contestID int64, prob
 	}); err != nil {
 		return SubmissionDTO{}, err
 	}
-	return s.submissionDTO(ctx, item, problem.Score)
+	return s.submissionDTO(ctx, item)
 }
 
-func (s *Service) submissionDTO(ctx context.Context, item SolveSubmission, maxScore int32) (SubmissionDTO, error) {
+func (s *Service) submissionDTO(ctx context.Context, item SolveSubmission) (SubmissionDTO, error) {
 	taskID, ok := ids.Parse(item.JudgeTaskRef)
 	if !ok {
 		return SubmissionDTO{}, apperr.ErrContestJudgeUnavailable.WithCause(fmt.Errorf("invalid stored judge task reference %q", item.JudgeTaskRef))
@@ -516,7 +502,7 @@ func (s *Service) submissionDTO(ctx context.Context, item SolveSubmission, maxSc
 	if task.SourceRef != item.SourceRef {
 		return SubmissionDTO{}, apperr.ErrContestEventSourceMismatch
 	}
-	return submissionDTOFromModel(item, task, maxScore), nil
+	return submissionDTOFromModel(item, task), nil
 }
 
 // RejudgeSolveSubmission queues an organizer-authorized rejudge and resets the M8 ledger atomically.
@@ -541,7 +527,6 @@ func (s *Service) RejudgeSolveSubmission(ctx context.Context, submissionID int64
 		return SubmissionDTO{}, apperr.ErrContestJudgeUnavailable
 	}
 	var updated SolveSubmission
-	var maxScore int32
 	task, err := s.judge.RejudgeBoundJudgeTask(ctx, id.TenantID, taskID, func(ctx context.Context, task contracts.JudgeTaskInfo) error {
 		if task.TenantID != id.TenantID || task.TaskID != taskID || task.Status != contracts.JudgeTaskStatusQueued {
 			return apperr.ErrContestEventSourceMismatch
@@ -565,11 +550,6 @@ func (s *Service) RejudgeSolveSubmission(ctx context.Context, submissionID int64
 			if err != nil {
 				return err
 			}
-			problem, err := tx.GetContestProblem(ctx, id.TenantID, updated.ContestID, updated.ProblemSeq)
-			if err != nil {
-				return err
-			}
-			maxScore = problem.Score
 			if err := tx.MarkLeaderboardPending(ctx, id.TenantID, updated.ContestID); err != nil {
 				return err
 			}
@@ -587,7 +567,7 @@ func (s *Service) RejudgeSolveSubmission(ctx context.Context, submissionID int64
 	if err != nil {
 		return SubmissionDTO{}, err
 	}
-	return submissionDTOFromModel(updated, task, maxScore), nil
+	return submissionDTOFromModel(updated, task), nil
 }
 
 // HandleSolveJudgeCompleted 消费 M3 判题完成事件并回写解题结果。
@@ -607,7 +587,7 @@ func (s *Service) recordSolveJudgement(ctx context.Context, tenantID, taskID int
 	return s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		sub, err := tx.GetSolveSubmissionByJudgeTask(ctx, tenantID, ids.Format(taskID))
 		if err != nil {
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return apperr.ErrContestSubmissionNotFound
 			}
 			return err
@@ -646,27 +626,14 @@ func (s *Service) recordSolveJudgement(ctx context.Context, tenantID, taskID int
 		if !terminal {
 			return nil
 		}
-		passed := judgeStatus == SolveSubmissionJudgeStatusDone && task.Result.Passed
-		var score int32
+		var problem ContestProblem
 		if judgeStatus == SolveSubmissionJudgeStatusDone {
-			problem, err := tx.GetContestProblem(ctx, tenantID, sub.ContestID, sub.ProblemSeq)
+			problem, err = tx.GetContestProblem(ctx, tenantID, sub.ContestID, sub.ProblemSeq)
 			if err != nil {
 				return err
 			}
-			score = scaledContestScore(problem.Score, task.Result.Score, task.Result.MaxScore)
-			if passed {
-				// 已结算的同一提交不因重复完成事件再次衰减。
-				if sub.Passed {
-					score = sub.Score
-				} else {
-					score, err = s.dynamicSolveScore(ctx, tx, tenantID, sub.ContestID, sub.ProblemSeq, problem)
-					if err != nil {
-						return err
-					}
-				}
-			}
 		}
-		updated, err := tx.UpdateSolveSubmissionResult(ctx, tenantID, sub.ID, judgeStatus, passed, score)
+		updated, err := settleSolveSubmission(ctx, tx, sub, problem, judgeStatus, task.Result)
 		if err != nil {
 			return err
 		}
@@ -831,7 +798,7 @@ func (s *Service) pushLeaderboard(ctx context.Context, tenantID, contestID int64
 	return s.store.TenantTx(ctx, tenantID, func(ctx context.Context, tx TxStore) error {
 		contest, err := tx.GetPendingLeaderboardContest(ctx, tenantID, contestID)
 		if err != nil {
-			if db.IsNoRows(err) {
+			if storeerr.IsMissing(err) {
 				return nil
 			}
 			return err
@@ -849,6 +816,22 @@ func (s *Service) pushLeaderboard(ctx context.Context, tenantID, contestID int64
 		}
 		return tx.CompleteLeaderboardPush(ctx, tenantID, contestID)
 	})
+}
+
+// 首次绑定、终态通知和对账均只结算待处理提交，零分也是已结算的结果。
+func settleSolveSubmission(ctx context.Context, tx TxStore, sub SolveSubmission, problem ContestProblem, status int16, result contracts.JudgeTaskResult) (SolveSubmission, error) {
+	passed := status == SolveSubmissionJudgeStatusDone && result.Passed
+	var score int32
+	if passed {
+		var err error
+		score, err = dynamicSolveScore(ctx, tx, problem)
+		if err != nil {
+			return SolveSubmission{}, err
+		}
+	} else if status == SolveSubmissionJudgeStatusDone {
+		score = scaledContestScore(problem.Score, result.Score, result.MaxScore)
+	}
+	return tx.UpdateSolveSubmissionResult(ctx, sub.TenantID, sub.ID, status, passed, score)
 }
 
 // scaledContestScore 将 M3 原始分按竞赛题配置分值归一。
@@ -870,11 +853,11 @@ func scaledContestScore(maxScore, score, judgeMax int32) int32 {
 }
 
 // dynamicSolveScore 按题目动态分配置计算通过提交得分。
-func (s *Service) dynamicSolveScore(ctx context.Context, tx TxStore, tenantID, contestID int64, problemSeq int32, problem ContestProblem) (int32, error) {
+func dynamicSolveScore(ctx context.Context, tx TxStore, problem ContestProblem) (int32, error) {
 	if problem.DynamicScore == nil {
 		return problem.Score, nil
 	}
-	solved, err := tx.CountProblemSolvedTeams(ctx, tenantID, contestID, problemSeq)
+	solved, err := tx.CountProblemSolvedTeams(ctx, problem.TenantID, problem.ContestID, problem.Seq)
 	if err != nil {
 		return 0, err
 	}

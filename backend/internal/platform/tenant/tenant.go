@@ -4,7 +4,7 @@ package tenant
 import (
 	"context"
 
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 )
 
 type ctxKey struct{}

@@ -123,14 +123,7 @@ export function ContentItemPicker({
             </FilterField>
           </FilterBar>
         }
-        footer={
-          <Pagination
-            page={items.page}
-            pageSize={items.pageSize}
-            total={items.total}
-            onPageChange={items.setPage}
-          />
-        }
+        footer={<Pagination {...items.pagination} />}
       >
         <ResourceState
           resource={items}

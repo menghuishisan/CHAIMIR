@@ -92,6 +92,12 @@ runs:
             }
         }
         $resolved = Resolve-ChaimirImageBuildArguments -Sources $sources -Registry $env:REGISTRY -DigestLock $lock
+        $judger = Get-ChaimirYamlBlock -Path $manifest -BlockName judger
+        if ($judger -match '^  runtime_binding:') {
+            $runtime = Get-ChaimirYamlValue -Lines $judger -Key runtime_code
+            $runtimeRef = Resolve-ChaimirLockedImageReference $lock $env:REGISTRY "runtime/$runtime"
+            "runtime_ref=$runtimeRef" >> $env:GITHUB_OUTPUT
+        }
         $supplyChain = Read-ChaimirImageSupplyChain -ManifestPath $manifest
         $lines = @(foreach ($key in $resolved.Keys) { "$key=$($resolved[$key])" })
         $delimiter = [guid]::NewGuid().ToString('N')
@@ -144,7 +150,10 @@ runs:
       env:
         LOGICAL_IMAGE: ${{ inputs.logical-image }}
         IMAGE_TARGET: ${{ steps.image-inputs.outputs.target }}
-      run: '"$RUNNER_TEMP/chaimir-image-selftest/bin/python" "$GITHUB_ACTION_PATH/selftest.py" "images/$LOGICAL_IMAGE/manifest.yaml" "$IMAGE_TARGET"'
+        SELFTEST_RUNTIME_IMAGE: ${{ steps.image-inputs.outputs.runtime_ref }}
+      run: |
+        if [[ -n "$SELFTEST_RUNTIME_IMAGE" ]]; then docker pull "$SELFTEST_RUNTIME_IMAGE"; fi
+        "$RUNNER_TEMP/chaimir-image-selftest/bin/python" "$GITHUB_ACTION_PATH/selftest.py" "images/$LOGICAL_IMAGE/manifest.yaml" "$IMAGE_TARGET"
 
     - id: scan
       name: Trivy 漏洞扫描(高危/严重阻断)并生成 SBOM

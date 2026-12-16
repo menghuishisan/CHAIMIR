@@ -26,10 +26,10 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/config"
 	platformk8s "chaimir/internal/platform/k8s"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -876,21 +876,45 @@ func freezeStartupPlan(t *testing.T, plan *CreateSandboxPlan, links []contracts.
 }
 
 func TestRuntimeTopologyExpansionDoesNotChangeTheDeclaration(t *testing.T) {
-	plan := volumePodPlan(t).Runtimes[0]
-	before, err := json.Marshal(plan.Runtime.AdapterSpec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := runtimePodSpecs(plan)
-	after, err := json.Marshal(plan.Runtime.AdapterSpec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(before) != string(after) {
-		t.Error("expanding Pod references mutated the authoritative adapter declaration")
-	}
-	if !reflect.DeepEqual(first, runtimePodSpecs(plan)) {
-		t.Error("repeated topology expansion changed the result")
+	selected := "registry.example/chain@sha256:" + strings.Repeat("b", 64)
+	auxiliary := "registry.example/worker@sha256:" + strings.Repeat("a", 64)
+	for _, explicit := range []bool{true, false} {
+		plan := volumePodPlan(t)
+		runtime := &plan.Runtimes[0]
+		runtime.Image.ImageURL = selected
+		adapter := &runtime.Runtime.AdapterSpec
+		adapter.InfraSidecars[1].ImageURL = auxiliary
+		if explicit {
+			adapter.Pods[2].InitContainers[0].ImageURL = "@self"
+		} else {
+			adapter.Pods = nil
+		}
+		before, err := json.Marshal(adapter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := runtimePodSpecs(*runtime)
+		o := &K8sOrchestrator{cfg: config.SandboxConfig{DefaultReqCPU: "100m", DefaultReqMemory: "64Mi", DefaultCPU: "1", DefaultMemory: "1Gi"}}
+		images := map[string]string{}
+		for _, spec := range first {
+			pod, err := o.podFromSpec(plan, spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range slices.Concat(pod.Spec.Containers, pod.Spec.InitContainers) {
+				images[c.Name] = c.Image
+			}
+		}
+		if images["runtime"] != selected || images["worker"] != auxiliary || (explicit && images["seed"] != selected) {
+			t.Fatalf("explicit=%t: wrong Kubernetes images: %v", explicit, images)
+		}
+		after, err := json.Marshal(adapter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) || !reflect.DeepEqual(first, runtimePodSpecs(*runtime)) {
+			t.Errorf("explicit=%t: expanding Pod references changed the declaration or result", explicit)
+		}
 	}
 }
 
@@ -900,7 +924,7 @@ func TestRuntimeMaterializationKeepsInstancesIndependent(t *testing.T) {
 			adapter := AdapterSpec{
 				RuntimeContainer: workload.ComponentSpec{Name: "runtime"},
 				NetworkRules:     []workload.NetworkRuleSpec{{From: "sandbox", To: "sandbox"}},
-				WorkspaceOps:     WorkspaceOps{ExecTarget: "sandbox/runtime"},
+				InitAssetOps:     PrivateArchiveOps{ExecTarget: "sandbox/runtime"},
 			}
 			if explicit {
 				adapter.Pods = []workload.PodSpec{{Name: "sandbox", Containers: []workload.ComponentSpec{{Name: "runtime"}}}}
@@ -921,7 +945,7 @@ func TestRuntimeMaterializationKeepsInstancesIndependent(t *testing.T) {
 			for instance, result := range map[string]AdapterSpec{"left": left, "right": right} {
 				name := instance + "-sandbox"
 				if result.Pods[0].Name != name || result.NetworkRules[0].From != name || result.NetworkRules[0].To != name ||
-					result.WorkspaceOps.ExecTarget != name+"/runtime" {
+					result.InitAssetOps.ExecTarget != name+"/runtime" {
 					t.Errorf("instance %s inherited another instance's topology: %+v", instance, result)
 				}
 			}
@@ -1041,92 +1065,6 @@ func TestSelftestNamespaceFreezesExecutionAndCleanupWindows(t *testing.T) {
 	}
 }
 
-func TestRuntimeResetDoesNotRecreateOtherChains(t *testing.T) {
-	pods := map[string]*corev1.Pod{}
-	var deleted, created []string
-	o := testSnapshotOrchestrator(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/sandbox-123") {
-			ns := namespaceObject("sandbox-123", Sandbox{ID: 123, TenantID: 456})
-			ns.TypeMeta = metav1.TypeMeta{Kind: "Namespace", APIVersion: "v1"}
-			if err := json.NewEncoder(w).Encode(ns); err != nil {
-				t.Error(err)
-			}
-			return
-		}
-		name := filepath.Base(r.URL.Path)
-		var obj any
-		switch r.Method {
-		case http.MethodDelete:
-			deleted = append(deleted, name)
-			delete(pods, name)
-			obj = metav1.Status{APIVersion: "v1", Kind: "Status", Status: "Success"}
-		case http.MethodPost:
-			var pod corev1.Pod
-			raw, err := io.ReadAll(r.Body)
-			if err == nil {
-				_, _, err = kubescheme.Codecs.UniversalDeserializer().Decode(raw, nil, &pod)
-			}
-			if err != nil {
-				t.Error(err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			created = append(created, pod.Name)
-			pod.UID = "created-pod"
-			pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
-			pods[pod.Name] = &pod
-			obj = &pod
-		default:
-			if name == "pods" {
-				list := &corev1.PodList{}
-				for _, pod := range pods {
-					list.Items = append(list.Items, *pod)
-				}
-				obj = list
-				break
-			}
-			var ok bool
-			obj, ok = pods[name]
-			if !ok {
-				w.WriteHeader(http.StatusNotFound)
-				obj = metav1.Status{APIVersion: "v1", Kind: "Status", Reason: metav1.StatusReasonNotFound, Code: http.StatusNotFound}
-			}
-		}
-		if err := json.NewEncoder(w).Encode(obj); err != nil {
-			t.Error(err)
-		}
-	})
-	o.cfg.DefaultReqCPU, o.cfg.DefaultReqMemory, o.cfg.DefaultCPU, o.cfg.DefaultMemory = "100m", "64Mi", "1", "1Gi"
-	plan := volumePodPlan(t)
-	plan.Tools = nil
-	plan.Runtimes = append(plan.Runtimes, RuntimePlan{InstanceCode: "other", Runtime: Runtime{AdapterSpec: AdapterSpec{RuntimeContainer: workload.ComponentSpec{Name: "runtime"}}}})
-	initial, err := o.podsForPlan(plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, pod := range initial {
-		pod.UID = "original-pod"
-		pods[pod.Name] = pod
-	}
-	other := pods["other-sandbox"]
-	workspace := pods["chain-workspace"]
-	if err := o.ResetSandboxRuntime(context.Background(), plan, "chain", nil); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(deleted, []string{"chain-node"}) || !slices.Equal(created, []string{"chain-node"}) || pods["other-sandbox"] != other || pods["chain-workspace"] != workspace {
-		t.Fatalf("one chain reset changed unrelated resources: deleted=%v created=%v", deleted, created)
-	}
-	for _, target := range []string{"", "missing"} {
-		if err := o.ResetSandboxRuntime(context.Background(), plan, target, nil); err == nil {
-			t.Errorf("invalid reset target %q accepted", target)
-		}
-	}
-	if len(deleted) != 1 || len(created) != 1 {
-		t.Fatalf("invalid reset targets changed resources: deleted=%v created=%v", deleted, created)
-	}
-}
-
 func TestRuntimeResetReplacesOnlyTargetLedgerPVC(t *testing.T) {
 	plan := volumePodPlan(t)
 	plan.Workspace.PublicAssets = []InitAssetSpec{{Name: "lesson", TargetDomain: VolumeDomainPublicAssets}}
@@ -1238,6 +1176,11 @@ func TestRuntimeResetReplacesOnlyTargetLedgerPVC(t *testing.T) {
 	material := claims["environment-public-assets"]
 	workspace, otherLedger := claims["workspace"], claims["runtime-other-runtime-state"]
 	otherNode, workspacePod := pods["other-node"], pods["chain-workspace"]
+	for _, target := range []string{"", "missing"} {
+		if err := o.ResetSandboxRuntime(context.Background(), plan, target, nil); err == nil {
+			t.Errorf("invalid reset target %q accepted", target)
+		}
+	}
 	if err := o.ResetSandboxRuntime(context.Background(), plan, "chain", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -1248,7 +1191,7 @@ func TestRuntimeResetReplacesOnlyTargetLedgerPVC(t *testing.T) {
 		t.Fatal("reset changed workspace or another chain")
 	}
 	for _, name := range []string{"chain-node", "chain-worker", toolComponentPodName("reader", "reader")} {
-		if pods[name] == nil {
+		if pods[name] == nil || pods[name].UID == "original-pod" {
 			t.Errorf("ledger consumer %s was not restarted", name)
 		}
 	}
@@ -1666,7 +1609,6 @@ func TestPodReadinessReportsFailureBehindPendingPod(t *testing.T) {
 func TestRuntimeLedgerVolumesStayWithinTheirInstance(t *testing.T) {
 	plan := volumePodPlan(t)
 	plan.Tools = nil
-	plan.Sandbox.SnapshotEnabled = true
 	plan.Runtimes[0].Runtime.AdapterSpec.VolumeDomains[1].SnapshotScope = VolumeSnapshotEnabled
 	other := plan.Runtimes[0]
 	other.InstanceCode = "other"
@@ -1690,6 +1632,10 @@ func TestRuntimeLedgerVolumesStayWithinTheirInstance(t *testing.T) {
 	if claims["chain-workspace/workspace"] != VolumeDomainWorkspace || claims["other-workspace/workspace"] != VolumeDomainWorkspace {
 		t.Fatalf("workspace sharing changed: %v", claims)
 	}
+	if got := snapshotDomainsForPlan(plan); slices.Contains(got, "runtime-chain-runtime-state") || slices.Contains(got, "runtime-other-runtime-state") {
+		t.Fatalf("pause retention enabled ledger snapshots: %v", got)
+	}
+	plan.Sandbox.SnapshotEnabled = true
 	if got := snapshotDomainsForPlan(plan); !slices.Contains(got, "runtime-chain-runtime-state") || !slices.Contains(got, "runtime-other-runtime-state") {
 		t.Fatalf("snapshot domains lost ledger ownership: %v", got)
 	}
@@ -1722,7 +1668,7 @@ func TestRuntimeTopologyNamesFitKubernetesContracts(t *testing.T) {
 				}
 				adapter := AdapterSpec{
 					RuntimeContainer: workload.ComponentSpec{Name: "runtime"},
-					WorkspaceOps:     WorkspaceOps{ExecTarget: name + "/runtime"},
+					InitAssetOps:     PrivateArchiveOps{ExecTarget: name + "/runtime"},
 					NetworkRules:     []workload.NetworkRuleSpec{{From: name, To: name}},
 				}
 				if pod != "" {
@@ -1735,7 +1681,7 @@ func TestRuntimeTopologyNamesFitKubernetesContracts(t *testing.T) {
 						t.Errorf("运行时衍生名称无效: %q %v", candidate, problems)
 					}
 				}
-				if first.WorkspaceOps.ExecTarget != podName+"/runtime" || first.NetworkRules[0].From != podName || first.NetworkRules[0].To != podName {
+				if first.InitAssetOps.ExecTarget != podName+"/runtime" || first.NetworkRules[0].From != podName || first.NetworkRules[0].To != podName {
 					t.Error("执行目标或网络规则没有跟随实际 Pod 名称")
 				}
 				before, err := json.Marshal(first)
@@ -2137,7 +2083,8 @@ func TestClonePublicMaterialVerifiesBytesBeforeReuseOrWrite(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			objects := &materialTestStore{bucket: source.Bucket, key: source.Key, data: tc.sourceData}
-			ref, err := storage.CopyPublicMaterial(t.Context(), objects, source, 456, tc.target, "attach", tc.limit)
+			svc := &Service{objectStorage: objects, cfg: config.SandboxConfig{InitArchiveMaxBytes: tc.limit}}
+			ref, err := svc.copyPublicMaterial(t.Context(), source, 456, tc.target)
 			if (err == nil) != (tc.wantRef != "") || ref != tc.wantRef || objects.writes != tc.writes {
 				t.Fatalf("ref=%q writes=%d err=%v", ref, objects.writes, err)
 			}
@@ -2188,10 +2135,12 @@ func TestArchivePathsUsePortableRelativePathRules(t *testing.T) {
 		ok   bool
 	}{
 		{name: "lesson/./main.go", want: "lesson/main.go", ok: true},
-		{name: "lesson/../main.go", want: "main.go", ok: true},
+		{name: "lesson/../main.go", ok: false},
 		{name: "../secret", ok: false},
 		{name: `..\secret`, ok: false},
+		{name: `lesson\..\main.go`, ok: false},
 		{name: `/absolute`, ok: false},
+		{name: " lesson/main.go ", want: " lesson/main.go ", ok: true},
 		{name: `C:\secret`, ok: false},
 		{name: "", ok: false},
 	} {
@@ -2210,6 +2159,7 @@ func TestArchivePathsUsePortableRelativePathRules(t *testing.T) {
 		{name: ".", want: true},
 		{name: "lesson", want: true},
 		{name: "../secret", want: false},
+		{name: "lesson/../secret", want: false},
 		{name: `/absolute`, want: false},
 		{name: `C:\secret`, want: false},
 		{name: "", want: false},

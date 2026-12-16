@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 

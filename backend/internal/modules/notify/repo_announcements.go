@@ -5,11 +5,10 @@ import (
 	"context"
 	"strings"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/notify/internal/sqlcgen"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 // CreateAnnouncement 创建系统公告。
@@ -22,7 +21,7 @@ func (t *txStore) CreateAnnouncement(ctx context.Context, id, tenantID, publishe
 	if len(targetRoles) == 0 {
 		targetRoles = nil
 	}
-	row, err := t.q.CreateAnnouncement(ctx, sqlcgen.CreateAnnouncementParams{ID: id, TenantID: pgtypex.Int8When(tenantID, req.Scope != AnnouncementScopePlatform), Title: strings.TrimSpace(req.Title), Content: strings.TrimSpace(req.Content), TargetRoles: targetRoles, PublisherID: publisherID, ExpireAt: timex.Timestamptz(expireAt)})
+	row, err := t.q.CreateAnnouncement(ctx, sqlcgen.CreateAnnouncementParams{ID: id, TenantID: pgtypex.Int8When(tenantID, req.Scope != AnnouncementScopePlatform), Title: strings.TrimSpace(req.Title), Content: strings.TrimSpace(req.Content), TargetRoles: targetRoles, PublisherID: publisherID, ExpireAt: pgtypex.Timestamptz(expireAt)})
 	if err != nil {
 		return AnnouncementDTO{}, err
 	}

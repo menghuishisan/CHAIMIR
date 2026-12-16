@@ -1,16 +1,13 @@
 /**
  * ChartContainer:图表容器与无障碍降级契约(规范 §8.2,强制)。
- * 统一提供:标题/描述头部、「图表 / 数据表」视图切换、加载(骨架)/错误(重试)/空态三态,
+ * 统一提供:标题/描述头部、「图表 / 数据表」视图切换、加载骨架与空态,
  * 以及必填的读屏摘要(ariaSummary)与数据表替代(dataTable)。所有图表必须包在本容器内。
  * 支持两种语境:paper(宣纸光面页面)与 dark(墨底沉浸舞台/深色面板),同一组件切换语义色,
  * 不在业务层复制第二个容器。
  *
- * 视图切换用 SegmentedControl、重试用 Button —— 两者都是设计系统既有组件(§5.1),
- * 在这里手拼一套两态按钮会让触达高度、焦点环与墨底变体各出一份。
  */
 import { useState, type ReactNode } from "react";
 import { cn } from "../lib/cn";
-import { Button } from "../components/Button";
 import { SegmentedControl } from "../components/SegmentedControl";
 import type { ChartContext } from "./palette";
 
@@ -29,10 +26,6 @@ export interface ChartContainerProps {
   height?: number;
   /** 加载中:渲染骨架微光块并预留高度 */
   loading?: boolean;
-  /** 错误文案(用户向);存在即进入错误态 */
-  error?: string;
-  /** 错误态重试回调 */
-  onRetry?: () => void;
   /** 数据为空 */
   isEmpty?: boolean;
   /** 空态引导文案 */
@@ -62,8 +55,6 @@ const STYLES: Record<
     title: string;
     description: string;
     skeleton: string;
-    errorBox: string;
-    errorText: string;
     emptyBox: string;
     emptyText: string;
     tableWrap: string;
@@ -77,8 +68,6 @@ const STYLES: Record<
     title: "text-ink",
     description: "text-ink-sub",
     skeleton: "skeleton-shimmer",
-    errorBox: "bg-danger-bg",
-    errorText: "text-danger",
     emptyBox: "bg-surface-hover",
     emptyText: "text-ink-sub",
     tableWrap: "bg-surface",
@@ -91,8 +80,6 @@ const STYLES: Record<
     title: "text-on-dark",
     description: "text-on-dark-sub",
     skeleton: "bg-dark-elevated",
-    errorBox: "border border-dark-line bg-dark-elevated",
-    errorText: "text-on-dark-danger",
     emptyBox: "border border-dark-line bg-dark-surface",
     emptyText: "text-on-dark-sub",
     tableWrap: "bg-dark-surface",
@@ -103,7 +90,7 @@ const STYLES: Record<
 };
 
 /**
- * ChartContainer:按 loading > error > isEmpty > 正常 的优先级渲染;
+ * ChartContainer:按 loading > isEmpty > 正常 的优先级渲染;
  * 正常态支持「图表 / 数据表」切换,容器整体以 figure + ariaSummary 暴露给读屏。
  */
 export function ChartContainer({
@@ -111,8 +98,6 @@ export function ChartContainer({
   description,
   height = 280,
   loading = false,
-  error,
-  onRetry,
   isEmpty = false,
   emptyHint,
   ariaSummary,
@@ -123,7 +108,7 @@ export function ChartContainer({
 }: ChartContainerProps) {
   const [view, setView] = useState<"chart" | "table">("chart");
   // 三态互斥:仅正常态展示视图切换
-  const isNormal = !loading && !error && !isEmpty;
+  const isNormal = !loading && !isEmpty;
   const styles = STYLES[context];
 
   return (
@@ -157,31 +142,8 @@ export function ChartContainer({
         />
       )}
 
-      {/* 错误:居中用户向文案 + 重试 */}
-      {!loading && error && (
-        <div
-          style={{ height }}
-          className={cn(
-            "flex flex-col items-center justify-center gap-3 rounded-md px-4 text-center",
-            styles.errorBox,
-          )}
-          role="alert"
-        >
-          <p className={cn("text-sm", styles.errorText)}>{error}</p>
-          {onRetry && (
-            <Button
-              variant={context === "dark" ? "on-dark" : "outline"}
-              size="sm"
-              onClick={onRetry}
-            >
-              重试
-            </Button>
-          )}
-        </div>
-      )}
-
       {/* 空态:引导而非空白坐标轴 */}
-      {!loading && !error && isEmpty && (
+      {!loading && isEmpty && (
         <div
           style={{ height }}
           className={cn(

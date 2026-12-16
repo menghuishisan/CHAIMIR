@@ -1,7 +1,7 @@
 import type {
   SandboxChainRequest, SandboxChainResponse, SandboxCommandToolRunRequest,
   SandboxCommandToolRunResponse, SandboxFileListResponse, SandboxFileReadResponse,
-  SandboxFileSaveResponse, SandboxFileWriteRequest, SandboxInstance,
+  SandboxFileSaveResponse, SandboxFileWriteRequest, SandboxFileWriteResponse, SandboxInstance,
 } from '@chaimir/api-client'
 
 /** 先写入当前编辑；archive 为 true 时再归档。失败或仍有未写入编辑时返回 false。 */
@@ -19,7 +19,7 @@ export interface SandboxWorkspaceApi {
   writeFile(
     instanceId: string,
     data: SandboxFileWriteRequest
-  ): Promise<{ workspace_revision: number }>
+  ): Promise<SandboxFileWriteResponse>
   saveFiles(instanceId: string): Promise<Pick<SandboxFileSaveResponse, 'workspace_revision'>>
   runCommandTool(
     instanceId: string,

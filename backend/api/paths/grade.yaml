@@ -67,7 +67,7 @@
   post:
     tags: [grade]
     summary: 提交课程成绩审核
-    description: 同时要求学校开放教学与成绩模块。可省略semester_id；服务端直接采用课程的规范semester_id，并拒绝与课程学期不一致的显式编号。课程无实际成绩时返回B0002，不创建待审记录；合法零分允许报送。成绩读取失败明确拒绝。
+    description: 同时要求学校开放教学与成绩模块。可省略semester_id；服务端直接采用课程的规范semester_id，并拒绝与课程学期不一致的显式编号，返回 `B0014`。课程无实际成绩时返回B0013，不创建待审记录；合法零分允许报送。成绩读取失败明确拒绝。
     operationId: gradeSubmitReview
     x-chaimir-audience: teacher
     security: [{ bearerAuth: [] }]

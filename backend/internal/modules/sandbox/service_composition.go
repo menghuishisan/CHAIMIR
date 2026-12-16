@@ -14,10 +14,10 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	pkgcrypto "chaimir/pkg/crypto"
 	"chaimir/pkg/jsonvalue"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -43,7 +43,7 @@ func (s *Service) CompileSandboxComposition(ctx context.Context, tenantID int64,
 		if err != nil {
 			return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxInitObjectRefInvalid.WithCause(err)
 		}
-		digest, managed := storage.PublicMaterialInput(ref, tenantID, s.objectStorage.BucketAttach())
+		digest, managed := publicMaterialInput(ref, tenantID, s.objectStorage.BucketAttach())
 		if managed || asset.TargetRuntimeInstance == "" {
 			if digest == "" || digest != asset.ExpectedSHA256 {
 				return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxInitObjectRefInvalid
@@ -61,7 +61,7 @@ func (s *Service) CompileSandboxComposition(ctx context.Context, tenantID int64,
 			dest, ok := saved[ref]
 			if !ok {
 				var err error
-				dest, err = storage.SavePublicMaterial(ctx, s.objectStorage, ref, tenantID, s.objectStorage.BucketAttach(), s.cfg.InitArchiveMaxBytes)
+				dest, err = s.savePublicMaterial(ctx, ref, tenantID)
 				if err != nil {
 					return contracts.SandboxCompositionSnapshot{}, apperr.ErrSandboxInitObjectReadFailed.WithCause(err)
 				}
@@ -104,7 +104,7 @@ func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore,
 	}
 	var snapshot contracts.SandboxCompositionSnapshot
 	err = store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		catalog, err := loadCompositionCatalog(ctx, tx, spec)
+		catalog, err := loadCompositionCatalog(ctx, tx, cfg, spec)
 		if err != nil {
 			return err
 		}
@@ -175,7 +175,11 @@ func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore,
 				ResourceSpec: resourceSpec,
 			})
 		}
-		if err := validatePrivateSidecars(privateSidecarsFromContract(privateSidecars), cfg, workspace.adapter()); err != nil {
+		sidecars, _, err := compilePrivateSidecars(spec.AccessProfile, privateSidecars, workspace, compiledRuntimes)
+		if err != nil {
+			return err
+		}
+		if err := validatePrivateSidecars(sidecars, cfg, workspace.adapter()); err != nil {
 			return err
 		}
 		compiledSnapshots := make([]contracts.CompiledRuntimeSnapshot, 0, len(runtimePlans))
@@ -195,6 +199,9 @@ func compileCompositionSnapshot(ctx context.Context, store PlatformCatalogStore,
 		}
 		closure, err := BuildImageClosure(snapshot)
 		if err != nil {
+			return err
+		}
+		if err := validateCompositionImageAdmission(cfg, closure); err != nil {
 			return err
 		}
 		snapshot.ImageClosure = closure
@@ -271,14 +278,6 @@ func applyCompositionInitAssets(items []contracts.CompositionInitAsset, runtimes
 		if !pkgcrypto.ValidSHA256Hex(item.ExpectedSHA256) {
 			return fmt.Errorf("初始化资产 %s 必须声明有效 SHA-256", name)
 		}
-		if !hasInitAssetSidecar(adapter) {
-			privateSidecar, exists := componentByName(adapter, "private-archive")
-			if !exists {
-				return fmt.Errorf("runtime 实例 %s 缺少受控初始化资产 sidecar 基座", instance)
-			}
-			adapter.InfraSidecars = append(adapter.InfraSidecars, initAssetSidecarFrom(privateSidecar))
-			adapter.InitAssetOps.ExecTarget = initAssetExecTarget(adapter.InitAssetOps.ExecTarget, adapter.PrivateArchiveOps.ExecTarget)
-		}
 		if err := validateInitAssetExecTarget(adapter); err != nil {
 			return fmt.Errorf("runtime 实例 %s 初始化资产执行目标无效: %w", instance, err)
 		}
@@ -292,22 +291,6 @@ func applyCompositionInitAssets(items []contracts.CompositionInitAsset, runtimes
 		runtimes[instance] = adapter
 	}
 	return nil
-}
-
-// initAssetExecTarget derives the fixed init-assets sidecar target from the
-// already materialized runtime Pod name without accepting an arbitrary container.
-func initAssetExecTarget(current, privateArchive string) string {
-	for _, target := range []string{current, privateArchive} {
-		parts := strings.SplitN(strings.TrimSpace(target), "/", 2)
-		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
-			continue
-		}
-		container := strings.TrimSpace(parts[1])
-		if container == "init-assets" || container == "private-archive" {
-			return strings.TrimSpace(parts[0]) + "/init-assets"
-		}
-	}
-	return ""
 }
 
 // validateInitAssetExecTarget enforces that only the dedicated non-student
@@ -325,7 +308,7 @@ func validateInitAssetExecTarget(adapter AdapterSpec) error {
 	return nil
 }
 
-// componentByName 在 runtime 的声明式组件集合中查找可复制的受控 sidecar。
+// componentByName 查找明确声明的协同容器。
 func componentByName(adapter AdapterSpec, name string) (workload.ComponentSpec, bool) {
 	for _, component := range adapter.InfraSidecars {
 		if strings.TrimSpace(component.Name) == name {
@@ -333,38 +316,6 @@ func componentByName(adapter AdapterSpec, name string) (workload.ComponentSpec, 
 		}
 	}
 	return workload.ComponentSpec{}, false
-}
-
-// hasInitAssetSidecar 判断 runtime 是否已有明确的初始化资产执行目标。
-func hasInitAssetSidecar(adapter AdapterSpec) bool {
-	target := strings.TrimSpace(adapter.InitAssetOps.ExecTarget)
-	parts := strings.SplitN(target, "/", 2)
-	if len(parts) != 2 || strings.TrimSpace(parts[1]) != "init-assets" {
-		return false
-	}
-	_, exists := componentByName(adapter, "init-assets")
-	return exists
-}
-
-// initAssetSidecarFrom 复用已锁定的 judge-min 归档 sidecar 镜像,只扩大到公共初始化资产写域。
-func initAssetSidecarFrom(privateSidecar workload.ComponentSpec) workload.ComponentSpec {
-	privateSidecar.Name = "init-assets"
-	privateSidecar.Labels = cloneStringMap(privateSidecar.Labels)
-	privateSidecar.Labels["chaimir.io/student-access"] = "false"
-	privateSidecar.Labels["chaimir.io/sensitivity"] = "runtime-assets"
-	privateSidecar.MountDomains = []string{VolumeDomainRuntimeState, VolumeDomainPublicAssets}
-	privateSidecar.WritableMountDomains = []string{VolumeDomainRuntimeState, VolumeDomainPublicAssets}
-	return privateSidecar
-}
-
-// cloneStringMap 复制字符串映射;nil 返回空映射,写进组合快照时不出现 null。
-func cloneStringMap(values map[string]string) map[string]string {
-	if values == nil {
-		return map[string]string{}
-	}
-	out := make(map[string]string, len(values))
-	maps.Copy(out, values)
-	return out
 }
 
 // validateRuntimeIsolation 只共享工作区,拒绝跨实例的 Pod 或私有卷名称冲突。
@@ -957,14 +908,6 @@ func runtimeParameterComponents(adapter AdapterSpec) ([]workload.ComponentSpec, 
 				return nil, err
 			}
 		}
-		for _, component := range pod.Containers {
-			if podContainerIsReferenceOnly(component) {
-				continue
-			}
-			if err := appendComponent(component); err != nil {
-				return nil, err
-			}
-		}
 	}
 	return components, nil
 }
@@ -990,15 +933,6 @@ func applyRuntimeParameterComponents(adapter *AdapterSpec, components []workload
 		for initIndex := range adapter.Pods[podIndex].InitContainers {
 			if component, ok := byName[adapter.Pods[podIndex].InitContainers[initIndex].Name]; ok {
 				adapter.Pods[podIndex].InitContainers[initIndex] = component
-			}
-		}
-		for containerIndex := range adapter.Pods[podIndex].Containers {
-			container := &adapter.Pods[podIndex].Containers[containerIndex]
-			if podContainerIsReferenceOnly(*container) {
-				continue
-			}
-			if component, ok := byName[container.Name]; ok {
-				*container = component
 			}
 		}
 	}
@@ -1085,7 +1019,38 @@ func compileStartupOrder(spec contracts.SandboxCompositionSpec, refs []contracts
 	return order, nil
 }
 
-// compositionBindingValue 按消费协议生成连接地址;TCP/GRPC 消费者通常需要 host:port,HTTP 消费者需要 URL。
+// 私有执行容器只冻结绑定声明；地址和策略从同一份冻结端点生成，重新编译时不携带上次地址。
+func compilePrivateSidecars(profile contracts.SandboxAccessProfile, specs []contracts.SandboxPrivateSidecarSpec, workspace WorkspaceSpec, runtimes map[string]AdapterSpec) ([]workload.ComponentSpec, []workload.NetworkRuleSpec, error) {
+	items := privateSidecarsFromContract(specs)
+	var rules []workload.NetworkRuleSpec
+	for i, spec := range specs {
+		binding := spec.RuntimeBinding
+		if binding == nil {
+			continue
+		}
+		if profile != contracts.SandboxAccessJudgePrivate {
+			return nil, nil, apperr.ErrSandboxPrivateDomainInvalid
+		}
+		name, err := parseCompositionBinding(binding.ConfigBinding)
+		if err != nil {
+			return nil, nil, err
+		}
+		endpoint, err := resolveCompositionEndpoint(binding.RuntimeInstance, binding.TargetEndpoint, false, "", runtimes, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := validateCompositionProtocol(binding.Protocol, endpoint.Protocol); err != nil {
+			return nil, nil, err
+		}
+		items[i].Env = append(items[i].Env, workload.EnvVarSpec{Name: name, Value: compositionBindingValue(binding.Protocol, endpoint)})
+		if err := validateComponentEnv(items[i]); err != nil {
+			return nil, nil, err
+		}
+		rules = append(rules, workload.NetworkRuleSpec{Name: "private-" + spec.Name, From: workspace.Workload.Pod.Name, To: endpoint.Role, Ports: []workload.NetworkPortRef{{Port: endpoint.ContainerPort, Protocol: endpoint.Protocol}}})
+	}
+	return items, rules, nil
+}
+
 func compositionBindingValue(protocol string, endpoint compositionEndpoint) string {
 	protocol = strings.ToLower(strings.TrimSpace(protocol))
 	address := fmt.Sprintf("%s:%d", endpoint.Service, endpoint.ServicePort)
@@ -1301,16 +1266,6 @@ func setComponentEnv(componentCode, componentName, name, value string, runtimes 
 				if component != nil {
 					break
 				}
-				for containerIndex := range runtime.Pods[podIndex].Containers {
-					candidate := &runtime.Pods[podIndex].Containers[containerIndex]
-					if candidate.Name == componentName {
-						component = candidate
-						break
-					}
-				}
-				if component != nil {
-					break
-				}
 			}
 		}
 		if component == nil {
@@ -1404,9 +1359,6 @@ func MaterializeRuntimeTopology(instance string, adapter AdapterSpec) AdapterSpe
 			adapter.NetworkRules[index].To = replacement
 		}
 	}
-	adapter.WorkspaceOps.ExecTarget = rewriteRuntimeExecTarget(adapter.WorkspaceOps.ExecTarget, podNames)
-	adapter.WorkspaceOps.ScriptExecTarget = rewriteRuntimeExecTarget(adapter.WorkspaceOps.ScriptExecTarget, podNames)
-	adapter.PrivateArchiveOps.ExecTarget = rewriteRuntimeExecTarget(adapter.PrivateArchiveOps.ExecTarget, podNames)
 	adapter.InitAssetOps.ExecTarget = rewriteRuntimeExecTarget(adapter.InitAssetOps.ExecTarget, podNames)
 	adapter.CapabilityCommands.Deploy.ExecTarget = rewriteRuntimeExecTarget(adapter.CapabilityCommands.Deploy.ExecTarget, podNames)
 	adapter.CapabilityCommands.Tx.ExecTarget = rewriteRuntimeExecTarget(adapter.CapabilityCommands.Tx.ExecTarget, podNames)

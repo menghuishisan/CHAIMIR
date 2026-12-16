@@ -13,20 +13,20 @@ import {
   Callout,
   Card,
   DescriptionList,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Icon,
   Pagination,
   Skeleton,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../app/api'
 import { ResourceError } from '../../../components/ResourceState'
-import { SearchBox } from '../../../components/SearchBox'
 import { usePagedResource } from '../../../hooks'
 import { formatDateTime, formatRelativeOccurrence } from '../../../utils/formatters'
 import { courseTypeLabel, teachingDifficultyLabel } from '../../../utils/labels/teaching'
@@ -89,11 +89,9 @@ export function SharedCourseLibrary({ keyword, onSearch }: SharedCourseLibraryPr
               </li>
             ))}
           </ul>
-          <div className="mt-6">
-            <Pagination page={shared.page} pageSize={shared.pageSize} total={shared.total} onPageChange={shared.setPage} />
-          </div>
         </>
       )}
+      <Pagination {...shared.pagination} className="mt-6" />
 
       {previewTarget ? <SharedCourseDrawer course={previewTarget} onClose={() => setPreviewTarget(undefined)} /> : null}
     </>
@@ -129,13 +127,13 @@ function SharedCourseDrawer({ course, onClose }: { course: SharedCourse; onClose
   const [cloned, setCloned] = useState<Course>()
 
   return (
-    <Drawer open onOpenChange={(open) => !open && onClose()}>
-      <DrawerContent>
-        <DrawerHeader>
-          <DrawerTitle>{course.name}</DrawerTitle>
-          <DrawerDescription>克隆会复制章节课时与作业设置,不复制学生、提交与成绩。</DrawerDescription>
-        </DrawerHeader>
-        <DrawerBody className="flex flex-col gap-5">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent variant="right">
+        <DialogHeader>
+          <DialogTitle>{course.name}</DialogTitle>
+          <DialogDescription>克隆会复制章节课时与作业设置,不复制学生、提交与成绩。</DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-5">
           {cloned ? (
             <Callout tone="success" title="已克隆为本校课程草稿">
               <p>
@@ -165,16 +163,16 @@ function SharedCourseDrawer({ course, onClose }: { course: SharedCourse; onClose
               },
             ]}
           />
-        </DrawerBody>
-        <DrawerFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             关闭
           </Button>
           <Button variant="primary" leftIcon={Copy} onClick={() => setCloneOpen(true)}>
             {cloned ? '再克隆一份' : '克隆到本校'}
           </Button>
-        </DrawerFooter>
-      </DrawerContent>
+        </DialogFooter>
+      </DialogContent>
       {cloneOpen ? (
         <CloneCourseModal
           key={course.id}
@@ -186,6 +184,6 @@ function SharedCourseDrawer({ course, onClose }: { course: SharedCourse; onClose
           }}
         />
       ) : null}
-    </Drawer>
+    </Dialog>
   )
 }

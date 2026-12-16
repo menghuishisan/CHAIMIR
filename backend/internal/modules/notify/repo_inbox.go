@@ -35,7 +35,7 @@ func (t *txStore) CreateNotifications(ctx context.Context, records []notificatio
 			Link:       pgtypex.Text(item.Link),
 			SourceRef:  item.SourceRef,
 
-			CreatedAt: timex.RequiredTimestamptz(now),
+			CreatedAt: pgtypex.RequiredTimestamptz(now),
 		})
 		if err != nil {
 			return 0, err
@@ -107,7 +107,7 @@ func (t *txStore) DeleteNotification(ctx context.Context, id, accountID int64) (
 
 // DeleteExpiredNotifications 软删除超过保留期的站内信。
 func (t *txStore) DeleteExpiredNotifications(ctx context.Context, before time.Time) error {
-	return t.q.DeleteExpiredNotifications(ctx, timex.RequiredTimestamptz(before))
+	return t.q.DeleteExpiredNotifications(ctx, pgtypex.RequiredTimestamptz(before))
 }
 
 // ListDisabledPreferenceTypes 查询唯一持久化的用户偏好事实。

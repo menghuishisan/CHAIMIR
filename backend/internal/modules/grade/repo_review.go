@@ -3,13 +3,12 @@ package grade
 
 import (
 	"context"
+	"crypto/rand"
 	"time"
 
 	"chaimir/internal/modules/grade/internal/sqlcgen"
 	"chaimir/internal/platform/pagex"
 	"chaimir/internal/platform/pgtypex"
-	"chaimir/internal/platform/timex"
-	pkgcrypto "chaimir/pkg/crypto"
 )
 
 // CreateGradeReview 创建成绩审核。
@@ -146,11 +145,8 @@ func (t *txStore) CreateGradeLockOutbox(ctx context.Context, review ReviewDTO, l
 
 // ClaimPendingGradeLockOutbox 跨租户领取待发布、失败待重试或卡住超时的锁定事件。
 func (t *txStore) ClaimPendingGradeLockOutbox(ctx context.Context, limit, maxAttempts int32, staleBefore, leaseUntil time.Time) ([]GradeLockOutbox, error) {
-	leaseToken, err := pkgcrypto.RandomToken(48)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := t.q.ClaimPendingGradeLockOutbox(ctx, sqlcgen.ClaimPendingGradeLockOutboxParams{LeaseToken: leaseToken, LeaseUntil: timex.Timestamptz(leaseUntil), StaleBefore: timex.Timestamptz(staleBefore), PageLimit: limit, MaxAttempts: maxAttempts})
+	leaseToken := rand.Text()
+	rows, err := t.q.ClaimPendingGradeLockOutbox(ctx, sqlcgen.ClaimPendingGradeLockOutboxParams{LeaseToken: leaseToken, LeaseUntil: pgtypex.Timestamptz(leaseUntil), StaleBefore: pgtypex.Timestamptz(staleBefore), PageLimit: limit, MaxAttempts: maxAttempts})
 	if err != nil {
 		return nil, err
 	}

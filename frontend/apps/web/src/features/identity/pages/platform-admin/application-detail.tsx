@@ -18,13 +18,13 @@ import {
   DescriptionList,
   FormField,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Skeleton,
@@ -206,7 +206,7 @@ function ApproveModal({ application, onClose, onDone }: ReviewModalProps) {
   const [working, setWorking] = useState(false)
   const [result, setResult] = useState<{ tenant: Tenant; code?: string }>()
 
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     tenantCode: TENANT_CODE_PATTERN.test(tenantCode.trim())
       ? null
       : '用小写字母开头,只含小写字母、数字和连字符,3 到 32 位',
@@ -217,7 +217,7 @@ function ApproveModal({ application, onClose, onDone }: ReviewModalProps) {
   /** submit 通过申请:建学校、开首个管理员、签发激活码 */
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!validate()) return
+    if (!validateSubmit()) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -249,16 +249,16 @@ function ApproveModal({ application, onClose, onDone }: ReviewModalProps) {
   }
 
   return (
-    <Modal open onOpenChange={(open) => !open && !working && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>通过并开通学校</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>通过并开通学校</DialogTitle>
+          <DialogDescription>
             将创建「{application.school_name}」并开通首个学校管理员。开通后不能撤销。
-          </ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField
               label="学校短码"
               htmlFor="approve-code"
@@ -271,7 +271,6 @@ function ApproveModal({ application, onClose, onDone }: ReviewModalProps) {
                 value={tenantCode}
                 placeholder="nanjing-tech"
                 autoComplete="off"
-                invalid={Boolean(errors.tenantCode)}
                 onBlur={() => validate(['tenantCode'])}
                 onChange={(event) => setTenantCode(event.target.value)}
               />
@@ -287,7 +286,6 @@ function ApproveModal({ application, onClose, onDone }: ReviewModalProps) {
                 <Input
                   id="approve-admin"
                   value={adminName}
-                  invalid={Boolean(errors.adminName)}
                   onBlur={() => validate(['adminName'])}
                   onChange={(event) => setAdminName(event.target.value)}
                 />
@@ -303,25 +301,24 @@ function ApproveModal({ application, onClose, onDone }: ReviewModalProps) {
                   id="approve-phone"
                   value={adminPhone}
                   inputMode="numeric"
-                  invalid={Boolean(errors.adminPhone)}
                   onBlur={() => validate(['adminPhone'])}
                   onChange={(event) => setAdminPhone(event.target.value)}
                 />
               </FormField>
             </div>
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" disabled={working} onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" leftIcon={ShieldCheck} loading={working}>
               确认开通
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -350,19 +347,19 @@ function ApprovedResult({
   const [recorded, setRecorded] = useState(false)
 
   return (
-    <Modal open onOpenChange={(open) => !open && recorded && onDone()}>
-      <ModalContent
+    <Dialog open onOpenChange={(open) => !open && recorded && onDone()}>
+      <DialogContent
         size="md"
         onEscapeKeyDown={(event) => !recorded && event.preventDefault()}
         onInteractOutside={(event) => !recorded && event.preventDefault()}
       >
-        <ModalHeader>
-          <ModalTitle>「{application.school_name}」已开通</ModalTitle>
-          <ModalDescription>
+        <DialogHeader>
+          <DialogTitle>「{application.school_name}」已开通</DialogTitle>
+          <DialogDescription>
             把激活码交给这位管理员,本人用激活码设置密码后即可登录。关闭后无法再次查看。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-4">
           <DescriptionList
             dense
             items={[
@@ -389,8 +386,8 @@ function ApprovedResult({
             onCheckedChange={(checked) => setRecorded(checked === true)}
             label="我已记录激活码和管理员信息"
           />
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button
             variant="outline"
             disabled={!recorded}
@@ -401,9 +398,9 @@ function ApprovedResult({
           <Button variant="primary" disabled={!recorded} onClick={onDone}>
             关闭
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -412,14 +409,14 @@ function RejectModal({ application, onClose, onDone }: ReviewModalProps) {
   const [reason, setReason] = useState('')
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     reason: reason.trim() === '' ? '请写下驳回理由,学校需要知道该补什么' : null,
   }))
 
   /** submit 驳回申请 */
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!validate()) return
+    if (!validateSubmit()) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -434,16 +431,16 @@ function RejectModal({ application, onClose, onDone }: ReviewModalProps) {
   }
 
   return (
-    <Modal open onOpenChange={(open) => !open && !working && onClose()}>
-      <ModalContent size="md">
-        <ModalHeader>
-          <ModalTitle>驳回申请</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent size="md">
+        <DialogHeader>
+          <DialogTitle>驳回申请</DialogTitle>
+          <DialogDescription>
             驳回后不会创建学校。理由会留档,学校可以按理由修改后重新提交。
-          </ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField
               label="驳回理由"
               htmlFor="reject-reason"
@@ -455,23 +452,22 @@ function RejectModal({ application, onClose, onDone }: ReviewModalProps) {
                 id="reject-reason"
                 value={reason}
                 rows={4}
-                invalid={Boolean(errors.reason)}
                 onBlur={() => validate(['reason'])}
                 onChange={(event) => setReason(event.target.value)}
               />
             </FormField>
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" disabled={working} onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="danger" loading={working}>
               确认驳回
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }

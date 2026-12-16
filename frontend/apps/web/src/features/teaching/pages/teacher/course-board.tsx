@@ -13,13 +13,13 @@ import {
   IconButton,
   Input,
   ListRow,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Pagination,
   Skeleton,
   Textarea,
@@ -149,17 +149,10 @@ function CourseAnnouncements({ courseId }: CourseBoardProps) {
                 )
               })}
             </ul>
-            <div className="mt-3">
-              <Pagination
-                page={announcements.page}
-                pageSize={announcements.pageSize}
-                total={announcements.total}
-                onPageChange={announcements.setPage}
-              />
-            </div>
           </>
         )}
       </ResourceState>
+      <Pagination {...announcements.pagination} label="课程公告分页" className="mt-3" />
 
       {composeOpen ? (
         <AnnouncementComposeModal
@@ -188,7 +181,7 @@ function AnnouncementComposeModal({ courseId, onClose, onPosted }: AnnouncementC
   const [pinned, setPinned] = useState(false)
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     title: title.trim() ? null : '请输入公告标题',
     content: content.trim() ? null : '请输入公告内容',
   }))
@@ -196,7 +189,7 @@ function AnnouncementComposeModal({ courseId, onClose, onPosted }: AnnouncementC
   /** submit 发布公告 */
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (working || !validate()) return
+    if (working || !validateSubmit()) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -215,21 +208,20 @@ function AnnouncementComposeModal({ courseId, onClose, onPosted }: AnnouncementC
   }
 
   return (
-    <Modal open onOpenChange={(open) => !open && !working && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>发布课程公告</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>发布课程公告</DialogTitle>
+          <DialogDescription>
             发布后学生进入课程就能看到,最新的两条会显示在课程首页右栏。
-          </ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField label="公告标题" htmlFor="announcement-title" required error={errors.title}>
               <Input
                 id="announcement-title"
                 value={title}
-                invalid={Boolean(errors.title)}
                 onBlur={() => validate(['title'])}
                 onChange={(event) => setTitle(event.target.value)}
               />
@@ -245,7 +237,6 @@ function AnnouncementComposeModal({ courseId, onClose, onPosted }: AnnouncementC
                 id="announcement-content"
                 value={content}
                 rows={6}
-                invalid={Boolean(errors.content)}
                 onBlur={() => validate(['content'])}
                 onChange={(event) => setContent(event.target.value)}
               />
@@ -256,17 +247,17 @@ function AnnouncementComposeModal({ courseId, onClose, onPosted }: AnnouncementC
               onCheckedChange={(checked) => setPinned(checked === true)}
             />
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" disabled={working} onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" leftIcon={Send} loading={working}>
               发布公告
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }

@@ -5,16 +5,17 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
 	"chaimir/internal/platform/config"
 	"chaimir/internal/platform/eventbus"
 	"chaimir/internal/platform/storage"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
 )
 
@@ -35,8 +36,8 @@ type Service struct {
 	store          Store
 	ids            snowflake.Generator
 	audit          audit.Writer
-	roles          roleReader
-	teaching       contracts.TeachingReadService
+	roles          contracts.AccountDirectory
+	teaching       contracts.TeachingGradeReadService
 	bus            eventbus.Bus
 	storage        objectStorage
 	files          fileService
@@ -49,8 +50,8 @@ type ServiceDeps struct {
 	Store          Store
 	IDs            snowflake.Generator
 	Audit          audit.Writer
-	Roles          roleReader
-	Teaching       contracts.TeachingReadService
+	Roles          contracts.AccountDirectory
+	Teaching       contracts.TeachingGradeReadService
 	Bus            eventbus.Bus
 	Storage        objectStorage
 	FileService    fileService
@@ -78,35 +79,28 @@ func NewService(deps ServiceDeps) (*Service, error) {
 }
 
 func (s *Service) canReadStudent(ctx context.Context, accountID int64) (bool, error) {
-	for _, role := range []string{contracts.RoleTeacher, contracts.RoleSchoolAdmin} {
-		has, err := s.roles.HasRole(ctx, accountID, role)
-		if err != nil {
-			return false, apperr.ErrGradeForbidden.WithCause(err)
-		}
-		if has {
-			return true, nil
-		}
+	roles, err := s.roles.AccountRoles(ctx, accountID)
+	if err != nil {
+		return false, apperr.ErrGradeForbidden.WithCause(err)
 	}
-	return false, nil
+	return slices.Contains(roles, contracts.RoleTeacher) || slices.Contains(roles, contracts.RoleSchoolAdmin), nil
 }
 
 func (s *Service) gradeActorRole(ctx context.Context, accountID int64) (int16, error) {
-	if has, err := s.roles.HasRole(ctx, accountID, contracts.RoleSchoolAdmin); err != nil {
+	roles, err := s.roles.AccountRoles(ctx, accountID)
+	if err != nil {
 		return 0, apperr.ErrGradeForbidden.WithCause(err)
-	} else if has {
+	}
+	switch {
+	case slices.Contains(roles, contracts.RoleSchoolAdmin):
 		return contracts.RoleNumSchoolAdmin, nil
-	}
-	if has, err := s.roles.HasRole(ctx, accountID, contracts.RoleTeacher); err != nil {
-		return 0, apperr.ErrGradeForbidden.WithCause(err)
-	} else if has {
+	case slices.Contains(roles, contracts.RoleTeacher):
 		return contracts.RoleNumTeacher, nil
-	}
-	if has, err := s.roles.HasRole(ctx, accountID, contracts.RoleStudent); err != nil {
-		return 0, apperr.ErrGradeForbidden.WithCause(err)
-	} else if has {
+	case slices.Contains(roles, contracts.RoleStudent):
 		return contracts.RoleNumStudent, nil
+	default:
+		return 0, apperr.ErrGradeForbidden
 	}
-	return 0, apperr.ErrGradeForbidden
 }
 
 func (s *Service) requireStudent(ctx context.Context) (tenant.Identity, error) {
@@ -114,22 +108,22 @@ func (s *Service) requireStudent(ctx context.Context) (tenant.Identity, error) {
 	if err != nil {
 		return tenant.Identity{}, err
 	}
-	has, err := s.roles.HasRole(ctx, id.AccountID, contracts.RoleStudent)
+	roles, err := s.roles.AccountRoles(ctx, id.AccountID)
 	if err != nil {
 		return tenant.Identity{}, apperr.ErrGradeForbidden.WithCause(err)
 	}
-	if !has {
+	if !slices.Contains(roles, contracts.RoleStudent) {
 		return tenant.Identity{}, apperr.ErrGradeForbidden
 	}
 	return id, nil
 }
 
 func (s *Service) isSchoolAdmin(ctx context.Context, accountID int64) (bool, error) {
-	has, err := s.roles.HasRole(ctx, accountID, contracts.RoleSchoolAdmin)
+	roles, err := s.roles.AccountRoles(ctx, accountID)
 	if err != nil {
 		return false, apperr.ErrGradeForbidden.WithCause(err)
 	}
-	return has, nil
+	return slices.Contains(roles, contracts.RoleSchoolAdmin), nil
 }
 
 func (s *Service) normalizeStudentOrSchoolAdmin(ctx context.Context, studentID int64) (tenant.Identity, error) {
@@ -143,20 +137,14 @@ func (s *Service) normalizeStudentOrSchoolAdmin(ctx context.Context, studentID i
 	if studentID <= 0 {
 		return tenant.Identity{}, apperr.ErrGradeForbidden
 	}
-	if studentID == id.AccountID {
-		hasStudent, err := s.roles.HasRole(ctx, id.AccountID, contracts.RoleStudent)
-		if err != nil {
-			return tenant.Identity{}, apperr.ErrGradeForbidden.WithCause(err)
-		}
-		if hasStudent {
-			return id, nil
-		}
-	}
-	hasAdmin, err := s.isSchoolAdmin(ctx, id.AccountID)
+	roles, err := s.roles.AccountRoles(ctx, id.AccountID)
 	if err != nil {
-		return tenant.Identity{}, err
+		return tenant.Identity{}, apperr.ErrGradeForbidden.WithCause(err)
 	}
-	if !hasAdmin {
+	if studentID == id.AccountID && slices.Contains(roles, contracts.RoleStudent) {
+		return id, nil
+	}
+	if !slices.Contains(roles, contracts.RoleSchoolAdmin) {
 		return tenant.Identity{}, apperr.ErrGradeForbidden
 	}
 	return id, nil
@@ -193,11 +181,11 @@ func (s *Service) requireSchoolAdmin(ctx context.Context) (tenant.Identity, erro
 	if err != nil {
 		return tenant.Identity{}, err
 	}
-	has, err := s.roles.HasRole(ctx, id.AccountID, contracts.RoleSchoolAdmin)
+	roles, err := s.roles.AccountRoles(ctx, id.AccountID)
 	if err != nil {
 		return tenant.Identity{}, apperr.ErrGradeForbidden.WithCause(err)
 	}
-	if !has {
+	if !slices.Contains(roles, contracts.RoleSchoolAdmin) {
 		return tenant.Identity{}, apperr.ErrGradeForbidden
 	}
 	return id, nil

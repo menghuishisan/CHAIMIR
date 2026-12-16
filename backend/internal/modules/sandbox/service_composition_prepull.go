@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/prepull"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/workload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 	"chaimir/pkg/logging"
 )
@@ -66,7 +66,7 @@ func (s *Service) prepullComposition(ctx context.Context, digest string, systemA
 			return apperr.ErrSandboxImageAttestationInvalid.WithCause(err)
 		}
 		existing, err := tx.GetCompositionPrepullForUpdate(ctx, target.Key, digest)
-		if err != nil && !db.IsNoRows(err) {
+		if err != nil && !storeerr.IsMissing(err) {
 			return err
 		}
 		if err == nil {
@@ -87,7 +87,7 @@ func (s *Service) prepullComposition(ctx context.Context, digest string, systemA
 		}
 		attempt, err = tx.StartCompositionPrepull(ctx, target.Key, digest, attemptID, detail, time.Now().Add(-budget))
 		// 首次并发插入由唯一键和条件写入仲裁，不用不存在的证明行充当锁。
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			attempt, err = tx.GetCompositionPrepullForUpdate(ctx, target.Key, digest)
 			joined = err == nil
 		}
@@ -316,7 +316,7 @@ func (s *Service) GetCompositionPrepull(ctx context.Context, digest string) (Pre
 		attempt, err = tx.GetCompositionPrepullForUpdate(ctx, target.Key, digest)
 		return err
 	}); err != nil {
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return PrepullResponse{CompositionDigest: digest, TargetKey: target.Key, PrepullStatus: ImagePrepullPending}, nil
 		}
 		return PrepullResponse{}, apperr.ErrSandboxImagePrepullFailed.WithCause(err)

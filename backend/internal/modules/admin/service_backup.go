@@ -7,27 +7,18 @@ import (
 	"strings"
 
 	"chaimir/internal/platform/pagex"
-	"chaimir/pkg/snowflake"
 )
 
 // BackupRecorder 是受控运维任务写入 M9 备份结果的窄服务入口。
-// 组合根只依赖该入口,不直接装配或调用 M9 repo。
 type BackupRecorder struct {
 	store Store
-	ids   snowflake.Generator
 }
 
-// NewBackupRecorder 构造 cron 可用的备份结果服务。
-func NewBackupRecorder(store Store, ids snowflake.Generator) (*BackupRecorder, error) {
-	if store == nil || ids == nil {
-		return nil, fmt.Errorf("备份记录服务依赖不完整")
-	}
-	return &BackupRecorder{store: store, ids: ids}, nil
-}
+func NewBackupRecorder(store Store) *BackupRecorder { return &BackupRecorder{store: store} }
 
 // RecordResult 在 M9 自有平台事务中记录一次备份结果。
-func (s *BackupRecorder) RecordResult(ctx context.Context, req BackupRecordCreate) error {
-	if s == nil || s.store == nil || s.ids == nil || req.SizeBytes < 0 || req.StartedAt.IsZero() || req.FinishedAt.IsZero() || req.FinishedAt.Before(req.StartedAt) {
+func (s *BackupRecorder) RecordResult(ctx context.Context, runID int64, req BackupRecordCreate) error {
+	if s == nil || s.store == nil || runID <= 0 || req.SizeBytes < 0 || req.StartedAt.IsZero() || req.FinishedAt.IsZero() || req.FinishedAt.Before(req.StartedAt) {
 		return fmt.Errorf("备份记录请求不完整")
 	}
 	switch req.Status {
@@ -43,7 +34,7 @@ func (s *BackupRecorder) RecordResult(ctx context.Context, req BackupRecordCreat
 		return fmt.Errorf("备份结果状态无效")
 	}
 	return s.store.PlatformTx(ctx, func(ctx context.Context, tx TxStore) error {
-		_, err := tx.CreateBackupRecord(ctx, s.ids.Generate(), req)
+		_, err := tx.CreateBackupRecord(ctx, runID, req)
 		return err
 	})
 }

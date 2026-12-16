@@ -1,6 +1,8 @@
 // contracts 定义跨模块身份角色的字符串编码、数据库枚举与双向映射。
 package contracts
 
+import "slices"
+
 const (
 	// RoleNumPlatformAdmin 表示 platform_admin 的数据库/审计枚举值。
 	RoleNumPlatformAdmin int16 = 1
@@ -23,34 +25,25 @@ const (
 	RoleStudent = "student"
 )
 
+var roleCodes = [...]string{
+	RoleNumPlatformAdmin: RolePlatformAdmin,
+	RoleNumSchoolAdmin:   RoleSchoolAdmin,
+	RoleNumTeacher:       RoleTeacher,
+	RoleNumStudent:       RoleStudent,
+}
+
 // RoleCode 把数据库角色枚举转成跨模块稳定字符串。
 func RoleCode(role int16) string {
-	switch role {
-	case RoleNumPlatformAdmin:
-		return RolePlatformAdmin
-	case RoleNumSchoolAdmin:
-		return RoleSchoolAdmin
-	case RoleNumTeacher:
-		return RoleTeacher
-	case RoleNumStudent:
-		return RoleStudent
-	default:
+	if role <= 0 || int(role) >= len(roleCodes) {
 		return "unknown"
 	}
+	return roleCodes[role]
 }
 
 // RoleNumber 把跨模块稳定字符串转成数据库角色枚举。
 func RoleNumber(role string) (int16, bool) {
-	switch role {
-	case RolePlatformAdmin:
-		return RoleNumPlatformAdmin, true
-	case RoleSchoolAdmin:
-		return RoleNumSchoolAdmin, true
-	case RoleTeacher:
-		return RoleNumTeacher, true
-	case RoleStudent:
-		return RoleNumStudent, true
-	default:
-		return 0, false
+	if n := slices.Index(roleCodes[:], role); n > 0 {
+		return int16(n), true
 	}
+	return 0, false
 }

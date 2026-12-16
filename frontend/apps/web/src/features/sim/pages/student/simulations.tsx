@@ -22,23 +22,23 @@ import {
   Card,
   FormField,
   Icon,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   Pagination,
   SegmentedControl,
   Select,
   Skeleton,
+  SearchBox,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceError, ResourceState } from '../../../../components/ResourceState'
-import { SearchBox } from '../../../../components/SearchBox'
 import { useAsyncResource, usePagedResource, useUrlState } from '../../../../hooks'
 import { facetGroup, facetSum } from '../../../../utils/facets'
 import { formatDate } from '../../../../utils/formatters'
@@ -147,11 +147,9 @@ export default function StudentSimulationsPage() {
               </li>
             ))}
           </ul>
-          <div className="mt-6">
-            <Pagination page={packages.page} pageSize={packages.pageSize} total={packages.total} onPageChange={packages.setPage} />
-          </div>
         </>
       )}
+      <Pagination {...packages.pagination} className="mt-6" />
 
       {versionPickerCode ? (
         <VersionPickerModal code={versionPickerCode} onClose={() => setVersionPickerCode(undefined)} />
@@ -225,13 +223,13 @@ function VersionPickerModal({ code, onClose }: VersionPickerModalProps) {
   )
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>选择场景版本</ModalTitle>
-          <ModalDescription>不同版本的推演内容可能不同。如果课程指定了版本,请按老师的要求选择。</ModalDescription>
-        </ModalHeader>
-        <ModalBody>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>选择场景版本</DialogTitle>
+          <DialogDescription>不同版本的推演内容可能不同。如果课程指定了版本,请按老师的要求选择。</DialogDescription>
+        </DialogHeader>
+        <DialogBody>
           <ResourceState
             resource={versions}
             emptyIcon={Layers}
@@ -249,8 +247,8 @@ function VersionPickerModal({ code, onClose }: VersionPickerModalProps) {
               )
             }
           </ResourceState>
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
@@ -261,8 +259,8 @@ function VersionPickerModal({ code, onClose }: VersionPickerModalProps) {
           >
             进入推演
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

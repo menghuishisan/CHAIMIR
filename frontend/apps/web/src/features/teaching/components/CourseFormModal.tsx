@@ -1,4 +1,5 @@
 import { useCallback, useId, useMemo, useState } from 'react'
+import { ResourceRetry } from '../../../components/ResourceState'
 import {
   CourseType,
   TeachingDifficulty,
@@ -8,13 +9,13 @@ import {
 } from '@chaimir/api-client'
 import {
   Button,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Callout,
   CoverImage,
   FormField,
@@ -31,11 +32,24 @@ import {
   teachingDifficultyLabel,
 } from '../../../utils/labels/teaching'
 import { userFacingErrorMessage } from '../../../utils/userFacingError'
-import { parseDateInput, toDateTimeInputValue } from '../../../utils/dateInput'
-import { ImageUploadField, readImageDataUrl } from '../../../components/ImageUploadField'
+import { localDateInputRange, toDateInputValue } from '../../../utils/dateInput'
+import { ImageUploadField } from '../../../components/ImageUploadField'
 import { courseTypeCover } from '../coursePresentation'
 import { COURSE_TYPES, TEACHING_DIFFICULTIES } from '../options'
 import { useCourseCoverSrc } from '../useCourseCoverSrc'
+
+function readImageDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result)
+      else reject(new Error('Image preview is unavailable'))
+    }
+    reader.onerror = () => reject(reader.error ?? new Error('read failed'))
+    reader.onabort = () => reject(new Error('Image preview was canceled'))
+    reader.readAsDataURL(file)
+  })
+}
 
 const WEEKDAYS = [
   { value: '1', label: '周一' },
@@ -71,17 +85,18 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
   const currentSemesterId = semesters.data?.find((semester) => semester.is_current)?.id
   const semesterId = semesterChoice ?? course?.semester_id ?? (editing ? '' : currentSemesterId ?? '')
   const semesterOptions = useMemo(
-    () => (semesters.data ?? []).map((semester) => ({ value: semester.id, label: semester.name })),
-    [semesters.data],
+    () => semesters.data?.map((semester) => ({ value: semester.id, label: semester.name })) ??
+      (course ? [{ value: course.semester_id, label: course.semester }] : []),
+    [course, semesters.data],
   )
   const semestersReady = semesters.status === 'success' || semesters.status === 'empty'
-  const selectedSemester = semesters.data?.find((semester) => semester.id === semesterId)
+  const selectedSemester = semesterOptions.find((semester) => semester.value === semesterId)
   const [credits, setCredits] = useState(String(course?.credits ?? '2'))
   const [schedule, setSchedule] = useState<CourseScheduleSlot[]>(() =>
     course?.schedule.map((slot) => ({ ...slot })) ?? [],
   )
-  const [startAt, setStartAt] = useState(toDateTimeInputValue(course?.start_at).slice(0, 10))
-  const [endAt, setEndAt] = useState(toDateTimeInputValue(course?.end_at).slice(0, 10))
+  const [startAt, setStartAt] = useState(toDateInputValue(course?.start_at))
+  const [endAt, setEndAt] = useState(toDateInputValue(course?.end_at))
   const [coverRef, setCoverRef] = useState(course?.cover_ref ?? '')
   const [coverPreview, setCoverPreview] = useState('')
   // 编辑已有封面时换一次投放授权用于预览;本次刚选的图优先,清空后两者都不显示。
@@ -92,8 +107,10 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
   const [submitting, setSubmitting] = useState(false)
   const [coverBusy, setCoverBusy] = useState(false)
   const busy = submitting || coverBusy
+  const startTime = localDateInputRange(startAt)?.start
+  const endTime = localDateInputRange(endAt)?.end
 
-  const { errors, validate } = useFormValidation(useCallback(() => {
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(useCallback(() => {
     const next: Record<string, string | null> = {
       name: name.trim() === '' ? '请输入课程名称' : null,
       semester: selectedSemester ? null : '请选择学校已登记的学期',
@@ -104,22 +121,22 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
         slot.period.trim() === '' || Array.from(slot.period.trim()).length > 64 ||
         Array.from(slot.room?.trim() ?? '').length > 128,
       ) ? '请为每个时段填写上课时间，时间说明最多 64 字，地点最多 128 字' : null,
-      startAt: !parseDateInput(startAt) ? '请选择有效的开课日期' : null,
+      startAt: !startTime ? '请选择有效的开课日期' : null,
       endAt:
-        !parseDateInput(endAt)
+        !endTime
           ? '请选择有效的结课日期'
           : startAt !== '' && endAt < startAt
             ? '结课日期不能早于开课日期'
             : null,
     }
     return next
-  }, [credits, endAt, name, schedule, selectedSemester, startAt]))
+  }, [credits, endAt, endTime, name, schedule, selectedSemester, startAt, startTime]))
 
   const submit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
       if (busy) return
-      if (!validate()) return
+      if (!validateSubmit() || !selectedSemester || !startTime || !endTime) return
 
       setSubmitting(true)
       setFormError(undefined)
@@ -128,15 +145,15 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
         description: description.trim(),
         type: Number(type) as CourseType,
         difficulty: Number(difficulty) as TeachingDifficulty,
-        semester_id: selectedSemester?.id ?? '',
+        semester_id: selectedSemester.value,
         credits: Number(credits),
         schedule: schedule.map((slot) => ({
           weekday: slot.weekday,
           period: slot.period.trim(),
           room: slot.room?.trim() || undefined,
         })),
-        start_at: new Date(`${startAt}T00:00:00`).toISOString(),
-        end_at: new Date(`${endAt}T23:59:59.999`).toISOString(),
+        start_at: startTime,
+        end_at: endTime,
         // 留空即不设封面:传空串会把「没设过」和「设了个空值」混成一种状态
         cover_ref: coverRef === '' ? undefined : coverRef,
       }
@@ -162,14 +179,14 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
       description,
       difficulty,
       editing,
-      endAt,
+      endTime,
       name,
       onSaved,
       schedule,
       selectedSemester,
-      startAt,
+      startTime,
       type,
-      validate,
+      validateSubmit,
     ],
   )
 
@@ -187,28 +204,27 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
   )
 
   return (
-    <Drawer
+    <Dialog
       open
       onOpenChange={(open) => {
         if (!open && !busy) onClose()
       }}
     >
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>{editing ? '编辑课程' : '新建课程'}</DrawerTitle>
-          <DrawerDescription>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑课程' : '新建课程'}</DialogTitle>
+          <DialogDescription>
             {editing
               ? '修改课程基础信息。已发布课程的部分字段可能受后端状态限制。'
               : '新建后为草稿状态,补齐章节课时再发布给学生。'}
-          </DrawerDescription>
-        </DrawerHeader>
-        <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
-          <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
+          <DialogBody className="flex flex-col gap-4">
             <FormField label="课程名称" htmlFor={`${fieldId}-name`} required error={errors.name}>
               <Input
                 id={`${fieldId}-name`}
                 value={name}
-                invalid={Boolean(errors.name)}
                 onChange={(event) => setName(event.target.value)}
                 onBlur={() => validate(['name'])}
               />
@@ -238,31 +254,32 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
-              <FormField
-                label="学期"
-                htmlFor={`${fieldId}-semester`}
-                required
-                error={errors.semester}
-                helper={semesters.status === 'error'
-                  ? '读取学校学期失败，请关闭并重新打开课程表单后重试'
-                  : semestersReady
-                    ? '课程使用学校登记的统一学期，成绩按该学期归档'
-                    : '正在读取学校登记的学期'}
-              >
-                <Select
-                  id={`${fieldId}-semester`}
-                  options={semesterOptions}
-                  value={semesterId}
-                  placeholder={semesters.status === 'empty' ? '请先登记学期' : '请选择学期'}
-                  disabled={busy || !semestersReady || semesterOptions.length === 0}
-                  invalid={Boolean(errors.semester)}
-                  onValueChange={setSemesterChoice}
-                  onBlur={() => validate(['semester'])}
-                />
+              <div className="flex flex-col gap-1.5">
+                <FormField
+                  label="学期"
+                  htmlFor={`${fieldId}-semester`}
+                  required
+                  error={errors.semester}
+                  helper={semesters.status === 'error'
+                    ? '读取学校学期失败，可重新读取后选择其他学期'
+                    : semestersReady
+                      ? '课程使用学校登记的统一学期，成绩按该学期归档'
+                      : '正在读取学校登记的学期'}
+                >
+                  <Select
+                    id={`${fieldId}-semester`}
+                    options={semesterOptions}
+                    value={semesterId}
+                    placeholder={semesters.status === 'empty' ? '请先登记学期' : '请选择学期'}
+                    disabled={busy || !semestersReady || semesterOptions.length === 0}
+                    onValueChange={setSemesterChoice}
+                    onBlur={() => validate(['semester'])}
+                  />
+                </FormField>
                 {semesters.status === 'error' ? (
-                  <Button variant="ghost" size="sm" onClick={semesters.reload}>重新读取学期</Button>
+                  <ResourceRetry resource={semesters} variant="ghost" size="sm">重新读取学期</ResourceRetry>
                 ) : null}
-              </FormField>
+              </div>
               <FormField label="学分" htmlFor={`${fieldId}-credits`} required error={errors.credits}>
                 <Input
                   id={`${fieldId}-credits`}
@@ -271,7 +288,6 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
                   max="99"
                   step="any"
                   value={credits}
-                  invalid={Boolean(errors.credits)}
                   onChange={(event) => setCredits(event.target.value)}
                 />
               </FormField>
@@ -324,7 +340,6 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
                   id={`${fieldId}-start`}
                   type="date"
                   value={startAt}
-                  invalid={Boolean(errors.startAt)}
                   onChange={(event) => setStartAt(event.target.value)}
                 />
               </FormField>
@@ -333,7 +348,6 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
                   id={`${fieldId}-end`}
                   type="date"
                   value={endAt}
-                  invalid={Boolean(errors.endAt)}
                   onChange={(event) => setEndAt(event.target.value)}
                 />
               </FormField>
@@ -341,11 +355,9 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
 
             <FormField
               label="课程封面"
-              htmlFor={`${fieldId}-cover`}
               helper="留空时按课程形式自动配一张。"
             >
               <ImageUploadField
-                inputId={`${fieldId}-cover`}
                 hasImage={coverRef !== ''}
                 failureMessage="封面这次没有更新成功,请稍后重试。"
                 disabled={submitting}
@@ -374,17 +386,17 @@ export function CourseFormModal({ course, onClose, onSaved }: CourseFormModalPro
             </FormField>
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </DrawerBody>
-          <DrawerFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose} disabled={busy}>
               取消
             </Button>
-            <Button type="submit" variant="primary" loading={submitting} disabled={coverBusy}>
+            <Button type="submit" variant="primary" loading={submitting} disabled={coverBusy || (!semestersReady && !selectedSemester)}>
               {editing ? '保存修改' : '创建课程'}
             </Button>
-          </DrawerFooter>
+          </DialogFooter>
         </form>
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }

@@ -7,12 +7,10 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/pagex"
-
-	"chaimir/internal/platform/ws"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
@@ -133,8 +131,8 @@ func (s *Service) RejudgeTaskForUser(ctx context.Context, tenantID, accountID, t
 	})
 }
 
-// RejudgeBySourceRef 按来源标识批量重判已完成或失败任务。
-func (s *Service) RejudgeBySourceRef(ctx context.Context, tenantID int64, sourceRef string) error {
+// rejudgeBySourceRef 按来源标识批量重判已完成或失败任务。
+func (s *Service) rejudgeBySourceRef(ctx context.Context, tenantID int64, sourceRef string) error {
 	sourceRef = strings.TrimSpace(sourceRef)
 	if tenantID <= 0 || !auth.ValidSourceRef(sourceRef) {
 		return apperr.ErrJudgeSubmitInvalid
@@ -327,19 +325,4 @@ func progressMessage(status int16) string {
 	default:
 		return "判题任务等待执行"
 	}
-}
-
-// bindProgressConn 把 WebSocket 连接绑定到账号并订阅任务进度。
-func (s *Service) bindProgressConn(ctx context.Context, conn *ws.Conn, tenantID, accountID, taskID int64) error {
-	topic, initial, err := s.ProgressSubscription(ctx, tenantID, accountID, taskID)
-	if err != nil {
-		return err
-	}
-	if err := conn.BindSession(ctx, ws.SessionKey{TenantID: tenantID, AccountID: accountID}); err != nil {
-		return apperr.ErrJudgeTaskStateInvalid.WithCause(err)
-	}
-	if err := s.wsHub.Subscribe(conn, topic); err != nil {
-		return apperr.ErrJudgeTaskStateInvalid.WithCause(err)
-	}
-	return conn.SendJSON(ws.TopicMessage[ProgressMessage]{Topic: topic, Payload: initial})
 }

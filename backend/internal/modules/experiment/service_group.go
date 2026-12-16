@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
+	"chaimir/internal/platform/storeerr"
 )
 
 // CreateGroup 创建实验协作小组。
@@ -88,7 +88,7 @@ func (s *Service) UpsertGroupMember(ctx context.Context, groupID int64, req Upse
 			return apperr.ErrExperimentGroupFull
 		}
 		activeInstance, instanceErr := tx.GetActiveGroupInstance(ctx, id.TenantID, currentGroup.ExperimentID, groupID)
-		if instanceErr != nil && !db.IsNoRows(instanceErr) {
+		if instanceErr != nil && !storeerr.IsMissing(instanceErr) {
 			return instanceErr
 		}
 		if _, err := tx.UpsertGroupMember(ctx, GroupMember{TenantID: id.TenantID, GroupID: groupID, StudentID: req.StudentID.Int64(), Role: req.Role}); err != nil {
@@ -117,11 +117,11 @@ func (s *Service) UpsertGroupMember(ctx context.Context, groupID int64, req Upse
 // ensureStudentAccount 校验编组目标账号属于当前租户且具备学生角色。
 // 成员表只保存账号编号，入口必须先经过 identity 契约，避免把教师、管理员或跨租户账号写入小组。
 func (s *Service) ensureStudentAccount(ctx context.Context, accountID int64) error {
-	ok, err := s.roles.HasRole(ctx, accountID, contracts.RoleStudent)
+	roles, err := s.roles.AccountRoles(ctx, accountID)
 	if err != nil {
 		return apperr.ErrExperimentGroupInvalid.WithCause(err)
 	}
-	if !ok {
+	if !slices.Contains(roles, contracts.RoleStudent) {
 		return apperr.ErrExperimentGroupInvalid
 	}
 	return nil
@@ -151,7 +151,7 @@ func (s *Service) RemoveGroupMember(ctx context.Context, groupID, studentID int6
 			return err
 		}
 		currentInstance, err := tx.GetEntryInstance(ctx, id.TenantID, currentGroup.ExperimentID, 0, groupID)
-		if err != nil && !db.IsNoRows(err) {
+		if err != nil && !storeerr.IsMissing(err) {
 			return err
 		}
 		if err == nil {
@@ -297,7 +297,7 @@ func (s *Service) GetGroup(ctx context.Context, groupID int64) (GroupDTO, error)
 			shared = &inst
 			return nil
 		}
-		if db.IsNoRows(err) {
+		if storeerr.IsMissing(err) {
 			return nil
 		}
 		return err

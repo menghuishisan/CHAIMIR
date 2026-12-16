@@ -4,12 +4,11 @@
 
 import { lazy } from 'react'
 import { Navigate, Route, Routes } from 'react-router'
-import { MainLayout } from '../../layouts/main/MainLayout'
+import { RoleLayout } from '../RoleLayout'
+import { TaskCenterButton } from '../../features/transfer/components/TaskCenterButton'
 import { RoleNotFoundPage } from '../../components/StatusPages'
 import { teacherNavigation } from './teacherNavigation'
-import { useSession } from '../../components/RoleGuard/session'
 import { TenantModuleGuard } from '../../components/RoleGuard/TenantModuleGuard'
-import { availableRoleNavigation } from '../../layouts/main/navigation'
 
 /* 日常页:按侧栏入口与其深页组织,路径只存在于本打包块 */
 const TeacherCoursesPage = lazy(() => import('../../features/teaching/pages/teacher/courses'))
@@ -56,52 +55,52 @@ const ProfilePage = lazy(() => import('../../features/identity/pages/profile/pro
  * 因此这些路径只存在于本块,不会进入入口包。
  */
 export default function TeacherSection() {
-  const { me } = useSession()
-  const navigation = availableRoleNavigation(teacherNavigation, me.enabled_modules)
   return (
     <TenantModuleGuard config={teacherNavigation}>
-      <Routes>
-        <Route element={<MainLayout config={navigation} />}>
-          {/* 区根落到侧栏第一个功能页(FE-5:无仪表盘落地页) */}
-          <Route index element={<Navigate to={navigation.homePath} replace />} />
+      {(navigation) => (
+        <Routes>
+          <Route element={<RoleLayout config={navigation} taskCenter={<TaskCenterButton tasksPath="/teacher/tasks" />} />}>
+            {/* 区根落到侧栏第一个功能页(FE-5:无仪表盘落地页) */}
+            <Route index element={<Navigate to={navigation.homePath} replace />} />
 
-          <Route path="courses" element={<TeacherCoursesPage />} />
-          <Route path="courses/:courseId" element={<TeacherCourseDetailPage />} />
-          <Route path="grading" element={<TeacherGradingPage />} />
+            <Route path="courses" element={<TeacherCoursesPage />} />
+            <Route path="courses/:courseId" element={<TeacherCourseDetailPage />} />
+            <Route path="grading" element={<TeacherGradingPage />} />
 
-          {/* 实验编排向导:新建与继续编排是同一页面,按 experimentId 分叉 */}
-          <Route path="experiments" element={<TeacherExperimentsPage />} />
-          <Route path="experiments/new" element={<TeacherExperimentWizardPage />} />
-          <Route path="experiments/:experimentId" element={<TeacherExperimentWizardPage />} />
-          {/* 报告批改与小组编排是实验的下游动作,按实验进入 */}
-          <Route
-            path="experiments/:experimentId/reports"
-            element={<TeacherExperimentReportsPage />}
-          />
+            {/* 实验编排向导:新建与继续编排是同一页面,按 experimentId 分叉 */}
+            <Route path="experiments" element={<TeacherExperimentsPage />} />
+            <Route path="experiments/new" element={<TeacherExperimentWizardPage />} />
+            <Route path="experiments/:experimentId" element={<TeacherExperimentWizardPage />} />
+            {/* 报告批改与小组编排是实验的下游动作,按实验进入 */}
+            <Route
+              path="experiments/:experimentId/reports"
+              element={<TeacherExperimentReportsPage />}
+            />
 
-          <Route path="contests" element={<TeacherContestsPage />} />
-          {/* 赛事深页:赛题编排 + 防作弊审查 + 归档榜单 */}
-          <Route path="contests/:contestId" element={<TeacherContestDetailPage />} />
-          {/* 漏洞题工坊:漏洞源维护与漏洞题转化,从赛事组织进入 */}
-          <Route path="vuln-workshop" element={<TeacherVulnWorkshopPage />} />
-          <Route path="monitoring" element={<TeacherMonitoringPage />} />
+            <Route path="contests" element={<TeacherContestsPage />} />
+            {/* 赛事深页:赛题编排 + 防作弊审查 + 归档榜单 */}
+            <Route path="contests/:contestId" element={<TeacherContestDetailPage />} />
+            {/* 漏洞题工坊:漏洞源维护与漏洞题转化,从赛事组织进入 */}
+            <Route path="vuln-workshop" element={<TeacherVulnWorkshopPage />} />
+            <Route path="monitoring" element={<TeacherMonitoringPage />} />
 
-          <Route path="questions" element={<TeacherQuestionsPage />} />
-          <Route path="exams" element={<TeacherExamsPage />} />
-          <Route path="simulations" element={<TeacherSimulationsPage />} />
-          <Route path="shared" element={<TeacherSharedLibraryPage />} />
+            <Route path="questions" element={<TeacherQuestionsPage />} />
+            <Route path="exams" element={<TeacherExamsPage />} />
+            <Route path="simulations" element={<TeacherSimulationsPage />} />
+            <Route path="shared" element={<TeacherSharedLibraryPage />} />
 
-          <Route path="grades" element={<TeacherGradesPage />} />
-          <Route path="organization" element={<TeacherOrganizationPage />} />
+            <Route path="grades" element={<TeacherGradesPage />} />
+            <Route path="organization" element={<TeacherOrganizationPage />} />
 
-          {/* 顶栏派生的三条共享路径(壳层按 pathPrefix 推导,必须在此注册) */}
-          <Route path="notifications" element={<NotificationInboxPage />} />
-          <Route path="tasks" element={<TransferTasksPage />} />
-          <Route path="profile" element={<ProfilePage canChangePhone />} />
+            {/* 顶栏入口 */}
+            <Route path="notifications" element={<NotificationInboxPage />} />
+            <Route path="tasks" element={<TransferTasksPage />} />
+            <Route path="profile" element={<ProfilePage canChangePhone />} />
 
-          <Route path="*" element={<RoleNotFoundPage homePath={navigation.homePath} />} />
-        </Route>
-      </Routes>
+            <Route path="*" element={<RoleNotFoundPage homePath={navigation.homePath} />} />
+          </Route>
+        </Routes>
+      )}
     </TenantModuleGuard>
   )
 }

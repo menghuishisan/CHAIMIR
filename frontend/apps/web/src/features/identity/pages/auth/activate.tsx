@@ -3,6 +3,7 @@
 // 激活码格式与有效期由服务端校验(明文只进 service 比对,不落库),前端不复刻校验规则,
 // 只做「必填 + 密码强度」的就近校验。服务端激活接口不签发会话,成功后引导回登录页。
 
+import { AUTH_PATHS } from '../../../../utils/roleRouting'
 import React, { useCallback, useId, useState } from 'react'
 import { ArrowLeft } from 'lucide-react'
 import { api } from '../../../../app/api'
@@ -13,7 +14,6 @@ import {
   AuthFormError,
   AuthFormBrand,
   AuthHeading,
-  AuthPanel,
   AuthPrimaryLink,
   AuthQuietLink,
   AuthSubmit,
@@ -30,7 +30,7 @@ export default function ActivatePage() {
   const [activationCode, setActivationCode] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     code: requiredError(activationCode, '请输入激活码'),
     password: passwordRuleError(password, '密码'),
     confirm: confirmPasswordError(confirmPassword, password, '密码'),
@@ -43,7 +43,7 @@ export default function ActivatePage() {
   const handleSubmit = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault()
-      if (!validate()) return
+      if (!validateSubmit()) return
 
       setSubmitting(true)
       setFormError(null)
@@ -56,23 +56,23 @@ export default function ActivatePage() {
         setSubmitting(false)
       }
     },
-    [activationCode, password, validate],
+    [activationCode, password, validateSubmit],
   )
 
   if (done) {
     return (
-      <AuthPanel>
+      <>
         <AuthSuccess title="账号已激活" description="现在可以用刚设置的密码登录平台。">
-          <AuthPrimaryLink to="/auth/login">用新密码登录</AuthPrimaryLink>
+          <AuthPrimaryLink to={AUTH_PATHS.schoolLogin}>用新密码登录</AuthPrimaryLink>
         </AuthSuccess>
-      </AuthPanel>
+      </>
     )
   }
 
   return (
-    <AuthPanel>
+    <>
       <AuthFormBrand />
-      <form className="w-full max-w-sm" onSubmit={handleSubmit} noValidate>
+      <form ref={validationRef} className="w-full max-w-sm" onSubmit={handleSubmit} noValidate>
         <AuthHeading title="激活账号" description="用学校下发的激活码开通账号,并设置登录密码。" />
 
         <AuthTextField
@@ -114,10 +114,10 @@ export default function ActivatePage() {
 
         <AuthSubmit loading={submitting}>立即激活</AuthSubmit>
 
-        <AuthQuietLink to="/auth/login" icon={ArrowLeft}>
+        <AuthQuietLink to={AUTH_PATHS.schoolLogin} icon={ArrowLeft}>
           返回登录
         </AuthQuietLink>
       </form>
-    </AuthPanel>
+    </>
   )
 }

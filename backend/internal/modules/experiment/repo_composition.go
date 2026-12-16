@@ -5,9 +5,9 @@ import (
 	"fmt"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/modules/experiment/internal/sqlcgen"
 	"chaimir/internal/platform/jsonx"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/jsonvalue"
 )
 
@@ -98,7 +98,7 @@ func (tx *txStore) loadExperiments(ctx context.Context, rows []sqlcgen.Experimen
 		}
 		for _, env := range stored[i].Envs {
 			snapshot, ok := snapshots[row.TenantID][env.CompositionDigest]
-			if !ok {
+			if !ok || !isExperimentComposition(snapshot) {
 				return nil, apperr.ErrExperimentInvalid
 			}
 			components.Envs = append(components.Envs, EnvComponent{ID: snapshot.Spec.ID, CompositionSnapshot: snapshot, InitCodeRef: env.InitCodeRef, InitScriptRef: env.InitScriptRef, KeepAlive: env.KeepAlive, SnapshotEnabled: env.SnapshotEnabled, KeepAliveMinutes: env.KeepAliveMinutes, SnapshotRetentionMinutes: env.SnapshotRetentionMinutes})

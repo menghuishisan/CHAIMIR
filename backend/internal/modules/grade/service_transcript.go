@@ -6,12 +6,12 @@ import (
 	"context"
 	"errors"
 
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 )
 
 const (
@@ -76,7 +76,7 @@ func (s *Service) GenerateTranscript(ctx context.Context, req TranscriptRequest)
 		return nil
 	})
 	if err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error { return s.storage.Delete(ctx, plan.Bucket, plan.Key) })
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, storeerr.ErrCommitOutcomeUnknown), func(ctx context.Context) error { return s.storage.Delete(ctx, plan.Bucket, plan.Key) })
 		return TranscriptDTO{}, mapGradeTranscriptErr(err)
 	}
 	return out, nil
@@ -171,7 +171,7 @@ func mapGradeTranscriptErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, ok := apperr.As(err); ok {
+	if _, ok := errors.AsType[*apperr.Error](err); ok {
 		return err
 	}
 	return apperr.ErrGradeTranscriptFailed.WithCause(err)

@@ -1,26 +1,19 @@
 // 内置包的公开分享和租户内归档共用只读回放；只执行记录中的事件。
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LoaderCircle, TriangleAlert } from 'lucide-react'
-import { Badge, Button, useReducedMotion } from '@chaimir/ui'
+import { Badge, useReducedMotion } from '@chaimir/ui'
 import { SimWorkerClient } from '@chaimir/sim-sdk'
 import type { RuntimeSnapshot, SimInitParams, SimPackageDescriptor } from '@chaimir/sim-sdk'
 import type { SimReplay } from '@chaimir/api-client'
-import { AppStatusScreen } from '../../../components/AppStatusScreen'
+import { ImmersiveStatusScreen } from '../../../layouts/immersive/ImmersiveStatusScreen'
 import { errorDiagnostics } from '../../../utils/userFacingError'
 import { moveCommand, replayMoves } from '../replayMoves'
 import { useSimPlayback } from '../playback'
 import { SimPlaybackControls } from './SimPlaybackControls'
 import { SimRuntimeWorkbench } from './SimRuntimeWorkbench'
 
-interface SimReplayRuntimeProps {
-  replay: SimReplay
-  title: string
-  onExit: () => void
-  action?: ReactNode
-}
-
 /** SimReplayRuntime 按记录播放内置包，公开与校内回放共用同一组控制。 */
-export function SimReplayRuntime({ replay, title, onExit, action }: SimReplayRuntimeProps) {
+export function SimReplayRuntime({ replay }: { replay: SimReplay }) {
   const reducedMotion = useReducedMotion()
   const moves = useMemo(() => replayMoves(replay.actions), [replay.actions])
   const [client, setClient] = useState<SimWorkerClient>()
@@ -94,28 +87,23 @@ export function SimReplayRuntime({ replay, title, onExit, action }: SimReplayRun
 
   if (error && !snapshot) {
     return (
-      <AppStatusScreen
+      <ImmersiveStatusScreen
         icon={TriangleAlert}
         tone="danger"
         title="这段推演没能打开"
         description={error}
-        fullScreen={false}
-        actions={<Button variant="on-dark" onClick={onExit}>退出回放</Button>}
       />
     )
   }
   if (!descriptor || !snapshot) {
-    return <AppStatusScreen icon={LoaderCircle} spinning title="正在准备回放" fullScreen={false} />
+    return <ImmersiveStatusScreen icon={LoaderCircle} spinning title="正在准备回放" />
   }
   return (
     <SimRuntimeWorkbench
-      title={title}
       version={replay.version}
       descriptor={descriptor}
       snapshot={snapshot}
-      onExit={onExit}
       titleExtra={<Badge onDark tone="neutral">只读回放</Badge>}
-      action={action}
       footer={
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2">
           <div className="flex min-w-0 flex-col">

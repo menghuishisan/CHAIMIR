@@ -12,14 +12,12 @@ import {
   PageScaffold,
   Skeleton,
   toast,
-  useReducedMotion,
-  type AutosaveState,
 } from '@chaimir/ui'
 import { api } from '../../../../app/api'
 import { ResourceState } from '../../../../components/ResourceState'
 import { UnsavedChangesGuard } from '../../../../components/UnsavedChangesGuard'
 import {
-  useActiveAnchor,
+  useAnchorNavigation,
   useAsyncResource,
   usePageLocation,
   locationLabel,
@@ -41,6 +39,7 @@ import { AnswerSheet } from '../../components/assignment/AnswerSheet'
 import {
   AssignmentActionBar,
   AssignmentClosedBar,
+  type AssignmentAutosaveState,
 } from '../../components/assignment/AssignmentActionBar'
 import {
   QuestionCard,
@@ -232,7 +231,7 @@ function AssignmentForm({
   const [answers, setAnswers] = useState<AnswerMap>(
     localDraftNeedsRestore && !restoreLocal ? serverAnswers : initialAnswers
   )
-  const [autosaveState, setAutosaveState] = useState<AutosaveState>(
+  const [autosaveState, setAutosaveState] = useState<AssignmentAutosaveState>(
     restoreLocal ? 'saving' : 'idle'
   )
   const [savedAt, setSavedAt] = useState<Date | undefined>(
@@ -417,25 +416,16 @@ function AssignmentForm({
     [answers, detail.items, savedAnswers]
   )
 
-  const anchorIds = useMemo(
-    () => detail.items.map((item) => questionAnchorId(assignmentItemKey(item))),
+  const anchors = useMemo(
+    () => detail.items.map((item) => {
+      const itemId = assignmentItemKey(item)
+      return { itemId, id: questionAnchorId(itemId), focusId: questionHeadingId(itemId) }
+    }),
     [detail.items]
   )
-  const [currentAnchor, setCurrentAnchor] = useActiveAnchor(anchorIds)
-  const currentItem = detail.items.find((item) => questionAnchorId(assignmentItemKey(item)) === currentAnchor)
-  const currentId = currentItem ? assignmentItemKey(currentItem) : undefined
-  const reducedMotion = useReducedMotion()
-  const jumpTo = useCallback(
-    (itemId: string) => {
-      const anchor = questionAnchorId(itemId)
-      setCurrentAnchor(anchor)
-      document
-        .getElementById(anchor)
-        ?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' })
-      document.getElementById(questionHeadingId(itemId))?.focus({ preventScroll: true })
-    },
-    [reducedMotion, setCurrentAnchor]
-  )
+  const { activeId, onSelect } = useAnchorNavigation(anchors)
+  const currentId = anchors.find((anchor) => anchor.id === activeId)?.itemId
+  const jumpTo = (itemId: string) => onSelect(questionAnchorId(itemId))
 
   const resultsHref = `/student/courses/${courseId}/assignments/${assignmentId}/submissions`
   const attemptsText =

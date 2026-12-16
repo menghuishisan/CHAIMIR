@@ -47,30 +47,24 @@ const editing = [
 ]
 
 export async function createCodeEditor(container: HTMLElement, options: EditorMountOptions): Promise<DisposableHandle> {
+  options.signal?.throwIfAborted()
+  const language = await editorLanguage(options.path, options.onServiceError)
+  options.signal?.throwIfAborted()
   const document = editorDocument(options.value)
-  const language = await editorLanguage(options.path, options.signal)
-  try {
-    options.signal?.throwIfAborted()
-    const view = new EditorView({
-      parent: container,
-      state: EditorState.create({
-        doc: document.doc,
-        extensions: [
-          editing, theme, language.extensions,
-          EditorState.readOnly.of(options.readOnly ?? false),
-          EditorView.editable.of(!options.readOnly),
-          EditorView.contentAttributes.of({ 'aria-label': options.path, tabindex: '0' }),
-          EditorView.updateListener.of(update => {
-            if (update.docChanged) options.onChange?.(document.serialize(update.state.doc))
-          }),
-        ],
-      }),
-    })
-    return { dispose() {
-      try { view.destroy() } finally { language.dispose?.() }
-    } }
-  } catch (error) {
-    language.dispose?.()
-    throw error
-  }
+  const view = new EditorView({
+    parent: container,
+    state: EditorState.create({
+      doc: document.doc,
+      extensions: [
+        editing, theme, language, document.extensions,
+        EditorState.readOnly.of(options.readOnly ?? false),
+        EditorView.editable.of(!options.readOnly),
+        EditorView.contentAttributes.of({ 'aria-label': options.path, tabindex: '0' }),
+        EditorView.updateListener.of(update => {
+          if (update.docChanged) options.onChange?.(document.serialize(update.state))
+        }),
+      ],
+    }),
+  })
+  return { dispose: () => view.destroy() }
 }

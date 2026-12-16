@@ -11,7 +11,7 @@ import (
 	"time"
 	"uuid"
 
-	"chaimir/pkg/apperr"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/pkg/logging"
 )
 
@@ -50,84 +50,134 @@ func WithRenewal(ctx context.Context, leaseDuration time.Duration, renew func(co
 	if ctx == nil || renew == nil || run == nil || leaseDuration < time.Second {
 		return false, false, fmt.Errorf("续租执行缺少上下文、回调或有效租约时长")
 	}
-	confirm := func(ctx context.Context, until time.Time) (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		if !time.Now().Before(until) {
-			return false, context.DeadlineExceeded
-		}
-		callCtx, cancel := context.WithDeadline(ctx, until)
-		defer cancel()
-		renewed, err := renew(callCtx)
-		if err == nil {
-			err = callCtx.Err()
-		}
-		if err == nil && !time.Now().Before(until) {
-			err = context.DeadlineExceeded
-		}
-		return renewed, err
-	}
-	confirmedAt := time.Now()
-	leaseUntil := confirmedAt.Add(leaseDuration)
-	renewed, err := confirm(ctx, leaseUntil)
+	startedAt := time.Now()
+	renewed, err := confirm(ctx, startedAt.Add(leaseDuration), nil, renew)
 	if err != nil || !renewed {
 		return false, false, err
 	}
-	workCtx, cancelWork := context.WithCancel(ctx)
-	renewCtx, cancelRenew := context.WithCancel(ctx)
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	var renewalErr error
-	go func() {
-		defer close(done)
-		interval := min(leaseDuration/3, 30*time.Second)
-		timer := time.NewTimer(max(time.Until(confirmedAt.Add(interval)), 0))
+	schedule := renewalSchedule{ttl: leaseDuration, interval: min(leaseDuration/3, 30*time.Second)}
+	workErr, renewalErr := schedule.run(ctx, ctx, startedAt, renew, run)
+	if renewalErr != nil {
+		return true, true, errors.Join(renewalErr, workErr)
+	}
+	if workErr == nil {
+		workErr = ctx.Err()
+	}
+	return true, false, workErr
+}
+
+// WithObtainedLease 保护已经取得的互斥租约。父请求取消后仍为清理续租，释放由持有者负责。
+func WithObtainedLease(ctx context.Context, startedAt time.Time, ttl time.Duration, refresh func(context.Context) error, run func(context.Context) error) error {
+	if ctx == nil || refresh == nil || run == nil || ttl < 3*time.Millisecond {
+		return fmt.Errorf("执行租约参数不完整")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !time.Now().Before(startedAt.Add(ttl)) {
+		return context.DeadlineExceeded
+	}
+	schedule := renewalSchedule{ttl: ttl, requestLimit: ttl / 3}
+	workErr, renewalErr := schedule.run(ctx, context.WithoutCancel(ctx), startedAt, func(ctx context.Context) (bool, error) {
+		err := refresh(ctx)
+		return err == nil, err
+	}, run)
+	if renewalErr != nil {
+		return errors.Join(workErr, fmt.Errorf("执行租约续期失败: %w", renewalErr))
+	}
+	return workErr
+}
+
+// confirm 在到期时直接取消工作，驱动退出或清理可能晚于这一时刻。
+func confirm(ctx context.Context, until time.Time, cancelWork context.CancelCauseFunc, renew func(context.Context) (bool, error)) (bool, error) {
+	call, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	if err := call.Err(); err != nil {
+		return false, err
+	}
+	if cancelWork != nil {
+		stop := context.AfterFunc(call, func() {
+			if call.Err() == context.DeadlineExceeded {
+				cancelWork(context.DeadlineExceeded)
+			}
+		})
+		defer stop()
+	}
+	ok, err := renew(call)
+	// 工作结束先取消续租时，丢弃随后到达的结果。超时先发生则保留驱动错误。
+	switch call.Err() {
+	case context.Canceled:
+		if cancelWork != nil {
+			return false, context.Canceled
+		}
+		if err == nil {
+			err = context.Canceled
+		}
+	case context.DeadlineExceeded:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			err = errors.Join(context.DeadlineExceeded, err)
+		}
+	default:
+		if !time.Now().Before(until) {
+			err = errors.Join(context.DeadlineExceeded, err)
+		}
+	}
+	return ok, err
+}
+
+type renewalSchedule struct {
+	ttl          time.Duration
+	interval     time.Duration // 零表示按剩余租期的三分之一调度。
+	requestLimit time.Duration // 零表示只受当前租期约束。
+}
+
+func (s renewalSchedule) run(ctx, parent context.Context, start time.Time, renew func(context.Context) (bool, error), run func(context.Context) error) (workErr, renewalErr error) {
+	work, cancelWork := context.WithCancelCause(ctx)
+	heartbeat, stop := context.WithCancel(parent)
+	var running sync.WaitGroup
+	running.Go(func() {
+		delay := func() time.Duration {
+			if s.interval > 0 {
+				return time.Until(start.Add(s.interval))
+			}
+			return time.Until(start.Add(s.ttl)) / 3
+		}
+		timer := time.NewTimer(delay())
 		defer timer.Stop()
 		for {
 			select {
-			case <-renewCtx.Done():
+			case <-heartbeat.Done():
 				return
 			case <-timer.C:
-				if renewCtx.Err() != nil {
-					return
-				}
-				requestedAt := time.Now()
-				renewed, err := confirm(renewCtx, leaseUntil)
-				select {
-				case <-stop:
-					return
-				case <-ctx.Done():
-					return
-				default:
-				}
-				if err == nil && renewed {
-					leaseUntil = requestedAt.Add(leaseDuration)
-					timer.Reset(max(time.Until(requestedAt.Add(interval)), 0))
-					continue
-				}
+			}
+			requestedAt := time.Now()
+			until := start.Add(s.ttl)
+			if s.requestLimit > 0 && requestedAt.Add(s.requestLimit).Before(until) {
+				until = requestedAt.Add(s.requestLimit)
+			}
+			ok, err := confirm(heartbeat, until, cancelWork, renew)
+			if parent.Err() != nil || (heartbeat.Err() != nil && err == context.Canceled) {
+				return
+			}
+			if err != nil || !ok {
 				if err == nil {
 					err = fmt.Errorf("租约已过期或被其他 worker 接管")
 				}
 				renewalErr = err
-				cancelWork()
+				cancelWork(err)
 				return
 			}
+			start = requestedAt
+			timer.Reset(delay())
 		}
-	}()
+	})
 	defer func() {
-		close(stop)
-		cancelRenew()
-		<-done
-		cancelWork()
-		leaseLost = renewalErr != nil
-		if leaseLost {
-			resultErr = errors.Join(renewalErr, resultErr)
-		} else if resultErr == nil {
-			resultErr = ctx.Err()
-		}
+		stop()
+		running.Wait()
+		cancelWork(nil)
 	}()
-	return true, false, run(workCtx)
+	workErr = run(work)
+	return
 }
 
 func run(ctx context.Context, task Task) {

@@ -13,13 +13,13 @@ import {
   Checkbox,
   FormField,
   Input,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerDescription,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   SegmentedControl,
   Select,
   Textarea,
@@ -29,7 +29,7 @@ import { api } from '../../../app/api'
 import { useFormValidation } from '../../../hooks/useFormValidation'
 import { vulnLevelLabel, vulnSourceTypeLabel } from '../../../utils/labels/contest'
 import { userFacingErrorMessage } from '../../../utils/userFacingError'
-import { parseHttpUrl } from '../../../utils/validators'
+import { parseHttpUrl } from '../../../utils/browserUrl'
 import { VULN_LEVELS, VULN_SOURCE_METHODS, VULN_SOURCE_TYPES } from '../options'
 import { readString } from '../jsonReaders'
 import {
@@ -89,7 +89,7 @@ export function VulnSourceFormModal({
 
   const requestFields = parseVulnSourceRequestFields(headers, body, timeoutSeconds)
   const endpointUrl = parseHttpUrl(endpoint)
-  const { errors, validate } = useFormValidation(() => {
+  const { errors, validateSubmit, validationRef } = useFormValidation(() => {
     const next: Record<string, string | null> = {
       ...requestFields.errors,
       name: name.trim() === '' ? '请输入来源名称' : [...name.trim()].length > 128 ? '来源名称不能超过 128 个字' : null,
@@ -103,7 +103,7 @@ export function VulnSourceFormModal({
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (submitting || !validate() || !endpointUrl) return
+    if (submitting || !validateSubmit() || !endpointUrl) return
 
     const payload: VulnSourceRequest = {
       id: source?.id,
@@ -147,22 +147,21 @@ export function VulnSourceFormModal({
   }
 
   return (
-    <Drawer open onOpenChange={(open) => !open && onClose()}>
-      <DrawerContent size="wide">
-        <DrawerHeader>
-          <DrawerTitle>{editing ? '修改漏洞来源' : '添加漏洞来源'}</DrawerTitle>
-          <DrawerDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent variant="right" size="wide">
+        <DialogHeader>
+          <DialogTitle>{editing ? '修改漏洞来源' : '添加漏洞来源'}</DialogTitle>
+          <DialogDescription>
             来源是一个返回漏洞案例列表的接口，可按来源要求填写访问凭证。字段映射指定要读取的信息。
             {global ? '这里维护的是全平台共享的来源,所有学校都能从它同步案例。' : ''}
-          </DrawerDescription>
-        </DrawerHeader>
-        <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
-          <DrawerBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
+          <DialogBody className="flex flex-col gap-4">
             <FormField label="来源名称" htmlFor={`${fieldId}-name`} required error={errors.name}>
               <Input
                 id={`${fieldId}-name`}
                 value={name}
-                invalid={Boolean(errors.name)}
                 onChange={(event) => setName(event.target.value)}
               />
             </FormField>
@@ -208,13 +207,12 @@ export function VulnSourceFormModal({
                 id={`${fieldId}-endpoint`}
                 value={endpoint}
                 placeholder="https://example.org/api/vulnerabilities"
-                invalid={Boolean(errors.endpoint)}
                 onChange={(event) => setEndpoint(event.target.value)}
               />
             </FormField>
 
             <div className="grid gap-4 sm:grid-cols-3">
-              <FormField label="获取方式" required>
+              <FormField group label="获取方式" required>
                 <SegmentedControl
                   aria-label="获取方式"
                   size="sm"
@@ -236,7 +234,6 @@ export function VulnSourceFormModal({
                   max={VULN_SOURCE_TIMEOUT_MAX}
                   step={1}
                   value={timeoutSeconds}
-                  invalid={Boolean(errors.timeoutSeconds)}
                   onChange={(event) => setTimeoutSeconds(event.target.value)}
                 />
               </FormField>
@@ -263,7 +260,6 @@ export function VulnSourceFormModal({
               <Textarea
                 id={`${fieldId}-headers`}
                 value={headers}
-                invalid={Boolean(errors.headers)}
                 onChange={(event) => setHeaders(event.target.value)}
                 autoComplete="off"
                 spellCheck={false}
@@ -279,7 +275,6 @@ export function VulnSourceFormModal({
               <Textarea
                 id={`${fieldId}-body`}
                 value={body}
-                invalid={Boolean(errors.body)}
                 onChange={(event) => setBody(event.target.value)}
                 autoComplete="off"
                 spellCheck={false}
@@ -308,7 +303,6 @@ export function VulnSourceFormModal({
                     id={`${fieldId}-map-ref`}
                     value={mapping.externalRef}
                     placeholder="填写案例编号所在字段"
-                    invalid={Boolean(errors.externalRef)}
                     onChange={(event) =>
                       patchMapping(setMapping, { externalRef: event.target.value })
                     }
@@ -324,7 +318,6 @@ export function VulnSourceFormModal({
                     id={`${fieldId}-map-title`}
                     value={mapping.title}
                     placeholder="填写标题所在字段"
-                    invalid={Boolean(errors.title)}
                     onChange={(event) => patchMapping(setMapping, { title: event.target.value })}
                   />
                 </FormField>
@@ -341,7 +334,6 @@ export function VulnSourceFormModal({
                   id={`${fieldId}-map-body`}
                   value={mapping.draftBody}
                   placeholder="填写题目正文所在字段"
-                  invalid={Boolean(errors.draftBody)}
                   onChange={(event) => patchMapping(setMapping, { draftBody: event.target.value })}
                 />
               </FormField>
@@ -389,18 +381,18 @@ export function VulnSourceFormModal({
             ) : null}
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </DrawerBody>
-          <DrawerFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={submitting}>
               {editing ? '保存配置' : '添加来源'}
             </Button>
-          </DrawerFooter>
+          </DialogFooter>
         </form>
-      </DrawerContent>
-    </Drawer>
+      </DialogContent>
+    </Dialog>
   )
 }
 

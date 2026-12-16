@@ -8,9 +8,8 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "dev": "tsc --watch --noEmit",
     "build:container": "tsc -p tsconfig.container.json",
-    "type-check": "tsc --noEmit"
+    "type-check": "tsc"
   },
   "devDependencies": {
     "typescript": "catalog:"

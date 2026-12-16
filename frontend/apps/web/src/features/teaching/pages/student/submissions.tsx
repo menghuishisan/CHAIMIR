@@ -69,7 +69,8 @@ export default function StudentSubmissionsPage() {
   // 最新一次单独取(后端按提交时间倒序,第一页第一条):历史列表翻页时它不变
   const latest = useAsyncResource(
     () => api.teaching.getSubmissions(assignmentId, { page: 1, size: 1 }),
-    [assignmentId]
+    [assignmentId],
+    (page) => page.total === 0
   )
   const latestSubmission = latest.data?.list[0]
 
@@ -173,14 +174,7 @@ export default function StudentSubmissionsPage() {
           </h2>
           <DataPanel
             label="历次提交"
-            footer={
-              <Pagination
-                page={submissions.page}
-                pageSize={submissions.pageSize}
-                total={submissions.total}
-                onPageChange={submissions.setPage}
-              />
-            }
+            footer={<Pagination {...submissions.pagination} />}
           >
             <ResourceState
               resource={submissions}

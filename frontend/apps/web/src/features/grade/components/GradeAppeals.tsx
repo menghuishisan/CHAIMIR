@@ -1,7 +1,7 @@
 // 教师与校管共用申诉队列和处理表单；权限由服务端核验。
 
 import { useCallback, useState, type ReactNode } from 'react'
-import { ChevronLeft, CircleCheck, CircleX, RefreshCw, Scale } from 'lucide-react'
+import { CircleCheck, CircleX, RefreshCw, Scale } from 'lucide-react'
 import {
   GradeAppealStatus,
   type GradeAppeal,
@@ -10,19 +10,19 @@ import {
 import {
   Button,
   Callout,
-  cn,
   DataPanel,
   DescriptionList,
   FormField,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Pagination,
   QueueDetailLayout,
+  ReviewQueueList,
   SegmentedControl,
   Select,
   Skeleton,
@@ -101,7 +101,6 @@ export function GradeAppeals({ scope }: GradeAppealsProps) {
   const selected = list.find((item) => item.id === selectedId) ?? list[0]
   const selectedIndex = selected ? list.findIndex((item) => item.id === selected.id) : -1
 
-  // 上下方向键切条、处理完进下一条待处理:四处审阅队列共用同一套规则(useReviewQueue)
   const queue = useReviewQueue({
     items: list,
     currentId: selected?.id,
@@ -126,30 +125,13 @@ export function GradeAppeals({ scope }: GradeAppealsProps) {
 
       <QueueDetailLayout
         view={mobileView}
-        detailHeader={
-          selected ? (
-            <div className="flex items-center gap-2">
-              <Button variant="ghost" size="sm" leftIcon={ChevronLeft} onClick={() => setMobileView('queue')}>
-                返回队列
-              </Button>
-              <span className="text-sm text-ink-sub tabular-nums">
-                第 {selectedIndex + 1} 条 / 共 {appeals.total ?? '—'} 条
-              </span>
-            </div>
-          ) : undefined
-        }
+        onBack={() => setMobileView('queue')}
+        position={selected ? { index: selectedIndex, pagination: appeals.pagination } : undefined}
         queue={
           <DataPanel
             label="申诉队列"
             className="min-h-0 flex-1"
-            footer={
-              <Pagination
-                page={appeals.page}
-                pageSize={appeals.pageSize}
-                total={appeals.total}
-                onPageChange={appeals.setPage}
-              />
-            }
+            footer={<Pagination {...appeals.pagination} />}
           >
             <ResourceState
               resource={appeals}
@@ -161,47 +143,31 @@ export function GradeAppeals({ scope }: GradeAppealsProps) {
               skeleton={<Skeleton variant="line" lines={5} />}
             >
               {(page) => (
-                <div
-                  role="listbox"
-                  aria-label="申诉队列"
-                  aria-activedescendant={selected ? `appeal-${selected.id}` : undefined}
-                  tabIndex={0}
-                  onKeyDown={queue.onListKeyDown}
-                  className="focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
-                >
-                  {page.list.map((appeal) => {
-                    const isActive = appeal.id === selected?.id
-                    return (
-                      <div
-                        key={appeal.id}
-                        id={`appeal-${appeal.id}`}
-                        role="option"
-                        aria-selected={isActive}
-                        onClick={() => {
-                          setSelectedId(appeal.id)
-                          setMobileView('detail')
-                        }}
-                        className={cn(
-                          'cursor-pointer border-t border-line px-4 py-3 first:border-t-0',
-                          isActive ? 'bg-primary-soft' : 'hover:bg-surface-hover',
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="flex min-w-0 text-sm">{studentLabel(appeal)}</span>
-                          <StatusIndicator
-                            tone={gradeAppealStatusTone(appeal.status)}
-                            label={gradeAppealStatusLabel(appeal.status)}
-                          />
-                        </div>
-                        <p className="mt-1 truncate text-xs text-ink-sub" title={formatDateTime(appeal.created_at)}>
-                          {appeal.course_name ?? '已删除的课程'} · {formatRelativeOccurrence(appeal.created_at)}
-                        </p>
-                        <p className="mt-1 line-clamp-1 text-xs text-ink-sub">{appeal.reason}</p>
-                      </div>
-                    )
-                  })}
-                  <p className="hidden border-t border-line px-4 py-2 text-xs text-ink-sub lg:block">↑↓ 切换条目</p>
-                </div>
+                <ReviewQueueList
+                  label="申诉队列"
+                  items={page.list}
+                  getId={(appeal) => appeal.id}
+                  selectedId={selected?.id}
+                  onOpen={(id) => {
+                    setSelectedId(id)
+                    setMobileView('detail')
+                  }}
+                  renderItem={(appeal) => (
+                    <>
+                      <span className="flex items-center justify-between gap-2">
+                        <span className="flex min-w-0 text-sm">{studentLabel(appeal)}</span>
+                        <StatusIndicator
+                          tone={gradeAppealStatusTone(appeal.status)}
+                          label={gradeAppealStatusLabel(appeal.status)}
+                        />
+                      </span>
+                      <span className="mt-1 block truncate text-xs text-ink-sub" title={formatDateTime(appeal.created_at)}>
+                        {appeal.course_name ?? '已删除的课程'} · {formatRelativeOccurrence(appeal.created_at)}
+                      </span>
+                      <span className="mt-1 line-clamp-1 text-xs text-ink-sub">{appeal.reason}</span>
+                    </>
+                  )}
+                />
               )}
             </ResourceState>
           </DataPanel>
@@ -268,7 +234,7 @@ function AppealDetailPane({
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState<AppealDecision>()
   const isPending = appeal.status === GradeAppealStatus.PENDING
-  const { errors, validate } = useFormValidation(useCallback(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(useCallback(() => ({
     comment: comment.trim() ? null : '请写下处理说明,学生会看到这段话',
   }), [comment]), appeal.id)
   // 当前课程成绩经 M6 读取，教师不读取学生的跨课程学业记录。
@@ -283,7 +249,7 @@ function AppealDetailPane({
 
   const submit = useCallback(
     async (decision: AppealDecision) => {
-      if (working || !validate()) return
+      if (working || !validateSubmit()) return
       setFormError(undefined)
       setWorking(decision)
       try {
@@ -303,11 +269,11 @@ function AppealDetailPane({
         setWorking(undefined)
       }
     },
-    [appeal.id, comment, onHandled, validate, working],
+    [appeal.id, comment, onHandled, validateSubmit, working],
   )
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4 rounded-lg bg-surface p-5 shadow-xs">
+    <div ref={validationRef} className="flex min-h-0 flex-1 flex-col gap-4 rounded-lg bg-surface p-5 shadow-xs">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h3 className="flex text-md font-semibold">{student}</h3>
@@ -372,7 +338,6 @@ function AppealDetailPane({
               id={`appeal-comment-${appeal.id}`}
               value={comment}
               rows={4}
-              invalid={Boolean(errors.comment)}
               onBlur={() => void validate(['comment'])}
               onChange={(event) => setComment(event.target.value)}
             />
@@ -430,7 +395,7 @@ function RecomputeModal({ appeal, courseName, onClose, onDone }: RecomputeModalP
   const [working, setWorking] = useState(false)
 
   const semesters = useAsyncResource(() => api.grade.listSemesters(), [])
-  const { errors, validate } = useFormValidation(useCallback(() => {
+  const { errors, validateSubmit, validationRef } = useFormValidation(useCallback(() => {
     if (!semesterId) return { semester: '请选择要重算的学期' }
     if (semesters.status === 'success' && !semesters.data?.some((semester) => semester.id === semesterId)) {
       return { semester: '请选择当前学校已登记的学期' }
@@ -440,7 +405,7 @@ function RecomputeModal({ appeal, courseName, onClose, onDone }: RecomputeModalP
 
   const submit = useCallback(async () => {
     // 学期列表是提交前置;加载失败或旧选择已失效时不得沿用缓存发起重算。
-    if (working || semesters.status !== 'success' || !validate()) return
+    if (working || semesters.status !== 'success' || !validateSubmit()) return
     setFormError(undefined)
     setWorking(true)
     try {
@@ -452,18 +417,18 @@ function RecomputeModal({ appeal, courseName, onClose, onDone }: RecomputeModalP
     } finally {
       setWorking(false)
     }
-  }, [appeal.student_id, onDone, semesterId, semesters.status, validate, working])
+  }, [appeal.student_id, onDone, semesterId, semesters.status, validateSubmit, working])
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="sm">
-        <ModalHeader>
-          <ModalTitle>重算绩点</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>重算绩点</DialogTitle>
+          <DialogDescription>
             按当前已锁定的课程成绩重新计算这名学生的学期绩点与累计绩点。
-          </ModalDescription>
-        </ModalHeader>
-        <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <DialogBody ref={validationRef} className="flex flex-col gap-4">
           <DescriptionList
             dense
             items={[
@@ -495,7 +460,6 @@ function RecomputeModal({ appeal, courseName, onClose, onDone }: RecomputeModalP
                   }))}
                   value={semesterId}
                   disabled={working}
-                  invalid={Boolean(errors.semester)}
                   placeholder="选择学期"
                   onValueChange={setSemesterId}
                 />
@@ -507,8 +471,8 @@ function RecomputeModal({ appeal, courseName, onClose, onDone }: RecomputeModalP
           <Callout tone="info">
             正常情况下教师改分会自动触发重算。这里是事件未到达时的补救,重复重算不会有副作用。
           </Callout>
-        </ModalBody>
-        <ModalFooter>
+        </DialogBody>
+        <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             取消
           </Button>
@@ -521,8 +485,8 @@ function RecomputeModal({ appeal, courseName, onClose, onDone }: RecomputeModalP
           >
             开始重算
           </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }

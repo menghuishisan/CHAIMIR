@@ -26,13 +26,13 @@ import {
   FormField,
   Icon,
   Input,
-  Modal,
-  ModalBody,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   PageHeader,
   PageScaffold,
   PageSection,
@@ -341,47 +341,40 @@ function AlertEventsSection({
                 )
               })}
             </ul>
-            <div className="mt-4">
-              <Pagination
-                page={events.page}
-                pageSize={events.pageSize}
-                total={events.total}
-                onPageChange={events.setPage}
-              />
-            </div>
           </>
         )}
       </ResourceState>
+      <Pagination {...events.pagination} className="mt-4" />
 
-      <Modal open={target !== undefined} onOpenChange={(open) => !open && setTarget(undefined)}>
-        <ModalContent size="sm">
+      <Dialog open={target !== undefined} onOpenChange={(open) => !open && setTarget(undefined)}>
+        <DialogContent size="sm">
           {target ? (
             <>
-              <ModalHeader>
-                <ModalTitle>
+              <DialogHeader>
+                <DialogTitle>
                   {target.status === AlertStatus.HANDLED ? '标记为已处理' : '忽略这条告警'}
-                </ModalTitle>
-                <ModalDescription>
+                </DialogTitle>
+                <DialogDescription>
                   {target.status === AlertStatus.HANDLED
                     ? '确认这个问题已经处理完毕。指标恢复正常后再次异常，才会产生新的告警。'
                     : '忽略表示这次不需要跟进。规则继续生效；指标恢复后再次异常仍会告警。'}
-                </ModalDescription>
-              </ModalHeader>
-              <ModalBody>
+                </DialogDescription>
+              </DialogHeader>
+              <DialogBody>
                 <p className="text-base text-ink">{target.event.message}</p>
-              </ModalBody>
-              <ModalFooter>
+              </DialogBody>
+              <DialogFooter>
                 <Button variant="outline" onClick={() => setTarget(undefined)}>
                   取消
                 </Button>
                 <Button variant="primary" loading={working} onClick={() => void handle()}>
                   确认
                 </Button>
-              </ModalFooter>
+              </DialogFooter>
             </>
           ) : null}
-        </ModalContent>
-      </Modal>
+        </DialogContent>
+      </Dialog>
     </>
   )
 }
@@ -540,7 +533,7 @@ function AlertRuleFormModal({ rule, onClose, onSaved }: AlertRuleFormModalProps)
   const [enabled, setEnabled] = useState(rule?.enabled ?? true)
   const [formError, setFormError] = useState<string>()
   const [working, setWorking] = useState(false)
-  const { errors, validate } = useFormValidation(() => ({
+  const { errors, validate, validateSubmit, validationRef } = useFormValidation(() => ({
     name: name.trim() === '' ? '请输入规则名称' : null,
     // 先检查原文,显式0合法,空白不得转换为0。
     threshold:
@@ -559,7 +552,7 @@ function AlertRuleFormModal({ rule, onClose, onSaved }: AlertRuleFormModalProps)
 
   const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (working || !validate()) return
+    if (working || !validateSubmit()) return
     const thresholdValue = Number(threshold)
     const durationValue = Number(duration)
     setFormError(undefined)
@@ -588,16 +581,16 @@ function AlertRuleFormModal({ rule, onClose, onSaved }: AlertRuleFormModalProps)
   }
 
   return (
-    <Modal open onOpenChange={(open) => !open && onClose()}>
-      <ModalContent size="lg">
-        <ModalHeader>
-          <ModalTitle>{editing ? '编辑告警规则' : '新建告警规则'}</ModalTitle>
-          <ModalDescription>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="lg">
+        <DialogHeader>
+          <DialogTitle>{editing ? '编辑告警规则' : '新建告警规则'}</DialogTitle>
+          <DialogDescription>
             指标满足条件并持续指定时间后触发告警。持续时间可以过滤掉瞬时波动。
-          </ModalDescription>
-        </ModalHeader>
-        <form onSubmit={submit} noValidate>
-          <ModalBody className="flex flex-col gap-4">
+          </DialogDescription>
+        </DialogHeader>
+        <form ref={validationRef} onSubmit={submit} noValidate>
+          <DialogBody className="flex flex-col gap-4">
             <FormField
               label="规则名称"
               htmlFor="rule-name"
@@ -608,7 +601,6 @@ function AlertRuleFormModal({ rule, onClose, onSaved }: AlertRuleFormModalProps)
               <Input
                 id="rule-name"
                 value={name}
-                invalid={Boolean(errors.name)}
                 onBlur={() => validate(['name'])}
                 onChange={(event) => setName(event.target.value)}
               />
@@ -658,7 +650,6 @@ function AlertRuleFormModal({ rule, onClose, onSaved }: AlertRuleFormModalProps)
                   type="number"
                   step="0.1"
                   value={threshold}
-                  invalid={Boolean(errors.threshold)}
                   onBlur={() => validate(['threshold'])}
                   onChange={(event) => setThreshold(event.target.value)}
                 />
@@ -677,14 +668,13 @@ function AlertRuleFormModal({ rule, onClose, onSaved }: AlertRuleFormModalProps)
                   min="0"
                   max="2147483647"
                   value={duration}
-                  invalid={Boolean(errors.duration)}
                   onBlur={() => validate(['duration'])}
                   onChange={(event) => setDuration(event.target.value)}
                 />
               </FormField>
             </div>
 
-            <FormField label="告警级别" required helper="级别表示需要关注的程度">
+            <FormField group label="告警级别" required helper="级别表示需要关注的程度">
               <SegmentedControl
                 aria-label="告警级别"
                 options={ALERT_LEVELS.map((item) => ({
@@ -703,17 +693,17 @@ function AlertRuleFormModal({ rule, onClose, onSaved }: AlertRuleFormModalProps)
             />
 
             {formError ? <Callout tone="danger">{formError}</Callout> : null}
-          </ModalBody>
-          <ModalFooter>
+          </DialogBody>
+          <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
               取消
             </Button>
             <Button type="submit" variant="primary" loading={working}>
               {editing ? '保存规则' : '创建规则'}
             </Button>
-          </ModalFooter>
+          </DialogFooter>
         </form>
-      </ModalContent>
-    </Modal>
+      </DialogContent>
+    </Dialog>
   )
 }

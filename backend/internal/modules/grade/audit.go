@@ -4,8 +4,8 @@ package grade
 import (
 	"context"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/audit"
-	"chaimir/pkg/apperr"
 )
 
 const (

@@ -17,8 +17,8 @@ import (
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/intx"
 
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/timex"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 	"chaimir/pkg/textx"
 )
@@ -246,7 +246,9 @@ func (s *Service) recycleOne(ctx context.Context, sb Sandbox, reason string) err
 				logging.ErrorContext(ctx, "sandbox image revocation event delivery failed", err, slog.Int64("tenant_id", sb.TenantID), slog.Int64("sandbox_id", sb.ID), slog.Int64("outbox_id", revokeEvent.ID))
 			}
 		}
-		s.cancelDebouncedSave(sb.ID)
+		s.asyncMu.Lock()
+		s.cancelDebouncedSaveLocked(sb.ID)
+		s.asyncMu.Unlock()
 		s.broadcastProgress(ctx, sb.TenantID, sb.ID, sb.Phase, sb.Status, logging.TraceFromContext(ctx))
 		accounts := append([]int64{sb.OwnerAccountID}, sb.SharedAccountIDs...)
 		if err := s.notifySandboxRevocation(ctx, sb.TenantID, sb.ID, accounts); err != nil {
@@ -292,7 +294,7 @@ func (s *Service) recycleResources(ctx context.Context, sb Sandbox, persistWorks
 		if err := s.renewSandboxResourceLease(ctx, sb, s.resourceLeaseDuration()); err != nil {
 			return apperr.ErrSandboxRecycleFailed.WithCause(err)
 		}
-		if _, err := s.saveSandboxFiles(ctx, sb); err != nil {
+		if _, err := s.saveSandboxFiles(ctx, sb, saveBeforeRelease, 0); err != nil {
 			return err
 		}
 	}
@@ -628,7 +630,7 @@ func (s *Service) markCleanupFailed(ctx context.Context, sb Sandbox, cause error
 func (s *Service) RecycleByScopeRef(ctx context.Context, req contracts.SandboxRecycleRequest) error {
 	req.SourceRef = strings.TrimSpace(req.SourceRef)
 	req.ScopeRef = strings.TrimSpace(req.ScopeRef)
-	if req.TenantID <= 0 || !validSourceRef(req.SourceRef) || !auth.ValidScopeRef(req.ScopeRef) {
+	if req.TenantID <= 0 || !auth.ValidSourceRef(req.SourceRef) || !auth.ValidScopeRef(req.ScopeRef) {
 		return apperr.ErrSandboxRecycleRequestInvalid
 	}
 	var items []Sandbox

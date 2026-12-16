@@ -81,23 +81,44 @@ type ContentSystemImportRequest struct {
 	SystemImportNote map[string]any `json:"system_import_note"`
 }
 
-// ContentReadService 是 M5 对 M2/M4/M6/M7/M8 暴露的内容读取与引用计数契约。
-//
-// 硬约束:
-// - 业务引用必须锁定 ContentItemRef 的 item_code + item_version,不得只传 item_code 或最新版本别名。
-// - 普通展示、组卷展开和学生可见链路只能调用 GetContentFace/BatchGetContentFace,返回体必须已剥离 answer、flag、judge_config、testcases 等敏感字段。
-// - GetContentFull 只能用于当前租户内的内部执行路径或 M5 受控教师作者路径,不得拿它跨租户读取共享库答案;跨校复用必须走 M5 clone 生成本租户独立草稿。
-// - ReplaceUsageRefs 是内容引用集合唯一写入口,调用方必须传稳定 source_scope + source_ref;使用次数由引用集合统计。
-type ContentReadService interface {
-	ContentReferenceReadService
-	// GetContentFace 按锁定版本读取题面视角内容,敏感字段已被剥离。
+// ContentFaceReader 只返回已剥除答案、flag、判题配置和测试用例的题面。
+type ContentFaceReader interface {
 	GetContentFace(ctx context.Context, tenantID int64, ref ContentItemRef) (ContentItemSnapshot, error)
-	// GetContentFull 按锁定版本读取全量内容,仅供内部服务或受控教师路径使用。
-	GetContentFull(ctx context.Context, tenantID int64, ref ContentItemRef) (ContentItemSnapshot, error)
-	// BatchGetContentFace 批量读取题面内容,供组卷展开或题目列表批量渲染使用。
+}
+
+// ContentBatchFaceReader 批量读取题面,供需要按页或整卷展开的消费者使用。
+type ContentBatchFaceReader interface {
 	BatchGetContentFace(ctx context.Context, tenantID int64, refs []ContentItemRef) ([]ContentItemSnapshot, error)
-	// ReplaceUsageRefs 替换引用集合；复用调用方同数据库、同租户的普通事务，随业务原子提交。
+}
+
+// ContentFullReader 仅允许受控的内部执行或教师作者路径读取全量内容。
+type ContentFullReader interface {
+	GetContentFull(ctx context.Context, tenantID int64, ref ContentItemRef) (ContentItemSnapshot, error)
+}
+
+// ContentUsageRefWriter 是内容引用集合唯一写入口;使用次数由引用集合统计。
+type ContentUsageRefWriter interface {
 	ReplaceUsageRefs(ctx context.Context, tenantID int64, sourceScope, sourceRef string, refs []ContentItemRef) error
+}
+
+// TeachingContentService 是 M6 实际需要的题面读取与作业引用写入能力。
+type TeachingContentService interface {
+	ContentFaceReader
+	ContentUsageRefWriter
+}
+
+// ExperimentContentService 是 M7 实际需要的题面、批量题面与引用写入能力。
+type ExperimentContentService interface {
+	ContentFaceReader
+	ContentBatchFaceReader
+	ContentUsageRefWriter
+}
+
+// ContestContentService 是 M8 实际需要的题面、受控全量读取与引用写入能力。
+type ContestContentService interface {
+	ContentFaceReader
+	ContentFullReader
+	ContentUsageRefWriter
 }
 
 // ContentJudgeReadService 是 M5 对 M3 判题路径暴露的只读判题配置契约。

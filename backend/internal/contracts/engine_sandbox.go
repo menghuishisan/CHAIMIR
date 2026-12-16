@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/url"
+	"time"
 
 	"chaimir/pkg/terminal"
 )
@@ -111,8 +112,17 @@ type SandboxEphemeralMountSpec struct {
 	MountPath string `json:"mount_path"`
 }
 
+// SandboxRuntimeBinding 将私有执行容器连接到指定链实例的单个服务端点。
+type SandboxRuntimeBinding struct {
+	RuntimeInstance string `json:"runtime_instance"`
+	TargetEndpoint  string `json:"target_endpoint"`
+	Protocol        string `json:"protocol"`
+	ConfigBinding   string `json:"config_binding"`
+}
+
 // SandboxPrivateSidecarSpec 是 M3 判题等服务端内部场景传给 M2 的非学生执行容器声明。
 type SandboxPrivateSidecarSpec struct {
+	RuntimeBinding         *SandboxRuntimeBinding      `json:"runtime_binding,omitempty"`
 	Name                   string                      `json:"name"`
 	ImageURL               string                      `json:"image_url"`
 	Command                []string                    `json:"command"`
@@ -155,6 +165,13 @@ type SandboxResourceUsage struct {
 	MemoryRequestMiB int64 `json:"memory_request_mib"`
 	MemoryLimitMiB   int64 `json:"memory_limit_mib"`
 	StorageBytes     int64 `json:"storage_bytes"`
+}
+
+// SandboxLifecycle 只描述已提交的生命周期，不能用于授权。
+type SandboxLifecycle struct {
+	SandboxID int64 `json:"sandbox_id"`
+	Phase     int16 `json:"phase"`
+	Status    int16 `json:"status"`
 }
 
 // SandboxInfo 是跨模块传递给服务端调用方的沙箱摘要。
@@ -226,13 +243,31 @@ type SandboxWorkspaceFileList struct {
 	Entries      []SandboxWorkspaceFileEntry `json:"entries"`
 }
 
-// SandboxWorkspaceFileWrite 是经 M8 授权后写入一个公开工作区文件的请求。
-// ContentBase64允许空字符串表示零字节,HTTP字段是否提供由业务网关在边界校验。
+// SandboxWorkspaceFileWrite 是账号和竞赛入口共用的工作区写入正文。
 type SandboxWorkspaceFileWrite struct {
-	Access           SandboxPrincipalRequest `json:"access"`
-	RelativePath     string                  `json:"relative_path"`
-	ContentBase64    string                  `json:"content_base64"`
-	ExpectedRevision int64                   `json:"expected_revision"`
+	RelativePath string `json:"relative_path" binding:"required"`
+	// 空字符串写入零字节文件，缺失或 null 拒绝写入。
+	ContentBase64    *string `json:"content_base64" binding:"required"`
+	ExpectedRevision int64   `json:"expected_revision"`
+	// 空字符串仅允许新建，更新必须匹配上次读取或写入的原始字节。
+	ExpectedContentSHA256 *string `json:"expected_content_sha256" binding:"required"`
+}
+
+// SandboxWorkspaceFileWritten 将草稿基线绑定到本次写入，不回读可能已被其他工具修改的文件。
+type SandboxWorkspaceFileWritten struct {
+	WorkspaceRevision int64  `json:"workspace_revision"`
+	ContentSHA256     string `json:"content_sha256"`
+}
+
+// SandboxWorkspaceRevision 是竞赛保存的公开响应。
+type SandboxWorkspaceRevision struct {
+	WorkspaceRevision int64 `json:"workspace_revision"`
+}
+
+// SandboxChainAction 是部署与发送交易共用的请求正文。
+type SandboxChainAction struct {
+	RuntimeInstance string         `json:"runtime_instance"`
+	Payload         map[string]any `json:"payload"`
 }
 
 // SandboxWorkspaceSave 是工作区立即持久化后的稳定返回值。
@@ -242,13 +277,11 @@ type SandboxWorkspaceSave struct {
 	WorkspaceRevision int64  `json:"workspace_revision"`
 }
 
-// SandboxCommandToolRequest 是 M8 代理命令工具时的受控 argv 请求。
+// SandboxCommandToolRequest 是命令工具的执行参数。
 type SandboxCommandToolRequest struct {
-	Access      SandboxPrincipalRequest `json:"access"`
-	ToolCode    string                  `json:"tool_code"`
-	Command     []string                `json:"command"`
-	StdinBase64 string                  `json:"stdin_base64"`
-	TimeoutSec  int32                   `json:"timeout_sec"`
+	Command     []string `json:"command"`
+	StdinBase64 string   `json:"stdin_base64"`
+	TimeoutSec  int32    `json:"timeout_sec"`
 }
 
 // SandboxCommandToolResult 是命令工具执行结果。
@@ -256,6 +289,12 @@ type SandboxCommandToolResult struct {
 	StdoutBase64 string `json:"stdout_base64"`
 	StderrBase64 string `json:"stderr_base64"`
 	ExitCode     int    `json:"exit_code"`
+}
+
+// SandboxToolProxy 只将已核准的上游与对应工作区的保存调度交给代理。
+type SandboxToolProxy struct {
+	Target       *url.URL
+	ScheduleSave func(context.Context)
 }
 
 // SandboxTerminalTarget 是已授权终端连接可进入的受控目标,不包含 Kubernetes 凭据。
@@ -274,17 +313,6 @@ type SandboxProgressMessage struct {
 	Stage   string `json:"stage"`
 	Message string `json:"message"`
 	TraceID string `json:"trace_id,omitempty"`
-}
-
-// SandboxFileWriteRequest 是内部服务写入沙箱工作区文件的请求。
-// ContentBase64允许零字节文件的空编码,路径和修订号仍须完整有效。
-type SandboxFileWriteRequest struct {
-	TenantID         int64  `json:"tenant_id"`
-	SandboxID        int64  `json:"sandbox_id"`
-	SourceRef        string `json:"source_ref"`
-	RelativePath     string `json:"relative_path"`
-	ContentBase64    string `json:"content_base64"`
-	ExpectedRevision int64  `json:"expected_revision"`
 }
 
 // SandboxPrivateArchiveInjectRequest 是内部判题服务注入隐藏套件归档的请求。
@@ -436,76 +464,79 @@ type PreparedSandboxCreation func(context.Context, []int64) (SandboxInfo, error)
 // PreparedSandboxResume registers recovery in the caller's tenant transaction; startup follows commit.
 type PreparedSandboxResume func(context.Context) error
 
-// SandboxService 是 M2 沙箱引擎对 M3/M7/M8/M9 暴露的标准能力契约。
-type SandboxService interface {
-	SandboxReadService
+// SandboxCompositionLookup 是跨模块仓储读取已冻结组合所需的最小能力。
+type SandboxCompositionLookup interface {
 	SandboxCompositionReadService
 	SandboxPlatformCompositionReadService
-	// CompileSandboxComposition 校验声明、展开依赖并返回不可变快照。
+}
+
+// SandboxPublicMaterialService 由 M2 负责沙箱公共材料的摘要校验、正式归档和跨租户复制。
+// 调用方只传递已按自身正文规则筛选的对象引用，不依赖 M2 的专用对象键。
+type SandboxPublicMaterialService interface {
+	PrepareSandboxPublicMaterials(ctx context.Context, sourceTenantID, targetTenantID int64, refs []string) (map[string]string, error)
+}
+
+// ExperimentSandboxService 是 M7 实际使用的 M2 生命周期、模板和工作区持久化能力。
+type ExperimentSandboxService interface {
 	CompileSandboxComposition(ctx context.Context, tenantID int64, spec SandboxCompositionSpec) (SandboxCompositionSnapshot, error)
-	// CompilePlatformSandboxComposition 将平台私有 sidecar 一并编译，原子登记完整组合快照。
-	CompilePlatformSandboxComposition(ctx context.Context, spec SandboxCompositionSpec, privateSidecars []SandboxPrivateSidecarSpec) (SandboxCompositionSnapshot, error)
-	// PrepareCompositions 为冻结组合摘要准备完整镜像闭包,供发布、预验证和判题启动前共用。
 	PrepareCompositions(ctx context.Context, compositionDigests []string) error
-	// ValidateCompositionPublication 在调用方同数据库、同租户事务中锁定并复核新发布资格，不创建资源。
 	ValidateCompositionPublication(ctx context.Context, tenantID int64, compositionDigests []string) error
-	// ValidateSandboxTemplate 校验业务模块保存/发布的沙箱模板能解析到可调度运行时、镜像和工具,但不创建资源。
 	ValidateSandboxTemplate(ctx context.Context, req SandboxCreateRequest) error
-	// CreateSandbox 提交后返回受理快照并异步启动。contest-battle 每次独立创建；其余 source_ref=scope_ref 请求复用已有沙箱。
-	CreateSandbox(ctx context.Context, req SandboxCreateRequest) (SandboxInfo, error)
-	// PrepareBoundSandbox 预检不写入资源；登记时在调用方事务按来源和冻结组件 ID 恢复已保存的公开工作区。
-	PrepareBoundSandbox(ctx context.Context, req SandboxCreateRequest) (PreparedSandboxCreation, error)
-	// GetSandbox 查询单个沙箱当前状态与工具接入信息。
-	GetSandbox(ctx context.Context, tenantID, sandboxID int64) (SandboxInfo, error)
-	// GetSandboxBySourceRef 按业务稳定来源引用读取仍未销毁的沙箱,供竞赛/实验页面恢复服务端状态。
-	GetSandboxBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (SandboxInfo, error)
-	// 下列 Principal 方法只允许 M8 等业务网关在已核验业务授权后调用；普通 M2 用户路由不得转发它们。
-	GetSandboxForPrincipal(ctx context.Context, access SandboxPrincipalRequest) (SandboxInfo, error)
-	ReadSandboxFileForPrincipal(ctx context.Context, access SandboxPrincipalRequest, relativePath string) (SandboxWorkspaceFileRead, error)
-	ListSandboxFilesForPrincipal(ctx context.Context, access SandboxPrincipalRequest, relativePath string) (SandboxWorkspaceFileList, error)
-	WriteSandboxFileForPrincipal(ctx context.Context, req SandboxWorkspaceFileWrite) (int64, error)
-	SaveSandboxFilesForPrincipal(ctx context.Context, access SandboxPrincipalRequest) (SandboxWorkspaceSave, error)
-	RunCommandToolForPrincipal(ctx context.Context, req SandboxCommandToolRequest) (SandboxCommandToolResult, error)
-	TerminalTargetForPrincipal(ctx context.Context, access SandboxPrincipalRequest, container string) (SandboxTerminalTarget, error)
-	AttachSandboxTerminal(ctx context.Context, access SandboxPrincipalRequest, target SandboxTerminalTarget, stdin io.Reader, stdout io.Writer, sizes terminal.SizeQueue) error
-	ProgressSubscriptionForPrincipal(ctx context.Context, access SandboxPrincipalRequest) (string, SandboxProgressMessage, error)
-	ToolProxyTargetForPrincipal(ctx context.Context, access SandboxPrincipalRequest, toolCode, proxyPath string) (*url.URL, error)
-	ObserveSandboxToolAccess(ctx context.Context, access SandboxPrincipalRequest) error
-	ChainDeployForPrincipal(ctx context.Context, access SandboxPrincipalRequest, runtimeInstance string, payload map[string]any) (map[string]any, error)
-	ChainSendTxForPrincipal(ctx context.Context, access SandboxPrincipalRequest, runtimeInstance string, payload map[string]any) (map[string]any, error)
-	ChainQueryForPrincipal(ctx context.Context, access SandboxPrincipalRequest, runtimeInstance, target string) (map[string]any, error)
-	// UpdateSandboxAuthorizedAccounts 与同租户调用方事务原子替换共享账号，提交后再关闭撤权连接。
-	UpdateSandboxAuthorizedAccounts(ctx context.Context, req SandboxAuthorizedAccountsRequest) error
-	// RevokeSandboxSharedAccount 仅撤销给定来源所有代次中该账号的共享授权。
 	RevokeSandboxSharedAccount(ctx context.Context, tenantID, accountID int64, sourceRefs []string) error
-	// FindSavedSandboxWorkspaceArchiveBySourceRef 查询稳定来源最近已保存的公开归档，包括已回收记录。
-	FindSavedSandboxWorkspaceArchiveBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (string, error)
-	// PauseSandbox 暂停单个沙箱,供实验实例进入已暂停状态时调用。
+	ConfirmSandboxesDestroyed(ctx context.Context, tenantID int64, sourceRef, scopeRef string, sandboxIDs []int64) (bool, error)
+	GetSandboxLifecycle(ctx context.Context, tenantID, sandboxID int64) (SandboxLifecycle, error)
 	PauseSandbox(ctx context.Context, req SandboxControlRequest) error
-	// PrepareSandboxResume 预检保留沙箱，不登记或启动计算资源。
 	PrepareSandboxResume(ctx context.Context, req SandboxControlRequest) (PreparedSandboxResume, error)
-	// DestroySandbox 主动销毁单个沙箱,供显式关闭实例或补偿清理使用。
-	DestroySandbox(ctx context.Context, req SandboxControlRequest) error
-	// RecycleByScopeRef 只在操作无错误且确认作用域内没有未销毁的沙箱后返回成功。
 	RecycleByScopeRef(ctx context.Context, req SandboxRecycleRequest) error
-	// PutSandboxFile 把提交代码或公开脚本写入沙箱工作区,不得用于隐藏测试或答案。
-	PutSandboxFile(ctx context.Context, req SandboxFileWriteRequest) (int64, error)
-	// PutSandboxPrivateArchive 把隐藏测试、答案或评分脚本安全解包到私有判题域。
-	PutSandboxPrivateArchive(ctx context.Context, req SandboxPrivateArchiveInjectRequest) error
-	// RestoreSandboxArchive 把调用方已保存的公开参战物或代码归档安全恢复到工作区子目录。
+	PrepareBoundSandbox(ctx context.Context, req SandboxCreateRequest) (PreparedSandboxCreation, error)
+	UpdateSandboxAuthorizedAccounts(ctx context.Context, req SandboxAuthorizedAccountsRequest) error
+	SaveSandboxFiles(ctx context.Context, req SandboxSaveRequest) (SandboxWorkspaceSave, error)
+}
+
+// ContestSandboxService 是 M8 实际使用的 M2 竞赛沙箱能力。
+type ContestSandboxService interface {
+	CompileSandboxComposition(ctx context.Context, tenantID int64, spec SandboxCompositionSpec) (SandboxCompositionSnapshot, error)
+	PrepareCompositions(ctx context.Context, compositionDigests []string) error
+	ValidateCompositionPublication(ctx context.Context, tenantID int64, compositionDigests []string) error
+	CreateSandbox(ctx context.Context, req SandboxCreateRequest) (SandboxInfo, error)
 	RestoreSandboxArchive(ctx context.Context, req SandboxArchiveRestoreRequest) error
-	// SaveSandboxFiles 立即持久化当前工作区,返回保存后的代码引用与哈希。
-	SaveSandboxFiles(ctx context.Context, req SandboxSaveRequest) (string, string, error)
-	// ExecSandboxCommand 在沙箱内执行受限命令,供判题 worker 运行套件。
-	ExecSandboxCommand(ctx context.Context, req SandboxExecRequest) (SandboxExecResult, error)
-	// RunPlatformSelftest 在临时平台沙箱中执行已声明的真实镜像自检命令,完成后必须回收全部资源。
-	RunPlatformSelftest(ctx context.Context, req SandboxPlatformSelftestRequest) error
-	// ChainDeploy 调用统一链部署能力。
+	RecycleByScopeRef(ctx context.Context, req SandboxRecycleRequest) error
+	AttachSandboxTerminal(ctx context.Context, access SandboxPrincipalRequest, target SandboxTerminalTarget, stdin io.Reader, stdout io.Writer, sizes terminal.SizeQueue) error
+	ChainDeployForPrincipal(ctx context.Context, access SandboxPrincipalRequest, runtimeInstance string, payload map[string]any) (map[string]any, error)
+	ChainQueryForPrincipal(ctx context.Context, access SandboxPrincipalRequest, runtimeInstance, target string) (map[string]any, error)
+	ChainSendTxForPrincipal(ctx context.Context, access SandboxPrincipalRequest, runtimeInstance string, payload map[string]any) (map[string]any, error)
+	GetSandboxForPrincipal(ctx context.Context, access SandboxPrincipalRequest) (SandboxInfo, error)
+	ListSandboxFilesForPrincipal(ctx context.Context, access SandboxPrincipalRequest, relativePath string) (SandboxWorkspaceFileList, error)
+	ProgressSubscriptionForPrincipal(ctx context.Context, access SandboxPrincipalRequest) (string, SandboxProgressMessage, error)
+	ReadSandboxFileForPrincipal(ctx context.Context, access SandboxPrincipalRequest, relativePath string) (SandboxWorkspaceFileRead, error)
+	RunCommandToolForPrincipal(ctx context.Context, access SandboxPrincipalRequest, toolCode string, req SandboxCommandToolRequest) (SandboxCommandToolResult, error)
+	SaveSandboxFilesForPrincipal(ctx context.Context, access SandboxPrincipalRequest) (SandboxWorkspaceSave, error)
+	TerminalTargetForPrincipal(ctx context.Context, access SandboxPrincipalRequest, container string) (SandboxTerminalTarget, error)
+	ToolProxyTargetForPrincipal(ctx context.Context, access SandboxPrincipalRequest, toolCode, proxyPath string) (SandboxToolProxy, error)
+	WaitSandboxReady(ctx context.Context, tenantID, sandboxID int64, pollInterval time.Duration) error
+	WriteSandboxFileForPrincipal(ctx context.Context, access SandboxPrincipalRequest, req SandboxWorkspaceFileWrite) (SandboxWorkspaceFileWritten, error)
+	DestroySandbox(ctx context.Context, req SandboxControlRequest) error
+	FindSavedSandboxWorkspaceArchiveBySourceRef(ctx context.Context, tenantID int64, sourceRef string) (string, error)
+	GetActiveSandboxLifecycle(ctx context.Context, tenantID int64, sourceRef string) (SandboxLifecycle, error)
 	ChainDeploy(ctx context.Context, req SandboxChainDeployRequest) (map[string]any, error)
-	// ChainSendTx 调用统一链交易能力。
-	ChainSendTx(ctx context.Context, req SandboxChainTxRequest) (map[string]any, error)
-	// ChainQuery 调用统一链查询能力。
 	ChainQuery(ctx context.Context, req SandboxChainQueryRequest) (map[string]any, error)
-	// ChainReset 调用统一链重置能力。
 	ChainReset(ctx context.Context, req SandboxChainResetRequest) error
+	ChainSendTx(ctx context.Context, req SandboxChainTxRequest) (map[string]any, error)
+}
+
+// JudgeSandboxService 是 M3 实际使用的 M2 判题执行与目录准备能力。
+type JudgeSandboxService interface {
+	PrepareCompositions(ctx context.Context, compositionDigests []string) error
+	CompilePlatformSandboxComposition(ctx context.Context, spec SandboxCompositionSpec, privateSidecars []SandboxPrivateSidecarSpec) (SandboxCompositionSnapshot, error)
+	ChainDeploy(ctx context.Context, req SandboxChainDeployRequest) (map[string]any, error)
+	ChainQuery(ctx context.Context, req SandboxChainQueryRequest) (map[string]any, error)
+	ChainReset(ctx context.Context, req SandboxChainResetRequest) error
+	ChainSendTx(ctx context.Context, req SandboxChainTxRequest) (map[string]any, error)
+	CreateSandbox(ctx context.Context, req SandboxCreateRequest) (SandboxInfo, error)
+	DestroySandbox(ctx context.Context, req SandboxControlRequest) error
+	ExecSandboxCommand(ctx context.Context, req SandboxExecRequest) (SandboxExecResult, error)
+	GetSandbox(ctx context.Context, tenantID, sandboxID int64) (SandboxInfo, error)
+	PutSandboxPrivateArchive(ctx context.Context, req SandboxPrivateArchiveInjectRequest) error
+	RunPlatformSelftest(ctx context.Context, req SandboxPlatformSelftestRequest) error
+	WaitSandboxReady(ctx context.Context, tenantID, sandboxID int64, pollInterval time.Duration) error
 }

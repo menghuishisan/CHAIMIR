@@ -11,19 +11,19 @@ import (
 	"strings"
 
 	"chaimir/internal/contracts"
-	"chaimir/internal/platform/db"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/jsonx"
 	"chaimir/internal/platform/storage"
+	"chaimir/internal/platform/storeerr"
 	"chaimir/internal/platform/tenant"
 	"chaimir/internal/platform/timex"
 	"chaimir/internal/platform/upload"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/logging"
 )
 
 // UploadLessonMaterial 上传材料并只在 lesson.content_ref 中保存对象引用。
-func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req LessonMaterialUploadRequest) (LessonDTO, error) {
+func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req upload.File) (LessonDTO, error) {
 	id, err := tenant.RequireTenantAccount(ctx)
 	if err != nil {
 		return LessonDTO{}, err
@@ -118,7 +118,7 @@ func (s *Service) UploadLessonMaterial(ctx context.Context, lessonID int64, req 
 		}
 		return nil
 	}); err != nil {
-		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, db.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
+		err = storage.CompensateUpload(ctx, s.cleanupTimeout, err, errors.Is(err, storeerr.ErrCommitOutcomeUnknown), func(ctx context.Context) error {
 			return s.discardMaterialObjects(ctx, storage.ObjectRef{Bucket: plan.Bucket, Key: plan.Key})
 		})
 		return LessonDTO{}, mapCourseError(err)

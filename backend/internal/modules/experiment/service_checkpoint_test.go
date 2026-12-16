@@ -8,10 +8,10 @@ import (
 	"testing"
 
 	"chaimir/internal/contracts"
+	"chaimir/internal/contracts/apperr"
 	"chaimir/internal/platform/auth"
 	"chaimir/internal/platform/ids"
 	"chaimir/internal/platform/tenant"
-	"chaimir/pkg/apperr"
 	"chaimir/pkg/snowflake"
 
 	"github.com/jackc/pgx/v5"
@@ -114,13 +114,14 @@ func (s *checkpointJudgeStore) TouchInstance(ctx context.Context, tenantID, inst
 }
 
 type checkpointInputJudge struct {
-	contracts.JudgeService
+	contracts.ExperimentJudgeService
 	store        *checkpointJudgeStore
 	requiresCode bool
 	requireErr   error
 	submissions  []contracts.JudgeSubmitRequest
 	tasks        map[int64]contracts.JudgeTaskInfo
 	getErr       error
+	submitErr    error
 	commitErr    error
 	onSubmit     func()
 	beforeCommit func(contracts.JudgeTaskInfo)
@@ -133,6 +134,9 @@ func (j *checkpointInputJudge) GetJudgeInputRequirements(context.Context, int64,
 
 func (j *checkpointInputJudge) SubmitBoundJudgeTask(ctx context.Context, req contracts.JudgeSubmitRequest, bind func(context.Context, contracts.JudgeTaskInfo) error) (contracts.JudgeTaskInfo, error) {
 	j.submissions = append(j.submissions, req)
+	if j.submitErr != nil {
+		return contracts.JudgeTaskInfo{}, j.submitErr
+	}
 	if j.requiresCode != (req.CodeStorageKey != "" && req.CodeHash != "") {
 		return contracts.JudgeTaskInfo{}, errors.New("judge input violates code requirement")
 	}
@@ -174,7 +178,7 @@ func (j *checkpointInputJudge) GetJudgeTask(_ context.Context, _ int64, taskID i
 
 func TestJudgeCheckpointBindingFailureRollsBackTask(t *testing.T) {
 	writeErr := errors.New("checkpoint write failed")
-	for _, tc := range []string{"cancelled", "binding", "touch"} {
+	for _, tc := range []string{"cancelled", "binding", "touch", "limited"} {
 		t.Run(tc, func(t *testing.T) {
 			store := &checkpointJudgeStore{inst: ExperimentInstance{ID: 21, TenantID: 5, OwnerAccountID: 7, ExperimentID: 9, SourceRef: "experiment:2026:instance:21", Status: InstanceStatusRunning}, cp: CheckpointComponent{ID: "cp", ItemCode: "item", ItemVersion: "1"}}
 			generator, err := snowflake.NewNode(0)
@@ -195,7 +199,14 @@ func TestJudgeCheckpointBindingFailureRollsBackTask(t *testing.T) {
 					store.touchErr = writeErr
 				}
 			}}
+			if tc == "limited" {
+				wantErr = apperr.ErrJudgeSubmitRateLimited
+				judge.submitErr = wantErr
+			}
 			_, err = (&Service{store: store, judge: judge, ids: generator}).JudgeCheckpoint(ctx, 21, "cp", JudgeCheckpointRequest{})
+			if tc == "limited" && apperr.AsAppError(err).UserCode() != apperr.CodeJudgeSubmitRateLimited {
+				t.Fatalf("limit reported as engine failure: %v", err)
+			}
 			if !errors.Is(err, wantErr) || len(judge.tasks) != 0 || store.result.SubmissionID != 0 {
 				t.Fatalf("err=%v, tasks=%v, binding=%+v", err, judge.tasks, store.result)
 			}
@@ -250,7 +261,7 @@ func TestCheckpointTerminalEventsUseCurrentSubmission(t *testing.T) {
 		for _, stale := range []bool{false, true} {
 			t.Run(kind+map[bool]string{false: " current", true: " stale"}[stale], func(t *testing.T) {
 				source := "experiment:2026:judge:21-101-cp"
-			store := &checkpointJudgeStore{inst: ExperimentInstance{ID: 21, TenantID: 5, ExperimentID: 9, SourceRef: "experiment:2026:instance:21", Status: InstanceStatusRunning}, cp: CheckpointComponent{ID: "cp", Score: 40}, result: CheckpointResult{SubmissionID: 101, TenantID: 5, InstanceID: 21, CheckpointID: "cp", JudgeTaskRef: "31", Score: 7, BindingOutput: map[string]any{"height": 8}}}
+				store := &checkpointJudgeStore{inst: ExperimentInstance{ID: 21, TenantID: 5, ExperimentID: 9, SourceRef: "experiment:2026:instance:21", Status: InstanceStatusRunning}, cp: CheckpointComponent{ID: "cp", Score: 40}, result: CheckpointResult{SubmissionID: 101, TenantID: 5, InstanceID: 21, CheckpointID: "cp", JudgeTaskRef: "31", Score: 7, BindingOutput: map[string]any{"height": 8}}}
 				if stale {
 					store.result.SubmissionID = 102
 					store.result.JudgeTaskRef = "32"
@@ -474,13 +485,13 @@ func TestCheckpointSubmissionSourceIsBoundedAndUnambiguous(t *testing.T) {
 }
 
 type checkpointInputSandbox struct {
-	contracts.SandboxService
+	contracts.ExperimentSandboxService
 	saves int
 }
 
-func (s *checkpointInputSandbox) SaveSandboxFiles(context.Context, contracts.SandboxSaveRequest) (string, string, error) {
+func (s *checkpointInputSandbox) SaveSandboxFiles(context.Context, contracts.SandboxSaveRequest) (contracts.SandboxWorkspaceSave, error) {
 	s.saves++
-	return "archive/current.tar", "current-hash", nil
+	return contracts.SandboxWorkspaceSave{CodeStorageKey: "archive/current.tar", CodeHash: "current-hash"}, nil
 }
 
 // 非代码判题不应依赖文件归档；M3 负责按锁定题目和模式决定输入要求。
